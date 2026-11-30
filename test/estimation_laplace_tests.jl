@@ -725,6 +725,32 @@ end
         end
     end
 
+    # #448: the AcceptedWarmStarts multistart solves block-arrow batches per individual too,
+    # bitwise equal with and without batch_threading, and lands on the regular EBE mode
+    inner = NoLimits._resolve_inner_options(NoLimits.Laplace().inner, dm)
+    llc = build_ll_cache(dm)
+    function aws_modes(bt)
+        c = NoLimits._init_laplace_eval_cache(length(infos), Float64)
+        c.batch_threading = bt
+        for (bi, info) in enumerate(infos)
+            c.bstar_cache.b_star[bi] = zeros(NoLimits.get_n_b(info))
+        end
+        NoLimits._laplace_accepted_multistart!(
+            c, dm, infos, θ, cc, llc, inner, NoLimits.AcceptedWarmStarts(); from_default = true
+        )
+        @test c.structures !== nothing && any(!isnothing, c.structures[2])
+        return deepcopy(c.bstar_cache.b_star)
+    end
+    m0 = aws_modes(false)
+    @test aws_modes(true) == m0
+    creg = NoLimits._init_laplace_eval_cache(length(infos), Float64)
+    reg = NoLimits._laplace_get_bstar!(
+        creg, dm, infos, θ, cc, llc; optimizer = inner.optimizer, adtype = inner.adtype
+    )
+    for bi in eachindex(infos)
+        @test m0[bi] ≈ reg[bi] atol = 1.0e-6
+    end
+
     # Compact tags (_nl_tag, Val(false)) against ForwardDiff's default tags and finite
     # differences, at every nesting the Laplace/FOCEI paths use (#408)
     @testset "compact ForwardDiff tags in nested passes (#408)" begin
