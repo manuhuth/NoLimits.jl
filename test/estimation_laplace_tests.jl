@@ -751,6 +751,35 @@ end
         @test m0[bi] ≈ reg[bi] atol = 1.0e-6
     end
 
+    # #450: LaplaceMultistartOptions screens its starts per individual on block-arrow batches,
+    # bitwise equal with and without batch_threading; grad_tol = 0 makes the cold-start
+    # multistart fire
+    ms = NoLimits.LaplaceMultistartOptions(6, 2, 0.0, 1, :lhs)
+    function ms_modes(bt)
+        c = NoLimits._init_laplace_eval_cache(length(infos), Float64)
+        c.batch_threading = bt
+        b = deepcopy(
+            NoLimits._laplace_get_bstar!(
+                c, dm, infos, θ, cc, llc; optimizer = inner.optimizer, adtype = inner.adtype,
+                multistart = ms, rng = MersenneTwister(3)
+            )
+        )
+        @test c.structures !== nothing && any(!isnothing, c.structures[2])
+        bi = findfirst(!isnothing, c.structures[2])
+        c.bstar_cache.has_bstar[bi] = false
+        stats = NoLimits._laplace_compute_bstar_batch!(
+            c, bi, dm, infos[bi], θ, cc, llc; optimizer = inner.optimizer,
+            adtype = inner.adtype, multistart = ms, rng = MersenneTwister(3)
+        )
+        @test stats !== nothing && stats.ran
+        return b
+    end
+    ms0 = ms_modes(false)
+    @test ms_modes(true) == ms0
+    for bi in eachindex(infos)
+        @test ms0[bi] ≈ reg[bi] atol = 1.0e-6
+    end
+
     # Compact tags (_nl_tag, Val(false)) against ForwardDiff's default tags and finite
     # differences, at every nesting the Laplace/FOCEI paths use (#408)
     @testset "compact ForwardDiff tags in nested passes (#408)" begin

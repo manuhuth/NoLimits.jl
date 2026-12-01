@@ -1841,6 +1841,11 @@ function _laplace_compute_bstar_batch!(
             rethrow(err)
         end
     end
+    # block-arrow batch: per-individual values (on `pool`), whatever `batch_threading`
+    ctxs = st === nothing ? nothing : [_ba_sub_ctx(st, tctx, k) for k in eachindex(st.subs)]
+    logf(b) = st === nothing ?
+        _laplace_logf_batch(dm, info, θ_val, b, const_cache, ll_cache; tctx = tctx) :
+        _ba_logf(st, dm, θ_val, b, const_cache, ll_cache, pool, ctxs)
     b0_default = _laplace_default_b0(dm, info, θ_val, const_cache, ll_cache; tctx = tctx)
     b_start = b0_default
     presolved = nothing   # inner solve already run from b_start (screened predictor start)
@@ -1851,7 +1856,7 @@ function _laplace_compute_bstar_batch!(
         # outer iterate, so b* at θ does not depend on earlier trial points.
         w = cache.warm[bi]
         if length(w) == nb
-            f_w = _laplace_logf_batch(dm, info, θ_val, w, const_cache, ll_cache; tctx = tctx)
+            f_w = logf(w)
             if isfinite(f_w)
                 b_start = copy(w)
                 f_start = f_w
@@ -1861,9 +1866,7 @@ function _laplace_compute_bstar_batch!(
     elseif cache.bstar_cache.has_bstar[bi]
         b_prev = cache.bstar_cache.b_star[bi]
         if length(b_prev) == nb
-            f_def = _laplace_logf_batch(
-                dm, info, θ_val, b0_default, const_cache, ll_cache; tctx = tctx
-            )
+            f_def = logf(b0_default)
             # First choice: the mode extrapolated along db*/dθ from the last gradient
             # evaluation; the previous mode when there is none or it does not beat the
             # default start.
@@ -1879,7 +1882,7 @@ function _laplace_compute_bstar_batch!(
                 isfinite(f_pred) || (presolved = nothing)
             else
                 f_pred = pred === nothing ? -Inf :
-                    _laplace_logf_batch(dm, info, θ_val, pred, const_cache, ll_cache; tctx = tctx)
+                    logf(pred)
             end
             if isfinite(f_pred) && f_pred > f_def
                 b_start = pred
@@ -1887,9 +1890,7 @@ function _laplace_compute_bstar_batch!(
                 warm_start_usable = true
             else
                 presolved = nothing
-                f_prev = _laplace_logf_batch(
-                    dm, info, θ_val, b_prev, const_cache, ll_cache; tctx = tctx
-                )
+                f_prev = logf(b_prev)
                 warm_start_usable = isfinite(f_prev)
                 if f_prev > f_def
                     b_start = b_prev
@@ -1901,9 +1902,7 @@ function _laplace_compute_bstar_batch!(
         end
     end
     isnan(f_start) && (
-        f_start = _laplace_logf_batch(
-            dm, info, θ_val, b_start, const_cache, ll_cache; tctx = tctx
-        )
+        f_start = logf(b_start)
     )
     if !isfinite(f_start)
         best_f = -Inf
@@ -1914,9 +1913,7 @@ function _laplace_compute_bstar_batch!(
             n_try, multistart.sampling; tctx = tctx
         )
         for b_try in b_tries
-            f_try = _laplace_logf_batch(
-                dm, info, θ_val, b_try, const_cache, ll_cache; tctx = tctx
-            )
+            f_try = logf(b_try)
             if f_try > best_f
                 best_f = f_try
                 best_b = b_try
@@ -1940,9 +1937,7 @@ function _laplace_compute_bstar_batch!(
         H_best = _laplace_sol_hess(sol_best)
         best_f = _laplace_sol_logf(sol_best)
         if !isfinite(best_f)
-            best_f = _laplace_logf_batch(
-                dm, info, θ_val, b_best, const_cache, ll_cache; tctx = tctx
-            )
+            best_f = logf(b_best)
             isfinite(best_f) || (best_f = -Inf)
         end
         g_best_norm = _laplace_sol_grad_norm(sol_best)
@@ -2007,9 +2002,7 @@ function _laplace_compute_bstar_batch!(
             vals = Vector{Tuple{Float64, Vector{eltype(θ_val)}}}(undef, n)
             for s in 1:n
                 b0 = b0s[s]
-                f0 = _laplace_logf_batch(
-                    dm, info, θ_val, b0, const_cache, ll_cache; tctx = tctx
-                )
+                f0 = logf(b0)
                 isfinite(f0) || (f0 = -Inf)
                 vals[s] = (f0, b0)
             end
@@ -2042,9 +2035,7 @@ function _laplace_compute_bstar_batch!(
                 b_try = sol_try.u
                 f_try = _laplace_sol_logf(sol_try)
                 if !isfinite(f_try)
-                    f_try = _laplace_logf_batch(
-                        dm, info, θ_val, b_try, const_cache, ll_cache; tctx = tctx
-                    )
+                    f_try = logf(b_try)
                 end
                 isfinite(f_try) || (f_try = -Inf)
                 if f_try > best_after_f
