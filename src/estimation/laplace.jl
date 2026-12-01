@@ -3762,10 +3762,11 @@ end
 function _laplace_accepted_multistart_batch!(
         cache::_LaplaceCache, bi::Int, dm::DataModel, info::REBatchInfo, θ_val,
         const_cache::REConstantsCache, ll_cache::_LLCache, inner::LaplaceInnerOptions,
-        ws::AcceptedWarmStarts; from_default::Bool = false
+        ws::AcceptedWarmStarts; from_default::Bool = false, pool = nothing
     )
     nb = get_n_b(info)
     nb == 0 && return 0.0
+    st = _ba_get(cache, bi, info)
     tctx = _safe_theta_ctx(dm, info, θ_val, ll_cache)
     margs = try
         _laplace_prior_marginals(dm, info, θ_val, ll_cache, tctx)
@@ -3775,7 +3776,11 @@ function _laplace_accepted_multistart_batch!(
     end
     margs === nothing && return 0.0
     sd = [Distributions.std(m) for m in margs]
-    logf(b) = _laplace_logf_batch(dm, info, θ_val, b, const_cache, ll_cache; tctx = tctx)
+    # block-arrow batch: per-individual values (on `pool`), whatever `batch_threading`
+    ctxs = st === nothing ? nothing : [_ba_sub_ctx(st, tctx, k) for k in eachindex(st.subs)]
+    logf(b) = st === nothing ?
+        _laplace_logf_batch(dm, info, θ_val, b, const_cache, ll_cache; tctx = tctx) :
+        _ba_logf(st, dm, θ_val, b, const_cache, ll_cache, pool, ctxs)
     b_warm = collect(Float64, cache.bstar_cache.b_star[bi])
     f_warm = logf(b_warm)
     isfinite(f_warm) || (f_warm = -Inf)
@@ -3800,7 +3805,7 @@ function _laplace_accepted_multistart_batch!(
             _laplace_solve_batch!(
                 dm, info, θ_val, const_cache, ll_cache, cache.ad_cache, bi, b0;
                 optimizer = inner.optimizer, optim_kwargs = inner.kwargs,
-                adtype = inner.adtype, tctx = tctx
+                adtype = inner.adtype, tctx = tctx, structure = st, pool = pool
             )
         catch err
             err isa DomainError || err isa ArgumentError || err isa ErrorException ||
@@ -3824,35 +3829,34 @@ function _laplace_accepted_multistart!(
         const_cache::REConstantsCache, ll_cache, inner::LaplaceInnerOptions,
         ws::AcceptedWarmStarts; from_default::Bool = false, progress::Bool = false
     )
+    _ba_structures!(cache, dm, batch_infos, const_cache)
     θ_val = _laplace_floatize(θ)
     caches = _laplace_thread_caches(dm, ll_cache, Threads.maxthreadid(), cache)
     nbat = length(batch_infos)
     gains = zeros(nbat)
-    n_chunks = length(caches)
     p = ProgressMeter.Progress(nbat; desc = "EBE multistart (accepted iterate)", enabled = progress)
     progress && ProgressMeter.update!(p, 0; force = true)
     plock = ReentrantLock()
     n_done = Ref(0)
-    # Chunk-indexed cache assignment, as in `_laplace_get_bstar!`.
-    Threads.@threads for c in 1:n_chunks
-        for bi in c:n_chunks:nbat
-            g = _laplace_accepted_multistart_batch!(
-                cache, bi, dm, batch_infos[bi], θ_val, const_cache, caches[c], inner, ws;
-                from_default = from_default
-            )
-            if progress
-                lock(plock) do   # all reads and writes of `gains` under the lock
-                    gains[bi] = g
-                    n_done[] += 1
-                    sv = [
-                        ("batches improved", count(>(0), gains)),
-                        ("total log f gain", _ms_fmt(sum(gains))),
-                    ]
-                    ProgressMeter.update!(p, n_done[]; showvalues = sv)
-                end
-            else
+    # as in `_laplace_get_bstar!`: block-arrow batches solve per individual, on `pool`
+    # with `batch_threading`
+    _laplace_foreach_batch(cache, nbat, caches) do bi, cache_c, pool
+        g = _laplace_accepted_multistart_batch!(
+            cache, bi, dm, batch_infos[bi], θ_val, const_cache, cache_c, inner, ws;
+            from_default = from_default, pool = pool
+        )
+        if progress
+            lock(plock) do   # all reads and writes of `gains` under the lock
                 gains[bi] = g
+                n_done[] += 1
+                sv = [
+                    ("batches improved", count(>(0), gains)),
+                    ("total log f gain", _ms_fmt(sum(gains))),
+                ]
+                ProgressMeter.update!(p, n_done[]; showvalues = sv)
             end
+        else
+            gains[bi] = g
         end
     end
     return any(>(0), gains)
