@@ -510,7 +510,8 @@ that `Laplace`/`FOCEI`/`GHQuadrature` maximize.
 - `sampler`: Sampler for the E-step. Defaults to `SaemixMH()` (saemix-style 3-kernel MH,
   no Turing overhead). Pass `MH()` or `AdaptiveNoLimitsMH()` for Turing-based samplers.
 - `turing_kwargs::NamedTuple = NamedTuple()`: keyword arguments for `Turing.sample` (only
-  used by Turing-based samplers; ignored by `SaemixMH`).
+  used by Turing-based samplers; ignored by `SaemixMH`). Its `n_samples` is set from
+  `mcmc_steps` (default 80 for Turing samplers); a value given here is ignored.
 - Mini-batching (E-step on a subset of batches per iteration): wrap the method in
   [`MiniBatch`](@ref).
 - `warm_start::Bool = true`: initialize the sampler from the previous iteration's modes.
@@ -580,6 +581,7 @@ that `Laplace`/`FOCEI`/`GHQuadrature` maximize.
   when an EBE mode has a high gradient norm. Disabled by default.
 - `lb`, `ub`: bounds on the transformed fixed-effect scale, or `nothing`. They apply to the
   numeric M-step only, not to closed-form updates (use `builtin_stats = :none` for those).
+  A finite bound on a fixed effect disables the automatic centering of that fixed effect.
 - `precondition::Bool = true`: optimize the scaled offset `z` with
   `θ_transformed = θ0 + s .* z`, so every fit starts at `z = 0` and no coordinate can be
   frozen by an unlucky starting value. `s` is 1 for any coordinate already in log/logit

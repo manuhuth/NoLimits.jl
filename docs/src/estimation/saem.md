@@ -57,7 +57,7 @@ dm = DataModel(model, df; primary_id=:ID, time_col=:t)
 
 method = NoLimits.SAEM(;
     sampler=MH(),
-    turing_kwargs=(n_samples=20, n_adapt=0, progress=false),
+    turing_kwargs=(n_adapt=0, progress=false),
     mcmc_steps=20,
     maxiters=40,
 )
