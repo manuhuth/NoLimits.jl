@@ -12,7 +12,8 @@ using Random
 Structured summary of a [`FitResult`](@ref). Created by `summarize(res)` or
 `summarize(res, uq)`. Contains per-parameter rows with estimates and optional
 standard errors, outcome coverage statistics, and random-effects summaries.
-Displayed via `Base.show`.
+Parameter counts are over free (transformed-scale) coordinates; derived natural-scale
+rows are shown but not counted. Displayed via `Base.show`.
 """
 struct FitResultSummary
     method::Symbol
@@ -40,7 +41,8 @@ end
 
 Structured summary of a [`UQResult`](@ref). Created by `summarize(uq)`. Contains
 per-parameter rows with point estimates, standard errors, and confidence/credible
-intervals. Displayed via `Base.show`.
+intervals. Parameter counts are over free (transformed-scale) coordinates; derived
+natural-scale rows are shown but not counted. Displayed via `Base.show`.
 """
 struct UQResultSummary
     backend::Symbol
@@ -196,6 +198,8 @@ function _fq_role_by_parent(model::Model)
     return roles
 end
 
+const _FQ_DERIVED_ROLE = "Derived (natural scale)"
+
 @inline function _fq_role_label(role::Symbol)
     role == :Both && return "Both"
     role == :RE_distribution && return "RE distribution"
@@ -280,6 +284,8 @@ function _fq_fit_parameter_rows(
         ["Parameter table unavailable: FitResult does not store DataModel."],
     )
     lay = _fq_fit_layout(res, dm, scale; include_derived = true)
+    # Counts are over free coordinates; derived natural-scale rows come after them.
+    n_free = length(get_flat_names(get_fixed(get_model(dm))))
 
     rows = NamedTuple[]
     for i in eachindex(lay.flat_names)
@@ -291,13 +297,13 @@ function _fq_fit_parameter_rows(
             rows,
             (;
                 parameter = lay.flat_names[i],
-                role = _fq_role_label(role),
+                role = i > n_free ? _FQ_DERIVED_ROLE : _fq_role_label(role),
                 estimate = lay.estimates[i],
                 calculate_se = lay.se_mask[i],
             )
         )
     end
-    return (rows, length(lay.flat_names), count(identity, lay.se_mask), String[])
+    return (rows, n_free, count(identity, view(lay.se_mask, 1:n_free)), String[])
 end
 
 function _fq_re_stats_rows_from_df_nt(re_nt::NamedTuple)
@@ -526,7 +532,7 @@ function summarize(
         loglik,
         include_non_se,
         n_total,
-        length(param_rows),
+        count(r -> r.role != _FQ_DERIVED_ROLE, param_rows),
         n_eligible,
         param_rows,
         cov_rows,
@@ -628,9 +634,9 @@ function summarize(uq::UQResult; scale::Union{Symbol, AbstractString} = :natural
         level,
         interval_label,
         false,
-        length(names),
-        length(rows),
-        length(rows),
+        length(uq.parameter_names),
+        length(uq.parameter_names),
+        length(uq.parameter_names),
         rows,
         NamedTuple[],
         nothing,
@@ -809,7 +815,7 @@ function summarize(
             rows,
             (;
                 parameter = uq_names[j],
-                role = "Derived (natural scale)",
+                role = _FQ_DERIVED_ROLE,
                 estimate = base.est[j],
                 std_error = base.se === nothing ? nothing : base.se[j],
                 lower = base.ints === nothing ? nothing : base.ints.lower[j],
@@ -835,8 +841,8 @@ function summarize(
         level,
         interval_label,
         include_non_se,
-        length(flat_names) + length(extra_idx),
-        length(rows),
+        length(flat_names),
+        length(rows) - length(extra_idx),
         count(identity, se_mask),
         rows,
         cov_rows,
@@ -988,7 +994,7 @@ function Base.show(io::IO, ::MIME"text/plain", s::FitResultSummary)
             "objective" => _fq_fmt_objective(s.objective),
             "converged" => s.converged isa Union{Nothing, Missing} ? "not tracked" : s.converged,
             "iterations" => s.iterations isa Union{Nothing, Missing} ? "not tracked" : s.iterations,
-            "parameters shown (reported / total)" => "$(s.n_parameters_reported) / $(s.n_parameters_total)",
+            "free parameters shown (reported / total)" => "$(s.n_parameters_reported) / $(s.n_parameters_total)",
         ]
     )
     println(io)
@@ -1022,7 +1028,7 @@ function Base.show(io::IO, ::MIME"text/plain", s::UQResultSummary)
             "scale" => s.scale,
             "objective" => _fq_fmt_objective(s.objective),
             "interval level" => level_str,
-            "parameters shown (reported / total)" => "$(s.n_parameters_reported) / $(s.n_parameters_total)",
+            "free parameters shown (reported / total)" => "$(s.n_parameters_reported) / $(s.n_parameters_total)",
         ]
     )
     println(io)

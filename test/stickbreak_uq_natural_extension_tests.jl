@@ -272,6 +272,16 @@ using Random
         @test only(r.estimate for r in fit_rows if r.parameter == :pi_3) ≈ get_params(res; scale = :untransformed).pi[3]
         @test compare_parameters(res; scale = :transformed).parameters == names_t
 
+        # Every display counts free coordinates; derived rows are labelled (#473).
+        s_fit, s_uq = summarize(res), summarize(uq)
+        s_comb = summarize(res, uq; include_non_se = true)
+        for s in (s_fit, s_uq, s_comb)
+            @test s.n_parameters_total == s.n_parameters_reported == length(names_t)
+        end
+        @test occursin("n_free_params=$(length(names_t))", sprint(show, uq))
+        @test only(r.role for r in fit_rows if r.parameter == :pi_3) == "Derived (natural scale)"
+        @test occursin("free parameters shown (reported / total) : 3 / 3", sprint(show, MIME"text/plain"(), s_fit))
+
         # Estimates on natural scale: pi sums to 1
         est_n = get_uq_estimates(uq; scale = :natural)
         @test isapprox(est_n.pi_1 + est_n.pi_2 + est_n.pi_3, 1.0; atol = 1.0e-6)
