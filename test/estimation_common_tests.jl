@@ -1566,6 +1566,10 @@ end
     @test NL._postfit_converged(true, "Laplace", dm, OptimizationOptimJL.NelderMead(); niter = 0) === true
     @test NL._postfit_converged(false, "Laplace", dm, lbfgs; niter = 0) === false
     @test NL._postfit_converged(missing, "Laplace", dm, lbfgs; niter = 0) === missing
+    # A start that already is the optimum takes zero iterations and is converged.
+    @test NL._postfit_converged(true, "MLE", dm, lbfgs; niter = 0, f = f, g = g, z = [1.0e6, 0.0]) === true
+    @test (@test_logs (:warn, r"zero iterations") NL._postfit_converged(true, "MLE", dm, lbfgs; niter = 0, f = f, g = z -> [NaN, 0.0], z = [1.0e6, 0.0])) === false
+    @test (@test_logs (:warn, r"zero iterations") NL._postfit_converged(true, "MLE", dm, lbfgs; niter = 0, f = f, g = g, z = [1.0e6, 1.0])) === false
 
     # An RE scale started near 0 stays there (pooled stationary point).
     r_ok = fit_model(dm, NL.Laplace(); theta_0_untransformed = ComponentArray(a = 0.2, σ = 0.3, ω = 0.1))

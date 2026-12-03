@@ -3913,7 +3913,7 @@ function _postfit_converged(
     gradient_based = SciMLBase.requiresgradient(optimizer) &&
         !(optimizer isa Optimisers.AbstractRule)
     problems = String[]
-    if gradient_based && niter isa Integer && niter == 0
+    if gradient_based && niter isa Integer && niter == 0 && !_postfit_stationary(g, z)
         push!(problems, "the optimizer made zero iterations, so the returned parameters are the start values (a NaN gradient at the start, e.g. from a truncated random-effect distribution, has this effect; Laplace/FOCEI accept `nan_recovery = :fd`)")
     elseif gradient_based && f !== nothing
         msg = with_logger(NullLogger()) do
@@ -3925,6 +3925,17 @@ function _postfit_converged(
     isempty(problems) && return converged
     @warn "$(label): the optimizer reported success, but $(join(problems, "; ")). The fit is marked as not converged."
     return false
+end
+
+# Zero iterations from a stationary start is a converged fit; without a gradient it is unknown.
+function _postfit_stationary(g, z)
+    (g === nothing || z === nothing) && return false
+    gz = try
+        with_logger(() -> g(z), NullLogger())
+    catch
+        return false
+    end
+    return all(isfinite, gz) && maximum(abs, gz; init = 0.0) <= 1.0e-3
 end
 
 function _postfit_descent_problem(f, g, z, lb, ub)
