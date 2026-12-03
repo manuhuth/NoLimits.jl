@@ -58,6 +58,10 @@ end
     @test plot_observation_distributions(
         dm; individuals_idx = 1, obs_rows = 1, observables = :y
     ) !== nothing
+    # a user cache with a DataModel is not passed twice
+    @test plot_observation_distributions(
+        dm; cache = build_plot_cache(dm; cache_obs_dists = false), individuals_idx = 1, obs_rows = 1, observables = :y
+    ) !== nothing
     res = fit_model(dm, NoLimits.MLE(; optim_kwargs = (maxiters = 2,)))
     @test plot_observation_distributions(
         res; individuals_idx = 1, obs_rows = 1, observables = :y

@@ -401,7 +401,9 @@ end
 
 function plot_observation_distributions(dm::DataModel; kwargs...)
     constants_re = haskey(kwargs, :constants_re) ? kwargs[:constants_re] : NamedTuple()
-    cache = build_plot_cache(dm; constants_re = constants_re, cache_obs_dists = false)
+    cache = get(kwargs, :cache, nothing)
+    cache === nothing &&
+        (cache = build_plot_cache(dm; constants_re = constants_re, cache_obs_dists = false))
     res = FitResult(
         MLE(), FrequentistResult(NamedTuple(), 0.0, 0, NamedTuple(), NamedTuple()),
         FitSummary(
@@ -409,6 +411,6 @@ function plot_observation_distributions(dm::DataModel; kwargs...)
         ),
         FitDiagnostics((;), (;), (;), (;)), dm, (), NamedTuple()
     )
-    kw = Base.structdiff(values(kwargs), NamedTuple{(:constants_re,)})
+    kw = Base.structdiff(values(kwargs), NamedTuple{(:constants_re, :cache)})
     return plot_observation_distributions(res; dm = dm, cache = cache, kw...)
 end
