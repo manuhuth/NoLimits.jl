@@ -1622,6 +1622,20 @@ end
     for M in (NL.Laplace(), NL.FOCEI(), NL.SAEM())
         @test_throws "does not support discrete random-effect" fit_model(dm_pois, M)
     end
+
+    # Unsupported fit_model keywords are named up front, not a raw MethodError (#465).
+    @test_throws r"unsupported keyword .optim_kwargs. for Laplace.*constructor" fit_model(
+        dm, NL.Laplace(); optim_kwargs = (; maxiters = 5)
+    )
+    @test_throws r"unsupported keyword .bogus. for GHQuadrature" fit_model(
+        dm, NL.GHQuadrature(level = 2); bogus = 1
+    )
+    @test_throws r"unsupported keyword .constant. for MLE" fit_model(
+        dm, NL.MLE(); constant = (a = 1.0,)
+    )
+    @test_throws r"MLE does not support .constants_re." fit_model(
+        dm, NL.MLE(); constants_re = (η = Dict(1 => 0.5),)
+    )
 end
 
 @testset "NaN outer gradient from a truncated RE is not reported as converged" begin

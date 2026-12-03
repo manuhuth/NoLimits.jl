@@ -3590,6 +3590,7 @@ function fit_model(
         _validate_re_continuous(dm, string(nameof(typeof(_base_method(method)))))
     get(kwargs, :re_0, nothing) === nothing || _base_method(method) isa Union{SAEM, MCEM} ||
         error("re_0 is supported only by SAEM and MCEM; got $(nameof(typeof(method))).")
+    _check_fit_kwargs(dm, method, args, kwargs)
     _warn_degenerate_soft_trees(dm, get(kwargs, :theta_0_untransformed, nothing))
     try
         if pooled_init === false
@@ -3608,6 +3609,37 @@ function fit_model(
         unwrapped = _nl_unwrap_exception(e)
         unwrapped === e ? rethrow() : throw(unwrapped)
     end
+end
+
+# A typo or a method option passed to `fit_model` otherwise fails as a multi-screen
+# "unsupported keyword" MethodError from the estimator (#465). Methods that slurp
+# `kwargs...` (MCMC, VI) are not checked.
+function _check_fit_kwargs(dm::DataModel, method, args, kwargs::NamedTuple)
+    m = _base_method(method)
+    f = m isa GHQuadrature ? _fit_model_scalar : _fit_model
+    decl = try
+        Base.kwarg_decl(which(f, Tuple{typeof(dm), typeof(m), map(typeof, args)...}))
+    catch
+        return nothing
+    end
+    any(k -> endswith(string(k), "..."), decl) && return nothing
+    name = nameof(typeof(m))
+    for k in keys(kwargs)
+        k in decl && continue
+        hint = if k in (:optim_kwargs, :optimizer, :adtype, :lb, :ub, :ignore_model_bounds)
+            " `$(k)` is an option of the method: pass it to the constructor, e.g. `$(name)(; $(k) = ...)`."
+        elseif k === :constants_re
+            " $(name) does not support `constants_re`."
+        else
+            ""
+        end
+        throw(
+            ArgumentError(
+                "fit_model: unsupported keyword `$(k)` for $(name).$(hint) Supported keywords: $(join(sort(string.(decl)), ", "))."
+            )
+        )
+    end
+    return nothing
 end
 
 # Type-stable varying-covariate row construction. Building rows from
