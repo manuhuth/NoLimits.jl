@@ -282,6 +282,21 @@ end
     @test occursin("theta_0_untransformed.priors", sprint(showerror, err))
 end
 
+@testset "MCMC runs several chains via turing_kwargs.n_chains (#495)" begin
+    res = fit_model(
+        fx_nore_prior_dm(),
+        NoLimits.MCMC(;
+            sampler = MH(), turing_kwargs = (n_samples = 10, n_chains = 2, progress = false)
+        );
+        rng = MersenneTwister(1)
+    )
+    @test size(NoLimits.get_chain(res), 3) == 2
+    @test all(isfinite, NoLimits.get_params(res; scale = :untransformed))
+    uq = compute_uq(res; method = :chain, mcmc_draws = 10, rng = MersenneTwister(2))
+    @test get_uq_parameter_names(uq) == [:a, :b, :σ]
+    @test_throws ErrorException NoLimits.MCMC(turing_kwargs = (n_chains = 0,))
+end
+
 @testset "MCMC rejects penalty terms" begin
     @test_throws ErrorException fit_model(
         fx_nore_prior_dm(), NoLimits.MCMC(); penalty = (a = 1.0,)

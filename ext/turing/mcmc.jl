@@ -560,7 +560,13 @@ function NoLimits._mcmc_fit_impl(
     sampler_defaults = _mcmc_sampler_defaults(sampler)
     n_samples = get(method.turing_kwargs, :n_samples, sampler_defaults.n_samples)
     n_adapt = get(method.turing_kwargs, :n_adapt, sampler_defaults.n_adapt)
-    turing_kwargs = Base.structdiff(method.turing_kwargs, (n_samples = 0, n_adapt = 0))
+    # Several chains go through Turing's multi-chain method (#495).
+    n_chains = Int(get(method.turing_kwargs, :n_chains, get(method.turing_kwargs, :nchains, 1)))
+    parallel = get(method.turing_kwargs, :parallel, MCMCSerial())
+    turing_kwargs = Base.structdiff(
+        method.turing_kwargs,
+        (n_samples = 0, n_adapt = 0, n_chains = 0, nchains = 0, parallel = 0)
+    )
     haskey(turing_kwargs, :progress) ||
         (turing_kwargs = merge(turing_kwargs, (progress = method.progress,)))
     haskey(turing_kwargs, :verbose) ||
@@ -582,8 +588,9 @@ function NoLimits._mcmc_fit_impl(
                     for n in free_names
             )
         )
+        init = DynamicPPL.InitFromParams(init_nt)
         turing_kwargs = merge(
-            turing_kwargs, (initial_params = DynamicPPL.InitFromParams(init_nt),)
+            turing_kwargs, (initial_params = n_chains == 1 ? init : fill(init, n_chains),)
         )
     elseif theta_0_untransformed !== nothing && haskey(turing_kwargs, :initial_params)
         @debug "theta_0_untransformed ignored because turing_kwargs already specifies initial_params."
@@ -606,7 +613,13 @@ function NoLimits._mcmc_fit_impl(
             "MCMC: $(nameof(typeof(sampler))) needs n_samples >= 2 (or n_adapt >= 1 with NUTS). Got n_samples = $(n_samples), n_adapt = 0."
         )
     )
-    chain = Turing.sample(rng, model, sampler, n_samples; adapt_kw..., turing_kwargs...)
+    chain = if n_chains == 1
+        Turing.sample(rng, model, sampler, n_samples; adapt_kw..., turing_kwargs...)
+    else
+        Turing.sample(
+            rng, model, sampler, parallel, n_samples, n_chains; adapt_kw..., turing_kwargs...
+        )
+    end
 
     # Turing discards the adaptation iterations before returning, so the retained chain
     # normally holds NO warmup rows. Everything downstream (posterior means, chain UQ,
