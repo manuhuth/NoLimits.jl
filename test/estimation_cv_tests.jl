@@ -439,6 +439,35 @@ end
     @test all(isnan, out[!, :loss])
 end
 
+# Zero-weight individuals are out of the objective and must not enter the EBE SD.
+@testset "compute_shrinkage skips zero-weight levels" begin
+    df = DataFrame(
+        ID = repeat(1:12, inner = 3), t = repeat([0.0, 1.0, 2.0], 12),
+        y = 1.0 .+ repeat(randn(MersenneTwister(5), 12), inner = 3) .+ 0.3 .* randn(MersenneTwister(6), 36)
+    )
+    df.w = [i <= 6 ? 0.0 : 1.0 for i in df.ID]
+    dm = DataModel(_make_re_model(), df; primary_id = :ID, time_col = :t, weights = :w)
+    r = fit_model(dm, NoLimits.Laplace())
+    _, lv, vals = NoLimits._re_level_values(dm, r, :η)
+    sh = NoLimits.compute_shrinkage(r).η
+    @test sh.eta_std ≈ std(vals[lv .> 6])
+    @test sh.shrinkage ≈ 1 - std(vals[lv .> 6])
+end
+
+# A test fold of zero-weight individuals is skipped; a training fold without positive
+# weight raises an error that names the fold.
+@testset "fit_cv folds without positive weight" begin
+    df = _make_df()
+    df.w = [i <= 2 ? 0.0 : 1.0 for i in df.ID]
+    dm = DataModel(_make_re_model(), df; primary_id = :ID, time_col = :t, weights = :w)
+    zero_rows = findall(<=(2), df.ID)
+    rest = setdiff(1:nrow(df), zero_rows)
+    res = fit_cv(CVSpec(dm, [rest], [zero_rows], :id, 1), NoLimits.Laplace())
+    @test isnan(res.fold_results[1].test_loglikelihood)
+    @test nrow(res.obs_scores) == 0
+    @test_throws ArgumentError fit_cv(CVSpec(dm, [zero_rows], [rest], :id, 1), NoLimits.Laplace())
+end
+
 # A fold without any observed outcome keeps a NaN total; the others still aggregate.
 @testset "fit_cv fold with nothing to score" begin
     df = DataFrame(

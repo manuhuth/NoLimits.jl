@@ -133,6 +133,14 @@ function _cv_train_dm(cv_spec::CVSpec, f::Int, eval_rows::Vector{Int})
     return _rebuild_dm(dm_ref, df)
 end
 
+# A DataModel needs one individual with positive weight of each kind; fold rows that
+# lack one cannot be rebuilt.
+function _cv_rows_unweighted(dm::DataModel, rows::Vector{Int})
+    get_weights(dm) === nothing && get_likelihood_weights(dm) === nothing && return false
+    inds = unique(dm.id_index[id] for id in _get_col(get_df(dm), get_primary_id(dm))[rows])
+    return all(i -> _ind_weight(dm, i) == 0, inds) || all(i -> _ind_lik_weight(dm, i) == 0, inds)
+end
+
 # Pinned levels a fold's training rows lack have nothing to pin there (expects
 # `constants_re` already normalized against the full data).
 function _cv_fold_constants_re(dm_train::DataModel, constants_re::NamedTuple)
@@ -931,6 +939,12 @@ function fit_cv(
             (rows, BitVector(r ∈ test_set for r in rows))
         else
             (cv_spec.test_rows[f], nothing)
+        end
+        _cv_rows_unweighted(dm_ref, cv_spec.train_rows[f]) &&
+            throw(ArgumentError("fit_cv: the training set of fold $f has no individual with positive weight."))
+        if _cv_rows_unweighted(dm_ref, eval_rows)
+            @warn "fit_cv: fold $f holds only zero-weight test individuals and is not scored."
+            return CVFoldResult{Nothing}(f, NaN, DataFrame(fold = Int[]), nothing)
         end
         dm_test = _rebuild_dm(dm_ref, eval_rows)
         dm_train = _cv_train_dm(cv_spec, f, eval_rows)

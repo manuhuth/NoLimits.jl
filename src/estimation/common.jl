@@ -5156,6 +5156,9 @@ the identity; for all other univariate distributions the linear deviation from t
 population mean is used. Random effects whose distribution has no analytic mean/standard
 deviation (e.g. `NormalizingPlanarFlow`) are omitted from the result with a warning.
 
+Levels whose individuals all have weight `0` (batch or likelihood weights) are left out:
+they do not enter the objective, so their EBEs carry no information.
+
 A value near 0 indicates that EBEs carry individual information. Values above 0.3–0.4
 signal that EBEs are pulled toward the population mean and should not be interpreted as
 individual estimates.
@@ -5168,6 +5171,15 @@ individual estimates.
 A `NamedTuple` mapping each RE name to a `NamedTuple` with fields
 `shrinkage`, `eta_std`, and `sigma`.
 """
+# Summed weight w·v of the individuals carrying each level of `re`.
+function _re_level_weight_sums(dm::DataModel, re::Symbol)
+    w = Dict{Any, Float64}()
+    for (i, ind) in enumerate(get_individuals(dm)), lvl in getfield(get_re_groups(ind), re)
+        w[lvl] = get(w, lvl, 0.0) + _ind_wv(dm, i)
+    end
+    return w
+end
+
 function compute_shrinkage(
         res::FitResult;
         dm::Union{Nothing, DataModel} = nothing,
@@ -5184,6 +5196,7 @@ function compute_shrinkage(
     dists_builder = create_random_effect_distribution(get_random(get_model(dm_use)))
     model_funs = get_model_funs(get_model(dm_use))
     helpers = get_helper_funs(get_model(dm_use))
+    weighted = get_weights(dm_use) !== nothing || get_likelihood_weights(dm_use) !== nothing
 
     pairs = Pair{Symbol, NamedTuple}[]
     for re in re_names
@@ -5197,12 +5210,14 @@ function compute_shrinkage(
         end
         isempty(levels) && continue
         reps = _re_level_representatives(dm_use, re, levels)
+        wsum = weighted ? _re_level_weight_sums(dm_use, re) : nothing
 
         etas = Float64[]
         sigma = NaN
         valid = true
 
         for i in eachindex(levels)
+            wsum === nothing || get(wsum, levels[i], 1.0) > 0 || continue
             ind = get_individuals(dm_use)[reps[i]]
             ebe = Float64(ebes[i])
             isfinite(ebe) || continue
