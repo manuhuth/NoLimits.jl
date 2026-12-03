@@ -296,6 +296,16 @@ let
         end
     end
 
+    # A penalty on a parameter fixed by constants is dropped with a warning (#465).
+    @testset "penalty on a constant is ignored" begin
+        m = NoLimits.MLE()
+        r0 = fit_model(dm, m; constants = (a = 0.5,))
+        r1 = @test_logs (:warn, r"fixed through constants are ignored") match_mode = :any fit_model(
+            dm, m; constants = (a = 0.5,), penalty = (a = 100.0,)
+        )
+        @test NoLimits.get_objective(r1) ≈ NoLimits.get_objective(r0)
+    end
+
     # #169: invalid overrides report themselves at call time, not as a raw DomainError /
     # FieldError from deep inside the objective.
     @testset "override validation" begin

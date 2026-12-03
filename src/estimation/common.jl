@@ -1046,6 +1046,17 @@ function _warn_constants_outside_bounds(fe::FixedEffects, constants::NamedTuple)
     return nothing
 end
 
+# A penalty on a parameter fixed by constants only shifts the objective; drop it (#465).
+function _drop_constant_penalties(kwargs::NamedTuple)
+    pen = get(kwargs, :penalty, NamedTuple())
+    con = get(kwargs, :constants, NamedTuple())
+    (pen isa NamedTuple && con isa NamedTuple) || return kwargs
+    both = Tuple(k for k in keys(pen) if haskey(con, k))
+    isempty(both) && return kwargs
+    @warn "Penalties on parameters fixed through constants are ignored." parameters = collect(both)
+    return merge(kwargs, (penalty = Base.structdiff(pen, NamedTuple{both}),))
+end
+
 # `extra_objective` is called as `f(θu)`; a non-callable or wrong-arity value used to
 # surface as a bare MethodError from inside the objective, with no mention of the option
 # it came from (#218).
@@ -3627,6 +3638,7 @@ function fit_model(
         _validate_theta_0(dm, kwargs.theta_0_untransformed)
     end
     _validate_fit_overrides(dm, kwargs)
+    kwargs = _drop_constant_penalties(kwargs)
     _base_method(method) isa MCMC ||
         _validate_re_continuous(dm, string(nameof(typeof(_base_method(method)))))
     get(kwargs, :re_0, nothing) === nothing || _base_method(method) isa Union{SAEM, MCEM} ||
