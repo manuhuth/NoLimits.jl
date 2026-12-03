@@ -163,6 +163,24 @@ function _wald_closed_form_natural_vcov(
     return Matrix{Float64}(0.5 .* (Vn2 .+ Vn2'))
 end
 
+# A :log/:logit coordinate whose transformed SE exceeds 10 sits at the boundary of its
+# support (e.g. an RE SD estimated near zero). Its natural-scale moments from the draws are
+# meaningless (an SE of 1e146 in #461), so they become NaN; the closed-form interval stays.
+function _wald_support_boundary!(Vn::Matrix{Float64}, se_t, active_kinds, active_names)
+    out = Symbol[]
+    for j in eachindex(active_kinds)
+        k = active_kinds[j]
+        (j <= size(Vn, 1) && (k === :log || k === :logit || k isa Logit) && se_t[j] > 10) ||
+            continue
+        push!(out, active_names[j])
+        Vn[j, :] .= NaN
+        Vn[:, j] .= NaN
+    end
+    isempty(out) ||
+        @warn "Wald UQ: parameter(s) $(join(out, ", ")) sit at the boundary of their support (standard error above 10 on the transformed scale). Their natural-scale variances are set to NaN; use method = :profile for these parameters." parameters = out
+    return out
+end
+
 # Shared Wald finalize tail: project the raw covariance to PSD, draw from the Gaussian
 # approximation, map draws back to the natural scale, extend any stickbreak coordinates,
 # and assemble the UQResult. `extra_diag` carries method-specific diagnostics (e.g.
@@ -248,6 +266,7 @@ function _finalize_wald_uqresult(
     ]
     Vn_use = _cov_from_draws(all(Vn_rows) ? Vn_src : Vn_src[Vn_rows, :])
     Vn_use = _wald_closed_form_natural_vcov(Vn_use, est_t, Vt, active_kinds)
+    at_boundary = _wald_support_boundary!(Vn_use, se_t, active_kinds, active_names)
     # Fewer than two usable draws leaves the sampled moments undefined. The closed forms
     # above still fill the :identity and :log coordinates exactly; the rest would read as
     # zero uncertainty, which is a lack of samples, not certainty (#338).
@@ -270,6 +289,7 @@ function _finalize_wald_uqresult(
             n_draws_nonfinite_natural = n_nonfinite,
             n_active_parameters = length(active_idx),
             coordinate_transforms = active_kinds,
+            at_support_boundary = at_boundary,
         ),
         vcov_diag
     )

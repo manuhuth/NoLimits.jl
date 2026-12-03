@@ -210,6 +210,16 @@ const _UQE_FLOW_MAP_CONSTANTS = (ψ = _UQE_FLOW_MAP_θ0.ψ,)
     fq = x -> 100.0 + 0.5 * ((x[1] - 962.0) / 28.0)^2
     @test isapprox(NoLimits._profile_auto_width(fq, [962.0], 1, 100.0, 3.0), 280.0; rtol = 1.0e-6)
     @test NoLimits._profile_auto_width(x -> 0.0, [1.0], 1, 0.0, 3.0) == 3.0
+    # A log-scale coordinate with transformed SE above 10 is at its support boundary:
+    # natural moments become NaN instead of a draw covariance (#461).
+    Vn = [1.0 0.1; 0.1 1.0e292]
+    out = @test_logs (:warn, r"boundary of their support") NoLimits._wald_support_boundary!(
+        Vn, [0.2, 2.7e4], [:identity, :log], [:β, :ω]
+    )
+    @test out == [:ω]
+    @test isnan(Vn[2, 2]) && isnan(Vn[1, 2])
+    @test Vn[1, 1] == 1.0
+    @test isempty(NoLimits._wald_support_boundary!(ones(1, 1), [20.0], [:identity], [:a]))
 end
 
 @testset "UQ edge: MLE/MAP/profile/mcmc_refit with vector FE + NN/SoftTree/Spline" begin
