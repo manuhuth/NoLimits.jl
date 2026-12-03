@@ -685,6 +685,17 @@ function _fit_model_scalar(
         θ_const_t_vec, free_idx, ComponentArrays.getdata(θ_hat_t_free), axs_full
     )
     θ_hat_u = inv_transform(θ_hat_t)
+    niter = hasproperty(sol, :stats) && hasproperty(sol.stats, :iterations) ?
+        sol.stats.iterations : missing
+    # Before the cold EB re-solve below, which discards the probe's warm state.
+    obj_z(z) = obj(z, nothing)
+    converged = _postfit_converged(
+        sol.retcode == SciMLBase.ReturnCode.Success, string(nameof(typeof(method))), dm,
+        opt_use; niter = niter, f = mb === nothing ? obj_z : nothing,
+        g = z -> ForwardDiff.gradient(obj_z, z), z = sol.u,
+        lb = use_bounds ? lb_z : nothing, ub = use_bounds ? ub_z : nothing,
+        θt_start = θ0_free_t, θt_hat = θ_hat_t
+    )
 
     # ── Post-hoc EB mode finding (for get_random_effects) ────────────────────
     # Cold-solve the modes at θ̂: a warm start returns the stale residual of whichever θ
@@ -718,7 +729,7 @@ function _fit_model_scalar(
         _warn_nonfinite_fit(dm, θ_hat_u, string(nameof(typeof(method))))
     summary = FitSummary(
         final_obj,
-        sol.retcode == SciMLBase.ReturnCode.Success,
+        converged,
         FitParameters(θ_hat_t, θ_hat_u),
         NamedTuple()
     )
@@ -726,8 +737,6 @@ function _fit_model_scalar(
         (;), (optimizer = method.optimizer,),
         (retcode = sol.retcode,), NamedTuple()
     )
-    niter = hasproperty(sol, :stats) && hasproperty(sol.stats, :iterations) ?
-        sol.stats.iterations : missing
     raw = hasproperty(sol, :original) ? sol.original : sol
     result = GHQuadratureResult(
         sol, final_obj, niter, raw, rule_check,

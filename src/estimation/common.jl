@@ -3896,8 +3896,104 @@ function _warn_nonfinite_fit(dm::DataModel, θu, label::AbstractString)
     end
     culprit = isempty(ids) ? "" :
         " Individual(s) with a -Inf log-likelihood contribution at the returned parameters ($(get_primary_id(dm))): $(join(ids, ", "))."
-    @warn "$(label): the objective never became finite, so the optimizer saw a constant value everywhere and stopped without moving. The returned parameters are the starting values, NOT estimates.$(culprit) Check for observations large enough to overflow the residual, and for out-of-domain `log`/`sqrt`/`^` in @formulas or @DifferentialEquation."
+    @warn "$(label): the objective never became finite, so the optimizer saw a constant value everywhere and stopped without moving. The returned parameters are the starting values, NOT estimates.$(culprit) Check for observations large enough to overflow the residual, observations outside the support of their outcome distribution, out-of-domain `log`/`sqrt`/`^` in @formulas or @DifferentialEquation, and a random-effect distribution whose mean is undefined at the start (FOCE). For Laplace/FOCEI, empirical Bayes modes on the support boundary of a bounded random-effect distribution, or an indefinite empirical Bayes Hessian, also make the objective infinite; GHQuadrature or an unbounded reparameterisation of the random effect avoids this."
     return nothing
+end
+
+# Post-fit checks that a Success retcode does not establish (bounded REs, data or weight
+# scale far from the start, saturated transforms). Returns the corrected `converged`.
+# `f`/`g` evaluate the objective and its gradient on the optimizer scale `z`.
+function _postfit_converged(
+        converged, label::AbstractString, dm::DataModel, optimizer;
+        niter = missing, f = nothing, g = nothing, z = nothing, lb = nothing, ub = nothing,
+        θt_start = nothing, θt_hat = nothing
+    )
+    converged === true || return converged
+    # Derivative-free and Optimisers.jl rules do not stop on a small gradient.
+    gradient_based = SciMLBase.requiresgradient(optimizer) &&
+        !(optimizer isa Optimisers.AbstractRule)
+    problems = String[]
+    if gradient_based && niter isa Integer && niter == 0
+        push!(problems, "the optimizer made zero iterations, so the returned parameters are the start values (a NaN gradient at the start, e.g. from a truncated random-effect distribution, has this effect; Laplace/FOCEI accept `nan_recovery = :fd`)")
+    elseif gradient_based && f !== nothing
+        msg = with_logger(NullLogger()) do
+            _postfit_descent_problem(f, g, z, lb, ub)
+        end
+        msg === nothing || push!(problems, msg)
+    end
+    θt_hat === nothing || append!(problems, _postfit_param_problems(dm, θt_start, θt_hat))
+    isempty(problems) && return converged
+    @warn "$(label): the optimizer reported success, but $(join(problems, "; ")). The fit is marked as not converged."
+    return false
+end
+
+function _postfit_descent_problem(f, g, z, lb, ub)
+    f0 = f(z)
+    isfinite(f0) || return nothing
+    gz = try
+        g(z)
+    catch
+        nothing
+    end
+    gz !== nothing && any(isnan, gz) &&
+        return "the gradient at the returned point is NaN (Laplace/FOCEI accept `nan_recovery = :fd`)"
+    tol = 1.0e-3 + 1.0e-8 * abs(f0)
+    fsafe(x) = try
+        f(x)
+    catch
+        Inf
+    end
+    # Coordinate-wise, without trusting the gradient: a location parameter left far from
+    # the data scale has a tiny gradient but a large decrease up to steps of ~1e6.
+    # A direction is followed while the objective does not rise, which includes a flat one
+    # (a saturated transform); a better basin beyond a ridge is not searched.
+    for i in eachindex(z), s in (-1.0, 1.0)
+        fprev = f0
+        for step in 10.0 .^ (-4:7)
+            zt = copy(z)
+            zt[i] += s * step
+            lb === nothing || (zt[i] = clamp(zt[i], lb[i], ub[i]))
+            ft = fsafe(zt)
+            ft < f0 - tol && return _postfit_descent_msg(f0 - ft)
+            isfinite(ft) || break
+            ft > fprev && break
+            fprev = ft
+        end
+    end
+    return nothing
+end
+
+_postfit_descent_msg(gain) = "the objective still decreases by $(round(gain; sigdigits = 3)) away from the returned point, so it is not a local minimum (check the data scale against the start values, or the size of the likelihood weights)"
+
+function _postfit_param_problems(dm::DataModel, θt_start, θt_hat)
+    problems = String[]
+    params = get_params(get_model(dm).fixed.fixed)
+    free = θt_start === nothing ? keys(params) : Tuple(propertynames(θt_start))
+    re_syms = _pooled_re_dist_syms(get_model(dm))
+    log_scalars = [
+        n for n in keys(params)
+            if getfield(params, n) isa RealNumber && getfield(params, n).scale === :log
+    ]
+    for n in free
+        p = getfield(params, n)
+        if p isa Union{ProbabilityVector, DiscreteTransitionMatrix} &&
+                p.scale in (:stickbreak, :stickbreakrows)
+            zmax = maximum(abs, getproperty(θt_hat, n); init = 0.0)
+            zmax > 30 &&
+                push!(problems, "stick-break coordinate(s) of $(n) saturated (|z| = $(round(zmax; sigdigits = 3)) > 30), where the gradient vanishes numerically and a probability is pinned near 0 or 1")
+        end
+        # An RE scale started near 0 sits on the pooled stationary point (gradient ~ ω²).
+        if θt_start !== nothing && n in re_syms && n in log_scalars
+            t0 = getproperty(θt_start, n)
+            t1 = getproperty(θt_hat, n)
+            others = [getproperty(θt_hat, m) for m in log_scalars if m != n && !(m in re_syms)]
+            isempty(others) && continue
+            if abs(t1 - t0) < log(2) && t1 < maximum(others) + log(1.0e-3)
+                push!(problems, "the random-effect scale $(n) = $(round(exp(t1); sigdigits = 3)) stayed at its start value, far below the other scale parameters; a start near zero is a stationary point of the marginal likelihood, so restart with a larger $(n)")
+            end
+        end
+    end
+    return problems
 end
 
 @inline function _reset_numeric_warnings!()

@@ -4241,15 +4241,30 @@ function _fit_laplace_family(
     # the fused AD objective (Optimisers.jl rules), which never evaluate it in Float64 and
     # would otherwise look like an infeasible fit.
     mb_ref[] = nothing
-    invalidate!()
-    fill!(ebe_cache.bstar_cache.has_bstar, false)
-    ebe_cache.warm = nothing   # AcceptedWarmStarts: the final solve is cold too
-    final_obj = obj_only(sol.u, nothing)
-
     # No feasible point was ever reached, so `sol.objective` is the infeasibility wall
     # and not a fit; the flat wall otherwise lets the optimizer report success (#247).
     infeasible_fit = wall_ref[] === nothing
     fitted = resolve_fitted_parameters(layout, _θt_from_z(sol.u))
+    niter = hasproperty(sol, :stats) && hasproperty(sol.stats, :iterations) ?
+        sol.stats.iterations : missing
+    # Runs before the cold re-solve below, which discards the probe's warm EB state.
+    obj_z(z) = obj_only(z, nothing)
+    function grad_z(z)
+        o, gr = obj_grad(z, nothing)
+        # `obj_grad` reports a NaN gradient (:backtrack) as Inf where `obj_only` is finite.
+        return isfinite(o) ? s_pc .* gr : fill(NaN, length(gr))
+    end
+    converged = _postfit_converged(
+        !infeasible_fit && sol.retcode == SciMLBase.ReturnCode.Success,
+        string(nameof(typeof(method))), dm, opt_use; niter = niter,
+        f = mb === nothing ? obj_z : nothing, g = grad_z, z = sol.u,
+        lb = use_bounds ? lb_z : nothing, ub = use_bounds ? ub_z : nothing,
+        θt_start = θ0_free_t, θt_hat = fitted.transformed
+    )
+    invalidate!()
+    fill!(ebe_cache.bstar_cache.has_bstar, false)
+    ebe_cache.warm = nothing   # AcceptedWarmStarts: the final solve is cold too
+    final_obj = obj_only(sol.u, nothing)
     # Post-hoc EBE diagnostic (#311): the whole approximation rests on these modes.
     infeasible_fit || _warn_ebe_grad_tol(
         ebe_cache, dm, batch_infos, fitted.untransformed, const_cache, ll_cache,
@@ -4259,7 +4274,7 @@ function _fit_laplace_family(
         _warn_nonfinite_fit(dm, fitted.untransformed, string(nameof(typeof(method))))
     summary = FitSummary(
         final_obj,
-        !infeasible_fit && sol.retcode == SciMLBase.ReturnCode.Success,
+        converged,
         fitted,
         infeasible_fit ?
             "The Laplace objective was infeasible at every parameter tried; the reported value is an infeasibility wall, not a marginal likelihood. Check starting values, and whether a bounded-support random-effect distribution puts empirical Bayes estimates outside its support." :
@@ -4268,8 +4283,6 @@ function _fit_laplace_family(
     diagnostics = FitDiagnostics(
         (;), (optimizer = method.optimizer,), (retcode = sol.retcode,), NamedTuple()
     )
-    niter = hasproperty(sol, :stats) && hasproperty(sol.stats, :iterations) ?
-        sol.stats.iterations : missing
     raw = hasproperty(sol, :original) ? sol.original : sol
     # `sol.u` is the preconditioned offset z, not θ (provenance only — the fitted
     # parameters live in `summary`, and serialization keeps just this vector).

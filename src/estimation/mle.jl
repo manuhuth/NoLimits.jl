@@ -210,15 +210,20 @@ function _fit_no_re(
     end
     isfinite(final_obj) ||
         _warn_nonfinite_fit(dm, fitted.untransformed, string(nameof(typeof(method))))
-    summary = FitSummary(
-        final_obj, sol.retcode == SciMLBase.ReturnCode.Success,
-        fitted, NamedTuple()
+    niter = hasproperty(sol, :stats) && hasproperty(sol.stats, :iterations) ?
+        sol.stats.iterations : missing
+    obj_z(z) = obj(z, nothing)
+    converged = _postfit_converged(
+        sol.retcode == SciMLBase.ReturnCode.Success, string(nameof(typeof(method))), dm,
+        opt_use; niter = niter, f = mb === nothing ? obj_z : nothing,
+        g = z -> ForwardDiff.gradient(obj_z, z), z = sol.u,
+        lb = use_bounds ? lb_z : nothing, ub = use_bounds ? ub_z : nothing,
+        θt_start = θ0_free_t, θt_hat = fitted.transformed
     )
+    summary = FitSummary(final_obj, converged, fitted, NamedTuple())
     diagnostics = FitDiagnostics(
         (;), (optimizer = method.optimizer,), (retcode = sol.retcode,), NamedTuple()
     )
-    niter = hasproperty(sol, :stats) && hasproperty(sol.stats, :iterations) ?
-        sol.stats.iterations : missing
     raw = hasproperty(sol, :original) ? sol.original : sol
     result = FrequentistResult(sol, final_obj, niter, raw, NamedTuple())
     return FitResult(

@@ -6,6 +6,7 @@ using Distributions
 using ForwardDiff
 using LinearAlgebra
 using Random
+import OptimizationOptimJL
 
 # Merged stickbreak coverage: parameter blocks, transforms, and UQ helpers.
 
@@ -711,4 +712,34 @@ end
         @test isapprox(sum(T_est[1, :]), 1.0; atol = 1.0e-6)
         @test isapprox(sum(T_est[2, :]), 1.0; atol = 1.0e-6)
     end
+end
+
+@testset "saturated stick-break fit is not reported as converged" begin
+    model = @Model begin
+        @fixedEffects begin
+            p = ProbabilityVector([1 / 3, 1 / 3, 1 / 3])
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @formulas begin
+            y ~ Categorical(p)
+        end
+    end
+    counts = [1500, 497, 3]
+    ys = vcat(fill(1, counts[1]), fill(2, counts[2]), fill(3, counts[3]))
+    df = DataFrame(ID = 1:length(ys), t = zeros(length(ys)), y = ys)
+    dm = DataModel(model, df; primary_id = :ID, time_col = :t)
+    r_ok = fit_model(dm, NoLimits.MLE())
+    @test NoLimits.get_converged(r_ok)
+    @test NoLimits.get_params(r_ok; scale = :untransformed).p ≈ counts ./ sum(counts) rtol = 1.0e-4
+    # Optim.BFGS overshoots one coordinate to z ≈ 24, where p₃ ≈ 1e-10 and progress stalls.
+    r_bfgs = @test_logs (:warn, r"not converged") match_mode = :any fit_model(
+        dm, NoLimits.MLE(optimizer = OptimizationOptimJL.Optim.BFGS())
+    )
+    @test NoLimits.get_converged(r_bfgs) === false
+    # |z| > 30 is flagged directly.
+    θt = ComponentArray(p = [1.1, 35.0])
+    @test any(occursin("stick-break", s) for s in NoLimits._postfit_param_problems(dm, nothing, θt))
+    @test isempty(NoLimits._postfit_param_problems(dm, nothing, ComponentArray(p = [1.1, 5.0])))
 end
