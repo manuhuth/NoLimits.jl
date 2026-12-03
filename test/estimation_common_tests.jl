@@ -830,6 +830,12 @@ end
         get_marginal_likelihood(res_g; level = 3, serialization = _INV_SER),
         ml2; rtol = 1.0e-8
     )
+    # Default level :auto starts at the fit's level and refines until two levels agree (#456).
+    ml_auto = @test_logs (:info, r"level = 3") match_mode = :any get_marginal_likelihood(
+        res_g; serialization = _INV_SER
+    )
+    @test isapprox(ml_auto, ml2; rtol = 1.0e-8)
+    @test_throws ArgumentError get_marginal_likelihood(res_g; level = :bogus)
 
     # Laplace: the accessor re-solves the EB modes instead of reusing the fit's, and
     # -½logdet(-H(b*)) is not stationary in b*, so the gap tracks the mode tolerance

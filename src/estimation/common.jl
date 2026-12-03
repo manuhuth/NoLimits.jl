@@ -3002,7 +3002,7 @@ function EBEOptions(;
 end
 
 """
-    get_loglikelihood_quadrature(dm, res; level=3, constants_re, ode_args, ode_kwargs,
+    get_loglikelihood_quadrature(dm, res; level=:auto, constants_re, ode_args, ode_kwargs,
                                   serialization, ebe_options, rng, jitter,
                                   mc_integrator, fallback) -> Float64
 
@@ -3032,7 +3032,11 @@ Laplace, FOCEI, VEM, SAEM, MCEM, GHQuadrature.
   returns the exact marginal log-likelihood for these methods (no random effects).
 
 # Keyword Arguments
-- `level`: Smolyak accuracy level (default 3). Same as in `GHQuadrature`.
+- `level`: Smolyak accuracy level. The default `:auto` starts at the level of a
+  `GHQuadrature` fit (otherwise at the `GHQuadrature(level = :auto)` base level, 3, or 5
+  for bounded random effects of dimension up to 3) and raises it by one until two
+  successive levels agree within 0.01 nats; the level used is reported with `@info`.
+  An integer or a `NamedTuple` fixes the level as in `GHQuadrature`.
 - `constants_re`: fixes specific RE levels on the natural scale.
 - `ode_args`, `ode_kwargs`: forwarded to the ODE solver.
 - `serialization`: `EnsembleThreads()` (default) parallelizes over batches;
@@ -3053,7 +3057,7 @@ Laplace, FOCEI, VEM, SAEM, MCEM, GHQuadrature.
 function get_loglikelihood_quadrature(
         dm::DataModel,
         res::FitResult;
-        level::Union{Integer, NamedTuple, AbstractDict} = 3,
+        level::Union{Integer, NamedTuple, AbstractDict, Symbol} = :auto,
         constants_re::Union{NamedTuple, AbstractDict} = NamedTuple(),
         ode_args::Tuple = (),
         ode_kwargs::Union{NamedTuple, AbstractDict} = NamedTuple(),
@@ -3067,6 +3071,16 @@ function get_loglikelihood_quadrature(
     )
     constants_re = _as_namedtuple(constants_re)
     ode_kwargs = _as_namedtuple(ode_kwargs)
+    if level isa Symbol
+        level === :auto || throw(ArgumentError("level must be :auto, an integer or a NamedTuple; got $(repr(level))."))
+        kw = (;
+            constants_re, ode_args, ode_kwargs, serialization, ebe_options,
+            seed, rng, jitter, mc_integrator, fallback,
+        )
+        mc_integrator === nothing ||
+            return get_loglikelihood_quadrature(dm, res; kw..., level = 3)
+        return _quadrature_auto_level(dm, res, kw)
+    end
     level = _as_namedtuple(level)
     # Same normalization as the estimator path, so `Int8(3)`/`UInt(3)`/`3` all agree.
     level = _check_ghq_level(level)
@@ -3220,7 +3234,7 @@ end
 
 function get_loglikelihood_quadrature(
         res::FitResult;
-        level::Union{Integer, NamedTuple, AbstractDict} = 3,
+        level::Union{Integer, NamedTuple, AbstractDict, Symbol} = :auto,
         constants_re::Union{NamedTuple, AbstractDict} = NamedTuple(),
         ode_args::Tuple = (),
         ode_kwargs::Union{NamedTuple, AbstractDict} = NamedTuple(),
@@ -3246,9 +3260,35 @@ function get_loglikelihood_quadrature(
     )
 end
 
+# Default level: refine from the base level until two successive levels agree within
+# `tol` nats (#456). Each level reuses the stored EB modes; the rng is copied per level.
+function _quadrature_auto_level(dm::DataModel, res::FitResult, kw; tol = 1.0e-2, max_steps = 10)
+    _, batch_infos, _ = _build_re_batch_infos(dm, _res_constants_re(res, kw.constants_re))
+    infos = [info for info in batch_infos if get_n_b(info) > 0]
+    fit_lvl = get_result(res) isa GHQuadratureResult ? _ghq_fit_level(res) : :auto
+    lvl = fit_lvl isa Integer ? Int(fit_lvl) :
+        maximum((_ghq_auto_level(dm, info) for info in infos); init = 3)
+    ll(l) = get_loglikelihood_quadrature(dm, res; kw..., rng = copy(kw.rng), level = l)
+    # same node budget at which _check_batch_grid_sizes starts warning
+    fits(l) = all(info -> _batch_grid_bound(dm, info, l) <= 10_000, infos)
+    prev = ll(lvl)
+    for _ in 1:max_steps
+        fits(lvl + 1) || break
+        cur = ll(lvl + 1)
+        lvl += 1
+        if cur == prev || abs(cur - prev) <= tol
+            @info "get_loglikelihood_quadrature: level = $(lvl) (levels $(lvl - 1) and $(lvl) agree within $(tol))."
+            return cur
+        end
+        prev = cur
+    end
+    @warn "get_loglikelihood_quadrature: successive levels did not agree within $(tol) up to level $(lvl); returning the level-$(lvl) value. Pass a larger `level` explicitly to refine further."
+    return prev
+end
+
 """
-    get_marginal_likelihood(dm, res; level = 3, kwargs...) -> Float64
-    get_marginal_likelihood(res; level = 3, kwargs...) -> Float64
+    get_marginal_likelihood(dm, res; level = :auto, kwargs...) -> Float64
+    get_marginal_likelihood(res; level = :auto, kwargs...) -> Float64
 
 Marginal log-likelihood of a fitted random-effects model, obtained by integrating
 the joint density over each individual's random-effect distribution with adaptive
