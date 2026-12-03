@@ -354,6 +354,7 @@ function simulate_data(
         serialization::SciMLBase.EnsembleAlgorithm = EnsembleSerial(),
         theta_untransformed = nothing
     )
+    _check_serialization(serialization)
     df = deepcopy(get_df(dm))
     θ = _resolve_sim_theta(dm, theta_untransformed)
     orig_types = _widen_sim_cols!(df, get_obs_cols(dm))

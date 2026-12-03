@@ -171,6 +171,7 @@ function compute_uq(
     end
     level_use = _validate_level(level)
     n_draws >= 1 || error("n_draws must be >= 1.")
+    serialization === nothing || _check_serialization(serialization)
     _validate_uq_options(
         res; fd_abs_step = fd_abs_step,
         fd_rel_step = fd_rel_step, fd_max_tries = fd_max_tries,
