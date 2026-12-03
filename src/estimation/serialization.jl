@@ -183,6 +183,23 @@ function _strip_fitting_method(m::FittingMethod)
 end
 _strip_fitting_method(m::_SavedFittingMethod) = m  # idempotent
 
+_method_symbol(m::_SavedFittingMethod) = m.kind
+
+# Only kinds whose Wald path reads no method options give the live fit's result after
+# `load_fit`; the Laplace/FOCEI/GHQ Hessians, the MAP prior and SAEM/MCEM Louis
+# information dispatch on the original method type.
+function uq_family(m::_SavedFittingMethod)
+    m.kind === :mle && return :wald_no_re
+    m.kind === :vem && return :wald_re
+    m.kind in (:mcmc, :vi) && return :chain
+    throw(
+        ArgumentError(
+            "Wald UQ is not available for a $(uppercase(string(m.kind))) fit restored with load_fit: " *
+                "the original method options are not saved. Refit with the same method and call compute_uq on that fit."
+        )
+    )
+end
+
 # ─── Strip helpers ────────────────────────────────────────────────────────────
 
 # OptimizationSolution holds a `cache` field that contains the problem closure
@@ -213,11 +230,36 @@ function _build_saved_config(dm::DataModel)
     )
 end
 
+# JLD2 writes closures (e.g. a callback's condition) but cannot read them back.
+function _has_closure(x, depth::Int = 0)
+    depth > 8 && return false
+    if x isa Function
+        f = nameof(x)
+        m = parentmodule(x)
+        (isdefined(m, f) && getfield(m, f) === x) || return true
+    end
+    x isa AbstractArray{<:Number} && return false
+    (x isa Union{Tuple, NamedTuple, AbstractArray}) &&
+        return any(v -> _has_closure(v, depth + 1), x)
+    isstructtype(typeof(x)) || return false
+    return any(i -> isdefined(x, i) && _has_closure(getfield(x, i), depth + 1), 1:nfields(x))
+end
+
 function _strip_fit_kwargs(kw::NamedTuple)
     keep = (
         :constants, :constants_re, :penalty, :ode_args, :ode_kwargs, :theta_0_untransformed,
     )
     kept = NamedTuple(k => getfield(kw, k) for k in keep if haskey(kw, k))
+    if haskey(kept, :ode_kwargs)
+        bad = [k for k in keys(kept.ode_kwargs) if _has_closure(getfield(kept.ode_kwargs, k))]
+        isempty(bad) || @warn "save_fit: ode_kwargs $(join(bad, ", ")) contain closures, which cannot be loaded back; they are not saved."
+        okw = kept.ode_kwargs
+        kept = merge(kept, (; ode_kwargs = NamedTuple(k => getfield(okw, k) for k in keys(okw) if !(k in bad))))
+    end
+    if haskey(kept, :ode_args) && _has_closure(kept.ode_args)
+        @warn "save_fit: ode_args contain closures, which cannot be loaded back; they are not saved."
+        kept = merge(kept, (; ode_args = ()))
+    end
     ser_kind = haskey(kw, :serialization) ? _ensemble_to_symbol(kw.serialization) : :serial
     return merge(kept, (; serialization_kind = ser_kind))
 end
@@ -412,6 +454,11 @@ function _reconstruct_fit_kwargs(kw::NamedTuple)
     kept = NamedTuple(k => getfield(kw, k) for k in keep if haskey(kw, k))
     ser = _symbol_to_serialization(get(kw, :serialization_kind, :serial))
     return merge(kept, (; serialization = ser))
+end
+
+function _reconstruct_fit_kwargs(kw)
+    @warn "load_fit: the saved fit keyword arguments could not be read (an older file with closures in ode_kwargs?); using defaults."
+    return (; serialization = EnsembleSerial())
 end
 
 function _reconstruct_data_model(df, config::_SavedDataModelConfig, model)
