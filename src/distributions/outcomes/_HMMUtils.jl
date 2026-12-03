@@ -88,14 +88,15 @@ function _hmm_check_transition_matrix(M::AbstractMatrix, label = "transition_mat
         s = zero(eltype(M))
         for j in 1:n
             m = M[i, j]
+            # DomainError: an infeasible trial point scores -Inf instead of aborting a fit
             isfinite(m) ||
-                error("$(label)[$(i), $(j)] is $(m); transition probabilities must be finite.")
+                throw(DomainError(m, "$(label)[$(i), $(j)] is $(m); transition probabilities must be finite."))
             m >= 0 ||
-                error("$(label)[$(i), $(j)] is $(m); transition probabilities must be nonnegative.")
+                throw(DomainError(m, "$(label)[$(i), $(j)] is $(m); transition probabilities must be nonnegative."))
             s += m
         end
         isapprox(s, one(s); atol = _HMM_ROW_ATOL) ||
-            error("$(label) row $(i) sums to $(s); each row must sum to 1.")
+            throw(DomainError(s, "$(label) row $(i) sums to $(s); each row must sum to 1."))
     end
     return nothing
 end
@@ -112,24 +113,36 @@ function _hmm_check_generator_matrix(Q::AbstractMatrix, label = "transition_matr
                 DomainError(q, "$(label)[$(i), $(j)] is $(q); generator entries must be finite.")
             )
             i == j || q >= 0 ||
-                error("$(label)[$(i), $(j)] is $(q); off-diagonal generator rates must be nonnegative.")
+                throw(DomainError(q, "$(label)[$(i), $(j)] is $(q); off-diagonal generator rates must be nonnegative."))
             s += q
             scale = max(scale, abs(q))
         end
         # the relative term admits the rounding of `-(sum of rates)` at large rates
         isapprox(s, zero(s); atol = _HMM_ROW_ATOL + 1.0e-12 * scale) ||
-            error("$(label) row $(i) sums to $(s); each row of a continuous-time generator must sum to 0.")
+            throw(DomainError(s, "$(label) row $(i) sums to $(s); each row of a continuous-time generator must sum to 0."))
     end
     return nothing
 end
 
-# An observation impossible under every state leaves the posterior undefined (0/0). The
-# filter falls back to the propagated prior; the likelihood contribution is -Inf either
-# way, and a NaN posterior would poison every later row (#207).
-@inline function _hmm_normalize_posterior(u, prior)
-    s = sum(u)
-    (isfinite(s) && s > 0) || return [convert(eltype(u), p) for p in prior]
-    return [ui / s for ui in u]
+# log(p) for a state probability. Below 1e-150 the argument is first rescaled by an
+# exact power of two: nested-Dual second-order partials of log carry 1/p², which
+# underflows to -Inf there although the value is finite.
+@inline function _hmm_log(p)
+    v = _primal(p)
+    (v > 0 && v < 1.0e-150) || return log(p)
+    e = exponent(v)
+    h = -e ÷ 2
+    return log((p * exp2(h)) * exp2(-e - h)) + e * log(2.0)
+end
+
+# Posterior from per-state log weights lw (log prior + log emission) with
+# lse = _hmm_logsumexp(lw), normalized in log space so it survives emission
+# densities that all underflow. States beyond the logsumexp cutoff get exactly 0.
+# An observation impossible under every state keeps the prior (#207).
+@inline function _hmm_posterior_from_logs(lw, lse, prior)
+    T = typeof(lse)
+    isfinite(lse) || return [convert(T, p) for p in prior]
+    return [l - lse > -700.0 ? convert(T, exp(l - lse)) : zero(T) for l in lw]
 end
 
 # Quantile of the state-mixture: inf{y : cdf(y) >= p}. Averaging the per-state component

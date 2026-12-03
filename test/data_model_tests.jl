@@ -339,6 +339,13 @@ end
         primary_id = :ID, time_col = :t, evid_col = :EVID,
         amt_col = :AMT, rate_col = :RATE, cmt_col = :CMT
     )
+    # A repeated time at which the outcome is missing on one row is not a duplicate (F43).
+    df_dup_obs.y[1] = missing
+    @test_logs DataModel(
+        model, df_dup_obs;
+        primary_id = :ID, time_col = :t, evid_col = :EVID,
+        amt_col = :AMT, rate_col = :RATE, cmt_col = :CMT
+    )
 end
 
 # Shared valid model + df; only the DataModel(...) kwargs differ across the
@@ -682,6 +689,21 @@ end
     @test get_re_indices(dm, 1).η_year == [1, 2, 2]
     @test get_re_indices(dm, 2).η_year == [1, 3]
     @test get_re_indices(dm, 1; obs_only = false).η_year == [1, 2, 2]
+
+    # Event rows do not enter a non-ODE likelihood, so a level seen only on an event
+    # row must not turn an individual's RE into a vector (F33).
+    θ = get_θ0_untransformed(model.fixed.fixed)
+    df_ev = DataFrames.transform(df, :ID => (x -> 0) => :EVID, :ID => (x -> 0.0) => :AMT, :ID => (x -> 0.0) => :RATE, :ID => (x -> 1) => :CMT)
+    push!(df_ev, (ID = 2, YEAR = 2025, t = 2.0, y = 0.0, EVID = 1, AMT = 0.0, RATE = 0.0, CMT = 1))
+    dm_ev = DataModel(model, df_ev; primary_id = :ID, time_col = :t, evid_col = :EVID)
+    @test get_individual(dm_ev, 2).re_groups.η_year == [2020, 2022]
+    @test get_re_indices(dm_ev, 2; obs_only = false).η_year == [1, 3]
+    @test NoLimits.laplace_marginal(dm_ev, θ) ≈ NoLimits.laplace_marginal(dm, θ)
+
+    # A Union{Missing, Float64} time column without missing values is accepted and
+    # stored as Float64 (F28).
+    dm_m = DataModel(model, allowmissing(df, :t); primary_id = :ID, time_col = :t)
+    @test eltype(NoLimits.get_df(dm_m).t) === Float64
 end
 
 @testset "DataModel rejects year varying within individuals for ODE models" begin
@@ -1340,6 +1362,14 @@ end
         model_saveat, df_neg; primary_id = :ID, time_col = :t, t0 = -10.0
     )
     @test get_individual(dm_ok, 1).tspan[1] == -10.0
+
+    # Only observation rows are checked: a dose at t0 needs no earlier time (F20).
+    df_dose = DataFrame(
+        ID = 1, t = [0.0, 0.5, 1.0], EVID = [1, 0, 0], AMT = [1.0, 0.0, 0.0],
+        RATE = 0.0, CMT = 1, y = [missing, 1.0, 1.1]
+    )
+    dm_dose = DataModel(model_saveat, df_dose; primary_id = :ID, time_col = :t, evid_col = :EVID)
+    @test get_individual(dm_dose, 1).tspan == (0.0, 0.5)
 end
 
 @testset "DataModel errors on offsets below dynamic covariate support" begin
@@ -1639,6 +1669,13 @@ end
     )
     @test_throws ErrorException DataModel(
         model_used, df_used_missing; primary_id = :ID, time_col = :t
+    )
+    @test_throws "first at row 2" DataModel(
+        model_used, df_used_missing; primary_id = :ID, time_col = :t
+    )
+    # Without random effects there is no grouping column to infer primary_id from (F42).
+    @test_throws "without random effects" DataModel(
+        model_used, dropmissing(df_used_missing); time_col = :t
     )
 
     model_unused = @Model begin

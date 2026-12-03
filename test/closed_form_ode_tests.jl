@@ -64,6 +64,10 @@ end
     @test NoLimits._cf_expdd(p, q, Δ2) ≈ (exp(p * Δ2) - exp(q * Δ2)) / (p - q) rtol = 1.0e-12
     @test NoLimits._cf_expdd(-0.5, -0.5, 3.0) ≈ 3.0 * exp(-0.5 * 3.0) rtol = 1.0e-12
     @test NoLimits._cf_expdd(-0.5, -0.5 + 1.0e-10, 3.0) ≈ 3.0 * exp(-0.5 * 3.0) rtol = 1.0e-6
+    # Large |p - q|Δ: exp(mΔ) underflows while sinh overflows; must stay finite.
+    @test NoLimits._cf_expdd(-3.0, -0.1, 720.0) ≈ exp(-72.0) / 2.9 rtol = 1.0e-12
+    @test NoLimits._cf_expdd(-0.1, -3.0, 720.0) ≈ exp(-72.0) / 2.9 rtol = 1.0e-12
+    @test isfinite(ForwardDiff.derivative(p -> NoLimits._cf_expdd(p, -0.1, 720.0), -3.0))
 end
 
 @testset "closed-form eligibility detection" begin
@@ -280,4 +284,6 @@ end
     )
     dm = DataModel(mnl, _cf_diag2_df(); primary_id = :ID, time_col = :t)
     @test_throws ErrorException get_closed_form_plan(dm)
+    # every accepted mode is documented
+    @test occursin(":all", string(@doc set_solver_config))
 end

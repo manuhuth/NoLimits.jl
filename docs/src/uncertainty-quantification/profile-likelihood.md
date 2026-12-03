@@ -50,7 +50,7 @@ uq_profile = compute_uq(
 The following parameters govern the profile-likelihood algorithm and are exposed through `compute_uq`:
 
 - `profile_method` (default `:LIN_EXTRAPOL`): how the profiler proposes the next profile point. `:LIN_EXTRAPOL` extrapolates all parameters from the last two points, `:SINGLE_AXIS` extrapolates only the profiled parameter, and `:FIXED_STEP` disables adaptive stepping. The LikelihoodProfiler 0.x values `:CICO_ONE_PASS` and `:QUADR_EXTRAPOL` no longer exist and are rejected.
-- `profile_scan_width` (must be positive): search window around the point estimate, specified in transformed-coordinate units and subject to parameter bounds.
+- `profile_scan_width` (must be positive): search window around the point estimate, specified in transformed-coordinate units and subject to parameter bounds. The default `nothing` uses, per coordinate, the larger of 3.0 and ten conditional standard errors `1/sqrt(∂²f/∂x²)` from a finite-difference curvature at the estimate; the widths used are stored in the diagnostics as `profile_scan_widths`.
 - `profile_local_alg` (default `:LN_NELDERMEAD`): NLopt algorithm used to re-optimize the remaining parameters at each profile point. Derivative-free algorithms are required, since the profiled objective is evaluated without automatic differentiation.
 - `profile_max_iter`: maximum number of iterations for that inner optimizer.
 - `profile_ftol_abs`: absolute function tolerance for that inner optimizer.

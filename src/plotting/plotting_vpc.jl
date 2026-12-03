@@ -199,6 +199,8 @@ function _eta_vec_from_levels(dm::DataModel, level_vals::Dict{Symbol, Dict{Any, 
     return η_vec
 end
 
+_vpc_observed(y) = y isa Real && isfinite(y)
+
 function _simulate_obs(
         dm::DataModel,
         θ::ComponentArray,
@@ -213,7 +215,7 @@ function _simulate_obs(
     for (i, ind) in enumerate(get_individuals(dm))
         obs_rows = get_obs_rows(get_row_groups(dm))[i]
         x = _get_x_values(dm, ind, obs_rows, x_axis_feature)
-        sim_x[i] = Float64.(x)
+        y_obs = getfield(get_obs(get_series(ind)), obs_name)
         η_ind = η_vec[i]
         rowwise_re = _needs_rowwise_random_effects(dm, i; obs_only = true)
         sol_accessors = nothing
@@ -248,7 +250,11 @@ function _simulate_obs(
             # A multivariate draw is a vector; keep only the component this panel plots.
             vals[j] = marginal === nothing ? draw : draw[marginal]
         end
-        sim_vals[i] = vals
+        # Every row is simulated (HMM state propagation), but only rows where the plotted
+        # outcome is observed enter the bands, matching `_collect_observed_xy`.
+        keep = [_vpc_observed(_obs_component(yv, marginal)) for yv in y_obs]
+        sim_x[i] = Float64.(x[keep])
+        sim_vals[i] = vals[keep]
     end
     return sim_x, sim_vals
 end
@@ -269,7 +275,7 @@ function _representative_dist(dm::DataModel, obs_name::Symbol, x_axis_feature)
     end
     vary = _varying_at(dm, ind, 1, obs_rows[1])
     if get_de(get_model(dm)) === nothing && x_axis_feature !== nothing
-        vary = merge(vary, (t = 0.0,))
+        vary = merge(vary, _dense_vary(dm, 0.0))
     end
     η_row = _row_random_effects_at(dm, 1, 1, η_ind, rowwise_re; obs_only = true)
     obs = sol_accessors === nothing ?

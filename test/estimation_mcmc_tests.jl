@@ -28,6 +28,15 @@ using SciMLBase
     # A non-adaptive sampler must not carry a phantom warmup count: the stored number is
     # what later gets trimmed off the returned chain (#335).
     @test _TuringExt._mcmc_sampler_defaults(PG(5)).n_adapt == 0
+
+    # MCMC(adtype) reaches the sampler, or conflicts loudly with the sampler's own (F34).
+    rs = _TuringExt._mcmc_resolve_sampler
+    fd = Turing.ADTypes.AutoFiniteDiff()
+    @test rs(nothing, fd).adtype == fd
+    @test rs(nothing, nothing) isa NUTS
+    @test_throws ArgumentError rs(NUTS(0.8), fd)
+    @test rs(NUTS(0.8), Turing.AutoForwardDiff()) isa NUTS
+    @test (@test_logs (:warn, r"not used") rs(MH(), fd)) isa MH
     @test _TuringExt._mcmc_is_adaptive(NUTS())
     @test !_TuringExt._mcmc_is_adaptive(MH())
 end
@@ -150,6 +159,41 @@ end
 
     @test res isa FitResult
     @test NoLimits.get_chain(res) isa MCMCChains.Chains
+
+    # Two constants leave a one-variable chain, whose `Array` is a vector (F03).
+    res1 = fit_model(
+        fx_nore_prior_dm(),
+        NoLimits.MCMC(; sampler = MH(), turing_kwargs = (n_samples = 20, progress = false));
+        constants = (a = 0.2, b = 0.1), rng = MersenneTwister(2)
+    )
+    @test size(NoLimits._chain_array3(NoLimits.get_chain(res1))) == (20, 1, 1)
+    uq1 = compute_uq(res1; method = :chain, mcmc_draws = 10, rng = MersenneTwister(3))
+    @test get_uq_parameter_names(uq1) == [:σ]
+    @test NoLimits.summarize(res1) isa NoLimits.FitResultSummary
+end
+
+@testset "MCMC chain keys follow the flat-name order of PSD blocks (F03)" begin
+    fe = @fixedEffects begin
+        Ω = RealPSDMatrix([1.0 0.3 0.2; 0.3 2.0 0.1; 0.2 0.1 3.0]; scale = :cholesky)
+    end
+    @test NoLimits._chain_keys_for_free(fe, [:Ω]) ==
+        ["Ω[1,1]", "Ω[2,1]", "Ω[3,1]", "Ω[2,2]", "Ω[3,2]", "Ω[3,3]"]
+    @test NoLimits._flat_names_for_free(fe, [:Ω]) ==
+        [:Ω_1_1, :Ω_2_1, :Ω_3_1, :Ω_2_2, :Ω_3_2, :Ω_3_3]
+end
+
+@testset "MCMC/VI warn when the prior ignores declared bounds (F34)" begin
+    fe = @fixedEffects begin
+        β = RealVector([0.5, 0.5], lower = [0.0, 0.0], prior = MvNormal(zeros(2), I))
+        s = RealNumber(0.3, lower = 0.01, prior = Normal(0.5, 1.0))
+    end
+    @test_logs (:warn, r"bounds of β") (:warn, r"bounds of s") NoLimits._warn_if_scaled_params(fe)
+    fe_ok = @fixedEffects begin
+        u = RealNumber(0.3, lower = 0.0, upper = 1.0)
+        v = RealNumber(0.3, scale = :log, prior = LogNormal(0.0, 1.0))
+        w = RealNumber(0.3, prior = Normal(0.0, 1.0))
+    end
+    @test_logs NoLimits._warn_if_scaled_params(fe_ok)
 end
 
 @testset "MCMC fixed-effects-only rejects all constants" begin

@@ -875,3 +875,16 @@ end
         end
     end
 end
+
+@testset "Laplace/FOCEI constructor keyword validation (F41)" begin
+    for M in (NoLimits.Laplace, NoLimits.FOCEI)
+        @test_throws ArgumentError M(; multistart_n = -5)
+        @test_throws ArgumentError M(; multistart_k = -1)
+        @test_throws ArgumentError M(; multistart_max_rounds = 0)
+        @test_throws ArgumentError M(; inner_grad_tol = -1.0)
+        @test M(; multistart_n = 0, multistart_k = 0) isa M
+    end
+    @test_throws ArgumentError NoLimits.Laplace(; nan_recovery = true)
+    @test_throws ErrorException NoLimits.FOCEI(; jitter = -1.0)
+    @test_throws ErrorException NoLimits.FOCEI(; max_tries = 0)
+end

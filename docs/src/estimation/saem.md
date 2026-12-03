@@ -213,11 +213,11 @@ These arguments configure the MCMC sampling of random effects at each SAEM itera
   - Sampler used for the random-effect E-step.
   - Default: `SaemixMH()`. See [Samplers](#samplers) for all available options.
 - `turing_kwargs`
-  - Additional keyword arguments passed to Turing sampling calls (ignored for `SaemixMH` and `AdaptiveNoLimitsMH`).
+  - Additional keyword arguments passed to Turing sampling calls (ignored for `SaemixMH` and `AdaptiveNoLimitsMH`). `n_samples` is set by `mcmc_steps`, so a value given here is overridden.
 - `mcmc_steps`
   - Number of MCMC samples drawn per iteration.
   - Default: `nothing`. For `SaemixMH` (the default sampler) this resolves at fit time to `max(1, cld(n_b, 3))` sweeps, where `n_b` is the number of random-effect dimensions of the largest batch (one sweep per three dimensions, so batches with at most three dimensions use one sweep). For any other sampler it resolves to `80`.
-  - If `mcmc_steps <= 0`, SAEM falls back to `turing_kwargs[:n_samples]` (or `1`).
+  - Must be at least `1`.
 - `warm_start`
   - When `true`, reuses latent-state sampler state between iterations where available.
 
@@ -238,7 +238,7 @@ SAEM uses the SciML [Optimization.jl](https://docs.sciml.ai/Optimization/stable/
 
 ### Automatic Centering
 
-When a fixed effect and a random effect enter the model only through their sum, the likelihood is invariant under `a → a + δ`, `η → η - δ`, and plain SAEM moves slowly along this ridge. SAEM detects such pairs automatically and, after every M-step that is not skipped (γ > 0, and no RE annealing via `anneal_to_fixed` active), shifts the fixed effect by `δ`, the mean over levels and chains of `η` minus its prior mean, and the stored random-effect samples by `-δ`. The estimand is unchanged; only the iteration path changes. The detected pairs are reported in an `@info` message at the start of the fit. There is no option to disable it.
+When a fixed effect and a random effect enter the model only through their sum, the likelihood is invariant under `a → a + δ`, `η → η - δ`, and plain SAEM moves slowly along this ridge. SAEM detects such pairs automatically and, after every M-step that is not skipped (γ > 0, and no RE annealing via `anneal_to_fixed` active), shifts the fixed effect by `δ`, the mean over levels and chains of `η` minus its prior mean, and the stored random-effect samples by `-δ`. The estimand is unchanged; only the iteration path changes. The detected pairs are reported in an `@info` message at the start of the fit. A fixed effect with a `penalty` or a finite user `lb`/`ub`, a random effect with levels pinned by `constants_re`, and any fit with an `extra_objective` are not centered.
 
 A pair `(a, η)` qualifies when `η` has a `Normal` or `MvNormal` distribution, `a` is a free scalar fixed effect that does not appear in any random-effect distribution, and in `@formulas`/`@preDifferentialEquation` both occur only as the two arguments of the same sum `a + η` (or `a + η[k]`), never in `@DifferentialEquation` or `@initialDE`. For a vector random effect, every component must be paired. `a` must either be on the identity scale and unbounded (additive shift), or on the log scale with lower bound 0 and appear as `a * exp(η)` (the shift is applied to `log a`).
 
@@ -299,7 +299,7 @@ where `k2 = iter - sa_burnin_iters - sa_phase1_iters`.
 
 ### Multi-Chain E-step
 
-Running multiple independent MCMC chains per batch and averaging their samples before the SA update reduces variance in the E-step at the cost of proportionally more likelihood evaluations.
+Running multiple independent MCMC chains per batch and using the samples of every chain in the sufficient statistics (the chains are not averaged, which would shrink the RE variances) reduces variance in the E-step at the cost of proportionally more likelihood evaluations.
 
 - `n_chains::Int = 1`: number of MCMC chains run per batch per iteration.
 - `auto_small_n_chains::Bool = true`: automatically increases `n_chains` for small datasets so that the total number of E-step samples (`n_batches × n_chains`) reaches `small_n_chain_target`. Useful when the dataset has few individuals and few batches.
@@ -311,11 +311,11 @@ After each M-step, scalar variance and SD parameters for RE distributions can be
 
 The floor starts at `alpha × initial_value` and decays to zero over `sa_anneal_iters` iterations, which by default matches the SA stabilization length `t0`.
 
-- `sa_anneal_targets::NamedTuple = NamedTuple()`: explicit mapping of fixed-effect name to `alpha` value, e.g., `(; τ = 0.9)`. When empty, targets are auto-detected from `re_cov_params` for the Gaussian RE families (Normal, LogNormal, and their multivariate diagonal-covariance forms MvNormal, MvLogNormal, MvLogitNormal). For multivariate covariances the floor is applied per diagonal entry.
+- `sa_anneal_targets::NamedTuple = NamedTuple()`: explicit mapping of fixed-effect name to `alpha` value, e.g., `(; τ = 0.9)`. When empty, targets are auto-detected from `re_cov_params` for the Gaussian RE families (Normal, LogNormal, and their multivariate diagonal-covariance forms MvNormal, MvLogNormal, MvLogitNormal). For multivariate covariances the floor is applied per diagonal entry; off-diagonal entries are not clamped. `alpha = 0` disables the floor.
 - `sa_anneal_schedule::Symbol = :exponential`: shape of the floor decay.
   - `:exponential`: `floor = alpha × init × exp(-3 × frac)`.
   - `:linear`: `floor = alpha × init × (1 - frac)`.
-- `sa_anneal_iters = nothing`: number of iterations over which the floor is active. Defaults to `nothing`, which resolves to `t0` (the SA stabilization length). Pass an explicit `0` to fall back to `0.3 × maxiters`.
+- `sa_anneal_iters = nothing`: number of iterations over which the floor is active. Defaults to `nothing`, which resolves to `t0` (the SA stabilization length). Must be at least `1`.
 - `sa_anneal_alpha::Float64 = 0.95`: fraction of the initial parameter value used as the starting floor (auto-detection mode only; explicit `sa_anneal_targets` carry their own alpha per entry).
 - `sa_anneal_fn`: reserved for future use (not active).
 
@@ -339,7 +339,7 @@ At each iteration past the SA stabilization phase (and outside any active SA var
 
 The `2 * mc_se` term is what makes the test fire in practice: both the θ trajectory and the per-iteration Q value fluctuate at Monte-Carlo noise scale that never fully decays, so a drift that is statistically indistinguishable from that noise counts as stationary, while a genuine trend (drift well above the noise level) blocks the stop. The absolute and relative tolerances act as deterministic floors on top of the statistical criterion.
 
-Each passing test increments its streak counter; a failing test resets it to zero. The fit stops with `converged = true` once both streaks reach `consecutive_params`. Iterations whose M-step was skipped (non-finite optimizer result) fail both tests, so a frozen parameter vector cannot register as converged.
+Each passing test increments its streak counter; a failing test resets it to zero. The fit stops with `converged = true` once both streaks reach `consecutive_params`. Iterations whose M-step was skipped (non-finite optimizer result) fail both tests, so a frozen parameter vector cannot register as converged. The test detects stationarity only: a slow monotone drift along a weakly identified direction (for example the scale ridge between a fixed effect and a `LogNormal` random effect, which is not centered) can pass it, so compare with a longer run or another estimator when parameters are poorly identified.
 
 - `convergence_window::Int = 50`: window length (must be ≥ 4; the compared halves have length `convergence_window ÷ 2`). The earliest possible stop is `convergence_window + consecutive_params` iterations after stabilization ends.
 - `rtol_theta = 1e-3`, `atol_theta = 1e-4`: tolerances for the θ drift test.
@@ -405,7 +405,7 @@ After convergence, SAEM computes empirical Bayes modal estimates of the random e
 
 ### Bound Inputs
 
-`lb`, `ub` are optional transformed-scale bounds for the numerical M-step over the free fixed effects. They do not apply to closed-form updates: those are clamped to each fixed effect's own declared natural-scale bounds (`lower`/`upper` in `@fixedEffects`), and scalar variance/scale targets additionally respect the `auto_var_lb`/`var_lb_value` floor.
+`lb`, `ub` are optional transformed-scale bounds for the numerical M-step over the free fixed effects. They do not apply to closed-form updates: those are clamped to each fixed effect's own declared natural-scale bounds (`lower`/`upper` in `@fixedEffects`), and scalar variance/scale targets additionally respect the `auto_var_lb`/`var_lb_value` floor. A warning is emitted when a finite `lb`/`ub` entry targets such a parameter; use `builtin_stats = :none` to enforce it.
 
 ### RE Annealing Inputs
 

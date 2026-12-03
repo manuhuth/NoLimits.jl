@@ -204,14 +204,7 @@ end
     return "General/Outcome"
 end
 
-function _fq_chain_array(chain)
-    arr = Array(chain)
-    if ndims(arr) == 2
-        arr = reshape(arr, size(arr, 1), size(arr, 2), 1)
-    end
-    ndims(arr) == 3 || error("Unexpected chain layout with ndims=$(ndims(arr)).")
-    return arr
-end
+_fq_chain_array(chain) = _chain_array3(chain)
 
 function _fq_names_idx_map(names)
     idx_map = Dict{String, Int}()

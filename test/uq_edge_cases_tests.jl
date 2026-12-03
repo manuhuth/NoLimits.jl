@@ -181,6 +181,32 @@ const _UQE_FLOW_MAP_CONSTANTS = (ψ = _UQE_FLOW_MAP_θ0.ψ,)
 
 # ══════════════════════════════════════════════════════════════════════════════
 
+@testset "UQ edge: scale-invariant Wald inversion, FD step and profile width (F10, F11)" begin
+    # A roundoff-negative null eigenvalue must give a large positive variance (pinv via eigen).
+    Q = [1.0 1.0; 1.0 -1.0] ./ sqrt(2.0)
+    H = Q * Diagonal([2.0, -1.0e-17]) * Q'
+    H = 0.5 .* (H .+ H')
+    B = @test_logs match_mode = :any (:warn, r"weakly identified") NoLimits._wald_pinv(H, [:a, :b])
+    @test all(diag(B) .> 1.0e8)
+    @test minimum(eigvals(Symmetric(B))) > 0
+
+    # A pure unit spread is inverted, not rejected as singular.
+    d = [1.0e7, 1.0e-1]
+    Hd = (d .* d') .* [1.0 0.5; 0.5 1.0]
+    @test isapprox(NoLimits._wald_bread(Hd, false, [:a, :b]), inv(Hd); rtol = 1.0e-8)
+
+    # The FD step shrinks to the coordinate's curvature scale: f = c s^2 (exp(x/s) - x/s).
+    s, c = 1.0e-5, 1.0e12
+    gfun = x -> [s * c * (exp(x[1] / s) - 1)]
+    Hfd = NoLimits._hessian_fd_from_grad(gfun, [0.0]; abs_step = 1.0e-4, rel_step = 1.0e-3, max_tries = 8)
+    @test isapprox(Hfd[1, 1], c; rtol = 1.0e-4)
+
+    # Default profile width covers ten conditional SEs (here SE = 28).
+    fq = x -> 100.0 + 0.5 * ((x[1] - 962.0) / 28.0)^2
+    @test isapprox(NoLimits._profile_auto_width(fq, [962.0], 1, 100.0, 3.0), 280.0; rtol = 1.0e-6)
+    @test NoLimits._profile_auto_width(x -> 0.0, [1.0], 1, 0.0, 3.0) == 3.0
+end
+
 @testset "UQ edge: MLE/MAP/profile/mcmc_refit with vector FE + NN/SoftTree/Spline" begin
     res_mle = fit_model(
         _UQE_FIXED_DM_P, NoLimits.MLE(; optim_kwargs = (maxiters = 2,));

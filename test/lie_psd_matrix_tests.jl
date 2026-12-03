@@ -330,6 +330,26 @@ end
     Σp = Matrix(it(tp).Ω)
     # The fixed eigenvalue stays pinned at 2.0 regardless of the free params.
     @test minimum(abs.(sort(eigen(Symmetric(Σp)).values) .- 2.0)) < 1.0e-10
+
+    # forward∘inverse round-trips when the pinned eigenvalue is not the smallest.
+    fe1 = @fixedEffects begin
+        Ω = RealLiePSDMatrix([1.0 0.0; 0.0 1.0]; fix_eigenvalues = [1])
+    end
+    fw1 = get_transform(fe1)
+    iv1 = get_inverse_transform(fe1)
+    t1 = [-1.392, -0.423]
+    nat1 = iv1(ComponentArray(Ω = t1))
+    @test isapprox(collect(fw1(nat1).Ω), t1; atol = 1.0e-8)
+    fe3 = @fixedEffects begin
+        Ω = RealLiePSDMatrix(Matrix(1.0I, 3, 3); fix_eigenvalues = [2])
+    end
+    fw3 = get_transform(fe3)
+    iv3 = get_inverse_transform(fe3)
+    rng = MersenneTwister(3)
+    for _ in 1:10
+        nat3 = iv3(ComponentArray(Ω = 0.8 .* randn(rng, 5)))
+        @test isapprox(iv3(fw3(nat3)).Ω, nat3.Ω; atol = 1.0e-9)
+    end
 end
 
 # ---------------------------------------------------------------------------

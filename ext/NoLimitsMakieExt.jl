@@ -54,7 +54,7 @@ using NoLimits: COLOR_ACCENT, COLOR_CI, COLOR_PRIMARY, COLOR_REFERENCE, COLOR_SE
     _check_unit_interval, _collect_ipred_series, _default_rng, _collect_multivariate_series,
     _collect_observed_xy, _collect_pred_series, _collect_scalar_series,
     _comparison_line_colors, _comparison_line_style, _default_random_effects,
-    _default_random_effects_from_dm, _dense_time_grid, _density_grid_continuous,
+    _default_random_effects_from_dm, _dense_time_grid, _dense_vary, _density_grid_continuous,
     _density_grid_discrete, _density_interval_slice, _ebe_by_level,
     _ebe_by_level_mcmc,
     _ensure_save_path, _eta_vec_from_levels, _extend_bin_series,

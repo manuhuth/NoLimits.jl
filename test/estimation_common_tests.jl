@@ -1523,3 +1523,129 @@ struct _MBCustomMethod <: NoLimits.FittingMethod end
         @test st3.iter == 4
     end
 end
+
+@testset "post-fit convergence checks" begin
+    NL = NoLimits
+    model = @Model begin
+        @fixedEffects begin
+            a = RealNumber(0.2)
+            σ = RealNumber(0.3, scale = :log)
+            ω = RealNumber(0.4, scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @randomEffects begin
+            η = RandomEffect(Normal(0.0, ω); column = :ID)
+        end
+        @formulas begin
+            y ~ Normal(a + η, σ)
+        end
+    end
+    n, m = 10, 4
+    rng = MersenneTwister(3)
+    df = DataFrame(ID = repeat(1:n, inner = m), t = repeat(1.0:m, n))
+    eta = 0.7 * randn(rng, n)
+    df.y = 1.5 .+ eta[df.ID] .+ 0.4 * randn(rng, n * m)
+    dm = DataModel(model, df; primary_id = :ID, time_col = :t)
+    lbfgs = OptimizationOptimJL.LBFGS()
+
+    # Descent probe on a constructed objective: a location far from the start is found,
+    # a true minimum, a NaN gradient and a gradient pointing out of an active bound are not.
+    f(z) = (z[1] - 1.0e6)^2 * 1.0e-12 + z[2]^2
+    g(z) = [2.0e-12 * (z[1] - 1.0e6), 2 * z[2]]
+    @test NL._postfit_descent_problem(f, g, [0.2, 0.0], nothing, nothing) isa String
+    @test NL._postfit_descent_problem(f, g, [1.0e6, 0.0], nothing, nothing) === nothing
+    @test occursin("NaN", NL._postfit_descent_problem(f, z -> [NaN, 0.0], [0.2, 0.0], nothing, nothing))
+    @test NL._postfit_descent_problem(f, g, [0.2, 0.0], [0.2, -1.0], [2.0e6, 1.0]) isa String
+    @test NL._postfit_descent_problem(f, g, [0.2, 0.0], [0.2, -1.0], [0.2, 1.0]) === nothing
+
+    # Zero iterations (e.g. a NaN gradient at the start) is not convergence for a
+    # gradient-based optimizer; derivative-free optimizers and unconverged fits are untouched.
+    @test (@test_logs (:warn, r"zero iterations") NL._postfit_converged(true, "Laplace", dm, lbfgs; niter = 0)) === false
+    @test NL._postfit_converged(true, "Laplace", dm, OptimizationOptimJL.NelderMead(); niter = 0) === true
+    @test NL._postfit_converged(false, "Laplace", dm, lbfgs; niter = 0) === false
+    @test NL._postfit_converged(missing, "Laplace", dm, lbfgs; niter = 0) === missing
+    # A start that already is the optimum takes zero iterations and is converged.
+    @test NL._postfit_converged(true, "MLE", dm, lbfgs; niter = 0, f = f, g = g, z = [1.0e6, 0.0]) === true
+    @test (@test_logs (:warn, r"zero iterations") NL._postfit_converged(true, "MLE", dm, lbfgs; niter = 0, f = f, g = z -> [NaN, 0.0], z = [1.0e6, 0.0])) === false
+    @test (@test_logs (:warn, r"zero iterations") NL._postfit_converged(true, "MLE", dm, lbfgs; niter = 0, f = f, g = g, z = [1.0e6, 1.0])) === false
+
+    # An RE scale started near 0 stays there (pooled stationary point).
+    r_ok = fit_model(dm, NL.Laplace(); theta_0_untransformed = ComponentArray(a = 0.2, σ = 0.3, ω = 0.1))
+    @test NL.get_converged(r_ok)
+    r_stuck = @test_logs (:warn, r"random-effect scale ω") match_mode = :any fit_model(
+        dm, NL.Laplace(); theta_0_untransformed = ComponentArray(a = 0.2, σ = 0.3, ω = 1.0e-6)
+    )
+    @test NL.get_converged(r_stuck) === false
+    # A scale that moved, or a large structural parameter, is not flagged.
+    @test isempty(
+        NL._postfit_param_problems(
+            dm, ComponentArray(a = 0.2, σ = log(1000.0), ω = log(0.3)),
+            ComponentArray(a = 0.2, σ = log(1000.0), ω = log(0.35))
+        )
+    )
+
+    # Data far from the start scale: the fit stopped on a flat ridge (F08).
+    df_big = copy(df)
+    df_big.y .*= 1.0e6
+    dm_big = DataModel(model, df_big; primary_id = :ID, time_col = :t)
+    r_big = @test_logs (:warn, r"still decreases") match_mode = :any fit_model(dm_big, NL.Laplace())
+    @test NL.get_converged(r_big) === false
+
+    # A Float32 start is promoted, so the bounded (Fminbox) path does not mix eltypes.
+    θ32 = ComponentArray(a = 0.5f0, σ = 0.3f0, ω = 0.4f0)
+    @test eltype(NL._coerce_theta_0(dm, θ32)) === Float64
+    r32 = fit_model(dm, NL.Laplace(; lb = ComponentArray(a = -5.0, σ = -7.0, ω = -7.0), optim_kwargs = (; maxiters = 5)); theta_0_untransformed = θ32)
+    @test eltype(NL.get_params(r32; scale = :untransformed)) === Float64
+
+    # Discrete random effects are rejected before fitting by every non-MCMC method.
+    pois_model = @Model begin
+        @fixedEffects begin
+            λ = RealNumber(2.0, scale = :log)
+            σ = RealNumber(0.5, scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @randomEffects begin
+            η = RandomEffect(Poisson(λ); column = :ID)
+        end
+        @formulas begin
+            y ~ Normal(η, σ)
+        end
+    end
+    dm_pois = DataModel(pois_model, df; primary_id = :ID, time_col = :t)
+    for M in (NL.Laplace(), NL.FOCEI(), NL.SAEM())
+        @test_throws "does not support discrete random-effect" fit_model(dm_pois, M)
+    end
+end
+
+@testset "NaN outer gradient from a truncated RE is not reported as converged" begin
+    rng = MersenneTwister(27)
+    N, nobs = 25, 5
+    ids = repeat(1:N, inner = nobs)
+    fr = rand(rng, Gamma(4.0, 0.25), N)
+    df = DataFrame(
+        ID = ids, t = repeat(collect(1.0:nobs), N),
+        y = [rand(rng, Poisson(1.5 * fr[ids[i]])) for i in eachindex(ids)]
+    )
+    model = @Model begin
+        @fixedEffects begin
+            mu = RealNumber(1.0; scale = :log)
+            κ = RealNumber(4.0; scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @randomEffects begin
+            z = RandomEffect(truncated(Normal(1.0, 1 / sqrt(κ)), 0.0, Inf); column = :ID)
+        end
+        @formulas begin
+            y ~ Poisson(mu * z)
+        end
+    end
+    dm = DataModel(model, df; primary_id = :ID, time_col = :t)
+    r = @test_logs (:warn, r"zero iterations") match_mode = :any fit_model(dm, NoLimits.Laplace())
+    @test NoLimits.get_converged(r) === false
+end

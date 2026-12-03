@@ -25,8 +25,9 @@ function _chain_keys_for_free(fe::FixedEffects, free_names::Vector{Symbol})
                     (spec.kind == :lie && spec.lie === nothing)
             ) && v isa AbstractMatrix
             n = size(v, 1)
+            # Column-major lower triangle, the `_vech_lower` order of the flat names.
             for j in 1:n
-                for i in 1:j
+                for i in j:n
                     push!(out, string(name, "[", i, ",", j, "]"))
                 end
             end
@@ -126,11 +127,7 @@ function _compute_uq_chain(
             idx_map[string(n)] = i
         end
 
-        arr = Array(chain)
-        if ndims(arr) == 2
-            arr = reshape(arr, size(arr, 1), size(arr, 2), 1)
-        end
-        ndims(arr) == 3 || error("Unexpected MCMC chain layout with ndims=$(ndims(arr)).")
+        arr = _chain_array3(chain)
         n_iter, _, n_chains = size(arr)
 
         warmup = mcmc_warmup === nothing ? _uq_mcmc_warmup(res) : Int(mcmc_warmup)

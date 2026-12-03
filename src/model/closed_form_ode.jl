@@ -278,6 +278,12 @@ end
 @inline function _cf_expdd(p, q, Δ)
     m = (p + q) / 2
     d = (p - q) / 2
+    # Large |dΔ|: exp(mΔ) underflows while sinh overflows (0 * Inf). Factor out the
+    # larger exponent instead; expm1 of a nonpositive argument cannot overflow.
+    if abs(d * Δ) > 20
+        a, b = p * Δ >= q * Δ ? (p, q) : (q, p)
+        return exp(a * Δ) * (-expm1((b - a) * Δ)) / (a - b)
+    end
     return exp(m * Δ) * Δ * _sinhc(d * Δ)
 end
 
@@ -433,8 +439,8 @@ end
 
 Solution-shaped object returned by the closed-form fast path. Not an
 `AbstractODESolution`: state access routes through the generic `sol(t; idxs=i)`
-accessor. `mode` is `:diagonal` (per-state scalar closed form) or `:linear`
-(matrix-exponential action). The trajectory is piecewise over event-free
+accessor. `mode` is `:diagonal` (per-state scalar closed form), `:bateman`
+(two-state sequential divided-difference form) or `:linear` (matrix-exponential action). The trajectory is piecewise over event-free
 segments (`seg_t`/`seg_x0`/`seg_b`); with no events there is a single segment.
 Carries a materialized `t`/`u` grid (state × time matrix) for lookup, inspection,
 and plotting.
@@ -449,6 +455,8 @@ struct ClosedFormLinearSolution{T}
     t::Vector{Float64}
     u::Matrix{T}
 end
+
+_de_start_time(s::ClosedFormLinearSolution) = s.t0
 
 @inline function (s::ClosedFormLinearSolution)(t; idxs::Integer)
     # Exact-time grid lookup first (every :saveat eval time is on the grid), which

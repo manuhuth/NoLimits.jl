@@ -44,6 +44,19 @@ end
     return (left, right)
 end
 
+# Default scan width: at least 10 conditional standard errors 1/sqrt(∂²f/∂x_j²), so a CI
+# wider than the fixed window is still reached (F11). Flat or noise-level curvature keeps w0.
+function _profile_auto_width(obj, x0::Vector{Float64}, j::Int, f0::Float64, w0::Float64)
+    h = 1.0e-3 * max(abs(x0[j]), 1.0)
+    xp = copy(x0)
+    xm = copy(x0)
+    xp[j] += h
+    xm[j] -= h
+    d2 = obj(xp) - 2 * f0 + obj(xm)
+    (isfinite(d2) && d2 > 1.0e-8 * max(abs(f0), 1.0)) || return w0
+    return max(w0, 10 * h / sqrt(d2))
+end
+
 # Fit-time `lb`/`ub` overrides and `ignore_model_bounds` are part of the estimator's
 # contract, so the profile must scan the domain the estimate came from, not the declared
 # model box (#340). Methods without those options keep the model bounds.
@@ -227,7 +240,7 @@ function _compute_uq_profile(
         ode_kwargs::Union{Nothing, NamedTuple},
         serialization::Union{Nothing, SciMLBase.EnsembleAlgorithm},
         profile_method::Symbol,
-        profile_scan_width::Real,
+        profile_scan_width::Union{Nothing, Real},
         profile_scan_tol::Union{Nothing, Real},
         profile_loss_tol::Union{Nothing, Real},
         profile_local_alg::Symbol,
@@ -306,6 +319,10 @@ function _compute_uq_profile(
     # The objective is -loglik, so the profile threshold is half the χ² quantile.
     threshold = 0.5 * quantile(Chisq(1), level)
     loss_crit = obj0 + threshold
+    w0 = profile_scan_width === nothing ? 3.0 : Float64(profile_scan_width)
+    scan_widths = profile_scan_width === nothing ?
+        [_profile_auto_width(obj_active, xhat_active, j, obj0, w0) for j in eachindex(xhat_active)] :
+        fill(w0, length(xhat_active))
 
     lower_t, upper_t = get_bounds_transformed(fe)
     lb_full, ub_full = _profile_effective_bounds(
@@ -341,7 +358,7 @@ function _compute_uq_profile(
         # intervals of every other coordinate (#341).
         r = try
             scan_lo, scan_hi = _profile_scan_bounds(
-                xhat_active[j], lb_coords[j], ub_coords[j], Float64(profile_scan_width)
+                xhat_active[j], lb_coords[j], ub_coords[j], scan_widths[j]
             )
             _profile_run(
                 profiler, optprob, xhat_active, j, scan_lo, scan_hi,
@@ -400,7 +417,8 @@ function _compute_uq_profile(
     intervals_n = UQIntervals(level, lower_prof_n, upper_prof_n)
     diag = (;
         profile_method = profile_method,
-        profile_scan_width = Float64(profile_scan_width),
+        profile_scan_width = w0,
+        profile_scan_widths = scan_widths,
         profile_local_alg = profile_local_alg,
         profile_max_iter = profile_max_iter,
         profile_ftol_abs = Float64(profile_ftol_abs),

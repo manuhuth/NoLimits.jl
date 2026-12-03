@@ -487,7 +487,10 @@ arguments and replaces the existing configuration.
 - `kwargs = NamedTuple()`: keyword arguments forwarded to `solve`.
 - `args = ()`: positional arguments forwarded to `solve`.
 - `saveat_mode::Symbol = :dense`: save-time mode (`:dense`, `:saveat`, or `:auto`).
-- `closed_form::Symbol = :auto`: closed-form linear-ODE fast path (`:auto`, `:off`, `:diagonal`).
+- `closed_form::Symbol = :auto`: closed-form linear-ODE fast path. `:auto` uses it for a whole
+  diagonal system and the two-state Bateman (1-cmt oral) case; `:all` also for general
+  constant-coefficient linear systems and linear/nonlinear splits; `:diagonal` requires a
+  diagonal system and errors otherwise; `:off` always solves numerically.
 - `fallback_alg = nothing`: algorithm for a second solve of the same problem when the solve
   with `alg` fails (non-successful retcode, e.g. `MaxIters` of a non-stiff method on a stiff
   stretch). Same `kwargs`/`args`; a step budget in `kwargs` applies to both attempts.
@@ -896,7 +899,8 @@ macro Model(block)
             model_fun_names = $(model_fun_names_var),
             state_names = $(state_names_var),
             signal_names = $(signal_names_var),
-            context_module = $(__module__)
+            context_module = $(__module__),
+            de = $(de_var), prede = $(prede_var), initial = $(initial_var)
         )
         _validate_de_symbols(
             $(de_var);

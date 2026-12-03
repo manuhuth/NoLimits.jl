@@ -151,7 +151,12 @@ function softtree_params_from_flat(θ::AbstractVector, tree::SoftTree)
     return SoftTreeParams(node_weights, node_biases, leaf_values)
 end
 
-@inline _sigmoid(x) = Base.inv(one(x) + exp(-x))
+# Branch on the sign so exp never overflows (Inf * 0 = NaN partials below about -709).
+@inline function _sigmoid(x)
+    x >= zero(x) && return Base.inv(one(x) + exp(-x))
+    e = exp(x)
+    return e / (one(x) + e)
+end
 
 # Scalar-accumulation row/column products. Deliberately BLAS-free: Enzyme forward
 # mode has no rule for BLAS calls under runtime activity ("Runtime Activity not yet

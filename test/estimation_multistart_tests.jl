@@ -227,6 +227,12 @@ end
     )
     res_saem = fit_model(ms, fx_re_dm(), saem_m)
     @test !isempty(NoLimits.get_random_effects(res_saem))
+    # SAEM/MCEM objectives (Q) are maximized, so the score negates them
+    for r in (res_mcem, res_saem)
+        objs = NoLimits.get_objective.(NoLimits.get_multistart_results(r))
+        @test isequal(r.scores_ok, map(o -> isfinite(o) ? -o : Inf, objs))
+        @test NoLimits.get_multistart_best_index(r) == argmin(r.scores_ok)
+    end
 
     # Default rng: fixed seed, so reusing `ms` reproduces the fit bitwise; another
     # Multistart rng changes the starts.
@@ -247,6 +253,62 @@ end
     rd = fit_model(ms, fx_re_dm(), saem_d)
     @test θ(fit_model(ms, fx_re_dm(), saem_d)) == θ(rd)
     @test θ(fit_model(ms, fx_re_dm(), saem_d; rng = Xoshiro(7))) != θ(rd)
+end
+
+@testset "Multistart score sign per method" begin
+    p = ComponentArray(a = 1.0)
+    mk(m, obj) = NoLimits.FitResult(
+        m, NoLimits.FrequentistResult(NamedTuple(), 0.0, 0, NamedTuple(), NamedTuple()),
+        NoLimits.FitSummary(obj, true, NoLimits.FitParameters(p, p), NamedTuple()),
+        NoLimits.FitDiagnostics((;), (;), (;), (;)), nothing, (), NamedTuple()
+    )
+    # SAEM/MCEM report Q and VI the ELBO, all maximized
+    for m in (NoLimits.SAEM(), NoLimits.MCEM(), NoLimits.VI())
+        @test NoLimits._multistart_score(mk(m, -3.0)) == 3.0
+    end
+    @test NoLimits._multistart_score(mk(NoLimits.MLE(), 3.0)) == 3.0
+    @test NoLimits._multistart_score(mk(NoLimits.VI(), NaN)) == Inf
+end
+
+@testset "Multistart failed and non-finite runs" begin
+    dm = fx_nore_dm()
+    mle = NoLimits.MLE(; optim_kwargs = (maxiters = 2,))
+    ms = NoLimits.Multistart(
+        dists = (; a = Normal(10.0, 0.01)), n_draws_requested = 2, n_draws_used = 2,
+        progress = false
+    )
+    boom(θ) = θ.a > 8 ? error("boom ms") : 0.0
+    res = @test_logs (:warn, r"1 of 2 starts threw") match_mode = :any fit_model(
+        ms, dm, mle; extra_objective = boom
+    )
+    @test length(NoLimits.get_multistart_errors(res)) == 1
+    @test_throws r"All 2 multistart runs failed. Distinct errors:\n.*boom all" fit_model(
+        ms, dm, mle; extra_objective = θ -> error("boom all")
+    )
+    # observations that overflow the residual: every start has objective Inf
+    df_inf = copy(fx_nore_df())
+    df_inf.y .= 1.0e200
+    dm_inf = DataModel(fx_nore_model(), df_inf; primary_id = :ID, time_col = :t)
+    res_inf = @test_logs (:warn, r"no start reached a finite objective") match_mode = :any fit_model(
+        ms, dm_inf, mle
+    )
+    @test all(isinf, res_inf.scores_ok)
+    @test startswith(sprint(show, res), "MultistartFitResult(method=MLE, runs_ok=1, runs_failed=1")
+end
+
+@testset "Multistart dists validation" begin
+    @test_throws r"dists entry a must be a Distribution" NoLimits.Multistart(dists = (; a = Normal))
+    @test_throws r"dists entry a must be a Distribution" NoLimits.Multistart(dists = (; a = 1.0))
+    @test_throws r"must be a NamedTuple" NoLimits.Multistart(dists = [1, 2])
+    ms = NoLimits.Multistart(
+        dists = (; a = MvNormal([0.0], [1.0;;])), n_draws_requested = 3, n_draws_used = 2
+    )
+    @test_throws r"scalar parameter and must be a univariate" NoLimits._multistart_initials(fx_nore_dm(), ms)
+    # no distribution at all: every candidate is the initial value
+    ms0 = NoLimits.Multistart(n_draws_requested = 3, n_draws_used = 2, progress = false)
+    @test_logs (:warn, r"no parameter has a sampling distribution") match_mode = :any fit_model(
+        ms0, fx_nore_dm(), NoLimits.MLE(; optim_kwargs = (maxiters = 2,))
+    )
 end
 
 @testset "Multistart SAEM suffstats" begin
@@ -351,6 +413,14 @@ end
     starts = NoLimits.get_multistart_starts(res)
     @test length(starts) == 4
     @test any(s -> s.v != starts[1].v, starts[2:end])
+    # LHS keeps the correlation of a multivariate normal
+    using LinearAlgebra, Statistics
+    ms_c = NoLimits.Multistart(
+        dists = (; v = MvNormal(zeros(3), [1.0 0.95 0.0; 0.95 1.0 0.0; 0.0 0.0 1.0])),
+        n_draws_requested = 401, n_draws_used = 10, sampling = :lhs
+    )
+    st = NoLimits._multistart_initials(dm, ms_c)
+    @test cor([s.v[1] for s in st[2:end]], [s.v[2] for s in st[2:end]]) > 0.9
 end
 
 @testset "Multistart Wishart VCV (LHS fallback)" begin
@@ -388,6 +458,13 @@ end
     @test length(starts) == 4
     @test any(s -> s.Ω != starts[1].Ω, starts[2:end])
     @test !isempty(NoLimits.get_random_effects(res))
+    # element-wise distributions for a matrix parameter keep the matrix shape
+    ms_el = Multistart(
+        dists = (; Ω = fill(Normal(1.0, 0.1), 2, 2)), n_draws_requested = 4, n_draws_used = 4
+    )
+    st_el = NoLimits._multistart_initials(dm, ms_el)
+    @test length(st_el) == 4
+    @test all(s -> size(s.Ω) == (2, 2) && s.Ω ≈ s.Ω', st_el)
 end
 
 # ── Tests specifically for _build_mean_eta (replaces _build_zero_eta) ──────────
@@ -537,6 +614,14 @@ end
     res = fit_model(ms, fx_fixre_dm(), NoLimits.Laplace(; optim_kwargs = (maxiters = 2,)))
     @test length(NoLimits.get_multistart_results(res)) >= 1
     @test NoLimits.get_multistart_best(res) !== nothing
+    # without random effects :ebe scores the observation log-likelihood like :prior_mean
+    dm = fx_nore_dm()
+    cands = NoLimits._multistart_initials(
+        dm, NoLimits.Multistart(dists = (; a = Normal(0.0, 1.0)), n_draws_requested = 6, n_draws_used = 2)
+    )
+    scr(s) = NoLimits._multistart_screen(dm, cands, 2, (), NamedTuple(), EnsembleSerial(), s, 3; progress = false)[2]
+    @test scr(:ebe) == scr(:prior_mean)
+    @test all(!iszero, scr(:ebe))
 end
 
 # Post-processing used to throw a raw MethodError on a MultistartFitResult because only a
@@ -574,4 +659,20 @@ end
     best_re = NoLimits.get_multistart_best(res_re)
     @test NoLimits.compute_shrinkage(res_re) == NoLimits.compute_shrinkage(best_re)
     @test NoLimits.get_marginal_likelihood(res_re) == NoLimits.get_marginal_likelihood(best_re)
+    dm_re = fx_fixre_dm()
+    @test isequal(NoLimits.get_random_effects(dm_re, res_re), NoLimits.get_random_effects(dm_re, best_re))
+    @test NoLimits.get_loglikelihood(dm_re, res_re) == NoLimits.get_loglikelihood(dm_re, best_re)
+    @test isequal(
+        NoLimits.complete_data_loglikelihood_per_individual(dm_re, res_re),
+        NoLimits.complete_data_loglikelihood_per_individual(best_re)
+    )
+    @test isequal(
+        NoLimits.complete_data_loglikelihood_per_individual(res_re),
+        NoLimits.complete_data_loglikelihood_per_individual(best_re)
+    )
+    @test NoLimits.get_random_effect_distribution(res_re, :η) ==
+        NoLimits.get_random_effect_distribution(best_re, :η)
+    @test NoLimits.get_re_covariate_usage(res_re) == NoLimits.get_re_covariate_usage(best_re)
+    @test NoLimits.compare_parameters(res_re, best_re).estimates[:, 1] ==
+        NoLimits.compare_parameters(best_re).estimates[:, 1]
 end

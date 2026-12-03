@@ -642,6 +642,10 @@ end
 @inline _focei_obs_alpha(::Nothing, j::Int) = nothing
 @inline _focei_obs_alpha(v::AbstractVector, j::Int) = v[j]
 
+# w·x with 0 for x == 0: an infinite information (Poisson rate 0, Bernoulli p ∈ {0, 1}) on a
+# parameter that does not depend on b contributes nothing.
+@inline _focei_wmul(w, x) = iszero(x) ? zero(w) * x : w * x
+
 function _focei_data_term(J, dists_b::Vector, dists_m, interaction::Bool, T::Type, vobs = nothing)
     nb = size(J, 2)
     isempty(dists_b) && return zeros(T, nb, nb)
@@ -679,7 +683,7 @@ function _focei_data_term(J, dists_b::Vector, dists_m, interaction::Bool, T::Typ
         end
     end
     if diag_ok && offset == size(J, 1)
-        return transpose(J) * (w .* J)
+        return transpose(J) * _focei_wmul.(w, J)
     end
     # Non-diagonal fallback (Gamma/Beta/MvNormal, or FOCE-frozen dispersion):
     # accumulate Σⱼ Jⱼᵀ ℐⱼ Jⱼ into one preallocated buffer via 5-arg mul! over views —
@@ -708,6 +712,7 @@ function _focei_data_term_obs!(
     )
     dj = _focei_paramcount(d)
     Jj = view(J, (offset + 1):(offset + dj), :)
+    iszero(Jj) && return offset + dj   # no b-dependence; its information may be infinite
     Tj = view(tmp, 1:dj, :)
     disp = _focei_dispersion_indices(d)
     if !interaction && !isempty(disp) && dmj !== nothing
@@ -907,7 +912,9 @@ function _focei_add_scores!(grad, dists_b, ys, J, vobs = nothing)
         s = _focei_score(dists_b[j], ys[j])
         s === nothing && return false
         for k in eachindex(s)
-            grad .+= _focei_obs_scale(vobs, j, s[k]) .* view(J, offset + k, :)
+            Jk = view(J, offset + k, :)
+            iszero(Jk) && continue   # the score may be NaN there (Poisson rate 0)
+            grad .+= _focei_obs_scale(vobs, j, s[k]) .* Jk
         end
         offset += length(s)
     end
@@ -1142,6 +1149,10 @@ function FOCEI(;
             jitter, max_tries, jitter_growth, adaptive_jitter, jitter_scale, true, false, 8
         ) :
         hessian_options
+    _validate_laplace_hessian_options(hess, "FOCEI")
+    _validate_laplace_keywords(
+        "FOCEI", inner_grad_tol, multistart_n, multistart_k, multistart_max_rounds
+    )
     cache = cache_options === nothing ? LaplaceCacheOptions(theta_tol) : cache_options
     ms = multistart_options === nothing ?
         LaplaceMultistartOptions(
@@ -1176,7 +1187,7 @@ end
 # -------------------------------------------------------------------------------------
 
 function _focei_validate_distributions(
-        dm::DataModel; ode_args::Tuple, ode_kwargs::NamedTuple
+        dm::DataModel; ode_args::Tuple, ode_kwargs::NamedTuple, foce::Bool = false
     )
     d = _focei_unsupported_dist(dm; ode_args = ode_args, ode_kwargs = ode_kwargs)
     d === nothing ||
@@ -1186,6 +1197,32 @@ function _focei_validate_distributions(
             "Poisson, Bernoulli, Binomial, Geometric, Gamma, Beta, MvNormal. " *
             "Use Laplace for hidden-Markov / unsupported outcomes."
     )
+    foce && _foce_validate_prior_means(dm; ode_args = ode_args, ode_kwargs = ode_kwargs)
+    return nothing
+end
+
+# FOCE evaluates dispersion parameters at the random-effects prior mean, so it must be finite.
+function _foce_validate_prior_means(dm::DataModel; ode_args::Tuple, ode_kwargs::NamedTuple)
+    fe = get_fixed(get_model(dm))
+    θ_re = _symmetrize_psd_params(get_θ0_untransformed(fe), fe)
+    _, batch_infos, const_cache = _build_re_batch_infos(dm, NamedTuple())
+    ll_cache = build_ll_cache(
+        dm; ode_args = ode_args, ode_kwargs = ode_kwargs, force_saveat = true
+    )
+    for info in batch_infos
+        nb = get_n_b(info)
+        nb == 0 && continue
+        dists = _focei_obs_dists_batch(dm, info, θ_re, zeros(nb), const_cache, ll_cache)
+        any(d -> !isempty(_focei_dispersion_indices(d)), dists) || continue
+        m = _focei_prior_mean_b(dm, info, θ_re, const_cache, ll_cache)
+        all(isfinite, m) || throw(
+            ArgumentError(
+                "FOCE evaluates dispersion parameters at the random-effects prior mean, " *
+                    "which is not finite here (e.g. a Cauchy random effect has no mean). " *
+                    "Use FOCEI or Laplace instead."
+            )
+        )
+    end
     return nothing
 end
 
@@ -1263,7 +1300,7 @@ function _fit_model(
         fit_kwargs,
         d -> _focei_validate_distributions(
             d; ode_args = ode_args,
-            ode_kwargs = ode_kwargs
+            ode_kwargs = ode_kwargs, foce = !method.interaction
         );
         nan_recovery = :backtrack, allow_bbo = true,
         constants = constants, constants_re = constants_re, penalty = penalty,

@@ -8,6 +8,7 @@ using Optimization
 using OptimizationBBO
 using OptimizationOptimisers
 using OptimizationOptimJL
+using OptimizationNLopt
 
 # Shared MLE/MAP testsets: models carry priors (MLE ignores them, MAP requires them).
 const MLE_MAP_METHODS = (("MLE", NoLimits.MLE()), ("MAP", NoLimits.MAP()))
@@ -361,6 +362,41 @@ end
     ub = ComponentArray((; a = 2.0, σ = 2.0))
     res = fit_model(dm, NoLimits.MLE(ub = ub))
     @test res isa FitResult
+end
+
+@testset "MLE bound edge cases (F09, F31, F37)" begin
+    dm = fx_nore_dm()                     # a = 0.2, b = 0.1, σ = 0.3 (log), no declared bounds
+    fe = NoLimits.get_fixed(NoLimits.get_model(dm))
+    θ0t = NoLimits.get_θ0_transformed(fe)
+    rb(lb, ub; opt = OptimizationOptimJL.LBFGS()) = NoLimits.resolve_optimizer_bounds(
+        fe, [:a, :b, :σ], θ0t, opt, lb, ub, NamedTuple()
+    )
+    # partial NamedTuple bounds keep the declared bounds for the other parameters
+    lb, ub = rb((; a = -1.0), (; a = 1.0))
+    @test lb == [-1.0, -Inf, -Inf]
+    @test ub == [1.0, Inf, Inf]
+    @test_throws ArgumentError rb((; c = 0.0), nothing)
+    # zero-width box: suggest constants instead of stopping at the start
+    err = try
+        rb([0.7, -Inf, -Inf], [0.7, Inf, Inf])
+        nothing
+    catch e
+        e
+    end
+    @test err isa ArgumentError && occursin("constants", sprint(showerror, err))
+    # Fminbox rejects Newton; NLopt global algorithms need a finite box
+    @test_throws ArgumentError rb((; a = -1.0), nothing; opt = Optim.Newton())
+    @test_throws ErrorException rb(nothing, nothing; opt = OptimizationNLopt.NLopt.GN_DIRECT())
+    @test_throws ArgumentError NoLimits.MLE(adtype = :forward)
+
+    # a start exactly on a one-sided bound gave ±Inf estimates through Fminbox
+    for (lb, ub) in (((; a = 0.2), nothing), (nothing, (; a = 0.2)))
+        r = fit_model(dm, NoLimits.MLE(lb = lb, ub = ub))
+        θ = NoLimits.get_params(r; scale = :untransformed)
+        @test all(isfinite, collect(θ))
+        @test isfinite(NoLimits.get_objective(r))
+        lb === nothing ? (@test θ.a <= 0.2) : (@test θ.a >= 0.2)
+    end
 end
 
 @testset "MLE BBO requires finite bounds on both sides" begin

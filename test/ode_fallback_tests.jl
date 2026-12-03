@@ -112,6 +112,16 @@ end
     @test all(isfinite, sim.y)
     dm = _fb_dm(Tsit5(), Rodas5P(); crossing = false, stiffness_check = 1.0e3)
     @test all(isfinite, simulate_data(dm).y)
+    # crossing models simulate (F21), with the crossing node available to the formulas
+    @test all(isfinite, simulate_data(_fb_dm(Tsit5(), Rodas5P(); crossing = true)).zt[end:end])
+    # a failed solve without fallback yields NaN states with a warning, not the partial
+    # trajectory (F18)
+    dm = _fb_dm(Tsit5(), nothing; crossing = false)
+    sim = @test_logs (:warn, r"ODE solve failed") match_mode = :any simulate_data(dm)
+    @test all(isnan, sim.y)
+    θ0 = get_θ0_untransformed(dm.model.fixed.fixed)
+    sol, _ = NoLimits._solve_dense_individual(dm, dm.individuals[1], θ0, ComponentArray(NamedTuple()))
+    @test isnan(NoLimits._de_state_at(sol, 1, 1.0))
 end
 
 @testset "ODE fallback kwargs" begin

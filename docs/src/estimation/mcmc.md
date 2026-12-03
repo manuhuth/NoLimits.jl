@@ -106,7 +106,7 @@ When `n_samples` and `n_adapt` are not explicitly provided in `turing_kwargs`, N
 - `turing_kwargs` are forwarded to `Turing.sample` after removing `n_samples` and `n_adapt`, which NoLimits handles explicitly.
 - If `progress` is not set in `turing_kwargs`, NoLimits uses the value from `MCMC(progress=...)`.
 - If `verbose` is not set in `turing_kwargs`, the default is `false`.
-- `adtype` configures Turing's automatic differentiation backend before sampling begins.
+- `adtype` sets the automatic differentiation backend of the default `NUTS(0.75)` sampler. A gradient-based sampler you pass carries its own backend (e.g. `NUTS(0.75; adtype = AutoForwardDiff())`); an `adtype` that differs from it raises an error, and a gradient-free sampler ignores it with a warning.
 
 ## Fit Keywords
 

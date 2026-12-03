@@ -111,6 +111,13 @@ function _parse_prede(block::Expr)
         push!(exprs, rhs isa Expr ? rhs : Expr(:call, :identity, rhs))
         push!(lines, Expr(:(=), lhs, rhs))
     end
+    # A forward reference used to fail with an UndefVarError at the first evaluation.
+    for i in eachindex(names)
+        later = Set(names[i:end])
+        fwd = sort([s for s in _nl_collect_free_syms!(Set{Symbol}(), exprs[i]) if s in later])
+        isempty(fwd) ||
+            error("@preDifferentialEquation node `$(names[i])` references $(join(string.(fwd), ", ")), which is defined later in the same block. Move the definition above `$(names[i])`.")
+    end
     return names, exprs, lines
 end
 

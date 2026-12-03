@@ -483,7 +483,7 @@ end
     @test auto_cfg.resid_var_param == :σ
 end
 
-@testset "SAEM auto-detect: Normal RE with mean expression maps only covariance" begin
+@testset "SAEM auto-detect: Normal RE with covariate-dependent mean stays numeric" begin
     model = @Model begin
         @covariates begin
             t = Covariate()
@@ -512,11 +512,33 @@ end
         t = [0.0, 1.0, 0.0, 1.0],
         y = [0.1, 0.2, 0.0, -0.1]
     )
+    # The second moment about the pooled mean would count β * x as RE variance.
     auto_cfg = _auto_cfg(model, df)
     @test auto_cfg !== nothing
     @test auto_cfg.re_mean_params == NamedTuple()
-    @test auto_cfg.re_cov_params == (; η = :τ)
+    @test auto_cfg.re_cov_params == NamedTuple()
     @test auto_cfg.resid_var_param == :σ
+    # a bare covariate mean is known
+    @test NoLimits._saem_parse_re_gaussian_mapping(:(Normal(x, τ)), Set([:τ])).mean_offset
+
+    # MvNormal(μ, v) with a vector v reads v as sds: no closed-form variance update.
+    model_dv = @Model begin
+        @covariates begin
+            t = Covariate()
+        end
+        @fixedEffects begin
+            σ = RealNumber(0.3, scale = :log)
+            Ω = RealDiagonalMatrix([0.3, 0.1])
+        end
+        @randomEffects begin
+            η = RandomEffect(MvNormal([0.0, 0.0], Ω); column = :ID)
+        end
+        @formulas begin
+            y ~ Normal(η[1] + η[2] * t, σ)
+        end
+    end
+    cfg_dv = _auto_cfg(model_dv, df)
+    @test cfg_dv.re_cov_params == NamedTuple()
 end
 
 @testset "SAEM auto-detect: partial outcome mapping keeps only direct-symbol targets" begin
@@ -825,6 +847,12 @@ end
     @test isempty(detect(dm, free; lb = (; a = -1.0)))
     @test isempty(detect(dm, free; extra_objective = θ -> 0.0))
     @test length(detect(dm, free; lb = (; ω = -5.0))) == 1
+    # a pinned level of η would not be shifted with a
+    @test isempty(detect(dm, free; constants_re = (; η = Dict(:A => 0.0))))
+    # closed-form targets ignore user bounds: warn
+    cfg = NoLimits._saem_resolve_closed_form_config(dm, NoLimits.SAEM(; louis_draws = 50).saem)
+    @test_logs (:warn, r"lb/ub do not apply") NoLimits._em_warn_closed_form_bounds(cfg, (; ω = -1.0), nothing, "SAEM")
+    @test_logs NoLimits._em_warn_closed_form_bounds(cfg, (; a = -1.0), nothing, "SAEM")
     θt = NoLimits.get_θ0_transformed(NoLimits.get_fixed(model))
     lbv = NoLimits._em_named_bounds([-1.0, -Inf, -Inf, -Inf], θt, free, "SAEM")
     @test lbv.a == -1.0

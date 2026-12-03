@@ -99,8 +99,10 @@ function _simulate_sol_accessors(dm::DataModel, idx::Int, θ, η)
         cb = get_callback(events)
         infusion_rates = get_infusion_rates(events)
     end
+    # crossing values come from a dense trajectory, as in plotting
+    has_cross = !isempty(get_formulas_crossings(get_formulas(model)))
     plan = get_closed_form_plan(dm)
-    if is_cf_eligible(plan) && states === nothing &&
+    if !has_cross && is_cf_eligible(plan) && states === nothing &&
             (_cf_is_whole(plan) || cb === nothing)
         solver_cfg = get_solver_config(model)
         cf_alg = _resolve_ode_alg(solver_cfg.alg)
@@ -118,7 +120,7 @@ function _simulate_sol_accessors(dm::DataModel, idx::Int, θ, η)
     sc = (stiffness_check = solver_cfg.stiffness_check, fallback_kwargs = solver_cfg.fallback_kwargs)
     reset! = events === nothing ? nothing :
         _CrossingReset((), Base.RefValue{Bool}[], (), events)
-    if get_saveat(ind) === nothing
+    if has_cross || get_saveat(ind) === nothing
         solve_kwargs = _ode_solve_kwargs(
             solver_cfg.kwargs, NamedTuple(), (dense = true,)
         )
@@ -134,7 +136,8 @@ function _simulate_sol_accessors(dm::DataModel, idx::Int, θ, η)
             _solve_with_fallback(prob, alg, solver_cfg.fallback_alg, solver_cfg.args, reset!; sc..., solve_kwargs...) :
             _solve_with_fallback(prob, alg, solver_cfg.fallback_alg, solver_cfg.args, reset!; sc..., solve_kwargs..., callback = cb)
     end
-    return get_de_accessors_builder(get_de(model))(sol, compiled)
+    _nan_if_failed!(sol, idx)
+    return _sol_accessors_with_crossings(model, sol, compiled, θ, η, const_cov)
 end
 
 # Shared per-(i, row, col) simulation body for both individual simulators. `check_df`
@@ -274,6 +277,36 @@ function _attach_random_effects!(df::DataFrame, dm::DataModel, re_samples)
     return nothing
 end
 
+# Integer, Float32 or all-missing outcome columns cannot hold continuous draws.
+function _widen_sim_cols!(df::DataFrame, cols)
+    types = Pair{Symbol, Type}[]
+    for col in cols
+        T = eltype(df[!, col])
+        push!(types, col => T)
+        S = nonmissingtype(T)
+        S <: Real || continue
+        W = promote_type(S, Float64)
+        W === S && continue
+        df[!, col] = convert(Vector{T >: Missing ? Union{Missing, W} : W}, df[!, col])
+    end
+    return types
+end
+
+# Integer columns whose draws are all integer (counts, categories) keep their eltype.
+function _narrow_sim_cols!(df::DataFrame, types)
+    for (col, T) in types
+        S = nonmissingtype(T)
+        (S !== Union{} && S <: Integer) || continue
+        eltype(df[!, col]) === T && continue
+        try
+            df[!, col] = convert(Vector{T}, df[!, col])
+        catch err
+            err isa InexactError || rethrow(err)
+        end
+    end
+    return df
+end
+
 function _resolve_sim_theta(dm::DataModel, theta_untransformed)
     fe = get_fixed(get_model(dm))
     if theta_untransformed === nothing
@@ -320,6 +353,8 @@ function simulate_data(
     )
     df = deepcopy(get_df(dm))
     θ = _resolve_sim_theta(dm, theta_untransformed)
+    orig_types = _widen_sim_cols!(df, get_obs_cols(dm))
+    _WARNED_FAILED_SOLVE[] = false
 
     re_samples = _sample_random_effects(dm, rng, θ)
     _attach_random_effects!(df, dm, re_samples)
@@ -343,6 +378,8 @@ function simulate_data(
             _simulate_individual!(df, dm, i, θ, re_samples, rng, replace_missings)
         end
     end
+
+    _narrow_sim_cols!(df, orig_types)
 
     # With the default `replace_missings=false` a frame whose outcomes were mostly
     # `missing` comes back looking simulated but is not (#212).

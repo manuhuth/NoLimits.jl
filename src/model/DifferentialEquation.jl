@@ -142,7 +142,10 @@ access compatible with SciML sensitivity-analysis solutions, which forbid
 post-solution interpolation ("Standard interpolation is disabled due to
 sensitivity analysis").
 """
-@inline _de_state_at(sol, idx, t) = sol(t; idxs = idx)
+@inline function _de_state_at(sol, idx, t)
+    _de_check_after_start(sol, t)
+    return sol(t; idxs = idx)
+end
 
 @inline function _de_state_at(sol::SciMLBase.AbstractODESolution, idx, t)
     ts = sol.t
@@ -150,6 +153,7 @@ sensitivity analysis").
     if i <= length(ts) && @inbounds(ts[i] == t)
         return @inbounds sol.u[i][idx]
     end
+    _de_check_after_start(sol, t)
     return sol(t; idxs = idx)
 end
 
@@ -161,8 +165,25 @@ end
     if i <= length(ts) && @inbounds(ts[i] == t)
         return @inbounds view(sol.u[i], idx)
     end
+    _de_check_after_start(sol, t)
     return sol(t; idxs = idx)
 end
+
+# A time before the integration start (e.g. `x(t - τ)` with a parameter offset) would
+# extrapolate the interpolant; DomainError scores the objective -Inf during fitting.
+@inline function _de_check_after_start(sol, t)
+    t0 = _de_start_time(sol)
+    t0 === nothing && return nothing
+    t < t0 && _de_before_start(t, t0)
+    return nothing
+end
+_de_start_time(sol::SciMLBase.AbstractODESolution) = first(sol.prob.tspan)
+_de_start_time(sol) = nothing
+@noinline _de_before_start(t, t0) = throw(
+    DomainError(
+        t, "A formula requests the ODE solution at t = $(t), before the start of the integration at t = $(t0). Change the time offset or pass an earlier t0 to DataModel."
+    )
+)
 
 @inline (a::DEStateAccessor)(t) = _de_state_at(a.sol, a.idx, t)
 
@@ -207,7 +228,8 @@ end
 @generated function _de_vect(vals::Tuple)
     n = length(vals.parameters)
     n == 0 && return :(Any[])
-    T = promote_type(vals.parameters...)      # as `Base.vect` (`promote_typeof`)
+    # float: t0 events add to u0 in place, so an integer literal must not fix the eltype
+    T = float(promote_type(vals.parameters...))
     sets = [:(@inbounds v[$k] = vals[$k]) for k in 1:n]
     return quote
         v = Vector{$T}(undef, $n)
@@ -223,6 +245,7 @@ function _de_initial_state(::Val{names}, ::Val, vals::Tuple) where {names}
     return _DEInitialState(_de_plain_vector(vcat(vals...)), layout)
 end
 _de_plain_vector(u::Vector) = u
+_de_plain_vector(u::Vector{<:Integer}) = float(u)
 _de_plain_vector(u::AbstractVector) = collect(u)    # e.g. a static vector
 _de_check_init(::Tuple{}, ::Tuple{}) = nothing
 function _de_check_init(names::Tuple, vals::Tuple)
@@ -1390,6 +1413,8 @@ function _parse_de(block::Expr)
 
         if stmt.head == :(=)
             lhs, rhs = stmt.args
+            lhs isa Expr && lhs.head == :call && lhs.args[1] === :D &&
+                error("Write differential equations with `~`: D(state) ~ expr." * _stmt_loc(ln, stmt))
             lhs isa Expr && lhs.head == :call ||
                 error("Derived signals must be function-like: s(t)=... ." * _stmt_loc(ln, stmt))
             name = lhs.args[1]
@@ -1566,6 +1591,11 @@ macro DifferentialEquation(block)
     delete!(var_syms, :end)
     delete!(var_syms, :begin)
 
+    # The generated right-hand side takes arguments `u` and `du`; a model name `u` or
+    # `du` used here would silently read them.
+    clash = sort([s for s in (:u, :du) if s in var_syms && !(s in state_names)])
+    isempty(clash) ||
+        error("$(join(string.(clash), ", ")) may not be used as a parameter, covariate or pre-DE name in @DifferentialEquation: the names u and du are reserved there. Rename it.")
     delete!(var_syms, :t)
     delete!(var_syms, :ξ)
     delete!(var_syms, :u)

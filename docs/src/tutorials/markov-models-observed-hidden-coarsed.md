@@ -249,7 +249,8 @@ the process is in one of several possible states, e.g. `{2,3}`.
 This is a coarsed/set-valued observation problem. In NoLimits, this is modeled explicitly with `coarsed(...)`:
 
 - data column contains vectors such as `[1]`, `[2,3]`, `[3]`,
-- formula uses `coarsed(DiscreteTimeObservedStatesMarkovModel(...))`.
+- formula wraps an observed-state Markov model in `coarsed(...)`, here
+  `ContinuousTimeObservedStatesMarkovModel` with `Δt = 1.0` (the spacing of `df_dt`).
 
 Likelihood contributions are then sums over the compatible states, rather than point-probabilities for a single label.
 
@@ -284,7 +285,7 @@ model_coarsed = @Model begin
     end
 
     @formulas begin
-        dist = ContinuousTimeObservedStatesMarkovModel(Q, Categorical(pi0), [1, 2, 3])
+        dist = ContinuousTimeObservedStatesMarkovModel(Q, Categorical(pi0), 1.0, [1, 2, 3])
         z_coarse ~ coarsed(dist)
     end
 end

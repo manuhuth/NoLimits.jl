@@ -48,6 +48,32 @@ using Distributions
     @test rep_fit.method == :mle
     @test rep_fit.at == :fit
     @test identifiability_report(res; method = "mle").method === :mle
+
+    # F25: the fit's extra_objective enters the Hessian; Dict keywords are accepted.
+    res_x = fit_model(
+        dm, NoLimits.MLE(; optim_kwargs = (maxiters = 2,));
+        extra_objective = θ -> 10 * (θ.a - 1.5)^2
+    )
+    rep_x = identifiability_report(res_x)
+    rep_0 = identifiability_report(
+        dm; method = :mle, at = NoLimits.get_params(res_x; scale = :untransformed)
+    )
+    @test isapprox(rep_x.hessian[1, 1], rep_0.hessian[1, 1] + 20; rtol = 1.0e-8)
+    @test identifiability_report(res; constants = Dict(:σ => 0.3)).free_parameters == [:a]
+    uq_d = compute_uq(res; constants = Dict(:σ => 0.3), penalty = Dict{Symbol, Float64}(), n_draws = 5)
+    @test NoLimits.get_uq_parameter_names(uq_d) == [:a]
+
+    # F10: rank is tested on the correlation-scaled Hessian, so a covariate in large units
+    # does not make a well-identified model look rank deficient.
+    df_s = DataFrame(ID = df.ID, t = 1.0e6 .* df.t, y = df.y)
+    dm_s = DataModel(model, df_s; primary_id = :ID, time_col = :t)
+    θ_s = copy(NoLimits.get_params(res; scale = :untransformed))
+    θ_s.a = 0.25 / 3 / 1.0e6
+    θ_s.σ = 0.10342
+    rep_s = identifiability_report(dm_s; method = :mle, at = θ_s)
+    @test rep_s.settings.raw_condition_number > 1.0e10
+    @test rep_s.locally_identifiable
+    @test rep_s.rank == 2
 end
 
 @testset "identifiability_report for Laplace includes RE information" begin

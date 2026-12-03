@@ -162,9 +162,19 @@ function _macro_filter_var_syms(var_syms::Set{Symbol})
     return var_syms
 end
 
+# A Distributions type shadowed by a NoLimits export (`Laplace` is also the estimator).
+# Inside model blocks the name means the distribution.
+function _nl_shadowed_distribution(s::Symbol)
+    (isdefined(Distributions, s) && isdefined(@__MODULE__, s)) || return false
+    d = getfield(Distributions, s)
+    return d isa Type && d <: Distribution && getfield(@__MODULE__, s) !== d
+end
+
 # Binding for a name no model namespace provides: a global of the calling module, else of
 # NoLimits (Base functions passed as arguments, `sum(abs2, x)`), else `err` (#427).
 function _macro_global_fallback(mod::Module, sym::Symbol, err)
+    _nl_shadowed_distribution(sym) &&
+        return :($(sym) = $(_caller_global(Distributions, sym)))
     isdefined(mod, sym) && return :($(sym) = $(_caller_global(mod, sym)))
     isdefined(@__MODULE__, sym) && return :($(sym) = $(_caller_global(@__MODULE__, sym)))
     return err

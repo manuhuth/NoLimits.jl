@@ -82,6 +82,15 @@ const _PRE_NORM_RES_MCMC = fit_model(
     p_dist = plot_random_effect_distributions(res)
     @test p_dist !== nothing
 
+    # option validation
+    @test_throws r"x_quantile must be in" plot_random_effects_pdf(res; x_quantile = 1.5)
+    @test_throws r"x_quantile must be in" plot_random_effects_pdf(res; x_quantile = 0.0)
+    @test_throws r"xlims must be finite and increasing" plot_random_effects_pdf(res; xlims = (NaN, 1.0))
+    @test_throws r"xlims must be finite and increasing" plot_random_effects_pdf(res; xlims = (0.0, 0.0))
+    @test_throws r"flow_samples must be an integer >= 2" plot_random_effect_standardized(res; flow_samples = 1)
+    @test_throws r"flow_samples must be an integer >= 2" plot_random_effect_standardized_scatter(res; flow_samples = -3)
+    @test_throws r"flow_samples must be an integer >= 2" plot_random_effect_pit(res; flow_samples = 0)
+
     p_std = plot_random_effect_standardized(res, show_hist = true)
     @test p_std !== nothing
 

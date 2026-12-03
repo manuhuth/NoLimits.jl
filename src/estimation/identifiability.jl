@@ -74,10 +74,14 @@ Fields:
 - `point_transformed`: parameter values on the transformed scale.
 - `free_parameters::Vector{Symbol}`: names of the free (non-constant) parameters.
 - `hessian::Matrix{Float64}`: Hessian of the objective on the transformed scale.
-- `singular_values`, `eigenvalues`: spectral decomposition of the Hessian.
+- `singular_values`, `eigenvalues`: spectral decomposition of the correlation-scaled
+  Hessian `D^-1/2 H D^-1/2` with `D = |diag(H)|`, so that rank and conditioning do not
+  depend on the units of the parameters.
 - `rank::Int`, `nullity::Int`: numerical rank and null-space dimension.
 - `tolerance::Float64`: tolerance used for rank determination.
-- `condition_number::Float64`: ratio of the largest to smallest singular value.
+- `condition_number::Float64`: ratio of the largest to smallest singular value of the
+  scaled Hessian. The condition number of the unscaled Hessian is
+  `settings.raw_condition_number`.
 - `locally_identifiable::Bool`: `true` if the Hessian has full rank (nullity = 0).
 - `null_directions::Vector{NullDirection}`: directions of non-identifiability.
 - `random_effect_information::Vector{RandomEffectInformation}`: per-batch RE information.
@@ -276,14 +280,17 @@ function _build_null_directions(
         H::AbstractMatrix,
         free_names::Vector{Symbol},
         ranges::Vector{UnitRange{Int}},
-        tol::Real
+        tol::Real,
+        d::AbstractVector = ones(size(H, 1))
     )
     size(H, 1) == 0 && return NullDirection[]
     F = svd(H)
     out = NullDirection[]
     for i in eachindex(F.S)
         F.S[i] > tol && continue
-        v = Vector{Float64}(F.V[:, i])
+        # back from the scaled coordinates of `H = D^-1/2 Hraw D^-1/2`
+        v = Vector{Float64}(F.V[:, i] ./ d)
+        v ./= norm(v)
         load = _null_loadings(v, free_names, ranges)
         push!(out, NullDirection(Float64(F.S[i]), v, load))
     end
@@ -300,28 +307,44 @@ function _hessian_fd_from_grad(
     n = length(x0)
     H = zeros(Float64, n, n)
     for j in 1:n
-        h = max(float(abs_step), float(rel_step) * max(abs(x0[j]), 1.0))
-        ok = false
-        for _ in 1:max_tries
-            xp = copy(x0)
-            xm = copy(x0)
-            xp[j] += h
-            xm[j] -= h
-            gp = grad_fun(xp)
-            gm = grad_fun(xm)
-            if all(isfinite, gp) && all(isfinite, gm)
-                @inbounds for i in 1:n
-                    H[i, j] = (gp[i] - gm[i]) / (2h)
-                end
-                ok = true
-                break
-            end
-            h *= 0.5
-        end
-        ok ||
+        h = max(float(abs_step), float(rel_step) * abs(x0[j]))
+        col = _fd_hessian_column(grad_fun, x0, j, h, max_tries)
+        col === nothing &&
             error("Failed to compute finite-difference Hessian column $(j). Try larger fd_abs_step/fd_rel_step or use better starting values.")
+        # A step wider than the coordinate's own curvature scale 1/sqrt(H_jj) is not local:
+        # shrink it, so the result does not depend on the parameter's units (F10).
+        for _ in 1:3
+            hjj = col[j]
+            (isfinite(hjj) && hjj > 0 && h > 0.1 / sqrt(hjj)) || break
+            h = 0.1 / sqrt(hjj)
+            col_new = _fd_hessian_column(grad_fun, x0, j, h, max_tries)
+            col_new === nothing && break
+            col = col_new
+        end
+        H[:, j] .= col
     end
     return 0.5 .* (H .+ H')
+end
+
+function _fd_hessian_column(grad_fun, x0::Vector{Float64}, j::Int, h::Float64, max_tries::Int)
+    for _ in 1:max_tries
+        xp = copy(x0)
+        xm = copy(x0)
+        xp[j] += h
+        xm[j] -= h
+        gp = grad_fun(xp)
+        gm = grad_fun(xm)
+        all(isfinite, gp) && all(isfinite, gm) && return (gp .- gm) ./ (2h)
+        h *= 0.5
+    end
+    return nothing
+end
+
+# Correlation scaling D^-1/2 H D^-1/2 (D = |diag H|): rank and conditioning tests on it do
+# not depend on the units of the parameters (F10). Returns the scale vector and the matrix.
+function _corr_scale(H::AbstractMatrix)
+    d = [isfinite(h) && h != 0 ? sqrt(abs(h)) : 1.0 for h in diag(H)]
+    return d, H ./ (d .* d')
 end
 
 function _gradient_fd_from_obj(
@@ -459,6 +482,7 @@ function _build_no_re_objective(
         prep,
         fe::FixedEffects;
         penalty::NamedTuple = NamedTuple(),
+        extra_objective = nothing,
         ode_args::Tuple = (),
         ode_kwargs::NamedTuple = NamedTuple(),
         serialization::SciMLBase.EnsembleAlgorithm = EnsembleThreads()
@@ -487,6 +511,7 @@ function _build_no_re_objective(
         if has_penalty
             obj += _penalty_value(θu, penalty)
         end
+        extra_objective === nothing || (obj += extra_objective(θu))
         return obj
     end
 
@@ -509,6 +534,7 @@ function _build_laplace_objective(
         fe::FixedEffects;
         constants_re::NamedTuple = NamedTuple(),
         penalty::NamedTuple = NamedTuple(),
+        extra_objective = nothing,
         ode_args::Tuple = (),
         ode_kwargs::NamedTuple = NamedTuple(),
         serialization::SciMLBase.EnsembleAlgorithm = EnsembleThreads(),
@@ -551,6 +577,10 @@ function _build_laplace_objective(
             obj += _penalty_value(θu, penalty)
             pen_grad = ForwardDiff.gradient(v -> _penalty_value(v, penalty), θu)
             grad_u = grad_u .+ pen_grad
+        end
+        if extra_objective !== nothing
+            obj += extra_objective(θu)
+            grad_u = grad_u .+ ForwardDiff.gradient(extra_objective, θu)
         end
 
         grad_t = apply_inv_jacobian_T(prep.inv_transform, θt_full, grad_u)
@@ -604,6 +634,7 @@ function _identifiability_report(
         constants::NamedTuple = NamedTuple(),
         constants_re::NamedTuple = NamedTuple(),
         penalty::NamedTuple = NamedTuple(),
+        extra_objective = nothing,
         ode_args::Tuple = (),
         ode_kwargs::NamedTuple = NamedTuple(),
         serialization::SciMLBase.EnsembleAlgorithm = EnsembleThreads(),
@@ -631,6 +662,7 @@ function _identifiability_report(
         obj_only, grad_fun, objective_symbol, re_info = _build_no_re_objective(
             dm, method, prep, fe;
             penalty = penalty,
+            extra_objective = extra_objective,
             ode_args = ode_args,
             ode_kwargs = ode_kwargs,
             serialization = serialization
@@ -641,6 +673,7 @@ function _identifiability_report(
             dm, method, prep, fe;
             constants_re = constants_re,
             penalty = penalty,
+            extra_objective = extra_objective,
             ode_args = ode_args,
             ode_kwargs = ode_kwargs,
             serialization = serialization,
@@ -682,13 +715,16 @@ function _identifiability_report(
     end
 
     Hsym = 0.5 .* (H .+ H')
-    svals = svdvals(Hsym)
-    eigs = eigvals(Symmetric(Hsym))
+    dscale, Hs = _corr_scale(Hsym)
+    svals = svdvals(Hs)
+    eigs = eigvals(Symmetric(Hs))
     tol = _svd_tol(svals, atol, rtol)
     rank = count(>(tol), svals)
     nullity = length(svals) - rank
     cond = _condition_number_from_svals(svals, tol)
-    null_dirs = _build_null_directions(Hsym, prep.free_names, prep.ranges, tol)
+    null_dirs = _build_null_directions(Hs, prep.free_names, prep.ranges, tol, dscale)
+    svals_raw = svdvals(Hsym)
+    raw_cond = isempty(svals_raw) ? 1.0 : svals_raw[1] / svals_raw[end]
     locally_identifiable = nullity == 0
     if method isa Union{Laplace, FOCEI}
         re_info = re_info_fun(x0)
@@ -702,6 +738,7 @@ function _identifiability_report(
         fd_rel_step = float(fd_rel_step),
         fd_max_tries = fd_max_tries,
         serialization = serialization,
+        raw_condition_number = Float64(raw_cond),
     )
 
     return IdentifiabilityReport(
@@ -823,11 +860,11 @@ function identifiability_report(
         res::FitResult;
         method::Union{Symbol, AbstractString, FittingMethod} = :fit,
         at::Union{Symbol, AbstractString, ComponentArray} = :fit,
-        constants::Union{Nothing, NamedTuple} = nothing,
-        constants_re::Union{Nothing, NamedTuple} = nothing,
-        penalty::Union{Nothing, NamedTuple} = nothing,
+        constants::Union{Nothing, NamedTuple, AbstractDict} = nothing,
+        constants_re::Union{Nothing, NamedTuple, AbstractDict} = nothing,
+        penalty::Union{Nothing, NamedTuple, AbstractDict} = nothing,
         ode_args::Union{Nothing, Tuple} = nothing,
-        ode_kwargs::Union{Nothing, NamedTuple} = nothing,
+        ode_kwargs::Union{Nothing, NamedTuple, AbstractDict} = nothing,
         serialization::Union{Nothing, SciMLBase.EnsembleAlgorithm} = nothing,
         rng::Union{Nothing, AbstractRNG} = nothing,
         rng_seed::Union{Nothing, UInt64} = nothing,
@@ -842,6 +879,10 @@ function identifiability_report(
     dm === nothing &&
         error("This fit result does not store a DataModel; call identifiability_report(dm, ...) instead.")
 
+    constants = _as_namedtuple(constants)
+    constants_re = _as_namedtuple(constants_re)
+    penalty = _as_namedtuple(penalty)
+    ode_kwargs = _as_namedtuple(ode_kwargs)
     method = _as_symbol(method)
     at = _as_symbol(at)
     hessian_backend = _as_symbol(hessian_backend)
@@ -898,6 +939,7 @@ function identifiability_report(
         constants = constants_use,
         constants_re = constants_re_use,
         penalty = penalty_use,
+        extra_objective = _fit_kw(res, :extra_objective, nothing),
         ode_args = ode_args_use,
         ode_kwargs = ode_kwargs_use,
         serialization = serialization_use,

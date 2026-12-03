@@ -512,14 +512,14 @@ function build_re_measure_from_batch(
                     end
                 elseif isfinite(lo) && hi == Inf
                     # Shifted exp transport; a == 0 is the plain exp case.
-                    let d = dist, a = Float64(lo)
+                    let d = dist, a = lo
                         push!(segment_fns, z_k -> [a + exp(z_k[1])])
                         push!(
                             correction_fns,
                             z_k -> begin
                                 zz = z_k[1]
                                 T_z = eltype(z_k)
-                                η = convert(T_z, a) + exp(convert(T_z, zz))
+                                η = a + exp(zz)
                                 Distributions.logpdf(d, η) +
                                     convert(T_z, zz) + convert(T_z, zz)^2 / 2 +
                                     log(convert(T_z, 2π)) / 2
@@ -528,14 +528,14 @@ function build_re_measure_from_batch(
                     end
                 elseif lo == -Inf && isfinite(hi)
                     # Mirrored shifted exp transport; same log-Jacobian z.
-                    let d = dist, b_hi = Float64(hi)
+                    let d = dist, b_hi = hi
                         push!(segment_fns, z_k -> [b_hi - exp(z_k[1])])
                         push!(
                             correction_fns,
                             z_k -> begin
                                 zz = z_k[1]
                                 T_z = eltype(z_k)
-                                η = convert(T_z, b_hi) - exp(convert(T_z, zz))
+                                η = b_hi - exp(zz)
                                 Distributions.logpdf(d, η) +
                                     convert(T_z, zz) + convert(T_z, zz)^2 / 2 +
                                     log(convert(T_z, 2π)) / 2
@@ -544,17 +544,10 @@ function build_re_measure_from_batch(
                     end
                 elseif isfinite(lo) && isfinite(hi)
                     # Scaled logistic transport
-                    let d = dist, a = Float64(lo), b_hi = Float64(hi)
+                    let d = dist, a = lo, b_hi = hi
                         push!(
                             segment_fns,
-                            z_k -> begin
-                                T_z = eltype(z_k)
-                                [
-                                    convert(T_z, a) +
-                                        (convert(T_z, b_hi) - convert(T_z, a)) /
-                                        (one(T_z) + exp(-z_k[1])),
-                                ]
-                            end
+                            z_k -> [a + (b_hi - a) / (1 + exp(-z_k[1]))]
                         )
                         push!(
                             correction_fns,
@@ -562,10 +555,9 @@ function build_re_measure_from_batch(
                                 zz = z_k[1]
                                 T_z = eltype(z_k)
                                 σz = one(T_z) / (one(T_z) + exp(-convert(T_z, zz)))
-                                η = convert(T_z, a) +
-                                    (convert(T_z, b_hi) - convert(T_z, a)) * σz
+                                η = a + (b_hi - a) * σz
                                 Distributions.logpdf(d, η) +
-                                    log(convert(T_z, b_hi - a)) + log(σz) + log(one(T_z) - σz) +
+                                    log(b_hi - a) + log(σz) + log(one(T_z) - σz) +
                                     convert(T_z, zz)^2 / 2 + log(convert(T_z, 2π)) / 2
                             end
                         )
@@ -982,6 +974,27 @@ function _validate_re_ad_compatible(dm::DataModel, method_label::AbstractString)
     )
 end
 
+const _DISCRETE_RE_TYPES = (
+    :Bernoulli, :Binomial, :Categorical, :DiscreteUniform, :Geometric,
+    :Hypergeometric, :NegativeBinomial, :Poisson, :Skellam, :Multinomial,
+)
+
+# Every estimator except MCMC treats random effects as continuous (inner modes, Gaussian
+# proposals, quadrature), so a discrete RE distribution gives a meaningless fit.
+function _validate_re_continuous(dm::DataModel, method_label::AbstractString)
+    re_t = get_re_types(get_random(get_model(dm)))
+    bad = [name for (name, dtype) in Base.pairs(re_t) if dtype in _DISCRETE_RE_TYPES]
+    isempty(bad) && return nothing
+    types_str = join([string(re_t[n]) for n in bad], ", ")
+    throw(
+        ArgumentError(
+            "$(method_label) does not support discrete random-effect distributions: " *
+                "$(join(string.(bad), ", ")) (type(s): $(types_str)). Random effects must " *
+                "have continuous support."
+        )
+    )
+end
+
 """
     _ghq_validate_re_distributions(dm::DataModel, method_label = "GHQuadrature")
 
@@ -1006,11 +1019,7 @@ function _ghq_validate_re_distributions(dm::DataModel, method_label::AbstractStr
     # Distributions known to be unsupported (discrete or multivariate non-Gaussian).
     # Continuous univariate distributions not in this list are handled by the
     # generic fallback in build_re_measure_from_batch.
-    explicitly_unsupported = (
-        :Bernoulli, :Binomial, :Categorical, :DiscreteUniform, :Geometric,
-        :Hypergeometric, :NegativeBinomial, :Poisson, :Skellam,
-        :Dirichlet, :Multinomial,
-    )
+    explicitly_unsupported = (_DISCRETE_RE_TYPES..., :Dirichlet)
     bad = Symbol[]
     for (name, dtype) in Base.pairs(re_t)
         if dtype in explicitly_unsupported

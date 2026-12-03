@@ -166,6 +166,12 @@ using Lux
 end
 
 @testset "FixedEffects edge cases" begin
+    # A shared function_name used to resolve silently to the last block (F26).
+    @test_throws "share the function_name NN1" @fixedEffects begin
+        ζ = FFNNParameters((1, 3, 1); function_name = :NN1, seed = 1)
+        ξ = FFNNParameters((1, 3, 1); activation = :relu, function_name = :NN1, seed = 2)
+    end
+
     # Mixed-scale vector should only log-transform select elements.
     fe2 = @fixedEffects begin
         v = RealVector(

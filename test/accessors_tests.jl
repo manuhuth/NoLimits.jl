@@ -136,3 +136,61 @@ end
     @test sh.η_site.eta_std ≈ sd
     @test sh.η_site.shrinkage ≈ 1.0 - sd
 end
+
+@testset "predict uses each new subject's covariate-dependent RE prior (F13)" begin
+    # η ~ Normal(b * Age, 0.5): the population value of a new subject is a + b * Age.
+    res = fx_recov_laplace()
+    θ = NL.get_params(res; scale = :untransformed)
+    # No outcome column: predict adds it as missing without the cannot-be-fitted warning.
+    nd = DataFrame(ID = [:N1, :N1, :N2, :N2], t = [0.0, 1.0, 0.0, 1.0], Age = [0.0, 0.0, 50.0, 50.0])
+    pop = @test_logs min_level = Base.CoreLogging.Warn NL.predict(res, nd)
+    @test pop.prediction ≈ θ.a .+ θ.b .* nd.Age
+    @test all(ismissing, pop.y)
+    @test NL.predict(res, nd; re_mode = :ebe).prediction ≈ pop.prediction
+    marg = NL.predict(res, nd; re_mode = :marginal, marginal_draws = 400)
+    @test isapprox(marg.prediction, pop.prediction; atol = 0.15)
+    @test_throws "got a Pooled fit" NL.predict(fx_pooled(), fx_re_df(); re_mode = :marginal)
+end
+
+@testset "Post-fit accessors default to the fit's ODE settings (F18)" begin
+    crude = (abstol = 0.1, reltol = 0.1)
+    # closed_form = :off: the linear fixture ODE would otherwise skip the solver.
+    m = set_solver_config(fx_ode_model(); saveat_mode = :saveat, closed_form = :off)
+    dm = DataModel(m, fx_ode_df(); primary_id = :ID, time_col = :t)
+    res = fit_model(dm, NL.Laplace(; optim_kwargs = (maxiters = 1,)); ode_kwargs = crude)
+    df = fx_ode_df()
+    p_fit = NL.predict(res, df).prediction
+    @test p_fit == NL.predict(res, df; ode_kwargs = crude).prediction
+    @test p_fit != NL.predict(res, df; ode_kwargs = NamedTuple()).prediction
+    @test NL.get_residuals(res; residuals = [:raw]).fitted ==
+        NL.get_residuals(res; residuals = [:raw], ode_kwargs = crude).fitted
+    ll = NL.get_loglikelihood(res)
+    @test ll == NL.get_loglikelihood(res; ode_kwargs = crude)
+    @test ll != NL.get_loglikelihood(res; ode_kwargs = NamedTuple())
+end
+
+@testset "EB-mode accessors after load_fit and on another DataModel (F30)" begin
+    # load_fit restores a stub method that keeps only the method kind.
+    stub(res, kind) = NL.FitResult(
+        NL._SavedFittingMethod(kind), NL.get_result(res), NL.get_summary(res),
+        NL.get_diagnostics(res), NL.get_data_model(res), NL.get_fit_args(res),
+        NL.get_fit_kwargs(res)
+    )
+    ll = @test_logs (:warn, r"does not store its level") match_mode = :any NL.get_loglikelihood(
+        stub(fx_ghq(), :ghquadrature)
+    )
+    @test isfinite(ll)
+
+    # Same layout, different data: the stored EB modes must not be reused; the stub
+    # MCEM fit recomputes them with the default EBE options.
+    df2 = copy(fx_re_df())
+    df2.y = df2.y .+ repeat([1.0, -1.0, 2.0, 0.0, -2.0, 1.0]; inner = 3)
+    dm2 = DataModel(fx_re_model(), df2; primary_id = :ID, time_col = :t)
+    for res in (fx_laplace(), fx_mcem(), stub(fx_mcem(), :mcem))
+        η_fit = NL.get_random_effects(res).η[!, :η_1]
+        η_new = NL.get_random_effects(dm2, res).η[!, :η_1]
+        @test η_new[3] > η_new[1] > η_new[4] > η_new[2] > η_new[5]
+        @test !isapprox(η_new, η_fit; atol = 0.1)
+    end
+    @test NL.get_loglikelihood(dm2, fx_laplace()) != NL.get_loglikelihood(fx_laplace())
+end

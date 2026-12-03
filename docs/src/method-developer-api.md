@@ -106,8 +106,10 @@ use the `dm` form when they must vary per call.
 A new estimator is a `struct MyMethod <: FittingMethod` plus one method,
 `fit_method(dm, ::MyMethod, ...)`, which the public `fit_model` dispatches to. Implementing it
 means `fit_model`, `Multistart`, and every result accessor (`get_params`, `get_objective`,
-`get_random_effects`, `get_loglikelihood`, uncertainty quantification) work automatically,
-because the shared drivers below build the same result types the built-in methods use.
+`get_random_effects`, `get_loglikelihood`) work automatically, because the shared drivers below
+build the same result types the built-in methods use. Wald uncertainty quantification needs one
+more line, the `uq_family` trait (e.g. `NoLimits.uq_family(::MyMethod) = :wald_re`); without it
+`compute_uq` raises an error.
 
 One contract to honour: `Multistart` and `pooled_init` deliver their starting points through the
 `theta_0_untransformed` keyword of `fit_method`. The shared drivers handle it for you; a
@@ -126,6 +128,8 @@ parameters (the transformed-scale round trip and PSD symmetrisation are handled)
 `build_fit_result(ctx, …)` fills `eb_modes` automatically:
 
 ```julia
+NoLimits.uq_family(::MyEM) = :wald_re                  # opt into Wald UQ
+
 function NoLimits.fit_method(dm, m::MyEM, args...; theta_0_untransformed = nothing, kwargs...)
     ctx = build_fit_context(dm)
     θ = something(theta_0_untransformed, initial_parameters(ctx))
@@ -179,11 +183,10 @@ RidgeMLE(; λ = 1.0, optimizer = LBFGS(), optim_kwargs = (;),
     adtype = AutoForwardDiff(), lb = nothing, ub = nothing, ignore_model_bounds = false) =
     RidgeMLE(λ, optimizer, optim_kwargs, adtype, lb, ub, ignore_model_bounds)
 
-function NoLimits.fit_method(dm, m::RidgeMLE, args...; constants = NamedTuple(),
-        penalty = NamedTuple(), extra_objective = nothing, kwargs...)
+function NoLimits.fit_method(dm, m::RidgeMLE, args...; kwargs...)
     ridge(θu) = m.λ * sum(abs2, θu)          # natural-scale penalty
-    return fit_fixed_effects(dm, m; objective_term = ridge,
-        constants = constants, penalty = penalty, kwargs...)
+    # kwargs carries constants, penalty, extra_objective, ... from fit_model
+    return fit_fixed_effects(dm, m; objective_term = ridge, fit_args = args, kwargs...)
 end
 
 res = fit_model(dm, RidgeMLE(λ = 2.0))       # get_params/get_objective/... all work

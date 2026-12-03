@@ -88,6 +88,8 @@ Four backends are supported:
   forwarded to objective evaluations (default: inherit from the source fit result).
 - `profile_method`, `profile_scan_width`, `profile_local_alg`, `profile_max_iter`,
   `profile_ftol_abs`, `profile_kwargs`: LikelihoodProfiler.jl profile-likelihood settings.
+  `profile_scan_width = nothing` (default) scans per coordinate the larger of 3.0 and ten
+  conditional standard errors from the diagonal curvature, in transformed units.
 - `profile_scan_tol`, `profile_loss_tol`: deprecated and ignored. They were CICO scan
   tolerances of the LikelihoodProfiler 0.x backend and have no 1.x equivalent; passing
   either warns.
@@ -115,14 +117,14 @@ function compute_uq(
         n_draws::Int = 2000,
         mcmc_warmup::Union{Nothing, Int} = nothing,
         mcmc_draws::Union{Nothing, Int} = nothing,
-        constants::Union{Nothing, NamedTuple} = nothing,
-        constants_re::Union{Nothing, NamedTuple} = nothing,
-        penalty::Union{Nothing, NamedTuple} = nothing,
+        constants::Union{Nothing, NamedTuple, AbstractDict} = nothing,
+        constants_re::Union{Nothing, NamedTuple, AbstractDict} = nothing,
+        penalty::Union{Nothing, NamedTuple, AbstractDict} = nothing,
         ode_args::Union{Nothing, Tuple} = nothing,
-        ode_kwargs::Union{Nothing, NamedTuple} = nothing,
+        ode_kwargs::Union{Nothing, NamedTuple, AbstractDict} = nothing,
         serialization::Union{Nothing, SciMLBase.EnsembleAlgorithm} = nothing,
         profile_method::Union{Symbol, AbstractString} = :LIN_EXTRAPOL,
-        profile_scan_width::Real = 3.0,
+        profile_scan_width::Union{Nothing, Real} = nothing,
         profile_scan_tol::Union{Nothing, Real} = nothing,
         profile_loss_tol::Union{Nothing, Real} = nothing,
         profile_local_alg::Union{Symbol, AbstractString} = :LN_NELDERMEAD,
@@ -136,6 +138,10 @@ function compute_uq(
         mcmc_fit_kwargs::Union{NamedTuple, AbstractDict} = NamedTuple(),
         rng::AbstractRNG = _default_rng()
     )
+    constants = _as_namedtuple(constants)
+    constants_re = _as_namedtuple(constants_re)
+    penalty = _as_namedtuple(penalty)
+    ode_kwargs = _as_namedtuple(ode_kwargs)
     profile_kwargs = _as_namedtuple(profile_kwargs)
     mcmc_turing_kwargs = _as_namedtuple(mcmc_turing_kwargs)
     mcmc_fit_kwargs = _as_namedtuple(mcmc_fit_kwargs)

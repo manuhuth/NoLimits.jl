@@ -89,6 +89,13 @@ end
     # method is replaced by a lightweight stub on save/load
     @test get_method(res2) isa NoLimits._SavedFittingMethod
     @test get_method(res2).kind == :mle
+
+    # Wald UQ and the summary work on the loaded fit as on the live one (F30).
+    u1 = compute_uq(res; n_draws = 20, rng = Xoshiro(1))
+    u2 = compute_uq(res2; n_draws = 20, rng = Xoshiro(1))
+    @test get_uq_estimates(u2) ≈ get_uq_estimates(u1)
+    @test NoLimits.get_uq_vcov(u2) ≈ NoLimits.get_uq_vcov(u1)
+    @test NoLimits.summarize(res2).method == :mle
 end
 
 # ── MLE include_data ──────────────────────────────────────────────────────────
@@ -166,6 +173,30 @@ end
     ll1 = get_loglikelihood(dm, res)
     ll2 = get_loglikelihood(res2)
     @test ll1 ≈ ll2
+
+    # The Laplace Hessian needs the original options, which are not saved (F30).
+    err = try
+        compute_uq(res2; n_draws = 20)
+        nothing
+    catch e
+        e
+    end
+    @test err isa ArgumentError
+    @test occursin("load_fit", sprint(showerror, err))
+end
+
+@testset "save_fit drops closures it cannot load back (F30)" begin
+    @test !NoLimits._has_closure(sin)
+    @test !NoLimits._has_closure((; abstol = 1.0e-8, saveat = [0.0, 1.0]))
+    @test NoLimits._has_closure(x -> x)
+    @test NoLimits._has_closure((; cb = (1, x -> 2x)))
+    kw = @test_logs (:warn, r"closures") NoLimits._strip_fit_kwargs(
+        (; ode_kwargs = (; callback = (x -> x,), abstol = 1.0e-8), ode_args = ())
+    )
+    @test kw.ode_kwargs == (; abstol = 1.0e-8)
+    @test kw.ode_args == ()
+    @test (@test_logs (:warn, r"could not be read") NoLimits._reconstruct_fit_kwargs(1)) ==
+        (; serialization = EnsembleSerial())
 end
 
 # ── Pooled ────────────────────────────────────────────────────────────────────

@@ -83,7 +83,7 @@ simulated probability `P(Y=1)` (Bernoulli) or PMF instead of percentile lines.
 - `kwargs_subplot`: additional Makie `Axis` attributes forwarded to each subplot.
 - `kwargs_layout`: additional Makie `Figure` attributes forwarded to the combined layout.
 - `save_path::Union{Nothing, String} = nothing`: file path to save the plot.
-- `obs_percentiles_mode::Symbol = :pooled`: `:pooled` or `:individual` percentile
+- `obs_percentiles_mode::Symbol = :pooled`: `:pooled` or `:per_individual` percentile
   computation.
 - `bandwidth::Union{Nothing, Float64} = nothing`: smoothing bandwidth for percentile
   curves, or `nothing` for no smoothing.
@@ -123,6 +123,8 @@ function plot_vpc(
     dm = _get_dm(res, dm)
     bandwidth === nothing || _check_positive(bandwidth, "bandwidth")
     _check_positive_int(ncols, "ncols")
+    obs_percentiles_mode in (:pooled, :per_individual) ||
+        error("obs_percentiles_mode must be :pooled or :per_individual; got $(repr(obs_percentiles_mode)).")
     if n_sim !== nothing
         n_sim >= 1 || error("n_sim must be >= 1.")
         if n_simulations != 100 && n_simulations != n_sim
@@ -154,7 +156,8 @@ function plot_vpc(
 
     # One panel per (observable, component): vector-valued outcomes are summarized
     # component-wise instead of being dropped.
-    obs_list = observables isa Symbol ? [observables] : collect(observables)
+    obs_list = observables isa Union{Symbol, AbstractString} ? [Symbol(observables)] :
+        Symbol.(collect(observables))
     isempty(obs_list) && error("observables selects no outcome. Pass at least one observable name, or omit the keyword to use all.")
     for o in obs_list
         Symbol(o) in obs_names ||

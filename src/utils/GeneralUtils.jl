@@ -192,6 +192,21 @@ function _solve_with_fallback(
     return solve(prob, fallback, args...; kw..., fallback_kwargs...)
 end
 
+# Simulation, prediction and plotting: a failed solve becomes NaN states (the likelihood
+# scores it -Inf) instead of the partial trajectory. Warned once per simulate_data call.
+const _WARNED_FAILED_SOLVE = Threads.Atomic{Bool}(false)
+function _nan_if_failed!(sol, i)
+    SciMLBase.successful_retcode(sol) && return sol
+    if !Threads.atomic_cas!(_WARNED_FAILED_SOLVE, false, true)
+        @warn "ODE solve failed (retcode $(sol.retcode)) for individual $(i); its states are set to NaN. Raise maxiters or use a stiff solver via set_solver_config."
+    end
+    _nanfill!(sol.u)
+    sol.k === nothing || _nanfill!(sol.k)
+    return sol
+end
+_nanfill!(x::AbstractArray{<:Number}) = fill!(x, NaN)
+_nanfill!(x::AbstractArray) = foreach(_nanfill!, x)
+
 # Primal (Float64) value of a possibly nested ForwardDiff dual, elementwise for arrays.
 @inline _primal(x::ForwardDiff.Dual) = _primal(ForwardDiff.value(x))
 @inline _primal(x::AbstractArray{<:ForwardDiff.Dual}) = _primal.(x)

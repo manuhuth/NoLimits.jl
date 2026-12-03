@@ -213,6 +213,16 @@ end
     @test_throws ErrorException get_residuals(res; mcmc_quantiles = [-5, 95])
 end
 
+@testset "fitted is missing when the outcome has no mean (F23)" begin
+    # Distributions implements no mean for a censored LogNormal.
+    r = NoLimits._compute_residual_metrics(
+        censored(LogNormal(1.0, 0.8), 0.5, 5.0), 1.2, [:raw, :pearson], mean, false, 0,
+        Xoshiro(1)
+    )
+    @test ismissing(r.fitted)
+    @test ismissing(r.res_raw)
+end
+
 @testset "residual plots Poisson outcome" begin
     model = @Model begin
         @fixedEffects begin
@@ -523,6 +533,12 @@ end
     @test isapprox(collect(ebe_new.prediction), collect(pop_new.prediction); atol = 1.0e-8)
     @test isapprox(collect(marg_new.prediction), collect(pop_new.prediction); atol = 0.3)
 
+    # No outcome column at all: predict adds it as missing and does not warn (F13).
+    pop_noy = @test_logs min_level = Base.CoreLogging.Warn NoLimits.predict(
+        res, DataFrame(ID = [99, 99], t = [0.0, 1.0])
+    )
+    @test isequal(pop_noy, pop_new)
+
     # RE distributions without an analytic mean used to fall back to a hard zero (#175).
     @test NoLimits._mc_mean(Normal(3.0, 1.0), 1) ≈ 3.0 atol = 0.1
     @test NoLimits._mc_mean(MvNormal([2.0, -1.0], [1.0 0.0; 0.0 1.0]), 2) ≈ [2.0, -1.0] atol = 0.1
@@ -648,6 +664,22 @@ end
         collect(reest[reest.id .== 11, :prediction]),
         collect(pop[pop.id .== 11, :prediction]); atol = 1.0e-3
     )
+
+    # An unrequested id with observations also keeps the population value (F30).
+    df_obs = copy(df_new)
+    df_obs.y = coalesce.(df_obs.y, 5.0)
+    dm_obs = DataModel(model, df_obs; primary_id = :ID, time_col = :t)
+    reest_obs = NoLimits.predict(
+        res, dm_obs; re_mode = :reestimate, reestimate_kwargs = (individuals = [11],)
+    )
+    pop_obs = NoLimits.predict(res, dm_obs)
+    @test isapprox(
+        collect(reest_obs[reest_obs.id .== 12, :prediction]),
+        collect(pop_obs[pop_obs.id .== 12, :prediction]); atol = 1.0e-8
+    )
+
+    # A mistyped id is an error, not a silent no-op (F27).
+    @test_throws r"Unknown individual id" NoLimits.reestimate_ebes(res; individuals = [99])
 
     # Same-dm partial reestimate still keeps the stored modes for unrequested batches.
     res2 = NoLimits.reestimate_ebes(res; individuals = [1])

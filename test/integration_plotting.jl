@@ -245,6 +245,7 @@ end
     @test_throws ErrorException plot_vpc(_PLOT_RES_MLE; n_bins = 0)
     @test_throws ErrorException plot_vpc(_PLOT_RES_MLE; obs_percentiles_method = :invalid)
     @test_throws ErrorException plot_vpc(_PLOT_RES_MLE; obs_percentiles_mode = :invalid)
+    @test_throws r"must be :pooled or :per_individual" plot_vpc(_PLOT_RES_MLE; obs_percentiles_mode = :zzz)
     @test_throws ErrorException plot_vpc(
         _PLOT_RES_MLE;
         obs_percentiles_mode = :per_individual, obs_percentiles_method = :kernel

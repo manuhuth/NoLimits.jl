@@ -537,7 +537,10 @@ get_method(res::FitResult) = res.method
 """
     get_objective(res::FitResult) -> Real
 
-Return the final objective value (e.g. negative log-likelihood for MLE).
+Return the final objective value. For most methods it is minimized, e.g. the negative
+log-likelihood for MLE. `SAEM` and `MCEM` report the final Monte Carlo estimate of the
+Q-function and `VI` the final ELBO; these are maximized and are not the marginal
+log-likelihood.
 """
 get_objective(res::FitResult) = res.summary.objective
 
@@ -1029,6 +1032,9 @@ end
 # `constants`/`penalty` take plain NamedTuples, so users reasonably expect the same of
 # `theta_0_untransformed`; merge one onto the model's declared starting values (#206).
 function _coerce_theta_0(dm::DataModel, θ0)
+    # A narrower eltype (Float32) clashes with the Float64 bounds and optimizer state.
+    θ0 isa ComponentArray && eltype(θ0) <: Real && promote_type(eltype(θ0), Float64) !== eltype(θ0) &&
+        return ComponentArray(Float64.(ComponentArrays.getdata(θ0)), getaxes(θ0))
     θ0 isa NamedTuple || return θ0
     fe = get_fixed(get_model(dm))
     known = Set(get_names(fe))
@@ -1194,11 +1200,13 @@ function resolve_optimizer_bounds(
         method_label::AbstractString = "this method"
     )
     lower_t, upper_t = get_bounds_transformed(fe)
-    lower_vec = collect(_ca_subset(lower_t, free_names))
-    upper_vec = collect(_ca_subset(upper_t, free_names))
+    lower_ca = _ca_subset(lower_t, free_names)
+    upper_ca = _ca_subset(upper_t, free_names)
+    lower_vec = collect(lower_ca)
+    upper_vec = collect(upper_ca)
     use_bounds = !ignore_model_bounds &&
         !(all(isinf, lower_vec) && all(isinf, upper_vec))
-    normalize_bound = function (bound, fallback)
+    normalize_bound = function (bound, fallback, fallback_ca)
         bound === nothing && return fallback
         if bound isa Number
             length(fallback) == 1 ||
@@ -1206,8 +1214,19 @@ function resolve_optimizer_bounds(
             return [bound]
         end
         if bound isa ComponentArray || bound isa NamedTuple
-            b = bound isa ComponentArray ? bound : ComponentArray(bound)
-            return collect(_ca_subset(b, free_names))
+            names = collect(propertynames(bound))
+            unknown = setdiff(names, get_names(fe))
+            isempty(unknown) || throw(
+                ArgumentError(
+                    "$(method_label): lb/ub name(s) $(join(string.(unknown), ", ")) are not fixed effects of the model. Known fixed effects: $(join(string.(get_names(fe)), ", "))."
+                )
+            )
+            # Free parameters missing from the bound keep their declared bound.
+            out = ComponentArray(float.(collect(fallback_ca)), getaxes(fallback_ca))
+            for n in names
+                n in free_names && setproperty!(out, n, getproperty(bound, n))
+            end
+            return collect(out)
         end
         return collect(bound)
     end
@@ -1215,8 +1234,8 @@ function resolve_optimizer_bounds(
     if user_bounds && !isempty(keys(effective_constants)) && emit_info
         @info "Bounds for constant parameters are ignored." constants = collect(keys(effective_constants))
     end
-    lb = user_bounds ? normalize_bound(user_lb, lower_vec) : lower_vec
-    ub = user_bounds ? normalize_bound(user_ub, upper_vec) : upper_vec
+    lb = user_bounds ? normalize_bound(user_lb, lower_vec, lower_ca) : lower_vec
+    ub = user_bounds ? normalize_bound(user_ub, upper_vec, upper_ca) : upper_vec
     user_bounds && _validate_user_bounds(
         fe, free_names, lb, ub,
         length(lower_vec), user_lb, user_ub, method_label
@@ -1229,7 +1248,11 @@ function resolve_optimizer_bounds(
     # ParticleSwarm (like BBO) samples particles uniformly inside the box, so an infinite
     # edge yields all-NaN estimates with a finite objective and no warning (#311).
     opt_label = is_bbo ? "BlackBoxOptim methods require" : "$(nameof(typeof(optimizer))) requires"
-    requires_bounds = is_bbo || optimizer isa OptimizationOptimJL.IPNewton
+    # NLopt global algorithms (GN_*, GD_*, G_MLSL*) fail with INVALID_ARGS without a finite box.
+    is_nlopt_global = nameof(parentmodule(typeof(optimizer))) === :NLopt &&
+        startswith(string(optimizer), "G")
+    is_nlopt_global && (opt_label = "NLopt global algorithm $(optimizer) requires")
+    requires_bounds = is_bbo || is_nlopt_global || optimizer isa OptimizationOptimJL.IPNewton
     requires_finite = requires_bounds || optimizer isa OptimizationOptimJL.ParticleSwarm
     if requires_bounds && !use_bounds
         error(
@@ -1242,6 +1265,31 @@ function resolve_optimizer_bounds(
     if requires_finite && use_bounds && !(all(isfinite, lb) && all(isfinite, ub))
         error("$(opt_label) finite lower and upper bounds for all free parameters.")
     end
+    # With a box Optimization.jl wraps Optim optimizers in Fminbox, which rejects Newton-type ones.
+    if use_bounds && optimizer isa Union{OptimizationOptimJL.Newton, OptimizationOptimJL.NewtonTrustRegion}
+        throw(
+            ArgumentError(
+                "$(method_label): $(nameof(typeof(optimizer))) cannot be used with bounds: Optimization.jl then wraps the optimizer in Optim.Fminbox, which supports only first-order optimizers. The bounds come from $(user_bounds ? "lb/ub" : "the bounds declared in @fixedEffects"). Pass ignore_model_bounds = true (and no lb/ub), or use a first-order optimizer such as LBFGS()."
+            )
+        )
+    end
+    if use_bounds
+        fixed = findfirst(i -> isfinite(lb[i]) && lb[i] == ub[i], eachindex(lb))
+        if fixed !== nothing
+            coord_names = try
+                _flat_names_for_free(fe, collect(free_names))
+            catch
+                Symbol[]
+            end
+            label = length(coord_names) == length(lb) ? "`$(coord_names[fixed])`" :
+                "coordinate $(fixed)"
+            throw(
+                ArgumentError(
+                    "$(method_label): the lower and upper bound of $(label) are equal ($(lb[fixed]), transformed scale), which leaves the optimizer no room. Fix the parameter with `constants` in fit_model instead."
+                )
+            )
+        end
+    end
     if requires_finite && use_bounds
         lb = map((u, m) -> isfinite(m) ? max(u, m) : u, collect(lb), lower_vec)
         ub = map((u, m) -> isfinite(m) ? min(u, m) : u, collect(ub), upper_vec)
@@ -1250,16 +1298,14 @@ function resolve_optimizer_bounds(
     # Without this the optimizer reports the violation in preconditioned z-coordinates
     # (`Initial x[(1,)]=0.0 is outside of [-1.2, -0.8]`), naming no number the user typed;
     # the EM M-steps anchor z at the current iterate and hit the same message (#311).
-    # The start is moved strictly inside, as interior-point optimizers (IPNewton,
-    # InteriorPointBFGS.IPBFGS) reject a start on the bound; for those a start that
-    # already sits on a bound is moved inside too, without a warning.
+    # The start is moved strictly inside, also when it already sits on a bound (without a
+    # warning): interior-point optimizers reject it, and Fminbox moves it to the box midpoint,
+    # which is ±Inf for a half-infinite box.
     if use_bounds
         v = collect(θ0_init)
         outside = findall(i -> !(lb[i] <= v[i] <= ub[i]), eachindex(v))
-        if _needs_interior_start(optimizer)
-            on_bound = findall(i -> v[i] == lb[i] || v[i] == ub[i], eachindex(v))
-            isempty(on_bound) || (θ0_init = _clamp_inside.(v, lb, ub))
-        end
+        on_bound = findall(i -> v[i] == lb[i] || v[i] == ub[i], eachindex(v))
+        isempty(on_bound) || (θ0_init = _clamp_inside.(v, lb, ub))
         if !isempty(outside)
             coord_names = try
                 _flat_names_for_free(fe, collect(free_names))
@@ -1283,9 +1329,6 @@ function _clamp_inside(v, l, u)
     return lo <= hi ? clamp(v, lo, hi) : (l + u) / 2
 end
 
-# ponytail: name check, InteriorPointBFGS is not a dependency (cf. `_supports_refresh`).
-_needs_interior_start(opt) = opt isa OptimizationOptimJL.IPNewton ||
-    nameof(typeof(opt)) === :IPBFGS
 const _resolve_optim_bounds = resolve_optimizer_bounds
 
 # Per-coordinate first-step size for the outer optimizer, chosen from how the coordinate
@@ -1566,7 +1609,7 @@ function get_laplace_random_effects(
     re_names = get_re_names(get_random(get_model(dm)))
     isempty(re_names) && return NamedTuple()
     _, batch_infos, _ = _build_re_batch_infos(dm, constants_re)
-    bstars = get_eb_modes(get_result(res))
+    bstars = _stored_eb_modes(dm, res, batch_infos)
     if bstars === nothing
         # Only the recompute path needs the fit kwargs and a likelihood cache.
         ll_cache = build_ll_cache(
@@ -1575,7 +1618,7 @@ function get_laplace_random_effects(
             serialization = _fit_kw(res, :serialization, EnsembleThreads()),
             force_saveat = true
         )
-        bstars = _laplace_type_bstars(
+        bstars = _laplace_type_modes(
             dm, res, get_params(res; scale = :untransformed), constants_re, ll_cache,
             _default_rng()
         )
@@ -1814,7 +1857,8 @@ function get_random_effects(
     end
     if get_result(res) isa MCEMResult
         θu = get_params(res; scale = :untransformed)
-        bstars = get_eb_modes(get_result(res))
+        _, batch_infos, _ = _build_re_batch_infos(dm, constants_re)
+        bstars = _stored_eb_modes(dm, res, batch_infos)
         if bstars === nothing
             # Only the recompute path needs the fit kwargs and a likelihood cache
             # (an O(rows) build) — stored modes skip both.
@@ -1826,12 +1870,10 @@ function get_random_effects(
                 dm; ode_args = ode_args, ode_kwargs = ode_kwargs,
                 serialization = serialization, force_saveat = true
             )
+            ebe, rescue = _mcem_ebe_options(res)
             bstars, batch_infos = _compute_bstars(
-                _sampling_dm(dm), θu, constants_re, ll_cache, get_method(res).ebe, rng;
-                rescue = get_method(res).ebe_rescue
+                _sampling_dm(dm), θu, constants_re, ll_cache, ebe, rng; rescue = rescue
             )
-        else
-            _, batch_infos, _ = _build_re_batch_infos(dm, constants_re)
         end
         return _re_dataframes_from_bstars(
             dm, batch_infos, bstars; constants_re = constants_re,
@@ -1843,7 +1885,8 @@ function get_random_effects(
         constants_re = _saem_anneal_constants_re(
             dm, θu, _saem_anneal_names(res), constants_re
         )
-        bstars = get_eb_modes(get_result(res))
+        _, batch_infos, _ = _build_re_batch_infos(dm, constants_re)
+        bstars = _stored_eb_modes(dm, res, batch_infos)
         if bstars === nothing
             # Only the recompute path needs the fit kwargs and a likelihood cache
             # (an O(rows) build) — stored modes skip both.
@@ -1868,8 +1911,6 @@ function get_random_effects(
                 _sampling_dm(dm), θu, constants_re, ll_cache, ebe, rng;
                 rescue = _saem_opts.ebe_rescue
             )
-        else
-            _, batch_infos, _ = _build_re_batch_infos(dm, constants_re)
         end
         return _re_dataframes_from_bstars(
             dm, batch_infos, bstars; constants_re = constants_re,
@@ -1999,15 +2040,32 @@ function get_random_effect_distribution(res::FitResult, re::Symbol; individual::
     return getproperty(dists, re)
 end
 
-# EB modes of a FrequentistREResult / GHQuadratureResult: the stored ones, else (a VEM fit
-# with `store_eb_modes = false`, or `build_fit_result` without `eb_modes`) recomputed at θu
-# with the EBE options of the method when it has them and the defaults otherwise (e.g. a
-# fit loaded from disk), as MCEM/SAEM do for unstored modes.
+# Stored EB modes, or `nothing` when the fit stores none or they do not belong to `dm`:
+# a DataModel other than the fitted one, or a batch layout of a different length.
+function _stored_eb_modes(dm::DataModel, res::FitResult, batch_infos)
+    bstars = get_eb_modes(get_result(res))
+    bstars === nothing && return nothing
+    dm_fit = get_data_model(res)
+    (dm_fit === nothing || dm === dm_fit) || return nothing
+    return length(bstars) == length(batch_infos) ? bstars : nothing
+end
+
+# EBE options of an MCEM fit; a fit loaded from disk keeps none, so use the defaults.
+function _mcem_ebe_options(res::FitResult)
+    m = get_method(res) isa _SavedFittingMethod ? MCEM() : get_method(res)
+    return m.ebe, m.ebe_rescue
+end
+
+# EB modes of a FrequentistREResult / GHQuadratureResult: the stored ones (see
+# `_stored_eb_modes`), else (a VEM fit with `store_eb_modes = false`, `build_fit_result`
+# without `eb_modes`, or another `dm`) recomputed at θu with the EBE options of the
+# method when it has them and the defaults otherwise (e.g. a fit loaded from disk), as
+# MCEM/SAEM do for unstored modes.
 function _laplace_type_bstars(
         dm::DataModel, res::FitResult, θu, constants_re::NamedTuple, ll_cache,
-        rng::AbstractRNG
+        rng::AbstractRNG, batch_infos
     )
-    bstars = get_eb_modes(get_result(res))
+    bstars = _stored_eb_modes(dm, res, batch_infos)
     bstars === nothing || return bstars
     return _laplace_type_modes(dm, res, θu, constants_re, ll_cache, rng)
 end
@@ -2047,7 +2105,7 @@ function _resolve_bstars_for_re(
             serialization = serialization, force_saveat = true
         )
         _, batch_infos, const_cache = _build_re_batch_infos(dm, constants_re)
-        bstars = _laplace_type_bstars(dm, res, θu, constants_re, ll_cache, rng)
+        bstars = _laplace_type_bstars(dm, res, θu, constants_re, ll_cache, rng, batch_infos)
         return bstars, batch_infos, θu, const_cache, ll_cache, constants_re
     end
     if get_result(res) isa MCEMResult
@@ -2060,15 +2118,13 @@ function _resolve_bstars_for_re(
             dm; ode_args = ode_args, ode_kwargs = ode_kwargs,
             serialization = serialization, force_saveat = true
         )
-        bstars = get_eb_modes(get_result(res))
+        _, batch_infos, const_cache = _build_re_batch_infos(dm, constants_re)
+        bstars = _stored_eb_modes(dm, res, batch_infos)
         if bstars === nothing
+            ebe, rescue = _mcem_ebe_options(res)
             bstars, batch_infos = _compute_bstars(
-                _sampling_dm(dm), θu, constants_re, ll_cache, get_method(res).ebe, rng;
-                rescue = get_method(res).ebe_rescue
+                _sampling_dm(dm), θu, constants_re, ll_cache, ebe, rng; rescue = rescue
             )
-            _, _, const_cache = _build_re_batch_infos(dm, constants_re)
-        else
-            _, batch_infos, const_cache = _build_re_batch_infos(dm, constants_re)
         end
         return bstars, batch_infos, θu, const_cache, ll_cache, constants_re
     end
@@ -2085,7 +2141,8 @@ function _resolve_bstars_for_re(
             dm; ode_args = ode_args, ode_kwargs = ode_kwargs,
             serialization = serialization, force_saveat = true
         )
-        bstars = get_eb_modes(get_result(res))
+        _, batch_infos, const_cache = _build_re_batch_infos(dm, constants_re)
+        bstars = _stored_eb_modes(dm, res, batch_infos)
         if bstars === nothing
             _saem_opts = get_method(res) isa _SavedFittingMethod ? SAEM().saem :
                 get_method(res).saem
@@ -2099,9 +2156,6 @@ function _resolve_bstars_for_re(
                 _sampling_dm(dm), θu, constants_re, ll_cache, ebe, rng;
                 rescue = _saem_opts.ebe_rescue
             )
-            _, _, const_cache = _build_re_batch_infos(dm, constants_re)
-        else
-            _, batch_infos, const_cache = _build_re_batch_infos(dm, constants_re)
         end
         return bstars, batch_infos, θu, const_cache, ll_cache, constants_re
     end
@@ -2625,7 +2679,7 @@ function reestimate_ebes(
     # Compute batch structure once; derive active batch set if individuals are specified.
     _, batch_infos_pre, const_cache_pre = _build_re_batch_infos(dm, constants_re)
     active_batch_indices = if individuals !== nothing
-        ind_indices = Set(dm.id_index[id] for id in individuals if haskey(dm.id_index, id))
+        ind_indices = Set(_cdll_id_to_index(dm, id) for id in individuals)
         findall(
             bi -> any(i ∈ ind_indices for i in get_inds(batch_infos_pre[bi])),
             eachindex(batch_infos_pre)
@@ -2678,7 +2732,13 @@ function reestimate_ebes(
     else
         bstars
     end
-    return _with_result(res, _with_eb_modes(get_result(res), new_eb_modes))
+    new_res = _with_result(res, _with_eb_modes(get_result(res), new_eb_modes))
+    dm === get_data_model(res) && return new_res
+    # The new modes belong to `dm`; store it so the accessors reuse them (`_stored_eb_modes`).
+    return FitResult(
+        get_method(res), get_result(new_res), get_summary(res), get_diagnostics(res), dm,
+        get_fit_args(res), get_fit_kwargs(res)
+    )
 end
 
 function reestimate_ebes(res::FitResult; kwargs...)
@@ -2722,20 +2782,21 @@ For model comparison across random-effect methods use
 
 # Keyword Arguments
 - `constants_re::NamedTuple = NamedTuple()`: random effects fixed at given values.
-- `ode_args::Tuple = ()`: additional positional arguments for the ODE solver.
-- `ode_kwargs::NamedTuple = NamedTuple()`: additional keyword arguments for the ODE solver.
+- `ode_args::Tuple`: additional positional arguments for the ODE solver (default: the fit's).
+- `ode_kwargs::NamedTuple`: additional keyword arguments for the ODE solver (default: the fit's).
 - `serialization = EnsembleThreads()`: parallelisation strategy.
 """
 function get_loglikelihood(
         dm::DataModel,
         res::FitResult;
         constants_re::Union{NamedTuple, AbstractDict} = NamedTuple(),
-        ode_args::Tuple = (),
-        ode_kwargs::Union{NamedTuple, AbstractDict} = NamedTuple(),
+        ode_args::Union{Nothing, Tuple} = nothing,
+        ode_kwargs::Union{Nothing, NamedTuple, AbstractDict} = nothing,
         serialization::SciMLBase.EnsembleAlgorithm = EnsembleThreads()
     )
     constants_re = _as_namedtuple(constants_re)
-    ode_kwargs = _as_namedtuple(ode_kwargs)
+    ode_args = _resolve_fit_kw(res, ode_args, :ode_args, ())
+    ode_kwargs = _as_namedtuple(_resolve_fit_kw(res, ode_kwargs, :ode_kwargs, NamedTuple()))
     constants_re = _res_constants_re(res, constants_re)
     θu = get_params(res; scale = :untransformed)
     if get_result(res) isa FrequentistResult || get_result(res) isa MAPResult
@@ -2757,7 +2818,7 @@ function get_loglikelihood(
         )
     elseif get_result(res) isa GHQuadratureResult
         # Re-evaluate the sparse-grid marginal log-likelihood at the estimated θ.
-        level = get_method(res).level
+        level = _ghq_fit_level(res)
         ll_cache = build_ll_cache(
             dm; ode_args = ode_args, ode_kwargs = ode_kwargs,
             serialization = serialization, force_saveat = true
@@ -2771,8 +2832,9 @@ function get_loglikelihood(
         _greedy_foreach(length(batch_infos), length(caches)) do bi, c
             w = _batch_weight(dm, get_inds(batch_infos[bi]))
             iszero(w) && return
+            lvl = level === :auto ? _ghq_auto_level(dm, batch_infos[bi]) : level
             parts[bi] = w * _ghq_batch_ll(
-                dm, batch_infos[bi], θu_re, const_cache, caches[c], level
+                dm, batch_infos[bi], θu_re, const_cache, caches[c], lvl
             )
         end
         any(==(-Inf), parts) && return -Inf
@@ -2790,12 +2852,11 @@ end
 function get_loglikelihood(
         res::FitResult;
         constants_re::Union{NamedTuple, AbstractDict} = NamedTuple(),
-        ode_args::Tuple = (),
-        ode_kwargs::Union{NamedTuple, AbstractDict} = NamedTuple(),
+        ode_args::Union{Nothing, Tuple} = nothing,
+        ode_kwargs::Union{Nothing, NamedTuple, AbstractDict} = nothing,
         serialization::SciMLBase.EnsembleAlgorithm = EnsembleThreads()
     )
     constants_re = _as_namedtuple(constants_re)
-    ode_kwargs = _as_namedtuple(ode_kwargs)
     dm = get_data_model(res)
     dm === nothing &&
         error("This fit result does not store a DataModel; call get_loglikelihood(dm, res) instead.")
@@ -2803,6 +2864,18 @@ function get_loglikelihood(
         dm, res; constants_re = constants_re, ode_args = ode_args,
         ode_kwargs = ode_kwargs, serialization = serialization
     )
+end
+
+# GHQ level of a fit. A fit loaded from disk keeps no method options: use the level of
+# its rule check when stored, else the `:auto` rule.
+function _ghq_fit_level(res::FitResult)
+    m = get_method(res)
+    m isa GHQuadrature && return m.level
+    notes = get_notes(res)
+    notes isa NamedTuple && haskey(notes, :rule_check) && return notes.rule_check.level
+    @warn "This GHQuadrature fit was loaded from disk and does not store its level; " *
+        "using the level = :auto base level." maxlog = 1
+    return :auto
 end
 
 function _default_ebe_options()
@@ -3482,6 +3555,8 @@ function fit_model(
         _validate_theta_0(dm, kwargs.theta_0_untransformed)
     end
     _validate_fit_overrides(dm, kwargs)
+    _base_method(method) isa MCMC ||
+        _validate_re_continuous(dm, string(nameof(typeof(_base_method(method)))))
     get(kwargs, :re_0, nothing) === nothing || _base_method(method) isa Union{SAEM, MCEM} ||
         error("re_0 is supported only by SAEM and MCEM; got $(nameof(typeof(method))).")
     _warn_degenerate_soft_trees(dm, get(kwargs, :theta_0_untransformed, nothing))
@@ -3821,8 +3896,118 @@ function _warn_nonfinite_fit(dm::DataModel, θu, label::AbstractString)
     end
     culprit = isempty(ids) ? "" :
         " Individual(s) with a -Inf log-likelihood contribution at the returned parameters ($(get_primary_id(dm))): $(join(ids, ", "))."
-    @warn "$(label): the objective never became finite, so the optimizer saw a constant value everywhere and stopped without moving. The returned parameters are the starting values, NOT estimates.$(culprit) Check for observations large enough to overflow the residual, and for out-of-domain `log`/`sqrt`/`^` in @formulas or @DifferentialEquation."
+    @warn "$(label): the objective never became finite, so the optimizer saw a constant value everywhere and stopped without moving. The returned parameters are the starting values, NOT estimates.$(culprit) Check for observations large enough to overflow the residual, observations outside the support of their outcome distribution, out-of-domain `log`/`sqrt`/`^` in @formulas or @DifferentialEquation, and a random-effect distribution whose mean is undefined at the start (FOCE). For Laplace/FOCEI, empirical Bayes modes on the support boundary of a bounded random-effect distribution, or an indefinite empirical Bayes Hessian, also make the objective infinite; GHQuadrature or an unbounded reparameterisation of the random effect avoids this."
     return nothing
+end
+
+# Post-fit checks that a Success retcode does not establish (bounded REs, data or weight
+# scale far from the start, saturated transforms). Returns the corrected `converged`.
+# `f`/`g` evaluate the objective and its gradient on the optimizer scale `z`.
+function _postfit_converged(
+        converged, label::AbstractString, dm::DataModel, optimizer;
+        niter = missing, f = nothing, g = nothing, z = nothing, lb = nothing, ub = nothing,
+        θt_start = nothing, θt_hat = nothing
+    )
+    converged === true || return converged
+    # Derivative-free and Optimisers.jl rules do not stop on a small gradient.
+    gradient_based = SciMLBase.requiresgradient(optimizer) &&
+        !(optimizer isa Optimisers.AbstractRule)
+    problems = String[]
+    if gradient_based && niter isa Integer && niter == 0 && !_postfit_stationary(g, z)
+        push!(problems, "the optimizer made zero iterations, so the returned parameters are the start values (a NaN gradient at the start, e.g. from a truncated random-effect distribution, has this effect; Laplace/FOCEI accept `nan_recovery = :fd`)")
+    elseif gradient_based && f !== nothing
+        msg = with_logger(NullLogger()) do
+            _postfit_descent_problem(f, g, z, lb, ub)
+        end
+        msg === nothing || push!(problems, msg)
+    end
+    θt_hat === nothing || append!(problems, _postfit_param_problems(dm, θt_start, θt_hat))
+    isempty(problems) && return converged
+    @warn "$(label): the optimizer reported success, but $(join(problems, "; ")). The fit is marked as not converged."
+    return false
+end
+
+# Zero iterations from a stationary start is a converged fit; without a gradient it is unknown.
+function _postfit_stationary(g, z)
+    (g === nothing || z === nothing) && return false
+    gz = try
+        with_logger(() -> g(z), NullLogger())
+    catch
+        return false
+    end
+    return all(isfinite, gz) && maximum(abs, gz; init = 0.0) <= 1.0e-3
+end
+
+function _postfit_descent_problem(f, g, z, lb, ub)
+    # ponytail: >= 2 objective evaluations per coordinate; skipped for large models (NN,
+    # soft-tree, spline) where that cost matters. A directional probe would scale better.
+    length(z) > 50 && return nothing
+    f0 = f(z)
+    isfinite(f0) || return nothing
+    gz = try
+        g(z)
+    catch
+        nothing
+    end
+    gz !== nothing && any(isnan, gz) &&
+        return "the gradient at the returned point is NaN (Laplace/FOCEI accept `nan_recovery = :fd`)"
+    tol = 1.0e-3 + 1.0e-8 * abs(f0)
+    fsafe(x) = try
+        f(x)
+    catch
+        Inf
+    end
+    # Coordinate-wise, without trusting the gradient: a location parameter left far from
+    # the data scale has a tiny gradient but a large decrease up to steps of ~1e6.
+    # A direction is followed while the objective does not rise, which includes a flat one
+    # (a saturated transform); a better basin beyond a ridge is not searched.
+    for i in eachindex(z), s in (-1.0, 1.0)
+        fprev = f0
+        for step in 10.0 .^ (-4:7)
+            zt = copy(z)
+            zt[i] += s * step
+            lb === nothing || (zt[i] = clamp(zt[i], lb[i], ub[i]))
+            ft = fsafe(zt)
+            ft < f0 - tol && return _postfit_descent_msg(f0 - ft)
+            isfinite(ft) || break
+            ft > fprev && break
+            fprev = ft
+        end
+    end
+    return nothing
+end
+
+_postfit_descent_msg(gain) = "the objective still decreases by $(round(gain; sigdigits = 3)) away from the returned point, so it is not a local minimum (check the data scale against the start values, or the size of the likelihood weights)"
+
+function _postfit_param_problems(dm::DataModel, θt_start, θt_hat)
+    problems = String[]
+    params = get_params(get_model(dm).fixed.fixed)
+    free = θt_start === nothing ? keys(params) : Tuple(propertynames(θt_start))
+    re_syms = _pooled_re_dist_syms(get_model(dm))
+    log_scalars = [
+        n for n in keys(params)
+            if getfield(params, n) isa RealNumber && getfield(params, n).scale === :log
+    ]
+    for n in free
+        p = getfield(params, n)
+        if p isa Union{ProbabilityVector, DiscreteTransitionMatrix} &&
+                p.scale in (:stickbreak, :stickbreakrows)
+            zmax = maximum(abs, getproperty(θt_hat, n); init = 0.0)
+            zmax > 30 &&
+                push!(problems, "stick-break coordinate(s) of $(n) saturated (|z| = $(round(zmax; sigdigits = 3)) > 30), where the gradient vanishes numerically and a probability is pinned near 0 or 1")
+        end
+        # An RE scale started near 0 sits on the pooled stationary point (gradient ~ ω²).
+        if θt_start !== nothing && n in re_syms && n in log_scalars
+            t0 = getproperty(θt_start, n)
+            t1 = getproperty(θt_hat, n)
+            others = [getproperty(θt_hat, m) for m in log_scalars if m != n && !(m in re_syms)]
+            isempty(others) && continue
+            if abs(t1 - t0) < 1.0e-3 && t1 < maximum(others) + log(1.0e-3)
+                push!(problems, "the random-effect scale $(n) = $(round(exp(t1); sigdigits = 3)) stayed at its start value, far below the other scale parameters; a start near zero is a stationary point of the marginal likelihood, so restart with a larger $(n)")
+            end
+        end
+    end
+    return problems
 end
 
 @inline function _reset_numeric_warnings!()
@@ -3896,6 +4081,7 @@ end
         _de_state_at(s.N_sol, s.local_idx[idxs], t)
 end
 SciMLBase.successful_retcode(s::_CFHybridSolution) = SciMLBase.successful_retcode(s.N_sol)
+_de_start_time(s::_CFHybridSolution) = _de_start_time(s.N_sol)
 
 function _cf_hybrid_solve(
         model, compiled, u0, tspan, saveat, plan::ClosedFormPlan,
@@ -4204,13 +4390,14 @@ function _ll_solve_de(dm::DataModel, idx::Int, θ, η_ind, cache::_LLCache, pre)
         sol = _ll_ode_solve_baked(cache, prob, _CrossingReset((r,), [fired], (tinit,), events))
         SciMLBase.successful_retcode(sol) || return _ll_drop_solve(sol.retcode)
         acc = get_de_accessors_builder(get_de(model))(sol, compiled)
-        return merge(acc, NamedTuple{(spec.name,)}((r[],)))
+        return merge(acc, NamedTuple{(spec.name,)}((_crossing_capped(r[], tinit),)))
     end
-    # General path: attach an event callback only for :time crossings; :rootval
-    # crossings need no callback and are read off the solved trajectory afterwards.
+    # General path: every crossing gets an event callback; a :rootval is 0 when its
+    # callback fired by the horizon, else the shortfall read off the solution there.
     sidxs = Vector{Int}(undef, n_cross)
     thr = Vector{Any}(undef, n_cross)
-    time_refs = Vector{Any}(undef, n_cross)   # Ref{T} for :time, `nothing` for :rootval
+    time_refs = Vector{Any}(undef, n_cross)
+    tend = get_tspan(ind)[2]
     cross_cbs = Any[]
     reset_refs = Any[]
     reset_fireds = Base.RefValue{Bool}[]
@@ -4221,24 +4408,25 @@ function _ll_solve_de(dm::DataModel, idx::Int, θ, η_ind, cache::_LLCache, pre)
         c = _crossing_threshold(spec.threshold, θ, pre)
         sidxs[k] = sidx
         thr[k] = c
-        if spec.kind === :time
-            tinit = spec.tmax === nothing ? convert(T, get_tspan(ind)[2]) :
-                convert(T, spec.tmax)
-            r = Ref{T}(tinit)
-            time_refs[k] = r
-            fired = Ref(false)
-            push!(reset_refs, r)
-            push!(reset_fireds, fired)
-            push!(reset_tinits, tinit)
-            push!(
-                cross_cbs,
-                SciMLBase.DiscreteCallback(
-                    _CrossingCondition(sidx, c, fired),
-                    _CrossingAffect(sidx, c, r, fired); save_positions = (false, false)
-                )
+        tinit = spec.kind === :rootval ? convert(T, Inf) :
+            spec.tmax === nothing ? convert(T, tend) : convert(T, spec.tmax)
+        r = Ref{T}(tinit)
+        time_refs[k] = r
+        fired = Ref(false)
+        push!(reset_refs, r)
+        push!(reset_fireds, fired)
+        push!(reset_tinits, tinit)
+        push!(
+            cross_cbs,
+            SciMLBase.DiscreteCallback(
+                _CrossingCondition(sidx, c, fired),
+                _CrossingAffect(sidx, c, r, fired); save_positions = (false, false)
             )
-        else
-            time_refs[k] = nothing
+        )
+        # a rootval horizon before t_end must be a saved point to read the state there
+        h = _crossing_horizon(spec, tend)
+        if spec.kind === :rootval && saveat_use !== nothing && h < tend && !(h in saveat_use)
+            saveat_use = sort!(vcat(saveat_use, h))
         end
     end
     cbset = if isempty(cross_cbs)
@@ -4258,8 +4446,8 @@ function _ll_solve_de(dm::DataModel, idx::Int, θ, η_ind, cache::_LLCache, pre)
     acc = get_de_accessors_builder(get_de(model))(sol, compiled)
     cross_nt = NamedTuple{Tuple(crossings[k].name for k in 1:n_cross)}(
         Tuple(
-            crossings[k].kind === :time ? time_refs[k][] :
-                _crossing_rootval_from_sol(sol, sidxs[k], thr[k]) for k in 1:n_cross
+            crossings[k].kind === :time ? _crossing_capped(time_refs[k][], reset_tinits[k]) :
+                _crossing_rootval(sol, sidxs[k], thr[k], _crossing_horizon(crossings[k], tend), time_refs[k][]) for k in 1:n_cross
         )
     )
     return merge(acc, cross_nt)
@@ -5109,6 +5297,15 @@ function _partition_q1_q2_names(model, free_names::Vector{Symbol})
     return (q1 = q1_free, q2 = q2_free)
 end
 
+# Summed weight w·v of the individuals carrying each level of `re`.
+function _re_level_weight_sums(dm::DataModel, re::Symbol)
+    w = Dict{Any, Float64}()
+    for (i, ind) in enumerate(get_individuals(dm)), lvl in getfield(get_re_groups(ind), re)
+        w[lvl] = get(w, lvl, 0.0) + _ind_wv(dm, i)
+    end
+    return w
+end
+
 """
     compute_shrinkage(res::FitResult; dm, constants_re) -> NamedTuple
 
@@ -5121,6 +5318,9 @@ For `LogNormal` random effects the transformation is `f(x) = log(x)`; for `Norma
 the identity; for all other univariate distributions the linear deviation from the
 population mean is used. Random effects whose distribution has no analytic mean/standard
 deviation (e.g. `NormalizingPlanarFlow`) are omitted from the result with a warning.
+
+Levels whose individuals all have weight `0` (batch or likelihood weights) are left out:
+they do not enter the objective, so their EBEs carry no information.
 
 A value near 0 indicates that EBEs carry individual information. Values above 0.3–0.4
 signal that EBEs are pulled toward the population mean and should not be interpreted as
@@ -5150,6 +5350,7 @@ function compute_shrinkage(
     dists_builder = create_random_effect_distribution(get_random(get_model(dm_use)))
     model_funs = get_model_funs(get_model(dm_use))
     helpers = get_helper_funs(get_model(dm_use))
+    weighted = get_weights(dm_use) !== nothing || get_likelihood_weights(dm_use) !== nothing
 
     pairs = Pair{Symbol, NamedTuple}[]
     for re in re_names
@@ -5163,12 +5364,14 @@ function compute_shrinkage(
         end
         isempty(levels) && continue
         reps = _re_level_representatives(dm_use, re, levels)
+        wsum = weighted ? _re_level_weight_sums(dm_use, re) : nothing
 
         etas = Float64[]
         sigma = NaN
         valid = true
 
         for i in eachindex(levels)
+            wsum === nothing || get(wsum, levels[i], 1.0) > 0 || continue
             ind = get_individuals(dm_use)[reps[i]]
             ebe = Float64(ebes[i])
             isfinite(ebe) || continue

@@ -29,6 +29,17 @@ using Random
     @test length(draws_named.names) == size(draws_named.draws, 2)
 
     @test_throws ErrorException NoLimits.get_chain(res)
+
+    # theta_0_untransformed centres the variational start, so Multistart starts differ (F01).
+    dm = fx_nore_prior_dm()
+    th = NoLimits.get_params(dm; scale = :untransformed)
+    th.a = 50.0
+    meth = NoLimits.VI(; turing_kwargs = (max_iter = 5, progress = false))
+    r50 = fit_model(dm, meth; theta_0_untransformed = th, rng = Random.Xoshiro(1))
+    r0 = fit_model(dm, meth; rng = Random.Xoshiro(1))
+    a50 = NoLimits.get_params(r50; scale = :untransformed).a
+    a0 = NoLimits.get_params(r0; scale = :untransformed).a
+    @test a50 > a0 + 10
 end
 
 @testset "VI requires priors" begin

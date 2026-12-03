@@ -578,7 +578,8 @@ that `Laplace`/`FOCEI`/`GHQuadrature` maximize.
   `ebe_multistart_sampling`: multistart settings for EBE mode computation.
 - `ebe_rescue_on_high_grad` (default `false`), `ebe_rescue_*`: rescue multistart settings
   when an EBE mode has a high gradient norm. Disabled by default.
-- `lb`, `ub`: bounds on the transformed fixed-effect scale, or `nothing`.
+- `lb`, `ub`: bounds on the transformed fixed-effect scale, or `nothing`. They apply to the
+  numeric M-step only, not to closed-form updates (use `builtin_stats = :none` for those).
 - `precondition::Bool = true`: optimize the scaled offset `z` with
   `θ_transformed = θ0 + s .* z`, so every fit starts at `z = 0` and no coordinate can be
   frozen by an unlucky starting value. `s` is 1 for any coordinate already in log/logit
@@ -955,6 +956,10 @@ function _saem_build_sa_anneal_targets(
     return NamedTuple(pairs)
 end
 
+# Matrix targets are covariances: only the diagonal (variances) gets a floor.
+_saem_sa_anneal_idx(v::AbstractMatrix) = diagind(v)
+_saem_sa_anneal_idx(v) = eachindex(v)
+
 function _saem_apply_sa_anneal_clamp(
         θu::ComponentArray, active::NamedTuple,
         initial::NamedTuple, iter::Int, anneal_iters::Int,
@@ -962,6 +967,8 @@ function _saem_apply_sa_anneal_clamp(
     )
     isempty(keys(active)) && return θu
     iter > anneal_iters && return θu
+    # alpha = 0 gives a zero floor: no annealing
+    all(iszero, values(active)) && return θu
     frac = anneal_iters <= 1 ? 0.0 : Float64(iter - 1) / Float64(anneal_iters - 1)
     # First pass: check if any clamping needed
     needs_clamp = false
@@ -976,7 +983,7 @@ function _saem_apply_sa_anneal_clamp(
             Float64(curr_v) < floor_v && (needs_clamp = true; break)
         else
             α = Float64(getproperty(active, sym))
-            for i in eachindex(curr_v)
+            for i in _saem_sa_anneal_idx(curr_v)
                 floor_v = _saem_sa_anneal_floor_scalar(
                     Float64(init_v[i]), α, frac, schedule
                 )
@@ -997,7 +1004,7 @@ function _saem_apply_sa_anneal_clamp(
             floor_v = _saem_sa_anneal_floor_scalar(Float64(init_v), α, frac, schedule)
             Float64(curr_v) < floor_v && setproperty!(new_θu, sym, floor_v)
         else
-            for i in eachindex(curr_v)
+            for i in _saem_sa_anneal_idx(curr_v)
                 floor_v = _saem_sa_anneal_floor_scalar(
                     Float64(init_v[i]), α, frac, schedule
                 )
@@ -1352,7 +1359,7 @@ end
 #     is no target, and the exact conditional maximizer of the variance is the second
 #     moment about that known mean, with no empirical-mean correction.
 function _saem_parse_re_mean_target(μarg, fixed_set::Set{Symbol})
-    μarg isa Symbol && return ((μarg in fixed_set) ? μarg : nothing, false)
+    μarg isa Symbol && return (μarg in fixed_set) ? (μarg, false) : (nothing, true)
     if μarg isa Expr && μarg.head === :call && length(μarg.args) == 3 &&
             μarg.args[1] === :+
         lhs, rhs = μarg.args[2], μarg.args[3]
@@ -1663,6 +1670,7 @@ function _saem_autodetect_gaussian_re(dm::DataModel, fixed_names::Vector{Symbol}
     fixed_set = Set(fixed_names)
     re_dists = get_re_dist_exprs(re_model)
     shared = _saem_shared_closed_form_targets(dm, fixed_names)
+    θ0 = get_θ0_untransformed(get_fixed(get_model(dm)))
 
     cov_pairs = Pair{Symbol, Any}[]
     mean_pairs = Pair{Symbol, Any}[]
@@ -1673,7 +1681,21 @@ function _saem_autodetect_gaussian_re(dm::DataModel, fixed_names::Vector{Symbol}
         mapping = _saem_parse_re_gaussian_mapping(getproperty(re_dists, re), fixed_set)
         mapping === nothing && continue
         push!(family_pairs, re => mapping.family)
-        if mapping.cov !== nothing && !_saem_target_is_shared(mapping.cov, shared)
+        # The covariance update is the second moment about the mean, so it needs a mean that
+        # is mapped or known; a covariate-dependent mean such as μ + γ * w is neither.
+        dist_expr = getproperty(re_dists, re)
+        centered = mapping.family === :exponential || mapping.mean !== nothing ||
+            mapping.mean_offset || (
+            # literal/covariate mean: pooled-mean update as before
+            mapping.family in (:mvlognormal, :mvlogitnormal) &&
+                !_saem_expr_has_fixed_symbol(dist_expr.args[2], fixed_set)
+        )
+        # MvNormal(μ, v) with a vector v reads v as standard deviations, not variances.
+        vec_scale = mapping.family in (:mvnormal, :mvlognormal, :mvlogitnormal) &&
+            dist_expr.args[3] isa Symbol && hasproperty(θ0, dist_expr.args[3]) &&
+            getproperty(θ0, dist_expr.args[3]) isa AbstractVector
+        if mapping.cov !== nothing && centered && !vec_scale &&
+                !_saem_target_is_shared(mapping.cov, shared)
             push!(cov_pairs, re => mapping.cov)
         end
         if mapping.mean !== nothing && !_saem_target_is_shared(mapping.mean, shared)
@@ -1909,9 +1931,11 @@ end
 function _saem_detect_centering_pairs(
         dm::DataModel, free_names::Vector{Symbol}; lognormal::Bool = false,
         penalty::NamedTuple = NamedTuple(), extra_objective = nothing,
-        lb = nothing, ub = nothing
+        lb = nothing, ub = nothing, constants_re::NamedTuple = NamedTuple()
     )
     # The shift after each M-step would undo a penalty, extra objective or user bound (#421).
+    # A pinned level of the RE would not be shifted, so a + η would change for it.
+    pinned(re) = haskey(constants_re, re) && !isempty(getfield(constants_re, re))
     extra_objective === nothing || return NamedTuple{(:fe, :re, :k, :mode), Tuple{Symbol, Symbol, Int, Symbol}}[]
     model = get_model(dm)
     fe = get_fixed(model)
@@ -1953,7 +1977,7 @@ function _saem_detect_centering_pairs(
     for re in get_re_names(get_random(model))
         fam = hasproperty(family, re) ? getproperty(family, re) : :unsupported
         fam in (:normal, :mvnormal) || continue
-        re in excluded && continue
+        (re in excluded || pinned(re)) && continue
         rc = get_laplace_cache(get_re_group_info(dm))
         ri = findfirst(==(re), get_re_names(rc))
         ri === nothing && continue
@@ -1986,7 +2010,7 @@ function _saem_detect_centering_pairs(
     for re in get_re_names(get_random(model))
         fam = hasproperty(family, re) ? getproperty(family, re) : :unsupported
         fam === :lognormal || continue
-        re in excluded && continue
+        (re in excluded || pinned(re)) && continue
         rc = get_laplace_cache(get_re_group_info(dm))
         ri = findfirst(==(re), get_re_names(rc))
         (ri === nothing || !rc.is_scalar[ri]) && continue
@@ -2008,6 +2032,22 @@ _em_user_bound_finite(b::Number, ::Symbol) = isfinite(b)
 function _em_user_bound_finite(b, a::Symbol)
     has = b isa NamedTuple ? haskey(b, a) : hasproperty(b, a)
     return has && any(isfinite, getproperty(b, a))
+end
+
+# Closed-form updates use only the declared bounds; say so when a user bound is ignored.
+function _em_warn_closed_form_bounds(cfg, lb, ub, label::AbstractString)
+    cfg.builtin_stats_mode === :closed_form || return nothing
+    syms = Symbol[]
+    _saem_collect_target_symbols!(syms, cfg.re_cov_params)
+    _saem_collect_target_symbols!(syms, cfg.re_mean_params)
+    _saem_collect_target_symbols!(syms, cfg.resid_var_param)
+    for v in values(cfg.hmm_emission_params)
+        hasproperty(v, :target) && _saem_collect_target_symbols!(syms, v.target)
+    end
+    hit = unique!(filter(a -> _em_user_bound_finite(lb, a) || _em_user_bound_finite(ub, a), syms))
+    isempty(hit) ||
+        @warn "$(label): lb/ub do not apply to closed-form M-step updates; ignored for $(join(hit, ", ")). Use builtin_stats = :none to enforce them."
+    return nothing
 end
 
 # SAEM/MCEM user lb/ub: a full-length plain vector is named over the free coordinates once,
@@ -3992,8 +4032,9 @@ function _fit_model(
     user_ub = _em_named_bounds(method.ub, θ0_t, base_free_names, "SAEM")
     center_pairs = _saem_detect_centering_pairs(
         dm, base_free_names; penalty = penalty, extra_objective = extra_objective,
-        lb = user_lb, ub = user_ub
+        lb = user_lb, ub = user_ub, constants_re = fixed_maps
     )
+    _em_warn_closed_form_bounds(_cf_cfg, user_lb, user_ub, "SAEM")
     if !isempty(center_pairs)
         @info "SAEM: centering fixed effects on their additive random effects: " *
             join(["$(p.mode === :mul ? "log " : "")$(p.fe) ↔ $(p.k == 0 ? p.re : "$(p.re)[$(p.k)]")" for p in center_pairs], ", ")

@@ -288,7 +288,8 @@ marginal likelihood that `Laplace`/`FOCEI`/`GHQuadrature` maximize.
   Autodetected under `:auto`.
 - `re_mean_params::NamedTuple = NamedTuple()`: mapping of RE name to mean parameter.
   Autodetected under `:auto`.
-- `lb`, `ub`: bounds on the transformed fixed-effect scale, or `nothing`.
+- `lb`, `ub`: bounds on the transformed fixed-effect scale, or `nothing`. They apply to the
+  numeric M-step only, not to closed-form updates (use `builtin_stats = :none` for those).
 - Mini-batching (E-step on a subset of batches per iteration): wrap the method in
   [`MiniBatch`](@ref).
 - `precondition::Bool = true`: optimize the scaled offset `z` with
@@ -476,17 +477,7 @@ function _extract_b_samples(chain, info::REBatchInfo, re_names::Vector{Symbol})
     for (i, n) in enumerate(names)
         name_to_idx[String(n)] = i
     end
-    arr = Array(chain)
-    if ndims(arr) == 1
-        iters = size(arr, 1)
-        nparams = 1
-        nchains = 1
-        arr = reshape(arr, iters, nparams, 1)
-    elseif ndims(arr) == 2
-        iters, nparams = size(arr)
-        nchains = 1
-        arr = reshape(arr, iters, nparams, 1)
-    end
+    arr = _chain_array3(chain)
     iters, _, nchains = size(arr)
     ns = iters * nchains
     T = eltype(arr)
@@ -753,7 +744,9 @@ function _em_seed_batch_b(
     error(
         "$(method_label): Cannot find valid initial random effects for batch $bi after 10 tries. " *
             "Initial fixed-effect parameters likely produce -Inf log-likelihood. " *
-            "Try different starting values."
+            "Try different starting values. Individuals with likelihood weight 0 still enter " *
+            "the E-step, which samples the unweighted posterior, so their observations need a " *
+            "finite likelihood; drop such individuals from the data instead."
     )
 end
 
@@ -1489,6 +1482,8 @@ function _mcem_Q_core(
             # (symmetrize + RE-distribution table) out of the sample loop.
             tctx = _safe_theta_ctx(dm, info, θ, cache_c)
             for s in 1:size(samples, 2)
+                # zero IS weight (e.g. a draw outside the RE support) drops out of Q
+                ws !== nothing && iszero(ws[s]) && continue
                 b = view(samples, :, s)
                 logf = logf_fn(
                     dm, info, θ, b, const_cache, cache_c; tctx = tctx
@@ -1516,6 +1511,7 @@ function _mcem_Q_core(
             acc = zero(Tθ)
             tctx = _safe_theta_ctx(dm, info, θ, ll_cache_local)
             for s in 1:size(samples, 2)
+                ws !== nothing && iszero(ws[s]) && continue
                 b = view(samples, :, s)
                 logf = logf_fn(
                     dm, info, θ, b, const_cache, ll_cache_local; tctx = tctx
@@ -1822,8 +1818,10 @@ function _fit_model(
     user_ub = _em_named_bounds(method.ub, θ0_t, free_names, "MCEM")
     center_pairs = _saem_detect_centering_pairs(
         dm, free_names; lognormal = true, penalty = penalty,
-        extra_objective = extra_objective, lb = user_lb, ub = user_ub
+        extra_objective = extra_objective, lb = user_lb, ub = user_ub,
+        constants_re = constants_re
     )
+    _em_warn_closed_form_bounds(_cf_cfg, user_lb, user_ub, "MCEM")
     if !isempty(center_pairs)
         @info "MCEM: centering fixed effects on their additive random effects: " *
             join(["$(p.mode === :mul ? "log " : "")$(p.fe) ↔ $(p.mode === :lnmul ? "log " : "")$(p.k == 0 ? p.re : "$(p.re)[$(p.k)]")" for p in center_pairs], ", ")

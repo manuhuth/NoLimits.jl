@@ -373,13 +373,23 @@ function _define_turing_model_re(
     return fname
 end
 
-function _set_turing_adbackend!(adtype)
-    if isdefined(Turing, :setadbackend!)
-        Turing.setadbackend!(adtype)
-    elseif isdefined(Turing, :setadbackend)
-        Turing.setadbackend(adtype)
+# Turing takes the AD backend as a sampler field, so `MCMC(adtype = ...)` builds the default
+# sampler with it and must agree with a user-supplied gradient-based sampler.
+function _mcmc_resolve_sampler(sampler, adtype)
+    sampler === nothing &&
+        return adtype === nothing ? Turing.NUTS(0.75) : Turing.NUTS(0.75; adtype = adtype)
+    adtype === nothing && return sampler
+    if hasproperty(sampler, :adtype)
+        sampler.adtype == adtype || throw(
+            ArgumentError(
+                "MCMC: adtype = $(adtype) differs from the sampler's adtype $(sampler.adtype). " *
+                    "Pass the backend to the sampler constructor instead, e.g. NUTS(0.75; adtype = $(adtype))."
+            )
+        )
+    else
+        @warn "MCMC: adtype = $(adtype) is not used by the gradient-free sampler $(nameof(typeof(sampler)))."
     end
-    return nothing
+    return sampler
 end
 
 function NoLimits._mcmc_fit_impl(
@@ -527,8 +537,7 @@ function NoLimits._mcmc_fit_impl(
     end
     model = _invokelatest_model(model)
     # `nothing` is the Turing-free sentinel MCMC() carries; resolve it here.
-    sampler = method.sampler === nothing ? Turing.NUTS(0.75) : method.sampler
-    adtype = method.adtype === nothing ? Turing.AutoForwardDiff() : method.adtype
+    sampler = _mcmc_resolve_sampler(method.sampler, method.adtype)
     sampler_defaults = _mcmc_sampler_defaults(sampler)
     n_samples = get(method.turing_kwargs, :n_samples, sampler_defaults.n_samples)
     n_adapt = get(method.turing_kwargs, :n_adapt, sampler_defaults.n_adapt)
@@ -551,7 +560,6 @@ function NoLimits._mcmc_fit_impl(
         @debug "theta_0_untransformed ignored because turing_kwargs already specifies initial_params."
     end
 
-    _set_turing_adbackend!(adtype)
     # Turing >=0.45 defaults to FlexiChains; keep the historical MCMCChains.Chains return
     # type (consumed by get_chain, UQ, summaries, serialization, plotting). A user can still
     # opt into a different chain type via turing_kwargs.

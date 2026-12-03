@@ -1093,3 +1093,33 @@ end  # @testset "GHQuadrature node deduplication"
 # ContinuousUnivariateDistribution fallback (Laplace, InverseGamma).
 # One @Model per family; shared fit / EB / validation shell below.
 # ============================================================
+
+@testset "GHQuadrature: RE bounds that depend on fixed effects stay in the AD graph" begin
+    model = @Model begin
+        @fixedEffects begin
+            ω = RealNumber(0.7, scale = :log)
+            σ = RealNumber(0.3, scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @randomEffects begin
+            η = RandomEffect(truncated(Normal(0.0, ω), -1.0, 1.0); column = :ID)
+        end
+        @formulas begin
+            y ~ Normal(1.0 + η * exp(-0.2 * t), σ)
+        end
+    end
+    n, nobs = 10, 4
+    df0 = DataFrame(ID = repeat(1:n, inner = nobs), t = repeat(range(0, 3, length = nobs), n), y = 0.0)
+    sim = simulate_data(DataModel(model, df0; primary_id = :ID, time_col = :t); rng = MersenneTwister(1))
+    dm = DataModel(model, sim; primary_id = :ID, time_col = :t)
+    th = ComponentArray(ω = 0.7, σ = 0.3)
+    f(x) = NoLimits.ghq_marginal(dm, ComponentArray(x, getaxes(th)); level = 3)
+    g_ad = ForwardDiff.gradient(f, collect(th))
+    g_fd = FiniteDifferences.grad(central_fdm(5, 1), f, collect(th))[1]
+    @test all(isfinite, g_ad)
+    @test isapprox(g_ad, g_fd; rtol = 1.0e-4)
+    res = fit_model(dm, GHQuadrature(optim_kwargs = (; maxiters = 20)))
+    @test isfinite(NoLimits.get_objective(res))
+end

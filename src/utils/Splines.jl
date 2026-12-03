@@ -39,8 +39,11 @@ end
     n > 0 || error("Invalid knots/degree: expected length(knots) > degree+1")
     # Print the primal value: under ForwardDiff `x` is a Dual whose printed form buries
     # the offending number in a page of nested type parameters (#215).
-    (isnan(x) || x < knots[1] || x > knots[end]) &&
-        error("Spline input out of knot range: expected $(knots[1]) ≤ x ≤ $(knots[end]); got $(_spline_primal(x)). Extend the knots or clamp the covariate.")
+    # Compare the primal: a Dual at knots[end] with a positive partial compares greater.
+    # DomainError so a fit treats an out-of-range trial point as infeasible.
+    xp = _spline_primal(x)
+    (isnan(xp) || xp < knots[1] || xp > knots[end]) &&
+        throw(DomainError(xp, "Spline input out of knot range: expected $(knots[1]) ≤ x ≤ $(knots[end]); got $(xp). Extend the knots or clamp the covariate."))
     return n
 end
 
@@ -62,7 +65,9 @@ function _bspline_nonzero(x::Real, knots::AbstractVector{<:Real}, degree::Int)
     # Clamp to the last existing span: at `x == knots[end]` (and inside a repeated
     # right boundary) `searchsortedlast` runs past the last basis function, which made
     # every basis value zero there (#304).
-    mu = min(searchsortedlast(knots, x), m - degree - 1)
+    # Search on the primal with `<`: a Dual compares by its partials at a knot, and
+    # isless orders -0.0 before 0.0; either could give mu = 0.
+    mu = min(searchsortedlast(knots, _spline_primal(x); lt = <), m - degree - 1)
     T = float(promote_type(typeof(x), eltype(knots)))
     prev = zeros(T, degree + 1)   # level k-1: prev[r] = N_{mu-(k-1)+r-1, k-1}
     cur = zeros(T, degree + 1)    # level k:   cur[r]  = N_{mu-k+r-1, k}

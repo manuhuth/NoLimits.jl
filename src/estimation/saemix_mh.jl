@@ -82,6 +82,11 @@ function SaemixMH(;
     )
     p_mcmc = isnothing(target_accept) ? proba_mcmc : Float64(target_accept)
     step_rw = isnothing(adapt_rate) ? stepsize_rw : Float64(adapt_rate)
+    min(n_kern1, n_kern2, n_kern3) >= 0 ||
+        throw(ArgumentError("SaemixMH: n_kern1, n_kern2, n_kern3 must be >= 0."))
+    0 < p_mcmc <= 1 || throw(ArgumentError("SaemixMH: proba_mcmc must be in (0, 1], got $p_mcmc."))
+    step_rw >= 0 || throw(ArgumentError("SaemixMH: stepsize_rw must be >= 0, got $step_rw."))
+    rw_init > 0 || throw(ArgumentError("SaemixMH: rw_init must be > 0, got $rw_init."))
     return SaemixMH(n_kern1, n_kern2, n_kern3, p_mcmc, step_rw, rw_init)
 end
 

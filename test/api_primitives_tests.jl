@@ -951,13 +951,27 @@ end
 
     @testset "fixed-effects method protocol (RidgeMLE skeleton)" begin
         @test NoLimits.fit_method === NoLimits._fit_model
-        @test NoLimits.fit_laplace_family === NoLimits._fit_laplace_family
         dm = fx_nore_dm()
         res = fit_model(dm, RidgeMLE(λ = 3.0); serialization = NoLimits.EnsembleSerial())
         @test NoLimits.get_converged(res) isa Bool
         @test NoLimits.get_params(res; scale = :untransformed) isa ComponentArray
         @test isfinite(NoLimits.get_objective(res))
         @test NoLimits.get_diagnostics(res) !== nothing
+
+        # documented minimal call: keyword defaults, fit_kwargs recorded for UQ, and
+        # extra_objective added to the objective (F25, F40)
+        r0 = NoLimits.fit_fixed_effects(
+            dm, RidgeMLE(λ = 0.0); constants = (; σ = 0.3), penalty = (; a = 3.0)
+        )
+        kw = NoLimits.get_fit_kwargs(r0)
+        @test kw.constants == (; σ = 0.3)
+        @test kw.penalty == (; a = 3.0)
+        r1 = NoLimits.fit_fixed_effects(
+            dm, RidgeMLE(λ = 0.0); constants = (; σ = 0.3), penalty = (; a = 3.0),
+            extra_objective = θ -> 10 * (θ.a - 1)^2
+        )
+        @test NoLimits.get_params(r1; scale = :untransformed).a >
+            NoLimits.get_params(r0; scale = :untransformed).a + 0.1
     end
 
     @testset "marginal-RE method protocol (DiagonalLaplace skeleton)" begin
@@ -966,6 +980,13 @@ end
             dm, APITestDiagonalLaplace(; optim_kwargs = (maxiters = 3,));
             serialization = NoLimits.EnsembleSerial()
         )
+        # documented minimal call: every fit keyword has a default (F40)
+        rmin = NoLimits.fit_laplace_family(
+            dm, NoLimits.Laplace(; optim_kwargs = (maxiters = 3,)),
+            APITestDiagCurvature(), (), NamedTuple(), _ -> nothing;
+            serialization = NoLimits.EnsembleSerial()
+        )
+        @test isfinite(NoLimits.get_objective(rmin))
         # a custom curvature method produces a FrequentistREResult -> first-class accessors
         @test NoLimits.get_result(res) isa NoLimits.FrequentistREResult
         @test NoLimits.get_random_effects(dm, res) isa NamedTuple
@@ -1761,7 +1782,8 @@ end
     for re in (:η_e, :η_s)
         @test getproperty(sw_, re)[!, end] ≈ getproperty(s0_, re)[!, end] rtol = 1.0e-6
     end
-    @test !(sample_random_effects(dm0, fr(dmr); n_samples = 4, rng = Random.Xoshiro(7)).η_s[!, end] ≈ s0_.η_s[!, end])
+    # Stored modes are reused only for the fit's own DataModel; dm0 recomputes them (F30).
+    @test sample_random_effects(dm0, fr(dmr); n_samples = 4, rng = Random.Xoshiro(7)).η_s[!, end] ≈ s0_.η_s[!, end] rtol = 1.0e-6
     @test_throws ArgumentError fit_model(dmr, NoLimits.SAEM(; louis_draws = 50, suffstats = (args...) -> nothing))
     @test_throws ArgumentError fit_model(dmr, NoLimits.MCMC(; sampler = MH()))
 

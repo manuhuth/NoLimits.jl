@@ -69,6 +69,12 @@ end
         bad = t + 1
     end
 
+    # A forward reference used to fail only at the first evaluation (F39).
+    @test_throws "defined later in the same block" @eval @preDifferentialEquation begin
+        k1 = k2 * 2
+        k2 = a
+    end
+
     # An unresolvable symbol used to fall through as a bare UndefVarError (#309).
     prede_unknown = @preDifferentialEquation begin
         v = w + 1

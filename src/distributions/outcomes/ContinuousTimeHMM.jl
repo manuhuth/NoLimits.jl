@@ -86,7 +86,8 @@ function _ct_hmm_probabilities_pathsum_dag(
                 rhs += transition_matrix[i, j] * C[i, r]
             end
             d = λ[j] - λ[r]
-            if abs(d) <= eps_tol
+            # relative gate: for nearly equal rates the 1/d terms cancel catastrophically
+            if abs(d) <= max(eps_tol, 1.0e-4 * max(abs(λ[j]), abs(λ[r])))
                 abs(rhs) <= eps_tol || return nothing
                 C[j, r] = zero(Tprob)
             else
@@ -124,14 +125,15 @@ const _CT_HMM_EQUIL_THRESHOLD = 200.0
 @inline _ct_hmm_primal(x::Real) = x
 @inline _ct_hmm_primal(x::ForwardDiff.Dual) = _ct_hmm_primal(ForwardDiff.value(x))
 
-# Returns the spectral gap of Q: smallest |non-zero eigenvalue|.
+# Returns the spectral gap of Q: slowest decay rate -Re(λ) over non-zero eigenvalues
+# (|λ| overstates the decay of complex pairs, e.g. for cyclic generators).
 # Operates on the primal Float64 values so it works for both plain floats and Dual arrays.
 # The gap is a structural property of Q; the Dual (gradient) parts are irrelevant for
 # determining whether the system has reached equilibrium.
 function _ct_hmm_spectral_gap(Q::AbstractMatrix)
     Q_float = map(_ct_hmm_primal, Q)
     λs = eigvals(Q_float)
-    return minimum(abs.(λs[abs.(λs) .> sqrt(eps(Float64))]))
+    return minimum(-real.(λs[abs.(λs) .> sqrt(eps(Float64))]))
 end
 
 # Stationary distribution of Q: null eigenvector of Qᵀ with ∑πᵢ = 1.
@@ -301,6 +303,8 @@ function ContinuousTimeDiscreteStatesHMM(
     n_states = _hmm_check_state_dims(
         transition_matrix, length(emission_dists), length(initial_dist.p)
     )
+    isfinite(Δt) ||
+        error("Δt must be finite for a continuous-time Markov model; got $(Δt). Check the time column for NaN or Inf values.")
     Δt >= 0 ||
         error("Δt must be nonnegative for a continuous-time Markov model; got $(Δt). Check that observation times are sorted within each individual.")
     _hmm_check_generator_matrix(transition_matrix)
@@ -333,8 +337,8 @@ function posterior_hidden_states(hmm::ContinuousTimeDiscreteStatesHMM, y::Real)
     p_hidden = probabilities_hidden_states(hmm)
     dists = hmm.emission_dists
     pt = _hmm_probs_tuple(p_hidden, dists)
-    u = map((pi, d) -> pi * pdf(d, y), pt, dists)
-    return _hmm_normalize_posterior(u, pt)
+    lw = map((pi, d) -> _hmm_log(pi) + logpdf(d, y), pt, dists)
+    return _hmm_posterior_from_logs(lw, _hmm_logsumexp(lw), pt)
 end
 
 function Distributions.pdf(hmm::ContinuousTimeDiscreteStatesHMM, y::Real)
@@ -348,7 +352,7 @@ function Distributions.logpdf(hmm::ContinuousTimeDiscreteStatesHMM, y::Real)
     p_hidden = probabilities_hidden_states(hmm)
     dists = hmm.emission_dists
     pt = _hmm_probs_tuple(p_hidden, dists)
-    xs = map((pi, d) -> log(pi) + logpdf(d, y), pt, dists)
+    xs = map((pi, d) -> _hmm_log(pi) + logpdf(d, y), pt, dists)
     return _hmm_logsumexp(xs)
 end
 
@@ -360,9 +364,9 @@ function _hmm_logpdf_and_posterior(hmm::ContinuousTimeDiscreteStatesHMM, y::Real
     p_hidden = probabilities_hidden_states(hmm)
     dists = hmm.emission_dists
     pt = _hmm_probs_tuple(p_hidden, dists)
-    lp = _hmm_logsumexp(map((pi, d) -> log(pi) + logpdf(d, y), pt, dists))
-    u = map((pi, d) -> pi * pdf(d, y), pt, dists)
-    return lp, _hmm_normalize_posterior(u, pt)
+    lw = map((pi, d) -> _hmm_log(pi) + logpdf(d, y), pt, dists)
+    lp = _hmm_logsumexp(lw)
+    return lp, _hmm_posterior_from_logs(lw, lp, pt)
 end
 
 function Distributions.rand(rng::AbstractRNG, hmm::ContinuousTimeDiscreteStatesHMM)

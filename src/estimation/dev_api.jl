@@ -746,17 +746,39 @@ delegate to [`fit_fixed_effects`](@ref) (no random effects) or [`fit_laplace_fam
 const fit_method = _fit_model
 
 """
-    fit_fixed_effects(dm, method; objective_term=θu->0.0, constants, penalty, ode_args, ode_kwargs, serialization, kwargs...) -> FitResult
+    fit_fixed_effects(dm, method; objective_term=θu->0.0, constants=NamedTuple(),
+                      penalty=NamedTuple(), extra_objective=nothing, ode_args=(),
+                      ode_kwargs=NamedTuple(), serialization=EnsembleThreads(), rng,
+                      theta_0_untransformed=nothing, store_data_model=true, fit_args=()) -> FitResult
 
 Shared driver for fixed-effects-only methods: minimizes `−loglikelihood + penalty +
-objective_term(θu)` over the free parameters, with constants/bounds/transform/result-packaging
-handled. `objective_term` is a natural-scale add-on (e.g. a ridge penalty or a log-prior; MAP
-passes its prior term here). Requires the method to carry
+objective_term(θu) + extra_objective(θu)` over the free parameters, with
+constants/bounds/transform/result-packaging handled. `objective_term` is a natural-scale add-on
+(e.g. a ridge penalty or a log-prior; MAP passes its prior term here). The fit keywords are
+stored in the result as for `MLE`, so downstream uncertainty quantification inherits
+`constants`, `penalty` and `extra_objective`. Requires the method to carry
 `optimizer`/`optim_kwargs`/`adtype`/`lb`/`ub`/`ignore_model_bounds`.
 """
-fit_fixed_effects(dm::DataModel, method; objective_term = _NoOpTerm(), kwargs...) = _fit_no_re(
-    dm, method; add_term = objective_term, kwargs...
-)
+function fit_fixed_effects(
+        dm::DataModel, method; objective_term = _NoOpTerm(),
+        constants::NamedTuple = NamedTuple(), penalty::NamedTuple = NamedTuple(),
+        extra_objective = nothing, ode_args::Tuple = (),
+        ode_kwargs::NamedTuple = NamedTuple(),
+        serialization::SciMLBase.EnsembleAlgorithm = EnsembleThreads(),
+        rng::AbstractRNG = _default_rng(),
+        theta_0_untransformed::Union{Nothing, ComponentArray} = nothing,
+        store_data_model::Bool = true, fit_args::Tuple = ()
+    )
+    fit_kwargs = (;
+        constants, penalty, ode_args, ode_kwargs, serialization, rng,
+        theta_0_untransformed, store_data_model, extra_objective,
+    )
+    return _fit_no_re(
+        dm, method; add_term = _combine_add_terms(objective_term, extra_objective),
+        constants, penalty, ode_args, ode_kwargs, serialization, rng,
+        theta_0_untransformed, store_data_model, fit_args, fit_kwargs
+    )
+end
 
 """
     fit_laplace_family(dm, method, curvature::AbstractCurvature, args, fit_kwargs, validate_post_transform; kwargs...) -> FitResult
@@ -765,8 +787,25 @@ Shared driver for marginal random-effects methods (Laplace/FOCEI and any custom 
 finds the EB modes, assembles the Laplace marginal with the supplied `curvature`, and optimizes
 it with the analytic (envelope + trace-estimator) θ-gradient. Swap only the `curvature`
 ([`AbstractCurvature`](@ref)/[`inner_curvature`](@ref)) to define a new marginal method.
+Keywords default to the values `fit_model` uses.
 """
-const fit_laplace_family = _fit_laplace_family
+function fit_laplace_family(
+        dm::DataModel, method, curvature, args, fit_kwargs, validate_post_transform;
+        nan_recovery::Symbol = hasproperty(method, :nan_recovery) ? method.nan_recovery : :backtrack,
+        allow_bbo::Bool = true, constants::NamedTuple = NamedTuple(),
+        constants_re::NamedTuple = NamedTuple(), penalty::NamedTuple = NamedTuple(),
+        ode_args::Tuple = (), ode_kwargs::NamedTuple = NamedTuple(),
+        serialization::SciMLBase.EnsembleAlgorithm = EnsembleThreads(),
+        rng::AbstractRNG = _default_rng(),
+        theta_0_untransformed::Union{Nothing, ComponentArray} = nothing,
+        store_data_model::Bool = true, extra_objective = nothing
+    )
+    return _fit_laplace_family(
+        dm, method, curvature, args, fit_kwargs, validate_post_transform;
+        nan_recovery, allow_bbo, constants, constants_re, penalty, ode_args, ode_kwargs,
+        serialization, rng, theta_0_untransformed, store_data_model, extra_objective
+    )
+end
 
 # ── Joint objective value + θ-gradient (method-dispatched) ────────────────────
 # One entry point per estimator family, each reusing the exact route its own fit

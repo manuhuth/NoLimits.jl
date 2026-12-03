@@ -127,6 +127,13 @@ end
         s(t) = t
         D(x1) ~ s + 1
     end
+    # `=` instead of `~` and the reserved argument names u/du (F39).
+    @test_throws "Write differential equations with `~`" @eval @DifferentialEquation begin
+        D(x1) = -a * x1
+    end
+    @test_throws "the names u and du are reserved" @eval @DifferentialEquation begin
+        D(x1) ~ -u * x1
+    end
 end
 
 @testset "DifferentialEquation edge cases" begin

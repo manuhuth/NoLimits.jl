@@ -25,7 +25,9 @@ Maximum Likelihood Estimation for models without random effects.
   `adtype` other than ForwardDiff or FiniteDiff evaluates the objective serially, whatever
   `serialization` is.
 - `lb`: lower bounds on the transformed parameter scale, or `nothing` to use the
-  model-declared bounds.
+  model-declared bounds. A `NamedTuple` or `ComponentArray` may name a subset of the free
+  parameters; the others keep their declared bounds. Equal lower and upper bounds are
+  rejected; fix such a parameter with `constants`.
 - `ub`: upper bounds on the transformed parameter scale, or `nothing`.
 - `ignore_model_bounds::Bool = false`: if `true`, ignore the bounds declared in
   `@fixedEffects` (explicit `lb`/`ub` still apply).
@@ -99,7 +101,14 @@ _ad_serialization(adtype, serialization) =
 
 # Bare `AutoEnzyme()` gets runtime activity (and `Duplicated` where the objective captures
 # mutable caches); the conversion lives in NoLimitsEnzymeCoreExt (#432).
-_normalize_adtype(adtype; duplicated::Bool = false) = adtype
+function _normalize_adtype(adtype; duplicated::Bool = false)
+    adtype isa Optimization.AbstractADType || throw(
+        ArgumentError(
+            "adtype must be an ADTypes backend such as Optimization.AutoForwardDiff(); got $(repr(adtype))."
+        )
+    )
+    return adtype
+end
 function _normalize_adtype(adtype::Optimization.AutoEnzyme; duplicated::Bool = false)
     _require_ext(:NoLimitsEnzymeCoreExt, :Enzyme, "`adtype = AutoEnzyme()`")
     return _normalize_enzyme_adtype(adtype, duplicated)
@@ -201,15 +210,20 @@ function _fit_no_re(
     end
     isfinite(final_obj) ||
         _warn_nonfinite_fit(dm, fitted.untransformed, string(nameof(typeof(method))))
-    summary = FitSummary(
-        final_obj, sol.retcode == SciMLBase.ReturnCode.Success,
-        fitted, NamedTuple()
+    niter = hasproperty(sol, :stats) && hasproperty(sol.stats, :iterations) ?
+        sol.stats.iterations : missing
+    obj_z(z) = obj(z, nothing)
+    converged = _postfit_converged(
+        sol.retcode == SciMLBase.ReturnCode.Success, string(nameof(typeof(method))), dm,
+        opt_use; niter = niter, f = mb === nothing ? obj_z : nothing,
+        g = z -> ForwardDiff.gradient(obj_z, z), z = sol.u,
+        lb = use_bounds ? lb_z : nothing, ub = use_bounds ? ub_z : nothing,
+        θt_start = θ0_free_t, θt_hat = fitted.transformed
     )
+    summary = FitSummary(final_obj, converged, fitted, NamedTuple())
     diagnostics = FitDiagnostics(
         (;), (optimizer = method.optimizer,), (retcode = sol.retcode,), NamedTuple()
     )
-    niter = hasproperty(sol, :stats) && hasproperty(sol.stats, :iterations) ?
-        sol.stats.iterations : missing
     raw = hasproperty(sol, :original) ? sol.original : sol
     result = FrequentistResult(sol, final_obj, niter, raw, NamedTuple())
     return FitResult(

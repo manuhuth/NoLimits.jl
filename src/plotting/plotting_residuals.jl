@@ -325,7 +325,8 @@ function _compute_residual_metrics(
     req = Set(residual_list)
     fitted = try
         v = _stat_from_dist(dist, fitted_stat)
-        v isa Number ? Float64(v) : missing
+        # `_stat_from_dist` returns NaN for a statistic the distribution does not implement.
+        (v isa Number && !isnan(v)) ? Float64(v) : missing
     catch
         missing
     end
@@ -483,7 +484,8 @@ Compute residuals for each observation and return a `DataFrame`.
 - `randomize_discrete::Bool = true`: randomize PIT values for discrete outcomes and for
   censored outcomes at a censoring bound.
 - `cdf_fallback_mc::Int = 0`: MC samples for CDF approximation with non-analytic distributions.
-- `ode_args::Tuple = ()`, `ode_kwargs::NamedTuple = NamedTuple()`: forwarded to ODE solver.
+- `ode_args::Tuple`, `ode_kwargs::NamedTuple`: forwarded to the ODE solver. With a fit
+  result they default to the values the fit used, otherwise to `()` and `NamedTuple()`.
 - `mcmc_draws::Int = 1000`, `mcmc_warmup`: MCMC draw settings.
 - `mcmc_quantiles::Vector = [5, 95]`: percentiles for MCMC residual uncertainty bands.
 - `rng::AbstractRNG = Xoshiro(42)`: random-number generator. A fresh generator with
@@ -548,8 +550,8 @@ function get_residuals(
         fitted_stat = mean,
         randomize_discrete::Bool = true,
         cdf_fallback_mc::Int = 0,
-        ode_args::Tuple = (),
-        ode_kwargs::Union{NamedTuple, AbstractDict} = NamedTuple(),
+        ode_args::Union{Nothing, Tuple} = nothing,
+        ode_kwargs::Union{Nothing, NamedTuple, AbstractDict} = nothing,
         mcmc_draws::Int = 1000,
         mcmc_warmup::Union{Nothing, Int} = nothing,
         mcmc_quantiles::Vector{<:Real} = [5, 95],
@@ -558,7 +560,8 @@ function get_residuals(
     )
     params = _as_namedtuple(params)
     constants_re = _as_namedtuple(constants_re)
-    ode_kwargs = _as_namedtuple(ode_kwargs)
+    ode_args = _resolve_fit_kw(res, ode_args, :ode_args, ())
+    ode_kwargs = _as_namedtuple(_resolve_fit_kw(res, ode_kwargs, :ode_kwargs, NamedTuple()))
     dm = _get_dm(res, dm)
     # Residuals of a fit whose objective is not finite are meaningless and used to fail
     # with an unrelated internal error from a NaN parameter vector (#212).
@@ -980,6 +983,7 @@ entry per outcome component. Extra keyword arguments are forwarded to
 - `constants_re::NamedTuple = NamedTuple()`: fix random-effect levels on the natural scale.
 - `marginal_draws::Int = 100`: Monte Carlo draws for `re_mode = :marginal`.
 - `reestimate_kwargs::NamedTuple = NamedTuple()`: forwarded to [`reestimate_ebes`](@ref).
+- `ode_args`, `ode_kwargs`: forwarded to the ODE solver; default to the values the fit used.
 - `rng::AbstractRNG = Xoshiro(42)`: random source for `:marginal`. A fresh generator
   with this fixed seed is created per call, so repeated calls draw the same values.
 """
@@ -991,13 +995,14 @@ function predict(
         marginal_draws::Int = 100,
         reestimate_kwargs::Union{NamedTuple, AbstractDict} = NamedTuple(),
         rng::AbstractRNG = _default_rng(),
-        ode_args::Tuple = (),
-        ode_kwargs::Union{NamedTuple, AbstractDict} = NamedTuple(),
+        ode_args::Union{Nothing, Tuple} = nothing,
+        ode_kwargs::Union{Nothing, NamedTuple, AbstractDict} = nothing,
         kwargs...
     )
     constants_re = _as_namedtuple(constants_re)
     reestimate_kwargs = _as_namedtuple(reestimate_kwargs)
-    ode_kwargs = _as_namedtuple(ode_kwargs)
+    ode_args = _resolve_fit_kw(res, ode_args, :ode_args, ())
+    ode_kwargs = _as_namedtuple(_resolve_fit_kw(res, ode_kwargs, :ode_kwargs, NamedTuple()))
     re_mode = _as_symbol(re_mode)
     # t0 is baked into every individual's tspan at DataModel construction, so a
     # dm_new built with a different t0 silently integrates from the wrong start (#148).
@@ -1077,13 +1082,23 @@ function predict(res::FitResult, newdata; kwargs...)
             "store_data_model = true."
     )
     cfg = dm_old.config
-    dm_new = DataModel(
-        get_model(dm_old), newdata;
+    df = DataFrame(newdata; copycols = false)
+    # Prediction grids need no outcome column, and an all-missing outcome is expected here.
+    missing_obs = [c for c in cfg.obs_cols if !hasproperty(df, c)]
+    if !isempty(missing_obs)
+        df = copy(df)
+        for c in missing_obs
+            df[!, c] = Vector{Union{Missing, Float64}}(missing, nrow(df))
+        end
+    end
+    build = () -> DataModel(
+        get_model(dm_old), df;
         primary_id = cfg.primary_id, time_col = cfg.time_col,
         evid_col = cfg.evid_col, amt_col = cfg.amt_col,
         rate_col = cfg.rate_col, cmt_col = cfg.cmt_col, t0 = cfg.t0,
         serialization = cfg.serialization
     )
+    dm_new = _has_observations(df, cfg) ? build() : with_logger(build, NullLogger())
     return predict(res, dm_new; kwargs...)
 end
 
@@ -1125,7 +1140,7 @@ function _validate_predict_re_mode(res::FitResult, dm::DataModel, re_mode::Symbo
         _cv_has_re_support(res) ||
             error(
             "predict: re_mode=:$re_mode requires a Laplace, FOCEI, GHQuadrature, " *
-                "MCEM, or SAEM fit; got $(typeof(get_result(res)))."
+                "MCEM, or SAEM fit; got a $(_nl_method_name(get_method(res))) fit."
         )
     end
     return nothing
@@ -1270,7 +1285,7 @@ function _predict_marginal(
                 for re in re_names
                     m = Dict{Any, Any}()
                     for lvl in re_meta[re].levels_free
-                        m[lvl] = rand(srng, re_meta[re].dist)
+                        m[lvl] = rand(srng, re_meta[re].dists[lvl])
                 end
                     level_vals[re] = m
             end

@@ -148,8 +148,8 @@ end
             from_default = true
         )
         @test all(b -> abs(abs(b[1]) - 2) < 0.1, s0.cache.bstar_cache.b_star)
-        # in a fit from μ = 0 the modes stay at the saddle η = 0 (no finite Laplace value)
-        # unless the initial multistart moves them
+        # a fit from μ = 0 leaves the saddle η = 0 with or without the initial multistart:
+        # the cold inner solve multistarts at a stationary point with indefinite -H (F07)
         for ims in (false, true)
             logs, _ = Test.collect_test_logs() do
                 fit_model(
@@ -161,7 +161,7 @@ end
                     serialization = SciMLBase.EnsembleSerial()
                 )
             end
-            @test any(l -> occursin("never became finite", string(l.message)), logs) == !ims
+            @test !any(l -> occursin("never became finite", string(l.message)), logs)
         end
     end
 
@@ -180,5 +180,26 @@ end
             @test isfinite(NoLimits.get_objective(res))
             @test calls[] > 0                       # the user's callback still runs
         end
+        # the post-fit EBE solve is cold: committed warm starts are dropped first (F43)
+        logs, _ = Test.collect_test_logs() do
+            fit_model(
+                dm, NoLimits.Laplace(;
+                    warm_starts = AcceptedWarmStarts(; multistart_every = 1, initial_multistart = true),
+                    optim_kwargs = (; maxiters = 20)
+                );
+                serialization = SciMLBase.EnsembleSerial()
+            )
+        end
+        @test !any(l -> occursin("EBE gradient tolerance", string(l.message)), logs)
+    end
+
+    @testset "inner solve escapes a stationary saddle at the prior mean (F07)" begin
+        # μ = 0: log f is even in η, so the default start η = 0 is stationary with indefinite -H
+        θ = ComponentArray(μ = 0.0)
+        @test all(b -> abs(abs(b[1]) - 2) < 0.1, NoLimits.empirical_bayes(dm, θ))
+        vL, _ = NoLimits.objective_and_gradient(NoLimits.Laplace(), dm, θ)
+        vF, _ = NoLimits.objective_and_gradient(NoLimits.FOCEI(), dm, θ)
+        @test isfinite(vL) && isfinite(vF)
+        @test vF ≈ vL rtol = 0.05
     end
 end

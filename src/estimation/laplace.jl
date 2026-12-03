@@ -1969,9 +1969,15 @@ function _laplace_compute_bstar_batch!(
     # rescue passes, and `reestimate_ebes` (all of which build fresh b*-caches).
     multistart_allowed = use_mcmc || !warm_start_usable ||
         !isfinite(best_f) || !isfinite(g_best_norm)
+    ms_possible = multistart_allowed && multistart.k > 0 && (multistart.n > 0 || use_mcmc)
+    # A stationary point with an indefinite -H (e.g. log f even in η at the prior mean) is a
+    # saddle or minimum, not the mode: it must not stop the multistart.
+    indefinite = ms_possible && g_best_norm <= multistart.grad_tol && isfinite(best_f) &&
+        st === nothing && _laplace_mode_indefinite(
+        optimizer, H_best, dm, info, θ_val, b_best, const_cache, ll_cache, cache.ad_cache, bi, tctx
+    )
     stats = nothing   # summary only when a multistart ran: no return value on the hot path
-    if multistart_allowed && g_best_norm > multistart.grad_tol && multistart.k > 0 &&
-            (multistart.n > 0 || use_mcmc)
+    if ms_possible && (g_best_norm > multistart.grad_tol || indefinite)
         g_before, f_before, n_starts, rounds = g_best_norm, best_f, 0, 0
         n_mcmc_stored = use_mcmc ? size(mcmc_candidates, 2) : 0
         n = use_mcmc ? max(multistart.n, n_mcmc_stored) : multistart.n
@@ -2162,6 +2168,27 @@ end
 
 @inline _laplace_sol_hess(sol::_NewtonSol) = sol.H
 @inline _laplace_sol_hess(sol) = nothing
+
+# Is -∇²_b log f not positive definite at b? Reuses the Newton solve's Hessian when it is
+# exact (FOCEI's Gauss-Newton curvature is PD by construction, so it cannot tell).
+# ponytail: block-arrow batches skip this check (dense Hessian too costly there).
+function _laplace_mode_indefinite(
+        optimizer, H, dm, info, θ_val, b, const_cache, ll_cache, ad_cache, bi, tctx
+    )
+    exact = optimizer isa NewtonInner && optimizer.curvature isa ExactHessianCurvature
+    if !exact || H === nothing
+        H = try
+            _laplace_hessian_b(
+                dm, info, θ_val, b, const_cache, ll_cache, ad_cache, bi;
+                ctx = "mode_check", tctx = tctx
+            )
+        catch err
+            _is_numeric_error(err) || rethrow(err)
+            return false
+        end
+    end
+    return !negH_definite_without_jitter(H)
+end
 
 # The b*-solve at a new θ invalidates the batch's log-determinant cache (keyed by b only)
 # and, when the Newton solve returned its curvature at b*, seeds it with that matrix
@@ -3045,13 +3072,16 @@ random effects.
   proportional-error parameter away to a degenerate optimum on a myelosuppression model. Compare
   candidates with [`get_marginal_likelihood`](@ref), which is method-independent.
 - `optim_kwargs = nothing`: keyword arguments for the outer `solve` call; `nothing` = `(; maxiters = 1000)`, plus `reltol = 1e-12` (stop after two successive iterations that change the objective by <= 1e-12 relative) for an Optim.jl optimizer.
-- `adtype`: AD backend for the outer optimizer. Defaults to `AutoForwardDiff()`.
+- `adtype`: kept for interface compatibility; the outer gradient is analytic, so this backend
+  is not used (a second-order outer optimizer differences that gradient).
 - `inner_optimizer`: inner optimizer for computing EBE modes. Defaults to [`NewtonInner`](@ref)
   (damped Newton, falls back to LBFGS when a solve stalls). Give a user-supplied Optim.jl
   optimizer a bounded first step, e.g. `LBFGS(linesearch = LineSearches.BackTracking(maxstep = 1.0))`:
   the default line search can try random-effect values far from the mode (and fail ODE solves).
 - `inner_kwargs::NamedTuple = NamedTuple()`: keyword arguments for the inner `solve` call.
 - `inner_adtype`: AD backend for the inner optimizer. Defaults to `AutoForwardDiff()`.
+  `inner_kwargs` and `inner_adtype` apply to Optimization.jl inner optimizers and to the LBFGS
+  fallback of `NewtonInner`; `NewtonInner` itself uses its own `maxiters`, `g_abstol` and `x_abstol`.
 - `inner_grad_tol`: EB-mode gradient threshold (`:auto`: `1e-8`, or `1e-2` for ODE models).
   It does not stop the inner solve (`NewtonInner` uses its own `g_abstol`/`x_abstol`); it
   is the default of `multistart_grad_tol` and the threshold of the post-fit EB gradient warning.
@@ -3071,7 +3101,9 @@ random effects.
   without it. A positive-definite `-H` is always factorized untouched, so on a healthy
   problem none of the jitter keywords has any effect: a jitter that survived into the
   factor would bias `logdet(-H)` and make the analytic outer gradient inconsistent with
-  the objective, since the gradient treats the jitter as constant.
+  the objective, since the gradient treats the jitter as constant. In the marginal objective
+  a `-H` that is not positive definite without jitter scores the batch `-Inf` (#157); the
+  jitter retry acts in the inner Newton steps and helper paths.
 - `max_tries::Int = 6`: maximum attempts to regularize the Hessian.
 - `jitter_growth::Float64 = 10.0`: multiplicative growth factor for jitter on each retry.
 - `adaptive_jitter::Bool = true`: scale the rescue jitter by `mean|diag(-H)|` so it is
@@ -3139,16 +3171,31 @@ end
 _outer_default_optim_kwargs(optimizer, base::NamedTuple) =
     optimizer isa Optim.AbstractOptimizer ? merge(base, (; reltol = 1.0e-12)) : base
 
-function _validate_laplace_hessian_options(h)
-    h.max_tries >= 1 || error("Laplace: max_tries must be >= 1; got $(h.max_tries).")
+function _validate_laplace_hessian_options(h, label = "Laplace")
+    h.max_tries >= 1 || error("$label: max_tries must be >= 1; got $(h.max_tries).")
     (isfinite(h.jitter) && h.jitter >= 0) ||
-        error("Laplace: jitter must be finite and non-negative; got $(h.jitter).")
+        error("$label: jitter must be finite and non-negative; got $(h.jitter).")
     (isfinite(h.growth) && h.growth > 1) ||
-        error("Laplace: jitter_growth must be finite and > 1; got $(h.growth).")
+        error("$label: jitter_growth must be finite and > 1; got $(h.growth).")
     (isfinite(h.scale_factor) && h.scale_factor > 0) ||
-        error("Laplace: jitter_scale must be finite and > 0; got $(h.scale_factor).")
+        error("$label: jitter_scale must be finite and > 0; got $(h.scale_factor).")
     h.hutchinson_n >= 1 ||
-        error("Laplace: hutchinson_n must be >= 1; got $(h.hutchinson_n).")
+        error("$label: hutchinson_n must be >= 1; got $(h.hutchinson_n).")
+    return nothing
+end
+
+# Keyword checks shared by the Laplace and FOCEI constructors.
+function _validate_laplace_keywords(label, inner_grad_tol, n, k, max_rounds, nan_recovery = :backtrack)
+    (inner_grad_tol === :auto || (inner_grad_tol isa Real && isfinite(inner_grad_tol) && inner_grad_tol > 0)) ||
+        throw(ArgumentError("$label: inner_grad_tol must be :auto or a finite number > 0; got $(repr(inner_grad_tol))."))
+    (n isa Integer && n >= 0) ||
+        throw(ArgumentError("$label: multistart_n must be an integer >= 0; got $(repr(n))."))
+    (k isa Integer && k >= 0) ||
+        throw(ArgumentError("$label: multistart_k must be an integer >= 0; got $(repr(k))."))
+    (max_rounds isa Integer && max_rounds >= 1) ||
+        throw(ArgumentError("$label: multistart_max_rounds must be an integer >= 1; got $(repr(max_rounds))."))
+    nan_recovery isa Union{Symbol, AbstractString} ||
+        throw(ArgumentError("$label: nan_recovery must be :backtrack, :fd or :nan; got $(repr(nan_recovery))."))
     return nothing
 end
 
@@ -3200,6 +3247,9 @@ function Laplace(;
             use_trace_logdet_grad, use_hutchinson, hutchinson_n
         ) : hessian_options
     _validate_laplace_hessian_options(hess)
+    _validate_laplace_keywords(
+        "Laplace", inner_grad_tol, multistart_n, multistart_k, multistart_max_rounds, nan_recovery
+    )
     cache = cache_options === nothing ? LaplaceCacheOptions(theta_tol) : cache_options
     ms = multistart_options === nothing ?
         LaplaceMultistartOptions(
@@ -4191,14 +4241,33 @@ function _fit_laplace_family(
     # the fused AD objective (Optimisers.jl rules), which never evaluate it in Float64 and
     # would otherwise look like an infeasible fit.
     mb_ref[] = nothing
+    fitted = resolve_fitted_parameters(layout, _θt_from_z(sol.u))
+    niter = hasproperty(sol, :stats) && hasproperty(sol.stats, :iterations) ?
+        sol.stats.iterations : missing
+    # Runs before the cold re-solve below, which discards the probe's warm EB state.
+    obj_z(z) = obj_only(z, nothing)
+    function grad_z(z)
+        o, gr = obj_grad(z, nothing)
+        # `obj_grad` reports a NaN gradient (:backtrack) as Inf where `obj_only` is finite.
+        return isfinite(o) ? s_pc .* gr : fill(NaN, length(gr))
+    end
+    converged = sol.retcode == SciMLBase.ReturnCode.Success
+    wall_ref[] === nothing || (
+        converged = _postfit_converged(
+            converged, string(nameof(typeof(method))), dm, opt_use; niter = niter,
+            f = mb === nothing ? obj_z : nothing, g = grad_z, z = sol.u,
+            lb = use_bounds ? lb_z : nothing, ub = use_bounds ? ub_z : nothing,
+            θt_start = θ0_free_t, θt_hat = fitted.transformed
+        )
+    )
     invalidate!()
     fill!(ebe_cache.bstar_cache.has_bstar, false)
+    ebe_cache.warm = nothing   # AcceptedWarmStarts: the final solve is cold too
     final_obj = obj_only(sol.u, nothing)
 
     # No feasible point was ever reached, so `sol.objective` is the infeasibility wall
     # and not a fit; the flat wall otherwise lets the optimizer report success (#247).
     infeasible_fit = wall_ref[] === nothing
-    fitted = resolve_fitted_parameters(layout, _θt_from_z(sol.u))
     # Post-hoc EBE diagnostic (#311): the whole approximation rests on these modes.
     infeasible_fit || _warn_ebe_grad_tol(
         ebe_cache, dm, batch_infos, fitted.untransformed, const_cache, ll_cache,
@@ -4208,7 +4277,7 @@ function _fit_laplace_family(
         _warn_nonfinite_fit(dm, fitted.untransformed, string(nameof(typeof(method))))
     summary = FitSummary(
         final_obj,
-        !infeasible_fit && sol.retcode == SciMLBase.ReturnCode.Success,
+        !infeasible_fit && converged,
         fitted,
         infeasible_fit ?
             "The Laplace objective was infeasible at every parameter tried; the reported value is an infeasibility wall, not a marginal likelihood. Check starting values, and whether a bounded-support random-effect distribution puts empirical Bayes estimates outside its support." :
@@ -4217,8 +4286,6 @@ function _fit_laplace_family(
     diagnostics = FitDiagnostics(
         (;), (optimizer = method.optimizer,), (retcode = sol.retcode,), NamedTuple()
     )
-    niter = hasproperty(sol, :stats) && hasproperty(sol.stats, :iterations) ?
-        sol.stats.iterations : missing
     raw = hasproperty(sol, :original) ? sol.original : sol
     # `sol.u` is the preconditioned offset z, not θ (provenance only — the fitted
     # parameters live in `summary`, and serialization keeps just this vector).
@@ -4301,6 +4368,23 @@ end
 # innermost one and cannot be compressed. Same function (log f at θ(x), x_b + (β - b);
 # x_b + (β - b) == b exactly in Float64), same derivatives, one model solve.
 function _onepass_J_x_inner(dm::DataModel, batch_info::REBatchInfo, θ, b, const_cache, cache, o)
+    try
+        return __onepass_J_x_inner(dm, batch_info, θ, b, const_cache, cache, o)
+    catch err
+        _is_forwarddiff_dual_methoderror(err) || rethrow(err)
+        alg = get_solver_config(get_model(dm)).alg
+        throw(
+            ArgumentError(
+                "Laplace needs third-order ForwardDiff derivatives through the ODE solve, " *
+                    "which failed with ODE solver $(nameof(typeof(alg))) ($(_brief_error_message(err))). " *
+                    "Some solvers do not support this (e.g. Rosenbrock23, whose Jacobian reuse is Float64-typed); " *
+                    "if the solver is the cause, use Rodas5P() or AutoTsit5(Rodas5P()) via set_solver_config, or FOCEI."
+            )
+        )
+    end
+end
+
+function __onepass_J_x_inner(dm::DataModel, batch_info::REBatchInfo, θ, b, const_cache, cache, o)
     no, nb = length(o), length(b)
     n = no + nb
     m1 = n + 1

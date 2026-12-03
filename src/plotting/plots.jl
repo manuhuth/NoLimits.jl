@@ -19,6 +19,7 @@ end
 # list-valued `_resolve_observables`.
 function _get_observable(dm::DataModel, observable)
     observable === nothing && return _resolve_observables(dm, nothing)[1]
+    observable = Symbol(observable)
     obs = get_formulas_meta(get_formulas(get_model(dm))).obs_names
     observable in obs || error("Observable $(observable) not found. Available: $(obs).")
     return observable
@@ -82,18 +83,23 @@ function _can_dense_plot(dm::DataModel)
     return all(v -> v == get_time_col(dm), cov.varying)
 end
 
+# Varying covariates for a dense evaluation at time `t`, under `t` and the time column name.
+_dense_vary(dm::DataModel, t) = merge((t = t,), NamedTuple{(get_time_col(dm),)}((t,)))
+
 function _stat_from_dist(dist, f)
     try
         return f(dist)
-    catch
+    catch err
+        # Only a missing method (e.g. interval-censored distributions without mean or
+        # mode) plots as a gap; other errors from a user callback propagate.
+        err isa MethodError || rethrow()
         if f === mode
             try
                 return Distributions.mode(dist)
-            catch
+            catch err2
+                err2 isa MethodError || rethrow()
             end
         end
-        # Distributions defining neither mean nor mode (e.g. CensoredDistributions'
-        # interval-censored ones) plot as a gap instead of erroring.
         return NaN
     end
 end
@@ -428,7 +434,7 @@ function _fit_curve_from_cache(
     rowwise_re = _needs_rowwise_random_effects(dm, ind_idx; obs_only = true)
     if use_dense
         for (j, t) in enumerate(x_fit)
-            vary = (t = t,)
+            vary = _dense_vary(dm, t)
             obs = calculate_formulas_obs(
                 get_model(dm), θ, η_ind, get_const_cov(ind), vary, sol_accessors
             )
@@ -455,7 +461,9 @@ function _fit_curve_from_cache(
             preds[j] = _stat_from_dist(dist, plot_func)
         end
     end
-    return (x_obs = x_obs, x_fit = x_fit, preds = preds)
+    # rows need not be sorted by x; the curve is drawn in x order
+    p = sortperm(x_fit)
+    return (x_obs = x_obs, x_fit = x_fit[p], preds = preds[p])
 end
 
 function _pred_re_per_individual(dm::DataModel, θ::ComponentArray)

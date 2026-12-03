@@ -295,6 +295,11 @@ end
     s3 = SaemixMH(target_accept = 0.31, adapt_rate = 0.2)
     @test s3.proba_mcmc == 0.31
     @test s3.stepsize_rw == 0.2
+
+    @test_throws ArgumentError SaemixMH(n_kern1 = -3)
+    @test_throws ArgumentError SaemixMH(proba_mcmc = 5.0)
+    @test_throws ArgumentError SaemixMH(stepsize_rw = -1.0)
+    @test_throws ArgumentError SaemixMH(rw_init = 0.0)
 end
 
 @testset "SaemixMH Normal RE recovery" begin

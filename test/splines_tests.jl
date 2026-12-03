@@ -21,8 +21,13 @@ using ForwardDiff
     y_vec = bspline_eval([0.25], coeffs, knots, degree)
     @test y_vec == y
 
-    @test_throws ErrorException bspline_eval(-0.1, coeffs, knots, degree)
-    @test_throws ErrorException bspline_eval(1.1, coeffs, knots, degree)
+    # DomainError: an out-of-range trial point is infeasible, not a fit abort.
+    @test_throws DomainError bspline_eval(-0.1, coeffs, knots, degree)
+    @test_throws DomainError bspline_eval(1.1, coeffs, knots, degree)
+    # The range check compares the primal, so a Dual at a boundary knot is valid.
+    # End slopes of the clamped spline: degree * Δcoeff / Δknot = 4 at both ends.
+    @test ForwardDiff.derivative(z -> bspline_eval(z, coeffs, knots, degree), knots[end]) ≈ 4.0
+    @test ForwardDiff.derivative(z -> bspline_eval(-z, coeffs, knots, degree), knots[1]) ≈ -4.0
 
     # Right boundary knot: the basis used to collapse to all-zero there (#304).
     @test isapprox(sum(bspline_basis(knots[end], knots, degree)), 1.0; atol = 1.0e-10)

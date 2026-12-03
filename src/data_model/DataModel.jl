@@ -323,8 +323,15 @@ function _warn_time_layout(df, config::DataModelConfig)
     for (id, rows) in pairs(_group_row_indices(ids))
         ts = tvals[rows]
         issorted(ts) || push!(unsorted, string(id))
-        tobs = evid === nothing ? ts : tvals[filter(r -> isequal(evid[r], 0), rows)]
-        length(unique(tobs)) == length(tobs) || push!(dups, string(id))
+        obs_rows = evid === nothing ? rows : filter(r -> isequal(evid[r], 0), rows)
+        # Per outcome over its non-missing rows: long-format multi-outcome data repeats
+        # times without observing any outcome twice.
+        cols = [c for c in config.obs_cols if hasproperty(df, c)]
+        dup = isempty(cols) ? !allunique(tvals[obs_rows]) : any(cols) do c
+                col = _get_col(df, c)
+                !allunique(tvals[filter(r -> !ismissing(col[r]), obs_rows)])
+        end
+        dup && push!(dups, string(id))
     end
     isempty(unsorted) ||
         @warn "Rows are not sorted by $(config.time_col) within $(config.primary_id) $(join(string.(unsorted[1:min(end, 5)]), ", ")). Sequential outcomes (HMMs) and dynamic covariates are interpreted in row order."
@@ -372,7 +379,7 @@ function _validate_schema(model, df, config::DataModelConfig)
     _check_missing(_get_col(df, config.time_col), config.time_col)
     _check_missing(_get_col(df, config.primary_id), config.primary_id)
     tcol = _get_col(df, config.time_col)
-    eltype(tcol) <: Real ||
+    nonmissingtype(eltype(tcol)) <: Real ||
         error("Time column $(config.time_col) must contain numeric values, got eltype $(eltype(tcol)).")
     _check_finite(tcol, config.time_col)
     for c in config.obs_cols
@@ -402,8 +409,9 @@ function _validate_schema(model, df, config::DataModelConfig)
             _check_missing(_get_col(df, config.amt_col)[evt_idx], config.amt_col)
             _check_missing(_get_col(df, config.rate_col)[evt_idx], config.rate_col)
             _check_missing(_get_col(df, config.cmt_col)[evt_idx], config.cmt_col)
-            _check_finite(_get_col(df, config.amt_col), config.amt_col)
-            _check_finite(_get_col(df, config.rate_col), config.rate_col)
+            # Observation rows do not use AMT/RATE, so only event rows must be finite.
+            _check_finite(_get_col(df, config.amt_col)[evt_idx], config.amt_col)
+            _check_finite(_get_col(df, config.rate_col)[evt_idx], config.rate_col)
             # A zero-amount infusion has zero duration: the numerical path stops the rate
             # at once while the closed-form path leaves it running forever (#308).
             # Event-only individuals stay legal without a DE (#237.29); with one, every
@@ -435,6 +443,9 @@ function _validate_schema(model, df, config::DataModelConfig)
                 @warn "Model has no @DifferentialEquation block, so the nonzero $(config.amt_col)/$(config.rate_col) values on $(config.evid_col) event rows are ignored; those rows only drop out of the observations."
             end
         end
+    elseif model.de.de !== nothing && hasproperty(df, config.amt_col) &&
+            any(x -> !ismissing(x) && x != 0, _get_col(df, config.amt_col))
+        @warn "Column $(config.amt_col) has nonzero values, but evid_col is not set, so no doses are applied and all rows are observations. Pass evid_col to use the event columns."
     end
 
     # An all-missing outcome frame is a legitimate *simulation* target (`simulate_data`
@@ -463,8 +474,10 @@ function _check_covariate_missing(
         df, col::Symbol, idx, cov_name::Symbol, scope::AbstractString
     )
     data = idx === nothing ? _get_col(df, col) : _get_col(df, col)[idx]
-    if any(ismissing, data)
-        error("Covariate $(cov_name) uses column $(col), but $(col) contains missing values on $(scope). Remove/replace missings before constructing DataModel.")
+    k = findfirst(ismissing, data)
+    if k !== nothing
+        row = idx === nothing ? k : idx[k]
+        error("Covariate $(cov_name) uses column $(col), but $(col) contains missing values ($(count(ismissing, data)) of $(length(data)) checked on $(scope), first at row $(row)). Remove/replace missings before constructing DataModel.")
     end
     return nothing
 end
@@ -1258,6 +1271,8 @@ function _build_callbacks(
     end
 
     function _resolve_cmt(v)
+        # Integer-valued floats (e.g. after an R import) are compartment indices.
+        v isa AbstractFloat && isinteger(v) && (v = Int(v))
         if v isa Integer
             # With a vector state the flat position of a compartment depends on the
             # state lengths, so integer CMT would silently move when a length changes.
@@ -1315,14 +1330,14 @@ function _build_callbacks(
                 end
             end
         elseif ev == 2
-            if t == t0
-                push!(init_resets, (cmt_i, amt_i))
-            else
-                reset_list = get!(reset_by_time, t) do
+            reset_list = t == t0 ? init_resets : get!(reset_by_time, t) do
                     Tuple{Int, Float64}[]
-                end
-                push!(reset_list, (cmt_i, amt_i))
             end
+            for (c, v) in reset_list
+                c == cmt_i && v != amt_i &&
+                    error("Individual $(id_val) has two EVID=2 resets of compartment $(cmt_i) at time $(t) with different values ($(v) and $(amt_i)).")
+            end
+            push!(reset_list, (cmt_i, amt_i))
         else
             error("Unsupported EVID $(ev). Supported values are 1 (dose/infusion) and 2 (reset).")
         end
@@ -1437,6 +1452,9 @@ end
 @inline _private_event_callbacks(::Nothing) = nothing
 _private_event_callbacks(e::EventCallbacks) = deepcopy(e)
 
+# Non-DE models ignore event rows, so their RE levels come from observation rows only.
+_re_rows(model, rows, obs_rows) = (model.de.de === nothing && !isempty(obs_rows)) ? obs_rows : rows
+
 function _build_re_groups(model, df, rows)
     groups = get_re_groups(model.random.random)
     re_names = get_re_names(model.random.random)
@@ -1482,8 +1500,8 @@ function _build_re_group_info(model, df, individuals, row_groups::RowGroups)
         unique_pos_obs = Vector{Vector{Int}}(undef, length(individuals))
         for ind_idx in eachindex(individuals)
             ind = individuals[ind_idx]
-            rows = row_groups.rows[ind_idx]
             obs_rows = row_groups.obs_rows[ind_idx]
+            rows = _re_rows(model, row_groups.rows[ind_idx], obs_rows)
             level_ids_all_i = index_by_row[rows]
             level_ids_obs_i = index_by_row[obs_rows]
             g = getfield(ind.re_groups, re)
@@ -1718,6 +1736,8 @@ function DataModel(
         re_cols = unique([getfield(re_groups, n) for n in get_re_names(model.random.random)])
         if length(re_cols) == 1
             primary_id = re_cols[1]
+        elseif isempty(re_cols)
+            error("DataModel needs primary_id=... for a model without random effects: there is no grouping column to infer the individual grouping from.")
         else
             error("DataModel needs a primary_id when multiple random-effect grouping columns exist ($(re_cols)). Choose one of these columns as primary_id=... to select the individual grouping.")
         end
@@ -1734,6 +1754,11 @@ function DataModel(
         cmt_col, obs_cols, serialization, saveat_mode, t0, weights_col
     )
     _validate_schema(model, df, config)
+    # Event dictionaries, callbacks and tspan expect Float64 times.
+    if eltype(_get_col(df, time_col)) !== Float64
+        df = copy(df; copycols = false)
+        df[!, time_col] = Float64.(_get_col(df, time_col))
+    end
     _validate_observed_markov_coarsed_usage(model, df, config)
 
     cov = model.covariates.covariates
@@ -1794,7 +1819,9 @@ function DataModel(
         else
             extra_min = minimum(time_offsets)
             extra_max = maximum(time_offsets)
-            tmin = minimum(tvals) + extra_min
+            # Formulas are evaluated at observation rows only, not at event rows.
+            tobs = isempty(obs_rows) ? tvals : _get_col(df, time_col)[obs_rows]
+            tmin = minimum(tobs) + extra_min
             tmax = maximum(tvals) + extra_max
             # Only a formula time before the actual integration start is invalid; a
             # negative time is fine when the solve starts at or below it.
@@ -1813,6 +1840,9 @@ function DataModel(
             model, df, rows, config, tspan[1], tspan[2], keys_sorted[i],
             truncated_infusions, layout
         )
+        if !isempty(de_dyn) && tspan[1] < minimum(tvals) && off_min >= 0
+            error("The integration starts at t0 = $(tspan[1]) for individual $(keys_sorted[i]), before the first row at t = $(minimum(tvals)), but the dynamic covariate(s) $(join(de_dyn, ", ")) used in @DifferentialEquation cannot be extrapolated before that row. Pass t0 = nothing to start at the first row, or add a covariate row at t = $(tspan[1]).")
+        end
         if !isempty(de_dyn) && tspan[1] < minimum(tvals)
             error("Formulas request times earlier than the dynamic covariate support for individual $(keys_sorted[i]): the integration span starts at t=$(tspan[1]) (smallest formula time offset $(off_min)), but the dynamic covariate(s) $(join(de_dyn, ", ")) used in @DifferentialEquation are only supported on [$(minimum(tvals)), $(maximum(tvals))] and cannot be extrapolated. Add covariate rows covering t=$(tspan[1]), or change the formula offset (or t0) so that the integration starts at or after $(minimum(tvals)).")
         end
@@ -1823,7 +1853,7 @@ function DataModel(
         # right-hand side; the adaptive controller only respects it if told (#309).
         tstops = isempty(de_dyn) ? Float64[] :
             Float64[x for x in sort(unique(tvals)) if tspan[1] <= x <= tspan[2]]
-        re_groups = _build_re_groups(model, df, rows)
+        re_groups = _build_re_groups(model, df, _re_rows(model, rows, obs_rows))
         cb_times = callbacks !== nothing ? callbacks.all_times : Float64[]
         saveat = _build_saveat(df, rows, obs_rows, time_col, config, time_offsets, cb_times)
         individuals[i] = Individual(series, const_cov, callbacks, tspan, re_groups, saveat, tstops)
@@ -1968,6 +1998,12 @@ function get_closed_form_plan(dm::DataModel)
             p            # opt-in: also general-linear and linear/nonlinear splits
         elseif mode === :diagonal
             (_cf_is_whole(p) && p.mode === :diagonal) ? p :
+                !isempty(get_formulas_crossings(get_formulas(model))) ?
+                error(
+                    "closed_form=:diagonal is not available for models with crossing_time or " *
+                    "crossing_rootval: crossings always use the numerical ODE path. Use " *
+                    "closed_form=:auto or :off."
+                ) :
                 error(
                     "closed_form=:diagonal requires the whole ODE system to be diagonal, " *
                     "constant-coefficient linear with constant forcing, but this " *
