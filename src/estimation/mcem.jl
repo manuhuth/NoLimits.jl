@@ -1813,7 +1813,8 @@ function _fit_model(
     user_ub = _em_named_bounds(method.ub, θ0_t, free_names, "MCEM")
     center_pairs = _saem_detect_centering_pairs(
         dm, free_names; lognormal = true, penalty = penalty,
-        extra_objective = extra_objective, lb = user_lb, ub = user_ub
+        extra_objective = extra_objective, lb = user_lb, ub = user_ub,
+        constants_re = constants_re
     )
     _em_warn_closed_form_bounds(_cf_cfg, user_lb, user_ub, "MCEM")
     if !isempty(center_pairs)

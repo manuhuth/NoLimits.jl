@@ -847,6 +847,8 @@ end
     @test isempty(detect(dm, free; lb = (; a = -1.0)))
     @test isempty(detect(dm, free; extra_objective = θ -> 0.0))
     @test length(detect(dm, free; lb = (; ω = -5.0))) == 1
+    # a pinned level of η would not be shifted with a
+    @test isempty(detect(dm, free; constants_re = (; η = Dict(:A => 0.0))))
     # closed-form targets ignore user bounds: warn
     cfg = NoLimits._saem_resolve_closed_form_config(dm, NoLimits.SAEM(; louis_draws = 50).saem)
     @test_logs (:warn, r"lb/ub do not apply") NoLimits._em_warn_closed_form_bounds(cfg, (; ω = -1.0), nothing, "SAEM")

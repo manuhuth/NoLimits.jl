@@ -1931,9 +1931,11 @@ end
 function _saem_detect_centering_pairs(
         dm::DataModel, free_names::Vector{Symbol}; lognormal::Bool = false,
         penalty::NamedTuple = NamedTuple(), extra_objective = nothing,
-        lb = nothing, ub = nothing
+        lb = nothing, ub = nothing, constants_re::NamedTuple = NamedTuple()
     )
     # The shift after each M-step would undo a penalty, extra objective or user bound (#421).
+    # A pinned level of the RE would not be shifted, so a + η would change for it.
+    pinned(re) = haskey(constants_re, re) && !isempty(getfield(constants_re, re))
     extra_objective === nothing || return NamedTuple{(:fe, :re, :k, :mode), Tuple{Symbol, Symbol, Int, Symbol}}[]
     model = get_model(dm)
     fe = get_fixed(model)
@@ -1975,7 +1977,7 @@ function _saem_detect_centering_pairs(
     for re in get_re_names(get_random(model))
         fam = hasproperty(family, re) ? getproperty(family, re) : :unsupported
         fam in (:normal, :mvnormal) || continue
-        re in excluded && continue
+        (re in excluded || pinned(re)) && continue
         rc = get_laplace_cache(get_re_group_info(dm))
         ri = findfirst(==(re), get_re_names(rc))
         ri === nothing && continue
@@ -2008,7 +2010,7 @@ function _saem_detect_centering_pairs(
     for re in get_re_names(get_random(model))
         fam = hasproperty(family, re) ? getproperty(family, re) : :unsupported
         fam === :lognormal || continue
-        re in excluded && continue
+        (re in excluded || pinned(re)) && continue
         rc = get_laplace_cache(get_re_group_info(dm))
         ri = findfirst(==(re), get_re_names(rc))
         (ri === nothing || !rc.is_scalar[ri]) && continue
@@ -4030,7 +4032,7 @@ function _fit_model(
     user_ub = _em_named_bounds(method.ub, θ0_t, base_free_names, "SAEM")
     center_pairs = _saem_detect_centering_pairs(
         dm, base_free_names; penalty = penalty, extra_objective = extra_objective,
-        lb = user_lb, ub = user_ub
+        lb = user_lb, ub = user_ub, constants_re = fixed_maps
     )
     _em_warn_closed_form_bounds(_cf_cfg, user_lb, user_ub, "SAEM")
     if !isempty(center_pairs)
