@@ -121,12 +121,18 @@ function _simulate_sol_accessors(dm::DataModel, idx::Int, θ, η)
     reset! = events === nothing ? nothing :
         _CrossingReset((), Base.RefValue{Bool}[], (), events)
     if has_cross || get_saveat(ind) === nothing
+        if infusion_rates !== nothing
+            alg = _sim_eager_interp(alg)
+            sc_fb = _sim_eager_interp(solver_cfg.fallback_alg)
+        else
+            sc_fb = solver_cfg.fallback_alg
+        end
         solve_kwargs = _ode_solve_kwargs(
             solver_cfg.kwargs, NamedTuple(), (dense = true,)
         )
         sol = cb === nothing ?
-            _solve_with_fallback(prob, alg, solver_cfg.fallback_alg, solver_cfg.args, reset!; sc..., solve_kwargs...) :
-            _solve_with_fallback(prob, alg, solver_cfg.fallback_alg, solver_cfg.args, reset!; sc..., solve_kwargs..., callback = cb)
+            _solve_with_fallback(prob, alg, sc_fb, solver_cfg.args, reset!; sc..., solve_kwargs...) :
+            _solve_with_fallback(prob, alg, sc_fb, solver_cfg.args, reset!; sc..., solve_kwargs..., callback = cb)
     else
         solve_kwargs = _ode_solve_kwargs(
             solver_cfg.kwargs, NamedTuple(),
@@ -139,6 +145,11 @@ function _simulate_sol_accessors(dm::DataModel, idx::Int, θ, η)
     _nan_if_failed!(sol, idx)
     return _sol_accessors_with_crossings(model, sol, compiled, θ, η, const_cov)
 end
+
+# Lazy Vern interpolants evaluate extra stages after the solve, when the infusion-rate
+# buffer no longer holds the rate of that step, so dense output needs them eager (#479).
+_sim_eager_interp(alg) = hasfield(typeof(alg), :lazy) ?
+    typeof(alg).name.wrapper(alg.stage_limiter!, alg.step_limiter!, alg.thread, false) : alg
 
 # Shared per-(i, row, col) simulation body for both individual simulators. `check_df`
 # supplies the missing-status source, `store(col, i, row, val)` records a drawn value,
