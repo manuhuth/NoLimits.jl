@@ -7,9 +7,9 @@ const _WALD_INV_MAX_COND = 1.0e-4 / eps(Float64)
 
 # Parameters loading most on the given (near-)null directions - the ones that are not
 # identified by the data.
-function _wald_weak_names(F::SVD, weak::AbstractVector{Int}, active_names)
-    length(active_names) == length(F.S) || return collect(active_names)
-    return unique([active_names[argmax(abs.(view(F.V, :, j)))] for j in weak])
+function _wald_weak_names(V::AbstractMatrix, weak::AbstractVector{Int}, active_names)
+    length(active_names) == size(V, 2) || return collect(active_names)
+    return unique([active_names[argmax(abs.(view(V, :, j)))] for j in weak])
 end
 
 # Pseudo-inverse of the objective Hessian for the Wald "bread" matrix.
@@ -20,27 +20,42 @@ end
 # Keep every nonzero singular value so such a direction yields a LARGE variance, and floor
 # the reciprocal of the (near-)singular ones at the conditioning tolerance.
 function _wald_pinv(H::AbstractMatrix, active_names)
-    F = svd(H)
-    n = length(F.S)
-    smax = n == 0 ? 0.0 : maximum(F.S)
+    # Symmetric H: eigen, not svd. For a roundoff-negative null eigenvalue the svd's U and V
+    # columns differ in sign, which turned the large variance into a clipped negative (F10).
+    sym = issymmetric(H)
+    E = sym ? eigen(Symmetric(H)) : nothing
+    F = sym ? nothing : svd(H)
+    vals = sym ? E.values : F.S
+    V = sym ? E.vectors : F.V
+    U = sym ? E.vectors : F.U
+    n = length(vals)
+    smax = n == 0 ? 0.0 : maximum(abs, vals)
     tol_raw = eps(Float64) * smax * maximum(size(H))
     tol = tol_raw > 0 ? tol_raw : eps(Float64)
-    weak = findall(<=(tol), F.S)
+    weak = findall(s -> abs(s) <= tol, vals)
     if !isempty(weak)
         @warn "Wald covariance: the objective Hessian is (near-)singular in " *
             "$(length(weak)) direction(s); the standard errors for these parameters are " *
             "large because they are only weakly identified. Consider reparameterizing or " *
-            "fixing them via `constants=`." parameters = _wald_weak_names(F, weak, active_names) smallest_singular_value = minimum(F.S)
+            "fixing them via `constants=`." parameters = _wald_weak_names(V, weak, active_names) smallest_singular_value = minimum(abs, vals)
     end
     # An exactly zero singular value is the limit of the near-zero case: flooring at `tol`
     # keeps its variance large instead of zero, as the warning above promises (#306).
-    Sinv = [s > tol ? inv(s) : inv(tol) for s in F.S]
-    return F.V * Diagonal(Sinv) * F.U'
+    # A negative eigenvalue at the conditioning limit is roundoff, not a saddle.
+    Sinv = map(vals) do s
+        abs(s) <= tol && return inv(tol)
+        s < 0 && -s <= smax / _WALD_INV_MAX_COND && return inv(-s)
+        return inv(s)
+    end
+    return V * Diagonal(Sinv) * U'
 end
 
 # `symmetrize = false` keeps the inverse of a non-symmetric bread (weighted Louis A).
 function _wald_bread(H::AbstractMatrix, pseudo_inverse::Bool, active_names; symmetrize::Bool = true)
-    F = svd(H)
+    # Conditioning test and inversion on the correlation-scaled matrix; inv(H) = D^-1/2
+    # inv(Hs) D^-1/2. A pure unit spread of the parameters is not singularity (F10).
+    dscale, Hs = _corr_scale(H)
+    F = svd(Hs)
     smax = isempty(F.S) ? 0.0 : maximum(F.S)
     # Zero curvature is no information, not infinite precision. ForwardDiff returns an
     # exactly zero Hessian whenever the objective short-circuits to `Inf`, and that passes
@@ -59,22 +74,23 @@ function _wald_bread(H::AbstractMatrix, pseudo_inverse::Bool, active_names; symm
         smin <= smax / _WALD_INV_MAX_COND &&
             error(
             "Failed to invert Hessian for Wald covariance: it is numerically singular " *
-                "(condition number $(smax / smin)), so the covariance would be dominated by " *
-                "roundoff. Parameter(s) $(join(_wald_weak_names(F, findall(<=(smax / _WALD_INV_MAX_COND), F.S), active_names), ", ")) are only weakly " *
+                "(condition number $(smax / smin) after scaling to unit diagonal), so the covariance would be dominated by " *
+                "roundoff. Parameter(s) $(join(_wald_weak_names(F.V, findall(<=(smax / _WALD_INV_MAX_COND), F.S), active_names), ", ")) are only weakly " *
                 "identified. Consider pseudo_inverse=true, reparameterizing, or fixing them " *
                 "via constants."
         )
     end
-    bread = try
-        pseudo_inverse ? _wald_pinv(H, active_names) : inv(H)
+    bread_s = try
+        pseudo_inverse ? _wald_pinv(Hs, active_names) : inv(Hs)
     catch err
         pseudo_inverse ||
             error("Failed to invert Hessian for Wald covariance. Consider pseudo_inverse=true. Original error: $(sprint(showerror, err))")
         @warn "Falling back to pseudo-inverse for Hessian inversion in UQ." error = sprint(
             showerror, err
         )
-        _wald_pinv(H, active_names)
+        _wald_pinv(Hs, active_names)
     end
+    bread = bread_s ./ (dscale .* dscale')
     symmetrize || return Matrix{Float64}(bread)
     return Matrix{Float64}(0.5 .* (bread .+ bread'))
 end
