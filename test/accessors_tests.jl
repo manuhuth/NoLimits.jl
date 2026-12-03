@@ -154,9 +154,10 @@ end
 
 @testset "Post-fit accessors default to the fit's ODE settings (F18)" begin
     crude = (abstol = 0.1, reltol = 0.1)
-    res = fit_model(
-        fx_ode_dm(), NL.Laplace(; optim_kwargs = (maxiters = 1,)); ode_kwargs = crude
-    )
+    # closed_form = :off: the linear fixture ODE would otherwise skip the solver.
+    m = set_solver_config(fx_ode_model(); saveat_mode = :saveat, closed_form = :off)
+    dm = DataModel(m, fx_ode_df(); primary_id = :ID, time_col = :t)
+    res = fit_model(dm, NL.Laplace(; optim_kwargs = (maxiters = 1,)); ode_kwargs = crude)
     df = fx_ode_df()
     p_fit = NL.predict(res, df).prediction
     @test p_fit == NL.predict(res, df; ode_kwargs = crude).prediction
