@@ -1394,6 +1394,9 @@ struct _MBCustomMethod <: NoLimits.FittingMethod end
         @test NL._schedule_batches!(Int[], _MBRecorder(), 5, 1, rng) == [1, 2]
         @test_throws ErrorException NL._schedule_batches!(Int[], "x", 5, 1, rng)
         @test_throws ErrorException NL._schedule_batches!(Int[], 1.5, 5, 1, rng)
+        # a Bool mask or Float indices are rejected, not read as batch 1 (#469)
+        @test_throws ArgumentError NL._schedule_batches!(Int[], (n, it, r) -> trues(n), 5, 1, rng)
+        @test_throws ArgumentError NL._schedule_batches!(Int[], (n, it, r) -> [1.0, 2.0], 5, 1, rng)
     end
 
     @testset "_check_update_schedule" begin

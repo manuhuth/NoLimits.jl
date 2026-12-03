@@ -28,7 +28,14 @@ function _schedule_batches!(
         resize!(buf, m)
         return buf
     elseif applicable(update_schedule, nbatches, iter, rng)
-        return update_schedule(nbatches, iter, rng)
+        sel = update_schedule(nbatches, iter, rng)
+        # `collect(Int, trues(n))` is all ones, so a Bool mask would silently select batch 1 (#469).
+        all(i -> i isa Integer && !(i isa Bool), sel) || throw(
+            ArgumentError(
+                "MiniBatch schedule must return integer batch indices, got $(eltype(sel)) at iteration $(iter)."
+            )
+        )
+        return sel
     else
         error("Invalid MiniBatch schedule. Use :all, Int minibatch size, or a callable (nbatches::Int, iter::Int, rng::AbstractRNG) -> indices (any iterable of Int); got rng::$(typeof(rng)).")
     end
