@@ -86,6 +86,8 @@ method = NoLimits.VI(; turing_kwargs=NamedTuple())
 
 The convergence flag is `true` when the optimization stops before `max_iter`, or when the ELBO trace is stationary at the end: the last `convergence_window` values (default `20`, at least `4`) are split into two halves, and the difference of the half means must not exceed twice its Monte Carlo standard error plus `convergence_atol + convergence_rtol * |ELBO|` (defaults `1e-6` and `1e-3`).
 
+A key that is not one of the keys above but is within two edits of one (for example `max_iters`) raises a warning, since `Turing.vi` ignores unknown keywords.
+
 ## Fit Keywords
 
 `fit_model(dm, NoLimits.VI(...); ...)` supports:

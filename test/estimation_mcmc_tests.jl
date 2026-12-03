@@ -40,6 +40,12 @@ using SciMLBase
     @test (@test_logs (:warn, r"not used") rs(MH(), fd)) isa MH
     @test _TuringExt._mcmc_is_adaptive(NUTS())
     @test !_TuringExt._mcmc_is_adaptive(MH())
+
+    # Near-miss turing_kwargs keys warn instead of being swallowed by Turing (#495).
+    @test_logs (:warn, r"did you mean n_samples") NoLimits.MCMC(
+        turing_kwargs = (n_sample = 10, n_adapt = 5)
+    )
+    @test_logs NoLimits.MCMC(turing_kwargs = (n_samples = 10, nadapts = 5, thinning = 1))
 end
 
 @testset "MCMC warmup diagnostics describe rows in the chain (#335)" begin

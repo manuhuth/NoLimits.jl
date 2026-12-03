@@ -51,6 +51,9 @@ end
     rising = [(elbo = -30.0 + 0.1 * i,) for i in 1:200]
     @test !_TuringExt._vi_converged(rising, 200)
     @test _TuringExt._vi_converged(rising[1:50], 200)   # stopped early
+
+    @test_logs (:warn, r"did you mean max_iter") NoLimits.VI(turing_kwargs = (max_iters = 50,))
+    @test_logs NoLimits.VI(turing_kwargs = (max_iter = 50, convergence_rtol = 1.0e-3))
 end
 
 @testset "VI requires priors" begin

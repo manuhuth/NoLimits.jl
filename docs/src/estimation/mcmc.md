@@ -105,7 +105,7 @@ Only `NUTS` adapts its step size, so `n_adapt` applies to `NUTS` only.
 `MCMC` interfaces directly with [Turing.jl](https://turinglang.org/). The interaction between NoLimits and Turing is as follows:
 
 - `sampler` is passed directly to `Turing.sample`.
-- `turing_kwargs` are forwarded to `Turing.sample` after removing `n_samples` and `n_adapt`, which NoLimits handles explicitly.
+- `turing_kwargs` are forwarded to `Turing.sample` after removing `n_samples` and `n_adapt`, which NoLimits handles explicitly. A key within two edits of `n_samples`, `n_adapt` or `progress` (for example `n_sample`) raises a warning, since `Turing.sample` ignores unknown keywords.
 - If `progress` is not set in `turing_kwargs`, NoLimits uses the value from `MCMC(progress=...)`.
 - If `verbose` is not set in `turing_kwargs`, the default is `false`.
 - `adtype` sets the automatic differentiation backend of the default `NUTS(0.75)` sampler. A gradient-based sampler you pass carries its own backend (e.g. `NUTS(0.75; adtype = AutoForwardDiff())`); an `adtype` that differs from it raises an error, and a gradient-free sampler ignores it with a warning.
