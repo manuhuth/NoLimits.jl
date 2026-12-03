@@ -333,6 +333,23 @@ end
             body
         )
     )
+    # A fixed effect named ξ is bound in @formulas (#467).
+    m_xi = mk(
+        quote
+            @fixedEffects begin
+                ξ = RealNumber(0.5)
+            end
+            @covariates begin
+                t = Covariate()
+            end
+            @formulas begin
+                y ~ Normal(ξ, 1.0)
+            end
+        end
+    )
+    dm_xi = DataModel(m_xi, DataFrames.DataFrame(ID = [1, 1], t = [0.0, 1.0], y = [0.5, 0.5]); primary_id = :ID, time_col = :t)
+    @test NoLimits.loglikelihood(dm_xi, get_θ0_untransformed(m_xi.fixed.fixed), ComponentArray()) ≈
+        2 * logpdf(Normal(0.5, 1.0), 0.5)
     # Undefined symbol in @formulas / @randomEffects.
     @test_throws ErrorException mk(
         quote

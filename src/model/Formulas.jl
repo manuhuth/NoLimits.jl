@@ -855,7 +855,7 @@ macro formulas(block)
     end
 
     delete!(var_syms, :t)
-    delete!(var_syms, :ξ)
+    # A bare ξ stays: it binds only when the model declares a name ξ (#467).
     for name in det_names
         delete!(var_syms, name)
     end
