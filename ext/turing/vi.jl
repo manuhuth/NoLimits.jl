@@ -293,7 +293,6 @@ function NoLimits._vi_fit_impl(
         @debug "theta_0_untransformed ignored because turing_kwargs provides q_init."
     end
 
-    _set_turing_adbackend!(adtype)
     out = if algorithm === nothing
         Turing.vi(
             rng, model, q_init, max_iter; adtype = adtype,

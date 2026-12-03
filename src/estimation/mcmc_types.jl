@@ -36,8 +36,33 @@ function _warn_if_scaled_params(fe::FixedEffects; method_name::AbstractString = 
         (minimum(pr) < a || maximum(pr) > b) &&
             @warn "$(method_name): the prior of $(spec.name) has support [$(minimum(pr)), $(maximum(pr))] beyond the domain ($(a), $(b)) of its scale $(repr(k)). Sampling ignores the scale, so draws can leave the domain; use a prior restricted to it, e.g. truncated(prior, $(a), $(b))."
     end
+    # Sampling draws from the prior unrestricted, so declared bounds are not enforced.
+    lo_all, hi_all = get_bounds_untransformed(fe)
+    for spec in specs
+        k = spec.kind
+        (k === :identity || k === :log || k === :elementwise) || continue
+        name = spec.name
+        (haskey(priors, name) && hasproperty(lo_all, name)) || continue
+        pr = getfield(priors, name)
+        pr isa Priorless && continue
+        lo, hi = getproperty(lo_all, name), getproperty(hi_all, name)
+        (lo isa Union{Real, AbstractVector{<:Real}}) || continue
+        (any(isfinite, lo) || any(isfinite, hi)) || continue
+        _prior_exceeds_bounds(pr, lo, hi) &&
+            @warn "$(method_name) ignores the declared bounds of $(name) (lower = $(lo), upper = $(hi)): sampling uses its prior, whose support extends beyond them. Use a prior restricted to the bounds, e.g. truncated(prior, lower, upper)."
+    end
     return nothing
 end
+
+_prior_exceeds_bounds(pr::UnivariateDistribution, lo::Real, hi::Real) =
+    minimum(pr) < lo || maximum(pr) > hi
+function _prior_exceeds_bounds(
+        pr::AbstractVector{<:UnivariateDistribution}, lo::AbstractVector, hi::AbstractVector
+    )
+    return any(map(_prior_exceeds_bounds, pr, lo, hi))
+end
+# Support of a joint prior (e.g. MvNormal) is not checkable per coordinate; assume unbounded.
+_prior_exceeds_bounds(pr, lo, hi) = true
 
 # `Array(chain)` is a vector for a one-variable chain and a matrix for one chain; always
 # return iterations x parameters x chains.
@@ -58,8 +83,9 @@ All free fixed effects and random effects must have prior distributions.
   once Turing is loaded.
 - `turing_kwargs::NamedTuple = NamedTuple()`: keyword arguments forwarded to `Turing.sample`
   (e.g. `n_samples`, `n_adapt`).
-- `adtype`: automatic-differentiation backend. `nothing` (the default) resolves to
-  `AutoForwardDiff()` once Turing is loaded.
+- `adtype`: automatic-differentiation backend of the default `NUTS(0.75)` sampler. `nothing`
+  (the default) keeps Turing's `AutoForwardDiff()`. A gradient-based `sampler` carries its own
+  backend; a different `adtype` raises an error.
 - `progress::Bool = false`: whether to display a progress bar during sampling.
 """
 struct MCMC{S, K, A, P} <: FittingMethod
