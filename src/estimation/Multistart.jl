@@ -747,6 +747,11 @@ function fit_model(ms::Multistart, dm::DataModel, method::FittingMethod, args...
     serialization = get(kw_nt, :serialization, EnsembleThreads())
 
     _validate_fit_overrides(dm, kw_nt)
+    # Checked before any start runs, not as "All N multistart runs failed" (#465).
+    _check_fit_kwargs(
+        dm, method, args,
+        Base.structdiff(kw_nt, NamedTuple{(:store_data_model, :pooled_init, :fit_options_pooled_init)})
+    )
     constants = get(kw_nt, :constants, NamedTuple())
     ms_rng = something(ms.rng, _default_rng())
     all_starts = _multistart_initials(dm, ms, ms_rng; constants = constants)

@@ -1649,6 +1649,10 @@ end
     @test_throws r"unsupported keyword .bogus. for GHQuadrature" fit_model(
         dm, NL.GHQuadrature(level = 2); bogus = 1
     )
+    # Multistart checks before any start runs
+    @test_throws r"unsupported keyword .bogus. for Laplace" fit_model(
+        NL.Multistart(n_draws_requested = 2, n_draws_used = 2), dm, NL.Laplace(); bogus = 1
+    )
     @test_throws r"unsupported keyword .constant. for MLE" fit_model(
         dm, NL.MLE(); constant = (a = 1.0,)
     )

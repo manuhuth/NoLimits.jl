@@ -934,6 +934,13 @@ end
 _scale_domain(s::Logit) = ("values in ($(s.lower), $(s.upper))", x -> s.lower < x < s.upper)
 
 function _validate_constant_domain(name::Symbol, spec::TransformSpec, val)
+    if spec.kind in (:cholesky, :expm, :lie)
+        M = reshape(float.(collect(val)), spec.size)
+        (isapprox(M, M'; rtol = 1.0e-8) && isposdef(Symmetric(M))) || throw(
+            ArgumentError("constants.$(name) must be a symmetric positive definite matrix; got $(val).")
+        )
+        return nothing
+    end
     if spec.kind === :elementwise && spec.mask !== nothing
         v = collect(val)
         for j in eachindex(spec.mask)

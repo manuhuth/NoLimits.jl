@@ -226,6 +226,10 @@ end
         end
     end
     dm = DataModel(model, df; primary_id = :ID, time_col = :t)
+    # a non-PD matrix constant names the parameter, not a raw PosDefException
+    @test_throws "constants.Ω must be a symmetric positive definite matrix" fit_model(
+        dm, NoLimits.Laplace(); constants = (Ω = [1.0 2.0; 2.0 1.0],)
+    )
     _outer_grad_matches_fd_t(dm, NoLimits.Laplace(), NoLimits._ExactHess(); rtol = 2.0e-3)
     _outer_grad_matches_fd_t(
         dm, NoLimits.FOCEI(), NoLimits._FOCEIHess(true); rtol = 2.0e-3
