@@ -83,6 +83,17 @@ end
     )
 
     @test warned(() -> fit_model(dm, method; theta_0_untransformed = θ_bad))
+    # Every fit warns, not only the first one of the session (#471).
+    nwarn = count(
+        l -> occursin("Soft tree", string(l.message)),
+        first(
+            Test.collect_test_logs() do
+                fit_model(dm, method; theta_0_untransformed = θ_bad)
+                fit_model(dm, method; theta_0_untransformed = θ_bad)
+            end
+        )
+    )
+    @test nwarn == 2
 
     # Default (random) init and a symmetry-broken start must stay silent.
     @test !warned(() -> fit_model(dm, method))
