@@ -1888,6 +1888,11 @@ struct FitContext{D, B, C, K}
     constants_re::NamedTuple
 end
 
+# FOCE modes are those of the FOCE log-joint (#457).
+_dev_foce_ctx(ctx::FitContext, method) = method isa FOCEI && !method.interaction ?
+    FitContext(ctx.dm, ctx.batch_infos, ctx.const_cache, _with_foce(ctx.cache, true), ctx.constants_re) :
+    ctx
+
 """
     build_fit_context(dm; constants_re=NamedTuple(), ode_args=(), ode_kwargs=NamedTuple())
         -> FitContext
@@ -1923,11 +1928,6 @@ With a context, the primitives lose their cache arguments and address batches by
 The evaluation cache is single-threaded (`ponytail:` serial cache; pass the explicit primitives
 your own per-thread caches when parallelising a custom loop).
 """
-# FOCE modes are those of the FOCE log-joint (#457).
-_dev_foce_ctx(ctx::FitContext, method) = method isa FOCEI && !method.interaction ?
-    FitContext(ctx.dm, ctx.batch_infos, ctx.const_cache, _with_foce(ctx.cache, true), ctx.constants_re) :
-    ctx
-
 function build_fit_context(
         dm::DataModel;
         constants_re::Union{NamedTuple, AbstractDict} = NamedTuple(),

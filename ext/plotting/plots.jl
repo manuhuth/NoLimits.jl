@@ -249,6 +249,23 @@ function _plot_fits_comparison_impl(
     return _save_plot!(fig, save_path)
 end
 
+const _FITS_COMPARISON_KWARGS = (
+    :dm, :plot_func, :plot_data_points, :observable, :individuals_idx, :x_axis_feature,
+    :shared_x_axis, :shared_y_axis, :ncols, :style, :kwargs_subplot, :kwargs_layout,
+    :save_path, :rng,
+)
+
+# Unsupported keywords used to surface as an internal MethodError (#465).
+function _check_fits_comparison_kwargs(kwargs)
+    bad = [k for k in keys(kwargs) if !(k in _FITS_COMPARISON_KWARGS)]
+    isempty(bad) || throw(
+        ArgumentError(
+            "plot_fits_comparison: unsupported keyword(s) $(join(bad, ", ")) for a collection of fits. Supported: $(join(_FITS_COMPARISON_KWARGS, ", "))."
+        )
+    )
+    return nothing
+end
+
 """
     plot_fits_comparison(res::Union{FitResult, MultistartFitResult}; kwargs...)
                          -> Makie.Figure
@@ -280,23 +297,6 @@ entry per component) (`PlotStyle.comparison_line_styles`,
 - `rng` (default: a fresh `Xoshiro(42)` per call) for the posterior-mean parameters of
   MCMC/VI fits.
 """
-const _FITS_COMPARISON_KWARGS = (
-    :dm, :plot_func, :plot_data_points, :observable, :individuals_idx, :x_axis_feature,
-    :shared_x_axis, :shared_y_axis, :ncols, :style, :kwargs_subplot, :kwargs_layout,
-    :save_path, :rng,
-)
-
-# Unsupported keywords used to surface as an internal MethodError (#465).
-function _check_fits_comparison_kwargs(kwargs)
-    bad = [k for k in keys(kwargs) if !(k in _FITS_COMPARISON_KWARGS)]
-    isempty(bad) || throw(
-        ArgumentError(
-            "plot_fits_comparison: unsupported keyword(s) $(join(bad, ", ")) for a collection of fits. Supported: $(join(_FITS_COMPARISON_KWARGS, ", "))."
-        )
-    )
-    return nothing
-end
-
 function plot_fits_comparison(res::Union{FitResult, MultistartFitResult}; kwargs...)
     return plot_fits(_as_fit_result_for_plotting(res); kwargs...)
 end
