@@ -376,11 +376,15 @@ function simulate_data(
         # `rngs[Threads.threadid()]` is unsafe under task migration (two tasks could share
         # one RNG, racing on its state and making the simulation nondeterministic).
         n_chunks = length(rngs)
-        Threads.@threads for c in 1:n_chunks
-            rng_c = rngs[c]
-            for i in c:n_chunks:length(get_individuals(dm))
-                _simulate_individual!(df, dm, i, θ, re_samples, rng_c, replace_missings)
+        try
+            Threads.@threads for c in 1:n_chunks
+                rng_c = rngs[c]
+                for i in c:n_chunks:length(get_individuals(dm))
+                    _simulate_individual!(df, dm, i, θ, re_samples, rng_c, replace_missings)
+                end
             end
+        catch e
+            throw(_nl_unwrap_exception(e))  # same exception as the serial path (#497)
         end
     else
         # ponytail: EnsembleDistributed simulates serially (issue #184) — the `pmap`

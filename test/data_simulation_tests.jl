@@ -457,6 +457,10 @@ end
 
     @test :η in propertynames(sim)
     @test any(sim.y .!= df.y)
+    # errors in the threaded loop surface unwrapped, as in the serial path (#497)
+    bad = (a = 0.3, σ = -1.0)
+    @test_throws DomainError simulate_data(dm; theta_untransformed = bad, serialization = EnsembleThreads())
+    @test_throws DomainError simulate_data(dm; theta_untransformed = bad)
 end
 
 @testset "simulate_data dense solve inside an infusion window (#479)" begin
