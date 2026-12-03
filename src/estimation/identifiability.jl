@@ -459,6 +459,7 @@ function _build_no_re_objective(
         prep,
         fe::FixedEffects;
         penalty::NamedTuple = NamedTuple(),
+        extra_objective = nothing,
         ode_args::Tuple = (),
         ode_kwargs::NamedTuple = NamedTuple(),
         serialization::SciMLBase.EnsembleAlgorithm = EnsembleThreads()
@@ -487,6 +488,7 @@ function _build_no_re_objective(
         if has_penalty
             obj += _penalty_value(θu, penalty)
         end
+        extra_objective === nothing || (obj += extra_objective(θu))
         return obj
     end
 
@@ -509,6 +511,7 @@ function _build_laplace_objective(
         fe::FixedEffects;
         constants_re::NamedTuple = NamedTuple(),
         penalty::NamedTuple = NamedTuple(),
+        extra_objective = nothing,
         ode_args::Tuple = (),
         ode_kwargs::NamedTuple = NamedTuple(),
         serialization::SciMLBase.EnsembleAlgorithm = EnsembleThreads(),
@@ -551,6 +554,10 @@ function _build_laplace_objective(
             obj += _penalty_value(θu, penalty)
             pen_grad = ForwardDiff.gradient(v -> _penalty_value(v, penalty), θu)
             grad_u = grad_u .+ pen_grad
+        end
+        if extra_objective !== nothing
+            obj += extra_objective(θu)
+            grad_u = grad_u .+ ForwardDiff.gradient(extra_objective, θu)
         end
 
         grad_t = apply_inv_jacobian_T(prep.inv_transform, θt_full, grad_u)
@@ -604,6 +611,7 @@ function _identifiability_report(
         constants::NamedTuple = NamedTuple(),
         constants_re::NamedTuple = NamedTuple(),
         penalty::NamedTuple = NamedTuple(),
+        extra_objective = nothing,
         ode_args::Tuple = (),
         ode_kwargs::NamedTuple = NamedTuple(),
         serialization::SciMLBase.EnsembleAlgorithm = EnsembleThreads(),
@@ -631,6 +639,7 @@ function _identifiability_report(
         obj_only, grad_fun, objective_symbol, re_info = _build_no_re_objective(
             dm, method, prep, fe;
             penalty = penalty,
+            extra_objective = extra_objective,
             ode_args = ode_args,
             ode_kwargs = ode_kwargs,
             serialization = serialization
@@ -641,6 +650,7 @@ function _identifiability_report(
             dm, method, prep, fe;
             constants_re = constants_re,
             penalty = penalty,
+            extra_objective = extra_objective,
             ode_args = ode_args,
             ode_kwargs = ode_kwargs,
             serialization = serialization,
@@ -823,11 +833,11 @@ function identifiability_report(
         res::FitResult;
         method::Union{Symbol, AbstractString, FittingMethod} = :fit,
         at::Union{Symbol, AbstractString, ComponentArray} = :fit,
-        constants::Union{Nothing, NamedTuple} = nothing,
-        constants_re::Union{Nothing, NamedTuple} = nothing,
-        penalty::Union{Nothing, NamedTuple} = nothing,
+        constants::Union{Nothing, NamedTuple, AbstractDict} = nothing,
+        constants_re::Union{Nothing, NamedTuple, AbstractDict} = nothing,
+        penalty::Union{Nothing, NamedTuple, AbstractDict} = nothing,
         ode_args::Union{Nothing, Tuple} = nothing,
-        ode_kwargs::Union{Nothing, NamedTuple} = nothing,
+        ode_kwargs::Union{Nothing, NamedTuple, AbstractDict} = nothing,
         serialization::Union{Nothing, SciMLBase.EnsembleAlgorithm} = nothing,
         rng::Union{Nothing, AbstractRNG} = nothing,
         rng_seed::Union{Nothing, UInt64} = nothing,
@@ -842,6 +852,10 @@ function identifiability_report(
     dm === nothing &&
         error("This fit result does not store a DataModel; call identifiability_report(dm, ...) instead.")
 
+    constants = _as_namedtuple(constants)
+    constants_re = _as_namedtuple(constants_re)
+    penalty = _as_namedtuple(penalty)
+    ode_kwargs = _as_namedtuple(ode_kwargs)
     method = _as_symbol(method)
     at = _as_symbol(at)
     hessian_backend = _as_symbol(hessian_backend)
@@ -898,6 +912,7 @@ function identifiability_report(
         constants = constants_use,
         constants_re = constants_re_use,
         penalty = penalty_use,
+        extra_objective = _fit_kw(res, :extra_objective, nothing),
         ode_args = ode_args_use,
         ode_kwargs = ode_kwargs_use,
         serialization = serialization_use,

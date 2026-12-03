@@ -115,11 +115,11 @@ function compute_uq(
         n_draws::Int = 2000,
         mcmc_warmup::Union{Nothing, Int} = nothing,
         mcmc_draws::Union{Nothing, Int} = nothing,
-        constants::Union{Nothing, NamedTuple} = nothing,
-        constants_re::Union{Nothing, NamedTuple} = nothing,
-        penalty::Union{Nothing, NamedTuple} = nothing,
+        constants::Union{Nothing, NamedTuple, AbstractDict} = nothing,
+        constants_re::Union{Nothing, NamedTuple, AbstractDict} = nothing,
+        penalty::Union{Nothing, NamedTuple, AbstractDict} = nothing,
         ode_args::Union{Nothing, Tuple} = nothing,
-        ode_kwargs::Union{Nothing, NamedTuple} = nothing,
+        ode_kwargs::Union{Nothing, NamedTuple, AbstractDict} = nothing,
         serialization::Union{Nothing, SciMLBase.EnsembleAlgorithm} = nothing,
         profile_method::Union{Symbol, AbstractString} = :LIN_EXTRAPOL,
         profile_scan_width::Real = 3.0,
@@ -136,6 +136,10 @@ function compute_uq(
         mcmc_fit_kwargs::Union{NamedTuple, AbstractDict} = NamedTuple(),
         rng::AbstractRNG = _default_rng()
     )
+    constants = _as_namedtuple(constants)
+    constants_re = _as_namedtuple(constants_re)
+    penalty = _as_namedtuple(penalty)
+    ode_kwargs = _as_namedtuple(ode_kwargs)
     profile_kwargs = _as_namedtuple(profile_kwargs)
     mcmc_turing_kwargs = _as_namedtuple(mcmc_turing_kwargs)
     mcmc_fit_kwargs = _as_namedtuple(mcmc_fit_kwargs)
