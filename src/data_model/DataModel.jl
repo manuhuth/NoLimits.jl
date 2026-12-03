@@ -1437,6 +1437,9 @@ end
 @inline _private_event_callbacks(::Nothing) = nothing
 _private_event_callbacks(e::EventCallbacks) = deepcopy(e)
 
+# Non-DE models ignore event rows, so their RE levels come from observation rows only.
+_re_rows(model, rows, obs_rows) = (model.de.de === nothing && !isempty(obs_rows)) ? obs_rows : rows
+
 function _build_re_groups(model, df, rows)
     groups = get_re_groups(model.random.random)
     re_names = get_re_names(model.random.random)
@@ -1482,8 +1485,8 @@ function _build_re_group_info(model, df, individuals, row_groups::RowGroups)
         unique_pos_obs = Vector{Vector{Int}}(undef, length(individuals))
         for ind_idx in eachindex(individuals)
             ind = individuals[ind_idx]
-            rows = row_groups.rows[ind_idx]
             obs_rows = row_groups.obs_rows[ind_idx]
+            rows = _re_rows(model, row_groups.rows[ind_idx], obs_rows)
             level_ids_all_i = index_by_row[rows]
             level_ids_obs_i = index_by_row[obs_rows]
             g = getfield(ind.re_groups, re)
@@ -1825,7 +1828,7 @@ function DataModel(
         # right-hand side; the adaptive controller only respects it if told (#309).
         tstops = isempty(de_dyn) ? Float64[] :
             Float64[x for x in sort(unique(tvals)) if tspan[1] <= x <= tspan[2]]
-        re_groups = _build_re_groups(model, df, rows)
+        re_groups = _build_re_groups(model, df, _re_rows(model, rows, obs_rows))
         cb_times = callbacks !== nothing ? callbacks.all_times : Float64[]
         saveat = _build_saveat(df, rows, obs_rows, time_col, config, time_offsets, cb_times)
         individuals[i] = Individual(series, const_cov, callbacks, tspan, re_groups, saveat, tstops)
