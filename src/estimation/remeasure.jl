@@ -491,7 +491,7 @@ function build_re_measure_from_batch(
                 #   (-∞,b)    → shift-exp  (T(z) = b-exp(z), log|T'| = z)
                 #   (a,b) fin → scaled σ   (T(z) = a+(b-a)σ(z), log|T'| = log(b-a)+log σ+log(1-σ))
                 # logcorrection = logpdf(dist, T(z)) + log|T'(z)| + z²/2 + log(2π)/2
-                # Note: ForwardDiff compatibility depends on Distributions.jl's logpdf
+                # _logpdf_ad: Dual-safe truncation normalizer; otherwise Distributions.jl logpdf
                 # for the specific distribution type (works for most built-in types).
                 has_npf = true
                 has_correction = true
@@ -505,7 +505,7 @@ function build_re_measure_from_batch(
                             z_k -> begin
                                 zz = z_k[1]
                                 T_z = eltype(z_k)
-                                Distributions.logpdf(d, zz) +
+                                _logpdf_ad(d, zz) +
                                     convert(T_z, zz)^2 / 2 + log(convert(T_z, 2π)) / 2
                             end
                         )
@@ -520,7 +520,7 @@ function build_re_measure_from_batch(
                                 zz = z_k[1]
                                 T_z = eltype(z_k)
                                 η = a + exp(zz)
-                                Distributions.logpdf(d, η) +
+                                _logpdf_ad(d, η) +
                                     convert(T_z, zz) + convert(T_z, zz)^2 / 2 +
                                     log(convert(T_z, 2π)) / 2
                             end
@@ -536,7 +536,7 @@ function build_re_measure_from_batch(
                                 zz = z_k[1]
                                 T_z = eltype(z_k)
                                 η = b_hi - exp(zz)
-                                Distributions.logpdf(d, η) +
+                                _logpdf_ad(d, η) +
                                     convert(T_z, zz) + convert(T_z, zz)^2 / 2 +
                                     log(convert(T_z, 2π)) / 2
                             end
@@ -556,7 +556,7 @@ function build_re_measure_from_batch(
                                 T_z = eltype(z_k)
                                 σz = one(T_z) / (one(T_z) + exp(-convert(T_z, zz)))
                                 η = a + (b_hi - a) * σz
-                                Distributions.logpdf(d, η) +
+                                _logpdf_ad(d, η) +
                                     log(b_hi - a) + log(σz) + log(one(T_z) - σz) +
                                     convert(T_z, zz)^2 / 2 + log(convert(T_z, 2π)) / 2
                             end

@@ -1690,8 +1690,22 @@ end
         end
     end
     dm = DataModel(model, df; primary_id = :ID, time_col = :t)
-    r = @test_logs (:warn, r"zero iterations") match_mode = :any fit_model(dm, NoLimits.Laplace())
-    @test NoLimits.get_converged(r) === false
+    # Distributions' normalizer of the Inf-truncation has NaN Dual partials; _logpdf_ad
+    # uses the finite bound only, so the GHQ gradient is finite and matches differences.
+    θ0 = NoLimits.get_params(dm; scale = :untransformed)
+    gq(x) = NoLimits.ghq_marginal(dm, ComponentArray(x, getaxes(θ0)); level = 3)
+    g = ForwardDiff.gradient(gq, collect(θ0))
+    h = 1.0e-6
+    gfd = [(gq(collect(θ0) .+ h .* (1:2 .== k)) - gq(collect(θ0) .- h .* (1:2 .== k))) / (2h) for k in 1:2]
+    @test all(isfinite, g)
+    @test g ≈ gfd rtol = 1.0e-5
+    r = fit_model(dm, NoLimits.GHQuadrature(level = 3))
+    @test NoLimits.get_iterations(r) > 0
+    @test NoLimits.get_params(r; scale = :untransformed).κ != 4.0
+    # A failed fit that never left its start is not returned silently.
+    opt = NoLimits.GHQuadrature().optimizer
+    @test (@test_logs (:warn, r"zero iterations") NoLimits._postfit_converged(false, "GHQuadrature", dm, opt; niter = 0, g = z -> [NaN], z = [0.0])) === false
+    @test (@test_logs (:warn, r"zero iterations") match_mode = :any NoLimits._postfit_converged(true, "Laplace", dm, opt; niter = 0, g = z -> [NaN], z = [0.0])) === false
     # the non-finite-fit warning names bounded-support random effects (#478)
     θu = NoLimits.get_params(r; scale = :untransformed)
     @test NoLimits._bounded_support_res(dm, θu) == [:z]

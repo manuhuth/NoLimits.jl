@@ -4145,15 +4145,21 @@ function _postfit_converged(
         niter = missing, f = nothing, g = nothing, z = nothing, lb = nothing, ub = nothing,
         θt_start = nothing, θt_hat = nothing
     )
-    converged === true || return converged
     # Derivative-free and Optimisers.jl rules do not stop on a small gradient.
     gradient_based = SciMLBase.requiresgradient(optimizer) &&
         !(optimizer isa Optimisers.AbstractRule)
+    zero_iter = gradient_based && niter isa Integer && niter == 0 &&
+        !_postfit_stationary(g, z; scale = _weight_scale(dm))
+    # A failed retcode can still return the start values silently (GHQuadrature, NaN gradient).
+    if converged !== true
+        zero_iter && @warn "$(label): the optimizer made zero iterations and stopped without success, so the returned parameters are the start values (a NaN gradient at the start has this effect). Check the objective gradient at the start."
+        return converged
+    end
     # Fminbox stops a derivative-free optimizer after few barrier rounds (#492).
     fminbox_dfo = lb !== nothing && _is_fminbox_dfo(optimizer)
     ws = _weight_scale(dm)
     problems = String[]
-    if gradient_based && niter isa Integer && niter == 0 && !_postfit_stationary(g, z; scale = ws)
+    if zero_iter
         push!(problems, "the optimizer made zero iterations, so the returned parameters are the start values (a NaN gradient at the start, e.g. from a truncated random-effect distribution, has this effect; Laplace/FOCEI accept `nan_recovery = :fd`)")
     elseif (gradient_based || fminbox_dfo) && f !== nothing
         msg = with_logger(NullLogger()) do
@@ -5161,6 +5167,18 @@ end
 # `ldiv!`, which picks the triangle by value (`istriu`): at an exactly diagonal Cholesky factor
 # Enzyme reverse then drops the off-diagonal covariance gradient (#371).
 @inline _logpdf_ad(dist, x) = logpdf(dist, x)
+# Distributions' normalizer of a truncation at ±Inf has NaN partials for a Dual scale
+# ((Inf - μ) / σ); a one-sided truncation only needs the finite bound.
+function _logpdf_ad(d::Truncated{<:ContinuousUnivariateDistribution}, x::Real)
+    lo, hi = d.lower, d.upper
+    lo_inf = lo === nothing || isinf(lo)
+    hi_inf = hi === nothing || isinf(hi)
+    insupport(d, x) || return logpdf(d, x)
+    d0 = d.untruncated
+    lo_inf && hi_inf && return logpdf(d0, x)
+    (lo_inf || hi_inf) || return logpdf(d, x)
+    return logpdf(d0, x) - (lo_inf ? logcdf(d0, hi) : logccdf(d0, lo))
+end
 function _logpdf_ad(d::MvNormal{<:Real, <:Distributions.PDMats.PDMat}, x::AbstractVector{<:Real})
     length(x) == length(d) ||
         throw(DimensionMismatch("MvNormal of length $(length(d)) evaluated at a vector of length $(length(x))"))
