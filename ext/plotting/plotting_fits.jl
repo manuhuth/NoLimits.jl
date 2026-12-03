@@ -3,6 +3,8 @@
 # Fit/data/diagnostic plotting on the Makie panel layer (see plotting.jl). Ported 1:1
 # from the Plots.jl extension; Plots draw calls translated to panel-layer helpers.
 
+using NoLimits: _cache_dm_conflict, _check_cache_overrides
+
 # Panel label of individual `i` ("ID: 3"): the facet title and the `:panel` value.
 _individual_panel(dm::DataModel, i::Integer) = string(get_primary_id(dm), ": ", _individual_id(dm, i))
 
@@ -444,6 +446,9 @@ function plot_fits(
         marginal_idx::Union{Nothing, Int} = nothing,
         rng::AbstractRNG = _default_rng()
     )
+    _is_posterior_draw_fit(res) || _check_cache_overrides(
+        "plot_fits", cache, params, constants_re, _cache_dm_conflict(res, dm)
+    )
     dm = _get_dm(res, dm)
     _check_unit_interval(mcmc_quantiles_alpha, "mcmc_quantiles_alpha")
     constants_re_use = _res_constants_re(res, constants_re)
@@ -491,8 +496,9 @@ function plot_fits(
                 kwargs_layout = kwargs_layout,
                 save_path = nothing,
                 cache = cache,
-                params = params,
-                constants_re = constants_re,
+                # the cache already holds them unless the fit is posterior-draw
+                params = _is_posterior_draw_fit(res) ? params : NamedTuple(),
+                constants_re = _is_posterior_draw_fit(res) ? constants_re : NamedTuple(),
                 cache_obs_dists = cache_obs_dists,
                 plot_mcmc_quantiles = plot_mcmc_quantiles,
                 mcmc_quantiles = mcmc_quantiles,
@@ -838,8 +844,6 @@ function plot_fits(
         kwargs_layout = kwargs_layout,
         save_path = save_path,
         cache = cache,
-        params = params,
-        constants_re = constants_re,
         cache_obs_dists = cache_obs_dists,
         mcmc_draws = mcmc_draws,
         mcmc_warmup = mcmc_warmup,

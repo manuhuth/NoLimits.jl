@@ -438,6 +438,29 @@ end
     @test plot_fits(fx_constre_laplace()) !== nothing
 end
 
+@testset "a plot cache rejects params/constants_re/dm overrides (#475)" begin
+    res = fx_laplace()
+    c = build_plot_cache(res)
+    @test plot_fits(res; cache = c) !== nothing
+    @test plot_fits(res; cache = c, dm = NoLimits.get_data_model(res)) !== nothing
+    @test_throws ArgumentError plot_fits(res; cache = c, params = (; a = 100.0))
+    @test_throws ArgumentError plot_fits(res; cache = c, constants_re = (; η = Dict(1 => 0.0)))
+    dm_other = DataModel(fx_re_model(), fx_re_df(); primary_id = :ID, time_col = :t)
+    @test_throws ArgumentError plot_fits(res; cache = c, dm = dm_other)
+    @test_throws ArgumentError plot_observation_distributions(res; cache = c, constants_re = (; η = Dict(1 => 0.0)))
+    @test_throws ArgumentError get_residuals(res; cache = c, params = (; a = 100.0))
+    # the DataModel methods build their own cache from params
+    @test plot_fits(NoLimits.get_data_model(res); params = (; a = 1.0)) !== nothing
+end
+
+@testset "save_path extension is validated (#472)" begin
+    @test NoLimits._ensure_save_path("plot.pdf") == "plot.pdf"
+    @test NoLimits._ensure_save_path("plot") == "plot.png"
+    @test_throws ArgumentError NoLimits._ensure_save_path("plot.zzz")
+    @test_throws ArgumentError NoLimits._ensure_save_path("")
+    @test_throws ArgumentError plot_data(fx_nore_dm(); save_path = "plot.zzz")
+end
+
 @testset "plot_multistart_waterfall basic" begin
     ms = NoLimits.Multistart(;
         dists = (; a = Normal(0.0, 0.5), b = Normal(0.0, 0.5)),
@@ -510,6 +533,21 @@ end
     @test_throws ErrorException plot_multistart_fixed_effect_variability(
         res_ms; include_parameters = [:missing_parameter]
     )
+    # a block name selects all components, a UQ-style name v_k one of them (#475)
+    _ytick_labels(fig) = CairoMakie.Makie.to_value(_first_axis(fig).yticks)[2]
+    @test _ytick_labels(plot_multistart_fixed_effect_variability(res_ms; include_parameters = [:v])) ==
+        ["a", "v[1]", "v[2]", "σ"]
+    @test _ytick_labels(plot_multistart_fixed_effect_variability(res_ms; exclude_parameters = [:v_1])) ==
+        ["a", "v[2]", "σ"]
+    @test _ytick_labels(plot_multistart_fixed_effect_variability(res_ms; include_parameters = [:b_1], exclude_parameters = [:v_2])) ==
+        ["a", "b", "v[1]", "σ"]
+    @test_throws ErrorException plot_multistart_fixed_effect_variability(
+        res_ms; include_parameters = [:v_x]
+    )
+    @test NoLimits._resolve_component_selection([:v_2, :a], [:a, :v], "x") ==
+        Dict{Symbol, Union{Nothing, Vector{Int}}}(:a => nothing, :v => [2])
+    @test NoLimits._split_component_name(:ω_12) == (:ω, 12)
+    @test NoLimits._split_component_name(:ω) === nothing
 
     mktempdir() do tmp
         p_path = joinpath(tmp, "plot_multistart_fixed_effect_variability.png")
@@ -792,6 +830,9 @@ end
     @test p !== nothing
     # transformed-scale variant exercises the no-DataModel branch
     @test plot_em_trajectories(res; scale = :transformed) !== nothing
+    # component names b_k select blocks like the UQ plots do (#475)
+    nm = first(keys(NoLimits.get_notes(res).diagnostics.θ_hist[1]))
+    @test length(_axes(plot_em_trajectories(res; include_parameters = [Symbol(nm, "_1")]))) == 2
 end
 
 @testset "VI posterior-draw prediction plots (no RE)" begin

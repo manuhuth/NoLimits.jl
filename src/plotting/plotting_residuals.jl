@@ -563,6 +563,9 @@ function get_residuals(
     )
     params = _as_namedtuple(params)
     constants_re = _as_namedtuple(constants_re)
+    _is_posterior_draw_fit(res) || _check_cache_overrides(
+        "get_residuals", cache, params, constants_re, _cache_dm_conflict(res, dm)
+    )
     ode_args = _resolve_fit_kw(res, ode_args, :ode_args, ())
     ode_kwargs = _as_namedtuple(_resolve_fit_kw(res, ode_kwargs, :ode_kwargs, NamedTuple()))
     dm = _get_dm(res, dm)
@@ -876,6 +879,7 @@ function get_residuals(
     params = _as_namedtuple(params)
     constants_re = _as_namedtuple(constants_re)
     ode_kwargs = _as_namedtuple(ode_kwargs)
+    _check_cache_overrides("get_residuals", cache, params, constants_re)
     cache_use = cache
     if cache_use === nothing
         cache_use = build_plot_cache(
@@ -900,7 +904,7 @@ function get_residuals(
     return get_residuals(
         res; dm = dm, cache = cache_use, observables = observables,
         individuals_idx = individuals_idx, obs_rows = obs_rows,
-        x_axis_feature = x_axis_feature, params = params, constants_re = constants_re,
+        x_axis_feature = x_axis_feature,
         cache_obs_dists = cache_obs_dists, residuals = residuals,
         fitted_stat = fitted_stat, randomize_discrete = randomize_discrete,
         cdf_fallback_mc = cdf_fallback_mc, ode_args = ode_args, ode_kwargs = ode_kwargs,
@@ -1070,8 +1074,7 @@ function predict(
         ode_args, ode_kwargs
     )
     df = get_residuals(
-        dm_new; cache = cache, params = NamedTuple(θ), residuals = [:raw],
-        fitted_stat = fitted_stat, constants_re = constants_re,
+        dm_new; cache = cache, residuals = [:raw], fitted_stat = fitted_stat,
         ode_args = ode_args, ode_kwargs = ode_kwargs, kwargs...
     )
     return _prediction_frame(df.id, df.time, df.observable, df.y, df.fitted)
@@ -1305,9 +1308,7 @@ function _predict_marginal(
                     ode_args, ode_kwargs
                 )
                 get_residuals(
-                    dm_new; cache = cache, params = NamedTuple(θ),
-                    residuals = [:raw], fitted_stat = fitted_stat,
-                    constants_re = constants_re,
+                    dm_new; cache = cache, residuals = [:raw], fitted_stat = fitted_stat,
                     ode_args = ode_args, ode_kwargs = ode_kwargs, kwargs...
                 )
             end for s in 1:marginal_draws

@@ -313,6 +313,64 @@ function _flatten_param_with_labels(name::Symbol, val)
     error("Unsupported parameter container for $(name): $(typeof(val)).")
 end
 
+# A cache fixes params, constants_re and the DataModel; passing them next to it was
+# silently ignored (#475). Posterior-draw fits do not read the cache.
+function _check_cache_overrides(
+        fn::AbstractString, cache, params, constants_re, dm_conflict::Bool = false
+    )
+    cache === nothing && return nothing
+    bad = String[]
+    isempty(params) || push!(bad, "params")
+    isempty(constants_re) || push!(bad, "constants_re")
+    dm_conflict && push!(bad, "dm")
+    isempty(bad) || throw(
+        ArgumentError(
+            "$(fn): $(join(bad, ", ")) cannot be combined with cache, which fixes them; pass them to build_plot_cache instead."
+        )
+    )
+    return nothing
+end
+
+_cache_dm_conflict(res::FitResult, dm) =
+    dm !== nothing && get_data_model(res) !== nothing && dm !== get_data_model(res)
+
+# Component name `b_k` (as in UQ results: the k-th entry of vec(b)) split into
+# (:b, k), or `nothing`. Shared by the plot parameter selections (#475).
+function _split_component_name(s::Symbol)
+    m = match(r"^(.+)_(\d+)$", string(s))
+    return m === nothing ? nothing : (Symbol(m.captures[1]), parse(Int, m.captures[2]))
+end
+
+# Block name => component indices (`nothing` = whole block) for a selection of block
+# names (`b`) and component names (`b_k`); `nothing` when `sel` is `nothing`.
+function _resolve_component_selection(sel, blocks::AbstractVector{Symbol}, argname::String)
+    sel === nothing && return nothing
+    out = Dict{Symbol, Union{Nothing, Vector{Int}}}()
+    unknown = Symbol[]
+    for s in sel
+        if s in blocks
+            out[s] = nothing
+            continue
+        end
+        bk = _split_component_name(s)
+        if bk === nothing || !(bk[1] in blocks)
+            push!(unknown, s)
+        elseif !haskey(out, bk[1])
+            out[bk[1]] = [bk[2]]
+        elseif out[bk[1]] !== nothing
+            push!(out[bk[1]], bk[2])
+        end
+    end
+    isempty(unknown) ||
+        error("Unknown $(argname) names: $(unknown). Known names: $(collect(blocks)), or b_k for the k-th component of a block b.")
+    return out
+end
+
+# vec() index of each entry in `_flatten_param_with_labels` order.
+_flat_linear_indices(val) = val isa AbstractMatrix ?
+    [LinearIndices(val)[r, c] for r in axes(val, 1) for c in axes(val, 2)] :
+    collect(1:length(val))
+
 function _multistart_data_model(res::MultistartFitResult, dm::Union{Nothing, DataModel})
     dm !== nothing && return dm
     dm_res = get_data_model(res)

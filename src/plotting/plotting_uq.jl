@@ -12,8 +12,14 @@ function _uq_param_indices(uq::UQResult, parameters; scale::Symbol = :transforme
     for p in params
         p_sym = Symbol(p)
         j = findfirst(==(p_sym), names)
-        j === nothing && error("Unknown UQ parameter $(p_sym). Available: $(names).")
-        push!(idx, j)
+        if j === nothing
+            # A block name selects all its components b_1, b_2, ... (#475).
+            comps = findall(n -> (bk = _split_component_name(n); bk !== nothing && bk[1] == p_sym), names)
+            isempty(comps) && error("Unknown UQ parameter $(p_sym). Available: $(names).")
+            append!(idx, comps)
+        else
+            push!(idx, j)
+        end
     end
     return idx
 end
