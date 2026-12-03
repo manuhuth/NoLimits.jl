@@ -1480,6 +1480,8 @@ function _mcem_Q_core(
             # (symmetrize + RE-distribution table) out of the sample loop.
             tctx = _safe_theta_ctx(dm, info, θ, cache_c)
             for s in 1:size(samples, 2)
+                # zero IS weight (e.g. a draw outside the RE support) drops out of Q
+                ws !== nothing && iszero(ws[s]) && continue
                 b = view(samples, :, s)
                 logf = logf_fn(
                     dm, info, θ, b, const_cache, cache_c; tctx = tctx
@@ -1507,6 +1509,7 @@ function _mcem_Q_core(
             acc = zero(Tθ)
             tctx = _safe_theta_ctx(dm, info, θ, ll_cache_local)
             for s in 1:size(samples, 2)
+                ws !== nothing && iszero(ws[s]) && continue
                 b = view(samples, :, s)
                 logf = logf_fn(
                     dm, info, θ, b, const_cache, ll_cache_local; tctx = tctx

@@ -660,6 +660,12 @@ end
         serialization = NoLimits.EnsembleSerial()
     )
     @test Q2u == Q2ref
+    # A zero-weight draw (e.g. outside the RE support) drops out of Q instead of making it Inf.
+    sbb0 = [hcat(s, fill(NaN, size(s, 1))) for s in sbb]
+    wbb0 = [vcat(w, 0.0) for w in wbb]
+    for ser in (NoLimits.EnsembleSerial(), NoLimits.EnsembleThreads())
+        @test NoLimits._mcem_Q(dm, bis, θ, cc, llc, sbb0, wbb0; serialization = ser) ≈ Qref
+    end
 
     # free_names subset freezes the complement; gradient is on the free axes.
     _, gsub = NoLimits.mcem_q_objective_and_gradient(dm, θ, draws; part = :q1, free_names = [:a])
