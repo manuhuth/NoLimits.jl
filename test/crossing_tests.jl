@@ -221,6 +221,39 @@ end
     end
 end
 
+@testset "crossing inside one solver step is ForwardDiff-exact (#482)" begin
+    # Fixed steps of 0.07: the peak 6.69 near t = 0.1 lies inside the step (0.07, 0.14),
+    # whose end points both stay below the level 6.6, so tc2 comes from the excursion path.
+    dm0 = _excursion_dm(:dense)
+    m = set_solver_config(
+        dm0.model; saveat_mode = :dense, closed_form = :off, alg = Tsit5(),
+        kwargs = (; dt = 0.07, adaptive = false)
+    )
+    dm = DataModel(m, dm0.df; primary_id = :ID, time_col = :t)
+    θ = get_θ0_untransformed(dm.model.fixed.fixed)
+    θ.ka = 20.0
+    θ.ke = 4.0
+    θ.level = 6.6
+    η = ComponentArray(NamedTuple())
+    ind = dm.individuals[1]
+    sol, comp = NoLimits._solve_dense_individual(dm, ind, θ, η)
+    acc = NoLimits._sol_accessors_with_crossings(dm.model, sol, comp, θ, η, ind.const_cov)
+    @test maximum(u[2] for u in sol.u) < θ.level
+    @test 0.07 < acc.tc2 < 0.14
+    tr = get_transform(dm.model.fixed.fixed)
+    itr = get_inverse_transform(dm.model.fixed.fixed)
+    f = θt -> NoLimits.loglikelihood(dm, itr(θt), η; serialization = NoLimits.EnsembleSerial())
+    x = tr(θ)
+    g = ForwardDiff.gradient(f, x)
+    gfd = map(eachindex(x)) do k
+        e = zero(x)
+        e[k] = 1.0e-6
+        (f(x + e) - f(x - e)) / 2.0e-6
+    end
+    @test isapprox(collect(g), gfd; rtol = 1.0e-5)
+    @test abs(g.level) > 1.0e-3
+end
+
 @testset "estimation and plotting crossing values agree" begin
     dm = _crossing_dm()
     θ = get_θ0_untransformed(dm.model.fixed.fixed)
