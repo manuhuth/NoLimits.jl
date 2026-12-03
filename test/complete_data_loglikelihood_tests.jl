@@ -173,6 +173,13 @@ end
         @test_throws ErrorException complete_data_loglikelihood(dm, θ; eta = :foo)
         # an invalid string fails the same way (#255)
         @test_throws ErrorException complete_data_loglikelihood(dm, θ; eta = "foo")
+        # unknown ids list the known ones sorted, not in Dict order (#488)
+        err = try
+            complete_data_loglikelihood(dm, θ; individuals = ["zzz"], eta = :mean)
+        catch e
+            e
+        end
+        @test occursin("Known ids: :s1, :s2.", sprint(showerror, err))
     end
 
     @testset "no random effects -> population loglik" begin

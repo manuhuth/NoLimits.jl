@@ -3196,7 +3196,7 @@ function _cdll_id_to_index(dm::DataModel, id)
     for (k, v) in dm.id_index
         string(k) == string(id) && return v
     end
-    error("Unknown individual id $(repr(id)). Known ids: $(collect(keys(dm.id_index))).")
+    error("Unknown individual id $(repr(id)). Known ids: $(join(repr.(sort!(collect(keys(dm.id_index)); by = string)), ", ")).")
 end
 
 function _cdll_select(dm::DataModel, individuals)
