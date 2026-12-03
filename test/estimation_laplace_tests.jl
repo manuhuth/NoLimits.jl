@@ -876,6 +876,44 @@ end
     end
 end
 
+@testset "non-ForwardDiff-differentiable likelihood gives an ArgumentError (#465)" begin
+    model = @Model begin
+        @covariates begin
+            t = Covariate()
+        end
+        @fixedEffects begin
+            a = RealNumber(0.0)
+            σ = RealNumber(0.5, scale = :log)
+            ω = RealNumber(0.5, scale = :log)
+        end
+        @randomEffects begin
+            η = RandomEffect(Normal(0.0, ω); column = :ID)
+        end
+        @formulas begin
+            y ~ Normal(Float64(a) + η, σ)
+        end
+    end
+    df = DataFrame(
+        ID = repeat(1:4, inner = 3), t = Float64.(1:12),
+        y = 1.5 .+ 0.5 .* randn(Xoshiro(141), 12)
+    )
+    dm = DataModel(model, df; primary_id = :ID, time_col = :t)
+    for m in (
+            NoLimits.Laplace(; optim_kwargs = (maxiters = 2,)),
+            NoLimits.FOCEI(; optim_kwargs = (maxiters = 2,)),
+            NoLimits.GHQuadrature(; level = 3, optim_kwargs = (maxiters = 2,)),
+        )
+        err = try
+            fit_model(dm, m)
+            nothing
+        catch e
+            e
+        end
+        @test err isa ArgumentError
+        @test occursin("not ForwardDiff-differentiable", err.msg)
+    end
+end
+
 @testset "Laplace/FOCEI constructor keyword validation (F41)" begin
     for M in (NoLimits.Laplace, NoLimits.FOCEI)
         @test_throws ArgumentError M(; multistart_n = -5)

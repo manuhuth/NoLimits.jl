@@ -676,6 +676,15 @@ function _fit_model_scalar(
         OptimizationProblem(optf, z0)
     invalidate! = _LaplaceMinibatchInvalidate(nothing, ebe_cache)
     solve_kwargs = _minibatch_solve_kwargs(method.optim_kwargs, opt_use, mb, invalidate!)
+    try
+        _probe_forwarddiff_objective(obj, method.adtype, z0)
+    catch err
+        # Threaded batches wrap the Dual MethodError; rethrow it through the probe so it
+        # gets the same explanatory ArgumentError (#465).
+        e = _nl_unwrap_exception(err)
+        _is_forwarddiff_dual_methoderror(e) || rethrow(err)
+        _probe_forwarddiff_objective((_, _) -> throw(e), method.adtype, z0)
+    end
     # Warm-start the EB modes only from accepted iterates (as AcceptedWarmStarts), so the
     # objective depends on θ alone: warm starts from a far rejected trial made the line
     # search fail near the start (#456).
