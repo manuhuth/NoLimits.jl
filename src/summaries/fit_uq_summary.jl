@@ -224,103 +224,9 @@ function _fq_chain_values(arr, var_idx::Int, warmup::Int)
     return Float64.(vals)
 end
 
-function _fq_value_from_lookup(v0, name::Symbol, spec::TransformSpec, lookup::Function)
-    if v0 isa Number
-        val = lookup(string(name))
-        return val === nothing ? v0 : val
-    end
-    if (spec.kind == :expm || spec.kind == :lie) && v0 isa AbstractMatrix
-        n = size(v0, 1)
-        vv = Matrix{Float64}(undef, size(v0)...)
-        for j in 1:n
-            for i in 1:j
-                key = string(name, "[", i, ",", j, "]")
-                val = lookup(key)
-                x = val === nothing ? Float64(v0[i, j]) : Float64(val)
-                vv[i, j] = x
-                vv[j, i] = x
-            end
-        end
-        return vv
-    end
-    vv = similar(v0, Float64)
-    for ci in CartesianIndices(v0)
-        key = string(name, "[", join(Tuple(ci), ","), "]")
-        val = lookup(key)
-        vv[ci] = val === nothing ? Float64(v0[ci]) : Float64(val)
-    end
-    return vv
-end
-
-function _fq_fixed_point_estimate_from_lookup(
-        fe::FixedEffects,
-        constants::NamedTuple,
-        lookup::Function
-    )
-    θu = deepcopy(get_θ0_untransformed(fe))
-    spec_map = _spec_map(fe)
-    for name in get_names(fe)
-        if haskey(constants, name)
-            setproperty!(θu, name, getfield(constants, name))
-            continue
-        end
-        v0 = getproperty(θu, name)
-        spec = spec_map[name]
-        setproperty!(θu, name, _fq_value_from_lookup(v0, name, spec, lookup))
-    end
-    return _as_component_array(θu)
-end
-
-# Memoised name -> median lookup over a name/index map; `median_at(idx)` returns the
-# median of the posterior draws for that column. Shared by the MCMC and VI paths.
-function _fq_median_lookup(idx_map, median_at::F) where {F}
-    med_cache = Dict{Int, Float64}()
-    return key -> begin
-        idx = _lookup_chain_index(idx_map, key)
-        idx == 0 && return nothing
-        if !haskey(med_cache, idx)
-            med_cache[idx] = median_at(idx)
-        end
-        return med_cache[idx]
-    end
-end
-
-function _fq_mcmc_fixed_point_estimate(res::FitResult, dm::DataModel)
-    fe = get_fixed(get_model(dm))
-    constants = _fit_kw(res, :constants, NamedTuple())
-    chain = get_chain(res)
-    arr = _fq_chain_array(chain)
-    warmup = _uq_mcmc_warmup(res)
-    idx_map = _fq_chain_idx_map(chain)
-    lookup = _fq_median_lookup(
-        idx_map, idx -> Float64(median(_fq_chain_values(arr, idx, warmup)))
-    )
-    return _fq_fixed_point_estimate_from_lookup(fe, constants, lookup)
-end
-
-function _fq_vi_fixed_point_estimate(res::FitResult, dm::DataModel; n_draws::Int = 1000)
-    fe = get_fixed(get_model(dm))
-    constants = _fit_kw(res, :constants, NamedTuple())
-    n_draws >= 1 || error("n_draws must be >= 1.")
-    draw_pack = sample_posterior(
-        res; n_draws = n_draws, rng = Random.Xoshiro(0x4f13), return_names = true
-    )
-    draws = draw_pack.draws
-    idx_map = _fq_names_idx_map(draw_pack.names)
-    lookup = _fq_median_lookup(idx_map, idx -> Float64(median(@view draws[:, idx])))
-    return _fq_fixed_point_estimate_from_lookup(fe, constants, lookup)
-end
-
-function _fq_fit_point_estimate(res::FitResult, dm::DataModel, scale::Symbol)
-    # Route on the result the estimator produced: a posterior chain (MCMCResult/VIResult)
-    # reports the point estimate from the chain, so a custom Bayesian method is first-class.
-    if get_result(res) isa MCMCResult || get_result(res) isa VIResult
-        θu = get_result(res) isa MCMCResult ? _fq_mcmc_fixed_point_estimate(res, dm) :
-            _fq_vi_fixed_point_estimate(res, dm)
-        return scale == :natural ? θu : get_transform(get_fixed(get_model(dm)))(θu)
-    end
-    return scale == :natural ? get_params(res; scale = :untransformed) :
-        get_params(res; scale = :transformed)
+# Chain-based fits store the posterior mean in get_params, so every method routes here.
+function _fq_fit_point_estimate(res::FitResult, scale::Symbol)
+    return get_params(res; scale = scale == :natural ? :untransformed : :transformed)
 end
 
 function _fq_coordinate_layout(fe, θ, scale::Symbol; include_derived::Bool)
@@ -357,7 +263,7 @@ end
 function _fq_fit_layout(res::FitResult, dm::DataModel, scale::Symbol; include_derived::Bool = false)
     model = get_model(dm)
     fe = get_fixed(model)
-    θ = _fq_fit_point_estimate(res, dm, scale)
+    θ = _fq_fit_point_estimate(res, scale)
     layout = _fq_coordinate_layout(fe, θ, scale; include_derived = include_derived)
     roles_by_parent = _fq_role_by_parent(model)
     return (; layout..., roles_by_parent)
@@ -577,6 +483,10 @@ end
 
 Summarize a fit's estimates, outcome coverage, and random effects. Pass the original
 `DataModel` as `dm` if the fit was created with `store_data_model=false`.
+
+For `MCMC`/`VI` fits the estimate is the posterior mean, as returned by `get_params`.
+Chain-based UQ estimates on the transformed scale are means of the transformed draws,
+so they generally differ from the transform of the natural-scale mean.
 """
 function summarize(
         res::FitResult;

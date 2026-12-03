@@ -468,6 +468,9 @@ end
     @test s_fit isa FitResultSummary
     @test s_fit.method == :mcmc
     @test s_fit.inference == :bayesian
+    # Posterior mean, as get_params (#473).
+    θ_mean = get_params(res; scale = :untransformed)
+    @test all(r -> r.estimate ≈ getproperty(θ_mean, r.parameter), s_fit.parameter_rows)
     @test occursin("Posterior random effects summary", s_fit.random_effect_label)
     @test s_fit.n_obs_total == 4
     @test s_fit.n_missing_total == 0
