@@ -166,3 +166,29 @@ end
     @test ll == NL.get_loglikelihood(res; ode_kwargs = crude)
     @test ll != NL.get_loglikelihood(res; ode_kwargs = NamedTuple())
 end
+
+@testset "EB-mode accessors after load_fit and on another DataModel (F30)" begin
+    # load_fit restores a stub method that keeps only the method kind.
+    stub(res, kind) = NL.FitResult(
+        NL._SavedFittingMethod(kind), NL.get_result(res), NL.get_summary(res),
+        NL.get_diagnostics(res), NL.get_data_model(res), NL.get_fit_args(res),
+        NL.get_fit_kwargs(res)
+    )
+    ll = @test_logs (:warn, r"does not store its level") NL.get_loglikelihood(
+        stub(fx_ghq(), :ghquadrature)
+    )
+    @test isfinite(ll)
+
+    # Same layout, different data: the stored EB modes must not be reused; the stub
+    # MCEM fit recomputes them with the default EBE options.
+    df2 = copy(fx_re_df())
+    df2.y = df2.y .+ repeat([1.0, -1.0, 2.0, 0.0, -2.0, 1.0]; inner = 3)
+    dm2 = DataModel(fx_re_model(), df2; primary_id = :ID, time_col = :t)
+    for res in (fx_laplace(), fx_mcem(), stub(fx_mcem(), :mcem))
+        η_fit = NL.get_random_effects(res).η[!, :η_1]
+        η_new = NL.get_random_effects(dm2, res).η[!, :η_1]
+        @test η_new[3] > η_new[1] > η_new[4] > η_new[2] > η_new[5]
+        @test !isapprox(η_new, η_fit; atol = 0.1)
+    end
+    @test NL.get_loglikelihood(dm2, fx_laplace()) != NL.get_loglikelihood(fx_laplace())
+end

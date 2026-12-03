@@ -1569,7 +1569,7 @@ function get_laplace_random_effects(
     re_names = get_re_names(get_random(get_model(dm)))
     isempty(re_names) && return NamedTuple()
     _, batch_infos, _ = _build_re_batch_infos(dm, constants_re)
-    bstars = get_eb_modes(get_result(res))
+    bstars = _stored_eb_modes(dm, res, batch_infos)
     if bstars === nothing
         # Only the recompute path needs the fit kwargs and a likelihood cache.
         ll_cache = build_ll_cache(
@@ -1578,7 +1578,7 @@ function get_laplace_random_effects(
             serialization = _fit_kw(res, :serialization, EnsembleThreads()),
             force_saveat = true
         )
-        bstars = _laplace_type_bstars(
+        bstars = _laplace_type_modes(
             dm, res, get_params(res; scale = :untransformed), constants_re, ll_cache,
             _default_rng()
         )
@@ -1817,7 +1817,8 @@ function get_random_effects(
     end
     if get_result(res) isa MCEMResult
         θu = get_params(res; scale = :untransformed)
-        bstars = get_eb_modes(get_result(res))
+        _, batch_infos, _ = _build_re_batch_infos(dm, constants_re)
+        bstars = _stored_eb_modes(dm, res, batch_infos)
         if bstars === nothing
             # Only the recompute path needs the fit kwargs and a likelihood cache
             # (an O(rows) build) — stored modes skip both.
@@ -1829,12 +1830,10 @@ function get_random_effects(
                 dm; ode_args = ode_args, ode_kwargs = ode_kwargs,
                 serialization = serialization, force_saveat = true
             )
+            ebe, rescue = _mcem_ebe_options(res)
             bstars, batch_infos = _compute_bstars(
-                _sampling_dm(dm), θu, constants_re, ll_cache, get_method(res).ebe, rng;
-                rescue = get_method(res).ebe_rescue
+                _sampling_dm(dm), θu, constants_re, ll_cache, ebe, rng; rescue = rescue
             )
-        else
-            _, batch_infos, _ = _build_re_batch_infos(dm, constants_re)
         end
         return _re_dataframes_from_bstars(
             dm, batch_infos, bstars; constants_re = constants_re,
@@ -1846,7 +1845,8 @@ function get_random_effects(
         constants_re = _saem_anneal_constants_re(
             dm, θu, _saem_anneal_names(res), constants_re
         )
-        bstars = get_eb_modes(get_result(res))
+        _, batch_infos, _ = _build_re_batch_infos(dm, constants_re)
+        bstars = _stored_eb_modes(dm, res, batch_infos)
         if bstars === nothing
             # Only the recompute path needs the fit kwargs and a likelihood cache
             # (an O(rows) build) — stored modes skip both.
@@ -1871,8 +1871,6 @@ function get_random_effects(
                 _sampling_dm(dm), θu, constants_re, ll_cache, ebe, rng;
                 rescue = _saem_opts.ebe_rescue
             )
-        else
-            _, batch_infos, _ = _build_re_batch_infos(dm, constants_re)
         end
         return _re_dataframes_from_bstars(
             dm, batch_infos, bstars; constants_re = constants_re,
@@ -2002,15 +2000,32 @@ function get_random_effect_distribution(res::FitResult, re::Symbol; individual::
     return getproperty(dists, re)
 end
 
-# EB modes of a FrequentistREResult / GHQuadratureResult: the stored ones, else (a VEM fit
-# with `store_eb_modes = false`, or `build_fit_result` without `eb_modes`) recomputed at θu
-# with the EBE options of the method when it has them and the defaults otherwise (e.g. a
-# fit loaded from disk), as MCEM/SAEM do for unstored modes.
+# Stored EB modes, or `nothing` when the fit stores none or they do not belong to `dm`:
+# a DataModel other than the fitted one, or a batch layout of a different length.
+function _stored_eb_modes(dm::DataModel, res::FitResult, batch_infos)
+    bstars = get_eb_modes(get_result(res))
+    bstars === nothing && return nothing
+    dm_fit = get_data_model(res)
+    (dm_fit === nothing || dm === dm_fit) || return nothing
+    return length(bstars) == length(batch_infos) ? bstars : nothing
+end
+
+# EBE options of an MCEM fit; a fit loaded from disk keeps none, so use the defaults.
+function _mcem_ebe_options(res::FitResult)
+    m = get_method(res) isa _SavedFittingMethod ? MCEM() : get_method(res)
+    return m.ebe, m.ebe_rescue
+end
+
+# EB modes of a FrequentistREResult / GHQuadratureResult: the stored ones (see
+# `_stored_eb_modes`), else (a VEM fit with `store_eb_modes = false`, `build_fit_result`
+# without `eb_modes`, or another `dm`) recomputed at θu with the EBE options of the
+# method when it has them and the defaults otherwise (e.g. a fit loaded from disk), as
+# MCEM/SAEM do for unstored modes.
 function _laplace_type_bstars(
         dm::DataModel, res::FitResult, θu, constants_re::NamedTuple, ll_cache,
-        rng::AbstractRNG
+        rng::AbstractRNG, batch_infos
     )
-    bstars = get_eb_modes(get_result(res))
+    bstars = _stored_eb_modes(dm, res, batch_infos)
     bstars === nothing || return bstars
     return _laplace_type_modes(dm, res, θu, constants_re, ll_cache, rng)
 end
@@ -2050,7 +2065,7 @@ function _resolve_bstars_for_re(
             serialization = serialization, force_saveat = true
         )
         _, batch_infos, const_cache = _build_re_batch_infos(dm, constants_re)
-        bstars = _laplace_type_bstars(dm, res, θu, constants_re, ll_cache, rng)
+        bstars = _laplace_type_bstars(dm, res, θu, constants_re, ll_cache, rng, batch_infos)
         return bstars, batch_infos, θu, const_cache, ll_cache, constants_re
     end
     if get_result(res) isa MCEMResult
@@ -2063,15 +2078,13 @@ function _resolve_bstars_for_re(
             dm; ode_args = ode_args, ode_kwargs = ode_kwargs,
             serialization = serialization, force_saveat = true
         )
-        bstars = get_eb_modes(get_result(res))
+        _, batch_infos, const_cache = _build_re_batch_infos(dm, constants_re)
+        bstars = _stored_eb_modes(dm, res, batch_infos)
         if bstars === nothing
+            ebe, rescue = _mcem_ebe_options(res)
             bstars, batch_infos = _compute_bstars(
-                _sampling_dm(dm), θu, constants_re, ll_cache, get_method(res).ebe, rng;
-                rescue = get_method(res).ebe_rescue
+                _sampling_dm(dm), θu, constants_re, ll_cache, ebe, rng; rescue = rescue
             )
-            _, _, const_cache = _build_re_batch_infos(dm, constants_re)
-        else
-            _, batch_infos, const_cache = _build_re_batch_infos(dm, constants_re)
         end
         return bstars, batch_infos, θu, const_cache, ll_cache, constants_re
     end
@@ -2088,7 +2101,8 @@ function _resolve_bstars_for_re(
             dm; ode_args = ode_args, ode_kwargs = ode_kwargs,
             serialization = serialization, force_saveat = true
         )
-        bstars = get_eb_modes(get_result(res))
+        _, batch_infos, const_cache = _build_re_batch_infos(dm, constants_re)
+        bstars = _stored_eb_modes(dm, res, batch_infos)
         if bstars === nothing
             _saem_opts = get_method(res) isa _SavedFittingMethod ? SAEM().saem :
                 get_method(res).saem
@@ -2102,9 +2116,6 @@ function _resolve_bstars_for_re(
                 _sampling_dm(dm), θu, constants_re, ll_cache, ebe, rng;
                 rescue = _saem_opts.ebe_rescue
             )
-            _, _, const_cache = _build_re_batch_infos(dm, constants_re)
-        else
-            _, batch_infos, const_cache = _build_re_batch_infos(dm, constants_re)
         end
         return bstars, batch_infos, θu, const_cache, ll_cache, constants_re
     end
@@ -2761,7 +2772,7 @@ function get_loglikelihood(
         )
     elseif get_result(res) isa GHQuadratureResult
         # Re-evaluate the sparse-grid marginal log-likelihood at the estimated θ.
-        level = get_method(res).level
+        level = _ghq_fit_level(res)
         ll_cache = build_ll_cache(
             dm; ode_args = ode_args, ode_kwargs = ode_kwargs,
             serialization = serialization, force_saveat = true
@@ -2775,8 +2786,9 @@ function get_loglikelihood(
         _greedy_foreach(length(batch_infos), length(caches)) do bi, c
             w = _batch_weight(dm, get_inds(batch_infos[bi]))
             iszero(w) && return
+            lvl = level === :auto ? _ghq_auto_level(dm, batch_infos[bi]) : level
             parts[bi] = w * _ghq_batch_ll(
-                dm, batch_infos[bi], θu_re, const_cache, caches[c], level
+                dm, batch_infos[bi], θu_re, const_cache, caches[c], lvl
             )
         end
         any(==(-Inf), parts) && return -Inf
@@ -2806,6 +2818,18 @@ function get_loglikelihood(
         dm, res; constants_re = constants_re, ode_args = ode_args,
         ode_kwargs = ode_kwargs, serialization = serialization
     )
+end
+
+# GHQ level of a fit. A fit loaded from disk keeps no method options: use the level of
+# its rule check when stored, else the `:auto` rule.
+function _ghq_fit_level(res::FitResult)
+    m = get_method(res)
+    m isa GHQuadrature && return m.level
+    notes = get_notes(res)
+    notes isa NamedTuple && haskey(notes, :rule_check) && return notes.rule_check.level
+    @warn "This GHQuadrature fit was loaded from disk and does not store its level; " *
+        "using the level = :auto base level." maxlog = 1
+    return :auto
 end
 
 function _default_ebe_options()
