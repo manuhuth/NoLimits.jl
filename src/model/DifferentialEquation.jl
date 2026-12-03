@@ -1526,6 +1526,7 @@ Statement forms:
   `end` or `end - k`; every element must be given exactly once, and a state is either
   written as a whole or element-wise, never both.
 - `signal(t) = expr`: defines a derived signal computed from states and parameters.
+  A signal may call other signals defined earlier in the block.
 
 A state is vector-valued when its `@initialDE` value is a vector (e.g. `x = zeros(4)`).
 Inside the block it is then a vector (`x[2]`, `x ./ 100`, `NN(x, ζ)`), `D(x) ~ ...` must
@@ -1565,6 +1566,16 @@ macro DifferentialEquation(block)
     # Replace derived signal calls s(t) with local symbols s.
     rhs_rewritten = [_de_replace_signal_calls(rhs, signal_set) for rhs in rhs_exprs]
     signal_rewritten = [_de_replace_signal_calls(rhs, signal_set) for rhs in signal_exprs]
+
+    for (i, name) in enumerate(signal_names)
+        refs = _nl_collect_free_syms!(Set{Symbol}(), signal_rewritten[i])
+        name in refs &&
+            error("@DifferentialEquation derived signal $(name) references itself.")
+        for later in @view signal_names[(i + 1):end]
+            later in refs &&
+                error("@DifferentialEquation derived signal $(name) references $(later), which is defined later in the same block.")
+        end
+    end
 
     # Rewrite small vector literals to StaticArrays.SVector for allocation-free hot loops.
     rhs_rewritten = [_de_rewrite_small_vectors(rhs) for rhs in rhs_rewritten]
