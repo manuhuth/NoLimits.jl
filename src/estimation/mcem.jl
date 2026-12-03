@@ -744,7 +744,9 @@ function _em_seed_batch_b(
     error(
         "$(method_label): Cannot find valid initial random effects for batch $bi after 10 tries. " *
             "Initial fixed-effect parameters likely produce -Inf log-likelihood. " *
-            "Try different starting values."
+            "Try different starting values. Individuals with likelihood weight 0 still enter " *
+            "the E-step, which samples the unweighted posterior, so their observations need a " *
+            "finite likelihood; drop such individuals from the data instead."
     )
 end
 
