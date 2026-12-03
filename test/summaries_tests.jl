@@ -2,7 +2,6 @@ using Test
 using NoLimits
 using DataFrames
 using Distributions
-using DataInterpolations
 using Random
 using Turing: MH
 
@@ -58,7 +57,7 @@ end
             t = Covariate()
             x = ConstantCovariate(; constant_on = :ID)
             z = Covariate()
-            w = DynamicCovariate(; interpolation = LinearInterpolation)
+            w = DynamicCovariate(; interpolation = NoLimits.LinearInterpolation)
         end
 
         @randomEffects begin
@@ -158,7 +157,7 @@ end
             t = Covariate()
             z = Covariate()
             x = ConstantCovariate(; constant_on = :ID)
-            w = DynamicCovariate(; interpolation = LinearInterpolation)
+            w = DynamicCovariate(; interpolation = NoLimits.LinearInterpolation)
         end
 
         @randomEffects begin
@@ -237,6 +236,22 @@ end
     @test re_id.rows_per_level.min == 2.0
     @test re_id.rows_per_level.max == 2.0
 
+    sparse_df = copy(df)
+    sparse_df.y = [missing, missing, missing, missing, 1.1, missing]
+    sparse_dm = DataModel(
+        model, sparse_df; primary_id = :ID, time_col = :t, evid_col = :EVID,
+        amt_col = :AMT, rate_col = :RATE, cmt_col = :CMT
+    )
+    sparse_summary = summarize(sparse_dm)
+    @test sparse_summary.n_obs_rows == 4
+    @test sparse_summary.obs_per_individual.min == 0
+    @test sparse_summary.obs_per_individual.max == 1
+    @test sparse_summary.n_single_obs_individuals == 1
+    @test sparse_summary.n_unique_obs_times == 1
+    @test sparse_summary.global_time_min == sparse_summary.global_time_max == 0.5
+    @test isnan(only(sparse_summary.outcome_stats).stats.sd)
+    @test only(sparse_summary.outcome_stats).n_missing == 3
+
     txt = sprint(show, MIME"text/plain"(), s)
     @test occursin("DataModelSummary", txt)
     @test occursin("Outcome distribution types", txt)
@@ -306,6 +321,17 @@ end
     # #311: the rich report shows the stored convergence flag, not just the terse show
     @test occursin("converged", txt_fit)
 
+    res_unstored = fit_model(dm, MLE(; optim_kwargs = (maxiters = 2,)); store_data_model = false)
+    s_unstored = summarize(res_unstored)
+    @test isempty(s_unstored.parameter_rows)
+    @test filter(n -> startswith(n, "Log-likelihood"), s_unstored.notes) ==
+        ["Log-likelihood unavailable: This fit result does not store a DataModel; call get_loglikelihood(dm, res) instead."]
+    s_explicit = summarize(res_unstored; dm = dm)
+    @test s_explicit.parameter_rows == s_fit.parameter_rows
+    @test s_explicit.coverage_rows == s_fit.coverage_rows
+    @test s_explicit.n_obs_total == s_fit.n_obs_total
+    @test s_explicit.loglikelihood ≈ s_fit.loglikelihood
+
     s_fit_all = summarize(res; include_non_se = true)
     @test s_fit_all.n_parameters_reported == 3
     @test any(r -> r.parameter == :b, s_fit_all.parameter_rows)
@@ -318,6 +344,9 @@ end
     @test s_uq.n_parameters_reported == 2
     @test any(r -> r.parameter == :a, s_uq.parameter_rows)
     txt_uq = sprint(show, MIME"text/plain"(), s_uq)
+    lines = split(txt_uq, '\n')
+    header = findfirst(l -> occursin("Std. Error", l), lines)
+    @test length(lines[header]) == length(lines[header + 1])
     @test occursin("UQResultSummary", txt_uq)
     @test !occursin("Outcome data coverage", txt_uq)
     @test !occursin("Random effects summary", txt_uq)
@@ -445,6 +474,10 @@ end
     txt_fit = sprint(show, MIME"text/plain"(), s_fit)
     @test occursin("objective", txt_fit)
     @test !occursin("NaN", txt_fit)
+    @test occursin(r"converged\s*:\s*not tracked", txt_fit)
+    @test occursin(r"iterations\s*:\s*not tracked", txt_fit)
+    @test filter(n -> startswith(n, "Log-likelihood"), s_fit.notes) ==
+        ["Log-likelihood unavailable: loglikelihood accessor not supported for this method."]
 
     # Explicit mcmc_warmup exercises the user-supplied warmup path (clamped to chain).
     uq = compute_uq(res; method = :chain, mcmc_draws = 20, mcmc_warmup = 5)
@@ -453,9 +486,22 @@ end
     @test s_comb.inference == :bayesian
     @test s_comb.interval_label == "CrI"
     @test s_comb.n_parameters_reported == 2
+    @test summarize(res, uq; scale = :transformed).n_parameters_reported == 2
     txt_comb = sprint(show, MIME"text/plain"(), s_comb)
     @test occursin("CrI Lower", txt_comb)
     @test !occursin("NaN", txt_comb)
+    lines = split(txt_comb, '\n')
+    header = findfirst(l -> occursin("CrI Lower", l), lines)
+    @test length(lines[header]) == length(lines[header + 1])
+
+    # Chain UQ whose draws are not from this fit's chain is rejected (#473).
+    shifted = UQResult(
+        uq.backend, uq.source_method, uq.parameter_names, uq.parameter_names_natural,
+        uq.estimates_transformed, uq.estimates_natural .+ 1, uq.intervals_transformed,
+        uq.intervals_natural, uq.vcov_transformed, uq.vcov_natural,
+        uq.draws_transformed, uq.draws_natural .+ 1, uq.diagnostics
+    )
+    @test_throws ErrorException summarize(res, shifted)
 end
 
 @testset "natural-scale coords match the flat layout for every block kind" begin
@@ -734,9 +780,15 @@ end
 
     # Foreign UQ layouts must fail; partial ones must be reported, never silently dropped.
     @test_throws ErrorException summarize(res, mk([:a, :zzz], nothing, [1.0, 2.0]))
-    s_part = summarize(res, mk([:a, :b], nothing, [1.0, 2.0]))
+    params = get_params(res; scale = :untransformed)
+    @test_throws ErrorException summarize(res, mk([:a, :b], nothing, [params.a + 1, params.b]))
+    s_part = summarize(res, mk([:a, :b], nothing, [params.a, params.b]))
     @test any(r -> r.parameter == :σ && r.std_error === nothing, s_part.parameter_rows)
     @test any(n -> occursin("without uncertainty", n), s_part.notes)
+
+    vi = fx_vi()
+    vi_uq = compute_uq(vi; method = :chain, mcmc_draws = 1, rng = Xoshiro(4))
+    @test summarize(vi, vi_uq; scale = :transformed).n_parameters_reported > 0
 
     # Interval aliases are validated against the resolved backend.
     for (backend, ok) in (

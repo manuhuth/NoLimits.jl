@@ -65,7 +65,7 @@ using LinearAlgebra
     txt_plain = sprint(io -> NoLimits.show_equations(io, model; latex = false))
     @test occursin("k", txt_plain)
     @test occursin("x1̇(t) =", txt_plain)
-    @test occursin("y = Normal", txt_plain)
+    @test occursin("y ~ Normal", txt_plain)
 
     txt_num = sprint(
         io -> NoLimits.show_equations(
@@ -84,6 +84,9 @@ using LinearAlgebra
     @test !occursin("~\\left", txt_latex)
     @test occursin("\\dot{", txt_latex)
     @test occursin("&=", txt_latex)
+    @test occursin(raw"y &\sim", txt_latex)
+    @test occursin(raw"\begin{aligned}", txt_latex)
+    @test txt_latex == string(NoLimits.show_equations(model; latex = true))
 
     model_vec = @Model begin
         @fixedEffects begin
@@ -147,6 +150,8 @@ end
 
     block_num = NoLimits.show_equations(model; latex = true, numbered = true)
     @test block_num !== nothing
+    @test sprint(io -> NoLimits.show_equations(io, model; latex = true, numbered = true)) ==
+        string(block_num)
 
     # latex=false (no io) returns a String via the plain renderer
     plain = NoLimits.show_equations(model; latex = false)

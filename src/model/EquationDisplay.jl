@@ -7,8 +7,10 @@ function _eq_latexify end
 
 @inline _eq_clean_expr(ex::Expr) = Base.remove_linenums!(deepcopy(ex))
 
+@inline _eq_is_tilde(ex::Expr) = ex.head == :call && length(ex.args) == 3 && ex.args[1] == :~
+
 @inline function _eq_assignment_expr(ex::Expr)
-    if ex.head == :call && length(ex.args) == 3 && ex.args[1] == :~
+    if _eq_is_tilde(ex) && _eq_derivative_state(ex.args[2]) !== nothing
         return Expr(:(=), ex.args[2], ex.args[3])
     end
     return ex
@@ -135,6 +137,11 @@ function _eq_latex_line(ex::Expr)
     ex_clean = _eq_assignment_expr(_eq_clean_expr(ex))
     dl = _eq_derivative_latex_line(ex_clean)
     dl === nothing || return dl
+    if _eq_is_tilde(ex_clean)
+        lhs = _eq_show_latex_piece(ex_clean.args[2])
+        rhs = _eq_show_latex_piece(ex_clean.args[3])
+        return _eq_apply_vector_component_notation(lhs * " &\\sim " * rhs, ex_clean)
+    end
     try
         line = String(_eq_latexraw(ex_clean))
         return _eq_apply_vector_component_notation(line, ex_clean)
@@ -145,11 +152,11 @@ function _eq_latex_line(ex::Expr)
 end
 
 function _eq_align_at_equals(line::String)
-    occursin("&=", line) && return line
+    (occursin("&=", line) || occursin("&\\sim", line)) && return line
     i = findfirst(==('='), line)
     i === nothing && return line
-    left = rstrip(line[1:(i - 1)])
-    right = lstrip(line[(i + 1):end])
+    left = rstrip(line[1:prevind(line, i)])
+    right = lstrip(line[nextind(line, i):end])
     return left * " &= " * right
 end
 
@@ -202,11 +209,11 @@ _resolve_latex(::Nothing) = Base.get_extension(@__MODULE__, :NoLimitsLatexifyExt
 """
     show_equations([io::IO], m::Model; latex::Union{Nothing, Bool} = nothing, numbered::Bool = false)
 
-Display a model's equations - preDE assignments, differential equations, and formula
-nodes. With `latex = true` they are rendered as LaTeX via Latexify, which has to be loaded
-alongside NoLimits; with `latex = false` they are printed as plain text and no optional
-dependency is needed. The default `latex = nothing` renders LaTeX when Latexify is loaded
-and plain text otherwise. Set `numbered = true` to number the equations.
+Display a model's preDE assignments, differential equations, and formula nodes.
+With `latex = true`, both forms render a LaTeX block and require Latexify to be loaded.
+With `latex = false`, both forms render plain text. The default `latex = nothing`
+uses LaTeX when Latexify is loaded and plain text otherwise.
+Set `numbered = true` to number the equations.
 """
 function show_equations(
         io::IO, m::Model; latex::Union{Nothing, Bool} = nothing, numbered::Bool = false
@@ -216,9 +223,13 @@ function show_equations(
         _require_ext(:NoLimitsLatexifyExt, :Latexify, "show_equations(...; latex = true)")
     lines = get_equation_lines(m)
     isempty(lines) && return nothing
+    if latex
+        print(io, _eq_latex_block(lines; numbered = numbered))
+        return nothing
+    end
 
     for (i, ex) in enumerate(lines)
-        line = latex ? _eq_align_at_equals(_eq_latex_line(ex)) : _eq_plain_string(ex)
+        line = _eq_plain_string(ex)
         if numbered
             print(io, i, ". ", line)
         else

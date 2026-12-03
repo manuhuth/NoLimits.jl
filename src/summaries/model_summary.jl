@@ -148,9 +148,7 @@ function _ms_details(p)
 end
 
 function _ms_interp_name(itp)
-    s = string(itp)
-    i = findfirst('{', s)
-    return i === nothing ? s : s[1:(i - 1)]
+    return String(nameof(Base.unwrap_unionall(itp)))
 end
 
 # Interpolation label; only dynamic covariates carry one, everything else is "-".
