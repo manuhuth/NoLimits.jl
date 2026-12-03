@@ -227,6 +227,12 @@ end
     )
     res_saem = fit_model(ms, fx_re_dm(), saem_m)
     @test !isempty(NoLimits.get_random_effects(res_saem))
+    # SAEM/MCEM objectives (Q) are maximized, so the score negates them
+    for r in (res_mcem, res_saem)
+        objs = NoLimits.get_objective.(NoLimits.get_multistart_results(r))
+        @test isequal(r.scores_ok, map(o -> isfinite(o) ? -o : Inf, objs))
+        @test NoLimits.get_multistart_best_index(r) == argmin(r.scores_ok)
+    end
 
     # Default rng: fixed seed, so reusing `ms` reproduces the fit bitwise; another
     # Multistart rng changes the starts.
@@ -247,6 +253,21 @@ end
     rd = fit_model(ms, fx_re_dm(), saem_d)
     @test θ(fit_model(ms, fx_re_dm(), saem_d)) == θ(rd)
     @test θ(fit_model(ms, fx_re_dm(), saem_d; rng = Xoshiro(7))) != θ(rd)
+end
+
+@testset "Multistart score sign per method" begin
+    p = ComponentArray(a = 1.0)
+    mk(m, obj) = NoLimits.FitResult(
+        m, NoLimits.FrequentistResult(NamedTuple(), 0.0, 0, NamedTuple(), NamedTuple()),
+        NoLimits.FitSummary(obj, true, NoLimits.FitParameters(p, p), NamedTuple()),
+        NoLimits.FitDiagnostics((;), (;), (;), (;)), nothing, (), NamedTuple()
+    )
+    # SAEM/MCEM report Q and VI the ELBO, all maximized
+    for m in (NoLimits.SAEM(), NoLimits.MCEM(), NoLimits.VI())
+        @test NoLimits._multistart_score(mk(m, -3.0)) == 3.0
+    end
+    @test NoLimits._multistart_score(mk(NoLimits.MLE(), 3.0)) == 3.0
+    @test NoLimits._multistart_score(mk(NoLimits.VI(), NaN)) == Inf
 end
 
 @testset "Multistart SAEM suffstats" begin

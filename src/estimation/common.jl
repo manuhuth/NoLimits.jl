@@ -537,7 +537,10 @@ get_method(res::FitResult) = res.method
 """
     get_objective(res::FitResult) -> Real
 
-Return the final objective value (e.g. negative log-likelihood for MLE).
+Return the final objective value. For most methods it is minimized, e.g. the negative
+log-likelihood for MLE. `SAEM` and `MCEM` report the final Monte Carlo estimate of the
+Q-function and `VI` the final ELBO; these are maximized and are not the marginal
+log-likelihood.
 """
 get_objective(res::FitResult) = res.summary.objective
 

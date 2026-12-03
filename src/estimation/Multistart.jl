@@ -50,6 +50,9 @@ fully optimized.
     resulting joint log-density as the screening score. More accurate but slower.
 - `ebe_maxiters::Int = 30`: maximum inner-optimization iterations per individual when
   `screening = :ebe`. Lower values trade accuracy for speed.
+
+Runs are ranked by `get_objective`, lowest first. SAEM and MCEM report a maximized Q
+estimate and VI the final ELBO, so their objective is negated for the ranking.
 """
 struct Multistart{D, S, R}
     dists::D
@@ -67,7 +70,8 @@ end
     MultistartFitResult{M, R, RE, S, E, B}
 
 Result from a [`Multistart`](@ref) run. Stores all successful and failed per-start
-results together with the index of the best (lowest objective) successful start.
+results together with the index of the best successful start (lowest objective; for
+SAEM, MCEM and VI, whose objective is maximized, the highest).
 
 Use the accessor functions to retrieve individual components:
 [`get_multistart_results`](@ref), [`get_multistart_errors`](@ref),
@@ -595,6 +599,10 @@ function _multistart_screen(
     return candidates[idxs], selected_scores
 end
 
+# SAEM/MCEM store the maximized Q and VI the final ELBO; ranking is lower-is-better.
+_multistart_sign(_) = 1
+_multistart_sign(::Union{SAEM, MCEM, VI}) = -1
+
 # Runs are ranked by their own objective. A non-finite objective means the run failed;
 # it used to fall back to -loglikelihood, which drops priors/penalties and could rank a
 # degenerate MAP or penalized fit ahead of a valid one (#229).
@@ -604,7 +612,7 @@ function _multistart_score(res::FitResult)
     catch
         NaN
     end
-    return isfinite(obj) ? obj : Inf
+    return isfinite(obj) ? _multistart_sign(get_method(res)) * obj : Inf
 end
 
 """
@@ -646,16 +654,16 @@ get_multistart_failed_starts(res::MultistartFitResult) = res.starts_err
 """
     get_multistart_best_index(res::MultistartFitResult) -> Int
 
-Return the index (into `get_multistart_results`) of the run with the lowest
-objective value.
+Return the index (into `get_multistart_results`) of the best run: the lowest objective
+value, or the highest for SAEM, MCEM and VI, whose objective is maximized.
 """
 get_multistart_best_index(res::MultistartFitResult) = res.best_idx
 
 """
     get_multistart_best(res::MultistartFitResult) -> FitResult
 
-Return the `FitResult` with the lowest objective value across all successful
-multistart runs.
+Return the `FitResult` of the best successful multistart run (see
+[`get_multistart_best_index`](@ref)).
 """
 get_multistart_best(res::MultistartFitResult) = res.results_ok[res.best_idx]
 
@@ -772,6 +780,8 @@ function fit_model(ms::Multistart, dm::DataModel, method::FittingMethod, args...
     end
     isempty(results_ok) &&
         error("All multistart runs failed. First error: $(errors_err[1])")
+    all(!isfinite, scores_ok) &&
+        @warn "Multistart: no start reached a finite objective; the returned best run is not an estimate."
     best_idx = findmin(scores_ok)[2]
     return MultistartFitResult(
         method, results_ok, results_err, starts_ok,
