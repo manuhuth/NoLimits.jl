@@ -339,6 +339,13 @@ end
         primary_id = :ID, time_col = :t, evid_col = :EVID,
         amt_col = :AMT, rate_col = :RATE, cmt_col = :CMT
     )
+    # A repeated time at which the outcome is missing on one row is not a duplicate (F43).
+    df_dup_obs.y[1] = missing
+    @test_logs DataModel(
+        model, df_dup_obs;
+        primary_id = :ID, time_col = :t, evid_col = :EVID,
+        amt_col = :AMT, rate_col = :RATE, cmt_col = :CMT
+    )
 end
 
 # Shared valid model + df; only the DataModel(...) kwargs differ across the

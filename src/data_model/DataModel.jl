@@ -323,8 +323,15 @@ function _warn_time_layout(df, config::DataModelConfig)
     for (id, rows) in pairs(_group_row_indices(ids))
         ts = tvals[rows]
         issorted(ts) || push!(unsorted, string(id))
-        tobs = evid === nothing ? ts : tvals[filter(r -> isequal(evid[r], 0), rows)]
-        length(unique(tobs)) == length(tobs) || push!(dups, string(id))
+        obs_rows = evid === nothing ? rows : filter(r -> isequal(evid[r], 0), rows)
+        # Per outcome over its non-missing rows: long-format multi-outcome data repeats
+        # times without observing any outcome twice.
+        cols = [c for c in config.obs_cols if hasproperty(df, c)]
+        dup = isempty(cols) ? !allunique(tvals[obs_rows]) : any(cols) do c
+                col = _get_col(df, c)
+                !allunique(tvals[filter(r -> !ismissing(col[r]), obs_rows)])
+        end
+        dup && push!(dups, string(id))
     end
     isempty(unsorted) ||
         @warn "Rows are not sorted by $(config.time_col) within $(config.primary_id) $(join(string.(unsorted[1:min(end, 5)]), ", ")). Sequential outcomes (HMMs) and dynamic covariates are interpreted in row order."
