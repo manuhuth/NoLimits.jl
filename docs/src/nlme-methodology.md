@@ -173,8 +173,8 @@ H_i(\theta) = \sum_{j} J_{ij}^{\top}\, \mathcal{I}(\phi_{ij})\, J_{ij} - \nabla_
 with $J_{ij} = \partial \phi_{ij}/\partial\eta$ the first-order Jacobian of the
 outcome-distribution parameters $\phi_{ij}$ and $\mathcal{I}(\phi_{ij})$ the closed-form
 Fisher information. This lowers the differentiation order and yields positive-definite
-curvature by construction. The associated conditional weighted residuals (CWRES) are a
-standard diagnostic for the FOCE family [hooker2007conditional](@cite).
+curvature by construction. Conditional weighted residuals (CWRES), a standard diagnostic for
+the FOCE family [hooker2007conditional](@cite), are not implemented in NoLimits.
 
 ### EM, MCEM, and SAEM
 

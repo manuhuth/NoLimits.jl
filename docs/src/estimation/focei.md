@@ -113,11 +113,14 @@ res_foce = fit_model(dm, NoLimits.FOCE())
 
 ## Constructor Options
 
-All keyword arguments of `FOCEI` **mirror those of [`Laplace`](laplace.md)** - the outer
-fixed-effects optimizer, the inner EB optimization, the EB multistart policy, the Hessian
-jitter controls, caching and bounds all behave identically. The only addition is `interaction::Bool=true`. See the [Laplace](laplace.md)
-page for the full description of the shared option groups, and the [`FOCEI`](@ref) API
-entry for the complete keyword list.
+Most keyword arguments of `FOCEI` match those of [`Laplace`](laplace.md): the outer
+fixed-effects optimizer, the inner EB optimization, the EB multistart policy, caching and
+bounds behave identically. Of the Hessian options, `FOCEI` takes only the jitter keywords
+(`jitter`, `max_tries`, `jitter_growth`, `adaptive_jitter`, `jitter_scale`). The
+Laplace-only keywords `nan_recovery`, `use_trace_logdet_grad`, `use_hutchinson` and
+`hutchinson_n` are not accepted. The only addition is `interaction::Bool=true`. See the
+[Laplace](laplace.md) page for the shared option groups, and the [`FOCEI`](@ref) API entry
+for the complete keyword list.
 
 As with `Laplace`, the **outer** fixed-effects optimizer defaults to
 `OptimizationOptimJL.LBFGS(m = 20, linesearch = LineSearches.BackTracking(maxstep = 1.0))`, and the outer
@@ -165,10 +168,10 @@ re_df   = get_random_effects(res)
 ll      = get_loglikelihood(res)   # conditional log p(y | η̂, θ̂); see get_marginal_likelihood
 ```
 
-Conditional weighted residuals (CWRES), the diagnostic most closely associated with the
-FOCE family [hooker2007conditional](@cite), and the other residual diagnostics are
-available through [`get_residuals`](@ref) and the residual-plot functions; see
-[Plotting](../plotting/index.md).
+Residual diagnostics (quantile, PIT, raw, Pearson and log-score residuals) are available
+through [`get_residuals`](@ref) and the residual-plot functions; see
+[Plotting](../plotting/index.md). Conditional weighted residuals (CWRES)
+[hooker2007conditional](@cite) are not implemented.
 
 ## Uncertainty Quantification
 
