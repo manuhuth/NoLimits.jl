@@ -486,8 +486,8 @@ end
     @test !occursin("NaN", txt_fit)
     @test occursin(r"converged\s*:\s*not tracked", txt_fit)
     @test occursin(r"iterations\s*:\s*not tracked", txt_fit)
-    @test filter(n -> startswith(n, "Log-likelihood"), s_fit.notes) ==
-        ["Log-likelihood unavailable: loglikelihood accessor not supported for this method."]
+    ll_notes = filter(n -> startswith(n, "Log-likelihood unavailable"), s_fit.notes)
+    @test length(ll_notes) == 1 && occursin("not defined for sampling-based fits", only(ll_notes))
 
     # Explicit mcmc_warmup exercises the user-supplied warmup path (clamped to chain).
     uq = compute_uq(res; method = :chain, mcmc_draws = 20, mcmc_warmup = 5)
