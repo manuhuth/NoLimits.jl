@@ -21,6 +21,10 @@ function _normalize_constants_re(
     )
     isempty(constants_re) && return NamedTuple()
     re_names = get_re_names(dm.model.random.random)
+    for k in keys(constants_re)
+        k in re_names ||
+            error("Unknown random effect $(k) in constants_re. Random effects of this model: $(join(re_names, ", ")).")
+    end
     isempty(re_names) && return NamedTuple()
     values = dm.re_group_info.values
     pairs = Pair{Symbol, Any}[]
@@ -41,6 +45,8 @@ function _normalize_constants_re(
         dict = Dict{Any, Any}()
         col = getfield(get_re_groups(dm.model.random.random), re)
         for (k, v) in Base.pairs(spec)
+            (v isa Number || v isa AbstractArray{<:Number}) && !all(isfinite, v) &&
+                error("constants_re for $(re) level $(k) must be finite; got $(v).")
             matched = false
             for gv in vals
                 if gv == k ||

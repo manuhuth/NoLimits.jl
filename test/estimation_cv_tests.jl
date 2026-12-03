@@ -379,6 +379,14 @@ end
     @test !NoLimits._cv_method_accepts_constants_re(NoLimits.MLE())
 end
 
+@testset "constants_re validation: unknown RE names and non-finite values" begin
+    dm = DataModel(_make_re_model(), _make_df(); primary_id = :ID, time_col = :t)
+    @test_throws ErrorException NoLimits._normalize_constants_re(dm, (; zz = Dict(1 => 0.0)))
+    @test_throws ErrorException NoLimits._normalize_constants_re(dm, (; η = Dict(1 => NaN)))
+    @test_throws ErrorException NoLimits._normalize_constants_re(dm, (; η = Dict(1 => Inf)))
+    @test NoLimits._normalize_constants_re(dm, (; η = Dict(1 => 0.5))).η[1] == 0.5
+end
+
 @testset "fit_cv scores impossible held-out observations as -Inf (#249)" begin
     # A model that rules an observation out must lose, not win: the non-HMM scorer used
     # to map -Inf to NaN, which aggregation dropped, making the fit look perfect.
