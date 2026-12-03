@@ -1670,6 +1670,13 @@ end
     @test_throws ErrorException DataModel(
         model_used, df_used_missing; primary_id = :ID, time_col = :t
     )
+    @test_throws "first at row 2" DataModel(
+        model_used, df_used_missing; primary_id = :ID, time_col = :t
+    )
+    # Without random effects there is no grouping column to infer primary_id from (F42).
+    @test_throws "without random effects" DataModel(
+        model_used, dropmissing(df_used_missing); time_col = :t
+    )
 
     model_unused = @Model begin
         @fixedEffects begin

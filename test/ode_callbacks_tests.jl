@@ -114,6 +114,17 @@ using OrdinaryDiffEq
         @test isapprox(sol(0.0)[1], 0.0)
         @test isapprox(sol(2.0)[1], 3.0)
         @test isapprox(sol(1.1)[1], 3.0)
+
+        # AMT on observation rows is unused, and an integer-valued Float CMT is an
+        # index (F42).
+        df_r = copy(df_evt)
+        df_r.AMT = [NaN, 3.0, NaN]
+        df_r.CMT = [1.0, 1.0, 1.0]
+        @test _ll(df_r; use_events = true) == ll_evt
+        # Event columns without evid_col are ignored, which is warned about (F42).
+        @test_logs (:warn, r"evid_col is not set") match_mode = :any DataModel(
+            model, df_evt; primary_id = :ID, time_col = :t
+        )
     end
 
     @testset "Infusion" begin

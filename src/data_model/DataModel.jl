@@ -409,8 +409,9 @@ function _validate_schema(model, df, config::DataModelConfig)
             _check_missing(_get_col(df, config.amt_col)[evt_idx], config.amt_col)
             _check_missing(_get_col(df, config.rate_col)[evt_idx], config.rate_col)
             _check_missing(_get_col(df, config.cmt_col)[evt_idx], config.cmt_col)
-            _check_finite(_get_col(df, config.amt_col), config.amt_col)
-            _check_finite(_get_col(df, config.rate_col), config.rate_col)
+            # Observation rows do not use AMT/RATE, so only event rows must be finite.
+            _check_finite(_get_col(df, config.amt_col)[evt_idx], config.amt_col)
+            _check_finite(_get_col(df, config.rate_col)[evt_idx], config.rate_col)
             # A zero-amount infusion has zero duration: the numerical path stops the rate
             # at once while the closed-form path leaves it running forever (#308).
             # Event-only individuals stay legal without a DE (#237.29); with one, every
@@ -442,6 +443,9 @@ function _validate_schema(model, df, config::DataModelConfig)
                 @warn "Model has no @DifferentialEquation block, so the nonzero $(config.amt_col)/$(config.rate_col) values on $(config.evid_col) event rows are ignored; those rows only drop out of the observations."
             end
         end
+    elseif model.de.de !== nothing && hasproperty(df, config.amt_col) &&
+            any(x -> !ismissing(x) && x != 0, _get_col(df, config.amt_col))
+        @warn "Column $(config.amt_col) has nonzero values, but evid_col is not set, so no doses are applied and all rows are observations. Pass evid_col to use the event columns."
     end
 
     # An all-missing outcome frame is a legitimate *simulation* target (`simulate_data`
@@ -470,8 +474,10 @@ function _check_covariate_missing(
         df, col::Symbol, idx, cov_name::Symbol, scope::AbstractString
     )
     data = idx === nothing ? _get_col(df, col) : _get_col(df, col)[idx]
-    if any(ismissing, data)
-        error("Covariate $(cov_name) uses column $(col), but $(col) contains missing values on $(scope). Remove/replace missings before constructing DataModel.")
+    k = findfirst(ismissing, data)
+    if k !== nothing
+        row = idx === nothing ? k : idx[k]
+        error("Covariate $(cov_name) uses column $(col), but $(col) contains missing values ($(count(ismissing, data)) of $(length(data)) checked on $(scope), first at row $(row)). Remove/replace missings before constructing DataModel.")
     end
     return nothing
 end
@@ -1265,6 +1271,8 @@ function _build_callbacks(
     end
 
     function _resolve_cmt(v)
+        # Integer-valued floats (e.g. after an R import) are compartment indices.
+        v isa AbstractFloat && isinteger(v) && (v = Int(v))
         if v isa Integer
             # With a vector state the flat position of a compartment depends on the
             # state lengths, so integer CMT would silently move when a length changes.
@@ -1728,6 +1736,8 @@ function DataModel(
         re_cols = unique([getfield(re_groups, n) for n in get_re_names(model.random.random)])
         if length(re_cols) == 1
             primary_id = re_cols[1]
+        elseif isempty(re_cols)
+            error("DataModel needs primary_id=... for a model without random effects: there is no grouping column to infer the individual grouping from.")
         else
             error("DataModel needs a primary_id when multiple random-effect grouping columns exist ($(re_cols)). Choose one of these columns as primary_id=... to select the individual grouping.")
         end
@@ -1830,6 +1840,9 @@ function DataModel(
             model, df, rows, config, tspan[1], tspan[2], keys_sorted[i],
             truncated_infusions, layout
         )
+        if !isempty(de_dyn) && tspan[1] < minimum(tvals) && off_min >= 0
+            error("The integration starts at t0 = $(tspan[1]) for individual $(keys_sorted[i]), before the first row at t = $(minimum(tvals)), but the dynamic covariate(s) $(join(de_dyn, ", ")) used in @DifferentialEquation cannot be extrapolated before that row. Pass t0 = nothing to start at the first row, or add a covariate row at t = $(tspan[1]).")
+        end
         if !isempty(de_dyn) && tspan[1] < minimum(tvals)
             error("Formulas request times earlier than the dynamic covariate support for individual $(keys_sorted[i]): the integration span starts at t=$(tspan[1]) (smallest formula time offset $(off_min)), but the dynamic covariate(s) $(join(de_dyn, ", ")) used in @DifferentialEquation are only supported on [$(minimum(tvals)), $(maximum(tvals))] and cannot be extrapolated. Add covariate rows covering t=$(tspan[1]), or change the formula offset (or t0) so that the integration starts at or after $(minimum(tvals)).")
         end
