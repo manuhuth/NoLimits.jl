@@ -928,6 +928,10 @@ end
     @test _legend_labels(nodata) == ["Model 1", "Model 2"]
     @test _points(nodata, CairoMakie.Scatter) == 0
     @test_throws ErrorException plot_fits_comparison([res1, res2]; ncols = 0)
+    # unsupported keywords are named instead of an internal MethodError (#465)
+    @test_throws ArgumentError plot_fits_comparison([res1, res2]; params = [(; a = 1.0), (; a = 0.0)])
+    @test_throws ArgumentError plot_fits_comparison((first = res1, second = res2); cache = nothing)
+    @test_throws ArgumentError plot_fits_comparison(Dict("a" => res1); constants_re = (;))
 end
 
 @testset "multistart plots on AoG (#383)" begin
