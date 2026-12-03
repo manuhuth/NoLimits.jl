@@ -4238,6 +4238,7 @@ function _fit_laplace_family(
     mb_ref[] = nothing
     invalidate!()
     fill!(ebe_cache.bstar_cache.has_bstar, false)
+    ebe_cache.warm = nothing   # AcceptedWarmStarts: the final solve is cold too
     final_obj = obj_only(sol.u, nothing)
 
     # No feasible point was ever reached, so `sol.objective` is the infeasibility wall

@@ -180,6 +180,17 @@ end
             @test isfinite(NoLimits.get_objective(res))
             @test calls[] > 0                       # the user's callback still runs
         end
+        # the post-fit EBE solve is cold: committed warm starts are dropped first (F43)
+        logs, _ = Test.collect_test_logs() do
+            fit_model(
+                dm, NoLimits.Laplace(;
+                    warm_starts = AcceptedWarmStarts(; multistart_every = 1, initial_multistart = true),
+                    optim_kwargs = (; maxiters = 20)
+                );
+                serialization = SciMLBase.EnsembleSerial()
+            )
+        end
+        @test !any(l -> occursin("EBE gradient tolerance", string(l.message)), logs)
     end
 
     @testset "inner solve escapes a stationary saddle at the prior mean (F07)" begin
