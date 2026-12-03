@@ -1969,9 +1969,15 @@ function _laplace_compute_bstar_batch!(
     # rescue passes, and `reestimate_ebes` (all of which build fresh b*-caches).
     multistart_allowed = use_mcmc || !warm_start_usable ||
         !isfinite(best_f) || !isfinite(g_best_norm)
+    ms_possible = multistart_allowed && multistart.k > 0 && (multistart.n > 0 || use_mcmc)
+    # A stationary point with an indefinite -H (e.g. log f even in η at the prior mean) is a
+    # saddle or minimum, not the mode: it must not stop the multistart.
+    indefinite = ms_possible && g_best_norm <= multistart.grad_tol && isfinite(best_f) &&
+        st === nothing && _laplace_mode_indefinite(
+        optimizer, H_best, dm, info, θ_val, b_best, const_cache, ll_cache, cache.ad_cache, bi, tctx
+    )
     stats = nothing   # summary only when a multistart ran: no return value on the hot path
-    if multistart_allowed && g_best_norm > multistart.grad_tol && multistart.k > 0 &&
-            (multistart.n > 0 || use_mcmc)
+    if ms_possible && (g_best_norm > multistart.grad_tol || indefinite)
         g_before, f_before, n_starts, rounds = g_best_norm, best_f, 0, 0
         n_mcmc_stored = use_mcmc ? size(mcmc_candidates, 2) : 0
         n = use_mcmc ? max(multistart.n, n_mcmc_stored) : multistart.n
@@ -2162,6 +2168,27 @@ end
 
 @inline _laplace_sol_hess(sol::_NewtonSol) = sol.H
 @inline _laplace_sol_hess(sol) = nothing
+
+# Is -∇²_b log f not positive definite at b? Reuses the Newton solve's Hessian when it is
+# exact (FOCEI's Gauss-Newton curvature is PD by construction, so it cannot tell).
+# ponytail: block-arrow batches skip this check (dense Hessian too costly there).
+function _laplace_mode_indefinite(
+        optimizer, H, dm, info, θ_val, b, const_cache, ll_cache, ad_cache, bi, tctx
+    )
+    exact = optimizer isa NewtonInner && optimizer.curvature isa ExactHessianCurvature
+    if !exact || H === nothing
+        H = try
+            _laplace_hessian_b(
+                dm, info, θ_val, b, const_cache, ll_cache, ad_cache, bi;
+                ctx = "mode_check", tctx = tctx
+            )
+        catch err
+            _is_numeric_error(err) || rethrow(err)
+            return false
+        end
+    end
+    return !negH_definite_without_jitter(H)
+end
 
 # The b*-solve at a new θ invalidates the batch's log-determinant cache (keyed by b only)
 # and, when the Newton solve returned its curvature at b*, seeds it with that matrix
