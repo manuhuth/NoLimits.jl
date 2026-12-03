@@ -101,8 +101,9 @@ get_n_scored_obs(r::CVResult) = r.n_scored_obs
 
 # ── Internal helpers ──────────────────────────────────────────────────────────
 
-function _rebuild_dm(dm_ref::DataModel, rows::Vector{Int})
-    df_sub = get_df(dm_ref)[rows, :]
+_rebuild_dm(dm_ref::DataModel, rows::Vector{Int}) = _rebuild_dm(dm_ref, get_df(dm_ref)[rows, :])
+
+function _rebuild_dm(dm_ref::DataModel, df_sub::AbstractDataFrame)
     cfg = dm_ref.config
     return DataModel(
         get_model(dm_ref), df_sub;
@@ -111,6 +112,37 @@ function _rebuild_dm(dm_ref::DataModel, rows::Vector{Int})
         rate_col = cfg.rate_col, cmt_col = cfg.cmt_col, t0 = cfg.t0,
         serialization = cfg.serialization, weights = cfg.weights_col,
         likelihood_weights = _lik_weights_col(dm_ref)
+    )
+end
+
+# Observation folds of sequential (HMM) outcomes keep the held-out rows with their
+# outcomes missing: deleting them would make the filter treat the remaining rows as
+# consecutive steps, unlike the scoring model.
+function _cv_train_dm(cv_spec::CVSpec, f::Int, eval_rows::Vector{Int})
+    dm_ref = cv_spec.dm
+    if cv_spec.kind != :observation || isempty(_saem_hmm_outcome_names(dm_ref))
+        return _rebuild_dm(dm_ref, cv_spec.train_rows[f])
+    end
+    df = get_df(dm_ref)[eval_rows, :]
+    train_set = Set(cv_spec.train_rows[f])
+    held = [r ∉ train_set for r in eval_rows]
+    for col in get_obs_cols(dm_ref)
+        allowmissing!(df, col)
+        df[held, col] .= missing
+    end
+    return _rebuild_dm(dm_ref, df)
+end
+
+# Pinned levels a fold's training rows lack have nothing to pin there (expects
+# `constants_re` already normalized against the full data).
+function _cv_fold_constants_re(dm_train::DataModel, constants_re::NamedTuple)
+    isempty(constants_re) && return constants_re
+    vals = get_re_group_info(dm_train).values
+    return NamedTuple(
+        (
+            re => Dict{Any, Any}(k => v for (k, v) in spec if k in getfield(vals, re))
+                for (re, spec) in Base.pairs(constants_re)
+        )
     )
 end
 
@@ -246,7 +278,8 @@ end
 function _eval_individual_obs(
         dm::DataModel, idx::Int, θ, η_ind, cache::_LLCache,
         loss::Union{Nothing, Function};
-        score_rows::Union{Nothing, BitVector} = nothing
+        score_rows::Union{Nothing, BitVector} = nothing,
+        score_failed::Bool = false
     )
     model = get_model(dm)
     ind = get_individuals(dm)[idx]
@@ -263,7 +296,9 @@ function _eval_individual_obs(
     if get_de(model) !== nothing
         pre = calculate_prede(model, θ, η_ind, const_cov)
         sol_accessors = _ll_solve_de(dm, idx, θ, η_ind, cache, pre)
-        sol_accessors === nothing && return DataFrame()
+        if sol_accessors === nothing
+            return score_failed ? _cv_failed_obs(dm, idx, loss, score_rows) : DataFrame()
+        end
     end
 
     obs_cols = get_obs_cols(dm)
@@ -397,6 +432,29 @@ function _eval_individual_obs(
     return isempty(rows_out) ? DataFrame() : DataFrame(rows_out)
 end
 
+# A failed ODE solve rules the individual's data out, as in `loglikelihood`: every
+# scored observation gets -Inf instead of silently leaving the fold.
+function _cv_failed_obs(dm::DataModel, idx::Int, loss, score_rows)
+    obs_rows = get_obs_rows(get_row_groups(dm))[idx]
+    obs_series = get_obs(get_series(get_individuals(dm)[idx]))
+    time_vec = _get_col(get_df(dm), get_time_col(dm))[obs_rows]
+    id_val = get_df(dm)[get_rows(get_row_groups(dm))[idx][1], get_primary_id(dm)]
+    rows_out = NamedTuple[]
+    for i in eachindex(obs_rows)
+        (score_rows === nothing || score_rows[obs_rows[i]]) || continue
+        for col in get_obs_cols(dm)
+            y = getfield(obs_series, col)[i]
+            _obs_is_missing(y) && continue
+            row = (
+                individual = id_val, time = Float64(time_vec[i]), outcome = col,
+                obs = _cv_obs_float(y), loglikelihood = -Inf, predicted_mean = NaN,
+            )
+            push!(rows_out, loss === nothing ? row : merge(row, (loss = NaN,)))
+        end
+    end
+    return isempty(rows_out) ? DataFrame() : DataFrame(rows_out)
+end
+
 # ── Fold-level evaluation helpers ─────────────────────────────────────────────
 
 function _cv_collect_obs(dm_test, θu, η_vec, ll_cache_test, loss, score_rows = nothing)
@@ -405,7 +463,8 @@ function _cv_collect_obs(dm_test, θu, η_vec, ll_cache_test, loss, score_rows =
     for j in 1:length(get_individuals(dm_test))
         η_j = η_vec === nothing ? empty_eta : η_vec[j]
         df = _eval_individual_obs(
-            dm_test, j, θu, η_j, ll_cache_test, loss; score_rows = score_rows
+            dm_test, j, θu, η_j, ll_cache_test, loss; score_rows = score_rows,
+            score_failed = true
         )
         isempty(df) || push!(dfs, df)
     end
@@ -442,18 +501,32 @@ function _re_prior_mean_or_zero(dist, ref)
     end
 end
 
+# An individual with several levels of a random effect carries one value per level.
+_cv_per_level(v, n::Int) = n == 1 ? v : [copy(v) for _ in 1:n]
+_cv_first_level(v, n::Int) = n == 1 ? v : first(v)
+
+# Single-level reference shape of each RE, from training individual 1.
+function _cv_level_ref(dm_train, η1, re_names)
+    g = get_re_groups(get_individuals(dm_train)[1])
+    return NamedTuple(
+        (re => _cv_first_level(getproperty(η1, re), length(getproperty(g, re))) for re in re_names)
+    )
+end
+
 # Build a prior-mean η ComponentArray for unseen test individual `j`, evaluating
-# each RE distribution at that individual's constant covariates.
+# each RE distribution at that individual's constant covariates. `ref_eta` holds
+# one level's shape per RE; the result has one value per level of individual `j`.
 function _cv_prior_mean_eta(
         dm, j, θu, dists_builder, model_funs, helpers, re_names, ref_eta
     )
-    const_cov = get_const_cov(get_individuals(dm)[j])
-    dists = dists_builder(θu, const_cov, model_funs, helpers)
+    ind = get_individuals(dm)[j]
+    dists = dists_builder(θu, get_const_cov(ind), model_funs, helpers)
+    g = get_re_groups(ind)
     nt = NamedTuple(
         (
-            re => _re_prior_mean_or_zero(
-                    getproperty(dists, re),
-                    getproperty(ref_eta, re)
+            re => _cv_per_level(
+                    _re_prior_mean_or_zero(getproperty(dists, re), getproperty(ref_eta, re)),
+                    length(getproperty(g, re))
                 )
                 for re in re_names
         )
@@ -479,11 +552,11 @@ function _cv_evaluate_ebe(
         dm_train, res_train, constants_re
     )
     η_train_vec = _eta_from_eb(dm_train, batch_infos, bstars, const_cache, θu)
-    ref_eta = η_train_vec[1]
     dists_builder = create_random_effect_distribution(get_random(get_model(dm_test)))
     model_funs_test = get_model_funs(get_model(dm_test))
     helpers_test = get_helper_funs(get_model(dm_test))
     re_names = get_re_names(get_random(get_model(dm_test)))
+    ref_eta = _cv_level_ref(dm_train, η_train_vec[1], re_names)
     # Levels are resolved one random effect at a time: in a crossed design a test
     # individual can share a trained level for one effect (say SITE) while its level for
     # another (say ID) is new, and only the genuinely new one needs the prior (#226).
@@ -547,7 +620,7 @@ function _cv_evaluate_mc(
             end
         end
     end
-    ref_eta = η_train_vec[1]
+    ref_eta = _cv_level_ref(dm_train, η_train_vec[1], re_names)
 
     # Conditional samples for seen individuals (Laplace or MCMC path)
     bstars_per_sample = seen_re_mode == :conditional ?
@@ -612,7 +685,9 @@ function _cv_evaluate_mc(
                         elseif tinfo !== nothing   # :ebe — same for every sample
                             getproperty(η_train_vec[tinfo[2]], re)
                         elseif unseen_re_mode == :montecarlo
-                            rand(srng, getproperty(unseen_dists(), re))
+                            dist_re = getproperty(unseen_dists(), re)
+                            nlev = length(getproperty(g, re))
+                            nlev == 1 ? rand(srng, dist_re) : [rand(srng, dist_re) for _ in 1:nlev]
                         else                       # :mean — same for every sample
                             getproperty(prior_eta(), re)
                         end
@@ -709,16 +784,38 @@ end
 # fold), which meant a wrong-arity or non-numeric callback silently produced an all-NaN
 # loss column. Check the contract once, up front, instead (#220).
 function _validate_cv_loss(cv_spec::CVSpec, loss)
-    applicable(loss, Normal(0.0, 1.0), 0.0) ||
-        error("The cv `loss` callback must take two arguments, `(distribution, observation)`, and return a real number; got $(repr(loss)).")
+    d, y = _cv_loss_probe(cv_spec.dm)
+    applicable(loss, d, y) ||
+        error("The cv `loss` callback must take two arguments, `(distribution, observation)`, and return a real number; it has no method for $(nameof(typeof(d))) and $(typeof(y)). Got $(repr(loss)).")
     probe = try
-        loss(Normal(0.0, 1.0), 0.0)
+        loss(d, y)
     catch e
-        error("The cv `loss` callback threw on a probe call `loss(Normal(0, 1), 0.0)`: $(sprint(showerror, e))")
+        error("The cv `loss` callback threw on a probe call `loss($(d), $(y))`: $(sprint(showerror, e))")
     end
     probe isa Real ||
         error("The cv `loss` callback must return a real number; a probe call returned $(repr(probe))::$(typeof(probe)).")
     return nothing
+end
+
+# Probe with the model's own first outcome distribution and observed value, so losses
+# specific to that family (d.p, typed methods) pass; Normal(0, 1) where none is at hand.
+function _cv_loss_probe(dm::DataModel)
+    fallback = (Normal(0.0, 1.0), 0.0)
+    model = get_model(dm)
+    get_de(model) === nothing || return fallback
+    col = first(get_obs_cols(dm))
+    y = findfirst(!_obs_is_missing, _get_col(get_df(dm), col))
+    y === nothing && return fallback
+    obs = try
+        _probe_first_observation_distributions(
+            model, get_df(dm); primary_id = get_primary_id(dm),
+            time_col = get_time_col(dm), evid_col = dm.config.evid_col
+        )
+    catch
+        return fallback
+    end
+    hasproperty(obs, col) || return fallback
+    return (getproperty(obs, col), _get_col(get_df(dm), col)[y])
 end
 
 """
@@ -793,7 +890,7 @@ function fit_cv(
         weighted::Bool = true,
         kwargs...
     )
-    constants_re = _as_namedtuple(constants_re)
+    constants_re = _normalize_constants_re(cv_spec.dm, _as_namedtuple(constants_re))
     ode_kwargs = _as_namedtuple(ode_kwargs)
     use_weights = weighted &&
         (get_weights(cv_spec.dm) !== nothing || get_likelihood_weights(cv_spec.dm) !== nothing)
@@ -824,7 +921,6 @@ function fit_cv(
     fold_rngs = child_rngs[(n_folds + 1):(2 * n_folds)]
 
     function _run_fold(f)
-        dm_train = _rebuild_dm(dm_ref, cv_spec.train_rows[f])
         # Observation folds: evaluate on train ∪ test rows and score only the test rows.
         # Held-out observations then see the same history the training observations
         # provide (the HMM filter is carried through them) instead of restarting the
@@ -837,13 +933,15 @@ function fit_cv(
             (cv_spec.test_rows[f], nothing)
         end
         dm_test = _rebuild_dm(dm_ref, eval_rows)
+        dm_train = _cv_train_dm(cv_spec, f, eval_rows)
+        constants_re_f = _cv_fold_constants_re(dm_train, constants_re)
 
         base_kw = (
             store_data_model = false, ode_args = ode_args, ode_kwargs = ode_kwargs,
             rng = train_rngs[f],
         )
         fit_kw = _cv_method_accepts_constants_re(method) ?
-            merge(base_kw, (constants_re = constants_re,)) : base_kw
+            merge(base_kw, (constants_re = constants_re_f,)) : base_kw
         res_train = fit_model(dm_train, method, args...; fit_kw..., kwargs...)
         θu = get_params(res_train; scale = :untransformed)
 
@@ -855,7 +953,7 @@ function fit_cv(
         re_names = get_re_names(get_random(get_model(dm_train)))
         has_re = !isempty(re_names)
 
-        cr = _res_constants_re(res_train, constants_re)
+        cr = _res_constants_re(res_train, constants_re_f)
 
         obs_df = if !has_re
             _cv_collect_obs(dm_test, θu, nothing, ll_cache_test, loss, score_rows)
@@ -918,7 +1016,9 @@ function fit_cv(
         buf
     end
 
-    all_scores = vcat([fr.obs_scores for fr in fold_results]...)
+    # A fold that scored nothing has no score columns.
+    scored_dfs = [fr.obs_scores for fr in fold_results if nrow(fr.obs_scores) > 0]
+    all_scores = isempty(scored_dfs) ? DataFrame() : vcat(scored_dfs...; cols = :union)
     ll_vec = [fr.test_loglikelihood for fr in fold_results]
     ll_valid = filter(!isnan, ll_vec)
     # Folds hold unequal numbers of observations, so the mean of fold totals depends on

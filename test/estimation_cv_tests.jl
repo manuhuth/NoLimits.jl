@@ -369,6 +369,14 @@ end
     expected = 3 * (log(0.5) + log(0.9) + log(0.1))
     @test nrow(res.obs_scores) == nrow(df)
     @test isapprox(sum(res.obs_scores[!, :loglikelihood]), expected; atol = 1.0e-8)
+
+    # Training keeps the held-out rows with their outcome missing, so the filter steps
+    # through them instead of joining the remaining rows.
+    rows = sort(unique(vcat(cv.train_rows[1], cv.test_rows[1])))
+    dm_train = NoLimits._cv_train_dm(cv, 1, rows)
+    y_train = NoLimits.get_df(dm_train)[!, :y]
+    @test length(y_train) == nrow(df)
+    @test count(ismissing, y_train) == length(setdiff(cv.test_rows[1], cv.train_rows[1]))
 end
 
 @testset "constants_re method gate covers all RE-aware optimizers" begin
@@ -385,6 +393,64 @@ end
     @test_throws ErrorException NoLimits._normalize_constants_re(dm, (; η = Dict(1 => NaN)))
     @test_throws ErrorException NoLimits._normalize_constants_re(dm, (; η = Dict(1 => Inf)))
     @test NoLimits._normalize_constants_re(dm, (; η = Dict(1 => 0.5))).η[1] == 0.5
+end
+
+# Pinned levels a fold's training rows lack are dropped for that fold, not an error.
+@testset "fit_cv constants_re with levels absent from a training fold" begin
+    dm = DataModel(_make_re_model(), _make_df(); primary_id = :ID, time_col = :t)
+    cv = cross_validate(dm, 3; rng = MersenneTwister(3))
+    res = fit_cv(
+        cv, NoLimits.Laplace(; optim_kwargs = (; maxiters = 10));
+        constants_re = (; η = Dict(1 => 0.5))
+    )
+    @test nrow(res.obs_scores) == 18
+    @test all(isfinite, res.obs_scores[!, :loglikelihood])
+    @test_throws ErrorException fit_cv(
+        cv, NoLimits.Laplace(); constants_re = (; η = Dict(99 => 0.5))
+    )
+end
+
+# Unseen occasion-level REs need one prior value (or draw) per level of the test
+# individual, not the level count of the first training individual.
+@testset "fit_cv unseen individuals with several occasion levels" begin
+    rows = NamedTuple[]
+    for i in 1:8
+        for o in 1:(i <= 6 ? 2 : 3), k in 1:2
+            push!(rows, (ID = i, SITE = "o$(i)_$(o)", t = Float64(2(o - 1) + k), y = 1.0 + 0.3 * randn(MersenneTwister(10i + o + k))))
+        end
+    end
+    df = DataFrame(rows)
+    dm = DataModel(fx_mg_model(), df; primary_id = :ID, time_col = :t)
+    cv = cross_validate(dm, 4; rng = MersenneTwister(11))
+    m = NoLimits.Laplace(; optim_kwargs = (; maxiters = 15))
+    for kw in ((;), (; unseen_re_mode = :montecarlo, n_mc_samples = 5))
+        res = fit_cv(cv, m; kw...)
+        @test nrow(res.obs_scores) == nrow(df)
+        @test all(isfinite, [fr.test_loglikelihood for fr in res.fold_results])
+    end
+end
+
+# An individual whose ODE solve fails scores -Inf instead of leaving the fold.
+@testset "fit_cv failed solves score -Inf" begin
+    dm = fx_ode_dm()
+    out = NoLimits._cv_failed_obs(dm, 1, (d, y) -> 0.0, nothing)
+    @test nrow(out) == length(NoLimits.get_obs_rows(NoLimits.get_row_groups(dm))[1])
+    @test all(==(-Inf), out[!, :loglikelihood])
+    @test all(isnan, out[!, :loss])
+end
+
+# A fold without any observed outcome keeps a NaN total; the others still aggregate.
+@testset "fit_cv fold with nothing to score" begin
+    df = DataFrame(
+        ID = repeat(1:4, inner = 3), t = repeat([0.0, 1.0, 2.0], 4),
+        y = Union{Missing, Float64}[1.0, 1.1, 0.9, 1.2, 0.8, 1.0, missing, missing, missing, 0.9, 1.3, 1.0]
+    )
+    dm = DataModel(_make_mle_model(), df; primary_id = :ID, time_col = :t)
+    res = fit_cv(cross_validate(dm, 4; rng = MersenneTwister(1)), NoLimits.MLE())
+    @test nrow(res.obs_scores) == 9
+    @test eltype(res.obs_scores[!, :loglikelihood]) == Float64
+    @test count(fr -> isnan(fr.test_loglikelihood), res.fold_results) == 1
+    @test isfinite(res.mean_test_loglikelihood)
 end
 
 @testset "fit_cv scores impossible held-out observations as -Inf (#249)" begin
@@ -417,6 +483,11 @@ end
     @test res.n_scored_obs == 8
     @test res.mean_obs_loglikelihood == -Inf
     @test any(==(-Inf), [fr.test_loglikelihood for fr in res.fold_results])
+
+    # Losses specific to the model's outcome family pass the up-front loss check.
+    @test NoLimits._validate_cv_loss(cv, (d, y) -> (y - d.p)^2) === nothing
+    @test NoLimits._validate_cv_loss(cv, (d::Bernoulli, y) -> (y - mean(d))^2) === nothing
+    @test_throws ErrorException NoLimits._validate_cv_loss(cv, d -> 0.0)
 end
 
 # t0 = nothing lets every fold re-derive the integration start from its own rows, so an
