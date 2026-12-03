@@ -395,6 +395,24 @@ end
             obs ~ Normal(x1(t), sig)
         end
     end
+    @test_throws "got the scalar" @Model begin
+        @fixedEffects begin
+            sig = RealNumber(0.4, scale = :log)
+            zeta = FFNNParameters((1, 4, 1); function_name = :NN1)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @DifferentialEquation begin
+            D(x1) ~ NN1(x1, zeta)[1]
+        end
+        @initialDE begin
+            x1 = 1.0
+        end
+        @formulas begin
+            obs ~ Normal(x1(t), sig)
+        end
+    end
     @test_throws "expects a length-2 input vector; got length 1" @Model begin
         @fixedEffects begin
             sig = RealNumber(0.4, scale = :log)

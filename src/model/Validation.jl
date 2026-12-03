@@ -249,7 +249,7 @@ function _validate_model_symbols(
         formulas, random, covariates, fixed;
         fixed_names, re_names, prede_names, const_cov_names, varying_cov_names,
         helper_names, model_fun_names, state_names, signal_names, context_module,
-        de = nothing, prede = nothing
+        de = nothing, prede = nothing, initial = nothing
     )
     _nl_check_reserved_names(fixed_names, "Fixed effects")
     _nl_check_reserved_names(re_names, "Random effects")
@@ -313,7 +313,15 @@ function _validate_model_symbols(
     fun_exprs = Any[ir.det_exprs..., ir.obs_exprs..., values(get_re_dist_exprs(random))...]
     de === nothing || append!(fun_exprs, get_de_lines(de))
     prede === nothing || append!(fun_exprs, get_prede_lines(prede))
-    _nl_check_model_fun_calls(fun_exprs, fixed, _nl_scalar_syms(fixed, covariates))
+    scalar_syms = _nl_scalar_syms(fixed, covariates)
+    # A state with a scalar initial value (`x1 = 1.0`) is a scalar in @DifferentialEquation.
+    if initial !== nothing
+        for (n, e) in zip(initial.ir.names, initial.ir.exprs)
+            e.head == :call && e.args[1] === :identity &&
+                (e.args[2] isa Number || e.args[2] in scalar_syms) && push!(scalar_syms, n)
+        end
+    end
+    _nl_check_model_fun_calls(fun_exprs, fixed, scalar_syms)
 
     unknown = _nl_unknown_syms(
         vcat(ir.det_exprs, ir.obs_exprs), known, context_module

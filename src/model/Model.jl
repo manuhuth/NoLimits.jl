@@ -900,7 +900,7 @@ macro Model(block)
             state_names = $(state_names_var),
             signal_names = $(signal_names_var),
             context_module = $(__module__),
-            de = $(de_var), prede = $(prede_var)
+            de = $(de_var), prede = $(prede_var), initial = $(initial_var)
         )
         _validate_de_symbols(
             $(de_var);
