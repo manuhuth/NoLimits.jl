@@ -12,6 +12,12 @@ _jld2_save(path::AbstractString, saved) = JLD2.jldsave(path; saved = saved)
 const _TYPEMAP = Dict(
     "NoLimits._SavedDataModelConfig" => JLD2.Upgrade(_SavedDataModelConfig)
 )
-_jld2_load(path::AbstractString) = JLD2.load(path, "saved"; typemap = _TYPEMAP)
+function _jld2_load(path::AbstractString)
+    return JLD2.jldopen(path, "r"; typemap = _TYPEMAP) do file
+        haskey(file, "saved") ||
+            throw(ArgumentError("load_fit: not a NoLimits fit file: $(repr(path))."))
+        return file["saved"]
+    end
+end
 
 end

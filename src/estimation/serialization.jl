@@ -200,6 +200,18 @@ function uq_family(m::_SavedFittingMethod)
     )
 end
 
+function _fit_kw(res::FitResult{_SavedFittingMethod}, key::Symbol, default)
+    if key === :extra_objective && get(get_fit_kwargs(res), :had_extra_objective, false)
+        throw(
+            ArgumentError(
+                "The extra_objective used during fitting was omitted by save_fit. " *
+                    "Refit with the original extra_objective to recompute uncertainty."
+            )
+        )
+    end
+    return invoke(_fit_kw, Tuple{FitResult, Symbol, Any}, res, key, default)
+end
+
 # ─── Strip helpers ────────────────────────────────────────────────────────────
 
 # OptimizationSolution holds a `cache` field that contains the problem closure
@@ -245,11 +257,17 @@ function _has_closure(x, depth::Int = 0)
     return any(i -> isdefined(x, i) && _has_closure(getfield(x, i), depth + 1), 1:nfields(x))
 end
 
+const _SAVED_FIT_KW_KEYS = (
+    :constants, :constants_re, :penalty, :ode_args, :ode_kwargs, :theta_0_untransformed,
+    :had_extra_objective,
+)
+
 function _strip_fit_kwargs(kw::NamedTuple)
-    keep = (
-        :constants, :constants_re, :penalty, :ode_args, :ode_kwargs, :theta_0_untransformed,
-    )
-    kept = NamedTuple(k => getfield(kw, k) for k in keep if haskey(kw, k))
+    kept = NamedTuple(k => getfield(kw, k) for k in _SAVED_FIT_KW_KEYS if haskey(kw, k))
+    if get(kw, :extra_objective, nothing) !== nothing
+        @warn "save_fit: extra_objective is omitted. Refit with the original extra_objective to recompute uncertainty."
+        kept = merge(kept, (; had_extra_objective = true))
+    end
     if haskey(kept, :ode_kwargs)
         bad = [k for k in keys(kept.ode_kwargs) if _has_closure(getfield(kept.ode_kwargs, k))]
         isempty(bad) || @warn "save_fit: ode_kwargs $(join(bad, ", ")) contain closures, which cannot be loaded back; they are not saved."
@@ -448,10 +466,7 @@ function _restore_vi_model(r::VIResult, dm, fkw::NamedTuple)
 end
 
 function _reconstruct_fit_kwargs(kw::NamedTuple)
-    keep = (
-        :constants, :constants_re, :penalty, :ode_args, :ode_kwargs, :theta_0_untransformed,
-    )
-    kept = NamedTuple(k => getfield(kw, k) for k in keep if haskey(kw, k))
+    kept = NamedTuple(k => getfield(kw, k) for k in _SAVED_FIT_KW_KEYS if haskey(kw, k))
     ser = _symbol_to_serialization(get(kw, :serialization_kind, :serial))
     return merge(kept, (; serialization = ser))
 end
@@ -479,6 +494,21 @@ end
 
 function _resolve_dm(saved_df, saved_config, model, dm)
     if dm !== nothing
+        if saved_config !== nothing
+            for field in (:primary_id, :time_col)
+                expected = getfield(saved_config, field)
+                actual = getfield(dm.config, field)
+                actual == expected || throw(
+                    ArgumentError("load_fit: provided DataModel has $(field)=:$(actual), expected :$(expected).")
+                )
+            end
+        end
+        if saved_df !== nothing && saved_config !== nothing
+            saved_ids, _ = _group_indices(saved_df, saved_config.primary_id)
+            dm_ids = [_individual_id(dm, i) for i in eachindex(get_individuals(dm))]
+            isequal(dm_ids, saved_ids) ||
+                throw(ArgumentError("load_fit: provided DataModel has different individual IDs from the saved data."))
+        end
         saved_df !== nothing &&
             @warn "load_fit: both `dm` kwarg and a saved DataFrame are present; using provided `dm`."
         return dm
@@ -489,9 +519,31 @@ function _resolve_dm(saved_df, saved_config, model, dm)
     return nothing
 end
 
+function _validate_saved_result_dm(dm::DataModel, saved::SavedFitResult, fkw::NamedTuple)
+    θ = saved.summary.params.untransformed
+    # Older chain fits may have no saved point estimates.
+    chain_fit = saved.result isa Union{SavedMCMCResult, SavedVIResult}
+    if θ isa ComponentArray && !(chain_fit && isempty(θ))
+        actual = propertynames(get_θ0_untransformed(dm))
+        expected = propertynames(θ)
+        actual == expected || throw(
+            ArgumentError("load_fit: DataModel fixed-effect names $(actual) do not match the saved names $(expected).")
+        )
+    end
+    modes = hasproperty(saved.result, :eb_modes) ? saved.result.eb_modes : nothing
+    if modes !== nothing
+        _, batches, _ = _build_re_batch_infos(dm, get(fkw, :constants_re, NamedTuple()))
+        length(batches) == length(modes) || throw(
+            ArgumentError("load_fit: DataModel has $(length(batches)) random-effect batches, but the fit stores $(length(modes)) EB modes.")
+        )
+    end
+    return nothing
+end
+
 function _reconstruct_fit_result(saved::SavedFitResult, model, dm)
     dm_r = _resolve_dm(saved.df, saved.data_model_config, model, dm)
     fkw = _reconstruct_fit_kwargs(saved.fit_kwargs_saved)
+    dm_r === nothing || _validate_saved_result_dm(dm_r, saved, fkw)
     result = _restore_vi_model(_reconstruct_method_result(saved.result), dm_r, fkw)
     return FitResult(
         saved.method, result, saved.summary, saved.diagnostics,
@@ -535,6 +587,7 @@ Non-serializable fields are stripped automatically:
 - MCMC `sampler` (replaced with a `_SavedSamplerStub` on load)
 - VI `state` (`get_vi_state` returns `nothing` after loading)
 - `rng` from `fit_kwargs` (consumers fall back to the fixed default `Xoshiro(42)` on load)
+- `extra_objective` (warns on save and blocks computations that need the original term)
 - Diagnostic `optimizer` field
 
 # Keyword Arguments
@@ -552,6 +605,9 @@ function save_fit(
         include_data::Bool = false
     )
     _require_ext(:NoLimitsJLD2Ext, :JLD2, "save_fit")
+    dir = dirname(path)
+    isempty(dir) || isdir(dir) ||
+        throw(ArgumentError("save_fit: parent directory does not exist: $(repr(dir))."))
     stripped = _strip_fit_result(res; include_data = include_data)
     with_logger(NullLogger()) do
         _jld2_save(path, stripped)
@@ -566,13 +622,13 @@ Load a fit result saved with [`save_fit`](@ref) from a JLD2 file at `path`.
 
 Returns a [`FitResult`](@ref) or [`MultistartFitResult`](@ref) depending on what was saved.
 
-Provide `model` and/or `dm` to reconstruct the `DataModel`, which is required for
-accessors that need it: `get_random_effects`, `get_loglikelihood`, and all plotting
-functions.
+Provide `dm` to attach the fitted `DataModel`, or pass `model` to reconstruct it
+from saved data. Accessors such as `get_random_effects` and `get_loglikelihood`
+require a DataModel.
 
 # Keyword Arguments
-- `model`: the [`Model`](@ref) used during fitting. Required when the file was not
-  saved with `include_data=true` and `dm` is not provided.
+- `model`: the [`Model`](@ref) used during fitting. Pass it to reconstruct the
+  DataModel from a file saved with `include_data=true` when `dm` is omitted.
 - `dm`: the [`DataModel`](@ref) used during fitting. If provided, takes precedence
   over any saved `DataFrame`.
 
@@ -584,7 +640,8 @@ functions.
 | `get_sampler` (MCMC) | Returns `_SavedSamplerStub` (not a live sampler) |
 | `get_vi_state` (VI) | Returns `nothing` (state not serializable) |
 | `sample_posterior` (VI) | Natural scale (model rebuilt from `dm`; needs Turing loaded) |
-| `get_random_effects`, `get_loglikelihood`, plotting | Require `dm` or `include_data=true` |
+| `get_random_effects`, `get_loglikelihood`, plots that need data | Require `dm` or `model` with saved data |
+| `compute_uq` (default method) | Requires a DataModel. Supports Wald UQ for MLE and VEM and posterior UQ for MCMC and VI. Refit with the original method for other fits. If the fit used `extra_objective`, refit with the original term to recompute Wald UQ. |
 | `get_multistart_errors` | Returns `Vector{String}` instead of `Vector{Exception}` |
 
 # See also
