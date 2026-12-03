@@ -356,26 +356,37 @@ function _gradient_fd_from_obj(
     )
     n = length(x0)
     g = zeros(Float64, n)
+    f0 = obj_fun(x0)
     for j in 1:n
-        h = max(float(abs_step), float(rel_step) * max(abs(x0[j]), 1.0))
-        ok = false
-        for _ in 1:max_tries
-            xp = copy(x0)
-            xm = copy(x0)
-            xp[j] += h
-            xm[j] -= h
-            fp = obj_fun(xp)
-            fm = obj_fun(xm)
-            if isfinite(fp) && isfinite(fm)
-                g[j] = (fp - fm) / (2h)
-                ok = true
-                break
-            end
-            h *= 0.5
+        h = max(float(abs_step), float(rel_step) * abs(x0[j]))
+        d = _fd_gradient_entry(obj_fun, x0, f0, j, h, max_tries)
+        d === nothing && error("Failed to compute finite-difference gradient entry $(j).")
+        # As in _hessian_fd_from_grad: shrink a step wider than the curvature scale (#461).
+        for _ in 1:3
+            (isfinite(d.d2) && d.d2 > 0 && d.h > 0.1 / sqrt(d.d2)) || break
+            d_new = _fd_gradient_entry(obj_fun, x0, f0, j, 0.1 / sqrt(d.d2), max_tries)
+            d_new === nothing && break
+            d = d_new
         end
-        ok || error("Failed to compute finite-difference gradient entry $(j).")
+        g[j] = d.g
     end
     return g
+end
+
+# Central difference along coordinate j, with the second difference d2 for the step check.
+function _fd_gradient_entry(obj_fun, x0::Vector{Float64}, f0, j::Int, h::Float64, max_tries::Int)
+    for _ in 1:max_tries
+        xp = copy(x0)
+        xm = copy(x0)
+        xp[j] += h
+        xm[j] -= h
+        fp = obj_fun(xp)
+        fm = obj_fun(xm)
+        isfinite(fp) && isfinite(fm) &&
+            return (; g = (fp - fm) / (2h), d2 = (fp - 2 * f0 + fm) / h^2, h)
+        h *= 0.5
+    end
+    return nothing
 end
 
 function _laplace_batch_labels(dm::DataModel, info::REBatchInfo)

@@ -201,7 +201,12 @@ const _UQE_FLOW_MAP_CONSTANTS = (ψ = _UQE_FLOW_MAP_θ0.ψ,)
     Hfd = NoLimits._hessian_fd_from_grad(gfun, [0.0]; abs_step = 1.0e-4, rel_step = 1.0e-3, max_tries = 8)
     @test isapprox(Hfd[1, 1], c; rtol = 1.0e-4)
 
-    # Default profile width covers ten conditional SEs (here SE = 28).
+    # The FD gradient step shrinks to the curvature scale too (#461).
+    fg = x -> (x[1] / 1.0e-6)^2 + sin(x[1] / 1.0e-6)
+    gex = 2 * 1.0e-4 / 1.0e-12 + cos(100.0) / 1.0e-6
+    @test isapprox(NoLimits._gradient_fd_from_obj(fg, [1.0e-4])[1], gex; rtol = 1.0e-5)
+
+    # Profile coordinate scale (conditional SE; default width is ten of them, F11).
     fq = x -> 100.0 + 0.5 * ((x[1] - 962.0) / 28.0)^2
     @test isapprox(NoLimits._profile_auto_width(fq, [962.0], 1, 100.0, 3.0), 280.0; rtol = 1.0e-6)
     @test NoLimits._profile_auto_width(x -> 0.0, [1.0], 1, 0.0, 3.0) == 3.0
