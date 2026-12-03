@@ -39,8 +39,11 @@ end
     n > 0 || error("Invalid knots/degree: expected length(knots) > degree+1")
     # Print the primal value: under ForwardDiff `x` is a Dual whose printed form buries
     # the offending number in a page of nested type parameters (#215).
-    (isnan(x) || x < knots[1] || x > knots[end]) &&
-        error("Spline input out of knot range: expected $(knots[1]) ≤ x ≤ $(knots[end]); got $(_spline_primal(x)). Extend the knots or clamp the covariate.")
+    # Compare the primal: a Dual at knots[end] with a positive partial compares greater.
+    # DomainError so a fit treats an out-of-range trial point as infeasible.
+    xp = _spline_primal(x)
+    (isnan(xp) || xp < knots[1] || xp > knots[end]) &&
+        throw(DomainError(xp, "Spline input out of knot range: expected $(knots[1]) ≤ x ≤ $(knots[end]); got $(xp). Extend the knots or clamp the covariate."))
     return n
 end
 

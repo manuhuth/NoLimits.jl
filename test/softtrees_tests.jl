@@ -146,4 +146,10 @@ end
 
     val_fwd_p, grad_fwd_p = value_and_gradient(f_params, AutoForwardDiff(), flat)
     @test length(grad_fwd_p) == length(flat)
+
+    # Saturated splits (pre-activation below about -709) keep finite derivatives.
+    t1 = SoftTree(1, 1, 1)
+    g(θ) = t1([-80.0], SoftTreeParams(reshape(θ[1:1], 1, 1), θ[2:2], reshape(θ[3:4], 1, 2)))[1]
+    @test all(isfinite, ForwardDiff.gradient(g, [10.0, 0.0, 1.0, -1.0]))
+    @test ForwardDiff.derivative(z -> g([z, 0.0, 1.0, -1.0]), 10.0) == 0.0
 end
