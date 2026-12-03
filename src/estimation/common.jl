@@ -1197,11 +1197,13 @@ function resolve_optimizer_bounds(
         method_label::AbstractString = "this method"
     )
     lower_t, upper_t = get_bounds_transformed(fe)
-    lower_vec = collect(_ca_subset(lower_t, free_names))
-    upper_vec = collect(_ca_subset(upper_t, free_names))
+    lower_ca = _ca_subset(lower_t, free_names)
+    upper_ca = _ca_subset(upper_t, free_names)
+    lower_vec = collect(lower_ca)
+    upper_vec = collect(upper_ca)
     use_bounds = !ignore_model_bounds &&
         !(all(isinf, lower_vec) && all(isinf, upper_vec))
-    normalize_bound = function (bound, fallback)
+    normalize_bound = function (bound, fallback, fallback_ca)
         bound === nothing && return fallback
         if bound isa Number
             length(fallback) == 1 ||
@@ -1209,8 +1211,19 @@ function resolve_optimizer_bounds(
             return [bound]
         end
         if bound isa ComponentArray || bound isa NamedTuple
-            b = bound isa ComponentArray ? bound : ComponentArray(bound)
-            return collect(_ca_subset(b, free_names))
+            names = collect(propertynames(bound))
+            unknown = setdiff(names, get_names(fe))
+            isempty(unknown) || throw(
+                ArgumentError(
+                    "$(method_label): lb/ub name(s) $(join(string.(unknown), ", ")) are not fixed effects of the model. Known fixed effects: $(join(string.(get_names(fe)), ", "))."
+                )
+            )
+            # Free parameters missing from the bound keep their declared bound.
+            out = ComponentArray(float.(collect(fallback_ca)), getaxes(fallback_ca))
+            for n in names
+                n in free_names && setproperty!(out, n, getproperty(bound, n))
+            end
+            return collect(out)
         end
         return collect(bound)
     end
@@ -1218,8 +1231,8 @@ function resolve_optimizer_bounds(
     if user_bounds && !isempty(keys(effective_constants)) && emit_info
         @info "Bounds for constant parameters are ignored." constants = collect(keys(effective_constants))
     end
-    lb = user_bounds ? normalize_bound(user_lb, lower_vec) : lower_vec
-    ub = user_bounds ? normalize_bound(user_ub, upper_vec) : upper_vec
+    lb = user_bounds ? normalize_bound(user_lb, lower_vec, lower_ca) : lower_vec
+    ub = user_bounds ? normalize_bound(user_ub, upper_vec, upper_ca) : upper_vec
     user_bounds && _validate_user_bounds(
         fe, free_names, lb, ub,
         length(lower_vec), user_lb, user_ub, method_label
@@ -1232,7 +1245,11 @@ function resolve_optimizer_bounds(
     # ParticleSwarm (like BBO) samples particles uniformly inside the box, so an infinite
     # edge yields all-NaN estimates with a finite objective and no warning (#311).
     opt_label = is_bbo ? "BlackBoxOptim methods require" : "$(nameof(typeof(optimizer))) requires"
-    requires_bounds = is_bbo || optimizer isa OptimizationOptimJL.IPNewton
+    # NLopt global algorithms (GN_*, GD_*, G_MLSL*) fail with INVALID_ARGS without a finite box.
+    is_nlopt_global = nameof(parentmodule(typeof(optimizer))) === :NLopt &&
+        startswith(string(optimizer), "G")
+    is_nlopt_global && (opt_label = "NLopt global algorithm $(optimizer) requires")
+    requires_bounds = is_bbo || is_nlopt_global || optimizer isa OptimizationOptimJL.IPNewton
     requires_finite = requires_bounds || optimizer isa OptimizationOptimJL.ParticleSwarm
     if requires_bounds && !use_bounds
         error(
@@ -1245,6 +1262,31 @@ function resolve_optimizer_bounds(
     if requires_finite && use_bounds && !(all(isfinite, lb) && all(isfinite, ub))
         error("$(opt_label) finite lower and upper bounds for all free parameters.")
     end
+    # With a box Optimization.jl wraps Optim optimizers in Fminbox, which rejects Newton-type ones.
+    if use_bounds && optimizer isa Union{OptimizationOptimJL.Newton, OptimizationOptimJL.NewtonTrustRegion}
+        throw(
+            ArgumentError(
+                "$(method_label): $(nameof(typeof(optimizer))) cannot be used with bounds: Optimization.jl then wraps the optimizer in Optim.Fminbox, which supports only first-order optimizers. The bounds come from $(user_bounds ? "lb/ub" : "the bounds declared in @fixedEffects"). Pass ignore_model_bounds = true (and no lb/ub), or use a first-order optimizer such as LBFGS()."
+            )
+        )
+    end
+    if use_bounds
+        fixed = findfirst(i -> isfinite(lb[i]) && lb[i] == ub[i], eachindex(lb))
+        if fixed !== nothing
+            coord_names = try
+                _flat_names_for_free(fe, collect(free_names))
+            catch
+                Symbol[]
+            end
+            label = length(coord_names) == length(lb) ? "`$(coord_names[fixed])`" :
+                "coordinate $(fixed)"
+            throw(
+                ArgumentError(
+                    "$(method_label): the lower and upper bound of $(label) are equal ($(lb[fixed]), transformed scale), which leaves the optimizer no room. Fix the parameter with `constants` in fit_model instead."
+                )
+            )
+        end
+    end
     if requires_finite && use_bounds
         lb = map((u, m) -> isfinite(m) ? max(u, m) : u, collect(lb), lower_vec)
         ub = map((u, m) -> isfinite(m) ? min(u, m) : u, collect(ub), upper_vec)
@@ -1253,16 +1295,14 @@ function resolve_optimizer_bounds(
     # Without this the optimizer reports the violation in preconditioned z-coordinates
     # (`Initial x[(1,)]=0.0 is outside of [-1.2, -0.8]`), naming no number the user typed;
     # the EM M-steps anchor z at the current iterate and hit the same message (#311).
-    # The start is moved strictly inside, as interior-point optimizers (IPNewton,
-    # InteriorPointBFGS.IPBFGS) reject a start on the bound; for those a start that
-    # already sits on a bound is moved inside too, without a warning.
+    # The start is moved strictly inside, also when it already sits on a bound (without a
+    # warning): interior-point optimizers reject it, and Fminbox moves it to the box midpoint,
+    # which is ±Inf for a half-infinite box.
     if use_bounds
         v = collect(θ0_init)
         outside = findall(i -> !(lb[i] <= v[i] <= ub[i]), eachindex(v))
-        if _needs_interior_start(optimizer)
-            on_bound = findall(i -> v[i] == lb[i] || v[i] == ub[i], eachindex(v))
-            isempty(on_bound) || (θ0_init = _clamp_inside.(v, lb, ub))
-        end
+        on_bound = findall(i -> v[i] == lb[i] || v[i] == ub[i], eachindex(v))
+        isempty(on_bound) || (θ0_init = _clamp_inside.(v, lb, ub))
         if !isempty(outside)
             coord_names = try
                 _flat_names_for_free(fe, collect(free_names))
@@ -1286,9 +1326,6 @@ function _clamp_inside(v, l, u)
     return lo <= hi ? clamp(v, lo, hi) : (l + u) / 2
 end
 
-# ponytail: name check, InteriorPointBFGS is not a dependency (cf. `_supports_refresh`).
-_needs_interior_start(opt) = opt isa OptimizationOptimJL.IPNewton ||
-    nameof(typeof(opt)) === :IPBFGS
 const _resolve_optim_bounds = resolve_optimizer_bounds
 
 # Per-coordinate first-step size for the outer optimizer, chosen from how the coordinate

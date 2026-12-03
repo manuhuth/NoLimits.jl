@@ -25,7 +25,9 @@ Maximum Likelihood Estimation for models without random effects.
   `adtype` other than ForwardDiff or FiniteDiff evaluates the objective serially, whatever
   `serialization` is.
 - `lb`: lower bounds on the transformed parameter scale, or `nothing` to use the
-  model-declared bounds.
+  model-declared bounds. A `NamedTuple` or `ComponentArray` may name a subset of the free
+  parameters; the others keep their declared bounds. Equal lower and upper bounds are
+  rejected; fix such a parameter with `constants`.
 - `ub`: upper bounds on the transformed parameter scale, or `nothing`.
 - `ignore_model_bounds::Bool = false`: if `true`, ignore the bounds declared in
   `@fixedEffects` (explicit `lb`/`ub` still apply).
@@ -99,7 +101,14 @@ _ad_serialization(adtype, serialization) =
 
 # Bare `AutoEnzyme()` gets runtime activity (and `Duplicated` where the objective captures
 # mutable caches); the conversion lives in NoLimitsEnzymeCoreExt (#432).
-_normalize_adtype(adtype; duplicated::Bool = false) = adtype
+function _normalize_adtype(adtype; duplicated::Bool = false)
+    adtype isa Optimization.AbstractADType || throw(
+        ArgumentError(
+            "adtype must be an ADTypes backend such as Optimization.AutoForwardDiff(); got $(repr(adtype))."
+        )
+    )
+    return adtype
+end
 function _normalize_adtype(adtype::Optimization.AutoEnzyme; duplicated::Bool = false)
     _require_ext(:NoLimitsEnzymeCoreExt, :Enzyme, "`adtype = AutoEnzyme()`")
     return _normalize_enzyme_adtype(adtype, duplicated)
