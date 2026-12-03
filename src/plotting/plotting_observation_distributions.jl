@@ -11,7 +11,7 @@ function _resolve_individuals(dm::DataModel, individuals_idx; default_all::Bool 
     if individuals_idx isa AbstractVector{Bool}
         length(individuals_idx) == n ||
             error("A Bool mask in individuals_idx must have length $(n) (one entry per individual); got $(length(individuals_idx)).")
-        individuals_idx = findall(individuals_idx)
+        return findall(individuals_idx)
     end
     ids = individuals_idx isa AbstractVector ? collect(individuals_idx) : [individuals_idx]
     any(x -> x isa Bool, ids) &&
@@ -19,13 +19,16 @@ function _resolve_individuals(dm::DataModel, individuals_idx; default_all::Bool 
     # An empty selection silently produced a blank figure (#210, #216).
     isempty(ids) &&
         error("individuals_idx selects no individuals. Pass at least one index or id, or omit the keyword to use all.")
-    if all(x -> x isa Integer && 1 <= x <= n, ids)
-        return unique!(Int.(ids))
-    end
+    # An ID wins over a position, so integer IDs never select another individual (#488).
     out = Int[]
     for id in ids
-        haskey(dm.id_index, id) || error("Unknown individual id $(id).")
-        push!(out, dm.id_index[id])
+        if haskey(dm.id_index, id)
+            push!(out, dm.id_index[id])
+        elseif id isa Integer && 1 <= id <= n
+            push!(out, Int(id))
+        else
+            error("Unknown individual id $(id).")
+        end
     end
     # duplicated facets break the layout
     return unique!(out)
