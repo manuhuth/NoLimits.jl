@@ -315,7 +315,15 @@ function _compute_residual_metrics(
         cdf_fallback_mc::Int,
         rng::AbstractRNG
     )
-    if y isa AbstractVector
+    if dist isa CoarsedObservedStatesMarkovModel
+        # A set-valued cell is one observation with no fitted value or ordering (#483).
+        @info "get_residuals: fitted values and PIT/quantile/raw/Pearson residuals are undefined for set-valued (coarsed) observations; only logscore is reported." maxlog = 1
+        ls = (:logscore in residual_list) && y isa AbstractVector ? -Float64(logpdf(dist, y)) : missing
+        return (
+            fitted = missing, pit = missing, res_quantile = missing,
+            res_raw = missing, res_pearson = missing, logscore = ls,
+        )
+    elseif y isa AbstractVector
         return _compute_mv_residual_metrics(
             dist, y, residual_list, fitted_stat, randomize_discrete, cdf_fallback_mc, rng
         )

@@ -332,6 +332,8 @@ function _marginal_obs_dist(
         dist, obs_name::Symbol, marginal::Union{Nothing, Int}, n_marginals::Int;
         fn::AbstractString = "plot_observation_distributions"
     )
+    # pdf(coarsed, [s]) equals the base pmf at s, which is what is drawn (#483).
+    dist isa CoarsedObservedStatesMarkovModel && return dist.base_dist
     marginal === nothing && return dist
     return _obs_marginals_or_throw(fn, obs_name, dist, n_marginals)[marginal]
 end

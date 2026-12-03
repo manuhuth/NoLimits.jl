@@ -736,6 +736,16 @@ end
 
     @test isfinite(ll)
     @test isapprox(ll, expected; atol = 1.0e-12)
+
+    # set-valued cells: only the logscore is defined, other residuals are missing (#483)
+    res = fit_model(dm, NoLimits.MLE(; optim_kwargs = (; maxiters = 2)))
+    r = get_residuals(res)
+    obs = .!ismissing.(r.y)
+    @test count(obs) == 3
+    @test all(isfinite, r.logscore[obs])
+    @test all(ismissing, r.fitted) && all(ismissing, r.pit) && all(ismissing, r.res_quantile)
+    # the observation-distribution plot draws the base pmf over the states
+    @test NoLimits._marginal_obs_dist(dist_ref, :y, nothing, 1) === dist_ref.base_dist
 end
 
 @testset "CT observed MC: DataModel set-valued labels require coarsed wrapper" begin
