@@ -191,7 +191,9 @@ With vector-valued states (see [Vector-Valued States](model-building/differentia
 
 An observation recorded at the same time as a dose is always scored against the **pre-dose** state, regardless of the order of the rows in the DataFrame. This differs from NONMEM, where the record order decides. The convention is the right one for the common pre-dose trough sample; if a sample is drawn just after the dose, give it a slightly later time (for example `t = 1.0 + 1e-6`) so that it is scored against the post-dose state.
 
-A reset event (`EVID = 2`) recorded at the integration start time replaces the `@initialDE` value for that compartment rather than being added to it, following NONMEM reset semantics.
+Events at the integration start (`t0`, by default `0.0`) are the exception: boluses and resets at `t0` are applied to the initial state before the solve, so an observation recorded at `t0` is scored against the post-dose state. To score a baseline sample before a dose at `t0`, record the dose at a slightly later time or pass an earlier `t0`.
+
+A reset event (`EVID = 2`) recorded at the integration start time replaces the `@initialDE` value for that compartment rather than being added to it, following NONMEM reset semantics. Two resets of the same compartment at the same time with different values are rejected.
 
 An infusion whose stop time (`t + AMT / RATE`) falls after the end of an individual's integration span is truncated at the end of the span, so less than `AMT` is delivered. `DataModel` warns when this happens.
 

@@ -45,8 +45,10 @@ end
     load_warfarin_from_monolix() -> DataFrame
 
 Download and prepare the warfarin pharmacokinetic dataset from the Monolix tutorial
-library. The dataset contains repeated plasma concentration and INR measurements for
-32 subjects following a single oral warfarin dose, along with subject-level covariates.
+library. The raw file has 32 subjects following a single oral warfarin dose; the
+prepared frame keeps the 30 subjects with a baseline (`t = 0`) PD measurement, which
+defines `R0`. It holds repeated plasma concentration and PD measurements along with
+subject-level covariates.
 
 The data are downloaded at call time from the Monolix suite server; no data are
 bundled with the package.
