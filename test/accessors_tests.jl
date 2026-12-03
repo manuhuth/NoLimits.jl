@@ -149,6 +149,7 @@ end
     @test NL.predict(res, nd; re_mode = :ebe).prediction ≈ pop.prediction
     marg = NL.predict(res, nd; re_mode = :marginal, marginal_draws = 400)
     @test isapprox(marg.prediction, pop.prediction; atol = 0.15)
+    @test_throws "got a Pooled fit" NL.predict(fx_pooled(), fx_re_df(); re_mode = :marginal)
 end
 
 @testset "Post-fit accessors default to the fit's ODE settings (F18)" begin
