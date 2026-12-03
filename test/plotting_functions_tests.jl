@@ -456,6 +456,7 @@ end
 @testset "save_path extension is validated (#472)" begin
     @test NoLimits._ensure_save_path("plot.pdf") == "plot.pdf"
     @test NoLimits._ensure_save_path("plot") == "plot.png"
+    @test NoLimits._ensure_save_path("plot.PNG") == "plot.png"   # FileIO needs lower case (#472)
     @test_throws ArgumentError NoLimits._ensure_save_path("plot.zzz")
     @test_throws ArgumentError NoLimits._ensure_save_path("")
     @test_throws ArgumentError plot_data(fx_nore_dm(); save_path = "plot.zzz")
@@ -546,6 +547,10 @@ end
     )
     @test NoLimits._resolve_component_selection([:v_2, :a], [:a, :v], "x") ==
         Dict{Symbol, Union{Nothing, Vector{Int}}}(:a => nothing, :v => [2])
+    # a component index outside the block is unknown (#475)
+    @test_throws "Unknown include_parameters names: [:v_9]" plot_multistart_fixed_effect_variability(
+        res_ms; include_parameters = [:v_9]
+    )
     @test NoLimits._split_component_name(:ω_12) == (:ω, 12)
     @test NoLimits._split_component_name(:ω) === nothing
 
@@ -1106,6 +1111,7 @@ end
     @test all(l -> l in _labels(fs), ["Q Function", "a", "σ", "ω"])
     @test [1.0, 2.0, 3.0, 4.0] in saem_xs(fs)       # Q at every iteration
     @test count(==([2.0, 4.0]), saem_xs(fs)) == 3   # parameters at 2, 4
+    @test_throws "Unknown include_parameters names: [:a_2]" plot_em_trajectories(saem; include_parameters = [:a_2])
     mktempdir() do tmp
         path = joinpath(tmp, "saem.jld2")
         save_fit(path, saem; include_data = true)

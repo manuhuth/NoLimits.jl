@@ -141,14 +141,16 @@ function plot_multistart_fixed_effect_variability(
     fe = get_fixed(get_model(dm_use))
     fe_names = get_names(fe) # declaration order
     fe_params = get_params(fe)
+    θ0_fe = get_θ0_untransformed(fe)
+    blocklen = n -> length(getproperty(θ0_fe, n))
 
     include_sel = _resolve_component_selection(
         _normalize_top_level_parameter_selection(include_parameters, "include_parameters"),
-        fe_names, "include_parameters"
+        fe_names, "include_parameters", blocklen
     )
     exclude_sel = _resolve_component_selection(
         _normalize_top_level_parameter_selection(exclude_parameters, "exclude_parameters"),
-        fe_names, "exclude_parameters"
+        fe_names, "exclude_parameters", blocklen
     )
 
     # Default: only calculate_se=true blocks. include_parameters can add blocks (b) or
@@ -448,13 +450,14 @@ function plot_em_trajectories(
     end
 
     # Apply include / exclude filters.
+    blocklen = n -> length(getproperty(θ_vals[1], n))
     include_sel = _resolve_component_selection(
         _normalize_top_level_parameter_selection(include_parameters, "include_parameters"),
-        free_fe_names, "include_parameters"
+        free_fe_names, "include_parameters", blocklen
     )
     exclude_sel = _resolve_component_selection(
         _normalize_top_level_parameter_selection(exclude_parameters, "exclude_parameters"),
-        free_fe_names, "exclude_parameters"
+        free_fe_names, "exclude_parameters", blocklen
     )
     keep_comp(pname, k) =
         (include_sel === nothing || (c = include_sel[pname]; c === nothing || k in c)) &&

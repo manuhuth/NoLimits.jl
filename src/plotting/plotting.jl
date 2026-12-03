@@ -256,6 +256,8 @@ function _ensure_save_path(save_path::Union{Nothing, String})
     end
     lowercase(ext) in _SAVE_EXTENSIONS ||
         throw(ArgumentError("save_path extension $(ext) is not supported; use one of $(join(_SAVE_EXTENSIONS, ", "))."))
+    # FileIO only recognises lower-case extensions (#472).
+    save_path = root * lowercase(ext)
     dir = dirname(save_path)
     # An empty dirname means a bare filename in the current directory.
     isempty(dir) || isdir(dir) || error("save_path directory does not exist: $(dir)")
@@ -343,7 +345,10 @@ end
 
 # Block name => component indices (`nothing` = whole block) for a selection of block
 # names (`b`) and component names (`b_k`); `nothing` when `sel` is `nothing`.
-function _resolve_component_selection(sel, blocks::AbstractVector{Symbol}, argname::String)
+# `blocklen(b)`, when given, bounds k so that `b_9` of a 2-element block is rejected.
+function _resolve_component_selection(
+        sel, blocks::AbstractVector{Symbol}, argname::String, blocklen = nothing
+    )
     sel === nothing && return nothing
     out = Dict{Symbol, Union{Nothing, Vector{Int}}}()
     unknown = Symbol[]
@@ -353,7 +358,8 @@ function _resolve_component_selection(sel, blocks::AbstractVector{Symbol}, argna
             continue
         end
         bk = _split_component_name(s)
-        if bk === nothing || !(bk[1] in blocks)
+        if bk === nothing || !(bk[1] in blocks) ||
+                (blocklen !== nothing && !(1 <= bk[2] <= blocklen(bk[1])))
             push!(unknown, s)
         elseif !haskey(out, bk[1])
             out[bk[1]] = [bk[2]]
