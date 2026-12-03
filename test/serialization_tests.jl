@@ -202,7 +202,11 @@ end
 # ── Pooled ────────────────────────────────────────────────────────────────────
 
 @testset "Serialization SAEM keeps the Louis information (#441)" begin
-    res = fx_saem()
+    # a converged fit: at fx_saem's 2-iteration θ the Louis information is indefinite (#485)
+    res = fit_model(
+        fx_re_dm(), NoLimits.SAEM(; louis_draws = 50, maxiters = 40, progress = false);
+        serialization = _SER, rng = Random.Xoshiro(0)
+    )
     path = tempname() * ".jld2"
     save_fit(path, res)
     res2 = load_fit(path; dm = fx_re_dm())
