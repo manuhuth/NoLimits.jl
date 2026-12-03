@@ -476,7 +476,7 @@ function _mcmc_param_means(
     max_draws >= 1 || error("max_draws must be >= 1.")
     names_all = MCMCChains.names(chain, :parameters)
     idxs = findall(in(names_all), MCMCChains.names(chain))
-    vals = Array(chain)
+    vals = _chain_array3(chain)
     draw_idxs = _mcmc_draw_indices(chain, n_adapt, max_draws, rng)
     isempty(draw_idxs) && error("No MCMC draws available after warmup.")
     means = dropdims(mean(vals[draw_idxs, idxs, :], dims = (1, 3)), dims = (1, 3))
@@ -660,7 +660,7 @@ function _mcmc_warmup(res::FitResult)
 end
 
 function _mcmc_draw_indices(chain::Chains, n_adapt::Int, max_draws::Int, rng::AbstractRNG)
-    n_iter = size(Array(chain), 1)
+    n_iter = size(_chain_array3(chain), 1)
     n_adapt < n_iter || throw(
         ArgumentError(
             "The stored MCMC chain has $(n_iter) iteration(s) of which $(n_adapt) are " *
@@ -839,7 +839,7 @@ function _mcmc_drawn_params(
     consts = _fit_kw(res, :constants, NamedTuple())
     nms = MCMCChains.names(chain)
     idx_map = _mcmc_param_index_map(chain)
-    vals = Array(chain)
+    vals = _chain_array3(chain)
     n_chains = size(vals, 3)
 
     re_names = get_re_names(get_random(get_model(dm)))
@@ -1093,7 +1093,7 @@ function _posterior_theta_draws(
         draw_idxs = _mcmc_draw_indices(chain, _mcmc_warmup(res), max_draws, rng)
         isempty(draw_idxs) && error("No MCMC draws available after warmup.")
         idx_map = _mcmc_param_index_map(chain)
-        vals = Array(chain)
+        vals = _chain_array3(chain)
         n_chains = size(vals, 3)
         return [
             begin

@@ -476,17 +476,7 @@ function _extract_b_samples(chain, info::REBatchInfo, re_names::Vector{Symbol})
     for (i, n) in enumerate(names)
         name_to_idx[String(n)] = i
     end
-    arr = Array(chain)
-    if ndims(arr) == 1
-        iters = size(arr, 1)
-        nparams = 1
-        nchains = 1
-        arr = reshape(arr, iters, nparams, 1)
-    elseif ndims(arr) == 2
-        iters, nparams = size(arr)
-        nchains = 1
-        arr = reshape(arr, iters, nparams, 1)
-    end
+    arr = _chain_array3(chain)
     iters, _, nchains = size(arr)
     ns = iters * nchains
     T = eltype(arr)

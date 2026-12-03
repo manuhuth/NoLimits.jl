@@ -39,6 +39,14 @@ function _warn_if_scaled_params(fe::FixedEffects; method_name::AbstractString = 
     return nothing
 end
 
+# `Array(chain)` is a vector for a one-variable chain and a matrix for one chain; always
+# return iterations x parameters x chains.
+function _chain_array3(chain)
+    arr = Array(chain)
+    ndims(arr) == 3 && return arr
+    return reshape(arr, size(arr, 1), :, 1)
+end
+
 """
     MCMC(; sampler, turing_kwargs, adtype, progress) <: FittingMethod
 

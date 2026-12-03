@@ -150,6 +150,27 @@ end
 
     @test res isa FitResult
     @test NoLimits.get_chain(res) isa MCMCChains.Chains
+
+    # Two constants leave a one-variable chain, whose `Array` is a vector (F03).
+    res1 = fit_model(
+        fx_nore_prior_dm(),
+        NoLimits.MCMC(; sampler = MH(), turing_kwargs = (n_samples = 20, progress = false));
+        constants = (a = 0.2, b = 0.1), rng = MersenneTwister(2)
+    )
+    @test size(NoLimits._chain_array3(NoLimits.get_chain(res1))) == (20, 1, 1)
+    uq1 = compute_uq(res1; method = :chain, mcmc_draws = 10, rng = MersenneTwister(3))
+    @test get_uq_parameter_names(uq1) == [:σ]
+    @test NoLimits.summarize(res1) isa NoLimits.FitResultSummary
+end
+
+@testset "MCMC chain keys follow the flat-name order of PSD blocks (F03)" begin
+    fe = @fixedEffects begin
+        Ω = RealPSDMatrix([1.0 0.3 0.2; 0.3 2.0 0.1; 0.2 0.1 3.0]; scale = :cholesky)
+    end
+    @test NoLimits._chain_keys_for_free(fe, [:Ω]) ==
+        ["Ω[1,1]", "Ω[2,1]", "Ω[3,1]", "Ω[2,2]", "Ω[3,2]", "Ω[3,3]"]
+    @test NoLimits._flat_names_for_free(fe, [:Ω]) ==
+        [:Ω_1_1, :Ω_2_1, :Ω_3_1, :Ω_2_2, :Ω_3_2, :Ω_3_3]
 end
 
 @testset "MCMC fixed-effects-only rejects all constants" begin
