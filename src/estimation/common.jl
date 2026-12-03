@@ -1731,6 +1731,10 @@ end
 
 # Warn (never error) when the modes a fit returns miss the EBE gradient tolerance. Skipped
 # for models without random effects and outside plain floating-point θ (never inside AD).
+# NewtonInner also stops on a small step (x_abstol), which leaves gradients up to ~1e-7 on
+# healthy fits; only a gradient two orders above the tolerance signals a bad mode (#471).
+_ebe_grad_exceeds(norms, tol) = any(>(100 * tol), norms)
+
 function _warn_ebe_grad_tol(
         ebe_cache, dm::DataModel, batch_infos, θu::ComponentArray,
         const_cache, ll_cache, grad_tol; label::AbstractString = "Fit"
@@ -1740,7 +1744,7 @@ function _warn_ebe_grad_tol(
     isfinite(tol) && tol > 0 || return nothing
     norms = _ebe_grad_norms(ebe_cache, dm, batch_infos, θu, const_cache, ll_cache)
     all(iszero, norms) && return nothing
-    if any(>(tol), norms)
+    if _ebe_grad_exceeds(norms, tol)
         @warn "$(label): the returned empirical Bayes estimates do not satisfy the EBE gradient tolerance for all batches; treat the marginal-likelihood approximation with care." max_grad = maximum(norms) grad_tol = tol
     end
     return nothing

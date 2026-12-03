@@ -1649,3 +1649,9 @@ end
     r = @test_logs (:warn, r"zero iterations") match_mode = :any fit_model(dm, NoLimits.Laplace())
     @test NoLimits.get_converged(r) === false
 end
+
+# NewtonInner stops on x_abstol with gradients near 1e-7; that must not warn (#471).
+@testset "EBE gradient warning threshold" begin
+    @test !NoLimits._ebe_grad_exceeds([2.6e-7, 0.0], 1.0e-8)
+    @test NoLimits._ebe_grad_exceeds([0.0, 1.0e-5], 1.0e-8)
+end
