@@ -512,14 +512,14 @@ function build_re_measure_from_batch(
                     end
                 elseif isfinite(lo) && hi == Inf
                     # Shifted exp transport; a == 0 is the plain exp case.
-                    let d = dist, a = Float64(lo)
+                    let d = dist, a = lo
                         push!(segment_fns, z_k -> [a + exp(z_k[1])])
                         push!(
                             correction_fns,
                             z_k -> begin
                                 zz = z_k[1]
                                 T_z = eltype(z_k)
-                                η = convert(T_z, a) + exp(convert(T_z, zz))
+                                η = a + exp(zz)
                                 Distributions.logpdf(d, η) +
                                     convert(T_z, zz) + convert(T_z, zz)^2 / 2 +
                                     log(convert(T_z, 2π)) / 2
@@ -528,14 +528,14 @@ function build_re_measure_from_batch(
                     end
                 elseif lo == -Inf && isfinite(hi)
                     # Mirrored shifted exp transport; same log-Jacobian z.
-                    let d = dist, b_hi = Float64(hi)
+                    let d = dist, b_hi = hi
                         push!(segment_fns, z_k -> [b_hi - exp(z_k[1])])
                         push!(
                             correction_fns,
                             z_k -> begin
                                 zz = z_k[1]
                                 T_z = eltype(z_k)
-                                η = convert(T_z, b_hi) - exp(convert(T_z, zz))
+                                η = b_hi - exp(zz)
                                 Distributions.logpdf(d, η) +
                                     convert(T_z, zz) + convert(T_z, zz)^2 / 2 +
                                     log(convert(T_z, 2π)) / 2
@@ -544,17 +544,10 @@ function build_re_measure_from_batch(
                     end
                 elseif isfinite(lo) && isfinite(hi)
                     # Scaled logistic transport
-                    let d = dist, a = Float64(lo), b_hi = Float64(hi)
+                    let d = dist, a = lo, b_hi = hi
                         push!(
                             segment_fns,
-                            z_k -> begin
-                                T_z = eltype(z_k)
-                                [
-                                    convert(T_z, a) +
-                                        (convert(T_z, b_hi) - convert(T_z, a)) /
-                                        (one(T_z) + exp(-z_k[1])),
-                                ]
-                            end
+                            z_k -> [a + (b_hi - a) / (1 + exp(-z_k[1]))]
                         )
                         push!(
                             correction_fns,
@@ -562,10 +555,9 @@ function build_re_measure_from_batch(
                                 zz = z_k[1]
                                 T_z = eltype(z_k)
                                 σz = one(T_z) / (one(T_z) + exp(-convert(T_z, zz)))
-                                η = convert(T_z, a) +
-                                    (convert(T_z, b_hi) - convert(T_z, a)) * σz
+                                η = a + (b_hi - a) * σz
                                 Distributions.logpdf(d, η) +
-                                    log(convert(T_z, b_hi - a)) + log(σz) + log(one(T_z) - σz) +
+                                    log(b_hi - a) + log(σz) + log(one(T_z) - σz) +
                                     convert(T_z, zz)^2 / 2 + log(convert(T_z, 2π)) / 2
                             end
                         )
