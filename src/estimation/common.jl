@@ -5297,6 +5297,15 @@ function _partition_q1_q2_names(model, free_names::Vector{Symbol})
     return (q1 = q1_free, q2 = q2_free)
 end
 
+# Summed weight w·v of the individuals carrying each level of `re`.
+function _re_level_weight_sums(dm::DataModel, re::Symbol)
+    w = Dict{Any, Float64}()
+    for (i, ind) in enumerate(get_individuals(dm)), lvl in getfield(get_re_groups(ind), re)
+        w[lvl] = get(w, lvl, 0.0) + _ind_wv(dm, i)
+    end
+    return w
+end
+
 """
     compute_shrinkage(res::FitResult; dm, constants_re) -> NamedTuple
 
@@ -5325,15 +5334,6 @@ individual estimates.
 A `NamedTuple` mapping each RE name to a `NamedTuple` with fields
 `shrinkage`, `eta_std`, and `sigma`.
 """
-# Summed weight w·v of the individuals carrying each level of `re`.
-function _re_level_weight_sums(dm::DataModel, re::Symbol)
-    w = Dict{Any, Float64}()
-    for (i, ind) in enumerate(get_individuals(dm)), lvl in getfield(get_re_groups(ind), re)
-        w[lvl] = get(w, lvl, 0.0) + _ind_wv(dm, i)
-    end
-    return w
-end
-
 function compute_shrinkage(
         res::FitResult;
         dm::Union{Nothing, DataModel} = nothing,
