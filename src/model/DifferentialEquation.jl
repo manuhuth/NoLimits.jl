@@ -142,7 +142,10 @@ access compatible with SciML sensitivity-analysis solutions, which forbid
 post-solution interpolation ("Standard interpolation is disabled due to
 sensitivity analysis").
 """
-@inline _de_state_at(sol, idx, t) = sol(t; idxs = idx)
+@inline function _de_state_at(sol, idx, t)
+    _de_check_after_start(sol, t)
+    return sol(t; idxs = idx)
+end
 
 @inline function _de_state_at(sol::SciMLBase.AbstractODESolution, idx, t)
     ts = sol.t
@@ -150,6 +153,7 @@ sensitivity analysis").
     if i <= length(ts) && @inbounds(ts[i] == t)
         return @inbounds sol.u[i][idx]
     end
+    _de_check_after_start(sol, t)
     return sol(t; idxs = idx)
 end
 
@@ -161,8 +165,25 @@ end
     if i <= length(ts) && @inbounds(ts[i] == t)
         return @inbounds view(sol.u[i], idx)
     end
+    _de_check_after_start(sol, t)
     return sol(t; idxs = idx)
 end
+
+# A time before the integration start (e.g. `x(t - τ)` with a parameter offset) would
+# extrapolate the interpolant; DomainError scores the objective -Inf during fitting.
+@inline function _de_check_after_start(sol, t)
+    t0 = _de_start_time(sol)
+    t0 === nothing && return nothing
+    t < t0 && _de_before_start(t, t0)
+    return nothing
+end
+_de_start_time(sol::SciMLBase.AbstractODESolution) = first(sol.prob.tspan)
+_de_start_time(sol) = nothing
+@noinline _de_before_start(t, t0) = throw(
+    DomainError(
+        t, "A formula requests the ODE solution at t = $(t), before the start of the integration at t = $(t0). Change the time offset or pass an earlier t0 to DataModel."
+    )
+)
 
 @inline (a::DEStateAccessor)(t) = _de_state_at(a.sol, a.idx, t)
 

@@ -1340,6 +1340,14 @@ end
         model_saveat, df_neg; primary_id = :ID, time_col = :t, t0 = -10.0
     )
     @test get_individual(dm_ok, 1).tspan[1] == -10.0
+
+    # Only observation rows are checked: a dose at t0 needs no earlier time (F20).
+    df_dose = DataFrame(
+        ID = 1, t = [0.0, 0.5, 1.0], EVID = [1, 0, 0], AMT = [1.0, 0.0, 0.0],
+        RATE = 0.0, CMT = 1, y = [missing, 1.0, 1.1]
+    )
+    dm_dose = DataModel(model_saveat, df_dose; primary_id = :ID, time_col = :t, evid_col = :EVID)
+    @test get_individual(dm_dose, 1).tspan == (0.0, 0.5)
 end
 
 @testset "DataModel errors on offsets below dynamic covariate support" begin

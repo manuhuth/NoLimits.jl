@@ -1794,7 +1794,9 @@ function DataModel(
         else
             extra_min = minimum(time_offsets)
             extra_max = maximum(time_offsets)
-            tmin = minimum(tvals) + extra_min
+            # Formulas are evaluated at observation rows only, not at event rows.
+            tobs = isempty(obs_rows) ? tvals : _get_col(df, time_col)[obs_rows]
+            tmin = minimum(tobs) + extra_min
             tmax = maximum(tvals) + extra_max
             # Only a formula time before the actual integration start is invalid; a
             # negative time is fine when the solve starts at or below it.

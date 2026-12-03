@@ -450,6 +450,8 @@ struct ClosedFormLinearSolution{T}
     u::Matrix{T}
 end
 
+_de_start_time(s::ClosedFormLinearSolution) = s.t0
+
 @inline function (s::ClosedFormLinearSolution)(t; idxs::Integer)
     # Exact-time grid lookup first (every :saveat eval time is on the grid), which
     # avoids recomputing the matrix-exp action per state in :linear mode.
