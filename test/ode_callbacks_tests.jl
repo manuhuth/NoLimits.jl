@@ -204,6 +204,19 @@ using OrdinaryDiffEq
             )
             exact(t) = clamp(0.5 * (t - 0.5), 0.0, 1.0)
             @test maximum(abs(sol(t)[1] - exact(t)) for t in 0.0:0.05:3.0) < 1.0e-6
+            # the likelihood's dense solve reads the same interpolant (#479)
+            t_in = [0.0, 0.5, 0.9, 1.3, 1.7, 2.1, 3.0]
+            df_in = DataFrame(
+                ID = 1, t = t_in, EVID = [0, 1, 0, 0, 0, 0, 0],
+                AMT = [0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0], RATE = [0.0, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0],
+                CMT = 1, y = [i == 2 ? missing : exact(t_in[i]) for i in eachindex(t_in)]
+            )
+            dm_in = DataModel(
+                set_solver_config(m_alg; saveat_mode = :dense), df_in; primary_id = :ID,
+                time_col = :t, evid_col = :EVID, amt_col = :AMT, rate_col = :RATE, cmt_col = :CMT
+            )
+            ll_in = NoLimits.loglikelihood(dm_in, get_θ0_untransformed(m_alg.fixed.fixed), ComponentArray())
+            @test isapprox(ll_in, 6 * (-log(0.01) - 0.5 * log(2π)); atol = 1.0e-4)
         end
     end
 

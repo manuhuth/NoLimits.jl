@@ -3964,14 +3964,24 @@ function _ll_build_prob_template(f!_use, u0, tspan, p_flat, cb, saveat_use, tsto
     return ODEProblem{true, SciMLBase.FullSpecialize}(f!_use, u0, tspan, p_flat; kw...)
 end
 
-function _ll_ode_solve_baked(cache::_LLCache, prob, reset! = nothing)
+# `eager`: the solve has infusions, whose rates callbacks mutate, so lazy (Vern)
+# interpolants would read the final rates (#479).
+function _ll_ode_solve_baked(cache::_LLCache, prob, reset! = nothing; eager::Bool = false)
     solve_kwargs = _ode_solve_kwargs(
         cache.solver_cfg.kwargs, cache.ode_kwargs, NamedTuple()
     )
+    sc = (
+        stiffness_check = cache.solver_cfg.stiffness_check,
+        fallback_kwargs = cache.solver_cfg.fallback_kwargs,
+    )
+    # separate calls keep each branch type-stable
+    eager && return _solve_with_fallback(
+        prob, _eager_interpolant(cache.alg), _eager_interpolant(cache.solver_cfg.fallback_alg),
+        cache.ode_args, reset!; sc..., solve_kwargs...
+    )
     return _solve_with_fallback(
         prob, cache.alg, cache.solver_cfg.fallback_alg, cache.ode_args, reset!;
-        stiffness_check = cache.solver_cfg.stiffness_check,
-        fallback_kwargs = cache.solver_cfg.fallback_kwargs, solve_kwargs...
+        sc..., solve_kwargs...
     )
 end
 
@@ -4496,10 +4506,10 @@ end
 
 # Function barrier: the counts m_l are runtime values, so the compressed types are
 # known only here.
-function _ll_solve_compressed(cache::_LLCache, prob, xs, nu, lv, ms, reset, builder, compiled)
+function _ll_solve_compressed(cache::_LLCache, prob, xs, nu, lv, ms, reset, builder, compiled; eager::Bool = false)
     xc = [_dual_seed(xs[j], lv, ms, j) for j in eachindex(xs)]
     sol = _ll_ode_solve_baked(
-        cache, remake(prob; u0 = xc[1:nu], p = xc[(nu + 1):end]), reset
+        cache, remake(prob; u0 = xc[1:nu], p = xc[(nu + 1):end]), reset; eager = eager
     )
     SciMLBase.successful_retcode(sol) || return _ll_drop_solve(sol.retcode)
     return builder(_DualExpandSol{eltype(xs)}(sol, map(l -> l[2], lv)), compiled)
@@ -4577,6 +4587,7 @@ function _ll_solve_de(dm::DataModel, idx::Int, θ, η_ind, cache::_LLCache, pre)
         infusion_rates
     )
     p_flat = _flat_pack(compiled.vars, layout, plen, T)
+    eager = infusion_rates !== nothing
     if isempty(crossings)
         prob = cache.prob_templates === nothing ? nothing : cache.prob_templates[idx]
         if prob === nothing
@@ -4592,10 +4603,11 @@ function _ll_solve_de(dm::DataModel, idx::Int, θ, η_ind, cache::_LLCache, pre)
             _CrossingReset((), Base.RefValue{Bool}[], (), events)
         cmp = _layout_dual_free(layout) ? _ode_dual_compress(u0_T, p_flat) : nothing
         cmp === nothing || return _ll_solve_compressed(
-            cache, prob, cmp..., reset, get_de_accessors_builder(get_de(model)), compiled
+            cache, prob, cmp..., reset, get_de_accessors_builder(get_de(model)), compiled;
+            eager = eager
         )
         prob = remake(prob; u0 = u0_T, p = p_flat)
-        sol = _ll_ode_solve_baked(cache, prob, reset)
+        sol = _ll_ode_solve_baked(cache, prob, reset; eager = eager)
         SciMLBase.successful_retcode(sol) || return _ll_drop_solve(sol.retcode)
         return get_de_accessors_builder(get_de(model))(sol, compiled)
     end
@@ -4624,7 +4636,7 @@ function _ll_solve_de(dm::DataModel, idx::Int, θ, η_ind, cache::_LLCache, pre)
         prob = ODEProblem{true, SciMLBase.FullSpecialize}(
             f!_use, u0_T, get_tspan(ind), p_flat; _ll_prob_kwargs(cbset, saveat_use, get_tstops(ind))...
         )
-        sol = _ll_ode_solve_baked(cache, prob, _CrossingReset((r,), [fired], (tinit,), events))
+        sol = _ll_ode_solve_baked(cache, prob, _CrossingReset((r,), [fired], (tinit,), events); eager = eager)
         SciMLBase.successful_retcode(sol) || return _ll_drop_solve(sol.retcode)
         acc = get_de_accessors_builder(get_de(model))(sol, compiled)
         return merge(acc, NamedTuple{(spec.name,)}((_crossing_capped(r[], tinit),)))
@@ -4677,7 +4689,8 @@ function _ll_solve_de(dm::DataModel, idx::Int, θ, η_ind, cache::_LLCache, pre)
         f!_use, u0_T, get_tspan(ind), p_flat; _ll_prob_kwargs(cbset, saveat_use, get_tstops(ind))...
     )
     sol = _ll_ode_solve_baked(
-        cache, prob, _CrossingReset(reset_refs, reset_fireds, reset_tinits, events)
+        cache, prob, _CrossingReset(reset_refs, reset_fireds, reset_tinits, events);
+        eager = eager
     )
     SciMLBase.successful_retcode(sol) || return _ll_drop_solve(sol.retcode)
     acc = get_de_accessors_builder(get_de(model))(sol, compiled)
