@@ -3928,6 +3928,9 @@ function _postfit_converged(
 end
 
 function _postfit_descent_problem(f, g, z, lb, ub)
+    # ponytail: >= 2 objective evaluations per coordinate; skipped for large models (NN,
+    # soft-tree, spline) where that cost matters. A directional probe would scale better.
+    length(z) > 50 && return nothing
     f0 = f(z)
     isfinite(f0) || return nothing
     gz = try
@@ -3988,7 +3991,7 @@ function _postfit_param_problems(dm::DataModel, θt_start, θt_hat)
             t1 = getproperty(θt_hat, n)
             others = [getproperty(θt_hat, m) for m in log_scalars if m != n && !(m in re_syms)]
             isempty(others) && continue
-            if abs(t1 - t0) < log(2) && t1 < maximum(others) + log(1.0e-3)
+            if abs(t1 - t0) < 1.0e-3 && t1 < maximum(others) + log(1.0e-3)
                 push!(problems, "the random-effect scale $(n) = $(round(exp(t1); sigdigits = 3)) stayed at its start value, far below the other scale parameters; a start near zero is a stationary point of the marginal likelihood, so restart with a larger $(n)")
             end
         end

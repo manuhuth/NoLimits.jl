@@ -4241,9 +4241,6 @@ function _fit_laplace_family(
     # the fused AD objective (Optimisers.jl rules), which never evaluate it in Float64 and
     # would otherwise look like an infeasible fit.
     mb_ref[] = nothing
-    # No feasible point was ever reached, so `sol.objective` is the infeasibility wall
-    # and not a fit; the flat wall otherwise lets the optimizer report success (#247).
-    infeasible_fit = wall_ref[] === nothing
     fitted = resolve_fitted_parameters(layout, _θt_from_z(sol.u))
     niter = hasproperty(sol, :stats) && hasproperty(sol.stats, :iterations) ?
         sol.stats.iterations : missing
@@ -4254,17 +4251,23 @@ function _fit_laplace_family(
         # `obj_grad` reports a NaN gradient (:backtrack) as Inf where `obj_only` is finite.
         return isfinite(o) ? s_pc .* gr : fill(NaN, length(gr))
     end
-    converged = _postfit_converged(
-        !infeasible_fit && sol.retcode == SciMLBase.ReturnCode.Success,
-        string(nameof(typeof(method))), dm, opt_use; niter = niter,
-        f = mb === nothing ? obj_z : nothing, g = grad_z, z = sol.u,
-        lb = use_bounds ? lb_z : nothing, ub = use_bounds ? ub_z : nothing,
-        θt_start = θ0_free_t, θt_hat = fitted.transformed
+    converged = sol.retcode == SciMLBase.ReturnCode.Success
+    wall_ref[] === nothing || (
+        converged = _postfit_converged(
+            converged, string(nameof(typeof(method))), dm, opt_use; niter = niter,
+            f = mb === nothing ? obj_z : nothing, g = grad_z, z = sol.u,
+            lb = use_bounds ? lb_z : nothing, ub = use_bounds ? ub_z : nothing,
+            θt_start = θ0_free_t, θt_hat = fitted.transformed
+        )
     )
     invalidate!()
     fill!(ebe_cache.bstar_cache.has_bstar, false)
     ebe_cache.warm = nothing   # AcceptedWarmStarts: the final solve is cold too
     final_obj = obj_only(sol.u, nothing)
+
+    # No feasible point was ever reached, so `sol.objective` is the infeasibility wall
+    # and not a fit; the flat wall otherwise lets the optimizer report success (#247).
+    infeasible_fit = wall_ref[] === nothing
     # Post-hoc EBE diagnostic (#311): the whole approximation rests on these modes.
     infeasible_fit || _warn_ebe_grad_tol(
         ebe_cache, dm, batch_infos, fitted.untransformed, const_cache, ll_cache,
@@ -4274,7 +4277,7 @@ function _fit_laplace_family(
         _warn_nonfinite_fit(dm, fitted.untransformed, string(nameof(typeof(method))))
     summary = FitSummary(
         final_obj,
-        converged,
+        !infeasible_fit && converged,
         fitted,
         infeasible_fit ?
             "The Laplace objective was infeasible at every parameter tried; the reported value is an infeasibility wall, not a marginal likelihood. Check starting values, and whether a bounded-support random-effect distribution puts empirical Bayes estimates outside its support." :

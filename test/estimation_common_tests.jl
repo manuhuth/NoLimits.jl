@@ -1574,6 +1574,13 @@ end
         dm, NL.Laplace(); theta_0_untransformed = ComponentArray(a = 0.2, σ = 0.3, ω = 1.0e-6)
     )
     @test NL.get_converged(r_stuck) === false
+    # A scale that moved, or a large structural parameter, is not flagged.
+    @test isempty(
+        NL._postfit_param_problems(
+            dm, ComponentArray(a = 0.2, σ = log(1000.0), ω = log(0.3)),
+            ComponentArray(a = 0.2, σ = log(1000.0), ω = log(0.35))
+        )
+    )
 
     # Data far from the start scale: the fit stopped on a flat ridge (F08).
     df_big = copy(df)
