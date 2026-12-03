@@ -46,6 +46,17 @@ This release changes the plotting API without deprecation paths:
 
 ### Changes
 
+- `simulate_data` draws each individual from its own child rng seeded from `rng`
+  (#497), so seeded output is the same for `EnsembleSerial()` and `EnsembleThreads()`
+  and for any thread count. This changes seeded `simulate_data` output once, serial
+  runs included. Errors in the threaded loop are rethrown unwrapped, as in the serial path.
+- `crossing_time`/`crossing_rootval` detect a crossing that returns within one solver
+  step, and a state that starts exactly on the level has crossed at `t0` in both
+  directions (#482). Both functions now have docstrings.
+- `get_re_indices(dm, i::Int)` looks `i` up as a primary-id value first and as a
+  position only otherwise, as `get_individual` does (#488).
+- `simulate_data` uses eager interpolants for lazy Vern solvers on dense solves with
+  infusions (#479).
 - `Laplace` and `FOCEI` take `multistart_progress = true` (#443): a progress bar over the
   individuals for each objective evaluation in which the inner EBE multistart can run (no
   usable warm start, e.g. the first evaluation, and the `AcceptedWarmStarts` multistarts),
