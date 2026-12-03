@@ -3979,6 +3979,25 @@ end
 # support, and an optional post-transform validation hook (FOCEI's closed-form
 # Fisher-information outcome check). Method-specific validation and error
 # messages stay in the `_fit_model` wrappers.
+# FOCE evaluates dispersion at the RE prior mean, so an RE entering only a dispersion term
+# drops out and its variance parameter is flat (#457). Exact zeros at start and estimate.
+function _warn_foce_flat(g, z0, z, θ0_free_t)
+    g0, g1 = try
+        with_logger(NullLogger()) do
+            g(z0), g(z)
+        end
+    catch
+        return nothing
+    end
+    flat = [
+        l for (l, a, b) in zip(ComponentArrays.labels(θ0_free_t), g0, g1)
+            if iszero(a) && iszero(b)
+    ]
+    isempty(flat) && return nothing
+    @warn "FOCE: the objective does not depend on $(join(flat, ", ")) (zero gradient at the start and at the estimate), so the returned value is the start value. FOCE evaluates dispersion parameters at the random-effects prior mean, which removes random effects that enter only a dispersion parameter; use FOCEI or Laplace for such models."
+    return nothing
+end
+
 function _fit_laplace_family(
         dm::DataModel, method, hmode::_HessMode, args, fit_kwargs,
         validate_post_transform::V;
@@ -4319,6 +4338,7 @@ function _fit_laplace_family(
             θt_start = θ0_free_t, θt_hat = fitted.transformed
         )
     )
+    _foce_of(hmode) && wall_ref[] !== nothing && _warn_foce_flat(grad_z, z0, sol.u, θ0_free_t)
     invalidate!()
     fill!(ebe_cache.bstar_cache.has_bstar, false)
     ebe_cache.warm = nothing   # AcceptedWarmStarts: the final solve is cold too

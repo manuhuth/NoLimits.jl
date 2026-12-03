@@ -236,6 +236,10 @@ end
     @test og(NL.FOCE(), dm, θd)[1] != og(NL.FOCEI(), dm, θd)[1]
     @test NL.FOCE(; jitter = 1.0e-5).hessian.jitter == 1.0e-5
     @test_throws ArgumentError NL.FOCE(interaction = true)
+    # A parameter FOCE's objective ignores (exact zero gradient at start and estimate) warns.
+    θf = ComponentArray(a = 0.0, ωs = 0.0)
+    @test_logs (:warn, r"does not depend on ωs") NL._warn_foce_flat(z -> [1.0, 0.0], [0.0, 0.0], [1.0, 1.0], θf)
+    @test_logs NL._warn_foce_flat(z -> [1.0, 1.0e-12], [0.0, 0.0], [1.0, 1.0], θf)
 
     # FOCE end-to-end fit runs.
     rf = fit_model(
