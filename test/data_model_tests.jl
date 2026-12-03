@@ -689,6 +689,11 @@ end
     @test get_re_indices(dm, 1).η_year == [1, 2, 2]
     @test get_re_indices(dm, 2).η_year == [1, 3]
     @test get_re_indices(dm, 1; obs_only = false).η_year == [1, 2, 2]
+    # IDs [2, 3]: an integer is a primary-id value first, a position only otherwise (#488)
+    dm_s = DataModel(model, DataFrames.transform(df, :ID => (x -> x .+ 1) => :ID); primary_id = :ID, time_col = :t)
+    @test get_re_indices(dm_s, 2).η_year == [1, 2, 2]
+    @test get_re_indices(dm_s, 3).η_year == [1, 3]
+    @test get_re_indices(dm_s, 1).η_year == [1, 2, 2]
 
     # Event rows do not enter a non-ODE likelihood, so a level seen only on an event
     # row must not turn an individual's RE into a vector (F33).

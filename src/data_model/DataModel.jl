@@ -2268,7 +2268,8 @@ Return a `NamedTuple` mapping each random-effect name to a vector of level indic
 for the specified individual.
 
 The individual can be identified by its primary-id value, an `Individual` object,
-or its integer position in `get_individuals(dm)`.
+or its integer position in `get_individuals(dm)`. An integer is looked up as a
+primary-id value first, as in [`get_individual`](@ref), and only otherwise as a position.
 
 # Keyword Arguments
 - `obs_only::Bool = true`: if `true`, only return indices for observation rows;
@@ -2277,25 +2278,27 @@ or its integer position in `get_individuals(dm)`.
 function get_re_indices(dm::DataModel, ind::Individual; obs_only::Bool = true)
     idx = _find_individual_index(dm, ind)
     idx === nothing && error("Individual not found in DataModel.")
-    return get_re_indices(dm, idx; obs_only = obs_only)
+    return _re_indices_at(dm, idx; obs_only = obs_only)
 end
 
 function get_re_indices(dm::DataModel, id; obs_only::Bool = true)
     idx = get(dm.id_index, id, nothing)
     idx === nothing &&
         error("No individual found for id $(id). Check primary_id or data values.")
-    return get_re_indices(dm, idx; obs_only = obs_only)
+    return _re_indices_at(dm, idx; obs_only = obs_only)
 end
 
 function get_re_indices(dm::DataModel, idx::Int; obs_only::Bool = true)
+    # An integer is a primary-id value first, as in `get_individual` (#488), then a position.
+    pos = get(dm.id_index, idx, nothing)
+    pos === nothing || return _re_indices_at(dm, pos; obs_only = obs_only)
     n = length(get_individuals(dm))
-    if !(1 <= idx <= n)
-        # A numeric primary ID that is not also a valid position is far more likely to be
-        # an ID than an out-of-range index, so resolve it as one before failing (#220).
-        haskey(dm.id_index, idx) &&
-            return get_re_indices(dm, dm.id_index[idx]; obs_only = obs_only)
+    1 <= idx <= n ||
         error("Individual index $(idx) is out of range: the DataModel has $(n) individual(s) (valid positions 1:$(n)), and $(idx) is not a $(get_primary_id(dm)) value either.")
-    end
+    return _re_indices_at(dm, idx; obs_only = obs_only)
+end
+
+function _re_indices_at(dm::DataModel, idx::Int; obs_only::Bool = true)
     re_names = get_re_names(dm.model.random.random)
     info = dm.re_group_info.index_by_individual
     pairs = Pair{Symbol, Any}[]
