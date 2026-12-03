@@ -1998,6 +1998,12 @@ function get_closed_form_plan(dm::DataModel)
             p            # opt-in: also general-linear and linear/nonlinear splits
         elseif mode === :diagonal
             (_cf_is_whole(p) && p.mode === :diagonal) ? p :
+                !isempty(get_formulas_crossings(get_formulas(model))) ?
+                error(
+                    "closed_form=:diagonal is not available for models with crossing_time or " *
+                    "crossing_rootval: crossings always use the numerical ODE path. Use " *
+                    "closed_form=:auto or :off."
+                ) :
                 error(
                     "closed_form=:diagonal requires the whole ODE system to be diagonal, " *
                     "constant-coefficient linear with constant forcing, but this " *
