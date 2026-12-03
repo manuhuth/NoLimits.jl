@@ -589,6 +589,13 @@ function NoLimits._mcmc_fit_impl(
     # so the requested count was silently replaced by the sampler default (#335).
     is_adaptive = _mcmc_is_adaptive(sampler)
     adapt_kw = (is_adaptive && !haskey(turing_kwargs, :nadapts)) ? (; nadapts = n_adapt) : (;)
+    # Turing's post-sample hook fails on a single draw without adaptation (#495).
+    NoLimits._mcmc_sampler_kind(sampler) in (:hmc, :nuts) && n_samples < 2 &&
+        (is_adaptive ? get(turing_kwargs, :nadapts, n_adapt) : 0) == 0 && throw(
+        ArgumentError(
+            "MCMC: $(nameof(typeof(sampler))) needs n_samples >= 2 (or n_adapt >= 1 with NUTS). Got n_samples = $(n_samples), n_adapt = 0."
+        )
+    )
     chain = Turing.sample(rng, model, sampler, n_samples; adapt_kw..., turing_kwargs...)
 
     # Turing discards the adaptation iterations before returning, so the retained chain

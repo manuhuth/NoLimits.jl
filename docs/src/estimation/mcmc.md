@@ -98,7 +98,7 @@ When `n_samples` and `n_adapt` are not explicitly provided in `turing_kwargs`, N
 | `MH` | `2500` | `0` |
 | Other | `1000` | `0` |
 
-Only `NUTS` adapts its step size, so `n_adapt` applies to `NUTS` only.
+Only `NUTS` adapts its step size, so `n_adapt` applies to `NUTS` only. With `NUTS`, `n_samples = 1` requires `n_adapt >= 1`.
 
 ## Turing.jl Interface
 

@@ -233,6 +233,14 @@ end
     @test occursin("at least one sampled parameter", sprint(showerror, err_re))
 end
 
+@testset "MCMC rejects inputs Turing would fail on cryptically (#495)" begin
+    dm = fx_nore_prior_dm()
+    # A single NUTS draw without adaptation trips Turing's post-sample hook.
+    @test_throws ArgumentError fit_model(
+        dm, NoLimits.MCMC(; sampler = NUTS(5, 0.3), turing_kwargs = (n_samples = 1, n_adapt = 0))
+    )
+end
+
 @testset "MCMC accepts fixed effects named like the Turing model arguments (#467)" begin
     model = @Model begin
         @covariates begin
