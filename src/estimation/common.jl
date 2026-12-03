@@ -5359,7 +5359,8 @@ function _loglikelihood_indices(
             dm; ode_args = ode_args, ode_kwargs = ode_kwargs,
             serialization = serialization
         ) : cache
-    η_eltype = ηs isa Vector ? (isempty(ηs) ? Float64 : eltype(first(ηs))) : eltype(ηs)
+    # All entries: pinned levels (constants_re) can be Float64 next to Dual free levels.
+    η_eltype = ηs isa Vector ? (isempty(ηs) ? Float64 : mapreduce(eltype, promote_type, ηs)) : eltype(ηs)
     T = promote_type(eltype(θs), η_eltype)
     if serialization isa SciMLBase.EnsembleThreads
         nthreads = Threads.maxthreadid()

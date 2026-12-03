@@ -124,6 +124,16 @@ end
     @test nrow(re.η) == 3
     @test all(isfinite, re.η[!, end])
     @test_throws r"sampling-based fits" NoLimits.get_loglikelihood(res)
+    # All fixed effects constant plus a pinned level: Float64 and Dual η entries mix.
+    res2 = fit_model(
+        _MRE_DM3,
+        NoLimits.MCMC(;
+            sampler = NUTS(5, 0.3),
+            turing_kwargs = (n_samples = 2, n_adapt = 1, progress = false)
+        );
+        constants = (a = 0.2, σ = 0.5), constants_re = (; η = (; A = 0.0))
+    )
+    @test all(isfinite, NoLimits.get_random_effects(res2).η[!, end])
 end
 
 @testset "MCMC RE-only sampling with fixed constants" begin
