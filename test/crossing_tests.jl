@@ -206,6 +206,19 @@ end
     @test isapprox(NoLimits._crossing_time_from_sol(sol_d, 1, c, 10.0), ref[]; atol = 1.0e-8)
     @test NoLimits._crossing_time_from_sol(sol_d, 1, 1.01, 10.0) == 10.0
 
+    # A state starting exactly on the level has crossed at t0 in both directions.
+    for v0 in (1.0, -1.0)
+        prob0 = ODEProblem(f!, [0.0, v0], (0.0, 10.0))
+        fired0 = Ref(false)
+        ref0 = Ref(5.0)
+        cb0 = DiscreteCallback(
+            NoLimits._CrossingCondition(1, 0.0, fired0), NoLimits._CrossingAffect(1, 0.0, ref0, fired0);
+            save_positions = (false, false)
+        )
+        solve(prob0, Tsit5(); callback = cb0)
+        @test fired0[] && ref0[] == 0.0
+        @test NoLimits._crossing_time_from_sol(solve(prob0, Tsit5()), 1, 0.0, 10.0) == 0.0
+    end
 end
 
 @testset "estimation and plotting crossing values agree" begin

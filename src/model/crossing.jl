@@ -93,6 +93,7 @@ end
     gp = ForwardDiff.value(integrator.uprev[idx]) - cv      # residual at step start
     gn = ForwardDiff.value(u[idx]) - cv                     # residual at step end
     (gp < 0) != (gn < 0) && return true                     # sign change across the step
+    gp == 0 && integrator.tprev == integrator.sol.prob.tspan[1] && return true  # starts on the level
     return _crossing_excursion(
         s -> ForwardDiff.value(integrator(s; idxs = idx)) - cv,
         s -> ForwardDiff.value(integrator(s, Val{1}; idxs = idx)),
@@ -148,6 +149,12 @@ end
     cv = ForwardDiff.value(c)
     a = integrator.tprev
     b = integrator.t
+    # a state starting exactly on the level has crossed at the step start (#482)
+    if ForwardDiff.value(integrator.uprev[idx]) == cv
+        ca.ref[] = oftype(ca.ref[], a)
+        ca.fired[] = true
+        return nothing
+    end
     g = s -> ForwardDiff.value(integrator(s; idxs = idx)) - cv
     va = g(a)
     vb = g(b)
@@ -182,6 +189,7 @@ function _crossing_time_from_sol(sol, idx::Int, c, tmax)
     g = s -> ForwardDiff.value(sol(s; idxs = idx)) - cv
     gdot = s -> ForwardDiff.value(sol(s, Val{1}; idxs = idx))
     va = ForwardDiff.value(sol.u[1][idx]) - cv
+    va == 0 && return oftype(sol.u[1][idx] - c, ts[1])     # starts on the level
     a = ts[1]
     b = ts[1]
     found = false
