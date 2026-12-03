@@ -888,40 +888,55 @@ function build_adaptive_transport_measure(
     # its preimage only by the transport Jacobian term), else from the prior center u = 0
     u0 = (b_star === nothing || !(base_val isa CompositeRE) || length(b_star) != n) ? nothing :
         _transport_inverse(base_val, b_star)
-    u = (u0 !== nothing && all(isfinite, u0) && isfinite(F(u0))) ? u0 : zeros(Float64, n)
-    dr = ForwardDiff.DiffResults.HessianResult(u)
+    dr = ForwardDiff.DiffResults.HessianResult(zeros(Float64, n))
     eval! = v -> ForwardDiff.hessian!(dr, F, v)
-    eval!(u)
-    Fu = ForwardDiff.DiffResults.value(dr)
-    isfinite(Fu) || return nothing
-    for _ in 1:maxiter
-        g = copy(ForwardDiff.DiffResults.gradient(dr))
-        A = -Matrix(ForwardDiff.DiffResults.hessian(dr))
-        (all(isfinite, g) && all(isfinite, A)) || break
-        maximum(abs, g) <= gtol * max(1.0, abs(Fu)) && break
-        λ = 0.0
-        C = cholesky(Symmetric(A); check = false)
-        while !issuccess(C)
-            λ = λ == 0 ? 1.0e-6 * max(1.0, maximum(abs, A)) : 10λ
-            λ > 1.0e12 && break
-            C = cholesky(Symmetric(A + λ * I); check = false)
-        end
-        issuccess(C) || break
-        d = C \ g
-        t, slope, moved = 1.0, dot(g, d), false
-        while t > 1.0e-10
-            Fn = F(u .+ t .* d)
-            if isfinite(Fn) && Fn >= Fu + 1.0e-4 * t * slope
-                u .+= t .* d
-                moved = true
-                break
-            end
-            t /= 2
-        end
-        moved || break
+    # Damped Newton ascent from u (in place); returns (F(u), converged).
+    function ascend!(u)
+        local Fu, g, A, C, λ, d, t, slope, moved, Fn
         eval!(u)
         Fu = ForwardDiff.DiffResults.value(dr)
+        isfinite(Fu) || return (Fu, false)
+        for _ in 1:maxiter
+            g = copy(ForwardDiff.DiffResults.gradient(dr))
+            A = -Matrix(ForwardDiff.DiffResults.hessian(dr))
+            (all(isfinite, g) && all(isfinite, A)) || break
+            maximum(abs, g) <= gtol * max(1.0, abs(Fu)) && return (Fu, true)
+            λ = 0.0
+            C = cholesky(Symmetric(A); check = false)
+            while !issuccess(C)
+                λ = λ == 0 ? 1.0e-6 * max(1.0, maximum(abs, A)) : 10λ
+                λ > 1.0e12 && break
+                C = cholesky(Symmetric(A + λ * I); check = false)
+            end
+            issuccess(C) || break
+            d = C \ g
+            t, slope, moved = 1.0, dot(g, d), false
+            while t > 1.0e-10
+                Fn = F(u .+ t .* d)
+                if isfinite(Fn) && Fn >= Fu + 1.0e-4 * t * slope
+                    u .+= t .* d
+                    moved = true
+                    break
+                end
+                t /= 2
+            end
+            moved || break
+            eval!(u)
+            Fu = ForwardDiff.DiffResults.value(dr)
+        end
+        return (Fu, false)
     end
+    warm = u0 !== nothing && all(isfinite, u0) && isfinite(F(u0))
+    u = warm ? u0 : zeros(Float64, n)
+    Fu, conv = ascend!(u)
+    # A warm start at the preimage of a boundary mode (u ≈ -28 for b* ≈ 0) sits on a flat
+    # region where Newton stalls (#456): retry from the prior center, keep the better.
+    if warm && !conv
+        uc = zeros(Float64, n)
+        Fc, _ = ascend!(uc)
+        (isfinite(Fc) && !(Fc <= Fu)) && (u = uc; Fu = Fc)
+    end
+    isfinite(Fu) || return nothing
     eval!(u)
     A = -Matrix(ForwardDiff.DiffResults.hessian(dr))
     all(isfinite, A) || return nothing

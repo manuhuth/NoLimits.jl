@@ -46,7 +46,7 @@ Laplace approximation; `Laplace()` computes it faster, so use `level ≥ 3` here
   random effect has bounded support and every batch has at most 3 RE dimensions (the
   transport-space rule for bounded REs needs the higher level), else 3; afterwards the
   marginal log-likelihood at the estimate is recomputed with the next finer rule
-  (`2L + 1` nodes) and, while the two differ by more than 0.5 (whole data set), the fit is
+  (`2L + 1` nodes) and, while the two differ by more than 0.01 (whole data set), the fit is
   refined from the estimate at the finer level (at most 4 refinements). Refinement applies
   to models whose random-effect batches are scalar (one random effect per batch). May also be:
   - `Int` (isotropic): same level for all RE groups.
@@ -556,6 +556,27 @@ function _fit_model_scalar(
         get_model(dm), free_names, θ0_free_t, axs_free, _precondition_on(method)
     )
 
+    bstars_at!(θu_re, active = nothing) = _laplace_get_bstar!(
+        ebe_cache, dm, batch_infos,
+        _laplace_floatize(θu_re), const_cache, ll_cache;
+        optimizer = inner_opts.optimizer,
+        optim_kwargs = inner_opts.kwargs,
+        adtype = inner_opts.adtype,
+        grad_tol = inner_opts.grad_tol,
+        multistart = multistart_opts,
+        rng = rng,
+        serialization = serialization,
+        active_batches = active
+    )
+    θu_re_of(z) = _symmetrize_psd_params(
+        inv_transform(
+            _merge_free_into_full(
+                θ_const_t_vec, free_idx, ComponentArrays.getdata(_θt_from_z(z)), axs_full
+            )
+        ),
+        get_fixed(get_model(dm))
+    )
+
     function obj(z, p)
         st = _minibatch_current!(mb_ref[])
         active = _minibatch_active(st)
@@ -571,18 +592,7 @@ function _fit_model_scalar(
 
         # One warm-started EBE pass per θ feeds the adaptive quadrature centers; the
         # per-batch fallback inside `_ghq_batch_ll` would cold-start every solve.
-        bstars = _laplace_get_bstar!(
-            ebe_cache, dm, batch_infos,
-            _laplace_floatize(θu_re), const_cache, ll_cache;
-            optimizer = inner_opts.optimizer,
-            optim_kwargs = inner_opts.kwargs,
-            adtype = inner_opts.adtype,
-            grad_tol = inner_opts.grad_tol,
-            multistart = multistart_opts,
-            rng = rng,
-            serialization = serialization,
-            active_batches = active
-        )
+        bstars = bstars_at!(θu_re, active)
 
         # Both branches fill the same per-batch vector and reduce it with the same
         # `sum`, so the objective is bit-identical under `EnsembleSerial` and
@@ -666,6 +676,28 @@ function _fit_model_scalar(
         OptimizationProblem(optf, z0)
     invalidate! = _LaplaceMinibatchInvalidate(nothing, ebe_cache)
     solve_kwargs = _minibatch_solve_kwargs(method.optim_kwargs, opt_use, mb, invalidate!)
+    # Warm-start the EB modes only from accepted iterates (as AcceptedWarmStarts), so the
+    # objective depends on θ alone: warm starts from a far rejected trial made the line
+    # search fail near the start (#456).
+    if mb === nothing
+        ebe_cache.warm = [Float64[] for _ in 1:n_batches]
+        bstars_at!(θu_re_of(z0))
+        _commit_warm!(ebe_cache)
+        function at_accepted!(state)
+            bstars_at!(θu_re_of(state.u))
+            _commit_warm!(ebe_cache)
+            return false
+        end
+        solve_kwargs = merge(
+            solve_kwargs,
+            (;
+                callback = _AcceptedWarmCallback(
+                    at_accepted!, false, get(solve_kwargs, :callback, nothing),
+                    "GHQuadrature", false
+                ),
+            )
+        )
+    end
     sol = Optimization.solve(prob, opt_use; solve_kwargs...)
 
     # Mini-batched objectives are per-minibatch; re-evaluate on all batches at the fitted θ.
@@ -702,6 +734,7 @@ function _fit_model_scalar(
     # the optimizer tried last (same warm-start issue as the Laplace family).
     invalidate!()
     fill!(ebe_cache.bstar_cache.has_bstar, false)
+    ebe_cache.warm = nothing
     _laplace_get_bstar!(
         ebe_cache, dm, batch_infos, θ_hat_u, const_cache, ll_cache;
         optimizer = inner_opts.optimizer,
@@ -754,13 +787,14 @@ end
 # Fit at the dimension-based base level (`_ghq_resolve_auto_level`), then compare the
 # marginal log-likelihood at θ̂ under that rule and the next finer one; while they differ
 # by more than _GHQ_AUTO_TOL nats (whole data set), refit from θ̂ at the finer level.
-# 0.5 nats: on toenail/H01 the estimate-moving rule errors are several nats (level 3 vs 7:
-# 10 / 5 nats), converged levels differ by <= 0.2; 0.05 refined models whose estimates
-# were already exact (default-GHQ challenger 350 -> 942 s).
+# 1e-2 nats (#456): at 0.5 a Poisson GLMM stopped at a level whose ω was 5 % off the MLE.
+# Refinement is limited to scalar batches, where finer rules are nearly free.
 # A fixed level cannot serve every model: binary outcomes with a large RE variance
 # (toenail data, RE sd ~4) need ~15 nodes per dimension — level 3 there moves the
 # estimates by many standard errors — while most models are exact at level 3.
-const _GHQ_AUTO_TOL = 0.5
+const _GHQ_AUTO_TOL = 1.0e-2
+# multi-dimensional batches: warn when the next finer rule differs by more than this
+const _GHQ_RULE_CHECK_TOL = 0.5
 const _GHQ_AUTO_MAX_REFINE = 4
 const _GHQ_AUTO_MAX_NODES = 2_000
 _ghq_next_level(level::Int, maxdim::Int) = maxdim <= 1 ? 2level + 1 : level + 2
@@ -796,7 +830,7 @@ function _ghq_rule_check(dm, batch_infos, θu, const_cache, ll_cache, level, bst
     isempty(fallback_batches) || @warn "GHQuadrature: at the estimate the level-$level sum " *
         "of RE batch(es) $fallback_batches is not positive and uses the level-1 rule; the " *
         "estimates are not reliable. Use a higher `level`, Laplace, or SAEM/MCEM."
-    if isfinite(ll) && isfinite(ll2) && abs(ll2 - ll) > _GHQ_AUTO_TOL
+    if isfinite(ll) && isfinite(ll2) && abs(ll2 - ll) > _GHQ_RULE_CHECK_TOL
         @warn "GHQuadrature: at the estimate the marginal log-likelihood is " *
             "$(round(ll; sigdigits = 6)) at level $level and $(round(ll2; sigdigits = 6)) at " *
             "level $L2. The rule is not accurate for these multi-dimensional random-effect " *
