@@ -40,6 +40,8 @@ eliminating interpreter and compilation overhead.
 - `n_kern1::Int = 2`: prior-proposal steps per E-step call.
 - `n_kern2::Int = 2`: per-level RW steps per E-step call.
 - `n_kern3::Int = 2`: block RW steps per E-step call, matching saemix default.
+  With all three counts 0 the chains never move (a warning is emitted), so SAEM/MCEM
+  estimates stay at the initial random effects.
 - `proba_mcmc::Float64 = 0.4`: saemix acceptance-rate target.
 - `stepsize_rw::Float64 = 0.4`: saemix multiplicative adaptation step size.
 - `rw_init::Float64 = 0.5`: saemix initial RW scale multiplier.
@@ -84,6 +86,8 @@ function SaemixMH(;
     step_rw = isnothing(adapt_rate) ? stepsize_rw : Float64(adapt_rate)
     min(n_kern1, n_kern2, n_kern3) >= 0 ||
         throw(ArgumentError("SaemixMH: n_kern1, n_kern2, n_kern3 must be >= 0."))
+    n_kern1 + n_kern2 + n_kern3 == 0 &&
+        @warn "SaemixMH: n_kern1 = n_kern2 = n_kern3 = 0, so the chains never move and SAEM/MCEM estimates are biased."
     0 < p_mcmc <= 1 || throw(ArgumentError("SaemixMH: proba_mcmc must be in (0, 1], got $p_mcmc."))
     step_rw >= 0 || throw(ArgumentError("SaemixMH: stepsize_rw must be >= 0, got $step_rw."))
     rw_init > 0 || throw(ArgumentError("SaemixMH: rw_init must be > 0, got $rw_init."))

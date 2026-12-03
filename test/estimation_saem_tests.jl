@@ -391,6 +391,37 @@ end
     @test isfinite(NoLimits.get_params(res_lit; scale = :untransformed).σ)
 end
 
+@testset "SAEM/MCEM option validation (#469)" begin
+    @test_throws ArgumentError NoLimits.SAEM(; builtin_stats = :bogus)
+    @test_throws ArgumentError NoLimits.SAEM(; builtin_mean = :bogus)
+    @test_throws ArgumentError NoLimits.SAEM(; rtol_theta = NaN)
+    @test_throws ArgumentError NoLimits.SAEM(; atol_Q = -1.0)
+    @test_throws ArgumentError NoLimits.SAEM(; sampler = 42)
+    @test_logs (:warn, r"convergence_window") match_mode = :any NoLimits.SAEM(; maxiters = 40, convergence_window = 500)
+    @test NoLimits.SAEM(; sampler = MH()).saem.sampler isa MH
+    @test_throws ArgumentError NoLimits.MCEM(; builtin_stats = :bogus)
+    @test_throws ArgumentError NoLimits.MCEM(; atol_theta = -1.0)
+    @test_throws ArgumentError NoLimits.MCEM(; sampler = 42)
+    @test_throws ArgumentError NoLimits.MCEM_MCMC(; sampler = :mh)
+    @test_logs (:warn, r"never move") SaemixMH(n_kern1 = 0, n_kern2 = 0, n_kern3 = 0)
+
+    # names are checked against the model at fit start
+    dm = fx_re_dm()
+    cfg(m) = NoLimits._saem_resolve_closed_form_config(dm, m.saem)
+    for kw in (
+            (; re_cov_params = (; zeta = :ω)), (; re_cov_params = (; η = :nope)),
+            (; re_mean_params = (; η = :nope)), (; resid_var_param = :nope),
+            (; sa_anneal_targets = (; nope = 0.9)),
+        )
+        @test_throws ArgumentError cfg(NoLimits.SAEM(; kw...))
+    end
+    @test_logs (:warn, r"re_mean_params\.η") match_mode = :any cfg(NoLimits.SAEM(; re_mean_params = (; η = :a)))
+    @test_throws ArgumentError NoLimits._saem_resolve_closed_form_config(
+        dm, NoLimits._mcem_saem_opts(NoLimits.MCEM(; re_cov_params = (; η = :nope))); label = "MCEM"
+    )
+    @test_throws ArgumentError fit_model(dm, NoLimits.SAEM(; maxiters = 2, progress = false, louis = false, re_cov_params = (; η = :nope)))
+end
+
 @testset "SAEM basic (random effects)" begin
     dm = _SAEM_DM_S
     method = NoLimits.SAEM(;

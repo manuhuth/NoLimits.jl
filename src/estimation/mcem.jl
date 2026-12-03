@@ -96,6 +96,7 @@ struct MCEM_MCMC{S, K, SS} <: AbstractMCEMEStep
         ) where {S, K, SS}
         _check_sample_schedule(sample_schedule)
         _check_turing_kwargs("MCEM", turing_kwargs)
+        _em_check_sampler("MCEM", sampler)
         thin >= 1 || error("MCEM: thin must be ≥ 1. Got: $thin")
         return new{S, K, SS}(sampler, turing_kwargs, sample_schedule, warm_start, Int(thin))
     end
@@ -395,6 +396,11 @@ function MCEM(;
         error("MCEM: maxiters must be ≥ 1. Got: $maxiters")
     consecutive_params >= 1 ||
         error("MCEM: consecutive_params must be ≥ 1. Got: $consecutive_params")
+    builtin_stats = _as_symbol(builtin_stats)
+    _em_check_options(
+        "MCEM", builtin_stats, maxiters, convergence_window, 20;
+        rtol_theta, atol_theta, rtol_Q, atol_Q
+    )
     # When e_step is not provided, build MCEM_MCMC from legacy kwargs (backward compat)
     e_step_actual = if e_step === nothing
         MCEM_MCMC(sampler, _as_namedtuple(turing_kwargs), sample_schedule, warm_start)
