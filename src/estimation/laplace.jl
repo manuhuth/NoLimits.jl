@@ -1755,6 +1755,12 @@ function _laplace_solve_batch!(
         structure, dm, θ_val, const_cache, cache, pool, collect(Float64, b0_use),
         optimizer_use, optim_kwargs, pctx
     )
+    # A Hessian-based optimizer needs a SecondOrder adtype; OptimizationBase otherwise
+    # builds one itself and warns on every inner solve (#471).
+    DI = Optimization.OptimizationBase.DifferentiationInterface
+    if SciMLBase.requireshessian(optimizer_use) && !(adtype isa DI.SecondOrder)
+        adtype = DI.SecondOrder(adtype, adtype)
+    end
     opt_entry = ad_cache.optf[bi]
     if opt_entry === nothing || opt_entry[1] != typeof(adtype)
         f = _LaplaceLogfBatchParam(dm, batch_info, const_cache, cache)

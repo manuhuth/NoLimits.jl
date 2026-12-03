@@ -182,6 +182,20 @@ end
     @test occursin("accepted iterate", txt)
 end
 
+@testset "Hessian-based inner optimizer gets a SecondOrder adtype (#471)" begin
+    # OptimizationBase warned once per inner solve when the adtype was not SecondOrder.
+    for M in (NoLimits.Laplace, NoLimits.FOCEI)
+        logs, res = Test.collect_test_logs(min_level = Base.CoreLogging.Warn) do
+            fit_model(
+                fx_re_dm(),
+                M(; inner_optimizer = OptimizationOptimJL.Newton(), optim_kwargs = (maxiters = 2,))
+            )
+        end
+        @test isfinite(NoLimits.get_objective(res))
+        @test !any(l -> occursin("second order", string(l.message)), logs)
+    end
+end
+
 @testset "Laplace objective cache only reuses valid gradients" begin
     θ = ComponentArray((a = 0.1, σ = 0.2))
     axs = getaxes(θ)
