@@ -1719,6 +1719,7 @@ function DataModel(
     )
     model isa Model ||
         error("DataModel expects a Model built with @Model as its first argument; got $(typeof(model)). Check the argument order: DataModel(model, df; ...).")
+    _check_serialization(serialization)
     df = _as_dataframe(df)
     primary_id = _as_symbol(primary_id)
     time_col = _as_symbol(time_col)

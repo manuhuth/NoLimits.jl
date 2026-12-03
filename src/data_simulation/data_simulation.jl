@@ -370,8 +370,6 @@ function simulate_data(
             throw(_nl_unwrap_exception(e))  # same exception as the serial path (#497)
         end
     else
-        # ponytail: EnsembleDistributed simulates serially (issue #184) — the `pmap`
-        # branch was untested and worker startup dominates a per-individual simulate.
         for i in eachindex(seeds)
             _simulate_individual!(df, dm, i, θ, re_samples, Random.Xoshiro(seeds[i]), replace_missings)
         end

@@ -464,6 +464,10 @@ end
     bad = (a = 0.3, σ = -1.0)
     @test_throws DomainError simulate_data(dm; theta_untransformed = bad, serialization = EnsembleThreads())
     @test_throws DomainError simulate_data(dm; theta_untransformed = bad)
+    # DataModel validates its serialization like every other entry point (#497)
+    @test_throws ArgumentError DataModel(
+        model, df; primary_id = :ID, time_col = :t, serialization = SciMLBase.EnsembleDistributed()
+    )
 end
 
 @testset "simulate_data dense solve inside an infusion window (#479)" begin
