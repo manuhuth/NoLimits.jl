@@ -208,8 +208,13 @@ const _UQE_FLOW_MAP_CONSTANTS = (ψ = _UQE_FLOW_MAP_θ0.ψ,)
 
     # Profile coordinate scale (conditional SE; default width is ten of them, F11).
     fq = x -> 100.0 + 0.5 * ((x[1] - 962.0) / 28.0)^2
-    @test isapprox(NoLimits._profile_auto_width(fq, [962.0], 1, 100.0, 3.0), 280.0; rtol = 1.0e-6)
-    @test NoLimits._profile_auto_width(x -> 0.0, [1.0], 1, 0.0, 3.0) == 3.0
+    @test isapprox(NoLimits._profile_coord_scale(fq, [962.0], 1, 100.0), 28.0; rtol = 1.0e-6)
+    @test NoLimits._profile_coord_scale(x -> 0.0, [1.0], 1, 0.0) === nothing
+    # A small-magnitude, steep coordinate: the probe shrinks to its scale (#462).
+    se = 3.5e-6
+    fs = x -> 0.5 * expm1((x[1] - 1.9e-4) / se)^2
+    @test isapprox(NoLimits._profile_coord_scale(fs, [1.9e-4], 1, 0.0), se; rtol = 1.0e-2)
+
     # A log-scale coordinate with transformed SE above 10 is at its support boundary:
     # natural moments become NaN instead of a draw covariance (#461).
     Vn = [1.0 0.1; 0.1 1.0e292]

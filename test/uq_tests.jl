@@ -517,6 +517,17 @@ end
         :profile_loss_tol, 1.0e-2
     )
     @test_logs NoLimits._warn_removed_profile_kw(:profile_scan_tol, nothing)
+
+    # Small-magnitude data: the profile works in standard-error units and matches the
+    # closed-form half-width σ̂ sqrt(χ²/n) (σ is held at its estimate) (#462).
+    ys = 1.0e-4 .* df.y
+    dms = DataModel(_UQ_SE1_MODEL, DataFrame(ID = df.ID, t = df.t, y = ys); primary_id = :ID, time_col = :t)
+    res_s = fit_model(dms, NoLimits.MLE())
+    θs = get_params(res_s; scale = :untransformed)
+    half = θs.σ * sqrt(quantile(Chisq(1), 0.95) / length(ys))
+    ips = get_uq_intervals(compute_uq(res_s; method = :profile); scale = :transformed, as_component = false)
+    @test isapprox(ips.lower[1], θs.a - half; atol = 1.0e-2 * half)
+    @test isapprox(ips.upper[1], θs.a + half; atol = 1.0e-2 * half)
 end
 
 @testset "UQ profile for Laplace" begin
