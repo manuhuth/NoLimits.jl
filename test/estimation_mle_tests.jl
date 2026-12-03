@@ -219,6 +219,27 @@ let
             @test res isa FitResult
         end
     end
+
+    # wrong-size or NaN constants name the parameter up front (#465)
+    @testset "constants shape and finiteness" begin
+        m = NoLimits.MLE(optim_kwargs = (; iterations = 2))
+        for bad in ((β = zeros(3),), (β = 0.0,), (σ = [0.3],))
+            err = try
+                fit_model(dm, m; constants = bad)
+            catch e
+                e
+            end
+            @test err isa ErrorException
+            @test occursin("constants.$(first(keys(bad))) must match", err.msg)
+        end
+        err = try
+            fit_model(dm, m; constants = (β = [NaN, 0.0],))
+        catch e
+            e
+        end
+        @test occursin("constants.β contains a non-finite", err.msg)
+        @test fit_model(dm, m; constants = (β = [0.2, -0.1],)) isa FitResult
+    end
 end
 
 let

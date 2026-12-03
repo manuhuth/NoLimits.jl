@@ -995,11 +995,32 @@ function _validate_fit_overrides(dm::DataModel, kwargs::NamedTuple)
             error("penalty.$(name) must be a finite, non-negative number (the penalty is quadratic regularization); got $(repr(w)).")
     end
     if !isempty(keys(constants))
+        _validate_constant_shapes(fe, constants)
         ft = get_transform(fe)
         for (i, name) in enumerate(ft.names)
             haskey(constants, name) &&
                 _validate_constant_domain(name, ft.specs[i], getfield(constants, name))
         end
+    end
+    return nothing
+end
+
+# A constant of the wrong size or with NaN otherwise fails as an unnamed DimensionMismatch
+# deep in the objective, or fits to an Inf objective (#465).
+function _validate_constant_shapes(fe::FixedEffects, constants::NamedTuple)
+    θ0 = get_θ0_untransformed(fe)
+    for name in keys(constants)
+        v = getfield(constants, name)
+        ref = getproperty(θ0, name)
+        ok = ref isa AbstractArray ? (v isa AbstractArray && length(v) == length(ref)) :
+            v isa Number
+        ok || error(
+            "constants.$(name) must match the declared parameter: expected " *
+                (ref isa AbstractArray ? "$(length(ref)) values (size $(size(ref)))" : "a scalar") *
+                ", got " * (v isa AbstractArray ? "$(length(v)) values (size $(size(v)))" : repr(v)) * "."
+        )
+        (v isa Number || eltype(v) <: Number) && !all(isfinite, v) &&
+            error("constants.$(name) contains a non-finite value ($(repr(v))). All constants must be finite.")
     end
     return nothing
 end
