@@ -289,7 +289,10 @@ function _compute_mv_residual_metrics(
     # The joint score needs every component; a partial vector has no joint density.
     if (:logscore in req) && !any(ismissing, y)
         ls = try
-            -Float64(logpdf(dist, Float64[y...]))
+            yv = Float64[y...]
+            # Same scoring as the likelihood (e.g. a SklarDist with discrete margins).
+            v = _fast_logpdf(dist, yv)
+            -Float64(v === nothing ? logpdf(dist, yv) : v)
         catch
             missing
         end

@@ -8,6 +8,7 @@ using Copulas
 using Random
 using Statistics
 using ForwardDiff
+using FiniteDifferences
 import Turing   # MCMC/VI need the Turing extension loaded (#36)
 
 @testset "Copulas.jl interop" begin
@@ -213,8 +214,20 @@ import Turing   # MCMC/VI need the Turing extension loaded (#36)
         @test_throws ArgumentError lp(
             Copulas.SklarDist(Copulas.ClaytonCopula(2, 2.0), (Normal(), Poisson(2.0))), [0.1, 2]
         )
+        gsk(ρ, l1 = 2.0, l2 = 3.0) = Copulas.SklarDist(Copulas.GaussianCopula([1 ρ; ρ 1]), (Poisson(l1), Poisson(l2)))
+        for ρ in (0.3, 0.9)
+            @test sum(exp(lp(gsk(ρ), [a, b])) for a in 0:60, b in 0:60) ≈ 1 atol = 1.0e-8
+            @test lp(gsk(ρ), [2, 3]) === lp(gsk(ρ), [2, 3])
+            fρ = r -> lp(gsk(r), [1, 4])
+            @test ForwardDiff.derivative(fρ, ρ) ≈ FiniteDifferences.central_fdm(5, 1)(fρ, ρ) rtol = 1.0e-6
+        end
         @test_throws ArgumentError lp(
-            Copulas.SklarDist(Copulas.GaussianCopula([1.0 0.3; 0.3 1.0]), (Poisson(2.0), Poisson(3.0))), [1, 2]
+            Copulas.SklarDist(
+                Copulas.GaussianCopula([1.0 0.3 0.2; 0.3 1.0 0.1; 0.2 0.1 1.0]), (Poisson(2.0), Poisson(2.0), Poisson(2.0))
+            ), [1, 1, 1]
+        )
+        @test_throws ArgumentError lp(
+            Copulas.SklarDist(Copulas.TCopula(4, [1.0 0.3; 0.3 1.0]), (Poisson(2.0), Poisson(3.0))), [1, 2]
         )
 
         drng = Xoshiro(3)
@@ -237,7 +250,6 @@ import Turing   # MCMC/VI need the Turing extension loaded (#36)
         θd = NoLimits.get_params(res_d; scale = :untransformed)
         dd = Copulas.SklarDist(Copulas.ClaytonCopula(2, θd.thc), (Poisson(θd.l1), Poisson(θd.l2)))
         @test NoLimits.get_loglikelihood(res_d) ≈ sum(lp(dd, y) for y in df_d.y) rtol = 1.0e-8
-        # Residual logscore still calls Copulas' density directly.
-        @test_broken -sum(NoLimits.get_residuals(res_d).logscore) ≈ NoLimits.get_loglikelihood(res_d)
+        @test -sum(NoLimits.get_residuals(res_d).logscore) ≈ NoLimits.get_loglikelihood(res_d)
     end
 end
