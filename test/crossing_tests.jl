@@ -187,6 +187,27 @@ end
     @test abs(g.level) > 1.0e-8
 end
 
+@testset "crossing inside one solver step (#482)" begin
+    # x = sin(t) exceeds 0.99 for 0.28 time units around t = π/2; a step can span it.
+    f!(du, u, p, t) = (du[1] = u[2]; du[2] = -u[1])
+    prob = ODEProblem(f!, [0.0, 1.0], (0.0, 10.0))
+    c = 0.99
+    fired = Ref(false)
+    ref = Ref(0.0)
+    cb = DiscreteCallback(
+        NoLimits._CrossingCondition(1, c, fired), NoLimits._CrossingAffect(1, c, ref, fired);
+        save_positions = (false, false)
+    )
+    sol = solve(prob, Tsit5(); dt = 1.0, adaptive = false, callback = cb)
+    @test fired[]
+    # coarse fixed steps: the root is only as accurate as the step interpolant
+    @test isapprox(ref[], asin(c); atol = 1.0e-2)
+    sol_d = solve(prob, Tsit5(); dt = 1.0, adaptive = false)
+    @test isapprox(NoLimits._crossing_time_from_sol(sol_d, 1, c, 10.0), ref[]; atol = 1.0e-8)
+    @test NoLimits._crossing_time_from_sol(sol_d, 1, 1.01, 10.0) == 10.0
+
+end
+
 @testset "estimation and plotting crossing values agree" begin
     dm = _crossing_dm()
     θ = get_θ0_untransformed(dm.model.fixed.fixed)
