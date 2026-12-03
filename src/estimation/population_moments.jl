@@ -33,6 +33,11 @@ fixed_re_normals(n_re::Int, n_samples::Int; rng::AbstractRNG = Random.default_rn
     rng, n_re, n_samples
 )
 
+# draw b = D^{1/2} r for sample column l — dispatched (not branched) on the shape of
+# D^{1/2}: a vector (diagonal, independent REs) or a matrix (Cholesky factor).
+@inline _ens_draw(Dh::AbstractMatrix, R, l) = Dh * view(R, :, l)
+@inline _ens_draw(Dh::AbstractVector, R, l) = Dh .* view(R, :, l)
+
 """
     ensemble_moments(simulate, θu, re_half, R) -> (μ, Σ)
 
@@ -44,19 +49,19 @@ over the random-effect distribution.
 - `re_half(θu)`: maps the current parameters to `D^{1/2}` — either a length-`n_re`
   vector (interpreted as the diagonal of `D^{1/2}`, i.e. independent random effects)
   or an `n_re × n_re` matrix (a Cholesky/matrix square root for correlated effects).
-- `R`: the fixed `n_re × n_samples` draw matrix from [`fixed_re_normals`](@ref).
+- `R`: the fixed `n_re × n_samples` draw matrix from [`fixed_re_normals`](@ref),
+  with at least two sample columns.
 
 Returns vectors `μ` and `Σ` (unbiased sample variance, `1/(n_s-1)`). Fully compatible
 with ForwardDiff through `θu`.
 """
-# draw b = D^{1/2} r for sample column l — dispatched (not branched) on the shape of
-# D^{1/2}: a vector (diagonal, independent REs) or a matrix (Cholesky factor).
-@inline _ens_draw(Dh::AbstractMatrix, R, l) = Dh * view(R, :, l)
-@inline _ens_draw(Dh::AbstractVector, R, l) = Dh .* view(R, :, l)
-
 function ensemble_moments(simulate, θu, re_half, R::AbstractMatrix)
-    Dh = re_half(θu)
     n_s = size(R, 2)
+    n_s >= 2 || throw(ArgumentError("ensemble_moments: `R` must have at least two sample columns."))
+    Dh = re_half(θu)
+    n_re = size(R, 1)
+    (size(Dh) == (n_re,) || size(Dh) == (n_re, n_re)) ||
+        throw(ArgumentError("ensemble_moments: `re_half` must return a length-$(n_re) vector or a $(n_re)×$(n_re) matrix for the $(n_re) rows of `R`; got size $(size(Dh))."))
     # single-pass Welford accumulation: O(n_time) memory (not O(n_samples·n_time)),
     # numerically stable, and ForwardDiff-compatible (in-place dual accumulators).
     y1 = simulate(θu, _ens_draw(Dh, R, 1))
@@ -75,7 +80,7 @@ function ensemble_moments(simulate, θu, re_half, R::AbstractMatrix)
             M2[j] += d * (y[j] - μ[j])
         end
     end
-    Σ = n_s > 1 ? M2 ./ (n_s - 1) : zero(M2)
+    Σ = M2 ./ (n_s - 1)
     return μ, Σ
 end
 
@@ -119,7 +124,7 @@ and directly informs the random-effect SDs in `re_half`.
 
 # Keyword arguments
 - `simulate`, `re_half`, `samples`: passed to [`ensemble_moments`](@ref) (`samples` is
-  the fixed draw matrix from [`fixed_re_normals`](@ref)).
+  the fixed draw matrix from [`fixed_re_normals`](@ref), with at least two columns).
 - `mean`: observed population-mean time series (omit for a variance-only SCSH term);
   `sd_mean`: its noise SD (scalar or per-time vector; typically from experimental
   replicates). Required iff `mean` is supplied.
@@ -151,6 +156,17 @@ function population_moment_term(;
         error("population_moment_term: `mean` is empty; supply at least one observed time point or omit it.")
     has_var && isempty(var) &&
         error("population_moment_term: `var` is empty; supply at least one observed time point or omit it.")
+    for (name, sd) in ((:sd_mean, sd_mean), (:sd_var, sd_var))
+        sd === nothing && continue
+        all(s -> isfinite(s) && s > 0, sd) ||
+            throw(ArgumentError("population_moment_term: `$(name)` must be finite and strictly positive."))
+    end
+    has_var && !all(v -> isfinite(v) && v >= 0, var) &&
+        throw(ArgumentError("population_moment_term: `var` must be finite and nonnegative."))
+    all(v -> isfinite(v) && v >= 0, meas_var) ||
+        throw(ArgumentError("population_moment_term: `meas_var` must be finite and nonnegative."))
+    size(samples, 2) >= 2 ||
+        throw(ArgumentError("population_moment_term: `samples` must have at least two sample columns."))
     return function pop_moment_nll(θu)
         μ, Σ = ensemble_moments(simulate, θu, re_half, samples)
         nll = zero(eltype(μ))

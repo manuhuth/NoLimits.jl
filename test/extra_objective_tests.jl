@@ -208,6 +208,11 @@ end
         (θ, b) -> b[1] < 0 ? [b[1]] : [b[1], 999.0], nothing, θ -> [1.0], R
     )
     @test ensemble_moments((θ, b) -> [b[1]], nothing, θ -> [1.0], R) isa Tuple
+    @test ensemble_moments(sim, nothing, θ -> [1.0;;], R) ==
+        ensemble_moments(sim, nothing, θ -> [1.0], R)
+    @test_throws ArgumentError ensemble_moments(sim, nothing, θ -> [1.0], zeros(2, 2))
+    @test_throws ArgumentError ensemble_moments(sim, nothing, θ -> ones(1, 2), zeros(2, 2))
+    @test_throws ArgumentError ensemble_moments(sim, nothing, θ -> [1.0], R[:, 1:1])
 
     # Prediction/observation and noise lengths must line up; a prefix is not scored.
     @test_throws ErrorException population_moment_term(
@@ -230,4 +235,18 @@ end
         simulate = sim, re_half = θ -> [1.0], samples = R,
         mean = [0.0, 0.0], sd_mean = [1.0, 1.0]
     )(nothing) isa Real
+
+    moment_term(; samples = R, kwargs...) =
+        population_moment_term(; simulate = sim, re_half = θ -> [1.0], samples, kwargs...)
+    for sd in (0.0, -1.0, Inf, [1.0, NaN])
+        @test_throws ArgumentError moment_term(mean = [0.0, 0.0], sd_mean = sd)
+        @test_throws ArgumentError moment_term(var = [1.0, 1.0], sd_var = sd)
+    end
+    @test_throws ArgumentError moment_term(var = [-1.0, 1.0], sd_var = 1.0)
+    @test_throws ArgumentError moment_term(var = [1.0, 1.0], sd_var = 1.0, meas_var = -1.0)
+    for n in 0:1
+        @test_throws ArgumentError moment_term(
+            samples = R[:, 1:n], mean = [0.0, 0.0], sd_mean = 1.0
+        )
+    end
 end
