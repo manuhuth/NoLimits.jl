@@ -50,7 +50,7 @@ ms = NoLimits.Multistart(;
 )
 ```
 
-- `screening` - Phase-1 screening criterion (see [Two-Phase Workflow](#two-phase-workflow)). `:prior_mean` (default) evaluates each candidate at η = 0; `:ebe` runs a short empirical-Bayes optimization (capped at `ebe_maxiters` iterations) before scoring.
+- `screening` - Phase-1 screening criterion (see [Two-Phase Workflow](#two-phase-workflow)). `:prior_mean` (default) evaluates each candidate with the random effects at their prior means; `:ebe` runs a short empirical-Bayes optimization (capped at `ebe_maxiters` iterations) before scoring.
 - `ebe_maxiters` - maximum inner EB iterations per candidate when `screening=:ebe`. Default `30`.
 - `progress` - enables or disables the progress bar. Default `true`.
 
@@ -58,7 +58,7 @@ ms = NoLimits.Multistart(;
 
 `Multistart` uses a two-phase approach to avoid running full optimizations from all sampled candidates:
 
-**Phase 1 - Screening.** All `n_draws_requested` candidates are evaluated cheaply by computing the marginal log-likelihood at η = 0 (no random-effects perturbation) using a pre-compiled ODE and covariate cache. Candidates are ranked by this screening log-likelihood and the top `n_draws_used` are selected via a partial sort - no full optimization is performed during this phase.
+**Phase 1 - Screening.** All `n_draws_requested` candidates are evaluated cheaply by computing the observation log-likelihood with the random effects at their prior means (no random-effects optimization) using a pre-compiled ODE and covariate cache. Candidates are ranked by this screening log-likelihood and the top `n_draws_used` are selected via a partial sort - no full optimization is performed during this phase.
 
 **Phase 2 - Optimization.** The selected `n_draws_used` candidates are passed to the wrapped fitting method as independent starting points. Each run produces a full `FitResult`. The run with the best final objective is returned as the best result.
 
@@ -80,35 +80,34 @@ At the start of each `fit_model` call, a summary is logged:
 - `candidates` - total starting points generated (= `n_draws_requested`, after any automatic adjustment).
 - `selected` - candidates forwarded to full optimization (= `n_draws_used`).
 - `varying` - names of parameters whose values differ across starts (those with a prior or an entry in `dists`).
-- `best_screening_ll` / `worst_screening_ll` - log-likelihood range of the selected candidates at η = 0. Omitted when screening is skipped (`candidates == selected`) or when all candidates produce non-finite likelihoods.
+- `best_screening_ll` / `worst_screening_ll` - log-likelihood range of the selected candidates with the random effects at their prior means. Omitted when screening is skipped (`candidates == selected`) or when all candidates produce non-finite likelihoods.
 
 ### Screening and Method Direction
 
-Screening always ranks candidates by the marginal log-likelihood (higher is better). This is the correct direction for every supported method:
+Screening ranks candidates by the screening log-likelihood (higher is better) for every method. Starting MCMC from a high-likelihood region also improves early mixing.
 
-- **MLE / MAP / Laplace / MCEM / SAEM / VI** - all internally minimize the negative log-likelihood (or a penalized variant). Selecting candidates with the highest screening LL puts the optimizer in the most promising region.
-- **MCMC** - though MCMC does not optimize, starting from a high-likelihood region improves early mixing and reduces warm-up cost.
-
-No sign adjustment is made per-method; the screening criterion is uniform.
+Screening uses `constants` but ignores `penalty`, `constants_re`, priors and `extra_objective`. For models without random effects, `screening=:ebe` scores the observation log-likelihood, as `:prior_mean` does.
 
 ## How Starts Are Built
 
 Starting points are constructed as follows:
 
-- **Start 1** is always the model's default initial fixed-effect values (obtained via `get_θ0_untransformed`).
+- **Start 1** is always the model's default initial fixed-effect values (it counts towards `n_draws_requested`, so `n_draws_requested - 1` candidates are sampled) (obtained via `get_θ0_untransformed`).
 - **Subsequent starts** are sampled independently for each parameter, drawing from:
   - the distribution specified in `ms.dists` for that parameter name, if provided;
   - the fixed-effect prior, if one is defined;
   - otherwise, the parameter retains its default value across all starts.
 
-Sampling distributions are bounded to the natural-scale bounds of each parameter before drawing, whether they come from `dists` or from a prior: a univariate distribution that puts mass outside the bounds is truncated to them, and a multivariate one is replaced by its per-coordinate truncated marginals (dropping the joint correlation). Both cases emit a warning naming the parameter and its bounds. If a distribution has no mass at all inside the bounds, an error is raised before fitting begins, as is any sampled value that still violates its bounds.
+Sampling distributions are bounded to the natural-scale bounds of each parameter before drawing, whether they come from `dists` or from a prior: a univariate distribution that puts mass outside the bounds is truncated to them, and a multivariate one is replaced by its per-coordinate truncated marginals (dropping the joint correlation). Both cases emit a warning naming the parameter and its bounds. If a distribution has no mass at all inside the bounds, an error is raised before fitting begins, as is any sampled value that still violates its bounds. If no parameter has a distribution, a warning says that all candidates equal the initial values.
 
 ## Distribution Inputs
 
 The `dists` argument is a `NamedTuple` keyed by fixed-effect names. The expected distribution type depends on the parameter structure:
 
 - **Scalar parameters**: a univariate distribution (e.g., `Normal(...)`).
-- **Vector or matrix parameters**: either a single multivariate/matrix-variate distribution, or an array of element-wise univariate distributions.
+- **Vector or matrix parameters**: either a single multivariate/matrix-variate distribution, or an array of element-wise univariate distributions with the shape of the parameter (entries may be `nothing` to keep the initial value).
+
+Other entries raise an error naming the parameter. Sampled starts are checked for finiteness and bounds only, not for block constraints such as the simplex of a `ProbabilityVector`.
 
 For square-matrix parameters, `Multistart` symmetrizes the sampled matrix and applies a small diagonal perturbation if needed to ensure numerical stability.
 
@@ -117,7 +116,7 @@ For square-matrix parameters, `Multistart` symmetrizes the sampled matrix and ap
 Two sampling strategies are available:
 
 - **`sampling=:random`** - Draws are taken directly from the specified distributions.
-- **`sampling=:lhs`** - Latin Hypercube Sampling is used when the distribution supports quantile-based inversion, producing more uniform coverage of the parameter space. For distributions where a direct LHS quantile path is unavailable, the method falls back to random draws.
+- **`sampling=:lhs`** - Latin Hypercube Sampling is used when the distribution supports quantile-based inversion, producing more uniform coverage of the parameter space. A multivariate normal distribution is sampled by stratifying standard-normal scores and mapping them through the Cholesky factor of its covariance, so its correlation is kept. For distributions where a direct LHS quantile path is unavailable, the method falls back to random draws.
 
 ## Requested vs. Used Draws
 
@@ -134,20 +133,14 @@ Setting `n_draws_requested == n_draws_used` disables screening: all candidates p
 
 ## Scoring and Best-Run Selection
 
-After all fits complete, successful runs are ranked by the following scoring rule:
-
-1. The objective value from `get_objective`, if finite.
-2. Otherwise, the negative log-likelihood from `-get_loglikelihood`, if finite.
-3. Otherwise, `Inf` (effectively deprioritizing the run).
-
-The run with the lowest score is selected as the best result:
+After all fits complete, each successful run is scored by its objective from `get_objective`. `SAEM` and `MCEM` report the final Monte Carlo estimate of the Q-function and `VI` the final ELBO; both are maximized, so their objective is negated for the score. A non-finite objective scores `Inf`. The run with the lowest score is selected as the best result:
 
 ```julia
 best = get_multistart_best(res_ms)
 best_idx = get_multistart_best_index(res_ms)
 ```
 
-If all runs fail, `Multistart` raises an error reporting the first recorded failure.
+If some runs throw, a warning gives their number; the errors are available from `get_multistart_errors`. If all runs throw, `Multistart` raises an error listing the distinct errors. If no run reaches a finite objective, a warning says that the returned best run is not an estimate.
 
 ## Parallelism and RNG Behavior
 
@@ -169,7 +162,7 @@ Each start always receives its own internally spawned child RNG, so threaded sta
 
 All fit keywords are forwarded to the wrapped method, with one exception:
 
-- **`theta_0_untransformed`** is ignored (with a warning), because `Multistart` manages starting points internally.
+- **`theta_0_untransformed`** is kept as an additional start 1 that bypasses screening, so `n_draws_used + 1` fits run.
 
 All other keywords - such as `constants`, `constants_re`, `ode_args`, `ode_kwargs`, `serialization`, and `store_data_model` - are passed through unchanged.
 
@@ -181,7 +174,7 @@ The `MultistartFitResult` provides detailed access to both successful and failed
 ok_runs    = get_multistart_results(res_ms)
 ok_starts  = get_multistart_starts(res_ms)
 
-failed_runs   = get_multistart_failed_results(res_ms)
+failed_runs   = get_multistart_failed_results(res_ms)   # one `nothing` per failed run
 failed_starts = get_multistart_failed_starts(res_ms)
 failed_errors = get_multistart_errors(res_ms)
 
@@ -189,7 +182,7 @@ best_run = get_multistart_best(res_ms)
 best_idx = get_multistart_best_index(res_ms)
 ```
 
-The whole post-processing surface also works directly on a `MultistartFitResult`, dispatching to the best run:
+Post-processing also works directly on a `MultistartFitResult`, also in the `f(dm, res_ms)` form, dispatching to the best run:
 
 ```julia
 theta_best = get_params(res_ms; scale=:untransformed)
@@ -202,7 +195,7 @@ pred        = predict(res_ms, dm; re_mode=:population)
 fig         = plot_fits(res_ms)
 ```
 
-This covers the accessors, `summarize`, `compute_uq`, `get_residuals`, `predict`, `complete_data_loglikelihood`, `get_marginal_likelihood`, `compute_shrinkage`, and every `plot_*` function. `get_multistart_best(res_ms)` is still available whenever the underlying `FitResult` itself is needed, for example to pass one run to a function that takes several fits.
+This covers the accessors, `summarize`, `compute_uq`, `get_residuals`, `predict`, `complete_data_loglikelihood`, `get_marginal_likelihood`, `compute_shrinkage`, `compare_parameters`, and every `plot_*` function. `get_multistart_best(res_ms)` is still available whenever the underlying `FitResult` itself is needed.
 
 ## Example: Fixed-Effects MLE with Screening
 
@@ -224,7 +217,7 @@ model = @Model begin
     end
 
     @formulas begin
-        y ~ Laplace(a, sigma)
+        y ~ Distributions.Laplace(a, sigma)
     end
 end
 
@@ -307,7 +300,7 @@ res_ms = fit_model(
 )
 
 posterior = get_variational_posterior(res_ms)
-objective = get_objective(res_ms)   # final ELBO of the best run
+objective = get_objective(res_ms)   # final ELBO of the best run (the highest)
 ```
 
 ## Optional: MCMC with Multistart (Supported, Usually Not Recommended)

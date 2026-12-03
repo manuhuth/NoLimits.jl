@@ -31,7 +31,8 @@ fully optimized.
   fixed-effect name. Parameters without an entry use their prior, if available. Both are
   bounded to the parameter's declared natural-scale bounds before sampling (truncation,
   or per-coordinate truncated marginals for a multivariate distribution), with a warning.
-- `n_draws_requested::Int = 100`: number of candidate starting points to sample.
+- `n_draws_requested::Int = 100`: number of candidate starting points, including the
+  model's initial values (candidate 1), so `n_draws_requested - 1` candidates are sampled.
 - `n_draws_used::Int = 50`: number of candidates to fully optimize after screening.
 - `sampling::Symbol = :random`: sampling strategy for starting points: `:random` or `:lhs`
   (Latin hypercube sampling).
@@ -48,6 +49,8 @@ fully optimized.
   - `:ebe` — for each candidate θ, first computes per-individual Empirical Bayes Estimates
     (EBEs) by maximizing the joint log-density (observation ll + RE prior), then uses the
     resulting joint log-density as the screening score. More accurate but slower.
+  Without random effects both screenings score the observation log-likelihood. Screening
+  ignores `penalty`, `constants_re`, priors and `extra_objective`; `constants` are applied.
 - `ebe_maxiters::Int = 30`: maximum inner-optimization iterations per individual when
   `screening = :ebe`. Lower values trade accuracy for speed.
 
@@ -79,10 +82,10 @@ Use the accessor functions to retrieve individual components:
 [`get_multistart_failed_starts`](@ref), [`get_multistart_best_index`](@ref),
 [`get_multistart_best`](@ref).
 
-All post-processing (`summarize`, `compute_uq`, `get_residuals`, `predict`,
-`complete_data_loglikelihood`, `get_marginal_likelihood`, `compute_shrinkage`, every
-`plot_*` function, ...) accepts a `MultistartFitResult` directly and acts on the best
-run. [`get_multistart_best`](@ref) is still available when the underlying
+Post-processing (`summarize`, `compute_uq`, `get_residuals`, `predict`,
+`complete_data_loglikelihood`, `get_marginal_likelihood`, `compute_shrinkage`,
+`compare_parameters`, every `plot_*` function, ...) accepts a `MultistartFitResult`
+directly, also in the `f(dm, res)` form, and acts on the best run. [`get_multistart_best`](@ref) is still available when the underlying
 [`FitResult`](@ref) itself is needed.
 """
 struct MultistartFitResult{M, R, RE, S, E, B}
@@ -109,6 +112,13 @@ function Multistart(;
     )
     sampling = _as_symbol(sampling)
     screening = _as_symbol(screening)
+    dists = _as_namedtuple(dists)
+    dists isa NamedTuple ||
+        error("Multistart: dists must be a NamedTuple (or Dict) keyed by fixed-effect name; got $(typeof(dists)).")
+    for (k, d) in Base.pairs(dists)
+        _valid_ms_dist(d) ||
+            error("Multistart: dists entry $(k) must be a Distribution or an array of univariate Distributions (entries may be `nothing`); got $(repr(d)).")
+    end
     # `0` used to be accepted and then silently expanded to `n_draws_used` (#220).
     n_draws_requested < 1 &&
         error("n_draws_requested must be >= 1 (it is the number of candidate starting points to sample); got $(n_draws_requested).")
@@ -118,10 +128,13 @@ function Multistart(;
         error("screening must be :prior_mean or :ebe.")
     ebe_maxiters < 1 && error("ebe_maxiters must be ≥ 1.")
     return Multistart(
-        _as_namedtuple(dists), n_draws_requested, n_draws_used, sampling, serialization, rng,
+        dists, n_draws_requested, n_draws_used, sampling, serialization, rng,
         progress, screening, ebe_maxiters
     )
 end
+
+_valid_ms_dist(d) = d isa Distribution ||
+    (d isa AbstractArray && all(x -> x === nothing || x isa UnivariateDistribution, d))
 
 function _lhs_unit(n::Int, rng::AbstractRNG)
     u = ((0:(n - 1)) .+ rand(rng, n)) ./ n
@@ -136,6 +149,14 @@ end
 
 function _lhs_draws_array(dist, n::Int, rng::AbstractRNG, size_hint)
     total = length(size_hint)
+    # Stratify standard-normal scores and map them through the Cholesky factor, so the
+    # correlation is kept.
+    if dist isa Distributions.AbstractMvNormal && length(dist) == total
+        L = cholesky(Symmetric(Matrix(cov(dist)))).L
+        z = [_lhs_draws_univariate(Normal(), n, rng) for _ in 1:total]
+        μ = mean(dist)
+        return Any[reshape(μ .+ L * [z[j][i] for j in 1:total], size(size_hint)) for i in 1:n]
+    end
     m1 = _laplace_marginal_mvnormal(dist, 1)
     m1 === nothing && return nothing
     draws = [Vector{Any}(undef, n) for _ in 1:total]
@@ -308,9 +329,10 @@ function _bound_dist(name::Symbol, p, value, lo, hi, source::AbstractString, war
             _truncate_to_bounds(name, p[j], _bound_at(lo, j), _bound_at(hi, j))
                 for j in eachindex(p)
         ]
-        any(j -> out[j] !== p[j], eachindex(p)) &&
-            _warn_bounded(warn, name, source, lo, hi, false)
-        return out
+        any(j -> out[j] !== p[j], eachindex(p)) || return p
+        _warn_bounded(warn, name, source, lo, hi, false)
+        # keep the array shape: a matrix parameter needs a matrix of distributions
+        return reshape(out, size(p))
     end
     if value isa Number
         out = _truncate_to_bounds(name, p, lo, hi)
@@ -350,6 +372,8 @@ function _collect_param_dists(
             (hasproperty(priors, name) ? getfield(priors, name) : Priorless())
         p isa Priorless && continue
         source = user ? "supplied" : "prior-derived"
+        user && getproperty(θ0_u, name) isa Number && !(p isa UnivariateDistribution) &&
+            error("Multistart: dists entry $(name) is for a scalar parameter and must be a univariate Distribution; got $(typeof(p)).")
         push!(
             pairs,
             name => _bound_dist(
@@ -567,6 +591,9 @@ function _multistart_screen(
     # The EBE screen optimizes one η per individual, which cannot represent an
     # individual that spans several levels of a grouping column; fall back to the
     # prior-mean screen there instead of scoring a different model (#226).
+    # Without random effects the EBE score has no observation term; the prior-mean
+    # screen is the observation log-likelihood, which is what :ebe means there.
+    screening == :ebe && !_has_random_effects(dm) && (screening = :prior_mean)
     if screening == :ebe && _has_crossed_individuals(dm)
         @warn "Multistart: screening=:ebe does not support crossed random-effect designs (an individual spans several levels); using prior-mean screening instead."
         screening = :prior_mean
@@ -640,7 +667,8 @@ get_multistart_starts(res::MultistartFitResult) = res.starts_ok
 """
     get_multistart_failed_results(res::MultistartFitResult) -> Vector
 
-Return any partially-computed `FitResult` objects from failed multistart runs.
+Return one `nothing` per failed multistart run (no partial result is kept), aligned with
+[`get_multistart_failed_starts`](@ref) and [`get_multistart_errors`](@ref).
 """
 get_multistart_failed_results(res::MultistartFitResult) = res.results_err
 
@@ -691,6 +719,8 @@ function fit_model(ms::Multistart, dm::DataModel, method::FittingMethod, args...
     n_used = min(ms.n_draws_used, n_req)
     varied = collect(keys(_collect_param_dists(dm, ms; warn = false, constants = constants)))
     varied_str = isempty(varied) ? "none" : join(string.(varied), ", ")
+    isempty(varied) && n_req > 1 &&
+        @warn "Multistart: no parameter has a sampling distribution (dists or prior), so all $(n_req) candidates equal the initial values."
 
     if n_req > n_used
         starts, screen_scores = _multistart_screen(
@@ -778,8 +808,12 @@ function fit_model(ms::Multistart, dm::DataModel, method::FittingMethod, args...
             push!(scores_ok, _multistart_score(res))
         end
     end
-    isempty(results_ok) &&
-        error("All multistart runs failed. First error: $(errors_err[1])")
+    if isempty(results_ok)
+        msgs = unique(first(sprint(showerror, e), 300) for e in errors_err)
+        error("All $(n_starts) multistart runs failed. Distinct errors:\n" * join(msgs, "\n"))
+    end
+    isempty(errors_err) ||
+        @warn "Multistart: $(length(errors_err)) of $(n_starts) starts threw an error; see get_multistart_errors."
     all(!isfinite, scores_ok) &&
         @warn "Multistart: no start reached a finite objective; the returned best run is not an estimate."
     best_idx = findmin(scores_ok)[2]
@@ -802,7 +836,8 @@ const MULTISTART_FORWARDED_FUNCTIONS = (
     :get_variational_distributions,
     :summarize, :compute_uq, :compute_shrinkage, :complete_data_loglikelihood,
     :predict, :reestimate_ebes, :sample_random_effects, :sample_posterior,
-    :identifiability_report,
+    :identifiability_report, :complete_data_loglikelihood_per_individual,
+    :get_random_effect_distribution, :get_re_covariate_usage,
 )
 
 for f in MULTISTART_FORWARDED_FUNCTIONS
@@ -814,10 +849,29 @@ end
 get_method(res::MultistartFitResult) = res.method
 
 # Forms that take the DataModel first and the fit second.
-function complete_data_loglikelihood(dm::DataModel, res::MultistartFitResult; kwargs...)
-    return complete_data_loglikelihood(dm, get_multistart_best(res); kwargs...)
+for f in (
+        :complete_data_loglikelihood, :get_loglikelihood_quadrature, :get_random_effects,
+        :get_loglikelihood, :get_laplace_random_effects, :sample_random_effects,
+        :reestimate_ebes, :complete_data_loglikelihood_per_individual,
+    )
+    @eval function $f(dm::DataModel, res::MultistartFitResult, args...; kwargs...)
+        return $f(dm, get_multistart_best(res), args...; kwargs...)
+    end
 end
 
-function get_loglikelihood_quadrature(dm::DataModel, res::MultistartFitResult; kwargs...)
-    return get_loglikelihood_quadrature(dm, get_multistart_best(res); kwargs...)
+_ms_best(res::FitResult) = res
+_ms_best(res::MultistartFitResult) = get_multistart_best(res)
+function compare_parameters(
+        f1::Union{FitResult, MultistartFitResult},
+        frest::Union{FitResult, MultistartFitResult}...; kwargs...
+    )
+    return compare_parameters(_ms_best(f1), map(_ms_best, frest)...; kwargs...)
+end
+
+function Base.show(io::IO, res::MultistartFitResult)
+    best = _nl_fmt_compact_value(get_objective(get_multistart_best(res)))
+    return print(
+        io, "MultistartFitResult(method=$(_nl_method_name(res.method)), runs_ok=$(length(res.results_ok)), ",
+        "runs_failed=$(length(res.errors_err)), best_index=$(res.best_idx), best_objective=$(best))"
+    )
 end
