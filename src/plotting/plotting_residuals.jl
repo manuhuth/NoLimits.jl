@@ -483,7 +483,8 @@ Compute residuals for each observation and return a `DataFrame`.
 - `randomize_discrete::Bool = true`: randomize PIT values for discrete outcomes and for
   censored outcomes at a censoring bound.
 - `cdf_fallback_mc::Int = 0`: MC samples for CDF approximation with non-analytic distributions.
-- `ode_args::Tuple = ()`, `ode_kwargs::NamedTuple = NamedTuple()`: forwarded to ODE solver.
+- `ode_args::Tuple`, `ode_kwargs::NamedTuple`: forwarded to the ODE solver. With a fit
+  result they default to the values the fit used, otherwise to `()` and `NamedTuple()`.
 - `mcmc_draws::Int = 1000`, `mcmc_warmup`: MCMC draw settings.
 - `mcmc_quantiles::Vector = [5, 95]`: percentiles for MCMC residual uncertainty bands.
 - `rng::AbstractRNG = Xoshiro(42)`: random-number generator. A fresh generator with
@@ -548,8 +549,8 @@ function get_residuals(
         fitted_stat = mean,
         randomize_discrete::Bool = true,
         cdf_fallback_mc::Int = 0,
-        ode_args::Tuple = (),
-        ode_kwargs::Union{NamedTuple, AbstractDict} = NamedTuple(),
+        ode_args::Union{Nothing, Tuple} = nothing,
+        ode_kwargs::Union{Nothing, NamedTuple, AbstractDict} = nothing,
         mcmc_draws::Int = 1000,
         mcmc_warmup::Union{Nothing, Int} = nothing,
         mcmc_quantiles::Vector{<:Real} = [5, 95],
@@ -558,7 +559,8 @@ function get_residuals(
     )
     params = _as_namedtuple(params)
     constants_re = _as_namedtuple(constants_re)
-    ode_kwargs = _as_namedtuple(ode_kwargs)
+    ode_args = _resolve_fit_kw(res, ode_args, :ode_args, ())
+    ode_kwargs = _as_namedtuple(_resolve_fit_kw(res, ode_kwargs, :ode_kwargs, NamedTuple()))
     dm = _get_dm(res, dm)
     # Residuals of a fit whose objective is not finite are meaningless and used to fail
     # with an unrelated internal error from a NaN parameter vector (#212).
@@ -980,6 +982,7 @@ entry per outcome component. Extra keyword arguments are forwarded to
 - `constants_re::NamedTuple = NamedTuple()`: fix random-effect levels on the natural scale.
 - `marginal_draws::Int = 100`: Monte Carlo draws for `re_mode = :marginal`.
 - `reestimate_kwargs::NamedTuple = NamedTuple()`: forwarded to [`reestimate_ebes`](@ref).
+- `ode_args`, `ode_kwargs`: forwarded to the ODE solver; default to the values the fit used.
 - `rng::AbstractRNG = Xoshiro(42)`: random source for `:marginal`. A fresh generator
   with this fixed seed is created per call, so repeated calls draw the same values.
 """
@@ -991,13 +994,14 @@ function predict(
         marginal_draws::Int = 100,
         reestimate_kwargs::Union{NamedTuple, AbstractDict} = NamedTuple(),
         rng::AbstractRNG = _default_rng(),
-        ode_args::Tuple = (),
-        ode_kwargs::Union{NamedTuple, AbstractDict} = NamedTuple(),
+        ode_args::Union{Nothing, Tuple} = nothing,
+        ode_kwargs::Union{Nothing, NamedTuple, AbstractDict} = nothing,
         kwargs...
     )
     constants_re = _as_namedtuple(constants_re)
     reestimate_kwargs = _as_namedtuple(reestimate_kwargs)
-    ode_kwargs = _as_namedtuple(ode_kwargs)
+    ode_args = _resolve_fit_kw(res, ode_args, :ode_args, ())
+    ode_kwargs = _as_namedtuple(_resolve_fit_kw(res, ode_kwargs, :ode_kwargs, NamedTuple()))
     re_mode = _as_symbol(re_mode)
     # t0 is baked into every individual's tspan at DataModel construction, so a
     # dm_new built with a different t0 silently integrates from the wrong start (#148).

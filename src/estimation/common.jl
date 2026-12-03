@@ -2725,20 +2725,21 @@ For model comparison across random-effect methods use
 
 # Keyword Arguments
 - `constants_re::NamedTuple = NamedTuple()`: random effects fixed at given values.
-- `ode_args::Tuple = ()`: additional positional arguments for the ODE solver.
-- `ode_kwargs::NamedTuple = NamedTuple()`: additional keyword arguments for the ODE solver.
+- `ode_args::Tuple`: additional positional arguments for the ODE solver (default: the fit's).
+- `ode_kwargs::NamedTuple`: additional keyword arguments for the ODE solver (default: the fit's).
 - `serialization = EnsembleThreads()`: parallelisation strategy.
 """
 function get_loglikelihood(
         dm::DataModel,
         res::FitResult;
         constants_re::Union{NamedTuple, AbstractDict} = NamedTuple(),
-        ode_args::Tuple = (),
-        ode_kwargs::Union{NamedTuple, AbstractDict} = NamedTuple(),
+        ode_args::Union{Nothing, Tuple} = nothing,
+        ode_kwargs::Union{Nothing, NamedTuple, AbstractDict} = nothing,
         serialization::SciMLBase.EnsembleAlgorithm = EnsembleThreads()
     )
     constants_re = _as_namedtuple(constants_re)
-    ode_kwargs = _as_namedtuple(ode_kwargs)
+    ode_args = _resolve_fit_kw(res, ode_args, :ode_args, ())
+    ode_kwargs = _as_namedtuple(_resolve_fit_kw(res, ode_kwargs, :ode_kwargs, NamedTuple()))
     constants_re = _res_constants_re(res, constants_re)
     θu = get_params(res; scale = :untransformed)
     if get_result(res) isa FrequentistResult || get_result(res) isa MAPResult
@@ -2793,12 +2794,11 @@ end
 function get_loglikelihood(
         res::FitResult;
         constants_re::Union{NamedTuple, AbstractDict} = NamedTuple(),
-        ode_args::Tuple = (),
-        ode_kwargs::Union{NamedTuple, AbstractDict} = NamedTuple(),
+        ode_args::Union{Nothing, Tuple} = nothing,
+        ode_kwargs::Union{Nothing, NamedTuple, AbstractDict} = nothing,
         serialization::SciMLBase.EnsembleAlgorithm = EnsembleThreads()
     )
     constants_re = _as_namedtuple(constants_re)
-    ode_kwargs = _as_namedtuple(ode_kwargs)
     dm = get_data_model(res)
     dm === nothing &&
         error("This fit result does not store a DataModel; call get_loglikelihood(dm, res) instead.")

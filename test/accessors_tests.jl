@@ -150,3 +150,19 @@ end
     marg = NL.predict(res, nd; re_mode = :marginal, marginal_draws = 400)
     @test isapprox(marg.prediction, pop.prediction; atol = 0.15)
 end
+
+@testset "Post-fit accessors default to the fit's ODE settings (F18)" begin
+    crude = (abstol = 0.1, reltol = 0.1)
+    res = fit_model(
+        fx_ode_dm(), NL.Laplace(; optim_kwargs = (maxiters = 1,)); ode_kwargs = crude
+    )
+    df = fx_ode_df()
+    p_fit = NL.predict(res, df).prediction
+    @test p_fit == NL.predict(res, df; ode_kwargs = crude).prediction
+    @test p_fit != NL.predict(res, df; ode_kwargs = NamedTuple()).prediction
+    @test NL.get_residuals(res; residuals = [:raw]).fitted ==
+        NL.get_residuals(res; residuals = [:raw], ode_kwargs = crude).fitted
+    ll = NL.get_loglikelihood(res)
+    @test ll == NL.get_loglikelihood(res; ode_kwargs = crude)
+    @test ll != NL.get_loglikelihood(res; ode_kwargs = NamedTuple())
+end

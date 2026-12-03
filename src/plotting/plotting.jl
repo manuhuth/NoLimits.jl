@@ -1252,7 +1252,8 @@ plotting. Pass the returned [`PlotCache`](@ref) to `plot_fits` via the `cache` k
 - `params::NamedTuple = NamedTuple()`: fixed-effect overrides applied before caching.
 - `constants_re::NamedTuple = NamedTuple()`: random-effect constants.
 - `cache_obs_dists::Bool = false`: also pre-compute observation distributions.
-- `ode_args::Tuple = ()`, `ode_kwargs::NamedTuple = NamedTuple()`: forwarded to the ODE solver.
+- `ode_args::Tuple`, `ode_kwargs::NamedTuple`: forwarded to the ODE solver. With a fit
+  result they default to the values the fit used, otherwise to `()` and `NamedTuple()`.
 - `mcmc_draws::Int = 1000`: number of MCMC draws to use for chain-based fits.
 - `mcmc_warmup::Union{Nothing, Int} = nothing`: warm-up count override for MCMC.
 - `rng::AbstractRNG = Xoshiro(42)`: random-number generator. A fresh generator with
@@ -1264,15 +1265,16 @@ function build_plot_cache(
         params::Union{NamedTuple, AbstractDict} = NamedTuple(),
         constants_re::Union{NamedTuple, AbstractDict} = NamedTuple(),
         cache_obs_dists::Bool = false,
-        ode_args::Tuple = (),
-        ode_kwargs::Union{NamedTuple, AbstractDict} = NamedTuple(),
+        ode_args::Union{Nothing, Tuple} = nothing,
+        ode_kwargs::Union{Nothing, NamedTuple, AbstractDict} = nothing,
         mcmc_draws::Int = 1000,
         mcmc_warmup::Union{Nothing, Int} = nothing,
         rng::AbstractRNG = _default_rng()
     )
     params = _as_namedtuple(params)
     constants_re = _as_namedtuple(constants_re)
-    ode_kwargs = _as_namedtuple(ode_kwargs)
+    ode_args = _resolve_fit_kw(res, ode_args, :ode_args, ())
+    ode_kwargs = _as_namedtuple(_resolve_fit_kw(res, ode_kwargs, :ode_kwargs, NamedTuple()))
     dm === nothing && (dm = get_data_model(res))
     dm === nothing &&
         error("This fit result does not store a DataModel; pass dm=... to build_plot_cache.")
