@@ -274,6 +274,14 @@ let
             @test θu.σ >= 0.3
         end
     end
+
+    # a constant outside the declared bounds is used, with a warning (#465)
+    @testset "constant outside declared bounds warns" begin
+        res = @test_logs (:warn, r"constants.σ = 0.2 lies outside its declared bounds") match_mode = :any fit_model(
+            dm, NoLimits.MLE(optim_kwargs = (; iterations = 2)); constants = (σ = 0.2,)
+        )
+        @test NoLimits.get_params(res; scale = :untransformed).σ == 0.2
+    end
 end
 
 let

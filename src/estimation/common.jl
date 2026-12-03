@@ -1008,6 +1008,7 @@ function _validate_fit_overrides(dm::DataModel, kwargs::NamedTuple)
             haskey(constants, name) &&
                 _validate_constant_domain(name, ft.specs[i], getfield(constants, name))
         end
+        _warn_constants_outside_bounds(fe, constants)
     end
     return nothing
 end
@@ -1028,6 +1029,19 @@ function _validate_constant_shapes(fe::FixedEffects, constants::NamedTuple)
         )
         (v isa Number || eltype(v) <: Number) && !all(isfinite, v) &&
             error("constants.$(name) contains a non-finite value ($(repr(v))). All constants must be finite.")
+    end
+    return nothing
+end
+
+# Fixing a parameter outside its search box can be intentional, but is often a typo (#465).
+function _warn_constants_outside_bounds(fe::FixedEffects, constants::NamedTuple)
+    lo_all, hi_all = get_bounds_untransformed(fe)
+    for name in keys(constants)
+        hasproperty(lo_all, name) || continue
+        v, lo, hi = getfield(constants, name), getproperty(lo_all, name), getproperty(hi_all, name)
+        (lo isa Union{Real, AbstractArray{<:Real}} && length(lo) == length(v)) || continue
+        all(vec(collect(lo)) .<= vec(collect(v)) .<= vec(collect(hi))) ||
+            @warn "constants.$(name) = $(v) lies outside its declared bounds [$(lo), $(hi)]; it is used as given."
     end
     return nothing
 end
