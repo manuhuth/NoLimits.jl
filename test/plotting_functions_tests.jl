@@ -904,6 +904,13 @@ end
     @test length(_plots_of(fig, CairoMakie.Makie.VLines)) == 1
     @test _legend_labels(plot_shrinkage(res; threshold = 0.1, bar_color = "#888888")) == ["10%"]
     @test_throws ErrorException plot_shrinkage(res; threshold = 1.5)
+    # one EBE per random effect gives NaN shrinkage: clear error, finite limits otherwise (#472)
+    _ext = Base.get_extension(NoLimits, :NoLimitsMakieExt)
+    shr(nt) = _ext._shrinkage_figure(
+        nt; threshold = 0.3, bar_color = nothing, style = PlotStyle(), kwargs_subplot = NamedTuple()
+    )
+    @test_throws r"at least 2" shr((; η = (; shrinkage = NaN)))
+    @test all(isfinite, _first_axis(shr((; η = (; shrinkage = NaN), κ = (; shrinkage = 0.2)))).limits[][1])
     @test Tuple(plot_shrinkage(res; kwargs_layout = (; size = (640, 420))).scene.viewport[].widths) ==
         (640, 420)
 

@@ -446,6 +446,26 @@ end
     shrink = @test_logs (:warn, r"no analytic mean") NoLimits.compute_shrinkage(fx_npf_laplace())
     @test isempty(shrink)
     @test_throws ErrorException plot_shrinkage(fx_npf_laplace())
+    @test_throws r"analytic mean and standard deviation" plot_shrinkage(fx_npf_laplace())
+end
+
+@testset "PRED/IPRED of an outcome without a mean are reported as such (#472)" begin
+    model = @Model begin
+        @fixedEffects begin
+            a = RealNumber(0.1)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @formulas begin
+            ycau ~ Cauchy(a, 1.0)
+        end
+    end
+    df = DataFrame(ID = repeat(1:3, inner = 2), t = repeat([0.0, 1.0], 3), ycau = [0.1, -0.4, 1.2, 0.3, -2.0, 0.5])
+    res = fit_model(DataModel(model, df; primary_id = :ID, time_col = :t), NoLimits.MLE(; optim_kwargs = (maxiters = 1,)))
+    @test_throws r"no finite mean" plot_dv_pred(res)
+    @test_throws r"no finite mean" plot_dv_ipred(res)
+    @test_throws r"no finite mean" plot_wres_pred(res)
 end
 
 @testset "predict re_mode (population/ebe/reestimate/marginal)" begin

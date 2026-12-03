@@ -4,6 +4,8 @@
 # Helpers of this section carry a `_diag_` prefix.
 # =========================================================================================
 
+using NoLimits: _shrinkage_empty_reason
+
 # Logarithmic axis scales: Makie cannot draw non-positive values or `ABLines` on them.
 _diag_is_log(scale) = scale === log10 || scale === log2 || scale === log
 
@@ -667,6 +669,7 @@ function plot_shrinkage(
     )
     _check_unit_interval(threshold, "threshold")
     shrink_nt = compute_shrinkage(res; dm = dm, constants_re = constants_re)
+    isempty(shrink_nt) && error(_shrinkage_empty_reason(res, dm, constants_re))
     fig = _shrinkage_figure(
         shrink_nt; threshold = threshold, bar_color = bar_color, style = style,
         kwargs_subplot = kwargs_subplot, kwargs_layout = kwargs_layout
@@ -683,6 +686,9 @@ function _shrinkage_figure(
 
     re_labels = [string(k) for k in keys(shrink_nt)]
     values_pct = [Float64(getfield(v, :shrinkage)) * 100 for v in values(shrink_nt)]
+    finite_pct = filter(isfinite, values_pct)
+    isempty(finite_pct) &&
+        error("Shrinkage is undefined for every random effect: it needs the EBEs of at least 2 individuals (grouping levels).")
     n = length(re_labels)
 
     bar_colors = if bar_color !== nothing
@@ -703,8 +709,8 @@ function _shrinkage_figure(
         AoG.visual(Makie.VLines; linestyle = :dash, linewidth = style.line_width_secondary)
 
     xlim = (
-        min(-2.0, minimum(values_pct) * 1.25 - 2.0),
-        max(maximum(values_pct) * 1.25 + 5.0, threshold * 100 * 1.5),
+        min(-2.0, minimum(finite_pct) * 1.25 - 2.0),
+        max(maximum(finite_pct) * 1.25 + 5.0, threshold * 100 * 1.5),
     )
     post = Any[
         ax -> text!(

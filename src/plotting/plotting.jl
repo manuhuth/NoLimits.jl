@@ -244,13 +244,18 @@ function _axis_label(label)
     return join(words, " ")
 end
 
+const _SAVE_EXTENSIONS = (".png", ".pdf", ".svg", ".eps")
+
 function _ensure_save_path(save_path::Union{Nothing, String})
     save_path === nothing && return nothing
+    isempty(save_path) && throw(ArgumentError("save_path is empty; pass a file name ending in one of $(join(_SAVE_EXTENSIONS, ", "))."))
     root, ext = splitext(save_path)
     if isempty(ext)
         save_path = root * ".png"
         ext = ".png"
     end
+    lowercase(ext) in _SAVE_EXTENSIONS ||
+        throw(ArgumentError("save_path extension $(ext) is not supported; use one of $(join(_SAVE_EXTENSIONS, ", "))."))
     dir = dirname(save_path)
     # An empty dirname means a bare filename in the current directory.
     isempty(dir) || isdir(dir) || error("save_path directory does not exist: $(dir)")
