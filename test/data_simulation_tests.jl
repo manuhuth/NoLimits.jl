@@ -71,6 +71,26 @@ sim_exp_re_model = @Model begin
     end
 end
 
+@testset "simulate_data widens integer and all-missing outcome columns" begin
+    df = DataFrame(ID = [1, 1, 2, 2], t = [0.0, 1.0, 0.0, 1.0], y = [1, 2, missing, 3])
+    dm = DataModel(sim_exp_re_model, df; primary_id = :ID, time_col = :t)
+    sim = simulate_data(dm; rng = MersenneTwister(1), replace_missings = true)
+    @test eltype(sim.y) == Union{Missing, Float64}
+    @test all(isfinite, sim.y)
+    # integer-valued draws (counts, categories) keep an integer column
+    cnt = DataFrame(n = [1, missing], m = Vector{Missing}(missing, 2))
+    types = NoLimits._widen_sim_cols!(cnt, [:n, :m])
+    copyto!(cnt.n, [3.0, 4.0])
+    copyto!(cnt.m, [0.5, 1.5])
+    NoLimits._narrow_sim_cols!(cnt, types)
+    @test eltype(cnt.n) == Union{Missing, Int}
+    @test eltype(cnt.m) == Union{Missing, Float64}
+    df.y = Vector{Missing}(missing, 4)
+    dm = DataModel(sim_exp_re_model, df; primary_id = :ID, time_col = :t)
+    sim = simulate_data(dm; rng = MersenneTwister(1), replace_missings = true)
+    @test all(isfinite, sim.y)
+end
+
 @testset "simulate_data does not simulate events" begin
     model = sim_exp_re_model
 

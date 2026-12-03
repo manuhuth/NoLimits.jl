@@ -276,6 +276,36 @@ function _attach_random_effects!(df::DataFrame, dm::DataModel, re_samples)
     return nothing
 end
 
+# Integer, Float32 or all-missing outcome columns cannot hold continuous draws.
+function _widen_sim_cols!(df::DataFrame, cols)
+    types = Pair{Symbol, Type}[]
+    for col in cols
+        T = eltype(df[!, col])
+        push!(types, col => T)
+        S = nonmissingtype(T)
+        S <: Real || continue
+        W = promote_type(S, Float64)
+        W === S && continue
+        df[!, col] = convert(Vector{T >: Missing ? Union{Missing, W} : W}, df[!, col])
+    end
+    return types
+end
+
+# Integer columns whose draws are all integer (counts, categories) keep their eltype.
+function _narrow_sim_cols!(df::DataFrame, types)
+    for (col, T) in types
+        S = nonmissingtype(T)
+        (S !== Union{} && S <: Integer) || continue
+        eltype(df[!, col]) === T && continue
+        try
+            df[!, col] = convert(Vector{T}, df[!, col])
+        catch err
+            err isa InexactError || rethrow(err)
+        end
+    end
+    return df
+end
+
 function _resolve_sim_theta(dm::DataModel, theta_untransformed)
     fe = get_fixed(get_model(dm))
     if theta_untransformed === nothing
@@ -322,6 +352,7 @@ function simulate_data(
     )
     df = deepcopy(get_df(dm))
     θ = _resolve_sim_theta(dm, theta_untransformed)
+    orig_types = _widen_sim_cols!(df, get_obs_cols(dm))
 
     re_samples = _sample_random_effects(dm, rng, θ)
     _attach_random_effects!(df, dm, re_samples)
@@ -345,6 +376,8 @@ function simulate_data(
             _simulate_individual!(df, dm, i, θ, re_samples, rng, replace_missings)
         end
     end
+
+    _narrow_sim_cols!(df, orig_types)
 
     # With the default `replace_missings=false` a frame whose outcomes were mostly
     # `missing` comes back looking simulated but is not (#212).
