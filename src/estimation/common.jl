@@ -3922,15 +3922,19 @@ function _probe_forwarddiff_objective(obj, adtype, z0)
     adtype isa Optimization.AutoForwardDiff || return nothing
     try
         ForwardDiff.gradient(z -> obj(z, nothing), z0)
-    catch err
-        _is_forwarddiff_dual_methoderror(err) || rethrow(err)
+    catch err0
+        # threaded likelihoods wrap the MethodError in TaskFailed/CompositeException (#484)
+        err = _nl_unwrap_exception(err0)
+        _is_forwarddiff_dual_methoderror(err) || rethrow(err0)
         throw(
             ArgumentError(
                 "The model's likelihood is not ForwardDiff-differentiable. This is " *
                     "commonly an Rmath-backed distribution (NoncentralT, NoncentralF, " *
                     "NoncentralChisq, NoncentralBeta, StudentizedRange) receiving an " *
                     "estimated parameter: their `Distributions.logpdf` calls the Rmath C " *
-                    "library, which cannot accept dual numbers. Pass " *
+                    "library, which cannot accept dual numbers; or a censored/truncated " *
+                    "Gamma, Poisson, NegativeBinomial, Binomial, Beta or TDist outcome, " *
+                    "whose cdf (incomplete gamma/beta function) has no dual-number rule. Pass " *
                     "`adtype = Optimization.AutoFiniteDiff()` (or another non-ForwardDiff " *
                     "backend) to the fitting method, or use a differentiable distribution. " *
                     "The original error was: $(_brief_error_message(err))"
