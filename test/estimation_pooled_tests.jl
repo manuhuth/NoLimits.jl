@@ -7,6 +7,7 @@ using Random
 using ForwardDiff
 using Statistics
 using LinearAlgebra
+using OptimizationOptimisers
 
 # ─── helpers ──────────────────────────────────────────────────────────────────────
 
@@ -728,8 +729,6 @@ end
     @test NoLimits._clamp_inside(0.3, -1.0, 1.0) == 0.3
     @test 1.0e3 < NoLimits._clamp_inside(-Inf, 1.0e3, Inf) < 1.0e3 + 1.0e-4
     @test NoLimits._clamp_inside(2.0, 1.0, 1.0) == 1.0          # degenerate box
-    @test NoLimits._needs_interior_start(NoLimits.OptimizationOptimJL.IPNewton())
-    @test !NoLimits._needs_interior_start(NoLimits.OptimizationOptimJL.LBFGS())
 
     fe = NoLimits.get_fixed(_pooled_init_model())
     θ0 = ComponentArray(μ = 1.0, ω = 0.0, b = 0.2, σ = 0.0)   # transformed scale, b on its bound
@@ -737,9 +736,19 @@ end
     res(opt) = NoLimits.resolve_optimizer_bounds(
         fe, [:μ, :ω, :b, :σ], θ0, opt, lb, ub, NamedTuple()
     )[4]
-    # an on-bound start is moved inside only for an interior-point optimizer
-    @test collect(res(NoLimits.OptimizationOptimJL.LBFGS()))[3] == 0.2
+    # an on-bound start is moved inside for every optimizer (Fminbox sent it to ±Inf)
+    @test collect(res(NoLimits.OptimizationOptimJL.LBFGS()))[3] < 0.2
     @test collect(res(NoLimits.OptimizationOptimJL.IPNewton()))[3] < 0.2
+
+    # Optimisers.jl rules get the bounds as a projection, as in MLE (F31)
+    dm = DataModel(_pooled_init_model(), _pooled_df(); primary_id = :ID, time_col = :t)
+    r = fit_model(
+        dm, NoLimits.Pooled(
+            optimizer = OptimizationOptimisers.Adam(0.05), lb = (; b = -0.3), ub = (; b = 0.3),
+            optim_kwargs = (; maxiters = 30)
+        )
+    )
+    @test -0.3 <= NoLimits.get_params(r; scale = :untransformed).b <= 0.3
 end
 
 # ─── 17. Wald UQ on a Pooled fit ──────────────────────────────────────────────────

@@ -1147,7 +1147,7 @@ function _fit_pooled(
             penalty, add_term, cache, serialization,
             strategies, re_dist_syms, fe,
             transform, inv_transform;
-            info_bounds = (round == 1)
+            info_bounds = (round == 1) && !isempty(keys(constants))
         )
         postfit_violations = _pooled_postfit_violations(
             dm, θ_hat_t, inv_transform,
@@ -1294,9 +1294,12 @@ function _pooled_solve(
     z0 = _z_from_θt(θ0_init)
     lb_z = _z_from_θt(lb)
     ub_z = _z_from_θt(ub)
+    # Optimisers.jl rules take no box, so bounds become a projection inside the rule.
+    opt_use, use_bounds = _bounded_optimizer(method.optimizer, use_bounds, lb_z, ub_z)
+    _probe_forwarddiff_objective(obj, method.adtype, z0)
     prob = use_bounds ? OptimizationProblem(optf, z0; lb = lb_z, ub = ub_z) :
         OptimizationProblem(optf, z0)
-    sol = Optimization.solve(prob, method.optimizer; method.optim_kwargs...)
+    sol = Optimization.solve(prob, opt_use; method.optim_kwargs...)
 
     θ_hat_t_raw = _θt_from_z(sol.u)
     θ_hat_t_free = θ_hat_t_raw isa ComponentArray ?
