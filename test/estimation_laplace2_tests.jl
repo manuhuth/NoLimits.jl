@@ -206,6 +206,44 @@ end
     @test all(c -> c.ode_kwargs == ll_cache.ode_kwargs, threaded)
 end
 
+# Rosenbrock23 cannot carry the nested duals of the one-pass Laplace gradient (F32).
+@testset "Laplace with Rosenbrock23 gives an actionable error" begin
+    m = @Model begin
+        @fixedEffects begin
+            σ = RealNumber(0.3, scale = :log)
+            ω = RealNumber(0.3, scale = :log)
+            k = RealNumber(0.5, scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @randomEffects begin
+            η = RandomEffect(Normal(0.0, ω); column = :ID)
+        end
+        @DifferentialEquation begin
+            D(x1) ~ -k * exp(η) * tanh(x1)
+        end
+        @initialDE begin
+            x1 = 1.0
+        end
+        @formulas begin
+            y ~ Normal(x1(t), σ)
+        end
+    end
+    df = DataFrame(
+        ID = repeat(1:3, inner = 3), t = repeat([0.0, 0.5, 1.0], 3),
+        y = [1.0, 0.8, 0.7, 1.1, 0.9, 0.7, 0.9, 0.8, 0.6]
+    )
+    dm = DataModel(set_solver_config(m; alg = Rosenbrock23()), df; primary_id = :ID, time_col = :t)
+    err = try
+        fit_model(dm, NoLimits.Laplace(; optim_kwargs = (maxiters = 2,)))
+        nothing
+    catch e
+        e
+    end
+    @test err !== nothing && occursin("Rodas5P", sprint(showerror, err))
+end
+
 @testset "reestimate_ebes" begin
     dm = fx_re_dm()
     n = length(get_individuals(dm))

@@ -4352,6 +4352,23 @@ end
 # innermost one and cannot be compressed. Same function (log f at θ(x), x_b + (β - b);
 # x_b + (β - b) == b exactly in Float64), same derivatives, one model solve.
 function _onepass_J_x_inner(dm::DataModel, batch_info::REBatchInfo, θ, b, const_cache, cache, o)
+    try
+        return __onepass_J_x_inner(dm, batch_info, θ, b, const_cache, cache, o)
+    catch err
+        _is_forwarddiff_dual_methoderror(err) || rethrow(err)
+        alg = get_solver_config(get_model(dm)).alg
+        throw(
+            ArgumentError(
+                "Laplace needs third-order ForwardDiff derivatives through the ODE solve, " *
+                    "which failed with ODE solver $(nameof(typeof(alg))) ($(_brief_error_message(err))). " *
+                    "Some solvers do not support this (e.g. Rosenbrock23, whose Jacobian reuse is Float64-typed); " *
+                    "if the solver is the cause, use Rodas5P() or AutoTsit5(Rodas5P()) via set_solver_config, or FOCEI."
+            )
+        )
+    end
+end
+
+function __onepass_J_x_inner(dm::DataModel, batch_info::REBatchInfo, θ, b, const_cache, cache, o)
     no, nb = length(o), length(b)
     n = no + nb
     m1 = n + 1
