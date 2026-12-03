@@ -143,6 +143,7 @@ function compute_uq(
     )
     # A fit made with store_data_model = false gets its DataModel here (#473).
     if dm !== nothing && get_data_model(res) === nothing
+        _check_dm_matches_fit(dm, res, "compute_uq")
         res = FitResult(
             res.method, res.result, res.summary, res.diagnostics, dm,
             res.fit_args, res.fit_kwargs

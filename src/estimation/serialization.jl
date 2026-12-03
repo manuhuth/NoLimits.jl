@@ -520,21 +520,34 @@ function _resolve_dm(saved_df, saved_config, model, dm)
 end
 
 function _validate_saved_result_dm(dm::DataModel, saved::SavedFitResult, fkw::NamedTuple)
-    θ = saved.summary.params.untransformed
     # Older chain fits may have no saved point estimates.
     chain_fit = saved.result isa Union{SavedMCMCResult, SavedVIResult}
+    return _check_dm_matches_fit(
+        dm, saved.summary.params.untransformed, saved.result, fkw, "load_fit", chain_fit
+    )
+end
+
+# A DataModel passed for a fit must have the fit's fixed-effect names and RE batch count.
+_check_dm_matches_fit(dm::DataModel, res::FitResult, ctx::AbstractString) =
+    _check_dm_matches_fit(
+    dm, get_params(res; scale = :untransformed), get_result(res), get_fit_kwargs(res), ctx,
+    get_result(res) isa Union{MCMCResult, VIResult}
+)
+
+function _check_dm_matches_fit(dm::DataModel, θ, result, fkw, ctx::AbstractString, chain_fit::Bool)
     if θ isa ComponentArray && !(chain_fit && isempty(θ))
         actual = propertynames(get_θ0_untransformed(dm))
         expected = propertynames(θ)
         actual == expected || throw(
-            ArgumentError("load_fit: DataModel fixed-effect names $(actual) do not match the saved names $(expected).")
+            ArgumentError("$(ctx): DataModel fixed-effect names $(actual) do not match the fit's names $(expected).")
         )
     end
-    modes = hasproperty(saved.result, :eb_modes) ? saved.result.eb_modes : nothing
+    modes = hasproperty(result, :eb_modes) ? result.eb_modes : nothing
     if modes !== nothing
-        _, batches, _ = _build_re_batch_infos(dm, get(fkw, :constants_re, NamedTuple()))
+        cre = fkw isa NamedTuple ? get(fkw, :constants_re, NamedTuple()) : NamedTuple()
+        _, batches, _ = _build_re_batch_infos(dm, cre)
         length(batches) == length(modes) || throw(
-            ArgumentError("load_fit: DataModel has $(length(batches)) random-effect batches, but the fit stores $(length(modes)) EB modes.")
+            ArgumentError("$(ctx): DataModel has $(length(batches)) random-effect batches, but the fit stores $(length(modes)) EB modes.")
         )
     end
     return nothing

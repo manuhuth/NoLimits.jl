@@ -503,6 +503,7 @@ function summarize(
     )
     constants_re = _as_namedtuple(constants_re)
     scale = _fq_scale_symbol(scale)
+    dm === nothing || dm === get_data_model(res) || _check_dm_matches_fit(dm, res, "summarize")
     method = get_method(res)
     # Inference kind follows the result the estimator produced (a posterior chain is Bayesian
     # regardless of the method type), falling back to the method for point-estimate results.
@@ -722,12 +723,14 @@ function summarize(
         res::FitResult, uq::UQResult;
         scale::Union{Symbol, AbstractString} = :natural,
         include_non_se::Bool = false,
-        constants_re::Union{NamedTuple, AbstractDict} = NamedTuple()
+        constants_re::Union{NamedTuple, AbstractDict} = NamedTuple(),
+        dm::Union{Nothing, DataModel} = get_data_model(res)
     )
     constants_re = _as_namedtuple(constants_re)
     scale = _fq_scale_symbol(scale)
-    dm = get_data_model(res)
-    dm === nothing && error("summarize(fit, uq) requires fit to store DataModel.")
+    dm === nothing &&
+        error("summarize(fit, uq) needs the DataModel: the fit was made with store_data_model = false, so pass it as dm = ....")
+    dm === get_data_model(res) || _check_dm_matches_fit(dm, res, "summarize")
 
     lay = _fq_fit_layout(res, dm, scale)
     flat_names = lay.flat_names

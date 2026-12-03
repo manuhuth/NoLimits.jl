@@ -331,6 +331,13 @@ end
     @test s_explicit.coverage_rows == s_fit.coverage_rows
     @test s_explicit.n_obs_total == s_fit.n_obs_total
     @test s_explicit.loglikelihood ≈ s_fit.loglikelihood
+    # summarize(res, uq) takes the same dm keyword; a dm of another model is rejected (#473)
+    uq_unstored = compute_uq(res_unstored; dm = dm, method = :wald, n_draws = 10)
+    @test_throws "pass it as dm" summarize(res_unstored, uq_unstored)
+    @test summarize(res_unstored, uq_unstored; dm = dm).parameter_rows ==
+        summarize(res, uq_unstored).parameter_rows
+    @test_throws r"compute_uq: DataModel fixed-effect names" compute_uq(res_unstored; dm = fx_re_dm(), method = :wald)
+    @test_throws r"summarize: DataModel fixed-effect names" summarize(res_unstored, uq_unstored; dm = fx_re_dm())
 
     s_fit_all = summarize(res; include_non_se = true)
     @test s_fit_all.n_parameters_reported == 3

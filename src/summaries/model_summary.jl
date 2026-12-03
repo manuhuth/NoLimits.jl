@@ -190,7 +190,7 @@ end
     summarize(dm::DataModel) -> DataModelSummary
     summarize(res::FitResult; scale, include_non_se, constants_re) -> FitResultSummary
     summarize(uq::UQResult; scale) -> UQResultSummary
-    summarize(res::FitResult, uq::UQResult; scale, include_non_se, constants_re) -> FitResultSummary
+    summarize(res::FitResult, uq::UQResult; scale, include_non_se, constants_re, dm) -> FitResultSummary
 
 Compute a structured summary of a model, data model, fit result, or UQ result.
 
@@ -201,6 +201,8 @@ method for interactive inspection.
 - `scale::Symbol = :natural`: parameter scale to report (`:natural` or `:transformed`).
 - `include_non_se::Bool = false`: include parameters marked `calculate_se=false`.
 - `constants_re::NamedTuple = NamedTuple()`: constants for random-effects reporting.
+- `dm::DataModel = get_data_model(res)`: the fit's `DataModel`, needed for a fit made
+  with `store_data_model = false`.
 """
 function summarize(m::Model)
     has_prede = get_prede(m) !== nothing
