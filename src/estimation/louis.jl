@@ -330,6 +330,11 @@ function _louis_finish(st, dm::DataModel, batch_infos, coords::Vector{Symbol}; m
     end
     A, B = _louis_matrices(st.S, st.Δw, st.Δu, dm, batch_infos)
     (all(isfinite, A) && all(isfinite, B)) || return _louis_note(:nonfinite)
+    # Monte-Carlo cancellation in E[-H] - Cov(score) (e.g. an RE sd near 0) leaves A
+    # indefinite or near-singular; the marginal Hessian is then used instead (#485).
+    As = Symmetric((A + A') / 2)
+    isposdef(As) || return _louis_note(:indefinite)
+    cond(As) <= 1.0e12 || return _louis_note(:ill_conditioned)
     return _louis_note(A, B, coords, st.n[], :ok)
 end
 

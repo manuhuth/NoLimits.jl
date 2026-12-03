@@ -422,6 +422,17 @@ end
     @test_throws ArgumentError fit_model(dm, NoLimits.SAEM(; maxiters = 2, progress = false, louis = false, re_cov_params = (; η = :nope)))
 end
 
+@testset "SAEM Louis information rejects an indefinite estimate (#485)" begin
+    # one subject, RE sd near 0: E[-H] - Cov(score) cancels to an indefinite matrix
+    dm = DataModel(
+        fx_re_model(), DataFrame(ID = [1, 1, 1, 1], t = 1.0:4.0, y = [0.3, 0.9, 1.4, 0.7]);
+        primary_id = :ID, time_col = :t
+    )
+    r = fit_model(dm, NoLimits.SAEM(; maxiters = 60, progress = false, louis_draws = 30); rng = Xoshiro(5))
+    @test NoLimits.get_notes(r).louis.status in (:indefinite, :ill_conditioned)
+    @test_logs (:warn, r"Louis information unavailable") match_mode = :any compute_uq(r; method = :wald)
+end
+
 @testset "SAEM basic (random effects)" begin
     dm = _SAEM_DM_S
     method = NoLimits.SAEM(;
