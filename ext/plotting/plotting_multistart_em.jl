@@ -6,8 +6,9 @@ using NoLimits: _SavedFittingMethod
     plot_multistart_waterfall(res::MultistartFitResult; style, kwargs_subplot,
                               kwargs_layout, save_path) -> Makie.Figure
 
-Plot the objective values of all successful multistart runs in ascending order
-(waterfall plot), highlighting the best run.
+Plot the scores of all successful multistart runs from best to worst (waterfall plot).
+The score is the run's objective, negated for SAEM, MCEM and VI, whose objective is
+maximized, so lower is better for every method.
 
 # Keyword Arguments
 - `style::PlotStyle = PlotStyle()`: visual style configuration.
@@ -30,12 +31,13 @@ function plot_multistart_waterfall(
     objectives = Float64[]
     ranks = Int[]
     for (rank, idx) in enumerate(perm)
-        obj = get_objective(res.results_ok[idx])
+        # Ranking score (#468): get_objective is maximized for SAEM/MCEM/VI.
+        obj = res.scores_ok[idx]
         if isfinite(obj)
             push!(objectives, float(obj))
             push!(ranks, rank)
         else
-            @warn "Skipping successful multistart run with non-finite objective value." rank = rank objective = obj
+            @warn "Skipping successful multistart run with non-finite objective value." rank = rank objective = get_objective(res.results_ok[idx])
         end
     end
 
@@ -77,16 +79,16 @@ end
 # y values, y label and subtitle note of the waterfall. Objectives that differ only far
 # behind the leading digits (spread <= 1e-6 relative) are shown as offsets from the best
 # value in units of 10^k (k from the spread), so the tick labels stay short:
-# ylabel "Objective − best (×10⁻¹⁴)" (Makie rich text), note "best = 30.9437636397".
-# Otherwise the raw objectives, ylabel "Objective" and no note.
+# ylabel "Score − best (×10⁻¹⁴)" (Makie rich text), note "best = 30.9437636397".
+# Otherwise the raw scores, ylabel "Score" and no note.
 function _ms_waterfall_y(objectives::AbstractVector{<:Real})
     best = minimum(objectives)
     spread = maximum(objectives) - best
     (spread > 0 && spread <= 1.0e-6 * max(abs(best), 1.0)) ||
-        return collect(Float64, objectives), "Objective", nothing
+        return collect(Float64, objectives), "Score", nothing
     k = floor(Int, log10(spread))
     ys = (objectives .- best) ./ exp10(k)
-    ylabel = Makie.rich("Objective − best (×10", Makie.superscript(replace(string(k), "-" => "−")), ")")
+    ylabel = Makie.rich("Score − best (×10", Makie.superscript(replace(string(k), "-" => "−")), ")")
     return ys, ylabel, "best = $(round(best; sigdigits = 12))"
 end
 
@@ -101,7 +103,8 @@ the lowest objective values.
 
 # Keyword Arguments
 - `dm::Union{Nothing, DataModel} = nothing`: data model (inferred from `res` by default).
-- `k_best::Int = 20`: number of best runs to include.
+- `k_best::Union{Nothing, Int} = nothing`: number of best runs to include; `nothing` uses
+  all successful runs. A larger value is clipped with a warning.
 - `mode::Symbol = :points`: `:points` to show individual estimates; `:quantiles` to show
   quantile bands.
 - `quantiles::AbstractVector = [0.1, 0.5, 0.9]`: quantile levels for `:quantiles` mode.
@@ -116,7 +119,7 @@ the lowest objective values.
 function plot_multistart_fixed_effect_variability(
         res::MultistartFitResult;
         dm::Union{Nothing, DataModel} = nothing,
-        k_best::Int = 20,
+        k_best::Union{Nothing, Int} = nothing,
         mode::Symbol = :points,
         quantiles::AbstractVector{<:Real} = [0.1, 0.5, 0.9],
         scale::Symbol = :untransformed,
@@ -130,7 +133,7 @@ function plot_multistart_fixed_effect_variability(
     mode in (:points, :quantiles) || error("mode must be :points or :quantiles.")
     scale in (:untransformed, :transformed) ||
         error("scale must be :untransformed or :transformed.")
-    k_best >= 1 || error("k_best must be >= 1.")
+    k_best === nothing || k_best >= 1 || error("k_best must be >= 1.")
 
     dm_use = _multistart_data_model(res, dm)
     fe = get_fixed(get_model(dm_use))
@@ -175,10 +178,10 @@ function plot_multistart_fixed_effect_variability(
     n_ok = length(res.results_ok)
     n_ok >= 1 || error("No successful multistart runs available for plotting.")
     perm = sortperm(res.scores_ok)
-    if k_best > n_ok
+    if k_best !== nothing && k_best > n_ok
         @warn "k_best exceeds successful multistart runs; clipping to available runs." k_best = k_best available = n_ok
     end
-    k_use = min(k_best, n_ok)
+    k_use = k_best === nothing ? n_ok : min(k_best, n_ok)
     keep = perm[1:k_use]
 
     θ_list = [get_params(res.results_ok[idx]; scale = scale) for idx in keep]

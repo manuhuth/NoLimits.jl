@@ -969,7 +969,11 @@ end
     @test all(c -> sum(c) * (1.0 / 4) ≈ 1.0, h)   # area 1 on the widened range [1.5, 2.5]
     @test _MakieExt._re_hist_range(2.0, 2.0) == (1.5, 2.5)
     ys, ylab, note = _MakieExt._ms_waterfall_y([3.0, 1.0, 2.0])
-    @test ys == [3.0, 1.0, 2.0] && ylab == "Objective" && note === nothing
+    @test ys == [3.0, 1.0, 2.0] && ylab == "Score" && note === nothing
+    @test CairoMakie.Makie.to_value(_first_axis(wf).ylabel) == "Score"
+    # the default k_best uses every run silently; only an explicit excess warns (#468)
+    @test_nowarn plot_multistart_fixed_effect_variability(res_ms)
+    @test_logs (:warn, r"k_best exceeds") plot_multistart_fixed_effect_variability(res_ms; k_best = 10)
 
     pts = plot_multistart_fixed_effect_variability(res_ms; k_best = 3)
     @test isempty(_legends(pts))
