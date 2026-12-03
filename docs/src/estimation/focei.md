@@ -35,7 +35,9 @@ The `interaction` flag controls whether the dependence of dispersion-type parame
 - `interaction=true` (default) - full FOCEI; the interaction between random effects and
   the residual model is kept.
 - `interaction=false` - FOCE; dispersion-type parameters are frozen at the random-effects
-  prior mean and their dependence on the random effects is ignored.
+  prior mean and their dependence on the random effects is ignored. The prior mean is the mean
+  of each random-effect distribution (for `LogNormal(μ, σ)` it is `exp(μ + σ²/2)`); FOCE raises
+  an `ArgumentError` when it is not finite, for example for a `Cauchy` random effect.
 
 ## Supported Outcome Families
 

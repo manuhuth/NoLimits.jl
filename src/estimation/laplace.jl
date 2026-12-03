@@ -3072,13 +3072,16 @@ random effects.
   proportional-error parameter away to a degenerate optimum on a myelosuppression model. Compare
   candidates with [`get_marginal_likelihood`](@ref), which is method-independent.
 - `optim_kwargs = nothing`: keyword arguments for the outer `solve` call; `nothing` = `(; maxiters = 1000)`, plus `reltol = 1e-12` (stop after two successive iterations that change the objective by <= 1e-12 relative) for an Optim.jl optimizer.
-- `adtype`: AD backend for the outer optimizer. Defaults to `AutoForwardDiff()`.
+- `adtype`: kept for interface compatibility; the outer gradient is analytic, so this backend
+  is not used (a second-order outer optimizer differences that gradient).
 - `inner_optimizer`: inner optimizer for computing EBE modes. Defaults to [`NewtonInner`](@ref)
   (damped Newton, falls back to LBFGS when a solve stalls). Give a user-supplied Optim.jl
   optimizer a bounded first step, e.g. `LBFGS(linesearch = LineSearches.BackTracking(maxstep = 1.0))`:
   the default line search can try random-effect values far from the mode (and fail ODE solves).
 - `inner_kwargs::NamedTuple = NamedTuple()`: keyword arguments for the inner `solve` call.
 - `inner_adtype`: AD backend for the inner optimizer. Defaults to `AutoForwardDiff()`.
+  `inner_kwargs` and `inner_adtype` apply to Optimization.jl inner optimizers and to the LBFGS
+  fallback of `NewtonInner`; `NewtonInner` itself uses its own `maxiters`, `g_abstol` and `x_abstol`.
 - `inner_grad_tol`: EB-mode gradient threshold (`:auto`: `1e-8`, or `1e-2` for ODE models).
   It does not stop the inner solve (`NewtonInner` uses its own `g_abstol`/`x_abstol`); it
   is the default of `multistart_grad_tol` and the threshold of the post-fit EB gradient warning.
@@ -3098,7 +3101,9 @@ random effects.
   without it. A positive-definite `-H` is always factorized untouched, so on a healthy
   problem none of the jitter keywords has any effect: a jitter that survived into the
   factor would bias `logdet(-H)` and make the analytic outer gradient inconsistent with
-  the objective, since the gradient treats the jitter as constant.
+  the objective, since the gradient treats the jitter as constant. In the marginal objective
+  a `-H` that is not positive definite without jitter scores the batch `-Inf` (#157); the
+  jitter retry acts in the inner Newton steps and helper paths.
 - `max_tries::Int = 6`: maximum attempts to regularize the Hessian.
 - `jitter_growth::Float64 = 10.0`: multiplicative growth factor for jitter on each retry.
 - `adaptive_jitter::Bool = true`: scale the rescue jitter by `mean|diag(-H)|` so it is

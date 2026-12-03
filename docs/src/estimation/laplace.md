@@ -129,6 +129,8 @@ Notes:
 - `use_hutchinson=true` activates the stochastic Hutchinson approximation for logdet-related terms.
 - `lb`/`ub` are bounds on transformed fixed-effect parameters.
 - `ignore_model_bounds=false` by default; set `true` to disable the model-declared parameter bounds during optimization.
+- `adtype` is not used: the outer gradient is analytic, and a second-order outer optimizer differences that gradient.
+- `inner_kwargs` and `inner_adtype` apply to Optimization.jl inner optimizers and to the LBFGS fallback of `NewtonInner`; `NewtonInner` itself uses its own `maxiters`, `g_abstol` and `x_abstol`.
 
 Mini-batching (a random subset of random-effect batches per optimizer iteration) is a wrapper around the method: `fit_model(dm, MiniBatch(Laplace(); schedule = 8))`. See [Mini-batching](minibatch.md).
 
@@ -211,7 +213,8 @@ This section explains the behavior of the options whose effect is not obvious fr
 
 - `inner_grad_tol=:auto` resolves to `1e-8` for non-ODE models and `1e-2` for ODE models.
 - `multistart_sampling` supports `:lhs` (Latin hypercube sampling) and `:random`.
-- Hessian jitter (`jitter`, `max_tries`, `jitter_growth`): if the Cholesky factorization of `-H` fails, it is retried with increasing diagonal jitter (`jitter * jitter_growth^attempt`). When `adaptive_jitter=true`, the initial jitter is scaled by the Hessian diagonal magnitude (`jitter_scale * mean(abs(diag(-H)))`), then bounded below by `jitter`.
+- Hessian jitter (`jitter`, `max_tries`, `jitter_growth`): if the Cholesky factorization of `-H` fails, it is retried with increasing diagonal jitter (`jitter * jitter_growth^attempt`). When `adaptive_jitter=true`, the initial jitter is scaled by the Hessian diagonal magnitude (`jitter_scale * mean(abs(diag(-H)))`), then bounded below by `jitter`. The jitter retry acts in the inner Newton steps and helper paths: in the marginal objective a `-H` that is not positive definite without jitter scores its batch `-Inf`, so the outer optimizer backtracks (#157).
+- When the inner solve stops at a stationary point where `-H` is not positive definite (for example at the prior mean of a model that is even in the random effect), the inner multistart runs as for a large gradient, provided the batch has no usable warm start.
 - Logdet gradient (`use_trace_logdet_grad`, `use_hutchinson`, `hutchinson_n`): the default uses trace-based derivatives of the logdet terms. When `use_hutchinson=true`, stochastic Hutchinson estimation with `hutchinson_n` probe vectors is used instead of the exact logdet gradient.
 - `theta_tol` is the cache tolerance for reusing objective/gradient values at nearby parameter vectors; `0.0` means reuse only for effectively identical vectors.
 - `lb`, `ub` are interpreted on transformed parameters and applied only to free fixed effects; bounds for parameters held constant via `constants` are ignored. `ignore_model_bounds=true` additionally disables the model-declared parameter bounds.
@@ -237,7 +240,7 @@ For more granular control, `Laplace` also accepts structured option containers t
 - `cache_options`
 - `multistart_options`
 
-When one of these is provided, it replaces the corresponding scalar keyword bundle in that option group.
+When one of these is provided, it replaces the corresponding scalar keyword bundle in that option group. They take the internal, unexported types `NoLimits.LaplaceInnerOptions`, `NoLimits.LaplaceHessianOptions`, `NoLimits.LaplaceCacheOptions` and `NoLimits.LaplaceMultistartOptions`, whose positional fields follow the source and may change; the keywords are the stable interface.
 
 ### Tuning Examples
 
