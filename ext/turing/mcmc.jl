@@ -543,6 +543,9 @@ function NoLimits._mcmc_fit_impl(
             push!(const_re_info_pairs, re => (vals = const_vals, reps = const_reps))
         end
         re_meta = NamedTuple(re_pairs)
+        # constants_re can pin every level, leaving nothing to sample (#480).
+        isempty(free_names) && all(m -> isempty(m.levels), values(re_meta)) &&
+            error("MCMC requires at least one sampled parameter. All fixed effects are constants and constants_re fixes every random-effect level; leave at least one parameter free.")
         const_re_info = NamedTuple(const_re_info_pairs)
         fname = _build_turing_model_re(fixed_names, free_names, re_names)
         model_fn = Base.invokelatest(getfield, @__MODULE__, fname)

@@ -210,6 +210,21 @@ end
     end
     @test err isa ErrorException
     @test occursin("at least one sampled parameter", sprint(showerror, err))
+
+    # Same when constants_re pins every random-effect level (#480).
+    err_re = try
+        fit_model(
+            fx_re_prior_dm(),
+            NoLimits.MCMC(; turing_kwargs = (n_samples = 2, n_adapt = 1, progress = false));
+            constants = (a = 0.5, σ = 0.3, ω = 0.5),
+            constants_re = (η = Dict(i => 0.1 for i in 1:6),)
+        )
+        nothing
+    catch e
+        e
+    end
+    @test err_re isa ErrorException
+    @test occursin("at least one sampled parameter", sprint(showerror, err_re))
 end
 
 @testset "MCMC accepts fixed effects named like the Turing model arguments (#467)" begin
