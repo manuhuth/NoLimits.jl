@@ -759,8 +759,8 @@ are initialized to zero. Inside model blocks the spline is evaluated as
 - `knots::AbstractVector{<:Real}`: B-spline knot vector (including boundary knots). Use
   clamped knots, repeating each boundary knot `degree + 1` times, e.g.
   `vcat(zeros(d), collect(range(0.0, 1.0; length = 4)), ones(d))` for degree `d`. With
-  unclamped (evenly spaced) knots the basis sums to less than one near `knots[1]` and the
-  spline misbehaves over much of the knot range.
+  unclamped knots the spline evaluates the partial B-spline sum near either end of the knot
+  range, where the basis functions may sum to less than one.
 
 # Keyword Arguments
 - `name::Symbol = :unnamed`: parameter name (injected automatically by `@fixedEffects`).

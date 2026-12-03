@@ -62,12 +62,11 @@ end
 # ForwardDiff/Enzyme compatible.
 function _bspline_nonzero(x::Real, knots::AbstractVector{<:Real}, degree::Int)
     m = length(knots)
-    # Clamp to the last existing span: at `x == knots[end]` (and inside a repeated
-    # right boundary) `searchsortedlast` runs past the last basis function, which made
-    # every basis value zero there (#304).
     # Search on the primal with `<`: a Dual compares by its partials at a knot, and
     # isless orders -0.0 before 0.0; either could give mu = 0.
-    mu = min(searchsortedlast(knots, _spline_primal(x); lt = <), m - degree - 1)
+    mu = searchsortedlast(knots, _spline_primal(x); lt = <)
+    # At the right endpoint, use the span before the trailing repetitions (#304).
+    mu == m && (mu = searchsortedfirst(knots, knots[end]; lt = <) - 1)
     T = float(promote_type(typeof(x), eltype(knots)))
     prev = zeros(T, degree + 1)   # level k-1: prev[r] = N_{mu-(k-1)+r-1, k-1}
     cur = zeros(T, degree + 1)    # level k:   cur[r]  = N_{mu-k+r-1, k}
