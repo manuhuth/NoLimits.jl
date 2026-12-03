@@ -3,7 +3,7 @@ export crossing_rootval
 
 # ============================================================================
 # Threshold-crossing (first-passage / time-to-event) support for @formulas, via
-# solver-native event detection (ContinuousCallback).
+# solver-native event detection (a DiscreteCallback that locates the root in the step).
 #
 # Declared as deterministic nodes:
 #
@@ -16,7 +16,7 @@ export crossing_rootval
 # integration — no dense solution, one event detection per solve; `tmax`, optional,
 # is returned when no crossing occurs, defaulting to the individual's final
 # integration time). `crossing_rootval` is the AMICI-style rootvalue: `0` when the
-# state crosses, else `state(t_end) − threshold` (the shortfall). Pairing
+# state crosses by the horizon h = min(tmax, t_end), else `state(h) − threshold`. Pairing
 # `zt ~ Normal(tstar, σ)` with `rz ~ Normal(rootval, σ)` reproduces MEMOIR's
 # time-to-event likelihood term-for-term and keeps a gradient for non-crossing cells.
 #
@@ -190,23 +190,15 @@ function _crossing_newton2(x, xdot, troot, c)
     return t1 - (x(t1) - c) / xdot(t1)
 end
 
-# AMICI-style rootvalue read off a solved trajectory: 0 if state `idx` crosses level `c`
-# within the saved points, else `state(t_end) − c` (the shortfall). Carries the dual
-# sensitivity of the final state; zero (with zero gradient) once the state has crossed.
-function _crossing_rootval_from_sol(sol, idx::Int, c)
-    us = sol.u
-    n = length(us)
-    rend = us[n][idx] - c                                   # shortfall at the horizon
-    n < 2 && return rend
-    cv = ForwardDiff.value(c)
-    va = ForwardDiff.value(us[1][idx]) - cv
-    @inbounds for k in 2:n
-        vk = ForwardDiff.value(us[k][idx]) - cv
-        (va < 0) != (vk < 0) && return zero(rend)           # crossed → rootvalue 0
-        va = vk
-    end
-    return rend
+# AMICI-style rootvalue: 0 if the state crossed level `c` at `tcross <= h`, else
+# `state(h) − c` (the shortfall) at the horizon `h = min(tmax, t_end)`. Carries the dual
+# sensitivity of the state; zero (with zero gradient) once the state has crossed.
+function _crossing_rootval(sol, idx::Int, c, h, tcross)
+    r = _de_state_at(sol, idx, min(h, sol.t[end])) - c
+    return tcross <= h ? zero(r) : r
 end
+
+_crossing_horizon(spec, tend) = spec.tmax === nothing ? tend : min(spec.tmax, tend)
 
 # Accessors for plotting, with any crossing node values (time or rootvalue) merged in
 # (no-op when the model declares no crossings).
@@ -226,7 +218,8 @@ function _sol_accessors_with_crossings(model, sol, compiled, θ, η, const_cov)
         sidx = _de_flat_state_index(_de_states(compiled), state_names, spec.state)
         c = _crossing_threshold(spec.threshold, θ, pre)
         if spec.kind === :rootval
-            _crossing_rootval_from_sol(sol, sidx, c)
+            h = _crossing_horizon(spec, sol.t[end])
+            _crossing_rootval(sol, sidx, c, h, _crossing_time_from_sol(sol, sidx, c, Inf))
         else
             tmax = spec.tmax === nothing ? sol.t[end] : spec.tmax
             _crossing_time_from_sol(sol, sidx, c, tmax)

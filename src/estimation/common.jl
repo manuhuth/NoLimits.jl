@@ -4277,11 +4277,12 @@ function _ll_solve_de(dm::DataModel, idx::Int, θ, η_ind, cache::_LLCache, pre)
         acc = get_de_accessors_builder(get_de(model))(sol, compiled)
         return merge(acc, NamedTuple{(spec.name,)}((r[],)))
     end
-    # General path: attach an event callback only for :time crossings; :rootval
-    # crossings need no callback and are read off the solved trajectory afterwards.
+    # General path: every crossing gets an event callback; a :rootval is 0 when its
+    # callback fired by the horizon, else the shortfall read off the solution there.
     sidxs = Vector{Int}(undef, n_cross)
     thr = Vector{Any}(undef, n_cross)
-    time_refs = Vector{Any}(undef, n_cross)   # Ref{T} for :time, `nothing` for :rootval
+    time_refs = Vector{Any}(undef, n_cross)
+    tend = get_tspan(ind)[2]
     cross_cbs = Any[]
     reset_refs = Any[]
     reset_fireds = Base.RefValue{Bool}[]
@@ -4292,24 +4293,25 @@ function _ll_solve_de(dm::DataModel, idx::Int, θ, η_ind, cache::_LLCache, pre)
         c = _crossing_threshold(spec.threshold, θ, pre)
         sidxs[k] = sidx
         thr[k] = c
-        if spec.kind === :time
-            tinit = spec.tmax === nothing ? convert(T, get_tspan(ind)[2]) :
-                convert(T, spec.tmax)
-            r = Ref{T}(tinit)
-            time_refs[k] = r
-            fired = Ref(false)
-            push!(reset_refs, r)
-            push!(reset_fireds, fired)
-            push!(reset_tinits, tinit)
-            push!(
-                cross_cbs,
-                SciMLBase.DiscreteCallback(
-                    _CrossingCondition(sidx, c, fired),
-                    _CrossingAffect(sidx, c, r, fired); save_positions = (false, false)
-                )
+        tinit = spec.kind === :rootval ? convert(T, Inf) :
+            spec.tmax === nothing ? convert(T, tend) : convert(T, spec.tmax)
+        r = Ref{T}(tinit)
+        time_refs[k] = r
+        fired = Ref(false)
+        push!(reset_refs, r)
+        push!(reset_fireds, fired)
+        push!(reset_tinits, tinit)
+        push!(
+            cross_cbs,
+            SciMLBase.DiscreteCallback(
+                _CrossingCondition(sidx, c, fired),
+                _CrossingAffect(sidx, c, r, fired); save_positions = (false, false)
             )
-        else
-            time_refs[k] = nothing
+        )
+        # a rootval horizon before t_end must be a saved point to read the state there
+        h = _crossing_horizon(spec, tend)
+        if spec.kind === :rootval && saveat_use !== nothing && h < tend && !(h in saveat_use)
+            saveat_use = sort!(vcat(saveat_use, h))
         end
     end
     cbset = if isempty(cross_cbs)
@@ -4330,7 +4332,7 @@ function _ll_solve_de(dm::DataModel, idx::Int, θ, η_ind, cache::_LLCache, pre)
     cross_nt = NamedTuple{Tuple(crossings[k].name for k in 1:n_cross)}(
         Tuple(
             crossings[k].kind === :time ? time_refs[k][] :
-                _crossing_rootval_from_sol(sol, sidxs[k], thr[k]) for k in 1:n_cross
+                _crossing_rootval(sol, sidxs[k], thr[k], _crossing_horizon(crossings[k], tend), time_refs[k][]) for k in 1:n_cross
         )
     )
     return merge(acc, cross_nt)

@@ -99,8 +99,10 @@ function _simulate_sol_accessors(dm::DataModel, idx::Int, θ, η)
         cb = get_callback(events)
         infusion_rates = get_infusion_rates(events)
     end
+    # crossing values come from a dense trajectory, as in plotting
+    has_cross = !isempty(get_formulas_crossings(get_formulas(model)))
     plan = get_closed_form_plan(dm)
-    if is_cf_eligible(plan) && states === nothing &&
+    if !has_cross && is_cf_eligible(plan) && states === nothing &&
             (_cf_is_whole(plan) || cb === nothing)
         solver_cfg = get_solver_config(model)
         cf_alg = _resolve_ode_alg(solver_cfg.alg)
@@ -118,7 +120,7 @@ function _simulate_sol_accessors(dm::DataModel, idx::Int, θ, η)
     sc = (stiffness_check = solver_cfg.stiffness_check, fallback_kwargs = solver_cfg.fallback_kwargs)
     reset! = events === nothing ? nothing :
         _CrossingReset((), Base.RefValue{Bool}[], (), events)
-    if get_saveat(ind) === nothing
+    if has_cross || get_saveat(ind) === nothing
         solve_kwargs = _ode_solve_kwargs(
             solver_cfg.kwargs, NamedTuple(), (dense = true,)
         )
@@ -134,7 +136,7 @@ function _simulate_sol_accessors(dm::DataModel, idx::Int, θ, η)
             _solve_with_fallback(prob, alg, solver_cfg.fallback_alg, solver_cfg.args, reset!; sc..., solve_kwargs...) :
             _solve_with_fallback(prob, alg, solver_cfg.fallback_alg, solver_cfg.args, reset!; sc..., solve_kwargs..., callback = cb)
     end
-    return get_de_accessors_builder(get_de(model))(sol, compiled)
+    return _sol_accessors_with_crossings(model, sol, compiled, θ, η, const_cov)
 end
 
 # Shared per-(i, row, col) simulation body for both individual simulators. `check_df`
