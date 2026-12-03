@@ -1116,6 +1116,12 @@ function _validate_theta_override(dm::DataModel, θ, option::AbstractString)
 end
 
 function _validate_theta_0(dm::DataModel, θ0)
+    # Every estimator needs a complete start, including parameters fixed by constants (#465).
+    if θ0 !== nothing
+        for n in get_names(get_fixed(get_model(dm)))
+            hasproperty(θ0, n) || error("theta_0_untransformed is missing parameter $(n).")
+        end
+    end
     return _validate_theta_override(
         dm, θ0, "theta_0_untransformed"
     )

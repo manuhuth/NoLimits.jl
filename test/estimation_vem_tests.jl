@@ -120,6 +120,16 @@ end
     @test get_result(rd).notes.objective_kind === :neg_elbo
     rp = fit_model(dm, NoLimits.VEM(; init = :prior, n_samples = 8); rng = Xoshiro(1))
     @test isfinite(get_objective(rp))
+    # a partial start with constants names the missing parameter, not a FieldError (#465)
+    err = try
+        fit_model(
+            dm, NoLimits.VEM(); constants = (σ = 0.3,),
+            theta_0_untransformed = ComponentArray(a = 0.7, b = 0.1)
+        )
+    catch e
+        e
+    end
+    @test occursin("theta_0_untransformed is missing parameter", err.msg)
     # no dense n×n Hessian buffer for L-BFGS: memory grows linearly in N (4x N -> 4x bytes;
     # the dense buffer made this ratio about 5.2)
     m1 = NoLimits.VEM(; family = :diagonal, init = :prior, n_is = 0, refine = false, optim_kwargs = (; maxiters = 1))
