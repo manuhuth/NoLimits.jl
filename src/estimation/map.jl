@@ -99,6 +99,8 @@ function _fit_model(
     has_prior ||
         error("MAP requires priors on free fixed effects. Define priors in @fixedEffects (e.g., RealNumber(...; prior=Normal(...))), drop the prior-carrying parameters from `constants`, or use MLE instead.")
 
+    _map_only_bound_priors(fe, constants) &&
+        @warn "MAP: no free fixed effect has an explicit prior. The Uniform(lower, upper) priors implied by finite bounds only add a constant, so MAP returns the MLE estimates with the objective shifted by that constant. Declare priors with `prior = ...` or use MLE."
     _warn_unbounded_prior_at_bounds(fe)
     add_term = _combine_add_terms(_MAPTerm(fe), extra_objective)
     fit_kwargs = (
@@ -127,3 +129,29 @@ function _fit_model(
         fit_kwargs = fit_kwargs
     )
 end
+
+# Priors of the free fixed effects are all the Uniform(lower, upper) defaults that finite
+# bounds imply (#468). ponytail: matched by value, so an explicit Uniform equal to the
+# bounds also counts; a flag on the parameter would separate them.
+function _map_only_bound_priors(fe, constants::NamedTuple)
+    priors = get_priors(fe)
+    lo_all, hi_all = get_bounds_untransformed(fe)
+    any_prior = false
+    for k in keys(priors)
+        k in keys(constants) && continue
+        p = getfield(priors, k)
+        p isa Priorless && continue
+        hasproperty(lo_all, k) || return false
+        _is_bound_uniform(p, getproperty(lo_all, k), getproperty(hi_all, k)) || return false
+        any_prior = true
+    end
+    return any_prior
+end
+
+_is_bound_uniform(p::Uniform, lo::Real, hi::Real) = p.a == lo && p.b == hi
+function _is_bound_uniform(p::MultivariateDistribution, lo::AbstractVector, hi::AbstractVector)
+    ds = hasfield(typeof(p), :v) ? p.v : hasfield(typeof(p), :dists) ? p.dists : nothing
+    (ds === nothing || length(ds) != length(lo)) && return false
+    return all(d isa Flat || _is_bound_uniform(d, l, h) for (d, l, h) in zip(ds, lo, hi))
+end
+_is_bound_uniform(p, lo, hi) = false

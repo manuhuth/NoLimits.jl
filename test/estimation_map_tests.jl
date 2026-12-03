@@ -55,6 +55,18 @@ end
     dm_c = DataModel(model_c, df; primary_id = :ID, time_col = :t)
     @test_throws ErrorException fit_model(dm_c, NoLimits.MAP(); constants = (a = 0.3,))
     @test fit_model(dm_c, NoLimits.MAP()) isa FitResult
+
+    # Priors implied only by finite bounds: MAP runs, with a warning (#468).
+    fe_b = @fixedEffects begin
+        a = RealNumber(0.5; lower = 0.0, upper = 5.0)
+        σ = RealNumber(0.3, scale = :log)
+    end
+    @test NoLimits._map_only_bound_priors(fe_b, NamedTuple())
+    fe_p = @fixedEffects begin
+        a = RealNumber(0.5; lower = 0.0, upper = 5.0, prior = Normal(0.0, 1.0))
+    end
+    @test !NoLimits._map_only_bound_priors(fe_p, NamedTuple())
+    @test !NoLimits._map_only_bound_priors(fe_b, (a = 1.0,))
 end
 
 @testset "MAP with a matrix-variate prior on RealDiagonalMatrix" begin
