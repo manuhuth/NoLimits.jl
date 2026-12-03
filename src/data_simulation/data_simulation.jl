@@ -18,14 +18,6 @@ function _varying_at(dm::DataModel, ind::Individual, idx::Int, row::Int)
     return merge((t = t_val,), vals, get_dyn(get_series(ind)))
 end
 
-function _rngs_for_serialization(rng, serialization)
-    if serialization isa SciMLBase.EnsembleThreads
-        # Threads.@threads may use thread ids up to maxthreadid()
-        return [Random.MersenneTwister(rand(rng, UInt)) for _ in 1:Threads.maxthreadid()]
-    end
-    return rng
-end
-
 function _sampled_random_effects_for_individual(dm::DataModel, idx::Int, re_samples)
     re_names = get_re_names(get_random(get_model(dm)))
     isempty(re_names) && return ComponentArray(NamedTuple())
@@ -370,18 +362,13 @@ function simulate_data(
     re_samples = _sample_random_effects(dm, rng, θ)
     _attach_random_effects!(df, dm, re_samples)
 
-    rngs = _rngs_for_serialization(rng, serialization)
+    # One child stream per individual, so seeded output does not depend on the
+    # serialization or the thread count (#497).
+    seeds = rand(rng, UInt, length(get_individuals(dm)))
     if serialization isa SciMLBase.EnsembleThreads
-        # Chunk-indexed RNG assignment: each task owns RNG slot `c` for its whole stride.
-        # `rngs[Threads.threadid()]` is unsafe under task migration (two tasks could share
-        # one RNG, racing on its state and making the simulation nondeterministic).
-        n_chunks = length(rngs)
         try
-            Threads.@threads for c in 1:n_chunks
-                rng_c = rngs[c]
-                for i in c:n_chunks:length(get_individuals(dm))
-                    _simulate_individual!(df, dm, i, θ, re_samples, rng_c, replace_missings)
-                end
+            Threads.@threads for i in eachindex(seeds)
+                _simulate_individual!(df, dm, i, θ, re_samples, Random.Xoshiro(seeds[i]), replace_missings)
             end
         catch e
             throw(_nl_unwrap_exception(e))  # same exception as the serial path (#497)
@@ -389,8 +376,8 @@ function simulate_data(
     else
         # ponytail: EnsembleDistributed simulates serially (issue #184) — the `pmap`
         # branch was untested and worker startup dominates a per-individual simulate.
-        for i in eachindex(get_individuals(dm))
-            _simulate_individual!(df, dm, i, θ, re_samples, rng, replace_missings)
+        for i in eachindex(seeds)
+            _simulate_individual!(df, dm, i, θ, re_samples, Random.Xoshiro(seeds[i]), replace_missings)
         end
     end
 

@@ -457,6 +457,9 @@ end
 
     @test :η in propertynames(sim)
     @test any(sim.y .!= df.y)
+    # seeded output does not depend on the serialization (#497)
+    sim_s = simulate_data(dm; rng = MersenneTwister(20), serialization = EnsembleSerial())
+    @test sim_s.y == sim.y
     # errors in the threaded loop surface unwrapped, as in the serial path (#497)
     bad = (a = 0.3, σ = -1.0)
     @test_throws DomainError simulate_data(dm; theta_untransformed = bad, serialization = EnsembleThreads())
