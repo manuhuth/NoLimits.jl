@@ -199,6 +199,12 @@ end
     # an explicit selection keeps the caller's order
     @test ext._plot_individuals(dm, [3, 1]) == [3, 1]
     @test ext._ordered_levels(["b", "a", "b", "c"]) == ["b", "a", "c"]
+    # duplicates are dropped, Bool masks select by position, a bare Bool is rejected
+    @test NoLimits._resolve_individuals(dm, [3, 3, 1]) == [3, 1]
+    @test NoLimits._resolve_individuals(dm, [i in (2, 5) for i in 1:12]) == [2, 5]
+    @test_throws r"not Bool" NoLimits._resolve_individuals(dm, true)
+    @test_throws r"must have length 12" NoLimits._resolve_individuals(dm, [true, false])
+    @test length(_axes(plot_data(dm; individuals_idx = [2, 2]))) == 1
 
     # panel k sits at fldmod1(k, ncols): with ncols = 12 the titles run left to right
     title_x(fig, lab) = only(
