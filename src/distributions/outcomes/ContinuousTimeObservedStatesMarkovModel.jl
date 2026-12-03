@@ -65,6 +65,10 @@ function ContinuousTimeObservedStatesMarkovModel(
         "length(state_labels) must equal n_states ($n_states), " *
             "got $(length(state_labels))."
     )
+    allunique(state_labels) ||
+        error("state_labels must be unique, got $(state_labels).")
+    isfinite(Δt) ||
+        error("Δt must be finite for a continuous-time Markov model; got $(Δt). Check the time column for NaN or Inf values.")
     Δt >= 0 ||
         error("Δt must be nonnegative for a continuous-time Markov model; got $(Δt). Check that observation times are sorted within each individual.")
     _hmm_check_generator_matrix(transition_matrix)

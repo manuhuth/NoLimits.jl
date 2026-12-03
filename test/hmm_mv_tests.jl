@@ -205,6 +205,11 @@ for (label, M, mk) in mv_variants
         @test s_mv isa Vector
         @test length(s_mv) == 2
         @test all(isfinite, s_mv)
+
+        # Several draws: one column per draw (used to recurse forever).
+        X = rand(MersenneTwister(1), hmm, 3)
+        @test size(X) == (2, 3)
+        @test all(isfinite, X)
     end
 
     @testset "$label: mean, cov, var" begin

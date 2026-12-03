@@ -5,6 +5,7 @@ using DataFrames
 using Distributions
 using ForwardDiff
 using ComponentArrays
+using LinearAlgebra
 using Turing
 
 
@@ -227,16 +228,43 @@ end
 @testset "HMM constructor and quantile validation" begin
     E = (Normal(0.0, 1.0), Normal(3.0, 1.0))
     C = Categorical([0.5, 0.5])
-    @test_throws ErrorException DiscreteTimeDiscreteStatesHMM([1.2 -0.2; 0.5 0.5], E, C)
-    @test_throws ErrorException DiscreteTimeDiscreteStatesHMM([1.0 1.0; 1.0 1.0], E, C)
-    @test_throws ErrorException DiscreteTimeDiscreteStatesHMM([NaN 0.0; 0.0 1.0], E, C)
-    @test_throws ErrorException DiscreteTimeDiscreteStatesHMM([0.0 0.0; 0.0 0.0], E, C)
-    @test_throws ErrorException ContinuousTimeDiscreteStatesHMM(
+    # DomainError: an infeasible trial point in a fit scores -Inf instead of aborting.
+    @test_throws DomainError DiscreteTimeDiscreteStatesHMM([1.2 -0.2; 0.5 0.5], E, C)
+    @test_throws DomainError DiscreteTimeDiscreteStatesHMM([1.0 1.0; 1.0 1.0], E, C)
+    @test_throws DomainError DiscreteTimeDiscreteStatesHMM([NaN 0.0; 0.0 1.0], E, C)
+    @test_throws DomainError DiscreteTimeDiscreteStatesHMM([0.0 0.0; 0.0 0.0], E, C)
+    @test_throws DomainError ContinuousTimeDiscreteStatesHMM(
         [-1.0 -1.0; 2.0 -2.0], E, C, 1.0
     )
-    @test_throws ErrorException ContinuousTimeDiscreteStatesHMM(
+    @test_throws DomainError ContinuousTimeDiscreteStatesHMM(
         [-1.0 2.0; 2.0 -2.0], E, C, 1.0
     )
+    @test_throws "must be finite" ContinuousTimeDiscreteStatesHMM([-1.0 1.0; 2.0 -2.0], E, C, NaN)
+    @test_throws "must be finite" ContinuousTimeDiscreteStatesHMM([-1.0 1.0; 2.0 -2.0], E, C, Inf)
+    @test_throws "unique" DiscreteTimeObservedStatesMarkovModel([0.8 0.2; 0.3 0.7], C, [1, 1])
+
+    # :auto path sum with nearly equal exit rates matches :expv (relative gate).
+    E3 = (Normal(0, 1), Normal(1, 1), Normal(2, 1))
+    function chain_lp(x; mode = :auto)
+        Q = [-x[1] x[1] 0.0; 0.0 -x[2] x[2]; 0.0 0.0 0.0]
+        return logpdf(ContinuousTimeDiscreteStatesHMM(Q, E3, Categorical([1.0, 0, 0]), 2.0; propagation_mode = mode), 1.5)
+    end
+    x3 = [1.0, 1.0 + 1.0e-9]
+    @test isapprox(ForwardDiff.gradient(chain_lp, x3), ForwardDiff.gradient(z -> chain_lp(z; mode = :expv), x3); rtol = 1.0e-8)
+
+    # Equilibrium shortcut is gated on the decay rate -Re(λ), not |λ| (cyclic ring).
+    nr = 60
+    Qr = zeros(nr, nr)
+    for i in 1:nr
+        Qr[i, mod1(i + 1, nr)] = 1.0
+        Qr[i, i] = -1.0
+    end
+    λr = eigvals(Qr)
+    dtr = 205.0 / minimum(abs.(λr[abs.(λr) .> 1.0e-8]))
+    p0 = zeros(nr)
+    p0[1] = 1.0
+    pr = probabilities_hidden_states(ContinuousTimeDiscreteStatesHMM(Qr, ntuple(_ -> Normal(0, 1), nr), Categorical(p0), dtr))
+    @test maximum(abs.(pr .- transpose(exp(Qr * dtr)) * p0)) < 1.0e-9
     @test_throws ErrorException ContinuousTimeDiscreteStatesHMM(
         [-1.0 1.0; 2.0 -2.0], E, C, -1.0
     )
@@ -246,6 +274,33 @@ end
         [1.0 0.0; 0.0 1.0], (Normal(0.0, 0.1), Normal(10.0, 0.1)), C
     )
     @test all(isfinite, posterior_hidden_states(far, 1000.0))
+
+    # Posterior normalized in log space: all emission pdfs underflow at y = 60.
+    sep = DiscreteTimeDiscreteStatesHMM([0.95 0.05; 0.05 0.95], E, C)
+    @test posterior_hidden_states(sep, 60.0)[2] ≈ 1.0
+    @test NoLimits._hmm_logpdf_and_posterior(sep, 60.0)[2] == posterior_hidden_states(sep, 60.0)
+    sep_ct = ContinuousTimeDiscreteStatesHMM([-0.1 0.1; 0.1 -0.1], E, C, 1.0)
+    @test posterior_hidden_states(sep_ct, 60.0)[2] ≈ 1.0
+
+    # Second derivative of the chained filter stays finite with tiny state probabilities.
+    em3 = (Normal(0.0, 1.0), Normal(2.0, 1.0), Normal(4.0, 1.0))
+    function chain3(e)
+        r = 0.5 * exp(e)
+        init = [0.5, 0.3, 0.2]
+        tot = zero(e)
+        for k in 1:4
+            h = ContinuousTimeDiscreteStatesHMM(
+                [-r r 0.0; r -2r r; 0.0 0.0 0.0], em3, Categorical(init; check_args = false), 500.0
+            )
+            lp, init = NoLimits._hmm_logpdf_and_posterior(h, 2.0 + 0.3k)
+            tot += lp
+        end
+        return tot
+    end
+    d2 = ForwardDiff.derivative(x -> ForwardDiff.derivative(chain3, x), 0.0)
+    fd2 = (ForwardDiff.derivative(chain3, 1.0e-4) - ForwardDiff.derivative(chain3, -1.0e-4)) / 2.0e-4
+    @test isfinite(d2)
+    @test isapprox(d2, fd2; rtol = 1.0e-3, atol = 1.0e-6)
 
     # Quantiles of a discrete mixture must land on the support, not between its atoms.
     disc = DiscreteTimeDiscreteStatesHMM(

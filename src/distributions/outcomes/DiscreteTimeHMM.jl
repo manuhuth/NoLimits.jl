@@ -86,17 +86,14 @@ end
 Compute posterior probabilities of hidden states given observation `y`.
 """
 function posterior_hidden_states(hmm::DiscreteTimeDiscreteStatesHMM, y::Real)
-    # Same op order as the former vector pipeline (propagate, normalize by the
-    # same sum, weight by the emission pdf, normalize) with the per-state steps
-    # fused into tuples — bit-identical values, one matvec + the output vector
-    # instead of four intermediate vectors per call (this runs once per row in
-    # the HMM forward filter).
+    # Per-state steps fused into tuples; normalized in log space (runs once per
+    # row in the HMM forward filter).
     p = transpose(hmm.transition_matrix) * hmm.initial_dist.p
     s = sum(p)
     dists = hmm.emission_dists
     pt = _hmm_probs_tuple(p, dists)
-    u = map((pi, d) -> (pi / s) * pdf(d, y), pt, dists)
-    return _hmm_normalize_posterior(u, map(pi -> pi / s, pt))
+    lw = map((pi, d) -> _hmm_log(pi / s) + logpdf(d, y), pt, dists)
+    return _hmm_posterior_from_logs(lw, _hmm_logsumexp(lw), map(pi -> pi / s, pt))
 end
 
 function Distributions.pdf(hmm::DiscreteTimeDiscreteStatesHMM, y::Real)
@@ -112,22 +109,21 @@ function Distributions.logpdf(hmm::DiscreteTimeDiscreteStatesHMM, y::Real)
     s = sum(p)
     dists = hmm.emission_dists
     pt = _hmm_probs_tuple(p, dists)
-    xs = map((pi, d) -> log(pi / s) + logpdf(d, y), pt, dists)
+    xs = map((pi, d) -> _hmm_log(pi / s) + logpdf(d, y), pt, dists)
     return _hmm_logsumexp(xs)
 end
 
 # Combined accessor sharing the one-step propagation (p, s, pt) between the
-# likelihood and the posterior; the per-state pdf/logpdf calls stay separate, so
-# this is bit-identical to calling `logpdf`/`posterior_hidden_states` above. The
-# generic fallback in `_HMMUtils.jl` recomputes the propagation matvec twice.
+# likelihood and the posterior, and the per-state log weights between both; values
+# equal calling `logpdf`/`posterior_hidden_states` above.
 function _hmm_logpdf_and_posterior(hmm::DiscreteTimeDiscreteStatesHMM, y::Real)
     p = transpose(hmm.transition_matrix) * hmm.initial_dist.p
     s = sum(p)
     dists = hmm.emission_dists
     pt = _hmm_probs_tuple(p, dists)
-    lp = _hmm_logsumexp(map((pi, d) -> log(pi / s) + logpdf(d, y), pt, dists))
-    u = map((pi, d) -> (pi / s) * pdf(d, y), pt, dists)
-    return lp, _hmm_normalize_posterior(u, map(pi -> pi / s, pt))
+    lw = map((pi, d) -> _hmm_log(pi / s) + logpdf(d, y), pt, dists)
+    lp = _hmm_logsumexp(lw)
+    return lp, _hmm_posterior_from_logs(lw, lp, map(pi -> pi / s, pt))
 end
 
 function Distributions.rand(rng::AbstractRNG, hmm::DiscreteTimeDiscreteStatesHMM)

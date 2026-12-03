@@ -122,8 +122,8 @@ function posterior_hidden_states(hmm::MVDiscreteTimeDiscreteStatesHMM, y::Abstra
     pt = _hmm_probs_tuple(p, dists)
     obs_idx = findall(!ismissing, y)
     y_obs = [y[m] for m in obs_idx]
-    u = map((pi, d) -> (pi / s) * exp(_mv_emission_logpdf(d, y, obs_idx, y_obs)), pt, dists)
-    return _hmm_normalize_posterior(u, map(pi -> pi / s, pt))
+    lw = map((pi, d) -> _hmm_log(pi / s) + _mv_emission_logpdf(d, y, obs_idx, y_obs), pt, dists)
+    return _hmm_posterior_from_logs(lw, _hmm_logsumexp(lw), map(pi -> pi / s, pt))
 end
 
 # ---------------------------------------------------------------------------
@@ -139,7 +139,7 @@ function Distributions.logpdf(hmm::MVDiscreteTimeDiscreteStatesHMM, y::AbstractV
     pt = _hmm_probs_tuple(p, dists)
     obs_idx = findall(!ismissing, y)
     y_obs = [y[m] for m in obs_idx]
-    xs = map((pi, d) -> log(pi / s) + _mv_emission_logpdf(d, y, obs_idx, y_obs), pt, dists)
+    xs = map((pi, d) -> _hmm_log(pi / s) + _mv_emission_logpdf(d, y, obs_idx, y_obs), pt, dists)
     return _hmm_logsumexp(xs)
 end
 
@@ -162,14 +162,19 @@ function _hmm_logpdf_and_posterior(
     obs_idx = findall(!ismissing, y)
     y_obs = [y[m] for m in obs_idx]
     ls = map(d -> _mv_emission_logpdf(d, y, obs_idx, y_obs), dists)
-    lp = _hmm_logsumexp(map((pi, l) -> log(pi / s) + l, pt, ls))
-    u = map((pi, l) -> (pi / s) * exp(l), pt, ls)
-    return lp, _hmm_normalize_posterior(u, map(pi -> pi / s, pt))
+    lw = map((pi, l) -> _hmm_log(pi / s) + l, pt, ls)
+    lp = _hmm_logsumexp(lw)
+    return lp, _hmm_posterior_from_logs(lw, lp, map(pi -> pi / s, pt))
 end
 
 function Distributions.rand(rng::AbstractRNG, hmm::MVDiscreteTimeDiscreteStatesHMM)
     state = rand(rng, Categorical(probabilities_hidden_states(hmm)))
     return _mv_emission_rand(rng, hmm.emission_dists[state])
+end
+
+# Without it the generic multivariate rand(rng, hmm, n) recurses forever.
+function Distributions._rand!(rng::AbstractRNG, hmm::MVDiscreteTimeDiscreteStatesHMM, x::AbstractVector{<:Real})
+    return copyto!(x, rand(rng, hmm))
 end
 
 function Distributions.mean(hmm::MVDiscreteTimeDiscreteStatesHMM)
