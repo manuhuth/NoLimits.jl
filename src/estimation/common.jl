@@ -2639,7 +2639,7 @@ function reestimate_ebes(
     # Compute batch structure once; derive active batch set if individuals are specified.
     _, batch_infos_pre, const_cache_pre = _build_re_batch_infos(dm, constants_re)
     active_batch_indices = if individuals !== nothing
-        ind_indices = Set(dm.id_index[id] for id in individuals if haskey(dm.id_index, id))
+        ind_indices = Set(_cdll_id_to_index(dm, id) for id in individuals)
         findall(
             bi -> any(i ∈ ind_indices for i in get_inds(batch_infos_pre[bi])),
             eachindex(batch_infos_pre)

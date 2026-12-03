@@ -665,6 +665,9 @@ end
         collect(pop[pop.id .== 11, :prediction]); atol = 1.0e-3
     )
 
+    # A mistyped id is an error, not a silent no-op (F27).
+    @test_throws r"Unknown individual id" NoLimits.reestimate_ebes(res; individuals = [99])
+
     # Same-dm partial reestimate still keeps the stored modes for unrequested batches.
     res2 = NoLimits.reestimate_ebes(res; individuals = [1])
     ebe_before = NoLimits.get_random_effects(res)
