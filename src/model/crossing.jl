@@ -34,6 +34,25 @@ struct CrossingSpec
 end
 
 # Markers recognized and rewritten by @formulas; never actually invoked at runtime.
+"""
+    crossing_time(:state, :threshold; tmax = T)
+
+First time the ODE state `state` crosses the level `threshold`. Usable only as a
+deterministic node inside `@formulas`, e.g. `tc = crossing_time(:x, :thr; tmax = 24.0)`,
+whose value can then enter an outcome distribution such as `zt ~ Normal(tc, σ)`.
+
+- `:state` names a state of `@DifferentialEquation`; `:threshold` names a fixed effect or
+  a `@preDifferentialEquation` variable that gives the level.
+- The crossing is direction-agnostic: the first sign change of `state(t) - threshold`,
+  upwards or downwards. A state that starts exactly on the level has crossed at `t0`.
+- `tmax` (optional) defaults to the end of the individual's integration span. If the
+  state has not crossed by `min(tmax, t_end)`, the node returns `tmax`.
+- Detection runs during integration and locates the root on the solver's step interpolant;
+  the result is exact under ForwardDiff. Within one solver step only a single interior
+  extremum is examined, so two crossings and a return inside one step can be missed.
+
+See also [`crossing_rootval`](@ref).
+"""
 function crossing_time(args...; kwargs...)
     error(
         "`crossing_time` may only be used as a deterministic node inside @formulas, " *
@@ -41,6 +60,17 @@ function crossing_time(args...; kwargs...)
     )
 end
 
+"""
+    crossing_rootval(:state, :threshold; tmax = T)
+
+Root value of a threshold crossing, for a time-to-event likelihood that keeps a gradient
+when the event is not observed. Usable only as a deterministic node inside `@formulas`,
+e.g. `rv = crossing_rootval(:x, :thr)` paired with `rz ~ Normal(rv, σ)`.
+
+The arguments are as in [`crossing_time`](@ref). The value is `0` if the state crosses
+the level by the horizon `h = min(tmax, t_end)` (including a start exactly on the
+level), and `state(h) - threshold` otherwise.
+"""
 function crossing_rootval(args...; kwargs...)
     error(
         "`crossing_rootval` may only be used as a deterministic node inside @formulas, " *
