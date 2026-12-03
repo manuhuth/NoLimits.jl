@@ -1152,7 +1152,8 @@ function FOCEI(;
         hessian_options
     _validate_laplace_hessian_options(hess, "FOCEI")
     _validate_laplace_keywords(
-        "FOCEI", inner_grad_tol, multistart_n, multistart_k, multistart_max_rounds
+        "FOCEI", inner_grad_tol, multistart_n, multistart_k, multistart_max_rounds, :backtrack,
+        multistart_grad_tol
     )
     cache = cache_options === nothing ? LaplaceCacheOptions(theta_tol) : cache_options
     ms = multistart_options === nothing ?

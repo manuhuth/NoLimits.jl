@@ -1042,8 +1042,8 @@ end
     @test_throws ErrorException NoLimits.SAEM(; louis_draws = 50, sa_schedule = "bad")
     @test_throws ErrorException NoLimits.SAEM(; louis_draws = 50, sa_anneal_schedule = "exponetial")
 
-    l_str = NoLimits.Laplace(; multistart_sampling = "random", nan_recovery = "error")
-    l_sym = NoLimits.Laplace(; multistart_sampling = :random, nan_recovery = :error)
+    l_str = NoLimits.Laplace(; multistart_sampling = "random", nan_recovery = "fd")
+    l_sym = NoLimits.Laplace(; multistart_sampling = :random, nan_recovery = :fd)
     @test l_str.multistart.sampling === l_sym.multistart.sampling
     @test l_str.nan_recovery === l_sym.nan_recovery
 

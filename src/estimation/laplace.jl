@@ -2986,8 +2986,9 @@ function AcceptedWarmStarts(;
         d_min::Real = 2.0, u_min::Real = 1.0e-3, seed::Integer = 0,
         initial_multistart::Bool = false, refresh::Bool = true
     )
-    multistart_every === nothing || multistart_every >= 1 ||
-        error("AcceptedWarmStarts: multistart_every must be ≥ 1 or nothing; got $(multistart_every).")
+    multistart_every === nothing ||
+        (multistart_every isa Integer && !(multistart_every isa Bool) && multistart_every >= 1) ||
+        error("AcceptedWarmStarts: multistart_every must be an integer ≥ 1 or nothing; got $(repr(multistart_every)).")
     n_draw >= 1 && n_local >= 1 ||
         error("AcceptedWarmStarts: n_draw and n_local must be ≥ 1.")
     0 < u_min < 0.5 || error("AcceptedWarmStarts: u_min must lie in (0, 0.5); got $(u_min).")
@@ -3113,6 +3114,9 @@ random effects.
 - `use_hutchinson::Bool = false`: use Hutchinson estimator instead of Cholesky for log-det.
 - `hutchinson_n::Int = 8`: number of Rademacher vectors for the Hutchinson estimator.
 - `theta_tol::Float64 = 0.0`: fixed-effect change tolerance for EBE caching.
+- `nan_recovery::Symbol = :backtrack`: handling of a non-finite outer gradient. `:backtrack`
+  reports a non-finite objective so the line search backtracks, `:fd` falls back to a
+  finite-difference gradient, and `:nan` passes the NaN gradient to the optimizer.
 - `warm_starts = nothing`: inner-mode warm-start strategy. `nothing` warm-starts from the
   modes of the last evaluated θ. [`AcceptedWarmStarts`](@ref) warm-starts from the modes of
   the last accepted outer iterate, optionally with a periodic prior-LHS inner multistart.
@@ -3185,16 +3189,24 @@ function _validate_laplace_hessian_options(h, label = "Laplace")
 end
 
 # Keyword checks shared by the Laplace and FOCEI constructors.
-function _validate_laplace_keywords(label, inner_grad_tol, n, k, max_rounds, nan_recovery = :backtrack)
+function _validate_laplace_keywords(
+        label, inner_grad_tol, n, k, max_rounds, nan_recovery = :backtrack,
+        multistart_grad_tol = :auto
+    )
     (inner_grad_tol === :auto || (inner_grad_tol isa Real && isfinite(inner_grad_tol) && inner_grad_tol > 0)) ||
         throw(ArgumentError("$label: inner_grad_tol must be :auto or a finite number > 0; got $(repr(inner_grad_tol))."))
     (n isa Integer && n >= 0) ||
         throw(ArgumentError("$label: multistart_n must be an integer >= 0; got $(repr(n))."))
     (k isa Integer && k >= 0) ||
         throw(ArgumentError("$label: multistart_k must be an integer >= 0; got $(repr(k))."))
+    # n = 0 switches the multistart off, whatever k is.
+    (n == 0 || k <= n) ||
+        throw(ArgumentError("$label: multistart_k must be <= multistart_n; got multistart_k = $k, multistart_n = $n."))
     (max_rounds isa Integer && max_rounds >= 1) ||
         throw(ArgumentError("$label: multistart_max_rounds must be an integer >= 1; got $(repr(max_rounds))."))
-    nan_recovery isa Union{Symbol, AbstractString} ||
+    (multistart_grad_tol === :auto || (multistart_grad_tol isa Real && isfinite(multistart_grad_tol) && multistart_grad_tol >= 0)) ||
+        throw(ArgumentError("$label: multistart_grad_tol must be :auto or a finite number >= 0; got $(repr(multistart_grad_tol))."))
+    (nan_recovery isa Union{Symbol, AbstractString} && _as_symbol(nan_recovery) in (:backtrack, :fd, :nan)) ||
         throw(ArgumentError("$label: nan_recovery must be :backtrack, :fd or :nan; got $(repr(nan_recovery))."))
     return nothing
 end
@@ -3248,7 +3260,8 @@ function Laplace(;
         ) : hessian_options
     _validate_laplace_hessian_options(hess)
     _validate_laplace_keywords(
-        "Laplace", inner_grad_tol, multistart_n, multistart_k, multistart_max_rounds, nan_recovery
+        "Laplace", inner_grad_tol, multistart_n, multistart_k, multistart_max_rounds, nan_recovery,
+        multistart_grad_tol
     )
     cache = cache_options === nothing ? LaplaceCacheOptions(theta_tol) : cache_options
     ms = multistart_options === nothing ?

@@ -923,6 +923,18 @@ end
         @test M(; multistart_n = 0, multistart_k = 0) isa M
     end
     @test_throws ArgumentError NoLimits.Laplace(; nan_recovery = true)
+    # #469: membership, k <= n and a finite multistart_grad_tol
+    @test_throws ArgumentError NoLimits.Laplace(; nan_recovery = :foo)
+    @test NoLimits.Laplace(; nan_recovery = "fd").nan_recovery === :fd
+    for M in (NoLimits.Laplace, NoLimits.FOCEI)
+        @test_throws ArgumentError M(; multistart_n = 10, multistart_k = 100)
+        @test_throws ArgumentError M(; multistart_grad_tol = NaN)
+        @test_throws ArgumentError M(; multistart_grad_tol = -1.0)
+        @test M(; multistart_n = 0) isa M
+    end
+    @test_throws ErrorException NoLimits.AcceptedWarmStarts(; multistart_every = 2.5)
+    @test_throws ErrorException NoLimits.AcceptedWarmStarts(; multistart_every = true)
+    @test NoLimits.AcceptedWarmStarts(; multistart_every = 2).multistart_every == 2
     @test_throws ErrorException NoLimits.FOCEI(; jitter = -1.0)
     @test_throws ErrorException NoLimits.FOCEI(; max_tries = 0)
 end
