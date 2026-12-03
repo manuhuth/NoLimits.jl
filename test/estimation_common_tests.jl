@@ -1650,6 +1650,14 @@ end
     @test_throws r"MLE does not support .constants_re." fit_model(
         dm, NL.MLE(); constants_re = (η = Dict(1 => 0.5),)
     )
+    # Unsupported ensembles are rejected instead of running serially (#497).
+    @test_throws r"EnsembleSplitThreads.*not supported" fit_model(
+        dm, NL.Laplace(); serialization = SciMLBase.EnsembleSplitThreads()
+    )
+    @test_throws r"fold_serialization" NL.fit_cv(
+        NL.cross_validate(dm, 2), NL.Laplace();
+        fold_serialization = SciMLBase.EnsembleSplitThreads()
+    )
 end
 
 @testset "NaN outer gradient from a truncated RE is not reported as converged" begin

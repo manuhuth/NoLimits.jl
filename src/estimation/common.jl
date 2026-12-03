@@ -3644,6 +3644,7 @@ function fit_model(
     get(kwargs, :re_0, nothing) === nothing || _base_method(method) isa Union{SAEM, MCEM} ||
         error("re_0 is supported only by SAEM and MCEM; got $(nameof(typeof(method))).")
     _check_fit_kwargs(dm, method, args, kwargs)
+    _check_serialization(get(kwargs, :serialization, EnsembleThreads()))
     _warn_small_weights(dm)
     _warn_degenerate_soft_trees(dm, get(kwargs, :theta_0_untransformed, nothing))
     try
@@ -3663,6 +3664,17 @@ function fit_model(
         unwrapped = _nl_unwrap_exception(e)
         unwrapped === e ? rethrow() : throw(unwrapped)
     end
+end
+
+# Only serial and threaded evaluation are implemented; others used to run serially
+# without notice (#497).
+function _check_serialization(s, option::AbstractString = "serialization")
+    s isa Union{SciMLBase.EnsembleSerial, SciMLBase.EnsembleThreads} && return nothing
+    throw(
+        ArgumentError(
+            "$(option) = $(nameof(typeof(s)))() is not supported; use EnsembleSerial() or EnsembleThreads()."
+        )
+    )
 end
 
 # A typo or a method option passed to `fit_model` otherwise fails as a multi-screen
