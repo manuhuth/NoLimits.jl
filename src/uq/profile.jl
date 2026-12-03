@@ -431,8 +431,14 @@ function _compute_uq_profile(
                 @warn "Profile UQ: the $(side) endpoint for $(active_names[j]) may be inaccurate; the objective rises by $(rise[j]) there instead of $(threshold). Try profile_method = :FIXED_STEP or a smaller profile_ftol_abs." maxlog = 10
         end
         endpoint_found[j] = isfinite(lower_prof_t[j]) && isfinite(upper_prof_t[j])
-        endpoint_found[j] ||
-            @warn "Profile UQ did not locate both endpoints for $(active_names[j]); try a larger profile_scan_width or profile_max_iter." left_status = r.left_status right_status = r.right_status
+        if !endpoint_found[j]
+            # :NonIdentifiable here means the scan reached its window, not a bound (#462).
+            if :NonIdentifiable in (left_status[j], right_status[j])
+                @warn "Profile UQ did not locate both endpoints for $(active_names[j]): the scan window (width $(scan_widths[j])) was reached before the objective crossed the threshold, so the parameter is non-identifiable or the window is too small. Try a larger profile_scan_width." left_status = left_status[j] right_status = right_status[j]
+            else
+                @warn "Profile UQ did not locate both endpoints for $(active_names[j]); try a larger profile_scan_width or profile_max_iter." left_status = left_status[j] right_status = right_status[j]
+            end
+        end
     end
 
     θ_coords_t = _coords_on_transformed_layout(fe, θ_hat_t, free_names; natural = false)

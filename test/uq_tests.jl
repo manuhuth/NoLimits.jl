@@ -544,6 +544,13 @@ end
     ips = get_uq_intervals(compute_uq(res_s; method = :profile); scale = :transformed, as_component = false)
     @test isapprox(ips.lower[1], θs.a - half; atol = 1.0e-2 * half)
     @test isapprox(ips.upper[1], θs.a + half; atol = 1.0e-2 * half)
+
+    # A scan cut by its window keeps :NonIdentifiable and says so (#462).
+    uq_w = @test_logs (:warn, r"scan window") match_mode = :any compute_uq(
+        res_s; method = :profile, profile_scan_width = 1.0e-3 * half
+    )
+    @test get_uq_diagnostics(uq_w).left_status == [:NonIdentifiable]
+    @test get_uq_diagnostics(uq_w).right_status == [:NonIdentifiable]
 end
 
 @testset "UQ profile for Laplace" begin
