@@ -443,11 +443,11 @@ end
     @test length(re_dfs.η_id.ID) == 2 && length(re_dfs.η_site.SITE) == 2
 end
 
-@testset "Laplace: prior of a fixed level shared by batches is counted once" begin
+@testset "Laplace: a fixed level shared by batches is conditioned on" begin
     # Site A is fixed through constants_re and shared by 4 subjects with free subject REs,
     # so it sits in 4 batches; site B is free (one batch). The model is linear Gaussian, so
-    # Laplace is exact: at the start the objective is the exact marginal −log p(y | θ), with
-    # the prior of the fixed site level counted once (it was counted once per batch).
+    # Laplace is exact: at the start the objective is the exact marginal −log p(y | θ, b_A).
+    # The prior of the fixed level is not added (#480: it is unbounded as ω_s -> 0).
     model = @Model begin
         @covariates begin
             t = Covariate()
@@ -478,7 +478,7 @@ end
     @test length(infos) == 5
     @test count(info -> any(<=(4), NoLimits.get_inds(info)), infos) == 4
     function exact_nll(θ)
-        ll = logpdf(Normal(0.0, θ.ω_s), bA)
+        ll = 0.0
         for i in 1:4
             V = θ.σ^2 * I + θ.ω_id^2 * ones(3, 3)
             ll += logpdf(MvNormal(fill(θ.a + bA, 3), V), df.y[df.ID .== i])
@@ -493,14 +493,13 @@ end
         r = fit_model(dm, m; constants_re = cre)
         @test get_objective(r) ≈ exact_nll(get_params(r; scale = :untransformed)) rtol = 1.0e-8
     end
-    # the RE prior summed over batches (SAEM/MCEM Q2, dev API) counts the fixed level once
+    # the RE prior summed over batches (SAEM/MCEM Q2, dev API) has no fixed-level term
     θ = ComponentArray(a = 0.3, σ = 0.5, ω_id = 0.7, ω_s = 0.9)
     lp = sum(
         NoLimits.re_logprior(dm, info, θ, zeros(NoLimits.get_n_b(info)); const_cache = cc)
             for info in infos
     )
-    @test lp ≈ 6 * logpdf(Normal(0.0, 0.7), 0.0) + logpdf(Normal(0.0, 0.9), 0.0) +
-        logpdf(Normal(0.0, 0.9), bA) rtol = 1.0e-12
+    @test lp ≈ 6 * logpdf(Normal(0.0, 0.7), 0.0) + logpdf(Normal(0.0, 0.9), 0.0) rtol = 1.0e-12
 end
 
 @testset "Laplace fit single-thread vs multithread (if available)" begin

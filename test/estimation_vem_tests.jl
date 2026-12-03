@@ -391,13 +391,12 @@ end
     @test (obj((n, it, r) -> 1:30) + obj((n, it, r) -> 31:n)) / 2 ≈ obj(:all) rtol = 1.0e-10
 
     # levels fixed by constants_re enter as for Laplace: a batch without free levels
-    # contributes log p(y_b, b_fixed | θ) (at the start: a = b = 0, η = 0)
+    # contributes log p(y_b | b_fixed, θ) (at the start: a = b = 0, η = 0; #480)
     cre = (; η = Dict(1 => [0.0, 0.0]))
     rc = fit_model(dm, _vem_frozen(); constants_re = cre, rng = Xoshiro(3))
     rr = fit_model(mk(df[df.ID .!= 1, :]), _vem_frozen(); rng = Xoshiro(3))
     θc = get_params(rc; scale = :untransformed)
-    ll1 = sum(logpdf.(Normal(0.0, θc.σ), df.y[df.ID .== 1])) +
-        logpdf(MvNormal(zeros(2), Matrix(θc.Ω)), zeros(2))
+    ll1 = sum(logpdf.(Normal(0.0, θc.σ), df.y[df.ID .== 1]))
     @test get_objective(rc) ≈ get_objective(rr) - ll1 rtol = 1.0e-10
     @test get_result(rc).notes.elbo ≈ get_result(rr).notes.elbo + ll1 rtol = 1.0e-10
     # at the start q is the exact posterior of this linear Gaussian model, so the reported
@@ -416,10 +415,11 @@ end
         collect(get_params(rcl; scale = :untransformed)) atol = 0.03
 end
 
-@testset "VEM: prior of a fixed level shared by batches is counted once" begin
+@testset "VEM: a fixed level shared by batches is conditioned on" begin
     # site A fixed through constants_re, shared by 4 subjects with free subject REs (4
     # batches); site B free. At the start q is the exact posterior of this linear Gaussian
-    # model, so the objective is the exact −log p(y | θ) with the fixed prior counted once.
+    # model, so the objective is the exact −log p(y | θ, b_A); the fixed level's prior
+    # density is not part of it (#480).
     model = @Model begin
         @covariates begin
             t = Covariate()
@@ -448,8 +448,7 @@ end
     J = ones(3, 3)
     VB = 0.25 * I(6) + 0.49 * [J zeros(3, 3); zeros(3, 3) J] + 0.81 * ones(6, 6)
     nll = -(
-        logpdf(Normal(0.0, 0.9), 0.4) +
-            sum(logpdf(MvNormal(fill(0.7, 3), 0.25 * I + 0.49 * J), df.y[df.ID .== i]) for i in 1:4) +
+        sum(logpdf(MvNormal(fill(0.7, 3), 0.25 * I + 0.49 * J), df.y[df.ID .== i]) for i in 1:4) +
             logpdf(MvNormal(fill(0.3, 6), Matrix(VB)), df.y[df.ID .> 4])
     )
     r = fit_model(dm, _vem_frozen(); constants_re = cre, rng = Xoshiro(3))

@@ -875,17 +875,11 @@ function _warn_nonsmooth_outcome(dm::DataModel, batch_infos, θu, const_cache, l
     return nothing
 end
 
-# Evaluates log p(η_const | θ) for the constant RE levels owned by the batch.
-# Fixed levels do not link batches, so a level fixed through `constants_re` (e.g. a site
-# shared by subjects with free subject REs) can sit in several batches. Only the batch of
-# its owner (`const_cache.owner`, its first individual) counts its prior, so every sum over
-# batches — Laplace/FOCEI/GHQuadrature objectives, the SAEM/MCEM Q functions, the VEM ELBO —
-# counts each fixed level exactly once:
-#   log p(y, b | θ) = Σ_batches [log p(y_b | b, θ) + log p(b_free | θ)] + Σ_fixed log p(b_fixed | θ).
-# Weighting: the term takes the weight of its owner's batch. DataModel weights are equal
-# within each group of individuals sharing any RE level, constant levels included, so all
-# batches holding one fixed level carry the same weight and this is the weight of the level.
-# The term is constant in b, so the EB modes and the b-Hessians do not depend on it.
+# Support check of the constant RE levels owned by the batch: 0 when every fixed level
+# lies in the support of its prior, else -Inf. Fixed levels are conditioned on (#480):
+#   log p(y, b | θ) = Σ_batches [log p(y_b | b, θ) + log p(b_free | θ)],
+# their prior density is not added (it is unbounded as the RE scale -> 0). A level fixed
+# through `constants_re` can sit in several batches; only its owner's batch checks it.
 function _const_re_prior_logf(
         dm::DataModel,
         batch_info::REBatchInfo,
@@ -925,8 +919,10 @@ function _const_re_prior_logf(
                 else
                     _logpdf_re_static(keys(dists), values(dists), re, v, T)
                 end
+                # #480: a pinned level is conditioned on, so its prior density is not
+                # part of the objective (it is unbounded as the RE scale -> 0); only
+                # its support is checked.
                 isfinite(lp) || return T(-Inf)
-                ll += lp
             end
         end
     end

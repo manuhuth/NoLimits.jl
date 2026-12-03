@@ -296,6 +296,9 @@ Validation rules for `constants_re`:
 - Level names must exist in the corresponding grouping column.
 - Values must have the correct dimension (scalar for univariate RE; vector for multivariate RE).
 
+A fixed level is conditioned on: it contributes the conditional likelihood of its observations,
+and its random-effect prior density is not part of the objective.
+
 ## Accessing Results
 
 After fitting, results are accessed through the standard accessor interface.

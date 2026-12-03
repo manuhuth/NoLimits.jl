@@ -924,9 +924,8 @@ function _vem_re_sd_names(dm::DataModel, idx_free::ComponentArray)
     return names
 end
 
-# whether a batch carries the prior of a random-effect level fixed by `constants_re`: a
-# fixed level shared by several batches is counted only in the batch of its owner
-# (`_const_re_prior_logf`), so its prior enters the objective once
+# whether a batch owns a random-effect level fixed by `constants_re` (its support check in
+# `_const_re_prior_logf`; the level's prior density is not part of the objective, #480)
 function _vem_has_const_levels(dm::DataModel, info::REBatchInfo, const_cache)
     isempty(const_cache.is_const) && return false
     ids = get_ind_level_ids(get_laplace_cache(get_re_group_info(dm)))

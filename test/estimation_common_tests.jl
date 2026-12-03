@@ -847,11 +847,9 @@ end
         -get_objective(res_l); rtol = 1.0e-6
     )
 
-    # Issue #171: RE levels pinned via `constants_re` are not integrated over, so their
-    # prior density has to be added back. It was dropped, which made the accessor a
-    # conditional likelihood in those levels (its η-derivative lost the -η prior term).
-    # With every level pinned nothing is left to integrate, so the accessor must equal
-    # the complete-data joint at the same values.
+    # RE levels pinned via `constants_re` are conditioned on (#480): with every level
+    # pinned nothing is left to integrate, so the accessor equals the conditional
+    # likelihood, i.e. the complete-data joint without the RE prior density.
     res_c = fx_constre_laplace()      # symbol IDs, so RE levels can be pinned
     dm_c = fx_constre_dm()
     θ_c = NoLimits.get_params(res_c; scale = :untransformed)
@@ -863,7 +861,8 @@ end
         ),
     )
     joint = sum(
-        complete_data_loglikelihood(dm_c, i, θ_c, (; η = re_tab[i, :η_1]))
+        complete_data_loglikelihood(dm_c, i, θ_c, (; η = re_tab[i, :η_1])) -
+            logpdf(Normal(0.0, 0.5), re_tab[i, :η_1])
             for i in 1:length(get_individuals(dm_c))
     )
     @test isapprox(
