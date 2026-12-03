@@ -491,6 +491,10 @@ function _solve_dense_individual(
     alg = _resolve_ode_alg(solver_cfg.alg)
     solve_kwargs = _ode_solve_kwargs(solver_cfg.kwargs, ode_kwargs, (dense = true,))
     fb = solver_cfg.fallback_alg
+    if infusion_rates !== nothing
+        alg = _eager_interpolant(alg)
+        fb === nothing || (fb = _eager_interpolant(fb))
+    end
     sc = solver_cfg.stiffness_check
     reset! = events === nothing ? nothing :
         _CrossingReset((), Base.RefValue{Bool}[], (), events)

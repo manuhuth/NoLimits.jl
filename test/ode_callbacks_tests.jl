@@ -181,6 +181,30 @@ using OrdinaryDiffEq
             time_col = :t, evid_col = :EVID, amt_col = :AMT, rate_col = :RATE,
             cmt_col = :CMT
         )
+
+        # Lazy Vern interpolants re-evaluated the RHS after the solve with the final
+        # (zero) infusion rate, so the dense solution was wrong inside the window (#479).
+        @test !NoLimits._eager_interpolant(Vern9()).lazy
+        @test NoLimits._eager_interpolant(Tsit5()) isa Tsit5
+        @test !NoLimits._eager_interpolant(AutoVern7(Rodas5P())).algs[1].lazy
+        df_win = DataFrame(
+            ID = 1, t = [0.0, 0.5, 3.0], EVID = [0, 1, 0], AMT = [0.0, 1.0, 0.0],
+            RATE = [0.0, 0.5, 0.0], CMT = 1, y = [0.0, missing, 1.0]
+        )
+        for alg in (Vern7(), Vern9(), AutoVern9(Rodas5P()))
+            m_alg = set_solver_config(
+                model; alg = alg, closed_form = :off, kwargs = (; reltol = 1.0e-10, abstol = 1.0e-10)
+            )
+            dm_win = DataModel(
+                m_alg, df_win; primary_id = :ID, time_col = :t,
+                evid_col = :EVID, amt_col = :AMT, rate_col = :RATE, cmt_col = :CMT
+            )
+            sol, _ = NoLimits._solve_dense_individual(
+                dm_win, get_individuals(dm_win)[1], get_θ0_untransformed(m_alg.fixed.fixed), ComponentArray()
+            )
+            exact(t) = clamp(0.5 * (t - 0.5), 0.0, 1.0)
+            @test maximum(abs(sol(t)[1] - exact(t)) for t in 0.0:0.05:3.0) < 1.0e-6
+        end
     end
 
     @testset "Reset" begin

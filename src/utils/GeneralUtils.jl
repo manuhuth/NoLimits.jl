@@ -133,6 +133,19 @@ end
     end
 end
 
+# Lazy (Vern) interpolants evaluate extra RHS stages after the solve, when the
+# callback-mutated infusion rates hold their final values (#479): dense solves with
+# infusions use the eager interpolant. Composite (auto-switch) algorithms are rebuilt.
+function _eager_interpolant(alg)
+    T = typeof(alg)
+    if hasfield(T, :algs) && hasfield(T, :choice_function)
+        return T.name.wrapper(map(_eager_interpolant, alg.algs), alg.choice_function)
+    end
+    (hasfield(T, :lazy) && (alg.lazy === true || alg.lazy isa Val{true})) || return alg
+    kw = NamedTuple{fieldnames(T)}(ntuple(i -> getfield(alg, i), fieldcount(T)))
+    return T.name.wrapper(; kw..., lazy = false)
+end
+
 # Translate any `Bool` verbose (the v6 default, or user-supplied via ode_kwargs) into
 # the value the installed solver accepts. A verbosity object passes through unchanged.
 # Dispatch instead of an `isa Bool` branch: the branch makes the return type a Union of
