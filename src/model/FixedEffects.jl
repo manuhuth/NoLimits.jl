@@ -481,6 +481,7 @@ function build_fixed_effects(params::NamedTuple)
     )
 
     flat_names = _flatten_by_specs(θ0_transformed, names, specs)
+    _check_component_name_clash(names, specs, θ0_transformed, θ0_untransformed)
 
     # Keep untransformed values/bounds in top-level (name -> value) shape.
 
@@ -769,6 +770,26 @@ function _logprior_eval(prior::AbstractVector{<:Distribution}, val::AbstractVect
         error("Prior length mismatch. Expected $(length(val)); got $(length(prior)).")
     pd = product_distribution(prior)
     return logpdf(pd, val)
+end
+
+# A scalar named like a generated component (beta_1 of beta) would duplicate summary rows.
+function _check_component_name_clash(names, specs, θ0_transformed, θ0_untransformed)
+    scalars = Set(n for n in names if getproperty(θ0_untransformed, n) isa Number)
+    isempty(scalars) && return nothing
+    for (name, spec) in zip(names, specs)
+        name in scalars && continue
+        comps = _flatten_by_specs(θ0_transformed, [name], [spec])
+        # Natural-scale summaries append the derived last components by linear index.
+        if spec.kind in (:stickbreak, :stickbreakrows)
+            n = length(getproperty(θ0_untransformed, name))
+            append!(comps, Symbol(name, "_", j) for j in (length(comps) + 1):n)
+        end
+        clash = findfirst(in(scalars), comps)
+        clash === nothing || error(
+            "Fixed effect `$(comps[clash])` has the name of a generated component of `$(name)`; rename it."
+        )
+    end
+    return nothing
 end
 
 function _flatten_by_specs(

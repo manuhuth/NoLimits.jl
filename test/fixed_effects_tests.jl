@@ -172,6 +172,20 @@ end
         ξ = FFNNParameters((1, 3, 1); activation = :relu, function_name = :NN1, seed = 2)
     end
 
+    # A scalar named like a generated component would duplicate summary rows (#473).
+    @test_throws "generated component of `beta`" @fixedEffects begin
+        beta = RealVector([0.5, 0.2])
+        beta_1 = RealNumber(0.9)
+    end
+    @test_throws "generated component of `p`" @fixedEffects begin
+        p = ProbabilityVector([0.4, 0.4, 0.2])
+        p_3 = RealNumber(0.9)
+    end
+    @test_throws "generated component of `Ω`" @fixedEffects begin
+        Ω = RealPSDMatrix([1.0 0.0; 0.0 1.0])
+        Ω_2_1 = RealNumber(0.9)
+    end
+
     # Mixed-scale vector should only log-transform select elements.
     fe2 = @fixedEffects begin
         v = RealVector(
