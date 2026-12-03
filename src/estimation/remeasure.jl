@@ -974,6 +974,27 @@ function _validate_re_ad_compatible(dm::DataModel, method_label::AbstractString)
     )
 end
 
+const _DISCRETE_RE_TYPES = (
+    :Bernoulli, :Binomial, :Categorical, :DiscreteUniform, :Geometric,
+    :Hypergeometric, :NegativeBinomial, :Poisson, :Skellam, :Multinomial,
+)
+
+# Every estimator except MCMC treats random effects as continuous (inner modes, Gaussian
+# proposals, quadrature), so a discrete RE distribution gives a meaningless fit.
+function _validate_re_continuous(dm::DataModel, method_label::AbstractString)
+    re_t = get_re_types(get_random(get_model(dm)))
+    bad = [name for (name, dtype) in Base.pairs(re_t) if dtype in _DISCRETE_RE_TYPES]
+    isempty(bad) && return nothing
+    types_str = join([string(re_t[n]) for n in bad], ", ")
+    throw(
+        ArgumentError(
+            "$(method_label) does not support discrete random-effect distributions: " *
+                "$(join(string.(bad), ", ")) (type(s): $(types_str)). Random effects must " *
+                "have continuous support."
+        )
+    )
+end
+
 """
     _ghq_validate_re_distributions(dm::DataModel, method_label = "GHQuadrature")
 
@@ -998,11 +1019,7 @@ function _ghq_validate_re_distributions(dm::DataModel, method_label::AbstractStr
     # Distributions known to be unsupported (discrete or multivariate non-Gaussian).
     # Continuous univariate distributions not in this list are handled by the
     # generic fallback in build_re_measure_from_batch.
-    explicitly_unsupported = (
-        :Bernoulli, :Binomial, :Categorical, :DiscreteUniform, :Geometric,
-        :Hypergeometric, :NegativeBinomial, :Poisson, :Skellam,
-        :Dirichlet, :Multinomial,
-    )
+    explicitly_unsupported = (_DISCRETE_RE_TYPES..., :Dirichlet)
     bad = Symbol[]
     for (name, dtype) in Base.pairs(re_t)
         if dtype in explicitly_unsupported

@@ -1032,6 +1032,9 @@ end
 # `constants`/`penalty` take plain NamedTuples, so users reasonably expect the same of
 # `theta_0_untransformed`; merge one onto the model's declared starting values (#206).
 function _coerce_theta_0(dm::DataModel, θ0)
+    # A narrower eltype (Float32) clashes with the Float64 bounds and optimizer state.
+    θ0 isa ComponentArray && eltype(θ0) <: Real && promote_type(eltype(θ0), Float64) !== eltype(θ0) &&
+        return ComponentArray(Float64.(ComponentArrays.getdata(θ0)), getaxes(θ0))
     θ0 isa NamedTuple || return θ0
     fe = get_fixed(get_model(dm))
     known = Set(get_names(fe))
@@ -3552,6 +3555,8 @@ function fit_model(
         _validate_theta_0(dm, kwargs.theta_0_untransformed)
     end
     _validate_fit_overrides(dm, kwargs)
+    _base_method(method) isa MCMC ||
+        _validate_re_continuous(dm, string(nameof(typeof(_base_method(method)))))
     get(kwargs, :re_0, nothing) === nothing || _base_method(method) isa Union{SAEM, MCEM} ||
         error("re_0 is supported only by SAEM and MCEM; got $(nameof(typeof(method))).")
     _warn_degenerate_soft_trees(dm, get(kwargs, :theta_0_untransformed, nothing))
