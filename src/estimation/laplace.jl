@@ -3166,16 +3166,31 @@ end
 _outer_default_optim_kwargs(optimizer, base::NamedTuple) =
     optimizer isa Optim.AbstractOptimizer ? merge(base, (; reltol = 1.0e-12)) : base
 
-function _validate_laplace_hessian_options(h)
-    h.max_tries >= 1 || error("Laplace: max_tries must be >= 1; got $(h.max_tries).")
+function _validate_laplace_hessian_options(h, label = "Laplace")
+    h.max_tries >= 1 || error("$label: max_tries must be >= 1; got $(h.max_tries).")
     (isfinite(h.jitter) && h.jitter >= 0) ||
-        error("Laplace: jitter must be finite and non-negative; got $(h.jitter).")
+        error("$label: jitter must be finite and non-negative; got $(h.jitter).")
     (isfinite(h.growth) && h.growth > 1) ||
-        error("Laplace: jitter_growth must be finite and > 1; got $(h.growth).")
+        error("$label: jitter_growth must be finite and > 1; got $(h.growth).")
     (isfinite(h.scale_factor) && h.scale_factor > 0) ||
-        error("Laplace: jitter_scale must be finite and > 0; got $(h.scale_factor).")
+        error("$label: jitter_scale must be finite and > 0; got $(h.scale_factor).")
     h.hutchinson_n >= 1 ||
-        error("Laplace: hutchinson_n must be >= 1; got $(h.hutchinson_n).")
+        error("$label: hutchinson_n must be >= 1; got $(h.hutchinson_n).")
+    return nothing
+end
+
+# Keyword checks shared by the Laplace and FOCEI constructors.
+function _validate_laplace_keywords(label, inner_grad_tol, n, k, max_rounds, nan_recovery = :backtrack)
+    (inner_grad_tol === :auto || (inner_grad_tol isa Real && isfinite(inner_grad_tol) && inner_grad_tol > 0)) ||
+        throw(ArgumentError("$label: inner_grad_tol must be :auto or a finite number > 0; got $(repr(inner_grad_tol))."))
+    (n isa Integer && n >= 0) ||
+        throw(ArgumentError("$label: multistart_n must be an integer >= 0; got $(repr(n))."))
+    (k isa Integer && k >= 0) ||
+        throw(ArgumentError("$label: multistart_k must be an integer >= 0; got $(repr(k))."))
+    (max_rounds isa Integer && max_rounds >= 1) ||
+        throw(ArgumentError("$label: multistart_max_rounds must be an integer >= 1; got $(repr(max_rounds))."))
+    nan_recovery isa Union{Symbol, AbstractString} ||
+        throw(ArgumentError("$label: nan_recovery must be :backtrack, :fd or :nan; got $(repr(nan_recovery))."))
     return nothing
 end
 
@@ -3227,6 +3242,9 @@ function Laplace(;
             use_trace_logdet_grad, use_hutchinson, hutchinson_n
         ) : hessian_options
     _validate_laplace_hessian_options(hess)
+    _validate_laplace_keywords(
+        "Laplace", inner_grad_tol, multistart_n, multistart_k, multistart_max_rounds, nan_recovery
+    )
     cache = cache_options === nothing ? LaplaceCacheOptions(theta_tol) : cache_options
     ms = multistart_options === nothing ?
         LaplaceMultistartOptions(

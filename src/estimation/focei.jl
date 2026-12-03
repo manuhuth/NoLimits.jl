@@ -1149,6 +1149,10 @@ function FOCEI(;
             jitter, max_tries, jitter_growth, adaptive_jitter, jitter_scale, true, false, 8
         ) :
         hessian_options
+    _validate_laplace_hessian_options(hess, "FOCEI")
+    _validate_laplace_keywords(
+        "FOCEI", inner_grad_tol, multistart_n, multistart_k, multistart_max_rounds
+    )
     cache = cache_options === nothing ? LaplaceCacheOptions(theta_tol) : cache_options
     ms = multistart_options === nothing ?
         LaplaceMultistartOptions(
