@@ -41,17 +41,17 @@ using FiniteDifferences
     n = length(nn.value)
     nn_pv = NNParameters(chain; function_name = :NN2, seed = 0, prior = fill(Normal(), n))
     @test nn_pv.prior isa AbstractVector{<:Distribution}
-    @test_throws ErrorException NNParameters(
+    @test_throws ArgumentError NNParameters(
         chain; function_name = :NN3, prior = :not_a_prior
     )
-    @test_throws ErrorException NNParameters(
+    @test_throws ArgumentError NNParameters(
         chain; function_name = :NN4, prior = fill(Normal(), n - 1)
     )
     nn_mvn = NNParameters(
         chain; function_name = :NN5, seed = 0, prior = MvNormal(zeros(n), I)
     )
     @test nn_mvn.prior isa Distribution
-    @test_throws ErrorException NNParameters(
+    @test_throws ArgumentError NNParameters(
         chain; function_name = :NN6, prior = MvNormal(zeros(n - 1), I)
     )
 end
@@ -159,6 +159,11 @@ end
 end
 
 @testset "SimpleChains and Lux NN backends coexist" begin
+    @test_throws "NN parameter zero_width has non-finite initial parameters" NNParameters(
+        Lux.Chain(Lux.Dense(1 => 0, tanh), Lux.Dense(0 => 1));
+        name = :zero_width, function_name = :NN0
+    )
+
     # Both backends usable in one session; the Lux path is unchanged.
     sc = SimpleChain(static(2), TurboDense(tanh, 3), TurboDense(identity, 1))
     lx = Lux.Chain(Lux.Dense(2, 3, tanh), Lux.Dense(3, 1))
@@ -381,7 +386,7 @@ end
     @test nn.value == FFNNParameters((2, 4, 1); function_name = :NNb, seed = 0).value
     @test nn.value != FFNNParameters((2, 4, 1); function_name = :NNc, seed = 1).value
     n = length(nn.value)
-    @test_throws ErrorException FFNNParameters(
+    @test_throws ArgumentError FFNNParameters(
         (2, 4, 1); function_name = :NNd, prior = fill(Normal(), n - 1)
     )
 

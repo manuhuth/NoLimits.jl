@@ -23,6 +23,8 @@ function NNParameters(
     flat, reconstructor = Optimisers.destructure(init_params)
     T = Float64
     v = T.(flat)
+    all(isfinite, v) ||
+        throw(ArgumentError("NN parameter $(name) has non-finite initial parameters. Check the layer initializers and any zero-width layers."))
     l = fill(T(-Inf), length(v))
     u = fill(T(Inf), length(v))
     _check_nn_prior(prior, name, length(v))

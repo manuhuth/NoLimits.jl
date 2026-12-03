@@ -292,8 +292,8 @@ Use [`NNParameters`](@ref) for architectures beyond a plain MLP.
 - `function_name::Symbol`: name the network is called under inside model blocks.
 - `seed::Integer = 0`: seed for the Glorot-uniform weight initialization (biases start at
   zero); the initial values are deterministic given `seed`.
-- `prior = Priorless()`: `Priorless()`, a `Vector{Distribution}` of length equal to the
-  number of weights, or a multivariate `Distribution` of that dimension.
+- `prior = Priorless()`: `Priorless()`, a vector of univariate distributions, or a multivariate
+  distribution matching the number of parameters.
 - `calculate_se::Bool = false`: whether standard errors are computed for the weights.
 
 # Examples

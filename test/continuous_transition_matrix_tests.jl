@@ -95,7 +95,7 @@ end
     end
 
     @testset "error: invalid prior" begin
-        @test_throws ErrorException ContinuousTransitionMatrix(_make_q3(); prior = 42)
+        @test_throws ArgumentError ContinuousTransitionMatrix(_make_q3(); prior = 42)
     end
 end
 

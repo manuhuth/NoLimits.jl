@@ -31,6 +31,10 @@ end
         @test p.value == Σ
         @test p.eigenvalue_lower == [1.0e-3, 1.0e-3]
         @test p.eigenvalue_upper == [1.0e3, 1.0e3]
+
+        near_symmetric = copy(Σ)
+        near_symmetric[1, 2] += 1.0e-14
+        @test RealLiePSDMatrix(near_symmetric).value == (near_symmetric + near_symmetric') / 2
     end
 
     @testset "scalar bounds broadcast; vector bounds honored" begin
