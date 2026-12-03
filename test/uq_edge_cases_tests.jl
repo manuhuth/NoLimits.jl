@@ -7,6 +7,7 @@ using Distributions
 using Lux
 using LinearAlgebra
 using Random
+import JLD2
 import Turing   # MCMC/VI need the Turing extension loaded (#36)
 
 _uq_edge_mvprior(n::Int) = MvNormal(zeros(n), Matrix{Float64}(I, n, n))
@@ -272,6 +273,14 @@ end
     @test NoLimits.get_data_model(res_nd) === nothing
     uq_nd = compute_uq(res_nd; dm = _UQE_FIXED_DM_P, n_draws = 8, rng = Random.Xoshiro(201))
     @test get_uq_vcov(uq_nd; scale = :transformed) ≈ get_uq_vcov(uq_mle; scale = :transformed)
+
+    # A loaded MLE fit keeps its MLE objective in identifiability_report (#491).
+    path = tempname() * ".jld2"
+    save_fit(path, res_mle)
+    rep_loaded = identifiability_report(load_fit(path; dm = _UQE_FIXED_DM_P))
+    rm(path)
+    @test rep_loaded.method == :mle
+    @test rep_loaded.hessian ≈ identifiability_report(res_mle).hessian
 
     res_map = fit_model(
         _UQE_FIXED_DM_P, NoLimits.MAP(; optim_kwargs = (maxiters = 2,));

@@ -898,8 +898,14 @@ function identifiability_report(
     at = _as_symbol(at)
     hessian_backend = _as_symbol(hessian_backend)
     method_use = if method === :fit
-        if get_method(res) isa Union{MLE, MAP, Laplace, FOCEI}
-            get_method(res)
+        m_fit = get_method(res)
+        if m_fit isa Union{MLE, MAP, Laplace, FOCEI}
+            m_fit
+        elseif m_fit isa _SavedFittingMethod && m_fit.kind === :mle
+            MLE()  # no MLE option changes the objective
+        elseif m_fit isa _SavedFittingMethod
+            @warn "$(uppercase(string(m_fit.kind))) fit restored with load_fit: original method options are not saved; using method=:auto."
+            :auto
         else
             @warn "identifiability_report does not have a direct objective for $(typeof(get_method(res))); using method=:auto."
             :auto
