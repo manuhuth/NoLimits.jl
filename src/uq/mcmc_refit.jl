@@ -47,6 +47,7 @@ function _compute_uq_mcmc_refit(
         level::Float64,
         constants::Union{Nothing, NamedTuple},
         constants_re::Union{Nothing, NamedTuple},
+        penalty::Union{Nothing, NamedTuple},
         ode_args::Union{Nothing, Tuple},
         ode_kwargs::Union{Nothing, NamedTuple},
         serialization::Union{Nothing, SciMLBase.EnsembleAlgorithm},
@@ -88,9 +89,13 @@ function _compute_uq_mcmc_refit(
     method_refit = _mcmc_refit_method(
         mcmc_method, mcmc_sampler, mcmc_turing_kwargs, mcmc_adtype
     )
-    # Carry the fitted objective's `extra_objective` into the refit; without it the
-    # posterior targets a different model than the point estimate did (#331).
+    # Carry the fitted objective's `extra_objective` and penalty into the refit; without
+    # them the posterior targets a different model than the point estimate did (#331,
+    # #486). MCMC rejects `penalty`, so it enters as an extra objective term.
+    penalty_use = _resolve_fit_kw(res, penalty, :penalty, NamedTuple())
     extra_use = _fit_kw(res, :extra_objective, nothing)
+    isempty(keys(penalty_use)) ||
+        (extra_use = _combine_add_terms(θu -> _penalty_value(θu, penalty_use), extra_use))
     base_fitkw = (
         constants = constants_all,
         constants_re = constants_re_use,

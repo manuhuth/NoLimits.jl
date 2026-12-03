@@ -236,9 +236,14 @@ end
     @test get_uq_source_method(uq_mle) == :mle
     @test get_uq_parameter_names(uq_mle) == [:β_1, :β_2, :a, :σ]
 
-    uq_profile = compute_uq(
+    # Unknown option symbols error; options the resolved backend ignores warn (#486).
+    @test_throws ErrorException compute_uq(res_mle; method = :profile, vcov = :foo)
+    @test_throws ErrorException compute_uq(res_mle; re_approx = :foo)
+    @test_throws ErrorException compute_uq(res_mle; method = :profile, hessian_backend = :foo)
+    uq_profile = @test_logs (:warn, r"vcov = :hessian is ignored") match_mode = :any compute_uq(
         res_mle;
         method = :profile,
+        vcov = :hessian,
         profile_method = :LIN_EXTRAPOL,
         profile_scan_width = 0.8,
         profile_max_iter = 200,

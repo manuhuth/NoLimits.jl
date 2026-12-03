@@ -152,6 +152,13 @@ function compute_uq(
     hessian_backend = _as_symbol(hessian_backend)
     profile_method = _as_symbol(profile_method)
     profile_local_alg = _as_symbol(profile_local_alg)
+    for (name, v, allowed) in (
+            ("vcov", vcov, (:auto, :hessian, :sandwich)),
+            ("re_approx", re_approx, (:auto, :focei, :laplace)),
+            ("hessian_backend", hessian_backend, (:auto, :forwarddiff, :fd_gradient)),
+        )
+        v in allowed || error("$(name) must be one of $(allowed). Got :$(v).")
+    end
     level_use = _validate_level(level)
     n_draws >= 1 || error("n_draws must be >= 1.")
     _validate_uq_options(
@@ -173,6 +180,14 @@ function compute_uq(
         method
     end
     _validate_uq_interval(backend, interval)
+    if backend != :wald
+        for (name, v) in (("vcov", vcov), ("re_approx", re_approx), ("hessian_backend", hessian_backend))
+            v === :auto ||
+                @warn "$(name) = :$(v) is ignored: only method = :wald uses it (resolved backend: :$(backend))."
+        end
+        re_approx_method === nothing ||
+            @warn "re_approx_method is ignored: only method = :wald uses it (resolved backend: :$(backend))."
+    end
 
     # Checked on the resolved backend, before any Hessian is formed (#437).
     dm_w = get_data_model(res)
@@ -288,6 +303,7 @@ function compute_uq(
             level = level_use,
             constants = constants,
             constants_re = constants_re,
+            penalty = penalty,
             ode_args = ode_args,
             ode_kwargs = ode_kwargs,
             serialization = serialization,

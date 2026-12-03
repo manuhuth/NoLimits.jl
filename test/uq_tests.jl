@@ -592,6 +592,18 @@ end
     @test :b ∉ d.sampled_fixed_names
 end
 
+@testset "UQ mcmc_refit keeps the fit's penalty (#486)" begin
+    res = fit_model(_UQ_NORE_P_DM, NoLimits.MLE(); penalty = (a = 1.0e4,))
+    kw = (
+        method = :mcmc_refit, mcmc_draws = 30, rng = Random.Xoshiro(11),
+        mcmc_turing_kwargs = (n_samples = 40, n_adapt = 10, progress = false),
+    )
+    d_pen = get_uq_draws(compute_uq(res; kw...))[:, 1]
+    d_free = get_uq_draws(compute_uq(res; kw..., penalty = NamedTuple()))[:, 1]
+    @test maximum(abs, d_pen) < 0.05
+    @test maximum(abs, d_free) > 0.1
+end
+
 @testset "UQ mcmc_refit errors without priors on sampled fixed effects" begin
     df = DataFrame(
         ID = [1, 1],
