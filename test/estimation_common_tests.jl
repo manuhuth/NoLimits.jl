@@ -1668,6 +1668,10 @@ end
     dm = DataModel(model, df; primary_id = :ID, time_col = :t)
     r = @test_logs (:warn, r"zero iterations") match_mode = :any fit_model(dm, NoLimits.Laplace())
     @test NoLimits.get_converged(r) === false
+    # the non-finite-fit warning names bounded-support random effects (#478)
+    θu = NoLimits.get_params(r; scale = :untransformed)
+    @test NoLimits._bounded_support_res(dm, θu) == [:z]
+    @test (@test_logs (:warn, r"Random effect\(s\) z have bounded support") NoLimits._warn_nonfinite_fit(dm, θu, "Laplace")) === nothing
 end
 
 # NewtonInner stops on x_abstol with gradients near 1e-7; that must not warn (#471).

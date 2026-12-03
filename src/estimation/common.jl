@@ -3972,8 +3972,34 @@ function _warn_nonfinite_fit(dm::DataModel, θu, label::AbstractString)
     end
     culprit = isempty(ids) ? "" :
         " Individual(s) with a -Inf log-likelihood contribution at the returned parameters ($(get_primary_id(dm))): $(join(ids, ", "))."
+    bounded = _bounded_support_res(dm, θu)
+    isempty(bounded) || (
+        culprit *= " Random effect(s) $(join(string.(bounded), ", ")) have bounded support, so Laplace/FOCEI modes can sit on the support boundary where the objective is infinite; use GHQuadrature or an unbounded reparameterisation."
+    )
     @warn "$(label): the objective never became finite, so the optimizer saw a constant value everywhere and stopped without moving. The returned parameters are the starting values, NOT estimates.$(culprit) Check for observations large enough to overflow the residual, observations outside the support of their outcome distribution, out-of-domain `log`/`sqrt`/`^` in @formulas or @DifferentialEquation, and a random-effect distribution whose mean is undefined at the start (FOCE). For Laplace/FOCEI, empirical Bayes modes on the support boundary of a bounded random-effect distribution, or an indefinite empirical Bayes Hessian, also make the objective infinite; GHQuadrature or an unbounded reparameterisation of the random effect avoids this."
     return nothing
+end
+
+# Random effects whose distribution at θu has a finite support edge (truncated, Uniform,
+# Gamma, LogNormal, Beta); multivariate and flow REs define no minimum and are skipped (#478).
+function _bounded_support_res(dm::DataModel, θu)
+    isempty(get_re_names(get_random(get_model(dm)))) && return Symbol[]
+    dists = try
+        build_re_dists(get_model(dm), θu, get_const_cov(first(get_individuals(dm))))
+    catch
+        return Symbol[]
+    end
+    out = Symbol[]
+    for re in keys(dists)
+        d = getproperty(dists, re)
+        b = try
+            isfinite(minimum(d)) || isfinite(maximum(d))
+        catch
+            false
+        end
+        b && push!(out, re)
+    end
+    return out
 end
 
 # Post-fit checks that a Success retcode does not establish (bounded REs, data or weight
