@@ -211,6 +211,32 @@ end
     @test occursin("at least one sampled parameter", sprint(showerror, err))
 end
 
+@testset "MCMC accepts fixed effects named like the Turing model arguments (#467)" begin
+    model = @Model begin
+        @covariates begin
+            t = Covariate()
+        end
+        @fixedEffects begin
+            dm = RealNumber(0.2, prior = Normal(0.0, 1.0))
+            priors = RealNumber(0.0, prior = Uniform(-1.0, 1.0))
+            cache = RealNumber(0.3, scale = :log, prior = LogNormal(0.0, 0.5))
+            re_meta = RealNumber(0.4, scale = :log, prior = LogNormal(0.0, 0.5))
+        end
+        @randomEffects begin
+            η = RandomEffect(Normal(0.0, re_meta); column = :ID)
+        end
+        @formulas begin
+            y ~ Normal(dm + priors + η, cache)
+        end
+    end
+    d = DataModel(model, fx_re_df(); primary_id = :ID, time_col = :t)
+    res = fit_model(
+        d, NoLimits.MCMC(; sampler = MH(), turing_kwargs = (n_samples = 10, progress = false));
+        rng = MersenneTwister(1)
+    )
+    @test size(NoLimits.get_chain(res), 1) == 10
+end
+
 @testset "MCMC rejects penalty terms" begin
     @test_throws ErrorException fit_model(
         fx_nore_prior_dm(), NoLimits.MCMC(); penalty = (a = 1.0,)
