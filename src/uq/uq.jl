@@ -36,7 +36,7 @@ uq_family(::VI) = :chain
                profile_method, profile_scan_width, profile_scan_tol, profile_loss_tol,
                profile_local_alg, profile_max_iter, profile_ftol_abs, profile_kwargs,
                mcmc_method, mcmc_sampler, mcmc_turing_kwargs, mcmc_adtype,
-               mcmc_fit_kwargs, rng) -> UQResult
+               mcmc_fit_kwargs, rng, dm) -> UQResult
 
 Compute uncertainty quantification for the fixed-effect parameters of a fitted model.
 
@@ -95,6 +95,8 @@ Four backends are supported:
   either warns.
 - `mcmc_method`, `mcmc_sampler`, `mcmc_turing_kwargs`, `mcmc_adtype`, `mcmc_fit_kwargs`:
   MCMC backend settings.
+- `dm::Union{Nothing, DataModel} = nothing`: data model for a fit made with
+  `store_data_model = false`; ignored when the fit stores its own.
 - `rng::AbstractRNG = Xoshiro(42)`: random-number generator. A fresh generator with
   this fixed seed is created per call, so repeated calls are reproducible.
 
@@ -136,8 +138,16 @@ function compute_uq(
         mcmc_turing_kwargs::Union{NamedTuple, AbstractDict} = NamedTuple(),
         mcmc_adtype = nothing,
         mcmc_fit_kwargs::Union{NamedTuple, AbstractDict} = NamedTuple(),
-        rng::AbstractRNG = _default_rng()
+        rng::AbstractRNG = _default_rng(),
+        dm::Union{Nothing, DataModel} = nothing
     )
+    # A fit made with store_data_model = false gets its DataModel here (#473).
+    if dm !== nothing && get_data_model(res) === nothing
+        res = FitResult(
+            res.method, res.result, res.summary, res.diagnostics, dm,
+            res.fit_args, res.fit_kwargs
+        )
+    end
     constants = _as_namedtuple(constants)
     constants_re = _as_namedtuple(constants_re)
     penalty = _as_namedtuple(penalty)

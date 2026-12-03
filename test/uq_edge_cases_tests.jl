@@ -264,6 +264,15 @@ end
     @test get_uq_backend(uq_refit) == :mcmc_refit
     @test get_uq_parameter_names(uq_refit) == [:β_1, :β_2, :a, :σ]
 
+    # A fit without a stored DataModel takes one through `dm` (#473).
+    res_nd = fit_model(
+        _UQE_FIXED_DM_P, NoLimits.MLE(; optim_kwargs = (maxiters = 2,));
+        constants = _UQE_FIXED_CONSTANTS, store_data_model = false
+    )
+    @test NoLimits.get_data_model(res_nd) === nothing
+    uq_nd = compute_uq(res_nd; dm = _UQE_FIXED_DM_P, n_draws = 8, rng = Random.Xoshiro(201))
+    @test get_uq_vcov(uq_nd; scale = :transformed) ≈ get_uq_vcov(uq_mle; scale = :transformed)
+
     res_map = fit_model(
         _UQE_FIXED_DM_P, NoLimits.MAP(; optim_kwargs = (maxiters = 2,));
         constants = _UQE_FIXED_CONSTANTS
