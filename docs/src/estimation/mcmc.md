@@ -105,7 +105,7 @@ Only `NUTS` adapts its step size, so `n_adapt` applies to `NUTS` only. With `NUT
 `MCMC` interfaces directly with [Turing.jl](https://turinglang.org/). The interaction between NoLimits and Turing is as follows:
 
 - `sampler` is passed directly to `Turing.sample`.
-- `turing_kwargs` are forwarded to `Turing.sample` after removing `n_samples` and `n_adapt`, which NoLimits handles explicitly. A key within two edits of `n_samples`, `n_adapt` or `progress` (for example `n_sample`) raises a warning, since `Turing.sample` ignores unknown keywords.
+- `turing_kwargs` are forwarded to `Turing.sample` after removing `n_samples` and `n_adapt`, which NoLimits handles explicitly. A key within two edits of `n_samples`, `n_adapt`, `n_chains` or `progress` (for example `n_sample`) raises a warning, since `Turing.sample` ignores unknown keywords.
 - `n_chains` (alias `nchains`) runs several chains through Turing's multi-chain `sample` method, with `parallel` as the ensemble algorithm (default `MCMCSerial()`, or `MCMCThreads()`/`MCMCDistributed()`). The chain then has one slice per chain, and posterior means, chain-based UQ and summaries pool all chains. A `theta_0_untransformed` start is used for every chain.
 - If `progress` is not set in `turing_kwargs`, NoLimits uses the value from `MCMC(progress=...)`.
 - If `verbose` is not set in `turing_kwargs`, the default is `false`.
