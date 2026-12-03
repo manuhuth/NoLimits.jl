@@ -36,7 +36,7 @@ When random effects follow non-Gaussian distributions, `GHQuadrature` applies a 
 
 Every interval support is covered, with either bound finite or infinite.
 
-Discrete distributions (`Poisson`, `Bernoulli`, etc.) are not supported and raise an error at validation time. Continuous univariate distributions whose `logpdf` calls the Rmath C library (`NoncentralT`, `NoncentralF`, `NoncentralChisq`, `NoncentralBeta`, `StudentizedRange`) are also rejected: that `logpdf` is not ForwardDiff-compatible, so no gradient-based marginal estimator (`GHQuadrature`, `Laplace`, `FOCEI`) can use them.
+Discrete distributions (`Poisson`, `Bernoulli`, etc.) are not supported and raise an error at validation time. Continuous univariate distributions whose `logpdf` calls the Rmath C library (`NoncentralT`, `NoncentralF`, `NoncentralChisq`, `NoncentralBeta`, `StudentizedRange`) are also rejected: that `logpdf` is not ForwardDiff-compatible, so no gradient-based marginal estimator (`GHQuadrature`, `Laplace`, `FOCEI`) can use them. For a `Distributions.Laplace` outcome the `GHQuadrature` fit objective scales its rule by the exact Hessian, while [`get_marginal_likelihood`](@ref) scales it by the Fisher information, so the two values can differ.
 
 ## Adaptive and Prior-Centered Rules
 
