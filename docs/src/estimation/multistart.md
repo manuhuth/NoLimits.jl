@@ -107,9 +107,9 @@ The `dists` argument is a `NamedTuple` keyed by fixed-effect names. The expected
 - **Scalar parameters**: a univariate distribution (e.g., `Normal(...)`).
 - **Vector or matrix parameters**: either a single multivariate/matrix-variate distribution, or an array of element-wise univariate distributions with the shape of the parameter (entries may be `nothing` to keep the initial value).
 
-Other entries raise an error naming the parameter. Sampled starts are checked for finiteness and bounds only, not for block constraints such as the simplex of a `ProbabilityVector`.
+Invalid entries raise an error naming the parameter. Sampled starts must match the parameter's stored shape and satisfy its bounds. A `ProbabilityVector` draw must be on the open simplex, a `DiscreteTransitionMatrix` draw must have probability rows on the open simplex, and a `ContinuousTransitionMatrix` draw must be a generator with positive off-diagonal rates. For `RealDiagonalMatrix`, sample the vector of diagonal entries.
 
-For square-matrix parameters, `Multistart` symmetrizes the sampled matrix and applies a small diagonal perturbation if needed to ensure numerical stability.
+For PSD matrix parameters, `Multistart` can symmetrize a sampled matrix and apply a small diagonal perturbation if needed.
 
 ## Sampling Modes
 
@@ -124,7 +124,7 @@ The `n_draws_requested` and `n_draws_used` parameters control the two phases:
 
 | Parameter | Phase | Effect |
 |---|---|---|
-| `n_draws_requested` | Screening | Total candidates sampled. More candidates give better coverage but increase screening cost. |
+| `n_draws_requested` | Screening | Total candidates, including the model's initial values as candidate 1. More candidates give better coverage but increase screening cost. |
 | `n_draws_used` | Optimization | Candidates forwarded to full optimization. Larger values improve coverage but increase runtime proportionally. |
 
 If `n_draws_used` exceeds `n_draws_requested`, the number of requested draws is automatically increased to match and a warning is emitted.
