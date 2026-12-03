@@ -87,6 +87,8 @@ end
 Observation log-likelihood `log p(y | θ, η)` (no random-effect prior). The population form
 sums over individuals (this is `loglikelihood`); the batch form sums over the batch's
 individuals with η built from the flat vector `b`. θ is natural-scale and symmetrized here.
+With likelihood weights (`DataModel(...; likelihood_weights)`) the per-individual form
+returns `v_i * log p(y_i | θ, η_i)`.
 Returns `-Inf` on solve failure or non-finite density.
 """
 conditional_loglikelihood(dm::DataModel, θ::ComponentArray, η; kwargs...) = loglikelihood(
@@ -1672,7 +1674,9 @@ is bit-identical to the SAEM fit's per-iteration current statistics and plugs st
   is structured, the level's own mean is subtracted from `x` first; `known_mean` is `true`
   when that mean carries no fixed effect at all, in which case `second` is already the
   central second moment and the closed-form variance update uses it directly.
-- `outcome[col] = (family, s1, s2, ss, n)`: additive residual sufficient statistics.
+- `outcome[col] = (family, s1, s2, ss, n)`: additive residual sufficient statistics. With
+  likelihood weights `v` each observation counts with `w * v` (batch weight times
+  likelihood weight), so `n` is the weighted count.
 - `hmm[col] = (family, target, sum_w, sum_wy)`: additive HMM emission statistics.
 
 Federated aggregation: `outcome`/`hmm` fields are plain sums (add directly across sites);

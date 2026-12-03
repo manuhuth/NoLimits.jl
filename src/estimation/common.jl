@@ -3432,7 +3432,9 @@ per-individual observation log-likelihood plus the random-effect prior summed on
 grouping level. With no random effects it reduces to the population log-likelihood.
 With batch weights (`DataModel(...; weights)`) each individual's term, including the
 random-effect prior it carries, is multiplied by its weight, so an integer weight `k`
-equals `k` copies of the individual.
+equals `k` copies of the individual. Likelihood weights `v_i`
+(`DataModel(...; likelihood_weights)`) multiply only the individual's observation
+log-likelihood, not the random-effect prior.
 
 `eta` supplies the random-effect values to plug in:
 - a `NamedTuple` keyed by random-effect name, then by grouping-level id, e.g.
