@@ -372,7 +372,7 @@ function _validate_schema(model, df, config::DataModelConfig)
     _check_missing(_get_col(df, config.time_col), config.time_col)
     _check_missing(_get_col(df, config.primary_id), config.primary_id)
     tcol = _get_col(df, config.time_col)
-    eltype(tcol) <: Real ||
+    nonmissingtype(eltype(tcol)) <: Real ||
         error("Time column $(config.time_col) must contain numeric values, got eltype $(eltype(tcol)).")
     _check_finite(tcol, config.time_col)
     for c in config.obs_cols
@@ -1315,14 +1315,14 @@ function _build_callbacks(
                 end
             end
         elseif ev == 2
-            if t == t0
-                push!(init_resets, (cmt_i, amt_i))
-            else
-                reset_list = get!(reset_by_time, t) do
+            reset_list = t == t0 ? init_resets : get!(reset_by_time, t) do
                     Tuple{Int, Float64}[]
-                end
-                push!(reset_list, (cmt_i, amt_i))
             end
+            for (c, v) in reset_list
+                c == cmt_i && v != amt_i &&
+                    error("Individual $(id_val) has two EVID=2 resets of compartment $(cmt_i) at time $(t) with different values ($(v) and $(amt_i)).")
+            end
+            push!(reset_list, (cmt_i, amt_i))
         else
             error("Unsupported EVID $(ev). Supported values are 1 (dose/infusion) and 2 (reset).")
         end
@@ -1737,6 +1737,11 @@ function DataModel(
         cmt_col, obs_cols, serialization, saveat_mode, t0, weights_col
     )
     _validate_schema(model, df, config)
+    # Event dictionaries, callbacks and tspan expect Float64 times.
+    if eltype(_get_col(df, time_col)) !== Float64
+        df = copy(df; copycols = false)
+        df[!, time_col] = Float64.(_get_col(df, time_col))
+    end
     _validate_observed_markov_coarsed_usage(model, df, config)
 
     cov = model.covariates.covariates

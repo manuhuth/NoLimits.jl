@@ -195,7 +195,43 @@ using OrdinaryDiffEq
         @test isapprox(sol(0.0)[1], 0.0)
         @test isapprox(sol(1.1)[1], 2.5)
         @test isapprox(sol(2.0)[1], 2.5)
+
+        # Two resets of one compartment at one time with different values (F04).
+        df_dup = DataFrame(
+            ID = 1, t = [1.0, 1.0, 2.0], EVID = [2, 2, 0], AMT = [1.0, 2.0, 0.0],
+            RATE = 0.0, CMT = 1, y = [missing, missing, 2.0]
+        )
+        @test_throws r"two EVID=2 resets" _ll(df_dup; use_events = true)
+        df_dup.AMT = [2.0, 2.0, 0.0]
+        @test isfinite(_ll(df_dup; use_events = true))
     end
+
+    @testset "Non-Float64 time column (F28)" begin
+        df_inf = DataFrame(
+            ID = 1, t = [0.0, 0.0, 1.0, 4.0], EVID = [0, 1, 0, 0], AMT = [0.0, 5.0, 0.0, 0.0],
+            RATE = [0.0, 2.0, 0.0, 0.0], CMT = 1, y = [0.0, missing, 2.0, 5.0]
+        )
+        ll_ref = _ll(df_inf; use_events = true)
+        for T in (Int, Float32)
+            df_T = copy(df_inf)
+            df_T.t = T.(df_T.t)
+            @test _ll(df_T; use_events = true) == ll_ref
+        end
+    end
+end
+
+@testset "ODE initial state and solution time span (F04, F20)" begin
+    # Integer @initialDE literals give a float state: t0 events add to it in place.
+    @test NoLimits._de_vect((0, 1)) == [0.0, 1.0]
+    @test eltype(NoLimits._de_vect((0, 1))) === Float64
+    @test eltype(NoLimits._de_plain_vector([0, 1])) === Float64
+
+    # A state requested before the integration start is a DomainError, not an
+    # extrapolation of the interpolant.
+    sol = solve(ODEProblem((u, p, t) -> -u, [1.0], (0.0, 1.0)), Tsit5())
+    @test NoLimits._de_state_at(sol, 1, 0.5) ≈ exp(-0.5) rtol = 1.0e-3
+    @test_throws DomainError NoLimits._de_state_at(sol, 1, -0.25)
+    @test_throws DomainError NoLimits._de_state_at(sol, 1:1, -0.25)
 end
 
 @testset "ODE callbacks: DataModel stores callbacks for ODE models" begin

@@ -682,6 +682,21 @@ end
     @test get_re_indices(dm, 1).η_year == [1, 2, 2]
     @test get_re_indices(dm, 2).η_year == [1, 3]
     @test get_re_indices(dm, 1; obs_only = false).η_year == [1, 2, 2]
+
+    # Event rows do not enter a non-ODE likelihood, so a level seen only on an event
+    # row must not turn an individual's RE into a vector (F33).
+    θ = get_θ0_untransformed(model.fixed.fixed)
+    df_ev = transform(df, :ID => (x -> 0) => :EVID, :ID => (x -> 0.0) => :AMT, :ID => (x -> 0.0) => :RATE, :ID => (x -> 1) => :CMT)
+    push!(df_ev, (ID = 2, YEAR = 2025, t = 2.0, y = 0.0, EVID = 1, AMT = 0.0, RATE = 0.0, CMT = 1))
+    dm_ev = DataModel(model, df_ev; primary_id = :ID, time_col = :t, evid_col = :EVID)
+    @test get_individual(dm_ev, 2).re_groups.η_year == [2020, 2022]
+    @test get_re_indices(dm_ev, 2; obs_only = false).η_year == [1, 3]
+    @test NoLimits.laplace_marginal(dm_ev, θ) ≈ NoLimits.laplace_marginal(dm, θ)
+
+    # A Union{Missing, Float64} time column without missing values is accepted and
+    # stored as Float64 (F28).
+    dm_m = DataModel(model, allowmissing(df, :t); primary_id = :ID, time_col = :t)
+    @test eltype(NoLimits.get_df(dm_m).t) === Float64
 end
 
 @testset "DataModel rejects year varying within individuals for ODE models" begin

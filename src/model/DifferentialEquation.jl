@@ -228,7 +228,8 @@ end
 @generated function _de_vect(vals::Tuple)
     n = length(vals.parameters)
     n == 0 && return :(Any[])
-    T = promote_type(vals.parameters...)      # as `Base.vect` (`promote_typeof`)
+    # float: t0 events add to u0 in place, so an integer literal must not fix the eltype
+    T = float(promote_type(vals.parameters...))
     sets = [:(@inbounds v[$k] = vals[$k]) for k in 1:n]
     return quote
         v = Vector{$T}(undef, $n)
@@ -244,6 +245,7 @@ function _de_initial_state(::Val{names}, ::Val, vals::Tuple) where {names}
     return _DEInitialState(_de_plain_vector(vcat(vals...)), layout)
 end
 _de_plain_vector(u::Vector) = u
+_de_plain_vector(u::Vector{<:Integer}) = float(u)
 _de_plain_vector(u::AbstractVector) = collect(u)    # e.g. a static vector
 _de_check_init(::Tuple{}, ::Tuple{}) = nothing
 function _de_check_init(names::Tuple, vals::Tuple)
