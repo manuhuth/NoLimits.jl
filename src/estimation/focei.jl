@@ -35,10 +35,11 @@ using SpecialFunctions: trigamma, digamma
 # Laplace implementation.  Only the Hessian builder differs, which drops the per-subject
 # Hessian from second-order to first-order AD.
 #
-# FOCE (no interaction) freezes the dispersion-type parameters at the random-effects
+# FOCE (no interaction) evaluates the dispersion-type parameters at the random-effects
 # prior mean mᵢ = mean(πᵢ) (= 0 for centered Normal random effects, the classical case)
-# and drops their η-sensitivity, while the location/structural parameters and their
-# Jacobian stay at the conditional mode η̂.
+# and the location/structural parameters at η. This defines its log-joint (the data term
+# of log f, its inner mode and its Laplace curvature alike, #457), so the dispersion
+# parameters have no η-sensitivity anywhere.
 # =====================================================================================
 
 # -------------------------------------------------------------------------------------
@@ -74,7 +75,7 @@ const has_expected_information = _focei_is_supported
 
 # Full (diagonal) Fisher information assembled from the per-element weights in
 # `_focei_diag_information`, so those values live in one place. Returns a fresh
-# mutable matrix (the FOCE dispersion mask edits it in place).
+# mutable matrix.
 function _focei_diag_matrix(w::Tuple)
     n = length(w)
     M = zeros(eltype(w), n, n)
@@ -646,59 +647,40 @@ end
 # parameter that does not depend on b contributes nothing.
 @inline _focei_wmul(w, x) = iszero(x) ? zero(w) * x : w * x
 
-function _focei_data_term(J, dists_b::Vector, dists_m, interaction::Bool, T::Type, vobs = nothing)
+# `dists`/`J` as `_focei_dists_jacobian` returns them (for FOCE: dispersion at the prior
+# mean, its rows of J zero), so FOCEI and FOCE share this assembly.
+function _focei_data_term(J, dists::Vector, T::Type, vobs = nothing)
     nb = size(J, 2)
-    isempty(dists_b) && return zeros(T, nb, nb)
-    # Diagonal-ℐ fast path. FOCE freezes dispersion parameters by zeroing their
-    # rows of Jⱼ and evaluating ℐ at the prior-mean distribution; with diagonal ℐ
-    # both effects reduce to the weight vector (Mᵀ ℐ M = diag of kept weights).
+    isempty(dists) && return zeros(T, nb, nb)
+    # Diagonal-ℐ fast path: Σⱼ Jⱼᵀ ℐⱼ Jⱼ = Jᵀ (w .* J) with one weight per stacked row.
     w = Vector{T}(undef, size(J, 1))
     diag_ok = true
     offset = 0
-    for (j, d) in enumerate(dists_b)
-        if interaction
-            # FOCEI: ℐ evaluated at the conditional-mode distribution, no
-            # dispersion freeze — skip the (allocating) dispersion-index lookup.
-            di = _focei_diag_information(d)
-            if di === nothing
-                diag_ok = false
-                break
-            end
-            for k in eachindex(di)
-                w[offset + k] = _focei_obs_scale(vobs, j, T(di[k]))
-            end
-            offset += length(di)
-        else
-            disp = _focei_dispersion_indices(d)
-            use_d = !isempty(disp) ? dists_m[j] : d
-            di = _focei_diag_information(use_d)
-            if di === nothing
-                diag_ok = false
-                break
-            end
-            for k in eachindex(di)
-                w[offset + k] = k in disp ? zero(T) : _focei_obs_scale(vobs, j, T(di[k]))
-            end
-            offset += length(di)
+    for (j, d) in enumerate(dists)
+        di = _focei_diag_information(d)
+        if di === nothing
+            diag_ok = false
+            break
         end
+        for k in eachindex(di)
+            w[offset + k] = _focei_obs_scale(vobs, j, T(di[k]))
+        end
+        offset += length(di)
     end
     if diag_ok && offset == size(J, 1)
         return transpose(J) * _focei_wmul.(w, J)
     end
-    # Non-diagonal fallback (Gamma/Beta/MvNormal, or FOCE-frozen dispersion):
+    # Non-diagonal fallback (Gamma/Beta/MvNormal):
     # accumulate Σⱼ Jⱼᵀ ℐⱼ Jⱼ into one preallocated buffer via 5-arg mul! over views —
     # no per-observation slice copies, no `push!`-and-`sum` of matrix temporaries.
     # The per-observation work lives in `_focei_data_term_obs!` so that mixed-family
-    # batches (whose `dists_b` is abstractly typed) pay one runtime dispatch per
+    # batches (whose `dists` is abstractly typed) pay one runtime dispatch per
     # observation instead of one per field access / information call / matmul.
     H = zeros(T, nb, nb)
     tmp = Matrix{T}(undef, size(J, 1), nb)
     offset = 0
-    for (j, d) in enumerate(dists_b)
-        dmj = dists_m === nothing ? nothing : dists_m[j]
-        offset = _focei_data_term_obs!(
-            H, tmp, J, offset, d, dmj, interaction, _focei_obs_alpha(vobs, j)
-        )
+    for (j, d) in enumerate(dists)
+        offset = _focei_data_term_obs!(H, tmp, J, offset, d, _focei_obs_alpha(vobs, j))
     end
     return H
 end
@@ -706,36 +688,12 @@ end
 # Containers cross the dynamic boundary as concrete Matrix/Int arguments — views
 # are built inside, where every type is known (boxing a SubArray through dynamic
 # dispatch costs more than the dispatch itself).
-function _focei_data_term_obs!(
-        H::Matrix, tmp::Matrix, J::Matrix, offset::Int, d, dmj, interaction::Bool,
-        α = nothing
-    )
+function _focei_data_term_obs!(H::Matrix, tmp::Matrix, J::Matrix, offset::Int, d, α = nothing)
     dj = _focei_paramcount(d)
     Jj = view(J, (offset + 1):(offset + dj), :)
     iszero(Jj) && return offset + dj   # no b-dependence; its information may be infinite
     Tj = view(tmp, 1:dj, :)
-    disp = _focei_dispersion_indices(d)
-    if !interaction && !isempty(disp) && dmj !== nothing
-        # FOCE: dispersion parameters frozen at the prior mean; their η-sensitivity
-        # is dropped.  ℐ of the supported location-scale families depends only on the
-        # dispersion parameters, so evaluating ℐ at the prior-mean distribution gives
-        # the correct (location-independent) weight.  Zeroing the dispersion rows AND
-        # columns of ℐ is algebraically identical to the historical row-masking of Jⱼ
-        # ((M J)ᵀ ℐ (M J) = Jᵀ (M ℐ M) J with an exact 0/1 diagonal mask).
-        # Every registered `_focei_expected_information` returns a fresh matrix, so
-        # the dispersion mask is applied in place — no converting copy.
-        Im = _focei_expected_information(dmj)
-        z = zero(eltype(Im))
-        for r in disp
-            for c in 1:dj
-                Im[r, c] = z
-                Im[c, r] = z
-            end
-        end
-        mul!(Tj, Im, Jj)
-    else
-        mul!(Tj, _focei_expected_information(d), Jj)
-    end
+    mul!(Tj, _focei_expected_information(d), Jj)
     _focei_accum!(H, Jj, Tj, α)
     return offset + dj
 end
@@ -784,43 +742,92 @@ function _focei_negH_batch_impl(
         dm, batch_info, θ_re, b, const_cache, cache, interaction, tctx, own
     )
     parts === nothing && return fill(convert(T, NaN), nb, nb)
-    dists_b, J, dists_m = parts
+    dists, J = parts
     Hdata = J === nothing ? zeros(T, nb, nb) :
-        _focei_data_term(
-            J, dists_b, dists_m, interaction, T, _focei_obs_weights_batch(dm, batch_info)
-        )
+        _focei_data_term(J, dists, T, _focei_obs_weights_batch(dm, batch_info))
     return Hdata .+ _focei_prior_negH(dm, batch_info, θ_re, b, const_cache, cache, tctx, own)
 end
 
-# Outcome distributions at b, the Jacobian J = ∂Φ/∂b of their stacked parameters (`nothing`
-# without observations) and, for FOCE with dispersion parameters, the distributions at the
-# prior mean. Returns `nothing` when the model fails to evaluate under the AD seed or at the
-# prior mean; the callers turn that into a non-finite result.
+# Outcome distributions of the log-joint at b and the Jacobian J = ∂Φ/∂b of their stacked
+# parameters (`nothing` without observations). FOCE (`!interaction` or a FOCE cache): the
+# dispersion parameters are taken at the prior mean (`_foce_mix`) and their rows of J are
+# zero, exactly as in the FOCE log f (`_foce_data_logf`). Returns `nothing` when the model
+# fails to evaluate under the AD seed or at the prior mean; the callers turn that into a
+# non-finite result.
 function _focei_dists_jacobian(
         dm::DataModel, batch_info::REBatchInfo, θ_re, b,
         const_cache::REConstantsCache, cache::_LLCache, interaction::Bool, tctx = nothing,
         own = nothing, shared_means = nothing
     )
     dists_b = _focei_obs_dists_batch(dm, batch_info, θ_re, b, const_cache, cache)
-    isempty(dists_b) && return (dists_b, nothing, nothing)
+    isempty(dists_b) && return (dists_b, nothing)
     Φ = _FOCEIPhi(dm, batch_info, θ_re, const_cache, cache)
     J = ForwardDiff.jacobian(Φ, b, _phi_jac_cfg(Φ, b), Val(false))
     # Guard against an ODE solve that succeeds at the base point but reports failure
     # under the AD seed (length mismatch): signal a non-finite Hessian so the marginal
     # becomes -Inf and the outer optimizer backtracks out of the unstable region.
     size(J, 1) == sum(_focei_paramcount, dists_b; init = 0) || return nothing
-    dists_m = nothing
-    if !interaction && any(d -> !isempty(_focei_dispersion_indices(d)), dists_b)
-        m_b = _focei_prior_mean_b(
-            dm, batch_info, θ_re, const_cache, cache; tctx = _focei_ctx_for(tctx, θ_re),
-            own = own, shared_means = shared_means
-        )
-        dists_m = _focei_obs_dists_batch(dm, batch_info, θ_re, m_b, const_cache, cache)
-        # An empty batch means the model failed to evaluate at the prior mean; the
-        # dispersion lookups would index it out of bounds.
-        isempty(dists_m) && return nothing
+    (interaction && !_is_foce(cache)) && return (dists_b, J)
+    dists = _foce_mixed_dists(
+        dists_b, dm, batch_info, θ_re, const_cache, cache, tctx, own, shared_means
+    )
+    dists === nothing && return nothing
+    offset = 0
+    for d in dists_b
+        for k in _focei_dispersion_indices(d)
+            J[offset + k, :] .= zero(eltype(J))
+        end
+        offset += _focei_paramcount(d)
     end
-    return (dists_b, J, dists_m)
+    return (dists, J)
+end
+
+# FOCE outcome distributions: location parameters from `dists_b` (at b), dispersion
+# parameters from the distributions at the random-effects prior mean m(θ). `nothing` when
+# the model fails to evaluate at m(θ).
+function _foce_mixed_dists(
+        dists_b, dm::DataModel, batch_info::REBatchInfo, θ_re, const_cache::REConstantsCache,
+        cache::_LLCache, tctx, own = nothing, shared_means = nothing
+    )
+    any(d -> !isempty(_focei_dispersion_indices(d)), dists_b) || return dists_b
+    m_b = _focei_prior_mean_b(
+        dm, batch_info, θ_re, const_cache, cache; tctx = _focei_ctx_for(tctx, θ_re),
+        own = own, shared_means = shared_means
+    )
+    dists_m = _focei_obs_dists_batch(dm, batch_info, θ_re, m_b, const_cache, cache)
+    length(dists_m) == length(dists_b) || return nothing
+    return _focei_narrow(Any[_foce_mix(d, m) for (d, m) in zip(dists_b, dists_m)])
+end
+
+_foce_mix(d, ::Any) = d
+_foce_mix(d::Normal, m::Normal) = Normal(d.μ, m.σ)
+_foce_mix(d::LogNormal, m::LogNormal) = LogNormal(d.μ, m.σ)
+_foce_mix(d::Distributions.Laplace, m::Distributions.Laplace) = Distributions.Laplace(d.μ, m.θ)
+_foce_mix(d::Cauchy, m::Cauchy) = Cauchy(d.μ, m.σ)
+_foce_mix(d::MvNormal, m::MvNormal) = MvNormal(mean(d), m.Σ)
+
+# FOCE data term of log f (#457): Σⱼ vⱼ log p(yⱼ | location at b, dispersion at m(θ)).
+# Its b-gradient and Gauss-Newton curvature are what `_focei_grad_negH_batch` returns for
+# FOCE, so the inner mode, the objective and the analytic gradient describe one function.
+function _foce_data_logf(
+        dm::DataModel, batch_info::REBatchInfo, θ_re, b, const_cache::REConstantsCache,
+        cache::_LLCache, tctx, ::Type{T}
+    ) where {T}
+    ys = _focei_obs_values_batch(dm, batch_info)
+    isempty(ys) && return zero(T)
+    dists_b = _focei_obs_dists_batch(dm, batch_info, θ_re, b, const_cache, cache)
+    length(dists_b) == length(ys) || return T(-Inf)
+    dists = _foce_mixed_dists(dists_b, dm, batch_info, θ_re, const_cache, cache, tctx)
+    dists === nothing && return T(-Inf)
+    return _foce_sum_logpdf(dists, ys, _focei_obs_weights_batch(dm, batch_info), T)
+end
+
+function _foce_sum_logpdf(dists, ys, vobs, ::Type{T}) where {T}
+    ll = zero(T)
+    for j in eachindex(dists)
+        ll += convert(T, _focei_obs_scale(vobs, j, logpdf(dists[j], ys[j])))
+    end
+    return isfinite(ll) ? ll : T(-Inf)
 end
 
 # Prior curvature: for all-Gaussian REs it is constant in b and arrives
@@ -943,7 +950,7 @@ function _focei_grad_negH_batch(
             dm, batch_info, θ_re, b, const_cache, cache, interaction, tctx, own, shared_means
         )
         parts === nothing && return nothing
-        dists_b, J, dists_m = parts
+        dists, J = parts
         lp = _FOCEIPriorLogf(
             dm, batch_info, θ_re, const_cache, cache, _focei_ctx_for(tctx, θ_re), own
         )
@@ -951,10 +958,10 @@ function _focei_grad_negH_batch(
         Hdata = zeros(T, nb, nb)
         if J !== nothing
             ys = _focei_obs_values_batch(dm, batch_info)
-            length(ys) == length(dists_b) || return nothing
+            length(ys) == length(dists) || return nothing
             vobs = _focei_obs_weights_batch(dm, batch_info)
-            _focei_add_scores!(grad, dists_b, ys, J, vobs) || (grad = nothing)
-            Hdata = _focei_data_term(J, dists_b, dists_m, interaction, T, vobs)
+            _focei_add_scores!(grad, dists, ys, J, vobs) || (grad = nothing)
+            Hdata = _focei_data_term(J, dists, T, vobs)
         end
         return (grad, Hdata .+ _focei_prior_negH(dm, batch_info, θ_re, b, const_cache, cache, tctx, own))
     catch err
@@ -988,6 +995,11 @@ struct FisherInformationCurvature <: AbstractCurvature
 end
 const _FOCEIHess = FisherInformationCurvature
 
+# Whether a curvature belongs to the FOCE log-joint; entry points that evaluate a FOCE
+# objective set the cache flag from it (`_with_foce`, common.jl).
+_foce_of(::Any) = false
+_foce_of(c::FisherInformationCurvature) = !c.interaction
+
 @inline function inner_curvature(
         m::FisherInformationCurvature, dm::DataModel,
         batch_info::REBatchInfo, θ, b, const_cache::REConstantsCache, cache::_LLCache,
@@ -1014,7 +1026,7 @@ function _onepass_logdet_derivatives(
     nv = _ntri(length(b))
     # FOCE: H depends on θ through the prior mean too (dispersion at m(θ)), so no fixed
     # effect is prior-only and all of θ is differentiated through F (#423).
-    c.interaction || (split = (collect(1:length(θ)), Int[]))
+    (c.interaction && !_is_foce(cache)) || (split = (collect(1:length(θ)), Int[]))
     function F(θv, bv, tc, _)
         s = _focei_grad_negH_batch(
             dm, batch_info, θv, bv, const_cache, cache; interaction = c.interaction, tctx = tc,
@@ -1062,9 +1074,10 @@ Fisher information of the outcome family.  This drops the per-subject Hessian fr
 second-order to first-order automatic differentiation and yields a positive-definite
 curvature by construction.
 
-Set `interaction=false` for FOCE, which freezes dispersion-type parameters (e.g. a
-residual-error standard deviation) at the random-effects prior mean and ignores their
-dependence on the random effects.
+Set `interaction=false` for FOCE, which evaluates dispersion-type parameters (e.g. a
+residual-error standard deviation) at the random-effects prior mean in the conditional
+log-likelihood, the empirical Bayes modes and the curvature alike; the location parameters
+are evaluated at the random effects.
 
 Supported outcome families: `Normal`, `LogNormal`, `Laplace`, `Cauchy`, `Exponential`,
 `Poisson`, `Bernoulli`, `Binomial`, `Geometric`, `Gamma`, `Beta`, `MvNormal`.  Hidden
@@ -1175,7 +1188,8 @@ end
 
 First-Order Conditional Estimation without interaction: an alias for
 `FOCEI(; interaction = false, kwargs...)`. Dispersion-type parameters (e.g. a residual-error
-standard deviation) are frozen at the random-effects prior mean. Accepts every keyword of
+standard deviation) are evaluated at the random-effects prior mean, in the conditional
+log-likelihood as well as in the curvature. Accepts every keyword of
 [`FOCEI`](@ref) except `interaction`, which raises an `ArgumentError`.
 """
 function FOCE(; kwargs...)

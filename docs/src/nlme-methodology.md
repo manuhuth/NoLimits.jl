@@ -173,7 +173,10 @@ H_i(\theta) = \sum_{j} J_{ij}^{\top}\, \mathcal{I}(\phi_{ij})\, J_{ij} - \nabla_
 with $J_{ij} = \partial \phi_{ij}/\partial\eta$ the first-order Jacobian of the
 outcome-distribution parameters $\phi_{ij}$ and $\mathcal{I}(\phi_{ij})$ the closed-form
 Fisher information. This lowers the differentiation order and yields positive-definite
-curvature by construction. Conditional weighted residuals (CWRES), a standard diagnostic for
+curvature by construction. Without interaction (FOCE), each outcome's dispersion parameters
+are evaluated at the random-effects prior mean $m_i(\theta) = \mathbb{E}[\eta_i \mid \theta]$
+and its location parameters at $\eta$; this defines the FOCE log-joint, whose mode, value and
+curvature (dispersion rows of $J_{ij}$ zero) enter the approximation above. Conditional weighted residuals (CWRES), a standard diagnostic for
 the FOCE family [hooker2007conditional](@cite), are not implemented in NoLimits.
 
 ### EM, MCEM, and SAEM

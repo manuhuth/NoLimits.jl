@@ -34,10 +34,22 @@ The `interaction` flag controls whether the dependence of dispersion-type parame
 
 - `interaction=true` (default) - full FOCEI; the interaction between random effects and
   the residual model is kept.
-- `interaction=false` - FOCE; dispersion-type parameters are frozen at the random-effects
-  prior mean and their dependence on the random effects is ignored. The prior mean is the mean
-  of each random-effect distribution (for `LogNormal(μ, σ)` it is `exp(μ + σ²/2)`); FOCE raises
-  an `ArgumentError` when it is not finite, for example for a `Cauchy` random effect.
+- `interaction=false` - FOCE; dispersion-type parameters are evaluated at the random-effects
+  prior mean ``m_i(\theta)``, location-type parameters at ``\eta``. This defines the FOCE
+  log-joint
+  ```math
+  \log f_i^{\mathrm{FOCE}}(\eta) = \sum_j \log p\bigl(y_{ij} \mid \phi^{\mathrm{loc}}_{ij}(\eta),\, \phi^{\mathrm{disp}}_{ij}(m_i(\theta))\bigr) + \log p_\eta(\eta \mid \theta),
+  ```
+  and the EB mode, the conditional log-likelihood term of the marginal approximation and the
+  curvature (the rows of ``J_{ij}`` for dispersion parameters are zero) are all taken from it.
+  The objective therefore cannot improve by inflating the dispersion at the prior mean. The
+  prior mean is the mean of each random-effect distribution (for `LogNormal(μ, σ)` it is
+  `exp(μ + σ²/2)`); FOCE raises an `ArgumentError` when it is not finite, for example for a
+  `Cauchy` random effect. Families without a dispersion parameter (`Poisson`, `Bernoulli`,
+  `Binomial`, `Geometric`, `Exponential`, `Gamma`, `Beta`) give the same result under FOCE
+  and FOCEI. A residual model whose dispersion depends on the random effects (for example a
+  proportional error on the individual prediction) is evaluated at the prior-mean prediction
+  under FOCE, so its estimates can differ from FOCEI and Laplace; use FOCEI for such models.
 
 ## Supported Outcome Families
 

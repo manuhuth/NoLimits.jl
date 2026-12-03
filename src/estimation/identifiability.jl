@@ -555,9 +555,11 @@ function _build_laplace_objective(
         rtol::Real = sqrt(eps(Float64))
     )
     _, batch_infos, const_cache = _build_re_batch_infos(dm, constants_re)
-    ll_cache = build_ll_cache(
-        dm; ode_args = ode_args, ode_kwargs = ode_kwargs,
-        serialization = serialization, force_saveat = true
+    ll_cache = _with_foce(
+        build_ll_cache(
+            dm; ode_args = ode_args, ode_kwargs = ode_kwargs,
+            serialization = serialization, force_saveat = true
+        ), _foce_of(_dev_curvature(method))
     )
     seed = _laplace_seed(rng, rng_seed)
     ebe_cache = _init_laplace_eval_cache(length(batch_infos), Float64)

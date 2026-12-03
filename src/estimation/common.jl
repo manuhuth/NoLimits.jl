@@ -3894,8 +3894,19 @@ mutable struct _LLCache{H, M, S, A, O, K, P, V, SA, EC, SL}
     # state layout as a type (`Val(layout)`) for vector-valued states, `nothing` otherwise:
     # the RHS then indexes with compile-time constants (type-stable, Enzyme-friendly)
     state_layout::SL
+    # FOCE log-joint (#457): the Laplace-family log f takes each outcome's dispersion at the
+    # random-effects prior mean (`_foce_data_logf`, focei.jl); set by `_with_foce`
+    foce::Bool
 end
 const LikelihoodCache = _LLCache
+
+@inline _is_foce(c::_LLCache) = c.foce
+@inline _is_foce(c::AbstractVector) = !isempty(c) && _is_foce(first(c))
+@inline _is_foce(::Any) = false
+# Shallow copy with the FOCE flag set (buffers shared, as when passing `c` itself).
+_with_foce(c::_LLCache, foce::Bool) = c.foce == foce ? c :
+    _LLCache(ntuple(i -> getfield(c, i), fieldcount(typeof(c)) - 1)..., foce)
+_with_foce(c::AbstractVector, foce::Bool) = [_with_foce(x, foce) for x in c]
 
 @inline get_helpers(c::_LLCache) = c.helpers
 @inline get_model_funs(c::_LLCache) = c.model_funs
@@ -5238,7 +5249,8 @@ function _build_ll_cache_single(
         saveat_cache,
         event_cbs,
         get_closed_form_plan(dm),
-        _de_static_layout(_dm_state_layout_vec(dm))
+        _de_static_layout(_dm_state_layout_vec(dm)),
+        false
     )
 end
 

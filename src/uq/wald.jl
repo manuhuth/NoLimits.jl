@@ -640,7 +640,6 @@ function _compute_uq_wald_re(
     xhat_full = Float64.(collect(θ_hat_free_t))
     xhat_active = xhat_full[active_idx]
 
-    ll_cache = _build_ll_cache_uq(dm, ode_args_use, ode_kwargs_use, serialization_use)
     _, batch_infos, const_cache = _build_re_batch_infos(dm, constants_re_use)
     ebe_cache = _init_laplace_eval_cache(length(batch_infos), Float64)
     cache_opts = LaplaceCacheOptions(0.0)
@@ -649,6 +648,10 @@ function _compute_uq_wald_re(
     # optimizer minimized (NONMEM-style FOCEI vcov); otherwise exact inner Hessian.
     hmode_use = approx_method isa FOCEI ? _FOCEIHess(approx_method.interaction) :
         _ExactHess()
+    ll_cache = _with_foce(
+        _build_ll_cache_uq(dm, ode_args_use, ode_kwargs_use, serialization_use),
+        _foce_of(hmode_use)
+    )
     seed = rand(rng, UInt64)
 
     function _θu_from_active(x_active::AbstractVector)

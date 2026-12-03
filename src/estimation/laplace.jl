@@ -1216,6 +1216,7 @@ function _laplace_logf_batch_impl(
         ll += const_ll
     end
     # likelihood term
+    _is_foce(cache) && return ll + _foce_data_logf(dm, batch_info, θ_re, b, const_cache, cache, tctx, T_ll)
     for i in get_inds(batch_info)
         η_ind = _build_eta_ind(dm, i, batch_info, b, const_cache, θ_re)
         lli = _loglikelihood_individual(dm, i, θ_re, η_ind, cache)
@@ -3376,7 +3377,8 @@ end
     else
         build_ll_cache(dm; nthreads = nthreads)
     end
-    return caches isa Vector ? caches : [deepcopy(caches) for _ in 1:nthreads]
+    caches = caches isa Vector ? caches : [deepcopy(caches) for _ in 1:nthreads]
+    return _with_foce(caches, _is_foce(ll_cache))
 end
 
 # Memoized in the EBE cache, keyed by the DataModel, the source cache and the thread count.
@@ -4003,9 +4005,11 @@ function _fit_laplace_family(
     multistart_opts = _resolve_multistart_options(method.multistart, inner_opts)
 
     _, batch_infos, const_cache = _build_re_batch_infos(dm, constants_re)
-    ll_cache = build_ll_cache(
-        dm; ode_args = ode_args, ode_kwargs = ode_kwargs,
-        serialization = serialization, force_saveat = true
+    ll_cache = _with_foce(
+        build_ll_cache(
+            dm; ode_args = ode_args, ode_kwargs = ode_kwargs,
+            serialization = serialization, force_saveat = true
+        ), _foce_of(hmode)
     )
     n_batches = length(batch_infos)
     method isa Laplace && _warn_nonsmooth_outcome(
