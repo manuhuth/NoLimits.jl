@@ -4390,7 +4390,7 @@ function _ll_solve_de(dm::DataModel, idx::Int, θ, η_ind, cache::_LLCache, pre)
         sol = _ll_ode_solve_baked(cache, prob, _CrossingReset((r,), [fired], (tinit,), events))
         SciMLBase.successful_retcode(sol) || return _ll_drop_solve(sol.retcode)
         acc = get_de_accessors_builder(get_de(model))(sol, compiled)
-        return merge(acc, NamedTuple{(spec.name,)}((r[],)))
+        return merge(acc, NamedTuple{(spec.name,)}((_crossing_capped(r[], tinit),)))
     end
     # General path: every crossing gets an event callback; a :rootval is 0 when its
     # callback fired by the horizon, else the shortfall read off the solution there.
@@ -4446,7 +4446,7 @@ function _ll_solve_de(dm::DataModel, idx::Int, θ, η_ind, cache::_LLCache, pre)
     acc = get_de_accessors_builder(get_de(model))(sol, compiled)
     cross_nt = NamedTuple{Tuple(crossings[k].name for k in 1:n_cross)}(
         Tuple(
-            crossings[k].kind === :time ? time_refs[k][] :
+            crossings[k].kind === :time ? _crossing_capped(time_refs[k][], reset_tinits[k]) :
                 _crossing_rootval(sol, sidxs[k], thr[k], _crossing_horizon(crossings[k], tend), time_refs[k][]) for k in 1:n_cross
         )
     )

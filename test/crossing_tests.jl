@@ -74,7 +74,8 @@ end
 # pre-jump interpolant (#308).
 # central peaks at 6.7 and crosses 3 at t ≈ 0.374 and back near t ≈ 7, between the saved
 # points 0 and 40: the rootvalue must be 0 in every saveat mode (F21). `rv2` has its
-# horizon tmax = 0.2 before the crossing, so it is the shortfall central(0.2) - 3.
+# horizon tmax = 0.2 before the crossing, so it is the shortfall central(0.2) - 3, and
+# `tc2` with the same horizon counts the crossing as missed and returns tmax = 0.2.
 function _excursion_dm(saveat_mode)
     m = @Model begin
         @fixedEffects begin
@@ -100,14 +101,16 @@ function _excursion_dm(saveat_mode)
         @formulas begin
             rv = crossing_rootval(:central, :thr)
             rv2 = crossing_rootval(:central, :thr; tmax = 0.2)
+            tc2 = crossing_time(:central, :thr; tmax = 0.2)
             y ~ Normal(central(t), σ)
             rz ~ Normal(rv, 0.5)
             rz2 ~ Normal(rv2, 0.5)
+            zt2 ~ Normal(tc2, 0.5)
         end
     end
     df = DataFrame(
         ID = [1, 1, 1], t = [0.0, 40.0, 50.0], y = [0.0, 0.5, 0.4],
-        rz = [missing, missing, 0.0], rz2 = [missing, missing, 0.0]
+        rz = [missing, missing, 0.0], rz2 = [missing, missing, 0.0], zt2 = [missing, missing, 0.0]
     )
     mm = set_solver_config(m; saveat_mode = saveat_mode, closed_form = :off)
     return DataModel(mm, df; primary_id = :ID, time_col = :t)
@@ -123,13 +126,14 @@ end
     acc = NoLimits._sol_accessors_with_crossings(dm.model, sol, comp, θ, η, ind.const_cov)
     @test acc.rv == 0.0
     @test isapprox(acc.rv2, rv2_ref; atol = 1.0e-5)
+    @test acc.tc2 == 0.2
     ll_ref = NoLimits.loglikelihood(dm, θ, η)
     @test isfinite(ll_ref)
     for sm in (:saveat, :auto)
         @test isapprox(NoLimits.loglikelihood(_excursion_dm(sm), θ, η), ll_ref; rtol = 1.0e-6)
     end
     resid = ll_ref - sum(logpdf.(Normal.(12.5 .* (exp.(-0.2 .* [0.0, 40.0, 50.0]) .- exp.(-[0.0, 40.0, 50.0])), 0.2), [0.0, 0.5, 0.4]))
-    @test isapprox(resid, logpdf(Normal(0, 0.5), 0.0) + logpdf(Normal(rv2_ref, 0.5), 0.0); atol = 1.0e-4)
+    @test isapprox(resid, logpdf(Normal(0, 0.5), 0.0) + logpdf(Normal(rv2_ref, 0.5), 0.0) + logpdf(Normal(0.2, 0.5), 0.0); atol = 1.0e-4)
 end
 
 @testset "crossing at a coincident dose" begin

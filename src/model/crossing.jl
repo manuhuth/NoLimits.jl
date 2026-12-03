@@ -14,7 +14,7 @@ export crossing_rootval
 # effect or a preDifferentialEquation variable) giving the crossing level.
 # `crossing_time` is the first time `state(t)` crosses `threshold` (detected DURING
 # integration — no dense solution, one event detection per solve; `tmax`, optional,
-# is returned when no crossing occurs, defaulting to the individual's final
+# is returned when no crossing occurs by `tmax`, defaulting to the individual's final
 # integration time). `crossing_rootval` is the AMICI-style rootvalue: `0` when the
 # state crosses by the horizon h = min(tmax, t_end), else `state(h) − threshold`. Pairing
 # `zt ~ Normal(tstar, σ)` with `rz ~ Normal(rootval, σ)` reproduces MEMOIR's
@@ -198,6 +198,9 @@ function _crossing_rootval(sol, idx::Int, c, h, tcross)
     return tcross <= h ? zero(r) : r
 end
 
+# A crossing after `tmax` counts as not crossed (as in `crossing_rootval`), so `tmax` is returned.
+_crossing_capped(t, tmax) = t <= tmax ? t : oftype(t, tmax)
+
 _crossing_horizon(spec, tend) = spec.tmax === nothing ? tend : min(spec.tmax, tend)
 
 # Accessors for plotting, with any crossing node values (time or rootvalue) merged in
@@ -222,7 +225,7 @@ function _sol_accessors_with_crossings(model, sol, compiled, θ, η, const_cov)
             _crossing_rootval(sol, sidx, c, h, _crossing_time_from_sol(sol, sidx, c, Inf))
         else
             tmax = spec.tmax === nothing ? sol.t[end] : spec.tmax
-            _crossing_time_from_sol(sol, sidx, c, tmax)
+            _crossing_capped(_crossing_time_from_sol(sol, sidx, c, tmax), tmax)
         end
     end
     return merge(acc, NamedTuple{names}(vals))
