@@ -1562,6 +1562,17 @@ end
     @test occursin("NaN", NL._postfit_descent_problem(f, z -> [NaN, 0.0], [0.2, 0.0], nothing, nothing))
     @test NL._postfit_descent_problem(f, g, [0.2, 0.0], [0.2, -1.0], [2.0e6, 1.0]) isa String
     @test NL._postfit_descent_problem(f, g, [0.2, 0.0], [0.2, -1.0], [0.2, 1.0]) === nothing
+    # Tolerances follow a small common weight scale (#459).
+    fs(z) = 1.0e-9 * (z[1] - 1.0)^2
+    gs(z) = [2.0e-9 * (z[1] - 1.0)]
+    @test NL._postfit_descent_problem(fs, gs, [0.0], nothing, nothing) === nothing
+    @test NL._postfit_descent_problem(fs, gs, [0.0], nothing, nothing; scale = 1.0e-9) isa String
+    dfw = copy(df)
+    dfw.w = fill(1.0e-9, nrow(dfw))
+    dmw = DataModel(model, dfw; primary_id = :ID, time_col = :t, weights = :w)
+    @test NL._weight_scale(dmw) ≈ 1.0e-9
+    @test NL._weight_scale(dm) == 1.0
+    @test_logs (:warn, r"weights are below 1e-6") NL._warn_small_weights(dmw)
 
     # Zero iterations (e.g. a NaN gradient at the start) is not convergence for a
     # gradient-based optimizer; derivative-free optimizers and unconverged fits are untouched.

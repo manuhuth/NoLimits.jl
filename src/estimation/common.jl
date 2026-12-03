@@ -3644,6 +3644,7 @@ function fit_model(
     get(kwargs, :re_0, nothing) === nothing || _base_method(method) isa Union{SAEM, MCEM} ||
         error("re_0 is supported only by SAEM and MCEM; got $(nameof(typeof(method))).")
     _check_fit_kwargs(dm, method, args, kwargs)
+    _warn_small_weights(dm)
     _warn_degenerate_soft_trees(dm, get(kwargs, :theta_0_untransformed, nothing))
     try
         if pooled_init === false
@@ -4066,12 +4067,13 @@ function _postfit_converged(
         !(optimizer isa Optimisers.AbstractRule)
     # Fminbox stops a derivative-free optimizer after few barrier rounds (#492).
     fminbox_dfo = lb !== nothing && _is_fminbox_dfo(optimizer)
+    ws = _weight_scale(dm)
     problems = String[]
-    if gradient_based && niter isa Integer && niter == 0 && !_postfit_stationary(g, z)
+    if gradient_based && niter isa Integer && niter == 0 && !_postfit_stationary(g, z; scale = ws)
         push!(problems, "the optimizer made zero iterations, so the returned parameters are the start values (a NaN gradient at the start, e.g. from a truncated random-effect distribution, has this effect; Laplace/FOCEI accept `nan_recovery = :fd`)")
     elseif (gradient_based || fminbox_dfo) && f !== nothing
         msg = with_logger(NullLogger()) do
-            _postfit_descent_problem(f, g, z, lb, ub)
+            _postfit_descent_problem(f, g, z, lb, ub; scale = ws)
         end
         msg === nothing || push!(problems, msg)
     end
@@ -4082,17 +4084,36 @@ function _postfit_converged(
 end
 
 # Zero iterations from a stationary start is a converged fit; without a gradient it is unknown.
-function _postfit_stationary(g, z)
+function _postfit_stationary(g, z; scale = 1.0)
     (g === nothing || z === nothing) && return false
     gz = try
         with_logger(() -> g(z), NullLogger())
     catch
         return false
     end
-    return all(isfinite, gz) && maximum(abs, gz; init = 0.0) <= 1.0e-3
+    return all(isfinite, gz) && maximum(abs, gz; init = 0.0) <= 1.0e-3 * scale
 end
 
-function _postfit_descent_problem(f, g, z, lb, ub)
+# A common weight factor below 1 scales the objective down; the post-fit tolerances follow
+# it (#459). Capped at 1 so large weights do not loosen the checks.
+function _weight_scale(dm::DataModel)
+    w = get_weights(dm)
+    w === nothing && return 1.0
+    pos = [x for x in w if x > 0]
+    isempty(pos) && return 1.0
+    return min(1.0, sum(pos) / length(pos))
+end
+
+function _warn_small_weights(dm::DataModel)
+    w = get_weights(dm)
+    (w === nothing || isempty(w)) && return nothing
+    wmax = maximum(w)
+    0 < wmax < 1.0e-6 &&
+        @warn "All DataModel weights are below 1e-6 (largest $(wmax)). The objective shrinks by the same factor, so optimizer tolerances can stop the fit near its start. Estimates do not depend on a common weight factor; rescale the weights, e.g. to mean 1."
+    return nothing
+end
+
+function _postfit_descent_problem(f, g, z, lb, ub; scale = 1.0)
     # ponytail: >= 2 objective evaluations per coordinate; skipped for large models (NN,
     # soft-tree, spline) where that cost matters. A directional probe would scale better.
     length(z) > 50 && return nothing
@@ -4105,7 +4126,7 @@ function _postfit_descent_problem(f, g, z, lb, ub)
     end
     gz !== nothing && any(isnan, gz) &&
         return "the gradient at the returned point is NaN (Laplace/FOCEI accept `nan_recovery = :fd`)"
-    tol = 1.0e-3 + 1.0e-8 * abs(f0)
+    tol = 1.0e-3 * scale + 1.0e-8 * abs(f0)
     fsafe(x) = try
         f(x)
     catch
