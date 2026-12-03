@@ -896,7 +896,8 @@ macro Model(block)
             model_fun_names = $(model_fun_names_var),
             state_names = $(state_names_var),
             signal_names = $(signal_names_var),
-            context_module = $(__module__)
+            context_module = $(__module__),
+            de = $(de_var), prede = $(prede_var)
         )
         _validate_de_symbols(
             $(de_var);

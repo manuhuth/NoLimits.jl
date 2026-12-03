@@ -449,6 +449,11 @@ function build_fixed_effects(params::NamedTuple)
         p = getfield(params, name)
         _collect_model_fun!(p, model_fun_pairs, scalar_T)
     end
+    # A shared `function_name` used to resolve to the last block silently.
+    fun_names = first.(model_fun_pairs)
+    dup_funs = unique(s for s in fun_names if count(==(s), fun_names) > 1)
+    isempty(dup_funs) ||
+        error("Parameter blocks share the function_name $(join(string.(dup_funs), ", ")). Each approximator needs a unique function_name.")
 
     θ0_untransformed = ComponentArray(NamedTuple{Tuple(first.(value_pairs))}(Tuple(last.(value_pairs))))
     bounds_untransformed = (

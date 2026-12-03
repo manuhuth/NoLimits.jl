@@ -353,6 +353,64 @@ end
             obs ~ Normal(lin, sig)
         end
     end
+
+    # Bare vector symbols and splats are not known to be scalar or of fixed length (F26).
+    @test @Model(
+        begin
+            @fixedEffects begin
+                sig = RealNumber(0.4, scale = :log)
+                zeta = FFNNParameters((2, 4, 1); function_name = :NN1)
+                xi = FFNNParameters((3, 4, 1); function_name = :NN2)
+            end
+            @covariates begin
+                t = Covariate()
+                x = ConstantCovariateVector([:a, :b])
+            end
+            @formulas begin
+                inp = [t, x.a]
+                lin = NN1(x, zeta)[1] + NN1(inp, zeta)[1] + NN2([t, x...], xi)[1] +
+                    NN2(vcat(t, collect(x)), xi)[1]
+                obs ~ Normal(lin, sig)
+            end
+        end
+    ) isa NoLimits.Model
+
+    # The same checks cover @DifferentialEquation, @preDifferentialEquation and
+    # @randomEffects (F26).
+    @test_throws "index [2] is out of range" @Model begin
+        @fixedEffects begin
+            sig = RealNumber(0.4, scale = :log)
+            zeta = FFNNParameters((1, 4, 1); function_name = :NN1)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @DifferentialEquation begin
+            D(x1) ~ NN1([x1], zeta)[2]
+        end
+        @initialDE begin
+            x1 = 1.0
+        end
+        @formulas begin
+            obs ~ Normal(x1(t), sig)
+        end
+    end
+    @test_throws "expects a length-2 input vector; got length 1" @Model begin
+        @fixedEffects begin
+            sig = RealNumber(0.4, scale = :log)
+            zeta = FFNNParameters((2, 4, 1); function_name = :NN1)
+        end
+        @covariates begin
+            t = Covariate()
+            x = ConstantCovariateVector([:a, :b])
+        end
+        @randomEffects begin
+            eta = RandomEffect(Normal(NN1([x.a], zeta)[1], 1.0); column = :ID)
+        end
+        @formulas begin
+            obs ~ Normal(eta, sig)
+        end
+    end
 end
 
 @testset "Model macro Laplace means Distributions.Laplace (F39)" begin

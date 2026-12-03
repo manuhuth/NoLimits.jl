@@ -182,7 +182,34 @@ end
 # Call-shape mistakes on NN / soft-tree / spline model functions used to surface as a raw
 # DimensionMismatch/MethodError/BoundsError from inside the AD-typed objective (#206,
 # #209, #214, #215). The check is static, so it costs nothing at fit time.
-function _nl_check_model_fun_calls(exprs, fixed)
+# Statically known input length, or `nothing` (splats, `vcat` of possible vectors).
+function _nl_fun_arg_len(arg, scalar_syms)
+    arg isa Expr || return nothing
+    if arg.head == :vect
+        any(a -> a isa Expr && a.head == :..., arg.args) && return nothing
+        return length(arg.args)
+    elseif arg.head == :call && arg.args[1] === :vcat
+        parts = arg.args[2:end]
+        all(a -> a isa Number || a in scalar_syms, parts) || return nothing
+        return length(parts)
+    end
+    return nothing
+end
+
+# Names known to hold a scalar: time, `RealNumber` fixed effects, scalar covariates.
+function _nl_scalar_syms(fixed, covariates)
+    out = Set{Symbol}(_NL_TIME_SYMBOLS)
+    params = get_params(fixed)
+    for n in keys(params)
+        getproperty(params, n) isa RealNumber && push!(out, n)
+    end
+    for (n, c) in Base.pairs(covariates.params)
+        (c isa Covariate || c isa ConstantCovariate) && push!(out, n)
+    end
+    return out
+end
+
+function _nl_check_model_fun_calls(exprs, fixed, scalar_syms = Set{Symbol}(_NL_TIME_SYMBOLS))
     params = get_params(fixed)
     by_fun = Dict{Symbol, Any}()
     for name in keys(params)
@@ -199,14 +226,10 @@ function _nl_check_model_fun_calls(exprs, fixed)
         p = by_fun[fun]
         want_in = _nl_fun_in_dim(p)
         if want_in !== nothing
-            got = arg isa Expr && arg.head == :vect ? length(arg.args) :
-                (
-                    arg isa Expr && arg.head == :call && arg.args[1] === :vcat ?
-                    length(arg.args) - 1 : nothing
-                )
+            got = _nl_fun_arg_len(arg, scalar_syms)
             if got === nothing
-                # Only splines take a scalar; every other model function wants a vector.
-                (arg isa Symbol || arg isa Number) && !(p isa SplineParameters) &&
+                # Only splines take a scalar. Other symbols may hold a vector.
+                (arg isa Number || arg in scalar_syms) && !(p isa SplineParameters) &&
                     error("$(fun) (parameter $(p.name)) expects a length-$(want_in) input vector; got the scalar `$(arg)`. Write $(fun)([$(want_in == 1 ? string(arg) : "a, b, ...")], $(p.name)).")
             elseif got != want_in
                 error("$(fun) (parameter $(p.name)) expects a length-$(want_in) input vector; got length $(got).")
@@ -225,7 +248,8 @@ end
 function _validate_model_symbols(
         formulas, random, covariates, fixed;
         fixed_names, re_names, prede_names, const_cov_names, varying_cov_names,
-        helper_names, model_fun_names, state_names, signal_names, context_module
+        helper_names, model_fun_names, state_names, signal_names, context_module,
+        de = nothing, prede = nothing
     )
     _nl_check_reserved_names(fixed_names, "Fixed effects")
     _nl_check_reserved_names(re_names, "Random effects")
@@ -268,7 +292,12 @@ function _validate_model_symbols(
         )
     )
     _nl_check_covariate_fields(vcat(ir.det_exprs, ir.obs_exprs), covariates)
-    _nl_check_model_fun_calls(vcat(ir.det_exprs, ir.obs_exprs), fixed)
+    # Model functions are also called in @DifferentialEquation, @preDifferentialEquation
+    # and @randomEffects; those failed only at fit time.
+    fun_exprs = Any[ir.det_exprs..., ir.obs_exprs..., values(get_re_dist_exprs(random))...]
+    de === nothing || append!(fun_exprs, get_de_lines(de))
+    prede === nothing || append!(fun_exprs, get_prede_lines(prede))
+    _nl_check_model_fun_calls(fun_exprs, fixed, _nl_scalar_syms(fixed, covariates))
 
     unknown = _nl_unknown_syms(
         vcat(ir.det_exprs, ir.obs_exprs), known, context_module
