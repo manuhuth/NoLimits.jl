@@ -75,6 +75,8 @@ method = NoLimits.MLE(;
 | Optimization | `optimizer`, `optim_kwargs`, `adtype` | Controls fixed-effect objective optimization via [Optimization.jl](https://docs.sciml.ai/Optimization/stable/). |
 | Bounds | `lb`, `ub`, `ignore_model_bounds` | Optional transformed-scale bounds for free fixed effects; `ignore_model_bounds` disables model-declared bounds. |
 
+With finite bounds (declared in the model or passed as `lb`/`ub`), Optimization.jl wraps an Optim.jl optimizer such as `LBFGS` in `Optim.Fminbox`. The `maxiters`, `reltol` and `abstol` entries of `optim_kwargs` then act on the outer barrier rounds of Fminbox, not on the inner iterations: `maxiters = 2` allows two barrier rounds of many inner iterations, and a looser `reltol` does not stop the fit earlier. The same holds for `Laplace`, `FOCEI`, `GHQuadrature` and `Pooled`.
+
 `ignore_model_bounds` defaults to `false`. Setting it to `true` disables the parameter bounds declared in the model during optimization. This keyword also applies to [`MAP`](#MAP-Estimation), which shares the `MLE` constructor options.
 
 Mini-batching over individuals (each individual is one batch) is a wrapper around the method: `fit_model(dm, MiniBatch(MLE(); schedule = 5))` uses 5 random individuals per optimizer iteration. It also applies to `MAP`, whose log-prior is never scaled. See [Mini-batching](minibatch.md).

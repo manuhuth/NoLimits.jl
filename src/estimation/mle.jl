@@ -19,7 +19,9 @@ Maximum Likelihood Estimation for models without random effects.
 - `optimizer`: Optimization.jl-compatible optimizer. Defaults to `LBFGS` with backtracking
   line search. For mini-batching wrap the method in [`MiniBatch`](@ref).
 - `optim_kwargs::NamedTuple = NamedTuple()`: keyword arguments forwarded to `Optimization.solve`
-  (e.g. `maxiters`, `reltol`).
+  (e.g. `maxiters`, `reltol`). With finite bounds (declared or `lb`/`ub`) Optimization.jl
+  wraps an Optim.jl optimizer in `Optim.Fminbox`; `maxiters`, `reltol` and `abstol` then
+  act on the outer barrier rounds, not on the inner iterations.
 - `adtype`: automatic-differentiation backend. Defaults to `AutoForwardDiff()`. With
   Enzyme loaded, `AutoEnzyme()` works (runtime activity is switched on for you). Any
   `adtype` other than ForwardDiff or FiniteDiff evaluates the objective serially, whatever
