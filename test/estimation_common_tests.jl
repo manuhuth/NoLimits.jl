@@ -1567,6 +1567,9 @@ end
     # gradient-based optimizer; derivative-free optimizers and unconverged fits are untouched.
     @test (@test_logs (:warn, r"zero iterations") NL._postfit_converged(true, "Laplace", dm, lbfgs; niter = 0)) === false
     @test NL._postfit_converged(true, "Laplace", dm, OptimizationOptimJL.NelderMead(); niter = 0) === true
+    # Under a box NelderMead runs inside Fminbox and can stop early: probe it (#492).
+    @test (@test_logs (:warn, r"still decreases") NL._postfit_converged(true, "MLE", dm, OptimizationOptimJL.NelderMead(); f = f, g = g, z = [0.2, 0.0], lb = [-1.0e7, -1.0], ub = [1.0e7, 1.0])) === false
+    @test NL._postfit_converged(true, "MLE", dm, OptimizationOptimJL.NelderMead(); f = f, g = g, z = [0.2, 0.0]) === true
     @test NL._postfit_converged(false, "Laplace", dm, lbfgs; niter = 0) === false
     @test NL._postfit_converged(missing, "Laplace", dm, lbfgs; niter = 0) === missing
     # A start that already is the optimum takes zero iterations and is converged.

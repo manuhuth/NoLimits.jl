@@ -449,6 +449,12 @@ end
     method = NoLimits.MLE(optimizer = Optim.NelderMead(), optim_kwargs = (;))
     res = fit_model(dm, method)
     @test res isa FitResult
+    # with a box, Fminbox wraps NelderMead: warn up front (#492)
+    boxed = NoLimits.MLE(
+        optimizer = Optim.NelderMead(), lb = ComponentArray(a = -5.0, σ = -5.0),
+        optim_kwargs = (; maxiters = 20)
+    )
+    @test_logs (:warn, r"Fminbox") match_mode = :any fit_model(dm, boxed)
 end
 
 @testset "MLE optimizer Adam (OptimizationOptimisers)" begin

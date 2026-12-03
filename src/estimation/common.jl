@@ -1220,6 +1220,11 @@ function _validate_user_bounds(
     return nothing
 end
 
+# Derivative-free Optim optimizers that Optimization.jl wraps in Fminbox under a box
+# (ParticleSwarm takes the box natively) (#492).
+_is_fminbox_dfo(opt) = opt isa OptimizationOptimJL.Optim.ZerothOrderOptimizer &&
+    !(opt isa OptimizationOptimJL.Optim.ParticleSwarm)
+
 function resolve_optimizer_bounds(
         fe, free_names, θ0_free_t, optimizer, user_lb, user_ub,
         effective_constants::NamedTuple; ignore_model_bounds::Bool = false,
@@ -1300,6 +1305,8 @@ function resolve_optimizer_bounds(
             )
         )
     end
+    use_bounds && emit_info && _is_fminbox_dfo(optimizer) &&
+        @warn "$(method_label): with bounds, Optimization.jl wraps $(nameof(typeof(optimizer))) in Optim.Fminbox, whose barrier loop can stop a derivative-free optimizer early. Prefer an optimizer with native bounds, e.g. NLopt.LN_BOBYQA() or NLopt.LN_NELDERMEAD() via OptimizationNLopt."
     if use_bounds
         fixed = findfirst(i -> isfinite(lb[i]) && lb[i] == ub[i], eachindex(lb))
         if fixed !== nothing
@@ -3981,10 +3988,12 @@ function _postfit_converged(
     # Derivative-free and Optimisers.jl rules do not stop on a small gradient.
     gradient_based = SciMLBase.requiresgradient(optimizer) &&
         !(optimizer isa Optimisers.AbstractRule)
+    # Fminbox stops a derivative-free optimizer after few barrier rounds (#492).
+    fminbox_dfo = lb !== nothing && _is_fminbox_dfo(optimizer)
     problems = String[]
     if gradient_based && niter isa Integer && niter == 0 && !_postfit_stationary(g, z)
         push!(problems, "the optimizer made zero iterations, so the returned parameters are the start values (a NaN gradient at the start, e.g. from a truncated random-effect distribution, has this effect; Laplace/FOCEI accept `nan_recovery = :fd`)")
-    elseif gradient_based && f !== nothing
+    elseif (gradient_based || fminbox_dfo) && f !== nothing
         msg = with_logger(NullLogger()) do
             _postfit_descent_problem(f, g, z, lb, ub)
         end
