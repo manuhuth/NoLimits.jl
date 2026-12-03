@@ -76,7 +76,8 @@ function _validate_uq_options(
     )
     for (name, v) in (
             ("fd_abs_step", fd_abs_step), ("fd_rel_step", fd_rel_step),
-            ("profile_ftol_abs", profile_ftol_abs), ("profile_scan_width", profile_scan_width),
+            ("profile_ftol_abs", profile_ftol_abs),
+            ("profile_scan_width", something(profile_scan_width, 1.0)),
         )
         (v isa Real && isfinite(v) && v > 0) ||
             error("$(name) must be finite and > 0. Got $(v).")

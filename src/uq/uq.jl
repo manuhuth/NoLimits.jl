@@ -88,6 +88,8 @@ Four backends are supported:
   forwarded to objective evaluations (default: inherit from the source fit result).
 - `profile_method`, `profile_scan_width`, `profile_local_alg`, `profile_max_iter`,
   `profile_ftol_abs`, `profile_kwargs`: LikelihoodProfiler.jl profile-likelihood settings.
+  `profile_scan_width = nothing` (default) scans per coordinate the larger of 3.0 and ten
+  conditional standard errors from the diagonal curvature, in transformed units.
 - `profile_scan_tol`, `profile_loss_tol`: deprecated and ignored. They were CICO scan
   tolerances of the LikelihoodProfiler 0.x backend and have no 1.x equivalent; passing
   either warns.
@@ -122,7 +124,7 @@ function compute_uq(
         ode_kwargs::Union{Nothing, NamedTuple, AbstractDict} = nothing,
         serialization::Union{Nothing, SciMLBase.EnsembleAlgorithm} = nothing,
         profile_method::Union{Symbol, AbstractString} = :LIN_EXTRAPOL,
-        profile_scan_width::Real = 3.0,
+        profile_scan_width::Union{Nothing, Real} = nothing,
         profile_scan_tol::Union{Nothing, Real} = nothing,
         profile_loss_tol::Union{Nothing, Real} = nothing,
         profile_local_alg::Union{Symbol, AbstractString} = :LN_NELDERMEAD,
