@@ -591,13 +591,13 @@ function _nl_fitresult_show_line(res::FitResult)
     method_name = _nl_method_name(get_method(res))
     objective_str = _nl_fmt_compact_value(get_objective(res))
     converged = get_converged(res)
-    n_params = try
-        length(get_params(res; scale = :untransformed))
+    n_free_params = try
+        length(get_params(res; scale = :transformed))
     catch
         "?"
     end
     dm_state = get_data_model(res) === nothing ? "not_stored" : "stored"
-    return "FitResult(method=$(method_name), objective=$(objective_str), converged=$(converged), n_params=$(n_params), data_model=$(dm_state))"
+    return "FitResult(method=$(method_name), objective=$(objective_str), converged=$(converged), n_free_params=$(n_free_params), data_model=$(dm_state))"
 end
 
 Base.show(io::IO, res::FitResult) = print(io, _nl_fitresult_show_line(res))

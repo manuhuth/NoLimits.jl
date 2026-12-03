@@ -72,6 +72,9 @@ get_uq_parameter_names(uq::UQResult; scale::Union{Symbol, AbstractString} = :tra
 
 Return point estimates from a [`UQResult`](@ref).
 
+For chain-based UQ (`MCMC`/`VI`), the `:transformed` estimates are means of the
+transformed draws, so they generally differ from the transform of the `:natural` means.
+
 # Keyword Arguments
 - `scale::Symbol = :natural`: `:natural` for the untransformed scale, `:transformed`
   for the optimization scale.

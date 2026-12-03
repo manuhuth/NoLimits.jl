@@ -721,6 +721,7 @@ end
     txt_res = sprint(show, res)
     @test startswith(txt_res, "FitResult(")
     @test occursin("data_model=stored", txt_res)
+    @test occursin("n_free_params=3", txt_res)
     @test !occursin('\n', txt_res)
     @test length(txt_res) < 240
 
