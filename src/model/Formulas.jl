@@ -686,6 +686,7 @@ end
 _qcg(ex, ::Module, ::Set{Symbol}) = ex
 @inline function _qcg_sym(s::Symbol, mod::Module, locals::Set{Symbol})
     s in locals && return s
+    _nl_shadowed_distribution(s) && return _caller_global(Distributions, s)
     return !isdefined(@__MODULE__, s) && isdefined(mod, s) ? _caller_global(mod, s) : s
 end
 # `getglobal(mod, :s)`, not a `GlobalRef`: a GlobalRef in a stored body holds a `Core.Binding`,

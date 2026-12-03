@@ -355,6 +355,31 @@ end
     end
 end
 
+@testset "Model macro Laplace means Distributions.Laplace (F39)" begin
+    model = @Model begin
+        @fixedEffects begin
+            a = RealNumber(0.5)
+            b = RealNumber(1.0, scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @randomEffects begin
+            eta = RandomEffect(Laplace(0.0, b); column = :ID)
+        end
+        @formulas begin
+            y ~ Laplace(a + eta, b)
+        end
+    end
+    θ = get_θ0_untransformed(model.fixed.fixed)
+    obs = calculate_formulas_obs(model, θ, ComponentArray(eta = 0.2), NamedTuple(), (t = 0.0,))
+    @test obs.y == Distributions.Laplace(0.7, 1.0)
+    dists = create_random_effect_distribution(model.random.random)(
+        θ, NamedTuple(), get_model_funs(model), get_helper_funs(model)
+    )
+    @test dists.eta == Distributions.Laplace(0.0, 1.0)
+end
+
 @testset "Model macro constant_on defaults" begin
     model_single = @Model begin
         @fixedEffects begin
