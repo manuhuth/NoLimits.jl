@@ -951,7 +951,10 @@ end
 # eigendecomposing each block separately. Global `eigen` would mix eigenvectors across
 # blocks and yield nonzero cross-block angles; the block-wise route guarantees the
 # cross-block coefficients are exactly zero (so `Σ` stays block-diagonal under `liepsd_inverse`).
-function _liepsd_forward_blocks(Σ::AbstractMatrix{<:Real}, blocks::Vector{Int})
+function _liepsd_forward_blocks(
+        Σ::AbstractMatrix{<:Real}, blocks::Vector{Int},
+        layout::Union{Nothing, LiePSDLayout} = nothing
+    )
     n = size(Σ, 1)
     Σsym = Matrix(Symmetric((Σ + Σ') / 2))
     pairs = _lie_pairs(n)
@@ -972,10 +975,25 @@ function _liepsd_forward_blocks(Σ::AbstractMatrix{<:Real}, blocks::Vector{Int})
             continue
         end
         F = eigen(sub)
+        vals = F.values
         U = Matrix(F.vectors)
-        det(U) < 0 && (U[:, 1] .= .-U[:, 1])
+        order = _liepsd_fixed_order(vals, dims, layout)
+        if order === nothing
+            det(U) < 0 && (U[:, 1] .= .-U[:, 1])
+        else
+            vals = vals[order]
+            U = U[:, order]
+            # nonnegative diagonal keeps log(U) principal; fix det on the weakest column
+            for k in 1:size(U, 2)
+                U[k, k] < 0 && (U[:, k] .= .-U[:, k])
+            end
+            if det(U) < 0
+                k = argmin(abs.(diag(U)))
+                U[:, k] .= .-U[:, k]
+            end
+        end
         for (loc, d) in enumerate(dims)
-            λ[d] = log(F.values[loc])
+            λ[d] = log(vals[loc])
         end
         Alog = real.(log(U))
         As = (Alog .- Alog') ./ 2
@@ -985,6 +1003,31 @@ function _liepsd_forward_blocks(Σ::AbstractMatrix{<:Real}, blocks::Vector{Int})
         end
     end
     return vcat(λ, α)
+end
+
+# Eigenpair order for a block with pinned eigenvalues: eigen sorts ascending, so each
+# pinned dimension takes the eigenvalue closest to its pinned value, the free
+# dimensions the rest in ascending order. `nothing` when no dimension is pinned.
+function _liepsd_fixed_order(vals::AbstractVector, dims::Vector{Int}, layout)
+    layout === nothing && return nothing
+    fixed = Dict(
+        layout.fixed_idx[k] => layout.fixed_val[k]
+            for k in eachindex(layout.fixed_idx) if layout.fixed_idx[k] <= layout.n
+    )
+    any(d -> haskey(fixed, d), dims) || return nothing
+    order = zeros(Int, length(dims))
+    used = falses(length(vals))
+    for (loc, d) in enumerate(dims)
+        haskey(fixed, d) || continue
+        k = argmin([used[j] ? Inf : abs(log(vals[j]) - fixed[d]) for j in eachindex(vals)])
+        order[loc] = k
+        used[k] = true
+    end
+    rest = findall(!, used)
+    for loc in eachindex(order)
+        order[loc] == 0 && (order[loc] = popfirst!(rest))
+    end
+    return order
 end
 
 # Build the structured layout from an initial matrix, block labels and fixed-eigenvalue
@@ -1043,7 +1086,7 @@ end
 # Forward for the structured case: recover the full block-wise `[λ; α]` and keep the free
 # entries in `free_idx` order.
 function _liepsd_forward_layout(Σ::AbstractMatrix{<:Real}, layout::LiePSDLayout)
-    p_full = _liepsd_forward_blocks(Σ, layout.blocks)
+    p_full = _liepsd_forward_blocks(Σ, layout.blocks, layout)
     return p_full[layout.free_idx]
 end
 

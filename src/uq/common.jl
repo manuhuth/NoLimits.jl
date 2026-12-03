@@ -187,7 +187,7 @@ end
         # log-eigenvalue slot, the coefficient for a free rotation slot. Count equals the
         # transformed free-parameter count (Wald delta-method stays square).
         layout = spec.lie
-        p_full = _liepsd_forward_blocks(value, layout.blocks)
+        p_full = _liepsd_forward_blocks(value, layout.blocks, layout)
         out = Float64[]
         for idx in layout.free_idx
             push!(out, idx <= layout.n ? exp(p_full[idx]) : p_full[idx])
