@@ -171,6 +171,26 @@ end
     re = NoLimits.get_random_effects(res)
     ages = [20.0 + 2.0 * id for id in re.η.ID]
     @test all(isapprox.(re.η.η_1, θ̂.γ .* ages; atol = 1.0e-8))
+
+    df_flat = copy(fx_recov_df())
+    df_flat.Age .= 30.0
+    dm_flat = DataModel(fx_recov_model(), df_flat; primary_id = :ID, time_col = :t)
+    for b0 in (0.02, 0.03)
+        res_flat = fit_model(
+            dm_flat, NoLimits.Pooled();
+            theta_0_untransformed = ComponentArray(a = 0.1, b = b0, σ = 0.3),
+            serialization = NoLimits.EnsembleSerial()
+        )
+        notes_flat = NoLimits.get_notes(res_flat)
+        θ_flat = NoLimits.get_params(res_flat; scale = :untransformed)
+        @test notes_flat.frozen_collinear == (:b,)
+        @test isempty(notes_flat.postfit_violations)
+        @test θ_flat.b == b0
+        @test θ_flat.a + 30.0 * θ_flat.b ≈ mean(df_flat.y) atol = 1.0e-5
+    end
+
+    res_varying = fit_model(fx_recov_dm(), NoLimits.Pooled(); serialization = NoLimits.EnsembleSerial())
+    @test isempty(NoLimits.get_notes(res_varying).frozen_collinear)
 end
 
 # ─── 4. Beta RE: only the mean ratio is identified → collinear freeze ─────────────
@@ -386,9 +406,9 @@ end
     notes = NoLimits.get_notes(res)
 
     @test notes.plugin.η == :mc_mean
-    # ψ moves the plug-in mean (kept free) but only through a 1-dim functional
+    # ψ shifts the plug-in mean only as the intercept a does, so it is frozen (#498)
     @test !(:ψ in notes.frozen_dispersion)
-    @test :ψ in notes.weakly_identified
+    @test :ψ in notes.frozen_collinear
     @test NoLimits.get_converged(res) isa Bool
 
     # plug-in is the fixed-draw MC mean, not zero
