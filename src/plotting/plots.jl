@@ -19,6 +19,7 @@ end
 # list-valued `_resolve_observables`.
 function _get_observable(dm::DataModel, observable)
     observable === nothing && return _resolve_observables(dm, nothing)[1]
+    observable = Symbol(observable)
     obs = get_formulas_meta(get_formulas(get_model(dm))).obs_names
     observable in obs || error("Observable $(observable) not found. Available: $(obs).")
     return observable

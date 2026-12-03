@@ -107,6 +107,8 @@ function plot_uq_distributions(
     _check_unit_interval(interval_alpha, "interval_alpha")
     _check_unit_interval(histogram_alpha, "histogram_alpha")
     _check_positive_int(ncols, "ncols")
+    bins === :auto || _check_positive_int(bins, "bins")
+    kde_bandwidth === nothing || _check_positive(kde_bandwidth, "kde_bandwidth")
     plot_type in (:density, :histogram) ||
         error("plot_type must be :density or :histogram.")
     backend = get_uq_backend(uq)

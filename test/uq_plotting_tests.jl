@@ -86,6 +86,9 @@ end
     @test p_hist !== nothing
     @test _first_axis(p_hist).ylabel[] == "Wald Histogram Density"
     @test_throws ErrorException plot_uq_distributions(uq; plot_type = :unknown)
+    @test_throws r"bins must be an integer" plot_uq_distributions(uq; plot_type = :histogram, bins = 2.5)
+    @test_throws r"kde_bandwidth must be a finite positive" plot_uq_distributions(uq; kde_bandwidth = -1.0)
+    @test_throws r"kde_bandwidth must be a finite positive" plot_uq_distributions(uq; kde_bandwidth = 0.0)
 end
 
 @testset "UQ distribution plotting keeps exact parameter labels" begin

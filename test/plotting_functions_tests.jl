@@ -173,6 +173,10 @@ end
     @test plot_fits(res) !== nothing
     @test plot_fits(dm) !== nothing
     @test plot_fits_comparison([res, res]) !== nothing
+    # observable names may be given as strings
+    @test plot_data(dm; observable = "y") !== nothing
+    @test plot_fits(dm; observable = "y") !== nothing
+    @test NoLimits._resolve_observables(dm, ["y"]) == [:y]
 
     # an individual without observations gets no facet instead of crashing AoG (#429)
     df_empty = vcat(df, DataFrame(ID = [3, 3], t = [0.0, 1.0], y = Union{Missing, Float64}[missing, missing]))

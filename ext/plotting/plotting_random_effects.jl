@@ -260,6 +260,9 @@ function plot_random_effects_pdf(
     flow_samples >= 2 ||
         error("flow_samples must be an integer >= 2; got $(flow_samples).")
     flow_bandwidth === nothing || _check_positive(flow_bandwidth, "flow_bandwidth")
+    0 < x_quantile < 1 || error("x_quantile must be in (0, 1); got $(x_quantile).")
+    xlims === nothing || (all(isfinite, xlims) && xlims[1] < xlims[2]) ||
+        error("xlims must be finite and increasing; got $(xlims).")
     _require_re_supported(res)
     re_list = unique(_resolve_re_names(dm, re_names))
     # The population distribution does not depend on the levels, but invalid levels or
@@ -1010,6 +1013,8 @@ function plot_random_effect_pit(
         kwargs_layout = NamedTuple()
     )
     dm = _get_dm(res, dm)
+    flow_samples >= 2 ||
+        error("flow_samples must be an integer >= 2; got $(flow_samples).")
     _check_positive_int(ncols, "ncols")
     _check_unit_interval(mcmc_quantiles_alpha, "mcmc_quantiles_alpha")
     kde_bandwidth === nothing || _check_positive(kde_bandwidth, "kde_bandwidth")
@@ -1234,6 +1239,8 @@ function plot_random_effect_standardized(
         kwargs_layout = NamedTuple()
     )
     dm = _get_dm(res, dm)
+    flow_samples >= 2 ||
+        error("flow_samples must be an integer >= 2; got $(flow_samples).")
     _check_positive_int(ncols, "ncols")
     kde_bandwidth === nothing || _check_positive(kde_bandwidth, "kde_bandwidth")
     _require_re_supported(res)
@@ -1347,6 +1354,8 @@ function plot_random_effect_standardized_scatter(
         kwargs_layout = NamedTuple()
     )
     dm = _get_dm(res, dm)
+    flow_samples >= 2 ||
+        error("flow_samples must be an integer >= 2; got $(flow_samples).")
     _check_positive_int(ncols, "ncols")
     _require_re_supported(res)
     re_list = unique(_resolve_re_names(dm, re_names))

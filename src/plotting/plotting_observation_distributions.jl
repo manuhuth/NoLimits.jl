@@ -51,7 +51,7 @@ function _resolve_observables(dm::DataModel, observables)
             @warn "Multiple observables found; using the first." observable = obs[1]
         return [obs[1]]
     end
-    obs_list = observables isa AbstractVector ? collect(observables) : [observables]
+    obs_list = observables isa AbstractVector ? Symbol.(observables) : [Symbol(observables)]
     isempty(obs_list) &&
         error("observables selects no outcome. Pass at least one observable name, or omit the keyword to use the default.")
     for o in obs_list
