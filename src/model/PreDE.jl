@@ -154,9 +154,10 @@ macro preDifferentialEquation(block)
     var_syms = Set{Symbol}()
     prop_syms = Set{Symbol}()
     for ex in exprs
-        _macro_collect_call_symbols(ex, call_syms)
-        _macro_collect_var_symbols(ex, var_syms)
-        _macro_collect_property_bases(ex, prop_syms)
+        free = _nl_collect_free_syms!(Set{Symbol}(), ex)
+        union!(call_syms, intersect!(_macro_collect_call_symbols(ex, Set{Symbol}()), free))
+        union!(var_syms, intersect!(_macro_collect_var_symbols(ex, Set{Symbol}()), free))
+        union!(prop_syms, intersect!(_macro_collect_property_bases(ex, Set{Symbol}()), free))
     end
 
     delete!(var_syms, :fixed_effects)

@@ -1591,11 +1591,10 @@ macro DifferentialEquation(block)
     delete!(var_syms, :end)
     delete!(var_syms, :begin)
 
-    # The generated right-hand side takes arguments `u` and `du`; a model name `u` or
-    # `du` used here would silently read them.
-    clash = sort([s for s in (:u, :du) if s in var_syms && !(s in state_names)])
+    # `u` and `du` are solver arguments. `ξ` is reserved for signal time syntax.
+    clash = [s for s in (:u, :du, :ξ) if s in var_syms && !(s in state_names)]
     isempty(clash) ||
-        error("$(join(string.(clash), ", ")) may not be used as a parameter, covariate or pre-DE name in @DifferentialEquation: the names u and du are reserved there. Rename it.")
+        error("$(join(string.(clash), ", ")) may not be used as a parameter, covariate or pre-DE name in @DifferentialEquation: the names u, du and ξ are reserved there. Rename it.")
     delete!(var_syms, :t)
     delete!(var_syms, :ξ)
     delete!(var_syms, :u)

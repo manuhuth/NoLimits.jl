@@ -131,8 +131,10 @@ end
     @test_throws "Write differential equations with `~`" @eval @DifferentialEquation begin
         D(x1) = -a * x1
     end
-    @test_throws "the names u and du are reserved" @eval @DifferentialEquation begin
-        D(x1) ~ -u * x1
+    for rhs in (:(-u * x1), :(-du * x1), :(-ξ * x1), :(-u.cc * x1))
+        @test_throws "the names u, du and ξ are reserved" @eval @DifferentialEquation begin
+            D(x1) ~ $rhs
+        end
     end
 end
 

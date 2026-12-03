@@ -27,6 +27,20 @@ end
     # Property access binds to constant_features_i.
     prede = @preDifferentialEquation begin
         v = x.Age + z
+        from_block = begin
+            local_value = z + 1
+            local_value * 2
+        end
+        from_parens = (local_value = z + 1; local_value * 2)
+        from_branch = if z < 0
+            0.0
+        elseif z > 0
+            branch_value = z + 1
+            branch_value + 1
+        else
+            0.0
+        end
+        from_lambda = ((local_fun, arg) = (x -> x + 1, z + 1); local_fun(arg))
     end
     fixed_effects = ComponentArray(x = 10.0, z = 1.0)
     random_effects = ComponentArray()
@@ -36,6 +50,7 @@ end
         fixed_effects, random_effects, constant_features_i, NamedTuple(), NamedTuple()
     )
     @test out.v == 6.0
+    @test (out.from_block, out.from_parens, out.from_branch, out.from_lambda) == (4.0, 4.0, 3.0, 3.0)
 
     # Lambda call heads, broadcasts, function arguments and locally bound names (#427).
     # The lambda must read the fixed effect, not the same-named global.
