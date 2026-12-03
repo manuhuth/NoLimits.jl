@@ -59,7 +59,7 @@ The `Laplace` constructor exposes options that control the outer fixed-effects o
 | --- | --- | --- |
 | `optimizer` | `LBFGS(m = 20, linesearch = BackTracking(maxstep = 1.0))` | outer optimizer over fixed effects |
 | `optim_kwargs` | `(; maxiters = 1000)`, plus `reltol = 1e-12` for an Optim.jl optimizer | outer optimizer settings |
-| `adtype` | `AutoForwardDiff()` | AD backend for the outer gradient |
+| `adtype` | `AutoForwardDiff()` | unused (the outer gradient is analytic) |
 | `inner_optimizer` | `NewtonInner(x_abstol = 1e-10)` | optimizer for the per-batch EB modes |
 | `inner_kwargs` | `NamedTuple()` | settings for the LBFGS inner path (opt-in or Newton fallback) |
 | `inner_adtype` | `AutoForwardDiff()` | AD backend for the inner problem |

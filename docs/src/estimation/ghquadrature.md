@@ -42,11 +42,11 @@ Discrete distributions (`Poisson`, `Bernoulli`, etc.) are not supported and rais
 
 On every objective evaluation, `GHQuadrature` first solves the empirical-Bayes (EB) mode of each batch with the inner optimizer (warm-started from the previous evaluation). How the nodes are then placed depends on the support of the batch's random effects.
 
-**Random effects supported on the whole real line: mode-centered AGHQ.** For batches whose random effects are all `Normal`/`MvNormal`, `TDist`, normalizing flows, or a composite of marginals supported on the whole real line, the nodes are centered and whitened at the EB mode, as `Laplace` does. At level 1 this rule's value equals the Laplace approximation, but its gradient does not; use [`Laplace`](laplace.md) for that, and `level ≥ 3` here.
+**Random effects supported on the whole real line: mode-centered AGHQ.** For batches whose random effects are all `Normal`/`MvNormal`, `TDist`, normalizing flows, or a composite of marginals supported on the whole real line, the nodes are centered and whitened at the EB mode, as `Laplace` does. At level 1 this rule's value and gradient equal those of the Laplace approximation; use `level ≥ 3` for a more accurate marginal likelihood.
 
 **Bounded-support random effects: adaptive in the reference space.** For a batch with at least one bounded-support random effect (`LogNormal`, `Gamma`, `Beta`, `Weibull`, ...), centering in `b` would place nodes outside the support. The rule is instead made adaptive in the standard-normal reference variable `z` of the transport map: the mode of the integrand in `z` (found by a damped Newton search warm-started from the EB mode) becomes the center, and the curvature there the scale. The change of variables is exact, so only the node placement changes. This rule needs a higher `level` than the mode-centered one for the same accuracy, which is why `level = :auto` starts at 5 for such models when every batch has at most 3 random-effect dimensions.
 
-In both cases the center and scale are held fixed with respect to the outer gradient; at a converged rule the dropped terms are of the order of the quadrature error. If the mode or its curvature is not available (the integrand is not finite at the start of the search, or the negative Hessian is not positive definite), the batch keeps the prior-centered rule: nodes are placed around the prior through the transport map above. That rule can miss the region of highest likelihood when the data are informative, and the signed sum can then turn negative; see [Numerical Stability](#Numerical-Stability).
+In both cases the outer gradient is the exact gradient of the GHQuadrature objective: the center and scale are differentiated with respect to the fixed effects by the implicit function theorem, as the empirical-Bayes mode is in `Laplace`. If the mode or its curvature is not available (the integrand is not finite at the start of the search, or the negative Hessian is not positive definite), the batch keeps the prior-centered rule: nodes are placed around the prior through the transport map above. That rule can miss the region of highest likelihood when the data are informative, and the signed sum can then turn negative; see [Numerical Stability](#Numerical-Stability).
 
 ## When to Use It
 
@@ -138,7 +138,7 @@ Controls the accuracy of the Smolyak-GH quadrature. Can be:
 
 - **`:auto`** (default): the fit starts at level 5 when some random effect has bounded support (for example `LogNormal`, `Beta`, `Gamma`) and every batch has at most 3 random-effect dimensions, and at level 3 otherwise. When every random-effect batch is scalar, the marginal log-likelihood at the estimate is then recomputed with the next finer rule (`2L + 1`); while the two values differ by more than 0.5 (whole data set), the fit is refined from the estimate at the finer level. At most 4 refinements are made, and refinement stops before a rule would need more than 2000 nodes per batch. Batches of higher dimension keep the starting level.
 - **`Int`** (isotropic): the same level is applied to all RE groups. Levels 1-3 are numerically stable; higher levels can exhibit cancellation in the signed logsumexp for non-Gaussian posteriors.
-- **`NamedTuple`** (anisotropic): a different level per RE group, e.g. `level = (eta_id = 3, eta_site = 2)`. RE groups not mentioned default to level 1. Useful when different random effects are expected to need different quadrature accuracy.
+- **`NamedTuple`** (anisotropic): a different level per RE group, e.g. `level = (eta_id = 3, eta_site = 2)` for a model with the random effects `eta_id` and `eta_site`. RE groups not mentioned default to level 1. Useful when different random effects are expected to need different quadrature accuracy.
 - **`Vector{Int}`** (progressive refinement): runs optimization sequentially through the listed levels, warm-starting each from the previous result. For example, `level = [1, 2]` first optimizes at level 1 and then refines at level 2 starting from the level-1 estimates. This can improve stability when starting values are uncertain.
 
 ```julia
@@ -148,8 +148,8 @@ res = fit_model(dm, NoLimits.GHQuadrature())
 # Isotropic level 3
 res = fit_model(dm, NoLimits.GHQuadrature(level=3))
 
-# Anisotropic: higher accuracy for one RE group
-res = fit_model(dm, NoLimits.GHQuadrature(level=(eta_id=3, eta_site=2)))
+# Anisotropic: a level per RE group (the model above has the single group `eta`)
+res = fit_model(dm, NoLimits.GHQuadrature(level=(eta=3,)))
 
 # Progressive: start at level 1 for stability, refine at level 2
 res = fit_model(dm, NoLimits.GHQuadrature(level=[1, 2]))

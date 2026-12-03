@@ -67,10 +67,15 @@ non-positive prediction, or an ODE solve that failed. Fixes:
 
 ## Laplace or FOCEI reports a non-positive-definite Hessian
 
-The inner empirical-Bayes problem needs a positive-definite curvature matrix. When it is not,
-the method adds a small jitter to the diagonal and retries. The relevant `Laplace` / `FOCEI`
-options are `jitter`, `max_tries`, `jitter_growth`, `adaptive_jitter`, and `jitter_scale`
-(see [Laplace](estimation/laplace.md) for the shipped defaults):
+The Laplace approximation needs a positive-definite negative Hessian `-H` of the log-joint at
+the empirical-Bayes mode. In the marginal objective a batch whose `-H` is not positive definite
+without jitter scores `-Inf`, and the outer optimizer backtracks away from that parameter value;
+no jitter is added there, because a jitter in the factor would bias `log det(-H)` and make the
+analytic gradient inconsistent with the objective. The jitter options `jitter`, `max_tries`,
+`jitter_growth`, `adaptive_jitter` and `jitter_scale` (see [Laplace](estimation/laplace.md)
+for the shipped defaults) act only in the inner Newton steps and in helper paths (the
+method-developer API, the exact Hessian of FOCEI, the post-fit quadrature), so changing them does
+not change the marginal objective:
 
 ```julia
 res = fit_model(dm, NoLimits.Laplace(; jitter = 1.0e-5, max_tries = 10, jitter_growth = 20.0))
