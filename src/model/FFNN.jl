@@ -35,7 +35,11 @@ const _FFNN_OUTPUT_ACTIVATIONS = (softmax = _FFNNSoftmax(),)
 const _FFNN_ACTIVATION_HINT = "For a (0, 1)-bounded output use :logistic, for probabilities use :softmax."
 
 function _ffnn_activation(a; output::Bool)
-    a isa Union{Symbol, AbstractString} || return a   # any callable passes through
+    if !(a isa Union{Symbol, AbstractString})
+        a isa Function || !isempty(methods(a)) ||
+            throw(ArgumentError("FFNN $(output ? "output_activation" : "activation") must be a Symbol, a String or a callable; got $(repr(a))."))
+        return a
+    end
     s = _as_symbol(a)
     haskey(_FFNN_ACTIVATIONS, s) && return getfield(_FFNN_ACTIVATIONS, s)
     if haskey(_FFNN_OUTPUT_ACTIVATIONS, s)
