@@ -693,7 +693,7 @@ end
     # Event rows do not enter a non-ODE likelihood, so a level seen only on an event
     # row must not turn an individual's RE into a vector (F33).
     θ = get_θ0_untransformed(model.fixed.fixed)
-    df_ev = transform(df, :ID => (x -> 0) => :EVID, :ID => (x -> 0.0) => :AMT, :ID => (x -> 0.0) => :RATE, :ID => (x -> 1) => :CMT)
+    df_ev = DataFrames.transform(df, :ID => (x -> 0) => :EVID, :ID => (x -> 0.0) => :AMT, :ID => (x -> 0.0) => :RATE, :ID => (x -> 1) => :CMT)
     push!(df_ev, (ID = 2, YEAR = 2025, t = 2.0, y = 0.0, EVID = 1, AMT = 0.0, RATE = 0.0, CMT = 1))
     dm_ev = DataModel(model, df_ev; primary_id = :ID, time_col = :t, evid_col = :EVID)
     @test get_individual(dm_ev, 2).re_groups.η_year == [2020, 2022]

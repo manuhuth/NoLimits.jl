@@ -1782,7 +1782,8 @@ end
     for re in (:η_e, :η_s)
         @test getproperty(sw_, re)[!, end] ≈ getproperty(s0_, re)[!, end] rtol = 1.0e-6
     end
-    @test !(sample_random_effects(dm0, fr(dmr); n_samples = 4, rng = Random.Xoshiro(7)).η_s[!, end] ≈ s0_.η_s[!, end])
+    # Stored modes are reused only for the fit's own DataModel; dm0 recomputes them (F30).
+    @test sample_random_effects(dm0, fr(dmr); n_samples = 4, rng = Random.Xoshiro(7)).η_s[!, end] ≈ s0_.η_s[!, end] rtol = 1.0e-6
     @test_throws ArgumentError fit_model(dmr, NoLimits.SAEM(; louis_draws = 50, suffstats = (args...) -> nothing))
     @test_throws ArgumentError fit_model(dmr, NoLimits.MCMC(; sampler = MH()))
 
