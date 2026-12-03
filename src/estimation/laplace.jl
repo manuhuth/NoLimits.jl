@@ -847,6 +847,34 @@ end
     return (gradb, logf)
 end
 
+# Outcomes whose log-density is piecewise linear in the location (Distributions.Laplace):
+# their data Hessian is 0 almost everywhere, so the Laplace objective grows without bound
+# in the RE scale and an exact-Hessian AGHQ rule is badly scaled (#468).
+_is_nonsmooth_outcome(d) = d isa Distributions.Laplace
+
+function _batch_has_nonsmooth_outcome(dm::DataModel, info::REBatchInfo, θu, b, const_cache, cache)
+    θ_re = _symmetrize_psd_params(θu, get_fixed(get_model(dm)))
+    dists = try
+        _focei_obs_dists_batch(dm, info, θ_re, b, const_cache, cache)
+    catch
+        return false
+    end
+    return any(_is_nonsmooth_outcome, dists)
+end
+
+# Warns (once per fit) when the first random-effects batch has a nonsmooth outcome.
+function _warn_nonsmooth_outcome(dm::DataModel, batch_infos, θu, const_cache, ll_cache, label)
+    c = ll_cache isa AbstractVector ? first(ll_cache) : ll_cache
+    i = findfirst(info -> get_n_b(info) > 0, batch_infos)
+    i === nothing && return nothing
+    info = batch_infos[i]
+    _batch_has_nonsmooth_outcome(dm, info, θu, zeros(get_n_b(info)), const_cache, c) || return nothing
+    @warn "$label: an outcome is Distributions.Laplace, whose log-density is piecewise linear in " *
+        "its location. Its data Hessian is 0 almost everywhere, so the $label objective can " *
+        "grow without bound in the random-effect scale. Use FOCEI, SAEM or MCEM for this model."
+    return nothing
+end
+
 # Evaluates log p(η_const | θ) for the constant RE levels owned by the batch.
 # Fixed levels do not link batches, so a level fixed through `constants_re` (e.g. a site
 # shared by subjects with free subject REs) can sit in several batches. Only the batch of
@@ -3984,6 +4012,11 @@ function _fit_laplace_family(
         serialization = serialization, force_saveat = true
     )
     n_batches = length(batch_infos)
+    method isa Laplace && _warn_nonsmooth_outcome(
+        dm, batch_infos,
+        theta_0_untransformed === nothing ? get_θ0_untransformed(fe) : theta_0_untransformed,
+        const_cache, ll_cache, "Laplace"
+    )
     Tθ = eltype(layout.θ0_free_t)
     ebe_cache = _init_laplace_eval_cache(n_batches, Tθ)
     ebe_cache.batch_threading = _batch_threading(method)

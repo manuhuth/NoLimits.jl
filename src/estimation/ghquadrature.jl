@@ -337,7 +337,8 @@ function _ghq_adaptive_measure(
     (b === nothing || length(b) != get_n_b(info)) && return nothing
     mc = build_centered_re_measure(
         b, info, 1, θ_val, const_cache, dm, ll_cache;
-        θ_prior = θu_re, H_star = b_star === nothing ? nothing : H_star
+        θ_prior = θu_re, H_star = b_star === nothing ? nothing : H_star,
+        fisher_nonsmooth = false
     )
     (mc === nothing || !(eltype(θu_re) <: ForwardDiff.Dual)) && return mc
     F = _LaplaceLogfBatch(dm, info, θu_re, const_cache, ll_cache)
@@ -530,6 +531,12 @@ function _fit_model_scalar(
     ll_cache = build_ll_cache(
         dm; ode_args = ode_args, ode_kwargs = ode_kwargs,
         serialization = serialization, force_saveat = true
+    )
+
+    _warn_nonsmooth_outcome(
+        dm, batch_infos,
+        theta_0_untransformed === nothing ? get_θ0_untransformed(fe) : theta_0_untransformed,
+        const_cache, ll_cache, "GHQuadrature"
     )
 
     # Pre-populate sparse-grid cache for all unique free-RE dimensions.

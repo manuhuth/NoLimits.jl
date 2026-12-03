@@ -719,16 +719,29 @@ function build_centered_re_measure(
         jitter::Float64 = 1.0e-6,
         max_tries::Int = 6,
         θ_prior::ComponentArray = θu,
-        H_star::Union{Nothing, AbstractMatrix} = nothing
+        H_star::Union{Nothing, AbstractMatrix} = nothing,
+        fisher_nonsmooth::Bool = true
     )
     # Always work in Float64: SAEM stores eb_modes as Float32, and the Hessian
     # computation promotes to Float64 regardless, so T must be Float64.
     b_star = Vector{Float64}(b_star)
     T = Float64
-    # `H_star`: the exact Hessian at b_star (same θu) when the caller already has it
-    H = H_star !== nothing && size(H_star) == (length(b_star), length(b_star)) ?
-        Matrix{Float64}(H_star) :
+    # `H_star`: the exact Hessian at b_star (same θu) when the caller already has it.
+    # A nonsmooth outcome has a data Hessian of 0 almost everywhere: scale by the FOCEI
+    # (Fisher-information) curvature instead (#468). Off in the GHQ fit, whose outer
+    # gradient lifts the exact-Hessian scale (`_ghq_lift_mode`).
+    H = if H_star !== nothing && size(H_star) == (length(b_star), length(b_star))
+        Matrix{Float64}(H_star)
+    elseif fisher_nonsmooth &&
+            _batch_has_nonsmooth_outcome(dm, batch_info, θu, b_star, const_cache, ll_cache)
+        -Matrix{Float64}(
+            _focei_negH_batch(
+                dm, batch_info, θu, b_star, const_cache, ll_cache; interaction = true
+            )
+        )
+    else
         _laplace_hessian_b(dm, batch_info, θu, b_star, const_cache, ll_cache, nothing, bi)
+    end
     # S only places the nodes — the change-of-variables correction compensates any
     # invertible scaling exactly — so the admissibility test is plain definiteness of -H,
     # which is also what `negH_definite_without_jitter` now applies to the Laplace *value*

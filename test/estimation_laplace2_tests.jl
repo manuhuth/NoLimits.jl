@@ -182,6 +182,53 @@ end
     @test occursin("accepted iterate", txt)
 end
 
+const _LAPLACE_OUTCOME_MODEL = @Model begin
+    @fixedEffects begin
+        b0 = RealNumber(1.0)
+        sh = RealNumber(0.5, scale = :log)
+        ω = RealNumber(0.7, scale = :log)
+    end
+    @covariates begin
+        t = Covariate()
+    end
+    @randomEffects begin
+        η = RandomEffect(Normal(0.0, ω); column = :ID)
+    end
+    @formulas begin
+        y ~ Distributions.Laplace(b0 + η - 0.2 * t, sh)
+    end
+end
+
+@testset "Distributions.Laplace outcome: warning and Fisher-scaled quadrature (#468)" begin
+    rng = Xoshiro(468)
+    n_id, n_obs = 8, 5
+    ids = repeat(1:n_id, inner = n_obs)
+    ts = repeat(0.0:(n_obs - 1), n_id)
+    η = 0.7 .* randn(rng, n_id)
+    y = [rand(rng, Distributions.Laplace(1.0 + η[i] - 0.2 * t, 0.5)) for (i, t) in zip(ids, ts)]
+    dm = DataModel(
+        _LAPLACE_OUTCOME_MODEL, DataFrame(ID = ids, t = ts, y = y);
+        primary_id = :ID, time_col = :t
+    )
+    @test_logs (:warn, r"Distributions.Laplace") match_mode = :any fit_model(
+        dm, NoLimits.Laplace(; optim_kwargs = (maxiters = 1,))
+    )
+    frozen = (; optimizer = Optimisers.Adam(0.0), optim_kwargs = (; maxiters = 1))
+    res = fit_model(dm, NoLimits.FOCEI(; frozen...))
+    θ = NoLimits.get_params(res; scale = :untransformed)
+    grid = range(-8.0, 8.0; length = 40_001)
+    brute = sum(1:n_id) do i
+        sel = ids .== i
+        lv = [
+            sum(logpdf.(Distributions.Laplace.(θ.b0 .+ x .- 0.2 .* ts[sel], θ.sh), y[sel])) +
+                logpdf(Normal(0.0, θ.ω), x) for x in grid
+        ]
+        m = maximum(lv)
+        m + log(sum(exp.(lv .- m)) * step(grid))
+    end
+    @test get_marginal_likelihood(res; level = 9) ≈ brute atol = 0.5
+end
+
 @testset "Hessian-based inner optimizer gets a SecondOrder adtype (#471)" begin
     # OptimizationBase warned once per inner solve when the adtype was not SecondOrder.
     for M in (NoLimits.Laplace, NoLimits.FOCEI)

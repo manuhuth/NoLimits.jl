@@ -7,6 +7,12 @@ The Laplace approximation is a widely used technique for integrating out random 
 - Requires a model with random effects.
 - Requires at least one free fixed effect.
 - Supports nonlinear models, including ODE-based models.
+- Outcomes whose log-density is piecewise linear in the location, such as
+  `Distributions.Laplace`, are not supported: their data Hessian is 0 almost everywhere, so the
+  Laplace objective can grow without bound in the random-effect scale. `fit_model` warns for such
+  models; use [FOCEI](focei.md), [SAEM](saem.md) or [MCEM](mcem.md) instead.
+  [`get_marginal_likelihood`](@ref) scales its quadrature rule by the Fisher-information
+  curvature for these outcomes, and needs a higher `level` than for smooth outcomes.
 
 If the model has no random effects, `Laplace` will raise an error. Use a fixed-effects method such as [`MLE`](mle.md) or [`MAP`](mle.md#MAP-Estimation) instead.
 
