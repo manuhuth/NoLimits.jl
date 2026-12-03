@@ -33,16 +33,16 @@ end
 @inline NoLimits._mcmc_sampler_kind(::HMC) = :hmc
 @inline NoLimits._mcmc_sampler_kind(::MH) = :mh
 
-# Only the Hamiltonian samplers adapt; anything else would carry a phantom warmup count
-# that later trims real posterior draws (#335).
-@inline _mcmc_is_adaptive(sampler) = NoLimits._mcmc_sampler_kind(sampler) in (:hmc, :nuts)
+# Only NUTS adapts (static HMC does not); anything else would carry a phantom warmup count
+# that later trims real posterior draws (#335, #468).
+@inline _mcmc_is_adaptive(sampler) = NoLimits._mcmc_sampler_kind(sampler) === :nuts
 
 @inline function _mcmc_sampler_defaults(sampler)
     kind = NoLimits._mcmc_sampler_kind(sampler)
     if kind == :mh
         return (n_samples = 2500, n_adapt = 0)
     elseif kind == :hmc
-        return (n_samples = 1500, n_adapt = 750)
+        return (n_samples = 1500, n_adapt = 0)
     elseif kind == :nuts
         return (n_samples = 1000, n_adapt = 500)
     else

@@ -94,9 +94,11 @@ When `n_samples` and `n_adapt` are not explicitly provided in `turing_kwargs`, N
 | Sampler kind | Default `n_samples` | Default `n_adapt` |
 | --- | --- | --- |
 | `NUTS` | `1000` | `500` |
-| `HMC` | `1500` | `750` |
+| `HMC` | `1500` | `0` |
 | `MH` | `2500` | `0` |
-| Other | `1000` | `500` |
+| Other | `1000` | `0` |
+
+Only `NUTS` adapts its step size, so `n_adapt` applies to `NUTS` only.
 
 ## Turing.jl Interface
 

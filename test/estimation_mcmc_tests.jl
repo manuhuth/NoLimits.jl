@@ -23,7 +23,8 @@ using SciMLBase
 
     hmc_defaults = _TuringExt._mcmc_sampler_defaults(HMC(0.01, 5))
     @test hmc_defaults.n_samples == 1500
-    @test hmc_defaults.n_adapt == 750
+    @test hmc_defaults.n_adapt == 0                     # static HMC does not adapt (#468)
+    @test !_TuringExt._mcmc_is_adaptive(HMC(0.01, 5))
 
     # A non-adaptive sampler must not carry a phantom warmup count: the stored number is
     # what later gets trimmed off the returned chain (#335).
