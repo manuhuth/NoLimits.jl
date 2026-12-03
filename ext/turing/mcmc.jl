@@ -566,6 +566,16 @@ function NoLimits._mcmc_fit_impl(
     haskey(turing_kwargs, :verbose) ||
         (turing_kwargs = merge(turing_kwargs, (verbose = false,)))
     if theta_0_untransformed !== nothing && !haskey(turing_kwargs, :initial_params)
+        # Bijectors cannot link a start outside the prior support (#495).
+        for n in free_names
+            v = getproperty(theta_0_untransformed, n)
+            pr = getfield(priors_nt, n)
+            insupport(pr, v) || throw(
+                ArgumentError(
+                    "MCMC: theta_0_untransformed.$(n) = $(v) lies outside the support of its prior $(pr)."
+                )
+            )
+        end
         init_nt = NamedTuple{free_names_t}(
             Tuple(
                 getproperty(theta_0_untransformed, n)

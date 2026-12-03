@@ -119,7 +119,7 @@ The call `fit_model(dm, NoLimits.MCMC(...); ...)` accepts the following keyword 
 - **`ode_args`, `ode_kwargs`** - Forwarded to ODE solvers used during likelihood evaluation.
 - **`serialization`** - Controls whether likelihood evaluation proceeds via `EnsembleSerial()` or `EnsembleThreads()`.
 - **`rng`** - Random number generator used for sampling.
-- **`theta_0_untransformed`** - When provided (and `turing_kwargs` does not already include `initial_params`), this value initializes the free fixed effects.
+- **`theta_0_untransformed`** - When provided (and `turing_kwargs` does not already include `initial_params`), this value initializes the free fixed effects. Each value must lie in the support of its prior; otherwise an `ArgumentError` is raised.
 - **`store_data_model`** - If `true`, stores the `DataModel` inside the `FitResult` for use by downstream accessor functions.
 
 Not supported:

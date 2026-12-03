@@ -265,6 +265,21 @@ end
         rng = MersenneTwister(1)
     )
     @test size(NoLimits.get_chain(res), 1) == 10
+
+    # A start outside the prior support cannot be linked by Bijectors (#495).
+    th = NoLimits.get_params(d; scale = :untransformed)
+    th.priors = 5.0
+    err = try
+        fit_model(
+            d, NoLimits.MCMC(; sampler = MH(), turing_kwargs = (n_samples = 10, progress = false));
+            theta_0_untransformed = th
+        )
+        nothing
+    catch e
+        e
+    end
+    @test err isa ArgumentError
+    @test occursin("theta_0_untransformed.priors", sprint(showerror, err))
 end
 
 @testset "MCMC rejects penalty terms" begin
