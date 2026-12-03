@@ -889,7 +889,8 @@ end
             η = RandomEffect(Normal(0.0, ω); column = :ID)
         end
         @formulas begin
-            y ~ Normal(Float64(a) + η, σ)
+            # Float64(η) also fails in the first EB-mode solve, before the fit loop (#484)
+            y ~ Normal(Float64(a + η), σ)
         end
     end
     df = DataFrame(
@@ -901,6 +902,8 @@ end
             NoLimits.Laplace(; optim_kwargs = (maxiters = 2,)),
             NoLimits.FOCEI(; optim_kwargs = (maxiters = 2,)),
             NoLimits.GHQuadrature(; level = 3, optim_kwargs = (maxiters = 2,)),
+            NoLimits.SAEM(; maxiters = 3),
+            NoLimits.MCEM(; maxiters = 2),
         )
         err = try
             fit_model(dm, m)
@@ -910,6 +913,9 @@ end
         end
         @test err isa ArgumentError
         @test occursin("not ForwardDiff-differentiable", err.msg)
+        # AutoFiniteDiff cannot help these estimators, so it is not advised (#484)
+        @test occursin("cannot fit this model", err.msg)
+        @test !occursin("Pass `adtype", err.msg)
     end
 end
 

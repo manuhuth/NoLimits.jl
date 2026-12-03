@@ -4287,17 +4287,7 @@ function _fit_laplace_family(
         e = _nl_unwrap_exception(err)   # threaded batches wrap it in a TaskFailedException
         _is_forwarddiff_dual_methoderror(e) || rethrow(err)
         # #465: the analytic outer gradient is ForwardDiff-based whatever `adtype` is.
-        throw(
-            ArgumentError(
-                "$(nameof(typeof(method))): the model's likelihood is not ForwardDiff-" *
-                    "differentiable, but the outer gradient and the empirical-Bayes modes " *
-                    "need ForwardDiff derivatives (`adtype` is not used). Common causes are " *
-                    "an Rmath-backed distribution (NoncentralT, NoncentralF, NoncentralChisq, " *
-                    "NoncentralBeta, StudentizedRange) or a `Float64(...)` conversion of an " *
-                    "estimated parameter in the model. Use a differentiable formulation. " *
-                    "The original error was: $(_brief_error_message(e))"
-            )
-        )
+        throw(_not_forwarddiff_error(method, e))
     end
 
     # Final full-data evaluation at θ̂ (#322). The optimizer's last evaluation need not be

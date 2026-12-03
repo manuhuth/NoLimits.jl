@@ -3701,6 +3701,8 @@ function fit_model(
         return _fit_model(dm, method, args...; store_data_model = store_data_model, kw...)
     catch e
         unwrapped = _nl_unwrap_exception(e)
+        _is_forwarddiff_dual_methoderror(unwrapped) &&
+            throw(_not_forwarddiff_error(method, unwrapped))
         unwrapped === e ? rethrow() : throw(unwrapped)
     end
 end
@@ -4017,7 +4019,7 @@ end
     return any(a -> occursin("ForwardDiff.Dual", string(typeof(a))), err.args)
 end
 
-function _probe_forwarddiff_objective(obj, adtype, z0)
+function _probe_forwarddiff_objective(obj, adtype, z0, method)
     adtype isa Optimization.AutoForwardDiff || return nothing
     try
         ForwardDiff.gradient(z -> obj(z, nothing), z0)
@@ -4025,22 +4027,32 @@ function _probe_forwarddiff_objective(obj, adtype, z0)
         # threaded likelihoods wrap the MethodError in TaskFailed/CompositeException (#484)
         err = _nl_unwrap_exception(err0)
         _is_forwarddiff_dual_methoderror(err) || rethrow(err0)
-        throw(
-            ArgumentError(
-                "The model's likelihood is not ForwardDiff-differentiable. This is " *
-                    "commonly an Rmath-backed distribution (NoncentralT, NoncentralF, " *
-                    "NoncentralChisq, NoncentralBeta, StudentizedRange) receiving an " *
-                    "estimated parameter: their `Distributions.logpdf` calls the Rmath C " *
-                    "library, which cannot accept dual numbers; or a censored/truncated " *
-                    "Gamma, Poisson, NegativeBinomial, Binomial, Beta or TDist outcome, " *
-                    "whose cdf (incomplete gamma/beta function) has no dual-number rule. Pass " *
-                    "`adtype = Optimization.AutoFiniteDiff()` (or another non-ForwardDiff " *
-                    "backend) to the fitting method, or use a differentiable distribution. " *
-                    "The original error was: $(_brief_error_message(err))"
-            )
-        )
+        throw(_not_forwarddiff_error(method, err))
     end
     return nothing
+end
+
+# Shared message for a Dual MethodError from the likelihood (#484). Only the methods
+# without random effects can switch every derivative to `adtype`.
+function _not_forwarddiff_error(method, err)
+    m = _base_method(method)
+    name = nameof(typeof(m))
+    advice = m isa Union{MLE, MAP, Pooled, PooledMap} ?
+        "Pass `adtype = Optimization.AutoFiniteDiff()` (or another non-ForwardDiff " *
+        "backend) to $(name), or use a differentiable distribution." :
+        "$(name) takes ForwardDiff derivatives of the likelihood in the random effects " *
+        "or parameters whatever `adtype` is, so it cannot fit this model. Use a " *
+        "differentiable outcome (censored or truncated Normal, LogNormal and Exponential " *
+        "are), or a model without random effects fitted by MLE/MAP with AutoFiniteDiff."
+    return ArgumentError(
+        "$(name): the model's likelihood is not ForwardDiff-differentiable. Common " *
+            "causes are an Rmath-backed distribution (NoncentralT, NoncentralF, " *
+            "NoncentralChisq, NoncentralBeta, StudentizedRange) receiving an estimated " *
+            "parameter, a censored/truncated Gamma, Poisson, NegativeBinomial, Binomial, " *
+            "Beta or TDist outcome, whose cdf (incomplete gamma/beta function) has no " *
+            "dual-number rule, or a `Float64(...)` conversion of an estimated parameter " *
+            "in the model. $(advice) The original error was: $(_brief_error_message(err))"
+    )
 end
 
 const _WARNED_SOLVE_DROP = Threads.Atomic{Bool}(false)

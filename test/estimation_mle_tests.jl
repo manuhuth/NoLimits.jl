@@ -944,7 +944,7 @@ end
     # the same Dual MethodError from a threaded likelihood arrives wrapped (#484)
     obj_threaded(z, p) = fetch(Threads.@spawn Float64(z[1]))
     @test_throws r"not ForwardDiff-differentiable" NoLimits._probe_forwarddiff_objective(
-        obj_threaded, Optimization.AutoForwardDiff(), [0.5]
+        obj_threaded, Optimization.AutoForwardDiff(), [0.5], NoLimits.MLE()
     )
 
     res = fit_model(
