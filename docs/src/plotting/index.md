@@ -19,7 +19,7 @@ All plotting functions save their figure directly with `save_path = "path/to/plo
 The plotting functions fall into a handful of diagnostic groups:
 
 - **Trajectory and data plotting:** `plot_data` (raw observed trajectories), `plot_fits` and `plot_fits_comparison` (model-implied trajectories, optionally overlaying multiple fits), and `build_plot_cache` (precompute parameters, random effects, ODE solves, and optional observation distributions for reuse across plots).
-- **Multistart diagnostics:** `plot_multistart_waterfall` (sorted objective values) and `plot_multistart_fixed_effect_variability` (parameter stability across restarts).
+- **Multistart diagnostics:** `plot_multistart_waterfall` (sorted scores: the objective, negated for SAEM, MCEM and VI) and `plot_multistart_fixed_effect_variability` (parameter stability across restarts).
 - **Observation and predictive diagnostics:** `plot_observation_distributions` (per-observation predicted densities) and `plot_vpc` (visual predictive check).
 - **Residual diagnostics:** `get_residuals` (tabular metrics: `:quantile`, `:pit`, `:raw`, `:pearson`, `:logscore`) plus `plot_residuals`, `plot_residual_distribution`, `plot_residual_qq`, `plot_residual_pit`, and `plot_residual_acf`.
 - **Random-effects diagnostics:** `plot_random_effects_pdf`, `plot_random_effect_distributions`, `plot_random_effect_pit`, `plot_random_effect_standardized`, `plot_random_effect_standardized_scatter`, `plot_random_effect_pairplot`, and `plot_random_effects_scatter`.
@@ -149,7 +149,7 @@ p_fits
 
 ## Multistart objective-value plot
 
-When the optimization landscape is multimodal, a single fit may converge to a local rather than global optimum. `plot_multistart_waterfall` visualizes the objective values from all successful multistart runs, sorted by rank. A flat plateau among the top runs suggests convergence to a consistent solution, while large gaps or a smooth decline may signal identifiability issues or the presence of multiple basins of attraction.
+When the optimization landscape is multimodal, a single fit may converge to a local rather than global optimum. `plot_multistart_waterfall` shows the scores of all successful multistart runs, sorted by rank. The score is the objective, negated for SAEM, MCEM and VI, so lower is better for every method. A flat plateau among the top runs suggests convergence to a consistent solution, while large gaps or a smooth decline may signal identifiability issues or the presence of multiple basins of attraction.
 
 ```@example plotting_overview
 ms = NoLimits.Multistart(;
