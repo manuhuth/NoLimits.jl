@@ -60,6 +60,13 @@ end
     res = fit_model(dm, NoLimits.MLE(; optim_kwargs = (maxiters = 2,)))
     @test plot_vpc(res; n_simulations = 5, n_bins = 2) !== nothing
     @test plot_vpc(res; x_axis_feature = :z, n_simulations = 5, n_bins = 2) !== nothing
+
+    # draws at rows whose outcome is missing do not enter the simulated bands
+    θ = NoLimits.get_params(res; scale = :untransformed)
+    η_vec = NoLimits._eta_vec_from_levels(dm, Dict{Symbol, Dict{Any, Any}}())
+    sim_x, sim_vals = NoLimits._simulate_obs(dm, θ, η_vec, :y, MersenneTwister(1), nothing)
+    @test sim_x == [[0.0], [0.0]]
+    @test length.(sim_vals) == [1, 1]
 end
 
 @testset "plot_vpc discrete mcmc random effects" begin

@@ -356,7 +356,8 @@ function _plot_density_band!(ax, x_density, dists_by_draw, colormap, style::Plot
     end
     z ./= n_draws
     # z is (ny, nx); Makie heatmap wants (nx, ny) -> permutedims.
-    hm = heatmap!(ax, Float64.(x_density), grid.y, permutedims(z); colormap = colormap)
+    p = sortperm(x_density)
+    hm = heatmap!(ax, Float64.(x_density[p]), grid.y, permutedims(z[:, p]); colormap = colormap)
     Makie.translate!(hm, 0, 0, -1)
     return ax
 end
@@ -594,7 +595,7 @@ function plot_fits(
                     dists = plot_density ? Vector{Distribution}(undef, length(x_fit)) :
                         Distribution[]
                     for (j, t) in enumerate(x_fit)
-                        vary = (t = t,)
+                        vary = _dense_vary(dm, t)
                         obs = calculate_formulas_obs(
                             get_model(dm), θ, η_ind, get_const_cov(ind), vary, sol_accessors
                         )
@@ -635,7 +636,7 @@ function plot_fits(
             for m in margin_range
                 slice = preds[:, :, m === nothing ? 1 : m]
                 mean_curve = vec(mean(slice, dims = 1))
-                _push_xy!(fit_df, panel, x_fit, mean_curve, _series_label(m))
+                _push_line_xy!(fit_df, panel, x_fit, mean_curve, _series_label(m))
                 ylims = _merge_limits(ylims, mean_curve)
 
                 if plot_mcmc_quantiles
@@ -643,7 +644,7 @@ function plot_fits(
                         qvals = vec(
                             mapslices(x -> quantile(vec(x), q / 100), slice; dims = 1)
                         )
-                        _push_xy!(q_df, panel, x_fit, qvals, _qlabel(m, q))
+                        _push_line_xy!(q_df, panel, x_fit, qvals, _qlabel(m, q))
                         ylims = _merge_limits(ylims, qvals)
                     end
                 end
@@ -689,7 +690,7 @@ function plot_fits(
             hmm_priors = Dict{Symbol, Any}()
             for j in 1:n_points
                 if use_dense
-                    vary = (t = x_fit[j],)
+                    vary = _dense_vary(dm, x_fit[j])
                     obs = calculate_formulas_obs(
                         get_model(dm), θ, η_ind, get_const_cov(ind), vary, sol_accessors
                     )
@@ -725,7 +726,7 @@ function plot_fits(
             end
             for m in margin_range
                 curve = is_mv ? vec(preds[:, m]) : preds
-                _push_xy!(fit_df, panel, x_fit, curve, _series_label(m))
+                _push_line_xy!(fit_df, panel, x_fit, curve, _series_label(m))
                 ylims = _merge_limits(ylims, curve)
             end
 

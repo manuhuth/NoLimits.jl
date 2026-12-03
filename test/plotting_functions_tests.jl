@@ -116,6 +116,46 @@ end
     @test plot_data(res) !== nothing
     @test plot_data(dm) !== nothing
     @test plot_fits(res, x_axis_feature = :age) !== nothing
+    @test NoLimits._dense_vary(dm, 2.0) == (t = 2.0, age = 2.0)
+
+    # the dense ODE curve evaluates formulas under the time column name
+    ode_model = @Model begin
+        @fixedEffects begin
+            a = RealNumber(0.3)
+            σ = RealNumber(0.3, scale = :log)
+        end
+        @covariates begin
+            age = Covariate()
+        end
+        @DifferentialEquation begin
+            D(x1) ~ -a * x1
+        end
+        @initialDE begin
+            x1 = 1.0
+        end
+        @formulas begin
+            y ~ Normal(x1(age), σ)
+        end
+    end
+    df_ode = DataFrame(ID = [1, 1, 2, 2], age = [0.0, 1.0, 0.0, 1.0], y = [1.0, 0.75, 0.98, 0.73])
+    dm_ode = DataModel(ode_model, df_ode; primary_id = :ID, time_col = :age)
+    res_ode = fit_model(dm_ode, NoLimits.MLE(; optim_kwargs = (maxiters = 2,)))
+    @test plot_fits(res_ode) !== nothing
+    @test plot_fits(res_ode; x_axis_feature = :age, plot_density = true) !== nothing
+    @test plot_fits_comparison([res_ode, res_ode]) !== nothing
+end
+
+@testset "plot_fits draws fit lines sorted by x for unsorted rows" begin
+    df = DataFrame(ID = repeat([1, 2], inner = 4), t = repeat([3.0, 0.0, 2.0, 1.0], 2), y = 0.1 .* (1:8))
+    dm = DataModel(fx_nore_model(), df; primary_id = :ID, time_col = :t)
+    for fig in (plot_fits(dm), plot_fits_comparison([fit_model(dm, NoLimits.MLE(; optim_kwargs = (maxiters = 2,)))]))
+        xs_lines = [
+            [p[1] for p in CairoMakie.Makie.to_value(pl[1])]
+                for ax in _axes(fig) for pl in ax.scene.plots if pl isa CairoMakie.Lines
+        ]
+        @test !isempty(xs_lines)
+        @test all(xs -> issorted(filter(!isnan, xs)), xs_lines)
+    end
 end
 
 @testset "plot_data/plot_fits skip missing scalar observations (regression)" begin
@@ -354,13 +394,19 @@ end
     @test p_fits !== nothing
 end
 
+_lacks_stat(::Nothing) = 0.0
+
 @testset "plot_fits tolerates a statistic the distribution lacks" begin
     # Outcome distributions without `mean` (CensoredDistributions' interval-censored
     # ones) must plot as a gap instead of erroring, here and in the y-limits.
     @test plot_fits(
-        fx_pois_laplace(); plot_func = d -> error("undefined"),
+        fx_pois_laplace(); plot_func = d -> _lacks_stat(d),
         plot_density = false
     ) !== nothing
+    @test isnan(NoLimits._stat_from_dist(Normal(), d -> _lacks_stat(d)))
+    # other errors from a user callback propagate instead of drawing a NaN curve
+    @test_throws r"boom" NoLimits._stat_from_dist(Normal(), d -> error("boom"))
+    @test_throws r"boom" plot_fits(fx_pois_laplace(); plot_func = d -> error("boom"))
 end
 
 @testset "plot_data discrete" begin

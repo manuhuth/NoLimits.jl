@@ -188,6 +188,12 @@ function _push_xy!(df::DataFrame, panel::AbstractString, xs, ys, series::Abstrac
     return df
 end
 
+# Lines connect points in table order; rows need not be sorted by x.
+function _push_line_xy!(df::DataFrame, panel::AbstractString, xs, ys, series::AbstractString)
+    p = sortperm(xs)
+    return _push_xy!(df, panel, view(xs, p), view(ys, p), series)
+end
+
 # `data(df) * mapping(...) * visual` only when the table has rows (AoG cannot infer
 # scales from an empty table); returns `nothing` otherwise. Combine with `_layers`.
 _layer(df::DataFrame, m, v) = nrow(df) == 0 ? nothing : AoG.data(df) * m * v
