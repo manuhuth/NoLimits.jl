@@ -191,6 +191,8 @@ res_laplace_fixed = fit_model(
 )
 ```
 
+A fixed level is conditioned on: it contributes the conditional likelihood of its observations, and its random-effect prior density is no longer added to the objective; only whether the fixed value lies in the support of the random-effect distribution is checked.
+
 ## Fixed-Effects-Only Path
 
 For models without random effects, use `MLE`, `MAP`, `MCMC`, or `VI`:

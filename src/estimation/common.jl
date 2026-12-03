@@ -3224,9 +3224,8 @@ function _quadrature_batch_ll(
         end
         s == -Inf && return -Inf
     end
-    # RE levels fixed via `constants_re` are not integrated over, so their prior
-    # density has to be added explicitly (mirrors `_ghq_batch_ll`). Without it the
-    # returned value is not a log-density in the fixed levels.
+    # RE levels fixed via `constants_re` are conditioned on (#480): only their support is
+    # checked (-Inf outside), as in `_ghq_batch_ll`.
     const_ll = _const_re_prior_logf(dm, info, θu_re, const_cache, ll_cache)
     !isfinite(const_ll) && return -Inf
     return _batch_weight(dm, get_inds(info)) * (s + const_ll)
