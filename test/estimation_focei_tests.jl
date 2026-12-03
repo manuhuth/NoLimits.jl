@@ -532,3 +532,40 @@ end
     end
     @test NoLimits._focei_score(NegativeBinomial(3, 0.4), 2) === nothing
 end
+
+@testset "FOCEI data term skips infinite information on b-independent rows (F06)" begin
+    # Poisson rate 0 / Bernoulli p = 0 rows that do not depend on b: weight Inf, score NaN
+    J = [1.0 0.5; 0.0 0.0]
+    dists = [Poisson(2.0), Poisson(0.0)]
+    @test NL._focei_data_term(J, dists, nothing, true, Float64) ≈ [0.5 0.25; 0.25 0.125]
+    g = zeros(2)
+    @test NL._focei_add_scores!(g, dists, [3.0, 0.0], J)
+    @test g ≈ [0.5, 0.25]
+    # non-diagonal fallback (mixed families)
+    J2 = [1.0 0.0; 0.0 1.0; 0.0 0.0]
+    H2 = NL._focei_data_term(J2, Any[Gamma(2.0, 1.0), Bernoulli(0.0)], nothing, true, Float64)
+    @test H2 ≈ NL._focei_expected_information(Gamma(2.0, 1.0))
+end
+
+@testset "FOCE rejects random effects without a finite prior mean (F06)" begin
+    model = @Model begin
+        @fixedEffects begin
+            b0 = RealNumber(0.3)
+            ω = RealNumber(0.5; scale = :log)
+            a = RealNumber(0.3; scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @randomEffects begin
+            η = RandomEffect(Cauchy(b0, ω); column = :ID)
+        end
+        @formulas begin
+            y ~ Normal(exp(η), a * exp(η))
+        end
+    end
+    df = DataFrame(ID = [1, 1, 2, 2], t = [0.0, 1.0, 0.0, 1.0], y = [1.2, 1.4, 0.8, 0.9])
+    dm = DataModel(model, df; primary_id = :ID, time_col = :t)
+    @test_throws ArgumentError fit_model(dm, NL.FOCE())
+    @test NL._focei_validate_distributions(dm; ode_args = (), ode_kwargs = NamedTuple()) === nothing
+end
