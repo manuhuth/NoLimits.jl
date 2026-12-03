@@ -122,7 +122,7 @@ end
 
 ## Example: Normalizing Flow Random Effects
 
-For applications where standard parametric distributions are insufficiently flexible, NoLimits supports normalizing planar flows as random-effect distributions. A `NormalizingPlanarFlow(ψ)` transforms a base distribution through a sequence of invertible mappings, with parameters `ψ` registered as fixed effects via `NPFParameter`.
+For applications where standard parametric distributions are insufficiently flexible, NoLimits supports normalizing planar flows as random-effect distributions. A `NormalizingPlanarFlow(ψ)` transforms a base distribution through a sequence of invertible mappings, with parameters `ψ` registered as fixed effects via `NPFParameter`. The random effect is vector-valued even in one dimension, where `η_flow[1]` gives its scalar coordinate.
 
 By default the flow uses a standard `MvNormal(zeros(n_input), I)` base. Pass a custom base distribution via the `base_dist` keyword of `NPFParameter` to change this - for example `MvTDist` for heavier tails or a `MvNormal` with a non-zero mean or non-identity covariance.
 
@@ -147,7 +147,7 @@ model = @Model begin
     end
 
     @formulas begin
-        y ~ Gamma(log1p(abs(η_flow)^2) + 1e-6, sy)
+        y ~ Gamma(log1p(abs(η_flow[1])^2) + 1e-6, sy)
     end
 end
 
@@ -168,7 +168,7 @@ model_t = @Model begin
     end
 
     @formulas begin
-        y ~ Gamma(log1p(abs(η_flow)^2) + 1e-6, sy)
+        y ~ Gamma(log1p(abs(η_flow[1])^2) + 1e-6, sy)
     end
 end
 ```
