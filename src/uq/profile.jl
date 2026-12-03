@@ -39,8 +39,11 @@ end
     if isfinite(ub)
         right = min(right, ub - ϵ)
     end
-    left < x0 < right ||
-        error("Unable to construct profile scan bounds around parameter estimate $(x0): it sits on the boundary of its box [$(lb), $(ub)], so no interval strictly enclosing it exists inside the domain. A larger profile_scan_width cannot help; relax the bound or exclude this coordinate from profile UQ.")
+    # An estimate on its bound: that branch is empty and the bound is its endpoint (#461).
+    isfinite(lb) && x0 <= lb && (left = x0)
+    isfinite(ub) && x0 >= ub && (right = x0)
+    left <= x0 <= right && left < right ||
+        error("Unable to construct profile scan bounds around parameter estimate $(x0): its box [$(lb), $(ub)] leaves no room on either side. Relax the bounds or exclude this coordinate from profile UQ.")
     return (left, right)
 end
 
@@ -397,6 +400,19 @@ function _compute_uq_profile(
 
         left_status[j] = r.left_status
         right_status[j] = r.right_status
+        # A branch that ran into a finite bound inside the scan window ends at that bound:
+        # the interval is cut by the domain (#461).
+        x0j = xhat_active[j]
+        if r.left === nothing && r.left_status === :NonIdentifiable &&
+                lb_coords[j] >= x0j - scan_widths[j]
+            lower_prof_t[j] = lb_coords[j]
+            left_status[j] = :AtBound
+        end
+        if r.right === nothing && r.right_status === :NonIdentifiable &&
+                ub_coords[j] <= x0j + scan_widths[j]
+            upper_prof_t[j] = ub_coords[j]
+            right_status[j] = :AtBound
+        end
         left_counter[j] = r.left_fevals
         right_counter[j] = r.right_fevals
 

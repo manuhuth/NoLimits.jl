@@ -120,7 +120,7 @@ Because profile likelihood characterizes uncertainty by tracing the objective fu
 
 - **Algorithm settings:** `profile_method`, tolerances, and local algorithm used.
 - **Objective values:** `loss_at_estimate` and `loss_critical` (the threshold corresponding to the requested confidence level).
-- **Per-parameter endpoint status:** `left_status` and `right_status` indicate whether each boundary was successfully located (`:Identifiable`, `:NonIdentifiable`, `:MaxIters`, `:Failure`, or `:ERROR` if the profiler itself threw).
+- **Per-parameter endpoint status:** `left_status` and `right_status` indicate whether each boundary was successfully located (`:Identifiable`, `:NonIdentifiable`, `:MaxIters`, `:Failure`, or `:ERROR` if the profiler itself threw). `:AtBound` means the branch reached a finite parameter bound (of the model or of the fit's `lb`/`ub`) before the threshold, and the bound is reported as the endpoint; this includes an estimate that lies on its bound. `:NonIdentifiable` means the scan reached the end of its window, so either the parameter is not identifiable in that direction or `profile_scan_width` is too small.
 - **Endpoint check:** `left_objective_rise` and `right_objective_rise` give the objective increase at each interpolated endpoint, with the other parameters interpolated from the profile path. It should be close to the threshold; a deviation of more than 20 % triggers a warning.
 - **Per-parameter endpoint counters:** `left_counter` and `right_counter` report the number of profiler evaluations at each boundary, or `-1` when the profiler does not report them.
 - **Endpoint availability:** `endpoint_found` flags whether both interval endpoints were determined.

@@ -444,9 +444,23 @@ end
     res_box = fit_model(dm, NoLimits.MLE(; lb = [0.2, -Inf], ub = [0.3, Inf]))
     uq_box = compute_uq(res_box; method = :profile)
     ib = get_uq_intervals(uq_box; scale = :transformed, as_component = false)
-    @test isnan(ib.lower[1]) || ib.lower[1] >= 0.2 - 1.0e-8
-    @test isnan(ib.upper[1]) || ib.upper[1] <= 0.3 + 1.0e-8
-    @test !all(get_uq_diagnostics(uq_box).endpoint_found)
+    # The left branch runs into the box, so its bound is the endpoint (#461).
+    @test ib.lower[1] == 0.2
+    @test get_uq_diagnostics(uq_box).left_status == [:AtBound]
+    @test ib.upper[1] <= 0.3
+
+    # An estimate on its bound: Wald flags it, the profile's lower endpoint is the bound.
+    res_on = fit_model(dm, NoLimits.MLE(; lb = [0.25, -Inf], ub = [Inf, Inf]))
+    uq_on = @test_logs (:warn, r"sit on a bound") match_mode = :any compute_uq(
+        res_on; method = :wald, n_draws = 20
+    )
+    @test get_uq_diagnostics(uq_on).at_bound == [:a]
+    @test isempty(get_uq_diagnostics(compute_uq(res_box; method = :wald, n_draws = 20)).at_bound)
+    up_on = compute_uq(res_on; method = :profile)
+    ion = get_uq_intervals(up_on; scale = :transformed, as_component = false)
+    @test get_uq_diagnostics(up_on).left_status == [:AtBound]
+    @test ion.lower[1] == 0.25
+    @test get_uq_diagnostics(up_on).right_status == [:Identifiable]
 
     # Control: the same model fitted without the box does find both endpoints, and they
     # lie outside it — which is exactly what the bounded profile must not report.
@@ -475,8 +489,10 @@ end
     @test lo < 1.0e-10 < hi
     lo2, hi2 = NoLimits._profile_scan_bounds(0.5, 0.0, 1.0, 3.0)
     @test 0.0 < lo2 < 0.5 < hi2 < 1.0
-    # A genuinely bound-pinned estimate still cannot be enclosed, but says so accurately.
-    @test_throws ErrorException NoLimits._profile_scan_bounds(0.0, 0.0, 1.0, 3.0)
+    # An estimate on its bound gets an empty branch on that side (#461).
+    lo3, hi3 = NoLimits._profile_scan_bounds(0.0, 0.0, 1.0, 3.0)
+    @test lo3 == 0.0 && 0.0 < hi3 <= 1.0
+    @test_throws ErrorException NoLimits._profile_scan_bounds(0.0, 0.0, 0.0, 3.0)
 end
 
 @testset "UQ profile for MLE" begin
