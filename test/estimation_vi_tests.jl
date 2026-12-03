@@ -51,6 +51,9 @@ end
     rising = [(elbo = -30.0 + 0.1 * i,) for i in 1:200]
     @test !_TuringExt._vi_converged(rising, 200)
     @test _TuringExt._vi_converged(rising[1:50], 200)   # stopped early
+    # A run of fewer than 10 windows is still transient, however flat its end looks.
+    @test !_TuringExt._vi_converged(flat[1:20], 20)
+    @test !_TuringExt._vi_converged(flat[1:150], 150)
 
     @test_logs (:warn, r"did you mean max_iter") NoLimits.VI(turing_kwargs = (max_iters = 50,))
     @test_logs NoLimits.VI(turing_kwargs = (max_iter = 50, convergence_rtol = 1.0e-3))

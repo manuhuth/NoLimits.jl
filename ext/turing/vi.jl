@@ -45,6 +45,8 @@ function _vi_converged(
     end
     elbos = _vi_info_elbos(info)
     all(isfinite, elbos) || return false
+    # A short run is still in its transient, where the Monte Carlo SE hides the trend (#495).
+    length(elbos) >= 10 * max(window, 4) || return false
     # The ELBO trace is a Monte Carlo estimate: compare the means of the two halves of
     # the last window against their standard error, not single-step differences (#495).
     w = min(max(window, 4), length(elbos))
