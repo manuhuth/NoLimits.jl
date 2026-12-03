@@ -283,12 +283,12 @@ NoLimits.summarize(res)
 FitResultSummary
 ════════════════════════════════════════════════════════════════════════════════════════════════
 Overview
-  method                              : laplace
-  inference                           : frequentist
-  scale                               : natural
-  objective                           : 261.9148
-  iterations                          : 49
-  parameters shown (reported / total) : 9 / 9
+  method                                   : laplace
+  inference                                : frequentist
+  scale                                    : natural
+  objective                                : 261.9148
+  iterations                               : 49
+  free parameters shown (reported / total) : 9 / 9
 
 Parameter estimates
   parameter      Estimate
@@ -377,13 +377,13 @@ NoLimits.summarize(uq)
 UQResultSummary
 ════════════════════════════════════════════════════════════════════════════════════════════════
 Overview
-  backend                             : wald
-  source_method                       : laplace
-  inference                           : frequentist
-  scale                               : natural
-  objective                           : -
-  interval level                      : 0.95
-  parameters shown (reported / total) : 9 / 9
+  backend                                  : wald
+  source_method                            : laplace
+  inference                                : frequentist
+  scale                                    : natural
+  objective                                : -
+  interval level                           : 0.95
+  free parameters shown (reported / total) : 9 / 9
 
 Parameter uncertainty summary
   parameter      Estimate    Std. Error      CI Lower      CI Upper
@@ -410,13 +410,13 @@ NoLimits.summarize(res, uq)
 UQResultSummary
 ════════════════════════════════════════════════════════════════════════════════════════════════
 Overview
-  backend                             : wald
-  source_method                       : laplace
-  inference                           : frequentist
-  scale                               : natural
-  objective                           : 261.9148
-  interval level                      : 0.95
-  parameters shown (reported / total) : 9 / 9
+  backend                                  : wald
+  source_method                            : laplace
+  inference                                : frequentist
+  scale                                    : natural
+  objective                                : 261.9148
+  interval level                           : 0.95
+  free parameters shown (reported / total) : 9 / 9
 
 Parameter uncertainty summary
   parameter      Estimate    Std. Error      CI Lower      CI Upper

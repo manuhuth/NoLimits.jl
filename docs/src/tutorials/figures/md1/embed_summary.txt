@@ -1,12 +1,12 @@
 FitResultSummary
 ════════════════════════════════════════════════════════════════════════════════════════════════
 Overview
-  method                              : closedformem
-  inference                           : frequentist
-  scale                               : natural
-  objective                           : 163.0049
-  iterations                          : 30
-  parameters shown (reported / total) : 3 / 3
+  method                                   : closedformem
+  inference                                : frequentist
+  scale                                    : natural
+  objective                                : 163.0049
+  iterations                               : 30
+  free parameters shown (reported / total) : 3 / 3
 
 Parameter estimates
   parameter      Estimate

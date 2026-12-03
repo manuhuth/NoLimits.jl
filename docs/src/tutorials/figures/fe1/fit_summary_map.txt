@@ -1,12 +1,12 @@
 FitResultSummary
 ════════════════════════════════════════════════════════════════════════════════════════════════
 Overview
-  method                              : map
-  inference                           : frequentist
-  scale                               : natural
-  objective                           : 168.5367
-  iterations                          : 81
-  parameters shown (reported / total) : 4 / 4
+  method                                   : map
+  inference                                : frequentist
+  scale                                    : natural
+  objective                                : 168.5367
+  iterations                               : 81
+  free parameters shown (reported / total) : 4 / 4
 
 Parameter estimates
   parameter      Estimate

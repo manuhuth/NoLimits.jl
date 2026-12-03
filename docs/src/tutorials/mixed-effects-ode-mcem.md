@@ -381,12 +381,12 @@ fit_result_summary
 FitResultSummary
 ════════════════════════════════════════════════════════════════════════════════════════════════
 Overview
-  method                              : mcem
-  inference                           : frequentist
-  scale                               : natural
-  objective                           : -145.1806
-  iterations                          : 12
-  parameters shown (reported / total) : 7 / 7
+  method                                   : mcem
+  inference                                : frequentist
+  scale                                    : natural
+  objective                                : -145.1806
+  iterations                               : 12
+  free parameters shown (reported / total) : 7 / 7
 
 Parameter estimates
   parameter      Estimate
@@ -513,13 +513,13 @@ fit_uq_summary_mcem
 UQResultSummary
 ════════════════════════════════════════════════════════════════════════════════════════════════
 Overview
-  backend                             : wald
-  source_method                       : mcem
-  inference                           : frequentist
-  scale                               : natural
-  objective                           : -145.1806
-  interval level                      : 0.95
-  parameters shown (reported / total) : 7 / 7
+  backend                                  : wald
+  source_method                            : mcem
+  inference                                : frequentist
+  scale                                    : natural
+  objective                                : -145.1806
+  interval level                           : 0.95
+  free parameters shown (reported / total) : 7 / 7
 
 Parameter uncertainty summary
   parameter      Estimate    Std. Error      CI Lower      CI Upper

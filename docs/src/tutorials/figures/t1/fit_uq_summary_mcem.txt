@@ -1,13 +1,13 @@
 UQResultSummary
 ════════════════════════════════════════════════════════════════════════════════════════════════
 Overview
-  backend                             : wald
-  source_method                       : mcem
-  inference                           : frequentist
-  scale                               : natural
-  objective                           : -157.2603
-  interval level                      : 0.9500
-  parameters shown (reported / total) : 5 / 5
+  backend                                  : wald
+  source_method                            : mcem
+  inference                                : frequentist
+  scale                                    : natural
+  objective                                : -157.2603
+  interval level                           : 0.9500
+  free parameters shown (reported / total) : 5 / 5
 
 Parameter uncertainty summary
   parameter      Estimate    Std. Error      CI Lower      CI Upper

@@ -298,12 +298,12 @@ fit_summary_laplace
 FitResultSummary
 ════════════════════════════════════════════════════════════════════════════════════════════════
 Overview
-  method                              : laplace
-  inference                           : frequentist
-  scale                               : natural
-  objective                           : 140.191
-  iterations                          : 40
-  parameters shown (reported / total) : 5 / 5
+  method                                   : laplace
+  inference                                : frequentist
+  scale                                    : natural
+  objective                                : 140.191
+  iterations                               : 40
+  free parameters shown (reported / total) : 5 / 5
 
 Parameter estimates
   parameter      Estimate
@@ -627,13 +627,13 @@ fit_uq_summary_laplace
 UQResultSummary
 ════════════════════════════════════════════════════════════════════════════════════════════════
 Overview
-  backend                             : wald
-  source_method                       : laplace
-  inference                           : frequentist
-  scale                               : natural
-  objective                           : 140.191
-  interval level                      : 0.95
-  parameters shown (reported / total) : 5 / 5
+  backend                                  : wald
+  source_method                            : laplace
+  inference                                : frequentist
+  scale                                    : natural
+  objective                                : 140.191
+  interval level                           : 0.95
+  free parameters shown (reported / total) : 5 / 5
 
 Parameter uncertainty summary
   parameter      Estimate    Std. Error      CI Lower      CI Upper

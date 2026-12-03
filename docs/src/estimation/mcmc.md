@@ -256,6 +256,8 @@ diagnostics = get_diagnostics(res)
 
 There is no single optimized objective value: `get_objective(res)` returns the mean negative log posterior density over the post-warm-up draws (lower is better, as for the optimization methods; `NaN` if the sampler records no log-density), and `get_converged(res)` returns `missing`.
 
+The point estimate `get_params(res)` and the one reported by `summarize(res)` is the posterior mean. For chain-based UQ (`compute_uq(res; method = :chain)`), `get_uq_estimates(uq; scale = :transformed)` returns means of the transformed draws, which generally differ from the transform of the natural-scale means.
+
 ## Batch and Likelihood Weights
 
 With `DataModel(...; weights = :w)` each individual's conditional log-likelihood is multiplied by its weight; the priors are not weighted. A `DataModel` with `likelihood_weights` is rejected with an `ArgumentError`, also by `compute_uq(...; method = :mcmc_refit)`.

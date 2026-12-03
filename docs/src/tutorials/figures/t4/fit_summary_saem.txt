@@ -1,12 +1,12 @@
 FitResultSummary
 ════════════════════════════════════════════════════════════════════════════════════════════════
 Overview
-  method                              : saem
-  inference                           : frequentist
-  scale                               : natural
-  objective                           : -670.3364
-  iterations                          : 300
-  parameters shown (reported / total) : 1 / 41
+  method                                   : saem
+  inference                                : frequentist
+  scale                                    : natural
+  objective                                : -670.3364
+  iterations                               : 300
+  free parameters shown (reported / total) : 1 / 41
 
 Parameter estimates
   parameter      Estimate

@@ -97,12 +97,12 @@ NoLimits.summarize(res)
 FitResultSummary
 ════════════════════════════════════════════════════════════════════════════════════════════════
 Overview
-  method                              : laplace
-  inference                           : frequentist
-  scale                               : natural
-  objective                           : -0.1041
-  iterations                          : 24
-  parameters shown (reported / total) : 4 / 4
+  method                                   : laplace
+  inference                                : frequentist
+  scale                                    : natural
+  objective                                : -0.1041
+  iterations                               : 24
+  free parameters shown (reported / total) : 4 / 4
 
 Parameter estimates
   parameter      Estimate

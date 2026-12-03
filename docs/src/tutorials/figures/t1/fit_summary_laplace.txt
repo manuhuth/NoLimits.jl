@@ -1,12 +1,12 @@
 FitResultSummary
 ════════════════════════════════════════════════════════════════════════════════════════════════
 Overview
-  method                              : laplace
-  inference                           : frequentist
-  scale                               : natural
-  objective                           : 140.2340
-  iterations                          : 0
-  parameters shown (reported / total) : 5 / 5
+  method                                   : laplace
+  inference                                : frequentist
+  scale                                    : natural
+  objective                                : 140.2340
+  iterations                               : 0
+  free parameters shown (reported / total) : 5 / 5
 
 Parameter estimates
   parameter      Estimate

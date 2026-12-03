@@ -76,12 +76,12 @@ fit_summary
 FitResultSummary
 ════════════════════════════════════════════════════════════════════════════════════════════════
 Overview
-  method                              : vi
-  inference                           : bayesian
-  scale                               : natural
-  objective                           : -0.7632
-  iterations                          : missing
-  parameters shown (reported / total) : 3 / 3
+  method                                   : vi
+  inference                                : bayesian
+  scale                                    : natural
+  objective                                : -0.7632
+  iterations                               : not tracked
+  free parameters shown (reported / total) : 3 / 3
 
 Parameter estimates
   parameter      Estimate
@@ -135,13 +135,13 @@ uq_summary
 UQResultSummary
 ════════════════════════════════════════════════════════════════════════════════════════════════
 Overview
-  backend                             : chain
-  source_method                       : vi
-  inference                           : bayesian
-  scale                               : natural
-  objective                           : -0.7632
-  interval level                      : 0.95
-  parameters shown (reported / total) : 3 / 3
+  backend                                  : chain
+  source_method                            : vi
+  inference                                : bayesian
+  scale                                    : natural
+  objective                                : -0.7632
+  interval level                           : 0.95
+  free parameters shown (reported / total) : 3 / 3
 
 Parameter uncertainty summary
   parameter      Estimate     CrI Lower     CrI Upper

@@ -253,12 +253,12 @@ NoLimits.summarize(res)
 FitResultSummary
 ════════════════════════════════════════════════════════════════════════════════════════════════
 Overview
-  method                              : laplace
-  inference                           : frequentist
-  scale                               : natural
-  objective                           : 779.3857
-  iterations                          : 14
-  parameters shown (reported / total) : 3 / 3
+  method                                   : laplace
+  inference                                : frequentist
+  scale                                    : natural
+  objective                                : 779.3857
+  iterations                               : 14
+  free parameters shown (reported / total) : 3 / 3
 
 Parameter estimates
   parameter      Estimate
@@ -323,13 +323,13 @@ NoLimits.summarize(res, uq)
 UQResultSummary
 ════════════════════════════════════════════════════════════════════════════════════════════════
 Overview
-  backend                             : wald
-  source_method                       : laplace
-  inference                           : frequentist
-  scale                               : natural
-  objective                           : 779.3857
-  interval level                      : 0.9500
-  parameters shown (reported / total) : 3 / 3
+  backend                                  : wald
+  source_method                            : laplace
+  inference                                : frequentist
+  scale                                    : natural
+  objective                                : 779.3857
+  interval level                           : 0.9500
+  free parameters shown (reported / total) : 3 / 3
 
 Parameter uncertainty summary
   parameter      Estimate    Std. Error      CI Lower      CI Upper

@@ -106,12 +106,12 @@ NoLimits.summarize(res_quick)
 FitResultSummary
 ════════════════════════════════════════════════════════════════════════════════════════════════
 Overview
-  method                              : myem
-  inference                           : frequentist
-  scale                               : natural
-  objective                           : 163.0051
-  iterations                          : 25
-  parameters shown (reported / total) : 3 / 3
+  method                                   : myem
+  inference                                : frequentist
+  scale                                    : natural
+  objective                                : 163.0051
+  iterations                               : 25
+  free parameters shown (reported / total) : 3 / 3
 
 Parameter estimates
   parameter      Estimate
@@ -550,12 +550,12 @@ NoLimits.summarize(res)
 FitResultSummary
 ════════════════════════════════════════════════════════════════════════════════════════════════
 Overview
-  method                              : closedformem
-  inference                           : frequentist
-  scale                               : natural
-  objective                           : 163.0049
-  iterations                          : 30
-  parameters shown (reported / total) : 3 / 3
+  method                                   : closedformem
+  inference                                : frequentist
+  scale                                    : natural
+  objective                                : 163.0049
+  iterations                               : 30
+  free parameters shown (reported / total) : 3 / 3
 
 Parameter estimates
   parameter      Estimate
@@ -588,13 +588,13 @@ NoLimits.summarize(res, uq)
 UQResultSummary
 ════════════════════════════════════════════════════════════════════════════════════════════════
 Overview
-  backend                             : wald
-  source_method                       : closedformem
-  inference                           : frequentist
-  scale                               : natural
-  objective                           : 163.0049
-  interval level                      : 0.9500
-  parameters shown (reported / total) : 3 / 3
+  backend                                  : wald
+  source_method                            : closedformem
+  inference                                : frequentist
+  scale                                    : natural
+  objective                                : 163.0049
+  interval level                           : 0.9500
+  free parameters shown (reported / total) : 3 / 3
 
 Parameter uncertainty summary
   parameter      Estimate    Std. Error      CI Lower      CI Upper

@@ -285,12 +285,12 @@ NoLimits.summarize(res_poisson)
 FitResultSummary
 ════════════════════════════════════════════════════════════════════════════════════════════════
 Overview
-  method                              : mcem
-  inference                           : frequentist
-  scale                               : natural
-  objective                           : -676.3986
-  iterations                          : 4
-  parameters shown (reported / total) : 7 / 7
+  method                                   : mcem
+  inference                                : frequentist
+  scale                                    : natural
+  objective                                : -676.3986
+  iterations                               : 4
+  free parameters shown (reported / total) : 7 / 7
 
 Parameter estimates
   parameter      Estimate
@@ -368,13 +368,13 @@ NoLimits.summarize(uq_poisson)
 UQResultSummary
 ════════════════════════════════════════════════════════════════════════════════════════════════
 Overview
-  backend                             : wald
-  source_method                       : mcem
-  inference                           : frequentist
-  scale                               : natural
-  objective                           : -
-  interval level                      : 0.95
-  parameters shown (reported / total) : 7 / 7
+  backend                                  : wald
+  source_method                            : mcem
+  inference                                : frequentist
+  scale                                    : natural
+  objective                                : -
+  interval level                           : 0.95
+  free parameters shown (reported / total) : 7 / 7
 
 Parameter uncertainty summary
   parameter      Estimate    Std. Error      CI Lower      CI Upper
@@ -399,13 +399,13 @@ NoLimits.summarize(res_poisson, uq_poisson)
 UQResultSummary
 ════════════════════════════════════════════════════════════════════════════════════════════════
 Overview
-  backend                             : wald
-  source_method                       : mcem
-  inference                           : frequentist
-  scale                               : natural
-  objective                           : -676.3986
-  interval level                      : 0.95
-  parameters shown (reported / total) : 7 / 7
+  backend                                  : wald
+  source_method                            : mcem
+  inference                                : frequentist
+  scale                                    : natural
+  objective                                : -676.3986
+  interval level                           : 0.95
+  free parameters shown (reported / total) : 7 / 7
 
 Parameter uncertainty summary
   parameter      Estimate    Std. Error      CI Lower      CI Upper
@@ -567,12 +567,12 @@ NoLimits.summarize(res_nb)
 FitResultSummary
 ════════════════════════════════════════════════════════════════════════════════════════════════
 Overview
-  method                              : mcem
-  inference                           : frequentist
-  scale                               : natural
-  objective                           : -645.9053
-  iterations                          : 4
-  parameters shown (reported / total) : 8 / 8
+  method                                   : mcem
+  inference                                : frequentist
+  scale                                    : natural
+  objective                                : -645.9053
+  iterations                               : 4
+  free parameters shown (reported / total) : 8 / 8
 
 Parameter estimates
   parameter      Estimate
@@ -652,13 +652,13 @@ NoLimits.summarize(res_nb, uq_nb)
 UQResultSummary
 ════════════════════════════════════════════════════════════════════════════════════════════════
 Overview
-  backend                             : wald
-  source_method                       : mcem
-  inference                           : frequentist
-  scale                               : natural
-  objective                           : -645.9053
-  interval level                      : 0.95
-  parameters shown (reported / total) : 8 / 8
+  backend                                  : wald
+  source_method                            : mcem
+  inference                                : frequentist
+  scale                                    : natural
+  objective                                : -645.9053
+  interval level                           : 0.95
+  free parameters shown (reported / total) : 8 / 8
 
 Parameter uncertainty summary
   parameter      Estimate    Std. Error      CI Lower      CI Upper

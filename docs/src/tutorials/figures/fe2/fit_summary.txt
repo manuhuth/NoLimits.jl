@@ -1,12 +1,12 @@
 FitResultSummary
 ════════════════════════════════════════════════════════════════════════════════════════════════
 Overview
-  method                              : vi
-  inference                           : bayesian
-  scale                               : natural
-  objective                           : 0.2621
-  iterations                          : missing
-  parameters shown (reported / total) : 3 / 3
+  method                                   : vi
+  inference                                : bayesian
+  scale                                    : natural
+  objective                                : 0.2621
+  iterations                               : not tracked
+  free parameters shown (reported / total) : 3 / 3
 
 Parameter estimates
   parameter      Estimate

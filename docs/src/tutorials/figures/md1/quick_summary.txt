@@ -1,12 +1,12 @@
 FitResultSummary
 ════════════════════════════════════════════════════════════════════════════════════════════════
 Overview
-  method                              : myem
-  inference                           : frequentist
-  scale                               : natural
-  objective                           : 163.0051
-  iterations                          : 25
-  parameters shown (reported / total) : 3 / 3
+  method                                   : myem
+  inference                                : frequentist
+  scale                                    : natural
+  objective                                : 163.0051
+  iterations                               : 25
+  free parameters shown (reported / total) : 3 / 3
 
 Parameter estimates
   parameter      Estimate
