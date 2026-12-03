@@ -325,7 +325,8 @@ function _compute_residual_metrics(
     req = Set(residual_list)
     fitted = try
         v = _stat_from_dist(dist, fitted_stat)
-        v isa Number ? Float64(v) : missing
+        # `_stat_from_dist` returns NaN for a statistic the distribution does not implement.
+        (v isa Number && !isnan(v)) ? Float64(v) : missing
     catch
         missing
     end

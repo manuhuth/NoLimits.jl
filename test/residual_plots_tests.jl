@@ -213,6 +213,16 @@ end
     @test_throws ErrorException get_residuals(res; mcmc_quantiles = [-5, 95])
 end
 
+@testset "fitted is missing when the outcome has no mean (F23)" begin
+    # Distributions implements no mean for a censored LogNormal.
+    r = NoLimits._compute_residual_metrics(
+        censored(LogNormal(1.0, 0.8), 0.5, 5.0), 1.2, [:raw, :pearson], mean, false, 0,
+        Xoshiro(1)
+    )
+    @test ismissing(r.fitted)
+    @test ismissing(r.res_raw)
+end
+
 @testset "residual plots Poisson outcome" begin
     model = @Model begin
         @fixedEffects begin
