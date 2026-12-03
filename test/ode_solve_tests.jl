@@ -110,3 +110,10 @@ end
         rtol = 1.0e-6, atol = 1.0e-8
     )
 end
+
+# A solver passed through ode_args is rejected with a pointer to set_solver_config (#468).
+@testset "ode_args rejects an ODE algorithm" begin
+    @test_throws r"set_solver_config" fit_model(
+        fx_ode_dm(), NoLimits.Laplace(); ode_args = (OrdinaryDiffEq.Tsit5(),)
+    )
+end

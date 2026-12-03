@@ -105,7 +105,7 @@ The following keyword arguments are accepted by `fit_model(dm, NoLimits.MLE(...)
 
 - `constants` - named tuple of fixed-effect values to hold constant during optimization.
 - `penalty` - named tuple of per-parameter penalty weights (L2, on the natural scale).
-- `ode_args`, `ode_kwargs` - additional positional and keyword arguments forwarded to the ODE solver.
+- `ode_args`, `ode_kwargs` - extra positional arguments (passed after the algorithm, as in `solve(prob, alg, ode_args...)`) and keyword arguments forwarded to the ODE solver. The solver itself is chosen with `set_solver_config`. A model solved fully in closed form (linear ODE fast path) ignores both.
 - `serialization` - ensemble algorithm controlling parallelism (e.g., `EnsembleThreads()`).
 - `rng` - random number generator, used where stochastic initialization is needed.
 - `theta_0_untransformed` - custom starting values on the natural (untransformed) scale.

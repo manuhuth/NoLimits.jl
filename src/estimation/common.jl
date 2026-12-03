@@ -984,6 +984,13 @@ function _validate_fit_overrides(dm::DataModel, kwargs::NamedTuple)
         error("penalty must be a NamedTuple or Dict such as (a = 100.0,); got $(typeof(penalty)).")
     extra = get(kwargs, :extra_objective, nothing)
     extra === nothing || _validate_extra_objective(dm, extra)
+    # A solver in ode_args reached solve(prob, alg, ode_args...) as a bad positional (#468).
+    ode_args = get(kwargs, :ode_args, ())
+    ode_args isa Tuple && any(a -> a isa SciMLBase.AbstractDEAlgorithm, ode_args) && throw(
+        ArgumentError(
+            "ode_args contains an ODE algorithm. ode_args are extra positional arguments passed after the algorithm, as in solve(prob, alg, ode_args...). Choose the solver with set_solver_config(model; alg = ...) instead."
+        )
+    )
     (isempty(keys(constants)) && isempty(keys(penalty))) && return nothing
     fe = get_fixed(get_model(dm))
     fixed_set = Set(get_names(fe))
@@ -3532,7 +3539,10 @@ Fit a model to data using the specified estimation method.
   RE covariance `D`. Intended for likelihood terms that depend only on the population
   parameters (β and the RE covariance D), e.g. population-average or
   single-cell-snapshot contributions.
-- `ode_args::Tuple = ()`: extra positional arguments forwarded to the ODE solver.
+- `ode_args::Tuple = ()`: extra positional arguments passed after the algorithm, as in
+  `solve(prob, alg, ode_args...)`. The solver itself is chosen with
+  `set_solver_config`, not here. A model solved fully in closed form ignores
+  `ode_args` and `ode_kwargs`.
 - `ode_kwargs::NamedTuple = NamedTuple()`: extra keyword arguments forwarded to the ODE solver.
 - `serialization = EnsembleThreads()`: parallelisation strategy.
 - `rng = Xoshiro(42)`: random number generator (used by MCMC, VI, SAEM, MCEM,
