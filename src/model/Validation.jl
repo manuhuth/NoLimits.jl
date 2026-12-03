@@ -42,6 +42,9 @@ function _nl_collect_bound_syms!(out::Set{Symbol}, ex)
     return out
 end
 
+_nl_is_call(ex) = ex isa Expr && ex.head == :call
+_nl_signature_args(sig) = _nl_is_call(sig) ? Expr(:tuple, sig.args[2:end]...) : sig
+
 # Free symbols of a user expression: call heads included; property names, keyword-argument
 # names and locally bound names excluded (`x.Age` contributes `x`, `Normal(; σ = s)`
 # contributes `s`, `j -> f(j)` contributes neither).
@@ -57,8 +60,11 @@ function _nl_collect_free_syms!(out::Set{Symbol}, ex, bound::Set{Symbol} = Set{S
     elseif ex.head == :block
         for stmt in ex.args
             _nl_collect_free_syms!(out, stmt, bound)
-            if stmt isa Expr && stmt.head == :(=)
-                _nl_collect_bound_syms!(bound, stmt.args[1])
+            stmt isa Expr || continue
+            if stmt.head in (:(=), :function) && _nl_is_call(stmt.args[1])
+                push!(bound, stmt.args[1].args[1])   # local function name
+            elseif stmt.head == :(=) || stmt.head == :local
+                foreach(a -> _nl_collect_bound_syms!(bound, a), stmt.head == :local ? stmt.args : stmt.args[1:1])
             end
         end
         return out
@@ -72,7 +78,10 @@ function _nl_collect_free_syms!(out::Set{Symbol}, ex, bound::Set{Symbol} = Set{S
         return out
     elseif ex.head == :(=) && length(ex.args) == 2
         lhs = ex.args[1]
-        if lhs isa Expr && lhs.head in (:ref, :.)
+        if _nl_is_call(lhs)   # short function definition
+            inner = union(bound, _nl_collect_bound_syms!(Set{Symbol}(), _nl_signature_args(lhs)))
+            return _nl_collect_free_syms!(out, ex.args[2], inner)
+        elseif lhs isa Expr && lhs.head in (:ref, :.)
             _nl_collect_free_syms!(out, lhs, bound)
         end
         # Named-tuple keys and `let` targets are not free.
@@ -84,8 +93,16 @@ function _nl_collect_free_syms!(out::Set{Symbol}, ex, bound::Set{Symbol} = Set{S
     elseif ex.head == :kw && length(ex.args) == 2
         return _nl_collect_free_syms!(out, ex.args[2], bound)
     elseif ex.head == :-> || ex.head == :function
-        inner = union(bound, _nl_collect_bound_syms!(Set{Symbol}(), ex.args[1]))
+        inner = union(bound, _nl_collect_bound_syms!(Set{Symbol}(), _nl_signature_args(ex.args[1])))
         return _nl_collect_free_syms!(out, ex.args[2], inner)
+    elseif ex.head == :local
+        foreach(a -> a isa Expr && _nl_collect_free_syms!(out, a, bound), ex.args)
+        return out
+    elseif ex.head == :try
+        _nl_collect_free_syms!(out, ex.args[1], bound)
+        inner = ex.args[2] isa Symbol ? union(bound, (ex.args[2],)) : bound
+        foreach(a -> _nl_collect_free_syms!(out, a, inner), ex.args[3:end])
+        return out
     elseif ex.head == :for
         inner = copy(bound)
         spec = ex.args[1]

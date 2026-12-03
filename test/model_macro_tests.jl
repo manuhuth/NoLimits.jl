@@ -42,6 +42,7 @@ const _NL467_INITIAL_VALUE = 2.0
                 0.0
             end
             from_lambda = ((_NL467_LOCAL_CALL, arg) = (x -> x + 1, a + 1); _NL467_LOCAL_CALL(arg))
+            from_plain_lambda = (local_fun = x -> x + 1; local_fun(a))
             lin = add1(a) + x.Age + η
             obs ~ Normal(lin, σ)
         end
@@ -57,7 +58,24 @@ const _NL467_INITIAL_VALUE = 2.0
     @test obs.obs isa Normal
     @test isapprox(mean(obs.obs), 4.1; rtol = 1.0e-6, atol = 1.0e-8)
     @test isapprox(all.lin, 4.1; rtol = 1.0e-6, atol = 1.0e-8)
-    @test (all.from_block, all.from_parens, all.from_branch, all.from_lambda) == (4.0, 4.0, 3.0, 3.0)
+    @test (all.from_block, all.from_parens, all.from_branch, all.from_lambda, all.from_plain_lambda) == (4.0, 4.0, 3.0, 3.0, 2.0)
+
+    local_helpers = @Model model begin
+        @helpers begin
+            function add_local(x)
+                local y
+                y = x
+                inc(z) = z + 1.0
+                r = try
+                    inc(y)
+                catch err
+                    rethrow(err)
+                end
+                return r
+            end
+        end
+    end
+    @test NoLimits.get_helper_funs(local_helpers).add_local(1.0) == 2.0
 
     @test_throws "Pass model values as arguments" @Model model begin
         @helpers begin
