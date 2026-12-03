@@ -108,6 +108,27 @@ function NoLimits._vi_unlink_draws(res::VIResult, linked::AbstractMatrix)
     return out === nothing ? linked : out
 end
 
+# Start `theta_0` in the linked space of `q` (VarInfo order, as `_vi_unlink_draws`), so the
+# variational family is centred on the supplied start and Multistart starts differ.
+function _vi_linked_location(model, θ0::ComponentArray)
+    loc = try
+        vi0 = DynamicPPL.VarInfo(model)
+        z = Float64[]
+        for vn in keys(vi0)
+            v = getproperty(θ0, Symbol(string(vn)))
+            v isa Number ? push!(z, v) : append!(z, vec(v))
+        end
+        vil = DynamicPPL.link!!(DynamicPPL.unflatten!!(vi0, z), model)
+        reduce(vcat, (vec(DynamicPPL.getindex_internal(vil, k)) for k in keys(vil)))
+    catch err
+        err isa InterruptException && rethrow()
+        nothing
+    end
+    (loc !== nothing && all(isfinite, loc)) && return loc
+    @warn "VI could not map theta_0_untransformed into the prior support; using the default initialization."
+    return nothing
+end
+
 # The DynamicPPL model VI runs on. Its VarInfo layout and the priors' bijectors define the
 # linked space of the variational draws, so `_vi_unlink_draws` needs exactly this model.
 function _vi_turing_model(
@@ -214,7 +235,6 @@ function NoLimits._vi_fit_impl(
             hasproperty(theta_0_untransformed, n) ||
                 error("theta_0_untransformed is missing parameter $(n).")
         end
-        @debug "theta_0_untransformed is currently not used by VI unless turing_kwargs provides q_init."
     end
 
     model = _vi_turing_model(
@@ -263,8 +283,14 @@ function NoLimits._vi_fit_impl(
     # API of pre-constructing `q` from the model was removed. Pass the family function (a
     # user-supplied `q_init` is honored as-is).
     if q_init === nothing
-        q_init = family == :meanfield ? Turing.q_meanfield_gaussian :
+        q_fam = family == :meanfield ? Turing.q_meanfield_gaussian :
             Turing.q_fullrank_gaussian
+        loc = theta_0_untransformed === nothing ? nothing :
+            _vi_linked_location(model, theta_0_untransformed)
+        q_init = loc === nothing ? q_fam :
+            ((r, ldf; kw...) -> q_fam(r, ldf; location = loc, kw...))
+    elseif theta_0_untransformed !== nothing
+        @debug "theta_0_untransformed ignored because turing_kwargs provides q_init."
     end
 
     _set_turing_adbackend!(adtype)
