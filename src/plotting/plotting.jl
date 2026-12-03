@@ -442,6 +442,8 @@ function _solve_dense_individual(
             stiffness_check = sc, fallback_kwargs = solver_cfg.fallback_kwargs, solve_kwargs..., callback = cb
         )
     end
+    SciMLBase.successful_retcode(sol) ||
+        _nan_if_failed!(sol, findfirst(x -> x === ind, get_individuals(dm)))
     return sol, compiled
 end
 

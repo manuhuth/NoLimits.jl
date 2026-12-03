@@ -136,6 +136,7 @@ function _simulate_sol_accessors(dm::DataModel, idx::Int, θ, η)
             _solve_with_fallback(prob, alg, solver_cfg.fallback_alg, solver_cfg.args, reset!; sc..., solve_kwargs...) :
             _solve_with_fallback(prob, alg, solver_cfg.fallback_alg, solver_cfg.args, reset!; sc..., solve_kwargs..., callback = cb)
     end
+    _nan_if_failed!(sol, idx)
     return _sol_accessors_with_crossings(model, sol, compiled, θ, η, const_cov)
 end
 
@@ -353,6 +354,7 @@ function simulate_data(
     df = deepcopy(get_df(dm))
     θ = _resolve_sim_theta(dm, theta_untransformed)
     orig_types = _widen_sim_cols!(df, get_obs_cols(dm))
+    _WARNED_FAILED_SOLVE[] = false
 
     re_samples = _sample_random_effects(dm, rng, θ)
     _attach_random_effects!(df, dm, re_samples)
