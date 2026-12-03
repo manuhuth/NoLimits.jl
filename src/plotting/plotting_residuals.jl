@@ -1077,13 +1077,23 @@ function predict(res::FitResult, newdata; kwargs...)
             "store_data_model = true."
     )
     cfg = dm_old.config
-    dm_new = DataModel(
-        get_model(dm_old), newdata;
+    df = DataFrame(newdata; copycols = false)
+    # Prediction grids need no outcome column, and an all-missing outcome is expected here.
+    missing_obs = [c for c in cfg.obs_cols if !hasproperty(df, c)]
+    if !isempty(missing_obs)
+        df = copy(df)
+        for c in missing_obs
+            df[!, c] = Vector{Union{Missing, Float64}}(missing, nrow(df))
+        end
+    end
+    build = () -> DataModel(
+        get_model(dm_old), df;
         primary_id = cfg.primary_id, time_col = cfg.time_col,
         evid_col = cfg.evid_col, amt_col = cfg.amt_col,
         rate_col = cfg.rate_col, cmt_col = cfg.cmt_col, t0 = cfg.t0,
         serialization = cfg.serialization
     )
+    dm_new = _has_observations(df, cfg) ? build() : with_logger(build, NullLogger())
     return predict(res, dm_new; kwargs...)
 end
 
@@ -1125,7 +1135,7 @@ function _validate_predict_re_mode(res::FitResult, dm::DataModel, re_mode::Symbo
         _cv_has_re_support(res) ||
             error(
             "predict: re_mode=:$re_mode requires a Laplace, FOCEI, GHQuadrature, " *
-                "MCEM, or SAEM fit; got $(typeof(get_result(res)))."
+                "MCEM, or SAEM fit; got a $(_nl_method_name(get_method(res))) fit."
         )
     end
     return nothing
@@ -1270,7 +1280,7 @@ function _predict_marginal(
                 for re in re_names
                     m = Dict{Any, Any}()
                     for lvl in re_meta[re].levels_free
-                        m[lvl] = rand(srng, re_meta[re].dist)
+                        m[lvl] = rand(srng, re_meta[re].dists[lvl])
                 end
                     level_vals[re] = m
             end

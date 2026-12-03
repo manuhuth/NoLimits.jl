@@ -136,3 +136,17 @@ end
     @test sh.η_site.eta_std ≈ sd
     @test sh.η_site.shrinkage ≈ 1.0 - sd
 end
+
+@testset "predict uses each new subject's covariate-dependent RE prior (F13)" begin
+    # η ~ Normal(b * Age, 0.5): the population value of a new subject is a + b * Age.
+    res = fx_recov_laplace()
+    θ = NL.get_params(res; scale = :untransformed)
+    # No outcome column: predict adds it as missing without the cannot-be-fitted warning.
+    nd = DataFrame(ID = [:N1, :N1, :N2, :N2], t = [0.0, 1.0, 0.0, 1.0], Age = [0.0, 0.0, 50.0, 50.0])
+    pop = @test_logs min_level = Base.CoreLogging.Warn NL.predict(res, nd)
+    @test pop.prediction ≈ θ.a .+ θ.b .* nd.Age
+    @test all(ismissing, pop.y)
+    @test NL.predict(res, nd; re_mode = :ebe).prediction ≈ pop.prediction
+    marg = NL.predict(res, nd; re_mode = :marginal, marginal_draws = 400)
+    @test isapprox(marg.prediction, pop.prediction; atol = 0.15)
+end

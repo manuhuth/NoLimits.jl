@@ -523,6 +523,12 @@ end
     @test isapprox(collect(ebe_new.prediction), collect(pop_new.prediction); atol = 1.0e-8)
     @test isapprox(collect(marg_new.prediction), collect(pop_new.prediction); atol = 0.3)
 
+    # No outcome column at all: predict adds it as missing and does not warn (F13).
+    pop_noy = @test_logs min_level = Base.CoreLogging.Warn NoLimits.predict(
+        res, DataFrame(ID = [99, 99], t = [0.0, 1.0])
+    )
+    @test isequal(pop_noy, pop_new)
+
     # RE distributions without an analytic mean used to fall back to a hard zero (#175).
     @test NoLimits._mc_mean(Normal(3.0, 1.0), 1) ≈ 3.0 atol = 0.1
     @test NoLimits._mc_mean(MvNormal([2.0, -1.0], [1.0 0.0; 0.0 1.0]), 2) ≈ [2.0, -1.0] atol = 0.1

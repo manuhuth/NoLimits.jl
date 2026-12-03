@@ -545,10 +545,9 @@ function _coordwise_fixed_from_means(
 end
 
 # Per-RE metadata for the plotting posterior/default-mean reconstructions: the free
-# grouping levels (those not pinned by `fixed_maps`) and the RE dimension, computed from
-# one representative individual. Calls `dists_builder` once per RE with free levels, in
-# `re_names` order; RE with no free levels get dim 1 and a `nothing` dist. The returned
-# NamedTuples carry the representative `dist` for callers that need its mean.
+# grouping levels (those not pinned by `fixed_maps`), the RE dimension, and `dists`, the
+# distribution of each free level built from the constant covariates of the level's first
+# individual. `dist` is the first level's. RE with no free levels get dim 1 and `nothing`.
 function _re_free_meta(
         dm::DataModel, θ::ComponentArray, fixed_maps, re_names,
         dists_builder, model_funs, helpers
@@ -564,21 +563,23 @@ function _re_free_meta(
             push!(levels_free, lvl)
         end
         if isempty(levels_free)
-            meta[re] = (levels_free = levels_free, dim = 1, dist = nothing)
+            meta[re] = (levels_free = levels_free, dim = 1, dist = nothing, dists = Dict{Any, Any}())
             continue
         end
-        rep_idx = findfirst(
-            ind -> (
-                getfield(get_re_groups(ind), re) isa AbstractVector ?
-                    (getfield(get_re_groups(ind), re)[1] in levels_free) :
-                    (getfield(get_re_groups(ind), re) in levels_free)
-            ),
-            get_individuals(dm)
-        )
-        const_cov = get_const_cov(get_individuals(dm)[rep_idx])
-        dist = getproperty(dists_builder(θ, const_cov, model_funs, helpers), re)
+        free_set = Set{Any}(levels_free)
+        dists = Dict{Any, Any}()
+        for ind in get_individuals(dm)
+            g = getfield(get_re_groups(ind), re)
+            for lvl in (g isa AbstractVector ? g : (g,))
+                (lvl in free_set && !haskey(dists, lvl)) || continue
+                dists[lvl] = getproperty(
+                    dists_builder(θ, get_const_cov(ind), model_funs, helpers), re
+                )
+            end
+        end
+        dist = dists[first(levels_free)]
         dim = dist isa Distributions.UnivariateDistribution ? 1 : length(dist)
-        meta[re] = (levels_free = levels_free, dim = dim, dist = dist)
+        meta[re] = (levels_free = levels_free, dim = dim, dist = dist, dists = dists)
     end
     return meta
 end
@@ -1176,6 +1177,16 @@ function _mc_mean(dist, dim::Int; n::Int = 2000)
     return dim == 1 ? m[1] : m
 end
 
+function _re_population_mean(re::Symbol, dist, dim::Int)
+    return try
+        Distributions.mean(dist)
+    catch
+        @warn "Random effect $(re): its distribution has no analytic mean; " *
+            "using a Monte Carlo estimate of the population value." maxlog = 1
+        _mc_mean(dist, dim)
+    end
+end
+
 function _default_random_effects_from_dm(
         dm::DataModel,
         constants_re::NamedTuple,
@@ -1202,17 +1213,13 @@ function _default_random_effects_from_dm(
         end
         dim = re_meta[re].dim
         level_dims[re] = dim
-        # `dist` is level-invariant — compute the (possibly expensive) mean once;
-        # dim > 1 still stores a fresh copy per level (same aliasing as before).
-        v0 = try
-            Distributions.mean(re_meta[re].dist)
-        catch
-            @warn "Random effect $(re): its distribution has no analytic mean; " *
-                "using a Monte Carlo estimate of the population value." maxlog = 1
-            _mc_mean(re_meta[re].dist, dim)
-        end
+        # Levels share a mean when their distributions are equal (covariate-free priors),
+        # so a possibly expensive mean is computed once per distinct distribution.
+        means = Dict{Any, Any}()
         re_map = Dict{Any, Any}()
         for lvl in levels_free
+            d = re_meta[re].dists[lvl]
+            v0 = get!(() -> _re_population_mean(re, d, dim), means, d)
             re_map[lvl] = dim == 1 ? v0 : Vector{Float64}(v0)
         end
         level_vals[re] = re_map
