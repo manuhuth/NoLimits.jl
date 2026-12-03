@@ -288,7 +288,8 @@ marginal likelihood that `Laplace`/`FOCEI`/`GHQuadrature` maximize.
   Autodetected under `:auto`.
 - `re_mean_params::NamedTuple = NamedTuple()`: mapping of RE name to mean parameter.
   Autodetected under `:auto`.
-- `lb`, `ub`: bounds on the transformed fixed-effect scale, or `nothing`.
+- `lb`, `ub`: bounds on the transformed fixed-effect scale, or `nothing`. They apply to the
+  numeric M-step only, not to closed-form updates (use `builtin_stats = :none` for those).
 - Mini-batching (E-step on a subset of batches per iteration): wrap the method in
   [`MiniBatch`](@ref).
 - `precondition::Bool = true`: optimize the scaled offset `z` with
@@ -1814,6 +1815,7 @@ function _fit_model(
         dm, free_names; lognormal = true, penalty = penalty,
         extra_objective = extra_objective, lb = user_lb, ub = user_ub
     )
+    _em_warn_closed_form_bounds(_cf_cfg, user_lb, user_ub, "MCEM")
     if !isempty(center_pairs)
         @info "MCEM: centering fixed effects on their additive random effects: " *
             join(["$(p.mode === :mul ? "log " : "")$(p.fe) ↔ $(p.mode === :lnmul ? "log " : "")$(p.k == 0 ? p.re : "$(p.re)[$(p.k)]")" for p in center_pairs], ", ")

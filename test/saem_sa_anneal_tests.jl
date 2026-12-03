@@ -134,6 +134,16 @@ end
     @test result2 !== θu2
     @test result2.omega[1] ≈ 0.9   # clamped
     @test result2.omega[2] ≈ 3.0   # not clamped (3.0 > 1.8)
+
+    # Covariance matrix: only the diagonal gets a floor; alpha = 0 disables the clamp.
+    θm = ComponentArray(; Ω = [0.01 -0.3; -0.3 0.01])
+    rm = NoLimits._saem_apply_sa_anneal_clamp(
+        θm, (; Ω = 0.9), (; Ω = [1.0 0.1; 0.1 1.0]), 1, 10, 0.9, :exponential
+    )
+    @test rm.Ω ≈ [0.9 -0.3; -0.3 0.9]
+    @test NoLimits._saem_apply_sa_anneal_clamp(
+        θm, (; Ω = 0.0), (; Ω = [1.0 0.1; 0.1 1.0]), 1, 10, 0.0, :exponential
+    ) === θm
 end
 
 @testset "SA anneal: SAEMOptions defaults" begin
