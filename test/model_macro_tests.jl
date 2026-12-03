@@ -413,6 +413,55 @@ end
     end
 end
 
+@testset "Model macro rejects names and calls that fail at evaluation (F39)" begin
+    @test_throws "shadow a function of the same name" @Model begin
+        @fixedEffects begin
+            exp = RealNumber(1.0)
+            a = RealNumber(1.0)
+        end
+        @formulas begin
+            y ~ Normal(exp(a), 1.0)
+        end
+    end
+    @test_throws "reserved for internal use" @Model begin
+        @fixedEffects begin
+            helpers = RealNumber(1.0)
+        end
+        @formulas begin
+            y ~ Normal(helpers, 1.0)
+        end
+    end
+    @test_throws "used without (t) in @formulas" @Model begin
+        @fixedEffects begin
+            a = RealNumber(0.5)
+        end
+        @covariates begin
+            t = Covariate()
+            w = DynamicCovariate()
+        end
+        @formulas begin
+            y ~ Normal(a + w, 1.0)
+        end
+    end
+    @test_throws "must be called with the time variable" @Model begin
+        @fixedEffects begin
+            a = RealNumber(0.5)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @DifferentialEquation begin
+            D(x1) ~ -a * x1
+        end
+        @initialDE begin
+            x1 = 1.0
+        end
+        @formulas begin
+            y ~ Normal(x1(1.0), 1.0)
+        end
+    end
+end
+
 @testset "Model macro Laplace means Distributions.Laplace (F39)" begin
     model = @Model begin
         @fixedEffects begin

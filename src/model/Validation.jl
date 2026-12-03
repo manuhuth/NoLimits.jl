@@ -279,6 +279,22 @@ function _validate_model_symbols(
             error("@formulas node `$(ir.det_names[i])` assigns a distribution with `=`. Use `~` to declare an observation: `$(ir.det_names[i]) ~ $(rhs.args[1])(...)`.")
     end
 
+    # A parameter named like a function used in the block shadowed it at evaluation.
+    shadowing = sort([s for s in ir.call_heads if s in fixed_names || s in re_names])
+    isempty(shadowing) ||
+        error("Parameter(s) $(join(string.(shadowing), ", ")) shadow a function of the same name called in @formulas. Rename the parameter.")
+
+    # The differential-equation check (#314) had no @formulas counterpart.
+    bare_dyn = sort(
+        [
+            s for s in covariates.dynamic
+                if !(s in ir.prop_syms) &&
+                any(ex -> _formulas_state_used_bare(ex, s), vcat(ir.det_exprs, ir.obs_exprs))
+        ]
+    )
+    isempty(bare_dyn) ||
+        error("Dynamic covariate(s) $(join(string.(bare_dyn), ", ")) are used without (t) in @formulas. Call them as w(t) or make them constant.")
+
     const_cov_set = Set(const_cov_names)
     called_consts = sort([s for s in ir.call_heads if s in const_cov_set])
     isempty(called_consts) ||

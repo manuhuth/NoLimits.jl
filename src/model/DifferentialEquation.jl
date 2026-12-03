@@ -1390,6 +1390,8 @@ function _parse_de(block::Expr)
 
         if stmt.head == :(=)
             lhs, rhs = stmt.args
+            lhs isa Expr && lhs.head == :call && lhs.args[1] === :D &&
+                error("Write differential equations with `~`: D(state) ~ expr." * _stmt_loc(ln, stmt))
             lhs isa Expr && lhs.head == :call ||
                 error("Derived signals must be function-like: s(t)=... ." * _stmt_loc(ln, stmt))
             name = lhs.args[1]
@@ -1566,6 +1568,11 @@ macro DifferentialEquation(block)
     delete!(var_syms, :end)
     delete!(var_syms, :begin)
 
+    # The generated right-hand side takes arguments `u` and `du`; a model name `u` or
+    # `du` used here would silently read them.
+    clash = sort([s for s in (:u, :du) if s in var_syms && !(s in state_names)])
+    isempty(clash) ||
+        error("$(join(string.(clash), ", ")) may not be used as a parameter, covariate or pre-DE name in @DifferentialEquation: the names u and du are reserved there. Rename it.")
     delete!(var_syms, :t)
     delete!(var_syms, :ξ)
     delete!(var_syms, :u)

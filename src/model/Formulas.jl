@@ -255,6 +255,12 @@ function _formulas_replace_state_calls(
     )
 end
 
+function _formulas_state_called(ex, s::Symbol)
+    ex isa Expr || return false
+    ex.head == :call && ex.args[1] === s && return true
+    return any(a -> _formulas_state_called(a, s), ex.args)
+end
+
 # Scan for S(vc) calls where S is a state/signal and vc is a varying covariate.
 # Populates `found_states` with state/signal names and `found_vc` with the vc symbols.
 function _formulas_collect_vc_state_calls!(
@@ -520,6 +526,11 @@ function _formulas_build_formulas_expr(
     ]
     det_exprs = all_exprs[1:length(det_exprs)]
     obs_exprs = all_exprs[(length(det_exprs) + 1):end]
+    # Calls left unrewritten (`x(1.0)`, `x(tt)`) used to fail with an UndefVarError.
+    for s in vcat(state_names, signal_names)
+        any(ex -> _formulas_state_called(ex, s), all_exprs) &&
+            error("State or derived signal $(s) must be called with the time variable, as $(s)(t) or $(s)(t - c), in @formulas.")
+    end
 
     helper_syms = Set(helper_names)
     model_fun_syms = Set(model_fun_names)
@@ -530,6 +541,15 @@ function _formulas_build_formulas_expr(
     det_exprs = all_exprs[1:length(det_exprs)]
     obs_exprs = all_exprs[(length(det_exprs) + 1):end]
 
+    # Locals of the generated function; a model name equal to one rebinds it.
+    reserved = sort(
+        [
+            s for s in (:fixed_effects, :random_effects, :helpers, :model_funs)
+                if s in var_syms || s in prop_syms
+        ]
+    )
+    isempty(reserved) ||
+        error("$(join(string.(reserved), ", ")) may not be used as a model name in @formulas: the name is reserved for internal use. Rename it.")
     fixed_set = Set(fixed_names)
     re_set = Set(re_names)
     prede_set = Set(prede_names)
@@ -802,8 +822,7 @@ constant covariates, varying covariates, helper functions, model functions, and 
 state/signal accessors. State and signal names must be called with a time argument:
 `x1(t)` or `x1(t - offset)`.
 
-Dynamic covariates used without an explicit `(t)` call are evaluated implicitly at the
-current time `t`.
+Dynamic covariates must be called as `w(t)`; a bare reference is rejected.
 
 As in `@randomEffects`, `NormalizingPlanarFlow(ψ)` is rewritten to the generated
 `NPF_ψ(ψ)` model function, so a flow can be used directly as an outcome distribution.
