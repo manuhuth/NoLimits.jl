@@ -119,6 +119,11 @@ end
     )
     @test res isa FitResult
     @test NoLimits.get_chain(res) isa MCMCChains.Chains
+    # posterior-mean random effects; no likelihood accessor for a posterior (#473)
+    re = NoLimits.get_random_effects(res)
+    @test nrow(re.η) == 3
+    @test all(isfinite, re.η[!, end])
+    @test_throws r"sampling-based fits" NoLimits.get_loglikelihood(res)
 end
 
 @testset "MCMC RE-only sampling with fixed constants" begin

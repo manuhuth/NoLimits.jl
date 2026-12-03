@@ -1965,6 +1965,12 @@ function get_random_effects(
     if get_result(res) isa PooledResult
         return _pooled_re_dataframes(dm, get_eta_vec(get_result(res)); flatten = flatten)
     end
+    if get_result(res) isa MCMCResult
+        # posterior means over all post-warmup draws (#473)
+        θu = get_params(res; scale = :untransformed)
+        η_vec = _mcmc_random_effects_means(res, dm, constants_re, θu)
+        return _pooled_re_dataframes(dm, η_vec; flatten = flatten)
+    end
     error("Random-effects access not supported for this method.")
 end
 
@@ -2889,6 +2895,8 @@ function get_loglikelihood(
             dm, θu, get_eta_vec(get_result(res)); ode_args = ode_args,
             ode_kwargs = ode_kwargs, serialization = serialization
         )
+    elseif get_result(res) isa Union{MCMCResult, VIResult}
+        error("get_loglikelihood is not defined for sampling-based fits (MCMC/VI): they return a posterior, not a point estimate with a maximized likelihood. Evaluate loglikelihood(dm, θ, η) at chosen parameter values instead.")
     else
         error("loglikelihood accessor not supported for this method.")
     end

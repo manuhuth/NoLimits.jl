@@ -370,7 +370,7 @@ model = @Model begin
 end
 ```
 
-This fits with `MLE`, `MAP`, `MCMC`, `Laplace`, `GHQuadrature`, `SAEM`, `MCEM`, `Pooled` and `PooledMap`, and `get_loglikelihood`, `get_random_effects`, `simulate_data` and `get_residuals` all behave as usual. Three caveats apply to any outcome distribution outside the standard families, not just censored ones:
+This fits with `MLE`, `MAP`, `MCMC`, `Laplace`, `GHQuadrature`, `SAEM`, `MCEM`, `Pooled` and `PooledMap`, and `get_random_effects`, `simulate_data` and `get_residuals` all behave as usual (for `MCMC`, `get_random_effects` returns posterior means). `get_loglikelihood` works for the optimization-based methods; it is not defined for `MCMC` and `VI` fits, which return a posterior. Three caveats apply to any outcome distribution outside the standard families, not just censored ones:
 
 - `FOCEI` builds its Fisher-information surrogate from a fixed list of families and rejects anything outside it with an error naming the supported ones. Use `Laplace` instead, which makes no such assumption.
 - Distributions whose log-density is `-Inf` over part of the parameter space, including censored and truncated ones, can make `VI` diverge, because the ADVI sampler visits those regions during adaptation. The optimization-based methods are unaffected.
