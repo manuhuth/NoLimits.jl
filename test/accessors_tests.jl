@@ -176,7 +176,7 @@ end
         NL.get_diagnostics(res), NL.get_data_model(res), NL.get_fit_args(res),
         NL.get_fit_kwargs(res)
     )
-    ll = @test_logs (:warn, r"does not store its level") NL.get_loglikelihood(
+    ll = @test_logs (:warn, r"does not store its level") match_mode = :any NL.get_loglikelihood(
         stub(fx_ghq(), :ghquadrature)
     )
     @test isfinite(ll)

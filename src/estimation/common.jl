@@ -2692,7 +2692,13 @@ function reestimate_ebes(
     else
         bstars
     end
-    return _with_result(res, _with_eb_modes(get_result(res), new_eb_modes))
+    new_res = _with_result(res, _with_eb_modes(get_result(res), new_eb_modes))
+    dm === get_data_model(res) && return new_res
+    # The new modes belong to `dm`; store it so the accessors reuse them (`_stored_eb_modes`).
+    return FitResult(
+        get_method(res), get_result(new_res), get_summary(res), get_diagnostics(res), dm,
+        get_fit_args(res), get_fit_kwargs(res)
+    )
 end
 
 function reestimate_ebes(res::FitResult; kwargs...)

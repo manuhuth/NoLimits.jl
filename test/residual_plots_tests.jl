@@ -665,6 +665,19 @@ end
         collect(pop[pop.id .== 11, :prediction]); atol = 1.0e-3
     )
 
+    # An unrequested id with observations also keeps the population value (F30).
+    df_obs = copy(df_new)
+    df_obs.y = coalesce.(df_obs.y, 5.0)
+    dm_obs = DataModel(model, df_obs; primary_id = :ID, time_col = :t)
+    reest_obs = NoLimits.predict(
+        res, dm_obs; re_mode = :reestimate, reestimate_kwargs = (individuals = [11],)
+    )
+    pop_obs = NoLimits.predict(res, dm_obs)
+    @test isapprox(
+        collect(reest_obs[reest_obs.id .== 12, :prediction]),
+        collect(pop_obs[pop_obs.id .== 12, :prediction]); atol = 1.0e-8
+    )
+
     # A mistyped id is an error, not a silent no-op (F27).
     @test_throws r"Unknown individual id" NoLimits.reestimate_ebes(res; individuals = [99])
 
