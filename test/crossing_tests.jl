@@ -226,6 +226,19 @@ end
     θ = get_θ0_untransformed(dm.model.fixed.fixed)
     ηz = NoLimits._default_random_effects_from_dm(dm, NamedTuple(), θ)
     cache = NoLimits._build_ll_cache_single(dm)
+    # x(0) = level: crossed at t0 for rising and falling states, rootvalue 0 (#482)
+    for k in (1.0, -1.0)
+        θ0 = copy(θ)
+        θ0.k = k
+        θ0.level = 0.0
+        ind = dm.individuals[1]
+        pre = NoLimits.calculate_prede(dm.model, θ0, ηz[1], ind.const_cov)
+        acc_ll = NoLimits._ll_solve_de(dm, 1, θ0, ηz[1], cache, pre)
+        sol, comp = NoLimits._solve_dense_individual(dm, ind, θ0, ηz[1])
+        acc_pl = NoLimits._sol_accessors_with_crossings(dm.model, sol, comp, θ0, ηz[1], ind.const_cov)
+        @test acc_ll.tc == 0.0 && acc_pl.tc == 0.0
+        @test acc_ll.rv == 0.0 && acc_pl.rv == 0.0
+    end
     for i in 1:2
         ind = dm.individuals[i]
         pre = NoLimits.calculate_prede(dm.model, θ, ηz[i], ind.const_cov)
