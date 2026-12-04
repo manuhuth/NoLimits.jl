@@ -169,6 +169,28 @@ end
     @test plot_residual_qq(res; mcmc_draws = 3) !== nothing
 end
 
+# (DV, IPRED/PRED) scatter points of a GOF figure, ordered by DV.
+function _gof_points(fig)
+    pts = [
+        (Float64(p[2]), Float64(p[1])) for ax in fig.content if ax isa CairoMakie.Makie.Axis
+            for pl in ax.scene.plots if pl isa CairoMakie.Makie.Scatter for p in pl[1][]
+    ]
+    return sort(pts)
+end
+
+@testset "plot_dv_ipred on MCMC fits uses posterior-mean random effects" begin
+    # IPRED was evaluated at one random posterior draw of the random effects
+    res = fx_mcmc_re()
+    rdf = get_residuals(res; residuals = [:raw])
+    ref = sort(collect(zip(Float64.(rdf.y), Float64.(rdf.fitted))))
+    p1 = _gof_points(plot_dv_ipred(res; rng = Xoshiro(11)))
+    p2 = _gof_points(plot_dv_ipred(res; rng = Xoshiro(12)))
+    @test length(p1) == length(ref)
+    @test maximum(abs(a[2] - b[2]) for (a, b) in zip(p1, ref)) < 1.0e-4
+    @test maximum(abs(a[2] - b[2]) for (a, b) in zip(p1, p2)) < 1.0e-4
+    @test_throws ErrorException plot_dv_ipred(res; mcmc_draws = 0)
+end
+
 @testset "residuals VI summary and draw-level outputs" begin
     res = fx_vi()                         # shared no-RE VI fit
     df = fx_nore_df()
@@ -422,6 +444,18 @@ end
     @test plot_dv_ipred(res) !== nothing
     @test plot_wres_pred(res) !== nothing
     @test plot_shrinkage(res) !== nothing
+
+    # PRED with a random effect that has several levels per individual (BoundsError
+    # before) and a level fixed through the fit's constants_re (ignored before)
+    res_v = fit_model(
+        fx_varyre_dm(), NoLimits.Laplace(; optim_kwargs = (maxiters = 2,));
+        constants_re = (; η_year = (; B = 0.4))
+    )
+    # y = 0.1, 0.4, 0.4, 0.1, 0.3 at levels A, B, B, A, C; free levels have mean 0
+    pts = _gof_points(plot_dv_pred(res_v))
+    @test [p[1] for p in pts] ≈ [0.1, 0.1, 0.3, 0.4, 0.4] atol = 1.0e-6
+    @test [p[2] for p in pts] ≈ [0.0, 0.0, 0.0, 0.4, 0.4] atol = 1.0e-6
+    @test plot_wres_pred(res_v) !== nothing
     @test plot_observed_profiles(res) !== nothing
     @test plot_observed_profiles(dm) !== nothing
 

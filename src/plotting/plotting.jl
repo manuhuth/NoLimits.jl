@@ -414,6 +414,18 @@ function _apply_hmm_filter!(hmm_priors::Dict{Symbol, Any}, col::Symbol, dist, y_
     return dist_filtered
 end
 
+# Outcome distribution of row `j` from `dist_at(k)` (row k). An HMM outcome is filtered
+# on the observations of rows 1..j-1, as in the plot cache and the residuals.
+function _hmm_filtered_row_dist(dist_at, j::Int, yvals, obs_name::Symbol)
+    d = dist_at(j)
+    _is_hmm_dist(d) || return d
+    hmm_priors = Dict{Symbol, Any}()
+    for k in 1:(j - 1)
+        _apply_hmm_filter!(hmm_priors, obs_name, dist_at(k), yvals[k])
+    end
+    return _apply_hmm_filter!(hmm_priors, obs_name, d, yvals[j])
+end
+
 @inline function _plot_with_infusion(f!, infusion_rates)
     infusion_rates === nothing && return f!
     return function (du, u, p, t)

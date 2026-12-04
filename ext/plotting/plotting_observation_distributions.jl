@@ -111,9 +111,8 @@ function plot_observation_distributions(
             for j in obs_idx, m in marg_range
                 marginal = m == 0 ? nothing : m
                 row = obs_rows_all[j]
-                y_obs = _obs_component(
-                    getfield(get_obs(get_series(ind)), obs_name)[j], marginal
-                )
+                y_series = getfield(get_obs(get_series(ind)), obs_name)
+                y_obs = _obs_component(y_series[j], marginal)
                 has_obs_val = y_obs isa Number && isfinite(float(y_obs))
                 tval = get_df(dm)[row, get_time_col(dm)]
                 p = _ObsDistPanel(
@@ -141,19 +140,13 @@ function plot_observation_distributions(
                                 get_model(dm), sol, compiled, θ, η_ind, get_const_cov(ind)
                             )
                         end
-                        vary = _varying_at(dm, ind, j, row)
-                        η_row = _row_random_effects_at(
-                            dm, i, j, η_ind, rowwise_re; obs_only = true
+                        dist_at = k -> _row_obs_dist(
+                            dm, i, k, obs_rows_all[k], obs_name, θ, η_ind, rowwise_re,
+                            sol_accessors
                         )
-                        obs = sol_accessors === nothing ?
-                            calculate_formulas_obs(
-                                get_model(dm), θ, η_row, get_const_cov(ind), vary
-                            ) :
-                            calculate_formulas_obs(
-                                get_model(dm), θ, η_row, get_const_cov(ind), vary, sol_accessors
-                            )
                         dists[d] = _marginal_obs_dist(
-                            getproperty(obs, obs_name), obs_name, marginal, n_marginals
+                            _hmm_filtered_row_dist(dist_at, j, y_series, obs_name),
+                            obs_name, marginal, n_marginals
                         )
                     end
 
@@ -261,18 +254,11 @@ function plot_observation_distributions(
                     dist_raw = if cache_obs_dists && cache.obs_dists !== nothing
                         getproperty(cache.obs_dists[i][j], obs_name)
                     else
-                        vary = _varying_at(dm, ind, j, row)
-                        η_row = _row_random_effects_at(
-                            dm, i, j, η_ind, rowwise_re; obs_only = true
+                        dist_at = k -> _row_obs_dist(
+                            dm, i, k, obs_rows_all[k], obs_name, θ, η_ind, rowwise_re,
+                            sol_accessors
                         )
-                        obs = sol_accessors === nothing ?
-                            calculate_formulas_obs(
-                                get_model(dm), θ, η_row, get_const_cov(ind), vary
-                            ) :
-                            calculate_formulas_obs(
-                                get_model(dm), θ, η_row, get_const_cov(ind), vary, sol_accessors
-                            )
-                        getproperty(obs, obs_name)
+                        _hmm_filtered_row_dist(dist_at, j, y_series, obs_name)
                     end
                     dist = _marginal_obs_dist(dist_raw, obs_name, marginal, n_marginals)
 
@@ -413,4 +399,17 @@ function plot_observation_distributions(dm::DataModel; kwargs...)
     )
     kw = Base.structdiff(values(kwargs), NamedTuple{(:constants_re, :cache)})
     return plot_observation_distributions(res; dm = dm, cache = cache, kw...)
+end
+
+# Outcome distribution `obs_name` at row `k` (data row `row`) of individual `i`.
+function _row_obs_dist(dm, i, k, row, obs_name, θ, η_ind, rowwise_re, sol_accessors)
+    ind = get_individuals(dm)[i]
+    vary = _varying_at(dm, ind, k, row)
+    η_row = _row_random_effects_at(dm, i, k, η_ind, rowwise_re; obs_only = true)
+    obs = sol_accessors === nothing ?
+        calculate_formulas_obs(get_model(dm), θ, η_row, get_const_cov(ind), vary) :
+        calculate_formulas_obs(
+            get_model(dm), θ, η_row, get_const_cov(ind), vary, sol_accessors
+        )
+    return getproperty(obs, obs_name)
 end
