@@ -417,6 +417,13 @@ function _validate_schema(model, df, config::DataModelConfig)
             # Event-only individuals stay legal without a DE (#237.29); with one, every
             # solve path indexes the individual's first observation time.
             if model.de.de !== nothing
+                # The event builder converts AMT/RATE of event rows with Float64(...).
+                for c in (config.amt_col, config.rate_col)
+                    col = _get_col(df, c)
+                    bad = findfirst(r -> !(col[r] isa Real), evt_idx)
+                    bad === nothing ||
+                        error("Column $(c) must contain numeric values on event rows ($(config.evid_col) != 0); row $(evt_idx[bad]) has $(repr(col[evt_idx[bad]])) of type $(typeof(col[evt_idx[bad]])). If the table was read from a file with '.' placeholders, read them as missing (e.g. CSV.read(...; missingstring = \".\")).")
+                end
                 amt_all = _get_col(df, config.amt_col)
                 rate_all = _get_col(df, config.rate_col)
                 tvals_all = _get_col(df, config.time_col)
