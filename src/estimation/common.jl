@@ -3771,7 +3771,8 @@ end
     t_val = hasproperty(vary, :t) ? vary.t[idx] : t_obs[idx]
     rest = Base.structdiff(vary, NamedTuple{(:t,)})
     vals = map(v -> _vary_value_at(v, idx), rest)
-    return merge((t = t_val,), vals, dyn)
+    # A time column declared as `t = DynamicCovariate()` must not replace the row time.
+    return merge((t = t_val,), vals, Base.structdiff(dyn, NamedTuple{(:t,)}))
 end
 
 function _varying_at(dm::DataModel, ind::Individual, idx::Int, t_obs)

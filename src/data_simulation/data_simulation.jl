@@ -15,7 +15,7 @@ function _varying_at(dm::DataModel, ind::Individual, idx::Int, row::Int)
     t_val = hasproperty(vary, :t) ? vary.t[idx] : get_df(dm)[row, get_time_col(dm)]
     rest = Base.structdiff(vary, NamedTuple{(:t,)})
     vals = map(v -> _vary_value_at(v, idx), rest)
-    return merge((t = t_val,), vals, get_dyn(get_series(ind)))
+    return merge((t = t_val,), vals, Base.structdiff(get_dyn(get_series(ind)), NamedTuple{(:t,)}))
 end
 
 function _sampled_random_effects_for_individual(dm::DataModel, idx::Int, re_samples)

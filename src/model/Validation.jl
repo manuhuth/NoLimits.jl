@@ -369,13 +369,16 @@ function _validate_model_symbols(
     # The differential-equation check (#314) had no @formulas counterpart.
     bare_dyn = sort(
         [
+            # `t` is the row time in @formulas even when the time column is declared dynamic.
             s for s in covariates.dynamic
-                if !(s in ir.prop_syms) &&
+                if s !== :t && !(s in ir.prop_syms) &&
                 any(ex -> _formulas_state_used_bare(ex, s), vcat(ir.det_exprs, ir.obs_exprs))
         ]
     )
     isempty(bare_dyn) ||
         error("Dynamic covariate(s) $(join(string.(bare_dyn), ", ")) are used without (t) in @formulas. Call them as w(t) or make them constant.")
+    (:t in covariates.dynamic && :t in ir.call_heads) &&
+        error("t is the time variable in @formulas and cannot be called as t(t), also when the time column is declared as t = DynamicCovariate(). Use t.")
 
     const_cov_set = Set(const_cov_names)
     called_consts = sort([s for s in ir.call_heads if s in const_cov_set])

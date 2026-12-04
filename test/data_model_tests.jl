@@ -501,6 +501,29 @@ end
 
     dm = DataModel(dm_model_no_re, df; primary_id = :ID, time_col = :t)
     @test dm isa DataModel
+
+    # A time column declared as DynamicCovariate still gives the row time as `t`.
+    model_dyn_t = @Model begin
+        @covariates begin
+            t = DynamicCovariate(; interpolation = LinearInterpolation)
+        end
+
+        @fixedEffects begin
+            a = RealNumber(0.3)
+            b = RealNumber(0.8)
+            σ = RealNumber(0.5)
+        end
+
+        @formulas begin
+            y ~ Normal(a + b * t, σ)
+        end
+    end
+    df_dyn = DataFrame(ID = [1, 1, 1, 2, 2], t = [0.5, 1.5, 2.5, 0.0, 2.0], y = [0.9, 1.6, 2.4, 0.2, 2.1])
+    dm_dyn = DataModel(model_dyn_t, df_dyn; primary_id = :ID, time_col = :t)
+    ll_ref = sum(logpdf.(Normal.(0.3 .+ 0.8 .* df_dyn.t, 0.5), df_dyn.y))
+    θ_dyn = NoLimits.get_params(dm_dyn; scale = :untransformed)
+    @test NoLimits.loglikelihood(dm_dyn, θ_dyn, ComponentArray()) ≈ ll_ref rtol = 1.0e-12
+    @test nrow(simulate_data(dm_dyn; rng = Random.Xoshiro(1))) == nrow(df_dyn)
 end
 
 @testset "DataModel validates RE constant covariates within groups" begin
