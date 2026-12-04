@@ -1004,6 +1004,12 @@ function _block_line_key(ln)
     ln isa Expr || return nothing
     if ln.head == :(=)
         return _lhs_key(ln.args[1])
+    elseif ln.head == :function   # long-form helper, keyed like `g(x) = ...`
+        sig = ln.args[1]
+        while sig isa Expr && sig.head in (:where, :(::)) && length(sig.args) == 2
+            sig = sig.args[1]
+        end
+        return _lhs_key(sig)
     elseif ln.head == :call && length(ln.args) == 3 && ln.args[1] === :~
         return _lhs_key(ln.args[2])
     end
@@ -1073,6 +1079,8 @@ function _merge_model_block(base_blk, new_blk, head::Symbol)
         ln isa LineNumberNode && continue
         upsert!(ln)
     end
+    base_keys = Set(keys(index))
+    new_order = Dict{Any, Int}()     # override position of each line the override sets
     for ln in _block_body(new_blk).args
         ln isa LineNumberNode && continue
         if _is_removal(ln)
@@ -1081,7 +1089,11 @@ function _merge_model_block(base_blk, new_blk, head::Symbol)
             continue
         end
         upsert!(ln)
+        k = _block_line_key(ln)
+        k === nothing || (new_order[k] = length(new_order) + 1)
     end
+    head in (:formulas, :preDifferentialEquation) &&
+        _place_new_dependencies!(entries, base_keys, new_order)
 
     body = Expr(:block)
     for (_, ln) in entries
@@ -1089,6 +1101,24 @@ function _merge_model_block(base_blk, new_blk, head::Symbol)
         push!(body.args, ln)
     end
     return _wrap_block(head, body)
+end
+
+# A replaced node keeps its base slot and a new node is appended, so `s = 3a; mu = s + 1`
+# overriding `mu` would put `mu` before `s`. Move each new node in front of the earliest
+# override node (written after it) that references it, so the override order is kept.
+function _place_new_dependencies!(entries, base_keys, new_order)
+    new_keys = sort([k for k in keys(new_order) if !(k in base_keys)]; by = k -> -new_order[k])
+    for k in new_keys
+        k isa Symbol || continue
+        pos = findfirst(e -> e[1] == k, entries)
+        target = findfirst(entries) do (ek, ln)
+            ln isa Expr && ln.head == :(=) && get(new_order, ek, 0) > new_order[k] &&
+                k in _nl_collect_free_syms!(Set{Symbol}(), ln.args[2])
+        end
+        (pos === nothing || target === nothing || target > pos) && continue
+        insert!(entries, target, popat!(entries, pos))
+    end
+    return entries
 end
 
 # Runtime worker for `@Model base begin ... end`.

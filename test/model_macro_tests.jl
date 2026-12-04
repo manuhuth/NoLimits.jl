@@ -77,6 +77,24 @@ const _NL467_INITIAL_VALUE = 2.0
     end
     @test NoLimits.get_helper_funs(local_helpers).add_local(1.0) == 2.0
 
+    # Long-form helper override; a replaced node depending on a new node; filtered
+    # generators in a helper and in @formulas.
+    ext = @Model model begin
+        @helpers begin
+            function add(x, y)
+                return x + y + 1.0
+            end
+            npos(v) = length(Float64[w for w in v if w > 0.5])
+        end
+        @formulas begin
+            s = 3a
+            lin = s + add1(0.0) + η
+            filt = sum(u * v for u in (1.0, 2.0), v in (a, 3.0) if u < 2.0) + npos([0.2, 0.7, 0.9])
+        end
+    end
+    all_ext = calculate_formulas_all(ext, θ, η, const_covariates_i, varying_covariates)
+    @test [all_ext.s, all_ext.lin, all_ext.filt] ≈ [3.0, 5.1, 6.0]
+
     @test_throws "Pass model values as arguments" @Model model begin
         @helpers begin
             add1(x) = x + a
