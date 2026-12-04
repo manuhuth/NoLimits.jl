@@ -23,7 +23,7 @@ The key constructor arguments are:
 - `time_col` (default `:TIME`): the column used for longitudinal time indexing.
 - `evid_col` (default `nothing`): enables event-table parsing for ODE models (see below).
 - `amt_col` (default `:AMT`), `rate_col` (default `:RATE`), `cmt_col` (default `:CMT`): event-related columns, used when `evid_col` is set.
-- `serialization` (default `EnsembleSerial()`): controls parallel execution mode; use `EnsembleThreads()` for multi-threaded evaluation.
+- `serialization` (default `EnsembleSerial()`): stored with the DataModel and used as the default ensemble of [`simulate_data_model`](@ref); DataModels rebuilt by cross-validation and prediction carry it over. It does not control estimation: `loglikelihood`, `fit_model` and the other evaluation functions take their own `serialization` keyword, which defaults to `EnsembleThreads()`. Pass `serialization = EnsembleSerial()` to those calls for single-threaded evaluation.
 - `weights` (default `nothing`): a column of per-individual batch weights, see [Batch Weights](#Batch-Weights).
 - `likelihood_weights` (default `nothing`): a column of per-individual conditional-likelihood weights that may differ within a batch, see [Conditional-Likelihood Weights](#Conditional-Likelihood-Weights).
 
@@ -124,7 +124,7 @@ For models where external inputs (e.g., doses, stimuli, or resets) modify the OD
 
 - `EVID = 0`: observation row (the default for ordinary measurement rows; likelihood and covariate validation operate on these).
 - `EVID = 1`: input event (instantaneous bolus if `RATE = 0`, or constant-rate infusion if `RATE > 0`).
-- `EVID = 2`: reset event (sets the specified compartment to the `AMT` value).
+- `EVID = 2`: reset event (sets the specified compartment to the `AMT` value). This differs from NONMEM, where `EVID = 2` is an "other-type" record without a state change and resets are `EVID = 3`/`4`; recode such rows before use. `EVID = 3`, `EVID = 4` and NONMEM's modelled rate or duration (`RATE = -1`/`-2`) are not supported.
 
 ```julia
 using NoLimits
@@ -195,7 +195,7 @@ Each individual's integration starts at `min(t0, first row time)`: `t0` (by defa
 
 Events at the integration start (by default `t0 = 0.0`) are the exception: boluses and resets at `t0` are applied to the initial state before the solve, so an observation recorded at `t0` is scored against the post-dose state. To score a baseline sample before a dose at `t0`, record the dose at a slightly later time or pass an earlier `t0`.
 
-A reset event (`EVID = 2`) recorded at the integration start time replaces the `@initialDE` value for that compartment rather than being added to it, following NONMEM reset semantics. Two resets of the same compartment at the same time with different values are rejected.
+A reset event (`EVID = 2`) recorded at the integration start time replaces the `@initialDE` value for that compartment rather than being added to it. Two resets of the same compartment at the same time with different values are rejected.
 
 An infusion whose stop time (`t + AMT / RATE`) falls after the end of an individual's integration span is truncated at the end of the span, so less than `AMT` is delivered. `DataModel` warns when this happens.
 

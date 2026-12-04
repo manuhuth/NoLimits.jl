@@ -338,7 +338,8 @@ are left unchanged.
 - `replace_missings::Bool = false`: if `true`, fill `missing` observation entries with
   simulated values; otherwise leave them as `missing`.
 - `serialization::SciMLBase.EnsembleAlgorithm = EnsembleSerial()`: parallelisation
-  strategy (e.g. `EnsembleThreads()`).
+  strategy (e.g. `EnsembleThreads()`). The `serialization` stored in the `DataModel` is
+  not read here; [`simulate_data_model`](@ref) uses it as its default.
 - `theta_untransformed = nothing`: fixed-effect parameter vector used for simulation on
   the natural scale. If `nothing`, use the model's declared initial values (`θ0`).
 

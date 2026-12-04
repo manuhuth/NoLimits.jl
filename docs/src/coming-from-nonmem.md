@@ -31,12 +31,20 @@ Two differences worth knowing before you start:
 
 ## The data set
 
-NoLimits reads NONMEM-style event tables directly. Set `evid_col` on `DataModel` and the
+NoLimits reads event tables with NONMEM-like columns. Set `evid_col` on `DataModel` and the
 `AMT`, `RATE`, and `CMT` columns are parsed as events:
 
 - `EVID = 0` - observation row.
 - `EVID = 1` - input event: instantaneous bolus when `RATE = 0`, constant-rate infusion when `RATE > 0`.
 - `EVID = 2` - reset event: sets the named compartment to `AMT`.
+
+The event codes are not NONMEM's in every case. In NONMEM, `EVID = 2` is an "other-type"
+record that leaves the compartments unchanged, and resets are `EVID = 3` and `EVID = 4`.
+NoLimits reads `EVID = 2` as the reset above, so a NONMEM data set with `EVID = 2` records
+must have those rows recoded (to `EVID = 0` with a `missing` outcome, or removed) before use;
+otherwise the named compartment is set to `AMT`. `EVID = 3` and `EVID = 4` are rejected as
+unsupported, and modelled rates or durations (`RATE = -1` or `RATE = -2`) are not supported:
+they are rejected with an error about the signs of `AMT` and `RATE`.
 
 There is no `MDV` column. A row is either an observation of the outcome or an event; event rows
 carry `missing` in the outcome column. [Data Model Construction](data-model-construction.md)

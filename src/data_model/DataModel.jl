@@ -1707,8 +1707,10 @@ observation counts, and saveat-mode resolution.
   integration starts at `min(t0, first row time)`, so rows before `t0` move the start
   (and the initial conditions) to that row. `nothing` starts each individual's
   integration at its first data time.
-- `serialization::SciMLBase.EnsembleAlgorithm = EnsembleSerial()`: parallelisation
-  strategy for ODE solving. Use `EnsembleThreads()` for multi-threaded evaluation.
+- `serialization::SciMLBase.EnsembleAlgorithm = EnsembleSerial()`: stored in the
+  configuration and used as the default of [`simulate_data_model`](@ref). It does not set
+  how `loglikelihood` and `fit_model` evaluate individuals: they take their own
+  `serialization` keyword (default `EnsembleThreads()`).
 - `weights::Union{Nothing, Symbol} = nothing`: column of per-individual likelihood
   weights. Each individual contributes `w * log p(y_i | θ)` to the objective. The column
   must be constant within each individual, finite and nonnegative with at least one
