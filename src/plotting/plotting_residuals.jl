@@ -289,7 +289,10 @@ function _compute_mv_residual_metrics(
     # The joint score needs every component; a partial vector has no joint density.
     if (:logscore in req) && !any(ismissing, y)
         ls = try
-            -Float64(logpdf(dist, Float64[y...]))
+            yv = Float64[y...]
+            # Same scoring as the likelihood (e.g. a SklarDist with discrete margins).
+            v = _fast_logpdf(dist, yv)
+            -Float64(v === nothing ? logpdf(dist, yv) : v)
         catch
             missing
         end
@@ -312,7 +315,15 @@ function _compute_residual_metrics(
         cdf_fallback_mc::Int,
         rng::AbstractRNG
     )
-    if y isa AbstractVector
+    if dist isa CoarsedObservedStatesMarkovModel
+        # A set-valued cell is one observation with no fitted value or ordering (#483).
+        @info "get_residuals: fitted values and PIT/quantile/raw/Pearson residuals are undefined for set-valued (coarsed) observations; only logscore is reported." maxlog = 1
+        ls = (:logscore in residual_list) && y isa AbstractVector ? -Float64(logpdf(dist, y)) : missing
+        return (
+            fitted = missing, pit = missing, res_quantile = missing,
+            res_raw = missing, res_pearson = missing, logscore = ls,
+        )
+    elseif y isa AbstractVector
         return _compute_mv_residual_metrics(
             dist, y, residual_list, fitted_stat, randomize_discrete, cdf_fallback_mc, rng
         )
@@ -560,6 +571,9 @@ function get_residuals(
     )
     params = _as_namedtuple(params)
     constants_re = _as_namedtuple(constants_re)
+    _is_posterior_draw_fit(res) || _check_cache_overrides(
+        "get_residuals", cache, params, constants_re, _cache_dm_conflict(res, dm)
+    )
     ode_args = _resolve_fit_kw(res, ode_args, :ode_args, ())
     ode_kwargs = _as_namedtuple(_resolve_fit_kw(res, ode_kwargs, :ode_kwargs, NamedTuple()))
     dm = _get_dm(res, dm)
@@ -873,6 +887,7 @@ function get_residuals(
     params = _as_namedtuple(params)
     constants_re = _as_namedtuple(constants_re)
     ode_kwargs = _as_namedtuple(ode_kwargs)
+    _check_cache_overrides("get_residuals", cache, params, constants_re)
     cache_use = cache
     if cache_use === nothing
         cache_use = build_plot_cache(
@@ -897,7 +912,7 @@ function get_residuals(
     return get_residuals(
         res; dm = dm, cache = cache_use, observables = observables,
         individuals_idx = individuals_idx, obs_rows = obs_rows,
-        x_axis_feature = x_axis_feature, params = params, constants_re = constants_re,
+        x_axis_feature = x_axis_feature,
         cache_obs_dists = cache_obs_dists, residuals = residuals,
         fitted_stat = fitted_stat, randomize_discrete = randomize_discrete,
         cdf_fallback_mc = cdf_fallback_mc, ode_args = ode_args, ode_kwargs = ode_kwargs,
@@ -1067,8 +1082,7 @@ function predict(
         ode_args, ode_kwargs
     )
     df = get_residuals(
-        dm_new; cache = cache, params = NamedTuple(θ), residuals = [:raw],
-        fitted_stat = fitted_stat, constants_re = constants_re,
+        dm_new; cache = cache, residuals = [:raw], fitted_stat = fitted_stat,
         ode_args = ode_args, ode_kwargs = ode_kwargs, kwargs...
     )
     return _prediction_frame(df.id, df.time, df.observable, df.y, df.fitted)
@@ -1302,9 +1316,7 @@ function _predict_marginal(
                     ode_args, ode_kwargs
                 )
                 get_residuals(
-                    dm_new; cache = cache, params = NamedTuple(θ),
-                    residuals = [:raw], fitted_stat = fitted_stat,
-                    constants_re = constants_re,
+                    dm_new; cache = cache, residuals = [:raw], fitted_stat = fitted_stat,
                     ode_args = ode_args, ode_kwargs = ode_kwargs, kwargs...
                 )
             end for s in 1:marginal_draws

@@ -187,11 +187,91 @@ end
     @test abs(g.level) > 1.0e-8
 end
 
+@testset "crossing inside one solver step (#482)" begin
+    # x = sin(t) exceeds 0.99 for 0.28 time units around t = π/2; a step can span it.
+    f!(du, u, p, t) = (du[1] = u[2]; du[2] = -u[1])
+    prob = ODEProblem(f!, [0.0, 1.0], (0.0, 10.0))
+    c = 0.99
+    fired = Ref(false)
+    ref = Ref(0.0)
+    cb = DiscreteCallback(
+        NoLimits._CrossingCondition(1, c, fired), NoLimits._CrossingAffect(1, c, ref, fired);
+        save_positions = (false, false)
+    )
+    sol = solve(prob, Tsit5(); dt = 1.0, adaptive = false, callback = cb)
+    @test fired[]
+    # coarse fixed steps: the root is only as accurate as the step interpolant
+    @test isapprox(ref[], asin(c); atol = 1.0e-2)
+    sol_d = solve(prob, Tsit5(); dt = 1.0, adaptive = false)
+    @test isapprox(NoLimits._crossing_time_from_sol(sol_d, 1, c, 10.0), ref[]; atol = 1.0e-8)
+    @test NoLimits._crossing_time_from_sol(sol_d, 1, 1.01, 10.0) == 10.0
+
+    # A state starting exactly on the level has crossed at t0 in both directions.
+    for v0 in (1.0, -1.0)
+        prob0 = ODEProblem(f!, [0.0, v0], (0.0, 10.0))
+        fired0 = Ref(false)
+        ref0 = Ref(5.0)
+        cb0 = DiscreteCallback(
+            NoLimits._CrossingCondition(1, 0.0, fired0), NoLimits._CrossingAffect(1, 0.0, ref0, fired0);
+            save_positions = (false, false)
+        )
+        solve(prob0, Tsit5(); callback = cb0)
+        @test fired0[] && ref0[] == 0.0
+        @test NoLimits._crossing_time_from_sol(solve(prob0, Tsit5()), 1, 0.0, 10.0) == 0.0
+    end
+end
+
+@testset "crossing inside one solver step is ForwardDiff-exact (#482)" begin
+    # Fixed steps of 0.07: the peak 6.69 near t = 0.1 lies inside the step (0.07, 0.14),
+    # whose end points both stay below the level 6.6, so tc2 comes from the excursion path.
+    dm0 = _excursion_dm(:dense)
+    m = set_solver_config(
+        dm0.model; saveat_mode = :dense, closed_form = :off, alg = Tsit5(),
+        kwargs = (; dt = 0.07, adaptive = false)
+    )
+    dm = DataModel(m, dm0.df; primary_id = :ID, time_col = :t)
+    θ = get_θ0_untransformed(dm.model.fixed.fixed)
+    θ.ka = 20.0
+    θ.ke = 4.0
+    θ.level = 6.6
+    η = ComponentArray(NamedTuple())
+    ind = dm.individuals[1]
+    sol, comp = NoLimits._solve_dense_individual(dm, ind, θ, η)
+    acc = NoLimits._sol_accessors_with_crossings(dm.model, sol, comp, θ, η, ind.const_cov)
+    @test maximum(u[2] for u in sol.u) < θ.level
+    @test 0.07 < acc.tc2 < 0.14
+    tr = get_transform(dm.model.fixed.fixed)
+    itr = get_inverse_transform(dm.model.fixed.fixed)
+    f = θt -> NoLimits.loglikelihood(dm, itr(θt), η; serialization = NoLimits.EnsembleSerial())
+    x = tr(θ)
+    g = ForwardDiff.gradient(f, x)
+    gfd = map(eachindex(x)) do k
+        e = zero(x)
+        e[k] = 1.0e-6
+        (f(x + e) - f(x - e)) / 2.0e-6
+    end
+    @test isapprox(collect(g), gfd; rtol = 1.0e-5)
+    @test abs(g.level) > 1.0e-3
+end
+
 @testset "estimation and plotting crossing values agree" begin
     dm = _crossing_dm()
     θ = get_θ0_untransformed(dm.model.fixed.fixed)
     ηz = NoLimits._default_random_effects_from_dm(dm, NamedTuple(), θ)
     cache = NoLimits._build_ll_cache_single(dm)
+    # x(0) = level: crossed at t0 for rising and falling states, rootvalue 0 (#482)
+    for k in (1.0, -1.0)
+        θ0 = copy(θ)
+        θ0.k = k
+        θ0.level = 0.0
+        ind = dm.individuals[1]
+        pre = NoLimits.calculate_prede(dm.model, θ0, ηz[1], ind.const_cov)
+        acc_ll = NoLimits._ll_solve_de(dm, 1, θ0, ηz[1], cache, pre)
+        sol, comp = NoLimits._solve_dense_individual(dm, ind, θ0, ηz[1])
+        acc_pl = NoLimits._sol_accessors_with_crossings(dm.model, sol, comp, θ0, ηz[1], ind.const_cov)
+        @test acc_ll.tc == 0.0 && acc_pl.tc == 0.0
+        @test acc_ll.rv == 0.0 && acc_pl.rv == 0.0
+    end
     for i in 1:2
         ind = dm.individuals[i]
         pre = NoLimits.calculate_prede(dm.model, θ, ηz[i], ind.const_cov)

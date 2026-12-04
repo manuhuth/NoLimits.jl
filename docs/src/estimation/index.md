@@ -71,8 +71,9 @@ Several keyword arguments are shared across methods (though not all apply to eve
 - `constants`: fix selected fixed effects to known values (specified on the natural, untransformed scale).
 - `constants_re`: fix selected random-effect levels to known values (available for mixed-effects methods only).
 - `penalty`: L2-style parameter penalties (not supported by `MCMC` or `VI`; use `MAP` for penalized estimation instead). In `SAEM` and `MCEM` a penalized parameter is updated numerically, never in closed form, and is not shifted by the automatic centering of additive random effects. A parameter with a finite user `lb`/`ub` is also excluded from that centering, and an `extra_objective` turns the centering off.
-- `ode_args`, `ode_kwargs`: forwarded to the ODE solver during likelihood evaluation.
-- `serialization`: `EnsembleSerial()` or `EnsembleThreads()` for parallel evaluation across individuals.
+- `optim_kwargs` (a method constructor option of `MLE`, `MAP`, `Laplace`, `FOCEI`, `GHQuadrature` and `Pooled`): with finite bounds Optimization.jl wraps an Optim.jl optimizer in `Optim.Fminbox`, so `maxiters`, `reltol` and `abstol` act on the outer barrier rounds, not on the inner iterations.
+- `ode_args`, `ode_kwargs`: extra positional arguments (passed after the algorithm, as in `solve(prob, alg, ode_args...)`) and keyword arguments forwarded to the ODE solver during likelihood evaluation. The solver itself is chosen with `set_solver_config`. A model solved fully in closed form (linear ODE fast path) ignores both.
+- `serialization`: `EnsembleSerial()` or `EnsembleThreads()` for parallel evaluation across individuals. Other ensemble algorithms (`EnsembleDistributed()`, `EnsembleSplitThreads()`) raise an `ArgumentError`.
 - `rng`: random-number generator. The default is a fresh `Xoshiro(42)` per call, so stochastic estimators (`SAEM`, `MCEM`, `MCMC`, `VI`, `Multistart`, mini-batch schedules) give the same result on every run, independent of `Random.seed!`. Pass another `rng` for different draws.
 - `theta_0_untransformed`: custom starting values on the natural (untransformed) scale.
 - `store_data_model`: stores the `DataModel` inside the `FitResult` for use by downstream accessors (default `true`).
@@ -189,6 +190,8 @@ res_laplace_fixed = fit_model(
     constants_re=constants_re,
 )
 ```
+
+A fixed level is conditioned on: it contributes the conditional likelihood of its observations, and its random-effect prior density is no longer added to the objective; only whether the fixed value lies in the support of the random-effect distribution is checked.
 
 ## Fixed-Effects-Only Path
 

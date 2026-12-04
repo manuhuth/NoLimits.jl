@@ -4,6 +4,7 @@ using Distributions
 using Random
 using Lux
 using LinearAlgebra
+using ForwardDiff
 using Optimisers
 using FunctionChains
 using Bijectors
@@ -84,8 +85,60 @@ using Turing: Flat
         [1.0, 2.0]; name = :bad_diag_scale, scale = :identity
     )
 
-    @test_throws ErrorException RealNumber(1.0; name = :bad_prior, prior = :not_a_prior)
+    @test_throws ArgumentError RealNumber(1.0; name = :bad_prior, prior = :not_a_prior)
     @test RealNumber(1.0; name = :ok_prior, prior = Normal()).prior isa Distribution
+
+    @test_throws "parameter a" RealNumber(1.0; name = :a, prior = MvNormal(zeros(2), I))
+    @test_throws ArgumentError RealVector([1.0, 2.0]; prior = MvNormal(zeros(3), I))
+    @test_throws ArgumentError RealVector([1.0]; prior = [MvNormal(zeros(1), I)])
+    @test_throws ArgumentError RealDiagonalMatrix([1.0, 2.0]; prior = Normal())
+    @test_throws ArgumentError ProbabilityVector([0.5, 0.5]; prior = Dirichlet(ones(3)))
+    @test_throws ArgumentError RealPSDMatrix(psd.value; prior = Normal())
+    @test_throws ArgumentError RealPSDMatrix(psd.value; prior = Wishart(4, Matrix(I, 3, 3)))
+    @test_throws ArgumentError RealLiePSDMatrix(psd.value; prior = Normal())
+    @test_throws ArgumentError DiscreteTransitionMatrix(fill(0.5, 2, 2); prior = Normal())
+    @test_throws ArgumentError ContinuousTransitionMatrix(
+        [-1.0 1.0; 1.0 -1.0]; prior = Wishart(4, Matrix(I, 3, 3))
+    )
+
+    priors = [Normal(), LogNormal()]
+    knots = vcat(zeros(3), [0.5], ones(3))
+    fe = @fixedEffects begin
+        v = RealVector(value = [1.0, 1.0], scale = [:identity, :log], prior = priors)
+        sp = SplineParameters(
+            knots = knots, function_name = :S, degree = 2,
+            prior = fill(Normal(), 4)
+        )
+    end
+    θ = NoLimits.get_θ0_untransformed(fe)
+    lp(t) = NoLimits.logprior(fe, t)
+    @test lp(θ) ≈ sum(logpdf.(priors, θ.v)) + sum(logpdf.(Normal(), θ.sp))
+    @test all(isfinite, ForwardDiff.gradient(lp, θ))
+    @test RealDiagonalMatrix([1.0, 2.0]; prior = priors).prior === priors
+    @test RealDiagonalMatrix([1.0, 2.0]; prior = Wishart(4.0, Matrix(1.0I, 2, 2))).prior isa Wishart
+    @test_throws ArgumentError RealDiagonalMatrix([1.0, 2.0]; prior = Wishart(4.0, Matrix(1.0I, 3, 3)))
+    @test RealVector([1.0, 2.0]; prior = Distribution[Normal(), Normal()]).prior isa Vector{Distribution}
+    @test ProbabilityVector([0.5, 0.5]; prior = priors).prior === priors
+    @test_throws ArgumentError SplineParameters(
+        knots; function_name = :S, degree = 2, prior = fill(Normal(), 3)
+    )
+
+    @test_throws ErrorException RealNumber(value = 1.0, lower = 2.0, upper = 3.0)
+    @test_throws ErrorException RealNumber(value = 5.0, scale = :bogus)
+    @test_throws ErrorException RealNumber(value = NaN)
+    @test_throws ErrorException RealPSDMatrix(value = [1.0 2.0; 2.0 1.0])
+    @test_throws ErrorException RealDiagonalMatrix(value = [-1.0])
+    @test RealDiagonalMatrix(value = [1.0]).scale == :log
+    @test_throws "parameter a" (
+        @fixedEffects begin
+            a = RealNumber(value = -1.0, scale = :log)
+        end
+    )
+
+    near_symmetric = [2.0 0.5; nextfloat(0.5, 2) 2.0]
+    @test !issymmetric(near_symmetric)
+    @test RealPSDMatrix(near_symmetric).value == (near_symmetric + near_symmetric') / 2
+    @test_throws "maximum asymmetry" RealPSDMatrix([2.0 0.5; 0.6 2.0])
 end
 
 @testset "NNParameters" begin
@@ -104,17 +157,17 @@ end
     # #405: Float64 weights by default (Lux initialises Float32)
     @test eltype(nn.value) == Float64
     @test eltype(nn.reconstructor(nn.value).layer_1.weight) == Float64
-    @test_throws ErrorException NNParameters(
+    @test_throws ArgumentError NNParameters(
         chain; name = :bad_nn, function_name = :NN2, prior = :not_a_prior
     )
-    @test_throws ErrorException NNParameters(
+    @test_throws ArgumentError NNParameters(
         chain; name = :bad_nn_len, function_name = :NN3, prior = fill(Normal(), n - 1)
     )
     mvn = MvNormal(zeros(n), I)
     nn_mvn = NNParameters(chain; name = :nn_mvn, function_name = :NN4, prior = mvn)
     @test nn_mvn.prior isa Distribution
     bad_mvn = MvNormal(zeros(n - 1), I)
-    @test_throws ErrorException NNParameters(
+    @test_throws ArgumentError NNParameters(
         chain; name = :bad_nn_mvn, function_name = :NN5, prior = bad_mvn
     )
 end
@@ -147,12 +200,12 @@ end
     @test all(isinf, npf.lower)
     @test all(isinf, npf.upper)
     @test length(npf.value) > 0
-    @test_throws ErrorException NPFParameter(2, 3; name = :bad_npf, prior = :not_a_prior)
+    @test_throws ArgumentError NPFParameter(2, 3; name = :bad_npf, prior = :not_a_prior)
     @test_throws ErrorException NPFParameter(0, 3; name = :bad_npf_dim)
     @test_throws ErrorException NPFParameter(2, 0; name = :bad_npf_layers)
     npf0 = NPFParameter(2, 2; name = :npf0)
     n = length(npf0.value)
-    @test_throws ErrorException NPFParameter(
+    @test_throws ArgumentError NPFParameter(
         2, 2; name = :bad_npf_prior_len, prior = fill(Normal(), n - 1)
     )
 
@@ -211,7 +264,7 @@ end
     )
     st0 = SoftTreeParameters(2, 2; name = :st0, function_name = :ST)
     n = length(st0.value)
-    @test_throws ErrorException SoftTreeParameters(
+    @test_throws ArgumentError SoftTreeParameters(
         2, 2; name = :bad_st_prior, function_name = :ST, prior = fill(Normal(), n - 1)
     )
 end

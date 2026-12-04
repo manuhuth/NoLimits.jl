@@ -32,7 +32,7 @@ We use a 3-state setup and separate the components:
 
 - `P_true`: discrete-time transition matrix for one-step transitions.
 - `Q_true`: continuous-time generator matrix for rate-based transitions across arbitrary `dt`.
-- `pi_true`: initial-state distribution at the first observation.
+- `pi_true`: state distribution one transition before the first observation.
 - `B_true`: emission matrix (`state -> observed label probabilities`) for HMM outcomes.
 
 ```julia
@@ -65,8 +65,8 @@ B_true = [
 
 Data is simulated manually:
 
-- initial hidden-state draw from `pi_true`,
-- hidden-state transition draw from `P_true` (or `exp(Q_true*dt)`),
+- pre-observation hidden-state draw from `pi_true`,
+- hidden-state transition before each observation using `P_true` or `exp(Q_true * dt)`,
 - emission draw from state-specific categorical probabilities in `B_true`.
 
 We then fit NoLimits models to this externally generated data.
@@ -74,15 +74,12 @@ We then fit NoLimits models to this externally generated data.
 ```julia
 function simulate_dt_hmm_df(; n_id::Int, n_time::Int, P::AbstractMatrix, pi::AbstractVector, B::AbstractMatrix, rng=Random.default_rng())
     rows = NamedTuple[]
-    K = size(P, 1)
-    y_labels = 1:size(B, 2)
-
     for id in 1:n_id
         z = rand(rng, Categorical(pi))
         for t_idx in 1:n_time
+            z = rand(rng, Categorical(vec(P[z, :])))
             y = rand(rng, Categorical(vec(B[z, :])))
             push!(rows, (ID=id, t=Float64(t_idx - 1), y=y, z_true=z))
-            z = rand(rng, Categorical(vec(P[z, :])))
         end
     end
 
@@ -91,20 +88,17 @@ end
 
 function simulate_ct_hmm_df(; n_id::Int, n_time::Int, Q::AbstractMatrix, pi::AbstractVector, B::AbstractMatrix, dt_choices=[0.25, 0.5, 1.0], rng=Random.default_rng())
     rows = NamedTuple[]
-    K = size(Q, 1)
-
     for id in 1:n_id
         z = rand(rng, Categorical(pi))
         t_now = 0.0
         for t_idx in 1:n_time
             dt = rand(rng, dt_choices)
             t_now += dt
+            Pt = exp(Q * dt)
+            z = rand(rng, Categorical(vec(Pt[z, :])))
 
             y = rand(rng, Categorical(vec(B[z, :])))
             push!(rows, (ID=id, t=t_now, dt=dt, y=y, z_true=z))
-
-            Pt = exp(Q * dt)
-            z = rand(rng, Categorical(vec(Pt[z, :])))
         end
     end
 
@@ -144,7 +138,7 @@ Here the observed outcome is the state label itself (`z_true`). There is no sepa
 ### Parameterization notes
 
 - `DiscreteTransitionMatrix` enforces row-stochasticity (each row sums to one) through an unconstrained internal representation.
-- `ProbabilityVector` ensures the initial-state probabilities stay on the simplex.
+- `ProbabilityVector` keeps `pi0` on the simplex. The first observed state has distribution `transpose(P) * pi0`.
 
 This means optimization can proceed on unconstrained parameters while NoLimits guarantees valid probabilities at every iteration.
 
@@ -203,7 +197,7 @@ This is exactly the Hidden Markov Model (HMM) setting. We therefore combine:
 ### Parameterization notes
 
 - `ContinuousTransitionMatrix` parameterizes a valid generator matrix: off-diagonal entries are non-negative rates and diagonals are derived as minus row sums.
-- `dt` enters as a covariate and determines transition probabilities through `exp(Q * dt)` internally.
+- Each row's `dt` gives the time elapsed since the previous state. The first row uses the interval from the time of `pi0` to the first observation. The model propagates the state distribution across that interval with `exp(Q * dt)`.
 - Emission rows are declared as `ProbabilityVector`s, then used as `Categorical` distributions.
 
 ```julia

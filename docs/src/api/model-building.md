@@ -21,6 +21,16 @@ Macros, parameter types, covariates, random effects, and the `Model` struct itse
 @formulas
 ```
 
+## Threshold Crossings
+
+Deterministic nodes usable inside `@formulas` for time-to-event outcomes defined by an ODE
+state crossing a level.
+
+```@docs
+crossing_time
+crossing_rootval
+```
+
 ## Parameter Types
 
 ```@docs

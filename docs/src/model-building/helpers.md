@@ -24,6 +24,7 @@ end
 - Helper arguments must be simple symbols, optionally typed (e.g., `x` or `x::Float64`).
 - Duplicate helper names within the same block are rejected.
 - An empty block is valid and yields `NamedTuple()`.
+- Helpers may call one another, including recursively. Model values are passed to a helper as arguments.
 - Mutating helper patterns (e.g., in-place array operations) trigger a warning, since some reverse-mode automatic differentiation backends require non-mutating code.
 
 ## Example: Standalone Helper Block

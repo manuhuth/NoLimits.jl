@@ -24,13 +24,14 @@ optimized over the free fixed effects. The plug-in is a function of the fixed ef
 is recomputed at every objective evaluation, so parameters that shift the plug-in (e.g. a
 population mean inside the RE distribution) are estimated.
 
-Only fixed effects with **no detectable likelihood contribution** are automatically held
-constant at their initial values:
+Pooled can hold two kinds of random-effect distribution parameters constant at their
+initial values:
 - *dispersion-only* parameters whose plug-in sensitivity (mean-Jacobian) is zero at the
   start and at jittered probe points, cross-checked against a spread measure (variance /
   IQR) and an end-to-end objective-invariance test;
-- *collinear* parameters whose plug-in effect is redundant given the remaining free
-  parameters at every probe point (e.g. only the ratio of `Beta(α, β)` is identified).
+- *collinear* parameters whose plug-in effect is redundant at every probe point, either
+  with other plug-in parameters (e.g. the shapes of `Beta(α, β)`) or with structural
+  parameters in the outcome distribution (e.g. an additive intercept and RE mean).
 
 The freeze classification is reported in `get_notes(res)`. The RE prior is never
 evaluated.
@@ -416,6 +417,48 @@ function _pooled_stacked_means(dm::DataModel, θ::ComponentArray, strategies)
     return out
 end
 
+_pooled_append_params!(out, x::Real) = push!(out, x)
+function _pooled_append_params!(out, xs::Union{Tuple, AbstractArray})
+    for x in xs
+        _pooled_append_params!(out, x)
+    end
+    return out
+end
+_pooled_append_params!(out, dist::Distribution) =
+    _pooled_append_params!(out, Distributions.params(dist))
+
+# Outcome parameters capture both the structural and plug-in paths, including scale.
+function _pooled_stacked_outcomes(dm::DataModel, θ::ComponentArray, strategies, cache)
+    model = get_model(dm)
+    η = _compute_pooled_etas(dm, θ, strategies)
+    out = eltype(θ)[]
+    obs_rows = get_obs_rows(get_row_groups(dm))
+    for (i, ind) in enumerate(get_individuals(dm))
+        isempty(obs_rows[i]) && continue
+        cc = get_const_cov(ind)
+        sol = nothing
+        if get_de(model) !== nothing
+            pre = calculate_prede(model, θ, η[i], cc)
+            sol = _ll_solve_de(dm, i, θ, η[i], cache, pre)
+            sol === nothing && error("Pooled: could not evaluate the ODE at an identifiability probe.")
+        end
+        vary_rows = cache.vary_cache[i]
+        rowwise = _needs_rowwise_random_effects(dm, i; obs_only = true)
+        observations = get_obs(get_series(ind))
+        for j in eachindex(vary_rows)
+            η_row = _row_random_effects_at(dm, i, j, η[i], rowwise; obs_only = true)
+            outcomes = sol === nothing ?
+                calculate_formulas_obs(model, θ, η_row, cc, vary_rows[j]) :
+                calculate_formulas_obs(model, θ, η_row, cc, vary_rows[j], sol)
+            for col in get_obs_cols(dm)
+                _obs_is_missing(getproperty(observations, col)[j]) && continue
+                _pooled_append_params!(out, getproperty(outcomes, col))
+            end
+        end
+    end
+    return out
+end
+
 # Plug-in values of a single RE across individuals — used to test each RE's
 # strategy for ForwardDiff-safety in isolation.
 function _pooled_stacked_means_single(dm::DataModel, θ::ComponentArray, strategy, ri::Int)
@@ -662,12 +705,35 @@ _pooled_flat(ca) = copyto!(Vector{Float64}(undef, length(ca)), ca)
 # comparisons for nearly-collinear Jacobians.
 function _pooled_block_redundant(Jo::AbstractMatrix, Jn::AbstractMatrix)
     size(Jo, 2) == 0 && return false
-    coef = Jo \ Jn
+    coef = pinv(Jo; rtol = _POOLED_RANK_RTOL) * Jn
     resid = norm(Jn .- Jo * coef)
     return resid <= _POOLED_REDUNDANT_RTOL * max(1.0, norm(Jn))
 end
 
 _pooled_zero_tol(J::AbstractMatrix) = _POOLED_ZERO_RTOL * max(1.0, norm(J))
+
+function _pooled_outcome_jacobians(
+        dm, strategies, cache, probes, axs, inv_transform, candidate_idx, structural_idx
+    )
+    isempty(structural_idx) && return nothing
+    ll_local = cache isa AbstractVector ? first(cache) : cache
+    outcome_stack = θu -> _pooled_stacked_outcomes(dm, θu, strategies, ll_local)
+    idx = vcat(candidate_idx, structural_idx)
+    return try
+        Js = [_pooled_coord_jacobian(outcome_stack, p, axs, inv_transform, idx) for p in probes]
+        all(J -> all(isfinite, J), Js) ? Js : nothing
+    catch err
+        err isa InterruptException && rethrow()
+        # Some outcomes cannot expose numeric parameters to ForwardDiff.
+        nothing
+    end
+end
+
+function _pooled_structurally_redundant(Js, cols, structural_cols)
+    Js === nothing && return false
+    return any(J -> norm(J[:, cols]) > _pooled_zero_tol(J), Js) &&
+        all(J -> _pooled_block_redundant(J[:, structural_cols], J[:, cols]), Js)
+end
 
 # ─── probe points ─────────────────────────────────────────────────────────────────
 
@@ -731,7 +797,7 @@ end
 function _pooled_partition(
         dm::DataModel, method, θ_user_t::ComponentArray,
         inv_transform, constants::NamedTuple, strategies,
-        rng::AbstractRNG
+        rng::AbstractRNG, cache
     )
     model = get_model(dm)
     fe_names = get_names(get_fixed(model))
@@ -740,6 +806,7 @@ function _pooled_partition(
     force_free = Set(method.force_free)
     in_re = [n for n in fe_names if n in re_syms]
     structural_in_re = [n for n in in_re if n in structural]
+    structural_free = [n for n in fe_names if n in structural && !haskey(constants, n)]
     candidates = [
         n
             for n in in_re
@@ -749,7 +816,7 @@ function _pooled_partition(
     base = (;
         candidates = Symbol[], frozen_dispersion = Symbol[], frozen_collinear = Symbol[],
         frozen_inert = Symbol[], frozen_unverified = Symbol[], weakly_identified = Symbol[],
-        structural_in_re = structural_in_re, probe_failed = false,
+        structural_in_re = structural_in_re, structural_free = structural_free, probe_failed = false,
     )
     isempty(candidates) && return base
 
@@ -789,7 +856,7 @@ function _pooled_partition(
             candidates = candidates, frozen_dispersion = copy(candidates),
             frozen_collinear = Symbol[], frozen_inert = Symbol[],
             frozen_unverified = copy(candidates), weakly_identified = Symbol[],
-            structural_in_re = structural_in_re, probe_failed = true,
+            structural_in_re = structural_in_re, structural_free = structural_free, probe_failed = true,
         )
     end
 
@@ -856,12 +923,21 @@ function _pooled_partition(
     # collinearity: greedy redundancy elimination over the remaining candidates
     nonzero = [n for n in candidates if !(n in frozen_dispersion)]
     frozen_collinear = Symbol[]
-    if method.identifiable_only && length(nonzero) > 1
-        kept = copy(nonzero)
-        for n in reverse(nonzero)
-            others = [k for k in kept if k !== n]
+    if method.identifiable_only && !isempty(nonzero)
+        structural_idx = reduce(vcat, (ranges[n] for n in structural_free); init = Int[])
+        Js_outcome = _pooled_outcome_jacobians(
+            dm, strategies, cache, probes, axs, inv_transform, cand_idx, structural_idx
+        )
+        structural_cols = (length(cand_idx) + 1):(length(cand_idx) + length(structural_idx))
+        for n in nonzero
+            _pooled_structurally_redundant(Js_outcome, rel[n], structural_cols) &&
+                push!(frozen_collinear, n)
+        end
+        kept = setdiff(nonzero, frozen_collinear)
+        for n in reverse(kept)
+            others = filter(!=(n), kept)
             isempty(others) && continue
-            cols_o = vcat([collect(rel[k]) for k in others]...)
+            cols_o = reduce(vcat, (rel[k] for k in others); init = Int[])
             redundant = all(J -> _pooled_block_redundant(J[:, cols_o], J[:, rel[n]]), Js)
             if redundant
                 push!(frozen_collinear, n)
@@ -885,7 +961,7 @@ function _pooled_partition(
         candidates = candidates, frozen_dispersion = frozen_dispersion,
         frozen_collinear = frozen_collinear, frozen_inert = frozen_inert,
         frozen_unverified = frozen_unverified, weakly_identified = weakly_identified,
-        structural_in_re = structural_in_re, probe_failed = false,
+        structural_in_re = structural_in_re, structural_free = structural_free, probe_failed = false,
     )
 end
 
@@ -932,7 +1008,7 @@ function _pooled_postfit_violations(
         inv_transform, strategies, ranges,
         candidates::Vector{Symbol},
         frozen_dispersion::Vector{Symbol},
-        frozen_collinear::Vector{Symbol}
+        frozen_collinear::Vector{Symbol}, structural_free, cache
     )
     (isempty(frozen_dispersion) && isempty(frozen_collinear)) && return Symbol[]
     axs = getaxes(θ_hat_t)
@@ -965,8 +1041,15 @@ function _pooled_postfit_violations(
         ]
         cols_k = isempty(kept) ? Int[] : vcat([collect(rel[n]) for n in kept]...)
         Jk = J[:, cols_k]
-        for n in frozen_collinear
-            _pooled_block_redundant(Jk, J[:, rel[n]]) || push!(viol, n)
+        structural_idx = reduce(vcat, (ranges[n] for n in structural_free); init = Int[])
+        structural_cols = (length(cand_idx) + 1):(length(cand_idx) + length(structural_idx))
+        needs_outcome = [n for n in frozen_collinear if !_pooled_block_redundant(Jk, J[:, rel[n]])]
+        isempty(needs_outcome) && return viol
+        Js_outcome = _pooled_outcome_jacobians(
+            dm, strategies, cache, [θhat_vec], axs, inv_transform, cand_idx, structural_idx
+        )
+        for n in needs_outcome
+            _pooled_structurally_redundant(Js_outcome, rel[n], structural_cols) || push!(viol, n)
         end
     end
     return viol
@@ -1092,14 +1175,13 @@ function _fit_pooled(
         dm, θ_user_u, θ_user_t, inv_transform,
         strategies, method.mc_draws, rng
     )
-    part = _pooled_partition(
-        dm, method, θ_user_t, inv_transform, constants,
-        strategies, rng
-    )
-
     cache = build_ll_cache(
         dm; ode_args = ode_args, ode_kwargs = ode_kwargs,
         serialization = serialization, force_saveat = true
+    )
+    part = _pooled_partition(
+        dm, method, θ_user_t, inv_transform, constants,
+        strategies, rng, cache
     )
 
     # data nll with η recomputed from θ — used by verification B (always the
@@ -1154,7 +1236,7 @@ function _fit_pooled(
             strategies, ranges,
             part.candidates,
             frozen_dispersion,
-            frozen_collinear
+            frozen_collinear, part.structural_free, cache
         )
         (isempty(postfit_violations) || method.refreeze_check === :warn) && break
         round == max_rounds && break
@@ -1296,7 +1378,7 @@ function _pooled_solve(
     ub_z = _z_from_θt(ub)
     # Optimisers.jl rules take no box, so bounds become a projection inside the rule.
     opt_use, use_bounds = _bounded_optimizer(method.optimizer, use_bounds, lb_z, ub_z)
-    _probe_forwarddiff_objective(obj, method.adtype, z0)
+    _probe_forwarddiff_objective(obj, method.adtype, z0, method)
     prob = use_bounds ? OptimizationProblem(optf, z0; lb = lb_z, ub = ub_z) :
         OptimizationProblem(optf, z0)
     sol = Optimization.solve(prob, opt_use; method.optim_kwargs...)

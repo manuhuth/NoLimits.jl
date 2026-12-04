@@ -23,7 +23,8 @@ using SciMLBase
 
     hmc_defaults = _TuringExt._mcmc_sampler_defaults(HMC(0.01, 5))
     @test hmc_defaults.n_samples == 1500
-    @test hmc_defaults.n_adapt == 750
+    @test hmc_defaults.n_adapt == 0                     # static HMC does not adapt (#468)
+    @test !_TuringExt._mcmc_is_adaptive(HMC(0.01, 5))
 
     # A non-adaptive sampler must not carry a phantom warmup count: the stored number is
     # what later gets trimmed off the returned chain (#335).
@@ -39,6 +40,12 @@ using SciMLBase
     @test (@test_logs (:warn, r"not used") rs(MH(), fd)) isa MH
     @test _TuringExt._mcmc_is_adaptive(NUTS())
     @test !_TuringExt._mcmc_is_adaptive(MH())
+
+    # Near-miss turing_kwargs keys warn instead of being swallowed by Turing (#495).
+    @test_logs (:warn, r"did you mean n_samples") NoLimits.MCMC(
+        turing_kwargs = (n_sample = 10, n_adapt = 5)
+    )
+    @test_logs NoLimits.MCMC(turing_kwargs = (n_samples = 10, nadapts = 5, thinning = 1))
 end
 
 @testset "MCMC warmup diagnostics describe rows in the chain (#335)" begin
@@ -209,6 +216,85 @@ end
     end
     @test err isa ErrorException
     @test occursin("at least one sampled parameter", sprint(showerror, err))
+
+    # Same when constants_re pins every random-effect level (#480).
+    err_re = try
+        fit_model(
+            fx_re_prior_dm(),
+            NoLimits.MCMC(; turing_kwargs = (n_samples = 2, n_adapt = 1, progress = false));
+            constants = (a = 0.5, σ = 0.3, ω = 0.5),
+            constants_re = (η = Dict(i => 0.1 for i in 1:6),)
+        )
+        nothing
+    catch e
+        e
+    end
+    @test err_re isa ErrorException
+    @test occursin("at least one sampled parameter", sprint(showerror, err_re))
+end
+
+@testset "MCMC rejects inputs Turing would fail on cryptically (#495)" begin
+    dm = fx_nore_prior_dm()
+    # A single NUTS draw without adaptation trips Turing's post-sample hook.
+    @test_throws ArgumentError fit_model(
+        dm, NoLimits.MCMC(; sampler = NUTS(5, 0.3), turing_kwargs = (n_samples = 1, n_adapt = 0))
+    )
+end
+
+@testset "MCMC accepts fixed effects named like the Turing model arguments (#467)" begin
+    model = @Model begin
+        @covariates begin
+            t = Covariate()
+        end
+        @fixedEffects begin
+            dm = RealNumber(0.2, prior = Normal(0.0, 1.0))
+            priors = RealNumber(0.0, prior = Uniform(-1.0, 1.0))
+            cache = RealNumber(0.3, scale = :log, prior = LogNormal(0.0, 0.5))
+            re_meta = RealNumber(0.4, scale = :log, prior = LogNormal(0.0, 0.5))
+        end
+        @randomEffects begin
+            η = RandomEffect(Normal(0.0, re_meta); column = :ID)
+        end
+        @formulas begin
+            y ~ Normal(dm + priors + η, cache)
+        end
+    end
+    d = DataModel(model, fx_re_df(); primary_id = :ID, time_col = :t)
+    res = fit_model(
+        d, NoLimits.MCMC(; sampler = MH(), turing_kwargs = (n_samples = 10, progress = false));
+        rng = MersenneTwister(1)
+    )
+    @test size(NoLimits.get_chain(res), 1) == 10
+
+    # A start outside the prior support cannot be linked by Bijectors (#495).
+    th = NoLimits.get_params(d; scale = :untransformed)
+    th.priors = 5.0
+    err = try
+        fit_model(
+            d, NoLimits.MCMC(; sampler = MH(), turing_kwargs = (n_samples = 10, progress = false));
+            theta_0_untransformed = th
+        )
+        nothing
+    catch e
+        e
+    end
+    @test err isa ArgumentError
+    @test occursin("theta_0_untransformed.priors", sprint(showerror, err))
+end
+
+@testset "MCMC runs several chains via turing_kwargs.n_chains (#495)" begin
+    res = fit_model(
+        fx_nore_prior_dm(),
+        NoLimits.MCMC(;
+            sampler = MH(), turing_kwargs = (n_samples = 10, n_chains = 2, progress = false)
+        );
+        rng = MersenneTwister(1)
+    )
+    @test size(NoLimits.get_chain(res), 3) == 2
+    @test all(isfinite, NoLimits.get_params(res; scale = :untransformed))
+    uq = compute_uq(res; method = :chain, mcmc_draws = 10, rng = MersenneTwister(2))
+    @test get_uq_parameter_names(uq) == [:a, :b, :σ]
+    @test_throws ErrorException NoLimits.MCMC(turing_kwargs = (n_chains = 0,))
 end
 
 @testset "MCMC rejects penalty terms" begin

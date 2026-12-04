@@ -82,7 +82,8 @@ All free fixed effects and random effects must have prior distributions.
 - `sampler`: Turing-compatible sampler. `nothing` (the default) resolves to `NUTS(0.75)`
   once Turing is loaded.
 - `turing_kwargs::NamedTuple = NamedTuple()`: keyword arguments forwarded to `Turing.sample`
-  (e.g. `n_samples`, `n_adapt`).
+  (e.g. `n_samples`, `n_adapt`). `n_chains` (alias `nchains`) runs several chains, with
+  `parallel` (default `MCMCSerial()`, e.g. `MCMCThreads()`) as the ensemble algorithm.
 - `adtype`: automatic-differentiation backend of the default `NUTS(0.75)` sampler. `nothing`
   (the default) keeps Turing's `AutoForwardDiff()`. A gradient-based `sampler` carries its own
   backend; a different `adtype` raises an error.
@@ -109,6 +110,38 @@ function _check_turing_kwargs(what::AbstractString, turing_kwargs)
         (n isa Integer && n >= 0) ||
             error("$what: turing_kwargs.n_adapt must be an integer ≥ 0. Got: $(repr(n))")
     end
+    for k in (:n_chains, :nchains)
+        haskey(turing_kwargs, k) || continue
+        n = turing_kwargs[k]
+        (n isa Integer && n >= 1) ||
+            error("$what: turing_kwargs.$k must be an integer ≥ 1. Got: $(repr(n))")
+    end
+    return nothing
+end
+
+function _edit_distance(a::AbstractString, b::AbstractString)
+    a, b = collect(a), collect(b)
+    d = collect(0:length(b))
+    for i in eachindex(a)
+        prev, d[1] = d[1], i
+        for j in eachindex(b)
+            prev, d[j + 1] = d[j + 1], min(d[j + 1] + 1, d[j] + 1, prev + (a[i] != b[j]))
+        end
+    end
+    return d[end]
+end
+
+# Unknown keys are forwarded to Turing, whose kwargs... swallow them; flag likely typos (#495).
+function _warn_turing_kwargs_typos(what::AbstractString, turing_kwargs, targets, accepted = ())
+    turing_kwargs isa NamedTuple || return nothing
+    for k in keys(turing_kwargs)
+        (k in targets || k in accepted) && continue
+        for t in targets
+            _edit_distance(string(k), string(t)) <= 2 || continue
+            @warn "$what: turing_kwargs key $(k) is not recognised and is passed on unused; did you mean $(t)?"
+            break
+        end
+    end
     return nothing
 end
 
@@ -120,6 +153,9 @@ function MCMC(;
     )
     turing_kwargs = _as_namedtuple(turing_kwargs)
     _check_turing_kwargs("MCMC", turing_kwargs)
+    _warn_turing_kwargs_typos(
+        "MCMC", turing_kwargs, (:n_samples, :n_adapt, :n_chains, :progress), (:nadapts, :nchains)
+    )
     return MCMC(sampler, turing_kwargs, adtype, progress)
 end
 
@@ -278,6 +314,13 @@ end
 function VI(; turing_kwargs = NamedTuple())
     turing_kwargs = _as_namedtuple(turing_kwargs)
     _check_turing_kwargs("VI", turing_kwargs)
+    _warn_turing_kwargs_typos(
+        "VI", turing_kwargs,
+        (
+            :max_iter, :family, :q_init, :algorithm, :adtype, :progress, :show_progress,
+            :convergence_window, :convergence_rtol, :convergence_atol,
+        )
+    )
     return VI(turing_kwargs)
 end
 

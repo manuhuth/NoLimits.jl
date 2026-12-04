@@ -36,7 +36,7 @@ uq_family(::VI) = :chain
                profile_method, profile_scan_width, profile_scan_tol, profile_loss_tol,
                profile_local_alg, profile_max_iter, profile_ftol_abs, profile_kwargs,
                mcmc_method, mcmc_sampler, mcmc_turing_kwargs, mcmc_adtype,
-               mcmc_fit_kwargs, rng) -> UQResult
+               mcmc_fit_kwargs, rng, dm) -> UQResult
 
 Compute uncertainty quantification for the fixed-effect parameters of a fitted model.
 
@@ -95,6 +95,8 @@ Four backends are supported:
   either warns.
 - `mcmc_method`, `mcmc_sampler`, `mcmc_turing_kwargs`, `mcmc_adtype`, `mcmc_fit_kwargs`:
   MCMC backend settings.
+- `dm::Union{Nothing, DataModel} = nothing`: data model for a fit made with
+  `store_data_model = false`; ignored when the fit stores its own.
 - `rng::AbstractRNG = Xoshiro(42)`: random-number generator. A fresh generator with
   this fixed seed is created per call, so repeated calls are reproducible.
 
@@ -136,8 +138,17 @@ function compute_uq(
         mcmc_turing_kwargs::Union{NamedTuple, AbstractDict} = NamedTuple(),
         mcmc_adtype = nothing,
         mcmc_fit_kwargs::Union{NamedTuple, AbstractDict} = NamedTuple(),
-        rng::AbstractRNG = _default_rng()
+        rng::AbstractRNG = _default_rng(),
+        dm::Union{Nothing, DataModel} = nothing
     )
+    # A fit made with store_data_model = false gets its DataModel here (#473).
+    if dm !== nothing && get_data_model(res) === nothing
+        _check_dm_matches_fit(dm, res, "compute_uq")
+        res = FitResult(
+            res.method, res.result, res.summary, res.diagnostics, dm,
+            res.fit_args, res.fit_kwargs
+        )
+    end
     constants = _as_namedtuple(constants)
     constants_re = _as_namedtuple(constants_re)
     penalty = _as_namedtuple(penalty)
@@ -152,8 +163,16 @@ function compute_uq(
     hessian_backend = _as_symbol(hessian_backend)
     profile_method = _as_symbol(profile_method)
     profile_local_alg = _as_symbol(profile_local_alg)
+    for (name, v, allowed) in (
+            ("vcov", vcov, (:auto, :hessian, :sandwich)),
+            ("re_approx", re_approx, (:auto, :focei, :laplace)),
+            ("hessian_backend", hessian_backend, (:auto, :forwarddiff, :fd_gradient)),
+        )
+        v in allowed || error("$(name) must be one of $(allowed). Got :$(v).")
+    end
     level_use = _validate_level(level)
     n_draws >= 1 || error("n_draws must be >= 1.")
+    serialization === nothing || _check_serialization(serialization)
     _validate_uq_options(
         res; fd_abs_step = fd_abs_step,
         fd_rel_step = fd_rel_step, fd_max_tries = fd_max_tries,
@@ -173,6 +192,14 @@ function compute_uq(
         method
     end
     _validate_uq_interval(backend, interval)
+    if backend != :wald
+        for (name, v) in (("vcov", vcov), ("re_approx", re_approx), ("hessian_backend", hessian_backend))
+            v === :auto ||
+                @warn "$(name) = :$(v) is ignored: only method = :wald uses it (resolved backend: :$(backend))."
+        end
+        re_approx_method === nothing ||
+            @warn "re_approx_method is ignored: only method = :wald uses it (resolved backend: :$(backend))."
+    end
 
     # Checked on the resolved backend, before any Hessian is formed (#437).
     dm_w = get_data_model(res)
@@ -288,6 +315,7 @@ function compute_uq(
             level = level_use,
             constants = constants,
             constants_re = constants_re,
+            penalty = penalty,
             ode_args = ode_args,
             ode_kwargs = ode_kwargs,
             serialization = serialization,

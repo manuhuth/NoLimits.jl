@@ -510,7 +510,8 @@ that `Laplace`/`FOCEI`/`GHQuadrature` maximize.
 - `sampler`: Sampler for the E-step. Defaults to `SaemixMH()` (saemix-style 3-kernel MH,
   no Turing overhead). Pass `MH()` or `AdaptiveNoLimitsMH()` for Turing-based samplers.
 - `turing_kwargs::NamedTuple = NamedTuple()`: keyword arguments for `Turing.sample` (only
-  used by Turing-based samplers; ignored by `SaemixMH`).
+  used by Turing-based samplers; ignored by `SaemixMH`). Its `n_samples` is set from
+  `mcmc_steps` (default 80 for Turing samplers); a value given here is ignored.
 - Mini-batching (E-step on a subset of batches per iteration): wrap the method in
   [`MiniBatch`](@ref).
 - `warm_start::Bool = true`: initialize the sampler from the previous iteration's modes.
@@ -580,6 +581,7 @@ that `Laplace`/`FOCEI`/`GHQuadrature` maximize.
   when an EBE mode has a high gradient norm. Disabled by default.
 - `lb`, `ub`: bounds on the transformed fixed-effect scale, or `nothing`. They apply to the
   numeric M-step only, not to closed-form updates (use `builtin_stats = :none` for those).
+  A finite bound on a fixed effect disables the automatic centering of that fixed effect.
 - `precondition::Bool = true`: optimize the scaled offset `z` with
   `θ_transformed = θ0 + s .* z`, so every fit starts at `z = 0` and no coordinate can be
   frozen by an unlucky starting value. `s` is 1 for any coordinate already in log/logit
@@ -764,6 +766,13 @@ function SAEM(;
     isnothing(mcmc_steps) || mcmc_steps >= 1 ||
         error("SAEM: mcmc_steps must be ≥ 1. Got: $mcmc_steps")
     _check_turing_kwargs("SAEM", turing_kwargs)
+    _em_check_options(
+        "SAEM", builtin_stats, maxiters, convergence_window, 50;
+        rtol_theta, atol_theta, rtol_Q, atol_Q
+    )
+    builtin_mean in (:none, :glm) ||
+        throw(ArgumentError("SAEM: builtin_mean must be :none or :glm. Got: $(repr(builtin_mean))"))
+    _em_check_sampler("SAEM", sampler)
     sa_schedule in (:robbins_monro, :two_phase, :custom) ||
         error("SAEM: sa_schedule must be :robbins_monro, :two_phase or :custom. Got: :$sa_schedule")
     sa_schedule !== :custom || sa_schedule_fn !== nothing ||
@@ -844,6 +853,70 @@ mutable struct _SAEMDiagnostics{T}
     n_chains_used::Vector{Int}
     anneal_active::Vector{Bool}
     obsLL_hist::Vector{T}
+end
+
+const _EM_BUILTIN_STATS = (:auto, :closed_form, :gaussian_re, :none)
+
+# Constructor checks shared by SAEM and MCEM (#469).
+function _em_check_options(label, builtin_stats, maxiters, convergence_window, default_window; tols...)
+    builtin_stats in _EM_BUILTIN_STATS ||
+        throw(ArgumentError("$label: builtin_stats must be one of $(join(repr.(_EM_BUILTIN_STATS), ", ")). Got: $(repr(builtin_stats))"))
+    for (k, v) in pairs(tols)
+        # Inf is allowed: it makes the drift test always pass
+        (v isa Real && !isnan(v) && v >= 0) ||
+            throw(ArgumentError("$label: $k must be a number ≥ 0. Got: $(repr(v))"))
+    end
+    # the default window with a short maxiters is a common, deliberate setting
+    convergence_window != default_window && convergence_window > maxiters &&
+        @warn "$label: convergence_window = $convergence_window exceeds maxiters = $maxiters, so the fit cannot stop early."
+    return nothing
+end
+
+# Native samplers, or a Turing sampler once NoLimitsTuringExt is loaded.
+function _em_check_sampler(label, sampler)
+    sampler isa Union{SaemixMH, AdaptiveNoLimitsMH} && return nothing
+    ext = Base.get_extension(@__MODULE__, :NoLimitsTuringExt)
+    ext !== nothing && sampler isa ext.Turing.AbstractMCMC.AbstractSampler && return nothing
+    throw(ArgumentError("$label: sampler must be SaemixMH(), AdaptiveNoLimitsMH() or a Turing.jl sampler such as MH() or NUTS() (requires `using Turing`). Got: $(repr(sampler))"))
+end
+
+# Fit-start check of the user parameter maps against the model (#469).
+function _saem_check_param_maps(dm::DataModel, saem::SAEMOptions, label::String)
+    fixed = get_names(get_fixed(get_model(dm)))
+    re_model = get_random(get_model(dm))
+    re_names = get_re_names(re_model)
+    function check_fixed(opt, target)
+        for s in _saem_collect_target_symbols!(Symbol[], target)
+            s in fixed ||
+                throw(ArgumentError("$label: $opt = :$s is not a fixed effect. Fixed effects: $(join(fixed, ", "))."))
+        end
+        return nothing
+    end
+    for (opt, nt) in (("re_cov_params", saem.re_cov_params), ("re_mean_params", saem.re_mean_params))
+        for (re, target) in pairs(nt)
+            re in re_names ||
+                throw(ArgumentError("$label: $opt has key :$re, which is not a random effect. Random effects: $(join(re_names, ", "))."))
+            check_fixed("$opt.$re", target)
+        end
+    end
+    # A mean target must enter the RE distribution's mean argument.
+    dists = get_re_dist_exprs(re_model)
+    for (re, target) in pairs(saem.re_mean_params)
+        hasproperty(dists, re) || continue
+        ex = getproperty(dists, re)
+        (ex isa Expr && ex.head === :call && length(ex.args) >= 2) || continue
+        syms = Set(_saem_collect_target_symbols!(Symbol[], target))
+        _saem_expr_has_fixed_symbol(ex.args[2], syms) ||
+            @warn "$label: re_mean_params.$re = $(repr(target)) does not appear in the mean of $re's distribution ($(ex.args[2])); its closed-form update is then not a mean estimate."
+    end
+    rv = saem.resid_var_param
+    rv isa NamedTuple ? check_fixed("resid_var_param", rv) :
+        (rv === :σ || check_fixed("resid_var_param", rv))
+    for k in keys(saem.sa_anneal_targets)
+        k in fixed ||
+            throw(ArgumentError("$label: sa_anneal_targets has key :$k, which is not a fixed effect. Fixed effects: $(join(fixed, ", "))."))
+    end
+    return nothing
 end
 
 @inline function _saem_normalize_builtin_stats_mode(mode)
@@ -3769,6 +3842,7 @@ function _saem_resolve_closed_form_config(
         dm::DataModel, saem::SAEMOptions, extra_objective = nothing;
         label::String = "SAEM", penalty::NamedTuple = NamedTuple()
     )
+    _saem_check_param_maps(dm, saem, label)
     fixed_names = get_names(get_fixed(get_model(dm)))
     builtin_stats_mode = _saem_normalize_builtin_stats_mode(saem.builtin_stats)
     resid_var_param = saem.resid_var_param

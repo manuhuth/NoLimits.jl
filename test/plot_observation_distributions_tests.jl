@@ -31,6 +31,13 @@ using Lux
     @test plot_observation_distributions(
         res; individuals_idx = [1, 2], obs_rows = [1, 3], observables = :y
     ) !== nothing
+
+    # an integer that is an ID selects that individual, a position only otherwise (#488)
+    dm_ids = DataModel(model, DataFrames.transform(df, :ID => (x -> x .+ 1) => :ID); primary_id = :ID, time_col = :t)
+    @test NoLimits._resolve_individuals(dm_ids, [2]) == [1]
+    @test NoLimits._resolve_individuals(dm_ids, [3, 1]) == [2, 1]
+    @test NoLimits._resolve_individuals(dm_ids, [false, true]) == [2]
+    @test_throws ErrorException NoLimits._resolve_individuals(dm_ids, [7])
 end
 
 @testset "plot_observation_distributions handles missing selected observation (regression)" begin
@@ -50,6 +57,10 @@ end
     dm = DataModel(model, df; primary_id = :ID, time_col = :t)
     @test plot_observation_distributions(
         dm; individuals_idx = 1, obs_rows = 1, observables = :y
+    ) !== nothing
+    # a user cache with a DataModel is not passed twice
+    @test plot_observation_distributions(
+        dm; cache = build_plot_cache(dm; cache_obs_dists = false), individuals_idx = 1, obs_rows = 1, observables = :y
     ) !== nothing
     res = fit_model(dm, NoLimits.MLE(; optim_kwargs = (maxiters = 2,)))
     @test plot_observation_distributions(

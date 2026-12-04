@@ -53,6 +53,9 @@ end
 _ffnnfw_f32tanh(x::Float64) = Float32(tanh(x))
 _ffnnfw_f32tanh(x) = tanh(x)
 
+struct _FFNNForwardSoftsign end
+(::_FFNNForwardSoftsign)(z) = z / (1 + abs(z))
+
 @testset "FFNN scalar forward pass matches the reference pass" begin
     @testset "shape $(sizes), $(act) -> $(out)" for (sizes, act, out) in (
             ((9, 8, 1), :tanh, :identity),
@@ -79,7 +82,7 @@ _ffnnfw_f32tanh(x) = tanh(x)
     end
 
     @testset "custom callable activation" begin
-        softsign = z -> z / (1 + abs(z))
+        softsign = _FFNNForwardSoftsign()
         net = NoLimits.FFNN((3, 5, 2), softsign, softsign)
         @test NoLimits._ffnn_scalar_ok(net, Float64)
         x, θ = _ffnnfw_inputs(net, 13)
@@ -123,6 +126,9 @@ _ffnnfw_f32tanh(x) = tanh(x)
     end
 
     @testset "network from FFNNParameters" begin
+        @test_throws ArgumentError FFNNParameters((1, 2, 1); function_name = :NN, activation = 3)
+        @test_throws ArgumentError NoLimits.FFNN((1, 2, 1), :tanh, 3)
+
         fe = @fixedEffects begin
             z = FFNNParameters(
                 (9, 8, 1); activation = :tanh, function_name = :NN, seed = 20261104

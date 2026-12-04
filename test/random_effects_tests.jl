@@ -5,6 +5,7 @@ using ForwardDiff
 using LinearAlgebra
 using Lux
 using NoLimits
+using Random: Xoshiro
 
 @testset "RandomEffects macro" begin
     # Macro expansion builds distributions, metadata, and helpers correctly.
@@ -357,4 +358,11 @@ end
     p = params(f)
     @test length(p) == 2
     @test NormalizingPlanarFlow(p...) isa NormalizingPlanarFlow
+
+    rng = Xoshiro(1)
+    for flow in (NormalizingPlanarFlow(1, 2), NormalizingPlanarFlow(1, 2; base_dist = MvTDist(5, zeros(1), ones(1, 1))))
+        η = rand(rng, flow)
+        @test η isa AbstractVector && length(η) == 1
+        @test isfinite(logpdf(Gamma(log1p(abs(η[1])^2) + 1.0e-6, 0.3), 1.0))
+    end
 end

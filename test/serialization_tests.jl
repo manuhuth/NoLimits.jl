@@ -96,6 +96,21 @@ end
     @test get_uq_estimates(u2) ≈ get_uq_estimates(u1)
     @test NoLimits.get_uq_vcov(u2) ≈ NoLimits.get_uq_vcov(u1)
     @test NoLimits.summarize(res2).method == :mle
+
+    res_extra = fit_model(dm, NoLimits.MLE(); extra_objective = θ -> 10 * θ.a^2)
+    mktempdir() do dir
+        path_extra = joinpath(dir, "extra.jld2")
+        @test_logs (:warn, r"extra_objective is omitted") save_fit(path_extra, res_extra)
+        loaded = load_fit(path_extra; dm = dm)
+        @test get_objective(loaded) == get_objective(res_extra)
+        @test_throws r"ArgumentError: .*extra_objective.*omitted" compute_uq(
+            loaded; n_draws = 20, hessian_backend = :forwarddiff
+        )
+        save_fit(path_extra, loaded)
+        @test_throws r"ArgumentError: .*extra_objective.*omitted" compute_uq(
+            load_fit(path_extra; dm = dm); n_draws = 20
+        )
+    end
 end
 
 # ── MLE include_data ──────────────────────────────────────────────────────────
@@ -113,6 +128,10 @@ end
     @test get_objective(res) ≈ get_objective(res2)
     @test NoLimits.get_params(res).untransformed ≈ NoLimits.get_params(res2).untransformed
     @test get_data_model(res2) !== nothing
+    dm_other_model = DataModel(fx_nore_model(), df; primary_id = :ID, time_col = :t)
+    @test_throws r"ArgumentError: .*fixed-effect names" load_fit(path; dm = dm_other_model)
+    dm_other_id = DataModel(model, rename(df, :ID => :PID); primary_id = :PID, time_col = :t)
+    @test_throws r"ArgumentError: .*primary_id" load_fit(path; dm = dm_other_id)
 end
 
 # ── MLE no dm ─────────────────────────────────────────────────────────────────
@@ -183,6 +202,21 @@ end
     end
     @test err isa ArgumentError
     @test occursin("load_fit", sprint(showerror, err))
+
+    df_shifted = transform(df, :ID => (ids -> ids .+ 10) => :ID)
+    dm_shifted = DataModel(model, df_shifted; primary_id = :ID, time_col = :t)
+    @test_throws r"ArgumentError: .*individual IDs" load_fit(path; dm = dm_shifted)
+
+    mktempdir() do dir
+        path_no_data = joinpath(dir, "fit.jld2")
+        save_fit(path_no_data, res)
+        df_more = vcat(df, DataFrame(ID = [4], t = [0.0], y = [1.0]))
+        dm_more = DataModel(model, df_more; primary_id = :ID, time_col = :t)
+        @test_throws r"ArgumentError: .*random-effect batches" load_fit(path_no_data; dm = dm_more)
+        @test_throws r"ArgumentError: .*parent directory does not exist" save_fit(
+            joinpath(dir, "missing", "fit.jld2"), res
+        )
+    end
 end
 
 @testset "save_fit drops closures it cannot load back (F30)" begin
@@ -202,7 +236,11 @@ end
 # ── Pooled ────────────────────────────────────────────────────────────────────
 
 @testset "Serialization SAEM keeps the Louis information (#441)" begin
-    res = fx_saem()
+    # a converged fit: at fx_saem's 2-iteration θ the Louis information is indefinite (#485)
+    res = fit_model(
+        fx_re_dm(), NoLimits.SAEM(; louis_draws = 50, maxiters = 40, progress = false);
+        serialization = _SER, rng = Random.Xoshiro(0)
+    )
     path = tempname() * ".jld2"
     save_fit(path, res)
     res2 = load_fit(path; dm = fx_re_dm())
@@ -284,6 +322,9 @@ end
     @test d2.draws ≈ d1.draws
     iσ = findfirst(==(:σ), d2.names)
     @test all(>(0), d2.draws[:, iσ])
+    u1 = compute_uq(res; n_draws = 20, rng = Xoshiro(1))
+    u2 = compute_uq(res2; n_draws = 20, rng = Xoshiro(1))
+    @test get_uq_estimates(u2) ≈ get_uq_estimates(u1)
 
     # Without a DataModel the model cannot be rebuilt: warn, draws stay linked.
     res3 = @test_logs (:warn, r"linked") match_mode = :any load_fit(path)
@@ -350,6 +391,9 @@ end
     # Write a fake saved object with wrong version
     JLD2.jldsave(path; saved = (; format_version = 999))
     @test_throws ErrorException load_fit(path)
+
+    JLD2.jldsave(path; other = 1)
+    @test_throws r"ArgumentError: .*not a NoLimits fit file" load_fit(path)
 end
 
 # ── Cross-session load (fresh Julia subprocess) ───────────────────────────────

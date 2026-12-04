@@ -332,6 +332,8 @@ function _marginal_obs_dist(
         dist, obs_name::Symbol, marginal::Union{Nothing, Int}, n_marginals::Int;
         fn::AbstractString = "plot_observation_distributions"
     )
+    # pdf(coarsed, [s]) equals the base pmf at s, which is what is drawn (#483).
+    dist isa CoarsedObservedStatesMarkovModel && return dist.base_dist
     marginal === nothing && return dist
     return _obs_marginals_or_throw(fn, obs_name, dist, n_marginals)[marginal]
 end
@@ -503,6 +505,20 @@ function _pred_re_per_individual(dm::DataModel, θ::ComponentArray)
     return η_vec
 end
 
+# compute_shrinkage only warns per skipped random effect; report the first reason (#473).
+function _shrinkage_empty_reason(res::FitResult, dm, constants_re)
+    dm_use = _get_dm(res, dm)
+    constants_re_use = _res_constants_re(res, constants_re)
+    for re in get_re_names(get_random(get_model(dm_use)))
+        try
+            _re_level_values(dm_use, res, re; constants_re = constants_re_use)
+        catch e
+            return "No shrinkage values computed: random effect $(re) was skipped; $(sprint(showerror, e))"
+        end
+    end
+    return "No shrinkage values computed; shrinkage needs scalar random effects whose distribution has an analytic mean and standard deviation."
+end
+
 # Collect (dv, pred[, sigma]) across all non-missing observations. With
 # `want_sigma`, also collects the predictive std and keeps only observations whose
 # std is finite and positive (population-prediction path); without it, only the
@@ -516,6 +532,7 @@ function _collect_series(
     dv_all = Float64[]
     pred_all = Float64[]
     sigma_all = Float64[]
+    n_no_mean = 0
 
     for i in eachindex(get_individuals(dm))
         ind = get_individuals(dm)[i]
@@ -557,7 +574,7 @@ function _collect_series(
             catch
                 NaN
             end
-            isfinite(pred_val) || continue
+            isfinite(pred_val) || (n_no_mean += 1; continue)
             if want_sigma
                 sigma_val = try
                     Float64(std(dist))
@@ -572,6 +589,8 @@ function _collect_series(
             push!(pred_all, pred_val)
         end
     end
+    isempty(dv_all) && n_no_mean > 0 &&
+        error("$(fn): the outcome distribution of :$(obs_name) has no finite mean, so PRED/IPRED are undefined.")
     return dv_all, pred_all, sigma_all
 end
 

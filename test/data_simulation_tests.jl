@@ -6,6 +6,7 @@ using Distributions
 using Random
 using Lux
 using SciMLBase
+using OrdinaryDiffEq
 
 @testset "simulate_data basic" begin
     model = @Model begin
@@ -456,6 +457,38 @@ end
 
     @test :η in propertynames(sim)
     @test any(sim.y .!= df.y)
+    # seeded output does not depend on the serialization (#497)
+    sim_s = simulate_data(dm; rng = MersenneTwister(20), serialization = EnsembleSerial())
+    @test sim_s.y == sim.y
+    # errors in the threaded loop surface unwrapped, as in the serial path (#497)
+    bad = (a = 0.3, σ = -1.0)
+    @test_throws DomainError simulate_data(dm; theta_untransformed = bad, serialization = EnsembleThreads())
+    @test_throws DomainError simulate_data(dm; theta_untransformed = bad)
+    # DataModel validates its serialization like every other entry point (#497)
+    @test_throws ArgumentError DataModel(
+        model, df; primary_id = :ID, time_col = :t, serialization = SciMLBase.EnsembleDistributed()
+    )
+end
+
+@testset "simulate_data dense solve inside an infusion window (#479)" begin
+    # dense output (saveat_mode = :dense) with lazy Vern9 matches Tsit5 inside the infusion
+    df = DataFrame(
+        ID = 1, t = [0.0, 0.5, 0.7, 1.0, 1.3, 2.0], EVID = [0, 1, 0, 0, 0, 0],
+        AMT = [0.0, 5.0, 0.0, 0.0, 0.0, 0.0], RATE = [0.0, 5.0, 0.0, 0.0, 0.0, 0.0],
+        CMT = 1, y = [1.0, missing, 1.0, 1.0, 1.0, 1.0]
+    )
+    ys = map((Tsit5(), Vern9())) do alg
+        m = set_solver_config(
+            fx_ode_model(); alg = alg, saveat_mode = :dense, closed_form = :off,
+            kwargs = (; reltol = 1.0e-12, abstol = 1.0e-12)
+        )
+        dm = DataModel(
+            m, df; primary_id = :ID, time_col = :t, evid_col = :EVID, amt_col = :AMT,
+            rate_col = :RATE, cmt_col = :CMT
+        )
+        collect(skipmissing(simulate_data(dm; rng = MersenneTwister(5)).y))
+    end
+    @test isapprox(ys[1], ys[2]; atol = 1.0e-6)
 end
 
 @testset "simulate_data uses row-specific random effects for varying non-ODE groups" begin

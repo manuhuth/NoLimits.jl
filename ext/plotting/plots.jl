@@ -4,6 +4,8 @@
 # Helpers of this section carry a `_diag_` prefix.
 # =========================================================================================
 
+using NoLimits: _shrinkage_empty_reason
+
 # Logarithmic axis scales: Makie cannot draw non-positive values or `ABLines` on them.
 _diag_is_log(scale) = scale === log10 || scale === log2 || scale === log
 
@@ -247,6 +249,23 @@ function _plot_fits_comparison_impl(
     return _save_plot!(fig, save_path)
 end
 
+const _FITS_COMPARISON_KWARGS = (
+    :dm, :plot_func, :plot_data_points, :observable, :individuals_idx, :x_axis_feature,
+    :shared_x_axis, :shared_y_axis, :ncols, :style, :kwargs_subplot, :kwargs_layout,
+    :save_path, :rng,
+)
+
+# Unsupported keywords used to surface as an internal MethodError (#465).
+function _check_fits_comparison_kwargs(kwargs)
+    bad = [k for k in keys(kwargs) if !(k in _FITS_COMPARISON_KWARGS)]
+    isempty(bad) || throw(
+        ArgumentError(
+            "plot_fits_comparison: unsupported keyword(s) $(join(bad, ", ")) for a collection of fits. Supported: $(join(_FITS_COMPARISON_KWARGS, ", "))."
+        )
+    )
+    return nothing
+end
+
 """
     plot_fits_comparison(res::Union{FitResult, MultistartFitResult}; kwargs...)
                          -> Makie.Figure
@@ -285,12 +304,14 @@ end
 function plot_fits_comparison(results::AbstractVector; kwargs...)
     isempty(results) &&
         error("plot_fits_comparison requires a non-empty vector of fit results.")
+    _check_fits_comparison_kwargs(kwargs)
     labels = ["Model $(i)" for i in eachindex(results)]
     fits = [_as_fit_result_for_plotting(results[i]) for i in eachindex(results)]
     return _plot_fits_comparison_impl(fits, labels; kwargs...)
 end
 
 function plot_fits_comparison(results::NamedTuple; kwargs...)
+    _check_fits_comparison_kwargs(kwargs)
     keys_nt = collect(keys(results))
     isempty(keys_nt) &&
         error("plot_fits_comparison requires a non-empty NamedTuple of fit results.")
@@ -302,6 +323,7 @@ end
 function plot_fits_comparison(results::AbstractDict; kwargs...)
     isempty(results) &&
         error("plot_fits_comparison requires a non-empty Dict of fit results.")
+    _check_fits_comparison_kwargs(kwargs)
     labels = String[]
     fits = FitResult[]
     for (k, v) in pairs(results)
@@ -647,6 +669,7 @@ function plot_shrinkage(
     )
     _check_unit_interval(threshold, "threshold")
     shrink_nt = compute_shrinkage(res; dm = dm, constants_re = constants_re)
+    isempty(shrink_nt) && error(_shrinkage_empty_reason(res, dm, constants_re))
     fig = _shrinkage_figure(
         shrink_nt; threshold = threshold, bar_color = bar_color, style = style,
         kwargs_subplot = kwargs_subplot, kwargs_layout = kwargs_layout
@@ -663,6 +686,9 @@ function _shrinkage_figure(
 
     re_labels = [string(k) for k in keys(shrink_nt)]
     values_pct = [Float64(getfield(v, :shrinkage)) * 100 for v in values(shrink_nt)]
+    finite_pct = filter(isfinite, values_pct)
+    isempty(finite_pct) &&
+        error("Shrinkage is undefined for every random effect: it needs the EBEs of at least 2 individuals (grouping levels).")
     n = length(re_labels)
 
     bar_colors = if bar_color !== nothing
@@ -683,8 +709,8 @@ function _shrinkage_figure(
         AoG.visual(Makie.VLines; linestyle = :dash, linewidth = style.line_width_secondary)
 
     xlim = (
-        min(-2.0, minimum(values_pct) * 1.25 - 2.0),
-        max(maximum(values_pct) * 1.25 + 5.0, threshold * 100 * 1.5),
+        min(-2.0, minimum(finite_pct) * 1.25 - 2.0),
+        max(maximum(finite_pct) * 1.25 + 5.0, threshold * 100 * 1.5),
     )
     post = Any[
         ax -> text!(

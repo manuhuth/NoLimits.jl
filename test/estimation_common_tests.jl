@@ -830,6 +830,12 @@ end
         get_marginal_likelihood(res_g; level = 3, serialization = _INV_SER),
         ml2; rtol = 1.0e-8
     )
+    # Default level :auto starts at the fit's level and refines until two levels agree (#456).
+    ml_auto = @test_logs (:info, r"level = 3") match_mode = :any get_marginal_likelihood(
+        res_g; serialization = _INV_SER
+    )
+    @test isapprox(ml_auto, ml2; rtol = 1.0e-8)
+    @test_throws ArgumentError get_marginal_likelihood(res_g; level = :bogus)
 
     # Laplace: the accessor re-solves the EB modes instead of reusing the fit's, and
     # -½logdet(-H(b*)) is not stationary in b*, so the gap tracks the mode tolerance
@@ -841,11 +847,9 @@ end
         -get_objective(res_l); rtol = 1.0e-6
     )
 
-    # Issue #171: RE levels pinned via `constants_re` are not integrated over, so their
-    # prior density has to be added back. It was dropped, which made the accessor a
-    # conditional likelihood in those levels (its η-derivative lost the -η prior term).
-    # With every level pinned nothing is left to integrate, so the accessor must equal
-    # the complete-data joint at the same values.
+    # RE levels pinned via `constants_re` are conditioned on (#480): with every level
+    # pinned nothing is left to integrate, so the accessor equals the conditional
+    # likelihood, i.e. the complete-data joint without the RE prior density.
     res_c = fx_constre_laplace()      # symbol IDs, so RE levels can be pinned
     dm_c = fx_constre_dm()
     θ_c = NoLimits.get_params(res_c; scale = :untransformed)
@@ -857,7 +861,8 @@ end
         ),
     )
     joint = sum(
-        complete_data_loglikelihood(dm_c, i, θ_c, (; η = re_tab[i, :η_1]))
+        complete_data_loglikelihood(dm_c, i, θ_c, (; η = re_tab[i, :η_1])) -
+            logpdf(Normal(0.0, 0.5), re_tab[i, :η_1])
             for i in 1:length(get_individuals(dm_c))
     )
     @test isapprox(
@@ -1036,8 +1041,8 @@ end
     @test_throws ErrorException NoLimits.SAEM(; louis_draws = 50, sa_schedule = "bad")
     @test_throws ErrorException NoLimits.SAEM(; louis_draws = 50, sa_anneal_schedule = "exponetial")
 
-    l_str = NoLimits.Laplace(; multistart_sampling = "random", nan_recovery = "error")
-    l_sym = NoLimits.Laplace(; multistart_sampling = :random, nan_recovery = :error)
+    l_str = NoLimits.Laplace(; multistart_sampling = "random", nan_recovery = "fd")
+    l_sym = NoLimits.Laplace(; multistart_sampling = :random, nan_recovery = :fd)
     @test l_str.multistart.sampling === l_sym.multistart.sampling
     @test l_str.nan_recovery === l_sym.nan_recovery
 
@@ -1394,6 +1399,9 @@ struct _MBCustomMethod <: NoLimits.FittingMethod end
         @test NL._schedule_batches!(Int[], _MBRecorder(), 5, 1, rng) == [1, 2]
         @test_throws ErrorException NL._schedule_batches!(Int[], "x", 5, 1, rng)
         @test_throws ErrorException NL._schedule_batches!(Int[], 1.5, 5, 1, rng)
+        # a Bool mask or Float indices are rejected, not read as batch 1 (#469)
+        @test_throws ArgumentError NL._schedule_batches!(Int[], (n, it, r) -> trues(n), 5, 1, rng)
+        @test_throws ArgumentError NL._schedule_batches!(Int[], (n, it, r) -> [1.0, 2.0], 5, 1, rng)
     end
 
     @testset "_check_update_schedule" begin
@@ -1559,11 +1567,25 @@ end
     @test occursin("NaN", NL._postfit_descent_problem(f, z -> [NaN, 0.0], [0.2, 0.0], nothing, nothing))
     @test NL._postfit_descent_problem(f, g, [0.2, 0.0], [0.2, -1.0], [2.0e6, 1.0]) isa String
     @test NL._postfit_descent_problem(f, g, [0.2, 0.0], [0.2, -1.0], [0.2, 1.0]) === nothing
+    # Tolerances follow a small common weight scale (#459).
+    fs(z) = 1.0e-9 * (z[1] - 1.0)^2
+    gs(z) = [2.0e-9 * (z[1] - 1.0)]
+    @test NL._postfit_descent_problem(fs, gs, [0.0], nothing, nothing) === nothing
+    @test NL._postfit_descent_problem(fs, gs, [0.0], nothing, nothing; scale = 1.0e-9) isa String
+    dfw = copy(df)
+    dfw.w = fill(1.0e-9, nrow(dfw))
+    dmw = DataModel(model, dfw; primary_id = :ID, time_col = :t, weights = :w)
+    @test NL._weight_scale(dmw) ≈ 1.0e-9
+    @test NL._weight_scale(dm) == 1.0
+    @test_logs (:warn, r"weights are below 1e-6") NL._warn_small_weights(dmw)
 
     # Zero iterations (e.g. a NaN gradient at the start) is not convergence for a
     # gradient-based optimizer; derivative-free optimizers and unconverged fits are untouched.
     @test (@test_logs (:warn, r"zero iterations") NL._postfit_converged(true, "Laplace", dm, lbfgs; niter = 0)) === false
     @test NL._postfit_converged(true, "Laplace", dm, OptimizationOptimJL.NelderMead(); niter = 0) === true
+    # Under a box NelderMead runs inside Fminbox and can stop early: probe it (#492).
+    @test (@test_logs (:warn, r"still decreases") NL._postfit_converged(true, "MLE", dm, OptimizationOptimJL.NelderMead(); f = f, g = g, z = [0.2, 0.0], lb = [-1.0e7, -1.0], ub = [1.0e7, 1.0])) === false
+    @test NL._postfit_converged(true, "MLE", dm, OptimizationOptimJL.NelderMead(); f = f, g = g, z = [0.2, 0.0]) === true
     @test NL._postfit_converged(false, "Laplace", dm, lbfgs; niter = 0) === false
     @test NL._postfit_converged(missing, "Laplace", dm, lbfgs; niter = 0) === missing
     # A start that already is the optimum takes zero iterations and is converged.
@@ -1619,6 +1641,32 @@ end
     for M in (NL.Laplace(), NL.FOCEI(), NL.SAEM())
         @test_throws "does not support discrete random-effect" fit_model(dm_pois, M)
     end
+
+    # Unsupported fit_model keywords are named up front, not a raw MethodError (#465).
+    @test_throws r"unsupported keyword .optim_kwargs. for Laplace.*constructor" fit_model(
+        dm, NL.Laplace(); optim_kwargs = (; maxiters = 5)
+    )
+    @test_throws r"unsupported keyword .bogus. for GHQuadrature" fit_model(
+        dm, NL.GHQuadrature(level = 2); bogus = 1
+    )
+    # Multistart checks before any start runs
+    @test_throws r"unsupported keyword .bogus. for Laplace" fit_model(
+        NL.Multistart(n_draws_requested = 2, n_draws_used = 2), dm, NL.Laplace(); bogus = 1
+    )
+    @test_throws r"unsupported keyword .constant. for MLE" fit_model(
+        dm, NL.MLE(); constant = (a = 1.0,)
+    )
+    @test_throws r"MLE does not support .constants_re." fit_model(
+        dm, NL.MLE(); constants_re = (η = Dict(1 => 0.5),)
+    )
+    # Unsupported ensembles are rejected instead of running serially (#497).
+    @test_throws r"EnsembleSplitThreads.*not supported" fit_model(
+        dm, NL.Laplace(); serialization = SciMLBase.EnsembleSplitThreads()
+    )
+    @test_throws r"fold_serialization" NL.fit_cv(
+        NL.cross_validate(dm, 2), NL.Laplace();
+        fold_serialization = SciMLBase.EnsembleSplitThreads()
+    )
 end
 
 @testset "NaN outer gradient from a truncated RE is not reported as converged" begin
@@ -1646,6 +1694,30 @@ end
         end
     end
     dm = DataModel(model, df; primary_id = :ID, time_col = :t)
-    r = @test_logs (:warn, r"zero iterations") match_mode = :any fit_model(dm, NoLimits.Laplace())
-    @test NoLimits.get_converged(r) === false
+    # Distributions' normalizer of the Inf-truncation has NaN Dual partials; _logpdf_ad
+    # uses the finite bound only, so the GHQ gradient is finite and matches differences.
+    θ0 = NoLimits.get_params(dm; scale = :untransformed)
+    gq(x) = NoLimits.ghq_marginal(dm, ComponentArray(x, getaxes(θ0)); level = 3)
+    g = ForwardDiff.gradient(gq, collect(θ0))
+    h = 1.0e-6
+    gfd = [(gq(collect(θ0) .+ h .* (1:2 .== k)) - gq(collect(θ0) .- h .* (1:2 .== k))) / (2h) for k in 1:2]
+    @test all(isfinite, g)
+    @test g ≈ gfd rtol = 1.0e-5
+    r = fit_model(dm, NoLimits.GHQuadrature(level = 3))
+    @test NoLimits.get_iterations(r) > 0
+    @test NoLimits.get_params(r; scale = :untransformed).κ != 4.0
+    # A failed fit that never left its start is not returned silently.
+    opt = NoLimits.GHQuadrature().optimizer
+    @test (@test_logs (:warn, r"zero iterations") NoLimits._postfit_converged(false, "GHQuadrature", dm, opt; niter = 0, g = z -> [NaN], z = [0.0])) === false
+    @test (@test_logs (:warn, r"zero iterations") match_mode = :any NoLimits._postfit_converged(true, "Laplace", dm, opt; niter = 0, g = z -> [NaN], z = [0.0])) === false
+    # the non-finite-fit warning names bounded-support random effects (#478)
+    θu = NoLimits.get_params(r; scale = :untransformed)
+    @test NoLimits._bounded_support_res(dm, θu) == [:z]
+    @test (@test_logs (:warn, r"Random effect\(s\) z have bounded support") NoLimits._warn_nonfinite_fit(dm, θu, "Laplace")) === nothing
+end
+
+# NewtonInner stops on x_abstol with gradients near 1e-7; that must not warn (#471).
+@testset "EBE gradient warning threshold" begin
+    @test !NoLimits._ebe_grad_exceeds([2.6e-7, 0.0], 1.0e-8)
+    @test NoLimits._ebe_grad_exceeds([0.0, 1.0e-5], 1.0e-8)
 end

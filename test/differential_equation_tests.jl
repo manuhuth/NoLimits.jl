@@ -100,6 +100,7 @@ end
 @testset "DifferentialEquation accessors" begin
     de = @DifferentialEquation begin
         s(t) = a + x1
+        doubled(t) = 2 * s(t)
         D(x1) ~ a * x1
         D(y1) ~ s(t) + 1
     end
@@ -119,6 +120,7 @@ end
     @test accessors.x1(0.5) == 1.5
     @test accessors.y1(0.5) == 2.5
     @test accessors.s(0.5) == 3.5
+    @test accessors.doubled(0.5) == 7.0
 end
 
 @testset "DifferentialEquation derived signal validation" begin
@@ -131,8 +133,19 @@ end
     @test_throws "Write differential equations with `~`" @eval @DifferentialEquation begin
         D(x1) = -a * x1
     end
-    @test_throws "the names u and du are reserved" @eval @DifferentialEquation begin
-        D(x1) ~ -u * x1
+    for rhs in (:(-u * x1), :(-du * x1), :(-ξ * x1), :(-u.cc * x1))
+        @test_throws "the names u, du and ξ are reserved" @eval @DifferentialEquation begin
+            D(x1) ~ $rhs
+        end
+    end
+    @test_throws "derived signal s2 references s1, which is defined later" @eval @DifferentialEquation begin
+        D(x1) ~ -a * x1
+        s2(t) = 2 * s1(t)
+        s1(t) = a * x1
+    end
+    @test_throws "derived signal s1 references itself" @eval @DifferentialEquation begin
+        D(x1) ~ -a * x1
+        s1(t) = s1(t) + 1
     end
 end
 

@@ -1194,6 +1194,67 @@ end
     @test !m_w.unbounded
 end
 
+@testset "ghq_marginal with the EB mode on the support boundary (#456)" begin
+    # Data below the Exponential RE's support put the b-space modes at 0; the transport
+    # mode search warm-started there stalled at u ≈ -28 and the marginal was > 10 nats off.
+    rng = MersenneTwister(4561)
+    n_id, n_obs = 6, 4
+    ids = repeat(1:n_id, inner = n_obs)
+    yobs = 1.5 .* rand(rng, Exponential(0.5), n_id)[ids] .- 0.5 .+
+        0.4 .* randn(rng, n_id * n_obs)
+    df = DataFrame(ID = ids, t = repeat(1.0:n_obs, n_id), y = yobs)
+    dm = DataModel(_GHQ_EXP_MODEL, df; primary_id = :ID, time_col = :t)
+    θ = ComponentArray(a = 1.5, σ = 0.4, θ = 0.5)
+    grid = range(0.0, 14 * θ.θ; length = 20_001)
+    brute = sum(1:n_id) do i
+        lv = [
+            sum(logpdf.(Normal.(θ.a * x, θ.σ), yobs[ids .== i])) +
+                logpdf(Exponential(θ.θ), x) for x in grid
+        ]
+        m = maximum(lv)
+        e = exp.(lv .- m)
+        m + log((sum(e) - (e[1] + e[end]) / 2) * step(grid))
+    end
+    # the integrand is kinked at the boundary, so the rule converges slowly (0.07 nats at
+    # level 9, 0.01 at 25); before the fix the error was > 10 nats at every level
+    @test NoLimits.ghq_marginal(dm, θ; level = 9) ≈ brute atol = 0.1
+    @test NoLimits.ghq_marginal(dm, θ; level = 25) ≈ brute atol = 2.0e-2
+end
+
+const _GHQ_GAMMA_DECAY_MODEL = @Model begin
+    @fixedEffects begin
+        a = RealNumber(2.0, scale = :log)
+        b = RealNumber(1.0, scale = :log)
+        σ = RealNumber(0.3, scale = :log)
+    end
+    @covariates begin
+        t = Covariate()
+    end
+    @randomEffects begin
+        η = RandomEffect(Gamma(a, b); column = :ID)
+    end
+    @formulas begin
+        y ~ Normal(η * exp(-0.3 * t), σ)
+    end
+end
+
+@testset "GHQuadrature leaves the start: EB warm starts only from accepted iterates (#456)" begin
+    # Warm starts from a far rejected trial made every backtracked trial near the start
+    # fail Armijo; the fit returned the start values with retcode Failure.
+    n = 20
+    df0 = DataFrame(ID = repeat(1:n, inner = 4), t = repeat([0.0, 1, 2, 4], n), y = 0.0)
+    dm0 = DataModel(_GHQ_GAMMA_DECAY_MODEL, df0; primary_id = :ID, time_col = :t)
+    sim = simulate_data(dm0; rng = MersenneTwister(5))
+    dm = DataModel(_GHQ_GAMMA_DECAY_MODEL, sim; primary_id = :ID, time_col = :t)
+    θ0 = ComponentArray(a = 2.0, b = 1.0, σ = 0.3)
+    r = fit_model(
+        dm, GHQuadrature(optim_kwargs = (; maxiters = 60)); theta_0_untransformed = θ0
+    )
+    p = NoLimits.get_params(r; scale = :untransformed)
+    @test maximum(abs, collect(p) .- collect(θ0)) > 1.0e-3
+    @test NoLimits.get_converged(r)
+end
+
 # ── Mini-batching over RE batches (#281) ─────────────────────────────────────
 
 struct _GHQMBRec

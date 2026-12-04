@@ -151,27 +151,29 @@ A scalar real-valued fixed-effect parameter block.
   and to `a` for `Logit(a, b)`, `0` for `:logit`).
 - `upper::Real = Inf`: upper bound on the natural scale (defaults to `b` for `Logit(a, b)`, `1`
   for `:logit`).
-- `prior = Priorless()`: prior distribution (`Distributions.Distribution`) or `Priorless()`.
+- `prior = Priorless()`: a univariate distribution or `Priorless()`.
   If left `Priorless()` while BOTH `lower` and `upper` are explicitly finite, the prior
   defaults to `Uniform(lower, upper)` on the natural scale. The `EPSILON` lower auto-applied
   for `scale=:log` does NOT count as explicit and does not trigger this.
 - `calculate_se::Bool = true`: whether to include this parameter in standard-error calculations.
 """
-Base.@kwdef struct RealNumber{T <: Real} <: AbstractParameterBlock
-    name::Symbol = :unnamed
+struct RealNumber{T <: Real} <: AbstractParameterBlock
+    name::Symbol
     value::T
-    scale::_ScaleKind = :identity
-    lower::T = -Inf
-    upper::T = Inf
-    prior = Priorless()
-    calculate_se::Bool = true
+    scale::_ScaleKind
+    lower::T
+    upper::T
+    prior
+    calculate_se::Bool
 end
+
+RealNumber(; value, kwargs...) = RealNumber(value; kwargs...)
 
 function RealNumber(
         value::Real; name::Symbol = :unnamed, scale::_ScaleKind = :identity,
         lower::Real = -Inf, upper::Real = Inf, prior = Priorless(), calculate_se::Bool = true
     )
-    _check_prior(prior, name)
+    _check_scalar_prior(prior, name)
     isfinite(value) ||
         error("Invalid initial value for parameter $(name). Expected a finite number; got $(value).")
     explicit_bounds = isfinite(lower) && isfinite(upper)
@@ -217,23 +219,25 @@ A vector of real-valued fixed-effect parameters with per-element scale options.
 - `lower`: lower bounds per element. Defaults to `-Inf` (`EPSILON` for `:log` elements, the
   domain edge `a` for `Logit(a, b)` and `0` for `:logit` elements).
 - `upper`: upper bounds per element. Defaults to `Inf` (`b` for `Logit(a, b)`, `1` for `:logit`).
-- `prior = Priorless()`: a `Distributions.Distribution`, a `Vector{Distribution}` of
-  matching length, or `Priorless()`. If left `Priorless()` while at least one element has
+- `prior = Priorless()`: a multivariate distribution, a vector of univariate distributions
+  of matching length, or `Priorless()`. If left `Priorless()` while at least one element has
   BOTH an explicitly finite `lower` and `upper`, the prior defaults to a product
   distribution: each explicitly bounded element gets `Uniform(lower, upper)` (natural scale)
   and every other element gets an improper flat prior `Flat` (logpdf ≡ 0 over ℝ).
   The `EPSILON` lower auto-applied for `:log` elements does NOT count as explicit.
 - `calculate_se::Bool = true`: whether to include this parameter in standard-error calculations.
 """
-Base.@kwdef struct RealVector{T <: Real, VT <: AbstractVector{T}} <: AbstractParameterBlock
-    name::Symbol = :unnamed
+struct RealVector{T <: Real, VT <: AbstractVector{T}} <: AbstractParameterBlock
+    name::Symbol
     value::VT
-    scale::Vector{_ScaleKind} = _ScaleKind[:identity for _ in value]
-    lower::VT = fill(-Inf, length(value))
-    upper::VT = fill(Inf, length(value))
-    prior = Priorless()
-    calculate_se::Bool = true
+    scale::Vector{_ScaleKind}
+    lower::VT
+    upper::VT
+    prior
+    calculate_se::Bool
 end
+
+RealVector(; value, kwargs...) = RealVector(value; kwargs...)
 
 function RealVector(
         value::AbstractVector{<:Real};
@@ -244,7 +248,7 @@ function RealVector(
         prior = Priorless(),
         calculate_se::Bool = true
     )
-    _check_prior(prior, name)
+    _check_nn_prior(prior, name, length(value))
     # The docstring allows a single Symbol for `scale`; broadcasting it here keeps that
     # promise instead of failing with `no method matching iterate(::Symbol)` (#221).
     scale isa _ScaleKind && (scale = fill(scale, length(value)))
@@ -319,45 +323,46 @@ automatically satisfied.
 - `name::Symbol = :unnamed`: parameter name (injected automatically by `@fixedEffects`).
 - `scale::Symbol = :cholesky`: reparameterization. Must be one of `PSD_SCALES`
   (`:cholesky`, `:expm`).
-- `prior = Priorless()`: a `Distributions.Distribution` (e.g. `Wishart`) or `Priorless()`.
+- `prior = Priorless()`: a matrix-variate distribution (e.g. `Wishart`) of matching size or `Priorless()`.
 - `calculate_se::Bool = false`: whether to include this parameter in standard-error calculations.
 """
-Base.@kwdef struct RealPSDMatrix{T <: Real, MT <: AbstractMatrix{T}} <:
+struct RealPSDMatrix{T <: Real, MT <: AbstractMatrix{T}} <:
     AbstractParameterBlock
-    name::Symbol = :unnamed
+    name::Symbol
     value::MT
-    scale::Symbol = :cholesky
-    prior = Priorless()
-    calculate_se::Bool = false
+    scale::Symbol
+    prior
+    calculate_se::Bool
 end
 
-function _is_psd(mat::AbstractMatrix{<:Real}; atol::Real = EPSILON)
-    issymmetric(mat) || return false
-    vals = eigen(Symmetric(mat)).values
-    return minimum(vals) >= -atol
-end
+RealPSDMatrix(; value, kwargs...) = RealPSDMatrix(value; kwargs...)
 
-# Why a matrix failed `_is_psd`. `eigen` runs only on input it cannot throw on, so the
-# diagnostic cannot pre-empt itself (#313).
-function _psd_reject_reason(v::AbstractMatrix{<:Real})
+function _validated_psd_value(v::AbstractMatrix{<:Real}, name::Symbol)
+    msg = "Invalid initial value for parameter $(name). Expected symmetric positive semi-definite matrix"
     size(v, 1) == size(v, 2) ||
-        return "got a non-square $(size(v, 1))x$(size(v, 2)) matrix"
-    all(isfinite, v) || return "got a matrix with non-finite entries"
-    issymmetric(v) || return "got a non-symmetric matrix"
-    return "got matrix with min eigenvalue $(minimum(eigen(Symmetric(v)).values))"
+        error("$(msg); got a non-square $(size(v, 1))x$(size(v, 2)) matrix.")
+    isempty(v) && error("$(msg); got an empty matrix.")
+    all(isfinite, v) || error("$(msg); got a matrix with non-finite entries.")
+    if !issymmetric(v)
+        vt = transpose(v)
+        isapprox(v, vt; rtol = sqrt(eps(Float64))) ||
+            error("$(msg); got a non-symmetric matrix with maximum asymmetry $(maximum(abs, v - vt)).")
+        v = v / 2 + vt / 2
+    end
+    λmin = eigmin(Symmetric(v))
+    λmin >= -EPSILON || error("$(msg); got matrix with min eigenvalue $(λmin).")
+    return v
 end
 
 function RealPSDMatrix(
         value::AbstractMatrix{<:Real}; name::Symbol = :unnamed,
         scale::Symbol = :cholesky, prior = Priorless(), calculate_se::Bool = false
     )
-    _check_prior(prior, name)
+    _check_matrix_prior(prior, name, size(value))
     scale in PSD_SCALES ||
         error("Invalid scale for parameter $(name). Expected one of $(PSD_SCALES); got $(scale).")
     T = eltype(value) <: AbstractFloat ? eltype(value) : Float64
-    v = T.(value)
-    _is_psd(v) ||
-        error("Invalid initial value for parameter $(name). Expected symmetric positive semi-definite matrix; $(_psd_reject_reason(v)).")
+    v = _validated_psd_value(T.(value), name)
     return RealPSDMatrix{T, typeof(v)}(name, v, scale, prior, calculate_se)
 end
 
@@ -406,8 +411,8 @@ initial values. The transformed (optimizer) vector then contains only the free
   `0.0` (unbounded below) and `eigenvalue_upper` to `Inf` (unbounded above).
 - `name::Symbol = :unnamed`: parameter name (injected automatically by `@fixedEffects`).
 - `scale::Symbol = :lie`: reparameterization. Must be in `LIE_PSD_SCALES` (`:lie`).
-- `prior = Priorless()`: a matrix-variate `Distributions.Distribution` (e.g.
-  `InverseWishart`) evaluated on the natural-scale matrix, or `Priorless()`.
+- `prior = Priorless()`: a matrix-variate distribution (e.g. `InverseWishart`) of matching size,
+  evaluated on the natural-scale matrix, or `Priorless()`.
 - `calculate_se::Bool = false`: whether to include this parameter in standard-error
   calculations.
 """
@@ -478,15 +483,13 @@ function RealLiePSDMatrix(
         eigenvalue_lower = 0.0, eigenvalue_upper = Inf, blocks = nothing,
         fix_eigenvalues = Int[]
     )
-    _check_prior(prior, name)
+    _check_matrix_prior(prior, name, size(value))
     scale in LIE_PSD_SCALES ||
         error("Invalid scale for parameter $(name). Expected one of $(LIE_PSD_SCALES); got $(scale).")
     size(value, 1) == size(value, 2) ||
         error("Invalid value for parameter $(name). Expected a square matrix; got size $(size(value)).")
     T = eltype(value) <: AbstractFloat ? eltype(value) : Float64
-    v = T.(value)
-    _is_psd(v) ||
-        error("Invalid initial value for parameter $(name). Expected symmetric positive semi-definite matrix; $(_psd_reject_reason(v)).")
+    v = _validated_psd_value(T.(value), name)
     lo, up = _normalize_eig_bounds(eigenvalue_lower, eigenvalue_upper, size(v, 1), name)
     blk, fixed = _normalize_lie_structure(blocks, fix_eigenvalues, size(v, 1), name)
     blocks !== nothing && _validate_block_diagonal(v, blk, name)
@@ -542,23 +545,30 @@ log scale.
 # Keyword Arguments
 - `name::Symbol = :unnamed`: parameter name (injected automatically by `@fixedEffects`).
 - `scale::Symbol = :log`: reparameterization. Must be in `DIAGONAL_SCALES` (`:log`).
-- `prior = Priorless()`: a `Distributions.Distribution` or `Priorless()`.
+- `prior = Priorless()`: `Priorless()`, a multivariate distribution, or a vector of univariate
+  distributions matching the number of diagonal entries, or an `n x n` matrix-variate
+  distribution evaluated on the diagonal matrix.
 - `calculate_se::Bool = false`: whether to include this parameter in standard-error calculations.
 """
-Base.@kwdef struct RealDiagonalMatrix{T <: Real, VT <: AbstractVector{T}} <:
+struct RealDiagonalMatrix{T <: Real, VT <: AbstractVector{T}} <:
     AbstractParameterBlock
-    name::Symbol = :unnamed
+    name::Symbol
     value::VT
-    scale::Symbol = :identity
-    prior = Priorless()
-    calculate_se::Bool = false
+    scale::Symbol
+    prior
+    calculate_se::Bool
 end
+
+RealDiagonalMatrix(; value, kwargs...) = RealDiagonalMatrix(value; kwargs...)
 
 function RealDiagonalMatrix(
         value::AbstractVector{<:Real}; name::Symbol = :unnamed,
         scale::Symbol = :log, prior = Priorless(), calculate_se::Bool = false
     )
-    _check_prior(prior, name)
+    # A matrix-variate prior is scored on the n x n diagonal matrix (#168).
+    prior isa MatrixDistribution ?
+        _check_matrix_prior(prior, name, (length(value), length(value))) :
+        _check_nn_prior(prior, name, length(value))
     scale in DIAGONAL_SCALES ||
         error("Invalid scale for parameter $(name). Expected one of $(DIAGONAL_SCALES); got $(scale).")
     T = eltype(value) <: AbstractFloat ? eltype(value) : Float64
@@ -619,22 +629,24 @@ the fixed-effects `ComponentArray`.
 - `name::Symbol = :unnamed`: parameter name (injected automatically by `@fixedEffects`).
 - `function_name::Symbol`: the name used to call the network in model blocks.
 - `seed::Integer = 0`: random seed for initializing the network parameters.
-- `prior = Priorless()`: `Priorless()`, a `Vector{Distribution}` of length equal to
-  the number of parameters, or a multivariate `Distribution` with matching `length`.
+- `prior = Priorless()`: `Priorless()`, a vector of univariate distributions, or a multivariate
+  distribution matching the number of parameters.
 - `calculate_se::Bool = false`: whether to include this parameter in standard-error calculations.
 """
-Base.@kwdef struct NNParameters{T <: Real, VT <: AbstractVector{T}, C, R} <:
+struct NNParameters{T <: Real, VT <: AbstractVector{T}, C, R} <:
     AbstractParameterBlock
-    name::Symbol = :unnamed
+    name::Symbol
     function_name::Symbol
     chain::C
     value::VT
     reconstructor::R
-    lower::VT = fill(-Inf, length(value))
-    upper::VT = fill(Inf, length(value))
-    prior = Priorless()
-    calculate_se::Bool = false
+    lower::VT
+    upper::VT
+    prior
+    calculate_se::Bool
 end
+
+NNParameters(; chain, kwargs...) = NNParameters(chain; kwargs...)
 
 # Both backends' constructors live in package extensions (NoLimitsLuxExt,
 # NoLimitsSimpleChainsExt): the struct is generic in the chain type, only building one
@@ -683,24 +695,27 @@ base distribution. Parameters are stored as a flat real vector.
   Can be any continuous multivariate distribution (e.g. `MvTDist(3, zeros(1), ones(1,1))`).
   For ForwardDiff compatibility, `MvNormal` base distributions are automatically re-parameterized
   with the correct element type; other distributions are used as-is.
-- `prior = Priorless()`: `Priorless()`, a `Vector{Distribution}`, or a multivariate `Distribution`.
+- `prior = Priorless()`: `Priorless()`, a vector of univariate distributions, or a multivariate
+  distribution matching the number of parameters.
 - `calculate_se::Bool = false`: whether to include this parameter in standard-error calculations.
 """
-Base.@kwdef struct NPFParameter{T <: Real, VT <: AbstractVector{T}, R, BD} <:
+struct NPFParameter{T <: Real, VT <: AbstractVector{T}, R, BD} <:
     AbstractParameterBlock
-    name::Symbol = :unnamed
+    name::Symbol
     n_input::Int
     n_layers::Int
-    seed::Int = 0
-    init::Function = x -> sqrt((1 / n_input)) .* x
+    seed::Int
+    init::Function
     value::VT
     reconstructor::R
     base_dist::BD
-    lower::VT = fill(-Inf, length(value))
-    upper::VT = fill(Inf, length(value))
-    prior = Priorless()
-    calculate_se::Bool = false
+    lower::VT
+    upper::VT
+    prior
+    calculate_se::Bool
 end
+
+NPFParameter(; n_input, n_layers, kwargs...) = NPFParameter(n_input, n_layers; kwargs...)
 
 function NPFParameter(
         n_input::Integer, n_layers::Integer; name::Symbol = :unnamed, seed::Integer = 0,
@@ -759,34 +774,36 @@ are initialized to zero. Inside model blocks the spline is evaluated as
 - `knots::AbstractVector{<:Real}`: B-spline knot vector (including boundary knots). Use
   clamped knots, repeating each boundary knot `degree + 1` times, e.g.
   `vcat(zeros(d), collect(range(0.0, 1.0; length = 4)), ones(d))` for degree `d`. With
-  unclamped (evenly spaced) knots the basis sums to less than one near `knots[1]` and the
-  spline misbehaves over much of the knot range.
+  unclamped knots the spline evaluates the partial B-spline sum near either end of the knot
+  range, where the basis functions may sum to less than one.
 
 # Keyword Arguments
 - `name::Symbol = :unnamed`: parameter name (injected automatically by `@fixedEffects`).
 - `function_name::Symbol`: the name used to call the spline in model blocks.
 - `degree::Integer = 3`: polynomial degree of the B-spline (e.g. `2` for quadratic, `3` for cubic).
-- `prior = Priorless()`: `Priorless()`, a `Vector{Distribution}`, or a multivariate `Distribution`.
+- `prior = Priorless()`: `Priorless()`, a vector of univariate distributions, or a multivariate
+  distribution matching the number of parameters.
 - `calculate_se::Bool = false`: whether to include this parameter in standard-error calculations.
 """
-Base.@kwdef struct SplineParameters{T <: Real, VT <: AbstractVector{T}} <:
+struct SplineParameters{T <: Real, VT <: AbstractVector{T}} <:
     AbstractParameterBlock
-    name::Symbol = :unnamed
+    name::Symbol
     function_name::Symbol
     knots::Vector{T}
     degree::Int
     value::VT
-    lower::VT = fill(-Inf, length(value))
-    upper::VT = fill(Inf, length(value))
-    prior = Priorless()
-    calculate_se::Bool = false
+    lower::VT
+    upper::VT
+    prior
+    calculate_se::Bool
 end
+
+SplineParameters(; knots, kwargs...) = SplineParameters(knots; kwargs...)
 
 function SplineParameters(
         knots::AbstractVector{<:Real}; name::Symbol = :unnamed,
         function_name::Symbol, degree::Integer = 3, prior = Priorless(), calculate_se::Bool = false
     )
-    _check_prior(prior, name)
     degree >= 0 ||
         error("Invalid degree for parameter $(name). Expected degree >= 0; got $(degree).")
     n = length(knots) - Int(degree) - 1
@@ -830,24 +847,27 @@ the tree is called as `function_name(x, θ_slice)`.
 - `function_name::Symbol`: the name used to call the tree in model blocks.
 - `n_output::Integer = 1`: number of output values.
 - `seed::Integer = 0`: random seed for initialization.
-- `prior = Priorless()`: `Priorless()`, a `Vector{Distribution}`, or a multivariate `Distribution`.
+- `prior = Priorless()`: `Priorless()`, a vector of univariate distributions, or a multivariate
+  distribution matching the number of parameters.
 - `calculate_se::Bool = false`: whether to include this parameter in standard-error calculations.
 """
-Base.@kwdef struct SoftTreeParameters{T <: Real, VT <: AbstractVector{T}, R} <:
+struct SoftTreeParameters{T <: Real, VT <: AbstractVector{T}, R} <:
     AbstractParameterBlock
-    name::Symbol = :unnamed
+    name::Symbol
     function_name::Symbol
     input_dim::Int
     depth::Int
-    n_output::Int = 1
-    seed::Int = 0
+    n_output::Int
+    seed::Int
     value::VT
     reconstructor::R
-    lower::VT = fill(-Inf, length(value))
-    upper::VT = fill(Inf, length(value))
-    prior = Priorless()
-    calculate_se::Bool = false
+    lower::VT
+    upper::VT
+    prior
+    calculate_se::Bool
 end
+
+SoftTreeParameters(; input_dim, depth, kwargs...) = SoftTreeParameters(input_dim, depth; kwargs...)
 
 function SoftTreeParameters(
         input_dim::Integer, depth::Integer; name::Symbol = :unnamed,
@@ -890,17 +910,20 @@ maps the simplex to `k-1` unconstrained reals.
 # Keyword Arguments
 - `name::Symbol = :unnamed`: parameter name (injected automatically by `@fixedEffects`).
 - `scale::Symbol = :stickbreak`: reparameterization. Must be in `PROBABILITY_SCALES`.
-- `prior = Priorless()`: a `Distributions.Distribution` or `Priorless()`.
+- `prior = Priorless()`: `Priorless()`, a multivariate distribution, or a vector of univariate
+  distributions matching the length of the probability vector.
 - `calculate_se::Bool = true`: whether to include this parameter in standard-error calculations.
 """
-Base.@kwdef struct ProbabilityVector{T <: Real, VT <: AbstractVector{T}} <:
+struct ProbabilityVector{T <: Real, VT <: AbstractVector{T}} <:
     AbstractParameterBlock
-    name::Symbol = :unnamed
+    name::Symbol
     value::VT
-    scale::Symbol = :stickbreak
-    prior = Priorless()
-    calculate_se::Bool = true
+    scale::Symbol
+    prior
+    calculate_se::Bool
 end
+
+ProbabilityVector(; value, kwargs...) = ProbabilityVector(value; kwargs...)
 
 function ProbabilityVector(
         value::AbstractVector{<:Real};
@@ -909,7 +932,7 @@ function ProbabilityVector(
         prior = Priorless(),
         calculate_se::Bool = true
     )
-    _check_prior(prior, name)
+    _check_nn_prior(prior, name, length(value))
     scale in PROBABILITY_SCALES ||
         error("Invalid scale for parameter $(name). Expected one of $(PROBABILITY_SCALES); got $(scale).")
     length(value) >= 2 ||
@@ -941,17 +964,19 @@ stick-breaking transform, yielding `n*(n-1)` unconstrained reals.
 # Keyword Arguments
 - `name::Symbol = :unnamed`: parameter name (injected automatically by `@fixedEffects`).
 - `scale::Symbol = :stickbreakrows`: reparameterization. Must be in `TRANSITION_SCALES`.
-- `prior = Priorless()`: a `Distributions.Distribution` or `Priorless()`.
+- `prior = Priorless()`: a matrix-variate distribution of matching size or `Priorless()`.
 - `calculate_se::Bool = true`: whether to include this parameter in standard-error calculations.
 """
-Base.@kwdef struct DiscreteTransitionMatrix{T <: Real, MT <: AbstractMatrix{T}} <:
+struct DiscreteTransitionMatrix{T <: Real, MT <: AbstractMatrix{T}} <:
     AbstractParameterBlock
-    name::Symbol = :unnamed
+    name::Symbol
     value::MT
-    scale::Symbol = :stickbreakrows
-    prior = Priorless()
-    calculate_se::Bool = true
+    scale::Symbol
+    prior
+    calculate_se::Bool
 end
+
+DiscreteTransitionMatrix(; value, kwargs...) = DiscreteTransitionMatrix(value; kwargs...)
 
 function DiscreteTransitionMatrix(
         value::AbstractMatrix{<:Real};
@@ -960,7 +985,7 @@ function DiscreteTransitionMatrix(
         prior = Priorless(),
         calculate_se::Bool = true
     )
-    _check_prior(prior, name)
+    _check_matrix_prior(prior, name, size(value))
     scale in TRANSITION_SCALES ||
         error("Invalid scale for parameter $(name). Expected one of $(TRANSITION_SCALES); got $(scale).")
     n, m = size(value)
@@ -1004,17 +1029,19 @@ and is not an independent free parameter.
 # Keyword Arguments
 - `name::Symbol = :unnamed`: parameter name (injected automatically by `@fixedEffects`).
 - `scale::Symbol = :lograterows`: reparameterization. Must be in `RATE_MATRIX_SCALES`.
-- `prior = Priorless()`: a `Distributions.Distribution` or `Priorless()`.
+- `prior = Priorless()`: a matrix-variate distribution of matching size or `Priorless()`.
 - `calculate_se::Bool = true`: whether to include this parameter in standard-error calculations.
 """
-Base.@kwdef struct ContinuousTransitionMatrix{T <: Real, MT <: AbstractMatrix{T}} <:
+struct ContinuousTransitionMatrix{T <: Real, MT <: AbstractMatrix{T}} <:
     AbstractParameterBlock
-    name::Symbol = :unnamed
+    name::Symbol
     value::MT
-    scale::Symbol = :lograterows
-    prior = Priorless()
-    calculate_se::Bool = true
+    scale::Symbol
+    prior
+    calculate_se::Bool
 end
+
+ContinuousTransitionMatrix(; value, kwargs...) = ContinuousTransitionMatrix(value; kwargs...)
 
 function ContinuousTransitionMatrix(
         value::AbstractMatrix{<:Real};
@@ -1023,7 +1050,7 @@ function ContinuousTransitionMatrix(
         prior = Priorless(),
         calculate_se::Bool = true
     )
-    _check_prior(prior, name)
+    _check_matrix_prior(prior, name, size(value))
     scale in RATE_MATRIX_SCALES ||
         error("Invalid scale for parameter $(name). Expected one of $(RATE_MATRIX_SCALES); got $(scale).")
     n, m = size(value)
@@ -1050,10 +1077,18 @@ function ContinuousTransitionMatrix(
     return ContinuousTransitionMatrix{T, typeof(v)}(name, v, scale, prior, calculate_se)
 end
 
-function _check_prior(prior, name::Symbol)
-    if !(prior isa Priorless) && !(prior isa Distribution)
-        error("Invalid prior for parameter $(name). Expected Priorless() or Distributions.Distribution; got $(typeof(prior)).")
-    end
+function _check_scalar_prior(prior, name::Symbol)
+    prior isa Union{Priorless, UnivariateDistribution} ||
+        throw(ArgumentError("Invalid prior for parameter $(name). Expected Priorless() or a univariate distribution; got $(typeof(prior))."))
+    return nothing
+end
+
+function _check_matrix_prior(prior, name::Symbol, dims::Tuple{Int, Int})
+    prior isa Priorless && return nothing
+    prior isa MatrixDistribution ||
+        throw(ArgumentError("Invalid prior for parameter $(name). Expected Priorless() or a matrix-variate distribution of size $(dims); got $(typeof(prior))."))
+    size(prior) == dims ||
+        throw(ArgumentError("Invalid prior for parameter $(name). Expected a matrix-variate distribution of size $(dims); got size $(size(prior))."))
     return nothing
 end
 
@@ -1085,19 +1120,11 @@ end
 
 function _check_nn_prior(prior, name::Symbol, n::Integer)
     prior isa Priorless && return nothing
-    if prior isa AbstractVector{<:Distribution}
-        length(prior) == n ||
-            error("Invalid prior for parameter $(name). Expected length $(n); got $(length(prior)).")
-        return nothing
-    end
-    if prior isa Distribution
-        if hasmethod(length, Tuple{typeof(prior)})
-            d = length(prior)
-            d == n ||
-                error("Invalid prior for parameter $(name). Expected distribution length $(n); got $(d).")
-            return nothing
-        end
-        error("Invalid prior for parameter $(name). Expected a vector of Distributions with length $(n) or a Distribution with length $(n); got $(typeof(prior)).")
-    end
-    error("Invalid prior for parameter $(name). Expected Priorless() or a Distribution; got $(typeof(prior)).")
+    univariate_vec = prior isa AbstractVector{<:Distribution} &&
+        all(d -> d isa UnivariateDistribution, prior)
+    univariate_vec || prior isa MultivariateDistribution ||
+        throw(ArgumentError("Invalid prior for parameter $(name). Expected Priorless(), a vector of univariate distributions, or a multivariate distribution, with length $(n); got $(typeof(prior))."))
+    length(prior) == n ||
+        throw(ArgumentError("Invalid prior for parameter $(name). Expected prior length $(n); got $(length(prior))."))
+    return nothing
 end

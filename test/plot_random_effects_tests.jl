@@ -350,6 +350,15 @@ end
 
     p_pari = plot_random_effect_pairplot(res; mcmc_draws = 5)
     @test p_pari !== nothing
+
+    # when every RE is skipped, plot_shrinkage names the RE and the reason (#473)
+    msg = try
+        plot_shrinkage(res)
+        nothing
+    catch e
+        sprint(showerror, e)
+    end
+    @test msg === nothing || occursin("random effect", msg) && !occursin("check that the model", msg)
 end
 
 @testset "plot_random_effects MCMC draws and warmup kwargs" begin

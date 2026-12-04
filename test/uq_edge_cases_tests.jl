@@ -7,6 +7,7 @@ using Distributions
 using Lux
 using LinearAlgebra
 using Random
+import JLD2
 import Turing   # MCMC/VI need the Turing extension loaded (#36)
 
 _uq_edge_mvprior(n::Int) = MvNormal(zeros(n), Matrix{Float64}(I, n, n))
@@ -201,10 +202,30 @@ const _UQE_FLOW_MAP_CONSTANTS = (ψ = _UQE_FLOW_MAP_θ0.ψ,)
     Hfd = NoLimits._hessian_fd_from_grad(gfun, [0.0]; abs_step = 1.0e-4, rel_step = 1.0e-3, max_tries = 8)
     @test isapprox(Hfd[1, 1], c; rtol = 1.0e-4)
 
-    # Default profile width covers ten conditional SEs (here SE = 28).
+    # The FD gradient step shrinks to the curvature scale too (#461).
+    fg = x -> (x[1] / 1.0e-6)^2 + sin(x[1] / 1.0e-6)
+    gex = 2 * 1.0e-4 / 1.0e-12 + cos(100.0) / 1.0e-6
+    @test isapprox(NoLimits._gradient_fd_from_obj(fg, [1.0e-4])[1], gex; rtol = 1.0e-5)
+
+    # Profile coordinate scale (conditional SE; default width is ten of them, F11).
     fq = x -> 100.0 + 0.5 * ((x[1] - 962.0) / 28.0)^2
-    @test isapprox(NoLimits._profile_auto_width(fq, [962.0], 1, 100.0, 3.0), 280.0; rtol = 1.0e-6)
-    @test NoLimits._profile_auto_width(x -> 0.0, [1.0], 1, 0.0, 3.0) == 3.0
+    @test isapprox(NoLimits._profile_coord_scale(fq, [962.0], 1, 100.0), 28.0; rtol = 1.0e-6)
+    @test NoLimits._profile_coord_scale(x -> 0.0, [1.0], 1, 0.0) === nothing
+    # A small-magnitude, steep coordinate: the probe shrinks to its scale (#462).
+    se = 3.5e-6
+    fs = x -> 0.5 * expm1((x[1] - 1.9e-4) / se)^2
+    @test isapprox(NoLimits._profile_coord_scale(fs, [1.9e-4], 1, 0.0), se; rtol = 1.0e-2)
+
+    # A log-scale coordinate with transformed SE above 10 is at its support boundary:
+    # natural moments become NaN instead of a draw covariance (#461).
+    Vn = [1.0 0.1; 0.1 1.0e292]
+    out = @test_logs (:warn, r"boundary of their support") NoLimits._wald_support_boundary!(
+        Vn, [0.2, 2.7e4], [:identity, :log], [:β, :ω]
+    )
+    @test out == [:ω]
+    @test isnan(Vn[2, 2]) && isnan(Vn[1, 2])
+    @test Vn[1, 1] == 1.0
+    @test isempty(NoLimits._wald_support_boundary!(ones(1, 1), [20.0], [:identity], [:a]))
 end
 
 @testset "UQ edge: MLE/MAP/profile/mcmc_refit with vector FE + NN/SoftTree/Spline" begin
@@ -216,9 +237,14 @@ end
     @test get_uq_source_method(uq_mle) == :mle
     @test get_uq_parameter_names(uq_mle) == [:β_1, :β_2, :a, :σ]
 
-    uq_profile = compute_uq(
+    # Unknown option symbols error; options the resolved backend ignores warn (#486).
+    @test_throws ErrorException compute_uq(res_mle; method = :profile, vcov = :foo)
+    @test_throws ErrorException compute_uq(res_mle; re_approx = :foo)
+    @test_throws ErrorException compute_uq(res_mle; method = :profile, hessian_backend = :foo)
+    uq_profile = @test_logs (:warn, r"vcov = :hessian is ignored") match_mode = :any compute_uq(
         res_mle;
         method = :profile,
+        vcov = :hessian,
         profile_method = :LIN_EXTRAPOL,
         profile_scan_width = 0.8,
         profile_max_iter = 200,
@@ -238,6 +264,23 @@ end
     )
     @test get_uq_backend(uq_refit) == :mcmc_refit
     @test get_uq_parameter_names(uq_refit) == [:β_1, :β_2, :a, :σ]
+
+    # A fit without a stored DataModel takes one through `dm` (#473).
+    res_nd = fit_model(
+        _UQE_FIXED_DM_P, NoLimits.MLE(; optim_kwargs = (maxiters = 2,));
+        constants = _UQE_FIXED_CONSTANTS, store_data_model = false
+    )
+    @test NoLimits.get_data_model(res_nd) === nothing
+    uq_nd = compute_uq(res_nd; dm = _UQE_FIXED_DM_P, n_draws = 8, rng = Random.Xoshiro(201))
+    @test get_uq_vcov(uq_nd; scale = :transformed) ≈ get_uq_vcov(uq_mle; scale = :transformed)
+
+    # A loaded MLE fit keeps its MLE objective in identifiability_report (#491).
+    path = tempname() * ".jld2"
+    save_fit(path, res_mle)
+    rep_loaded = identifiability_report(load_fit(path; dm = _UQE_FIXED_DM_P))
+    rm(path)
+    @test rep_loaded.method == :mle
+    @test rep_loaded.hessian ≈ identifiability_report(res_mle).hessian
 
     res_map = fit_model(
         _UQE_FIXED_DM_P, NoLimits.MAP(; optim_kwargs = (maxiters = 2,));

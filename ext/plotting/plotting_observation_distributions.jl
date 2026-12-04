@@ -1,3 +1,5 @@
+using NoLimits: _cache_dm_conflict, _check_cache_overrides
+
 """
     plot_observation_distributions(res::FitResult; dm, individuals_idx, obs_rows,
                                    observables, x_axis_feature, shared_x_axis,
@@ -56,6 +58,10 @@ function plot_observation_distributions(
         save_path::Union{Nothing, String} = nothing,
         kwargs_subplot = NamedTuple(),
         kwargs_layout = NamedTuple()
+    )
+    _is_posterior_draw_fit(res) || _check_cache_overrides(
+        "plot_observation_distributions", cache, NamedTuple(), constants_re,
+        _cache_dm_conflict(res, dm)
     )
     dm = _get_dm(res, dm)
     _check_unit_interval(mcmc_quantiles_alpha, "mcmc_quantiles_alpha")
@@ -395,7 +401,9 @@ end
 
 function plot_observation_distributions(dm::DataModel; kwargs...)
     constants_re = haskey(kwargs, :constants_re) ? kwargs[:constants_re] : NamedTuple()
-    cache = build_plot_cache(dm; constants_re = constants_re, cache_obs_dists = false)
+    cache = get(kwargs, :cache, nothing)
+    cache === nothing &&
+        (cache = build_plot_cache(dm; constants_re = constants_re, cache_obs_dists = false))
     res = FitResult(
         MLE(), FrequentistResult(NamedTuple(), 0.0, 0, NamedTuple(), NamedTuple()),
         FitSummary(
@@ -403,5 +411,6 @@ function plot_observation_distributions(dm::DataModel; kwargs...)
         ),
         FitDiagnostics((;), (;), (;), (;)), dm, (), NamedTuple()
     )
-    return plot_observation_distributions(res; dm = dm, cache = cache, kwargs...)
+    kw = Base.structdiff(values(kwargs), NamedTuple{(:constants_re, :cache)})
+    return plot_observation_distributions(res; dm = dm, cache = cache, kw...)
 end

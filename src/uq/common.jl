@@ -536,12 +536,8 @@ function _hessian_from_objective(
             try
                 return Float64.(ForwardDiff.gradient(obj, xv))
         catch
-                return _gradient_fd_from_obj(
-                    obj, xv;
-                    abs_step = fd_abs_step,
-                    rel_step = fd_rel_step,
-                    max_tries = fd_max_tries
-                )
+                # gradient step defaults, not the coarser Hessian ones (#461)
+                return _gradient_fd_from_obj(obj, xv; max_tries = fd_max_tries)
         end
         end
 

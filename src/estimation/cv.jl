@@ -898,6 +898,7 @@ function fit_cv(
         weighted::Bool = true,
         kwargs...
     )
+    _check_serialization(fold_serialization, "fold_serialization")
     constants_re = _normalize_constants_re(cv_spec.dm, _as_namedtuple(constants_re))
     ode_kwargs = _as_namedtuple(ode_kwargs)
     use_weights = weighted &&

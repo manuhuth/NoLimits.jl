@@ -7,6 +7,8 @@ using Distributions
 using Copulas
 using Random
 using Statistics
+using ForwardDiff
+using FiniteDifferences
 import Turing   # MCMC/VI need the Turing extension loaded (#36)
 
 @testset "Copulas.jl interop" begin
@@ -195,5 +197,59 @@ import Turing   # MCMC/VI need the Turing extension loaded (#36)
             rng = Xoshiro(5)
         )
         @test cvres !== nothing
+    end
+    @testset "SklarDist outcome with discrete marginals (#484)" begin
+        lp = NoLimits._fast_logpdf
+        d = Copulas.SklarDist(Copulas.ClaytonCopula(2, 2.0), (Poisson(2.0), Poisson(3.0)))
+        @test sum(exp(lp(d, [a, b])) for a in 0:40, b in 0:40) ≈ 1 atol = 1.0e-10
+        @test lp(d, [2.5, 1.0]) == -Inf
+        ind = Copulas.SklarDist(Copulas.IndependentCopula(2), (Poisson(2.0), Poisson(3.0)))
+        @test lp(ind, [1, 2]) ≈ logpdf(Poisson(2.0), 1) + logpdf(Poisson(3.0), 2)
+        g = ForwardDiff.gradient(
+            p -> lp(Copulas.SklarDist(Copulas.ClaytonCopula(2, p[1]), (Poisson(p[2]), NegativeBinomial(3.0, p[3]))), [1, 2]),
+            [2.0, 2.0, 0.4]
+        )
+        @test all(isfinite, g)
+        @test lp(Copulas.SklarDist(Copulas.ClaytonCopula(2, 2.0), (Normal(), Normal())), [0.1, 0.2]) === nothing
+        @test_throws ArgumentError lp(
+            Copulas.SklarDist(Copulas.ClaytonCopula(2, 2.0), (Normal(), Poisson(2.0))), [0.1, 2]
+        )
+        gsk(ρ, l1 = 2.0, l2 = 3.0) = Copulas.SklarDist(Copulas.GaussianCopula([1 ρ; ρ 1]), (Poisson(l1), Poisson(l2)))
+        for ρ in (0.3, 0.9)
+            @test sum(exp(lp(gsk(ρ), [a, b])) for a in 0:60, b in 0:60) ≈ 1 atol = 1.0e-8
+            @test lp(gsk(ρ), [2, 3]) === lp(gsk(ρ), [2, 3])
+            fρ = r -> lp(gsk(r), [1, 4])
+            @test ForwardDiff.derivative(fρ, ρ) ≈ FiniteDifferences.central_fdm(5, 1)(fρ, ρ) rtol = 1.0e-6
+        end
+        @test_throws ArgumentError lp(
+            Copulas.SklarDist(
+                Copulas.GaussianCopula([1.0 0.3 0.2; 0.3 1.0 0.1; 0.2 0.1 1.0]), (Poisson(2.0), Poisson(2.0), Poisson(2.0))
+            ), [1, 1, 1]
+        )
+        @test_throws ArgumentError lp(
+            Copulas.SklarDist(Copulas.TCopula(4, [1.0 0.3; 0.3 1.0]), (Poisson(2.0), Poisson(3.0))), [1, 2]
+        )
+
+        drng = Xoshiro(3)
+        df_d = DataFrame(vec([(ID = i, t = Float64(j), y = rand(drng, d)) for i in 1:6, j in 1:4]))
+        fx_d = @Model begin
+            @fixedEffects begin
+                l1 = RealNumber(1.5, scale = :log)
+                l2 = RealNumber(2.5, scale = :log)
+                thc = RealNumber(1.5, scale = :log)
+            end
+            @covariates begin
+                t = Covariate()
+            end
+            @formulas begin
+                y ~ SklarDist(ClaytonCopula(2, thc), (Poisson(l1), Poisson(l2)))
+            end
+        end
+        dm_d = DataModel(fx_d, df_d; primary_id = :ID, time_col = :t)
+        res_d = fit_model(dm_d, NoLimits.MLE(optim_kwargs = (; maxiters = 30)))
+        θd = NoLimits.get_params(res_d; scale = :untransformed)
+        dd = Copulas.SklarDist(Copulas.ClaytonCopula(2, θd.thc), (Poisson(θd.l1), Poisson(θd.l2)))
+        @test NoLimits.get_loglikelihood(res_d) ≈ sum(lp(dd, y) for y in df_d.y) rtol = 1.0e-8
+        @test -sum(NoLimits.get_residuals(res_d).logscore) ≈ NoLimits.get_loglikelihood(res_d)
     end
 end

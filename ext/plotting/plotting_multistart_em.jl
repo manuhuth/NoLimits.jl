@@ -1,4 +1,4 @@
-using NoLimits: _SavedFittingMethod
+using NoLimits: _SavedFittingMethod, _flat_linear_indices, _resolve_component_selection
 
 # --- Public plotting functions ---------------------------------------------------------
 
@@ -6,8 +6,9 @@ using NoLimits: _SavedFittingMethod
     plot_multistart_waterfall(res::MultistartFitResult; style, kwargs_subplot,
                               kwargs_layout, save_path) -> Makie.Figure
 
-Plot the objective values of all successful multistart runs in ascending order
-(waterfall plot), highlighting the best run.
+Plot the scores of all successful multistart runs from best to worst (waterfall plot).
+The score is the run's objective, negated for SAEM, MCEM and VI, whose objective is
+maximized, so lower is better for every method.
 
 # Keyword Arguments
 - `style::PlotStyle = PlotStyle()`: visual style configuration.
@@ -30,12 +31,13 @@ function plot_multistart_waterfall(
     objectives = Float64[]
     ranks = Int[]
     for (rank, idx) in enumerate(perm)
-        obj = get_objective(res.results_ok[idx])
+        # Ranking score (#468): get_objective is maximized for SAEM/MCEM/VI.
+        obj = res.scores_ok[idx]
         if isfinite(obj)
             push!(objectives, float(obj))
             push!(ranks, rank)
         else
-            @warn "Skipping successful multistart run with non-finite objective value." rank = rank objective = obj
+            @warn "Skipping successful multistart run with non-finite objective value." rank = rank objective = get_objective(res.results_ok[idx])
         end
     end
 
@@ -77,16 +79,16 @@ end
 # y values, y label and subtitle note of the waterfall. Objectives that differ only far
 # behind the leading digits (spread <= 1e-6 relative) are shown as offsets from the best
 # value in units of 10^k (k from the spread), so the tick labels stay short:
-# ylabel "Objective − best (×10⁻¹⁴)" (Makie rich text), note "best = 30.9437636397".
-# Otherwise the raw objectives, ylabel "Objective" and no note.
+# ylabel "Score − best (×10⁻¹⁴)" (Makie rich text), note "best = 30.9437636397".
+# Otherwise the raw scores, ylabel "Score" and no note.
 function _ms_waterfall_y(objectives::AbstractVector{<:Real})
     best = minimum(objectives)
     spread = maximum(objectives) - best
     (spread > 0 && spread <= 1.0e-6 * max(abs(best), 1.0)) ||
-        return collect(Float64, objectives), "Objective", nothing
+        return collect(Float64, objectives), "Score", nothing
     k = floor(Int, log10(spread))
     ys = (objectives .- best) ./ exp10(k)
-    ylabel = Makie.rich("Objective − best (×10", Makie.superscript(replace(string(k), "-" => "−")), ")")
+    ylabel = Makie.rich("Score − best (×10", Makie.superscript(replace(string(k), "-" => "−")), ")")
     return ys, ylabel, "best = $(round(best; sigdigits = 12))"
 end
 
@@ -101,12 +103,15 @@ the lowest objective values.
 
 # Keyword Arguments
 - `dm::Union{Nothing, DataModel} = nothing`: data model (inferred from `res` by default).
-- `k_best::Int = 20`: number of best runs to include.
+- `k_best::Union{Nothing, Int} = nothing`: number of best runs to include; `nothing` uses
+  all successful runs. A larger value is clipped with a warning.
 - `mode::Symbol = :points`: `:points` to show individual estimates; `:quantiles` to show
   quantile bands.
 - `quantiles::AbstractVector = [0.1, 0.5, 0.9]`: quantile levels for `:quantiles` mode.
 - `scale::Symbol = :untransformed`: `:untransformed` or `:transformed`.
-- `include_parameters`, `exclude_parameters`: parameter name filters.
+- `include_parameters`, `exclude_parameters`: parameter name filters: a block name (`b`)
+  selects the whole block, a component name (`b_k`, the k-th entry of `vec(b)`, as in UQ
+  results) one component.
 - `style::PlotStyle = PlotStyle()`: visual style configuration.
 - `kwargs_subplot`: additional Makie `Axis` attributes forwarded to the subplot.
 - `kwargs_layout`: additional Makie `Figure` attributes (e.g. `size`; user values win).
@@ -116,7 +121,7 @@ the lowest objective values.
 function plot_multistart_fixed_effect_variability(
         res::MultistartFitResult;
         dm::Union{Nothing, DataModel} = nothing,
-        k_best::Int = 20,
+        k_best::Union{Nothing, Int} = nothing,
         mode::Symbol = :points,
         quantiles::AbstractVector{<:Real} = [0.1, 0.5, 0.9],
         scale::Symbol = :untransformed,
@@ -130,55 +135,55 @@ function plot_multistart_fixed_effect_variability(
     mode in (:points, :quantiles) || error("mode must be :points or :quantiles.")
     scale in (:untransformed, :transformed) ||
         error("scale must be :untransformed or :transformed.")
-    k_best >= 1 || error("k_best must be >= 1.")
+    k_best === nothing || k_best >= 1 || error("k_best must be >= 1.")
 
     dm_use = _multistart_data_model(res, dm)
     fe = get_fixed(get_model(dm_use))
     fe_names = get_names(fe) # declaration order
     fe_params = get_params(fe)
+    θ0_fe = get_θ0_untransformed(fe)
+    blocklen = n -> length(getproperty(θ0_fe, n))
 
-    include_set = _normalize_top_level_parameter_selection(
-        include_parameters, "include_parameters"
+    include_sel = _resolve_component_selection(
+        _normalize_top_level_parameter_selection(include_parameters, "include_parameters"),
+        fe_names, "include_parameters", blocklen
     )
-    exclude_set = _normalize_top_level_parameter_selection(
-        exclude_parameters, "exclude_parameters"
+    exclude_sel = _resolve_component_selection(
+        _normalize_top_level_parameter_selection(exclude_parameters, "exclude_parameters"),
+        fe_names, "exclude_parameters", blocklen
     )
-    known = Set(fe_names)
 
-    if include_set !== nothing
-        unknown = [n for n in include_set if !(n in known)]
-        isempty(unknown) ||
-            error("Unknown include_parameters names: $(unknown). Known names: $(fe_names).")
-    end
-    if exclude_set !== nothing
-        unknown = [n for n in exclude_set if !(n in known)]
-        isempty(unknown) ||
-            error("Unknown exclude_parameters names: $(unknown). Known names: $(fe_names).")
-    end
-
-    # Default: only calculate_se=true blocks. include_parameters can add names explicitly.
-    selected = Set{Symbol}()
-    for n in fe_names
-        p = getfield(fe_params, n)
-        p.calculate_se && push!(selected, n)
-    end
-    include_set !== nothing && union!(selected, include_set)
-    if exclude_set !== nothing
-        for n in exclude_set
-            delete!(selected, n)
+    # Default: only calculate_se=true blocks. include_parameters can add blocks (b) or
+    # components (b_k) explicitly.
+    selected = Dict{Symbol, Union{Nothing, Vector{Int}}}(
+        n => nothing for n in fe_names if getfield(fe_params, n).calculate_se
+    )
+    if include_sel !== nothing
+        for (n, comps) in include_sel
+            if comps === nothing || !haskey(selected, n)
+                selected[n] = comps
+            elseif selected[n] !== nothing
+                append!(selected[n], comps)
+            end
         end
     end
-    selected_order = [n for n in fe_names if n in selected]
+    excluded_comps = Dict{Symbol, Vector{Int}}()
+    if exclude_sel !== nothing
+        for (n, comps) in exclude_sel
+            comps === nothing ? delete!(selected, n) : (excluded_comps[n] = comps)
+        end
+    end
+    selected_order = [n for n in fe_names if haskey(selected, n)]
     isempty(selected_order) &&
         error("No fixed-effect parameters selected for plotting after include/exclude filters.")
 
     n_ok = length(res.results_ok)
     n_ok >= 1 || error("No successful multistart runs available for plotting.")
     perm = sortperm(res.scores_ok)
-    if k_best > n_ok
+    if k_best !== nothing && k_best > n_ok
         @warn "k_best exceeds successful multistart runs; clipping to available runs." k_best = k_best available = n_ok
     end
-    k_use = min(k_best, n_ok)
+    k_use = k_best === nothing ? n_ok : min(k_best, n_ok)
     keep = perm[1:k_use]
 
     θ_list = [get_params(res.results_ok[idx]; scale = scale) for idx in keep]
@@ -195,6 +200,12 @@ function plot_multistart_fixed_effect_variability(
         )
         nrows = length(vals_ref)
         nrows >= 1 || continue
+        comps = selected[pname]
+        lin = _flat_linear_indices(getproperty(θ_list[1], pname))
+        keep_comp = [
+            (comps === nothing || k in comps) && !(k in get(excluded_comps, pname, Int[]))
+                for k in lin
+        ]
 
         block_vals = Matrix{Float64}(undef, nrows, k_use)
         block_vals[:, 1] .= vals_ref
@@ -209,9 +220,9 @@ function plot_multistart_fixed_effect_variability(
             block_vals[:, col] .= vals_cur
         end
 
-        append!(row_labels, lbls_ref)
-        row_offset += nrows
-        values = vcat(values, block_vals)
+        append!(row_labels, lbls_ref[keep_comp])
+        row_offset += count(keep_comp)
+        values = vcat(values, block_vals[keep_comp, :])
     end
 
     isempty(row_labels) &&
@@ -365,7 +376,7 @@ stored (every `diagnostics_every`-th). Panels are AlgebraOfGraphics facets with 
 - `scale::Symbol = :untransformed`: `:untransformed` (natural scale) or `:transformed`
   (optimizer scale). Affects the plotted values; `:untransformed` requires the DataModel.
 - `include_parameters`: `Symbol`, `String`, or vector thereof. If set, only the named
-  top-level parameter blocks are plotted. Defaults to `nothing` (all free parameters).
+  parameter blocks (`b`) or components (`b_k`, the k-th entry of `vec(b)`) are plotted. Defaults to `nothing` (all free parameters).
 - `exclude_parameters`: `Symbol`, `String`, or vector thereof. If set, the named blocks
   are removed from the selection. Applied after `include_parameters`.
 - `ncols::Int = $(DEFAULT_PLOT_COLS)`: number of subplot columns.
@@ -439,39 +450,23 @@ function plot_em_trajectories(
     end
 
     # Apply include / exclude filters.
-    include_set = _normalize_top_level_parameter_selection(
-        include_parameters,
-        "include_parameters"
+    blocklen = n -> length(getproperty(θ_vals[1], n))
+    include_sel = _resolve_component_selection(
+        _normalize_top_level_parameter_selection(include_parameters, "include_parameters"),
+        free_fe_names, "include_parameters", blocklen
     )
-    exclude_set = _normalize_top_level_parameter_selection(
-        exclude_parameters,
-        "exclude_parameters"
+    exclude_sel = _resolve_component_selection(
+        _normalize_top_level_parameter_selection(exclude_parameters, "exclude_parameters"),
+        free_fe_names, "exclude_parameters", blocklen
     )
-    known = Set(free_fe_names)
-    if include_set !== nothing
-        unknown = [n for n in include_set if !(n in known)]
-        isempty(unknown) ||
-            error(
-            "Unknown include_parameters: $(unknown). " *
-                "Available free parameters: $(free_fe_names)."
-        )
-    end
-    if exclude_set !== nothing
-        unknown = [n for n in exclude_set if !(n in known)]
-        isempty(unknown) ||
-            error(
-            "Unknown exclude_parameters: $(unknown). " *
-                "Available free parameters: $(free_fe_names)."
-        )
-    end
-    selected_order = if include_set !== nothing
-        [n for n in free_fe_names if n in include_set]
-    else
-        copy(free_fe_names)
-    end
-    if exclude_set !== nothing
-        filter!(n -> !(n in exclude_set), selected_order)
-    end
+    keep_comp(pname, k) =
+        (include_sel === nothing || (c = include_sel[pname]; c === nothing || k in c)) &&
+        (exclude_sel === nothing || !haskey(exclude_sel, pname) || !(k in exclude_sel[pname]))
+    selected_order = [
+        n for n in free_fe_names
+            if (include_sel === nothing || haskey(include_sel, n)) &&
+            (exclude_sel === nothing || !haskey(exclude_sel, n) || exclude_sel[n] !== nothing)
+    ]
     isempty(selected_order) &&
         error("No parameters selected for plotting after include/exclude filters.")
 
@@ -483,22 +478,23 @@ function plot_em_trajectories(
     for pname in selected_order
         first_val = getproperty(θ_vals[1], pname)
         elems = if first_val isa Number
-            [(string(pname), θ -> getproperty(θ, pname))]
+            [(string(pname), θ -> getproperty(θ, pname), 1)]
         elseif first_val isa AbstractVector
             n_elem = length(first_val)
             [
-                (n_elem == 1 ? string(pname) : string(pname, "[", j, "]"), θ -> getproperty(θ, pname)[j])
+                (n_elem == 1 ? string(pname) : string(pname, "[", j, "]"), θ -> getproperty(θ, pname)[j], j)
                     for j in eachindex(first_val)
             ]
         elseif first_val isa AbstractMatrix
             [
-                (string(pname, "[", r, ",", c, "]"), θ -> getproperty(θ, pname)[r, c])
+                (string(pname, "[", r, ",", c, "]"), θ -> getproperty(θ, pname)[r, c], LinearIndices(first_val)[r, c])
                     for r in axes(first_val, 1) for c in axes(first_val, 2)
             ]
         else
-            Tuple{String, Any}[]
+            Tuple{String, Any, Int}[]
         end
-        for (label, get_el) in elems
+        for (label, get_el, k) in elems
+            keep_comp(pname, k) || continue
             push!(panels, label)
             _push_xy!(df, label, stored_x, [float(get_el(θ)) for θ in θ_vals], "trajectory")
         end

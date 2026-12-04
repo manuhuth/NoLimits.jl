@@ -2,9 +2,8 @@
 # names and structurally empty observation models at construction time instead of
 # letting them surface as UndefVarError deep inside a fitted objective.
 
-# Time symbols that may not be shadowed by an effect name. `ξ` is only reserved *inside*
-# a random-effect distribution (checked by `_macro_forbidden_symbol`); it is a legal
-# effect name, so only `t` -- which collides with the `x1(t)` call syntax -- is listed.
+# Time symbols that may not be shadowed by an effect name. `ξ` is a legal effect name.
+# Individual model blocks may reserve it for their own syntax.
 const _NL_RESERVED_EFFECT_NAMES = (:t,)
 # Symbols that are always bound at evaluation time and are never "undefined".
 const _NL_TIME_SYMBOLS = (:t, :ξ)
@@ -43,6 +42,9 @@ function _nl_collect_bound_syms!(out::Set{Symbol}, ex)
     return out
 end
 
+_nl_is_call(ex) = ex isa Expr && ex.head == :call
+_nl_signature_args(sig) = _nl_is_call(sig) ? Expr(:tuple, sig.args[2:end]...) : sig
+
 # Free symbols of a user expression: call heads included; property names, keyword-argument
 # names and locally bound names excluded (`x.Age` contributes `x`, `Normal(; σ = s)`
 # contributes `s`, `j -> f(j)` contributes neither).
@@ -55,7 +57,33 @@ function _nl_collect_free_syms!(out::Set{Symbol}, ex, bound::Set{Symbol} = Set{S
         return _nl_collect_free_syms!(out, ex.args[2], bound)
     elseif ex.head == :.
         return _nl_collect_free_syms!(out, ex.args[1], bound)
+    elseif ex.head == :block
+        for stmt in ex.args
+            _nl_collect_free_syms!(out, stmt, bound)
+            stmt isa Expr || continue
+            if stmt.head in (:(=), :function) && _nl_is_call(stmt.args[1])
+                push!(bound, stmt.args[1].args[1])   # local function name
+            elseif stmt.head == :(=) || stmt.head == :local
+                foreach(a -> _nl_collect_bound_syms!(bound, a), stmt.head == :local ? stmt.args : stmt.args[1:1])
+            end
+        end
+        return out
+    elseif ex.head == :if || ex.head == :elseif
+        _nl_collect_free_syms!(out, ex.args[1], bound)
+        branches = [copy(bound) for _ in ex.args[2:end]]
+        for (body, inner) in zip(ex.args[2:end], branches)
+            _nl_collect_free_syms!(out, body, inner)
+        end
+        union!(bound, branches...)
+        return out
     elseif ex.head == :(=) && length(ex.args) == 2
+        lhs = ex.args[1]
+        if _nl_is_call(lhs)   # short function definition
+            inner = union(bound, _nl_collect_bound_syms!(Set{Symbol}(), _nl_signature_args(lhs)))
+            return _nl_collect_free_syms!(out, ex.args[2], inner)
+        elseif lhs isa Expr && lhs.head in (:ref, :.)
+            _nl_collect_free_syms!(out, lhs, bound)
+        end
         # Named-tuple keys and `let` targets are not free.
         return _nl_collect_free_syms!(out, ex.args[2], bound)
     elseif ex.head == :let
@@ -64,8 +92,26 @@ function _nl_collect_free_syms!(out::Set{Symbol}, ex, bound::Set{Symbol} = Set{S
         return out
     elseif ex.head == :kw && length(ex.args) == 2
         return _nl_collect_free_syms!(out, ex.args[2], bound)
-    elseif ex.head == :-> || ex.head == :function || ex.head == :do
-        inner = union(bound, _nl_collect_bound_syms!(Set{Symbol}(), ex.args[1]))
+    elseif ex.head == :-> || ex.head == :function
+        inner = union(bound, _nl_collect_bound_syms!(Set{Symbol}(), _nl_signature_args(ex.args[1])))
+        return _nl_collect_free_syms!(out, ex.args[2], inner)
+    elseif ex.head == :local
+        foreach(a -> a isa Expr && _nl_collect_free_syms!(out, a, bound), ex.args)
+        return out
+    elseif ex.head == :try
+        _nl_collect_free_syms!(out, ex.args[1], bound)
+        inner = ex.args[2] isa Symbol ? union(bound, (ex.args[2],)) : bound
+        foreach(a -> _nl_collect_free_syms!(out, a, inner), ex.args[3:end])
+        return out
+    elseif ex.head == :for
+        inner = copy(bound)
+        spec = ex.args[1]
+        iterators = spec.head == :block ? spec.args : (spec,)
+        for iter in iterators
+            iter isa LineNumberNode && continue
+            _nl_collect_free_syms!(out, iter.args[2], inner)
+            _nl_collect_bound_syms!(inner, iter.args[1])
+        end
         return _nl_collect_free_syms!(out, ex.args[2], inner)
     elseif ex.head == :generator || ex.head == :comprehension ||
             ex.head == :typed_comprehension
@@ -97,6 +143,42 @@ function _nl_unknown_syms(exprs, known::Set{Symbol}, mod::Module)
                 !_nl_symbol_resolvable(s, mod)
         ]
     )
+end
+
+function _validate_helper_symbols(block, helper_names, context_module)
+    block === nothing && return nothing
+    for stmt in block.args
+        stmt isa Expr || continue
+        def = _parse_helper(stmt)
+        unknown = sort(
+            [
+                s for s in _helper_free_syms(def)
+                    if Base.isidentifier(s) && !(s in helper_names) && !_nl_symbol_resolvable(s, context_module)
+            ]
+        )
+        isempty(unknown) ||
+            error("@helpers function $(def.name) references undefined symbol(s) $(join(string.(unknown), ", ")). Helpers cannot read model parameters directly. Pass model values as arguments.")
+    end
+    return nothing
+end
+
+function _validate_initialde_symbols(
+        initial; fixed_names, re_names, prede_names, const_cov_names,
+        helper_names, model_fun_names
+    )
+    initial === nothing && return nothing
+    ir = initial.ir
+    known_vars = Set{Symbol}(vcat(fixed_names, re_names, prede_names, const_cov_names))
+    globals = Set(g.args[3].value for g in ir.globals)
+    for sym in sort(ir.var_syms)
+        resolved = sym in ir.prop_syms ? sym in const_cov_names : sym in known_vars || sym in globals
+        resolved || error("Unknown symbol $(sym) in initialDE.")
+    end
+    known_funs = Set{Symbol}(vcat(helper_names, model_fun_names))
+    for sym in sort(ir.call_syms)
+        sym in known_funs || error("Unknown function $(sym) in initialDE.")
+    end
+    return nothing
 end
 
 function _nl_check_reserved_names(names, what::AbstractString)

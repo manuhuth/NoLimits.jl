@@ -7,6 +7,16 @@ struct HelperDef
     source::Expr
 end
 
+# A helper bound to the helper tuple. `Base.Fix1` accepts only one argument before Julia 1.12.
+struct _HelperFn{F, T} <: Function
+    f::F
+    helpers::T
+end
+@inline (h::_HelperFn)(args...) = h.f(h.helpers, args...)
+
+_helper_free_syms(def::HelperDef) =
+    _nl_collect_free_syms!(Set{Symbol}(), def.body, Set(def.args))
+
 function _warn_if_mutating_helper(def::HelperDef)
     _macro_contains_mutation(def.body) || return nothing
     @warn "Possible mutation detected in @helpers for $(def.name). ForwardDiff usually handles mutation but it can increase compile time and runtime for large models, and may break some reverse-mode AD backends. Consider a non-mutating form."
@@ -79,7 +89,8 @@ Define user-provided helper functions that are available inside `@randomEffects`
 Each statement must be a function definition using short (`f(x) = expr`) or long
 (`function f(x) ... end`) form. Helper names must be unique within the block.
 
-Returns a `NamedTuple` mapping each function name to its compiled anonymous function.
+Helpers may call one another, including recursively. Pass model values as arguments.
+Returns a `NamedTuple` mapping each function name to its callable.
 The helpers `NamedTuple` is stored in the `Model` and passed automatically at
 evaluation time via `get_helper_funs`.
 
@@ -91,10 +102,23 @@ macro helpers(block)
     if isempty(defs)
         return esc(:(NamedTuple()))
     end
-    func_vals = [
-        Expr(:(=), def.name, Expr(:->, Expr(:tuple, def.args...), def.body))
-            for def in defs
-    ]
-    nt_expr = Expr(:tuple, func_vals...)
-    return esc(nt_expr)
+    names = Set(def.name for def in defs)
+    self = gensym(:helpers)
+    impls = Expr[]
+    # Each helper takes the helper tuple as first argument, so sibling and recursive
+    # calls need no captured (boxed) variables.
+    for def in defs
+        siblings = sort!(collect(intersect!(_helper_free_syms(def), names)))
+        binds = [:($s = $(_HelperFn)($self.$s, $self)) for s in siblings]
+        body = isempty(binds) ? def.body : Expr(:let, Expr(:block, binds...), def.body)
+        push!(impls, Expr(:(=), def.name, Expr(:->, Expr(:tuple, self, def.args...), body)))
+    end
+    entries = [Expr(:(=), d.name, :($(_HelperFn)($self.$(d.name), $self))) for d in defs]
+    return esc(
+        :(
+            let $self = $(Expr(:tuple, impls...))
+                $(Expr(:tuple, entries...))
+            end
+        )
+    )
 end

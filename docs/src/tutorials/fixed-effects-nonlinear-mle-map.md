@@ -272,12 +272,12 @@ fit_summary_mle
 FitResultSummary
 ════════════════════════════════════════════════════════════════════════════════════════════════
 Overview
-  method                              : mle
-  inference                           : frequentist
-  scale                               : natural
-  objective                           : 158.3987
-  iterations                          : 65
-  parameters shown (reported / total) : 4 / 4
+  method                                   : mle
+  inference                                : frequentist
+  scale                                    : natural
+  objective                                : 158.3987
+  iterations                               : 65
+  free parameters shown (reported / total) : 4 / 4
 
 Parameter estimates
   parameter      Estimate

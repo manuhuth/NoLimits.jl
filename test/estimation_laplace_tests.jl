@@ -226,6 +226,10 @@ end
         end
     end
     dm = DataModel(model, df; primary_id = :ID, time_col = :t)
+    # a non-PD matrix constant names the parameter, not a raw PosDefException
+    @test_throws "constants.Ω must be a symmetric positive definite matrix" fit_model(
+        dm, NoLimits.Laplace(); constants = (Ω = [1.0 2.0; 2.0 1.0],)
+    )
     _outer_grad_matches_fd_t(dm, NoLimits.Laplace(), NoLimits._ExactHess(); rtol = 2.0e-3)
     _outer_grad_matches_fd_t(
         dm, NoLimits.FOCEI(), NoLimits._FOCEIHess(true); rtol = 2.0e-3
@@ -443,11 +447,11 @@ end
     @test length(re_dfs.η_id.ID) == 2 && length(re_dfs.η_site.SITE) == 2
 end
 
-@testset "Laplace: prior of a fixed level shared by batches is counted once" begin
+@testset "Laplace: a fixed level shared by batches is conditioned on" begin
     # Site A is fixed through constants_re and shared by 4 subjects with free subject REs,
     # so it sits in 4 batches; site B is free (one batch). The model is linear Gaussian, so
-    # Laplace is exact: at the start the objective is the exact marginal −log p(y | θ), with
-    # the prior of the fixed site level counted once (it was counted once per batch).
+    # Laplace is exact: at the start the objective is the exact marginal −log p(y | θ, b_A).
+    # The prior of the fixed level is not added (#480: it is unbounded as ω_s -> 0).
     model = @Model begin
         @covariates begin
             t = Covariate()
@@ -478,7 +482,7 @@ end
     @test length(infos) == 5
     @test count(info -> any(<=(4), NoLimits.get_inds(info)), infos) == 4
     function exact_nll(θ)
-        ll = logpdf(Normal(0.0, θ.ω_s), bA)
+        ll = 0.0
         for i in 1:4
             V = θ.σ^2 * I + θ.ω_id^2 * ones(3, 3)
             ll += logpdf(MvNormal(fill(θ.a + bA, 3), V), df.y[df.ID .== i])
@@ -493,14 +497,13 @@ end
         r = fit_model(dm, m; constants_re = cre)
         @test get_objective(r) ≈ exact_nll(get_params(r; scale = :untransformed)) rtol = 1.0e-8
     end
-    # the RE prior summed over batches (SAEM/MCEM Q2, dev API) counts the fixed level once
+    # the RE prior summed over batches (SAEM/MCEM Q2, dev API) has no fixed-level term
     θ = ComponentArray(a = 0.3, σ = 0.5, ω_id = 0.7, ω_s = 0.9)
     lp = sum(
         NoLimits.re_logprior(dm, info, θ, zeros(NoLimits.get_n_b(info)); const_cache = cc)
             for info in infos
     )
-    @test lp ≈ 6 * logpdf(Normal(0.0, 0.7), 0.0) + logpdf(Normal(0.0, 0.9), 0.0) +
-        logpdf(Normal(0.0, 0.9), bA) rtol = 1.0e-12
+    @test lp ≈ 6 * logpdf(Normal(0.0, 0.7), 0.0) + logpdf(Normal(0.0, 0.9), 0.0) rtol = 1.0e-12
 end
 
 @testset "Laplace fit single-thread vs multithread (if available)" begin
@@ -876,6 +879,50 @@ end
     end
 end
 
+@testset "non-ForwardDiff-differentiable likelihood gives an ArgumentError (#465)" begin
+    model = @Model begin
+        @covariates begin
+            t = Covariate()
+        end
+        @fixedEffects begin
+            a = RealNumber(0.0)
+            σ = RealNumber(0.5, scale = :log)
+            ω = RealNumber(0.5, scale = :log)
+        end
+        @randomEffects begin
+            η = RandomEffect(Normal(0.0, ω); column = :ID)
+        end
+        @formulas begin
+            # Float64(η) also fails in the first EB-mode solve, before the fit loop (#484)
+            y ~ Normal(Float64(a + η), σ)
+        end
+    end
+    df = DataFrame(
+        ID = repeat(1:4, inner = 3), t = Float64.(1:12),
+        y = 1.5 .+ 0.5 .* randn(Xoshiro(141), 12)
+    )
+    dm = DataModel(model, df; primary_id = :ID, time_col = :t)
+    for m in (
+            NoLimits.Laplace(; optim_kwargs = (maxiters = 2,)),
+            NoLimits.FOCEI(; optim_kwargs = (maxiters = 2,)),
+            NoLimits.GHQuadrature(; level = 3, optim_kwargs = (maxiters = 2,)),
+            NoLimits.SAEM(; maxiters = 3),
+            NoLimits.MCEM(; maxiters = 2),
+        )
+        err = try
+            fit_model(dm, m)
+            nothing
+        catch e
+            e
+        end
+        @test err isa ArgumentError
+        @test occursin("not ForwardDiff-differentiable", err.msg)
+        # AutoFiniteDiff cannot help these estimators, so it is not advised (#484)
+        @test occursin("cannot fit this model", err.msg)
+        @test !occursin("Pass `adtype", err.msg)
+    end
+end
+
 @testset "Laplace/FOCEI constructor keyword validation (F41)" begin
     for M in (NoLimits.Laplace, NoLimits.FOCEI)
         @test_throws ArgumentError M(; multistart_n = -5)
@@ -885,6 +932,18 @@ end
         @test M(; multistart_n = 0, multistart_k = 0) isa M
     end
     @test_throws ArgumentError NoLimits.Laplace(; nan_recovery = true)
+    # #469: membership, k <= n and a finite multistart_grad_tol
+    @test_throws ArgumentError NoLimits.Laplace(; nan_recovery = :foo)
+    @test NoLimits.Laplace(; nan_recovery = "fd").nan_recovery === :fd
+    for M in (NoLimits.Laplace, NoLimits.FOCEI)
+        @test_throws ArgumentError M(; multistart_n = 10, multistart_k = 100)
+        @test_throws ArgumentError M(; multistart_grad_tol = NaN)
+        @test_throws ArgumentError M(; multistart_grad_tol = -1.0)
+        @test M(; multistart_n = 0) isa M
+    end
+    @test_throws ErrorException NoLimits.AcceptedWarmStarts(; multistart_every = 2.5)
+    @test_throws ErrorException NoLimits.AcceptedWarmStarts(; multistart_every = true)
+    @test NoLimits.AcceptedWarmStarts(; multistart_every = 2).multistart_every == 2
     @test_throws ErrorException NoLimits.FOCEI(; jitter = -1.0)
     @test_throws ErrorException NoLimits.FOCEI(; max_tries = 0)
 end

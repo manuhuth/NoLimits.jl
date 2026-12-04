@@ -888,6 +888,19 @@ macro Model(block)
         local $(signal_names_var) = $(de_var) === nothing ? Symbol[] :
             get_de_signals($(de_var))
 
+        _validate_helper_symbols(
+            $(QuoteNode(helpers_expr === nothing ? nothing : helpers_expr.args[end])),
+            $(helper_names_var), $(__module__)
+        )
+        _validate_initialde_symbols(
+            $(initial_var);
+            fixed_names = $(fixed_names_var),
+            re_names = $(random_names_var),
+            prede_names = $(prede_names_var),
+            const_cov_names = $(const_cov_names_var),
+            helper_names = $(helper_names_var),
+            model_fun_names = $(model_fun_names_var)
+        )
         _validate_model_symbols(
             $(formulas_var), $(random_var), $(covariates_var), $(fixed_var);
             fixed_names = $(fixed_names_var),

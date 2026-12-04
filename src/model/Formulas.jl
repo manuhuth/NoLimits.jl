@@ -699,7 +699,7 @@ function _collect_arg_syms!(s::Set{Symbol}, ex::Expr)
 end
 _collect_assigned_syms!(::Set{Symbol}, ex) = nothing
 function _collect_assigned_syms!(s::Set{Symbol}, ex::Expr)
-    ex.head == :(=) && ex.args[1] isa Symbol && push!(s, ex.args[1])
+    ex.head == :(=) && _nl_collect_bound_syms!(s, ex.args[1])
     foreach(a -> _collect_assigned_syms!(s, a), ex.args)
     return nothing
 end
@@ -722,7 +722,10 @@ function _qcg_index(ex::Expr, mod::Module, locals::Set{Symbol})
     return Expr(ex.head, map(a -> _qcg_index(a, mod, locals), ex.args)...)
 end
 function _qcg(ex::Expr, mod::Module, locals::Set{Symbol})
-    if ex.head == :call && ex.args[1] isa Symbol
+    if ex.head in (:->, :function)
+        inner = union(locals, _macro_scope_bound(ex))
+        return Expr(ex.head, map(a -> _qcg(a, mod, inner), ex.args)...)
+    elseif ex.head == :call && ex.args[1] isa Symbol
         return Expr(
             :call, _qcg_sym(ex.args[1], mod, locals),
             map(a -> _qcg(a, mod, locals), ex.args[2:end])...
@@ -852,7 +855,7 @@ macro formulas(block)
     end
 
     delete!(var_syms, :t)
-    delete!(var_syms, :ξ)
+    # A bare ξ stays: it binds only when the model declares a name ξ (#467).
     for name in det_names
         delete!(var_syms, name)
     end

@@ -1,12 +1,12 @@
 FitResultSummary
 ════════════════════════════════════════════════════════════════════════════════════════════════
 Overview
-  method                              : mcem
-  inference                           : frequentist
-  scale                               : natural
-  objective                           : -157.2603
-  iterations                          : 20
-  parameters shown (reported / total) : 5 / 5
+  method                                   : mcem
+  inference                                : frequentist
+  scale                                    : natural
+  objective                                : -157.2603
+  iterations                               : 20
+  free parameters shown (reported / total) : 5 / 5
 
 Parameter estimates
   parameter      Estimate

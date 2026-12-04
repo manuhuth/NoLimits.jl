@@ -7,6 +7,12 @@ The Laplace approximation is a widely used technique for integrating out random 
 - Requires a model with random effects.
 - Requires at least one free fixed effect.
 - Supports nonlinear models, including ODE-based models.
+- Outcomes whose log-density is piecewise linear in the location, such as
+  `Distributions.Laplace`, are not supported: their data Hessian is 0 almost everywhere, so the
+  Laplace objective can grow without bound in the random-effect scale. `fit_model` warns for such
+  models; use [FOCEI](focei.md), [SAEM](saem.md) or [MCEM](mcem.md) instead.
+  [`get_marginal_likelihood`](@ref) scales its quadrature rule by the Fisher-information
+  curvature for these outcomes, and needs a higher `level` than for smooth outcomes.
 
 If the model has no random effects, `Laplace` will raise an error. Use a fixed-effects method such as [`MLE`](mle.md) or [`MAP`](mle.md#MAP-Estimation) instead.
 
@@ -59,7 +65,7 @@ The `Laplace` constructor exposes options that control the outer fixed-effects o
 | --- | --- | --- |
 | `optimizer` | `LBFGS(m = 20, linesearch = BackTracking(maxstep = 1.0))` | outer optimizer over fixed effects |
 | `optim_kwargs` | `(; maxiters = 1000)`, plus `reltol = 1e-12` for an Optim.jl optimizer | outer optimizer settings |
-| `adtype` | `AutoForwardDiff()` | AD backend for the outer gradient |
+| `adtype` | `AutoForwardDiff()` | unused (the outer gradient is analytic) |
 | `inner_optimizer` | `NewtonInner(x_abstol = 1e-10)` | optimizer for the per-batch EB modes |
 | `inner_kwargs` | `NamedTuple()` | settings for the LBFGS inner path (opt-in or Newton fallback) |
 | `inner_adtype` | `AutoForwardDiff()` | AD backend for the inner problem |
@@ -289,6 +295,9 @@ Validation rules for `constants_re`:
 - Keys must match random-effect names declared in `@randomEffects`.
 - Level names must exist in the corresponding grouping column.
 - Values must have the correct dimension (scalar for univariate RE; vector for multivariate RE).
+
+A fixed level is conditioned on: it contributes the conditional likelihood of its observations,
+and its random-effect prior density is not part of the objective.
 
 ## Accessing Results
 

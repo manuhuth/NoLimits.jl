@@ -491,7 +491,7 @@ function build_re_measure_from_batch(
                 #   (-∞,b)    → shift-exp  (T(z) = b-exp(z), log|T'| = z)
                 #   (a,b) fin → scaled σ   (T(z) = a+(b-a)σ(z), log|T'| = log(b-a)+log σ+log(1-σ))
                 # logcorrection = logpdf(dist, T(z)) + log|T'(z)| + z²/2 + log(2π)/2
-                # Note: ForwardDiff compatibility depends on Distributions.jl's logpdf
+                # _logpdf_ad: Dual-safe truncation normalizer; otherwise Distributions.jl logpdf
                 # for the specific distribution type (works for most built-in types).
                 has_npf = true
                 has_correction = true
@@ -505,7 +505,7 @@ function build_re_measure_from_batch(
                             z_k -> begin
                                 zz = z_k[1]
                                 T_z = eltype(z_k)
-                                Distributions.logpdf(d, zz) +
+                                _logpdf_ad(d, zz) +
                                     convert(T_z, zz)^2 / 2 + log(convert(T_z, 2π)) / 2
                             end
                         )
@@ -520,7 +520,7 @@ function build_re_measure_from_batch(
                                 zz = z_k[1]
                                 T_z = eltype(z_k)
                                 η = a + exp(zz)
-                                Distributions.logpdf(d, η) +
+                                _logpdf_ad(d, η) +
                                     convert(T_z, zz) + convert(T_z, zz)^2 / 2 +
                                     log(convert(T_z, 2π)) / 2
                             end
@@ -536,7 +536,7 @@ function build_re_measure_from_batch(
                                 zz = z_k[1]
                                 T_z = eltype(z_k)
                                 η = b_hi - exp(zz)
-                                Distributions.logpdf(d, η) +
+                                _logpdf_ad(d, η) +
                                     convert(T_z, zz) + convert(T_z, zz)^2 / 2 +
                                     log(convert(T_z, 2π)) / 2
                             end
@@ -556,7 +556,7 @@ function build_re_measure_from_batch(
                                 T_z = eltype(z_k)
                                 σz = one(T_z) / (one(T_z) + exp(-convert(T_z, zz)))
                                 η = a + (b_hi - a) * σz
-                                Distributions.logpdf(d, η) +
+                                _logpdf_ad(d, η) +
                                     log(b_hi - a) + log(σz) + log(one(T_z) - σz) +
                                     convert(T_z, zz)^2 / 2 + log(convert(T_z, 2π)) / 2
                             end
@@ -719,16 +719,29 @@ function build_centered_re_measure(
         jitter::Float64 = 1.0e-6,
         max_tries::Int = 6,
         θ_prior::ComponentArray = θu,
-        H_star::Union{Nothing, AbstractMatrix} = nothing
+        H_star::Union{Nothing, AbstractMatrix} = nothing,
+        fisher_nonsmooth::Bool = true
     )
     # Always work in Float64: SAEM stores eb_modes as Float32, and the Hessian
     # computation promotes to Float64 regardless, so T must be Float64.
     b_star = Vector{Float64}(b_star)
     T = Float64
-    # `H_star`: the exact Hessian at b_star (same θu) when the caller already has it
-    H = H_star !== nothing && size(H_star) == (length(b_star), length(b_star)) ?
-        Matrix{Float64}(H_star) :
+    # `H_star`: the exact Hessian at b_star (same θu) when the caller already has it.
+    # A nonsmooth outcome has a data Hessian of 0 almost everywhere: scale by the FOCEI
+    # (Fisher-information) curvature instead (#468). Off in the GHQ fit, whose outer
+    # gradient lifts the exact-Hessian scale (`_ghq_lift_mode`).
+    H = if H_star !== nothing && size(H_star) == (length(b_star), length(b_star))
+        Matrix{Float64}(H_star)
+    elseif fisher_nonsmooth &&
+            _batch_has_nonsmooth_outcome(dm, batch_info, θu, b_star, const_cache, ll_cache)
+        -Matrix{Float64}(
+            _focei_negH_batch(
+                dm, batch_info, θu, b_star, const_cache, ll_cache; interaction = true
+            )
+        )
+    else
         _laplace_hessian_b(dm, batch_info, θu, b_star, const_cache, ll_cache, nothing, bi)
+    end
     # S only places the nodes — the change-of-variables correction compensates any
     # invertible scaling exactly — so the admissibility test is plain definiteness of -H,
     # which is also what `negH_definite_without_jitter` now applies to the Laplace *value*
@@ -888,40 +901,55 @@ function build_adaptive_transport_measure(
     # its preimage only by the transport Jacobian term), else from the prior center u = 0
     u0 = (b_star === nothing || !(base_val isa CompositeRE) || length(b_star) != n) ? nothing :
         _transport_inverse(base_val, b_star)
-    u = (u0 !== nothing && all(isfinite, u0) && isfinite(F(u0))) ? u0 : zeros(Float64, n)
-    dr = ForwardDiff.DiffResults.HessianResult(u)
+    dr = ForwardDiff.DiffResults.HessianResult(zeros(Float64, n))
     eval! = v -> ForwardDiff.hessian!(dr, F, v)
-    eval!(u)
-    Fu = ForwardDiff.DiffResults.value(dr)
-    isfinite(Fu) || return nothing
-    for _ in 1:maxiter
-        g = copy(ForwardDiff.DiffResults.gradient(dr))
-        A = -Matrix(ForwardDiff.DiffResults.hessian(dr))
-        (all(isfinite, g) && all(isfinite, A)) || break
-        maximum(abs, g) <= gtol * max(1.0, abs(Fu)) && break
-        λ = 0.0
-        C = cholesky(Symmetric(A); check = false)
-        while !issuccess(C)
-            λ = λ == 0 ? 1.0e-6 * max(1.0, maximum(abs, A)) : 10λ
-            λ > 1.0e12 && break
-            C = cholesky(Symmetric(A + λ * I); check = false)
-        end
-        issuccess(C) || break
-        d = C \ g
-        t, slope, moved = 1.0, dot(g, d), false
-        while t > 1.0e-10
-            Fn = F(u .+ t .* d)
-            if isfinite(Fn) && Fn >= Fu + 1.0e-4 * t * slope
-                u .+= t .* d
-                moved = true
-                break
-            end
-            t /= 2
-        end
-        moved || break
+    # Damped Newton ascent from u (in place); returns (F(u), converged).
+    function ascend!(u)
+        local Fu, g, A, C, λ, d, t, slope, moved, Fn
         eval!(u)
         Fu = ForwardDiff.DiffResults.value(dr)
+        isfinite(Fu) || return (Fu, false)
+        for _ in 1:maxiter
+            g = copy(ForwardDiff.DiffResults.gradient(dr))
+            A = -Matrix(ForwardDiff.DiffResults.hessian(dr))
+            (all(isfinite, g) && all(isfinite, A)) || break
+            maximum(abs, g) <= gtol * max(1.0, abs(Fu)) && return (Fu, true)
+            λ = 0.0
+            C = cholesky(Symmetric(A); check = false)
+            while !issuccess(C)
+                λ = λ == 0 ? 1.0e-6 * max(1.0, maximum(abs, A)) : 10λ
+                λ > 1.0e12 && break
+                C = cholesky(Symmetric(A + λ * I); check = false)
+            end
+            issuccess(C) || break
+            d = C \ g
+            t, slope, moved = 1.0, dot(g, d), false
+            while t > 1.0e-10
+                Fn = F(u .+ t .* d)
+                if isfinite(Fn) && Fn >= Fu + 1.0e-4 * t * slope
+                    u .+= t .* d
+                    moved = true
+                    break
+                end
+                t /= 2
+            end
+            moved || break
+            eval!(u)
+            Fu = ForwardDiff.DiffResults.value(dr)
+        end
+        return (Fu, false)
     end
+    warm = u0 !== nothing && all(isfinite, u0) && isfinite(F(u0))
+    u = warm ? u0 : zeros(Float64, n)
+    Fu, conv = ascend!(u)
+    # A warm start at the preimage of a boundary mode (u ≈ -28 for b* ≈ 0) sits on a flat
+    # region where Newton stalls (#456): retry from the prior center, keep the better.
+    if warm && !conv
+        uc = zeros(Float64, n)
+        Fc, _ = ascend!(uc)
+        (isfinite(Fc) && !(Fc <= Fu)) && (u = uc; Fu = Fc)
+    end
+    isfinite(Fu) || return nothing
     eval!(u)
     A = -Matrix(ForwardDiff.DiffResults.hessian(dr))
     all(isfinite, A) || return nothing

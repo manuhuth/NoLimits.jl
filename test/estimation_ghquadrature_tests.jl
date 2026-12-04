@@ -751,6 +751,18 @@ end
         params = NoLimits.get_params(res; scale = :untransformed)
     end
 
+    # ── level = :auto refines until successive rules agree to 1e-2 nats (#456) ──
+    @testset ":auto level reaches the fine-rule estimate" begin
+        rng = Xoshiro(2)
+        b = 0.84 .* randn(rng, 25)
+        dfp = DataFrame(ID = repeat(1:25, inner = 6), t = repeat(0.0:5.0, 25))
+        dfp.y = [rand(rng, Poisson(exp(-2.0 + b[i]))) for i in dfp.ID]
+        dmp = DataModel(fx_pois_model(), dfp; primary_id = :ID, time_col = :t)
+        ω(m) = NoLimits.get_params(fit_model(dmp, m); scale = :untransformed).ω
+        # 0.5 nats stopped at level 3 here (ω 0.807 against 0.856)
+        @test ω(GHQuadrature()) ≈ ω(GHQuadrature(level = 9)) atol = 1.0e-2
+    end
+
     # ── oversized batch refused before any grid is built ──────────────────────
     @testset "oversized joint RE batch is refused fast" begin
         model = @Model begin

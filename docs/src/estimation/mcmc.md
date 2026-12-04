@@ -94,16 +94,19 @@ When `n_samples` and `n_adapt` are not explicitly provided in `turing_kwargs`, N
 | Sampler kind | Default `n_samples` | Default `n_adapt` |
 | --- | --- | --- |
 | `NUTS` | `1000` | `500` |
-| `HMC` | `1500` | `750` |
+| `HMC` | `1500` | `0` |
 | `MH` | `2500` | `0` |
-| Other | `1000` | `500` |
+| Other | `1000` | `0` |
+
+Only `NUTS` adapts its step size, so `n_adapt` applies to `NUTS` only. With `NUTS`, `n_samples = 1` requires `n_adapt >= 1`.
 
 ## Turing.jl Interface
 
 `MCMC` interfaces directly with [Turing.jl](https://turinglang.org/). The interaction between NoLimits and Turing is as follows:
 
 - `sampler` is passed directly to `Turing.sample`.
-- `turing_kwargs` are forwarded to `Turing.sample` after removing `n_samples` and `n_adapt`, which NoLimits handles explicitly.
+- `turing_kwargs` are forwarded to `Turing.sample` after removing `n_samples` and `n_adapt`, which NoLimits handles explicitly. A key within two edits of `n_samples`, `n_adapt`, `n_chains` or `progress` (for example `n_sample`) raises a warning, since `Turing.sample` ignores unknown keywords.
+- `n_chains` (alias `nchains`) runs several chains through Turing's multi-chain `sample` method, with `parallel` as the ensemble algorithm (default `MCMCSerial()`, or `MCMCThreads()`/`MCMCDistributed()`). The chain then has one slice per chain, and posterior means, chain-based UQ and summaries pool all chains. A `theta_0_untransformed` start is used for every chain.
 - If `progress` is not set in `turing_kwargs`, NoLimits uses the value from `MCMC(progress=...)`.
 - If `verbose` is not set in `turing_kwargs`, the default is `false`.
 - `adtype` sets the automatic differentiation backend of the default `NUTS(0.75)` sampler. A gradient-based sampler you pass carries its own backend (e.g. `NUTS(0.75; adtype = AutoForwardDiff())`); an `adtype` that differs from it raises an error, and a gradient-free sampler ignores it with a warning.
@@ -117,7 +120,7 @@ The call `fit_model(dm, NoLimits.MCMC(...); ...)` accepts the following keyword 
 - **`ode_args`, `ode_kwargs`** - Forwarded to ODE solvers used during likelihood evaluation.
 - **`serialization`** - Controls whether likelihood evaluation proceeds via `EnsembleSerial()` or `EnsembleThreads()`.
 - **`rng`** - Random number generator used for sampling.
-- **`theta_0_untransformed`** - When provided (and `turing_kwargs` does not already include `initial_params`), this value initializes the free fixed effects.
+- **`theta_0_untransformed`** - When provided (and `turing_kwargs` does not already include `initial_params`), this value initializes the free fixed effects. Each value must lie in the support of its prior; otherwise an `ArgumentError` is raised.
 - **`store_data_model`** - If `true`, stores the `DataModel` inside the `FitResult` for use by downstream accessor functions.
 
 Not supported:
@@ -255,6 +258,8 @@ diagnostics = get_diagnostics(res)
 ```
 
 There is no single optimized objective value: `get_objective(res)` returns the mean negative log posterior density over the post-warm-up draws (lower is better, as for the optimization methods; `NaN` if the sampler records no log-density), and `get_converged(res)` returns `missing`.
+
+The point estimate `get_params(res)` and the one reported by `summarize(res)` is the posterior mean. For chain-based UQ (`compute_uq(res; method = :chain)`), `get_uq_estimates(uq; scale = :transformed)` returns means of the transformed draws, which generally differ from the transform of the natural-scale means.
 
 ## Batch and Likelihood Weights
 

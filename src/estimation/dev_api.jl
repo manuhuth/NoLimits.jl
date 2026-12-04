@@ -55,6 +55,8 @@ export saem_closed_form_eligibility, saem_sufficient_statistics, saem_closed_for
 @inline _dev_ll_cache(::DataModel, cache::LikelihoodCache) = cache
 @inline _dev_ll_cache(::DataModel, cache::AbstractVector) = first(cache)
 _dev_ll_cache(dm::DataModel, ::Nothing) = build_likelihood_cache(dm; force_saveat = true)
+# A FOCE curvature evaluates the FOCE log-joint (#457), so its cache carries the flag.
+_dev_ll_cache(dm::DataModel, cache, curvature) = _with_foce(_dev_ll_cache(dm, cache), _foce_of(curvature))
 
 """
     solve_individual(dm, idx, θ, η; cache=nothing, dense=false) -> Union{Nothing, NamedTuple}
@@ -87,6 +89,8 @@ end
 Observation log-likelihood `log p(y | θ, η)` (no random-effect prior). The population form
 sums over individuals (this is `loglikelihood`); the batch form sums over the batch's
 individuals with η built from the flat vector `b`. θ is natural-scale and symmetrized here.
+With likelihood weights (`DataModel(...; likelihood_weights)`) the per-individual form
+returns `v_i * log p(y_i | θ, η_i)`.
 Returns `-Inf` on solve failure or non-finite density.
 """
 conditional_loglikelihood(dm::DataModel, θ::ComponentArray, η; kwargs...) = loglikelihood(
@@ -208,7 +212,7 @@ function complete_data_loglikelihood_hessian(
     )
     return inner_curvature(
         curvature, dm, batch, θ, b, const_cache,
-        _dev_ll_cache(dm, cache), CurvatureWorkspace()
+        _dev_ll_cache(dm, cache, curvature), CurvatureWorkspace()
     )
 end
 
@@ -287,12 +291,14 @@ function _empirical_bayes_batches(
         constants_re::NamedTuple = NamedTuple(), ebe_options::EBEOptions = EBEOptions(),
         rescue = nothing, ode_args::Tuple = (), ode_kwargs::NamedTuple = NamedTuple(),
         serialization::SciMLBase.EnsembleAlgorithm = EnsembleThreads(),
-        rng::AbstractRNG = _default_rng()
+        rng::AbstractRNG = _default_rng(), foce::Bool = false
     )
     θ_re = symmetrize_psd_parameters(θ, get_fixed(get_model(dm)))
-    cache = build_likelihood_cache(
-        dm; ode_args = ode_args, ode_kwargs = ode_kwargs,
-        serialization = serialization, force_saveat = true
+    cache = _with_foce(
+        build_likelihood_cache(
+            dm; ode_args = ode_args, ode_kwargs = ode_kwargs,
+            serialization = serialization, force_saveat = true
+        ), foce
     )
     _, infos, cc = build_re_batch_infos(dm, constants_re)
     bstars, _ = _compute_bstars(
@@ -340,7 +346,7 @@ function empirical_bayes_covariance(
         curvature::AbstractCurvature = ExactHessianCurvature(), jitter = 1.0e-6,
         max_tries::Int = 6, adaptive::Bool = false, scale_factor = 0.0
     )
-    c = _dev_ll_cache(dm, cache)
+    c = _dev_ll_cache(dm, cache, curvature)
     θ_re = symmetrize_psd_parameters(θ, get_fixed(get_model(dm)))
     _, _, chol = _laplace_logdet_negH(
         dm, batch, θ_re, b_star, const_cache, c, nothing, 1;
@@ -389,7 +395,7 @@ function laplace_marginal(
         curvature::AbstractCurvature = ExactHessianCurvature(), jitter = 1.0e-6,
         max_tries::Int = 6, adaptive::Bool = false, scale_factor = 0.0
     )
-    c = _dev_ll_cache(dm, cache)
+    c = _dev_ll_cache(dm, cache, curvature)
     logf = _laplace_logf_batch(dm, batch, θ, b_star, const_cache, c)
     logdet_negH, _, _ = _laplace_logdet_negH(
         dm, batch, θ, b_star, const_cache, c, nothing, 1;
@@ -415,7 +421,7 @@ function laplace_marginal(
     )
     constants_re = _as_namedtuple(constants_re)
     bstars, infos, cc, θ_re, cache = _empirical_bayes_batches(
-        dm, θ; constants_re = constants_re, kwargs...
+        dm, θ; constants_re = constants_re, foce = _foce_of(curvature), kwargs...
     )
     isempty(infos) && return zero(eltype(θ_re))
     return sum(
@@ -472,7 +478,7 @@ function laplace_marginal_gradient(
         use_trace_logdet_grad::Bool = true, use_hutchinson::Bool = false,
         hutchinson_n::Int = 8, rng::AbstractRNG = _default_rng()
     )
-    c = _dev_ll_cache(dm, cache)
+    c = _dev_ll_cache(dm, cache, curvature)
     res = _laplace_grad_batch(
         dm, batch, θ, b_star, const_cache, c, nothing, 1;
         jitter = jitter, max_tries = max_tries, growth = growth, adaptive = adaptive,
@@ -522,9 +528,10 @@ function _dev_laplace_population(
         ode_kwargs::Union{NamedTuple, AbstractDict} = NamedTuple(),
         serialization::SciMLBase.EnsembleAlgorithm = EnsembleThreads()
     )
-    dm, infos, cc, cache, constants_re, serialization = _dev_laplace_setup(
+    dm, infos, cc, cache0, constants_re, serialization = _dev_laplace_setup(
         target, constants_re, ode_args, ode_kwargs, serialization
     )
+    cache = _with_foce(cache0, _foce_of(curvature))
     θ_re = symmetrize_psd_parameters(θ, get_fixed(get_model(dm)))
     zero_grad = ComponentArray(zeros(eltype(θ_re), length(θ_re)), getaxes(θ_re))
     isempty(infos) && return (zero(eltype(θ_re)), zero_grad)
@@ -1672,7 +1679,9 @@ is bit-identical to the SAEM fit's per-iteration current statistics and plugs st
   is structured, the level's own mean is subtracted from `x` first; `known_mean` is `true`
   when that mean carries no fixed effect at all, in which case `second` is already the
   central second moment and the closed-form variance update uses it directly.
-- `outcome[col] = (family, s1, s2, ss, n)`: additive residual sufficient statistics.
+- `outcome[col] = (family, s1, s2, ss, n)`: additive residual sufficient statistics. With
+  likelihood weights `v` each observation counts with `w * v` (batch weight times
+  likelihood weight), so `n` is the weighted count.
 - `hmm[col] = (family, target, sum_w, sum_wy)`: additive HMM emission statistics.
 
 Federated aggregation: `outcome`/`hmm` fields are plain sums (add directly across sites);
@@ -1879,6 +1888,11 @@ struct FitContext{D, B, C, K}
     constants_re::NamedTuple
 end
 
+# FOCE modes are those of the FOCE log-joint (#457).
+_dev_foce_ctx(ctx::FitContext, method) = method isa FOCEI && !method.interaction ?
+    FitContext(ctx.dm, ctx.batch_infos, ctx.const_cache, _with_foce(ctx.cache, true), ctx.constants_re) :
+    ctx
+
 """
     build_fit_context(dm; constants_re=NamedTuple(), ode_args=(), ode_kwargs=NamedTuple())
         -> FitContext
@@ -2034,11 +2048,15 @@ function laplace_marginal(
         rng::AbstractRNG = _default_rng(), kwargs...
     )
     isempty(ctx.batch_infos) && return zero(eltype(θ))
-    bstars = empirical_bayes(ctx, θ; ebe_options = ebe_options, rescue = rescue, rng = rng)
+    cache = _with_foce(ctx.cache, _foce_of(curvature))
+    bstars, _ = _compute_bstars(
+        ctx.dm, symmetrize_psd_parameters(θ, get_fixed(get_model(ctx.dm))), ctx.constants_re,
+        cache, ebe_options, rng; rescue = rescue
+    )
     return sum(
         _batch_weight(ctx.dm, get_inds(ctx.batch_infos[bi])) * laplace_marginal(
                 ctx.dm, θ, ctx.batch_infos[bi], bstars[bi];
-                const_cache = ctx.const_cache, cache = ctx.cache,
+                const_cache = ctx.const_cache, cache = cache,
                 curvature = curvature, kwargs...
             )
             for bi in eachindex(ctx.batch_infos) if !iszero(_batch_weight(ctx.dm, get_inds(ctx.batch_infos[bi])))
@@ -2228,7 +2246,7 @@ function build_fit_result(
     modes = eb_modes === :auto ?
         (
             kind in (:frequentist_re, :ghquadrature, :saem, :mcem) ?
-            empirical_bayes(ctx, θ) : nothing
+            empirical_bayes(_dev_foce_ctx(ctx, method), θ) : nothing
         ) : eb_modes
     return build_fit_result(ctx.dm, method, θ; kind = kind, eb_modes = modes, kwargs...)
 end

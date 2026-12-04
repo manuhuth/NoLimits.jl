@@ -591,13 +591,13 @@ function _nl_fitresult_show_line(res::FitResult)
     method_name = _nl_method_name(get_method(res))
     objective_str = _nl_fmt_compact_value(get_objective(res))
     converged = get_converged(res)
-    n_params = try
-        length(get_params(res; scale = :untransformed))
+    n_free_params = try
+        length(get_params(res; scale = :transformed))
     catch
         "?"
     end
     dm_state = get_data_model(res) === nothing ? "not_stored" : "stored"
-    return "FitResult(method=$(method_name), objective=$(objective_str), converged=$(converged), n_params=$(n_params), data_model=$(dm_state))"
+    return "FitResult(method=$(method_name), objective=$(objective_str), converged=$(converged), n_free_params=$(n_free_params), data_model=$(dm_state))"
 end
 
 Base.show(io::IO, res::FitResult) = print(io, _nl_fitresult_show_line(res))
@@ -934,6 +934,13 @@ end
 _scale_domain(s::Logit) = ("values in ($(s.lower), $(s.upper))", x -> s.lower < x < s.upper)
 
 function _validate_constant_domain(name::Symbol, spec::TransformSpec, val)
+    if spec.kind in (:cholesky, :expm, :lie)
+        M = reshape(float.(collect(val)), spec.size)
+        (isapprox(M, M'; rtol = 1.0e-8) && isposdef(Symmetric(M))) || throw(
+            ArgumentError("constants.$(name) must be a symmetric positive definite matrix; got $(val).")
+        )
+        return nothing
+    end
     if spec.kind === :elementwise && spec.mask !== nothing
         v = collect(val)
         for j in eachindex(spec.mask)
@@ -984,6 +991,13 @@ function _validate_fit_overrides(dm::DataModel, kwargs::NamedTuple)
         error("penalty must be a NamedTuple or Dict such as (a = 100.0,); got $(typeof(penalty)).")
     extra = get(kwargs, :extra_objective, nothing)
     extra === nothing || _validate_extra_objective(dm, extra)
+    # A solver in ode_args reached solve(prob, alg, ode_args...) as a bad positional (#468).
+    ode_args = get(kwargs, :ode_args, ())
+    ode_args isa Tuple && any(a -> a isa SciMLBase.AbstractDEAlgorithm, ode_args) && throw(
+        ArgumentError(
+            "ode_args contains an ODE algorithm. ode_args are extra positional arguments passed after the algorithm, as in solve(prob, alg, ode_args...). Choose the solver with set_solver_config(model; alg = ...) instead."
+        )
+    )
     (isempty(keys(constants)) && isempty(keys(penalty))) && return nothing
     fe = get_fixed(get_model(dm))
     fixed_set = Set(get_names(fe))
@@ -995,13 +1009,59 @@ function _validate_fit_overrides(dm::DataModel, kwargs::NamedTuple)
             error("penalty.$(name) must be a finite, non-negative number (the penalty is quadratic regularization); got $(repr(w)).")
     end
     if !isempty(keys(constants))
+        _validate_constant_shapes(fe, constants)
         ft = get_transform(fe)
         for (i, name) in enumerate(ft.names)
             haskey(constants, name) &&
                 _validate_constant_domain(name, ft.specs[i], getfield(constants, name))
         end
+        _warn_constants_outside_bounds(fe, constants)
     end
     return nothing
+end
+
+# A constant of the wrong size or with NaN otherwise fails as an unnamed DimensionMismatch
+# deep in the objective, or fits to an Inf objective (#465).
+function _validate_constant_shapes(fe::FixedEffects, constants::NamedTuple)
+    θ0 = get_θ0_untransformed(fe)
+    for name in keys(constants)
+        v = getfield(constants, name)
+        ref = getproperty(θ0, name)
+        ok = ref isa AbstractArray ? (v isa AbstractArray && length(v) == length(ref)) :
+            v isa Number
+        ok || error(
+            "constants.$(name) must match the declared parameter: expected " *
+                (ref isa AbstractArray ? "$(length(ref)) values (size $(size(ref)))" : "a scalar") *
+                ", got " * (v isa AbstractArray ? "$(length(v)) values (size $(size(v)))" : repr(v)) * "."
+        )
+        (v isa Number || eltype(v) <: Number) && !all(isfinite, v) &&
+            error("constants.$(name) contains a non-finite value ($(repr(v))). All constants must be finite.")
+    end
+    return nothing
+end
+
+# Fixing a parameter outside its search box can be intentional, but is often a typo (#465).
+function _warn_constants_outside_bounds(fe::FixedEffects, constants::NamedTuple)
+    lo_all, hi_all = get_bounds_untransformed(fe)
+    for name in keys(constants)
+        hasproperty(lo_all, name) || continue
+        v, lo, hi = getfield(constants, name), getproperty(lo_all, name), getproperty(hi_all, name)
+        (lo isa Union{Real, AbstractArray{<:Real}} && length(lo) == length(v)) || continue
+        all(vec(collect(lo)) .<= vec(collect(v)) .<= vec(collect(hi))) ||
+            @warn "constants.$(name) = $(v) lies outside its declared bounds [$(lo), $(hi)]; it is used as given."
+    end
+    return nothing
+end
+
+# A penalty on a parameter fixed by constants only shifts the objective; drop it (#465).
+function _drop_constant_penalties(kwargs::NamedTuple)
+    pen = get(kwargs, :penalty, NamedTuple())
+    con = get(kwargs, :constants, NamedTuple())
+    (pen isa NamedTuple && con isa NamedTuple) || return kwargs
+    both = Tuple(k for k in keys(pen) if haskey(con, k))
+    isempty(both) && return kwargs
+    @warn "Penalties on parameters fixed through constants are ignored." parameters = collect(both)
+    return merge(kwargs, (penalty = Base.structdiff(pen, NamedTuple{both}),))
 end
 
 # `extra_objective` is called as `f(θu)`; a non-callable or wrong-arity value used to
@@ -1095,6 +1155,12 @@ function _validate_theta_override(dm::DataModel, θ, option::AbstractString)
 end
 
 function _validate_theta_0(dm::DataModel, θ0)
+    # Every estimator needs a complete start, including parameters fixed by constants (#465).
+    if θ0 !== nothing
+        for n in get_names(get_fixed(get_model(dm)))
+            hasproperty(θ0, n) || error("theta_0_untransformed is missing parameter $(n).")
+        end
+    end
     return _validate_theta_override(
         dm, θ0, "theta_0_untransformed"
     )
@@ -1193,6 +1259,11 @@ function _validate_user_bounds(
     return nothing
 end
 
+# Derivative-free Optim optimizers that Optimization.jl wraps in Fminbox under a box
+# (ParticleSwarm takes the box natively) (#492).
+_is_fminbox_dfo(opt) = opt isa OptimizationOptimJL.Optim.ZerothOrderOptimizer &&
+    !(opt isa OptimizationOptimJL.Optim.ParticleSwarm)
+
 function resolve_optimizer_bounds(
         fe, free_names, θ0_free_t, optimizer, user_lb, user_ub,
         effective_constants::NamedTuple; ignore_model_bounds::Bool = false,
@@ -1273,6 +1344,8 @@ function resolve_optimizer_bounds(
             )
         )
     end
+    use_bounds && emit_info && _is_fminbox_dfo(optimizer) &&
+        @warn "$(method_label): with bounds, Optimization.jl wraps $(nameof(typeof(optimizer))) in Optim.Fminbox, whose barrier loop can stop a derivative-free optimizer early. Prefer an optimizer with native bounds, e.g. NLopt.LN_BOBYQA() or NLopt.LN_NELDERMEAD() via OptimizationNLopt."
     if use_bounds
         fixed = findfirst(i -> isfinite(lb[i]) && lb[i] == ub[i], eachindex(lb))
         if fixed !== nothing
@@ -1731,6 +1804,10 @@ end
 
 # Warn (never error) when the modes a fit returns miss the EBE gradient tolerance. Skipped
 # for models without random effects and outside plain floating-point θ (never inside AD).
+# NewtonInner also stops on a small step (x_abstol), which leaves gradients up to ~1e-7 on
+# healthy fits; only a gradient two orders above the tolerance signals a bad mode (#471).
+_ebe_grad_exceeds(norms, tol) = any(>(100 * tol), norms)
+
 function _warn_ebe_grad_tol(
         ebe_cache, dm::DataModel, batch_infos, θu::ComponentArray,
         const_cache, ll_cache, grad_tol; label::AbstractString = "Fit"
@@ -1740,7 +1817,7 @@ function _warn_ebe_grad_tol(
     isfinite(tol) && tol > 0 || return nothing
     norms = _ebe_grad_norms(ebe_cache, dm, batch_infos, θu, const_cache, ll_cache)
     all(iszero, norms) && return nothing
-    if any(>(tol), norms)
+    if _ebe_grad_exceeds(norms, tol)
         @warn "$(label): the returned empirical Bayes estimates do not satisfy the EBE gradient tolerance for all batches; treat the marginal-likelihood approximation with care." max_grad = maximum(norms) grad_tol = tol
     end
     return nothing
@@ -1919,6 +1996,12 @@ function get_random_effects(
     end
     if get_result(res) isa PooledResult
         return _pooled_re_dataframes(dm, get_eta_vec(get_result(res)); flatten = flatten)
+    end
+    if get_result(res) isa MCMCResult
+        # posterior means over all post-warmup draws (#473)
+        θu = get_params(res; scale = :untransformed)
+        η_vec = _mcmc_random_effects_means(res, dm, constants_re, θu)
+        return _pooled_re_dataframes(dm, η_vec; flatten = flatten)
     end
     error("Random-effects access not supported for this method.")
 end
@@ -2844,6 +2927,8 @@ function get_loglikelihood(
             dm, θu, get_eta_vec(get_result(res)); ode_args = ode_args,
             ode_kwargs = ode_kwargs, serialization = serialization
         )
+    elseif get_result(res) isa Union{MCMCResult, VIResult}
+        error("get_loglikelihood is not defined for sampling-based fits (MCMC/VI): they return a posterior, not a point estimate with a maximized likelihood. Evaluate loglikelihood(dm, θ, η) at chosen parameter values instead.")
     else
         error("loglikelihood accessor not supported for this method.")
     end
@@ -2924,7 +3009,7 @@ function EBEOptions(;
 end
 
 """
-    get_loglikelihood_quadrature(dm, res; level=3, constants_re, ode_args, ode_kwargs,
+    get_loglikelihood_quadrature(dm, res; level=:auto, constants_re, ode_args, ode_kwargs,
                                   serialization, ebe_options, rng, jitter,
                                   mc_integrator, fallback) -> Float64
 
@@ -2954,7 +3039,11 @@ Laplace, FOCEI, VEM, SAEM, MCEM, GHQuadrature.
   returns the exact marginal log-likelihood for these methods (no random effects).
 
 # Keyword Arguments
-- `level`: Smolyak accuracy level (default 3). Same as in `GHQuadrature`.
+- `level`: Smolyak accuracy level. The default `:auto` starts at the level of a
+  `GHQuadrature` fit (otherwise at the `GHQuadrature(level = :auto)` base level, 3, or 5
+  for bounded random effects of dimension up to 3) and raises it by one until two
+  successive levels agree within 0.01 nats; the level used is reported with `@info`.
+  An integer or a `NamedTuple` fixes the level as in `GHQuadrature`.
 - `constants_re`: fixes specific RE levels on the natural scale.
 - `ode_args`, `ode_kwargs`: forwarded to the ODE solver.
 - `serialization`: `EnsembleThreads()` (default) parallelizes over batches;
@@ -2975,7 +3064,7 @@ Laplace, FOCEI, VEM, SAEM, MCEM, GHQuadrature.
 function get_loglikelihood_quadrature(
         dm::DataModel,
         res::FitResult;
-        level::Union{Integer, NamedTuple, AbstractDict} = 3,
+        level::Union{Integer, NamedTuple, AbstractDict, Symbol} = :auto,
         constants_re::Union{NamedTuple, AbstractDict} = NamedTuple(),
         ode_args::Tuple = (),
         ode_kwargs::Union{NamedTuple, AbstractDict} = NamedTuple(),
@@ -2989,6 +3078,16 @@ function get_loglikelihood_quadrature(
     )
     constants_re = _as_namedtuple(constants_re)
     ode_kwargs = _as_namedtuple(ode_kwargs)
+    if level isa Symbol
+        level === :auto || throw(ArgumentError("level must be :auto, an integer or a NamedTuple; got $(repr(level))."))
+        kw = (;
+            constants_re, ode_args, ode_kwargs, serialization, ebe_options,
+            seed, rng, jitter, mc_integrator, fallback,
+        )
+        mc_integrator === nothing ||
+            return get_loglikelihood_quadrature(dm, res; kw..., level = 3)
+        return _quadrature_auto_level(dm, res, kw)
+    end
     level = _as_namedtuple(level)
     # Same normalization as the estimator path, so `Int8(3)`/`UInt(3)`/`3` all agree.
     level = _check_ghq_level(level)
@@ -3132,9 +3231,8 @@ function _quadrature_batch_ll(
         end
         s == -Inf && return -Inf
     end
-    # RE levels fixed via `constants_re` are not integrated over, so their prior
-    # density has to be added explicitly (mirrors `_ghq_batch_ll`). Without it the
-    # returned value is not a log-density in the fixed levels.
+    # RE levels fixed via `constants_re` are conditioned on (#480): only their support is
+    # checked (-Inf outside), as in `_ghq_batch_ll`.
     const_ll = _const_re_prior_logf(dm, info, θu_re, const_cache, ll_cache)
     !isfinite(const_ll) && return -Inf
     return _batch_weight(dm, get_inds(info)) * (s + const_ll)
@@ -3142,7 +3240,7 @@ end
 
 function get_loglikelihood_quadrature(
         res::FitResult;
-        level::Union{Integer, NamedTuple, AbstractDict} = 3,
+        level::Union{Integer, NamedTuple, AbstractDict, Symbol} = :auto,
         constants_re::Union{NamedTuple, AbstractDict} = NamedTuple(),
         ode_args::Tuple = (),
         ode_kwargs::Union{NamedTuple, AbstractDict} = NamedTuple(),
@@ -3168,9 +3266,35 @@ function get_loglikelihood_quadrature(
     )
 end
 
+# Default level: refine from the base level until two successive levels agree within
+# `tol` nats (#456). Each level reuses the stored EB modes; the rng is copied per level.
+function _quadrature_auto_level(dm::DataModel, res::FitResult, kw; tol = 1.0e-2, max_steps = 10)
+    _, batch_infos, _ = _build_re_batch_infos(dm, _res_constants_re(res, kw.constants_re))
+    infos = [info for info in batch_infos if get_n_b(info) > 0]
+    fit_lvl = get_result(res) isa GHQuadratureResult ? _ghq_fit_level(res) : :auto
+    lvl = fit_lvl isa Integer ? Int(fit_lvl) :
+        maximum((_ghq_auto_level(dm, info) for info in infos); init = 3)
+    ll(l) = get_loglikelihood_quadrature(dm, res; kw..., rng = copy(kw.rng), level = l)
+    # same node budget at which _check_batch_grid_sizes starts warning
+    fits(l) = all(info -> _batch_grid_bound(dm, info, l) <= 10_000, infos)
+    prev = ll(lvl)
+    for _ in 1:max_steps
+        fits(lvl + 1) || break
+        cur = ll(lvl + 1)
+        lvl += 1
+        if cur == prev || abs(cur - prev) <= tol
+            @info "get_loglikelihood_quadrature: level = $(lvl) (levels $(lvl - 1) and $(lvl) agree within $(tol))."
+            return cur
+        end
+        prev = cur
+    end
+    @warn "get_loglikelihood_quadrature: successive levels did not agree within $(tol) up to level $(lvl); returning the level-$(lvl) value. Pass a larger `level` explicitly to refine further."
+    return prev
+end
+
 """
-    get_marginal_likelihood(dm, res; level = 3, kwargs...) -> Float64
-    get_marginal_likelihood(res; level = 3, kwargs...) -> Float64
+    get_marginal_likelihood(dm, res; level = :auto, kwargs...) -> Float64
+    get_marginal_likelihood(res; level = :auto, kwargs...) -> Float64
 
 Marginal log-likelihood of a fitted random-effects model, obtained by integrating
 the joint density over each individual's random-effect distribution with adaptive
@@ -3196,7 +3320,7 @@ function _cdll_id_to_index(dm::DataModel, id)
     for (k, v) in dm.id_index
         string(k) == string(id) && return v
     end
-    error("Unknown individual id $(repr(id)). Known ids: $(collect(keys(dm.id_index))).")
+    error("Unknown individual id $(repr(id)). Known ids: $(join(repr.(sort!(collect(keys(dm.id_index)); by = string)), ", ")).")
 end
 
 function _cdll_select(dm::DataModel, individuals)
@@ -3379,7 +3503,9 @@ per-individual observation log-likelihood plus the random-effect prior summed on
 grouping level. With no random effects it reduces to the population log-likelihood.
 With batch weights (`DataModel(...; weights)`) each individual's term, including the
 random-effect prior it carries, is multiplied by its weight, so an integer weight `k`
-equals `k` copies of the individual.
+equals `k` copies of the individual. Likelihood weights `v_i`
+(`DataModel(...; likelihood_weights)`) multiply only the individual's observation
+log-likelihood, not the random-effect prior.
 
 `eta` supplies the random-effect values to plug in:
 - a `NamedTuple` keyed by random-effect name, then by grouping-level id, e.g.
@@ -3494,7 +3620,10 @@ Fit a model to data using the specified estimation method.
   RE covariance `D`. Intended for likelihood terms that depend only on the population
   parameters (β and the RE covariance D), e.g. population-average or
   single-cell-snapshot contributions.
-- `ode_args::Tuple = ()`: extra positional arguments forwarded to the ODE solver.
+- `ode_args::Tuple = ()`: extra positional arguments passed after the algorithm, as in
+  `solve(prob, alg, ode_args...)`. The solver itself is chosen with
+  `set_solver_config`, not here. A model solved fully in closed form ignores
+  `ode_args` and `ode_kwargs`.
 - `ode_kwargs::NamedTuple = NamedTuple()`: extra keyword arguments forwarded to the ODE solver.
 - `serialization = EnsembleThreads()`: parallelisation strategy.
 - `rng = Xoshiro(42)`: random number generator (used by MCMC, VI, SAEM, MCEM,
@@ -3555,10 +3684,14 @@ function fit_model(
         _validate_theta_0(dm, kwargs.theta_0_untransformed)
     end
     _validate_fit_overrides(dm, kwargs)
+    kwargs = _drop_constant_penalties(kwargs)
     _base_method(method) isa MCMC ||
         _validate_re_continuous(dm, string(nameof(typeof(_base_method(method)))))
     get(kwargs, :re_0, nothing) === nothing || _base_method(method) isa Union{SAEM, MCEM} ||
         error("re_0 is supported only by SAEM and MCEM; got $(nameof(typeof(method))).")
+    _check_fit_kwargs(dm, method, args, kwargs)
+    _check_serialization(get(kwargs, :serialization, EnsembleThreads()))
+    _warn_small_weights(dm)
     _warn_degenerate_soft_trees(dm, get(kwargs, :theta_0_untransformed, nothing))
     try
         if pooled_init === false
@@ -3575,8 +3708,52 @@ function fit_model(
         return _fit_model(dm, method, args...; store_data_model = store_data_model, kw...)
     catch e
         unwrapped = _nl_unwrap_exception(e)
+        _is_forwarddiff_dual_methoderror(unwrapped) &&
+            throw(_not_forwarddiff_error(method, unwrapped))
         unwrapped === e ? rethrow() : throw(unwrapped)
     end
+end
+
+# Only serial and threaded evaluation are implemented; others used to run serially
+# without notice (#497).
+function _check_serialization(s, option::AbstractString = "serialization")
+    s isa Union{SciMLBase.EnsembleSerial, SciMLBase.EnsembleThreads} && return nothing
+    throw(
+        ArgumentError(
+            "$(option) = $(nameof(typeof(s)))() is not supported; use EnsembleSerial() or EnsembleThreads()."
+        )
+    )
+end
+
+# A typo or a method option passed to `fit_model` otherwise fails as a multi-screen
+# "unsupported keyword" MethodError from the estimator (#465). Methods that slurp
+# `kwargs...` (MCMC, VI) are not checked.
+function _check_fit_kwargs(dm::DataModel, method, args, kwargs::NamedTuple)
+    m = _base_method(method)
+    f = m isa GHQuadrature ? _fit_model_scalar : _fit_model
+    decl = try
+        Base.kwarg_decl(which(f, Tuple{typeof(dm), typeof(m), map(typeof, args)...}))
+    catch
+        return nothing
+    end
+    any(k -> endswith(string(k), "..."), decl) && return nothing
+    name = nameof(typeof(m))
+    for k in keys(kwargs)
+        k in decl && continue
+        hint = if k in (:optim_kwargs, :optimizer, :adtype, :lb, :ub, :ignore_model_bounds)
+            " `$(k)` is an option of the method: pass it to the constructor, e.g. `$(name)(; $(k) = ...)`."
+        elseif k === :constants_re
+            " $(name) does not support `constants_re`."
+        else
+            ""
+        end
+        throw(
+            ArgumentError(
+                "fit_model: unsupported keyword `$(k)` for $(name).$(hint) Supported keywords: $(join(sort(string.(decl)), ", "))."
+            )
+        )
+    end
+    return nothing
 end
 
 # Type-stable varying-covariate row construction. Building rows from
@@ -3726,8 +3903,19 @@ mutable struct _LLCache{H, M, S, A, O, K, P, V, SA, EC, SL}
     # state layout as a type (`Val(layout)`) for vector-valued states, `nothing` otherwise:
     # the RHS then indexes with compile-time constants (type-stable, Enzyme-friendly)
     state_layout::SL
+    # FOCE log-joint (#457): the Laplace-family log f takes each outcome's dispersion at the
+    # random-effects prior mean (`_foce_data_logf`, focei.jl); set by `_with_foce`
+    foce::Bool
 end
 const LikelihoodCache = _LLCache
+
+@inline _is_foce(c::_LLCache) = c.foce
+@inline _is_foce(c::AbstractVector) = !isempty(c) && _is_foce(first(c))
+@inline _is_foce(::Any) = false
+# Shallow copy with the FOCE flag set (buffers shared, as when passing `c` itself).
+_with_foce(c::_LLCache, foce::Bool) = c.foce == foce ? c :
+    _LLCache(ntuple(i -> getfield(c, i), fieldcount(typeof(c)) - 1)..., foce)
+_with_foce(c::AbstractVector, foce::Bool) = [_with_foce(x, foce) for x in c]
 
 @inline get_helpers(c::_LLCache) = c.helpers
 @inline get_model_funs(c::_LLCache) = c.model_funs
@@ -3785,14 +3973,24 @@ function _ll_build_prob_template(f!_use, u0, tspan, p_flat, cb, saveat_use, tsto
     return ODEProblem{true, SciMLBase.FullSpecialize}(f!_use, u0, tspan, p_flat; kw...)
 end
 
-function _ll_ode_solve_baked(cache::_LLCache, prob, reset! = nothing)
+# `eager`: the solve has infusions, whose rates callbacks mutate, so lazy (Vern)
+# interpolants would read the final rates (#479).
+function _ll_ode_solve_baked(cache::_LLCache, prob, reset! = nothing; eager::Bool = false)
     solve_kwargs = _ode_solve_kwargs(
         cache.solver_cfg.kwargs, cache.ode_kwargs, NamedTuple()
     )
+    sc = (
+        stiffness_check = cache.solver_cfg.stiffness_check,
+        fallback_kwargs = cache.solver_cfg.fallback_kwargs,
+    )
+    # separate calls keep each branch type-stable
+    eager && return _solve_with_fallback(
+        prob, _eager_interpolant(cache.alg), _eager_interpolant(cache.solver_cfg.fallback_alg),
+        cache.ode_args, reset!; sc..., solve_kwargs...
+    )
     return _solve_with_fallback(
         prob, cache.alg, cache.solver_cfg.fallback_alg, cache.ode_args, reset!;
-        stiffness_check = cache.solver_cfg.stiffness_check,
-        fallback_kwargs = cache.solver_cfg.fallback_kwargs, solve_kwargs...
+        sc..., solve_kwargs...
     )
 end
 
@@ -3828,26 +4026,40 @@ end
     return any(a -> occursin("ForwardDiff.Dual", string(typeof(a))), err.args)
 end
 
-function _probe_forwarddiff_objective(obj, adtype, z0)
+function _probe_forwarddiff_objective(obj, adtype, z0, method)
     adtype isa Optimization.AutoForwardDiff || return nothing
     try
         ForwardDiff.gradient(z -> obj(z, nothing), z0)
-    catch err
-        _is_forwarddiff_dual_methoderror(err) || rethrow(err)
-        throw(
-            ArgumentError(
-                "The model's likelihood is not ForwardDiff-differentiable. This is " *
-                    "commonly an Rmath-backed distribution (NoncentralT, NoncentralF, " *
-                    "NoncentralChisq, NoncentralBeta, StudentizedRange) receiving an " *
-                    "estimated parameter: their `Distributions.logpdf` calls the Rmath C " *
-                    "library, which cannot accept dual numbers. Pass " *
-                    "`adtype = Optimization.AutoFiniteDiff()` (or another non-ForwardDiff " *
-                    "backend) to the fitting method, or use a differentiable distribution. " *
-                    "The original error was: $(_brief_error_message(err))"
-            )
-        )
+    catch err0
+        # threaded likelihoods wrap the MethodError in TaskFailed/CompositeException (#484)
+        err = _nl_unwrap_exception(err0)
+        _is_forwarddiff_dual_methoderror(err) || rethrow(err0)
+        throw(_not_forwarddiff_error(method, err))
     end
     return nothing
+end
+
+# Shared message for a Dual MethodError from the likelihood (#484). Only the methods
+# without random effects can switch every derivative to `adtype`.
+function _not_forwarddiff_error(method, err)
+    m = _base_method(method)
+    name = nameof(typeof(m))
+    advice = m isa Union{MLE, MAP, Pooled, PooledMap} ?
+        "Pass `adtype = Optimization.AutoFiniteDiff()` (or another non-ForwardDiff " *
+        "backend) to $(name), or use a differentiable distribution." :
+        "$(name) takes ForwardDiff derivatives of the likelihood in the random effects " *
+        "or parameters whatever `adtype` is, so it cannot fit this model. Use a " *
+        "differentiable outcome (censored or truncated Normal, LogNormal and Exponential " *
+        "are), or a model without random effects fitted by MLE/MAP with AutoFiniteDiff."
+    return ArgumentError(
+        "$(name): the model's likelihood is not ForwardDiff-differentiable. Common " *
+            "causes are an Rmath-backed distribution (NoncentralT, NoncentralF, " *
+            "NoncentralChisq, NoncentralBeta, StudentizedRange) receiving an estimated " *
+            "parameter, a censored/truncated Gamma, Poisson, NegativeBinomial, Binomial, " *
+            "Beta or TDist outcome, whose cdf (incomplete gamma/beta function) has no " *
+            "dual-number rule, or a `Float64(...)` conversion of an estimated parameter " *
+            "in the model. $(advice) The original error was: $(_brief_error_message(err))"
+    )
 end
 
 const _WARNED_SOLVE_DROP = Threads.Atomic{Bool}(false)
@@ -3860,6 +4072,7 @@ const _WARNED_NUMERIC_ERROR = Threads.Atomic{Bool}(false)
 # (`θ0.Γ .= 0` to warm-start at the identity correction).
 function _warn_degenerate_soft_trees(dm::DataModel, θ_start)
     params = get_params(get_model(dm).fixed.fixed)
+    bad = Tuple{Symbol, Int, Float64}[]
     for name in keys(params)
         p = getfield(params, name)
         p isa SoftTreeParameters || continue
@@ -3872,8 +4085,13 @@ function _warn_degenerate_soft_trees(dm::DataModel, θ_start)
             @view(v[(length(v) - n_leaf + 1):end]), p.n_output, 2^p.depth
         )
         any(o -> all(isequal(leaves[o, 1]), @view(leaves[o, :])), 1:p.n_output) || continue
-        @warn "Soft tree $(name) starts with constant leaf values within an output row (first leaf $(leaves[1, 1])). The split parameters have exactly zero gradient there, so a gradient-based optimizer cannot train them and the tree stays a constant (absorbed into the surrounding model). Give the leaves a small zero-mean spread instead — e.g. `θ0.$(name)[(end - $(n_leaf) + 1):end] .= 0.05 .* [(-1.0)^i for i in 1:$(n_leaf)]` — which keeps the output unchanged while making the splits trainable." maxlog = 1
+        push!(bad, (name, n_leaf, Float64(leaves[1, 1])))
     end
+    isempty(bad) && return nothing
+    # One warning per fit naming every tree; runs once per fit_model call, outside threads (#471).
+    names = join(string.(first.(bad)), ", ")
+    name, n_leaf, _ = first(bad)
+    @warn "Soft tree(s) $(names) start with constant leaf values within an output row. The split parameters have exactly zero gradient there, so a gradient-based optimizer cannot train them and the tree stays a constant (absorbed into the surrounding model). Give the leaves a small zero-mean spread instead, e.g. `θ0.$(name)[(end - $(n_leaf) + 1):end] .= 0.05 .* [(-1.0)^i for i in 1:$(n_leaf)]`, which keeps the output unchanged while making the splits trainable."
     return nothing
 end
 
@@ -3896,8 +4114,34 @@ function _warn_nonfinite_fit(dm::DataModel, θu, label::AbstractString)
     end
     culprit = isempty(ids) ? "" :
         " Individual(s) with a -Inf log-likelihood contribution at the returned parameters ($(get_primary_id(dm))): $(join(ids, ", "))."
+    bounded = _bounded_support_res(dm, θu)
+    isempty(bounded) || (
+        culprit *= " Random effect(s) $(join(string.(bounded), ", ")) have bounded support, so Laplace/FOCEI modes can sit on the support boundary where the objective is infinite; use GHQuadrature or an unbounded reparameterisation."
+    )
     @warn "$(label): the objective never became finite, so the optimizer saw a constant value everywhere and stopped without moving. The returned parameters are the starting values, NOT estimates.$(culprit) Check for observations large enough to overflow the residual, observations outside the support of their outcome distribution, out-of-domain `log`/`sqrt`/`^` in @formulas or @DifferentialEquation, and a random-effect distribution whose mean is undefined at the start (FOCE). For Laplace/FOCEI, empirical Bayes modes on the support boundary of a bounded random-effect distribution, or an indefinite empirical Bayes Hessian, also make the objective infinite; GHQuadrature or an unbounded reparameterisation of the random effect avoids this."
     return nothing
+end
+
+# Random effects whose distribution at θu has a finite support edge (truncated, Uniform,
+# Gamma, LogNormal, Beta); multivariate and flow REs define no minimum and are skipped (#478).
+function _bounded_support_res(dm::DataModel, θu)
+    isempty(get_re_names(get_random(get_model(dm)))) && return Symbol[]
+    dists = try
+        build_re_dists(get_model(dm), θu, get_const_cov(first(get_individuals(dm))))
+    catch
+        return Symbol[]
+    end
+    out = Symbol[]
+    for re in keys(dists)
+        d = getproperty(dists, re)
+        b = try
+            isfinite(minimum(d)) || isfinite(maximum(d))
+        catch
+            false
+        end
+        b && push!(out, re)
+    end
+    return out
 end
 
 # Post-fit checks that a Success retcode does not establish (bounded REs, data or weight
@@ -3908,16 +4152,25 @@ function _postfit_converged(
         niter = missing, f = nothing, g = nothing, z = nothing, lb = nothing, ub = nothing,
         θt_start = nothing, θt_hat = nothing
     )
-    converged === true || return converged
     # Derivative-free and Optimisers.jl rules do not stop on a small gradient.
     gradient_based = SciMLBase.requiresgradient(optimizer) &&
         !(optimizer isa Optimisers.AbstractRule)
+    zero_iter = gradient_based && niter isa Integer && niter == 0 &&
+        !_postfit_stationary(g, z; scale = _weight_scale(dm))
+    # A failed retcode can still return the start values silently (GHQuadrature, NaN gradient).
+    if converged !== true
+        zero_iter && @warn "$(label): the optimizer made zero iterations and stopped without success, so the returned parameters are the start values (a NaN gradient at the start has this effect). Check the objective gradient at the start."
+        return converged
+    end
+    # Fminbox stops a derivative-free optimizer after few barrier rounds (#492).
+    fminbox_dfo = lb !== nothing && _is_fminbox_dfo(optimizer)
+    ws = _weight_scale(dm)
     problems = String[]
-    if gradient_based && niter isa Integer && niter == 0 && !_postfit_stationary(g, z)
+    if zero_iter
         push!(problems, "the optimizer made zero iterations, so the returned parameters are the start values (a NaN gradient at the start, e.g. from a truncated random-effect distribution, has this effect; Laplace/FOCEI accept `nan_recovery = :fd`)")
-    elseif gradient_based && f !== nothing
+    elseif (gradient_based || fminbox_dfo) && f !== nothing
         msg = with_logger(NullLogger()) do
-            _postfit_descent_problem(f, g, z, lb, ub)
+            _postfit_descent_problem(f, g, z, lb, ub; scale = ws)
         end
         msg === nothing || push!(problems, msg)
     end
@@ -3928,17 +4181,36 @@ function _postfit_converged(
 end
 
 # Zero iterations from a stationary start is a converged fit; without a gradient it is unknown.
-function _postfit_stationary(g, z)
+function _postfit_stationary(g, z; scale = 1.0)
     (g === nothing || z === nothing) && return false
     gz = try
         with_logger(() -> g(z), NullLogger())
     catch
         return false
     end
-    return all(isfinite, gz) && maximum(abs, gz; init = 0.0) <= 1.0e-3
+    return all(isfinite, gz) && maximum(abs, gz; init = 0.0) <= 1.0e-3 * scale
 end
 
-function _postfit_descent_problem(f, g, z, lb, ub)
+# A common weight factor below 1 scales the objective down; the post-fit tolerances follow
+# it (#459). Capped at 1 so large weights do not loosen the checks.
+function _weight_scale(dm::DataModel)
+    w = get_weights(dm)
+    w === nothing && return 1.0
+    pos = [x for x in w if x > 0]
+    isempty(pos) && return 1.0
+    return min(1.0, sum(pos) / length(pos))
+end
+
+function _warn_small_weights(dm::DataModel)
+    w = get_weights(dm)
+    (w === nothing || isempty(w)) && return nothing
+    wmax = maximum(w)
+    0 < wmax < 1.0e-6 &&
+        @warn "All DataModel weights are below 1e-6 (largest $(wmax)). The objective shrinks by the same factor, so optimizer tolerances can stop the fit near its start. Estimates do not depend on a common weight factor; rescale the weights, e.g. to mean 1."
+    return nothing
+end
+
+function _postfit_descent_problem(f, g, z, lb, ub; scale = 1.0)
     # ponytail: >= 2 objective evaluations per coordinate; skipped for large models (NN,
     # soft-tree, spline) where that cost matters. A directional probe would scale better.
     length(z) > 50 && return nothing
@@ -3951,7 +4223,7 @@ function _postfit_descent_problem(f, g, z, lb, ub)
     end
     gz !== nothing && any(isnan, gz) &&
         return "the gradient at the returned point is NaN (Laplace/FOCEI accept `nan_recovery = :fd`)"
-    tol = 1.0e-3 + 1.0e-8 * abs(f0)
+    tol = 1.0e-3 * scale + 1.0e-8 * abs(f0)
     fsafe(x) = try
         f(x)
     catch
@@ -4259,10 +4531,10 @@ end
 
 # Function barrier: the counts m_l are runtime values, so the compressed types are
 # known only here.
-function _ll_solve_compressed(cache::_LLCache, prob, xs, nu, lv, ms, reset, builder, compiled)
+function _ll_solve_compressed(cache::_LLCache, prob, xs, nu, lv, ms, reset, builder, compiled; eager::Bool = false)
     xc = [_dual_seed(xs[j], lv, ms, j) for j in eachindex(xs)]
     sol = _ll_ode_solve_baked(
-        cache, remake(prob; u0 = xc[1:nu], p = xc[(nu + 1):end]), reset
+        cache, remake(prob; u0 = xc[1:nu], p = xc[(nu + 1):end]), reset; eager = eager
     )
     SciMLBase.successful_retcode(sol) || return _ll_drop_solve(sol.retcode)
     return builder(_DualExpandSol{eltype(xs)}(sol, map(l -> l[2], lv)), compiled)
@@ -4340,6 +4612,7 @@ function _ll_solve_de(dm::DataModel, idx::Int, θ, η_ind, cache::_LLCache, pre)
         infusion_rates
     )
     p_flat = _flat_pack(compiled.vars, layout, plen, T)
+    eager = infusion_rates !== nothing
     if isempty(crossings)
         prob = cache.prob_templates === nothing ? nothing : cache.prob_templates[idx]
         if prob === nothing
@@ -4355,10 +4628,11 @@ function _ll_solve_de(dm::DataModel, idx::Int, θ, η_ind, cache::_LLCache, pre)
             _CrossingReset((), Base.RefValue{Bool}[], (), events)
         cmp = _layout_dual_free(layout) ? _ode_dual_compress(u0_T, p_flat) : nothing
         cmp === nothing || return _ll_solve_compressed(
-            cache, prob, cmp..., reset, get_de_accessors_builder(get_de(model)), compiled
+            cache, prob, cmp..., reset, get_de_accessors_builder(get_de(model)), compiled;
+            eager = eager
         )
         prob = remake(prob; u0 = u0_T, p = p_flat)
-        sol = _ll_ode_solve_baked(cache, prob, reset)
+        sol = _ll_ode_solve_baked(cache, prob, reset; eager = eager)
         SciMLBase.successful_retcode(sol) || return _ll_drop_solve(sol.retcode)
         return get_de_accessors_builder(get_de(model))(sol, compiled)
     end
@@ -4387,7 +4661,7 @@ function _ll_solve_de(dm::DataModel, idx::Int, θ, η_ind, cache::_LLCache, pre)
         prob = ODEProblem{true, SciMLBase.FullSpecialize}(
             f!_use, u0_T, get_tspan(ind), p_flat; _ll_prob_kwargs(cbset, saveat_use, get_tstops(ind))...
         )
-        sol = _ll_ode_solve_baked(cache, prob, _CrossingReset((r,), [fired], (tinit,), events))
+        sol = _ll_ode_solve_baked(cache, prob, _CrossingReset((r,), [fired], (tinit,), events); eager = eager)
         SciMLBase.successful_retcode(sol) || return _ll_drop_solve(sol.retcode)
         acc = get_de_accessors_builder(get_de(model))(sol, compiled)
         return merge(acc, NamedTuple{(spec.name,)}((_crossing_capped(r[], tinit),)))
@@ -4440,7 +4714,8 @@ function _ll_solve_de(dm::DataModel, idx::Int, θ, η_ind, cache::_LLCache, pre)
         f!_use, u0_T, get_tspan(ind), p_flat; _ll_prob_kwargs(cbset, saveat_use, get_tstops(ind))...
     )
     sol = _ll_ode_solve_baked(
-        cache, prob, _CrossingReset(reset_refs, reset_fireds, reset_tinits, events)
+        cache, prob, _CrossingReset(reset_refs, reset_fireds, reset_tinits, events);
+        eager = eager
     )
     SciMLBase.successful_retcode(sol) || return _ll_drop_solve(sol.retcode)
     acc = get_de_accessors_builder(get_de(model))(sol, compiled)
@@ -4899,6 +5174,18 @@ end
 # `ldiv!`, which picks the triangle by value (`istriu`): at an exactly diagonal Cholesky factor
 # Enzyme reverse then drops the off-diagonal covariance gradient (#371).
 @inline _logpdf_ad(dist, x) = logpdf(dist, x)
+# Distributions' normalizer of a truncation at ±Inf has NaN partials for a Dual scale
+# ((Inf - μ) / σ); a one-sided truncation only needs the finite bound.
+function _logpdf_ad(d::Truncated{<:ContinuousUnivariateDistribution}, x::Real)
+    lo, hi = d.lower, d.upper
+    lo_inf = lo === nothing || isinf(lo)
+    hi_inf = hi === nothing || isinf(hi)
+    insupport(d, x) || return logpdf(d, x)
+    d0 = d.untruncated
+    lo_inf && hi_inf && return logpdf(d0, x)
+    (lo_inf || hi_inf) || return logpdf(d, x)
+    return logpdf(d0, x) - (lo_inf ? logcdf(d0, hi) : logccdf(d0, lo))
+end
 function _logpdf_ad(d::MvNormal{<:Real, <:Distributions.PDMats.PDMat}, x::AbstractVector{<:Real})
     length(x) == length(d) ||
         throw(DimensionMismatch("MvNormal of length $(length(d)) evaluated at a vector of length $(length(x))"))
@@ -5012,7 +5299,8 @@ function _build_ll_cache_single(
         saveat_cache,
         event_cbs,
         get_closed_form_plan(dm),
-        _de_static_layout(_dm_state_layout_vec(dm))
+        _de_static_layout(_dm_state_layout_vec(dm)),
+        false
     )
 end
 
@@ -5096,7 +5384,8 @@ function _loglikelihood_indices(
             dm; ode_args = ode_args, ode_kwargs = ode_kwargs,
             serialization = serialization
         ) : cache
-    η_eltype = ηs isa Vector ? (isempty(ηs) ? Float64 : eltype(first(ηs))) : eltype(ηs)
+    # All entries: pinned levels (constants_re) can be Float64 next to Dual free levels.
+    η_eltype = ηs isa Vector ? (isempty(ηs) ? Float64 : mapreduce(eltype, promote_type, ηs)) : eltype(ηs)
     T = promote_type(eltype(θs), η_eltype)
     if serialization isa SciMLBase.EnsembleThreads
         nthreads = Threads.maxthreadid()

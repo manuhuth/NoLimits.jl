@@ -149,6 +149,7 @@ end
 
 function _lhs_draws_array(dist, n::Int, rng::AbstractRNG, size_hint)
     total = length(size_hint)
+    dist isa MultivariateDistribution && length(dist) != total && return nothing
     # Stratify standard-normal scores and map them through the Cholesky factor, so the
     # correlation is kept.
     if dist isa Distributions.AbstractMvNormal && length(dist) == total
@@ -192,15 +193,42 @@ function _check_bounds(name::Symbol, v, lower, upper)
         error("Multistart start for $(name) is not finite or violates bounds at indices $(bad). Use a truncated distribution for sampling.")
 end
 
+function _multistart_sample_value(name::Symbol, sample, value, param, lower, upper)
+    size(sample) == size(value) ||
+        error("Multistart start for $(name) has size $(size(sample)); expected $(size(value)).")
+    _check_bounds(name, sample, lower, upper)
+    if param isa ProbabilityVector
+        return ProbabilityVector(sample; name, param.scale).value
+    elseif param isa DiscreteTransitionMatrix
+        return DiscreteTransitionMatrix(sample; name, param.scale).value
+    elseif param isa ContinuousTransitionMatrix
+        generator = ContinuousTransitionMatrix(sample; name, param.scale)
+        for i in axes(sample, 1)
+            isapprox(sample[i, i], generator.value[i, i]; atol = 1.0e-6) ||
+                error("Multistart start for $(name) must have transition rates that sum to zero in row $(i).")
+            for j in axes(sample, 2)
+                i == j && continue
+                sample[i, j] > 0 ||
+                    error("Multistart start for $(name) must have strictly positive off-diagonal transition rates.")
+            end
+        end
+        return generator.value
+    elseif param isa RealDiagonalMatrix
+        RealDiagonalMatrix(sample; name, param.scale)
+    end
+    return sample
+end
+
 function _sample_param(
-        name::Symbol, value, dist, n::Int, sampling::Symbol, rng::AbstractRNG
+        name::Symbol, value, dist, n::Int, sampling::Symbol, rng::AbstractRNG;
+        repair_psd::Bool = false
     )
     # PSD parameter blocks must be symmetric positive-definite to be transformable at
     # all, so a sampled matrix is repaired rather than rejected: symmetrized, then
     # jittered until it factors. The repair is deliberate — a start that cannot be
     # transformed is not a usable start (#229).
     function _fix_matrix(v)
-        if v isa AbstractMatrix && size(v, 1) == size(v, 2)
+        if repair_psd && v isa AbstractMatrix && size(v, 1) == size(v, 2)
             v = 0.5 .* (v .+ transpose(v))
             for k in 0:6
                 try
@@ -325,6 +353,7 @@ end
 # only when its bounds actually bind; otherwise the joint distribution is kept.
 function _bound_dist(name::Symbol, p, value, lo, hi, source::AbstractString, warn::Bool)
     if p isa AbstractArray
+        size(p) == size(value) || return p  # Report the mismatch in _sample_param.
         out = [
             _truncate_to_bounds(name, p[j], _bound_at(lo, j), _bound_at(hi, j))
                 for j in eachindex(p)
@@ -340,6 +369,7 @@ function _bound_dist(name::Symbol, p, value, lo, hi, source::AbstractString, war
         return out
     end
     (value isa AbstractVector && (any(isfinite, lo) || any(isfinite, hi))) || return p
+    p isa MultivariateDistribution && length(p) != length(value) && return p
     marg = [_laplace_marginal_mvnormal(p, j) for j in eachindex(value)]
     any(isnothing, marg) && return p
     out = [
@@ -414,15 +444,20 @@ function _multistart_initials(
 
     n_sampled = n_req - 1   # θ0_u occupies slot 1
     samples_by_param = Dict{Symbol, Vector{Any}}()
+    params = get_params(fe)
     for name in get_names(fe)
         haskey(dists, name) || continue
         dist = getfield(dists, name)
         value = getproperty(θ0_u, name)
-        samples = _sample_param(name, value, dist, n_sampled, ms.sampling, rng)
+        param = getproperty(params, name)
+        samples = _sample_param(
+            name, value, dist, n_sampled, ms.sampling, rng;
+            repair_psd = param isa Union{RealPSDMatrix, RealLiePSDMatrix}
+        )
         lb = getproperty(lower, name)
         ub = getproperty(upper, name)
-        for s in samples
-            _check_bounds(name, s, lb, ub)
+        for i in eachindex(samples)
+            samples[i] = _multistart_sample_value(name, samples[i], value, param, lb, ub)
         end
         samples_by_param[name] = samples
     end
@@ -712,6 +747,11 @@ function fit_model(ms::Multistart, dm::DataModel, method::FittingMethod, args...
     serialization = get(kw_nt, :serialization, EnsembleThreads())
 
     _validate_fit_overrides(dm, kw_nt)
+    # Checked before any start runs, not as "All N multistart runs failed" (#465).
+    _check_fit_kwargs(
+        dm, method, args,
+        Base.structdiff(kw_nt, NamedTuple{(:store_data_model, :pooled_init, :fit_options_pooled_init)})
+    )
     constants = get(kw_nt, :constants, NamedTuple())
     ms_rng = something(ms.rng, _default_rng())
     all_starts = _multistart_initials(dm, ms, ms_rng; constants = constants)

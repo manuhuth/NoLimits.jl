@@ -42,6 +42,23 @@ using Random
     @test a50 > a0 + 10
 end
 
+@testset "VI convergence flag and turing_kwargs typos (#495)" begin
+    _TuringExt = Base.get_extension(NoLimits, :NoLimitsTuringExt)
+    rng = Random.Xoshiro(1)
+    # A noisy but stationary ELBO trace that runs to max_iter counts as converged.
+    flat = [(elbo = -30.0 + 0.5 * randn(rng),) for _ in 1:200]
+    @test _TuringExt._vi_converged(flat, 200)
+    rising = [(elbo = -30.0 + 0.1 * i,) for i in 1:200]
+    @test !_TuringExt._vi_converged(rising, 200)
+    @test _TuringExt._vi_converged(rising[1:50], 200)   # stopped early
+    # A run of fewer than 10 windows is still transient, however flat its end looks.
+    @test !_TuringExt._vi_converged(flat[1:20], 20)
+    @test !_TuringExt._vi_converged(flat[1:150], 150)
+
+    @test_logs (:warn, r"did you mean max_iter") NoLimits.VI(turing_kwargs = (max_iters = 50,))
+    @test_logs NoLimits.VI(turing_kwargs = (max_iter = 50, convergence_rtol = 1.0e-3))
+end
+
 @testset "VI requires priors" begin
     model = @Model begin
         @covariates begin

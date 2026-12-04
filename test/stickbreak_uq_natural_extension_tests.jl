@@ -265,6 +265,23 @@ using Random
         @test :sigma in names_n
         @test length(names_n) == 4
 
+        fit_rows = summarize(res).parameter_rows
+        comparison = compare_parameters(res)
+        @test getproperty.(fit_rows, :parameter) == names_n
+        @test comparison.parameters == names_n
+        @test only(r.estimate for r in fit_rows if r.parameter == :pi_3) ≈ get_params(res; scale = :untransformed).pi[3]
+        @test compare_parameters(res; scale = :transformed).parameters == names_t
+
+        # Every display counts free coordinates; derived rows are labelled (#473).
+        s_fit, s_uq = summarize(res), summarize(uq)
+        s_comb = summarize(res, uq; include_non_se = true)
+        for s in (s_fit, s_uq, s_comb)
+            @test s.n_parameters_total == s.n_parameters_reported == length(names_t)
+        end
+        @test occursin("n_free_params=$(length(names_t))", sprint(show, uq))
+        @test only(r.role for r in fit_rows if r.parameter == :pi_3) == "Derived (natural scale)"
+        @test occursin("free parameters shown (reported / total) : 3 / 3", sprint(show, MIME"text/plain"(), s_fit))
+
         # Estimates on natural scale: pi sums to 1
         est_n = get_uq_estimates(uq; scale = :natural)
         @test isapprox(est_n.pi_1 + est_n.pi_2 + est_n.pi_3, 1.0; atol = 1.0e-6)
@@ -333,6 +350,12 @@ using Random
         @test :T_2 in names_n  # T[2,1]
         @test :T_3 in names_n  # T[1,2] (derived)
         @test :T_4 in names_n  # T[2,2] (derived)
+
+        fit_rows = summarize(res).parameter_rows
+        comparison = compare_parameters(res)
+        @test getproperty.(fit_rows, :parameter) == names_n
+        @test comparison.parameters == names_n
+        @test comparison.estimates[(end - 1):end, 1] ≈ get_params(res; scale = :untransformed).T[:, 2]
 
         # Draws: shape n_draws × 5
         draws_n = get_uq_draws(uq; scale = :natural)
@@ -433,5 +456,7 @@ using Random
         names_t = get_uq_parameter_names(uq; scale = :transformed)
         names_n = get_uq_parameter_names(uq; scale = :natural)
         @test names_t == names_n == [:sigma]
+        @test compare_parameters(res).parameters == [:sigma]
+        @test :pi_3 in compare_parameters(res; include_non_se = true).parameters
     end
 end

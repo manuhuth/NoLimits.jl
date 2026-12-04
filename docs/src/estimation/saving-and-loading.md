@@ -3,8 +3,8 @@
 Fit results can be persisted to disk using `save_fit` and reloaded with `load_fit`. Results are stored as [JLD2](https://github.com/JuliaIO/JLD2.jl) files. Because the `DataModel` contains runtime-generated closures (from the `@Model` macro) that cannot be serialized, these are stripped on save and must be reconstructed on load. All numerical content - parameters, objectives, chains, empirical Bayes modes - is preserved exactly. Reconstructing the model in a new session recompiles the generated code; see [Precompiling Models](precompiling-models.md) for how to cache that compilation across sessions.
 
 !!! note "JLD2 is an optional dependency"
-    `save_fit` and `load_fit` live in a package extension, so JLD2 is not installed with
-    NoLimits. Run `using Pkg; Pkg.add("JLD2")` once, then `using JLD2` alongside
+    NoLimits uses a package extension to read and write JLD2 files. Install JLD2 with
+    `using Pkg; Pkg.add("JLD2")` once, then run `using JLD2` alongside
     `using NoLimits`. Calling either function without it raises an error saying so.
 
 ## Basic Usage
@@ -25,7 +25,7 @@ get_params(res2; scale=:untransformed)
 get_random_effects(res2)
 ```
 
-If `dm` is not provided, the result still loads successfully but accessors that require the data model - `get_random_effects`, `get_loglikelihood`, and all plotting functions - will raise an informative error.
+Results can be loaded without a DataModel. Accessors such as `get_random_effects` and `get_loglikelihood` require one.
 
 ## Reloading in a New Session
 
@@ -46,7 +46,7 @@ get_params(res2; scale=:untransformed)
 get_random_effects(res2)
 ```
 
-If both `dm` and `model` are provided to `load_fit`, `dm` takes precedence over the saved `DataFrame`.
+A supplied `dm` takes precedence over the saved `DataFrame`. Use the DataModel from the original fit. On load, NoLimits checks the fixed-effect names, the batch count when EB modes are available, and the ID column, time column, and individual IDs when the file includes data.
 
 ## Multistart Results
 
@@ -73,11 +73,14 @@ Note: `get_multistart_errors` returns `Vector{String}` after loading rather than
 | --- | --- |
 | `get_params`, `get_objective`, `get_converged`, `get_iterations` | Fully preserved |
 | `get_chain` (MCMC) | Fully preserved |
-| `get_random_effects`, `get_loglikelihood`, plotting | Require `dm` (pass directly or use `include_data=true`) |
+| `get_random_effects`, `get_loglikelihood`, plots that need data | Require a DataModel. Pass `dm` or load a file saved with `include_data=true` using `model`. |
+| `compute_uq` (default method) | Requires a DataModel. Supports Wald UQ for MLE and VEM and posterior UQ for MCMC and VI. Refit with the original method for other fits. |
 | `get_raw` | Returns `nothing` - the optimization solver cache is not serializable |
 | `get_sampler` (MCMC) | Returns a `_SavedSamplerStub` recording the sampler kind (`:nuts`, `:mh`, …) |
 | `get_multistart_errors` | `Vector{String}` instead of `Vector{Exception}` |
 | `plot_em_trajectories` (SAEM/MCEM) | Works when the fit was run with `store_diagnostics=true`: the stored Q-function and parameter histories are part of the saved notes |
+
+`save_fit` warns when it omits an `extra_objective` function. Refit with the original function to recompute Wald uncertainty for such fits.
 
 ## API
 

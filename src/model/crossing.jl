@@ -34,6 +34,25 @@ struct CrossingSpec
 end
 
 # Markers recognized and rewritten by @formulas; never actually invoked at runtime.
+"""
+    crossing_time(:state, :threshold; tmax = T)
+
+First time the ODE state `state` crosses the level `threshold`. Usable only as a
+deterministic node inside `@formulas`, e.g. `tc = crossing_time(:x, :thr; tmax = 24.0)`,
+whose value can then enter an outcome distribution such as `zt ~ Normal(tc, σ)`.
+
+- `:state` names a state of `@DifferentialEquation`; `:threshold` names a fixed effect or
+  a `@preDifferentialEquation` variable that gives the level.
+- The crossing is direction-agnostic: the first sign change of `state(t) - threshold`,
+  upwards or downwards. A state that starts exactly on the level has crossed at `t0`.
+- `tmax` (optional) defaults to the end of the individual's integration span. If the
+  state has not crossed by `min(tmax, t_end)`, the node returns `tmax`.
+- Detection runs during integration and locates the root on the solver's step interpolant;
+  the result is exact under ForwardDiff. Within one solver step only a single interior
+  extremum is examined, so two crossings and a return inside one step can be missed.
+
+See also [`crossing_rootval`](@ref).
+"""
 function crossing_time(args...; kwargs...)
     error(
         "`crossing_time` may only be used as a deterministic node inside @formulas, " *
@@ -41,6 +60,17 @@ function crossing_time(args...; kwargs...)
     )
 end
 
+"""
+    crossing_rootval(:state, :threshold; tmax = T)
+
+Root value of a threshold crossing, for a time-to-event likelihood that keeps a gradient
+when the event is not observed. Usable only as a deterministic node inside `@formulas`,
+e.g. `rv = crossing_rootval(:x, :thr)` paired with `rz ~ Normal(rv, σ)`.
+
+The arguments are as in [`crossing_time`](@ref). The value is `0` if the state crosses
+the level by the horizon `h = min(tmax, t_end)` (including a start exactly on the
+level), and `state(h) - threshold` otherwise.
+"""
 function crossing_rootval(args...; kwargs...)
     error(
         "`crossing_rootval` may only be used as a deterministic node inside @formulas, " *
@@ -88,10 +118,53 @@ struct _CrossingCondition{C}
 end
 @inline function (cc::_CrossingCondition)(u, t, integrator)
     cc.fired[] && return false
+    idx = cc.idx
     cv = ForwardDiff.value(cc.c)
-    gp = ForwardDiff.value(integrator.uprev[cc.idx]) - cv   # residual at step start
-    gn = ForwardDiff.value(u[cc.idx]) - cv                  # residual at step end
-    return (gp < 0) != (gn < 0)                             # sign change across the step
+    gp = ForwardDiff.value(integrator.uprev[idx]) - cv      # residual at step start
+    gn = ForwardDiff.value(u[idx]) - cv                     # residual at step end
+    (gp < 0) != (gn < 0) && return true                     # sign change across the step
+    gp == 0 && integrator.tprev == integrator.sol.prob.tspan[1] && return true  # starts on the level
+    return _crossing_excursion(
+        s -> ForwardDiff.value(integrator(s; idxs = idx)) - cv,
+        s -> ForwardDiff.value(integrator(s, Val{1}; idxs = idx)),
+        integrator.tprev, t, gp
+    ) !== nothing
+end
+
+# Root of the primal residual `g` in [a, b] by bisection, given `g(a) = va`.
+function _crossing_bisect(g, a, b, va)
+    @inbounds for _ in 1:40
+        m = 0.5 * (a + b)
+        vm = g(m)
+        if (vm < 0) == (va < 0)
+            a = m
+            va = vm
+        else
+            b = m
+        end
+    end
+    return 0.5 * (a + b)
+end
+
+# Both ends of [a, b] on one side can still hide an excursion past the level (#482).
+# Returns the interior extremum time if the slope turns towards the level and the extremum
+# reaches it, else `nothing`. Only one extremum per interval is examined.
+function _crossing_excursion(g, gdot, a, b, va)
+    below = va < 0
+    da = gdot(a)
+    (below ? da > 0 : da < 0) || return nothing
+    db = gdot(b)
+    (below ? db < 0 : db > 0) || return nothing
+    @inbounds for _ in 1:40                                 # bisection on the slope
+        m = 0.5 * (a + b)
+        if (gdot(m) > 0) == (da > 0)
+            a = m
+        else
+            b = m
+        end
+    end
+    tm = 0.5 * (a + b)
+    return (g(tm) < 0) != below ? tm : nothing
 end
 
 struct _CrossingAffect{C, R}
@@ -106,26 +179,27 @@ end
     cv = ForwardDiff.value(c)
     a = integrator.tprev
     b = integrator.t
-    va = ForwardDiff.value(integrator(a; idxs = idx)) - cv
-    vb = ForwardDiff.value(integrator(b; idxs = idx)) - cv
-    # The step interpolant is smooth, so if it does not bracket the level the crossing is
-    # a jump (a coincident dose/reset) at `integrator.t` -- report it, no IFT correction.
-    if (vb < 0) == (va < 0)
-        ca.ref[] = oftype(ca.ref[], b)
+    # a state starting exactly on the level has crossed at the step start (#482)
+    if ForwardDiff.value(integrator.uprev[idx]) == cv
+        ca.ref[] = oftype(ca.ref[], a)
         ca.fired[] = true
         return nothing
     end
-    @inbounds for _ in 1:40                                 # bisection on the step interpolant
-        m = 0.5 * (a + b)
-        vm = ForwardDiff.value(integrator(m; idxs = idx)) - cv
-        if (vm < 0) == (va < 0)
-            a = m
-            va = vm
-        else
-            b = m
+    g = s -> ForwardDiff.value(integrator(s; idxs = idx)) - cv
+    va = g(a)
+    vb = g(b)
+    if (vb < 0) == (va < 0)
+        tm = _crossing_excursion(g, s -> ForwardDiff.value(integrator(s, Val{1}; idxs = idx)), a, b, va)
+        # The step interpolant is smooth, so if it does not reach the level the crossing is
+        # a jump (a coincident dose/reset) at `integrator.t` -- report it, no IFT correction.
+        if tm === nothing
+            ca.ref[] = oftype(ca.ref[], b)
+            ca.fired[] = true
+            return nothing
         end
+        b = tm
     end
-    troot = 0.5 * (a + b)
+    troot = _crossing_bisect(g, a, b, va)
     ca.ref[] = _crossing_newton2(t -> integrator(t; idxs = idx), t -> integrator(t, Val{1})[idx], troot, c)
     ca.fired[] = true
     return nothing
@@ -142,7 +216,10 @@ function _crossing_time_from_sol(sol, idx::Int, c, tmax)
     ts = sol.t
     n = length(ts)
     n < 2 && return oftype(0.5 * (ts[1] + ts[1]) - cv, tmax)
+    g = s -> ForwardDiff.value(sol(s; idxs = idx)) - cv
+    gdot = s -> ForwardDiff.value(sol(s, Val{1}; idxs = idx))
     va = ForwardDiff.value(sol.u[1][idx]) - cv
+    va == 0 && return oftype(sol.u[1][idx] - c, ts[1])     # starts on the level
     a = ts[1]
     b = ts[1]
     found = false
@@ -153,28 +230,26 @@ function _crossing_time_from_sol(sol, idx::Int, c, tmax)
             b = ts[k]
             found = true
             break
+        elseif ts[k] > ts[k - 1]
+            tm = _crossing_excursion(g, gdot, ts[k - 1], ts[k], va)
+            if tm !== nothing
+                a = ts[k - 1]
+                b = tm
+                found = true
+                break
+            end
         end
         va = vk
     end
     found || return oftype(0.5 * (ts[1] + ts[1]) - cv, tmax)
-    va = ForwardDiff.value(sol(a; idxs = idx)) - cv
-    vb = ForwardDiff.value(sol(b; idxs = idx)) - cv
+    va = g(a)
+    vb = g(b)
     # Same rule as `_CrossingAffect`: a sign change the smooth interpolant does not
     # bracket (a duplicated `sol.t` entry) is a jump at `b`.
     if b <= a || (vb < 0) == (va < 0)
         return oftype(sol.u[1][idx] - c, b)
     end
-    @inbounds for _ in 1:40                                 # bisection on the step interpolant
-        m = 0.5 * (a + b)
-        vm = ForwardDiff.value(sol(m; idxs = idx)) - cv
-        if (vm < 0) == (va < 0)
-            a = m
-            va = vm
-        else
-            b = m
-        end
-    end
-    troot = 0.5 * (a + b)
+    troot = _crossing_bisect(g, a, b, va)
     return _crossing_newton2(t -> sol(t; idxs = idx), t -> sol(t, Val{1})[idx], troot, c)
 end
 

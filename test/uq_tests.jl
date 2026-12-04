@@ -444,9 +444,23 @@ end
     res_box = fit_model(dm, NoLimits.MLE(; lb = [0.2, -Inf], ub = [0.3, Inf]))
     uq_box = compute_uq(res_box; method = :profile)
     ib = get_uq_intervals(uq_box; scale = :transformed, as_component = false)
-    @test isnan(ib.lower[1]) || ib.lower[1] >= 0.2 - 1.0e-8
-    @test isnan(ib.upper[1]) || ib.upper[1] <= 0.3 + 1.0e-8
-    @test !all(get_uq_diagnostics(uq_box).endpoint_found)
+    # The left branch runs into the box, so its bound is the endpoint (#461).
+    @test ib.lower[1] == 0.2
+    @test get_uq_diagnostics(uq_box).left_status == [:AtBound]
+    @test ib.upper[1] <= 0.3
+
+    # An estimate on its bound: Wald flags it, the profile's lower endpoint is the bound.
+    res_on = fit_model(dm, NoLimits.MLE(; lb = [0.25, -Inf], ub = [Inf, Inf]))
+    uq_on = @test_logs (:warn, r"sit on a bound") match_mode = :any compute_uq(
+        res_on; method = :wald, n_draws = 20
+    )
+    @test get_uq_diagnostics(uq_on).at_bound == [:a]
+    @test isempty(get_uq_diagnostics(compute_uq(res_box; method = :wald, n_draws = 20)).at_bound)
+    up_on = compute_uq(res_on; method = :profile)
+    ion = get_uq_intervals(up_on; scale = :transformed, as_component = false)
+    @test get_uq_diagnostics(up_on).left_status == [:AtBound]
+    @test ion.lower[1] == 0.25
+    @test get_uq_diagnostics(up_on).right_status == [:Identifiable]
 
     # Control: the same model fitted without the box does find both endpoints, and they
     # lie outside it — which is exactly what the bounded profile must not report.
@@ -475,8 +489,10 @@ end
     @test lo < 1.0e-10 < hi
     lo2, hi2 = NoLimits._profile_scan_bounds(0.5, 0.0, 1.0, 3.0)
     @test 0.0 < lo2 < 0.5 < hi2 < 1.0
-    # A genuinely bound-pinned estimate still cannot be enclosed, but says so accurately.
-    @test_throws ErrorException NoLimits._profile_scan_bounds(0.0, 0.0, 1.0, 3.0)
+    # An estimate on its bound gets an empty branch on that side (#461).
+    lo3, hi3 = NoLimits._profile_scan_bounds(0.0, 0.0, 1.0, 3.0)
+    @test lo3 == 0.0 && 0.0 < hi3 <= 1.0
+    @test_throws ErrorException NoLimits._profile_scan_bounds(0.0, 0.0, 0.0, 3.0)
 end
 
 @testset "UQ profile for MLE" begin
@@ -517,6 +533,24 @@ end
         :profile_loss_tol, 1.0e-2
     )
     @test_logs NoLimits._warn_removed_profile_kw(:profile_scan_tol, nothing)
+
+    # Small-magnitude data: the profile works in standard-error units and matches the
+    # closed-form half-width σ̂ sqrt(χ²/n) (σ is held at its estimate) (#462).
+    ys = 1.0e-4 .* df.y
+    dms = DataModel(_UQ_SE1_MODEL, DataFrame(ID = df.ID, t = df.t, y = ys); primary_id = :ID, time_col = :t)
+    res_s = fit_model(dms, NoLimits.MLE())
+    θs = get_params(res_s; scale = :untransformed)
+    half = θs.σ * sqrt(quantile(Chisq(1), 0.95) / length(ys))
+    ips = get_uq_intervals(compute_uq(res_s; method = :profile); scale = :transformed, as_component = false)
+    @test isapprox(ips.lower[1], θs.a - half; atol = 1.0e-2 * half)
+    @test isapprox(ips.upper[1], θs.a + half; atol = 1.0e-2 * half)
+
+    # A scan cut by its window keeps :NonIdentifiable and says so (#462).
+    uq_w = @test_logs (:warn, r"scan window") match_mode = :any compute_uq(
+        res_s; method = :profile, profile_scan_width = 1.0e-3 * half
+    )
+    @test get_uq_diagnostics(uq_w).left_status == [:NonIdentifiable]
+    @test get_uq_diagnostics(uq_w).right_status == [:NonIdentifiable]
 end
 
 @testset "UQ profile for Laplace" begin
@@ -579,6 +613,18 @@ end
     @test d.available_draws >= d.used_draws
     @test haskey(d, :sampled_fixed_names)
     @test :b ∉ d.sampled_fixed_names
+end
+
+@testset "UQ mcmc_refit keeps the fit's penalty (#486)" begin
+    res = fit_model(_UQ_NORE_P_DM, NoLimits.MLE(); penalty = (a = 1.0e4,))
+    kw = (
+        method = :mcmc_refit, mcmc_draws = 30, rng = Random.Xoshiro(11),
+        mcmc_turing_kwargs = (n_samples = 40, n_adapt = 10, progress = false),
+    )
+    d_pen = get_uq_draws(compute_uq(res; kw...))[:, 1]
+    d_free = get_uq_draws(compute_uq(res; kw..., penalty = NamedTuple()))[:, 1]
+    @test maximum(abs, d_pen) < 0.05
+    @test maximum(abs, d_free) > 0.1
 end
 
 @testset "UQ mcmc_refit errors without priors on sampled fixed effects" begin

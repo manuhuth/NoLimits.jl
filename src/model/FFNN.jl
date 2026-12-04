@@ -35,7 +35,11 @@ const _FFNN_OUTPUT_ACTIVATIONS = (softmax = _FFNNSoftmax(),)
 const _FFNN_ACTIVATION_HINT = "For a (0, 1)-bounded output use :logistic, for probabilities use :softmax."
 
 function _ffnn_activation(a; output::Bool)
-    a isa Union{Symbol, AbstractString} || return a   # any callable passes through
+    if !(a isa Union{Symbol, AbstractString})
+        a isa Function || !isempty(methods(a)) ||
+            throw(ArgumentError("FFNN $(output ? "output_activation" : "activation") must be a Symbol, a String or a callable; got $(repr(a))."))
+        return a
+    end
     s = _as_symbol(a)
     haskey(_FFNN_ACTIVATIONS, s) && return getfield(_FFNN_ACTIVATIONS, s)
     if haskey(_FFNN_OUTPUT_ACTIVATIONS, s)
@@ -288,8 +292,8 @@ Use [`NNParameters`](@ref) for architectures beyond a plain MLP.
 - `function_name::Symbol`: name the network is called under inside model blocks.
 - `seed::Integer = 0`: seed for the Glorot-uniform weight initialization (biases start at
   zero); the initial values are deterministic given `seed`.
-- `prior = Priorless()`: `Priorless()`, a `Vector{Distribution}` of length equal to the
-  number of weights, or a multivariate `Distribution` of that dimension.
+- `prior = Priorless()`: `Priorless()`, a vector of univariate distributions, or a multivariate
+  distribution matching the number of parameters.
 - `calculate_se::Bool = false`: whether standard errors are computed for the weights.
 
 # Examples

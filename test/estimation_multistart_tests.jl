@@ -114,6 +114,36 @@ end
     @test_throws ErrorException NoLimits._sample_param(
         :b, [1.0, 2.0], [Normal(), Normal(), Normal()], 2, :lhs, MersenneTwister(1)
     )
+
+    p = ProbabilityVector([0.5, 0.5])
+    @test_throws r"ProbabilityVector for parameter p must sum to 1" NoLimits._multistart_sample_value(
+        :p, [0.6, 0.6], p.value, p, zeros(2), ones(2)
+    )
+    @test_throws r"open simplex" NoLimits._multistart_sample_value(
+        :p, [0.0, 1.0], p.value, p, zeros(2), ones(2)
+    )
+    P = DiscreteTransitionMatrix([0.8 0.2; 0.4 0.6])
+    for sampling in (:random, :lhs)
+        draws = NoLimits._sample_param(
+            :P, P.value, Dirac.(P.value), 2, sampling, MersenneTwister(1)
+        )
+        @test all(==(P.value), draws)
+        @test NoLimits._multistart_sample_value(:P, first(draws), P.value, P, zeros(2, 2), ones(2, 2)) == P.value
+    end
+    @test_throws r"Each row of DiscreteTransitionMatrix for parameter P must sum to 1" NoLimits._multistart_sample_value(
+        :P, fill(0.6, 2, 2), P.value, P, zeros(2, 2), ones(2, 2)
+    )
+    Q = ContinuousTransitionMatrix([-0.8 0.8; 0.4 -0.4])
+    @test_throws r"Q must have transition rates that sum to zero in row 1" NoLimits._multistart_sample_value(
+        :Q, [-0.5 0.8; 0.4 -0.4], Q.value, Q, [-Inf 0.0; 0.0 -Inf], fill(Inf, 2, 2)
+    )
+    D = RealDiagonalMatrix([1.0, 2.0])
+    @test_throws r"Multistart start for D has size" NoLimits._multistart_sample_value(
+        :D, [1.0 0.1; 0.1 2.0], D.value, D, fill(-Inf, 2), fill(Inf, 2)
+    )
+    @test_throws r"Invalid diagonal values for parameter D" NoLimits._multistart_sample_value(
+        :D, [1.0, -2.0], D.value, D, fill(-Inf, 2), fill(Inf, 2)
+    )
 end
 
 @testset "Multistart bounds violation" begin
@@ -306,8 +336,12 @@ end
     @test_throws r"scalar parameter and must be a univariate" NoLimits._multistart_initials(fx_nore_dm(), ms)
     # no distribution at all: every candidate is the initial value
     ms0 = NoLimits.Multistart(n_draws_requested = 3, n_draws_used = 2, progress = false)
+    dm = fx_nore_dm()
+    starts = NoLimits._multistart_initials(dm, ms0)
+    @test length(starts) == 3
+    @test first(starts) == get_θ0_untransformed(dm.model.fixed.fixed)
     @test_logs (:warn, r"no parameter has a sampling distribution") match_mode = :any fit_model(
-        ms0, fx_nore_dm(), NoLimits.MLE(; optim_kwargs = (maxiters = 2,))
+        ms0, dm, NoLimits.MLE(; optim_kwargs = (maxiters = 2,))
     )
 end
 

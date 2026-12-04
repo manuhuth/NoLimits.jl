@@ -438,6 +438,30 @@ end
     @test plot_fits(fx_constre_laplace()) !== nothing
 end
 
+@testset "a plot cache rejects params/constants_re/dm overrides (#475)" begin
+    res = fx_laplace()
+    c = build_plot_cache(res)
+    @test plot_fits(res; cache = c) !== nothing
+    @test plot_fits(res; cache = c, dm = NoLimits.get_data_model(res)) !== nothing
+    @test_throws ArgumentError plot_fits(res; cache = c, params = (; a = 100.0))
+    @test_throws ArgumentError plot_fits(res; cache = c, constants_re = (; η = Dict(1 => 0.0)))
+    dm_other = DataModel(fx_re_model(), fx_re_df(); primary_id = :ID, time_col = :t)
+    @test_throws ArgumentError plot_fits(res; cache = c, dm = dm_other)
+    @test_throws ArgumentError plot_observation_distributions(res; cache = c, constants_re = (; η = Dict(1 => 0.0)))
+    @test_throws ArgumentError get_residuals(res; cache = c, params = (; a = 100.0))
+    # the DataModel methods build their own cache from params
+    @test plot_fits(NoLimits.get_data_model(res); params = (; a = 1.0)) !== nothing
+end
+
+@testset "save_path extension is validated (#472)" begin
+    @test NoLimits._ensure_save_path("plot.pdf") == "plot.pdf"
+    @test NoLimits._ensure_save_path("plot") == "plot.png"
+    @test NoLimits._ensure_save_path("plot.PNG") == "plot.png"   # FileIO needs lower case (#472)
+    @test_throws ArgumentError NoLimits._ensure_save_path("plot.zzz")
+    @test_throws ArgumentError NoLimits._ensure_save_path("")
+    @test_throws ArgumentError plot_data(fx_nore_dm(); save_path = "plot.zzz")
+end
+
 @testset "plot_multistart_waterfall basic" begin
     ms = NoLimits.Multistart(;
         dists = (; a = Normal(0.0, 0.5), b = Normal(0.0, 0.5)),
@@ -510,6 +534,25 @@ end
     @test_throws ErrorException plot_multistart_fixed_effect_variability(
         res_ms; include_parameters = [:missing_parameter]
     )
+    # a block name selects all components, a UQ-style name v_k one of them (#475)
+    _ytick_labels(fig) = CairoMakie.Makie.to_value(_first_axis(fig).yticks)[2]
+    @test _ytick_labels(plot_multistart_fixed_effect_variability(res_ms; include_parameters = [:v])) ==
+        ["a", "v[1]", "v[2]", "σ"]
+    @test _ytick_labels(plot_multistart_fixed_effect_variability(res_ms; exclude_parameters = [:v_1])) ==
+        ["a", "v[2]", "σ"]
+    @test _ytick_labels(plot_multistart_fixed_effect_variability(res_ms; include_parameters = [:b_1], exclude_parameters = [:v_2])) ==
+        ["a", "b", "v[1]", "σ"]
+    @test_throws ErrorException plot_multistart_fixed_effect_variability(
+        res_ms; include_parameters = [:v_x]
+    )
+    @test NoLimits._resolve_component_selection([:v_2, :a], [:a, :v], "x") ==
+        Dict{Symbol, Union{Nothing, Vector{Int}}}(:a => nothing, :v => [2])
+    # a component index outside the block is unknown (#475)
+    @test_throws "Unknown include_parameters names: [:v_9]" plot_multistart_fixed_effect_variability(
+        res_ms; include_parameters = [:v_9]
+    )
+    @test NoLimits._split_component_name(:ω_12) == (:ω, 12)
+    @test NoLimits._split_component_name(:ω) === nothing
 
     mktempdir() do tmp
         p_path = joinpath(tmp, "plot_multistart_fixed_effect_variability.png")
@@ -792,6 +835,9 @@ end
     @test p !== nothing
     # transformed-scale variant exercises the no-DataModel branch
     @test plot_em_trajectories(res; scale = :transformed) !== nothing
+    # component names b_k select blocks like the UQ plots do (#475)
+    nm = first(keys(NoLimits.get_notes(res).diagnostics.θ_hist[1]))
+    @test length(_axes(plot_em_trajectories(res; include_parameters = [Symbol(nm, "_1")]))) == 2
 end
 
 @testset "VI posterior-draw prediction plots (no RE)" begin
@@ -904,6 +950,13 @@ end
     @test length(_plots_of(fig, CairoMakie.Makie.VLines)) == 1
     @test _legend_labels(plot_shrinkage(res; threshold = 0.1, bar_color = "#888888")) == ["10%"]
     @test_throws ErrorException plot_shrinkage(res; threshold = 1.5)
+    # one EBE per random effect gives NaN shrinkage: clear error, finite limits otherwise (#472)
+    _ext = Base.get_extension(NoLimits, :NoLimitsMakieExt)
+    shr(nt) = _ext._shrinkage_figure(
+        nt; threshold = 0.3, bar_color = nothing, style = PlotStyle(), kwargs_subplot = NamedTuple()
+    )
+    @test_throws r"at least 2" shr((; η = (; shrinkage = NaN)))
+    @test all(isfinite, _first_axis(shr((; η = (; shrinkage = NaN), κ = (; shrinkage = 0.2)))).limits[][1])
     @test Tuple(plot_shrinkage(res; kwargs_layout = (; size = (640, 420))).scene.viewport[].widths) ==
         (640, 420)
 
@@ -928,6 +981,10 @@ end
     @test _legend_labels(nodata) == ["Model 1", "Model 2"]
     @test _points(nodata, CairoMakie.Scatter) == 0
     @test_throws ErrorException plot_fits_comparison([res1, res2]; ncols = 0)
+    # unsupported keywords are named instead of an internal MethodError (#465)
+    @test_throws ArgumentError plot_fits_comparison([res1, res2]; params = [(; a = 1.0), (; a = 0.0)])
+    @test_throws ArgumentError plot_fits_comparison((first = res1, second = res2); cache = nothing)
+    @test_throws ArgumentError plot_fits_comparison(Dict("a" => res1); constants_re = (;))
 end
 
 @testset "multistart plots on AoG (#383)" begin
@@ -965,7 +1022,11 @@ end
     @test all(c -> sum(c) * (1.0 / 4) ≈ 1.0, h)   # area 1 on the widened range [1.5, 2.5]
     @test _MakieExt._re_hist_range(2.0, 2.0) == (1.5, 2.5)
     ys, ylab, note = _MakieExt._ms_waterfall_y([3.0, 1.0, 2.0])
-    @test ys == [3.0, 1.0, 2.0] && ylab == "Objective" && note === nothing
+    @test ys == [3.0, 1.0, 2.0] && ylab == "Score" && note === nothing
+    @test CairoMakie.Makie.to_value(_first_axis(wf).ylabel) == "Score"
+    # the default k_best uses every run silently; only an explicit excess warns (#468)
+    @test_nowarn plot_multistart_fixed_effect_variability(res_ms)
+    @test_logs (:warn, r"k_best exceeds") plot_multistart_fixed_effect_variability(res_ms; k_best = 10)
 
     pts = plot_multistart_fixed_effect_variability(res_ms; k_best = 3)
     @test isempty(_legends(pts))
@@ -1050,6 +1111,7 @@ end
     @test all(l -> l in _labels(fs), ["Q Function", "a", "σ", "ω"])
     @test [1.0, 2.0, 3.0, 4.0] in saem_xs(fs)       # Q at every iteration
     @test count(==([2.0, 4.0]), saem_xs(fs)) == 3   # parameters at 2, 4
+    @test_throws "Unknown include_parameters names: [:a_2]" plot_em_trajectories(saem; include_parameters = [:a_2])
     mktempdir() do tmp
         path = joinpath(tmp, "saem.jld2")
         save_fit(path, saem; include_data = true)

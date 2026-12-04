@@ -219,6 +219,27 @@ let
             @test res isa FitResult
         end
     end
+
+    # wrong-size or NaN constants name the parameter up front (#465)
+    @testset "constants shape and finiteness" begin
+        m = NoLimits.MLE(optim_kwargs = (; iterations = 2))
+        for bad in ((β = zeros(3),), (β = 0.0,), (σ = [0.3],))
+            err = try
+                fit_model(dm, m; constants = bad)
+            catch e
+                e
+            end
+            @test err isa ErrorException
+            @test occursin("constants.$(first(keys(bad))) must match", err.msg)
+        end
+        err = try
+            fit_model(dm, m; constants = (β = [NaN, 0.0],))
+        catch e
+            e
+        end
+        @test occursin("constants.β contains a non-finite", err.msg)
+        @test fit_model(dm, m; constants = (β = [0.2, -0.1],)) isa FitResult
+    end
 end
 
 let
@@ -253,6 +274,14 @@ let
             @test θu.σ >= 0.3
         end
     end
+
+    # a constant outside the declared bounds is used, with a warning (#465)
+    @testset "constant outside declared bounds warns" begin
+        res = @test_logs (:warn, r"constants.σ = 0.2 lies outside its declared bounds") match_mode = :any fit_model(
+            dm, NoLimits.MLE(optim_kwargs = (; iterations = 2)); constants = (σ = 0.2,)
+        )
+        @test NoLimits.get_params(res; scale = :untransformed).σ == 0.2
+    end
 end
 
 let
@@ -265,6 +294,16 @@ let
             θu = NoLimits.get_params(res; scale = :untransformed)
             @test θu.a == 0.0
         end
+    end
+
+    # A penalty on a parameter fixed by constants is dropped with a warning (#465).
+    @testset "penalty on a constant is ignored" begin
+        m = NoLimits.MLE()
+        r0 = fit_model(dm, m; constants = (a = 0.5,))
+        r1 = @test_logs (:warn, r"fixed through constants are ignored") match_mode = :any fit_model(
+            dm, m; constants = (a = 0.5,), penalty = (a = 100.0,)
+        )
+        @test NoLimits.get_objective(r1) ≈ NoLimits.get_objective(r0)
     end
 
     # #169: invalid overrides report themselves at call time, not as a raw DomainError /
@@ -428,6 +467,12 @@ end
     method = NoLimits.MLE(optimizer = Optim.NelderMead(), optim_kwargs = (;))
     res = fit_model(dm, method)
     @test res isa FitResult
+    # with a box, Fminbox wraps NelderMead: warn up front (#492)
+    boxed = NoLimits.MLE(
+        optimizer = Optim.NelderMead(), lb = ComponentArray(a = -5.0, σ = -5.0),
+        optim_kwargs = (; maxiters = 20)
+    )
+    @test_logs (:warn, r"Fminbox") match_mode = :any fit_model(dm, boxed)
 end
 
 @testset "MLE optimizer Adam (OptimizationOptimisers)" begin
@@ -895,6 +940,12 @@ end
     @test err isa ArgumentError
     @test occursin("not ForwardDiff-differentiable", err.msg)
     @test occursin("AutoFiniteDiff", err.msg)
+    @test occursin("censored/truncated", err.msg)
+    # the same Dual MethodError from a threaded likelihood arrives wrapped (#484)
+    obj_threaded(z, p) = fetch(Threads.@spawn Float64(z[1]))
+    @test_throws r"not ForwardDiff-differentiable" NoLimits._probe_forwarddiff_objective(
+        obj_threaded, Optimization.AutoForwardDiff(), [0.5], NoLimits.MLE()
+    )
 
     res = fit_model(
         dm,

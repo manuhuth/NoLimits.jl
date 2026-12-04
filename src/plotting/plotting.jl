@@ -244,13 +244,20 @@ function _axis_label(label)
     return join(words, " ")
 end
 
+const _SAVE_EXTENSIONS = (".png", ".pdf", ".svg", ".eps")
+
 function _ensure_save_path(save_path::Union{Nothing, String})
     save_path === nothing && return nothing
+    isempty(save_path) && throw(ArgumentError("save_path is empty; pass a file name ending in one of $(join(_SAVE_EXTENSIONS, ", "))."))
     root, ext = splitext(save_path)
     if isempty(ext)
         save_path = root * ".png"
         ext = ".png"
     end
+    lowercase(ext) in _SAVE_EXTENSIONS ||
+        throw(ArgumentError("save_path extension $(ext) is not supported; use one of $(join(_SAVE_EXTENSIONS, ", "))."))
+    # FileIO only recognises lower-case extensions (#472).
+    save_path = root * lowercase(ext)
     dir = dirname(save_path)
     # An empty dirname means a bare filename in the current directory.
     isempty(dir) || isdir(dir) || error("save_path directory does not exist: $(dir)")
@@ -307,6 +314,68 @@ function _flatten_param_with_labels(name::Symbol, val)
     end
     error("Unsupported parameter container for $(name): $(typeof(val)).")
 end
+
+# A cache fixes params, constants_re and the DataModel; passing them next to it was
+# silently ignored (#475). Posterior-draw fits do not read the cache.
+function _check_cache_overrides(
+        fn::AbstractString, cache, params, constants_re, dm_conflict::Bool = false
+    )
+    cache === nothing && return nothing
+    bad = String[]
+    isempty(params) || push!(bad, "params")
+    isempty(constants_re) || push!(bad, "constants_re")
+    dm_conflict && push!(bad, "dm")
+    isempty(bad) || throw(
+        ArgumentError(
+            "$(fn): $(join(bad, ", ")) cannot be combined with cache, which fixes them; pass them to build_plot_cache instead."
+        )
+    )
+    return nothing
+end
+
+_cache_dm_conflict(res::FitResult, dm) =
+    dm !== nothing && get_data_model(res) !== nothing && dm !== get_data_model(res)
+
+# Component name `b_k` (as in UQ results: the k-th entry of vec(b)) split into
+# (:b, k), or `nothing`. Shared by the plot parameter selections (#475).
+function _split_component_name(s::Symbol)
+    m = match(r"^(.+)_(\d+)$", string(s))
+    return m === nothing ? nothing : (Symbol(m.captures[1]), parse(Int, m.captures[2]))
+end
+
+# Block name => component indices (`nothing` = whole block) for a selection of block
+# names (`b`) and component names (`b_k`); `nothing` when `sel` is `nothing`.
+# `blocklen(b)`, when given, bounds k so that `b_9` of a 2-element block is rejected.
+function _resolve_component_selection(
+        sel, blocks::AbstractVector{Symbol}, argname::String, blocklen = nothing
+    )
+    sel === nothing && return nothing
+    out = Dict{Symbol, Union{Nothing, Vector{Int}}}()
+    unknown = Symbol[]
+    for s in sel
+        if s in blocks
+            out[s] = nothing
+            continue
+        end
+        bk = _split_component_name(s)
+        if bk === nothing || !(bk[1] in blocks) ||
+                (blocklen !== nothing && !(1 <= bk[2] <= blocklen(bk[1])))
+            push!(unknown, s)
+        elseif !haskey(out, bk[1])
+            out[bk[1]] = [bk[2]]
+        elseif out[bk[1]] !== nothing
+            push!(out[bk[1]], bk[2])
+        end
+    end
+    isempty(unknown) ||
+        error("Unknown $(argname) names: $(unknown). Known names: $(collect(blocks)), or b_k for the k-th component of a block b.")
+    return out
+end
+
+# vec() index of each entry in `_flatten_param_with_labels` order.
+_flat_linear_indices(val) = val isa AbstractMatrix ?
+    [LinearIndices(val)[r, c] for r in axes(val, 1) for c in axes(val, 2)] :
+    collect(1:length(val))
 
 function _multistart_data_model(res::MultistartFitResult, dm::Union{Nothing, DataModel})
     dm !== nothing && return dm
@@ -428,6 +497,10 @@ function _solve_dense_individual(
     alg = _resolve_ode_alg(solver_cfg.alg)
     solve_kwargs = _ode_solve_kwargs(solver_cfg.kwargs, ode_kwargs, (dense = true,))
     fb = solver_cfg.fallback_alg
+    if infusion_rates !== nothing
+        alg = _eager_interpolant(alg)
+        fb === nothing || (fb = _eager_interpolant(fb))
+    end
     sc = solver_cfg.stiffness_check
     reset! = events === nothing ? nothing :
         _CrossingReset((), Base.RefValue{Bool}[], (), events)

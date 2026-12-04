@@ -45,13 +45,17 @@ function _vi_converged(
     end
     elbos = _vi_info_elbos(info)
     all(isfinite, elbos) || return false
-    length(elbos) >= 2 || return false
-    w = min(window, length(elbos) - 1)
-    w >= 1 || return false
-    tail = @view elbos[(end - w):end]
-    deltas = abs.(diff(tail))
-    scale = max(1.0, abs(elbos[end]))
-    return maximum(deltas) <= atol + rtol * scale
+    # A short run is still in its transient, where the Monte Carlo SE hides the trend (#495).
+    length(elbos) >= 10 * max(window, 4) || return false
+    # The ELBO trace is a Monte Carlo estimate: compare the means of the two halves of
+    # the last window against their standard error, not single-step differences (#495).
+    w = min(max(window, 4), length(elbos))
+    w >= 4 || return false
+    h = w ÷ 2
+    a = @view elbos[(end - w + 1):(end - h)]
+    b = @view elbos[(end - h + 1):end]
+    se = sqrt(var(a) / length(a) + var(b) / length(b))
+    return abs(mean(a) - mean(b)) <= 2 * se + atol + rtol * abs(mean(b))
 end
 
 function _vi_coord_names(varinfo, θ0_u::ComponentArray)

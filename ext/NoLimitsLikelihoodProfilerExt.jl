@@ -61,7 +61,21 @@ function _profile_run(
         left = ep.left, right = ep.right,
         left_status = rc.left, right_status = rc.right,
         left_fevals = _profile_fevals(st.left), right_fevals = _profile_fevals(st.right),
+        left_pars = _endpoint_pars(curve, ep.left), right_pars = _endpoint_pars(curve, ep.right),
     )
+end
+
+# Parameters at an interpolated endpoint, linearly interpolated within its bracket.
+function _endpoint_pars(curve, e)
+    e === nothing && return nothing
+    xs = curve.x
+    for i in 1:(length(xs) - 1)
+        a, b = xs[i], xs[i + 1]
+        min(a, b) <= e <= max(a, b) || continue
+        w = a == b ? 0.0 : (e - a) / (b - a)
+        return (1 - w) .* curve.pars[i] .+ w .* curve.pars[i + 1]
+    end
+    return nothing
 end
 
 end

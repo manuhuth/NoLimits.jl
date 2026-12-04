@@ -75,6 +75,8 @@ method = NoLimits.MLE(;
 | Optimization | `optimizer`, `optim_kwargs`, `adtype` | Controls fixed-effect objective optimization via [Optimization.jl](https://docs.sciml.ai/Optimization/stable/). |
 | Bounds | `lb`, `ub`, `ignore_model_bounds` | Optional transformed-scale bounds for free fixed effects; `ignore_model_bounds` disables model-declared bounds. |
 
+With finite bounds (declared in the model or passed as `lb`/`ub`), Optimization.jl wraps an Optim.jl optimizer such as `LBFGS` in `Optim.Fminbox`. The `maxiters`, `reltol` and `abstol` entries of `optim_kwargs` then act on the outer barrier rounds of Fminbox, not on the inner iterations: `maxiters = 2` allows two barrier rounds of many inner iterations, and a looser `reltol` does not stop the fit earlier. The same holds for `Laplace`, `FOCEI`, `GHQuadrature` and `Pooled`.
+
 `ignore_model_bounds` defaults to `false`. Setting it to `true` disables the parameter bounds declared in the model during optimization. This keyword also applies to [`MAP`](#MAP-Estimation), which shares the `MLE` constructor options.
 
 Mini-batching over individuals (each individual is one batch) is a wrapper around the method: `fit_model(dm, MiniBatch(MLE(); schedule = 5))` uses 5 random individuals per optimizer iteration. It also applies to `MAP`, whose log-prior is never scaled. See [Mini-batching](minibatch.md).
@@ -105,7 +107,7 @@ The following keyword arguments are accepted by `fit_model(dm, NoLimits.MLE(...)
 
 - `constants` - named tuple of fixed-effect values to hold constant during optimization.
 - `penalty` - named tuple of per-parameter penalty weights (L2, on the natural scale).
-- `ode_args`, `ode_kwargs` - additional positional and keyword arguments forwarded to the ODE solver.
+- `ode_args`, `ode_kwargs` - extra positional arguments (passed after the algorithm, as in `solve(prob, alg, ode_args...)`) and keyword arguments forwarded to the ODE solver. The solver itself is chosen with `set_solver_config`. A model solved fully in closed form (linear ODE fast path) ignores both.
 - `serialization` - ensemble algorithm controlling parallelism (e.g., `EnsembleThreads()`).
 - `rng` - random number generator, used where stochastic initialization is needed.
 - `theta_0_untransformed` - custom starting values on the natural (untransformed) scale.
@@ -247,7 +249,7 @@ res_hmm = fit_model(dm_hmm, NoLimits.MLE(optim_kwargs=(iterations=5,)))
 
 Maximum a posteriori (`MAP`) estimation extends `MLE` by incorporating prior information about the fixed effects into the objective. Where `MLE` minimizes the negative log-likelihood alone, `MAP` minimizes the negative log-likelihood plus the negative log-prior of the fixed effects. It is the natural choice for fixed-effects-only models when substantive domain knowledge is available as priors.
 
-`MAP` shares every `MLE` constructor option and `fit_model` keyword; switching between the two requires changing only the method argument. It requires at least one fixed effect to carry a prior (a non-`Priorless` distribution); otherwise `fit_model` raises an error. Priors are assigned per parameter with the `prior` keyword in [`@fixedEffects`](../model-building/fixed-effects.md). Under [`MiniBatch`](@ref) the prior is a global term and is applied once, unscaled, regardless of which individuals are selected.
+`MAP` shares every `MLE` constructor option and `fit_model` keyword; switching between the two requires changing only the method argument. It requires at least one fixed effect to carry a prior (a non-`Priorless` distribution); otherwise `fit_model` raises an error. A parameter with explicit finite `lower` and `upper` bounds but no `prior` gets an implicit `Uniform(lower, upper)` prior. When these implicit priors are the only ones, `MAP` runs with a warning and returns the `MLE` estimates, with the objective shifted by a constant. Priors are assigned per parameter with the `prior` keyword in [`@fixedEffects`](../model-building/fixed-effects.md). Under [`MiniBatch`](@ref) the prior is a global term and is applied once, unscaled, regardless of which individuals are selected.
 
 ```julia
 using NoLimits

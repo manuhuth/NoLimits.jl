@@ -1,13 +1,13 @@
 UQResultSummary
 ════════════════════════════════════════════════════════════════════════════════════════════════
 Overview
-  backend                             : chain
-  source_method                       : mcmc
-  inference                           : bayesian
-  scale                               : natural
-  objective                           : -
-  interval level                      : 0.9500
-  parameters shown (reported / total) : 5 / 5
+  backend                                  : chain
+  source_method                            : mcmc
+  inference                                : bayesian
+  scale                                    : natural
+  objective                                : -
+  interval level                           : 0.9500
+  free parameters shown (reported / total) : 5 / 5
 
 Parameter uncertainty summary
   parameter      Estimate     CrI Lower     CrI Upper

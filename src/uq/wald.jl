@@ -163,6 +163,46 @@ function _wald_closed_form_natural_vcov(
     return Matrix{Float64}(0.5 .* (Vn2 .+ Vn2'))
 end
 
+# A :log/:logit coordinate whose transformed SE exceeds 10 sits at the boundary of its
+# support (e.g. an RE SD estimated near zero). Its natural-scale moments from the draws are
+# meaningless (an SE of 1e146 in #461), so they become NaN; the closed-form interval stays.
+function _wald_support_boundary!(Vn::Matrix{Float64}, se_t, active_kinds, active_names)
+    out = Symbol[]
+    for j in eachindex(active_kinds)
+        k = active_kinds[j]
+        (j <= size(Vn, 1) && (k === :log || k === :logit || k isa Logit) && se_t[j] > 10) ||
+            continue
+        push!(out, active_names[j])
+        Vn[j, :] .= NaN
+        Vn[:, j] .= NaN
+    end
+    isempty(out) ||
+        @warn "Wald UQ: parameter(s) $(join(out, ", ")) sit at the boundary of their support (standard error above 10 on the transformed scale). Their natural-scale variances are set to NaN; use method = :profile for these parameters." parameters = out
+    return out
+end
+
+# Coordinates on a finite bound of their domain (#461). The Hessian there is that of the
+# unconstrained objective, so the Wald interval ignores the bound and is not valid.
+function _wald_at_bound(fe, method, free_names, active_idx, active_names, est_t, se_t)
+    lower_t, upper_t = get_bounds_transformed(fe)
+    lo_full = _coords_on_transformed_layout(fe, lower_t, free_names; natural = false)
+    hi_full = _coords_on_transformed_layout(fe, upper_t, free_names; natural = false)
+    # the fit's own lb/ub, as for the profile scan (#340)
+    lo_full, hi_full = _profile_effective_bounds(method, free_names, lo_full, hi_full)
+    lo = lo_full[active_idx]
+    hi = hi_full[active_idx]
+    out = Symbol[]
+    for j in eachindex(est_t)
+        on_lo = isfinite(lo[j]) && est_t[j] - lo[j] <= 1.0e-6 * max(abs(lo[j]), se_t[j])
+        on_hi = isfinite(hi[j]) && hi[j] - est_t[j] <= 1.0e-6 * max(abs(hi[j]), se_t[j])
+        on = on_lo || on_hi
+        on && push!(out, active_names[j])
+    end
+    isempty(out) ||
+        @warn "Wald UQ: parameter(s) $(join(out, ", ")) sit on a bound of their domain. The Wald interval ignores the bound and is not valid there, and it affects the intervals of correlated parameters; use method = :profile." parameters = out
+    return out
+end
+
 # Shared Wald finalize tail: project the raw covariance to PSD, draw from the Gaussian
 # approximation, map draws back to the natural scale, extend any stickbreak coordinates,
 # and assemble the UQResult. `extra_diag` carries method-specific diagnostics (e.g.
@@ -170,7 +210,8 @@ end
 function _finalize_wald_uqresult(
         fe, θ_hat_t, θ_hat_u, free_names, active_idx,
         active_names, active_kinds, θu_from_active, Vt_raw, backend_used, vcov,
-        pseudo_inverse, n_draws, level, rng, method_sym, extra_diag, weighted::Bool = false
+        pseudo_inverse, n_draws, level, rng, method_sym, extra_diag, weighted::Bool = false;
+        method = nothing
     )
     Vt, vcov_diag = _project_psd_covariance(
         Vt_raw; fallbacks = _wald_fallback_methods(method_sym, weighted)
@@ -248,6 +289,8 @@ function _finalize_wald_uqresult(
     ]
     Vn_use = _cov_from_draws(all(Vn_rows) ? Vn_src : Vn_src[Vn_rows, :])
     Vn_use = _wald_closed_form_natural_vcov(Vn_use, est_t, Vt, active_kinds)
+    at_boundary = _wald_support_boundary!(Vn_use, se_t, active_kinds, active_names)
+    at_bound = _wald_at_bound(fe, method, free_names, active_idx, active_names, est_t, se_t)
     # Fewer than two usable draws leaves the sampled moments undefined. The closed forms
     # above still fill the :identity and :log coordinates exactly; the rest would read as
     # zero uncertainty, which is a lack of samples, not certainty (#338).
@@ -270,6 +313,8 @@ function _finalize_wald_uqresult(
             n_draws_nonfinite_natural = n_nonfinite,
             n_active_parameters = length(active_idx),
             coordinate_transforms = active_kinds,
+            at_support_boundary = at_boundary,
+            at_bound = at_bound,
         ),
         vcov_diag
     )
@@ -515,7 +560,7 @@ function _compute_uq_wald_no_re(
         fe, θ_hat_t, θ_hat_u, free_names, active_idx,
         active_names, active_kinds, _θu_from_active, Vt_raw, backend_used, vcov,
         pseudo_inverse, n_draws, level, rng, _method_symbol(method), meat_diag,
-        _has_likelihood_weights(dm)
+        _has_likelihood_weights(dm); method = method
     )
 end
 
@@ -595,7 +640,6 @@ function _compute_uq_wald_re(
     xhat_full = Float64.(collect(θ_hat_free_t))
     xhat_active = xhat_full[active_idx]
 
-    ll_cache = _build_ll_cache_uq(dm, ode_args_use, ode_kwargs_use, serialization_use)
     _, batch_infos, const_cache = _build_re_batch_infos(dm, constants_re_use)
     ebe_cache = _init_laplace_eval_cache(length(batch_infos), Float64)
     cache_opts = LaplaceCacheOptions(0.0)
@@ -604,6 +648,10 @@ function _compute_uq_wald_re(
     # optimizer minimized (NONMEM-style FOCEI vcov); otherwise exact inner Hessian.
     hmode_use = approx_method isa FOCEI ? _FOCEIHess(approx_method.interaction) :
         _ExactHess()
+    ll_cache = _with_foce(
+        _build_ll_cache_uq(dm, ode_args_use, ode_kwargs_use, serialization_use),
+        _foce_of(hmode_use)
+    )
     seed = rand(rng, UInt64)
 
     function _θu_from_active(x_active::AbstractVector)
@@ -648,7 +696,8 @@ function _compute_uq_wald_re(
             fe, θ_hat_t, θ_hat_u, free_names, active_idx,
             active_names, active_kinds, _θu_from_active, Vt_raw, :louis, vcov,
             pseudo_inverse, n_draws, level, rng, _method_symbol(source_method),
-            merge((; approximation_method = :louis), meat_diag), weighted
+            merge((; approximation_method = :louis), meat_diag), weighted;
+            method = source_method
         )
     end
 
@@ -794,6 +843,6 @@ function _compute_uq_wald_re(
         active_names, active_kinds, _θu_from_active, Vt_raw, backend_used, vcov,
         pseudo_inverse, n_draws, level, rng, _method_symbol(source_method),
         merge((; approximation_method = _method_symbol(approx_method)), meat_diag),
-        _has_likelihood_weights(dm)
+        _has_likelihood_weights(dm); method = source_method
     )
 end

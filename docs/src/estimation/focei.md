@@ -34,10 +34,22 @@ The `interaction` flag controls whether the dependence of dispersion-type parame
 
 - `interaction=true` (default) - full FOCEI; the interaction between random effects and
   the residual model is kept.
-- `interaction=false` - FOCE; dispersion-type parameters are frozen at the random-effects
-  prior mean and their dependence on the random effects is ignored. The prior mean is the mean
-  of each random-effect distribution (for `LogNormal(μ, σ)` it is `exp(μ + σ²/2)`); FOCE raises
-  an `ArgumentError` when it is not finite, for example for a `Cauchy` random effect.
+- `interaction=false` - FOCE; dispersion-type parameters are evaluated at the random-effects
+  prior mean ``m_i(\theta)``, location-type parameters at ``\eta``. This defines the FOCE
+  log-joint
+  ```math
+  \log f_i^{\mathrm{FOCE}}(\eta) = \sum_j \log p\bigl(y_{ij} \mid \phi^{\mathrm{loc}}_{ij}(\eta),\, \phi^{\mathrm{disp}}_{ij}(m_i(\theta))\bigr) + \log p_\eta(\eta \mid \theta),
+  ```
+  and the EB mode, the conditional log-likelihood term of the marginal approximation and the
+  curvature (the rows of ``J_{ij}`` for dispersion parameters are zero) are all taken from it.
+  The objective therefore cannot improve by inflating the dispersion at the prior mean. The
+  prior mean is the mean of each random-effect distribution (for `LogNormal(μ, σ)` it is
+  `exp(μ + σ²/2)`); FOCE raises an `ArgumentError` when it is not finite, for example for a
+  `Cauchy` random effect. Families without a dispersion parameter (`Poisson`, `Bernoulli`,
+  `Binomial`, `Geometric`, `Exponential`, `Gamma`, `Beta`) give the same result under FOCE
+  and FOCEI. A residual model whose dispersion depends on the random effects (for example a
+  proportional error on the individual prediction) is evaluated at the prior-mean prediction
+  under FOCE, so its estimates can differ from FOCEI and Laplace; use FOCEI for such models.
 
 ## Supported Outcome Families
 
@@ -57,6 +69,11 @@ The supported families are:
 - Requires a model with random effects.
 - Requires at least one free fixed effect.
 - The outcome distribution must be one of the supported families above.
+- For a `Distributions.Laplace` outcome, whose log-density is piecewise linear in the location,
+  FOCEI is preferable to [Laplace](laplace.md): its Fisher-information curvature stays positive
+  where the exact data Hessian is 0. [`get_marginal_likelihood`](@ref) uses the same curvature
+  to scale its quadrature rule for such outcomes and needs a higher `level` than for smooth
+  outcomes.
 
 ## Basic Usage
 
@@ -120,7 +137,8 @@ bounds behave identically. Of the Hessian options, `FOCEI` takes only the jitter
 Laplace-only keywords `nan_recovery`, `use_trace_logdet_grad`, `use_hutchinson` and
 `hutchinson_n` are not accepted. The only addition is `interaction::Bool=true`. See the
 [Laplace](laplace.md) page for the shared option groups, and the [`FOCEI`](@ref) API entry
-for the complete keyword list.
+for the complete keyword list. As for `Laplace`, `adtype` is accepted but not used: the outer
+gradient is analytic, so `FOCEI(; adtype = AutoFiniteDiff())` gives the same result as the default.
 
 As with `Laplace`, the **outer** fixed-effects optimizer defaults to
 `OptimizationOptimJL.LBFGS(m = 20, linesearch = LineSearches.BackTracking(maxstep = 1.0))`, and the outer

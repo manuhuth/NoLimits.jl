@@ -85,7 +85,7 @@ function _descriptive_stats(values)
     return DescriptiveStats(
         length(vals),
         mean(vals),
-        std(vals; corrected = false),
+        length(vals) == 1 ? NaN : std(vals; corrected = false),
         minimum(vals),
         q25,
         q50,
@@ -98,8 +98,8 @@ end
 # `_descriptive_stats` would otherwise drop, reporting n = 0). `n_observed`/`n_missing`
 # always count observation ROWS, and `unit` says how to read the statistics (#237).
 function _outcome_stat_rows(name::Symbol, vals)
-    n_missing = count(ismissing, vals)
-    present = [v for v in vals if !(v === missing)]
+    present = filter(!_obs_is_missing, vals)
+    n_missing = length(vals) - length(present)
     n_observed = length(present)
     if !isempty(present) && all(v -> v isa AbstractVector, present)
         k = length(first(present))
@@ -341,8 +341,14 @@ function summarize(dm::DataModel)
     obs_per_ind = Float64[]
     time_spans = Float64[]
     median_dts = Float64[]
-    tcol = getproperty(get_df(dm), get_time_col(dm))
-    for rows in get_obs_rows(get_row_groups(dm))
+    df = get_df(dm)
+    tcol = getproperty(df, get_time_col(dm))
+    outcome_cols = [getproperty(df, col) for col in get_obs_cols(dm)]
+    has_observation(r) = any(col -> !_obs_is_missing(col[r]), outcome_cols)
+    observed_groups = [
+        filter(has_observation, rows) for rows in get_obs_rows(get_row_groups(dm))
+    ]
+    for rows in observed_groups
         push!(obs_per_ind, Float64(length(rows)))
         if isempty(rows)
             push!(time_spans, NaN)
@@ -368,8 +374,9 @@ function summarize(dm::DataModel)
     median_dt_stats = _descriptive_stats(median_dts)
     n_single_obs = count(==(1), Int.(round.(obs_per_ind)))
 
-    # Time diagnostics on observation rows
-    obs_t = _obs_time_values(dm, obs_rows)
+    # Time diagnostics on rows with observed outcomes
+    observed_rows = collect(Iterators.flatten(observed_groups))
+    obs_t = _obs_time_values(dm, observed_rows)
     global_time_min = isempty(obs_t) ? NaN : minimum(obs_t)
     global_time_max = isempty(obs_t) ? NaN : maximum(obs_t)
     n_unique_obs_times = length(unique(obs_t))
@@ -377,7 +384,7 @@ function summarize(dm::DataModel)
     idcol = getproperty(get_df(dm), get_primary_id(dm))
     n_duplicate_id_time_obs = 0
     seen = Set{Tuple{Any, Any}}()
-    for r in obs_rows
+    for r in observed_rows
         k = (idcol[r], tcol[r])
         if k in seen
             n_duplicate_id_time_obs += 1
@@ -387,7 +394,7 @@ function summarize(dm::DataModel)
     end
 
     n_monotonic_time_violations = 0
-    for rows in get_obs_rows(get_row_groups(dm))
+    for rows in observed_groups
         for j in 2:length(rows)
             if tcol[rows[j]] < tcol[rows[j - 1]]
                 n_monotonic_time_violations += 1

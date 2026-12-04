@@ -419,7 +419,7 @@ function _ba_grad_batch(
     ds = Vector{Union{Nothing, _OnePassDerivs}}(nothing, n)
     pctx = _safe_theta_ctx(dm, st.info, θ, cache)
     # FOCE: the shared levels' dual prior means, reused across the sub-batches
-    okw = hmode isa _FOCEIHess && !hmode.interaction ? (; shared_means = _SharedMeans()) : (;)
+    okw = _foce_of(hmode) || _is_foce(cache) ? (; shared_means = _SharedMeans()) : (;)
     _ba_foreach(n, cache, pool) do k, c
         sub = st.subs[k]
         bk = b[st.maps[k]]

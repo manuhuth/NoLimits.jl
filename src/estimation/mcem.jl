@@ -96,6 +96,7 @@ struct MCEM_MCMC{S, K, SS} <: AbstractMCEMEStep
         ) where {S, K, SS}
         _check_sample_schedule(sample_schedule)
         _check_turing_kwargs("MCEM", turing_kwargs)
+        _em_check_sampler("MCEM", sampler)
         thin >= 1 || error("MCEM: thin must be ≥ 1. Got: $thin")
         return new{S, K, SS}(sampler, turing_kwargs, sample_schedule, warm_start, Int(thin))
     end
@@ -299,18 +300,18 @@ marginal likelihood that `Laplace`/`FOCEI`/`GHQuadrature` maximize.
   `false` to optimize the transformed vector directly, which reproduces pre-0.2 results
   bit-for-bit. Note that with preconditioning on, the optimizer object behind
   [`get_raw`](@ref) works in `z`; [`get_params`](@ref) always returns the usual scales.
-- `louis = :online`: observed Fisher information for Wald UQ, estimated with Louis' identity
+- `louis = :posterior`: observed Fisher information for Wald UQ, estimated with Louis' identity
   (Louis 1982) from posterior draws of the random effects and stored in the fit result.
   `compute_uq(res; method = :wald)` then uses it in place of the FOCEI/Laplace marginal
   Hessian (diagnostic `approximation_method = :louis`); an explicit `re_approx`,
   `re_approx_method`, `constants` or `constants_re` in `compute_uq` selects the marginal
   Hessian again. Values:
-  - `:online` (default): the draws of the final E-step. They target the posterior at the
+  - `:online`: the draws of the final E-step. They target the posterior at the
     previous iterate, and self-normalized importance weights move them to the estimate
     (`MCEM_IS` draws keep their importance weights in both the mean and the covariance).
     With the default 25 draws per batch the information is noisy when the random effects
     are strongly shrunk.
-  - `:posterior`: `louis_draws` fresh draws per batch at the estimate, continuing copies of
+  - `:posterior` (default): `louis_draws` fresh draws per batch at the estimate, continuing copies of
     the final chains in one call of the E-step sampler per batch, with forked per-batch
     random-number generators.
   - `false`: no Louis information; Wald UQ uses the marginal Hessian.
@@ -383,7 +384,7 @@ function MCEM(;
         resid_var_param = :σ,
         re_cov_params = NamedTuple(),
         re_mean_params = NamedTuple(),
-        louis::Union{Bool, Symbol} = :online,
+        louis::Union{Bool, Symbol} = :posterior,
         louis_draws::Int = _LOUIS_DRAWS
     )
     louis = _louis_mode("MCEM", louis, louis_draws)
@@ -395,6 +396,11 @@ function MCEM(;
         error("MCEM: maxiters must be ≥ 1. Got: $maxiters")
     consecutive_params >= 1 ||
         error("MCEM: consecutive_params must be ≥ 1. Got: $consecutive_params")
+    builtin_stats = _as_symbol(builtin_stats)
+    _em_check_options(
+        "MCEM", builtin_stats, maxiters, convergence_window, 20;
+        rtol_theta, atol_theta, rtol_Q, atol_Q
+    )
     # When e_step is not provided, build MCEM_MCMC from legacy kwargs (backward compat)
     e_step_actual = if e_step === nothing
         MCEM_MCMC(sampler, _as_namedtuple(turing_kwargs), sample_schedule, warm_start)

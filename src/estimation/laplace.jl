@@ -847,17 +847,39 @@ end
     return (gradb, logf)
 end
 
-# Evaluates log p(η_const | θ) for the constant RE levels owned by the batch.
-# Fixed levels do not link batches, so a level fixed through `constants_re` (e.g. a site
-# shared by subjects with free subject REs) can sit in several batches. Only the batch of
-# its owner (`const_cache.owner`, its first individual) counts its prior, so every sum over
-# batches — Laplace/FOCEI/GHQuadrature objectives, the SAEM/MCEM Q functions, the VEM ELBO —
-# counts each fixed level exactly once:
-#   log p(y, b | θ) = Σ_batches [log p(y_b | b, θ) + log p(b_free | θ)] + Σ_fixed log p(b_fixed | θ).
-# Weighting: the term takes the weight of its owner's batch. DataModel weights are equal
-# within each group of individuals sharing any RE level, constant levels included, so all
-# batches holding one fixed level carry the same weight and this is the weight of the level.
-# The term is constant in b, so the EB modes and the b-Hessians do not depend on it.
+# Outcomes whose log-density is piecewise linear in the location (Distributions.Laplace):
+# their data Hessian is 0 almost everywhere, so the Laplace objective grows without bound
+# in the RE scale and an exact-Hessian AGHQ rule is badly scaled (#468).
+_is_nonsmooth_outcome(d) = d isa Distributions.Laplace
+
+function _batch_has_nonsmooth_outcome(dm::DataModel, info::REBatchInfo, θu, b, const_cache, cache)
+    θ_re = _symmetrize_psd_params(θu, get_fixed(get_model(dm)))
+    dists = try
+        _focei_obs_dists_batch(dm, info, θ_re, b, const_cache, cache)
+    catch
+        return false
+    end
+    return any(_is_nonsmooth_outcome, dists)
+end
+
+# Warns (once per fit) when the first random-effects batch has a nonsmooth outcome.
+function _warn_nonsmooth_outcome(dm::DataModel, batch_infos, θu, const_cache, ll_cache, label)
+    c = ll_cache isa AbstractVector ? first(ll_cache) : ll_cache
+    i = findfirst(info -> get_n_b(info) > 0, batch_infos)
+    i === nothing && return nothing
+    info = batch_infos[i]
+    _batch_has_nonsmooth_outcome(dm, info, θu, zeros(get_n_b(info)), const_cache, c) || return nothing
+    @warn "$label: an outcome is Distributions.Laplace, whose log-density is piecewise linear in " *
+        "its location. Its data Hessian is 0 almost everywhere, so the $label objective can " *
+        "grow without bound in the random-effect scale. Use FOCEI, SAEM or MCEM for this model."
+    return nothing
+end
+
+# Support check of the constant RE levels owned by the batch: 0 when every fixed level
+# lies in the support of its prior, else -Inf. Fixed levels are conditioned on (#480):
+#   log p(y, b | θ) = Σ_batches [log p(y_b | b, θ) + log p(b_free | θ)],
+# their prior density is not added (it is unbounded as the RE scale -> 0). A level fixed
+# through `constants_re` can sit in several batches; only its owner's batch checks it.
 function _const_re_prior_logf(
         dm::DataModel,
         batch_info::REBatchInfo,
@@ -897,8 +919,10 @@ function _const_re_prior_logf(
                 else
                     _logpdf_re_static(keys(dists), values(dists), re, v, T)
                 end
+                # #480: a pinned level is conditioned on, so its prior density is not
+                # part of the objective (it is unbounded as the RE scale -> 0); only
+                # its support is checked.
                 isfinite(lp) || return T(-Inf)
-                ll += lp
             end
         end
     end
@@ -1192,6 +1216,7 @@ function _laplace_logf_batch_impl(
         ll += const_ll
     end
     # likelihood term
+    _is_foce(cache) && return ll + _foce_data_logf(dm, batch_info, θ_re, b, const_cache, cache, tctx, T_ll)
     for i in get_inds(batch_info)
         η_ind = _build_eta_ind(dm, i, batch_info, b, const_cache, θ_re)
         lli = _loglikelihood_individual(dm, i, θ_re, η_ind, cache)
@@ -1755,6 +1780,12 @@ function _laplace_solve_batch!(
         structure, dm, θ_val, const_cache, cache, pool, collect(Float64, b0_use),
         optimizer_use, optim_kwargs, pctx
     )
+    # A Hessian-based optimizer needs a SecondOrder adtype; OptimizationBase otherwise
+    # builds one itself and warns on every inner solve (#471).
+    DI = Optimization.OptimizationBase.DifferentiationInterface
+    if SciMLBase.requireshessian(optimizer_use) && !(adtype isa DI.SecondOrder)
+        adtype = DI.SecondOrder(adtype, adtype)
+    end
     opt_entry = ad_cache.optf[bi]
     if opt_entry === nothing || opt_entry[1] != typeof(adtype)
         f = _LaplaceLogfBatchParam(dm, batch_info, const_cache, cache)
@@ -2986,8 +3017,9 @@ function AcceptedWarmStarts(;
         d_min::Real = 2.0, u_min::Real = 1.0e-3, seed::Integer = 0,
         initial_multistart::Bool = false, refresh::Bool = true
     )
-    multistart_every === nothing || multistart_every >= 1 ||
-        error("AcceptedWarmStarts: multistart_every must be ≥ 1 or nothing; got $(multistart_every).")
+    multistart_every === nothing ||
+        (multistart_every isa Integer && !(multistart_every isa Bool) && multistart_every >= 1) ||
+        error("AcceptedWarmStarts: multistart_every must be an integer ≥ 1 or nothing; got $(repr(multistart_every)).")
     n_draw >= 1 && n_local >= 1 ||
         error("AcceptedWarmStarts: n_draw and n_local must be ≥ 1.")
     0 < u_min < 0.5 || error("AcceptedWarmStarts: u_min must lie in (0, 0.5); got $(u_min).")
@@ -3113,6 +3145,9 @@ random effects.
 - `use_hutchinson::Bool = false`: use Hutchinson estimator instead of Cholesky for log-det.
 - `hutchinson_n::Int = 8`: number of Rademacher vectors for the Hutchinson estimator.
 - `theta_tol::Float64 = 0.0`: fixed-effect change tolerance for EBE caching.
+- `nan_recovery::Symbol = :backtrack`: handling of a non-finite outer gradient. `:backtrack`
+  reports a non-finite objective so the line search backtracks, `:fd` falls back to a
+  finite-difference gradient, and `:nan` passes the NaN gradient to the optimizer.
 - `warm_starts = nothing`: inner-mode warm-start strategy. `nothing` warm-starts from the
   modes of the last evaluated θ. [`AcceptedWarmStarts`](@ref) warm-starts from the modes of
   the last accepted outer iterate, optionally with a periodic prior-LHS inner multistart.
@@ -3185,16 +3220,24 @@ function _validate_laplace_hessian_options(h, label = "Laplace")
 end
 
 # Keyword checks shared by the Laplace and FOCEI constructors.
-function _validate_laplace_keywords(label, inner_grad_tol, n, k, max_rounds, nan_recovery = :backtrack)
+function _validate_laplace_keywords(
+        label, inner_grad_tol, n, k, max_rounds, nan_recovery = :backtrack,
+        multistart_grad_tol = :auto
+    )
     (inner_grad_tol === :auto || (inner_grad_tol isa Real && isfinite(inner_grad_tol) && inner_grad_tol > 0)) ||
         throw(ArgumentError("$label: inner_grad_tol must be :auto or a finite number > 0; got $(repr(inner_grad_tol))."))
     (n isa Integer && n >= 0) ||
         throw(ArgumentError("$label: multistart_n must be an integer >= 0; got $(repr(n))."))
     (k isa Integer && k >= 0) ||
         throw(ArgumentError("$label: multistart_k must be an integer >= 0; got $(repr(k))."))
+    # n = 0 switches the multistart off, whatever k is.
+    (n == 0 || k <= n) ||
+        throw(ArgumentError("$label: multistart_k must be <= multistart_n; got multistart_k = $k, multistart_n = $n."))
     (max_rounds isa Integer && max_rounds >= 1) ||
         throw(ArgumentError("$label: multistart_max_rounds must be an integer >= 1; got $(repr(max_rounds))."))
-    nan_recovery isa Union{Symbol, AbstractString} ||
+    (multistart_grad_tol === :auto || (multistart_grad_tol isa Real && isfinite(multistart_grad_tol) && multistart_grad_tol >= 0)) ||
+        throw(ArgumentError("$label: multistart_grad_tol must be :auto or a finite number >= 0; got $(repr(multistart_grad_tol))."))
+    (nan_recovery isa Union{Symbol, AbstractString} && _as_symbol(nan_recovery) in (:backtrack, :fd, :nan)) ||
         throw(ArgumentError("$label: nan_recovery must be :backtrack, :fd or :nan; got $(repr(nan_recovery))."))
     return nothing
 end
@@ -3248,7 +3291,8 @@ function Laplace(;
         ) : hessian_options
     _validate_laplace_hessian_options(hess)
     _validate_laplace_keywords(
-        "Laplace", inner_grad_tol, multistart_n, multistart_k, multistart_max_rounds, nan_recovery
+        "Laplace", inner_grad_tol, multistart_n, multistart_k, multistart_max_rounds, nan_recovery,
+        multistart_grad_tol
     )
     cache = cache_options === nothing ? LaplaceCacheOptions(theta_tol) : cache_options
     ms = multistart_options === nothing ?
@@ -3333,7 +3377,8 @@ end
     else
         build_ll_cache(dm; nthreads = nthreads)
     end
-    return caches isa Vector ? caches : [deepcopy(caches) for _ in 1:nthreads]
+    caches = caches isa Vector ? caches : [deepcopy(caches) for _ in 1:nthreads]
+    return _with_foce(caches, _is_foce(ll_cache))
 end
 
 # Memoized in the EBE cache, keyed by the DataModel, the source cache and the thread count.
@@ -3934,6 +3979,25 @@ end
 # support, and an optional post-transform validation hook (FOCEI's closed-form
 # Fisher-information outcome check). Method-specific validation and error
 # messages stay in the `_fit_model` wrappers.
+# FOCE evaluates dispersion at the RE prior mean, so an RE entering only a dispersion term
+# drops out and its variance parameter is flat (#457). Exact zeros at start and estimate.
+function _warn_foce_flat(g, z0, z, θ0_free_t)
+    g0, g1 = try
+        with_logger(NullLogger()) do
+            g(z0), g(z)
+        end
+    catch
+        return nothing
+    end
+    flat = [
+        l for (l, a, b) in zip(ComponentArrays.labels(θ0_free_t), g0, g1)
+            if iszero(a) && iszero(b)
+    ]
+    isempty(flat) && return nothing
+    @warn "FOCE: the objective does not depend on $(join(flat, ", ")) (zero gradient at the start and at the estimate), so the returned value is the start value. FOCE evaluates dispersion parameters at the random-effects prior mean, which removes random effects that enter only a dispersion parameter; use FOCEI or Laplace for such models."
+    return nothing
+end
+
 function _fit_laplace_family(
         dm::DataModel, method, hmode::_HessMode, args, fit_kwargs,
         validate_post_transform::V;
@@ -3960,11 +4024,18 @@ function _fit_laplace_family(
     multistart_opts = _resolve_multistart_options(method.multistart, inner_opts)
 
     _, batch_infos, const_cache = _build_re_batch_infos(dm, constants_re)
-    ll_cache = build_ll_cache(
-        dm; ode_args = ode_args, ode_kwargs = ode_kwargs,
-        serialization = serialization, force_saveat = true
+    ll_cache = _with_foce(
+        build_ll_cache(
+            dm; ode_args = ode_args, ode_kwargs = ode_kwargs,
+            serialization = serialization, force_saveat = true
+        ), _foce_of(hmode)
     )
     n_batches = length(batch_infos)
+    method isa Laplace && _warn_nonsmooth_outcome(
+        dm, batch_infos,
+        theta_0_untransformed === nothing ? get_θ0_untransformed(fe) : theta_0_untransformed,
+        const_cache, ll_cache, "Laplace"
+    )
     Tθ = eltype(layout.θ0_free_t)
     ebe_cache = _init_laplace_eval_cache(n_batches, Tθ)
     ebe_cache.batch_threading = _batch_threading(method)
@@ -4229,7 +4300,14 @@ function _fit_laplace_family(
             )
         )
     end
-    sol = Optimization.solve(prob, opt_use; solve_kwargs...)
+    sol = try
+        Optimization.solve(prob, opt_use; solve_kwargs...)
+    catch err
+        e = _nl_unwrap_exception(err)   # threaded batches wrap it in a TaskFailedException
+        _is_forwarddiff_dual_methoderror(e) || rethrow(err)
+        # #465: the analytic outer gradient is ForwardDiff-based whatever `adtype` is.
+        throw(_not_forwarddiff_error(method, e))
+    end
 
     # Final full-data evaluation at θ̂ (#322). The optimizer's last evaluation need not be
     # at `sol.u` (Optim keeps the state of a rejected line-search trial), and a
@@ -4260,6 +4338,7 @@ function _fit_laplace_family(
             θt_start = θ0_free_t, θt_hat = fitted.transformed
         )
     )
+    _foce_of(hmode) && wall_ref[] !== nothing && _warn_foce_flat(grad_z, z0, sol.u, θ0_free_t)
     invalidate!()
     fill!(ebe_cache.bstar_cache.has_bstar, false)
     ebe_cache.warm = nothing   # AcceptedWarmStarts: the final solve is cold too

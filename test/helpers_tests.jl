@@ -8,6 +8,11 @@ using ForwardDiff
         clamp01(u) = max(0.0, min(1.0, u))
         softplus(u) = log1p(exp(u))
         dotp(a, b) = dot(a, b)
+        double_increment(x) = 2 * increment(x)
+        increment(x) = x + 1
+        factorial_helper(n) = n <= 1 ? 1 : n * factorial_helper(n - 1)
+        is_even(n) = n == 0 || is_odd(n - 1)
+        is_odd(n) = n != 0 && is_even(n - 1)
     end
 
     @test helpers isa NamedTuple
@@ -19,6 +24,13 @@ using ForwardDiff
     @test helpers.clamp01(2.0) == 1.0
     @test isapprox(helpers.softplus(0.0), log1p(exp(0.0)); rtol = 1.0e-6, atol = 1.0e-8)
     @test helpers.dotp([1.0, 2.0], [3.0, 4.0]) == 11.0
+    @test (@inferred helpers.double_increment(4.0)) == 10.0
+    @test ForwardDiff.derivative(helpers.double_increment, 4.0) == 2.0
+    @test helpers.factorial_helper(4) == 24
+    @test (@inferred helpers.is_even(4))
+    @test !helpers.is_odd(4)
+    @test fieldcount(typeof(helpers.is_even.f)) == 0
+    @test fieldcount(typeof(helpers.factorial_helper.f)) == 0
 end
 
 @testset "Helpers edge cases" begin

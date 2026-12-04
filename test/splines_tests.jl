@@ -33,6 +33,32 @@ using ForwardDiff
     @test isapprox(sum(bspline_basis(knots[end], knots, degree)), 1.0; atol = 1.0e-10)
     @test isapprox(bspline_eval(knots[end], coeffs, knots, degree), coeffs[end]; atol = 1.0e-10)
 
+    function cox_de_boor(x, knots, i, degree)
+        local left, right, a, b, t1, t2   # do not share names with the enclosing testset
+        left, right = knots[i], knots[i + degree + 1]
+        if degree == 0
+            return left <= x < right || (left < x == right == knots[end]) ? one(x) : zero(x)
+        end
+        a = knots[i + degree] - left
+        b = right - knots[i + 1]
+        t1 = iszero(a) ? zero(x) : (x - left) / a * cox_de_boor(x, knots, i, degree - 1)
+        t2 = iszero(b) ? zero(x) : (right - x) / b * cox_de_boor(x, knots, i + 1, degree - 1)
+        return t1 + t2
+    end
+
+    for tail in ([1.2], [1.2, 1.2]), d in 1:3
+        k = vcat([-0.3, -0.15, -0.08, -0.03, 1.05, 1.06, 1.15], tail)
+        c = [(-1.0)^i * i for i in 1:(length(k) - d - 1)]
+        for x in vcat(k, range(first(k), last(k); length = 61))
+            ref = [cox_de_boor(x, k, i, d) for i in eachindex(c)]
+            @test bspline_basis(x, k, d) ≈ ref
+            @test bspline_eval(x, c, k, d) ≈ sum(ref .* c)
+        end
+        x = (1.15 + last(k)) / 2
+        expected = ForwardDiff.derivative(z -> sum(c[i] * cox_de_boor(z, k, i, d) for i in eachindex(c)), x)
+        @test ForwardDiff.derivative(z -> bspline_eval(z, c, k, d), x) ≈ expected
+    end
+
     knots_bad = [0.0, 0.5, 0.4, 1.0]
     @test_throws ErrorException bspline_basis(0.5, knots_bad, 1)
 end

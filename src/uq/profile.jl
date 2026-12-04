@@ -3,7 +3,7 @@ using Random
 
 # The profiler itself and one profile solve, implemented in NoLimitsLikelihoodProfilerExt.
 # `_profile_run` returns `(; left, right, left_status, right_status, left_fevals,
-# right_fevals)` so the surrounding bookkeeping stays free of LikelihoodProfiler types.
+# right_fevals, left_pars, right_pars)` so the surrounding bookkeeping stays free of LikelihoodProfiler types.
 function _profile_profiler end
 function _profile_run end
 
@@ -39,22 +39,37 @@ end
     if isfinite(ub)
         right = min(right, ub - ϵ)
     end
-    left < x0 < right ||
-        error("Unable to construct profile scan bounds around parameter estimate $(x0): it sits on the boundary of its box [$(lb), $(ub)], so no interval strictly enclosing it exists inside the domain. A larger profile_scan_width cannot help; relax the bound or exclude this coordinate from profile UQ.")
+    # An estimate on its bound: that branch is empty and the bound is its endpoint (#461).
+    isfinite(lb) && x0 <= lb && (left = x0)
+    isfinite(ub) && x0 >= ub && (right = x0)
+    left <= x0 <= right && left < right ||
+        error("Unable to construct profile scan bounds around parameter estimate $(x0): its box [$(lb), $(ub)] leaves no room on either side. Relax the bounds or exclude this coordinate from profile UQ.")
     return (left, right)
 end
 
-# Default scan width: at least 10 conditional standard errors 1/sqrt(∂²f/∂x_j²), so a CI
-# wider than the fixed window is still reached (F11). Flat or noise-level curvature keeps w0.
-function _profile_auto_width(obj, x0::Vector{Float64}, j::Int, f0::Float64, w0::Float64)
+# Conditional standard error 1/sqrt(∂²f/∂x_j²) of coordinate j. The probe step shrinks to
+# that scale, so it stays local for parameters of any magnitude (#462). `nothing` for flat
+# or noise-level curvature.
+function _profile_coord_scale(obj, x0::Vector{Float64}, j::Int, f0::Float64)
     h = 1.0e-3 * max(abs(x0[j]), 1.0)
-    xp = copy(x0)
-    xm = copy(x0)
-    xp[j] += h
-    xm[j] -= h
-    d2 = obj(xp) - 2 * f0 + obj(xm)
-    (isfinite(d2) && d2 > 1.0e-8 * max(abs(f0), 1.0)) || return w0
-    return max(w0, 10 * h / sqrt(d2))
+    s = nothing
+    for _ in 1:10
+        xp = copy(x0)
+        xm = copy(x0)
+        xp[j] += h
+        xm[j] -= h
+        d2 = obj(xp) - 2 * f0 + obj(xm)
+        if !isfinite(d2)
+            h /= 10
+            continue
+        end
+        d2 > 1.0e-8 * max(abs(f0), 1.0) || return s
+        s = h / sqrt(d2)
+        h <= 0.2 * s && return s
+        # damped: the first finite probe of a steep objective overstates the curvature
+        h = max(0.1 * s, h / 100)
+    end
+    return s
 end
 
 # Fit-time `lb`/`ub` overrides and `ignore_model_bounds` are part of the estimator's
@@ -319,10 +334,18 @@ function _compute_uq_profile(
     # The objective is -loglik, so the profile threshold is half the χ² quantile.
     threshold = 0.5 * quantile(Chisq(1), level)
     loss_crit = obj0 + threshold
+    # Default scan width: at least 10 conditional standard errors, so a CI wider than the
+    # fixed window is still reached (F11).
+    coord_se = [_profile_coord_scale(obj_active, xhat_active, j, obj0) for j in eachindex(xhat_active)]
     w0 = profile_scan_width === nothing ? 3.0 : Float64(profile_scan_width)
     scan_widths = profile_scan_width === nothing ?
-        [_profile_auto_width(obj_active, xhat_active, j, obj0, w0) for j in eachindex(xhat_active)] :
+        [s === nothing ? w0 : max(w0, 10 * s) for s in coord_se] :
         fill(w0, length(xhat_active))
+    # The profiler works on z = (x - xhat) / se: its step sizes and the optimizer's
+    # simplex are absolute, so an unscaled small-magnitude coordinate was profiled with
+    # steps of hundreds of standard errors (#462).
+    zscale = [something(s, 1.0) for s in coord_se]
+    obj_z = z -> obj_active(xhat_active .+ zscale .* z)
 
     lower_t, upper_t = get_bounds_transformed(fe)
     lb_full, ub_full = _profile_effective_bounds(
@@ -341,11 +364,13 @@ function _compute_uq_profile(
     left_counter = fill(-1, p)
     right_counter = fill(-1, p)
     endpoint_found = falses(p)
+    left_rise = fill(NaN, p)
+    right_rise = fill(NaN, p)
     errors = Vector{Union{Nothing, String}}(undef, p)
 
     optprob = OptimizationProblem(
-        OptimizationFunction((x, _p) -> obj_active(collect(x))), copy(xhat_active);
-        lb = collect(lb_coords), ub = collect(ub_coords)
+        OptimizationFunction((z, _p) -> obj_z(collect(z))), zeros(p);
+        lb = (lb_coords .- xhat_active) ./ zscale, ub = (ub_coords .- xhat_active) ./ zscale
     )
     profiler = _profile_profiler(
         profile_method, profile_local_alg, profile_max_iter, Float64(profile_ftol_abs)
@@ -361,7 +386,8 @@ function _compute_uq_profile(
                 xhat_active[j], lb_coords[j], ub_coords[j], scan_widths[j]
             )
             _profile_run(
-                profiler, optprob, xhat_active, j, scan_lo, scan_hi,
+                profiler, optprob, zeros(p), j,
+                (scan_lo - xhat_active[j]) / zscale[j], (scan_hi - xhat_active[j]) / zscale[j],
                 threshold, profile_kwargs
             )
         catch err
@@ -374,14 +400,45 @@ function _compute_uq_profile(
 
         left_status[j] = r.left_status
         right_status[j] = r.right_status
+        # A branch that ran into a finite bound inside the scan window ends at that bound:
+        # the interval is cut by the domain (#461).
+        x0j = xhat_active[j]
+        if r.left === nothing && r.left_status === :NonIdentifiable &&
+                lb_coords[j] >= x0j - scan_widths[j]
+            lower_prof_t[j] = lb_coords[j]
+            left_status[j] = :AtBound
+        end
+        if r.right === nothing && r.right_status === :NonIdentifiable &&
+                ub_coords[j] <= x0j + scan_widths[j]
+            upper_prof_t[j] = ub_coords[j]
+            right_status[j] = :AtBound
+        end
         left_counter[j] = r.left_fevals
         right_counter[j] = r.right_fevals
 
-        r.left === nothing || (lower_prof_t[j] = Float64(r.left))
-        r.right === nothing || (upper_prof_t[j] = Float64(r.right))
+        r.left === nothing || (lower_prof_t[j] = xhat_active[j] + zscale[j] * Float64(r.left))
+        r.right === nothing || (upper_prof_t[j] = xhat_active[j] + zscale[j] * Float64(r.right))
+        # Endpoints are interpolated, not verified. The objective at an endpoint with the
+        # nuisance values interpolated from its bracket should rise by the threshold.
+        for (side, e, pars, rise) in (
+                (:left, r.left, r.left_pars, left_rise), (:right, r.right, r.right_pars, right_rise),
+            )
+            (e === nothing || pars === nothing) && continue
+            z = Float64.(collect(pars))
+            z[j] = e
+            rise[j] = obj_z(z) - obj0
+            abs(rise[j] - threshold) <= 0.2 * threshold ||
+                @warn "Profile UQ: the $(side) endpoint for $(active_names[j]) may be inaccurate; the objective rises by $(rise[j]) there instead of $(threshold). Try profile_method = :FIXED_STEP or a smaller profile_ftol_abs." maxlog = 10
+        end
         endpoint_found[j] = isfinite(lower_prof_t[j]) && isfinite(upper_prof_t[j])
-        endpoint_found[j] ||
-            @warn "Profile UQ did not locate both endpoints for $(active_names[j]); try a larger profile_scan_width or profile_max_iter." left_status = r.left_status right_status = r.right_status
+        if !endpoint_found[j]
+            # :NonIdentifiable here means the scan reached its window, not a bound (#462).
+            if :NonIdentifiable in (left_status[j], right_status[j])
+                @warn "Profile UQ did not locate both endpoints for $(active_names[j]): the scan window (width $(scan_widths[j])) was reached before the objective crossed the threshold, so the parameter is non-identifiable or the window is too small. Try a larger profile_scan_width." left_status = left_status[j] right_status = right_status[j]
+            else
+                @warn "Profile UQ did not locate both endpoints for $(active_names[j]); try a larger profile_scan_width or profile_max_iter." left_status = left_status[j] right_status = right_status[j]
+            end
+        end
     end
 
     θ_coords_t = _coords_on_transformed_layout(fe, θ_hat_t, free_names; natural = false)
@@ -429,6 +486,8 @@ function _compute_uq_profile(
         left_counter = left_counter,
         right_counter = right_counter,
         endpoint_found = endpoint_found,
+        left_objective_rise = left_rise,
+        right_objective_rise = right_rise,
         errors = errors,
     )
 

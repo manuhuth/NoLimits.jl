@@ -33,16 +33,16 @@ end
 @inline NoLimits._mcmc_sampler_kind(::HMC) = :hmc
 @inline NoLimits._mcmc_sampler_kind(::MH) = :mh
 
-# Only the Hamiltonian samplers adapt; anything else would carry a phantom warmup count
-# that later trims real posterior draws (#335).
-@inline _mcmc_is_adaptive(sampler) = NoLimits._mcmc_sampler_kind(sampler) in (:hmc, :nuts)
+# Only NUTS adapts (static HMC does not); anything else would carry a phantom warmup count
+# that later trims real posterior draws (#335, #468).
+@inline _mcmc_is_adaptive(sampler) = NoLimits._mcmc_sampler_kind(sampler) === :nuts
 
 @inline function _mcmc_sampler_defaults(sampler)
     kind = NoLimits._mcmc_sampler_kind(sampler)
     if kind == :mh
         return (n_samples = 2500, n_adapt = 0)
     elseif kind == :hmc
-        return (n_samples = 1500, n_adapt = 750)
+        return (n_samples = 1500, n_adapt = 0)
     elseif kind == :nuts
         return (n_samples = 1000, n_adapt = 500)
     else
@@ -52,17 +52,19 @@ end
 
 # Shared θ-reconstruction metaprogramming for both MCMC model builders: sample the
 # free fixed effects from their priors, merge with the constants, and rebuild the
-# full fixed-effect ComponentArray in declaration order.
+# full fixed-effect ComponentArray in declaration order. priors/constants are the
+# gensym'd model arguments, so a parameter with the same name cannot shadow them (#467).
 function _mcmc_theta_reconstruction(
-        fixed_names::Vector{Symbol}, free_names::Vector{Symbol}
+        fixed_names::Vector{Symbol}, free_names::Vector{Symbol}, priors::Symbol,
+        constants::Symbol
     )
-    assigns = [:($(n) ~ getfield(priors, $(QuoteNode(n)))) for n in free_names]
+    assigns = [:($(n) ~ getfield($priors, $(QuoteNode(n)))) for n in free_names]
     free_nt = Expr(
         :call,
         Expr(:curly, :NamedTuple, Expr(:tuple, QuoteNode.(free_names)...)),
         Expr(:tuple, free_names...)
     )
-    θ_nt = :(merge($free_nt, constants))
+    θ_nt = :(merge($free_nt, $constants))
     val_exprs = [:(getfield($θ_nt, $(QuoteNode(n)))) for n in fixed_names]
     nt_expr = Expr(
         :call,
@@ -77,16 +79,20 @@ end
 # log-likelihood, then the optional extra_objective. extra_objective is a
 # negative-log-likelihood cost (-J); @addlogprob! adds a log-density, so add
 # +J = -extra_objective(θ_re) (θ_re is natural-scale).
-function _mcmc_addlogprob_epilogue()
+function _mcmc_addlogprob_epilogue(ll::Symbol, extra_objective::Symbol, θ_re::Symbol)
     return (
-        :(Turing.@addlogprob! ll),
+        :(Turing.@addlogprob! $ll),
         :(
-            if extra_objective !== nothing
-                Turing.@addlogprob! -extra_objective(θ_re)
+            if $extra_objective !== nothing
+                Turing.@addlogprob! -$extra_objective($θ_re)
             end
         )
     )
 end
+
+# Model arguments and internal locals as gensyms: a fixed effect is a local of the same
+# name in the model body and would shadow them (#467).
+_mcmc_syms(names...) = NamedTuple{names}(map(gensym, names))
 
 function _build_turing_model(fixed_names::Vector{Symbol}, free_names::Vector{Symbol})
     key = (Tuple(fixed_names), Tuple(free_names))
@@ -99,17 +105,22 @@ end
 
 function _define_turing_model(fixed_names::Vector{Symbol}, free_names::Vector{Symbol})
     fname = gensym(:_mcmc_model)
-    assigns, θ_expr = _mcmc_theta_reconstruction(fixed_names, free_names)
-    epilogue = _mcmc_addlogprob_epilogue()
+    s = _mcmc_syms(
+        :dm, :cache, :serialization, :priors, :constants, :extra_objective, :θ, :θ_re, :ll
+    )
+    assigns, θ_expr = _mcmc_theta_reconstruction(fixed_names, free_names, s.priors, s.constants)
+    epilogue = _mcmc_addlogprob_epilogue(s.ll, s.extra_objective, s.θ_re)
     ex = quote
         @model function $(fname)(
-                dm, cache, serialization, priors, constants, extra_objective
+                $(s.dm), $(s.cache), $(s.serialization), $(s.priors), $(s.constants),
+                $(s.extra_objective)
             )
             $(assigns...)
-            θ = $θ_expr
-            θ_re = _symmetrize_psd_params(θ, get_fixed(get_model(dm)))
-            ll = NoLimits.loglikelihood(
-                dm, θ_re, ComponentArray(); cache = cache, serialization = serialization
+            $(s.θ) = $θ_expr
+            $(s.θ_re) = _symmetrize_psd_params($(s.θ), get_fixed(get_model($(s.dm))))
+            $(s.ll) = NoLimits.loglikelihood(
+                $(s.dm), $(s.θ_re), ComponentArray(); cache = $(s.cache),
+                serialization = $(s.serialization)
             )
             $(epilogue...)
         end
@@ -175,8 +186,12 @@ function _define_turing_model_re(
         fixed_names::Vector{Symbol}, free_names::Vector{Symbol}, re_names::Vector{Symbol}
     )
     fname = gensym(:_mcmc_model_re)
-    assigns, θ_expr = _mcmc_theta_reconstruction(fixed_names, free_names)
-    epilogue = _mcmc_addlogprob_epilogue()
+    s = _mcmc_syms(
+        :dm, :cache, :serialization, :priors, :constants, :re_names, :re_meta, :fixed_maps,
+        :const_covs, :const_re_info, :extra_objective, :θ, :θ_re, :ll
+    )
+    assigns, θ_expr = _mcmc_theta_reconstruction(fixed_names, free_names, s.priors, s.constants)
+    epilogue = _mcmc_addlogprob_epilogue(s.ll, s.extra_objective, s.θ_re)
     sample_blocks = Expr(:block)
     re_val_syms = Symbol[]
     for re in re_names
@@ -186,7 +201,7 @@ function _define_turing_model_re(
         reps_sym = Symbol(re, :_reps)
         vals_sym = Symbol(re, :_vals)
         push!(re_val_syms, vals_sym)
-        meta_get = :(getproperty(re_meta, $re_q))
+        meta_get = :(getproperty($(s.re_meta), $re_q))
         levels_get = :(getproperty($meta_sym, :levels))
         reps_get = :(getproperty($meta_sym, :reps))
         is_scalar = :(getproperty($meta_sym, :is_scalar))
@@ -196,9 +211,9 @@ function _define_turing_model_re(
         scalar_block = quote
             local $vals_sym = Vector{T}(undef, length($levels_sym))
             for j in eachindex($levels_sym)
-                const_cov = const_covs[$reps_sym[j]]
+                const_cov = $(s.const_covs)[$reps_sym[j]]
                 dist = _mcmc_re_dist(
-                    dists_builder, θ_re, const_cov, model_funs, helpers, $re_q
+                    dists_builder, $(s.θ_re), const_cov, model_funs, helpers, $re_q
                 )
                 if dist === nothing
                     re_reject = true
@@ -211,9 +226,9 @@ function _define_turing_model_re(
         vector_block = quote
             local $vals_sym = Vector{Vector{T}}(undef, length($levels_sym))
             for j in eachindex($levels_sym)
-                const_cov = const_covs[$reps_sym[j]]
+                const_cov = $(s.const_covs)[$reps_sym[j]]
                 dist = _mcmc_re_dist(
-                    dists_builder, θ_re, const_cov, model_funs, helpers, $re_q
+                    dists_builder, $(s.θ_re), const_cov, model_funs, helpers, $re_q
                 )
                 if dist === nothing
                     re_reject = true
@@ -258,16 +273,17 @@ function _define_turing_model_re(
 
     ex = quote
         @model function $(fname)(
-                dm, cache, serialization, priors, constants, re_names,
-                re_meta, fixed_maps, const_covs, const_re_info, extra_objective
+                $(s.dm), $(s.cache), $(s.serialization), $(s.priors), $(s.constants),
+                $(s.re_names), $(s.re_meta), $(s.fixed_maps), $(s.const_covs),
+                $(s.const_re_info), $(s.extra_objective)
             )
             $(assigns...)
-            θ = $θ_expr
-            θ_re = _symmetrize_psd_params(θ, get_fixed(get_model(dm)))
-            T = eltype(θ)
-            dists_builder = create_random_effect_distribution(get_random(get_model(dm)))
-            model_funs = get_model_funs(get_model(dm))
-            helpers = get_helper_funs(get_model(dm))
+            $(s.θ) = $θ_expr
+            $(s.θ_re) = _symmetrize_psd_params($(s.θ), get_fixed(get_model($(s.dm))))
+            T = eltype($(s.θ))
+            dists_builder = create_random_effect_distribution(get_random(get_model($(s.dm))))
+            model_funs = get_model_funs(get_model($(s.dm)))
+            helpers = get_helper_funs(get_model($(s.dm)))
             re_reject = false
 
             $sample_blocks
@@ -276,18 +292,18 @@ function _define_turing_model_re(
                 return nothing
             end
             Turing.@addlogprob! _mcmc_const_re_prior(
-                dm, θ_re, const_re_info, model_funs, helpers
+                $(s.dm), $(s.θ_re), $(s.const_re_info), model_funs, helpers
             )
             re_samples = $re_samples_expr
 
-            η_vec = Vector{ComponentArray}(undef, length(get_individuals(dm)))
-            for i in eachindex(get_individuals(dm))
+            η_vec = Vector{ComponentArray}(undef, length(get_individuals($(s.dm))))
+            for i in eachindex(get_individuals($(s.dm)))
                 nt_pairs = Pair{Symbol, Any}[]
-                ind = get_individuals(dm)[i]
-                for re in re_names
-                    meta = getproperty(re_meta, re)
+                ind = get_individuals($(s.dm))[i]
+                for re in $(s.re_names)
+                    meta = getproperty($(s.re_meta), re)
                     g = getfield(get_re_groups(ind), re)
-                    fixed = haskey(fixed_maps, re) ? getfield(fixed_maps, re) : nothing
+                    fixed = haskey($(s.fixed_maps), re) ? getfield($(s.fixed_maps), re) : nothing
                     levels = meta.levels
                     lvl_to_idx = meta.level_to_index
                     samples = getproperty(re_samples, re)
@@ -363,8 +379,8 @@ function _define_turing_model_re(
                 η_vec[i] = ComponentArray(NamedTuple(nt_pairs))
             end
 
-            ll = NoLimits.loglikelihood(
-                dm, θ_re, η_vec; cache = cache, serialization = serialization
+            $(s.ll) = NoLimits.loglikelihood(
+                $(s.dm), $(s.θ_re), η_vec; cache = $(s.cache), serialization = $(s.serialization)
             )
             $(epilogue...)
         end
@@ -527,6 +543,9 @@ function NoLimits._mcmc_fit_impl(
             push!(const_re_info_pairs, re => (vals = const_vals, reps = const_reps))
         end
         re_meta = NamedTuple(re_pairs)
+        # constants_re can pin every level, leaving nothing to sample (#480).
+        isempty(free_names) && all(m -> isempty(m.levels), values(re_meta)) &&
+            error("MCMC requires at least one sampled parameter. All fixed effects are constants and constants_re fixes every random-effect level; leave at least one parameter free.")
         const_re_info = NamedTuple(const_re_info_pairs)
         fname = _build_turing_model_re(fixed_names, free_names, re_names)
         model_fn = Base.invokelatest(getfield, @__MODULE__, fname)
@@ -541,20 +560,37 @@ function NoLimits._mcmc_fit_impl(
     sampler_defaults = _mcmc_sampler_defaults(sampler)
     n_samples = get(method.turing_kwargs, :n_samples, sampler_defaults.n_samples)
     n_adapt = get(method.turing_kwargs, :n_adapt, sampler_defaults.n_adapt)
-    turing_kwargs = Base.structdiff(method.turing_kwargs, (n_samples = 0, n_adapt = 0))
+    # Several chains go through Turing's multi-chain method (#495).
+    n_chains = Int(get(method.turing_kwargs, :n_chains, get(method.turing_kwargs, :nchains, 1)))
+    parallel = get(method.turing_kwargs, :parallel, MCMCSerial())
+    turing_kwargs = Base.structdiff(
+        method.turing_kwargs,
+        (n_samples = 0, n_adapt = 0, n_chains = 0, nchains = 0, parallel = 0)
+    )
     haskey(turing_kwargs, :progress) ||
         (turing_kwargs = merge(turing_kwargs, (progress = method.progress,)))
     haskey(turing_kwargs, :verbose) ||
         (turing_kwargs = merge(turing_kwargs, (verbose = false,)))
     if theta_0_untransformed !== nothing && !haskey(turing_kwargs, :initial_params)
+        # Bijectors cannot link a start outside the prior support (#495).
+        for n in free_names
+            v = getproperty(theta_0_untransformed, n)
+            pr = getfield(priors_nt, n)
+            insupport(pr, v) || throw(
+                ArgumentError(
+                    "MCMC: theta_0_untransformed.$(n) = $(v) lies outside the support of its prior $(pr)."
+                )
+            )
+        end
         init_nt = NamedTuple{free_names_t}(
             Tuple(
                 getproperty(theta_0_untransformed, n)
                     for n in free_names
             )
         )
+        init = DynamicPPL.InitFromParams(init_nt)
         turing_kwargs = merge(
-            turing_kwargs, (initial_params = DynamicPPL.InitFromParams(init_nt),)
+            turing_kwargs, (initial_params = n_chains == 1 ? init : fill(init, n_chains),)
         )
     elseif theta_0_untransformed !== nothing && haskey(turing_kwargs, :initial_params)
         @debug "theta_0_untransformed ignored because turing_kwargs already specifies initial_params."
@@ -570,7 +606,20 @@ function NoLimits._mcmc_fit_impl(
     # so the requested count was silently replaced by the sampler default (#335).
     is_adaptive = _mcmc_is_adaptive(sampler)
     adapt_kw = (is_adaptive && !haskey(turing_kwargs, :nadapts)) ? (; nadapts = n_adapt) : (;)
-    chain = Turing.sample(rng, model, sampler, n_samples; adapt_kw..., turing_kwargs...)
+    # Turing's post-sample hook fails on a single draw without adaptation (#495).
+    NoLimits._mcmc_sampler_kind(sampler) in (:hmc, :nuts) && n_samples < 2 &&
+        (is_adaptive ? get(turing_kwargs, :nadapts, n_adapt) : 0) == 0 && throw(
+        ArgumentError(
+            "MCMC: $(nameof(typeof(sampler))) needs n_samples >= 2 (or n_adapt >= 1 with NUTS). Got n_samples = $(n_samples), n_adapt = 0."
+        )
+    )
+    chain = if n_chains == 1
+        Turing.sample(rng, model, sampler, n_samples; adapt_kw..., turing_kwargs...)
+    else
+        Turing.sample(
+            rng, model, sampler, parallel, n_samples, n_chains; adapt_kw..., turing_kwargs...
+        )
+    end
 
     # Turing discards the adaptation iterations before returning, so the retained chain
     # normally holds NO warmup rows. Everything downstream (posterior means, chain UQ,

@@ -166,6 +166,19 @@ end
     # Crucially, FOCE froze the dispersion at η = μη, NOT at η = 0.
     @test !isapprox(Hfoce[1, 1], 2 * exp(-2 * c0) + Λ; atol = 1.0e-3)
 
+    # #457: the FOCE log-joint takes σ at the prior mean too, so its closed-form gradient and
+    # (μ linear in η) its exact Hessian are the ones the FOCE curvature uses.
+    foce_cache = NL._with_foce(ll_cache, true)
+    lf(bv) = NL._laplace_logf_batch(dm, info, θu, bv, const_cache, foce_cache)
+    σm = exp(c0 + γ0 * μη0)
+    @test lf(b) ≈ logpdf(Normal(μη0, ω0), b1) + sum(logpdf.(Normal(a0 + b1, σm), df.y))
+    gH = NL._focei_grad_negH_batch(
+        dm, info, θu, b, const_cache, foce_cache; interaction = false
+    )
+    @test gH[1] ≈ ForwardDiff.gradient(lf, b) rtol = 1.0e-12
+    @test gH[2] ≈ Hfoce rtol = 1.0e-12
+    @test -ForwardDiff.hessian(lf, b) ≈ Hfoce rtol = 1.0e-10
+
     # MvNormal outcome: `interaction=false` must freeze the covariance block too, so
     # the two Hessians differ (they were byte-identical before #284).
     model_mv = @Model begin
@@ -206,6 +219,10 @@ end
     _, gfoce = NL.laplace_marginal_gradient(dm, θd; curvature = foce, ebe_options = ebe)
     margfoce(x) = NL.laplace_marginal(dm, ComponentArray(x, getaxes(θd)); curvature = foce, ebe_options = ebe)
     @test collect(gfoce) ≈ FiniteDifferences.grad(central_fdm(5, 1), margfoce, collect(θd))[1] rtol = 1.0e-5
+    # the fit's objective and analytic outer gradient (FOCE()) agree as well (#457)
+    vf, gf = NL.objective_and_gradient(NL.FOCE(), dm, θd)
+    objf(x) = NL.objective_and_gradient(NL.FOCE(), dm, ComponentArray(x, getaxes(θd)))[1]
+    @test collect(gf) ≈ FiniteDifferences.grad(central_fdm(5, 1), objf, collect(θd))[1] rtol = 1.0e-5
 
     # FOCE() is FOCEI(interaction = false) (#435): same objective and gradient, here and on
     # the shared fixture; interaction=true differs since σ depends on η.
@@ -219,6 +236,10 @@ end
     @test og(NL.FOCE(), dm, θd)[1] != og(NL.FOCEI(), dm, θd)[1]
     @test NL.FOCE(; jitter = 1.0e-5).hessian.jitter == 1.0e-5
     @test_throws ArgumentError NL.FOCE(interaction = true)
+    # A parameter FOCE's objective ignores (exact zero gradient at start and estimate) warns.
+    θf = ComponentArray(a = 0.0, ωs = 0.0)
+    @test_logs (:warn, r"does not depend on ωs") NL._warn_foce_flat(z -> [1.0, 0.0], [0.0, 0.0], [1.0, 1.0], θf)
+    @test_logs NL._warn_foce_flat(z -> [1.0, 1.0e-12], [0.0, 0.0], [1.0, 1.0], θf)
 
     # FOCE end-to-end fit runs.
     rf = fit_model(
@@ -537,13 +558,13 @@ end
     # Poisson rate 0 / Bernoulli p = 0 rows that do not depend on b: weight Inf, score NaN
     J = [1.0 0.5; 0.0 0.0]
     dists = [Poisson(2.0), Poisson(0.0)]
-    @test NL._focei_data_term(J, dists, nothing, true, Float64) ≈ [0.5 0.25; 0.25 0.125]
+    @test NL._focei_data_term(J, dists, Float64) ≈ [0.5 0.25; 0.25 0.125]
     g = zeros(2)
     @test NL._focei_add_scores!(g, dists, [3.0, 0.0], J)
     @test g ≈ [0.5, 0.25]
     # non-diagonal fallback (mixed families)
     J2 = [1.0 0.0; 0.0 1.0; 0.0 0.0]
-    H2 = NL._focei_data_term(J2, Any[Gamma(2.0, 1.0), Bernoulli(0.0)], nothing, true, Float64)
+    H2 = NL._focei_data_term(J2, Any[Gamma(2.0, 1.0), Bernoulli(0.0)], Float64)
     @test H2 ≈ NL._focei_expected_information(Gamma(2.0, 1.0))
 end
 
@@ -568,4 +589,37 @@ end
     dm = DataModel(model, df; primary_id = :ID, time_col = :t)
     @test_throws ArgumentError fit_model(dm, NL.FOCE())
     @test NL._focei_validate_distributions(dm; ode_args = (), ode_kwargs = NamedTuple()) === nothing
+end
+
+@testset "FOCE objective is bounded when the frozen dispersion depends on θ (#457)" begin
+    rng = MersenneTwister(21)
+    N, nobs = 24, 3
+    ids = repeat(1:N, inner = nobs)
+    t = repeat(collect(1.0:nobs), N)
+    ηi = 0.5 * randn(rng, N)
+    mu = exp.(0.5 .+ ηi[ids] .- 0.1 .* t)
+    y = mu .+ sqrt.(0.1^2 .+ (0.2 .* mu) .^ 2) .* randn(rng, length(mu))
+    model = @Model begin
+        @fixedEffects begin
+            b0 = RealNumber(0.3)
+            ωi = RealNumber(0.3; scale = :log)
+            a = RealNumber(0.2; scale = :log)
+            b = RealNumber(0.1; scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @randomEffects begin
+            ηi = RandomEffect(Normal(b0, ωi); column = :ID)
+        end
+        @formulas begin
+            mu = exp(ηi - 0.1 * t)
+            y ~ Normal(mu, sqrt(a^2 + (b * mu)^2))
+        end
+    end
+    dm = DataModel(model, DataFrame(ID = ids, t = t, y = y); primary_id = :ID, time_col = :t)
+    # before #457: b0 = 108.9, ωi = 2.1e29 (objective unbounded below); Laplace: 0.58, 0.57
+    p = NL.get_params(fit_model(dm, NL.FOCE()); scale = :untransformed)
+    @test abs(p.b0 - 0.58) < 0.1
+    @test abs(p.ωi - 0.57) < 0.1
 end

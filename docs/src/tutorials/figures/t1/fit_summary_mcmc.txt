@@ -1,12 +1,12 @@
 FitResultSummary
 ════════════════════════════════════════════════════════════════════════════════════════════════
 Overview
-  method                              : mcmc
-  inference                           : bayesian
-  scale                               : natural
-  objective                           : -
-  iterations                          : missing
-  parameters shown (reported / total) : 5 / 5
+  method                                   : mcmc
+  inference                                : bayesian
+  scale                                    : natural
+  objective                                : -
+  iterations                               : not tracked
+  free parameters shown (reported / total) : 5 / 5
 
 Parameter estimates
   parameter      Estimate

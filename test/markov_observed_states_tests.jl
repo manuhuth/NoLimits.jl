@@ -145,6 +145,8 @@ end
     dist2 = DiscreteTimeObservedStatesMarkovModel(T, Categorical([0.0, 1.0]))
     p2 = probabilities_hidden_states(dist2)
     @test isapprox(p2, [0.3, 0.7]; atol = 1.0e-12)
+    π = [0.6, 0.4]
+    @test probabilities_hidden_states(DiscreteTimeObservedStatesMarkovModel(T, Categorical(π))) ≈ transpose(T) * π
 
     # posterior_hidden_states is one-hot
     post1 = posterior_hidden_states(dist, 1)
@@ -183,6 +185,7 @@ end
     p = probabilities_hidden_states(dist)
     @test isapprox(sum(p), 1.0; atol = 1.0e-12)
     @test all(>=(0), p)
+    @test p ≈ transpose(exp(Q * dt)) * init.p
 
     # posterior is one-hot
     @test isapprox(posterior_hidden_states(dist, 1), [1.0, 0.0]; atol = 1.0e-12)
@@ -733,6 +736,16 @@ end
 
     @test isfinite(ll)
     @test isapprox(ll, expected; atol = 1.0e-12)
+
+    # set-valued cells: only the logscore is defined, other residuals are missing (#483)
+    res = fit_model(dm, NoLimits.MLE(; optim_kwargs = (; maxiters = 2)))
+    r = get_residuals(res)
+    obs = .!ismissing.(r.y)
+    @test count(obs) == 3
+    @test all(isfinite, r.logscore[obs])
+    @test all(ismissing, r.fitted) && all(ismissing, r.pit) && all(ismissing, r.res_quantile)
+    # the observation-distribution plot draws the base pmf over the states
+    @test NoLimits._marginal_obs_dist(dist_ref, :y, nothing, 1) === dist_ref.base_dist
 end
 
 @testset "CT observed MC: DataModel set-valued labels require coarsed wrapper" begin

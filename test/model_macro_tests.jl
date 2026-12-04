@@ -5,11 +5,14 @@ using Distributions
 using DataFrames
 
 const _NL404_FEATS = [0.1, 0.2]
+const _NL467_LOCAL_CALL = identity
+const _NL467_INITIAL_VALUE = 2.0
 
 @testset "Model macro wiring (no DE)" begin
     model = @Model begin
         @helpers begin
-            add1(x) = x + 1.0
+            add1(x) = add(x, 1.0)
+            add(x, y) = x + y
         end
 
         @fixedEffects begin
@@ -27,6 +30,19 @@ const _NL404_FEATS = [0.1, 0.2]
         end
 
         @formulas begin
+            from_block = begin
+                local_value = a + 1
+                local_value * 2
+            end
+            from_parens = (local_value = a + 1; local_value * 2)
+            from_branch = if a > 0
+                branch_value = a + 1
+                branch_value + 1
+            else
+                0.0
+            end
+            from_lambda = ((_NL467_LOCAL_CALL, arg) = (x -> x + 1, a + 1); _NL467_LOCAL_CALL(arg))
+            from_plain_lambda = (local_fun = x -> x + 1; local_fun(a))
             lin = add1(a) + x.Age + η
             obs ~ Normal(lin, σ)
         end
@@ -42,6 +58,30 @@ const _NL404_FEATS = [0.1, 0.2]
     @test obs.obs isa Normal
     @test isapprox(mean(obs.obs), 4.1; rtol = 1.0e-6, atol = 1.0e-8)
     @test isapprox(all.lin, 4.1; rtol = 1.0e-6, atol = 1.0e-8)
+    @test (all.from_block, all.from_parens, all.from_branch, all.from_lambda, all.from_plain_lambda) == (4.0, 4.0, 3.0, 3.0, 2.0)
+
+    local_helpers = @Model model begin
+        @helpers begin
+            function add_local(x)
+                local y
+                y = x
+                inc(z) = z + 1.0
+                r = try
+                    inc(y)
+                catch err
+                    rethrow(err)
+                end
+                return r
+            end
+        end
+    end
+    @test NoLimits.get_helper_funs(local_helpers).add_local(1.0) == 2.0
+
+    @test_throws "Pass model values as arguments" @Model model begin
+        @helpers begin
+            add1(x) = x + a
+        end
+    end
 end
 
 @testset "Model macro wiring (with DE + initialDE)" begin
@@ -65,7 +105,7 @@ end
         end
 
         @initialDE begin
-            x1 = pre
+            x1 = pre + _NL467_INITIAL_VALUE
         end
 
         @formulas begin
@@ -79,7 +119,17 @@ end
     const_covariates_i = (x = (Age = 2.0,),)
 
     u0 = calculate_initial_state(model, θ, η, const_covariates_i)
-    @test u0 == [θ.a + θ.b + 2.0]
+    @test u0 == [θ.a + θ.b + 2.0 + _NL467_INITIAL_VALUE]
+    @test_throws "Unknown symbol missing_initial_value in initialDE." @Model model begin
+        @initialDE begin
+            x1 = missing_initial_value
+        end
+    end
+    @test_throws "Unknown function missing_initial_function in initialDE." @Model model begin
+        @initialDE begin
+            x1 = missing_initial_function(pre)
+        end
+    end
 end
 
 @testset "Model macro validation" begin
