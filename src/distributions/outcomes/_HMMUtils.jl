@@ -154,8 +154,9 @@ function _hmm_mixture_quantile(hmm, p::Real)
     dists = hmm.emission_dists
     p == 0 && return minimum(map(d -> quantile(d, 0.0), dists))
     p == 1 && return maximum(map(d -> quantile(d, 1.0), dists))
-    lb = minimum(map(d -> quantile(d, 1.0e-9), dists))
-    ub = maximum(map(d -> quantile(d, 1 - 1.0e-9), dists))
+    # The mixture quantile lies between the smallest and the largest component quantile.
+    lb = minimum(map(d -> quantile(d, p), dists))
+    ub = maximum(map(d -> quantile(d, p), dists))
     if all(d -> d isa Distributions.DiscreteUnivariateDistribution, dists)
         lo, hi = floor(Int, lb), ceil(Int, ub)
         while lo < hi
