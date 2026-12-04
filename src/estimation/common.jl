@@ -2807,7 +2807,8 @@ Supported methods: `Laplace`, `MCEM`, `SAEM`.
   `res` when `dm` is the fit's own stored DataModel, and fall back to the population
   value (RE prior mean) on any other `dm`, where the stored modes have no positional
   meaning.
-- `ode_args::Tuple`, `ode_kwargs::NamedTuple`: forwarded to the ODE solver.
+- `ode_args::Tuple`, `ode_kwargs::NamedTuple`: forwarded to the ODE solver (default: the
+  fit's).
 - `rng::AbstractRNG`: random number generator.
 - `progress::Bool`: show progress bar (default: `false`).
 """
@@ -2832,14 +2833,14 @@ function reestimate_ebes(
         ebe_rescue_multistart_sampling::Union{Symbol, AbstractString} = :lhs,
         constants_re::Union{NamedTuple, AbstractDict} = NamedTuple(),
         individuals = nothing,
-        ode_args::Tuple = (),
-        ode_kwargs::Union{NamedTuple, AbstractDict} = NamedTuple(),
+        ode_args::Union{Nothing, Tuple} = nothing,
+        ode_kwargs::Union{Nothing, NamedTuple, AbstractDict} = nothing,
         rng::AbstractRNG = _default_rng(),
         progress::Bool = false
     )
     ebe_optim_kwargs = _as_namedtuple(ebe_optim_kwargs)
     constants_re = _as_namedtuple(constants_re)
-    ode_kwargs = _as_namedtuple(ode_kwargs)
+    ode_args, ode_kwargs = _fit_ode_settings(res, ode_args, ode_kwargs)
     supported = get_result(res) isa FrequentistREResult ||
         get_result(res) isa MCEMResult || get_result(res) isa SAEMResult
     supported || error("reestimate_ebes is not supported for this fitting method.")
@@ -3150,7 +3151,7 @@ Laplace, FOCEI, VEM, SAEM, MCEM, GHQuadrature.
   successive levels agree within 0.01 nats; the level used is reported with `@info`.
   An integer or a `NamedTuple` fixes the level as in `GHQuadrature`.
 - `constants_re`: fixes specific RE levels on the natural scale.
-- `ode_args`, `ode_kwargs`: forwarded to the ODE solver.
+- `ode_args`, `ode_kwargs`: forwarded to the ODE solver (default: the fit's).
 - `serialization`: `EnsembleThreads()` (default) parallelizes over batches;
   `EnsembleSerial()` runs them serially. Both return the same value.
 - `ebe_options::Union{Nothing, EBEOptions}`: EBE optimizer options used when stored
@@ -3171,8 +3172,8 @@ function get_loglikelihood_quadrature(
         res::FitResult;
         level::Union{Integer, NamedTuple, AbstractDict, Symbol} = :auto,
         constants_re::Union{NamedTuple, AbstractDict} = NamedTuple(),
-        ode_args::Tuple = (),
-        ode_kwargs::Union{NamedTuple, AbstractDict} = NamedTuple(),
+        ode_args::Union{Nothing, Tuple} = nothing,
+        ode_kwargs::Union{Nothing, NamedTuple, AbstractDict} = nothing,
         serialization::SciMLBase.EnsembleAlgorithm = EnsembleThreads(),
         ebe_options::Union{Nothing, EBEOptions} = nothing,
         seed::Int = 0,
@@ -3182,7 +3183,7 @@ function get_loglikelihood_quadrature(
         fallback::Union{Nothing, MCIntegrator} = MCIntegrator()
     )
     constants_re = _as_namedtuple(constants_re)
-    ode_kwargs = _as_namedtuple(ode_kwargs)
+    ode_args, ode_kwargs = _fit_ode_settings(res, ode_args, ode_kwargs)
     if level isa Symbol
         level === :auto || throw(ArgumentError("level must be :auto, an integer or a NamedTuple; got $(repr(level))."))
         kw = (;
@@ -3347,8 +3348,8 @@ function get_loglikelihood_quadrature(
         res::FitResult;
         level::Union{Integer, NamedTuple, AbstractDict, Symbol} = :auto,
         constants_re::Union{NamedTuple, AbstractDict} = NamedTuple(),
-        ode_args::Tuple = (),
-        ode_kwargs::Union{NamedTuple, AbstractDict} = NamedTuple(),
+        ode_args::Union{Nothing, Tuple} = nothing,
+        ode_kwargs::Union{Nothing, NamedTuple, AbstractDict} = nothing,
         serialization::SciMLBase.EnsembleAlgorithm = EnsembleThreads(),
         ebe_options::Union{Nothing, EBEOptions} = nothing,
         seed::Int = 0,
@@ -3358,7 +3359,6 @@ function get_loglikelihood_quadrature(
         fallback::Union{Nothing, MCIntegrator} = MCIntegrator()
     )
     constants_re = _as_namedtuple(constants_re)
-    ode_kwargs = _as_namedtuple(ode_kwargs)
     dm = get_data_model(res)
     dm === nothing &&
         error("This fit result does not store a DataModel; call get_loglikelihood_quadrature(dm, res) instead.")
@@ -3623,6 +3623,7 @@ log-likelihood, not the random-effect prior.
 
 `individuals` restricts the sum to a subset (a single id or a vector); both the data and
 the prior terms are then taken only over the selected individuals and their levels.
+With a fit result, `ode_args` and `ode_kwargs` default to the fit's.
 Differentiable in `θ` via ForwardDiff. See
 [`complete_data_loglikelihood_per_individual`](@ref) for the per-subject breakdown.
 """
@@ -3654,13 +3655,16 @@ end
 
 function complete_data_loglikelihood(
         dm::DataModel, res::FitResult;
-        eta = :ebe, constants_re::Union{NamedTuple, AbstractDict} = NamedTuple(), kwargs...
+        eta = :ebe, constants_re::Union{NamedTuple, AbstractDict} = NamedTuple(),
+        ode_args = nothing, ode_kwargs = nothing, kwargs...
     )
     constants_re = _as_namedtuple(constants_re)
     constants_re = _res_constants_re(res, constants_re)
+    ode_args, ode_kwargs = _fit_ode_settings(res, ode_args, ode_kwargs)
     θu = get_params(res; scale = :untransformed)
     return complete_data_loglikelihood(
-        dm, θu; eta = eta, res = res, constants_re = constants_re, kwargs...
+        dm, θu; eta = eta, res = res, constants_re = constants_re,
+        ode_args = ode_args, ode_kwargs = ode_kwargs, kwargs...
     )
 end
 
@@ -3676,13 +3680,16 @@ end
 
 function complete_data_loglikelihood_per_individual(
         dm::DataModel, res::FitResult;
-        eta = :ebe, constants_re::Union{NamedTuple, AbstractDict} = NamedTuple(), kwargs...
+        eta = :ebe, constants_re::Union{NamedTuple, AbstractDict} = NamedTuple(),
+        ode_args = nothing, ode_kwargs = nothing, kwargs...
     )
     constants_re = _as_namedtuple(constants_re)
     constants_re = _res_constants_re(res, constants_re)
+    ode_args, ode_kwargs = _fit_ode_settings(res, ode_args, ode_kwargs)
     θu = get_params(res; scale = :untransformed)
     return complete_data_loglikelihood_per_individual(
-        dm, θu; eta = eta, res = res, constants_re = constants_re, kwargs...
+        dm, θu; eta = eta, res = res, constants_re = constants_re,
+        ode_args = ode_args, ode_kwargs = ode_kwargs, kwargs...
     )
 end
 

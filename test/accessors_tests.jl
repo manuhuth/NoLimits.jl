@@ -181,6 +181,15 @@ end
     ll = NL.get_loglikelihood(res)
     @test ll == NL.get_loglikelihood(res; ode_kwargs = crude)
     @test ll != NL.get_loglikelihood(res; ode_kwargs = NamedTuple())
+    ml = NL.get_marginal_likelihood(res; level = 1)
+    @test ml == NL.get_marginal_likelihood(res; level = 1, ode_kwargs = crude)
+    @test ml != NL.get_marginal_likelihood(res; level = 1, ode_kwargs = NamedTuple())
+    @test NL.complete_data_loglikelihood(res) ==
+        NL.complete_data_loglikelihood(res; ode_kwargs = crude)
+    @test NL.complete_data_loglikelihood_per_individual(res) ==
+        NL.complete_data_loglikelihood_per_individual(res; ode_kwargs = crude)
+    @test NL.get_random_effects(NL.reestimate_ebes(res)).η ==
+        NL.get_random_effects(NL.reestimate_ebes(res; ode_kwargs = crude)).η
 end
 
 @testset "EB-mode accessors after load_fit and on another DataModel (F30)" begin
