@@ -474,7 +474,9 @@ function _shrinkage_empty_reason(res::FitResult, dm, constants_re)
     constants_re_use = _res_constants_re(res, constants_re)
     for re in get_re_names(get_random(get_model(dm_use)))
         try
-            _re_level_values(dm_use, res, re; constants_re = constants_re_use)
+            _re_level_values(
+                dm_use, res, re; constants_re = constants_re_use, include_constants = false
+            )
         catch e
             return "No shrinkage values computed: random effect $(re) was skipped; $(sprint(showerror, e))"
         end

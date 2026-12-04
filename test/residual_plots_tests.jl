@@ -483,6 +483,43 @@ end
     @test_throws r"analytic mean and standard deviation" plot_shrinkage(fx_npf_laplace())
 end
 
+@testset "compute_shrinkage takes LogitNormal REs on the logit scale" begin
+    model = @Model begin
+        @fixedEffects begin
+            b0 = RealNumber(0.0)
+            mq = RealNumber(0.0)
+            ω = RealNumber(0.5, scale = :log)
+            τ = RealNumber(0.5, scale = :log)
+            σ = RealNumber(0.3, scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @randomEffects begin
+            η = RandomEffect(Normal(b0, ω); column = :ID)
+            q = RandomEffect(LogitNormal(mq, τ); column = :ID)
+        end
+        @formulas begin
+            y ~ Normal(η + 3 * q * t, σ)
+        end
+    end
+    rng = Random.Xoshiro(3)
+    df = DataFrame(ID = repeat(1:8, inner = 4), t = repeat([0.0, 0.5, 1.0, 1.5], 8))
+    df.y = 0.5 .* randn(rng, 8)[df.ID] .+ 1.5 .* df.t .+ 0.2 .* randn(rng, nrow(df))
+    res = fit_model(
+        DataModel(model, df; primary_id = :ID, time_col = :t),
+        NoLimits.Laplace(; optim_kwargs = (maxiters = 3,))
+    )
+    θ = NoLimits.get_params(res; scale = :untransformed)
+    sh = NoLimits.compute_shrinkage(res)
+    zsd(z) = sqrt(sum(abs2, z .- sum(z) / length(z)) / (length(z) - 1))
+    @test sh.η.eta_std ≈ zsd(NoLimits.get_random_effects(res, :η))
+    qv = NoLimits.get_random_effects(res, :q)
+    @test sh.q.sigma ≈ θ.τ
+    @test sh.q.eta_std ≈ zsd(log.(qv ./ (1 .- qv)))
+    @test plot_shrinkage(res) !== nothing
+end
+
 @testset "PRED/IPRED of an outcome without a mean are reported as such (#472)" begin
     model = @Model begin
         @fixedEffects begin

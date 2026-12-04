@@ -2034,7 +2034,8 @@ end
 Return the empirical Bayes estimates for a single random effect `re` as a plain vector.
 For an effect grouped at the primary id the vector is ordered by individual index in
 `dm`; for an effect grouped at any other level (e.g. `:SITE`) it holds one value per
-level of that grouping column, in level order.
+level of that grouping column, in level order. With `include_constants = false`, levels
+fixed through `constants_re` are left out.
 """
 function get_random_effects(
         dm::DataModel, res::FitResult, re::Symbol;
@@ -2048,7 +2049,8 @@ function get_random_effects(
     group_col == get_primary_id(dm) || return vals
     id_order = [_individual_id(dm, i) for i in 1:length(get_individuals(dm))]
     id_to_val = Dict(levels[i] => vals[i] for i in eachindex(levels))
-    return [id_to_val[id] for id in id_order]
+    # Levels fixed through constants_re are absent with include_constants = false.
+    return [id_to_val[id] for id in id_order if haskey(id_to_val, id)]
 end
 
 # Per-level EBEs of a scalar random effect at its OWN grouping level.
@@ -5595,6 +5597,17 @@ function _partition_q1_q2_names(model, free_names::Vector{Symbol})
     return (q1 = q1_free, q2 = q2_free)
 end
 
+# (mean, std) of a univariate RE distribution, or `nothing` when Distributions has no
+# method for them (the generic `mean` fallback throws a MethodError).
+function _shrinkage_moments(dist::UnivariateDistribution)
+    return try
+        (Float64(mean(dist)), Float64(std(dist)))
+    catch e
+        e isa MethodError || rethrow()
+        nothing
+    end
+end
+
 # Summed weight w·v of the individuals carrying each level of `re`.
 function _re_level_weight_sums(dm::DataModel, re::Symbol)
     w = Dict{Any, Float64}()
@@ -5612,13 +5625,16 @@ Compute eta shrinkage for every scalar random effect in the fitted model.
 Shrinkage is defined as `1 - SD(eta) / omega`, where `eta_i = f(EBE_i) - mu_i` is the
 individual-level random-effect residual, `mu_i` is the covariate-adjusted population mean
 for individual `i`, and `omega` is the estimated standard deviation of the RE distribution.
-For `LogNormal` random effects the transformation is `f(x) = log(x)`; for `Normal` it is
-the identity; for all other univariate distributions the linear deviation from the
-population mean is used. Random effects whose distribution has no analytic mean/standard
-deviation (e.g. `NormalizingPlanarFlow`) are omitted from the result with a warning.
+For `LogNormal` random effects the transformation is `f(x) = log(x)`; for `LogitNormal`
+it is `f(x) = logit(x)` (with `mu_i` and `omega` the parameters of the underlying normal);
+for `Normal` it is the identity; for all other univariate distributions the linear
+deviation from the population mean is used. Random effects whose distribution has no
+analytic mean/standard deviation (e.g. `NormalizingPlanarFlow`) are omitted from the
+result with a warning.
 
 Levels whose individuals all have weight `0` (batch or likelihood weights) are left out:
-they do not enter the objective, so their EBEs carry no information.
+they do not enter the objective, so their EBEs carry no information. Levels fixed through
+`constants_re` are left out as well: they are inputs, not EBEs.
 
 A value near 0 indicates that EBEs carry individual information. Values above 0.3–0.4
 signal that EBEs are pulled toward the population mean and should not be interpreted as
@@ -5654,7 +5670,9 @@ function compute_shrinkage(
     for re in re_names
         # EBEs at the random effect's own grouping level (one value per level).
         levels, ebes = try
-            _, lv, vals = _re_level_values(dm_use, res, re; constants_re = constants_re)
+            _, lv, vals = _re_level_values(
+                dm_use, res, re; constants_re = constants_re, include_constants = false
+            )
             (lv, vals)
         catch e
             @warn "compute_shrinkage: skipping random effect $re; $(sprint(showerror, e))"
@@ -5685,9 +5703,13 @@ function compute_shrinkage(
             elseif dist_i isa Normal
                 eta_i = ebe - dist_i.μ
                 sigma = dist_i.σ
-            elseif dist_i isa UnivariateDistribution
-                eta_i = ebe - mean(dist_i)
-                sigma = std(dist_i)
+            elseif dist_i isa LogitNormal
+                eta_i = log(ebe / (1 - ebe)) - dist_i.μ
+                sigma = dist_i.σ
+            elseif dist_i isa UnivariateDistribution &&
+                    (moments = _shrinkage_moments(dist_i)) !== nothing
+                eta_i = ebe - moments[1]
+                sigma = moments[2]
             else
                 # No analytic mean/std (e.g. NormalizingPlanarFlow): shrinkage undefined.
                 @warn "compute_shrinkage: skipping random effect $re; " *

@@ -135,6 +135,20 @@ end
     @test sh.η_site.sigma ≈ 1.0
     @test sh.η_site.eta_std ≈ sd
     @test sh.η_site.shrinkage ≈ 1.0 - sd
+
+    # A level fixed through constants_re is not an EBE: the vector accessor drops it with
+    # include_constants = false, and compute_shrinkage leaves it out.
+    res_c = fit_model(
+        dm, NL.Laplace(; optim_kwargs = (maxiters = 3,)); constants_re = (; η_id = Dict(2 => 2.5))
+    )
+    @test NL.get_random_effects(dm, res_c, :η_id)[2] == 2.5
+    free_ebes = NL.get_random_effects(dm, res_c, :η_id; include_constants = false)
+    @test length(free_ebes) == 3
+    @test free_ebes == NL.get_random_effects(res_c; include_constants = false).η_id[!, :η_id_1]
+    z = Float64.(free_ebes)
+    m = sum(z) / length(z)
+    sd = sqrt(sum(abs2, z .- m) / (length(z) - 1))
+    @test NL.compute_shrinkage(res_c).η_id.eta_std ≈ sd
 end
 
 @testset "predict uses each new subject's covariate-dependent RE prior (F13)" begin
