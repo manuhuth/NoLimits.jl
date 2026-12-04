@@ -1746,7 +1746,7 @@ function get_laplace_random_effects(
             serialization = _fit_kw(res, :serialization, EnsembleThreads()),
             force_saveat = true
         )
-        bstars = _laplace_type_modes(
+        bstars = _laplace_type_modes_fit(
             dm, res, get_params(res; scale = :untransformed), constants_re, ll_cache,
             _default_rng()
         )
@@ -1997,7 +1997,7 @@ function get_random_effects(
             ode_args = _fit_kw(res, :ode_args, ())
             ode_kwargs = _fit_kw(res, :ode_kwargs, NamedTuple())
             serialization = _fit_kw(res, :serialization, EnsembleThreads())
-            rng = _fit_kw(res, :rng, _default_rng())
+            rng = copy(_fit_kw(res, :rng, _default_rng()))
             ll_cache = build_ll_cache(
                 dm; ode_args = ode_args, ode_kwargs = ode_kwargs,
                 serialization = serialization, force_saveat = true
@@ -2025,7 +2025,7 @@ function get_random_effects(
             ode_args = _fit_kw(res, :ode_args, ())
             ode_kwargs = _fit_kw(res, :ode_kwargs, NamedTuple())
             serialization = _fit_kw(res, :serialization, EnsembleThreads())
-            rng = _fit_kw(res, :rng, _default_rng())
+            rng = copy(_fit_kw(res, :rng, _default_rng()))
             ll_cache = build_ll_cache(
                 dm; ode_args = ode_args, ode_kwargs = ode_kwargs,
                 serialization = serialization, force_saveat = true
@@ -2238,16 +2238,33 @@ function _laplace_type_bstars(
     )
     bstars = _stored_eb_modes(dm, res, batch_infos)
     bstars === nothing || return bstars
-    return _laplace_type_modes(dm, res, θu, constants_re, ll_cache, rng)
+    return _laplace_type_modes_fit(dm, res, θu, constants_re, ll_cache, rng)
 end
+
+# FOCE (`FOCEI(interaction = false)`) defines its EB modes on the FOCE log-joint.
+function _fit_is_foce(res::FitResult)
+    m = get_method(res)
+    return m isa FOCEI && !m.interaction
+end
+
+# Post-fit ODE settings: the caller's, else the fit's (#479).
+_fit_ode_settings(res::FitResult, ode_args, ode_kwargs) = (
+    _resolve_fit_kw(res, ode_args, :ode_args, ()),
+    _as_namedtuple(_resolve_fit_kw(res, ode_kwargs, :ode_kwargs, NamedTuple())),
+)
+
+# The fitted method's EB modes: on the FOCE log-joint for a FOCE fit.
+_laplace_type_modes_fit(dm::DataModel, res::FitResult, θu, constants_re::NamedTuple, ll_cache, rng::AbstractRNG) =
+    _laplace_type_modes(dm, res, θu, constants_re, _with_foce(ll_cache, _fit_is_foce(res)), rng)
 
 function _laplace_type_modes(dm::DataModel, res::FitResult, θu, constants_re::NamedTuple, ll_cache, rng::AbstractRNG)
     m = get_method(res)
     ebe = hasproperty(m, :ebe) && m.ebe isa EBEOptions ? m.ebe : _default_ebe_options()
     rescue = hasproperty(m, :ebe_rescue) && m.ebe_rescue isa EBERescueOptions ?
         m.ebe_rescue : nothing
+    # A copy: recomputing must not depend on or advance the fit's rng.
     bstars, _ = _compute_bstars(
-        dm, θu, constants_re, ll_cache, ebe, _fit_kw(res, :rng, rng); rescue = rescue
+        dm, θu, constants_re, ll_cache, ebe, copy(_fit_kw(res, :rng, rng)); rescue = rescue
     )
     return bstars
 end
@@ -2284,7 +2301,7 @@ function _resolve_bstars_for_re(
         ode_args = _fit_kw(res, :ode_args, ())
         ode_kwargs = _fit_kw(res, :ode_kwargs, NamedTuple())
         serialization = _fit_kw(res, :serialization, EnsembleThreads())
-        rng = _fit_kw(res, :rng, rng)
+        rng = copy(_fit_kw(res, :rng, rng))
         ll_cache = build_ll_cache(
             dm; ode_args = ode_args, ode_kwargs = ode_kwargs,
             serialization = serialization, force_saveat = true
@@ -2307,7 +2324,7 @@ function _resolve_bstars_for_re(
         ode_args = _fit_kw(res, :ode_args, ())
         ode_kwargs = _fit_kw(res, :ode_kwargs, NamedTuple())
         serialization = _fit_kw(res, :serialization, EnsembleThreads())
-        rng = _fit_kw(res, :rng, rng)
+        rng = copy(_fit_kw(res, :rng, rng))
         ll_cache = build_ll_cache(
             dm; ode_args = ode_args, ode_kwargs = ode_kwargs,
             serialization = serialization, force_saveat = true
@@ -2870,7 +2887,7 @@ function reestimate_ebes(
     # SAEM/MCEM report the modes of the unweighted conditional posterior
     bstars, batch_infos = _compute_bstars(
         get_result(res) isa Union{MCEMResult, SAEMResult} ? _sampling_dm(dm) : dm,
-        θu, constants_re, ll_cache, ebe, rng;
+        θu, constants_re, _with_foce(ll_cache, _fit_is_foce(res)), ebe, rng;
         rescue = ebe_rescue, progress = progress,
         mcmc_candidates_by_batch = mcmc_candidates,
         active_batch_indices = active_batch_indices

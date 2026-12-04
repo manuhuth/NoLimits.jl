@@ -263,6 +263,24 @@ end
         serialization = NL.EnsembleSerial()
     )
     @test isfinite(NL.get_objective(rf))
+    # Recomputed EB modes are the FOCE log-joint modes the fit stores (several subjects,
+    # so the modes differ from μη).
+    df3 = DataFrame(
+        ID = repeat(1:3, inner = 2), t = repeat([0.0, 1.0], 3),
+        y = [1.3, 1.1, 2.4, 2.9, 0.2, 0.5]
+    )
+    rf3 = fit_model(
+        DataModel(model, df3; primary_id = :ID, time_col = :t),
+        NL.FOCEI(
+            interaction = false, multistart_n = 1,
+            multistart_k = 1, optim_kwargs = (maxiters = 3,)
+        );
+        serialization = NL.EnsembleSerial()
+    )
+    η_fit = NL.get_random_effects(rf3).η[!, :η_1]
+    dm3_copy = DataModel(model, copy(df3); primary_id = :ID, time_col = :t)
+    @test NL.get_random_effects(NL.reestimate_ebes(rf3)).η[!, :η_1] ≈ η_fit atol = 1.0e-6
+    @test NL.get_random_effects(dm3_copy, rf3).η[!, :η_1] ≈ η_fit atol = 1.0e-6
 end
 
 @testset "FOCEI outer gradient matches finite differences" begin

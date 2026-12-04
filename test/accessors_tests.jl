@@ -237,4 +237,9 @@ end
         atol = 1.0e-6
     )
 
+    # Recomputing does not use or advance the fit's rng.
+    lap = fx_laplace()
+    rng0 = copy(NL.get_fit_kwargs(lap).rng)
+    @test NL.get_random_effects(dm2, lap) == NL.get_random_effects(dm2, lap)
+    @test NL.get_fit_kwargs(lap).rng == rng0
 end
