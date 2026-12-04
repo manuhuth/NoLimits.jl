@@ -809,13 +809,20 @@ function fit_model(ms::Multistart, dm::DataModel, method::FittingMethod, args...
     fit_p = progress ?
         Progress(n_starts; desc = "Multistart fitting:  ", showspeed = true) : nothing
 
+    # An interrupt stops the whole run; under threads the starts already running finish.
+    interrupted = Threads.Atomic{Bool}(false)
     function run_one(i)
+        interrupted[] && return nothing
         try
             local_kwargs = merge(kw_nt, (rng = rngs[i],))
             results[i] = fit_model(
                 dm, method, args...; theta_0_untransformed = starts[i], local_kwargs...
             )
         catch err
+            if err isa InterruptException
+                interrupted[] = true
+                return nothing
+            end
             errors[i] = err
             results[i] = nothing
         end
@@ -829,6 +836,7 @@ function fit_model(ms::Multistart, dm::DataModel, method::FittingMethod, args...
             run_one(i)
         end
     end
+    interrupted[] && throw(InterruptException())
 
     results_ok = FitResult[]
     results_err = Any[]

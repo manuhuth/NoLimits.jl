@@ -705,6 +705,10 @@ end
     @test pre(NoLimits.Laplace(), (; extra_objective = pull)).b ≈ 2.0 atol = 1.0e-2
     @test pre(NoLimits.Laplace(), (; extra_objective = pull); fo = (; extra_objective = nothing)).b ≈
         0.5 atol = 0.2
+    # an interrupt is not a failed pre-fit to fall back from
+    @test_throws InterruptException pre(
+        NoLimits.Laplace(), (; extra_objective = θu -> throw(InterruptException()))
+    )
 
     # bounds of the main method: a plain vector over (μ, ω, b, σ), while the pre-fit
     # frees only (μ, b, σ) and must re-key it by name

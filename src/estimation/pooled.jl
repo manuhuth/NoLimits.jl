@@ -1465,6 +1465,7 @@ function _pooled_init_theta(
     res = try
         _fit_model(dm, pooled_method; pooled_kwargs...)
     catch err
+        err isa InterruptException && rethrow()
         @warn "pooled_init pre-fit failed; starting the fit from the unmodified " *
             "initial values." exception = err
         return base.theta_0_untransformed

@@ -315,6 +315,17 @@ end
     @test_throws r"All 2 multistart runs failed. Distinct errors:\n.*boom all" fit_model(
         ms, dm, mle; extra_objective = θ -> error("boom all")
     )
+    # An interrupt leaves fit_model instead of being recorded as one failed start.
+    for ser in (EnsembleSerial(), EnsembleThreads())
+        calls = Threads.Atomic{Int}(0)
+        intr(θ) = Threads.atomic_add!(calls, 1) == 0 ? throw(InterruptException()) : zero(θ.a)
+        ms_i = NoLimits.Multistart(
+            dists = (; a = Normal(0.0, 1.0)), n_draws_requested = 4, n_draws_used = 4,
+            progress = false, serialization = ser
+        )
+        @test_throws InterruptException fit_model(ms_i, dm, mle; extra_objective = intr)
+        ser isa EnsembleSerial && @test calls[] == 1
+    end
     # observations that overflow the residual: every start has objective Inf
     df_inf = copy(fx_nore_df())
     df_inf.y .= 1.0e200
