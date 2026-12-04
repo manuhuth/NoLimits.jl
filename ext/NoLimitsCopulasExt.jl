@@ -29,11 +29,122 @@ function NoLimits._fast_logpdf(d::SklarDist, y::AbstractVector{<:Real})
     all(i -> Distributions.insupport(ms[i], y[i]), eachindex(ms)) || return -Inf
     lo = [_discrete_cdf(ms[i], y[i] - 1) for i in eachindex(ms)]
     hi = [_discrete_cdf(ms[i], y[i]) for i in eachindex(ms)]
-    gauss2 || return log(Copulas.measure(C, lo, hi))
+    if !gauss2
+        p = Copulas.measure(C, lo, hi)
+        if C isa Copulas.ArchimedeanCopula{2} && _primal(p) < _CELL_QUAD_BELOW
+            lp = _archimedean2_cell_logmass(C.G, lo, hi)
+            lp === nothing || return lp
+        end
+        return log(p)
+    end
     r = C.Σ[1, 2]
     h0, h1, k0, k1 = _normquantile(lo[1]), _normquantile(hi[1]), _normquantile(lo[2]), _normquantile(hi[2])
     p = _bvncdf(h1, k1, r) - _bvncdf(h0, k1, r) - _bvncdf(h1, k0, r) + _bvncdf(h0, k0, r)
+    if _primal(p) < _CELL_QUAD_BELOW
+        lp = _gauss2_cell_logmass(h0, h1, k0, k1, r)
+        lp === nothing || return lp
+    end
     return log(max(p, zero(p)))
+end
+
+# The four-term cell mass cancels to round-off once the cell mass is far below the corner
+# cdf values (#484 follow-up). Below this mass, the cell is integrated directly.
+const _CELL_QUAD_BELOW = 1.0e-6
+
+_primal(x) = NoLimits._ct_hmm_primal(x)
+_finite_or_neg_inf(x) = isfinite(x) ? Float64(x) : -Inf
+_log1mexp(x) = x < -log(2) ? log1p(-exp(x)) : log(-expm1(x))
+
+# log ∫_lo^hi exp(g(x)) dx for a unimodal g whose mass may sit in a small part of [lo, hi].
+# A midpoint grid narrows the range to where g > max(g) - 40, then 4 panels of 20-point
+# Gauss-Legendre integrate. Nodes are placed on primal values, `g` carries the Duals, and an
+# unchanged end keeps its own derivative. Returns nothing when g is nowhere finite.
+function _log_integral(g, lo, hi)
+    n = 64
+    L, U = Float64(_primal(lo)), Float64(_primal(hi))
+    L < U || return nothing
+    for _ in 1:12
+        Δ = (U - L) / n
+        gs = [_finite_or_neg_inf(_primal(g(L + (i - 0.5) * Δ))) for i in 1:n]
+        gmax = maximum(gs)
+        gmax == -Inf && return nothing
+        i1 = findfirst(>(gmax - 40), gs)
+        i2 = findlast(>(gmax - 40), gs)
+        L, U = L + max(i1 - 2, 0) * Δ, L + min(i2 + 1, n) * Δ
+        i2 - i1 >= 8 && break
+    end
+    a = L == _primal(lo) ? lo : L
+    b = U == _primal(hi) ? hi : U
+    W, X = _BVN_W[3], _BVN_X[3]
+    panels = 4
+    hw = (b - a) / (2 * panels)
+    terms = [
+        log(W[i]) + g(a + hw * (2k + 1 + j * X[i])) for k in 0:(panels - 1) for i in eachindex(W) for j in (-1, 1)
+    ]
+    m = maximum(t -> _finite_or_neg_inf(_primal(t)), terms)
+    m == -Inf && return nothing
+    return log(hw) + m + log(sum(t -> isfinite(_primal(t)) ? exp(t - m) : zero(t), terms))
+end
+
+# Gaussian cell mass = ∫_{h0}^{h1} φ(x) P(k0 < Y <= k1 | X = x) dx, the conditional mass
+# taken from the tail that avoids cancellation.
+struct _Gauss2CellLogIntegrand{K0, K1, R}
+    k0::K0
+    k1::K1
+    r::R
+    s::R
+end
+
+function (f::_Gauss2CellLogIntegrand)(x)
+    N = Distributions.Normal()
+    lx = Distributions.logpdf(N, x)
+    lo_inf, hi_inf = f.k0 == -Inf, f.k1 == Inf
+    lo_inf && hi_inf && return lx
+    lo_inf && return lx + Distributions.logcdf(N, (f.k1 - f.r * x) / f.s)
+    a = (f.k0 - f.r * x) / f.s
+    hi_inf && return lx + Distributions.logccdf(N, a)
+    b = (f.k1 - f.r * x) / f.s
+    if _primal(a) > 0
+        la = Distributions.logccdf(N, a)
+        return lx + la + _log1mexp(Distributions.logccdf(N, b) - la)
+    end
+    lb = Distributions.logcdf(N, b)
+    return lx + lb + _log1mexp(Distributions.logcdf(N, a) - lb)
+end
+
+function _gauss2_cell_logmass(h0, h1, k0, k1, r)
+    (_primal(h0) < _primal(h1) && _primal(k0) < _primal(k1)) || return nothing
+    s = sqrt((1 - r) * (1 + r))
+    g = _Gauss2CellLogIntegrand(k0, k1, promote(r, s)...)
+    # φ(±40) underflows, so infinite ends are cut there.
+    return _log_integral(g, isinf(h0) ? -40.0 : h0, isinf(h1) ? 40.0 : h1)
+end
+
+# Archimedean cell mass = ∫_{u0}^{u1} ∂C/∂u(u, v1) - ∂C/∂u(u, v0) du with
+# ∂C/∂u(u, v) = ϕ'(ϕ⁻¹(u) + ϕ⁻¹(v)) / ϕ'(ϕ⁻¹(u)); v0 = 0 drops the second term.
+struct _Arch2CellLogIntegrand{G, B1, B0}
+    G::G
+    b1::B1
+    b0::B0
+end
+
+function (f::_Arch2CellLogIntegrand)(u)
+    a = Copulas.ϕ⁻¹(f.G, u)
+    num = -Copulas.ϕ⁽¹⁾(f.G, a + f.b1)
+    f.b0 === nothing || (num += Copulas.ϕ⁽¹⁾(f.G, a + f.b0))
+    _primal(num) > 0 || return oftype(num, -Inf)
+    return log(num) - log(-Copulas.ϕ⁽¹⁾(f.G, a))
+end
+
+function _archimedean2_cell_logmass(G, lo, hi)
+    u0, v0, u1, v1 = lo[1], lo[2], hi[1], hi[2]
+    # The copula is exchangeable: integrate along the margin whose partner cell starts at 0,
+    # so that the integrand has a single term.
+    if iszero(_primal(u0)) && !iszero(_primal(v0))
+        u0, v0, u1, v1 = v0, u0, v1, u1
+    end
+    b0 = iszero(_primal(v0)) ? nothing : Copulas.ϕ⁻¹(G, v0)
+    return _log_integral(_Arch2CellLogIntegrand(G, Copulas.ϕ⁻¹(G, v1), b0), u0, u1)
 end
 
 # Copulas.jl's Gaussian copula cdf is randomized QMC, so d = 2 uses a deterministic

@@ -229,6 +229,18 @@ import Turing   # MCMC/VI need the Turing extension loaded (#36)
         @test_throws ArgumentError lp(
             Copulas.SklarDist(Copulas.TCopula(4, [1.0 0.3; 0.3 1.0]), (Poisson(2.0), Poisson(3.0))), [1, 2]
         )
+        # Cells with tiny mass: the four-term formula cancels to <= 0; references from
+        # quadrature (Gaussian) and 512-bit inclusion-exclusion (Clayton).
+        bp(C) = Copulas.SklarDist(C, (Binomial(8, 0.25), Poisson(4.0)))
+        for (C, y, ref) in (
+                (Copulas.GaussianCopula([1.0 0.93; 0.93 1.0]), [6, 0], -87.60659296164492),
+                (Copulas.GaussianCopula([1.0 0.97; 0.97 1.0]), [0, 11], -145.59764440770022),
+                (Copulas.GaussianCopula([1.0 -0.95; -0.95 1.0]), [7, 12], -219.1364590193765),
+                (Copulas.ClaytonCopula(2, 8.0), [6, 0], -41.54010947838685),
+                (Copulas.ClaytonCopula(2, 20.0), [0, 11], -54.54412196955022),
+            )
+            @test lp(bp(C), y) ≈ ref rtol = 1.0e-6
+        end
 
         drng = Xoshiro(3)
         df_d = DataFrame(vec([(ID = i, t = Float64(j), y = rand(drng, d)) for i in 1:6, j in 1:4]))
