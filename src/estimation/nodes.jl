@@ -330,7 +330,9 @@ function ghq_points_bound(dim::Integer, level::Integer)
     for _ in 2:dim
         f = [sum(Float64(1 + e) * f[j - e + 1] for e in 0:j) for j in 0:(level - 1)]
     end
-    return sum(f)
+    # Only |α| ≥ q_max - dim + 1 has a non-zero Smolyak coefficient (`build_sparse_grid`
+    # skips the rest); for dim = 1 this is the single level-point rule.
+    return sum(f[(max(0, level - dim) + 1):level])
 end
 
 """

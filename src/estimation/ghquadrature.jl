@@ -47,7 +47,8 @@ Laplace approximation; `Laplace()` computes it faster, so use `level ≥ 3` here
   transport-space rule for bounded REs needs the higher level), else 3; afterwards the
   marginal log-likelihood at the estimate is recomputed with the next finer rule
   (`2L + 1` nodes) and, while the two differ by more than 0.01 (whole data set), the fit is
-  refined from the estimate at the finer level (at most 4 refinements). Refinement applies
+  refined from the estimate at the finer level (at most 4 refinements; a warning is issued
+  when the last refined rule still misses the tolerance). Refinement applies
   to models whose random-effect batches are scalar (one random effect per batch). May also be:
   - `Int` (isotropic): same level for all RE groups.
   - `NamedTuple` (anisotropic): per-RE-group level, e.g.
@@ -870,7 +871,8 @@ function _ghq_fit_auto(
     maxdim = maximum((get_n_b(info) for info in infos); init = 0)
     maxdim == 1 || return res
     ode = (ode_args = get(kwargs, :ode_args, ()), ode_kwargs = get(kwargs, :ode_kwargs, NamedTuple()))
-    for _ in 1:_GHQ_AUTO_MAX_REFINE
+    # one comparison more than refinements, so the last refined rule is checked as well
+    for k in 0:_GHQ_AUTO_MAX_REFINE
         L, L2 = m.level, _ghq_next_level(m.level, maxdim)
         maximum(info -> get_n_b(info) == 0 ? 0 : _batch_grid_bound(dm, info, L2), infos) >
             _GHQ_AUTO_MAX_NODES && break
@@ -879,6 +881,14 @@ function _ghq_fit_auto(
         ll2 = ghq_marginal(dm, θ̂; level = L2, constants_re = constants_re, ode...)
         (isfinite(ll1) && isfinite(ll2)) || break
         abs(ll2 - ll1) <= _GHQ_AUTO_TOL && break
+        if k == _GHQ_AUTO_MAX_REFINE
+            @warn "GHQuadrature: level = :auto stopped after $_GHQ_AUTO_MAX_REFINE " *
+                "refinements; at the estimate the marginal log-likelihood is " *
+                "$(round(ll1; sigdigits = 8)) at level $L and $(round(ll2; sigdigits = 8)) at " *
+                "level $L2, which differ by more than $_GHQ_AUTO_TOL. Pass a larger `level` " *
+                "explicitly for a more accurate fit."
+            break
+        end
         m = GHQuadrature(
             L2, method.optimizer, method.optim_kwargs, method.adtype, method.inner,
             method.multistart, method.lb, method.ub, method.ignore_model_bounds,

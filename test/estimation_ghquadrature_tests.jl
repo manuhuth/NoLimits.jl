@@ -293,6 +293,11 @@ end
         end
         # Returns instantly for a batch whose grid would need tens of GB.
         @test NoLimits.ghq_points_bound(65, 5) > NoLimits.GHQ_MAX_NODES
+        # only the multi-indices with a non-zero Smolyak coefficient count: a 1-D rule
+        # has `level` nodes (the `:auto` node budget relies on this)
+        @test NoLimits.ghq_points_bound(1, 63) == 63
+        @test NoLimits.ghq_points_bound(2, 9) >= NoLimits.n_ghq_points(2, 9)
+        @test NoLimits.ghq_points_bound(2, 9) < 495
     end
 
     # ----------------------------------------------------------
