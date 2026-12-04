@@ -54,10 +54,10 @@ end
             Float64.(
                 [
                     prod(λb[1:(j - 1)]; init = big(1.0)) * sum(
-                            exp(-λb[k] * big(dt)) /
-                                prod((λb[l] - λb[k] for l in 1:j if l != k); init = big(1.0))
+                        exp(-λb[k] * big(dt)) /
+                            prod((λb[l] - λb[k] for l in 1:j if l != k); init = big(1.0))
                             for k in 1:j
-                        ) for j in eachindex(λb)
+                    ) for j in eachindex(λb)
                 ]
             )
         end
