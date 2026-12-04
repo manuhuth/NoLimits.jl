@@ -149,6 +149,14 @@ end
     )
     @test get_method(rb).optimizer isa OptimizationOptimJL.BFGS
     @test collect(get_params(rb; scale = :transformed)) ≈ θd atol = 1.0e-3
+    # optimizers that require a Hessian get finite differences of the analytic gradient (the
+    # AD default pushed nested duals into Float64 buffers and failed as "not differentiable")
+    ds = _vem_lin_dm(Xoshiro(11); n = 12)
+    for refine in (false, :auto)
+        r_ref = fit_model(ds, NoLimits.VEM(; optimizer = OptimizationOptimJL.BFGS(), refine, n_is = 0); rng = Xoshiro(3))
+        r_nt = fit_model(ds, NoLimits.VEM(; optimizer = OptimizationOptimJL.NewtonTrustRegion(), refine, n_is = 0); rng = Xoshiro(3))
+        @test collect(get_params(r_nt; scale = :transformed)) ≈ collect(get_params(r_ref; scale = :transformed)) atol = 1.0e-3
+    end
     # optim_kwargs replace the defaults and reach both stages
     rm = fit_model(dm, NoLimits.VEM(; optim_kwargs = (; maxiters = 3)); rng = Xoshiro(3))
     @test get_iterations(rm) <= 3
