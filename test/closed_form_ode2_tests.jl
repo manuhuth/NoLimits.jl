@@ -8,6 +8,7 @@ using Random
 using ForwardDiff
 using FiniteDifferences
 using LinearAlgebra
+using DataInterpolations
 
 # Two-state decoupled diagonal-linear PK-flavored model (constant forcing on x2),
 # no random effects → fit with MLE. Built once, reused across the oracle tests.
@@ -326,6 +327,48 @@ end
     @test f_nofb(vs) == -Inf
     @test f_fb(vs) ≈ f_ref(vs) rtol = 1.0e-8
     @test ForwardDiff.gradient(f_fb, vs) ≈ ForwardDiff.gradient(f_ref, vs) rtol = 1.0e-6
+
+    # A dynamic covariate in the numerical part: the split solve stops at its knots and
+    # never evaluates it past the last one.
+    m_dyn = @Model begin
+        @fixedEffects begin
+            ka = RealNumber(0.9; scale = :log)
+            vm = RealNumber(2.0; scale = :log)
+            σ = RealNumber(0.3; scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+            w = DynamicCovariate(; interpolation = ConstantInterpolation)
+        end
+        @DifferentialEquation begin
+            D(gut) ~ -ka * gut
+            D(c) ~ ka * gut - vm * c / (1.0 + c) + w(t)
+        end
+        @initialDE begin
+            gut = 6.0
+            c = 0.5
+        end
+        @formulas begin
+            y ~ Normal(c(t), σ)
+        end
+    end
+    kn = [0.0, 0.8, 2.0, 3.5, 5.0, 6.5, 8.0]
+    df_dyn = DataFrame(
+        ID = 1, t = kn, w = [1.0, 3.0, 0.5, 2.0, 4.0, 1.0, 2.5],
+        y = [0.7, 2.3, 2.9, 2.0, 2.5, 3.6, 2.4]
+    )
+    for alg in (Rodas5P(), Vern9())
+        lls = map((:all, :off)) do cf
+            m = set_solver_config(
+                m_dyn; alg = alg, closed_form = cf, kwargs = (; abstol = 1.0e-10, reltol = 1.0e-10)
+            )
+            dm = DataModel(m, df_dyn; primary_id = :ID, time_col = :t)
+            θd = NoLimits.get_params(dm; scale = :untransformed)
+            NoLimits.loglikelihood(dm, θd, ComponentArray())
+        end
+        @test isfinite(lls[1])
+        @test lls[1] ≈ lls[2] rtol = 1.0e-6
+    end
 end
 
 # Bidirectional two-compartment (genuinely `:linear`, so opt-in via `closed_form = :all`)

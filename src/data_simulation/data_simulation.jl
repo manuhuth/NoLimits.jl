@@ -101,12 +101,14 @@ function _simulate_sol_accessors(dm::DataModel, idx::Int, θ, η)
         sol = _cf_dispatch_solve(
             model, compiled, u0, get_tspan(ind), get_saveat(ind), plan,
             events, cf_alg, solver_cfg.args,
-            _ode_solve_kwargs(solver_cfg.kwargs, NamedTuple(), NamedTuple()), solver_cfg
+            _ode_solve_kwargs(solver_cfg.kwargs, NamedTuple(), NamedTuple()), solver_cfg;
+            tstops = get_tstops(ind)
         )
         sol !== nothing && return get_de_accessors_builder(get_de(model))(sol, compiled)
     end
     f!_use = _with_infusion(get_de_f!(get_de(model)), infusion_rates)
-    prob = ODEProblem(f!_use, u0, get_tspan(ind), compiled)
+    # Dynamic-covariate knots as problem-level tstops, as in the likelihood solve (#309).
+    prob = ODEProblem(f!_use, u0, get_tspan(ind), compiled; tstops = get_tstops(ind))
     solver_cfg = get_solver_config(model)
     alg = _resolve_ode_alg(solver_cfg.alg)
     sc = (stiffness_check = solver_cfg.stiffness_check, fallback_kwargs = solver_cfg.fallback_kwargs)

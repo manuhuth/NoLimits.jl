@@ -500,11 +500,13 @@ function _solve_dense_individual(
         sol = _cf_dispatch_solve(
             model, compiled, u0, get_tspan(ind), nothing, plan,
             events, cf_alg, solver_cfg.args,
-            _ode_solve_kwargs(solver_cfg.kwargs, ode_kwargs, NamedTuple()), solver_cfg
+            _ode_solve_kwargs(solver_cfg.kwargs, ode_kwargs, NamedTuple()), solver_cfg;
+            tstops = get_tstops(ind)
         )
         sol !== nothing && return sol, compiled
     end
-    prob = ODEProblem(f!, u0, get_tspan(ind), compiled)
+    # Dynamic-covariate knots as problem-level tstops, as in the likelihood solve (#309).
+    prob = ODEProblem(f!, u0, get_tspan(ind), compiled; tstops = get_tstops(ind))
     solver_cfg = get_solver_config(model)
     alg = _resolve_ode_alg(solver_cfg.alg)
     solve_kwargs = _ode_solve_kwargs(solver_cfg.kwargs, ode_kwargs, (dense = true,))

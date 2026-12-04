@@ -4340,10 +4340,13 @@ struct _CFReducedRHS{F, C, S}
     cf_states::Vector{Int}
     n_idx::Vector{Int}
     n::Int
+    tend::Float64
 end
 function (r::_CFReducedRHS)(dw, w, p, t)
     nN = length(r.n_idx)
-    τ = w[nN + 1]
+    # The integrated clock can round past the span end, where dynamic covariates
+    # cannot be extrapolated.
+    τ = min(w[nN + 1], r.tend)
     L = r.L_sol
     Lvals = _cf_state_vector(L.mode, L.A, L.seg_t, L.seg_x0, L.seg_b, τ)
     u = similar(w, r.n)
@@ -4378,7 +4381,7 @@ _de_start_time(s::_CFHybridSolution) = _de_start_time(s.N_sol)
 
 function _cf_hybrid_solve(
         model, compiled, u0, tspan, saveat, plan::ClosedFormPlan,
-        alg, ode_args, solve_kwargs, solver_cfg
+        alg, ode_args, solve_kwargs, solver_cfg; tstops = Float64[]
     )
     cf = get_cf_states(plan)
     n = get_cf_n(plan)
@@ -4389,8 +4392,9 @@ function _cf_hybrid_solve(
     L_sol === nothing && return _ll_drop_solve(:closed_form_failed)
     # Append the clock state τ(0) = t0 (see `_CFReducedRHS`).
     u0N = vcat(collect(u0)[n_idx], float(tspan[1]))
-    g! = _CFReducedRHS(get_de_f(get_de(model)), compiled, L_sol, cf, n_idx, n)
-    prob = ODEProblem(g!, u0N, tspan, nothing)
+    g! = _CFReducedRHS(get_de_f(get_de(model)), compiled, L_sol, cf, n_idx, n, float(tspan[2]))
+    # Problem-level `tstops` (dynamic-covariate knots), so `ode_kwargs` can still override.
+    prob = ODEProblem(g!, u0N, tspan, nothing; tstops = tstops)
     kw = saveat === nothing ? merge(solve_kwargs, (; dense = true)) :
         merge(solve_kwargs, (; saveat = saveat, save_everystep = false, dense = false))
     N_sol = _solve_with_fallback(
@@ -4415,14 +4419,15 @@ end
 # (`plan.eligible`, and either whole-system or event-free for the partial case).
 function _cf_dispatch_solve(
         model, compiled, u0, tspan, saveat, plan::ClosedFormPlan,
-        events, alg, ode_args, solve_kwargs, solver_cfg
+        events, alg, ode_args, solve_kwargs, solver_cfg; tstops = Float64[]
     )
     _cf_is_whole(plan) && return _closed_form_solve_de(
         model, compiled, u0, tspan, saveat, float(tspan[1]),
         get_cf_mode(plan); events = events
     )
     return _cf_hybrid_solve(
-        model, compiled, u0, tspan, saveat, plan, alg, ode_args, solve_kwargs, solver_cfg
+        model, compiled, u0, tspan, saveat, plan, alg, ode_args, solve_kwargs, solver_cfg;
+        tstops = tstops
     )
 end
 
@@ -4614,7 +4619,7 @@ function _ll_solve_de(dm::DataModel, idx::Int, θ, η_ind, cache::_LLCache, pre)
             model, compiled, u0_T, get_tspan(ind), saveat_use, plan,
             events, cache.alg, cache.ode_args,
             _ode_solve_kwargs(cache.solver_cfg.kwargs, cache.ode_kwargs, NamedTuple()),
-            cache.solver_cfg
+            cache.solver_cfg; tstops = get_tstops(ind)
         )
         sol === nothing && return _ll_drop_solve(:closed_form_failed)
         return get_de_accessors_builder(get_de(model))(sol, compiled)

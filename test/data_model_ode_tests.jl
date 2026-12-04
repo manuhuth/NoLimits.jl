@@ -355,6 +355,25 @@ end
         loglik += logpdf(obs.y, y)
     end
     @test isfinite(loglik)
+
+    # Plotting/prediction and simulation solves also stop at the covariate knots: a
+    # short input pulse after a stretch at equilibrium must not be stepped over.
+    knots = [0.0, 5.0, 5.1, 5.2, 10.0]
+    df_pulse = DataFrame(
+        ID = 1, t = knots, w1 = [0.2, 0.2, 10.2, 0.2, 0.2], y = [1.0, 1.0, 1.0, 1.5, 1.4]
+    )
+    wp = LinearInterpolation(df_pulse.w1, knots)
+    ref_sol = solve(
+        ODEProblem((du, u, p, s) -> (du[1] = -0.2 * u[1] + wp(s); nothing), [1.0], (0.0, 10.0)),
+        Vern9(); abstol = 1.0e-12, reltol = 1.0e-12, tstops = knots
+    )
+    for m in (model, model_saveat)
+        dm_p = DataModel(m, df_pulse; primary_id = :ID, time_col = :t)
+        sol_p, _ = NoLimits._solve_dense_individual(dm_p, get_individual(dm_p, 1), θ, η)
+        @test sol_p(10.0)[1] ≈ ref_sol(10.0)[1] rtol = 1.0e-4
+        acc = solve_individual(dm_p, 1, θ, η; dense = true)
+        @test acc.x1(10.0) ≈ ref_sol(10.0)[1] rtol = 1.0e-4
+    end
 end
 
 @testset "DataModel ODE logpdf with NN/SoftTree/Spline + multiple RE groups (1)" begin
