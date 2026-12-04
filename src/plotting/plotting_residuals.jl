@@ -681,10 +681,14 @@ function get_residuals(
                     pearson_vals = Vector{_ResidualCell}(undef, n_draws)
                     ls_vals = Vector{_ResidualCell}(undef, n_draws)
 
+                    # Common random numbers across draws: independent per-draw
+                    # randomizations of a point-mass PIT average to the interval
+                    # midpoint, so the summary PIT would not be uniform.
+                    obs_seed = rand(rng, UInt64)
                     for d in 1:n_draws
                         met = _compute_residual_metrics(
                             dists_by_draw[d][j], yval, residual_list, fitted_stat,
-                            randomize_discrete, cdf_fallback_mc, rng
+                            randomize_discrete, cdf_fallback_mc, Random.Xoshiro(obs_seed)
                         )
                         fitted_vals[d] = met.fitted
                         pit_vals[d] = met.pit

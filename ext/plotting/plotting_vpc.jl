@@ -203,11 +203,15 @@ function plot_vpc(
         end
         n_bins_eff = _resolve_n_bins(x_for_bins, n_bins)
         edges = _bin_edges_quantile(x_for_bins, n_bins_eff)
+        x_centers = _bin_centers(x_for_bins, edges)
 
         sim_x_all = Float64[]
         sim_y_all = Float64[]
 
-        dist_rep = _representative_dist(dm, obs_name, x_axis_feature)
+        dist_rep = _representative_dist(
+            dm, obs_name, x_axis_feature;
+            θ = get_params(res; scale = :untransformed), constants_re = constants_re_use
+        )
         if marginal !== nothing
             dist_rep = _obs_marginals_or_throw(
                 "plot_vpc", obs_name, dist_rep, n_marginals
@@ -270,7 +274,6 @@ function plot_vpc(
                 )
             elseif obs_percentiles_method == :quantile
                 bins = _assign_bins(all_x, edges)
-                x_centers = [mean(edges[b:(b + 1)]) for b in 1:n_bins_eff]
                 obs_q = Dict{Float64, Vector{Float64}}(
                     (pc => Vector{Float64}(undef, n_bins_eff)) for pc in percentiles
                 )
@@ -314,7 +317,6 @@ function plot_vpc(
 
         if !isempty(sim_x_all)
             bins_sim = _assign_bins(sim_x_all, edges)
-            x_centers = [mean(edges[b:(b + 1)]) for b in 1:n_bins_eff]
             if is_discrete
                 if is_bern
                     p1 = [mean(sim_y_all[bins_sim .== b]) for b in 1:n_bins_eff]

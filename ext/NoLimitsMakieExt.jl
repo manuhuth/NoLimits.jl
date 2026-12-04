@@ -57,7 +57,7 @@ using NoLimits: COLOR_ACCENT, COLOR_CI, COLOR_PRIMARY, COLOR_REFERENCE, COLOR_SE
     _default_random_effects_from_dm, _dense_time_grid, _dense_vary, _density_grid_continuous,
     _density_grid_discrete, _density_interval_slice, _ebe_by_level,
     _ebe_by_level_mcmc,
-    _ensure_save_path, _eta_vec_from_levels, _extend_bin_series,
+    _ensure_save_path, _eta_vec_from_levels, _bin_centers, _extend_bin_series,
     _filter_re_without_covariates, _fit_constants_re, _fit_curve_from_cache,
     _flatten_param_with_labels, _float_if_real, _get_dm, _get_observable,
     _get_x_values,

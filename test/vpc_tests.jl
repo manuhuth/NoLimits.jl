@@ -100,6 +100,17 @@ end
     )
     @test plot_vpc(res_bern; n_simulations = 5, n_bins = 3, mcmc_draws = 5) !== nothing
 
+    # Randomized PIT of a discrete outcome on posterior draws: one uniform per observation
+    # shared by all draws; independent per-draw uniforms average to the interval midpoint.
+    rd = get_residuals(res_bern; residuals = [:pit], return_draw_level = true, mcmc_warmup = 0)
+    u_of(y, p, pit) = y == 0 ? pit / (1 - p) : (pit - (1 - p)) / p
+    for r in unique(rd.row)
+        sub = rd[rd.row .== r, :]
+        u = [u_of(sub.y[k], sub.fitted[k], sub.pit[k]) for k in 1:nrow(sub)]
+        @test nrow(sub) >= 2
+        @test maximum(u) - minimum(u) < 1.0e-8
+    end
+
     model_pois = @Model begin
         @fixedEffects begin
             a = RealNumber(0.1, prior = Normal(1.0, 10.0))
@@ -166,6 +177,26 @@ end
     @test sim_vals[2] ≈ [0.1, 0.3] atol = 1.0e-3
 end
 
+@testset "plot_vpc classifies the outcome at the first observed row" begin
+    # the type check evaluated the outcome at t = 0, which a model may not define
+    df = DataFrame(ID = [1, 1, 2, 2], t = [2.0, 3.0, 2.0, 3.0], y = [0.4, 0.5, 0.4, 0.5])
+    dm = DataModel(fx_nore_model(), df; primary_id = :ID, time_col = :t)
+    θ = NoLimits.get_θ0_untransformed(dm.model.fixed.fixed)
+    d = NoLimits._representative_dist(dm, :y, :t; θ = θ)
+    @test mean(d) ≈ θ.a + θ.b * 2.0
+    @test mean(NoLimits._representative_dist(dm, :y, :t; θ = θ .+ 1.0)) ≈
+        (θ.a + 1.0) + (θ.b + 1.0) * 2.0
+end
+
+@testset "VPC bins are drawn at the mean x of their data" begin
+    # quantile edges of tied sampling times fall between the times
+    x = repeat([0.0, 0.5, 1.0, 2.0, 3.0, 5.0, 8.0, 12.0], 10)
+    edges = NoLimits._bin_edges_quantile(x, 8)
+    @test NoLimits._bin_centers(x, edges) ≈ [0.0, 0.5, 1.0, 2.0, 3.0, 5.0, 8.0, 12.0]
+    # an empty bin falls back to the edge midpoint
+    @test NoLimits._bin_centers([0.0, 0.1, 3.0], [0.0, 1.0, 2.0, 3.0]) ≈ [0.05, 1.5, 3.0]
+end
+
 @testset "kernel VPC quantiles survive a degenerate bandwidth (#250.2)" begin
     # Constant x makes the default bandwidth zero; pooling must replace the 0/0 weights.
     y = [1.0, 2.0, 3.0, 4.0, 5.0]
@@ -210,6 +241,9 @@ end
     ax = only(_vpc_axes(fig))
     @test CairoMakie.Makie.to_value(ax.xlabel) == "Time"
     lines = [pl for pl in ax.scene.plots if pl isa CairoMakie.Lines]
+    # three bins of the sampling times 0, 1, 2: vertices at the times, not edge midpoints
+    line_x = [Float64(pt[1]) for pl in lines for pt in CairoMakie.Makie.to_value(pl[1])]
+    @test sort(unique(round.(line_x; digits = 5))) == [0.0, 1.0, 2.0]
     # Makie stores the converted line style (`nothing`/a pattern vector, or from Makie
     # 0.24.16 a `Linestyle` wrapper that defines `==` but not `hash`), so compare with `==`
     # against Makie's own conversion of :solid / :dash instead of hashing (`unique`).
