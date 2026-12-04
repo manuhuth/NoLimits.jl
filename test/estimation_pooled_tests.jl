@@ -508,6 +508,30 @@ end
     # flat direction: ω stays at its start value but is formally free
     θ̂ = NoLimits.get_params(res; scale = :untransformed)
     @test θ̂.ω ≈ 0.5 atol = 1.0e-6
+
+    # extra_objective and penalty terms on ω keep it free, so they are minimised
+    ser = (; serialization = NoLimits.EnsembleSerial())
+    r_eo = fit_model(dm, NoLimits.Pooled(); extra_objective = θ -> 20 * (θ.ω - 0.9)^2, ser...)
+    @test !(:ω in NoLimits.get_notes(r_eo).frozen_dispersion)
+    @test NoLimits.get_params(r_eo; scale = :untransformed).ω ≈ 0.9 atol = 1.0e-3
+    r_pen = fit_model(dm, NoLimits.Pooled(); penalty = (; ω = 2.0), ser...)
+    @test !(:ω in NoLimits.get_notes(r_pen).frozen_dispersion)
+    @test NoLimits.get_params(r_pen; scale = :untransformed).ω < 0.4
+
+    # a plain-vector box has one entry per free fixed effect, frozen ω included
+    r_nt = fit_model(dm, NoLimits.Pooled(; lb = (; μ = -8.0, σ = -8.0), ub = (; μ = 8.0, σ = 8.0)); ser...)
+    r_v = fit_model(dm, NoLimits.Pooled(; lb = fill(-8.0, 3), ub = fill(8.0, 3)); ser...)
+    @test NoLimits.get_params(r_v; scale = :untransformed).μ ≈
+        NoLimits.get_params(r_nt; scale = :untransformed).μ atol = 1.0e-6
+    @test fit_model(dm, NoLimits.Pooled(; lb = fill(-8.0, 2), ub = fill(8.0, 2)); ser...) isa FitResult
+
+    # a likelihood that is never finite returns the start with a warning
+    df_bad = copy(df)
+    df_bad.y[1] = 1.0e200
+    dm_bad = DataModel(model, df_bad; primary_id = :ID, time_col = :t)
+    @test_logs (:warn, r"Pooled: the objective never became finite") match_mode = :any fit_model(
+        dm_bad, NoLimits.Pooled(); ser...
+    )
 end
 
 # ─── 13. MvNormal RE: vector mean free, covariance frozen ─────────────────────────

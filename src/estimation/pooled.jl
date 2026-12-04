@@ -42,7 +42,10 @@ evaluated.
 - `adtype`: AD backend. Defaults to `AutoForwardDiff()`. Any `adtype` other than
   ForwardDiff or FiniteDiff evaluates the objective serially.
 - `lb`/`ub`: bounds on the transformed scale, or `nothing` to use model-declared bounds.
-- `ignore_model_bounds::Bool = false`: ignore bounds declared in `@fixedEffects`.
+  A plain vector has one entry per fixed-effect coordinate not fixed by `constants`,
+  including auto-frozen ones.
+- `ignore_model_bounds::Bool = false`: ignore bounds declared in `@fixedEffects`
+  (explicit `lb`/`ub` still apply).
 - `precondition::Bool = true`: optimize the scaled offset `z` with
   `θ_transformed = θ0 + s .* z`, so every fit starts at `z = 0` and no coordinate can be
   frozen by an unlucky starting value. `s` is 1 for any coordinate already in log/logit
@@ -1195,7 +1198,12 @@ function _fit_pooled(
             return Inf
         end
         ll = loglikelihood(dm, θu, ηv; cache = cache, serialization = serialization)
-        return ll == -Inf ? Inf : -ll
+        ll == -Inf && return Inf
+        # user terms on a dispersion parameter keep it free; the PooledMap prior does not
+        # (documented constant offset)
+        user = _penalty_value(θu, penalty) +
+            (extra_objective === nothing ? 0.0 : extra_objective(θu))
+        return -ll + user
     end
 
     frozen_dispersion, unfrozen_by_invariance = _pooled_invariance_filter(
@@ -1205,6 +1213,11 @@ function _fit_pooled(
     frozen_inert = [n for n in part.frozen_inert if n in frozen_dispersion]
     frozen_unverified = [n for n in part.frozen_unverified if n in frozen_dispersion]
     frozen_collinear = copy(part.frozen_collinear)
+
+    # A plain-vector bound is ordered over the free parameters before the auto-freeze, which
+    # the user cannot predict; the post-freeze length is still accepted.
+    user_lb = _pooled_vector_bound(dm, method.lb, constants)
+    user_ub = _pooled_vector_bound(dm, method.ub, constants)
 
     # ── optimization (with optional post-fit unfreeze-and-continue rounds) ──
     max_rounds = method.refreeze_check === :refit ? 3 : 1
@@ -1229,7 +1242,8 @@ function _fit_pooled(
             penalty, add_term, cache, serialization,
             strategies, re_dist_syms, fe,
             transform, inv_transform;
-            info_bounds = (round == 1) && !isempty(keys(constants))
+            info_bounds = (round == 1) && !isempty(keys(constants)),
+            lb = user_lb, ub = user_ub
         )
         postfit_violations = _pooled_postfit_violations(
             dm, θ_hat_t, inv_transform,
@@ -1279,6 +1293,8 @@ function _fit_pooled(
         probe_failed = part.probe_failed,
     )
 
+    isfinite(sol.objective) ||
+        _warn_nonfinite_fit(dm, θ_hat_u, string(nameof(typeof(method))))
     summary = FitSummary(
         sol.objective, sol.retcode == SciMLBase.ReturnCode.Success,
         FitParameters(θ_hat_t, θ_hat_u), NamedTuple()
@@ -1314,7 +1330,8 @@ function _pooled_solve(
         dm::DataModel, method, θ_start_u::ComponentArray,
         merged_constants::NamedTuple, penalty::NamedTuple, add_term,
         cache, serialization, strategies, re_dist_syms, fe,
-        transform, inv_transform; info_bounds::Bool = true
+        transform, inv_transform; info_bounds::Bool = true,
+        lb = method.lb, ub = method.ub
     )
     fixed_names = get_names(fe)
     free_names = [n for n in fixed_names if !(n in keys(merged_constants))]
@@ -1369,9 +1386,9 @@ function _pooled_solve(
 
     optf = OptimizationFunction(obj, method.adtype)
     lb, ub, use_bounds, θ0_init = _resolve_optim_bounds(
-        fe, free_names, θ0_free_t, method.optimizer, method.lb, method.ub, merged_constants;
+        fe, free_names, θ0_free_t, method.optimizer, lb, ub, merged_constants;
         ignore_model_bounds = method.ignore_model_bounds, emit_info = info_bounds,
-        method_label = "Pooled"
+        method_label = string(nameof(typeof(method)))
     )
     z0 = _z_from_θt(θ0_init)
     lb_z = _z_from_θt(lb)
@@ -1429,6 +1446,12 @@ function _bound_by_name(dm::DataModel, b, constants::NamedTuple)
     # the main fit clamps its start into its own box
     length(v) == length(θt) || return nothing
     return ComponentArray(v, getaxes(θt))
+end
+
+function _pooled_vector_bound(dm::DataModel, b, constants::NamedTuple)
+    (b isa AbstractVector && !(b isa ComponentArray)) || return b
+    named = _bound_by_name(dm, b, constants)
+    return named === nothing ? b : named
 end
 
 # Resolve fit_model's `pooled_init` option: run a quick Pooled pre-fit and return its
