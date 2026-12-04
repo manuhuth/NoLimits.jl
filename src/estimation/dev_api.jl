@@ -152,7 +152,29 @@ function re_logprior(dm::DataModel, idx::Integer, θ::ComponentArray, η; cache 
     η_ca = η isa NamedTuple ? ComponentArray(η) : η
     const_cov = get_const_cov(get_individuals(dm)[Int(idx)])
     dists = build_re_dists(model, θ_re, const_cov)
-    return get_re_logpdf(get_random(model))(dists, η_ca)
+    re_cache = get_laplace_cache(get_re_group_info(dm))
+    (re_cache === nothing || get_eta_template(re_cache) !== nothing) &&
+        return get_re_logpdf(get_random(model))(dists, η_ca)
+    return _re_logprior_levels(dists, η_ca, re_cache, Int(idx), eltype(θ_re))
+end
+
+# Individual with several levels of a random effect: η holds one value per level.
+# Constant covariates are constant within an individual, so its own `dists` apply to each.
+function _re_logprior_levels(dists, η_ca, re_cache, idx::Int, ::Type{Tθ}) where {Tθ}
+    level_ids = get_ind_level_ids(re_cache)[idx]
+    lp = zero(promote_type(Tθ, eltype(η_ca)))
+    for (ri, re) in enumerate(get_re_names(re_cache))
+        dist = getproperty(dists, re)
+        v = getproperty(η_ca, re)
+        if length(level_ids[ri]) == 1
+            lp += logpdf(dist, v)
+        else
+            for vk in v
+                lp += logpdf(dist, vk)
+            end
+        end
+    end
+    return lp
 end
 
 """

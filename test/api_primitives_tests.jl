@@ -777,6 +777,20 @@ end
     # Issue #116: per-individual quantities must key off identity, not row position, so
     # permuting/relabelling individuals may only change the order of the outer sum.
     @testset "per-individual terms are position-independent" begin
+        # An individual with several levels of one RE: one prior term per own level.
+        dmv = fx_varyre_dm()
+        θv = NoLimits.get_θ0_untransformed(NoLimits.get_fixed(NoLimits.get_model(dmv)))
+        _, infos_v, cc_v = NoLimits.build_re_batch_infos(dmv, NamedTuple())
+        @test length(infos_v) == 1
+        bv = [0.1, 0.4, 0.3]
+        for i in 1:2
+            ηi = NoLimits.build_eta_individual(dmv, i, infos_v[1], bv, cc_v, θv)
+            lv = collect(ηi.η_year)
+            @test length(lv) == 2
+            @test NoLimits.re_logprior(dmv, i, θv, ηi) ≈ sum(logpdf.(Normal(0.0, 1.0), lv)) rtol = 1.0e-12
+            @test NoLimits.complete_data_loglikelihood(dmv, i, θv, ηi) ≈
+                NoLimits.conditional_loglikelihood(dmv, i, θv, ηi) + NoLimits.re_logprior(dmv, i, θv, ηi) rtol = 1.0e-12
+        end
         df = fx_re_df()
         perm = [4, 1, 6, 2, 5, 3]
         dfp = permute_relabel_ids(df, perm)
