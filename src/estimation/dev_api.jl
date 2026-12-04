@@ -127,10 +127,12 @@ end
     re_logprior(dm, idx::Integer, θ, η; cache=nothing)                                  # one individual
     re_logprior(dm, batch::REBatchInfo, θ, b; const_cache, cache=nothing, anneal_sds=NamedTuple())  # one batch
 
-Random-effect prior log-density `log p(η | θ)` summed over the (free and constant) grouping
-levels, deduplicated per level. A level fixed through `constants_re` that is shared by several
-batches is counted only in the batch of its first individual, so the sum over all batches
-counts it once. No ODE. θ is natural-scale and symmetrized here.
+Random-effect prior log-density `log p(η | θ)`. The batch form sums over the free grouping
+levels of the batch, deduplicated per level. Levels fixed through `constants_re` are
+conditioned on: they add no density, only a support check (0, or -Inf when a fixed value lies
+outside the support), done once in the batch of the level's first individual. The
+per-individual form evaluates the density of every level in the given η, fixed or not.
+No ODE. θ is natural-scale and symmetrized here.
 `complete_data_loglikelihood == conditional_loglikelihood + re_logprior` at batch scale.
 """
 function re_logprior(

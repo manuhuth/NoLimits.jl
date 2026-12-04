@@ -5,10 +5,10 @@
 
 using ComponentArrays
 
-# `owner[ri][id]` is the individual that carries the prior density of fixed level `id`
+# `owner[ri][id]` is the individual that carries the support check of fixed level `id`
 # (the first individual with that level; 0 for free levels). Fixed levels do not link
-# batches, so one fixed level can sit in several batches; counting its prior only in the
-# batch of its owner makes every sum over batches count it once.
+# batches, so one fixed level can sit in several batches; checking it only in the batch
+# of its owner makes every sum over batches check it once.
 struct REConstantsCache{M, S, V, O}
     is_const::M
     scalar_vals::S

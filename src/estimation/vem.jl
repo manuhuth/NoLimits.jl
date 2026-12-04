@@ -139,10 +139,10 @@ for every `adtype`, as Laplace does) to the negative ELBO, to the `refine` objec
 the reported objective (`get_result(res).notes.elbo` stays the plain ELBO). Likelihood
 weights of the `DataModel` multiply the ELBO term of each random-effect batch, and its
 marginal-likelihood term in `refine` and in the reported objective. Random-effect levels
-fixed through `constants_re` enter as for `Laplace`: with the prior density of the fixed
-values (once per fixed level, also when the level is shared by several batches, weighted by
-the common weight of its individuals), and a batch without free levels (no q) with its
-log-likelihood at the fixed values.
+fixed through `constants_re` are conditioned on, as for `Laplace`: they contribute the
+conditional likelihood of their observations, their prior density is not added (only
+whether the fixed value lies in the support of the random-effect distribution is checked),
+and a batch without free levels (no q) contributes its log-likelihood at the fixed values.
 
 `get_result(res).notes.elbo` is the ELBO of the joint fit at its fixed effects and fitted q,
 also when `refine` moved ``\\hat\\theta``. With Monte Carlo draws (`expectation = :mc`, flows)
@@ -457,8 +457,8 @@ end
 # Batch ELBO for the reverse-mode path (`adtype` other than ForwardDiff): Gaussian REs in the
 # centered space, joint density from the Enzyme-compatible `_laplace_logf_batch_impl` (no
 # try/catch, no transport measure). Same value as `_vem_batch_elbo` for Gaussian REs:
-# E_q[log p(y, b | θ)] + n/2 (1 + log 2π) + log|det L|, without the prior of levels fixed by
-# `constants_re` (added by the θ-only terms, once per fixed level, as on the ForwardDiff path).
+# E_q[log p(y, b | θ)] + n/2 (1 + log 2π) + log|det L|, without the support check of levels
+# fixed by `constants_re` (done by the θ-only terms, once per fixed level, as on the ForwardDiff path).
 function _vem_batch_elbo_rev(
         θu::ComponentArray, κ::AbstractVector, dr::_VEMDraws, family::Symbol,
         dm::DataModel, info::REBatchInfo, const_cache, ll_cache::_LLCache
@@ -1102,10 +1102,10 @@ function _fit_model(
     # DataModel weights multiply each batch's ELBO term (as Laplace weights its
     # log-likelihood term); zero-weight batches are skipped
     wk = [_batch_weight(dm, get_inds(batch_infos[bi])) for bi in keep]
-    # levels fixed by `constants_re` enter as for Laplace/GHQuadrature: a batch without
-    # free levels contributes log p(y_b, b_fixed | θ) (it has no q), other batches the
-    # prior density of the fixed levels they own, log p(b_fixed | θ); each fixed level is
-    # owned by one batch, so its prior is counted once even when it is shared by batches
+    # levels fixed by `constants_re` are conditioned on as for Laplace/GHQuadrature (#480):
+    # a batch without free levels contributes log p(y_b | b_fixed, θ) (it has no q), other
+    # batches the support check of the fixed levels they own (0 or -Inf); each fixed level
+    # is owned by one batch, so it is checked once even when it is shared by batches
     fixed_b = [
         bi for bi in eachindex(batch_infos)
             if !iszero(_batch_weight(dm, get_inds(batch_infos[bi]))) &&

@@ -270,6 +270,16 @@ end
             b
         )[1]
         @test g ≈ gfd atol = 1.0e-6
+        # a level pinned by constants_re is conditioned on: Σ re_logprior over the batches
+        # is the density of the 5 free levels (4 IDs, site B) only (#480)
+        _, infos_c, cc_c = NoLimits.build_re_batch_infos(dm, (; η_site = Dict(:A => 0.3)))
+        rlp_c = sum(
+            NoLimits.re_logprior(
+                dm, bi, θ, fill(0.2, NoLimits.get_batch_re_dim(bi));
+                const_cache = cc_c, cache = cache
+            ) for bi in infos_c
+        )
+        @test rlp_c ≈ 5 * logpdf(Normal(0.0, 1.0), 0.2) atol = 1.0e-12
     end
 
     @testset "solve_individual + obs_distributions (ODE) reproduce the likelihood" begin

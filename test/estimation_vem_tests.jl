@@ -409,7 +409,7 @@ end
     @test get_result(rc).notes.elbo ≈ get_result(rr).notes.elbo + ll1 rtol = 1.0e-10
     # at the start q is the exact posterior of this linear Gaussian model, so the reported
     # objective is the exact marginal likelihood, as Laplace's; also with a fixed level in
-    # a batch with free levels (prior density of the fixed site level)
+    # a batch with free levels (the fixed site level is conditioned on)
     lfrozen = NoLimits.Laplace(; optimizer = Optimisers.Adam(0.0), optim_kwargs = (; maxiters = 1))
     @test get_objective(rc) ≈ get_objective(fit_model(dm, lfrozen; constants_re = cre)) rtol = 1.0e-6
     for c in (NamedTuple(), (; η_site = Dict(:A => 0.3)))
@@ -1064,14 +1064,14 @@ if get(ENV, "NOLIMITS_TEST_ENZYME", "false") == "true" && VERSION >= v"1.12.5" &
             @test collect(get_params(re; scale = :transformed)) ≈
                 collect(get_params(rf; scale = :transformed)) rtol = 1.0e-4
         end
-        @testset "constants_re: fixed-level prior counted once" begin
+        @testset "constants_re: fixed level checked once" begin
             # a batch with free and fixed levels (site A fixed): the reverse-path ELBO
-            # leaves the fixed prior to the θ-only terms, as the ForwardDiff path does
+            # leaves the fixed level's support check to the θ-only terms, as the ForwardDiff path does
             for c in (NamedTuple(), (; η_site = Dict(:A => 0.3)))
                 ef, ee = (
                     get_result(
-                            fit_model(fx_mg_dm(), _vem_frozen(; adtype = a); constants_re = c, rng = Xoshiro(3))
-                        ).notes.elbo for a in (NoLimits.Optimization.AutoForwardDiff(), ad)
+                        fit_model(fx_mg_dm(), _vem_frozen(; adtype = a); constants_re = c, rng = Xoshiro(3))
+                    ).notes.elbo for a in (NoLimits.Optimization.AutoForwardDiff(), ad)
                 )
                 @test ee ≈ ef rtol = 1.0e-10
                 rf = fit_model(fx_mg_dm(), NoLimits.VEM(; n_is = 0); constants_re = c, rng = Xoshiro(3))
