@@ -122,6 +122,14 @@ function _re_placeholder(msg::AbstractString, style::PlotStyle, kwargs_layout)
     return _placeholder_figure(msg, style; kwargs_layout = kwargs_layout)
 end
 
+# Levels fixed through constants_re have no EBE; a selection of only such levels is
+# skipped rather than replaced by the other levels.
+function _re_warn_no_ebe(re, lvls)
+    isempty(lvls) && return nothing
+    @warn "Random effect $(re): none of the selected levels has an EBE (levels fixed through constants_re are not estimated); skipping it."
+    return nothing
+end
+
 """
     _re_draw(acc; style, ncols, series, axis, shared_x, shared_y, xlim, ylim, ...) -> Figure
 
@@ -541,7 +549,7 @@ function plot_random_effects_scatter(
             _ebe_by_level(dm, res, re)
         show_comp = length(value_cols) > 1
         lvls_use = [lvl for lvl in lvls if haskey(ebe_map, lvl)]
-        isempty(lvls_use) && (lvls_use = collect(keys(ebe_map)))
+        isempty(lvls_use) && _re_warn_no_ebe(re, lvls)
         for (ci, comp_name) in enumerate(value_cols)
             xs = Float64[]
             ys = Float64[]
@@ -655,7 +663,7 @@ function plot_random_effect_pairplot(
             comp_names[r] = string.(value_cols)
         end
         lvls_use = [lvl for lvl in lvls if all(haskey(ebe_maps[r], lvl) for r in res_group)]
-        isempty(lvls_use) && (lvls_use = collect(keys(ebe_maps[res_group[1]])))
+        isempty(lvls_use) && _re_warn_no_ebe(res_group[1], lvls)
         # `c` already carries the RE-name prefix (flatten_re_names).
         labels = String[]
         for r in res_group, c in comp_names[r]
@@ -806,7 +814,7 @@ function plot_random_effect_distributions(
             _ebe_by_level(dm, res, re)
         show_comp = length(value_cols) > 1
         lvls_use = [lvl for lvl in lvls if haskey(ebe_map, lvl)]
-        isempty(lvls_use) && (lvls_use = collect(keys(ebe_map)))
+        isempty(lvls_use) && _re_warn_no_ebe(re, lvls)
 
         for lvl in lvls_use
             haskey(ebe_map, lvl) || continue
@@ -1091,7 +1099,7 @@ function plot_random_effect_pit(
         ebe_map, value_cols = _re_diag_ebe(ebe_map, value_cols, dist_rep)
         show_comp = length(value_cols) > 1
         lvls_use = [lvl for lvl in lvls if haskey(ebe_map, lvl)]
-        isempty(lvls_use) && (lvls_use = collect(keys(ebe_map)))
+        isempty(lvls_use) && _re_warn_no_ebe(re, lvls)
         # per-draw values by level (an individual can carry several levels)
         level_draws = if is_mcmc
             [
@@ -1286,7 +1294,7 @@ function plot_random_effect_standardized(
         )
         show_comp = length(value_cols) > 1
         lvls_use = [lvl for lvl in lvls if haskey(ebe_map, lvl)]
-        isempty(lvls_use) && (lvls_use = collect(keys(ebe_map)))
+        isempty(lvls_use) && _re_warn_no_ebe(re, lvls)
         for (ci, comp_name) in enumerate(value_cols)
             zvals = Float64[]
             for lvl in lvls_use
@@ -1411,7 +1419,7 @@ function plot_random_effect_standardized_scatter(
         )
         show_comp = length(value_cols) > 1
         lvls_use = [lvl for lvl in lvls if haskey(ebe_map, lvl)]
-        isempty(lvls_use) && (lvls_use = collect(keys(ebe_map)))
+        isempty(lvls_use) && _re_warn_no_ebe(re, lvls)
 
         for (ci, comp_name) in enumerate(value_cols)
             xs = Float64[]

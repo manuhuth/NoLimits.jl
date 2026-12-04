@@ -263,6 +263,20 @@ end
 
     p_std = plot_random_effect_standardized(res)
     @test p_std !== nothing
+
+    # Selecting only the fixed level gives a placeholder, not the other levels' EBEs.
+    for (f, msg) in (
+            (plot_random_effects_scatter, r"No random-effect scatters"),
+            (plot_random_effect_distributions, r"No random-effect distributions"),
+            (plot_random_effect_standardized_scatter, r"No standardized random effects"),
+        )
+        @test_logs (:warn, r"none of the selected levels has an EBE") (:warn, msg) match_mode = :any f(
+            res; levels = [:B]
+        )
+        @test_logs (:warn, r"none of the selected levels has an EBE") (:warn, msg) match_mode = :any f(
+            res; individuals_idx = 2
+        )
+    end
 end
 
 @testset "plot_random_effects Laplace multivariate Normal RE" begin
