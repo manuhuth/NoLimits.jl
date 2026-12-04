@@ -1629,6 +1629,15 @@ end
             ComponentArray(a = 0.2, σ = log(1000.0), ω = log(0.35))
         )
     )
+    # A restart at the estimate moves nothing; a large residual SD does not flag ω.
+    θ_opt = ComponentArray(a = 0.2, σ = log(1.0e4), ω = log(0.3))
+    @test isempty(NL._postfit_param_problems(dm, θ_opt, θ_opt))
+    @test !isempty(
+        NL._postfit_param_problems(
+            dm, ComponentArray(a = 0.2, σ = 0.0, ω = log(1.0e-6)),
+            ComponentArray(a = 1.5, σ = log(1.0e4), ω = log(1.0e-6))
+        )
+    )
 
     # Data far from the start scale: the fit stopped on a flat ridge (F08).
     df_big = copy(df)

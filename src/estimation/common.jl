@@ -4403,7 +4403,13 @@ function _postfit_param_problems(dm::DataModel, θt_start, θt_hat)
             t1 = getproperty(θt_hat, n)
             others = [getproperty(θt_hat, m) for m in log_scalars if m != n && !(m in re_syms)]
             isempty(others) && continue
-            if abs(t1 - t0) < 1.0e-3 && t1 < maximum(others) + log(1.0e-3)
+            # A start at the optimum (a restart from the estimate) moves no parameter.
+            moved = any(
+                m -> m != n &&
+                    maximum(abs, getproperty(θt_hat, m) .- getproperty(θt_start, m); init = 0.0) >= 1.0e-3,
+                free
+            )
+            if moved && abs(t1 - t0) < 1.0e-3 && t1 < maximum(others) + log(1.0e-3)
                 push!(problems, "the random-effect scale $(n) = $(round(exp(t1); sigdigits = 3)) stayed at its start value, far below the other scale parameters; a start near zero is a stationary point of the marginal likelihood, so restart with a larger $(n)")
             end
         end
