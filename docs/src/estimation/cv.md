@@ -29,7 +29,7 @@ For models with random effects, two separate modes control prediction for seen a
 
 **`unseen_re_mode`** - individuals absent from training (only possible with `kind=:id`):
 
-- `:mean` (default) - set the random effect to the prior mean (zero for zero-mean priors). This is the marginal population prediction.
+- `:mean` (default) - set the random effect to the prior mean (zero for zero-mean priors). This is the typical-individual prediction `p(y | b = E[b])`, not the marginal likelihood `∫ p(y | b) p(b) db`; use `:montecarlo` for the marginal.
 - `:montecarlo` - draw `n_mc_samples` samples from the RE prior `p(b | θ̂)` and aggregate them the same way as `:conditional`, giving the per-individual joint predictive marginal log-likelihood.
 
 ## Usage
@@ -187,22 +187,27 @@ os = get_obs_scores(res_cv)
 println(first(os, 5))
 ```
 
-## Example: ID-Wise CV with Conditional MC for Seen Subjects
+## Example: ID-Wise CV with Monte Carlo Marginalization for Unseen Subjects
 
-When `kind=:id`, some subjects are entirely absent from training. The defaults
-use the prior mean for unseen subjects. To instead marginalize over 50 draws
-from the conditional posterior for seen subjects:
+When `kind=:id`, every held-out subject is absent from training. The default
+plugs in the prior mean of the random effects for these subjects. To instead
+marginalize over 50 draws from the random-effect prior:
 
 ```julia
 cv = cross_validate(dm, 3; kind=:id, rng=MersenneTwister(1))
 
 res_cv = fit_cv(cv, NoLimits.Laplace();
-    seen_re_mode   = :conditional,
-    unseen_re_mode = :mean,
+    unseen_re_mode = :montecarlo,
     n_mc_samples   = 50,
     rng            = MersenneTwister(2),
 )
 ```
+
+Whether a random effect counts as seen is decided per grouping level. In this
+model `η` is grouped by `:ID`, so under `kind=:id` no held-out level occurs in
+training and `seen_re_mode` has no effect. It matters only for random effects
+grouped by another column (for example a site) whose level also occurs in the
+training folds.
 
 ## Example: Comparing Models with a User-Supplied Loss
 

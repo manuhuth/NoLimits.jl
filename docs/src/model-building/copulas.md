@@ -49,9 +49,9 @@ Estimation works with `Laplace`, `GHQuadrature`, `Pooled`, `MCMC` and the other 
 - `Pooled` plugs the random effect in at its mean. A copula never shifts its marginals, so the marginal means are the exact plug-in value; `get_notes(res).plugin.D` reports `:mean` rather than a Monte Carlo fallback.
 - `get_random_effects` returns one column per dimension, here `D_1` and `D_2`.
 
-### Simulating and Recovering the Parameters
+### Simulating from the Model and Fitting It
 
-The quickest check that a copula random effect is wired up correctly is to simulate from the model at known values and fit the result back. Declare the model at the values you want to treat as truth, build a `DataModel` over a template frame with the intended design, and let `simulate_data_model` return a new `DataModel` carrying simulated outcomes:
+A quick check that a copula random effect is wired up correctly is to simulate from the model at known values and fit the result back. Declare the model at the values you want to treat as truth, build a `DataModel` over a template frame with the intended design, and let `simulate_data_model` return a new `DataModel` carrying simulated outcomes:
 
 ```julia
 truth_model = @Model begin
@@ -89,15 +89,16 @@ res = fit_model(dm_sim, NoLimits.Laplace())
 NoLimits.get_params(res; scale=:untransformed)
 ```
 
-The template's `y` column is a placeholder; only its type and the design columns matter, since `simulate_data_model` overwrites it. With 150 subjects at six time points this fit takes roughly a minute and recovers the fixed effects:
+The template's `y` column is a placeholder; only its type and the design columns matter, since `simulate_data_model` overwrites it. With 150 subjects at six time points this fit takes roughly a minute and returns:
 
 | parameter | truth | estimate |
 |---|---|---|
-| `mu1` | 0.8 | 0.85 |
-| `mu2` | -0.5 | -0.552 |
-| `s` | 0.4 | 0.408 |
+| `mu1` | 0.8 | 0.783 |
+| `mu2` | -0.5 | -0.509 |
+| `mu1 + 0.5 * mu2` | 0.55 | 0.528 |
+| `s` | 0.4 | 0.392 |
 
-Two things to keep in mind when reading a recovery run like this. The marginal locations `mu1` and `mu2` enter the outcome only through the combination `D[1] + 0.5 * D[2]`, so they are identified through the random-effect distribution rather than the mean response, and they need a decent number of subjects before they sharpen up; the gap above is sampling noise at 150 subjects, not bias. And the Clayton dependence parameter is held fixed at 3.0 here. To estimate it, declare it as a fixed effect on the log scale and pass it into the copula, as `thc` does in the next section.
+Two things to keep in mind when reading this fit. A copula does not depend on the locations of its marginals, so `D = (mu1, mu2) + D0` with `D0` free of `mu1` and `mu2`, and the outcome `Normal(D[1] + 0.5 * D[2], s)` depends on the two locations only through `mu1 + 0.5 * mu2`. The likelihood is constant along the line on which this combination is fixed, so `mu1` and `mu2` are not identified separately at any number of subjects: the fit returns one point on that line, and which point depends on the start values. Only `mu1 + 0.5 * mu2` and `s` are estimated. To identify both locations, fix one of them or let `D[1]` and `D[2]` enter separate outcomes. Second, the Clayton dependence parameter is held fixed at 3.0 here. To estimate it, declare it as a fixed effect on the log scale and pass it into the copula, as `thc` does in the next section.
 
 ## Copula as an Outcome Distribution
 

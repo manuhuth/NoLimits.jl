@@ -329,11 +329,10 @@ res_threads = fit_model(dm, NoLimits.Laplace(); serialization=EnsembleThreads())
 ```
 
 !!! note "Bit-reproducibility"
-    On models whose random effects enter nonlinearly, the threaded objective can differ
-    from the serial one by roughly `1e-9` relative, because the thread schedule perturbs
-    the empirical-Bayes modes and the outer optimizer then walks a marginally different
-    path. Estimates and standard errors are unaffected at any practically relevant
-    precision, but a bit-identical rerun requires `serialization = EnsembleSerial()`.
+    Threaded and serial fits are bitwise identical. Each batch has its own cache slot and
+    random-number stream, results are stored by batch index, and the objective and gradient
+    are summed in batch order after the threaded loop, so the thread schedule does not change
+    the order of floating-point operations.
 
 ## Bounds and BlackBoxOptim
 

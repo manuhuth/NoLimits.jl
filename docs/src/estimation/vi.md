@@ -96,7 +96,7 @@ A key that is not one of the keys above but is within two edits of one (for exam
 - `ode_args`, `ode_kwargs`
 - `serialization`
 - `rng`
-- `theta_0_untransformed` (currently only relevant when custom `q_init` uses it)
+- `theta_0_untransformed` (centres the default variational family on this start; ignored, with only a debug message, when `turing_kwargs` provides `q_init`, so a `Multistart` over `VI` with a custom `q_init` starts every run from the same `q_init`)
 - `store_data_model`
 
 Not supported:

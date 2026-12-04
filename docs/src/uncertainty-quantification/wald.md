@@ -102,16 +102,18 @@ end
 
 ### Choosing `n_draws`
 
-The `n_draws` parameter controls the number of Monte Carlo samples drawn from the Wald Gaussian approximation. These draws are used for draw-based summaries (accessible via `get_uq_draws`) and for the parts of the natural-scale covariance matrix that have no closed form. Intervals and the natural-scale variances and covariances of identity- and log-scale coordinates are computed in closed form and do not depend on `n_draws` or on the seed.
+The `n_draws` parameter controls the number of Monte Carlo samples drawn from the Wald Gaussian approximation. These draws are used for draw-based summaries (accessible via `get_uq_draws`) and for the parts of the natural-scale covariance matrix that have no closed form. Intervals of identity-, log- and logit-scale coordinates, and the natural-scale variances and covariances of identity- and log-scale coordinates, are computed in closed form and do not depend on `n_draws` or on the seed. Natural-scale intervals of structured parameters (`ProbabilityVector`, `DiscreteTransitionMatrix`, `ContinuousTransitionMatrix`, `RealPSDMatrix`) are quantiles of the draws.
 
 Importantly, `n_draws` does not affect the transformed-scale covariance matrix itself (`get_uq_vcov(...; scale=:transformed)`), which is derived directly from the Hessian or sandwich calculation.
 
 Guidelines for setting `n_draws`:
 
-- **Lower values** (e.g., a few hundred): faster computation, but with greater Monte Carlo variability in the resulting intervals.
-- **Higher values** (e.g., several thousand): more stable interval estimates at the cost of additional computation.
+- **Lower values** (e.g., a few hundred): faster computation, but with greater Monte Carlo variability in the draw-based quantities (intervals of structured parameters, natural-scale variances of logit-scale and structured coordinates, `get_uq_draws`, density plots).
+- **Higher values** (e.g., several thousand): more stable draw-based quantities at the cost of additional computation.
 
-The value `n_draws=800` used in examples above represents a practical middle ground for interactive exploration. For final reporting, it is advisable to increase `n_draws` and verify stability by rerunning with a different `rng` seed.
+A model whose free parameters are all identity-, log- or logit-scale scalars has intervals that do not change with `n_draws`.
+
+The value `n_draws=800` used in examples above represents a practical middle ground for interactive exploration. For final reporting with structured parameters, it is advisable to increase `n_draws` and verify stability by rerunning with a different `rng` seed.
 
 For density visualization via `plot_uq_distributions`, the distinction between closed-form and draw-based densities becomes relevant:
 
