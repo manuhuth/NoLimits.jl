@@ -133,6 +133,40 @@ end
         end
     end
 
+    @testset "High-order GH rules keep every node with its exact weight" begin
+        # closed form log w_k = log n! - 2 log n - 2 log|He_{n-1}(x_k)| in BigFloat
+        function he_prev(n, x)
+            p0, p1 = one(x), x
+            for k in 1:(n - 2)
+                p0, p1 = p1, x * p1 - k * p0
+            end
+            return n == 1 ? p0 : p1
+        end
+        setprecision(BigFloat, 256) do
+            for n in (54, 63, 95, 127)
+                x, lw = _gh_rule(n)
+                @test all(isfinite, lw)
+                @test NoLimits.n_ghq_points(1, n) == n
+                exact = [
+                    Float64(
+                        sum(log, big.(1:n)) - 2 * log(big(n)) -
+                            2 * log(abs(he_prev(n, big(xk))))
+                    ) for xk in x
+                ]
+                @test maximum(abs.(lw .- exact)) < 1.0e-9
+            end
+        end
+    end
+
+    @testset "Odd GH rules have an exact zero node; sparse grids merge it" begin
+        for n in (3, 5, 7, 9)
+            @test _gh_rule(n)[1][(n + 1) ÷ 2] === 0.0
+        end
+        @test size(build_sparse_grid(2, 3).nodes, 2) == 13
+        @test size(build_sparse_grid(3, 5).nodes, 2) == 165
+        @test size(build_sparse_grid(4, 5).nodes, 2) == 385
+    end
+
     # ----------------------------------------------------------
     # 1D sparse grid at level=1 and level=2
     # ----------------------------------------------------------

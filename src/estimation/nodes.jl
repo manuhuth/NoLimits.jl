@@ -83,8 +83,9 @@ end
 """
     _gh_rule(n::Int) -> (nodes::Vector{Float64}, logweights::Vector{Float64})
 
-Compute `n`-point Gauss-Hermite quadrature in the probabilist's convention via
-the Golub-Welsch (Jacobi matrix eigenvalue) method.
+Compute `n`-point Gauss-Hermite quadrature in the probabilist's convention: nodes
+are the Jacobi matrix eigenvalues (Golub-Welsch), log-weights come from the
+Christoffel function, so they stay finite for every node.
 
 Convention: ∫ f(x) N(x; 0, 1) dx ≈ Σ exp(logweights[k]) * f(nodes[k])
 Weights sum to 1.0 exactly (log weights sum to log(1) = 0 approximately).
@@ -96,27 +97,36 @@ function _gh_rule(n::Int)
         return [0.0], [0.0]  # node=0, logweight=log(1)=0
     end
 
-    # Jacobi tridiagonal matrix for physicist's GH
-    β = [sqrt(i / 2.0) for i in 1:(n - 1)]
-    J = SymTridiagonal(zeros(n), β)
+    # Nodes: eigenvalues of the Jacobi matrix of the probabilist's Hermite polynomials.
+    J = SymTridiagonal(zeros(n), [sqrt(Float64(i)) for i in 1:(n - 1)])
+    x = sort(eigvals(J))
+    # Exact antisymmetry: the middle node of an odd rule is exactly 0, so the Smolyak
+    # deduplication merges the zero node shared by rules of different orders.
+    x = (x .- reverse(x)) ./ 2
+    # Weights from the Christoffel function, not from eigenvectors: the first eigenvector
+    # component of an outer node is below the eigensolver's accuracy and comes back as 0
+    # from n = 54 on (log-weight -Inf, node dropped).
+    lw = [_gh_logweight(xk, n) for xk in x]
+    m = maximum(lw)
+    lw .-= m + log(sum(v -> exp(v - m), lw))
+    return x, lw
+end
 
-    # Eigendecomposition — eigenvectors columns of vecs, eigenvalues = physicist nodes
-    F = eigen(J)
-    x_phys = F.values
-    vecs = F.vectors
-
-    # Physicist weights: w_k^phys = sqrt(π) * vecs[1,k]^2
-    w_phys = sqrt(π) .* vecs[1, :] .^ 2
-
-    # Convert to probabilist's convention:
-    #   nodes_prob = sqrt(2) * x_phys
-    #   w_prob = w_phys / sqrt(π)   (so they sum to 1)
-    nodes_prob = sqrt(2.0) .* x_phys
-    w_prob = w_phys ./ sqrt(π)
-
-    # Sort by node value (ascending)
-    ord = sortperm(nodes_prob)
-    return nodes_prob[ord], log.(w_prob[ord])
+# log w = -log Σ_{j<n} p_j(x)², p_j the orthonormal probabilist's Hermite polynomials,
+# rescaled on the fly so that large |x| and n cannot overflow.
+function _gh_logweight(x::Float64, n::Int)
+    p_prev, p, s, logscale = 0.0, 1.0, 1.0, 0.0
+    for j in 1:(n - 1)
+        p_prev, p = p, (x * p - sqrt(Float64(j - 1)) * p_prev) / sqrt(Float64(j))
+        s += p^2
+        if abs(p) > 1.0e100
+            p_prev *= 1.0e-100
+            p *= 1.0e-100
+            s *= 1.0e-200
+            logscale += 100 * log(10.0)
+        end
+    end
+    return -(log(s) + 2 * logscale)
 end
 
 # Prior mean at which FOCE freezes dispersion parameters. Distributions defines no `mean` for
