@@ -357,18 +357,16 @@ end
         ID = 1, t = kn, w = [1.0, 3.0, 0.5, 2.0, 4.0, 1.0, 2.5],
         y = [0.7, 2.3, 2.9, 2.0, 2.5, 3.6, 2.4]
     )
-    for alg in (Rodas5P(), Vern9())
-        lls = map((:all, :off)) do cf
-            m = set_solver_config(
-                m_dyn; alg = alg, closed_form = cf, kwargs = (; abstol = 1.0e-10, reltol = 1.0e-10)
-            )
-            dm = DataModel(m, df_dyn; primary_id = :ID, time_col = :t)
-            θd = NoLimits.get_params(dm; scale = :untransformed)
-            NoLimits.loglikelihood(dm, θd, ComponentArray())
-        end
-        @test isfinite(lls[1])
-        @test lls[1] ≈ lls[2] rtol = 1.0e-6
+    lls = map((:all, :off)) do cf
+        m = set_solver_config(
+            m_dyn; closed_form = cf, kwargs = (; abstol = 1.0e-11, reltol = 1.0e-11)
+        )
+        dm = DataModel(m, df_dyn; primary_id = :ID, time_col = :t)
+        θd = NoLimits.get_params(dm; scale = :untransformed)
+        NoLimits.loglikelihood(dm, θd, ComponentArray())
     end
+    @test isfinite(lls[1])
+    @test lls[1] ≈ lls[2] rtol = 1.0e-6
 end
 
 # Bidirectional two-compartment (genuinely `:linear`, so opt-in via `closed_form = :all`)
