@@ -121,21 +121,41 @@ end
 
 # Fit-time `lb`/`ub` overrides and `ignore_model_bounds` are part of the estimator's
 # contract, so the profile must scan the domain the estimate came from, not the declared
-# model box (#340). Methods without those options keep the model bounds.
-function _profile_effective_bounds(method, free_names, lb_full, ub_full)
+# model box (#340). Methods without those options keep the model bounds. The bound is
+# resolved as the fit resolved it: a NamedTuple/ComponentArray names only some parameters,
+# and a plain vector is ordered over the fit's free parameters (fit-time `constants`), which
+# can differ from the UQ free set.
+function _profile_effective_bounds(
+        fe, method, free_names, lb_full, ub_full;
+        fit_constants = NamedTuple()
+    )
     (hasproperty(method, :lb) && hasproperty(method, :ub)) || return (lb_full, ub_full)
     n = length(lb_full)
     ignore = hasproperty(method, :ignore_model_bounds) && method.ignore_model_bounds
-    fb_lo = ignore ? fill(-Inf, n) : lb_full
-    fb_hi = ignore ? fill(Inf, n) : ub_full
-    resolve = function (bound, fallback)
-        bound === nothing && return fallback
+    lower_t, upper_t = get_bounds_transformed(fe)
+    names_all = collect(get_names(fe))
+    resolve = function (bound, decl_t, inf, fallback)
+        bound === nothing && return ignore ? fill(inf, n) : fallback
         bound isa Number && return fill(Float64(bound), n)
-        b = bound isa NamedTuple ? ComponentArray(bound) : bound
-        v = b isa ComponentArray ? collect(_ca_subset(b, free_names)) : collect(bound)
-        return length(v) == n ? Float64.(v) : fallback
+        base = ComponentArray(
+            ignore ? fill(inf, length(decl_t)) : float.(collect(decl_t)), getaxes(decl_t)
+        )
+        if bound isa NamedTuple || bound isa ComponentArray
+            base = _merge_named_bound(fe, bound, base, names_all, "lb/ub", "compute_uq")
+        else
+            v = collect(bound)
+            fit_free = [k for k in names_all if !(fit_constants isa NamedTuple && haskey(fit_constants, k))]
+            layout = findfirst(ns -> length(_ca_subset(base, ns)) == length(v), (fit_free, names_all))
+            layout === nothing && return length(v) == n ? Float64.(v) : fallback
+            ns = (fit_free, names_all)[layout]
+            sub = ComponentArray(Float64.(v), getaxes(_ca_subset(base, ns)))
+            for k in ns
+                setproperty!(base, k, getproperty(sub, k))
+            end
+        end
+        return _coords_on_transformed_layout(fe, base, collect(free_names); natural = false)
     end
-    return (resolve(method.lb, fb_lo), resolve(method.ub, fb_hi))
+    return (resolve(method.lb, lower_t, -Inf, lb_full), resolve(method.ub, upper_t, Inf, ub_full))
 end
 
 function _build_uq_obj_no_re(
@@ -410,9 +430,10 @@ function _compute_uq_profile(
 
     lower_t, upper_t = get_bounds_transformed(fe)
     lb_full, ub_full = _profile_effective_bounds(
-        get_method(res), free_names,
+        fe, get_method(res), free_names,
         _coords_on_transformed_layout(fe, lower_t, free_names; natural = false),
-        _coords_on_transformed_layout(fe, upper_t, free_names; natural = false)
+        _coords_on_transformed_layout(fe, upper_t, free_names; natural = false);
+        fit_constants = _fit_kw(res, :constants, NamedTuple())
     )
     lb_coords = lb_full[active_idx]
     ub_coords = ub_full[active_idx]
