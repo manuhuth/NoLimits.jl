@@ -519,6 +519,38 @@ end
     @test_throws ErrorException NoLimits._validate_cv_loss(cv, d -> 0.0)
 end
 
+# Observation folds hide a held-out outcome but keep its row as a knot of the dynamic
+# covariate the scoring model interpolates.
+@testset "fit_cv observation-wise + dynamic covariate: training keeps held-out covariate rows" begin
+    model = @Model begin
+        @fixedEffects begin
+            a = RealNumber(0.0)
+            σ = RealNumber(0.5, scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+            u = DynamicCovariate()
+        end
+        @formulas begin
+            y ~ Normal(a + u(t), σ)
+        end
+    end
+    df = DataFrame(
+        ID = repeat(1:3, inner = 3), t = repeat([0.0, 1.0, 2.0], 3),
+        u = repeat([0.0, 2.0, -1.0], 3), y = 0.3 .* randn(MersenneTwister(4), 9)
+    )
+    dm = DataModel(model, df; primary_id = :ID, time_col = :t, t0 = 0.0)
+    cv = cross_validate(dm, 3; kind = :observation, rng = MersenneTwister(5))
+    rows = sort(unique(vcat(cv.train_rows[1], cv.test_rows[1])))
+    df_train = NoLimits.get_df(NoLimits._cv_train_dm(cv, 1, rows))
+    @test nrow(df_train) == length(rows)
+    @test df_train.u == df.u[rows]
+    @test count(ismissing, df_train.y) == length(setdiff(cv.test_rows[1], cv.train_rows[1]))
+    res = fit_cv(cv, NoLimits.MLE(; optim_kwargs = (; maxiters = 20)))
+    @test nrow(res.obs_scores) == nrow(df)
+    @test all(isfinite, res.obs_scores[!, :loglikelihood])
+end
+
 # t0 = nothing lets every fold re-derive the integration start from its own rows, so an
 # observation split would fit and score with different initial-condition times (#304).
 @testset "cross_validate observation-wise: ODE with t0 = nothing is refused" begin

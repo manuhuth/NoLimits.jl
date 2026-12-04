@@ -117,10 +117,14 @@ end
 
 # Observation folds of sequential (HMM) outcomes keep the held-out rows with their
 # outcomes missing: deleting them would make the filter treat the remaining rows as
-# consecutive steps, unlike the scoring model.
+# consecutive steps, unlike the scoring model. Dynamic covariates need the same: the
+# held-out rows are knots of the interpolated input the scoring model integrates.
 function _cv_train_dm(cv_spec::CVSpec, f::Int, eval_rows::Vector{Int})
     dm_ref = cv_spec.dm
-    if cv_spec.kind != :observation || isempty(_saem_hmm_outcome_names(dm_ref))
+    if cv_spec.kind != :observation || (
+            isempty(_saem_hmm_outcome_names(dm_ref)) &&
+                isempty(get_covariates(get_model(dm_ref)).dynamic)
+        )
         return _rebuild_dm(dm_ref, cv_spec.train_rows[f])
     end
     df = get_df(dm_ref)[eval_rows, :]
