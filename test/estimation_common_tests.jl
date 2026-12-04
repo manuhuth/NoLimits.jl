@@ -961,6 +961,20 @@ end
     # FOCEI dispatches on a fixed family whitelist for its Fisher-information
     # surrogate, so it rejects censored outcomes by design rather than silently.
     @test_throws ErrorException fit_model(dm, NoLimits.FOCEI())
+
+    # Truncation at ±Inf or at a support edge: Distributions' normalizer has NaN Dual
+    # partials in the scale, which left the scale of a truncated outcome at its start value.
+    for (mk, mref, x) in (
+            (s -> truncated(Normal(1.0, s), -Inf, 2.0), s -> truncated(Normal(1.0, s); upper = 2.0), 0.5),
+            (s -> truncated(Normal(1.0, s), 0.0, Inf), s -> truncated(Normal(1.0, s); lower = 0.0), 0.5),
+            (s -> truncated(LogNormal(0.0, s), 0.0, 5.0), s -> truncated(LogNormal(0.0, s); upper = 5.0), 1.2),
+            (s -> truncated(Exponential(s), 0.0, 5.0), s -> truncated(Exponential(s); upper = 5.0), 1.2),
+        )
+        f = s -> NoLimits._accum_obs_col(zero(s), (; y = mk(s)), (; y = [x]), :y, 1)
+        fref = s -> logpdf(mref(s), x)
+        @test f(0.8) ≈ fref(0.8)
+        @test ForwardDiff.derivative(f, 0.8) ≈ ForwardDiff.derivative(fref, 0.8)
+    end
 end
 
 # Invalid iteration/chain/sample counts used to construct fine and fail deep inside the

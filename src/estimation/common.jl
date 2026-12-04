@@ -4816,7 +4816,7 @@ end
 
 # Per-column observation accumulation shared by the non-HMM row loops. Fetches y
 # for `col`, skips missing (ll unchanged), evaluates the logpdf via the
-# `_fast_logpdf`-then-`logpdf` fallback, and guards finiteness — returning the
+# `_fast_logpdf`-then-`_logpdf_ad` fallback, and guards finiteness — returning the
 # updated ll or `T(-Inf)` as a non-finite sentinel the caller propagates.
 # @inline keeps static dispatch (no boxing) so callers match the hand-inlined path.
 @inline function _accum_obs_col(ll::T, obs, obs_series, col, i) where {T}
@@ -4827,7 +4827,7 @@ end
     v = _fast_logpdf(dist, yv)
     if v === nothing
         v = try
-            logpdf(dist, yv)
+            _logpdf_ad(dist, yv)
         catch e
             # A partially observed vector reaching a distribution with no method for it
             # (e.g. `MvNormal`, unlike HMM emissions) throws here instead of silently
@@ -5179,13 +5179,14 @@ end
 # Enzyme reverse then drops the off-diagonal covariance gradient (#371).
 @inline _logpdf_ad(dist, x) = logpdf(dist, x)
 # Distributions' normalizer of a truncation at ±Inf has NaN partials for a Dual scale
-# ((Inf - μ) / σ); a one-sided truncation only needs the finite bound.
+# ((Inf - μ) / σ), and likewise at a support edge (log(0) at 0 for LogNormal); such a
+# bound truncates nothing, so only the other bound enters the normalizer.
 function _logpdf_ad(d::Truncated{<:ContinuousUnivariateDistribution}, x::Real)
     lo, hi = d.lower, d.upper
-    lo_inf = lo === nothing || isinf(lo)
-    hi_inf = hi === nothing || isinf(hi)
-    insupport(d, x) || return logpdf(d, x)
     d0 = d.untruncated
+    lo_inf = lo === nothing || isinf(lo) || lo <= minimum(d0)
+    hi_inf = hi === nothing || isinf(hi) || hi >= maximum(d0)
+    insupport(d, x) || return logpdf(d, x)
     lo_inf && hi_inf && return logpdf(d0, x)
     (lo_inf || hi_inf) || return logpdf(d, x)
     return logpdf(d0, x) - (lo_inf ? logcdf(d0, hi) : logccdf(d0, lo))
