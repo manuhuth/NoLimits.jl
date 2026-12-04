@@ -171,10 +171,11 @@ end
 
 # A time before the integration start (e.g. `x(t - τ)` with a parameter offset) would
 # extrapolate the interpolant; DomainError scores the objective -Inf during fitting.
+# Primal comparison: ForwardDiff orders `Dual(t0, -1) < t0` by its partials.
 @inline function _de_check_after_start(sol, t)
     t0 = _de_start_time(sol)
     t0 === nothing && return nothing
-    t < t0 && _de_before_start(t, t0)
+    _primal(t) < t0 && _de_before_start(t, t0)
     return nothing
 end
 _de_start_time(sol::SciMLBase.AbstractODESolution) = first(sol.prob.tspan)

@@ -3912,6 +3912,9 @@ mutable struct _LLCache{H, M, S, A, O, K, P, V, SA, EC, SL}
     # state layout as a type (`Val(layout)`) for vector-valued states, `nothing` otherwise:
     # the RHS then indexes with compile-time constants (type-stable, Enzyme-friendly)
     state_layout::SL
+    # `false` when formulas read states at parameter-dependent times (`x(t - τ)`): the
+    # time partials refer to inputs that dual compression drops
+    dual_compress::Bool
     # FOCE log-joint (#457): the Laplace-family log f takes each outcome's dispersion at the
     # random-effects prior mean (`_foce_data_logf`, focei.jl); set by `_with_foce`
     foce::Bool
@@ -4644,7 +4647,8 @@ function _ll_solve_de(dm::DataModel, idx::Int, θ, η_ind, cache::_LLCache, pre)
         end
         reset = events === nothing ? nothing :
             _CrossingReset((), Base.RefValue{Bool}[], (), events)
-        cmp = _layout_dual_free(layout) ? _ode_dual_compress(u0_T, p_flat) : nothing
+        cmp = cache.dual_compress && _layout_dual_free(layout) ?
+            _ode_dual_compress(u0_T, p_flat) : nothing
         cmp === nothing || return _ll_solve_compressed(
             cache, prob, cmp..., reset, get_de_accessors_builder(get_de(model)), compiled;
             eager = eager
@@ -5313,8 +5317,17 @@ function _build_ll_cache_single(
         event_cbs,
         get_closed_form_plan(dm),
         _de_static_layout(_dm_state_layout_vec(dm)),
+        !_dm_time_offsets_dynamic(dm),
         false
     )
+end
+
+function _dm_time_offsets_dynamic(dm::DataModel)
+    de = get_de(get_model(dm))
+    de === nothing && return false
+    return get_formulas_time_offsets(
+        get_formulas(get_model(dm)), get_de_states(de), get_de_signals(de)
+    )[2]
 end
 
 function _build_fit_saveat_cache(dm::DataModel, force_saveat::Bool)

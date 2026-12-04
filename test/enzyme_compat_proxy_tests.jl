@@ -289,6 +289,11 @@ end
     @test NoLimits._de_state_at(sol, 1, 0.0) == sol.u[1][1]
     # off-grid falls back to interpolation
     @test isapprox(NoLimits._de_state_at(sol, 1, 0.25), sol(0.25; idxs = 1); rtol = 1.0e-12)
+    # A dual time at the start with a negative partial (`x(t - τ)` at t - τ = t0) is valid.
+    yd = NoLimits._de_state_at(sol, 1, ForwardDiff.Dual(0.0, -1.0))
+    @test ForwardDiff.value(yd) ≈ sol.u[1][1] rtol = 1.0e-12
+    @test ForwardDiff.partials(yd)[1] ≈ -sol(0.0, Val{1}; idxs = 1) rtol = 1.0e-8
+    @test_throws DomainError NoLimits._de_state_at(sol, 1, ForwardDiff.Dual(-1.0e-3, -1.0))
 end
 
 @testset "_logpdf_re_static ≡ dynamic logpdf dispatch" begin

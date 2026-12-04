@@ -242,6 +242,47 @@ end
         collect(θv)
     )
     @test all(isfinite, g)
+
+    # A parameter time offset `x1(t - τ)`: `saveat_mode = :auto` resolves to `:dense`,
+    # and ForwardDiff keeps the time partials on the numerical path.
+    lag_model = @Model begin
+        @fixedEffects begin
+            k = RealNumber(0.5; scale = :log)
+            τ = RealNumber(0.3)
+            σ = RealNumber(0.2; scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @DifferentialEquation begin
+            D(x1) ~ -k * x1
+        end
+        @initialDE begin
+            x1 = 5.0
+        end
+        @formulas begin
+            y ~ Normal(x1(t - τ), σ)
+        end
+    end
+    tt = [0.5, 1.0, 2.0, 3.0, 5.0]
+    yy = [4.4, 3.6, 2.1, 1.35, 0.45]
+    df_lag = DataFrame(ID = 1, t = tt, y = yy)
+    ll_an(v) = sum(logpdf(Normal(5.0 * exp(-v[1] * (s - v[2])), v[3]), y) for (s, y) in zip(tt, yy))
+    v0 = [0.5, 0.3, 0.2]
+    g_an = ForwardDiff.gradient(ll_an, v0)
+    for cf in (:off, :auto)
+        m = set_solver_config(
+            lag_model; saveat_mode = :auto, closed_form = cf,
+            kwargs = (; abstol = 1.0e-10, reltol = 1.0e-10)
+        )
+        dm_lag = DataModel(m, df_lag; primary_id = :ID, time_col = :t)
+        @test get_individual(dm_lag, 1).saveat === nothing
+        θl = NoLimits.get_params(dm_lag; scale = :untransformed)
+        f = v -> NoLimits.loglikelihood(dm_lag, ComponentArray(v, getaxes(θl)), ComponentArray())
+        @test f(v0) ≈ ll_an(v0) rtol = 1.0e-7
+        @test ForwardDiff.gradient(f, v0) ≈ g_an rtol = 1.0e-6
+        @test ForwardDiff.derivative(τ -> f([0.5, τ, 0.2]), 0.3) ≈ g_an[2] rtol = 1.0e-6
+    end
 end
 
 @testset "DataModel ODE logpdf with covariate interpolation" begin
