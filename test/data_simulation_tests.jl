@@ -50,6 +50,9 @@ using OrdinaryDiffEq
     @test length(unique(sim.η[sim.SITE .== :A])) == 1
     @test length(unique(sim.η[sim.SITE .== :B])) == 1
     @test any(sim.y .!= df.y)
+    # `rng` must be an AbstractRNG; a seed is refused at the keyword.
+    @test_throws TypeError simulate_data(dm; rng = 1)
+    @test_throws TypeError simulate_data(dm; rng = nothing)
 end
 
 # Shared scalar-RE model for the events/simulate_data_model/threading testsets.
@@ -140,6 +143,7 @@ end
 
     @test dm_sim isa DataModel
     @test length(get_individuals(dm_sim)) == length(get_individuals(dm))
+    @test_throws TypeError simulate_data_model(dm; rng = 1)
 end
 
 @testset "simulate_data complex model (NN/SoftTree/NPF, multi-RE, helpers)" begin

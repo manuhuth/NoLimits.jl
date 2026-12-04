@@ -347,7 +347,7 @@ are left unchanged.
 A copy of `dm.df` with simulated observation values.
 """
 function simulate_data(
-        dm::DataModel; rng = Random.default_rng(),
+        dm::DataModel; rng::AbstractRNG = Random.default_rng(),
         replace_missings::Bool = false,
         serialization::SciMLBase.EnsembleAlgorithm = EnsembleSerial(),
         theta_untransformed = nothing
@@ -408,7 +408,7 @@ Calls [`simulate_data`](@ref) and constructs a fresh `DataModel` from the result
   the natural scale. Forwarded to [`simulate_data`](@ref).
 """
 function simulate_data_model(
-        dm::DataModel; rng = Random.default_rng(),
+        dm::DataModel; rng::AbstractRNG = Random.default_rng(),
         replace_missings::Bool = false,
         serialization::SciMLBase.EnsembleAlgorithm = dm.config.serialization,
         theta_untransformed = nothing
