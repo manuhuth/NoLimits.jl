@@ -53,7 +53,8 @@ A supplied `dm` takes precedence over the saved `DataFrame`. Use the DataModel f
 `save_fit` and `load_fit` work identically for `MultistartFitResult`. All individual run results are preserved.
 
 ```julia
-res_ms = fit_model(dm, ms, NoLimits.Laplace())
+ms = NoLimits.Multistart(n_draws_requested=10, n_draws_used=4)
+res_ms = fit_model(ms, dm, NoLimits.Laplace())
 save_fit("multistart.jld2", res_ms; include_data=true)
 
 # --- new Julia session ---
