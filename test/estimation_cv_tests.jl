@@ -405,6 +405,17 @@ end
     )
     @test nrow(res.obs_scores) == 18
     @test all(isfinite, res.obs_scores[!, :loglikelihood])
+    # The held-out pinned individual is scored at its pinned value, not the prior mean.
+    for kw in ((;), (; unseen_re_mode = :montecarlo, n_mc_samples = 3))
+        r = fit_cv(
+            cv, NoLimits.Laplace(; optim_kwargs = (; maxiters = 10));
+            constants_re = (; η = Dict(1 => 0.5)), store_results = true, kw...
+        )
+        os = r.obs_scores[r.obs_scores.individual .== 1, :]
+        θ = NoLimits.get_params(r.fold_results[only(unique(os.fold))].fit_result; scale = :untransformed)
+        @test nrow(os) == 3
+        @test all(≈(θ.a + 0.5; atol = 1.0e-10), os.predicted_mean)
+    end
     @test_throws ErrorException fit_cv(
         cv, NoLimits.Laplace(); constants_re = (; η = Dict(99 => 0.5))
     )
@@ -428,6 +439,30 @@ end
         @test nrow(res.obs_scores) == nrow(df)
         @test all(isfinite, [fr.test_loglikelihood for fr in res.fold_results])
     end
+
+    # Shared SITE labels: a held-out individual visiting a subset or a permutation of the
+    # trained sites keeps each site's training EBE, level by level.
+    rows = NamedTuple[]
+    for i in 1:8
+        sites = i == 4 ? ["B", "C"] : i == 7 ? ["C", "A", "B"] : ["A", "B", "C"]
+        for (o, s) in enumerate(sites), k in 1:2
+            push!(rows, (ID = i, SITE = s, t = Float64(2(o - 1) + k), y = 1.0 + (s == "A" ? 0.6 : s == "B" ? -0.5 : 0.2) + 0.2 * randn(MersenneTwister(10i + o + k))))
+        end
+    end
+    df = DataFrame(rows)
+    dm = DataModel(fx_mg_model(), df; primary_id = :ID, time_col = :t)
+    test_rows = findall(in((4, 7)), df.ID)
+    train_rows = setdiff(1:nrow(df), test_rows)
+    res = fit_cv(CVSpec(dm, [train_rows], [test_rows], :id, 1), NoLimits.Laplace(); store_results = true)
+    fit_f = res.fold_results[1].fit_result
+    θ = NoLimits.get_params(fit_f; scale = :untransformed)
+    dm_train = DataModel(fx_mg_model(), df[train_rows, :]; primary_id = :ID, time_col = :t)
+    re_site = get_random_effects(dm_train, fit_f)[:η_site]
+    ebe = Dict(string(re_site[r, 1]) => re_site[r, end] for r in 1:nrow(re_site))
+    os = res.obs_scores
+    expected = [θ.a + ebe[only(df.SITE[(df.ID .== os.individual[r]) .& (df.t .== os.time[r])])] for r in 1:nrow(os)]
+    @test nrow(os) == length(test_rows)
+    @test os.predicted_mean ≈ expected atol = 1.0e-6
 end
 
 # An individual whose ODE solve fails scores -Inf instead of leaving the fold.
@@ -517,6 +552,7 @@ end
     @test NoLimits._validate_cv_loss(cv, (d, y) -> (y - d.p)^2) === nothing
     @test NoLimits._validate_cv_loss(cv, (d::Bernoulli, y) -> (y - mean(d))^2) === nothing
     @test_throws ErrorException NoLimits._validate_cv_loss(cv, d -> 0.0)
+
 end
 
 # Observation folds hide a held-out outcome but keep its row as a knot of the dynamic

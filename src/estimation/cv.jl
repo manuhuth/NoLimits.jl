@@ -546,6 +546,66 @@ function _cv_prior_mean_eta(
     return ComponentArray(nt)
 end
 
+_cv_levels(g, re) = (l = getproperty(g, re); l isa AbstractVector ? l : [l])
+
+# Value of level position `k` of `re` in an individual's η.
+_cv_level_value(η, re, nlev::Int, k::Int) =
+    nlev == 1 ? getproperty(η, re) : getproperty(η, re)[k]
+
+# (re, level) => (training individual, level position, its level count). A test
+# individual's level vector can be any subset or permutation of the trained levels, so
+# levels are resolved one at a time, not by the individual's whole level vector.
+function _cv_trained_levels(dm_train, re_names)
+    out = Dict{Tuple{Symbol, Any}, Tuple{Int, Int, Int}}()
+    for (i, ind) in enumerate(get_individuals(dm_train))
+        g = get_re_groups(ind)
+        for re in re_names
+            lv = _cv_levels(g, re)
+            for (k, lvl) in enumerate(lv)
+                out[(re, lvl)] = (i, k, length(lv))
+            end
+        end
+    end
+    return out
+end
+
+_cv_float(v) = v isa AbstractArray ? Vector{Float64}(vec(v)) : Float64(v)
+
+# η of test individual `ind`: a level pinned in `fixed_maps` (constants_re, normalized on
+# the full data) takes its pinned value, every other level `value(re, level)`.
+function _cv_test_eta(ind, re_names, fixed_maps::NamedTuple, value)
+    g = get_re_groups(ind)
+    return ComponentArray(
+        NamedTuple(
+            map(re_names) do re
+                fixed = haskey(fixed_maps, re) ? getfield(fixed_maps, re) : nothing
+                lv = _cv_levels(g, re)
+                vals = [
+                    _cv_float(fixed !== nothing && haskey(fixed, lvl) ? fixed[lvl] : value(re, lvl))
+                        for lvl in lv
+                ]
+                return re => (length(lv) == 1 ? vals[1] : vals)
+            end
+        )
+    )
+end
+
+# Prior-mean η of every individual of `dm`, for fits without empirical-Bayes modes.
+function _cv_population_eta(dm, θu, re_names, fixed_maps::NamedTuple)
+    dists_builder = create_random_effect_distribution(get_random(get_model(dm)))
+    model_funs = get_model_funs(get_model(dm))
+    helpers = get_helper_funs(get_model(dm))
+    return map(get_individuals(dm)) do ind
+        dists = dists_builder(θu, get_const_cov(ind), model_funs, helpers)
+        _cv_test_eta(
+            ind, re_names, fixed_maps, (re, lvl) -> begin
+                d = getproperty(dists, re)
+                _re_prior_mean_or_zero(d, d isa UnivariateDistribution ? 0.0 : zeros(length(d)))
+            end
+        )
+    end
+end
+
 # Pooled path: every test individual — seen or unseen — gets the deterministic
 # plug-in η evaluated from their own covariates with the strategies resolved by
 # the training fit (replays demotions and fixed Monte-Carlo draws exactly).
@@ -558,7 +618,7 @@ end
 # unseen → RE prior mean).
 function _cv_evaluate_ebe(
         dm_train, dm_test, res_train, θu, ll_cache_test, loss,
-        constants_re, score_rows
+        constants_re, score_rows, fixed_maps
     )
     bstars, batch_infos, _, const_cache, _, _ = _resolve_bstars_for_re(
         dm_train, res_train, constants_re
@@ -569,35 +629,26 @@ function _cv_evaluate_ebe(
     helpers_test = get_helper_funs(get_model(dm_test))
     re_names = get_re_names(get_random(get_model(dm_test)))
     ref_eta = _cv_level_ref(dm_train, η_train_vec[1], re_names)
-    # Levels are resolved one random effect at a time: in a crossed design a test
-    # individual can share a trained level for one effect (say SITE) while its level for
-    # another (say ID) is new, and only the genuinely new one needs the prior (#226).
-    level_eta = Dict{Tuple{Symbol, Any}, Any}()
-    for i in 1:length(get_individuals(dm_train))
-        g = get_re_groups(get_individuals(dm_train)[i])
-        for re in re_names
-            level_eta[(re, getproperty(g, re))] = getproperty(η_train_vec[i], re)
-        end
-    end
-    mean_eta_cache = Dict{Int, ComponentArray}()
+    # Levels are resolved one random effect and one level at a time: in a crossed design
+    # a test individual can share a trained level for one effect (say SITE) while its
+    # level for another (say ID) is new, and only the genuinely new one needs the prior
+    # (#226).
+    level_train = _cv_trained_levels(dm_train, re_names)
     η_test = map(1:length(get_individuals(dm_test))) do j
-        g = get_re_groups(get_individuals(dm_test)[j])
-        prior_eta() = get!(
-            () -> _cv_prior_mean_eta(
-                dm_test, j, θu, dists_builder,
-                model_funs_test, helpers_test, re_names, ref_eta
-            ),
-            mean_eta_cache, j
-        )
-        ComponentArray(
-            NamedTuple(
-                (
-                    re => get(
-                            () -> getproperty(prior_eta(), re),
-                            level_eta, (re, getproperty(g, re))
-                        ) for re in re_names
+        ind = get_individuals(dm_test)[j]
+        prior = nothing
+        _cv_test_eta(
+            ind, re_names, fixed_maps, (re, lvl) -> begin
+                t = get(level_train, (re, lvl), nothing)
+                t === nothing || return _cv_level_value(η_train_vec[t[1]], re, t[3], t[2])
+                prior === nothing && (
+                    prior = _cv_prior_mean_eta(
+                        dm_test, j, θu, dists_builder,
+                        model_funs_test, helpers_test, re_names, ref_eta
+                    )
                 )
-            )
+                return _cv_first_level(getproperty(prior, re), length(_cv_levels(get_re_groups(ind), re)))
+            end
         )
     end
     return _cv_collect_obs(dm_test, θu, η_test, ll_cache_test, loss, score_rows)
@@ -612,7 +663,7 @@ end
 function _cv_evaluate_mc(
         dm_train, dm_test, res_train, θu, ll_cache_test, loss,
         seen_re_mode, unseen_re_mode, n_mc_samples, rng, re_names,
-        constants_re, score_rows
+        constants_re, score_rows, fixed_maps
     )
     bstars, batch_infos, _, const_cache, ll_cache_train, _ = _resolve_bstars_for_re(
         dm_train, res_train, constants_re
@@ -621,17 +672,9 @@ function _cv_evaluate_mc(
 
     # Lookup per random effect and level, not per full level tuple: a crossed test
     # individual can share one trained level while another of its levels is new, and only
-    # the new one needs the prior (#229). For a non-crossed design this is the same
-    # mapping the whole-tuple lookup produced.
-    level_train = Dict{Tuple{Symbol, Any}, Tuple{Int, Int}}()
-    for (bi, info) in enumerate(batch_infos)
-        for i in get_inds(info)
-            g = get_re_groups(get_individuals(dm_train)[i])
-            for re in re_names
-                level_train[(re, getproperty(g, re))] = (bi, i)
-            end
-        end
-    end
+    # the new one needs the prior (#229).
+    level_train = _cv_trained_levels(dm_train, re_names)
+    batch_of = Dict{Int, Int}(i => bi for (bi, info) in enumerate(batch_infos) for i in get_inds(info))
     ref_eta = _cv_level_ref(dm_train, η_train_vec[1], re_names)
 
     # Conditional samples for seen individuals (Laplace or MCMC path)
@@ -679,33 +722,29 @@ function _cv_evaluate_mc(
                 ),
                 mean_eta_cache, j
             )
-            η_j = ComponentArray(
-                NamedTuple(
-                    map(re_names) do re
-                        tinfo = get(level_train, (re, getproperty(g, re)), nothing)
-                        v = if tinfo !== nothing && seen_re_mode == :conditional
-                            bi, ti = tinfo
-                            η_ti = get!(cond_cache, ti) do
-                                ComponentArray(
-                                    _build_eta_ind(
-                                        dm_train, ti, batch_infos[bi],
-                                        bstars_per_sample[s][bi], const_cache, θu
-                                    )
+            η_j = _cv_test_eta(
+                ind_j, re_names, fixed_maps, (re, lvl) -> begin
+                    tinfo = get(level_train, (re, lvl), nothing)
+                    return if tinfo !== nothing && seen_re_mode == :conditional
+                        ti, k, nlev = tinfo
+                        bi = batch_of[ti]
+                        η_ti = get!(cond_cache, ti) do
+                            ComponentArray(
+                                _build_eta_ind(
+                                    dm_train, ti, batch_infos[bi],
+                                    bstars_per_sample[s][bi], const_cache, θu
                                 )
-                            end
-                            getproperty(η_ti, re)
-                        elseif tinfo !== nothing   # :ebe — same for every sample
-                            getproperty(η_train_vec[tinfo[2]], re)
-                        elseif unseen_re_mode == :montecarlo
-                            dist_re = getproperty(unseen_dists(), re)
-                            nlev = length(getproperty(g, re))
-                            nlev == 1 ? rand(srng, dist_re) : [rand(srng, dist_re) for _ in 1:nlev]
-                        else                       # :mean — same for every sample
-                            getproperty(prior_eta(), re)
+                            )
                         end
-                        return re => v
+                        _cv_level_value(η_ti, re, nlev, k)
+                    elseif tinfo !== nothing   # :ebe — same for every sample
+                        _cv_level_value(η_train_vec[tinfo[1]], re, tinfo[3], tinfo[2])
+                    elseif unseen_re_mode == :montecarlo
+                        rand(srng, getproperty(unseen_dists(), re))
+                    else                       # :mean — same for every sample
+                        _cv_first_level(getproperty(prior_eta(), re), length(_cv_levels(g, re)))
                     end
-                )
+                end
             )
 
             all_dfs[s][j] = _eval_individual_obs(
@@ -857,7 +896,8 @@ performance on the held-out test set. All `kwargs` are forwarded to
   column is added to `obs_scores`.
 - `fold_serialization`: controls fold-level parallelism. Use `EnsembleThreads()`
   to evaluate folds concurrently.
-- `constants_re`: fix specific RE levels on the natural scale.
+- `constants_re`: fix specific RE levels on the natural scale. A pinned level keeps its
+  value when it is scored for a held-out individual.
 - `weighted`: when the `DataModel` has batch or likelihood weights (see [`get_weights`](@ref) and
   [`get_likelihood_weights`](@ref)) and this is `true` (default), each held-out individual's
   scores are multiplied by its weight `w·v` in the fold totals, and `mean_obs_loglikelihood` divides the weighted sum by the
@@ -877,7 +917,7 @@ with the training fold and falls back to the prior only for genuinely new levels
 Monte-Carlo modes (`:conditional`/`:montecarlo`) resolve levels the same way.
 
 `MCMC`/`VI` fits carry no empirical-Bayes random effects; their test predictions are made at
-zero/population random effects and `seen_re_mode`/`unseen_re_mode` do not apply (a warning is
+the random-effect prior mean and `seen_re_mode`/`unseen_re_mode` do not apply (a warning is
 emitted). Refit with an EBE-based estimator for random-effect-aware cross-validation.
 
 [`Pooled`](@ref)/[`PooledMap`](@ref) fits evaluate every test individual — seen or
@@ -983,17 +1023,19 @@ function fit_cv(
             # MCMC/VI results carry no empirical-Bayes modes, so predictions are made at
             # the RE prior location. Say so rather than letting seen_re_mode look honored
             # (#229).
-            @warn "fit_cv: $(nameof(typeof(get_result(res_train)))) fits provide no empirical-Bayes random effects; test predictions use zero/population random effects and seen_re_mode/unseen_re_mode do not apply. Refit with Laplace/FOCEI/GHQuadrature/SAEM/MCEM for random-effect-aware cross-validation." maxlog = 1
-            _cv_collect_obs(dm_test, θu, nothing, ll_cache_test, loss, score_rows)
+            @warn "fit_cv: $(nameof(typeof(get_result(res_train)))) fits provide no empirical-Bayes random effects; test predictions use the random-effect prior mean and seen_re_mode/unseen_re_mode do not apply. Refit with Laplace/FOCEI/GHQuadrature/SAEM/MCEM for random-effect-aware cross-validation." maxlog = 1
+            η_pop = _cv_population_eta(dm_test, θu, re_names, constants_re)
+            _cv_collect_obs(dm_test, θu, η_pop, ll_cache_test, loss, score_rows)
         elseif seen_re_mode == :ebe && unseen_re_mode == :mean
             _cv_evaluate_ebe(
-                dm_train, dm_test, res_train, θu, ll_cache_test, loss, cr, score_rows
+                dm_train, dm_test, res_train, θu, ll_cache_test, loss, cr, score_rows,
+                constants_re
             )
         else
             _cv_evaluate_mc(
                 dm_train, dm_test, res_train, θu, ll_cache_test, loss,
                 seen_re_mode, unseen_re_mode, n_mc_samples,
-                fold_rngs[f], re_names, cr, score_rows
+                fold_rngs[f], re_names, cr, score_rows, constants_re
             )
         end
 
