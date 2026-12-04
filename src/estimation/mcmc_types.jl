@@ -64,13 +64,11 @@ end
 # Support of a joint prior (e.g. MvNormal) is not checkable per coordinate; assume unbounded.
 _prior_exceeds_bounds(pr, lo, hi) = true
 
-# `Array(chain)` is a vector for a one-variable chain and a matrix for one chain; always
-# return iterations x parameters x chains.
-function _chain_array3(chain)
-    arr = Array(chain)
-    ndims(arr) == 3 && return arr
-    return reshape(arr, size(arr, 1), :, 1)
-end
+# The `:parameters` section as an iterations x parameters x chains array, with columns
+# named by `_chain_param_names`. `Array(chain)` would append the chains row-wise, and the
+# section order of `names(chain, :parameters)` need not match the column order.
+_chain_param_names(chain) = MCMCChains.names(MCMCChains.Chains(chain, :parameters))
+_chain_array3(chain) = Array(MCMCChains.Chains(chain, :parameters).value.data)
 
 """
     MCMC(; sampler, turing_kwargs, adtype, progress) <: FittingMethod
@@ -227,7 +225,8 @@ end
 # post-warmup draws, so `get_objective` keeps the "lower is better" sign convention of
 # the optimization methods. NaN when the sampler records no log-density column.
 function _mcmc_objective(chain::MCMCChains.Chains, n_adapt::Integer)
-    internals = MCMCChains.names(chain, :internals)
+    internals = haskey(chain.name_map, :internals) ? MCMCChains.names(chain, :internals) :
+        Symbol[]
     key = :lp in internals ? :lp : (:logjoint in internals ? :logjoint : nothing)
     key === nothing && return NaN
     arr = Array(getfield(MCMCChains.get(chain, key), key))

@@ -549,12 +549,15 @@ function _mcmc_param_means(
         rng::AbstractRNG = _default_rng()
     )
     max_draws >= 1 || error("max_draws must be >= 1.")
-    names_all = MCMCChains.names(chain, :parameters)
-    idxs = findall(in(names_all), MCMCChains.names(chain))
+    names_all = _chain_param_names(chain)
     vals = _chain_array3(chain)
     draw_idxs = _mcmc_draw_indices(chain, n_adapt, max_draws, rng)
     isempty(draw_idxs) && error("No MCMC draws available after warmup.")
-    means = dropdims(mean(vals[draw_idxs, idxs, :], dims = (1, 3)), dims = (1, 3))
+    means = zeros(Float64, length(names_all))
+    for (it, c) in draw_idxs
+        means .+= view(vals, it, :, c)
+    end
+    means ./= length(draw_idxs)
     return Dict{Symbol, Float64}((names_all[i] => means[i]) for i in eachindex(names_all))
 end
 
@@ -735,8 +738,10 @@ function _mcmc_warmup(res::FitResult)
     return hasproperty(conv, :n_adapt) ? getproperty(conv, :n_adapt) : 0
 end
 
+# Post-warmup `(iteration, chain)` pairs; the warmup is dropped from every chain.
 function _mcmc_draw_indices(chain::Chains, n_adapt::Int, max_draws::Int, rng::AbstractRNG)
-    n_iter = size(_chain_array3(chain), 1)
+    n_iter = size(chain, 1)
+    n_chains = size(chain, 3)
     n_adapt < n_iter || throw(
         ArgumentError(
             "The stored MCMC chain has $(n_iter) iteration(s) of which $(n_adapt) are " *
@@ -744,14 +749,15 @@ function _mcmc_draw_indices(chain::Chains, n_adapt::Int, max_draws::Int, rng::Ab
                 "more iterations."
         )
     )
-    idxs = collect((n_adapt + 1):n_iter)
+    idxs = [(it, c) for c in 1:n_chains for it in (n_adapt + 1):n_iter]
     n_keep = min(length(idxs), max_draws)
     n_keep == length(idxs) && return idxs
     return idxs[Random.randperm(rng, length(idxs))[1:n_keep]]
 end
 
+# Name -> column of `_chain_array3(chain)`.
 function _mcmc_param_index_map(chain::Chains)
-    nms = MCMCChains.names(chain)
+    nms = _chain_param_names(chain)
     return Dict{Symbol, Int}((nms[i] => i) for i in eachindex(nms))
 end
 
@@ -913,10 +919,8 @@ function _mcmc_drawn_params(
     draw_idxs = _mcmc_draw_indices(chain, n_adapt, max_draws, rng)
     # Constants were pinned during the fit, so they are absent from the chain by design.
     consts = _fit_kw(res, :constants, NamedTuple())
-    nms = MCMCChains.names(chain)
     idx_map = _mcmc_param_index_map(chain)
     vals = _chain_array3(chain)
-    n_chains = size(vals, 3)
 
     re_names = get_re_names(get_random(get_model(dm)))
     fixed_maps = _normalize_constants_re(dm, constants_re)
@@ -924,8 +928,7 @@ function _mcmc_drawn_params(
     model_funs = get_model_funs(get_model(dm))
     helpers = get_helper_funs(get_model(dm))
     isempty(draw_idxs) && error("No MCMC draws available after warmup.")
-    rep_iter = first(draw_idxs)
-    rep_chain = 1
+    rep_iter, rep_chain = first(draw_idxs)
     θ_rep = _apply_param_overrides(
         _coordwise_fixed_from_means(
             dm, "MCMC chain",
@@ -989,8 +992,7 @@ function _mcmc_drawn_params(
 
     θ_draws = Vector{ComponentArray}(undef, length(draw_idxs))
     η_draws = Vector{Vector{ComponentArray}}(undef, length(draw_idxs))
-    for (k, iter_idx) in enumerate(draw_idxs)
-        chain_idx = rand(rng, 1:n_chains)
+    for (k, (iter_idx, chain_idx)) in enumerate(draw_idxs)
         θ = _apply_param_overrides(
             _coordwise_fixed_from_means(
                 dm, "MCMC chain",
@@ -1170,21 +1172,17 @@ function _posterior_theta_draws(
         isempty(draw_idxs) && error("No MCMC draws available after warmup.")
         idx_map = _mcmc_param_index_map(chain)
         vals = _chain_array3(chain)
-        n_chains = size(vals, 3)
         return [
-            begin
-                    chain_idx = rand(rng, 1:n_chains)
-                    _coordwise_fixed_from_means(
-                        dm, "MCMC chain",
-                        key -> (
-                            sym = Symbol(key);
-                            haskey(idx_map, sym) ?
-                            _mcmc_param_value(vals, iter_idx, idx_map[sym], chain_idx) :
-                            nothing
-                        );
-                        overrides = consts
-                    )
-                end for iter_idx in draw_idxs
+            _coordwise_fixed_from_means(
+                    dm, "MCMC chain",
+                    key -> (
+                        sym = Symbol(key);
+                        haskey(idx_map, sym) ?
+                        _mcmc_param_value(vals, iter_idx, idx_map[sym], chain_idx) :
+                        nothing
+                    );
+                    overrides = consts
+                ) for (iter_idx, chain_idx) in draw_idxs
         ]
     elseif get_result(res) isa VIResult
         raw = sample_posterior(res; n_draws = max_draws, rng = rng, return_names = true)

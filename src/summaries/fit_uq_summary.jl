@@ -217,7 +217,7 @@ function _fq_names_idx_map(names)
 end
 
 function _fq_chain_idx_map(chain)
-    return _fq_names_idx_map(MCMCChains.names(chain, :parameters))
+    return _fq_names_idx_map(_chain_param_names(chain))
 end
 
 function _fq_chain_values(arr, var_idx::Int, warmup::Int)
@@ -659,7 +659,7 @@ end
 
 function _fq_check_chain_draws(res::FitResult, uq::UQResult, fe::FixedEffects, names, draws)
     chain = get_chain(res)
-    indices = _fq_chain_indices(fe, names, MCMCChains.names(chain, :parameters))
+    indices = _fq_chain_indices(fe, names, _chain_param_names(chain))
     arr = _fq_chain_array(chain)
     warmup = get(uq.diagnostics, :warmup, _uq_mcmc_warmup(res))
     # UQ can use a different warmup and a random subset of the fit's draws.

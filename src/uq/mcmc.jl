@@ -121,7 +121,7 @@ function _compute_uq_chain(
     diag = NamedTuple()
     if method isa MCMC || get_result(res) isa MCMCResult
         chain = get_chain(res)
-        names = MCMCChains.names(chain, :parameters)
+        names = _chain_param_names(chain)
         idx_map = Dict{String, Int}()
         for (i, n) in enumerate(names)
             idx_map[string(n)] = i

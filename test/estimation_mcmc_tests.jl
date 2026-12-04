@@ -295,6 +295,34 @@ end
     uq = compute_uq(res; method = :chain, mcmc_draws = 10, rng = MersenneTwister(2))
     @test get_uq_parameter_names(uq) == [:a, :b, :σ]
     @test_throws ErrorException NoLimits.MCMC(turing_kwargs = (n_chains = 0,))
+
+    # Warm-up rows are dropped from every chain, and columns are looked up by name.
+    dm = fx_nore_prior_dm()
+    vals = 0.01 .* randn(MersenneTwister(3), 8, 3, 2) .+ reshape([0.2, 0.1, 0.3], 1, 3, 1)
+    vals[1:3, :, 1] .= 10.0
+    vals[1:3, :, 2] .= 20.0
+    ref = vec(mean(vals[4:end, :, :]; dims = (1, 3)))
+    nms = [:a, :b, :σ]
+    lp = fill(-1.0, 8, 1, 2)
+    chains = (
+        MCMCChains.Chains(vals, nms),                       # no :internals section
+        MCMCChains.Chains(cat(lp, vals; dims = 2), vcat(:lp, nms), Dict(:internals => [:lp])),
+        MCMCChains.Chains(vals[:, [3, 1, 2], :], nms[[3, 1, 2]], Dict(:parameters => nms)),
+    )
+    for ch in chains
+        r = NoLimits.build_fit_result(dm, NoLimits.MCMC(), ch; sampler = MH(), n_samples = 8, n_adapt = 3)
+        @test collect(NoLimits.get_params(r; scale = :untransformed)) ≈ ref
+        @test size(NoLimits._chain_array3(ch)) == (8, 3, 2)
+        u = compute_uq(r; method = :chain)
+        @test get_uq_diagnostics(u).n_samples == 10
+        @test get_uq_diagnostics(u).n_chains == 2
+        @test get_uq_estimates(u; scale = :natural, as_component = false) ≈ ref
+        @test NoLimits.summarize(r, u) isa NoLimits.FitResultSummary
+        # linear mean, so integrating all ten post-warm-up draws gives the mean exactly
+        p = NoLimits.predict(r, fx_nore_df(); re_mode = :population, marginal_draws = 50)
+        @test p.prediction ≈ ref[1] .+ ref[2] .* fx_nore_df().t
+    end
+    @test isnan(NoLimits.get_objective(NoLimits.build_fit_result(dm, NoLimits.MCMC(), chains[1]; sampler = MH(), n_samples = 8)))
 end
 
 @testset "MCMC rejects penalty terms" begin

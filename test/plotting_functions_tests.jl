@@ -868,7 +868,10 @@ end
 @testset "_mcmc_draw_indices rejects all-warmup chains" begin
     chain = MCMCChains.Chains(randn(4, 2, 1), [:a, :b])
     rng = Random.default_rng()
-    @test NoLimits._mcmc_draw_indices(chain, 2, 10, rng) == [3, 4]
+    @test NoLimits._mcmc_draw_indices(chain, 2, 10, rng) == [(3, 1), (4, 1)]
+    # warm-up is dropped from every chain
+    chain2 = MCMCChains.Chains(randn(4, 2, 2), [:a, :b])
+    @test NoLimits._mcmc_draw_indices(chain2, 2, 10, rng) == [(3, 1), (4, 1), (3, 2), (4, 2)]
     @test_throws ArgumentError NoLimits._mcmc_draw_indices(chain, 4, 10, rng)
     @test_throws ArgumentError NoLimits._mcmc_draw_indices(chain, 9, 10, rng)
 end
