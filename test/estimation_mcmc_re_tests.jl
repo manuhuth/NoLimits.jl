@@ -134,6 +134,16 @@ end
         constants = (a = 0.2, σ = 0.5), constants_re = (; η = (; A = 0.0))
     )
     @test all(isfinite, NoLimits.get_random_effects(res2).η[!, end])
+    # #480: a pinned level is conditioned on, so the Turing model adds no prior density for
+    # it, only the support check (as `_const_re_prior_logf` does for the other estimators)
+    m = NoLimits.get_model(_MRE_DM3)
+    _TuringExt = Base.get_extension(NoLimits, :NoLimitsTuringExt)
+    θ = get_θ0_untransformed(NoLimits.get_fixed(m))
+    info = (; η = (vals = Any[2.0], reps = [1]))
+    lp = _TuringExt._mcmc_const_re_prior(
+        _MRE_DM3, θ, info, NoLimits.get_model_funs(m), NoLimits.get_helper_funs(m)
+    )
+    @test lp == 0.0
 end
 
 @testset "MCMC RE-only sampling with fixed constants" begin

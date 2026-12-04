@@ -145,14 +145,15 @@ function _mcmc_re_dist(dists_builder, θ_re, const_cov, model_funs, helpers, re:
     end
 end
 
-# Evaluates log p(η_const | θ) for all constant RE levels passed via const_re_info.
+# Support check of the constant RE levels passed via const_re_info: 0 when every fixed level
+# lies in the support of its prior, else -Inf. As in `_const_re_prior_logf`, fixed levels are
+# conditioned on (#480), so their prior density is not added.
 # const_re_info: NamedTuple mapping RE name → (vals::Vector, reps::Vector{Int})
 function _mcmc_const_re_prior(
         dm::DataModel, θ_re::ComponentArray, const_re_info,
         model_funs, helpers
     )
     T = eltype(θ_re)
-    ll = zero(T)
     dists_builder = create_random_effect_distribution(get_random(get_model(dm)))
     for (re, info) in Base.pairs(const_re_info)
         isempty(info.vals) && continue
@@ -163,12 +164,10 @@ function _mcmc_const_re_prior(
             )
             dist === nothing && return convert(T, -Inf)
             v = val isa AbstractVector ? T.(val) : T(val)
-            lp = logpdf(dist, v)
-            isfinite(lp) || return T(-Inf)
-            ll += lp
+            isfinite(logpdf(dist, v)) || return T(-Inf)
         end
     end
-    return ll
+    return zero(T)
 end
 
 function _build_turing_model_re(

@@ -116,7 +116,7 @@ Only `NUTS` adapts its step size, so `n_adapt` applies to `NUTS` only. With `NUT
 The call `fit_model(dm, NoLimits.MCMC(...); ...)` accepts the following keyword arguments:
 
 - **`constants`** - Fixes selected fixed effects to known values on the natural scale, removing them from the sampled parameter set.
-- **`constants_re`** - For mixed-effects models, fixes specific random-effect levels to known values while the remaining levels continue to be sampled. Level existence and dimensionality are validated.
+- **`constants_re`** - For mixed-effects models, fixes specific random-effect levels to known values while the remaining levels continue to be sampled. Level existence and dimensionality are validated. A fixed level is conditioned on, as for the other estimators: it contributes the likelihood of its observations, and its random-effect prior density is not added to the posterior; only whether the fixed value lies in the support of the random-effect distribution is checked.
 - **`ode_args`, `ode_kwargs`** - Forwarded to ODE solvers used during likelihood evaluation.
 - **`serialization`** - Controls whether likelihood evaluation proceeds via `EnsembleSerial()` or `EnsembleThreads()`.
 - **`rng`** - Random number generator used for sampling.
