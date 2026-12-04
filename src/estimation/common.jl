@@ -2800,7 +2800,8 @@ Supported methods: `Laplace`, `FOCEI`, `VEM`, `MCEM`, `SAEM`.
 - `ebe_adtype`: automatic differentiation type (default: `AutoForwardDiff()`).
 - `ebe_grad_tol`: gradient convergence tolerance (default: `:auto`).
 - `ebe_multistart_n::Int`: number of multistart candidates (default: `50`).
-- `ebe_multistart_k::Int`: k-means clusters for multistart initialization (default: `1`).
+- `ebe_multistart_k::Int`: number of best-ranked candidate starts refined by a local solve
+  (default: `1`).
 - `ebe_multistart_max_rounds::Int`: maximum multistart refinement rounds (default: `5`).
 - `ebe_multistart_sampling::Symbol`: candidate sampling strategy — `:lhs`, `:random`, or `:mcmc`
   (default: `:lhs`). With `:mcmc`, `ebe_multistart_n` conditional posterior samples are drawn
@@ -2813,7 +2814,8 @@ Supported methods: `Laplace`, `FOCEI`, `VEM`, `MCEM`, `SAEM`.
 - `ebe_rescue_on_high_grad::Bool`: run a rescue pass (LHS) when any EBE mode has a high
   gradient norm (default: `false`).
 - `ebe_rescue_multistart_n::Int`: multistart candidates for the rescue pass (default: `128`).
-- `ebe_rescue_multistart_k::Int`: k-means clusters for rescue (default: `32`).
+- `ebe_rescue_multistart_k::Int`: number of best-ranked candidate starts refined in the rescue
+  pass (default: `32`).
 - `ebe_rescue_max_rounds::Int`: refinement rounds for rescue (default: `8`).
 - `ebe_rescue_grad_tol`: gradient tolerance for the rescue pass (default: matches `ebe_grad_tol`).
 - `ebe_rescue_multistart_sampling::Symbol`: sampling for rescue (default: `:lhs`).
@@ -5513,6 +5515,29 @@ function _build_fit_saveat_cache(dm::DataModel, force_saveat::Bool)
     return out
 end
 
+"""
+    loglikelihood(dm::DataModel, θ::ComponentArray, η; ode_args=(), ode_kwargs=NamedTuple(),
+                  serialization=EnsembleThreads(), cache=nothing) -> Real
+
+Conditional log-likelihood `Σ_i w_i log p(y_i | θ, η_i)` of all individuals of `dm` at
+natural-scale fixed effects `θ` and given random effects. No random-effect prior and no
+integration over the random effects are included.
+
+`η` holds natural-scale random-effect values keyed by random-effect name: either one
+`ComponentArray` (or `NamedTuple`) per individual in a `Vector` ordered as the individuals
+of `dm` (see [`eta_from_modes`](@ref)), or a single one used for every individual. `w_i` are
+the batch weights of `dm` (1 without weights); individuals with weight 0 are skipped.
+Returns `-Inf` if any individual's log-likelihood is not finite.
+
+# Keyword Arguments
+- `ode_args::Tuple = ()`, `ode_kwargs = NamedTuple()`: forwarded to the ODE solver.
+- `serialization::SciMLBase.EnsembleAlgorithm = EnsembleThreads()`: evaluate the individuals
+  serially or threaded. The `serialization` stored in `dm` is not used.
+- `cache = nothing`: a cache from [`build_likelihood_cache`](@ref) to reuse buffers across calls.
+
+This function is distinct from `Distributions.loglikelihood`; qualify it as
+`NoLimits.loglikelihood` when both packages are loaded.
+"""
 function loglikelihood(
         dm::DataModel, θ::ComponentArray, η;
         ode_args::Tuple = (),

@@ -316,6 +316,7 @@ complete_data_loglikelihood_per_individual
 re_logprior
 complete_data_loglikelihood_gradient
 complete_data_loglikelihood_hessian
+NoLimits.loglikelihood
 ```
 
 ### Posterior, empirical Bayes, and sampling
@@ -328,6 +329,9 @@ laplace_marginal_gradient
 ghq_marginal
 sample_random_effect_draws
 RandomEffectPosteriorSample
+NoLimits.get_draws
+NoLimits.get_log_weights
+NoLimits.get_ess
 EBEOptions
 ```
 
@@ -369,6 +373,11 @@ optimize_parameters
 
 ```@docs
 GHQuadratureNodes
+NoLimits.get_nodes
+NoLimits.get_logweights
+NoLimits.get_signs
+NoLimits.get_dimension
+NoLimits.get_level
 build_sparse_grid
 get_sparse_grid
 build_tensor_product_grid

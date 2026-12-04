@@ -30,10 +30,40 @@ struct GHQuadratureNodes{T <: AbstractFloat}
     signs::Vector{Int8}
 end
 
+"""
+    get_nodes(g::GHQuadratureNodes) -> Matrix
+
+Quadrature nodes, a `dim × n_points` matrix with one node per column.
+"""
 @inline get_nodes(g::GHQuadratureNodes) = g.nodes
+
+"""
+    get_logweights(g::GHQuadratureNodes) -> Vector
+
+Logarithms of the absolute quadrature weights, one per node. The sign of each weight is
+given by [`get_signs`](@ref).
+"""
 @inline get_logweights(g::GHQuadratureNodes) = g.logweights
+
+"""
+    get_signs(g::GHQuadratureNodes) -> Vector{Int8}
+
+Signs (`1` or `-1`) of the quadrature weights; sparse grids can have negative weights.
+"""
 @inline get_signs(g::GHQuadratureNodes) = g.signs
+
+"""
+    get_dimension(g::GHQuadratureNodes) -> Int
+
+Dimension of the grid.
+"""
 @inline get_dimension(g::GHQuadratureNodes) = g.dim
+
+"""
+    get_level(g::GHQuadratureNodes) -> Int
+
+Accuracy level of the grid.
+"""
 @inline get_level(g::GHQuadratureNodes) = g.level
 
 # Single validator for every public sparse-grid entry point, so an invalid pair fails

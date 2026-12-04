@@ -677,8 +677,27 @@ struct RandomEffectPosteriorSample{D, W, E}
     ess::E
     method::Symbol
 end
+"""
+    get_draws(s::RandomEffectPosteriorSample) -> AbstractMatrix
+
+Natural-scale random-effect draws of one batch, an `n_b × n_samples` matrix with one draw per
+column.
+"""
 @inline get_draws(s::RandomEffectPosteriorSample) = s.draws
+
+"""
+    get_log_weights(s::RandomEffectPosteriorSample) -> Union{Nothing, AbstractVector}
+
+Importance log-weights of the draws (one per column of [`get_draws`](@ref)), or `nothing`
+for unweighted draws such as MCMC samples.
+"""
 @inline get_log_weights(s::RandomEffectPosteriorSample) = s.log_weights
+
+"""
+    get_ess(s::RandomEffectPosteriorSample)
+
+Effective sample size of the draws.
+"""
 @inline get_ess(s::RandomEffectPosteriorSample) = s.ess
 
 """

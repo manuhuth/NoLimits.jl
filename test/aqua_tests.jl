@@ -13,3 +13,13 @@ using Aqua
 @testset "Aqua quality assurance" begin
     Aqua.test_all(NoLimits; persistent_tasks = false, ambiguities = false)
 end
+
+# Exports cited by the documentation pages need a docstring to render there.
+@testset "Docstrings of documented exports" begin
+    for n in (
+            :loglikelihood, :get_draws, :get_log_weights, :get_ess, :get_nodes,
+            :get_logweights, :get_signs, :get_dimension, :get_level,
+        )
+        @test Base.Docs.hasdoc(NoLimits, n)
+    end
+end
