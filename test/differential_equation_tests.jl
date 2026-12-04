@@ -165,6 +165,27 @@ end
         NamedTuple()
     )
     @test_throws ErrorException compile(p)
+
+    # A state named `u` (or `du`) declared first does not shadow the solver arguments.
+    de_u = @DifferentialEquation begin
+        D(u) ~ -ka * u
+        D(du) ~ ka * u - ke * du
+        D(w) ~ u * du
+    end
+    p_u = DEContext(
+        ComponentArray(ka = 1.0, ke = 0.3),
+        ComponentArray(),
+        NamedTuple(),
+        NamedTuple(),
+        NamedTuple(),
+        NamedTuple(),
+        NamedTuple()
+    )
+    pc_u = get_de_compiler(de_u)(p_u)
+    out_u = zeros(3)
+    get_de_f!(de_u)(out_u, [10.0, 2.0, 0.5], pc_u, 0.0)
+    @test out_u ≈ [-10.0, 9.4, 20.0]
+    @test get_de_f(de_u)([10.0, 2.0, 0.5], pc_u, 0.0) ≈ [-10.0, 9.4, 20.0]
 end
 
 @testset "DifferentialEquation tunable random effects" begin

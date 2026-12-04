@@ -1350,24 +1350,24 @@ function _de_du_assign(name::Symbol, i::Int, rhs)
             lo, hi, single, r = g.args
             label = single ? "$(name)[$(lo)]" : "$(name)[$(lo):$(hi)]"
             if single
-                push!(stmts, :(_de_set_elem!(du, __de_layout__, $v, $lo, $r, $label)))
+                push!(stmts, :(_de_set_elem!(__de_du__, __de_layout__, $v, $lo, $r, $label)))
             elseif _de_is_dotted(r)
-                push!(stmts, Expr(:.=, :(_de_seg_dest(du, __de_layout__, $v, $lo, $hi, $label)), r))
+                push!(stmts, Expr(:.=, :(_de_seg_dest(__de_du__, __de_layout__, $v, $lo, $hi, $label)), r))
             else
-                push!(stmts, :(_de_set_seg!(du, __de_layout__, $v, $lo, $hi, $r, $label)))
+                push!(stmts, :(_de_set_seg!(__de_du__, __de_layout__, $v, $lo, $hi, $r, $label)))
             end
         end
         return Expr(:block, stmts...)
     elseif _de_is_dotted(rhs)
         return :(
             if _de_is_vec(__de_layout__, $v, $i)
-                $(Expr(:.=, :(_de_dest(du, __de_layout__, $v, $i)), rhs))
+                $(Expr(:.=, :(_de_dest(__de_du__, __de_layout__, $v, $i)), rhs))
             else
-                _de_state_set!(du, __de_layout__, $v, $i, $rhs)
+                _de_state_set!(__de_du__, __de_layout__, $v, $i, $rhs)
             end
         )
     end
-    return :(_de_state_set!(du, __de_layout__, $v, $i, $rhs))
+    return :(_de_state_set!(__de_du__, __de_layout__, $v, $i, $rhs))
 end
 
 function _de_replace_signal_calls(ex, names::Set{Symbol})
@@ -1729,7 +1729,7 @@ macro DifferentialEquation(block)
     # states are scalar, which reduces every bind/write below to `u[i]` / `du[i] = ...`).
     layout_bind = :(__de_layout__ = _de_states(p))
     state_binds = [
-        :($(state_names[i]) = _de_state_get(u, __de_layout__, $(Val(state_names[i])), $i))
+        :($(state_names[i]) = _de_state_get(__de_u__, __de_layout__, $(Val(state_names[i])), $i))
             for i in eachindex(state_names)
     ]
     signal_assigns = [
@@ -1740,13 +1740,13 @@ macro DifferentialEquation(block)
     has_segments = any(_de_is_segments, rhs_fast)
     # out-of-place: element-wise models write into a fresh buffer with the same code
     f_expr = has_segments ?
-        Expr(:block, :(du = _de_oop_buffer(u, p)), du_assigns..., :du) :
-        Expr(:call, :_de_oop_du, :u, :__de_layout__, rhs_fast...)
+        Expr(:block, :(__de_du__ = _de_oop_buffer(__de_u__, p)), du_assigns..., :__de_du__) :
+        Expr(:call, :_de_oop_du, :__de_u__, :__de_layout__, rhs_fast...)
 
     f!_expr = :(
         function (
-                du::AbstractVector,
-                u::AbstractVector,
+                __de_du__::AbstractVector,
+                __de_u__::AbstractVector,
                 p,
                 t,
             )
@@ -1761,7 +1761,7 @@ macro DifferentialEquation(block)
     )
 
     f_expr = :(
-        function (u::AbstractVector, p, t)
+        function (__de_u__::AbstractVector, p, t)
             vars = p.vars
             funs = p.funs
             $(layout_bind)
