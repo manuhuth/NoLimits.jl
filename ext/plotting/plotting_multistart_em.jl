@@ -109,9 +109,11 @@ the lowest objective values.
   quantile bands.
 - `quantiles::AbstractVector = [0.1, 0.5, 0.9]`: quantile levels for `:quantiles` mode.
 - `scale::Symbol = :untransformed`: `:untransformed` or `:transformed`.
-- `include_parameters`, `exclude_parameters`: parameter name filters: a block name (`b`)
-  selects the whole block, a component name (`b_k`, the k-th entry of `vec(b)`, as in UQ
-  results) one component.
+- `include_parameters`: blocks or components to plot in addition to the default
+  selection (blocks with `calculate_se = true`); it does not restrict the selection.
+- `exclude_parameters`: blocks or components to remove from the selection.
+  In both, a block name (`b`) refers to the whole block, a component name (`b_k`, the k-th
+  entry of `vec(b)`, as in UQ results) to one component.
 - `style::PlotStyle = PlotStyle()`: visual style configuration.
 - `kwargs_subplot`: additional Makie `Axis` attributes forwarded to the subplot.
 - `kwargs_layout`: additional Makie `Figure` attributes (e.g. `size`; user values win).
