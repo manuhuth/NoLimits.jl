@@ -4657,11 +4657,8 @@ function _ll_solve_de(dm::DataModel, idx::Int, θ, η_ind, cache::_LLCache, pre)
             convert(T, spec.tmax)
         r = Ref{T}(tinit)
         fired = Ref(false)
-        cbk = SciMLBase.DiscreteCallback(
-            _CrossingCondition(sidx, c, fired),
-            _CrossingAffect(sidx, c, r, fired); save_positions = (false, false)
-        )
-        cbset = cb === nothing ? cbk : SciMLBase.CallbackSet(cb, cbk)
+        cbk, cbj = _crossing_callbacks(sidx, c, r, fired)
+        cbset = cb === nothing ? cbk : SciMLBase.CallbackSet(cbk, cb, cbj)
         prob = ODEProblem{true, SciMLBase.FullSpecialize}(
             f!_use, u0_T, get_tspan(ind), p_flat; _ll_prob_kwargs(cbset, saveat_use, get_tstops(ind))...
         )
@@ -4677,6 +4674,7 @@ function _ll_solve_de(dm::DataModel, idx::Int, θ, η_ind, cache::_LLCache, pre)
     time_refs = Vector{Any}(undef, n_cross)
     tend = get_tspan(ind)[2]
     cross_cbs = Any[]
+    jump_cbs = Any[]
     reset_refs = Any[]
     reset_fireds = Base.RefValue{Bool}[]
     reset_tinits = Any[]
@@ -4694,13 +4692,9 @@ function _ll_solve_de(dm::DataModel, idx::Int, θ, η_ind, cache::_LLCache, pre)
         push!(reset_refs, r)
         push!(reset_fireds, fired)
         push!(reset_tinits, tinit)
-        push!(
-            cross_cbs,
-            SciMLBase.DiscreteCallback(
-                _CrossingCondition(sidx, c, fired),
-                _CrossingAffect(sidx, c, r, fired); save_positions = (false, false)
-            )
-        )
+        cbk, cbj = _crossing_callbacks(sidx, c, r, fired)
+        push!(cross_cbs, cbk)
+        push!(jump_cbs, cbj)
         # a rootval horizon before t_end must be a saved point to read the state there
         h = _crossing_horizon(spec, tend)
         if spec.kind === :rootval && saveat_use !== nothing && h < tend && !(h in saveat_use)
@@ -4712,7 +4706,7 @@ function _ll_solve_de(dm::DataModel, idx::Int, θ, η_ind, cache::_LLCache, pre)
     elseif cb === nothing
         SciMLBase.CallbackSet(cross_cbs...)
     else
-        SciMLBase.CallbackSet(cb, cross_cbs...)
+        SciMLBase.CallbackSet(cross_cbs..., cb, jump_cbs...)
     end
     prob = ODEProblem{true, SciMLBase.FullSpecialize}(
         f!_use, u0_T, get_tspan(ind), p_flat; _ll_prob_kwargs(cbset, saveat_use, get_tstops(ind))...

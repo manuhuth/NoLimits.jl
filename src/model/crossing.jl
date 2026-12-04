@@ -115,13 +115,16 @@ struct _CrossingCondition{C}
     idx::Int                       # ODE state index
     c::C                           # crossing level (Real or ForwardDiff.Dual)
     fired::Base.RefValue{Bool}     # record only the first passage
+    below::Base.RefValue{Bool}     # step-end side (`state < level`), read by `_CrossingJump`
 end
+_CrossingCondition(idx::Int, c, fired::Base.RefValue{Bool}) = _CrossingCondition(idx, c, fired, Ref(false))
 @inline function (cc::_CrossingCondition)(u, t, integrator)
     cc.fired[] && return false
     idx = cc.idx
     cv = ForwardDiff.value(cc.c)
     gp = ForwardDiff.value(integrator.uprev[idx]) - cv      # residual at step start
     gn = ForwardDiff.value(u[idx]) - cv                     # residual at step end
+    cc.below[] = gn < 0
     (gp < 0) != (gn < 0) && return true                     # sign change across the step
     gp == 0 && integrator.tprev == integrator.sol.prob.tspan[1] && return true  # starts on the level
     return _crossing_excursion(
@@ -190,8 +193,8 @@ end
     vb = g(b)
     if (vb < 0) == (va < 0)
         tm = _crossing_excursion(g, s -> ForwardDiff.value(integrator(s, Val{1}; idxs = idx)), a, b, va)
-        # The step interpolant is smooth, so if it does not reach the level the crossing is
-        # a jump (a coincident dose/reset) at `integrator.t` -- report it, no IFT correction.
+        # The interpolant does not bracket the sign change seen at the step ends: report
+        # the step end, no IFT correction.
         if tm === nothing
             ca.ref[] = oftype(ca.ref[], b)
             ca.fired[] = true
@@ -203,6 +206,46 @@ end
     ca.ref[] = _crossing_newton2(t -> integrator(t; idxs = idx), t -> integrator(t, Val{1})[idx], troot, c)
     ca.fired[] = true
     return nothing
+end
+
+# Jump crossing: a dose or reset applied at the step end moved the state across the level.
+# Runs after the event callback; `below` holds the pre-event side recorded by
+# `_CrossingCondition`, which runs before it.
+struct _CrossingJump{C}
+    idx::Int
+    c::C
+    fired::Base.RefValue{Bool}
+    below::Base.RefValue{Bool}
+end
+@inline function (cj::_CrossingJump)(u, t, integrator)
+    cj.fired[] && return false
+    return (ForwardDiff.value(u[cj.idx]) - ForwardDiff.value(cj.c) < 0) != cj.below[]
+end
+
+struct _CrossingJumpAffect{R}
+    ref::R
+    fired::Base.RefValue{Bool}
+end
+@inline function (ja::_CrossingJumpAffect)(integrator)
+    ja.ref[] = oftype(ja.ref[], integrator.t)
+    ja.fired[] = true
+    return nothing
+end
+
+# Event callbacks of one crossing node. Order them as `CallbackSet(smooth, events, jump)`:
+# `smooth` must see the pre-event state, since after a dose or reset the step interpolant
+# no longer describes the trajectory before it.
+function _crossing_callbacks(idx::Int, c, ref, fired::Base.RefValue{Bool})
+    below = Ref(false)
+    smooth = SciMLBase.DiscreteCallback(
+        _CrossingCondition(idx, c, fired, below), _CrossingAffect(idx, c, ref, fired);
+        save_positions = (false, false)
+    )
+    jump = SciMLBase.DiscreteCallback(
+        _CrossingJump(idx, c, fired, below), _CrossingJumpAffect(ref, fired);
+        save_positions = (false, false)
+    )
+    return smooth, jump
 end
 
 # Plotting/diagnostics re-solve without the crossing event callback, so the crossing
