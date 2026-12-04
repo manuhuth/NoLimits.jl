@@ -1487,6 +1487,11 @@ end
     batches = get_batches(dm)
     @test length(batches) == 2
     @test all(length.(batches) .== 2)
+    # get_batch_ids indexes get_batches, also for the estimation pairing.
+    in_own_batch(ids, bs) = all(i -> checkbounds(Bool, bs, ids[i]) && i in bs[ids[i]], eachindex(ids))
+    @test in_own_batch(get_batch_ids(dm), batches)
+    pairing, _, _ = NoLimits._build_re_batch_infos(dm, NamedTuple())
+    @test in_own_batch(pairing.batch_ids, pairing.batches)
 end
 
 @testset "DataModel dynamic covariates" begin

@@ -156,7 +156,7 @@ function _build_re_batches(dm::DataModel, const_cache::REConstantsCache)
     end
     batches = collect(values(batches_dict))
     sort!(batches, by = b -> length(b))
-    return PairingInfo(batch_ids, batches)
+    return PairingInfo(_batch_positions!(batch_ids, batches), batches)
 end
 
 struct _REMap{L, M}

@@ -1574,7 +1574,16 @@ function _build_pairing(individuals, model)
     for i in 1:n
         push!(get!(batches_dict, batch_ids[i], Int[]), i)
     end
-    return PairingInfo(batch_ids, collect(values(batches_dict)))
+    batches = collect(values(batches_dict))
+    return PairingInfo(_batch_positions!(batch_ids, batches), batches)
+end
+
+# Union-find roots are individual indices; relabel them as positions in `batches`.
+function _batch_positions!(batch_ids::Vector{Int}, batches::Vector{Vector{Int}})
+    for (k, b) in enumerate(batches), i in b
+        batch_ids[i] = k
+    end
+    return batch_ids
 end
 
 function _build_laplace_re_cache(model, individuals, values_nt)
