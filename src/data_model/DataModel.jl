@@ -1773,7 +1773,13 @@ function DataModel(
     saveat_mode = solver_cfg.saveat_mode
     saveat_mode in (:dense, :saveat, :auto) ||
         error("Unknown saveat_mode $(saveat_mode). Use :dense, :saveat, or :auto.")
-    saveat_mode = saveat_mode == :auto ? :saveat : saveat_mode
+    include_t = model.de.de !== nothing
+    state_names = model.de.de === nothing ? Symbol[] : get_de_states(model.de.de)
+    signal_names = model.de.de === nothing ? Symbol[] : get_de_signals(model.de.de)
+    (time_offsets, requires_dense) = get_formulas_time_offsets(
+        model.formulas.formulas, state_names, signal_names
+    )
+    saveat_mode = saveat_mode == :auto ? (requires_dense ? :dense : :saveat) : saveat_mode
     config = DataModelConfig(
         primary_id, time_col, evid_col, amt_col, rate_col,
         cmt_col, obs_cols, serialization, saveat_mode, t0, weights_col
@@ -1795,12 +1801,6 @@ function DataModel(
     _validate_re_group_within_primary(model, df, config)
     _validate_re_group_identifiability(model, df, config)
     _validate_prede_random_effects(model, df, primary_id)
-    include_t = model.de.de !== nothing
-    state_names = model.de.de === nothing ? Symbol[] : get_de_states(model.de.de)
-    signal_names = model.de.de === nothing ? Symbol[] : get_de_signals(model.de.de)
-    (time_offsets, requires_dense) = get_formulas_time_offsets(
-        model.formulas.formulas, state_names, signal_names
-    )
     if saveat_mode != :dense && requires_dense
         error("Formulas include non-constant time offsets for DE states/signals. Use saveat_mode=:dense or rewrite formulas to use constant offsets.")
     end
