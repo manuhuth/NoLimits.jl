@@ -378,6 +378,39 @@ end
     )
     @test res_tdist isa FitResult
     @test NoLimits.get_objective(res_default) != NoLimits.get_objective(res_tdist)
+
+    # GHQuadrature integrates against the declared base: compare with η-grid integrals
+    # of the flow's own density (marginal of the fit's mode-centered rule, and the prior
+    # mean under the prior-centered transport rule).
+    for base in (MvNormal([0.5], [2.0;;]), MvTDist(5, zeros(1), ones(1, 1)))
+        dm = DataModel(make_npf_model(base), df; primary_id = :ID, time_col = :t)
+        θ = NoLimits.get_params(dm; scale = :untransformed)
+        _, infos, cc = NoLimits._build_re_batch_infos(dm, NamedTuple())
+        llc = NoLimits.build_ll_cache(dm; force_saveat = true)
+        builder = NoLimits.create_random_effect_distribution(NoLimits.get_random(NoLimits.get_model(dm)))
+        grid = range(-30.0, 30.0; length = 60_001)
+        ref = 0.0
+        for info in infos
+            i = only(NoLimits.get_inds(info))
+            flow = builder(θ, NoLimits.get_const_cov(NoLimits.get_individuals(dm)[i]), llc.model_funs, llc.helpers).η
+            ys = df.y[df.ID .== unique(df.ID)[i]]
+            lv = [logpdf(flow, [e]) + sum(logpdf(Normal(θ.a + e, θ.σ), y) for y in ys) for e in grid]
+            m = maximum(lv)
+            ref += m + log(step(grid) * sum(exp.(lv .- m)))
+        end
+        @test NoLimits.ghq_marginal(dm, θ; level = 15) ≈ ref atol = 1.0e-4
+        if base isa MvNormal
+            flow = builder(θ, NoLimits.get_const_cov(NoLimits.get_individuals(dm)[1]), llc.model_funs, llc.helpers).η
+            mean_ref = step(grid) * sum(e * exp(logpdf(flow, [e])) for e in grid)
+            pm = NoLimits.build_re_measure_from_batch(infos[1], θ, cc, dm, llc)
+            sg = NoLimits.get_sparse_grid(1, 60)
+            mean_rule = sum(
+                exp(sg.logweights[r] + NoLimits.logcorrection(pm, sg.nodes[:, r])) *
+                    NoLimits.transform(pm, sg.nodes[:, r])[1] for r in axes(sg.nodes, 2)
+            )
+            @test mean_rule ≈ mean_ref atol = 1.0e-6
+        end
+    end
 end
 
 @testset "Laplace penalty enters objective AND gradient" begin

@@ -217,6 +217,8 @@ end
 
 # Forward flow F (base draw z -> sample x = F(z)); `bijector(d)` is its inverse F⁻¹.
 _flow_forward(d::NormalizingPlanarFlow) = d.base.transform
+# Base distribution q0 of the flow (z ~ q0, x = F(z)).
+_flow_base(d::NormalizingPlanarFlow) = d.base.dist
 
 # Use the underlying transformed distribution's bijector for HMC/NUTS.
 Bijectors.bijector(d::NormalizingPlanarFlow) = Bijectors.bijector(d.base)

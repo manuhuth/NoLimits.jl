@@ -31,7 +31,7 @@ When random effects follow non-Gaussian distributions, `GHQuadrature` applies a 
 | `Pareto`, any lower bound $a$ | Shifted exponential ($b = a + e^z$) | Log-correction is non-zero |
 | Support $(-\infty, b_{\max})$ | Mirrored exponential ($b = b_{\max} - e^z$) | Log-correction is non-zero |
 | `TDist` | Identity | Log-correction accounts for heavier tails |
-| `NormalizingPlanarFlow` | Bijector flow | Jacobian cancels; log-correction = 0 |
+| `NormalizingPlanarFlow` | Bijector flow | Jacobian cancels; log-correction = 0 for the default base `N(0, I)`, else $\log q_0(z) - \log \varphi(z)$ for the base $q_0$ |
 | Any `ContinuousUnivariateDistribution` | By support shape | Generic fallback; log-correction is non-zero |
 
 Every interval support is covered, with either bound finite or infinite.

@@ -9,9 +9,10 @@
 # For GaussianRE (η = μ + Lz), the push-forward of N(0,I) IS the prior exactly,
 # so logcorrection = 0 and the GH weights alone account for the prior measure.
 #
-# For NormalizingPlanarFlow RE (η = F(z), base N(0,I)):
-#   p(η) * |det J_F(z)| = N(z;0,I) / |det J_F(z)| * |det J_F(z)| = N(z;0,I)
-# The Jacobian cancels exactly, so logcorrection = 0 here too.
+# For NormalizingPlanarFlow RE (η = F(z), base q0):
+#   p(η) * |det J_F(z)| = q0(z) / |det J_F(z)| * |det J_F(z)| = q0(z)
+# The Jacobian cancels exactly, so logcorrection = log q0(z) - log N(z;0,I), which is 0
+# for the default base N(0,I).
 
 using LinearAlgebra
 using Distributions
@@ -122,7 +123,8 @@ concatenates the per-segment outputs:
 
 `logcorrection = 0` for all supported segment types:
 - Gaussian (`f_k(z_k) = μ_k + L_k z_k`): GH weights absorb `N(z_k; 0, I)` exactly.
-- NPF (`f_k(z_k) = F_k(z_k)`, base `N(0,I)`): flow Jacobian cancels prior ratio.
+- NPF (`f_k(z_k) = F_k(z_k)`, base `N(0,I)`): flow Jacobian cancels prior ratio
+  (another base `q0` adds the correction `log q0(z_k) - log N(z_k; 0, I)`).
 
 The type parameter `T` tracks the element type of the accumulator (may be a
 `ForwardDiff.Dual` when `θ` carries gradient tags).
@@ -201,7 +203,8 @@ Construct the batch-level RE measure for sparse-grid quadrature.
 - Any `ContinuousUnivariateDistribution` with finite (a,b) support: same formula.
 
 *Flows:*
-- `NormalizingPlanarFlow`: correction = 0 (flow Jacobian cancels prior ratio).
+- `NormalizingPlanarFlow`: correction = 0 (flow Jacobian cancels prior ratio) for the
+  default base `N(0, I)`, else `log q0(z) - log N(z; 0, I)` for the base `q0`.
 
 **Generic fallback:** Any `ContinuousUnivariateDistribution` not matched by the explicit
 branches above is handled via the generic transport, with `Distributions.logpdf` called
@@ -580,7 +583,20 @@ function build_re_measure_from_batch(
                 let b = bij
                     push!(segment_fns, z_k -> b(z_k))
                 end
-                push!(correction_fns, nothing)
+                # A base q0 other than N(0, I) enters as the density ratio q0(z) / φ(z).
+                q0 = _flow_base(dist)
+                if _is_std_mvnormal(q0)
+                    push!(correction_fns, nothing)
+                else
+                    has_correction = true
+                    let q0 = q0
+                        push!(
+                            correction_fns,
+                            z_k -> Distributions.logpdf(q0, z_k) + sum(abs2, z_k) / 2 +
+                                length(z_k) * log(2π) / 2
+                        )
+                    end
+                end
                 push!(μ_segs, nothing)
                 push!(L_diags, nothing)
 
@@ -653,6 +669,10 @@ function build_re_measure_from_batch(
         has_correction, all_unbounded
     )
 end
+
+# Base N(0, I) of a flow segment: the push-forward needs no correction.
+_is_std_mvnormal(q0) = q0 isa Distributions.AbstractMvNormal &&
+    all(iszero, Distributions.mean(q0)) && Distributions.cov(q0) == I
 
 # ---------------------------------------------------------------------------
 # CenteredREMeasure: AGHQ measure centered at EBE mode b* with local curvature
