@@ -553,6 +553,17 @@ end
     @test NoLimits._validate_cv_loss(cv, (d::Bernoulli, y) -> (y - mean(d))^2) === nothing
     @test_throws ErrorException NoLimits._validate_cv_loss(cv, d -> 0.0)
 
+    # ODE models are probed with their own first outcome distribution and observation
+    # (x1(0) = 1, σ = 0.4 at the initial values), not with Normal(0, 1).
+    dm_ode = fx_ode_dm()
+    d, y = NoLimits._cv_loss_probe(dm_ode)
+    @test y == 0.9
+    @test mean(d) ≈ 1.0
+    @test std(d) ≈ 0.4
+    cv_ode = cross_validate(dm_ode, 2; kind = :id, rng = MersenneTwister(1))
+    @test NoLimits._validate_cv_loss(cv_ode, (d, y) -> (y - d.μ)^2 / d.σ) === nothing
+    @test_throws ErrorException NoLimits._validate_cv_loss(cv_ode, d -> 0.0)
+    @test_throws ErrorException NoLimits._validate_cv_loss(cv_ode, (d::Poisson, y) -> 0.0)
 end
 
 # Observation folds hide a held-out outcome but keep its row as a knot of the dynamic

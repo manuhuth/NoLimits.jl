@@ -834,8 +834,16 @@ end
 # Per-observation loss failures degrade to NaN by design (one bad row should not abort a
 # fold), which meant a wrong-arity or non-numeric callback silently produced an all-NaN
 # loss column. Check the contract once, up front, instead (#220).
-function _validate_cv_loss(cv_spec::CVSpec, loss)
-    d, y = _cv_loss_probe(cv_spec.dm)
+function _validate_cv_loss(cv_spec::CVSpec, loss; ode_args::Tuple = (), ode_kwargs::NamedTuple = NamedTuple())
+    probe_in = _cv_loss_probe(cv_spec.dm; ode_args = ode_args, ode_kwargs = ode_kwargs)
+    # No outcome distribution could be computed (failed ODE solve at the initial
+    # values): check the arity only rather than probe with a family the model lacks.
+    if probe_in === nothing
+        any(m -> m.nargs == 3 || m.isva, methods(loss)) ||
+            error("The cv `loss` callback must take two arguments, `(distribution, observation)`, and return a real number. Got $(repr(loss)).")
+        return nothing
+    end
+    d, y = probe_in
     applicable(loss, d, y) ||
         error("The cv `loss` callback must take two arguments, `(distribution, observation)`, and return a real number; it has no method for $(nameof(typeof(d))) and $(typeof(y)). Got $(repr(loss)).")
     probe = try
@@ -850,10 +858,10 @@ end
 
 # Probe with the model's own first outcome distribution and observed value, so losses
 # specific to that family (d.p, typed methods) pass; Normal(0, 1) where none is at hand.
-function _cv_loss_probe(dm::DataModel)
+function _cv_loss_probe(dm::DataModel; ode_args::Tuple = (), ode_kwargs::NamedTuple = NamedTuple())
     fallback = (Normal(0.0, 1.0), 0.0)
     model = get_model(dm)
-    get_de(model) === nothing || return fallback
+    get_de(model) === nothing || return _cv_loss_probe_de(dm, ode_args, ode_kwargs)
     col = first(get_obs_cols(dm))
     y = findfirst(!_obs_is_missing, _get_col(get_df(dm), col))
     y === nothing && return fallback
@@ -867,6 +875,31 @@ function _cv_loss_probe(dm::DataModel)
     end
     hasproperty(obs, col) || return fallback
     return (getproperty(obs, col), _get_col(get_df(dm), col)[y])
+end
+
+# Outcome distributions of a DE model need the ODE solution: evaluate individuals at the
+# initial values and prior-mean random effects and record the first `(dist, y)` pair the
+# scoring code would hand to the loss. `nothing` when none can be computed.
+function _cv_loss_probe_de(dm::DataModel, ode_args::Tuple, ode_kwargs::NamedTuple)
+    return try
+        model = get_model(dm)
+        θ0 = get_θ0_untransformed(get_fixed(model))
+        re_names = get_re_names(get_random(model))
+        η = isempty(re_names) ? nothing : _cv_population_eta(dm, θ0, re_names, NamedTuple())
+        cache = build_ll_cache(
+            dm; ode_args = ode_args, ode_kwargs = ode_kwargs,
+            serialization = EnsembleSerial(), force_saveat = true
+        )
+        probe = Ref{Any}(nothing)
+        capture = (d, y) -> (probe[] === nothing && (probe[] = (d, y)); 0.0)
+        for j in eachindex(get_individuals(dm))
+            _eval_individual_obs(dm, j, θ0, η === nothing ? ComponentArray() : η[j], cache, capture)
+            probe[] === nothing || break
+        end
+        probe[]
+    catch
+        nothing
+    end
 end
 
 """
@@ -955,7 +988,8 @@ function fit_cv(
         error("unseen_re_mode must be :mean or :montecarlo, got $unseen_re_mode")
     n_mc_samples >= 1 ||
         error("n_mc_samples must be >= 1; got $(n_mc_samples).")
-    loss === nothing || _validate_cv_loss(cv_spec, loss)
+    loss === nothing ||
+        _validate_cv_loss(cv_spec, loss; ode_args = ode_args, ode_kwargs = ode_kwargs)
     if method isa Pooled || method isa PooledMap
         (seen_re_mode == :ebe && unseen_re_mode == :mean) ||
             error(
