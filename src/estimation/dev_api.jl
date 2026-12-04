@@ -480,7 +480,8 @@ implicit `db*/dθ` envelope correction, so naive AD through the re-optimized mod
 needed. `value` is identical to `laplace_marginal` at the same arguments. The batch form
 takes one supplied mode `b_star`; the population form finds the modes and sums both value and
 gradient over batches (subjects are independent, so per-site sums are exact - this is the
-federation property). The population form runs the fit's own objective kernel (including the
+federation property; the batch form is unweighted, so with `DataModel(...; weights)` multiply
+each batch pair by its batch weight before summing). The population form runs the fit's own objective kernel (including the
 block-arrow path for crossed random effects); its modes follow `ebe_options` (default
 `EBEOptions()`, plus `rescue`), while `objective_and_gradient(Laplace()/FOCEI(), …)` uses the
 method's inner solver settings and so returns the fit's objective and gradient. The `FitContext` form is the same population computation with the
@@ -958,11 +959,11 @@ Shipped dispatches, and the finer-grained forms:
   - `Laplace`, `FOCEI`: the population [`laplace_marginal_gradient`](@ref) with the method's own
     curvature (exact inner Hessian / Fisher information), Hessian options, inner mode solver
     and `batch_threading`; an explicit `ebe_options` replaces the inner solver. Per-batch form
-    `objective_and_gradient(method, dm, θ, batch, b_star; const_cache, …)`; batch pairs sum to
-    the population pair (the federation property).
-  - `GHQuadrature`: sweeps [`ghq_marginal`](@ref), whose adaptive centers are built from the
-    Dual-stripped `θ` and are therefore CONSTANT with respect to the gradient - the fit's own
-    convention, so the returned gradient is the one `fit_model(dm, GHQuadrature())` optimizes.
+    `objective_and_gradient(method, dm, θ, batch, b_star; const_cache, …)`; the batch pairs,
+    each multiplied by its batch weight, add up to the population pair (the federation property).
+  - `GHQuadrature`: sweeps [`ghq_marginal`](@ref); the gradient differentiates the adaptive
+    centers and scale as well (they move with `θ`), as the fit does, so the returned gradient
+    is the one `fit_model(dm, GHQuadrature())` optimizes.
     Per-batch form `objective_and_gradient(method, dm, θ, batch; const_cache, …)`.
   - `Pooled`: sweeps the plug-in objective `loglikelihood(dm, θ, η(θ))` with AD flowing through
     `η(θ)`, as the pooled fit does. The plug-in `strategies` are derived from the method and `θ`
@@ -972,6 +973,9 @@ Shipped dispatches, and the finer-grained forms:
   - `MLE`, `MAP`: sweeps `loglikelihood` (plus `logprior` for `MAP`). `MLE` also has the
     per-individual form `objective_and_gradient(MLE(), dm, θ, idx)`. Like `fit_model`, these
     require a model WITHOUT random effects; use `Laplace`, `SAEM` or `MCMC` otherwise.
+
+Per-batch and per-individual pairs are unweighted: with `DataModel(...; weights)`, multiply
+each by its batch (individual) weight before summing to obtain the population pair.
 
 The `FitContext` form (`Laplace`, `FOCEI`, `GHQuadrature`, `MLE`, `MAP`, `Pooled`) returns
 identical results and reuses the context's batch infos, constant-RE cache and likelihood cache

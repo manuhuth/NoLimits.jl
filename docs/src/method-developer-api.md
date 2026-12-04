@@ -66,8 +66,8 @@ preconditioning and free/constant merging stay in the fit. The gradient is a `Co
 on θ's axes (or the transformed axes), and each dispatch reuses the route its own fit
 differentiates, so the gradient vanishes at that method's own optimum. `Laplace` and `FOCEI`
 forward to the analytic `laplace_marginal_gradient` kernel with their own curvature;
-`GHQuadrature` sweeps the quadrature sum with the adaptive centers held fixed at θ, exactly as
-its fit does; `Pooled` differentiates through the plug-in `η(θ)`; `MLE` and `MAP` sweep the
+`GHQuadrature` sweeps the quadrature sum and differentiates the adaptive centers and scale as
+well, exactly as its fit does; `Pooled` differentiates through the plug-in `η(θ)`; `MLE` and `MAP` sweep the
 log-likelihood, with MAP's log-priors included. Penalties are opt-in
 (`include_penalty = true`, `penalty = (; a = 100.0)`).
 
@@ -76,7 +76,9 @@ order: central finite differences over the analytic gradient for `Laplace`/`FOCE
 evaluations, roughly five to six digits), a second-order ForwardDiff sweep elsewhere. Marginal
 methods also have per-batch forms (`objective_and_gradient(method, dm, θ, batch, b_star; …)`)
 and `MLE` a per-individual form, whose value and gradient pairs sum to the population pair -
-the property federated aggregation and per-subject clipping rely on.
+the property federated aggregation and per-subject clipping rely on. These pairs are
+unweighted: with `DataModel(...; weights)`, multiply each by its batch (individual) weight
+before summing.
 
 A user-defined `FittingMethod` joins this protocol by adding its own `objective_and_gradient`
 method; sampling-based methods (SAEM, MCEM, MCMC, VI) have no deterministic θ-objective and

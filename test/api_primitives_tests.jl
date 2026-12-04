@@ -615,7 +615,7 @@ end
             @test NoLimits._ba_structure(dmg, infos_g[1], cc_g) !== nothing
         end
 
-        @testset "GHQuadrature keeps the fit's fixed centers" begin
+        @testset "GHQuadrature differentiates the fit's adaptive centers" begin
             m = NoLimits.GHQuadrature(; level = 3)
             gm(θx) = NoLimits.ghq_marginal(dm, θx; level = 3)
             for s in (1.0, 0.85)
@@ -623,9 +623,8 @@ end
                 v, g = og(m, dm, θ)
                 @test v ≈ gm(θ) rtol = 1.0e-12
                 @test getaxes(g) == getaxes(θ)
-                # FD of `ghq_marginal` pins the fixed-center convention: the adaptive
-                # centers are built from the Dual-stripped θ, so the FD of the scalar cover
-                # and the AD gradient are the same object.
+                # FD of `ghq_marginal` pins the convention: the adaptive centers and scale
+                # move with θ, so the FD of the scalar cover and the AD gradient agree.
                 fd_check(gm, θ, g)
                 _, gt = og(m, dm, θ; scale = :transformed)
                 fd_check(θtx -> gm(it(θtx)), ft(θ), gt)
@@ -1504,6 +1503,20 @@ end
         @test_throws r"likelihood_weights" compute_uq(rw; method = :wald, vcov = :hessian)
     end
 
+    # Per-batch GHQ pairs are unweighted; Σ w_b · pair is the weighted population pair.
+    ghq2 = NoLimits.GHQuadrature(level = 2)
+    _, infos_w, cc_w = NoLimits.build_re_batch_infos(dmw, NamedTuple())
+    vpop, gpop = og(ghq2, dmw, θ)
+    vsum, gsum = 0.0, zeros(length(gpop))
+    for info in infos_w
+        vb, gb = og(ghq2, dmw, θ, info; const_cache = cc_w)
+        wb = NoLimits.get_weights(dmw)[first(NoLimits.get_batch_individuals(info))]
+        vsum += wb * vb
+        gsum .+= wb .* collect(gb)
+    end
+    @test vsum ≈ vpop rtol = 1.0e-10
+    @test gsum ≈ collect(gpop) rtol = 1.0e-8
+
     # Weight 0 is removal, also for an individual whose log-likelihood is -Inf (#425).
     bad = df[df.ID .== 1, :]
     bad.ID .= maximum(df.ID) + 1
@@ -1553,6 +1566,11 @@ end
     vd, gd = og(NoLimits.MLE(), dmn_d, θn)
     @test vw ≈ vd rtol = 1.0e-12
     @test collect(gw) ≈ collect(gd) rtol = 1.0e-10
+    # Per-individual MLE pairs are unweighted; Σ w_i · pair is the population pair.
+    wn = NoLimits.get_weights(dmn_w)
+    pairs_n = [og(NoLimits.MLE(), dmn_w, θn, i) for i in eachindex(wn)]
+    @test sum(wn[i] * pairs_n[i][1] for i in eachindex(wn)) ≈ vw rtol = 1.0e-12
+    @test sum(wn[i] .* collect(pairs_n[i][2]) for i in eachindex(wn)) ≈ collect(gw) rtol = 1.0e-10
 
     # Wald: a weighted DataModel defaults to the sandwich. A constant weight c scales H by c
     # and the meat by c^2, so the sandwich equals the unweighted one.
