@@ -215,6 +215,8 @@ function get_initialde_builder(
     ]
 
     binds_funs = [
+        _helper_unmarker(sym) !== nothing ?
+            :($(sym) = getproperty(helpers, $(QuoteNode(_helper_unmarker(sym))))) :
         quote
                 if hasproperty(model_funs, $(QuoteNode(sym)))
                     $(sym) = getproperty(model_funs, $(QuoteNode(sym)))

@@ -139,6 +139,45 @@ end
     u0 = calculate_initial_state(model, θ, η, const_covariates_i)
     @test u0 == [θ.a + θ.b + 2.0 + _NL467_INITIAL_VALUE]
     @test (@inferred NoLimits.calculate_prede(model, θ, η, const_covariates_i)).pre == θ.a + θ.b + 2.0
+
+    # A helper named like a NoLimits-visible function (`logistic`) is the one called in
+    # @randomEffects, @preDifferentialEquation, @DifferentialEquation and @initialDE.
+    m_h = @Model model begin
+        @helpers begin
+            logistic(v) = v + 1.0
+        end
+        @randomEffects begin
+            η = RandomEffect(Normal(logistic(a), 1.0); column = :ID)
+        end
+        @preDifferentialEquation begin
+            pre = logistic(a) + b + x.Age
+        end
+        @DifferentialEquation begin
+            D(x1) ~ -logistic(a) * x1 + pre
+        end
+        @initialDE begin
+            x1 = logistic(pre)
+        end
+        @formulas begin
+            y = x1(t) + η
+        end
+    end
+    m_h = set_solver_config(m_h; kwargs = (; abstol = 1.0e-10, reltol = 1.0e-10))
+    pre_h = NoLimits.calculate_prede(m_h, θ, ComponentArray(η = 0.3), const_covariates_i).pre
+    @test pre_h ≈ 3.3
+    @test calculate_initial_state(m_h, θ, ComponentArray(η = 0.3), const_covariates_i) ≈ [4.3]
+    dists_h = create_random_effect_distribution(m_h.random.random)(
+        θ, const_covariates_i, get_model_funs(m_h), get_helper_funs(m_h)
+    )
+    @test dists_h.η == Normal(1.2, 1.0)
+    df_h = DataFrame(ID = [1, 1], t = [0.0, 1.0], Age = [2.0, 2.0], obs = [4.0, 3.0])
+    dm_h = DataModel(m_h, df_h; primary_id = :ID, time_col = :t)
+    x1_h(tt) = pre_h / 1.2 + (4.3 - pre_h / 1.2) * exp(-1.2 * tt)
+    ll_ref = sum(logpdf(Normal(x1_h(tt) + 0.3, 1.0), yv) for (tt, yv) in zip(df_h.t, df_h.obs)) +
+        logpdf(Normal(1.2, 1.0), 0.3)
+    @test isapprox(
+        complete_data_loglikelihood(dm_h, 1, θ, ComponentArray(η = 0.3)), ll_ref; atol = 1.0e-6
+    )
     @test_throws "Unknown symbol missing_initial_value in initialDE." @Model model begin
         @initialDE begin
             x1 = missing_initial_value

@@ -1670,6 +1670,8 @@ macro DifferentialEquation(block)
     )
 
     compile_funs = [
+        _helper_unmarker(sym) !== nothing ?
+            :(getproperty(helper_functions, $(QuoteNode(_helper_unmarker(sym))))) :
         quote
                 if hasproperty(varying_covariates, $(QuoteNode(sym)))
                     getproperty(varying_covariates, $(QuoteNode(sym)))

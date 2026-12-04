@@ -231,6 +231,8 @@ macro preDifferentialEquation(block)
     _unknown_fun = sym -> sym in names ? :() :
         :(error($("Unknown function $(sym) in preDifferentialEquation.")))
     binds_funs = [
+        _helper_unmarker(sym) !== nothing ?
+            :($(sym) = getproperty(helper_functions, $(QuoteNode(_helper_unmarker(sym))))) :
         quote
                 if hasproperty(model_funs, $(QuoteNode(sym)))
                     $(sym) = getproperty(model_funs, $(QuoteNode(sym)))

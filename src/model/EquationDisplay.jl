@@ -179,11 +179,11 @@ function get_equation_lines(m::Model)
     lines = Expr[]
 
     if m.de.prede !== nothing
-        append!(lines, get_prede_lines(m.de.prede))
+        append!(lines, _unmark_helper_calls.(get_prede_lines(m.de.prede)))
     end
 
     if m.de.de !== nothing
-        append!(lines, get_de_lines(m.de.de))
+        append!(lines, _unmark_helper_calls.(get_de_lines(m.de.de)))
     end
 
     f = m.formulas.formulas
