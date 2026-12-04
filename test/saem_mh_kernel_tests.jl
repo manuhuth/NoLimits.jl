@@ -765,3 +765,28 @@ end
     @test_throws ErrorException fit_model(dm, NoLimits.Laplace(); re_0 = re0)
     @test_throws ArgumentError NoLimits._em_re_0_bstars(dm, infos, zeros(6))
 end
+
+@testset "Turing E-step starts at the given random effects (vector REs, levels ≥ 2)" begin
+    # A near-frozen HMC chain stays at its initial point, so the first draw shows where the
+    # chain started: at `re_0` (flat b) and, warm-started, at the previous chain's last draw.
+    frozen = Turing.HMC(1.0e-12, 1)
+    for dm in (fx_mg_dm(), fx_mvn_dm())
+        _, infos, cc = NoLimits.build_re_batch_infos(dm, NamedTuple())
+        cache = NoLimits.build_ll_cache(dm)
+        θ = NoLimits.get_θ0_untransformed(NoLimits.get_fixed(NoLimits.get_model(dm)))
+        re_names = NoLimits.get_re_names(NoLimits.get_laplace_cache(NoLimits.get_re_group_info(dm)))
+        for info in infos
+            b0 = collect(range(0.1, 0.9; length = NoLimits.get_n_b(info)))
+            s, lastp, _ = NoLimits._mcem_sample_batch(
+                dm, info, θ, cc, cache, frozen, (n_samples = 2,), MersenneTwister(1),
+                re_names, false, b0
+            )
+            @test isapprox(s[:, 1], b0; atol = 1.0e-8)
+            s2, _, _ = NoLimits._mcem_sample_batch(
+                dm, info, θ, cc, cache, frozen, (n_samples = 2,), MersenneTwister(2),
+                re_names, true, lastp
+            )
+            @test isapprox(s2[:, 1], s[:, end]; atol = 1.0e-8)
+        end
+    end
+end

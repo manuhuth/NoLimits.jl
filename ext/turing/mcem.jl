@@ -153,6 +153,33 @@ function _define_mcem_batch_model(re_names::Vector{Symbol})
     return fname
 end
 
+# `last_params` is keyed by flat chain names (`η_v1`, `η_v1[k]`, `η_vals[j]`, `η_vals[j][k]`),
+# but the model's VarNames are `η_v1` (scalar or vector) and `η_vals[j]`. Regroup the values
+# under the top-level symbols so every level is found; levels with missing keys are left out
+# (prior draw).
+function _mcem_turing_init_params(last_params::NamedTuple, info, re_names)
+    out = Pair{Symbol, Any}[]
+    for (ri, re) in enumerate(re_names)
+        meta = get_re_info(info)[ri]
+        ranges = get_ranges(meta)
+        nl = length(get_levels(get_re_map(meta)))
+        scalar = get_is_scalar(meta)
+        vals = map(1:nl) do li
+            base = li == 1 ? string(re, "_v1") : string(re, "_vals[", li, "]")
+            ks = scalar ? [Symbol(base)] : [Symbol(base, "[", k, "]") for k in eachindex(ranges[li])]
+            all(k -> haskey(last_params, k), ks) || return nothing
+            v = [Float64(getfield(last_params, k)) for k in ks]
+            return scalar ? v[1] : v
+        end
+        nl >= 1 && vals[1] !== nothing && push!(out, Symbol(re, :_v1) => vals[1])
+        if nl >= 2 && all(!isnothing, vals[2:end])
+            vals[1] = vals[2]   # `η_vals[1]` is not a model variable; any value of the right type
+            push!(out, Symbol(re, :_vals) => [v for v in vals])
+        end
+    end
+    return NamedTuple(out)
+end
+
 function NoLimits._mcem_sample_batch_turing(
         dm, info, θ, const_cache, cache, sampler,
         turing_kwargs, rng,
@@ -184,7 +211,7 @@ function NoLimits._mcem_sample_batch_turing(
         warm_start = true
     end
     chain = if warm_start && last_params isa NamedTuple && !isempty(last_params)
-        init = DynamicPPL.InitFromParams(last_params)
+        init = DynamicPPL.InitFromParams(_mcem_turing_init_params(last_params, info, re_names))
         Base.invokelatest(
             Turing.sample, rng, model, sampler, n_samples;
             adapt_kw..., initial_params = init, tkwargs...
