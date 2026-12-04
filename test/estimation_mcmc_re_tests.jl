@@ -254,6 +254,9 @@ end
     @test NoLimits.get_chain(res_nuts) isa MCMCChains.Chains
     @test res_mh isa FitResult
     @test NoLimits.get_chain(res_mh) isa MCMCChains.Chains
+    # A 1-d flow is sampled as a vector, so the chain names it `η_flow_vals[i][1]`.
+    @test all(isfinite, NoLimits.get_random_effects(res_nuts).η_flow[!, end])
+    @test NoLimits.build_plot_cache(res_nuts) isa NoLimits.PlotCache
 end
 
 @testset "MCMC RE with NN/SoftTree/Spline" begin

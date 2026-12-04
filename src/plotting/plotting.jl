@@ -801,6 +801,9 @@ function _mcmc_random_effects_means(
         for (i, lvl) in enumerate(levels_free)
             if dim == 1
                 name = Symbol(string(re), "_vals[", i, "]")
+                # A length-1 multivariate RE is sampled as a vector: `η_vals[i][1]`.
+                name_mv = Symbol(string(re), "_vals[", i, "][1]")
+                haskey(means, name) || (name = name_mv)
                 haskey(means, name) || error("MCMC chain is missing random effect $(name).")
                 re_map[lvl] = means[name]
             else
