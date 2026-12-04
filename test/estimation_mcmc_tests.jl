@@ -335,7 +335,7 @@ end
         @test get_uq_diagnostics(u).n_samples == 10
         @test get_uq_diagnostics(u).n_chains == 2
         @test get_uq_estimates(u; scale = :natural, as_component = false) ≈ ref
-        @test NoLimits.summarize(r, u) isa NoLimits.FitResultSummary
+        @test NoLimits.summarize(r, u) isa NoLimits.UQResultSummary
         # linear mean, so integrating all ten post-warm-up draws gives the mean exactly
         p = NoLimits.predict(r, fx_nore_df(); re_mode = :population, marginal_draws = 50)
         @test p.prediction ≈ ref[1] .+ ref[2] .* fx_nore_df().t
