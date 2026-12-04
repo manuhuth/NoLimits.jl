@@ -89,6 +89,18 @@ function _gh_rule(n::Int)
     return nodes_prob[ord], log.(w_prob[ord])
 end
 
+# Prior mean at which FOCE freezes dispersion parameters. Distributions defines no `mean` for
+# LogitNormal; a fixed rule keeps it a smooth function of (μ, σ), identical for Dual inputs.
+const _LOGITNORMAL_MEAN_RULE = _gh_rule(40)
+
+_foce_re_mean(d) = _re_mean(d)
+
+function _foce_re_mean(d::LogitNormal)
+    μ, σ = Distributions.params(d)
+    x, lw = _LOGITNORMAL_MEAN_RULE
+    return sum(exp(lw[k]) * logistic(μ + σ * x[k]) for k in eachindex(x))
+end
+
 # ---------------------------------------------------------------------------
 # Multi-index enumeration
 # ---------------------------------------------------------------------------

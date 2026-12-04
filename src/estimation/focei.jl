@@ -540,10 +540,10 @@ function _focei_prior_mean_b_impl(
             rep = get_reps(info)[li]
             r = get_ranges(info)[idx]
             mv = if single == 0
-                _re_mean(getproperty(_level_re_dists(shared, dm, info, ri, li, θ_re, cache), re))
+                _foce_re_mean(getproperty(_level_re_dists(shared, dm, info, ri, li, θ_re, cache), re))
             elseif rep == single
                 own === nothing && (own = _own_re_dists(dm, single, θ_re, cache))
-                v = _re_mean(getproperty(own, re))
+                v = _foce_re_mean(getproperty(own, re))
                 _focei_store_mean!(shared_means, ri, level_id, θ_re, v)
                 v
             else
@@ -591,7 +591,7 @@ function _focei_shared_mean(sm, dm::DataModel, ri, level_id, rep, re, θ_re, cac
         hit = lock(() -> get(sm.d, (ri, level_id), nothing), sm.lock)
         hit !== nothing && _bits_equal(θ_re, hit[1]) && return hit[2]
     end
-    mv = _re_mean(getproperty(_own_re_dists(dm, rep, θ_re, cache), re))
+    mv = _foce_re_mean(getproperty(_own_re_dists(dm, rep, θ_re, cache), re))
     _focei_store_mean!(sm, ri, level_id, θ_re, mv)
     return mv
 end
@@ -1234,9 +1234,22 @@ function _foce_validate_prior_means(dm::DataModel; ode_args::Tuple, ode_kwargs::
     for info in batch_infos
         nb = get_n_b(info)
         nb == 0 && continue
-        dists = _focei_obs_dists_batch(dm, info, θ_re, zeros(nb), const_cache, ll_cache)
+        dists = _focei_obs_dists_at_start(dm, info, θ_re, const_cache, ll_cache)
+        dists === nothing && continue
         any(d -> !isempty(_focei_dispersion_indices(d)), dists) || continue
-        m = _focei_prior_mean_b(dm, info, θ_re, const_cache, ll_cache)
+        m = try
+            _focei_prior_mean_b(dm, info, θ_re, const_cache, ll_cache)
+        catch err
+            err isa MethodError || rethrow(err)
+            throw(
+                ArgumentError(
+                    "FOCE evaluates dispersion parameters at the random-effects prior mean, " *
+                        "which is not available for this random-effects distribution " *
+                        "($(sprint(showerror, err; context = :limit => true))). " *
+                        "Use FOCEI or Laplace instead."
+                )
+            )
+        end
         all(isfinite, m) || throw(
             ArgumentError(
                 "FOCE evaluates dispersion parameters at the random-effects prior mean, " *
@@ -1255,7 +1268,8 @@ function _default_re_approx(dm::DataModel; ode_args::Tuple = (), ode_kwargs::Nam
         FOCEI() : Laplace()
 end
 
-# First outcome distribution FOCEI cannot handle (at the initial values, b = 0), or nothing.
+# First outcome distribution FOCEI cannot handle (at the initial values and the default
+# inner start), or nothing.
 function _focei_unsupported_dist(dm::DataModel; ode_args::Tuple, ode_kwargs::NamedTuple)
     fe = get_fixed(get_model(dm))
     θ0 = get_θ0_untransformed(fe)
@@ -1266,14 +1280,26 @@ function _focei_unsupported_dist(dm::DataModel; ode_args::Tuple, ode_kwargs::Nam
     )
     for info in batch_infos
         get_n_b(info) == 0 && continue
-        b0 = zeros(Float64, get_n_b(info))
-        dists = _focei_obs_dists_batch(dm, info, θ_re, b0, const_cache, ll_cache)
-        isempty(dists) && continue
+        dists = _focei_obs_dists_at_start(dm, info, θ_re, const_cache, ll_cache)
+        (dists === nothing || isempty(dists)) && continue
         for d in dists
             _focei_is_supported(d) || return d
         end
     end
     return nothing
+end
+
+# Outcome distributions of a batch at the default inner start (the prior mean, inside the
+# random-effects support, unlike b = 0 for e.g. a LogNormal random effect); `nothing` when
+# they cannot be built there.
+function _focei_obs_dists_at_start(dm::DataModel, info::REBatchInfo, θ_re, const_cache, ll_cache)
+    b0 = _laplace_default_b0(dm, info, θ_re, const_cache, ll_cache)
+    return try
+        _focei_obs_dists_batch(dm, info, θ_re, b0, const_cache, ll_cache)
+    catch err
+        _is_numeric_error(err) || rethrow(err)
+        nothing
+    end
 end
 
 # -------------------------------------------------------------------------------------

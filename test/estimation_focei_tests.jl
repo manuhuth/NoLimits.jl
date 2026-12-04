@@ -601,6 +601,44 @@ end
     dm = DataModel(model, df; primary_id = :ID, time_col = :t)
     @test_throws ArgumentError fit_model(dm, NL.FOCE())
     @test NL._focei_validate_distributions(dm; ode_args = (), ode_kwargs = NamedTuple()) === nothing
+
+    # A LogitNormal random effect: b = 0 is outside its support (Exponential(0) throws in the
+    # up-front outcome check) and Distributions has no `mean` for it (FOCE's prior mean).
+    model_ln = @Model begin
+        @fixedEffects begin
+            mp = RealNumber(-0.5)
+            ω = RealNumber(0.7; scale = :log)
+            σ = RealNumber(0.2; scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @randomEffects begin
+            p = RandomEffect(LogitNormal(mp, ω); column = :ID)
+        end
+        @formulas begin
+            y ~ Exponential(p)
+            z ~ Normal(p, σ * (1 + p))
+        end
+    end
+    df_ln = DataFrame(
+        ID = repeat(1:4, inner = 2), t = repeat([0.0, 1.0], 4),
+        y = [0.3, 0.5, 0.2, 0.6, 0.4, 0.1, 0.7, 0.3],
+        z = [0.35, 0.42, 0.28, 0.33, 0.51, 0.47, 0.3, 0.38]
+    )
+    dm_ln = DataModel(model_ln, df_ln; primary_id = :ID, time_col = :t)
+    @test NL._default_re_approx(dm_ln) isa NL.FOCEI
+    m_ref = sum(w * (1 / (1 + exp(0.5 - 0.7 * x))) * pdf(Normal(), x) for (x, w) in zip(-12:0.001:12, Iterators.repeated(0.001)))
+    @test NL._foce_re_mean(LogitNormal(-0.5, 0.7)) ≈ m_ref rtol = 1.0e-8
+    θln = NL.get_params(dm_ln; scale = :untransformed)
+    vln, gln = NL.objective_and_gradient(NL.FOCE(), dm_ln, θln)
+    objln(x) = NL.objective_and_gradient(NL.FOCE(), dm_ln, ComponentArray(x, getaxes(θln)))[1]
+    @test isfinite(vln)
+    @test collect(gln) ≈ FiniteDifferences.grad(central_fdm(5, 1), objln, collect(θln))[1] rtol = 1.0e-5
+    for M in (NL.FOCEI, NL.FOCE)
+        r = fit_model(dm_ln, M(; optim_kwargs = (; maxiters = 3)); serialization = NL.EnsembleSerial())
+        @test isfinite(NL.get_objective(r))
+    end
 end
 
 @testset "FOCE objective is bounded when the frozen dispersion depends on θ (#457)" begin
