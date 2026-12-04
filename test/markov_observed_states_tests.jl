@@ -45,6 +45,45 @@ end
 
     @test isapprox(p_pathsum, p_expm; rtol = 1.0e-9, atol = 1.0e-10)
     @test isapprox(sum(p_pathsum), 1.0; atol = 1.0e-12)
+
+    # Progressive chains against the closed form in 256-bit arithmetic: short gaps and close
+    # rates make the Float64 path sum cancel, and tiny rates must not be dropped.
+    function chain_ref(rates, dt)
+        return setprecision(BigFloat, 256) do
+            λb = [big.(rates); big(0.0)]
+            Float64.(
+                [
+                    prod(λb[1:(j - 1)]; init = big(1.0)) * sum(
+                            exp(-λb[k] * big(dt)) /
+                                prod((λb[l] - λb[k] for l in 1:j if l != k); init = big(1.0))
+                            for k in 1:j
+                        ) for j in eachindex(λb)
+                ]
+            )
+        end
+    end
+    function chain_p(rates, dt)
+        m = length(rates) + 1
+        Qc = zeros(m, m)
+        for k in eachindex(rates)
+            Qc[k, k] = -rates[k]
+            Qc[k, k + 1] = rates[k]
+        end
+        return probabilities_hidden_states(
+            ContinuousTimeObservedStatesMarkovModel(Qc, Categorical([1.0; zeros(m - 1)]), dt)
+        )
+    end
+    for (rates, dt) in (
+            ([1.0, 2.0, 3.0, 4.0, 5.0], 1.0e-3),
+            ([2.0 + 1.0e-3 * (k - 1) for k in 1:6], 0.5),
+            ([3.0e-11, 8.0e-11], 2.0e10),
+            ([3.0e-11, 8.0e-11] .* 3600, 2.0e10 / 3600),
+        )
+        p = chain_p(rates, dt)
+        pr = chain_ref(rates, dt)
+        @test all(>=(0), p)
+        @test maximum(abs.(p .- pr) ./ pr) < 1.0e-6
+    end
 end
 
 @testset "CT observed MC: cyclic Q auto mode is consistent with matrix exponential" begin

@@ -53,7 +53,8 @@ function _ct_hmm_probabilities_pathsum_dag(
         transition_matrix::AbstractMatrix{<:Real},
         initial_p::AbstractVector{<:Real},
         Δt::Real;
-        atol::Real = 1.0e-10
+        atol::Real = 0.0,
+        check_conditioning::Bool = false
     )
     n_states = size(transition_matrix, 1)
     adj = _ct_hmm_adjacency(transition_matrix; atol = atol)
@@ -106,6 +107,19 @@ function _ct_hmm_probabilities_pathsum_dag(
         end
         p[j] = s
     end
+    if check_conditioning
+        # The alternating sum loses digits when |p_j| is small against its terms (short
+        # gaps, close rates); then the caller switches to the matrix exponential.
+        δt = _ct_hmm_primal(Δt)
+        for j in 1:n_states
+            s_abs = 0.0
+            for r in 1:n_states
+                s_abs += abs(_ct_hmm_primal(C[j, r])) * exp(-_ct_hmm_primal(λ[r]) * δt)
+            end
+            n_states * eps(Float64) * s_abs <= _CT_HMM_PATHSUM_RTOL * abs(_ct_hmm_primal(p[j])) ||
+                return nothing
+        end
+    end
     return p ./ sum(p)
 end
 
@@ -117,6 +131,10 @@ end
 # primal values (`_ct_hmm_primal`); the stationary solve stays generic and carries the
 # derivatives.
 const _CT_HMM_EQUIL_THRESHOLD = 200.0
+
+# Largest accepted round-off bound, relative to each state probability, of the path sum in
+# `:auto` mode.
+const _CT_HMM_PATHSUM_RTOL = 1.0e-8
 
 # Strip ForwardDiff Duals down to the primal real value (identity for plain reals).
 # Recursive: nested AD — e.g. a ForwardDiff Hessian over the random effects inside
@@ -130,10 +148,46 @@ const _CT_HMM_EQUIL_THRESHOLD = 200.0
 # Operates on the primal Float64 values so it works for both plain floats and Dual arrays.
 # The gap is a structural property of Q; the Dual (gradient) parts are irrelevant for
 # determining whether the system has reached equilibrium.
+# Only called for irreducible Q, which has exactly one zero eigenvalue: that one is dropped
+# by position, since an absolute cut-off also drops genuine slow modes.
 function _ct_hmm_spectral_gap(Q::AbstractMatrix)
     Q_float = map(_ct_hmm_primal, Q)
     λs = eigvals(Q_float)
-    return minimum(-real.(λs[abs.(λs) .> sqrt(eps(Float64))]))
+    length(λs) <= 1 && return Inf
+    k0 = argmin(abs.(λs))
+    return minimum(-real(λs[k]) for k in eachindex(λs) if k != k0)
+end
+
+# Strong connectivity of the rate graph. Only then is the stationary distribution unique and
+# the long-time limit of exp(QᵀΔt)p0 independent of p0.
+function _ct_hmm_irreducible(Q::AbstractMatrix)
+    n = size(Q, 1)
+    for reverse_edges in (false, true)
+        seen = falses(n)
+        seen[1] = true
+        stack = [1]
+        while !isempty(stack)
+            i = pop!(stack)
+            for j in 1:n
+                (seen[j] || j == i) && continue
+                q = reverse_edges ? Q[j, i] : Q[i, j]
+                if _ct_hmm_primal(q) > 0
+                    seen[j] = true
+                    push!(stack, j)
+                end
+            end
+        end
+        all(seen) || return false
+    end
+    return true
+end
+
+# Stationary distribution when exp(QᵀΔt)p0 has relaxed to it, otherwise `nothing`.
+function _ct_hmm_equilibrium(Q::AbstractMatrix, Δt::Real, max_exit_dt::Real)
+    max_exit_dt > _CT_HMM_EQUIL_THRESHOLD || return nothing
+    _ct_hmm_irreducible(Q) || return nothing
+    _ct_hmm_spectral_gap(Q) * _ct_hmm_primal(Δt) > _CT_HMM_EQUIL_THRESHOLD || return nothing
+    return _ct_hmm_stationary(Q)
 end
 
 # Stationary distribution of Q: null eigenvector of Qᵀ with ∑πᵢ = 1.
@@ -185,7 +239,7 @@ function _ct_hmm_probabilities_hidden_states(
         initial_p::AbstractVector{<:Real},
         Δt::Real;
         mode::Symbol = :auto,
-        atol::Real = 1.0e-10
+        atol::Real = 0.0
     )
     _ct_hmm_validate_mode(mode)
 
@@ -196,19 +250,15 @@ function _ct_hmm_probabilities_hidden_states(
         # _ct_hmm_stationary uses A\b which is generic and works for Dual.
         max_exit = maximum(-_ct_hmm_primal.(diag(transition_matrix)))
         max_exit_dt = max_exit * _ct_hmm_primal(Δt)
-        if max_exit_dt > _CT_HMM_EQUIL_THRESHOLD
-            gap = _ct_hmm_spectral_gap(transition_matrix)
-            if gap * _ct_hmm_primal(Δt) > _CT_HMM_EQUIL_THRESHOLD
-                π = _ct_hmm_stationary(transition_matrix)
-                π !== nothing && return π
-                # Non-ergodic Q: fall through to the matrix exponential
-            end
-        end
+        π = _ct_hmm_equilibrium(transition_matrix, Δt, max_exit_dt)
+        π !== nothing && return π
         return _ct_hmm_expv(transition_matrix, initial_p, Δt, max_exit_dt)
     end
 
     if mode == :pathsum || mode == :auto
-        p = _ct_hmm_probabilities_pathsum_dag(transition_matrix, initial_p, Δt; atol = atol)
+        p = _ct_hmm_probabilities_pathsum_dag(
+            transition_matrix, initial_p, Δt; atol = atol, check_conditioning = mode == :auto
+        )
         if p !== nothing
             return p
         end
@@ -220,17 +270,12 @@ function _ct_hmm_probabilities_hidden_states(
         end
     end
 
-    # :auto fell through (cyclic graph) — apply equilibrium shortcut before expv
+    # :auto fell through (cyclic graph or ill-conditioned path sum) — apply equilibrium
+    # shortcut before expv
     max_exit = maximum(-_ct_hmm_primal.(diag(transition_matrix)))
     max_exit_dt = max_exit * _ct_hmm_primal(Δt)
-    if max_exit_dt > _CT_HMM_EQUIL_THRESHOLD
-        gap = _ct_hmm_spectral_gap(transition_matrix)
-        if gap * _ct_hmm_primal(Δt) > _CT_HMM_EQUIL_THRESHOLD
-            π = _ct_hmm_stationary(transition_matrix)
-            π !== nothing && return π
-            # Non-ergodic Q: fall through to the matrix exponential
-        end
-    end
+    π = _ct_hmm_equilibrium(transition_matrix, Δt, max_exit_dt)
+    π !== nothing && return π
 
     return _ct_hmm_expv(transition_matrix, initial_p, Δt, max_exit_dt)
 end
