@@ -593,6 +593,23 @@ end  # @testset "GHQuadrature nodes.jl"
         end
     end
 
+    @testset "batch_loglik_ghq: mode-centered measure does not allocate per node" begin
+        model, dm = _make_simple_dm(1.0)
+        θ = get_θ0_untransformed(model.fixed.fixed)
+        _, batch_infos, const_cache = NoLimits._build_re_batch_infos(dm, NamedTuple())
+        ll_cache = build_ll_cache(dm)
+        info = first(i for i in batch_infos if i.n_b > 0)
+        re_m = NoLimits.build_re_measure_from_batch(info, θ, const_cache, dm, ll_cache)
+        mc = NoLimits._ghq_adaptive_measure(dm, info, θ, const_cache, ll_cache, re_m, nothing)
+        @test mc isa NoLimits.CenteredREMeasure
+        sg9, sg25 = NoLimits.get_sparse_grid(1, 9), NoLimits.get_sparse_grid(1, 25)
+        kern(sg) = NoLimits.batch_loglik_ghq(dm, info, θ, mc, sg, const_cache, ll_cache)
+        @test kern(sg25) ≈ NoLimits.batch_loglik_ghq(dm, info, θ, re_m, sg25, const_cache, ll_cache) atol = 1.0e-6
+        kern(sg9)
+        # 16 extra nodes: only the per-node result vector may grow
+        @test @allocated(kern(sg25)) - @allocated(kern(sg9)) <= 16 * 32
+    end
+
     @testset "_ghq_validate_re_distributions: Normal passes" begin
         _, dm = _make_simple_dm()
         # Should not throw

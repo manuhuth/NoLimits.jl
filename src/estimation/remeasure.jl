@@ -686,11 +686,43 @@ struct CenteredREMeasure{T <: Number, LT <: LowerTriangular{T, Matrix{T}}, F} <:
 end
 
 transform(re::CenteredREMeasure, z::AbstractVector) = re.b_star + re.S * z
-function logcorrection(re::CenteredREMeasure, z::AbstractVector)
-    b = re.b_star + re.S * z
+logcorrection(re::CenteredREMeasure, z::AbstractVector) = _logcorrection_at(re, z, transform(re, z))
+# `b = transform(re, z)` already computed by the caller (per-node kernel loop).
+_logcorrection_at(re::AbstractREMeasure, z::AbstractVector, b) = logcorrection(re, z)
+function _logcorrection_at(re::CenteredREMeasure, z::AbstractVector, b)
     return re.re_prior_logf(b) + re.log_det_S + 0.5 * sum(abs2, z) + 0.5 * length(z) * log(2π)
 end
 Base.eltype(::CenteredREMeasure{T}) where {T} = T
+
+function transform!(out::AbstractVector, re::CenteredREMeasure, z::AbstractVector)
+    mul!(out, re.S, z)
+    out .+= re.b_star
+    return out
+end
+_transform_buffer_len(re::CenteredREMeasure) = re.n_b
+
+# Batch RE prior log p(b | θ) with the θ-only work (symmetrized θ, prior distributions of a
+# single-individual batch) done once per measure instead of once per quadrature node.
+# Mutable so the measure holds a pointer: an inline DataModel made every dynamically
+# dispatched kernel call copy ~1 kB to the heap.
+mutable struct _CenteredPriorLogf{D, I, R, C, X, O}
+    dm::D
+    info::I
+    θ_re::R
+    cache::C
+    tctx::X
+    own::O
+end
+function _CenteredPriorLogf(dm::DataModel, info::REBatchInfo, θ::ComponentArray, cache::_LLCache)
+    θ_re = _symmetrize_psd_params(θ, get_fixed(get_model(dm)))
+    inds = get_inds(info)
+    own = length(inds) == 1 ? _own_re_dists(dm, only(inds), θ_re, cache) : nothing
+    shared = length(inds) == 1 ? nothing : _shared_re_dists(dm, info, θ_re, cache)
+    tctx = shared === nothing ? nothing : _LaplaceThetaCtx(θ_re, shared, nothing)
+    return _CenteredPriorLogf(dm, info, θ_re, cache, tctx, own)
+end
+@inline (f::_CenteredPriorLogf)(b) =
+    _re_free_prior_logf(f.dm, f.info, f.θ_re, b, f.cache; tctx = f.tctx, own = f.own)
 
 """
     build_centered_re_measure(b_star, batch_info, bi, θu, const_cache, dm, ll_cache; jitter, max_tries)
@@ -764,9 +796,7 @@ function build_centered_re_measure(
     issuccess(cS) || return nothing
     S = LowerTriangular(Matrix(cS.L))
     log_det_S = -sum(log, diag(L))  # |det S| = 1/sqrt(det(-H)) either way
-    re_prior_logf = b -> _re_prior_logf_batch(
-        dm, batch_info, θ_prior, b, const_cache, ll_cache
-    )
+    re_prior_logf = _CenteredPriorLogf(dm, batch_info, θ_prior, ll_cache)
     return CenteredREMeasure(b_star, S, T(log_det_S), re_prior_logf, get_n_b(batch_info))
 end
 
