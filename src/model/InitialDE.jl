@@ -250,6 +250,6 @@ function get_initialde_builder(
         end
     )
 
-    init_rgf = RuntimeGeneratedFunction(@__MODULE__, @__MODULE__, func_expr)
+    init_rgf = RuntimeGeneratedFunction(@__MODULE__, @__MODULE__, _rewrite_filtered_generators(func_expr))
     return init_rgf
 end

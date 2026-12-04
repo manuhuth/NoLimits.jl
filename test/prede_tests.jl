@@ -77,6 +77,16 @@ end
     )
     @test g ≈ 2 .* gb .+ 1
 
+    # Filtered generators and comprehensions.
+    prede_filt = @preDifferentialEquation begin
+        s = sum(z for z in (a, b) if z > 0)
+        n = length([z for z in (a, b, 1.0) if z > 0])
+    end
+    out = get_prede_builder(prede_filt)(
+        ComponentArray(a = 0.2, b = -0.3), ComponentArray(), NamedTuple(), NamedTuple(), NamedTuple()
+    )
+    @test (out.s, out.n) == (0.2, 2)
+
     # NoLimits-visible functions resolve as in the other blocks, also when the calling
     # module does not see them (`logit` from StatsFuns).
     mod = Core.eval(

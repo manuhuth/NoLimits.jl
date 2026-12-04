@@ -267,7 +267,7 @@ macro preDifferentialEquation(block)
     # As in the other blocks: the RGF lives in NoLimits (NoLimits-visible names resolve, and
     # the type does not carry the caller module); caller-only globals are qualified.
     mod = @__MODULE__
-    func_expr = _qualify_context_globals(func_expr, __module__)
+    func_expr = _rewrite_filtered_generators(_qualify_context_globals(func_expr, __module__))
     return quote
         prede_fn = RuntimeGeneratedFunction($mod, $mod, $(QuoteNode(func_expr)))
         meta = PreDEMeta($names_expr, $syms_expr, $lines_expr)

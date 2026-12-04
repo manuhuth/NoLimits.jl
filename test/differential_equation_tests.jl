@@ -186,6 +186,13 @@ end
     get_de_f!(de_u)(out_u, [10.0, 2.0, 0.5], pc_u, 0.0)
     @test out_u ≈ [-10.0, 9.4, 20.0]
     @test get_de_f(de_u)([10.0, 2.0, 0.5], pc_u, 0.0) ≈ [-10.0, 9.4, 20.0]
+
+    # Filtered generators in a right-hand side.
+    de_filt = @DifferentialEquation begin
+        D(x1) ~ -sum(v for v in (ka, -1.0, ke) if v > 0) * x1
+    end
+    pc_filt = get_de_compiler(de_filt)(p_u)
+    @test get_de_f(de_filt)([2.0], pc_filt, 0.0) ≈ [-2.6]
 end
 
 @testset "DifferentialEquation tunable random effects" begin

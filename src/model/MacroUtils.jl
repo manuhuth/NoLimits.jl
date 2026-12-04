@@ -205,6 +205,56 @@ function _rewrite_npf_calls(ex)
     return Expr(ex.head, map(_rewrite_npf_calls, ex.args)...)
 end
 
+# RuntimeGeneratedFunctions turns a generator body into an opaque closure but cannot handle an
+# `if` filter. Lower a filtered generator as Julia does, to
+# `Base.Generator(((x, y),) -> body, Iterators.filter(((x, y),) -> c, Iterators.product(A, B)))`
+# (no `product` for one clause; a comprehension becomes `collect`). Its closures are then
+# ordinary call arguments, which RuntimeGeneratedFunctions converts. Nested `for` clauses
+# (`:flatten`) are left as written.
+_nl_is_filtered_generator(ex) = ex isa Expr && ex.head == :generator && length(ex.args) == 2 &&
+    ex.args[2] isa Expr && ex.args[2].head == :filter
+
+_rewrite_filtered_generators(ex) = ex
+function _rewrite_filtered_generators(ex::Expr)
+    ex.head == :flatten && return ex
+    args = map(_rewrite_filtered_generators, ex.args)
+    if ex.head in (:comprehension, :typed_comprehension) && _nl_is_filtered_generator(ex.args[end])
+        return Expr(:call, Expr(:., :Base, QuoteNode(:collect)), args...)
+    elseif _nl_is_filtered_generator(ex)
+        cond = args[2].args[1]
+        specs = args[2].args[2:end]
+        iters_mod = Expr(:., :Base, QuoteNode(:Iterators))
+        if length(specs) == 1
+            lhs, iter = specs[1].args
+        else
+            lhs = Expr(:tuple, (sp.args[1] for sp in specs)...)
+            iter = Expr(:call, Expr(:., iters_mod, QuoteNode(:product)), (sp.args[2] for sp in specs)...)
+        end
+        kept = Expr(:call, Expr(:., iters_mod, QuoteNode(:filter)), _nl_iteration_lambda(lhs, cond), iter)
+        return Expr(:call, Expr(:., :Base, QuoteNode(:Generator)), _nl_iteration_lambda(lhs, args[1]), kept)
+    end
+    return Expr(ex.head, args...)
+end
+
+# `x -> body`, or for a tuple target `it -> let x = it[1], y = it[2]; body end`: the opaque
+# closures RuntimeGeneratedFunctions builds lose destructuring arguments.
+function _nl_iteration_lambda(lhs, body)
+    lhs isa Symbol && return Expr(:->, Expr(:tuple, lhs), body)
+    binds = Any[]
+    _nl_destructure_binds!(binds, lhs, :__nl_it__)
+    return Expr(:->, Expr(:tuple, :__nl_it__), Expr(:let, Expr(:block, binds...), body))
+end
+function _nl_destructure_binds!(binds, lhs, src)
+    if lhs isa Expr && lhs.head == :tuple
+        for (i, a) in enumerate(lhs.args)
+            _nl_destructure_binds!(binds, a, Expr(:call, Expr(:., :Base, QuoteNode(:getindex)), src, i))
+        end
+    else
+        push!(binds, Expr(:(=), lhs, src))
+    end
+    return binds
+end
+
 # Source location suffix for block-parser errors: the offending statement and the line
 # of the last `LineNumberNode` seen before it (#313).
 function _stmt_loc(ln, stmt)

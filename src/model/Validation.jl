@@ -38,6 +38,10 @@ function _nl_collect_bound_syms!(out::Set{Symbol}, ex)
         _nl_collect_bound_syms!(out, ex.args[1])
     elseif ex.head == :(=) && length(ex.args) == 2   # `for i in ...` inside a generator
         _nl_collect_bound_syms!(out, ex.args[1])
+    elseif ex.head == :filter   # `for i in ... if cond`: the specs follow the condition
+        for a in ex.args[2:end]
+            _nl_collect_bound_syms!(out, a)
+        end
     end
     return out
 end

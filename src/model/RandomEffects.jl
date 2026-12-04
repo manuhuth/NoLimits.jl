@@ -567,7 +567,7 @@ macro randomEffects(block)
     # RGF tag is NoLimits itself, so the function type does not carry the caller module.
     # Construction stays inside the quote: the body must be re-registered in the RGF
     # cache in every fresh session.
-    func_expr = _qualify_context_globals(func_expr, __module__)
+    func_expr = _rewrite_filtered_generators(_qualify_context_globals(func_expr, __module__))
     return quote
         create_dist = RuntimeGeneratedFunction($mod, $mod, $(QuoteNode(func_expr)))
         meta = RandomEffectsMeta(

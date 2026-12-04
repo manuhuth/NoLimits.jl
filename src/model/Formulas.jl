@@ -815,8 +815,8 @@ function get_formulas_builders(
     # Globals only the @Model call site defines (e.g. Copulas.SklarDist) are
     # qualified to `context_module`; everything else keeps resolving in NoLimits,
     # so formulas relying on NoLimits-visible names (logistic, ...) still work.
-    form_all_expr = _qualify_context_globals(form_all_expr, context_module)
-    form_obs_expr = _qualify_context_globals(form_obs_expr, context_module)
+    form_all_expr = _rewrite_filtered_generators(_qualify_context_globals(form_all_expr, context_module))
+    form_obs_expr = _rewrite_filtered_generators(_qualify_context_globals(form_obs_expr, context_module))
     form_all_rgf = RuntimeGeneratedFunction(@__MODULE__, @__MODULE__, form_all_expr)
     form_obs_rgf = RuntimeGeneratedFunction(@__MODULE__, @__MODULE__, form_obs_expr)
 

@@ -1795,10 +1795,10 @@ macro DifferentialEquation(block)
     # RGF tags are NoLimits itself, so the function types do not carry the caller
     # module. Construction stays inside the quote: the bodies must be re-registered in
     # the RGF cache in every fresh session.
-    compile_expr = _qualify_context_globals(compile_expr, __module__)
-    f!_expr = _qualify_context_globals(f!_expr, __module__)
-    f_expr = _qualify_context_globals(f_expr, __module__)
-    signal_fn_exprs = [_qualify_context_globals(ex, __module__) for ex in signal_fn_exprs]
+    compile_expr = _rewrite_filtered_generators(_qualify_context_globals(compile_expr, __module__))
+    f!_expr = _rewrite_filtered_generators(_qualify_context_globals(f!_expr, __module__))
+    f_expr = _rewrite_filtered_generators(_qualify_context_globals(f_expr, __module__))
+    signal_fn_exprs = [_rewrite_filtered_generators(_qualify_context_globals(ex, __module__)) for ex in signal_fn_exprs]
 
     state_names_expr = Expr(:vect, QuoteNode.(state_names)...)
     signal_names_expr = Expr(:vect, QuoteNode.(signal_names)...)
