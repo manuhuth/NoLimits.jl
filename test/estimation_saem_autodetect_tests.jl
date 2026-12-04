@@ -446,6 +446,8 @@ end
     @test cfg_lit !== nothing
     @test cfg_lit.re_mean_params == NamedTuple()
     @test cfg_lit.re_cov_params == (; η = :Ω)
+    # known mean [0, 0]: Ω is the second moment of the ALR coordinates about it
+    @test cfg_lit.re_mean_offsets == (; η = true)
 end
 
 @testset "SAEM auto-detect: supported RE still detected when another RE family is unsupported" begin
@@ -644,6 +646,42 @@ end
     @test auto_ok.resid_var_param == :s
     cf_ok, _ = NoLimits.saem_closed_form_eligibility(dm_ok)
     @test :ω ∈ cf_ok
+
+    # σ also enters y2 inside an expression and the RE mean `a` also enters y1, so neither
+    # σ nor τ (centered on `a`) is closed-form; a scalar MvNormal scale is an sd, so
+    # ω is not a closed-form variance target either.
+    model_sh = @Model begin
+        @covariates begin
+            t = Covariate()
+        end
+
+        @fixedEffects begin
+            a = RealNumber(0.1)
+            c = RealNumber(0.2)
+            σ = RealNumber(0.4, scale = :log)
+            τ = RealNumber(0.3, scale = :log)
+            ω = RealNumber(0.5, scale = :log)
+        end
+
+        @randomEffects begin
+            η = RandomEffect(Normal(a, τ); column = :ID)
+            κ = RandomEffect(MvNormal([0.0, 0.0], ω); column = :ID)
+        end
+
+        @formulas begin
+            y1 ~ Normal(η + a * t + κ[1], σ)
+            y2 ~ Normal(c + η + κ[2], σ + 0.5)
+        end
+    end
+    df_sh = DataFrame(
+        ID = [:A, :A, :B, :B], t = [0.0, 1.0, 0.0, 1.0],
+        y1 = [0.1, 0.2, 0.0, -0.1], y2 = [0.2, 0.25, 0.05, -0.05]
+    )
+    dm_sh = DataModel(model_sh, df_sh; primary_id = :ID, time_col = :t)
+    @test NoLimits._saem_shared_closed_form_targets(
+        dm_sh, NoLimits.get_names(model_sh.fixed.fixed)
+    ) == Set([:a, :σ])
+    @test _auto_cfg(model_sh, df_sh) === nothing
 end
 
 @testset "SAEM parse: random-effect mean centring" begin

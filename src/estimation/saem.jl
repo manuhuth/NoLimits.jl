@@ -1603,10 +1603,11 @@ function _saem_parse_re_gaussian_mapping(dist_expr, fixed_set::Set{Symbol})
             end
         end
         fam = cname == :MvLogNormal ? :mvlognormal : :mvlogitnormal
-        _saem_expr_group_invariant(Σarg, fixed_set) || (mean_target = nothing)
+        known = mean_target === nothing && !_saem_expr_has_fixed_symbol(μarg, fixed_set)
+        _saem_expr_group_invariant(Σarg, fixed_set) || ((mean_target, known) = (nothing, false))
         return (
             family = fam, mean = mean_target, cov = cov_target,
-            mean_offset = false,
+            mean_offset = known,
         )
     end
 
@@ -1767,8 +1768,35 @@ function _saem_shared_closed_form_targets(dm::DataModel, fixed_names::Vector{Sym
     end
 
     resid = _saem_autodetect_resid_var_param(dm, fixed_set)
-    for s in _saem_collect_target_symbols!(Symbol[], resid)
+    resid_syms = _saem_collect_target_symbols!(Symbol[], resid)
+    for s in resid_syms
         s in re_fe_syms && push!(shared, s)
+    end
+    _saem_mark_resid_used_elsewhere!(shared, model, resid, unique(resid_syms))
+    return shared
+end
+
+# A residual/outcome target must occur only as the bare parameter of the outcomes mapped
+# to it; any other use (another outcome's expression, a formula line, a DE block) carries
+# likelihood information the closed-form update would discard.
+function _saem_mark_resid_used_elsewhere!(shared::Set{Symbol}, model, resid, syms)
+    isempty(syms) && return shared
+    ir = get_formulas_ir(get_formulas(model))
+    exprs = Any[ir.det_exprs; ir.obs_exprs]
+    excluded = Set{Symbol}(c.threshold for c in get_formulas_crossings(get_formulas(model)))
+    de = model.de
+    if de !== nothing
+        de.prede !== nothing && append!(exprs, de.prede.meta.lines)
+        de.de !== nothing && union!(excluded, de.de.meta.var_syms, de.de.meta.fun_syms)
+        de.initial !== nothing &&
+            union!(excluded, de.initial.ir.var_syms, de.initial.ir.prop_syms)
+    end
+    targets = resid isa NamedTuple ? collect(values(resid)) :
+        fill(resid, length(ir.obs_names))
+    for s in syms
+        n_mapped = sum(t -> count(==(s), _saem_collect_target_symbols!(Symbol[], t)), targets; init = 0)
+        n_all = sum(ex -> _cs_count_sym(ex, s), exprs; init = 0)
+        (s in excluded || n_all > n_mapped) && push!(shared, s)
     end
     return shared
 end
@@ -1794,16 +1822,15 @@ function _saem_autodetect_gaussian_re(dm::DataModel, fixed_names::Vector{Symbol}
         # The covariance update is the second moment about the mean, so it needs a mean that
         # is mapped or known; a covariate-dependent mean such as μ + γ * w is neither.
         dist_expr = getproperty(re_dists, re)
-        centered = mapping.family === :exponential || mapping.mean !== nothing ||
-            mapping.mean_offset || (
-            # literal/covariate mean: pooled-mean update as before
-            mapping.family in (:mvlognormal, :mvlogitnormal) &&
-                !_saem_expr_has_fixed_symbol(dist_expr.args[2], fixed_set)
+        # A shared mean moves in the numeric M-step, so the draws' own mean is not the model's.
+        centered = mapping.family === :exponential || (
+            mapping.mean !== nothing ? !_saem_target_is_shared(mapping.mean, shared) :
+                mapping.mean_offset
         )
-        # MvNormal(μ, v) with a vector v reads v as standard deviations, not variances.
+        # MvNormal(μ, v) with a vector or scalar v reads v as standard deviations, not variances.
         vec_scale = mapping.family in (:mvnormal, :mvlognormal, :mvlogitnormal) &&
             dist_expr.args[3] isa Symbol && hasproperty(θ0, dist_expr.args[3]) &&
-            getproperty(θ0, dist_expr.args[3]) isa AbstractVector
+            getproperty(θ0, dist_expr.args[3]) isa Union{AbstractVector, Real}
         if mapping.cov !== nothing && centered && !vec_scale &&
                 !_saem_target_is_shared(mapping.cov, shared)
             push!(cov_pairs, re => mapping.cov)
@@ -2784,9 +2811,15 @@ function _saem_re_mean_offsets(
     β = mean_sym === nothing ? zero(Tθ) : Tθ(getproperty(θ, mean_sym))
     return map(batch_infos) do info
         dists = getproperty(_re_dists_for_info(dm, info, θ, ll_cache), re)
-        return [Tθ.(Distributions.params(d)[1]) .- β for d in dists]
+        return [Tθ.(_saem_re_location(d)) .- β for d in dists]
     end
 end
+
+# Location of the RE on the scale its moments are formed on (log / ALR space for the
+# multivariate log- and logit-normal families).
+_saem_re_location(d) = Distributions.params(d)[1]
+_saem_re_location(d::Distributions.MvLogNormal) = Distributions.mean(d.normal)
+_saem_re_location(d::Distributions.MvLogitNormal) = Distributions.mean(d.normal)
 
 # Collect this iteration's sufficient statistics from EVERY chain's sample. Each chain
 # is a separate E-step draw: second moments must include the across-chain dispersion,
