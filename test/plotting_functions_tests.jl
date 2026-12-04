@@ -113,6 +113,11 @@ end
 
     @test plot_fits(res) !== nothing
     @test plot_fits(dm) !== nothing
+    # the DataModel method takes a prebuilt cache like the FitResult method
+    @test plot_fits(dm; cache = build_plot_cache(dm)) !== nothing
+    @test_throws ArgumentError plot_fits(
+        dm; cache = build_plot_cache(dm), params = (; a = 0.1)
+    )
     @test plot_data(res) !== nothing
     @test plot_data(dm) !== nothing
     @test plot_fits(res, x_axis_feature = :age) !== nothing
