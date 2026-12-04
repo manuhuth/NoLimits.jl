@@ -30,15 +30,16 @@ Approximates the batch marginal likelihood via
 
 where `{(zᵣ, Wᵣ)}` are Smolyak–Gauss-Hermite quadrature nodes/weights at the
 requested `level`.  The rule is *adaptive*.  When every random effect of a batch has
-support ℝ (`Normal`, `MvNormal`, `TDist`, normalizing flows, copulas with ℝ marginals),
-it solves for the empirical-Bayes mode of the batch, like `Laplace`, then centers and
-whitens the nodes there.  A batch with a bounded-support random effect (`LogNormal`,
-`Gamma`, `Beta`, `Weibull`, ...) gets the rule adaptive in the standard-normal reference
-space of the transport map: nodes centered at the mode of the integrand in that space
+support ℝ (`Normal`, `MvNormal`, `TDist`, copulas with ℝ marginals), it solves for the
+empirical-Bayes mode of the batch, like `Laplace`, then centers and whitens the nodes
+there.  A batch with a bounded-support random effect (`LogNormal`, `Gamma`, `Beta`,
+`Weibull`, ...) or a `NormalizingPlanarFlow` random effect gets the rule adaptive in the
+standard-normal reference space of the transport map (for a flow, the input space of
+the flow): nodes centered at the mode of the integrand in that space
 (warm-started from the empirical-Bayes mode) and scaled by its curvature there; it needs
 a higher `level` for the same accuracy.  The prior-centered transport-map rule is used
 only when that mode or curvature is not available.
-For ℝ-supported random effects `level = 1` is a single-node rule whose value is the
+For the mode-centered rule `level = 1` is a single-node rule whose value is the
 Laplace approximation; `Laplace()` computes it faster, so use `level ≥ 3` here.
 
 # Keyword Arguments
