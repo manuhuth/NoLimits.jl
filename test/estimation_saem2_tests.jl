@@ -730,8 +730,9 @@ end
     )
     @test res isa FitResult
 
-    # With frozen draws the GLM sub-step solves the same problem as the numeric M-step,
-    # so it must also take the SA step γ·(θ̂ - θ) (γ < 1 from the first iteration at t0 = 0).
+    # With frozen draws and no centering (zero penalty on a) the GLM sub-step solves the
+    # same problem as the numeric M-step, so it must also take the SA step γ·(θ̂ - θ)
+    # (γ < 1 from the first iteration at t0 = 0).
     re0 = (η = DataFrame(ID = 1:6, η = [0.3, -0.2, 0.1, 0.4, -0.5, 0.0]),)
     a_hist(; kw...) = [
         h.a for h in NoLimits.get_notes(
@@ -741,7 +742,7 @@ end
                         sampler = SaemixMH(n_kern1 = 0, n_kern2 = 0, n_kern3 = 0),
                         mcmc_steps = 1, progress = false, sa_anneal_alpha = 0.0,
                         store_diagnostics = true, diagnostics_every = 1, kw...
-                    ); re_0 = re0, store_eb_modes = false
+                    ); re_0 = re0, store_eb_modes = false, penalty = (; a = 0.0)
                 )
             ).diagnostics.θ_hist
     ]
