@@ -52,9 +52,10 @@ end
     )
     auto_cfg = _auto_cfg(model, df)
     @test auto_cfg !== nothing
-    @test auto_cfg.re_cov_params == (; η = :τ)
     # `a` is the RE mean but also feeds the outcome, so its closed-form update would
     # discard the outcome likelihood; it falls back to the numeric M-step (issue #289).
+    # τ follows it: its moment update would be centered on the draws, not on `a`.
+    @test auto_cfg.re_cov_params == NamedTuple()
     @test auto_cfg.re_mean_params == NamedTuple()
     @test auto_cfg.resid_var_param == :σ
 end
