@@ -660,14 +660,15 @@ function _is_init_proposal_blocks(
         end
         C = dist !== nothing ? _amh_init_cov(dist, dim, init_scale, eps_reg) :
             (init_scale + eps_reg) .* Matrix{Float64}(I(max(dim, 1)))
+        pdim = size(C, 1)  # proposal dimension (d for an MvLogitNormal on the (d+1)-simplex)
         blocks[ri] = _REAdaptBlock(
             re, re_type, dim, n_levels, ri,
             0,           # lp_offset — unused for IS
             Vector{Int}[],  # level_inds — unused for IS
             C,
-            _amh_chol_L(C, dim),
-            zeros(Float64, dim),
-            zeros(Float64, dim, dim),
+            _amh_chol_L(C, pdim),
+            zeros(Float64, pdim),
+            zeros(Float64, pdim, pdim),
             0
         )
     end
@@ -1134,13 +1135,13 @@ function _is_gaussian_sample_batch(
             re_type = getproperty(re_types, re)
             L = block.C_chol_L
             μ = block.μ_run
-            dim = block.dim
+            pdim = size(block.C, 1)
             for li in eachindex(levels)
                 r = get_ranges(re_info)[li]
                 # Draw z ~ N(μ, C) in bijected space
                 z = _amh_propose(rng, μ, L)
                 # Back-transform to natural space
-                η = _amh_bij_inverse(re_type, dim == 1 ? z[1] : z)
+                η = _amh_bij_inverse(re_type, get_is_scalar(re_info) ? z[1] : z)
                 if get_is_scalar(re_info)
                     η_val = η isa AbstractVector ? η[1] : Float64(η)
                     b[first(r)] = η_val
@@ -1159,7 +1160,7 @@ function _is_gaussian_sample_batch(
                     qm = q_mv[ri]
                     if qm === nothing
                         Cfull = Matrix(block.C)
-                        for d in 1:dim
+                        for d in 1:pdim
                             Cfull[d, d] += 1.0e-14
                         end
                         qm = MvNormal(μ, Symmetric(Cfull))
@@ -1244,11 +1245,11 @@ function _is_update_blocks!(
         isempty(levels) && continue
         block = blocks[ri]
         re_type = getproperty(re_types, re)
-        dim = block.dim
+        pdim = size(block.C, 1)
         n_lev = length(levels)
         n_pts = n_lev * n_samp
         # Collect z-vectors (in bijected space) and pooled weights
-        zs = Matrix{Float64}(undef, dim, n_pts)
+        zs = Matrix{Float64}(undef, pdim, n_pts)
         ws_pooled = Vector{Float64}(undef, n_pts)
         k = 0
         for m in 1:n_samp
@@ -1258,8 +1259,8 @@ function _is_update_blocks!(
                 r = get_ranges(re_info)[li]
                 η = get_is_scalar(re_info) ? b[first(r)] : Vector{Float64}(view(b, r))
                 z = _amh_bij_forward(re_type, η)
-                z_v = dim == 1 ? Float64(z isa AbstractVector ? z[1] : z) : nothing
-                if dim == 1
+                z_v = pdim == 1 ? Float64(z isa AbstractVector ? z[1] : z) : nothing
+                if pdim == 1
                     zs[1, k] = z_v
                 else
                     zs[:, k] .= Vector{Float64}(z)
@@ -1277,7 +1278,7 @@ function _is_update_blocks!(
         dz = zs .- μ                         # dim × n_pts deviations
         C = Symmetric((dz .* ws_pooled') * dz')  # dim × dim
         # Regularize and re-Cholesky
-        C_reg = Symmetric(Matrix(C) + eps_reg * I(dim))
+        C_reg = Symmetric(Matrix(C) + eps_reg * I(pdim))
         try
             L = cholesky(C_reg).L
             block.μ_run .= μ

@@ -582,6 +582,49 @@ end
     @test all(isfinite, diag.ess_hist)
     params = NoLimits.get_params(res; scale = :untransformed)
     @test all(isfinite, collect(params))
+
+    # One-dimensional vector REs: a 1-D MvLogNormal (non-scalar, so the vector bijection
+    # applies) and an MvLogitNormal on the 2-simplex (1-D proposal space).
+    model_mv1 = @Model begin
+        @covariates begin
+            t = Covariate()
+        end
+        @fixedEffects begin
+            σ = RealNumber(0.3, scale = :log)
+        end
+        @randomEffects begin
+            η_ln = RandomEffect(MvLogNormal([0.0], fill(0.25, 1, 1)); column = :ID)
+            η_lt = RandomEffect(MvLogitNormal([0.0], fill(0.5, 1, 1)); column = :ID)
+        end
+        @formulas begin
+            y ~ Normal(η_ln[1] + η_lt[1], σ)
+        end
+    end
+    dm1 = DataModel(model_mv1, df; primary_id = :ID, time_col = :t)
+    _, infos1, _ = NoLimits.build_re_batch_infos(dm1, NamedTuple())
+    cache1 = NoLimits.build_ll_cache(dm1)
+    θ1 = NoLimits.get_θ0_untransformed(NoLimits.get_fixed(NoLimits.get_model(dm1)))
+    re_names1 = NoLimits.get_re_names(NoLimits.get_laplace_cache(NoLimits.get_re_group_info(dm1)))
+    re_types1 = NoLimits.get_re_types(NoLimits.get_random(NoLimits.get_model(dm1)))
+    info1 = infos1[1]
+    blocks1 = NoLimits._is_init_proposal_blocks(dm1, info1, θ1, cache1, re_names1, re_types1)
+    i_ln = findfirst(==(:η_ln), re_names1)
+    i_lt = findfirst(==(:η_lt), re_names1)
+    @test size(blocks1[i_lt].C_chol_L) == (1, 1)
+    @test length(blocks1[i_lt].μ_run) == 1
+    blocks1[i_ln].μ_run .= log(2.0)
+    blocks1[i_ln].C .= 1.0e-4
+    blocks1[i_ln].C_chol_L .= 1.0e-2
+    samples1, log_qs1 = NoLimits._is_gaussian_sample_batch(
+        dm1, info1, MersenneTwister(1), 400, re_names1, re_types1, blocks1
+    )
+    r_ln = NoLimits.get_ranges(NoLimits.get_re_info(info1)[i_ln])[1]
+    r_lt = NoLimits.get_ranges(NoLimits.get_re_info(info1)[i_lt])[1]
+    @test isapprox(sum(samples1[first(r_ln), :]) / 400, 2.0; atol = 0.05)   # exp(z), not z
+    @test all(s -> isapprox(sum(s), 1.0; atol = 1.0e-12), eachcol(samples1[r_lt, :]))
+    @test all(isfinite, log_qs1)
+    NoLimits._is_update_blocks!(blocks1, samples1, info1, re_names1, re_types1, 0, 1.0e-6)
+    @test blocks1[i_lt].n_samples > 0
 end
 
 @testset "IS backward compat — MCEM() legacy kwargs still work" begin
