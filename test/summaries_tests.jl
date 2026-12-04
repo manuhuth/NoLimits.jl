@@ -371,6 +371,17 @@ end
     txt_comb = sprint(show, MIME"text/plain"(), s_comb)
     @test occursin("objective", txt_comb)
     @test !occursin("Random effects summary", txt_comb)
+
+    # Blocks fixed through `constants` are shown but not counted as free parameters.
+    res_c = fit_model(dm, MLE(; optim_kwargs = (maxiters = 2,)); constants = (; a = 0.3))
+    @test occursin("n_free_params=2", sprint(show, res_c))
+    s_c = summarize(res_c; include_non_se = true)
+    @test any(r -> r.parameter == :a, s_c.parameter_rows)
+    @test (s_c.n_parameters_total, s_c.n_parameters_reported, s_c.n_parameters_uq_eligible) == (2, 2, 1)
+    uq_c = compute_uq(res_c; method = :wald, n_draws = 10)
+    @test occursin("n_free_params=1", sprint(show, uq_c))
+    s_cu = summarize(res_c, uq_c; include_non_se = true)
+    @test (s_cu.n_parameters_total, s_cu.n_parameters_reported, s_cu.n_parameters_uq_eligible) == (2, 2, 1)
 end
 
 @testset "Fit/UQ summaries (frequentist Laplace with random effects)" begin

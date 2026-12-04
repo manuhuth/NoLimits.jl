@@ -596,7 +596,9 @@ function _nl_fitresult_show_line(res::FitResult)
     objective_str = _nl_fmt_compact_value(get_objective(res))
     converged = get_converged(res)
     n_free_params = try
-        length(get_params(res; scale = :transformed))
+        θt = get_params(res; scale = :transformed)
+        consts = keys(_fit_kw(res, :constants, NamedTuple()))
+        length(θt) - sum((length(getproperty(θt, n)) for n in consts if hasproperty(θt, n)); init = 0)
     catch
         "?"
     end
