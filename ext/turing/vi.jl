@@ -293,6 +293,15 @@ function NoLimits._vi_fit_impl(
             _vi_linked_location(model, theta_0_untransformed)
         q_init = loc === nothing ? q_fam :
             ((r, ldf; kw...) -> q_fam(r, ldf; location = loc, kw...))
+    elseif q_init isa Distribution
+        throw(
+            ArgumentError(
+                "VI: `q_init` must be a variational family, a function " *
+                    "`(rng, ldf; kwargs...) -> q` such as `Turing.q_meanfield_gaussian` " *
+                    "or `Turing.q_fullrank_gaussian`; got a distribution of type " *
+                    "$(nameof(typeof(q_init)))."
+            )
+        )
     elseif theta_0_untransformed !== nothing
         @debug "theta_0_untransformed ignored because turing_kwargs provides q_init."
     end

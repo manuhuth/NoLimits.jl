@@ -4026,10 +4026,19 @@ end
 # `MethodError: Float64(::ForwardDiff.Dual)` from deep inside the optimizer (#326). One
 # gradient at the start point turns that into an actionable message, and it builds the
 # same specialization the optimizer needs anyway.
+#
+# Only a Dual argument counts as the cause: the same call with Float64 in place of each
+# Dual must have a method. A wrong arity or a non-callable object whose type merely
+# carries Dual parameters is a different user error.
 @inline function _is_forwarddiff_dual_methoderror(err)
     err isa MethodError || return false
-    return any(a -> occursin("ForwardDiff.Dual", string(typeof(a))), err.args)
+    any(_is_dual_arg, err.args) || return false
+    return hasmethod(err.f, Tuple{map(_undual_argtype, err.args)...})
 end
+
+_is_dual_arg(a) = a isa ForwardDiff.Dual || a isa AbstractArray{<:ForwardDiff.Dual}
+_undual_argtype(a) = a isa ForwardDiff.Dual ? Float64 :
+    a isa AbstractArray{<:ForwardDiff.Dual} ? Array{Float64, ndims(a)} : Core.Typeof(a)
 
 function _probe_forwarddiff_objective(obj, adtype, z0, method)
     adtype isa Optimization.AutoForwardDiff || return nothing

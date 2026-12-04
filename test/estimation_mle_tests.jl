@@ -946,6 +946,11 @@ end
     @test_throws r"not ForwardDiff-differentiable" NoLimits._probe_forwarddiff_objective(
         obj_threaded, Optimization.AutoForwardDiff(), [0.5], NoLimits.MLE()
     )
+    # A wrong arity or a non-callable object is not blamed on the Dual argument.
+    dual = NoLimits.ForwardDiff.Dual(1.0, 1.0)
+    @test NoLimits._is_forwarddiff_dual_methoderror(MethodError(Float64, (dual,)))
+    @test !NoLimits._is_forwarddiff_dual_methoderror(MethodError((x, y) -> x, (dual, 2.0, 3.0)))
+    @test !NoLimits._is_forwarddiff_dual_methoderror(MethodError(Normal(), (dual,)))
 
     res = fit_model(
         dm,
