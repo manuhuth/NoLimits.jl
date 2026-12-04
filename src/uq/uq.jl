@@ -80,8 +80,9 @@ Four backends are supported:
   re-solved at every evaluation; `:forwarddiff` is an `ArgumentError` there, since AD of that
   objective holds the modes fixed.
 - `fd_abs_step`, `fd_rel_step`, `fd_max_tries`: finite-difference Hessian settings.
-- `n_draws::Int = 2000`: number of Gaussian draws generated for Wald UQ, and the default
-  draw count for the chain/VI backend.
+- `n_draws::Int = 2000`: number of Gaussian draws generated for Wald UQ, and the number of
+  posterior samples drawn from a VI fit when `mcmc_draws` is not set. Chain UQ of an MCMC
+  fit (and `:mcmc_refit`) uses every post-warm-up draw unless `mcmc_draws` is set.
 - `mcmc_warmup`, `mcmc_draws`: chain-draw settings. For MCMC, warm-up and draw count;
   for VI, `mcmc_draws` is the posterior sample count (`mcmc_warmup` ignored).
 - `constants`, `constants_re`, `penalty`, `ode_args`, `ode_kwargs`, `serialization`:

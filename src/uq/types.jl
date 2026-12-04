@@ -41,8 +41,9 @@ Fields:
 - `estimates_transformed`, `estimates_natural`: point estimates on each scale.
 - `intervals_transformed`, `intervals_natural`: [`UQIntervals`](@ref) or `nothing`.
 - `vcov_transformed`, `vcov_natural`: variance-covariance matrices or `nothing`.
-- `draws_transformed`, `draws_natural`: posterior/bootstrap draws (n_draws × n_params, one
-  row per draw and columns aligned with the parameter names) or `nothing`.
+- `draws_transformed`, `draws_natural`: posterior draws (`:chain`, `:mcmc_refit`) or Gaussian
+  draws of the Wald approximation (`:wald`), n_draws × n_params with one row per draw and
+  columns aligned with the parameter names; `nothing` for `:profile`.
 - `diagnostics::NamedTuple`: backend-specific diagnostic information.
 """
 struct UQResult
