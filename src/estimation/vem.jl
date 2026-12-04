@@ -1537,21 +1537,24 @@ function _fit_model(
         # #430: the gradient in log sd vanishes as an RE sd goes to 0, so a fit from a tiny
         # start could end there although the marginal likelihood still decreases with the
         # variance (sd 5e-5, objective 70.27 vs 58.43). Probe 10x larger sds and restart
-        # from the best when the objective drops.
+        # from the best when the objective drops. The probe walks on while the objective does
+        # not rise: from a collapsed sd (~1e-9) the first decades decrease it only by O(sd²).
         if isfinite(fθ) && newton_ok
             tol = rtol * max(abs(fθ), 1.0)
             xb, fb = xr, fθ
             for name in sd_names
                 j = getproperty(idx_free, name)
+                xc, fc = xb, fb
                 for _ in 1:8
-                    θn = θu_of(xb)
+                    θn = θu_of(xc)
                     setproperty!(θn, name, 10 * getproperty(θn, name))
-                    xp = copy(xb)
+                    xp = copy(xc)
                     xp[j] = getproperty(transform(θn), name)
                     xp[j] <= ub[j] || break
                     fp = fr(xp)
-                    fp < fb - tol || break
-                    xb, fb = xp, fp
+                    (isfinite(fp) && fp <= fc + tol) || break
+                    xc, fc = xp, fp
+                    fp < fb - tol && ((xb, fb) = (xp, fp))
                 end
             end
             if xb !== xr
@@ -1614,12 +1617,21 @@ function _fit_model(
     is_rngs = method.n_is > 0 ? _spawn_child_rngs(rng, nk) : nothing
     # #430 without refinement: warn when an RE sd ended far below its start while larger sds
     # have a smaller marginal objective (common random numbers); a fit at a genuine
-    # zero variance stays silent
+    # zero variance stays silent. Also probed: an sd far below the other scale parameters,
+    # which covers a fit that stayed at a tiny start.
     if !do_refine && is_rngs !== nothing
         f_hat = nothing
+        fparams = get_params(fe)
+        s_other = maximum(
+            (
+                getproperty(θ_hat_u, n) for n in free_names if !(n in sd_names) &&
+                    getfield(fparams, n) isa RealNumber && getfield(fparams, n).scale === :log
+            );
+            init = 0.0
+        )
         for name in sd_names
             v0, v = getproperty(θu0, name), getproperty(θ_hat_u, name)
-            v < min(0.1 * v0, 1.0e-3) || continue
+            (v < min(0.1 * v0, 1.0e-3) || v < 1.0e-2 * s_other) || continue
             f_hat === nothing && (f_hat = marg_nll(θ_hat_u, xθ_hat, true, copy.(is_rngs)))
             j = getproperty(idx_free, name)
             for c in (10.0, 1.0e2, 1.0e3, 1.0e4)
@@ -1629,7 +1641,7 @@ function _fit_model(
                 xp[j] = getproperty(transform(θn), name)
                 xp[j] <= ub[j] || break
                 if marg_nll(θn, xp, true, copy.(is_rngs)) < f_hat - 1.0e-8 * max(abs(f_hat), 1.0)
-                    @warn "VEM: the scale $name of a random effect ended at $v, below 10% of its start $v0, although the marginal likelihood increases with it. The gradient in log scale vanishes near zero variance, so the fit stopped early; use refine = true or a larger start."
+                    @warn "VEM: the scale $name of a random effect ended at $v (start $v0), although the marginal likelihood increases with it. The gradient in log scale vanishes near zero variance, so the fit stopped early; use refine = true or a larger start."
                     break
                 end
             end

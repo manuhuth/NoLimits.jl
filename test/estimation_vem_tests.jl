@@ -666,6 +666,29 @@ end
     @test_logs (:warn, r"scale ω") match_mode = :any fit_model(
         dm, NoLimits.VEM(; ignore_model_bounds = true, refine = false); theta_0_untransformed = θ0, rng = Xoshiro(1)
     )
+    # a joint fit that collapses ω to ~4e-9: the first 10x probes gain only O(ω²), so the
+    # probe walks on while the objective does not rise (it stopped there: objective 14.9 high)
+    rng = Xoshiro(1)
+    ids2, ys2 = Int[], Float64[]
+    for i in 1:24
+        e2 = 0.7 * randn(rng)
+        for _ in 1:(2 + i % 4)
+            push!(ids2, i)
+            push!(ys2, 1.5 + e2 + 0.5 * randn(rng))
+        end
+    end
+    dm2 = DataModel(fx_re_model(), DataFrame(ID = ids2, t = collect(1.0:length(ids2)), y = ys2); primary_id = :ID, time_col = :t)
+    θ2 = deepcopy(θ0)
+    θ2.a, θ2.σ, θ2.ω = 1.0, 0.6, 0.8
+    r_ref = fit_model(dm2, NoLimits.VEM(; ignore_model_bounds = true); theta_0_untransformed = θ2, rng = Xoshiro(3))
+    θ2.ω = 1.0e-4
+    r_small = fit_model(dm2, NoLimits.VEM(; ignore_model_bounds = true); theta_0_untransformed = θ2, rng = Xoshiro(3))
+    @test get_objective(r_small) ≈ get_objective(r_ref) atol = 1.0e-6
+    # also when ω stays at its tiny start (far below σ) instead of shrinking from it
+    θ0.ω = 1.0e-5
+    @test_logs (:warn, r"scale ω") match_mode = :any fit_model(
+        dm, NoLimits.VEM(; ignore_model_bounds = true, refine = false); theta_0_untransformed = θ0, rng = Xoshiro(1)
+    )
     # no RE in the data: Laplace and VEM end near ω = 0, without a warning or a probe restart
     dz = DataModel(fx_re_model(), DataFrame(ID = ids, t = repeat(collect(1.0:5.0), 12), y = 2.0 .+ noise); primary_id = :ID, time_col = :t)
     θ0.ω = 0.3
