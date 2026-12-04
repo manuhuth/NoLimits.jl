@@ -120,6 +120,7 @@ end
 
     u0 = calculate_initial_state(model, θ, η, const_covariates_i)
     @test u0 == [θ.a + θ.b + 2.0 + _NL467_INITIAL_VALUE]
+    @test (@inferred NoLimits.calculate_prede(model, θ, η, const_covariates_i)).pre == θ.a + θ.b + 2.0
     @test_throws "Unknown symbol missing_initial_value in initialDE." @Model model begin
         @initialDE begin
             x1 = missing_initial_value
@@ -755,8 +756,11 @@ end
             @randomEffects begin
                 η = RandomEffect(Normal(0.0, 1.0); column = :ID)
             end
+            @preDifferentialEquation begin
+                k = a * exp(η)
+            end
             @DifferentialEquation begin
-                D(x1) ~ -a * exp(η) * x1
+                D(x1) ~ -k * x1
                 sig(t) = 2.0 * x1
             end
             @initialDE begin

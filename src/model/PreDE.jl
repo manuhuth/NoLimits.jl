@@ -18,9 +18,19 @@ struct PreDEMeta
     lines::Vector{Expr}
 end
 
-struct PreDEBuilder
-    build::Function
+struct PreDEBuilder{F}
+    build::F
 end
+
+# Callable builder around the generated function: a concrete type, so `calculate_prede`
+# infers (an abstract `Function` field returned `Any`).
+struct _PreDEFn{F}
+    f::F
+end
+@inline (b::_PreDEFn)(fe::ComponentArray, re::ComponentArray, consts::NamedTuple, model_funs::NamedTuple) =
+    b.f(fe, re, consts, model_funs, NamedTuple())
+@inline (b::_PreDEFn)(fe::ComponentArray, re::ComponentArray, consts::NamedTuple, model_funs::NamedTuple, helpers::NamedTuple) =
+    b.f(fe, re, consts, model_funs, helpers)
 
 """
     PreDifferentialEquation
@@ -32,9 +42,9 @@ Pre-DE variables are time-constant quantities computed from fixed effects, rando
 effects, and constant covariates before the ODE is solved. They are available inside
 `@DifferentialEquation` and `@initialDE`.
 """
-struct PreDifferentialEquation
+struct PreDifferentialEquation{B <: PreDEBuilder}
     meta::PreDEMeta
-    builder::PreDEBuilder
+    builder::B
 end
 
 """
@@ -138,7 +148,8 @@ Each statement must be an assignment `name = expr`. The right-hand side may refe
 
 A variable name resolves from constant covariates, random effects and fixed effects first,
 then from a global of the calling module, then from a NoLimits global. A function name in
-call position resolves from model functions and helper functions only.
+call position resolves from model functions and helper functions first, then like in the
+other model blocks (a function of the calling module, else a NoLimits-visible function).
 
 The symbols `t` and `ξ` are forbidden (pre-DE variables are time-constant).
 
@@ -253,35 +264,13 @@ macro preDifferentialEquation(block)
     names_expr = Expr(:vect, QuoteNode.(names)...)
     syms_expr = Expr(:vect, QuoteNode.(collect(var_syms))...)
     lines_expr = Expr(:vect, QuoteNode.(lines)...)
+    # As in the other blocks: the RGF lives in NoLimits (NoLimits-visible names resolve, and
+    # the type does not carry the caller module); caller-only globals are qualified.
+    mod = @__MODULE__
+    func_expr = _qualify_context_globals(func_expr, __module__)
     return quote
-        prede_fn = RuntimeGeneratedFunction(
-            @__MODULE__, @__MODULE__, $(QuoteNode(func_expr))
-        )
-        function prede_wrapper(
-                fixed_effects::ComponentArray,
-                random_effects::ComponentArray,
-                constant_features_i::NamedTuple,
-                model_funs::NamedTuple
-            )
-            return prede_fn(
-                fixed_effects, random_effects,
-                constant_features_i, model_funs, NamedTuple()
-            )
-        end
-        function prede_wrapper(
-                fixed_effects::ComponentArray,
-                random_effects::ComponentArray,
-                constant_features_i::NamedTuple,
-                model_funs::NamedTuple,
-                helper_functions::NamedTuple
-            )
-            return prede_fn(
-                fixed_effects, random_effects,
-                constant_features_i, model_funs, helper_functions
-            )
-        end
+        prede_fn = RuntimeGeneratedFunction($mod, $mod, $(QuoteNode(func_expr)))
         meta = PreDEMeta($names_expr, $syms_expr, $lines_expr)
-        builder = PreDEBuilder(prede_wrapper)
-        PreDifferentialEquation(meta, builder)
+        PreDifferentialEquation(meta, PreDEBuilder(_PreDEFn(prede_fn)))
     end
 end

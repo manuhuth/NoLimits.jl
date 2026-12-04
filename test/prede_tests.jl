@@ -76,6 +76,27 @@ end
         ).c, gb
     )
     @test g ≈ 2 .* gb .+ 1
+
+    # NoLimits-visible functions resolve as in the other blocks, also when the calling
+    # module does not see them (`logit` from StatsFuns).
+    mod = Core.eval(
+        Main, :(
+            module $(gensym(:PreDELogit))
+            using NoLimits
+            end
+        )
+    )
+    prede_logit = Core.eval(
+        mod, :(
+            @preDifferentialEquation begin
+                k = logit(p)
+            end
+        )
+    )
+    out = get_prede_builder(prede_logit)(
+        ComponentArray(p = 0.8), ComponentArray(), NamedTuple(), NamedTuple(), NamedTuple()
+    )
+    @test out.k ≈ log(0.8 / 0.2)
 end
 
 @testset "PreDifferentialEquation validation" begin
