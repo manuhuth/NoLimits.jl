@@ -76,14 +76,15 @@ function SaemixMH(;
         n_kern1::Int = 2,
         n_kern2::Int = 2,
         n_kern3::Int = 2,
-        proba_mcmc::Float64 = 0.4,
-        stepsize_rw::Float64 = 0.4,
-        rw_init::Float64 = 0.5,
+        proba_mcmc::Real = 0.4,
+        stepsize_rw::Real = 0.4,
+        rw_init::Real = 0.5,
         target_accept = nothing,
         adapt_rate = nothing
     )
-    p_mcmc = isnothing(target_accept) ? proba_mcmc : Float64(target_accept)
-    step_rw = isnothing(adapt_rate) ? stepsize_rw : Float64(adapt_rate)
+    p_mcmc = Float64(isnothing(target_accept) ? proba_mcmc : target_accept)
+    step_rw = Float64(isnothing(adapt_rate) ? stepsize_rw : adapt_rate)
+    rw_init = Float64(rw_init)
     min(n_kern1, n_kern2, n_kern3) >= 0 ||
         throw(ArgumentError("SaemixMH: n_kern1, n_kern2, n_kern3 must be >= 0."))
     n_kern1 + n_kern2 + n_kern3 == 0 &&

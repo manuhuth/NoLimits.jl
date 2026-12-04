@@ -167,6 +167,16 @@ end
     @test opts.sa_anneal_schedule == :linear
     @test opts.sa_anneal_iters == 30
     @test opts.sa_anneal_alpha ≈ 0.7
+
+    # integer values for real-valued options
+    opts_int = NoLimits.SAEM(;
+        louis_draws = 50, sa_anneal_alpha = 0, var_lb_value = 1, sa_phase2_kappa = -1,
+        q_store_epsilon = 1 // 2
+    ).saem
+    @test opts_int.sa_anneal_alpha === 0.0
+    @test opts_int.var_lb_value === 1.0
+    @test opts_int.sa_phase2_kappa === -1.0
+    @test opts_int.q_store_epsilon === 0.5
 end
 
 # ── helpers for integration tests ─────────────────────────────────────────────

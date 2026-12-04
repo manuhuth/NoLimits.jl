@@ -651,7 +651,7 @@ function SAEM(;
         progress = true,
         mcmc_steps = nothing,
         q_store_max::Int = 50,
-        q_store_epsilon::Float64 = 1.0e-10,
+        q_store_epsilon::Real = 1.0e-10,
         q_store_min::Int = 0,
         maxiters = 300,
         t0 = nothing,
@@ -693,7 +693,7 @@ function SAEM(;
         sa_schedule::Union{Symbol, AbstractString} = :robbins_monro,
         sa_burnin_iters::Int = 6,
         sa_phase1_iters::Int = 200,
-        sa_phase2_kappa::Float64 = -1.0,
+        sa_phase2_kappa::Real = -1.0,
         sa_schedule_fn = nothing,
         n_chains::Int = 1,
         auto_small_n_chains::Bool = true,
@@ -701,10 +701,10 @@ function SAEM(;
         sa_anneal_targets::Union{NamedTuple, AbstractDict} = NamedTuple(),
         sa_anneal_schedule::Union{Symbol, AbstractString} = :exponential,
         sa_anneal_iters = nothing,
-        sa_anneal_alpha::Float64 = 0.95,
+        sa_anneal_alpha::Real = 0.95,
         sa_anneal_fn = nothing,
         auto_var_lb::Bool = true,
-        var_lb_value::Float64 = 1.0e-5,
+        var_lb_value::Real = 1.0e-5,
         max_estep_retries::Int = 3,
         retry_mcmc_steps::Int = 1,
         store_obsLL::Bool = false,
@@ -715,6 +715,10 @@ function SAEM(;
         louis::Union{Bool, Symbol} = :posterior,
         louis_draws::Int = _LOUIS_DRAWS
     )
+    q_store_epsilon = Float64(q_store_epsilon)
+    sa_phase2_kappa = Float64(sa_phase2_kappa)
+    sa_anneal_alpha = Float64(sa_anneal_alpha)
+    var_lb_value = Float64(var_lb_value)
     sa_schedule = _as_symbol(sa_schedule)
     ebe_multistart_sampling = _as_symbol(ebe_multistart_sampling)
     builtin_stats = _as_symbol(builtin_stats)

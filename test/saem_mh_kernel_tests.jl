@@ -40,6 +40,9 @@ end
     @test_throws ArgumentError AdaptiveNoLimitsMH(adapt_start = -1)
     @test_throws ArgumentError AdaptiveNoLimitsMH(init_scale = 0.0)
     @test_throws ArgumentError AdaptiveNoLimitsMH(eps_reg = 0.0)
+    s_int = AdaptiveNoLimitsMH(init_scale = 2, eps_reg = 1)
+    @test s_int.init_scale === 2.0
+    @test s_int.eps_reg === 1.0
 end
 
 @testset "AdaptiveNoLimitsMH Normal RE recovery" begin
@@ -366,6 +369,11 @@ end
     s3 = SaemixMH(target_accept = 0.31, adapt_rate = 0.2)
     @test s3.proba_mcmc == 0.31
     @test s3.stepsize_rw == 0.2
+
+    s4 = SaemixMH(proba_mcmc = 1, stepsize_rw = 0, rw_init = 1)
+    @test s4.proba_mcmc === 1.0
+    @test s4.stepsize_rw === 0.0
+    @test s4.rw_init === 1.0
 
     @test_throws ArgumentError SaemixMH(n_kern1 = -3)
     @test_throws ArgumentError SaemixMH(proba_mcmc = 5.0)

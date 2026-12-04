@@ -946,4 +946,11 @@ end
     @test NoLimits.AcceptedWarmStarts(; multistart_every = 2).multistart_every == 2
     @test_throws ErrorException NoLimits.FOCEI(; jitter = -1.0)
     @test_throws ErrorException NoLimits.FOCEI(; max_tries = 0)
+    # integer jitter options next to the Float64 defaults
+    for M in (NoLimits.Laplace, NoLimits.FOCEI)
+        h = M(; jitter = 1, jitter_growth = 10).hessian
+        @test h.jitter === 1.0
+        @test h.growth === 10.0
+        @test h.scale_factor === 1.0e-6
+    end
 end

@@ -62,9 +62,11 @@ end
 
 function AdaptiveNoLimitsMH(;
         adapt_start::Int = 50,
-        init_scale::Float64 = 1.0,
-        eps_reg::Float64 = 1.0e-6
+        init_scale::Real = 1.0,
+        eps_reg::Real = 1.0e-6
     )
+    init_scale = Float64(init_scale)
+    eps_reg = Float64(eps_reg)
     adapt_start >= 0 || throw(ArgumentError("adapt_start must be ≥ 0"))
     init_scale > 0 || throw(ArgumentError("init_scale must be > 0"))
     eps_reg > 0 || throw(ArgumentError("eps_reg must be > 0"))
