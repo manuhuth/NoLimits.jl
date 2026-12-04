@@ -5538,10 +5538,17 @@ function _loglikelihood_indices(
                 throw(ArgumentError("Threaded loglikelihood requires at least $(nthreads) cache entries, got $(length(cache_use))."))
             cache_use
         elseif cache_use isa _LLCache
-            built = build_ll_cache(
-                dm; ode_args = ode_args, ode_kwargs = ode_kwargs, nthreads = nthreads
-            )
-            built isa Vector ? built : [built]
+            # Replicate the given cache with its own solver settings, not the call's.
+            if nthreads == 1
+                [cache_use]
+            else
+                built = build_ll_cache(
+                    dm; ode_args = get_ode_args(cache_use),
+                    ode_kwargs = get_ode_kwargs(cache_use), nthreads = nthreads,
+                    force_saveat = cache_use.saveat_cache !== nothing
+                )
+                _with_foce(built, _is_foce(cache_use))
+            end
         else
             built = build_ll_cache(
                 dm; ode_args = ode_args, ode_kwargs = ode_kwargs, nthreads = nthreads

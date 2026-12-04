@@ -106,6 +106,14 @@ end
     ll1 = loglikelihood(dm, θ, η_list)
     ll2 = loglikelihood(dm, θ, η_list)
     @test ll1 == ll2
+
+    # A single cache keeps its own solver settings under EnsembleThreads.
+    crude = (; abstol = 1.0e-1, reltol = 1.0e-1)
+    c = build_ll_cache(dm; ode_kwargs = crude)
+    ll_c = loglikelihood(dm, θ, η_list; cache = c, serialization = EnsembleSerial())
+    @test ll_c != ll1
+    @test ll_c == loglikelihood(dm, θ, η_list; ode_kwargs = crude)
+    @test loglikelihood(dm, θ, η_list; cache = c, serialization = EnsembleThreads()) == ll_c
 end
 
 @testset "loglikelihood threading (non-ODE)" begin
