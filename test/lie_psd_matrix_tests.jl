@@ -354,6 +354,26 @@ end
         nat3 = iv3(ComponentArray(Ω = 0.8 .* randn(rng, 5)))
         @test isapprox(iv3(fw3(nat3)).Ω, nat3.Ω; atol = 1.0e-9)
     end
+
+    # A diagonal natural matrix holding the pinned eigenvalue at another position
+    # (start values, constants) must map back to itself.
+    fe4 = @fixedEffects begin
+        Ω = RealLiePSDMatrix([3.0 0.4 0.2; 0.4 2.0 0.1; 0.2 0.1 1.0]; fix_eigenvalues = [3])
+    end
+    p4 = exp(get_transforms(fe4).forward.specs[1].lie.fixed_val[1])
+    for v in ([p4, 1.5, 0.8], [1.5, p4, 0.8], [0.8, 1.5, p4], [p4, 0.8, p4])
+        nat4 = ComponentArray(Ω = Matrix(Diagonal(v)))
+        @test isapprox(Matrix(get_inverse_transform(fe4)(get_transform(fe4)(nat4)).Ω), nat4.Ω; atol = 1.0e-10)
+    end
+    fe5 = @fixedEffects begin
+        Ω = RealLiePSDMatrix(
+            [1.0 0.3 0 0; 0.3 2.0 0 0; 0 0 4.0 0.5; 0 0 0.5 0.6];
+            blocks = [1, 1, 2, 2], fix_eigenvalues = [3]
+        )
+    end
+    p5 = exp(get_transforms(fe5).forward.specs[1].lie.fixed_val[1])
+    nat5 = ComponentArray(Ω = Matrix(Diagonal([1.2, 0.7, 2.5, p5])))
+    @test isapprox(Matrix(get_inverse_transform(fe5)(get_transform(fe5)(nat5)).Ω), nat5.Ω; atol = 1.0e-10)
 end
 
 # ---------------------------------------------------------------------------

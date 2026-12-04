@@ -969,27 +969,35 @@ function _liepsd_forward_blocks(
         end
         sub = Matrix(Symmetric(Σsym[dims, dims]))
         if isdiag(sub)
-            for (loc, d) in enumerate(dims)
-                λ[d] = log(sub[loc, loc])
+            vals = diag(sub)
+            order = _liepsd_fixed_order(vals, dims, layout)
+            if order === nothing || order == 1:length(order)
+                for (loc, d) in enumerate(dims)
+                    λ[d] = log(vals[loc])
+                end
+                continue
             end
-            continue
-        end
-        F = eigen(sub)
-        vals = F.values
-        U = Matrix(F.vectors)
-        order = _liepsd_fixed_order(vals, dims, layout)
-        if order === nothing
-            det(U) < 0 && (U[:, 1] .= .-U[:, 1])
-        else
+            # a pinned eigenvalue sits at another diagonal position: permute it into place
             vals = vals[order]
-            U = U[:, order]
-            # nonnegative diagonal keeps log(U) principal; fix det on the weakest column
-            for k in 1:size(U, 2)
-                U[k, k] < 0 && (U[:, k] .= .-U[:, k])
-            end
-            if det(U) < 0
-                k = argmin(abs.(diag(U)))
-                U[:, k] .= .-U[:, k]
+            U = _liepsd_signed_permutation(order)
+        else
+            F = eigen(sub)
+            vals = F.values
+            U = Matrix(F.vectors)
+            order = _liepsd_fixed_order(vals, dims, layout)
+            if order === nothing
+                det(U) < 0 && (U[:, 1] .= .-U[:, 1])
+            else
+                vals = vals[order]
+                U = U[:, order]
+                # nonnegative diagonal keeps log(U) principal; fix det on the weakest column
+                for k in 1:size(U, 2)
+                    U[k, k] < 0 && (U[:, k] .= .-U[:, k])
+                end
+                if det(U) < 0
+                    k = argmin(abs.(diag(U)))
+                    U[:, k] .= .-U[:, k]
+                end
             end
         end
         for (loc, d) in enumerate(dims)
@@ -1028,6 +1036,29 @@ function _liepsd_fixed_order(vals::AbstractVector, dims::Vector{Int}, layout)
         order[loc] == 0 && (order[loc] = popfirst!(rest))
     end
     return order
+end
+
+# Rotation with column `loc` equal to ±e_order[loc]. One sign flip per even-length cycle
+# gives det = 1 and no eigenvalue -1, so the principal matrix log is real.
+function _liepsd_signed_permutation(order::Vector{Int})
+    m = length(order)
+    U = zeros(Float64, m, m)
+    for loc in 1:m
+        U[order[loc], loc] = 1.0
+    end
+    seen = falses(m)
+    for start in 1:m
+        seen[start] && continue
+        len = 0
+        k = start
+        while !seen[k]
+            seen[k] = true
+            k = order[k]
+            len += 1
+        end
+        iseven(len) && (U[:, start] .= .-U[:, start])
+    end
+    return U
 end
 
 # Build the structured layout from an initial matrix, block labels and fixed-eigenvalue

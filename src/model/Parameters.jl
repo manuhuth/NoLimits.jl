@@ -405,7 +405,8 @@ initial values. The transformed (optimizer) vector then contains only the free
   labels. Dimensions sharing a label form one covariance block; cross-block correlations are
   fixed to zero. `nothing` (or a single label) means a full covariance.
 - `fix_eigenvalues = Int[]`: dimension indices `1:n` whose eigenvalue is held fixed at its
-  initial value (block-order, ascending within each block). Removed from the optimizer.
+  initial value (block-order, ascending within each block; for a block that is diagonal in
+  `value`, the diagonal entry of that dimension). Removed from the optimizer.
 - `eigenvalue_lower`, `eigenvalue_upper`: box bounds on the eigenvalues (a scalar, broadcast
   to all `n`, or a length-`n` vector), indexed by dimension. `eigenvalue_lower` defaults to
   `0.0` (unbounded below) and `eigenvalue_upper` to `Inf` (unbounded above).
