@@ -940,7 +940,16 @@ end
         @test_throws ArgumentError M(; multistart_grad_tol = NaN)
         @test_throws ArgumentError M(; multistart_grad_tol = -1.0)
         @test M(; multistart_n = 0) isa M
+        # only an explicit k must be <= n; the default 10 is capped by the inner multistart
+        @test M(; multistart_n = 4) isa M
+        @test M(; multistart_n = 4).multistart.k == 10
+        # jitter keywords of any real type
+        @test M(; jitter = 0).hessian.jitter === 0.0
+        @test M(; jitter_growth = 2, jitter_scale = 1 // 1000).hessian.growth === 2.0
     end
+    @test NoLimits.FOCE(; multistart_n = 4) isa NoLimits.FOCEI
+    @test NoLimits.FOCE(; jitter = 0).hessian.jitter === 0.0
+    @test_throws "FOCE: multistart_k" NoLimits.FOCE(; multistart_n = 4, multistart_k = 5)
     @test_throws ErrorException NoLimits.AcceptedWarmStarts(; multistart_every = 2.5)
     @test_throws ErrorException NoLimits.AcceptedWarmStarts(; multistart_every = true)
     @test NoLimits.AcceptedWarmStarts(; multistart_every = 2).multistart_every == 2

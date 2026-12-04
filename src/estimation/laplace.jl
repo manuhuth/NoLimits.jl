@@ -3127,7 +3127,8 @@ random effects.
   It does not stop the inner solve (`NewtonInner` uses its own `g_abstol`/`x_abstol`); it
   is the default of `multistart_grad_tol` and the threshold of the post-fit EB gradient warning.
 - `multistart_n::Int = 50`: number of random starts for the inner EBE multistart.
-- `multistart_k::Int = 10`: number of best starts to refine in the inner multistart.
+- `multistart_k::Int = 10`: number of best starts to refine in the inner multistart. The
+  default is capped at the number of starts; an explicit value must be `<= multistart_n`.
 - `multistart_grad_tol`: gradient tolerance for multistart refinement.
 - `multistart_max_rounds::Int = 1`: maximum multistart refinement rounds.
 - `multistart_sampling::Symbol = :lhs`: inner multistart sampling strategy (`:lhs` or `:random`).
@@ -3228,6 +3229,16 @@ function _validate_laplace_hessian_options(h, label = "Laplace")
     return nothing
 end
 
+# Jitter keywords of any real type (`jitter = 0`): the options struct takes one float type.
+function _laplace_hessian_options(
+        jitter, max_tries, growth, adaptive, scale_factor, use_trace, use_hutchinson, hutchinson_n
+    )
+    j, g, sf = float.(promote(jitter, growth, scale_factor))
+    return LaplaceHessianOptions(
+        j, max_tries, g, adaptive, sf, use_trace, use_hutchinson, hutchinson_n
+    )
+end
+
 # Keyword checks shared by the Laplace and FOCEI constructors.
 function _validate_laplace_keywords(
         label, inner_grad_tol, n, k, max_rounds, nan_recovery = :backtrack,
@@ -3237,10 +3248,11 @@ function _validate_laplace_keywords(
         throw(ArgumentError("$label: inner_grad_tol must be :auto or a finite number > 0; got $(repr(inner_grad_tol))."))
     (n isa Integer && n >= 0) ||
         throw(ArgumentError("$label: multistart_n must be an integer >= 0; got $(repr(n))."))
-    (k isa Integer && k >= 0) ||
+    # k === nothing: the default 10, which the inner multistart caps at the number of starts.
+    (k === nothing || (k isa Integer && k >= 0)) ||
         throw(ArgumentError("$label: multistart_k must be an integer >= 0; got $(repr(k))."))
     # n = 0 switches the multistart off, whatever k is.
-    (n == 0 || k <= n) ||
+    (n == 0 || k === nothing || k <= n) ||
         throw(ArgumentError("$label: multistart_k must be <= multistart_n; got multistart_k = $k, multistart_n = $n."))
     (max_rounds isa Integer && max_rounds >= 1) ||
         throw(ArgumentError("$label: multistart_max_rounds must be an integer >= 1; got $(repr(max_rounds))."))
@@ -3266,7 +3278,7 @@ function Laplace(;
         inner_adtype = Optimization.AutoForwardDiff(),
         inner_grad_tol = :auto,
         multistart_n = 50,
-        multistart_k = 10,
+        multistart_k = nothing,
         multistart_grad_tol = inner_grad_tol,
         multistart_max_rounds = 1,
         multistart_sampling = :lhs,
@@ -3296,7 +3308,7 @@ function Laplace(;
     # the three share one type parameter, so `jitter = 1` next to Float64 defaults must be promoted
     jitter, jitter_growth, jitter_scale = promote(float(jitter), float(jitter_growth), float(jitter_scale))
     hess = hessian_options === nothing ?
-        LaplaceHessianOptions(
+        _laplace_hessian_options(
             jitter, max_tries, jitter_growth, adaptive_jitter, jitter_scale,
             use_trace_logdet_grad, use_hutchinson, hutchinson_n
         ) : hessian_options
@@ -3305,6 +3317,7 @@ function Laplace(;
         "Laplace", inner_grad_tol, multistart_n, multistart_k, multistart_max_rounds, nan_recovery,
         multistart_grad_tol
     )
+    multistart_k = something(multistart_k, 10)
     cache = cache_options === nothing ? LaplaceCacheOptions(theta_tol) : cache_options
     ms = multistart_options === nothing ?
         LaplaceMultistartOptions(

@@ -1137,7 +1137,7 @@ function FOCEI(;
         inner_adtype = Optimization.AutoForwardDiff(),
         inner_grad_tol = :auto,
         multistart_n = 50,
-        multistart_k = 10,
+        multistart_k = nothing,
         multistart_grad_tol = inner_grad_tol,
         multistart_max_rounds = 1,
         multistart_sampling = :lhs,
@@ -1163,15 +1163,17 @@ function FOCEI(;
     # the three share one type parameter, so `jitter = 1` next to Float64 defaults must be promoted
     jitter, jitter_growth, jitter_scale = promote(float(jitter), float(jitter_growth), float(jitter_scale))
     hess = hessian_options === nothing ?
-        LaplaceHessianOptions(
+        _laplace_hessian_options(
             jitter, max_tries, jitter_growth, adaptive_jitter, jitter_scale, true, false, 8
         ) :
         hessian_options
-    _validate_laplace_hessian_options(hess, "FOCEI")
+    label = interaction ? "FOCEI" : "FOCE"
+    _validate_laplace_hessian_options(hess, label)
     _validate_laplace_keywords(
-        "FOCEI", inner_grad_tol, multistart_n, multistart_k, multistart_max_rounds, :backtrack,
+        label, inner_grad_tol, multistart_n, multistart_k, multistart_max_rounds, :backtrack,
         multistart_grad_tol
     )
+    multistart_k = something(multistart_k, 10)
     cache = cache_options === nothing ? LaplaceCacheOptions(theta_tol) : cache_options
     ms = multistart_options === nothing ?
         LaplaceMultistartOptions(
