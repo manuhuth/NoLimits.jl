@@ -229,6 +229,13 @@ end
             b
         )[1]
         @test g ≈ gfd atol = 1.0e-6
+        # the per-batch covers and population marginals infer a concrete return type
+        @test (@inferred NoLimits.complete_data_loglikelihood_gradient(dm, batch, θ, b; const_cache = cc, cache = cache)) == g
+        @test (@inferred NoLimits.ghq_marginal(dm, θ, batch; level = 2, const_cache = cc, cache = cache)) isa Float64
+        @test (@inferred NoLimits.laplace_marginal_gradient(dm, θ, batch, b; const_cache = cc, cache = cache))[1] isa Float64
+        @test (@inferred NoLimits._ghq_batch_ll(dm, batch, θ, cc, cache, 2)) isa Float64
+        @test (@inferred NoLimits.ghq_marginal(dm, θ; level = 2)) isa Float64
+        @test (@inferred NoLimits.laplace_marginal(dm, θ)) isa Float64
         # ∇²_b: pure cover -> bit-identical, symmetric
         H = NoLimits.complete_data_loglikelihood_hessian(
             dm, batch, θ, b; const_cache = cc, cache = cache
@@ -719,6 +726,24 @@ end
             end
             @test vs ≈ v rtol = 1.0e-10
             @test gs ≈ g rtol = 1.0e-8
+
+            # Without random effects the marginal primitives integrate nothing: they return
+            # the log-likelihood and its gradient, not 0.0 and a zero gradient.
+            ctxn = build_fit_context(dmn)
+            @test NoLimits.laplace_marginal(dmn, θn) ≈ v rtol = 1.0e-12
+            @test NoLimits.ghq_marginal(dmn, θn) ≈ v rtol = 1.0e-12
+            @test NoLimits.laplace_marginal(ctxn, θn) ≈ v rtol = 1.0e-12
+            @test NoLimits.ghq_marginal(ctxn, θn) ≈ v rtol = 1.0e-12
+            for (vm, gm) in (
+                    NoLimits.laplace_marginal_gradient(dmn, θn),
+                    NoLimits.laplace_marginal_gradient(ctxn, θn),
+                    og(NoLimits.Laplace(), dmn, θn), og(NoLimits.FOCEI(), dmn, θn),
+                    og(NoLimits.GHQuadrature(), dmn, θn),
+                    og(NoLimits.Laplace(), ctxn, θn), og(NoLimits.GHQuadrature(), ctxn, θn),
+                )
+                @test vm ≈ v rtol = 1.0e-12
+                @test collect(gm) ≈ collect(g) rtol = 1.0e-8
+            end
 
             res_m = fit_model(dmn, NoLimits.MLE(); serialization = ser)
             _, gc = og(

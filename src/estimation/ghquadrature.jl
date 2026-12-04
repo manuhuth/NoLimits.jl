@@ -275,7 +275,8 @@ function _ghq_batch_ll(
     )
     const_ll = _const_re_prior_logf(dm, info, θu_re, const_cache, ll_cache)
     (!isfinite(ghq_ll) || !isfinite(const_ll)) && return T(-Inf)
-    return ghq_ll + T(const_ll)
+    # Pin to `T`: the adaptive measure is a Union, so the quadrature sum infers `Any`.
+    return convert(T, ghq_ll + T(const_ll))::T
 end
 
 # Empirical-Bayes mode of one batch, standalone (own single-slot EBE cache, cold start).

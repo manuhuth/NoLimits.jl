@@ -58,6 +58,11 @@ _dev_ll_cache(dm::DataModel, ::Nothing) = build_likelihood_cache(dm; force_savea
 # A FOCE curvature evaluates the FOCE log-joint (#457), so its cache carries the flag.
 _dev_ll_cache(dm::DataModel, cache, curvature) = _with_foce(_dev_ll_cache(dm, cache), _foce_of(curvature))
 
+# No random effects (no batches): nothing to integrate, the marginal is log p(y | θ).
+_dev_marginal_no_re(dm::DataModel, θ::ComponentArray, cache) = loglikelihood(
+    dm, θ, ComponentArray(); cache = _dev_ll_cache(dm, cache), serialization = EnsembleSerial()
+)
+
 """
     solve_individual(dm, idx, θ, η; cache=nothing, dense=false) -> Union{Nothing, NamedTuple}
 
@@ -218,7 +223,10 @@ function complete_data_loglikelihood_gradient(
         const_cache::REConstantsCache, cache = nothing
     )
     f = _LaplaceLogfBatch(dm, batch, θ, const_cache, _dev_ll_cache(dm, cache))
-    return ForwardDiff.gradient(f, b)
+    # Own the result buffer: the chunk size is chosen at run time, so `gradient` infers `Any`.
+    g = similar(b, promote_type(eltype(θ), eltype(b)))
+    ForwardDiff.gradient!(g, f, b)
+    return g
 end
 
 """
@@ -412,6 +420,9 @@ Laplace-approximate marginal log-likelihood
 `b_star`; the population form finds the modes and sums over batches. For a θ-gradient of the
 marginal use [`laplace_marginal_gradient`](@ref) (the Laplace fit's analytic envelope +
 trace-estimator gradient); naive AD through the recomputed mode is not supported.
+For a model without random effects the population forms (here, in [`ghq_marginal`](@ref),
+[`laplace_marginal_gradient`](@ref) and `objective_and_gradient`) return the exact
+`log p(y | θ)`, the log-likelihood, and its gradient.
 """
 function laplace_marginal(
         dm::DataModel, θ::ComponentArray, batch::REBatchInfo, b_star;
@@ -447,15 +458,20 @@ function laplace_marginal(
     bstars, infos, cc, θ_re, cache = _empirical_bayes_batches(
         dm, θ; constants_re = constants_re, foce = _foce_of(curvature), kwargs...
     )
-    isempty(infos) && return zero(eltype(θ_re))
-    return sum(
-        _batch_weight(dm, get_inds(infos[bi])) * laplace_marginal(
-                dm, θ_re, infos[bi], bstars[bi]; const_cache = cc,
-                cache = cache, curvature = curvature, jitter = jitter,
-                max_tries = max_tries, adaptive = adaptive, scale_factor = scale_factor
-            )
-            for bi in eachindex(infos) if !iszero(_batch_weight(dm, get_inds(infos[bi])))
-    )
+    T = promote_type(Float64, eltype(θ))
+    isempty(infos) && return convert(T, _dev_marginal_no_re(dm, θ_re, cache))::T
+    total = zero(T)
+    for bi in eachindex(infos)
+        w = _batch_weight(dm, get_inds(infos[bi]))
+        iszero(w) && continue
+        lm = laplace_marginal(
+            dm, θ_re, infos[bi], bstars[bi]; const_cache = cc,
+            cache = cache, curvature = curvature, jitter = jitter,
+            max_tries = max_tries, adaptive = adaptive, scale_factor = scale_factor
+        )
+        total += convert(T, w * lm)::T
+    end
+    return total
 end
 
 # Move a natural-scale θ-gradient onto the transformed scale with the same Jacobian
@@ -516,8 +532,11 @@ function laplace_marginal_gradient(
             "degenerate or not factorizable; b* may not be a true mode). Returning -Inf."
     end
     n_b = get_batch_re_dim(batch)
-    value = res.logf + (n_b / 2) * log(2 * pi) - res.logdet / 2
-    return (value, _dev_gradient_scale(dm, θ, res.grad, scale))
+    # Pin types: the kernel's fields infer abstractly (its branches build them differently).
+    T = promote_type(eltype(θ), eltype(b_star))
+    value = convert(T, res.logf + (n_b / 2) * log(2 * pi) - res.logdet / 2)::T
+    grad = ComponentArray(convert(Vector{T}, ComponentArrays.getdata(res.grad))::Vector{T}, getaxes(θ))
+    return (value, _dev_gradient_scale(dm, θ, grad, scale))
 end
 
 function laplace_marginal_gradient(
@@ -559,7 +578,10 @@ function _dev_laplace_population(
     cache = _with_foce(cache0, _foce_of(curvature))
     θ_re = symmetrize_psd_parameters(θ, get_fixed(get_model(dm)))
     zero_grad = ComponentArray(zeros(eltype(θ_re), length(θ_re)), getaxes(θ_re))
-    isempty(infos) && return (zero(eltype(θ_re)), zero_grad)
+    if isempty(infos)
+        f = _DevNoREObjective(dm, _dev_ll_cache(dm, cache0), EnsembleSerial(), NamedTuple(), false, nothing)
+        return _dev_sweep(f, dm, θ_re, :untransformed, false)
+    end
     if inner === nothing
         e = _resolve_ebe_options(ebe_options, dm)
         inner = LaplaceInnerOptions(e.optimizer, e.optim_kwargs, e.adtype, e.grad_tol)
@@ -630,11 +652,15 @@ function ghq_marginal(
         serialization = EnsembleSerial(), force_saveat = true
     )
     _, infos, cc = build_re_batch_infos(dm, constants_re)
-    isempty(infos) && return zero(eltype(θ_re))
-    return sum(
-        _batch_weight(dm, get_inds(infos[bi])) * _ghq_batch_ll(dm, infos[bi], θ_re, cc, c, level)
-            for bi in eachindex(infos) if !iszero(_batch_weight(dm, get_inds(infos[bi])))
-    )
+    T = promote_type(Float64, eltype(θ))
+    isempty(infos) && return convert(T, _dev_marginal_no_re(dm, θ_re, c))::T
+    total = zero(T)
+    for bi in eachindex(infos)
+        w = _batch_weight(dm, get_inds(infos[bi]))
+        iszero(w) && continue
+        total += convert(T, w * _ghq_batch_ll(dm, infos[bi], θ_re, cc, c, level))::T
+    end
+    return total
 end
 
 """
@@ -1101,6 +1127,7 @@ end
 
 @inline function (o::_DevGHQObjective)(θ::ComponentArray)
     total = _dev_penalty_term(θ, o.include_penalty, o.penalty)
+    isempty(o.infos) && return total + _dev_marginal_no_re(o.dm, θ, o.cache)
     for bi in eachindex(o.infos)
         w = o.weighted ? _batch_weight(o.dm, get_inds(o.infos[bi])) : 1.0
         iszero(w) && continue
@@ -2034,7 +2061,7 @@ end
 end
 
 function ghq_marginal(ctx::FitContext, θ::ComponentArray; level = 3)
-    isempty(ctx.batch_infos) && return zero(eltype(θ))
+    isempty(ctx.batch_infos) && return _dev_marginal_no_re(ctx.dm, θ, ctx.cache)
     return sum(
         _batch_weight(ctx.dm, get_inds(ctx.batch_infos[bi])) * ghq_marginal(ctx, bi, θ; level = level)
             for bi in eachindex(ctx.batch_infos) if !iszero(_batch_weight(ctx.dm, get_inds(ctx.batch_infos[bi])))
@@ -2081,7 +2108,7 @@ function laplace_marginal(
         ebe_options::EBEOptions = EBEOptions(), rescue = nothing,
         rng::AbstractRNG = _default_rng(), kwargs...
     )
-    isempty(ctx.batch_infos) && return zero(eltype(θ))
+    isempty(ctx.batch_infos) && return _dev_marginal_no_re(ctx.dm, θ, ctx.cache)
     cache = _with_foce(ctx.cache, _foce_of(curvature))
     bstars, _ = _compute_bstars(
         ctx.dm, symmetrize_psd_parameters(θ, get_fixed(get_model(ctx.dm))), ctx.constants_re,
