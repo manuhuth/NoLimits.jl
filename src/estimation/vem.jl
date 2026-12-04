@@ -416,12 +416,22 @@ function _vem_batch_elbo(
         θu::ComponentArray, κ::AbstractVector, dr::_VEMDraws, family::Symbol,
         dm::DataModel, info::REBatchInfo, const_cache, ll_cache::_LLCache
     )
-    ξ, w = dr.ξ, dr.w
-    n = size(ξ, 1)
     T = promote_type(eltype(θu), eltype(κ))
     base = _vem_measure(info, θu, const_cache, dm, ll_cache)
     base === nothing && return T(-Inf)
     θ_re = _symmetrize_psd_params(θu, get_fixed(get_model(dm)))
+    # function barrier: the type of the measure is not inferred
+    return convert(
+        T, _vem_batch_elbo_nodes(base, θ_re, θu, κ, dr, family, dm, info, const_cache, ll_cache, T)
+    )::T
+end
+
+function _vem_batch_elbo_nodes(
+        base, θ_re, θu::ComponentArray, κ::AbstractVector, dr::_VEMDraws, family::Symbol,
+        dm::DataModel, info::REBatchInfo, const_cache, ll_cache::_LLCache, ::Type{T}
+    ) where {T}
+    ξ, w = dr.ξ, dr.w
+    n = size(ξ, 1)
     μ, L = _vem_effective(κ, dr, n, family, θu)
     acc = zero(T)
     M = size(ξ, 2)
@@ -513,18 +523,11 @@ function _vem_batch_grad(
     θu = θu_of(xθ)
     base = build_re_measure_from_batch(info, θu, const_cache, dm, ll_cache)
     θ_re = _symmetrize_psd_params(θu, get_fixed(get_model(dm)))
-    f = u -> _vem_logjoint(u, base, dm, info, θ_re, const_cache, ll_cache)
     μ, L = _vem_effective(κ, dr, n, family, θu)
     L̃ = _vem_scale(κ, n, family)
     gμ = zeros(n)
     gL = zeros(n, n)
-    for j in 1:M
-        ξj = view(ξ, :, j)
-        u = _vem_draw(μ, L, ξj, family)
-        gu = ForwardDiff.gradient(f, u)
-        gμ .+= w[j] .* gu
-        gL .+= w[j] .* (gu * ξj')
-    end
+    _vem_draw_grads!(gμ, gL, base, θ_re, μ, L, dr, family, dm, info, const_cache, ll_cache)
     # chain rule through the fixed preconditioner: v = m0 + S0 (μ̃ + L̃ ξ)
     gκ[1:n] .= dr.S0' * gμ
     gL = dr.S0' * gL
@@ -539,6 +542,24 @@ function _vem_batch_grad(
         end
     end
     return v, gθ, gκ
+end
+
+# Weighted sums of the per-draw u-gradients for `_vem_batch_grad` (function barrier over the
+# measure type)
+function _vem_draw_grads!(
+        gμ, gL, base, θ_re, μ, L, dr::_VEMDraws, family::Symbol, dm::DataModel,
+        info::REBatchInfo, const_cache, ll_cache::_LLCache
+    )
+    ξ, w = dr.ξ, dr.w
+    f = u -> _vem_logjoint(u, base, dm, info, θ_re, const_cache, ll_cache)
+    for j in axes(ξ, 2)
+        ξj = view(ξ, :, j)
+        u = _vem_draw(μ, L, ξj, family)
+        gu = ForwardDiff.gradient(f, u)
+        gμ .+= w[j] .* gu
+        gL .+= w[j] .* (gu * ξj')
+    end
+    return nothing
 end
 
 # Joint ForwardDiff over (θ, κ): cheaper when both fit in few dual chunks (small models).
@@ -593,15 +614,23 @@ function _vem_refine_batch_ll(
     base = _vem_measure(info, θu, const_cache, dm, ll_cache)
     base === nothing && return T(-Inf)
     θ_re = _symmetrize_psd_params(θu, get_fixed(get_model(dm)))
-    K = size(x, 2)
-    v = Vector{T}(undef, K)
-    for k in 1:K
-        u = μ .+ L * view(x, :, k)
-        v[k] = _vem_logjoint(u, base, dm, info, θ_re, const_cache, ll_cache) + lw[k]
-    end
+    v = Vector{T}(undef, size(x, 2))
+    _vem_refine_nodes_logjoint!(v, base, θ_re, μ, L, x, lw, dm, info, const_cache, ll_cache)
     m = maximum(v)
     isfinite(m) || return T(-Inf)
     return m + log(sum(exp.(v .- m))) + logabsdet(L)[1]
+end
+
+# node values of `_vem_refine_batch_ll` (function barrier over the measure type)
+function _vem_refine_nodes_logjoint!(
+        v, base, θ_re, μ, L, x::Matrix{Float64}, lw::Vector{Float64}, dm::DataModel,
+        info::REBatchInfo, const_cache, ll_cache::_LLCache
+    )
+    for k in eachindex(v)
+        u = μ .+ L * view(x, :, k)
+        v[k] = _vem_logjoint(u, base, dm, info, θ_re, const_cache, ll_cache) + lw[k]
+    end
+    return v
 end
 
 # Laplace initialization of one batch: damped Newton for the mode of the u-space

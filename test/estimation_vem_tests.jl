@@ -866,6 +866,24 @@ end
     end
     @test NoLimits._logpdf_ad(Normal(0.0, 2.0), 0.5) === logpdf(Normal(0.0, 2.0), 0.5)
     @test_throws DimensionMismatch NoLimits._logpdf_ad(MvNormal(zeros(2), [1.0 0.0; 0.0 1.0]), [1.0])
+    # the batch ELBO and the refinement integrand infer concretely, also under ForwardDiff
+    # (the RE measure type is not inferred; a function barrier keeps the node loop typed)
+    dm = _vem_lin_dm(Xoshiro(12); n = 4)
+    cre = NoLimits._normalize_constants_re(dm, NamedTuple())
+    cc = NoLimits._build_constants_cache(dm, cre)
+    _, infos, _ = NoLimits._build_re_batch_infos(dm, cre)
+    lc = NoLimits.build_ll_cache(dm; serialization = NoLimits.EnsembleSerial(), force_saveat = true)
+    θu = NoLimits.get_θ0_untransformed(NoLimits.get_fixed(NoLimits.get_model(dm)))
+    θd = ComponentArray(ForwardDiff.Dual{Nothing, Float64, 2}.(collect(θu)), getaxes(θu))
+    κ0 = NoLimits._vem_init_batch(θu, 2, :dense, dm, infos[1], cc, lc)
+    for method in (NoLimits.VEM(), NoLimits.VEM(; expectation = :mc, n_samples = 8))
+        dr = NoLimits._vem_draws(2, method, Xoshiro(1), κ0, :dense)
+        for θx in (θu, θd)
+            @test isfinite(@inferred NoLimits._vem_batch_elbo(θx, zeros(5), dr, :dense, dm, infos[1], cc, lc))
+        end
+    end
+    x, lw = NoLimits._vem_refine_nodes(2, 0, 5.0, Xoshiro(1))
+    @test isfinite(@inferred NoLimits._vem_refine_batch_ll(θu, κ0[1:2], Matrix(1.0I, 2, 2), x, lw, dm, infos[1], cc, lc))
 end
 
 # Counts RE-distribution builder runs: `_vem_tap` sits in one of two RE expressions.
