@@ -18,7 +18,7 @@ compute_uq(res; method=:profile, ...)
     `using Pkg; Pkg.add(["LikelihoodProfiler", "OptimizationNLopt"])` once, then `using` both.
     Requesting `method=:profile` without them raises an error saying exactly this.
 
-The underlying interval computation is performed via [LikelihoodProfiler.jl](https://insysbio.github.io/LikelihoodProfiler.jl/v0.3/).
+The underlying interval computation is performed via [LikelihoodProfiler.jl](https://insysbio.github.io/LikelihoodProfiler.jl/stable/).
 
 ## Applicability
 
@@ -27,6 +27,9 @@ Profile UQ is available for fitted results from the following estimation methods
 - `MLE`
 - `MAP`
 - `Laplace`
+- `GHQuadrature`
+
+A fit restored with `load_fit` does not store its method options; refit it before computing profile intervals.
 
 ## Minimal Usage
 

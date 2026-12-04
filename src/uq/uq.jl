@@ -8,7 +8,7 @@ using Random
 Routing trait telling `compute_uq` which Wald backend a fitting method uses: `:wald_no_re`
 (fixed-effects Hessian) or `:wald_re` (random-effects Laplace-marginal Hessian); `:none`
 (the default) means no built-in Wald UQ. A custom method embedded through `fit_method` opts
-into Wald/profile intervals by defining, for example,
+into Wald intervals by defining, for example,
 `NoLimits.uq_family(::MyMethod) = :wald_re`. A `:wald_re` method's covariance is built from
 the Laplace marginal at the estimate (override the approximation with the `re_approx_method`
 keyword of `compute_uq`). This lets a custom estimator keep its own method type and still

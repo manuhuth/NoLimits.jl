@@ -14,8 +14,8 @@ For visualization of Wald-based densities, closed-form curves are used when avai
 
 Wald UQ is supported for results from the following estimation methods:
 
-- Fixed-effects fits: `MLE` and `MAP`
-- Mixed-effects fits: `Laplace`, `MCEM`, `SAEM`, and `GHQuadrature`
+- Fixed-effects fits: `MLE`, `MAP`, `Pooled`, and `PooledMap`
+- Mixed-effects fits: `Laplace`, `FOCEI`, `MCEM`, `SAEM`, `GHQuadrature`, and `VEM`
 
 ## Minimal Usage
 

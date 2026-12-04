@@ -311,6 +311,13 @@ function _compute_uq_profile(
         profile_kwargs::NamedTuple,
         rng::AbstractRNG
     )
+    # A restored fit lost its method options (fit-time bounds, priors, inner settings).
+    get_method(res) isa _SavedFittingMethod && throw(
+        ArgumentError(
+            "Profile UQ is not available for a $(uppercase(string(get_method(res).kind))) fit restored with load_fit: " *
+                "the original method options are not saved. Refit with the same method and call compute_uq on that fit."
+        )
+    )
     _require_ext(
         :NoLimitsLikelihoodProfilerExt, (:LikelihoodProfiler, :OptimizationNLopt),
         "uq(...; method = :profile)"
