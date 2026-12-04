@@ -504,6 +504,9 @@ function build_fit_result(
     )
     summary = FitSummary(objective, converged, params, notes)
     diagnostics = FitDiagnostics(timing, (; optimizer = optimizer), convergence, notes)
+    if kind in re_kinds && fit_kwargs isa NamedTuple
+        fit_kwargs = _with_data_fingerprint(fit_kwargs, dm, store_data_model)
+    end
     return FitResult(
         method, result, summary, diagnostics,
         store_data_model ? dm : nothing, fit_args, fit_kwargs
@@ -2178,14 +2181,45 @@ function get_random_effect_distribution(res::FitResult, re::Symbol; individual::
 end
 
 # Stored EB modes, or `nothing` when the fit stores none or they do not belong to `dm`:
-# a DataModel other than the fitted one, or a batch layout of a different length.
+# a DataModel other than the fitted one (by content when the fit stores no DataModel),
+# or another batch layout (e.g. a different `constants_re`).
 function _stored_eb_modes(dm::DataModel, res::FitResult, batch_infos)
     bstars = get_eb_modes(get_result(res))
     bstars === nothing && return nothing
     dm_fit = get_data_model(res)
-    (dm_fit === nothing || dm === dm_fit) || return nothing
-    return length(bstars) == length(batch_infos) ? bstars : nothing
+    if dm_fit === nothing
+        fp = _fit_kw(res, :data_fingerprint, nothing)
+        (fp !== nothing && fp == _data_fingerprint(dm)) || return nothing
+    else
+        dm === dm_fit || return nothing
+    end
+    length(bstars) == length(batch_infos) || return nothing
+    all(bi -> length(bstars[bi]) == get_n_b(batch_infos[bi]), eachindex(batch_infos)) ||
+        return nothing
+    return bstars
 end
+
+# Content hash of the data a fit used, kept in the fit keywords when the fit does not store
+# its DataModel, so the stored EB modes are reused only for the same data.
+function _data_fingerprint(dm::DataModel)
+    df = get_df(dm)
+    h = hash(get_primary_id(dm), hash(propertynames(df)))
+    for c in eachcol(df)
+        h = _hash_elements(c, h)
+    end
+    return h
+end
+
+# Element-wise: `hash(::AbstractArray)` samples long arrays.
+function _hash_elements(c, h::UInt)
+    for x in c
+        h = hash(x, h)
+    end
+    return h
+end
+
+_with_data_fingerprint(fit_kwargs::NamedTuple, dm::DataModel, store_data_model::Bool) =
+    store_data_model ? fit_kwargs : merge(fit_kwargs, (; data_fingerprint = _data_fingerprint(dm)))
 
 # EBE options of an MCEM fit; a fit loaded from disk keeps none, so use the defaults.
 function _mcem_ebe_options(res::FitResult)
@@ -3186,10 +3220,10 @@ function get_loglikelihood_quadrature(
     # Resolve EBE modes: use stored ones if available and matching, else compute.
     # Not needed when mc_integrator is set (pure MC path skips EBE/Hessian entirely).
     bstars = if mc_integrator === nothing
-        if hasproperty(get_result(res), :eb_modes) &&
-                get_eb_modes(get_result(res)) !== nothing &&
-                length(get_eb_modes(get_result(res))) == length(batch_infos)
-            get_eb_modes(get_result(res))
+        stored = hasproperty(get_result(res), :eb_modes) ?
+            _stored_eb_modes(dm, res, batch_infos) : nothing
+        if stored !== nothing
+            stored
         else
             ebe = ebe_options === nothing ? _default_ebe_options() : ebe_options
             bstars_new, _ = _compute_bstars(dm, θu, constants_re, ll_cache, ebe, rng)

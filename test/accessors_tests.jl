@@ -207,4 +207,34 @@ end
         @test !isapprox(η_new, η_fit; atol = 0.1)
     end
     @test NL.get_loglikelihood(dm2, fx_laplace()) != NL.get_loglikelihood(fx_laplace())
+    # The quadrature accessor recomputes them as well.
+    @test isapprox(
+        NL.get_marginal_likelihood(dm2, fx_laplace(); level = 3),
+        NL.get_marginal_likelihood(NL.reestimate_ebes(dm2, fx_laplace()); level = 3);
+        atol = 1.0e-6
+    )
+
+    # Without a stored DataModel the fitted data are recognised by content.
+    nostore = fit_model(
+        fx_re_dm(), NL.Laplace(; optim_kwargs = (maxiters = 3,));
+        serialization = EnsembleSerial(), store_data_model = false
+    )
+    dm1 = DataModel(fx_re_model(), copy(fx_re_df()); primary_id = :ID, time_col = :t)
+    @test isapprox(
+        NL.get_random_effects(dm1, nostore).η[!, :η_1],
+        NL.get_random_effects(fx_laplace()).η[!, :η_1]; atol = 1.0e-10
+    )
+    η_ref = NL.get_random_effects(NL.reestimate_ebes(dm2, nostore)).η[!, :η_1]
+    @test isapprox(NL.get_random_effects(dm2, nostore).η[!, :η_1], η_ref; atol = 1.0e-6)
+    @test NL.get_loglikelihood(dm2, nostore) ≈ NL.get_loglikelihood(NL.reestimate_ebes(dm2, nostore)) atol = 1.0e-6
+
+    # A constants_re that changes a batch's free coordinates (same batch count) recomputes.
+    mg = fx_mg_laplace()
+    cre = (; η_id = Dict(1 => 0.5))
+    @test isapprox(
+        NL.get_random_effects(mg; constants_re = cre).η_site[!, :η_site_1],
+        NL.get_random_effects(NL.reestimate_ebes(mg; constants_re = cre); constants_re = cre).η_site[!, :η_site_1];
+        atol = 1.0e-6
+    )
+
 end

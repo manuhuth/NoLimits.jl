@@ -5104,7 +5104,8 @@ function _fit_model(
     result = SAEMResult(nothing, Q_prev, length(diag.Q_hist), nothing, notes, eb_modes)
     return FitResult(
         method, result, summary, diagnostics,
-        store_data_model ? dm : nothing, args, fit_kwargs
+        store_data_model ? dm : nothing, args,
+        _with_data_fingerprint(fit_kwargs, dm, store_data_model)
     )
 end
 
