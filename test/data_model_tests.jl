@@ -1475,6 +1475,30 @@ end
     @test err_up isa ErrorException
     @test occursin("later than the dynamic covariate support", err_up.msg)
     @test occursin("2.5", err_up.msg)
+
+    # Shifted dynamic-covariate calls in @formulas are checked against the support too.
+    shift_model = @Model begin
+        @fixedEffects begin
+            c = RealNumber(1.5)
+            σ = RealNumber(0.5)
+        end
+        @covariates begin
+            t = Covariate()
+            w1 = DynamicCovariate(; interpolation = LinearInterpolation)
+        end
+        @formulas begin
+            y ~ Normal(c + w1(t - 1.0), σ)
+        end
+    end
+    err_shift = try
+        DataModel(shift_model, df_up; primary_id = :ID, time_col = :t)
+        nothing
+    catch e
+        e
+    end
+    @test err_shift isa ErrorException
+    @test occursin("w1 at shifted times outside their support", err_shift.msg)
+    @test occursin("[0.0, 2.0]", err_shift.msg)
 end
 
 @testset "DataModel pairing creates multiple batches" begin

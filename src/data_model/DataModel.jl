@@ -1808,6 +1808,16 @@ function DataModel(
     # times only, so the integration span must not start below that support.
     de_fun_syms = model.de.de === nothing ? Symbol[] : get_de_meta(model.de.de).fun_syms
     de_dyn = sort!(collect(intersect(Set(cov.dynamic), Set(de_fun_syms))))
+    # Formula calls of dynamic covariates at shifted times (`w(t + c)`) must stay
+    # inside the covariate support as well.
+    fdyn_off = Float64[]
+    fdyn_names = Symbol[]
+    for name in cov.dynamic
+        offs = filter(!iszero, first(get_formulas_time_offsets(model.formulas.formulas, [name], Symbol[])))
+        isempty(offs) && continue
+        push!(fdyn_names, name)
+        append!(fdyn_off, offs)
+    end
     off_min = isempty(time_offsets) ? 0.0 : minimum(time_offsets)
     off_max = isempty(time_offsets) ? 0.0 : maximum(time_offsets)
     keys_sorted, groups = _group_indices(df, primary_id)
@@ -1872,6 +1882,14 @@ function DataModel(
         end
         if !isempty(de_dyn) && tspan[2] > maximum(tvals)
             error("Formulas request times later than the dynamic covariate support for individual $(keys_sorted[i]): the integration span ends at t=$(tspan[2]) (largest formula time offset $(off_max)), but the dynamic covariate(s) $(join(de_dyn, ", ")) used in @DifferentialEquation are only supported on [$(minimum(tvals)), $(maximum(tvals))] and cannot be extrapolated. Add covariate rows covering t=$(tspan[2]), or change the formula offset so that the integration ends at or before $(maximum(tvals)).")
+        end
+        if !isempty(fdyn_off) && !isempty(obs_rows)
+            tobs_f = _get_col(df, time_col)[obs_rows]
+            lo_f = minimum(tobs_f) + minimum(fdyn_off)
+            hi_f = maximum(tobs_f) + maximum(fdyn_off)
+            if lo_f < minimum(tvals) || hi_f > maximum(tvals)
+                error("Formulas request the dynamic covariate(s) $(join(fdyn_names, ", ")) at shifted times outside their support for individual $(keys_sorted[i]): the shifted calls reach [$(min(lo_f, minimum(tobs_f))), $(max(hi_f, maximum(tobs_f)))], but the covariates are only supported on [$(minimum(tvals)), $(maximum(tvals))] and cannot be extrapolated. Add covariate rows covering these times, or change the time shift in @formulas.")
+            end
         end
         # Every dynamic-covariate knot is a kink (linear) or jump (constant) in the DE
         # right-hand side; the adaptive controller only respects it if told (#309).
