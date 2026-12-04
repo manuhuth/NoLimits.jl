@@ -436,7 +436,7 @@ end
             σ = RealNumber(0.5, scale = :log)
             Ω = RealLiePSDMatrix(
                 Matrix{Float64}(I, 3, 3); blocks = [1, 1, 2],
-                eigenvalue_lower = 1.0e-3, eigenvalue_upper = 1.0e3
+                eigenvalue_lower = 1.0e-3, eigenvalue_upper = 1.0e3, calculate_se = true
             )
         end
         @randomEffects begin
@@ -464,4 +464,13 @@ end
     @test abs(Ω_est[1, 3]) < 1.0e-8
     @test abs(Ω_est[2, 3]) < 1.0e-8
     @test minimum(eigen(Symmetric(Ω_est)).values) > 0
+
+    # Chain UQ cannot map sampled matrix entries to structured Lie coordinates; it says so.
+    using MCMCChains
+    nms = vcat([:a, :σ], [Symbol("Ω[$i, $j]") for j in 1:3 for i in 1:3])
+    vals = repeat(reshape(vcat([1.0, 0.3], vec(Matrix(1.0I, 3, 3))), 1, :, 1), 5, 1, 1)
+    res_c = NoLimits.build_fit_result(
+        dm, NoLimits.MCMC(), MCMCChains.Chains(vals, nms); sampler = nothing, n_samples = 5
+    )
+    @test_throws ArgumentError compute_uq(res_c; method = :chain)
 end

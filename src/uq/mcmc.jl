@@ -20,14 +20,19 @@ function _chain_keys_for_free(fe::FixedEffects, free_names::Vector{Symbol})
             for k in eachindex(spec.lie.free_idx)
                 push!(out, string(name, "[", k, "]"))
             end
-        elseif (
-                spec.kind == :expm || spec.kind == :cholesky ||
-                    (spec.kind == :lie && spec.lie === nothing)
-            ) && v isa AbstractMatrix
+        elseif spec.kind == :cholesky && v isa AbstractMatrix
             n = size(v, 1)
             # Column-major lower triangle, the `_vech_lower` order of the flat names.
             for j in 1:n
                 for i in j:n
+                    push!(out, string(name, "[", i, ",", j, "]"))
+                end
+            end
+        elseif (spec.kind == :expm || spec.kind == :lie) && v isa AbstractMatrix
+            n = size(v, 1)
+            # Column-major upper triangle, the natural-coordinate order of `_coords_for_param`.
+            for j in 1:n
+                for i in 1:j
                     push!(out, string(name, "[", i, ",", j, "]"))
                 end
             end
@@ -109,6 +114,19 @@ function _compute_uq_chain(
     active_idx = findall(identity, active_mask)
     isempty(active_idx) &&
         error("No UQ-eligible fixed-effect coordinates found. Mark parameters with calculate_se=true and ensure they are not fixed via constants.")
+    spec_map = _spec_map(fe)
+    for name in free_names
+        spec = spec_map[name]
+        structured_lie = spec.kind == :lie && spec.lie !== nothing
+        (structured_lie && getfield(get_params(fe), name).calculate_se) || continue
+        throw(
+            ArgumentError(
+                "Chain UQ does not support the structured RealLiePSDMatrix `$(name)` " *
+                    "(blocks or fixed eigenvalues): its natural coordinates are not entries " *
+                    "of the sampled matrix. Set `calculate_se = false` on `$(name)`."
+            )
+        )
+    end
 
     free_flat_names = _flat_names_for_free(fe, free_names)
     active_names = free_flat_names[active_idx]

@@ -187,6 +187,22 @@ end
         ["Ω[1,1]", "Ω[2,1]", "Ω[3,1]", "Ω[2,2]", "Ω[3,2]", "Ω[3,3]"]
     @test NoLimits._flat_names_for_free(fe, [:Ω]) ==
         [:Ω_1_1, :Ω_2_1, :Ω_3_1, :Ω_2_2, :Ω_3_2, :Ω_3_3]
+    # `:expm` and unstructured Lie coordinates run over the upper triangle.
+    upper = ["Ω[1,1]", "Ω[1,2]", "Ω[2,2]", "Ω[1,3]", "Ω[2,3]", "Ω[3,3]"]
+    S = [1.0 0.3 0.2; 0.3 2.0 0.1; 0.2 0.1 3.0]
+    fe_e = @fixedEffects begin
+        Ω = RealPSDMatrix(S; scale = :expm)
+    end
+    @test NoLimits._chain_keys_for_free(fe_e, [:Ω]) == upper
+    @test NoLimits._flat_names_for_free(fe_e, [:Ω]) ==
+        [:Ω_1_1, :Ω_1_2, :Ω_2_2, :Ω_1_3, :Ω_2_3, :Ω_3_3]
+    fe_l = @fixedEffects begin
+        Ω = RealLiePSDMatrix(S)
+    end
+    @test NoLimits._chain_keys_for_free(fe_l, [:Ω]) == upper
+    spec = NoLimits._spec_map(fe_l)[:Ω]
+    @test NoLimits._coords_for_param(S, spec; natural = true) ==
+        [S[1, 1], S[1, 2], S[2, 2], S[1, 3], S[2, 3], S[3, 3]]
 end
 
 @testset "MCMC/VI warn when the prior ignores declared bounds (F34)" begin
