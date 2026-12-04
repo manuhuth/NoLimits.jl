@@ -2046,7 +2046,13 @@ function _fit_model(
             # Plain Monte Carlo average over THIS iteration's draws. MCEM keeps no
             # stochastic-approximation state, and routing through `_saem_blend` with
             # γ = 1 would not be bitwise the draws' own mean.
-            b_chains = [[view(s, :, c) for c in axes(s, 2)] for s in samples_by_batch]
+            # A batch with every RE level pinned has no draws but still contributes its
+            # outcome statistics, once per draw like the free batches.
+            n_free_draws = max(maximum(size(s, 2) for s in samples_by_batch; init = 0), 1)
+            b_chains = map(samples_by_batch) do s
+                s0 = size(s, 1) == 0 ? zeros(eltype(s), 0, n_free_draws) : s
+                [view(s0, :, c) for c in axes(s0, 2)]
+            end
             n_draws = [length(ch) for ch in b_chains]
             θ_cf = ComponentArray(θu_curr, getaxes(θu_curr))
             stats_cf = _saem_builtin_collect_current_stats(

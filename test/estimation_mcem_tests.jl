@@ -176,6 +176,25 @@ end
         constants_re = (; η = (; A = 0.0))
     )
     @test res isa FitResult
+
+    # Individuals whose REs are all pinned still enter the closed-form σ update.
+    let rng = Xoshiro(17), nid = 10, nobs = 4
+        ids = repeat(1:nid, inner = nobs)
+        b = 0.5 .* randn(rng, nid)
+        noise = [i <= 3 ? 2.0 : 0.3 for i in ids]
+        df = DataFrame(
+            ID = ids, t = repeat(collect(0.0:(nobs - 1)), nid),
+            y = 0.2 .+ b[ids] .+ noise .* randn(rng, nid * nobs)
+        )
+        dm = DataModel(fx_re_model(), df; primary_id = :ID, time_col = :t)
+        fitσ(bs) = NoLimits.get_params(
+            fit_model(
+                dm, NoLimits.MCEM(; maxiters = 15, builtin_stats = bs, progress = false);
+                constants_re = (; η = Dict(1 => 0.0, 2 => 0.0, 3 => 0.0)), rng = Xoshiro(5)
+            ); scale = :untransformed
+        ).σ
+        @test abs(log(fitσ(:auto) / fitσ(:none))) < 0.15
+    end
 end
 
 @testset "MCEM constants for fixed effects" begin
