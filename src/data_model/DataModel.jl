@@ -451,6 +451,7 @@ function _validate_schema(model, df, config::DataModelConfig)
             end
         end
     elseif model.de.de !== nothing && hasproperty(df, config.amt_col) &&
+            !_is_covariate_column(model, config.amt_col) &&
             any(x -> !ismissing(x) && x != 0, _get_col(df, config.amt_col))
         @warn "Column $(config.amt_col) has nonzero values, but evid_col is not set, so no doses are applied and all rows are observations. Pass evid_col to use the event columns."
     end
@@ -649,6 +650,11 @@ end
 # data columns, so column-level validation has to walk the declared columns (#309).
 _covariate_data_columns(p::Union{ConstantCovariate, Covariate, DynamicCovariate}) = (p.column,)
 _covariate_data_columns(p::Union{ConstantCovariateVector, CovariateVector, DynamicCovariateVector}) = p.columns
+
+_is_covariate_column(model, c::Symbol) = any(
+    n -> c in _covariate_data_columns(getfield(model.covariates.covariates.params, n)),
+    model.covariates.covariates.names
+)
 
 function _const_cov_columns(covariates, name::Symbol)
     p = getfield(covariates.params, name)

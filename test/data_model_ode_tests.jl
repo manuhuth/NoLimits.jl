@@ -277,6 +277,8 @@ end
 
     model_saveat = set_solver_config(model; saveat_mode = :saveat)
     dm = DataModel(model_saveat, df; primary_id = :ID, time_col = :t)
+    # An amt_col that the model reads as a covariate is not an unused event column.
+    @test_logs DataModel(model_saveat, df; primary_id = :ID, time_col = :t, amt_col = :w1)
 
     ind = get_individual(dm, 1)
     # The covariate knots are kinks in the RHS and are handed to the solver (#309).
