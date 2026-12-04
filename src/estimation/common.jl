@@ -264,15 +264,19 @@ Configuration for Monte Carlo marginal log-likelihood integration used by
 # Keyword Arguments
 - `n_samples::Int = 1000`: number of Monte Carlo samples.
 - `mode::Symbol = :turing`: integration mode.
-  - `:turing` — uses Turing MCMC to fit a Gaussian proposal `q` to the posterior
-    `p(b|y,θ)`, then draws fresh IID samples from `q` and applies an IS correction.
-    More accurate than `:prior` at the same sample count; default.
+  - `:turing` — uses MCMC (by default the native `AdaptiveNoLimitsMH()`, or a Turing
+    sampler) to fit a Gaussian proposal `q` to the posterior `p(b|y,θ)`, then draws fresh
+    IID samples from `q` and applies an IS correction. More accurate than `:prior` at the
+    same sample count; default.
   - `:prior` — draws `b_r ~ p(b | θ)` from the prior and estimates
     `log p(y|θ) ≈ logsumexp(log p(y|b_r,θ)) - log(n_samples)`.
     Simple fallback; higher variance when the posterior is narrow relative to the prior.
-- `sampler`: Turing-compatible sampler used when `mode = :turing`
-  (e.g. `MH()`, `NUTS(0.65)`, `AdaptiveNoLimitsMH()`). Ignored for `:prior`.
-- `n_warmup::Int = 500`: number of MCMC warmup steps. Ignored for `:prior`.
+- `sampler`: MCMC sampler used when `mode = :turing`; `nothing` (default) uses
+  `AdaptiveNoLimitsMH()`. Turing samplers (e.g. `MH()`, `NUTS(0.65)`) need `import Turing`.
+  Ignored for `:prior`.
+- `n_warmup::Int = 500`: the chain runs `max(n_warmup, 50)` kept steps; adaptive
+  Hamiltonian Turing samplers (e.g. `NUTS`) run `n_warmup` additional, discarded
+  adaptation steps first. Ignored for `:prior`.
 - `rng::Union{Nothing, AbstractRNG} = nothing`: random number generator.
   `nothing` (default) means the RNG is inherited from `get_loglikelihood_quadrature`'s
   `seed` argument, ensuring reproducibility without setting it explicitly here.

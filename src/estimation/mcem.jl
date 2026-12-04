@@ -72,8 +72,10 @@ MCMC-based E-step for [`MCEM`](@ref). Accepts the native samplers
   fails with an ambiguity error. To restore the pre-0.2.3 default, pass
   `MCEM_MCMC(sampler = Turing.NUTS(0.75), sample_schedule = 250)`.
 - `turing_kwargs::NamedTuple`: forwarded to `Turing.sample`; ignored by the native samplers.
-- `sample_schedule`: samples per E-step — `Int`, `Vector{Int}`, or `Function(iter)->Int`.
-  Defaults to `100`.
+  Its `n_samples` is overridden by `sample_schedule` and is read only when
+  `sample_schedule = nothing`.
+- `sample_schedule`: samples per E-step — `Int`, `Vector{Int}`, `Function(iter)->Int`, or
+  `nothing` (use `turing_kwargs.n_samples`, default 100). Defaults to `100`.
 - `warm_start::Bool = true`: initialize sampler from previous iteration's modes.
 - `thin::Int = 4`: keep every `thin`-th draw of the chain for the M-step (and the
   closed-form statistics), but never fewer than 25 draws: the effective interval is
@@ -240,12 +242,15 @@ marginal likelihood that `Laplace`/`FOCEI`/`GHQuadrature` maximize.
 - `e_step`: E-step strategy. Either [`MCEM_MCMC`](@ref) or [`MCEM_IS`](@ref). When
   omitted, defaults to `MCEM_MCMC` constructed from the legacy keyword arguments below.
 - `sampler`: (legacy) E-step sampler; used when `e_step` is not provided. Defaults to `SaemixMH()`.
-- `turing_kwargs::NamedTuple`: (legacy) forwarded to `Turing.sample`.
-- `sample_schedule::Int = 25`: (legacy) MCMC samples per E-step iteration. Each draw is
-  evaluated in every M-step objective evaluation, which dominates the cost of an iteration;
+- `turing_kwargs::NamedTuple`: (legacy) forwarded to `Turing.sample`. Its `n_samples` is
+  overridden by `sample_schedule` unless `sample_schedule = nothing`.
+- `sample_schedule::Int = 25`: (legacy) MCMC samples per E-step iteration. Each kept draw
+  is evaluated in every M-step objective evaluation, which dominates the cost of an iteration;
   25 warm-started SaemixMH sweeps (6 MH kernel steps each) per iteration were as accurate
   as 100 at a third to half of the cost per iteration in benchmark fits (an explicit
-  `MCEM_MCMC()` keeps its own default of 100 sweeps, thinned to 25 draws).
+  `MCEM_MCMC()` keeps its own default of 100 sweeps, thinned to 25 draws). The draws are
+  thinned as in [`MCEM_MCMC`](@ref) with `thin = 4`: from 50 draws on, every
+  `min(4, S ÷ 25)`-th of the `S` draws is kept.
 - `warm_start::Bool = true`: (legacy) initialize sampler from previous iteration's modes.
 - `verbose::Bool = false`: print per-iteration diagnostics.
 - `progress::Bool = true`: show a progress bar.

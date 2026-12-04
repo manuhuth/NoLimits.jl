@@ -508,10 +508,12 @@ that `Laplace`/`FOCEI`/`GHQuadrature` maximize.
   unnecessary since the SA step-size γ already limits how far θ moves.
 - `adtype`: AD backend for the M-step. Defaults to `AutoForwardDiff()`.
 - `sampler`: Sampler for the E-step. Defaults to `SaemixMH()` (saemix-style 3-kernel MH,
-  no Turing overhead). Pass `MH()` or `AdaptiveNoLimitsMH()` for Turing-based samplers.
+  no Turing overhead). Pass `AdaptiveNoLimitsMH()` (native as well) or a Turing.jl sampler
+  such as `MH()` or `NUTS()` (needs `import Turing`).
 - `turing_kwargs::NamedTuple = NamedTuple()`: keyword arguments for `Turing.sample` (only
-  used by Turing-based samplers; ignored by `SaemixMH`). Its `n_samples` is set from
-  `mcmc_steps` (default 80 for Turing samplers); a value given here is ignored.
+  used by Turing samplers; ignored by `SaemixMH` and `AdaptiveNoLimitsMH`). Its `n_samples`
+  is set from `mcmc_steps` (default 80 for samplers other than `SaemixMH`); a value given
+  here is ignored.
 - Mini-batching (E-step on a subset of batches per iteration): wrap the method in
   [`MiniBatch`](@ref).
 - `warm_start::Bool = true`: initialize the sampler from the previous iteration's modes.
@@ -520,7 +522,7 @@ that `Laplace`/`FOCEI`/`GHQuadrature` maximize.
 - `mcmc_steps`: number of MCMC sweeps per E-step. Defaults for `SaemixMH` to one sweep per
   3 random-effect dimensions of the largest batch, `max(1, cld(n_b, 3))` (one sweep runs
   kernels 1–3, i.e. `n_kern1 + n_kern2 + n_kern3` proposals per RE level), and
-  `80` for Turing-based samplers (`MH`, `AdaptiveNoLimitsMH`, `NUTS`). Override explicitly
+  `80` for `AdaptiveNoLimitsMH` and Turing samplers (`MH`, `NUTS`). Override explicitly
   when needed.
 - `q_store_max::Int = 50`: ring buffer capacity — maximum number of snapshots retained.
 - `q_store_epsilon::Float64 = 1e-10`: weight threshold for the adaptive memory policy.

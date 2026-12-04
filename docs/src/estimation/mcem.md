@@ -33,12 +33,12 @@ NoLimits.MCEM_MCMC(;
   `using Turing`, which collides with the NoLimits exports `Laplace`, `MAP`, `MLE`,
   `loglikelihood`, `logprior` and `predict`). Before v0.2.3 this defaulted to `NUTS(0.75)`
   with `sample_schedule = 250`.
-- `turing_kwargs` - forwarded to Turing; the keys `n_samples` and `n_adapt` are interpreted explicitly. Ignored by the native samplers.
-- `sample_schedule` - number of MCMC samples per iteration; accepts an integer, a vector (iteration-indexed), or a function `iter -> n_samples`.
+- `turing_kwargs` - forwarded to Turing; the key `n_adapt` is interpreted explicitly. The key `n_samples` is overridden by `sample_schedule` and is read only when `sample_schedule = nothing`. Ignored by the native samplers.
+- `sample_schedule` - number of MCMC samples per iteration; accepts an integer, a vector (iteration-indexed), a function `iter -> n_samples`, or `nothing` (use `turing_kwargs.n_samples`, default 100).
 - `warm_start` - when `true`, reuses previous latent-state values as chain initialization.
 - `thin` - keep every `thin`-th draw for the M-step, but never fewer than 25 draws: the effective interval is `max(1, min(thin, S ÷ 25))` for `S` draws per iteration. With the default 100 samples, 25 draws are kept.
 
-`MCEM()` without an `e_step` builds its E-step from the shorthand keywords `sampler`, `turing_kwargs`, `sample_schedule` and `warm_start`, where `sample_schedule` defaults to `25` (25 warm-started `SaemixMH` sweeps per iteration, not thinned). An explicit `MCEM_MCMC()` keeps its own default of 100 samples, thinned to 25.
+`MCEM()` without an `e_step` builds its E-step from the shorthand keywords `sampler`, `turing_kwargs`, `sample_schedule` and `warm_start`, where `sample_schedule` defaults to `25` (25 warm-started `SaemixMH` sweeps per iteration, not thinned). The shorthand thins with `thin = 4` like `MCEM_MCMC`, so a `sample_schedule` of 50 or more keeps every `min(4, S ÷ 25)`-th draw. An explicit `MCEM_MCMC()` keeps its own default of 100 samples, thinned to 25.
 
 ### Importance Sampling E-step (`MCEM_IS`)
 
@@ -86,8 +86,9 @@ es = NoLimits.MCEM_IS(
     adapt                 = true,
     warm_start_mcmc_iters = 5,
     mcmc_warmup           = NoLimits.MCEM_MCMC(
-        sampler       = Turing.MH(),
-        turing_kwargs = (n_samples=50, n_adapt=0, progress=false),
+        sampler         = Turing.MH(),
+        sample_schedule = 50,
+        turing_kwargs   = (n_adapt=0, progress=false),
     ),
 )
 ```
@@ -163,8 +164,9 @@ dm = DataModel(model, df; primary_id=:ID, time_col=:t)
 ```julia
 res = fit_model(dm, NoLimits.MCEM(
     e_step  = NoLimits.MCEM_MCMC(
-        sampler       = Turing.MH(),
-        turing_kwargs = (n_samples=50, n_adapt=0, progress=false),
+        sampler         = Turing.MH(),
+        sample_schedule = 50,
+        turing_kwargs   = (n_adapt=0, progress=false),
     ),
     maxiters = 30,
 ))
@@ -329,9 +331,10 @@ The legacy MCMC-only keyword interface is fully preserved. Existing code that do
 ```julia
 # Old API - still works
 method = NoLimits.MCEM(
-    sampler       = Turing.MH(),
-    turing_kwargs = (n_samples=50, n_adapt=0, progress=false),
-    maxiters      = 20,
+    sampler         = Turing.MH(),
+    sample_schedule = 50,
+    turing_kwargs   = (n_adapt=0, progress=false),
+    maxiters        = 20,
 )
 ```
 

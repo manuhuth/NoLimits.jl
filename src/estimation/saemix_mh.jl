@@ -31,8 +31,8 @@ Implements the first three MCMC kernels used by the saemix R package:
   iteration-dependent block-size schedule as saemix. Proposal scales follow
   saemix's `domega2[:, nrs2]` adaptation rule for the active block size.
 
-Unlike `MH()` and `AdaptiveNoLimitsMH()`, `SaemixMH` does **not** go through
-Turing.jl.  It operates directly on the flat b-vector using `_loglikelihood_individual`,
+Like `AdaptiveNoLimitsMH()` and unlike Turing samplers (`MH()`, `NUTS()`), `SaemixMH` does
+**not** go through Turing.jl.  It operates directly on the flat b-vector using `_loglikelihood_individual`,
 eliminating interpreter and compilation overhead.
 
 # Keyword Arguments
