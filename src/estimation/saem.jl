@@ -588,8 +588,9 @@ that `Laplace`/`FOCEI`/`GHQuadrature` maximize.
   an SA step of at most 0.1, also while γ = 1: resetting a full covariance to the moments of
   one draw per subject drove its correlation to the rank-1 boundary. A full covariance on the
   numeric M-step (`builtin_stats = :none`) has no such averaging; use `n_chains > 1` there.
-- `builtin_mean = :none`: `:glm` adds a numerical generalized-linear sub-step for the RE
-  mean parameters. `:none` leaves them to the closed-form or numeric M-step.
+- `builtin_mean = :none`: `:glm` adds a numerical generalized-linear sub-step for the
+  outcome fixed effects that are not residual, RE-covariance or RE-mean targets. `:none`
+  leaves them to the closed-form or numeric M-step.
 - `resid_var_param::Symbol = :σ`: fixed-effect name for the residual standard deviation.
 - `re_cov_params::NamedTuple = NamedTuple()`: mapping of RE name to covariance parameter.
 - `re_mean_params::NamedTuple = NamedTuple()`: mapping of RE name to mean parameter.
@@ -2212,7 +2213,7 @@ every stored/chain RE value of the paired terms by -δ in place.
 """
 function _saem_center!(
         pairs, θu, dm::DataModel, batch_infos, b_current, b_chains, last_chain_params,
-        sample_store, const_cache, cache, re_names, n_chains::Int
+        sample_store, const_cache, cache, re_names, n_chains::Int, γ::Real = 1
     )
     θn = copy(θu)
     prior_means = [
@@ -2221,14 +2222,20 @@ function _saem_center!(
             for info in batch_infos
     ]
     for p in pairs
-        s, n = 0.0, 0
+        s, n = 0.0, 0.0
         idx = [_cs_batch_indices(info, re_names, p.re, p.k) for info in batch_infos]
-        for bi in eachindex(batch_infos), c in 1:n_chains, i in idx[bi]
-            s += b_chains[bi][c][i] - prior_means[bi][i]
-            n += 1
+        for bi in eachindex(batch_infos)
+            # the RE prior term of each batch carries its likelihood weight
+            wb = _batch_weight(dm, get_inds(batch_infos[bi]))
+            iszero(wb) && continue
+            for c in 1:n_chains, i in idx[bi]
+                s += wb * (b_chains[bi][c][i] - prior_means[bi][i])
+                n += wb
+            end
         end
         n == 0 && continue
-        δ = s / n
+        # SA step: an undamped shift would carry one iteration's Monte Carlo noise into `fe`
+        δ = γ * s / n
         (isfinite(δ) && δ != 0) || continue
         # :add -> a + δ ; :mul (log-scale a) -> log a + δ
         setproperty!(
@@ -3841,7 +3848,8 @@ function _saem_builtin_mean_updates(
         extra_objective = nothing,
         anneal_sds::NamedTuple = NamedTuple(),
         user_lb = nothing,
-        user_ub = nothing
+        user_ub = nothing,
+        sa_step = nothing
     )
     isempty(mean_params) && return NamedTuple()
     if get_de(get_model(dm)) === nothing
@@ -3897,7 +3905,10 @@ function _saem_builtin_mean_updates(
 
     θt_full_hat = deepcopy(θt_curr)
     for name in mean_names
-        setproperty!(θt_full_hat, name, getproperty(θt_mean_hat, name))
+        v = getproperty(θt_mean_hat, name)
+        # SA step on the parameters (`mstep_sa_on_params`), as in the numeric M-step
+        sa_step === nothing || (v = getproperty(θt_curr, name) .+ sa_step .* (v .- getproperty(θt_curr, name)))
+        setproperty!(θt_full_hat, name, v)
     end
     θu_hat = inv_transform(θt_full_hat)
     return NamedTuple{Tuple(mean_names)}(Tuple(getproperty(θu_hat, n) for n in mean_names))
@@ -4634,7 +4645,8 @@ function _fit_model(
                         serialization = serialization, penalty = penalty,
                         extra_objective = extra_objective,
                         anneal_sds = anneal_sds,
-                        user_lb = user_lb, user_ub = user_ub
+                        user_lb = user_lb, user_ub = user_ub,
+                        sa_step = (method.saem.mstep_sa_on_params && γ != 1) ? γ : nothing
                     )
                     if !isempty(mean_updates)
                         iter_constants = merge(iter_constants, mean_updates)
@@ -5010,7 +5022,7 @@ function _fit_model(
             θu_new = _saem_center!(
                 center_pairs, θu_new, dm, batch_infos, b_current, b_chains,
                 last_chain_params, sample_store, const_cache,
-                ll_cache isa Vector ? ll_cache[1] : ll_cache, re_names, effective_n_chains
+                ll_cache isa Vector ? ll_cache[1] : ll_cache, re_names, effective_n_chains, γ
             )
             θt_full = transform(θu_new)
             for name in base_free_names

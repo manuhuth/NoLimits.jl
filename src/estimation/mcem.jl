@@ -855,10 +855,13 @@ function _mcem_center!(
         idx = [_cs_batch_indices(info, re_names, p.re, p.k) for info in batch_infos]
         for bi in eachindex(batch_infos)
             isassigned(samples_by_batch, bi) || continue
+            # the RE prior term of each batch carries its likelihood weight
+            wb = _batch_weight(dm, get_inds(batch_infos[bi]))
+            iszero(wb) && continue
             S = samples_by_batch[bi]
             nS = size(S, 2)
             w = weights_by_batch === nothing || !isassigned(weights_by_batch, bi) ?
-                fill(1.0 / nS, nS) : weights_by_batch[bi] ./ sum(weights_by_batch[bi])
+                fill(wb / nS, nS) : wb .* weights_by_batch[bi] ./ sum(weights_by_batch[bi])
             for m in 1:nS, i in idx[bi]
                 if lnm
                     (S[i, m] > 0 && isfinite(prior_locs[bi][i])) || continue

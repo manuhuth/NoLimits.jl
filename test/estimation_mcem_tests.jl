@@ -1206,6 +1206,34 @@ end
         rw = fit_model(dmr, mfit; serialization = ser, rng = MersenneTwister(2))
         @test all(isfinite, collect(NoLimits.get_params(rw; scale = :transformed)))
     end
+
+    # The a + η centering shift maximizes the weighted RE prior: δ is the batch-weighted
+    # mean of η (weight 0 removes the individual); SAEM shifts by γ δ.
+    dfz = copy(df)
+    dfz.wz = [id == 2 ? 0.0 : 1.0 for id in dfz.ID]
+    re_names = NoLimits.get_re_names(NoLimits.get_random(model))
+    for (d, wv) in ((dmw, [2.0, 1, 1, 1, 1, 1]), (mk(dfz; weights = :wz), [1.0, 0, 1, 1, 1, 1]))
+        cp = NoLimits._saem_detect_centering_pairs(d, [:a, :σ, :ω])
+        @test only(cp).fe === :a
+        _, bis, cc = NoLimits.build_re_batch_infos(d, NamedTuple())
+        llc = NoLimits.build_ll_cache(d; serialization = ser)
+        ids = [only(NoLimits.get_batch_individuals(b)) for b in bis]
+        vals = 0.1 .* ids
+        δ = sum(wv[ids] .* vals) / sum(wv[ids])
+        S = [fill(v, 1, 4) for v in vals]
+        θm = NoLimits._mcem_center!(
+            cp, copy(θ), d, bis, S, nothing, nothing, Any[nothing for _ in bis], cc, llc, re_names
+        )
+        @test θm.a ≈ θ.a + δ
+        @test S[1][1, 3] ≈ vals[1] - δ
+        bch = [[[v]] for v in vals]
+        θs = NoLimits._saem_center!(
+            cp, copy(θ), d, bis, [[v] for v in vals], bch, [Any[nothing] for _ in bis],
+            NoLimits._init_saem_sample_store(1, 0.0, 1, bis), cc, llc, re_names, 1, 0.25
+        )
+        @test θs.a ≈ θ.a + 0.25 * δ
+        @test bch[1][1][1] ≈ vals[1] - 0.25 * δ
+    end
 end
 
 @testset "SAEM/MCEM M-step objectives: EnsembleThreads == EnsembleSerial" begin
