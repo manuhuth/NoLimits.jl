@@ -763,4 +763,5 @@ end
     p2 = NoLimits.get_params(fit_model(dm, m; re_0 = nothing, rng = MersenneTwister(5)); scale = :untransformed)
     @test p1 == p2
     @test_throws ErrorException fit_model(dm, NoLimits.Laplace(); re_0 = re0)
+    @test_throws ArgumentError NoLimits._em_re_0_bstars(dm, infos, zeros(6))
 end

@@ -122,8 +122,12 @@ function _check_sample_schedule(s)
         s >= 1 || error("MCEM: sample_schedule must be ≥ 1. Got: $s")
     elseif s isa AbstractVector
         isempty(s) && error("MCEM: sample_schedule vector must not be empty.")
+        all(x -> x isa Integer, s) ||
+            error("MCEM: every sample_schedule entry must be an integer. Got: $s")
         all(>=(1), s) ||
             error("MCEM: every sample_schedule entry must be ≥ 1. Got: $s")
+    elseif !applicable(s, 1)
+        error("MCEM: sample_schedule must be an integer, a vector of integers, a function of the iteration or `nothing`. Got: $(repr(s))")
     end
     return nothing
 end
@@ -188,6 +192,8 @@ function MCEM_IS(;
     )
     n_samples > 0 || throw(ArgumentError("n_samples must be > 0"))
     warm_start_mcmc_iters >= 0 || throw(ArgumentError("warm_start_mcmc_iters must be ≥ 0"))
+    mcmc_warmup === nothing || mcmc_warmup isa MCEM_MCMC ||
+        throw(ArgumentError("MCEM_IS: mcmc_warmup must be an MCEM_MCMC or nothing; got $(typeof(mcmc_warmup)). Pass a sampler as MCEM_MCMC(sampler = ...)."))
     if warm_start_mcmc_iters > 0 && mcmc_warmup === nothing
         mcmc_warmup = MCEM_MCMC()
     end
@@ -401,6 +407,8 @@ function MCEM(;
         "MCEM", builtin_stats, maxiters, convergence_window, 20;
         rtol_theta, atol_theta, rtol_Q, atol_Q
     )
+    e_step === nothing || e_step isa AbstractMCEMEStep ||
+        throw(ArgumentError("MCEM: e_step must be an MCEM_MCMC, an MCEM_IS or nothing; got $(typeof(e_step)). Pass a sampler as `sampler = ...` or MCEM_MCMC(sampler = ...)."))
     # When e_step is not provided, build MCEM_MCMC from legacy kwargs (backward compat)
     e_step_actual = if e_step === nothing
         MCEM_MCMC(sampler, _as_namedtuple(turing_kwargs), sample_schedule, warm_start)
@@ -472,7 +480,10 @@ function _mcem_schedule(samplespec, iter::Int)
     samplespec === nothing && return 0
     samplespec isa Integer && return samplespec
     samplespec isa AbstractVector && return samplespec[min(iter, length(samplespec))]
-    return samplespec(iter)
+    S = samplespec(iter)
+    S isa Integer ||
+        error("MCEM: sample_schedule returned $(repr(S)) at iteration $iter; it must return an integer.")
+    return S
 end
 
 function _extract_b_samples(chain, info::REBatchInfo, re_names::Vector{Symbol})
@@ -681,6 +692,8 @@ end
 function _em_re_0_bstars(dm::DataModel, batch_infos, re_0)
     re_0 isa FitResult && (re_0 = get_random_effects(dm, re_0))
     re_0 = _as_namedtuple(re_0)
+    re_0 isa NamedTuple ||
+        throw(ArgumentError("re_0 must be a FitResult or a NamedTuple of DataFrames shaped like get_random_effects output; got $(typeof(re_0))."))
     cache = get_laplace_cache(get_re_group_info(dm))
     re_groups = get_re_groups(get_random(get_model(dm)))
     re_names = get_re_names(cache)

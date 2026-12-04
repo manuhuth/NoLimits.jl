@@ -402,6 +402,16 @@ const _MIS_DM = DataModel(
     # Backward compat: MCEM() still creates MCEM_MCMC
     method2 = NoLimits.MCEM()
     @test method2.e_step isa NoLimits.MCEM_MCMC
+
+    # wrongly typed E-step options fail at construction, naming the option
+    @test_throws ArgumentError NoLimits.MCEM(e_step = SaemixMH())
+    @test_throws ArgumentError NoLimits.MCEM_IS(warm_start_mcmc_iters = 1, mcmc_warmup = SaemixMH())
+    @test_throws ErrorException NoLimits.MCEM(sample_schedule = 25.0)
+    @test_throws ErrorException NoLimits.MCEM(sample_schedule = [8.0, 12.0])
+    @test_throws ErrorException NoLimits._mcem_schedule(it -> 7.5, 1)
+    @test NoLimits._mcem_schedule(it -> 7, 1) == 7
+    @test NoLimits.MCEM(sample_schedule = it -> 10).e_step isa NoLimits.MCEM_MCMC
+    @test NoLimits.MCEM(sample_schedule = [8, 12]).e_step.sample_schedule == [8, 12]
 end
 
 @testset "IS prior proposal — basic fit" begin
