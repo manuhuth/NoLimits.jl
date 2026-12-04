@@ -713,12 +713,13 @@ function _vi_fixed_means(
     return θ, nothing
 end
 
+# Constants were pinned during the fit and never sampled, so they default to the overrides.
 function _posterior_fixed_means(
         res::FitResult,
         dm::DataModel;
         max_draws::Int = typemax(Int),
         rng::AbstractRNG = _default_rng(),
-        overrides::NamedTuple = NamedTuple()
+        overrides::NamedTuple = _fit_kw(res, :constants, NamedTuple())
     )
     if get_result(res) isa MCMCResult
         return _mcmc_fixed_means(

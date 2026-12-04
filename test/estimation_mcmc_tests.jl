@@ -177,6 +177,8 @@ end
     uq1 = compute_uq(res1; method = :chain, mcmc_draws = 10, rng = MersenneTwister(3))
     @test get_uq_parameter_names(uq1) == [:σ]
     @test NoLimits.summarize(res1) isa NoLimits.FitResultSummary
+    # Constants are never sampled; the plot cache takes them from the fit.
+    @test NoLimits.build_plot_cache(res1).params.a == 0.2
 end
 
 @testset "MCMC chain keys follow the flat-name order of PSD blocks (F03)" begin
