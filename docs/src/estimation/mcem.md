@@ -239,12 +239,25 @@ method = NoLimits.MCEM(;
     ebe_rescue_multistart_n=128,
     ebe_rescue_multistart_k=32,
     ebe_rescue_max_rounds=8,
-    ebe_rescue_grad_tol=:auto,
-    ebe_rescue_multistart_sampling=:lhs,
+    ebe_rescue_grad_tol=ebe_grad_tol,
+    ebe_rescue_multistart_sampling=ebe_multistart_sampling,
 
     # Bounds
     lb=nothing,
     ub=nothing,
+
+    # Diagnostics storage
+    store_diagnostics=false,
+    diagnostics_every=1,
+
+    # Fixed-effect preconditioning of the M-step
+    precondition=true,
+
+    # Closed-form M-step
+    builtin_stats=:auto,
+    resid_var_param=:σ,
+    re_cov_params=NamedTuple(),
+    re_mean_params=NamedTuple(),
 
     # Observed information for Wald UQ (Louis' identity)
     louis=:posterior,
@@ -265,10 +278,13 @@ Mini-batch MCEM (the E-step on a random subset of batches per iteration) is a wr
 | Final EB estimation | `ebe_*` and `ebe_rescue_*` options | Post-fit empirical Bayes mode computation used by random-effects accessors and diagnostics. |
 | Bounds | `lb`, `ub` | Optional transformed-scale bounds for free fixed effects in M-step optimization. |
 | Closed-form M-step | `builtin_stats`, `resid_var_param`, `re_cov_params`, `re_mean_params` | Which parameter blocks are updated from sufficient statistics instead of by the optimizer. |
+| Diagnostics storage | `store_diagnostics`, `diagnostics_every` | Per-iteration parameter history stored in the fit diagnostics (needed by [`plot_em_trajectories`](@ref)). |
+| Preconditioning | `precondition` | M-step optimizes a scaled offset from the start values (see the [`MCEM`](@ref) docstring). |
+| Observed information | `louis`, `louis_draws` | Louis' identity information for Wald UQ. |
 
 ## Behavioral Notes
 
-The constructor signature block above lists every keyword with its default. See the [`MCEM`](@ref) entry in the API reference for the full list. The notes below explain the behavior that is not obvious from the names.
+The constructor signature block above lists every keyword with its default. The [`MCEM`](@ref) entry in the API reference describes the keywords one by one. The notes below explain the behavior that is not obvious from the names.
 
 - **EM convergence.** MCEM monitors both fixed-effect stability (`rtol_theta`, `atol_theta`) and Q-function stability (`rtol_Q`, `atol_Q`) with the same windowed drift test used by SAEM: the last `convergence_window` iterates are split into two halves, and each coordinate's drift between the half means must satisfy `drift ≤ max(atol, rtol * scale, 2 * mc_se)`, where `mc_se` is the Monte-Carlo standard error of the half-mean difference estimated from the window itself (drift indistinguishable from sampling noise counts as stationary). `consecutive_params` is the number of consecutive iterations on which both tests must pass before convergence is declared; setting `rtol` and `atol` of a test to `0` disables early stopping. See the SAEM page's [Convergence and Early Stopping](saem.md#Convergence-and-Early-Stopping) section for details. Note that with a fixed, small Monte-Carlo sample size the EM iterates keep jittering at sampling scale and the fit typically uses all `maxiters`; a growing `sample_schedule` (classic MCEM practice) shrinks that jitter so the drift can fall below tolerance and trigger the stop. `verbose` enables iteration-level logging of `Q`, `dtheta`, `dQ`, and the drift values.
 - **M-step.** The default `optim_kwargs = (; iterations=10, g_abstol=1e-4, f_reltol=1e-6)` caps the numerical M-step at 10 optimizer iterations per EM iteration. The M-step is warm-started at the current iterate and only has to increase the Monte Carlo Q-function (generalized EM), so the EM fixed point is unchanged.

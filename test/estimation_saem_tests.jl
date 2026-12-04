@@ -405,6 +405,16 @@ end
     @test_throws ArgumentError NoLimits.MCEM_MCMC(; sampler = :mh)
     @test_logs (:warn, r"never move") SaemixMH(n_kern1 = 0, n_kern2 = 0, n_kern3 = 0)
 
+    # The default line searches cap the first step, and every constructor keyword is
+    # described in the docstring.
+    @test NoLimits.SAEM().optimizer.linesearch!.maxstep == 1.0
+    @test NoLimits.SAEM().saem.ebe_optimizer.linesearch!.maxstep == 1.0
+    for T in (NoLimits.SAEM, NoLimits.MCEM)
+        doc = string(Base.Docs.doc(T))
+        kws = Base.kwarg_decl(first(m for m in methods(T) if !isempty(Base.kwarg_decl(m))))
+        @test isempty(filter(k -> !occursin(string(k), doc), kws))
+    end
+
     # names are checked against the model at fit start
     dm = fx_re_dm()
     cfg(m) = NoLimits._saem_resolve_closed_form_config(dm, m.saem)

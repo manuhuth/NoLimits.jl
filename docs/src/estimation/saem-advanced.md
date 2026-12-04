@@ -111,8 +111,8 @@ Annealing is useful when:
 
 A random effect is eligible for annealing if and only if:
 
-1. Its declared distribution is `Normal(μ, σ)`.
-2. The SD argument `σ` is a plain numeric literal - not a fixed-effect parameter, covariate, or helper expression.
+1. Its declared distribution is `Normal(μ, σ)` or `MvNormal(μ, Σ)`.
+2. For `Normal`, the SD argument `σ` is a plain numeric literal - not a fixed-effect parameter, covariate, or helper expression. For `MvNormal`, the start SD is the largest marginal SD of the initial distribution.
 
 Valid examples:
 ```julia
@@ -124,12 +124,12 @@ Invalid examples (raise a clear error at startup):
 ```julia
 eta = RandomEffect(Normal(0.0, tau); column=:ID)   # SD is fixed-effect param tau (not eligible)
 eta = RandomEffect(Normal(mu, tau);  column=:ID)   # both mu and tau are params   (not eligible)
-eta = RandomEffect(MvNormal(...);    column=:ID)   # not Normal                   (not eligible)
+eta = RandomEffect(Gamma(2.0, 1.0);  column=:ID)   # not Normal or MvNormal       (not eligible)
 ```
 
 ### Schedule Options
 
-The three built-in schedules all start from the initial literal SD (`sd0`) and finish at `anneal_min_sd` by the last iteration.
+The three built-in schedules all start from the initial SD (`sd0`). `:exponential` and `:linear` finish at `anneal_min_sd` by the last iteration. `:gamma` keeps `sd0` for `iter ≤ t0`, then decays as `sd0 * (iter - t0)^(-kappa)` (floored at `anneal_min_sd`) and ends at `sd0 * (maxiters - t0)^(-kappa)`, about 4% of `sd0` with the defaults.
 
 | Schedule | Shape | Notes |
 | --- | --- | --- |
@@ -147,6 +147,7 @@ When `builtin_stats=:closed_form` (or `:auto`) and an annealed RE also appears i
 using NoLimits
 using DataFrames
 using Distributions
+import Turing
 
 model = @Model begin
     @fixedEffects begin
@@ -464,6 +465,7 @@ using NoLimits
 using DataFrames
 using Distributions
 using ComponentArrays
+import Turing
 
 model = @Model begin
     @fixedEffects begin

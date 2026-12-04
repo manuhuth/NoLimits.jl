@@ -56,8 +56,7 @@ df = DataFrame(
 dm = DataModel(model, df; primary_id=:ID, time_col=:t)
 
 method = NoLimits.SAEM(;
-    sampler=MH(),
-    turing_kwargs=(n_adapt=0, progress=false),
+    sampler=SaemixMH(),
     mcmc_steps=20,
     maxiters=40,
 )
@@ -76,7 +75,7 @@ using LineSearches
 
 method = NoLimits.SAEM(;
     # M-step optimizer
-    optimizer=OptimizationOptimJL.LBFGS(linesearch=LineSearches.BackTracking()),
+    optimizer=OptimizationOptimJL.LBFGS(linesearch=LineSearches.BackTracking(maxstep=1.0)),
     optim_kwargs=(; iterations=4, g_abstol=1e-4, f_reltol=1e-6),
     adtype=Optimization.AutoForwardDiff(),
 
@@ -90,7 +89,7 @@ method = NoLimits.SAEM(;
     sa_schedule=:robbins_monro,
     sa_burnin_iters=6,
     maxiters=300,
-    t0=maxiters ÷ 2,
+    t0=nothing,   # resolves to maxiters ÷ 2
     kappa=0.65,
     sa_phase1_iters=200,
     sa_phase2_kappa=-1.0,
@@ -149,7 +148,7 @@ method = NoLimits.SAEM(;
     progress=true,
 
     # Final EB modes
-    ebe_optimizer=OptimizationOptimJL.LBFGS(linesearch=LineSearches.BackTracking()),
+    ebe_optimizer=OptimizationOptimJL.LBFGS(linesearch=LineSearches.BackTracking(maxstep=1.0)),
     ebe_optim_kwargs=NamedTuple(),
     ebe_adtype=Optimization.AutoForwardDiff(),
     ebe_grad_tol=:auto,
@@ -161,8 +160,8 @@ method = NoLimits.SAEM(;
     ebe_rescue_multistart_n=128,
     ebe_rescue_multistart_k=32,
     ebe_rescue_max_rounds=8,
-    ebe_rescue_grad_tol=:auto,
-    ebe_rescue_multistart_sampling=:lhs,
+    ebe_rescue_grad_tol=ebe_grad_tol,
+    ebe_rescue_multistart_sampling=ebe_multistart_sampling,
 
     # Bounds
     lb=nothing,
@@ -172,6 +171,15 @@ method = NoLimits.SAEM(;
     anneal_to_fixed=(),
     anneal_schedule=:exponential,
     anneal_min_sd=1e-5,
+
+    # Diagnostics storage
+    store_obsLL=false,
+    obsLL_every=1,
+    store_diagnostics=false,
+    diagnostics_every=1,
+
+    # Fixed-effect preconditioning of the M-step
+    precondition=true,
 
     # Observed information for Wald UQ (Louis' identity)
     louis=:posterior,
@@ -200,10 +208,13 @@ The constructor arguments are organized into the following functional groups.
 | Final EB modes | `ebe_*`, `ebe_rescue_*` | Post-fit empirical Bayes mode optimization used by random-effects accessors. |
 | Bounds | `lb`, `ub` | Optional transformed-scale bounds on free fixed effects. |
 | RE annealing | `anneal_to_fixed`, `anneal_schedule`, `anneal_min_sd` | Progressive shrinkage of selected RE prior SDs toward zero, collapsing those effects to fixed by the final iteration. |
+| Diagnostics storage | `store_obsLL`, `obsLL_every`, `store_diagnostics`, `diagnostics_every` | Per-iteration observed-data log-likelihood and parameter histories stored in the fit diagnostics (needed by [`plot_em_trajectories`](@ref)). `obsLL_every` also sets how often the log-likelihood shown by `verbose` and the progress bar is computed. |
+| Preconditioning | `precondition` | M-step optimizes a scaled offset from the start values (see the [`SAEM`](@ref) docstring). |
+| Observed information | `louis`, `louis_draws` | Louis' identity information for Wald UQ (see [Observed Information Inputs](#observed-information-inputs)). |
 
 ## Constructor Input Reference
 
-The constructor signature block above lists every keyword with its default. See the [`SAEM`](@ref) entry in the API reference for the full list. This section explains the behavior of the option groups whose effect is not obvious from their names.
+The constructor signature block above lists every keyword with its default. The [`SAEM`](@ref) entry in the API reference describes the keywords one by one. This section explains the behavior of the option groups whose effect is not obvious from their names.
 
 ### E-step Sampling Inputs
 
@@ -277,7 +288,7 @@ The SA gain sequence `γ_t ∈ [0, 1]` controls how aggressively new samples upd
 where `phase3_total = maxiters - sa_burnin_iters - t0` and `k3 = iter - sa_burnin_iters - t0`.
 
 - `sa_burnin_iters::Int = 6`: iterations before SA updates begin. During burn-in no SA smoothing is performed, no samples are stored and the M-step is skipped, so θ stays at its start value. Any iteration with γ = 0 skips the M-step, which includes the final `:robbins_monro` iteration. If `maxiters <= sa_burnin_iters` (with any schedule other than `:custom`), every iteration is burn-in: θ is returned at its start value, up to the variance-floor and `sa_anneal` clamps, and a warning is emitted.
-- `t0::Int = maxiters ÷ 2`: length of the stabilization phase (γ = 1). Defaults to `nothing`, which resolves to `maxiters ÷ 2` (i.e. `150` at the default `maxiters=300`).
+- `t0::Union{Nothing,Int} = nothing`: length of the stabilization phase (γ = 1). `nothing` resolves to `maxiters ÷ 2` (i.e. `150` at the default `maxiters=300`).
 - `kappa::Float64 = 0.65`: decay exponent controlling how quickly γ falls off after stabilization.
 
 #### `:two_phase` schedule
@@ -291,7 +302,7 @@ where `phase3_total = maxiters - sa_burnin_iters - t0` and `k3 = iter - sa_burni
 where `k2 = iter - sa_burnin_iters - sa_phase1_iters`.
 
 - `sa_phase1_iters::Int = 200`: length of the full-weight phase.
-- `sa_phase2_kappa::Float64 = -1.0`: exponent for phase-2 decay. Negative values produce increasing γ (rarely useful); set to a small negative number close to 0 for a slow decay.
+- `sa_phase2_kappa::Float64 = -1.0`: exponent for phase-2 decay. It must be a finite negative number; γ = `k2^sa_phase2_kappa` then decreases, faster for more negative values. A value close to 0 gives a slow decay.
 
 #### `:custom` schedule
 
@@ -323,10 +334,10 @@ SA variance annealing is distinct from `anneal_to_fixed`. The latter collapses a
 
 ### Variance Lower Bound
 
-A hard, permanent lower bound is applied to scalar RE covariance and residual SD parameters after every M-step update. Unlike SA variance annealing, this floor does not decay - it is enforced for the entire run.
+A hard, permanent lower bound is applied to scalar RE covariance and residual SD parameters after every M-step update. Unlike SA variance annealing, this floor does not decay - it is enforced for the entire run. The bound in effect is `min(var_lb_value, anneal_min_sd)`; with the default `anneal_min_sd = 1e-5`, a larger `var_lb_value` has no effect unless `anneal_min_sd` is raised as well.
 
 - `auto_var_lb::Bool = true`: when `true`, automatically applies the lower bound to all scalar RE cov params (Normal, LogNormal, MvNormal scalar covariance) and the residual variance parameter.
-- `var_lb_value::Float64 = 1e-5`: minimum value enforced for the targeted parameters on the natural (untransformed) scale.
+- `var_lb_value::Float64 = 1e-5`: minimum value for the targeted parameters on the natural (untransformed) scale, capped at `anneal_min_sd` as described above.
 
 ### Convergence and Early Stopping
 
@@ -412,16 +423,16 @@ After convergence, SAEM computes empirical Bayes modal estimates of the random e
 - `anneal_to_fixed`
   - A `Tuple` of RE name `Symbol`s to progressively collapse toward fixed effects.
   - Each named RE must satisfy two eligibility conditions:
-    1. Its distribution must be `Normal(μ, σ)`.
-    2. The SD `σ` must be a plain numeric literal in the `@randomEffects` block (e.g. `Normal(a, 2.0)`). Using a fixed-effect parameter or covariate as SD (e.g. `Normal(0.0, τ)`) raises an informative error at startup.
+    1. Its distribution must be `Normal(μ, σ)` or `MvNormal(μ, Σ)`.
+    2. For `Normal`, the SD `σ` must be a plain numeric literal in the `@randomEffects` block (e.g. `Normal(a, 2.0)`). Using a fixed-effect parameter or covariate as SD (e.g. `Normal(0.0, τ)`) raises an informative error at startup. For `MvNormal`, the start SD is the largest marginal SD of the initial distribution.
   - Default: `()` (no annealing).
 - `anneal_schedule`
   - Controls the shape of the SD decay curve. Supported values:
     - `:exponential` (default) - exponential decay from the initial SD to `anneal_min_sd`.
     - `:linear` - linear interpolation from the initial SD to `anneal_min_sd`.
-    - `:gamma` - decay tied to the SA gain sequence, using the same `t0` and `kappa` as the main schedule.
+    - `:gamma` - keeps the initial SD `sd0` for `iter ≤ t0` and then decays as `sd0 * (iter - t0)^(-kappa)`, using the same `t0` and `kappa` as the main schedule and floored at `anneal_min_sd`. It ends at `sd0 * (maxiters - t0)^(-kappa)` (about 4% of `sd0` with the defaults), not at `anneal_min_sd`.
 - `anneal_min_sd`
-  - Target SD reached at the final iteration.
+  - Target SD reached at the final iteration by `:exponential` and `:linear`; lower floor for `:gamma`. It also caps the variance lower bound `var_lb_value` (see [Variance Lower Bound](#variance-lower-bound)).
   - Default: `1e-5`.
 
 ### Observed Information Inputs

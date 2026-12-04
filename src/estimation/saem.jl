@@ -488,7 +488,9 @@ end
            ebe_multistart_k, ebe_multistart_max_rounds, ebe_multistart_sampling,
            ebe_rescue_on_high_grad, ebe_rescue_multistart_n, ebe_rescue_multistart_k,
            ebe_rescue_max_rounds, ebe_rescue_grad_tol, ebe_rescue_multistart_sampling,
-           lb, ub, precondition) <: FittingMethod
+           lb, ub, auto_var_lb, var_lb_value, anneal_to_fixed, anneal_schedule,
+           anneal_min_sd, store_obsLL, obsLL_every, store_diagnostics,
+           diagnostics_every, precondition, ...) <: FittingMethod
 
 Stochastic Approximation Expectation-Maximization for random-effects models. SAEM
 maintains a stochastic approximation of the sufficient statistics using a decreasing
@@ -540,6 +542,21 @@ that `Laplace`/`FOCEI`/`GHQuadrature` maximize.
   `maxiters ÷ 2` (150 with the default `maxiters=300`).
 - `kappa::Float64 = 0.65`: step-size decay exponent for the Robbins-Monro schedule.
 - `maxiters::Int = 300`: maximum number of SAEM iterations.
+- `sa_schedule = :robbins_monro`: step-size schedule, `:robbins_monro`, `:two_phase` or
+  `:custom`. `sa_burnin_iters::Int = 6` iterations with γ = 0 (no SA update, no M-step) come
+  first in every built-in schedule.
+- `sa_phase1_iters::Int = 200`, `sa_phase2_kappa::Float64 = -1.0`: `:two_phase` schedule,
+  γ = 1 for `sa_phase1_iters` iterations, then `k2^sa_phase2_kappa`. `sa_phase2_kappa` must
+  be negative.
+- `sa_schedule_fn = nothing`: for `:custom`, a callable `(iter, opts) -> γ ∈ [0, 1]`.
+- `n_chains::Int = 1`: MCMC chains per batch and iteration; the draws of all chains enter
+  the statistics. `auto_small_n_chains::Bool = true` raises `n_chains` so that
+  `n_batches * n_chains` reaches `small_n_chain_target::Int = 50`.
+- `sa_anneal_targets = NamedTuple()`, `sa_anneal_schedule = :exponential`,
+  `sa_anneal_iters = nothing` (resolves to `t0`), `sa_anneal_alpha::Float64 = 0.95`: decaying
+  lower floor on RE variance parameters, starting at `alpha` times the initial value. Empty
+  `sa_anneal_targets` detects the targets from the Gaussian random effects.
+  `sa_anneal_fn` is reserved and has no effect.
 - `rtol_theta = 1e-3`, `atol_theta = 1e-4`: convergence tolerances on fixed effects
   (transformed scale). Each coordinate's drift between the two half-window means of the
   last `convergence_window` iterates must satisfy
@@ -584,6 +601,20 @@ that `Laplace`/`FOCEI`/`GHQuadrature` maximize.
 - `lb`, `ub`: bounds on the transformed fixed-effect scale, or `nothing`. They apply to the
   numeric M-step only, not to closed-form updates (use `builtin_stats = :none` for those).
   A finite bound on a fixed effect disables the automatic centering of that fixed effect.
+- `auto_var_lb::Bool = true`, `var_lb_value::Float64 = 1e-5`: lower bound on the natural
+  scale for variance and SD parameters. The effective bound is
+  `min(var_lb_value, anneal_min_sd)`, so raising the floor needs both values raised.
+- `anneal_to_fixed = ()`, `anneal_schedule = :exponential`, `anneal_min_sd = 1e-5`: shrink
+  the prior SD of the named random effects over the iterations. `:exponential` and
+  `:linear` end at `anneal_min_sd`; `:gamma` keeps the start SD for `iter ≤ t0` and then
+  decays as `sd0 * (iter - t0)^(-kappa)`, floored at `anneal_min_sd`.
+- `store_obsLL::Bool = false`, `obsLL_every::Int = 1`: store the observed-data
+  log-likelihood every `obsLL_every`-th iteration in the diagnostics. `obsLL_every` also
+  sets how often the value is computed for `verbose` and the progress bar (one extra pass
+  over the data).
+- `store_diagnostics::Bool = false`, `diagnostics_every::Int = 1`: store the transformed
+  parameter vector every `diagnostics_every`-th iteration (`θ_hist`), as used by
+  [`plot_em_trajectories`](@ref).
 - `precondition::Bool = true`: optimize the scaled offset `z` with
   `θ_transformed = θ0 + s .* z`, so every fit starts at `z = 0` and no coordinate can be
   frozen by an unlucky starting value. `s` is 1 for any coordinate already in log/logit
