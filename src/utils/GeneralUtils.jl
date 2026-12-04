@@ -58,8 +58,9 @@ Base.length(c::_SharedCache) = length(_cache_snapshot(c))
 
 # Public tabular inputs accept any Tables.jl table (CSV.File, column NamedTuple, an R
 # data.frame through JuliaConnectoR, ...). Non-tables pass through so the existing
-# schema validation still reports them.
-_as_dataframe(df::DataFrames.DataFrame) = df
+# schema validation still reports them. A DataFrame is copied so later in-place edits of
+# the caller's frame cannot reach a stored DataModel (parts of it are re-read lazily).
+_as_dataframe(df::DataFrames.DataFrame) = copy(df)
 _as_dataframe(x) = DataFrames.Tables.istable(x) ? DataFrames.DataFrame(x) : x
 
 # Same idea for the NamedTuple-shaped options: a Python dict arrives as a `PyDict`

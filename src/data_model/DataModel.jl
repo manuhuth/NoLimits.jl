@@ -1757,7 +1757,6 @@ function DataModel(
     _validate_schema(model, df, config)
     # Event dictionaries, callbacks and tspan expect Float64 times.
     if eltype(_get_col(df, time_col)) !== Float64
-        df = copy(df; copycols = false)
         df[!, time_col] = Float64.(_get_col(df, time_col))
     end
     _validate_observed_markov_coarsed_usage(model, df, config)

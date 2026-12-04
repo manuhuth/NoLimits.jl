@@ -258,6 +258,14 @@ end
     @test get_df(dm_tbl) == get_df(dm)
     @test length(get_individuals(dm_tbl)) == length(get_individuals(dm))
     @test get_individual(dm_tbl, 1).series.obs.y == ind1.series.obs.y
+
+    # Later in-place edits of the caller's frame do not reach the DataModel.
+    df_edit = copy(df_ok)
+    dm_edit = DataModel(model, df_edit; primary_id = :ID, time_col = :t)
+    df_edit.t .+= 1.0
+    df_edit.y .= 0.0
+    @test get_df(dm_edit).t == df_ok.t
+    @test get_df(dm_edit).y == df_ok.y
 end
 
 # Shared across the events and validation-errors testsets below.
