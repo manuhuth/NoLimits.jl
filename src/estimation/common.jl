@@ -4615,6 +4615,11 @@ function _ll_solve_de(dm::DataModel, idx::Int, θ, η_ind, cache::_LLCache, pre)
     if isempty(crossings) && is_cf_eligible(plan) && _de_states(compiled) === nothing &&
             (_cf_is_whole(plan) || cb === nothing)
         saveat_use = _ll_saveat(cache, idx, ind)
+        # Dense mode: an empty grid makes a whole closed form evaluate only the times
+        # the formulas read, instead of materializing a plotting grid.
+        if saveat_use === nothing && _cf_is_whole(plan)
+            saveat_use = Float64[]
+        end
         sol = _cf_dispatch_solve(
             model, compiled, u0_T, get_tspan(ind), saveat_use, plan,
             events, cache.alg, cache.ode_args,

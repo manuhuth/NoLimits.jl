@@ -383,13 +383,14 @@ function _build_ll_cache_uq(
         ode_kwargs::NamedTuple,
         serialization::SciMLBase.EnsembleAlgorithm
     )
+    # `force_saveat` as in the fits: dense mode would otherwise solve on a full grid.
     if serialization isa SciMLBase.EnsembleThreads
         return build_ll_cache(
             dm; ode_args = ode_args, ode_kwargs = ode_kwargs,
-            nthreads = Threads.maxthreadid()
+            nthreads = Threads.maxthreadid(), force_saveat = true
         )
     end
-    return build_ll_cache(dm; ode_args = ode_args, ode_kwargs = ode_kwargs)
+    return build_ll_cache(dm; ode_args = ode_args, ode_kwargs = ode_kwargs, force_saveat = true)
 end
 
 function _project_psd_covariance(

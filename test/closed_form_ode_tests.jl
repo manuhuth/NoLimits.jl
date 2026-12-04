@@ -87,6 +87,17 @@ end
     dm2 = DataModel(_cf_diag2_model(:auto), _cf_diag2_df(); primary_id = :ID, time_col = :t)
     @test get_closed_form_plan(dm2).eligible
     @test get_closed_form_plan(dm2).n == 2
+    # Dense mode with an unforced cache (UQ, `build_likelihood_cache` default): same
+    # values, without materializing the closed form on a plotting grid.
+    dm2_dense = DataModel(
+        set_solver_config(_cf_diag2_model(:auto); saveat_mode = :dense), _cf_diag2_df();
+        primary_id = :ID, time_col = :t
+    )
+    θ2 = NoLimits.get_params(dm2; scale = :untransformed)
+    c2 = build_likelihood_cache(dm2_dense)
+    @test isempty(solve_individual(dm2_dense, 1, θ2, ComponentArray(); cache = c2).x1.sol.t)
+    @test NoLimits.loglikelihood(dm2_dense, θ2, ComponentArray(); cache = c2) ≈
+        NoLimits.loglikelihood(dm2, θ2, ComponentArray()) rtol = 1.0e-12
 
     df = _cf_diag2_df()
     cf_plan(m) = get_closed_form_plan(DataModel(m, df; primary_id = :ID, time_col = :t))
