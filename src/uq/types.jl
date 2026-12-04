@@ -35,7 +35,7 @@ Fields:
 - `parameter_names::Vector{Symbol}`: names on the transformed scale.
 - `parameter_names_natural::Union{Nothing, Vector{Symbol}}`: names on the natural scale,
   or `nothing` if identical to `parameter_names`. For `ProbabilityVector` and
-  `DiscreteTransitionMatrix` parameters the Wald backend extends the natural scale with
+  `DiscreteTransitionMatrix` parameters the Wald and profile backends extend the natural scale with
   the derived last probability / last-column entries, giving more names than the
   transformed scale.
 - `estimates_transformed`, `estimates_natural`: point estimates on each scale.

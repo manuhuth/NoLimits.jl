@@ -89,7 +89,8 @@ Four backends are supported:
 - `profile_method`, `profile_scan_width`, `profile_local_alg`, `profile_max_iter`,
   `profile_ftol_abs`, `profile_kwargs`: LikelihoodProfiler.jl profile-likelihood settings.
   `profile_scan_width = nothing` (default) scans per coordinate the larger of 3.0 and ten
-  conditional standard errors from the diagonal curvature, in transformed units.
+  marginal standard errors from a finite-difference Hessian (conditional standard errors from
+  the diagonal curvature when that Hessian is not positive definite), in transformed units.
 - `profile_scan_tol`, `profile_loss_tol`: deprecated and ignored. They were CICO scan
   tolerances of the LikelihoodProfiler 0.x backend and have no 1.x equivalent; passing
   either warns.
