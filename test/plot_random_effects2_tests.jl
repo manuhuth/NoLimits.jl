@@ -73,6 +73,28 @@ end
     for f in _RNP_TRIO
         @test f(res; mcmc_draws = 5) !== nothing
     end
+
+    # xi varies within individuals: every individual carries both centers. The PIT of
+    # each level must use that level's draw, not the first level of its individual.
+    df_occ = _rnp_df()
+    df_occ.Center = repeat([:C1, :C2], nrow(df_occ) ÷ 2)
+    res_occ = fit_model(
+        DataModel(_RNP_MODEL, df_occ; primary_id = :ID, time_col = :t),
+        NoLimits.MCMC(;
+            sampler = NUTS(5, 0.3),
+            turing_kwargs = (n_samples = 2, n_adapt = 1, progress = false)
+        )
+    )
+    fig = plot_random_effect_pit(
+        res_occ; re_names = :xi, show_hist = false, show_kde = false, show_qq = true,
+        mcmc_draws = 5
+    )
+    # two levels give a rising QQ curve; both levels at one value gave flat lines
+    ys = [
+        [Float64(pt[2]) for pt in pl[1][]] for ax in fig.content if ax isa Axis
+            for pl in ax.scene.plots if pl isa Lines
+    ]
+    @test count(y -> maximum(y) - minimum(y) > 1.0e-8, ys) >= 2
 end
 
 # Bar widths of a BarPlot: one value per bar (the RE figures map a width column) or one
@@ -158,9 +180,10 @@ end
         end
         @randomEffects begin
             η = RandomEffect(MvNormal([0.0, 0.0], [0.3 0.0; 0.0 0.4]); column = :ID)
+            w = RandomEffect(MvLogitNormal([0.0, 0.0], [0.3 0.0; 0.0 0.3]); column = :ID)
         end
         @formulas begin
-            y ~ Normal(a + η[1] + η[2] * t, σ)
+            y ~ Normal(a + η[1] + η[2] * t + 0.1 * w[1], σ)
         end
     end
     ids = repeat(1:8, inner = 3)
@@ -176,8 +199,22 @@ end
     @test plot_random_effect_standardized_scatter(res) !== nothing
     @test plot_random_effects_scatter(res) !== nothing
 
+    # MvLogitNormal: diagnostics on the d = 2 ALR coordinates of the 3-part simplex
+    ebe, cols = NoLimits._ebe_by_level(dm, res, :w)
+    @test length(cols) == 3
+    @test all(v -> sum(v) ≈ 1, values(ebe))
+    dist_w = MvLogitNormal([0.0, 0.0], [0.3 0.0; 0.0 0.3])
+    ebe_alr, cols_alr = NoLimits._re_diag_ebe(ebe, cols, dist_w)
+    @test length(cols_alr) == 2
+    @test all(lvl -> ebe_alr[lvl] ≈ log.(ebe[lvl][1:2] ./ ebe[lvl][3]), collect(keys(ebe)))
+    @test count(c -> c isa Axis, plot_random_effects_pdf(res; re_names = :w).content) == 2
+    @test count(c -> c isa Axis, plot_random_effect_pit(res; re_names = :w).content) == 2
+    @test count(c -> c isa Axis, plot_random_effect_standardized(res; re_names = :w).content) == 2
+    @test plot_random_effect_standardized_scatter(res; re_names = :w) !== nothing
+    @test plot_random_effect_distributions(res; re_names = :w) !== nothing
+
     # Component labels must not be double-prefixed (#293): η_1, not η_η_1.
-    fig = plot_random_effect_pairplot(res)
+    fig = plot_random_effect_pairplot(res; re_names = :η)
     @test fig !== nothing
     titles = unique(
         [ax.title[] for ax in fig.content if ax isa Axis && !isempty(ax.title[])]

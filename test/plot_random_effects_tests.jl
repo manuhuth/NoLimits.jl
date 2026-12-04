@@ -344,6 +344,15 @@ end
 
     p_pdf = plot_random_effects_pdf(res; mcmc_draws = 5)
     @test p_pdf !== nothing
+    # each draw's density is evaluated on the common grid; interpolating the draw's own
+    # quantile grid held its boundary density constant in the tails
+    p_wide = plot_random_effects_pdf(res; mcmc_draws = 5, xlims = (-50.0, 50.0))
+    pdf_lines = [
+        [Float64(pt[2]) for pt in pl[1][]] for ax in p_wide.content if ax isa Axis
+            for pl in ax.scene.plots if pl isa Lines
+    ]
+    @test !isempty(pdf_lines)
+    @test all(y -> abs(first(y)) < 1.0e-6 && abs(last(y)) < 1.0e-6, pdf_lines)
 
     p_scatter = plot_random_effects_scatter(res; mcmc_draws = 5)
     @test p_scatter !== nothing

@@ -64,7 +64,7 @@ using NoLimits: COLOR_ACCENT, COLOR_CI, COLOR_PRIMARY, COLOR_REFERENCE, COLOR_SE
     _histogram_xy, _hmm_filtered_row_dist, _hmm_with_prior, _individual_id, _interp_linear, _is_bernoulli,
     _is_discrete, _is_hmm_dist,
     _is_posterior_draw_fit,
-    _kde_xy, _kernel_quantiles, _level_to_individual, _marginal_colors,
+    _kde_xy, _kernel_quantiles, _level_to_individual, _level_values_from_eta, _re_diag_coords, _re_diag_ebe, _re_diag_names, _marginal_colors,
     _marginal_label,
     _marginal_normal, _marginal_obs_dist, _marginal_panels, _mean_pmf_support, _merge_limits, _multistart_data_model,
     _mv_n_outcomes, _needs_rowwise_random_effects,
