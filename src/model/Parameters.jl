@@ -899,14 +899,16 @@ end
 """
     ProbabilityVector(value; name, scale, prior, calculate_se) -> ProbabilityVector
 
-A probability vector parameter block: a vector of `k ≥ 2` non-negative entries
+A probability vector parameter block: a vector of `k ≥ 2` strictly positive entries
 summing to 1. Optimized via the logistic stick-breaking reparameterization, which
 maps the simplex to `k-1` unconstrained reals.
 
 # Arguments
 - `value::AbstractVector{<:Real}`: initial probability vector. All entries must be
-  non-negative and sum to 1 (within tolerance); if the sum differs by less than
-  `atol=1e-6`, the vector is silently normalized.
+  strictly between 0 and 1 and sum to 1 (within tolerance); if the sum differs by less
+  than `atol=1e-6`, the vector is silently normalized. Zero entries are rejected because
+  the stick-breaking transform is defined on the open simplex; a structural zero needs a
+  fixed vector in `@formulas`.
 
 # Keyword Arguments
 - `name::Symbol = :unnamed`: parameter name (injected automatically by `@fixedEffects`).
@@ -959,8 +961,11 @@ is a probability vector and is independently reparameterized via the logistic
 stick-breaking transform, yielding `n*(n-1)` unconstrained reals.
 
 # Arguments
-- `value::AbstractMatrix{<:Real}`: initial row-stochastic matrix. Each row must be
-  non-negative and sum to 1 (within tolerance); rows are silently normalized if needed.
+- `value::AbstractMatrix{<:Real}`: initial row-stochastic matrix. Each entry must be
+  strictly between 0 and 1 and each row must sum to 1 (within tolerance); rows are
+  silently normalized if needed. Zero entries (structural zeros, absorbing states) are
+  rejected because the stick-breaking transform is defined on the open simplex; such a
+  matrix needs to be fixed in `@formulas`.
 
 # Keyword Arguments
 - `name::Symbol = :unnamed`: parameter name (injected automatically by `@fixedEffects`).
@@ -1024,8 +1029,11 @@ and is not an independent free parameter.
 
 # Arguments
 - `value::AbstractMatrix{<:Real}`: initial `n×n` Q-matrix. Off-diagonal entries must be
-  non-negative. The diagonal is always silently recomputed as `-rowsum` of the off-diagonals,
-  so any diagonal values provided in `value` are ignored.
+  non-negative. The constructor accepts a zero rate, but `@fixedEffects` rejects it as a
+  starting value, because the rates are optimized on the log scale and `log(0) = -Inf`;
+  structural zeros and absorbing states need a fixed Q-matrix in `@formulas`. The diagonal
+  is always silently recomputed as `-rowsum` of the off-diagonals, so any diagonal values
+  provided in `value` are ignored.
 
 # Keyword Arguments
 - `name::Symbol = :unnamed`: parameter name (injected automatically by `@fixedEffects`).

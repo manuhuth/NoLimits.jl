@@ -97,7 +97,7 @@ The behavior of each scale option is summarized below:
 - **`:lie`** (for `RealLiePSDMatrix`) parameterizes the matrix via its eigendecomposition Σ = exp(A) diag(exp λ) exp(A)ᵀ, with log-eigenvalues λ and an antisymmetric A built from rotation coefficients. Because the eigenvalues are exposed directly, box bounds on the spectrum are supported (`eigenvalue_lower`/`eigenvalue_upper`). Setting `blocks` fixes cross-block rotation coefficients to zero, enforcing a block-diagonal covariance without constrained optimization; `fix_eigenvalues` pins individual eigenvalues. Fixed coefficients are dropped from the optimizer.
 - **`:stickbreak`** (for `ProbabilityVector`) maps a k-probability simplex to k-1 unconstrained reals via the logistic stick-breaking transform. Each element νᵢ = pᵢ/(1-Σⱼ<ᵢ pⱼ) is passed through logit. The last probability is determined and not stored. Silently normalizes the initial value if the sum is within 1e-6 of 1.
 - **`:stickbreakrows`** (for `DiscreteTransitionMatrix`) applies the stick-breaking transform independently to each row of an n×n row-stochastic matrix, yielding n*(n-1) unconstrained parameters.
-- **`:lograterows`** (for `ContinuousTransitionMatrix`) maps each off-diagonal entry of a rate matrix to its logarithm, yielding n*(n-1) unconstrained reals. The diagonal is always recomputed as minus the row sum and is never stored as a free parameter. Initial off-diagonal values must be non-negative.
+- **`:lograterows`** (for `ContinuousTransitionMatrix`) maps each off-diagonal entry of a rate matrix to its logarithm, yielding n*(n-1) unconstrained reals. The diagonal is always recomputed as minus the row sum and is never stored as a free parameter. Initial off-diagonal values must be strictly positive; a zero rate maps to `-Inf` and is rejected.
 
 For `RealVector`, scales can be mixed per element by passing a vector of scales, e.g. `scale=[:logit, :log, :identity]` or `scale=[:log, Logit(0, 5), :identity]`. Mixed vectors use an elementwise dispatch that applies each element's transform independently.
 
@@ -179,7 +179,7 @@ model_disc = @Model begin
 end
 ```
 
-For continuous-time transitions, `ContinuousTransitionMatrix` declares the full rate matrix. Off-diagonal entries must be non-negative; the diagonal is always derived as minus the row sum and never appears among the free parameters:
+For continuous-time transitions, `ContinuousTransitionMatrix` declares the full rate matrix. Off-diagonal entries must be strictly positive (structural zeros and absorbing states need a fixed Q-matrix in `@formulas`); the diagonal is always derived as minus the row sum and never appears among the free parameters:
 
 ```julia
 using NoLimits

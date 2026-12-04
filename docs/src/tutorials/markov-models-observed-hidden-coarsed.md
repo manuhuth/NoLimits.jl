@@ -196,7 +196,7 @@ This is exactly the Hidden Markov Model (HMM) setting. We therefore combine:
 
 ### Parameterization notes
 
-- `ContinuousTransitionMatrix` parameterizes a valid generator matrix: off-diagonal entries are non-negative rates and diagonals are derived as minus row sums.
+- `ContinuousTransitionMatrix` parameterizes a valid generator matrix: off-diagonal entries are strictly positive rates and diagonals are derived as minus row sums.
 - Each row's `dt` gives the time elapsed since the previous state. The first row uses the interval from the time of `pi0` to the first observation. The model propagates the state distribution across that interval with `exp(Q * dt)`.
 - Emission rows are declared as `ProbabilityVector`s, then used as `Categorical` distributions.
 
