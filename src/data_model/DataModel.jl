@@ -1703,8 +1703,10 @@ observation counts, and saveat-mode resolution.
 - `amt_col::Symbol = :AMT`: AMT column (dose amounts, used when `evid_col` is set).
 - `rate_col::Symbol = :RATE`: RATE column (infusion rates, used when `evid_col` is set).
 - `cmt_col::Symbol = :CMT`: CMT column (compartment index or name, used when `evid_col` is set).
-- `t0::Union{Nothing, Real} = 0.0`: integration start time. `nothing` starts each
-  individual's integration at its first data time.
+- `t0::Union{Nothing, Real} = 0.0`: integration start time. Each individual's
+  integration starts at `min(t0, first row time)`, so rows before `t0` move the start
+  (and the initial conditions) to that row. `nothing` starts each individual's
+  integration at its first data time.
 - `serialization::SciMLBase.EnsembleAlgorithm = EnsembleSerial()`: parallelisation
   strategy for ODE solving. Use `EnsembleThreads()` for multi-threaded evaluation.
 - `weights::Union{Nothing, Symbol} = nothing`: column of per-individual likelihood
@@ -2179,8 +2181,9 @@ Return the EVID column name (event handling), or `nothing` when events are disab
 """
     get_t0(dm::DataModel) -> Union{Nothing, Real}
 
-Return the integration start time, or `nothing` when integration starts at each
-individual's first data time.
+Return the requested integration start time, or `nothing` when integration starts at
+each individual's first data time. The actual start of an individual is
+`min(t0, first row time)`.
 """
 @inline get_t0(dm::DataModel) = dm.config.t0
 

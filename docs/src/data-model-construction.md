@@ -168,7 +168,7 @@ df = DataFrame(
     AMT  = [10.0, 0.0, 0.0, 0.0],
     RATE = [0.0, 0.0, 0.0, 0.0],
     CMT  = ["depot", "depot", "center", "center"],
-    y    = [missing, 0.0, 2.1, 1.8],
+    y    = [missing, 0.05, 2.1, 1.8],
 )
 
 dm = DataModel(
@@ -191,7 +191,9 @@ With vector-valued states (see [Vector-Valued States](model-building/differentia
 
 An observation recorded at the same time as a dose is always scored against the **pre-dose** state, regardless of the order of the rows in the DataFrame. This differs from NONMEM, where the record order decides. The convention is the right one for the common pre-dose trough sample; if a sample is drawn just after the dose, give it a slightly later time (for example `t = 1.0 + 1e-6`) so that it is scored against the post-dose state.
 
-Events at the integration start (`t0`, by default `0.0`) are the exception: boluses and resets at `t0` are applied to the initial state before the solve, so an observation recorded at `t0` is scored against the post-dose state. To score a baseline sample before a dose at `t0`, record the dose at a slightly later time or pass an earlier `t0`.
+Each individual's integration starts at `min(t0, first row time)`: `t0` (by default `0.0`) lowers the start below the first row, while rows before `t0` move the start, and with it the initial conditions, down to the first row.
+
+Events at the integration start (by default `t0 = 0.0`) are the exception: boluses and resets at `t0` are applied to the initial state before the solve, so an observation recorded at `t0` is scored against the post-dose state. To score a baseline sample before a dose at `t0`, record the dose at a slightly later time or pass an earlier `t0`.
 
 A reset event (`EVID = 2`) recorded at the integration start time replaces the `@initialDE` value for that compartment rather than being added to it, following NONMEM reset semantics. Two resets of the same compartment at the same time with different values are rejected.
 
