@@ -68,9 +68,45 @@ _focei_paramcount(d) = length(_focei_params(d))
 
 # Public names for the closed-form Fisher-information registry: a reusable asset for any
 # first-order / FOCE-style method and for analytic uncertainty quantification.
+"""
+    expected_information(d::Distribution) -> Matrix
+
+Closed-form Fisher information of the outcome distribution `d` per observation, in the
+order of [`outcome_parameters`](@ref)`(d)` and in the native parameterization of
+Distributions.jl. Defined for the families for which
+[`has_expected_information`](@ref) is `true` (`Normal`, `LogNormal`, `Laplace`, `Cauchy`,
+`Exponential`, `Poisson`, `Bernoulli`, `Binomial`, `Geometric`, `Gamma`, `Beta`,
+`MvNormal`); other distributions throw an error. `FOCEI`, `FOCE` and
+[`FisherInformationCurvature`](@ref) use it.
+"""
 const expected_information = _focei_expected_information
+
+"""
+    outcome_parameters(d::Distribution) -> Vector
+
+Parameters of the outcome distribution `d` as a flat vector, in the order used by
+[`expected_information`](@ref): for example `[μ, σ]` for `Normal`, `[p]` for `Bernoulli`,
+`[α, θ]` (shape, scale) for `Gamma`, and the mean followed by the column-major upper
+triangle of the covariance for `MvNormal`. Throws an error for unsupported distributions.
+"""
 const outcome_parameters = _focei_params
+
+"""
+    dispersion_indices(d::Distribution) -> Vector{Int}
+
+Indices into [`outcome_parameters`](@ref)`(d)` of the dispersion parameters that `FOCE`
+(`FOCEI(interaction = false)`) evaluates at the random-effect prior mean: `σ` of `Normal`,
+`LogNormal` and `Cauchy`, the scale of `Laplace`, and the covariance block of `MvNormal`.
+Empty for all other distributions.
+"""
 const dispersion_indices = _focei_dispersion_indices
+
+"""
+    has_expected_information(d::Distribution) -> Bool
+
+`true` if [`expected_information`](@ref) has a closed form for `d`, i.e. if `d` can be an
+outcome of a `FOCEI` fit.
+"""
 const has_expected_information = _focei_is_supported
 
 # Full (diagonal) Fisher information assembled from the per-element weights in

@@ -343,6 +343,10 @@ ExactHessianCurvature
 FisherInformationCurvature
 inner_curvature
 CurvatureWorkspace
+NoLimits.expected_information
+NoLimits.outcome_parameters
+NoLimits.dispersion_indices
+NoLimits.has_expected_information
 ```
 
 ### Fitting drivers and objective factory

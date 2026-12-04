@@ -19,6 +19,8 @@ end
     for n in (
             :loglikelihood, :get_draws, :get_log_weights, :get_ess, :get_nodes,
             :get_logweights, :get_signs, :get_dimension, :get_level,
+            :get_re_covariate_usage, :expected_information, :outcome_parameters,
+            :dispersion_indices, :has_expected_information,
         )
         @test Base.Docs.hasdoc(NoLimits, n)
     end

@@ -908,6 +908,15 @@ function _supports_row_varying_re_groups(
     return model.de.de === nothing
 end
 
+"""
+    get_re_covariate_usage(dm::DataModel) -> NamedTuple
+    get_re_covariate_usage(res::FitResult; dm = nothing) -> NamedTuple
+
+Covariates used in the distribution of each random effect, as a `NamedTuple` mapping each
+random-effect name to a sorted `Vector{Symbol}` of covariate names (empty if the
+distribution uses none). For a fit result, the stored `DataModel` is used unless `dm` is
+given; a result without a stored `DataModel` needs `dm`.
+"""
 function get_re_covariate_usage(dm::DataModel)
     return _re_used_covariates(dm.model.random.random, dm.model.covariates.covariates)
 end
