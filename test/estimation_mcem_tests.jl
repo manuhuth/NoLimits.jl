@@ -266,6 +266,24 @@ end
             NoLimits.get_params(r0; scale = :transformed) rtol = 1.0e-10
         @test NoLimits.get_objective(r1) ≈ NoLimits.get_objective(r0) rtol = 1.0e-10
     end
+    # Incremental variant: duplicated callable indices are ignored (they used to sample a
+    # batch twice, concurrently under threads); empty or out-of-range selections error.
+    m_inc = NoLimits.MCEM(; maxiters = 4, progress = false)
+    dup(n, it, r) = [mod1(it, n), mod1(it, n), mod1(it + 2, n), mod1(it + 2, n)]
+    ded(n, it, r) = [mod1(it, n), mod1(it + 2, n)]
+    fit_s(s, ser) = NoLimits.get_params(
+        fit_model(_MCEM_DM4, NoLimits.MiniBatch(m_inc; schedule = s); serialization = ser, rng = MersenneTwister(5));
+        scale = :transformed
+    )
+    p_ded = fit_s(ded, EnsembleSerial())
+    @test fit_s(dup, EnsembleSerial()) == p_ded
+    @test all(_ -> fit_s(dup, EnsembleThreads()) == p_ded, 1:3)
+    @test_throws r"empty batch selection" fit_model(
+        _MCEM_DM4, NoLimits.MiniBatch(m_inc; schedule = (n, it, r) -> Int[])
+    )
+    @test_throws r"outside the valid range 1:4" fit_model(
+        _MCEM_DM4, NoLimits.MiniBatch(m_inc; schedule = (n, it, r) -> [n + 1])
+    )
 end
 
 @testset "MCEM multivariate RE" begin
