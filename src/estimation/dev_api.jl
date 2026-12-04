@@ -1308,16 +1308,19 @@ struct _MCEMQObjective{D, B, C, L, S, W, E}
     part::Symbol
 end
 @inline function (o::_MCEMQObjective)(θu::ComponentArray)
-    if o.part === :q1
-        return _mcem_Q(
+    q = if o.part === :q1
+        _mcem_Q(
+            o.dm, o.batch_infos, θu, o.const_cache, o.ll_cache,
+            o.samples_by_batch, o.weights_by_batch; serialization = o.serialization
+        )
+    else
+        _mcem_Q2(
             o.dm, o.batch_infos, θu, o.const_cache, o.ll_cache,
             o.samples_by_batch, o.weights_by_batch; serialization = o.serialization
         )
     end
-    return _mcem_Q2(
-        o.dm, o.batch_infos, θu, o.const_cache, o.ll_cache,
-        o.samples_by_batch, o.weights_by_batch; serialization = o.serialization
-    )
+    # The fit kernels flag an invalid Q with +Inf (the minimized sign); Q is maximized.
+    return isfinite(q) ? q : oftype(q, -Inf)
 end
 
 # Free-subset reconstruction: differentiate only `free_names`, freezing the
@@ -1399,6 +1402,9 @@ is a `ComponentArray` on those free axes at `scale` (`:transformed` or `:untrans
 
 The per-batch form (`idx`) returns batch `idx`'s Q contribution; summing over `idx` equals
 the population form (the per-subject seam for DP clipping / federation).
+
+Where Q is undefined (a draw or observation with zero density, or a batch without retained
+draws), `Q` is `-Inf` and the gradient is zero.
 """
 function mcem_q_objective_and_gradient(
         dm::DataModel, θ::ComponentArray,

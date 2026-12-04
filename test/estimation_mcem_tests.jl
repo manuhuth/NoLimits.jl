@@ -721,6 +721,21 @@ end
         @test NoLimits._mcem_Q(dm, bis, θ, cc, llc, sbb0, wbb0; serialization = ser) ≈ Qref
     end
 
+    # Where Q is undefined (zero density: σ = 0 for the outcome, ω = 0 for the RE prior)
+    # it is -Inf, not the +Inf sentinel of the minimizing fit, with a zero gradient.
+    for (prt, nm) in ((:q1, :σ), (:q2, :ω)), ser in (NoLimits.EnsembleSerial(), NoLimits.EnsembleThreads())
+        θbad = copy(θ)
+        setproperty!(θbad, nm, 0.0)
+        Qb, gb = NoLimits.mcem_q_objective_and_gradient(
+            dm, θbad, draws; part = prt, scale = :untransformed, serialization = ser
+        )
+        @test Qb == -Inf
+        @test all(iszero, gb)
+        @test NoLimits.mcem_q_objective_and_gradient(
+            dm, θbad, draws, 1; part = prt, scale = :untransformed
+        )[1] == -Inf
+    end
+
     # free_names subset freezes the complement; gradient is on the free axes.
     _, gsub = NoLimits.mcem_q_objective_and_gradient(dm, θ, draws; part = :q1, free_names = [:a])
     @test length(gsub) == 1
