@@ -2003,9 +2003,12 @@ function _laplace_compute_bstar_batch!(
     ms_possible = multistart_allowed && multistart.k > 0 && (multistart.n > 0 || use_mcmc)
     # A stationary point with an indefinite -H (e.g. log f even in η at the prior mean) is a
     # saddle or minimum, not the mode: it must not stop the multistart.
-    indefinite = ms_possible && g_best_norm <= multistart.grad_tol && isfinite(best_f) &&
-        st === nothing && _laplace_mode_indefinite(
-        optimizer, H_best, dm, info, θ_val, b_best, const_cache, ll_cache, cache.ad_cache, bi, tctx
+    indefinite = ms_possible && g_best_norm <= multistart.grad_tol && isfinite(best_f) && (
+        st === nothing ? _laplace_mode_indefinite(
+                optimizer, H_best, dm, info, θ_val, b_best, const_cache, ll_cache,
+                cache.ad_cache, bi, tctx
+            ) :
+            _ba_mode_indefinite(st, dm, θ_val, b_best, const_cache, ll_cache, pool, tctx)
     )
     stats = nothing   # summary only when a multistart ran: no return value on the hot path
     if ms_possible && (g_best_norm > multistart.grad_tol || indefinite)
@@ -2202,7 +2205,7 @@ end
 
 # Is -∇²_b log f not positive definite at b? Reuses the Newton solve's Hessian when it is
 # exact (FOCEI's Gauss-Newton curvature is PD by construction, so it cannot tell).
-# ponytail: block-arrow batches skip this check (dense Hessian too costly there).
+# Block-arrow batches: `_ba_mode_indefinite`.
 function _laplace_mode_indefinite(
         optimizer, H, dm, info, θ_val, b, const_cache, ll_cache, ad_cache, bi, tctx
     )

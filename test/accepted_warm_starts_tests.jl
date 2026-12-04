@@ -201,5 +201,38 @@ end
         vF, _ = NoLimits.objective_and_gradient(NoLimits.FOCEI(), dm, θ)
         @test isfinite(vL) && isfinite(vF)
         @test vF ≈ vL rtol = 0.05
+
+        # nested REs (block-arrow batches, three subjects per site): the same check on the
+        # structured Hessian. At the saddle Laplace gave -Inf and FOCEI a value ~10 too low.
+        model_n = @Model begin
+            @fixedEffects begin
+                μ = RealNumber(0.0)
+                c = RealNumber(1.5; scale = :log)
+                ωs = RealNumber(0.4; scale = :log)
+                σ = RealNumber(0.3; scale = :log)
+            end
+            @covariates begin
+                t = Covariate()
+            end
+            @randomEffects begin
+                η = RandomEffect(Normal(μ, 1.0); column = :ID)
+                ηs = RandomEffect(Normal(0.0, ωs); column = :SITE)
+            end
+            @formulas begin
+                y ~ Normal(ηs + c * η^2, σ)
+            end
+        end
+        df_n = DataFrame(
+            ID = repeat(1:6, inner = 2), SITE = repeat(["A", "B"], inner = 6),
+            t = repeat([0.0, 1.0], 6),
+            y = [2.3, 2.0, 1.8, 2.2, 2.6, 2.4, 1.5, 1.9, 2.1, 2.5, 2.0, 1.7]
+        )
+        dm_n = DataModel(model_n, df_n; primary_id = :ID, time_col = :t)
+        θn = ComponentArray(μ = 0.0, c = 1.5, ωs = 0.4, σ = 0.3)
+        vLn, _ = NoLimits.objective_and_gradient(NoLimits.Laplace(), dm_n, θn)
+        vFn, _ = NoLimits.objective_and_gradient(NoLimits.FOCEI(), dm_n, θn)
+        @test isfinite(vLn) && isfinite(vFn)
+        @test vLn ≈ -19.10298 rtol = 1.0e-4    # best mode by an independent multistart Newton
+        @test vFn ≈ vLn rtol = 0.01
     end
 end

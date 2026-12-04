@@ -371,6 +371,22 @@ function _ba_newton_solve(
     return _NewtonSol(b, fval, isfinite(gn) ? gn : Inf, false)
 end
 
+# `_laplace_mode_indefinite` on a structured batch: the exact per-individual blocks, tested
+# by the block factorization, so no dense Hessian is formed.
+function _ba_mode_indefinite(
+        st::_BAStructure, dm::DataModel, θ::ComponentArray, b, const_cache, cache, pool, pctx
+    )
+    curv = ExactHessianCurvature()
+    Hs = try
+        ctxs = _ba_theta_ctxs(st, curv, dm, θ, const_cache, cache, pool, b; pctx = pctx)
+        _ba_grad_hess(st, curv, dm, θ, b, const_cache, cache, pool, ctxs)[3]
+    catch err
+        _is_numeric_error(err) || rethrow(err)
+        return false
+    end
+    return _ba_factor(st, Hs) === nothing
+end
+
 # log f(b) and logdet(-H(b)) of a structured batch (Float64 θ); logdet = Inf when -H is
 # not positive definite without jitter, logf = -Inf when log f is not finite.
 function _ba_objective_batch(
