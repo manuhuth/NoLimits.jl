@@ -597,6 +597,13 @@ function _formulas_build_formulas_expr(
     for s in re_used
         push!(binds, :($(s) = getproperty(random_effects, $(QuoteNode(s)))))
     end
+    # Helpers and model functions outside call heads (`h.(v)`, `map(h, v)`) need a local.
+    for s in helper_names
+        s in var_syms && push!(binds, :($(s) = getproperty(helpers, $(QuoteNode(s)))))
+    end
+    for s in model_fun_names
+        s in var_syms && push!(binds, :($(s) = getproperty(model_funs, $(QuoteNode(s)))))
+    end
     for s in prede_used
         push!(binds, :($(s) = getproperty(prede, $(QuoteNode(s)))))
     end
@@ -704,10 +711,15 @@ function _collect_assigned_syms!(s::Set{Symbol}, ex::Expr)
     return nothing
 end
 _qcg(ex, ::Module, ::Set{Symbol}) = ex
+# A bare value (`b * REFWT`) defined only by the caller.
+_qcg(s::Symbol, mod::Module, locals::Set{Symbol}) = _qcg_sym(s, mod, locals)
 @inline function _qcg_sym(s::Symbol, mod::Module, locals::Set{Symbol})
     s in locals && return s
     _nl_shadowed_distribution(s) && return _caller_global(Distributions, s)
-    return !isdefined(@__MODULE__, s) && isdefined(mod, s) ? _caller_global(mod, s) : s
+    isdefined(mod, s) || return s
+    # A caller definition wins over a different function NoLimits happens to see (`norm`).
+    isdefined(@__MODULE__, s) && getglobal(mod, s) === getglobal(@__MODULE__, s) && return s
+    return _caller_global(mod, s)
 end
 # `getglobal(mod, :s)`, not a `GlobalRef`: a GlobalRef in a stored body holds a `Core.Binding`,
 # which Enzyme's `make_zero` cannot copy (#432).
@@ -722,7 +734,13 @@ function _qcg_index(ex::Expr, mod::Module, locals::Set{Symbol})
     return Expr(ex.head, map(a -> _qcg_index(a, mod, locals), ex.args)...)
 end
 function _qcg(ex::Expr, mod::Module, locals::Set{Symbol})
-    if ex.head in (:->, :function)
+    if ex.head in (:quote, :line)
+        return ex
+    elseif ex.head == :macrocall
+        return Expr(:macrocall, ex.args[1], map(a -> _qcg(a, mod, locals), ex.args[2:end])...)
+    elseif ex.head == :kw
+        return Expr(:kw, ex.args[1], map(a -> _qcg(a, mod, locals), ex.args[2:end])...)
+    elseif ex.head in (:->, :function)
         inner = union(locals, _macro_scope_bound(ex))
         return Expr(ex.head, map(a -> _qcg(a, mod, inner), ex.args)...)
     elseif ex.head == :call && ex.args[1] isa Symbol

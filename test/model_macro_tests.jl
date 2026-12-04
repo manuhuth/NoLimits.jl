@@ -678,6 +678,43 @@ end
     end
 
     @test model isa Model
+
+    # A caller function named like one NoLimits sees (`norm`, `gamma`) is the caller's.
+    mod_f = Core.eval(
+        Main, :(
+            module $(gensym(:NLCallerFuns))
+            using NoLimits, Distributions
+            end
+        )
+    )
+    Core.eval(mod_f, :(norm(w) = w / 70))
+    Core.eval(mod_f, :(gamma(x) = 2x))
+    m_f = Core.eval(
+        mod_f, quote
+            @Model begin
+                @fixedEffects begin
+                    a = RealNumber(1.5)
+                    σ = RealNumber(0.5)
+                end
+                @covariates begin
+                    t = Covariate()
+                end
+                @randomEffects begin
+                    η = RandomEffect(Normal(gamma(a), 1.0); column = :ID)
+                end
+                @formulas begin
+                    y ~ Normal(a * norm(140.0) + η, σ)
+                end
+            end
+        end
+    )
+    θ_f = get_θ0_untransformed(m_f.fixed.fixed)
+    obs_f = calculate_formulas_obs(m_f, θ_f, ComponentArray(η = 0.4), NamedTuple(), (t = 0.0,))
+    @test mean(obs_f.y) ≈ 3.4
+    dists_f = create_random_effect_distribution(m_f.random.random)(
+        θ_f, NamedTuple(), get_model_funs(m_f), get_helper_funs(m_f)
+    )
+    @test mean(dists_f.η) ≈ 3.0
     @test fixed === :outer_fixed
     @test random === :outer_random
     @test covariates === :outer_covariates

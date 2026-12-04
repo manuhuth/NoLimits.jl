@@ -8,6 +8,8 @@ struct FakeSol end
 
 @inline (s::FakeSol)(t; idxs) = t + idxs
 
+const _NL_FORMULAS_REF = 70.0
+
 @testset "Formulas basic" begin
     formulas = @formulas begin
         lin = a + b + x.Age
@@ -81,6 +83,23 @@ end
     @test obs.obs isa Normal
     @test isapprox(mean(obs.obs), 6.0; rtol = 1.0e-6, atol = 1.0e-8)
     @test isapprox(all.y, 6.0; rtol = 1.0e-6, atol = 1.0e-8)
+
+    # Helpers outside call heads and plain caller constants.
+    formulas_ext = @formulas begin
+        bc = sum(helper.([x.Age, 1.0])) + sum(map(helper, [x.Age]))
+        ref = _NL_FORMULAS_REF / 35
+        obs ~ Normal(bc, σ)
+    end
+    form_all_ext, _, _, _ = get_formulas_builders(
+        formulas_ext;
+        fixed_names = [:σ, :ζ],
+        const_cov_names = [:x],
+        helper_names = [:helper],
+        model_fun_names = [:NN1],
+        context_module = @__MODULE__
+    )
+    all_ext = form_all_ext(ctx, sol_accessors, const_covariates_i, varying_covariates)
+    @test (all_ext.bc, all_ext.ref) == (8.0, 2.0)
 end
 
 @testset "Formulas varying covariates" begin
