@@ -30,7 +30,7 @@ Requires prior distributions on at least one free fixed effect.
   model-declared bounds.
 - `ub`: upper bounds on the transformed parameter scale, or `nothing`.
 - `ignore_model_bounds::Bool = false`: when `true`, ignore bounds declared in
-  `@fixedEffects` unless explicit `lb`/`ub` are passed.
+  `@fixedEffects` (explicit `lb`/`ub` still apply).
 - `precondition::Bool = true`: optimize the scaled offset `z` with
   `θ_transformed = θ0 + s .* z`, so every fit starts at `z = 0` and no coordinate can be
   frozen by an unlucky starting value. `s` is 1 for any coordinate already in log/logit

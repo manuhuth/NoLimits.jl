@@ -28,7 +28,8 @@ Maximum Likelihood Estimation for models without random effects.
   `serialization` is.
 - `lb`: lower bounds on the transformed parameter scale, or `nothing` to use the
   model-declared bounds. A `NamedTuple` or `ComponentArray` may name a subset of the free
-  parameters; the others keep their declared bounds. Equal lower and upper bounds are
+  parameters; the others keep their declared bounds (none under
+  `ignore_model_bounds = true`). Equal lower and upper bounds are
   rejected; fix such a parameter with `constants`.
 - `ub`: upper bounds on the transformed parameter scale, or `nothing`.
 - `ignore_model_bounds::Bool = false`: if `true`, ignore the bounds declared in
@@ -87,6 +88,20 @@ end
 @inline (s::_SumTerms)(θ) = s.a(θ) + s.b(θ)
 _combine_add_terms(base, ::Nothing) = base
 _combine_add_terms(base, extra) = _SumTerms(base, extra)
+
+# For `_check_add_term_at_start`: name the non-finite part, the user's `extra_objective`
+# or the method's own term (the log-prior for MAP/PooledMap).
+function _nonfinite_add_term_reason(t::_SumTerms, θ, add0)
+    b0 = t.b(θ)
+    isfinite(b0) || return "extra_objective returned $(b0) at the starting values"
+    return _nonfinite_add_term_reason(t.a, θ, t.a(θ))
+end
+function _nonfinite_add_term_reason(t, θ, add0)
+    isnan(add0) && return "the method's objective term (the prior, for MAP) is NaN at the starting values"
+    return add0 == Inf ?
+        "the starting values have zero prior density (outside the prior support)" :
+        "the prior density is unbounded at the starting values (improper mode)"
+end
 
 # Precondition shared by every fixed-effects-only route (MLE/MAP fits and their primitives).
 function _require_no_random_effects(dm::DataModel)

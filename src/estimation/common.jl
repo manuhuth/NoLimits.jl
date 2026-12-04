@@ -1108,6 +1108,14 @@ function _coerce_theta_0(dm::DataModel, θ0)
     for (k, v) in Base.pairs(θ0)
         k in known ||
             error("Unknown parameter $(k) in theta_0_untransformed. Declared fixed effects: $(join(string.(get_names(fe)), ", ")).")
+        cur = getproperty(base, k)
+        fits = cur isa Number ? v isa Real :
+            v isa Union{AbstractArray, Tuple} && all(x -> x isa Real, v) && length(v) == length(cur)
+        fits || error(
+            "theta_0_untransformed.$(k) must be " *
+                (cur isa Number ? "a real number" : "$(length(cur)) real value(s)") *
+                " like its declared value; got $(repr(v))."
+        )
         setproperty!(base, k, v)
     end
     return base
@@ -1118,26 +1126,44 @@ end
 # objective return Inf with zero-valued Dual partials, which the optimizer reports as an
 # immediate converged optimum (#208, #209, #214, #215); an unknown name is a typo or a
 # stale parameter and was silently discarded (#218, #221).
-function _validate_theta_override(dm::DataModel, θ, option::AbstractString)
+#
+# Values are matched to the declared bounds by name: a ComponentArray in another order is a
+# valid start. `check_bounds = false` (methods with `ignore_model_bounds = true`) skips only
+# the declared-bound check.
+function _validate_theta_override(
+        dm::DataModel, θ, option::AbstractString; check_bounds::Bool = true
+    )
     θ === nothing && return nothing
     fe = get_fixed(get_model(dm))
     known = Set(get_names(fe))
     extra = [k for k in keys(θ) if !(k in known)]
     isempty(extra) ||
         error("Unknown parameter(s) $(join(string.(extra), ", ")) in $(option). Declared fixed effects: $(join(string.(get_names(fe)), ", ")).")
-    flat = collect(θ)
     names = get_flat_names(fe)
-    _label(i) = length(names) == length(flat) ? string(names[i]) : "flat index $(i)"
-    idx = findfirst(x -> !isfinite(x), flat)
-    idx === nothing ||
-        error("Value $(_label(idx)) in $(option) is $(flat[idx]). All values must be finite.")
+    present = [n for n in get_names(fe) if hasproperty(θ, n)]
+    _vals(x) = x isa Number ? (x,) : vec(collect(x))
+    _label(n, i, k) = k == 1 ? string(n) : "$(n)[$(i)]"
+    for n in present
+        xs = _vals(getproperty(θ, n))
+        for (i, x) in enumerate(xs)
+            isfinite(x) ||
+                error("Value $(_label(n, i, length(xs))) in $(option) is $(x). All values must be finite.")
+        end
+    end
     # Out-of-domain values (a negative :log scale, say) otherwise surface as a raw
     # DomainError from a distribution constructor with no mention of the parameter (#221).
-    lo, hi = collect.(get_bounds_untransformed(fe))
-    (length(lo) == length(flat) && length(hi) == length(flat)) || return nothing
-    for i in eachindex(flat)
-        lo[i] <= flat[i] <= hi[i] ||
-            error("Value $(_label(i)) in $(option) is $(flat[i]), outside its declared bounds [$(lo[i]), $(hi[i])].")
+    lo_all, hi_all = get_bounds_untransformed(fe)
+    if check_bounds && length(present) == length(known)
+        for n in present
+            xs = _vals(getproperty(θ, n))
+            lo = _vals(getproperty(lo_all, n))
+            hi = _vals(getproperty(hi_all, n))
+            (length(lo) == length(xs) && length(hi) == length(xs)) || continue
+            for i in eachindex(xs)
+                lo[i] <= xs[i] <= hi[i] ||
+                    error("Value $(_label(n, i, length(xs))) in $(option) is $(xs[i]), outside its declared bounds [$(lo[i]), $(hi[i])].")
+            end
+        end
     end
     # A logit domain is open, but its default bounds are the closed edges; logit_forward
     # clamps the edge to a finite value, so the check below would not catch it (#422).
@@ -1160,7 +1186,7 @@ function _validate_theta_override(dm::DataModel, θ, option::AbstractString)
     return nothing
 end
 
-function _validate_theta_0(dm::DataModel, θ0)
+function _validate_theta_0(dm::DataModel, θ0; check_bounds::Bool = true)
     # Every estimator needs a complete start, including parameters fixed by constants (#465).
     if θ0 !== nothing
         for n in get_names(get_fixed(get_model(dm)))
@@ -1168,7 +1194,7 @@ function _validate_theta_0(dm::DataModel, θ0)
         end
     end
     return _validate_theta_override(
-        dm, θ0, "theta_0_untransformed"
+        dm, θ0, "theta_0_untransformed"; check_bounds = check_bounds
     )
 end
 
@@ -1178,12 +1204,10 @@ end
 function _check_add_term_at_start(add_term, θ_start_u)
     add0 = add_term(θ_start_u)
     isfinite(add0) && return nothing
-    reason = add0 == Inf ?
-        "the starting values have zero prior density (outside the prior support)" :
-        "the prior density is unbounded at the starting values (improper mode)"
+    reason = _nonfinite_add_term_reason(add_term, θ_start_u, add0)
     error(
         "Objective is not finite at the starting parameter values: $(reason). " *
-            "Move the initial values into the interior of the prior support " *
+            "Move the initial values to a point where this term is finite " *
             "(or pass theta_0_untransformed=...)."
     )
 end
@@ -1265,6 +1289,35 @@ function _validate_user_bounds(
     return nothing
 end
 
+# A NamedTuple/ComponentArray `lb`/`ub` (transformed scale) merged onto `fallback_ca`, a
+# ComponentArray over `free_names`: named free parameters take the user value, the others
+# keep the fallback. Shared by the fit and the UQ bound resolution.
+function _merge_named_bound(fe, bound, fallback_ca, free_names, opt::AbstractString, method_label::AbstractString)
+    names = collect(propertynames(bound))
+    unknown = setdiff(names, get_names(fe))
+    isempty(unknown) || throw(
+        ArgumentError(
+            "$(method_label): lb/ub name(s) $(join(string.(unknown), ", ")) are not fixed effects of the model. Known fixed effects: $(join(string.(get_names(fe)), ", "))."
+        )
+    )
+    out = ComponentArray(float.(collect(fallback_ca)), getaxes(fallback_ca))
+    for n in names
+        n in free_names || continue
+        v = getproperty(bound, n)
+        dest = getproperty(out, n)
+        k = dest isa Number ? 1 : length(dest)
+        fits = dest isa Number ? v isa Real :
+            v isa Union{AbstractArray, Tuple} && all(x -> x isa Real, v) && length(v) == k
+        fits || throw(
+            ArgumentError(
+                "$(method_label): the $(opt) entry for `$(n)` has $(v isa Union{AbstractArray, Tuple} ? length(v) : 1) value(s), but `$(n)` has $(k) transformed coordinate(s). Pass $(k == 1 ? "a real number" : "a vector of $(k) real values")."
+            )
+        )
+        setproperty!(out, n, v isa Tuple ? collect(v) : v)
+    end
+    return out
+end
+
 # Derivative-free Optim optimizers that Optimization.jl wraps in Fminbox under a box
 # (ParticleSwarm takes the box natively) (#492).
 _is_fminbox_dfo(opt) = opt isa OptimizationOptimJL.Optim.ZerothOrderOptimizer &&
@@ -1283,7 +1336,12 @@ function resolve_optimizer_bounds(
     upper_vec = collect(upper_ca)
     use_bounds = !ignore_model_bounds &&
         !(all(isinf, lower_vec) && all(isinf, upper_vec))
-    normalize_bound = function (bound, fallback, fallback_ca)
+    # Under ignore_model_bounds, coordinates the user does not bound stay unbounded
+    # instead of falling back to the declared bounds.
+    fb_lo_ca = ignore_model_bounds ? ComponentArray(fill(-Inf, length(lower_vec)), getaxes(lower_ca)) : lower_ca
+    fb_hi_ca = ignore_model_bounds ? ComponentArray(fill(Inf, length(upper_vec)), getaxes(upper_ca)) : upper_ca
+    normalize_bound = function (bound, fallback_ca, opt)
+        fallback = collect(fallback_ca)
         bound === nothing && return fallback
         if bound isa Number
             length(fallback) == 1 ||
@@ -1291,19 +1349,7 @@ function resolve_optimizer_bounds(
             return [bound]
         end
         if bound isa ComponentArray || bound isa NamedTuple
-            names = collect(propertynames(bound))
-            unknown = setdiff(names, get_names(fe))
-            isempty(unknown) || throw(
-                ArgumentError(
-                    "$(method_label): lb/ub name(s) $(join(string.(unknown), ", ")) are not fixed effects of the model. Known fixed effects: $(join(string.(get_names(fe)), ", "))."
-                )
-            )
-            # Free parameters missing from the bound keep their declared bound.
-            out = ComponentArray(float.(collect(fallback_ca)), getaxes(fallback_ca))
-            for n in names
-                n in free_names && setproperty!(out, n, getproperty(bound, n))
-            end
-            return collect(out)
+            return collect(_merge_named_bound(fe, bound, fallback_ca, free_names, opt, method_label))
         end
         return collect(bound)
     end
@@ -1311,8 +1357,8 @@ function resolve_optimizer_bounds(
     if user_bounds && !isempty(keys(effective_constants)) && emit_info
         @info "Bounds for constant parameters are ignored." constants = collect(keys(effective_constants))
     end
-    lb = user_bounds ? normalize_bound(user_lb, lower_vec, lower_ca) : lower_vec
-    ub = user_bounds ? normalize_bound(user_ub, upper_vec, upper_ca) : upper_vec
+    lb = user_bounds ? normalize_bound(user_lb, fb_lo_ca, "lb") : lower_vec
+    ub = user_bounds ? normalize_bound(user_ub, fb_hi_ca, "ub") : upper_vec
     user_bounds && _validate_user_bounds(
         fe, free_names, lb, ub,
         length(lower_vec), user_lb, user_ub, method_label
@@ -1369,7 +1415,7 @@ function resolve_optimizer_bounds(
             )
         end
     end
-    if requires_finite && use_bounds
+    if requires_finite && use_bounds && !ignore_model_bounds
         lb = map((u, m) -> isfinite(m) ? max(u, m) : u, collect(lb), lower_vec)
         ub = map((u, m) -> isfinite(m) ? min(u, m) : u, collect(ub), upper_vec)
     end
@@ -3689,7 +3735,11 @@ function fit_model(
             kwargs,
             (theta_0_untransformed = _coerce_theta_0(dm, kwargs.theta_0_untransformed),)
         )
-        _validate_theta_0(dm, kwargs.theta_0_untransformed)
+        bm = _base_method(method)
+        _validate_theta_0(
+            dm, kwargs.theta_0_untransformed;
+            check_bounds = !(hasproperty(bm, :ignore_model_bounds) && bm.ignore_model_bounds)
+        )
     end
     _validate_fit_overrides(dm, kwargs)
     kwargs = _drop_constant_penalties(kwargs)
