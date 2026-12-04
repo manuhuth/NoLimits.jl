@@ -223,6 +223,18 @@ end
     vf, gf = NL.objective_and_gradient(NL.FOCE(), dm, θd)
     objf(x) = NL.objective_and_gradient(NL.FOCE(), dm, ComponentArray(x, getaxes(θd)))[1]
     @test collect(gf) ≈ FiniteDifferences.grad(central_fdm(5, 1), objf, collect(θd))[1] rtol = 1.0e-5
+    # the non-trace log-determinant gradient differentiates the method's own curvature
+    for M in (NL.FOCE, NL.FOCEI)
+        _, gn = NL.objective_and_gradient(M(), dm, θd; use_trace_logdet_grad = false)
+        objm(x) = NL.objective_and_gradient(M(), dm, ComponentArray(x, getaxes(θd)))[1]
+        @test collect(gn) ≈ FiniteDifferences.grad(central_fdm(5, 1), objm, collect(θd))[1] rtol = 1.0e-5
+    end
+    # the FOCE curvature as the inner Newton step of FOCEI/Laplace changes the step, not the mode
+    inner_foce = NL.NewtonInner(curvature = foce, x_abstol = 1.0e-12)
+    for M in (NL.FOCEI, NL.Laplace)
+        v_def = NL.objective_and_gradient(M(), dm, θd)[1]
+        @test NL.objective_and_gradient(M(; inner_optimizer = inner_foce), dm, θd)[1] ≈ v_def atol = 1.0e-8
+    end
 
     # FOCE() is FOCEI(interaction = false) (#435): same objective and gradient, here and on
     # the shared fixture; interaction=true differs since σ depends on η.

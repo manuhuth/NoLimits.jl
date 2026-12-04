@@ -129,7 +129,7 @@ end
 _logftheta_gradient(f::_LaplaceLogfTheta, θ) =
     ForwardDiff.gradient(f, θ, _logftheta_grad_cfg(f, θ), Val(false))
 
-struct _LaplaceLogdetTheta{DM, INFO, B, CC, CA, H, A}
+struct _LaplaceLogdetTheta{DM, INFO, B, CC, CA, H, A, HM}
     dm::DM
     info::INFO
     b::B
@@ -138,6 +138,7 @@ struct _LaplaceLogdetTheta{DM, INFO, B, CC, CA, H, A}
     hess::H
     ad_cache::A
     bi::Int
+    hmode::HM
 end
 
 @inline function (f::_LaplaceLogdetTheta)(θ)
@@ -148,11 +149,12 @@ end
         growth = f.hess.growth,
         adaptive = f.hess.adaptive,
         scale_factor = f.hess.scale_factor,
-        ctx = "grad_logdet_θ"
+        ctx = "grad_logdet_θ",
+        hmode = f.hmode
     )[1]
 end
 
-struct _LaplaceLogdetB{DM, INFO, TH, CC, CA, H, A}
+struct _LaplaceLogdetB{DM, INFO, TH, CC, CA, H, A, HM, TC}
     dm::DM
     info::INFO
     θ::TH
@@ -161,6 +163,8 @@ struct _LaplaceLogdetB{DM, INFO, TH, CC, CA, H, A}
     hess::H
     ad_cache::A
     bi::Int
+    hmode::HM
+    tctx::TC
 end
 
 @inline function (f::_LaplaceLogdetB)(b)
@@ -171,7 +175,9 @@ end
         growth = f.hess.growth,
         adaptive = f.hess.adaptive,
         scale_factor = f.hess.scale_factor,
-        ctx = "grad_logdet_b"
+        ctx = "grad_logdet_b",
+        hmode = f.hmode,
+        tctx = f.tctx
     )[1]
 end
 
@@ -2836,7 +2842,7 @@ function _laplace_grad_batch(
                 jitter = jitter, max_tries = max_tries, growth = growth,
                 adaptive = adaptive, scale_factor = scale_factor,
             ),
-            ad_cache, bi
+            ad_cache, bi, hmode
         )
         cfg = _get_fd_cfg!(
             buf.logdet_θ_cfg, logdet_θ, θ_vec,
@@ -2855,7 +2861,7 @@ function _laplace_grad_batch(
                 jitter = jitter, max_tries = max_tries, growth = growth,
                 adaptive = adaptive, scale_factor = scale_factor,
             ),
-            ad_cache, bi
+            ad_cache, bi, hmode, tctx
         )
         cfg = _get_fd_cfg!(
             buf.logdet_b_cfg, logdet_b, b, () -> ForwardDiff.GradientConfig(logdet_b, b)

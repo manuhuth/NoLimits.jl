@@ -1047,7 +1047,9 @@ function _newton_grad_hess!(
     r = _focei_grad_negH_batch(
         dm, batch_info, θ, b, const_cache, cache; interaction = c.interaction, tctx = tctx
     )
-    if r === nothing || r[1] === nothing
+    # FOCE score (dispersion frozen at the prior mean) on a FOCEI/Laplace log-joint: the
+    # curvature is the Newton step only, the gradient must be the one of `f`.
+    if r === nothing || r[1] === nothing || !(c.interaction || _is_foce(cache))
         ForwardDiff.gradient!(g, f, b, cfg, Val(false))
         return r === nothing ? nothing : -r[2]
     end
