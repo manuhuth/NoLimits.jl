@@ -155,12 +155,50 @@ function _wald_closed_form_natural_vcov(
             push!(direct, j => v_new)
         end
     end
-    (all(isone, r) && isempty(direct)) && return Vn
+    (all(isone, r) && isempty(direct)) &&
+        return _wald_closed_form_natural_cov(Vn, est_t, Vt, active_kinds)
     Vn2 = Diagonal(r) * Vn * Diagonal(r)
     for (j, v) in direct
         Vn2[j, j] = v
     end
-    return Matrix{Float64}(0.5 .* (Vn2 .+ Vn2'))
+    Vn2 = Matrix{Float64}(0.5 .* (Vn2 .+ Vn2'))
+    return _wald_closed_form_natural_cov(Vn2, est_t, Vt, active_kinds)
+end
+
+# Exact covariances between :identity/:log coordinates (Gaussian and lognormal moments of
+# the transformed normal), replacing the sampled ones. When other kinds remain draw-based,
+# the mixed matrix is kept only if it is still PSD.
+function _wald_closed_form_natural_cov(
+        Vn::Matrix{Float64}, est_t::Vector{Float64}, Vt::Matrix{Float64},
+        active_kinds::AbstractVector
+    )
+    m = min(size(Vn, 1), length(active_kinds), size(Vt, 1))
+    exact = [active_kinds[j] === :identity || active_kinds[j] === :log for j in 1:m]
+    count(exact) >= 2 || return Vn
+    Vc = copy(Vn)
+    for i in 1:m, j in (i + 1):m
+        (exact[i] && exact[j]) || continue
+        li = active_kinds[i] === :log
+        lj = active_kinds[j] === :log
+        c = if !li && !lj
+            Vt[i, j]
+        elseif li && lj
+            exp(est_t[i] + est_t[j] + (Vt[i, i] + Vt[j, j]) / 2) * expm1(Vt[i, j])
+        else
+            # Stein's lemma: Cov(X, exp(Y)) = Cov(X, Y) E[exp(Y)]
+            k = li ? i : j
+            Vt[i, j] * exp(est_t[k] + Vt[k, k] / 2)
+        end
+        isfinite(c) || continue
+        Vc[i, j] = c
+        Vc[j, i] = c
+    end
+    if !(m == size(Vn, 1) && all(exact))
+        all(isfinite, Vc) || return Vn
+        λmin = eigmin(Symmetric(Vc))
+        λmin >= -1.0e-10 * max(maximum(abs, diag(Vc)), floatmin(Float64)) || return Vn
+    end
+    return Vc
 end
 
 # A :log/:logit coordinate whose transformed SE exceeds 10 sits at the boundary of its

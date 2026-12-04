@@ -480,6 +480,22 @@ end
     # single draw used to report it as exactly zero.
     @test get_uq_vcov(uq; scale = :natural)[1, 1] ≈ get_uq_vcov(uq; scale = :transformed)[1, 1]
     @test get_uq_vcov(uq; scale = :natural)[1, 1] > 0
+
+    # Covariances between :identity/:log coordinates are closed-form too, so they neither
+    # vanish for one draw nor collapse to correlation ±1 for two.
+    res3 = fit_model(fx_nore_dm(), NoLimits.MLE())
+    for (nd, seed) in ((1, 1), (2, 1), (2, 2))
+        u3 = compute_uq(res3; method = :wald, n_draws = nd, rng = Random.Xoshiro(seed))
+        Vt = get_uq_vcov(u3; scale = :transformed)
+        μ = get_uq_estimates(u3; scale = :transformed, as_component = false)
+        Vn = get_uq_vcov(u3; scale = :natural)
+        Eσ = exp(μ[3] + Vt[3, 3] / 2)   # coordinates (a, b, log σ)
+        @test Vn[1, 2] ≈ Vt[1, 2] rtol = 1.0e-10
+        @test Vn[1, 3] ≈ Vt[1, 3] * Eσ rtol = 1.0e-10
+        @test Vn[2, 3] ≈ Vt[2, 3] * Eσ rtol = 1.0e-10
+        @test Vn[3, 3] ≈ expm1(Vt[3, 3]) * Eσ^2 rtol = 1.0e-10
+        @test Vn ≈ Vn'
+    end
 end
 
 @testset "_profile_scan_bounds: interior estimates near a bound survive (#341)" begin
