@@ -969,6 +969,22 @@ end
     )
     @test res isa FitResult
     θ = NoLimits.get_params(res; scale = :untransformed)
+
+    # A mean fixed by `constants` is known: one frozen step from re_0 gives ω as the root
+    # mean square of η about it, not about the draws' own mean.
+    E = [-1.9, -2.0, -2.1]
+    m1 = NoLimits.SAEM(;
+        louis_draws = 50, maxiters = 1, t0 = 1, sa_burnin_iters = 0, mcmc_steps = 1,
+        sampler = SaemixMH(n_kern1 = 0, n_kern2 = 0, n_kern3 = 0), progress = false,
+        sa_anneal_alpha = 0.0
+    )
+    r1 = fit_model(
+        dm, m1; constants = (; μ = 0.2), store_eb_modes = false,
+        re_0 = (η = DataFrame(ID = [:A, :B, :C], η = E),)
+    )
+    θ1 = NoLimits.get_params(r1; scale = :untransformed)
+    @test θ1.μ == 0.2
+    @test θ1.ω ≈ sqrt(sum(abs2, E .- 0.2) / 3) rtol = 1.0e-6
 end
 
 @testset "SAEM builtin_stats gaussian_re (multiple RE dists)" begin

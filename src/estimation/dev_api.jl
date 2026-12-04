@@ -1678,7 +1678,9 @@ function saem_closed_form_eligibility(
     constants = _as_namedtuple(constants)
     fe = get_fixed(get_model(dm))
     free = [n for n in get_names(fe) if !(n in keys(constants))]
-    cfg = _saem_resolve_closed_form_config(dm, method.saem, extra_objective)
+    cfg = _saem_resolve_closed_form_config(
+        dm, method.saem, extra_objective; constants = constants
+    )
     cf_syms = Symbol[]
     for v in values(cfg.re_cov_params)
         _saem_collect_target_symbols!(cf_syms, v)

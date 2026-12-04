@@ -3910,7 +3910,8 @@ end
 # disables the closed-form path (the M-step is no longer separable), matching the fit.
 function _saem_resolve_closed_form_config(
         dm::DataModel, saem::SAEMOptions, extra_objective = nothing;
-        label::String = "SAEM", penalty::NamedTuple = NamedTuple()
+        label::String = "SAEM", penalty::NamedTuple = NamedTuple(),
+        constants::NamedTuple = NamedTuple()
     )
     _saem_check_param_maps(dm, saem, label)
     fixed_names = get_names(get_fixed(get_model(dm)))
@@ -3984,6 +3985,32 @@ function _saem_resolve_closed_form_config(
                     if !(hasproperty(v, :target) && _saem_target_is_shared(v.target, pen))
             ]
         )
+    end
+    # A mean fixed by `constants` is known: center the covariance on it, not on the draws.
+    # If only part of a vector mean is fixed, the covariance moves to the numeric M-step.
+    if !isempty(keys(constants)) && !isempty(keys(re_mean_params))
+        consts = Set(keys(constants))
+        family_map = _saem_re_family_map(dm)
+        mean_pairs = Pair{Symbol, Any}[]
+        offset_pairs = Pair{Symbol, Bool}[k => v for (k, v) in Base.pairs(re_mean_offsets)]
+        drop_cov = Symbol[]
+        for (re, target) in Base.pairs(re_mean_params)
+            syms = _saem_collect_target_symbols!(Symbol[], target)
+            if !any(in(consts), syms)
+                push!(mean_pairs, re => target)
+            elseif all(in(consts), syms) && hasproperty(family_map, re) &&
+                    getproperty(family_map, re) in
+                    (:normal, :lognormal, :mvnormal, :mvlognormal, :mvlogitnormal)
+                filter!(p -> first(p) !== re, offset_pairs)
+                push!(offset_pairs, re => true)
+            else
+                push!(mean_pairs, re => target)
+                push!(drop_cov, re)
+            end
+        end
+        re_mean_params = NamedTuple(mean_pairs)
+        re_mean_offsets = NamedTuple(offset_pairs)
+        re_cov_params = NamedTuple([k => v for (k, v) in Base.pairs(re_cov_params) if !(k in drop_cov)])
     end
     builtin_cf_elig = _saem_builtin_closed_form_eligibility(
         dm, re_cov_params, re_mean_params,
@@ -4129,7 +4156,7 @@ function _fit_model(
     end
 
     _cf_cfg = _saem_resolve_closed_form_config(
-        dm, method.saem, extra_objective; penalty = penalty
+        dm, method.saem, extra_objective; penalty = penalty, constants = constants
     )
     builtin_stats_mode = _cf_cfg.builtin_stats_mode
     re_cov_params = _cf_cfg.re_cov_params
@@ -4271,6 +4298,10 @@ function _fit_model(
         method.saem.sa_anneal_targets, _sa_re_cov_params, re_family_map_sa,
         method.saem.sa_anneal_alpha
     )
+    # A constant is never estimated, so neither floor may move it.
+    sa_anneal_targets_eff = NamedTuple(
+        [k => v for (k, v) in Base.pairs(sa_anneal_targets_eff) if !(k in keys(constants))]
+    )
     sa_anneal_iters_eff = method.saem.sa_anneal_iters > 0 ?
         method.saem.sa_anneal_iters :
         max(0, round(Int, 0.3 * method.saem.maxiters))
@@ -4287,9 +4318,13 @@ function _fit_model(
     # Use _sa_re_cov_params (which has independent auto-detection) and
     # the effective resid_var_param (already auto-detected if builtin_stats=:auto).
     var_lb_targets = if method.saem.auto_var_lb
-        _saem_build_var_lb_target_set(
-            _sa_re_cov_params, re_family_map_sa,
-            resid_var_param, θ0_u
+        Tuple(
+            filter(
+                !in(keys(constants)), _saem_build_var_lb_target_set(
+                    _sa_re_cov_params, re_family_map_sa,
+                    resid_var_param, θ0_u
+                )
+            )
         )
     else
         ()

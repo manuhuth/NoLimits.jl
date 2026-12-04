@@ -1746,7 +1746,8 @@ function _fit_model(
     end
 
     _cf_cfg = _saem_resolve_closed_form_config(
-        dm, _mcem_saem_opts(method), extra_objective; label = "MCEM", penalty = penalty
+        dm, _mcem_saem_opts(method), extra_objective; label = "MCEM", penalty = penalty,
+        constants = constants
     )
     cf_mode = _cf_cfg.builtin_stats_mode
     if cf_mode == :closed_form && method.e_step isa MCEM_IS
