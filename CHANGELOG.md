@@ -203,6 +203,11 @@ This release changes the plotting API without deprecation paths:
   infeasible-fit result reported for that case since #247 (objective at the infeasibility
   wall, not converged, a note in the summary) no longer occurs there (#525). A stored
   mode on an edge is the floating-point number next to the edge inside the support.
+- With `warm_starts = AcceptedWarmStarts(...)`, a mode that the multistart at an accepted
+  iterate finds on the support edge of a bounded random effect is held one float inside
+  the edge, as in the inner solve (#525). Before, it was stored where the unconstrained
+  local run stopped (e.g. exactly on the edge), so the one-sided approximation did not
+  treat it as an edge mode and the EBE gradient warning fired.
 - `MAP` and `PooledMap` add the finite support of a univariate prior on a scalar
   parameter to the optimizer box (#525), so a posterior mode on the edge of the prior
   support is found without declared bounds. Every such fit now runs the box-constrained

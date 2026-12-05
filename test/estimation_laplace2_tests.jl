@@ -1145,6 +1145,24 @@ end
     end
     v_u, _ = NoLimits.objective_and_gradient(NoLimits.Laplace(), dm_u, θ_u)
     @test isapprox(v_u, exact_u; rtol = 1.0e-8)
+    # the AcceptedWarmStarts multistart holds a mode it finds on an edge one float inside the
+    # support, as the inner solve does (#525)
+    inner_u = NoLimits._resolve_inner_options(NoLimits.Laplace().inner, dm_u)
+    _, infos_u, cc_u = NoLimits._build_re_batch_infos(dm_u, NamedTuple())
+    llc_u = NoLimits.build_ll_cache(dm_u; force_saveat = true)
+    ebe_u = NoLimits._init_laplace_eval_cache(length(infos_u), Float64)
+    NoLimits._laplace_get_bstar!(
+        ebe_u, dm_u, infos_u, θ_u, cc_u, llc_u; optimizer = inner_u.optimizer,
+        optim_kwargs = inner_u.kwargs, adtype = inner_u.adtype, grad_tol = inner_u.grad_tol,
+        edge = true, serialization = NoLimits.EnsembleSerial()
+    )
+    m0 = [b[1] for b in ebe_u.bstar_cache.b_star]
+    @test all(x -> x == prevfloat(1.0) || x == nextfloat(-1.0), m0)
+    foreach(b -> (b[1] = -b[1]), ebe_u.bstar_cache.b_star)   # stale modes on the other edge
+    @test NoLimits._laplace_accepted_multistart!(
+        ebe_u, dm_u, infos_u, θ_u, cc_u, llc_u, inner_u, AcceptedWarmStarts(; multistart_every = 1)
+    )
+    @test [b[1] for b in ebe_u.bstar_cache.b_star] == m0
     res_u = fit_model(dm_u, NoLimits.Laplace(; optim_kwargs = (maxiters = 3,)))
     @test NoLimits.get_objective(res_u) <= -exact_u + 1.0e-6
 end

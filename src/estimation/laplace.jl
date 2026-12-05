@@ -4170,6 +4170,7 @@ function _laplace_accepted_multistart_batch!(
             push!(starts, draws[m])
     end
     # 4. local runs from the taken draws, keep the best
+    ebounds = cache.edge ? _edge_bounds(dm, info, tctx; pin = true) : nothing
     best_b, best_f = b_warm, f_warm
     for b0 in @view starts[2:end]
         sol = try
@@ -4184,10 +4185,19 @@ function _laplace_accepted_multistart_batch!(
             nothing
         end
         sol === nothing && continue
-        f = logf(sol.u)
+        b_new = collect(Float64, sol.u)
+        f = logf(b_new)
+        # a run that ends at a support edge is held there, as in the inner solve (#525)
+        if ebounds !== nothing && isfinite(f)
+            pinned = _edge_pin_solved(
+                cache, bi, dm, info, θ_val, const_cache, ll_cache, tctx, ebounds, b_new, f,
+                inner.grad_tol
+            )
+            pinned === nothing || ((b_new, f) = (pinned.b, pinned.logf))
+        end
         # A rounding-level gain is the same mode, not a changed one (#426).
         if isfinite(f) && (!isfinite(best_f) || f > best_f + max(1.0e-8, 1.0e-10 * abs(best_f)))
-            best_b, best_f = collect(Float64, sol.u), f
+            best_b, best_f = b_new, f
         end
     end
     best_b === b_warm && return 0.0
