@@ -7,6 +7,10 @@ The Laplace approximation is a widely used technique for integrating out random 
 - Requires a model with random effects.
 - Requires at least one free fixed effect.
 - Supports nonlinear models, including ODE-based models.
+- Simplex-valued random effects (`MvLogitNormal`, `Dirichlet`) with `d + 1` components are
+  integrated in their `d` additive-log-ratio coordinates `u_k = log(η_k / η_{d+1})`; the prior
+  density in `u` includes the Jacobian of the change of variables. Empirical Bayes estimates
+  are the modes in these coordinates, reported on the natural scale (they sum to 1).
 - Outcomes whose log-density is piecewise linear in the location, such as
   `Distributions.Laplace`, are not supported: their data Hessian is 0 almost everywhere, so the
   Laplace objective can grow without bound in the random-effect scale. `fit_model` warns for such

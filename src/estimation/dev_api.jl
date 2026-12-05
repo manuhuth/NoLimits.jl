@@ -316,6 +316,14 @@ end
 
 # ── Posterior / empirical Bayes / marginal ───────────────────────────────────
 
+# Laplace batch forms take a natural-layout batch and mode; simplex REs are evaluated in
+# the ALR chart (see re_batch.jl). The identity for every other model.
+function _dev_chart(dm::DataModel, batch::REBatchInfo, b_star)
+    cbatch = _chart_batch_info(dm, batch)
+    cbatch === batch && return batch, b_star
+    return cbatch, _chart_from_natural(cbatch, b_star)
+end
+
 # Modes + aligned batch structure at natural-scale θ. Batch order matches a fresh
 # build_re_batch_infos(dm, constants_re), so bstars[bi] pairs with infos[bi]/cc.
 function _empirical_bayes_batches(
@@ -371,6 +379,9 @@ noise. The batch form takes one mode `b_star` and returns its `Σ`; the vector f
 per-batch modes (aligned with `build_re_batch_infos` order) and returns one `Σ` per batch.
 Call [`empirical_bayes`](@ref) alone when only the modes are needed - the Hessian is never
 computed there. `Σ` is `nothing` when `−H` is not positive definite after jitter.
+For a simplex-valued random effect (`MvLogitNormal`, `Dirichlet`) the curvature is taken in
+its additive-log-ratio coordinates and `Σ` is the delta-method covariance on the natural
+coordinates (singular, rows sum to 0).
 """
 function empirical_bayes_covariance(
         dm::DataModel, θ::ComponentArray, batch::REBatchInfo, b_star;
@@ -380,13 +391,19 @@ function empirical_bayes_covariance(
     )
     c = _dev_ll_cache(dm, cache, curvature)
     θ_re = symmetrize_psd_parameters(θ, get_fixed(get_model(dm)))
+    nat_batch = batch
+    batch, b_star = _dev_chart(dm, batch, b_star)
     _, _, chol = _laplace_logdet_negH(
         dm, batch, θ_re, b_star, const_cache, c, nothing, 1;
         jitter = jitter, max_tries = max_tries, adaptive = adaptive,
         scale_factor = scale_factor, hmode = curvature
     )
     (chol === nothing || chol.info != 0) && return nothing
-    return Matrix(inv(chol))
+    Σ = Matrix(inv(chol))
+    batch === nat_batch && return Σ
+    # simplex REs: delta method from the ALR chart to the natural coordinates
+    J = _chart_jacobian(batch, b_star)
+    return J * Σ * J'
 end
 
 function empirical_bayes_covariance(
@@ -417,7 +434,10 @@ end
 
 Laplace-approximate marginal log-likelihood
 `log p(y | θ) ≈ log f(b*) + ½·n_b·log(2π) − ½·log det(−H)`. The batch form uses a supplied mode
-`b_star`; the population form finds the modes and sums over batches. For a θ-gradient of the
+`b_star`; the population form finds the modes and sums over batches. A simplex-valued random
+effect (`MvLogitNormal`, `Dirichlet`) with `d + 1` components enters through its `d`
+additive-log-ratio coordinates (`f`, `H` and `n_b` refer to them); `b_star` is still passed
+on the natural scale. For a θ-gradient of the
 marginal use [`laplace_marginal_gradient`](@ref) (the Laplace fit's analytic envelope +
 trace-estimator gradient); naive AD through the recomputed mode is not supported.
 For a model without random effects the population forms (here, in [`ghq_marginal`](@ref),
@@ -431,6 +451,7 @@ function laplace_marginal(
         max_tries::Int = 6, adaptive::Bool = false, scale_factor = 0.0
     )
     c = _dev_ll_cache(dm, cache, curvature)
+    batch, b_star = _dev_chart(dm, batch, b_star)
     logf = _laplace_logf_batch(dm, batch, θ, b_star, const_cache, c)
     logdet_negH, _, _ = _laplace_logdet_negH(
         dm, batch, θ, b_star, const_cache, c, nothing, 1;
@@ -520,6 +541,7 @@ function laplace_marginal_gradient(
         hutchinson_n::Int = 8, rng::AbstractRNG = _default_rng()
     )
     c = _dev_ll_cache(dm, cache, curvature)
+    batch, b_star = _dev_chart(dm, batch, b_star)
     res = _laplace_grad_batch(
         dm, batch, θ, b_star, const_cache, c, nothing, 1;
         jitter = jitter, max_tries = max_tries, growth = growth, adaptive = adaptive,
@@ -548,7 +570,7 @@ end
 
 function _dev_laplace_setup(dm::DataModel, constants_re, ode_args, ode_kwargs, serialization)
     constants_re = _as_namedtuple(constants_re)
-    _, infos, cc = build_re_batch_infos(dm, constants_re)
+    _, infos, cc = _build_re_chart_batch_infos(dm, constants_re)
     cache = build_likelihood_cache(
         dm; ode_args = ode_args, ode_kwargs = _as_namedtuple(ode_kwargs),
         serialization = serialization, force_saveat = true
@@ -2160,8 +2182,10 @@ end
     )
 end
 
-_dev_laplace_setup(ctx::FitContext, _...) =
-    (ctx.dm, ctx.batch_infos, ctx.const_cache, ctx.cache, ctx.constants_re, EnsembleSerial())
+_dev_laplace_setup(ctx::FitContext, _...) = (
+    ctx.dm, _chart_batch_infos(ctx.dm, ctx.batch_infos), ctx.const_cache, ctx.cache,
+    ctx.constants_re, EnsembleSerial(),
+)
 
 function laplace_marginal_gradient(
         ctx::FitContext, θ::ComponentArray;

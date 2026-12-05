@@ -575,15 +575,17 @@ function _focei_prior_mean_b_impl(
             idx == 0 && continue
             rep = get_reps(info)[li]
             r = get_ranges(info)[idx]
+            # chart layout: the centre of the ALR coordinates
+            fmean = _is_chart(info) ? _alr_center : _foce_re_mean
             mv = if single == 0
-                _foce_re_mean(getproperty(_level_re_dists(shared, dm, info, ri, li, θ_re, cache), re))
+                fmean(getproperty(_level_re_dists(shared, dm, info, ri, li, θ_re, cache), re))
             elseif rep == single
                 own === nothing && (own = _own_re_dists(dm, single, θ_re, cache))
-                v = _foce_re_mean(getproperty(own, re))
+                v = fmean(getproperty(own, re))
                 _focei_store_mean!(shared_means, ri, level_id, θ_re, v)
                 v
             else
-                _focei_shared_mean(shared_means, dm, ri, level_id, rep, re, θ_re, cache)
+                _focei_shared_mean(shared_means, dm, ri, level_id, rep, re, θ_re, cache, fmean)
             end
             if get_is_scalar(info)
                 m[first(r)] = mv isa AbstractVector ? mv[1] : mv
@@ -622,12 +624,12 @@ function _focei_store_mean!(sm::_SharedMeans, ri, level_id, θ_re, mv)
     return nothing
 end
 
-function _focei_shared_mean(sm, dm::DataModel, ri, level_id, rep, re, θ_re, cache::_LLCache)
+function _focei_shared_mean(sm, dm::DataModel, ri, level_id, rep, re, θ_re, cache::_LLCache, fmean = _foce_re_mean)
     if sm !== nothing
         hit = lock(() -> get(sm.d, (ri, level_id), nothing), sm.lock)
         hit !== nothing && _bits_equal(θ_re, hit[1]) && return hit[2]
     end
-    mv = _foce_re_mean(getproperty(_own_re_dists(dm, rep, θ_re, cache), re))
+    mv = fmean(getproperty(_own_re_dists(dm, rep, θ_re, cache), re))
     _focei_store_mean!(sm, ri, level_id, θ_re, mv)
     return mv
 end
@@ -1261,7 +1263,7 @@ end
 function _foce_validate_prior_means(dm::DataModel; ode_args::Tuple, ode_kwargs::NamedTuple)
     fe = get_fixed(get_model(dm))
     θ_re = _symmetrize_psd_params(get_θ0_untransformed(fe), fe)
-    _, batch_infos, const_cache = _build_re_batch_infos(dm, NamedTuple())
+    _, batch_infos, const_cache = _build_re_chart_batch_infos(dm, NamedTuple())
     ll_cache = build_ll_cache(
         dm; ode_args = ode_args, ode_kwargs = ode_kwargs, force_saveat = true
     )
@@ -1308,7 +1310,7 @@ function _focei_unsupported_dist(dm::DataModel; ode_args::Tuple, ode_kwargs::Nam
     fe = get_fixed(get_model(dm))
     θ0 = get_θ0_untransformed(fe)
     θ_re = _symmetrize_psd_params(θ0, fe)
-    _, batch_infos, const_cache = _build_re_batch_infos(dm, NamedTuple())
+    _, batch_infos, const_cache = _build_re_chart_batch_infos(dm, NamedTuple())
     ll_cache = build_ll_cache(
         dm; ode_args = ode_args, ode_kwargs = ode_kwargs, force_saveat = true
     )

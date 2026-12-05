@@ -1894,7 +1894,16 @@ function _compute_bstars(
     )
     ebe = _resolve_ebe_options(ebe, dm)
     rescue = _resolve_ebe_rescue_options(rescue, ebe.grad_tol, dm)
-    _, batch_infos, const_cache = _build_re_batch_infos(dm, constants_re)
+    # Simplex REs are solved in the ALR chart; modes are returned on the natural layout.
+    _, nat_infos, const_cache = _build_re_batch_infos(dm, constants_re)
+    batch_infos = _chart_batch_infos(dm, nat_infos)
+    charted = batch_infos !== nat_infos
+    charted && mcmc_candidates_by_batch !== nothing && (
+        mcmc_candidates_by_batch = [
+            _chart_candidates(batch_infos[bi], mcmc_candidates_by_batch[bi])
+                for bi in eachindex(batch_infos)
+        ]
+    )
     T = eltype(θu)
     n_batches = length(batch_infos)
     ebe_cache === nothing && (ebe_cache = _init_laplace_eval_cache(n_batches, T))
@@ -1952,7 +1961,16 @@ function _compute_bstars(
         end
     end
 
-    return bstars, batch_infos
+    charted && (
+        bstars = [_natural_from_chart(batch_infos[bi], bstars[bi]) for bi in eachindex(batch_infos)]
+    )
+    return bstars, nat_infos
+end
+
+# Columns of a natural-layout candidate matrix on the chart layout `cinfo`.
+function _chart_candidates(cinfo, M::AbstractMatrix)
+    size(M, 2) == 0 && return M
+    return reduce(hcat, [_chart_from_natural(cinfo, M[:, j]) for j in axes(M, 2)])
 end
 
 """
@@ -2429,23 +2447,26 @@ function _sample_laplace_bstars_raw(
         n_samples::Int, rng::AbstractRNG, jitter::Real = 1.0e-8
     )
     n_batches = length(batch_infos)
+    # Simplex REs: Gaussian approximation in the ALR chart, draws mapped back to the simplex.
+    cinfos = _chart_batch_infos(dm, batch_infos)
+    modes = [_chart_from_natural(cinfos[bi], bstars[bi]) for bi in 1:n_batches]
     chols = Vector{Any}(undef, n_batches)
-    for (bi, info) in enumerate(batch_infos)
+    for (bi, info) in enumerate(cinfos)
         chols[bi] = get_n_b(info) == 0 ? nothing :
-            _laplace_batch_chol(dm, info, θu, bstars[bi], const_cache, ll_cache_local, bi, jitter)
+            _laplace_batch_chol(dm, info, θu, modes[bi], const_cache, ll_cache_local, bi, jitter)
     end
     bstars_per_sample = Vector{Vector{Any}}(undef, n_samples)
     for s in 1:n_samples
         sampled = Vector{Any}(undef, n_batches)
         for bi in 1:n_batches
-            info = batch_infos[bi]
-            b0 = bstars[bi]
+            info = cinfos[bi]
+            b0 = modes[bi]
             if get_n_b(info) == 0
-                sampled[bi] = b0
+                sampled[bi] = bstars[bi]
                 continue
             end
             z = randn(rng, eltype(b0), get_n_b(info))
-            sampled[bi] = b0 .+ (chols[bi].U \ z)
+            sampled[bi] = _natural_from_chart(info, b0 .+ (chols[bi].U \ z))
         end
         bstars_per_sample[s] = sampled
     end

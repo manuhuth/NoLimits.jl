@@ -563,6 +563,43 @@ function _re_start_value(dist, dim::Int, T)
     end
 end
 
+# ALR chart (see re_batch.jl) of a simplex random-effect prior: density in u, including the
+# Jacobian Σ log x_k of x = softmax([u; 0]), and the centre used as inner start.
+_logpdf_alr(d::Distributions.MvLogitNormal, u) = _logpdf_ad(d.normal, u)
+function _logpdf_alr(d::Distributions.Dirichlet, u)
+    lx = _alr_logx(u)
+    α = d.alpha
+    length(α) == length(lx) ||
+        throw(DimensionMismatch("Dirichlet of length $(length(α)) against $(length(u)) ALR coordinates."))
+    return sum(k -> α[k] * lx[k], eachindex(lx)) - d.lmnB
+end
+function _logpdf_alr(d, u)
+    x = _alr_inverse(u)
+    return _logpdf_ad(d, x) + sum(log, x)
+end
+
+_alr_center(d::Distributions.MvLogitNormal) = Distributions.mean(d.normal)
+_alr_center(d::Distributions.Dirichlet) = _alr_forward(d.alpha)
+_alr_center(d) = _alr_forward(_re_mean(d))
+
+function _logpdf_re_chart_static(ks::Tuple, ds::Tuple, re::Symbol, u, ::Type{T}) where {T}
+    if first(ks) === re
+        return convert(T, _logpdf_alr(first(ds), u))
+    end
+    return _logpdf_re_chart_static(Base.tail(ks), Base.tail(ds), re, u, T)
+end
+function _logpdf_re_chart_static(::Tuple{}, ::Tuple{}, re::Symbol, u, ::Type{T}) where {T}
+    throw(ArgumentError("Random effect $(re) not found in distributions NamedTuple."))
+end
+
+@inline function _re_chart_prior_lp(dists, re::Symbol, u, has_anneal::Bool, anneal_sds, ::Type{T}) where {T}
+    if has_anneal && haskey(anneal_sds, re)
+        dist = _saem_apply_anneal_dist(getproperty(dists, re), getfield(anneal_sds, re))
+        return convert(T, _logpdf_alr(dist, u))
+    end
+    return _logpdf_re_chart_static(keys(dists), values(dists), re, u, T)
+end
+
 @inline function _laplace_lhs_unit(n::Int, rng::AbstractRNG)
     n <= 0 && return Float64[]
     u = ((0:(n - 1)) .+ rand(rng, n)) ./ n
@@ -686,9 +723,12 @@ function _laplace_default_b0_impl(
                 ) :
                 tctx.dists[ri][li]
             dist = getproperty(dists, re)
-            start = _re_start_value(dist, get_dim(info), T)
+            start = _is_chart(info) ? T.(_alr_center(dist)) :
+                _re_start_value(dist, get_dim(info), T)
             r = get_ranges(info)[li]
-            if get_is_scalar(info) || get_dim(info) == 1
+            if _is_chart(info)
+                b0[r] .= start
+            elseif get_is_scalar(info) || get_dim(info) == 1
                 b0[first(r)] = start
             else
                 b0[r] .= start
@@ -785,7 +825,10 @@ function _laplace_sample_b0s_impl(
                         )
                     ) ?
                     _laplace_lhs_draws_mvnormal(dist, n, rng, dim) : nothing
-                draws === nothing && (draws = [rand(rng, dist) for _ in 1:n])
+                draws === nothing && (
+                    draws = _is_chart(info) ? [_alr_forward(rand(rng, dist)) for _ in 1:n] :
+                        [rand(rng, dist) for _ in 1:n]
+                )
                 for i in 1:n
                     v = draws[i]
                     if v isa Number
@@ -1187,6 +1230,8 @@ function _re_free_prior_logf(
             r = get_ranges(info)[idx]
             lp = get_is_scalar(info) ?
                 _re_prior_lp(dists, re, b[first(r)], has_anneal, anneal_sds, T_ll) :
+                _is_chart(info) ?
+                _re_chart_prior_lp(dists, re, view(b, r), has_anneal, anneal_sds, T_ll) :
                 _re_prior_lp(dists, re, view(b, r), has_anneal, anneal_sds, T_ll)
             isfinite(lp) || return T_ll(-Inf)
             ll += lp
@@ -4047,7 +4092,7 @@ function _fit_laplace_family(
     inner_opts = _resolve_inner_options(method.inner, dm)
     multistart_opts = _resolve_multistart_options(method.multistart, inner_opts)
 
-    _, batch_infos, const_cache = _build_re_batch_infos(dm, constants_re)
+    _, batch_infos, const_cache = _build_re_chart_batch_infos(dm, constants_re)
     ll_cache = _with_foce(
         build_ll_cache(
             dm; ode_args = ode_args, ode_kwargs = ode_kwargs,
@@ -4392,9 +4437,14 @@ function _fit_laplace_family(
     raw = hasproperty(sol, :original) ? sol.original : sol
     # `sol.u` is the preconditioned offset z, not θ (provenance only — the fitted
     # parameters live in `summary`, and serialization keeps just this vector).
-    result = FrequentistREResult(
-        sol, final_obj, niter, raw, NamedTuple(), ebe_cache.bstar_cache.b_star
+    # EB modes are stored on the natural scale (simplex REs are solved in the ALR chart).
+    eb_modes = ebe_cache.bstar_cache.b_star
+    any(info -> any(_is_chart, get_re_info(info)), batch_infos) && (
+        eb_modes = [
+            _natural_from_chart(batch_infos[bi], eb_modes[bi]) for bi in eachindex(batch_infos)
+        ]
     )
+    result = FrequentistREResult(sol, final_obj, niter, raw, NamedTuple(), eb_modes)
     return FitResult(
         method, result, summary, diagnostics,
         store_data_model ? dm : nothing, args,

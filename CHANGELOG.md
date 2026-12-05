@@ -154,6 +154,18 @@ This release changes the plotting API without deprecation paths:
   of `get_residuals`), between `observable` and `prediction`. Rows without an
   observation, for example in new data, hold `missing`. This applies to every
   `re_mode` and to MCMC/VI fits (#383).
+- `Laplace` and `FOCEI` (and `FOCEI(interaction = false)`) integrate simplex-valued random
+  effects (`MvLogitNormal`, `Dirichlet`) in their additive-log-ratio coordinates
+  `u_k = log(η_k / η_{d+1})`, with the Jacobian of the change of variables in the prior
+  density (#509). Before, the inner problem ran over the `d + 1` natural coordinates,
+  where the density is `-Inf` off the simplex: the objective was not a Laplace
+  approximation (about 14 nats off in a small example), its gradient did not match it,
+  and estimates were biased. Objective values, gradients, estimates and Wald/profile
+  results of such models change. EB modes are still reported on the natural scale and now
+  sum to 1 exactly; this also holds for `empirical_bayes` and for the final EB modes of
+  SAEM and MCEM fits, whose objectives are unchanged. For such a random
+  effect `empirical_bayes_covariance` returns the delta-method covariance on the natural
+  coordinates (rank `d`). Models without simplex random effects are not affected.
 
 ## v0.3.0
 

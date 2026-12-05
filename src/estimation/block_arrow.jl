@@ -51,7 +51,7 @@ function _ba_sub_batch(dm::DataModel, info::REBatchInfo, i::Int, const_cache::RE
             pos += d
             append!(glob, get_ranges(pinfo)[pidx])
         end
-        re_info[ri] = RELevelInfo(_REMap(levels, lti), ranges, reps, d, get_is_scalar(pinfo))
+        re_info[ri] = RELevelInfo(_REMap(levels, lti), ranges, reps, d, get_is_scalar(pinfo), pinfo.nat_dim)
         lidx[ri] = pl
     end
     return REBatchInfo([i], identity.(re_info), pos), glob, lidx

@@ -5,6 +5,7 @@ using NoLimits
 using JLD2
 using OptimizationNLopt
 using FiniteDifferences
+using ForwardDiff
 using LineSearches
 using OptimizationBBO
 using Optimization
@@ -1295,4 +1296,100 @@ end
         @test NoLimits.get_params(res2; scale = :transformed) ==
             NoLimits.get_params(res; scale = :transformed)
     end
+end
+
+# Issue #509: a simplex RE (`MvLogitNormal`, `Dirichlet`) on d + 1 components is integrated
+# in its d additive-log-ratio coordinates. Reference: a Laplace approximation written out in
+# the 1-D logit chart (d = 1), prior density including the change of variables.
+@testset "Laplace/FOCEI integrate simplex random effects in the ALR chart (#509)" begin
+    logistic(z) = 1 / (1 + exp(-z))
+    mu(p, t) = 2.0 * p * exp(-0.3 * t) + (1 - p) * 0.5 * t
+    rng = Xoshiro(314)
+    tt = [0.5, 1.0, 2.0, 4.0]
+    ids = String[]; ts = Float64[]; ys = Float64[]
+    for i in 1:6
+        p = logistic(0.4 + 0.8 * randn(rng))
+        for t in tt
+            push!(ids, "i$i"); push!(ts, t); push!(ys, mu(p, t) + 0.1 * randn(rng))
+        end
+    end
+    df = DataFrame(ID = ids, t = ts, y = ys)
+    groups = [(df.t[df.ID .== id], df.y[df.ID .== id]) for id in unique(df.ID)]
+    loglik(p, t, y, σ) = sum(logpdf(Normal(mu(p, t[q]), σ), y[q]) for q in eachindex(t))
+    d1(g, z) = ForwardDiff.derivative(g, z)
+    d2(g, z) = ForwardDiff.derivative(x -> ForwardDiff.derivative(g, x), z)
+    function chart_laplace(g)
+        z = 0.0
+        for _ in 1:100
+            abs(d1(g, z)) < 1.0e-11 && break
+            z -= d1(g, z) / d2(g, z)
+        end
+        return g(z) + 0.5 * log(2π) - 0.5 * log(-d2(g, z))
+    end
+
+    model_ln = @Model begin
+        @fixedEffects begin
+            m = RealNumber(0.3)
+            s = RealNumber(0.7; scale = :log)
+            σ = RealNumber(0.1; scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @randomEffects begin
+            η = RandomEffect(MvLogitNormal([m], Diagonal([s^2])); column = :ID)
+        end
+        @formulas begin
+            y ~ Normal(2.0 * η[1] * exp(-0.3 * t) + η[2] * 0.5 * t, σ)
+        end
+    end
+    model_dir = @Model begin
+        @fixedEffects begin
+            a1 = RealNumber(3.0; scale = :log)
+            a2 = RealNumber(2.0; scale = :log)
+            σ = RealNumber(0.1; scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @randomEffects begin
+            η = RandomEffect(Dirichlet([a1, a2]); column = :ID)
+        end
+        @formulas begin
+            y ~ Normal(2.0 * η[1] * exp(-0.3 * t) + η[2] * 0.5 * t, σ)
+        end
+    end
+    prior_ln(θ, z) = logpdf(Normal(θ.m, θ.s), z)
+    prior_dir(θ, z) = (p = logistic(z); logpdf(Beta(θ.a1, θ.a2), p) + log(p * (1 - p)))
+    reference(prior, θ) = sum(
+        chart_laplace(z -> prior(θ, z) + loglik(logistic(z), t, y, θ.σ)) for (t, y) in groups
+    )
+
+    dm_ln = DataModel(model_ln, df; primary_id = :ID, time_col = :t)
+    for (dm, prior) in ((dm_ln, prior_ln), (DataModel(model_dir, df; primary_id = :ID, time_col = :t), prior_dir))
+        θ = NoLimits.get_params(dm; scale = :untransformed)
+        ref = reference(prior, θ)
+        @test laplace_marginal(dm, θ) ≈ ref atol = 1.0e-6
+        ctx = build_fit_context(dm)
+        @test laplace_marginal(ctx, θ) ≈ ref atol = 1.0e-6
+        @test NoLimits.objective_and_gradient(NoLimits.Laplace(), ctx, θ)[1] ≈ ref atol = 1.0e-6
+        eb = empirical_bayes(dm, θ)
+        @test all(b -> length(b) == 2 && all(>(0), b) && abs(sum(b) - 1) < 1.0e-12, eb)
+        Σ = empirical_bayes_covariance(dm, θ, eb)
+        @test all(S -> size(S) == (2, 2) && S[1, 1] > 0 && maximum(abs, sum(S; dims = 2)) < 1.0e-12, Σ)
+        for method in (NoLimits.Laplace(), NoLimits.FOCEI(), NoLimits.FOCEI(; interaction = false))
+            obj(x) = NoLimits.objective_and_gradient(method, dm, ComponentArray(x, getaxes(θ)))[1]
+            v, g = NoLimits.objective_and_gradient(method, dm, θ)
+            method isa NoLimits.Laplace && @test v ≈ ref atol = 1.0e-6
+            fd = FiniteDifferences.grad(FiniteDifferences.central_fdm(5, 1), obj, collect(θ))[1]
+            @test isapprox(collect(g), fd; rtol = 1.0e-4)
+        end
+    end
+
+    res = fit_model(dm_ln, NoLimits.Laplace(); serialization = SciMLBase.EnsembleSerial())
+    θ̂ = NoLimits.get_params(res; scale = :untransformed)
+    @test -NoLimits.get_objective(res) ≈ reference(prior_ln, θ̂) atol = 1.0e-5
+    @test all(b -> length(b) == 2 && abs(sum(b) - 1) < 1.0e-12, res.result.eb_modes)
+    re = get_random_effects(res)
+    @test nrow(re.η) == 6
 end

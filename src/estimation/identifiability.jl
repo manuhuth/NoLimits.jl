@@ -554,7 +554,7 @@ function _build_laplace_objective(
         atol::Real = 1.0e-8,
         rtol::Real = sqrt(eps(Float64))
     )
-    _, batch_infos, const_cache = _build_re_batch_infos(dm, constants_re)
+    _, batch_infos, const_cache = _build_re_chart_batch_infos(dm, constants_re)
     ll_cache = _with_foce(
         build_ll_cache(
             dm; ode_args = ode_args, ode_kwargs = ode_kwargs,
