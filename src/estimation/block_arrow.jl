@@ -425,10 +425,10 @@ end
 
 # `_laplace_grad_batch` (one-pass trace-gradient branch) on a structured batch. Returns
 # `nothing` when a sub-batch has no one-pass derivatives; the caller then takes the dense
-# path.
+# path. `kink`: the active kinks of the mode (`_kink_active_set`), or nothing.
 function _ba_grad_batch(
         st::_BAStructure, dm::DataModel, θ::ComponentArray, b, const_cache, cache, pool,
-        bi::Int; hmode::_HessMode = _ExactHess(), bstar_cache = nothing
+        bi::Int; hmode::_HessMode = _ExactHess(), bstar_cache = nothing, kink = nothing
     )
     n = length(st.subs)
     nb, nθ = length(b), length(θ)
@@ -485,6 +485,14 @@ function _ba_grad_batch(
         gld_θ .-= d.Jθ' * w
         @views gld_b[m] .-= d.Jb' * w
     end
+    # a mode at a kink: active-set derivative (laplace_kink.jl), as on the dense path
+    ksens = kink === nothing ? nothing :
+        _ba_kink_sensitivity(st, dm, θ, b, const_cache, cache, pool, kink)
+    if ksens !== nothing
+        _laplace_store_predictor!(bstar_cache, bi, θ, b, ksens.dbdθ)
+        grad = ksens.grad_logf .- 0.5 .* (gld_θ .+ vec(gld_b' * ksens.dbdθ))
+        return (logf = logf, logdet = F.logdet, grad = ComponentArray(grad, axs))
+    end
     # db*/dθ needs the exact Hessian (see `_laplace_grad_batch`)
     Fb = F
     if !(hmode isa ExactHessianCurvature)
@@ -496,6 +504,91 @@ function _ba_grad_batch(
     corr = vec(gld_b' * dbdθ)
     grad = grad_logf .- 0.5 .* (gld_θ .+ corr)
     return (logf = logf, logdet = F.logdet, grad = ComponentArray(grad, axs))
+end
+
+# `_kink_sensitivity` on a structured (block-arrow) batch at a Float64 θ: the branch
+# quantities are sums of per-individual terms (each active observation belongs to one
+# individual), taken on the single-individual sub-batches and assembled. `nothing`: no
+# result (the caller keeps the smooth formula, as the dense path does). Batches with modes
+# held on an edge take `_edge_grad_batch`, so `ks` has no edge rows here.
+function _ba_kink_sensitivity(
+        st::_BAStructure, dm::DataModel, θ::ComponentArray, b,
+        const_cache::REConstantsCache, cache::_LLCache, pool, ks::_KinkSet
+    )
+    steps = _kink_steps(ks)
+    steps === nothing && return nothing
+    _, u, p, t = steps
+    # active observation r -> individual k and its position in the sub-batch
+    n = length(st.subs)
+    offs = cumsum(vcat(0, [length(_focei_obs_values_batch(dm, sub, cache)) for sub in st.subs]))
+    rows = [Int[] for _ in 1:n]
+    lsel = [Int[] for _ in 1:n]
+    for (r, j) in enumerate(ks.sel)
+        k = searchsortedlast(offs, j - 1)
+        1 <= k <= n || return nothing
+        push!(rows[k], r)
+        push!(lsel[k], j - offs[k])
+    end
+    # kinks of each individual, on its sub-batch (the residuals and J are not read there)
+    subks = [_KinkSet(ks.ys[rows[k]], lsel[k], Float64[], zeros(0, 0)) for k in 1:n]
+    s1 = _ba_kink_branch(st, dm, θ, b .- p .+ t .* u, const_cache, cache, pool, ks, rows, subks)
+    s1 === nothing && return nothing
+    s2 = _ba_kink_branch(st, dm, θ, b .- p .+ (2t) .* u, const_cache, cache, pool, ks, rows, subks)
+    s2 === nothing && return nothing
+    return (
+        grad_logf = 2 .* s1.grad_logf .- s2.grad_logf, dbdθ = 2 .* s1.dbdθ .- s2.dbdθ,
+    )
+end
+
+# `_kink_branch_sensitivity` assembled from the sub-batches of `st`.
+function _ba_kink_branch(
+        st::_BAStructure, dm::DataModel, θ::ComponentArray, b,
+        const_cache::REConstantsCache, cache::_LLCache, pool, ks::_KinkSet, rows, subks
+    )
+    nθ, nb, m = length(θ), length(b), length(ks.sel)
+    n = length(st.subs)
+    gs = Vector{Vector{Float64}}(undef, n)
+    Jcs = Vector{Matrix{Float64}}(undef, n)
+    _ba_foreach(n, cache, pool) do k, c
+        gs[k], Jcs[k] = _kink_first_order(
+            dm, st.subs[k], θ, b[st.maps[k]], const_cache, c, subks[k]
+        )
+    end
+    gθ = zeros(nθ)
+    gb = zeros(nb)
+    Cθ = zeros(m, nθ)
+    J = zeros(m, nb)
+    for k in 1:n
+        (all(isfinite, gs[k]) && all(isfinite, Jcs[k])) || return nothing
+        mp = st.maps[k]
+        gθ .+= view(gs[k], 1:nθ)
+        view(gb, mp) .+= view(gs[k], (nθ + 1):length(gs[k]))
+        for (q, r) in enumerate(rows[k])
+            Cθ[r, :] .= view(Jcs[k], q, 1:nθ)
+            J[r, mp] .= view(Jcs[k], q, (nθ + 1):size(Jcs[k], 2))
+        end
+    end
+    W = zeros(nb, nb)
+    C = zeros(nb, nθ)
+    if m < nb
+        Fν = lu(J * transpose(J); check = false)
+        issuccess(Fν) || return nothing
+        ν = Fν \ (-(J * gb))
+        Ms = Vector{Matrix{Float64}}(undef, n)
+        _ba_foreach(n, cache, pool) do k, c
+            Ms[k] = _kink_second_order(
+                dm, st.subs[k], θ, b[st.maps[k]], const_cache, c, subks[k], ν[rows[k]]
+            )
+        end
+        for k in 1:n
+            all(isfinite, Ms[k]) || return nothing
+            mp = st.maps[k]
+            view(C, mp, :) .+= view(Ms[k], :, 1:nθ)
+            view(W, mp, mp) .+= view(Ms[k], :, (nθ + 1):size(Ms[k], 2))
+        end
+        W = (W .+ transpose(W)) ./ 2
+    end
+    return _kink_kkt(gθ, gb, Cθ, J, W, C, ks)
 end
 
 # Inner mode solve of a structured batch with an Optimization.jl optimizer (any inner

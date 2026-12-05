@@ -86,6 +86,10 @@ This release changes the plotting API without deprecation paths:
   is not zero there, so the warning "do not satisfy the EBE gradient tolerance" and the
   final-EBE rescue multistart fired for correct modes; they now fire only for a mode that
   is not stationary on its kinks.
+- Batches of nested random effects whose modes lie on kinks of a `Distributions.Laplace`
+  outcome take the structured per-individual gradient path of `Laplace` and `FOCEI`
+  instead of the dense one (#510); on a two-level example the gradient is 3 to 24 times
+  faster. Values are unchanged.
 - `get_re_indices(dm, i::Int)` looks `i` up as a primary-id value first and as a
   position only otherwise, as `get_individual` does (#488).
 - `simulate_data` uses eager interpolants for lazy Vern solvers on dense solves with

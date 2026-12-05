@@ -3654,13 +3654,13 @@ function _laplace_grad_term(
         res === nothing || return res
     end
     st = _ba_get(ebe_cache, bi, info)
+    # a mode at a kink: active-set derivative (laplace_kink.jl)
     kink = _kink_detect!(ebe_cache, bi, dm, info, θ, b, const_cache, cache)
-    # a mode at a kink takes the dense path (active-set derivative, laplace_kink.jl)
-    if st !== nothing && kink === nothing && eltype(θ) === Float64 &&
+    if st !== nothing && eltype(θ) === Float64 &&
             hessian.use_trace_logdet_grad && !hessian.use_hutchinson
         res = _ba_grad_batch(
             st, dm, θ, b, const_cache, cache, pool, bi;
-            hmode = hmode, bstar_cache = ebe_cache.bstar_cache
+            hmode = hmode, bstar_cache = ebe_cache.bstar_cache, kink = kink
         )
         res === nothing || return res
     end

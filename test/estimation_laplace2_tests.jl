@@ -251,6 +251,27 @@ const _LAPLACE_OUTCOME_MODEL2 = @Model begin
     end
 end
 
+# Nested random effects (site, individual): a site batch is block-arrow structured.
+const _LAPLACE_OUTCOME_MODEL3 = @Model begin
+    @fixedEffects begin
+        a = RealNumber(1.0)
+        β = RealNumber(-0.2)
+        s = RealNumber(0.4, scale = :log)
+        ωs = RealNumber(0.5, scale = :log)
+        ωi = RealNumber(0.6, scale = :log)
+    end
+    @covariates begin
+        t = Covariate()
+    end
+    @randomEffects begin
+        ηs = RandomEffect(Normal(0.0, ωs); column = :SITE)
+        ηi = RandomEffect(Normal(0.0, ωi); column = :ID)
+    end
+    @formulas begin
+        y ~ Distributions.Laplace(a + ηs + ηi + β * t, s)
+    end
+end
+
 @testset "Outer gradient with EB modes at a kink of a Laplace outcome (#510)" begin
     fdm = central_fdm(5, 1; max_range = 1.0e-4)
     # scalar random effect: every mode at a kink is fully pinned
@@ -346,6 +367,38 @@ end
         dmn, infos_n[1], NoLimits.get_params(dmn; scale = :untransformed),
         zeros(NoLimits.get_n_b(infos_n[1])), cc_n, NoLimits.build_ll_cache(dmn; force_saveat = true)
     ) == (Int8(0), nothing)
+
+    # structured (block-arrow) batches with active kinks: the per-individual path gives the
+    # gradient of the dense one
+    rng = Xoshiro(511)
+    nsite, nper, nobs = 2, 4, 4
+    ids = repeat(1:(nsite * nper), inner = nobs)
+    sites = (ids .- 1) .÷ nper .+ 1
+    ts = repeat(collect(0.0:(nobs - 1)), nsite * nper)
+    es, ei = 0.5 .* randn(rng, nsite), 0.6 .* randn(rng, nsite * nper)
+    y = [rand(rng, Distributions.Laplace(1.0 + es[sites[r]] + ei[ids[r]] - 0.2 * ts[r], 0.4)) for r in eachindex(ids)]
+    dm = DataModel(
+        _LAPLACE_OUTCOME_MODEL3, DataFrame(ID = ids, SITE = sites, t = ts, y = y);
+        primary_id = :ID, time_col = :t
+    )
+    θ = NoLimits.get_params(dm; scale = :untransformed)
+    inner = NoLimits._resolve_inner_options(NoLimits.FOCEI().inner, dm)
+    _, infos, cc = NoLimits._build_re_batch_infos(dm, NamedTuple())
+    llc = NoLimits.build_ll_cache(dm; force_saveat = true)
+    ebe = NoLimits._init_laplace_eval_cache(length(infos), Float64)
+    bs = NoLimits._laplace_get_bstar!(
+        ebe, dm, infos, θ, cc, llc; optimizer = inner.optimizer, optim_kwargs = inner.kwargs,
+        adtype = inner.adtype, grad_tol = inner.grad_tol, serialization = NoLimits.EnsembleSerial()
+    )
+    for bi in eachindex(infos), hm in (NoLimits._FOCEIHess(true), NoLimits._ExactHess())
+        st = NoLimits._ba_structure(dm, infos[bi], cc)
+        ks = NoLimits._kink_active_set(dm, infos[bi], θ, bs[bi], cc, llc)[2]
+        @test st !== nothing && ks !== nothing
+        rs = NoLimits._ba_grad_batch(st, dm, θ, bs[bi], cc, llc, nothing, bi; hmode = hm, kink = ks)
+        rd = NoLimits._laplace_grad_batch(dm, infos[bi], θ, bs[bi], cc, llc, nothing, bi; hmode = hm)
+        @test rs.logf ≈ rd.logf rtol = 1.0e-12
+        @test collect(rs.grad) ≈ collect(rd.grad) rtol = 1.0e-8
+    end
 end
 
 const _LAPLACE_OUTCOME_EDGE_MODEL = @Model begin
