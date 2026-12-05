@@ -420,10 +420,10 @@ end
 
 Laplace-approximate marginal log-likelihood
 `log p(y | θ) ≈ log f(b*) + ½·n_b·log(2π) − ½·log det(−H)`. The batch form uses a supplied mode
-`b_star`; the population form finds the modes and sums over batches. A mode with coordinates
-exactly on the support edge of a bounded univariate random effect gets the one-sided
-correction of the `Laplace` objective (see the Laplace documentation); the population form
-solves such modes on the edge. For a θ-gradient of the
+`b_star`; the population form finds the modes and sums over batches. A mode on or near the
+support edge of a bounded univariate random effect gets the one-sided term of the `Laplace`
+objective (see the Laplace documentation); the population form solves modes that are pushed
+against an edge on the edge. For a θ-gradient of the
 marginal use [`laplace_marginal_gradient`](@ref) (the Laplace fit's analytic envelope +
 trace-estimator gradient); naive AD through the recomputed mode is not supported.
 For a model without random effects the population forms (here, in [`ghq_marginal`](@ref),
@@ -437,8 +437,12 @@ function laplace_marginal(
         max_tries::Int = 6, adaptive::Bool = false, scale_factor = 0.0
     )
     c = _dev_ll_cache(dm, cache, curvature)
-    act = _edge_possible(dm) ? _edge_active(dm, batch, θ, b_star, c) : nothing
-    logf, logdet_negH = if act === nothing
+    r = _edge_possible(dm) ? _edge_obj_term(
+            dm, batch, θ, b_star, const_cache, c, 1;
+            hessian = (; jitter, max_tries, growth = 10.0, adaptive, scale_factor),
+            hmode = curvature
+        ) : nothing
+    logf, logdet_negH = if r === nothing
         lf = _laplace_logf_batch(dm, batch, θ, b_star, const_cache, c)
         ld, _, _ = _laplace_logdet_negH(
             dm, batch, θ, b_star, const_cache, c, nothing, 1;
@@ -447,11 +451,6 @@ function laplace_marginal(
         )
         (lf, ld)
     else
-        r = _edge_obj_term(
-            dm, batch, θ, b_star, const_cache, c, 1, act[1], act[2];
-            hessian = (; jitter, max_tries, growth = 10.0, adaptive, scale_factor),
-            hmode = curvature
-        )
         (r.logf, r.logdet)
     end
     # `_laplace_logdet_negH` already returns Inf for a degenerate or non-factorizable -H,
@@ -537,17 +536,19 @@ function laplace_marginal_gradient(
         hutchinson_n::Int = 8, rng::AbstractRNG = _default_rng()
     )
     c = _dev_ll_cache(dm, cache, curvature)
-    act = _edge_possible(dm) ? _edge_active(dm, batch, θ, b_star, c) : nothing
-    res = act === nothing ? _laplace_grad_batch(
+    res = _edge_possible(dm) ? _edge_grad_batch(
+            dm, batch, θ, b_star, const_cache, c, 1;
+            hessian = (; jitter, max_tries, growth, adaptive, scale_factor), hmode = curvature
+        ) : nothing
+    res === nothing && (
+        res = _laplace_grad_batch(
             dm, batch, θ, b_star, const_cache, c, nothing, 1;
             jitter = jitter, max_tries = max_tries, growth = growth, adaptive = adaptive,
             scale_factor = scale_factor, use_trace_logdet_grad = use_trace_logdet_grad,
             use_hutchinson = use_hutchinson, hutchinson_n = hutchinson_n, rng = rng,
             hmode = curvature
-        ) : _edge_grad_batch(
-            dm, batch, θ, b_star, const_cache, c, 1, act[1], act[2];
-            hessian = (; jitter, max_tries, growth, adaptive, scale_factor), hmode = curvature
         )
+    )
     if isinf(res.logdet)
         @warn "laplace_marginal_gradient: the Laplace expansion is invalid at b* (-H " *
             "degenerate or not factorizable; b* may not be a true mode). Returning -Inf."

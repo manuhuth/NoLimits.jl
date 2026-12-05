@@ -1297,10 +1297,11 @@ end
     end
 end
 
-# #525: EB modes on the support edge of a bounded random effect get the one-sided Laplace
-# term. The integrand of this model is Gaussian on η >= 0, so the marginal is known in
-# closed form: per individual exact_i = (Gaussian integral over R) * Φ(z_i), with z_i the
-# standardized distance of the unconstrained mode from the edge (z_i <= 0: edge mode).
+# #525: near the support edge of a bounded random effect the Laplace term integrates the
+# Gaussian expansion over the support side of the edge only. The integrand of this model is
+# Gaussian on η >= 0, so the one-sided value is the exact marginal, per individual
+# (Gaussian integral over R) * Φ(z_i) with z_i the standardized distance of the
+# unconstrained mode from the edge (z_i <= 0: the EB mode is on the edge).
 @testset "one-sided Laplace at support-edge modes (#525)" begin
     model = @Model begin
         @fixedEffects begin
@@ -1325,38 +1326,35 @@ end
     df = DataFrame(ID = ids, t = repeat(collect(1.0:nt), N), y = y)
     dm = DataModel(model, df; primary_id = :ID, time_col = :t)
     ys = [y[ids .== id] for id in unique(ids)]
-    # (exact log marginal, value of the edge approximation, number of edge modes)
+    # (exact log marginal, number of edge modes)
     function reference(a, λ, σ)
-        ex, ap, ne = 0.0, 0.0, 0
+        ex, ne = 0.0, 0
         for yi in ys
             n = length(yi)
             r = yi .- a
             P = n / σ^2
             z = (sum(r) / σ^2 - 1 / λ) / sqrt(P)
-            e = -n / 2 * log(2π * σ^2) - sum(abs2, r) / (2σ^2) - log(λ) + log(2π / P) / 2 +
+            ex += -n / 2 * log(2π * σ^2) - sum(abs2, r) / (2σ^2) - log(λ) + log(2π / P) / 2 +
                 z^2 / 2 + logcdf(Normal(), z)
-            ex += e
-            ap += e - logcdf(Normal(), abs(z))
             ne += z <= 0
         end
-        return ex, ap, ne
+        return ex, ne
     end
     θ0 = NoLimits.get_params(dm; scale = :untransformed)
     for method in (NoLimits.Laplace(), NoLimits.FOCEI()), λ in (0.6, 0.01)
         θ = ComponentArray([θ0.a, λ, θ0.σ], getaxes(θ0))
         v, g = NoLimits.objective_and_gradient(method, dm, θ)
-        ex, ap, ne = reference(θ.a, θ.λ, θ.σ)
-        @test 0 < ne
-        @test isapprox(v, ap; atol = 1.0e-6)
-        # all modes far out on the edge: the half-line Gaussian integral, here exact
-        λ == 0.01 && @test ne == N && isapprox(v, ex; atol = 1.0e-6)
+        ex, ne = reference(θ.a, θ.λ, θ.σ)
+        # λ = 0.6: edge and interior modes; λ = 0.01: every mode on the edge
+        @test λ == 0.01 ? ne == N : 0 < ne < N
+        @test isapprox(v, ex; atol = 1.0e-6)
         gfd = map(1:3) do i
             h = 1.0e-6
             tp = collect(θ)
             tm = collect(θ)
             tp[i] += h
             tm[i] -= h
-            (reference(tp...)[2] - reference(tm...)[2]) / (2h)
+            (reference(tp...)[1] - reference(tm...)[1]) / (2h)
         end
         @test isapprox(collect(g), gfd; rtol = 1.0e-5, atol = 1.0e-5)
     end
@@ -1367,5 +1365,11 @@ end
     θ̂ = NoLimits.get_params(res; scale = :untransformed)
     @test 0.05 < θ̂.λ < 1.5
     @test NoLimits.get_converged(res)
-    @test isapprox(-NoLimits.get_objective(res), reference(θ̂.a, θ̂.λ, θ̂.σ)[2]; atol = 1.0e-5)
+    @test isapprox(-NoLimits.get_objective(res), reference(θ̂.a, θ̂.λ, θ̂.σ)[1]; atol = 1.0e-5)
+    # no local improvement of the exact log marginal around the estimate
+    for i in 1:3, s in (-1.0e-3, 1.0e-3)
+        θs = collect(θ̂)
+        θs[i] += s
+        @test reference(θs...)[1] <= reference(θ̂.a, θ̂.λ, θ̂.σ)[1] + 1.0e-6
+    end
 end

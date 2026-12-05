@@ -3457,11 +3457,15 @@ function _laplace_grad_term(
         pool; hessian::LaplaceHessianOptions, rng::AbstractRNG, hmode::_HessMode,
         use_cache::Bool
     )
-    act = ebe_cache.edge ? _edge_active(dm, info, θ, b, cache) : nothing
-    act === nothing || return _edge_grad_batch(
-        dm, info, θ, b, const_cache, cache, bi, act[1], act[2];
-        hessian = hessian, hmode = hmode, bstar_cache = ebe_cache.bstar_cache
-    )
+    # one-sided term near a support edge of a bounded random effect (laplace_edge.jl)
+    if ebe_cache.edge
+        res = _edge_grad_batch(
+            dm, info, θ, b, const_cache, cache, bi;
+            hessian = hessian, hmode = hmode, bstar_cache = ebe_cache.bstar_cache,
+            hess_cache = ebe_cache.hess_cache, use_cache = use_cache && eltype(θ) === Float64
+        )
+        res === nothing || return res
+    end
     st = _ba_get(ebe_cache, bi, info)
     if st !== nothing && eltype(θ) === Float64 && hessian.use_trace_logdet_grad &&
             !hessian.use_hutchinson
@@ -3496,11 +3500,14 @@ function _laplace_obj_term(
         const_cache::REConstantsCache, cache::_LLCache, ebe_cache::_LaplaceCache, bi::Int,
         pool, ad_cache; hessian::LaplaceHessianOptions, hmode::_HessMode, use_cache::Bool
     )
-    act = ebe_cache.edge ? _edge_active(dm, info, θ, b, cache) : nothing
-    act === nothing || return _edge_obj_term(
-        dm, info, θ, b, const_cache, cache, bi, act[1], act[2];
-        hessian = hessian, hmode = hmode
-    )
+    # one-sided term near a support edge of a bounded random effect (laplace_edge.jl)
+    if ebe_cache.edge
+        r = _edge_obj_term(
+            dm, info, θ, b, const_cache, cache, bi; hessian = hessian, hmode = hmode,
+            hess_cache = ebe_cache.hess_cache, use_cache = use_cache, ad_cache = ad_cache
+        )
+        r === nothing || return r
+    end
     st = _ba_get(ebe_cache, bi, info)
     if st !== nothing && eltype(θ) === Float64
         return _ba_objective_batch(st, dm, θ, b, const_cache, cache, pool, hmode)

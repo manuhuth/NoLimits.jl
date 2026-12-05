@@ -69,7 +69,7 @@ The supported families are:
 - Requires a model with random effects.
 - Requires at least one free fixed effect.
 - The outcome distribution must be one of the supported families above.
-- EB modes on the support edge of a bounded univariate random effect (for example
+- EB modes on or near the support edge of a bounded univariate random effect (for example
   `Exponential` or a `truncated` distribution) use the one-sided approximation described
   under [Modes on the Support Edge](laplace.md#Modes-on-the-Support-Edge), with the FOCEI
   curvature in place of the exact Hessian.
