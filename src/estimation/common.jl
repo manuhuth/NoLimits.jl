@@ -1480,6 +1480,28 @@ const _resolve_optim_bounds = resolve_optimizer_bounds
 # A too-large first step is recoverable (the optimizer shrinks it); a too-small one is not.
 # Fixed effects the model itself exponentiates (`cl = exp(tcl + η)`, the standard PK
 # idiom): log-scale by convention even though the declared block is `:identity`, so their
+# The box the optimizer searched, by name on the transformed scale, stored on the fit as
+# `fit_bounds` so that compute_uq uses the fit's own domain (#507). The fit's free set can
+# differ from the one UQ rebuilds (Pooled auto-freeze). Parameters outside `free_names` keep
+# the declared bounds (none under `ignore_model_bounds`).
+function _fit_bounds_by_name(fe, free_names, lb, ub, use_bounds::Bool, ignore_model_bounds::Bool)
+    lower_t, upper_t = get_bounds_transformed(fe)
+    side = function (decl, v, inf)
+        out = ComponentArray(
+            ignore_model_bounds ? fill(inf, length(decl)) : Float64.(collect(decl)), getaxes(decl)
+        )
+        free = ComponentArray(
+            use_bounds ? Float64.(collect(v)) : fill(inf, length(v)),
+            getaxes(_ca_subset(decl, free_names))
+        )
+        for n in free_names
+            setproperty!(out, n, getproperty(free, n))
+        end
+        return out
+    end
+    return (; lb = side(lower_t, lb, -Inf), ub = side(upper_t, ub, Inf))
+end
+
 # natural step is 1 — this is nlmixr2 assigning `scaleC = 1` to "parameters in an
 # exponential", read off our stored model source instead of their parsed model.
 # ponytail: `exp` only. nlmixr2 also special-cases powers, boxCox/yeoJohnson, factorials

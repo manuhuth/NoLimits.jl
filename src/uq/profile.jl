@@ -124,11 +124,19 @@ end
 # model box (#340). Methods without those options keep the model bounds. The bound is
 # resolved as the fit resolved it: a NamedTuple/ComponentArray names only some parameters,
 # and a plain vector is ordered over the fit's free parameters (fit-time `constants`), which
-# can differ from the UQ free set.
+# can differ from the UQ free set. Fits that store the box their optimizer searched
+# (`fit_bounds`, by name on the transformed scale) are read from it instead (#507).
 function _profile_effective_bounds(
         fe, method, free_names, lb_full, ub_full;
-        fit_constants = NamedTuple()
+        fit_constants = NamedTuple(), fit_bounds = nothing
     )
+    if fit_bounds !== nothing
+        names = collect(free_names)
+        return (
+            _coords_on_transformed_layout(fe, fit_bounds.lb, names; natural = false),
+            _coords_on_transformed_layout(fe, fit_bounds.ub, names; natural = false),
+        )
+    end
     (hasproperty(method, :lb) && hasproperty(method, :ub)) || return (lb_full, ub_full)
     n = length(lb_full)
     ignore = hasproperty(method, :ignore_model_bounds) && method.ignore_model_bounds
@@ -146,7 +154,11 @@ function _profile_effective_bounds(
             v = collect(bound)
             fit_free = [k for k in names_all if !(fit_constants isa NamedTuple && haskey(fit_constants, k))]
             layout = findfirst(ns -> length(_ca_subset(base, ns)) == length(v), (fit_free, names_all))
-            layout === nothing && return length(v) == n ? Float64.(v) : fallback
+            layout === nothing && throw(
+                ArgumentError(
+                    "compute_uq: the fit's plain-vector lb/ub has $(length(v)) entries, which matches neither the fit's free parameter coordinates ($(length(_ca_subset(base, fit_free)))) nor all fixed-effect coordinates ($(length(base))), so its entries cannot be assigned to parameters. Refit with lb/ub given as a NamedTuple by parameter name."
+                )
+            )
             ns = (fit_free, names_all)[layout]
             sub = ComponentArray(Float64.(v), getaxes(_ca_subset(base, ns)))
             for k in ns
@@ -433,7 +445,8 @@ function _compute_uq_profile(
         fe, get_method(res), free_names,
         _coords_on_transformed_layout(fe, lower_t, free_names; natural = false),
         _coords_on_transformed_layout(fe, upper_t, free_names; natural = false);
-        fit_constants = _fit_kw(res, :constants, NamedTuple())
+        fit_constants = _fit_kw(res, :constants, NamedTuple()),
+        fit_bounds = _fit_kw(res, :fit_bounds, nothing)
     )
     lb_coords = lb_full[active_idx]
     ub_coords = ub_full[active_idx]

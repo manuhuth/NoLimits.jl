@@ -525,6 +525,15 @@ end
         NoLimits.get_params(r_nt; scale = :untransformed).μ atol = 1.0e-6
     @test fit_model(dm, NoLimits.Pooled(; lb = fill(-8.0, 2), ub = fill(8.0, 2)); ser...) isa FitResult
 
+    # The fit stores the box it searched, so Wald UQ sees a binding pre-freeze vector bound
+    # also with user constants (it fell back to the declared bounds, at_bound = []) (#507).
+    r_vb = fit_model(dm, NoLimits.Pooled(; ub = [0.5, 8.0]); constants = (; σ = 0.1), ser...)
+    @test NoLimits.get_params(r_vb; scale = :untransformed).μ ≈ 0.5 atol = 1.0e-6
+    @test :ω in NoLimits.get_notes(r_vb).frozen_dispersion
+    @test NoLimits.get_fit_kwargs(r_vb).fit_bounds.ub.μ ≈ 0.5
+    uq_vb = compute_uq(r_vb; n_draws = 20, ser...)
+    @test NoLimits.get_uq_diagnostics(uq_vb).at_bound == [:μ]
+
     # a likelihood that is never finite returns the start with a warning
     df_bad = copy(df)
     df_bad.y[1] = 1.0e200

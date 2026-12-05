@@ -259,7 +259,7 @@ end
 
 const _SAVED_FIT_KW_KEYS = (
     :constants, :constants_re, :penalty, :ode_args, :ode_kwargs, :theta_0_untransformed,
-    :had_extra_objective, :data_fingerprint, :foce,
+    :had_extra_objective, :data_fingerprint, :foce, :fit_bounds,
 )
 
 function _strip_fit_kwargs(kw::NamedTuple)

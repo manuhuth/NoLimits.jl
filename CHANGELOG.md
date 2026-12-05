@@ -155,6 +155,17 @@ This release changes the plotting API without deprecation paths:
   observation, for example in new data, hold `missing`. This applies to every
   `re_mode` and to MCMC/VI fits (#383).
 
+- Fits store the box their optimizer searched (`fit_bounds`, by name on the transformed
+  scale; MLE, MAP, Pooled, PooledMap, Laplace, FOCEI, GHQuadrature, VEM), and Wald and
+  profile UQ use it (#507). A Pooled plain-vector `lb`/`ub` with one entry per
+  fixed effect not fixed by `constants` (auto-frozen ones included) is mapped by name, and
+  UQ no longer replaces it by the declared bounds without notice. Where a stored fit has
+  no `fit_bounds` and its plain-vector bound cannot be assigned to parameters,
+  `compute_uq` raises an `ArgumentError`.
+- Pooled and PooledMap keep a random-effect dispersion parameter free when `penalty` or
+  `extra_objective` depends on it (#507); the `pooled_init` pre-fit still freezes on the
+  data term alone. Pooled and VEM warn when the objective was never finite.
+
 ## v0.3.0
 
 ### Breaking

@@ -1226,7 +1226,7 @@ function _fit_pooled(
     θ_round_u = θ0_u
     unfrozen_postfit = Symbol[]
     postfit_violations = Symbol[]
-    local sol, θ_hat_t, θ_hat_u, merged_constants
+    local sol, θ_hat_t, θ_hat_u, merged_constants, fit_bounds
     for round in 1:max_rounds
         auto_constants = NamedTuple(
             n => getproperty(θ0_u, n)
@@ -1239,7 +1239,7 @@ function _fit_pooled(
                 "distribution parameters with no likelihood contribution). Add at " *
                 "least one fixed effect in @formulas or @DifferentialEquation."
         )
-        sol, θ_hat_t, θ_hat_u = _pooled_solve(
+        sol, θ_hat_t, θ_hat_u, fit_bounds = _pooled_solve(
             dm, method, θ_round_u, merged_constants,
             penalty, add_term, cache, serialization,
             strategies, re_dist_syms, fe,
@@ -1318,6 +1318,7 @@ function _fit_pooled(
         theta_0_untransformed = theta_0_untransformed,
         store_data_model = store_data_model,
         extra_objective = extra_objective,
+        fit_bounds = fit_bounds,
     )
     return FitResult(
         method, result, summary, diag,
@@ -1392,6 +1393,7 @@ function _pooled_solve(
         ignore_model_bounds = method.ignore_model_bounds, emit_info = info_bounds,
         method_label = string(nameof(typeof(method)))
     )
+    fit_bounds = _fit_bounds_by_name(fe, free_names, lb, ub, use_bounds, method.ignore_model_bounds)
     z0 = _z_from_θt(θ0_init)
     lb_z = _z_from_θt(lb)
     ub_z = _z_from_θt(ub)
@@ -1411,7 +1413,7 @@ function _pooled_solve(
         setproperty!(θ_hat_t, name, getproperty(θ_hat_t_free, name))
     end
     θ_hat_u = inv_transform(θ_hat_t)
-    return sol, θ_hat_t, θ_hat_u
+    return sol, θ_hat_t, θ_hat_u, fit_bounds
 end
 
 # ─── pooled warm-start initialization (fit_model's pooled_init option) ────────────

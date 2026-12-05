@@ -223,14 +223,15 @@ end
 # unconstrained objective, so the Wald interval ignores the bound and is not valid.
 function _wald_at_bound(
         fe, method, free_names, active_idx, active_names, est_t, se_t,
-        fit_constants = NamedTuple()
+        fit_constants = NamedTuple(), fit_bounds = nothing
     )
     lower_t, upper_t = get_bounds_transformed(fe)
     lo_full = _coords_on_transformed_layout(fe, lower_t, free_names; natural = false)
     hi_full = _coords_on_transformed_layout(fe, upper_t, free_names; natural = false)
     # the fit's own lb/ub, as for the profile scan (#340)
     lo_full, hi_full = _profile_effective_bounds(
-        fe, method, free_names, lo_full, hi_full; fit_constants = fit_constants
+        fe, method, free_names, lo_full, hi_full;
+        fit_constants = fit_constants, fit_bounds = fit_bounds
     )
     lo = lo_full[active_idx]
     hi = hi_full[active_idx]
@@ -254,7 +255,7 @@ function _finalize_wald_uqresult(
         fe, θ_hat_t, θ_hat_u, free_names, active_idx,
         active_names, active_kinds, θu_from_active, Vt_raw, backend_used, vcov,
         pseudo_inverse, n_draws, level, rng, method_sym, extra_diag, weighted::Bool = false;
-        method = nothing, fit_constants = NamedTuple()
+        method = nothing, fit_constants = NamedTuple(), fit_bounds = nothing
     )
     Vt, vcov_diag = _project_psd_covariance(
         Vt_raw; fallbacks = _wald_fallback_methods(method_sym, weighted)
@@ -333,7 +334,7 @@ function _finalize_wald_uqresult(
     Vn_use = _cov_from_draws(all(Vn_rows) ? Vn_src : Vn_src[Vn_rows, :])
     Vn_use = _wald_closed_form_natural_vcov(Vn_use, est_t, Vt, active_kinds)
     at_boundary = _wald_support_boundary!(Vn_use, se_t, active_kinds, active_names)
-    at_bound = _wald_at_bound(fe, method, free_names, active_idx, active_names, est_t, se_t, fit_constants)
+    at_bound = _wald_at_bound(fe, method, free_names, active_idx, active_names, est_t, se_t, fit_constants, fit_bounds)
     # Fewer than two usable draws leaves the sampled moments undefined. The closed forms
     # above still fill the :identity and :log coordinates exactly; the rest would read as
     # zero uncertainty, which is a lack of samples, not certainty (#338).
@@ -604,7 +605,8 @@ function _compute_uq_wald_no_re(
         active_names, active_kinds, _θu_from_active, Vt_raw, backend_used, vcov,
         pseudo_inverse, n_draws, level, rng, _method_symbol(method), meat_diag,
         _has_likelihood_weights(dm); method = method,
-        fit_constants = _fit_kw(res, :constants, NamedTuple())
+        fit_constants = _fit_kw(res, :constants, NamedTuple()),
+        fit_bounds = _fit_kw(res, :fit_bounds, nothing)
     )
 end
 
@@ -741,7 +743,8 @@ function _compute_uq_wald_re(
             active_names, active_kinds, _θu_from_active, Vt_raw, :louis, vcov,
             pseudo_inverse, n_draws, level, rng, _method_symbol(source_method),
             merge((; approximation_method = :louis), meat_diag), weighted;
-            method = source_method, fit_constants = _fit_kw(res, :constants, NamedTuple())
+            method = source_method, fit_constants = _fit_kw(res, :constants, NamedTuple()),
+            fit_bounds = _fit_kw(res, :fit_bounds, nothing)
         )
     end
 
@@ -888,6 +891,7 @@ function _compute_uq_wald_re(
         pseudo_inverse, n_draws, level, rng, _method_symbol(source_method),
         merge((; approximation_method = _method_symbol(approx_method)), meat_diag),
         _has_likelihood_weights(dm); method = source_method,
-        fit_constants = _fit_kw(res, :constants, NamedTuple())
+        fit_constants = _fit_kw(res, :constants, NamedTuple()),
+        fit_bounds = _fit_kw(res, :fit_bounds, nothing)
     )
 end
