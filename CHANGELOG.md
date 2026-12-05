@@ -155,6 +155,35 @@ This release changes the plotting API without deprecation paths:
   observation, for example in new data, hold `missing`. This applies to every
   `re_mode` and to MCMC/VI fits (#383).
 
+- `get_loglikelihood` of a `GHQuadrature` fit, its Wald and profile intervals in
+  `compute_uq`, and the method-developer `ghq_marginal` solve the empirical-Bayes modes
+  with the method's inner solver (`NewtonInner` by default, the defaults of
+  `GHQuadrature()` for `ghq_marginal`) instead of a fixed LBFGS (#529). Values change
+  within the mode tolerance; the evaluation is 1.7 to 3.6 times faster in the measured
+  cases.
+
+- Performance of Laplace, FOCEI and GHQuadrature (#529, #515): a `DataModel` holds its
+  model, configuration and grouping data behind one pointer, so closures and dynamic calls
+  no longer copy about 1 kB per capture; a FOCEI Gauss-Newton step evaluates a model
+  without ODE once instead of twice and reuses its observed values and ForwardDiff
+  configurations; the adaptive GHQ rule for bounded random effects forms its nodes in
+  place. Values are unchanged.
+
+- The empirical-Bayes multistart of `Laplace`/`FOCEI` (and the draws of
+  `AcceptedWarmStarts`) seeds each batch's random stream from the master `rng` (or `seed`)
+  and a stable hash of the ID labels of the batch's individuals, instead of the batch's
+  position in the data (#532). A batch keeps its stream when other individuals are
+  reordered, renamed, added or removed. Seeded results in which the multistart runs
+  change once.
+
+- `Pooled`, `PooledMap` and `VEM` fits with `adtype = AutoEnzyme()` no longer fail with an
+  Enzyme `IllegalTypeAnalysisException` or `EnzymeNoTypeError`: the Laplace log-joint and
+  the pooled plug-in random effects infer concrete types, also for crossed grouping
+  columns and heterogeneous random-effect shapes, and the VEM reverse-mode batch objective
+  passes the parameter transform as a constant (#527). This includes VEM with
+  `AutoEnzyme(function_annotation = Enzyme.Duplicated)` on models whose random-effect
+  distributions depend on constant covariates.
+
 ## v0.3.0
 
 ### Breaking

@@ -266,6 +266,18 @@ end
     df_edit.y .= 0.0
     @test get_df(dm_edit).t == df_ok.t
     @test get_df(dm_edit).y == df_ok.y
+
+    # The large members sit behind one pointer (#529): a DataModel captured by a closure or
+    # boxed in a dynamic call no longer copies ~1 kB. Field access and equality unchanged.
+    @test sizeof(typeof(dm)) <= 128
+    @test dm.model === get_model(dm) && dm.config === dm.config
+    @test propertynames(dm) == (
+        :model, :df, :individuals, :pairing, :config, :id_index, :row_groups,
+        :re_group_info, :weights, :likelihood_weights, :closed_form_plan, :state_layout,
+    )
+    dm_s = NoLimits._sampling_dm(dm)
+    @test dm_s.model === dm.model && dm_s.row_groups === dm.row_groups
+    @test dm == dm && dm != dm_edit
 end
 
 # Shared across the events and validation-errors testsets below.

@@ -874,6 +874,29 @@ _default_rng() = Random.Xoshiro(_DEFAULT_RNG_SEED)
     return [Random.Xoshiro(seeds[i]) for i in 1:n]
 end
 
+# Seed of a batch's random stream: the stable hashes of its individuals' ID labels (sorted,
+# so independent of their order) combined with `master`. A batch keeps its stream when
+# individuals are reordered, renamed or added elsewhere in the data (#532).
+function _batch_stream_seed(dm::DataModel, info, master::UInt64)
+    hashes = getfield(dm, :payload).id_hashes
+    inds = get_inds(info)
+    h = master
+    if length(inds) == 1
+        h = _fnv1a(h, hashes[only(inds)])
+    else
+        for x in sort!([hashes[i] for i in inds])
+            h = _fnv1a(h, x)
+        end
+    end
+    return h
+end
+
+# One label-keyed RNG per batch, from one master seed drawn from `rng`.
+function _batch_label_rngs(rng::AbstractRNG, dm::DataModel, batch_infos::AbstractVector)
+    master = rand(rng, UInt64)
+    return [Random.Xoshiro(_batch_stream_seed(dm, info, master)) for info in batch_infos]
+end
+
 # Greedy work-pulling over items 1:n (`@threads :greedy` needs Julia 1.11). Calls
 # `f(k, c)` where `c` is the task's own cache/scratch slot. Which slot handles which item
 # is nondeterministic, so `f` must write results by `k` and callers reduce afterwards.
@@ -3037,12 +3060,13 @@ function get_loglikelihood(
         # chunk; reduce in a fixed order so both give the same number.
         caches = ll_cache isa AbstractVector ? ll_cache : [ll_cache]
         parts = zeros(Float64, length(batch_infos))
+        inner = _ghq_inner_kwargs(get_method(res), dm)
         _greedy_foreach(length(batch_infos), length(caches)) do bi, c
             w = _batch_weight(dm, get_inds(batch_infos[bi]))
             iszero(w) && return
             lvl = level === :auto ? _ghq_auto_level(dm, batch_infos[bi]) : level
             parts[bi] = w * _ghq_batch_ll(
-                dm, batch_infos[bi], θu_re, const_cache, caches[c], lvl
+                dm, batch_infos[bi], θu_re, const_cache, caches[c], lvl; inner = inner
             )
         end
         any(==(-Inf), parts) && return -Inf
@@ -4046,6 +4070,9 @@ mutable struct _LLCache{H, M, S, A, O, K, P, V, SA, DT, EC, SL}
     # `false` when formulas read states at parameter-dependent times (`x(t - τ)`): the
     # time partials refer to inputs that dual compression drops
     dual_compress::Bool
+    # θ- and b-independent FOCEI data per cache slot: observed values per batch and the
+    # ForwardDiff configs of its Gauss-Newton steps (`_focei_memo!`, focei.jl; #529)
+    focei_memo::Dict{Any, Any}
     # FOCE log-joint (#457): the Laplace-family log f takes each outcome's dispersion at the
     # random-effects prior mean (`_foce_data_logf`, focei.jl); set by `_with_foce`
     foce::Bool
@@ -5599,6 +5626,7 @@ function _build_ll_cache_single(
         get_closed_form_plan(dm),
         _de_static_layout(_dm_state_layout_vec(dm)),
         !_dm_time_offsets_dynamic(dm),
+        Dict{Any, Any}(),
         false
     )
 end
