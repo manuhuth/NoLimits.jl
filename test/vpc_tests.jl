@@ -18,6 +18,7 @@ using Turing
         end
         @covariates begin
             t = Covariate()
+            z = Covariate()
         end
         @DifferentialEquation begin
             D(x1) ~ -a * x1
@@ -26,14 +27,33 @@ using Turing
             x1 = 1.0
         end
         @formulas begin
-            y ~ Normal(x1(t), σ)
+            y ~ Normal(x1(t) + 0.001 * z, σ)
         end
     end
 
-    df = DataFrame(ID = [1, 1, 1], t = [0.0, 0.5, 1.0], y = [1.0, 0.95, 0.9])
+    df = DataFrame(ID = [1, 1, 1], t = [0.0, 0.5, 1.0], z = [40.0, 10.0, 70.0], y = [1.0, 0.95, 0.9])
     dm = DataModel(model, df; primary_id = :ID, time_col = :t)
     res = fit_model(dm, NoLimits.MLE(; optim_kwargs = (maxiters = 2,)))
     @test plot_vpc(res; n_simulations = 5, n_bins = 3) !== nothing
+
+    # x_axis_feature applies to ODE models on the observation rows (#532)
+    @test NoLimits.get_residuals(res; x_axis_feature = :z).x == df.z
+    θ = NoLimits.get_params(res; scale = :untransformed)
+    η_vec = NoLimits._default_random_effects_from_dm(dm, NamedTuple(), θ)
+    sim_x, _ = NoLimits._simulate_obs(dm, θ, η_vec, :y, Random.Xoshiro(1), :z)
+    @test only(sim_x) == df.z
+    scatter_x(fig) = sort([
+        Float64(p[1]) for ax in fig.content if ax isa CairoMakie.Axis
+            for pl in ax.scene.plots if pl isa CairoMakie.Scatter
+            for p in CairoMakie.Makie.to_value(pl[1])
+    ])
+    vpc_z = plot_vpc(res; x_axis_feature = :z, n_simulations = 5, n_bins = 2)
+    @test scatter_x(vpc_z) == sort(df.z)
+    @test scatter_x(plot_fits(res; x_axis_feature = :z)) == sort(df.z)
+    # unknown names are rejected as for models without differential equations
+    @test_throws "must be a varying covariate" NoLimits.get_residuals(res; x_axis_feature = :no_such_col)
+    @test_throws "must be a varying covariate" plot_vpc(res; x_axis_feature = :no_such_col, n_simulations = 2)
+    @test_throws "must be a varying covariate" plot_fits(res; x_axis_feature = :no_such_col)
 end
 
 @testset "plot_vpc skips missing observed outcomes (regression)" begin

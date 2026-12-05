@@ -593,10 +593,7 @@ function get_residuals(
     qlo = qvec[1] / 100
     qhi = qvec[end] / 100
 
-    x_axis_use = x_axis_feature
-    if get_de(get_model(dm)) === nothing
-        x_axis_use = _require_varying_covariate(dm, x_axis_feature)
-    end
+    x_axis_use = _require_varying_covariate(dm, x_axis_feature)
 
     rows = Vector{Any}()
     is_mcmc = _is_posterior_draw_fit(res)

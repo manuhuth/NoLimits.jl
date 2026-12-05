@@ -144,9 +144,7 @@ function plot_vpc(
         throw(ArgumentError("`serialization` is not supported by `plot_vpc`."))
     constants_re_use = _res_constants_re(res, constants_re)
     model = get_model(dm)
-    if get_de(model) === nothing
-        x_axis_feature = _require_varying_covariate(dm, x_axis_feature)
-    end
+    x_axis_feature = _require_varying_covariate(dm, x_axis_feature)
 
     rng = Random.MersenneTwister(seed)
     obs_names = get_formulas_meta(get_formulas(model)).obs_names

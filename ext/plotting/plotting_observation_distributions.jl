@@ -69,9 +69,7 @@ function plot_observation_distributions(
     obs_list = _resolve_observables(dm, observables)
     # default: the first individual in data order (DataModel sorts ids)
     inds = _plot_individuals(dm, individuals_idx; default_all = false)
-    if get_de(get_model(dm)) === nothing
-        x_axis_feature = _require_varying_covariate(dm, x_axis_feature)
-    end
+    x_axis_feature = _require_varying_covariate(dm, x_axis_feature)
 
     is_mcmc = _is_posterior_draw_fit(res)
     if !is_mcmc && cache === nothing

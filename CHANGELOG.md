@@ -170,6 +170,13 @@ This release changes the plotting API without deprecation paths:
   specified models looked misfitted. `obs_percentiles_method = :kernel` keeps the old
   observed lines (#532).
 
+- `x_axis_feature` applies to models with a `@DifferentialEquation` block in
+  `get_residuals`, `plot_residuals`, `plot_fits`, `plot_vpc` (observed and simulated
+  values) and the other plot functions: the x values are the covariate on the
+  observation rows (before: always time, under the covariate's axis label). Names that
+  are not a varying covariate or the time column raise the same error as for models
+  without differential equations (#532).
+
 ## v0.3.0
 
 ### Breaking

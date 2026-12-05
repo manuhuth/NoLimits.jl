@@ -393,7 +393,10 @@ Plot model predictions against observed data for each individual as a multi-pane
 - `observable`: name of the outcome variable to plot, or `nothing` to use the first.
 - `individuals_idx`: indices or IDs of individuals to include, in the given panel order,
   or `nothing` for all individuals in the order they first appear in the data.
-- `x_axis_feature::Union{Nothing, Symbol} = nothing`: covariate for the x-axis.
+- `x_axis_feature::Union{Nothing, Symbol} = nothing`: varying covariate for the x-axis
+  (time by default). For models with a `@DifferentialEquation` block the fit is drawn on
+  the dense time grid only for the time axis; with a covariate it is evaluated at the
+  observation rows.
 - `shared_x_axis::Bool = true`, `shared_y_axis::Bool = true`: share and link the axes
   across panels; inner tick labels are hidden and one axis label spans the grid.
 - `ncols::Int = 3`: number of subplot columns.
