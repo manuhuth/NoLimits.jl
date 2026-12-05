@@ -184,6 +184,11 @@ This release changes the plotting API without deprecation paths:
   absolute `1e-6` accepted non-generators with small rates in one time unit and rejected
   them in another (#533).
 
+- Multivariate hidden-state HMM outcomes mask a row with missing components once, into
+  concrete values and an observed mask; a missing component adds `zero(T)`. Enzyme reverse
+  mode no longer aborts the process on such rows. Values and ForwardDiff derivatives are
+  unchanged (#527).
+
 ## v0.3.0
 
 ### Breaking

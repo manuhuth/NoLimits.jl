@@ -239,6 +239,47 @@ end
     end
 end
 
+@testset "Enzyme smoke: MV CT-HMM loglik with a missing component (rev) (#527)" begin
+    # A partially missing observation vector aborted the process in reverse mode.
+    model = @Model begin
+        @covariates begin
+            t = Covariate()
+            dt = Covariate()
+        end
+        @fixedEffects begin
+            μ = RealNumber(1.0)
+            λ2 = RealNumber(4.0)
+            r = RealNumber(0.6)
+        end
+        @formulas begin
+            Q = [-r r; 0.5 -0.5]
+            y ~ MVContinuousTimeDiscreteStatesHMM(
+                Q, ((Normal(μ, 1.0), Poisson(1.0)), (Normal(-1.0, 1.0), Poisson(λ2))),
+                Categorical([0.5, 0.5]), dt
+            )
+        end
+    end
+    x0 = [0.8, 3.5, 0.7]
+    for ycol in (
+            [[1.2, 0.0], [0.3, 2.0], [-0.8, 5.0], [-1.4, 3.0]],
+            [[1.2, 0.0], [0.3, missing], [-0.8, 5.0], [-1.4, 3.0]],
+        )
+        df = DataFrame(ID = [1, 1, 1, 1], t = [0.0, 0.5, 1.5, 3.0], dt = [0.0, 0.5, 1.0, 1.5], y = ycol)
+        dm = DataModel(model, df; primary_id = :ID, time_col = :t)
+        cache = NoLimits.build_ll_cache(dm)
+        ax = getaxes(get_θ0_untransformed(dm.model.fixed.fixed))
+        f = let dm = dm, cache = cache, ax = ax
+            xv -> NoLimits.loglikelihood(
+                dm, ComponentArray(xv, ax), ComponentArray();
+                cache = cache, serialization = NoLimits.EnsembleSerial()
+            )
+        end
+        g_fd = ForwardDiff.gradient(f, x0)
+        g = collect(Enzyme.gradient(set_runtime_activity(Enzyme.Reverse), Const(f), copy(x0))[1])
+        @test isapprox(g, g_fd; rtol = 1.0e-10, atol = 1.0e-12)
+    end
+end
+
 
 @testset "Enzyme smoke: MCEM numeric M-step (rev)" begin
     # The numeric M-step differentiates its objectives with Enzyme (it threw before).

@@ -122,6 +122,18 @@ for (label, M, mk) in mv_variants
         p_h = probabilities_hidden_states(hmm)
         p_obs = [pdf(em[k][1], 0.1) for k in 1:2]
         @test isapprox(exp(lp_partial), sum(p_h .* p_obs); atol = 1.0e-10)
+
+        # The row is masked once: a missing component adds zero(T), with concrete value
+        # copies only (#527).
+        e1 = em[1]
+        @test NoLimits._mv_emission_logpdf(e1, [0.1, missing]) === logpdf(e1[1], 0.1)
+        @test NoLimits._mv_emission_logpdf(e1, [missing, missing]) === 0.0
+        @test NoLimits._mv_emission_logpdf(e1, Union{Missing, Float64}[0.1, 2.1]) ===
+            logpdf(e1[1], 0.1) + logpdf(e1[2], 2.1)
+        @test (@inferred NoLimits._mv_emission_logpdf(e1, NoLimits._mv_prepare_row([0.1, missing]))) isa Float64
+        mix(μ) = log(sum(p_h .* [pdf(Normal(μ, 1.0), 0.1), pdf(em[2][1], 0.1)]))
+        lpμ(μ) = logpdf(mk(M, ((Normal(μ, 1.0), Normal(2.0, 0.5)), em[2]), Categorical([0.6, 0.4])), [0.1, missing])
+        @test ForwardDiff.derivative(lpμ, 0.3) ≈ ForwardDiff.derivative(mix, 0.3) rtol = 1.0e-12
     end
 
     @testset "$label: missing — independent, all missing" begin
