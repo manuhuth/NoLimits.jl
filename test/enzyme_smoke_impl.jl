@@ -153,12 +153,13 @@ end
                 cache = cache, serialization = NoLimits.EnsembleSerial()
             )
         end
-        g_fd_num = ForwardDiff.gradient(f_num, x0)
+        # Enzyme first, on the fresh cache (the solve template is built inside the gradient)
         g_rev_num = collect(
             Enzyme.gradient(
                 set_runtime_activity(Enzyme.Reverse), Const(f_num), copy(x0)
             )[1]
         )
+        g_fd_num = ForwardDiff.gradient(f_num, x0)
         @test isapprox(g_rev_num, g_fd_num; rtol = 1.0e-6, atol = 1.0e-8)
     end
 end
@@ -277,6 +278,15 @@ _nl432_w = [0.0]
     @test collect(get_params(re; scale = :transformed)) ≈
         collect(get_params(rf; scale = :transformed)) rtol = 1.0e-6
 
+    # MCEM's numeric M-step differentiates its objectives with Enzyme (it threw before);
+    # checked before the threaded MLE part below.
+    ser = NoLimits.EnsembleSerial()
+    est(r) = collect(get_params(r; scale = :transformed))
+    mcem(adt) = NoLimits.MCEM(; adtype = adt, maxiters = 2, builtin_stats = :none, progress = false, louis = false)
+    r_fd = fit_model(dm, mcem(NoLimits.Optimization.AutoForwardDiff()); rng = Xoshiro(7), serialization = ser)
+    r_en = fit_model(dm, mcem(NoLimits.Optimization.AutoEnzyme()); rng = Xoshiro(7), serialization = ser)
+    @test est(r_en) ≈ est(r_fd) rtol = 1.0e-4 atol = 1.0e-5
+
     m2 = @Model begin
         @fixedEffects begin
             a = RealNumber(0.5)
@@ -306,12 +316,4 @@ _nl432_w = [0.0]
     @test collect(get_params(rb; scale = :transformed)) == collect(get_params(rs; scale = :transformed))
     @test collect(get_params(fit(bare); scale = :transformed)) ≈
         collect(get_params(rf; scale = :transformed)) rtol = 1.0e-6
-
-    # MCEM's numeric M-step differentiates its objectives with Enzyme (it threw before).
-    ser = NoLimits.EnsembleSerial()
-    est(r) = collect(get_params(r; scale = :transformed))
-    mcem(adt) = NoLimits.MCEM(; adtype = adt, maxiters = 2, builtin_stats = :none, progress = false, louis = false)
-    r_fd = fit_model(dm, mcem(NoLimits.Optimization.AutoForwardDiff()); rng = Xoshiro(7), serialization = ser)
-    r_en = fit_model(dm, mcem(bare); rng = Xoshiro(7), serialization = ser)
-    @test est(r_en) ≈ est(r_fd) rtol = 1.0e-4 atol = 1.0e-5
 end

@@ -264,7 +264,8 @@ end
     )
     prob_d = cache_d.prob_templates[1]
     @test keys(prob_d.kwargs) == (:dense, :tstops)
-    @test isempty(prob_d.kwargs[:tstops])
+    # dense solves also step onto the observation times (states read at saved points)
+    @test prob_d.kwargs[:tstops] == [0.5, 1.0]
     @test prob_d.kwargs[:dense] === true
     # FD gradient through the flat-p path stays finite and matches finite reality
     axs = getaxes(θu)

@@ -4025,7 +4025,7 @@ function _row_random_effects_fill(
     return ComponentArray(vals, tmpl.axs)
 end
 
-mutable struct _LLCache{H, M, S, A, O, K, P, V, SA, EC, SL}
+mutable struct _LLCache{H, M, S, A, O, K, P, V, SA, DT, EC, SL}
     helpers::H
     model_funs::M
     solver_cfg::S
@@ -4035,6 +4035,9 @@ mutable struct _LLCache{H, M, S, A, O, K, P, V, SA, EC, SL}
     prob_templates::P
     vary_cache::V
     saveat_cache::SA
+    # per-individual tstops of a dense solve (`_ll_dense_tstops`), `nothing` without a DE or
+    # with `saveat_cache`; built here, outside the differentiated solve
+    dense_tstops::DT
     event_cbs::EC
     closed_form_plan::ClosedFormPlan
     # state layout as a type (`Val(layout)`) for vector-valued states, `nothing` otherwise:
@@ -4822,7 +4825,8 @@ function _ll_solve_de(
         prob = cache.prob_templates === nothing ? nothing : cache.prob_templates[idx]
         if prob === nothing
             saveat_use = _ll_saveat(cache, idx, ind)
-            tstops = saveat_use === nothing ? _ll_dense_tstops(dm, idx, ind) : get_tstops(ind)
+            tstops = (saveat_use === nothing && cache.dense_tstops !== nothing) ?
+                cache.dense_tstops[idx] : get_tstops(ind)
             prob = _ll_build_prob_template(
                 f!_use, u0, get_tspan(ind), p_flat, cb, saveat_use, tstops
             )
@@ -5577,6 +5581,8 @@ function _build_ll_cache_single(
     end
     vary_cache = _build_vary_cache(dm)
     saveat_cache = _build_fit_saveat_cache(dm, force_saveat)
+    dense_tstops = (prob_templates === nothing || saveat_cache !== nothing) ? nothing :
+        [_ll_dense_tstops(dm, i, ind) for (i, ind) in enumerate(get_individuals(dm))]
     event_cbs = _build_event_cache(dm)
     return _LLCache(
         get_helper_funs(get_model(dm)),
@@ -5588,6 +5594,7 @@ function _build_ll_cache_single(
         prob_templates,
         vary_cache,
         saveat_cache,
+        dense_tstops,
         event_cbs,
         get_closed_form_plan(dm),
         _de_static_layout(_dm_state_layout_vec(dm)),
