@@ -149,9 +149,9 @@ end
                 @test NoLimits.n_ghq_points(1, n) == n
                 exact = [
                     Float64(
-                        sum(log, big.(1:n)) - 2 * log(big(n)) -
+                            sum(log, big.(1:n)) - 2 * log(big(n)) -
                             2 * log(abs(he_prev(n, big(xk))))
-                    ) for xk in x
+                        ) for xk in x
                 ]
                 @test maximum(abs.(lw .- exact)) < 1.0e-9
             end
