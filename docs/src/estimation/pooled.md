@@ -143,7 +143,10 @@ method = NoLimits.Pooled(;
 
 [`PooledMap`](@ref) is identical to `Pooled` but adds the log-prior of the fixed effects to
 the objective (a MAP estimate on the data likelihood with the random effects plugged in at
-their distributional means). It requires a prior on at least one fixed effect. Auto-frozen
+their distributional means). It requires a prior on at least one fixed effect. As for
+[`MAP`](mle.md#MAP-Estimation), the finite support of a univariate prior on a scalar
+parameter is added to the optimizer box, so such fits use the box-constrained optimizer;
+when an estimate lies on an edge of the prior support, a warning names the parameter. Auto-frozen
 parameters are held constant, and their priors contribute a constant offset to the reported
 objective.
 

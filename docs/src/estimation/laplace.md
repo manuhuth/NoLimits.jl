@@ -14,6 +14,10 @@ The Laplace approximation is a widely used technique for integrating out random 
   [`get_marginal_likelihood`](@ref) scales its quadrature rule by the Fisher-information
   curvature for these outcomes, and needs a higher `level` than for smooth outcomes.
 
+- Random effects with bounded support (for example `Exponential`, `Uniform`, or a
+  `truncated` distribution) are handled by a one-sided approximation when an EB mode lies on
+  or near the support edge; see [Modes on the Support Edge](#Modes-on-the-Support-Edge).
+
 If the model has no random effects, `Laplace` will raise an error. Use a fixed-effects method such as [`MLE`](mle.md) or [`MAP`](mle.md#MAP-Estimation) instead.
 
 ## Basic Usage
@@ -275,6 +279,52 @@ laplace_hutch = NoLimits.Laplace(;
     hutchinson_n=16,
 )
 ```
+
+## Modes on the Support Edge
+
+A univariate random effect with bounded support (`Exponential`, `Uniform`, `truncated(...)`)
+can have its EB mode on or close to the support edge. The Laplace formula integrates the
+Gaussian expansion of the log joint density over the whole real line, also beyond the edge;
+with an `Exponential(λ)` random effect the result grows like `-log λ` per level with a mode
+on the edge as `λ → 0`, and a half-normal random effect is overestimated by up to `log 2` per
+level. `Laplace` and `FOCEI` therefore integrate the expansion over the support side of the
+edge only (one-sided Laplace approximation).
+
+- It applies to every coordinate of a batch whose random-effect distribution has a finite
+  support edge with a finite, positive density there. Distributions whose density vanishes
+  or diverges at the edge (`LogNormal`, `Gamma` with shape other than 1) and multivariate
+  distributions are not treated.
+- The inner problem is solved as a constrained maximisation. A coordinate is *active* when
+  its mode is on the edge and the slope of the log joint density points out of the
+  support; the other coordinates of the batch satisfy the usual stationarity condition. An
+  active coordinate is stored as the floating-point number next to the edge inside the
+  support, so the reported empirical Bayes estimate differs from the edge in the last bit.
+- With `P = -H` the curvature at the constrained mode, `σ_j² = (P⁻¹)_jj`, `z_j` the
+  distance of the mode from the edge divided by `σ_j` (0 for an active coordinate) and `u_j`
+  the outward slope of an active coordinate times `σ_j` (0 otherwise), the batch
+  contribution is `log f(b*) + (q/2) log 2π - ½ logdet P + Σ_j [u_j²/2 + log Φ(z_j - u_j)]`.
+- For one bounded coordinate per batch (with any number of unbounded random effects) this
+  is the exact integral of the second-order expansion over the half-space, so the value is
+  the exact marginal when the log joint density is quadratic on the support. For several
+  bounded coordinates the product of the one-dimensional factors is used, which is exact
+  when these coordinates are uncorrelated under `P⁻¹`.
+- The objective is continuous when a mode moves onto or off the edge, and continuously
+  differentiable when the third derivatives of the log joint density vanish there.
+  `log Φ(z)` is below `1.4e-3` in absolute value for `z ≥ 3` and exactly zero in double
+  precision for `z > 8.3`: modes farther than that from the edge, and all models without
+  such random effects, keep the value of the standard formula bit for bit.
+- The outer gradient is exact: active coordinates move with the edge (not at all for a fixed
+  edge), free coordinates by the implicit function theorem restricted to them.
+
+After a fit with modes on the edge at the estimate, an `@info` message names the random
+effects and the number of levels concerned; the fit is not marked as not converged for this
+reason, and the EBE gradient diagnostic ignores the slope of active coordinates. If a mode
+is pushed against an edge where the approximation cannot be applied (the log density is not
+finite at the edge, as for `Gamma` with shape below 1, or the constrained mode is not
+found), the standard formula is used for that level, a warning names the random effect, and
+the fit is marked as not converged. [`GHQuadrature`](ghquadrature.md) and an unbounded
+reparameterisation (for example a `Normal` random effect on the log scale) do not rely on
+this approximation.
 
 ## Fixing Known Random-Effect Levels (`constants_re`)
 

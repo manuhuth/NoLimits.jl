@@ -616,6 +616,35 @@ end
     @test _pooledmap_warned(dm_deg)
 end
 
+# #525: the prior support bounds the search, and an estimate on its edge is named.
+@testset "PooledMap finds a mode on the edge of the prior support (#525)" begin
+    model = @Model begin
+        @fixedEffects begin
+            μ = RealNumber(0.5; prior = Uniform(0.0, 2.0))
+            ω = RealNumber(0.4; scale = :log)
+            σ = RealNumber(1.0; scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @randomEffects begin
+            η = RandomEffect(Normal(μ, ω); column = :ID)
+        end
+        @formulas begin
+            y ~ Normal(η, σ)
+        end
+    end
+    df = _pooled_df(; gen = (id, t, rng) -> 3.0 + 0.8 * randn(rng))
+    dm = DataModel(model, df; primary_id = :ID, time_col = :t)
+    res = @test_logs (:warn, r"upper edge \(2\.0\) of the support of its prior") match_mode = :any fit_model(
+        dm, NoLimits.PooledMap(); serialization = NoLimits.EnsembleSerial()
+    )
+    θ̂ = NoLimits.get_params(res; scale = :untransformed)
+    @test isapprox(θ̂.μ, 2.0; atol = 1.0e-6)
+    @test isapprox(θ̂.σ, sqrt(sum(abs2, df.y .- 2.0) / nrow(df)); rtol = 1.0e-5)
+    @test NoLimits.get_converged(res)
+end
+
 # ─── 15. method option validation ─────────────────────────────────────────────────
 
 @testset "pooled option validation" begin

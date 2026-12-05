@@ -107,7 +107,9 @@ end
 
 Like [`Pooled`](@ref), but adds the log-prior of the fixed effects to the objective
 (MAP on the data likelihood with RE plugged in at their distributional means). Requires
-priors on at least one fixed effect.
+priors on at least one fixed effect. The finite support of a univariate prior on a scalar
+parameter is added to the optimizer box (as for [`MAP`](@ref)); a warning names an estimate
+that lies on an edge of the prior support.
 
 Auto-frozen parameters (see [`Pooled`](@ref)) are held constant; their priors contribute
 a constant offset to the reported objective.
@@ -1316,6 +1318,14 @@ function _fit_pooled(
             "force_free to keep a prior-bearing parameter free."
     end
 
+    # The prior support is part of the optimizer box (#525): name an estimate on its edge.
+    if method isa PooledMap
+        free = [n for n in fixed_names if !(n in keys(merged_constants))]
+        for (name, side, edge) in _prior_edge_estimates(fe, free, θ_hat_t, θ_hat_u)
+            @warn "PooledMap: the estimate of $(name) lies on the $(side) edge ($(edge)) of the support of its prior. The posterior mode is on the boundary of the prior support, so the gradient is not zero there."
+        end
+    end
+
     η_hat = _compute_pooled_etas(dm, θ_hat_u, strategies)
 
     re_names = get_re_names(get_laplace_cache(get_re_group_info(dm)))
@@ -1426,7 +1436,7 @@ function _pooled_solve(
     lb, ub, use_bounds, θ0_init = _resolve_optim_bounds(
         fe, free_names, θ0_free_t, method.optimizer, method.lb, method.ub, merged_constants;
         ignore_model_bounds = method.ignore_model_bounds, emit_info = info_bounds,
-        method_label = "Pooled"
+        method_label = "Pooled", prior_support = method isa PooledMap
     )
     z0 = _z_from_θt(θ0_init)
     lb_z = _z_from_θt(lb)

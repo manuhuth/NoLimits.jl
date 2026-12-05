@@ -323,7 +323,7 @@ function _empirical_bayes_batches(
         constants_re::NamedTuple = NamedTuple(), ebe_options::EBEOptions = EBEOptions(),
         rescue = nothing, ode_args::Tuple = (), ode_kwargs::NamedTuple = NamedTuple(),
         serialization::SciMLBase.EnsembleAlgorithm = EnsembleThreads(),
-        rng::AbstractRNG = _default_rng(), foce::Bool = false
+        rng::AbstractRNG = _default_rng(), foce::Bool = false, edge::Bool = false
     )
     θ_re = symmetrize_psd_parameters(θ, get_fixed(get_model(dm)))
     cache = _with_foce(
@@ -333,9 +333,12 @@ function _empirical_bayes_batches(
         ), foce
     )
     _, infos, cc = build_re_batch_infos(dm, constants_re)
+    # `edge`: modes on a support edge are solved as the Laplace/FOCEI objective does (#525)
+    ebe_cache = _init_laplace_eval_cache(length(infos), eltype(θ_re))
+    ebe_cache.edge = edge && _edge_possible(dm)
     bstars, _ = _compute_bstars(
         dm, θ_re, constants_re, cache, ebe_options, rng;
-        rescue = rescue
+        rescue = rescue, ebe_cache = ebe_cache
     )
     return bstars, infos, cc, θ_re, cache
 end
@@ -417,7 +420,10 @@ end
 
 Laplace-approximate marginal log-likelihood
 `log p(y | θ) ≈ log f(b*) + ½·n_b·log(2π) − ½·log det(−H)`. The batch form uses a supplied mode
-`b_star`; the population form finds the modes and sums over batches. For a θ-gradient of the
+`b_star`; the population form finds the modes and sums over batches. A mode on or near the
+support edge of a bounded univariate random effect gets the one-sided term of the `Laplace`
+objective (see the Laplace documentation); the population form solves modes that are pushed
+against an edge on the edge. For a θ-gradient of the
 marginal use [`laplace_marginal_gradient`](@ref) (the Laplace fit's analytic envelope +
 trace-estimator gradient); naive AD through the recomputed mode is not supported.
 For a model without random effects the population forms (here, in [`ghq_marginal`](@ref),
@@ -431,12 +437,22 @@ function laplace_marginal(
         max_tries::Int = 6, adaptive::Bool = false, scale_factor = 0.0
     )
     c = _dev_ll_cache(dm, cache, curvature)
-    logf = _laplace_logf_batch(dm, batch, θ, b_star, const_cache, c)
-    logdet_negH, _, _ = _laplace_logdet_negH(
-        dm, batch, θ, b_star, const_cache, c, nothing, 1;
-        jitter = jitter, max_tries = max_tries, adaptive = adaptive,
-        scale_factor = scale_factor, hmode = curvature
-    )
+    r = _edge_possible(dm) ? _edge_obj_term(
+            dm, batch, θ, b_star, const_cache, c, 1;
+            hessian = (; jitter, max_tries, growth = 10.0, adaptive, scale_factor),
+            hmode = curvature
+        ) : nothing
+    logf, logdet_negH = if r === nothing
+        lf = _laplace_logf_batch(dm, batch, θ, b_star, const_cache, c)
+        ld, _, _ = _laplace_logdet_negH(
+            dm, batch, θ, b_star, const_cache, c, nothing, 1;
+            jitter = jitter, max_tries = max_tries, adaptive = adaptive,
+            scale_factor = scale_factor, hmode = curvature
+        )
+        (lf, ld)
+    else
+        (r.logf, r.logdet)
+    end
     # `_laplace_logdet_negH` already returns Inf for a degenerate or non-factorizable -H,
     # which makes the result -Inf; warn here (a reporting path) rather than in the hot loop.
     if isinf(logdet_negH)
@@ -456,7 +472,7 @@ function laplace_marginal(
     )
     constants_re = _as_namedtuple(constants_re)
     bstars, infos, cc, θ_re, cache = _empirical_bayes_batches(
-        dm, θ; constants_re = constants_re, foce = _foce_of(curvature), kwargs...
+        dm, θ; constants_re = constants_re, foce = _foce_of(curvature), edge = true, kwargs...
     )
     T = promote_type(Float64, eltype(θ))
     isempty(infos) && return convert(T, _dev_marginal_no_re(dm, θ_re, cache))::T
@@ -520,12 +536,18 @@ function laplace_marginal_gradient(
         hutchinson_n::Int = 8, rng::AbstractRNG = _default_rng()
     )
     c = _dev_ll_cache(dm, cache, curvature)
-    res = _laplace_grad_batch(
-        dm, batch, θ, b_star, const_cache, c, nothing, 1;
-        jitter = jitter, max_tries = max_tries, growth = growth, adaptive = adaptive,
-        scale_factor = scale_factor, use_trace_logdet_grad = use_trace_logdet_grad,
-        use_hutchinson = use_hutchinson, hutchinson_n = hutchinson_n, rng = rng,
-        hmode = curvature
+    res = _edge_possible(dm) ? _edge_grad_batch(
+            dm, batch, θ, b_star, const_cache, c, 1;
+            hessian = (; jitter, max_tries, growth, adaptive, scale_factor), hmode = curvature
+        ) : nothing
+    res === nothing && (
+        res = _laplace_grad_batch(
+            dm, batch, θ, b_star, const_cache, c, nothing, 1;
+            jitter = jitter, max_tries = max_tries, growth = growth, adaptive = adaptive,
+            scale_factor = scale_factor, use_trace_logdet_grad = use_trace_logdet_grad,
+            use_hutchinson = use_hutchinson, hutchinson_n = hutchinson_n, rng = rng,
+            hmode = curvature
+        )
     )
     if isinf(res.logdet)
         @warn "laplace_marginal_gradient: the Laplace expansion is invalid at b* (-H " *

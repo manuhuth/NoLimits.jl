@@ -156,6 +156,34 @@ This release changes the plotting API without deprecation paths:
   `diagnostics.θ_hist`) in their notes, so EM trajectories of reloaded fits have exact
   iteration numbers (inferred for files saved before this change).
 
+- `Laplace` and `FOCEI` use a one-sided Laplace approximation near the support edge of a
+  bounded univariate random effect whose density is finite and positive at the edge
+  (`Exponential`, `Uniform`, `truncated(...)`) (#525). Modes pushed against the edge are
+  solved as a constrained maximisation, and each such coordinate adds
+  `u²/2 + log Φ(z - u)` to the batch term (`z`: distance of the mode from the edge, `u`:
+  outward slope on the edge, both in posterior standard deviations), the Gaussian integral
+  over the support side of the edge, with an exact outer gradient. This changes the
+  objective of fits with modes on the edge (it was unbounded for an `Exponential` random
+  effect) and with interior modes within about 8 posterior standard deviations of such an
+  edge (the standard formula overestimated them by up to `log 2` per level; the change
+  is below `1.4e-3` beyond 3 standard deviations). All other values are unchanged bit for
+  bit. After the fit an `@info` message names the random effects with modes on the edge.
+  Where the approximation cannot be applied, a warning names the random effect and the
+  fit is marked as not converged; the EBE gradient warning names bounded-support random
+  effects. `laplace_marginal`, `laplace_marginal_gradient` and `objective_and_gradient`
+  follow. A bounded random effect whose modes all lie on the support edges (e.g.
+  `Uniform(-1, 1)` with data far outside) is now fitted with this approximation; the
+  infeasible-fit result reported for that case since #247 (objective at the infeasibility
+  wall, not converged, a note in the summary) no longer occurs there (#525). A stored
+  mode on an edge is the floating-point number next to the edge inside the support.
+- `MAP` and `PooledMap` add the finite support of a univariate prior on a scalar
+  parameter to the optimizer box (#525), so a posterior mode on the edge of the prior
+  support is found without declared bounds. Every such fit now runs the box-constrained
+  optimizer (`Optim.Fminbox` for Optim.jl optimizers), also when the mode is interior:
+  iteration paths, the meaning of `maxiters` and run time change, estimates agree to
+  optimizer tolerance. `PooledMap` warns when an estimate lies on an edge of the prior
+  support.
+
 - `predict` returns the observed value of each row in a new column `y` (the `y` column
   of `get_residuals`), between `observable` and `prediction`. Rows without an
   observation, for example in new data, hold `missing`. This applies to every

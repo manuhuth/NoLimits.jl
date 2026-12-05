@@ -976,9 +976,9 @@ end
     # every `Distributions.X(...)` random effect is seen as `:unknown`.
     @test NoLimits.get_re_types(NoLimits.get_random(m_nct)).η === :NoncentralT
 
-    # A bounded-support RE prior can put every empirical Bayes mode outside its support,
-    # so the Laplace objective is the finite infeasibility wall at every θ. That is not a
-    # converged fit, whatever the optimizer's return code says.
+    # Every empirical Bayes mode of this bounded-support RE prior lies on a support edge.
+    # The interior formula met the infeasibility wall there at every θ; the one-sided
+    # approximation (#525) gives the marginal of this Gaussian integrand.
     m_unif = @Model begin
         @fixedEffects begin
             a = RealNumber(0.4)
@@ -999,10 +999,19 @@ end
         y = repeat([10.0, -10.0, 10.0, -10.0], inner = 3)
     )
     dm_u = DataModel(m_unif, df_u; primary_id = :ID, time_col = :t)
+    θ_u = NoLimits.get_params(dm_u; scale = :untransformed)
+    # log(Φ(u) - Φ(l)) in the tails
+    lΦ(l, u) = l > 0 ? lΦ(-u, -l) :
+        logcdf(Normal(), u) + log1p(-exp(logcdf(Normal(), l) - logcdf(Normal(), u)))
+    exact_u = sum((10.0, -10.0, 10.0, -10.0)) do yi
+        r = yi - θ_u.a
+        sP = sqrt(3) / θ_u.σ
+        -3 / 2 * log(2π * θ_u.σ^2) - log(2) + log(2π) / 2 - log(sP) + lΦ((-1 - r) * sP, (1 - r) * sP)
+    end
+    v_u, _ = NoLimits.objective_and_gradient(NoLimits.Laplace(), dm_u, θ_u)
+    @test isapprox(v_u, exact_u; rtol = 1.0e-8)
     res_u = fit_model(dm_u, NoLimits.Laplace(; optim_kwargs = (maxiters = 3,)))
-    @test NoLimits.get_objective(res_u) >= 1.0e10
-    @test NoLimits.get_converged(res_u) === false
-    @test res_u.summary.notes isa AbstractString
+    @test NoLimits.get_objective(res_u) <= -exact_u + 1.0e-6
 end
 
 # ── Mini-batching over RE batches (#281) ─────────────────────────────────────
@@ -1391,5 +1400,88 @@ end
         res2 = fit_model(dm, method; serialization = SciMLBase.EnsembleSerial())
         @test NoLimits.get_params(res2; scale = :transformed) ==
             NoLimits.get_params(res; scale = :transformed)
+    end
+end
+
+# #525: near the support edge of a bounded random effect the Laplace term integrates the
+# Gaussian expansion over the support side of the edge only. The integrand of this model is
+# Gaussian on η >= 0, so the one-sided value is the exact marginal, per individual
+# (Gaussian integral over R) * Φ(z_i) with z_i the standardized distance of the
+# unconstrained mode from the edge (z_i <= 0: the EB mode is on the edge).
+@testset "one-sided Laplace at support-edge modes (#525)" begin
+    model = @Model begin
+        @fixedEffects begin
+            a = RealNumber(0.5)
+            λ = RealNumber(0.6; scale = :log)
+            σ = RealNumber(0.4; scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @randomEffects begin
+            η = RandomEffect(Exponential(λ); column = :ID)
+        end
+        @formulas begin
+            y ~ Normal(a + η, σ)
+        end
+    end
+    rng = MersenneTwister(5150)
+    N, nt = 15, 3
+    ids = repeat(["k$i" for i in 1:N], inner = nt)
+    y = repeat(0.6 .* randexp(rng, N), inner = nt) .+ 0.5 .+ 0.4 .* randn(rng, N * nt)
+    df = DataFrame(ID = ids, t = repeat(collect(1.0:nt), N), y = y)
+    dm = DataModel(model, df; primary_id = :ID, time_col = :t)
+    ys = [y[ids .== id] for id in unique(ids)]
+    # (exact log marginal, number of edge modes)
+    function reference(a, λ, σ)
+        ex, ne = 0.0, 0
+        for yi in ys
+            n = length(yi)
+            r = yi .- a
+            P = n / σ^2
+            z = (sum(r) / σ^2 - 1 / λ) / sqrt(P)
+            ex += -n / 2 * log(2π * σ^2) - sum(abs2, r) / (2σ^2) - log(λ) + log(2π / P) / 2 +
+                z^2 / 2 + logcdf(Normal(), z)
+            ne += z <= 0
+        end
+        return ex, ne
+    end
+    θ0 = NoLimits.get_params(dm; scale = :untransformed)
+    for method in (NoLimits.Laplace(), NoLimits.FOCEI()), λ in (0.6, 0.01)
+        θ = ComponentArray([θ0.a, λ, θ0.σ], getaxes(θ0))
+        v, g = NoLimits.objective_and_gradient(method, dm, θ)
+        ex, ne = reference(θ.a, θ.λ, θ.σ)
+        # λ = 0.6: edge and interior modes; λ = 0.01: every mode on the edge
+        @test λ == 0.01 ? ne == N : 0 < ne < N
+        @test isapprox(v, ex; atol = 1.0e-6)
+        gfd = map(1:3) do i
+            h = 1.0e-6
+            tp = collect(θ)
+            tm = collect(θ)
+            tp[i] += h
+            tm[i] -= h
+            (reference(tp...)[1] - reference(tm...)[1]) / (2h)
+        end
+        @test isapprox(collect(g), gfd; rtol = 1.0e-5, atol = 1.0e-5)
+    end
+    # outer ForwardDiff over the gradient: the modes are held on the edge under Dual θ too
+    x0 = [θ0.a, 0.6, θ0.σ]
+    Had = NoLimits.ForwardDiff.jacobian(x0) do x
+        collect(NoLimits.objective_and_gradient(NoLimits.Laplace(), dm, ComponentArray(x, getaxes(θ0)))[2])
+    end
+    @test isapprox(Had, NoLimits.ForwardDiff.hessian(x -> reference(x...)[1], x0); rtol = 1.0e-6)
+    # the interior formula sent λ to 0 with an unbounded objective
+    res = @test_logs (:info, r"support edge of the random effect\(s\) η") match_mode = :any fit_model(
+        dm, NoLimits.Laplace(); serialization = SciMLBase.EnsembleSerial()
+    )
+    θ̂ = NoLimits.get_params(res; scale = :untransformed)
+    @test 0.05 < θ̂.λ < 1.5
+    @test NoLimits.get_converged(res)
+    @test isapprox(-NoLimits.get_objective(res), reference(θ̂.a, θ̂.λ, θ̂.σ)[1]; atol = 1.0e-5)
+    # no local improvement of the exact log marginal around the estimate
+    for i in 1:3, s in (-1.0e-3, 1.0e-3)
+        θs = collect(θ̂)
+        θs[i] += s
+        @test reference(θs...)[1] <= reference(θ̂.a, θ̂.λ, θ̂.σ)[1] + 1.0e-6
     end
 end

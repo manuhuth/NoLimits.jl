@@ -1349,11 +1349,75 @@ end
 _is_fminbox_dfo(opt) = opt isa OptimizationOptimJL.Optim.ZerothOrderOptimizer &&
     !(opt isa OptimizationOptimJL.Optim.ParticleSwarm)
 
+# Support edges of the priors on the transformed scale, per free coordinate (±Inf where a
+# prior adds nothing to the declared bounds). Only univariate priors on scalar parameters;
+# an edge outside the domain of the parameter's scale is skipped (#525).
+function _prior_support_bounds_t(fe, free_names)
+    priors = get_priors(fe)
+    lo_u, hi_u = get_bounds_untransformed(fe)
+    tf = get_transform(fe)
+    lo_t, hi_t = get_bounds_transformed(fe)
+    plo = _ca_subset(lo_t, free_names)
+    phi = _ca_subset(hi_t, free_names)
+    plo .= -Inf
+    phi .= Inf
+    for name in free_names
+        prior = getfield(priors, name)
+        prior isa Distributions.UnivariateDistribution || continue
+        l, u = getproperty(lo_u, name), getproperty(hi_u, name)
+        (l isa Real && u isa Real) || continue
+        pl, pu = try
+            (Float64(minimum(prior)), Float64(maximum(prior)))
+        catch
+            continue
+        end
+        (pl > l || pu < u) || continue
+        i = findfirst(==(name), tf.names)
+        lo_new = ComponentArray(float.(collect(lo_u)), getaxes(lo_u))
+        hi_new = ComponentArray(float.(collect(hi_u)), getaxes(hi_u))
+        setproperty!(lo_new, name, max(l, pl))
+        setproperty!(hi_new, name, min(u, pu))
+        tl, tu = try
+            _transform_bounds((lo_new, hi_new), [name], [tf.specs[i]]; params = get_params(fe))
+        catch
+            continue
+        end
+        pl > l && isfinite(tl[name]) && setproperty!(plo, name, tl[name])
+        pu < u && isfinite(tu[name]) && setproperty!(phi, name, tu[name])
+    end
+    return collect(plo), collect(phi)
+end
+
+# Free parameters whose estimate sits on a support edge of their prior that the declared
+# bounds do not already impose: (name, "lower"/"upper", edge on the natural scale).
+function _prior_edge_estimates(fe, free_names, θ_hat_t, θ_hat_u)
+    plo, phi = _prior_support_bounds_t(fe, free_names)
+    out = Tuple{Symbol, String, Float64}[]
+    (any(isfinite, plo) || any(isfinite, phi)) || return out
+    v = collect(_ca_subset(θ_hat_t, free_names))
+    ax = getaxes(_ca_subset(θ_hat_t, free_names))
+    at = ComponentArray(
+        [
+            isfinite(plo[i]) && abs(v[i] - plo[i]) <= 1.0e-6 * max(1, abs(plo[i])) ? -1.0 :
+                isfinite(phi[i]) && abs(v[i] - phi[i]) <= 1.0e-6 * max(1, abs(phi[i])) ? 1.0 : 0.0
+                for i in eachindex(v)
+        ], ax
+    )
+    priors = get_priors(fe)
+    for name in free_names
+        s = getproperty(at, name)
+        (s isa Real && s != 0) || continue
+        prior = getfield(priors, name)
+        push!(out, (name, s < 0 ? "lower" : "upper", Float64(s < 0 ? minimum(prior) : maximum(prior))))
+    end
+    return out
+end
+
 function resolve_optimizer_bounds(
         fe, free_names, θ0_free_t, optimizer, user_lb, user_ub,
         effective_constants::NamedTuple; ignore_model_bounds::Bool = false,
         allow_bbo::Bool = true, emit_info::Bool = true,
-        method_label::AbstractString = "this method"
+        method_label::AbstractString = "this method", prior_support::Bool = false
     )
     lower_t, upper_t = get_bounds_transformed(fe)
     lower_ca = _ca_subset(lower_t, free_names)
@@ -1390,6 +1454,19 @@ function resolve_optimizer_bounds(
         length(lower_vec), user_lb, user_ub, method_label
     )
     use_bounds = use_bounds || user_bounds
+    # MAP/PooledMap: the prior support is a constraint of the posterior, so it joins the
+    # box; a mode on the support edge is otherwise never reached (#525).
+    prior_bounds = false
+    if prior_support
+        plo, phi = _prior_support_bounds_t(fe, free_names)
+        if any(isfinite, plo) || any(isfinite, phi)
+            use_bounds || (lb = fill(-Inf, length(plo)); ub = fill(Inf, length(phi)))
+            lb = max.(lb, plo)
+            ub = min.(ub, phi)
+            prior_bounds = !use_bounds
+            use_bounds = true
+        end
+    end
     # Match by module name so OptimizationBBO stays out of this package's dependencies;
     # only a user who actually passes a BBO optimizer needs it installed.
     is_bbo = allow_bbo && nameof(parentmodule(typeof(optimizer))) === :OptimizationBBO
@@ -1418,7 +1495,7 @@ function resolve_optimizer_bounds(
     if use_bounds && optimizer isa Union{OptimizationOptimJL.Newton, OptimizationOptimJL.NewtonTrustRegion}
         throw(
             ArgumentError(
-                "$(method_label): $(nameof(typeof(optimizer))) cannot be used with bounds: Optimization.jl then wraps the optimizer in Optim.Fminbox, which supports only first-order optimizers. The bounds come from $(user_bounds ? "lb/ub" : "the bounds declared in @fixedEffects"). Pass ignore_model_bounds = true (and no lb/ub), or use a first-order optimizer such as LBFGS()."
+                "$(method_label): $(nameof(typeof(optimizer))) cannot be used with bounds: Optimization.jl then wraps the optimizer in Optim.Fminbox, which supports only first-order optimizers. The bounds come from $(prior_bounds ? "the finite support of a prior, which MAP and PooledMap use as a bound" : user_bounds ? "lb/ub" : "the bounds declared in @fixedEffects"). $(prior_bounds ? "Use" : "Pass ignore_model_bounds = true (and no lb/ub), or use") a first-order optimizer such as LBFGS()."
             )
         )
     end
@@ -1874,7 +1951,9 @@ function _ebe_grad_norms(
         g, _ = _laplace_gradb_cached!(
             ebe_cache, bi, dm, info, θu, const_cache, ll_local, b
         )
-        gn = maximum(abs, g)
+        # a coordinate held on a support edge by an outward slope is at its mode (#525)
+        gn = ebe_cache.edge ? _edge_projected_norm(dm, info, θu, b, g, ll_local) :
+            maximum(abs, g)
         norms[bi] = isfinite(gn) ? Float64(gn) : Inf
     end
     return norms
@@ -1896,7 +1975,10 @@ function _warn_ebe_grad_tol(
     norms = _ebe_grad_norms(ebe_cache, dm, batch_infos, θu, const_cache, ll_cache)
     all(iszero, norms) && return nothing
     if _ebe_grad_exceeds(norms, tol)
-        @warn "$(label): the returned empirical Bayes estimates do not satisfy the EBE gradient tolerance for all batches; treat the marginal-likelihood approximation with care." max_grad = maximum(norms) grad_tol = tol
+        bounded = _bounded_support_res(dm, θu)
+        hint = isempty(bounded) ? "" :
+            " Random effect(s) $(join(string.(bounded), ", ")) have bounded support: a mode on the support edge has a non-zero gradient there; GHQuadrature or an unbounded reparameterisation (e.g. a Normal random effect on the log scale) avoids this."
+        @warn "$(label): the returned empirical Bayes estimates do not satisfy the EBE gradient tolerance for all batches; treat the marginal-likelihood approximation with care.$(hint)" max_grad = maximum(norms) grad_tol = tol
     end
     return nothing
 end
