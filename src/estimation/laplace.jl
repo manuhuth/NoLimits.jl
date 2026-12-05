@@ -3305,8 +3305,6 @@ function Laplace(;
         LaplaceInnerOptions(
             inner_optimizer, _as_namedtuple(inner_kwargs), inner_adtype, inner_grad_tol
         ) : inner_options
-    # the three share one type parameter, so `jitter = 1` next to Float64 defaults must be promoted
-    jitter, jitter_growth, jitter_scale = promote(float(jitter), float(jitter_growth), float(jitter_scale))
     hess = hessian_options === nothing ?
         _laplace_hessian_options(
             jitter, max_tries, jitter_growth, adaptive_jitter, jitter_scale,
