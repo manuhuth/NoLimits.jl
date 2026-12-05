@@ -267,6 +267,9 @@ This release changes the plotting API without deprecation paths:
   passes the parameter transform as a constant (#527). This includes VEM with
   `AutoEnzyme(function_annotation = Enzyme.Duplicated)` on models whose random-effect
   distributions depend on constant covariates.
+  The random-effect prior of a single-individual batch evaluated without a precomputed
+  parameter context also infers concrete types; Enzyme failed there with
+  `EnzymeNoTypeError` (#527).
 
 - `objective_and_gradient(Laplace()/FOCEI(), ...)` and `laplace_marginal_gradient` under an
   outer ForwardDiff pass (Jacobian of the analytic gradient) no longer throw

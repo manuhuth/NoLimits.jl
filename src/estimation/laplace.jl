@@ -1098,8 +1098,10 @@ const _build_theta_ctx = build_batch_theta_context
 # calls the builder per level directly. Also `nothing` under dual θ: storing and reloading
 # nested-dual distributions blows up LLVM optimization of the prior (minutes per type).
 @inline _shared_re_dists(dm::DataModel, batch_info::REBatchInfo, θ_re, cache::_LLCache) =
-    (length(get_re_info(batch_info)) == 1 || eltype(θ_re) <: ForwardDiff.Dual) ? nothing :
-    _batch_re_dists(dm, batch_info, θ_re, cache)
+    _shared_re_dists_used(batch_info, θ_re) ? _batch_re_dists(dm, batch_info, θ_re, cache) :
+    nothing
+@inline _shared_re_dists_used(batch_info::REBatchInfo, θ_re) =
+    !(length(get_re_info(batch_info)) == 1 || eltype(θ_re) <: ForwardDiff.Dual)
 
 @inline function _level_re_dists(shared, dm::DataModel, rinfo, ri::Int, li::Int, θ_re, cache::_LLCache)
     shared === nothing || return shared[ri][li]
@@ -1210,37 +1212,70 @@ end
     return _logpdf_re_static(keys(dists), values(dists), re, v, T)
 end
 
+# Builder output of each counted level of `_re_free_prior_logf`: per level from a table
+# (`nothing`: one builder call per level), or one output for a single-individual batch.
+struct _PriorLevelDists{S}
+    shared::S
+end
+struct _PriorOwnDists{O}
+    own::O
+end
+@inline _prior_level_dists(s::_PriorLevelDists, dm, info, ri, li, θ_re, cache) =
+    _level_re_dists(s.shared, dm, info, ri, li, θ_re, cache)
+@inline _prior_level_dists(s::_PriorOwnDists, dm, info, ri, li, θ_re, cache) = s.own
+
 # `own`: a single-individual batch's own builder output at θ_re, when already built.
+# The source of the distributions is chosen before the level loop, so no local changes type
+# inside it (a `Union{Nothing, ...}` there failed Enzyme's type analysis).
 function _re_free_prior_logf(
         dm::DataModel, batch_info::REBatchInfo, θ_re::ComponentArray,
         b, cache::_LLCache; anneal_sds::NamedTuple = NamedTuple(), tctx = nothing,
         own = nothing
+    )
+    # single-individual batch: a level whose representative is another individual is a
+    # shared level of a block-arrow sub-batch (block_arrow.jl), its prior counted there
+    inds = get_inds(batch_info)
+    single = length(inds) == 1 ? first(inds) : 0
+    if tctx !== nothing
+        src = _PriorLevelDists(tctx.dists)
+        return _re_free_prior_sum(dm, batch_info, θ_re, b, cache, anneal_sds, single, src)
+    elseif single != 0
+        # every counted level has that individual as representative, so one builder call
+        # serves them all; none when no level is counted
+        own === nothing && _prior_counts_rep(batch_info, single) &&
+            return _re_free_prior_sum(
+            dm, batch_info, θ_re, b, cache, anneal_sds, single,
+            _PriorOwnDists(_own_re_dists(dm, single, θ_re, cache))
+        )
+        return _re_free_prior_sum(dm, batch_info, θ_re, b, cache, anneal_sds, single, _PriorOwnDists(own))
+    elseif _shared_re_dists_used(batch_info, θ_re)
+        src = _PriorLevelDists(_batch_re_dists(dm, batch_info, θ_re, cache))
+        return _re_free_prior_sum(dm, batch_info, θ_re, b, cache, anneal_sds, single, src)
+    end
+    return _re_free_prior_sum(dm, batch_info, θ_re, b, cache, anneal_sds, single, _PriorLevelDists(nothing))
+end
+
+_prior_counts_rep(batch_info::REBatchInfo, single::Int) = any(
+    info -> any(li -> get_reps(info)[li] == single, eachindex(get_levels(get_re_map(info)))),
+    get_re_info(batch_info)
+)
+
+function _re_free_prior_sum(
+        dm::DataModel, batch_info::REBatchInfo, θ_re::ComponentArray, b, cache::_LLCache,
+        anneal_sds::NamedTuple, single::Int, src
     )
     T_ll = promote_type(eltype(θ_re), eltype(b))
     ll = zero(T_ll)
     re_cache = get_laplace_cache(get_re_group_info(dm))
     re_names = get_re_names(re_cache)
     has_anneal = !isempty(anneal_sds)
-    # single-individual batch: a level whose representative is another individual is a
-    # shared level of a block-arrow sub-batch (block_arrow.jl), its prior counted there
-    inds = get_inds(batch_info)
-    single = length(inds) == 1 ? first(inds) : 0
-    # every counted level of a single-individual batch has that individual as representative,
-    # so one lazy builder call serves them all
-    shared = tctx !== nothing ? tctx.dists :
-        single == 0 ? _shared_re_dists(dm, batch_info, θ_re, cache) : nothing
     for (ri, re) in enumerate(re_names)
         info = get_re_info(batch_info)[ri]
         isempty(get_levels(get_re_map(info))) && continue
         for (li, level_id) in enumerate(get_levels(get_re_map(info)))
             rep_idx = get_reps(info)[li]
             single == 0 || rep_idx == single || continue
-            if tctx === nothing && single != 0
-                own === nothing && (own = _own_re_dists(dm, single, θ_re, cache))
-                dists = own
-            else
-                dists = _level_re_dists(shared, dm, info, ri, li, θ_re, cache)
-            end
+            dists = _prior_level_dists(src, dm, info, ri, li, θ_re, cache)
             # Branch on scalar-ness here instead of taking `_re_value_from_b`'s
             # Union{Nothing, scalar, view}: each branch hands a concretely typed value to
             # logpdf, which Enzyme's type analysis needs (EnzymeNoTypeError on MvNormal REs).
