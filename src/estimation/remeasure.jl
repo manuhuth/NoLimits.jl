@@ -72,14 +72,34 @@ logcorrection(::GaussianRE, z::AbstractVector) = zero(eltype(z))
 Base.eltype(::GaussianRE{T}) where {T} = T
 
 # In-place transform for hot per-node loops (one fresh vector per quadrature node
-# otherwise). `mul!` for a triangular matrix is `lmul!(L, copyto!(out, z))` — the same
-# kernel `re.L * z` runs on its internal copy — and elementwise `+` is commutative, so
-# the result is bit-identical to `transform`. The generic fallback ignores the buffer.
+# otherwise). Equal to `transform` up to rounding (bitwise for n_b = 1, see
+# `_node_lmul!`). The generic fallback ignores the buffer.
 function transform!(out::AbstractVector, re::GaussianRE, z::AbstractVector)
-    mul!(out, re.L, z)
+    _node_lmul!(out, re.L, z)
     out .+= re.μ
     return out
 end
+
+# out = L z for a quadrature node z. A plain loop for Float64: BLAS `trmv!` heap-allocates
+# its scalar ccall arguments (96 B per node) unless that method was compiled with
+# optimization, which depends on the package images loaded (the test suite runs at -O0).
+function _node_lmul!(
+        out::Vector{Float64}, L::LowerTriangular{Float64, Matrix{Float64}},
+        z::AbstractVector{Float64}
+    )
+    A = parent(L)
+    n = length(out)
+    (length(z) == n && size(A, 1) == n) || throw(DimensionMismatch("node and factor sizes differ"))
+    @inbounds for i in 1:n
+        acc = A[i, 1] * z[1]
+        for j in 2:i
+            acc += A[i, j] * z[j]
+        end
+        out[i] = acc
+    end
+    return out
+end
+_node_lmul!(out::AbstractVector, L, z::AbstractVector) = mul!(out, L, z)
 transform!(out::AbstractVector, re::AbstractREMeasure, z::AbstractVector) = transform(
     re, z
 )
@@ -717,7 +737,7 @@ end
 Base.eltype(::CenteredREMeasure{T}) where {T} = T
 
 function transform!(out::AbstractVector, re::CenteredREMeasure, z::AbstractVector)
-    mul!(out, re.S, z)
+    _node_lmul!(out, re.S, z)
     out .+= re.b_star
     return out
 end
@@ -875,7 +895,7 @@ end
 # In place for the per-node kernel loop (#515): u = û + S x is formed once, into the node
 # buffer, and the correction reads it there.
 function transform!(out::AbstractVector, re::AdaptiveTransportRE, x::AbstractVector)
-    mul!(out, re.S, x)
+    _node_lmul!(out, re.S, x)
     out .+= re.û
     return transform(re.base, out)
 end
