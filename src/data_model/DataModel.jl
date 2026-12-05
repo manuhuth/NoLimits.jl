@@ -200,7 +200,8 @@ function _fnv1a(h::UInt64, s::String)
     end
     return h
 end
-_id_label_hash(label) = _fnv1a(_FNV_OFFSET, string(label))
+# `String`: `string` keeps other string types (SubString, InlineStrings from CSV) as they are
+_id_label_hash(label) = _fnv1a(_FNV_OFFSET, String(string(label)))
 
 # Label hashes in individual (index) order.
 function _id_label_hashes(id_index::AbstractDict)

@@ -245,6 +245,10 @@ end
         @test NoLimits._id_label_hash("a") == 0xaf63dc4c8601ec8c
         @test NoLimits._id_label_hash("foobar") == 0x85944171f73967e8
         @test NoLimits._id_label_hash(:foobar) == NoLimits._id_label_hash("foobar")
+        # other string types (CSV reads IDs as InlineStrings) hash as their text
+        @test NoLimits._id_label_hash(SubString("xfoobar", 2)) == NoLimits._id_label_hash("foobar")
+        dm_sub = _aws_dm(DataFrame(ID = SubString.(["ab", "cd"], 1, 1), t = zeros(2), y = fill(4.0, 2)))
+        @test sort(getfield(dm_sub, :payload).id_hashes) == sort(NoLimits._id_label_hash.(["a", "c"]))
         # μ = 0: the multistart picks +2 or -2 by its draws. Renaming "i" to "a" (and reversing
         # the rows) moves every other individual in the sorted ID order; their modes stay.
         labs = ["b", "c", "d", "e", "f", "g", "h", "i"]
