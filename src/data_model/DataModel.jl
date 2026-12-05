@@ -382,6 +382,10 @@ function _validate_schema(model, df, config::DataModelConfig)
             hasproperty(df, c) ||
                 error("Covariate $(name) is declared as $(nameof(typeof(p))) with column $(c), but $(c) is not present in the DataFrame.")
         end
+        for grp in _constant_on_of(p)
+            hasproperty(df, grp) ||
+                throw(ArgumentError("Constant covariate $(name) is declared with constant_on = $(repr(grp)), but $(grp) is not a column of the DataFrame. Add the column or change `constant_on`."))
+        end
     end
 
     _check_missing(_get_col(df, config.time_col), config.time_col)

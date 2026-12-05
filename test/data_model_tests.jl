@@ -1176,7 +1176,7 @@ end
         @covariates begin
             t = Covariate()
             z = Covariate()
-            wt = ConstantCovariate(; constant_on = :ID)
+            wt = ConstantCovariate(; constant_on = [:ID, :SITE])
         end
         @formulas begin
             y ~ Normal(a + 0.1 * z + 0.01 * wt, s)
@@ -1184,7 +1184,8 @@ end
     end
     F = Union{Missing, Float64}
     ref = DataFrame(
-        ID = [1, 1, 1, 2, 2, 2], t = [0.0, 0.5, 1.0, 0.0, 1.0, 2.0], EVID = [1, 0, 0, 0, 0, 1],
+        ID = [1, 1, 1, 2, 2, 2], SITE = [1, 1, 1, 2, 2, 2], t = [0.0, 0.5, 1.0, 0.0, 1.0, 2.0],
+        EVID = [1, 0, 0, 0, 0, 1],
         AMT = zeros(6), RATE = zeros(6), CMT = ones(Int, 6),
         z = F[1.0, 2.0, 0.5, 1.5, 0.7, 1.1], wt = F[70, 70, 70, 55, 55, 55],
         y = F[missing, 0.1, -0.2, 0.3, 0.0, missing]
@@ -1212,6 +1213,16 @@ end
     @test_throws "varies within primary_id" mk(d)
     d = copy(ref); d.wt[4:6] .= missing
     @test_throws "missing on every row of ID 2" mk(d)
+
+    # A constant_on column absent from the data names the covariate (#536).
+    err = try
+        mk(select(ref, Not(:SITE)))
+        nothing
+    catch e
+        e
+    end
+    @test err isa ArgumentError
+    @test occursin("Constant covariate wt", err.msg) && occursin("constant_on = :SITE", err.msg)
 end
 
 @testset "DataModel RE validation only checks used covariates (valid)" begin
