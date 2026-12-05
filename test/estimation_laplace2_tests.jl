@@ -1358,6 +1358,12 @@ end
         end
         @test isapprox(collect(g), gfd; rtol = 1.0e-5, atol = 1.0e-5)
     end
+    # outer ForwardDiff over the gradient: the modes are held on the edge under Dual θ too
+    x0 = [θ0.a, 0.6, θ0.σ]
+    Had = NoLimits.ForwardDiff.jacobian(x0) do x
+        collect(NoLimits.objective_and_gradient(NoLimits.Laplace(), dm, ComponentArray(x, getaxes(θ0)))[2])
+    end
+    @test isapprox(Had, NoLimits.ForwardDiff.hessian(x -> reference(x...)[1], x0); rtol = 1.0e-6)
     # the interior formula sent λ to 0 with an unbounded objective
     res = @test_logs (:info, r"support edge of the random effect\(s\) η") match_mode = :any fit_model(
         dm, NoLimits.Laplace(); serialization = SciMLBase.EnsembleSerial()

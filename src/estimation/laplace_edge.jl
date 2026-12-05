@@ -6,7 +6,7 @@
 # is finite and positive, the integral is restricted to the support side of the edge. With
 # P = -H (the curvature of the method), σ_j² = (P⁻¹)_jj, z_j the distance of the mode from
 # the edge in units of σ_j, and u_j the outward slope of log f times σ_j when the mode sits
-# on the edge (ACTIVE coordinate, z_j = 0; u_j = 0 otherwise), the batch value is
+# on the edge (ACTIVE coordinate, z_j ≈ 0; u_j = 0 otherwise), the batch value is
 #     log f(b̂) + q/2 log 2π - 1/2 logdet P + Σ_j [u_j²/2 + log Φ(z_j - u_j)].
 # One such coordinate per batch: the exact Gaussian integral over the half-space. Several:
 # the product of the one-dimensional factors. log Φ(z) is exactly 0 in Float64 for
@@ -62,14 +62,23 @@ function _edge_foreach_coord(f::F, dm::DataModel, info::REBatchInfo, dists) wher
     return nothing
 end
 
-# (lo, hi) support edges per coordinate of b, or `nothing` when no coordinate has one.
-function _edge_bounds(dm::DataModel, info::REBatchInfo, tctx)
+# A mode on an edge is held one float inside the support: ForwardDiff orders Duals by value,
+# then partials, so at the exact edge a seed that points outward leaves the support.
+_edge_inside(e, s::Int) = s == -1 ? nextfloat(e) : prevfloat(e)
+
+# (lo, hi) support edges per coordinate of b, or `nothing` when no coordinate has one. With
+# `pin` the values a mode is held at (`_edge_inside`), only for edges of finite log density.
+function _edge_bounds(dm::DataModel, info::REBatchInfo, tctx; pin::Bool = false)
     tctx === nothing && return nothing
     nb = get_n_b(info)
     lo = Float64[]
     hi = Float64[]
     _edge_foreach_coord(dm, info, tctx.dists) do j, _, d
         l, h = _edge_support(d)
+        if pin
+            l = isfinite(l) && _edge_density_finite(d, l) ? _edge_inside(l, -1) : -Inf
+            h = isfinite(h) && _edge_density_finite(d, h) ? _edge_inside(h, 1) : Inf
+        end
         (isfinite(l) || isfinite(h)) || return nothing
         if isempty(lo)
             append!(lo, fill(-Inf, nb))
@@ -83,8 +92,8 @@ function _edge_bounds(dm::DataModel, info::REBatchInfo, tctx)
 end
 
 # Edges that enter the one-sided term at the mode b: coordinate `js[m]`, side `sg[m]` (-1
-# lower, +1 upper edge) and whether the mode sits exactly on the edge (`act[m]`, as
-# `_edge_pin` leaves it). `nothing` when the batch has none.
+# lower, +1 upper edge) and whether the mode is held on the edge (`act[m]`, as `_edge_pin`
+# leaves it). `nothing` when the batch has none.
 function _edge_coords(dm::DataModel, info::REBatchInfo, θ::ComponentArray, b, cache::_LLCache)
     get_n_b(info) == 0 && return nothing
     tctx = _safe_theta_ctx(dm, info, _laplace_floatize(θ), cache)
@@ -99,7 +108,7 @@ function _edge_coords(dm::DataModel, info::REBatchInfo, θ::ComponentArray, b, c
             (isfinite(e) && _edge_density_finite(d, e)) || continue
             push!(js, j)
             push!(sg, s)
-            push!(act, bj == e)
+            push!(act, bj == _edge_inside(e, s))
         end
         return nothing
     end
@@ -311,15 +320,15 @@ function _edge_grad_batch(
     return (logf = val.logf, logdet = val.logdet, grad = ComponentArray(grad, axs))
 end
 
-# Primal active-set Newton ascent of log f over the box [lo, hi] from b0 (Float64 θ).
-# Coordinates on an edge (or, with the gradient `g0` of a failed interior solve, pushed
-# toward one) start active and are set exactly to the edge; a free coordinate that reaches
+# Primal active-set Newton ascent of log f over the box [lo, hi] (`_edge_bounds` with `pin`)
+# from b0 (Float64 θ). Coordinates on an edge (or, with the gradient `g0` of a failed
+# interior solve, pushed toward one) start active and are set to the edge; a free coordinate that reaches
 # an edge becomes active, an active one whose slope points inward is released. Returns
 # (b, logf, g_norm) with g_norm the gradient norm over the free coordinates, or `nothing`
 # when the iteration fails.
 function _edge_pin(f::F, b0, g0, lo, hi, gtol::Float64; maxiters::Int = 50) where {F}
     nb = length(b0)
-    b = collect(Float64, b0)
+    b = Float64[clamp(_laplace_value(b0[j]), lo[j], hi[j]) for j in 1:nb]
     act = zeros(Int, nb)
     for j in 1:nb
         if b[j] == lo[j] || (g0 !== nothing && isfinite(lo[j]) && g0[j] < -gtol)
@@ -398,6 +407,12 @@ function _edge_store!(cache::_LaplaceCache, bi::Int, r)
     return nothing
 end
 
+# A coordinate of b on its edge (or on the exact support edge, one float beyond).
+function _edge_reached(b, bounds)
+    lo, hi = bounds
+    return any(j -> _laplace_value(b[j]) <= lo[j] || _laplace_value(b[j]) >= hi[j], eachindex(lo))
+end
+
 # Warm start with coordinates on an edge (the previous constrained mode): solve the
 # constrained problem from it directly. Returns true when the batch is done.
 function _edge_pin_warm!(
@@ -408,7 +423,7 @@ function _edge_pin_warm!(
         cache.bstar_cache.has_bstar[bi] ? cache.bstar_cache.b_star[bi] : nothing
     lo, hi = bounds
     (w !== nothing && length(w) == length(lo)) || return false
-    any(j -> w[j] == lo[j] || w[j] == hi[j], eachindex(lo)) || return false
+    _edge_reached(w, bounds) || return false
     f = _LaplaceLogfBatch(dm, info, θ_val, const_cache, ll_cache, tctx)
     r = _edge_pin(f, w, nothing, lo, hi, Float64(grad_tol))
     r === nothing && return false
@@ -416,18 +431,20 @@ function _edge_pin_warm!(
     return true
 end
 
-# After an interior solve that did not reach the gradient tolerance: the constrained mode,
-# when a coordinate is pushed against a support edge and the result is not worse.
+# After an interior solve that did not reach the gradient tolerance or ended on an edge: the
+# constrained mode, when a coordinate is pushed against a support edge and the result is not
+# worse.
 function _edge_pin_solved(
         cache::_LaplaceCache, bi::Int, dm::DataModel, info::REBatchInfo, θ_val,
         const_cache::REConstantsCache, ll_cache::_LLCache, tctx, bounds, b, logf_b, grad_tol
     )
     lo, hi = bounds
     length(b) == length(lo) || return nothing
-    g, _ = _laplace_gradb_cached!(cache, bi, dm, info, θ_val, const_cache, ll_cache, b; tctx = tctx)
-    all(isfinite, g) || return nothing
     f = _LaplaceLogfBatch(dm, info, θ_val, const_cache, ll_cache, tctx)
-    r = _edge_pin(f, b, g, lo, hi, Float64(grad_tol))
+    bc = Float64[clamp(_laplace_value(b[j]), lo[j], hi[j]) for j in eachindex(lo)]
+    g = ForwardDiff.gradient(f, bc, _logfb_grad_cfg(f, bc), Val(false))
+    all(isfinite, g) || return nothing
+    r = _edge_pin(f, bc, g, lo, hi, Float64(grad_tol))
     r === nothing && return nothing
     r.logf >= logf_b - 1.0e-8 * (1 + abs(logf_b)) || return nothing
     return r
@@ -473,7 +490,7 @@ function _edge_report(
             for (e, s) in ((lo[j], -1), (hi[j], 1))
                 isfinite(e) || continue
                 out = s * g[j]
-                if b[j] == e && _edge_density_finite(d, e)
+                if _laplace_value(b[j]) == _edge_inside(e, s) && _edge_density_finite(d, e)
                     out > 0 && (handled[re] = get(handled, re, 0) + 1)
                 elseif isfinite(out) && out > tol && abs(b[j] - e) <= 1.0e-3 * max(1.0, abs(e), abs(b[j]))
                     unhandled[re] = get(unhandled, re, 0) + 1

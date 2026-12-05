@@ -295,8 +295,10 @@ edge only (one-sided Laplace approximation).
   or diverges at the edge (`LogNormal`, `Gamma` with shape other than 1) and multivariate
   distributions are not treated.
 - The inner problem is solved as a constrained maximisation. A coordinate is *active* when
-  its mode is exactly on the edge and the slope of the log joint density points out of the
-  support; the other coordinates of the batch satisfy the usual stationarity condition.
+  its mode is on the edge and the slope of the log joint density points out of the
+  support; the other coordinates of the batch satisfy the usual stationarity condition. An
+  active coordinate is stored as the floating-point number next to the edge inside the
+  support, so the reported empirical Bayes estimate differs from the edge in the last bit.
 - With `P = -H` the curvature at the constrained mode, `σ_j² = (P⁻¹)_jj`, `z_j` the
   distance of the mode from the edge divided by `σ_j` (0 for an active coordinate) and `u_j`
   the outward slope of an active coordinate times `σ_j` (0 otherwise), the batch

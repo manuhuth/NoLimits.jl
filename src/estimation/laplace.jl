@@ -1888,7 +1888,7 @@ function _laplace_compute_bstar_batch!(
     logf(b) = st === nothing ?
         _laplace_logf_batch(dm, info, θ_val, b, const_cache, ll_cache; tctx = tctx) :
         _ba_logf(st, dm, θ_val, b, const_cache, ll_cache, pool, ctxs)
-    ebounds = edge ? _edge_bounds(dm, info, tctx) : nothing
+    ebounds = edge ? _edge_bounds(dm, info, tctx; pin = true) : nothing
     ebounds !== nothing && _edge_pin_warm!(
         cache, bi, dm, info, θ_val, const_cache, ll_cache, tctx, ebounds, grad_tol
     ) && return nothing
@@ -2004,7 +2004,8 @@ function _laplace_compute_bstar_batch!(
         g_best_norm = isfinite(g0_norm) ? g0_norm : Inf
     end
     # mode on a support edge of a bounded random effect (laplace_edge.jl)
-    if ebounds !== nothing && isfinite(best_f) && g_best_norm > grad_tol
+    if ebounds !== nothing && isfinite(best_f) &&
+            (g_best_norm > grad_tol || _edge_reached(b_best, ebounds))
         pinned = _edge_pin_solved(
             cache, bi, dm, info, θ_val, const_cache, ll_cache, tctx, ebounds, b_best,
             best_f, grad_tol
@@ -2130,7 +2131,8 @@ function _laplace_compute_bstar_batch!(
             k = min(k * 2, n)
         end
         stats = (;
-            ran = true, g_before = Float64(g_before), g_after = Float64(g_best_norm),
+            ran = true, g_before = Float64(_laplace_value(g_before)),
+            g_after = Float64(_laplace_value(g_best_norm)),
             f_before = Float64(f_before), f_after = Float64(best_f), n_starts, rounds,
         )
     end
