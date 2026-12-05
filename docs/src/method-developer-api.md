@@ -287,14 +287,16 @@ Simplex-valued random effects (`MvLogitNormal`, `Dirichlet`) with `d + 1` compon
 mode or curvature in their natural coordinates, so the mode-based primitives work in the `d`
 additive-log-ratio coordinates `u_k = log(η_k / η_{d+1})`. The batch vector `b` is passed and
 returned on the natural scale in every function. `empirical_bayes` returns the mode in `u`
-mapped to the simplex; `laplace_marginal` and `ghq_marginal` integrate over `u`;
-`complete_data_loglikelihood_hessian` returns the Hessian with respect to `u` (`d` rows per
-simplex level) of `log p(y, u | θ)`, which includes the Jacobian term `Σ_k log η_k`;
-`empirical_bayes_covariance` returns the inverse of its negative mapped to the natural
-coordinates by the delta method (`d + 1` rows per level, rank `d`); and the `:importance`
-proposal of `sample_random_effect_draws` is Gaussian in `u`, with draws returned on the simplex.
-`complete_data_loglikelihood`, `re_logprior` and `complete_data_loglikelihood_gradient` use the
-natural coordinates and the density with respect to `η_1, ..., η_d`.
+mapped to the simplex; `laplace_marginal` and `ghq_marginal` integrate over `u`. The batch
+forms of `complete_data_loglikelihood` and `re_logprior` return the densities in `u`,
+`log p(y, u | θ) = log p(y, η | θ) + Σ_k log η_k` and `log p(u | θ) = log p(η | θ) + Σ_k log η_k`;
+`complete_data_loglikelihood_gradient` and `complete_data_loglikelihood_hessian` return the
+derivatives of `log p(y, u | θ)` with respect to `u` (`d` entries or rows per simplex level
+instead of `d + 1`); `empirical_bayes_covariance` returns the inverse of the negative Hessian
+in `u`, so `tr(Σ * H) = -d` holds as for other random effects; and the `:importance` proposal
+of `sample_random_effect_draws` is Gaussian in `u`, with draws returned on the simplex. The
+per-individual and population forms of `complete_data_loglikelihood` and `re_logprior` take
+`η` and return the density with respect to `η_1, ..., η_d`.
 
 ## Stability
 

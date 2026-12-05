@@ -174,6 +174,12 @@ outside the support), done once in the batch of the level's first individual. Th
 per-individual form evaluates the density of every level in the given η, fixed or not.
 No ODE. θ is natural-scale and symmetrized here.
 `complete_data_loglikelihood == conditional_loglikelihood + re_logprior` at batch scale.
+
+For a simplex-valued random effect (`MvLogitNormal`, `Dirichlet`) with `d + 1` components the
+batch form returns the density in the `d` additive-log-ratio coordinates
+`u_k = log(x_k / x_{d+1})`, `log p(u | θ) = log p(x | θ) + Σ_k log x_k`; `b` is passed on the
+natural scale. The per-individual form returns `log p(x | θ)`, the density with respect to
+`x_1, ..., x_d`.
 """
 function re_logprior(
         dm::DataModel, batch::REBatchInfo, θ::ComponentArray, b;
@@ -182,6 +188,12 @@ function re_logprior(
     )
     _dev_check_b(:re_logprior, batch, b)
     anneal_sds = _as_namedtuple(anneal_sds)
+    if _has_chart(dm)
+        cbatch, u = _dev_chart(dm, batch, b)
+        return _re_logpdf_batch(
+            dm, cbatch, θ, u, const_cache, _dev_ll_cache(dm, cache); anneal_sds = anneal_sds
+        )::promote_type(eltype(θ), eltype(b))
+    end
     return _re_logpdf_batch(
         dm, batch, θ, b, const_cache, _dev_ll_cache(dm, cache); anneal_sds = anneal_sds
     )
@@ -228,6 +240,12 @@ one batch. The batch form is canonical (the object an empirical-Bayes solver max
 per-individual form double-counts a shared grouping level's prior in crossed designs, so prefer
 the batch form for fitting. θ is symmetrized here. The population form (summing over all
 individuals, with η supplied or resolved from a fit) is documented above.
+
+For a simplex-valued random effect (`MvLogitNormal`, `Dirichlet`) with `d + 1` components the
+batch form, its gradient and its Hessian refer to the `d` additive-log-ratio coordinates
+`u_k = log(x_k / x_{d+1})`: the value is `log p(y, u | θ) = log p(y, x | θ) + Σ_k log x_k`,
+the density an empirical-Bayes solver maximizes and `laplace_marginal` expands. `b` is passed
+on the natural scale. The per-individual and population forms return `log p(y, x | θ)`.
 """
 function complete_data_loglikelihood(
         dm::DataModel, batch::REBatchInfo, θ::ComponentArray, b;
@@ -236,6 +254,13 @@ function complete_data_loglikelihood(
     )
     _dev_check_b(:complete_data_loglikelihood, batch, b)
     anneal_sds = _as_namedtuple(anneal_sds)
+    if _has_chart(dm)
+        cbatch, u = _dev_chart(dm, batch, b)
+        return _laplace_logf_batch(
+            dm, cbatch, θ, u, const_cache, _dev_ll_cache(dm, cache);
+            anneal_sds = anneal_sds, tctx = tctx
+        )::promote_type(eltype(θ), eltype(b))
+    end
     return _laplace_logf_batch(
         dm, batch, θ, b, const_cache, _dev_ll_cache(dm, cache);
         anneal_sds = anneal_sds, tctx = tctx
@@ -256,15 +281,31 @@ end
 
 `∇_b log p(y, η | θ)` at the natural-scale batch RE vector `b`, via ForwardDiff. For a single
 independent subject, build a singleton batch with `build_re_batch_infos`.
+
+For a simplex-valued random effect (`MvLogitNormal`, `Dirichlet`) with `d + 1` components the
+gradient is taken with respect to the `d` additive-log-ratio coordinates
+`u_k = log(x_k / x_{d+1})` of each level, of `log p(y, u | θ)` (the batch form of
+[`complete_data_loglikelihood`](@ref)), at `u(b)`: `d` entries per simplex level instead of
+`d + 1`. `b` is passed on the natural scale.
 """
 function complete_data_loglikelihood_gradient(
         dm::DataModel, batch::REBatchInfo, θ::ComponentArray, b;
         const_cache::REConstantsCache, cache = nothing
     )
     _dev_check_b(:complete_data_loglikelihood_gradient, batch, b)
-    f = _LaplaceLogfBatch(dm, batch, θ, const_cache, _dev_ll_cache(dm, cache))
+    if _has_chart(dm)
+        cbatch, u = _dev_chart(dm, batch, b)
+        return _dev_logf_gradient(
+            dm, cbatch, θ, u, const_cache, _dev_ll_cache(dm, cache)
+        )::Vector{promote_type(eltype(θ), eltype(b))}
+    end
+    return _dev_logf_gradient(dm, batch, θ, b, const_cache, _dev_ll_cache(dm, cache))
+end
+
+function _dev_logf_gradient(dm, batch, θ, b, const_cache, c)
+    f = _LaplaceLogfBatch(dm, batch, θ, const_cache, c)
     # Own the result buffer: the chunk size is chosen at run time, so `gradient` infers `Any`.
-    g = similar(b, promote_type(eltype(θ), eltype(b)))
+    g = Vector{promote_type(eltype(θ), eltype(b))}(undef, length(b))
     ForwardDiff.gradient!(g, f, b)
     return g
 end
@@ -283,8 +324,8 @@ additive-log-ratio coordinates `u_k = log(x_k / x_{d+1})` of each such level: th
 `log p(y, u | θ) = log p(y, x(u) | θ) + Σ_k log x_k(u)` at `u(b)`, a square matrix of the
 chart dimension (`d` instead of `d + 1` per simplex level, other random effects unchanged).
 `b` is still passed on the natural scale. This is the curvature `laplace_marginal` and
-[`empirical_bayes_covariance`](@ref) use; `complete_data_loglikelihood` and
-`complete_data_loglikelihood_gradient` stay in the natural coordinates.
+[`empirical_bayes_covariance`](@ref) use, and the Hessian of the batch form of
+[`complete_data_loglikelihood`](@ref).
 """
 function complete_data_loglikelihood_hessian(
         dm::DataModel, batch::REBatchInfo, θ::ComponentArray, b;
@@ -439,9 +480,10 @@ per-batch modes (aligned with `build_re_batch_infos` order) and returns one `Σ`
 Call [`empirical_bayes`](@ref) alone when only the modes are needed - the Hessian is never
 computed there. `Σ` is `nothing` when `−H` is not positive definite after jitter, and a 0×0
 matrix for a batch whose random effects are all fixed through `constants_re`.
-For a simplex-valued random effect (`MvLogitNormal`, `Dirichlet`) the curvature is taken in
-its additive-log-ratio coordinates and `Σ` is the delta-method covariance on the natural
-coordinates (singular, rows sum to 0).
+For a simplex-valued random effect (`MvLogitNormal`, `Dirichlet`) with `d + 1` components `H`
+and `Σ` refer to its `d` additive-log-ratio coordinates `u_k = log(x_k / x_{d+1})`: `Σ` is the
+inverse of the negative [`complete_data_loglikelihood_hessian`](@ref), with `d` rows per
+simplex level instead of `d + 1`. `b_star` is passed on the natural scale.
 """
 function empirical_bayes_covariance(
         dm::DataModel, θ::ComponentArray, batch::REBatchInfo, b_star;
@@ -453,7 +495,6 @@ function empirical_bayes_covariance(
     get_batch_re_dim(batch) == 0 && return zeros(eltype(θ), 0, 0)
     c = _dev_ll_cache(dm, cache, curvature)
     θ_re = symmetrize_psd_parameters(θ, get_fixed(get_model(dm)))
-    nat_batch = batch
     batch, b_star = _dev_chart(dm, batch, b_star)
     _, _, chol = _laplace_logdet_negH(
         dm, batch, θ_re, b_star, const_cache, c, nothing, 1;
@@ -461,11 +502,7 @@ function empirical_bayes_covariance(
         scale_factor = scale_factor, hmode = curvature
     )
     (chol === nothing || chol.info != 0) && return nothing
-    Σ = Matrix(inv(chol))
-    batch === nat_batch && return Σ
-    # simplex REs: delta method from the ALR chart to the natural coordinates
-    J = _chart_jacobian(batch, b_star)
-    return J * Σ * J'
+    return Matrix(inv(chol))
 end
 
 function empirical_bayes_covariance(
@@ -961,6 +998,7 @@ function sample_random_effect_draws(
         for r in 1:n_samples
             u_r = rand(rng, q)
             @inbounds draws[:, r] = _natural_from_chart(cbatch, u_r)
+            # chart batch and chart vector: the chart density log p(y, u | θ)
             logp = complete_data_loglikelihood(
                 _sampling_dm(dm), cbatch, θ_re, u_r; const_cache = const_cache, cache = c
             )

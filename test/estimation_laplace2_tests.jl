@@ -1999,8 +1999,29 @@ end
         @test NoLimits.objective_and_gradient(NoLimits.Laplace(), ctx, θ)[1] ≈ ref atol = 1.0e-6
         eb = empirical_bayes(dm, θ)
         @test all(b -> length(b) == 2 && all(>(0), b) && abs(sum(b) - 1) < 1.0e-12, eb)
+        # Dev API: value, gradient, Hessian and covariance of a batch refer to the chart.
         Σ = empirical_bayes_covariance(dm, θ, eb)
-        @test all(S -> size(S) == (2, 2) && S[1, 1] > 0 && maximum(abs, sum(S; dims = 2)) < 1.0e-12, Σ)
+        _, infos, cc = build_re_batch_infos(dm, NamedTuple())
+        for bi in eachindex(infos)
+            (t, y) = groups[only(get_batch_individuals(infos[bi]))]
+            g = z -> prior(θ, z) + loglik(logistic(z), t, y, θ.σ)
+            z = log(eb[bi][1] / eb[bi][2])
+            H = complete_data_loglikelihood_hessian(dm, infos[bi], θ, eb[bi]; const_cache = cc)
+            @test size(H) == (1, 1) && size(Σ[bi]) == (1, 1)
+            @test H[1, 1] ≈ d2(g, z) rtol = 1.0e-8
+            @test Σ[bi] ≈ inv(-H) rtol = 1.0e-8
+            @test tr(Σ[bi] * H) ≈ -1 rtol = 1.0e-8
+            x = [0.3, 0.7]
+            zx = log(x[1] / x[2])
+            @test complete_data_loglikelihood(dm, infos[bi], θ, x; const_cache = cc) ≈ g(zx) rtol = 1.0e-10
+            @test complete_data_loglikelihood(dm, infos[bi], θ, x; const_cache = cc) ≈
+                conditional_loglikelihood(dm, infos[bi], θ, x; const_cache = cc) +
+                re_logprior(dm, infos[bi], θ, x; const_cache = cc) rtol = 1.0e-10
+            gr = complete_data_loglikelihood_gradient(dm, infos[bi], θ, x; const_cache = cc)
+            @test length(gr) == 1
+            @test gr[1] ≈ FiniteDifferences.central_fdm(5, 1)(g, zx) rtol = 1.0e-7
+            @test abs(only(complete_data_loglikelihood_gradient(dm, infos[bi], θ, eb[bi]; const_cache = cc))) < 1.0e-6
+        end
         for method in (NoLimits.Laplace(), NoLimits.FOCEI(), NoLimits.FOCEI(; interaction = false))
             obj(x) = NoLimits.objective_and_gradient(method, dm, ComponentArray(x, getaxes(θ)))[1]
             v, g = NoLimits.objective_and_gradient(method, dm, θ)
@@ -2064,9 +2085,6 @@ end
     b1 = empirical_bayes(dm_ln, θ)[1]
     z1 = log(b1[1] / b1[2])
     g1 = gs[only(get_batch_individuals(infos[1]))]
-    H = complete_data_loglikelihood_hessian(dm_ln, infos[1], θ, b1; const_cache = cc)
-    @test size(H) == (1, 1)
-    @test H[1, 1] ≈ d2(g1, z1) rtol = 1.0e-8
     s = sample_random_effect_draws(dm_ln, θ, infos[1], b1; n_samples = 50, const_cache = cc, rng = Xoshiro(1))
     D = get_draws(s)
     @test size(D) == (2, 50) && all(>(0), D) && maximum(abs, sum(D; dims = 1) .- 1) < 1.0e-12

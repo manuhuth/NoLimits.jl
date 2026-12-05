@@ -237,9 +237,8 @@ This release changes the plotting API without deprecation paths:
   sum to 1 exactly; this also holds for `empirical_bayes` and for the final EB modes of
   SAEM and MCEM fits, whose objectives are unchanged. The final EB modes of SAEM and MCEM
   fits with a simplex random effect are now the modes in the additive-log-ratio
-  coordinates, mapped to the simplex, so their values change. For such a random
-  effect `empirical_bayes_covariance` returns the delta-method covariance on the natural
-  coordinates (rank `d`). Models without simplex random effects are not affected.
+  coordinates, mapped to the simplex, so their values change. Models without simplex
+  random effects are not affected.
 - `GHQuadrature` integrates an `MvLogitNormal` random effect with `d + 1` components over
   its `d` additive-log-ratio coordinates, with the mode-centered rule used for `MvNormal`
   random effects (#509). Before, the empirical-Bayes modes were solved in the `d + 1`
@@ -250,11 +249,19 @@ This release changes the plotting API without deprecation paths:
   is the same, so objective values, `get_loglikelihood`, `ghq_marginal` and Wald/profile
   results change only by rounding. A batch now has `d` instead of `d + 1` dimensions:
   `level = :auto` therefore refines a fit with `d = 1` (its level, objective value and
-  estimates change), and the `rule_check` note is no longer computed for `d = 1`. In the
-  method-developer API, `complete_data_loglikelihood_hessian` returns the Hessian in the
-  additive-log-ratio coordinates for a simplex random effect (`d` instead of `d + 1`
-  rows per level), and the `:importance` proposal of `sample_random_effect_draws` is
-  Gaussian in these coordinates, with draws returned on the simplex.
+  estimates change), and the `rule_check` note is no longer computed for `d = 1`.
+- Method-developer API, simplex-valued random effects (`MvLogitNormal`, `Dirichlet`) with
+  `d + 1` components (#509): the batch-level primitives refer to the `d`
+  additive-log-ratio coordinates `u`, and the batch vector `b` is still passed on the
+  natural scale. Output shapes change: `complete_data_loglikelihood_gradient` returns `d`
+  entries per simplex level instead of `d + 1`, and `complete_data_loglikelihood_hessian`
+  and `empirical_bayes_covariance` return `d` rows and columns per level, so
+  `empirical_bayes_covariance` is the inverse of the negative Hessian. The batch forms of
+  `complete_data_loglikelihood` and `re_logprior` return the densities in `u`, which
+  include the term `Σ_k log η_k` of the change of variables; their per-individual and
+  population forms are unchanged. The `:importance` proposal of
+  `sample_random_effect_draws` is Gaussian in `u`, with draws returned on the simplex;
+  before, its covariance was singular.
 
 - `get_loglikelihood` of a `GHQuadrature` fit, its Wald and profile intervals in
   `compute_uq`, and the method-developer `ghq_marginal` solve the empirical-Bayes modes
