@@ -147,7 +147,8 @@ With `DataModel(...; likelihood_weights = :v)` each individual's conditional log
   random effects, otherwise `n_samples` fixed draws (`:auto` uses max(16, 4 n_b)). With
   fewer draws than n_b + 1 (dense family, `PlanarFlowFamily`) or a single draw (diagonal
   family) the sample-average ELBO has no maximum, and `fit_model` raises an
-  `ArgumentError`.
+  `ArgumentError`. A `PlanarFlowFamily` always uses Monte Carlo draws;
+  `expectation = :quadrature` is rejected for it.
 - `init = :laplace`: start each q at the Laplace approximation of the batch posterior at
   the starting values; `:prior` starts from the random-effect prior.
 - `refine = :auto`, `refine_nodes = 64`: after the joint fit, maximize an adaptive

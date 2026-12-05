@@ -194,6 +194,10 @@ end
     @test_throws ErrorException PlanarFlowFamily(0)
     @test_throws ErrorException PlanarFlowFamily(2; base = :full)
     @test NoLimits.VEM(; family = PlanarFlowFamily(2)).flow == 2
+    # fixed quadrature nodes leave the flow ELBO unbounded (#533)
+    @test_throws "Use expectation = :auto or :mc" NoLimits.VEM(; family = PlanarFlowFamily(2), expectation = :quadrature)
+    @test_throws ArgumentError NoLimits.VEM(; family = PlanarFlowFamily(1; base = :diagonal), expectation = :quadrature)
+    @test NoLimits.VEM(; family = PlanarFlowFamily(2), expectation = :mc).expectation === :mc
     @test_throws ArgumentError NoLimits._vem_check_n_samples(NoLimits.VEM(; family = PlanarFlowFamily(1; base = :diagonal), n_samples = 2), [2])
     @test NoLimits.VEM(; family = PlanarFlowFamily(2)).optim_kwargs.reltol == 1.0e-12
     @test NoLimits.VEM().optim_kwargs.reltol == 1.0e-8

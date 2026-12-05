@@ -101,7 +101,9 @@ effects: no inner mode finding or Hessian per objective evaluation, unlike Lapla
   rule in the base space (7 nodes for scalar random effects, level 5 / 4 for 2 / 3
   dimensions), deterministic and far more accurate than a few draws for small batches;
   `:mc` uses `n_samples` fixed draws (the paper's sample-average approximation). `:auto`
-  picks quadrature for batches with ≤ 3 random effects.
+  picks quadrature for batches with ≤ 3 random effects. A [`PlanarFlowFamily`](@ref)
+  always uses draws: `:quadrature` is rejected for it, since on fixed nodes the flow ELBO
+  is unbounded.
 - `family = :dense`: `:dense` (full lower-triangular scale) or `:diagonal` (mean-field)
   Gaussian family in the standardized random-effect space, or a
   [`PlanarFlowFamily`](@ref) (normalizing planar flow on the Gaussian base draw). Mean-field q cannot represent
@@ -232,6 +234,12 @@ function VEM(;
     expectation = _as_symbol(expectation)
     expectation in (:auto, :mc, :quadrature) ||
         error("VEM: expectation must be :auto, :mc or :quadrature. Got: $expectation")
+    # the optimizer can place a planar step at a fixed node and grow the log-determinant there
+    (flow > 0 && expectation === :quadrature) && throw(
+        ArgumentError(
+            "VEM: expectation = :quadrature is not valid for a PlanarFlowFamily: on fixed quadrature nodes the flow ELBO is unbounded. Use expectation = :auto or :mc (Monte Carlo draws)."
+        )
+    )
     n_is >= 0 || error("VEM: n_is must be ≥ 0. Got: $n_is")
     is_df > 0 || error("VEM: is_df must be > 0. Got: $is_df")
     refine_nodes >= 1 || error("VEM: refine_nodes must be ≥ 1. Got: $refine_nodes")

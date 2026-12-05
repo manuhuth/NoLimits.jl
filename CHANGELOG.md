@@ -168,6 +168,9 @@ This release changes the plotting API without deprecation paths:
   no maximum: `n_samples <= n_b` for the dense family and planar flows, `n_samples = 1`
   for the diagonal family, in any batch that uses Monte Carlo draws. Such fits returned
   `converged = true` with meaningless variational distributions (#533).
+- `VEM(; family = PlanarFlowFamily(K), expectation = :quadrature)` raises an
+  `ArgumentError` pointing to `:auto`/`:mc`: on fixed quadrature nodes the flow ELBO is
+  unbounded and was reported far above log p(y | θ) (#533).
 
 ## v0.3.0
 
