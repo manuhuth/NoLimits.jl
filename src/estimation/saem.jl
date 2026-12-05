@@ -639,7 +639,8 @@ that `Laplace`/`FOCEI`/`GHQuadrature` maximize.
 - `anneal_to_fixed = ()`, `anneal_schedule = :exponential`, `anneal_min_sd = 1e-5`: shrink
   the prior SD of the named random effects over the iterations. `:exponential` and
   `:linear` end at `anneal_min_sd`; `:gamma` keeps the start SD for `iter ≤ t0` and then
-  decays as `sd0 * (iter - t0)^(-kappa)`, floored at `anneal_min_sd`.
+  decays as `sd0 * (iter - t0)^(-kappa)`, floored at `anneal_min_sd`. The Q drift test does
+  not pass while the SD shrinks; `rtol_Q = Inf` stops on the θ drift test alone.
 - `store_obsLL::Bool = false`, `obsLL_every::Int = 1`: store the observed-data
   log-likelihood every `obsLL_every`-th iteration in the diagnostics. `obsLL_every` also
   sets how often the value is computed for `verbose` and the progress bar (one extra pass
