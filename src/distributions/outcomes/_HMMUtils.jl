@@ -126,13 +126,14 @@ end
 
 # log(p) for a state probability. Below 1e-150 the argument is first rescaled by an
 # exact power of two: nested-Dual second-order partials of log carry 1/p², which
-# underflows to -Inf there although the value is finite.
+# underflows to -Inf there although the value is finite. Float exponents: Enzyme's type
+# analysis rejects the integer bit arithmetic of `exp2(::Int)`.
 @inline function _hmm_log(p)
     v = _primal(p)
     (v > 0 && v < 1.0e-150) || return log(p)
     e = exponent(v)
     h = -e ÷ 2
-    return log((p * exp2(h)) * exp2(-e - h)) + e * log(2.0)
+    return log((p * exp2(Float64(h))) * exp2(Float64(-e - h))) + e * log(2.0)
 end
 
 # Posterior from per-state log weights lw (log prior + log emission) with
