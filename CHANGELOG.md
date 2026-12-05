@@ -155,6 +155,10 @@ This release changes the plotting API without deprecation paths:
   observation, for example in new data, hold `missing`. This applies to every
   `re_mode` and to MCMC/VI fits (#383).
 
+- `ContinuousTransitionMatrix` rejects a zero off-diagonal rate in its constructor with an
+  `ArgumentError` that names the entry `Q[i,j]` (#526). Such a start was already rejected
+  later by `@fixedEffects`, with a flat-index label.
+
 - An explicit `propagation_mode = :pathsum` throws an error when the path sum is
   ill-conditioned, i.e. when its round-off bound exceeds `1e-8` times a state probability
   (short gaps or nearly equal exit rates), instead of returning inaccurate probabilities.

@@ -88,6 +88,12 @@ end
         @test_throws ErrorException ContinuousTransitionMatrix(Q)
     end
 
+    @testset "error: zero off-diagonal rate" begin
+        Q = [-0.3 0.3 0.0; 0.1 -0.5 0.4; 0.0 0.0 0.0]
+        @test_throws ArgumentError ContinuousTransitionMatrix(Q)
+        @test_throws r"Q\[1,3\] is zero" ContinuousTransitionMatrix(Q; name = :Q)
+    end
+
     @testset "error: invalid scale" begin
         @test_throws ErrorException ContinuousTransitionMatrix(
             _make_q3(); scale = :stickbreakrows
@@ -124,18 +130,20 @@ end
             -1.0 0.4 0.3 0.3;
             0.2 -0.8 0.3 0.3;
             0.1 0.1 -0.5 0.3;
-            0.0 0.2 0.3 -0.5
+            0.1 0.2 0.3 -0.5
         ]
         p = ContinuousTransitionMatrix(Q)  # silently recomputes diagonal
         t = lograterows_forward(p.value)
         @test length(t) == 12  # 4*3
+        @test all(isfinite, t)
         Q2 = lograterows_inverse(t, 4)
+        @test isapprox(Q2, p.value; atol = 1.0e-12)
         for i in 1:4
             @test isapprox(sum(Q2[i, :]), 0.0; atol = 1.0e-12)
         end
         for i in 1:4, j in 1:4
             i == j && continue
-            @test Q2[i, j] >= 0
+            @test Q2[i, j] > 0
         end
     end
 
