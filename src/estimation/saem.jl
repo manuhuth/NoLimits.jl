@@ -317,8 +317,24 @@ function _saem_mstep_optf(obj::F, adtype, n::Int) where {F}
             fg = _ErasedValueGradient((G, z, p) -> _saem_fg_grad!(fgc, obj, G, z, p))
         )
     end
-    return OptimizationFunction(obj, adtype)
+    return _mstep_plain_optf(obj, adtype)
 end
+
+# Float64 return asserted for backends that differentiate the Float64 primal call (Enzyme
+# reverse needs an inferable scalar return).
+struct _MStepTypedObjective{F}
+    f::F
+end
+(o::_MStepTypedObjective)(z::AbstractVector{Float64}, p) = o.f(z, p)::Float64
+(o::_MStepTypedObjective)(z, p) = o.f(z, p)
+
+_mstep_plain_optf(obj, adtype::Optimization.AutoForwardDiff) = OptimizationFunction(obj, adtype)
+_mstep_plain_optf(obj, adtype) = OptimizationFunction(_MStepTypedObjective(obj), adtype)
+
+# The M-step objectives cache their last Float64 value. Only safe where a Float64 call is
+# never differentiated: a backend tracing the primal call (Enzyme) would get a constant.
+_mstep_value_cache_on(adtype) =
+    adtype isa Union{Optimization.AutoForwardDiff, Optimization.AutoFiniteDiff}
 
 # ── anneal_to_fixed helpers ──────────────────────────────────────────────────
 
@@ -4743,7 +4759,7 @@ function _fit_model(
                         fe, q2_free_now, collect(θt_q2), method.optimizer, user_lb,
                         user_ub, NamedTuple(); allow_bbo = false, method_label = "SAEM"
                     )
-                    optf_q2 = OptimizationFunction(obj_q2, method.adtype)
+                    optf_q2 = _mstep_plain_optf(obj_q2, method.adtype)
                     z0_q2 = _z_from_q2(θ0_q2)
                     prob_q2 = use_bounds_q2 ?
                         OptimizationProblem(
@@ -4822,7 +4838,8 @@ function _fit_model(
                     )
                 end
             else
-                obj_cache = (θ = Ref{Any}(nothing), obj = Ref{Any}(nothing))
+                obj_cache = (θ = Ref{Union{Nothing, Vector{Float64}}}(nothing), obj = Ref(NaN))
+                cache_on = _mstep_value_cache_on(method.adtype)
                 obj_at_new = nothing
                 # Single-assignment aliases for the captured per-iteration state: the
                 # `*_iter` locals (and `axs_free`) are assigned twice per iteration, so
@@ -4845,10 +4862,10 @@ function _fit_model(
                     any(isnan, z) && return eltype(z)(Inf)
                     θt_free_loc = _θt_from_z(z)
                     θt_vec = θt_free_loc
-                    use_cache = !(eltype(θt_free_loc) <: ForwardDiff.Dual)
-                    if use_cache && obj_cache.θ[] !== nothing &&
-                            length(obj_cache.θ[]) == length(θt_vec)
-                        maxdiff = _maxabsdiff(θt_vec, obj_cache.θ[])
+                    use_cache = cache_on && eltype(θt_free_loc) === Float64
+                    cached_θ = obj_cache.θ[]
+                    if use_cache && cached_θ !== nothing && length(cached_θ) == length(θt_vec)
+                        maxdiff = _maxabsdiff(θt_vec, cached_θ)
                         if maxdiff == 0.0
                             return obj_cache.obj[]
                         end
@@ -4880,7 +4897,7 @@ function _fit_model(
                     !isfinite(obj) && return T(Inf)
                     _saem_mstep_record!(mstep_curv, z, obj)
                     if use_cache
-                        obj_cache.θ[] = copy(θt_vec)
+                        obj_cache.θ[] = copyto!(Vector{Float64}(undef, length(θt_vec)), θt_vec)
                         obj_cache.obj[] = obj
                     end
                     return obj

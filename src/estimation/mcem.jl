@@ -2093,11 +2093,14 @@ function _fit_model(
                 _, _, _q2_from_z, _z_from_q2 = _precondition_maps(
                     get_model(dm), q2_free_now, θt_q2, axs_q2, _precondition_on(method)
                 )
+                # Single-assignment alias: `θt_full_curr` is reassigned per iteration, so
+                # capturing it directly boxes it (untyped for Enzyme).
+                θt_full_q2_base = θt_full_curr
                 function obj_q2(z, p)
                     any(isnan, z) && return eltype(z)(Inf)
                     ψt_ca = _q2_from_z(z)
                     T = eltype(ψt_ca)
-                    θt_full_q2 = ComponentArray(T.(collect(θt_full_curr)), axs_full)
+                    θt_full_q2 = ComponentArray(T.(collect(θt_full_q2_base)), axs_full)
                     for name in q2_free_now
                         setproperty!(θt_full_q2, name, getproperty(ψt_ca, name))
                     end
@@ -2114,7 +2117,7 @@ function _fit_model(
                     fe, q2_free_now, collect(θt_q2), method.optimizer, user_lb,
                     user_ub, NamedTuple(); allow_bbo = false, method_label = "MCEM"
                 )
-                optf_q2 = OptimizationFunction(obj_q2, method.adtype)
+                optf_q2 = _mstep_plain_optf(obj_q2, method.adtype)
                 z0_q2 = _z_from_q2(θ0_q2)
                 prob_q2 = use_bounds_q2 ?
                     OptimizationProblem(
@@ -2178,15 +2181,16 @@ function _fit_model(
             # Keyed on θt, not z, and the cache must stay INSIDE this loop: with a per-iteration
             # anchor, z = 0 means a different θt each iteration, so a hoisted cache would return
             # iteration 1's objective forever and report instant convergence with no error.
-            obj_cache = (θ = Ref{Any}(nothing), obj = Ref{Any}(nothing))
+            obj_cache = (θ = Ref{Union{Nothing, Vector{Float64}}}(nothing), obj = Ref(NaN))
+            cache_on = _mstep_value_cache_on(method.adtype)
             function obj_only(z, p)
-                any(isnan, z) && return Inf
+                any(isnan, z) && return eltype(z)(Inf)
                 θt_free_loc = _θt_from_z(z)
                 θt_vec = θt_free_loc
-                use_cache = !(eltype(θt_free_loc) <: ForwardDiff.Dual)
-                if use_cache && obj_cache.θ[] !== nothing &&
-                        length(obj_cache.θ[]) == length(θt_vec)
-                    _maxabsdiff(θt_vec, obj_cache.θ[]) == 0.0 && return obj_cache.obj[]
+                use_cache = cache_on && eltype(θt_free_loc) === Float64
+                cached_θ = obj_cache.θ[]
+                if use_cache && cached_θ !== nothing && length(cached_θ) == length(θt_vec)
+                    _maxabsdiff(θt_vec, cached_θ) == 0.0 && return obj_cache.obj[]
                 end
                 T = eltype(θt_free_loc)
                 θt_full_loc = ComponentArray(T.(θ_const_t_q1), axs_full_q1)
@@ -2204,13 +2208,13 @@ function _fit_model(
                         dm, batch_infos, θu, const_cache, ll_cache, samples_by_batch,
                         weights_by_batch; serialization = serialization, q_cache = q_cache
                     )
-                !isfinite(Q) && return Inf
+                !isfinite(Q) && return T(Inf)
                 obj = -Q + _penalty_value(θu, penalty)
                 extra_objective === nothing || (obj += extra_objective(θu))
-                !isfinite(obj) && return Inf
+                !isfinite(obj) && return T(Inf)
                 _saem_mstep_record!(mstep_curv, z, obj)   # gradients for the carried curvature
                 if use_cache
-                    obj_cache.θ[] = copy(θt_vec)
+                    obj_cache.θ[] = copyto!(Vector{Float64}(undef, length(θt_vec)), θt_vec)
                     obj_cache.obj[] = obj
                 end
                 return obj
