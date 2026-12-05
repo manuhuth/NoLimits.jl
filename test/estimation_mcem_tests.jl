@@ -370,6 +370,9 @@ end
     )
     res = fit_model(fx_re_dm(), method)
     @test NoLimits.get_params(res; scale = :untransformed).ω >= exp(2.0) - 1.0e-6
+    # the fit stores the box it searched, as the other methods do (#507)
+    fb = NoLimits.get_fit_kwargs(res).fit_bounds
+    @test (fb.lb.ω, fb.ub.ω, fb.lb.a, fb.ub.a) == (2.0, 3.0, -10.0, 10.0)
 end
 
 @testset "MCEM with ODE model" begin

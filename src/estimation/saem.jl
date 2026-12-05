@@ -2213,20 +2213,42 @@ function _em_user_bound_finite(b, a::Symbol)
     return has && any(isfinite, getproperty(b, a))
 end
 
-# Closed-form updates use only the declared bounds; say so when a user bound is ignored.
-function _em_warn_closed_form_bounds(cfg, lb, ub, label::AbstractString)
-    cfg.builtin_stats_mode === :closed_form || return nothing
+# Fixed effects updated by the built-in closed-form M-step.
+function _em_closed_form_targets(cfg)
     syms = Symbol[]
+    cfg.builtin_stats_mode === :closed_form || return syms
     _saem_collect_target_symbols!(syms, cfg.re_cov_params)
     _saem_collect_target_symbols!(syms, cfg.re_mean_params)
     _saem_collect_target_symbols!(syms, cfg.resid_var_param)
     for v in values(cfg.hmm_emission_params)
         hasproperty(v, :target) && _saem_collect_target_symbols!(syms, v.target)
     end
-    hit = unique!(filter(a -> _em_user_bound_finite(lb, a) || _em_user_bound_finite(ub, a), syms))
+    return unique!(syms)
+end
+
+# Closed-form updates use only the declared bounds; say so when a user bound is ignored.
+function _em_warn_closed_form_bounds(cfg, lb, ub, label::AbstractString)
+    hit = filter(a -> _em_user_bound_finite(lb, a) || _em_user_bound_finite(ub, a), _em_closed_form_targets(cfg))
     isempty(hit) ||
         @warn "$(label): lb/ub do not apply to closed-form M-step updates; ignored for $(join(hit, ", ")). Use builtin_stats = :none to enforce them."
     return nothing
+end
+
+# SAEM/MCEM `fit_bounds` (see `_fit_bounds_by_name`, #507): the user lb/ub bound the
+# numeric M-step; closed-form targets and non-free parameters keep the declared bounds.
+function _em_fit_bounds(fe, free_names, cf_targets, lb, ub, label::AbstractString)
+    numeric = setdiff(free_names, cf_targets)
+    lower_t, upper_t = get_bounds_transformed(fe)
+    side = function (b, decl, opt)
+        out = ComponentArray(Float64.(collect(decl)), getaxes(decl))
+        b === nothing && return out
+        if b isa Number
+            v = Float64(b)
+            b = NamedTuple(n => (d = getproperty(out, n); d isa Number ? v : fill(v, length(d))) for n in numeric)
+        end
+        return _merge_named_bound(fe, b, out, numeric, opt, label)
+    end
+    return (; lb = side(lb, lower_t, "lb"), ub = side(ub, upper_t, "ub"))
 end
 
 # SAEM/MCEM user lb/ub: a full-length plain vector is named over the free coordinates once,
@@ -4347,6 +4369,9 @@ function _fit_model(
         lb = user_lb, ub = user_ub, constants_re = fixed_maps
     )
     _em_warn_closed_form_bounds(_cf_cfg, user_lb, user_ub, "SAEM")
+    fit_bounds = _em_fit_bounds(
+        fe, base_free_names, _em_closed_form_targets(_cf_cfg), user_lb, user_ub, "SAEM"
+    )
     if !isempty(center_pairs)
         @info "SAEM: centering fixed effects on their additive random effects: " *
             join(["$(p.mode === :mul ? "log " : "")$(p.fe) ↔ $(p.k == 0 ? p.re : "$(p.re)[$(p.k)]")" for p in center_pairs], ", ")
@@ -5372,7 +5397,7 @@ function _fit_model(
     return FitResult(
         method, result, summary, diagnostics,
         store_data_model ? dm : nothing, args,
-        _with_data_fingerprint(fit_kwargs, dm, store_data_model)
+        _with_data_fingerprint(merge(fit_kwargs, (; fit_bounds = fit_bounds)), dm, store_data_model)
     )
 end
 
