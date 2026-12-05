@@ -94,6 +94,9 @@ effects: no inner mode finding or Hessian per objective evaluation, unlike Lapla
 - `n_samples = :auto`: draws per batch in the sample-average ELBO (fixed per fit). `:auto`
   uses max(16, 4 n_b) for an n_b-dimensional batch: 16 draws biased the 13-dimensional
   network-weight random effects of a test model (objective -59.5 vs -93.4 with 64 draws).
+  An integer must exceed n_b for the dense family and flows, and be at least 2 for the
+  diagonal family, in every batch that uses draws; otherwise the sample-average ELBO is
+  unbounded and `fit_model` raises an `ArgumentError`.
 - `expectation = :auto`: how E_q is computed. `:quadrature` uses a Smolyak Gauss-Hermite
   rule in the base space (7 nodes for scalar random effects, level 5 / 4 for 2 / 3
   dimensions), deterministic and far more accurate than a few draws for small batches;
@@ -357,6 +360,29 @@ function _vem_effective(κ::AbstractVector, dr::_VEMDraws, n::Int, family::Symbo
     return μ, L
 end
 
+_vem_expectation_mode(method, n::Int) = method.expectation === :auto ?
+    (n <= 3 && method.flow == 0 ? :quadrature : :mc) : method.expectation
+
+# The sample average over M fixed draws has no maximum when the scale of q can grow while
+# the draws stay fixed: M <= n_b for a dense scale or a flow, M = 1 for a diagonal scale (#533).
+function _vem_check_n_samples(method, nb::AbstractVector{Int})
+    method.n_samples isa Int || return nothing
+    M = method.n_samples
+    for n in sort!(unique(nb))
+        (n > 0 && _vem_expectation_mode(method, n) === :mc) || continue
+        dense = method.family === :dense || method.flow > 0
+        M_min = dense ? n + 1 : 2
+        M >= M_min || throw(
+            ArgumentError(
+                "VEM: n_samples = $(M) Monte Carlo draws make the sample-average ELBO unbounded for a batch with $(n) random effect(s); " *
+                    (dense ? "a dense or flow family needs n_samples > n_b" : "a diagonal family needs n_samples ≥ 2") *
+                    " (here ≥ $(M_min)). Use a larger n_samples or n_samples = :auto."
+            )
+        )
+    end
+    return nothing
+end
+
 function _vem_draws(
         n::Int, method, rng::AbstractRNG, κinit::Vector{Float64}, family::Symbol,
         center::Vector{Tuple{Int, Vector{Int}, Float64, Bool}} = Tuple{Int, Vector{Int}, Float64, Bool}[]
@@ -365,9 +391,7 @@ function _vem_draws(
     S0 = _vem_scale(κinit, n, family)
     logdetS0 = sum(log(abs(S0[k, k])) for k in 1:n)
     K = method.flow
-    mode = method.expectation === :auto ? (n <= 3 && K == 0 ? :quadrature : :mc) :
-        method.expectation
-    if mode === :quadrature
+    if _vem_expectation_mode(method, n) === :quadrature
         g = get_sparse_grid(n, n == 1 ? 7 : n == 2 ? 5 : 4)
         return _VEMDraws(
             Matrix{Float64}(g.nodes), Float64.(g.signs) .* exp.(g.logweights),
@@ -1099,6 +1123,7 @@ function _fit_model(
     p = length(θt_free)
     nb = [get_n_b(info) for info in batch_infos]
     keep = findall(>(0), nb)
+    _vem_check_n_samples(method, nb)
     # DataModel weights multiply each batch's ELBO term (as Laplace weights its
     # log-likelihood term); zero-weight batches are skipped
     wk = [_batch_weight(dm, get_inds(batch_infos[bi])) for bi in keep]

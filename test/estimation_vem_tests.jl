@@ -120,6 +120,18 @@ end
     @test get_result(rd).notes.objective_kind === :neg_elbo
     rp = fit_model(dm, NoLimits.VEM(; init = :prior, n_samples = 8); rng = Xoshiro(1))
     @test isfinite(get_objective(rp))
+    # n_samples <= n_b (dense, flows) or 1 (diagonal) draws leave the sample-average ELBO
+    # without a maximum and are rejected before the optimization (#533); n_b = 2 here
+    @test_throws "a dense or flow family needs n_samples > n_b (here ≥ 3)" fit_model(
+        dm, NoLimits.VEM(; expectation = :mc, n_samples = 2); rng = Xoshiro(1)
+    )
+    @test_throws "a diagonal family needs n_samples ≥ 2" fit_model(
+        dm, NoLimits.VEM(; family = :diagonal, expectation = :mc, n_samples = 1); rng = Xoshiro(1)
+    )
+    @test NoLimits._vem_check_n_samples(NoLimits.VEM(; expectation = :mc, n_samples = 3), [2, 2]) === nothing
+    @test NoLimits._vem_check_n_samples(NoLimits.VEM(; family = :diagonal, expectation = :mc, n_samples = 2), [2]) === nothing
+    @test NoLimits._vem_check_n_samples(NoLimits.VEM(; n_samples = 1), [2, 3]) === nothing   # quadrature
+    @test_throws ArgumentError NoLimits._vem_check_n_samples(NoLimits.VEM(; n_samples = 4), [4])   # :auto -> MC for n_b > 3
     # a partial start with constants names the missing parameter, not a FieldError (#465)
     err = try
         fit_model(
@@ -182,6 +194,7 @@ end
     @test_throws ErrorException PlanarFlowFamily(0)
     @test_throws ErrorException PlanarFlowFamily(2; base = :full)
     @test NoLimits.VEM(; family = PlanarFlowFamily(2)).flow == 2
+    @test_throws ArgumentError NoLimits._vem_check_n_samples(NoLimits.VEM(; family = PlanarFlowFamily(1; base = :diagonal), n_samples = 2), [2])
     @test NoLimits.VEM(; family = PlanarFlowFamily(2)).optim_kwargs.reltol == 1.0e-12
     @test NoLimits.VEM().optim_kwargs.reltol == 1.0e-8
     # identity at the init (û = 0) and exact log-Jacobian of the layer stack

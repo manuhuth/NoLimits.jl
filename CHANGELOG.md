@@ -164,6 +164,10 @@ This release changes the plotting API without deprecation paths:
   `GHQuadrature`, `SAEM`, `MCEM`, `VEM`, `MiniBatch`) raises an `ArgumentError` when
   `optim_kwargs` is not a NamedTuple (or a Dict with Symbol or String keys); before, the
   fit failed with a `MethodError` (#533).
+- `VEM` rejects at fit time an integer `n_samples` for which the sample-average ELBO has
+  no maximum: `n_samples <= n_b` for the dense family and planar flows, `n_samples = 1`
+  for the diagonal family, in any batch that uses Monte Carlo draws. Such fits returned
+  `converged = true` with meaningless variational distributions (#533).
 
 ## v0.3.0
 
