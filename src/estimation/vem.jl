@@ -1248,10 +1248,14 @@ function _fit_model(
         end
     end
     elbo_b = use_fd ? _vem_batch_elbo : _vem_batch_elbo_rev_value
+    # `θu_of` and the draws are constant contexts and the batch infos concrete: captured in
+    # the Duplicated function, Enzyme could not type their shadows under
+    # `strictAliasing!(false)` (EnzymeNoTypeError, #527).
+    infos_keep = _concrete_batch_infos(batch_infos[keep])
     fbs = [
-        (z, k) -> _vem_batch_elbo_rev(
-                θu_of(view(z, 1:p)), view(z, (p + 1):length(z)), ξs[k], family, dm,
-                batch_infos[keep[k]], const_cache, lc
+        (z, k, tf, dr) -> _vem_batch_elbo_rev(
+                tf(view(z, 1:p)), view(z, (p + 1):length(z)), dr, family, dm,
+                infos_keep[k], const_cache, lc
             ) for lc in caches
     ]
     DI = Optimization.OptimizationBase.DifferentiationInterface
@@ -1259,7 +1263,10 @@ function _fit_model(
             Dict(
                 begin
                     kl = findfirst(r -> length(r) == l, ranges)
-                    l => DI.prepare_gradient(fb, method.adtype, vcat(x0[1:p], x0[ranges[kl]]), DI.Constant(kl))
+                    l => DI.prepare_gradient(
+                        fb, method.adtype, vcat(x0[1:p], x0[ranges[kl]]), DI.Constant(kl),
+                        DI.Constant(θu_of), DI.Constant(ξs[kl])
+                    )
                 end for l in unique(length.(ranges))
             ) for fb in fbs
         ]
@@ -1306,7 +1313,12 @@ function _fit_model(
                 z = vcat(x[1:p], x[ranges[k]])
                 g = similar(z)
                 vals[j] = try
-                    first(DI.value_and_gradient!(fbs[t], g, preps[t][length(ranges[k])], method.adtype, z, DI.Constant(k)))
+                    first(
+                        DI.value_and_gradient!(
+                            fbs[t], g, preps[t][length(ranges[k])], method.adtype, z,
+                            DI.Constant(k), DI.Constant(θu_of), DI.Constant(ξs[k])
+                        )
+                    )
                 catch err
                     _is_numeric_error(err) || rethrow()
                     -Inf

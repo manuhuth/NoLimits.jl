@@ -177,9 +177,12 @@ This release changes the plotting API without deprecation paths:
   change once.
 
 - `Pooled`, `PooledMap` and `VEM` fits with `adtype = AutoEnzyme()` no longer fail with an
-  Enzyme `IllegalTypeAnalysisException`: the Laplace log-joint and the pooled plug-in
-  random effects infer concrete types, also for crossed grouping columns and heterogeneous
-  random-effect shapes (#527).
+  Enzyme `IllegalTypeAnalysisException` or `EnzymeNoTypeError`: the Laplace log-joint and
+  the pooled plug-in random effects infer concrete types, also for crossed grouping
+  columns and heterogeneous random-effect shapes, and the VEM reverse-mode batch objective
+  passes the parameter transform as a constant (#527). This includes VEM with
+  `AutoEnzyme(function_annotation = Enzyme.Duplicated)` on models whose random-effect
+  distributions depend on constant covariates.
 
 ## v0.3.0
 
