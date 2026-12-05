@@ -1449,7 +1449,7 @@ function _newton_inner_solve(
     tctx === nothing && (tctx = _safe_theta_ctx(dm, batch_info, θ_val, cache))
     f = _LaplaceLogfBatch(dm, batch_info, θ_val, const_cache, cache, tctx)
     newton.curvature isa ExactHessianCurvature &&
-        return _newton_exact_solve(f, b0, newton; f0_min = f0_min)
+        return _newton_exact_solve(f, b0, newton; f0_min = f0_min, ad_cache = ad_cache, bi = bi)
     tctx = _newton_curvature_ctx(newton.curvature, tctx, dm, batch_info, const_cache, cache, b0)
     b = copy(b0)
     fval = f(b)
@@ -1529,13 +1529,35 @@ end
 # Same iterates, tests and fallback signal as the generic loop.
 # `f0_min`: return `nothing` (no solve) unless log f(b0) is finite and > f0_min - lets the caller screen a
 # start against an alternative with the first pass of the solve itself.
-function _newton_exact_solve(f, b0::Vector{Float64}, newton::NewtonInner; f0_min::Union{Nothing, Float64} = nothing)
+function _newton_exact_solve(
+        f, b0::Vector{Float64}, newton::NewtonInner; f0_min::Union{Nothing, Float64} = nothing,
+        ad_cache::Union{Nothing, LaplaceADCache} = nothing, bi::Int = 0
+    )
     b = copy(b0)
     rc = ForwardDiff.DiffResults.HessianResult(b)
     # ForwardDiff picks the chunk, hence the type of `cfg`, from length(b) at runtime: run
     # the loop behind a function barrier so every hessian! call in it dispatches statically.
-    return _newton_exact_loop(f, b, rc, _logfb_hess_cfg(f, rc, b), newton, f0_min)
+    return _newton_exact_loop(f, b, rc, _newton_exact_cfg!(ad_cache, bi, f, rc, b), newton, f0_min)
 end
+
+# The exact-Newton HessianConfig (sized for a DiffResults buffer) of batch `bi`, cached in
+# `ad_cache.hess_cfg[bi]` like the plain one of `_laplace_hessian_b`, under its own key
+# `(Tuple{typeof(f)}, eltype(b))` (#529).
+function _newton_exact_cfg!(ad_cache::LaplaceADCache, bi::Int, f, rc, b)
+    key = (Tuple{typeof(f)}, eltype(b))
+    entry = ad_cache.hess_cfg[bi]
+    if entry === nothing
+        entry = _FDHessCfgStore()
+        ad_cache.hess_cfg[bi] = entry
+    end
+    for (k, c) in entry::_FDHessCfgStore
+        k == key && return c
+    end
+    cfg = _logfb_hess_cfg(f, rc, b)
+    push!(entry::_FDHessCfgStore, (key, cfg))
+    return cfg
+end
+_newton_exact_cfg!(::Nothing, bi::Int, f, rc, b) = _logfb_hess_cfg(f, rc, b)
 
 function _newton_exact_loop(
         f::FF, b::Vector{Float64}, rc, cfg::ForwardDiff.HessianConfig, newton::NewtonInner,
@@ -2189,10 +2211,20 @@ function _ms_progress_update!(t::_MSProgressTally, nbi, bi, stats)
 end
 
 # `_laplace_solve_batch!` with the inner-solve failures of `_laplace_compute_bstar_batch!`
-# mapped to `nothing`.
-function _laplace_try_solve(args...; kwargs...)
+# mapped to `nothing`. Explicit arguments: a splatted `args...` tuple holding the DataModel
+# was heap-allocated on every call (#529).
+function _laplace_try_solve(
+        dm::DataModel, info::REBatchInfo, θ_val::ComponentArray,
+        const_cache::REConstantsCache, ll_cache::_LLCache, ad_cache::LaplaceADCache, bi::Int,
+        b0; optimizer, optim_kwargs::NamedTuple, adtype, tctx,
+        f0_min::Union{Nothing, Float64} = nothing, structure, pool
+    )
     return try
-        _laplace_solve_batch!(args...; kwargs...)
+        _laplace_solve_batch!(
+            dm, info, θ_val, const_cache, ll_cache, ad_cache, bi, b0;
+            optimizer = optimizer, optim_kwargs = optim_kwargs, adtype = adtype,
+            tctx = tctx, f0_min = f0_min, structure = structure, pool = pool
+        )
     catch err
         if err isa DomainError || err isa ArgumentError || err isa ErrorException
             nothing
@@ -2256,10 +2288,25 @@ function _laplace_store_mode_hess!(hc::_LaplaceHessCache, bi::Int, b, H, logf, c
 end
 _laplace_store_mode_hess!(::Nothing, bi::Int, b, H, logf, curv) = nothing
 
+# Function barrier: `batch_infos` narrowed to its concrete element type, so the per-batch
+# calls of the impls dispatch statically instead of boxing their arguments (#529). The
+# block-arrow structures stay keyed by the caller's vector.
+@inline _concrete_batch_infos(v::Vector{REBatchInfo}) = isempty(v) ? v : identity.(v)
+
 function _laplace_get_bstar!(
+        cache::_LaplaceCache, dm::DataModel, batch_infos::Vector{REBatchInfo},
+        θ::ComponentArray, const_cache::REConstantsCache, ll_cache; kwargs...
+    )
+    _ba_structures!(cache, dm, batch_infos, const_cache)
+    return _laplace_get_bstar_impl!(
+        cache, dm, _concrete_batch_infos(batch_infos), θ, const_cache, ll_cache; kwargs...
+    )
+end
+
+function _laplace_get_bstar_impl!(
         cache::_LaplaceCache,
         dm::DataModel,
-        batch_infos::Vector{REBatchInfo},
+        batch_infos::AbstractVector{<:REBatchInfo},
         θ::ComponentArray,
         const_cache::REConstantsCache,
         ll_cache;
@@ -2276,7 +2323,6 @@ function _laplace_get_bstar!(
         mcmc_candidates_by_batch::Union{Nothing, Vector} = nothing,
         active_batches::Union{Nothing, AbstractSet{Int}} = nothing
     )
-    _ba_structures!(cache, dm, batch_infos, const_cache)
     θ_vec = θ
     if cache.θ_cache !== nothing && length(cache.θ_cache) == length(θ_vec)
         maxdiff = _maxabsdiff(θ_vec, cache.θ_cache)
@@ -3513,8 +3559,21 @@ end
 _batch_threading(method) = hasproperty(method, :batch_threading) && method.batch_threading
 
 function _laplace_objective_and_grad(
+        dm::DataModel, batch_infos::Vector{REBatchInfo}, θ::ComponentArray,
+        const_cache::REConstantsCache, ll_cache, ebe_cache::_LaplaceCache; kwargs...
+    )
+    _ba_structures!(ebe_cache, dm, batch_infos, const_cache)
+    obj, grad, bstars = _laplace_objective_and_grad_impl(
+        dm, _concrete_batch_infos(batch_infos), θ, const_cache, ll_cache, ebe_cache; kwargs...
+    )
+    # the barrier hides the impl's return type from inference: restate it
+    T = eltype(θ)
+    return (convert(T, obj)::T, grad::ComponentVector{T, Vector{T}, typeof(getaxes(θ))}, bstars)
+end
+
+function _laplace_objective_and_grad_impl(
         dm::DataModel,
-        batch_infos::Vector{REBatchInfo},
+        batch_infos::AbstractVector{<:REBatchInfo},
         θ::ComponentArray,
         const_cache::REConstantsCache,
         ll_cache,
@@ -3532,7 +3591,7 @@ function _laplace_objective_and_grad(
     multistart_opts = _resolve_multistart_options(multistart, inner_opts)
     active = _minibatch_active(minibatch)
 
-    bstars = _laplace_get_bstar!(
+    bstars = _laplace_get_bstar_impl!(
         ebe_cache, dm, batch_infos, θ, const_cache, ll_cache;
         optimizer = inner_opts.optimizer,
         optim_kwargs = inner_opts.kwargs,
@@ -3619,8 +3678,21 @@ function _laplace_objective_and_grad(
 end
 
 function _laplace_objective_only(
+        dm::DataModel, batch_infos::Vector{REBatchInfo}, θ::ComponentArray,
+        const_cache::REConstantsCache, ll_cache, ebe_cache::_LaplaceCache; kwargs...
+    )
+    _ba_structures!(ebe_cache, dm, batch_infos, const_cache)
+    T = eltype(θ)
+    return convert(
+        T, _laplace_objective_only_impl(
+            dm, _concrete_batch_infos(batch_infos), θ, const_cache, ll_cache, ebe_cache; kwargs...
+        )
+    )::T
+end
+
+function _laplace_objective_only_impl(
         dm::DataModel,
-        batch_infos::Vector{REBatchInfo},
+        batch_infos::AbstractVector{<:REBatchInfo},
         θ::ComponentArray,
         const_cache::REConstantsCache,
         ll_cache,
@@ -3638,7 +3710,7 @@ function _laplace_objective_only(
     multistart_opts = _resolve_multistart_options(multistart, inner_opts)
     active = _minibatch_active(minibatch)
 
-    bstars = _laplace_get_bstar!(
+    bstars = _laplace_get_bstar_impl!(
         ebe_cache, dm, batch_infos, θ, const_cache, ll_cache;
         optimizer = inner_opts.optimizer,
         optim_kwargs = inner_opts.kwargs,

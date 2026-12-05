@@ -169,6 +169,17 @@ end
 
 _cf_f64keys(d) = Dict{Float64, valtype(d)}(Float64(k) => v for (k, v) in d)
 
+# The large by-value members of a DataModel behind one pointer. An immutable DataModel
+# holding them inline is ~1 kB and was copied into every closure, functor and dynamic-call
+# box that captured it (#529). Equality is unchanged: copies of a DataModel share the holder.
+mutable struct _DataModelPayload{M, P, C, G, R}
+    const model::M
+    const pairing::P
+    const config::C
+    const row_groups::G
+    const re_group_info::R
+end
+
 """
     DataModel{M, D, I, P, C, K, G, R, W}
 
@@ -182,14 +193,11 @@ Use accessor functions rather than accessing fields directly:
 [`get_re_indices`](@ref).
 """
 struct DataModel{M, D, I, P, C, K, G, R, W}
-    model::M
+    # `model`, `pairing`, `config`, `row_groups`, `re_group_info`, read as `dm.model`, ...
+    payload::_DataModelPayload{M, P, C, G, R}
     df::D
     individuals::I
-    pairing::P
-    config::C
     id_index::K
-    row_groups::G
-    re_group_info::R
     # Per-individual batch weights (`weights`), or `nothing` (unweighted).
     weights::Union{Nothing, Vector{Float64}}
     # Per-individual conditional-likelihood weights (`_LikWeights`), or `nothing`. A type
@@ -201,6 +209,28 @@ struct DataModel{M, D, I, P, C, K, G, R, W}
     # Lazily probed ODE state layout (see `_dm_state_layout`); `missing` = not yet probed.
     state_layout::Base.RefValue{Any}
 end
+
+function DataModel(
+        model, df, individuals, pairing, config, id_index, row_groups, re_group_info,
+        weights, likelihood_weights, closed_form_plan, state_layout
+    )
+    return DataModel(
+        _DataModelPayload(model, pairing, config, row_groups, re_group_info), df,
+        individuals, id_index, weights, likelihood_weights, closed_form_plan, state_layout
+    )
+end
+
+@inline function Base.getproperty(dm::DataModel, s::Symbol)
+    (
+        s === :model || s === :pairing || s === :config || s === :row_groups ||
+            s === :re_group_info
+    ) && return getfield(getfield(dm, :payload), s)
+    return getfield(dm, s)
+end
+Base.propertynames(::DataModel) = (
+    :model, :df, :individuals, :pairing, :config, :id_index, :row_groups, :re_group_info,
+    :weights, :likelihood_weights, :closed_form_plan, :state_layout,
+)
 
 function _nl_datamodel_show_line(dm::DataModel)
     n_individuals = length(dm.individuals)
@@ -2195,8 +2225,8 @@ _lik_col(w::_LikWeights) = w.col
 _sampling_dm(dm::DataModel{M, D, I, P, C, K, G, R, Nothing}) where {M, D, I, P, C, K, G, R} = dm
 function _sampling_dm(dm::DataModel)
     return DataModel(
-        dm.model, dm.df, dm.individuals, dm.pairing, dm.config, dm.id_index, dm.row_groups,
-        dm.re_group_info, dm.weights, nothing, dm.closed_form_plan, dm.state_layout
+        getfield(dm, :payload), dm.df, dm.individuals, dm.id_index, dm.weights, nothing,
+        dm.closed_form_plan, dm.state_layout
     )
 end
 
