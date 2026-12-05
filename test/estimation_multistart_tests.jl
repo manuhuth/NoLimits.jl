@@ -257,12 +257,27 @@ end
     )
     res_saem = fit_model(ms, fx_re_dm(), saem_m)
     @test !isempty(NoLimits.get_random_effects(res_saem))
-    # SAEM/MCEM objectives (Q) are maximized, so the score negates them
+    # SAEM/MCEM runs are ranked by the Laplace marginal at the estimate, not by Q (#531)
     for r in (res_mcem, res_saem)
-        objs = NoLimits.get_objective.(NoLimits.get_multistart_results(r))
-        @test isequal(r.scores_ok, map(o -> isfinite(o) ? -o : Inf, objs))
+        runs = NoLimits.get_multistart_results(r)
+        lls = [first(NoLimits._multistart_laplace_ll(fx_re_dm(), run)) for run in runs]
+        @test all(isfinite, lls)
+        @test r.scores_ok == -lls
+        @test r.scores_ok != -NoLimits.get_objective.(runs)
         @test NoLimits.get_multistart_best_index(r) == argmin(r.scores_ok)
+        # exact for this linear Gaussian model: the Laplace marginal at the run's estimate
+        θ̂ = NoLimits.get_params(runs[1]; scale = :untransformed)
+        @test lls[1] ≈ NoLimits.laplace_marginal(fx_re_dm(), θ̂) rtol = 1.0e-5
     end
+    # A run whose Laplace evaluation fails reports NaN and the error (ranked last).
+    p0 = ComponentArray(a = 1.0)
+    fake = NoLimits.FitResult(
+        NoLimits.SAEM(), NoLimits.FrequentistResult(NamedTuple(), 0.0, 0, NamedTuple(), NamedTuple()),
+        NoLimits.FitSummary(0.0, true, NoLimits.FitParameters(p0, p0), NamedTuple()),
+        NoLimits.FitDiagnostics((;), (;), (;), (;)), nothing, (), NamedTuple()
+    )
+    ll_f, err_f = NoLimits._multistart_laplace_ll(fx_re_dm(), fake)
+    @test isnan(ll_f) && err_f isa Exception
 
     # Default rng: fixed seed, so reusing `ms` reproduces the fit bitwise; another
     # Multistart rng changes the starts.

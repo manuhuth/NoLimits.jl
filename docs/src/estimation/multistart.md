@@ -133,7 +133,11 @@ Setting `n_draws_requested == n_draws_used` disables screening: all candidates p
 
 ## Scoring and Best-Run Selection
 
-After all fits complete, each successful run is scored by its objective from `get_objective`. `SAEM` and `MCEM` report the final Monte Carlo estimate of the Q-function and `VI` the final ELBO; both are maximized, so their objective is negated for the score. A non-finite objective scores `Inf`. The run with the lowest score is selected as the best result:
+After all fits complete, each successful run is scored by its objective from `get_objective`. `VI` reports the final ELBO, which is maximized, so its objective is negated for the score. A non-finite objective scores `Inf`.
+
+`SAEM` and `MCEM` runs are scored differently. Their objective is the final Monte Carlo estimate of the complete-data Q-function, which is not comparable across estimates: a run near a collapsed random-effect scale can have a much larger Q and a much lower likelihood. They are therefore scored by the negated Laplace approximation of the marginal log-likelihood at each run's estimate, evaluated at the run's stored empirical Bayes modes. This costs one Laplace evaluation (one Hessian per batch) per successful run and is exact for linear Gaussian models. `get_objective` still returns Q. A run whose Laplace evaluation throws or is not finite scores `Inf` and is ranked last, and a warning gives the number of such runs and the reasons. Use [`get_marginal_likelihood`](@ref) to compare the returned run with other fits by adaptive quadrature.
+
+The run with the lowest score is selected as the best result:
 
 ```julia
 best = get_multistart_best(res_ms)

@@ -168,6 +168,11 @@ This release changes the plotting API without deprecation paths:
   Early-stopped fits take up to `convergence_window` more iterations and their
   estimates change; the terminal iterations are labelled `:terminal` in
   `schedule_phase`.
+- `Multistart` ranks SAEM and MCEM runs by the Laplace approximation of the marginal
+  log-likelihood at each run's estimate instead of the final Q estimate, which favoured
+  runs with a collapsed random-effect scale (#531). The returned run and the stored run
+  scores change; `get_objective` still returns Q. A run whose Laplace evaluation fails is
+  ranked last with a warning.
 
 ## v0.3.0
 

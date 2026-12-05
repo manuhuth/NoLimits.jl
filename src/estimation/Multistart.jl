@@ -54,8 +54,13 @@ fully optimized.
 - `ebe_maxiters::Int = 30`: maximum inner-optimization iterations per individual when
   `screening = :ebe`. Lower values trade accuracy for speed.
 
-Runs are ranked by `get_objective`, lowest first. SAEM and MCEM report a maximized Q
-estimate and VI the final ELBO, so their objective is negated for the ranking.
+Runs are ranked by `get_objective`, lowest first; VI reports the final ELBO, which is
+negated for the ranking. SAEM and MCEM runs are ranked by the Laplace approximation of
+the marginal log-likelihood at each run's estimate (highest first), evaluated at the run's
+stored empirical Bayes modes: their objective is the final complete-data Q estimate, which
+is not comparable across estimates and favours runs with a collapsed random-effect scale.
+`get_objective` still returns Q. A run whose Laplace evaluation fails or is not finite is
+ranked last, with a warning.
 """
 struct Multistart{D, S, R}
     dists::D
@@ -73,8 +78,9 @@ end
     MultistartFitResult{M, R, RE, S, E, B}
 
 Result from a [`Multistart`](@ref) run. Stores all successful and failed per-start
-results together with the index of the best successful start (lowest objective; for
-SAEM, MCEM and VI, whose objective is maximized, the highest).
+results together with the index of the best successful start (lowest objective; for VI,
+whose objective is maximized, the highest; for SAEM and MCEM the highest Laplace
+marginal log-likelihood at the estimate).
 
 Use the accessor functions to retrieve individual components:
 [`get_multistart_results`](@ref), [`get_multistart_errors`](@ref),
@@ -666,6 +672,35 @@ end
 _multistart_sign(_) = 1
 _multistart_sign(::Union{SAEM, MCEM, VI}) = -1
 
+# SAEM/MCEM runs are ranked by the Laplace marginal at their estimate instead (#531).
+_multistart_rank_by_laplace(_) = false
+_multistart_rank_by_laplace(::Union{SAEM, MCEM}) = true
+
+# Laplace marginal log-likelihood at a SAEM/MCEM run's estimate, at its stored EB modes
+# (recomputed when the fit did not store them); `(value, nothing)` or `(NaN, error)`.
+function _multistart_laplace_ll(dm::DataModel, res::FitResult)
+    return try
+        bstars, infos, θu, cc, ll_cache, _ = _resolve_bstars_for_re(dm, res, NamedTuple())
+        θ_re = _symmetrize_psd_params(θu, get_fixed(get_model(dm)))
+        cache = _dev_ll_cache(dm, ll_cache)
+        total = 0.0
+        for bi in eachindex(infos)
+            w = _batch_weight(dm, get_inds(infos[bi]))
+            iszero(w) && continue
+            logf = _laplace_logf_batch(dm, infos[bi], θ_re, bstars[bi], cc, cache)
+            logdet_negH, _, _ = _laplace_logdet_negH(
+                dm, infos[bi], θ_re, bstars[bi], cc, cache, nothing, 1
+            )
+            n_b = get_n_b(infos[bi])
+            total += w * (logf + (n_b / 2) * log(2π) - logdet_negH / 2)
+        end
+        (Float64(total), nothing)
+    catch err
+        err isa InterruptException && rethrow()
+        (NaN, err)
+    end
+end
+
 # Runs are ranked by their own objective. A non-finite objective means the run failed;
 # it used to fall back to -loglikelihood, which drops priors/penalties and could rank a
 # degenerate MAP or penalized fit ahead of a valid one (#229).
@@ -720,7 +755,8 @@ get_multistart_failed_starts(res::MultistartFitResult) = res.starts_err
     get_multistart_best_index(res::MultistartFitResult) -> Int
 
 Return the index (into `get_multistart_results`) of the best run: the lowest objective
-value, or the highest for SAEM, MCEM and VI, whose objective is maximized.
+value, the highest for VI, whose objective is maximized, and for SAEM and MCEM the
+highest Laplace marginal log-likelihood at the estimate (see [`Multistart`](@ref)).
 """
 get_multistart_best_index(res::MultistartFitResult) = res.best_idx
 
@@ -804,6 +840,8 @@ function fit_model(ms::Multistart, dm::DataModel, method::FittingMethod, args...
     n_starts = length(starts)
     results = Vector{Union{FitResult, Nothing}}(undef, n_starts)
     errors = Vector{Any}(undef, n_starts)
+    by_laplace = _multistart_rank_by_laplace(_base_method(method))
+    laplace_lls = Vector{Tuple{Float64, Any}}(undef, n_starts)
     # Every start gets its own forked rng: a shared rng object would be raced by the
     # threaded starts (mini-batch draws call `randperm!` on it).
     seed_rng = get(kw_nt, :rng, ms_rng)
@@ -820,6 +858,7 @@ function fit_model(ms::Multistart, dm::DataModel, method::FittingMethod, args...
             results[i] = fit_model(
                 dm, method, args...; theta_0_untransformed = starts[i], local_kwargs...
             )
+            by_laplace && (laplace_lls[i] = _multistart_laplace_ll(dm, results[i]))
         catch err
             if err isa InterruptException
                 interrupted[] = true
@@ -846,6 +885,8 @@ function fit_model(ms::Multistart, dm::DataModel, method::FittingMethod, args...
     starts_err = ComponentArray[]
     errors_err = Any[]
     scores_ok = Float64[]
+    lap_failed = Int[]
+    lap_errors = Any[]
     for i in 1:n_starts
         res = results[i]
         if res === nothing
@@ -855,7 +896,13 @@ function fit_model(ms::Multistart, dm::DataModel, method::FittingMethod, args...
         else
             push!(results_ok, res)
             push!(starts_ok, starts[i])
-            push!(scores_ok, _multistart_score(res))
+            if by_laplace
+                ll, lerr = laplace_lls[i]
+                isfinite(ll) || (push!(lap_failed, length(results_ok)); push!(lap_errors, lerr))
+                push!(scores_ok, isfinite(ll) ? -ll : Inf)
+            else
+                push!(scores_ok, _multistart_score(res))
+            end
         end
     end
     if isempty(results_ok)
@@ -864,7 +911,11 @@ function fit_model(ms::Multistart, dm::DataModel, method::FittingMethod, args...
     end
     isempty(errors_err) ||
         @warn "Multistart: $(length(errors_err)) of $(n_starts) starts threw an error; see get_multistart_errors."
-    all(!isfinite, scores_ok) &&
+    if !isempty(lap_failed)
+        msgs = unique(lerr === nothing ? "not finite" : first(sprint(showerror, lerr), 300) for lerr in lap_errors)
+        @warn "Multistart: the Laplace marginal log-likelihood used to rank SAEM/MCEM runs could not be evaluated for $(length(lap_failed)) of $(length(results_ok)) successful runs (indices $(lap_failed) of get_multistart_results); they are ranked last. Reasons:\n" * join(msgs, "\n")
+    end
+    all(!isfinite, scores_ok) && !by_laplace &&
         @warn "Multistart: no start reached a finite objective; the returned best run is not an estimate."
     best_idx = findmin(scores_ok)[2]
     return MultistartFitResult(
