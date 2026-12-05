@@ -219,8 +219,10 @@ Evaluate the batch marginal log-likelihood using the sparse grid at `level`.
   mentioned default to level 1.  The batch grid is the tensor product of
   per-RE-group Smolyak grids.
 - `b_star`: precomputed empirical-Bayes mode for this batch (adaptive
-  quadrature).  `nothing` solves for it here; pass a warm-started mode when the
-  caller already runs an EBE pass over all batches.
+  quadrature).  `nothing` solves for it here, with the inner solver given by
+  `inner` (`_ghq_inner_kwargs` of the method; the hard-coded LBFGS default when
+  empty); pass a warm-started mode when the caller already runs an EBE pass over
+  all batches.
 
 For batches with `n_b == 0` (all RE are constant), returns the sum of
 individual conditional log-likelihoods directly.
@@ -234,7 +236,7 @@ function _ghq_batch_ll(
         level,   # Int, NamedTuple or :auto
         b_star = nothing,
         H_star = nothing;   # exact ∇²_b log f at b_star (Float64 θ), when known
-        fallback::Bool = true
+        fallback::Bool = true, inner::NamedTuple = NamedTuple()
     )
     level === :auto && (level = _ghq_auto_level(dm, info))
     T = eltype(θu_re)
@@ -265,7 +267,9 @@ function _ghq_batch_ll(
     # as invalid parameter regions and return -Inf, as the Laplace path does.
     re_measure = try
         m = build_re_measure_from_batch(info, θu_re, const_cache, dm, ll_cache)
-        mc = _ghq_adaptive_measure(dm, info, θu_re, const_cache, ll_cache, m, b_star, H_star)
+        mc = _ghq_adaptive_measure(
+            dm, info, θu_re, const_cache, ll_cache, m, b_star, H_star; inner = inner
+        )
         mc === nothing ? m : mc
     catch e
         _is_numeric_error(e) && return T(-Inf)
@@ -281,16 +285,30 @@ function _ghq_batch_ll(
     return convert(T, ghq_ll + T(const_ll))::T
 end
 
-# Empirical-Bayes mode of one batch, standalone (own single-slot EBE cache, cold start).
+# Empirical-Bayes mode of one batch, standalone (own single-slot EBE cache, cold start),
+# with the inner solver keywords `inner` (see `_ghq_inner_kwargs`).
 function _ghq_bstar_batch(
         dm::DataModel, info::REBatchInfo, θ_val::ComponentArray,
-        const_cache::REConstantsCache, ll_cache::_LLCache
+        const_cache::REConstantsCache, ll_cache::_LLCache; inner::NamedTuple = NamedTuple()
     )
     cache = _init_laplace_eval_cache(1, Float64)
-    _laplace_compute_bstar_batch!(cache, 1, dm, info, θ_val, const_cache, ll_cache)
+    _laplace_compute_bstar_batch!(cache, 1, dm, info, θ_val, const_cache, ll_cache; inner...)
     b = cache.bstar_cache.b_star[1]
     return isempty(b) ? nothing : b
 end
+
+# The inner-solve keywords of `_laplace_compute_bstar_batch!` that a GHQuadrature fit uses
+# (its `inner_optimizer`, `inner_kwargs`, tolerances and multistart), for the evaluations
+# that solve the EB modes per batch (log-likelihood, Wald, profile, dev API; #529).
+function _ghq_inner_kwargs(method::GHQuadrature, dm::DataModel)
+    io = _resolve_inner_options(method.inner, dm)
+    return (;
+        optimizer = io.optimizer, optim_kwargs = io.kwargs, adtype = io.adtype,
+        grad_tol = io.grad_tol, multistart = _resolve_multistart_options(method.multistart, io),
+    )
+end
+# A fit loaded from disk keeps no method options: the defaults of `_laplace_compute_bstar_batch!`.
+_ghq_inner_kwargs(::Any, ::DataModel) = NamedTuple()
 
 """
     _ghq_adaptive_measure(dm, info, θu_re, const_cache, ll_cache, prior_measure, b_star)
@@ -313,14 +331,16 @@ mode/curvature is unavailable.
 function _ghq_adaptive_measure(
         dm::DataModel, info::REBatchInfo,
         θu_re::ComponentArray, const_cache::REConstantsCache, ll_cache::_LLCache,
-        prior_measure::AbstractREMeasure, b_star, H_star = nothing
+        prior_measure::AbstractREMeasure, b_star, H_star = nothing;
+        inner::NamedTuple = NamedTuple()
     )
     # The center and scale are found at Float64 θ; under ForwardDiff they are then lifted
     # to the outer Duals (`_ghq_lift_mode`), so the gradient is that of the rule's value.
     if prior_measure isa CompositeRE && !prior_measure.unbounded
         θ_val = _laplace_floatize(θu_re)
         # Warm start from the EB mode as in the fit; a cold start at u = 0 can miss the mode.
-        b = b_star === nothing ? _ghq_bstar_batch(dm, info, θ_val, const_cache, ll_cache) : b_star
+        b = b_star === nothing ?
+            _ghq_bstar_batch(dm, info, θ_val, const_cache, ll_cache; inner = inner) : b_star
         mt = build_adaptive_transport_measure(
             prior_measure, dm, info, θ_val, const_cache, ll_cache; b_star = b
         )
@@ -336,7 +356,7 @@ function _ghq_adaptive_measure(
     # `θ_prior` keeps the RE-prior term of the correction differentiable in θ.
     θ_val = _laplace_floatize(θu_re)
     b = b_star === nothing ?
-        _ghq_bstar_batch(dm, info, θ_val, const_cache, ll_cache) : b_star
+        _ghq_bstar_batch(dm, info, θ_val, const_cache, ll_cache; inner = inner) : b_star
     (b === nothing || length(b) != get_n_b(info)) && return nothing
     mc = build_centered_re_measure(
         b, info, 1, θ_val, const_cache, dm, ll_cache;

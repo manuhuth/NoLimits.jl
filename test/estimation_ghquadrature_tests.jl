@@ -677,6 +677,24 @@ end
         ll = get_loglikelihood(dm, res_l1)
         # objective = -LL (no penalty), so ll ≈ -objective
         @test abs(ll - (-get_objective(res_l1))) < 1.0  # within 1 nll unit (EB modes vs quadrature differ slightly)
+
+        # #529: the modes are solved with the fit's inner solver (NewtonInner), not a fixed
+        # LBFGS; a fit without method options (loaded from disk) keeps the defaults.
+        inner = NoLimits._ghq_inner_kwargs(get_method(res_l1), dm)
+        @test inner.optimizer isa NoLimits.NewtonInner
+        @test inner.multistart isa NoLimits.LaplaceMultistartOptions
+        @test NoLimits._ghq_inner_kwargs(nothing, dm) == NamedTuple()
+        _, infos, cc = NoLimits._build_re_batch_infos(dm, NamedTuple())
+        llc = build_ll_cache(dm; force_saveat = true)
+        θre = NoLimits._symmetrize_psd_params(
+            NoLimits.get_params(res_l1; scale = :untransformed), dm.model.fixed.fixed
+        )
+        ref = sum(infos) do info
+            c = NoLimits._init_laplace_eval_cache(1, Float64)
+            NoLimits._laplace_compute_bstar_batch!(c, 1, dm, info, θre, cc, llc; inner...)
+            NoLimits._ghq_batch_ll(dm, info, θre, cc, llc, 1, copy(c.bstar_cache.b_star[1]))
+        end
+        @test ll ≈ ref rtol = 1.0e-12
     end
 
     # ── Level comparison: higher level → lower (or equal) -LL ────────────────

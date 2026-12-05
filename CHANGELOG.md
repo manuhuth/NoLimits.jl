@@ -155,6 +155,13 @@ This release changes the plotting API without deprecation paths:
   observation, for example in new data, hold `missing`. This applies to every
   `re_mode` and to MCMC/VI fits (#383).
 
+- `get_loglikelihood` of a `GHQuadrature` fit, its Wald and profile intervals in
+  `compute_uq`, and the method-developer `ghq_marginal` solve the empirical-Bayes modes
+  with the method's inner solver (`NewtonInner` by default, the defaults of
+  `GHQuadrature()` for `ghq_marginal`) instead of a fixed LBFGS (#529). Values change
+  within the mode tolerance; the evaluation is 1.7 to 3.6 times faster in the measured
+  cases.
+
 ## v0.3.0
 
 ### Breaking

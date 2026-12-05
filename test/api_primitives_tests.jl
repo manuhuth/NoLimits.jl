@@ -867,11 +867,15 @@ end
         _, infos, cc = NoLimits.build_re_batch_infos(dm, NamedTuple())
         cache = NoLimits.build_likelihood_cache(dm; force_saveat = true)
 
-        # ghq_marginal batch is a bit-identical cover of _ghq_batch_ll; pop is finite
+        # ghq_marginal batch is a bit-identical cover of _ghq_batch_ll with the inner solver
+        # of GHQuadrature() (#529); pop is finite
         @test NoLimits.ghq_marginal(
             dm, θ, infos[1]; level = 5, const_cache = cc, cache = cache
         ) ===
-            NoLimits._ghq_batch_ll(dm, infos[1], θ, cc, cache, 5)
+            NoLimits._ghq_batch_ll(
+            dm, infos[1], θ, cc, cache, 5;
+            inner = NoLimits._ghq_inner_kwargs(NoLimits.GHQuadrature(), dm)
+        )
         @test isfinite(NoLimits.ghq_marginal(dm, θ; level = 5))
 
         # Dict spellings of the NamedTuple-shaped options (#257). An integer group

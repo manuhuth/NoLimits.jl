@@ -625,9 +625,9 @@ end
 
 Gauss-Hermite (Smolyak sparse-grid) marginal log-likelihood `log p(y | θ)` with the adaptive
 rule the `GHQuadrature` estimator uses: for each batch the empirical-Bayes mode is solved at
-`θ` and the nodes are centered and scaled there (in the transport reference space for
-bounded-support random effects). `level` is an `Int` (isotropic) or a `NamedTuple` mapping
-RE name → level (anisotropic). The `ForwardDiff` gradient differentiates the mode and
+`θ` with the default inner solver of `GHQuadrature()`, and the nodes are centered and scaled
+there (in the transport reference space for bounded-support random effects). `level` is an
+`Int` (isotropic) or a `NamedTuple` mapping RE name → level (anisotropic). The `ForwardDiff` gradient differentiates the mode and
 curvature as well, so it is the gradient of this value. Batches of weight 0 are skipped.
 """
 function ghq_marginal(
@@ -635,7 +635,10 @@ function ghq_marginal(
         level = 3, const_cache::REConstantsCache, cache = nothing
     )
     θ_re = symmetrize_psd_parameters(θ, get_fixed(get_model(dm)))
-    return _ghq_batch_ll(dm, batch, θ_re, const_cache, _dev_ll_cache(dm, cache), level)
+    return _ghq_batch_ll(
+        dm, batch, θ_re, const_cache, _dev_ll_cache(dm, cache), level;
+        inner = _ghq_inner_kwargs(GHQuadrature(), dm)
+    )
 end
 
 function ghq_marginal(
@@ -655,10 +658,11 @@ function ghq_marginal(
     T = promote_type(Float64, eltype(θ))
     isempty(infos) && return convert(T, _dev_marginal_no_re(dm, θ_re, c))::T
     total = zero(T)
+    inner = _ghq_inner_kwargs(GHQuadrature(), dm)
     for bi in eachindex(infos)
         w = _batch_weight(dm, get_inds(infos[bi]))
         iszero(w) && continue
-        total += convert(T, w * _ghq_batch_ll(dm, infos[bi], θ_re, cc, c, level))::T
+        total += convert(T, w * _ghq_batch_ll(dm, infos[bi], θ_re, cc, c, level; inner = inner))::T
     end
     return total
 end

@@ -750,7 +750,8 @@ function _compute_uq_wald_re(
                 bll = _ghq_batch_ll(
                     dm, info,
                     _symmetrize_psd_params(θu, fe),
-                    const_cache, ll_cache_local, approx_method.level
+                    const_cache, ll_cache_local, approx_method.level;
+                    inner = _ghq_inner_kwargs(approx_method, dm)
                 )
                 bll == -Inf && return Inf
                 total += _batch_weight(dm, get_inds(info)) * bll
@@ -842,7 +843,8 @@ function _compute_uq_wald_re(
                     bll = _ghq_batch_ll(
                         dm, info_single[1],
                         _symmetrize_psd_params(θu, fe),
-                        const_cache, ll_cache_local, approx_method.level
+                        const_cache, ll_cache_local, approx_method.level;
+                        inner = _ghq_inner_kwargs(approx_method, dm)
                     )
                     # The Laplace branch below is already weighted per batch.
                     bll == -Inf ? Inf : -_batch_weight(dm, get_inds(info)) * bll

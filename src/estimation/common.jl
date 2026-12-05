@@ -3037,12 +3037,13 @@ function get_loglikelihood(
         # chunk; reduce in a fixed order so both give the same number.
         caches = ll_cache isa AbstractVector ? ll_cache : [ll_cache]
         parts = zeros(Float64, length(batch_infos))
+        inner = _ghq_inner_kwargs(get_method(res), dm)
         _greedy_foreach(length(batch_infos), length(caches)) do bi, c
             w = _batch_weight(dm, get_inds(batch_infos[bi]))
             iszero(w) && return
             lvl = level === :auto ? _ghq_auto_level(dm, batch_infos[bi]) : level
             parts[bi] = w * _ghq_batch_ll(
-                dm, batch_infos[bi], θu_re, const_cache, caches[c], lvl
+                dm, batch_infos[bi], θu_re, const_cache, caches[c], lvl; inner = inner
             )
         end
         any(==(-Inf), parts) && return -Inf
