@@ -194,6 +194,9 @@ This release changes the plotting API without deprecation paths:
   decrease and the remaining error extrapolated from the last two changes is at most
   0.01 nats; otherwise they warn. The old test (two neighbouring levels within 0.01)
   stopped on algebraically converging rules up to 0.4 nats from the converged value.
+  The refinement stops at the new keyword `max_level` (default 255 with scalar random
+  effects, 15 with multi-dimensional batches) or at 10 000 nodes per batch, and then
+  warns with the remaining error extrapolated from the last two changes.
   Returned values and the number of quadrature evaluations of default calls change.
 
 - Formula times that `DataModel` can compute from the data (`x(t - 0.5)`, and times

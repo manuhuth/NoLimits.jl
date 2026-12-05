@@ -852,6 +852,14 @@ end
         res_p; serialization = _INV_SER
     )
     @test isapprox(ml_p, get_marginal_likelihood(res_p; level = 201, serialization = _INV_SER); atol = 1.0e-2)
+    # The refinement stops at `max_level` with a warning (#533); here at the start level 3.
+    ml_cap = @test_logs (:warn, r"reached max_level = 3") match_mode = :any get_marginal_likelihood(
+        res_p; max_level = 3, serialization = _INV_SER
+    )
+    @test isapprox(ml_cap, get_marginal_likelihood(res_p; level = 3, serialization = _INV_SER); rtol = 1.0e-12)
+    @test_throws ArgumentError get_marginal_likelihood(res_p; max_level = 0)
+    @test NoLimits._quadrature_auto_remaining(0.01, 0.1) ≈ 0.01 * 0.1 / 0.9
+    @test NoLimits._quadrature_auto_remaining(0.2, 0.1) === nothing
     # The stopping test (#533): an algebraically converging sequence (error 0.4 / (L / 41))
     # whose neighbouring steps are below 0.01 does not stop the multi-dimensional rule;
     # a geometrically converging one does, once its extrapolated remaining error is small.

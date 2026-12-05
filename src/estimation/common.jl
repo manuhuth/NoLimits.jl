@@ -3172,9 +3172,12 @@ Laplace, FOCEI, VEM, SAEM, MCEM, GHQuadrature.
   multi-dimensional batches it raises the level by one and stops once the changes
   between levels decrease and the remaining error extrapolated from the last two changes
   (|change| r / (1 - r), r their ratio) is at most 0.01 nats. The level used is reported
-  with `@info`; when neither test is met within 10 refinements or 10 000 nodes per batch,
-  a warning is issued and the last value is returned.
+  with `@info`. The refinement stops at `max_level` or at 10 000 nodes per batch; when the
+  test is not met by then, a warning with the estimated remaining error is issued and the
+  last value is returned.
   An integer or a `NamedTuple` fixes the level as in `GHQuadrature`.
+- `max_level::Union{Nothing, Integer} = nothing`: highest level `level = :auto` refines to.
+  `nothing` means 255 with scalar random effects and 15 with multi-dimensional batches.
 - `constants_re`: fixes specific RE levels on the natural scale.
 - `ode_args`, `ode_kwargs`: forwarded to the ODE solver (default: the fit's).
 - `serialization`: `EnsembleThreads()` (default) parallelizes over batches;
@@ -3196,6 +3199,7 @@ function get_loglikelihood_quadrature(
         dm::DataModel,
         res::FitResult;
         level::Union{Integer, NamedTuple, AbstractDict, Symbol} = :auto,
+        max_level::Union{Nothing, Integer} = nothing,
         constants_re::Union{NamedTuple, AbstractDict} = NamedTuple(),
         ode_args::Union{Nothing, Tuple} = nothing,
         ode_kwargs::Union{Nothing, NamedTuple, AbstractDict} = nothing,
@@ -3209,6 +3213,8 @@ function get_loglikelihood_quadrature(
     )
     constants_re = _as_namedtuple(constants_re)
     ode_args, ode_kwargs = _fit_ode_settings(res, ode_args, ode_kwargs)
+    max_level === nothing || max_level >= 1 ||
+        throw(ArgumentError("max_level must be a positive integer or nothing; got $(max_level)."))
     if level isa Symbol
         level === :auto || throw(ArgumentError("level must be :auto, an integer or a NamedTuple; got $(repr(level))."))
         kw = (;
@@ -3217,7 +3223,7 @@ function get_loglikelihood_quadrature(
         )
         mc_integrator === nothing ||
             return get_loglikelihood_quadrature(dm, res; kw..., level = 3)
-        return _quadrature_auto_level(dm, res, kw)
+        return _quadrature_auto_level(dm, res, kw; max_level)
     end
     level = _as_namedtuple(level)
     # Same normalization as the estimator path, so `Int8(3)`/`UInt(3)`/`3` all agree.
@@ -3373,6 +3379,7 @@ end
 function get_loglikelihood_quadrature(
         res::FitResult;
         level::Union{Integer, NamedTuple, AbstractDict, Symbol} = :auto,
+        max_level::Union{Nothing, Integer} = nothing,
         constants_re::Union{NamedTuple, AbstractDict} = NamedTuple(),
         ode_args::Union{Nothing, Tuple} = nothing,
         ode_kwargs::Union{Nothing, NamedTuple, AbstractDict} = nothing,
@@ -3389,7 +3396,7 @@ function get_loglikelihood_quadrature(
     dm === nothing &&
         error("This fit result does not store a DataModel; call get_loglikelihood_quadrature(dm, res) instead.")
     return get_loglikelihood_quadrature(
-        dm, res; level = level, constants_re = constants_re,
+        dm, res; level = level, max_level = max_level, constants_re = constants_re,
         ode_args = ode_args, ode_kwargs = ode_kwargs,
         serialization = serialization, ebe_options = ebe_options,
         seed = seed, rng = rng, jitter = jitter,
@@ -3404,8 +3411,9 @@ end
 # - multi-dimensional batches: raise the level by one and stop once the steps decrease and
 #   the extrapolated remaining error |step| r / (1 - r), r the ratio of the last two
 #   steps, is at most `tol`.
-# Otherwise warn and return the last value. Each level reuses the stored EB modes; the rng
-# is copied per level.
+# The refinement stops at `max_level` (default 255 scalar, 15 multi-dimensional) or at the
+# node budget; then it warns with the estimated remaining error and returns the last value.
+# Each level reuses the stored EB modes; the rng is copied per level.
 function _quadrature_auto_done(scalar::Bool, step, step_prev, tol)
     (step == 0 || (scalar && step <= tol)) && return true
     scalar && return false
@@ -3413,23 +3421,37 @@ function _quadrature_auto_done(scalar::Bool, step, step_prev, tol)
     return r < 1 && step * r / (1 - r) <= tol
 end
 
-function _quadrature_auto_level(dm::DataModel, res::FitResult, kw; tol = 1.0e-2, max_steps = 10)
+# Remaining error extrapolated from the last two changes; `nothing` while they do not decrease.
+function _quadrature_auto_remaining(step, step_prev)
+    r = step / step_prev
+    return r < 1 ? step * r / (1 - r) : nothing
+end
+
+const _QUAD_AUTO_MAX_LEVEL_SCALAR = 255
+const _QUAD_AUTO_MAX_LEVEL_MULTI = 15
+
+function _quadrature_auto_level(dm::DataModel, res::FitResult, kw; tol = 1.0e-2, max_level = nothing)
     _, batch_infos, _ = _build_re_batch_infos(dm, _res_constants_re(res, kw.constants_re))
     infos = [info for info in batch_infos if get_n_b(info) > 0]
     fit_lvl = get_result(res) isa GHQuadratureResult ? _ghq_fit_level(res) : :auto
     lvl = fit_lvl isa Integer ? Int(fit_lvl) :
         maximum((_ghq_auto_level(dm, info) for info in infos); init = 3)
     scalar = maximum(get_n_b, infos; init = 0) <= 1
+    max_level === nothing &&
+        (max_level = scalar ? _QUAD_AUTO_MAX_LEVEL_SCALAR : _QUAD_AUTO_MAX_LEVEL_MULTI)
     ll(l) = get_loglikelihood_quadrature(dm, res; kw..., rng = copy(kw.rng), level = l)
     # same node budget at which _check_batch_grid_sizes starts warning
     fits(l) = all(info -> _batch_grid_bound(dm, info, l) <= 10_000, infos)
     prev = ll(lvl)
     step_prev = NaN
-    for _ in 1:max_steps
-        nxt = scalar ? 2lvl + 1 : lvl + 1
-        fits(nxt) || break
+    steps = Float64[]
+    capped = true
+    while lvl < max_level
+        nxt = min(scalar ? 2lvl + 1 : lvl + 1, max_level)
+        fits(nxt) || (capped = false; break)
         cur = ll(nxt)
         step = cur == prev ? 0.0 : abs(cur - prev)
+        push!(steps, step)
         if _quadrature_auto_done(scalar, step, step_prev, tol)
             why = scalar || step == 0 ? "levels $(lvl) and $(nxt) agree within $(tol)" :
                 "remaining error extrapolated from the changes between levels $(lvl - 1), $(lvl) and $(nxt) is at most $(tol)"
@@ -3438,8 +3460,13 @@ function _quadrature_auto_level(dm::DataModel, res::FitResult, kw; tol = 1.0e-2,
         end
         prev, lvl, step_prev = cur, nxt, step
     end
-    tail = isnan(step_prev) ? "" : " (last change between levels: $(round(step_prev; sigdigits = 3)))"
-    @warn "get_loglikelihood_quadrature: the marginal log-likelihood did not converge to within $(tol) up to level $(lvl)$(tail); returning the level-$(lvl) value. Pass a larger `level` explicitly to refine further."
+    rem = length(steps) < 2 ? nothing : _quadrature_auto_remaining(steps[end], steps[end - 1])
+    est = rem !== nothing ?
+        "estimated remaining error $(round(rem; sigdigits = 3)) nats (extrapolated from the last two changes between levels)" :
+        isempty(steps) ? "the remaining error is not estimated (no refinement step)" :
+        "the remaining error is not estimated (the changes between levels do not decrease; last change $(round(steps[end]; sigdigits = 3)) nats)"
+    stop = capped ? "reached max_level = $(max_level)" : "reached the budget of 10 000 nodes per batch at level $(lvl)"
+    @warn "get_loglikelihood_quadrature: level = :auto $(stop) without converging to within $(tol) nats; $(est). Returning the level-$(lvl) value. Pass a larger `max_level` or an explicit `level` to refine further."
     return prev
 end
 
