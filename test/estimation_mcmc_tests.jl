@@ -273,7 +273,7 @@ end
     j = findfirst(==(:ΩA_1), pnames)
     @test j !== nothing
     @test all(v -> any(z -> exp(z) == v, zA1), draws[:, j])
-    @test summarize(res, uq) isa NoLimits.FitResultSummary
+    @test NoLimits.summarize(res, uq) isa NoLimits.UQResultSummary
 
     # NUTS differentiates through the restricted prior; mcmc_refit and VI share the model.
     resN = fit_model(
