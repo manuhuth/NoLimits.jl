@@ -323,7 +323,7 @@ function _minibatch_optimizer(method, schedule, optimizer, optim_kwargs)
             "`Optimisers.Adam(0.01)` is recommended. The supplied optimizer " *
             "$(nameof(typeof(optimizer))) will be used anyway."
     end
-    return optimizer, _as_namedtuple(optim_kwargs)
+    return optimizer, _optim_kwargs_nt("MiniBatch", optim_kwargs)
 end
 
 _base_method(m) = m

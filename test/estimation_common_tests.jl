@@ -1172,6 +1172,15 @@ end
     @test m_d.optim_kwargs == m_nt.optim_kwargs
     @test m_d.e_step.turing_kwargs == m_nt.e_step.turing_kwargs
     @test m_d.ebe.optim_kwargs == m_nt.ebe.optim_kwargs
+    # Any other optim_kwargs value is rejected by every constructor (#533).
+    for T in (
+            NoLimits.MLE, NoLimits.MAP, NoLimits.Pooled, NoLimits.PooledMap, NoLimits.Laplace,
+            NoLimits.FOCEI, NoLimits.GHQuadrature, NoLimits.MCEM, NoLimits.VEM,
+        )
+        @test_throws "$(nameof(T)): optim_kwargs must be a NamedTuple" T(; optim_kwargs = 5)
+    end
+    @test_throws "SAEM: optim_kwargs must be a NamedTuple" NoLimits.SAEM(; louis_draws = 50, optim_kwargs = [1])
+    @test_throws "MiniBatch: optim_kwargs must be a NamedTuple" NoLimits.MiniBatch(NoLimits.MLE(); schedule = 2, optim_kwargs = 5)
     @test NoLimits.MCMC(; turing_kwargs = Dict("n_samples" => 2)).turing_kwargs ==
         NoLimits.MCMC(; turing_kwargs = (; n_samples = 2)).turing_kwargs
     @test_throws ErrorException NoLimits.MCMC(; turing_kwargs = Dict("n_samples" => 0))

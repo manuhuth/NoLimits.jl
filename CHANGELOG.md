@@ -160,6 +160,10 @@ This release changes the plotting API without deprecation paths:
   naming the parameter, the given and the expected length, as `FFNN` and splines do
   (#533). A too-long vector, whose extra entries were ignored, is now an error, and a
   short vector no longer reads past the end of the array (SimpleChains).
+- Every estimator constructor (`MLE`, `MAP`, `Pooled`, `PooledMap`, `Laplace`, `FOCEI`,
+  `GHQuadrature`, `SAEM`, `MCEM`, `VEM`, `MiniBatch`) raises an `ArgumentError` when
+  `optim_kwargs` is not a NamedTuple (or a Dict with Symbol or String keys); before, the
+  fit failed with a `MethodError` (#533).
 
 ## v0.3.0
 

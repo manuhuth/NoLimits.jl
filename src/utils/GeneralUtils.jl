@@ -77,6 +77,15 @@ function _as_namedtuple(d::AbstractDict)
 end
 @inline _as_namedtuple(x) = x   # nothing, ComponentArrays, ... pass through
 
+# Estimator constructors normalise `optim_kwargs` here, so a non-NamedTuple value fails at
+# construction instead of deep inside the fit (#533).
+function _optim_kwargs_nt(method::String, optim_kwargs)
+    kw = _as_namedtuple(optim_kwargs)
+    kw isa NamedTuple ||
+        throw(ArgumentError("$(method): optim_kwargs must be a NamedTuple (or a Dict with Symbol or String keys). Got a value of type $(typeof(optim_kwargs))."))
+    return kw
+end
+
 """
     rowsoftmax(L::AbstractMatrix) -> AbstractMatrix
 

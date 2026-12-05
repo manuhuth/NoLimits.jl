@@ -95,7 +95,7 @@ function Pooled(;
     n_probes >= 1 || error("n_probes must be >= 1.")
     mc_draws >= 1 || error("mc_draws must be >= 1.")
     return Pooled(
-        optimizer, _as_namedtuple(optim_kwargs), _normalize_adtype(adtype), lb, ub, ignore_model_bounds,
+        optimizer, _optim_kwargs_nt("Pooled", optim_kwargs), _normalize_adtype(adtype), lb, ub, ignore_model_bounds,
         force_free, refreeze_check, identifiable_only, n_probes, mc_draws, precondition
     )
 end
@@ -146,7 +146,7 @@ function PooledMap(;
     n_probes >= 1 || error("n_probes must be >= 1.")
     mc_draws >= 1 || error("mc_draws must be >= 1.")
     return PooledMap(
-        optimizer, _as_namedtuple(optim_kwargs), _normalize_adtype(adtype), lb, ub, ignore_model_bounds,
+        optimizer, _optim_kwargs_nt("PooledMap", optim_kwargs), _normalize_adtype(adtype), lb, ub, ignore_model_bounds,
         force_free, refreeze_check, identifiable_only, n_probes, mc_draws, precondition
     )
 end
