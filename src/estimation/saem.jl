@@ -3442,6 +3442,34 @@ function _saem_store_weight_sum(store::_SAEMSampleStore)
     return s
 end
 
+# Ring-buffer sample loop of one batch. A function barrier: `batch_infos` has an abstract
+# element type, so only here is `info` concrete and the per-sample calls static (#529).
+# Returns the weighted sum and `false` at the first non-finite log-density.
+function _saem_Q_batch_acc(
+        logf_fn::F, dm::DataModel, info::I, θ::ComponentArray,
+        const_cache::REConstantsCache, cache::C, store::_SAEMSampleStore, bi::Int,
+        h_start::Int, active_len::Int, anneal_sds::NamedTuple, ::Type{T}
+    ) where {F, I, C, T}
+    acc = zero(T)
+    h = h_start
+    cap = store.capacity
+    # θ is fixed for this whole Q evaluation — hoist the θ-only work
+    # (symmetrize + RE-distribution table) out of the sample loop.
+    tctx = _safe_theta_ctx(dm, info, θ, cache)
+    @inbounds for _ in 1:active_len
+        w = store.weights[h]
+        snap = store.snaps[h][bi]
+        h = h == cap ? 1 : h + 1
+        logf = logf_fn(
+            dm, info, θ, snap, const_cache, cache;
+            anneal_sds = anneal_sds, tctx = tctx
+        )
+        isfinite(logf) || return (acc, false)
+        acc += w * logf
+    end
+    return (acc, true)
+end
+
 # Weighted ring-buffer average of a per-batch log-density. `logf_fn` selects the
 # density: `_laplace_logf_batch` (full log-joint) for Q, `_re_logpdf_batch` (RE
 # prior only, no ODE work) for Q2. Julia specializes on the function argument,
@@ -3467,7 +3495,6 @@ function _saem_Q_core(
     # Capture head/len as locals — they must not change during Q evaluation.
     h_start = store.head
     active_len = store.len
-    cap = store.capacity
     Tθ = eltype(θ)
     # Constant-RE batches (n_b == 0): logf is independent of snap — evaluate once and add
     # directly to the result, bypassing the weight-normalized average over the ring buffer.
@@ -3497,24 +3524,12 @@ function _saem_Q_core(
             bad[] && return
             get_n_b(batch_infos[bi]) == 0 && return
             iszero(_batch_weight(dm, get_inds(batch_infos[bi]))) && return
-            cache_c = caches[c]
             info = batch_infos[bi]
-            acc = zero(Tθ)
-            h = h_start
-            # θ is fixed for this whole Q evaluation — hoist the θ-only work
-            # (symmetrize + RE-distribution table) out of the sample loop.
-            tctx = _safe_theta_ctx(dm, info, θ, cache_c)
-            @inbounds for _ in 1:active_len
-                w = store.weights[h]
-                snap = store.snaps[h][bi]
-                h = h == cap ? 1 : h + 1
-                logf = logf_fn(
-                    dm, info, θ, snap, const_cache, cache_c;
-                    anneal_sds = anneal_sds, tctx = tctx
-                )
-                !isfinite(logf) && (bad[] = true; return)
-                acc += w * logf
-            end
+            acc::Tθ, ok::Bool = _saem_Q_batch_acc(
+                logf_fn, dm, info, θ, const_cache, caches[c], store, bi, h_start,
+                active_len, anneal_sds, Tθ
+            )
+            ok || (bad[] = true; return)
             partial_obj[bi] = _batch_weight(dm, get_inds(info)) * acc
         end
         bad[] && return Tθ(Inf)
@@ -3528,20 +3543,11 @@ function _saem_Q_core(
         weighted_total = zero(Tθ)
         for (bi, info) in enumerate(batch_infos)
             (get_n_b(info) == 0 || iszero(_batch_weight(dm, get_inds(info)))) && continue
-            acc = zero(Tθ)
-            h = h_start
-            tctx = _safe_theta_ctx(dm, info, θ, ll_cache_local)
-            @inbounds for _ in 1:active_len
-                w = store.weights[h]
-                snap = store.snaps[h][bi]
-                h = h == cap ? 1 : h + 1
-                logf = logf_fn(
-                    dm, info, θ, snap, const_cache, ll_cache_local;
-                    anneal_sds = anneal_sds, tctx = tctx
-                )
-                !isfinite(logf) && return Tθ(Inf)
-                acc += w * logf
-            end
+            acc::Tθ, ok::Bool = _saem_Q_batch_acc(
+                logf_fn, dm, info, θ, const_cache, ll_cache_local, store, bi, h_start,
+                active_len, anneal_sds, Tθ
+            )
+            ok || return Tθ(Inf)
             weighted_total += _batch_weight(dm, get_inds(info)) * acc
         end
         return const_total + weighted_total / weight_sum

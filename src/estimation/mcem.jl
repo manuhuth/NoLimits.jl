@@ -1454,6 +1454,31 @@ _mcem_thin_of(es) = 1
 _mcmc_e_step(es::MCEM_MCMC) = es
 _mcmc_e_step(es::MCEM_IS) = es.mcmc_warmup
 
+# Sample loop of one batch. A function barrier: `batch_infos` has an abstract element
+# type, so only here is `info` concrete and the per-sample calls static (#529). Returns
+# the sample average (or the IS-weighted sum) and `false` at the first non-finite value.
+function _mcem_Q_batch_acc(
+        logf_fn::F, dm::DataModel, info::I, θ::ComponentArray,
+        const_cache::REConstantsCache, cache::C, samples::AbstractMatrix, ws, ::Type{T}
+    ) where {F, I, C, T}
+    acc = zero(T)
+    # θ is fixed for this whole Q evaluation — hoist the θ-only work
+    # (symmetrize + RE-distribution table) out of the sample loop.
+    tctx = _safe_theta_ctx(dm, info, θ, cache)
+    for s in 1:size(samples, 2)
+        # zero IS weight (e.g. a draw outside the RE support) drops out of Q
+        ws !== nothing && iszero(ws[s]) && continue
+        b = view(samples, :, s)
+        logf = logf_fn(dm, info, θ, b, const_cache, cache; tctx = tctx)
+        isfinite(logf) || return (acc, false)
+        w = ws === nothing ? one(T) : T(ws[s])
+        acc += w * logf
+    end
+    # For MCMC (uniform weights) divide by count; for IS weights already sum to 1
+    ws === nothing && (acc /= size(samples, 2))
+    return (acc, true)
+end
+
 # Sample-averaged per-batch log-density. `logf_fn` selects the density:
 # `_laplace_logf_batch` (full log-joint) for the Q step, `_re_logpdf_batch`
 # (RE prior only, no ODE work) for the Q2 step. Julia specializes on the
@@ -1501,29 +1526,12 @@ function _mcem_Q_core(
             get_n_b(batch_infos[bi]) == 0 && return
             # zero weight (e.g. outside a scaled MiniBatch subset): skip its stale draws
             iszero(_batch_weight(dm, get_inds(batch_infos[bi]))) && return
-            cache_c = caches[c]
             info = batch_infos[bi]
-            samples = samples_by_batch[bi]
             ws = weights_by_batch === nothing ? nothing : weights_by_batch[bi]
-            acc = zero(Tθ)
-            # θ is fixed for this whole Q evaluation — hoist the θ-only work
-            # (symmetrize + RE-distribution table) out of the sample loop.
-            tctx = _safe_theta_ctx(dm, info, θ, cache_c)
-            for s in 1:size(samples, 2)
-                # zero IS weight (e.g. a draw outside the RE support) drops out of Q
-                ws !== nothing && iszero(ws[s]) && continue
-                b = view(samples, :, s)
-                logf = logf_fn(
-                    dm, info, θ, b, const_cache, cache_c; tctx = tctx
-                )
-                !isfinite(logf) && (bad[] = true; return)
-                w = ws === nothing ? one(Tθ) : Tθ(ws[s])
-                acc += w * logf
-            end
-            # For MCMC (uniform weights) divide by count; for IS weights already sum to 1
-            if ws === nothing
-                acc /= size(samples, 2)
-            end
+            acc::Tθ, ok::Bool = _mcem_Q_batch_acc(
+                logf_fn, dm, info, θ, const_cache, caches[c], samples_by_batch[bi], ws, Tθ
+            )
+            ok || (bad[] = true; return)
             partial_obj[bi] = _batch_weight(dm, get_inds(info)) * acc
         end
         bad[] && return Tθ(Inf)
@@ -1534,23 +1542,11 @@ function _mcem_Q_core(
         ll_cache_local = ll_cache isa Vector ? ll_cache[1] : ll_cache
         for (bi, info) in enumerate(batch_infos)
             (get_n_b(info) == 0 || iszero(_batch_weight(dm, get_inds(info)))) && continue
-            samples = samples_by_batch[bi]
             ws = weights_by_batch === nothing ? nothing : weights_by_batch[bi]
-            acc = zero(Tθ)
-            tctx = _safe_theta_ctx(dm, info, θ, ll_cache_local)
-            for s in 1:size(samples, 2)
-                ws !== nothing && iszero(ws[s]) && continue
-                b = view(samples, :, s)
-                logf = logf_fn(
-                    dm, info, θ, b, const_cache, ll_cache_local; tctx = tctx
-                )
-                !isfinite(logf) && return Tθ(Inf)
-                w = ws === nothing ? one(Tθ) : Tθ(ws[s])
-                acc += w * logf
-            end
-            if ws === nothing
-                acc /= size(samples, 2)
-            end
+            acc::Tθ, ok::Bool = _mcem_Q_batch_acc(
+                logf_fn, dm, info, θ, const_cache, ll_cache_local, samples_by_batch[bi], ws, Tθ
+            )
+            ok || return Tθ(Inf)
             total += _batch_weight(dm, get_inds(info)) * acc
         end
     end
