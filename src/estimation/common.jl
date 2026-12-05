@@ -4114,6 +4114,25 @@ end
     return cb === nothing ? base : merge(base, (callback = cb,))
 end
 
+# A dense solve also steps onto the observation times (with the formulas' constant time
+# offsets), so states are read at saved points: Enzyme's reverse solve rule drops the
+# cotangent of the interpolation stages, which biased the gradient.
+function _ll_dense_tstops(dm::DataModel, idx::Int, ind::Individual)
+    model = get_model(dm)
+    de = get_de(model)
+    offsets, _ = get_formulas_time_offsets(
+        get_formulas(model), get_de_states(de), get_de_signals(de)
+    )
+    tvals = _get_col(get_df(dm), get_time_col(dm))[get_obs_rows(get_row_groups(dm))[idx]]
+    t0, t1 = get_tspan(ind)
+    ts = copy(get_tstops(ind))
+    for t in tvals, off in (isempty(offsets) ? (0.0,) : offsets)
+        τ = Float64(t + off)
+        t0 < τ <= t1 && push!(ts, τ)
+    end
+    return sort!(unique!(ts))
+end
+
 function _ll_build_prob_template(f!_use, u0, tspan, p_flat, cb, saveat_use, tstops)
     kw = _ll_prob_kwargs(cb, saveat_use, tstops)
     return ODEProblem{true, SciMLBase.FullSpecialize}(f!_use, u0, tspan, p_flat; kw...)
@@ -4803,8 +4822,9 @@ function _ll_solve_de(
         prob = cache.prob_templates === nothing ? nothing : cache.prob_templates[idx]
         if prob === nothing
             saveat_use = _ll_saveat(cache, idx, ind)
+            tstops = saveat_use === nothing ? _ll_dense_tstops(dm, idx, ind) : get_tstops(ind)
             prob = _ll_build_prob_template(
-                f!_use, u0, get_tspan(ind), p_flat, cb, saveat_use, get_tstops(ind)
+                f!_use, u0, get_tspan(ind), p_flat, cb, saveat_use, tstops
             )
             if cache.prob_templates !== nothing
                 cache.prob_templates[idx] = prob

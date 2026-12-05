@@ -1367,6 +1367,14 @@ function _build_callbacks(
 
     infusion_rates = zeros(Float64, n_states)
     infusion_rates .+= init_rate_starts
+    init_infusion_rates = copy(infusion_rates)
+    # Every solve restarts from the t0 rates, also one that the AD rules start on their own
+    # (Enzyme's sensitivity re-solve would otherwise begin with the end-of-solve rates).
+    reset_rates! = function (c, u, t, integrator)
+        copyto!(infusion_rates, init_infusion_rates)
+        SciMLBase.u_modified!(integrator, false)
+        return nothing
+    end
 
     affect! = function (integrator)
         t = integrator.t
@@ -1402,7 +1410,7 @@ function _build_callbacks(
         )
     )
     sort!(times)
-    cb = isempty(times) ? nothing : PresetTimeCallback(times, affect!)
+    cb = isempty(times) ? nothing : PresetTimeCallback(times, affect!; initialize = reset_rates!)
 
     init_bolus_pairs = Tuple{Int, Float64}[]
     for i in eachindex(init_bolus)
@@ -1413,7 +1421,7 @@ function _build_callbacks(
     bolus_out = isempty(init_bolus_pairs) ? nothing : init_bolus_pairs
     (cb === nothing && resets_out === nothing && bolus_out === nothing) && return nothing
     return EventCallbacks(
-        cb, infusion_rates, copy(infusion_rates), resets_out, bolus_out, times,
+        cb, infusion_rates, init_infusion_rates, resets_out, bolus_out, times,
         _cf_f64keys(bolus_by_time), _cf_f64keys(reset_by_time),
         _cf_f64keys(rate_delta_by_time)
     )
