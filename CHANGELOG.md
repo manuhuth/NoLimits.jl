@@ -170,6 +170,16 @@ This release changes the plotting API without deprecation paths:
   shape and domain of a custom `at` point and `fd_abs_step`, `fd_rel_step`,
   `fd_max_tries`. Invalid input raises an `ArgumentError` naming the option (#507).
   Unknown names in UQ `constants` were ignored before.
+- `identifiability_report` away from a stationary point (gradient entry above 0.1
+  standard errors, e.g. the default `at = :start`) warns and bases the verdict on the
+  outer product of the per-individual (per-batch) scores plus the Hessian of the prior,
+  penalty and `extra_objective` terms, a valid information matrix there (#516). Before,
+  it used the observed Hessian, whose residual-weighted curvature can fill a
+  non-identifiable direction. Only positive eigenvalues count towards the rank, a
+  negative one is a null direction, and the new field `positive_definite` reports
+  whether the scaled Hessian is positive definite. `settings` records `information`,
+  `stationary` and `scaled_gradient`. With fewer individuals than free coordinates the
+  Hessian is kept.
 
 ## v0.3.0
 
