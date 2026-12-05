@@ -83,8 +83,12 @@ function _bspline_nonzero(x::Real, knots::AbstractVector{<:Real}, degree::Int)
             # N_{i,k-1} sits at prev[r-1]; N_{i+1,k-1} at prev[r] (window shifts by 1)
             Nikm1 = (1 <= r - 1 <= k) ? prev[r - 1] : zero(T)
             Ni1km1 = (r <= k) ? prev[r] : zero(T)
-            term1 = denom1 == 0 ? zero(T) : (x - knots[i]) / denom1 * Nikm1
-            term2 = denom2 == 0 ? zero(T) : (knots[i + k + 1] - x) / denom2 * Ni1km1
+            # Never divide by zero, not even in the unselected arm: the ternary may be
+            # lowered to a select, and Enzyme reverse then adds 0 * Inf = NaN to dx.
+            d1 = ifelse(denom1 == 0, one(denom1), denom1)
+            d2 = ifelse(denom2 == 0, one(denom2), denom2)
+            term1 = ifelse(denom1 == 0, zero(T), (x - knots[i]) / d1 * Nikm1)
+            term2 = ifelse(denom2 == 0, zero(T), (knots[i + k + 1] - x) / d2 * Ni1km1)
             cur[r] = term1 + term2
         end
         prev, cur = cur, prev
