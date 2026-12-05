@@ -155,6 +155,13 @@ This release changes the plotting API without deprecation paths:
   observation, for example in new data, hold `missing`. This applies to every
   `re_mode` and to MCMC/VI fits (#383).
 
+- An explicit `propagation_mode = :pathsum` throws an error when the path sum is
+  ill-conditioned, i.e. when its round-off bound exceeds `1e-8` times a state probability
+  (short gaps or nearly equal exit rates), instead of returning inaccurate probabilities.
+  The error also stops a fit (it is not scored as an infeasible point). The message names
+  `:auto` and `:expv`; `:auto` already switches to the matrix exponential in this case
+  (#508).
+
 - The log-likelihood of `SklarDist` outcomes with discrete margins integrates cells with
   mass below `1e-6` along one margin instead of taking the four-term inclusion-exclusion,
   which cancelled to `-Inf` or kept few digits for tiny cells (bivariate Gaussian and

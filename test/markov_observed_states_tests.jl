@@ -85,6 +85,21 @@ end
         @test maximum(abs.(p .- pr) ./ pr) < 1.0e-6
     end
 
+    # An explicit :pathsum throws on an ill-conditioned alternating sum instead of returning
+    # wrong probabilities, and names the alternatives (#508).
+    for (rates, dt) in (([1.0, 2.0, 3.0, 4.0, 5.0], 1.0e-3), ([2.0 + 1.0e-3 * (k - 1) for k in 1:6], 0.5))
+        m = length(rates) + 1
+        Qc = zeros(m, m)
+        for k in eachindex(rates)
+            Qc[k, k] = -rates[k]
+            Qc[k, k + 1] = rates[k]
+        end
+        dc = ContinuousTimeObservedStatesMarkovModel(Qc, Categorical([1.0; zeros(m - 1)]), dt; propagation_mode = :pathsum)
+        @test_throws ErrorException probabilities_hidden_states(dc)
+        @test_throws r"propagation_mode = :auto" probabilities_hidden_states(dc)
+    end
+    @test probabilities_hidden_states(ContinuousTimeObservedStatesMarkovModel(Q, init, dt; propagation_mode = :pathsum)) ≈ p_expm rtol = 1.0e-9
+
     # Explicit :pathsum drops a negligible resonance term (equal exit rates, ancestor mass
     # 1e-12) in any time unit.
     Qe = [-1.0 1.0 0.0; 0.0 -1.0 1.0; 0.0 0.0 0.0]

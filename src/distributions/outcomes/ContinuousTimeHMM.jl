@@ -54,7 +54,7 @@ function _ct_hmm_probabilities_pathsum_dag(
         initial_p::AbstractVector{<:Real},
         Δt::Real;
         atol::Real = 0.0,
-        check_conditioning::Bool = false
+        explicit::Bool = false
     )
     n_states = size(transition_matrix, 1)
     adj = _ct_hmm_adjacency(transition_matrix; atol = atol)
@@ -92,7 +92,7 @@ function _ct_hmm_probabilities_pathsum_dag(
             if abs(d) <= max(eps_tol, 1.0e-4 * λmax)
                 # Explicit :pathsum drops a negligible resonance term (relative floor, so
                 # rescaling time does not change the result); :auto hands it to expv.
-                rhs_tol = check_conditioning ? eps_tol : max(eps_tol, 1.0e-10 * λmax)
+                rhs_tol = explicit ? max(eps_tol, 1.0e-10 * λmax) : eps_tol
                 abs(rhs) <= rhs_tol || return nothing
                 C[j, r] = zero(Tprob)
             else
@@ -111,18 +111,26 @@ function _ct_hmm_probabilities_pathsum_dag(
         end
         p[j] = s
     end
-    if check_conditioning
-        # The alternating sum loses digits when |p_j| is small against its terms (short
-        # gaps, close rates); then the caller switches to the matrix exponential.
-        δt = _ct_hmm_primal(Δt)
-        for j in 1:n_states
-            s_abs = 0.0
-            for r in 1:n_states
-                s_abs += abs(_ct_hmm_primal(C[j, r])) * exp(-_ct_hmm_primal(λ[r]) * δt)
-            end
-            n_states * eps(Float64) * s_abs <= _CT_HMM_PATHSUM_RTOL * abs(_ct_hmm_primal(p[j])) ||
-                return nothing
+    # The alternating sum loses digits when |p_j| is small against its terms (short gaps,
+    # close rates). `:auto` then switches to the matrix exponential; explicit `:pathsum`
+    # throws rather than return the inaccurate vector (#508).
+    δt = _ct_hmm_primal(Δt)
+    for j in 1:n_states
+        s_abs = 0.0
+        for r in 1:n_states
+            s_abs += abs(_ct_hmm_primal(C[j, r])) * exp(-_ct_hmm_primal(λ[r]) * δt)
         end
+        n_states * eps(Float64) * s_abs <= _CT_HMM_PATHSUM_RTOL * abs(_ct_hmm_primal(p[j])) && continue
+        explicit || return nothing
+        # Not an ArgumentError/DomainError: the likelihood would score those -Inf and a fit
+        # would silently avoid the region instead of stopping.
+        error(
+            "propagation_mode = :pathsum is ill-conditioned for this generator at Δt = $(δt): " *
+                "the round-off bound of the path sum for state $(j) exceeds $(_CT_HMM_PATHSUM_RTOL) " *
+                "times its probability (short gaps or nearly equal exit rates make the alternating " *
+                "sum cancel). Use propagation_mode = :auto, which switches to the matrix exponential " *
+                "(:expv) in this case, or :expv."
+        )
     end
     return p ./ sum(p)
 end
@@ -136,8 +144,8 @@ end
 # derivatives.
 const _CT_HMM_EQUIL_THRESHOLD = 200.0
 
-# Largest accepted round-off bound, relative to each state probability, of the path sum in
-# `:auto` mode.
+# Largest accepted round-off bound of the path sum, relative to each state probability:
+# `n·eps·Σ_r |C[j,r]| exp(-λ_r Δt) <= 1e-8 |p_j|` for every state j.
 const _CT_HMM_PATHSUM_RTOL = 1.0e-8
 
 # Strip ForwardDiff Duals down to the primal real value (identity for plain reals).
@@ -261,7 +269,7 @@ function _ct_hmm_probabilities_hidden_states(
 
     if mode == :pathsum || mode == :auto
         p = _ct_hmm_probabilities_pathsum_dag(
-            transition_matrix, initial_p, Δt; atol = atol, check_conditioning = mode == :auto
+            transition_matrix, initial_p, Δt; atol = atol, explicit = mode == :pathsum
         )
         if p !== nothing
             return p
@@ -309,6 +317,16 @@ Implements the `Distributions.jl` interface.
 - `initial_dist::Distributions.Categorical`: prior over hidden states at the previous
   observation time.
 - `Δt::Real`: time elapsed since the previous observation.
+
+# Keyword Arguments
+- `propagation_mode::Symbol = :auto`: `:expv` (matrix exponential, any generator),
+  `:pathsum` (path sum over the transition graph, acyclic generators only) or `:auto`
+  (path sum when the generator is acyclic and the sum is well conditioned, otherwise the
+  matrix exponential). The path sum is an alternating sum of exponentials that cancels for
+  short gaps or nearly equal exit rates. It counts as ill-conditioned when its round-off
+  bound exceeds `1e-8` times a state probability; an explicit `:pathsum` then throws an
+  error that also stops a fit (use `:auto` or `:expv`). It also throws for cyclic
+  generators.
 """
 struct ContinuousTimeDiscreteStatesHMM{
         M <: AbstractMatrix{<:Real},
