@@ -911,7 +911,7 @@ function _foce_data_logf(
     length(dists_b) == length(ys) || return T(-Inf)
     dists = _foce_mixed_dists(dists_b, dm, batch_info, θ_re, const_cache, cache, tctx)
     dists === nothing && return T(-Inf)
-    return _foce_sum_logpdf(dists, ys, _focei_obs_weights_batch(dm, batch_info), T)
+    return _foce_sum_logpdf(dists, ys, _focei_obs_weights_batch(dm, batch_info), T)::T
 end
 
 function _foce_sum_logpdf(dists, ys, vobs, ::Type{T}) where {T}

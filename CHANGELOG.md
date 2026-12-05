@@ -176,6 +176,10 @@ This release changes the plotting API without deprecation paths:
   reordered, renamed, added or removed. Seeded results in which the multistart runs
   change once.
 
+- `Pooled`, `PooledMap` and `VEM` fits with `adtype = AutoEnzyme()` no longer fail with an
+  Enzyme `IllegalTypeAnalysisException`: the Laplace log-joint and the pooled plug-in
+  random effects infer concrete types (#527).
+
 ## v0.3.0
 
 ### Breaking

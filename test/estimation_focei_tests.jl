@@ -185,6 +185,10 @@ end
     @test gH[1] ≈ ForwardDiff.gradient(lf, b) rtol = 1.0e-12
     @test gH[2] ≈ Hfoce rtol = 1.0e-12
     @test -ForwardDiff.hessian(lf, b) ≈ Hfoce rtol = 1.0e-10
+    # the log-joint infers its eltype on both branches (an `Any` sum broke Enzyme, #527)
+    for c in (ll_cache, foce_cache)
+        @test (@inferred NL._laplace_logf_batch_impl(dm, info, θu, b, const_cache, c)) isa Float64
+    end
 
     # MvNormal outcome: `interaction=false` must freeze the covariance block too, so
     # the two Hessians differ (they were byte-identical before #284).

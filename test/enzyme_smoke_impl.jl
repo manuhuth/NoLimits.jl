@@ -305,6 +305,17 @@ _nl432_w = [0.0]
         end
     end
     dm = DataModel(m, df; primary_id = :ID, time_col = :t)
+    # Pooled: the plug-in η vectors come from a typed loop that walks the RE distributions
+    # by position (#527; a closure capturing the element type and a runtime-Symbol RE
+    # lookup made Enzyme fail)
+    pooled(adt) = fit_model(
+        dm, NoLimits.Pooled(; adtype = adt, optim_kwargs = (; maxiters = 30));
+        serialization = NoLimits.EnsembleSerial()
+    )
+    pf, pe = pooled(NoLimits.Optimization.AutoForwardDiff()), pooled(NoLimits.Optimization.AutoEnzyme())
+    @test collect(get_params(pe; scale = :transformed)) ≈
+        collect(get_params(pf; scale = :transformed)) rtol = 1.0e-6
+
     fit(adt) = fit_model(
         dm, NoLimits.VEM(; adtype = adt, optim_kwargs = (; maxiters = 5)); rng = Xoshiro(1)
     )

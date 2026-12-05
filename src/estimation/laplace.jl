@@ -1224,15 +1224,16 @@ function _laplace_logf_batch_impl(
         !isfinite(const_ll) && return T_ll(-Inf)
         ll += const_ll
     end
-    # likelihood term
-    _is_foce(cache) && return ll + _foce_data_logf(dm, batch_info, θ_re, b, const_cache, cache, tctx, T_ll)
+    # likelihood term; pinned to T_ll: an `Any` sum here made Enzyme's type analysis fail (#527)
+    _is_foce(cache) &&
+        return convert(T_ll, ll + _foce_data_logf(dm, batch_info, θ_re, b, const_cache, cache, tctx, T_ll))::T_ll
     for i in get_inds(batch_info)
         η_ind = _build_eta_ind(dm, i, batch_info, b, const_cache, θ_re)
         lli = _loglikelihood_individual(dm, i, θ_re, η_ind, cache)
-        !isfinite(lli) && return -Inf
-        ll += lli
+        !isfinite(lli) && return T_ll(-Inf)
+        ll += convert(T_ll, lli)::T_ll
     end
-    return ll
+    return convert(T_ll, ll)::T_ll
 end
 
 # RE-prior-only counterpart to _laplace_logf_batch.

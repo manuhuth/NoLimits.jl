@@ -216,27 +216,45 @@ function _pooled_plugin_strategies(
 end
 
 function _pooled_eta_value(dist, dim::Int, strategy, ::Type{T}) where {T}
-    local v
-    if strategy === :mean
-        v = _re_mean(dist)
-    elseif strategy === :median
-        v = median(dist)
-    elseif strategy isa _PooledMCPlugin
-        zs = strategy.z
-        f = dist.base.transform
-        acc = f(zs[1])
-        for k in 2:length(zs)
-            acc = acc .+ f(zs[k])
-        end
-        v = acc ./ length(zs)
-    else  # :zero
-        return dim == 1 ? zero(T) : zeros(T, dim)
+    dim == 1 && return _pooled_eta_scalar(dist, strategy, T)
+    return _pooled_eta_vector(dist, dim, strategy, T)
+end
+
+function _pooled_eta_scalar(dist, strategy, ::Type{T}) where {T}
+    strategy === :zero && return zero(T)
+    v = _pooled_eta_raw(dist, strategy)
+    return T(v isa AbstractVector ? first(v) : v)
+end
+
+function _pooled_eta_vector(dist, dim::Int, strategy, ::Type{T}) where {T}
+    strategy === :zero && return zeros(T, dim)
+    return Vector{T}(_pooled_eta_raw(dist, strategy))
+end
+
+_pooled_eta_raw(dist, strategy::Symbol) = strategy === :mean ? _re_mean(dist) : median(dist)
+
+function _pooled_eta_raw(dist, strategy::_PooledMCPlugin)
+    zs = strategy.z
+    f = dist.base.transform
+    acc = f(zs[1])
+    for k in 2:length(zs)
+        acc = acc .+ f(zs[k])
     end
-    if dim == 1
-        v isa AbstractVector && (v = first(v))
-        return T(v)
-    end
-    return Vector{T}(v)
+    return acc ./ length(zs)
+end
+
+# Typed per-RE fill: the scalar/vector split keeps the value concrete (#527).
+@inline function _pooled_fill_one!(vals::Vector, pos::Int, dist, dim::Int, strategy, ::Type{T}) where {T}
+    dim == 1 && return _pooled_fill_eta!(vals, pos, _pooled_eta_scalar(dist, strategy, T))
+    return _pooled_fill_eta!(vals, pos, _pooled_eta_vector(dist, dim, strategy, T))
+end
+
+# Walks the builder's NamedTuple values (keys in `re_names` order) by position, so no
+# runtime-Symbol `getproperty` reaches the AD backend (#527).
+@inline _pooled_fill_tuple!(vals, pos, ::Tuple{}, ::Tuple{}, dims, ::Type{T}, ri::Int) where {T} = pos
+@inline function _pooled_fill_tuple!(vals, pos, ds::Tuple, ss::Tuple, dims, ::Type{T}, ri::Int) where {T}
+    pos = _pooled_fill_one!(vals, pos, first(ds), dims[ri], first(ss), T)
+    return _pooled_fill_tuple!(vals, pos, Base.tail(ds), Base.tail(ss), dims, T, ri + 1)
 end
 
 # Per-individual plug-in η fill for the `_compute_pooled_etas` fast path, behind a
@@ -252,10 +270,14 @@ end
     ) where {DB, TH, T, AX}
     dists = dists_builder(θs, const_cov, model_funs, helpers)
     vals = Vector{T}(undef, ηlen)
-    pos = 1
-    for (ri, re) in enumerate(re_names)
-        val = _pooled_eta_value(getproperty(dists, re), dims[ri], strategies[ri], T)
-        pos = _pooled_fill_eta!(vals, pos, val)
+    if strategies isa Tuple && length(strategies) == length(dists)
+        _pooled_fill_tuple!(vals, 1, values(dists), strategies, dims, T, 1)
+    else
+        pos = 1
+        for (ri, re) in enumerate(re_names)
+            val = _pooled_eta_value(getproperty(dists, re), dims[ri], strategies[ri], T)
+            pos = _pooled_fill_eta!(vals, pos, val)
+        end
     end
     return ComponentArray(vals, axs)
 end
@@ -283,19 +305,30 @@ function _pooled_crossed_ind_eta(
     return ComponentArray(NamedTuple(nt_pairs))
 end
 
-function _compute_pooled_etas(dm::DataModel, θ::ComponentArray, strategies)
-    model = get_model(dm)
+# Typed loop behind a function barrier: a comprehension closure capturing `T::Type` and the
+# axes made Enzyme fail on its type lowering (#527).
+function _pooled_etas_fast(
+        dists_builder, θs, individuals, model_funs, helpers, re_names, dims, strategies,
+        ::Type{T}, axs, ηlen::Int
+    ) where {T}
+    out = Vector{ComponentVector{T, Vector{T}, typeof(axs)}}(undef, length(individuals))
+    for i in eachindex(individuals)
+        out[i] = _pooled_fill_ind_eta(
+            dists_builder, θs, get_const_cov(individuals[i]),
+            model_funs, helpers, re_names, dims, strategies, T, axs, ηlen
+        )
+    end
+    return out
+end
+
+# Axes and length of the fast-path η, or `nothing` for the crossed / heterogeneous-shape
+# path. Fixed per DataModel: the Pooled objective takes it once, so its AD backend compiles
+# only the path in use (#527).
+function _pooled_eta_layout(dm::DataModel)
     lp_cache = get_laplace_cache(get_re_group_info(dm))
     lp_cache === nothing && error("Pooled() requires a model with random effects.")
     re_names = get_re_names(lp_cache)
     isempty(re_names) && error("Pooled() requires at least one random effect.")
-    dists_builder = create_random_effect_distribution(get_random(model))
-    model_funs = get_model_funs(model)
-    helpers = get_helper_funs(model)
-    individuals = get_individuals(dm)
-    θs = _symmetrize_psd_params(θ, get_fixed(model))
-    T = eltype(θs)
-    n = length(individuals)
     template = get_eta_template(lp_cache)
     # The pooled plug-in yields a SCALAR for every dim-1 RE, while the template
     # axes keep vector-valued dim-1 REs (e.g. a 1-input planar flow) as
@@ -305,24 +338,43 @@ function _compute_pooled_etas(dm::DataModel, θ::ComponentArray, strategies)
         all(
         ri -> (get_dims(lp_cache)[ri] == 1) == get_is_scalar(lp_cache)[ri], eachindex(re_names)
     )
-    if template_compatible
-        # Fast path (one RE level per group per individual): fill a flat vector and
-        # wrap it with the precomputed axes — same trick as `_build_eta_ind_fast`.
-        # The per-individual fill is hoisted into `_pooled_fill_ind_eta` (axs / ηlen /
-        # T passed positionally) so the comprehension closure does not capture them;
-        # see that helper for the Core.Box this avoids. Runs once per objective
-        # evaluation, per individual.
-        axs = getaxes(template)
-        ηlen = length(template)
-        dims = get_dims(lp_cache)
-        return [
-            _pooled_fill_ind_eta(
-                    dists_builder, θs, get_const_cov(individuals[i]),
-                    model_funs, helpers, re_names, dims, strategies, T, axs, ηlen
-                )
-                for i in 1:n
-        ]
+    return template_compatible ? (getaxes(template), length(template)) : nothing
+end
+
+function _compute_pooled_etas(
+        dm::DataModel, θ::ComponentArray, strategies, layout = _pooled_eta_layout(dm)
+    )
+    model = get_model(dm)
+    lp_cache = get_laplace_cache(get_re_group_info(dm))
+    lp_cache === nothing && error("Pooled() requires a model with random effects.")
+    re_names = get_re_names(lp_cache)
+    dists_builder = create_random_effect_distribution(get_random(model))
+    model_funs = get_model_funs(model)
+    helpers = get_helper_funs(model)
+    individuals = get_individuals(dm)
+    θs = _symmetrize_psd_params(θ, get_fixed(model))
+    T = eltype(θs)
+    if layout === nothing
+        return _pooled_etas_general(
+            dm, θs, strategies, lp_cache, re_names, dists_builder, model_funs, helpers,
+            individuals, T
+        )
     end
+    # Fast path (one RE level per group per individual): fill a flat vector and
+    # wrap it with the precomputed axes — same trick as `_build_eta_ind_fast`.
+    # Runs once per objective evaluation, per individual.
+    return _pooled_etas_fast(
+        dists_builder, θs, individuals, model_funs, helpers, re_names,
+        get_dims(lp_cache), strategies, T, layout[1], layout[2]
+    )
+end
+
+function _pooled_etas_general(
+        dm::DataModel, θs, strategies, lp_cache, re_names, dists_builder, model_funs,
+        helpers, individuals, ::Type{T}
+    ) where {T}
+    model = get_model(dm)
+    n = length(individuals)
     # Crossed designs: an individual can span several levels of a grouping column, so
     # the η shape differs per individual and no shared axes exist.
     level_ids = get_ind_level_ids(lp_cache)
@@ -1326,7 +1378,8 @@ function _pooled_solve(
     θ0_t = transform(θ_start_u)
 
     recompute_eta = any(n in re_dist_syms for n in free_names)
-    η_fixed = recompute_eta ? nothing : _compute_pooled_etas(dm, θ_const_u, strategies)
+    layout = _pooled_eta_layout(dm)
+    η_fixed = recompute_eta ? nothing : _compute_pooled_etas(dm, θ_const_u, strategies, layout)
 
     θ0_free_t = ComponentArray(
         NamedTuple{Tuple(free_names)}(
@@ -1355,7 +1408,7 @@ function _pooled_solve(
         isinf(add) && return infT
         η_loc = if recompute_eta
             try
-                _compute_pooled_etas(dm, θu, strategies)
+                _compute_pooled_etas(dm, θu, strategies, layout)
             catch
                 return infT
             end
