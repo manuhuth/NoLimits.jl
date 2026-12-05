@@ -240,6 +240,21 @@ This release changes the plotting API without deprecation paths:
   coordinates, mapped to the simplex, so their values change. For such a random
   effect `empirical_bayes_covariance` returns the delta-method covariance on the natural
   coordinates (rank `d`). Models without simplex random effects are not affected.
+- `GHQuadrature` integrates an `MvLogitNormal` random effect with `d + 1` components over
+  its `d` additive-log-ratio coordinates, with the mode-centered rule used for `MvNormal`
+  random effects (#509). Before, the empirical-Bayes modes were solved in the `d + 1`
+  natural coordinates, where the density has no mode: the fit warned about the EBE
+  gradient tolerance and stored modes off the simplex. The stored EB modes of such fits
+  change: they are the modes in the additive-log-ratio coordinates, reported on the
+  natural scale (they sum to 1), as for `Laplace`. At a fixed `level` the quadrature rule
+  is the same, so objective values, `get_loglikelihood`, `ghq_marginal` and Wald/profile
+  results change only by rounding. A batch now has `d` instead of `d + 1` dimensions:
+  `level = :auto` therefore refines a fit with `d = 1` (its level, objective value and
+  estimates change), and the `rule_check` note is no longer computed for `d = 1`. In the
+  method-developer API, `complete_data_loglikelihood_hessian` returns the Hessian in the
+  additive-log-ratio coordinates for a simplex random effect (`d` instead of `d + 1`
+  rows per level), and the `:importance` proposal of `sample_random_effect_draws` is
+  Gaussian in these coordinates, with draws returned on the simplex.
 
 - `get_loglikelihood` of a `GHQuadrature` fit, its Wald and profile intervals in
   `compute_uq`, and the method-developer `ghq_marginal` solve the empirical-Bayes modes

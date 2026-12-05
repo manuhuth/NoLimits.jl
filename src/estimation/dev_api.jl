@@ -276,6 +276,15 @@ Hessian `H = ∇²_b log p(y, η | θ)` (negative-definite near a mode; the post
 `-H`). The caller owns `-H`/Cholesky/logdet. `curvature` selects the approximation:
 `ExactHessianCurvature()` (default, full second-order AD) or `FisherInformationCurvature(interaction)`
 (FOCEI/FOCE Gauss-Newton). Implement `inner_curvature(::YourCurvature, …)` to add your own.
+
+For a simplex-valued random effect (`MvLogitNormal`, `Dirichlet`) with `d + 1` components the
+log-joint has no curvature across the simplex, so `H` is returned in the `d`
+additive-log-ratio coordinates `u_k = log(x_k / x_{d+1})` of each such level: the Hessian of
+`log p(y, u | θ) = log p(y, x(u) | θ) + Σ_k log x_k(u)` at `u(b)`, a square matrix of the
+chart dimension (`d` instead of `d + 1` per simplex level, other random effects unchanged).
+`b` is still passed on the natural scale. This is the curvature `laplace_marginal` and
+[`empirical_bayes_covariance`](@ref) use; `complete_data_loglikelihood` and
+`complete_data_loglikelihood_gradient` stay in the natural coordinates.
 """
 function complete_data_loglikelihood_hessian(
         dm::DataModel, batch::REBatchInfo, θ::ComponentArray, b;
@@ -283,6 +292,7 @@ function complete_data_loglikelihood_hessian(
         curvature::AbstractCurvature = ExactHessianCurvature()
     )
     _dev_check_b(:complete_data_loglikelihood_hessian, batch, b)
+    batch, b = _dev_chart(dm, batch, b)
     return inner_curvature(
         curvature, dm, batch, θ, b, const_cache,
         _dev_ll_cache(dm, cache, curvature), CurvatureWorkspace()
@@ -761,7 +771,9 @@ end
 Gauss-Hermite (Smolyak sparse-grid) marginal log-likelihood `log p(y | θ)` with the adaptive
 rule the `GHQuadrature` estimator uses: for each batch the empirical-Bayes mode is solved at
 `θ` with the default inner solver of `GHQuadrature()`, and the nodes are centered and scaled
-there (in the transport reference space for bounded-support random effects). `level` is an
+there (in the transport reference space for bounded-support random effects, in the
+additive-log-ratio coordinates for a simplex-valued `MvLogitNormal` random effect; `batch` is
+the natural-layout batch of `build_re_batch_infos` in every case). `level` is an
 `Int` (isotropic) or a `NamedTuple` mapping RE name → level (anisotropic), or `:auto` (the
 per-batch level `GHQuadrature(level = :auto)` starts from). The `ForwardDiff` gradient
 differentiates the mode and
@@ -785,6 +797,7 @@ function _ghq_marginal_batch(
     level = _dev_ghq_level(level)
     θ_re = symmetrize_psd_parameters(θ, get_fixed(get_model(dm)))
     T = eltype(θ_re)
+    batch = _chart_batch_info(dm, batch)
     c = _dev_ll_cache(dm, cache)
     inner = _ghq_inner_kwargs(GHQuadrature(), dm)
     b = _dev_ghq_kink_modes(dm, (batch,), θ_re, const_cache, c, inner, kink_check)[1]
@@ -814,7 +827,7 @@ function _ghq_marginal_population(
         dm; ode_args = ode_args, ode_kwargs = ode_kwargs,
         serialization = EnsembleSerial(), force_saveat = true
     )
-    _, infos, cc = build_re_batch_infos(dm, constants_re)
+    _, infos, cc = _build_re_chart_batch_infos(dm, constants_re)
     T = promote_type(Float64, eltype(θ))
     isempty(infos) && return convert(T, _dev_marginal_no_re(dm, θ_re, c))::T
     total = zero(T)
@@ -893,7 +906,12 @@ are ignored here, as in the SAEM/MCEM E-step.
   proposal centered at the mode `b_star` with covariance `(−H)⁻¹`
   ([`empirical_bayes_covariance`](@ref)),
   reweighted by `log p(y, η | θ) − log q(η)` (exact/uniform weights for linear-Gaussian models).
-  Populates `log_weights`/`ess`.
+  Populates `log_weights`/`ess`. For a simplex-valued random effect (`MvLogitNormal`,
+  `Dirichlet`) the proposal is Gaussian in the additive-log-ratio coordinates
+  `u_k = log(x_k / x_{d+1})` around `u(b_star)` and the weights are
+  `log p(y, u | θ) − log q(u)`, both densities in `u`; the returned draws are the images on
+  the simplex (natural scale, `d + 1` rows per level), with `b_star` passed on the natural
+  scale.
 - `method=:mcmc`: draws directly from the exact posterior with a Turing `sampler` (required, e.g.
   `MH()`, `NUTS()`) via the same batch model the MCEM E-step uses; `log_weights`/`ess` are
   `nothing`. `b_star` is unused for `:mcmc`.
@@ -930,21 +948,23 @@ function sample_random_effect_draws(
             zeros(0, n_samples), zeros(n_samples),
             Float64(n_samples), :importance
         )
+        # Simplex REs: proposal and weights in the ALR chart (identity otherwise).
+        cbatch, u_star = _dev_chart(dm, batch, b_star)
         Σ = empirical_bayes_covariance(
-            _sampling_dm(dm), θ_re, batch, b_star; const_cache = const_cache, cache = c
+            _sampling_dm(dm), θ_re, cbatch, u_star; const_cache = const_cache, cache = c
         )
         Σ === nothing &&
             return RandomEffectPosteriorSample(zeros(n_b, 0), Float64[], 0.0, :importance)
-        q = MvNormal(collect(float.(b_star)), Symmetric(Matrix(Σ)))
+        q = MvNormal(collect(float.(u_star)), Symmetric(Matrix(Σ)))
         draws = Matrix{Float64}(undef, n_b, n_samples)
         logw = Vector{Float64}(undef, n_samples)
         for r in 1:n_samples
-            b_r = rand(rng, q)
-            @inbounds draws[:, r] = b_r
+            u_r = rand(rng, q)
+            @inbounds draws[:, r] = _natural_from_chart(cbatch, u_r)
             logp = complete_data_loglikelihood(
-                _sampling_dm(dm), batch, θ_re, b_r; const_cache = const_cache, cache = c
+                _sampling_dm(dm), cbatch, θ_re, u_r; const_cache = const_cache, cache = c
             )
-            @inbounds logw[r] = logp - logpdf(q, b_r)
+            @inbounds logw[r] = logp - logpdf(q, u_r)
         end
         w = exp.(logw .- maximum(logw))
         sw = sum(w)

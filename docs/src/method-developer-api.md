@@ -283,6 +283,19 @@ marginal = sum(laplace_marginal(dm, θ, batches[i], b_stars[i];
 and `sample_random_effect_draws` draws from the random-effect posterior (Laplace-Gaussian importance sampling by
 default, or `method = :mcmc` for a Turing sampler).
 
+Simplex-valued random effects (`MvLogitNormal`, `Dirichlet`) with `d + 1` components have no
+mode or curvature in their natural coordinates, so the mode-based primitives work in the `d`
+additive-log-ratio coordinates `u_k = log(η_k / η_{d+1})`. The batch vector `b` is passed and
+returned on the natural scale in every function. `empirical_bayes` returns the mode in `u`
+mapped to the simplex; `laplace_marginal` and `ghq_marginal` integrate over `u`;
+`complete_data_loglikelihood_hessian` returns the Hessian with respect to `u` (`d` rows per
+simplex level) of `log p(y, u | θ)`, which includes the Jacobian term `Σ_k log η_k`;
+`empirical_bayes_covariance` returns the inverse of its negative mapped to the natural
+coordinates by the delta method (`d + 1` rows per level, rank `d`); and the `:importance`
+proposal of `sample_random_effect_draws` is Gaussian in `u`, with draws returned on the simplex.
+`complete_data_loglikelihood`, `re_logprior` and `complete_data_loglikelihood_gradient` use the
+natural coordinates and the density with respect to `η_1, ..., η_d`.
+
 ## Stability
 
 The names on this page are the semver-stable method-developer API: a breaking change to any of

@@ -2040,4 +2040,37 @@ end
         ref2 .+= (pdf(Normal(), z1) * pdf(Normal(), z2) * 1.0e-4) .* (exp.([u; 0.0]) ./ sum(exp.([u; 0.0])))
     end
     @test NoLimits._foce_re_mean(MvLogitNormal(μ2, Σ2)) ≈ ref2 rtol = 1.0e-6
+
+    # GHQuadrature and the batch dev API use the same chart: level 1 is the chart Laplace
+    # value, a fine rule the exact marginal (1-D grid), and the fit stores modes on the simplex.
+    θ = NoLimits.get_params(dm_ln; scale = :untransformed)
+    gs = [z -> prior_ln(θ, z) + loglik(logistic(z), t, y, θ.σ) for (t, y) in groups]
+    h = 2.0e-3
+    exact(θx) = sum(
+        log(h * sum(z -> exp(prior_ln(θx, z) + loglik(logistic(z), t, y, θx.σ)), -15:h:15)) for (t, y) in groups
+    )
+    @test ghq_marginal(dm_ln, θ; level = 1) ≈ reference(prior_ln, θ) atol = 1.0e-6
+    @test ghq_marginal(dm_ln, θ; level = 15) ≈ exact(θ) atol = 1.0e-5
+    res_g = @test_logs min_level = Base.CoreLogging.Warn fit_model(
+        dm_ln, NoLimits.GHQuadrature(; level = 15); serialization = SciMLBase.EnsembleSerial()
+    )
+    θg = NoLimits.get_params(res_g; scale = :untransformed)
+    @test -NoLimits.get_objective(res_g) ≈ exact(θg) atol = 1.0e-3
+    @test NoLimits.get_loglikelihood(res_g) ≈ -NoLimits.get_objective(res_g) atol = 1.0e-8
+    @test all(b -> length(b) == 2 && abs(sum(b) - 1) < 1.0e-12, res_g.result.eb_modes)
+    @test all(isapprox.(res_g.result.eb_modes, empirical_bayes(dm_ln, θg); atol = 1.0e-6))
+
+    _, infos, cc = build_re_batch_infos(dm_ln, NamedTuple())
+    b1 = empirical_bayes(dm_ln, θ)[1]
+    z1 = log(b1[1] / b1[2])
+    g1 = gs[only(get_batch_individuals(infos[1]))]
+    H = complete_data_loglikelihood_hessian(dm_ln, infos[1], θ, b1; const_cache = cc)
+    @test size(H) == (1, 1)
+    @test H[1, 1] ≈ d2(g1, z1) rtol = 1.0e-8
+    s = sample_random_effect_draws(dm_ln, θ, infos[1], b1; n_samples = 50, const_cache = cc, rng = Xoshiro(1))
+    D = get_draws(s)
+    @test size(D) == (2, 50) && all(>(0), D) && maximum(abs, sum(D; dims = 1) .- 1) < 1.0e-12
+    zr = log.(D[1, :] ./ D[2, :])
+    @test get_log_weights(s) ≈ g1.(zr) .- logpdf.(Normal(z1, sqrt(-1 / d2(g1, z1))), zr) atol = 1.0e-6
+    @test get_ess(s) > 25
 end

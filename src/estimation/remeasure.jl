@@ -208,6 +208,9 @@ Construct the batch-level RE measure for sparse-grid quadrature.
 
 *Support ℝ — identity transport T(z) = z:*
 - `Normal`/`MvNormal`: correction = 0 (GH weights absorb N(z;0,I) exactly).
+- `MvLogitNormal` on a chart-layout batch (`_chart_batch_infos`): the segment is the `d`
+  additive-log-ratio coordinates with the inner `MvNormal`, correction = 0. On a
+  natural-layout batch it is the softmax transport of the inner normal (`d + 1` slots).
 - `TDist(ν)`: correction = logpdf(TDist(ν),z) + z²/2 + log(2π)/2.
 - Any `ContinuousUnivariateDistribution` with ℝ support: same formula.
 
@@ -292,7 +295,8 @@ function build_re_measure_from_batch(
             elseif dist isa Distributions.ContinuousUnivariateDistribution
                 Distributions.minimum(dist) == -Inf && Distributions.maximum(dist) == Inf
             else
-                dist isa Distributions.MvNormal
+                dist isa Distributions.MvNormal ||
+                    (dist isa Distributions.MvLogitNormal && _is_chart(info))
             end
 
             if dist isa Distributions.Normal
@@ -328,7 +332,20 @@ function build_re_measure_from_batch(
                 end
                 push!(correction_fns, nothing)
 
+            elseif dist isa Distributions.MvLogitNormal && _is_chart(info)
+                # Chart layout (#509): the segment holds the d ALR coordinates, whose prior
+                # is the inner normal; `_build_eta_ind` maps them to the simplex.
+                μ_k = Vector(Distributions.mean(dist.normal))
+                L_k = _lower_chol_from_cov(dist.normal.Σ)
+                push!(μ_segs, μ_k)
+                push!(L_diags, L_k)
+                let μ = μ_k, L = L_k
+                    push!(segment_fns, z_k -> μ .+ L * z_k)
+                end
+                push!(correction_fns, nothing)
+
             elseif dist isa Distributions.MvLogitNormal
+                # Natural layout (VEM, samplers).
                 # MvLogitNormal: length(dist) = d+1 (simplex), inner normal has dim d.
                 # z ~ MvNormal(μ, Σ) (d-dim), η = softmax(vcat(μ+L*z, 0)) (d+1-dim simplex).
                 has_npf = true

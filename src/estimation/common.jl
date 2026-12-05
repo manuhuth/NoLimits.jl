@@ -3430,7 +3430,7 @@ function get_loglikelihood(
             dm; ode_args = ode_args, ode_kwargs = ode_kwargs,
             serialization = serialization, force_saveat = true
         )
-        _, batch_infos, const_cache = _build_re_batch_infos(dm, constants_re)
+        _, batch_infos, const_cache = _build_re_chart_batch_infos(dm, constants_re)
         θu_re = _symmetrize_psd_params(θu, get_fixed(get_model(dm)))
         # `serialization` decides whether `build_ll_cache` returns one cache or one per
         # chunk; reduce in a fixed order so both give the same number.
