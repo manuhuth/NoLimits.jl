@@ -41,9 +41,6 @@ end
 function _get_x_values(
         dm::DataModel, ind::Individual, obs_rows::Vector{Int}, x_axis_feature
     )
-    if get_de(get_model(dm)) !== nothing
-        return _time_values(dm, ind, obs_rows)
-    end
     if x_axis_feature === nothing
         return _time_values(dm, ind, obs_rows)
     end

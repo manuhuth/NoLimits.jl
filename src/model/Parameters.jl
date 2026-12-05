@@ -399,6 +399,12 @@ eigenvalues (`fix_eigenvalues`) are likewise dropped from the optimizer and pinn
 initial values. The transformed (optimizer) vector then contains only the free
 `(λ, α)` entries.
 
+`MCMC`, `VI` and `mcmc_refit` sample a structured block on these free coordinates (chain
+columns `name[1]`, ..., `name[d]`), with `prior` restricted to the structured matrices: the
+prior density on the structured set, normalised with respect to its surface measure. With
+`blocks` this is `prior` conditioned on zero cross-block entries, not its marginal. See the
+MCMC documentation page.
+
 # Arguments
 - `value::AbstractMatrix{<:Real}`: initial symmetric positive-definite matrix. When
   `blocks` is given, `value` must be block-diagonal (cross-block entries ≈ 0).

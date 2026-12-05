@@ -71,6 +71,36 @@ end
 # Accepted spellings of one coordinate key. MCMCChains prints matrix indices as
 # "Ω[1, 1]" while the package's flat-name convention writes "Ω[1,1]"; the single
 # naming authority is this variant list, used by every chain/posterior lookup.
+# Per chain key of `_chain_keys_for_free`: `:eigen` / `:angle` for the free log-eigenvalue
+# and rotation slots of a structured RealLiePSDMatrix, which is sampled on these free
+# coordinates (#532); `:none` for every other coordinate.
+function _structured_lie_slots(fe::FixedEffects, free_names::Vector{Symbol})
+    spec_map = _spec_map(fe)
+    out = Symbol[]
+    for name in free_names
+        spec = spec_map[name]
+        if spec.kind === :lie && spec.lie !== nothing
+            for idx in spec.lie.free_idx
+                push!(out, idx <= spec.lie.n ? :eigen : :angle)
+            end
+        else
+            append!(out, fill(:none, length(_chain_keys_for_free(fe, [name]))))
+        end
+    end
+    return out
+end
+
+# Map the sampled free coordinates of structured Lie slots to their natural coordinates
+# (eigenvalue = exp(log-eigenvalue); rotation coefficients unchanged), in place. Returns
+# the draws before the map, which are the transformed-scale values of these slots.
+function _structured_lie_natural!(draws::AbstractMatrix, slots::AbstractVector{Symbol})
+    raw = copy(draws)
+    for j in eachindex(slots)
+        slots[j] === :eigen && (@views draws[:, j] .= exp.(draws[:, j]))
+    end
+    return raw
+end
+
 @inline function _chain_key_variants(key::AbstractString)
     return (String(key), replace(key, "," => ", "), replace(key, " " => ""))
 end
@@ -114,26 +144,13 @@ function _compute_uq_chain(
     active_idx = findall(identity, active_mask)
     isempty(active_idx) &&
         error("No UQ-eligible fixed-effect coordinates found. Mark parameters with calculate_se=true and ensure they are not fixed via constants.")
-    spec_map = _spec_map(fe)
-    for name in free_names
-        spec = spec_map[name]
-        structured_lie = spec.kind == :lie && spec.lie !== nothing
-        (structured_lie && getfield(get_params(fe), name).calculate_se) || continue
-        throw(
-            ArgumentError(
-                "Chain UQ does not support the structured RealLiePSDMatrix `$(name)` " *
-                    "(blocks or fixed eigenvalues): its natural coordinates are not entries " *
-                    "of the sampled matrix. Set `calculate_se = false` on `$(name)`."
-            )
-        )
-    end
-
     free_flat_names = _flat_names_for_free(fe, free_names)
     active_names = free_flat_names[active_idx]
     chain_keys = _chain_keys_for_free(fe, free_names)
     length(chain_keys) == length(active_mask) ||
         error("Internal UQ error: chain-key layout does not match fixed-effect layout.")
     active_keys = chain_keys[active_idx]
+    lie_slot = _structured_lie_slots(fe, free_names)[active_idx]
 
     draws_n = Matrix{Float64}(undef, 0, 0)
     diag = NamedTuple()
@@ -189,6 +206,7 @@ function _compute_uq_chain(
                 draws_n[i, j] = Float64(arr[it, idx, ch])
             end
         end
+        draws_z = _structured_lie_natural!(draws_n, lie_slot)
         diag = (;
             chain_scale = :natural,
             warmup = warmup,
@@ -223,6 +241,7 @@ function _compute_uq_chain(
                 error("VI posterior is missing fixed-effect coordinate $(key). Available coordinates include $(collect(keys(idx_map))[1:min(end, 10)]).")
             draws_n[:, j] .= Float64.(raw_draws[:, idx])
         end
+        draws_z = _structured_lie_natural!(draws_n, lie_slot)
 
         n_draws_used = size(draws_n, 1)
         @info "VI UQ draws" requested = requested_draws used = n_draws_used n_active_parameters = length(active_idx)
@@ -256,7 +275,10 @@ function _compute_uq_chain(
     out_of_domain = Symbol[]
     for j in eachindex(active_kinds)
         k = active_kinds[j]
-        if !_is_monotone_scalar_kind(k)
+        if lie_slot[j] != :none
+            # structured Lie: the sampled free coordinates are the transformed scale
+            @views draws_t[:, j] .= draws_z[:, j]
+        elseif !_is_monotone_scalar_kind(k)
             push!(natural_only, active_names[j])
         elseif all(x -> _in_scale_domain(k, x), @view(draws_n[:, j]))
             @views draws_t[:, j] .= _scalar_forward.(k, draws_n[:, j])

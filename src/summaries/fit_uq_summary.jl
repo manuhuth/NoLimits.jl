@@ -676,10 +676,19 @@ function _fq_check_chain_draws(res::FitResult, uq::UQResult, fe::FixedEffects, n
     indices = _fq_chain_indices(fe, names, _chain_param_names(chain))
     arr = _fq_chain_array(chain)
     warmup = get(uq.diagnostics, :warmup, _uq_mcmc_warmup(res))
+    # Structured Lie log-eigenvalue columns enter the UQ draws as eigenvalues.
+    slot_by_name = Dict(zip(get_flat_names(fe), _structured_lie_slots(fe, get_names(fe))))
+    eigen = [slot_by_name[name] === :eigen for name in names]
     # UQ can use a different warmup and a random subset of the fit's draws.
     unmatched = Set(Tuple(row) for row in eachrow(draws))
     for c in axes(arr, 3), it in (warmup + 1):size(arr, 1)
-        delete!(unmatched, Tuple(Float64(arr[it, j, c]) for j in indices))
+        delete!(
+            unmatched,
+            Tuple(
+                (v = Float64(arr[it, indices[k], c]); eigen[k] ? exp(v) : v)
+                    for k in eachindex(indices)
+            )
+        )
         isempty(unmatched) && return nothing
     end
     error("UQ result contains draws absent from the fit's chain.")

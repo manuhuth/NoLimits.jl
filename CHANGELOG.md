@@ -400,6 +400,56 @@ This release changes the plotting API without deprecation paths:
   `get_residuals`, `simulate_data`, dense `solve_individual`) evaluate such times at the
   given parameters and solve up to the end they need (models with crossings excepted).
 
+- `compute_shrinkage` (and `plot_shrinkage`) standardise each random-effect residual by
+  the standard deviation of its own level when that standard deviation differs between
+  levels (a covariate in the scale, or in the mean of a family such as `Gamma`):
+  shrinkage = 1 - SD(η_i / ω_i). Before, the residuals were divided by the SD of the last
+  level visited, so the value depended on the order of the individuals. Values for a
+  common SD are unchanged. In the heterogeneous case `sigma` is `NaN` and `eta_std` is
+  SD(η_i / ω_i), so `shrinkage = 1 - eta_std / sigma` no longer holds there (#528).
+
+- `plot_vpc` bins the observed percentiles by default, on the same bins as the simulated
+  ones: `obs_percentiles_method` defaults to `nothing`, which means `:quantile` when
+  `bandwidth = nothing` and `:kernel` otherwise. Before, the default kernel-smoothed the
+  observed percentiles (bandwidth range/10) while binning the simulated ones, so correctly
+  specified models looked misfitted. `obs_percentiles_method = :kernel` keeps the old
+  observed lines (#532).
+
+- `MCMC`, `VI` and `compute_uq(...; method = :mcmc_refit)` sample a structured
+  `RealLiePSDMatrix` (`blocks` with more than one label, or `fix_eigenvalues`) on its free
+  coordinates, as MAP does, so cross-block entries stay 0 and fixed eigenvalues stay fixed
+  in every draw. Before, they sampled an unconstrained dense matrix. The matrix prior is
+  restricted to the structured matrices (density normalised with respect to the surface
+  measure of that set); for `blocks` with an `InverseWishart` this is the prior
+  conditioned on zero cross-block entries, not its marginal. Chain and VI columns change
+  from `name[i, j]` to `name[1]`, ..., `name[d]` (the free coordinates). Chain UQ now
+  supports such blocks with `calculate_se = true` and reports eigenvalues and rotation
+  coefficients, as Wald does. Unstructured blocks are unchanged (#532).
+
+- `x_axis_feature` applies to models with a `@DifferentialEquation` block in
+  `get_residuals`, `plot_residuals`, `plot_fits`, `plot_vpc` (observed and simulated
+  values) and the other plot functions: the x values are the covariate on the
+  observation rows (before: always time, under the covariate's axis label). Names that
+  are not a varying covariate or the time column raise the same error as for models
+  without differential equations (#532).
+
+- `DataModel` reads a `ConstantCovariate`/`ConstantCovariateVector` from the individual's
+  non-missing rows: its cells may be `missing` on some rows (e.g. dose records), the
+  non-missing values must agree within the individual and every `constant_on` group, and
+  each individual needs at least one non-missing value per column. Before, a `missing` on
+  any row was rejected and the value was read from the first row. Varying covariates
+  (`Covariate`, `CovariateVector`) are checked for finite values on observation rows only,
+  like their missing check, so a `NaN` on an event row is no longer rejected. Dynamic
+  covariates are still checked on all rows (#536).
+
+- `summarize(dm)`: every `sd` of `DescriptiveStats` is the population standard deviation
+  (divisor `n`), now documented, and is `0.0` instead of `NaN` for a single value (#536).
+
+- `summarize(dm)` counts the random-effect levels the DataModel's individuals use (a level
+  that occurs only on event rows of a model without a DE is no longer listed) and counts
+  duplicate (ID, time) observations per outcome, as the DataModel warning does, so
+  long-format multi-outcome rows are no longer reported as duplicates (#536).
+
 ## v0.3.0
 
 ### Breaking

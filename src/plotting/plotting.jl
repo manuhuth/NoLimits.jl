@@ -615,6 +615,21 @@ function _missing_posterior_coord(source::AbstractString, key::AbstractString)
     )
 end
 
+# A structured RealLiePSDMatrix is sampled on its free coordinates `name[1..d]` (#532):
+# rebuild the matrix from them. `nothing` for other blocks, or when the coordinates are
+# absent (a chain saved before that change holds the dense entries instead).
+function _structured_lie_from_coords(spec::TransformSpec, name::Symbol, lookup)
+    (spec.kind === :lie && spec.lie !== nothing) || return nothing
+    d = length(spec.lie.free_idx)
+    z = Vector{Float64}(undef, d)
+    for k in 1:d
+        v = _lookup_coord(lookup, string(name, "[", k, "]"))
+        v === nothing && return nothing
+        z[k] = v
+    end
+    return _liepsd_inverse_layout(z, spec.lie)
+end
+
 # Reconstruct a fixed-effect ComponentArray coordinate-by-coordinate. `lookup(key)`
 # maps a coordinate key string ("name" for scalars, "name[i,j]" for array elements) to
 # its value, or `nothing` when absent. Names in `overrides` bypass the lookup (constants
@@ -626,6 +641,7 @@ function _coordwise_fixed_from_means(
     )
     fe_names = get_names(get_fixed(get_model(dm)))
     θ0_u = get_θ0_untransformed(get_fixed(get_model(dm)))
+    spec_map = _spec_map(get_fixed(get_model(dm)))
     pairs = Pair{Symbol, Any}[]
     for name in fe_names
         if haskey(overrides, name)
@@ -633,8 +649,11 @@ function _coordwise_fixed_from_means(
             continue
         end
         v = _lookup_coord(lookup, string(name))
+        Σ = v === nothing ? _structured_lie_from_coords(spec_map[name], name, lookup) : nothing
         if v !== nothing
             push!(pairs, name => v)
+        elseif Σ !== nothing
+            push!(pairs, name => Σ)
         else
             val0 = getproperty(θ0_u, name)
             if val0 isa AbstractArray

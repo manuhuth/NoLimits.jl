@@ -314,15 +314,14 @@ function _sample_random_effects(dm::DataModel, rng, θ)
     for re in re_names
         group_vals = getfield(re_values, re)
         index_by_row = getfield(re_index_by_row, re)
-        first_row = fill(0, length(group_vals))
+        # All rows of each level: a constant covariate may be missing on some of them.
+        level_rows = [Int[] for _ in eachindex(group_vals)]
         for i in eachindex(index_by_row)
-            idx = index_by_row[i]
-            first_row[idx] == 0 && (first_row[idx] = i)
+            push!(level_rows[index_by_row[i]], i)
         end
         vals = Vector{Any}(undef, length(group_vals))
         for gidx in eachindex(group_vals)
-            row_idx = first_row[gidx]
-            const_cov = _build_const_cov(cov, get_df(dm), [row_idx])
+            const_cov = _build_const_cov(cov, get_df(dm), level_rows[gidx])
             dists = create(θ, const_cov, model_funs, helpers)
             vals[gidx] = rand(rng, getproperty(dists, re))
         end

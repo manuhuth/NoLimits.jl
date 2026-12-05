@@ -344,6 +344,14 @@ function _check_finite(col, name::Symbol)
     error("Column $(name) contains the non-finite value $(col[bad]) in row $(bad). Remove or replace non-finite values before constructing DataModel.")
 end
 
+# Same check restricted to `rows`, reporting the row number of the frame.
+function _check_finite(col, name::Symbol, rows::AbstractVector{<:Integer})
+    bad = findfirst(r -> _nonfinite(col[r]), rows)
+    bad === nothing && return nothing
+    r = rows[bad]
+    error("Column $(name) contains the non-finite value $(col[r]) in row $(r). Remove or replace non-finite values before constructing DataModel.")
+end
+
 # An observation is missing when it is `missing` or a container whose components all are.
 # Anything in between has no defined likelihood, so it is rejected at construction.
 @inline _obs_is_missing(y) = y === missing
@@ -437,6 +445,10 @@ function _validate_schema(model, df, config::DataModelConfig)
             hasproperty(df, c) ||
                 error("Covariate $(name) is declared as $(nameof(typeof(p))) with column $(c), but $(c) is not present in the DataFrame.")
         end
+        for grp in _constant_on_of(p)
+            hasproperty(df, grp) ||
+                throw(ArgumentError("Constant covariate $(name) is declared with constant_on = $(repr(grp)), but $(grp) is not a column of the DataFrame. Add the column or change `constant_on`."))
+        end
     end
 
     _check_missing(_get_col(df, config.time_col), config.time_col)
@@ -448,9 +460,19 @@ function _validate_schema(model, df, config::DataModelConfig)
     for c in config.obs_cols
         _check_finite(_get_col(df, c), c)
     end
+    # Varying covariates enter only through observation rows (as for their missing
+    # check); constant and dynamic covariates are checked on all rows (#536).
+    obs_idx = (config.evid_col !== nothing && hasproperty(df, config.evid_col)) ?
+        findall(isequal(0), _get_col(df, config.evid_col)) : nothing
     for name in model.covariates.covariates.names
-        for c in _covariate_data_columns(getfield(model.covariates.covariates.params, name))
-            hasproperty(df, c) && _check_finite(_get_col(df, c), c)
+        p = getfield(model.covariates.covariates.params, name)
+        for c in _covariate_data_columns(p)
+            hasproperty(df, c) || continue
+            if obs_idx !== nothing && (p isa Covariate || p isa CovariateVector)
+                _check_finite(_get_col(df, c), c, obs_idx)
+            else
+                _check_finite(_get_col(df, c), c)
+            end
         end
     end
     _warn_time_layout(df, config)
@@ -553,6 +575,17 @@ function _check_covariate_missing(
     return nothing
 end
 
+# A constant covariate is read from the individual's non-missing rows, so it may be
+# missing on some rows (e.g. dose records) but needs one value per individual (#536).
+function _check_constant_covariate_present(df, col::Symbol, id_groups, cov_name::Symbol, primary_id::Symbol)
+    data = _get_col(df, col)
+    for (id, rows) in id_groups
+        all(r -> ismissing(data[r]), rows) &&
+            error("Covariate $(cov_name) uses column $(col), but $(col) is missing on every row of $(primary_id) $(id). A constant covariate needs at least one non-missing value per individual.")
+    end
+    return nothing
+end
+
 # Missings are validated by declaration, not by formula usage: a covariate used only in
 # a RE distribution or the DE otherwise failed much later inside a distribution (#309.5).
 function _validate_covariates_missing(model, df, config::DataModelConfig)
@@ -566,6 +599,7 @@ function _validate_covariates_missing(model, df, config::DataModelConfig)
         findall(==(0), evid)
     end
     obs_scope = config.evid_col === nothing ? "all rows" : "observation rows"
+    id_groups = sort!(collect(_group_row_indices(_get_col(df, config.primary_id))); by = first ∘ last)
     for name in covariates.names
         p = getfield(params, name)
         if p isa Covariate
@@ -575,10 +609,10 @@ function _validate_covariates_missing(model, df, config::DataModelConfig)
                 _check_covariate_missing(df, c, obs_idx, name, obs_scope)
             end
         elseif p isa ConstantCovariate
-            _check_covariate_missing(df, p.column, nothing, name, "all rows")
+            _check_constant_covariate_present(df, p.column, id_groups, name, config.primary_id)
         elseif p isa ConstantCovariateVector
             for c in p.columns
-                _check_covariate_missing(df, c, nothing, name, "all rows")
+                _check_constant_covariate_present(df, c, id_groups, name, config.primary_id)
             end
         elseif p isa DynamicCovariate
             _check_covariate_missing(df, p.column, nothing, name, "all rows")
@@ -729,21 +763,25 @@ function _const_cov_columns(covariates, name::Symbol)
     return Symbol[]
 end
 
-function _check_constant_within_group(df, group_col::Symbol, cov_cols::Vector{Symbol})
-    refs = Dict{Any, Int}()
+# `skip_missing = true` compares only the non-missing cells of each column (constant
+# covariates, which are read from the non-missing rows; #536).
+function _check_constant_within_group(
+        df, group_col::Symbol, cov_cols::Vector{Symbol}; skip_missing::Bool = false
+    )
     bad = Dict{Any, Vector{Symbol}}()
     gcol = _get_col(df, group_col)
-    # Plain row numbers: eachindex of a chunked column (CSV's ChainedVector) yields
-    # column-specific index objects that must not be used on the covariate columns.
-    for i in _row_indices(gcol)
-        g = gcol[i]
-        if !haskey(refs, g)
-            refs[g] = i
-            continue
-        end
-        ref = refs[g]
-        for c in cov_cols
-            if !isequal(_get_col(df, c)[i], _get_col(df, c)[ref])
+    for c in cov_cols
+        col = _get_col(df, c)
+        refs = Dict{Any, Int}()
+        # Plain row numbers: eachindex of a chunked column (CSV's ChainedVector) yields
+        # column-specific index objects that must not be used on the covariate columns.
+        for i in _row_indices(gcol)
+            skip_missing && ismissing(col[i]) && continue
+            g = gcol[i]
+            ref = get(refs, g, 0)
+            if ref == 0
+                refs[g] = i
+            elseif !isequal(col[i], col[ref])
                 push!(get!(bad, g, Symbol[]), c)
             end
         end
@@ -777,7 +815,7 @@ function _validate_re_group_constants(model, df, covariates)
             append!(cov_cols, _const_cov_columns(covariates, dep))
         end
         isempty(cov_cols) && continue
-        bad = _check_constant_within_group(df, group_col, cov_cols)
+        bad = _check_constant_within_group(df, group_col, cov_cols; skip_missing = true)
         if !isempty(bad)
             details = join(["$(k) => $(unique(bad[k]))" for k in keys(bad)], ", ")
             cols_str = join(cov_cols, ", ")
@@ -797,7 +835,7 @@ function _validate_constant_covariates_primary(model, df, primary_id::Symbol, co
         isempty(cov_cols) && continue
 
         # Must be constant within primary_id
-        bad_primary = _check_constant_within_group(df, primary_id, cov_cols)
+        bad_primary = _check_constant_within_group(df, primary_id, cov_cols; skip_missing = true)
         if !isempty(bad_primary)
             details = join(
                 ["$(k) => $(unique(bad_primary[k]))" for k in keys(bad_primary)], ", "
@@ -808,7 +846,7 @@ function _validate_constant_covariates_primary(model, df, primary_id::Symbol, co
         # Must be constant within each constant_on group, if specified
         constant_on = _constant_on_of(p)
         for grp in constant_on
-            bad = _check_constant_within_group(df, grp, cov_cols)
+            bad = _check_constant_within_group(df, grp, cov_cols; skip_missing = true)
             if !isempty(bad)
                 details = join(["$(k) => $(unique(bad[k]))" for k in keys(bad)], ", ")
                 error("Constant covariate $(name) (columns: $(cov_cols)) varies within constant_on group $(grp). Offending group values: $(details). Constant covariates must be constant within all constant_on groups and primary_id.")
@@ -1108,20 +1146,29 @@ end
     end
 end
 
+# First non-missing cell of `col` over `rows` (the first cell when all are missing).
+function _first_nonmissing(col, rows)
+    for r in rows
+        v = col[r]
+        ismissing(v) || return v
+    end
+    return col[first(rows)]
+end
+
+# A constant covariate is taken from the non-missing rows of `rows` (#536).
 function _build_const_cov(covariates, df, rows)
     params = covariates.params
     out = Pair{Symbol, Any}[]
     for name in covariates.constants
         p = getfield(params, name)
         if p isa ConstantCovariate
-            col = p.column
-            val = _get_col(df, col)[rows[1]]
+            val = _first_nonmissing(_get_col(df, p.column), rows)
             push!(out, name => val)
         elseif p isa ConstantCovariateVector
             vals = _covariate_vector(
                 NamedTuple{Tuple(p.columns)}(
                     Tuple(
-                        _get_col(df, c)[rows[1]]
+                        _first_nonmissing(_get_col(df, c), rows)
                             for c in p.columns
                     )
                 )

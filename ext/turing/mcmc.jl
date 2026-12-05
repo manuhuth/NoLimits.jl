@@ -54,15 +54,28 @@ end
 # free fixed effects from their priors, merge with the constants, and rebuild the
 # full fixed-effect ComponentArray in declaration order. priors/constants are the
 # gensym'd model arguments, so a parameter with the same name cannot shadow them (#467).
+# Structured RealLiePSDMatrix blocks are sampled on their free coordinates; the hooks
+# `_mcmc_sampling_dist`, `_mcmc_prior_corrections` and `_mcmc_natural_value` are the
+# identity / zero for every other prior.
 function _mcmc_theta_reconstruction(
         fixed_names::Vector{Symbol}, free_names::Vector{Symbol}, priors::Symbol,
         constants::Symbol
     )
-    assigns = [:($(n) ~ getfield($priors, $(QuoteNode(n)))) for n in free_names]
+    assigns = Any[
+        :($(n) ~ NoLimits._mcmc_sampling_dist(getfield($priors, $(QuoteNode(n)))))
+            for n in free_names
+    ]
+    push!(
+        assigns,
+        :(Turing.@addlogprob! NoLimits._mcmc_prior_corrections($priors, $(Expr(:tuple, free_names...))))
+    )
     free_nt = Expr(
         :call,
         Expr(:curly, :NamedTuple, Expr(:tuple, QuoteNode.(free_names)...)),
-        Expr(:tuple, free_names...)
+        Expr(
+            :tuple,
+            (:(NoLimits._mcmc_natural_value(getfield($priors, $(QuoteNode(n))), $n)) for n in free_names)...
+        )
     )
     θ_nt = :(merge($free_nt, $constants))
     val_exprs = [:(getfield($θ_nt, $(QuoteNode(n)))) for n in fixed_names]
@@ -468,12 +481,7 @@ function NoLimits._mcmc_fit_impl(
 
     free_names_t = Tuple(free_names)
     θ_template = get_θ0_untransformed(fe)
-    priors_nt = NamedTuple{free_names_t}(
-        Tuple(
-            _turing_prior(getfield(priors, n), n)
-                for n in free_names
-        )
-    )
+    priors_nt = NoLimits._turing_priors(fe, free_names)
     model = nothing
     if isempty(re_names)
         fname = _build_turing_model(fixed_names, free_names)
@@ -575,7 +583,7 @@ function NoLimits._mcmc_fit_impl(
         for n in free_names
             v = getproperty(theta_0_untransformed, n)
             pr = getfield(priors_nt, n)
-            insupport(pr, v) || throw(
+            insupport(NoLimits._mcmc_sampling_dist(pr), NoLimits._mcmc_sampling_value(pr, v)) || throw(
                 ArgumentError(
                     "MCMC: theta_0_untransformed.$(n) = $(v) lies outside the support of its prior $(pr)."
                 )
@@ -583,7 +591,9 @@ function NoLimits._mcmc_fit_impl(
         end
         init_nt = NamedTuple{free_names_t}(
             Tuple(
-                getproperty(theta_0_untransformed, n)
+                NoLimits._mcmc_sampling_value(
+                        getfield(priors_nt, n), getproperty(theta_0_untransformed, n)
+                    )
                     for n in free_names
             )
         )

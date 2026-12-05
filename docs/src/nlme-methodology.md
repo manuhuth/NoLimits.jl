@@ -125,6 +125,18 @@ population standard deviation $\omega$,
 \text{sh}_\eta = 1 - \frac{\operatorname{sd}\big(\hat\eta_1, \dots, \hat\eta_N\big)}{\omega}.
 ```
 
+When the standard deviation $\omega_i$ of the random-effect distribution differs between
+grouping levels (a covariate in the scale, or a covariate in the mean of a non
+location-scale family such as a Gamma distribution), `compute_shrinkage` standardises each
+residual by the standard deviation of its own level,
+
+```math
+\text{sh}_\eta = 1 - \operatorname{sd}\big(\hat\eta_1 / \omega_1, \dots, \hat\eta_N / \omega_N\big),
+```
+
+which equals the formula above when all $\omega_i$ are equal. Its `sigma` field is then
+`NaN`, since there is no single $\omega$.
+
 High shrinkage indicates that the data are weakly informative about the individual random
 effects and that EBE-based diagnostics should be interpreted with caution.
 
