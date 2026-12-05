@@ -5519,14 +5519,15 @@ end
     loglikelihood(dm::DataModel, θ::ComponentArray, η; ode_args=(), ode_kwargs=NamedTuple(),
                   serialization=EnsembleThreads(), cache=nothing) -> Real
 
-Conditional log-likelihood `Σ_i w_i log p(y_i | θ, η_i)` of all individuals of `dm` at
+Conditional log-likelihood `Σ_i w_i v_i log p(y_i | θ, η_i)` of all individuals of `dm` at
 natural-scale fixed effects `θ` and given random effects. No random-effect prior and no
 integration over the random effects are included.
 
 `η` holds natural-scale random-effect values keyed by random-effect name: either one
 `ComponentArray` (or `NamedTuple`) per individual in a `Vector` ordered as the individuals
 of `dm` (see [`eta_from_modes`](@ref)), or a single one used for every individual. `w_i` are
-the batch weights of `dm` (1 without weights); individuals with weight 0 are skipped.
+the batch weights of `dm` (1 without weights); individuals with weight 0 are skipped. `v_i`
+are the likelihood weights (`DataModel(...; likelihood_weights)`, 1 without them).
 Returns `-Inf` if any individual's log-likelihood is not finite.
 
 # Keyword Arguments

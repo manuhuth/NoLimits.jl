@@ -102,7 +102,7 @@ end
 
 ### Choosing `n_draws`
 
-The `n_draws` parameter controls the number of Monte Carlo samples drawn from the Wald Gaussian approximation. These draws are used for draw-based summaries (accessible via `get_uq_draws`) and for the parts of the natural-scale covariance matrix that have no closed form. Intervals of identity-, log- and logit-scale coordinates, and the natural-scale variances and covariances of identity- and log-scale coordinates, are computed in closed form and do not depend on `n_draws` or on the seed. Natural-scale intervals of structured parameters (`ProbabilityVector`, `DiscreteTransitionMatrix`, `ContinuousTransitionMatrix`, `RealPSDMatrix`) are quantiles of the draws.
+The `n_draws` parameter controls the number of Monte Carlo samples drawn from the Wald Gaussian approximation. These draws are used for draw-based summaries (accessible via `get_uq_draws`) and for the parts of the natural-scale covariance matrix that have no closed form. Intervals of identity-, log- and logit-scale coordinates, and the natural-scale variances and covariances of identity- and log-scale coordinates, are computed in closed form and do not depend on `n_draws` or on the seed. Natural-scale intervals of structured parameters (`ProbabilityVector`, `DiscreteTransitionMatrix`, `ContinuousTransitionMatrix`, `RealPSDMatrix`, `RealLiePSDMatrix`) are quantiles of the draws. `RealDiagonalMatrix` entries are log-scale coordinates and have closed-form intervals.
 
 Importantly, `n_draws` does not affect the transformed-scale covariance matrix itself (`get_uq_vcov(...; scale=:transformed)`), which is derived directly from the Hessian or sandwich calculation.
 

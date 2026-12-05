@@ -44,7 +44,8 @@ NoLimits reads `EVID = 2` as the reset above, so a NONMEM data set with `EVID = 
 must have those rows recoded (to `EVID = 0` with a `missing` outcome, or removed) before use;
 otherwise the named compartment is set to `AMT`. `EVID = 3` and `EVID = 4` are rejected as
 unsupported, and modelled rates or durations (`RATE = -1` or `RATE = -2`) are not supported:
-they are rejected with an error about the signs of `AMT` and `RATE`.
+with `AMT > 0` they are rejected with an error about the signs of `AMT` and `RATE`. Recode such
+rows before use.
 
 There is no `MDV` column. A row is either an observation of the outcome or an event; event rows
 carry `missing` in the outcome column. [Data Model Construction](data-model-construction.md)

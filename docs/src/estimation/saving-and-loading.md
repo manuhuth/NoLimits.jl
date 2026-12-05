@@ -53,6 +53,8 @@ A supplied `dm` takes precedence over the saved `DataFrame`. Use the DataModel f
 `save_fit` and `load_fit` work identically for `MultistartFitResult`. All individual run results are preserved.
 
 ```julia
+# Start values are drawn from the fixed-effect priors; for parameters without a prior,
+# pass sampling distributions with `dists=(; name=Distribution, ...)`.
 ms = NoLimits.Multistart(n_draws_requested=10, n_draws_used=4)
 res_ms = fit_model(ms, dm, NoLimits.Laplace())
 save_fit("multistart.jld2", res_ms; include_data=true)
