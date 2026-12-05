@@ -155,6 +155,11 @@ This release changes the plotting API without deprecation paths:
   observation, for example in new data, hold `missing`. This applies to every
   `re_mode` and to MCMC/VI fits (#383).
 
+- The first `fit_cv` call in a fresh Julia session no longer spends more than 20 minutes
+  in type inference (#537). Each fold's fit and scoring are compiled for the fold's
+  `DataModel` type instead of being inferred for every estimator at abstract types.
+  `CVSpec` gains a type parameter for its `DataModel`. Results are unchanged.
+
 ## v0.3.0
 
 ### Breaking
