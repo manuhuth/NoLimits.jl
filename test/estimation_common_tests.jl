@@ -978,7 +978,7 @@ end
             (s -> truncated(LogNormal(0.0, s), 0.0, 5.0), s -> truncated(LogNormal(0.0, s); upper = 5.0), 1.2),
             (s -> truncated(Exponential(s), 0.0, 5.0), s -> truncated(Exponential(s); upper = 5.0), 1.2),
         )
-        f = s -> NoLimits._accum_obs_col(zero(s), (; y = mk(s)), (; y = [x]), :y, 1)
+        f = s -> NoLimits._accum_obs_cols(zero(s), (; y = mk(s)), (; y = [x]), 1)
         fref = s -> logpdf(mref(s), x)
         @test f(0.8) ≈ fref(0.8)
         @test ForwardDiff.derivative(f, 0.8) ≈ ForwardDiff.derivative(fref, 0.8)
