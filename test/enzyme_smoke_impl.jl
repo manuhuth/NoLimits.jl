@@ -240,6 +240,39 @@ end
 end
 
 
+@testset "Enzyme smoke: MCEM numeric M-step (rev)" begin
+    # The numeric M-step differentiates its objectives with Enzyme (it threw before).
+    rng = Xoshiro(2)
+    ID = repeat(1:8, inner = 5)
+    tt = repeat(Float64.(1:5), 8)
+    df = DataFrame(; ID, t = tt, y = 1.0 .+ randn(rng, 8)[ID] .+ 0.3 .* tt .+ 0.4 .* randn(rng, 40))
+    m = @Model begin
+        @fixedEffects begin
+            a = RealNumber(0.5)
+            g = RealNumber(0.2)
+            ω = RealNumber(0.6; scale = :log)
+            σ = RealNumber(0.5; scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @randomEffects begin
+            η = RandomEffect(Normal(0.0, ω); column = :ID)
+        end
+        @formulas begin
+            y ~ Normal(a + η + g * t, σ)
+        end
+    end
+    dm = DataModel(m, df; primary_id = :ID, time_col = :t)
+    ser = NoLimits.EnsembleSerial()
+    est(r) = collect(get_params(r; scale = :transformed))
+    mcem(adt) = NoLimits.MCEM(; adtype = adt, maxiters = 2, builtin_stats = :none, progress = false, louis = false)
+    r_fd = fit_model(dm, mcem(NoLimits.Optimization.AutoForwardDiff()); rng = Xoshiro(7), serialization = ser)
+    r_en = fit_model(dm, mcem(NoLimits.Optimization.AutoEnzyme()); rng = Xoshiro(7), serialization = ser)
+    @test est(r_en) ≈ est(r_fd) rtol = 1.0e-4 atol = 1.0e-5
+end
+
+
 # #432: a non-const global named like a covariate (seeded into the RE builder before the fix)
 _nl432_w = [0.0]
 
@@ -277,15 +310,6 @@ _nl432_w = [0.0]
     rf, re = fit(NoLimits.Optimization.AutoForwardDiff()), fit(ad)
     @test collect(get_params(re; scale = :transformed)) ≈
         collect(get_params(rf; scale = :transformed)) rtol = 1.0e-6
-
-    # MCEM's numeric M-step differentiates its objectives with Enzyme (it threw before);
-    # checked before the threaded MLE part below.
-    ser = NoLimits.EnsembleSerial()
-    est(r) = collect(get_params(r; scale = :transformed))
-    mcem(adt) = NoLimits.MCEM(; adtype = adt, maxiters = 2, builtin_stats = :none, progress = false, louis = false)
-    r_fd = fit_model(dm, mcem(NoLimits.Optimization.AutoForwardDiff()); rng = Xoshiro(7), serialization = ser)
-    r_en = fit_model(dm, mcem(NoLimits.Optimization.AutoEnzyme()); rng = Xoshiro(7), serialization = ser)
-    @test est(r_en) ≈ est(r_fd) rtol = 1.0e-4 atol = 1.0e-5
 
     m2 = @Model begin
         @fixedEffects begin
