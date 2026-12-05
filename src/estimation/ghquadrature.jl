@@ -910,6 +910,14 @@ function _fit_model(
         theta_0_untransformed::Union{Nothing, ComponentArray} = nothing,
         kwargs...
     )
+    # Enzyme cannot differentiate the objective (threaded batches, ForwardDiff-lifted
+    # node placement); fail here instead of with an internal compiler error.
+    method.adtype isa Optimization.AutoEnzyme && throw(
+        ArgumentError(
+            "GHQuadrature does not support adtype = AutoEnzyme(): its node placement is " *
+                "differentiated with ForwardDiff. Use AutoForwardDiff() (the default) or AutoFiniteDiff()."
+        )
+    )
     level = method.level
     level === :auto && return _ghq_fit_auto(
         dm, method, args...; theta_0_untransformed = theta_0_untransformed, kwargs...
