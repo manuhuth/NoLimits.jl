@@ -69,6 +69,7 @@ res = fit_model(dm, method)
 The full set of constructor arguments is shown below. All arguments have defaults and are keyword-only.
 
 ```julia
+using NoLimits
 using Optimization
 using OptimizationOptimJL
 using LineSearches
