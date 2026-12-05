@@ -150,6 +150,14 @@ This release changes the plotting API without deprecation paths:
   `diagnostics.θ_hist`) in their notes, so EM trajectories of reloaded fits have exact
   iteration numbers (inferred for files saved before this change).
 
+- `MAP` and `PooledMap` add the finite support of a univariate prior on a scalar
+  parameter to the optimizer box (#525), so a posterior mode on the edge of the prior
+  support is found without declared bounds. Every such fit now runs the box-constrained
+  optimizer (`Optim.Fminbox` for Optim.jl optimizers), also when the mode is interior:
+  iteration paths, the meaning of `maxiters` and run time change, estimates agree to
+  optimizer tolerance. `PooledMap` warns when an estimate lies on an edge of the prior
+  support.
+
 - `predict` returns the observed value of each row in a new column `y` (the `y` column
   of `get_residuals`), between `observable` and `prediction`. Rows without an
   observation, for example in new data, hold `missing`. This applies to every

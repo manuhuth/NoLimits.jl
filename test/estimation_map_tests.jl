@@ -207,3 +207,38 @@ end
             NL.get_params(mk(); scale = :transformed)
     end
 end
+
+# #525: the support of a prior is part of the optimizer box, so a posterior mode on its
+# edge is found without declared bounds (the unconstrained search stopped short of it).
+@testset "MAP finds a mode on the edge of the prior support (#525)" begin
+    model = @Model begin
+        @fixedEffects begin
+            m = RealNumber(0.5; prior = Uniform(0.0, 2.0))
+            σ = RealNumber(1.0; scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @formulas begin
+            y ~ Normal(m, σ)
+        end
+    end
+    rng = MersenneTwister(4242)
+    df = DataFrame(ID = repeat(1:6, inner = 3), t = repeat([0.0, 1.0, 2.0], 6))
+    df.y = 3.0 .+ 0.8 .* randn(rng, nrow(df))
+    dm = DataModel(model, df; primary_id = :ID, time_col = :t)
+    σ_ref = sqrt(sum(abs2, df.y .- 2.0) / nrow(df))
+    for method in (NoLimits.MAP(), NoLimits.MAP(; precondition = false))
+        res = fit_model(dm, method; serialization = NoLimits.EnsembleSerial())
+        θ = NoLimits.get_params(res; scale = :untransformed)
+        @test isapprox(θ.m, 2.0; atol = 1.0e-6)
+        @test isapprox(θ.σ, σ_ref; rtol = 1.0e-5)
+        @test NoLimits.get_converged(res)
+    end
+    fe = NoLimits.get_fixed(model)
+    lo, hi = NoLimits._prior_support_bounds_t(fe, [:m, :σ])
+    @test lo == [0.0, -Inf] && hi == [2.0, Inf]
+    @test_throws ArgumentError fit_model(
+        dm, NoLimits.MAP(; optimizer = NoLimits.OptimizationOptimJL.Newton())
+    )
+end

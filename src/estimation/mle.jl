@@ -205,7 +205,8 @@ function _fit_no_re(
     optf = OptimizationFunction(obj, method.adtype)
     lb, ub, use_bounds, θ0_init = _resolve_optim_bounds(
         fe, free_names, θ0_free_t, method.optimizer, method.lb, method.ub, constants;
-        ignore_model_bounds = method.ignore_model_bounds, method_label = "MLE"
+        ignore_model_bounds = method.ignore_model_bounds, method_label = "MLE",
+        prior_support = method isa MAP
     )
     z0 = _z_from_θt(θ0_init)
     lb_z = _z_from_θt(lb)
