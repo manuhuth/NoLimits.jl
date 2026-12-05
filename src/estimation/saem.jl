@@ -2756,6 +2756,8 @@ end
     )
 end
 
+const _SAEMOutcomeStat{T} = NamedTuple{(:family, :s1, :s2, :ss, :n), Tuple{Symbol, T, T, T, Int}}
+
 function _saem_collect_outcome_stats_individual(
         dm::DataModel,
         idx::Int,
@@ -2778,43 +2780,82 @@ function _saem_collect_outcome_stats_individual(
     solve_ok || return (NamedTuple(), false)
 
     Tstats = promote_type(eltype(θ), Float64)
-    obs_cols = get_obs_cols(dm)
-    time_col = _get_col(get_df(dm), get_time_col(dm))[obs_rows]
-    # Concrete value type (every family emits the same stat shape): an Any-valued
-    # Dict would box one freshly-built stat NamedTuple per observation row per
-    # SAEM iteration on the default closed-form-stats path.
-    stats_dict = Dict{
-        Symbol,
-        NamedTuple{
-            (:family, :s1, :s2, :ss, :n), Tuple{Symbol, Tstats, Tstats, Tstats, Int},
-        },
-    }()
-    rowwise_re = _needs_rowwise_random_effects(dm, idx; obs_only = true)
-    for i in eachindex(obs_rows)
-        vary = vary_cache === nothing ? _varying_at(dm, ind, i, time_col) : vary_cache[i]
-        η_row = _row_random_effects_at(dm, idx, i, η_ind, rowwise_re; obs_only = true)
-        obs = sol_accessors === nothing ?
-            calculate_formulas_obs(model, θ, η_row, const_cov, vary) :
-            calculate_formulas_obs(model, θ, η_row, const_cov, vary, sol_accessors)
-        for col in obs_cols
-            haskey(obs_targets, col) || continue
-            dist = getproperty(obs, col)
-            _saem_outcome_family(dist) == :unsupported && continue
-            y = getfield(obs_series, col)[i]
-            ismissing(y) && continue
-            y_use, dist_base = _impute_censored_y(dist, y, rng)
-            prev = get(stats_dict, col, nothing)
-            nxt = _saem_push_outcome_stat(prev, dist_base, y_use, Tstats)
-            nxt === nothing && return (NamedTuple(), false)
-            stats_dict[col] = nxt
-        end
+    vrows = vary_cache !== nothing ? vary_cache :
+        _build_vary_cache_individual(
+            get_vary(get_series(ind)), get_dyn(get_series(ind)),
+            _get_col(get_df(dm), get_time_col(dm))[obs_rows], length(obs_rows)
+        )
+    η_ind isa NamedTuple && (η_ind = ComponentArray(η_ind))
+    axs, row_map = if !isempty(obs_rows) && _needs_rowwise_random_effects(dm, idx; obs_only = true)
+        tmpl = _row_re_template(dm, idx, 1, η_ind; obs_only = true)
+        (tmpl.axs, _row_re_index_map(dm, idx, η_ind, tmpl, length(obs_rows)))
+    else
+        (nothing, nothing)
     end
+    sol_acc = sol_accessors === nothing ? NamedTuple() : sol_accessors
+    # One entry per target column; `n = 0` marks a column without observed rows.
+    return _saem_outcome_stats_rows(
+        model, model.formulas.obs, θ, η_ind, cache, sol_acc, const_cov, obs_series,
+        _saem_target_cols(obs_series, obs_targets), vrows, axs, row_map, rng, Tstats
+    )
+end
 
-    pairs = Pair{Symbol, valtype(stats_dict)}[]
-    for col in obs_cols
-        haskey(stats_dict, col) && push!(pairs, col => stats_dict[col])
+# Target columns in outcome-column order (the order in which censored values draw from
+# the rng), as compile-time keys.
+@generated function _saem_target_cols(::NamedTuple{C}, ::NamedTuple{K}) where {C, K}
+    return :(Val{$(Tuple(c for c in C if c in K))}())
+end
+
+# Row loop of the outcome-statistics collector behind a function barrier (#529): the
+# target columns are compile-time keys, the formula context is hoisted when η does not
+# vary across rows, and a column without a statistic yet holds `n = 0`.
+function _saem_outcome_stats_rows(
+        model::M, obs_f::F, θ, η_ind, cache::_LLCache, sol_acc::SA, const_cov::CC,
+        obs_series::NamedTuple, ::Val{K}, vrows::Vector{V}, axs::AX, row_map::RM,
+        rng::AbstractRNG, ::Type{T}
+    ) where {M, F, SA, CC, K, V, AX, RM, T}
+    ys = NamedTuple{K}(obs_series)
+    empty_stat = (family = :none, s1 = zero(T), s2 = zero(T), ss = zero(T), n = 0)
+    acc = NamedTuple{K}(ntuple(_ -> empty_stat, length(K)))
+    ctx0 = if row_map === nothing
+        pre = calculate_prede(model, θ, η_ind, const_cov)
+        (;
+            fixed_effects = θ, random_effects = η_ind, prede = pre,
+            helpers = cache.helpers, model_funs = cache.model_funs,
+        )
+    else
+        nothing
     end
-    return (NamedTuple(pairs), true)
+    for i in eachindex(vrows)
+        ctx = if row_map === nothing
+            ctx0
+        else
+            η_row = _row_re_gather(η_ind, axs, row_map, i)
+            (;
+                fixed_effects = θ, random_effects = η_row,
+                prede = calculate_prede(model, θ, η_row, const_cov),
+                helpers = cache.helpers, model_funs = cache.model_funs,
+            )
+        end
+        obs = obs_f(ctx, sol_acc, const_cov, vrows[i])
+        res = map(
+            (st, d, y) -> _saem_outcome_stat_push(st, d, y[i], rng, T),
+            acc, NamedTuple{K}(obs), ys
+        )
+        all(last, values(res)) || return (acc, false)
+        acc = map(first, res)
+    end
+    return (acc, true)
+end
+
+# One row of one target column; `(stat, false)` when the column cannot be pooled.
+@inline function _saem_outcome_stat_push(st, dist, y, rng, ::Type{T}) where {T}
+    _saem_outcome_family(dist) == :unsupported && return (st, true)
+    ismissing(y) && return (st, true)
+    y_use, dist_base = _impute_censored_y(dist, y, rng)
+    nxt = _saem_push_outcome_stat(st.n == 0 ? nothing : st, dist_base, y_use, T)
+    nxt === nothing && return (st, false)
+    return (nxt::_SAEMOutcomeStat{T}, true)
 end
 
 # Number of draws contributed by batch `bi`. A mini-batched MCEM E-step can leave batches
@@ -2959,6 +3000,7 @@ function _saem_builtin_collect_current_stats(
                     break
                 end
                 for (col, st0) in pairs(stats_i)
+                    st0.n == 0 && continue
                     st = _saem_weight_outcome_stat(st0, dm, i)
                     prev = get(obs_acc, col, nothing)
                     if prev === nothing

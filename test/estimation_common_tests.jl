@@ -540,6 +540,14 @@ end
     @test NoLimits._needs_rowwise_random_effects(dm, 1; obs_only = true)
     @test NoLimits._needs_rowwise_random_effects(dm, 2; obs_only = true)
     @test ll ≈ ll_expected atol = 1.0e-12
+
+    # SAEM closed-form residual statistics on the same per-row η (#529)
+    st, ok = NoLimits._saem_collect_outcome_stats_individual(
+        dm, 1, θ, η_list[1], NoLimits.build_ll_cache(dm), (; y = :σ), Random.Xoshiro(1)
+    )
+    @test ok
+    @test st.y.n == 3
+    @test st.y.ss ≈ (0.05 - θ.a - 0.1)^2 + (0.55 - θ.a - 0.4)^2 + (0.35 - θ.a - 0.4)^2 atol = 1.0e-14
 end
 
 # A numeric error raised by the model itself (here `log` of a negative argument) must
