@@ -885,6 +885,15 @@ end
     cf_c, num_c = NoLimits.saem_closed_form_eligibility(dmf; constants = (; a = 0.0))
     @test cf_c == [:σ]
     @test num_c == [:b, :Ω]
+    # the federated primitives follow the same routing
+    θc = NoLimits.get_θ0_untransformed(fef)
+    θc.a = 0.0
+    mc = NoLimits.MCEM(; sampler = MH(), turing_kwargs = (n_samples = 5, n_adapt = 5, progress = false))
+    draws_c, _ = NoLimits.mcem_e_step(dmf, θc, mc, nothing; rng = Random.Xoshiro(3))
+    st_c = NoLimits.saem_sufficient_statistics(dmf, θc, draws_c; constants = (; a = 0.0))
+    @test !haskey(st_c.re, :η)
+    upd_c = NoLimits.saem_closed_form_mstep(dmf, st_c, nothing, θc, 1.0; constants = (; a = 0.0))
+    @test keys(upd_c.θ_updates) == (:σ,)
 end
 
 @testset "SAEM builtin_stats gaussian_re (multivariate diagonal + means)" begin
