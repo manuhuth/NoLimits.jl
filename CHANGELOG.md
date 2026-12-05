@@ -163,6 +163,13 @@ This release changes the plotting API without deprecation paths:
   common SD are unchanged. In the heterogeneous case `sigma` is `NaN` and `eta_std` is
   SD(η_i / ω_i), so `shrinkage = 1 - eta_std / sigma` no longer holds there (#528).
 
+- `plot_vpc` bins the observed percentiles by default, on the same bins as the simulated
+  ones: `obs_percentiles_method` defaults to `nothing`, which means `:quantile` when
+  `bandwidth = nothing` and `:kernel` otherwise. Before, the default kernel-smoothed the
+  observed percentiles (bandwidth range/10) while binning the simulated ones, so correctly
+  specified models looked misfitted. `obs_percentiles_method = :kernel` keeps the old
+  observed lines (#532).
+
 ## v0.3.0
 
 ### Breaking

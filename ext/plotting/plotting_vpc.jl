@@ -86,8 +86,13 @@ simulated probability `P(Y=1)` (Bernoulli) or PMF instead of percentile lines.
 - `obs_percentiles_mode::Symbol = :pooled`: `:pooled` or `:per_individual` percentile
   computation.
 - `bandwidth::Union{Nothing, Float64} = nothing`: smoothing bandwidth for percentile
-  curves, or `nothing` for no smoothing.
-- `obs_percentiles_method::Symbol = :kernel`: `:kernel` (smooth, default) or `:quantile` (bin-based).
+  curves, or `nothing` for no smoothing. With a bandwidth, the simulated percentiles are
+  Gaussian-kernel quantiles; without one, they are binned.
+- `obs_percentiles_method::Union{Nothing, Symbol} = nothing`: `:quantile` (bin-based, on
+  the same bins as the simulated percentiles) or `:kernel` (Gaussian-kernel quantiles with
+  `bandwidth`, or `(max(x) - min(x)) / 10` without one). `nothing` (default) uses
+  `:quantile` when `bandwidth = nothing` and `:kernel` otherwise, so observed and
+  simulated percentiles use the same estimator.
 - `constants_re::NamedTuple = NamedTuple()`: random-effect constants.
 - `mcmc_draws::Int = 1000`, `mcmc_warmup`: MCMC draw settings.
 - `style::PlotStyle = PlotStyle()`: visual style configuration.
@@ -113,7 +118,7 @@ function plot_vpc(
         return_panel::Bool = false,
         obs_percentiles_mode::Symbol = :pooled,
         bandwidth::Union{Nothing, Float64} = nothing,
-        obs_percentiles_method::Symbol = :kernel,
+        obs_percentiles_method::Union{Nothing, Symbol} = nothing,
         constants_re::NamedTuple = NamedTuple(),
         mcmc_draws::Int = 1000,
         mcmc_warmup::Union{Nothing, Int} = nothing,
@@ -122,6 +127,8 @@ function plot_vpc(
     )
     dm = _get_dm(res, dm)
     bandwidth === nothing || _check_positive(bandwidth, "bandwidth")
+    obs_percentiles_method === nothing &&
+        (obs_percentiles_method = bandwidth === nothing ? :quantile : :kernel)
     _check_positive_int(ncols, "ncols")
     obs_percentiles_mode in (:pooled, :per_individual) ||
         error("obs_percentiles_mode must be :pooled or :per_individual; got $(repr(obs_percentiles_mode)).")

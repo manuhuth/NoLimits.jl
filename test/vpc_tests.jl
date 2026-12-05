@@ -263,9 +263,18 @@ end
     end
 
     # the kernel method labels the observed percentiles in the same way
-    kern = plot_vpc(res; n_simulations = 5, n_bins = 3)
+    kern = plot_vpc(res; n_simulations = 5, n_bins = 3, obs_percentiles_method = :kernel)
     @test _vpc_legend_labels(only(_vpc_legends(kern))) ==
         ["obs", "obs median", "obs 5–95%", "sim median", "sim 5–95%"]
+    # without a bandwidth the default bins the observed percentiles like the simulated
+    # ones (#532); the kernel lines differ
+    line_pts(f) = [
+        Float64.(collect(pt)) for pl in only(_vpc_axes(f)).scene.plots if pl isa CairoMakie.Lines
+            for pt in CairoMakie.Makie.to_value(pl[1])
+    ]
+    dflt = plot_vpc(res; n_simulations = 5, n_bins = 3)
+    @test isequal(line_pts(dflt), line_pts(fig))
+    @test !isequal(line_pts(dflt), line_pts(kern))
     # smoothed simulated percentiles (bandwidth) as well
     smooth = plot_vpc(res; n_simulations = 5, n_bins = 3, bandwidth = 0.5)
     @test _vpc_legend_labels(only(_vpc_legends(smooth))) ==
