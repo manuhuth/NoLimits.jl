@@ -155,6 +155,12 @@ This release changes the plotting API without deprecation paths:
   observation, for example in new data, hold `missing`. This applies to every
   `re_mode` and to MCMC/VI fits (#383).
 
+- The log-likelihood of `SklarDist` outcomes with discrete margins integrates cells with
+  mass below `1e-6` along one margin instead of taking the four-term inclusion-exclusion,
+  which cancelled to `-Inf` or kept few digits for tiny cells (bivariate Gaussian and
+  Archimedean copulas). Joe and Frank generators use cancellation-free derivatives; when
+  the integral has no finite node, the four-term mass is used (#508).
+
 ## v0.3.0
 
 ### Breaking

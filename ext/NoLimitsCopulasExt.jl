@@ -33,7 +33,7 @@ function NoLimits._fast_logpdf(d::SklarDist, y::AbstractVector{<:Real})
         p = Copulas.measure(C, lo, hi)
         if C isa Copulas.ArchimedeanCopula{2} && _primal(p) < _CELL_QUAD_BELOW
             lp = _archimedean2_cell_logmass(C.G, lo, hi)
-            lp === nothing || return lp
+            (lp === nothing || !isfinite(_primal(lp))) || return lp
         end
         return log(p)
     end
@@ -42,7 +42,7 @@ function NoLimits._fast_logpdf(d::SklarDist, y::AbstractVector{<:Real})
     p = _bvncdf(h1, k1, r) - _bvncdf(h0, k1, r) - _bvncdf(h1, k0, r) + _bvncdf(h0, k0, r)
     if _primal(p) < _CELL_QUAD_BELOW
         lp = _gauss2_cell_logmass(h0, h1, k0, k1, r)
-        lp === nothing || return lp
+        (lp === nothing || !isfinite(_primal(lp))) || return lp
     end
     return log(max(p, zero(p)))
 end
@@ -130,10 +130,24 @@ end
 
 function (f::_Arch2CellLogIntegrand)(u)
     a = Copulas.ϕ⁻¹(f.G, u)
-    num = -Copulas.ϕ⁽¹⁾(f.G, a + f.b1)
-    f.b0 === nothing || (num += Copulas.ϕ⁽¹⁾(f.G, a + f.b0))
-    _primal(num) > 0 || return oftype(num, -Inf)
-    return log(num) - log(-Copulas.ϕ⁽¹⁾(f.G, a))
+    num = _neg_dϕ(f.G, a + f.b1)
+    f.b0 === nothing || (num -= _neg_dϕ(f.G, a + f.b0))
+    den = _neg_dϕ(f.G, a)
+    # A generator derivative can still overflow or lose its sign, so such nodes count as
+    # empty and a cell without valid nodes falls back to the four-term mass.
+    (isfinite(_primal(num)) && _primal(num) > 0 && isfinite(_primal(den)) && _primal(den) > 0) ||
+        return oftype(num / den, -Inf)
+    return log(num) - log(den)
+end
+
+# -ϕ'(t). Copulas.jl's derivatives of the Joe and Frank generators cancel near t = 0, which
+# strong dependence reaches for cells near u = 1; those two get cancellation-free forms.
+_neg_dϕ(G, t) = -Copulas.ϕ⁽¹⁾(G, t)
+_neg_dϕ(G::Copulas.JoeGenerator, t) = (-expm1(-t))^(1 / G.θ) / (G.θ * expm1(t))
+function _neg_dϕ(G::Copulas.FrankGenerator, t)
+    iszero(G.θ) && return exp(-t)
+    e = exp(-t)
+    return -expm1(-G.θ) * e / (G.θ * (exp(-t - G.θ) - expm1(-t)))
 end
 
 function _archimedean2_cell_logmass(G, lo, hi)

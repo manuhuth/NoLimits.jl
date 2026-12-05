@@ -240,9 +240,25 @@ import Turing   # MCMC/VI need the Turing extension loaded (#36)
                 (Copulas.ClaytonCopula(2, 20.0), [0, 11], -54.54412196955022),
                 (Copulas.GumbelCopula(2, 10.0), [1, 10], -51.40286521107501),
                 (Copulas.GumbelCopula(2, 5.0), [1, 11], -31.946677409304655),
+                # Joe near u = 1 (generator derivative overflows there) and Frank at strong
+                # dependence: cancellation-free -ϕ' (#508); AMH through the generic one.
+                (Copulas.JoeCopula(2, 6.0), [5, 12], -16.438936862549614),
+                (Copulas.JoeCopula(2, 6.0), [6, 8], -15.372248735651876),
+                (Copulas.JoeCopula(2, 6.0), [0, 12], -44.00030196721309),
+                (Copulas.JoeCopula(2, 15.0), [0, 10], -73.6400717860853),
+                (Copulas.FrankCopula(2, 40.0), [4, 4], -14.015122476561116),
+                (Copulas.FrankCopula(2, 40.0), [0, 10], -41.03404689742684),
+                (Copulas.AMHCopula(2, 0.95), [8, 21], -30.690490298381242),
+                (Copulas.AMHCopula(2, -0.9), [8, 21], -33.660759988953615),
             )
             @test lp(bp(C), y) ≈ ref rtol = 1.0e-6
         end
+        # A node where the generator derivative is not finite and positive counts as empty.
+        cext = Base.get_extension(NoLimits, :NoLimitsCopulasExt)
+        Gj = Copulas.JoeCopula(2, 6.0).G
+        @test cext._Arch2CellLogIntegrand(Gj, Copulas.ϕ⁻¹(Gj, 0.9), nothing)(1.0) == -Inf
+        fj = θ -> lp(bp(Copulas.JoeCopula(2, θ)), [5, 12])
+        @test ForwardDiff.derivative(fj, 6.0) ≈ FiniteDifferences.central_fdm(5, 1)(fj, 6.0) rtol = 1.0e-6
         @test sum(exp(lp(bp(Copulas.GumbelCopula(2, 10.0)), [a, b])) for a in 0:8, b in 0:40) ≈ 1 atol = 1.0e-8
 
         drng = Xoshiro(3)
