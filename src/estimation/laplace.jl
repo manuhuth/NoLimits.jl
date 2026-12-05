@@ -593,22 +593,12 @@ _alr_center(d::Distributions.MvLogitNormal) = Distributions.mean(d.normal)
 _alr_center(d::Distributions.Dirichlet) = _alr_forward(d.alpha)
 _alr_center(d) = _alr_forward(_re_mean(d))
 
-function _logpdf_re_chart_static(ks::Tuple, ds::Tuple, re::Symbol, u, ::Type{T}) where {T}
-    if first(ks) === re
-        return convert(T, _logpdf_alr(first(ds), u))
-    end
-    return _logpdf_re_chart_static(Base.tail(ks), Base.tail(ds), re, u, T)
-end
-function _logpdf_re_chart_static(::Tuple{}, ::Tuple{}, re::Symbol, u, ::Type{T}) where {T}
-    throw(ArgumentError("Random effect $(re) not found in distributions NamedTuple."))
-end
-
 @inline function _re_chart_prior_lp(dists, re::Symbol, u, has_anneal::Bool, anneal_sds, ::Type{T}) where {T}
     if has_anneal && haskey(anneal_sds, re)
         dist = _saem_apply_anneal_dist(getproperty(dists, re), getfield(anneal_sds, re))
         return convert(T, _logpdf_alr(dist, u))
     end
-    return _logpdf_re_chart_static(keys(dists), values(dists), re, u, T)
+    return _re_static_lp(_logpdf_alr, dists, re, u, T)
 end
 
 @inline function _laplace_lhs_unit(n::Int, rng::AbstractRNG)
@@ -986,7 +976,7 @@ function _const_re_prior_logf(
                     )
                     convert(T, _logpdf_ad(dist, v))
                 else
-                    _logpdf_re_static(keys(dists), values(dists), re, v, T)
+                    _logpdf_re_static(dists, re, v, T)
                 end
                 # #480: a pinned level is conditioned on, so its prior density is not
                 # part of the objective (it is unbounded as the RE scale -> 0); only
@@ -1035,16 +1025,18 @@ end
 # dynamic call, which routes Enzyme through its runtime-activity rules — and those
 # have no forward-mode implementation for the BLAS/LAPACK kernels inside e.g.
 # MvNormal's logpdf (`trtrs`: "Runtime Activity not yet implemented for
-# Forward-Mode BLAS calls"). Recursive tuple peeling keeps every logpdf call
-# statically dispatched; recursion depth = number of REs (small).
-function _logpdf_re_static(ks::Tuple, ds::Tuple, re::Symbol, v, ::Type{T}) where {T}
-    if first(ks) === re
-        return convert(T, _logpdf_ad(first(ds), v))
+# Forward-Mode BLAS calls"). A chain of `getfield` with constant indices keeps every
+# logpdf call statically dispatched without copying the distributions into a tuple:
+# `values(dists)` of a NamedTuple loaded from a table was a copy Enzyme's type analysis
+# could not follow (EnzymeNoTypeError, #527).
+@inline _logpdf_re_static(dists::NamedTuple, re::Symbol, v, ::Type{T}) where {T} =
+    _re_static_lp(_logpdf_ad, dists, re, v, T)
+@generated function _re_static_lp(lpf::F, dists::NamedTuple{K}, re::Symbol, v, ::Type{T}) where {F, K, T}
+    ex = :(throw(ArgumentError(string("Random effect ", re, " not found in distributions NamedTuple."))))
+    for i in length(K):-1:1
+        ex = :(re === $(QuoteNode(K[i])) ? convert(T, lpf(getfield(dists, $i), v)) : $ex)
     end
-    return _logpdf_re_static(Base.tail(ks), Base.tail(ds), re, v, T)
-end
-function _logpdf_re_static(::Tuple{}, ::Tuple{}, re::Symbol, v, ::Type{T}) where {T}
-    throw(ArgumentError("Random effect $(re) not found in distributions NamedTuple."))
+    return Expr(:block, Expr(:meta, :inline), ex)
 end
 
 # θ-only work shared across the many b-evaluations of one batch at a fixed θ:
@@ -1209,7 +1201,7 @@ end
         dist = _saem_apply_anneal_dist(getproperty(dists, re), getfield(anneal_sds, re))
         return convert(T, _logpdf_ad(dist, v))
     end
-    return _logpdf_re_static(keys(dists), values(dists), re, v, T)
+    return _logpdf_re_static(dists, re, v, T)
 end
 
 # Builder output of each counted level of `_re_free_prior_logf`: per level from a table

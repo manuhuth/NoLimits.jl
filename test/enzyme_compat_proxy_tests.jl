@@ -345,15 +345,10 @@ end
 
 @testset "_logpdf_re_static ≡ dynamic logpdf dispatch" begin
     dists = (b = Normal(0.0, 0.7), m = MvNormal(zeros(2), I))
-    @test NoLimits._logpdf_re_static(keys(dists), values(dists), :b, 0.3, Float64) ==
-        logpdf(dists.b, 0.3)
-    @test NoLimits._logpdf_re_static(
-        keys(dists), values(dists), :m, [0.1, -0.2], Float64
-    ) ==
+    @test NoLimits._logpdf_re_static(dists, :b, 0.3, Float64) == logpdf(dists.b, 0.3)
+    @test NoLimits._logpdf_re_static(dists, :m, [0.1, -0.2], Float64) ==
         logpdf(dists.m, [0.1, -0.2])
-    @test_throws ArgumentError NoLimits._logpdf_re_static(
-        keys(dists), values(dists), :nope, 0.0, Float64
-    )
+    @test_throws ArgumentError NoLimits._logpdf_re_static(dists, :nope, 0.0, Float64)
 end
 
 @testset "outcomes of different types: static column loop (no per-row allocation)" begin

@@ -269,7 +269,10 @@ This release changes the plotting API without deprecation paths:
   distributions depend on constant covariates.
   The random-effect prior of a single-individual batch evaluated without a precomputed
   parameter context also infers concrete types; Enzyme failed there with
-  `EnzymeNoTypeError` (#527).
+  `EnzymeNoTypeError` (#527). For batches of several individuals (nested or crossed random
+  effects) the prior reads each level's distribution without copying the distributions of
+  all random effects. Enzyme forward and reverse mode failed there with
+  `EnzymeNoTypeError`, and the prior is now faster under ForwardDiff.
 
 - `objective_and_gradient(Laplace()/FOCEI(), ...)` and `laplace_marginal_gradient` under an
   outer ForwardDiff pass (Jacobian of the analytic gradient) no longer throw
