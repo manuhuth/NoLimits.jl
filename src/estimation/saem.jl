@@ -1991,10 +1991,10 @@ end
 # a + η: shifting a → a + δ, η → η - δ for every level leaves it unchanged. Plain SAEM
 # then crawls along this ridge (the M-step moves a given η, the E-step moves η given a);
 # on a linear random intercept-slope model it needs thousands of iterations. After each
-# M-step we move to the best point on the ridge in one step: δ = mean over levels and
-# chains of (η - prior mean), which maximizes the Gaussian RE prior along the shift
-# (for a vector RE only when every component is centered, then it is the exact joint
-# optimum for any Ω). Same estimand; only the path changes.
+# M-step we move toward the best point on the ridge: δ = batch-weighted mean over levels
+# and chains of (η - prior mean) maximizes the Gaussian RE prior along the shift (for a
+# vector RE only when every component is centered, then it is the exact joint optimum for
+# any Ω), and the applied shift is γ·δ. Same estimand; only the path changes.
 
 _cs_is_term(ex, re::Symbol, k::Int) =
     k == 0 ? ex === re : (
