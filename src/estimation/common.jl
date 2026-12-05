@@ -2249,10 +2249,12 @@ function _laplace_type_bstars(
     return _laplace_type_modes_fit(dm, res, θu, constants_re, ll_cache, rng)
 end
 
-# FOCE (`FOCEI(interaction = false)`) defines its EB modes on the FOCE log-joint.
+# FOCE (`FOCEI(interaction = false)`) defines its EB modes on the FOCE log-joint;
+# `save_fit` keeps the flag as the fit keyword `foce`.
 function _fit_is_foce(res::FitResult)
     m = get_method(res)
-    return m isa FOCEI && !m.interaction
+    m isa FOCEI && return !m.interaction
+    return m isa _SavedFittingMethod && _fit_kw(res, :foce, false) === true
 end
 
 # The fit's rng, copied so that recomputing neither depends on nor advances it. An rng

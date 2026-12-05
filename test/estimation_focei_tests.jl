@@ -8,6 +8,7 @@ using FiniteDifferences
 using LinearAlgebra
 using Random
 using OrdinaryDiffEq
+using JLD2
 using SpecialFunctions: trigamma
 
 const NL = NoLimits
@@ -281,6 +282,14 @@ end
     dm3_copy = DataModel(model, copy(df3); primary_id = :ID, time_col = :t)
     @test NL.get_random_effects(NL.reestimate_ebes(rf3)).η[!, :η_1] ≈ η_fit atol = 1.0e-6
     @test NL.get_random_effects(dm3_copy, rf3).η[!, :η_1] ≈ η_fit atol = 1.0e-6
+    # load_fit keeps the FOCE flag: on other data the loaded fit recomputes the same modes.
+    df3b = copy(df3)
+    df3b.y = df3b.y .+ [0.5, 0.4, -0.3, -0.2, 0.6, 0.1]
+    dm3b = DataModel(model, df3b; primary_id = :ID, time_col = :t)
+    path = joinpath(mktempdir(), "foce.jld2")
+    save_fit(path, rf3)
+    @test NL.get_random_effects(dm3b, load_fit(path)).η[!, :η_1] ≈
+        NL.get_random_effects(dm3b, rf3).η[!, :η_1] atol = 1.0e-6
 end
 
 @testset "FOCEI outer gradient matches finite differences" begin
