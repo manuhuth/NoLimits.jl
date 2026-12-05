@@ -772,6 +772,22 @@ end
         θ_f, NamedTuple(), get_model_funs(m_f), get_helper_funs(m_f)
     )
     @test mean(dists_f.η) ≈ 3.0
+    init_f = Core.eval(
+        mod_f, :(
+            @initialDE begin
+                x1 = a * norm(140.0)
+            end
+        )
+    )
+    NoLimits._validate_initialde_symbols(
+        init_f; fixed_names = [:a], re_names = Symbol[], prede_names = Symbol[],
+        const_cov_names = Symbol[], helper_names = Symbol[], model_fun_names = Symbol[]
+    )
+    u0_f = get_initialde_builder(init_f, [:x1])(
+        ComponentArray(a = 1.5), ComponentArray(NamedTuple()), NamedTuple(), NamedTuple(),
+        NamedTuple(), NamedTuple()
+    )
+    @test u0_f == [3.0]
     @test fixed === :outer_fixed
     @test random === :outer_random
     @test covariates === :outer_covariates

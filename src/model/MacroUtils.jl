@@ -180,6 +180,11 @@ function _macro_global_fallback(mod::Module, sym::Symbol, err)
     return err
 end
 
+# The calling module binds `sym` to something other than what NoLimits sees under that name
+# (its own `norm`); same rule as `_qcg_sym` in the other blocks.
+_nl_caller_redefines(mod::Module, sym::Symbol) = isdefined(mod, sym) &&
+    !(isdefined(@__MODULE__, sym) && getglobal(mod, sym) === getglobal(@__MODULE__, sym))
+
 function _macro_forbidden_symbol(ex)
     ex isa Symbol && (ex == :t || ex == :ξ) && return ex
     ex isa Expr || return nothing

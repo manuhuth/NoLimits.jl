@@ -180,7 +180,8 @@ function _validate_initialde_symbols(
     end
     known_funs = Set{Symbol}(vcat(helper_names, model_fun_names))
     for sym in sort(ir.call_syms)
-        something(_helper_unmarker(sym), sym) in known_funs || error("Unknown function $(sym) in initialDE.")
+        something(_helper_unmarker(sym), sym) in known_funs || sym in globals ||
+            error("Unknown function $(sym) in initialDE.")
     end
     return nothing
 end
