@@ -2796,17 +2796,24 @@ function _saem_collect_outcome_stats_individual(
             _get_col(get_df(dm), get_time_col(dm))[obs_rows], length(obs_rows)
         )
     η_ind isa NamedTuple && (η_ind = ComponentArray(η_ind))
-    axs, row_map = if !isempty(obs_rows) && _needs_rowwise_random_effects(dm, idx; obs_only = true)
-        tmpl = _row_re_template(dm, idx, 1, η_ind; obs_only = true)
-        (tmpl.axs, _row_re_index_map(dm, idx, η_ind, tmpl, length(obs_rows)))
-    else
-        (nothing, nothing)
-    end
     sol_acc = sol_accessors === nothing ? NamedTuple() : sol_accessors
+    cols = _saem_target_cols(obs_series, obs_targets)
     # One entry per target column; `n = 0` marks a column without observed rows.
+    if isempty(obs_rows) || !_needs_rowwise_random_effects(dm, idx; obs_only = true)
+        return _saem_outcome_stats_rows(
+            model, model.formulas.obs, θ, η_ind, cache, sol_acc, const_cov, obs_series,
+            cols, vrows, nothing, nothing, rng, Tstats
+        )
+    end
+    axs, row_map = _row_re_layout(dm, idx, η_ind, cache, length(obs_rows))
+    sax = _row_re_scalar_axes(getaxes(η_ind))
+    axs isa typeof(sax) && return _saem_outcome_stats_rows(
+        model, model.formulas.obs, θ, η_ind, cache, sol_acc, const_cov, obs_series,
+        cols, vrows, sax, row_map, rng, Tstats
+    )
     return _saem_outcome_stats_rows(
         model, model.formulas.obs, θ, η_ind, cache, sol_acc, const_cov, obs_series,
-        _saem_target_cols(obs_series, obs_targets), vrows, axs, row_map, rng, Tstats
+        cols, vrows, axs, row_map, rng, Tstats
     )
 end
 

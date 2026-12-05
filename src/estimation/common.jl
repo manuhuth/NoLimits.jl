@@ -4062,6 +4062,27 @@ function _row_re_index_fill!(row_map::Matrix{Int}, p::Int, blk, positions)
     return p + width
 end
 
+# Row-η axes and `row_map` of individual `idx`, built once per layout of `η_ind` and kept in
+# `cache.row_re`: the template comes from the boxing path above (#529).
+function _row_re_layout(dm::DataModel, idx::Int, η_ind::ComponentArray, cache, n_rows::Int)
+    key = typeof(getaxes(η_ind))
+    ent = cache.row_re[idx]
+    ent !== nothing && ent[1] === key && return (ent[2], ent[3]::Matrix{Int})
+    tmpl = _row_re_template(dm, idx, 1, η_ind; obs_only = true)
+    row_map = _row_re_index_map(dm, idx, η_ind, tmpl, n_rows)
+    cache.row_re[idx] = (key, tmpl.axs, row_map)
+    return (tmpl.axs, row_map)
+end
+
+# Row-η axes when every random effect of `η_ind` gives one scalar per row (the usual case),
+# known from the type alone. Callers compare the cached axes with it, so the row loop is
+# dispatched statically instead of copying `dm` into a dynamic call (#529).
+@generated function _row_re_scalar_axes(::Tuple{ComponentArrays.Axis{IA}}) where {IA}
+    names = keys(IA)
+    return :((ComponentArrays.Axis{$(NamedTuple{names}(Tuple(1:length(names))))}(),))
+end
+_row_re_scalar_axes(_) = nothing
+
 @inline function _row_re_gather(η_ind::ComponentArray, axs, row_map::Matrix{Int}, r::Int)
     vals = Vector{eltype(η_ind)}(undef, size(row_map, 1))
     @inbounds for k in axes(row_map, 1)
@@ -4084,6 +4105,9 @@ mutable struct _LLCache{H, M, S, A, O, K, P, V, SA, DT, EC, SL}
     # with `saveat_cache`; built here, outside the differentiated solve
     dense_tstops::DT
     event_cbs::EC
+    # per-individual `(axes type of η_ind, row-η axes, row_map)` of the rowwise path
+    # (`_row_re_layout`), filled lazily like `prob_templates`
+    row_re::Vector{Any}
     closed_form_plan::ClosedFormPlan
     # state layout as a type (`Val(layout)`) for vector-valued states, `nothing` otherwise:
     # the RHS then indexes with compile-time constants (type-stable, Enzyme-friendly)
@@ -5207,19 +5231,24 @@ function _loglikelihood_individual_rowwise(
             get_vary(get_series(ind)), get_dyn(get_series(ind)),
             _get_col(get_df(dm), get_time_col(dm))[obs_rows], length(obs_rows)
         )
-    # The template axes come from a boxing path, once per call; behind the barrier below
-    # they are concrete, and each row's η is gathered by index from `row_map`.
-    row_tmpl = _row_re_template(dm, idx, 1, η_ind; obs_only = true)
-    row_map = _row_re_index_map(dm, idx, η_ind, row_tmpl, length(obs_rows))
+    # Behind the barrier below the row-η axes are concrete, and each row's η is gathered
+    # by index from `row_map`.
+    axs, row_map = _row_re_layout(dm, idx, η_ind, cache, length(obs_rows))
+    sax = _row_re_scalar_axes(getaxes(η_ind))
     sol_acc = sol_accessors === nothing ? NamedTuple() : sol_accessors
-    # `convert` pins the result to `T_el` (AD-safe, identity when already `T_el`).
-    return convert(
-        T_el,
+    ll = if axs isa typeof(sax)
         _ll_rows_obs_rowwise(
             dm, idx, θ, η_ind, cache, sol_accessors, model, model.formulas.obs,
-            sol_acc, const_cov, obs_series, vrows, row_tmpl.axs, row_map, T_el
+            sol_acc, const_cov, obs_series, vrows, sax, row_map, T_el
         )
-    )::T_el
+    else
+        _ll_rows_obs_rowwise(
+            dm, idx, θ, η_ind, cache, sol_accessors, model, model.formulas.obs,
+            sol_acc, const_cov, obs_series, vrows, axs, row_map, T_el
+        )
+    end
+    # `convert` pins the result to `T_el` (AD-safe, identity when already `T_el`).
+    return convert(T_el, ll)::T_el
 end
 
 # Row loop of `_loglikelihood_individual_rowwise` behind a function barrier: every
@@ -5633,6 +5662,7 @@ function _build_ll_cache_single(
         saveat_cache,
         dense_tstops,
         event_cbs,
+        Any[nothing for _ in get_individuals(dm)],
         get_closed_form_plan(dm),
         _de_static_layout(_dm_state_layout_vec(dm)),
         !_dm_time_offsets_dynamic(dm),
