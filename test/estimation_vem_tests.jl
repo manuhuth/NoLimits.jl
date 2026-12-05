@@ -1070,8 +1070,8 @@ if get(ENV, "NOLIMITS_TEST_ENZYME", "false") == "true" && VERSION >= v"1.12.5" &
             for c in (NamedTuple(), (; η_site = Dict(:A => 0.3)))
                 ef, ee = (
                     get_result(
-                        fit_model(fx_mg_dm(), _vem_frozen(; adtype = a); constants_re = c, rng = Xoshiro(3))
-                    ).notes.elbo for a in (NoLimits.Optimization.AutoForwardDiff(), ad)
+                            fit_model(fx_mg_dm(), _vem_frozen(; adtype = a); constants_re = c, rng = Xoshiro(3))
+                        ).notes.elbo for a in (NoLimits.Optimization.AutoForwardDiff(), ad)
                 )
                 @test ee ≈ ef rtol = 1.0e-10
                 rf = fit_model(fx_mg_dm(), NoLimits.VEM(; n_is = 0); constants_re = c, rng = Xoshiro(3))
