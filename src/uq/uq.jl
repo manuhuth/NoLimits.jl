@@ -87,6 +87,8 @@ Four backends are supported:
   for VI, `mcmc_draws` is the posterior sample count (`mcmc_warmup` ignored).
 - `constants`, `constants_re`, `penalty`, `ode_args`, `ode_kwargs`, `serialization`:
   forwarded to objective evaluations (default: inherit from the source fit result).
+  `constants` and `penalty` are checked as in `fit_model` (names, shapes, domains,
+  weights); invalid values raise an `ArgumentError`.
 - `profile_method`, `profile_scan_width`, `profile_local_alg`, `profile_max_iter`,
   `profile_ftol_abs`, `profile_kwargs`: LikelihoodProfiler.jl profile-likelihood settings.
   `profile_scan_width = nothing` (default) scans per coordinate the larger of 3.0 and ten
@@ -180,7 +182,7 @@ function compute_uq(
         fd_rel_step = fd_rel_step, fd_max_tries = fd_max_tries,
         mcmc_warmup = mcmc_warmup, mcmc_draws = mcmc_draws, constants = constants,
         profile_max_iter = profile_max_iter, profile_ftol_abs = profile_ftol_abs,
-        profile_scan_width = profile_scan_width
+        profile_scan_width = profile_scan_width, penalty = penalty
     )
 
     backend = if method == :auto

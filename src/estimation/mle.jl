@@ -208,6 +208,7 @@ function _fit_no_re(
         ignore_model_bounds = method.ignore_model_bounds, method_label = "MLE",
         prior_support = method isa MAP
     )
+    fit_bounds = _fit_bounds_by_name(fe, free_names, lb, ub, use_bounds, method.ignore_model_bounds)
     z0 = _z_from_θt(θ0_init)
     lb_z = _z_from_θt(lb)
     ub_z = _z_from_θt(ub)
@@ -246,7 +247,7 @@ function _fit_no_re(
     result = FrequentistResult(sol, final_obj, niter, raw, NamedTuple())
     return FitResult(
         method, result, summary, diagnostics,
-        store_data_model ? dm : nothing, fit_args, fit_kwargs
+        store_data_model ? dm : nothing, fit_args, merge(fit_kwargs, (; fit_bounds = fit_bounds))
     )
 end
 

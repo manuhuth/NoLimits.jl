@@ -87,6 +87,8 @@ A coordinate is excluded when:
 
 If no eligible coordinates remain, profile UQ raises an error.
 
+Wald and profile UQ hold a block with `calculate_se = false` at its estimate, so the standard errors and intervals of the other parameters are conditional on that block, not marginal. A conditional standard error is never larger than the marginal one, and it is smaller when the parameter is correlated with the held block. `compute_uq` names the held blocks in an `@info` message. Covariance blocks have `calculate_se = false` by default, so the standard errors of a mixed-effects model with a `RealPSDMatrix` are conditional on that matrix unless it is set to `calculate_se = true`. Marginal standard errors over learned-function blocks would need the Hessian over all their coefficients, which is costly.
+
 ```julia
 fe = @fixedEffects begin
     a = RealNumber(0.2, calculate_se=true)     # included

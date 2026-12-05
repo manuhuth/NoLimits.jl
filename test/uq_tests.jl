@@ -462,6 +462,33 @@ end
     @test ion.lower[1] == 0.25
     @test get_uq_diagnostics(up_on).right_status == [:Identifiable]
 
+    # A partial NamedTuple bound is resolved as the fit resolved it (it raised a FieldError),
+    # and a vector bound is ordered over the fit's free parameters, also when compute_uq
+    # fixes some of them.
+    res_nt = fit_model(dm, NoLimits.MLE(; lb = (; a = 0.25)))
+    @test get_uq_diagnostics(compute_uq(res_nt; method = :wald, n_draws = 20)).at_bound == [:a]
+    up_nt = compute_uq(res_nt; method = :profile)
+    @test get_uq_intervals(up_nt; scale = :transformed, as_component = false).lower[1] == 0.25
+    σ_on = NoLimits.get_params(res_on; scale = :untransformed).σ
+    uq_c = compute_uq(res_on; method = :wald, n_draws = 20, constants = (; σ = σ_on))
+    @test get_uq_diagnostics(uq_c).at_bound == [:a]
+
+    # The fit stores the box it searched; a result without it (an older saved fit) is
+    # resolved from the method, and a vector bound that matches no layout of the fit is an
+    # error instead of a silent fallback to the declared bounds (#507).
+    @test NoLimits.get_fit_kwargs(res_on).fit_bounds.lb.a == 0.25
+    @test NoLimits.get_fit_kwargs(res_on).fit_bounds.ub.a == Inf
+    kw_old = Base.structdiff(NoLimits.get_fit_kwargs(res_on), NamedTuple{(:fit_bounds,)})
+    old_fit(m) = NoLimits.FitResult(
+        m, NoLimits.get_result(res_on), NoLimits.get_summary(res_on),
+        NoLimits.get_diagnostics(res_on), dm, NoLimits.get_fit_args(res_on), kw_old
+    )
+    res_old = old_fit(NoLimits.get_method(res_on))
+    @test get_uq_diagnostics(compute_uq(res_old; method = :wald, n_draws = 20)).at_bound == [:a]
+    @test_throws ArgumentError compute_uq(
+        old_fit(NoLimits.MLE(; lb = [0.25, -Inf, 0.0])); method = :wald, n_draws = 20
+    )
+
     # Control: the same model fitted without the box does find both endpoints, and they
     # lie outside it — which is exactly what the bounded profile must not report.
     res_free = fit_model(dm, NoLimits.MLE())

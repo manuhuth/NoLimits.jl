@@ -155,7 +155,9 @@ A scalar real-valued fixed-effect parameter block.
   If left `Priorless()` while BOTH `lower` and `upper` are explicitly finite, the prior
   defaults to `Uniform(lower, upper)` on the natural scale. The `EPSILON` lower auto-applied
   for `scale=:log` does NOT count as explicit and does not trigger this.
-- `calculate_se::Bool = true`: whether to include this parameter in standard-error calculations.
+- `calculate_se::Bool = true`: whether to include this parameter in standard-error calculations. Wald and profile UQ hold a block with
+  `calculate_se = false` at its estimate, so the standard errors and intervals of the
+  other parameters are conditional on it, not marginal.
 """
 struct RealNumber{T <: Real} <: AbstractParameterBlock
     name::Symbol
@@ -225,7 +227,9 @@ A vector of real-valued fixed-effect parameters with per-element scale options.
   distribution: each explicitly bounded element gets `Uniform(lower, upper)` (natural scale)
   and every other element gets an improper flat prior `Flat` (logpdf ≡ 0 over ℝ).
   The `EPSILON` lower auto-applied for `:log` elements does NOT count as explicit.
-- `calculate_se::Bool = true`: whether to include this parameter in standard-error calculations.
+- `calculate_se::Bool = true`: whether to include this parameter in standard-error calculations. Wald and profile UQ hold a block with
+  `calculate_se = false` at its estimate, so the standard errors and intervals of the
+  other parameters are conditional on it, not marginal.
 """
 struct RealVector{T <: Real, VT <: AbstractVector{T}} <: AbstractParameterBlock
     name::Symbol
@@ -324,7 +328,9 @@ automatically satisfied.
 - `scale::Symbol = :cholesky`: reparameterization. Must be one of `PSD_SCALES`
   (`:cholesky`, `:expm`).
 - `prior = Priorless()`: a matrix-variate distribution (e.g. `Wishart`) of matching size or `Priorless()`.
-- `calculate_se::Bool = false`: whether to include this parameter in standard-error calculations.
+- `calculate_se::Bool = false`: whether to include this parameter in standard-error calculations. Wald and profile UQ hold a block with
+  `calculate_se = false` at its estimate, so the standard errors and intervals of the
+  other parameters are conditional on it, not marginal.
 """
 struct RealPSDMatrix{T <: Real, MT <: AbstractMatrix{T}} <:
     AbstractParameterBlock
@@ -415,7 +421,9 @@ initial values. The transformed (optimizer) vector then contains only the free
 - `prior = Priorless()`: a matrix-variate distribution (e.g. `InverseWishart`) of matching size,
   evaluated on the natural-scale matrix, or `Priorless()`.
 - `calculate_se::Bool = false`: whether to include this parameter in standard-error
-  calculations.
+  calculations. Wald and profile UQ hold a block with `calculate_se = false` at its
+  estimate, so the standard errors and intervals of the other parameters are conditional
+  on it, not marginal.
 """
 struct RealLiePSDMatrix{T <: Real, MT <: AbstractMatrix{T}} <: AbstractParameterBlock
     name::Symbol
@@ -549,7 +557,9 @@ log scale.
 - `prior = Priorless()`: `Priorless()`, a multivariate distribution, or a vector of univariate
   distributions matching the number of diagonal entries, or an `n x n` matrix-variate
   distribution evaluated on the diagonal matrix.
-- `calculate_se::Bool = false`: whether to include this parameter in standard-error calculations.
+- `calculate_se::Bool = false`: whether to include this parameter in standard-error calculations. Wald and profile UQ hold a block with
+  `calculate_se = false` at its estimate, so the standard errors and intervals of the
+  other parameters are conditional on it, not marginal.
 """
 struct RealDiagonalMatrix{T <: Real, VT <: AbstractVector{T}} <:
     AbstractParameterBlock
@@ -632,7 +642,9 @@ the fixed-effects `ComponentArray`.
 - `seed::Integer = 0`: random seed for initializing the network parameters.
 - `prior = Priorless()`: `Priorless()`, a vector of univariate distributions, or a multivariate
   distribution matching the number of parameters.
-- `calculate_se::Bool = false`: whether to include this parameter in standard-error calculations.
+- `calculate_se::Bool = false`: whether to include this parameter in standard-error calculations. Wald and profile UQ hold a block with
+  `calculate_se = false` at its estimate, so the standard errors and intervals of the
+  other parameters are conditional on it, not marginal.
 """
 struct NNParameters{T <: Real, VT <: AbstractVector{T}, C, R} <:
     AbstractParameterBlock
@@ -698,7 +710,9 @@ base distribution. Parameters are stored as a flat real vector.
   with the correct element type; other distributions are used as-is.
 - `prior = Priorless()`: `Priorless()`, a vector of univariate distributions, or a multivariate
   distribution matching the number of parameters.
-- `calculate_se::Bool = false`: whether to include this parameter in standard-error calculations.
+- `calculate_se::Bool = false`: whether to include this parameter in standard-error calculations. Wald and profile UQ hold a block with
+  `calculate_se = false` at its estimate, so the standard errors and intervals of the
+  other parameters are conditional on it, not marginal.
 """
 struct NPFParameter{T <: Real, VT <: AbstractVector{T}, R, BD} <:
     AbstractParameterBlock
@@ -784,7 +798,9 @@ are initialized to zero. Inside model blocks the spline is evaluated as
 - `degree::Integer = 3`: polynomial degree of the B-spline (e.g. `2` for quadratic, `3` for cubic).
 - `prior = Priorless()`: `Priorless()`, a vector of univariate distributions, or a multivariate
   distribution matching the number of parameters.
-- `calculate_se::Bool = false`: whether to include this parameter in standard-error calculations.
+- `calculate_se::Bool = false`: whether to include this parameter in standard-error calculations. Wald and profile UQ hold a block with
+  `calculate_se = false` at its estimate, so the standard errors and intervals of the
+  other parameters are conditional on it, not marginal.
 """
 struct SplineParameters{T <: Real, VT <: AbstractVector{T}} <:
     AbstractParameterBlock
@@ -850,7 +866,9 @@ the tree is called as `function_name(x, θ_slice)`.
 - `seed::Integer = 0`: random seed for initialization.
 - `prior = Priorless()`: `Priorless()`, a vector of univariate distributions, or a multivariate
   distribution matching the number of parameters.
-- `calculate_se::Bool = false`: whether to include this parameter in standard-error calculations.
+- `calculate_se::Bool = false`: whether to include this parameter in standard-error calculations. Wald and profile UQ hold a block with
+  `calculate_se = false` at its estimate, so the standard errors and intervals of the
+  other parameters are conditional on it, not marginal.
 """
 struct SoftTreeParameters{T <: Real, VT <: AbstractVector{T}, R} <:
     AbstractParameterBlock
@@ -915,7 +933,9 @@ maps the simplex to `k-1` unconstrained reals.
 - `scale::Symbol = :stickbreak`: reparameterization. Must be in `PROBABILITY_SCALES`.
 - `prior = Priorless()`: `Priorless()`, a multivariate distribution, or a vector of univariate
   distributions matching the length of the probability vector.
-- `calculate_se::Bool = true`: whether to include this parameter in standard-error calculations.
+- `calculate_se::Bool = true`: whether to include this parameter in standard-error calculations. Wald and profile UQ hold a block with
+  `calculate_se = false` at its estimate, so the standard errors and intervals of the
+  other parameters are conditional on it, not marginal.
 """
 struct ProbabilityVector{T <: Real, VT <: AbstractVector{T}} <:
     AbstractParameterBlock
@@ -971,7 +991,9 @@ stick-breaking transform, yielding `n*(n-1)` unconstrained reals.
 - `name::Symbol = :unnamed`: parameter name (injected automatically by `@fixedEffects`).
 - `scale::Symbol = :stickbreakrows`: reparameterization. Must be in `TRANSITION_SCALES`.
 - `prior = Priorless()`: a matrix-variate distribution of matching size or `Priorless()`.
-- `calculate_se::Bool = true`: whether to include this parameter in standard-error calculations.
+- `calculate_se::Bool = true`: whether to include this parameter in standard-error calculations. Wald and profile UQ hold a block with
+  `calculate_se = false` at its estimate, so the standard errors and intervals of the
+  other parameters are conditional on it, not marginal.
 """
 struct DiscreteTransitionMatrix{T <: Real, MT <: AbstractMatrix{T}} <:
     AbstractParameterBlock
@@ -1039,7 +1061,9 @@ and is not an independent free parameter.
 - `name::Symbol = :unnamed`: parameter name (injected automatically by `@fixedEffects`).
 - `scale::Symbol = :lograterows`: reparameterization. Must be in `RATE_MATRIX_SCALES`.
 - `prior = Priorless()`: a matrix-variate distribution of matching size or `Priorless()`.
-- `calculate_se::Bool = true`: whether to include this parameter in standard-error calculations.
+- `calculate_se::Bool = true`: whether to include this parameter in standard-error calculations. Wald and profile UQ hold a block with
+  `calculate_se = false` at its estimate, so the standard errors and intervals of the
+  other parameters are conditional on it, not marginal.
 """
 struct ContinuousTransitionMatrix{T <: Real, MT <: AbstractMatrix{T}} <:
     AbstractParameterBlock

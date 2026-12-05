@@ -254,6 +254,11 @@ let
                 dm, m(); theta_0_untransformed = bad
             )
         end
+        @test fit_model(dm, m(); theta_0_untransformed = (; β = (0.1, 0.2))) isa FitResult
+        # without the declared-bound check the :log domain still names the parameter
+        @test_throws "Value of σ in theta_0_untransformed is -1.0; scale :log" fit_model(
+            dm, m(ignore_model_bounds = true); theta_0_untransformed = (; σ = -1.0)
+        )
     end
 end
 

@@ -1032,6 +1032,14 @@ function _validate_fit_overrides(dm::DataModel, kwargs::NamedTuple)
     )
     (isempty(keys(constants)) && isempty(keys(penalty))) && return nothing
     fe = get_fixed(get_model(dm))
+    _validate_constants_penalty(fe, constants, penalty)
+    isempty(keys(constants)) || _warn_constants_outside_bounds(fe, constants)
+    return nothing
+end
+
+# Names, shapes and natural-scale domains of `constants`, names and weights of `penalty`.
+# Shared by fit_model, compute_uq and identifiability_report (#507).
+function _validate_constants_penalty(fe::FixedEffects, constants::NamedTuple, penalty::NamedTuple)
     fixed_set = Set(get_names(fe))
     _validate_constant_names(fixed_set, constants)
     for name in keys(penalty)
@@ -1047,9 +1055,19 @@ function _validate_fit_overrides(dm::DataModel, kwargs::NamedTuple)
             haskey(constants, name) &&
                 _validate_constant_domain(name, ft.specs[i], getfield(constants, name))
         end
-        _warn_constants_outside_bounds(fe, constants)
     end
     return nothing
+end
+
+# compute_uq and identifiability_report reuse the fit-time validators, which throw
+# ErrorException; they report invalid options as an ArgumentError (#507).
+function _rethrow_as_argerror(f, ctx::AbstractString)
+    try
+        return f()
+    catch err
+        err isa ErrorException && throw(ArgumentError("$(ctx): $(err.msg)"))
+        rethrow()
+    end
 end
 
 # A constant of the wrong size or with NaN otherwise fails as an unnamed DimensionMismatch
@@ -1142,7 +1160,7 @@ function _coerce_theta_0(dm::DataModel, θ0)
                 (cur isa Number ? "a real number" : "$(length(cur)) real value(s)") *
                 " like its declared value; got $(repr(v))."
         )
-        setproperty!(base, k, v)
+        setproperty!(base, k, v isa Tuple ? collect(v) : v)
     end
     return base
 end
@@ -1198,6 +1216,9 @@ function _validate_theta_override(
         v = getproperty(θ, spec.name)
         ks = spec.kind === :elementwise ? spec.mask : Iterators.repeated(spec.kind)
         for (x, k) in zip(v isa Number ? (v,) : v, ks)
+            # Reached with `check_bounds = false`; the transform's DomainError names no parameter.
+            k === :log && x < 0 &&
+                error("Value of $(spec.name) in $(option) is $(x); scale :log needs a positive value.")
             _is_logit_scale(k) || continue
             a, b = _logit_domain(k)
             a < x < b ||
@@ -1558,6 +1579,28 @@ function _clamp_inside(v, l, u)
 end
 
 const _resolve_optim_bounds = resolve_optimizer_bounds
+
+# The box the optimizer searched, by name on the transformed scale, stored on the fit as
+# `fit_bounds` so that compute_uq uses the fit's own domain (#507). The fit's free set can
+# differ from the one UQ rebuilds (Pooled auto-freeze). Parameters outside `free_names` keep
+# the declared bounds (none under `ignore_model_bounds`).
+function _fit_bounds_by_name(fe, free_names, lb, ub, use_bounds::Bool, ignore_model_bounds::Bool)
+    lower_t, upper_t = get_bounds_transformed(fe)
+    side = function (decl, v, inf)
+        out = ComponentArray(
+            ignore_model_bounds ? fill(inf, length(decl)) : Float64.(collect(decl)), getaxes(decl)
+        )
+        free = ComponentArray(
+            use_bounds ? Float64.(collect(v)) : fill(inf, length(v)),
+            getaxes(_ca_subset(decl, free_names))
+        )
+        for n in free_names
+            setproperty!(out, n, getproperty(free, n))
+        end
+        return out
+    end
+    return (; lb = side(lower_t, lb, -Inf), ub = side(upper_t, ub, Inf))
+end
 
 # Per-coordinate first-step size for the outer optimizer, chosen from how the coordinate
 # is *parameterized* rather than from its magnitude — nlmixr2's `scaleC` idea ("keep the

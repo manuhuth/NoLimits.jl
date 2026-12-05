@@ -4430,6 +4430,7 @@ function _fit_laplace_family(
         ignore_model_bounds = method.ignore_model_bounds, allow_bbo = allow_bbo,
         method_label = "Laplace"
     )
+    fit_bounds = _fit_bounds_by_name(fe, free_names, lb, ub, use_bounds, method.ignore_model_bounds)
     z0 = _z_from_θt(θ0_init)
     # Start repair (as in SAEM): at an infeasible start (e.g. an RE scale that is invalid
     # at θ0) every evaluation returns the wall and the fit ends at once. Move the start
@@ -4600,7 +4601,7 @@ function _fit_laplace_family(
     return FitResult(
         method, result, summary, diagnostics,
         store_data_model ? dm : nothing, args,
-        _with_data_fingerprint(fit_kwargs, dm, store_data_model)
+        _with_data_fingerprint(merge(fit_kwargs, (; fit_bounds = fit_bounds)), dm, store_data_model)
     )
 end
 

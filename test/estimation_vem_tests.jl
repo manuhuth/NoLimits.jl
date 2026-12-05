@@ -878,6 +878,16 @@ end
     @test rm isa NoLimits.MultistartFitResult
     @test length(NoLimits.get_multistart_results(rm)) == 2
     @test isfinite(get_objective(rm))
+
+    # a likelihood that is never finite returns the start with a warning (no box: Fminbox
+    # rejects a non-finite start itself)
+    df_bad = copy(fx_re_df())
+    df_bad.y[1] = 1.0e200
+    dm_bad = DataModel(fx_re_model(), df_bad; primary_id = :ID, time_col = :t)
+    @test_logs (:warn, r"VEM: the objective never became finite") match_mode = :any fit_model(
+        dm_bad, NoLimits.VEM(; n_is = 0, ignore_model_bounds = true, optim_kwargs = (; maxiters = 5));
+        rng = Xoshiro(1)
+    )
 end
 
 # Julia 1.12.7's `LowerTriangular \ x` branches on `istriu`, which made Enzyme drop the

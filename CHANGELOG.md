@@ -238,6 +238,35 @@ This release changes the plotting API without deprecation paths:
   convergence checks is the Float64 gradient at the values; before, a cache with Dual
   elements returned uninitialised memory (about 0) on a cache hit.
 
+- Fits store the box their optimizer searched (`fit_bounds`, by name on the transformed
+  scale; MLE, MAP, Pooled, PooledMap, Laplace, FOCEI, GHQuadrature, VEM), and Wald and
+  profile UQ use it (#507). A Pooled plain-vector `lb`/`ub` with one entry per
+  fixed effect not fixed by `constants` (auto-frozen ones included) is mapped by name, and
+  UQ no longer replaces it by the declared bounds without notice. Where a stored fit has
+  no `fit_bounds` and its plain-vector bound cannot be assigned to parameters,
+  `compute_uq` raises an `ArgumentError`.
+- Pooled and PooledMap keep a random-effect dispersion parameter free when `penalty` or
+  `extra_objective` depends on it (#507); the `pooled_init` pre-fit still freezes on the
+  data term alone. Pooled and VEM warn when the objective was never finite.
+- `compute_uq` and `identifiability_report` check `constants` (names, shapes, domains)
+  and `penalty` (names, weights) as `fit_model` does, `identifiability_report` also the
+  shape and domain of a custom `at` point and `fd_abs_step`, `fd_rel_step`,
+  `fd_max_tries`. Invalid input raises an `ArgumentError` naming the option (#507).
+  Unknown names in UQ `constants` were ignored before.
+- `identifiability_report` away from a stationary point (gradient entry above 0.1
+  standard errors, e.g. the default `at = :start`) warns and bases the verdict on the
+  outer product of the per-individual (per-batch) scores plus the Hessian of the prior,
+  penalty and `extra_objective` terms, a valid information matrix there (#516). Before,
+  it used the observed Hessian, whose residual-weighted curvature can fill a
+  non-identifiable direction. Only positive eigenvalues count towards the rank, a
+  negative one is a null direction, and the new field `positive_definite` reports
+  whether the scaled Hessian is positive definite. `settings` records `information`,
+  `stationary` and `scaled_gradient`. With fewer individuals than free coordinates the
+  Hessian is kept.
+- Wald and profile UQ emit an `@info` naming the blocks with `calculate_se = false`,
+  whose estimates are held fixed, so the other standard errors are conditional on them
+  (#532). The `calculate_se` docstrings and the UQ pages say so. Values are unchanged.
+
 ## v0.3.0
 
 ### Breaking

@@ -42,7 +42,10 @@ evaluated.
 - `adtype`: AD backend. Defaults to `AutoForwardDiff()`. Any `adtype` other than
   ForwardDiff or FiniteDiff evaluates the objective serially.
 - `lb`/`ub`: bounds on the transformed scale, or `nothing` to use model-declared bounds.
-- `ignore_model_bounds::Bool = false`: ignore bounds declared in `@fixedEffects`.
+  A plain vector has one entry per fixed-effect coordinate not fixed by `constants`,
+  including auto-frozen ones.
+- `ignore_model_bounds::Bool = false`: ignore bounds declared in `@fixedEffects`
+  (explicit `lb`/`ub` still apply).
 - `precondition::Bool = true`: optimize the scaled offset `z` with
   `θ_transformed = θ0 + s .* z`, so every fit starts at `z = 0` and no coordinate can be
   frozen by an unlucky starting value. `s` is 1 for any coordinate already in log/logit
@@ -1188,7 +1191,8 @@ function _fit_pooled(
         theta_0_untransformed::Union{Nothing, ComponentArray} = nothing,
         store_data_model::Bool = true,
         fit_args::Tuple = (),
-        extra_objective = nothing
+        extra_objective = nothing,
+        freeze_on_data_only::Bool = false
     )
     serialization = _ad_serialization(method.adtype, serialization)
     model = get_model(dm)
@@ -1251,7 +1255,13 @@ function _fit_pooled(
             return Inf
         end
         ll = loglikelihood(dm, θu, ηv; cache = cache, serialization = serialization)
-        return ll == -Inf ? Inf : -ll
+        ll == -Inf && return Inf
+        freeze_on_data_only && return -ll
+        # user terms on a dispersion parameter keep it free; the PooledMap prior does not
+        # (documented constant offset)
+        user = _penalty_value(θu, penalty) +
+            (extra_objective === nothing ? 0.0 : extra_objective(θu))
+        return -ll + user
     end
 
     frozen_dispersion, unfrozen_by_invariance = _pooled_invariance_filter(
@@ -1262,12 +1272,17 @@ function _fit_pooled(
     frozen_unverified = [n for n in part.frozen_unverified if n in frozen_dispersion]
     frozen_collinear = copy(part.frozen_collinear)
 
+    # A plain-vector bound is ordered over the free parameters before the auto-freeze, which
+    # the user cannot predict; the post-freeze length is still accepted.
+    user_lb = _pooled_vector_bound(dm, method.lb, constants)
+    user_ub = _pooled_vector_bound(dm, method.ub, constants)
+
     # ── optimization (with optional post-fit unfreeze-and-continue rounds) ──
     max_rounds = method.refreeze_check === :refit ? 3 : 1
     θ_round_u = θ0_u
     unfrozen_postfit = Symbol[]
     postfit_violations = Symbol[]
-    local sol, θ_hat_t, θ_hat_u, merged_constants
+    local sol, θ_hat_t, θ_hat_u, merged_constants, fit_bounds
     for round in 1:max_rounds
         auto_constants = NamedTuple(
             n => getproperty(θ0_u, n)
@@ -1280,12 +1295,13 @@ function _fit_pooled(
                 "distribution parameters with no likelihood contribution). Add at " *
                 "least one fixed effect in @formulas or @DifferentialEquation."
         )
-        sol, θ_hat_t, θ_hat_u = _pooled_solve(
+        sol, θ_hat_t, θ_hat_u, fit_bounds = _pooled_solve(
             dm, method, θ_round_u, merged_constants,
             penalty, add_term, cache, serialization,
             strategies, re_dist_syms, fe,
             transform, inv_transform;
-            info_bounds = (round == 1) && !isempty(keys(constants))
+            info_bounds = (round == 1) && !isempty(keys(constants)),
+            lb = user_lb, ub = user_ub
         )
         postfit_violations = _pooled_postfit_violations(
             dm, θ_hat_t, inv_transform,
@@ -1343,6 +1359,8 @@ function _fit_pooled(
         probe_failed = part.probe_failed,
     )
 
+    isfinite(sol.objective) ||
+        _warn_nonfinite_fit(dm, θ_hat_u, string(nameof(typeof(method))))
     summary = FitSummary(
         sol.objective, sol.retcode == SciMLBase.ReturnCode.Success,
         FitParameters(θ_hat_t, θ_hat_u), NamedTuple()
@@ -1364,6 +1382,7 @@ function _fit_pooled(
         theta_0_untransformed = theta_0_untransformed,
         store_data_model = store_data_model,
         extra_objective = extra_objective,
+        fit_bounds = fit_bounds,
     )
     return FitResult(
         method, result, summary, diag,
@@ -1378,7 +1397,8 @@ function _pooled_solve(
         dm::DataModel, method, θ_start_u::ComponentArray,
         merged_constants::NamedTuple, penalty::NamedTuple, add_term,
         cache, serialization, strategies, re_dist_syms, fe,
-        transform, inv_transform; info_bounds::Bool = true
+        transform, inv_transform; info_bounds::Bool = true,
+        lb = method.lb, ub = method.ub
     )
     fixed_names = get_names(fe)
     free_names = [n for n in fixed_names if !(n in keys(merged_constants))]
@@ -1434,10 +1454,11 @@ function _pooled_solve(
 
     optf = OptimizationFunction(obj, method.adtype)
     lb, ub, use_bounds, θ0_init = _resolve_optim_bounds(
-        fe, free_names, θ0_free_t, method.optimizer, method.lb, method.ub, merged_constants;
+        fe, free_names, θ0_free_t, method.optimizer, lb, ub, merged_constants;
         ignore_model_bounds = method.ignore_model_bounds, emit_info = info_bounds,
-        method_label = "Pooled", prior_support = method isa PooledMap
+        method_label = string(nameof(typeof(method))), prior_support = method isa PooledMap
     )
+    fit_bounds = _fit_bounds_by_name(fe, free_names, lb, ub, use_bounds, method.ignore_model_bounds)
     z0 = _z_from_θt(θ0_init)
     lb_z = _z_from_θt(lb)
     ub_z = _z_from_θt(ub)
@@ -1457,7 +1478,7 @@ function _pooled_solve(
         setproperty!(θ_hat_t, name, getproperty(θ_hat_t_free, name))
     end
     θ_hat_u = inv_transform(θ_hat_t)
-    return sol, θ_hat_t, θ_hat_u
+    return sol, θ_hat_t, θ_hat_u, fit_bounds
 end
 
 # ─── pooled warm-start initialization (fit_model's pooled_init option) ────────────
@@ -1496,6 +1517,12 @@ function _bound_by_name(dm::DataModel, b, constants::NamedTuple)
     return ComponentArray(v, getaxes(θt))
 end
 
+function _pooled_vector_bound(dm::DataModel, b, constants::NamedTuple)
+    (b isa AbstractVector && !(b isa ComponentArray)) || return b
+    named = _bound_by_name(dm, b, constants)
+    return named === nothing ? b : named
+end
+
 # Resolve fit_model's `pooled_init` option: run a quick Pooled pre-fit and return its
 # untransformed estimate as the starting point for the actual fit. The pre-fit
 # inherits the shared fit keywords from the main call; `fit_options` overrides them.
@@ -1524,6 +1551,10 @@ function _pooled_init_theta(
         serialization = get(kwargs_nt, :serialization, EnsembleThreads()),
         theta_0_untransformed = get(kwargs_nt, :theta_0_untransformed, nothing),
         store_data_model = false,
+        # A penalty on a dispersion parameter would otherwise unfreeze it, and the pooled
+        # data term carries no information on it: the pre-fit drives it towards 0, a
+        # stationary point of the marginal likelihood of the main fit.
+        _freeze_on_data_only = true,
     )
     haskey(kwargs_nt, :rng) && (base = merge(base, (rng = kwargs_nt.rng,)))
     pooled_kwargs = merge(base, fit_options)
@@ -1550,7 +1581,8 @@ function _fit_model(
         serialization::SciMLBase.EnsembleAlgorithm = EnsembleThreads(),
         rng::AbstractRNG = _default_rng(),
         theta_0_untransformed::Union{Nothing, ComponentArray} = nothing,
-        store_data_model::Bool = true
+        store_data_model::Bool = true,
+        _freeze_on_data_only::Bool = false
     )
     re_names = get_re_names(get_random(get_model(dm)))
     isempty(re_names) && error(
@@ -1569,7 +1601,8 @@ function _fit_model(
         theta_0_untransformed = theta_0_untransformed,
         store_data_model = store_data_model,
         fit_args = args,
-        extra_objective = extra_objective
+        extra_objective = extra_objective,
+        freeze_on_data_only = _freeze_on_data_only
     )
 end
 
@@ -1583,7 +1616,8 @@ function _fit_model(
         serialization::SciMLBase.EnsembleAlgorithm = EnsembleThreads(),
         rng::AbstractRNG = _default_rng(),
         theta_0_untransformed::Union{Nothing, ComponentArray} = nothing,
-        store_data_model::Bool = true
+        store_data_model::Bool = true,
+        _freeze_on_data_only::Bool = false
     )
     re_names = get_re_names(get_random(get_model(dm)))
     isempty(re_names) && error(
@@ -1612,6 +1646,7 @@ function _fit_model(
         theta_0_untransformed = theta_0_untransformed,
         store_data_model = store_data_model,
         fit_args = args,
-        extra_objective = extra_objective
+        extra_objective = extra_objective,
+        freeze_on_data_only = _freeze_on_data_only
     )
 end

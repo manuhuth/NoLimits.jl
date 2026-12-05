@@ -1123,6 +1123,7 @@ function _fit_model(
         fe, free_names, θt_free, method.optimizer, method.lb, method.ub, constants;
         ignore_model_bounds = method.ignore_model_bounds, method_label = "VEM"
     )
+    fit_bounds = _fit_bounds_by_name(fe, free_names, lb, ub, use_bounds, method.ignore_model_bounds)
     x0[1:p] .= collect(Float64, θ0_init)
     θu0 = θu_of(view(x0, 1:p))
     ξs = _VEMDraws[]
@@ -1666,6 +1667,8 @@ function _fit_model(
     # stops at MaxIters on an ELBO plateau in 10/10 starts although the refinement converged)
     converged = (refined ? refine_ok : sol.retcode == SciMLBase.ReturnCode.Success) &&
         isfinite(objective)
+    isfinite(objective) ||
+        _warn_nonfinite_fit(dm, θ_hat_u, string(nameof(typeof(method))))
     q_params = [
         begin
                 bi = keep[k]
@@ -1712,7 +1715,7 @@ function _fit_model(
     result = FrequentistREResult(sol, objective, niter, raw, notes, eb_modes)
     return FitResult(
         method, result, summary, diagnostics, store_data_model ? dm : nothing, args,
-        _with_data_fingerprint(fit_kwargs, dm, store_data_model)
+        _with_data_fingerprint(merge(fit_kwargs, (; fit_bounds = fit_bounds)), dm, store_data_model)
     )
 end
 

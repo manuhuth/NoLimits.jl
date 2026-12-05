@@ -62,7 +62,15 @@ end
     IdentifiabilityReport{U, T, S}
 
 Result of [`identifiability_report`](@ref). Contains the Hessian of the objective at the
-evaluation point, its spectral decomposition, and a local identifiability verdict.
+evaluation point, the spectral decomposition of the matrix the verdict is based on, and a
+local identifiability verdict.
+
+At a stationary point of the objective the verdict uses the Hessian. Away from one (the
+default `at = :start`, or a custom point) the Hessian also carries a residual-weighted
+curvature term that can fill a non-identifiable direction, so the verdict uses an
+information matrix valid there instead: the sum of the outer products of the
+per-individual scores (per-batch for `Laplace`/`FOCEI`), plus the Hessian of the prior,
+`penalty` and `extra_objective` terms. `settings.information` names the matrix used.
 
 Fields:
 - `method::Symbol`: estimation method used (`:mle`, `:map`, `:laplace`, or `:focei`).
@@ -75,17 +83,26 @@ Fields:
 - `free_parameters::Vector{Symbol}`: names of the free (non-constant) parameters.
 - `hessian::Matrix{Float64}`: Hessian of the objective on the transformed scale.
 - `singular_values`, `eigenvalues`: spectral decomposition of the correlation-scaled
-  Hessian `D^-1/2 H D^-1/2` with `D = |diag(H)|`, so that rank and conditioning do not
-  depend on the units of the parameters.
-- `rank::Int`, `nullity::Int`: numerical rank and null-space dimension.
+  matrix `D^-1/2 M D^-1/2` with `D = |diag(M)|`, so that rank and conditioning do not
+  depend on the units of the parameters. `M` is the Hessian at a stationary point and
+  the information matrix otherwise (see above).
+- `rank::Int`, `nullity::Int`: numerical rank and null-space dimension. Only eigenvalues
+  above the tolerance count towards the rank; a negative eigenvalue counts as a null
+  direction.
 - `tolerance::Float64`: tolerance used for rank determination.
 - `condition_number::Float64`: ratio of the largest to smallest singular value of the
-  scaled Hessian. The condition number of the unscaled Hessian is
-  `settings.raw_condition_number`.
-- `locally_identifiable::Bool`: `true` if the Hessian has full rank (nullity = 0).
+  scaled matrix, `Inf` when the rank is not full. The condition number of the unscaled
+  Hessian is `settings.raw_condition_number`.
+- `locally_identifiable::Bool`: `true` if the matrix has full rank (nullity = 0).
+- `positive_definite::Bool`: `true` if the scaled Hessian of the objective is positive
+  definite at the point. It is `false` at a saddle point and typically away from a
+  minimum.
 - `null_directions::Vector{NullDirection}`: directions of non-identifiability.
 - `random_effect_information::Vector{RandomEffectInformation}`: per-batch RE information.
-- `settings::S`: NamedTuple of the tolerances and backend settings used.
+- `settings::S`: NamedTuple of the tolerances and backend settings used, and
+  `information` (`:hessian` or `:score_outer_product`), `stationary::Bool` and
+  `scaled_gradient` (the largest `|g_j| / sqrt(|H_jj|)`, a Newton step in standard-error
+  units) of the stationarity check.
 """
 struct IdentifiabilityReport{U, T, S}
     method::Symbol
@@ -102,6 +119,7 @@ struct IdentifiabilityReport{U, T, S}
     tolerance::Float64
     condition_number::Float64
     locally_identifiable::Bool
+    positive_definite::Bool
     null_directions::Vector{NullDirection}
     random_effect_information::Vector{RandomEffectInformation}
     settings::S
@@ -284,15 +302,16 @@ function _build_null_directions(
         d::AbstractVector = ones(size(H, 1))
     )
     size(H, 1) == 0 && return NullDirection[]
-    F = svd(H)
+    # eigenvectors, so that a negative-curvature direction is reported, not counted as rank
+    F = eigen(Symmetric(Matrix{Float64}(H)))
     out = NullDirection[]
-    for i in eachindex(F.S)
-        F.S[i] > tol && continue
+    for i in eachindex(F.values)
+        F.values[i] > tol && continue
         # back from the scaled coordinates of `H = D^-1/2 Hraw D^-1/2`
-        v = Vector{Float64}(F.V[:, i] ./ d)
+        v = Vector{Float64}(F.vectors[:, i] ./ d)
         v ./= norm(v)
         load = _null_loadings(v, free_names, ranges)
-        push!(out, NullDirection(Float64(F.S[i]), v, load))
+        push!(out, NullDirection(abs(Float64(F.values[i])), v, load))
     end
     return out
 end
@@ -534,8 +553,48 @@ function _build_no_re_objective(
             return _gradient_fd_from_obj(obj_only, xv)
         end
     end
+    # Per-individual scores of the data term (columns) and the terms outside it, for the
+    # information matrix away from a stationary point (#516).
+    ll_cache_1 = ll_cache isa AbstractVector ? ll_cache[1] : ll_cache
+    score_fun = function (x)
+        xv = Float64.(collect(x))
+        n_ind = length(get_individuals(dm))
+        S = Matrix{Float64}(undef, length(xv), n_ind)
+        for i in 1:n_ind
+            w = _ind_weight(dm, i)
+            if iszero(w)
+                S[:, i] .= 0.0
+                continue
+            end
+            f_i = function (z)
+                θu = _ident_theta_u(prep, z)
+                ll = _loglikelihood_individual(dm, i, θu, ComponentArray(), ll_cache_1)
+                return ll == -Inf ? oftype(ll, Inf) : -w * ll
+            end
+            S[:, i] .= try
+                ForwardDiff.gradient(f_i, xv)
+            catch
+                _gradient_fd_from_obj(f_i, xv)
+            end
+        end
+        return S
+    end
+    nondata_fun = function (x)
+        θu = _ident_theta_u(prep, x)
+        v = zero(eltype(θu))
+        has_prior && (v -= logprior(fe, θu))
+        has_penalty && (v += _penalty_value(θu, penalty))
+        extra_objective === nothing || (v += extra_objective(θu))
+        return v
+    end
     objective_symbol = method isa MAP ? :posterior : :likelihood
-    return obj_only, grad_fun, objective_symbol, RandomEffectInformation[]
+    return obj_only, grad_fun, objective_symbol, RandomEffectInformation[], score_fun, nondata_fun
+end
+
+function _ident_theta_u(prep, x)
+    θt_free = ComponentArray(x, prep.axs_free)
+    θt_full = _merge_full_theta(prep.θ_const_t, prep.axs_full, θt_free, prep.free_names)
+    return prep.inv_transform(θt_full)
 end
 
 function _build_laplace_objective(
@@ -606,6 +665,43 @@ function _build_laplace_objective(
 
     obj_only = x -> eval_obj_grad(x)[1]
     grad_fun = x -> eval_obj_grad(x)[2]
+    # Per-batch marginal scores (columns), each batch solved on its own as in the Wald
+    # sandwich, and the penalty/extra_objective terms (#516).
+    score_fun = function (x)
+        xv = Float64.(collect(x))
+        θu = _ident_theta_u(prep, xv)
+        θt_full = _merge_full_theta(prep.θ_const_t, prep.axs_full, ComponentArray(xv, prep.axs_free), prep.free_names)
+        S = Matrix{Float64}(undef, length(xv), length(batch_infos))
+        for (bi, info) in enumerate(batch_infos)
+            obj_b, grad_u, _ = _laplace_objective_and_grad(
+                dm, REBatchInfo[info], θu, const_cache, ll_cache, _init_laplace_eval_cache(1, Float64);
+                inner = inner_opts,
+                hessian = method.hessian,
+                cache_opts = cache_opts,
+                multistart = multistart_opts,
+                rng = Random.Xoshiro(seed + UInt64(bi)),
+                serialization = serialization,
+                hmode = hmode
+            )
+            if !isfinite(obj_b)
+                S[:, bi] .= NaN
+                continue
+            end
+            grad_t = apply_inv_jacobian_T(prep.inv_transform, θt_full, grad_u)
+            for (n, r) in zip(prep.free_names, prep.ranges)
+                g_n = getproperty(grad_t, n)
+                S[r, bi] .= g_n isa Number ? g_n : vec(collect(g_n))
+            end
+        end
+        return S
+    end
+    nondata_fun = function (x)
+        θu = _ident_theta_u(prep, x)
+        v = zero(eltype(θu))
+        has_penalty && (v += _penalty_value(θu, penalty))
+        extra_objective === nothing || (v += extra_objective(θu))
+        return v
+    end
     objective_symbol = :laplace_likelihood
     re_info_fun = x -> begin
         θt_free = ComponentArray(x, prep.axs_free)
@@ -616,7 +712,7 @@ function _build_laplace_objective(
             ebe_cache, seed; atol = atol, rtol = rtol
         )
     end
-    return obj_only, grad_fun, objective_symbol, re_info_fun
+    return obj_only, grad_fun, objective_symbol, re_info_fun, score_fun, nondata_fun
 end
 
 function _compute_hessian(
@@ -637,6 +733,73 @@ function _compute_hessian(
         )
     end
     error("Unknown hessian_backend $(backend). Use :auto, :forwarddiff, or :fd_gradient.")
+end
+
+# A point counts as stationary when no coordinate's Newton step exceeds this many standard
+# errors (#516).
+const _IDENT_STATIONARY_TOL = 0.1
+
+# Largest |g_j| / sqrt(|H_jj|), the Newton step of coordinate j in standard-error units
+# when correlations are ignored. Inf for a non-finite gradient.
+function _ident_scaled_gradient(g::AbstractVector, H::AbstractMatrix)
+    isempty(g) && return 0.0
+    all(isfinite, g) || return Inf
+    d = abs.(diag(H))
+    floor = 1.0e-8 * max(maximum(x -> isfinite(x) ? x : 0.0, d), eps())
+    return maximum(abs.(g) ./ sqrt.(max.(d, floor)))
+end
+
+# The matrix the verdict is based on: the Hessian at a stationary point; otherwise the
+# score outer product plus the Hessian of the non-data terms, which is a valid information
+# matrix at any point. With fewer units than free coordinates the outer product cannot
+# have full rank, so the Hessian is kept and only its positive eigenvalues count.
+function _ident_information(H, x0, stationary::Bool, scaled_grad, score_fun, nondata_fun)
+    stationary && return H, :hessian
+    p = length(x0)
+    S = score_fun === nothing ? nothing : score_fun(x0)
+    Hn = nondata_fun === nothing ? zeros(p, p) : try
+            Float64.(ForwardDiff.hessian(nondata_fun, x0))
+    catch
+            fill(NaN, p, p)
+    end
+    usable = S !== nothing && size(S, 2) >= p && all(isfinite, S) && all(isfinite, Hn)
+    head = "identifiability_report: the evaluation point is not a stationary point of the objective (largest gradient entry $(round(scaled_grad; sigdigits = 3)) standard errors), so its Hessian does not measure information there."
+    if !usable
+        @warn head * " The score outer product is not available ($(S === nothing ? "no scores" : size(S, 2) < p ? "$(size(S, 2)) individual(s) or batch(es) for $(p) free coordinate(s)" : "non-finite scores")), so the verdict uses the Hessian and counts only its positive eigenvalues. Evaluate at a fitted optimum (at = :fit) for a reliable verdict."
+        return H, :hessian
+    end
+    @warn head * " The verdict uses the outer product of the per-individual scores (per batch for Laplace/FOCEI) instead. Evaluate at a fitted optimum (at = :fit) for the Hessian-based verdict."
+    M = S * S' .+ Hn
+    return 0.5 .* (M .+ M'), :score_outer_product
+end
+
+# Option checks with the fit-time validators; invalid input is an ArgumentError (#507).
+function _validate_ident_options(dm, fe, at, constants, penalty, fd_abs_step, fd_rel_step, fd_max_tries)
+    for (name, v) in (("fd_abs_step", fd_abs_step), ("fd_rel_step", fd_rel_step))
+        (isfinite(v) && v > 0) || throw(
+            ArgumentError("identifiability_report: $(name) must be finite and > 0. Got $(v).")
+        )
+    end
+    fd_max_tries >= 1 || throw(
+        ArgumentError("identifiability_report: fd_max_tries must be >= 1. Got $(fd_max_tries).")
+    )
+    _rethrow_as_argerror("identifiability_report") do
+        _validate_constants_penalty(fe, constants, penalty)
+        at isa ComponentArray || return nothing
+        θ0 = get_θ0_untransformed(fe)
+        for n in get_names(fe)
+            hasproperty(at, n) || error("at is missing fixed effect $(n).")
+            ref, v = getproperty(θ0, n), getproperty(at, n)
+            ok = ref isa Number ? v isa Real : (v isa AbstractArray && length(v) == length(ref))
+            ok || error(
+                "at.$(n) must match the declared parameter: expected " *
+                    (ref isa Number ? "a real number" : "$(length(ref)) values (size $(size(ref)))") *
+                    ", got $(repr(v))."
+            )
+        end
+        _validate_theta_override(dm, at, "at"; check_bounds = false)
+    end
+    return nothing
 end
 
 function _identifiability_report(
@@ -661,6 +824,7 @@ function _identifiability_report(
         fd_max_tries::Int = 8
     )
     fe = get_fixed(get_model(dm))
+    _validate_ident_options(dm, fe, at, constants, penalty, fd_abs_step, fd_rel_step, fd_max_tries)
     θ_at_u, at_sym = _select_point(fe, at, fit_point)
     prep = _prepare_ident_point(fe, θ_at_u, constants)
 
@@ -669,10 +833,12 @@ function _identifiability_report(
     objective_symbol = :likelihood
     re_info = RandomEffectInformation[]
     re_info_fun = x -> RandomEffectInformation[]
+    score_fun = nothing
+    nondata_fun = nothing
     default_backend = :forwarddiff
 
     if method isa MLE || method isa MAP
-        obj_only, grad_fun, objective_symbol, re_info = _build_no_re_objective(
+        obj_only, grad_fun, objective_symbol, re_info, score_fun, nondata_fun = _build_no_re_objective(
             dm, method, prep, fe;
             penalty = penalty,
             extra_objective = extra_objective,
@@ -682,7 +848,7 @@ function _identifiability_report(
         )
         default_backend = :forwarddiff
     else
-        obj_only, grad_fun, objective_symbol, re_info_fun = _build_laplace_objective(
+        obj_only, grad_fun, objective_symbol, re_info_fun, score_fun, nondata_fun = _build_laplace_objective(
             dm, method, prep, fe;
             constants_re = constants_re,
             penalty = penalty,
@@ -728,13 +894,26 @@ function _identifiability_report(
     end
 
     Hsym = 0.5 .* (H .+ H')
-    dscale, Hs = _corr_scale(Hsym)
+    _, Hs_obj = _corr_scale(Hsym)
+    svals_h = svdvals(Hs_obj)
+    positive_definite = all(>(_svd_tol(svals_h, atol, rtol)), eigvals(Symmetric(Hs_obj)))
+
+    # Away from a stationary point the Hessian adds a residual-weighted curvature term that
+    # can fill a non-identifiable direction (#516); use an information matrix there.
+    scaled_grad = _ident_scaled_gradient(grad_fun(x0), Hsym)
+    stationary = scaled_grad <= _IDENT_STATIONARY_TOL
+    M, information = _ident_information(
+        Hsym, x0, stationary, scaled_grad, score_fun, nondata_fun
+    )
+
+    dscale, Hs = _corr_scale(M)
     svals = svdvals(Hs)
     eigs = eigvals(Symmetric(Hs))
     tol = _svd_tol(svals, atol, rtol)
-    rank = count(>(tol), svals)
-    nullity = length(svals) - rank
-    cond = _condition_number_from_svals(svals, tol)
+    # a negative eigenvalue is no information
+    rank = count(>(tol), eigs)
+    nullity = length(eigs) - rank
+    cond = nullity > 0 ? Inf : _condition_number_from_svals(svals, tol)
     null_dirs = _build_null_directions(Hs, prep.free_names, prep.ranges, tol, dscale)
     svals_raw = svdvals(Hsym)
     raw_cond = isempty(svals_raw) ? 1.0 : svals_raw[1] / svals_raw[end]
@@ -752,6 +931,9 @@ function _identifiability_report(
         fd_max_tries = fd_max_tries,
         serialization = serialization,
         raw_condition_number = Float64(raw_cond),
+        information = information,
+        stationary = stationary,
+        scaled_gradient = Float64(scaled_grad),
     )
 
     return IdentifiabilityReport(
@@ -769,6 +951,7 @@ function _identifiability_report(
         tol,
         cond,
         locally_identifiable,
+        positive_definite,
         null_dirs,
         re_info,
         settings
@@ -792,6 +975,20 @@ at a specified parameter point and checking its rank.
 When called with a `DataModel`, the starting values from the model definition are used by
 default (`at=:start`). When called with a `FitResult`, the fitted parameter estimates are
 used by default (`at=:fit`).
+
+The Hessian measures information only at a stationary point of the objective. When some
+gradient entry exceeds 0.1 standard errors (`|g_j| / sqrt(|H_jj|)`), as at the default
+`at = :start`, a warning is emitted and the verdict uses the sum of the outer products of
+the per-individual scores (per-batch marginal scores for `Laplace`/`FOCEI`) plus the
+Hessian of the prior, `penalty` and `extra_objective` terms. This information matrix is
+valid at any point, and a structurally non-identifiable direction is in its null space.
+With fewer individuals (batches) than free coordinates it cannot have full rank, so the
+Hessian is kept and the warning says so. In both cases only eigenvalues above the
+tolerance count towards the rank, so a negative-curvature direction is reported as a null
+direction, and `positive_definite` tells whether the Hessian is positive definite.
+
+Invalid `constants`, `penalty`, `at` or finite-difference options raise an
+`ArgumentError`.
 
 # Keyword Arguments
 - `method::Union{Symbol, FittingMethod} = :auto`: estimation method whose objective is

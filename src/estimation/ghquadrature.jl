@@ -692,6 +692,7 @@ function _fit_model_scalar(
         fe, free_names, θ0_free_t, method.optimizer, method.lb, method.ub, constants;
         ignore_model_bounds = method.ignore_model_bounds, method_label = "GHQuadrature"
     )
+    fit_bounds = _fit_bounds_by_name(fe, free_names, lb, ub, use_bounds, method.ignore_model_bounds)
 
     z0 = _z_from_θt(θ0_init)
     # Start repair (as in Laplace/SAEM): a start with a non-finite objective (e.g. an RE
@@ -820,7 +821,7 @@ function _fit_model_scalar(
     return FitResult(
         method, result, summary, diagnostics,
         store_data_model ? dm : nothing, args,
-        _with_data_fingerprint(fit_kwargs, dm, store_data_model)
+        _with_data_fingerprint(merge(fit_kwargs, (; fit_bounds = fit_bounds)), dm, store_data_model)
     )
 end
 
