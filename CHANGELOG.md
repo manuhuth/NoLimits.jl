@@ -195,6 +195,11 @@ This release changes the plotting API without deprecation paths:
   the continuous-time families use the Padé path instead of `expv` while Enzyme
   differentiates. Outside Enzyme the continuous-time propagation is unchanged (#539).
 
+- `SklarDist` outcomes with discrete margins: BB3, BB6 and BB7 copulas evaluate their cdf
+  and cell integrand in log space, and `IndependentCopula` uses the product of the margin
+  pmfs. Cells of these copulas were `-Inf` or inaccurate (up to the leading digit) for
+  strong dependence or in the upper tails (#508).
+
 ## v0.3.0
 
 ### Breaking
