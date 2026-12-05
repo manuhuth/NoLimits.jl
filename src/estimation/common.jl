@@ -4025,6 +4025,51 @@ function _row_random_effects_fill(
     return ComponentArray(vals, tmpl.axs)
 end
 
+# Flat positions in `η_ind` of each row's η (column `r` for row `r`), in the layout of
+# `_row_random_effects_fill`. Built once per call with one dynamic step per RE, so the
+# row loops gather η by index instead of re-selecting it through `Symbol` lookups (#529).
+function _row_re_index_map(
+        dm::DataModel, idx::Int, η_ind::ComponentArray, tmpl::_RowREFill, n_rows::Int
+    )
+    re_names = get_re_names(get_random(get_model(dm)))
+    ind = get_individuals(dm)[idx]
+    info = get_re_group_info(dm).index_by_individual
+    pos_ca = ComponentArray(collect(1:length(η_ind)), getaxes(η_ind))
+    row_map = Matrix{Int}(undef, tmpl.len, n_rows)
+    p = 1
+    for re in re_names
+        nlevels = length(getfield(get_re_groups(ind), re))
+        positions = nlevels <= 1 ? nothing : getfield(info, re).unique_pos_obs[idx]
+        p = _row_re_index_fill!(row_map, p, getproperty(pos_ca, re), positions)
+    end
+    return row_map
+end
+
+function _row_re_index_fill!(row_map::Matrix{Int}, p::Int, blk, positions)
+    width = 0
+    for r in axes(row_map, 2)
+        sel = positions === nothing ? blk : blk[positions[r]]
+        if sel isa Number
+            row_map[p, r] = sel
+            width = 1
+        else
+            for k in eachindex(sel)
+                row_map[p + k - 1, r] = sel[k]
+            end
+            width = length(sel)
+        end
+    end
+    return p + width
+end
+
+@inline function _row_re_gather(η_ind::ComponentArray, axs, row_map::Matrix{Int}, r::Int)
+    vals = Vector{eltype(η_ind)}(undef, size(row_map, 1))
+    @inbounds for k in axes(row_map, 1)
+        vals[k] = η_ind[row_map[k, r]]
+    end
+    return ComponentArray(vals, axs)
+end
+
 mutable struct _LLCache{H, M, S, A, O, K, P, V, SA, DT, EC, SL}
     helpers::H
     model_funs::M
@@ -5156,53 +5201,45 @@ function _loglikelihood_individual_rowwise(
     isempty(obs_rows) && return zero(T_el)
     const_cov = get_const_cov(ind)
     obs_series = get_obs(get_series(ind))
-    obs_cols = get_obs_cols(dm)
     vary_cache = cache.vary_cache === nothing ? nothing : cache.vary_cache[idx]
-    t_obs = vary_cache === nothing ? _get_col(get_df(dm), get_time_col(dm))[obs_rows] :
-        nothing
-    # `_row_re_template` derives its axes from the deliberately-boxing
-    # `_row_random_effects_at`, so `row_tmpl` is statically `_RowREFill{Any}`.
-    # Pass it into the row loop behind a function barrier (`tmpl::TM` type
-    # parameter) so the axes become concrete there: `_row_random_effects_fill`
-    # then returns a concrete ComponentVector and the formulas/logpdf calls
-    # dispatch statically — mirroring the `_ll_rows_obs` fast path. (Without the
-    # barrier every per-row `calculate_formulas_obs`/`getproperty`/`logpdf` boxed
-    # through `Any`.)
+    vrows = vary_cache !== nothing ? vary_cache :
+        _build_vary_cache_individual(
+            get_vary(get_series(ind)), get_dyn(get_series(ind)),
+            _get_col(get_df(dm), get_time_col(dm))[obs_rows], length(obs_rows)
+        )
+    # The template axes come from a boxing path, once per call; behind the barrier below
+    # they are concrete, and each row's η is gathered by index from `row_map`.
     row_tmpl = _row_re_template(dm, idx, 1, η_ind; obs_only = true)
-    # The rowwise row loop still boxes through the `_RowREFill{Any}` template axes
-    # (concrete axes would need a type-stable runtime-keyed ComponentArray), so its
-    # result is inferred `Any`. `convert` pins it to `T_el`, collapsing
-    # `_loglikelihood_individual`'s branch union to a concrete type so callers stop
-    # boxing the LL. AD-safe (identity under ForwardDiff/Enzyme when already `T_el`).
+    row_map = _row_re_index_map(dm, idx, η_ind, row_tmpl, length(obs_rows))
+    sol_acc = sol_accessors === nothing ? NamedTuple() : sol_accessors
+    # `convert` pins the result to `T_el` (AD-safe, identity when already `T_el`).
     return convert(
         T_el,
         _ll_rows_obs_rowwise(
-            dm, idx, model, θ, η_ind, cache,
-            sol_accessors, const_cov, obs_series, obs_cols, vary_cache, ind, t_obs,
-            row_tmpl, T_el
+            dm, idx, θ, η_ind, cache, sol_accessors, model, model.formulas.obs,
+            sol_acc, const_cov, obs_series, vrows, row_tmpl.axs, row_map, T_el
         )
     )::T_el
 end
 
-# Row loop of `_loglikelihood_individual_rowwise` behind a function barrier: with
-# `tmpl::TM` arriving as a concrete type parameter the per-row η ComponentVector is
-# concrete, so the formulas RGF call, observation field accesses, and logpdf
-# evaluations dispatch statically (same role as `_ll_rows_obs`, but with per-row η
-# re-selection retained). HMM-free fast path; the first HMM-producing row hands the
-# remainder to `_loglikelihood_rows_hmm`.
+# Row loop of `_loglikelihood_individual_rowwise` behind a function barrier: every
+# argument arrives concretely typed, so the per-row preDE, formulas and logpdf calls
+# dispatch statically (as in `_ll_rows_obs`, with the per-row η). HMM-free fast path;
+# the first HMM-producing row hands the remainder to `_loglikelihood_rows_hmm`.
 function _ll_rows_obs_rowwise(
-        dm::DataModel, idx::Int, model::M, θ, η_ind,
-        cache::_LLCache, sol_accessors, const_cov::CC, obs_series::OS, obs_cols,
-        vary_cache, ind, t_obs, tmpl::TM, ::Type{T}
-    ) where {M, CC, OS, TM, T}
-    obs_rows = get_obs_rows(get_row_groups(dm))[idx]
+        dm::DataModel, idx::Int, θ, η_ind, cache::_LLCache, sol_accessors, model::M,
+        obs_f::F, sol_acc::SA, const_cov::CC, obs_series::OS, vrows::Vector{V}, axs::AX,
+        row_map::Matrix{Int}, ::Type{T}
+    ) where {M, F, SA, CC, OS, V, AX, T}
     ll = zero(T)
-    for i in eachindex(obs_rows)
-        vary = vary_cache === nothing ? _varying_at(dm, ind, i, t_obs) : vary_cache[i]
-        η_row = _row_random_effects_fill(dm, idx, i, η_ind, tmpl; obs_only = true)
-        obs = sol_accessors === nothing ?
-            calculate_formulas_obs(model, θ, η_row, const_cov, vary) :
-            calculate_formulas_obs(model, θ, η_row, const_cov, vary, sol_accessors)
+    for i in eachindex(vrows)
+        η_row = _row_re_gather(η_ind, axs, row_map, i)
+        pre = calculate_prede(model, θ, η_row, const_cov)
+        ctx = (;
+            fixed_effects = θ, random_effects = η_row, prede = pre,
+            helpers = cache.helpers, model_funs = cache.model_funs,
+        )
+        obs = obs_f(ctx, sol_acc, const_cov, vrows[i])
         if _row_has_hmm_dist(obs, obs_series)
             ll_hmm = _loglikelihood_rows_hmm(dm, idx, θ, η_ind, cache, sol_accessors, i)
             isfinite(ll_hmm) || return T(-Inf)
