@@ -155,6 +155,14 @@ This release changes the plotting API without deprecation paths:
   observation, for example in new data, hold `missing`. This applies to every
   `re_mode` and to MCMC/VI fits (#383).
 
+- `compute_shrinkage` (and `plot_shrinkage`) standardise each random-effect residual by
+  the standard deviation of its own level when that standard deviation differs between
+  levels (a covariate in the scale, or in the mean of a family such as `Gamma`):
+  shrinkage = 1 - SD(η_i / ω_i). Before, the residuals were divided by the SD of the last
+  level visited, so the value depended on the order of the individuals. Values for a
+  common SD are unchanged. In the heterogeneous case `sigma` is `NaN` and `eta_std` is
+  SD(η_i / ω_i), so `shrinkage = 1 - eta_std / sigma` no longer holds there (#528).
+
 ## v0.3.0
 
 ### Breaking

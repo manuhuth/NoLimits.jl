@@ -152,6 +152,50 @@ end
     @test NL.compute_shrinkage(res_c).η_id.eta_std ≈ sd
 end
 
+@testset "Shrinkage standardises per level for a level-dependent RE SD (#528)" begin
+    model = @Model begin
+        @fixedEffects begin
+            a = RealNumber(1.0)
+            ω = RealNumber(0.3; scale = :log)
+            σ = RealNumber(0.3; scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+            w = ConstantCovariate(; constant_on = :ID)
+        end
+        @randomEffects begin
+            η = RandomEffect(Normal(a, ω * w); column = :ID)
+        end
+        @formulas begin
+            y ~ Normal(η, σ)
+        end
+    end
+    rng = Xoshiro(2024)
+    ws = [0.5, 0.5, 2.0, 2.0, 0.5, 2.0, 0.5, 2.0]
+    df = DataFrame(ID = repeat(1:8, inner = 3), t = repeat([1.0, 2.0, 3.0], 8), w = repeat(ws, inner = 3))
+    ηs = 1.0 .+ 0.3 .* ws .* randn(rng, 8)
+    df.y = ηs[df.ID] .+ 0.3 .* randn(rng, nrow(df))
+    dm = DataModel(model, df; primary_id = :ID, time_col = :t)
+    res = fit_model(dm, NL.Laplace(; optim_kwargs = (maxiters = 30,)))
+
+    # Same rows, subjects with w = 0.5 last: the value must not depend on the order.
+    dfB = df[vcat(findall(==(2.0), df.w), findall(==(0.5), df.w)), :]
+    dmB = DataModel(model, dfB; primary_id = :ID, time_col = :t)
+    sh = NL.compute_shrinkage(res).η
+    shB = NL.compute_shrinkage(res; dm = dmB).η
+    @test sh.shrinkage ≈ shB.shrinkage
+    @test isnan(sh.sigma) && isnan(shB.sigma)
+
+    θ = NL.get_params(res; scale = :untransformed)
+    re = NL.get_random_effects(res).η
+    wmap = Dict(r.ID => r.w for r in eachrow(unique(df[:, [:ID, :w]])))
+    z = (Float64.(re[!, 2]) .- θ.a) ./ [θ.ω * wmap[id] for id in re[!, 1]]
+    m = sum(z) / length(z)
+    sd = sqrt(sum(abs2, z .- m) / (length(z) - 1))
+    @test sh.eta_std ≈ sd
+    @test sh.shrinkage ≈ 1.0 - sd
+end
+
 @testset "predict uses each new subject's covariate-dependent RE prior (F13)" begin
     # η ~ Normal(b * Age, 0.5): the population value of a new subject is a + b * Age.
     res = fx_recov_laplace()

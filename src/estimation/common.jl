@@ -5950,14 +5950,18 @@ end
 
 Compute eta shrinkage for every scalar random effect in the fitted model.
 
-Shrinkage is defined as `1 - SD(eta) / omega`, where `eta_i = f(EBE_i) - mu_i` is the
-individual-level random-effect residual, `mu_i` is the covariate-adjusted population mean
-for individual `i`, and `omega` is the estimated standard deviation of the RE distribution.
+Shrinkage is defined as `1 - SD(eta_i / omega_i)`, where `eta_i = f(EBE_i) - mu_i` is the
+level-wise random-effect residual, `mu_i` is the covariate-adjusted population mean of
+level `i`, and `omega_i` is the standard deviation of the RE distribution of that level.
+When `omega_i = omega` is common to all levels this is the usual `1 - SD(eta) / omega`.
+When the standard deviation differs between levels (a covariate in the scale, or a
+covariate in the mean of a non location-scale family such as `Gamma`), the residuals are
+standardised per level, so the value does not depend on the order of the individuals.
 For `LogNormal` random effects the transformation is `f(x) = log(x)`; for `LogitNormal`
-it is `f(x) = logit(x)` (with `mu_i` and `omega` the parameters of the underlying normal);
-for `Normal` it is the identity; for all other univariate distributions the linear
-deviation from the population mean is used. Random effects whose distribution has no
-analytic mean/standard deviation (e.g. `NormalizingPlanarFlow`) are omitted from the
+it is `f(x) = logit(x)` (with `mu_i` and `omega_i` the parameters of the underlying
+normal); for `Normal` it is the identity; for all other univariate distributions the
+linear deviation from the population mean is used. Random effects whose distribution has
+no analytic mean/standard deviation (e.g. `NormalizingPlanarFlow`) are omitted from the
 result with a warning.
 
 Levels whose individuals all have weight `0` (batch or likelihood weights) are left out:
@@ -5973,8 +5977,12 @@ individual estimates.
 - `constants_re::NamedTuple = NamedTuple()`: random effects fixed at given values.
 
 # Returns
-A `NamedTuple` mapping each RE name to a `NamedTuple` with fields
-`shrinkage`, `eta_std`, and `sigma`.
+A `NamedTuple` mapping each RE name to a `NamedTuple` with fields `shrinkage`,
+`eta_std`, and `sigma`. For a common standard deviation, `sigma = omega`,
+`eta_std = SD(eta)` and `shrinkage = 1 - eta_std / sigma`. When the standard deviation
+differs between levels there is no single `omega`: then `sigma = NaN`,
+`eta_std = SD(eta_i / omega_i)` and `shrinkage = 1 - eta_std`, so the identity
+`shrinkage = 1 - eta_std / sigma` does not hold in that case.
 """
 function compute_shrinkage(
         res::FitResult;
@@ -6011,7 +6019,7 @@ function compute_shrinkage(
         wsum = weighted ? _re_level_weight_sums(dm_use, re) : nothing
 
         etas = Float64[]
-        sigma = NaN
+        sigmas = Float64[]
         valid = true
 
         for i in eachindex(levels)
@@ -6025,19 +6033,20 @@ function compute_shrinkage(
             dist_i = getfield(dists, re)
 
             local eta_i::Float64
+            local sigma_i::Float64
             if dist_i isa LogNormal
                 eta_i = log(ebe) - dist_i.μ
-                sigma = dist_i.σ
+                sigma_i = dist_i.σ
             elseif dist_i isa Normal
                 eta_i = ebe - dist_i.μ
-                sigma = dist_i.σ
+                sigma_i = dist_i.σ
             elseif dist_i isa LogitNormal
                 eta_i = log(ebe / (1 - ebe)) - dist_i.μ
-                sigma = dist_i.σ
+                sigma_i = dist_i.σ
             elseif dist_i isa UnivariateDistribution &&
                     (moments = _shrinkage_moments(dist_i)) !== nothing
                 eta_i = ebe - moments[1]
-                sigma = moments[2]
+                sigma_i = moments[2]
             else
                 # No analytic mean/std (e.g. NormalizingPlanarFlow): shrinkage undefined.
                 @warn "compute_shrinkage: skipping random effect $re; " *
@@ -6046,12 +6055,20 @@ function compute_shrinkage(
                 break
             end
             push!(etas, eta_i)
+            push!(sigmas, sigma_i)
         end
 
-        valid && !isempty(etas) && isfinite(sigma) && sigma > 0 || continue
-        eta_s = std(etas)
-        shrink = 1.0 - eta_s / sigma
-        push!(pairs, re => (; shrinkage = shrink, eta_std = eta_s, sigma = sigma))
+        valid && !isempty(etas) && all(s -> isfinite(s) && s > 0, sigmas) || continue
+        sigma1 = sigmas[1]
+        if all(s -> isapprox(s, sigma1; rtol = 1.0e-10), sigmas)
+            eta_s = std(etas)
+            shrink = 1.0 - eta_s / sigma1
+            push!(pairs, re => (; shrinkage = shrink, eta_std = eta_s, sigma = sigma1))
+        else
+            # No single omega: standardise per level (#528).
+            eta_s = std(etas ./ sigmas)
+            push!(pairs, re => (; shrinkage = 1.0 - eta_s, eta_std = eta_s, sigma = NaN))
+        end
     end
     return NamedTuple(pairs)
 end
