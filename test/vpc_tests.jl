@@ -42,11 +42,13 @@ using Turing
     η_vec = NoLimits._default_random_effects_from_dm(dm, NamedTuple(), θ)
     sim_x, _ = NoLimits._simulate_obs(dm, θ, η_vec, :y, Random.Xoshiro(1), :z)
     @test only(sim_x) == df.z
-    scatter_x(fig) = sort([
-        Float64(p[1]) for ax in fig.content if ax isa CairoMakie.Axis
-            for pl in ax.scene.plots if pl isa CairoMakie.Scatter
-            for p in CairoMakie.Makie.to_value(pl[1])
-    ])
+    scatter_x(fig) = sort(
+        [
+            Float64(p[1]) for ax in fig.content if ax isa CairoMakie.Axis
+                for pl in ax.scene.plots if pl isa CairoMakie.Scatter
+                for p in CairoMakie.Makie.to_value(pl[1])
+        ]
+    )
     vpc_z = plot_vpc(res; x_axis_feature = :z, n_simulations = 5, n_bins = 2)
     @test scatter_x(vpc_z) == sort(df.z)
     @test scatter_x(plot_fits(res; x_axis_feature = :z)) == sort(df.z)
