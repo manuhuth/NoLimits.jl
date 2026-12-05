@@ -227,7 +227,7 @@ end
     # Without a stored DataModel the fitted data are recognised by content.
     nostore = fit_model(
         fx_re_dm(), NL.Laplace(; optim_kwargs = (maxiters = 3,));
-        serialization = EnsembleSerial(), store_data_model = false
+        serialization = NL.EnsembleSerial(), store_data_model = false
     )
     dm1 = DataModel(fx_re_model(), copy(fx_re_df()); primary_id = :ID, time_col = :t)
     @test isapprox(
@@ -255,14 +255,14 @@ end
     # An rng without `copy` is used as is.
     lap_rd = fit_model(
         fx_re_dm(), NL.Laplace(; optim_kwargs = (maxiters = 3,));
-        rng = RandomDevice(), serialization = EnsembleSerial()
+        rng = RandomDevice(), serialization = NL.EnsembleSerial()
     )
     @test isfinite(NL.get_loglikelihood(dm2, lap_rd))
 
     # A constants_re that keeps the fit's layout but fixes other values recomputes.
     mgc = fit_model(
         fx_mg_dm(), NL.Laplace(; optim_kwargs = (maxiters = 3,));
-        constants_re = (; η_id = Dict(1 => 0.5)), serialization = EnsembleSerial()
+        constants_re = (; η_id = Dict(1 => 0.5)), serialization = NL.EnsembleSerial()
     )
     cre2 = (; η_id = Dict(1 => 2.0))
     rr = NL.reestimate_ebes(mgc; constants_re = cre2)
