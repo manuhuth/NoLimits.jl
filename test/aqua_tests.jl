@@ -15,6 +15,7 @@ using Aqua
 end
 
 # Exports cited by the documentation pages need a docstring to render there.
+# Docs.meta instead of Docs.hasdoc, which needs Julia 1.11.
 @testset "Docstrings of documented exports" begin
     for n in (
             :loglikelihood, :get_draws, :get_log_weights, :get_ess, :get_nodes,
@@ -22,6 +23,6 @@ end
             :get_re_covariate_usage, :expected_information, :outcome_parameters,
             :dispersion_indices, :has_expected_information,
         )
-        @test Base.Docs.hasdoc(NoLimits, n)
+        @test haskey(Base.Docs.meta(NoLimits), Base.Docs.Binding(NoLimits, n))
     end
 end
