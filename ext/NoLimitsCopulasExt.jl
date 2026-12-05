@@ -137,10 +137,12 @@ function (f::_Arch2CellLogIntegrand)(u)
 end
 
 function _archimedean2_cell_logmass(G, lo, hi)
-    u0, v0, u1, v1 = lo[1], lo[2], hi[1], hi[2]
-    # The copula is exchangeable: integrate along the margin whose partner cell starts at 0,
-    # so that the integrand has a single term.
-    if iszero(_primal(u0)) && !iszero(_primal(v0))
+    # Summed pmf values can exceed 1 by round-off, outside the domain of ϕ⁻¹.
+    u0, v0, u1, v1 = map(x -> _primal(x) > 1 ? one(x) : x, (lo[1], lo[2], hi[1], hi[2]))
+    # The copula is exchangeable: integrate along the margin whose cell starts higher. The
+    # partner cell then starts lower, so its two conditional cdfs are not both close to 1
+    # (cancellation), and a partner cell starting at 0 gives a single-term integrand.
+    if _primal(v0) > _primal(u0)
         u0, v0, u1, v1 = v0, u0, v1, u1
     end
     b0 = iszero(_primal(v0)) ? nothing : Copulas.ϕ⁻¹(G, v0)
