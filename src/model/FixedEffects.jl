@@ -230,15 +230,28 @@ function logprior(priors::NamedTuple, θ::ComponentArray)
     # getproperty (a view), not θ[name] (which copies array-valued components) —
     # logpdf is evaluated on identical values either way, and this runs per
     # MAP/profile/wald objective evaluation. Typed zero keeps the accumulator
-    # concrete under Dual-θ gradient sweeps.
+    # concrete under Dual-θ gradient sweeps. The names are unrolled as constants:
+    # a runtime Symbol makes both lookups dynamic and boxes the accumulator.
     total = zero(promote_type(eltype(θ), Float64))
-    for name in keys(priors)
-        prior = getfield(priors, name)
-        prior isa Priorless && continue
-        val = getproperty(θ, name)
-        total += _logprior_eval(prior, val)
+    return _logprior_sum(total, priors, θ)
+end
+
+# Sums in key order, as the former loop over `keys(priors)`.
+@generated function _logprior_sum(total, priors::NamedTuple{N, TT}, θ) where {N, TT}
+    ex = Expr(:block, :(acc = total))
+    for (k, name) in enumerate(N)
+        P = fieldtype(TT, k)
+        P <: Priorless && continue
+        q = QuoteNode(name)
+        term = :(acc += _logprior_eval(p, getproperty(θ, $q)))
+        # an abstractly typed field may still hold a Priorless at run time
+        push!(
+            ex.args, :(p = getfield(priors, $q)),
+            isconcretetype(P) ? term : :(p isa Priorless || $term)
+        )
     end
-    return total
+    push!(ex.args, :(return acc))
+    return ex
 end
 
 function _with_name_kw(rhs::Expr, name::Symbol)
