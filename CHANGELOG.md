@@ -165,7 +165,11 @@ This release changes the plotting API without deprecation paths:
   Where the approximation cannot be applied, a warning names the random effect and the
   fit is marked as not converged; the EBE gradient warning names bounded-support random
   effects. `laplace_marginal`, `laplace_marginal_gradient` and `objective_and_gradient`
-  follow.
+  follow. A bounded random effect whose modes all lie on the support edges (e.g.
+  `Uniform(-1, 1)` with data far outside) is now fitted with this approximation; the
+  infeasible-fit result reported for that case since #247 (objective at the infeasibility
+  wall, not converged, a note in the summary) no longer occurs there (#525). A stored
+  mode on an edge is the floating-point number next to the edge inside the support.
 - `MAP` and `PooledMap` add the finite support of a univariate prior on a scalar
   parameter to the optimizer box (#525), so a posterior mode on the edge of the prior
   support is found without declared bounds. Every such fit now runs the box-constrained
