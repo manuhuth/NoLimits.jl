@@ -573,29 +573,58 @@ end
         @fixedEffects begin
             a = RealNumber(0.0)
             σ = RealNumber(0.5, scale = :log)
+            ω = RealNumber(0.5, scale = :log)
         end
         @covariates begin
             t = Covariate()
             u = DynamicCovariate()
         end
+        @randomEffects begin
+            κ = RandomEffect(Normal(0.0, ω); column = :OCC)
+        end
         @formulas begin
-            y ~ Normal(a + u(t), σ)
+            y ~ Normal(a + u(t) + κ, σ)
         end
     end
+    κ_true = [0.6, -0.9, 0.3, 1.0, -0.5, 0.8]
+    u = repeat([0.0, 2.0, -1.0], 6)
     df = DataFrame(
-        ID = repeat(1:3, inner = 3), t = repeat([0.0, 1.0, 2.0], 3),
-        u = repeat([0.0, 2.0, -1.0], 3), y = 0.3 .* randn(MersenneTwister(4), 9)
+        ID = repeat(1:3, inner = 6), OCC = ["s$(i)_$(o)" for i in 1:3 for o in 1:2 for _ in 1:3],
+        t = repeat(0.0:5.0, 3), u = u,
+        y = 0.5 .+ u .+ repeat(κ_true, inner = 3) .+ 0.2 .* randn(MersenneTwister(4), 18)
     )
     dm = DataModel(model, df; primary_id = :ID, time_col = :t, t0 = 0.0)
+    method = NoLimits.Laplace(; optim_kwargs = (; maxiters = 30))
     cv = cross_validate(dm, 3; kind = :observation, rng = MersenneTwister(5))
     rows = sort(unique(vcat(cv.train_rows[1], cv.test_rows[1])))
     df_train = NoLimits.get_df(NoLimits._cv_train_dm(cv, 1, rows))
     @test nrow(df_train) == length(rows)
     @test df_train.u == df.u[rows]
     @test count(ismissing, df_train.y) == length(setdiff(cv.test_rows[1], cv.train_rows[1]))
-    res = fit_cv(cv, NoLimits.MLE(; optim_kwargs = (; maxiters = 20)))
+    res = fit_cv(cv, method)
     @test nrow(res.obs_scores) == nrow(df)
     @test all(isfinite, res.obs_scores[!, :loglikelihood])
+
+    # A level whose rows are all held out has no training data and stays unseen, as it
+    # would had its rows been dropped: :montecarlo integrates it over the prior.
+    test_rows = findall(==("s1_2"), df.OCC)
+    train_rows = setdiff(1:nrow(df), test_rows)
+    cv1 = CVSpec(dm, [train_rows], [test_rows], :observation, 1)
+    all_rows = collect(1:nrow(df))
+    held = NoLimits._cv_masked_rows(cv1, 1, all_rows)
+    lv = NoLimits._cv_trained_levels(NoLimits._cv_train_dm(cv1, 1, all_rows), (:κ,), held)
+    lv_rows = NoLimits._cv_trained_levels(NoLimits._rebuild_dm(dm, train_rows), (:κ,))
+    @test !haskey(lv, (:κ, "s1_2"))
+    @test Set(keys(lv)) == Set(keys(lv_rows))
+    r = fit_cv(cv1, method; unseen_re_mode = :montecarlo, n_mc_samples = 4000, store_results = true)
+    θ = NoLimits.get_params(r.fold_results[1].fit_result; scale = :untransformed)
+    os = r.obs_scores
+    @test sort(os.time) == df.t[test_rows]
+    exact = logpdf(
+        MvNormal(θ.a .+ u[test_rows], θ.σ^2 * I(3) + θ.ω^2 * ones(3, 3)),
+        df.y[test_rows]
+    )
+    @test sum(os.loglikelihood) ≈ exact atol = 0.1
 end
 
 # t0 = nothing lets every fold re-derive the integration start from its own rows, so an

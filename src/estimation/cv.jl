@@ -121,20 +121,24 @@ end
 # held-out rows are knots of the interpolated input the scoring model integrates.
 function _cv_train_dm(cv_spec::CVSpec, f::Int, eval_rows::Vector{Int})
     dm_ref = cv_spec.dm
-    if cv_spec.kind != :observation || (
-            isempty(_saem_hmm_outcome_names(dm_ref)) &&
-                isempty(get_covariates(get_model(dm_ref)).dynamic)
-        )
-        return _rebuild_dm(dm_ref, cv_spec.train_rows[f])
-    end
+    held = _cv_masked_rows(cv_spec, f, eval_rows)
+    held === nothing && return _rebuild_dm(dm_ref, cv_spec.train_rows[f])
     df = get_df(dm_ref)[eval_rows, :]
-    train_set = Set(cv_spec.train_rows[f])
-    held = [r ∉ train_set for r in eval_rows]
     for col in get_obs_cols(dm_ref)
         allowmissing!(df, col)
         df[held, col] .= missing
     end
     return _rebuild_dm(dm_ref, df)
+end
+
+# Rows of `eval_rows` whose outcomes `_cv_train_dm` masks; `nothing` on the rows-only route.
+function _cv_masked_rows(cv_spec::CVSpec, f::Int, eval_rows::Vector{Int})
+    dm_ref = cv_spec.dm
+    cv_spec.kind == :observation || return nothing
+    isempty(_saem_hmm_outcome_names(dm_ref)) && isempty(get_covariates(get_model(dm_ref)).dynamic) &&
+        return nothing
+    train_set = Set(cv_spec.train_rows[f])
+    return BitVector(r ∉ train_set for r in eval_rows)
 end
 
 # A DataModel needs one individual with positive weight of each kind; fold rows that
@@ -555,14 +559,23 @@ _cv_level_value(η, re, nlev::Int, k::Int) =
 # (re, level) => (training individual, level position, its level count). A test
 # individual's level vector can be any subset or permutation of the trained levels, so
 # levels are resolved one at a time, not by the individual's whole level vector.
-function _cv_trained_levels(dm_train, re_names)
+# `held` marks rows `_cv_train_dm` masked: a level only they carry has no training data
+# and counts as unseen, as it would had the rows been dropped.
+function _cv_trained_levels(dm_train, re_names, held = nothing)
     out = Dict{Tuple{Symbol, Any}, Tuple{Int, Int, Int}}()
+    model = get_model(dm_train)
+    re_cols = get_re_groups(get_random(model))
+    df = get_df(dm_train)
+    rg = get_row_groups(dm_train)
     for (i, ind) in enumerate(get_individuals(dm_train))
         g = get_re_groups(ind)
+        lrows = held === nothing ? Int[] :
+            filter(r -> !held[r], _re_rows(model, get_rows(rg)[i], get_obs_rows(rg)[i]))
         for re in re_names
             lv = _cv_levels(g, re)
+            kept = held === nothing ? nothing : Set(_get_col(df, getfield(re_cols, re))[lrows])
             for (k, lvl) in enumerate(lv)
-                out[(re, lvl)] = (i, k, length(lv))
+                (kept === nothing || lvl in kept) && (out[(re, lvl)] = (i, k, length(lv)))
             end
         end
     end
@@ -618,7 +631,7 @@ end
 # unseen → RE prior mean).
 function _cv_evaluate_ebe(
         dm_train, dm_test, res_train, θu, ll_cache_test, loss,
-        constants_re, score_rows, fixed_maps
+        constants_re, score_rows, fixed_maps, held
     )
     bstars, batch_infos, _, const_cache, _, _ = _resolve_bstars_for_re(
         dm_train, res_train, constants_re
@@ -633,7 +646,7 @@ function _cv_evaluate_ebe(
     # a test individual can share a trained level for one effect (say SITE) while its
     # level for another (say ID) is new, and only the genuinely new one needs the prior
     # (#226).
-    level_train = _cv_trained_levels(dm_train, re_names)
+    level_train = _cv_trained_levels(dm_train, re_names, held)
     η_test = map(1:length(get_individuals(dm_test))) do j
         ind = get_individuals(dm_test)[j]
         prior = nothing
@@ -663,7 +676,7 @@ end
 function _cv_evaluate_mc(
         dm_train, dm_test, res_train, θu, ll_cache_test, loss,
         seen_re_mode, unseen_re_mode, n_mc_samples, rng, re_names,
-        constants_re, score_rows, fixed_maps
+        constants_re, score_rows, fixed_maps, held
     )
     bstars, batch_infos, _, const_cache, ll_cache_train, _ = _resolve_bstars_for_re(
         dm_train, res_train, constants_re
@@ -673,7 +686,7 @@ function _cv_evaluate_mc(
     # Lookup per random effect and level, not per full level tuple: a crossed test
     # individual can share one trained level while another of its levels is new, and only
     # the new one needs the prior (#229).
-    level_train = _cv_trained_levels(dm_train, re_names)
+    level_train = _cv_trained_levels(dm_train, re_names, held)
     batch_of = Dict{Int, Int}(i => bi for (bi, info) in enumerate(batch_infos) for i in get_inds(info))
     ref_eta = _cv_level_ref(dm_train, η_train_vec[1], re_names)
 
@@ -836,7 +849,7 @@ end
 # loss column. Check the contract once, up front, instead (#220).
 function _validate_cv_loss(cv_spec::CVSpec, loss; ode_args::Tuple = (), ode_kwargs::NamedTuple = NamedTuple())
     probe_in = _cv_loss_probe(cv_spec.dm; ode_args = ode_args, ode_kwargs = ode_kwargs)
-    # No outcome distribution could be computed (failed ODE solve at the initial
+    # No outcome distribution could be computed (e.g. a failed ODE solve at the initial
     # values): check the arity only rather than probe with a family the model lacks.
     if probe_in === nothing
         any(m -> m.nargs == 3 || m.isva, methods(loss)) ||
@@ -857,23 +870,23 @@ function _validate_cv_loss(cv_spec::CVSpec, loss; ode_args::Tuple = (), ode_kwar
 end
 
 # Probe with the model's own first outcome distribution and observed value, so losses
-# specific to that family (d.p, typed methods) pass; Normal(0, 1) where none is at hand.
+# specific to that family (d.p, typed methods) pass; `nothing` where none is at hand.
 function _cv_loss_probe(dm::DataModel; ode_args::Tuple = (), ode_kwargs::NamedTuple = NamedTuple())
-    fallback = (Normal(0.0, 1.0), 0.0)
     model = get_model(dm)
     get_de(model) === nothing || return _cv_loss_probe_de(dm, ode_args, ode_kwargs)
     col = first(get_obs_cols(dm))
     y = findfirst(!_obs_is_missing, _get_col(get_df(dm), col))
-    y === nothing && return fallback
+    y === nothing && return nothing
     obs = try
         _probe_first_observation_distributions(
             model, get_df(dm); primary_id = get_primary_id(dm),
             time_col = get_time_col(dm), evid_col = dm.config.evid_col
         )
-    catch
-        return fallback
+    catch e
+        e isa InterruptException && rethrow()
+        return nothing
     end
-    hasproperty(obs, col) || return fallback
+    hasproperty(obs, col) || return nothing
     return (getproperty(obs, col), _get_col(get_df(dm), col)[y])
 end
 
@@ -897,7 +910,8 @@ function _cv_loss_probe_de(dm::DataModel, ode_args::Tuple, ode_kwargs::NamedTupl
             probe[] === nothing || break
         end
         probe[]
-    catch
+    catch e
+        e isa InterruptException && rethrow()
         nothing
     end
 end
@@ -1027,6 +1041,7 @@ function fit_cv(
         end
         dm_test = _rebuild_dm(dm_ref, eval_rows)
         dm_train = _cv_train_dm(cv_spec, f, eval_rows)
+        held = _cv_masked_rows(cv_spec, f, eval_rows)
         constants_re_f = _cv_fold_constants_re(dm_train, constants_re)
 
         base_kw = (
@@ -1063,13 +1078,13 @@ function fit_cv(
         elseif seen_re_mode == :ebe && unseen_re_mode == :mean
             _cv_evaluate_ebe(
                 dm_train, dm_test, res_train, θu, ll_cache_test, loss, cr, score_rows,
-                constants_re
+                constants_re, held
             )
         else
             _cv_evaluate_mc(
                 dm_train, dm_test, res_train, θu, ll_cache_test, loss,
                 seen_re_mode, unseen_re_mode, n_mc_samples,
-                fold_rngs[f], re_names, cr, score_rows, constants_re
+                fold_rngs[f], re_names, cr, score_rows, constants_re, held
             )
         end
 

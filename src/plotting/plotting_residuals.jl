@@ -1165,7 +1165,7 @@ function _validate_predict_re_mode(res::FitResult, dm::DataModel, re_mode::Symbo
 end
 
 # Build the per-individual η for :ebe — training EBE for seen subjects (matched on the
-# whole re_groups signature), RE prior mean for the rest. Mirrors _cv_evaluate_ebe.
+# whole re_groups signature), RE prior mean for the rest.
 function _predict_eta_ebe(
         res::FitResult, dm_new::DataModel, θ::ComponentArray,
         constants_re::NamedTuple
