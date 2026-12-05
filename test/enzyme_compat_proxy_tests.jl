@@ -309,6 +309,46 @@ end
     )
 end
 
+@testset "outcomes of different types: static column loop (no per-row allocation)" begin
+    model = @Model begin
+        @fixedEffects begin
+            a = RealNumber(0.2)
+            b = RealNumber(0.3)
+            c = RealNumber(0.1)
+            σ = RealNumber(0.5, scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @formulas begin
+            y ~ Normal(a + b * t, σ)
+            z ~ Poisson(exp(c + b * t))
+        end
+    end
+    function mixed_dm(m)
+        rng = Xoshiro(3)
+        n = 3 * m
+        DataModel(
+            model,
+            DataFrame(
+                ID = repeat(1:3, inner = m), t = repeat(range(0.0, 1.0; length = m), 3),
+                y = randn(rng, n), z = rand(rng, 0:4, n)
+            );
+            primary_id = :ID, time_col = :t
+        )
+    end
+    θ = get_θ0_untransformed(model.fixed.fixed)
+    dm_s, dm_l = mixed_dm(6), mixed_dm(24)
+    c_s, c_l = NoLimits.build_ll_cache(dm_s), NoLimits.build_ll_cache(dm_l)
+    ser = NoLimits.EnsembleSerial()
+    ll(dm, c) = NoLimits.loglikelihood(dm, θ, ComponentArray(); cache = c, serialization = ser)
+    ll(dm_s, c_s), ll(dm_l, c_l)
+    a_s, a_l = (@allocated ll(dm_s, c_s)), (@allocated ll(dm_l, c_l))
+    # 54 more rows; a runtime column Symbol boxed every Normal/Poisson logpdf (~224 B per row)
+    @test a_l - a_s < 1000
+    @test isfinite(ll(dm_l, c_l))
+end
+
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Opt-in Enzyme smoke tests: REAL Enzyme gradients on the cheapest validated
