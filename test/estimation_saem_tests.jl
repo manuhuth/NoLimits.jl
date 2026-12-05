@@ -637,6 +637,40 @@ end
     end
 end
 
+@testset "SAEM anneal_to_fixed on a shared RE: final EBE candidates follow the re-batching (#540)" begin
+    dm = fx_mg_dm()
+    # SAEM batches by site (η_site links IDs); pinning η_site splits them per ID.
+    _, src, _ = NoLimits.build_re_batch_infos(dm, NamedTuple())
+    _, dst, _ = NoLimits.build_re_batch_infos(dm, (; η_site = (; A = 0.0, B = 0.0)))
+    @test length(src) == 2 && length(dst) == 4
+    # candidate rows of η_id carry `i + c / 10` (individual i, column c); η_site rows NaN
+    cands = map(src) do info
+        M = fill(NaN, NoLimits.get_n_b(info), 3)
+        li_info = NoLimits.get_batch_re_info(info)[1]
+        for (li, i) in enumerate(NoLimits.get_re_reps(li_info)), c in 1:3
+            M[NoLimits.get_re_ranges(li_info)[li], c] .= i + c / 10
+        end
+        M
+    end
+    mapped = NoLimits._remap_batch_candidates(dm, src, cands, dst)
+    @test length(mapped) == 4
+    for (d, info) in enumerate(dst)
+        i = only(NoLimits.get_batch_individuals(info))
+        @test mapped[d] == reshape([i + c / 10 for c in 1:3], 1, 3)
+    end
+
+    res = fit_model(
+        dm, NoLimits.SAEM(;
+            louis_draws = 50, sampler = MH(),
+            turing_kwargs = (n_samples = 2, n_adapt = 2, progress = false),
+            anneal_to_fixed = (:η_site,), SAEM_FAST...
+        )
+    )
+    re = NoLimits.get_random_effects(dm, res)
+    @test all(==(0.0), re.η_site.η_site_1)
+    @test nrow(re.η_id) == 4 && all(isfinite, re.η_id.η_id_1)
+end
+
 @testset "SAEM constants_re" begin
     res = fit_model(
         _SAEM_DM_S,

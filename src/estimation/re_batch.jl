@@ -470,6 +470,47 @@ Length of the flat natural-scale random-effect vector `b` for `batch_info`.
 @inline get_re_dim(li::RELevelInfo) = get_dim(li)
 @inline get_re_is_scalar(li::RELevelInfo) = get_is_scalar(li)
 
+# Lay per-batch candidate draws (`n_b × n` matrices, one per batch of `src_infos`) out on
+# the batching `dst_infos`, whose free levels are a subset of those of `src_infos` (e.g. the
+# SAEM final EBE pass, where `anneal_to_fixed` pins levels that linked individuals). Every
+# free level is copied from the source batch that owns it. Source batches are independent
+# given θ, so column `c` of the source batches covering one `dst` batch is a joint draw. A
+# `dst` batch with a level that is fixed in `src` gets no candidates (empty matrix).
+function _remap_batch_candidates(
+        dm::DataModel, src_infos::Vector{REBatchInfo}, candidates::Vector,
+        dst_infos::Vector{REBatchInfo}
+    )
+    src_batch = zeros(Int, length(get_individuals(dm)))
+    for (s, info) in enumerate(src_infos), i in get_inds(info)
+        src_batch[i] = s
+    end
+    out = Vector{Matrix{Float64}}(undef, length(dst_infos))
+    for (d, info) in enumerate(dst_infos)
+        out[d] = _remap_batch_candidate(info, src_batch, src_infos, candidates)
+    end
+    return out
+end
+
+function _remap_batch_candidate(info::REBatchInfo, src_batch, src_infos, candidates)
+    none = Matrix{Float64}(undef, 0, 0)
+    get_n_b(info) == 0 && return none
+    ncols = typemax(Int)
+    for (ri, li_info) in enumerate(get_re_info(info)), (li, id) in enumerate(get_re_levels(li_info))
+        s = src_batch[get_re_reps(li_info)[li]]
+        get_level_to_index(get_re_map(get_re_info(src_infos[s])[ri]))[id] == 0 && return none
+        ncols = min(ncols, size(candidates[s], 2))
+    end
+    ncols == 0 && return none
+    M = Matrix{Float64}(undef, get_n_b(info), ncols)
+    for (ri, li_info) in enumerate(get_re_info(info)), (li, id) in enumerate(get_re_levels(li_info))
+        s = src_batch[get_re_reps(li_info)[li]]
+        src = get_re_info(src_infos[s])[ri]
+        src_rows = get_re_ranges(src)[get_level_to_index(get_re_map(src))[id]]
+        M[get_re_ranges(li_info)[li], :] .= view(candidates[s], src_rows, 1:ncols)
+    end
+    return M
+end
+
 export build_re_dists
 
 # One-shot: build the RE distribution NamedTuple for one (θ, const_cov). For loops that build
