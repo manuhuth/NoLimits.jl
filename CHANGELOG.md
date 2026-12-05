@@ -53,6 +53,12 @@ This release changes the plotting API without deprecation paths:
 - `crossing_time`/`crossing_rootval` detect a crossing that returns within one solver
   step, and a state that starts exactly on the level has crossed at `t0` in both
   directions (#482). Both functions now have docstrings.
+- `Laplace`, `FOCEI` and `FOCE` outer gradients are correct for `Distributions.Laplace`
+  outcomes whose empirical Bayes modes lie on a kink of the log-joint (an observation
+  with zero residual) (#510). The mode derivative and the envelope term now follow the
+  active kinks; before, the gradients of location parameters had relative errors of
+  0.4 to 0.96, so gradient-based fits stopped at non-stationary points. Objective values
+  are unchanged, as are models without such outcomes.
 - `get_re_indices(dm, i::Int)` looks `i` up as a primary-id value first and as a
   position only otherwise, as `get_individual` does (#488).
 - `simulate_data` uses eager interpolants for lazy Vern solvers on dense solves with

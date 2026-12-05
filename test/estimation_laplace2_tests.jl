@@ -5,6 +5,7 @@ using NoLimits
 using JLD2
 using OptimizationNLopt
 using FiniteDifferences
+using ForwardDiff
 using LineSearches
 using OptimizationBBO
 using Optimization
@@ -227,6 +228,102 @@ end
         m + log(sum(exp.(lv .- m)) * step(grid))
     end
     @test get_marginal_likelihood(res; level = 9) ≈ brute atol = 0.5
+end
+
+# Two random effects: the mode of an individual lies on one or two kinks.
+const _LAPLACE_OUTCOME_MODEL2 = @Model begin
+    @fixedEffects begin
+        a = RealNumber(2.0)
+        β = RealNumber(-0.3)
+        s = RealNumber(0.4, scale = :log)
+        ω1 = RealNumber(0.8, scale = :log)
+        ω2 = RealNumber(0.3, scale = :log)
+    end
+    @covariates begin
+        t = Covariate()
+    end
+    @randomEffects begin
+        η1 = RandomEffect(Normal(0.0, ω1); column = :ID)
+        η2 = RandomEffect(Normal(0.0, ω2); column = :ID)
+    end
+    @formulas begin
+        y ~ Distributions.Laplace(a + η1 + (β + η2) * t, s)
+    end
+end
+
+@testset "Outer gradient with EB modes at a kink of a Laplace outcome (#510)" begin
+    fdm = central_fdm(5, 1; max_range = 1.0e-4)
+    # scalar random effect: every mode at a kink is fully pinned
+    rng = Xoshiro(468)
+    n_id, n_obs = 8, 5
+    ids = repeat(1:n_id, inner = n_obs)
+    ts = repeat(0.0:(n_obs - 1), n_id)
+    η = 0.7 .* randn(rng, n_id)
+    y = [rand(rng, Distributions.Laplace(1.0 + η[i] - 0.2 * t, 0.5)) for (i, t) in zip(ids, ts)]
+    dm = DataModel(
+        _LAPLACE_OUTCOME_MODEL, DataFrame(ID = ids, t = ts, y = y);
+        primary_id = :ID, time_col = :t
+    )
+    θ = NoLimits.get_params(dm; scale = :untransformed)
+    for m in (NoLimits.FOCEI(), NoLimits.FOCE(), NoLimits.Laplace())
+        _, g = NoLimits.objective_and_gradient(m, dm, θ)
+        obj(x) = NoLimits.objective_and_gradient(m, dm, ComponentArray(x, getaxes(θ)))[1]
+        @test collect(g) ≈ FiniteDifferences.grad(fdm, obj, collect(θ))[1] rtol = 1.0e-7
+    end
+
+    # two random effects: active sets of size 1 (a free direction remains) and 2
+    rng = Xoshiro(510)
+    n_id, n_obs = 8, 6
+    ids = repeat(1:n_id, inner = n_obs)
+    ts = repeat([0.0, 0.5, 1.0, 1.5, 2.5, 4.0], n_id)
+    e1 = 0.8 .* randn(rng, n_id)
+    e2 = 0.3 .* randn(rng, n_id)
+    y = [rand(rng, Distributions.Laplace(2.0 + e1[i] + (-0.3 + e2[i]) * t, 0.4)) for (i, t) in zip(ids, ts)]
+    dm = DataModel(
+        _LAPLACE_OUTCOME_MODEL2, DataFrame(ID = ids, t = ts, y = y);
+        primary_id = :ID, time_col = :t
+    )
+    θ = NoLimits.get_params(dm; scale = :untransformed)
+    method = NoLimits.FOCEI()
+    inner = NoLimits._resolve_inner_options(method.inner, dm)
+    ms = NoLimits._resolve_multistart_options(method.multistart, inner)
+    _, infos, cc = NoLimits._build_re_batch_infos(dm, NamedTuple())
+    llc = NoLimits.build_ll_cache(dm; force_saveat = true)
+    nb = length(infos)
+    mkcache() = NoLimits._LaplaceCache(
+        nothing,
+        NoLimits._LaplaceBStarCache([Float64[] for _ in 1:nb], falses(nb)),
+        NoLimits._LaplaceGradCache(
+            [Float64[] for _ in 1:nb], fill(NaN, nb), [Float64[] for _ in 1:nb], falses(nb)
+        ),
+        NoLimits._init_laplace_ad_cache(nb),
+        NoLimits._init_laplace_hess_cache(Float64, nb)
+    )
+    og(x) = NoLimits._laplace_objective_and_grad(
+        dm, infos, ComponentArray(x, getaxes(θ)), cc, llc, mkcache();
+        inner = inner, hessian = method.hessian, cache_opts = method.cache, multistart = ms,
+        rng = Xoshiro(0), serialization = NoLimits.EnsembleSerial(),
+        hmode = NoLimits._FOCEIHess(true)
+    )
+    x0 = collect(θ)
+    _, g, bstars = og(x0)
+    sizes = map(eachindex(infos)) do i
+        ks = NoLimits._kink_active_set(dm, infos[i], θ, bstars[i], cc, llc)[2]
+        ks === nothing ? 0 : length(ks.sel)
+    end
+    @test 1 in sizes && 2 in sizes
+    @test collect(g) ≈ FiniteDifferences.grad(fdm, x -> og(x)[1], x0)[1] rtol = 1.0e-7
+    # Dual θ: the mode carries the active-set partials
+    gu(x) = collect(og(x)[2])
+    @test ForwardDiff.jacobian(gu, x0) ≈ FiniteDifferences.jacobian(fdm, gu, x0)[1] rtol = 1.0e-6
+
+    # a batch without a nonsmooth outcome is not inspected again
+    dmn = fx_re_dm()
+    _, infos_n, cc_n = NoLimits._build_re_batch_infos(dmn, NamedTuple())
+    @test NoLimits._kink_active_set(
+        dmn, infos_n[1], NoLimits.get_params(dmn; scale = :untransformed),
+        zeros(NoLimits.get_n_b(infos_n[1])), cc_n, NoLimits.build_ll_cache(dmn; force_saveat = true)
+    ) == (Int8(0), nothing)
 end
 
 @testset "Hessian-based inner optimizer gets a SecondOrder adtype (#471)" begin

@@ -1,0 +1,220 @@
+# Empirical-Bayes modes at a kink of the log-joint (#510).
+#
+# A `Distributions.Laplace` outcome contributes -|y - μ(b, θ)|/s to log f, so the mode b* is
+# typically pinned at c_k(b, θ) = y_k - μ_k(b, θ) = 0 for some observations k (the active set
+# A). There ∇_b log f ≠ 0 and the smooth implicit-function derivative of the mode does not
+# apply. On the manifold c_A = 0 the |c_k| terms vanish, so log f equals each of its
+# one-sided branches B (the function AD differentiates at c_k ≈ 0) and b*(θ) maximises B
+# subject to c_A(b, θ) = 0:
+#
+#   ∇_b B + Jᵀν = 0,  c_A = 0,   J = ∂c_A/∂b,
+#   [W Jᵀ; J 0] [db*/dθ; dν/dθ] = -[C; C_θ],
+#   W = ∇²_bb (B + νᵀc_A),  C = ∂_θ ∇_b (B + νᵀc_A),  C_θ = ∂c_A/∂θ,
+#   d log f(b*(θ), θ)/dθ = ∂_θ B + (∇_b B)ᵀ db*/dθ.
+#
+# The multipliers ν absorb the side of the branch, so it is never needed explicitly.
+#
+# ForwardDiff differentiates |c| at c = 0 (reached exactly by the inner solve) with first
+# and second derivatives of different sides. The branch quantities are therefore evaluated
+# at two points shifted off the manifold to the same side (c_A > 0, by less than the
+# detection tolerance) and extrapolated linearly to the manifold.
+
+# Distance in b below which the mode counts as lying on a kink: 100 times the step
+# tolerance of the default inner solve (`NewtonInner(x_abstol = 1e-10)`).
+const _KINK_TOL = 1.0e-8
+
+struct _KinkSet
+    ys::Vector{Float64}    # observed values of the active observations
+    sel::Vector{Int}       # their positions in `_focei_obs_dists_batch` order
+    c::Vector{Float64}     # their residuals at the mode
+    J::Matrix{Float64}     # ∂c/∂b at the mode (full row rank)
+end
+
+# c_A(θ, b) = y_A - μ_A(θ, b) for the observations `sel`; NaN when the model fails.
+function _kink_residuals(
+        dm::DataModel, info::REBatchInfo, θ::ComponentArray, b,
+        const_cache::REConstantsCache, cache::_LLCache, ys, sel
+    )
+    T = promote_type(eltype(θ), eltype(b))
+    θ_re = _symmetrize_psd_params(θ, get_fixed(get_model(dm)))
+    dists = _focei_obs_dists_batch(dm, info, θ_re, b, const_cache, cache)
+    (isempty(sel) || maximum(sel) <= length(dists)) || return fill(T(NaN), length(sel))
+    out = Vector{T}(undef, length(sel))
+    for (k, j) in enumerate(sel)
+        d = dists[j]
+        out[k] = d isa Distributions.Laplace ? ys[k] - d.μ : T(NaN)
+    end
+    return out
+end
+
+# Active kinks of the batch log-joint at (θ, b): `(code, set)` with `code` 1 when the batch
+# has a nonsmooth outcome, 0 when it has none, -1 when the model did not evaluate; `set` is
+# a `_KinkSet` of linearly independent active observations, or `nothing`.
+function _kink_active_set(
+        dm::DataModel, info::REBatchInfo, θ::ComponentArray, b,
+        const_cache::REConstantsCache, cache::_LLCache
+    )
+    get_n_b(info) == 0 && return (Int8(0), nothing)
+    θf = _laplace_floatize(θ)
+    bf = Float64[_laplace_value(x) for x in b]
+    θ_re = _symmetrize_psd_params(θf, get_fixed(get_model(dm)))
+    # any failure (also an outcome family the collector does not handle): no kink handling
+    dists = try
+        _focei_obs_dists_batch(dm, info, θ_re, bf, const_cache, cache)
+    catch err
+        err isa InterruptException && rethrow(err)
+        return (Int8(-1), nothing)
+    end
+    isempty(dists) && return (Int8(-1), nothing)
+    any(_is_nonsmooth_outcome, dists) || return (Int8(0), nothing)
+    ys = _focei_obs_values_batch(dm, info)
+    length(ys) == length(dists) || return (Int8(-1), nothing)
+    vobs = _focei_obs_weights_batch(dm, info)
+    cand = Int[
+        j for j in eachindex(dists) if _is_nonsmooth_outcome(dists[j]) &&
+            (vobs === nothing || !iszero(vobs[j]))
+    ]
+    isempty(cand) && return (Int8(1), nothing)
+    yc = Float64[ys[j] for j in cand]
+    r = Float64[yc[k] - dists[j].μ for (k, j) in enumerate(cand)]
+    J = try
+        cf = bv -> _kink_residuals(dm, info, θf, bv, const_cache, cache, yc, cand)
+        cfg = ForwardDiff.JacobianConfig(
+            cf, bf, ForwardDiff.Chunk(bf), _nl_tag(_TagLogfB(), bf)
+        )
+        ForwardDiff.jacobian(cf, bf, cfg, Val(false))
+    catch err
+        _is_numeric_error(err) ? (return (Int8(-1), nothing)) : rethrow(err)
+    end
+    all(isfinite, J) || return (Int8(-1), nothing)
+    act = Int[]
+    for k in eachindex(cand)
+        n1 = sum(abs, view(J, k, :))
+        n1 > 0 && abs(r[k]) <= _KINK_TOL * n1 + 4 * eps(abs(yc[k])) && push!(act, k)
+    end
+    isempty(act) && return (Int8(1), nothing)
+    # maximal linearly independent subset (duplicated observations give equal rows)
+    F = qr(Matrix(transpose(J[act, :])), ColumnNorm())
+    d = abs.(diag(F.R))
+    rank = count(>(1.0e-10 * d[1]), d)
+    keep = sort!(act[F.p[1:rank]])
+    return (Int8(1), _KinkSet(yc[keep], cand[keep], r[keep], J[keep, :]))
+end
+
+# Derivatives at a mode pinned on the kinks `ks` (eltype-generic in θ and b, so an outer
+# ForwardDiff pass differentiates them): `grad_logf` = d log f(b*(θ), θ)/dθ and `dbdθ` =
+# db*/dθ. `nothing` when the system is singular or not finite; the caller then keeps the
+# smooth formula.
+function _kink_sensitivity(
+        dm::DataModel, info::REBatchInfo, θ::ComponentArray, b,
+        const_cache::REConstantsCache, cache::_LLCache, ks::_KinkSet
+    )
+    J = ks.J
+    F = lu(J * transpose(J); check = false)
+    issuccess(F) || return nothing
+    # u moves every active residual to c > 0; p is the step back onto the manifold
+    u = transpose(J) * (F \ Float64[sum(abs, view(J, k, :)) for k in axes(J, 1)])
+    p = transpose(J) * (F \ ks.c)
+    t = _KINK_TOL / (2 * maximum(abs, u))
+    s1 = _kink_branch_sensitivity(dm, info, θ, b .- p .+ t .* u, const_cache, cache, ks)
+    s1 === nothing && return nothing
+    s2 = _kink_branch_sensitivity(dm, info, θ, b .- p .+ (2t) .* u, const_cache, cache, ks)
+    s2 === nothing && return nothing
+    return (
+        grad_logf = 2 .* s1.grad_logf .- s2.grad_logf, dbdθ = 2 .* s1.dbdθ .- s2.dbdθ,
+    )
+end
+
+# The same derivatives from the smooth branch of log f at a point `b` beside the kinks.
+function _kink_branch_sensitivity(
+        dm::DataModel, info::REBatchInfo, θ::ComponentArray, b,
+        const_cache::REConstantsCache, cache::_LLCache, ks::_KinkSet
+    )
+    axs = getaxes(θ)
+    nθ, nb, m = length(θ), length(b), length(ks.sel)
+    T = promote_type(eltype(θ), eltype(b))
+    x = Vector{T}(undef, nθ + nb)
+    copyto!(x, 1, θ, 1, nθ)
+    copyto!(x, nθ + 1, b, 1, nb)
+    θof = z -> ComponentArray(z[1:nθ], axs)
+    bof = z -> z[(nθ + 1):end]
+    logf = z -> _laplace_logf_batch(dm, info, θof(z), bof(z), const_cache, cache)
+    cfun = z -> _kink_residuals(dm, info, θof(z), bof(z), const_cache, cache, ks.ys, ks.sel)
+    tag = _nl_tag(_TagOnePassX(), x)
+    chunk = ForwardDiff.Chunk(x)
+    g = ForwardDiff.gradient(
+        logf, x, ForwardDiff.GradientConfig(logf, x, chunk, tag), Val(false)
+    )
+    Jc = ForwardDiff.jacobian(
+        cfun, x, ForwardDiff.JacobianConfig(cfun, x, chunk, tag), Val(false)
+    )
+    (all(isfinite, g) && all(isfinite, Jc)) || return nothing
+    gθ, gb = g[1:nθ], g[(nθ + 1):end]
+    Cθ, J = Jc[:, 1:nθ], Jc[:, (nθ + 1):end]
+    W = zeros(T, nb, nb)
+    C = zeros(T, nb, nθ)
+    if m < nb
+        # free directions remain: second derivatives of the Lagrangian B + νᵀc
+        Fν = lu(J * transpose(J); check = false)
+        issuccess(Fν) || return nothing
+        ν = Fν \ (-(J * gb))
+        gbfun = z -> begin
+            θz, bz = θof(z), bof(z)
+            lag = bw -> _laplace_logf_batch(dm, info, θz, bw, const_cache, cache) +
+                dot(ν, _kink_residuals(dm, info, θz, bw, const_cache, cache, ks.ys, ks.sel))
+            cfg = ForwardDiff.GradientConfig(
+                lag, bz, ForwardDiff.Chunk(bz), _nl_tag(_TagOnePassFb(), bz, θz)
+            )
+            ForwardDiff.gradient(lag, bz, cfg, Val(false))
+        end
+        M = ForwardDiff.jacobian(
+            gbfun, x, ForwardDiff.JacobianConfig(gbfun, x, chunk, tag), Val(false)
+        )
+        all(isfinite, M) || return nothing
+        C = M[:, 1:nθ]
+        Wm = M[:, (nθ + 1):end]
+        W = (Wm .+ transpose(Wm)) ./ 2
+    end
+    # m == n_b: W and C only enter dν/dθ, so zeros give db*/dθ = -J⁻¹ C_θ
+    FK = lu([W transpose(J); J zeros(T, m, m)]; check = false)
+    issuccess(FK) || return nothing
+    dbdθ = -(FK \ [C; Cθ])[1:nb, :]
+    all(isfinite, dbdθ) || return nothing
+    return (grad_logf = gθ .+ transpose(dbdθ) * gb, dbdθ = dbdθ)
+end
+
+# `_laplace_lift_bstar` for a mode on the kinks `ks`: the value of b* with the partials
+# db*/dθ·dθ. `nothing`: no lift available.
+function _kink_lift_bstar(
+        dm::DataModel, info::REBatchInfo, θ::ComponentArray{<:ForwardDiff.Dual}, bv,
+        const_cache::REConstantsCache, cache::_LLCache, ks::_KinkSet
+    )
+    s = _kink_sensitivity(dm, info, _laplace_floatize(θ), bv, const_cache, cache, ks)
+    s === nothing && return nothing
+    dθ = [x - ForwardDiff.value(x) for x in θ]
+    return bv .+ s.dbdθ * dθ
+end
+
+# Per-batch memo (in the EBE cache) of whether a batch has a nonsmooth outcome, so batches
+# of smooth models are inspected once. Set up before the batch loop; a missing or stale
+# memo only means the batch is inspected again.
+function _kink_memo!(ebe::_LaplaceCache, batch_infos::Vector{REBatchInfo})
+    s = ebe.nonsmooth
+    s !== nothing && s[1] === batch_infos && return nothing
+    ebe.nonsmooth = (batch_infos, fill(Int8(-1), length(batch_infos)))
+    return nothing
+end
+
+# Active kinks of batch `bi` at (θ, b) (a `_KinkSet` or `nothing`), through the memo.
+function _kink_detect!(
+        ebe::_LaplaceCache, bi::Int, dm::DataModel, info::REBatchInfo, θ::ComponentArray, b,
+        const_cache::REConstantsCache, cache::_LLCache
+    )
+    s = ebe.nonsmooth
+    memo = (s !== nothing && bi <= length(s[1]) && s[1][bi] === info) ?
+        s[2]::Vector{Int8} : nothing
+    memo !== nothing && memo[bi] == 0 && return nothing
+    code, ks = _kink_active_set(dm, info, θ, b, const_cache, cache)
+    memo !== nothing && (memo[bi] = code)
+    return ks
+end
