@@ -47,8 +47,11 @@ fully optimized.
   - `:prior_mean` — evaluates the observation log-likelihood with random effects fixed at
     their prior means under each candidate θ. Fast but ignores RE adaptability.
   - `:ebe` — for each candidate θ, first computes per-individual Empirical Bayes Estimates
-    (EBEs) by maximizing the joint log-density (observation ll + RE prior), then uses the
-    resulting joint log-density as the screening score. More accurate but slower.
+    (EBEs) by maximizing the joint log-density (observation ll + RE prior), then scores the
+    Laplace approximation of the marginal log-likelihood at the EBEs: per individual the
+    joint log-density plus `n_b/2 · log(2π) - ½ log det(-H)`, with `H` the Hessian of the
+    joint log-density (one small Hessian per individual and candidate). More accurate but
+    slower. A candidate whose EBE solve fails or whose `-H` does not factor scores `-Inf`.
   Without random effects both screenings score the observation log-likelihood. Screening
   ignores `penalty`, `constants_re`, priors and `extra_objective`; `constants` are applied.
 - `ebe_maxiters::Int = 30`: maximum inner-optimization iterations per individual when
@@ -545,9 +548,23 @@ function _build_mean_eta(dm::DataModel, θu::ComponentArray)
     return etas
 end
 
+# ½ log det of the Hessian of `f` (the negative joint log-density) at `x`, with the
+# jitter retries of the Laplace fits; `NaN` when it does not factor.
+function _ms_half_logdet(f, x::AbstractVector{Float64})
+    H = ForwardDiff.hessian(f, x)
+    all(isfinite, H) || return NaN
+    Hs = Symmetric((H .+ transpose(H)) ./ 2)
+    for k in 0:6
+        jit = k == 0 ? 0.0 : 1.0e-6 * 10.0^(k - 1)
+        F = cholesky(Hs + jit * I; check = false)
+        issuccess(F) && return logdet(F) / 2
+    end
+    return NaN
+end
+
 # Compute per-individual EBEs by maximizing the joint log-density (obs ll + RE prior)
-# for each candidate θu.  Returns (etas, joint_score) where joint_score is the total
-# joint log-density at the EBEs (used as the screening score).
+# for each candidate θu.  Returns (etas, score) where score is the Laplace approximation
+# of the marginal log-likelihood at the EBEs (used as the screening score).
 function _build_ebe_eta(dm::DataModel, θu::ComponentArray, ll_cache; maxiters::Int = 30)
     re_cache = get_laplace_cache(get_re_group_info(dm))
     (re_cache === nothing || isempty(get_re_names(re_cache))) &&
@@ -599,7 +616,11 @@ function _build_ebe_eta(dm::DataModel, θu::ComponentArray, ll_cache; maxiters::
             sol = solve(prob, optimizer; maxiters = maxiters)
             etas[i] = ComponentArray(sol.u, axs)
             f_sol = sol.objective  # = -(joint log-density at EBE)
-            joint_score += isfinite(f_sol) ? _ind_weight(dm, i) * -f_sol : -Inf
+            # Laplace correction (#531): without it the score grows without bound as a
+            # random-effect scale goes to 0 and the screen keeps the worst candidates.
+            half_logdet = isfinite(f_sol) ? _ms_half_logdet(η -> neg_logf(η, nothing), sol.u) : NaN
+            joint_score += isfinite(half_logdet) ?
+                _ind_weight(dm, i) * (-f_sol + length(sol.u) / 2 * log(2π) - half_logdet) : -Inf
         catch err
             err isa InterruptException && rethrow()
             # A failed EBE must not score better than a valid (negative) joint density,
@@ -810,12 +831,12 @@ function fit_model(ms::Multistart, dm::DataModel, method::FittingMethod, args...
         finite_scores = filter(isfinite, screen_scores)
         if isempty(finite_scores)
             if ms.screening == :ebe
-                @info "Multistart" candidates = n_req selected = n_used varying = varied_str screening = ms.screening best_screening_joint_ll = "all -Inf"
+                @info "Multistart" candidates = n_req selected = n_used varying = varied_str screening = ms.screening best_screening_laplace_ll = "all -Inf"
             else
                 @info "Multistart" candidates = n_req selected = n_used varying = varied_str screening = ms.screening best_screening_ll = "all -Inf"
             end
         elseif ms.screening == :ebe
-            @info "Multistart" candidates = n_req selected = n_used varying = varied_str screening = ms.screening best_screening_joint_ll = maximum(finite_scores) worst_screening_joint_ll = minimum(finite_scores)
+            @info "Multistart" candidates = n_req selected = n_used varying = varied_str screening = ms.screening best_screening_laplace_ll = maximum(finite_scores) worst_screening_laplace_ll = minimum(finite_scores)
         else
             @info "Multistart" candidates = n_req selected = n_used varying = varied_str screening = ms.screening best_screening_ll = maximum(finite_scores) worst_screening_ll = minimum(finite_scores)
         end

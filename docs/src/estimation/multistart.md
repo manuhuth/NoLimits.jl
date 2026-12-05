@@ -50,7 +50,7 @@ ms = NoLimits.Multistart(;
 )
 ```
 
-- `screening` - Phase-1 screening criterion (see [Two-Phase Workflow](#two-phase-workflow)). `:prior_mean` (default) evaluates each candidate with the random effects at their prior means; `:ebe` runs a short empirical-Bayes optimization (capped at `ebe_maxiters` iterations) before scoring.
+- `screening` - Phase-1 screening criterion (see [Two-Phase Workflow](#two-phase-workflow)). `:prior_mean` (default) evaluates each candidate with the random effects at their prior means; `:ebe` runs a short empirical-Bayes optimization (capped at `ebe_maxiters` iterations) and scores the Laplace approximation of the marginal log-likelihood at the resulting modes (the joint log-density plus `n_b/2 · log(2π) - ½ log det(-H)` per individual, one small Hessian per individual and candidate).
 - `ebe_maxiters` - maximum inner EB iterations per candidate when `screening=:ebe`. Default `30`.
 - `progress` - enables or disables the progress bar. Default `true`.
 
@@ -80,7 +80,7 @@ At the start of each `fit_model` call, a summary is logged:
 - `candidates` - total starting points generated (= `n_draws_requested`, after any automatic adjustment).
 - `selected` - candidates forwarded to full optimization (= `n_draws_used`).
 - `varying` - names of parameters whose values differ across starts (those with a prior or an entry in `dists`).
-- `best_screening_ll` / `worst_screening_ll` - log-likelihood range of the selected candidates with the random effects at their prior means. Omitted when screening is skipped (`candidates == selected`) or when all candidates produce non-finite likelihoods.
+- `best_screening_ll` / `worst_screening_ll` - log-likelihood range of the selected candidates with the random effects at their prior means. With `screening = :ebe` the keys are `best_screening_laplace_ll` / `worst_screening_laplace_ll`, the range of the Laplace scores. Omitted when screening is skipped (`candidates == selected`) or when all candidates produce non-finite likelihoods.
 
 ### Screening and Method Direction
 

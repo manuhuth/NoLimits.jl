@@ -687,6 +687,17 @@ _ms_intr_hook(x) = _MS_INTR_ON[] && (_MS_INTR_CALLS[] += 1) == 1 ? throw(Interru
     @test scr(:ebe) == scr(:prior_mean)
     @test all(!iszero, scr(:ebe))
 
+    # The :ebe score is the Laplace marginal at the modes (#531), exact for this linear
+    # Gaussian model. The joint density alone grew without bound as ω → 0.
+    dm_re = fx_re_dm()
+    cache_re = NoLimits.build_ll_cache(dm_re; serialization = EnsembleSerial(), force_saveat = true)
+    θ_re = copy(NoLimits.get_θ0_untransformed(NoLimits.get_fixed(NoLimits.get_model(dm_re))))
+    for ω in (0.3, 1.0e-4)
+        θ_re.ω = ω
+        score = NoLimits._build_ebe_eta(dm_re, θ_re, cache_re)[2]
+        @test score ≈ NoLimits.laplace_marginal(dm_re, θ_re) rtol = 1.0e-6
+    end
+
     # An interrupt in an EBE solve leaves the screen instead of scoring the candidate -Inf.
     model_i = @Model begin
         @covariates begin

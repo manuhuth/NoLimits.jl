@@ -173,6 +173,11 @@ This release changes the plotting API without deprecation paths:
   runs with a collapsed random-effect scale (#531). The returned run and the stored run
   scores change; `get_objective` still returns Q. A run whose Laplace evaluation fails is
   ranked last with a warning.
+- `Multistart(screening = :ebe)` scores the Laplace approximation of the marginal
+  log-likelihood at the EBEs, i.e. the joint log-density plus the Laplace
+  log-determinant term (#531). Before, the score grew without bound as a random-effect
+  scale went to 0, and the screen kept the worst candidates. The kept candidates and the
+  logged screening range (now `best_screening_laplace_ll`) change.
 
 ## v0.3.0
 
