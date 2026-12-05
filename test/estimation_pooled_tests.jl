@@ -414,6 +414,16 @@ end
     # plug-in is the fixed-draw MC mean, not zero
     re = NoLimits.get_random_effects(res)
     @test all(isfinite, re.η.η_1)
+
+    # heterogeneous shapes: one concretely typed fill, the covariate-free plug-in reused (#527)
+    lay = NoLimits._pooled_eta_layout(dm)
+    @test lay isa NoLimits._PooledEtaLayout
+    @test lay.reuse == [true]
+    θ0 = NoLimits.get_θ0_untransformed(model.fixed.fixed)
+    strategies = NoLimits._pooled_plugin_strategies(dm, θ0; mc_draws = 16)
+    ηs = @inferred NoLimits._compute_pooled_etas(dm, θ0, strategies, lay)
+    @test isconcretetype(typeof(ηs))
+    @test all(η -> η.η == ηs[1].η, ηs)
 end
 
 # ─── 9. inert parameter: moves neither plug-in nor spread → loud warning ──────────
