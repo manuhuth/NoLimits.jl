@@ -4702,17 +4702,17 @@ end
 end
 
 # Function barrier: the counts m_l are runtime values, so the compressed types are
-# known only here.
+# known only here. Returns the type-erased solution (`nothing` on failure), so the
+# caller's continuation does not cross this dynamic call.
 function _ll_solve_compressed(
-        cache::_LLCache, prob, xs, nu, lv, ms, reset, builder, compiled, k::K = identity;
-        eager::Bool = false
-    ) where {K}
+        cache::_LLCache, prob, xs, nu, lv, ms, reset; eager::Bool = false
+    )
     xc = [_dual_seed(xs[j], lv, ms, j) for j in eachindex(xs)]
     sol = _ll_ode_solve_baked(
         cache, remake(prob; u0 = xc[1:nu], p = xc[(nu + 1):end]), reset; eager = eager
     )
-    SciMLBase.successful_retcode(sol) || return _ll_failed(k, sol.retcode)
-    return k(builder(_DualExpandSol{eltype(xs)}(sol, map(l -> l[2], lv)), compiled))
+    SciMLBase.successful_retcode(sol) || return _ll_drop_solve(sol.retcode)
+    return _DualExpandSol{eltype(xs)}(sol, map(l -> l[2], lv))
 end
 
 # Solution wrapper read by the DE accessors: states come back with the original partials.
@@ -4848,26 +4848,33 @@ function _ll_solve_de(
     )
 end
 
-# `sol` is a small union of closed-form solution types: split here, so each branch hands
-# its concrete accessors to `k` instead of merging them into one boxed value.
+# `sol` is a small union of closed-form solution types, or not inferred (template solve):
+# `k` then runs on concrete accessors instead of on one boxed value.
 @noinline _ll_accessors_then(k::K, builder, sol, compiled) where {K} = k(builder(sol, compiled))
 
-# Template solve of `_ll_solve_de` behind a function barrier: templates are cached in a
-# `Vector{Any}` (their type is known only once built), so `prob` is concrete only here.
+# Template solve of `_ll_solve_de`. Templates are cached in a `Vector{Any}`, so `prob` is
+# not inferred; `@nospecialize` keeps this call static. A dynamic call boxes its
+# arguments, and `k` holds the DataModel by value (about 1 kB), so `k` crosses at most
+# one dynamic call (`_ll_accessors_then`), and none on the compressed dual path.
 function _ll_solve_template(
-        cache::_LLCache, prob, layout, u0_T, p_flat, events, builder, compiled,
-        k::K, eager::Bool
+        cache::_LLCache, @nospecialize(prob), layout, u0_T, p_flat, events, builder,
+        compiled, k::K, eager::Bool
     ) where {K}
     reset = events === nothing ? nothing :
         _CrossingReset((), Base.RefValue{Bool}[], (), events)
     cmp = cache.dual_compress && _layout_dual_free(layout) ?
         _ode_dual_compress(u0_T, p_flat) : nothing
-    cmp === nothing || return _ll_solve_compressed(
-        cache, prob, cmp..., reset, builder, compiled, k; eager = eager
-    )
+    if cmp !== nothing
+        xs, nu, lv, ms = cmp
+        w = _ll_solve_compressed(
+            cache, prob, xs, nu, lv, ms, reset; eager = eager
+        )::Union{Nothing, _DualExpandSol{eltype(p_flat)}}
+        w === nothing && return _ll_failed_value(k)
+        return k(builder(w, compiled))
+    end
     sol = _ll_ode_solve_baked(cache, remake(prob; u0 = u0_T, p = p_flat), reset; eager = eager)
     SciMLBase.successful_retcode(sol) || return _ll_failed(k, sol.retcode)
-    return k(builder(sol, compiled))
+    return _ll_accessors_then(k, builder, sol, compiled)
 end
 
 # General path: every crossing gets an event callback; a :rootval is 0 when its
@@ -4968,9 +4975,14 @@ function __loglikelihood_individual(dm::DataModel, idx::Int, θ, η_ind, cache::
     get_de(model) === nothing &&
         return _ll_individual_rows(dm, idx, θ, η_ind, cache, nothing, nothing)
     pre = calculate_prede(model, θ, η_ind, get_const_cov(get_individuals(dm)[idx]))
-    # The rows run as the solve's continuation, where the accessors are concrete.
-    return _ll_solve_de(dm, idx, θ, η_ind, cache, pre, _LLRowsK(dm, idx, θ, η_ind, cache, pre))
+    T_el = promote_type(eltype(θ), eltype(η_ind))
+    # `pre` is not inferred for every preDE block: concrete behind this barrier.
+    return convert(T_el, _ll_solve_rows(dm, idx, θ, η_ind, cache, pre))::T_el
 end
+
+# The rows run as the solve's continuation, where the accessors are concrete.
+_ll_solve_rows(dm, idx, θ, η_ind, cache, pre) =
+    _ll_solve_de(dm, idx, θ, η_ind, cache, pre, _LLRowsK(dm, idx, θ, η_ind, cache, pre))
 
 # Row part of the individual log-likelihood, given the DE accessors (`nothing` without a
 # DE) and the preDE values (`nothing`: computed here when needed).
@@ -5178,11 +5190,6 @@ function _ll_rows_obs_rowwise(
     return ll
 end
 
-# HMM-capable continuation of `_loglikelihood_individual`, entered at the first row
-# whose formulas produce an HMM-family outcome distribution. Forward-filtering state is
-# allocated once up front (assigned-once slots — no loop-carried phi nodes) and the
-# per-column prior store is positional instead of a `Dict{Symbol, Any}`: both keep the
-# function reverse-mode-AD-friendly and avoid hashing on the HMM hot path.
 # One HMM observation column of one row, specialized on the concrete `dist`/`y` types
 # (a function barrier where they are not inferred, as on the rowwise path). Returns `(v, status)`:
 # `:ok` (add v), `:prior` (missing observation, prior updated), `:bad` (likelihood -Inf).
@@ -5230,7 +5237,10 @@ end
     return _hmm_logpdf_and_posterior(dist_use, y)
 end
 
-# Forward-filtering state of one individual, one slot per outcome column.
+# Forward-filtering state of one individual, one slot per outcome column, allocated once
+# up front (assigned-once slots, no loop-carried phi nodes). The per-column prior store is
+# positional instead of a `Dict{Symbol, Any}`: both keep the HMM row loops
+# reverse-mode-AD-friendly and avoid hashing on the hot path.
 function _hmm_filter_state(n_cols::Int, ::Type{T}) where {T}
     return (
         falses(n_cols), Vector{Vector{T}}(undef, n_cols),
@@ -5280,6 +5290,8 @@ function _ll_rows_hmm(
     return ll
 end
 
+# HMM-capable continuation of the row loop, entered at the first row whose formulas
+# produce an HMM-family outcome distribution.
 function _loglikelihood_rows_hmm(
         dm::DataModel, idx::Int, θ, η_ind, cache::_LLCache,
         sol_accessors, i_start::Int
