@@ -1690,6 +1690,53 @@ end
         θs[i] += s
         @test reference(θs...)[1] <= reference(θ̂.a, θ̂.λ, θ̂.σ)[1] + 1.0e-6
     end
+
+    # an upper edge that depends on θ: Uniform(-w, w). ForwardDiff orders Duals by value, then
+    # partials, so a mode exactly on +w left the support under Dual θ (Laplace -Inf, FOCEI
+    # without the slope term). The integrand is Gaussian on [-w, w], so the one-sided value
+    # is the exact marginal up to the far edge's factor.
+    model_w = @Model begin
+        @fixedEffects begin
+            a = RealNumber(0.5)
+            w = RealNumber(0.8; scale = :log)
+            σ = RealNumber(0.4; scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @randomEffects begin
+            η = RandomEffect(Uniform(-w, w); column = :ID)
+        end
+        @formulas begin
+            y ~ Normal(a + η, σ)
+        end
+    end
+    rng_w = Xoshiro(77)
+    y_w = [0.5 + e + 0.4 * randn(rng_w) for e in repeat(1.3 .* randn(rng_w, N), inner = nt)]
+    dm_w = DataModel(model_w, DataFrame(ID = ids, t = df.t, y = y_w); primary_id = :ID, time_col = :t)
+    ys_w = [y_w[ids .== id] for id in unique(ids)]
+    # log(Φ(u) - Φ(l)) in the tails
+    lΦw(l, u) = l > 0 ? lΦw(-u, -l) :
+        logcdf(Normal(), u) + log1p(-exp(logcdf(Normal(), l) - logcdf(Normal(), u)))
+    exact_w(a, w, σ) = sum(ys_w) do yi
+        n = length(yi)
+        r = yi .- a
+        rb = sum(r) / n
+        s = σ / sqrt(n)
+        -n / 2 * log(2π * σ^2) - sum(abs2, r .- rb) / (2σ^2) - log(2w) + log(2π * s^2) / 2 +
+            lΦw((-w - rb) / s, (w - rb) / s)
+    end
+    θ_w = NoLimits.get_params(dm_w; scale = :untransformed)
+    x_w = collect(θ_w)
+    @test count(yi -> sum(yi .- θ_w.a) / nt > θ_w.w, ys_w) >= 2   # modes on the upper edge
+    for method in (NoLimits.Laplace(), NoLimits.FOCEI())
+        og_w(x) = NoLimits.objective_and_gradient(method, dm_w, ComponentArray(x, getaxes(θ_w)))
+        v, g = og_w(x_w)
+        @test isapprox(v, exact_w(x_w...); atol = 1.0e-6)
+        @test collect(g) ≈ ForwardDiff.gradient(x -> exact_w(x...), x_w) rtol = 1.0e-6
+        @test ForwardDiff.jacobian(x -> collect(og_w(x)[2]), x_w) ≈
+            ForwardDiff.hessian(x -> exact_w(x...), x_w) rtol = 1.0e-6
+    end
 end
 
 @testset "edge term: interval probability and two correlated bounded coordinates (#596)" begin
