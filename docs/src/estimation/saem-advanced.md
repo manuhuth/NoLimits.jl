@@ -174,6 +174,16 @@ model = @Model begin
     end
 end
 
+df = DataFrame(
+    ID = repeat(1:6, inner = 3),
+    SITE = repeat([:S1, :S2], inner = 9),
+    t = repeat([0.0, 1.0, 2.0], 6),
+    y = [0.42, 0.71, 0.88, 1.35, 1.49, 1.80, -0.31, -0.12, 0.15,
+         0.93, 1.10, 1.37, 0.05, 0.31, 0.44, 1.62, 1.85, 2.01],
+)
+
+dm = DataModel(model, df; primary_id=:ID, time_col=:t)
+
 # Collapse eta_site toward a fixed effect over the run
 method = NoLimits.SAEM(;
     sampler=Turing.MH(),
