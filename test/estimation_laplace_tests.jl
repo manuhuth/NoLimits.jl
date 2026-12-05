@@ -242,6 +242,19 @@ end
     _grad_jacobian_matches_fd(NoLimits.Laplace(), dm)
     _grad_jacobian_matches_fd(NoLimits.FOCEI(), dm)
     _grad_jacobian_matches_fd(NoLimits.Laplace(), fx_ode_dm())
+    # a Dual-typed cache (built under an outer ForwardDiff pass) returns the Float64 gradient,
+    # also on a cache hit (#538)
+    let θ = get_θ0_untransformed(NoLimits.get_model(dm).fixed.fixed), b = [0.1, -0.2]
+        _, infos, cc = NoLimits.build_re_batch_infos(dm, NamedTuple())
+        llc = NoLimits.build_likelihood_cache(dm; force_saveat = true)
+        ref = ForwardDiff.gradient(NoLimits._LaplaceLogfBatch(dm, infos[1], θ, cc, llc), b)
+        c = NoLimits._init_laplace_eval_cache(length(infos), ForwardDiff.Dual{Nothing, Float64, 1})
+        for _ in 1:2   # the second call is a cache hit
+            g, _ = NoLimits._laplace_gradb_cached!(c, 1, dm, infos[1], θ, cc, llc, b)
+            @test g isa Vector{Float64}
+            @test g ≈ ref rtol = 1.0e-12
+        end
+    end
 end
 
 @testset "Laplace batching with constant RE levels" begin
