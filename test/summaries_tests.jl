@@ -249,7 +249,9 @@ end
     @test sparse_summary.n_single_obs_individuals == 1
     @test sparse_summary.n_unique_obs_times == 1
     @test sparse_summary.global_time_min == sparse_summary.global_time_max == 0.5
-    @test isnan(only(sparse_summary.outcome_stats).stats.sd)
+    # population sd (divisor n): 0 for a single value (#536)
+    @test only(sparse_summary.outcome_stats).stats.sd == 0.0
+    @test sparse_summary.obs_per_individual.sd == 0.5   # counts 0 and 1
     @test only(sparse_summary.outcome_stats).n_missing == 3
 
     txt = sprint(show, MIME"text/plain"(), s)

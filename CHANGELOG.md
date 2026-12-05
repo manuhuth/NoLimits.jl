@@ -186,6 +186,9 @@ This release changes the plotting API without deprecation paths:
   like their missing check, so a `NaN` on an event row is no longer rejected. Dynamic
   covariates are still checked on all rows (#536).
 
+- `summarize(dm)`: every `sd` of `DescriptiveStats` is the population standard deviation
+  (divisor `n`), now documented, and is `0.0` instead of `NaN` for a single value (#536).
+
 ## v0.3.0
 
 ### Breaking

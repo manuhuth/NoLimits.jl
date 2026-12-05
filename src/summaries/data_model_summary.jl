@@ -8,7 +8,11 @@ using Statistics
     DescriptiveStats
 
 Descriptive statistics for a numeric variable. Contains `n`, `mean`, `sd`, `min`,
-`q25`, `median`, `q75`, and `max`.
+`q25`, `median`, `q75`, and `max`, computed over the finite values.
+
+`sd` is the population standard deviation, `sqrt(sum((x .- mean).^2) / n)` (divisor `n`,
+`std(x; corrected = false)`), so it is `0.0` for `n = 1`. Multiply by
+`sqrt(n / (n - 1))` for the sample standard deviation.
 """
 struct DescriptiveStats
     n::Int
@@ -85,7 +89,7 @@ function _descriptive_stats(values)
     return DescriptiveStats(
         length(vals),
         mean(vals),
-        length(vals) == 1 ? NaN : std(vals; corrected = false),
+        std(vals; corrected = false),
         minimum(vals),
         q25,
         q50,
