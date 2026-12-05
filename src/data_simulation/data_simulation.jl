@@ -145,7 +145,7 @@ end
 # identical whether or not an entry is masked.
 function _simulate_obs_rows!(
         dm::DataModel, idx::Int, θ, η, sol_accessors, rng,
-        replace_missings::Bool, check_df, store, on_missing
+        replace_missings::Bool, check_df, store, on_missing; noise::Bool = true
     )
     model = get_model(dm)
     ind = get_individuals(dm)[idx]
@@ -154,6 +154,7 @@ function _simulate_obs_rows!(
     obs_cols = get_obs_cols(dm)
     rowwise_re = _needs_rowwise_random_effects(dm, idx; obs_only = true)
     hmm_states = Dict{Symbol, Int}()
+    hmm_probs = Dict{Symbol, Vector{Float64}}()
     for (i, row) in enumerate(obs_rows)
         vary = _varying_at(dm, ind, i, row)
         η_row = _row_random_effects_at(dm, idx, i, η, rowwise_re; obs_only = true)
@@ -162,7 +163,22 @@ function _simulate_obs_rows!(
             calculate_formulas_obs(model, θ, η_row, const_cov, vary, sol_accessors)
         for col in obs_cols
             dist = getproperty(obs, col)
-            if _is_hmm_dist(dist)
+            if !noise
+                # Propagate the hidden-state probabilities instead of a sampled path, so
+                # the value is E[y] over the hidden-state path and the emission noise.
+                if _is_hmm_dist(dist)
+                    dist isa CoarsedObservedStatesMarkovModel &&
+                        error("simulate_data(noise = false): outcome $(col) is a coarsed (set-valued) Markov outcome, which has no mean.")
+                    p = get(hmm_probs, col, nothing)
+                    dist = p === nothing ? dist : _hmm_with_initial_probs(dist, p)
+                    hmm_probs[col] = _sanitize_hmm_probs(probabilities_hidden_states(dist))
+                end
+                if !replace_missings && ismissing(check_df[row, col])
+                    on_missing(col, i, row)
+                    continue
+                end
+                val = _sim_mean(dist, col)
+            elseif _is_hmm_dist(dist)
                 prev_state = get(hmm_states, col, 0)
                 state = prev_state == 0 ?
                     _sample_hmm_hidden_state(rng, dist) :
@@ -190,16 +206,26 @@ function _simulate_obs_rows!(
 end
 
 function _simulate_individual!(
-        df::DataFrame, dm::DataModel, idx::Int, θ, re_samples, rng, replace_missings::Bool
+        df::DataFrame, dm::DataModel, idx::Int, θ, re_samples, rng, replace_missings::Bool,
+        noise::Bool = true
     )
     η = _sampled_random_effects_for_individual(dm, idx, re_samples)
     sol_accessors = _simulate_sol_accessors(dm, idx, θ, η)
     _simulate_obs_rows!(
         dm, idx, θ, η, sol_accessors, rng, replace_missings, df,
         (col, i, row, val) -> (df[row, col] = val),
-        (col, i, row) -> nothing
+        (col, i, row) -> nothing; noise = noise
     )
     return nothing
+end
+
+function _sim_mean(dist, col::Symbol)
+    try
+        return dist isa Distributions.MultivariateDistribution ? _re_mean(dist) : mean(dist)
+    catch err
+        err isa MethodError || rethrow()
+        error("simulate_data(noise = false): outcome $(col) has a $(nameof(typeof(dist))) distribution, which defines no mean.")
+    end
 end
 
 function _warn_bad_value(dm::DataModel, row::Int, col::Symbol, dist, val)
@@ -249,6 +275,60 @@ function _sample_random_effects(dm::DataModel, rng, θ)
         samples[re] = vals
     end
     return samples
+end
+
+# User-supplied random effects in the per-level layout of `_sample_random_effects`;
+# `drawn` gives the expected names, levels and shapes.
+function _supplied_random_effects(dm::DataModel, src::AbstractDataFrame, drawn)
+    groups = get_re_groups(get_random(get_model(dm)))
+    levels = get_re_group_info(dm).values
+    out = Dict{Symbol, Vector{Any}}()
+    for (re, vals) in drawn
+        col = getfield(groups, re)
+        names = flatten_re_names(re, vals[1])
+        missing_cols = [n for n in vcat(col, names) if !hasproperty(src, n)]
+        isempty(missing_cols) ||
+            error("random_effects is missing column(s) $(join(missing_cols, ", ")) for random effect $(re) (grouping column $(col)).")
+        out[re] = map(enumerate(getfield(levels, re))) do (g, level)
+            rows = findall(isequal(level), src[!, col])
+            isempty(rows) &&
+                error("random_effects has no row with $(col) = $(repr(level)) for random effect $(re).")
+            x = identity.([src[r, n] for r in rows, n in names])
+            all(r -> isequal(x[r, :], x[1, :]), axes(x, 1)) ||
+                error("random_effects: $(re) differs across the rows with $(col) = $(repr(level)).")
+            v = vals[g] isa Number ? x[1, 1] : reshape(x[1, :], size(vals[g]))
+            _checked_re_value(re, level, v, vals[g])
+        end
+    end
+    return out
+end
+
+function _supplied_random_effects(dm::DataModel, src::Union{NamedTuple, AbstractDict}, drawn)
+    spec = _normalize_constants_re(dm, _as_namedtuple(src))
+    levels = get_re_group_info(dm).values
+    out = Dict{Symbol, Vector{Any}}()
+    for (re, vals) in drawn
+        haskey(spec, re) || error("random_effects has no entry for random effect $(re).")
+        d = getfield(spec, re)
+        out[re] = map(enumerate(getfield(levels, re))) do (g, level)
+            haskey(d, level) ||
+                error("random_effects for $(re) has no value for level $(repr(level)).")
+            _checked_re_value(re, level, d[level], vals[g])
+        end
+    end
+    return out
+end
+
+function _checked_re_value(re::Symbol, level, v, template)
+    ok = template isa Number ? v isa Real :
+        (v isa AbstractArray{<:Real} && size(v) == size(template))
+    ok || error(
+        "random_effects: $(re) at level $(repr(level)) must be " *
+            (template isa Number ? "a real number" : "a real array of size $(size(template))") *
+            ", got $(repr(v))."
+    )
+    all(isfinite, v) || error("random_effects: $(re) at level $(repr(level)) must be finite, got $(v).")
+    return float.(v)
 end
 
 function _attach_random_effects!(df::DataFrame, dm::DataModel, re_samples)
@@ -322,13 +402,16 @@ function _resolve_sim_theta(dm::DataModel, theta_untransformed)
 end
 
 """
-    simulate_data(dm::DataModel; rng, replace_missings, serialization, theta_untransformed) -> DataFrame
+    simulate_data(dm::DataModel; rng, replace_missings, serialization, theta_untransformed,
+                  random_effects, noise) -> DataFrame
 
 Simulate observations from a `DataModel` using the provided parameter values, or the model's initial parameter values if none are given.
 
 
-Random effects are drawn from their prior distributions and observation columns are
-replaced with draws from the model's observation distributions. Non-observation columns
+Random effects are drawn from their prior distributions (or taken from `random_effects`)
+and observation columns are replaced with draws from the model's observation distributions
+(or their means with `noise = false`). The random-effect values are attached as columns
+(`η` for a scalar random effect, `η_1`, `η_2`, ... for a vector-valued one). Other columns
 are left unchanged.
 
 # Keyword Arguments
@@ -339,6 +422,22 @@ are left unchanged.
   strategy (e.g. `EnsembleThreads()`).
 - `theta_untransformed = nothing`: fixed-effect parameter vector used for simulation on
   the natural scale. If `nothing`, use the model's declared initial values (`θ0`).
+- `random_effects = nothing`: random-effect values to simulate at instead of drawing them.
+  Either a `DataFrame` holding each random effect's grouping column and its attached
+  columns, such as the output of an earlier `simulate_data` call, or a `NamedTuple` keyed
+  by random-effect name and then group level, as `constants_re` in `fit_model`
+  (`(; η = (; A = 0.1, B = -0.2))`; a `Dict` for non-`Symbol` levels). Every random effect
+  and every level in `dm` needs a finite value of the declared shape; anything else throws.
+  The random effects are still drawn and discarded, so the observation draws equal those of
+  the call without `random_effects` and the same `rng` seed.
+- `noise::Bool = true`: if `false`, each observation is the mean of its observation
+  distribution at the given parameters and random effects, and `rng` is used only for
+  random effects. For censored outcomes this is the mean of the censored distribution
+  (including the mass at the bounds). For HMM and observed-states Markov outcomes it is the
+  mean over the hidden-state path: the state probabilities are propagated from row to row
+  instead of a sampled state. An outcome whose distribution has no `mean` method
+  (including coarsed Markov outcomes) throws; a mean that is `NaN` or infinite (e.g.
+  `Cauchy`) is returned with the usual invalid-value warning.
 
 # Returns
 A copy of `dm.df` with simulated observation values.
@@ -347,7 +446,9 @@ function simulate_data(
         dm::DataModel; rng = Random.default_rng(),
         replace_missings::Bool = false,
         serialization::SciMLBase.EnsembleAlgorithm = EnsembleSerial(),
-        theta_untransformed = nothing
+        theta_untransformed = nothing,
+        random_effects = nothing,
+        noise::Bool = true
     )
     _check_serialization(serialization)
     df = deepcopy(get_df(dm))
@@ -356,6 +457,8 @@ function simulate_data(
     _WARNED_FAILED_SOLVE[] = false
 
     re_samples = _sample_random_effects(dm, rng, θ)
+    random_effects === nothing ||
+        (re_samples = _supplied_random_effects(dm, random_effects, re_samples))
     _attach_random_effects!(df, dm, re_samples)
 
     # One child stream per individual, so seeded output does not depend on the
@@ -364,14 +467,14 @@ function simulate_data(
     if serialization isa SciMLBase.EnsembleThreads
         try
             Threads.@threads for i in eachindex(seeds)
-                _simulate_individual!(df, dm, i, θ, re_samples, Random.Xoshiro(seeds[i]), replace_missings)
+                _simulate_individual!(df, dm, i, θ, re_samples, Random.Xoshiro(seeds[i]), replace_missings, noise)
             end
         catch e
             throw(_nl_unwrap_exception(e))  # same exception as the serial path (#497)
         end
     else
         for i in eachindex(seeds)
-            _simulate_individual!(df, dm, i, θ, re_samples, Random.Xoshiro(seeds[i]), replace_missings)
+            _simulate_individual!(df, dm, i, θ, re_samples, Random.Xoshiro(seeds[i]), replace_missings, noise)
         end
     end
 
@@ -388,7 +491,8 @@ function simulate_data(
 end
 
 """
-    simulate_data_model(dm::DataModel; rng, replace_missings, serialization, theta_untransformed) -> DataModel
+    simulate_data_model(dm::DataModel; rng, replace_missings, serialization, theta_untransformed,
+                        random_effects, noise) -> DataModel
 
 Simulate observations from a `DataModel` and return a new `DataModel` wrapping the
 simulated data.
@@ -403,19 +507,24 @@ Calls [`simulate_data`](@ref) and constructs a fresh `DataModel` from the result
   the strategy stored in `dm`.
 - `theta_untransformed = nothing`: fixed-effect parameter vector used for simulation on
   the natural scale. Forwarded to [`simulate_data`](@ref).
+- `random_effects = nothing`, `noise::Bool = true`: forwarded to [`simulate_data`](@ref).
 """
 function simulate_data_model(
         dm::DataModel; rng = Random.default_rng(),
         replace_missings::Bool = false,
         serialization::SciMLBase.EnsembleAlgorithm = dm.config.serialization,
-        theta_untransformed = nothing
+        theta_untransformed = nothing,
+        random_effects = nothing,
+        noise::Bool = true
     )
     df_sim = simulate_data(
         dm;
         rng = rng,
         replace_missings = replace_missings,
         serialization = serialization,
-        theta_untransformed = theta_untransformed
+        theta_untransformed = theta_untransformed,
+        random_effects = random_effects,
+        noise = noise
     )
     cfg = dm.config
     return DataModel(
