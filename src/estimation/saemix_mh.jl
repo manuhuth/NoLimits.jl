@@ -11,7 +11,7 @@ using Random
 """
     SaemixMH(; n_kern1=2, n_kern2=2, n_kern3=2,
                proba_mcmc=0.4, stepsize_rw=0.4, rw_init=0.5,
-               target_accept=nothing, adapt_rate=nothing)
+               cold_start_sweeps=50, target_accept=nothing, adapt_rate=nothing)
 
 Saemix-style lightweight MH sampler for the SAEM/MCEM E-step.
 
@@ -45,6 +45,11 @@ eliminating interpreter and compilation overhead.
 - `proba_mcmc::Float64 = 0.4`: saemix acceptance-rate target.
 - `stepsize_rw::Float64 = 0.4`: saemix multiplicative adaptation step size.
 - `rw_init::Float64 = 0.5`: saemix initial RW scale multiplier.
+- `cold_start_sweeps::Int = 50`: burn-in sweeps run, and discarded, each time an existing
+  chain is replaced by a new one started from a prior draw. This happens with
+  `warm_start = false` (SAEM, MCEM, `sample_random_effects`) at every E-step after the
+  first, so each of these E-steps costs `cold_start_sweeps` sweeps more than with the
+  default `warm_start = true`, which keeps the chains and runs no burn-in.
 
 Backward-compatible aliases:
 
@@ -70,6 +75,7 @@ struct SaemixMH
     proba_mcmc::Float64
     stepsize_rw::Float64
     rw_init::Float64
+    cold_start_sweeps::Int
 end
 
 function SaemixMH(;
@@ -79,6 +85,7 @@ function SaemixMH(;
         proba_mcmc::Real = 0.4,
         stepsize_rw::Real = 0.4,
         rw_init::Real = 0.5,
+        cold_start_sweeps::Int = 50,
         target_accept = nothing,
         adapt_rate = nothing
     )
@@ -92,7 +99,9 @@ function SaemixMH(;
     0 < p_mcmc <= 1 || throw(ArgumentError("SaemixMH: proba_mcmc must be in (0, 1], got $p_mcmc."))
     step_rw >= 0 || throw(ArgumentError("SaemixMH: stepsize_rw must be >= 0, got $step_rw."))
     rw_init > 0 || throw(ArgumentError("SaemixMH: rw_init must be > 0, got $rw_init."))
-    return SaemixMH(n_kern1, n_kern2, n_kern3, p_mcmc, step_rw, rw_init)
+    cold_start_sweeps >= 0 ||
+        throw(ArgumentError("SaemixMH: cold_start_sweeps must be >= 0, got $cold_start_sweeps."))
+    return SaemixMH(n_kern1, n_kern2, n_kern3, p_mcmc, step_rw, rw_init, cold_start_sweeps)
 end
 
 # ---------------------------------------------------------------------------
@@ -708,6 +717,29 @@ function _saemixmh_kern3!(
     return
 end
 
+# One sweep: kernels 1, 2 and 3 in turn.
+function _saemixmh_sweep!(
+        state, dm::DataModel, info::REBatchInfo, θ_re, const_cache::REConstantsCache,
+        cache::_LLCache, rng::AbstractRNG, re_names::Vector{Symbol}, sampler::SaemixMH,
+        outer_iter::Int, anneal_sds::NamedTuple
+    )
+    _saemixmh_kern1!(
+        state, dm, info, θ_re, const_cache, cache, rng, re_names,
+        sampler.n_kern1, anneal_sds
+    )
+    _saemixmh_kern2!(
+        state, dm, info, θ_re, const_cache, cache, rng, re_names,
+        sampler.n_kern2, sampler.proba_mcmc, sampler.stepsize_rw,
+        anneal_sds
+    )
+    _saemixmh_kern3!(
+        state, dm, info, θ_re, const_cache, cache, rng, re_names,
+        sampler.n_kern3, outer_iter, sampler.proba_mcmc,
+        sampler.stepsize_rw, anneal_sds
+    )
+    return nothing
+end
+
 # ---------------------------------------------------------------------------
 # _mcem_sample_batch dispatch
 # ---------------------------------------------------------------------------
@@ -737,7 +769,8 @@ function _mcem_sample_batch(
     # (each used to recompute it; for PSD-Ω models that was a flat θ copy per call).
     θ_re = _symmetrize_psd_params(θ, get_fixed(get_model(dm)))
 
-    # Initialize or warm-start state
+    # Initialize or warm-start state. `restart`: an existing chain is replaced by a new one.
+    restart = !warm_start && last_params isa _SaemixMHState
     state = if warm_start && last_params isa _SaemixMHState
         last_params
     else
@@ -756,25 +789,23 @@ function _mcem_sample_batch(
         state.b; anneal_sds = anneal_sds
     )
 
-    # Run n_samples sweeps: each sweep = n_kern1 kernel-1 steps + n_kern2 kernel-2 steps.
-    # Every sweep is recorded as a column: SAEM only consumes the last one, but MCEM
-    # averages the whole set to form Q.
+    # A restarted chain starts at a prior draw: discard a burn-in before recording (#530).
+    if restart
+        for _ in 1:(sampler.cold_start_sweeps)
+            _saemixmh_sweep!(
+                state, dm, info, θ_re, const_cache, cache, rng, re_names, sampler,
+                outer_iter, anneal_sds
+            )
+        end
+    end
+    # Run n_samples sweeps (kernels 1-3 each). Every sweep is recorded as a column: SAEM
+    # only consumes the last one, but MCEM averages the whole set to form Q.
     n_sweeps = max(1, get(turing_kwargs, :n_samples, 1))
     samples = similar(state.b, nb, n_sweeps)
     for s in 1:n_sweeps
-        _saemixmh_kern1!(
-            state, dm, info, θ_re, const_cache, cache, rng, re_names,
-            sampler.n_kern1, anneal_sds
-        )
-        _saemixmh_kern2!(
-            state, dm, info, θ_re, const_cache, cache, rng, re_names,
-            sampler.n_kern2, sampler.proba_mcmc, sampler.stepsize_rw,
-            anneal_sds
-        )
-        _saemixmh_kern3!(
-            state, dm, info, θ_re, const_cache, cache, rng, re_names,
-            sampler.n_kern3, outer_iter, sampler.proba_mcmc,
-            sampler.stepsize_rw, anneal_sds
+        _saemixmh_sweep!(
+            state, dm, info, θ_re, const_cache, cache, rng, re_names, sampler,
+            outer_iter, anneal_sds
         )
         @views samples[:, s] .= state.b
     end

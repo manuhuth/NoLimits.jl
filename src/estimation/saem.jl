@@ -534,7 +534,10 @@ that `Laplace`/`FOCEI`/`GHQuadrature` maximize.
   here is ignored.
 - Mini-batching (E-step on a subset of batches per iteration): wrap the method in
   [`MiniBatch`](@ref).
-- `warm_start::Bool = true`: initialize the sampler from the previous iteration's modes.
+- `warm_start::Bool = true`: initialize the sampler from the previous iteration's modes. With `false` every
+  E-step after the first starts a new chain from a prior draw; with `SaemixMH` that chain
+  first runs `cold_start_sweeps` (default 50) burn-in sweeps that are discarded, so each
+  E-step costs that many sweeps more.
 - `verbose::Bool = false`: print per-iteration diagnostics.
 - `progress::Bool = true`: show a progress bar.
 - `mcmc_steps`: number of MCMC sweeps per E-step. Defaults for `SaemixMH` to one sweep per

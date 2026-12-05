@@ -35,7 +35,7 @@ NoLimits.MCEM_MCMC(;
   with `sample_schedule = 250`.
 - `turing_kwargs` - forwarded to Turing; the key `n_adapt` is interpreted explicitly. The key `n_samples` is overridden by `sample_schedule` and is read only when `sample_schedule = nothing`. Ignored by the native samplers.
 - `sample_schedule` - number of MCMC samples per iteration; accepts an integer, a vector (iteration-indexed), a function `iter -> n_samples`, or `nothing` (use `turing_kwargs.n_samples`, default 100).
-- `warm_start` - when `true`, reuses previous latent-state values as chain initialization.
+- `warm_start` - when `true`, reuses previous latent-state values as chain initialization. When `false`, every E-step after the first starts a new chain from a prior draw; with `SaemixMH` the new chain first runs `cold_start_sweeps` (default 50) burn-in sweeps that are discarded, so each E-step costs that many sweeps more.
 - `thin` - keep every `thin`-th draw for the M-step, but never fewer than 25 draws: the effective interval is `max(1, min(thin, S ÷ 25))` for `S` draws per iteration. With the default 100 samples, 25 draws are kept.
 
 `MCEM()` without an `e_step` builds its E-step from the shorthand keywords `sampler`, `turing_kwargs`, `sample_schedule` and `warm_start`, where `sample_schedule` defaults to `25` (25 warm-started `SaemixMH` sweeps per iteration, not thinned). The shorthand thins with `thin = 4` like `MCEM_MCMC`, so a `sample_schedule` of 50 or more keeps every `min(4, S ÷ 25)`-th draw. An explicit `MCEM_MCMC()` keeps its own default of 100 samples, thinned to 25.

@@ -231,6 +231,7 @@ These arguments configure the MCMC sampling of random effects at each SAEM itera
   - Must be at least `1`.
 - `warm_start`
   - When `true`, reuses latent-state sampler state between iterations where available.
+  - When `false`, every E-step after the first starts a new chain from a prior draw. With `SaemixMH` the new chain first runs `cold_start_sweeps` (default 50) burn-in sweeps that are discarded, so each E-step costs that many sweeps more than with `warm_start = true`.
 
 Mini-batch SAEM (the E-step on a random subset of batches per iteration) is a wrapper around the method: `fit_model(dm, MiniBatch(SAEM(); schedule = 20))`. See [Mini-batching](minibatch.md).
 

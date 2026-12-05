@@ -43,6 +43,7 @@ Constructor keywords:
 - `proba_mcmc::Float64 = 0.4`: saemix acceptance-rate target.
 - `stepsize_rw::Float64 = 0.4`: saemix multiplicative adaptation step size.
 - `rw_init::Float64 = 0.5`: saemix initial random-walk scale multiplier.
+- `cold_start_sweeps::Int = 50`: burn-in sweeps run and discarded each time an existing chain is replaced by a new one started from a prior draw, which happens at every E-step after the first with `warm_start = false`.
 
 Backward-compatible aliases:
 - `target_accept` maps to `proba_mcmc`.

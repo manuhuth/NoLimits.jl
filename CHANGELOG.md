@@ -155,6 +155,13 @@ This release changes the plotting API without deprecation paths:
   observation, for example in new data, hold `missing`. This applies to every
   `re_mode` and to MCMC/VI fits (#383).
 
+- SAEM and MCEM with `warm_start = false` and the `SaemixMH` sampler run a burn-in of
+  `cold_start_sweeps` sweeps (new `SaemixMH` keyword, default 50) each time an E-step
+  chain is restarted from a prior draw, and discard it (#530). Before, the restarted
+  chain ran only the recorded sweeps, and SAEM estimates were about 30 standard errors
+  off. Results of `warm_start = false` fits change, and each of their E-steps costs 50
+  sweeps more; `warm_start = true` (the default) is unchanged.
+
 ## v0.3.0
 
 ### Breaking

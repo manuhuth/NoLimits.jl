@@ -76,7 +76,10 @@ MCMC-based E-step for [`MCEM`](@ref). Accepts the native samplers
   `sample_schedule = nothing`.
 - `sample_schedule`: samples per E-step — `Int`, `Vector{Int}`, `Function(iter)->Int`, or
   `nothing` (use `turing_kwargs.n_samples`, default 100). Defaults to `100`.
-- `warm_start::Bool = true`: initialize sampler from previous iteration's modes.
+- `warm_start::Bool = true`: initialize sampler from previous iteration's modes. With `false` every
+  E-step after the first starts a new chain from a prior draw; with `SaemixMH` that chain
+  first runs `cold_start_sweeps` (default 50) burn-in sweeps that are discarded, so each
+  E-step costs that many sweeps more.
 - `thin::Int = 4`: keep every `thin`-th draw of the chain for the M-step (and the
   closed-form statistics), but never fewer than 25 draws: the effective interval is
   `max(1, min(thin, S ÷ 25))` for `S` draws per E-step, so small schedules are not thinned.
@@ -251,7 +254,10 @@ marginal likelihood that `Laplace`/`FOCEI`/`GHQuadrature` maximize.
   `MCEM_MCMC()` keeps its own default of 100 sweeps, thinned to 25 draws). The draws are
   thinned as in [`MCEM_MCMC`](@ref) with `thin = 4`: from 50 draws on, every
   `min(4, S ÷ 25)`-th of the `S` draws is kept.
-- `warm_start::Bool = true`: (legacy) initialize sampler from previous iteration's modes.
+- `warm_start::Bool = true`: (legacy) initialize sampler from previous iteration's modes. With `false` every
+  E-step after the first starts a new chain from a prior draw; with `SaemixMH` that chain
+  first runs `cold_start_sweeps` (default 50) burn-in sweeps that are discarded, so each
+  E-step costs that many sweeps more.
 - `verbose::Bool = false`: print per-iteration diagnostics.
 - `progress::Bool = true`: show a progress bar.
 - `store_diagnostics::Bool = false`: store per-iteration parameter trajectories
