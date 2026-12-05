@@ -84,6 +84,15 @@ end
         @test all(>=(0), p)
         @test maximum(abs.(p .- pr) ./ pr) < 1.0e-6
     end
+
+    # Explicit :pathsum drops a negligible resonance term (equal exit rates, ancestor mass
+    # 1e-12) in any time unit.
+    Qe = [-1.0 1.0 0.0; 0.0 -1.0 1.0; 0.0 0.0 0.0]
+    pe0 = [1.0e-12, 1 - 1.0e-12, 0.0]
+    for s in (1.0, 1.0e-6, 1.0e6)
+        pe = NoLimits._ct_hmm_probabilities_hidden_states(Qe .* s, pe0, 0.7 / s; mode = :pathsum)
+        @test pe ≈ exp(transpose(Qe) * 0.7) * pe0 atol = 1.0e-10
+    end
 end
 
 @testset "CT observed MC: cyclic Q auto mode is consistent with matrix exponential" begin

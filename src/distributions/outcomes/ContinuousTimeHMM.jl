@@ -88,8 +88,12 @@ function _ct_hmm_probabilities_pathsum_dag(
             end
             d = λ[j] - λ[r]
             # relative gate: for nearly equal rates the 1/d terms cancel catastrophically
-            if abs(d) <= max(eps_tol, 1.0e-4 * max(abs(λ[j]), abs(λ[r])))
-                abs(rhs) <= eps_tol || return nothing
+            λmax = max(abs(λ[j]), abs(λ[r]))
+            if abs(d) <= max(eps_tol, 1.0e-4 * λmax)
+                # Explicit :pathsum drops a negligible resonance term (relative floor, so
+                # rescaling time does not change the result); :auto hands it to expv.
+                rhs_tol = check_conditioning ? eps_tol : max(eps_tol, 1.0e-10 * λmax)
+                abs(rhs) <= rhs_tol || return nothing
                 C[j, r] = zero(Tprob)
             else
                 C[j, r] = rhs / d
