@@ -586,12 +586,17 @@ that `Laplace`/`FOCEI`/`GHQuadrature` maximize.
 - `rtol_Q = 1e-3`, `atol_Q = 1e-4`: same windowed drift test applied to the Q-function
   history; any non-finite Q in the window fails the check.
 - `consecutive_params::Int = 4`: consecutive iterations on which both the θ and the Q
-  drift tests must pass before the fit stops early.
+  drift tests must pass before the fit stops early. The fit then marks itself converged
+  and runs a terminal phase of up to `convergence_window` more iterations (fewer if
+  `maxiters` is reached) with step size `γ_j = 1/j`, where `j` starts at `⌈1/γ⌉` for the
+  `γ` of the iteration at which the tests passed, and returns the last iterate.
 - `convergence_window::Int = 50`: window length (≥ 4; compared halves have length
   `convergence_window ÷ 2`) for the drift tests. The window collects only
   post-stabilization iterates (after burn-in plus `t0` for `:robbins_monro`, after
   phase 1 for `:two_phase`) outside any active SA-anneal clamp, so the earliest possible
-  stop is `convergence_window + consecutive_params` iterations after stabilization ends.
+  stop is `2 * convergence_window + consecutive_params` iterations after stabilization
+  ends (the tests first pass after `convergence_window + consecutive_params`, then the
+  terminal phase runs).
 - `suffstats`: custom sufficient statistics function, or `nothing` to use the built-in. It
   receives the `DataModel` and must apply `get_weights(dm)` itself; it cannot be combined
   with `likelihood_weights` (nor can `q_from_stats` or `mstep_closed_form`). With
@@ -4441,6 +4446,9 @@ function _fit_model(
     param_streak = 0
     q_streak = 0
     converged = false
+    # Terminal phase after the drift test passes (#530): step γ = 1 / terminal_j.
+    terminal_j = 0
+    terminal_left = 0
     # Post-stabilization trajectory windows for the half-mean drift stopping test.
     conv_window = method.saem.convergence_window
     θ_window = Vector{T0}[]
@@ -4503,8 +4511,8 @@ function _fit_model(
         ) : nothing
     mstep_curv = _SAEMMStepCurvature()
     for iter in 1:(method.saem.maxiters)
-        γ = _saem_gamma_schedule(iter, method.saem)
-        sched_phase = _saem_schedule_phase(iter, method.saem)
+        γ = terminal_j > 0 ? 1.0 / terminal_j : _saem_gamma_schedule(iter, method.saem)
+        sched_phase = terminal_j > 0 ? :terminal : _saem_schedule_phase(iter, method.saem)
         mstep_skipped = false
         updated = _schedule_batches!(
             q_cache.batches_buf, method.saem.update_schedule,
@@ -5182,10 +5190,20 @@ function _fit_model(
 
         param_streak = pass_θ ? param_streak + 1 : 0
         q_streak = pass_Q ? q_streak + 1 : 0
-        if param_streak >= method.saem.consecutive_params &&
+        if terminal_j > 0
+            terminal_left -= 1
+            terminal_left == 0 && break
+            terminal_j += 1
+        elseif param_streak >= method.saem.consecutive_params &&
                 q_streak >= method.saem.consecutive_params
             converged = true
-            break
+            # The test can pass while γ is still large (0.5-0.75 by default), where the
+            # iterate carries about twice the Monte Carlo error of the full schedule: finish
+            # with γ_j = 1/j (j from ⌈1/γ⌉, so the step does not grow) for up to
+            # `convergence_window` iterations.
+            γ > 0 || break
+            terminal_j = ceil(Int, 1 / γ)
+            terminal_left = conv_window
         end
     end
     ProgressMeter.finish!(progress)

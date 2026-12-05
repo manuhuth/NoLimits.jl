@@ -161,6 +161,13 @@ This release changes the plotting API without deprecation paths:
   chain ran only the recorded sweeps, and SAEM estimates were about 30 standard errors
   off. Results of `warm_start = false` fits change, and each of their E-steps costs 50
   sweeps more; `warm_start = true` (the default) is unchanged.
+- When the SAEM drift test passes, the fit runs a terminal phase of up to
+  `convergence_window` more iterations with step size `γ_j = 1/j` (from `j = ⌈1/γ⌉`)
+  before it returns (#530). Before, it returned the iterate at the current step size,
+  typically 0.5 to 0.75, with about twice the Monte-Carlo error of the full schedule.
+  Early-stopped fits take up to `convergence_window` more iterations and their
+  estimates change; the terminal iterations are labelled `:terminal` in
+  `schedule_phase`.
 
 ## v0.3.0
 
