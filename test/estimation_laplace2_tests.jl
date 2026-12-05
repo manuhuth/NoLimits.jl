@@ -380,7 +380,7 @@ end
     @test NoLimits.get_objective(res_default) != NoLimits.get_objective(res_tdist)
 
     # GHQuadrature integrates against the declared base: compare with η-grid integrals
-    # of the flow's own density (marginal of the fit's mode-centered rule, and the prior
+    # of the flow's own density (marginal of the fit's reference-space rule, and the prior
     # mean under the prior-centered transport rule).
     for base in (MvNormal([0.5], [2.0;;]), MvTDist(5, zeros(1), ones(1, 1)))
         dm = DataModel(make_npf_model(base), df; primary_id = :ID, time_col = :t)

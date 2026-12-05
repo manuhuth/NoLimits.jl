@@ -121,10 +121,10 @@ concatenates the per-segment outputs:
 
     transform(re, z) = vcat(f_1(z[r_1]), f_2(z[r_2]), ..., f_K(z[r_K]))
 
-`logcorrection = 0` for all supported segment types:
+`logcorrection = 0` unless a flow segment has a non-standard base:
 - Gaussian (`f_k(z_k) = μ_k + L_k z_k`): GH weights absorb `N(z_k; 0, I)` exactly.
-- NPF (`f_k(z_k) = F_k(z_k)`, base `N(0,I)`): flow Jacobian cancels prior ratio
-  (another base `q0` adds the correction `log q0(z_k) - log N(z_k; 0, I)`).
+- NPF (`f_k(z_k) = F_k(z_k)`) with base `N(0,I)`: flow Jacobian cancels prior ratio.
+- NPF with another base `q0`: the segment adds `log q0(z_k) - log N(z_k; 0, I)`.
 
 The type parameter `T` tracks the element type of the accumulator (may be a
 `ForwardDiff.Dual` when `θ` carries gradient tags).
