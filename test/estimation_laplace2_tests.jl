@@ -879,9 +879,9 @@ end
     # every `Distributions.X(...)` random effect is seen as `:unknown`.
     @test NoLimits.get_re_types(NoLimits.get_random(m_nct)).η === :NoncentralT
 
-    # A bounded-support RE prior can put every empirical Bayes mode outside its support,
-    # so the Laplace objective is the finite infeasibility wall at every θ. That is not a
-    # converged fit, whatever the optimizer's return code says.
+    # Every empirical Bayes mode of this bounded-support RE prior lies on a support edge.
+    # The interior formula met the infeasibility wall there at every θ; the one-sided
+    # approximation (#525) gives the marginal of this Gaussian integrand.
     m_unif = @Model begin
         @fixedEffects begin
             a = RealNumber(0.4)
@@ -902,10 +902,19 @@ end
         y = repeat([10.0, -10.0, 10.0, -10.0], inner = 3)
     )
     dm_u = DataModel(m_unif, df_u; primary_id = :ID, time_col = :t)
+    θ_u = NoLimits.get_params(dm_u; scale = :untransformed)
+    # log(Φ(u) - Φ(l)) in the tails
+    lΦ(l, u) = l > 0 ? lΦ(-u, -l) :
+        logcdf(Normal(), u) + log1p(-exp(logcdf(Normal(), l) - logcdf(Normal(), u)))
+    exact_u = sum((10.0, -10.0, 10.0, -10.0)) do yi
+        r = yi - θ_u.a
+        sP = sqrt(3) / θ_u.σ
+        -3 / 2 * log(2π * θ_u.σ^2) - log(2) + log(2π) / 2 - log(sP) + lΦ((-1 - r) * sP, (1 - r) * sP)
+    end
+    v_u, _ = NoLimits.objective_and_gradient(NoLimits.Laplace(), dm_u, θ_u)
+    @test isapprox(v_u, exact_u; rtol = 1.0e-8)
     res_u = fit_model(dm_u, NoLimits.Laplace(; optim_kwargs = (maxiters = 3,)))
-    @test NoLimits.get_objective(res_u) >= 1.0e10
-    @test NoLimits.get_converged(res_u) === false
-    @test res_u.summary.notes isa AbstractString
+    @test NoLimits.get_objective(res_u) <= -exact_u + 1.0e-6
 end
 
 # ── Mini-batching over RE batches (#281) ─────────────────────────────────────
