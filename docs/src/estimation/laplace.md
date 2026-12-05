@@ -14,6 +14,10 @@ The Laplace approximation is a widely used technique for integrating out random 
   [`get_marginal_likelihood`](@ref) scales its quadrature rule by the Fisher-information
   curvature for these outcomes, and needs a higher `level` than for smooth outcomes.
 
+- Random effects with bounded support (for example `Exponential`, `Uniform`, or a
+  `truncated` distribution) are handled by a one-sided approximation when an EB mode lies on
+  the support edge; see [Modes on the Support Edge](#Modes-on-the-Support-Edge).
+
 If the model has no random effects, `Laplace` will raise an error. Use a fixed-effects method such as [`MLE`](mle.md) or [`MAP`](mle.md#MAP-Estimation) instead.
 
 ## Basic Usage
@@ -275,6 +279,47 @@ laplace_hutch = NoLimits.Laplace(;
     hutchinson_n=16,
 )
 ```
+
+## Modes on the Support Edge
+
+A univariate random effect with bounded support (`Exponential`, `Uniform`, `truncated(...)`,
+`Gamma` or `Beta` with a finite density at the edge) can have its EB mode on the support
+edge. The log joint density then has a non-zero slope at the mode, and the Gaussian integral
+of the Laplace formula over the whole real line is not the right approximation: with an
+`Exponential(λ)` random effect it grows like `-log λ` per such level as `λ → 0`.
+`Laplace` and `FOCEI` therefore use a one-sided approximation for these levels.
+
+- The inner problem is solved as a constrained maximisation. A coordinate is *active* when
+  its mode is exactly on the edge and the slope of the log joint density points out of the
+  support; the other coordinates of the batch satisfy the usual stationarity condition.
+- With `P = -H` the curvature at the constrained mode and `u_k` the outward slope of active
+  coordinate `k` in units of its posterior standard deviation,
+  `u_k = |∂ log f/∂b_k| · sqrt((P⁻¹)_kk)`, the batch contribution is
+  `log f(b*) + (q/2) log 2π - ½ logdet P + Σ_k c(u_k)` with
+  `c(u) = u²/2 + log Φ(-u) - log Φ(u)`.
+- `u²/2 + log Φ(-u)` is the Gaussian integral over the half-line instead of the real line.
+  For one active coordinate per batch this is the exact integral of the second-order
+  expansion over the half-space; for several active coordinates the product of the
+  one-dimensional factors is used, which is exact when these coordinates are uncorrelated
+  under `P⁻¹`.
+- `-log Φ(u)` makes the objective continuous when a mode moves onto or off the edge
+  (`c(0) = 0`): values of interior modes are those of the standard Laplace formula, and the
+  term is below `2.3e-2` for `u ≥ 2` and below `3e-5` for `u ≥ 4`. The objective has a kink
+  (continuous, not differentiable) in the fixed effects where a mode reaches the edge.
+- The outer gradient is exact: active coordinates move with the edge (not at all for a fixed
+  edge), free coordinates by the implicit function theorem restricted to them.
+
+After a fit with edge modes at the estimate, an `@info` message names the random effects and
+the number of levels concerned; the fit is not marked as not converged for this reason, and
+the EBE gradient diagnostic ignores the slope of active coordinates. If the one-sided
+approximation cannot be applied to a mode that is pushed against an edge (the log density is
+not finite at the edge, as for `Gamma` with shape below 1, or the constrained mode is not
+found), the standard formula is used for that level, a warning names the random effect, and
+the fit is marked as not converged. [`GHQuadrature`](ghquadrature.md) and an unbounded
+reparameterisation (for example a `Normal` random effect on the log scale) do not rely on
+this approximation; the accuracy of the one-sided formula is that of a Gaussian
+approximation of the integrand on the half-line. Multivariate random-effect distributions
+are not treated.
 
 ## Fixing Known Random-Effect Levels (`constants_re`)
 

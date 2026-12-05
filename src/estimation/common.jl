@@ -1928,7 +1928,9 @@ function _ebe_grad_norms(
         g, _ = _laplace_gradb_cached!(
             ebe_cache, bi, dm, info, θu, const_cache, ll_local, b
         )
-        gn = maximum(abs, g)
+        # a coordinate held on a support edge by an outward slope is at its mode (#525)
+        gn = ebe_cache.edge ? _edge_projected_norm(dm, info, θu, b, g, ll_local) :
+            maximum(abs, g)
         norms[bi] = isfinite(gn) ? Float64(gn) : Inf
     end
     return norms
@@ -1950,7 +1952,10 @@ function _warn_ebe_grad_tol(
     norms = _ebe_grad_norms(ebe_cache, dm, batch_infos, θu, const_cache, ll_cache)
     all(iszero, norms) && return nothing
     if _ebe_grad_exceeds(norms, tol)
-        @warn "$(label): the returned empirical Bayes estimates do not satisfy the EBE gradient tolerance for all batches; treat the marginal-likelihood approximation with care." max_grad = maximum(norms) grad_tol = tol
+        bounded = _bounded_support_res(dm, θu)
+        hint = isempty(bounded) ? "" :
+            " Random effect(s) $(join(string.(bounded), ", ")) have bounded support: a mode on the support edge has a non-zero gradient there; GHQuadrature or an unbounded reparameterisation (e.g. a Normal random effect on the log scale) avoids this."
+        @warn "$(label): the returned empirical Bayes estimates do not satisfy the EBE gradient tolerance for all batches; treat the marginal-likelihood approximation with care.$(hint)" max_grad = maximum(norms) grad_tol = tol
     end
     return nothing
 end

@@ -359,10 +359,12 @@ mutable struct _LaplaceCache{T, B, G, A, H}
     structures::Any
     # thread over the individuals of a structured batch (`batch_threading` of the method)
     batch_threading::Bool
+    # modes are solved with the support-edge treatment of laplace_edge.jl (Laplace/FOCEI)
+    edge::Bool
     # explicit inner ctor: the auto outer ctor leaves T unbound for θ_cache=nothing (Aqua, 1.10)
     function _LaplaceCache{T, B, G, A, H}(θ_cache, bstar_cache, grad_cache, ad_cache, hess_cache) where {T, B, G, A, H}
         return new{T, B, G, A, H}(
-            θ_cache, bstar_cache, grad_cache, ad_cache, hess_cache, nothing, nothing, nothing, false
+            θ_cache, bstar_cache, grad_cache, ad_cache, hess_cache, nothing, nothing, nothing, false, false
         )
     end
 end
@@ -1857,7 +1859,8 @@ function _laplace_compute_bstar_batch!(
         multistart = LaplaceMultistartOptions(0, 0, grad_tol, 5, :lhs),
         rng::AbstractRNG = _default_rng(),
         mcmc_candidates::Union{Nothing, AbstractMatrix} = nothing,
-        pool = nothing
+        pool = nothing,
+        edge::Bool = false
     )
     nb = get_n_b(info)
     st = _ba_get(cache, bi, info)
@@ -1885,6 +1888,10 @@ function _laplace_compute_bstar_batch!(
     logf(b) = st === nothing ?
         _laplace_logf_batch(dm, info, θ_val, b, const_cache, ll_cache; tctx = tctx) :
         _ba_logf(st, dm, θ_val, b, const_cache, ll_cache, pool, ctxs)
+    ebounds = edge ? _edge_bounds(dm, info, tctx) : nothing
+    ebounds !== nothing && _edge_pin_warm!(
+        cache, bi, dm, info, θ_val, const_cache, ll_cache, tctx, ebounds, grad_tol
+    ) && return nothing
     b0_default = _laplace_default_b0(dm, info, θ_val, const_cache, ll_cache; tctx = tctx)
     b_start = b0_default
     presolved = nothing   # inner solve already run from b_start (screened predictor start)
@@ -1995,6 +2002,16 @@ function _laplace_compute_bstar_batch!(
         )
         g0_norm = maximum(abs, g0)
         g_best_norm = isfinite(g0_norm) ? g0_norm : Inf
+    end
+    # mode on a support edge of a bounded random effect (laplace_edge.jl)
+    if ebounds !== nothing && isfinite(best_f) && g_best_norm > grad_tol
+        pinned = _edge_pin_solved(
+            cache, bi, dm, info, θ_val, const_cache, ll_cache, tctx, ebounds, b_best,
+            best_f, grad_tol
+        )
+        if pinned !== nothing
+            b_best, best_f, g_best_norm, H_best = pinned.b, pinned.logf, pinned.g_norm, nothing
+        end
     end
     use_mcmc = mcmc_candidates !== nothing && size(mcmc_candidates, 2) > 0
     # The inner multistart fires on cold starts (no usable previous mode for this
@@ -2274,10 +2291,16 @@ function _laplace_get_bstar!(
         progress::Bool = false,
         progress_desc::AbstractString = "EBE",
         mcmc_candidates_by_batch::Union{Nothing, Vector} = nothing,
-        active_batches::Union{Nothing, AbstractSet{Int}} = nothing
+        active_batches::Union{Nothing, AbstractSet{Int}} = nothing,
+        edge::Bool = cache.edge
     )
     _ba_structures!(cache, dm, batch_infos, const_cache)
     θ_vec = θ
+    # modes cached without the edge treatment are solved again
+    if edge && !cache.edge
+        cache.edge = true
+        cache.θ_cache = nothing
+    end
     if cache.θ_cache !== nothing && length(cache.θ_cache) == length(θ_vec)
         maxdiff = _maxabsdiff(θ_vec, cache.θ_cache)
         if isfinite(maxdiff) && maxdiff <= theta_tol
@@ -2327,7 +2350,8 @@ function _laplace_get_bstar!(
                 multistart = multistart,
                 rng = batch_rngs[bi],
                 mcmc_candidates = mcmc_candidates_by_batch === nothing ? nothing :
-                    mcmc_candidates_by_batch[bi]
+                    mcmc_candidates_by_batch[bi],
+                edge = edge
             )
             new_count = Threads.atomic_add!(ind_counter, max(0, get_n_b(info))) +
                 max(0, get_n_b(info))
@@ -2348,7 +2372,8 @@ function _laplace_get_bstar!(
                 multistart = multistart,
                 rng = batch_rngs[bi],
                 mcmc_candidates = mcmc_candidates_by_batch === nothing ? nothing :
-                    mcmc_candidates_by_batch[bi]
+                    mcmc_candidates_by_batch[bi],
+                edge = edge
             )
             ind_done += max(0, get_n_b(info))
             ProgressMeter.update!(p, ind_done)
@@ -3432,6 +3457,11 @@ function _laplace_grad_term(
         pool; hessian::LaplaceHessianOptions, rng::AbstractRNG, hmode::_HessMode,
         use_cache::Bool
     )
+    act = ebe_cache.edge ? _edge_active(dm, info, θ, b, cache) : nothing
+    act === nothing || return _edge_grad_batch(
+        dm, info, θ, b, const_cache, cache, bi, act[1], act[2];
+        hessian = hessian, hmode = hmode, bstar_cache = ebe_cache.bstar_cache
+    )
     st = _ba_get(ebe_cache, bi, info)
     if st !== nothing && eltype(θ) === Float64 && hessian.use_trace_logdet_grad &&
             !hessian.use_hutchinson
@@ -3465,6 +3495,11 @@ function _laplace_obj_term(
         dm::DataModel, info::REBatchInfo, θ::ComponentArray, b,
         const_cache::REConstantsCache, cache::_LLCache, ebe_cache::_LaplaceCache, bi::Int,
         pool, ad_cache; hessian::LaplaceHessianOptions, hmode::_HessMode, use_cache::Bool
+    )
+    act = ebe_cache.edge ? _edge_active(dm, info, θ, b, cache) : nothing
+    act === nothing || return _edge_obj_term(
+        dm, info, θ, b, const_cache, cache, bi, act[1], act[2];
+        hessian = hessian, hmode = hmode
     )
     st = _ba_get(ebe_cache, bi, info)
     if st !== nothing && eltype(θ) === Float64
@@ -3542,7 +3577,8 @@ function _laplace_objective_and_grad(
         multistart = multistart_opts,
         rng = rng,
         serialization = serialization,
-        active_batches = active
+        active_batches = active,
+        edge = _edge_possible(dm)
     )
     # b* (and the log-determinant cache keyed by it) belong to this θ
     use_cache = ebe_cache.θ_cache !== nothing && length(ebe_cache.θ_cache) == length(θ) &&
@@ -3648,7 +3684,8 @@ function _laplace_objective_only(
         multistart = multistart_opts,
         rng = rng,
         serialization = serialization,
-        active_batches = active
+        active_batches = active,
+        edge = _edge_possible(dm)
     )
     infT = convert(eltype(θ), Inf)
     use_cache = false
@@ -4378,6 +4415,12 @@ function _fit_laplace_family(
     )
     (infeasible_fit || !isfinite(final_obj)) &&
         _warn_nonfinite_fit(dm, fitted.untransformed, string(nameof(typeof(method))))
+    # Modes on a support edge (#525): a note where the one-sided approximation is used,
+    # not converged where it could not be applied.
+    infeasible_fit || !_edge_postfit(
+        ebe_cache, dm, batch_infos, fitted.untransformed, const_cache, ll_cache,
+        inner_opts.grad_tol, string(nameof(typeof(method)))
+    ) || (converged = false)
     summary = FitSummary(
         final_obj,
         !infeasible_fit && converged,
