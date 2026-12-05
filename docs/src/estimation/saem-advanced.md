@@ -96,7 +96,7 @@ Note: Turing-based samplers re-compile the model at each SAEM iteration and are 
 
 ## RE Annealing
 
-The `anneal_to_fixed` option progressively shrinks the prior standard deviation of selected Normal random effects from their initial value toward `anneal_min_sd` over the course of SAEM iterations. By the final iteration the prior SD is negligibly small, which effectively collapses the annealed RE into a fixed shift - the sampler can no longer move it away from its mean, so it behaves as a fixed effect without requiring a model change.
+The `anneal_to_fixed` option progressively shrinks the prior standard deviation of selected Normal random effects from their initial value toward `anneal_min_sd` over the course of SAEM iterations. With the `:exponential` and `:linear` schedules the prior SD reaches `anneal_min_sd` at the final iteration, which effectively collapses the annealed RE into a fixed shift - the sampler can no longer move it away from its mean, so it behaves as a fixed effect without requiring a model change. With `:gamma` the prior SD ends at `sd0 * (maxiters - t0)^(-kappa)`, about 4% of `sd0` with the defaults, so the RE is shrunk but not collapsed (see [Schedule Options](#Schedule-Options) below).
 
 Both the E-step sampler and the M-step Q function see the shrunken SD at each iteration, so the annealing is consistent across the entire algorithm.
 

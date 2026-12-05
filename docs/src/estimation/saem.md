@@ -207,7 +207,7 @@ The constructor arguments are organized into the following functional groups.
 | E-step retry | `max_estep_retries`, `retry_mcmc_steps` | Re-sample batches that yield a non-finite objective when `mstep_sa_on_params=true`. |
 | Final EB modes | `ebe_*`, `ebe_rescue_*` | Post-fit empirical Bayes mode optimization used by random-effects accessors. |
 | Bounds | `lb`, `ub` | Optional transformed-scale bounds on free fixed effects. |
-| RE annealing | `anneal_to_fixed`, `anneal_schedule`, `anneal_min_sd` | Progressive shrinkage of selected RE prior SDs toward zero, collapsing those effects to fixed by the final iteration. |
+| RE annealing | `anneal_to_fixed`, `anneal_schedule`, `anneal_min_sd` | Progressive shrinkage of selected RE prior SDs toward `anneal_min_sd`. `:exponential` and `:linear` reach it at the final iteration, collapsing those effects to fixed; `:gamma` ends at about 4% of the initial SD with the defaults. |
 | Diagnostics storage | `store_obsLL`, `obsLL_every`, `store_diagnostics`, `diagnostics_every` | Per-iteration observed-data log-likelihood and parameter histories stored in the fit diagnostics (needed by [`plot_em_trajectories`](@ref)). `obsLL_every` also sets how often the log-likelihood shown by `verbose` and the progress bar is computed. |
 | Preconditioning | `precondition` | M-step optimizes a scaled offset from the start values (see the [`SAEM`](@ref) docstring). |
 | Observed information | `louis`, `louis_draws` | Louis' identity information for Wald UQ (see [Observed Information Inputs](#observed-information-inputs)). |
