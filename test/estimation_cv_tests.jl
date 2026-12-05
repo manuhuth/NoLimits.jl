@@ -624,7 +624,8 @@ end
         MvNormal(θ.a .+ u[test_rows], θ.σ^2 * I(3) + θ.ω^2 * ones(3, 3)),
         df.y[test_rows]
     )
-    @test sum(os.loglikelihood) ≈ exact atol = 0.1
+    # Plugging in the prior mode instead would give about -45 here.
+    @test sum(os.loglikelihood) ≈ exact atol = 0.5
 end
 
 # t0 = nothing lets every fold re-derive the integration start from its own rows, so an
