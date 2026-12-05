@@ -155,6 +155,12 @@ This release changes the plotting API without deprecation paths:
   observation, for example in new data, hold `missing`. This applies to every
   `re_mode` and to MCMC/VI fits (#383).
 
+- The model functions of `NNParameters` (Lux and SimpleChains) and `SoftTreeParameters`
+  check the length of the parameter vector on every call and raise a `DimensionMismatch`
+  naming the parameter, the given and the expected length, as `FFNN` and splines do
+  (#533). A too-long vector, whose extra entries were ignored, is now an error, and a
+  short vector no longer reads past the end of the array (SimpleChains).
+
 ## v0.3.0
 
 ### Breaking
