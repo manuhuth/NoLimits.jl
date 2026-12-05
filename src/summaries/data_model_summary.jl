@@ -33,6 +33,12 @@ Structured summary of a [`DataModel`](@ref). Created by `summarize(dm)`.
 Provides individual-level, covariate, outcome, and random-effects statistics, as
 well as data-quality checks (duplicate times, non-monotonic time, missing values).
 Displayed via `Base.show`.
+
+The duplicate count `n_duplicate_id_time_obs` counts, per outcome, the observations whose
+(ID, time) repeats an earlier observation of the same outcome, as the duplicate-time
+warning of `DataModel` does; long-format rows of different outcomes at one time are not
+duplicates. The random-effect levels (`n_levels`, `rows_per_level`) are the levels the
+DataModel's individuals use.
 """
 struct DataModelSummary
     model_type::Symbol
@@ -385,15 +391,14 @@ function summarize(dm::DataModel)
     global_time_max = isempty(obs_t) ? NaN : maximum(obs_t)
     n_unique_obs_times = length(unique(obs_t))
 
-    idcol = getproperty(get_df(dm), get_primary_id(dm))
+    # Per outcome, as DataModel's duplicate-time warning (#536).
     n_duplicate_id_time_obs = 0
-    seen = Set{Tuple{Any, Any}}()
-    for r in observed_rows
-        k = (idcol[r], tcol[r])
-        if k in seen
-            n_duplicate_id_time_obs += 1
-        else
-            push!(seen, k)
+    for col in outcome_cols, rows in get_obs_rows(get_row_groups(dm))
+        seen = Set{Any}()
+        for r in rows
+            _obs_is_missing(col[r]) && continue
+            t = tcol[r]
+            t in seen ? (n_duplicate_id_time_obs += 1) : push!(seen, t)
         end
     end
 
@@ -450,14 +455,23 @@ function summarize(dm::DataModel)
         index_nt = get_index_by_row(get_re_group_info(dm))
         for re in re_names
             levels = getfield(values_nt, re)
-            n_levels = length(levels)
-            counts = zeros(Float64, n_levels)
+            # Only the levels the individuals use: without a DE, a level that occurs only
+            # on event rows is not a level of the model (#536).
+            used = Set{Any}()
+            for ind in get_individuals(dm)
+                g = getfield(get_re_groups(ind), re)
+                g isa AbstractVector ? union!(used, g) : push!(used, g)
+            end
+            keep = [k for k in eachindex(levels) if levels[k] in used]
+            n_levels = length(keep)
+            all_counts = zeros(Float64, length(levels))
             idx_by_row = getfield(index_nt, re)
             for r in obs_rows
                 idx = idx_by_row[r]
-                1 <= idx <= n_levels || continue
-                counts[idx] += 1
+                1 <= idx <= length(levels) || continue
+                all_counts[idx] += 1
             end
+            counts = all_counts[keep]
             push!(
                 random_effect_summaries,
                 (;

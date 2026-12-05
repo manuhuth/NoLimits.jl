@@ -261,6 +261,49 @@ end
     @test occursin("Per-random-effect summary", txt)
 end
 
+@testset "DataModelSummary counts levels and duplicates as the DataModel does (#536)" begin
+    model = @Model begin
+        @fixedEffects begin
+            b1 = RealNumber(0.0)
+            b2 = RealNumber(1.0)
+            σ = RealNumber(0.5; scale = :log)
+            τ = RealNumber(0.3; scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @randomEffects begin
+            v = RandomEffect(Normal(0.0, τ); column = :VISIT)
+        end
+        @formulas begin
+            y1 ~ Normal(b1 + v, σ)
+            y2 ~ Normal(b2 + v, σ)
+        end
+    end
+    M = Union{Missing, Float64}
+    # long format, one row per outcome and time; "2D" occurs only on an event row
+    df = DataFrame(
+        ID = [1, 1, 1, 1, 2, 2, 2, 2, 2],
+        t = [0.0, 0.0, 2.0, 2.0, 0.0, 0.0, 2.0, 2.0, 5.0],
+        VISIT = ["1A", "1A", "1B", "1B", "2A", "2A", "2B", "2B", "2D"],
+        EVID = [0, 0, 0, 0, 0, 0, 0, 0, 1],
+        AMT = zeros(9), RATE = zeros(9), CMT = ones(Int, 9),
+        y1 = M[0.1, missing, 0.2, missing, 0.3, missing, 0.4, missing, missing],
+        y2 = M[missing, 1.0, missing, 1.1, missing, 0.9, missing, 1.2, missing]
+    )
+    mk(d) = DataModel(model, d; primary_id = :ID, time_col = :t, evid_col = :EVID)
+    s = @test_logs min_level = Base.CoreLogging.Warn summarize(mk(df))
+    @test s.n_duplicate_id_time_obs == 0
+    re_v = only(s.random_effect_summaries)
+    @test re_v.n_levels == 4
+    @test re_v.rows_per_level.min == 2.0
+    # y1 observed twice at t = 2 for ID 1: one duplicate
+    df2 = vcat(df, DataFrame(df[3, :]))
+    df2.y1[end] = 0.25
+    sort!(df2, [:ID, :t])
+    @test (@test_logs (:warn, r"Duplicate") match_mode = :any summarize(mk(df2))).n_duplicate_id_time_obs == 1
+end
+
 @testset "DataModelSummary: ODE model type" begin
     model = summaries_ode_model
 

@@ -189,6 +189,11 @@ This release changes the plotting API without deprecation paths:
 - `summarize(dm)`: every `sd` of `DescriptiveStats` is the population standard deviation
   (divisor `n`), now documented, and is `0.0` instead of `NaN` for a single value (#536).
 
+- `summarize(dm)` counts the random-effect levels the DataModel's individuals use (a level
+  that occurs only on event rows of a model without a DE is no longer listed) and counts
+  duplicate (ID, time) observations per outcome, as the DataModel warning does, so
+  long-format multi-outcome rows are no longer reported as duplicates (#536).
+
 ## v0.3.0
 
 ### Breaking
