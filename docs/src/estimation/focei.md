@@ -73,6 +73,10 @@ The supported families are:
   `Exponential` or a `truncated` distribution) use the one-sided approximation described
   under [Modes on the Support Edge](laplace.md#Modes-on-the-Support-Edge), with the FOCEI
   curvature in place of the exact Hessian.
+- Simplex-valued random effects (`MvLogitNormal`, `Dirichlet`) are integrated in their
+  additive-log-ratio coordinates, as in [Laplace](laplace.md). With `interaction = false` the
+  dispersion parameters are evaluated at the centre of these coordinates (the mean of the
+  inner normal for `MvLogitNormal`, the log-ratios of the prior mean for `Dirichlet`).
 - For a `Distributions.Laplace` outcome, whose log-density is piecewise linear in the location,
   FOCEI is preferable to [Laplace](laplace.md): its Fisher-information curvature stays positive
   where the exact data Hessian is 0. [`get_marginal_likelihood`](@ref) uses the same curvature
