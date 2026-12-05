@@ -252,7 +252,7 @@ function _ghq_batch_ll(
         end
         const_ll = _const_re_prior_logf(dm, info, θu_re, const_cache, ll_cache)
         !isfinite(const_ll) && return T(-Inf)
-        return total + T(const_ll)
+        return convert(T, total + T(const_ll))::T
     end
 
     # Select grid: isotropic (Int) or anisotropic (NamedTuple)

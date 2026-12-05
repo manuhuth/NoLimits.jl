@@ -635,10 +635,13 @@ function ghq_marginal(
         level = 3, const_cache::REConstantsCache, cache = nothing
     )
     θ_re = symmetrize_psd_parameters(θ, get_fixed(get_model(dm)))
-    return _ghq_batch_ll(
-        dm, batch, θ_re, const_cache, _dev_ll_cache(dm, cache), level;
-        inner = _ghq_inner_kwargs(GHQuadrature(), dm)
-    )
+    T = eltype(θ_re)
+    return convert(
+        T, _ghq_batch_ll(
+            dm, batch, θ_re, const_cache, _dev_ll_cache(dm, cache), level;
+            inner = _ghq_inner_kwargs(GHQuadrature(), dm)
+        )
+    )::T
 end
 
 function ghq_marginal(
