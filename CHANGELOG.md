@@ -197,7 +197,9 @@ This release changes the plotting API without deprecation paths:
   and estimates were biased. Objective values, gradients, estimates and Wald/profile
   results of such models change. EB modes are still reported on the natural scale and now
   sum to 1 exactly; this also holds for `empirical_bayes` and for the final EB modes of
-  SAEM and MCEM fits, whose objectives are unchanged. For such a random
+  SAEM and MCEM fits, whose objectives are unchanged. The final EB modes of SAEM and MCEM
+  fits with a simplex random effect are now the modes in the additive-log-ratio
+  coordinates, mapped to the simplex, so their values change. For such a random
   effect `empirical_bayes_covariance` returns the delta-method covariance on the natural
   coordinates (rank `d`). Models without simplex random effects are not affected.
 
