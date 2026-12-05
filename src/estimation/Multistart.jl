@@ -37,7 +37,8 @@ fully optimized.
 - `sampling::Symbol = :random`: sampling strategy for starting points: `:random` or `:lhs`
   (Latin hypercube sampling).
 - `serialization::SciMLBase.EnsembleAlgorithm = EnsembleThreads()`: parallelisation
-  strategy for running multiple starts.
+  strategy for running multiple starts: `EnsembleThreads()` or `EnsembleSerial()`; any
+  other ensemble raises an `ArgumentError`.
 - `rng::Union{Nothing, AbstractRNG} = nothing`: random-number generator for sampling the
   starts and seeding the per-start fits. `nothing` creates a fresh `Xoshiro(42)` at each
   `fit_model` call, so a multistart fit is reproducible by default, also when the same
@@ -136,6 +137,7 @@ function Multistart(;
     (screening == :prior_mean || screening == :ebe) ||
         error("screening must be :prior_mean or :ebe.")
     ebe_maxiters < 1 && error("ebe_maxiters must be ≥ 1.")
+    _check_serialization(serialization)
     return Multistart(
         dists, n_draws_requested, n_draws_used, sampling, serialization, rng,
         progress, screening, ebe_maxiters

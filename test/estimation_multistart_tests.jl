@@ -315,6 +315,13 @@ end
     @test NoLimits._multistart_score(mk(NoLimits.VI(), NaN)) == Inf
 end
 
+@testset "Multistart serialization is checked like fit_model (#531)" begin
+    for ens in (SciMLBase.EnsembleDistributed(), SciMLBase.EnsembleSplitThreads())
+        @test_throws ArgumentError NoLimits.Multistart(; serialization = ens)
+    end
+    @test NoLimits.Multistart(; serialization = EnsembleSerial()).serialization isa EnsembleSerial
+end
+
 @testset "Multistart failed and non-finite runs" begin
     dm = fx_nore_dm()
     mle = NoLimits.MLE(; optim_kwargs = (maxiters = 2,))

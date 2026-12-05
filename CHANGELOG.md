@@ -178,6 +178,9 @@ This release changes the plotting API without deprecation paths:
   log-determinant term (#531). Before, the score grew without bound as a random-effect
   scale went to 0, and the screen kept the worst candidates. The kept candidates and the
   logged screening range (now `best_screening_laplace_ll`) change.
+- `Multistart(serialization = ...)` raises an `ArgumentError` for ensembles other than
+  `EnsembleSerial()` and `EnsembleThreads()`, as `fit_model` does (#531); they used to
+  run the starts serially without notice.
 
 ## v0.3.0
 
