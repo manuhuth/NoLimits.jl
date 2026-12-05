@@ -282,6 +282,14 @@ end
         @test f(v0) ≈ ll_an(v0) rtol = 1.0e-7
         @test ForwardDiff.gradient(f, v0) ≈ g_an rtol = 1.0e-6
         @test ForwardDiff.derivative(τ -> f([0.5, τ, 0.2]), 0.3) ≈ g_an[2] rtol = 1.0e-6
+        # Past the end of the span (t - τ = 5.5 > 5) a numerical solution would be
+        # extrapolated, so the point scores -Inf (#533); the closed form is exact there.
+        v_late = [0.5, -0.5, 0.2]
+        if cf === :off
+            @test f(v_late) == -Inf
+        else
+            @test f(v_late) ≈ ll_an(v_late) rtol = 1.0e-7
+        end
     end
 end
 

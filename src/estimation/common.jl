@@ -4572,6 +4572,7 @@ end
 end
 SciMLBase.successful_retcode(s::_CFHybridSolution) = SciMLBase.successful_retcode(s.N_sol)
 _de_start_time(s::_CFHybridSolution) = _de_start_time(s.N_sol)
+_de_end_time(s::_CFHybridSolution) = _de_end_time(s.N_sol)
 
 function _cf_hybrid_solve(
         model, compiled, u0, tspan, saveat, plan::ClosedFormPlan,
@@ -4789,6 +4790,8 @@ end
     _dual_expand_at(w.sol, w.P, idx, t)::Y
 @inline _de_state_at(w::_DualExpandSol{Y}, idx::AbstractUnitRange, t) where {Y} =
     _dual_expand_at(w.sol, w.P, idx, t)::Vector{Y}
+_de_start_time(w::_DualExpandSol) = _de_start_time(w.sol)
+_de_end_time(w::_DualExpandSol) = _de_end_time(w.sol)
 _dual_expand_at(sol, P, idx, t) = _dual_expand(P, _de_state_at(sol, idx, t))
 _dual_expand_at(sol, P, idx::AbstractUnitRange, t) =
     map(y -> _dual_expand(P, y), _de_state_at(sol, idx, t))

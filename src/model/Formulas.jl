@@ -237,9 +237,32 @@ function _formulas_state_used_bare(ex, state::Symbol)
     return false
 end
 
+# A state/signal time argument whose value `DataModel` can compute per row: built from `t`,
+# numbers, covariates (`known`: constant and non-dynamic varying covariates) and Base
+# functions that are no helper or model function (`excl`). `DataModel` checks these times
+# per outcome on its observed rows and extends the integration span to cover them; other
+# arguments depend on parameters and are checked at evaluation (#512, #533).
+function _formula_time_known(ex, known::Set{Symbol}, excl::Set{Symbol})
+    ex isa Number && return true
+    ex isa Symbol && return ex === :t || ex in known
+    ex isa Expr || return false
+    if ex.head === :call
+        f = ex.args[1]
+        (f isa Symbol && !(f in excl) && isdefined(Base, f)) || return false
+        return all(a -> _formula_time_known(a, known, excl), @view ex.args[2:end])
+    elseif ex.head === :. && length(ex.args) == 2 && ex.args[2] isa QuoteNode
+        return ex.args[1] isa Symbol && ex.args[1] in known
+    end
+    return false
+end
+
+_formula_time_known_syms(const_cov_names, varying_cov_names, dynamic_cov_names) =
+    setdiff(Set{Symbol}(vcat(const_cov_names, varying_cov_names)), dynamic_cov_names)
+
 function _formulas_replace_state_calls(
         ex, state_syms::Set{Symbol},
-        vc_time_syms::Set{Symbol} = Set{Symbol}()
+        vc_time_syms::Set{Symbol} = Set{Symbol}(),
+        known::Set{Symbol} = Set{Symbol}(), excl::Set{Symbol} = Set{Symbol}()
     )
     ex isa Expr || return ex
     if ex.head == :call
@@ -247,14 +270,19 @@ function _formulas_replace_state_calls(
         if f isa Symbol && f in state_syms && length(ex.args) == 2
             arg = ex.args[2]
             if _formulas_arg_uses_time(arg) || (arg isa Symbol && arg in vc_time_syms)
-                return Expr(:call, Expr(:., :sol_accessors, QuoteNode(f)), arg)
+                acc = Expr(:., :sol_accessors, QuoteNode(f))
+                # `t` itself always lies in the span; other construction-time times are
+                # clamped into it, which matters only on rows where their outcome is missing
+                arg !== :t && _formula_time_known(arg, known, excl) &&
+                    return Expr(:call, _de_query_clamped, acc, arg)
+                return Expr(:call, acc, arg)
             end
         end
     end
     return Expr(
         ex.head,
         map(
-            arg -> _formulas_replace_state_calls(arg, state_syms, vc_time_syms),
+            arg -> _formulas_replace_state_calls(arg, state_syms, vc_time_syms, known, excl),
             ex.args
         )...
     )
@@ -472,7 +500,8 @@ function _formulas_build_formulas_expr(
         state_names::Vector{Symbol},
         signal_names::Vector{Symbol},
         index_sym::Symbol,
-        collect_fixed_names::Vector{Symbol} = Symbol[]
+        collect_fixed_names::Vector{Symbol} = Symbol[];
+        dynamic_cov_names::Vector{Symbol} = Symbol[]
     )
     _formulas_check_det_order(
         ir,
@@ -526,7 +555,11 @@ function _formulas_build_formulas_expr(
 
     state_call_syms = Set(vcat(required_states, required_signals))
     all_exprs = [
-        _formulas_replace_state_calls(ex, state_call_syms, vc_time_args)
+        _formulas_replace_state_calls(
+                ex, state_call_syms, vc_time_args,
+                _formula_time_known_syms(const_cov_names, varying_cov_names, dynamic_cov_names),
+                Set{Symbol}(vcat(helper_names, model_fun_names))
+            )
             for ex in all_exprs
     ]
     det_exprs = all_exprs[1:length(det_exprs)]
@@ -770,8 +803,8 @@ end
 
 """
     get_formulas_builders(f::Formulas; fixed_names, random_names, prede_names,
-                          const_cov_names, varying_cov_names, helper_names,
-                          model_fun_names, state_names, signal_names,
+                          const_cov_names, varying_cov_names, dynamic_cov_names,
+                          helper_names, model_fun_names, state_names, signal_names,
                           index_sym) -> (all_fn, obs_fn, req_states, req_signals)
 
 Compile the formula expressions into two runtime-generated functions and return them
@@ -787,7 +820,8 @@ together with lists of required DE states and signals.
 
 # Keyword Arguments
 - `fixed_names`, `random_names`, `prede_names`, `const_cov_names`, `varying_cov_names`:
-  symbol lists from each model namespace.
+  symbol lists from each model namespace. `dynamic_cov_names` lists the dynamic covariates
+  among `varying_cov_names`.
 - `helper_names`, `model_fun_names`: callable symbol lists.
 - `state_names`, `signal_names`: DE state and signal names for time-call rewriting.
 - `index_sym::Symbol = :t`: the varying-covariates key used to extract the current time.
@@ -800,6 +834,7 @@ function get_formulas_builders(
         prede_names::Vector{Symbol} = Symbol[],
         const_cov_names::Vector{Symbol} = Symbol[],
         varying_cov_names::Vector{Symbol} = Symbol[],
+        dynamic_cov_names::Vector{Symbol} = Symbol[],
         helper_names::Vector{Symbol} = Symbol[],
         model_fun_names::Vector{Symbol} = Symbol[],
         state_names::Vector{Symbol} = Symbol[],
@@ -814,7 +849,8 @@ function get_formulas_builders(
         helper_names, model_fun_names,
         state_names, signal_names,
         index_sym,
-        collect_fixed_names
+        collect_fixed_names;
+        dynamic_cov_names
     )
 
     # Globals only the @Model call site defines (e.g. Copulas.SklarDist) are

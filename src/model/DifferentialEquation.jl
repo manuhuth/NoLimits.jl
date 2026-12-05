@@ -144,6 +144,7 @@ sensitivity analysis").
 """
 @inline function _de_state_at(sol, idx, t)
     _de_check_after_start(sol, t)
+    _de_check_before_end(sol, t)
     return sol(t; idxs = idx)
 end
 
@@ -154,6 +155,7 @@ end
         return @inbounds sol.u[i][idx]
     end
     _de_check_after_start(sol, t)
+    _de_check_before_end(sol, t)
     return sol(t; idxs = idx)
 end
 
@@ -166,6 +168,7 @@ end
         return @inbounds view(sol.u[i], idx)
     end
     _de_check_after_start(sol, t)
+    _de_check_before_end(sol, t)
     return sol(t; idxs = idx)
 end
 
@@ -185,6 +188,37 @@ _de_start_time(sol) = nothing
         t, "A formula requests the ODE solution at t = $(t), before the start of the integration at t = $(t0). Change the time offset or pass an earlier t0 to DataModel."
     )
 )
+
+# Past the end of a numerical solve the interpolant extrapolates (#533). Times that are
+# known when the DataModel is built extend the span there, so this fires for parameter
+# offsets (`x(t + τ)`). Closed-form solutions are exact at any later time (no end).
+@inline function _de_check_before_end(sol, t)
+    t1 = _de_end_time(sol)
+    t1 === nothing && return nothing
+    _primal(t) > t1 && _de_after_end(t, t1)
+    return nothing
+end
+_de_end_time(sol::SciMLBase.AbstractODESolution) = last(sol.prob.tspan)
+_de_end_time(sol) = nothing
+@noinline _de_after_end(t, t1) = throw(
+    DomainError(
+        t, "A formula requests the ODE solution at t = $(t), after the end of the integration at t = $(t1). A time offset that depends on parameters must keep the formula times inside the integration span."
+    )
+)
+
+# Formula times known when the DataModel is built (`x(t - 0.5)`, `x(t + dt)` with `dt` a
+# covariate) are checked there per outcome on the rows where it is observed, and the span
+# is extended to cover them. On rows where the outcome is missing they are clamped into
+# the span here, since the formulas evaluate every outcome on every row (#512, #533).
+@inline _de_query_clamped(acc, t) = acc(t)
+@inline _de_query_clamped(acc::DEStateAccessor, t) = acc(_de_clamp_time(acc.sol, t))
+@inline function _de_clamp_time(sol, t)
+    t0 = _de_start_time(sol)
+    t0 !== nothing && _primal(t) < t0 && return oftype(t, _primal(t0))
+    t1 = _de_end_time(sol)
+    t1 !== nothing && _primal(t) > t1 && return oftype(t, _primal(t1))
+    return t
+end
 
 @inline (a::DEStateAccessor)(t) = _de_state_at(a.sol, a.idx, t)
 
@@ -658,6 +692,7 @@ struct DESignalAccessor{S, P, F}
 end
 
 @inline (a::DESignalAccessor)(t) = a.f(a.sol, a.pc, t)
+@inline _de_query_clamped(acc::DESignalAccessor, t) = acc(_de_clamp_time(acc.sol, t))
 
 # Callable struct instead of a gensym'd closure over `signal_fns`: two byte-identical
 # `@DifferentialEquation` blocks must produce the same type regardless of the module

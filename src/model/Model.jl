@@ -1015,6 +1015,7 @@ macro Model(block)
             prede_names = $(prede_names_var),
             const_cov_names = $(const_cov_names_var),
             varying_cov_names = $(varying_cov_names_var),
+            dynamic_cov_names = $(covariates_var).dynamic,
             helper_names = $(helper_names_var),
             model_fun_names = $(model_fun_names_var),
             state_names = $(state_names_var),

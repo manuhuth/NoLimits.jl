@@ -195,6 +195,17 @@ This release changes the plotting API without deprecation paths:
   stopped on algebraically converging rules up to 0.4 nats from the converged value.
   Returned values and the number of quadrature evaluations of default calls change.
 
+- Formula times that `DataModel` can compute from the data (`x(t - 0.5)`, and times
+  built from `t`, numbers and covariates such as `x(t + dt)`) are checked per outcome,
+  on the rows where that outcome is observed (#512). A multi-outcome model whose lagged
+  outcome is missing at the early rows is no longer rejected; on rows where an outcome is
+  missing such times are clamped into the integration span. A time before the start on
+  an observed row is still rejected, and the error names the outcome. Covariate times now
+  extend the end of the span as literal offsets do (#533); before, a numerical solution
+  was extrapolated past its end without warning. A time that depends on parameters
+  (`x(t + τ)`) past the end of a numerical solve raises a `DomainError` (scored `-Inf`),
+  as a time before the start already did; closed-form solutions are not affected.
+
 ## v0.3.0
 
 ### Breaking
