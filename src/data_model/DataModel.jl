@@ -1809,11 +1809,17 @@ function DataModel(
     de_fun_syms = model.de.de === nothing ? Symbol[] : get_de_meta(model.de.de).fun_syms
     de_dyn = sort!(collect(intersect(Set(cov.dynamic), Set(de_fun_syms))))
     # Formula calls of dynamic covariates at shifted times (`w(t + c)`) must stay
-    # inside the covariate support as well.
+    # inside the covariate support as well. Guarded calls (`t >= 1 ? w(t - 1) : ...`)
+    # are skipped: they need not run on every row.
     fdyn_off = Float64[]
     fdyn_names = Symbol[]
+    fir = model.formulas.formulas.ir
     for name in cov.dynamic
-        offs = filter(!iszero, first(get_formulas_time_offsets(model.formulas.formulas, [name], Symbol[])))
+        offs = Float64[]
+        for ex in vcat(fir.det_exprs, fir.obs_exprs)
+            _collect_time_offsets(ex, Set([name]), offs, Ref(false); skip_guarded = true)
+        end
+        filter!(!iszero, unique!(offs))
         isempty(offs) && continue
         push!(fdyn_names, name)
         append!(fdyn_off, offs)

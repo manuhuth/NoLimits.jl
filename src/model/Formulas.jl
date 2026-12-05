@@ -106,9 +106,14 @@ end
 
 function _collect_time_offsets(
         ex, name_set::Set{Symbol}, offsets::Vector{Float64},
-        requires_dense::Base.RefValue{Bool}
+        requires_dense::Base.RefValue{Bool}; skip_guarded::Bool = false
     )
     ex isa Expr || return
+    # Branches of `?:`/`if`, `&&` and `||` may never run; only their conditions always do.
+    if skip_guarded && ex.head in (:if, :elseif, :&&, :||)
+        _collect_time_offsets(ex.args[1], name_set, offsets, requires_dense; skip_guarded)
+        return
+    end
     if ex.head == :call
         f = ex.args[1]
         if f isa Symbol && f in name_set && length(ex.args) == 2
@@ -121,7 +126,7 @@ function _collect_time_offsets(
         end
     end
     for arg in ex.args
-        _collect_time_offsets(arg, name_set, offsets, requires_dense)
+        _collect_time_offsets(arg, name_set, offsets, requires_dense; skip_guarded)
     end
     return
 end

@@ -1499,6 +1499,25 @@ end
     @test err_shift isa ErrorException
     @test occursin("w1 at shifted times outside their support", err_shift.msg)
     @test occursin("[0.0, 2.0]", err_shift.msg)
+
+    # A guarded shifted call need not run on every row, so it is not rejected.
+    guard_model = @Model begin
+        @fixedEffects begin
+            c = RealNumber(1.5)
+            σ = RealNumber(0.5)
+        end
+        @covariates begin
+            t = Covariate()
+            w1 = DynamicCovariate(; interpolation = LinearInterpolation)
+        end
+        @formulas begin
+            y ~ Normal(c + (t >= 1.0 ? w1(t - 1.0) : w1(t)), σ)
+        end
+    end
+    dm_guard = DataModel(guard_model, df_up; primary_id = :ID, time_col = :t)
+    θg = NoLimits.get_params(dm_guard; scale = :untransformed)
+    ref_guard = sum(logpdf.(Normal.([2.5, 2.5, 2.7], 0.5), df_up.y))
+    @test NoLimits.complete_data_loglikelihood(dm_guard, θg) ≈ ref_guard rtol = 1.0e-12
 end
 
 @testset "DataModel pairing creates multiple batches" begin
