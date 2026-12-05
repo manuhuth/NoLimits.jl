@@ -7,6 +7,7 @@ using ForwardDiff
 using Random
 using Lux
 using OrdinaryDiffEq
+using SciMLSensitivity
 using Enzyme
 
 Enzyme.API.strictAliasing!(false)
@@ -124,6 +125,63 @@ end
         )[1]
     )
     @test isapprox(g_rev, g_fd; rtol = 1.0e-6, atol = 1.0e-9)
+
+    # Numerical solve in the default dense mode (observations read at saved points, not
+    # through the interpolant) and with an infusion that stops before the last
+    # observation (each solve restarts from the t0 infusion rates).
+    model_num = set_solver_config(
+        model; saveat_mode = :dense, closed_form = :off,
+        kwargs = (; abstol = 1.0e-11, reltol = 1.0e-11)
+    )
+    df_inf = DataFrame(
+        ID = fill(1, 5), t = [0.0, 0.5, 1.0, 2.0, 3.0],
+        y = Union{Missing, Float64}[missing, 1.9, 2.4, 1.6, 0.9],
+        EVID = [1, 0, 0, 0, 0], AMT = [3.0, 0, 0, 0, 0], RATE = [2.0, 0, 0, 0, 0], CMT = fill(1, 5)
+    )
+    dms = (
+        DataModel(model_num, df; primary_id = :ID, time_col = :t),
+        DataModel(
+            model_num, df_inf; primary_id = :ID, time_col = :t,
+            evid_col = :EVID, amt_col = :AMT, rate_col = :RATE, cmt_col = :CMT
+        ),
+    )
+    for dm_num in dms
+        cache_num = NoLimits.build_ll_cache(dm_num)
+        f_num = let dm = dm_num, cache = cache_num, ax = ax
+            xv -> NoLimits.loglikelihood(
+                dm, ComponentArray(xv, ax), ComponentArray();
+                cache = cache, serialization = NoLimits.EnsembleSerial()
+            )
+        end
+        g_fd_num = ForwardDiff.gradient(f_num, x0)
+        g_rev_num = collect(
+            Enzyme.gradient(
+                set_runtime_activity(Enzyme.Reverse), Const(f_num), copy(x0)
+            )[1]
+        )
+        @test isapprox(g_rev_num, g_fd_num; rtol = 1.0e-6, atol = 1.0e-8)
+    end
+end
+
+@testset "Enzyme smoke: spline input derivative and HMM log rescaling (rev)" begin
+    # Clamped knots: the Cox-de Boor triangle meets zero knot differences in every span.
+    knots = [0.0, 0.0, 0.0, 0.0, 0.4, 0.7, 1.0, 1.0, 1.0, 1.0]
+    coeffs = [0.3, -0.5, 1.2, 0.8, -0.2, 0.6]
+    sp(z) = NoLimits.bspline_eval(z, coeffs, knots, 3)
+    for x in (0.05, 0.35, 0.5, 0.8, 0.97)
+        g_rev = Enzyme.gradient(set_runtime_activity(Enzyme.Reverse), sp, x)[1]
+        @test g_rev ≈ ForwardDiff.derivative(sp, x) rtol = 1.0e-10
+    end
+    # with Enzyme's default strict aliasing, which rejects integer power-of-two scaling
+    Enzyme.API.strictAliasing!(true)
+    try
+        for p in (0.3, 1.0e-200)
+            @test Enzyme.gradient(set_runtime_activity(Enzyme.Reverse), NoLimits._hmm_log, p)[1] ≈
+                1 / p rtol = 1.0e-12
+        end
+    finally
+        Enzyme.API.strictAliasing!(false)
+    end
 end
 
 @testset "Enzyme smoke: CT-HMM loglik at extreme rates (fwd + rev)" begin
@@ -248,4 +306,12 @@ _nl432_w = [0.0]
     @test collect(get_params(rb; scale = :transformed)) == collect(get_params(rs; scale = :transformed))
     @test collect(get_params(fit(bare); scale = :transformed)) ≈
         collect(get_params(rf; scale = :transformed)) rtol = 1.0e-6
+
+    # MCEM's numeric M-step differentiates its objectives with Enzyme (it threw before).
+    ser = NoLimits.EnsembleSerial()
+    est(r) = collect(get_params(r; scale = :transformed))
+    mcem(adt) = NoLimits.MCEM(; adtype = adt, maxiters = 2, builtin_stats = :none, progress = false, louis = false)
+    r_fd = fit_model(dm, mcem(NoLimits.Optimization.AutoForwardDiff()); rng = Xoshiro(7), serialization = ser)
+    r_en = fit_model(dm, mcem(bare); rng = Xoshiro(7), serialization = ser)
+    @test est(r_en) ≈ est(r_fd) rtol = 1.0e-4 atol = 1.0e-5
 end
