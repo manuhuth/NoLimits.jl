@@ -354,6 +354,8 @@ end
         nat3 = iv3(ComponentArray(Ω = 0.8 .* randn(rng, 5)))
         @test isapprox(iv3(fw3(nat3)).Ω, nat3.Ω; atol = 1.0e-9)
     end
+    # identity start: the pinned value is already in place, so no rotation
+    @test all(iszero, get_θ0_transformed(fe3).Ω)
 
     # A diagonal natural matrix holding the pinned eigenvalue at another position
     # (start values, constants) must map back to itself.

@@ -971,7 +971,7 @@ function _liepsd_forward_blocks(
         if isdiag(sub)
             vals = diag(sub)
             order = _liepsd_fixed_order(vals, dims, layout)
-            if order === nothing || order == 1:length(order)
+            if order === nothing || order == 1:length(order) || _liepsd_pins_in_place(vals, dims, layout)
                 for (loc, d) in enumerate(dims)
                     λ[d] = log(vals[loc])
                 end
@@ -1036,6 +1036,18 @@ function _liepsd_fixed_order(vals::AbstractVector, dims::Vector{Int}, layout)
         order[loc] == 0 && (order[loc] = popfirst!(rest))
     end
     return order
+end
+
+# Diagonal block whose pinned dimensions already hold a closest eigenvalue: the positional
+# assignment is valid, and ties must not trigger a rotation (identity starts).
+function _liepsd_pins_in_place(vals::AbstractVector, dims::Vector{Int}, layout)
+    for k in eachindex(layout.fixed_idx)
+        loc = findfirst(==(layout.fixed_idx[k]), dims)
+        loc === nothing && continue
+        dist = abs(log(vals[loc]) - layout.fixed_val[k])
+        any(j -> abs(log(vals[j]) - layout.fixed_val[k]) < dist, eachindex(vals)) && return false
+    end
+    return true
 end
 
 # Rotation with column `loc` equal to ±e_order[loc]. One sign flip per even-length cycle
