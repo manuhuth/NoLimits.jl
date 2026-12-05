@@ -270,6 +270,28 @@ end
         obj(x) = NoLimits.objective_and_gradient(m, dm, ComponentArray(x, getaxes(θ)))[1]
         @test collect(g) ≈ FiniteDifferences.grad(fdm, obj, collect(θ))[1] rtol = 1.0e-7
     end
+    # post-fit EBE check: a mode at a kink is judged on its active set, where the gradient
+    # of log f is not zero
+    inner = NoLimits._resolve_inner_options(NoLimits.FOCEI().inner, dm)
+    _, infos, cc = NoLimits._build_re_batch_infos(dm, NamedTuple())
+    llc = NoLimits.build_ll_cache(dm; force_saveat = true)
+    ebe = NoLimits._init_laplace_eval_cache(length(infos), Float64)
+    NoLimits._laplace_get_bstar!(
+        ebe, dm, infos, θ, cc, llc; optimizer = inner.optimizer, optim_kwargs = inner.kwargs,
+        adtype = inner.adtype, grad_tol = inner.grad_tol, serialization = NoLimits.EnsembleSerial()
+    )
+    bs = ebe.bstar_cache.b_star
+    @test count(i -> NoLimits._kink_active_set(dm, infos[i], θ, bs[i], cc, llc)[2] !== nothing, eachindex(infos)) >= 4
+    @test maximum(NoLimits._ebe_grad_norms(ebe, dm, infos, θ, cc, llc)) < 1.0e-6
+    @test_logs NoLimits._warn_ebe_grad_tol(ebe, dm, infos, θ, cc, llc, inner.grad_tol)
+    # the mode of individual 1 moved onto the kink of another of its observations
+    sel = findall(==(1), ids)
+    r = y[sel] .- (θ.b0 .- 0.2 .* ts[sel])
+    bs[1] = [r[argmax(abs.(r .- bs[1][1]))]]
+    @test NoLimits._ebe_grad_norms(ebe, dm, infos, θ, cc, llc)[1] > 1
+    @test_logs (:warn, r"EBE gradient tolerance") NoLimits._warn_ebe_grad_tol(
+        ebe, dm, infos, θ, cc, llc, inner.grad_tol
+    )
 
     # two random effects: active sets of size 1 (a free direction remains) and 2
     rng = Xoshiro(510)

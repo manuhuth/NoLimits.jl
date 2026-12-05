@@ -2111,6 +2111,13 @@ function _ebe_grad_norms(
         # a coordinate held on a support edge by an outward slope is at its mode (#525)
         gn = ebe_cache.edge ? _edge_projected_norm(dm, info, θu, b, g, ll_local) :
             maximum(abs, g)
+        # a mode on a kink of a Laplace outcome is judged on its active set (#510)
+        if !ebe_cache.edge && gn > 0
+            ks = _kink_detect!(ebe_cache, bi, dm, info, θu, b, const_cache, ll_local)
+            kn = ks === nothing ? nothing :
+                _kink_stationarity_norm(dm, info, θu, b, const_cache, ll_local, ks)
+            kn === nothing || (gn = kn)
+        end
         norms[bi] = isfinite(gn) ? Float64(gn) : Inf
     end
     return norms

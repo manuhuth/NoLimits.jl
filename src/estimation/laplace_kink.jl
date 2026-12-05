@@ -271,6 +271,38 @@ function _kink_lift_bstar(
     return bv .+ s.dbdθ * dθ
 end
 
+# Stationarity residual of a mode `b` on the kinks `ks` (Float64 θ), for the post-fit EBE
+# check: at the kinks ∇_b log f ≠ 0 by construction, and the mode is stationary when
+# g₊ + Jᵀν = 0 with 0 ≤ ν ≤ ω, where g₊ (g₋) is the gradient of the branch with every active
+# residual positive (negative) and Jᵀω = g₋ - g₊ (ω_k = 2 v_k / s_k). Returns
+# ‖g₊ + Jᵀ clamp(ν*, 0, ω)‖∞ with ν* the least-squares multipliers: zero exactly at a
+# stationary mode, at least the gradient component along the kink manifold otherwise.
+# `nothing` when it cannot be evaluated.
+function _kink_stationarity_norm(
+        dm::DataModel, info::REBatchInfo, θ::ComponentArray, b,
+        const_cache::REConstantsCache, cache::_LLCache, ks::_KinkSet
+    )
+    J = ks.J
+    F = lu(J * transpose(J); check = false)
+    issuccess(F) || return nothing
+    bf = Float64[_laplace_value(x) for x in b]
+    u = transpose(J) * (F \ Float64[sum(abs, view(J, k, :)) for k in axes(J, 1)])
+    p = transpose(J) * (F \ ks.c)
+    t = _KINK_TOL / (2 * maximum(abs, u))
+    f = _LaplaceLogfBatch(dm, info, _laplace_floatize(θ), const_cache, cache, nothing)
+    cfg = _logfb_grad_cfg(f, bf)
+    grad(x) = ForwardDiff.gradient(f, x, cfg, Val(false))
+    # branch gradient on the manifold, extrapolated from two points on one side
+    side(s) = 2 .* grad(bf .- p .+ (s * t) .* u) .- grad(bf .- p .+ (2s * t) .* u)
+    gp = side(1)
+    gm = side(-1)
+    (all(isfinite, gp) && all(isfinite, gm)) || return nothing
+    ν = -(F \ (J * gp))
+    ω = F \ (J * (gm .- gp))
+    νc = clamp.(ν, 0.0, max.(ω, 0.0))
+    return maximum(abs, gp .+ transpose(J) * νc)
+end
+
 # Per-batch memo (in the EBE cache) of whether a batch has a nonsmooth outcome, so batches
 # of smooth models are inspected once. Set up before the batch loop; a missing or stale
 # memo only means the batch is inspected again.

@@ -80,6 +80,12 @@ This release changes the plotting API without deprecation paths:
   active kinks; before, the gradients of location parameters had relative errors of
   0.4 to 0.96, so gradient-based fits stopped at non-stationary points. Objective values
   are unchanged, as are models without such outcomes.
+- The post-fit check of the empirical Bayes modes (`Laplace`, `FOCEI`, `FOCE`,
+  `GHQuadrature`, the final EBEs of `SAEM` and `MCEM`) judges a mode on a kink of a
+  `Distributions.Laplace` outcome on its active kinks (#510). The gradient of the log-joint
+  is not zero there, so the warning "do not satisfy the EBE gradient tolerance" and the
+  final-EBE rescue multistart fired for correct modes; they now fire only for a mode that
+  is not stationary on its kinks.
 - `get_re_indices(dm, i::Int)` looks `i` up as a primary-id value first and as a
   position only otherwise, as `get_individual` does (#488).
 - `simulate_data` uses eager interpolants for lazy Vern solvers on dense solves with
