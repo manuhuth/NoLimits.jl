@@ -302,6 +302,7 @@ In CT-HMMs, propagation is executed at every observation interval. For long sequ
 
 - If the transition graph is acyclic, `:pathsum` can be substantially faster because it exploits graph structure and avoids generic dense operations.
 - If the graph has cycles, `:pathsum` is not applicable and `:expv` (or `:auto` fallback to `:expv`) should be used.
+- The path sum is an alternating sum of exponentials, which cancels for short gaps or nearly equal exit rates. When its round-off bound exceeds `1e-8` times a state probability, `:auto` switches to `:expv`, while an explicit `:pathsum` throws an error, which also stops a fit, that names `:auto` and `:expv` as alternatives.
 
 We first verify numerical agreement, then compare runtime.
 

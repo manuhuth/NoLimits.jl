@@ -267,6 +267,51 @@ This release changes the plotting API without deprecation paths:
   whose estimates are held fixed, so the other standard errors are conditional on them
   (#532). The `calculate_se` docstrings and the UQ pages say so. Values are unchanged.
 
+- `ContinuousTransitionMatrix` rejects a zero off-diagonal rate in its constructor with an
+  `ArgumentError` that names the entry `Q[i,j]` (#526). Such a start was already rejected
+  later by `@fixedEffects`, with a flat-index label.
+
+- An explicit `propagation_mode = :pathsum` throws an error when the path sum is
+  ill-conditioned, i.e. when its round-off bound exceeds `1e-8` times a state probability
+  (short gaps or nearly equal exit rates), instead of returning inaccurate probabilities.
+  The error also stops a fit (it is not scored as an infeasible point). The message names
+  `:auto` and `:expv`; `:auto` already switches to the matrix exponential in this case
+  (#508).
+
+- The log-likelihood of `SklarDist` outcomes with discrete margins integrates cells with
+  mass below `1e-6` along one margin instead of taking the four-term inclusion-exclusion,
+  which cancelled to `-Inf` or kept few digits for tiny cells (bivariate Gaussian and
+  Archimedean copulas). Joe and Frank generators use cancellation-free derivatives; when
+  the integral has no finite node, the four-term mass is used (#508).
+
+- Off-simplex `ProbabilityVector` and `DiscreteTransitionMatrix` values in `constants`,
+  `theta_0_untransformed` and `simulate_data(...; theta_untransformed)` raise an
+  `ArgumentError` when an entry lies outside `[0, 1]` or a vector (row) sum differs from 1
+  by more than `1e-6`, the tolerance of the constructors. Before, the last entry was
+  silently replaced by one minus the others (#533).
+
+- The generator check of `ContinuousTimeDiscreteStatesHMM`,
+  `MVContinuousTimeDiscreteStatesHMM` and `ContinuousTimeObservedStatesMarkovModel` is
+  relative: each row must sum to zero within `1e-8` times its largest absolute entry. The
+  absolute `1e-6` accepted non-generators with small rates in one time unit and rejected
+  them in another (#533).
+
+- Multivariate hidden-state HMM outcomes mask a row with missing components once, into
+  concrete values and an observed mask; a missing component adds `zero(T)`. Enzyme reverse
+  mode no longer aborts the process on such rows. Values and ForwardDiff derivatives are
+  unchanged (#527).
+
+- Enzyme forward mode with runtime activity returned HMM log-likelihood gradients shifted
+  by a constant. The hidden-state propagation no longer calls BLAS where Enzyme
+  differentiates it: the discrete-time HMM and Markov families use a loop for `Pᵀp`, and
+  the continuous-time families use the Padé path instead of `expv` while Enzyme
+  differentiates. Outside Enzyme the continuous-time propagation is unchanged (#539).
+
+- `SklarDist` outcomes with discrete margins: BB3, BB6 and BB7 copulas evaluate their cdf
+  and cell integrand in log space, and `IndependentCopula` uses the product of the margin
+  pmfs. Cells of these copulas were `-Inf` or inaccurate (up to the leading digit) for
+  strong dependence or in the upper tails (#508).
+
 ## v0.3.0
 
 ### Breaking

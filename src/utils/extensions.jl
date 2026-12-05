@@ -26,3 +26,7 @@ package(s) the user has to add and load. `pkgs` is a `Symbol` or a tuple of `Sym
         Load $(length(names) == 1 ? "it" : "them") alongside NoLimits and retry."""
     )
 end
+
+# `true` while Enzyme differentiates the caller. NoLimitsEnzymeCoreExt adds the `::Nothing`
+# method (`EnzymeCore.within_autodiff()`); without it the answer is always `false`.
+_nl_within_enzyme(::Any) = false

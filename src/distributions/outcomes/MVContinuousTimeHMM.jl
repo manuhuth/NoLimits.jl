@@ -33,7 +33,8 @@ Missing values in the observation vector are handled as follows:
 
 # Arguments
 - `transition_matrix`: rate matrix (generator) of shape `(n_states, n_states)`.
-  Off-diagonal entries must be non-negative; each row must sum to zero.
+  Off-diagonal entries must be non-negative; each row must sum to zero within `1e-8`
+  times its largest absolute entry.
 - `emission_dists`: `Tuple` of `n_states` emission elements (see above).
 - `initial_dist`: `Distributions.Categorical` prior over hidden states at the
   previous observation time.
@@ -135,9 +136,8 @@ function posterior_hidden_states(hmm::MVContinuousTimeDiscreteStatesHMM, y::Abst
     p_hidden = probabilities_hidden_states(hmm)
     dists = hmm.emission_dists
     pt = _hmm_probs_tuple(p_hidden, dists)
-    obs_idx = findall(!ismissing, y)
-    y_obs = [y[m] for m in obs_idx]
-    lw = map((pi, d) -> _hmm_log(pi) + _mv_emission_logpdf(d, y, obs_idx, y_obs), pt, dists)
+    row = _mv_prepare_row(y)
+    lw = map((pi, d) -> _hmm_log(pi) + _mv_emission_logpdf(d, row), pt, dists)
     return _hmm_posterior_from_logs(lw, _hmm_logsumexp(lw), pt)
 end
 
@@ -152,9 +152,8 @@ function _hmm_logpdf_and_posterior(
     p_hidden = probabilities_hidden_states(hmm)
     dists = hmm.emission_dists
     pt = _hmm_probs_tuple(p_hidden, dists)
-    obs_idx = findall(!ismissing, y)
-    y_obs = [y[m] for m in obs_idx]
-    ls = map(d -> _mv_emission_logpdf(d, y, obs_idx, y_obs), dists)
+    row = _mv_prepare_row(y)
+    ls = map(d -> _mv_emission_logpdf(d, row), dists)
     lw = map((pi, l) -> _hmm_log(pi) + l, pt, ls)
     lp = _hmm_logsumexp(lw)
     return lp, _hmm_posterior_from_logs(lw, lp, pt)
@@ -170,9 +169,8 @@ function Distributions.logpdf(hmm::MVContinuousTimeDiscreteStatesHMM, y::Abstrac
     p_hidden = probabilities_hidden_states(hmm)
     dists = hmm.emission_dists
     pt = _hmm_probs_tuple(p_hidden, dists)
-    obs_idx = findall(!ismissing, y)
-    y_obs = [y[m] for m in obs_idx]
-    xs = map((pi, d) -> _hmm_log(pi) + _mv_emission_logpdf(d, y, obs_idx, y_obs), pt, dists)
+    row = _mv_prepare_row(y)
+    xs = map((pi, d) -> _hmm_log(pi) + _mv_emission_logpdf(d, row), pt, dists)
     return _hmm_logsumexp(xs)
 end
 

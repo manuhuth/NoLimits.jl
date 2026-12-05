@@ -1042,7 +1042,7 @@ end
 An `n×n` rate matrix (Q-matrix) parameter block for continuous-time Markov chains (`n ≥ 2`).
 
 The Q-matrix has:
-- Off-diagonal entries `Q[i,j] ≥ 0` (transition rates from state `i` to state `j`, `i ≠ j`).
+- Off-diagonal entries `Q[i,j] > 0` (transition rates from state `i` to state `j`, `i ≠ j`).
 - Diagonal entries `Q[i,i] = -∑_{j≠i} Q[i,j]` (rows sum to zero).
 
 The `n*(n-1)` off-diagonal rates are optimized on the log scale (`:lograterows`), mapping
@@ -1051,11 +1051,10 @@ and is not an independent free parameter.
 
 # Arguments
 - `value::AbstractMatrix{<:Real}`: initial `n×n` Q-matrix. Off-diagonal entries must be
-  non-negative. The constructor accepts a zero rate, but `@fixedEffects` rejects it as a
-  starting value, because the rates are optimized on the log scale and `log(0) = -Inf`;
-  structural zeros and absorbing states need a fixed Q-matrix in `@formulas`. The diagonal
-  is always silently recomputed as `-rowsum` of the off-diagonals, so any diagonal values
-  provided in `value` are ignored.
+  strictly positive, because the rates are optimized on the log scale; a zero rate throws
+  an `ArgumentError` that names the entry `Q[i,j]`. Structural zeros and absorbing states
+  need a fixed Q-matrix in `@formulas`. The diagonal is always silently recomputed as
+  `-rowsum` of the off-diagonals, so any diagonal values provided in `value` are ignored.
 
 # Keyword Arguments
 - `name::Symbol = :unnamed`: parameter name (injected automatically by `@fixedEffects`).
@@ -1093,7 +1092,7 @@ function ContinuousTransitionMatrix(
         error("ContinuousTransitionMatrix for parameter $(name) requires at least 2 states; got $(n).")
     T = eltype(value) <: AbstractFloat ? eltype(value) : Float64
     v = T.(value)
-    # Validate off-diagonals: must be non-negative.
+    # Validate off-diagonals: must be strictly positive (log rates).
     for i in 1:n
         for j in 1:n
             i == j && continue
@@ -1101,6 +1100,11 @@ function ContinuousTransitionMatrix(
                 error("ContinuousTransitionMatrix for parameter $(name): off-diagonal entry Q[$(i),$(j)] must be finite; got $(v[i, j]).")
             v[i, j] >= zero(T) ||
                 error("ContinuousTransitionMatrix for parameter $(name): off-diagonal entry Q[$(i),$(j)] must be non-negative; got $(v[i, j]).")
+            iszero(v[i, j]) && throw(
+                ArgumentError(
+                    "ContinuousTransitionMatrix for parameter $(name): off-diagonal entry Q[$(i),$(j)] is zero. The :lograterows transform optimizes the logarithm of each rate, so every off-diagonal rate must be strictly positive; structural zeros and absorbing states need a fixed Q-matrix in @formulas. Use a small positive rate instead."
+                )
+            )
         end
     end
     # Always recompute diagonal from off-diagonals (diagonal is a derived quantity).
