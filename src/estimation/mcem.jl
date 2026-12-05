@@ -1861,10 +1861,10 @@ function _fit_model(
         extra_objective = extra_objective, lb = user_lb, ub = user_ub,
         constants_re = constants_re
     )
-    _em_warn_closed_form_bounds(_cf_cfg, user_lb, user_ub, "MCEM")
-    fit_bounds = _em_fit_bounds(
-        fe, free_names, cf_on ? _em_closed_form_targets(_cf_cfg) : Symbol[], user_lb, user_ub, "MCEM"
-    )
+    # the IS E-step disables the closed form (cf_on = false): no parameter ignores lb/ub then
+    cf_targets = cf_on ? _em_closed_form_targets(_cf_cfg) : Symbol[]
+    _em_warn_closed_form_bounds(cf_targets, user_lb, user_ub, "MCEM")
+    fit_bounds = _em_fit_bounds(fe, free_names, cf_targets, user_lb, user_ub, "MCEM")
     if !isempty(center_pairs)
         @info "MCEM: centering fixed effects on their additive random effects: " *
             join(["$(p.mode === :mul ? "log " : "")$(p.fe) ↔ $(p.mode === :lnmul ? "log " : "")$(p.k == 0 ? p.re : "$(p.re)[$(p.k)]")" for p in center_pairs], ", ")

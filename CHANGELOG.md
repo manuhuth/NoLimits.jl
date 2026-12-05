@@ -75,6 +75,8 @@ This release changes the plotting API without deprecation paths:
   with the default tolerances. Annealed estimates change. `:gamma` now decays from
   `tg = min(t0, anneal_iters ÷ 2)` and ends at `sd0 * (anneal_iters - tg)^(-kappa)`
   instead of `sd0 * (maxiters - t0)^(-kappa)`.
+- `MCEM` with the `MCEM_IS` E-step no longer warns that `lb`/`ub` are ignored for
+  closed-form parameters: that E-step disables the closed-form M-step, so the bounds apply.
 - `simulate_data` draws each individual from its own child rng seeded from `rng`
   (#497), so seeded output is the same for `EnsembleSerial()` and `EnsembleThreads()`
   and for any thread count. This changes seeded `simulate_data` output once, serial

@@ -2241,8 +2241,9 @@ function _em_closed_form_targets(cfg)
 end
 
 # Closed-form updates use only the declared bounds; say so when a user bound is ignored.
-function _em_warn_closed_form_bounds(cfg, lb, ub, label::AbstractString)
-    hit = filter(a -> _em_user_bound_finite(lb, a) || _em_user_bound_finite(ub, a), _em_closed_form_targets(cfg))
+# `cf_targets`: the parameters the closed-form M-step actually updates.
+function _em_warn_closed_form_bounds(cf_targets, lb, ub, label::AbstractString)
+    hit = filter(a -> _em_user_bound_finite(lb, a) || _em_user_bound_finite(ub, a), cf_targets)
     isempty(hit) ||
         @warn "$(label): lb/ub do not apply to closed-form M-step updates; ignored for $(join(hit, ", ")). Use builtin_stats = :none to enforce them."
     return nothing
@@ -4382,10 +4383,9 @@ function _fit_model(
         dm, base_free_names; penalty = penalty, extra_objective = extra_objective,
         lb = user_lb, ub = user_ub, constants_re = fixed_maps
     )
-    _em_warn_closed_form_bounds(_cf_cfg, user_lb, user_ub, "SAEM")
-    fit_bounds = _em_fit_bounds(
-        fe, base_free_names, _em_closed_form_targets(_cf_cfg), user_lb, user_ub, "SAEM"
-    )
+    cf_targets = _em_closed_form_targets(_cf_cfg)
+    _em_warn_closed_form_bounds(cf_targets, user_lb, user_ub, "SAEM")
+    fit_bounds = _em_fit_bounds(fe, base_free_names, cf_targets, user_lb, user_ub, "SAEM")
     if !isempty(center_pairs)
         @info "SAEM: centering fixed effects on their additive random effects: " *
             join(["$(p.mode === :mul ? "log " : "")$(p.fe) ↔ $(p.k == 0 ? p.re : "$(p.re)[$(p.k)]")" for p in center_pairs], ", ")
