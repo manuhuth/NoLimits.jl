@@ -67,8 +67,9 @@ _prior_exceeds_bounds(pr, lo, hi) = true
 # The `:parameters` section as an iterations x parameters x chains array, with columns
 # named by `_chain_param_names`. `Array(chain)` would append the chains row-wise, and the
 # section order of `names(chain, :parameters)` need not match the column order.
+# `concretize` drops the `Missing` of the stored eltype, as `Array(chain)` does.
 _chain_param_names(chain) = MCMCChains.names(MCMCChains.Chains(chain, :parameters))
-_chain_array3(chain) = Array(MCMCChains.Chains(chain, :parameters).value.data)
+_chain_array3(chain) = MCMCChains.concretize(Array(MCMCChains.Chains(chain, :parameters).value.data))
 
 """
     MCMC(; sampler, turing_kwargs, adtype, progress) <: FittingMethod
