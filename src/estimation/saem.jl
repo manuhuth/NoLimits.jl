@@ -2820,15 +2820,15 @@ function _saem_collect_outcome_stats_individual(
             cols, vrows, nothing, nothing, rng, Tstats
         )
     end
-    axs, row_map = _row_re_layout(dm, idx, η_ind, cache, length(obs_rows))
-    sax = _row_re_scalar_axes(getaxes(η_ind))
-    axs isa typeof(sax) && return _saem_outcome_stats_rows(
+    lay = _row_re_scalar_layout(dm, idx, η_ind, cache, length(obs_rows))
+    lay !== nothing && return _saem_outcome_stats_rows(
         model, model.formulas.obs, θ, η_ind, cache, sol_acc, const_cov, obs_series,
-        cols, vrows, sax, row_map, rng, Tstats
+        cols, vrows, lay.axs, lay.row_map, rng, Tstats
     )
+    lay_any = _row_re_layout(dm, idx, η_ind, cache, length(obs_rows))
     return _saem_outcome_stats_rows(
         model, model.formulas.obs, θ, η_ind, cache, sol_acc, const_cov, obs_series,
-        cols, vrows, axs, row_map, rng, Tstats
+        cols, vrows, lay_any.axs, lay_any.row_map, rng, Tstats
     )
 end
 

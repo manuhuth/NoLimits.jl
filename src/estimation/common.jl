@@ -4611,26 +4611,43 @@ function _row_re_index_fill!(row_map::Matrix{Int}, p::Int, blk, positions)
     return p + width
 end
 
-# Row-η axes and `row_map` of individual `idx`, built once per layout of `η_ind` and kept in
-# `cache.row_re`: the template comes from the boxing path above (#529).
+# Row-η axes and `row_map` of one individual for the layout `K` (axes type) of `η_ind`.
+struct _RowRELayout{K, AX}
+    axs::AX
+    row_map::Matrix{Int}
+end
+
+# Layout of individual `idx`, built once per layout of `η_ind` and kept in `cache.row_re`:
+# the template comes from the boxing path above (#529).
 function _row_re_layout(dm::DataModel, idx::Int, η_ind::ComponentArray, cache, n_rows::Int)
-    key = typeof(getaxes(η_ind))
+    K = typeof(getaxes(η_ind))
     ent = cache.row_re[idx]
-    ent !== nothing && ent[1] === key && return (ent[2], ent[3]::Matrix{Int})
+    ent isa _RowRELayout{K} && return ent
     tmpl = _row_re_template(dm, idx, 1, η_ind; obs_only = true)
     row_map = _row_re_index_map(dm, idx, η_ind, tmpl, n_rows)
-    cache.row_re[idx] = (key, tmpl.axs, row_map)
-    return (tmpl.axs, row_map)
+    ent = _RowRELayout{K, typeof(tmpl.axs)}(tmpl.axs, row_map)
+    cache.row_re[idx] = ent
+    return ent
 end
 
 # Row-η axes when every random effect of `η_ind` gives one scalar per row (the usual case),
-# known from the type alone. Callers compare the cached axes with it, so the row loop is
-# dispatched statically instead of copying `dm` into a dynamic call (#529).
+# known from the type alone.
 @generated function _row_re_scalar_axes(::Tuple{ComponentArrays.Axis{IA}}) where {IA}
     names = keys(IA)
     return :((ComponentArrays.Axis{$(NamedTuple{names}(Tuple(1:length(names))))}(),))
 end
 _row_re_scalar_axes(_) = nothing
+
+# The cached layout when its row axes are the all-scalar ones, else `nothing`. The entry
+# type is then known from the type of `η_ind`, so the lookup is a type-tag check instead of
+# dynamic calls on the `Any` cache slot, and the row loop is dispatched statically (#529).
+@inline function _row_re_scalar_layout(dm::DataModel, idx::Int, η_ind::ComponentArray, cache, n_rows::Int)
+    L = _RowRELayout{typeof(getaxes(η_ind)), typeof(_row_re_scalar_axes(getaxes(η_ind)))}
+    ent = cache.row_re[idx]
+    ent isa L && return ent
+    ent = _row_re_layout(dm, idx, η_ind, cache, n_rows)
+    return ent isa L ? ent : nothing
+end
 
 @inline function _row_re_gather(η_ind::ComponentArray, axs, row_map::Matrix{Int}, r::Int)
     vals = Vector{eltype(η_ind)}(undef, size(row_map, 1))
@@ -4654,8 +4671,8 @@ mutable struct _LLCache{H, M, S, A, O, K, P, V, SA, DT, EC, SL}
     # with `saveat_cache`; built here, outside the differentiated solve
     dense_tstops::DT
     event_cbs::EC
-    # per-individual `(axes type of η_ind, row-η axes, row_map)` of the rowwise path
-    # (`_row_re_layout`), filled lazily like `prob_templates`
+    # per-individual `_RowRELayout` of the rowwise path (`_row_re_layout`), filled lazily
+    # like `prob_templates`
     row_re::Vector{Any}
     closed_form_plan::ClosedFormPlan
     # state layout as a type (`Val(layout)`) for vector-valued states, `nothing` otherwise:
@@ -5851,18 +5868,18 @@ function _loglikelihood_individual_rowwise(
         )
     # Behind the barrier below the row-η axes are concrete, and each row's η is gathered
     # by index from `row_map`.
-    axs, row_map = _row_re_layout(dm, idx, η_ind, cache, length(obs_rows))
-    sax = _row_re_scalar_axes(getaxes(η_ind))
+    lay = _row_re_scalar_layout(dm, idx, η_ind, cache, length(obs_rows))
     sol_acc = sol_accessors === nothing ? NamedTuple() : sol_accessors
-    ll = if axs isa typeof(sax)
+    ll = if lay !== nothing
         _ll_rows_obs_rowwise(
             dm, idx, θ, η_ind, cache, sol_accessors, model, model.formulas.obs,
-            sol_acc, const_cov, obs_series, vrows, sax, row_map, T_el
+            sol_acc, const_cov, obs_series, vrows, lay.axs, lay.row_map, T_el
         )
     else
+        lay_any = _row_re_layout(dm, idx, η_ind, cache, length(obs_rows))
         _ll_rows_obs_rowwise(
             dm, idx, θ, η_ind, cache, sol_accessors, model, model.formulas.obs,
-            sol_acc, const_cov, obs_series, vrows, axs, row_map, T_el
+            sol_acc, const_cov, obs_series, vrows, lay_any.axs, lay_any.row_map, T_el
         )
     end
     # `convert` pins the result to `T_el` (AD-safe, identity when already `T_el`).

@@ -550,6 +550,13 @@ end
     @test NoLimits._loglikelihood_individual(dm, 1, θ, η_other, cache) ≈ ll1 atol = 1.0e-12
     @test NoLimits._loglikelihood_individual(dm, 1, θ, η_list[1], cache) ≈ ll1 atol = 1.0e-12
     @test (@allocated NoLimits._loglikelihood_individual(dm, 1, θ, η_list[1], cache)) <= 3 * 256
+    # The all-scalar layout is found from the type of η alone; the rowwise check allocates
+    # nothing (#529)
+    @test NoLimits._row_re_scalar_layout(dm, 1, η_list[1], cache, 3) === cache.row_re[1]
+    needs_rowwise(d, i) = NoLimits._needs_rowwise_random_effects(d, i; obs_only = true)
+    needs_rowwise(dm, 1)
+    @test (@allocated needs_rowwise(dm, 1)) == 0
+    @test @inferred(needs_rowwise(dm, 2))
 
     # SAEM closed-form residual statistics on the same per-row η (#529)
     st, ok = NoLimits._saem_collect_outcome_stats_individual(
