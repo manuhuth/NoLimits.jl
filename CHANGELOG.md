@@ -312,6 +312,36 @@ This release changes the plotting API without deprecation paths:
   pmfs. Cells of these copulas were `-Inf` or inaccurate (up to the leading digit) for
   strong dependence or in the upper tails (#508).
 
+- SAEM and MCEM with `warm_start = false` and the `SaemixMH` sampler run a burn-in of
+  `cold_start_sweeps` sweeps (new `SaemixMH` keyword, default 50) each time an E-step
+  chain is restarted from a prior draw, and discard it (#530). Before, the restarted
+  chain ran only the recorded sweeps, and SAEM estimates were about 30 standard errors
+  off. Results of `warm_start = false` fits change, and each of their E-steps costs 50
+  sweeps more; `warm_start = true` (the default) is unchanged.
+- When the SAEM drift test passes, the fit runs a terminal phase of up to
+  `convergence_window` more iterations with step size `γ_j = 1/j` (from `j = ⌈1/γ⌉`)
+  before it returns (#530). Before, it returned the iterate at the current step size,
+  typically 0.5 to 0.75, with about twice the Monte-Carlo error of the full schedule.
+  Early-stopped fits take up to `convergence_window` more iterations and their
+  estimates change; the terminal iterations are labelled `:terminal` in
+  `schedule_phase`.
+- `Multistart` ranks SAEM and MCEM runs by the Laplace approximation of the marginal
+  log-likelihood at each run's estimate instead of the final Q estimate, which favoured
+  runs with a collapsed random-effect scale (#531). The returned run and the stored run
+  scores change; `get_objective` still returns Q. A run whose Laplace evaluation fails is
+  ranked last with a warning.
+- `Multistart(screening = :ebe)` scores the Laplace approximation of the marginal
+  log-likelihood at the EBEs, i.e. the joint log-density plus the Laplace
+  log-determinant term (#531). Before, the score grew without bound as a random-effect
+  scale went to 0, and the screen kept the worst candidates. The kept candidates and the
+  logged screening range (now `best_screening_laplace_ll`) change.
+- `Multistart(serialization = ...)` raises an `ArgumentError` for ensembles other than
+  `EnsembleSerial()` and `EnsembleThreads()`, as `fit_model` does (#531); they used to
+  run the starts serially without notice.
+- `SAEM(adtype = AutoEnzyme())` raises an `ArgumentError` at fit time when the M-step
+  optimizes parameters numerically, instead of an internal Enzyme error (#527).
+  Fits whose parameters all have closed-form updates keep working with Enzyme.
+
 ## v0.3.0
 
 ### Breaking

@@ -540,6 +540,24 @@ end
     @test NoLimits._needs_rowwise_random_effects(dm, 1; obs_only = true)
     @test NoLimits._needs_rowwise_random_effects(dm, 2; obs_only = true)
     @test ll ≈ ll_expected atol = 1.0e-12
+
+    # The per-row η layout is cached per individual and keyed on the layout of η (#529)
+    cache = NoLimits.build_ll_cache(dm)
+    ll1 = NoLimits._loglikelihood_individual(dm, 1, θ, η_list[1], cache)
+    @test ll1 ≈ ll_expected - logpdf(Normal(0.1, 0.2), -0.15) - logpdf(Normal(0.3, 0.2), 0.2) atol = 1.0e-12
+    @test cache.row_re[1] !== nothing
+    η_other = ComponentArray((; ζ = 5.0, η_year = [0.1, 0.4]))
+    @test NoLimits._loglikelihood_individual(dm, 1, θ, η_other, cache) ≈ ll1 atol = 1.0e-12
+    @test NoLimits._loglikelihood_individual(dm, 1, θ, η_list[1], cache) ≈ ll1 atol = 1.0e-12
+    @test (@allocated NoLimits._loglikelihood_individual(dm, 1, θ, η_list[1], cache)) <= 3 * 256
+
+    # SAEM closed-form residual statistics on the same per-row η (#529)
+    st, ok = NoLimits._saem_collect_outcome_stats_individual(
+        dm, 1, θ, η_list[1], NoLimits.build_ll_cache(dm), (; y = :σ), Random.Xoshiro(1)
+    )
+    @test ok
+    @test st.y.n == 3
+    @test st.y.ss ≈ (0.05 - θ.a - 0.1)^2 + (0.55 - θ.a - 0.4)^2 + (0.35 - θ.a - 0.4)^2 atol = 1.0e-14
 end
 
 # A numeric error raised by the model itself (here `log` of a negative argument) must

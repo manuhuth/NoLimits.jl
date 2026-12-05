@@ -11,6 +11,7 @@ using ComponentArrays
 using LinearAlgebra
 using Random
 using SciMLBase
+using Statistics
 using Turing
 
 # All scalar recovery/warm-start/kernel testsets share fx_re_model (RE sd is ω);
@@ -379,6 +380,42 @@ end
     @test_throws ArgumentError SaemixMH(proba_mcmc = 5.0)
     @test_throws ArgumentError SaemixMH(stepsize_rw = -1.0)
     @test_throws ArgumentError SaemixMH(rw_init = 0.0)
+    @test s.cold_start_sweeps == 50
+    @test SaemixMH(cold_start_sweeps = 0).cold_start_sweeps == 0
+    @test_throws ArgumentError SaemixMH(cold_start_sweeps = -1)
+end
+
+@testset "SaemixMH warm_start = false: burn-in after a chain restart (#530)" begin
+    # One individual with 40 rows: the posterior of η is narrow (sd ≈ σ/√40) inside a wide
+    # prior (ω = 1). A restart draws from the prior; without a burn-in the single recorded
+    # sweep is often still far out in posterior-sd units. For exact posterior draws the mean
+    # of z² is 1.
+    dm = _mh_scalar_dm(MersenneTwister(8); n_id = 1, inner = 40, true_ω = 1.0)
+    _, infos, cc = NoLimits.build_re_batch_infos(dm, NamedTuple())
+    cache = NoLimits.build_ll_cache(dm)
+    θ = copy(NoLimits.get_θ0_untransformed(NoLimits.get_fixed(NoLimits.get_model(dm))))
+    θ.a = 1.0
+    θ.σ = 0.3
+    θ.ω = 1.0
+    y = NoLimits.get_obs(NoLimits.get_series(NoLimits.get_individuals(dm)[1])).y
+    prec = length(y) / θ.σ^2 + 1 / θ.ω^2
+    post_mean, post_sd = (sum(y .- θ.a) / θ.σ^2) / prec, sqrt(1 / prec)
+    function restart_z2(sampler)
+        rng = MersenneTwister(4)
+        _, state, _ = NoLimits._mcem_sample_batch(
+            dm, infos[1], θ, cc, cache, sampler, (n_samples = 1,), rng, [:η], true, nothing
+        )
+        z = Float64[]
+        for _ in 1:40
+            s, state, _ = NoLimits._mcem_sample_batch(
+                dm, infos[1], θ, cc, cache, sampler, (n_samples = 1,), rng, [:η], false, state
+            )
+            push!(z, (s[1, 1] - post_mean) / post_sd)
+        end
+        return mean(abs2, z)
+    end
+    @test restart_z2(SaemixMH()) < 2
+    @test restart_z2(SaemixMH(cold_start_sweeps = 0)) > 5   # the behaviour before #530
 end
 
 @testset "SaemixMH Normal RE recovery" begin

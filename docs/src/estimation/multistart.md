@@ -50,7 +50,7 @@ ms = NoLimits.Multistart(;
 )
 ```
 
-- `screening` - Phase-1 screening criterion (see [Two-Phase Workflow](#two-phase-workflow)). `:prior_mean` (default) evaluates each candidate with the random effects at their prior means; `:ebe` runs a short empirical-Bayes optimization (capped at `ebe_maxiters` iterations) before scoring.
+- `screening` - Phase-1 screening criterion (see [Two-Phase Workflow](#two-phase-workflow)). `:prior_mean` (default) evaluates each candidate with the random effects at their prior means; `:ebe` runs a short empirical-Bayes optimization (capped at `ebe_maxiters` iterations) and scores the Laplace approximation of the marginal log-likelihood at the resulting modes (the joint log-density plus `n_b/2 · log(2π) - ½ log det(-H)` per individual, one small Hessian per individual and candidate).
 - `ebe_maxiters` - maximum inner EB iterations per candidate when `screening=:ebe`. Default `30`.
 - `progress` - enables or disables the progress bar. Default `true`.
 
@@ -80,7 +80,7 @@ At the start of each `fit_model` call, a summary is logged:
 - `candidates` - total starting points generated (= `n_draws_requested`, after any automatic adjustment).
 - `selected` - candidates forwarded to full optimization (= `n_draws_used`).
 - `varying` - names of parameters whose values differ across starts (those with a prior or an entry in `dists`).
-- `best_screening_ll` / `worst_screening_ll` - log-likelihood range of the selected candidates with the random effects at their prior means. Omitted when screening is skipped (`candidates == selected`) or when all candidates produce non-finite likelihoods.
+- `best_screening_ll` / `worst_screening_ll` - log-likelihood range of the selected candidates with the random effects at their prior means. With `screening = :ebe` the keys are `best_screening_laplace_ll` / `worst_screening_laplace_ll`, the range of the Laplace scores. Omitted when screening is skipped (`candidates == selected`) or when all candidates produce non-finite likelihoods.
 
 ### Screening and Method Direction
 
@@ -133,7 +133,11 @@ Setting `n_draws_requested == n_draws_used` disables screening: all candidates p
 
 ## Scoring and Best-Run Selection
 
-After all fits complete, each successful run is scored by its objective from `get_objective`. `SAEM` and `MCEM` report the final Monte Carlo estimate of the Q-function and `VI` the final ELBO; both are maximized, so their objective is negated for the score. A non-finite objective scores `Inf`. The run with the lowest score is selected as the best result:
+After all fits complete, each successful run is scored by its objective from `get_objective`. `VI` reports the final ELBO, which is maximized, so its objective is negated for the score. A non-finite objective scores `Inf`.
+
+`SAEM` and `MCEM` runs are scored differently. Their objective is the final Monte Carlo estimate of the complete-data Q-function, which is not comparable across estimates: a run near a collapsed random-effect scale can have a much larger Q and a much lower likelihood. They are therefore scored by the negated Laplace approximation of the marginal log-likelihood at each run's estimate, evaluated at the run's stored empirical Bayes modes. This costs one Laplace evaluation (one Hessian per batch) per successful run and is exact for linear Gaussian models. `get_objective` still returns Q. A run whose Laplace evaluation throws or is not finite scores `Inf` and is ranked last, and a warning gives the number of such runs and the reasons. Use [`get_marginal_likelihood`](@ref) to compare the returned run with other fits by adaptive quadrature.
+
+The run with the lowest score is selected as the best result:
 
 ```julia
 best = get_multistart_best(res_ms)
@@ -148,6 +152,8 @@ The `ms.serialization` field controls execution of the individual fits and defau
 
 - **`EnsembleThreads()`** (default): Fits run in parallel across available threads.
 - **`EnsembleSerial()`**: Fits run sequentially in a single thread.
+
+Other ensembles (for example `EnsembleDistributed()`) are not supported, and the `Multistart` constructor raises an `ArgumentError` for them, as `fit_model` does.
 
 Note that screening (Phase 1) always runs serially regardless of `serialization`; only Phase 2 (the full optimizations) is parallelized.
 
