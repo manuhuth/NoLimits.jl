@@ -707,8 +707,10 @@ end
 
 transform(re::CenteredREMeasure, z::AbstractVector) = re.b_star + re.S * z
 logcorrection(re::CenteredREMeasure, z::AbstractVector) = _logcorrection_at(re, z, transform(re, z))
-# `b = transform(re, z)` already computed by the caller (per-node kernel loop).
+# `b = transform(re, z)` already computed by the caller (per-node kernel loop); `buf` is
+# the node buffer `transform!` wrote.
 _logcorrection_at(re::AbstractREMeasure, z::AbstractVector, b) = logcorrection(re, z)
+_logcorrection_at(re::AbstractREMeasure, z::AbstractVector, b, buf) = _logcorrection_at(re, z, b)
 function _logcorrection_at(re::CenteredREMeasure, z::AbstractVector, b)
     return re.re_prior_logf(b) + re.log_det_S + 0.5 * sum(abs2, z) + 0.5 * length(z) * log(2π)
 end
@@ -721,8 +723,13 @@ function transform!(out::AbstractVector, re::CenteredREMeasure, z::AbstractVecto
 end
 _transform_buffer_len(re::CenteredREMeasure) = re.n_b
 
-# Batch RE prior log p(b | θ) with the θ-only work (symmetrized θ, prior distributions of a
-# single-individual batch) done once per measure instead of once per quadrature node.
+@inline _is_nested_dual(::Type) = false
+@inline _is_nested_dual(::Type{<:ForwardDiff.Dual{<:Any, V}}) where {V} = V <: ForwardDiff.Dual
+
+# Batch RE prior log p(b | θ) with the θ-only work (symmetrized θ, prior distributions)
+# done once per measure instead of once per quadrature node. Multi-individual batches keep
+# all level distributions, also for a single RE and under dual θ (#515); only nested duals
+# take the per-call `_shared_re_dists` route (see there).
 # Mutable so the measure holds a pointer: an inline DataModel made every dynamically
 # dispatched kernel call copy ~1 kB to the heap.
 mutable struct _CenteredPriorLogf{D, I, R, C, X, O}
@@ -737,7 +744,9 @@ function _CenteredPriorLogf(dm::DataModel, info::REBatchInfo, θ::ComponentArray
     θ_re = _symmetrize_psd_params(θ, get_fixed(get_model(dm)))
     inds = get_inds(info)
     own = length(inds) == 1 ? _own_re_dists(dm, only(inds), θ_re, cache) : nothing
-    shared = length(inds) == 1 ? nothing : _shared_re_dists(dm, info, θ_re, cache)
+    shared = length(inds) == 1 ? nothing :
+        _is_nested_dual(eltype(θ_re)) ? _shared_re_dists(dm, info, θ_re, cache) :
+        _batch_re_dists(dm, info, θ_re, cache)
     tctx = shared === nothing ? nothing : _LaplaceThetaCtx(θ_re, shared, nothing)
     return _CenteredPriorLogf(dm, info, θ_re, cache, tctx, own)
 end
@@ -858,8 +867,21 @@ end
 transform(re::AdaptiveTransportRE, x::AbstractVector) = transform(re.base, re.û .+ re.S * x)
 function logcorrection(re::AdaptiveTransportRE, x::AbstractVector)
     u = re.û .+ re.S * x
-    return logcorrection(re.base, u) - sum(abs2, u) / 2 + sum(abs2, x) / 2 + re.log_det_S
+    return _transport_logcorrection(re, x, u)
 end
+@inline _transport_logcorrection(re::AdaptiveTransportRE, x, u) =
+    logcorrection(re.base, u) - sum(abs2, u) / 2 + sum(abs2, x) / 2 + re.log_det_S
+
+# In place for the per-node kernel loop (#515): u = û + S x is formed once, into the node
+# buffer, and the correction reads it there.
+function transform!(out::AbstractVector, re::AdaptiveTransportRE, x::AbstractVector)
+    mul!(out, re.S, x)
+    out .+= re.û
+    return transform(re.base, out)
+end
+_transform_buffer_len(re::AdaptiveTransportRE) = re.n_b
+_logcorrection_at(re::AdaptiveTransportRE, x::AbstractVector, b, u) =
+    _transport_logcorrection(re, x, u)
 Base.eltype(re::AdaptiveTransportRE) = promote_type(eltype(re.base), eltype(re.û))
 
 # log of the u-space integrand of one batch (up to the constant -n_b/2 log 2π):

@@ -413,6 +413,32 @@ for c in _GHQ_RE_FAMILY_CASES
     end
 end
 
+@testset "adaptive transport rule: nodes in place, typed batch value (#515, #520)" begin
+    dm = _ghq_family_dm(_GHQ_LOGN_MODEL, _GHQ_RE_FAMILY_CASES[1].re)
+    θ = NoLimits.get_θ0_untransformed(dm.model.fixed.fixed)
+    _, infos, cc = NoLimits._build_re_batch_infos(dm, NamedTuple())
+    llc = NoLimits.build_ll_cache(dm; force_saveat = true)
+    info = infos[1]
+    prior = NoLimits.build_re_measure_from_batch(info, θ, cc, dm, llc)
+    mc = NoLimits._ghq_adaptive_measure(dm, info, θ, cc, llc, prior, nothing)
+    @test mc isa NoLimits.AdaptiveTransportRE
+    # in place: same node and correction as the allocating forms, bitwise
+    x, buf = [0.7], zeros(1)
+    @test NoLimits.transform!(buf, mc, x) == NoLimits.transform(mc, x)
+    @test NoLimits._logcorrection_at(mc, x, nothing, buf) == NoLimits.logcorrection(mc, x)
+    sg9, sg25 = NoLimits.get_sparse_grid(1, 9), NoLimits.get_sparse_grid(1, 25)
+    kern(sg) = NoLimits.batch_loglik_ghq(dm, info, θ, mc, sg, cc, llc)
+    kern(sg9), kern(sg25)
+    # per extra node (before: ~460 B)
+    @test (@allocated(kern(sg25)) - @allocated(kern(sg9))) / 16 <= 300
+    @test (@inferred NoLimits._ghq_batch_ll(dm, info, θ, cc, llc, 3)) isa Float64
+    # all random effects fixed (n_b == 0)
+    _, infos0, cc0 = NoLimits._build_re_batch_infos(dm, (; η = Dict(1 => 1.0)))
+    i0 = only(i for i in infos0 if i.n_b == 0)
+    @test (@inferred NoLimits._ghq_batch_ll(dm, i0, θ, cc0, llc, 3)) isa Float64
+    @test (@inferred NoLimits.ghq_marginal(dm, θ, i0; const_cache = cc0)) isa Float64
+end
+
 # ============================================================
 # Phase 3: Anisotropic grids
 # ============================================================

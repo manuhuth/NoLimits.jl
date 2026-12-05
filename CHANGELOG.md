@@ -162,6 +162,13 @@ This release changes the plotting API without deprecation paths:
   within the mode tolerance; the evaluation is 1.7 to 3.6 times faster in the measured
   cases.
 
+- Performance of Laplace, FOCEI and GHQuadrature (#529, #515): a `DataModel` holds its
+  model, configuration and grouping data behind one pointer, so closures and dynamic calls
+  no longer copy about 1 kB per capture; a FOCEI Gauss-Newton step evaluates a model
+  without ODE once instead of twice and reuses its observed values and ForwardDiff
+  configurations; the adaptive GHQ rule for bounded random effects forms its nodes in
+  place. Values are unchanged.
+
 ## v0.3.0
 
 ### Breaking

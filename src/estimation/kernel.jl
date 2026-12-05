@@ -141,7 +141,7 @@ function batch_loglik_ghq(
         end
 
         a_vals[r] = if valid
-            T(sgrid.logweights[r]) + cond + _logcorrection_at(re_measure, z_r, b_r)
+            T(sgrid.logweights[r]) + cond + _logcorrection_at(re_measure, z_r, b_r, b_buf)
         else
             T(-Inf)
         end

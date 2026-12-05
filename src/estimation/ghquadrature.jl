@@ -275,13 +275,24 @@ function _ghq_batch_ll(
         _is_numeric_error(e) && return T(-Inf)
         rethrow(e)
     end
+    return _ghq_measure_ll(
+        dm, info, θu_re, re_measure, sgrid, const_cache, ll_cache, fallback
+    )::T
+end
+
+# Function barrier (#515): the measure is one of several types (prior-centered or adaptive),
+# so everything after its construction runs here with all types known.
+function _ghq_measure_ll(
+        dm::DataModel, info::REBatchInfo, θu_re::ComponentArray, re_measure::AbstractREMeasure,
+        sgrid, const_cache::REConstantsCache, ll_cache::_LLCache, fallback::Bool
+    )
+    T = eltype(θu_re)
     # A negative signed Smolyak sum falls back to the level-1 rule inside batch_loglik_ghq.
     ghq_ll = batch_loglik_ghq(
         dm, info, θu_re, re_measure, sgrid, const_cache, ll_cache; fallback = fallback
     )
     const_ll = _const_re_prior_logf(dm, info, θu_re, const_cache, ll_cache)
     (!isfinite(ghq_ll) || !isfinite(const_ll)) && return T(-Inf)
-    # Pin to `T`: the adaptive measure is a Union, so the quadrature sum infers `Any`.
     return convert(T, ghq_ll + T(const_ll))::T
 end
 
