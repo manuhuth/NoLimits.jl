@@ -5,6 +5,7 @@ using MCMCChains
 using DataFrames
 using ComponentArrays
 using Turing
+using Random
 
 const NL = NoLimits
 
@@ -251,4 +252,25 @@ end
     rng0 = copy(NL.get_fit_kwargs(lap).rng)
     @test NL.get_random_effects(dm2, lap) == NL.get_random_effects(dm2, lap)
     @test NL.get_fit_kwargs(lap).rng == rng0
+    # An rng without `copy` is used as is.
+    lap_rd = fit_model(
+        fx_re_dm(), NL.Laplace(; optim_kwargs = (maxiters = 3,));
+        rng = RandomDevice(), serialization = EnsembleSerial()
+    )
+    @test isfinite(NL.get_loglikelihood(dm2, lap_rd))
+
+    # A constants_re that keeps the fit's layout but fixes other values recomputes.
+    mgc = fit_model(
+        fx_mg_dm(), NL.Laplace(; optim_kwargs = (maxiters = 3,));
+        constants_re = (; η_id = Dict(1 => 0.5)), serialization = EnsembleSerial()
+    )
+    cre2 = (; η_id = Dict(1 => 2.0))
+    rr = NL.reestimate_ebes(mgc; constants_re = cre2)
+    @test isapprox(
+        NL.get_random_effects(mgc; constants_re = cre2).η_site[!, :η_site_1],
+        NL.get_random_effects(rr; constants_re = cre2).η_site[!, :η_site_1];
+        atol = 1.0e-6
+    )
+    @test NL.get_loglikelihood(mgc; constants_re = cre2) ≈
+        NL.get_loglikelihood(rr; constants_re = cre2) atol = 1.0e-6
 end

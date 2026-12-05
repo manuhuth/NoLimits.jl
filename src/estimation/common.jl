@@ -1737,7 +1737,7 @@ function get_laplace_random_effects(
     re_names = get_re_names(get_random(get_model(dm)))
     isempty(re_names) && return NamedTuple()
     _, batch_infos, _ = _build_re_batch_infos(dm, constants_re)
-    bstars = _stored_eb_modes(dm, res, batch_infos)
+    bstars = _stored_eb_modes(dm, res, batch_infos, constants_re)
     if bstars === nothing
         # Only the recompute path needs the fit kwargs and a likelihood cache.
         ll_cache = build_ll_cache(
@@ -1990,14 +1990,14 @@ function get_random_effects(
     if get_result(res) isa MCEMResult
         θu = get_params(res; scale = :untransformed)
         _, batch_infos, _ = _build_re_batch_infos(dm, constants_re)
-        bstars = _stored_eb_modes(dm, res, batch_infos)
+        bstars = _stored_eb_modes(dm, res, batch_infos, constants_re)
         if bstars === nothing
             # Only the recompute path needs the fit kwargs and a likelihood cache
             # (an O(rows) build) — stored modes skip both.
             ode_args = _fit_kw(res, :ode_args, ())
             ode_kwargs = _fit_kw(res, :ode_kwargs, NamedTuple())
             serialization = _fit_kw(res, :serialization, EnsembleThreads())
-            rng = copy(_fit_kw(res, :rng, _default_rng()))
+            rng = _fit_rng_copy(res, _default_rng())
             ll_cache = build_ll_cache(
                 dm; ode_args = ode_args, ode_kwargs = ode_kwargs,
                 serialization = serialization, force_saveat = true
@@ -2014,18 +2014,19 @@ function get_random_effects(
     end
     if get_result(res) isa SAEMResult
         θu = get_params(res; scale = :untransformed)
+        constants_re_in = constants_re
         constants_re = _saem_anneal_constants_re(
             dm, θu, _saem_anneal_names(res), constants_re
         )
         _, batch_infos, _ = _build_re_batch_infos(dm, constants_re)
-        bstars = _stored_eb_modes(dm, res, batch_infos)
+        bstars = _stored_eb_modes(dm, res, batch_infos, constants_re_in)
         if bstars === nothing
             # Only the recompute path needs the fit kwargs and a likelihood cache
             # (an O(rows) build) — stored modes skip both.
             ode_args = _fit_kw(res, :ode_args, ())
             ode_kwargs = _fit_kw(res, :ode_kwargs, NamedTuple())
             serialization = _fit_kw(res, :serialization, EnsembleThreads())
-            rng = copy(_fit_kw(res, :rng, _default_rng()))
+            rng = _fit_rng_copy(res, _default_rng())
             ll_cache = build_ll_cache(
                 dm; ode_args = ode_args, ode_kwargs = ode_kwargs,
                 serialization = serialization, force_saveat = true
@@ -2180,10 +2181,11 @@ function get_random_effect_distribution(res::FitResult, re::Symbol; individual::
     return getproperty(dists, re)
 end
 
-# Stored EB modes, or `nothing` when the fit stores none or they do not belong to `dm`:
-# a DataModel other than the fitted one (by content when the fit stores no DataModel),
-# or another batch layout (e.g. a different `constants_re`).
-function _stored_eb_modes(dm::DataModel, res::FitResult, batch_infos)
+# Stored EB modes, or `nothing` when the fit stores none or they do not belong to `dm`
+# and `constants_re` (before SAEM annealing): a DataModel other than the fitted one (by
+# content when the fit stores no DataModel), a `constants_re` other than the fit's, or
+# another batch layout.
+function _stored_eb_modes(dm::DataModel, res::FitResult, batch_infos, constants_re::NamedTuple)
     bstars = get_eb_modes(get_result(res))
     bstars === nothing && return nothing
     dm_fit = get_data_model(res)
@@ -2193,11 +2195,17 @@ function _stored_eb_modes(dm::DataModel, res::FitResult, batch_infos)
     else
         dm === dm_fit || return nothing
     end
+    _same_constants_re(dm, constants_re, _fit_kw(res, :constants_re, NamedTuple())) ||
+        return nothing
     length(bstars) == length(batch_infos) || return nothing
     all(bi -> length(bstars[bi]) == get_n_b(batch_infos[bi]), eachindex(batch_infos)) ||
         return nothing
     return bstars
 end
+
+_same_constants_re(dm::DataModel, a, b) = a === b ||
+    _normalize_constants_re(dm, _as_namedtuple(a); strict = false) ==
+    _normalize_constants_re(dm, _as_namedtuple(b); strict = false)
 
 # Content hash of the data a fit used, kept in the fit keywords when the fit does not store
 # its DataModel, so the stored EB modes are reused only for the same data.
@@ -2236,7 +2244,7 @@ function _laplace_type_bstars(
         dm::DataModel, res::FitResult, θu, constants_re::NamedTuple, ll_cache,
         rng::AbstractRNG, batch_infos
     )
-    bstars = _stored_eb_modes(dm, res, batch_infos)
+    bstars = _stored_eb_modes(dm, res, batch_infos, constants_re)
     bstars === nothing || return bstars
     return _laplace_type_modes_fit(dm, res, θu, constants_re, ll_cache, rng)
 end
@@ -2245,6 +2253,13 @@ end
 function _fit_is_foce(res::FitResult)
     m = get_method(res)
     return m isa FOCEI && !m.interaction
+end
+
+# The fit's rng, copied so that recomputing neither depends on nor advances it. An rng
+# without `copy` (e.g. `RandomDevice`) has no state to protect and is used as is.
+function _fit_rng_copy(res::FitResult, rng)
+    r = _fit_kw(res, :rng, rng)
+    return applicable(copy, r) ? copy(r) : r
 end
 
 # Post-fit ODE settings: the caller's, else the fit's (#479).
@@ -2262,9 +2277,8 @@ function _laplace_type_modes(dm::DataModel, res::FitResult, θu, constants_re::N
     ebe = hasproperty(m, :ebe) && m.ebe isa EBEOptions ? m.ebe : _default_ebe_options()
     rescue = hasproperty(m, :ebe_rescue) && m.ebe_rescue isa EBERescueOptions ?
         m.ebe_rescue : nothing
-    # A copy: recomputing must not depend on or advance the fit's rng.
     bstars, _ = _compute_bstars(
-        dm, θu, constants_re, ll_cache, ebe, copy(_fit_kw(res, :rng, rng)); rescue = rescue
+        dm, θu, constants_re, ll_cache, ebe, _fit_rng_copy(res, rng); rescue = rescue
     )
     return bstars
 end
@@ -2301,13 +2315,13 @@ function _resolve_bstars_for_re(
         ode_args = _fit_kw(res, :ode_args, ())
         ode_kwargs = _fit_kw(res, :ode_kwargs, NamedTuple())
         serialization = _fit_kw(res, :serialization, EnsembleThreads())
-        rng = copy(_fit_kw(res, :rng, rng))
+        rng = _fit_rng_copy(res, rng)
         ll_cache = build_ll_cache(
             dm; ode_args = ode_args, ode_kwargs = ode_kwargs,
             serialization = serialization, force_saveat = true
         )
         _, batch_infos, const_cache = _build_re_batch_infos(dm, constants_re)
-        bstars = _stored_eb_modes(dm, res, batch_infos)
+        bstars = _stored_eb_modes(dm, res, batch_infos, constants_re)
         if bstars === nothing
             ebe, rescue = _mcem_ebe_options(res)
             bstars, batch_infos = _compute_bstars(
@@ -2318,19 +2332,20 @@ function _resolve_bstars_for_re(
     end
     if get_result(res) isa SAEMResult
         θu = θ === nothing ? get_params(res; scale = :untransformed) : θ
+        constants_re_in = constants_re
         constants_re = _saem_anneal_constants_re(
             dm, θu, _saem_anneal_names(res), constants_re
         )
         ode_args = _fit_kw(res, :ode_args, ())
         ode_kwargs = _fit_kw(res, :ode_kwargs, NamedTuple())
         serialization = _fit_kw(res, :serialization, EnsembleThreads())
-        rng = copy(_fit_kw(res, :rng, rng))
+        rng = _fit_rng_copy(res, rng)
         ll_cache = build_ll_cache(
             dm; ode_args = ode_args, ode_kwargs = ode_kwargs,
             serialization = serialization, force_saveat = true
         )
         _, batch_infos, const_cache = _build_re_batch_infos(dm, constants_re)
-        bstars = _stored_eb_modes(dm, res, batch_infos)
+        bstars = _stored_eb_modes(dm, res, batch_infos, constants_re_in)
         if bstars === nothing
             _saem_opts = get_method(res) isa _SavedFittingMethod ? SAEM().saem :
                 get_method(res).saem
@@ -2775,7 +2790,7 @@ stored in the result. Returns a new `FitResult` with `eb_modes` replaced by the
 freshly-optimized modes. Use `get_random_effects` on the returned result to obtain the
 corresponding `NamedTuple` of `DataFrame`s.
 
-Supported methods: `Laplace`, `MCEM`, `SAEM`.
+Supported methods: `Laplace`, `FOCEI`, `VEM`, `MCEM`, `SAEM`.
 
 # Keyword Arguments
 - `ebe_optimizer`: inner optimizer for EBE mode-finding (default: `LBFGS` with backtracking).
@@ -3214,6 +3229,7 @@ function get_loglikelihood_quadrature(
     end
 
     constants_re = _res_constants_re(res, constants_re)
+    constants_re_in = constants_re
     θu = get_params(res; scale = :untransformed)
     # Upcast to Float64 if needed (SAEM stores Float32; Hessian computation requires Float64)
     θu = eltype(θu) === Float64 ? θu : ComponentArray(Float64.(θu), getaxes(θu))
@@ -3239,7 +3255,7 @@ function get_loglikelihood_quadrature(
     # Not needed when mc_integrator is set (pure MC path skips EBE/Hessian entirely).
     bstars = if mc_integrator === nothing
         stored = hasproperty(get_result(res), :eb_modes) ?
-            _stored_eb_modes(dm, res, batch_infos) : nothing
+            _stored_eb_modes(dm, res, batch_infos, constants_re_in) : nothing
         if stored !== nothing
             stored
         else
