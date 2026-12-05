@@ -502,7 +502,9 @@ end
 # The validity flags are `Vector{Bool}`, not `BitVector`: this cache is written
 # concurrently by the per-batch tasks, and a BitVector packs 64 flags per word, so
 # two tasks setting different batch indices lose one of the two updates.
-function _init_laplace_eval_cache(n_batches::Int, T::Type{<:Real})
+# `::Type{T}` keeps the comprehensions typed when they are empty (no batches): with an
+# unspecialised `T::Type`, Julia 1.10 infers their element type as `Any`.
+function _init_laplace_eval_cache(n_batches::Int, ::Type{T}) where {T <: Real}
     bstar_cache = _LaplaceBStarCache([Vector{T}() for _ in 1:n_batches], fill(false, n_batches))
     grad_cache = _LaplaceGradCache(
         [Vector{T}() for _ in 1:n_batches],
