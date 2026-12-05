@@ -325,6 +325,12 @@ end
     @test err isa DomainError
     @test NoLimits._is_numeric_error(err)
     @test_throws DomainError probabilities_hidden_states(hmm([-1.0 NaN 1.0; 1.0 -1.0 0.0; 0.0 1.0 -1.0]))
+    # finite max exit rate × Δt but ‖QᵀΔt‖₁ = Inf: a DomainError, not an InexactError
+    r = 1.0e300
+    Qo = [-2r r r; 0.0 0.0 0.0; 0.0 0.0 0.0]
+    @test_throws DomainError logpdf(
+        ContinuousTimeDiscreteStatesHMM(Qo, emis, Categorical(p0), 6.0e7; propagation_mode = :expv), 0.5
+    )
 
     # the plain-loop solve used by the Padé step and the stationary shortcut
     A = [4.0 1.0 -2.0; 0.5 -3.0 1.0; 2.0 1.0 0.1]

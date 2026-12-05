@@ -309,7 +309,7 @@ end
 # hybrid path — for a small dense system the numerical solver is hard to beat on the
 # gradient, so `:auto` does not route general-linear systems here; see
 # `get_closed_form_plan`.)
-_cf_matexp(M::AbstractMatrix{<:AbstractFloat}) = exp(M)
+_cf_matexp(M::AbstractMatrix{<:AbstractFloat}) = (_matexp_checked_norm(M); exp(M))
 _cf_matexp(M::AbstractMatrix{<:Real}) = _matexp(M)
 function _cf_matexp(
         M::AbstractMatrix{
@@ -321,6 +321,7 @@ function _cf_matexp(
         Tg, V <: AbstractFloat, N,
     }
     Mv = ForwardDiff.value.(M)
+    _matexp_checked_norm(Mv)
     Ev = exp(Mv)
     dEs = ntuple(N) do k
         _, F = _expm_frechet(Mv, ForwardDiff.partials.(M, k))

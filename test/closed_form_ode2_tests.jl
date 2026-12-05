@@ -396,11 +396,30 @@ end
     @test ForwardDiff.partials.(ForwardDiff.value.(E2), 1) ≈
         ForwardDiff.partials.(NoLimits._cf_matexp(d1), 1)
 
+    # Finite entries whose 1-norm overflows: a numeric DomainError on every eltype path,
+    # not an InexactError from the scaling-and-squaring count.
+    Mo = [-1.2e308 0.0 0.0; 0.7e308 -1.0 0.0; 0.6e308 1.0 0.0]
+    Mo1 = ForwardDiff.Dual{:t1}.(Mo, 1.0)
+    for g in (
+            () -> NoLimits._matexp_pade(Mo), () -> NoLimits._matexp(Mo),
+            () -> NoLimits._cf_matexp(Mo), () -> NoLimits._cf_matexp(Mo1),
+            () -> NoLimits._cf_matexp(ForwardDiff.Dual{:t2}.(Mo1, 1.0)),
+        )
+        @test_throws DomainError g()
+    end
+
     # Laplace fit (nested Duals in the inner Hessian) and Wald UQ on that fit.
     df = _cf_twocmt_re_df()
     dm_all = DataModel(_cf_twocmt_re_model(:all), df; primary_id = :ID, time_col = :t)
     dm_off = DataModel(_cf_twocmt_re_model(:off), df; primary_id = :ID, time_col = :t)
     @test get_closed_form_plan(dm_all).mode === :linear
+    # A finite k12 whose augmented matrix overflows in 1-norm at Δ = 2: the likelihood is
+    # -Inf like other failed solves, and the nested-Dual Hessian does not throw.
+    θo = NoLimits.get_params(dm_all; scale = :untransformed)
+    θo.k12 = 0.6e308
+    _, batches_o, cc_o = NoLimits.build_re_batch_infos(dm_all, NamedTuple())
+    @test complete_data_loglikelihood(dm_all, batches_o[1], θo, [0.0]; const_cache = cc_o) == -Inf
+    @test complete_data_loglikelihood_hessian(dm_all, batches_o[1], θo, [0.0]; const_cache = cc_o) isa AbstractMatrix
     # k12/k21 held fixed: with only x1 observed they sit on a flat ridge, which would
     # make the two optimizer paths land far apart for no path-related reason.
     cst = (k12 = 0.3, k21 = 0.2)
