@@ -6173,8 +6173,8 @@ end
 
 @inline _fast_logpdf(::Any, ::Any) = nothing
 
-# `logpdf` with the same value, but for a dense MvNormal the whitening solve uses the
-# 3-argument `ldiv!`. Julia 1.12.7's `LowerTriangular \ x` (BLAS eltypes) runs the 2-argument
+# `logpdf` with the same value up to rounding, but for a dense MvNormal the whitening solve
+# reads the stored triangle (scalar substitution) or uses the 3-argument `ldiv!`. Julia 1.12.7's `LowerTriangular \ x` (BLAS eltypes) runs the 2-argument
 # `ldiv!`, which picks the triangle by value (`istriu`): at an exactly diagonal Cholesky factor
 # Enzyme reverse then drops the off-diagonal covariance gradient (#371).
 @inline _logpdf_ad(dist, x) = logpdf(dist, x)
@@ -6206,12 +6206,39 @@ function _trunc_finite(d::Truncated)
     return d
 end
 function _logpdf_ad(d::MvNormal{<:Real, <:Distributions.PDMats.PDMat}, x::AbstractVector{<:Real})
-    length(x) == length(d) ||
-        throw(DimensionMismatch("MvNormal of length $(length(d)) evaluated at a vector of length $(length(x))"))
-    r = x .- d.μ
-    L = Distributions.PDMats.chol_lower(cholesky(d.Σ))
+    n = length(d)
+    length(x) == n ||
+        throw(DimensionMismatch("MvNormal of length $(n) evaluated at a vector of length $(length(x))"))
+    C = cholesky(d.Σ)
+    # up to 4 dimensions the forward substitution runs in scalars on the stored factor: no
+    # heap vectors and no boxed `chol_lower` (its type depends on `C.uplo`) per call, which a
+    # GHQ rule pays once per node (#515)
+    q = n == 1 ? _mvn_whitened_sq(C, x, d.μ, Val(1)) :
+        n == 2 ? _mvn_whitened_sq(C, x, d.μ, Val(2)) :
+        n == 3 ? _mvn_whitened_sq(C, x, d.μ, Val(3)) :
+        n == 4 ? _mvn_whitened_sq(C, x, d.μ, Val(4)) : _mvn_whitened_sq(C, x, d.μ)
+    return Distributions.mvnormal_c0(d) - q / 2
+end
+function _mvn_whitened_sq(C::Cholesky, x, μ)
+    L = Distributions.PDMats.chol_lower(C)
+    r = x .- μ
     z = ldiv!(similar(r, promote_type(eltype(L), eltype(r))), L, r)
-    return Distributions.mvnormal_c0(d) - sum(abs2, z) / 2
+    return sum(abs2, z)
+end
+# ‖L \ (x - μ)‖² with L the lower Cholesky factor, unrolled in the order of the triangular
+# solve; L[i, j] is read from the stored triangle
+@generated function _mvn_whitened_sq(C::Cholesky, x, μ, ::Val{N}) where {N}
+    zs = [Symbol(:z, i) for i in 1:N]
+    ex = Expr(:block, :(F = C.factors), :(up = C.uplo === 'U'))
+    for i in 1:N
+        s = :(x[$i] - μ[$i])
+        for j in 1:(i - 1)
+            s = :($s - (up ? F[$j, $i] : F[$i, $j]) * $(zs[j]))
+        end
+        push!(ex.args, :($(zs[i]) = ($s) / F[$i, $i]))
+    end
+    push!(ex.args, N == 1 ? :(abs2($(zs[1]))) : :(+($((:(abs2($z)) for z in zs)...))))
+    return ex
 end
 
 # Function barrier: `dm.individuals` has abstract eltype, so `vary`/`dyn` are only

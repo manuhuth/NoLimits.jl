@@ -252,6 +252,10 @@ This release changes the plotting API without deprecation paths:
   without ODE once instead of twice and reuses its observed values and ForwardDiff
   configurations; the adaptive GHQ rule for bounded random effects forms its nodes in
   place. Values are unchanged.
+  The log-density of an `MvNormal` random effect or outcome with up to four dimensions
+  allocates nothing (#515). Before, the mode-centered GHQ rule of a two-dimensional
+  `MvNormal` random effect allocated 168 B per node. In three and four dimensions the
+  values can change in the last bit.
 
 - The empirical-Bayes multistart of `Laplace`/`FOCEI` (and the draws of
   `AcceptedWarmStarts`) seeds each batch's random stream from the master `rng` (or `seed`)
