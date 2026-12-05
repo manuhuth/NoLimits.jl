@@ -46,6 +46,10 @@ This release changes the plotting API without deprecation paths:
 
 ### Changes
 
+- `SAEM` with `anneal_to_fixed` on a random effect shared by several individuals (e.g. a
+  site-level effect) no longer fails with a `BoundsError` in the final EBE pass (#540). The
+  last E-step draws used as EBE multistart candidates are mapped onto the batches of that
+  pass, which pins the annealed levels and so splits the SAEM batches.
 - `simulate_data` draws each individual from its own child rng seeded from `rng`
   (#497), so seeded output is the same for `EnsembleSerial()` and `EnsembleThreads()`
   and for any thread count. This changes seeded `simulate_data` output once, serial

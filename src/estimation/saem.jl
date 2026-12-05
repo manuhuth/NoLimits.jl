@@ -5333,6 +5333,13 @@ function _fit_model(
             hcat(b_chains[bi]...)
             for bi in eachindex(batch_infos)
     ]
+    if store_eb_modes && !isempty(method.saem.anneal_to_fixed)
+        # pinning the annealed levels re-batches the EBE pass (#540)
+        _, ebe_batch_infos, _ = _build_re_batch_infos(dm_s, ebe_fixed_maps)
+        last_b_candidates = _remap_batch_candidates(
+            dm_s, batch_infos, last_b_candidates, ebe_batch_infos
+        )
+    end
     eb_modes = store_eb_modes ?
         _compute_bstars(
             dm_s, θ_hat_u, ebe_fixed_maps, ll_cache, ebe, rng;
