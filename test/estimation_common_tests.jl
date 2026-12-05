@@ -838,12 +838,34 @@ end
         get_marginal_likelihood(res_g; level = 3, serialization = _INV_SER),
         ml2; rtol = 1.0e-8
     )
-    # Default level :auto starts at the fit's level and refines until two levels agree (#456).
-    ml_auto = @test_logs (:info, r"level = 3") match_mode = :any get_marginal_likelihood(
+    # Default level :auto starts at the fit's level and refines until two levels agree (#456);
+    # scalar batches compare L with 2L + 1 (#533).
+    ml_auto = @test_logs (:info, r"level = 5 \(levels 2 and 5 agree") match_mode = :any get_marginal_likelihood(
         res_g; serialization = _INV_SER
     )
     @test isapprox(ml_auto, ml2; rtol = 1.0e-8)
     @test_throws ArgumentError get_marginal_likelihood(res_g; level = :bogus)
+    # Poisson: not exact at any level, so the scalar rule is actually exercised; the value
+    # agrees with a fine explicit rule.
+    res_p = fx_pois_laplace()
+    ml_p = @test_logs (:info, r"agree within") match_mode = :any get_marginal_likelihood(
+        res_p; serialization = _INV_SER
+    )
+    @test isapprox(ml_p, get_marginal_likelihood(res_p; level = 201, serialization = _INV_SER); atol = 1.0e-2)
+    # The stopping test (#533): an algebraically converging sequence (error 0.4 / (L / 41))
+    # whose neighbouring steps are below 0.01 does not stop the multi-dimensional rule;
+    # a geometrically converging one does, once its extrapolated remaining error is small.
+    alg(L) = -90.0 - 0.4 * 41 / L
+    s1, s2 = abs(alg(41) - alg(40)), abs(alg(42) - alg(41))
+    @test s2 < 1.0e-2
+    @test !NoLimits._quadrature_auto_done(false, s2, s1, 1.0e-2)
+    @test !NoLimits._quadrature_auto_done(false, s2, NaN, 1.0e-2)   # first step
+    @test !NoLimits._quadrature_auto_done(false, 0.02, 0.01, 1.0e-2)  # steps grow
+    geo(L) = -90.0 + 0.3^L
+    @test NoLimits._quadrature_auto_done(false, abs(geo(6) - geo(5)), abs(geo(5) - geo(4)), 1.0e-2)
+    @test NoLimits._quadrature_auto_done(false, 0.0, NaN, 1.0e-2)
+    @test NoLimits._quadrature_auto_done(true, 5.0e-3, NaN, 1.0e-2)
+    @test !NoLimits._quadrature_auto_done(true, 2.0e-2, 1.0, 1.0e-2)
 
     # Laplace: the accessor re-solves the EB modes instead of reusing the fit's, and
     # -½logdet(-H(b*)) is not stationary in b*, so the gap tracks the mode tolerance

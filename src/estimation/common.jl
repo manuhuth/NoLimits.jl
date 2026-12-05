@@ -3166,8 +3166,14 @@ Laplace, FOCEI, VEM, SAEM, MCEM, GHQuadrature.
 # Keyword Arguments
 - `level`: Smolyak accuracy level. The default `:auto` starts at the level of a
   `GHQuadrature` fit (otherwise at the `GHQuadrature(level = :auto)` base level, 3, or 5
-  for bounded random effects of dimension up to 3) and raises it by one until two
-  successive levels agree within 0.01 nats; the level used is reported with `@info`.
+  for bounded random effects of dimension up to 3) and refines it. With scalar random
+  effects it compares level L with 2L + 1, as the `GHQuadrature(level = :auto)` fit does,
+  and returns the finer value once the two agree within 0.01 nats. With
+  multi-dimensional batches it raises the level by one and stops once the changes
+  between levels decrease and the remaining error extrapolated from the last two changes
+  (|change| r / (1 - r), r their ratio) is at most 0.01 nats. The level used is reported
+  with `@info`; when neither test is met within 10 refinements or 10 000 nodes per batch,
+  a warning is issued and the last value is returned.
   An integer or a `NamedTuple` fixes the level as in `GHQuadrature`.
 - `constants_re`: fixes specific RE levels on the natural scale.
 - `ode_args`, `ode_kwargs`: forwarded to the ODE solver (default: the fit's).
@@ -3391,29 +3397,49 @@ function get_loglikelihood_quadrature(
     )
 end
 
-# Default level: refine from the base level until two successive levels agree within
-# `tol` nats (#456). Each level reuses the stored EB modes; the rng is copied per level.
+# Default level (#456, #533). Neighbouring levels of an algebraically converging rule can
+# differ by less than `tol` while the value is far from converged, so:
+# - scalar batches: compare level L with 2L + 1, as the `GHQuadrature(:auto)` fit does, and
+#   return the finer value once the two agree within `tol` nats;
+# - multi-dimensional batches: raise the level by one and stop once the steps decrease and
+#   the extrapolated remaining error |step| r / (1 - r), r the ratio of the last two
+#   steps, is at most `tol`.
+# Otherwise warn and return the last value. Each level reuses the stored EB modes; the rng
+# is copied per level.
+function _quadrature_auto_done(scalar::Bool, step, step_prev, tol)
+    (step == 0 || (scalar && step <= tol)) && return true
+    scalar && return false
+    r = step / step_prev
+    return r < 1 && step * r / (1 - r) <= tol
+end
+
 function _quadrature_auto_level(dm::DataModel, res::FitResult, kw; tol = 1.0e-2, max_steps = 10)
     _, batch_infos, _ = _build_re_batch_infos(dm, _res_constants_re(res, kw.constants_re))
     infos = [info for info in batch_infos if get_n_b(info) > 0]
     fit_lvl = get_result(res) isa GHQuadratureResult ? _ghq_fit_level(res) : :auto
     lvl = fit_lvl isa Integer ? Int(fit_lvl) :
         maximum((_ghq_auto_level(dm, info) for info in infos); init = 3)
+    scalar = maximum(get_n_b, infos; init = 0) <= 1
     ll(l) = get_loglikelihood_quadrature(dm, res; kw..., rng = copy(kw.rng), level = l)
     # same node budget at which _check_batch_grid_sizes starts warning
     fits(l) = all(info -> _batch_grid_bound(dm, info, l) <= 10_000, infos)
     prev = ll(lvl)
+    step_prev = NaN
     for _ in 1:max_steps
-        fits(lvl + 1) || break
-        cur = ll(lvl + 1)
-        lvl += 1
-        if cur == prev || abs(cur - prev) <= tol
-            @info "get_loglikelihood_quadrature: level = $(lvl) (levels $(lvl - 1) and $(lvl) agree within $(tol))."
+        nxt = scalar ? 2lvl + 1 : lvl + 1
+        fits(nxt) || break
+        cur = ll(nxt)
+        step = cur == prev ? 0.0 : abs(cur - prev)
+        if _quadrature_auto_done(scalar, step, step_prev, tol)
+            why = scalar || step == 0 ? "levels $(lvl) and $(nxt) agree within $(tol)" :
+                "remaining error extrapolated from the changes between levels $(lvl - 1), $(lvl) and $(nxt) is at most $(tol)"
+            @info "get_loglikelihood_quadrature: level = $(nxt) ($(why))."
             return cur
         end
-        prev = cur
+        prev, lvl, step_prev = cur, nxt, step
     end
-    @warn "get_loglikelihood_quadrature: successive levels did not agree within $(tol) up to level $(lvl); returning the level-$(lvl) value. Pass a larger `level` explicitly to refine further."
+    tail = isnan(step_prev) ? "" : " (last change between levels: $(round(step_prev; sigdigits = 3)))"
+    @warn "get_loglikelihood_quadrature: the marginal log-likelihood did not converge to within $(tol) up to level $(lvl)$(tail); returning the level-$(lvl) value. Pass a larger `level` explicitly to refine further."
     return prev
 end
 

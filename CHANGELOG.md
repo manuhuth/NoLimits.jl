@@ -186,6 +186,15 @@ This release changes the plotting API without deprecation paths:
   calling module (`B = A + 1.0` used the script's `A`), and without such a global the
   `@preDifferentialEquation` case failed only at evaluation.
 
+- `get_marginal_likelihood` / `get_loglikelihood_quadrature` with the default
+  `level = :auto` use a new stopping rule (#533). With scalar random effects they compare
+  level L with 2L + 1, as the `GHQuadrature(level = :auto)` fit does; with
+  multi-dimensional batches they raise the level by one and stop once the changes
+  decrease and the remaining error extrapolated from the last two changes is at most
+  0.01 nats; otherwise they warn. The old test (two neighbouring levels within 0.01)
+  stopped on algebraically converging rules up to 0.4 nats from the converged value.
+  Returned values and the number of quadrature evaluations of default calls change.
+
 ## v0.3.0
 
 ### Breaking
