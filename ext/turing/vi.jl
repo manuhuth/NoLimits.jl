@@ -140,7 +140,7 @@ function _vi_turing_model(
         constants::NamedTuple = NamedTuple(), ode_args::Tuple = (),
         ode_kwargs::NamedTuple = NamedTuple(),
         serialization::SciMLBase.EnsembleAlgorithm = EnsembleThreads(),
-        extra_objective = nothing
+        extra_objective = nothing, wrap::Bool = true
     )
     fe = get_fixed(get_model(dm))
     priors = get_priors(fe)
@@ -161,7 +161,7 @@ function _vi_turing_model(
     model = Base.invokelatest(
         model_fn, dm, cache, serialization, priors_nt, constants, extra_objective
     )
-    return _invokelatest_model(model)
+    return wrap ? _invokelatest_model(model) : model
 end
 
 # Rebuild the VI model of a reloaded fit (`load_fit` drops it) from its DataModel and the
@@ -241,11 +241,14 @@ function NoLimits._vi_fit_impl(
         end
     end
 
-    model = _vi_turing_model(
+    # `Turing.vi` gets the unwrapped model, called through `invokelatest` once: the
+    # wrapper's evaluator infers `Any`, which AdvancedVI's Enzyme rule cannot handle.
+    model_raw = _vi_turing_model(
         dm, free_names; constants = constants, ode_args = ode_args,
         ode_kwargs = ode_kwargs, serialization = serialization,
-        extra_objective = extra_objective
+        extra_objective = extra_objective, wrap = false
     )
+    model = _invokelatest_model(model_raw)
 
     max_iter = Int(get(method.turing_kwargs, :max_iter, 1000))
     max_iter >= 1 || error("VI requires max_iter >= 1.")
@@ -307,13 +310,13 @@ function NoLimits._vi_fit_impl(
     end
 
     out = if algorithm === nothing
-        Turing.vi(
-            rng, model, q_init, max_iter; adtype = adtype,
+        Base.invokelatest(
+            Turing.vi, rng, model_raw, q_init, max_iter; adtype = adtype,
             show_progress = show_progress, vi_kwargs...
         )
     else
-        Turing.vi(
-            rng, model, q_init, max_iter; adtype = adtype,
+        Base.invokelatest(
+            Turing.vi, rng, model_raw, q_init, max_iter; adtype = adtype,
             algorithm = algorithm, show_progress = show_progress, vi_kwargs...
         )
     end
