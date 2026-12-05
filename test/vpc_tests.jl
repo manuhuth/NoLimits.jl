@@ -41,7 +41,8 @@ using Turing
     @test NoLimits.get_residuals(res; x_axis_feature = :z).x == df.z
     θ = NoLimits.get_params(res; scale = :untransformed)
     η_vec = NoLimits._default_random_effects_from_dm(dm, NamedTuple(), θ)
-    sim_x, _ = NoLimits._simulate_obs(dm, θ, ComponentArray[η_vec...], :y, Random.Xoshiro(1), :z)
+    # the concretely typed vector of a model without random effects is accepted directly
+    sim_x, _ = NoLimits._simulate_obs(dm, θ, η_vec, :y, Random.Xoshiro(1), :z)
     @test only(sim_x) == df.z
     scatter_x(fig) = sort(
         [
