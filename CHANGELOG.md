@@ -180,6 +180,9 @@ This release changes the plotting API without deprecation paths:
   whether the scaled Hessian is positive definite. `settings` records `information`,
   `stationary` and `scaled_gradient`. With fewer individuals than free coordinates the
   Hessian is kept.
+- Wald and profile UQ emit an `@info` naming the blocks with `calculate_se = false`,
+  whose estimates are held fixed, so the other standard errors are conditional on them
+  (#532). The `calculate_se` docstrings and the UQ pages say so. Values are unchanged.
 
 ## v0.3.0
 

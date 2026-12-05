@@ -477,6 +477,7 @@ function _compute_uq_wald_no_re(
     active_idx = findall(identity, active_mask)
     isempty(active_idx) &&
         error("No UQ-eligible fixed-effect coordinates found. Mark parameters with calculate_se=true and ensure they are not fixed via constants.")
+    _info_conditional_se(fe, free_names, "wald")
 
     free_flat_names = _flat_names_for_free(fe, free_names)
     active_names = free_flat_names[active_idx]
@@ -665,6 +666,7 @@ function _compute_uq_wald_re(
     active_idx = findall(identity, active_mask)
     isempty(active_idx) &&
         error("No UQ-eligible fixed-effect coordinates found. Mark parameters with calculate_se=true and ensure they are not fixed via constants.")
+    _info_conditional_se(fe, free_names, "wald")
 
     free_flat_names = _flat_names_for_free(fe, free_names)
     active_names = free_flat_names[active_idx]

@@ -186,6 +186,8 @@ A coordinate is excluded from UQ if:
 - its parent fixed effect is held constant via the `constants` argument, or
 - its parameter block has `calculate_se=false`.
 
+Wald and profile UQ hold a block with `calculate_se = false` at its estimate, so the standard errors and intervals of the other parameters are conditional on that block, not marginal. A conditional standard error is never larger than the marginal one, and it is smaller when the parameter is correlated with the held block. `compute_uq` names the held blocks in an `@info` message. Covariance blocks have `calculate_se = false` by default, so the standard errors of a mixed-effects model with a `RealPSDMatrix` are conditional on that matrix unless it is set to `calculate_se = true`. Marginal standard errors over learned-function blocks would need the Hessian over all their coefficients, which is costly.
+
 For mixed-effects fits, `constants_re` can be passed to hold selected random-effect levels fixed during UQ computations that involve random-effect approximations.
 
 ## Practical Notes

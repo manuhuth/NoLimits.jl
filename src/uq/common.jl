@@ -145,6 +145,17 @@ function _active_mask_for_free(fe::FixedEffects, free_names::Vector{Symbol})
     return mask
 end
 
+# Wald and profile UQ hold blocks with `calculate_se = false` at the estimate, so the other
+# SEs and intervals are conditional on them (#532). Marginal SEs would need the full
+# Hessian, which is too costly for learned-function blocks.
+function _info_conditional_se(fe::FixedEffects, free_names::Vector{Symbol}, backend::AbstractString)
+    params = get_params(fe)
+    held = [n for n in free_names if !getfield(params, n).calculate_se]
+    isempty(held) && return nothing
+    @info "compute_uq ($(backend)): $(join(string.(held), ", ")) $(length(held) == 1 ? "has" : "have") calculate_se = false and $(length(held) == 1 ? "is" : "are") held at the estimate, so the standard errors and intervals of the other parameters are conditional on $(length(held) == 1 ? "it" : "them") (not marginal). Set calculate_se = true to include a block in the UQ."
+    return nothing
+end
+
 function _flat_parent_names(fe::FixedEffects)
     θt = get_θ0_transformed(fe)
     out = Symbol[]

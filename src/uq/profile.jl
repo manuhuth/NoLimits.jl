@@ -404,6 +404,7 @@ function _compute_uq_profile(
     active_idx = findall(identity, active_mask)
     isempty(active_idx) &&
         error("No UQ-eligible fixed-effect coordinates found. Mark parameters with calculate_se=true and ensure they are not fixed via constants.")
+    _info_conditional_se(fe, free_names, "profile")
     free_flat_names = _flat_names_for_free(fe, free_names)
     active_names = free_flat_names[active_idx]
 
