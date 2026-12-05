@@ -819,8 +819,15 @@ end
         b;
         tctx = nothing
     )
+    # Callers use this gradient only for convergence checks, so it is taken at the values.
+    (eltype(θ) === Float64 && eltype(b) === Float64) || return _laplace_gradb_cached!(
+        cache, bi, dm, info, _laplace_floatize(θ), const_cache, ll_cache,
+        Float64[_laplace_value(x) for x in b]
+    )
     grad_cache = cache.grad_cache
-    if grad_cache.last_valid[bi]
+    # A Dual-typed cache (built under an outer ForwardDiff pass) cannot hold it.
+    use_cache = eltype(grad_cache.last_gradb[bi]) === Float64
+    if use_cache && grad_cache.last_valid[bi]
         b_last = grad_cache.last_b[bi]
         if length(b_last) == length(b)
             same = true
@@ -844,12 +851,12 @@ end
     end
     entry = entry::_FDCfgStore
     cfg = _get_fd_cfg!(entry, f, b, () -> _logfb_grad_cfg(f, b))
-    gradb = grad_cache.last_gradb[bi]
+    gradb = use_cache ? grad_cache.last_gradb[bi] : similar(b)
     if length(gradb) != length(b)
-        gradb = similar(b)
-        grad_cache.last_gradb[bi] = gradb
+        resize!(gradb, length(b))   # in place: the cache must keep the buffer it returns
     end
     ForwardDiff.gradient!(gradb, f, b, cfg, Val(false))
+    use_cache || return (gradb, logf)
     b_last = grad_cache.last_b[bi]
     if length(b_last) != length(b)
         resize!(b_last, length(b))

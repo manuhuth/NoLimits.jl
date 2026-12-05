@@ -617,7 +617,9 @@ function _dev_laplace_population(
     hess = LaplaceHessianOptions(
         j, max_tries, g, adaptive, sf, use_trace_logdet_grad, use_hutchinson, hutchinson_n
     )
-    ebe = _init_laplace_eval_cache(length(infos), eltype(θ_re))
+    # Float64 as in the fit and the Wald Hessian: the modes are solved at the values of θ,
+    # also under an outer ForwardDiff pass
+    ebe = _init_laplace_eval_cache(length(infos), Float64)
     ebe.batch_threading = batch_threading
     if rescue !== nothing
         ebe_opts = EBEOptions(
