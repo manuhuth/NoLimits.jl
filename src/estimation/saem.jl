@@ -3998,7 +3998,8 @@ function _saem_resolve_closed_form_config(
         )
     end
     # A mean fixed by `constants` is known: center the covariance on it, not on the draws.
-    # If only part of a vector mean is fixed, the covariance moves to the numeric M-step.
+    # If only part of a vector mean is fixed, the free part depends on Ω, so the RE's mean
+    # and covariance both move to the numeric M-step.
     if !isempty(keys(constants)) && !isempty(keys(re_mean_params))
         consts = Set(keys(constants))
         family_map = _saem_re_family_map(dm)
@@ -4015,7 +4016,7 @@ function _saem_resolve_closed_form_config(
                 filter!(p -> first(p) !== re, offset_pairs)
                 push!(offset_pairs, re => true)
             else
-                push!(mean_pairs, re => target)
+                filter!(p -> first(p) !== re, offset_pairs)
                 push!(drop_cov, re)
             end
         end

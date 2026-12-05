@@ -879,6 +879,12 @@ end
     Ωs = Matrix(θs.Ω)
     @test Ωs[1, 2] / sqrt(Ωs[1, 1] * Ωs[2, 2]) < 0.95
     @test margll(θs) > -negll(x) - 0.5
+
+    # With `a` fixed by constants the maximizer of `b` depends on Ω, so neither `b` nor Ω
+    # has a closed-form update; the moment update b = mean(η[2]) converged off the MLE.
+    cf_c, num_c = NoLimits.saem_closed_form_eligibility(dmf; constants = (; a = 0.0))
+    @test cf_c == [:σ]
+    @test num_c == [:b, :Ω]
 end
 
 @testset "SAEM builtin_stats gaussian_re (multivariate diagonal + means)" begin
