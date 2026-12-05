@@ -74,6 +74,11 @@ The supported families are:
   where the exact data Hessian is 0. [`get_marginal_likelihood`](@ref) uses the same curvature
   to scale its quadrature rule for such outcomes and needs a higher `level` than for smooth
   outcomes.
+  The empirical Bayes mode of such a model typically lies on a kink of the log-joint (an
+  observation with zero residual). The analytic outer gradient of FOCEI, FOCE and Laplace then
+  uses the derivative of the mode along the active kinks, so it matches the objective. The
+  objective itself is not differentiable at parameter values where the set of active kinks
+  changes, and a fit can stop at such a point.
 
 ## Basic Usage
 

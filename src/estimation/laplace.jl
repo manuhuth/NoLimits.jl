@@ -359,10 +359,13 @@ mutable struct _LaplaceCache{T, B, G, A, H}
     structures::Any
     # thread over the individuals of a structured batch (`batch_threading` of the method)
     batch_threading::Bool
+    # `(batch_infos, codes)` of `_kink_memo!` (laplace_kink.jl), or nothing
+    nonsmooth::Any
     # explicit inner ctor: the auto outer ctor leaves T unbound for θ_cache=nothing (Aqua, 1.10)
     function _LaplaceCache{T, B, G, A, H}(θ_cache, bstar_cache, grad_cache, ad_cache, hess_cache) where {T, B, G, A, H}
         return new{T, B, G, A, H}(
-            θ_cache, bstar_cache, grad_cache, ad_cache, hess_cache, nothing, nothing, nothing, false
+            θ_cache, bstar_cache, grad_cache, ad_cache, hess_cache, nothing, nothing, nothing, false,
+            nothing
         )
     end
 end
@@ -2691,7 +2694,8 @@ function _laplace_grad_batch(
         hmode::_HessMode = _ExactHess(),
         hess_cache::Union{Nothing, _LaplaceHessCache} = nothing,
         use_cache::Bool = false,
-        bstar_cache::Union{Nothing, _LaplaceBStarCache} = nothing
+        bstar_cache::Union{Nothing, _LaplaceBStarCache} = nothing,
+        kink = missing
     )
     nb = get_n_b(batch_info)
     if nb == 0
@@ -2927,6 +2931,18 @@ function _laplace_grad_batch(
     # correction it feeds below is a difference of large nearly-cancelling terms, so that 1%
     # showed up as a 240% error in the outer gradient — enough to make a gradient-based outer
     # optimizer diverge while the derivative-free default was unaffected.
+    # A mode pinned at kinks of log f (`kink`: a `_KinkSet`, `nothing` = none, `missing` =
+    # detect here) is not stationary: mode derivative and envelope term of the active set.
+    kink === missing &&
+        (kink = _kink_active_set(dm, batch_info, θ, b, const_cache, cache)[2])
+    ksens = kink === nothing ? nothing :
+        _kink_sensitivity(dm, batch_info, θ, b, const_cache, cache, kink)
+    if ksens !== nothing
+        _laplace_store_predictor!(bstar_cache, bi, θ_vec, b, ksens.dbdθ)
+        corr = vec(grad_logdet_b' * ksens.dbdθ)
+        grad = ksens.grad_logf .- 0.5 .* (grad_logdet_θ .+ corr)
+        return (logf = logf, logdet = logdet, grad = ComponentArray(grad, axs))
+    end
     chol_b = chol
     if !(hmode isa _ExactHess)
         H_ex = fast !== nothing ? fast.Hex : try
@@ -2964,6 +2980,11 @@ function _laplace_lift_bstar(
         adaptive, scale_factor
     )
     bv = map(_laplace_value, b)
+    ks = _kink_active_set(dm, info, θ, bv, const_cache, cache)[2]
+    if ks !== nothing
+        lifted = _kink_lift_bstar(dm, info, θ, bv, const_cache, cache, ks)
+        lifted === nothing || return lifted
+    end
     H = _laplace_hessian_b(dm, info, _laplace_floatize(θ), bv, const_cache, cache, nothing, 1)
     negH_definite_without_jitter(H) || return b
     chol, _ = _laplace_cholesky_negH(
@@ -3478,8 +3499,10 @@ function _laplace_grad_term(
         use_cache::Bool
     )
     st = _ba_get(ebe_cache, bi, info)
-    if st !== nothing && eltype(θ) === Float64 && hessian.use_trace_logdet_grad &&
-            !hessian.use_hutchinson
+    kink = _kink_detect!(ebe_cache, bi, dm, info, θ, b, const_cache, cache)
+    # a mode at a kink takes the dense path (active-set derivative, laplace_kink.jl)
+    if st !== nothing && kink === nothing && eltype(θ) === Float64 &&
+            hessian.use_trace_logdet_grad && !hessian.use_hutchinson
         res = _ba_grad_batch(
             st, dm, θ, b, const_cache, cache, pool, bi;
             hmode = hmode, bstar_cache = ebe_cache.bstar_cache
@@ -3500,7 +3523,8 @@ function _laplace_grad_term(
         hmode = hmode,
         hess_cache = ebe_cache.hess_cache,
         use_cache = use_cache,
-        bstar_cache = ebe_cache.bstar_cache
+        bstar_cache = ebe_cache.bstar_cache,
+        kink = kink
     )
 end
 
@@ -3562,6 +3586,7 @@ function _laplace_objective_and_grad(
         const_cache::REConstantsCache, ll_cache, ebe_cache::_LaplaceCache; kwargs...
     )
     _ba_structures!(ebe_cache, dm, batch_infos, const_cache)
+    _kink_memo!(ebe_cache, batch_infos)
     obj, grad, bstars = _laplace_objective_and_grad_impl(
         dm, _concrete_batch_infos(batch_infos), θ, const_cache, ll_cache, ebe_cache; kwargs...
     )
