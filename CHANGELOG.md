@@ -155,6 +155,14 @@ This release changes the plotting API without deprecation paths:
   observation, for example in new data, hold `missing`. This applies to every
   `re_mode` and to MCMC/VI fits (#383).
 
+- `objective_and_gradient(Laplace()/FOCEI(), ...)` and `laplace_marginal_gradient` under an
+  outer ForwardDiff pass (Jacobian of the analytic gradient) no longer throw
+  `MethodError: no method matching Float64(::ForwardDiff.Dual)` with an inner optimizer that
+  reports no gradient residual (e.g. NLopt) or with an EBE `rescue` (#538). The modes are
+  solved in a Float64 cache there, and the per-batch b-gradient used for the inner
+  convergence checks is the Float64 gradient at the values; before, a cache with Dual
+  elements returned uninitialised memory (about 0) on a cache hit.
+
 ## v0.3.0
 
 ### Breaking
