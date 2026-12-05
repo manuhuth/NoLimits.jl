@@ -9,6 +9,7 @@ using Optimization
 using OptimizationOptimisers
 using OptimizationBBO
 using LinearAlgebra
+using ComponentArrays
 
 const SAEM_FAST = (maxiters = 2, t0 = 1, kappa = 0.6, mcmc_steps = 1, q_store_max = 2)
 
@@ -83,6 +84,31 @@ const _SAEM_SEP_DM_MISSING = DataModel(
     );
     primary_id = :ID, time_col = :t
 )
+
+# Warm allocation count of one individual's log-likelihood.
+function _saem2_ll_alloc(dm, i, θ, η, cache)
+    NoLimits._loglikelihood_individual(dm, i, θ, η, cache)
+    return @allocated NoLimits._loglikelihood_individual(dm, i, θ, η, cache)
+end
+
+# Inferred return type of the hoisted row loop `_ll_rows_obs` for individual `i`.
+function _saem2_rows_obs_rt(dm, i, θ, η)
+    model = NoLimits.get_model(dm)
+    cache = NoLimits.build_likelihood_cache(dm)
+    ind = NoLimits.get_individuals(dm)[i]
+    cc = NoLimits.get_const_cov(ind)
+    ctx = (;
+        fixed_effects = θ, random_effects = η,
+        prede = NoLimits.calculate_prede(model, θ, η, cc),
+        helpers = cache.helpers, model_funs = cache.model_funs,
+    )
+    args = (
+        dm, i, θ, η, cache, nothing, model.formulas.obs, ctx, NamedTuple(), cc,
+        NoLimits.get_obs(NoLimits.get_series(ind)), cache.vary_cache[i],
+        NoLimits.get_obs_cols(dm), Float64,
+    )
+    return only(Base.return_types(NoLimits._ll_rows_obs, Base.typesof(args...)))
+end
 
 function _saem_test_create_trans_pi0(eta_hmm, eta_initial)
     n_states = length(eta_initial) + 1
@@ -335,6 +361,16 @@ end
     )
     @test auto_cfg !== nothing
     @test auto_cfg.resid_var_param == (; yb = :p, yp = :λ)
+
+    # outcomes of different distribution types: the per-row column loop must stay
+    # statically dispatched (runtime column Symbols boxed every row)
+    θ = NoLimits.get_θ0_untransformed(model.fixed.fixed)
+    η = ComponentArray(η = 0.1)
+    cache = NoLimits.build_likelihood_cache(dm)
+    @test NoLimits._loglikelihood_individual(dm, 1, θ, η, cache) ≈
+        logpdf(Bernoulli(0.6), 0) + logpdf(Bernoulli(0.6), 1) +
+        logpdf(Poisson(1.5), 1) + logpdf(Poisson(1.5), 2)
+    @test _saem2_ll_alloc(dm, 1, θ, η, cache) == 0
 end
 
 @testset "SAEM builtin_stats classifies HMM closed-form eligibility" begin
@@ -351,6 +387,12 @@ end
     @test auto_cfg.hmm_outcomes == (:y,)
     @test auto_cfg.hmm_transition_closed_form == :covered_by_re_or_external
     @test auto_cfg.hmm_emission_closed_form == :eligible
+
+    # HMM rows of a random-effects model run behind a function barrier: the row loop
+    # infers concretely
+    θ_hmm = NoLimits.get_θ0_untransformed(_SAEM_HMM2_MODEL.fixed.fixed)
+    η_hmm = ComponentArray(eta_hmm = [0.1, -0.2], eta_initial = 0.3)
+    @test _saem2_rows_obs_rt(dm_partial, 1, θ_hmm, η_hmm) === Float64
 
     elig_partial = NoLimits._saem_builtin_closed_form_eligibility(
         dm_partial,

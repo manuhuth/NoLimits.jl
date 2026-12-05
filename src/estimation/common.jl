@@ -4071,11 +4071,17 @@ _with_foce(c::AbstractVector, foce::Bool) = [_with_foce(x, foce) for x in c]
 
 # `_is_hmm_dist` (the 7 HMM-family outcome types) is defined in
 # distributions/outcomes/_HMMSimulationUtils.jl.
-@inline function _row_has_hmm_dist(obs, obs_cols)
-    for col in obs_cols
-        _is_hmm_dist(getproperty(obs, col)) && return true
+#
+# The row loops below take the outcome columns from the keys `C` of `obs_series` (built from
+# `get_obs_cols(dm)` in that order) and unroll over them. Looking fields up with a Symbol
+# from the runtime `Vector{Symbol}` is dynamic and boxes as soon as two outcomes have
+# different distribution types.
+@generated function _row_has_hmm_dist(obs, ::NamedTuple{C}) where {C}
+    ex = false
+    for col in C
+        ex = :($ex || _is_hmm_dist(getproperty(obs, $(QuoteNode(col)))))
     end
-    return false
+    return ex
 end
 
 @inline function _ll_saveat(cache::_LLCache, idx::Int, ind::Individual)
@@ -4975,11 +4981,9 @@ end
 # `_fast_logpdf`-then-`_logpdf_ad` fallback, and guards finiteness — returning the
 # updated ll or `T(-Inf)` as a non-finite sentinel the caller propagates.
 # @inline keeps static dispatch (no boxing) so callers match the hand-inlined path.
-@inline function _accum_obs_col(ll::T, obs, obs_series, col, i) where {T}
-    y = getfield(obs_series, col)[i]
+@inline function _accum_obs_val(ll::T, y, dist, col::Symbol, i) where {T}
     _obs_is_missing(y) && return ll
     yv = _narrow_if_observed(y)
-    dist = getproperty(obs, col)
     v = _fast_logpdf(dist, yv)
     if v === nothing
         v = try
@@ -5003,14 +5007,28 @@ end
     return ll + v
 end
 
+# All outcome columns of row `i`, unrolled (see `_row_has_hmm_dist`); stops at the first
+# non-finite contribution.
+@generated function _accum_obs_cols(ll::T, obs, obs_series::NamedTuple{C}, i) where {T, C}
+    ex = Expr(:block)
+    for col in C
+        q = QuoteNode(col)
+        push!(ex.args, :(ll = _accum_obs_val(ll, getfield(obs_series, $q)[i], getproperty(obs, $q), $q, i)))
+        push!(ex.args, :(isfinite(ll) || return $T(-Inf)))
+    end
+    push!(ex.args, :(return ll))
+    return ex
+end
+
 # Row loop of `_loglikelihood_individual` behind a function barrier: every
 # argument arrives concretely typed, so the formulas RGF call, the observation
 # field accesses, and the logpdf evaluations all dispatch statically.
 # HMM-free fast path. Filtering state created lazily inside this loop would be
 # loop-carried (phi nodes reverse-mode Enzyme cannot invert), so rows are processed
 # assuming no HMM outcome; the first row that produces one hands all remaining rows
-# to `_loglikelihood_rows_hmm`, which allocates its state once up front. Non-HMM
-# models never allocate any filtering state.
+# to `_ll_rows_hmm`, which allocates its state once up front. Non-HMM
+# models never allocate any filtering state. `obs_cols` is unused: the columns come
+# from `obs_series` as compile-time constants.
 function _ll_rows_obs(
         dm::DataModel, idx::Int, θ, η_ind, cache::_LLCache, sol_accessors,
         obs_f::F, ctx::C, sol_acc::SA, const_cov::CC, obs_series::OS,
@@ -5019,15 +5037,13 @@ function _ll_rows_obs(
     ll = zero(T)
     for i in eachindex(vrows)
         obs = obs_f(ctx, sol_acc, const_cov, vrows[i])
-        if _row_has_hmm_dist(obs, obs_cols)
-            ll_hmm = _loglikelihood_rows_hmm(dm, idx, θ, η_ind, cache, sol_accessors, i)
+        if _row_has_hmm_dist(obs, obs_series)
+            ll_hmm = _ll_rows_hmm(obs_f, ctx, sol_acc, const_cov, obs_series, vrows, i, T)
             isfinite(ll_hmm) || return T(-Inf)
             return ll + ll_hmm
         end
-        for col in obs_cols
-            ll = _accum_obs_col(ll, obs, obs_series, col, i)
-            isfinite(ll) || return T(-Inf)
-        end
+        ll = _accum_obs_cols(ll, obs, obs_series, i)
+        isfinite(ll) || return T(-Inf)
     end
     return ll
 end
@@ -5093,15 +5109,13 @@ function _ll_rows_obs_rowwise(
         obs = sol_accessors === nothing ?
             calculate_formulas_obs(model, θ, η_row, const_cov, vary) :
             calculate_formulas_obs(model, θ, η_row, const_cov, vary, sol_accessors)
-        if _row_has_hmm_dist(obs, obs_cols)
+        if _row_has_hmm_dist(obs, obs_series)
             ll_hmm = _loglikelihood_rows_hmm(dm, idx, θ, η_ind, cache, sol_accessors, i)
             isfinite(ll_hmm) || return T(-Inf)
             return ll + ll_hmm
         end
-        for col in obs_cols
-            ll = _accum_obs_col(ll, obs, obs_series, col, i)
-            isfinite(ll) || return T(-Inf)
-        end
+        ll = _accum_obs_cols(ll, obs, obs_series, i)
+        isfinite(ll) || return T(-Inf)
     end
     return ll
 end
@@ -5111,11 +5125,8 @@ end
 # allocated once up front (assigned-once slots — no loop-carried phi nodes) and the
 # per-column prior store is positional instead of a `Dict{Symbol, Any}`: both keep the
 # function reverse-mode-AD-friendly and avoid hashing on the HMM hot path.
-# Function barrier for one HMM observation column of one row. `dist` and `y` come from
-# runtime column lookups (`getproperty(obs, col)` with a Symbol from a Vector), so their
-# types are unknown in the row loop and every operation on them dispatched dynamically
-# (the dominant self time of a DT-HMM Laplace fit). Here everything is specialized on
-# their concrete types: one dynamic dispatch per row and column. Returns `(v, status)`:
+# One HMM observation column of one row, specialized on the concrete `dist`/`y` types
+# (a function barrier where they are not inferred, as on the rowwise path). Returns `(v, status)`:
 # `:ok` (add v), `:prior` (missing observation, prior updated), `:bad` (likelihood -Inf).
 function _hmm_row_column(
         dist, y, j::Int, hmm_seen, hmm_init, hmm_has_prior, hmm_priors, ::Type{T_hmm}
@@ -5161,6 +5172,56 @@ end
     return _hmm_logpdf_and_posterior(dist_use, y)
 end
 
+# Forward-filtering state of one individual, one slot per outcome column.
+function _hmm_filter_state(n_cols::Int, ::Type{T}) where {T}
+    return (
+        falses(n_cols), Vector{Vector{T}}(undef, n_cols),
+        falses(n_cols), Vector{Vector{T}}(undef, n_cols),
+    )
+end
+
+# All outcome columns of one HMM row, unrolled (see `_row_has_hmm_dist`); column `j` uses
+# slot `j` of the filter state `fs`. Returns `(ll, ok)`, `ok == false` meaning the
+# individual's likelihood is -Inf.
+@generated function _hmm_accum_cols(ll::T, obs, obs_series::NamedTuple{C}, i, fs) where {T, C}
+    ex = Expr(:block)
+    for (j, col) in enumerate(C)
+        q = QuoteNode(col)
+        push!(
+            ex.args, quote
+                y = getfield(obs_series, $q)[i]
+                dist = getproperty(obs, $q)
+                if _is_hmm_dist(dist)
+                    v, st = _hmm_row_column(dist, y, $j, fs..., $T)::Tuple{$T, Symbol}
+                    st === :bad && return ($T(-Inf), false)
+                    st === :ok && (ll += v)
+                else
+                    ll = _accum_obs_val(ll, y, dist, $q, i)
+                    isfinite(ll) || return ($T(-Inf), false)
+                end
+            end
+        )
+    end
+    push!(ex.args, :(return (ll, true)))
+    return ex
+end
+
+# HMM row loop from row `i_start` on, behind a function barrier with the hoisted row
+# context of `_ll_rows_obs` (all arguments concrete).
+function _ll_rows_hmm(
+        obs_f::F, ctx::C, sol_acc::SA, const_cov::CC, obs_series::OS,
+        vrows::Vector{V}, i_start::Int, ::Type{T}
+    ) where {F, C, SA, CC, OS, V, T}
+    fs = _hmm_filter_state(length(obs_series), T)
+    ll = zero(T)
+    for i in i_start:length(vrows)
+        obs = obs_f(ctx, sol_acc, const_cov, vrows[i])
+        ll, ok = _hmm_accum_cols(ll, obs, obs_series, i, fs)
+        ok || return T(-Inf)
+    end
+    return ll
+end
+
 function _loglikelihood_rows_hmm(
         dm::DataModel, idx::Int, θ, η_ind, cache::_LLCache,
         sol_accessors, i_start::Int
@@ -5171,56 +5232,35 @@ function _loglikelihood_rows_hmm(
     const_cov = get_const_cov(ind)
     obs_series = get_obs(get_series(ind))
     vary_cache = cache.vary_cache === nothing ? nothing : cache.vary_cache[idx]
-    obs_cols = get_obs_cols(dm)
-    rowwise_re = _needs_rowwise_random_effects(dm, idx; obs_only = true)
     T_hmm = promote_type(eltype(θ), eltype(η_ind))
-    n_cols = length(obs_cols)
-    hmm_seen = falses(n_cols)
-    hmm_init = Vector{Vector{T_hmm}}(undef, n_cols)
-    hmm_has_prior = falses(n_cols)
-    hmm_priors = Vector{Vector{T_hmm}}(undef, n_cols)
-    # Row-constant formula context, hoisted like in `_loglikelihood_individual`
-    # (assigned once before the loop — no loop-carried state added). The rowwise
-    # path keeps the per-row η selection and the dynamic formulas entry point.
-    pre = rowwise_re ? nothing : calculate_prede(model, θ, η_ind, const_cov)
-    ctx = rowwise_re ? nothing :
-        (;
+    t_obs = vary_cache === nothing ? _get_col(get_df(dm), get_time_col(dm))[obs_rows] :
+        nothing
+    if !_needs_rowwise_random_effects(dm, idx; obs_only = true)
+        # Row-constant formula context, hoisted like in `_loglikelihood_individual`.
+        pre = calculate_prede(model, θ, η_ind, const_cov)
+        ctx = (;
             fixed_effects = θ, random_effects = η_ind, prede = pre,
             helpers = cache.helpers, model_funs = cache.model_funs,
         )
-    sol_acc = sol_accessors === nothing ? NamedTuple() : sol_accessors
-    t_obs = vary_cache === nothing ? _get_col(get_df(dm), get_time_col(dm))[obs_rows] :
-        nothing
-    row_tmpl = rowwise_re ? _row_re_template(dm, idx, i_start, η_ind; obs_only = true) :
-        nothing
+        sol_acc = sol_accessors === nothing ? NamedTuple() : sol_accessors
+        vrows = vary_cache !== nothing ? vary_cache :
+            _build_vary_cache_individual(
+                get_vary(get_series(ind)), get_dyn(get_series(ind)), t_obs, length(obs_rows)
+            )
+        return _ll_rows_hmm(model.formulas.obs, ctx, sol_acc, const_cov, obs_series, vrows, i_start, T_hmm)
+    end
+    # Rowwise random effects: per-row η selection and the dynamic formulas entry point.
+    fs = _hmm_filter_state(length(obs_series), T_hmm)
+    row_tmpl = _row_re_template(dm, idx, i_start, η_ind; obs_only = true)
     ll = zero(T_hmm)
     for i in i_start:length(obs_rows)
         vary = vary_cache === nothing ? _varying_at(dm, ind, i, t_obs) : vary_cache[i]
-        obs = if rowwise_re
-            η_row = _row_random_effects_fill(dm, idx, i, η_ind, row_tmpl; obs_only = true)
-            sol_accessors === nothing ?
-                calculate_formulas_obs(model, θ, η_row, const_cov, vary) :
-                calculate_formulas_obs(model, θ, η_row, const_cov, vary, sol_accessors)
-        else
-            model.formulas.obs(ctx, sol_acc, const_cov, vary)
-        end
-        for (j, col) in Base.pairs(obs_cols)
-            y = getfield(obs_series, col)[i]
-            dist = getproperty(obs, col)
-            if _is_hmm_dist(dist)
-                # function barrier: `dist`/`y` come from runtime column lookups
-                v, st = _hmm_row_column(
-                    dist, y, j, hmm_seen, hmm_init, hmm_has_prior, hmm_priors, T_hmm
-                )::Tuple{T_hmm, Symbol}
-                st === :bad && return T_hmm(-Inf)
-                st === :prior && continue
-            else
-                ll = _accum_obs_col(ll, obs, obs_series, col, i)
-                isfinite(ll) || return T_hmm(-Inf)
-                continue
-            end
-            ll += v
-        end
+        η_row = _row_random_effects_fill(dm, idx, i, η_ind, row_tmpl; obs_only = true)
+        obs = sol_accessors === nothing ?
+            calculate_formulas_obs(model, θ, η_row, const_cov, vary) :
+            calculate_formulas_obs(model, θ, η_row, const_cov, vary, sol_accessors)
+        ll, ok = _hmm_accum_cols(ll, obs, obs_series, i, fs)
+        ok || return T_hmm(-Inf)
     end
     return ll
 end
