@@ -556,7 +556,7 @@ that `Laplace`/`FOCEI`/`GHQuadrature` maximize.
   `sa_anneal_iters = nothing` (resolves to `t0`), `sa_anneal_alpha::Float64 = 0.95`: decaying
   lower floor on RE variance parameters, starting at `alpha` times the initial value. Empty
   `sa_anneal_targets` detects the targets from the Gaussian random effects.
-  `sa_anneal_fn` is reserved and has no effect.
+  `sa_anneal_fn` is reserved; passing any value other than `nothing` throws an error.
 - `rtol_theta = 1e-3`, `atol_theta = 1e-4`: convergence tolerances on fixed effects
   (transformed scale). Each coordinate's drift between the two half-window means of the
   last `convergence_window` iterates must satisfy

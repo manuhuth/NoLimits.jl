@@ -412,7 +412,7 @@ end
     for T in (NoLimits.SAEM, NoLimits.MCEM)
         doc = string(Base.Docs.doc(T))
         kws = Base.kwarg_decl(first(m for m in methods(T) if !isempty(Base.kwarg_decl(m))))
-        @test isempty(filter(k -> !occursin(string(k), doc), kws))
+        @test isempty(filter(k -> !occursin(Regex("\\b" * string(k) * "\\b"), doc), kws))
     end
 
     # names are checked against the model at fit start

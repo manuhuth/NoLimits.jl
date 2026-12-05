@@ -160,8 +160,8 @@ method = NoLimits.SAEM(;
     ebe_rescue_multistart_n=128,
     ebe_rescue_multistart_k=32,
     ebe_rescue_max_rounds=8,
-    ebe_rescue_grad_tol=ebe_grad_tol,
-    ebe_rescue_multistart_sampling=ebe_multistart_sampling,
+    ebe_rescue_grad_tol=:auto,   # defaults to ebe_grad_tol
+    ebe_rescue_multistart_sampling=:lhs,   # defaults to ebe_multistart_sampling
 
     # Bounds
     lb=nothing,
