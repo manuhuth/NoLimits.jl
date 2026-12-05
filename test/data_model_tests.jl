@@ -1162,9 +1162,56 @@ end
         c2 = [1.0, 1.0, 3.0, 3.0],
         y = [1.0, 1.1, 0.9, 1.0]
     )
-    @test_throws "contains missing values" DataModel(
+    @test_throws "missing on every row of ID 2" DataModel(
         model, df_missing_c1; primary_id = :ID, time_col = :t
     )
+end
+
+@testset "Covariates are validated on the rows that use them (#536)" begin
+    model = @Model begin
+        @fixedEffects begin
+            a = RealNumber(0.2)
+            s = RealNumber(0.4; scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+            z = Covariate()
+            wt = ConstantCovariate(; constant_on = :ID)
+        end
+        @formulas begin
+            y ~ Normal(a + 0.1 * z + 0.01 * wt, s)
+        end
+    end
+    F = Union{Missing, Float64}
+    ref = DataFrame(
+        ID = [1, 1, 1, 2, 2, 2], t = [0.0, 0.5, 1.0, 0.0, 1.0, 2.0], EVID = [1, 0, 0, 0, 0, 1],
+        AMT = zeros(6), RATE = zeros(6), CMT = ones(Int, 6),
+        z = F[1.0, 2.0, 0.5, 1.5, 0.7, 1.1], wt = F[70, 70, 70, 55, 55, 55],
+        y = F[missing, 0.1, -0.2, 0.3, 0.0, missing]
+    )
+    mk(d) = DataModel(model, d; primary_id = :ID, time_col = :t, evid_col = :EVID)
+    ll(dm) = complete_data_loglikelihood(dm, NoLimits.get_params(dm; scale = :untransformed))
+    ll_ref = ll(mk(ref))
+    evt = findall(!=(0), ref.EVID)
+
+    # Varying covariates: missing and non-finite cells on event rows are both unused.
+    d = copy(ref); d.z[evt] .= NaN
+    @test ll(mk(d)) == ll_ref
+    d = copy(ref); d.z[evt] .= missing
+    @test ll(mk(d)) == ll_ref
+    d = copy(ref); d.z[2] = NaN
+    @test_throws "non-finite value NaN in row 2" mk(d)
+
+    # Constant covariates: read from the individual's non-missing rows.
+    d = copy(ref); d.wt[evt] .= missing
+    dm = mk(d)
+    @test ll(dm) == ll_ref
+    @test [NoLimits.get_const_cov(ind).wt for ind in NoLimits.get_individuals(dm)] == [70.0, 55.0]
+    @test only(filter(r -> r.name == Symbol("wt.wt"), summarize(dm).covariate_stats)).stats.mean == 62.5
+    d = copy(ref); d.wt[evt] .= 999.0
+    @test_throws "varies within primary_id" mk(d)
+    d = copy(ref); d.wt[4:6] .= missing
+    @test_throws "missing on every row of ID 2" mk(d)
 end
 
 @testset "DataModel RE validation only checks used covariates (valid)" begin

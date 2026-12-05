@@ -410,12 +410,12 @@ function summarize(dm::DataModel)
     end
 
     # Declared covariates + per-column stats (observation rows, except subject-constant
-    # covariates: those take one row per individual so follow-up length cannot weight
-    # them (#309.7)).
+    # covariates: those take one value per individual so follow-up length cannot weight
+    # them (#309.7), from its non-missing rows as DataModel does (#536)).
     covariate_declarations = NamedTuple[]
     covariate_stats = NamedTuple[]
     nonnumeric_covariate_columns = String[]
-    first_rows = [rws[1] for rws in get_rows(get_row_groups(dm))]
+    ind_rows = get_rows(get_row_groups(dm))
     for cname in cov.names
         p = getfield(cov.params, cname)
         kind, cols, constant_on = _covariate_kind_and_columns(p)
@@ -426,7 +426,7 @@ function summarize(dm::DataModel)
         is_const = p isa ConstantCovariate || p isa ConstantCovariateVector
         for colname in cols
             col = getproperty(get_df(dm), colname)
-            vals = col[is_const ? first_rows : obs_rows]
+            vals = is_const ? [_first_nonmissing(col, rws) for rws in ind_rows] : col[obs_rows]
             st = _descriptive_stats(vals)
             if st.n == 0
                 push!(nonnumeric_covariate_columns, string(cname, ".", colname))

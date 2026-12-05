@@ -122,7 +122,7 @@ dm = DataModel(model, df; primary_id=:ID, time_col=:t)
 
 For models where external inputs (e.g., doses, stimuli, or resets) modify the ODE state during integration, use the `evid_col` argument to activate event parsing. The supported event types are:
 
-- `EVID = 0`: observation row (the default for ordinary measurement rows; likelihood and covariate validation operate on these).
+- `EVID = 0`: observation row (the default for ordinary measurement rows; the likelihood and the validation of varying covariates operate on these, see the validation rules below).
 - `EVID = 1`: input event (instantaneous bolus if `RATE = 0`, or constant-rate infusion if `RATE > 0`).
 - `EVID = 2`: reset event (sets the specified compartment to the `AMT` value). This differs from NONMEM, where `EVID = 2` is an "other-type" record without a state change and resets are `EVID = 3`/`4`; recode such rows before use. `EVID = 3`, `EVID = 4` and NONMEM's modelled rate or duration (`RATE = -1`/`-2`) are not supported.
 
@@ -243,11 +243,15 @@ ensures coarsed-state likelihoods are used only when explicitly requested.
 - **Schema validation**: `primary_id`, `time_col`, and outcome columns referenced in `@formulas` must exist in the DataFrame. Neither `primary_id` nor `time_col` may contain missing values.
 - **Time column declaration**: `time_col` must be declared in `@covariates` as `Covariate()` or `DynamicCovariate()`.
 - **Event columns**: when `evid_col` is set, event columns (`AMT`, `RATE`, `CMT`) are required and validated for completeness on event rows.
-- **Missing values**: outcome columns may be `missing` on observation rows (`EVID == 0`); that row is skipped for that outcome only, so a multi-outcome model uses whichever outcomes are observed. Covariate columns used by `@formulas` cannot be missing on observation rows.
+- **Missing values**: outcome columns may be `missing` on observation rows (`EVID == 0`); that row is skipped for that outcome only, so a multi-outcome model uses whichever outcomes are observed.
+- **Covariate values**: every declared covariate is checked, whether or not `@formulas` uses it. Non-finite values (`NaN`, `Inf`) are rejected wherever a value is checked.
+    - Varying covariates (`Covariate`, `CovariateVector`) must be non-missing and finite on observation rows; with `evid_col`, their cells on event rows (`EVID != 0`) are not checked or used.
+    - Constant covariates (`ConstantCovariate`, `ConstantCovariateVector`) may be `missing` on some rows of an individual, for example on dose records. The value is taken from the individual's non-missing rows, which must agree (see below); each individual needs at least one non-missing value in every column. Non-missing values must be finite on all rows.
+    - Dynamic covariates (`DynamicCovariate`, `DynamicCovariateVector`) must be non-missing and finite on all rows, event rows included, because they are interpolated over the whole time span.
 - **Coarsed observed-state Markov outcomes**: for observed-state Markov outcome distributions, vector-valued observations require `coarsed(...)`; conversely, `coarsed(...)` requires vector-valued non-missing observations.
 - **Grouping consistency**: random-effect grouping columns cannot contain missing values. For ODE models, grouping columns other than `primary_id` must remain constant within each `primary_id`. For non-ODE models, including discrete-time and continuous-time HMM outcomes, non-`primary_id` grouping columns may vary within an individual; in that case, the random effect is selected row by row from the observed grouping value.
 - **Numeric random-effect grouping levels**: if any random-effect grouping column uses numeric levels, `DataModel` emits an informational `@info` message (not an error). Numbers cannot be `NamedTuple` keys, so fix such levels with `constants_re` passed as a `Dict`, for example `constants_re = (; η = Dict(1 => 0.0, 2 => 0.1))`.
-- **Constant covariate consistency**: constant covariates must be constant within `primary_id` and within all declared `constant_on` groups.
+- **Constant covariate consistency**: constant covariates must be constant over their non-missing rows within `primary_id` and within all declared `constant_on` groups.
 - **Random-effect covariate dependencies**: random-effect distributions that use covariates require those covariates to be `ConstantCovariate` or `ConstantCovariateVector`.
 - **Formula time offsets**: constant time offsets in formulas (e.g., `x1(t - 0.5)`) extend the integration window automatically. Offsets that push evaluation before the start of the integration (`min(t0, first record time)`, or the first record time with `t0 = nothing`) are rejected. Non-constant offsets require `saveat_mode = :dense`; `:auto` resolves to `:dense` for them.
 - **Batch and likelihood weights**: a `weights` column must be numeric, finite, nonnegative, constant within each individual, contain a positive value, and be equal within each batch of individuals that share random-effect levels. A `likelihood_weights` column has the same requirements except the equality within a batch.

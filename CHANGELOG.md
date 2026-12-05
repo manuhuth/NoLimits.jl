@@ -177,6 +177,15 @@ This release changes the plotting API without deprecation paths:
   are not a varying covariate or the time column raise the same error as for models
   without differential equations (#532).
 
+- `DataModel` reads a `ConstantCovariate`/`ConstantCovariateVector` from the individual's
+  non-missing rows: its cells may be `missing` on some rows (e.g. dose records), the
+  non-missing values must agree within the individual and every `constant_on` group, and
+  each individual needs at least one non-missing value per column. Before, a `missing` on
+  any row was rejected and the value was read from the first row. Varying covariates
+  (`Covariate`, `CovariateVector`) are checked for finite values on observation rows only,
+  like their missing check, so a `NaN` on an event row is no longer rejected. Dynamic
+  covariates are still checked on all rows (#536).
+
 ## v0.3.0
 
 ### Breaking
