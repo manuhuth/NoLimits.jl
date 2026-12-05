@@ -1067,7 +1067,8 @@ function _ctx_with_prior_hess(
     )
     _re_all_gaussian(dm) || return tctx
     lp = _FOCEIPriorLogf(dm, batch_info, tctx.θ_re, const_cache, cache, tctx)
-    Λ = -ForwardDiff.hessian(lp, b, _prior_hess_cfg(lp, b), Val(false))
+    cfg = _focei_cfg!(() -> _prior_hess_cfg(lp, b), cache, :prior_hess, lp, b)
+    Λ = -ForwardDiff.hessian(lp, b, cfg, Val(false))
     return _LaplaceThetaCtx(tctx.θ_re, tctx.dists, Λ)
 end
 

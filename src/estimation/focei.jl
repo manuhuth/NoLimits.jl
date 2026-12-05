@@ -522,6 +522,13 @@ _FOCEIPriorLogf(dm, info, θ, const_cache, cache, tctx = nothing) =
     f, b, ForwardDiff.Chunk(b), _nl_tag(_TagFOCEIPhiB(), b, f.θ)
 )
 
+# Memoized `build()` under `key` in the cache slot's FOCEI memo: ForwardDiff configs depend
+# only on the function type, eltype and length of b, so a Gauss-Newton step reuses them
+# instead of rebuilding them (#529). A slot is owned by one task at a time.
+@inline _focei_memo!(build, cache::_LLCache, key) = get!(build, cache.focei_memo, key)
+@inline _focei_cfg!(build, cache::_LLCache, kind::Symbol, f, b) =
+    _focei_memo!(build, cache, (kind, typeof(f), eltype(b), length(b)))
+
 # `tctx` when it was built from exactly this θ_re (so its distributions carry the same θ
 # partials), else nothing.
 @inline _focei_ctx_for(tctx, θ_re) = tctx !== nothing && tctx.θ_re === θ_re ? tctx : nothing
@@ -849,7 +856,7 @@ function _foce_data_logf(
         dm::DataModel, batch_info::REBatchInfo, θ_re, b, const_cache::REConstantsCache,
         cache::_LLCache, tctx, ::Type{T}
     ) where {T}
-    ys = _focei_obs_values_batch(dm, batch_info)
+    ys = _focei_obs_values_batch(dm, batch_info, cache)
     isempty(ys) && return zero(T)
     dists_b = _focei_obs_dists_batch(dm, batch_info, θ_re, b, const_cache, cache)
     length(dists_b) == length(ys) || return T(-Inf)
@@ -879,7 +886,8 @@ function _focei_prior_negH(
     lp = _FOCEIPriorLogf(
         dm, batch_info, θ_re, const_cache, cache, _focei_ctx_for(tctx, θ_re), own
     )
-    return -ForwardDiff.hessian(lp, b, _prior_hess_cfg(lp, b), Val(false))
+    cfg = _focei_cfg!(() -> _prior_hess_cfg(lp, b), cache, :prior_hess, lp, b)
+    return -ForwardDiff.hessian(lp, b, cfg, Val(false))
 end
 
 # Score ∂ log p(y | φ)/∂φ in the `_focei_params` order, for every family with a registered
@@ -946,6 +954,19 @@ function _focei_obs_values_batch(dm::DataModel, batch_info::REBatchInfo)
     return ys
 end
 
+# The observed values of a batch are data: built once per cache slot (#529), keyed by the
+# batch's individuals and checked against the DataModel's individuals vector (which holds
+# the observations; a cache built for another DataModel then rebuilds them).
+function _focei_obs_values_batch(dm::DataModel, batch_info::REBatchInfo, cache::_LLCache)
+    inds = get_individuals(dm)
+    key = (:obs_values, get_inds(batch_info))
+    entry = _focei_memo!(() -> (inds, _focei_obs_values_batch(dm, batch_info)), cache, key)
+    entry[1] === inds && return entry[2]
+    ys = _focei_obs_values_batch(dm, batch_info)
+    cache.focei_memo[key] = (inds, ys)
+    return ys
+end
+
 # grad += Σⱼ Jⱼᵀ sⱼ; `false` when a family has no closed-form score. Function barrier: the
 # caller sees `ys` and `grad` abstractly typed, which made every per-observation score and
 # broadcast a dynamic dispatch with heap allocations (dual-typed in the one-pass kernel).
@@ -990,10 +1011,11 @@ function _focei_grad_negH_batch(
         lp = _FOCEIPriorLogf(
             dm, batch_info, θ_re, const_cache, cache, _focei_ctx_for(tctx, θ_re), own
         )
-        grad = ForwardDiff.gradient(lp, b, _prior_grad_cfg(lp, b), Val(false))
+        cfg = _focei_cfg!(() -> _prior_grad_cfg(lp, b), cache, :prior_grad, lp, b)
+        grad = ForwardDiff.gradient(lp, b, cfg, Val(false))
         Hdata = zeros(T, nb, nb)
         if J !== nothing
-            ys = _focei_obs_values_batch(dm, batch_info)
+            ys = _focei_obs_values_batch(dm, batch_info, cache)
             length(ys) == length(dists) || return nothing
             vobs = _focei_obs_weights_batch(dm, batch_info)
             _focei_add_scores!(grad, dists, ys, J, vobs) || (grad = nothing)

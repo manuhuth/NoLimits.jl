@@ -4046,6 +4046,9 @@ mutable struct _LLCache{H, M, S, A, O, K, P, V, SA, DT, EC, SL}
     # `false` when formulas read states at parameter-dependent times (`x(t - τ)`): the
     # time partials refer to inputs that dual compression drops
     dual_compress::Bool
+    # θ- and b-independent FOCEI data per cache slot: observed values per batch and the
+    # ForwardDiff configs of its Gauss-Newton steps (`_focei_memo!`, focei.jl; #529)
+    focei_memo::Dict{Any, Any}
     # FOCE log-joint (#457): the Laplace-family log f takes each outcome's dispersion at the
     # random-effects prior mean (`_foce_data_logf`, focei.jl); set by `_with_foce`
     foce::Bool
@@ -5599,6 +5602,7 @@ function _build_ll_cache_single(
         get_closed_form_plan(dm),
         _de_static_layout(_dm_state_layout_vec(dm)),
         !_dm_time_offsets_dynamic(dm),
+        Dict{Any, Any}(),
         false
     )
 end
