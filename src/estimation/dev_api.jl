@@ -1733,8 +1733,8 @@ function _saem_stats_setup(dm::DataModel, draws, constants_re, cache)
     return batch_infos, const_cache, llc
 end
 
-function _saem_stats_collect(dm::DataModel, batch_infos, b_chains, n_chains, θ, const_cache, llc, method::SAEM, rng)
-    cfg = _saem_resolve_closed_form_config(dm, method.saem)
+function _saem_stats_collect(dm::DataModel, batch_infos, b_chains, n_chains, θ, const_cache, llc, method::SAEM, rng, constants)
+    cfg = _saem_resolve_closed_form_config(dm, method.saem; constants = _as_namedtuple(constants))
     θ_re = symmetrize_psd_parameters(θ, get_fixed(get_model(dm)))
     return _saem_builtin_collect_current_stats(
         dm, batch_infos, b_chains, n_chains, θ_re, const_cache,
@@ -1745,7 +1745,7 @@ function _saem_stats_collect(dm::DataModel, batch_infos, b_chains, n_chains, θ,
 end
 
 """
-    saem_sufficient_statistics(dm, θ, draws; constants_re=NamedTuple(), method=SAEM(), cache=nothing, rng=Random.default_rng()) -> stats
+    saem_sufficient_statistics(dm, θ, draws; constants_re=NamedTuple(), constants=NamedTuple(), method=SAEM(), cache=nothing, rng=Random.default_rng()) -> stats
     saem_sufficient_statistics(dm, θ, draws, idx; ...) -> stats
 
 Per-subject-additive SAEM sufficient statistics at natural-scale `θ` and FIXED posterior
@@ -1771,6 +1771,8 @@ Federated aggregation: `outcome`/`hmm` fields are plain sums (add directly acros
 then re-dividing by the pooled `n`. The `idx` form returns batch `idx`'s contribution; summed
 this way over batches it equals the population form (the per-subject seam for DP / federation).
 Draws are treated as equally-weighted MCMC draws, matching the SAEM MH sampler.
+Pass the fit's fixed-effect `constants` (as to [`saem_closed_form_mstep`]) so that a random
+effect whose mean is fixed by them gets its moments about that known mean, as in the fit.
 With batch weights ([`get_weights`](@ref)) every contribution is multiplied by its
 batch weight and `n` is the summed weight, so the aggregation rule above is unchanged.
 """
@@ -1778,18 +1780,20 @@ function saem_sufficient_statistics(
         dm::DataModel, θ::ComponentArray,
         draws::AbstractVector{<:RandomEffectPosteriorSample};
         constants_re::Union{NamedTuple, AbstractDict} = NamedTuple(),
+        constants::Union{NamedTuple, AbstractDict} = NamedTuple(),
         method::SAEM = SAEM(), cache = nothing,
         rng::AbstractRNG = Random.default_rng()
     )
     batch_infos, const_cache, llc = _saem_stats_setup(dm, draws, constants_re, cache)
     b_chains, n_chains = _saem_draws_to_chains(draws)
-    return _saem_stats_collect(dm, batch_infos, b_chains, n_chains, θ, const_cache, llc, method, rng)
+    return _saem_stats_collect(dm, batch_infos, b_chains, n_chains, θ, const_cache, llc, method, rng, constants)
 end
 
 function saem_sufficient_statistics(
         dm::DataModel, θ::ComponentArray,
         draws::AbstractVector{<:RandomEffectPosteriorSample}, idx::Integer;
         constants_re::Union{NamedTuple, AbstractDict} = NamedTuple(),
+        constants::Union{NamedTuple, AbstractDict} = NamedTuple(),
         method::SAEM = SAEM(), cache = nothing,
         rng::AbstractRNG = Random.default_rng()
     )
@@ -1798,7 +1802,8 @@ function saem_sufficient_statistics(
         error("saem_sufficient_statistics: batch idx $idx out of range 1:$(length(batch_infos)).")
     b_chains, n_chains = _saem_draws_to_chains(draws)
     return _saem_stats_collect(
-        dm, batch_infos[idx:idx], b_chains[idx:idx], n_chains, θ, const_cache, llc, method, rng
+        dm, batch_infos[idx:idx], b_chains[idx:idx], n_chains, θ, const_cache, llc, method, rng,
+        constants
     )
 end
 
@@ -1824,7 +1829,7 @@ function saem_closed_form_mstep(
         method::SAEM = SAEM()
     )
     constants = _as_namedtuple(constants)
-    cfg = _saem_resolve_closed_form_config(dm, method.saem)
+    cfg = _saem_resolve_closed_form_config(dm, method.saem; constants = constants)
     new_state = _saem_builtin_smooth_stats(smoothed_state, aggregated_stats, γ)
     θ_re = symmetrize_psd_parameters(θ, get_fixed(get_model(dm)))
     updates = _saem_builtin_updates_from_smoothed_stats(
