@@ -178,6 +178,12 @@ This release changes the plotting API without deprecation paths:
   by more than `1e-6`, the tolerance of the constructors. Before, the last entry was
   silently replaced by one minus the others (#533).
 
+- The generator check of `ContinuousTimeDiscreteStatesHMM`,
+  `MVContinuousTimeDiscreteStatesHMM` and `ContinuousTimeObservedStatesMarkovModel` is
+  relative: each row must sum to zero within `1e-8` times its largest absolute entry. The
+  absolute `1e-6` accepted non-generators with small rates in one time unit and rejected
+  them in another (#533).
+
 ## v0.3.0
 
 ### Breaking

@@ -312,7 +312,7 @@ Implements the `Distributions.jl` interface.
 # Arguments
 - `transition_matrix::AbstractMatrix{<:Real}`: rate matrix (generator) of shape
   `(n_states, n_states)`. Off-diagonal entries must be non-negative; each row must sum
-  to zero.
+  to zero within `1e-8` times its largest absolute entry.
 - `emission_dists::Tuple`: tuple of `n_states` emission distributions.
 - `initial_dist::Distributions.Categorical`: prior over hidden states at the previous
   observation time.

@@ -239,6 +239,16 @@ end
     @test_throws DomainError ContinuousTimeDiscreteStatesHMM(
         [-1.0 2.0; 2.0 -2.0], E, C, 1.0
     )
+    # Generator row sums are checked relative to the row's rates, in any time unit (#533).
+    Qsmall = [-1.0e-8 2.0e-8; 1.0e-8 -1.0e-8]
+    @test_throws DomainError ContinuousTimeDiscreteStatesHMM(Qsmall, E, C, 5.0e7)
+    @test_throws DomainError MVContinuousTimeDiscreteStatesHMM(Qsmall, ((Normal(), Normal()), (Normal(), Normal())), C, 5.0e7)
+    @test_throws DomainError ContinuousTimeObservedStatesMarkovModel(Qsmall, C, 5.0e7)
+    @test_throws DomainError ContinuousTimeDiscreteStatesHMM([-1.0 (1.0 + 1.0e-7); 2.0 -2.0], E, C, 1.0)
+    p_small = probabilities_hidden_states(
+        ContinuousTimeDiscreteStatesHMM([-2.0e-8 2.0e-8; 1.0e-8 -1.0e-8], E, C, 5.0e7; propagation_mode = :expv)
+    )
+    @test sum(p_small) ≈ 1 atol = 1.0e-12
     @test_throws "must be finite" ContinuousTimeDiscreteStatesHMM([-1.0 1.0; 2.0 -2.0], E, C, NaN)
     @test_throws "must be finite" ContinuousTimeDiscreteStatesHMM([-1.0 1.0; 2.0 -2.0], E, C, Inf)
     @test_throws "unique" DiscreteTimeObservedStatesMarkovModel([0.8 0.2; 0.3 0.7], C, [1, 1])

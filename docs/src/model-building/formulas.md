@@ -306,7 +306,7 @@ The `outcome` column in the DataFrame must hold two-element vectors (one `Float6
 
 ### Continuous time, joint MvNormal emissions
 
-The transition matrix is a rate matrix (generator): off-diagonal entries ≥ 0 (strictly positive for a `ContinuousTransitionMatrix` parameter), each row sums to zero. State propagation uses the matrix exponential `exp(Q · Δt)`. Joint `MvNormal` emissions enable full cross-outcome correlation within each state. `ContinuousTransitionMatrix` enforces all rate-matrix constraints and exposes the off-diagonal rates as log-transformed free parameters.
+The transition matrix is a rate matrix (generator): off-diagonal entries ≥ 0 (strictly positive for a `ContinuousTransitionMatrix` parameter), each row sums to zero (within `1e-8` times the largest absolute entry of the row, so the check does not depend on the time unit). State propagation uses the matrix exponential `exp(Q · Δt)`. Joint `MvNormal` emissions enable full cross-outcome correlation within each state. `ContinuousTransitionMatrix` enforces all rate-matrix constraints and exposes the off-diagonal rates as log-transformed free parameters.
 
 ```julia
 using NoLimits

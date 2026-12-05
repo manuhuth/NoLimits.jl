@@ -81,6 +81,8 @@ end
 # used to be accepted and then produce silent NaNs inside `probabilities_hidden_states`
 # (#207). The tolerance is loose enough for stick-breaking round-off during fitting.
 const _HMM_ROW_ATOL = 1.0e-6
+# Generator rows: |row sum| <= 1e-8 · max_j |Q[i, j]|.
+const _HMM_GENERATOR_ROW_RTOL = 1.0e-8
 
 function _hmm_check_transition_matrix(M::AbstractMatrix, label = "transition_matrix")
     n = size(M, 1)
@@ -117,8 +119,9 @@ function _hmm_check_generator_matrix(Q::AbstractMatrix, label = "transition_matr
             s += q
             scale = max(scale, abs(q))
         end
-        # the relative term admits the rounding of `-(sum of rates)` at large rates
-        isapprox(s, zero(s); atol = _HMM_ROW_ATOL + 1.0e-12 * scale) ||
+        # Rates carry the time unit, so the tolerance is relative to the row's largest entry
+        # (#533); an absolute one accepted non-generators with small rates.
+        abs(s) <= _HMM_GENERATOR_ROW_RTOL * scale ||
             throw(DomainError(s, "$(label) row $(i) sums to $(s); each row of a continuous-time generator must sum to 0."))
     end
     return nothing

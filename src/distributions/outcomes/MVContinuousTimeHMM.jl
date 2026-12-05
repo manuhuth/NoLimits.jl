@@ -33,7 +33,8 @@ Missing values in the observation vector are handled as follows:
 
 # Arguments
 - `transition_matrix`: rate matrix (generator) of shape `(n_states, n_states)`.
-  Off-diagonal entries must be non-negative; each row must sum to zero.
+  Off-diagonal entries must be non-negative; each row must sum to zero within `1e-8`
+  times its largest absolute entry.
 - `emission_dists`: `Tuple` of `n_states` emission elements (see above).
 - `initial_dist`: `Distributions.Categorical` prior over hidden states at the
   previous observation time.
