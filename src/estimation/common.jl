@@ -1119,7 +1119,7 @@ function _coerce_theta_0(dm::DataModel, θ0)
                 (cur isa Number ? "a real number" : "$(length(cur)) real value(s)") *
                 " like its declared value; got $(repr(v))."
         )
-        setproperty!(base, k, v)
+        setproperty!(base, k, v isa Tuple ? collect(v) : v)
     end
     return base
 end
@@ -1175,6 +1175,9 @@ function _validate_theta_override(
         v = getproperty(θ, spec.name)
         ks = spec.kind === :elementwise ? spec.mask : Iterators.repeated(spec.kind)
         for (x, k) in zip(v isa Number ? (v,) : v, ks)
+            # Reached with `check_bounds = false`; the transform's DomainError names no parameter.
+            k === :log && x < 0 &&
+                error("Value of $(spec.name) in $(option) is $(x); scale :log needs a positive value.")
             _is_logit_scale(k) || continue
             a, b = _logit_domain(k)
             a < x < b ||

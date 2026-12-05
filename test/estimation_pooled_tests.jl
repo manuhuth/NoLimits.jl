@@ -769,6 +769,10 @@ end
     θu = NoLimits._pooled_init_theta(dmu, NoLimits.Laplace(), true, NamedTuple(), ser)
     @test θw.b ≈ 0.5 atol = 0.1
     @test θu.b ≈ 0.0 atol = 0.1
+
+    # a penalty on ω keeps it frozen in the pre-fit: the pooled data term carries no
+    # information on ω and would drive it towards 0, a stationary point of the main fit
+    @test pre(NoLimits.Laplace(), (; penalty = (; ω = 0.05))).ω ≈ 0.5 rtol = 1.0e-12
 end
 
 @testset "start clamped strictly inside the bounds" begin

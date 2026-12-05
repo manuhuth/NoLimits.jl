@@ -1135,7 +1135,8 @@ function _fit_pooled(
         theta_0_untransformed::Union{Nothing, ComponentArray} = nothing,
         store_data_model::Bool = true,
         fit_args::Tuple = (),
-        extra_objective = nothing
+        extra_objective = nothing,
+        freeze_on_data_only::Bool = false
     )
     serialization = _ad_serialization(method.adtype, serialization)
     model = get_model(dm)
@@ -1199,6 +1200,7 @@ function _fit_pooled(
         end
         ll = loglikelihood(dm, θu, ηv; cache = cache, serialization = serialization)
         ll == -Inf && return Inf
+        freeze_on_data_only && return -ll
         # user terms on a dispersion parameter keep it free; the PooledMap prior does not
         # (documented constant offset)
         user = _penalty_value(θu, penalty) +
@@ -1482,6 +1484,10 @@ function _pooled_init_theta(
         serialization = get(kwargs_nt, :serialization, EnsembleThreads()),
         theta_0_untransformed = get(kwargs_nt, :theta_0_untransformed, nothing),
         store_data_model = false,
+        # A penalty on a dispersion parameter would otherwise unfreeze it, and the pooled
+        # data term carries no information on it: the pre-fit drives it towards 0, a
+        # stationary point of the marginal likelihood of the main fit.
+        _freeze_on_data_only = true,
     )
     haskey(kwargs_nt, :rng) && (base = merge(base, (rng = kwargs_nt.rng,)))
     pooled_kwargs = merge(base, fit_options)
@@ -1508,7 +1514,8 @@ function _fit_model(
         serialization::SciMLBase.EnsembleAlgorithm = EnsembleThreads(),
         rng::AbstractRNG = _default_rng(),
         theta_0_untransformed::Union{Nothing, ComponentArray} = nothing,
-        store_data_model::Bool = true
+        store_data_model::Bool = true,
+        _freeze_on_data_only::Bool = false
     )
     re_names = get_re_names(get_random(get_model(dm)))
     isempty(re_names) && error(
@@ -1527,7 +1534,8 @@ function _fit_model(
         theta_0_untransformed = theta_0_untransformed,
         store_data_model = store_data_model,
         fit_args = args,
-        extra_objective = extra_objective
+        extra_objective = extra_objective,
+        freeze_on_data_only = _freeze_on_data_only
     )
 end
 
@@ -1541,7 +1549,8 @@ function _fit_model(
         serialization::SciMLBase.EnsembleAlgorithm = EnsembleThreads(),
         rng::AbstractRNG = _default_rng(),
         theta_0_untransformed::Union{Nothing, ComponentArray} = nothing,
-        store_data_model::Bool = true
+        store_data_model::Bool = true,
+        _freeze_on_data_only::Bool = false
     )
     re_names = get_re_names(get_random(get_model(dm)))
     isempty(re_names) && error(
@@ -1570,6 +1579,7 @@ function _fit_model(
         theta_0_untransformed = theta_0_untransformed,
         store_data_model = store_data_model,
         fit_args = args,
-        extra_objective = extra_objective
+        extra_objective = extra_objective,
+        freeze_on_data_only = _freeze_on_data_only
     )
 end
