@@ -388,7 +388,8 @@ end
 @testset "SaemixMH warm_start = false: burn-in after a chain restart (#530)" begin
     # One individual with 40 rows: the posterior of η is narrow (sd ≈ σ/√40) inside a wide
     # prior (ω = 1). A restart draws from the prior; without a burn-in the single recorded
-    # sweep is still far out in posterior-sd units.
+    # sweep is often still far out in posterior-sd units. For exact posterior draws the mean
+    # of z² is 1.
     dm = _mh_scalar_dm(MersenneTwister(8); n_id = 1, inner = 40, true_ω = 1.0)
     _, infos, cc = NoLimits.build_re_batch_infos(dm, NamedTuple())
     cache = NoLimits.build_ll_cache(dm)
@@ -399,7 +400,7 @@ end
     y = NoLimits.get_obs(NoLimits.get_series(NoLimits.get_individuals(dm)[1])).y
     prec = length(y) / θ.σ^2 + 1 / θ.ω^2
     post_mean, post_sd = (sum(y .- θ.a) / θ.σ^2) / prec, sqrt(1 / prec)
-    function restart_z(sampler)
+    function restart_z2(sampler)
         rng = MersenneTwister(4)
         _, state, _ = NoLimits._mcem_sample_batch(
             dm, infos[1], θ, cc, cache, sampler, (n_samples = 1,), rng, [:η], true, nothing
@@ -409,12 +410,12 @@ end
             s, state, _ = NoLimits._mcem_sample_batch(
                 dm, infos[1], θ, cc, cache, sampler, (n_samples = 1,), rng, [:η], false, state
             )
-            push!(z, abs(s[1, 1] - post_mean) / post_sd)
+            push!(z, (s[1, 1] - post_mean) / post_sd)
         end
-        return median(z)
+        return mean(abs2, z)
     end
-    @test restart_z(SaemixMH()) < 2
-    @test restart_z(SaemixMH(cold_start_sweeps = 0)) > 3   # the behaviour before #530
+    @test restart_z2(SaemixMH()) < 2
+    @test restart_z2(SaemixMH(cold_start_sweeps = 0)) > 5   # the behaviour before #530
 end
 
 @testset "SaemixMH Normal RE recovery" begin
