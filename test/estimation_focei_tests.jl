@@ -13,6 +13,12 @@ using SpecialFunctions: trigamma
 
 const NL = NoLimits
 
+# Counts model evaluations by number type (Float64 pass vs. dual Jacobian pass).
+const _FOCEI_N_F64 = Ref(0)
+const _FOCEI_N_DUAL = Ref(0)
+_focei_count_eval(x::Float64) = (_FOCEI_N_F64[] += 1; x)
+_focei_count_eval(x) = (_FOCEI_N_DUAL[] += 1; x)
+
 @testset "FOCEI Fisher-information registry" begin
     # Closed-form values (Distributions.jl native parameterization).
     @test NL._focei_expected_information(Normal(0.3, 2.0)) ≈ [0.25 0.0; 0.0 0.5]
@@ -541,7 +547,7 @@ end
             η = RandomEffect(Normal(0.0, 1.0); column = :ID)
         end
         @formulas begin
-            y ~ Normal(a + η, σ)
+            y ~ Normal(_focei_count_eval(a + η), σ)
         end
     end
     df = DataFrame(
@@ -556,6 +562,30 @@ end
     dists = NL._focei_obs_dists_batch(dm, info, θu, zeros(info.n_b), const_cache, ll_cache)
     @test isconcretetype(eltype(dists))
     @test eltype(dists) <: Normal
+
+    # #529: a Gauss-Newton step evaluates the model once (the dual Jacobian pass) and takes
+    # the outcome distributions at b from its primal, equal to the Float64 pass.
+    llc = ll_cache isa AbstractVector ? ll_cache[1] : ll_cache
+    b = [0.3]
+    gn_step() = NL._focei_grad_negH_batch(dm, info, θu, b, const_cache, llc; interaction = true)
+    ref = gn_step()
+    _FOCEI_N_F64[] = 0
+    _FOCEI_N_DUAL[] = 0
+    @test gn_step() == ref
+    @test _FOCEI_N_F64[] == 0 && _FOCEI_N_DUAL[] == 3
+    parts = NL._focei_dists_jacobian(dm, info, θu, b, const_cache, llc, true)
+    @test parts[1] == NL._focei_obs_dists_batch(dm, info, θu, b, const_cache, llc)
+    # θ-dual outer pass: the primal keeps the θ partials
+    g = ForwardDiff.gradient(
+        v -> sum(NL._focei_negH_batch(dm, info, ComponentArray(v, getaxes(θu)), b, const_cache, llc; interaction = true)),
+        collect(θu)
+    )
+    @test all(isfinite, g)
+    # observed values and the step's ForwardDiff configs are built once per cache slot
+    ys = NL._focei_obs_values_batch(dm, info, llc)
+    @test NL._focei_obs_values_batch(dm, info, llc) === ys
+    @test ys == NL._focei_obs_values_batch(dm, info)
+    @test any(k -> k isa Tuple && first(k) === :phi_jac, keys(llc.focei_memo))
 end
 
 @testset "FOCEI closed-form scores match AD of logpdf" begin
