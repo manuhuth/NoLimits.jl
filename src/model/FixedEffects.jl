@@ -659,6 +659,16 @@ function _check_nn_flat_layout(p::NNParameters, ps_ca::ComponentArray, ::Type{T}
     return nothing
 end
 
+# Network and tree model functions check the parameter length on every call, because a
+# random-effect vector used as weights has a length known only at run time (#533).
+@noinline function _param_length_error(kind::String, name::Symbol, fname::Symbol, n::Integer, expected::Integer)
+    throw(DimensionMismatch("$(kind) parameter $(name): $(fname) was called with a parameter vector of length $(n); it expects $(expected)."))
+end
+@inline function _check_param_length(kind::String, name::Symbol, fname::Symbol, θ, expected::Int)
+    length(θ) == expected || _param_length_error(kind, name, fname, length(θ), expected)
+    return nothing
+end
+
 function _collect_model_fun!(p::NNParameters, model_fun_pairs, ::Type{T}) where {T}
     push!(model_fun_pairs, p.function_name => _nn_model_fun(p.chain, p, T))
     return nothing
@@ -691,9 +701,11 @@ end
 function _collect_model_fun!(p::SoftTreeParameters, model_fun_pairs, ::Type{T}) where {T}
     tree = SoftTree(p.input_dim, p.depth, p.n_output)
     _check_softtree_flat_layout(p, tree)
+    name, fname, n_par = p.name, p.function_name, length(p.value)
     return push!(
         model_fun_pairs,
         p.function_name => (x, θ) -> begin
+            _check_param_length("SoftTree", name, fname, θ, n_par)
             TT = promote_type(eltype(θ), _value_type(x))
             if TT === T
                 return tree(_to_type(T, x), softtree_params_from_flat(_to_type(T, θ), tree))

@@ -8,6 +8,7 @@ using DataInterpolations
 using LinearAlgebra
 using Random
 using SentinelArrays: ChainedVector
+using ForwardDiff
 
 @testset "row-varying RE capability detection" begin
     df_basic = DataFrame(
@@ -1418,6 +1419,65 @@ end
     )
     dm_dose = DataModel(model_saveat, df_dose; primary_id = :ID, time_col = :t, evid_col = :EVID)
     @test get_individual(dm_dose, 1).tspan == (0.0, 0.5)
+
+    # Rows where the outcome is missing are not checked (#512): there the lagged time is
+    # clamped into the span, and the clamped time is a saved point.
+    df_miss = DataFrame(ID = 1, t = [0.0, 1.0, 2.0], y = [missing, 1.1, 0.9])
+    ind_miss = get_individual(DataModel(model_saveat, df_miss; primary_id = :ID, time_col = :t), 1)
+    @test ind_miss.tspan == (0.0, 1.5)
+    @test ind_miss.saveat == [0.0, 0.5, 1.5]
+
+    # Per outcome (#512): x(t - 1) feeds only y2, which is missing at t = 0 and 1. The
+    # covariate time x(t + 2dt) extends the span on observed rows (#533) and is clamped
+    # into it where y1 is missing (t = 2, x(12)).
+    model2 = @Model begin
+        @fixedEffects begin
+            k = RealNumber(0.3; scale = :log)
+            σ = RealNumber(0.2; scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+            dt = Covariate()
+        end
+        @DifferentialEquation begin
+            D(x) ~ -k * x
+        end
+        @initialDE begin
+            x = 1.0
+        end
+        @formulas begin
+            y1 ~ Normal(x(t + 2 * dt), σ)
+            y2 ~ Normal(x(t - 1.0), σ)
+        end
+    end
+    m2 = set_solver_config(model2; closed_form = :off, kwargs = (; abstol = 1.0e-10, reltol = 1.0e-10))
+    df2 = DataFrame(
+        ID = 1, t = [0.0, 1.0, 2.0, 3.0], dt = [0.0, 0.0, 5.0, 1.0],
+        y1 = Union{Missing, Float64}[1.02, 0.7, missing, 0.25],
+        y2 = Union{Missing, Float64}[missing, missing, 0.78, 0.52]
+    )
+    dm2 = DataModel(m2, df2; primary_id = :ID, time_col = :t)
+    @test get_individual(dm2, 1).tspan == (0.0, 5.0)
+    θ2 = NoLimits.get_params(dm2; scale = :untransformed)
+    ll2(v) = NoLimits.loglikelihood(dm2, ComponentArray(v, getaxes(θ2)), ComponentArray())
+    ll2_an(v) = logpdf(Normal(1.0, v[2]), 1.02) + logpdf(Normal(exp(-v[1]), v[2]), 0.7) +
+        logpdf(Normal(exp(-5v[1]), v[2]), 0.25) + logpdf(Normal(exp(-v[1]), v[2]), 0.78) +
+        logpdf(Normal(exp(-2v[1]), v[2]), 0.52)
+    @test ll2(collect(θ2)) ≈ ll2_an(collect(θ2)) rtol = 1.0e-7
+    @test ForwardDiff.gradient(ll2, collect(θ2)) ≈ ForwardDiff.gradient(ll2_an, collect(θ2)) rtol = 1.0e-5
+    # y2 observed at t = 0.5 needs x(-0.5): still rejected, naming the outcome.
+    df2_bad = DataFrame(
+        ID = 1, t = [0.5, 1.0], dt = 0.0,
+        y1 = Union{Missing, Float64}[missing, 0.7], y2 = Union{Missing, Float64}[0.9, missing]
+    )
+    err2 = try
+        DataModel(m2, df2_bad; primary_id = :ID, time_col = :t)
+        nothing
+    catch e
+        e
+    end
+    @test err2 isa ErrorException
+    @test occursin("outcome y2", err2.msg)
 end
 
 @testset "DataModel errors on offsets below dynamic covariate support" begin

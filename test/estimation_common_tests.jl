@@ -856,12 +856,42 @@ end
         get_marginal_likelihood(res_g; level = 3, serialization = _INV_SER),
         ml2; rtol = 1.0e-8
     )
-    # Default level :auto starts at the fit's level and refines until two levels agree (#456).
-    ml_auto = @test_logs (:info, r"level = 3") match_mode = :any get_marginal_likelihood(
+    # Default level :auto starts at the fit's level and refines until two levels agree (#456);
+    # scalar batches compare L with 2L + 1 (#533).
+    ml_auto = @test_logs (:info, r"level = 5 \(levels 2 and 5 agree") match_mode = :any get_marginal_likelihood(
         res_g; serialization = _INV_SER
     )
     @test isapprox(ml_auto, ml2; rtol = 1.0e-8)
     @test_throws ArgumentError get_marginal_likelihood(res_g; level = :bogus)
+    # Poisson: not exact at any level, so the scalar rule is actually exercised; the value
+    # agrees with a fine explicit rule.
+    res_p = fx_pois_laplace()
+    ml_p = @test_logs (:info, r"agree within") match_mode = :any get_marginal_likelihood(
+        res_p; serialization = _INV_SER
+    )
+    @test isapprox(ml_p, get_marginal_likelihood(res_p; level = 201, serialization = _INV_SER); atol = 1.0e-2)
+    # The refinement stops at `max_level` with a warning (#533); here at the start level 3.
+    ml_cap = @test_logs (:warn, r"reached max_level = 3") match_mode = :any get_marginal_likelihood(
+        res_p; max_level = 3, serialization = _INV_SER
+    )
+    @test isapprox(ml_cap, get_marginal_likelihood(res_p; level = 3, serialization = _INV_SER); rtol = 1.0e-12)
+    @test_throws ArgumentError get_marginal_likelihood(res_p; max_level = 0)
+    @test NoLimits._quadrature_auto_remaining(0.01, 0.1) ≈ 0.01 * 0.1 / 0.9
+    @test NoLimits._quadrature_auto_remaining(0.2, 0.1) === nothing
+    # The stopping test (#533): an algebraically converging sequence (error 0.4 / (L / 41))
+    # whose neighbouring steps are below 0.01 does not stop the multi-dimensional rule;
+    # a geometrically converging one does, once its extrapolated remaining error is small.
+    alg(L) = -90.0 - 0.4 * 41 / L
+    s1, s2 = abs(alg(41) - alg(40)), abs(alg(42) - alg(41))
+    @test s2 < 1.0e-2
+    @test !NoLimits._quadrature_auto_done(false, s2, s1, 1.0e-2)
+    @test !NoLimits._quadrature_auto_done(false, s2, NaN, 1.0e-2)   # first step
+    @test !NoLimits._quadrature_auto_done(false, 0.02, 0.01, 1.0e-2)  # steps grow
+    geo(L) = -90.0 + 0.3^L
+    @test NoLimits._quadrature_auto_done(false, abs(geo(6) - geo(5)), abs(geo(5) - geo(4)), 1.0e-2)
+    @test NoLimits._quadrature_auto_done(false, 0.0, NaN, 1.0e-2)
+    @test NoLimits._quadrature_auto_done(true, 5.0e-3, NaN, 1.0e-2)
+    @test !NoLimits._quadrature_auto_done(true, 2.0e-2, 1.0, 1.0e-2)
 
     # Laplace: the accessor re-solves the EB modes instead of reusing the fit's, and
     # -½logdet(-H(b*)) is not stationary in b*, so the gap tracks the mode tolerance
@@ -1190,6 +1220,15 @@ end
     @test m_d.optim_kwargs == m_nt.optim_kwargs
     @test m_d.e_step.turing_kwargs == m_nt.e_step.turing_kwargs
     @test m_d.ebe.optim_kwargs == m_nt.ebe.optim_kwargs
+    # Any other optim_kwargs value is rejected by every constructor (#533).
+    for T in (
+            NoLimits.MLE, NoLimits.MAP, NoLimits.Pooled, NoLimits.PooledMap, NoLimits.Laplace,
+            NoLimits.FOCEI, NoLimits.GHQuadrature, NoLimits.MCEM, NoLimits.VEM,
+        )
+        @test_throws "$(nameof(T)): optim_kwargs must be a NamedTuple" T(; optim_kwargs = 5)
+    end
+    @test_throws "SAEM: optim_kwargs must be a NamedTuple" NoLimits.SAEM(; louis_draws = 50, optim_kwargs = [1])
+    @test_throws "MiniBatch: optim_kwargs must be a NamedTuple" NoLimits.MiniBatch(NoLimits.MLE(); schedule = 2, optim_kwargs = 5)
     @test NoLimits.MCMC(; turing_kwargs = Dict("n_samples" => 2)).turing_kwargs ==
         NoLimits.MCMC(; turing_kwargs = (; n_samples = 2)).turing_kwargs
     @test_throws ErrorException NoLimits.MCMC(; turing_kwargs = Dict("n_samples" => 0))

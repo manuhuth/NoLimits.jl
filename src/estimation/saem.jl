@@ -786,7 +786,7 @@ function SAEM(;
     sa_anneal_schedule = _as_symbol(sa_anneal_schedule)
     anneal_schedule = _as_symbol(anneal_schedule)
     resid_var_param = _as_symbol(resid_var_param)
-    optim_kwargs = _as_namedtuple(optim_kwargs)
+    optim_kwargs = _optim_kwargs_nt("SAEM", optim_kwargs)
     turing_kwargs = _as_namedtuple(turing_kwargs)
     ebe_optim_kwargs = _as_namedtuple(ebe_optim_kwargs)
     # Values name a fixed effect, so a dict spelling brings them in as strings.

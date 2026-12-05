@@ -63,10 +63,61 @@ end
 # context, solve the individual's ODE problem, and return the solution accessors
 # (`nothing` for non-DE models). Draws no randomness, so factoring this out of
 # the simulators leaves their RNG streams unchanged.
-function _simulate_sol_accessors(dm::DataModel, idx::Int, θ, η)
+_needs_offset_probe(model) =
+    isempty(get_formulas_crossings(model.formulas.formulas)) && _has_param_time_queries(model)
+
+"""
+    _formula_offset_end(dm, ind, θ, η, acc) -> Union{Nothing, Float64}
+
+End time that the parameter-dependent formula times (`x(t + τ)`) of `ind` need outside the
+likelihood (#533): the formulas are evaluated on the observation rows with recording
+accessors, and the largest offset of a requested time over its row time is added to the end
+of the span, so a dense grid up to that end stays inside the solve. `nothing` when the span
+suffices, the model has no such times or has crossings (whose horizon is the span end), or
+no solution has an end (closed form).
+"""
+function _formula_offset_end(dm::DataModel, ind::Individual, θ, η, acc)
+    acc isa NamedTuple || return nothing
+    model = get_model(dm)
+    _needs_offset_probe(model) || return nothing
+    is_acc(a) = a isa DEStateAccessor || a isa DESignalAccessor
+    any(a -> is_acc(a) && _de_end_time(a.sol) !== nothing, values(acc)) || return nothing
+    ref = Ref(-Inf)
+    racc = map(a -> is_acc(a) ? _DETimeRecorder(a, ref) : a, acc)
+    vary = get_vary(get_series(ind))
+    dyn = get_dyn(get_series(ind))
+    const_cov = get_const_cov(ind)
+    t1 = Float64(last(get_tspan(ind)))
+    need = t1
+    for k in eachindex(vary.t)
+        ref[] = -Inf
+        vrow = _vary_row(vary, dyn, vary.t, k)
+        try
+            calculate_formulas_obs(model, θ, η, const_cov, vrow, racc)
+        catch err
+            _is_numeric_error(err) || rethrow()
+        end
+        isfinite(ref[]) && (need = max(need, t1 + (ref[] - Float64(vrow.t))))
+    end
+    # margin: `t1 + τ` on the grid can round above `t1 + (t_k + τ - t_k)`
+    return need > t1 ? need + 1.0e-8 * max(1.0, abs(need)) : nothing
+end
+
+# Solves with the individual's span unless a parameter-dependent formula time needs a later
+# end (#533); then solves once more up to that end.
+function _sim_acc_extended(dm::DataModel, idx::Int, θ, η, tspan, acc)
+    tspan === nothing || return acc
+    ind = get_individuals(dm)[idx]
+    t1 = _formula_offset_end(dm, ind, θ, η, acc)
+    t1 === nothing && return acc
+    return _simulate_sol_accessors(dm, idx, θ, η; tspan = promote(first(get_tspan(ind)), t1))
+end
+
+function _simulate_sol_accessors(dm::DataModel, idx::Int, θ, η; tspan = nothing)
     model = get_model(dm)
     get_de(model) === nothing && return nothing
     ind = get_individuals(dm)[idx]
+    span = tspan === nothing ? get_tspan(ind) : tspan
     const_cov = get_const_cov(ind)
     pre = calculate_prede(model, θ, η, const_cov)
     pc = (;
@@ -99,16 +150,17 @@ function _simulate_sol_accessors(dm::DataModel, idx::Int, θ, η)
         solver_cfg = get_solver_config(model)
         cf_alg = _resolve_ode_alg(solver_cfg.alg)
         sol = _cf_dispatch_solve(
-            model, compiled, u0, get_tspan(ind), get_saveat(ind), plan,
+            model, compiled, u0, span, get_saveat(ind), plan,
             events, cf_alg, solver_cfg.args,
             _ode_solve_kwargs(solver_cfg.kwargs, NamedTuple(), NamedTuple()), solver_cfg;
             tstops = get_tstops(ind)
         )
-        sol !== nothing && return get_de_accessors_builder(get_de(model))(sol, compiled)
+        sol !== nothing &&
+            return _sim_acc_extended(dm, idx, θ, η, tspan, get_de_accessors_builder(get_de(model))(sol, compiled))
     end
     f!_use = _with_infusion(get_de_f!(get_de(model)), infusion_rates)
     # Dynamic-covariate knots as problem-level tstops, as in the likelihood solve (#309).
-    prob = ODEProblem(f!_use, u0, get_tspan(ind), compiled; tstops = get_tstops(ind))
+    prob = ODEProblem(f!_use, u0, span, compiled; tstops = get_tstops(ind))
     solver_cfg = get_solver_config(model)
     alg = _resolve_ode_alg(solver_cfg.alg)
     sc = (stiffness_check = solver_cfg.stiffness_check, fallback_kwargs = solver_cfg.fallback_kwargs)
@@ -137,7 +189,7 @@ function _simulate_sol_accessors(dm::DataModel, idx::Int, θ, η)
             _solve_with_fallback(prob, alg, solver_cfg.fallback_alg, solver_cfg.args, reset!; sc..., solve_kwargs..., callback = cb)
     end
     _nan_if_failed!(sol, idx)
-    return _sol_accessors_with_crossings(model, sol, compiled, θ, η, const_cov)
+    return _sim_acc_extended(dm, idx, θ, η, tspan, _sol_accessors_with_crossings(model, sol, compiled, θ, η, const_cov))
 end
 
 # Shared per-(i, row, col) simulation body for both individual simulators. `check_df`

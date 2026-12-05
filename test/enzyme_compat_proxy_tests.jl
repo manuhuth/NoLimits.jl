@@ -295,6 +295,13 @@ end
     @test ForwardDiff.value(yd) ≈ sol.u[1][1] rtol = 1.0e-12
     @test ForwardDiff.partials(yd)[1] ≈ -sol(0.0, Val{1}; idxs = 1) rtol = 1.0e-8
     @test_throws DomainError NoLimits._de_state_at(sol, 1, ForwardDiff.Dual(-1.0e-3, -1.0))
+    # Past the end the interpolant would extrapolate (#533). Formula times known at
+    # DataModel construction are clamped into the span instead (#512).
+    @test_throws DomainError NoLimits._de_state_at(sol, 1, 1.0 + 1.0e-3)
+    acc = NoLimits.DEStateAccessor(sol, 1)
+    @test NoLimits._de_query_clamped(acc, -0.5) == sol.u[1][1]
+    @test NoLimits._de_query_clamped(acc, 2.0) == sol.u[3][1]
+    @test NoLimits._de_query_clamped(acc, 0.5) == sol.u[2][1]
 end
 
 @testset "_logpdf_re_static ≡ dynamic logpdf dispatch" begin

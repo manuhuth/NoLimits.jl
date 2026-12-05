@@ -282,6 +282,37 @@ end
         @test f(v0) ≈ ll_an(v0) rtol = 1.0e-7
         @test ForwardDiff.gradient(f, v0) ≈ g_an rtol = 1.0e-6
         @test ForwardDiff.derivative(τ -> f([0.5, τ, 0.2]), 0.3) ≈ g_an[2] rtol = 1.0e-6
+        # Past the end of the span (t - τ = 5.5 > 5) a numerical solution would be
+        # extrapolated, so the point scores -Inf (#533); the closed form is exact there.
+        v_late = [0.5, -0.5, 0.2]
+        if cf === :off
+            @test f(v_late) == -Inf
+            # Plotting, prediction and simulation solve up to the end the offset needs, so
+            # a dense grid up to the last time point stays inside the solve (#533).
+            θ_late = ComponentArray(v_late, getaxes(θl))
+            η0 = ComponentArray()
+            ind = get_individual(dm_lag, 1)
+            sol, _ = NoLimits._solve_dense_individual(dm_lag, ind, θ_late, η0)
+            @test last(sol.prob.tspan) >= 5.5
+            acc = NoLimits._sol_accessors_from_cached(dm_lag, ind, sol, θ_late, η0)
+            grid = NoLimits._dense_time_grid(ind)
+            @test last(grid) == 5.0
+            μ = [
+                mean(
+                        NoLimits.calculate_formulas_obs(
+                            NoLimits.get_model(dm_lag), θ_late, η0, ind.const_cov, NoLimits._dense_vary(dm_lag, s), acc
+                        ).y
+                    ) for s in grid
+            ]
+            @test μ ≈ 5.0 .* exp.(-0.5 .* (grid .+ 0.5)) rtol = 1.0e-7
+            sim_acc = NoLimits._simulate_sol_accessors(dm_lag, 1, θ_late, η0)
+            @test sim_acc.x1(5.5) ≈ 5.0 * exp(-0.5 * 5.5) rtol = 1.0e-7
+            # without a later time the span is left as it is
+            sol0, _ = NoLimits._solve_dense_individual(dm_lag, ind, ComponentArray(v0, getaxes(θl)), η0)
+            @test sol0.prob.tspan == get_individual(dm_lag, 1).tspan
+        else
+            @test f(v_late) ≈ ll_an(v_late) rtol = 1.0e-7
+        end
     end
 end
 

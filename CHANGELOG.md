@@ -342,6 +342,64 @@ This release changes the plotting API without deprecation paths:
   optimizes parameters numerically, instead of an internal Enzyme error (#527).
   Fits whose parameters all have closed-form updates keep working with Enzyme.
 
+- The model functions of `NNParameters` (Lux and SimpleChains) and `SoftTreeParameters`
+  check the length of the parameter vector on every call and raise a `DimensionMismatch`
+  naming the parameter, the given and the expected length, as `FFNN` and splines do
+  (#533). A too-long vector, whose extra entries were ignored, is now an error, and a
+  short vector no longer reads past the end of the array (SimpleChains).
+- Every estimator constructor (`MLE`, `MAP`, `Pooled`, `PooledMap`, `Laplace`, `FOCEI`,
+  `GHQuadrature`, `SAEM`, `MCEM`, `VEM`, `MiniBatch`) raises an `ArgumentError` when
+  `optim_kwargs` is not a NamedTuple (or a Dict with Symbol or String keys); before, the
+  fit failed with a `MethodError` (#533).
+- `VEM` rejects at fit time an integer `n_samples` for which the sample-average ELBO has
+  no maximum: `n_samples <= n_b` for the dense family and planar flows, `n_samples = 1`
+  for the diagonal family, in any batch that uses Monte Carlo draws. Such fits returned
+  `converged = true` with meaningless variational distributions (#533).
+- `VEM(; family = PlanarFlowFamily(K), expectation = :quadrature)` raises an
+  `ArgumentError` pointing to `:auto`/`:mc`: on fixed quadrature nodes the flow ELBO is
+  unbounded and was reported far above log p(y | θ) (#533).
+
+- The method-developer primitives check their arguments once per call (#533): a batch
+  random-effect vector `b` whose length differs from `get_batch_re_dim(batch)` raises a
+  `DimensionMismatch` (extra entries were ignored and the functions returned values),
+  as does a wrong number of values in `resolve_fitted_parameters`; an individual or
+  `FitContext` batch index out of range, a `level` of `ghq_marginal` that is not a
+  positive integer, a NamedTuple of them or `:auto`, and `n_samples < 1` raise an
+  `ArgumentError`; `free_parameter_layout` rejects unknown
+  constant names; `laplace_marginal_gradient` accepts `scale` as a String, as
+  `objective_and_gradient` does.
+
+- `@Model` rejects a DE state name on the right-hand side of `@initialDE` or
+  `@preDifferentialEquation` (#533). Such a name bound to a same-named global of the
+  calling module (`B = A + 1.0` used the script's `A`), and without such a global the
+  `@preDifferentialEquation` case failed only at evaluation.
+
+- `get_marginal_likelihood` / `get_loglikelihood_quadrature` with the default
+  `level = :auto` use a new stopping rule (#533). With scalar random effects they compare
+  level L with 2L + 1, as the `GHQuadrature(level = :auto)` fit does; with
+  multi-dimensional batches they raise the level by one and stop once the changes
+  decrease and the remaining error extrapolated from the last two changes is at most
+  0.01 nats; otherwise they warn. The old test (two neighbouring levels within 0.01)
+  stopped on algebraically converging rules up to 0.4 nats from the converged value.
+  The refinement stops at the new keyword `max_level` (default 255 with scalar random
+  effects, 15 with multi-dimensional batches) or at 10 000 nodes per batch, and then
+  warns with the remaining error extrapolated from the last two changes.
+  Returned values and the number of quadrature evaluations of default calls change.
+
+- Formula times that `DataModel` can compute from the data (`x(t - 0.5)`, and times
+  built from `t`, numbers and covariates such as `x(t + dt)`) are checked per outcome,
+  on the rows where that outcome is observed (#512). A multi-outcome model whose lagged
+  outcome is missing at the early rows is no longer rejected; on rows where an outcome is
+  missing such times are clamped into the integration span. A time before the start on
+  an observed row is still rejected, and the error names the outcome. Covariate times now
+  extend the end of the span as literal offsets do (#533); before, a numerical solution
+  was extrapolated past its end without warning. A time that depends on parameters
+  (`x(t + τ)`) past the end of a numerical solve raises a `DomainError` (scored `-Inf`)
+  in estimation, as a time before the start already did; closed-form solutions are not
+  affected. Plotting, prediction and simulation (`plot_fits`, `plot_vpc`, `predict`,
+  `get_residuals`, `simulate_data`, dense `solve_individual`) evaluate such times at the
+  given parameters and solve up to the end they need (models with crossings excepted).
+
 ## v0.3.0
 
 ### Breaking

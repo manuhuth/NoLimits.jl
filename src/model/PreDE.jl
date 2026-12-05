@@ -153,6 +153,8 @@ NoLimits also sees: that calls the NoLimits function, or the calling module's fu
 the module defines the name differently (its own `norm`).
 
 The symbols `t` and `ξ` are forbidden (pre-DE variables are time-constant).
+DE state names are rejected by `@Model`: pre-DE variables are computed before the ODE is
+solved, so a state has no value there (a same-named global of the calling module is not used).
 
 Pre-DE variables are computed once per individual before the ODE is integrated and
 are available inside `@DifferentialEquation` and `@initialDE`.

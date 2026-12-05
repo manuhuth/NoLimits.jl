@@ -58,6 +58,9 @@ Initial-value expressions can reference the following model components:
 
 A symbol that is none of these is looked up as a global constant of the module the model
 is written in (e.g. `NSTATE` above).
+DE state names are not allowed on a right-hand side, also not to refer to another initial
+value of the block (`B = A + 1.0` with `A` a state): `@Model` rejects them, even when the
+calling module has a global of that name.
 
 This resolution order mirrors that of `@preDifferentialEquation`, ensuring a consistent namespace across the pre-integration model components.
 

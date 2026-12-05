@@ -1161,7 +1161,8 @@ end
 function _build_saveat(
         df, rows, obs_rows, time_col, config::DataModelConfig,
         time_offsets::Vector{Float64},
-        callback_times::Vector{Float64} = Float64[]
+        callback_times::Vector{Float64} = Float64[];
+        tspan = (-Inf, Inf)
     )
     config.saveat_mode == :dense && return nothing
     tvals = _get_col(df, time_col)[obs_rows]
@@ -1169,7 +1170,9 @@ function _build_saveat(
         expanded = Float64[]
         for t in tvals
             for off in time_offsets
-                push!(expanded, t + off)
+                # the formulas clamp an out-of-span time (a row where its outcome is
+                # missing) into the span; the clamped time must be a saved point
+                push!(expanded, clamp(t + off, tspan...))
             end
         end
         tvals = expanded
@@ -1187,6 +1190,150 @@ function _build_saveat(
         tvals = vcat(tvals, callback_times)
     end
     return sort(unique(tvals))
+end
+
+# Sequential outcomes use their distribution on rows without an observation too (the
+# forward filter propagates through them), so all their rows count as observed below.
+const _SEQUENTIAL_OUTCOME_HEADS = Set{Symbol}(
+    [
+        :DiscreteTimeDiscreteStatesHMM, :MVDiscreteTimeDiscreteStatesHMM,
+        :ContinuousTimeDiscreteStatesHMM, :MVContinuousTimeDiscreteStatesHMM,
+        :DiscreteTimeObservedStatesMarkovModel, :ContinuousTimeObservedStatesMarkovModel,
+        :ObservedStatesMarkovModel, :CoarsedObservedStatesMarkovModel,
+    ]
+)
+
+function _collect_known_time_args!(out, ex, name_set, vc_syms, known, excl)
+    ex isa Expr || return out
+    if ex.head == :call && ex.args[1] isa Symbol && ex.args[1] in name_set && length(ex.args) == 2
+        arg = ex.args[2]
+        # the same selection as `_formulas_replace_state_calls`
+        if arg !== :t && (_formulas_arg_uses_time(arg) || (arg isa Symbol && arg in vc_syms)) &&
+                _formula_time_known(arg, known, excl)
+            push!(out, arg)
+        end
+    end
+    for a in ex.args
+        _collect_known_time_args!(out, a, name_set, vc_syms, known, excl)
+    end
+    return out
+end
+
+"""
+    _formula_time_queries(model, state_names, signal_names, cov)
+
+The state/signal time arguments that a `DataModel` can evaluate per row (literal and
+covariate offsets, see `_formula_time_known`), per outcome: the arguments in the outcome's
+expression and in the deterministic nodes it depends on. Returns tuples
+`(outcome, literal offsets, other arguments, all_rows)`; `all_rows` marks sequential
+outcomes, whose rows without an observation also enter the likelihood.
+"""
+function _formula_time_queries(model, state_names, signal_names, cov)
+    out = Tuple{Symbol, Vector{Float64}, Vector{Any}, Bool}[]
+    name_set = Set{Symbol}(vcat(state_names, signal_names))
+    isempty(name_set) && return out
+    ir = get_formulas_ir(model.formulas.formulas)
+    known = _formula_time_known_syms(cov.constants, cov.varying, cov.dynamic)
+    vc_syms = Set{Symbol}(cov.varying)
+    excl = Set{Symbol}(vcat(collect(keys(get_helper_funs(model))), collect(keys(get_model_funs(model)))))
+    det_index = Dict(n => i for (i, n) in enumerate(ir.det_names))
+    deps(ex) = [d for d in _nl_collect_free_syms!(Set{Symbol}(), ex) if haskey(det_index, d)]
+    for (j, y) in enumerate(ir.obs_names)
+        ex = ir.obs_exprs[j]
+        args = _collect_known_time_args!(Any[], ex, name_set, vc_syms, known, excl)
+        heads = _formulas_collect_call_symbols(ex, Set{Symbol}())
+        seen = Set{Symbol}()
+        stack = deps(ex)
+        while !isempty(stack)
+            d = pop!(stack)
+            d in seen && continue
+            push!(seen, d)
+            dex = ir.det_exprs[det_index[d]]
+            _collect_known_time_args!(args, dex, name_set, vc_syms, known, excl)
+            _formulas_collect_call_symbols(dex, heads)
+            append!(stack, deps(dex))
+        end
+        isempty(args) && continue
+        unique!(args)
+        lit = Float64[]
+        other = Any[]
+        for a in args
+            off = _extract_time_offset(a)
+            off === nothing ? push!(other, a) : push!(lit, off)
+        end
+        push!(out, (y, unique!(lit), other, !isdisjoint(heads, _SEQUENTIAL_OUTCOME_HEADS)))
+    end
+    return out
+end
+
+function _has_param_time_call(ex, name_set, vc_syms, known, excl)
+    ex isa Expr || return false
+    if ex.head == :call && ex.args[1] isa Symbol && ex.args[1] in name_set && length(ex.args) == 2
+        arg = ex.args[2]
+        # the same selection as `_formulas_replace_state_calls`, minus the known times
+        arg !== :t && (_formulas_arg_uses_time(arg) || (arg isa Symbol && arg in vc_syms)) &&
+            !_formula_time_known(arg, known, excl) && return true
+    end
+    return any(a -> _has_param_time_call(a, name_set, vc_syms, known, excl), ex.args)
+end
+
+"""
+    _has_param_time_queries(model) -> Bool
+
+Whether `@formulas` call a DE state or signal at a time that depends on parameters
+(`x(t + τ)`), which `DataModel` cannot check or include in the integration span.
+"""
+function _has_param_time_queries(model)
+    de = get_de(model)
+    de === nothing && return false
+    name_set = Set{Symbol}(vcat(get_de_states(de), get_de_signals(de)))
+    cov = get_covariates(model)
+    known = _formula_time_known_syms(cov.constants, cov.varying, cov.dynamic)
+    excl = Set{Symbol}(vcat(collect(keys(get_helper_funs(model))), collect(keys(get_model_funs(model)))))
+    ir = get_formulas_ir(model.formulas.formulas)
+    vc_syms = Set{Symbol}(cov.varying)
+    return any(ex -> _has_param_time_call(ex, name_set, vc_syms, known, excl), vcat(ir.det_exprs, ir.obs_exprs))
+end
+
+# Value of a time argument accepted by `_formula_time_known` on one row.
+function _formula_time_value(ex, vrow::NamedTuple, const_cov::NamedTuple)
+    ex isa Number && return ex
+    if ex isa Symbol
+        ex === :t && return vrow.t
+        return hasproperty(vrow, ex) ? getproperty(vrow, ex) : getproperty(const_cov, ex)
+    end
+    ex.head === :. && return getproperty(_formula_time_value(ex.args[1], vrow, const_cov), ex.args[2].value)
+    f = getfield(Base, ex.args[1])
+    return f((_formula_time_value(a, vrow, const_cov) for a in @view ex.args[2:end])...)
+end
+
+# Smallest and largest formula time per individual over the rows on which each outcome is
+# observed, for the queries of `_formula_time_queries`; `lo_y` names the outcome with the
+# smallest time. Rows where an outcome is missing are skipped: there the formulas clamp the
+# time into the integration span.
+function _formula_query_range(queries, df, obs_rows, vary, dyn, tobs, const_cov)
+    lo, hi, lo_y = Inf, -Inf, Symbol()
+    for (y, lit, other, all_rows) in queries
+        ycol = _get_col(df, y)
+        for k in eachindex(obs_rows)
+            (all_rows || !ismissing(ycol[obs_rows[k]])) || continue
+            for off in lit
+                τ = tobs[k] + off
+                τ < lo && ((lo, lo_y) = (τ, y))
+                hi = max(hi, τ)
+            end
+            isempty(other) && continue
+            vrow = _vary_row(vary, dyn, tobs, k)
+            for a in other
+                τ = _formula_time_value(a, vrow, const_cov)
+                τ isa Real || continue
+                τ = Float64(τ)
+                τ < lo && ((lo, lo_y) = (τ, y))
+                hi = max(hi, τ)
+            end
+        end
+    end
+    return lo, hi, lo_y
 end
 
 function _build_dyn_cov(covariates, df, rows, time_col)
@@ -1908,12 +2055,13 @@ function DataModel(
     end
     off_min = isempty(time_offsets) ? 0.0 : minimum(time_offsets)
     off_max = isempty(time_offsets) ? 0.0 : maximum(time_offsets)
+    tqueries = _formula_time_queries(model, state_names, signal_names, cov)
     keys_sorted, groups = _group_indices(df, primary_id)
     individuals = Vector{Individual}(undef, length(groups))
     obs_groups = Vector{Vector{Int}}(undef, length(groups))
 
     bad_ids = Any[]
-    bad_tmin = Dict{Any, Tuple{Float64, Float64}}()
+    bad_tmin = Dict{Any, Tuple{Float64, Float64, Symbol}}()
     truncated_infusions = Tuple{Any, Any, Any}[]
     for (i, rows) in enumerate(groups)
         tvals = _get_col(df, time_col)[rows]
@@ -1936,24 +2084,23 @@ function DataModel(
         # raised above the data (extended down to `t0`, not truncated).
         lo = minimum(tvals)
         start = t0 === nothing ? lo : min(oftype(lo, t0), lo)
-        if isempty(time_offsets)
-            tspan = (start, maximum(tvals))
-        else
-            extra_min = minimum(time_offsets)
-            extra_max = maximum(time_offsets)
-            # Formulas are evaluated at observation rows only, not at event rows.
-            tobs = isempty(obs_rows) ? tvals : _get_col(df, time_col)[obs_rows]
-            tmin = minimum(tobs) + extra_min
-            tmax = maximum(tvals) + extra_max
-            # Only a formula time before the actual integration start is invalid; a
-            # negative time is fine when the solve starts at or below it.
-            if tmin < start
+        tmax = isempty(time_offsets) ? maximum(tvals) : maximum(tvals) + maximum(time_offsets)
+        # Formula times known now are checked per outcome on the observation rows where
+        # that outcome is observed (#512); on the others the formulas clamp them into the
+        # span. Only a time before the actual integration start is invalid; later times
+        # extend the span, so the solution is not extrapolated past its end (#533).
+        if !isempty(tqueries) && !isempty(obs_rows)
+            q_lo, q_hi, q_y = _formula_query_range(
+                tqueries, df, obs_rows, vary, dyn, _get_col(df, time_col)[obs_rows], const_cov
+            )
+            if q_lo < start
                 id_val = keys_sorted[i]
                 push!(bad_ids, id_val)
-                bad_tmin[id_val] = (tmin, float(start))
+                bad_tmin[id_val] = (q_lo, float(start), q_y)
             end
-            tspan = (oftype(tmin, start), tmax)
+            tmax = max(tmax, q_hi)
         end
+        tspan = isempty(time_offsets) && isempty(tqueries) ? (start, tmax) : (float(start), float(tmax))
         # Flat state layout for CMT mapping (vector states occupy several elements);
         # `nothing` when there are no events or the initial state cannot be probed.
         layout = (evid_col === nothing || model.de.de === nothing) ? nothing :
@@ -1985,7 +2132,7 @@ function DataModel(
             Float64[x for x in sort(unique(tvals)) if tspan[1] <= x <= tspan[2]]
         re_groups = _build_re_groups(model, df, _re_rows(model, rows, obs_rows))
         cb_times = callbacks !== nothing ? callbacks.all_times : Float64[]
-        saveat = _build_saveat(df, rows, obs_rows, time_col, config, time_offsets, cb_times)
+        saveat = _build_saveat(df, rows, obs_rows, time_col, config, time_offsets, cb_times; tspan)
         individuals[i] = Individual(series, const_cov, callbacks, tspan, re_groups, saveat, tstops)
     end
 
@@ -1995,8 +2142,8 @@ function DataModel(
     end
 
     if !isempty(bad_ids)
-        details = join(["$(id) => $(bad_tmin[id][1]) (start t=$(bad_tmin[id][2]))" for id in bad_ids], ", ")
-        error("Formulas request times earlier than the start of the integration for individual ids: $(details). This would require to calculate the value of the ODE solution prior to the initial conditions. Change the offset in your model, pass an earlier t0, or remove the corresponding data points that are observed at t_k for which t_k - offset is before the integration start.")
+        details = join(["$(id) => $(bad_tmin[id][1]) (start t=$(bad_tmin[id][2]), outcome $(bad_tmin[id][3]))" for id in bad_ids], ", ")
+        error("Formulas request times earlier than the start of the integration for individual ids: $(details). This would require to calculate the value of the ODE solution prior to the initial conditions. Change the offset in your model, pass an earlier t0, or remove the observations of that outcome at the times t_k for which the formula time (e.g. t_k - offset) is before the integration start.")
     end
 
     # Narrow the element type (individuals of a homogeneous dataset share one concrete

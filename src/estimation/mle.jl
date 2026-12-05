@@ -66,7 +66,7 @@ function MLE(;
     )
     optimizer = _resolve_outer_optimizer(optimizer)
     return MLE(
-        optimizer, _as_namedtuple(optim_kwargs), _normalize_adtype(adtype), lb, ub,
+        optimizer, _optim_kwargs_nt("MLE", optim_kwargs), _normalize_adtype(adtype), lb, ub,
         ignore_model_bounds, precondition, :all
     )
 end

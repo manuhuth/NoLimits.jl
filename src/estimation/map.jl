@@ -68,7 +68,7 @@ function MAP(;
     )
     optimizer = _resolve_outer_optimizer(optimizer)
     return MAP(
-        optimizer, _as_namedtuple(optim_kwargs), _normalize_adtype(adtype), lb, ub,
+        optimizer, _optim_kwargs_nt("MAP", optim_kwargs), _normalize_adtype(adtype), lb, ub,
         ignore_model_bounds, precondition, :all
     )
 end

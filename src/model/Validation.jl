@@ -166,13 +166,30 @@ function _validate_helper_symbols(block, helper_names, context_module)
     return nothing
 end
 
+# A state has no value before the solve. A state name that is no model name on these
+# right-hand sides would otherwise bind to a same-named global of the calling module (#533).
+function _nl_check_state_refs(names, exprs, state_names, known::Set{Symbol}, block::String, what::String)
+    states = setdiff(Set{Symbol}(state_names), known)
+    isempty(states) && return nothing
+    for (name, ex) in zip(names, exprs)
+        bad = sort!([s for s in _nl_collect_free_syms!(Set{Symbol}(), ex) if s in states])
+        isempty(bad) && continue
+        error("$(block): the right-hand side of `$(name)` references the DE state $(join(string.(bad), ", ")). $(what) A same-named global of the calling module is not used; write the value directly or rename the global.")
+    end
+    return nothing
+end
+
 function _validate_initialde_symbols(
         initial; fixed_names, re_names, prede_names, const_cov_names,
-        helper_names, model_fun_names
+        helper_names, model_fun_names, state_names = Symbol[]
     )
     initial === nothing && return nothing
     ir = initial.ir
     known_vars = Set{Symbol}(vcat(fixed_names, re_names, prede_names, const_cov_names))
+    _nl_check_state_refs(
+        ir.names, ir.exprs, state_names, known_vars, "@initialDE",
+        "Initial values cannot depend on states, including other initial values of the block."
+    )
     globals = Set(g.args[3].value for g in ir.globals)
     for sym in sort(ir.var_syms)
         resolved = sym in ir.prop_syms ? sym in const_cov_names : sym in known_vars || sym in globals
@@ -184,6 +201,16 @@ function _validate_initialde_symbols(
             error("Unknown function $(sym) in initialDE.")
     end
     return nothing
+end
+
+function _validate_prede_state_refs(prede; fixed_names, re_names, const_cov_names, state_names)
+    prede === nothing && return nothing
+    names = get_prede_names(prede)
+    known = Set{Symbol}(vcat(fixed_names, re_names, const_cov_names, names))
+    return _nl_check_state_refs(
+        names, [l.args[2] for l in get_prede_lines(prede)], state_names, known,
+        "@preDifferentialEquation", "Pre-DE variables are computed before the ODE is solved, so states have no value there."
+    )
 end
 
 function _nl_check_reserved_names(names, what::AbstractString)

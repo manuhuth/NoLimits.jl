@@ -59,6 +59,10 @@ end
     @test ST([1.5], g_ok)[1] ≈ ST([1.5], g_flat)[1] atol = 1.0e-12
     @test any(!iszero, ForwardDiff.gradient(obj, g_ok)[splits])
 
+    # The parameter length is checked exactly (#533).
+    @test_throws "Γ: ST was called with a parameter vector of length 21; it expects 22" ST([1.5], g_ok[1:(end - 1)])
+    @test_throws DimensionMismatch ST([1.5], [g_ok; 0.0])
+
     df = DataFrame(ID = [1, 1, 2, 2], t = [0.0, 1.0, 0.0, 1.0], y = [1.0, 1.1, 0.9, 1.0])
     model = @Model begin
         @fixedEffects begin

@@ -36,6 +36,8 @@ The following constraints are enforced at parse time:
 - Helper functions declared in `@helpers`
 - Model functions produced by learned parameter blocks (`NNParameters`, `SoftTreeParameters`, `SplineParameters`, `NPFParameter`)
 
+DE state names are rejected by `@Model`: pre-DE variables are computed before the ODE is solved, so states have no value there. A global of the calling module with the same name is not used.
+
 ## Example: Nonlinear Transform of Multivariate Random Effects
 
 A common pattern is to define individual-level parameters as log-linear functions of population means and random effects. Here, three rate and volume parameters are derived from fixed effects and a multivariate random effect vector before being passed into the ODE system.
