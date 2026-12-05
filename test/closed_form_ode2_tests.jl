@@ -78,6 +78,22 @@ end
         )
     ) ≈
         collect(NoLimits.get_params(res_off; scale = :untransformed)) rtol = 1.0e-4
+    # the closed-form path reads the saveat grid on every evaluation: keep it concrete,
+    # and keep `sol` out of a Core.Box in `_ll_solve_de`
+    cache = NoLimits.build_likelihood_cache(dm_cf; force_saveat = true)
+    @test isconcretetype(eltype(NoLimits.get_saveat_cache(cache)))
+    @test isconcretetype(
+        only(
+            Base.return_types(
+                NoLimits._ll_saveat,
+                Base.typesof(cache, 1, NoLimits.get_individuals(dm_cf)[1])
+            )
+        )
+    )
+    @test !any(
+        ci -> any(st -> occursin("Core.Box", string(st)), ci.code),
+        code_lowered(NoLimits._ll_solve_de)
+    )
 end
 
 @testset "closed-form fit matches numerical (Bateman chain, MLE)" begin

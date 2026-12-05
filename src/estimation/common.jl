@@ -4462,6 +4462,12 @@ function _ll_drop_solve(retcode)
     return nothing
 end
 
+# Failed solve continued by `k` (see `_ll_solve_de`): `nothing` for the bare accessors,
+# a -Inf of the likelihood's type for the row continuation, which keeps the likelihood
+# a concrete value instead of a `Union{Nothing, T}`.
+_ll_failed(k, retcode) = (_ll_drop_solve(retcode); _ll_failed_value(k))
+_ll_failed_value(::Any) = nothing
+
 # ── Hybrid closed-form / numerical solve (decoupled-subset mixing) ───────────
 # When only a self-contained linear subset of states is closed-form eligible
 # (`plan.cf_states ⊊ 1:n`), solve that subset analytically and integrate the rest
@@ -4697,13 +4703,16 @@ end
 
 # Function barrier: the counts m_l are runtime values, so the compressed types are
 # known only here.
-function _ll_solve_compressed(cache::_LLCache, prob, xs, nu, lv, ms, reset, builder, compiled; eager::Bool = false)
+function _ll_solve_compressed(
+        cache::_LLCache, prob, xs, nu, lv, ms, reset, builder, compiled, k::K = identity;
+        eager::Bool = false
+    ) where {K}
     xc = [_dual_seed(xs[j], lv, ms, j) for j in eachindex(xs)]
     sol = _ll_ode_solve_baked(
         cache, remake(prob; u0 = xc[1:nu], p = xc[(nu + 1):end]), reset; eager = eager
     )
-    SciMLBase.successful_retcode(sol) || return _ll_drop_solve(sol.retcode)
-    return builder(_DualExpandSol{eltype(xs)}(sol, map(l -> l[2], lv)), compiled)
+    SciMLBase.successful_retcode(sol) || return _ll_failed(k, sol.retcode)
+    return k(builder(_DualExpandSol{eltype(xs)}(sol, map(l -> l[2], lv)), compiled))
 end
 
 # Solution wrapper read by the DE accessors: states come back with the original partials.
@@ -4736,7 +4745,13 @@ _dual_expand_at(sol, P, idx, t) = _dual_expand(P, _de_state_at(sol, idx, t))
 _dual_expand_at(sol, P, idx::AbstractUnitRange, t) =
     map(y -> _dual_expand(P, y), _de_state_at(sol, idx, t))
 
-function _ll_solve_de(dm::DataModel, idx::Int, θ, η_ind, cache::_LLCache, pre)
+# Returns `k(accessors)`, or `_ll_failed_value(k)` when the solve failed (`nothing` for
+# the default `k = identity`). `k` runs inside each solve branch, where the accessors are
+# concretely typed; the accessors returned to the caller are not (their type differs per
+# branch).
+function _ll_solve_de(
+        dm::DataModel, idx::Int, θ, η_ind, cache::_LLCache, pre, k::K = identity
+    ) where {K}
     model = get_model(dm)
     ind = get_individuals(dm)[idx]
     events = cache.event_cbs === nothing ? nothing : cache.event_cbs[idx]
@@ -4766,8 +4781,8 @@ function _ll_solve_de(dm::DataModel, idx::Int, θ, η_ind, cache::_LLCache, pre)
             _ode_solve_kwargs(cache.solver_cfg.kwargs, cache.ode_kwargs, NamedTuple()),
             cache.solver_cfg; tstops = get_tstops(ind)
         )
-        sol === nothing && return _ll_drop_solve(:closed_form_failed)
-        return get_de_accessors_builder(get_de(model))(sol, compiled)
+        sol === nothing && return _ll_failed(k, :closed_form_failed)
+        return _ll_accessors_then(k, get_de_accessors_builder(get_de(model)), sol, compiled)
     end
     # Solve parameters travel as a flat numeric Vector (DERHSFlat adapter):
     # plain-vector `prob.p` is the only carrier Enzyme's reverse adjoint route
@@ -4795,18 +4810,10 @@ function _ll_solve_de(dm::DataModel, idx::Int, θ, η_ind, cache::_LLCache, pre)
                 cache.prob_templates[idx] = prob
             end
         end
-        reset = events === nothing ? nothing :
-            _CrossingReset((), Base.RefValue{Bool}[], (), events)
-        cmp = cache.dual_compress && _layout_dual_free(layout) ?
-            _ode_dual_compress(u0_T, p_flat) : nothing
-        cmp === nothing || return _ll_solve_compressed(
-            cache, prob, cmp..., reset, get_de_accessors_builder(get_de(model)), compiled;
-            eager = eager
+        return _ll_solve_template(
+            cache, prob, layout, u0_T, p_flat, events,
+            get_de_accessors_builder(get_de(model)), compiled, k, eager
         )
-        prob = remake(prob; u0 = u0_T, p = p_flat)
-        sol = _ll_ode_solve_baked(cache, prob, reset; eager = eager)
-        SciMLBase.successful_retcode(sol) || return _ll_drop_solve(sol.retcode)
-        return get_de_accessors_builder(get_de(model))(sol, compiled)
     end
     # Crossing (time-to-event) models: solver-native event detection. The crossing
     # level depends on θ, so the event callback is rebuilt each solve (not baked into
@@ -4831,12 +4838,47 @@ function _ll_solve_de(dm::DataModel, idx::Int, θ, η_ind, cache::_LLCache, pre)
             f!_use, u0_T, get_tspan(ind), p_flat; _ll_prob_kwargs(cbset, saveat_use, get_tstops(ind))...
         )
         sol = _ll_ode_solve_baked(cache, prob, _CrossingReset((r,), [fired], (tinit,), events); eager = eager)
-        SciMLBase.successful_retcode(sol) || return _ll_drop_solve(sol.retcode)
+        SciMLBase.successful_retcode(sol) || return _ll_failed(k, sol.retcode)
         acc = get_de_accessors_builder(get_de(model))(sol, compiled)
-        return merge(acc, NamedTuple{(spec.name,)}((_crossing_capped(r[], tinit),)))
+        return k(merge(acc, NamedTuple{(spec.name,)}((_crossing_capped(r[], tinit),))))
     end
-    # General path: every crossing gets an event callback; a :rootval is 0 when its
-    # callback fired by the horizon, else the shortfall read off the solution there.
+    return _ll_solve_de_crossings(
+        cache, model, compiled, ind, θ, pre, crossings, f!_use, u0_T, p_flat, cb,
+        saveat_use, events, eager, T, k
+    )
+end
+
+# `sol` is a small union of closed-form solution types: split here, so each branch hands
+# its concrete accessors to `k` instead of merging them into one boxed value.
+@noinline _ll_accessors_then(k::K, builder, sol, compiled) where {K} = k(builder(sol, compiled))
+
+# Template solve of `_ll_solve_de` behind a function barrier: templates are cached in a
+# `Vector{Any}` (their type is known only once built), so `prob` is concrete only here.
+function _ll_solve_template(
+        cache::_LLCache, prob, layout, u0_T, p_flat, events, builder, compiled,
+        k::K, eager::Bool
+    ) where {K}
+    reset = events === nothing ? nothing :
+        _CrossingReset((), Base.RefValue{Bool}[], (), events)
+    cmp = cache.dual_compress && _layout_dual_free(layout) ?
+        _ode_dual_compress(u0_T, p_flat) : nothing
+    cmp === nothing || return _ll_solve_compressed(
+        cache, prob, cmp..., reset, builder, compiled, k; eager = eager
+    )
+    sol = _ll_ode_solve_baked(cache, remake(prob; u0 = u0_T, p = p_flat), reset; eager = eager)
+    SciMLBase.successful_retcode(sol) || return _ll_failed(k, sol.retcode)
+    return k(builder(sol, compiled))
+end
+
+# General path: every crossing gets an event callback; a :rootval is 0 when its
+# callback fired by the horizon, else the shortfall read off the solution there.
+# Kept out of `_ll_solve_de`: its generator would capture `sol` and box it there.
+function _ll_solve_de_crossings(
+        cache::_LLCache, model, compiled, ind, θ, pre, crossings, f!_use, u0_T, p_flat,
+        cb, saveat_use, events, eager::Bool, ::Type{T}, cont::K
+    ) where {T, K}
+    state_names = get_de_states(get_de(model))
+    n_cross = length(crossings)
     sidxs = Vector{Int}(undef, n_cross)
     thr = Vector{Any}(undef, n_cross)
     time_refs = Vector{Any}(undef, n_cross)
@@ -4883,7 +4925,7 @@ function _ll_solve_de(dm::DataModel, idx::Int, θ, η_ind, cache::_LLCache, pre)
         cache, prob, _CrossingReset(reset_refs, reset_fireds, reset_tinits, events);
         eager = eager
     )
-    SciMLBase.successful_retcode(sol) || return _ll_drop_solve(sol.retcode)
+    SciMLBase.successful_retcode(sol) || return _ll_failed(cont, sol.retcode)
     acc = get_de_accessors_builder(get_de(model))(sol, compiled)
     cross_nt = NamedTuple{Tuple(crossings[k].name for k in 1:n_cross)}(
         Tuple(
@@ -4891,7 +4933,7 @@ function _ll_solve_de(dm::DataModel, idx::Int, θ, η_ind, cache::_LLCache, pre)
                 _crossing_rootval(sol, sidxs[k], thr[k], _crossing_horizon(crossings[k], tend), time_refs[k][]) for k in 1:n_cross
         )
     )
-    return merge(acc, cross_nt)
+    return cont(merge(acc, cross_nt))
 end
 
 # Every estimator's likelihood routes through here, so this is the one place that turns a
@@ -4919,23 +4961,40 @@ end
 # The comment sits here so the wrapper keeps its line numbers (they enter its compiled code).
 
 function __loglikelihood_individual(dm::DataModel, idx::Int, θ, η_ind, cache::_LLCache)
+    if η_ind isa NamedTuple
+        η_ind = ComponentArray(η_ind)
+    end
+    model = get_model(dm)
+    get_de(model) === nothing &&
+        return _ll_individual_rows(dm, idx, θ, η_ind, cache, nothing, nothing)
+    pre = calculate_prede(model, θ, η_ind, get_const_cov(get_individuals(dm)[idx]))
+    # The rows run as the solve's continuation, where the accessors are concrete.
+    return _ll_solve_de(dm, idx, θ, η_ind, cache, pre, _LLRowsK(dm, idx, θ, η_ind, cache, pre))
+end
+
+# Row part of the individual log-likelihood, given the DE accessors (`nothing` without a
+# DE) and the preDE values (`nothing`: computed here when needed).
+struct _LLRowsK{D, TH, E, C, P}
+    dm::D
+    idx::Int
+    θ::TH
+    η::E
+    cache::C
+    pre::P
+end
+(k::_LLRowsK)(sol_accessors) =
+    _ll_individual_rows(k.dm, k.idx, k.θ, k.η, k.cache, k.pre, sol_accessors)
+_ll_failed_value(k::_LLRowsK) = convert(promote_type(eltype(k.θ), eltype(k.η)), -Inf)
+
+function _ll_individual_rows(
+        dm::DataModel, idx::Int, θ, η_ind, cache::_LLCache, pre, sol_accessors
+    )
     model = get_model(dm)
     ind = get_individuals(dm)[idx]
     obs_rows = get_obs_rows(get_row_groups(dm))[idx]
     const_cov = get_const_cov(ind)
     obs_series = get_obs(get_series(ind))
     vary_cache = cache.vary_cache === nothing ? nothing : cache.vary_cache[idx]
-    if η_ind isa NamedTuple
-        η_ind = ComponentArray(η_ind)
-    end
-
-    sol_accessors = nothing
-    pre = nothing
-    if get_de(model) !== nothing
-        pre = calculate_prede(model, θ, η_ind, const_cov)
-        sol_accessors = _ll_solve_de(dm, idx, θ, η_ind, cache, pre)
-        sol_accessors === nothing && return -Inf
-    end
 
     # Rowwise-varying random effects (multiple RE levels within one individual;
     # only possible for non-DE models) need a per-row η and keep the original
@@ -4959,8 +5018,7 @@ function __loglikelihood_individual(dm::DataModel, idx::Int, θ, η_ind, cache::
         )
     sol_acc = sol_accessors === nothing ? NamedTuple() : sol_accessors
     T_el = promote_type(eltype(θ), eltype(η_ind))
-    # For ODE models the per-row `obs` is inferred `Any` (the preDE/formula RGFs and
-    # `_ll_solve_de`'s `Union{Nothing,NamedTuple}` accessors are not inferrable), so
+    # Where the per-row `obs` is not inferred (e.g. accessors of a crossing model),
     # `_ll_rows_obs` returns `Any`. The value is always a real scalar of type `T_el`;
     # `convert` pins the return so `_loglikelihood_individual` (and `_laplace_logf_batch`)
     # is concrete and callers stop boxing the likelihood. `convert` (not a `::T_el`
@@ -5552,7 +5610,8 @@ function _build_fit_saveat_cache(dm::DataModel, force_saveat::Bool)
             out[i] = get_saveat(ind)
         end
     end
-    return out
+    # narrow to the common grid type so `_ll_saveat` infers concretely
+    return map(identity, out)
 end
 
 """
