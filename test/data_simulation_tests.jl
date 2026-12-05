@@ -146,6 +146,32 @@ end
     @test_throws TypeError simulate_data_model(dm; rng = 1)
 end
 
+@testset "simulate_data random_effects and noise keywords" begin
+    df = DataFrame(ID = repeat(1:3; inner = 2), t = repeat([0.0, 1.0], 3), y = zeros(6))
+    dm = DataModel(sim_exp_re_model, df; primary_id = :ID, time_col = :t)
+    sim = simulate_data(dm; rng = MersenneTwister(5))
+
+    # Supplied RE keep the rng stream: same seed reproduces the observations.
+    @test isequal(simulate_data(dm; rng = MersenneTwister(5), random_effects = sim), sim)
+    η_lv = Dict(id => sim.η[findfirst(==(id), sim.ID)] for id in 1:3)
+    @test isequal(simulate_data(dm; rng = MersenneTwister(5), random_effects = (; η = η_lv)), sim)
+
+    # Noise-free: mean of Normal(exp(a + η), σ) at the supplied η.
+    sim_mean = simulate_data(dm; random_effects = sim, noise = false)
+    @test sim_mean.η == sim.η
+    @test sim_mean.y == exp.(0.3 .+ sim.η)
+    @test get_df(simulate_data_model(dm; random_effects = sim, noise = false)).y == sim_mean.y
+
+    @test_throws ErrorException simulate_data(dm; random_effects = select(sim, Not(:η)))
+    @test_throws ErrorException simulate_data(dm; random_effects = sim[sim.ID .!= 2, :])
+    @test_throws ErrorException simulate_data(dm; random_effects = (; η = Dict(1 => [0.1, 0.2], 2 => 0.0, 3 => 0.0)))
+    @test_throws ErrorException simulate_data(dm; random_effects = (; η = Dict(1 => 0.1, 2 => 0.0)))
+    @test_throws ErrorException simulate_data(dm; random_effects = (; ζ = Dict(1 => 0.1)))
+    bad = copy(sim)
+    bad.η[1] = 9.0
+    @test_throws ErrorException simulate_data(dm; random_effects = bad)
+end
+
 @testset "simulate_data complex model (NN/SoftTree/NPF, multi-RE, helpers)" begin
     chain = Chain(Dense(2, 3, tanh), Dense(3, 1))
 
@@ -263,6 +289,15 @@ end
     @test length(unique(sim.η_id[sim.ID .== 1])) == 1
     @test length(unique(sim.η_site[sim.SITE .== :A])) == 1
     @test any(sim.y .!= df.y)
+
+    @test isequal(simulate_data(dm; rng = MersenneTwister(11), random_effects = sim), sim)
+    sim_mean = simulate_data(dm; random_effects = sim, noise = false)
+    re = (;
+        η_id = Dict(1 => sim.η_id[1], 2 => sim.η_id[3]),
+        η_site = Dict(:A => sim.η_site[1], :B => sim.η_site[3]),
+    )
+    fitted = get_residuals(dm; constants_re = re, residuals = [:raw]).fitted
+    @test sim_mean.y ≈ fitted rtol = 1.0e-6
 end
 
 @testset "simulate_data ODE (NN/SoftTree/Spline, multi-RE)" begin
@@ -551,6 +586,12 @@ end
 
     @test all(path -> all(diff(path) .>= 0), paths)
     @test any(path -> any(==(3), path), paths)
+
+    # noise = false is E[y] over the hidden-state path; compare with the path average.
+    sim_mean = simulate_data(dm; noise = false)
+    ey = sim_mean.y[sim_mean.ID .== 1]
+    @test all(id -> sim_mean.y[sim_mean.ID .== id] == ey, 2:n_id)
+    @test ey ≈ [mean(path[k] for path in paths) for k in 1:n_t] atol = 0.25
 end
 
 @testset "simulate_data propagates continuous-time HMM hidden states forward" begin
