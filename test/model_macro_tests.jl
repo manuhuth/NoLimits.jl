@@ -7,6 +7,7 @@ using DataFrames
 const _NL404_FEATS = [0.1, 0.2]
 const _NL467_LOCAL_CALL = identity
 const _NL467_INITIAL_VALUE = 2.0
+const A533 = 50.0   # shares a state name in "Model macro validation"
 
 @testset "Model macro wiring (no DE)" begin
     model = @Model begin
@@ -535,6 +536,47 @@ end
         end
         @formulas begin
             obs ~ Normal(eta, sig)
+        end
+    end
+
+    # A state name on these right-hand sides bound to the same-named caller global `A533` (#533).
+    @test_throws "@initialDE: the right-hand side of `B533` references the DE state A533" @Model begin
+        @fixedEffects begin
+            k = RealNumber(0.4; scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @DifferentialEquation begin
+            D(A533) ~ -k * A533
+            D(B533) ~ -k * B533
+        end
+        @initialDE begin
+            A533 = 2.0
+            B533 = A533 + 1.0
+        end
+        @formulas begin
+            obs ~ Normal(B533(t), 1.0)
+        end
+    end
+    @test_throws "@preDifferentialEquation: the right-hand side of `kk` references the DE state A533" @Model begin
+        @fixedEffects begin
+            k = RealNumber(0.4; scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @preDifferentialEquation begin
+            kk = k * A533 / 50
+        end
+        @DifferentialEquation begin
+            D(A533) ~ -kk * A533
+        end
+        @initialDE begin
+            A533 = 2.0
+        end
+        @formulas begin
+            obs ~ Normal(A533(t), 1.0)
         end
     end
 end

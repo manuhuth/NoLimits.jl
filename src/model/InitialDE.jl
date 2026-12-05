@@ -84,6 +84,9 @@ pre-DE variables, model functions, and helper functions, and (when the name is n
 these) global constants of the module the block is written in, e.g.
 `x = zeros(NSTATE)` with `const NSTATE = 4`. A function name NoLimits also sees, but which
 that module defines differently (its own `norm`), calls the module's function.
+A DE state name on a right-hand side, including another initial value of the block
+(`B = A + 1.0`), is rejected by `@Model`, also when the calling module has a global of
+that name.
 
 The values are concatenated, in `@DifferentialEquation` state order, into the one flat
 initial state vector the solver integrates.

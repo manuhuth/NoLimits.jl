@@ -181,6 +181,11 @@ This release changes the plotting API without deprecation paths:
   constant names; `laplace_marginal_gradient` accepts `scale` as a String, as
   `objective_and_gradient` does.
 
+- `@Model` rejects a DE state name on the right-hand side of `@initialDE` or
+  `@preDifferentialEquation` (#533). Such a name bound to a same-named global of the
+  calling module (`B = A + 1.0` used the script's `A`), and without such a global the
+  `@preDifferentialEquation` case failed only at evaluation.
+
 ## v0.3.0
 
 ### Breaking
