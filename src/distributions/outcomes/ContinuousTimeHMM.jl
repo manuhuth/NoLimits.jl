@@ -230,12 +230,15 @@ end
 # `expv` takes a number of Taylor substeps proportional to ‖QΔt‖, so extreme rates made a
 # single propagation run for minutes (#371). Past the equilibrium threshold (and when the
 # stationary shortcut does not apply) use Padé scaling and squaring of exp(QᵀΔt), whose
-# cost grows with log2‖QΔt‖. Below the threshold `expv` is used unchanged.
+# cost grows with log2‖QΔt‖. Below the threshold `expv` is used unchanged, except under
+# Enzyme: forward mode with runtime activity returned wrong derivatives through the BLAS
+# calls inside `expv` (#539), so Enzyme always differentiates the BLAS-free Padé path.
 function _ct_hmm_expv(Q::AbstractMatrix, p0::AbstractVector, Δt::Real, max_exit_dt::Real)
     (isfinite(max_exit_dt) && all(x -> isfinite(_ct_hmm_primal(x)), Q)) || throw(
         DomainError(max_exit_dt, "CT-HMM propagation needs finite rates × Δt.")
     )
-    max_exit_dt > _CT_HMM_EQUIL_THRESHOLD || return expv(Δt, transpose(Q), p0)
+    (max_exit_dt > _CT_HMM_EQUIL_THRESHOLD || _nl_within_enzyme(nothing)) ||
+        return expv(Δt, transpose(Q), p0)
     n = size(Q, 1)
     E = _matexp_pade([Q[j, i] * Δt for i in 1:n, j in 1:n])   # exp(QᵀΔt), no BLAS
     p = zeros(promote_type(eltype(E), eltype(p0)), n)

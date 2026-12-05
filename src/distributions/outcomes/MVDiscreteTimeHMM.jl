@@ -100,7 +100,7 @@ Marginal prior probabilities of the hidden states at the current observation
 time, propagated one step from `hmm.initial_dist` via `hmm.transition_matrix`.
 """
 function probabilities_hidden_states(hmm::MVDiscreteTimeDiscreteStatesHMM)
-    p = transpose(hmm.transition_matrix) * hmm.initial_dist.p
+    p = _hmm_propagate_dt(hmm.transition_matrix, hmm.initial_dist.p)
     return p ./ sum(p)
 end
 
@@ -116,7 +116,7 @@ function posterior_hidden_states(hmm::MVDiscreteTimeDiscreteStatesHMM, y::Abstra
     # bit-identical). `map` over the emission tuple also replaces the runtime
     # `emission_dists[k]` indexing, which dispatched dynamically whenever the
     # per-state emissions have heterogeneous types.
-    p = transpose(hmm.transition_matrix) * hmm.initial_dist.p
+    p = _hmm_propagate_dt(hmm.transition_matrix, hmm.initial_dist.p)
     s = sum(p)
     dists = hmm.emission_dists
     pt = _hmm_probs_tuple(p, dists)
@@ -132,7 +132,7 @@ end
 function Distributions.logpdf(hmm::MVDiscreteTimeDiscreteStatesHMM, y::AbstractVector)
     _mv_check_obs_length(hmm, y)
     # Tuple-fused per-state terms (see posterior_hidden_states) — bit-identical.
-    p = transpose(hmm.transition_matrix) * hmm.initial_dist.p
+    p = _hmm_propagate_dt(hmm.transition_matrix, hmm.initial_dist.p)
     s = sum(p)
     dists = hmm.emission_dists
     pt = _hmm_probs_tuple(p, dists)
@@ -153,7 +153,7 @@ function _hmm_logpdf_and_posterior(
         y::AbstractVector
     )
     _mv_check_obs_length(hmm, y)
-    p = transpose(hmm.transition_matrix) * hmm.initial_dist.p
+    p = _hmm_propagate_dt(hmm.transition_matrix, hmm.initial_dist.p)
     s = sum(p)
     dists = hmm.emission_dists
     pt = _hmm_probs_tuple(p, dists)

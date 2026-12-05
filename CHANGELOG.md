@@ -189,6 +189,12 @@ This release changes the plotting API without deprecation paths:
   mode no longer aborts the process on such rows. Values and ForwardDiff derivatives are
   unchanged (#527).
 
+- Enzyme forward mode with runtime activity returned HMM log-likelihood gradients shifted
+  by a constant. The hidden-state propagation no longer calls BLAS where Enzyme
+  differentiates it: the discrete-time HMM and Markov families use a loop for `Pᵀp`, and
+  the continuous-time families use the Padé path instead of `expv` while Enzyme
+  differentiates. Outside Enzyme the continuous-time propagation is unchanged (#539).
+
 ## v0.3.0
 
 ### Breaking

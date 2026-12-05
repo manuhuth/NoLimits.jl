@@ -23,6 +23,21 @@ using Distributions
     return m + log(s)
 end
 
+# One discrete-time step Mᵀp as a plain loop. Enzyme forward mode with runtime activity
+# returned wrong derivatives through the BLAS product `transpose(M) * p` (#539).
+function _hmm_propagate_dt(M::AbstractMatrix, p::AbstractVector)
+    T = promote_type(eltype(M), eltype(p))
+    out = Vector{T}(undef, size(M, 2))
+    @inbounds for j in axes(M, 2)
+        acc = zero(T)
+        for i in axes(M, 1)
+            acc += M[i, j] * p[i]
+        end
+        out[j] = acc
+    end
+    return out
+end
+
 # Static-length view of a state-probability vector, sized by the (type-level)
 # number of emission distributions: lets logpdf/posterior fuse their per-state
 # work into tuple operations without allocating intermediate vectors.
@@ -37,7 +52,7 @@ end
 # `posterior_hidden_states`; they specialise this accessor to propagate ONCE and
 # reuse it for both, using the EXACT per-state ops of the two methods (bit-identical
 # values). The generic fallback below just calls both — correct for every family;
-# the discrete-time families inline `transpose(M)*p` and so share nothing, gaining
+# the discrete-time families inline `_hmm_propagate_dt` and so share nothing, gaining
 # nothing from a specialisation but losing nothing from the fallback. Specialisations
 # live in the CT family files (ContinuousTimeHMM / MVContinuousTimeHMM /
 # ContinuousTimeObservedStatesMarkovModel / CoarsedObservedStatesMarkoModel).
