@@ -594,7 +594,8 @@ function _build_ebe_eta(dm::DataModel, θu::ComponentArray, ll_cache; maxiters::
             etas[i] = ComponentArray(sol.u, axs)
             f_sol = sol.objective  # = -(joint log-density at EBE)
             joint_score += isfinite(f_sol) ? _ind_weight(dm, i) * -f_sol : -Inf
-        catch
+        catch err
+            err isa InterruptException && rethrow()
             # A failed EBE must not score better than a valid (negative) joint density,
             # and a partial sum must not be compared against complete ones (#226).
             etas[i] = η0_i
@@ -671,7 +672,8 @@ _multistart_sign(::Union{SAEM, MCEM, VI}) = -1
 function _multistart_score(res::FitResult)
     obj = try
         get_objective(res)
-    catch
+    catch err
+        err isa InterruptException && rethrow()
         NaN
     end
     return isfinite(obj) ? _multistart_sign(get_method(res)) * obj : Inf
@@ -809,7 +811,7 @@ function fit_model(ms::Multistart, dm::DataModel, method::FittingMethod, args...
     fit_p = progress ?
         Progress(n_starts; desc = "Multistart fitting:  ", showspeed = true) : nothing
 
-    # An interrupt stops the whole run; under threads the starts already running finish.
+    # An interrupt inside a start stops the run; under threads the other running starts finish.
     interrupted = Threads.Atomic{Bool}(false)
     function run_one(i)
         interrupted[] && return nothing

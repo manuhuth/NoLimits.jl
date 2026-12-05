@@ -645,6 +645,10 @@ end
     @test haskey(re, :η_site)
 end
 
+const _MS_INTR_ON = Ref(false)
+const _MS_INTR_CALLS = Ref(0)
+_ms_intr_hook(x) = _MS_INTR_ON[] && (_MS_INTR_CALLS[] += 1) == 1 ? throw(InterruptException()) : x
+
 @testset "Multistart EBE screening (random effects)" begin
     # Moved from coverage_gap_tests.jl (path coverage for screening = :ebe).
     ms = NoLimits.Multistart(
@@ -667,6 +671,34 @@ end
     scr(s) = NoLimits._multistart_screen(dm, cands, 2, (), NamedTuple(), EnsembleSerial(), s, 3; progress = false)[2]
     @test scr(:ebe) == scr(:prior_mean)
     @test all(!iszero, scr(:ebe))
+
+    # An interrupt in an EBE solve leaves the screen instead of scoring the candidate -Inf.
+    model_i = @Model begin
+        @covariates begin
+            t = Covariate()
+        end
+        @fixedEffects begin
+            a = RealNumber(0.2)
+            σ = RealNumber(0.5, scale = :log)
+        end
+        @randomEffects begin
+            η = RandomEffect(Normal(0.0, 0.5); column = :ID)
+        end
+        @formulas begin
+            y ~ Normal(_ms_intr_hook(a) + η, σ)
+        end
+    end
+    dm_i = DataModel(model_i, fx_re_df(); primary_id = :ID, time_col = :t)
+    cands_i = NoLimits._multistart_initials(
+        dm_i, NoLimits.Multistart(dists = (; a = Normal(0.0, 1.0)), n_draws_requested = 4, n_draws_used = 2)
+    )
+    _MS_INTR_CALLS[] = 0
+    _MS_INTR_ON[] = true
+    @test_throws InterruptException NoLimits._multistart_screen(
+        dm_i, cands_i, 2, (), NamedTuple(), EnsembleSerial(), :ebe, 3; progress = false
+    )
+    _MS_INTR_ON[] = false
+    @test _MS_INTR_CALLS[] == 1
 end
 
 # Post-processing used to throw a raw MethodError on a MultistartFitResult because only a
