@@ -181,6 +181,9 @@ This release changes the plotting API without deprecation paths:
 - `Multistart(serialization = ...)` raises an `ArgumentError` for ensembles other than
   `EnsembleSerial()` and `EnsembleThreads()`, as `fit_model` does (#531); they used to
   run the starts serially without notice.
+- `SAEM(adtype = AutoEnzyme())` raises an `ArgumentError` at fit time when the M-step
+  optimizes parameters numerically, instead of an internal Enzyme error (#527).
+  Fits whose parameters all have closed-form updates keep working with Enzyme.
 
 ## v0.3.0
 

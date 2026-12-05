@@ -271,6 +271,17 @@ end
     r_en = fit_model(dm, mcem(NoLimits.Optimization.AutoEnzyme()); rng = Xoshiro(7), serialization = ser)
     # the M-step optimizer stops at slightly different points with the two gradients
     @test est(r_en) ≈ est(r_fd) rtol = 1.0e-2
+
+    # SAEM refuses Enzyme when its M-step is numeric (here a and g) and keeps working
+    # when every free parameter has a closed-form update (a and g held constant) (#527).
+    saem(adt) = NoLimits.SAEM(; adtype = adt, maxiters = 3, progress = false, louis = false)
+    @test_throws ArgumentError fit_model(
+        dm, saem(NoLimits.Optimization.AutoEnzyme()); rng = Xoshiro(7), serialization = ser
+    )
+    cst = (; a = 0.5, g = 0.2)
+    s_fd = fit_model(dm, saem(NoLimits.Optimization.AutoForwardDiff()); constants = cst, rng = Xoshiro(7), serialization = ser)
+    s_en = fit_model(dm, saem(NoLimits.Optimization.AutoEnzyme()); constants = cst, rng = Xoshiro(7), serialization = ser)
+    @test est(s_en) == est(s_fd)
 end
 
 

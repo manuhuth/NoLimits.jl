@@ -524,7 +524,9 @@ that `Laplace`/`FOCEI`/`GHQuadrature` maximize.
   and convergence tolerances (max-norm gradient < 1e-4, relative function improvement
   < 1e-6) appropriate for the approximate M-step in SAEM — tight convergence is
   unnecessary since the SA step-size γ already limits how far θ moves.
-- `adtype`: AD backend for the M-step. Defaults to `AutoForwardDiff()`.
+- `adtype`: AD backend for the M-step. Defaults to `AutoForwardDiff()`. `AutoEnzyme()` is
+  supported only when every free parameter has a closed-form update; when the M-step
+  optimizes parameters numerically, `fit_model` raises an `ArgumentError`.
 - `sampler`: Sampler for the E-step. Defaults to `SaemixMH()` (saemix-style 3-kernel MH,
   no Turing overhead). Pass `AdaptiveNoLimitsMH()` (native as well) or a Turing.jl sampler
   such as `MH()` or `NUTS()` (needs `import Turing`).
@@ -3817,19 +3819,11 @@ function _saem_collect_target_symbols!(out::Vector{Symbol}, target)
     return out
 end
 
-function _saem_log_closed_form_plan(
-        requested_mode::Symbol,
-        effective_mode::Symbol,
-        elig,
-        re_cov_params::NamedTuple,
-        re_mean_params::NamedTuple,
-        resid_var_param,
-        hmm_emission_params::NamedTuple,
-        has_custom_closed_form::Bool,
-        base_free_names::Vector{Symbol},
-        q2_base_free_names::Vector{Symbol},
-        shared_excluded::Vector{Symbol} = Symbol[];
-        label::String = "SAEM"
+# Free parameters left to the numeric M-step (closed-form targets removed).
+function _saem_numeric_mstep_names(
+        re_cov_params::NamedTuple, re_mean_params::NamedTuple, resid_var_param,
+        hmm_emission_params::NamedTuple, has_custom_closed_form::Bool,
+        base_free_names::Vector{Symbol}
     )
     cf_syms = Symbol[]
     for v in values(re_cov_params)
@@ -3848,8 +3842,42 @@ function _saem_log_closed_form_plan(
     if has_custom_closed_form
         union!(cf_set, base_free_names)   # custom closed-form handles everything
     end
+    return [n for n in base_free_names if !(n in cf_set)]
+end
+
+# The numeric M-step differentiates its objective with `adtype`; under Enzyme that fails
+# with an internal error (#527), while a closed-form-only fit never differentiates.
+function _saem_check_enzyme_mstep(adtype, numeric_params::Vector{Symbol})
+    (adtype isa Optimization.AutoEnzyme && !isempty(numeric_params)) || return nothing
+    throw(
+        ArgumentError(
+            "SAEM does not support adtype = AutoEnzyme() when the M-step optimizes " *
+                "parameters numerically (here $(numeric_params)). Use AutoForwardDiff() " *
+                "(the default) or AutoFiniteDiff(), or a model whose parameters all have " *
+                "closed-form updates (see `builtin_stats`)."
+        )
+    )
+end
+
+function _saem_log_closed_form_plan(
+        requested_mode::Symbol,
+        effective_mode::Symbol,
+        elig,
+        re_cov_params::NamedTuple,
+        re_mean_params::NamedTuple,
+        resid_var_param,
+        hmm_emission_params::NamedTuple,
+        has_custom_closed_form::Bool,
+        base_free_names::Vector{Symbol},
+        q2_base_free_names::Vector{Symbol},
+        shared_excluded::Vector{Symbol} = Symbol[];
+        label::String = "SAEM"
+    )
+    numeric_params = _saem_numeric_mstep_names(
+        re_cov_params, re_mean_params, resid_var_param, hmm_emission_params,
+        has_custom_closed_form, base_free_names
+    )
     q2_set = Set(q2_base_free_names)
-    numeric_params = [n for n in base_free_names if !(n in cf_set)]
     q1_numeric = [n for n in numeric_params if n ∉ q2_set]
     q2_numeric = [n for n in numeric_params if n ∈ q2_set]
     if isempty(numeric_params)
@@ -4262,6 +4290,13 @@ function _fit_model(
         # whole Q2 set into the joint Q1 M-step (exact joint maximizer of Q + extra).
         Symbol[]
     end
+    _saem_check_enzyme_mstep(
+        method.adtype,
+        _saem_numeric_mstep_names(
+            re_cov_params, re_mean_params, resid_var_param, hmm_emission_params,
+            has_custom_closed_form, base_free_names
+        )
+    )
     _saem_log_closed_form_plan(
         method.saem.builtin_stats, builtin_stats_mode, builtin_cf_elig,
         re_cov_params, re_mean_params, resid_var_param, hmm_emission_params,

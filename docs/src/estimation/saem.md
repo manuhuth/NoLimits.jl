@@ -249,6 +249,10 @@ When the M-step is performed numerically (i.e., no closed-form update is provide
 
 SAEM uses the SciML [Optimization.jl](https://docs.sciml.ai/Optimization/stable/) interface for numerical M-step updates.
 
+- `adtype`
+  - AD backend that differentiates the numerical M-step objective. Default: `AutoForwardDiff()`.
+  - `AutoEnzyme()` is supported only when every free parameter has a closed-form update. When the M-step optimizes parameters numerically, `fit_model` raises an `ArgumentError` before the first iteration.
+
 ### Automatic Centering
 
 When a fixed effect and a random effect enter the model only through their sum, the likelihood is invariant under `a → a + δ`, `η → η - δ`, and plain SAEM moves slowly along this ridge. SAEM detects such pairs automatically and, after every M-step that is not skipped (γ > 0, and no RE annealing via `anneal_to_fixed` active), shifts the fixed effect by `γ·δ` and the stored random-effect samples by `-γ·δ`. Here `δ` is the mean over levels and chains of `η` minus its prior mean, weighted by the batch weights (levels with weight 0 are skipped), and `γ` is the current step size, so the shift does not carry one iteration's Monte Carlo noise into the fixed effect. The estimand is unchanged; only the iteration path changes. The detected pairs are reported in an `@info` message at the start of the fit. A fixed effect with a `penalty` or a finite user `lb`/`ub`, a random effect with levels pinned by `constants_re`, and any fit with an `extra_objective` are not centered.

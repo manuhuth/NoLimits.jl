@@ -403,6 +403,12 @@ end
     @test_throws ArgumentError NoLimits.MCEM(; atol_theta = -1.0)
     @test_throws ArgumentError NoLimits.MCEM(; sampler = 42)
     @test_throws ArgumentError NoLimits.MCEM_MCMC(; sampler = :mh)
+    # Enzyme with a numeric M-step is refused up front; closed-form-only fits pass (#527).
+    @test_throws ArgumentError NoLimits._saem_check_enzyme_mstep(
+        NoLimits.Optimization.AutoEnzyme(), [:b]
+    )
+    @test NoLimits._saem_check_enzyme_mstep(NoLimits.Optimization.AutoEnzyme(), Symbol[]) === nothing
+    @test NoLimits._saem_check_enzyme_mstep(NoLimits.Optimization.AutoForwardDiff(), [:b]) === nothing
     @test_logs (:warn, r"never move") SaemixMH(n_kern1 = 0, n_kern2 = 0, n_kern3 = 0)
 
     # The default line searches cap the first step, and every constructor keyword is
