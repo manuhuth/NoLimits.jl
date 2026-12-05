@@ -874,6 +874,29 @@ _default_rng() = Random.Xoshiro(_DEFAULT_RNG_SEED)
     return [Random.Xoshiro(seeds[i]) for i in 1:n]
 end
 
+# Seed of a batch's random stream: the stable hashes of its individuals' ID labels (sorted,
+# so independent of their order) combined with `master`. A batch keeps its stream when
+# individuals are reordered, renamed or added elsewhere in the data (#532).
+function _batch_stream_seed(dm::DataModel, info, master::UInt64)
+    hashes = getfield(dm, :payload).id_hashes
+    inds = get_inds(info)
+    h = master
+    if length(inds) == 1
+        h = _fnv1a(h, hashes[only(inds)])
+    else
+        for x in sort!([hashes[i] for i in inds])
+            h = _fnv1a(h, x)
+        end
+    end
+    return h
+end
+
+# One label-keyed RNG per batch, from one master seed drawn from `rng`.
+function _batch_label_rngs(rng::AbstractRNG, dm::DataModel, batch_infos::AbstractVector)
+    master = rand(rng, UInt64)
+    return [Random.Xoshiro(_batch_stream_seed(dm, info, master)) for info in batch_infos]
+end
+
 # Greedy work-pulling over items 1:n (`@threads :greedy` needs Julia 1.11). Calls
 # `f(k, c)` where `c` is the task's own cache/scratch slot. Which slot handles which item
 # is nondeterministic, so `f` must write results by `k` and callers reduce afterwards.

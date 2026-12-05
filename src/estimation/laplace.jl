@@ -2351,7 +2351,7 @@ function _laplace_get_bstar_impl!(
             ), total_inds, multistart.grad_tol
         ) : nothing
     θ_val = _laplace_floatize(θ)
-    batch_rngs = _laplace_thread_rngs(rng, length(batch_infos))
+    batch_rngs = _batch_label_rngs(rng, dm, batch_infos)
     use_threaded = serialization isa SciMLBase.EnsembleThreads ||
         ll_cache isa AbstractVector
     if use_threaded
@@ -3036,8 +3036,9 @@ the last evaluated θ.
 iterate (iteration count `state.iter`, `nothing` = never), per batch of random effects:
 1. `n_draw` Latin-hypercube draws from the random-effect prior at θ, the uniform
    coordinates mapped to `[u_min, 1 - u_min]` and through the quantile of each
-   coordinate's prior marginal (RNG `Xoshiro(seed + i)`, with `i` the index of the
-   individual in data order for a batch of one individual, else the batch index),
+   coordinate's prior marginal (RNG seeded by `seed` and a stable hash of the ID labels of
+   the batch's individuals, so a batch keeps its draws when individuals are reordered,
+   renamed or added elsewhere in the data),
 2. the inner objective at every draw,
 3. greedy selection by objective of up to `n_local` draws whose distance to the warm start
    and to every draw taken so far, scaled by the prior standard deviations, exceeds `d_min`,
@@ -3467,10 +3468,6 @@ function _laplace_thread_caches(dm::DataModel, ll_cache, nthreads::Int, ebe::_La
     return caches
 end
 
-@inline function _laplace_thread_rngs(rng::AbstractRNG, nthreads::Int)
-    return _spawn_child_rngs(rng, nthreads)
-end
-
 # One batch term of the objective and gradient: the block-arrow path (block_arrow.jl) for a
 # structured batch at a Float64 θ with the one-pass trace gradient, the dense one otherwise.
 function _laplace_grad_term(
@@ -3611,7 +3608,7 @@ function _laplace_objective_and_grad_impl(
     infT = convert(eltype(θ), Inf)
     grad = zeros(eltype(θ), length(θ))
     axs = getaxes(θ)
-    batch_rngs = _laplace_thread_rngs(rng, length(batch_infos))
+    batch_rngs = _batch_label_rngs(rng, dm, batch_infos)
     if serialization isa SciMLBase.EnsembleThreads
         nthreads = Threads.maxthreadid()
         caches = _laplace_thread_caches(dm, ll_cache, nthreads, ebe_cache)
@@ -3914,12 +3911,9 @@ function _laplace_prior_marginals(dm::DataModel, batch_info::REBatchInfo, θ, ca
     return out
 end
 
-# RNG of the multistart draws of batch `bi`: seeded by the individual's index in data order
-# for a batch of one individual, else by the batch index.
-function _aws_rng(ws::AcceptedWarmStarts, info::REBatchInfo, bi::Int)
-    inds = get_inds(info)
-    return Random.Xoshiro(ws.seed + (length(inds) == 1 ? first(inds) : bi))
-end
+# RNG of the multistart draws of a batch: keyed by its individuals' ID labels (#532).
+_aws_rng(ws::AcceptedWarmStarts, dm::DataModel, info::REBatchInfo) =
+    Random.Xoshiro(_batch_stream_seed(dm, info, ws.seed % UInt64))
 
 # Latin-hypercube draws from the prior marginals `margs`: per coordinate one point per
 # stratum ((i - 1) / n, i / n], strata in random order, mapped to [u_min, 1 - u_min] and
@@ -3968,7 +3962,7 @@ function _laplace_accepted_multistart_batch!(
     f_warm = logf(b_warm)
     isfinite(f_warm) || (f_warm = -Inf)
     # 1. stratified prior draws
-    draws = _aws_draws(_aws_rng(ws, info, bi), margs, ws.n_draw, ws.u_min)
+    draws = _aws_draws(_aws_rng(ws, dm, info), margs, ws.n_draw, ws.u_min)
     # 2. pre-screen; 3. greedy selection of distant draws by objective
     J = [(f = logf(b); isfinite(f) ? -f : Inf) for b in draws]
     starts = [

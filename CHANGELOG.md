@@ -169,6 +169,13 @@ This release changes the plotting API without deprecation paths:
   configurations; the adaptive GHQ rule for bounded random effects forms its nodes in
   place. Values are unchanged.
 
+- The empirical-Bayes multistart of `Laplace`/`FOCEI` (and the draws of
+  `AcceptedWarmStarts`) seeds each batch's random stream from the master `rng` (or `seed`)
+  and a stable hash of the ID labels of the batch's individuals, instead of the batch's
+  position in the data (#532). A batch keeps its stream when other individuals are
+  reordered, renamed, added or removed. Seeded results in which the multistart runs
+  change once.
+
 ## v0.3.0
 
 ### Breaking

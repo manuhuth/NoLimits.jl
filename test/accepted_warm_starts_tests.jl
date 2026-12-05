@@ -10,7 +10,7 @@ using SciMLBase
 
 # Two inner modes: y ~ N(η², 0.1) with y = 4 gives η ≈ ±2. With η ~ N(μ, 1) and μ > 0 the
 # positive mode is the better one; μ < 0 makes the negative mode the better one.
-function _aws_dm()
+function _aws_dm(df = DataFrame(ID = [1, 2], t = [0.0, 0.0], y = [4.0, 4.0]))
     model = @Model begin
         @fixedEffects begin
             μ = RealNumber(0.5)
@@ -25,7 +25,6 @@ function _aws_dm()
             y ~ Normal(η^2, 0.1)
         end
     end
-    df = DataFrame(ID = [1, 2], t = [0.0, 0.0], y = [4.0, 4.0])
     return DataModel(model, df; primary_id = :ID, time_col = :t)
 end
 
@@ -131,18 +130,22 @@ end
         # refresh = false: stale values are intended, no :refresh and no warning
         cb = NoLimits._AcceptedWarmCallback(_ -> true, false, nothing, "FOCEI", false)
         @test (@test_logs cb(st, 0.0)) === false
-        # seed = seed + individual index (data order) for one-individual batches
+        # streams keyed by seed and ID label, not by data position (#532)
         s = _aws_setup(dm, true)
         ws7 = AcceptedWarmStarts(; seed = 7)
-        for (bi, info) in enumerate(s.binfos)
-            @test rand(NoLimits._aws_rng(ws7, info, bi)) == rand(Random.Xoshiro(7 + only(info.inds)))
+        labels = Dict(v => k for (k, v) in dm.id_index)
+        for info in s.binfos
+            h = NoLimits._fnv1a(UInt64(7), NoLimits._id_label_hash(labels[only(info.inds)]))
+            @test rand(NoLimits._aws_rng(ws7, dm, info)) == rand(Random.Xoshiro(h))
         end
         # initial multistart: with μ = 0 the default start η = 0 is a stationary point of
-        # the log-joint, the inner solve stays there; the multistart finds a mode at |η| ≈ 2
+        # the log-joint, the inner solve stays there; the multistart finds a mode at |η| ≈ 2.
+        # d_min = 1: with the default 2 prior sd a batch keeps a draw only if one of its 25
+        # draws lies beyond |η| = 2, which depends on the stream (#532).
         s0 = _aws_setup(dm, true)
         s0.obj(0.0)
         @test all(b -> abs(b[1]) < 1.0e-6, s0.cache.bstar_cache.b_star)
-        wsi = AcceptedWarmStarts(; initial_multistart = true)
+        wsi = AcceptedWarmStarts(; initial_multistart = true, d_min = 1.0)
         @test NoLimits._laplace_accepted_multistart!(
             s0.cache, dm, s0.binfos, ComponentArray(μ = 0.0), s0.cc, s0.llc, s0.inner, wsi;
             from_default = true
@@ -234,5 +237,30 @@ end
         @test isfinite(vLn) && isfinite(vFn)
         @test vLn ≈ -19.10298 rtol = 1.0e-4    # best mode by an independent multistart Newton
         @test vFn ≈ vLn rtol = 0.01
+    end
+
+    @testset "EB multistart streams keyed by ID label (#532)" begin
+        # stable label hash: FNV-1a (64 bit) of the label's string form
+        @test NoLimits._id_label_hash("") == 0xcbf29ce484222325
+        @test NoLimits._id_label_hash("a") == 0xaf63dc4c8601ec8c
+        @test NoLimits._id_label_hash("foobar") == 0x85944171f73967e8
+        @test NoLimits._id_label_hash(:foobar) == NoLimits._id_label_hash("foobar")
+        # μ = 0: the multistart picks +2 or -2 by its draws. Renaming "i" to "a" (and reversing
+        # the rows) moves every other individual in the sorted ID order; their modes stay.
+        labs = ["b", "c", "d", "e", "f", "g", "h", "i"]
+        dm1 = _aws_dm(DataFrame(ID = labs, t = zeros(8), y = fill(4.0, 8)))
+        dm2 = _aws_dm(
+            DataFrame(ID = reverse(vcat(labs[1:7], ["a"])), t = zeros(8), y = fill(4.0, 8))
+        )
+        θ = ComponentArray(μ = 0.0)
+        function modes(d)
+            bst = NoLimits.empirical_bayes(d, θ; serialization = SciMLBase.EnsembleSerial())
+            _, infos, _ = NoLimits._build_re_batch_infos(d, NamedTuple())
+            lab = Dict(v => k for (k, v) in d.id_index)
+            return Dict(lab[only(infos[b].inds)] => bst[b] for b in eachindex(infos))
+        end
+        m1, m2 = modes(dm1), modes(dm2)
+        @test all(l -> abs(abs(m1[l][1]) - 2) < 0.1, labs)
+        @test all(l -> m1[l] == m2[l], labs[1:7])
     end
 end
