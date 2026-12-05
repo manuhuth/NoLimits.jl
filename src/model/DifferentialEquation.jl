@@ -694,6 +694,19 @@ end
 @inline (a::DESignalAccessor)(t) = a.f(a.sol, a.pc, t)
 @inline _de_query_clamped(acc::DESignalAccessor, t) = acc(_de_clamp_time(acc.sol, t))
 
+# Accessor that records the latest time a formula requests directly (parameter-dependent
+# times; `_de_query_clamped` calls are not recorded) and answers with the clamped value.
+# Used to size the span of plotting, prediction and simulation solves (#533).
+struct _DETimeRecorder{A}
+    acc::A
+    tmax::Base.RefValue{Float64}
+end
+@inline function (r::_DETimeRecorder)(t)
+    r.tmax[] = max(r.tmax[], Float64(_primal(t)))
+    return r.acc(_de_clamp_time(r.acc.sol, t))
+end
+@inline _de_query_clamped(r::_DETimeRecorder, t) = _de_query_clamped(r.acc, t)
+
 # Callable struct instead of a gensym'd closure over `signal_fns`: two byte-identical
 # `@DifferentialEquation` blocks must produce the same type regardless of the module
 # they expand in (issue #327). `names` lists states then signals.

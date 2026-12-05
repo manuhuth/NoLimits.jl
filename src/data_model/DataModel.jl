@@ -1203,6 +1203,35 @@ function _formula_time_queries(model, state_names, signal_names, cov)
     return out
 end
 
+function _has_param_time_call(ex, name_set, vc_syms, known, excl)
+    ex isa Expr || return false
+    if ex.head == :call && ex.args[1] isa Symbol && ex.args[1] in name_set && length(ex.args) == 2
+        arg = ex.args[2]
+        # the same selection as `_formulas_replace_state_calls`, minus the known times
+        arg !== :t && (_formulas_arg_uses_time(arg) || (arg isa Symbol && arg in vc_syms)) &&
+            !_formula_time_known(arg, known, excl) && return true
+    end
+    return any(a -> _has_param_time_call(a, name_set, vc_syms, known, excl), ex.args)
+end
+
+"""
+    _has_param_time_queries(model) -> Bool
+
+Whether `@formulas` call a DE state or signal at a time that depends on parameters
+(`x(t + τ)`), which `DataModel` cannot check or include in the integration span.
+"""
+function _has_param_time_queries(model)
+    de = get_de(model)
+    de === nothing && return false
+    name_set = Set{Symbol}(vcat(get_de_states(de), get_de_signals(de)))
+    cov = get_covariates(model)
+    known = _formula_time_known_syms(cov.constants, cov.varying, cov.dynamic)
+    excl = Set{Symbol}(vcat(collect(keys(get_helper_funs(model))), collect(keys(get_model_funs(model)))))
+    ir = get_formulas_ir(model.formulas.formulas)
+    vc_syms = Set{Symbol}(cov.varying)
+    return any(ex -> _has_param_time_call(ex, name_set, vc_syms, known, excl), vcat(ir.det_exprs, ir.obs_exprs))
+end
+
 # Value of a time argument accepted by `_formula_time_known` on one row.
 function _formula_time_value(ex, vrow::NamedTuple, const_cov::NamedTuple)
     ex isa Number && return ex

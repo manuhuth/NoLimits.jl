@@ -484,6 +484,26 @@ function _solve_dense_individual(
         ode_args::Tuple = (),
         ode_kwargs::NamedTuple = NamedTuple()
     )
+    sol, compiled = _solve_dense_individual(dm, ind, θ, η_ind, get_tspan(ind); ode_args, ode_kwargs)
+    # A parameter-dependent formula time (`x(t + τ)`) past the span end would raise a
+    # DomainError on the dense grid; solve up to the end it needs instead (#533).
+    _needs_offset_probe(get_model(dm)) || return sol, compiled
+    acc = _sol_accessors_with_crossings(get_model(dm), sol, compiled, θ, η_ind, get_const_cov(ind))
+    t1 = _formula_offset_end(dm, ind, θ, η_ind, acc)
+    t1 === nothing && return sol, compiled
+    tspan = promote(first(get_tspan(ind)), t1)
+    return _solve_dense_individual(dm, ind, θ, η_ind, tspan; ode_args, ode_kwargs)
+end
+
+function _solve_dense_individual(
+        dm::DataModel,
+        ind::Individual,
+        θ::ComponentArray,
+        η_ind::ComponentArray,
+        tspan::Tuple;
+        ode_args::Tuple = (),
+        ode_kwargs::NamedTuple = NamedTuple()
+    )
     model = get_model(dm)
     pre = calculate_prede(model, θ, η_ind, get_const_cov(ind))
     events = _private_event_callbacks(get_callbacks(ind))
@@ -498,7 +518,7 @@ function _solve_dense_individual(
         solver_cfg = get_solver_config(model)
         cf_alg = _resolve_ode_alg(solver_cfg.alg)
         sol = _cf_dispatch_solve(
-            model, compiled, u0, get_tspan(ind), nothing, plan,
+            model, compiled, u0, tspan, nothing, plan,
             events, cf_alg, solver_cfg.args,
             _ode_solve_kwargs(solver_cfg.kwargs, ode_kwargs, NamedTuple()), solver_cfg;
             tstops = get_tstops(ind)
@@ -506,7 +526,7 @@ function _solve_dense_individual(
         sol !== nothing && return sol, compiled
     end
     # Dynamic-covariate knots as problem-level tstops, as in the likelihood solve (#309).
-    prob = ODEProblem(f!, u0, get_tspan(ind), compiled; tstops = get_tstops(ind))
+    prob = ODEProblem(f!, u0, tspan, compiled; tstops = get_tstops(ind))
     solver_cfg = get_solver_config(model)
     alg = _resolve_ode_alg(solver_cfg.alg)
     solve_kwargs = _ode_solve_kwargs(solver_cfg.kwargs, ode_kwargs, (dense = true,))

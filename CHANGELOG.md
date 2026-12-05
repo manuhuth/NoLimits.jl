@@ -207,8 +207,11 @@ This release changes the plotting API without deprecation paths:
   an observed row is still rejected, and the error names the outcome. Covariate times now
   extend the end of the span as literal offsets do (#533); before, a numerical solution
   was extrapolated past its end without warning. A time that depends on parameters
-  (`x(t + τ)`) past the end of a numerical solve raises a `DomainError` (scored `-Inf`),
-  as a time before the start already did; closed-form solutions are not affected.
+  (`x(t + τ)`) past the end of a numerical solve raises a `DomainError` (scored `-Inf`)
+  in estimation, as a time before the start already did; closed-form solutions are not
+  affected. Plotting, prediction and simulation (`plot_fits`, `plot_vpc`, `predict`,
+  `get_residuals`, `simulate_data`, dense `solve_individual`) evaluate such times at the
+  given parameters and solve up to the end they need (models with crossings excepted).
 
 ## v0.3.0
 
