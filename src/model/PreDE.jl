@@ -55,9 +55,9 @@ Return the metadata struct (names, symbol dependencies, expression lines).
 get_prede_meta(p::PreDifferentialEquation) = p.meta
 
 """
-    get_prede_builder(p::PreDifferentialEquation) -> Function
+    get_prede_builder(p::PreDifferentialEquation)
 
-Return the builder function with signature:
+Return the callable builder with signature:
 
     (θ::ComponentArray, η::ComponentArray, const_cov::NamedTuple,
      model_funs::NamedTuple, helpers::NamedTuple) -> NamedTuple
@@ -148,8 +148,9 @@ Each statement must be an assignment `name = expr`. The right-hand side may refe
 
 A variable name resolves from constant covariates, random effects and fixed effects first,
 then from a global of the calling module, then from a NoLimits global. A function name in
-call position resolves from model functions and helper functions first, then like in the
-other model blocks (a function of the calling module, else a NoLimits-visible function).
+call position resolves from model functions and helper functions only, except a name
+NoLimits also sees: that calls the NoLimits function, or the calling module's function if
+the module defines the name differently (its own `norm`).
 
 The symbols `t` and `ξ` are forbidden (pre-DE variables are time-constant).
 
