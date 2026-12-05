@@ -519,7 +519,7 @@ macro randomEffects(block)
     binds_funs = [
         _helper_unmarker(sym) !== nothing ?
             :($(sym) = getproperty(helper_functions, $(QuoteNode(_helper_unmarker(sym))))) :
-        quote
+            quote
                 if hasproperty(model_funs, $(QuoteNode(sym)))
                     $(sym) = getproperty(model_funs, $(QuoteNode(sym)))
             elseif hasproperty(helper_functions, $(QuoteNode(sym)))
