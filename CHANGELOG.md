@@ -46,6 +46,10 @@ This release changes the plotting API without deprecation paths:
 
 ### Changes
 
+- `SAEM` with `anneal_to_fixed` on a random effect shared by several individuals (e.g. a
+  site-level effect) no longer fails with a `BoundsError` in the final EBE pass (#540). The
+  last E-step draws used as EBE multistart candidates are mapped onto the batches of that
+  pass, which pins the annealed levels and so splits the SAEM batches.
 - `simulate_data` draws each individual from its own child rng seeded from `rng`
   (#497), so seeded output is the same for `EnsembleSerial()` and `EnsembleThreads()`
   and for any thread count. This changes seeded `simulate_data` output once, serial
@@ -53,6 +57,12 @@ This release changes the plotting API without deprecation paths:
 - `crossing_time`/`crossing_rootval` detect a crossing that returns within one solver
   step, and a state that starts exactly on the level has crossed at `t0` in both
   directions (#482). Both functions now have docstrings.
+- `Laplace`, `FOCEI` and `FOCE` outer gradients are correct for `Distributions.Laplace`
+  outcomes whose empirical Bayes modes lie on a kink of the log-joint (an observation
+  with zero residual) (#510). The mode derivative and the envelope term now follow the
+  active kinks; before, the gradients of location parameters had relative errors of
+  0.4 to 0.96, so gradient-based fits stopped at non-stationary points. Objective values
+  are unchanged, as are models without such outcomes.
 - `get_re_indices(dm, i::Int)` looks `i` up as a primary-id value first and as a
   position only otherwise, as `get_individual` does (#488).
 - `simulate_data` uses eager interpolants for lazy Vern solvers on dense solves with
@@ -150,10 +160,306 @@ This release changes the plotting API without deprecation paths:
   `diagnostics.θ_hist`) in their notes, so EM trajectories of reloaded fits have exact
   iteration numbers (inferred for files saved before this change).
 
+- `Laplace` and `FOCEI` use a one-sided Laplace approximation near the support edge of a
+  bounded univariate random effect whose density is finite and positive at the edge
+  (`Exponential`, `Uniform`, `truncated(...)`) (#525). Modes pushed against the edge are
+  solved as a constrained maximisation, and each such coordinate adds
+  `u²/2 + log Φ(z - u)` to the batch term (`z`: distance of the mode from the edge, `u`:
+  outward slope on the edge, both in posterior standard deviations), the Gaussian integral
+  over the support side of the edge, with an exact outer gradient. This changes the
+  objective of fits with modes on the edge (it was unbounded for an `Exponential` random
+  effect) and with interior modes within about 8 posterior standard deviations of such an
+  edge (the standard formula overestimated them by up to `log 2` per level; the change
+  is below `1.4e-3` beyond 3 standard deviations). All other values are unchanged bit for
+  bit. After the fit an `@info` message names the random effects with modes on the edge.
+  Where the approximation cannot be applied, a warning names the random effect and the
+  fit is marked as not converged; the EBE gradient warning names bounded-support random
+  effects. `laplace_marginal`, `laplace_marginal_gradient` and `objective_and_gradient`
+  follow. A bounded random effect whose modes all lie on the support edges (e.g.
+  `Uniform(-1, 1)` with data far outside) is now fitted with this approximation; the
+  infeasible-fit result reported for that case since #247 (objective at the infeasibility
+  wall, not converged, a note in the summary) no longer occurs there (#525). A stored
+  mode on an edge is the floating-point number next to the edge inside the support.
+- `MAP` and `PooledMap` add the finite support of a univariate prior on a scalar
+  parameter to the optimizer box (#525), so a posterior mode on the edge of the prior
+  support is found without declared bounds. Every such fit now runs the box-constrained
+  optimizer (`Optim.Fminbox` for Optim.jl optimizers), also when the mode is interior:
+  iteration paths, the meaning of `maxiters` and run time change, estimates agree to
+  optimizer tolerance. `PooledMap` warns when an estimate lies on an edge of the prior
+  support.
+
 - `predict` returns the observed value of each row in a new column `y` (the `y` column
   of `get_residuals`), between `observable` and `prediction`. Rows without an
   observation, for example in new data, hold `missing`. This applies to every
   `re_mode` and to MCMC/VI fits (#383).
+- `Laplace` and `FOCEI` (and `FOCEI(interaction = false)`) integrate simplex-valued random
+  effects (`MvLogitNormal`, `Dirichlet`) in their additive-log-ratio coordinates
+  `u_k = log(η_k / η_{d+1})`, with the Jacobian of the change of variables in the prior
+  density (#509). Before, the inner problem ran over the `d + 1` natural coordinates,
+  where the density is `-Inf` off the simplex: the objective was not a Laplace
+  approximation (about 14 nats off in a small example), its gradient did not match it,
+  and estimates were biased. Objective values, gradients, estimates and Wald/profile
+  results of such models change. EB modes are still reported on the natural scale and now
+  sum to 1 exactly; this also holds for `empirical_bayes` and for the final EB modes of
+  SAEM and MCEM fits, whose objectives are unchanged. The final EB modes of SAEM and MCEM
+  fits with a simplex random effect are now the modes in the additive-log-ratio
+  coordinates, mapped to the simplex, so their values change. For such a random
+  effect `empirical_bayes_covariance` returns the delta-method covariance on the natural
+  coordinates (rank `d`). Models without simplex random effects are not affected.
+
+- `get_loglikelihood` of a `GHQuadrature` fit, its Wald and profile intervals in
+  `compute_uq`, and the method-developer `ghq_marginal` solve the empirical-Bayes modes
+  with the method's inner solver (`NewtonInner` by default, the defaults of
+  `GHQuadrature()` for `ghq_marginal`) instead of a fixed LBFGS (#529). Values change
+  within the mode tolerance; the evaluation is 1.7 to 3.6 times faster in the measured
+  cases.
+
+- Performance of Laplace, FOCEI and GHQuadrature (#529, #515): a `DataModel` holds its
+  model, configuration and grouping data behind one pointer, so closures and dynamic calls
+  no longer copy about 1 kB per capture; a FOCEI Gauss-Newton step evaluates a model
+  without ODE once instead of twice and reuses its observed values and ForwardDiff
+  configurations; the adaptive GHQ rule for bounded random effects forms its nodes in
+  place. Values are unchanged.
+
+- The empirical-Bayes multistart of `Laplace`/`FOCEI` (and the draws of
+  `AcceptedWarmStarts`) seeds each batch's random stream from the master `rng` (or `seed`)
+  and a stable hash of the ID labels of the batch's individuals, instead of the batch's
+  position in the data (#532). A batch keeps its stream when other individuals are
+  reordered, renamed, added or removed. Seeded results in which the multistart runs
+  change once.
+
+- `Pooled`, `PooledMap` and `VEM` fits with `adtype = AutoEnzyme()` no longer fail with an
+  Enzyme `IllegalTypeAnalysisException` or `EnzymeNoTypeError`: the Laplace log-joint and
+  the pooled plug-in random effects infer concrete types, also for crossed grouping
+  columns and heterogeneous random-effect shapes, and the VEM reverse-mode batch objective
+  passes the parameter transform as a constant (#527). This includes VEM with
+  `AutoEnzyme(function_annotation = Enzyme.Duplicated)` on models whose random-effect
+  distributions depend on constant covariates.
+
+- `objective_and_gradient(Laplace()/FOCEI(), ...)` and `laplace_marginal_gradient` under an
+  outer ForwardDiff pass (Jacobian of the analytic gradient) no longer throw
+  `MethodError: no method matching Float64(::ForwardDiff.Dual)` with an inner optimizer that
+  reports no gradient residual (e.g. NLopt) or with an EBE `rescue` (#538). The modes are
+  solved in a Float64 cache there, and the per-batch b-gradient used for the inner
+  convergence checks is the Float64 gradient at the values; before, a cache with Dual
+  elements returned uninitialised memory (about 0) on a cache hit.
+
+- Fits store the box their optimizer searched (`fit_bounds`, by name on the transformed
+  scale; MLE, MAP, Pooled, PooledMap, Laplace, FOCEI, GHQuadrature, VEM), and Wald and
+  profile UQ use it (#507). A Pooled plain-vector `lb`/`ub` with one entry per
+  fixed effect not fixed by `constants` (auto-frozen ones included) is mapped by name, and
+  UQ no longer replaces it by the declared bounds without notice. Where a stored fit has
+  no `fit_bounds` and its plain-vector bound cannot be assigned to parameters,
+  `compute_uq` raises an `ArgumentError`.
+- Pooled and PooledMap keep a random-effect dispersion parameter free when `penalty` or
+  `extra_objective` depends on it (#507); the `pooled_init` pre-fit still freezes on the
+  data term alone. Pooled and VEM warn when the objective was never finite.
+- `compute_uq` and `identifiability_report` check `constants` (names, shapes, domains)
+  and `penalty` (names, weights) as `fit_model` does, `identifiability_report` also the
+  shape and domain of a custom `at` point and `fd_abs_step`, `fd_rel_step`,
+  `fd_max_tries`. Invalid input raises an `ArgumentError` naming the option (#507).
+  Unknown names in UQ `constants` were ignored before.
+- `identifiability_report` away from a stationary point (gradient entry above 0.1
+  standard errors, e.g. the default `at = :start`) warns and bases the verdict on the
+  outer product of the per-individual (per-batch) scores plus the Hessian of the prior,
+  penalty and `extra_objective` terms, a valid information matrix there (#516). Before,
+  it used the observed Hessian, whose residual-weighted curvature can fill a
+  non-identifiable direction. Only positive eigenvalues count towards the rank, a
+  negative one is a null direction, and the new field `positive_definite` reports
+  whether the scaled Hessian is positive definite. `settings` records `information`,
+  `stationary` and `scaled_gradient`. With fewer individuals than free coordinates the
+  Hessian is kept.
+- Wald and profile UQ emit an `@info` naming the blocks with `calculate_se = false`,
+  whose estimates are held fixed, so the other standard errors are conditional on them
+  (#532). The `calculate_se` docstrings and the UQ pages say so. Values are unchanged.
+
+- `ContinuousTransitionMatrix` rejects a zero off-diagonal rate in its constructor with an
+  `ArgumentError` that names the entry `Q[i,j]` (#526). Such a start was already rejected
+  later by `@fixedEffects`, with a flat-index label.
+
+- An explicit `propagation_mode = :pathsum` throws an error when the path sum is
+  ill-conditioned, i.e. when its round-off bound exceeds `1e-8` times a state probability
+  (short gaps or nearly equal exit rates), instead of returning inaccurate probabilities.
+  The error also stops a fit (it is not scored as an infeasible point). The message names
+  `:auto` and `:expv`; `:auto` already switches to the matrix exponential in this case
+  (#508).
+
+- The log-likelihood of `SklarDist` outcomes with discrete margins integrates cells with
+  mass below `1e-6` along one margin instead of taking the four-term inclusion-exclusion,
+  which cancelled to `-Inf` or kept few digits for tiny cells (bivariate Gaussian and
+  Archimedean copulas). Joe and Frank generators use cancellation-free derivatives; when
+  the integral has no finite node, the four-term mass is used (#508).
+
+- Off-simplex `ProbabilityVector` and `DiscreteTransitionMatrix` values in `constants`,
+  `theta_0_untransformed` and `simulate_data(...; theta_untransformed)` raise an
+  `ArgumentError` when an entry lies outside `[0, 1]` or a vector (row) sum differs from 1
+  by more than `1e-6`, the tolerance of the constructors. Before, the last entry was
+  silently replaced by one minus the others (#533).
+
+- The generator check of `ContinuousTimeDiscreteStatesHMM`,
+  `MVContinuousTimeDiscreteStatesHMM` and `ContinuousTimeObservedStatesMarkovModel` is
+  relative: each row must sum to zero within `1e-8` times its largest absolute entry. The
+  absolute `1e-6` accepted non-generators with small rates in one time unit and rejected
+  them in another (#533).
+
+- Multivariate hidden-state HMM outcomes mask a row with missing components once, into
+  concrete values and an observed mask; a missing component adds `zero(T)`. Enzyme reverse
+  mode no longer aborts the process on such rows. Values and ForwardDiff derivatives are
+  unchanged (#527).
+
+- Enzyme forward mode with runtime activity returned HMM log-likelihood gradients shifted
+  by a constant. The hidden-state propagation no longer calls BLAS where Enzyme
+  differentiates it: the discrete-time HMM and Markov families use a loop for `Pᵀp`, and
+  the continuous-time families use the Padé path instead of `expv` while Enzyme
+  differentiates. Outside Enzyme the continuous-time propagation is unchanged (#539).
+
+- `SklarDist` outcomes with discrete margins: BB3, BB6 and BB7 copulas evaluate their cdf
+  and cell integrand in log space, and `IndependentCopula` uses the product of the margin
+  pmfs. Cells of these copulas were `-Inf` or inaccurate (up to the leading digit) for
+  strong dependence or in the upper tails (#508).
+
+- SAEM and MCEM with `warm_start = false` and the `SaemixMH` sampler run a burn-in of
+  `cold_start_sweeps` sweeps (new `SaemixMH` keyword, default 50) each time an E-step
+  chain is restarted from a prior draw, and discard it (#530). Before, the restarted
+  chain ran only the recorded sweeps, and SAEM estimates were about 30 standard errors
+  off. Results of `warm_start = false` fits change, and each of their E-steps costs 50
+  sweeps more; `warm_start = true` (the default) is unchanged.
+- When the SAEM drift test passes, the fit runs a terminal phase of up to
+  `convergence_window` more iterations with step size `γ_j = 1/j` (from `j = ⌈1/γ⌉`)
+  before it returns (#530). Before, it returned the iterate at the current step size,
+  typically 0.5 to 0.75, with about twice the Monte-Carlo error of the full schedule.
+  Early-stopped fits take up to `convergence_window` more iterations and their
+  estimates change; the terminal iterations are labelled `:terminal` in
+  `schedule_phase`.
+- `Multistart` ranks SAEM and MCEM runs by the Laplace approximation of the marginal
+  log-likelihood at each run's estimate instead of the final Q estimate, which favoured
+  runs with a collapsed random-effect scale (#531). The returned run and the stored run
+  scores change; `get_objective` still returns Q. A run whose Laplace evaluation fails is
+  ranked last with a warning.
+- `Multistart(screening = :ebe)` scores the Laplace approximation of the marginal
+  log-likelihood at the EBEs, i.e. the joint log-density plus the Laplace
+  log-determinant term (#531). Before, the score grew without bound as a random-effect
+  scale went to 0, and the screen kept the worst candidates. The kept candidates and the
+  logged screening range (now `best_screening_laplace_ll`) change.
+- `Multistart(serialization = ...)` raises an `ArgumentError` for ensembles other than
+  `EnsembleSerial()` and `EnsembleThreads()`, as `fit_model` does (#531); they used to
+  run the starts serially without notice.
+- `SAEM(adtype = AutoEnzyme())` raises an `ArgumentError` at fit time when the M-step
+  optimizes parameters numerically, instead of an internal Enzyme error (#527).
+  Fits whose parameters all have closed-form updates keep working with Enzyme.
+
+- The model functions of `NNParameters` (Lux and SimpleChains) and `SoftTreeParameters`
+  check the length of the parameter vector on every call and raise a `DimensionMismatch`
+  naming the parameter, the given and the expected length, as `FFNN` and splines do
+  (#533). A too-long vector, whose extra entries were ignored, is now an error, and a
+  short vector no longer reads past the end of the array (SimpleChains).
+- Every estimator constructor (`MLE`, `MAP`, `Pooled`, `PooledMap`, `Laplace`, `FOCEI`,
+  `GHQuadrature`, `SAEM`, `MCEM`, `VEM`, `MiniBatch`) raises an `ArgumentError` when
+  `optim_kwargs` is not a NamedTuple (or a Dict with Symbol or String keys); before, the
+  fit failed with a `MethodError` (#533).
+- `VEM` rejects at fit time an integer `n_samples` for which the sample-average ELBO has
+  no maximum: `n_samples <= n_b` for the dense family and planar flows, `n_samples = 1`
+  for the diagonal family, in any batch that uses Monte Carlo draws. Such fits returned
+  `converged = true` with meaningless variational distributions (#533).
+- `VEM(; family = PlanarFlowFamily(K), expectation = :quadrature)` raises an
+  `ArgumentError` pointing to `:auto`/`:mc`: on fixed quadrature nodes the flow ELBO is
+  unbounded and was reported far above log p(y | θ) (#533).
+
+- The method-developer primitives check their arguments once per call (#533): a batch
+  random-effect vector `b` whose length differs from `get_batch_re_dim(batch)` raises a
+  `DimensionMismatch` (extra entries were ignored and the functions returned values),
+  as does a wrong number of values in `resolve_fitted_parameters`; an individual or
+  `FitContext` batch index out of range, a `level` of `ghq_marginal` that is not a
+  positive integer, a NamedTuple of them or `:auto`, and `n_samples < 1` raise an
+  `ArgumentError`; `free_parameter_layout` rejects unknown
+  constant names; `laplace_marginal_gradient` accepts `scale` as a String, as
+  `objective_and_gradient` does.
+
+- `@Model` rejects a DE state name on the right-hand side of `@initialDE` or
+  `@preDifferentialEquation` (#533). Such a name bound to a same-named global of the
+  calling module (`B = A + 1.0` used the script's `A`), and without such a global the
+  `@preDifferentialEquation` case failed only at evaluation.
+
+- `get_marginal_likelihood` / `get_loglikelihood_quadrature` with the default
+  `level = :auto` use a new stopping rule (#533). With scalar random effects they compare
+  level L with 2L + 1, as the `GHQuadrature(level = :auto)` fit does; with
+  multi-dimensional batches they raise the level by one and stop once the changes
+  decrease and the remaining error extrapolated from the last two changes is at most
+  0.01 nats; otherwise they warn. The old test (two neighbouring levels within 0.01)
+  stopped on algebraically converging rules up to 0.4 nats from the converged value.
+  The refinement stops at the new keyword `max_level` (default 255 with scalar random
+  effects, 15 with multi-dimensional batches) or at 10 000 nodes per batch, and then
+  warns with the remaining error extrapolated from the last two changes.
+  Returned values and the number of quadrature evaluations of default calls change.
+
+- Formula times that `DataModel` can compute from the data (`x(t - 0.5)`, and times
+  built from `t`, numbers and covariates such as `x(t + dt)`) are checked per outcome,
+  on the rows where that outcome is observed (#512). A multi-outcome model whose lagged
+  outcome is missing at the early rows is no longer rejected; on rows where an outcome is
+  missing such times are clamped into the integration span. A time before the start on
+  an observed row is still rejected, and the error names the outcome. Covariate times now
+  extend the end of the span as literal offsets do (#533); before, a numerical solution
+  was extrapolated past its end without warning. A time that depends on parameters
+  (`x(t + τ)`) past the end of a numerical solve raises a `DomainError` (scored `-Inf`)
+  in estimation, as a time before the start already did; closed-form solutions are not
+  affected. Plotting, prediction and simulation (`plot_fits`, `plot_vpc`, `predict`,
+  `get_residuals`, `simulate_data`, dense `solve_individual`) evaluate such times at the
+  given parameters and solve up to the end they need (models with crossings excepted).
+
+- `compute_shrinkage` (and `plot_shrinkage`) standardise each random-effect residual by
+  the standard deviation of its own level when that standard deviation differs between
+  levels (a covariate in the scale, or in the mean of a family such as `Gamma`):
+  shrinkage = 1 - SD(η_i / ω_i). Before, the residuals were divided by the SD of the last
+  level visited, so the value depended on the order of the individuals. Values for a
+  common SD are unchanged. In the heterogeneous case `sigma` is `NaN` and `eta_std` is
+  SD(η_i / ω_i), so `shrinkage = 1 - eta_std / sigma` no longer holds there (#528).
+
+- `plot_vpc` bins the observed percentiles by default, on the same bins as the simulated
+  ones: `obs_percentiles_method` defaults to `nothing`, which means `:quantile` when
+  `bandwidth = nothing` and `:kernel` otherwise. Before, the default kernel-smoothed the
+  observed percentiles (bandwidth range/10) while binning the simulated ones, so correctly
+  specified models looked misfitted. `obs_percentiles_method = :kernel` keeps the old
+  observed lines (#532).
+
+- `MCMC`, `VI` and `compute_uq(...; method = :mcmc_refit)` sample a structured
+  `RealLiePSDMatrix` (`blocks` with more than one label, or `fix_eigenvalues`) on its free
+  coordinates, as MAP does, so cross-block entries stay 0 and fixed eigenvalues stay fixed
+  in every draw. Before, they sampled an unconstrained dense matrix. The matrix prior is
+  restricted to the structured matrices (density normalised with respect to the surface
+  measure of that set); for `blocks` with an `InverseWishart` this is the prior
+  conditioned on zero cross-block entries, not its marginal. Chain and VI columns change
+  from `name[i, j]` to `name[1]`, ..., `name[d]` (the free coordinates). Chain UQ now
+  supports such blocks with `calculate_se = true` and reports eigenvalues and rotation
+  coefficients, as Wald does. Unstructured blocks are unchanged (#532).
+
+- `x_axis_feature` applies to models with a `@DifferentialEquation` block in
+  `get_residuals`, `plot_residuals`, `plot_fits`, `plot_vpc` (observed and simulated
+  values) and the other plot functions: the x values are the covariate on the
+  observation rows (before: always time, under the covariate's axis label). Names that
+  are not a varying covariate or the time column raise the same error as for models
+  without differential equations (#532).
+
+- `DataModel` reads a `ConstantCovariate`/`ConstantCovariateVector` from the individual's
+  non-missing rows: its cells may be `missing` on some rows (e.g. dose records), the
+  non-missing values must agree within the individual and every `constant_on` group, and
+  each individual needs at least one non-missing value per column. Before, a `missing` on
+  any row was rejected and the value was read from the first row. Varying covariates
+  (`Covariate`, `CovariateVector`) are checked for finite values on observation rows only,
+  like their missing check, so a `NaN` on an event row is no longer rejected. Dynamic
+  covariates are still checked on all rows (#536).
+
+- `summarize(dm)`: every `sd` of `DescriptiveStats` is the population standard deviation
+  (divisor `n`), now documented, and is `0.0` instead of `NaN` for a single value (#536).
+
+- `summarize(dm)` counts the random-effect levels the DataModel's individuals use (a level
+  that occurs only on event rows of a model without a DE is no longer listed) and counts
+  duplicate (ID, time) observations per outcome, as the DataModel warning does, so
+  long-format multi-outcome rows are no longer reported as duplicates (#536).
+
+- The first `fit_cv` call in a fresh Julia session no longer spends more than 20 minutes
+  in type inference (#537). Each fold's fit and scoring are compiled for the fold's
+  `DataModel` type instead of being inferred for every estimator at abstract types.
+  `CVSpec` gains a type parameter for its `DataModel`. Results are unchanged.
 
 ## v0.3.0
 

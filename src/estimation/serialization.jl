@@ -259,7 +259,7 @@ end
 
 const _SAVED_FIT_KW_KEYS = (
     :constants, :constants_re, :penalty, :ode_args, :ode_kwargs, :theta_0_untransformed,
-    :had_extra_objective,
+    :had_extra_objective, :data_fingerprint, :foce, :fit_bounds,
 )
 
 function _strip_fit_kwargs(kw::NamedTuple)
@@ -342,6 +342,9 @@ function _strip_fit_result(res::FitResult; include_data::Bool = false)
     )
     fkw = _strip_fit_kwargs(get_fit_kwargs(res))
     dm = get_data_model(res)
+    # A file without the data still recognises the fitted data on load (stored EB modes).
+    dm === nothing || (fkw = merge(fkw, (; data_fingerprint = _data_fingerprint(dm))))
+    _fit_is_foce(res) && (fkw = merge(fkw, (; foce = true)))
     df = (include_data && dm !== nothing) ? get_df(dm) : nothing
     config = (include_data && dm !== nothing) ? _build_saved_config(dm) : nothing
     return SavedFitResult(

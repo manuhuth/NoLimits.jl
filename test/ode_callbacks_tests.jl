@@ -125,6 +125,13 @@ using OrdinaryDiffEq
         @test_logs (:warn, r"evid_col is not set") match_mode = :any DataModel(
             model, df_evt; primary_id = :ID, time_col = :t
         )
+        # Non-numeric AMT/RATE on event rows (e.g. "." read as text) name the column.
+        df_str = copy(df_evt)
+        df_str.AMT = [".", "3", "."]
+        @test_throws "Column AMT must contain numeric values" _ll(df_str; use_events = true)
+        df_str = copy(df_evt)
+        df_str.RATE = [".", "0", "."]
+        @test_throws "Column RATE must contain numeric values" _ll(df_str; use_events = true)
     end
 
     @testset "Infusion" begin

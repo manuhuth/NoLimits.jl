@@ -144,6 +144,7 @@ sensitivity analysis").
 """
 @inline function _de_state_at(sol, idx, t)
     _de_check_after_start(sol, t)
+    _de_check_before_end(sol, t)
     return sol(t; idxs = idx)
 end
 
@@ -154,6 +155,7 @@ end
         return @inbounds sol.u[i][idx]
     end
     _de_check_after_start(sol, t)
+    _de_check_before_end(sol, t)
     return sol(t; idxs = idx)
 end
 
@@ -166,15 +168,17 @@ end
         return @inbounds view(sol.u[i], idx)
     end
     _de_check_after_start(sol, t)
+    _de_check_before_end(sol, t)
     return sol(t; idxs = idx)
 end
 
 # A time before the integration start (e.g. `x(t - τ)` with a parameter offset) would
 # extrapolate the interpolant; DomainError scores the objective -Inf during fitting.
+# Primal comparison: ForwardDiff orders `Dual(t0, -1) < t0` by its partials.
 @inline function _de_check_after_start(sol, t)
     t0 = _de_start_time(sol)
     t0 === nothing && return nothing
-    t < t0 && _de_before_start(t, t0)
+    _primal(t) < t0 && _de_before_start(t, t0)
     return nothing
 end
 _de_start_time(sol::SciMLBase.AbstractODESolution) = first(sol.prob.tspan)
@@ -184,6 +188,37 @@ _de_start_time(sol) = nothing
         t, "A formula requests the ODE solution at t = $(t), before the start of the integration at t = $(t0). Change the time offset or pass an earlier t0 to DataModel."
     )
 )
+
+# Past the end of a numerical solve the interpolant extrapolates (#533). Times that are
+# known when the DataModel is built extend the span there, so this fires for parameter
+# offsets (`x(t + τ)`). Closed-form solutions are exact at any later time (no end).
+@inline function _de_check_before_end(sol, t)
+    t1 = _de_end_time(sol)
+    t1 === nothing && return nothing
+    _primal(t) > t1 && _de_after_end(t, t1)
+    return nothing
+end
+_de_end_time(sol::SciMLBase.AbstractODESolution) = last(sol.prob.tspan)
+_de_end_time(sol) = nothing
+@noinline _de_after_end(t, t1) = throw(
+    DomainError(
+        t, "A formula requests the ODE solution at t = $(t), after the end of the integration at t = $(t1). A time offset that depends on parameters must keep the formula times inside the integration span."
+    )
+)
+
+# Formula times known when the DataModel is built (`x(t - 0.5)`, `x(t + dt)` with `dt` a
+# covariate) are checked there per outcome on the rows where it is observed, and the span
+# is extended to cover them. On rows where the outcome is missing they are clamped into
+# the span here, since the formulas evaluate every outcome on every row (#512, #533).
+@inline _de_query_clamped(acc, t) = acc(t)
+@inline _de_query_clamped(acc::DEStateAccessor, t) = acc(_de_clamp_time(acc.sol, t))
+@inline function _de_clamp_time(sol, t)
+    t0 = _de_start_time(sol)
+    t0 !== nothing && _primal(t) < t0 && return oftype(t, _primal(t0))
+    t1 = _de_end_time(sol)
+    t1 !== nothing && _primal(t) > t1 && return oftype(t, _primal(t1))
+    return t
+end
 
 @inline (a::DEStateAccessor)(t) = _de_state_at(a.sol, a.idx, t)
 
@@ -657,6 +692,20 @@ struct DESignalAccessor{S, P, F}
 end
 
 @inline (a::DESignalAccessor)(t) = a.f(a.sol, a.pc, t)
+@inline _de_query_clamped(acc::DESignalAccessor, t) = acc(_de_clamp_time(acc.sol, t))
+
+# Accessor that records the latest time a formula requests directly (parameter-dependent
+# times; `_de_query_clamped` calls are not recorded) and answers with the clamped value.
+# Used to size the span of plotting, prediction and simulation solves (#533).
+struct _DETimeRecorder{A}
+    acc::A
+    tmax::Base.RefValue{Float64}
+end
+@inline function (r::_DETimeRecorder)(t)
+    r.tmax[] = max(r.tmax[], Float64(_primal(t)))
+    return r.acc(_de_clamp_time(r.acc.sol, t))
+end
+@inline _de_query_clamped(r::_DETimeRecorder, t) = _de_query_clamped(r.acc, t)
 
 # Callable struct instead of a gensym'd closure over `signal_fns`: two byte-identical
 # `@DifferentialEquation` blocks must produce the same type regardless of the module
@@ -1350,24 +1399,24 @@ function _de_du_assign(name::Symbol, i::Int, rhs)
             lo, hi, single, r = g.args
             label = single ? "$(name)[$(lo)]" : "$(name)[$(lo):$(hi)]"
             if single
-                push!(stmts, :(_de_set_elem!(du, __de_layout__, $v, $lo, $r, $label)))
+                push!(stmts, :(_de_set_elem!(__de_du__, __de_layout__, $v, $lo, $r, $label)))
             elseif _de_is_dotted(r)
-                push!(stmts, Expr(:.=, :(_de_seg_dest(du, __de_layout__, $v, $lo, $hi, $label)), r))
+                push!(stmts, Expr(:.=, :(_de_seg_dest(__de_du__, __de_layout__, $v, $lo, $hi, $label)), r))
             else
-                push!(stmts, :(_de_set_seg!(du, __de_layout__, $v, $lo, $hi, $r, $label)))
+                push!(stmts, :(_de_set_seg!(__de_du__, __de_layout__, $v, $lo, $hi, $r, $label)))
             end
         end
         return Expr(:block, stmts...)
     elseif _de_is_dotted(rhs)
         return :(
             if _de_is_vec(__de_layout__, $v, $i)
-                $(Expr(:.=, :(_de_dest(du, __de_layout__, $v, $i)), rhs))
+                $(Expr(:.=, :(_de_dest(__de_du__, __de_layout__, $v, $i)), rhs))
             else
-                _de_state_set!(du, __de_layout__, $v, $i, $rhs)
+                _de_state_set!(__de_du__, __de_layout__, $v, $i, $rhs)
             end
         )
     end
-    return :(_de_state_set!(du, __de_layout__, $v, $i, $rhs))
+    return :(_de_state_set!(__de_du__, __de_layout__, $v, $i, $rhs))
 end
 
 function _de_replace_signal_calls(ex, names::Set{Symbol})
@@ -1670,7 +1719,9 @@ macro DifferentialEquation(block)
     )
 
     compile_funs = [
-        quote
+        _helper_unmarker(sym) !== nothing ?
+            :(getproperty(helper_functions, $(QuoteNode(_helper_unmarker(sym))))) :
+            quote
                 if hasproperty(varying_covariates, $(QuoteNode(sym)))
                     getproperty(varying_covariates, $(QuoteNode(sym)))
             elseif hasproperty(model_funs, $(QuoteNode(sym)))
@@ -1729,7 +1780,7 @@ macro DifferentialEquation(block)
     # states are scalar, which reduces every bind/write below to `u[i]` / `du[i] = ...`).
     layout_bind = :(__de_layout__ = _de_states(p))
     state_binds = [
-        :($(state_names[i]) = _de_state_get(u, __de_layout__, $(Val(state_names[i])), $i))
+        :($(state_names[i]) = _de_state_get(__de_u__, __de_layout__, $(Val(state_names[i])), $i))
             for i in eachindex(state_names)
     ]
     signal_assigns = [
@@ -1740,13 +1791,13 @@ macro DifferentialEquation(block)
     has_segments = any(_de_is_segments, rhs_fast)
     # out-of-place: element-wise models write into a fresh buffer with the same code
     f_expr = has_segments ?
-        Expr(:block, :(du = _de_oop_buffer(u, p)), du_assigns..., :du) :
-        Expr(:call, :_de_oop_du, :u, :__de_layout__, rhs_fast...)
+        Expr(:block, :(__de_du__ = _de_oop_buffer(__de_u__, p)), du_assigns..., :__de_du__) :
+        Expr(:call, :_de_oop_du, :__de_u__, :__de_layout__, rhs_fast...)
 
     f!_expr = :(
         function (
-                du::AbstractVector,
-                u::AbstractVector,
+                __de_du__::AbstractVector,
+                __de_u__::AbstractVector,
                 p,
                 t,
             )
@@ -1761,7 +1812,7 @@ macro DifferentialEquation(block)
     )
 
     f_expr = :(
-        function (u::AbstractVector, p, t)
+        function (__de_u__::AbstractVector, p, t)
             vars = p.vars
             funs = p.funs
             $(layout_bind)
@@ -1795,10 +1846,10 @@ macro DifferentialEquation(block)
     # RGF tags are NoLimits itself, so the function types do not carry the caller
     # module. Construction stays inside the quote: the bodies must be re-registered in
     # the RGF cache in every fresh session.
-    compile_expr = _qualify_context_globals(compile_expr, __module__)
-    f!_expr = _qualify_context_globals(f!_expr, __module__)
-    f_expr = _qualify_context_globals(f_expr, __module__)
-    signal_fn_exprs = [_qualify_context_globals(ex, __module__) for ex in signal_fn_exprs]
+    compile_expr = _rewrite_filtered_generators(_qualify_context_globals(compile_expr, __module__))
+    f!_expr = _rewrite_filtered_generators(_qualify_context_globals(f!_expr, __module__))
+    f_expr = _rewrite_filtered_generators(_qualify_context_globals(f_expr, __module__))
+    signal_fn_exprs = [_rewrite_filtered_generators(_qualify_context_globals(ex, __module__)) for ex in signal_fn_exprs]
 
     state_names_expr = Expr(:vect, QuoteNode.(state_names)...)
     signal_names_expr = Expr(:vect, QuoteNode.(signal_names)...)

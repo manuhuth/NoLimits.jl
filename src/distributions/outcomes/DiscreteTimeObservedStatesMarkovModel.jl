@@ -88,7 +88,7 @@ Marginal prior probabilities of the state at the current observation time, propa
 step from `dist.initial_dist` via `dist.transition_matrix`.
 """
 function probabilities_hidden_states(dist::DiscreteTimeObservedStatesMarkovModel)
-    p = transpose(dist.transition_matrix) * dist.initial_dist.p
+    p = _hmm_propagate_dt(dist.transition_matrix, dist.initial_dist.p)
     return p ./ sum(p)
 end
 

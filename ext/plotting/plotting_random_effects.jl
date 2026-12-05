@@ -122,6 +122,14 @@ function _re_placeholder(msg::AbstractString, style::PlotStyle, kwargs_layout)
     return _placeholder_figure(msg, style; kwargs_layout = kwargs_layout)
 end
 
+# Levels fixed through constants_re have no EBE; a selection of only such levels is
+# skipped rather than replaced by the other levels.
+function _re_warn_no_ebe(re, lvls)
+    isempty(lvls) && return nothing
+    @warn "Random effect $(re): none of the selected levels has an EBE (levels fixed through constants_re are not estimated); skipping it."
+    return nothing
+end
+
 """
     _re_draw(acc; style, ncols, series, axis, shared_x, shared_y, xlim, ylim, ...) -> Figure
 
@@ -299,7 +307,7 @@ function plot_random_effects_pdf(
         dist0 = getproperty(dists_builder(θ_base, const_cov, model_funs, helpers), re)
         dim = dist0 isa Distributions.UnivariateDistribution ? 1 :
             length(vec(rand(rng, dist0)))
-        value_cols = flatten_re_names(re, zeros(dim))
+        value_cols = _re_diag_names(dist0, flatten_re_names(re, zeros(dim)))
         show_comp = length(value_cols) > 1
 
         for (ci, comp_name) in enumerate(value_cols)
@@ -313,7 +321,7 @@ function plot_random_effects_pdf(
                     )
                 end
                 samples_by_draw = Vector{Vector{Float64}}()
-                grid_list = Vector{Tuple{Vector{Float64}, Vector{Float64}}}()
+                dist_list = Any[]
                 min_v = Inf
                 max_v = -Inf
                 for θd in θ_draws_cache
@@ -341,9 +349,9 @@ function plot_random_effects_pdf(
                     grid === nothing && continue
                     min_v = min(min_v, minimum(grid.y))
                     max_v = max(max_v, maximum(grid.y))
-                    push!(grid_list, (grid.y, vec(grid.z[:, 1])))
+                    push!(dist_list, dist_use)
                 end
-                if isempty(samples_by_draw) && isempty(grid_list)
+                if isempty(samples_by_draw) && isempty(dist_list)
                     @warn "Skipping RE pdf plot (insufficient draws)." re = re
                     continue
                 end
@@ -365,8 +373,10 @@ function plot_random_effects_pdf(
                         xk, yk = _kde_xy(samp; bandwidth = flow_bandwidth)
                         push!(curves, _interp_linear(xk, yk, xgrid))
                     end
-                    for (xk, yk) in grid_list
-                        push!(curves, _interp_linear(xk, yk, xgrid))
+                    # evaluated on the common grid: interpolating each draw's own grid
+                    # would hold its boundary density constant in the tails
+                    for d in dist_list
+                        push!(curves, Float64.(pdf.(Ref(d), xgrid)))
                     end
                     isempty(curves) && continue
                     mean_c, qlo, qhi = _re_curve_summary(reduce(hcat, curves), qs)
@@ -539,7 +549,7 @@ function plot_random_effects_scatter(
             _ebe_by_level(dm, res, re)
         show_comp = length(value_cols) > 1
         lvls_use = [lvl for lvl in lvls if haskey(ebe_map, lvl)]
-        isempty(lvls_use) && (lvls_use = collect(keys(ebe_map)))
+        isempty(lvls_use) && _re_warn_no_ebe(re, lvls)
         for (ci, comp_name) in enumerate(value_cols)
             xs = Float64[]
             ys = Float64[]
@@ -653,7 +663,7 @@ function plot_random_effect_pairplot(
             comp_names[r] = string.(value_cols)
         end
         lvls_use = [lvl for lvl in lvls if all(haskey(ebe_maps[r], lvl) for r in res_group)]
-        isempty(lvls_use) && (lvls_use = collect(keys(ebe_maps[res_group[1]])))
+        isempty(lvls_use) && _re_warn_no_ebe(res_group[1], lvls)
         # `c` already carries the RE-name prefix (flatten_re_names).
         labels = String[]
         for r in res_group, c in comp_names[r]
@@ -804,14 +814,14 @@ function plot_random_effect_distributions(
             _ebe_by_level(dm, res, re)
         show_comp = length(value_cols) > 1
         lvls_use = [lvl for lvl in lvls if haskey(ebe_map, lvl)]
-        isempty(lvls_use) && (lvls_use = collect(keys(ebe_map)))
+        isempty(lvls_use) && _re_warn_no_ebe(re, lvls)
 
         for lvl in lvls_use
             haskey(ebe_map, lvl) || continue
             const_cov = get_const_cov(get_individuals(dm)[level_to_ind[lvl]])
             dist = getproperty(dists_builder(θ_base, const_cov, model_funs, helpers), re)
-            vals = ebe_map[lvl]
-            for (ci, comp_name) in enumerate(value_cols)
+            vals = _re_diag_coords(dist, ebe_map[lvl])
+            for (ci, comp_name) in enumerate(_re_diag_names(dist, value_cols))
                 ebe_val = vals[ci]
                 panel = show_comp ? string(re, " | ", pid, "=", lvl, " | ", comp_name) :
                     string(re, " | ", pid, "=", lvl)
@@ -1081,9 +1091,26 @@ function plot_random_effect_pit(
         lvls = _resolve_levels(dm, re, levels, individuals_idx)
         ebe_map, value_cols = is_mcmc ? _ebe_by_level_mcmc(dm, res, re, mcmc_draws, rng) :
             _ebe_by_level(dm, res, re)
+        dist_rep = getproperty(
+            dists_builder(
+                θ_base, get_const_cov(get_individuals(dm)[1]), model_funs, helpers
+            ), re
+        )
+        ebe_map, value_cols = _re_diag_ebe(ebe_map, value_cols, dist_rep)
         show_comp = length(value_cols) > 1
         lvls_use = [lvl for lvl in lvls if haskey(ebe_map, lvl)]
-        isempty(lvls_use) && (lvls_use = collect(keys(ebe_map)))
+        isempty(lvls_use) && _re_warn_no_ebe(re, lvls)
+        # per-draw values by level (an individual can carry several levels)
+        level_draws = if is_mcmc
+            [
+                Dict{Any, Vector{Float64}}(
+                        lvl => _re_diag_coords(dist_rep, v)
+                        for (lvl, v) in _level_values_from_eta(dm, re, η_d)
+                    ) for η_d in η_draws
+            ]
+        else
+            nothing
+        end
 
         for (ci, comp_name) in enumerate(value_cols)
             panel = (show_comp ? string(re, " | ", comp_name) : string(re)) * kind_title
@@ -1097,8 +1124,7 @@ function plot_random_effect_pit(
                         dist_d = getproperty(
                             dists_builder(θ_draws[d], const_cov, model_funs, helpers), re
                         )
-                        v = getproperty(η_draws[d][ind_idx], re)
-                        v_use = v isa Number ? Float64(v) : Float64(v[ci])
+                        v_use = level_draws[d][lvl][ci]
                         pit = pit_of(dist_d, v_use, ci, re, lvl)
                         pit === nothing || push!(pits_d, pit)
                     end
@@ -1258,9 +1284,17 @@ function plot_random_effect_standardized(
         lvls = _resolve_levels(dm, re, levels, individuals_idx)
         ebe_map, value_cols = is_post ? _ebe_by_level_mcmc(dm, res, re, mcmc_draws, rng) :
             _ebe_by_level(dm, res, re)
+        # z-scores of an MvLogitNormal RE are ALR coordinates (one fewer than the simplex)
+        value_cols = _re_diag_names(
+            getproperty(
+                dists_builder(
+                    θ_base, get_const_cov(get_individuals(dm)[1]), model_funs, helpers
+                ), re
+            ), value_cols
+        )
         show_comp = length(value_cols) > 1
         lvls_use = [lvl for lvl in lvls if haskey(ebe_map, lvl)]
-        isempty(lvls_use) && (lvls_use = collect(keys(ebe_map)))
+        isempty(lvls_use) && _re_warn_no_ebe(re, lvls)
         for (ci, comp_name) in enumerate(value_cols)
             zvals = Float64[]
             for lvl in lvls_use
@@ -1375,9 +1409,17 @@ function plot_random_effect_standardized_scatter(
         lvls = _resolve_levels(dm, re, levels, individuals_idx)
         ebe_map, value_cols = is_post ? _ebe_by_level_mcmc(dm, res, re, mcmc_draws, rng) :
             _ebe_by_level(dm, res, re)
+        # z-scores of an MvLogitNormal RE are ALR coordinates (one fewer than the simplex)
+        value_cols = _re_diag_names(
+            getproperty(
+                dists_builder(
+                    θ_base, get_const_cov(get_individuals(dm)[1]), model_funs, helpers
+                ), re
+            ), value_cols
+        )
         show_comp = length(value_cols) > 1
         lvls_use = [lvl for lvl in lvls if haskey(ebe_map, lvl)]
-        isempty(lvls_use) && (lvls_use = collect(keys(ebe_map)))
+        isempty(lvls_use) && _re_warn_no_ebe(re, lvls)
 
         for (ci, comp_name) in enumerate(value_cols)
             xs = Float64[]

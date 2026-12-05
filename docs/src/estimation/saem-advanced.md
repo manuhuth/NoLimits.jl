@@ -43,6 +43,7 @@ Constructor keywords:
 - `proba_mcmc::Float64 = 0.4`: saemix acceptance-rate target.
 - `stepsize_rw::Float64 = 0.4`: saemix multiplicative adaptation step size.
 - `rw_init::Float64 = 0.5`: saemix initial random-walk scale multiplier.
+- `cold_start_sweeps::Int = 50`: burn-in sweeps run and discarded each time an existing chain is replaced by a new one started from a prior draw, which happens at every E-step after the first with `warm_start = false`.
 
 Backward-compatible aliases:
 - `target_accept` maps to `proba_mcmc`.
@@ -95,7 +96,7 @@ Note: Turing-based samplers re-compile the model at each SAEM iteration and are 
 
 ## RE Annealing
 
-The `anneal_to_fixed` option progressively shrinks the prior standard deviation of selected Normal random effects from their initial value toward `anneal_min_sd` over the course of SAEM iterations. By the final iteration the prior SD is negligibly small, which effectively collapses the annealed RE into a fixed shift - the sampler can no longer move it away from its mean, so it behaves as a fixed effect without requiring a model change.
+The `anneal_to_fixed` option progressively shrinks the prior standard deviation of selected Normal random effects from their initial value toward `anneal_min_sd` over the course of SAEM iterations. With the `:exponential` and `:linear` schedules the prior SD reaches `anneal_min_sd` at the final iteration, which effectively collapses the annealed RE into a fixed shift - the sampler can no longer move it away from its mean, so it behaves as a fixed effect without requiring a model change. With `:gamma` the prior SD ends at `sd0 * (maxiters - t0)^(-kappa)`, about 4% of `sd0` with the defaults, so the RE is shrunk but not collapsed (see [Schedule Options](#Schedule-Options) below).
 
 Both the E-step sampler and the M-step Q function see the shrunken SD at each iteration, so the annealing is consistent across the entire algorithm.
 
@@ -111,8 +112,8 @@ Annealing is useful when:
 
 A random effect is eligible for annealing if and only if:
 
-1. Its declared distribution is `Normal(μ, σ)`.
-2. The SD argument `σ` is a plain numeric literal - not a fixed-effect parameter, covariate, or helper expression.
+1. Its declared distribution is `Normal(μ, σ)` or `MvNormal(μ, Σ)`.
+2. For `Normal`, the SD argument `σ` is a plain numeric literal - not a fixed-effect parameter, covariate, or helper expression. For `MvNormal`, the start SD is the largest marginal SD of the initial distribution.
 
 Valid examples:
 ```julia
@@ -124,12 +125,12 @@ Invalid examples (raise a clear error at startup):
 ```julia
 eta = RandomEffect(Normal(0.0, tau); column=:ID)   # SD is fixed-effect param tau (not eligible)
 eta = RandomEffect(Normal(mu, tau);  column=:ID)   # both mu and tau are params   (not eligible)
-eta = RandomEffect(MvNormal(...);    column=:ID)   # not Normal                   (not eligible)
+eta = RandomEffect(Gamma(2.0, 1.0);  column=:ID)   # not Normal or MvNormal       (not eligible)
 ```
 
 ### Schedule Options
 
-The three built-in schedules all start from the initial literal SD (`sd0`) and finish at `anneal_min_sd` by the last iteration.
+The three built-in schedules all start from the initial SD (`sd0`). `:exponential` and `:linear` finish at `anneal_min_sd` by the last iteration. `:gamma` keeps `sd0` for `iter ≤ t0`, then decays as `sd0 * (iter - t0)^(-kappa)` (floored at `anneal_min_sd`) and ends at `sd0 * (maxiters - t0)^(-kappa)`, about 4% of `sd0` with the defaults.
 
 | Schedule | Shape | Notes |
 | --- | --- | --- |
@@ -147,6 +148,7 @@ When `builtin_stats=:closed_form` (or `:auto`) and an annealed RE also appears i
 using NoLimits
 using DataFrames
 using Distributions
+import Turing
 
 model = @Model begin
     @fixedEffects begin
@@ -171,6 +173,16 @@ model = @Model begin
         y ~ Normal(mu, sigma)
     end
 end
+
+df = DataFrame(
+    ID = repeat(1:6, inner = 3),
+    SITE = repeat([:S1, :S2], inner = 9),
+    t = repeat([0.0, 1.0, 2.0], 6),
+    y = [0.42, 0.71, 0.88, 1.35, 1.49, 1.80, -0.31, -0.12, 0.15,
+         0.93, 1.10, 1.37, 0.05, 0.31, 0.44, 1.62, 1.85, 2.01],
+)
+
+dm = DataModel(model, df; primary_id=:ID, time_col=:t)
 
 # Collapse eta_site toward a fixed effect over the run
 method = NoLimits.SAEM(;
@@ -464,6 +476,7 @@ using NoLimits
 using DataFrames
 using Distributions
 using ComponentArrays
+import Turing
 
 model = @Model begin
     @fixedEffects begin

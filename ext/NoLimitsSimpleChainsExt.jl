@@ -9,7 +9,7 @@ using Random: Xoshiro
 import ForwardDiff
 import StaticArrays
 import NoLimits: NNParameters, _nn_model_fun, _to_type, _value_type, _check_nn_prior,
-    Priorless
+    Priorless, _check_param_length
 
 function NNParameters(
         chain::SimpleChain; name::Symbol = :unnamed,
@@ -116,10 +116,13 @@ function _check_sc_plan(chain, plan, name::Symbol)
     return nothing
 end
 
-function _simplechain_model_fun(chain, name::Symbol)
+function _simplechain_model_fun(chain, name::Symbol, fname::Symbol)
     plan = _sc_plan(chain, name)
     plan === nothing || _check_sc_plan(chain, plan, name)
+    n_par = Int(SimpleChains.numparam(chain))
     return (x, θ) -> begin
+        # SimpleChains does not check the parameter length and reads past a short vector.
+        _check_param_length("NN", name, fname, θ, n_par)
         TT = promote_type(eltype(θ), _value_type(x))
         if _sc_dual_depth(TT) > SC_MAX_DUAL_DEPTH
             plan === nothing && _sc_deep_ad_unsupported(name, chain)
@@ -129,7 +132,7 @@ function _simplechain_model_fun(chain, name::Symbol)
     end
 end
 function _nn_model_fun(chain::SimpleChain, p::NNParameters, ::Type{T}) where {T}
-    return _simplechain_model_fun(chain, p.name)
+    return _simplechain_model_fun(chain, p.name, p.function_name)
 end
 
 end

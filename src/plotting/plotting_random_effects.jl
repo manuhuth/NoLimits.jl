@@ -160,6 +160,28 @@ function _ebe_by_level_mcmc(
     return out, value_cols
 end
 
+# MvLogitNormal diagnostics use the d ALR coordinates log(w_c / w_{d+1}), the scale of
+# `_marginal_normal` and `_standardize_re`; other distributions keep their values.
+_re_diag_coords(dist, v::AbstractVector) = dist isa Distributions.MvLogitNormal ?
+    _re_alr(v) : Float64.(collect(v))
+
+function _re_alr(v::AbstractVector)
+    w = max.(Float64.(collect(v)), 1.0e-300)
+    return log.(w[begin:(end - 1)]) .- log(w[end])
+end
+
+function _re_diag_names(dist, value_cols)
+    dist isa Distributions.MvLogitNormal || return value_cols
+    return [string("log(", value_cols[c], "/", value_cols[end], ")") for c in 1:(length(value_cols) - 1)]
+end
+
+# EBE map and column names on the diagnostic scale (see `_re_diag_coords`).
+function _re_diag_ebe(ebe_map::AbstractDict, value_cols, dist)
+    dist isa Distributions.MvLogitNormal || return ebe_map, value_cols
+    out = Dict{Any, Vector{Float64}}(lvl => _re_alr(v) for (lvl, v) in ebe_map)
+    return out, _re_diag_names(dist, value_cols)
+end
+
 function _standardize_re(
         dist, val::Vector{Float64}; flow_samples::Int = 500, rng::AbstractRNG = _default_rng()
     )

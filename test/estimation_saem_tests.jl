@@ -403,7 +403,23 @@ end
     @test_throws ArgumentError NoLimits.MCEM(; atol_theta = -1.0)
     @test_throws ArgumentError NoLimits.MCEM(; sampler = 42)
     @test_throws ArgumentError NoLimits.MCEM_MCMC(; sampler = :mh)
+    # Enzyme with a numeric M-step is refused up front; closed-form-only fits pass (#527).
+    @test_throws ArgumentError NoLimits._saem_check_enzyme_mstep(
+        NoLimits.Optimization.AutoEnzyme(), [:b]
+    )
+    @test NoLimits._saem_check_enzyme_mstep(NoLimits.Optimization.AutoEnzyme(), Symbol[]) === nothing
+    @test NoLimits._saem_check_enzyme_mstep(NoLimits.Optimization.AutoForwardDiff(), [:b]) === nothing
     @test_logs (:warn, r"never move") SaemixMH(n_kern1 = 0, n_kern2 = 0, n_kern3 = 0)
+
+    # The default line searches cap the first step, and every constructor keyword is
+    # described in the docstring.
+    @test NoLimits.SAEM().optimizer.linesearch!.maxstep == 1.0
+    @test NoLimits.SAEM().saem.ebe_optimizer.linesearch!.maxstep == 1.0
+    for T in (NoLimits.SAEM, NoLimits.MCEM)
+        doc = string(Base.Docs.doc(T))
+        kws = Base.kwarg_decl(first(m for m in methods(T) if !isempty(Base.kwarg_decl(m))))
+        @test isempty(filter(k -> !occursin(Regex("\\b" * string(k) * "\\b"), doc), kws))
+    end
 
     # names are checked against the model at fit start
     dm = fx_re_dm()
@@ -588,11 +604,32 @@ end
         )
     )
     @test NoLimits.get_converged(res)
-    @test 16 <= res.result.iterations < 100
     diag = NoLimits.get_notes(res).diagnostics
     @test isnan(diag.drift_θ[1])  # window not yet full
     @test isfinite(diag.drift_θ[end])
     @test isfinite(diag.drift_Q[end])
+    # The test passes at iteration 16; a terminal phase of `convergence_window` iterations
+    # with γ_j = 1/j, j from ⌈1/γ⌉, follows before the fit returns (#530).
+    @test res.result.iterations == 26
+    @test diag.schedule_phase[16] !== :terminal
+    @test all(==(:terminal), diag.schedule_phase[17:26])
+    j0 = ceil(Int, 1 / diag.gamma[16])
+    @test diag.gamma[17:26] == 1 ./ (j0:(j0 + 9))
+    # maxiters cuts the terminal phase short; the fit is still converged.
+    res20 = fit_model(
+        _SAEM_DM_S,
+        NoLimits.SAEM(;
+            louis_draws = 50,
+            sampler = MH(),
+            turing_kwargs = (n_samples = 2, n_adapt = 2, progress = false),
+            sa_burnin_iters = 0, t0 = 5, maxiters = 20, mcmc_steps = 1,
+            q_store_max = 2, convergence_window = 10, consecutive_params = 2,
+            atol_theta = Inf, rtol_theta = Inf, atol_Q = Inf, rtol_Q = Inf
+        )
+    )
+    @test NoLimits.get_converged(res20)
+    @test res20.result.iterations == 20
+    @test count(==(:terminal), NoLimits.get_notes(res20).diagnostics.schedule_phase) == 4
 end
 
 @testset "SAEM no early stop before drift window fills" begin
@@ -625,6 +662,40 @@ end
             @test !isempty(re)
         end
     end
+end
+
+@testset "SAEM anneal_to_fixed on a shared RE: final EBE candidates follow the re-batching (#540)" begin
+    dm = fx_mg_dm()
+    # SAEM batches by site (η_site links IDs); pinning η_site splits them per ID.
+    _, src, _ = NoLimits.build_re_batch_infos(dm, NamedTuple())
+    _, dst, _ = NoLimits.build_re_batch_infos(dm, (; η_site = (; A = 0.0, B = 0.0)))
+    @test length(src) == 2 && length(dst) == 4
+    # candidate rows of η_id carry `i + c / 10` (individual i, column c); η_site rows NaN
+    cands = map(src) do info
+        M = fill(NaN, NoLimits.get_n_b(info), 3)
+        li_info = NoLimits.get_batch_re_info(info)[1]
+        for (li, i) in enumerate(NoLimits.get_re_reps(li_info)), c in 1:3
+            M[NoLimits.get_re_ranges(li_info)[li], c] .= i + c / 10
+        end
+        M
+    end
+    mapped = NoLimits._remap_batch_candidates(dm, src, cands, dst)
+    @test length(mapped) == 4
+    for (d, info) in enumerate(dst)
+        i = only(NoLimits.get_batch_individuals(info))
+        @test mapped[d] == reshape([i + c / 10 for c in 1:3], 1, 3)
+    end
+
+    res = fit_model(
+        dm, NoLimits.SAEM(;
+            louis_draws = 50, sampler = MH(),
+            turing_kwargs = (n_samples = 2, n_adapt = 2, progress = false),
+            anneal_to_fixed = (:η_site,), SAEM_FAST...
+        )
+    )
+    re = NoLimits.get_random_effects(dm, res)
+    @test all(==(0.0), re.η_site.η_site_1)
+    @test nrow(re.η_id) == 4 && all(isfinite, re.η_id.η_id_1)
 end
 
 @testset "SAEM constants_re" begin
@@ -694,6 +765,23 @@ end
     rt = fit_model(dm, mbs; serialization = EnsembleThreads(), rng = MersenneTwister(4))
     @test NoLimits.get_params(rs; scale = :transformed) ==
         NoLimits.get_params(rt; scale = :transformed)
+    # Incremental variant: duplicated callable indices are ignored (they used to sample a
+    # batch twice, concurrently under threads); empty or out-of-range selections error.
+    m_inc = NoLimits.SAEM(; louis_draws = 50, merge(fast, (; maxiters = 10, sa_burnin_iters = 2))...)
+    dup(n, it, r) = [mod1(it, n), mod1(it, n), mod1(it + 2, n), mod1(it + 2, n)]
+    ded(n, it, r) = [mod1(it, n), mod1(it + 2, n)]
+    fit_s(s, ser) = NoLimits.get_params(
+        fit_model(dm, NoLimits.MiniBatch(m_inc; schedule = s); serialization = ser, rng = MersenneTwister(5));
+        scale = :transformed
+    )
+    p_ded = fit_s(ded, EnsembleSerial())
+    @test fit_s(dup, EnsembleSerial()) == p_ded
+    @test all(_ -> fit_s(dup, EnsembleThreads()) == p_ded, 1:3)
+    @test fit_s((n, it, r) -> Set([1, 3]), EnsembleSerial()) isa ComponentArray
+    @test_throws r"empty batch selection" fit_model(dm, NoLimits.MiniBatch(m_inc; schedule = (n, it, r) -> Int[]))
+    @test_throws r"outside the valid range 1:4" fit_model(
+        dm, NoLimits.MiniBatch(m_inc; schedule = (n, it, r) -> [n + 1])
+    )
 end
 
 @testset "SAEM optimizer Adam (OptimizationOptimisers)" begin
@@ -852,6 +940,21 @@ end
     Ωs = Matrix(θs.Ω)
     @test Ωs[1, 2] / sqrt(Ωs[1, 1] * Ωs[2, 2]) < 0.95
     @test margll(θs) > -negll(x) - 0.5
+
+    # With `a` fixed by constants the maximizer of `b` depends on Ω, so neither `b` nor Ω
+    # has a closed-form update; the moment update b = mean(η[2]) converged off the MLE.
+    cf_c, num_c = NoLimits.saem_closed_form_eligibility(dmf; constants = (; a = 0.0))
+    @test cf_c == [:σ]
+    @test num_c == [:b, :Ω]
+    # the federated primitives follow the same routing
+    θc = NoLimits.get_θ0_untransformed(fef)
+    θc.a = 0.0
+    mc = NoLimits.MCEM(; sampler = MH(), turing_kwargs = (n_samples = 5, n_adapt = 5, progress = false))
+    draws_c, _ = NoLimits.mcem_e_step(dmf, θc, mc, nothing; rng = Random.Xoshiro(3))
+    st_c = NoLimits.saem_sufficient_statistics(dmf, θc, draws_c; constants = (; a = 0.0))
+    @test !haskey(st_c.re, :η)
+    upd_c = NoLimits.saem_closed_form_mstep(dmf, st_c, nothing, θc, 1.0; constants = (; a = 0.0))
+    @test keys(upd_c.θ_updates) == (:σ,)
 end
 
 @testset "SAEM builtin_stats gaussian_re (multivariate diagonal + means)" begin
@@ -942,6 +1045,22 @@ end
     )
     @test res isa FitResult
     θ = NoLimits.get_params(res; scale = :untransformed)
+
+    # A mean fixed by `constants` is known: one frozen step from re_0 gives ω as the root
+    # mean square of η about it, not about the draws' own mean.
+    E = [-1.9, -2.0, -2.1]
+    m1 = NoLimits.SAEM(;
+        louis_draws = 50, maxiters = 1, t0 = 1, sa_burnin_iters = 0, mcmc_steps = 1,
+        sampler = SaemixMH(n_kern1 = 0, n_kern2 = 0, n_kern3 = 0), progress = false,
+        sa_anneal_alpha = 0.0
+    )
+    r1 = fit_model(
+        dm, m1; constants = (; μ = 0.2), store_eb_modes = false,
+        re_0 = (η = DataFrame(ID = [:A, :B, :C], η = E),)
+    )
+    θ1 = NoLimits.get_params(r1; scale = :untransformed)
+    @test θ1.μ == 0.2
+    @test θ1.ω ≈ sqrt(sum(abs2, E .- 0.2) / 3) rtol = 1.0e-6
 end
 
 @testset "SAEM builtin_stats gaussian_re (multiple RE dists)" begin

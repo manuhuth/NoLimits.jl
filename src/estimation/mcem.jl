@@ -72,9 +72,14 @@ MCMC-based E-step for [`MCEM`](@ref). Accepts the native samplers
   fails with an ambiguity error. To restore the pre-0.2.3 default, pass
   `MCEM_MCMC(sampler = Turing.NUTS(0.75), sample_schedule = 250)`.
 - `turing_kwargs::NamedTuple`: forwarded to `Turing.sample`; ignored by the native samplers.
-- `sample_schedule`: samples per E-step — `Int`, `Vector{Int}`, or `Function(iter)->Int`.
-  Defaults to `100`.
-- `warm_start::Bool = true`: initialize sampler from previous iteration's modes.
+  Its `n_samples` is overridden by `sample_schedule` and is read only when
+  `sample_schedule = nothing`.
+- `sample_schedule`: samples per E-step — `Int`, `Vector{Int}`, `Function(iter)->Int`, or
+  `nothing` (use `turing_kwargs.n_samples`, default 100). Defaults to `100`.
+- `warm_start::Bool = true`: initialize sampler from previous iteration's modes. With `false` every
+  E-step after the first starts a new chain from a prior draw; with `SaemixMH` that chain
+  first runs `cold_start_sweeps` (default 50) burn-in sweeps that are discarded, so each
+  E-step costs that many sweeps more.
 - `thin::Int = 4`: keep every `thin`-th draw of the chain for the M-step (and the
   closed-form statistics), but never fewer than 25 draws: the effective interval is
   `max(1, min(thin, S ÷ 25))` for `S` draws per E-step, so small schedules are not thinned.
@@ -122,8 +127,12 @@ function _check_sample_schedule(s)
         s >= 1 || error("MCEM: sample_schedule must be ≥ 1. Got: $s")
     elseif s isa AbstractVector
         isempty(s) && error("MCEM: sample_schedule vector must not be empty.")
+        all(x -> x isa Integer, s) ||
+            error("MCEM: every sample_schedule entry must be an integer. Got: $s")
         all(>=(1), s) ||
             error("MCEM: every sample_schedule entry must be ≥ 1. Got: $s")
+    elseif !applicable(s, 1)
+        error("MCEM: sample_schedule must be an integer, a vector of integers, a function of the iteration or `nothing`. Got: $(repr(s))")
     end
     return nothing
 end
@@ -188,6 +197,8 @@ function MCEM_IS(;
     )
     n_samples > 0 || throw(ArgumentError("n_samples must be > 0"))
     warm_start_mcmc_iters >= 0 || throw(ArgumentError("warm_start_mcmc_iters must be ≥ 0"))
+    mcmc_warmup === nothing || mcmc_warmup isa MCEM_MCMC ||
+        throw(ArgumentError("MCEM_IS: mcmc_warmup must be an MCEM_MCMC or nothing; got $(typeof(mcmc_warmup)). Pass a sampler as MCEM_MCMC(sampler = ...)."))
     if warm_start_mcmc_iters > 0 && mcmc_warmup === nothing
         mcmc_warmup = MCEM_MCMC()
     end
@@ -234,13 +245,19 @@ marginal likelihood that `Laplace`/`FOCEI`/`GHQuadrature` maximize.
 - `e_step`: E-step strategy. Either [`MCEM_MCMC`](@ref) or [`MCEM_IS`](@ref). When
   omitted, defaults to `MCEM_MCMC` constructed from the legacy keyword arguments below.
 - `sampler`: (legacy) E-step sampler; used when `e_step` is not provided. Defaults to `SaemixMH()`.
-- `turing_kwargs::NamedTuple`: (legacy) forwarded to `Turing.sample`.
-- `sample_schedule::Int = 25`: (legacy) MCMC samples per E-step iteration. Each draw is
-  evaluated in every M-step objective evaluation, which dominates the cost of an iteration;
+- `turing_kwargs::NamedTuple`: (legacy) forwarded to `Turing.sample`. Its `n_samples` is
+  overridden by `sample_schedule` unless `sample_schedule = nothing`.
+- `sample_schedule::Int = 25`: (legacy) MCMC samples per E-step iteration. Each kept draw
+  is evaluated in every M-step objective evaluation, which dominates the cost of an iteration;
   25 warm-started SaemixMH sweeps (6 MH kernel steps each) per iteration were as accurate
   as 100 at a third to half of the cost per iteration in benchmark fits (an explicit
-  `MCEM_MCMC()` keeps its own default of 100 sweeps, thinned to 25 draws).
-- `warm_start::Bool = true`: (legacy) initialize sampler from previous iteration's modes.
+  `MCEM_MCMC()` keeps its own default of 100 sweeps, thinned to 25 draws). The draws are
+  thinned as in [`MCEM_MCMC`](@ref) with `thin = 4`: from 50 draws on, every
+  `min(4, S ÷ 25)`-th of the `S` draws is kept.
+- `warm_start::Bool = true`: (legacy) initialize sampler from previous iteration's modes. With `false` every
+  E-step after the first starts a new chain from a prior draw; with `SaemixMH` that chain
+  first runs `cold_start_sweeps` (default 50) burn-in sweeps that are discarded, so each
+  E-step costs that many sweeps more.
 - `verbose::Bool = false`: print per-iteration diagnostics.
 - `progress::Bool = true`: show a progress bar.
 - `store_diagnostics::Bool = false`: store per-iteration parameter trajectories
@@ -401,6 +418,8 @@ function MCEM(;
         "MCEM", builtin_stats, maxiters, convergence_window, 20;
         rtol_theta, atol_theta, rtol_Q, atol_Q
     )
+    e_step === nothing || e_step isa AbstractMCEMEStep ||
+        throw(ArgumentError("MCEM: e_step must be an MCEM_MCMC, an MCEM_IS or nothing; got $(typeof(e_step)). Pass a sampler as `sampler = ...` or MCEM_MCMC(sampler = ...)."))
     # When e_step is not provided, build MCEM_MCMC from legacy kwargs (backward compat)
     e_step_actual = if e_step === nothing
         MCEM_MCMC(sampler, _as_namedtuple(turing_kwargs), sample_schedule, warm_start)
@@ -422,7 +441,7 @@ function MCEM(;
         ebe_rescue_grad_tol, ebe_rescue_multistart_sampling
     )
     return MCEM(
-        optimizer, _as_namedtuple(optim_kwargs), _normalize_adtype(adtype), e_step_actual, em, ebe, ebe_rescue,
+        optimizer, _optim_kwargs_nt("MCEM", optim_kwargs), _normalize_adtype(adtype), e_step_actual, em, ebe, ebe_rescue,
         lb, ub, :all, verbose, progress, store_diagnostics,
         diagnostics_every, precondition, _as_symbol(builtin_stats), resid_var_param,
         re_cov_params, re_mean_params, louis, louis_draws
@@ -472,7 +491,10 @@ function _mcem_schedule(samplespec, iter::Int)
     samplespec === nothing && return 0
     samplespec isa Integer && return samplespec
     samplespec isa AbstractVector && return samplespec[min(iter, length(samplespec))]
-    return samplespec(iter)
+    S = samplespec(iter)
+    S isa Integer ||
+        error("MCEM: sample_schedule returned $(repr(S)) at iteration $iter; it must return an integer.")
+    return S
 end
 
 function _extract_b_samples(chain, info::REBatchInfo, re_names::Vector{Symbol})
@@ -660,14 +682,15 @@ function _is_init_proposal_blocks(
         end
         C = dist !== nothing ? _amh_init_cov(dist, dim, init_scale, eps_reg) :
             (init_scale + eps_reg) .* Matrix{Float64}(I(max(dim, 1)))
+        pdim = size(C, 1)  # proposal dimension (d for an MvLogitNormal on the (d+1)-simplex)
         blocks[ri] = _REAdaptBlock(
             re, re_type, dim, n_levels, ri,
             0,           # lp_offset — unused for IS
             Vector{Int}[],  # level_inds — unused for IS
             C,
-            _amh_chol_L(C, dim),
-            zeros(Float64, dim),
-            zeros(Float64, dim, dim),
+            _amh_chol_L(C, pdim),
+            zeros(Float64, pdim),
+            zeros(Float64, pdim, pdim),
             0
         )
     end
@@ -680,6 +703,8 @@ end
 function _em_re_0_bstars(dm::DataModel, batch_infos, re_0)
     re_0 isa FitResult && (re_0 = get_random_effects(dm, re_0))
     re_0 = _as_namedtuple(re_0)
+    re_0 isa NamedTuple ||
+        throw(ArgumentError("re_0 must be a FitResult or a NamedTuple of DataFrames shaped like get_random_effects output; got $(typeof(re_0))."))
     cache = get_laplace_cache(get_re_group_info(dm))
     re_groups = get_re_groups(get_random(get_model(dm)))
     re_names = get_re_names(cache)
@@ -836,10 +861,13 @@ function _mcem_center!(
         idx = [_cs_batch_indices(info, re_names, p.re, p.k) for info in batch_infos]
         for bi in eachindex(batch_infos)
             isassigned(samples_by_batch, bi) || continue
+            # the RE prior term of each batch carries its likelihood weight
+            wb = _batch_weight(dm, get_inds(batch_infos[bi]))
+            iszero(wb) && continue
             S = samples_by_batch[bi]
             nS = size(S, 2)
             w = weights_by_batch === nothing || !isassigned(weights_by_batch, bi) ?
-                fill(1.0 / nS, nS) : weights_by_batch[bi] ./ sum(weights_by_batch[bi])
+                fill(wb / nS, nS) : wb .* weights_by_batch[bi] ./ sum(weights_by_batch[bi])
             for m in 1:nS, i in idx[bi]
                 if lnm
                     (S[i, m] > 0 && isfinite(prior_locs[bi][i])) || continue
@@ -1134,13 +1162,13 @@ function _is_gaussian_sample_batch(
             re_type = getproperty(re_types, re)
             L = block.C_chol_L
             μ = block.μ_run
-            dim = block.dim
+            pdim = size(block.C, 1)
             for li in eachindex(levels)
                 r = get_ranges(re_info)[li]
                 # Draw z ~ N(μ, C) in bijected space
                 z = _amh_propose(rng, μ, L)
                 # Back-transform to natural space
-                η = _amh_bij_inverse(re_type, dim == 1 ? z[1] : z)
+                η = _amh_bij_inverse(re_type, get_is_scalar(re_info) ? z[1] : z)
                 if get_is_scalar(re_info)
                     η_val = η isa AbstractVector ? η[1] : Float64(η)
                     b[first(r)] = η_val
@@ -1159,7 +1187,7 @@ function _is_gaussian_sample_batch(
                     qm = q_mv[ri]
                     if qm === nothing
                         Cfull = Matrix(block.C)
-                        for d in 1:dim
+                        for d in 1:pdim
                             Cfull[d, d] += 1.0e-14
                         end
                         qm = MvNormal(μ, Symmetric(Cfull))
@@ -1244,11 +1272,11 @@ function _is_update_blocks!(
         isempty(levels) && continue
         block = blocks[ri]
         re_type = getproperty(re_types, re)
-        dim = block.dim
+        pdim = size(block.C, 1)
         n_lev = length(levels)
         n_pts = n_lev * n_samp
         # Collect z-vectors (in bijected space) and pooled weights
-        zs = Matrix{Float64}(undef, dim, n_pts)
+        zs = Matrix{Float64}(undef, pdim, n_pts)
         ws_pooled = Vector{Float64}(undef, n_pts)
         k = 0
         for m in 1:n_samp
@@ -1258,8 +1286,8 @@ function _is_update_blocks!(
                 r = get_ranges(re_info)[li]
                 η = get_is_scalar(re_info) ? b[first(r)] : Vector{Float64}(view(b, r))
                 z = _amh_bij_forward(re_type, η)
-                z_v = dim == 1 ? Float64(z isa AbstractVector ? z[1] : z) : nothing
-                if dim == 1
+                z_v = pdim == 1 ? Float64(z isa AbstractVector ? z[1] : z) : nothing
+                if pdim == 1
                     zs[1, k] = z_v
                 else
                     zs[:, k] .= Vector{Float64}(z)
@@ -1277,7 +1305,7 @@ function _is_update_blocks!(
         dz = zs .- μ                         # dim × n_pts deviations
         C = Symmetric((dz .* ws_pooled') * dz')  # dim × dim
         # Regularize and re-Cholesky
-        C_reg = Symmetric(Matrix(C) + eps_reg * I(dim))
+        C_reg = Symmetric(Matrix(C) + eps_reg * I(pdim))
         try
             L = cholesky(C_reg).L
             block.μ_run .= μ
@@ -1432,6 +1460,31 @@ _mcem_thin_of(es) = 1
 _mcmc_e_step(es::MCEM_MCMC) = es
 _mcmc_e_step(es::MCEM_IS) = es.mcmc_warmup
 
+# Sample loop of one batch. A function barrier: `batch_infos` has an abstract element
+# type, so only here is `info` concrete and the per-sample calls static (#529). Returns
+# the sample average (or the IS-weighted sum) and `false` at the first non-finite value.
+function _mcem_Q_batch_acc(
+        logf_fn::F, dm::DataModel, info::I, θ::ComponentArray,
+        const_cache::REConstantsCache, cache::C, samples::AbstractMatrix, ws, ::Type{T}
+    ) where {F, I, C, T}
+    acc = zero(T)
+    # θ is fixed for this whole Q evaluation — hoist the θ-only work
+    # (symmetrize + RE-distribution table) out of the sample loop.
+    tctx = _safe_theta_ctx(dm, info, θ, cache)
+    for s in 1:size(samples, 2)
+        # zero IS weight (e.g. a draw outside the RE support) drops out of Q
+        ws !== nothing && iszero(ws[s]) && continue
+        b = view(samples, :, s)
+        logf = logf_fn(dm, info, θ, b, const_cache, cache; tctx = tctx)
+        isfinite(logf) || return (acc, false)
+        w = ws === nothing ? one(T) : T(ws[s])
+        acc += w * logf
+    end
+    # For MCMC (uniform weights) divide by count; for IS weights already sum to 1
+    ws === nothing && (acc /= size(samples, 2))
+    return (acc, true)
+end
+
 # Sample-averaged per-batch log-density. `logf_fn` selects the density:
 # `_laplace_logf_batch` (full log-joint) for the Q step, `_re_logpdf_batch`
 # (RE prior only, no ODE work) for the Q2 step. Julia specializes on the
@@ -1479,29 +1532,12 @@ function _mcem_Q_core(
             get_n_b(batch_infos[bi]) == 0 && return
             # zero weight (e.g. outside a scaled MiniBatch subset): skip its stale draws
             iszero(_batch_weight(dm, get_inds(batch_infos[bi]))) && return
-            cache_c = caches[c]
             info = batch_infos[bi]
-            samples = samples_by_batch[bi]
             ws = weights_by_batch === nothing ? nothing : weights_by_batch[bi]
-            acc = zero(Tθ)
-            # θ is fixed for this whole Q evaluation — hoist the θ-only work
-            # (symmetrize + RE-distribution table) out of the sample loop.
-            tctx = _safe_theta_ctx(dm, info, θ, cache_c)
-            for s in 1:size(samples, 2)
-                # zero IS weight (e.g. a draw outside the RE support) drops out of Q
-                ws !== nothing && iszero(ws[s]) && continue
-                b = view(samples, :, s)
-                logf = logf_fn(
-                    dm, info, θ, b, const_cache, cache_c; tctx = tctx
-                )
-                !isfinite(logf) && (bad[] = true; return)
-                w = ws === nothing ? one(Tθ) : Tθ(ws[s])
-                acc += w * logf
-            end
-            # For MCMC (uniform weights) divide by count; for IS weights already sum to 1
-            if ws === nothing
-                acc /= size(samples, 2)
-            end
+            acc::Tθ, ok::Bool = _mcem_Q_batch_acc(
+                logf_fn, dm, info, θ, const_cache, caches[c], samples_by_batch[bi], ws, Tθ
+            )
+            ok || (bad[] = true; return)
             partial_obj[bi] = _batch_weight(dm, get_inds(info)) * acc
         end
         bad[] && return Tθ(Inf)
@@ -1512,23 +1548,11 @@ function _mcem_Q_core(
         ll_cache_local = ll_cache isa Vector ? ll_cache[1] : ll_cache
         for (bi, info) in enumerate(batch_infos)
             (get_n_b(info) == 0 || iszero(_batch_weight(dm, get_inds(info)))) && continue
-            samples = samples_by_batch[bi]
             ws = weights_by_batch === nothing ? nothing : weights_by_batch[bi]
-            acc = zero(Tθ)
-            tctx = _safe_theta_ctx(dm, info, θ, ll_cache_local)
-            for s in 1:size(samples, 2)
-                ws !== nothing && iszero(ws[s]) && continue
-                b = view(samples, :, s)
-                logf = logf_fn(
-                    dm, info, θ, b, const_cache, ll_cache_local; tctx = tctx
-                )
-                !isfinite(logf) && return Tθ(Inf)
-                w = ws === nothing ? one(Tθ) : Tθ(ws[s])
-                acc += w * logf
-            end
-            if ws === nothing
-                acc /= size(samples, 2)
-            end
+            acc::Tθ, ok::Bool = _mcem_Q_batch_acc(
+                logf_fn, dm, info, θ, const_cache, ll_cache_local, samples_by_batch[bi], ws, Tθ
+            )
+            ok || return Tθ(Inf)
             total += _batch_weight(dm, get_inds(info)) * acc
         end
     end
@@ -1727,7 +1751,8 @@ function _fit_model(
     end
 
     _cf_cfg = _saem_resolve_closed_form_config(
-        dm, _mcem_saem_opts(method), extra_objective; label = "MCEM", penalty = penalty
+        dm, _mcem_saem_opts(method), extra_objective; label = "MCEM", penalty = penalty,
+        constants = constants
     )
     cf_mode = _cf_cfg.builtin_stats_mode
     if cf_mode == :closed_form && method.e_step isa MCEM_IS
@@ -2023,7 +2048,13 @@ function _fit_model(
             # Plain Monte Carlo average over THIS iteration's draws. MCEM keeps no
             # stochastic-approximation state, and routing through `_saem_blend` with
             # γ = 1 would not be bitwise the draws' own mean.
-            b_chains = [[view(s, :, c) for c in axes(s, 2)] for s in samples_by_batch]
+            # A batch with every RE level pinned has no draws but still contributes its
+            # outcome statistics, once per draw like the free batches.
+            n_free_draws = max(maximum(size(s, 2) for s in samples_by_batch; init = 0), 1)
+            b_chains = map(samples_by_batch) do s
+                s0 = size(s, 1) == 0 ? zeros(eltype(s), 0, n_free_draws) : s
+                [view(s0, :, c) for c in axes(s0, 2)]
+            end
             n_draws = [length(ch) for ch in b_chains]
             θ_cf = ComponentArray(θu_curr, getaxes(θu_curr))
             stats_cf = _saem_builtin_collect_current_stats(
@@ -2064,11 +2095,14 @@ function _fit_model(
                 _, _, _q2_from_z, _z_from_q2 = _precondition_maps(
                     get_model(dm), q2_free_now, θt_q2, axs_q2, _precondition_on(method)
                 )
+                # Single-assignment alias: `θt_full_curr` is reassigned per iteration, so
+                # capturing it directly boxes it (untyped for Enzyme).
+                θt_full_q2_base = θt_full_curr
                 function obj_q2(z, p)
                     any(isnan, z) && return eltype(z)(Inf)
                     ψt_ca = _q2_from_z(z)
                     T = eltype(ψt_ca)
-                    θt_full_q2 = ComponentArray(T.(collect(θt_full_curr)), axs_full)
+                    θt_full_q2 = ComponentArray(T.(collect(θt_full_q2_base)), axs_full)
                     for name in q2_free_now
                         setproperty!(θt_full_q2, name, getproperty(ψt_ca, name))
                     end
@@ -2085,7 +2119,7 @@ function _fit_model(
                     fe, q2_free_now, collect(θt_q2), method.optimizer, user_lb,
                     user_ub, NamedTuple(); allow_bbo = false, method_label = "MCEM"
                 )
-                optf_q2 = OptimizationFunction(obj_q2, method.adtype)
+                optf_q2 = _mstep_plain_optf(obj_q2, method.adtype)
                 z0_q2 = _z_from_q2(θ0_q2)
                 prob_q2 = use_bounds_q2 ?
                     OptimizationProblem(
@@ -2149,15 +2183,16 @@ function _fit_model(
             # Keyed on θt, not z, and the cache must stay INSIDE this loop: with a per-iteration
             # anchor, z = 0 means a different θt each iteration, so a hoisted cache would return
             # iteration 1's objective forever and report instant convergence with no error.
-            obj_cache = (θ = Ref{Any}(nothing), obj = Ref{Any}(nothing))
+            obj_cache = (θ = Ref{Union{Nothing, Vector{Float64}}}(nothing), obj = Ref(NaN))
+            cache_on = _mstep_value_cache_on(method.adtype)
             function obj_only(z, p)
-                any(isnan, z) && return Inf
+                any(isnan, z) && return eltype(z)(Inf)
                 θt_free_loc = _θt_from_z(z)
                 θt_vec = θt_free_loc
-                use_cache = !(eltype(θt_free_loc) <: ForwardDiff.Dual)
-                if use_cache && obj_cache.θ[] !== nothing &&
-                        length(obj_cache.θ[]) == length(θt_vec)
-                    _maxabsdiff(θt_vec, obj_cache.θ[]) == 0.0 && return obj_cache.obj[]
+                use_cache = cache_on && eltype(θt_free_loc) === Float64
+                cached_θ = obj_cache.θ[]
+                if use_cache && cached_θ !== nothing && length(cached_θ) == length(θt_vec)
+                    _maxabsdiff(θt_vec, cached_θ) == 0.0 && return obj_cache.obj[]
                 end
                 T = eltype(θt_free_loc)
                 θt_full_loc = ComponentArray(T.(θ_const_t_q1), axs_full_q1)
@@ -2175,13 +2210,13 @@ function _fit_model(
                         dm, batch_infos, θu, const_cache, ll_cache, samples_by_batch,
                         weights_by_batch; serialization = serialization, q_cache = q_cache
                     )
-                !isfinite(Q) && return Inf
+                !isfinite(Q) && return T(Inf)
                 obj = -Q + _penalty_value(θu, penalty)
                 extra_objective === nothing || (obj += extra_objective(θu))
-                !isfinite(obj) && return Inf
+                !isfinite(obj) && return T(Inf)
                 _saem_mstep_record!(mstep_curv, z, obj)   # gradients for the carried curvature
                 if use_cache
-                    obj_cache.θ[] = copy(θt_vec)
+                    obj_cache.θ[] = copyto!(Vector{Float64}(undef, length(θt_vec)), θt_vec)
                     obj_cache.obj[] = obj
                 end
                 return obj
@@ -2393,7 +2428,8 @@ function _fit_model(
     result = MCEMResult(nothing, Q_prev, length(diag.Q_hist), nothing, notes, eb_modes)
     return FitResult(
         method, result, summary, diagnostics,
-        store_data_model ? dm : nothing, args, fit_kwargs
+        store_data_model ? dm : nothing, args,
+        _with_data_fingerprint(fit_kwargs, dm, store_data_model)
     )
 end
 

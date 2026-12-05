@@ -35,14 +35,15 @@ Fields:
 - `parameter_names::Vector{Symbol}`: names on the transformed scale.
 - `parameter_names_natural::Union{Nothing, Vector{Symbol}}`: names on the natural scale,
   or `nothing` if identical to `parameter_names`. For `ProbabilityVector` and
-  `DiscreteTransitionMatrix` parameters the Wald backend extends the natural scale with
+  `DiscreteTransitionMatrix` parameters the Wald and profile backends extend the natural scale with
   the derived last probability / last-column entries, giving more names than the
   transformed scale.
 - `estimates_transformed`, `estimates_natural`: point estimates on each scale.
 - `intervals_transformed`, `intervals_natural`: [`UQIntervals`](@ref) or `nothing`.
 - `vcov_transformed`, `vcov_natural`: variance-covariance matrices or `nothing`.
-- `draws_transformed`, `draws_natural`: posterior/bootstrap draws (n_draws × n_params, one
-  row per draw and columns aligned with the parameter names) or `nothing`.
+- `draws_transformed`, `draws_natural`: posterior draws (`:chain`, `:mcmc_refit`) or Gaussian
+  draws of the Wald approximation (`:wald`), n_draws × n_params with one row per draw and
+  columns aligned with the parameter names; `nothing` for `:profile`.
 - `diagnostics::NamedTuple`: backend-specific diagnostic information.
 """
 struct UQResult

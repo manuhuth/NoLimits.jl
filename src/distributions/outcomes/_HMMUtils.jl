@@ -23,6 +23,21 @@ using Distributions
     return m + log(s)
 end
 
+# One discrete-time step Mᵀp as a plain loop. Enzyme forward mode with runtime activity
+# returned wrong derivatives through the BLAS product `transpose(M) * p` (#539).
+function _hmm_propagate_dt(M::AbstractMatrix, p::AbstractVector)
+    T = promote_type(eltype(M), eltype(p))
+    out = Vector{T}(undef, size(M, 2))
+    @inbounds for j in axes(M, 2)
+        acc = zero(T)
+        for i in axes(M, 1)
+            acc += M[i, j] * p[i]
+        end
+        out[j] = acc
+    end
+    return out
+end
+
 # Static-length view of a state-probability vector, sized by the (type-level)
 # number of emission distributions: lets logpdf/posterior fuse their per-state
 # work into tuple operations without allocating intermediate vectors.
@@ -37,7 +52,7 @@ end
 # `posterior_hidden_states`; they specialise this accessor to propagate ONCE and
 # reuse it for both, using the EXACT per-state ops of the two methods (bit-identical
 # values). The generic fallback below just calls both — correct for every family;
-# the discrete-time families inline `transpose(M)*p` and so share nothing, gaining
+# the discrete-time families inline `_hmm_propagate_dt` and so share nothing, gaining
 # nothing from a specialisation but losing nothing from the fallback. Specialisations
 # live in the CT family files (ContinuousTimeHMM / MVContinuousTimeHMM /
 # ContinuousTimeObservedStatesMarkovModel / CoarsedObservedStatesMarkoModel).
@@ -81,6 +96,8 @@ end
 # used to be accepted and then produce silent NaNs inside `probabilities_hidden_states`
 # (#207). The tolerance is loose enough for stick-breaking round-off during fitting.
 const _HMM_ROW_ATOL = 1.0e-6
+# Generator rows: |row sum| <= 1e-8 · max_j |Q[i, j]|.
+const _HMM_GENERATOR_ROW_RTOL = 1.0e-8
 
 function _hmm_check_transition_matrix(M::AbstractMatrix, label = "transition_matrix")
     n = size(M, 1)
@@ -117,8 +134,9 @@ function _hmm_check_generator_matrix(Q::AbstractMatrix, label = "transition_matr
             s += q
             scale = max(scale, abs(q))
         end
-        # the relative term admits the rounding of `-(sum of rates)` at large rates
-        isapprox(s, zero(s); atol = _HMM_ROW_ATOL + 1.0e-12 * scale) ||
+        # Rates carry the time unit, so the tolerance is relative to the row's largest entry
+        # (#533); an absolute one accepted non-generators with small rates.
+        abs(s) <= _HMM_GENERATOR_ROW_RTOL * scale ||
             throw(DomainError(s, "$(label) row $(i) sums to $(s); each row of a continuous-time generator must sum to 0."))
     end
     return nothing
@@ -126,13 +144,14 @@ end
 
 # log(p) for a state probability. Below 1e-150 the argument is first rescaled by an
 # exact power of two: nested-Dual second-order partials of log carry 1/p², which
-# underflows to -Inf there although the value is finite.
+# underflows to -Inf there although the value is finite. Float exponents: Enzyme's type
+# analysis rejects the integer bit arithmetic of `exp2(::Int)`.
 @inline function _hmm_log(p)
     v = _primal(p)
     (v > 0 && v < 1.0e-150) || return log(p)
     e = exponent(v)
     h = -e ÷ 2
-    return log((p * exp2(h)) * exp2(-e - h)) + e * log(2.0)
+    return log((p * exp2(Float64(h))) * exp2(Float64(-e - h))) + e * log(2.0)
 end
 
 # Posterior from per-state log weights lw (log prior + log emission) with
@@ -154,8 +173,9 @@ function _hmm_mixture_quantile(hmm, p::Real)
     dists = hmm.emission_dists
     p == 0 && return minimum(map(d -> quantile(d, 0.0), dists))
     p == 1 && return maximum(map(d -> quantile(d, 1.0), dists))
-    lb = minimum(map(d -> quantile(d, 1.0e-9), dists))
-    ub = maximum(map(d -> quantile(d, 1 - 1.0e-9), dists))
+    # The mixture quantile lies between the smallest and the largest component quantile.
+    lb = minimum(map(d -> quantile(d, p), dists))
+    ub = maximum(map(d -> quantile(d, p), dists))
     if all(d -> d isa Distributions.DiscreteUnivariateDistribution, dists)
         lo, hi = floor(Int, lb), ceil(Int, ub)
         while lo < hi

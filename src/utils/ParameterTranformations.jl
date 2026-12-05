@@ -557,7 +557,7 @@ _scalar_value(x::ForwardDiff.Dual) = _scalar_value(ForwardDiff.value(x))
 # value and single-level Fréchet paths bit-identical), and a Dual-generic scaling-and-
 # squaring Padé (Higham degree 13; only +, *, \, I) for Dual eltypes, which arise only at
 # 2nd+ ForwardDiff order (nested Hessian) where `exp(::Matrix{Dual})` has no BLAS method.
-_matexp(M::AbstractMatrix{<:LinearAlgebra.BlasFloat}) = exp(M)
+_matexp(M::AbstractMatrix{<:LinearAlgebra.BlasFloat}) = (_matexp_checked_norm(M); exp(M))
 _matexp(M::AbstractMatrix{<:Real}) = _matexp_pade(M)
 
 # Plain-loop matrix product and 1-norm (no BLAS/LAPACK), so that Enzyme forward mode can
@@ -585,6 +585,15 @@ function _opnorm1_value(M::AbstractMatrix)
         end
         nrm = max(nrm, c)
     end
+    return nrm
+end
+
+# Scaling and squaring takes `ceil(Int, log2(norm))`, which throws `InexactError` when the
+# 1-norm overflows even though every entry is finite. A `DomainError` is a numeric error,
+# so the likelihood scores the point -Inf like other failed solves.
+@inline function _matexp_checked_norm(M::AbstractMatrix)
+    nrm = _opnorm1_value(M)
+    isinf(nrm) && throw(DomainError(nrm, "matrix exponential: the 1-norm of the argument is not finite."))
     return nrm
 end
 
@@ -649,7 +658,7 @@ function _matexp_pade(M::AbstractMatrix{<:Real})
         1187353796428800.0, 129060195264000.0, 10559470521600.0, 670442572800.0,
         33522128640.0, 1323241920.0, 40840800.0, 960960.0, 16380.0, 182.0, 1.0,
     )
-    nrm = _opnorm1_value(M)
+    nrm = _matexp_checked_norm(M)
     s = nrm > 5.371920351148152 ? ceil(Int, log2(nrm / 5.371920351148152)) : 0
     A = M ./ 2.0^s
     mm = _matmul_loops
@@ -969,27 +978,35 @@ function _liepsd_forward_blocks(
         end
         sub = Matrix(Symmetric(Σsym[dims, dims]))
         if isdiag(sub)
-            for (loc, d) in enumerate(dims)
-                λ[d] = log(sub[loc, loc])
+            vals = diag(sub)
+            order = _liepsd_fixed_order(vals, dims, layout)
+            if order === nothing || order == 1:length(order) || _liepsd_pins_in_place(vals, dims, layout)
+                for (loc, d) in enumerate(dims)
+                    λ[d] = log(vals[loc])
+                end
+                continue
             end
-            continue
-        end
-        F = eigen(sub)
-        vals = F.values
-        U = Matrix(F.vectors)
-        order = _liepsd_fixed_order(vals, dims, layout)
-        if order === nothing
-            det(U) < 0 && (U[:, 1] .= .-U[:, 1])
-        else
+            # a pinned eigenvalue sits at another diagonal position: permute it into place
             vals = vals[order]
-            U = U[:, order]
-            # nonnegative diagonal keeps log(U) principal; fix det on the weakest column
-            for k in 1:size(U, 2)
-                U[k, k] < 0 && (U[:, k] .= .-U[:, k])
-            end
-            if det(U) < 0
-                k = argmin(abs.(diag(U)))
-                U[:, k] .= .-U[:, k]
+            U = _liepsd_signed_permutation(order)
+        else
+            F = eigen(sub)
+            vals = F.values
+            U = Matrix(F.vectors)
+            order = _liepsd_fixed_order(vals, dims, layout)
+            if order === nothing
+                det(U) < 0 && (U[:, 1] .= .-U[:, 1])
+            else
+                vals = vals[order]
+                U = U[:, order]
+                # nonnegative diagonal keeps log(U) principal; fix det on the weakest column
+                for k in 1:size(U, 2)
+                    U[k, k] < 0 && (U[:, k] .= .-U[:, k])
+                end
+                if det(U) < 0
+                    k = argmin(abs.(diag(U)))
+                    U[:, k] .= .-U[:, k]
+                end
             end
         end
         for (loc, d) in enumerate(dims)
@@ -1028,6 +1045,41 @@ function _liepsd_fixed_order(vals::AbstractVector, dims::Vector{Int}, layout)
         order[loc] == 0 && (order[loc] = popfirst!(rest))
     end
     return order
+end
+
+# Diagonal block whose pinned dimensions already hold a closest eigenvalue: the positional
+# assignment is valid, and ties must not trigger a rotation (identity starts).
+function _liepsd_pins_in_place(vals::AbstractVector, dims::Vector{Int}, layout)
+    for k in eachindex(layout.fixed_idx)
+        loc = findfirst(==(layout.fixed_idx[k]), dims)
+        loc === nothing && continue
+        dist = abs(log(vals[loc]) - layout.fixed_val[k])
+        any(j -> abs(log(vals[j]) - layout.fixed_val[k]) < dist, eachindex(vals)) && return false
+    end
+    return true
+end
+
+# Rotation with column `loc` equal to ±e_order[loc]. One sign flip per even-length cycle
+# gives det = 1 and no eigenvalue -1, so the principal matrix log is real.
+function _liepsd_signed_permutation(order::Vector{Int})
+    m = length(order)
+    U = zeros(Float64, m, m)
+    for loc in 1:m
+        U[order[loc], loc] = 1.0
+    end
+    seen = falses(m)
+    for start in 1:m
+        seen[start] && continue
+        len = 0
+        k = start
+        while !seen[k]
+            seen[k] = true
+            k = order[k]
+            len += 1
+        end
+        iseven(len) && (U[:, start] .= .-U[:, start])
+    end
+    return U
 end
 
 # Build the structured layout from an initial matrix, block labels and fixed-eigenvalue

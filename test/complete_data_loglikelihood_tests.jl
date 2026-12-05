@@ -295,4 +295,21 @@ end
     re_df = get_random_effects(res)
     @test nrow(re_df.η_id) == nid
     @test nrow(re_df.η_rater) == nr
+
+    # Crossed plug-in η: one concretely typed path per level-count pattern, so AutoEnzyme
+    # compiles no Union or abstract branch (#527). Individuals 11 and 12 keep one rater.
+    df_var = filter(r -> !(r.ID in (:s11, :s12)) || r.t == 1.0, df)
+    for (d, lay_type, nlev) in (
+            (df, NoLimits._PooledEtaLayout, fill(nr, nid)),
+            (df_var, NoLimits._PooledVaryingLayout, [fill(nr, nid - 2); 1; 1]),
+        )
+        dmc = DataModel(model, d; primary_id = :ID, time_col = :t)
+        lay = NoLimits._pooled_eta_layout(dmc)
+        @test lay isa lay_type
+        strategies = NoLimits._pooled_plugin_strategies(dmc, θ)
+        ηs = @inferred NoLimits._compute_pooled_etas(dmc, θ, strategies, lay)
+        @test isconcretetype(typeof(ηs))
+        @test sort([length(η.η_rater) for η in ηs]) == sort(nlev)
+        @test all(η -> η.η_id == 0.0 && all(iszero, η.η_rater), ηs)
+    end
 end

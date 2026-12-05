@@ -73,6 +73,7 @@ get_chain
 get_observed
 get_sampler
 get_random_effects
+get_re_covariate_usage
 get_loglikelihood
 ```
 

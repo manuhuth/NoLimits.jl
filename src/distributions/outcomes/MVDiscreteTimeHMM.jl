@@ -100,7 +100,7 @@ Marginal prior probabilities of the hidden states at the current observation
 time, propagated one step from `hmm.initial_dist` via `hmm.transition_matrix`.
 """
 function probabilities_hidden_states(hmm::MVDiscreteTimeDiscreteStatesHMM)
-    p = transpose(hmm.transition_matrix) * hmm.initial_dist.p
+    p = _hmm_propagate_dt(hmm.transition_matrix, hmm.initial_dist.p)
     return p ./ sum(p)
 end
 
@@ -116,13 +116,12 @@ function posterior_hidden_states(hmm::MVDiscreteTimeDiscreteStatesHMM, y::Abstra
     # bit-identical). `map` over the emission tuple also replaces the runtime
     # `emission_dists[k]` indexing, which dispatched dynamically whenever the
     # per-state emissions have heterogeneous types.
-    p = transpose(hmm.transition_matrix) * hmm.initial_dist.p
+    p = _hmm_propagate_dt(hmm.transition_matrix, hmm.initial_dist.p)
     s = sum(p)
     dists = hmm.emission_dists
     pt = _hmm_probs_tuple(p, dists)
-    obs_idx = findall(!ismissing, y)
-    y_obs = [y[m] for m in obs_idx]
-    lw = map((pi, d) -> _hmm_log(pi / s) + _mv_emission_logpdf(d, y, obs_idx, y_obs), pt, dists)
+    row = _mv_prepare_row(y)
+    lw = map((pi, d) -> _hmm_log(pi / s) + _mv_emission_logpdf(d, row), pt, dists)
     return _hmm_posterior_from_logs(lw, _hmm_logsumexp(lw), map(pi -> pi / s, pt))
 end
 
@@ -133,13 +132,12 @@ end
 function Distributions.logpdf(hmm::MVDiscreteTimeDiscreteStatesHMM, y::AbstractVector)
     _mv_check_obs_length(hmm, y)
     # Tuple-fused per-state terms (see posterior_hidden_states) — bit-identical.
-    p = transpose(hmm.transition_matrix) * hmm.initial_dist.p
+    p = _hmm_propagate_dt(hmm.transition_matrix, hmm.initial_dist.p)
     s = sum(p)
     dists = hmm.emission_dists
     pt = _hmm_probs_tuple(p, dists)
-    obs_idx = findall(!ismissing, y)
-    y_obs = [y[m] for m in obs_idx]
-    xs = map((pi, d) -> _hmm_log(pi / s) + _mv_emission_logpdf(d, y, obs_idx, y_obs), pt, dists)
+    row = _mv_prepare_row(y)
+    xs = map((pi, d) -> _hmm_log(pi / s) + _mv_emission_logpdf(d, row), pt, dists)
     return _hmm_logsumexp(xs)
 end
 
@@ -155,13 +153,12 @@ function _hmm_logpdf_and_posterior(
         y::AbstractVector
     )
     _mv_check_obs_length(hmm, y)
-    p = transpose(hmm.transition_matrix) * hmm.initial_dist.p
+    p = _hmm_propagate_dt(hmm.transition_matrix, hmm.initial_dist.p)
     s = sum(p)
     dists = hmm.emission_dists
     pt = _hmm_probs_tuple(p, dists)
-    obs_idx = findall(!ismissing, y)
-    y_obs = [y[m] for m in obs_idx]
-    ls = map(d -> _mv_emission_logpdf(d, y, obs_idx, y_obs), dists)
+    row = _mv_prepare_row(y)
+    ls = map(d -> _mv_emission_logpdf(d, row), dists)
     lw = map((pi, l) -> _hmm_log(pi / s) + l, pt, ls)
     lp = _hmm_logsumexp(lw)
     return lp, _hmm_posterior_from_logs(lw, lp, map(pi -> pi / s, pt))

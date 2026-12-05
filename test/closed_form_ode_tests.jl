@@ -55,6 +55,11 @@ end
     # a → 0 limit is x0 + b·Δ (exactly, and continuously)
     @test NoLimits._cf_state_value(0.0, 0.4, 1.3, 2.0) ≈ 1.3 + 0.4 * 2.0 rtol = 1.0e-12
     @test NoLimits._cf_state_value(1.0e-10, 0.4, 1.3, 2.0) ≈ 1.3 + 0.4 * 2.0 rtol = 1.0e-6
+    # Decaying tails keep relative accuracy and stay nonnegative (no x0 cancellation).
+    @test NoLimits._cf_state_value(-1.0, 0.0, 100.0, 40.0) ≈ 100 * exp(-40.0) rtol = 1.0e-12
+    @test NoLimits._cf_state_value(-0.75, 1.0e-14, 2.0, 48.0) ≈
+        Float64(exp(big(-36.0)) * 2 + (big(1.0e-14) / big(-0.75)) * expm1(big(-36.0))) rtol = 1.0e-12
+    @test all(NoLimits._cf_state_value(-k, 0.0, 7.3, 40.0) >= 0 for k in 0.75:0.01:1.25)
     @test NoLimits._phi_expm1(0.0) ≈ 1.0
     @test NoLimits._phi_expm1(1.0e-6) ≈ expm1(1.0e-6) / 1.0e-6 rtol = 1.0e-9
     @test NoLimits._phi_expm1(0.5) ≈ expm1(0.5) / 0.5 rtol = 1.0e-12
@@ -82,6 +87,17 @@ end
     dm2 = DataModel(_cf_diag2_model(:auto), _cf_diag2_df(); primary_id = :ID, time_col = :t)
     @test get_closed_form_plan(dm2).eligible
     @test get_closed_form_plan(dm2).n == 2
+    # Dense mode with an unforced cache (UQ, `build_likelihood_cache` default): same
+    # values, without materializing the closed form on a plotting grid.
+    dm2_dense = DataModel(
+        set_solver_config(_cf_diag2_model(:auto); saveat_mode = :dense), _cf_diag2_df();
+        primary_id = :ID, time_col = :t
+    )
+    θ2 = NoLimits.get_params(dm2; scale = :untransformed)
+    c2 = build_likelihood_cache(dm2_dense)
+    @test isempty(solve_individual(dm2_dense, 1, θ2, ComponentArray(); cache = c2).x1.sol.t)
+    @test NoLimits.loglikelihood(dm2_dense, θ2, ComponentArray(); cache = c2) ≈
+        NoLimits.loglikelihood(dm2, θ2, ComponentArray()) rtol = 1.0e-12
 
     df = _cf_diag2_df()
     cf_plan(m) = get_closed_form_plan(DataModel(m, df; primary_id = :ID, time_col = :t))

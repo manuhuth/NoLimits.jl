@@ -169,6 +169,49 @@ end
 
 _cf_f64keys(d) = Dict{Float64, valtype(d)}(Float64(k) => v for (k, v) in d)
 
+# The large by-value members of a DataModel behind one pointer. An immutable DataModel
+# holding them inline is ~1 kB and was copied into every closure, functor and dynamic-call
+# box that captured it (#529). Equality is unchanged: copies of a DataModel share the holder.
+# `id_hashes[i]`: stable hash of individual i's ID label (`_id_label_hash`), the key of its
+# random streams (#532).
+mutable struct _DataModelPayload{M, P, C, G, R}
+    const model::M
+    const pairing::P
+    const config::C
+    const row_groups::G
+    const re_group_info::R
+    const id_hashes::Vector{UInt64}
+end
+
+# FNV-1a (64 bit) of the label's string form: fixed by its definition, unlike `Base.hash`,
+# which may change between Julia versions.
+const _FNV_OFFSET = 0xcbf29ce484222325
+const _FNV_PRIME = 0x00000100000001b3
+@inline _fnv1a(h::UInt64, x::UInt8) = (h ⊻ x) * _FNV_PRIME
+function _fnv1a(h::UInt64, x::UInt64)
+    for k in 0:7
+        h = _fnv1a(h, (x >> (8 * k)) % UInt8)
+    end
+    return h
+end
+function _fnv1a(h::UInt64, s::String)
+    for c in codeunits(s)
+        h = _fnv1a(h, c)
+    end
+    return h
+end
+# `String`: `string` keeps other string types (SubString, InlineStrings from CSV) as they are
+_id_label_hash(label) = _fnv1a(_FNV_OFFSET, String(string(label)))
+
+# Label hashes in individual (index) order.
+function _id_label_hashes(id_index::AbstractDict)
+    out = Vector{UInt64}(undef, length(id_index))
+    for (label, i) in id_index
+        out[i] = _id_label_hash(label)
+    end
+    return out
+end
+
 """
     DataModel{M, D, I, P, C, K, G, R, W}
 
@@ -182,14 +225,11 @@ Use accessor functions rather than accessing fields directly:
 [`get_re_indices`](@ref).
 """
 struct DataModel{M, D, I, P, C, K, G, R, W}
-    model::M
+    # `model`, `pairing`, `config`, `row_groups`, `re_group_info`, read as `dm.model`, ...
+    payload::_DataModelPayload{M, P, C, G, R}
     df::D
     individuals::I
-    pairing::P
-    config::C
     id_index::K
-    row_groups::G
-    re_group_info::R
     # Per-individual batch weights (`weights`), or `nothing` (unweighted).
     weights::Union{Nothing, Vector{Float64}}
     # Per-individual conditional-likelihood weights (`_LikWeights`), or `nothing`. A type
@@ -201,6 +241,30 @@ struct DataModel{M, D, I, P, C, K, G, R, W}
     # Lazily probed ODE state layout (see `_dm_state_layout`); `missing` = not yet probed.
     state_layout::Base.RefValue{Any}
 end
+
+function DataModel(
+        model, df, individuals, pairing, config, id_index, row_groups, re_group_info,
+        weights, likelihood_weights, closed_form_plan, state_layout
+    )
+    return DataModel(
+        _DataModelPayload(
+            model, pairing, config, row_groups, re_group_info, _id_label_hashes(id_index)
+        ), df,
+        individuals, id_index, weights, likelihood_weights, closed_form_plan, state_layout
+    )
+end
+
+@inline function Base.getproperty(dm::DataModel, s::Symbol)
+    (
+        s === :model || s === :pairing || s === :config || s === :row_groups ||
+            s === :re_group_info
+    ) && return getfield(getfield(dm, :payload), s)
+    return getfield(dm, s)
+end
+Base.propertynames(::DataModel) = (
+    :model, :df, :individuals, :pairing, :config, :id_index, :row_groups, :re_group_info,
+    :weights, :likelihood_weights, :closed_form_plan, :state_layout,
+)
 
 function _nl_datamodel_show_line(dm::DataModel)
     n_individuals = length(dm.individuals)
@@ -279,6 +343,14 @@ function _check_finite(col, name::Symbol)
     bad = findfirst(_nonfinite, col)
     bad === nothing && return nothing
     error("Column $(name) contains the non-finite value $(col[bad]) in row $(bad). Remove or replace non-finite values before constructing DataModel.")
+end
+
+# Same check restricted to `rows`, reporting the row number of the frame.
+function _check_finite(col, name::Symbol, rows::AbstractVector{<:Integer})
+    bad = findfirst(r -> _nonfinite(col[r]), rows)
+    bad === nothing && return nothing
+    r = rows[bad]
+    error("Column $(name) contains the non-finite value $(col[r]) in row $(r). Remove or replace non-finite values before constructing DataModel.")
 end
 
 # An observation is missing when it is `missing` or a container whose components all are.
@@ -374,6 +446,10 @@ function _validate_schema(model, df, config::DataModelConfig)
             hasproperty(df, c) ||
                 error("Covariate $(name) is declared as $(nameof(typeof(p))) with column $(c), but $(c) is not present in the DataFrame.")
         end
+        for grp in _constant_on_of(p)
+            hasproperty(df, grp) ||
+                throw(ArgumentError("Constant covariate $(name) is declared with constant_on = $(repr(grp)), but $(grp) is not a column of the DataFrame. Add the column or change `constant_on`."))
+        end
     end
 
     _check_missing(_get_col(df, config.time_col), config.time_col)
@@ -385,9 +461,19 @@ function _validate_schema(model, df, config::DataModelConfig)
     for c in config.obs_cols
         _check_finite(_get_col(df, c), c)
     end
+    # Varying covariates enter only through observation rows (as for their missing
+    # check); constant and dynamic covariates are checked on all rows (#536).
+    obs_idx = (config.evid_col !== nothing && hasproperty(df, config.evid_col)) ?
+        findall(isequal(0), _get_col(df, config.evid_col)) : nothing
     for name in model.covariates.covariates.names
-        for c in _covariate_data_columns(getfield(model.covariates.covariates.params, name))
-            hasproperty(df, c) && _check_finite(_get_col(df, c), c)
+        p = getfield(model.covariates.covariates.params, name)
+        for c in _covariate_data_columns(p)
+            hasproperty(df, c) || continue
+            if obs_idx !== nothing && (p isa Covariate || p isa CovariateVector)
+                _check_finite(_get_col(df, c), c, obs_idx)
+            else
+                _check_finite(_get_col(df, c), c)
+            end
         end
     end
     _warn_time_layout(df, config)
@@ -417,6 +503,13 @@ function _validate_schema(model, df, config::DataModelConfig)
             # Event-only individuals stay legal without a DE (#237.29); with one, every
             # solve path indexes the individual's first observation time.
             if model.de.de !== nothing
+                # The event builder converts AMT/RATE of event rows with Float64(...).
+                for c in (config.amt_col, config.rate_col)
+                    col = _get_col(df, c)
+                    bad = findfirst(r -> !(col[r] isa Real), evt_idx)
+                    bad === nothing ||
+                        error("Column $(c) must contain numeric values on event rows ($(config.evid_col) != 0); row $(evt_idx[bad]) has $(repr(col[evt_idx[bad]])) of type $(typeof(col[evt_idx[bad]])). If the table was read from a file with '.' placeholders, read them as missing (e.g. CSV.read(...; missingstring = \".\")).")
+                end
                 amt_all = _get_col(df, config.amt_col)
                 rate_all = _get_col(df, config.rate_col)
                 tvals_all = _get_col(df, config.time_col)
@@ -444,6 +537,7 @@ function _validate_schema(model, df, config::DataModelConfig)
             end
         end
     elseif model.de.de !== nothing && hasproperty(df, config.amt_col) &&
+            !_is_covariate_column(model, config.amt_col) &&
             any(x -> !ismissing(x) && x != 0, _get_col(df, config.amt_col))
         @warn "Column $(config.amt_col) has nonzero values, but evid_col is not set, so no doses are applied and all rows are observations. Pass evid_col to use the event columns."
     end
@@ -482,6 +576,17 @@ function _check_covariate_missing(
     return nothing
 end
 
+# A constant covariate is read from the individual's non-missing rows, so it may be
+# missing on some rows (e.g. dose records) but needs one value per individual (#536).
+function _check_constant_covariate_present(df, col::Symbol, id_groups, cov_name::Symbol, primary_id::Symbol)
+    data = _get_col(df, col)
+    for (id, rows) in id_groups
+        all(r -> ismissing(data[r]), rows) &&
+            error("Covariate $(cov_name) uses column $(col), but $(col) is missing on every row of $(primary_id) $(id). A constant covariate needs at least one non-missing value per individual.")
+    end
+    return nothing
+end
+
 # Missings are validated by declaration, not by formula usage: a covariate used only in
 # a RE distribution or the DE otherwise failed much later inside a distribution (#309.5).
 function _validate_covariates_missing(model, df, config::DataModelConfig)
@@ -495,6 +600,7 @@ function _validate_covariates_missing(model, df, config::DataModelConfig)
         findall(==(0), evid)
     end
     obs_scope = config.evid_col === nothing ? "all rows" : "observation rows"
+    id_groups = sort!(collect(_group_row_indices(_get_col(df, config.primary_id))); by = first ∘ last)
     for name in covariates.names
         p = getfield(params, name)
         if p isa Covariate
@@ -504,10 +610,10 @@ function _validate_covariates_missing(model, df, config::DataModelConfig)
                 _check_covariate_missing(df, c, obs_idx, name, obs_scope)
             end
         elseif p isa ConstantCovariate
-            _check_covariate_missing(df, p.column, nothing, name, "all rows")
+            _check_constant_covariate_present(df, p.column, id_groups, name, config.primary_id)
         elseif p isa ConstantCovariateVector
             for c in p.columns
-                _check_covariate_missing(df, c, nothing, name, "all rows")
+                _check_constant_covariate_present(df, c, id_groups, name, config.primary_id)
             end
         elseif p isa DynamicCovariate
             _check_covariate_missing(df, p.column, nothing, name, "all rows")
@@ -643,6 +749,11 @@ end
 _covariate_data_columns(p::Union{ConstantCovariate, Covariate, DynamicCovariate}) = (p.column,)
 _covariate_data_columns(p::Union{ConstantCovariateVector, CovariateVector, DynamicCovariateVector}) = p.columns
 
+_is_covariate_column(model, c::Symbol) = any(
+    n -> c in _covariate_data_columns(getfield(model.covariates.covariates.params, n)),
+    model.covariates.covariates.names
+)
+
 function _const_cov_columns(covariates, name::Symbol)
     p = getfield(covariates.params, name)
     if p isa ConstantCovariate
@@ -653,21 +764,25 @@ function _const_cov_columns(covariates, name::Symbol)
     return Symbol[]
 end
 
-function _check_constant_within_group(df, group_col::Symbol, cov_cols::Vector{Symbol})
-    refs = Dict{Any, Int}()
+# `skip_missing = true` compares only the non-missing cells of each column (constant
+# covariates, which are read from the non-missing rows; #536).
+function _check_constant_within_group(
+        df, group_col::Symbol, cov_cols::Vector{Symbol}; skip_missing::Bool = false
+    )
     bad = Dict{Any, Vector{Symbol}}()
     gcol = _get_col(df, group_col)
-    # Plain row numbers: eachindex of a chunked column (CSV's ChainedVector) yields
-    # column-specific index objects that must not be used on the covariate columns.
-    for i in _row_indices(gcol)
-        g = gcol[i]
-        if !haskey(refs, g)
-            refs[g] = i
-            continue
-        end
-        ref = refs[g]
-        for c in cov_cols
-            if !isequal(_get_col(df, c)[i], _get_col(df, c)[ref])
+    for c in cov_cols
+        col = _get_col(df, c)
+        refs = Dict{Any, Int}()
+        # Plain row numbers: eachindex of a chunked column (CSV's ChainedVector) yields
+        # column-specific index objects that must not be used on the covariate columns.
+        for i in _row_indices(gcol)
+            skip_missing && ismissing(col[i]) && continue
+            g = gcol[i]
+            ref = get(refs, g, 0)
+            if ref == 0
+                refs[g] = i
+            elseif !isequal(col[i], col[ref])
                 push!(get!(bad, g, Symbol[]), c)
             end
         end
@@ -701,7 +816,7 @@ function _validate_re_group_constants(model, df, covariates)
             append!(cov_cols, _const_cov_columns(covariates, dep))
         end
         isempty(cov_cols) && continue
-        bad = _check_constant_within_group(df, group_col, cov_cols)
+        bad = _check_constant_within_group(df, group_col, cov_cols; skip_missing = true)
         if !isempty(bad)
             details = join(["$(k) => $(unique(bad[k]))" for k in keys(bad)], ", ")
             cols_str = join(cov_cols, ", ")
@@ -721,7 +836,7 @@ function _validate_constant_covariates_primary(model, df, primary_id::Symbol, co
         isempty(cov_cols) && continue
 
         # Must be constant within primary_id
-        bad_primary = _check_constant_within_group(df, primary_id, cov_cols)
+        bad_primary = _check_constant_within_group(df, primary_id, cov_cols; skip_missing = true)
         if !isempty(bad_primary)
             details = join(
                 ["$(k) => $(unique(bad_primary[k]))" for k in keys(bad_primary)], ", "
@@ -732,7 +847,7 @@ function _validate_constant_covariates_primary(model, df, primary_id::Symbol, co
         # Must be constant within each constant_on group, if specified
         constant_on = _constant_on_of(p)
         for grp in constant_on
-            bad = _check_constant_within_group(df, grp, cov_cols)
+            bad = _check_constant_within_group(df, grp, cov_cols; skip_missing = true)
             if !isempty(bad)
                 details = join(["$(k) => $(unique(bad[k]))" for k in keys(bad)], ", ")
                 error("Constant covariate $(name) (columns: $(cov_cols)) varies within constant_on group $(grp). Offending group values: $(details). Constant covariates must be constant within all constant_on groups and primary_id.")
@@ -895,6 +1010,15 @@ function _supports_row_varying_re_groups(
     return model.de.de === nothing
 end
 
+"""
+    get_re_covariate_usage(dm::DataModel) -> NamedTuple
+    get_re_covariate_usage(res::FitResult; dm = nothing) -> NamedTuple
+
+Covariates used in the distribution of each random effect, as a `NamedTuple` mapping each
+random-effect name to a sorted `Vector{Symbol}` of covariate names (empty if the
+distribution uses none). For a fit result, the stored `DataModel` is used unless `dm` is
+given; a result without a stored `DataModel` needs `dm`.
+"""
 function get_re_covariate_usage(dm::DataModel)
     return _re_used_covariates(dm.model.random.random, dm.model.covariates.covariates)
 end
@@ -1023,20 +1147,29 @@ end
     end
 end
 
+# First non-missing cell of `col` over `rows` (the first cell when all are missing).
+function _first_nonmissing(col, rows)
+    for r in rows
+        v = col[r]
+        ismissing(v) || return v
+    end
+    return col[first(rows)]
+end
+
+# A constant covariate is taken from the non-missing rows of `rows` (#536).
 function _build_const_cov(covariates, df, rows)
     params = covariates.params
     out = Pair{Symbol, Any}[]
     for name in covariates.constants
         p = getfield(params, name)
         if p isa ConstantCovariate
-            col = p.column
-            val = _get_col(df, col)[rows[1]]
+            val = _first_nonmissing(_get_col(df, p.column), rows)
             push!(out, name => val)
         elseif p isa ConstantCovariateVector
             vals = _covariate_vector(
                 NamedTuple{Tuple(p.columns)}(
                     Tuple(
-                        _get_col(df, c)[rows[1]]
+                        _first_nonmissing(_get_col(df, c), rows)
                             for c in p.columns
                     )
                 )
@@ -1076,7 +1209,8 @@ end
 function _build_saveat(
         df, rows, obs_rows, time_col, config::DataModelConfig,
         time_offsets::Vector{Float64},
-        callback_times::Vector{Float64} = Float64[]
+        callback_times::Vector{Float64} = Float64[];
+        tspan = (-Inf, Inf)
     )
     config.saveat_mode == :dense && return nothing
     tvals = _get_col(df, time_col)[obs_rows]
@@ -1084,7 +1218,9 @@ function _build_saveat(
         expanded = Float64[]
         for t in tvals
             for off in time_offsets
-                push!(expanded, t + off)
+                # the formulas clamp an out-of-span time (a row where its outcome is
+                # missing) into the span; the clamped time must be a saved point
+                push!(expanded, clamp(t + off, tspan...))
             end
         end
         tvals = expanded
@@ -1102,6 +1238,150 @@ function _build_saveat(
         tvals = vcat(tvals, callback_times)
     end
     return sort(unique(tvals))
+end
+
+# Sequential outcomes use their distribution on rows without an observation too (the
+# forward filter propagates through them), so all their rows count as observed below.
+const _SEQUENTIAL_OUTCOME_HEADS = Set{Symbol}(
+    [
+        :DiscreteTimeDiscreteStatesHMM, :MVDiscreteTimeDiscreteStatesHMM,
+        :ContinuousTimeDiscreteStatesHMM, :MVContinuousTimeDiscreteStatesHMM,
+        :DiscreteTimeObservedStatesMarkovModel, :ContinuousTimeObservedStatesMarkovModel,
+        :ObservedStatesMarkovModel, :CoarsedObservedStatesMarkovModel,
+    ]
+)
+
+function _collect_known_time_args!(out, ex, name_set, vc_syms, known, excl)
+    ex isa Expr || return out
+    if ex.head == :call && ex.args[1] isa Symbol && ex.args[1] in name_set && length(ex.args) == 2
+        arg = ex.args[2]
+        # the same selection as `_formulas_replace_state_calls`
+        if arg !== :t && (_formulas_arg_uses_time(arg) || (arg isa Symbol && arg in vc_syms)) &&
+                _formula_time_known(arg, known, excl)
+            push!(out, arg)
+        end
+    end
+    for a in ex.args
+        _collect_known_time_args!(out, a, name_set, vc_syms, known, excl)
+    end
+    return out
+end
+
+"""
+    _formula_time_queries(model, state_names, signal_names, cov)
+
+The state/signal time arguments that a `DataModel` can evaluate per row (literal and
+covariate offsets, see `_formula_time_known`), per outcome: the arguments in the outcome's
+expression and in the deterministic nodes it depends on. Returns tuples
+`(outcome, literal offsets, other arguments, all_rows)`; `all_rows` marks sequential
+outcomes, whose rows without an observation also enter the likelihood.
+"""
+function _formula_time_queries(model, state_names, signal_names, cov)
+    out = Tuple{Symbol, Vector{Float64}, Vector{Any}, Bool}[]
+    name_set = Set{Symbol}(vcat(state_names, signal_names))
+    isempty(name_set) && return out
+    ir = get_formulas_ir(model.formulas.formulas)
+    known = _formula_time_known_syms(cov.constants, cov.varying, cov.dynamic)
+    vc_syms = Set{Symbol}(cov.varying)
+    excl = Set{Symbol}(vcat(collect(keys(get_helper_funs(model))), collect(keys(get_model_funs(model)))))
+    det_index = Dict(n => i for (i, n) in enumerate(ir.det_names))
+    deps(ex) = [d for d in _nl_collect_free_syms!(Set{Symbol}(), ex) if haskey(det_index, d)]
+    for (j, y) in enumerate(ir.obs_names)
+        ex = ir.obs_exprs[j]
+        args = _collect_known_time_args!(Any[], ex, name_set, vc_syms, known, excl)
+        heads = _formulas_collect_call_symbols(ex, Set{Symbol}())
+        seen = Set{Symbol}()
+        stack = deps(ex)
+        while !isempty(stack)
+            d = pop!(stack)
+            d in seen && continue
+            push!(seen, d)
+            dex = ir.det_exprs[det_index[d]]
+            _collect_known_time_args!(args, dex, name_set, vc_syms, known, excl)
+            _formulas_collect_call_symbols(dex, heads)
+            append!(stack, deps(dex))
+        end
+        isempty(args) && continue
+        unique!(args)
+        lit = Float64[]
+        other = Any[]
+        for a in args
+            off = _extract_time_offset(a)
+            off === nothing ? push!(other, a) : push!(lit, off)
+        end
+        push!(out, (y, unique!(lit), other, !isdisjoint(heads, _SEQUENTIAL_OUTCOME_HEADS)))
+    end
+    return out
+end
+
+function _has_param_time_call(ex, name_set, vc_syms, known, excl)
+    ex isa Expr || return false
+    if ex.head == :call && ex.args[1] isa Symbol && ex.args[1] in name_set && length(ex.args) == 2
+        arg = ex.args[2]
+        # the same selection as `_formulas_replace_state_calls`, minus the known times
+        arg !== :t && (_formulas_arg_uses_time(arg) || (arg isa Symbol && arg in vc_syms)) &&
+            !_formula_time_known(arg, known, excl) && return true
+    end
+    return any(a -> _has_param_time_call(a, name_set, vc_syms, known, excl), ex.args)
+end
+
+"""
+    _has_param_time_queries(model) -> Bool
+
+Whether `@formulas` call a DE state or signal at a time that depends on parameters
+(`x(t + τ)`), which `DataModel` cannot check or include in the integration span.
+"""
+function _has_param_time_queries(model)
+    de = get_de(model)
+    de === nothing && return false
+    name_set = Set{Symbol}(vcat(get_de_states(de), get_de_signals(de)))
+    cov = get_covariates(model)
+    known = _formula_time_known_syms(cov.constants, cov.varying, cov.dynamic)
+    excl = Set{Symbol}(vcat(collect(keys(get_helper_funs(model))), collect(keys(get_model_funs(model)))))
+    ir = get_formulas_ir(model.formulas.formulas)
+    vc_syms = Set{Symbol}(cov.varying)
+    return any(ex -> _has_param_time_call(ex, name_set, vc_syms, known, excl), vcat(ir.det_exprs, ir.obs_exprs))
+end
+
+# Value of a time argument accepted by `_formula_time_known` on one row.
+function _formula_time_value(ex, vrow::NamedTuple, const_cov::NamedTuple)
+    ex isa Number && return ex
+    if ex isa Symbol
+        ex === :t && return vrow.t
+        return hasproperty(vrow, ex) ? getproperty(vrow, ex) : getproperty(const_cov, ex)
+    end
+    ex.head === :. && return getproperty(_formula_time_value(ex.args[1], vrow, const_cov), ex.args[2].value)
+    f = getfield(Base, ex.args[1])
+    return f((_formula_time_value(a, vrow, const_cov) for a in @view ex.args[2:end])...)
+end
+
+# Smallest and largest formula time per individual over the rows on which each outcome is
+# observed, for the queries of `_formula_time_queries`; `lo_y` names the outcome with the
+# smallest time. Rows where an outcome is missing are skipped: there the formulas clamp the
+# time into the integration span.
+function _formula_query_range(queries, df, obs_rows, vary, dyn, tobs, const_cov)
+    lo, hi, lo_y = Inf, -Inf, Symbol()
+    for (y, lit, other, all_rows) in queries
+        ycol = _get_col(df, y)
+        for k in eachindex(obs_rows)
+            (all_rows || !ismissing(ycol[obs_rows[k]])) || continue
+            for off in lit
+                τ = tobs[k] + off
+                τ < lo && ((lo, lo_y) = (τ, y))
+                hi = max(hi, τ)
+            end
+            isempty(other) && continue
+            vrow = _vary_row(vary, dyn, tobs, k)
+            for a in other
+                τ = _formula_time_value(a, vrow, const_cov)
+                τ isa Real || continue
+                τ = Float64(τ)
+                τ < lo && ((lo, lo_y) = (τ, y))
+                hi = max(hi, τ)
+            end
+        end
+    end
+    return lo, hi, lo_y
 end
 
 function _build_dyn_cov(covariates, df, rows, time_col)
@@ -1345,6 +1625,14 @@ function _build_callbacks(
 
     infusion_rates = zeros(Float64, n_states)
     infusion_rates .+= init_rate_starts
+    init_infusion_rates = copy(infusion_rates)
+    # Every solve restarts from the t0 rates, also one that the AD rules start on their own
+    # (Enzyme's sensitivity re-solve would otherwise begin with the end-of-solve rates).
+    reset_rates! = function (c, u, t, integrator)
+        copyto!(infusion_rates, init_infusion_rates)
+        SciMLBase.u_modified!(integrator, false)
+        return nothing
+    end
 
     affect! = function (integrator)
         t = integrator.t
@@ -1380,7 +1668,7 @@ function _build_callbacks(
         )
     )
     sort!(times)
-    cb = isempty(times) ? nothing : PresetTimeCallback(times, affect!)
+    cb = isempty(times) ? nothing : PresetTimeCallback(times, affect!; initialize = reset_rates!)
 
     init_bolus_pairs = Tuple{Int, Float64}[]
     for i in eachindex(init_bolus)
@@ -1391,7 +1679,7 @@ function _build_callbacks(
     bolus_out = isempty(init_bolus_pairs) ? nothing : init_bolus_pairs
     (cb === nothing && resets_out === nothing && bolus_out === nothing) && return nothing
     return EventCallbacks(
-        cb, infusion_rates, copy(infusion_rates), resets_out, bolus_out, times,
+        cb, infusion_rates, init_infusion_rates, resets_out, bolus_out, times,
         _cf_f64keys(bolus_by_time), _cf_f64keys(reset_by_time),
         _cf_f64keys(rate_delta_by_time)
     )
@@ -1574,7 +1862,16 @@ function _build_pairing(individuals, model)
     for i in 1:n
         push!(get!(batches_dict, batch_ids[i], Int[]), i)
     end
-    return PairingInfo(batch_ids, collect(values(batches_dict)))
+    batches = collect(values(batches_dict))
+    return PairingInfo(_batch_positions!(batch_ids, batches), batches)
+end
+
+# Union-find roots are individual indices; relabel them as positions in `batches`.
+function _batch_positions!(batch_ids::Vector{Int}, batches::Vector{Vector{Int}})
+    for (k, b) in enumerate(batches), i in b
+        batch_ids[i] = k
+    end
+    return batch_ids
 end
 
 function _build_laplace_re_cache(model, individuals, values_nt)
@@ -1681,10 +1978,14 @@ observation counts, and saveat-mode resolution.
 - `amt_col::Symbol = :AMT`: AMT column (dose amounts, used when `evid_col` is set).
 - `rate_col::Symbol = :RATE`: RATE column (infusion rates, used when `evid_col` is set).
 - `cmt_col::Symbol = :CMT`: CMT column (compartment index or name, used when `evid_col` is set).
-- `t0::Union{Nothing, Real} = 0.0`: integration start time. `nothing` starts each
-  individual's integration at its first data time.
-- `serialization::SciMLBase.EnsembleAlgorithm = EnsembleSerial()`: parallelisation
-  strategy for ODE solving. Use `EnsembleThreads()` for multi-threaded evaluation.
+- `t0::Union{Nothing, Real} = 0.0`: integration start time. Each individual's
+  integration starts at `min(t0, first row time)`, so rows before `t0` move the start
+  (and the initial conditions) to that row. `nothing` starts each individual's
+  integration at its first data time.
+- `serialization::SciMLBase.EnsembleAlgorithm = EnsembleSerial()`: stored in the
+  configuration and used as the default of [`simulate_data_model`](@ref). It does not set
+  how `loglikelihood` and `fit_model` evaluate individuals: they take their own
+  `serialization` keyword (default `EnsembleThreads()`).
 - `weights::Union{Nothing, Symbol} = nothing`: column of per-individual likelihood
   weights. Each individual contributes `w * log p(y_i | θ)` to the objective. The column
   must be constant within each individual, finite and nonnegative with at least one
@@ -1749,7 +2050,13 @@ function DataModel(
     saveat_mode = solver_cfg.saveat_mode
     saveat_mode in (:dense, :saveat, :auto) ||
         error("Unknown saveat_mode $(saveat_mode). Use :dense, :saveat, or :auto.")
-    saveat_mode = saveat_mode == :auto ? :saveat : saveat_mode
+    include_t = model.de.de !== nothing
+    state_names = model.de.de === nothing ? Symbol[] : get_de_states(model.de.de)
+    signal_names = model.de.de === nothing ? Symbol[] : get_de_signals(model.de.de)
+    (time_offsets, requires_dense) = get_formulas_time_offsets(
+        model.formulas.formulas, state_names, signal_names
+    )
+    saveat_mode = saveat_mode == :auto ? (requires_dense ? :dense : :saveat) : saveat_mode
     config = DataModelConfig(
         primary_id, time_col, evid_col, amt_col, rate_col,
         cmt_col, obs_cols, serialization, saveat_mode, t0, weights_col
@@ -1757,7 +2064,6 @@ function DataModel(
     _validate_schema(model, df, config)
     # Event dictionaries, callbacks and tspan expect Float64 times.
     if eltype(_get_col(df, time_col)) !== Float64
-        df = copy(df; copycols = false)
         df[!, time_col] = Float64.(_get_col(df, time_col))
     end
     _validate_observed_markov_coarsed_usage(model, df, config)
@@ -1772,12 +2078,6 @@ function DataModel(
     _validate_re_group_within_primary(model, df, config)
     _validate_re_group_identifiability(model, df, config)
     _validate_prede_random_effects(model, df, primary_id)
-    include_t = model.de.de !== nothing
-    state_names = model.de.de === nothing ? Symbol[] : get_de_states(model.de.de)
-    signal_names = model.de.de === nothing ? Symbol[] : get_de_signals(model.de.de)
-    (time_offsets, requires_dense) = get_formulas_time_offsets(
-        model.formulas.formulas, state_names, signal_names
-    )
     if saveat_mode != :dense && requires_dense
         error("Formulas include non-constant time offsets for DE states/signals. Use saveat_mode=:dense or rewrite formulas to use constant offsets.")
     end
@@ -1785,14 +2085,31 @@ function DataModel(
     # times only, so the integration span must not start below that support.
     de_fun_syms = model.de.de === nothing ? Symbol[] : get_de_meta(model.de.de).fun_syms
     de_dyn = sort!(collect(intersect(Set(cov.dynamic), Set(de_fun_syms))))
+    # Formula calls of dynamic covariates at shifted times (`w(t + c)`) must stay
+    # inside the covariate support as well. Guarded calls (`t >= 1 ? w(t - 1) : ...`)
+    # are skipped: they need not run on every row.
+    fdyn_off = Float64[]
+    fdyn_names = Symbol[]
+    fir = model.formulas.formulas.ir
+    for name in cov.dynamic
+        offs = Float64[]
+        for ex in vcat(fir.det_exprs, fir.obs_exprs)
+            _collect_time_offsets(ex, Set([name]), offs, Ref(false); skip_guarded = true)
+        end
+        filter!(!iszero, unique!(offs))
+        isempty(offs) && continue
+        push!(fdyn_names, name)
+        append!(fdyn_off, offs)
+    end
     off_min = isempty(time_offsets) ? 0.0 : minimum(time_offsets)
     off_max = isempty(time_offsets) ? 0.0 : maximum(time_offsets)
+    tqueries = _formula_time_queries(model, state_names, signal_names, cov)
     keys_sorted, groups = _group_indices(df, primary_id)
     individuals = Vector{Individual}(undef, length(groups))
     obs_groups = Vector{Vector{Int}}(undef, length(groups))
 
     bad_ids = Any[]
-    bad_tmin = Dict{Any, Tuple{Float64, Float64}}()
+    bad_tmin = Dict{Any, Tuple{Float64, Float64, Symbol}}()
     truncated_infusions = Tuple{Any, Any, Any}[]
     for (i, rows) in enumerate(groups)
         tvals = _get_col(df, time_col)[rows]
@@ -1815,24 +2132,23 @@ function DataModel(
         # raised above the data (extended down to `t0`, not truncated).
         lo = minimum(tvals)
         start = t0 === nothing ? lo : min(oftype(lo, t0), lo)
-        if isempty(time_offsets)
-            tspan = (start, maximum(tvals))
-        else
-            extra_min = minimum(time_offsets)
-            extra_max = maximum(time_offsets)
-            # Formulas are evaluated at observation rows only, not at event rows.
-            tobs = isempty(obs_rows) ? tvals : _get_col(df, time_col)[obs_rows]
-            tmin = minimum(tobs) + extra_min
-            tmax = maximum(tvals) + extra_max
-            # Only a formula time before the actual integration start is invalid; a
-            # negative time is fine when the solve starts at or below it.
-            if tmin < start
+        tmax = isempty(time_offsets) ? maximum(tvals) : maximum(tvals) + maximum(time_offsets)
+        # Formula times known now are checked per outcome on the observation rows where
+        # that outcome is observed (#512); on the others the formulas clamp them into the
+        # span. Only a time before the actual integration start is invalid; later times
+        # extend the span, so the solution is not extrapolated past its end (#533).
+        if !isempty(tqueries) && !isempty(obs_rows)
+            q_lo, q_hi, q_y = _formula_query_range(
+                tqueries, df, obs_rows, vary, dyn, _get_col(df, time_col)[obs_rows], const_cov
+            )
+            if q_lo < start
                 id_val = keys_sorted[i]
                 push!(bad_ids, id_val)
-                bad_tmin[id_val] = (tmin, float(start))
+                bad_tmin[id_val] = (q_lo, float(start), q_y)
             end
-            tspan = (oftype(tmin, start), tmax)
+            tmax = max(tmax, q_hi)
         end
+        tspan = isempty(time_offsets) && isempty(tqueries) ? (start, tmax) : (float(start), float(tmax))
         # Flat state layout for CMT mapping (vector states occupy several elements);
         # `nothing` when there are no events or the initial state cannot be probed.
         layout = (evid_col === nothing || model.de.de === nothing) ? nothing :
@@ -1850,13 +2166,21 @@ function DataModel(
         if !isempty(de_dyn) && tspan[2] > maximum(tvals)
             error("Formulas request times later than the dynamic covariate support for individual $(keys_sorted[i]): the integration span ends at t=$(tspan[2]) (largest formula time offset $(off_max)), but the dynamic covariate(s) $(join(de_dyn, ", ")) used in @DifferentialEquation are only supported on [$(minimum(tvals)), $(maximum(tvals))] and cannot be extrapolated. Add covariate rows covering t=$(tspan[2]), or change the formula offset so that the integration ends at or before $(maximum(tvals)).")
         end
+        if !isempty(fdyn_off) && !isempty(obs_rows)
+            tobs_f = _get_col(df, time_col)[obs_rows]
+            lo_f = minimum(tobs_f) + minimum(fdyn_off)
+            hi_f = maximum(tobs_f) + maximum(fdyn_off)
+            if lo_f < minimum(tvals) || hi_f > maximum(tvals)
+                error("Formulas request the dynamic covariate(s) $(join(fdyn_names, ", ")) at shifted times outside their support for individual $(keys_sorted[i]): the shifted calls reach [$(min(lo_f, minimum(tobs_f))), $(max(hi_f, maximum(tobs_f)))], but the covariates are only supported on [$(minimum(tvals)), $(maximum(tvals))] and cannot be extrapolated. Add covariate rows covering these times, or change the time shift in @formulas.")
+            end
+        end
         # Every dynamic-covariate knot is a kink (linear) or jump (constant) in the DE
         # right-hand side; the adaptive controller only respects it if told (#309).
         tstops = isempty(de_dyn) ? Float64[] :
             Float64[x for x in sort(unique(tvals)) if tspan[1] <= x <= tspan[2]]
         re_groups = _build_re_groups(model, df, _re_rows(model, rows, obs_rows))
         cb_times = callbacks !== nothing ? callbacks.all_times : Float64[]
-        saveat = _build_saveat(df, rows, obs_rows, time_col, config, time_offsets, cb_times)
+        saveat = _build_saveat(df, rows, obs_rows, time_col, config, time_offsets, cb_times; tspan)
         individuals[i] = Individual(series, const_cov, callbacks, tspan, re_groups, saveat, tstops)
     end
 
@@ -1866,8 +2190,8 @@ function DataModel(
     end
 
     if !isempty(bad_ids)
-        details = join(["$(id) => $(bad_tmin[id][1]) (start t=$(bad_tmin[id][2]))" for id in bad_ids], ", ")
-        error("Formulas request times earlier than the start of the integration for individual ids: $(details). This would require to calculate the value of the ODE solution prior to the initial conditions. Change the offset in your model, pass an earlier t0, or remove the corresponding data points that are observed at t_k for which t_k - offset is before the integration start.")
+        details = join(["$(id) => $(bad_tmin[id][1]) (start t=$(bad_tmin[id][2]), outcome $(bad_tmin[id][3]))" for id in bad_ids], ", ")
+        error("Formulas request times earlier than the start of the integration for individual ids: $(details). This would require to calculate the value of the ODE solution prior to the initial conditions. Change the offset in your model, pass an earlier t0, or remove the observations of that outcome at the times t_k for which the formula time (e.g. t_k - offset) is before the integration start.")
     end
 
     # Narrow the element type (individuals of a homogeneous dataset share one concrete
@@ -2129,8 +2453,8 @@ _lik_col(w::_LikWeights) = w.col
 _sampling_dm(dm::DataModel{M, D, I, P, C, K, G, R, Nothing}) where {M, D, I, P, C, K, G, R} = dm
 function _sampling_dm(dm::DataModel)
     return DataModel(
-        dm.model, dm.df, dm.individuals, dm.pairing, dm.config, dm.id_index, dm.row_groups,
-        dm.re_group_info, dm.weights, nothing, dm.closed_form_plan, dm.state_layout
+        getfield(dm, :payload), dm.df, dm.individuals, dm.id_index, dm.weights, nothing,
+        dm.closed_form_plan, dm.state_layout
     )
 end
 
@@ -2158,8 +2482,9 @@ Return the EVID column name (event handling), or `nothing` when events are disab
 """
     get_t0(dm::DataModel) -> Union{Nothing, Real}
 
-Return the integration start time, or `nothing` when integration starts at each
-individual's first data time.
+Return the requested integration start time, or `nothing` when integration starts at
+each individual's first data time. The actual start of an individual is
+`min(t0, first row time)`.
 """
 @inline get_t0(dm::DataModel) = dm.config.t0
 

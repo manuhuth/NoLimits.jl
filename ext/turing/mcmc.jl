@@ -54,15 +54,28 @@ end
 # free fixed effects from their priors, merge with the constants, and rebuild the
 # full fixed-effect ComponentArray in declaration order. priors/constants are the
 # gensym'd model arguments, so a parameter with the same name cannot shadow them (#467).
+# Structured RealLiePSDMatrix blocks are sampled on their free coordinates; the hooks
+# `_mcmc_sampling_dist`, `_mcmc_prior_corrections` and `_mcmc_natural_value` are the
+# identity / zero for every other prior.
 function _mcmc_theta_reconstruction(
         fixed_names::Vector{Symbol}, free_names::Vector{Symbol}, priors::Symbol,
         constants::Symbol
     )
-    assigns = [:($(n) ~ getfield($priors, $(QuoteNode(n)))) for n in free_names]
+    assigns = Any[
+        :($(n) ~ NoLimits._mcmc_sampling_dist(getfield($priors, $(QuoteNode(n)))))
+            for n in free_names
+    ]
+    push!(
+        assigns,
+        :(Turing.@addlogprob! NoLimits._mcmc_prior_corrections($priors, $(Expr(:tuple, free_names...))))
+    )
     free_nt = Expr(
         :call,
         Expr(:curly, :NamedTuple, Expr(:tuple, QuoteNode.(free_names)...)),
-        Expr(:tuple, free_names...)
+        Expr(
+            :tuple,
+            (:(NoLimits._mcmc_natural_value(getfield($priors, $(QuoteNode(n))), $n)) for n in free_names)...
+        )
     )
     θ_nt = :(merge($free_nt, $constants))
     val_exprs = [:(getfield($θ_nt, $(QuoteNode(n)))) for n in fixed_names]
@@ -145,14 +158,15 @@ function _mcmc_re_dist(dists_builder, θ_re, const_cov, model_funs, helpers, re:
     end
 end
 
-# Evaluates log p(η_const | θ) for all constant RE levels passed via const_re_info.
+# Support check of the constant RE levels passed via const_re_info: 0 when every fixed level
+# lies in the support of its prior, else -Inf. As in `_const_re_prior_logf`, fixed levels are
+# conditioned on (#480), so their prior density is not added.
 # const_re_info: NamedTuple mapping RE name → (vals::Vector, reps::Vector{Int})
 function _mcmc_const_re_prior(
         dm::DataModel, θ_re::ComponentArray, const_re_info,
         model_funs, helpers
     )
     T = eltype(θ_re)
-    ll = zero(T)
     dists_builder = create_random_effect_distribution(get_random(get_model(dm)))
     for (re, info) in Base.pairs(const_re_info)
         isempty(info.vals) && continue
@@ -163,12 +177,10 @@ function _mcmc_const_re_prior(
             )
             dist === nothing && return convert(T, -Inf)
             v = val isa AbstractVector ? T.(val) : T(val)
-            lp = logpdf(dist, v)
-            isfinite(lp) || return T(-Inf)
-            ll += lp
+            isfinite(logpdf(dist, v)) || return T(-Inf)
         end
     end
-    return ll
+    return zero(T)
 end
 
 function _build_turing_model_re(
@@ -469,12 +481,7 @@ function NoLimits._mcmc_fit_impl(
 
     free_names_t = Tuple(free_names)
     θ_template = get_θ0_untransformed(fe)
-    priors_nt = NamedTuple{free_names_t}(
-        Tuple(
-            _turing_prior(getfield(priors, n), n)
-                for n in free_names
-        )
-    )
+    priors_nt = NoLimits._turing_priors(fe, free_names)
     model = nothing
     if isempty(re_names)
         fname = _build_turing_model(fixed_names, free_names)
@@ -576,7 +583,7 @@ function NoLimits._mcmc_fit_impl(
         for n in free_names
             v = getproperty(theta_0_untransformed, n)
             pr = getfield(priors_nt, n)
-            insupport(pr, v) || throw(
+            insupport(NoLimits._mcmc_sampling_dist(pr), NoLimits._mcmc_sampling_value(pr, v)) || throw(
                 ArgumentError(
                     "MCMC: theta_0_untransformed.$(n) = $(v) lies outside the support of its prior $(pr)."
                 )
@@ -584,7 +591,9 @@ function NoLimits._mcmc_fit_impl(
         end
         init_nt = NamedTuple{free_names_t}(
             Tuple(
-                getproperty(theta_0_untransformed, n)
+                NoLimits._mcmc_sampling_value(
+                        getfield(priors_nt, n), getproperty(theta_0_untransformed, n)
+                    )
                     for n in free_names
             )
         )

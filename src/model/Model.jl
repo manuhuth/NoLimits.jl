@@ -194,7 +194,7 @@ function _validate_de_symbols(
     end
     known_funs = Set{Symbol}(vcat(dynamic_cov_names, model_fun_names, helper_names))
     for sym in sort(collect(meta.fun_syms))
-        sym in known_funs ||
+        something(_helper_unmarker(sym), sym) in known_funs ||
             error("Unknown function $(sym) in DifferentialEquation.")
     end
     return nothing
@@ -310,6 +310,64 @@ function _model_find_block(block::Expr, head::Symbol)
         end
     end
     return nothing
+end
+
+# The @randomEffects, @preDifferentialEquation, @DifferentialEquation and @initialDE macros
+# resolve a call name Base, Distributions or NoLimits defines there, before helpers. @Model
+# renames calls of such helpers (`logistic`) to a marker that those blocks bind to the helper.
+_helper_marker(f::Symbol) = Symbol("__nl_helper__", f)
+function _helper_unmarker(s::Symbol)
+    str = String(s)
+    startswith(str, "__nl_helper__") || return nothing
+    return Symbol(chopprefix(str, "__nl_helper__"))
+end
+
+# Undo the renaming for display.
+_unmark_helper_calls(ex) = ex
+_unmark_helper_calls(s::Symbol) = something(_helper_unmarker(s), s)
+_unmark_helper_calls(ex::Expr) = Expr(ex.head, map(_unmark_helper_calls, ex.args)...)
+
+function _model_colliding_helpers(helpers_expr)
+    names = Set{Symbol}()
+    helpers_expr isa Expr && helpers_expr.head == :macrocall || return names
+    body = helpers_expr.args[end]
+    body isa Expr && body.head == :block || return names
+    for stmt in body.args
+        stmt isa Expr && stmt.head in (:(=), :function) || continue
+        sig = stmt.args[1]
+        sig isa Expr && sig.head == :call && sig.args[1] isa Symbol || continue
+        f = sig.args[1]
+        (isdefined(Base, f) || isdefined(Distributions, f) || isdefined(@__MODULE__, f)) &&
+            push!(names, f)
+    end
+    return names
+end
+
+_rename_helper_calls(ex, ::Set{Symbol}) = ex
+function _rename_helper_calls(ex::Expr, names::Set{Symbol})
+    args = map(a -> _rename_helper_calls(a, names), ex.args)
+    f = isempty(args) ? nothing : args[1]
+    if f isa Symbol && f in names && (ex.head == :call || _macro_is_broadcast(ex))
+        args[1] = _helper_marker(f)
+    end
+    return Expr(ex.head, args...)
+end
+
+# Rename helper calls on the right-hand sides of a block macrocall.
+function _model_rename_helper_calls(blk, names::Set{Symbol})
+    (isempty(names) || !(blk isa Expr && blk.head == :macrocall)) && return blk
+    body = blk.args[end]
+    body isa Expr && body.head == :block || return blk
+    new_body = Expr(:block)
+    for stmt in body.args
+        if stmt isa Expr && stmt.head == :(=) && length(stmt.args) == 2
+            stmt = Expr(:(=), stmt.args[1], _rename_helper_calls(stmt.args[2], names))
+        elseif stmt isa Expr && stmt.head == :call && length(stmt.args) == 3 && stmt.args[1] === :~
+            stmt = Expr(:call, :~, stmt.args[2], _rename_helper_calls(stmt.args[3], names))
+        end
+        push!(new_body.args, stmt)
+    end
+    return Expr(:macrocall, blk.args[1:(end - 1)]..., new_body)
 end
 
 function _model_macro_name(stmt::Expr)
@@ -808,6 +866,11 @@ macro Model(block)
     prede_block = prede_expr === nothing ? :(nothing) : prede_expr
     de_block = de_expr === nothing ? :(nothing) : de_expr
     initial_block = initial_expr === nothing ? :(nothing) : initial_expr
+    helper_clash = _model_colliding_helpers(helpers_expr)
+    random_block = _model_rename_helper_calls(random_block, helper_clash)
+    prede_block = _model_rename_helper_calls(prede_block, helper_clash)
+    de_block = _model_rename_helper_calls(de_block, helper_clash)
+    initial_block = _model_rename_helper_calls(initial_block, helper_clash)
 
     helpers_var = gensym(:helpers)
     fixed_var = gensym(:fixed)
@@ -899,7 +962,15 @@ macro Model(block)
             prede_names = $(prede_names_var),
             const_cov_names = $(const_cov_names_var),
             helper_names = $(helper_names_var),
-            model_fun_names = $(model_fun_names_var)
+            model_fun_names = $(model_fun_names_var),
+            state_names = $(state_names_var)
+        )
+        _validate_prede_state_refs(
+            $(prede_var);
+            fixed_names = $(fixed_names_var),
+            re_names = $(random_names_var),
+            const_cov_names = $(const_cov_names_var),
+            state_names = $(state_names_var)
         )
         _validate_model_symbols(
             $(formulas_var), $(random_var), $(covariates_var), $(fixed_var);
@@ -944,6 +1015,7 @@ macro Model(block)
             prede_names = $(prede_names_var),
             const_cov_names = $(const_cov_names_var),
             varying_cov_names = $(varying_cov_names_var),
+            dynamic_cov_names = $(covariates_var).dynamic,
             helper_names = $(helper_names_var),
             model_fun_names = $(model_fun_names_var),
             state_names = $(state_names_var),
@@ -1004,6 +1076,12 @@ function _block_line_key(ln)
     ln isa Expr || return nothing
     if ln.head == :(=)
         return _lhs_key(ln.args[1])
+    elseif ln.head == :function   # long-form helper, keyed like `g(x) = ...`
+        sig = ln.args[1]
+        while sig isa Expr && sig.head in (:where, :(::)) && length(sig.args) == 2
+            sig = sig.args[1]
+        end
+        return _lhs_key(sig)
     elseif ln.head == :call && length(ln.args) == 3 && ln.args[1] === :~
         return _lhs_key(ln.args[2])
     end
@@ -1073,6 +1151,8 @@ function _merge_model_block(base_blk, new_blk, head::Symbol)
         ln isa LineNumberNode && continue
         upsert!(ln)
     end
+    base_keys = Set(keys(index))
+    new_order = Dict{Any, Int}()     # override position of each line the override sets
     for ln in _block_body(new_blk).args
         ln isa LineNumberNode && continue
         if _is_removal(ln)
@@ -1081,7 +1161,11 @@ function _merge_model_block(base_blk, new_blk, head::Symbol)
             continue
         end
         upsert!(ln)
+        k = _block_line_key(ln)
+        k === nothing || (new_order[k] = length(new_order) + 1)
     end
+    head in (:formulas, :preDifferentialEquation) &&
+        _place_new_dependencies!(entries, base_keys, new_order)
 
     body = Expr(:block)
     for (_, ln) in entries
@@ -1089,6 +1173,24 @@ function _merge_model_block(base_blk, new_blk, head::Symbol)
         push!(body.args, ln)
     end
     return _wrap_block(head, body)
+end
+
+# A replaced node keeps its base slot and a new node is appended, so `s = 3a; mu = s + 1`
+# overriding `mu` would put `mu` before `s`. Move each new node in front of the earliest
+# override node (written after it) that references it, so the override order is kept.
+function _place_new_dependencies!(entries, base_keys, new_order)
+    new_keys = sort([k for k in keys(new_order) if !(k in base_keys)]; by = k -> -new_order[k])
+    for k in new_keys
+        k isa Symbol || continue
+        pos = findfirst(e -> e[1] == k, entries)
+        target = findfirst(entries) do (ek, ln)
+            ln isa Expr && ln.head == :(=) && get(new_order, ek, 0) > new_order[k] &&
+                k in _nl_collect_free_syms!(Set{Symbol}(), ln.args[2])
+        end
+        (pos === nothing || target === nothing || target > pos) && continue
+        insert!(entries, target, popat!(entries, pos))
+    end
+    return entries
 end
 
 # Runtime worker for `@Model base begin ... end`.
@@ -1120,7 +1222,8 @@ Within an overridden block, entries are merged **by name** (the left-hand side o
 declaration):
 
 - an entry whose name matches one in the base block **replaces** it (in place),
-- a new name is **appended**, and
+- a new name is **appended**, or, if a replacing entry written after it in the override
+  uses it, placed just before the first such entry, and
 - assigning a name to `nothing` (e.g. `sigma_k = nothing`) **removes** it.
 
 The merged model is rebuilt through the full single-argument `@Model` pipeline, so all

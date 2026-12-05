@@ -44,7 +44,8 @@ end
         dist.transition_matrix,
         dist.emission_dists,
         _hmm_onehot_prior(dist.n_states, state),
-        dist.Δt
+        dist.Δt;
+        propagation_mode = dist.propagation_mode
     )
 end
 
@@ -63,7 +64,8 @@ end
         dist.transition_matrix,
         dist.emission_dists,
         _hmm_onehot_prior(dist.n_states, state),
-        dist.Δt
+        dist.Δt;
+        propagation_mode = dist.propagation_mode
     )
 end
 

@@ -405,6 +405,17 @@ end
     )
     @test nrow(res.obs_scores) == 18
     @test all(isfinite, res.obs_scores[!, :loglikelihood])
+    # The held-out pinned individual is scored at its pinned value, not the prior mean.
+    for kw in ((;), (; unseen_re_mode = :montecarlo, n_mc_samples = 3))
+        r = fit_cv(
+            cv, NoLimits.Laplace(; optim_kwargs = (; maxiters = 10));
+            constants_re = (; η = Dict(1 => 0.5)), store_results = true, kw...
+        )
+        os = r.obs_scores[r.obs_scores.individual .== 1, :]
+        θ = NoLimits.get_params(r.fold_results[only(unique(os.fold))].fit_result; scale = :untransformed)
+        @test nrow(os) == 3
+        @test all(≈(θ.a + 0.5; atol = 1.0e-10), os.predicted_mean)
+    end
     @test_throws ErrorException fit_cv(
         cv, NoLimits.Laplace(); constants_re = (; η = Dict(99 => 0.5))
     )
@@ -428,6 +439,30 @@ end
         @test nrow(res.obs_scores) == nrow(df)
         @test all(isfinite, [fr.test_loglikelihood for fr in res.fold_results])
     end
+
+    # Shared SITE labels: a held-out individual visiting a subset or a permutation of the
+    # trained sites keeps each site's training EBE, level by level.
+    rows = NamedTuple[]
+    for i in 1:8
+        sites = i == 4 ? ["B", "C"] : i == 7 ? ["C", "A", "B"] : ["A", "B", "C"]
+        for (o, s) in enumerate(sites), k in 1:2
+            push!(rows, (ID = i, SITE = s, t = Float64(2(o - 1) + k), y = 1.0 + (s == "A" ? 0.6 : s == "B" ? -0.5 : 0.2) + 0.2 * randn(MersenneTwister(10i + o + k))))
+        end
+    end
+    df = DataFrame(rows)
+    dm = DataModel(fx_mg_model(), df; primary_id = :ID, time_col = :t)
+    test_rows = findall(in((4, 7)), df.ID)
+    train_rows = setdiff(1:nrow(df), test_rows)
+    res = fit_cv(CVSpec(dm, [train_rows], [test_rows], :id, 1), NoLimits.Laplace(); store_results = true)
+    fit_f = res.fold_results[1].fit_result
+    θ = NoLimits.get_params(fit_f; scale = :untransformed)
+    dm_train = DataModel(fx_mg_model(), df[train_rows, :]; primary_id = :ID, time_col = :t)
+    re_site = get_random_effects(dm_train, fit_f)[:η_site]
+    ebe = Dict(string(re_site[r, 1]) => re_site[r, end] for r in 1:nrow(re_site))
+    os = res.obs_scores
+    expected = [θ.a + ebe[only(df.SITE[(df.ID .== os.individual[r]) .& (df.t .== os.time[r])])] for r in 1:nrow(os)]
+    @test nrow(os) == length(test_rows)
+    @test os.predicted_mean ≈ expected atol = 1.0e-6
 end
 
 # An individual whose ODE solve fails scores -Inf instead of leaving the fold.
@@ -517,6 +552,80 @@ end
     @test NoLimits._validate_cv_loss(cv, (d, y) -> (y - d.p)^2) === nothing
     @test NoLimits._validate_cv_loss(cv, (d::Bernoulli, y) -> (y - mean(d))^2) === nothing
     @test_throws ErrorException NoLimits._validate_cv_loss(cv, d -> 0.0)
+
+    # ODE models are probed with their own first outcome distribution and observation
+    # (x1(0) = 1, σ = 0.4 at the initial values), not with Normal(0, 1).
+    dm_ode = fx_ode_dm()
+    d, y = NoLimits._cv_loss_probe(dm_ode)
+    @test y == 0.9
+    @test mean(d) ≈ 1.0
+    @test std(d) ≈ 0.4
+    cv_ode = cross_validate(dm_ode, 2; kind = :id, rng = MersenneTwister(1))
+    @test NoLimits._validate_cv_loss(cv_ode, (d, y) -> (y - d.μ)^2 / d.σ) === nothing
+    @test_throws ErrorException NoLimits._validate_cv_loss(cv_ode, d -> 0.0)
+    @test_throws ErrorException NoLimits._validate_cv_loss(cv_ode, (d::Poisson, y) -> 0.0)
+end
+
+# Observation folds hide a held-out outcome but keep its row as a knot of the dynamic
+# covariate the scoring model interpolates.
+@testset "fit_cv observation-wise + dynamic covariate: training keeps held-out covariate rows" begin
+    model = @Model begin
+        @fixedEffects begin
+            a = RealNumber(0.0)
+            σ = RealNumber(0.5, scale = :log)
+            ω = RealNumber(0.5, scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+            u = DynamicCovariate()
+        end
+        @randomEffects begin
+            κ = RandomEffect(Normal(0.0, ω); column = :OCC)
+        end
+        @formulas begin
+            y ~ Normal(a + u(t) + κ, σ)
+        end
+    end
+    κ_true = [0.6, -0.9, 0.3, 1.0, -0.5, 0.8]
+    u = repeat([0.0, 2.0, -1.0], 6)
+    df = DataFrame(
+        ID = repeat(1:3, inner = 6), OCC = ["s$(i)_$(o)" for i in 1:3 for o in 1:2 for _ in 1:3],
+        t = repeat(0.0:5.0, 3), u = u,
+        y = 0.5 .+ u .+ repeat(κ_true, inner = 3) .+ 0.2 .* randn(MersenneTwister(4), 18)
+    )
+    dm = DataModel(model, df; primary_id = :ID, time_col = :t, t0 = 0.0)
+    method = NoLimits.Laplace(; optim_kwargs = (; maxiters = 30))
+    cv = cross_validate(dm, 3; kind = :observation, rng = MersenneTwister(5))
+    rows = sort(unique(vcat(cv.train_rows[1], cv.test_rows[1])))
+    df_train = NoLimits.get_df(NoLimits._cv_train_dm(cv, 1, rows))
+    @test nrow(df_train) == length(rows)
+    @test df_train.u == df.u[rows]
+    @test count(ismissing, df_train.y) == length(setdiff(cv.test_rows[1], cv.train_rows[1]))
+    res = fit_cv(cv, method)
+    @test nrow(res.obs_scores) == nrow(df)
+    @test all(isfinite, res.obs_scores[!, :loglikelihood])
+
+    # A level whose rows are all held out has no training data and stays unseen, as it
+    # would had its rows been dropped: :montecarlo integrates it over the prior.
+    test_rows = findall(==("s1_2"), df.OCC)
+    train_rows = setdiff(1:nrow(df), test_rows)
+    cv1 = CVSpec(dm, [train_rows], [test_rows], :observation, 1)
+    all_rows = collect(1:nrow(df))
+    held = NoLimits._cv_masked_rows(cv1, 1, all_rows)
+    lv = NoLimits._cv_trained_levels(NoLimits._cv_train_dm(cv1, 1, all_rows), (:κ,), held)
+    lv_rows = NoLimits._cv_trained_levels(NoLimits._rebuild_dm(dm, train_rows), (:κ,))
+    @test !haskey(lv, (:κ, "s1_2"))
+    @test Set(keys(lv)) == Set(keys(lv_rows))
+    r = fit_cv(cv1, method; unseen_re_mode = :montecarlo, n_mc_samples = 4000, store_results = true)
+    θ = NoLimits.get_params(r.fold_results[1].fit_result; scale = :untransformed)
+    os = r.obs_scores
+    @test sort(os.time) == df.t[test_rows]
+    exact = logpdf(
+        MvNormal(θ.a .+ u[test_rows], θ.σ^2 * I(3) + θ.ω^2 * ones(3, 3)),
+        df.y[test_rows]
+    )
+    # Plugging in the prior mode instead would give about -45 here.
+    @test sum(os.loglikelihood) ≈ exact atol = 0.5
 end
 
 # t0 = nothing lets every fold re-derive the integration start from its own rows, so an

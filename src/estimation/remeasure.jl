@@ -9,9 +9,10 @@
 # For GaussianRE (η = μ + Lz), the push-forward of N(0,I) IS the prior exactly,
 # so logcorrection = 0 and the GH weights alone account for the prior measure.
 #
-# For NormalizingPlanarFlow RE (η = F(z), base N(0,I)):
-#   p(η) * |det J_F(z)| = N(z;0,I) / |det J_F(z)| * |det J_F(z)| = N(z;0,I)
-# The Jacobian cancels exactly, so logcorrection = 0 here too.
+# For NormalizingPlanarFlow RE (η = F(z), base q0):
+#   p(η) * |det J_F(z)| = q0(z) / |det J_F(z)| * |det J_F(z)| = q0(z)
+# The Jacobian cancels exactly, so logcorrection = log q0(z) - log N(z;0,I), which is 0
+# for the default base N(0,I).
 
 using LinearAlgebra
 using Distributions
@@ -120,9 +121,10 @@ concatenates the per-segment outputs:
 
     transform(re, z) = vcat(f_1(z[r_1]), f_2(z[r_2]), ..., f_K(z[r_K]))
 
-`logcorrection = 0` for all supported segment types:
+`logcorrection = 0` unless a flow segment has a non-standard base:
 - Gaussian (`f_k(z_k) = μ_k + L_k z_k`): GH weights absorb `N(z_k; 0, I)` exactly.
-- NPF (`f_k(z_k) = F_k(z_k)`, base `N(0,I)`): flow Jacobian cancels prior ratio.
+- NPF (`f_k(z_k) = F_k(z_k)`) with base `N(0,I)`: flow Jacobian cancels prior ratio.
+- NPF with another base `q0`: the segment adds `log q0(z_k) - log N(z_k; 0, I)`.
 
 The type parameter `T` tracks the element type of the accumulator (may be a
 `ForwardDiff.Dual` when `θ` carries gradient tags).
@@ -201,7 +203,8 @@ Construct the batch-level RE measure for sparse-grid quadrature.
 - Any `ContinuousUnivariateDistribution` with finite (a,b) support: same formula.
 
 *Flows:*
-- `NormalizingPlanarFlow`: correction = 0 (flow Jacobian cancels prior ratio).
+- `NormalizingPlanarFlow`: correction = 0 (flow Jacobian cancels prior ratio) for the
+  default base `N(0, I)`, else `log q0(z) - log N(z; 0, I)` for the base `q0`.
 
 **Generic fallback:** Any `ContinuousUnivariateDistribution` not matched by the explicit
 branches above is handled via the generic transport, with `Distributions.logpdf` called
@@ -580,7 +583,20 @@ function build_re_measure_from_batch(
                 let b = bij
                     push!(segment_fns, z_k -> b(z_k))
                 end
-                push!(correction_fns, nothing)
+                # A base q0 other than N(0, I) enters as the density ratio q0(z) / φ(z).
+                q0 = _flow_base(dist)
+                if _is_std_mvnormal(q0)
+                    push!(correction_fns, nothing)
+                else
+                    has_correction = true
+                    let q0 = q0
+                        push!(
+                            correction_fns,
+                            z_k -> Distributions.logpdf(q0, z_k) + sum(abs2, z_k) / 2 +
+                                length(z_k) * log(2π) / 2
+                        )
+                    end
+                end
                 push!(μ_segs, nothing)
                 push!(L_diags, nothing)
 
@@ -654,6 +670,10 @@ function build_re_measure_from_batch(
     )
 end
 
+# Base N(0, I) of a flow segment: the push-forward needs no correction.
+_is_std_mvnormal(q0) = q0 isa Distributions.AbstractMvNormal &&
+    all(iszero, Distributions.mean(q0)) && Distributions.cov(q0) == I
+
 # ---------------------------------------------------------------------------
 # CenteredREMeasure: AGHQ measure centered at EBE mode b* with local curvature
 # ---------------------------------------------------------------------------
@@ -686,11 +706,52 @@ struct CenteredREMeasure{T <: Number, LT <: LowerTriangular{T, Matrix{T}}, F} <:
 end
 
 transform(re::CenteredREMeasure, z::AbstractVector) = re.b_star + re.S * z
-function logcorrection(re::CenteredREMeasure, z::AbstractVector)
-    b = re.b_star + re.S * z
+logcorrection(re::CenteredREMeasure, z::AbstractVector) = _logcorrection_at(re, z, transform(re, z))
+# `b = transform(re, z)` already computed by the caller (per-node kernel loop); `buf` is
+# the node buffer `transform!` wrote.
+_logcorrection_at(re::AbstractREMeasure, z::AbstractVector, b) = logcorrection(re, z)
+_logcorrection_at(re::AbstractREMeasure, z::AbstractVector, b, buf) = _logcorrection_at(re, z, b)
+function _logcorrection_at(re::CenteredREMeasure, z::AbstractVector, b)
     return re.re_prior_logf(b) + re.log_det_S + 0.5 * sum(abs2, z) + 0.5 * length(z) * log(2π)
 end
 Base.eltype(::CenteredREMeasure{T}) where {T} = T
+
+function transform!(out::AbstractVector, re::CenteredREMeasure, z::AbstractVector)
+    mul!(out, re.S, z)
+    out .+= re.b_star
+    return out
+end
+_transform_buffer_len(re::CenteredREMeasure) = re.n_b
+
+@inline _is_nested_dual(::Type) = false
+@inline _is_nested_dual(::Type{<:ForwardDiff.Dual{<:Any, V}}) where {V} = V <: ForwardDiff.Dual
+
+# Batch RE prior log p(b | θ) with the θ-only work (symmetrized θ, prior distributions)
+# done once per measure instead of once per quadrature node. Multi-individual batches keep
+# all level distributions, also for a single RE and under dual θ (#515); only nested duals
+# take the per-call `_shared_re_dists` route (see there).
+# Mutable so the measure holds a pointer: an inline DataModel made every dynamically
+# dispatched kernel call copy ~1 kB to the heap.
+mutable struct _CenteredPriorLogf{D, I, R, C, X, O}
+    dm::D
+    info::I
+    θ_re::R
+    cache::C
+    tctx::X
+    own::O
+end
+function _CenteredPriorLogf(dm::DataModel, info::REBatchInfo, θ::ComponentArray, cache::_LLCache)
+    θ_re = _symmetrize_psd_params(θ, get_fixed(get_model(dm)))
+    inds = get_inds(info)
+    own = length(inds) == 1 ? _own_re_dists(dm, only(inds), θ_re, cache) : nothing
+    shared = length(inds) == 1 ? nothing :
+        _is_nested_dual(eltype(θ_re)) ? _shared_re_dists(dm, info, θ_re, cache) :
+        _batch_re_dists(dm, info, θ_re, cache)
+    tctx = shared === nothing ? nothing : _LaplaceThetaCtx(θ_re, shared, nothing)
+    return _CenteredPriorLogf(dm, info, θ_re, cache, tctx, own)
+end
+@inline (f::_CenteredPriorLogf)(b) =
+    _re_free_prior_logf(f.dm, f.info, f.θ_re, b, f.cache; tctx = f.tctx, own = f.own)
 
 """
     build_centered_re_measure(b_star, batch_info, bi, θu, const_cache, dm, ll_cache; jitter, max_tries)
@@ -764,9 +825,7 @@ function build_centered_re_measure(
     issuccess(cS) || return nothing
     S = LowerTriangular(Matrix(cS.L))
     log_det_S = -sum(log, diag(L))  # |det S| = 1/sqrt(det(-H)) either way
-    re_prior_logf = b -> _re_prior_logf_batch(
-        dm, batch_info, θ_prior, b, const_cache, ll_cache
-    )
+    re_prior_logf = _CenteredPriorLogf(dm, batch_info, θ_prior, ll_cache)
     return CenteredREMeasure(b_star, S, T(log_det_S), re_prior_logf, get_n_b(batch_info))
 end
 
@@ -808,8 +867,21 @@ end
 transform(re::AdaptiveTransportRE, x::AbstractVector) = transform(re.base, re.û .+ re.S * x)
 function logcorrection(re::AdaptiveTransportRE, x::AbstractVector)
     u = re.û .+ re.S * x
-    return logcorrection(re.base, u) - sum(abs2, u) / 2 + sum(abs2, x) / 2 + re.log_det_S
+    return _transport_logcorrection(re, x, u)
 end
+@inline _transport_logcorrection(re::AdaptiveTransportRE, x, u) =
+    logcorrection(re.base, u) - sum(abs2, u) / 2 + sum(abs2, x) / 2 + re.log_det_S
+
+# In place for the per-node kernel loop (#515): u = û + S x is formed once, into the node
+# buffer, and the correction reads it there.
+function transform!(out::AbstractVector, re::AdaptiveTransportRE, x::AbstractVector)
+    mul!(out, re.S, x)
+    out .+= re.û
+    return transform(re.base, out)
+end
+_transform_buffer_len(re::AdaptiveTransportRE) = re.n_b
+_logcorrection_at(re::AdaptiveTransportRE, x::AbstractVector, b, u) =
+    _transport_logcorrection(re, x, u)
 Base.eltype(re::AdaptiveTransportRE) = promote_type(eltype(re.base), eltype(re.û))
 
 # log of the u-space integrand of one batch (up to the constant -n_b/2 log 2π):

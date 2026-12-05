@@ -414,6 +414,16 @@ end
     # plug-in is the fixed-draw MC mean, not zero
     re = NoLimits.get_random_effects(res)
     @test all(isfinite, re.η.η_1)
+
+    # heterogeneous shapes: one concretely typed fill, the covariate-free plug-in reused (#527)
+    lay = NoLimits._pooled_eta_layout(dm)
+    @test lay isa NoLimits._PooledEtaLayout
+    @test lay.reuse == [true]
+    θ0 = NoLimits.get_θ0_untransformed(model.fixed.fixed)
+    strategies = NoLimits._pooled_plugin_strategies(dm, θ0; mc_draws = 16)
+    ηs = @inferred NoLimits._compute_pooled_etas(dm, θ0, strategies, lay)
+    @test isconcretetype(typeof(ηs))
+    @test all(η -> η.η == ηs[1].η, ηs)
 end
 
 # ─── 9. inert parameter: moves neither plug-in nor spread → loud warning ──────────
@@ -508,6 +518,39 @@ end
     # flat direction: ω stays at its start value but is formally free
     θ̂ = NoLimits.get_params(res; scale = :untransformed)
     @test θ̂.ω ≈ 0.5 atol = 1.0e-6
+
+    # extra_objective and penalty terms on ω keep it free, so they are minimised
+    ser = (; serialization = NoLimits.EnsembleSerial())
+    r_eo = fit_model(dm, NoLimits.Pooled(); extra_objective = θ -> 20 * (θ.ω - 0.9)^2, ser...)
+    @test !(:ω in NoLimits.get_notes(r_eo).frozen_dispersion)
+    @test NoLimits.get_params(r_eo; scale = :untransformed).ω ≈ 0.9 atol = 1.0e-3
+    r_pen = fit_model(dm, NoLimits.Pooled(); penalty = (; ω = 2.0), ser...)
+    @test !(:ω in NoLimits.get_notes(r_pen).frozen_dispersion)
+    @test NoLimits.get_params(r_pen; scale = :untransformed).ω < 0.4
+
+    # a plain-vector box has one entry per free fixed effect, frozen ω included
+    r_nt = fit_model(dm, NoLimits.Pooled(; lb = (; μ = -8.0, σ = -8.0), ub = (; μ = 8.0, σ = 8.0)); ser...)
+    r_v = fit_model(dm, NoLimits.Pooled(; lb = fill(-8.0, 3), ub = fill(8.0, 3)); ser...)
+    @test NoLimits.get_params(r_v; scale = :untransformed).μ ≈
+        NoLimits.get_params(r_nt; scale = :untransformed).μ atol = 1.0e-6
+    @test fit_model(dm, NoLimits.Pooled(; lb = fill(-8.0, 2), ub = fill(8.0, 2)); ser...) isa FitResult
+
+    # The fit stores the box it searched, so Wald UQ sees a binding pre-freeze vector bound
+    # also with user constants (it fell back to the declared bounds, at_bound = []) (#507).
+    r_vb = fit_model(dm, NoLimits.Pooled(; ub = [0.5, 8.0]); constants = (; σ = 0.1), ser...)
+    @test NoLimits.get_params(r_vb; scale = :untransformed).μ ≈ 0.5 atol = 1.0e-6
+    @test :ω in NoLimits.get_notes(r_vb).frozen_dispersion
+    @test NoLimits.get_fit_kwargs(r_vb).fit_bounds.ub.μ ≈ 0.5
+    uq_vb = compute_uq(r_vb; n_draws = 20, ser...)
+    @test NoLimits.get_uq_diagnostics(uq_vb).at_bound == [:μ]
+
+    # a likelihood that is never finite returns the start with a warning
+    df_bad = copy(df)
+    df_bad.y[1] = 1.0e200
+    dm_bad = DataModel(model, df_bad; primary_id = :ID, time_col = :t)
+    @test_logs (:warn, r"Pooled: the objective never became finite") match_mode = :any fit_model(
+        dm_bad, NoLimits.Pooled(); ser...
+    )
 end
 
 # ─── 13. MvNormal RE: vector mean free, covariance frozen ─────────────────────────
@@ -604,6 +647,35 @@ end
     end
     dm_deg = DataModel(model_deg, df; primary_id = :ID, time_col = :t)
     @test _pooledmap_warned(dm_deg)
+end
+
+# #525: the prior support bounds the search, and an estimate on its edge is named.
+@testset "PooledMap finds a mode on the edge of the prior support (#525)" begin
+    model = @Model begin
+        @fixedEffects begin
+            μ = RealNumber(0.5; prior = Uniform(0.0, 2.0))
+            ω = RealNumber(0.4; scale = :log)
+            σ = RealNumber(1.0; scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @randomEffects begin
+            η = RandomEffect(Normal(μ, ω); column = :ID)
+        end
+        @formulas begin
+            y ~ Normal(η, σ)
+        end
+    end
+    df = _pooled_df(; gen = (id, t, rng) -> 3.0 + 0.8 * randn(rng))
+    dm = DataModel(model, df; primary_id = :ID, time_col = :t)
+    res = @test_logs (:warn, r"upper edge \(2\.0\) of the support of its prior") match_mode = :any fit_model(
+        dm, NoLimits.PooledMap(); serialization = NoLimits.EnsembleSerial()
+    )
+    θ̂ = NoLimits.get_params(res; scale = :untransformed)
+    @test isapprox(θ̂.μ, 2.0; atol = 1.0e-6)
+    @test isapprox(θ̂.σ, sqrt(sum(abs2, df.y .- 2.0) / nrow(df)); rtol = 1.0e-5)
+    @test NoLimits.get_converged(res)
 end
 
 # ─── 15. method option validation ─────────────────────────────────────────────────
@@ -705,6 +777,10 @@ end
     @test pre(NoLimits.Laplace(), (; extra_objective = pull)).b ≈ 2.0 atol = 1.0e-2
     @test pre(NoLimits.Laplace(), (; extra_objective = pull); fo = (; extra_objective = nothing)).b ≈
         0.5 atol = 0.2
+    # an interrupt is not a failed pre-fit to fall back from
+    @test_throws InterruptException pre(
+        NoLimits.Laplace(), (; extra_objective = θu -> throw(InterruptException()))
+    )
 
     # bounds of the main method: a plain vector over (μ, ω, b, σ), while the pre-fit
     # frees only (μ, b, σ) and must re-key it by name
@@ -741,6 +817,10 @@ end
     θu = NoLimits._pooled_init_theta(dmu, NoLimits.Laplace(), true, NamedTuple(), ser)
     @test θw.b ≈ 0.5 atol = 0.1
     @test θu.b ≈ 0.0 atol = 0.1
+
+    # a penalty on ω keeps it frozen in the pre-fit: the pooled data term carries no
+    # information on ω and would drive it towards 0, a stationary point of the main fit
+    @test pre(NoLimits.Laplace(), (; penalty = (; ω = 0.05))).ω ≈ 0.5 rtol = 1.0e-12
 end
 
 @testset "start clamped strictly inside the bounds" begin

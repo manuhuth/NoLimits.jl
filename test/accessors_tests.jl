@@ -5,6 +5,7 @@ using MCMCChains
 using DataFrames
 using ComponentArrays
 using Turing
+using Random
 
 const NL = NoLimits
 
@@ -135,6 +136,64 @@ end
     @test sh.η_site.sigma ≈ 1.0
     @test sh.η_site.eta_std ≈ sd
     @test sh.η_site.shrinkage ≈ 1.0 - sd
+
+    # A level fixed through constants_re is not an EBE: the vector accessor drops it with
+    # include_constants = false, and compute_shrinkage leaves it out.
+    res_c = fit_model(
+        dm, NL.Laplace(; optim_kwargs = (maxiters = 3,)); constants_re = (; η_id = Dict(2 => 2.5))
+    )
+    @test NL.get_random_effects(dm, res_c, :η_id)[2] == 2.5
+    free_ebes = NL.get_random_effects(dm, res_c, :η_id; include_constants = false)
+    @test length(free_ebes) == 3
+    @test free_ebes == NL.get_random_effects(res_c; include_constants = false).η_id[!, :η_id_1]
+    z = Float64.(free_ebes)
+    m = sum(z) / length(z)
+    sd = sqrt(sum(abs2, z .- m) / (length(z) - 1))
+    @test NL.compute_shrinkage(res_c).η_id.eta_std ≈ sd
+end
+
+@testset "Shrinkage standardises per level for a level-dependent RE SD (#528)" begin
+    model = @Model begin
+        @fixedEffects begin
+            a = RealNumber(1.0)
+            ω = RealNumber(0.3; scale = :log)
+            σ = RealNumber(0.3; scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+            w = ConstantCovariate(; constant_on = :ID)
+        end
+        @randomEffects begin
+            η = RandomEffect(Normal(a, ω * w); column = :ID)
+        end
+        @formulas begin
+            y ~ Normal(η, σ)
+        end
+    end
+    rng = Xoshiro(2024)
+    ws = [0.5, 0.5, 2.0, 2.0, 0.5, 2.0, 0.5, 2.0]
+    df = DataFrame(ID = repeat(1:8, inner = 3), t = repeat([1.0, 2.0, 3.0], 8), w = repeat(ws, inner = 3))
+    ηs = 1.0 .+ 0.3 .* ws .* randn(rng, 8)
+    df.y = ηs[df.ID] .+ 0.3 .* randn(rng, nrow(df))
+    dm = DataModel(model, df; primary_id = :ID, time_col = :t)
+    res = fit_model(dm, NL.Laplace(; optim_kwargs = (maxiters = 30,)))
+
+    # Same rows, subjects with w = 0.5 last: the value must not depend on the order.
+    dfB = df[vcat(findall(==(2.0), df.w), findall(==(0.5), df.w)), :]
+    dmB = DataModel(model, dfB; primary_id = :ID, time_col = :t)
+    sh = NL.compute_shrinkage(res).η
+    shB = NL.compute_shrinkage(res; dm = dmB).η
+    @test sh.shrinkage ≈ shB.shrinkage
+    @test isnan(sh.sigma) && isnan(shB.sigma)
+
+    θ = NL.get_params(res; scale = :untransformed)
+    re = NL.get_random_effects(res).η
+    wmap = Dict(r.ID => r.w for r in eachrow(unique(df[:, [:ID, :w]])))
+    z = (Float64.(re[!, 2]) .- θ.a) ./ [θ.ω * wmap[id] for id in re[!, 1]]
+    m = sum(z) / length(z)
+    sd = sqrt(sum(abs2, z .- m) / (length(z) - 1))
+    @test sh.eta_std ≈ sd
+    @test sh.shrinkage ≈ 1.0 - sd
 end
 
 @testset "predict uses each new subject's covariate-dependent RE prior (F13)" begin
@@ -167,6 +226,15 @@ end
     ll = NL.get_loglikelihood(res)
     @test ll == NL.get_loglikelihood(res; ode_kwargs = crude)
     @test ll != NL.get_loglikelihood(res; ode_kwargs = NamedTuple())
+    ml = NL.get_marginal_likelihood(res; level = 1)
+    @test ml == NL.get_marginal_likelihood(res; level = 1, ode_kwargs = crude)
+    @test ml != NL.get_marginal_likelihood(res; level = 1, ode_kwargs = NamedTuple())
+    @test NL.complete_data_loglikelihood(res) ==
+        NL.complete_data_loglikelihood(res; ode_kwargs = crude)
+    @test NL.complete_data_loglikelihood_per_individual(res) ==
+        NL.complete_data_loglikelihood_per_individual(res; ode_kwargs = crude)
+    @test NL.get_random_effects(NL.reestimate_ebes(res)).η ==
+        NL.get_random_effects(NL.reestimate_ebes(res; ode_kwargs = crude)).η
 end
 
 @testset "EB-mode accessors after load_fit and on another DataModel (F30)" begin
@@ -193,4 +261,60 @@ end
         @test !isapprox(η_new, η_fit; atol = 0.1)
     end
     @test NL.get_loglikelihood(dm2, fx_laplace()) != NL.get_loglikelihood(fx_laplace())
+    # The quadrature accessor recomputes them as well.
+    @test isapprox(
+        NL.get_marginal_likelihood(dm2, fx_laplace(); level = 3),
+        NL.get_marginal_likelihood(NL.reestimate_ebes(dm2, fx_laplace()); level = 3);
+        atol = 1.0e-6
+    )
+
+    # Without a stored DataModel the fitted data are recognised by content.
+    nostore = fit_model(
+        fx_re_dm(), NL.Laplace(; optim_kwargs = (maxiters = 3,));
+        serialization = NL.EnsembleSerial(), store_data_model = false
+    )
+    dm1 = DataModel(fx_re_model(), copy(fx_re_df()); primary_id = :ID, time_col = :t)
+    @test isapprox(
+        NL.get_random_effects(dm1, nostore).η[!, :η_1],
+        NL.get_random_effects(fx_laplace()).η[!, :η_1]; atol = 1.0e-10
+    )
+    η_ref = NL.get_random_effects(NL.reestimate_ebes(dm2, nostore)).η[!, :η_1]
+    @test isapprox(NL.get_random_effects(dm2, nostore).η[!, :η_1], η_ref; atol = 1.0e-6)
+    @test NL.get_loglikelihood(dm2, nostore) ≈ NL.get_loglikelihood(NL.reestimate_ebes(dm2, nostore)) atol = 1.0e-6
+
+    # A constants_re that changes a batch's free coordinates (same batch count) recomputes.
+    mg = fx_mg_laplace()
+    cre = (; η_id = Dict(1 => 0.5))
+    @test isapprox(
+        NL.get_random_effects(mg; constants_re = cre).η_site[!, :η_site_1],
+        NL.get_random_effects(NL.reestimate_ebes(mg; constants_re = cre); constants_re = cre).η_site[!, :η_site_1];
+        atol = 1.0e-6
+    )
+
+    # Recomputing does not use or advance the fit's rng.
+    lap = fx_laplace()
+    rng0 = copy(NL.get_fit_kwargs(lap).rng)
+    @test NL.get_random_effects(dm2, lap) == NL.get_random_effects(dm2, lap)
+    @test NL.get_fit_kwargs(lap).rng == rng0
+    # An rng without `copy` is used as is.
+    lap_rd = fit_model(
+        fx_re_dm(), NL.Laplace(; optim_kwargs = (maxiters = 3,));
+        rng = RandomDevice(), serialization = NL.EnsembleSerial()
+    )
+    @test isfinite(NL.get_loglikelihood(dm2, lap_rd))
+
+    # A constants_re that keeps the fit's layout but fixes other values recomputes.
+    mgc = fit_model(
+        fx_mg_dm(), NL.Laplace(; optim_kwargs = (maxiters = 3,));
+        constants_re = (; η_id = Dict(1 => 0.5)), serialization = NL.EnsembleSerial()
+    )
+    cre2 = (; η_id = Dict(1 => 2.0))
+    rr = NL.reestimate_ebes(mgc; constants_re = cre2)
+    @test isapprox(
+        NL.get_random_effects(mgc; constants_re = cre2).η_site[!, :η_site_1],
+        NL.get_random_effects(rr; constants_re = cre2).η_site[!, :η_site_1];
+        atol = 1.0e-6
+    )
+    @test NL.get_loglikelihood(mgc; constants_re = cre2) ≈
+        NL.get_loglikelihood(rr; constants_re = cre2) atol = 1.0e-6
 end

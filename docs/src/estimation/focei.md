@@ -69,11 +69,24 @@ The supported families are:
 - Requires a model with random effects.
 - Requires at least one free fixed effect.
 - The outcome distribution must be one of the supported families above.
+- EB modes on or near the support edge of a bounded univariate random effect (for example
+  `Exponential` or a `truncated` distribution) use the one-sided approximation described
+  under [Modes on the Support Edge](laplace.md#Modes-on-the-Support-Edge), with the FOCEI
+  curvature in place of the exact Hessian.
+- Simplex-valued random effects (`MvLogitNormal`, `Dirichlet`) are integrated in their
+  additive-log-ratio coordinates, as in [Laplace](laplace.md). With `interaction = false` the
+  dispersion parameters are evaluated at the centre of these coordinates (the mean of the
+  inner normal for `MvLogitNormal`, the log-ratios of the prior mean for `Dirichlet`).
 - For a `Distributions.Laplace` outcome, whose log-density is piecewise linear in the location,
   FOCEI is preferable to [Laplace](laplace.md): its Fisher-information curvature stays positive
   where the exact data Hessian is 0. [`get_marginal_likelihood`](@ref) uses the same curvature
   to scale its quadrature rule for such outcomes and needs a higher `level` than for smooth
   outcomes.
+  The empirical Bayes mode of such a model typically lies on a kink of the log-joint (an
+  observation with zero residual). The analytic outer gradient of FOCEI, FOCE and Laplace then
+  uses the derivative of the mode along the active kinks, so it matches the objective. The
+  objective itself is not differentiable at parameter values where the set of active kinks
+  changes, and a fit can stop at such a point.
 
 ## Basic Usage
 

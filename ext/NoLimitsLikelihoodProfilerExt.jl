@@ -7,7 +7,7 @@ module NoLimitsLikelihoodProfilerExt
 import LikelihoodProfiler
 using OptimizationNLopt: NLopt
 using SciMLBase: solve
-import NoLimits: _profile_profiler, _profile_run
+import NoLimits: _profile_profiler, _profile_run, _profile_natural_extremum
 
 # LikelihoodProfiler 1.x replaced the 0.x algorithm symbols by stepper objects; the
 # historical `profile_method` names are kept as the user-facing selector.
@@ -63,6 +63,29 @@ function _profile_run(
         left_fevals = _profile_fevals(st.left), right_fevals = _profile_fevals(st.right),
         left_pars = _endpoint_pars(curve, ep.left), right_pars = _endpoint_pars(curve, ep.right),
     )
+end
+
+# Extreme value of `target(z)` over the confidence region {z : obj_z(z) <= crit}, by COBYLA
+# from `z0`. Returns `(value, z)`, or `nothing` when NLopt does not converge or ends infeasible.
+function _profile_natural_extremum(
+        obj_z, target, p::Int, crit::Float64, threshold::Float64,
+        zlb::Vector{Float64}, zub::Vector{Float64}, sense::Float64, maxeval::Int,
+        z0::Vector{Float64} = zeros(p)
+    )
+    opt = NLopt.Opt(:LN_COBYLA, p)
+    NLopt.lower_bounds!(opt, zlb)
+    NLopt.upper_bounds!(opt, zub)
+    NLopt.xtol_abs!(opt, 1.0e-8)
+    NLopt.ftol_abs!(opt, 1.0e-12)
+    NLopt.maxeval!(opt, maxeval)
+    NLopt.initial_step!(opt, fill(0.5, p))
+    NLopt.min_objective!(opt, (z, _g) -> sense * target(z))
+    NLopt.inequality_constraint!(opt, (z, _g) -> min(obj_z(z) - crit, 1.0e10), 1.0e-9 * threshold)
+    val, z, ret = NLopt.optimize(opt, clamp.(z0, zlb, zub))
+    ret in (:SUCCESS, :FTOL_REACHED, :XTOL_REACHED, :ROUNDOFF_LIMITED, :STOPVAL_REACHED) ||
+        return nothing
+    (isfinite(val) && obj_z(z) - crit <= 1.0e-3 * threshold) || return nothing
+    return (sense * val, z)
 end
 
 # Parameters at an interpolated endpoint, linearly interpolated within its bracket.

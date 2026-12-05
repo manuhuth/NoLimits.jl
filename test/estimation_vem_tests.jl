@@ -120,6 +120,18 @@ end
     @test get_result(rd).notes.objective_kind === :neg_elbo
     rp = fit_model(dm, NoLimits.VEM(; init = :prior, n_samples = 8); rng = Xoshiro(1))
     @test isfinite(get_objective(rp))
+    # n_samples <= n_b (dense, flows) or 1 (diagonal) draws leave the sample-average ELBO
+    # without a maximum and are rejected before the optimization (#533); n_b = 2 here
+    @test_throws "a dense or flow family needs n_samples > n_b (here ≥ 3)" fit_model(
+        dm, NoLimits.VEM(; expectation = :mc, n_samples = 2); rng = Xoshiro(1)
+    )
+    @test_throws "a diagonal family needs n_samples ≥ 2" fit_model(
+        dm, NoLimits.VEM(; family = :diagonal, expectation = :mc, n_samples = 1); rng = Xoshiro(1)
+    )
+    @test NoLimits._vem_check_n_samples(NoLimits.VEM(; expectation = :mc, n_samples = 3), [2, 2]) === nothing
+    @test NoLimits._vem_check_n_samples(NoLimits.VEM(; family = :diagonal, expectation = :mc, n_samples = 2), [2]) === nothing
+    @test NoLimits._vem_check_n_samples(NoLimits.VEM(; n_samples = 1), [2, 3]) === nothing   # quadrature
+    @test_throws ArgumentError NoLimits._vem_check_n_samples(NoLimits.VEM(; n_samples = 4), [4])   # :auto -> MC for n_b > 3
     # a partial start with constants names the missing parameter, not a FieldError (#465)
     err = try
         fit_model(
@@ -149,6 +161,14 @@ end
     )
     @test get_method(rb).optimizer isa OptimizationOptimJL.BFGS
     @test collect(get_params(rb; scale = :transformed)) ≈ θd atol = 1.0e-3
+    # optimizers that require a Hessian get finite differences of the analytic gradient (the
+    # AD default pushed nested duals into Float64 buffers and failed as "not differentiable")
+    ds = _vem_lin_dm(Xoshiro(11); n = 12)
+    for refine in (false, :auto)
+        r_ref = fit_model(ds, NoLimits.VEM(; optimizer = OptimizationOptimJL.BFGS(), refine, n_is = 0); rng = Xoshiro(3))
+        r_nt = fit_model(ds, NoLimits.VEM(; optimizer = OptimizationOptimJL.NewtonTrustRegion(), refine, n_is = 0); rng = Xoshiro(3))
+        @test collect(get_params(r_nt; scale = :transformed)) ≈ collect(get_params(r_ref; scale = :transformed)) atol = 1.0e-3
+    end
     # optim_kwargs replace the defaults and reach both stages
     rm = fit_model(dm, NoLimits.VEM(; optim_kwargs = (; maxiters = 3)); rng = Xoshiro(3))
     @test get_iterations(rm) <= 3
@@ -174,6 +194,11 @@ end
     @test_throws ErrorException PlanarFlowFamily(0)
     @test_throws ErrorException PlanarFlowFamily(2; base = :full)
     @test NoLimits.VEM(; family = PlanarFlowFamily(2)).flow == 2
+    # fixed quadrature nodes leave the flow ELBO unbounded (#533)
+    @test_throws "Use expectation = :auto or :mc" NoLimits.VEM(; family = PlanarFlowFamily(2), expectation = :quadrature)
+    @test_throws ArgumentError NoLimits.VEM(; family = PlanarFlowFamily(1; base = :diagonal), expectation = :quadrature)
+    @test NoLimits.VEM(; family = PlanarFlowFamily(2), expectation = :mc).expectation === :mc
+    @test_throws ArgumentError NoLimits._vem_check_n_samples(NoLimits.VEM(; family = PlanarFlowFamily(1; base = :diagonal), n_samples = 2), [2])
     @test NoLimits.VEM(; family = PlanarFlowFamily(2)).optim_kwargs.reltol == 1.0e-12
     @test NoLimits.VEM().optim_kwargs.reltol == 1.0e-8
     # identity at the init (û = 0) and exact log-Jacobian of the layer stack
@@ -401,7 +426,7 @@ end
     @test get_result(rc).notes.elbo ≈ get_result(rr).notes.elbo + ll1 rtol = 1.0e-10
     # at the start q is the exact posterior of this linear Gaussian model, so the reported
     # objective is the exact marginal likelihood, as Laplace's; also with a fixed level in
-    # a batch with free levels (prior density of the fixed site level)
+    # a batch with free levels (the fixed site level is conditioned on)
     lfrozen = NoLimits.Laplace(; optimizer = Optimisers.Adam(0.0), optim_kwargs = (; maxiters = 1))
     @test get_objective(rc) ≈ get_objective(fit_model(dm, lfrozen; constants_re = cre)) rtol = 1.0e-6
     for c in (NamedTuple(), (; η_site = Dict(:A => 0.3)))
@@ -658,6 +683,29 @@ end
     @test_logs (:warn, r"scale ω") match_mode = :any fit_model(
         dm, NoLimits.VEM(; ignore_model_bounds = true, refine = false); theta_0_untransformed = θ0, rng = Xoshiro(1)
     )
+    # a joint fit that collapses ω to ~4e-9: the first 10x probes gain only O(ω²), so the
+    # probe walks on while the objective does not rise (it stopped there: objective 14.9 high)
+    rng = Xoshiro(1)
+    ids2, ys2 = Int[], Float64[]
+    for i in 1:24
+        e2 = 0.7 * randn(rng)
+        for _ in 1:(2 + i % 4)
+            push!(ids2, i)
+            push!(ys2, 1.5 + e2 + 0.5 * randn(rng))
+        end
+    end
+    dm2 = DataModel(fx_re_model(), DataFrame(ID = ids2, t = collect(1.0:length(ids2)), y = ys2); primary_id = :ID, time_col = :t)
+    θ2 = deepcopy(θ0)
+    θ2.a, θ2.σ, θ2.ω = 1.0, 0.6, 0.8
+    r_ref = fit_model(dm2, NoLimits.VEM(; ignore_model_bounds = true); theta_0_untransformed = θ2, rng = Xoshiro(3))
+    θ2.ω = 1.0e-4
+    r_small = fit_model(dm2, NoLimits.VEM(; ignore_model_bounds = true); theta_0_untransformed = θ2, rng = Xoshiro(3))
+    @test get_objective(r_small) ≈ get_objective(r_ref) atol = 1.0e-6
+    # also when ω stays at its tiny start (far below σ) instead of shrinking from it
+    θ0.ω = 1.0e-5
+    @test_logs (:warn, r"scale ω") match_mode = :any fit_model(
+        dm, NoLimits.VEM(; ignore_model_bounds = true, refine = false); theta_0_untransformed = θ0, rng = Xoshiro(1)
+    )
     # no RE in the data: Laplace and VEM end near ω = 0, without a warning or a probe restart
     dz = DataModel(fx_re_model(), DataFrame(ID = ids, t = repeat(collect(1.0:5.0), 12), y = 2.0 .+ noise); primary_id = :ID, time_col = :t)
     θ0.ω = 0.3
@@ -847,6 +895,16 @@ end
     @test rm isa NoLimits.MultistartFitResult
     @test length(NoLimits.get_multistart_results(rm)) == 2
     @test isfinite(get_objective(rm))
+
+    # a likelihood that is never finite returns the start with a warning (no box: Fminbox
+    # rejects a non-finite start itself)
+    df_bad = copy(fx_re_df())
+    df_bad.y[1] = 1.0e200
+    dm_bad = DataModel(fx_re_model(), df_bad; primary_id = :ID, time_col = :t)
+    @test_logs (:warn, r"VEM: the objective never became finite") match_mode = :any fit_model(
+        dm_bad, NoLimits.VEM(; n_is = 0, ignore_model_bounds = true, optim_kwargs = (; maxiters = 5));
+        rng = Xoshiro(1)
+    )
 end
 
 # Julia 1.12.7's `LowerTriangular \ x` branches on `istriu`, which made Enzyme drop the
@@ -866,6 +924,24 @@ end
     end
     @test NoLimits._logpdf_ad(Normal(0.0, 2.0), 0.5) === logpdf(Normal(0.0, 2.0), 0.5)
     @test_throws DimensionMismatch NoLimits._logpdf_ad(MvNormal(zeros(2), [1.0 0.0; 0.0 1.0]), [1.0])
+    # the batch ELBO and the refinement integrand infer concretely, also under ForwardDiff
+    # (the RE measure type is not inferred; a function barrier keeps the node loop typed)
+    dm = _vem_lin_dm(Xoshiro(12); n = 4)
+    cre = NoLimits._normalize_constants_re(dm, NamedTuple())
+    cc = NoLimits._build_constants_cache(dm, cre)
+    _, infos, _ = NoLimits._build_re_batch_infos(dm, cre)
+    lc = NoLimits.build_ll_cache(dm; serialization = NoLimits.EnsembleSerial(), force_saveat = true)
+    θu = NoLimits.get_θ0_untransformed(NoLimits.get_fixed(NoLimits.get_model(dm)))
+    θd = ComponentArray(ForwardDiff.Dual{Nothing, Float64, 2}.(collect(θu)), getaxes(θu))
+    κ0 = NoLimits._vem_init_batch(θu, 2, :dense, dm, infos[1], cc, lc)
+    for method in (NoLimits.VEM(), NoLimits.VEM(; expectation = :mc, n_samples = 8))
+        dr = NoLimits._vem_draws(2, method, Xoshiro(1), κ0, :dense)
+        for θx in (θu, θd)
+            @test isfinite(@inferred NoLimits._vem_batch_elbo(θx, zeros(5), dr, :dense, dm, infos[1], cc, lc))
+        end
+    end
+    x, lw = NoLimits._vem_refine_nodes(2, 0, 5.0, Xoshiro(1))
+    @test isfinite(@inferred NoLimits._vem_refine_batch_ll(θu, κ0[1:2], Matrix(1.0I, 2, 2), x, lw, dm, infos[1], cc, lc))
 end
 
 # Counts RE-distribution builder runs: `_vem_tap` sits in one of two RE expressions.
@@ -1015,9 +1091,9 @@ if get(ENV, "NOLIMITS_TEST_ENZYME", "false") == "true" && VERSION >= v"1.12.5" &
             @test collect(get_params(re; scale = :transformed)) ≈
                 collect(get_params(rf; scale = :transformed)) rtol = 1.0e-4
         end
-        @testset "constants_re: fixed-level prior counted once" begin
+        @testset "constants_re: fixed level checked once" begin
             # a batch with free and fixed levels (site A fixed): the reverse-path ELBO
-            # leaves the fixed prior to the θ-only terms, as the ForwardDiff path does
+            # leaves the fixed level's support check to the θ-only terms, as the ForwardDiff path does
             for c in (NamedTuple(), (; η_site = Dict(:A => 0.3)))
                 ef, ee = (
                     get_result(

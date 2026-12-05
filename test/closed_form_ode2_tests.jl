@@ -8,6 +8,7 @@ using Random
 using ForwardDiff
 using FiniteDifferences
 using LinearAlgebra
+using DataInterpolations
 
 # Two-state decoupled diagonal-linear PK-flavored model (constant forcing on x2),
 # no random effects → fit with MLE. Built once, reused across the oracle tests.
@@ -77,6 +78,22 @@ end
         )
     ) ≈
         collect(NoLimits.get_params(res_off; scale = :untransformed)) rtol = 1.0e-4
+    # the closed-form path reads the saveat grid on every evaluation: keep it concrete,
+    # and keep `sol` out of a Core.Box in `_ll_solve_de`
+    cache = NoLimits.build_likelihood_cache(dm_cf; force_saveat = true)
+    @test isconcretetype(eltype(NoLimits.get_saveat_cache(cache)))
+    @test isconcretetype(
+        only(
+            Base.return_types(
+                NoLimits._ll_saveat,
+                Base.typesof(cache, 1, NoLimits.get_individuals(dm_cf)[1])
+            )
+        )
+    )
+    @test !any(
+        ci -> any(st -> occursin("Core.Box", string(st)), ci.code),
+        code_lowered(NoLimits._ll_solve_de)
+    )
 end
 
 @testset "closed-form fit matches numerical (Bateman chain, MLE)" begin
@@ -326,6 +343,46 @@ end
     @test f_nofb(vs) == -Inf
     @test f_fb(vs) ≈ f_ref(vs) rtol = 1.0e-8
     @test ForwardDiff.gradient(f_fb, vs) ≈ ForwardDiff.gradient(f_ref, vs) rtol = 1.0e-6
+
+    # A dynamic covariate in the numerical part: the split solve stops at its knots and
+    # never evaluates it past the last one.
+    m_dyn = @Model begin
+        @fixedEffects begin
+            ka = RealNumber(0.9; scale = :log)
+            vm = RealNumber(2.0; scale = :log)
+            σ = RealNumber(0.3; scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+            w = DynamicCovariate(; interpolation = ConstantInterpolation)
+        end
+        @DifferentialEquation begin
+            D(gut) ~ -ka * gut
+            D(c) ~ ka * gut - vm * c / (1.0 + c) + w(t)
+        end
+        @initialDE begin
+            gut = 6.0
+            c = 0.5
+        end
+        @formulas begin
+            y ~ Normal(c(t), σ)
+        end
+    end
+    kn = [0.0, 0.8, 2.0, 3.5, 5.0, 6.5, 8.0]
+    df_dyn = DataFrame(
+        ID = 1, t = kn, w = [1.0, 3.0, 0.5, 2.0, 4.0, 1.0, 2.5],
+        y = [0.7, 2.3, 2.9, 2.0, 2.5, 3.6, 2.4]
+    )
+    lls = map((:all, :off)) do cf
+        m = set_solver_config(
+            m_dyn; closed_form = cf, kwargs = (; abstol = 1.0e-11, reltol = 1.0e-11)
+        )
+        dm = DataModel(m, df_dyn; primary_id = :ID, time_col = :t)
+        θd = NoLimits.get_params(dm; scale = :untransformed)
+        NoLimits.loglikelihood(dm, θd, ComponentArray())
+    end
+    @test isfinite(lls[1])
+    @test lls[1] ≈ lls[2] rtol = 1.0e-6
 end
 
 # Bidirectional two-compartment (genuinely `:linear`, so opt-in via `closed_form = :all`)
@@ -396,11 +453,30 @@ end
     @test ForwardDiff.partials.(ForwardDiff.value.(E2), 1) ≈
         ForwardDiff.partials.(NoLimits._cf_matexp(d1), 1)
 
+    # Finite entries whose 1-norm overflows: a numeric DomainError on every eltype path,
+    # not an InexactError from the scaling-and-squaring count.
+    Mo = [-1.2e308 0.0 0.0; 0.7e308 -1.0 0.0; 0.6e308 1.0 0.0]
+    Mo1 = ForwardDiff.Dual{:t1}.(Mo, 1.0)
+    for g in (
+            () -> NoLimits._matexp_pade(Mo), () -> NoLimits._matexp(Mo),
+            () -> NoLimits._cf_matexp(Mo), () -> NoLimits._cf_matexp(Mo1),
+            () -> NoLimits._cf_matexp(ForwardDiff.Dual{:t2}.(Mo1, 1.0)),
+        )
+        @test_throws DomainError g()
+    end
+
     # Laplace fit (nested Duals in the inner Hessian) and Wald UQ on that fit.
     df = _cf_twocmt_re_df()
     dm_all = DataModel(_cf_twocmt_re_model(:all), df; primary_id = :ID, time_col = :t)
     dm_off = DataModel(_cf_twocmt_re_model(:off), df; primary_id = :ID, time_col = :t)
     @test get_closed_form_plan(dm_all).mode === :linear
+    # A finite k12 whose augmented matrix overflows in 1-norm at Δ = 2: the likelihood is
+    # -Inf like other failed solves, and the nested-Dual Hessian does not throw.
+    θo = NoLimits.get_params(dm_all; scale = :untransformed)
+    θo.k12 = 0.6e308
+    _, batches_o, cc_o = NoLimits.build_re_batch_infos(dm_all, NamedTuple())
+    @test complete_data_loglikelihood(dm_all, batches_o[1], θo, [0.0]; const_cache = cc_o) == -Inf
+    @test complete_data_loglikelihood_hessian(dm_all, batches_o[1], θo, [0.0]; const_cache = cc_o) isa AbstractMatrix
     # k12/k21 held fixed: with only x1 observed they sit on a flat ridge, which would
     # make the two optimizer paths land far apart for no path-related reason.
     cst = (k12 = 0.3, k21 = 0.2)

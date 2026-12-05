@@ -7,12 +7,20 @@ The Laplace approximation is a widely used technique for integrating out random 
 - Requires a model with random effects.
 - Requires at least one free fixed effect.
 - Supports nonlinear models, including ODE-based models.
+- Simplex-valued random effects (`MvLogitNormal`, `Dirichlet`) with `d + 1` components are
+  integrated in their `d` additive-log-ratio coordinates `u_k = log(η_k / η_{d+1})`; the prior
+  density in `u` includes the Jacobian of the change of variables. Empirical Bayes estimates
+  are the modes in these coordinates, reported on the natural scale (they sum to 1).
 - Outcomes whose log-density is piecewise linear in the location, such as
   `Distributions.Laplace`, are not supported: their data Hessian is 0 almost everywhere, so the
   Laplace objective can grow without bound in the random-effect scale. `fit_model` warns for such
   models; use [FOCEI](focei.md), [SAEM](saem.md) or [MCEM](mcem.md) instead.
   [`get_marginal_likelihood`](@ref) scales its quadrature rule by the Fisher-information
   curvature for these outcomes, and needs a higher `level` than for smooth outcomes.
+
+- Random effects with bounded support (for example `Exponential`, `Uniform`, or a
+  `truncated` distribution) are handled by a one-sided approximation when an EB mode lies on
+  or near the support edge; see [Modes on the Support Edge](#Modes-on-the-Support-Edge).
 
 If the model has no random effects, `Laplace` will raise an error. Use a fixed-effects method such as [`MLE`](mle.md) or [`MAP`](mle.md#MAP-Estimation) instead.
 
@@ -276,6 +284,52 @@ laplace_hutch = NoLimits.Laplace(;
 )
 ```
 
+## Modes on the Support Edge
+
+A univariate random effect with bounded support (`Exponential`, `Uniform`, `truncated(...)`)
+can have its EB mode on or close to the support edge. The Laplace formula integrates the
+Gaussian expansion of the log joint density over the whole real line, also beyond the edge;
+with an `Exponential(λ)` random effect the result grows like `-log λ` per level with a mode
+on the edge as `λ → 0`, and a half-normal random effect is overestimated by up to `log 2` per
+level. `Laplace` and `FOCEI` therefore integrate the expansion over the support side of the
+edge only (one-sided Laplace approximation).
+
+- It applies to every coordinate of a batch whose random-effect distribution has a finite
+  support edge with a finite, positive density there. Distributions whose density vanishes
+  or diverges at the edge (`LogNormal`, `Gamma` with shape other than 1) and multivariate
+  distributions are not treated.
+- The inner problem is solved as a constrained maximisation. A coordinate is *active* when
+  its mode is on the edge and the slope of the log joint density points out of the
+  support; the other coordinates of the batch satisfy the usual stationarity condition. An
+  active coordinate is stored as the floating-point number next to the edge inside the
+  support, so the reported empirical Bayes estimate differs from the edge in the last bit.
+- With `P = -H` the curvature at the constrained mode, `σ_j² = (P⁻¹)_jj`, `z_j` the
+  distance of the mode from the edge divided by `σ_j` (0 for an active coordinate) and `u_j`
+  the outward slope of an active coordinate times `σ_j` (0 otherwise), the batch
+  contribution is `log f(b*) + (q/2) log 2π - ½ logdet P + Σ_j [u_j²/2 + log Φ(z_j - u_j)]`.
+- For one bounded coordinate per batch (with any number of unbounded random effects) this
+  is the exact integral of the second-order expansion over the half-space, so the value is
+  the exact marginal when the log joint density is quadratic on the support. For several
+  bounded coordinates the product of the one-dimensional factors is used, which is exact
+  when these coordinates are uncorrelated under `P⁻¹`.
+- The objective is continuous when a mode moves onto or off the edge, and continuously
+  differentiable when the third derivatives of the log joint density vanish there.
+  `log Φ(z)` is below `1.4e-3` in absolute value for `z ≥ 3` and exactly zero in double
+  precision for `z > 8.3`: modes farther than that from the edge, and all models without
+  such random effects, keep the value of the standard formula bit for bit.
+- The outer gradient is exact: active coordinates move with the edge (not at all for a fixed
+  edge), free coordinates by the implicit function theorem restricted to them.
+
+After a fit with modes on the edge at the estimate, an `@info` message names the random
+effects and the number of levels concerned; the fit is not marked as not converged for this
+reason, and the EBE gradient diagnostic ignores the slope of active coordinates. If a mode
+is pushed against an edge where the approximation cannot be applied (the log density is not
+finite at the edge, as for `Gamma` with shape below 1, or the constrained mode is not
+found), the standard formula is used for that level, a warning names the random effect, and
+the fit is marked as not converged. [`GHQuadrature`](ghquadrature.md) and an unbounded
+reparameterisation (for example a `Normal` random effect on the log scale) do not rely on
+this approximation.
+
 ## Fixing Known Random-Effect Levels (`constants_re`)
 
 In some settings, certain random-effect levels are known a priori - for example, a reference group set to zero or a level estimated in a previous analysis. `Laplace` supports fixing selected random-effect levels to specified values while estimating the remaining levels via EB.
@@ -329,11 +383,10 @@ res_threads = fit_model(dm, NoLimits.Laplace(); serialization=EnsembleThreads())
 ```
 
 !!! note "Bit-reproducibility"
-    On models whose random effects enter nonlinearly, the threaded objective can differ
-    from the serial one by roughly `1e-9` relative, because the thread schedule perturbs
-    the empirical-Bayes modes and the outer optimizer then walks a marginally different
-    path. Estimates and standard errors are unaffected at any practically relevant
-    precision, but a bit-identical rerun requires `serialization = EnsembleSerial()`.
+    Threaded and serial fits are bitwise identical. Each batch has its own cache slot and
+    random-number stream, results are stored by batch index, and the objective and gradient
+    are summed in batch order after the threaded loop, so the thread schedule does not change
+    the order of floating-point operations.
 
 ## Bounds and BlackBoxOptim
 

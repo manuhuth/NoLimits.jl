@@ -517,7 +517,9 @@ macro randomEffects(block)
     ]
 
     binds_funs = [
-        quote
+        _helper_unmarker(sym) !== nothing ?
+            :($(sym) = getproperty(helper_functions, $(QuoteNode(_helper_unmarker(sym))))) :
+            quote
                 if hasproperty(model_funs, $(QuoteNode(sym)))
                     $(sym) = getproperty(model_funs, $(QuoteNode(sym)))
             elseif hasproperty(helper_functions, $(QuoteNode(sym)))
@@ -567,7 +569,7 @@ macro randomEffects(block)
     # RGF tag is NoLimits itself, so the function type does not carry the caller module.
     # Construction stays inside the quote: the body must be re-registered in the RGF
     # cache in every fresh session.
-    func_expr = _qualify_context_globals(func_expr, __module__)
+    func_expr = _rewrite_filtered_generators(_qualify_context_globals(func_expr, __module__))
     return quote
         create_dist = RuntimeGeneratedFunction($mod, $mod, $(QuoteNode(func_expr)))
         meta = RandomEffectsMeta(

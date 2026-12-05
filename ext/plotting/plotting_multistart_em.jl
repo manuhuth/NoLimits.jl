@@ -7,8 +7,9 @@ using NoLimits: _SavedFittingMethod, _flat_linear_indices, _resolve_component_se
                               kwargs_layout, save_path) -> Makie.Figure
 
 Plot the scores of all successful multistart runs from best to worst (waterfall plot).
-The score is the run's objective, negated for SAEM, MCEM and VI, whose objective is
-maximized, so lower is better for every method.
+The score is the ranking score of [`Multistart`](@ref): the run's objective (negated for VI,
+whose objective is maximized) and, for SAEM and MCEM, the negated Laplace marginal
+log-likelihood at the run's estimate, so lower is better for every method.
 
 # Keyword Arguments
 - `style::PlotStyle = PlotStyle()`: visual style configuration.
@@ -31,13 +32,13 @@ function plot_multistart_waterfall(
     objectives = Float64[]
     ranks = Int[]
     for (rank, idx) in enumerate(perm)
-        # Ranking score (#468): get_objective is maximized for SAEM/MCEM/VI.
+        # Ranking score (#468, #531), not get_objective for SAEM/MCEM/VI.
         obj = res.scores_ok[idx]
         if isfinite(obj)
             push!(objectives, float(obj))
             push!(ranks, rank)
         else
-            @warn "Skipping successful multistart run with non-finite objective value." rank = rank objective = get_objective(res.results_ok[idx])
+            @warn "Skipping successful multistart run with a non-finite ranking score." rank = rank objective = get_objective(res.results_ok[idx])
         end
     end
 
@@ -109,9 +110,11 @@ the lowest objective values.
   quantile bands.
 - `quantiles::AbstractVector = [0.1, 0.5, 0.9]`: quantile levels for `:quantiles` mode.
 - `scale::Symbol = :untransformed`: `:untransformed` or `:transformed`.
-- `include_parameters`, `exclude_parameters`: parameter name filters: a block name (`b`)
-  selects the whole block, a component name (`b_k`, the k-th entry of `vec(b)`, as in UQ
-  results) one component.
+- `include_parameters`: blocks or components to plot in addition to the default
+  selection (blocks with `calculate_se = true`); it does not restrict the selection.
+- `exclude_parameters`: blocks or components to remove from the selection.
+  In both, a block name (`b`) refers to the whole block, a component name (`b_k`, the k-th
+  entry of `vec(b)`, as in UQ results) to one component.
 - `style::PlotStyle = PlotStyle()`: visual style configuration.
 - `kwargs_subplot`: additional Makie `Axis` attributes forwarded to the subplot.
 - `kwargs_layout`: additional Makie `Figure` attributes (e.g. `size`; user values win).

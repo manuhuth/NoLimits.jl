@@ -374,9 +374,11 @@ _fmt_q(q) = isinteger(q) ? string(Int(q)) : string(q)
               constants_re, cache_obs_dists, plot_mcmc_quantiles, mcmc_quantiles,
               mcmc_quantiles_alpha, mcmc_draws, mcmc_warmup, rng) -> Makie.Figure
 
-    plot_fits(dm::DataModel; params, constants_re, observable, individuals_idx,
-              x_axis_feature, shared_x_axis, shared_y_axis, ncols, plot_data_points,
-              style, kwargs_subplot, kwargs_layout, save_path, cache) -> Makie.Figure
+    plot_fits(dm::DataModel; plot_density, plot_func, plot_data_points, observable,
+              individuals_idx, x_axis_feature, shared_x_axis, shared_y_axis, ncols,
+              marginal_layout, style, kwargs_subplot, kwargs_layout, save_path, cache,
+              params, constants_re, cache_obs_dists, mcmc_draws, mcmc_warmup,
+              rng) -> Makie.Figure
 
 Plot model predictions against observed data for each individual as a multi-panel figure.
 
@@ -391,7 +393,10 @@ Plot model predictions against observed data for each individual as a multi-pane
 - `observable`: name of the outcome variable to plot, or `nothing` to use the first.
 - `individuals_idx`: indices or IDs of individuals to include, in the given panel order,
   or `nothing` for all individuals in the order they first appear in the data.
-- `x_axis_feature::Union{Nothing, Symbol} = nothing`: covariate for the x-axis.
+- `x_axis_feature::Union{Nothing, Symbol} = nothing`: varying covariate for the x-axis
+  (time by default). For models with a `@DifferentialEquation` block the fit is drawn on
+  the dense time grid only for the time axis; with a covariate it is evaluated at the
+  observation rows.
 - `shared_x_axis::Bool = true`, `shared_y_axis::Bool = true`: share and link the axes
   across panels; inner tick labels are hidden and one axis label spans the grid.
 - `ncols::Int = 3`: number of subplot columns.
@@ -405,10 +410,12 @@ Plot model predictions against observed data for each individual as a multi-pane
 - `params::NamedTuple = NamedTuple()`: fixed-effect overrides.
 - `constants_re::NamedTuple = NamedTuple()`: random-effect constants.
 - `cache_obs_dists::Bool = false`: pre-compute observation distributions when building cache.
-- `plot_mcmc_quantiles::Bool = false`: plot posterior predictive quantile bands (MCMC).
+- `plot_mcmc_quantiles::Bool = false`: plot posterior quantile bands (credible bands) of
+  `plot_func` of the outcome distribution (MCMC/VI). The bands do not include observation
+  noise; they are not posterior predictive intervals.
 - `mcmc_quantiles::Vector = [5, 95]`: quantile percentages for posterior bands.
 - `mcmc_quantiles_alpha::Float64 = 0.8`: opacity of the quantile band.
-- `mcmc_draws::Int = 1000`: number of MCMC draws for posterior predictive plotting.
+- `mcmc_draws::Int = 1000`: number of posterior draws used for the line and the bands.
 - `mcmc_warmup::Union{Nothing, Int} = nothing`: warm-up count override for MCMC.
 - `rng::AbstractRNG = Xoshiro(42)`: random-number generator. A fresh generator with
   this fixed seed is created per call, so repeated calls draw the same values.
@@ -808,6 +815,7 @@ function plot_fits(
         kwargs_subplot = NamedTuple(),
         kwargs_layout = NamedTuple(),
         save_path::Union{Nothing, String} = nothing,
+        cache::Union{Nothing, PlotCache} = nothing,
         params::NamedTuple = NamedTuple(),
         constants_re::NamedTuple = NamedTuple(),
         cache_obs_dists::Bool = false,
@@ -815,10 +823,13 @@ function plot_fits(
         mcmc_warmup::Union{Nothing, Int} = nothing,
         rng::AbstractRNG = _default_rng()
     )
-    cache = build_plot_cache(
-        dm; params = params, constants_re = constants_re,
-        cache_obs_dists = cache_obs_dists, rng = rng
-    )
+    _check_cache_overrides("plot_fits", cache, params, constants_re)
+    if cache === nothing
+        cache = build_plot_cache(
+            dm; params = params, constants_re = constants_re,
+            cache_obs_dists = cache_obs_dists, rng = rng
+        )
+    end
     res = FitResult(
         MLE(), FrequentistResult(NamedTuple(), 0.0, 0, NamedTuple(), NamedTuple()),
         FitSummary(

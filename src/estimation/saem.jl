@@ -317,8 +317,24 @@ function _saem_mstep_optf(obj::F, adtype, n::Int) where {F}
             fg = _ErasedValueGradient((G, z, p) -> _saem_fg_grad!(fgc, obj, G, z, p))
         )
     end
-    return OptimizationFunction(obj, adtype)
+    return _mstep_plain_optf(obj, adtype)
 end
+
+# Float64 return asserted for backends that differentiate the Float64 primal call (Enzyme
+# reverse needs an inferable scalar return).
+struct _MStepTypedObjective{F}
+    f::F
+end
+(o::_MStepTypedObjective)(z::AbstractVector{Float64}, p) = o.f(z, p)::Float64
+(o::_MStepTypedObjective)(z, p) = o.f(z, p)
+
+_mstep_plain_optf(obj, adtype::Optimization.AutoForwardDiff) = OptimizationFunction(obj, adtype)
+_mstep_plain_optf(obj, adtype) = OptimizationFunction(_MStepTypedObjective(obj), adtype)
+
+# The M-step objectives cache their last Float64 value. Only safe where a Float64 call is
+# never differentiated: a backend tracing the primal call (Enzyme) would get a constant.
+_mstep_value_cache_on(adtype) =
+    adtype isa Union{Optimization.AutoForwardDiff, Optimization.AutoFiniteDiff}
 
 # ── anneal_to_fixed helpers ──────────────────────────────────────────────────
 
@@ -488,7 +504,9 @@ end
            ebe_multistart_k, ebe_multistart_max_rounds, ebe_multistart_sampling,
            ebe_rescue_on_high_grad, ebe_rescue_multistart_n, ebe_rescue_multistart_k,
            ebe_rescue_max_rounds, ebe_rescue_grad_tol, ebe_rescue_multistart_sampling,
-           lb, ub, precondition) <: FittingMethod
+           lb, ub, auto_var_lb, var_lb_value, anneal_to_fixed, anneal_schedule,
+           anneal_min_sd, store_obsLL, obsLL_every, store_diagnostics,
+           diagnostics_every, precondition, ...) <: FittingMethod
 
 Stochastic Approximation Expectation-Maximization for random-effects models. SAEM
 maintains a stochastic approximation of the sufficient statistics using a decreasing
@@ -506,21 +524,28 @@ that `Laplace`/`FOCEI`/`GHQuadrature` maximize.
   and convergence tolerances (max-norm gradient < 1e-4, relative function improvement
   < 1e-6) appropriate for the approximate M-step in SAEM — tight convergence is
   unnecessary since the SA step-size γ already limits how far θ moves.
-- `adtype`: AD backend for the M-step. Defaults to `AutoForwardDiff()`.
+- `adtype`: AD backend for the M-step. Defaults to `AutoForwardDiff()`. `AutoEnzyme()` is
+  supported only when every free parameter has a closed-form update; when the M-step
+  optimizes parameters numerically, `fit_model` raises an `ArgumentError`.
 - `sampler`: Sampler for the E-step. Defaults to `SaemixMH()` (saemix-style 3-kernel MH,
-  no Turing overhead). Pass `MH()` or `AdaptiveNoLimitsMH()` for Turing-based samplers.
+  no Turing overhead). Pass `AdaptiveNoLimitsMH()` (native as well) or a Turing.jl sampler
+  such as `MH()` or `NUTS()` (needs `import Turing`).
 - `turing_kwargs::NamedTuple = NamedTuple()`: keyword arguments for `Turing.sample` (only
-  used by Turing-based samplers; ignored by `SaemixMH`). Its `n_samples` is set from
-  `mcmc_steps` (default 80 for Turing samplers); a value given here is ignored.
+  used by Turing samplers; ignored by `SaemixMH` and `AdaptiveNoLimitsMH`). Its `n_samples`
+  is set from `mcmc_steps` (default 80 for samplers other than `SaemixMH`); a value given
+  here is ignored.
 - Mini-batching (E-step on a subset of batches per iteration): wrap the method in
   [`MiniBatch`](@ref).
-- `warm_start::Bool = true`: initialize the sampler from the previous iteration's modes.
+- `warm_start::Bool = true`: initialize the sampler from the previous iteration's modes. With `false` every
+  E-step after the first starts a new chain from a prior draw; with `SaemixMH` that chain
+  first runs `cold_start_sweeps` (default 50) burn-in sweeps that are discarded, so each
+  E-step costs that many sweeps more.
 - `verbose::Bool = false`: print per-iteration diagnostics.
 - `progress::Bool = true`: show a progress bar.
 - `mcmc_steps`: number of MCMC sweeps per E-step. Defaults for `SaemixMH` to one sweep per
   3 random-effect dimensions of the largest batch, `max(1, cld(n_b, 3))` (one sweep runs
   kernels 1–3, i.e. `n_kern1 + n_kern2 + n_kern3` proposals per RE level), and
-  `80` for Turing-based samplers (`MH`, `AdaptiveNoLimitsMH`, `NUTS`). Override explicitly
+  `80` for `AdaptiveNoLimitsMH` and Turing samplers (`MH`, `NUTS`). Override explicitly
   when needed.
 - `q_store_max::Int = 50`: ring buffer capacity — maximum number of snapshots retained.
 - `q_store_epsilon::Float64 = 1e-10`: weight threshold for the adaptive memory policy.
@@ -538,6 +563,21 @@ that `Laplace`/`FOCEI`/`GHQuadrature` maximize.
   `maxiters ÷ 2` (150 with the default `maxiters=300`).
 - `kappa::Float64 = 0.65`: step-size decay exponent for the Robbins-Monro schedule.
 - `maxiters::Int = 300`: maximum number of SAEM iterations.
+- `sa_schedule = :robbins_monro`: step-size schedule, `:robbins_monro`, `:two_phase` or
+  `:custom`. `sa_burnin_iters::Int = 6` iterations with γ = 0 (no SA update, no M-step) come
+  first in every built-in schedule.
+- `sa_phase1_iters::Int = 200`, `sa_phase2_kappa::Float64 = -1.0`: `:two_phase` schedule,
+  γ = 1 for `sa_phase1_iters` iterations, then `k2^sa_phase2_kappa`. `sa_phase2_kappa` must
+  be negative.
+- `sa_schedule_fn = nothing`: for `:custom`, a callable `(iter, opts) -> γ ∈ [0, 1]`.
+- `n_chains::Int = 1`: MCMC chains per batch and iteration; the draws of all chains enter
+  the statistics. `auto_small_n_chains::Bool = true` raises `n_chains` so that
+  `n_batches * n_chains` reaches `small_n_chain_target::Int = 50`.
+- `sa_anneal_targets = NamedTuple()`, `sa_anneal_schedule = :exponential`,
+  `sa_anneal_iters = nothing` (resolves to `t0`), `sa_anneal_alpha::Float64 = 0.95`: decaying
+  lower floor on RE variance parameters, starting at `alpha` times the initial value. Empty
+  `sa_anneal_targets` detects the targets from the Gaussian random effects.
+  `sa_anneal_fn` is reserved; passing any value other than `nothing` throws an error.
 - `rtol_theta = 1e-3`, `atol_theta = 1e-4`: convergence tolerances on fixed effects
   (transformed scale). Each coordinate's drift between the two half-window means of the
   last `convergence_window` iterates must satisfy
@@ -548,12 +588,17 @@ that `Laplace`/`FOCEI`/`GHQuadrature` maximize.
 - `rtol_Q = 1e-3`, `atol_Q = 1e-4`: same windowed drift test applied to the Q-function
   history; any non-finite Q in the window fails the check.
 - `consecutive_params::Int = 4`: consecutive iterations on which both the θ and the Q
-  drift tests must pass before the fit stops early.
+  drift tests must pass before the fit stops early. The fit then marks itself converged
+  and runs a terminal phase of up to `convergence_window` more iterations (fewer if
+  `maxiters` is reached) with step size `γ_j = 1/j`, where `j` starts at `⌈1/γ⌉` for the
+  `γ` of the iteration at which the tests passed, and returns the last iterate.
 - `convergence_window::Int = 50`: window length (≥ 4; compared halves have length
   `convergence_window ÷ 2`) for the drift tests. The window collects only
   post-stabilization iterates (after burn-in plus `t0` for `:robbins_monro`, after
   phase 1 for `:two_phase`) outside any active SA-anneal clamp, so the earliest possible
-  stop is `convergence_window + consecutive_params` iterations after stabilization ends.
+  stop is `2 * convergence_window + consecutive_params` iterations after stabilization
+  ends (the tests first pass after `convergence_window + consecutive_params`, then the
+  terminal phase runs).
 - `suffstats`: custom sufficient statistics function, or `nothing` to use the built-in. It
   receives the `DataModel` and must apply `get_weights(dm)` itself; it cannot be combined
   with `likelihood_weights` (nor can `q_from_stats` or `mstep_closed_form`). With
@@ -569,8 +614,9 @@ that `Laplace`/`FOCEI`/`GHQuadrature` maximize.
   an SA step of at most 0.1, also while γ = 1: resetting a full covariance to the moments of
   one draw per subject drove its correlation to the rank-1 boundary. A full covariance on the
   numeric M-step (`builtin_stats = :none`) has no such averaging; use `n_chains > 1` there.
-- `builtin_mean = :none`: `:glm` adds a numerical generalized-linear sub-step for the RE
-  mean parameters. `:none` leaves them to the closed-form or numeric M-step.
+- `builtin_mean = :none`: `:glm` adds a numerical generalized-linear sub-step for the
+  outcome fixed effects that are not residual, RE-covariance or RE-mean targets. `:none`
+  leaves them to the closed-form or numeric M-step.
 - `resid_var_param::Symbol = :σ`: fixed-effect name for the residual standard deviation.
 - `re_cov_params::NamedTuple = NamedTuple()`: mapping of RE name to covariance parameter.
 - `re_mean_params::NamedTuple = NamedTuple()`: mapping of RE name to mean parameter.
@@ -582,6 +628,20 @@ that `Laplace`/`FOCEI`/`GHQuadrature` maximize.
 - `lb`, `ub`: bounds on the transformed fixed-effect scale, or `nothing`. They apply to the
   numeric M-step only, not to closed-form updates (use `builtin_stats = :none` for those).
   A finite bound on a fixed effect disables the automatic centering of that fixed effect.
+- `auto_var_lb::Bool = true`, `var_lb_value::Float64 = 1e-5`: lower bound on the natural
+  scale for variance and SD parameters. The effective bound is
+  `min(var_lb_value, anneal_min_sd)`, so raising the floor needs both values raised.
+- `anneal_to_fixed = ()`, `anneal_schedule = :exponential`, `anneal_min_sd = 1e-5`: shrink
+  the prior SD of the named random effects over the iterations. `:exponential` and
+  `:linear` end at `anneal_min_sd`; `:gamma` keeps the start SD for `iter ≤ t0` and then
+  decays as `sd0 * (iter - t0)^(-kappa)`, floored at `anneal_min_sd`.
+- `store_obsLL::Bool = false`, `obsLL_every::Int = 1`: store the observed-data
+  log-likelihood every `obsLL_every`-th iteration in the diagnostics. `obsLL_every` also
+  sets how often the value is computed for `verbose` and the progress bar (one extra pass
+  over the data).
+- `store_diagnostics::Bool = false`, `diagnostics_every::Int = 1`: store the transformed
+  parameter vector every `diagnostics_every`-th iteration (`θ_hist`), as used by
+  [`plot_em_trajectories`](@ref).
 - `precondition::Bool = true`: optimize the scaled offset `z` with
   `θ_transformed = θ0 + s .* z`, so every fit starts at `z = 0` and no coordinate can be
   frozen by an unlucky starting value. `s` is 1 for any coordinate already in log/logit
@@ -651,7 +711,7 @@ function SAEM(;
         progress = true,
         mcmc_steps = nothing,
         q_store_max::Int = 50,
-        q_store_epsilon::Float64 = 1.0e-10,
+        q_store_epsilon::Real = 1.0e-10,
         q_store_min::Int = 0,
         maxiters = 300,
         t0 = nothing,
@@ -693,7 +753,7 @@ function SAEM(;
         sa_schedule::Union{Symbol, AbstractString} = :robbins_monro,
         sa_burnin_iters::Int = 6,
         sa_phase1_iters::Int = 200,
-        sa_phase2_kappa::Float64 = -1.0,
+        sa_phase2_kappa::Real = -1.0,
         sa_schedule_fn = nothing,
         n_chains::Int = 1,
         auto_small_n_chains::Bool = true,
@@ -701,10 +761,10 @@ function SAEM(;
         sa_anneal_targets::Union{NamedTuple, AbstractDict} = NamedTuple(),
         sa_anneal_schedule::Union{Symbol, AbstractString} = :exponential,
         sa_anneal_iters = nothing,
-        sa_anneal_alpha::Float64 = 0.95,
+        sa_anneal_alpha::Real = 0.95,
         sa_anneal_fn = nothing,
         auto_var_lb::Bool = true,
-        var_lb_value::Float64 = 1.0e-5,
+        var_lb_value::Real = 1.0e-5,
         max_estep_retries::Int = 3,
         retry_mcmc_steps::Int = 1,
         store_obsLL::Bool = false,
@@ -715,6 +775,10 @@ function SAEM(;
         louis::Union{Bool, Symbol} = :posterior,
         louis_draws::Int = _LOUIS_DRAWS
     )
+    q_store_epsilon = Float64(q_store_epsilon)
+    sa_phase2_kappa = Float64(sa_phase2_kappa)
+    sa_anneal_alpha = Float64(sa_anneal_alpha)
+    var_lb_value = Float64(var_lb_value)
     sa_schedule = _as_symbol(sa_schedule)
     ebe_multistart_sampling = _as_symbol(ebe_multistart_sampling)
     builtin_stats = _as_symbol(builtin_stats)
@@ -722,7 +786,7 @@ function SAEM(;
     sa_anneal_schedule = _as_symbol(sa_anneal_schedule)
     anneal_schedule = _as_symbol(anneal_schedule)
     resid_var_param = _as_symbol(resid_var_param)
-    optim_kwargs = _as_namedtuple(optim_kwargs)
+    optim_kwargs = _optim_kwargs_nt("SAEM", optim_kwargs)
     turing_kwargs = _as_namedtuple(turing_kwargs)
     ebe_optim_kwargs = _as_namedtuple(ebe_optim_kwargs)
     # Values name a fixed effect, so a dict spelling brings them in as strings.
@@ -1566,10 +1630,11 @@ function _saem_parse_re_gaussian_mapping(dist_expr, fixed_set::Set{Symbol})
             end
         end
         fam = cname == :MvLogNormal ? :mvlognormal : :mvlogitnormal
-        _saem_expr_group_invariant(Σarg, fixed_set) || (mean_target = nothing)
+        known = mean_target === nothing && !_saem_expr_has_fixed_symbol(μarg, fixed_set)
+        _saem_expr_group_invariant(Σarg, fixed_set) || ((mean_target, known) = (nothing, false))
         return (
             family = fam, mean = mean_target, cov = cov_target,
-            mean_offset = false,
+            mean_offset = known,
         )
     end
 
@@ -1730,8 +1795,35 @@ function _saem_shared_closed_form_targets(dm::DataModel, fixed_names::Vector{Sym
     end
 
     resid = _saem_autodetect_resid_var_param(dm, fixed_set)
-    for s in _saem_collect_target_symbols!(Symbol[], resid)
+    resid_syms = _saem_collect_target_symbols!(Symbol[], resid)
+    for s in resid_syms
         s in re_fe_syms && push!(shared, s)
+    end
+    _saem_mark_resid_used_elsewhere!(shared, model, resid, unique(resid_syms))
+    return shared
+end
+
+# A residual/outcome target must occur only as the bare parameter of the outcomes mapped
+# to it; any other use (another outcome's expression, a formula line, a DE block) carries
+# likelihood information the closed-form update would discard.
+function _saem_mark_resid_used_elsewhere!(shared::Set{Symbol}, model, resid, syms)
+    isempty(syms) && return shared
+    ir = get_formulas_ir(get_formulas(model))
+    exprs = Any[ir.det_exprs; ir.obs_exprs]
+    excluded = Set{Symbol}(c.threshold for c in get_formulas_crossings(get_formulas(model)))
+    de = model.de
+    if de !== nothing
+        de.prede !== nothing && append!(exprs, de.prede.meta.lines)
+        de.de !== nothing && union!(excluded, de.de.meta.var_syms, de.de.meta.fun_syms)
+        de.initial !== nothing &&
+            union!(excluded, de.initial.ir.var_syms, de.initial.ir.prop_syms)
+    end
+    targets = resid isa NamedTuple ? collect(values(resid)) :
+        fill(resid, length(ir.obs_names))
+    for s in syms
+        n_mapped = sum(t -> count(==(s), _saem_collect_target_symbols!(Symbol[], t)), targets; init = 0)
+        n_all = sum(ex -> _cs_count_sym(ex, s), exprs; init = 0)
+        (s in excluded || n_all > n_mapped) && push!(shared, s)
     end
     return shared
 end
@@ -1757,16 +1849,15 @@ function _saem_autodetect_gaussian_re(dm::DataModel, fixed_names::Vector{Symbol}
         # The covariance update is the second moment about the mean, so it needs a mean that
         # is mapped or known; a covariate-dependent mean such as μ + γ * w is neither.
         dist_expr = getproperty(re_dists, re)
-        centered = mapping.family === :exponential || mapping.mean !== nothing ||
-            mapping.mean_offset || (
-            # literal/covariate mean: pooled-mean update as before
-            mapping.family in (:mvlognormal, :mvlogitnormal) &&
-                !_saem_expr_has_fixed_symbol(dist_expr.args[2], fixed_set)
+        # A shared mean moves in the numeric M-step, so the draws' own mean is not the model's.
+        centered = mapping.family === :exponential || (
+            mapping.mean !== nothing ? !_saem_target_is_shared(mapping.mean, shared) :
+                mapping.mean_offset
         )
-        # MvNormal(μ, v) with a vector v reads v as standard deviations, not variances.
+        # MvNormal(μ, v) with a vector or scalar v reads v as standard deviations, not variances.
         vec_scale = mapping.family in (:mvnormal, :mvlognormal, :mvlogitnormal) &&
             dist_expr.args[3] isa Symbol && hasproperty(θ0, dist_expr.args[3]) &&
-            getproperty(θ0, dist_expr.args[3]) isa AbstractVector
+            getproperty(θ0, dist_expr.args[3]) isa Union{AbstractVector, Real}
         if mapping.cov !== nothing && centered && !vec_scale &&
                 !_saem_target_is_shared(mapping.cov, shared)
             push!(cov_pairs, re => mapping.cov)
@@ -1926,10 +2017,10 @@ end
 # a + η: shifting a → a + δ, η → η - δ for every level leaves it unchanged. Plain SAEM
 # then crawls along this ridge (the M-step moves a given η, the E-step moves η given a);
 # on a linear random intercept-slope model it needs thousands of iterations. After each
-# M-step we move to the best point on the ridge in one step: δ = mean over levels and
-# chains of (η - prior mean), which maximizes the Gaussian RE prior along the shift
-# (for a vector RE only when every component is centered, then it is the exact joint
-# optimum for any Ω). Same estimand; only the path changes.
+# M-step we move toward the best point on the ridge: δ = batch-weighted mean over levels
+# and chains of (η - prior mean) maximizes the Gaussian RE prior along the shift (for a
+# vector RE only when every component is centered, then it is the exact joint optimum for
+# any Ω), and the applied shift is γ·δ. Same estimand; only the path changes.
 
 _cs_is_term(ex, re::Symbol, k::Int) =
     k == 0 ? ex === re : (
@@ -2148,7 +2239,7 @@ every stored/chain RE value of the paired terms by -δ in place.
 """
 function _saem_center!(
         pairs, θu, dm::DataModel, batch_infos, b_current, b_chains, last_chain_params,
-        sample_store, const_cache, cache, re_names, n_chains::Int
+        sample_store, const_cache, cache, re_names, n_chains::Int, γ::Real = 1
     )
     θn = copy(θu)
     prior_means = [
@@ -2157,14 +2248,20 @@ function _saem_center!(
             for info in batch_infos
     ]
     for p in pairs
-        s, n = 0.0, 0
+        s, n = 0.0, 0.0
         idx = [_cs_batch_indices(info, re_names, p.re, p.k) for info in batch_infos]
-        for bi in eachindex(batch_infos), c in 1:n_chains, i in idx[bi]
-            s += b_chains[bi][c][i] - prior_means[bi][i]
-            n += 1
+        for bi in eachindex(batch_infos)
+            # the RE prior term of each batch carries its likelihood weight
+            wb = _batch_weight(dm, get_inds(batch_infos[bi]))
+            iszero(wb) && continue
+            for c in 1:n_chains, i in idx[bi]
+                s += wb * (b_chains[bi][c][i] - prior_means[bi][i])
+                n += wb
+            end
         end
         n == 0 && continue
-        δ = s / n
+        # SA step: an undamped shift would carry one iteration's Monte Carlo noise into `fe`
+        δ = γ * s / n
         (isfinite(δ) && δ != 0) || continue
         # :add -> a + δ ; :mul (log-scale a) -> log a + δ
         setproperty!(
@@ -2669,6 +2766,8 @@ end
     )
 end
 
+const _SAEMOutcomeStat{T} = NamedTuple{(:family, :s1, :s2, :ss, :n), Tuple{Symbol, T, T, T, Int}}
+
 function _saem_collect_outcome_stats_individual(
         dm::DataModel,
         idx::Int,
@@ -2691,43 +2790,89 @@ function _saem_collect_outcome_stats_individual(
     solve_ok || return (NamedTuple(), false)
 
     Tstats = promote_type(eltype(θ), Float64)
-    obs_cols = get_obs_cols(dm)
-    time_col = _get_col(get_df(dm), get_time_col(dm))[obs_rows]
-    # Concrete value type (every family emits the same stat shape): an Any-valued
-    # Dict would box one freshly-built stat NamedTuple per observation row per
-    # SAEM iteration on the default closed-form-stats path.
-    stats_dict = Dict{
-        Symbol,
-        NamedTuple{
-            (:family, :s1, :s2, :ss, :n), Tuple{Symbol, Tstats, Tstats, Tstats, Int},
-        },
-    }()
-    rowwise_re = _needs_rowwise_random_effects(dm, idx; obs_only = true)
-    for i in eachindex(obs_rows)
-        vary = vary_cache === nothing ? _varying_at(dm, ind, i, time_col) : vary_cache[i]
-        η_row = _row_random_effects_at(dm, idx, i, η_ind, rowwise_re; obs_only = true)
-        obs = sol_accessors === nothing ?
-            calculate_formulas_obs(model, θ, η_row, const_cov, vary) :
-            calculate_formulas_obs(model, θ, η_row, const_cov, vary, sol_accessors)
-        for col in obs_cols
-            haskey(obs_targets, col) || continue
-            dist = getproperty(obs, col)
-            _saem_outcome_family(dist) == :unsupported && continue
-            y = getfield(obs_series, col)[i]
-            ismissing(y) && continue
-            y_use, dist_base = _impute_censored_y(dist, y, rng)
-            prev = get(stats_dict, col, nothing)
-            nxt = _saem_push_outcome_stat(prev, dist_base, y_use, Tstats)
-            nxt === nothing && return (NamedTuple(), false)
-            stats_dict[col] = nxt
-        end
+    vrows = vary_cache !== nothing ? vary_cache :
+        _build_vary_cache_individual(
+            get_vary(get_series(ind)), get_dyn(get_series(ind)),
+            _get_col(get_df(dm), get_time_col(dm))[obs_rows], length(obs_rows)
+        )
+    η_ind isa NamedTuple && (η_ind = ComponentArray(η_ind))
+    sol_acc = sol_accessors === nothing ? NamedTuple() : sol_accessors
+    cols = _saem_target_cols(obs_series, obs_targets)
+    # One entry per target column; `n = 0` marks a column without observed rows.
+    if isempty(obs_rows) || !_needs_rowwise_random_effects(dm, idx; obs_only = true)
+        return _saem_outcome_stats_rows(
+            model, model.formulas.obs, θ, η_ind, cache, sol_acc, const_cov, obs_series,
+            cols, vrows, nothing, nothing, rng, Tstats
+        )
     end
+    axs, row_map = _row_re_layout(dm, idx, η_ind, cache, length(obs_rows))
+    sax = _row_re_scalar_axes(getaxes(η_ind))
+    axs isa typeof(sax) && return _saem_outcome_stats_rows(
+        model, model.formulas.obs, θ, η_ind, cache, sol_acc, const_cov, obs_series,
+        cols, vrows, sax, row_map, rng, Tstats
+    )
+    return _saem_outcome_stats_rows(
+        model, model.formulas.obs, θ, η_ind, cache, sol_acc, const_cov, obs_series,
+        cols, vrows, axs, row_map, rng, Tstats
+    )
+end
 
-    pairs = Pair{Symbol, valtype(stats_dict)}[]
-    for col in obs_cols
-        haskey(stats_dict, col) && push!(pairs, col => stats_dict[col])
+# Target columns in outcome-column order (the order in which censored values draw from
+# the rng), as compile-time keys.
+@generated function _saem_target_cols(::NamedTuple{C}, ::NamedTuple{K}) where {C, K}
+    return :(Val{$(Tuple(c for c in C if c in K))}())
+end
+
+# Row loop of the outcome-statistics collector behind a function barrier (#529): the
+# target columns are compile-time keys, the formula context is hoisted when η does not
+# vary across rows, and a column without a statistic yet holds `n = 0`.
+function _saem_outcome_stats_rows(
+        model::M, obs_f::F, θ, η_ind, cache::_LLCache, sol_acc::SA, const_cov::CC,
+        obs_series::NamedTuple, ::Val{K}, vrows::Vector{V}, axs::AX, row_map::RM,
+        rng::AbstractRNG, ::Type{T}
+    ) where {M, F, SA, CC, K, V, AX, RM, T}
+    ys = NamedTuple{K}(obs_series)
+    empty_stat = (family = :none, s1 = zero(T), s2 = zero(T), ss = zero(T), n = 0)
+    acc = NamedTuple{K}(ntuple(_ -> empty_stat, length(K)))
+    ctx0 = if row_map === nothing
+        pre = calculate_prede(model, θ, η_ind, const_cov)
+        (;
+            fixed_effects = θ, random_effects = η_ind, prede = pre,
+            helpers = cache.helpers, model_funs = cache.model_funs,
+        )
+    else
+        nothing
     end
-    return (NamedTuple(pairs), true)
+    for i in eachindex(vrows)
+        ctx = if row_map === nothing
+            ctx0
+        else
+            η_row = _row_re_gather(η_ind, axs, row_map, i)
+            (;
+                fixed_effects = θ, random_effects = η_row,
+                prede = calculate_prede(model, θ, η_row, const_cov),
+                helpers = cache.helpers, model_funs = cache.model_funs,
+            )
+        end
+        obs = obs_f(ctx, sol_acc, const_cov, vrows[i])
+        res = map(
+            (st, d, y) -> _saem_outcome_stat_push(st, d, y[i], rng, T),
+            acc, NamedTuple{K}(obs), ys
+        )
+        all(last, values(res)) || return (acc, false)
+        acc = map(first, res)
+    end
+    return (acc, true)
+end
+
+# One row of one target column; `(stat, false)` when the column cannot be pooled.
+@inline function _saem_outcome_stat_push(st, dist, y, rng, ::Type{T}) where {T}
+    _saem_outcome_family(dist) == :unsupported && return (st, true)
+    ismissing(y) && return (st, true)
+    y_use, dist_base = _impute_censored_y(dist, y, rng)
+    nxt = _saem_push_outcome_stat(st.n == 0 ? nothing : st, dist_base, y_use, T)
+    nxt === nothing && return (st, false)
+    return (nxt::_SAEMOutcomeStat{T}, true)
 end
 
 # Number of draws contributed by batch `bi`. A mini-batched MCEM E-step can leave batches
@@ -2747,9 +2892,15 @@ function _saem_re_mean_offsets(
     β = mean_sym === nothing ? zero(Tθ) : Tθ(getproperty(θ, mean_sym))
     return map(batch_infos) do info
         dists = getproperty(_re_dists_for_info(dm, info, θ, ll_cache), re)
-        return [Tθ.(Distributions.params(d)[1]) .- β for d in dists]
+        return [Tθ.(_saem_re_location(d)) .- β for d in dists]
     end
 end
+
+# Location of the RE on the scale its moments are formed on (log / ALR space for the
+# multivariate log- and logit-normal families).
+_saem_re_location(d) = Distributions.params(d)[1]
+_saem_re_location(d::Distributions.MvLogNormal) = Distributions.mean(d.normal)
+_saem_re_location(d::Distributions.MvLogitNormal) = Distributions.mean(d.normal)
 
 # Collect this iteration's sufficient statistics from EVERY chain's sample. Each chain
 # is a separate E-step draw: second moments must include the across-chain dispersion,
@@ -2866,6 +3017,7 @@ function _saem_builtin_collect_current_stats(
                     break
                 end
                 for (col, st0) in pairs(stats_i)
+                    st0.n == 0 && continue
                     st = _saem_weight_outcome_stat(st0, dm, i)
                     prev = get(obs_acc, col, nothing)
                     if prev === nothing
@@ -3349,6 +3501,34 @@ function _saem_store_weight_sum(store::_SAEMSampleStore)
     return s
 end
 
+# Ring-buffer sample loop of one batch. A function barrier: `batch_infos` has an abstract
+# element type, so only here is `info` concrete and the per-sample calls static (#529).
+# Returns the weighted sum and `false` at the first non-finite log-density.
+function _saem_Q_batch_acc(
+        logf_fn::F, dm::DataModel, info::I, θ::ComponentArray,
+        const_cache::REConstantsCache, cache::C, store::_SAEMSampleStore, bi::Int,
+        h_start::Int, active_len::Int, anneal_sds::NamedTuple, ::Type{T}
+    ) where {F, I, C, T}
+    acc = zero(T)
+    h = h_start
+    cap = store.capacity
+    # θ is fixed for this whole Q evaluation — hoist the θ-only work
+    # (symmetrize + RE-distribution table) out of the sample loop.
+    tctx = _safe_theta_ctx(dm, info, θ, cache)
+    @inbounds for _ in 1:active_len
+        w = store.weights[h]
+        snap = store.snaps[h][bi]
+        h = h == cap ? 1 : h + 1
+        logf = logf_fn(
+            dm, info, θ, snap, const_cache, cache;
+            anneal_sds = anneal_sds, tctx = tctx
+        )
+        isfinite(logf) || return (acc, false)
+        acc += w * logf
+    end
+    return (acc, true)
+end
+
 # Weighted ring-buffer average of a per-batch log-density. `logf_fn` selects the
 # density: `_laplace_logf_batch` (full log-joint) for Q, `_re_logpdf_batch` (RE
 # prior only, no ODE work) for Q2. Julia specializes on the function argument,
@@ -3374,7 +3554,6 @@ function _saem_Q_core(
     # Capture head/len as locals — they must not change during Q evaluation.
     h_start = store.head
     active_len = store.len
-    cap = store.capacity
     Tθ = eltype(θ)
     # Constant-RE batches (n_b == 0): logf is independent of snap — evaluate once and add
     # directly to the result, bypassing the weight-normalized average over the ring buffer.
@@ -3404,24 +3583,12 @@ function _saem_Q_core(
             bad[] && return
             get_n_b(batch_infos[bi]) == 0 && return
             iszero(_batch_weight(dm, get_inds(batch_infos[bi]))) && return
-            cache_c = caches[c]
             info = batch_infos[bi]
-            acc = zero(Tθ)
-            h = h_start
-            # θ is fixed for this whole Q evaluation — hoist the θ-only work
-            # (symmetrize + RE-distribution table) out of the sample loop.
-            tctx = _safe_theta_ctx(dm, info, θ, cache_c)
-            @inbounds for _ in 1:active_len
-                w = store.weights[h]
-                snap = store.snaps[h][bi]
-                h = h == cap ? 1 : h + 1
-                logf = logf_fn(
-                    dm, info, θ, snap, const_cache, cache_c;
-                    anneal_sds = anneal_sds, tctx = tctx
-                )
-                !isfinite(logf) && (bad[] = true; return)
-                acc += w * logf
-            end
+            acc::Tθ, ok::Bool = _saem_Q_batch_acc(
+                logf_fn, dm, info, θ, const_cache, caches[c], store, bi, h_start,
+                active_len, anneal_sds, Tθ
+            )
+            ok || (bad[] = true; return)
             partial_obj[bi] = _batch_weight(dm, get_inds(info)) * acc
         end
         bad[] && return Tθ(Inf)
@@ -3435,20 +3602,11 @@ function _saem_Q_core(
         weighted_total = zero(Tθ)
         for (bi, info) in enumerate(batch_infos)
             (get_n_b(info) == 0 || iszero(_batch_weight(dm, get_inds(info)))) && continue
-            acc = zero(Tθ)
-            h = h_start
-            tctx = _safe_theta_ctx(dm, info, θ, ll_cache_local)
-            @inbounds for _ in 1:active_len
-                w = store.weights[h]
-                snap = store.snaps[h][bi]
-                h = h == cap ? 1 : h + 1
-                logf = logf_fn(
-                    dm, info, θ, snap, const_cache, ll_cache_local;
-                    anneal_sds = anneal_sds, tctx = tctx
-                )
-                !isfinite(logf) && return Tθ(Inf)
-                acc += w * logf
-            end
+            acc::Tθ, ok::Bool = _saem_Q_batch_acc(
+                logf_fn, dm, info, θ, const_cache, ll_cache_local, store, bi, h_start,
+                active_len, anneal_sds, Tθ
+            )
+            ok || return Tθ(Inf)
             weighted_total += _batch_weight(dm, get_inds(info)) * acc
         end
         return const_total + weighted_total / weight_sum
@@ -3668,19 +3826,11 @@ function _saem_collect_target_symbols!(out::Vector{Symbol}, target)
     return out
 end
 
-function _saem_log_closed_form_plan(
-        requested_mode::Symbol,
-        effective_mode::Symbol,
-        elig,
-        re_cov_params::NamedTuple,
-        re_mean_params::NamedTuple,
-        resid_var_param,
-        hmm_emission_params::NamedTuple,
-        has_custom_closed_form::Bool,
-        base_free_names::Vector{Symbol},
-        q2_base_free_names::Vector{Symbol},
-        shared_excluded::Vector{Symbol} = Symbol[];
-        label::String = "SAEM"
+# Free parameters left to the numeric M-step (closed-form targets removed).
+function _saem_numeric_mstep_names(
+        re_cov_params::NamedTuple, re_mean_params::NamedTuple, resid_var_param,
+        hmm_emission_params::NamedTuple, has_custom_closed_form::Bool,
+        base_free_names::Vector{Symbol}
     )
     cf_syms = Symbol[]
     for v in values(re_cov_params)
@@ -3699,8 +3849,42 @@ function _saem_log_closed_form_plan(
     if has_custom_closed_form
         union!(cf_set, base_free_names)   # custom closed-form handles everything
     end
+    return [n for n in base_free_names if !(n in cf_set)]
+end
+
+# The numeric M-step differentiates its objective with `adtype`; under Enzyme that fails
+# with an internal error (#527), while a closed-form-only fit never differentiates.
+function _saem_check_enzyme_mstep(adtype, numeric_params::Vector{Symbol})
+    (adtype isa Optimization.AutoEnzyme && !isempty(numeric_params)) || return nothing
+    throw(
+        ArgumentError(
+            "SAEM does not support adtype = AutoEnzyme() when the M-step optimizes " *
+                "parameters numerically (here $(numeric_params)). Use AutoForwardDiff() " *
+                "(the default) or AutoFiniteDiff(), or a model whose parameters all have " *
+                "closed-form updates (see `builtin_stats`)."
+        )
+    )
+end
+
+function _saem_log_closed_form_plan(
+        requested_mode::Symbol,
+        effective_mode::Symbol,
+        elig,
+        re_cov_params::NamedTuple,
+        re_mean_params::NamedTuple,
+        resid_var_param,
+        hmm_emission_params::NamedTuple,
+        has_custom_closed_form::Bool,
+        base_free_names::Vector{Symbol},
+        q2_base_free_names::Vector{Symbol},
+        shared_excluded::Vector{Symbol} = Symbol[];
+        label::String = "SAEM"
+    )
+    numeric_params = _saem_numeric_mstep_names(
+        re_cov_params, re_mean_params, resid_var_param, hmm_emission_params,
+        has_custom_closed_form, base_free_names
+    )
     q2_set = Set(q2_base_free_names)
-    numeric_params = [n for n in base_free_names if !(n in cf_set)]
     q1_numeric = [n for n in numeric_params if n ∉ q2_set]
     q2_numeric = [n for n in numeric_params if n ∈ q2_set]
     if isempty(numeric_params)
@@ -3771,7 +3955,8 @@ function _saem_builtin_mean_updates(
         extra_objective = nothing,
         anneal_sds::NamedTuple = NamedTuple(),
         user_lb = nothing,
-        user_ub = nothing
+        user_ub = nothing,
+        sa_step = nothing
     )
     isempty(mean_params) && return NamedTuple()
     if get_de(get_model(dm)) === nothing
@@ -3827,7 +4012,10 @@ function _saem_builtin_mean_updates(
 
     θt_full_hat = deepcopy(θt_curr)
     for name in mean_names
-        setproperty!(θt_full_hat, name, getproperty(θt_mean_hat, name))
+        v = getproperty(θt_mean_hat, name)
+        # SA step on the parameters (`mstep_sa_on_params`), as in the numeric M-step
+        sa_step === nothing || (v = getproperty(θt_curr, name) .+ sa_step .* (v .- getproperty(θt_curr, name)))
+        setproperty!(θt_full_hat, name, v)
     end
     θu_hat = inv_transform(θt_full_hat)
     return NamedTuple{Tuple(mean_names)}(Tuple(getproperty(θu_hat, n) for n in mean_names))
@@ -3840,7 +4028,8 @@ end
 # disables the closed-form path (the M-step is no longer separable), matching the fit.
 function _saem_resolve_closed_form_config(
         dm::DataModel, saem::SAEMOptions, extra_objective = nothing;
-        label::String = "SAEM", penalty::NamedTuple = NamedTuple()
+        label::String = "SAEM", penalty::NamedTuple = NamedTuple(),
+        constants::NamedTuple = NamedTuple()
     )
     _saem_check_param_maps(dm, saem, label)
     fixed_names = get_names(get_fixed(get_model(dm)))
@@ -3914,6 +4103,33 @@ function _saem_resolve_closed_form_config(
                     if !(hasproperty(v, :target) && _saem_target_is_shared(v.target, pen))
             ]
         )
+    end
+    # A mean fixed by `constants` is known: center the covariance on it, not on the draws.
+    # If only part of a vector mean is fixed, the free part depends on Ω, so the RE's mean
+    # and covariance both move to the numeric M-step.
+    if !isempty(keys(constants)) && !isempty(keys(re_mean_params))
+        consts = Set(keys(constants))
+        family_map = _saem_re_family_map(dm)
+        mean_pairs = Pair{Symbol, Any}[]
+        offset_pairs = Pair{Symbol, Bool}[k => v for (k, v) in Base.pairs(re_mean_offsets)]
+        drop_cov = Symbol[]
+        for (re, target) in Base.pairs(re_mean_params)
+            syms = _saem_collect_target_symbols!(Symbol[], target)
+            if !any(in(consts), syms)
+                push!(mean_pairs, re => target)
+            elseif all(in(consts), syms) && hasproperty(family_map, re) &&
+                    getproperty(family_map, re) in
+                    (:normal, :lognormal, :mvnormal, :mvlognormal, :mvlogitnormal)
+                filter!(p -> first(p) !== re, offset_pairs)
+                push!(offset_pairs, re => true)
+            else
+                filter!(p -> first(p) !== re, offset_pairs)
+                push!(drop_cov, re)
+            end
+        end
+        re_mean_params = NamedTuple(mean_pairs)
+        re_mean_offsets = NamedTuple(offset_pairs)
+        re_cov_params = NamedTuple([k => v for (k, v) in Base.pairs(re_cov_params) if !(k in drop_cov)])
     end
     builtin_cf_elig = _saem_builtin_closed_form_eligibility(
         dm, re_cov_params, re_mean_params,
@@ -4059,7 +4275,7 @@ function _fit_model(
     end
 
     _cf_cfg = _saem_resolve_closed_form_config(
-        dm, method.saem, extra_objective; penalty = penalty
+        dm, method.saem, extra_objective; penalty = penalty, constants = constants
     )
     builtin_stats_mode = _cf_cfg.builtin_stats_mode
     re_cov_params = _cf_cfg.re_cov_params
@@ -4081,6 +4297,13 @@ function _fit_model(
         # whole Q2 set into the joint Q1 M-step (exact joint maximizer of Q + extra).
         Symbol[]
     end
+    _saem_check_enzyme_mstep(
+        method.adtype,
+        _saem_numeric_mstep_names(
+            re_cov_params, re_mean_params, resid_var_param, hmm_emission_params,
+            has_custom_closed_form, base_free_names
+        )
+    )
     _saem_log_closed_form_plan(
         method.saem.builtin_stats, builtin_stats_mode, builtin_cf_elig,
         re_cov_params, re_mean_params, resid_var_param, hmm_emission_params,
@@ -4201,6 +4424,10 @@ function _fit_model(
         method.saem.sa_anneal_targets, _sa_re_cov_params, re_family_map_sa,
         method.saem.sa_anneal_alpha
     )
+    # A constant is never estimated, so neither floor may move it.
+    sa_anneal_targets_eff = NamedTuple(
+        [k => v for (k, v) in Base.pairs(sa_anneal_targets_eff) if !(k in keys(constants))]
+    )
     sa_anneal_iters_eff = method.saem.sa_anneal_iters > 0 ?
         method.saem.sa_anneal_iters :
         max(0, round(Int, 0.3 * method.saem.maxiters))
@@ -4217,9 +4444,13 @@ function _fit_model(
     # Use _sa_re_cov_params (which has independent auto-detection) and
     # the effective resid_var_param (already auto-detected if builtin_stats=:auto).
     var_lb_targets = if method.saem.auto_var_lb
-        _saem_build_var_lb_target_set(
-            _sa_re_cov_params, re_family_map_sa,
-            resid_var_param, θ0_u
+        Tuple(
+            filter(
+                !in(keys(constants)), _saem_build_var_lb_target_set(
+                    _sa_re_cov_params, re_family_map_sa,
+                    resid_var_param, θ0_u
+                )
+            )
         )
     else
         ()
@@ -4257,6 +4488,9 @@ function _fit_model(
     param_streak = 0
     q_streak = 0
     converged = false
+    # Terminal phase after the drift test passes (#530): step γ = 1 / terminal_j.
+    terminal_j = 0
+    terminal_left = 0
     # Post-stabilization trajectory windows for the half-mean drift stopping test.
     conv_window = method.saem.convergence_window
     θ_window = Vector{T0}[]
@@ -4319,8 +4553,8 @@ function _fit_model(
         ) : nothing
     mstep_curv = _SAEMMStepCurvature()
     for iter in 1:(method.saem.maxiters)
-        γ = _saem_gamma_schedule(iter, method.saem)
-        sched_phase = _saem_schedule_phase(iter, method.saem)
+        γ = terminal_j > 0 ? 1.0 / terminal_j : _saem_gamma_schedule(iter, method.saem)
+        sched_phase = terminal_j > 0 ? :terminal : _saem_schedule_phase(iter, method.saem)
         mstep_skipped = false
         updated = _schedule_batches!(
             q_cache.batches_buf, method.saem.update_schedule,
@@ -4529,7 +4763,8 @@ function _fit_model(
                         serialization = serialization, penalty = penalty,
                         extra_objective = extra_objective,
                         anneal_sds = anneal_sds,
-                        user_lb = user_lb, user_ub = user_ub
+                        user_lb = user_lb, user_ub = user_ub,
+                        sa_step = (method.saem.mstep_sa_on_params && γ != 1) ? γ : nothing
                     )
                     if !isempty(mean_updates)
                         iter_constants = merge(iter_constants, mean_updates)
@@ -4625,7 +4860,7 @@ function _fit_model(
                         fe, q2_free_now, collect(θt_q2), method.optimizer, user_lb,
                         user_ub, NamedTuple(); allow_bbo = false, method_label = "SAEM"
                     )
-                    optf_q2 = OptimizationFunction(obj_q2, method.adtype)
+                    optf_q2 = _mstep_plain_optf(obj_q2, method.adtype)
                     z0_q2 = _z_from_q2(θ0_q2)
                     prob_q2 = use_bounds_q2 ?
                         OptimizationProblem(
@@ -4704,7 +4939,8 @@ function _fit_model(
                     )
                 end
             else
-                obj_cache = (θ = Ref{Any}(nothing), obj = Ref{Any}(nothing))
+                obj_cache = (θ = Ref{Union{Nothing, Vector{Float64}}}(nothing), obj = Ref(NaN))
+                cache_on = _mstep_value_cache_on(method.adtype)
                 obj_at_new = nothing
                 # Single-assignment aliases for the captured per-iteration state: the
                 # `*_iter` locals (and `axs_free`) are assigned twice per iteration, so
@@ -4727,10 +4963,10 @@ function _fit_model(
                     any(isnan, z) && return eltype(z)(Inf)
                     θt_free_loc = _θt_from_z(z)
                     θt_vec = θt_free_loc
-                    use_cache = !(eltype(θt_free_loc) <: ForwardDiff.Dual)
-                    if use_cache && obj_cache.θ[] !== nothing &&
-                            length(obj_cache.θ[]) == length(θt_vec)
-                        maxdiff = _maxabsdiff(θt_vec, obj_cache.θ[])
+                    use_cache = cache_on && eltype(θt_free_loc) === Float64
+                    cached_θ = obj_cache.θ[]
+                    if use_cache && cached_θ !== nothing && length(cached_θ) == length(θt_vec)
+                        maxdiff = _maxabsdiff(θt_vec, cached_θ)
                         if maxdiff == 0.0
                             return obj_cache.obj[]
                         end
@@ -4762,7 +4998,7 @@ function _fit_model(
                     !isfinite(obj) && return T(Inf)
                     _saem_mstep_record!(mstep_curv, z, obj)
                     if use_cache
-                        obj_cache.θ[] = copy(θt_vec)
+                        obj_cache.θ[] = copyto!(Vector{Float64}(undef, length(θt_vec)), θt_vec)
                         obj_cache.obj[] = obj
                     end
                     return obj
@@ -4905,7 +5141,7 @@ function _fit_model(
             θu_new = _saem_center!(
                 center_pairs, θu_new, dm, batch_infos, b_current, b_chains,
                 last_chain_params, sample_store, const_cache,
-                ll_cache isa Vector ? ll_cache[1] : ll_cache, re_names, effective_n_chains
+                ll_cache isa Vector ? ll_cache[1] : ll_cache, re_names, effective_n_chains, γ
             )
             θt_full = transform(θu_new)
             for name in base_free_names
@@ -4996,10 +5232,20 @@ function _fit_model(
 
         param_streak = pass_θ ? param_streak + 1 : 0
         q_streak = pass_Q ? q_streak + 1 : 0
-        if param_streak >= method.saem.consecutive_params &&
+        if terminal_j > 0
+            terminal_left -= 1
+            terminal_left == 0 && break
+            terminal_j += 1
+        elseif param_streak >= method.saem.consecutive_params &&
                 q_streak >= method.saem.consecutive_params
             converged = true
-            break
+            # The test can pass while γ is still large (0.5-0.75 by default), where the
+            # iterate carries about twice the Monte Carlo error of the full schedule: finish
+            # with γ_j = 1/j (j from ⌈1/γ⌉, so the step does not grow) for up to
+            # `convergence_window` iterations.
+            γ > 0 || break
+            terminal_j = ceil(Int, 1 / γ)
+            terminal_left = conv_window
         end
     end
     ProgressMeter.finish!(progress)
@@ -5087,6 +5333,13 @@ function _fit_model(
             hcat(b_chains[bi]...)
             for bi in eachindex(batch_infos)
     ]
+    if store_eb_modes && !isempty(method.saem.anneal_to_fixed)
+        # pinning the annealed levels re-batches the EBE pass (#540)
+        _, ebe_batch_infos, _ = _build_re_batch_infos(dm_s, ebe_fixed_maps)
+        last_b_candidates = _remap_batch_candidates(
+            dm_s, batch_infos, last_b_candidates, ebe_batch_infos
+        )
+    end
     eb_modes = store_eb_modes ?
         _compute_bstars(
             dm_s, θ_hat_u, ebe_fixed_maps, ll_cache, ebe, rng;
@@ -5098,7 +5351,8 @@ function _fit_model(
     result = SAEMResult(nothing, Q_prev, length(diag.Q_hist), nothing, notes, eb_modes)
     return FitResult(
         method, result, summary, diagnostics,
-        store_data_model ? dm : nothing, args, fit_kwargs
+        store_data_model ? dm : nothing, args,
+        _with_data_fingerprint(fit_kwargs, dm, store_data_model)
     )
 end
 

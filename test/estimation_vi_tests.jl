@@ -57,6 +57,18 @@ end
 
     @test_logs (:warn, r"did you mean max_iter") NoLimits.VI(turing_kwargs = (max_iters = 50,))
     @test_logs NoLimits.VI(turing_kwargs = (max_iter = 50, convergence_rtol = 1.0e-3))
+
+    # q_init is a family function; a distribution is named as the cause, not ForwardDiff.
+    q0 = NoLimits.get_variational_posterior(fx_vi())
+    err = try
+        fit_model(fx_nore_prior_dm(), NoLimits.VI(; turing_kwargs = (max_iter = 5, q_init = q0)))
+        nothing
+    catch e
+        e
+    end
+    @test err isa ArgumentError
+    @test occursin("q_init", err.msg)
+    @test !occursin("ForwardDiff", err.msg)
 end
 
 @testset "VI requires priors" begin

@@ -25,6 +25,9 @@ end
     ConstantCovariate(; constant_on) -> ConstantCovariate
 
 A scalar covariate that is constant within a grouping (e.g. a subject-level baseline).
+Its value is taken from the individual's non-missing rows: cells may be `missing` (e.g. on
+dose records) as long as each individual has at least one value, and the non-missing values
+must agree within the individual and within every `constant_on` group.
 
 In `@covariates`, the LHS name determines the data column:
 ```julia
@@ -64,7 +67,8 @@ end
 """
     ConstantCovariateVector(columns::Vector{Symbol}; constant_on) -> ConstantCovariateVector
 
-A vector of scalar covariates, each constant within a grouping.
+A vector of scalar covariates, each constant within a grouping. As for
+[`ConstantCovariate`](@ref), each column is read from the individual's non-missing rows.
 
 The LHS name in `@covariates` becomes the accessor name; `columns` specifies which
 data-frame columns to read:

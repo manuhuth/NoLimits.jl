@@ -35,7 +35,18 @@ function _schedule_batches!(
                 "MiniBatch schedule must return integer batch indices, got $(eltype(sel)) at iteration $(iter)."
             )
         )
-        return sel
+        # A repeated index would run one batch twice, concurrently under threads on the
+        # same per-batch rng and chains. `unique!` keeps the callable's order.
+        out = unique!(collect(Int, sel))
+        isempty(out) &&
+            error("MiniBatch schedule returned an empty batch selection at iteration $(iter).")
+        for i in out
+            (1 <= i <= nbatches) || error(
+                "MiniBatch schedule returned batch index $i at iteration $(iter), " *
+                    "outside the valid range 1:$(nbatches)."
+            )
+        end
+        return out
     else
         error("Invalid MiniBatch schedule. Use :all, Int minibatch size, or a callable (nbatches::Int, iter::Int, rng::AbstractRNG) -> indices (any iterable of Int); got rng::$(typeof(rng)).")
     end
@@ -93,16 +104,8 @@ end
 
 function _minibatch_draw!(st::_MinibatchState)
     sel = _schedule_batches!(st.buf, st.schedule, st.nbatches, st.iter, st.rng)
-    isempty(sel) &&
-        error("MiniBatch schedule returned an empty batch selection at iteration $(st.iter).")
-    for i in sel
-        (1 <= i <= st.nbatches) || error(
-            "MiniBatch schedule returned batch index $i at iteration $(st.iter), " *
-                "outside the valid range 1:$(st.nbatches)."
-        )
-    end
-    # `collect` copies: the callable may return an alias of `buf`, or an immutable range.
-    st.selected = sort!(unique!(collect(Int, sel)))
+    # `copy`: an `Int` schedule returns `buf` itself, which the next draw overwrites.
+    st.selected = sort!(copy(sel))
     empty!(st.active)
     for i in st.selected
         push!(st.active, i)
@@ -211,7 +214,7 @@ Supported methods: `MLE`, `MAP`, `Laplace`, `FOCEI`, `GHQuadrature`, `VEM`, `SAE
     (`min(m, nbatches)` batches).
   - Any callable `(nbatches::Int, iter::Int, rng) -> indices` returning an iterable of
     `Int` (a `Vector{Int}`, a range, ...): the batches of iteration `iter`. Duplicates are
-    ignored. `rng` is the fit's `AbstractRNG` and may be typed as such. A stateful callable is shared by every fit that uses this wrapper (including
+    ignored; an empty selection or an index outside `1:nbatches` is an error. `rng` is the fit's `AbstractRNG` and may be typed as such. A stateful callable is shared by every fit that uses this wrapper (including
     all `Multistart` starts), so pass a fresh instance per fit.
   - `:all`: every batch every iteration; the wrapped method then behaves exactly like the
     unwrapped one.
@@ -320,7 +323,7 @@ function _minibatch_optimizer(method, schedule, optimizer, optim_kwargs)
             "`Optimisers.Adam(0.01)` is recommended. The supplied optimizer " *
             "$(nameof(typeof(optimizer))) will be used anyway."
     end
-    return optimizer, _as_namedtuple(optim_kwargs)
+    return optimizer, _optim_kwargs_nt("MiniBatch", optim_kwargs)
 end
 
 _base_method(m) = m
@@ -368,11 +371,7 @@ end
 function (s::_ScaledEMSchedule)(nb::Int, iter::Int, rng::AbstractRNG)
     nb == length(s.inds) ||
         error("MiniBatch: internal batch count mismatch ($nb vs $(length(s.inds))).")
-    sel = sort!(unique!(collect(Int, _schedule_batches!(s.buf, s.schedule, nb, iter, rng))))
-    isempty(sel) &&
-        error("MiniBatch schedule returned an empty batch selection at iteration $iter.")
-    all(i -> 1 <= i <= nb, sel) ||
-        error("MiniBatch schedule returned a batch index outside 1:$nb at iteration $iter.")
+    sel = sort!(copy(_schedule_batches!(s.buf, s.schedule, nb, iter, rng)))
     fill!(s.w, 0.0)
     c = nb / length(sel)
     for bi in sel, i in s.inds[bi]

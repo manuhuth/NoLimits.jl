@@ -257,12 +257,27 @@ end
     )
     res_saem = fit_model(ms, fx_re_dm(), saem_m)
     @test !isempty(NoLimits.get_random_effects(res_saem))
-    # SAEM/MCEM objectives (Q) are maximized, so the score negates them
+    # SAEM/MCEM runs are ranked by the Laplace marginal at the estimate, not by Q (#531)
     for r in (res_mcem, res_saem)
-        objs = NoLimits.get_objective.(NoLimits.get_multistart_results(r))
-        @test isequal(r.scores_ok, map(o -> isfinite(o) ? -o : Inf, objs))
+        runs = NoLimits.get_multistart_results(r)
+        lls = [first(NoLimits._multistart_laplace_ll(fx_re_dm(), run)) for run in runs]
+        @test all(isfinite, lls)
+        @test r.scores_ok == -lls
+        @test r.scores_ok != -NoLimits.get_objective.(runs)
         @test NoLimits.get_multistart_best_index(r) == argmin(r.scores_ok)
+        # exact for this linear Gaussian model: the Laplace marginal at the run's estimate
+        θ̂ = NoLimits.get_params(runs[1]; scale = :untransformed)
+        @test lls[1] ≈ NoLimits.laplace_marginal(fx_re_dm(), θ̂) rtol = 1.0e-5
     end
+    # A run whose Laplace evaluation fails reports NaN and the error (ranked last).
+    p0 = ComponentArray(a = 1.0)
+    fake = NoLimits.FitResult(
+        NoLimits.SAEM(), NoLimits.FrequentistResult(NamedTuple(), 0.0, 0, NamedTuple(), NamedTuple()),
+        NoLimits.FitSummary(0.0, true, NoLimits.FitParameters(p0, p0), NamedTuple()),
+        NoLimits.FitDiagnostics((;), (;), (;), (;)), nothing, (), NamedTuple()
+    )
+    ll_f, err_f = NoLimits._multistart_laplace_ll(fx_re_dm(), fake)
+    @test isnan(ll_f) && err_f isa Exception
 
     # Default rng: fixed seed, so reusing `ms` reproduces the fit bitwise; another
     # Multistart rng changes the starts.
@@ -300,6 +315,13 @@ end
     @test NoLimits._multistart_score(mk(NoLimits.VI(), NaN)) == Inf
 end
 
+@testset "Multistart serialization is checked like fit_model (#531)" begin
+    for ens in (SciMLBase.EnsembleDistributed(), SciMLBase.EnsembleSplitThreads())
+        @test_throws ArgumentError NoLimits.Multistart(; serialization = ens)
+    end
+    @test NoLimits.Multistart(; serialization = EnsembleSerial()).serialization isa EnsembleSerial
+end
+
 @testset "Multistart failed and non-finite runs" begin
     dm = fx_nore_dm()
     mle = NoLimits.MLE(; optim_kwargs = (maxiters = 2,))
@@ -315,6 +337,17 @@ end
     @test_throws r"All 2 multistart runs failed. Distinct errors:\n.*boom all" fit_model(
         ms, dm, mle; extra_objective = θ -> error("boom all")
     )
+    # An interrupt leaves fit_model instead of being recorded as one failed start.
+    for ser in (EnsembleSerial(), EnsembleThreads())
+        calls = Threads.Atomic{Int}(0)
+        intr(θ) = Threads.atomic_add!(calls, 1) == 0 ? throw(InterruptException()) : zero(θ.a)
+        ms_i = NoLimits.Multistart(
+            dists = (; a = Normal(0.0, 1.0)), n_draws_requested = 4, n_draws_used = 4,
+            progress = false, serialization = ser
+        )
+        @test_throws InterruptException fit_model(ms_i, dm, mle; extra_objective = intr)
+        ser isa EnsembleSerial && @test calls[] == 1
+    end
     # observations that overflow the residual: every start has objective Inf
     df_inf = copy(fx_nore_df())
     df_inf.y .= 1.0e200
@@ -634,6 +667,10 @@ end
     @test haskey(re, :η_site)
 end
 
+const _MS_INTR_ON = Ref(false)
+const _MS_INTR_CALLS = Ref(0)
+_ms_intr_hook(x) = _MS_INTR_ON[] && (_MS_INTR_CALLS[] += 1) == 1 ? throw(InterruptException()) : x
+
 @testset "Multistart EBE screening (random effects)" begin
     # Moved from coverage_gap_tests.jl (path coverage for screening = :ebe).
     ms = NoLimits.Multistart(
@@ -656,6 +693,45 @@ end
     scr(s) = NoLimits._multistart_screen(dm, cands, 2, (), NamedTuple(), EnsembleSerial(), s, 3; progress = false)[2]
     @test scr(:ebe) == scr(:prior_mean)
     @test all(!iszero, scr(:ebe))
+
+    # The :ebe score is the Laplace marginal at the modes (#531), exact for this linear
+    # Gaussian model. The joint density alone grew without bound as ω → 0.
+    dm_re = fx_re_dm()
+    cache_re = NoLimits.build_ll_cache(dm_re; serialization = EnsembleSerial(), force_saveat = true)
+    θ_re = copy(NoLimits.get_θ0_untransformed(NoLimits.get_fixed(NoLimits.get_model(dm_re))))
+    for ω in (0.3, 1.0e-4)
+        θ_re.ω = ω
+        score = NoLimits._build_ebe_eta(dm_re, θ_re, cache_re)[2]
+        @test score ≈ NoLimits.laplace_marginal(dm_re, θ_re) rtol = 1.0e-6
+    end
+
+    # An interrupt in an EBE solve leaves the screen instead of scoring the candidate -Inf.
+    model_i = @Model begin
+        @covariates begin
+            t = Covariate()
+        end
+        @fixedEffects begin
+            a = RealNumber(0.2)
+            σ = RealNumber(0.5, scale = :log)
+        end
+        @randomEffects begin
+            η = RandomEffect(Normal(0.0, 0.5); column = :ID)
+        end
+        @formulas begin
+            y ~ Normal(_ms_intr_hook(a) + η, σ)
+        end
+    end
+    dm_i = DataModel(model_i, fx_re_df(); primary_id = :ID, time_col = :t)
+    cands_i = NoLimits._multistart_initials(
+        dm_i, NoLimits.Multistart(dists = (; a = Normal(0.0, 1.0)), n_draws_requested = 4, n_draws_used = 2)
+    )
+    _MS_INTR_CALLS[] = 0
+    _MS_INTR_ON[] = true
+    @test_throws InterruptException NoLimits._multistart_screen(
+        dm_i, cands_i, 2, (), NamedTuple(), EnsembleSerial(), :ebe, 3; progress = false
+    )
+    _MS_INTR_ON[] = false
+    @test _MS_INTR_CALLS[] == 1
 end
 
 # Post-processing used to throw a raw MethodError on a MultistartFitResult because only a

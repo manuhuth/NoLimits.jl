@@ -116,7 +116,7 @@ Only `NUTS` adapts its step size, so `n_adapt` applies to `NUTS` only. With `NUT
 The call `fit_model(dm, NoLimits.MCMC(...); ...)` accepts the following keyword arguments:
 
 - **`constants`** - Fixes selected fixed effects to known values on the natural scale, removing them from the sampled parameter set.
-- **`constants_re`** - For mixed-effects models, fixes specific random-effect levels to known values while the remaining levels continue to be sampled. Level existence and dimensionality are validated.
+- **`constants_re`** - For mixed-effects models, fixes specific random-effect levels to known values while the remaining levels continue to be sampled. Level existence and dimensionality are validated. A fixed level is conditioned on, as for the other estimators: it contributes the likelihood of its observations, and its random-effect prior density is not added to the posterior; only whether the fixed value lies in the support of the random-effect distribution is checked.
 - **`ode_args`, `ode_kwargs`** - Forwarded to ODE solvers used during likelihood evaluation.
 - **`serialization`** - Controls whether likelihood evaluation proceeds via `EnsembleSerial()` or `EnsembleThreads()`.
 - **`rng`** - Random number generator used for sampling.
@@ -260,6 +260,48 @@ diagnostics = get_diagnostics(res)
 There is no single optimized objective value: `get_objective(res)` returns the mean negative log posterior density over the post-warm-up draws (lower is better, as for the optimization methods; `NaN` if the sampler records no log-density), and `get_converged(res)` returns `missing`.
 
 The point estimate `get_params(res)` and the one reported by `summarize(res)` is the posterior mean. For chain-based UQ (`compute_uq(res; method = :chain)`), `get_uq_estimates(uq; scale = :transformed)` returns means of the transformed draws, which generally differ from the transform of the natural-scale means.
+
+## Structured Lie Covariance Blocks
+
+A `RealLiePSDMatrix` with `blocks` (more than one label) or `fix_eigenvalues` describes a set
+``S`` of positive-definite matrices of dimension ``d``, smaller than ``n(n+1)/2``: block-diagonal
+matrices, or matrices with pinned eigenvalues. `MCMC`, `VI` and `compute_uq(...; method = :mcmc_refit)`
+sample such a block on its ``d`` free coordinates ``z`` (the free log-eigenvalues, then the
+within-block rotation coefficients for the index pairs ``(i, j)``, ``i < j``, in lexicographic
+order), the same coordinates the optimizers use, so every draw lies in ``S``.
+
+The matrix prior ``p`` of the block (for example `InverseWishart`, a density with respect to
+Lebesgue measure on the ``n(n+1)/2`` distinct entries) is restricted to ``S``: the prior is ``p``
+on ``S``, normalized with respect to the ``d``-dimensional surface measure of ``S``. In the free
+coordinates its log-density is
+
+```math
+\log \pi(z) = \log p(\Sigma(z)) + \tfrac{1}{2} \log \det\big(J(z)^\top J(z)\big) - \log Z,
+\qquad J(z) = \frac{\partial\, \operatorname{vech} \Sigma(z)}{\partial z},
+```
+
+with a constant ``Z`` that is not computed. With `blocks` only, ``S`` is the set of
+block-diagonal matrices and the restricted prior is ``p`` conditioned on the cross-block entries
+being zero. For `InverseWishart(ν, Ψ)` with block-diagonal ``Ψ`` it is the product of independent
+`InverseWishart(ν + n - n_b, Ψ_b)` priors on the blocks of size ``n_b``. This is not the
+marginal of the dense prior, under which block ``b`` has `InverseWishart(ν - n + n_b, Ψ_b)`;
+choose ``ν`` accordingly. Unstructured blocks are sampled as before, as dense matrices from their
+prior.
+
+Turing draws ``z`` from ``N(z_0, I)``, with ``z_0`` the free coordinates of the block's initial
+value, and adds the difference between ``\log \pi`` and this density to the log density, so
+the target is exact. The default `MH()` sampler, which proposes from the prior, therefore proposes
+``z`` from ``N(z_0, I)``. A `theta_0_untransformed` start is mapped to ``z``.
+
+Outputs differ from a dense block:
+
+- The chain columns (and the `VI` draws) of the block are `name[1]`, ..., `name[d]` and hold
+  ``z``, instead of the matrix entries `name[i, j]`.
+- `get_params(res)` is the matrix ``\Sigma(\bar z)`` at the posterior mean ``\bar z`` of the free
+  coordinates.
+- With `calculate_se = true`, chain UQ and `:mcmc_refit` report the natural coordinates used by
+  Wald and profile UQ: the eigenvalue ``\exp(z_k)`` for a log-eigenvalue slot and the
+  coefficient ``z_k`` for a rotation slot; the transformed-scale draws are ``z``.
 
 ## Batch and Likelihood Weights
 

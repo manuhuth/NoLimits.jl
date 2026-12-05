@@ -41,9 +41,6 @@ end
 function _get_x_values(
         dm::DataModel, ind::Individual, obs_rows::Vector{Int}, x_axis_feature
     )
-    if get_de(get_model(dm)) !== nothing
-        return _time_values(dm, ind, obs_rows)
-    end
     if x_axis_feature === nothing
         return _time_values(dm, ind, obs_rows)
     end
@@ -468,50 +465,15 @@ function _fit_curve_from_cache(
     return (x_obs = x_obs, x_fit = x_fit[p], preds = preds[p])
 end
 
-function _pred_re_per_individual(dm::DataModel, θ::ComponentArray)
-    re_names = get_re_names(get_random(get_model(dm)))
-    isempty(re_names) &&
-        return fill(ComponentArray(NamedTuple()), length(get_individuals(dm)))
-
-    dists_builder = create_random_effect_distribution(get_random(get_model(dm)))
-    model_funs = get_model_funs(get_model(dm))
-    helpers = get_helper_funs(get_model(dm))
-
-    η_vec = Vector{ComponentArray}(undef, length(get_individuals(dm)))
-    for (i, ind) in enumerate(get_individuals(dm))
-        nt_pairs = Pair{Symbol, Any}[]
-        for re in re_names
-            dist = getproperty(
-                dists_builder(θ, get_const_cov(ind), model_funs, helpers), re
-            )
-            if dist isa Distributions.UnivariateDistribution
-                v = try
-                    Float64(Distributions.mean(dist))
-                catch
-                    0.0
-                end
-                push!(nt_pairs, re => v)
-            else
-                v = try
-                    Vector{Float64}(Distributions.mean(dist))
-                catch
-                    zeros(Float64, length(dist))
-                end
-                push!(nt_pairs, re => v)
-            end
-        end
-        η_vec[i] = ComponentArray(NamedTuple(nt_pairs))
-    end
-    return η_vec
-end
-
 # compute_shrinkage only warns per skipped random effect; report the first reason (#473).
 function _shrinkage_empty_reason(res::FitResult, dm, constants_re)
     dm_use = _get_dm(res, dm)
     constants_re_use = _res_constants_re(res, constants_re)
     for re in get_re_names(get_random(get_model(dm_use)))
         try
-            _re_level_values(dm_use, res, re; constants_re = constants_re_use)
+            _re_level_values(
+                dm_use, res, re; constants_re = constants_re_use, include_constants = false
+            )
         catch e
             return "No shrinkage values computed: random effect $(re) was skipped; $(sprint(showerror, e))"
         end
@@ -549,11 +511,14 @@ function _collect_series(
             )
         end
 
+        hmm_priors = Dict{Symbol, Any}()
         for (j, row) in enumerate(obs_rows)
             yj = _obs_component(y_series[j], marginal)
-            (yj === missing || !(yj isa Real)) && continue
-            y = Float64(yj)
-            isfinite(y) || continue
+            y_ok = yj !== missing && yj isa Real && isfinite(Float64(yj))
+            # IPRED of an HMM outcome is filtered on the preceding rows, so every row
+            # (also unobserved ones) passes through the filter
+            filter_hmm = !want_sigma
+            (y_ok || filter_hmm) || continue
 
             vary = _varying_at(dm, ind, j, row)
             η_row = _row_random_effects_at(dm, i, j, η_ind, rowwise_re; obs_only = true)
@@ -565,6 +530,10 @@ function _collect_series(
                     get_model(dm), θ, η_row, get_const_cov(ind), vary, sol_accessors
                 )
             dist = getproperty(obs_nt, obs_name)
+            filter_hmm &&
+                (dist = _apply_hmm_filter!(hmm_priors, obs_name, dist, y_series[j]))
+            y_ok || continue
+            y = Float64(yj)
             if marginal !== nothing
                 dist = _obs_marginals_or_throw(fn, obs_name, dist, n_marginals)[marginal]
             end

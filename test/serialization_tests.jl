@@ -96,6 +96,8 @@ end
     @test get_uq_estimates(u2) ≈ get_uq_estimates(u1)
     @test NoLimits.get_uq_vcov(u2) ≈ NoLimits.get_uq_vcov(u1)
     @test NoLimits.summarize(res2).method == :mle
+    # Profile UQ refuses a restored fit and says why, instead of claiming MLE is unsupported.
+    @test_throws r"ArgumentError: .*restored with load_fit" compute_uq(res2; method = :profile)
 
     res_extra = fit_model(dm, NoLimits.MLE(); extra_objective = θ -> 10 * θ.a^2)
     mktempdir() do dir

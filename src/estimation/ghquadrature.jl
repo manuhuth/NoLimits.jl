@@ -30,15 +30,16 @@ Approximates the batch marginal likelihood via
 
 where `{(zᵣ, Wᵣ)}` are Smolyak–Gauss-Hermite quadrature nodes/weights at the
 requested `level`.  The rule is *adaptive*.  When every random effect of a batch has
-support ℝ (`Normal`, `MvNormal`, `TDist`, normalizing flows, copulas with ℝ marginals),
-it solves for the empirical-Bayes mode of the batch, like `Laplace`, then centers and
-whitens the nodes there.  A batch with a bounded-support random effect (`LogNormal`,
-`Gamma`, `Beta`, `Weibull`, ...) gets the rule adaptive in the standard-normal reference
-space of the transport map: nodes centered at the mode of the integrand in that space
+support ℝ (`Normal`, `MvNormal`, `TDist`, copulas with ℝ marginals), it solves for the
+empirical-Bayes mode of the batch, like `Laplace`, then centers and whitens the nodes
+there.  A batch with a bounded-support random effect (`LogNormal`, `Gamma`, `Beta`,
+`Weibull`, ...) or a `NormalizingPlanarFlow` random effect gets the rule adaptive in the
+standard-normal reference space of the transport map (for a flow, the input space of
+the flow): nodes centered at the mode of the integrand in that space
 (warm-started from the empirical-Bayes mode) and scaled by its curvature there; it needs
 a higher `level` for the same accuracy.  The prior-centered transport-map rule is used
 only when that mode or curvature is not available.
-For ℝ-supported random effects `level = 1` is a single-node rule whose value is the
+For the mode-centered rule `level = 1` is a single-node rule whose value is the
 Laplace approximation; `Laplace()` computes it faster, so use `level ≥ 3` here.
 
 # Keyword Arguments
@@ -47,7 +48,8 @@ Laplace approximation; `Laplace()` computes it faster, so use `level ≥ 3` here
   transport-space rule for bounded REs needs the higher level), else 3; afterwards the
   marginal log-likelihood at the estimate is recomputed with the next finer rule
   (`2L + 1` nodes) and, while the two differ by more than 0.01 (whole data set), the fit is
-  refined from the estimate at the finer level (at most 4 refinements). Refinement applies
+  refined from the estimate at the finer level (at most 4 refinements; a warning is issued
+  when the last refined rule still misses the tolerance). Refinement applies
   to models whose random-effect batches are scalar (one random effect per batch). May also be:
   - `Int` (isotropic): same level for all RE groups.
   - `NamedTuple` (anisotropic): per-RE-group level, e.g.
@@ -192,7 +194,7 @@ function GHQuadrature(;
     optim_kwargs === nothing &&
         (optim_kwargs = _outer_default_optim_kwargs(optimizer, NamedTuple()))
     return GHQuadrature(
-        level, optimizer, _as_namedtuple(optim_kwargs), _normalize_adtype(adtype), inner, ms, lb, ub,
+        level, optimizer, _optim_kwargs_nt("GHQuadrature", optim_kwargs), _normalize_adtype(adtype), inner, ms, lb, ub,
         ignore_model_bounds, precondition, :all
     )
 end
@@ -217,8 +219,10 @@ Evaluate the batch marginal log-likelihood using the sparse grid at `level`.
   mentioned default to level 1.  The batch grid is the tensor product of
   per-RE-group Smolyak grids.
 - `b_star`: precomputed empirical-Bayes mode for this batch (adaptive
-  quadrature).  `nothing` solves for it here; pass a warm-started mode when the
-  caller already runs an EBE pass over all batches.
+  quadrature).  `nothing` solves for it here, with the inner solver given by
+  `inner` (`_ghq_inner_kwargs` of the method; the hard-coded LBFGS default when
+  empty); pass a warm-started mode when the caller already runs an EBE pass over
+  all batches.
 
 For batches with `n_b == 0` (all RE are constant), returns the sum of
 individual conditional log-likelihoods directly.
@@ -232,7 +236,7 @@ function _ghq_batch_ll(
         level,   # Int, NamedTuple or :auto
         b_star = nothing,
         H_star = nothing;   # exact ∇²_b log f at b_star (Float64 θ), when known
-        fallback::Bool = true
+        fallback::Bool = true, inner::NamedTuple = NamedTuple()
     )
     level === :auto && (level = _ghq_auto_level(dm, info))
     T = eltype(θu_re)
@@ -248,7 +252,7 @@ function _ghq_batch_ll(
         end
         const_ll = _const_re_prior_logf(dm, info, θu_re, const_cache, ll_cache)
         !isfinite(const_ll) && return T(-Inf)
-        return total + T(const_ll)
+        return convert(T, total + T(const_ll))::T
     end
 
     # Select grid: isotropic (Int) or anisotropic (NamedTuple)
@@ -263,31 +267,59 @@ function _ghq_batch_ll(
     # as invalid parameter regions and return -Inf, as the Laplace path does.
     re_measure = try
         m = build_re_measure_from_batch(info, θu_re, const_cache, dm, ll_cache)
-        mc = _ghq_adaptive_measure(dm, info, θu_re, const_cache, ll_cache, m, b_star, H_star)
+        mc = _ghq_adaptive_measure(
+            dm, info, θu_re, const_cache, ll_cache, m, b_star, H_star; inner = inner
+        )
         mc === nothing ? m : mc
     catch e
         _is_numeric_error(e) && return T(-Inf)
         rethrow(e)
     end
+    return _ghq_measure_ll(
+        dm, info, θu_re, re_measure, sgrid, const_cache, ll_cache, fallback
+    )::T
+end
+
+# Function barrier (#515): the measure is one of several types (prior-centered or adaptive),
+# so everything after its construction runs here with all types known.
+function _ghq_measure_ll(
+        dm::DataModel, info::REBatchInfo, θu_re::ComponentArray, re_measure::AbstractREMeasure,
+        sgrid, const_cache::REConstantsCache, ll_cache::_LLCache, fallback::Bool
+    )
+    T = eltype(θu_re)
     # A negative signed Smolyak sum falls back to the level-1 rule inside batch_loglik_ghq.
     ghq_ll = batch_loglik_ghq(
         dm, info, θu_re, re_measure, sgrid, const_cache, ll_cache; fallback = fallback
     )
     const_ll = _const_re_prior_logf(dm, info, θu_re, const_cache, ll_cache)
     (!isfinite(ghq_ll) || !isfinite(const_ll)) && return T(-Inf)
-    return ghq_ll + T(const_ll)
+    return convert(T, ghq_ll + T(const_ll))::T
 end
 
-# Empirical-Bayes mode of one batch, standalone (own single-slot EBE cache, cold start).
+# Empirical-Bayes mode of one batch, standalone (own single-slot EBE cache, cold start),
+# with the inner solver keywords `inner` (see `_ghq_inner_kwargs`).
 function _ghq_bstar_batch(
         dm::DataModel, info::REBatchInfo, θ_val::ComponentArray,
-        const_cache::REConstantsCache, ll_cache::_LLCache
+        const_cache::REConstantsCache, ll_cache::_LLCache; inner::NamedTuple = NamedTuple()
     )
     cache = _init_laplace_eval_cache(1, Float64)
-    _laplace_compute_bstar_batch!(cache, 1, dm, info, θ_val, const_cache, ll_cache)
+    _laplace_compute_bstar_batch!(cache, 1, dm, info, θ_val, const_cache, ll_cache; inner...)
     b = cache.bstar_cache.b_star[1]
     return isempty(b) ? nothing : b
 end
+
+# The inner-solve keywords of `_laplace_compute_bstar_batch!` that a GHQuadrature fit uses
+# (its `inner_optimizer`, `inner_kwargs`, tolerances and multistart), for the evaluations
+# that solve the EB modes per batch (log-likelihood, Wald, profile, dev API; #529).
+function _ghq_inner_kwargs(method::GHQuadrature, dm::DataModel)
+    io = _resolve_inner_options(method.inner, dm)
+    return (;
+        optimizer = io.optimizer, optim_kwargs = io.kwargs, adtype = io.adtype,
+        grad_tol = io.grad_tol, multistart = _resolve_multistart_options(method.multistart, io),
+    )
+end
+# A fit loaded from disk keeps no method options: the defaults of `_laplace_compute_bstar_batch!`.
+_ghq_inner_kwargs(::Any, ::DataModel) = NamedTuple()
 
 """
     _ghq_adaptive_measure(dm, info, θu_re, const_cache, ll_cache, prior_measure, b_star)
@@ -310,14 +342,16 @@ mode/curvature is unavailable.
 function _ghq_adaptive_measure(
         dm::DataModel, info::REBatchInfo,
         θu_re::ComponentArray, const_cache::REConstantsCache, ll_cache::_LLCache,
-        prior_measure::AbstractREMeasure, b_star, H_star = nothing
+        prior_measure::AbstractREMeasure, b_star, H_star = nothing;
+        inner::NamedTuple = NamedTuple()
     )
     # The center and scale are found at Float64 θ; under ForwardDiff they are then lifted
     # to the outer Duals (`_ghq_lift_mode`), so the gradient is that of the rule's value.
     if prior_measure isa CompositeRE && !prior_measure.unbounded
         θ_val = _laplace_floatize(θu_re)
         # Warm start from the EB mode as in the fit; a cold start at u = 0 can miss the mode.
-        b = b_star === nothing ? _ghq_bstar_batch(dm, info, θ_val, const_cache, ll_cache) : b_star
+        b = b_star === nothing ?
+            _ghq_bstar_batch(dm, info, θ_val, const_cache, ll_cache; inner = inner) : b_star
         mt = build_adaptive_transport_measure(
             prior_measure, dm, info, θ_val, const_cache, ll_cache; b_star = b
         )
@@ -333,7 +367,7 @@ function _ghq_adaptive_measure(
     # `θ_prior` keeps the RE-prior term of the correction differentiable in θ.
     θ_val = _laplace_floatize(θu_re)
     b = b_star === nothing ?
-        _ghq_bstar_batch(dm, info, θ_val, const_cache, ll_cache) : b_star
+        _ghq_bstar_batch(dm, info, θ_val, const_cache, ll_cache; inner = inner) : b_star
     (b === nothing || length(b) != get_n_b(info)) && return nothing
     mc = build_centered_re_measure(
         b, info, 1, θ_val, const_cache, dm, ll_cache;
@@ -658,6 +692,7 @@ function _fit_model_scalar(
         fe, free_names, θ0_free_t, method.optimizer, method.lb, method.ub, constants;
         ignore_model_bounds = method.ignore_model_bounds, method_label = "GHQuadrature"
     )
+    fit_bounds = _fit_bounds_by_name(fe, free_names, lb, ub, use_bounds, method.ignore_model_bounds)
 
     z0 = _z_from_θt(θ0_init)
     # Start repair (as in Laplace/SAEM): a start with a non-finite objective (e.g. an RE
@@ -785,7 +820,8 @@ function _fit_model_scalar(
     )
     return FitResult(
         method, result, summary, diagnostics,
-        store_data_model ? dm : nothing, args, fit_kwargs
+        store_data_model ? dm : nothing, args,
+        _with_data_fingerprint(merge(fit_kwargs, (; fit_bounds = fit_bounds)), dm, store_data_model)
     )
 end
 
@@ -868,7 +904,8 @@ function _ghq_fit_auto(
     maxdim = maximum((get_n_b(info) for info in infos); init = 0)
     maxdim == 1 || return res
     ode = (ode_args = get(kwargs, :ode_args, ()), ode_kwargs = get(kwargs, :ode_kwargs, NamedTuple()))
-    for _ in 1:_GHQ_AUTO_MAX_REFINE
+    # one comparison more than refinements, so the last refined rule is checked as well
+    for k in 0:_GHQ_AUTO_MAX_REFINE
         L, L2 = m.level, _ghq_next_level(m.level, maxdim)
         maximum(info -> get_n_b(info) == 0 ? 0 : _batch_grid_bound(dm, info, L2), infos) >
             _GHQ_AUTO_MAX_NODES && break
@@ -877,6 +914,14 @@ function _ghq_fit_auto(
         ll2 = ghq_marginal(dm, θ̂; level = L2, constants_re = constants_re, ode...)
         (isfinite(ll1) && isfinite(ll2)) || break
         abs(ll2 - ll1) <= _GHQ_AUTO_TOL && break
+        if k == _GHQ_AUTO_MAX_REFINE
+            @warn "GHQuadrature: level = :auto stopped after $_GHQ_AUTO_MAX_REFINE " *
+                "refinements; at the estimate the marginal log-likelihood is " *
+                "$(round(ll1; sigdigits = 8)) at level $L and $(round(ll2; sigdigits = 8)) at " *
+                "level $L2, which differ by more than $_GHQ_AUTO_TOL. Pass a larger `level` " *
+                "explicitly for a more accurate fit."
+            break
+        end
         m = GHQuadrature(
             L2, method.optimizer, method.optim_kwargs, method.adtype, method.inner,
             method.multistart, method.lb, method.ub, method.ignore_model_bounds,
@@ -896,6 +941,14 @@ function _fit_model(
         dm::DataModel, method::GHQuadrature, args...;
         theta_0_untransformed::Union{Nothing, ComponentArray} = nothing,
         kwargs...
+    )
+    # Enzyme cannot differentiate the objective (threaded batches, ForwardDiff-lifted
+    # node placement); fail here instead of with an internal compiler error.
+    method.adtype isa Optimization.AutoEnzyme && throw(
+        ArgumentError(
+            "GHQuadrature does not support adtype = AutoEnzyme(): its node placement is " *
+                "differentiated with ForwardDiff. Use AutoForwardDiff() (the default) or AutoFiniteDiff()."
+        )
     )
     level = method.level
     level === :auto && return _ghq_fit_auto(

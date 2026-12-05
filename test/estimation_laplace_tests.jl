@@ -175,10 +175,10 @@ end
 # b* needs its implicit derivative db*/dθ) vs central differences of the Float64 gradient. With
 # h = 1e-4 and the inner mode solved to 1e-10 the FD error is ~1e-6 relative (observed).
 struct _GradJacTag end
-function _grad_jacobian_matches_fd(method, dm; rtol = 1.0e-4)
+function _grad_jacobian_matches_fd(method, dm; rtol = 1.0e-4, kw...)
     θ0 = get_θ0_untransformed(NoLimits.get_model(dm).fixed.fixed) .* 1.05
     ax, x0 = getaxes(θ0), collect(θ0)
-    gf(x) = collect(NoLimits.objective_and_gradient(method, dm, ComponentArray(x, ax))[2])
+    gf(x) = collect(NoLimits.objective_and_gradient(method, dm, ComponentArray(x, ax); kw...)[2])
     # one tag for every call, so the Dual path compiles once per DataModel
     cfg = ForwardDiff.JacobianConfig(gf, x0, ForwardDiff.Chunk(x0), ForwardDiff.Tag(_GradJacTag(), Float64))
     r = ForwardDiff.jacobian!(ForwardDiff.DiffResults.JacobianResult(x0), gf, x0, cfg, Val(false))
@@ -242,6 +242,29 @@ end
     _grad_jacobian_matches_fd(NoLimits.Laplace(), dm)
     _grad_jacobian_matches_fd(NoLimits.FOCEI(), dm)
     _grad_jacobian_matches_fd(NoLimits.Laplace(), fx_ode_dm())
+    # Under the outer pass the modes and the per-batch b-gradient cache stay Float64: an inner
+    # optimizer without a gradient residual checks convergence through that cache, and a
+    # rescue warm-starts the objective's solve from its stored modes (#538)
+    _grad_jacobian_matches_fd(
+        NoLimits.Laplace(inner_optimizer = NLopt.LN_NELDERMEAD(), inner_kwargs = (; reltol = 1.0e-12)),
+        dm; rtol = 1.0e-3
+    )
+    _grad_jacobian_matches_fd(
+        NoLimits.Laplace(), dm; rescue = NoLimits.EBERescueOptions(true, 4, 2, 1, 1.0e-6, :lhs)
+    )
+    # a Dual-typed cache (still built by `_compute_bstars` at a Dual θ) returns the Float64
+    # gradient, also on a cache hit
+    let θ = get_θ0_untransformed(NoLimits.get_model(dm).fixed.fixed), b = [0.1, -0.2]
+        _, infos, cc = NoLimits.build_re_batch_infos(dm, NamedTuple())
+        llc = NoLimits.build_likelihood_cache(dm; force_saveat = true)
+        ref = ForwardDiff.gradient(NoLimits._LaplaceLogfBatch(dm, infos[1], θ, cc, llc), b)
+        c = NoLimits._init_laplace_eval_cache(length(infos), ForwardDiff.Dual{Nothing, Float64, 1})
+        for _ in 1:2   # the second call is a cache hit
+            g, _ = NoLimits._laplace_gradb_cached!(c, 1, dm, infos[1], θ, cc, llc, b)
+            @test g isa Vector{Float64}
+            @test g ≈ ref rtol = 1.0e-12
+        end
+    end
 end
 
 @testset "Laplace batching with constant RE levels" begin
@@ -940,10 +963,26 @@ end
         @test_throws ArgumentError M(; multistart_grad_tol = NaN)
         @test_throws ArgumentError M(; multistart_grad_tol = -1.0)
         @test M(; multistart_n = 0) isa M
+        # only an explicit k must be <= n; the default 10 is capped by the inner multistart
+        @test M(; multistart_n = 4) isa M
+        @test M(; multistart_n = 4).multistart.k == 10
+        # jitter keywords of any real type
+        @test M(; jitter = 0).hessian.jitter === 0.0
+        @test M(; jitter_growth = 2, jitter_scale = 1 // 1000).hessian.growth === 2.0
     end
+    @test NoLimits.FOCE(; multistart_n = 4) isa NoLimits.FOCEI
+    @test NoLimits.FOCE(; jitter = 0).hessian.jitter === 0.0
+    @test_throws "FOCE: multistart_k" NoLimits.FOCE(; multistart_n = 4, multistart_k = 5)
     @test_throws ErrorException NoLimits.AcceptedWarmStarts(; multistart_every = 2.5)
     @test_throws ErrorException NoLimits.AcceptedWarmStarts(; multistart_every = true)
     @test NoLimits.AcceptedWarmStarts(; multistart_every = 2).multistart_every == 2
     @test_throws ErrorException NoLimits.FOCEI(; jitter = -1.0)
     @test_throws ErrorException NoLimits.FOCEI(; max_tries = 0)
+    # integer jitter options next to the Float64 defaults
+    for M in (NoLimits.Laplace, NoLimits.FOCEI)
+        h = M(; jitter = 1, jitter_growth = 10).hessian
+        @test h.jitter === 1.0
+        @test h.growth === 10.0
+        @test h.scale_factor === 1.0e-6
+    end
 end

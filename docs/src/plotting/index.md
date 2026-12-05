@@ -203,7 +203,7 @@ p_compare
 
 Beyond comparing objective values, it is informative to examine how fixed-effect estimates vary across top-ranked multistart runs. `plot_multistart_fixed_effect_variability` displays this variation as z-scores in a single panel, providing a concise summary of parameter stability across optimization restarts.
 
-By default it plots blocks with `calculate_se=true` on the natural scale (`scale=:untransformed`) using `mode=:points` (all values from the top-`k_best` runs); `mode=:quantiles` shows quantile summaries instead, and `include_parameters`/`exclude_parameters` select specific blocks by name. See the [Plotting and Diagnostics](../api/plotting.md) API reference for the full argument list.
+By default it plots blocks with `calculate_se=true` on the natural scale (`scale=:untransformed`) using `mode=:points` (all values from the top-`k_best` runs); `mode=:quantiles` shows quantile summaries instead. `include_parameters` adds blocks or components that are not plotted by default (`calculate_se=false`), and `exclude_parameters` removes blocks or components from the selection. See the [Plotting and Diagnostics](../api/plotting.md) API reference for the full argument list.
 
 ```@example plotting_overview
 p_ms_var_points = plot_multistart_fixed_effect_variability(
@@ -220,7 +220,6 @@ p_ms_var_quant = plot_multistart_fixed_effect_variability(
     k_best=3,
     mode=:quantiles,
     quantiles=[0.1, 0.5, 0.9],
-    include_parameters=[:σ],
 )
 p_ms_var_quant
 ```
@@ -262,7 +261,7 @@ p_vpc = plot_vpc(res; n_simulations=20, percentiles=[5, 50, 95])
 p_vpc
 ```
 
-`n_simulations` sets the number of simulated datasets used to build the predictive envelopes, and `percentiles` selects the envelope quantiles (here the 5th, 50th, and 95th); see the API reference for the remaining keywords. Colour distinguishes observed from simulated summaries, and line style distinguishes the percentiles: the median is solid and the outer percentiles are dashed, with one legend entry per pair (`sim median`, `sim 5–95%`, and likewise for the observed lines).
+`n_simulations` sets the number of simulated datasets used to build the predictive envelopes, and `percentiles` selects the envelope quantiles (here the 5th, 50th, and 95th); see the API reference for the remaining keywords. By default the observed and the simulated percentiles are computed in the same bins of the x axis; with `bandwidth` both are smoothed with a Gaussian kernel instead. Colour distinguishes observed from simulated summaries, and line style distinguishes the percentiles: the median is solid and the outer percentiles are dashed, with one legend entry per pair (`sim median`, `sim 5–95%`, and likewise for the observed lines).
 
 ## Random-effects distribution diagnostic
 

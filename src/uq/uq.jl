@@ -8,7 +8,7 @@ using Random
 Routing trait telling `compute_uq` which Wald backend a fitting method uses: `:wald_no_re`
 (fixed-effects Hessian) or `:wald_re` (random-effects Laplace-marginal Hessian); `:none`
 (the default) means no built-in Wald UQ. A custom method embedded through `fit_method` opts
-into Wald/profile intervals by defining, for example,
+into Wald intervals by defining, for example,
 `NoLimits.uq_family(::MyMethod) = :wald_re`. A `:wald_re` method's covariance is built from
 the Laplace marginal at the estimate (override the approximation with the `re_approx_method`
 keyword of `compute_uq`). This lets a custom estimator keep its own method type and still
@@ -80,16 +80,20 @@ Four backends are supported:
   re-solved at every evaluation; `:forwarddiff` is an `ArgumentError` there, since AD of that
   objective holds the modes fixed.
 - `fd_abs_step`, `fd_rel_step`, `fd_max_tries`: finite-difference Hessian settings.
-- `n_draws::Int = 2000`: number of Gaussian draws generated for Wald UQ, and the default
-  draw count for the chain/VI backend.
+- `n_draws::Int = 2000`: number of Gaussian draws generated for Wald UQ, and the number of
+  posterior samples drawn from a VI fit when `mcmc_draws` is not set. Chain UQ of an MCMC
+  fit (and `:mcmc_refit`) uses every post-warm-up draw unless `mcmc_draws` is set.
 - `mcmc_warmup`, `mcmc_draws`: chain-draw settings. For MCMC, warm-up and draw count;
   for VI, `mcmc_draws` is the posterior sample count (`mcmc_warmup` ignored).
 - `constants`, `constants_re`, `penalty`, `ode_args`, `ode_kwargs`, `serialization`:
   forwarded to objective evaluations (default: inherit from the source fit result).
+  `constants` and `penalty` are checked as in `fit_model` (names, shapes, domains,
+  weights); invalid values raise an `ArgumentError`.
 - `profile_method`, `profile_scan_width`, `profile_local_alg`, `profile_max_iter`,
   `profile_ftol_abs`, `profile_kwargs`: LikelihoodProfiler.jl profile-likelihood settings.
   `profile_scan_width = nothing` (default) scans per coordinate the larger of 3.0 and ten
-  conditional standard errors from the diagonal curvature, in transformed units.
+  marginal standard errors from a finite-difference Hessian (conditional standard errors from
+  the diagonal curvature when that Hessian is not positive definite), in transformed units.
 - `profile_scan_tol`, `profile_loss_tol`: deprecated and ignored. They were CICO scan
   tolerances of the LikelihoodProfiler 0.x backend and have no 1.x equivalent; passing
   either warns.
@@ -178,7 +182,7 @@ function compute_uq(
         fd_rel_step = fd_rel_step, fd_max_tries = fd_max_tries,
         mcmc_warmup = mcmc_warmup, mcmc_draws = mcmc_draws, constants = constants,
         profile_max_iter = profile_max_iter, profile_ftol_abs = profile_ftol_abs,
-        profile_scan_width = profile_scan_width
+        profile_scan_width = profile_scan_width, penalty = penalty
     )
 
     backend = if method == :auto

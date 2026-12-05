@@ -58,8 +58,9 @@ Base.length(c::_SharedCache) = length(_cache_snapshot(c))
 
 # Public tabular inputs accept any Tables.jl table (CSV.File, column NamedTuple, an R
 # data.frame through JuliaConnectoR, ...). Non-tables pass through so the existing
-# schema validation still reports them.
-_as_dataframe(df::DataFrames.DataFrame) = df
+# schema validation still reports them. A DataFrame is copied so later in-place edits of
+# the caller's frame cannot reach a stored DataModel (parts of it are re-read lazily).
+_as_dataframe(df::DataFrames.DataFrame) = copy(df)
 _as_dataframe(x) = DataFrames.Tables.istable(x) ? DataFrames.DataFrame(x) : x
 
 # Same idea for the NamedTuple-shaped options: a Python dict arrives as a `PyDict`
@@ -75,6 +76,15 @@ function _as_namedtuple(d::AbstractDict)
     return (; (Symbol(String(k)) => _as_namedtuple(v) for (k, v) in Base.pairs(d))...)
 end
 @inline _as_namedtuple(x) = x   # nothing, ComponentArrays, ... pass through
+
+# Estimator constructors normalise `optim_kwargs` here, so a non-NamedTuple value fails at
+# construction instead of deep inside the fit (#533).
+function _optim_kwargs_nt(method::String, optim_kwargs)
+    kw = _as_namedtuple(optim_kwargs)
+    kw isa NamedTuple ||
+        throw(ArgumentError("$(method): optim_kwargs must be a NamedTuple (or a Dict with Symbol or String keys). Got a value of type $(typeof(optim_kwargs))."))
+    return kw
+end
 
 """
     rowsoftmax(L::AbstractMatrix) -> AbstractMatrix

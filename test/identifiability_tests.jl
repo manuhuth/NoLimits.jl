@@ -74,6 +74,39 @@ using Distributions
     @test rep_s.settings.raw_condition_number > 1.0e10
     @test rep_s.locally_identifiable
     @test rep_s.rank == 2
+    @test rep_s.settings.stationary && rep_s.settings.information === :hessian
+    @test rep_s.positive_definite
+
+    # Away from a stationary point the verdict uses the score outer product, with a
+    # warning (#516).
+    rep_w = @test_logs (:warn, r"not a stationary point.*outer product") identifiability_report(
+        dm; method = :mle, at = :start
+    )
+    @test rep_w.settings.information === :score_outer_product
+    @test !rep_w.settings.stationary
+    @test rep_w.locally_identifiable
+
+    # Invalid options raise an ArgumentError naming the option (#507).
+    argmsg(f) =
+    try
+        f()
+        ""
+    catch err
+        err isa ArgumentError ? err.msg : "not an ArgumentError: $(typeof(err))"
+    end
+    θ_bad = copy(NoLimits.get_params(res; scale = :untransformed))
+    θ_bad.σ = -0.3
+    @test occursin("σ", argmsg(() -> identifiability_report(dm; at = θ_bad)))
+    @test occursin("qq", argmsg(() -> identifiability_report(dm; penalty = (; qq = 1.0))))
+    @test occursin("σ", argmsg(() -> identifiability_report(dm; constants = (; σ = -1.0))))
+    @test occursin("qq", argmsg(() -> identifiability_report(res; constants = (; qq = 1.0))))
+    @test occursin(
+        "fd_abs_step",
+        argmsg(() -> identifiability_report(res; hessian_backend = :fd_gradient, fd_abs_step = 0.0, fd_rel_step = 0.0))
+    )
+    @test occursin("σ", argmsg(() -> compute_uq(res; constants = (; σ = -2.0), n_draws = 5)))
+    @test occursin("qq", argmsg(() -> compute_uq(res; penalty = (; qq = 1.0), n_draws = 5)))
+    @test occursin("qq", argmsg(() -> compute_uq(res; constants = (; qq = 1.0), n_draws = 5)))
 end
 
 @testset "identifiability_report for Laplace includes RE information" begin
@@ -126,6 +159,12 @@ end
     @test any(info -> info.n_latent > 0, rep.random_effect_information)
     @test rep.rank <= length(rep.free_parameters)
     @test all(info -> info.rank <= info.n_latent, rep.random_effect_information)
+    # One observation per batch: only ω^2 + σ^2 is identified. At the start the Hessian has
+    # full rank; the per-batch score outer product does not (#516).
+    @test rep.settings.information === :score_outer_product
+    @test !rep.locally_identifiable
+    @test rep.nullity == 1
+    @test only(rep.null_directions).loadings.a < 1.0e-6
 end
 
 @testset "identifiability_report for FOCEI uses the FOCEI objective" begin
@@ -163,7 +202,8 @@ end
     @test abs(objs[1] - objs[2]) > 1.0e-6
 
     res = fit_model(dm, NoLimits.FOCEI(; optim_kwargs = (maxiters = 2,)); serialization = ser)
-    rep = @test_logs min_level = Base.CoreLogging.Warn identifiability_report(
+    # the 2-iteration fit is not a stationary point (#516)
+    rep = @test_logs (:warn, r"not a stationary point") min_level = Base.CoreLogging.Warn identifiability_report(
         res; hessian_backend = :fd_gradient
     )
     @test rep.method === :focei

@@ -240,6 +240,26 @@ let
         @test occursin("constants.β contains a non-finite", err.msg)
         @test fit_model(dm, m; constants = (β = [0.2, -0.1],)) isa FitResult
     end
+
+    # a wrongly shaped lb/ub or start entry names the option and the parameter
+    @testset "lb/ub and start entry shapes" begin
+        m(; kw...) = NoLimits.MLE(; optim_kwargs = (; iterations = 2), kw...)
+        for (lb, ub) in (((; β = -9.0), nothing), (nothing, (; β = [9.0, 9.0, 9.0])), (ComponentArray(β = -9.0), nothing))
+            opt = lb === nothing ? "ub" : "lb"
+            @test_throws "$(opt) entry for `β` has" fit_model(dm, m(lb = lb, ub = ub))
+        end
+        @test fit_model(dm, m(lb = (; β = [-9.0, -9.0]))) isa FitResult
+        for bad in ((; β = [0.1]), (; σ = [0.1, 0.2]), (; σ = "x"))
+            @test_throws "theta_0_untransformed.$(first(keys(bad))) must be" fit_model(
+                dm, m(); theta_0_untransformed = bad
+            )
+        end
+        @test fit_model(dm, m(); theta_0_untransformed = (; β = (0.1, 0.2))) isa FitResult
+        # without the declared-bound check the :log domain still names the parameter
+        @test_throws "Value of σ in theta_0_untransformed is -1.0; scale :log" fit_model(
+            dm, m(ignore_model_bounds = true); theta_0_untransformed = (; σ = -1.0)
+        )
+    end
 end
 
 let
@@ -273,6 +293,29 @@ let
             θu = NoLimits.get_params(res; scale = :untransformed)
             @test θu.σ >= 0.3
         end
+    end
+
+    # ignore_model_bounds drops the declared σ bound also for the coordinates a partial
+    # lb/ub leaves out, and box-requiring optimizers do not intersect with it
+    @testset "ignore_model_bounds with partial lb/ub" begin
+        fe = NoLimits.get_fixed(NoLimits.get_model(dm))
+        θ0t = NoLimits.get_θ0_transformed(fe)
+        rb(lb, ub; opt = OptimizationOptimJL.LBFGS(), ignore = true) = NoLimits.resolve_optimizer_bounds(
+            fe, [:a, :σ], θ0t, opt, lb, ub, NamedTuple(); ignore_model_bounds = ignore
+        )
+        for (lb_in, ub_in) in ((nothing, (; a = 5.0)), ((; a = -5.0), nothing), (nothing, [5.0, 5.0]))
+            lb, _ = rb(lb_in, ub_in)
+            @test lb[2] == -Inf
+        end
+        @test rb(nothing, (; a = 5.0); ignore = false)[1][2] == 0.3
+        lb, ub = rb([-1.0, -1.0], [1.0, 1.0]; opt = OptimizationOptimJL.ParticleSwarm())
+        @test lb == [-1.0, -1.0] && ub == [1.0, 1.0]
+        # a start outside the ignored declared bound is accepted, by name and in any order
+        m_ign = NoLimits.MLE(ignore_model_bounds = true, optim_kwargs = (; iterations = 2))
+        @test fit_model(dm, m_ign; theta_0_untransformed = (; σ = 0.2)) isa FitResult
+        @test_throws "Value σ in theta_0_untransformed is 0.2, outside its declared bounds" fit_model(
+            dm, NoLimits.MLE(); theta_0_untransformed = ComponentArray(σ = 0.2, a = 0.1)
+        )
     end
 
     # a constant outside the declared bounds is used, with a warning (#465)
@@ -330,6 +373,11 @@ end
     θu0 = NoLimits.get_params(res_no_penalty; scale = :untransformed)
     θu = NoLimits.get_params(res; scale = :untransformed)
     @test abs(θu.a) ≤ abs(θu0.a)
+
+    # a non-finite extra_objective at the start is named, not blamed on the prior
+    for (_, m) in MLE_MAP_METHODS, v in (NaN, Inf, -Inf)
+        @test_throws "extra_objective returned $(v)" fit_model(dm, m; extra_objective = θ -> v)
+    end
 end
 
 @testset "MLE penalty mimics Normal prior" begin
@@ -621,6 +669,10 @@ end
         dm, NoLimits.MLE();
         theta_0_untransformed = ComponentArray(a = Inf, s = 0.3)
     )
+    # a start in another order is matched to the declared bounds by name
+    res_perm = fit_model(dm, NoLimits.MLE(); theta_0_untransformed = ComponentArray(s = 0.4, a = 1.2))
+    @test NoLimits.get_params(res_perm; scale = :untransformed).a ≈
+        NoLimits.get_params(res; scale = :untransformed).a rtol = 1.0e-4
 
     # A non-finite objective is never reported as converged (#208/#209/#214/#215).
     summ = NoLimits.FitSummary(Inf, true, NoLimits.get_params(res), nothing)
@@ -946,6 +998,11 @@ end
     @test_throws r"not ForwardDiff-differentiable" NoLimits._probe_forwarddiff_objective(
         obj_threaded, Optimization.AutoForwardDiff(), [0.5], NoLimits.MLE()
     )
+    # A wrong arity or a non-callable object is not blamed on the Dual argument.
+    dual = NoLimits.ForwardDiff.Dual(1.0, 1.0)
+    @test NoLimits._is_forwarddiff_dual_methoderror(MethodError(Float64, (dual,)))
+    @test !NoLimits._is_forwarddiff_dual_methoderror(MethodError((x, y) -> x, (dual, 2.0, 3.0)))
+    @test !NoLimits._is_forwarddiff_dual_methoderror(MethodError(Normal(), (dual,)))
 
     res = fit_model(
         dm,

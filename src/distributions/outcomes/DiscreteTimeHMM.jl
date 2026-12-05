@@ -76,7 +76,7 @@ Returns a normalized probability vector of length `n_states`.
 """
 function probabilities_hidden_states(hmm::DiscreteTimeDiscreteStatesHMM)
     # Propagate one discrete step from the provided prior state probabilities.
-    p = transpose(hmm.transition_matrix) * hmm.initial_dist.p
+    p = _hmm_propagate_dt(hmm.transition_matrix, hmm.initial_dist.p)
     return p ./ sum(p)
 end
 
@@ -88,7 +88,7 @@ Compute posterior probabilities of hidden states given observation `y`.
 function posterior_hidden_states(hmm::DiscreteTimeDiscreteStatesHMM, y::Real)
     # Per-state steps fused into tuples; normalized in log space (runs once per
     # row in the HMM forward filter).
-    p = transpose(hmm.transition_matrix) * hmm.initial_dist.p
+    p = _hmm_propagate_dt(hmm.transition_matrix, hmm.initial_dist.p)
     s = sum(p)
     dists = hmm.emission_dists
     pt = _hmm_probs_tuple(p, dists)
@@ -105,7 +105,7 @@ end
 function Distributions.logpdf(hmm::DiscreteTimeDiscreteStatesHMM, y::Real)
     # Tuple-fused twin of the former vector pipeline (see posterior_hidden_states):
     # the propagation matvec is the only remaining allocation per call.
-    p = transpose(hmm.transition_matrix) * hmm.initial_dist.p
+    p = _hmm_propagate_dt(hmm.transition_matrix, hmm.initial_dist.p)
     s = sum(p)
     dists = hmm.emission_dists
     pt = _hmm_probs_tuple(p, dists)
@@ -117,7 +117,7 @@ end
 # likelihood and the posterior, and the per-state log weights between both; values
 # equal calling `logpdf`/`posterior_hidden_states` above.
 function _hmm_logpdf_and_posterior(hmm::DiscreteTimeDiscreteStatesHMM, y::Real)
-    p = transpose(hmm.transition_matrix) * hmm.initial_dist.p
+    p = _hmm_propagate_dt(hmm.transition_matrix, hmm.initial_dist.p)
     s = sum(p)
     dists = hmm.emission_dists
     pt = _hmm_probs_tuple(p, dists)

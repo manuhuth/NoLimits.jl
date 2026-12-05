@@ -16,7 +16,8 @@ Used as an observation distribution in `@formulas` blocks.
 
 # Arguments
 - `transition_matrix::AbstractMatrix{<:Real}`: rate matrix (generator) of shape
-  `(n_states, n_states)`. Off-diagonal entries must be non-negative; each row must sum to zero.
+  `(n_states, n_states)`. Off-diagonal entries must be non-negative; each row must sum to zero
+  within `1e-8` times its largest absolute entry.
 - `initial_dist::Distributions.Categorical`: prior over states at the **previous** observation
   time. (Same convention as CT-HMM variants.)
 - `Δt::Real`: time elapsed since the previous observation.
