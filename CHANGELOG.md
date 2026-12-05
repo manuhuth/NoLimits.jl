@@ -67,6 +67,14 @@ This release changes the plotting API without deprecation paths:
   site-level effect) no longer fails with a `BoundsError` in the final EBE pass (#540). The
   last E-step draws used as EBE multistart candidates are mapped onto the batches of that
   pass, which pins the annealed levels and so splits the SAEM batches.
+- `SAEM` `anneal_to_fixed` ends at the new keyword `anneal_iters` (default `maxiters ÷ 2`)
+  and keeps the final SD afterwards (#540). Before,
+  `:exponential` and `:linear` reached `anneal_min_sd` only at `maxiters`, and the annealed
+  prior moved Q until then, so an annealed fit never passed the drift stopping test. The
+  stopping test now uses only iterations after `anneal_iters`, and annealed fits stop early
+  with the default tolerances. Annealed estimates change. `:gamma` now decays from
+  `tg = min(t0, anneal_iters ÷ 2)` and ends at `sd0 * (anneal_iters - tg)^(-kappa)`
+  instead of `sd0 * (maxiters - t0)^(-kappa)`.
 - `simulate_data` draws each individual from its own child rng seeded from `rng`
   (#497), so seeded output is the same for `EnsembleSerial()` and `EnsembleThreads()`
   and for any thread count. This changes seeded `simulate_data` output once, serial

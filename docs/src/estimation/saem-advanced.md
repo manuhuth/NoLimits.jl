@@ -98,11 +98,11 @@ Note: Turing-based samplers re-compile the model at each SAEM iteration and are 
 
 ## RE Annealing
 
-The `anneal_to_fixed` option progressively shrinks the prior standard deviation of selected Normal random effects from their initial value toward `anneal_min_sd` over the course of SAEM iterations. With the `:exponential` and `:linear` schedules the prior SD reaches `anneal_min_sd` at iteration `maxiters`, which effectively collapses the annealed RE into a fixed shift - the sampler can no longer move it away from its mean, so it behaves as a fixed effect without requiring a model change. With `:gamma` the prior SD ends at `sd0 * (maxiters - t0)^(-kappa)`, about 4% of `sd0` with the defaults, so the RE is shrunk but not collapsed (see [Schedule Options](#Schedule-Options) below).
+The `anneal_to_fixed` option progressively shrinks the prior standard deviation of selected Normal random effects from their initial value toward `anneal_min_sd` over SAEM iterations `1:anneal_iters`; afterwards the SD stays at its final value. With the `:exponential` and `:linear` schedules the prior SD reaches `anneal_min_sd` at iteration `anneal_iters`, which effectively collapses the annealed RE into a fixed shift - the sampler can no longer move it away from its mean, so it behaves as a fixed effect without requiring a model change. With `:gamma` the prior SD ends at `sd0 * (anneal_iters - tg)^(-kappa)` with `tg = min(t0, anneal_iters ÷ 2)`, about 6% of `sd0` with the defaults, so the RE is shrunk but not collapsed (see [Schedule Options](#Schedule-Options) below).
 
 Both the E-step sampler and the M-step Q function see the shrunken SD at each iteration, so the annealing is consistent across the entire algorithm.
 
-Because the annealed prior changes at every iteration, Q does not settle and its drift test (`rtol_Q`, `atol_Q`) does not pass while the annealing runs. With the default tolerances, a fit whose annealing runs until `maxiters` (`:exponential`, `:linear`) therefore runs all iterations and reports `converged = false`. To stop on the parameter drift test alone, pass `rtol_Q = Inf`, which makes the Q test always pass. The fit can then stop before `maxiters`, and the annealed SD ends at the value of its last iteration instead of `anneal_min_sd`; the final empirical Bayes modes fix the annealed RE at its mean in either case.
+The annealed prior changes Q at every iteration while the annealing runs, so the drift stopping test (see [Convergence and Early Stopping](saem.md#Convergence-and-Early-Stopping)) uses only iterations after `anneal_iters`. `anneal_iters = nothing` (default) resolves to `maxiters ÷ 2`, which with the default `t0 = maxiters ÷ 2` ends the annealing before the stabilization phase does and so does not delay the stopping test. The final empirical Bayes modes fix the annealed RE at its mean.
 
 ### When to Use
 
@@ -134,7 +134,7 @@ eta = RandomEffect(Gamma(2.0, 1.0);  column=:ID)   # not Normal or MvNormal     
 
 ### Schedule Options
 
-The three built-in schedules all start from the initial SD (`sd0`). `:exponential` and `:linear` finish at `anneal_min_sd` at iteration `maxiters`. `:gamma` keeps `sd0` for `iter ≤ t0`, then decays as `sd0 * (iter - t0)^(-kappa)` (floored at `anneal_min_sd`) and ends at `sd0 * (maxiters - t0)^(-kappa)`, about 4% of `sd0` with the defaults.
+The three built-in schedules all start from the initial SD (`sd0`) and end at iteration `anneal_iters`. `:exponential` and `:linear` finish at `anneal_min_sd`. `:gamma` keeps `sd0` for `iter ≤ tg = min(t0, anneal_iters ÷ 2)`, then decays as `sd0 * (iter - tg)^(-kappa)` (floored at `anneal_min_sd`) and ends at `sd0 * (anneal_iters - tg)^(-kappa)`, about 6% of `sd0` with the defaults (`maxiters = 300`, `tg = 75`).
 
 | Schedule | Shape | Notes |
 | --- | --- | --- |
@@ -194,14 +194,13 @@ df = DataFrame(
 
 dm = DataModel(model, df; primary_id=:ID, time_col=:t)
 
-# Collapse eta_site toward a fixed effect over the run; with rtol_Q = Inf the
-# stopping test judges the parameter drift only (see above)
+# Collapse eta_site toward a fixed effect over the first half of the run
 method = NoLimits.SAEM(;
     maxiters=300,                   # default
     anneal_to_fixed=(:eta_site,),
     anneal_schedule=:exponential,   # default
     anneal_min_sd=1e-5,             # default
-    rtol_Q=Inf,
+    anneal_iters=150,               # default: maxiters ÷ 2
 )
 
 res = fit_model(dm, method)
@@ -214,15 +213,12 @@ To compare schedules, pass the same `anneal_to_fixed` with a different `anneal_s
 method_linear = NoLimits.SAEM(;
     anneal_to_fixed=(:eta_site,),
     anneal_schedule=:linear,
-    rtol_Q=Inf,
 )
 
 method_gamma = NoLimits.SAEM(;
     anneal_to_fixed=(:eta_site,),
     anneal_schedule=:gamma,
-    t0=150,
     kappa=0.65,
-    rtol_Q=Inf,
 )
 ```
 

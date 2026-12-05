@@ -172,6 +172,7 @@ method = NoLimits.SAEM(;
     anneal_to_fixed=(),
     anneal_schedule=:exponential,
     anneal_min_sd=1e-5,
+    anneal_iters=nothing,      # resolves to maxiters ÷ 2
 
     # Diagnostics storage
     store_obsLL=false,
@@ -208,7 +209,7 @@ The constructor arguments are organized into the following functional groups.
 | E-step retry | `max_estep_retries`, `retry_mcmc_steps` | Re-sample batches that yield a non-finite objective when `mstep_sa_on_params=true`. |
 | Final EB modes | `ebe_*`, `ebe_rescue_*` | Post-fit empirical Bayes mode optimization used by random-effects accessors. |
 | Bounds | `lb`, `ub` | Optional transformed-scale bounds on free fixed effects. |
-| RE annealing | `anneal_to_fixed`, `anneal_schedule`, `anneal_min_sd` | Progressive shrinkage of selected RE prior SDs toward `anneal_min_sd`. `:exponential` and `:linear` reach it at the final iteration, collapsing those effects to fixed; `:gamma` ends at about 4% of the initial SD with the defaults. |
+| RE annealing | `anneal_to_fixed`, `anneal_schedule`, `anneal_min_sd`, `anneal_iters` | Progressive shrinkage of selected RE prior SDs toward `anneal_min_sd` over iterations `1:anneal_iters`. `:exponential` and `:linear` reach it, collapsing those effects to fixed; `:gamma` ends at about 6% of the initial SD with the defaults. The stopping test uses only later iterations. |
 | Diagnostics storage | `store_obsLL`, `obsLL_every`, `store_diagnostics`, `diagnostics_every` | Per-iteration observed-data log-likelihood and parameter histories stored in the fit diagnostics (needed by [`plot_em_trajectories`](@ref)). `obsLL_every` also sets how often the log-likelihood shown by `verbose` and the progress bar is computed. |
 | Preconditioning | `precondition` | M-step optimizes a scaled offset from the start values (see the [`SAEM`](@ref) docstring). |
 | Observed information | `louis`, `louis_draws` | Louis' identity information for Wald UQ (see [Observed Information Inputs](#observed-information-inputs)). |
@@ -349,7 +350,7 @@ A hard, permanent lower bound is applied to scalar RE covariance and residual SD
 
 SAEM stops before `maxiters` when both the fixed effects and the Q-function have been stationary for several consecutive iterations. Because single-iteration changes are dominated by Monte Carlo noise, stationarity is measured on a sliding window of recent iterates: the window is split in half and the drift between the two half-window means must stay within tolerance.
 
-At each iteration past the SA stabilization phase (and outside any active SA variance annealing floor), the current transformed fixed-effect vector and the Q value are appended to a window of length `convergence_window`. Once the window is full, two tests run every iteration:
+At each iteration past the SA stabilization phase (outside any active SA variance annealing floor, and after `anneal_iters` when `anneal_to_fixed` is set), the current transformed fixed-effect vector and the Q value are appended to a window of length `convergence_window`. Once the window is full, two tests run every iteration:
 
 - θ test: every coordinate's drift between the half-window means (transformed scale) must satisfy `drift ≤ max(atol_theta, rtol_theta * scale_θ, 2 * mc_se)`, where `scale_θ = max(1, ‖older-half mean‖∞)` and `mc_se` is the Monte-Carlo standard error of the half-mean difference estimated from the within-half variance of the window.
 - Q test: the same rule applied to the Q history. Any non-finite Q value in the window fails the test.
