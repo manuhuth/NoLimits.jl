@@ -101,8 +101,8 @@ effects: no inner mode finding or Hessian per objective evaluation, unlike Lapla
   rule in the base space (7 nodes for scalar random effects, level 5 / 4 for 2 / 3
   dimensions), deterministic and far more accurate than a few draws for small batches;
   `:mc` uses `n_samples` fixed draws (the paper's sample-average approximation). `:auto`
-  picks quadrature for batches with ≤ 3 random effects. A [`PlanarFlowFamily`](@ref)
-  always uses draws: `:quadrature` is rejected for it, since on fixed nodes the flow ELBO
+  picks quadrature for batches with ≤ 3 random effects. A `PlanarFlowFamily` always uses
+  draws: `:quadrature` is rejected for it, since on fixed nodes the flow ELBO
   is unbounded.
 - `family = :dense`: `:dense` (full lower-triangular scale) or `:diagonal` (mean-field)
   Gaussian family in the standardized random-effect space, or a
