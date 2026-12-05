@@ -325,9 +325,10 @@ end
         @test_throws "gradient scale must be" NoLimits.laplace_marginal_gradient(dm, θ; scale = "natural")
         @test NoLimits.laplace_marginal_gradient(dm, θ, batch, b; scale = "transformed", kw...)[2] ==
             NoLimits.laplace_marginal_gradient(dm, θ, batch, b; scale = :transformed, kw...)[2]
-        for lev in (2.0, :auto, 0, [3, 5], NamedTuple())
+        for lev in (2.0, :fixed, 0, [3, 5], NamedTuple())
             @test_throws "`level` must be a positive integer" NoLimits.ghq_marginal(dm, θ; level = lev)
         end
+        @test isfinite(NoLimits.ghq_marginal(dm, θ; level = :auto))
         @test_throws ArgumentError NoLimits.ghq_marginal(dm, θ, batch; level = 2.0, const_cache = cc)
         fe = NoLimits.get_fixed(NoLimits.get_model(dm))
         @test_throws "Unknown constant parameter bogus" NoLimits.free_parameter_layout(fe; constants = (; bogus = 1.0))

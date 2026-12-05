@@ -176,8 +176,9 @@ This release changes the plotting API without deprecation paths:
   random-effect vector `b` whose length differs from `get_batch_re_dim(batch)` raises a
   `DimensionMismatch` (extra entries were ignored and the functions returned values),
   as does a wrong number of values in `resolve_fitted_parameters`; an individual or
-  `FitContext` batch index out of range, a non-positive-integer `level` of `ghq_marginal`
-  and `n_samples < 1` raise an `ArgumentError`; `free_parameter_layout` rejects unknown
+  `FitContext` batch index out of range, a `level` of `ghq_marginal` that is not a
+  positive integer, a NamedTuple of them or `:auto`, and `n_samples < 1` raise an
+  `ArgumentError`; `free_parameter_layout` rejects unknown
   constant names; `laplace_marginal_gradient` accepts `scale` as a String, as
   `objective_and_gradient` does.
 

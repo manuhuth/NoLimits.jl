@@ -658,8 +658,10 @@ function _dev_laplace_population(
     return (-obj, -grad)
 end
 
-# `level` of the GHQ primitives: a positive integer or a NamedTuple of positive per-RE levels.
+# `level` of the GHQ primitives: a positive integer, a NamedTuple of positive per-RE levels,
+# or `:auto` (resolved per batch by `_ghq_batch_ll`, as `GHQuadrature()` passes it).
 function _dev_ghq_level(level)
+    level === :auto && return level
     level = _as_namedtuple(level)
     pos(l) = l isa Integer && l >= 1
     if level isa NamedTuple
@@ -668,7 +670,7 @@ function _dev_ghq_level(level)
     elseif pos(level)
         return Int(level)
     end
-    throw(ArgumentError("ghq_marginal: `level` must be a positive integer or a NamedTuple of positive per-random-effect levels. Got: $(repr(level))"))
+    throw(ArgumentError("ghq_marginal: `level` must be a positive integer, a NamedTuple of positive per-random-effect levels, or :auto. Got: $(repr(level))"))
 end
 
 """
@@ -679,7 +681,8 @@ Gauss-Hermite (Smolyak sparse-grid) marginal log-likelihood `log p(y | θ)` with
 rule the `GHQuadrature` estimator uses: for each batch the empirical-Bayes mode is solved at
 `θ` and the nodes are centered and scaled there (in the transport reference space for
 bounded-support random effects). `level` is an `Int` (isotropic) or a `NamedTuple` mapping
-RE name → level (anisotropic). The `ForwardDiff` gradient differentiates the mode and
+RE name → level (anisotropic), or `:auto` (the per-batch level `GHQuadrature(level = :auto)`
+starts from). The `ForwardDiff` gradient differentiates the mode and
 curvature as well, so it is the gradient of this value. Batches of weight 0 are skipped.
 """
 function ghq_marginal(
