@@ -114,7 +114,7 @@ end
 
 # Start `theta_0` in the linked space of `q` (VarInfo order, as `_vi_unlink_draws`), so the
 # variational family is centred on the supplied start and Multistart starts differ.
-function _vi_linked_location(model, θ0::ComponentArray)
+function _vi_linked_location(model, θ0)
     loc = try
         vi0 = DynamicPPL.VarInfo(model)
         z = Float64[]
@@ -133,6 +133,16 @@ function _vi_linked_location(model, θ0::ComponentArray)
     return nothing
 end
 
+# Start values as the sampled variables: structured Lie blocks by their free coordinates.
+function _vi_start_values(fe, free_names, θ0::ComponentArray)
+    priors_nt = NoLimits._turing_priors(fe, free_names)
+    vals = map(
+        n -> NoLimits._mcmc_sampling_value(getfield(priors_nt, n), getproperty(θ0, n)),
+        Tuple(free_names)
+    )
+    return NamedTuple{Tuple(free_names)}(vals)
+end
+
 # The DynamicPPL model VI runs on. Its VarInfo layout and the priors' bijectors define the
 # linked space of the variational draws, so `_vi_unlink_draws` needs exactly this model.
 function _vi_turing_model(
@@ -143,19 +153,12 @@ function _vi_turing_model(
         extra_objective = nothing, wrap::Bool = true
     )
     fe = get_fixed(get_model(dm))
-    priors = get_priors(fe)
     fixed_names = get_names(fe)
     cache = build_ll_cache(
         dm; ode_args = ode_args, ode_kwargs = ode_kwargs,
         serialization = serialization, force_saveat = true
     )
-    free_names_t = Tuple(free_names)
-    priors_nt = NamedTuple{free_names_t}(
-        Tuple(
-            _turing_prior(getfield(priors, n), n)
-                for n in free_names
-        )
-    )
+    priors_nt = NoLimits._turing_priors(fe, free_names)
     fname = _build_turing_model(fixed_names, free_names)
     model_fn = Base.invokelatest(getfield, @__MODULE__, fname)
     model = Base.invokelatest(
@@ -293,7 +296,7 @@ function NoLimits._vi_fit_impl(
         q_fam = family == :meanfield ? Turing.q_meanfield_gaussian :
             Turing.q_fullrank_gaussian
         loc = theta_0_untransformed === nothing ? nothing :
-            _vi_linked_location(model, theta_0_untransformed)
+            _vi_linked_location(model, _vi_start_values(fe, free_names, theta_0_untransformed))
         q_init = loc === nothing ? q_fam :
             ((r, ldf; kw...) -> q_fam(r, ldf; location = loc, kw...))
     elseif q_init isa Distribution

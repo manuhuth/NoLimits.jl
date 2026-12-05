@@ -205,6 +205,89 @@ end
     spec = NoLimits._spec_map(fe_l)[:Ω]
     @test NoLimits._coords_for_param(S, spec; natural = true) ==
         [S[1, 1], S[1, 2], S[2, 2], S[1, 3], S[2, 3], S[3, 3]]
+    # Unstructured Lie blocks keep the dense matrix prior.
+    fe_p = @fixedEffects begin
+        Ω = RealLiePSDMatrix(S; prior = InverseWishart(5.0, S))
+    end
+    @test NoLimits._turing_priors(fe_p, [:Ω]).Ω isa NoLimits._SafeMatrixPrior
+end
+
+@testset "MCMC and VI sample structured RealLiePSDMatrix blocks on their free coordinates (#532)" begin
+    B0 = [1.0 0.3; 0.3 2.0]
+    model = @Model begin
+        @fixedEffects begin
+            β = RealNumber(0.0; prior = Normal(0.0, 3.0))
+            ΩA = RealLiePSDMatrix(
+                [1.5 0.0 0.0; 0.0 1.0 0.4; 0.0 0.4 0.8]; blocks = [1, 2, 2], calculate_se = true,
+                prior = InverseWishart(7.0, 4.0 .* [1.5 0.0 0.0; 0.0 1.0 0.4; 0.0 0.4 0.8])
+            )
+            ΩB = RealLiePSDMatrix(
+                [1.0 0.3; 0.3 2.0]; fix_eigenvalues = [1], calculate_se = true,
+                prior = InverseWishart(5.0, 2.0 .* [1.0 0.3; 0.3 2.0])
+            )
+            ΩC = RealLiePSDMatrix([1.0 0.2; 0.2 1.0]; prior = InverseWishart(5.0, 2.0 .* [1.0 0.2; 0.2 1.0]))
+            σ = RealNumber(0.5; scale = :log, prior = LogNormal(log(0.5), 0.3))
+        end
+        @covariates begin
+            x = Covariate()
+        end
+        @formulas begin
+            y ~ Normal(β + 0.1 * ΩA[2, 2] * x + 0.1 * ΩB[1, 1] + 0.01 * ΩC[1, 2], σ)
+        end
+    end
+    rng = Xoshiro(55)
+    df = DataFrame(ID = repeat(1:5, inner = 4), x = repeat(collect(0.0:3.0), 5))
+    df.y = 0.3 .+ 0.1 .* df.x .+ 0.5 .* randn(rng, nrow(df))
+    dm = DataModel(model, df; primary_id = :ID, time_col = :x)
+    λfix = minimum(eigvals(Symmetric(B0)))
+    fe = NoLimits.get_fixed(NoLimits.get_model(dm))
+    pr = NoLimits._turing_priors(fe, [:ΩA, :ΩB, :ΩC])
+    @test pr.ΩA isa NoLimits._StructuredLiePrior
+    @test pr.ΩB isa NoLimits._StructuredLiePrior
+    @test pr.ΩC isa NoLimits._SafeMatrixPrior
+
+    # Structured draws: cross-block entries exactly 0, pinned eigenvalue exact; ΩC is dense.
+    function structured(θs)
+        return all(θ -> θ.ΩA[1, 2] == 0 && θ.ΩA[1, 3] == 0, θs) &&
+            all(θ -> minimum(abs.(eigvals(Symmetric(Matrix(θ.ΩB))) .- λfix)) < 1.0e-10, θs) &&
+            any(θ -> abs(θ.ΩC[1, 2] - 0.2) > 1.0e-6, θs)
+    end
+
+    res = fit_model(
+        dm, NoLimits.MCMC(; sampler = MH(), turing_kwargs = (n_samples = 300, progress = false));
+        rng = Xoshiro(8)
+    )
+    cols = string.(names(NoLimits.get_chain(res), :parameters))
+    @test all(k -> k in cols, ["ΩA[1]", "ΩA[2]", "ΩA[3]", "ΩA[4]", "ΩB[1]", "ΩB[2]", "ΩC[1, 2]"])
+    @test !("ΩA[1, 2]" in cols) && !("ΩB[1, 1]" in cols)
+    θs, _, _ = NoLimits._posterior_drawn_params(res, dm, NamedTuple(), NamedTuple(), 100, Xoshiro(1))
+    @test structured(θs)
+    θm = NoLimits.get_params(res; scale = :untransformed)
+    @test θm.ΩA[1, 2] == 0 && θm.ΩA[1, 3] == 0
+
+    # Chain UQ reports the natural coordinates: eigenvalues exp(z) for log-eigenvalue slots.
+    uq = compute_uq(res; method = :chain)
+    zA1 = vec(Array(NoLimits.get_chain(res)[Symbol("ΩA[1]")]))
+    draws = NoLimits.get_uq_draws(uq; scale = :natural)
+    pnames = NoLimits.get_uq_parameter_names(uq; scale = :natural)
+    j = findfirst(==(:ΩA_1), pnames)
+    @test j !== nothing
+    @test all(v -> any(z -> exp(z) == v, zA1), draws[:, j])
+    @test summarize(res, uq) isa NoLimits.FitResultSummary
+
+    # NUTS differentiates through the restricted prior; mcmc_refit and VI share the model.
+    resN = fit_model(
+        dm, NoLimits.MCMC(; sampler = NUTS(30, 0.7), turing_kwargs = (n_samples = 30, progress = false));
+        rng = Xoshiro(9)
+    )
+    @test structured(NoLimits._posterior_drawn_params(resN, dm, NamedTuple(), NamedTuple(), 30, Xoshiro(1))[1])
+    uqR = compute_uq(
+        fit_model(dm, NoLimits.MAP()); method = :mcmc_refit, mcmc_sampler = MH(),
+        mcmc_turing_kwargs = (n_samples = 100, progress = false), rng = Xoshiro(3)
+    )
+    @test all(isfinite, NoLimits.get_uq_estimates(uqR; as_component = false))
+    resV = fit_model(dm, NoLimits.VI(; turing_kwargs = (max_iter = 50, progress = false)); rng = Xoshiro(10))
+    @test structured(NoLimits._posterior_drawn_params(resV, dm, NamedTuple(), NamedTuple(), 50, Xoshiro(1))[1])
 end
 
 @testset "MCMC/VI warn when the prior ignores declared bounds (F34)" begin

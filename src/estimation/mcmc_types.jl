@@ -288,6 +288,66 @@ function Distributions._logpdf(p::_SafeMatrixPrior, x::AbstractMatrix{<:Real})
     end
 end
 
+# A structured RealLiePSDMatrix (`blocks`, `fix_eigenvalues`) is sampled on its d free
+# coordinates z, the transformed scale of the optimisers (#532). The matrix prior `prior`
+# is restricted to the structured set S = {Σ(z)}: density log p(Σ(z)) + ½ log det(JᵀJ)
+# in z (J = ∂vech Σ/∂z), i.e. p normalised over S with respect to its surface measure.
+# Turing samples z from `base` = N(z0, I) and the difference to the restricted density is
+# added with `@addlogprob!`, so the target is exact and `MH()` proposals stay valid.
+struct _StructuredLiePrior{D, B}
+    prior::D
+    layout::LiePSDLayout
+    base::B
+    name::Symbol
+end
+
+# ½ log det(JᵀJ): the volume element of the structured set in vech coordinates.
+function _liepsd_log_volume(z::AbstractVector, layout::LiePSDLayout)
+    J = ForwardDiff.jacobian(t -> _vech_lower(_liepsd_inverse_layout(t, layout)), z)
+    C = cholesky(Symmetric(J' * J); check = false)
+    issuccess(C) || return convert(eltype(J), -Inf)
+    return logdet(C) / 2
+end
+
+function _structured_lie_logprior(p::_StructuredLiePrior, z::AbstractVector)
+    Σ = _liepsd_inverse_layout(z, p.layout)
+    lp = logpdf(p.prior, Σ)
+    isfinite(lp) || return lp
+    return lp + _liepsd_log_volume(z, p.layout)
+end
+
+# The prior each free fixed effect gets in the Turing model; structured Lie blocks get a
+# `_StructuredLiePrior` centred at the free coordinates of their initial value.
+function _turing_priors(fe::FixedEffects, free_names)
+    priors = get_priors(fe)
+    spec_map = _spec_map(fe)
+    θ0_t = get_θ0_transformed(fe)
+    vals = map(Tuple(free_names)) do n
+        pr = _turing_prior(getfield(priors, n), n)
+        spec = spec_map[n]
+        (spec.kind === :lie && spec.lie !== nothing && pr isa MatrixDistribution) || return pr
+        z0 = collect(Float64, getproperty(θ0_t, n))
+        return _StructuredLiePrior(pr, spec.lie, MvNormal(z0, Diagonal(ones(length(z0)))), n)
+    end
+    return NamedTuple{Tuple(free_names)}(vals)
+end
+
+# Hooks used by the generated Turing model: the distribution of the `~` statement, the
+# log-density correction added on top of it, and the natural-scale parameter value.
+_mcmc_sampling_dist(p) = p
+_mcmc_sampling_dist(p::_StructuredLiePrior) = p.base
+_mcmc_prior_correction(p, x) = false
+function _mcmc_prior_correction(p::_StructuredLiePrior, z)
+    return _structured_lie_logprior(p, z) - logpdf(p.base, z)
+end
+_mcmc_prior_corrections(priors::NamedTuple, vals::Tuple) =
+    sum(map(_mcmc_prior_correction, values(priors), vals); init = false)
+_mcmc_natural_value(p, x) = x
+_mcmc_natural_value(p::_StructuredLiePrior, z) = _liepsd_inverse_layout(z, p.layout)
+# A natural-scale start value as the sampled variable (free coordinates for structured Lie).
+_mcmc_sampling_value(p, v) = v
+_mcmc_sampling_value(p::_StructuredLiePrior, Σ) = _liepsd_forward_layout(Σ, p.layout)
+
 """
     VI(; turing_kwargs=NamedTuple()) <: FittingMethod
 

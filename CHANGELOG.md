@@ -170,6 +170,17 @@ This release changes the plotting API without deprecation paths:
   specified models looked misfitted. `obs_percentiles_method = :kernel` keeps the old
   observed lines (#532).
 
+- `MCMC`, `VI` and `compute_uq(...; method = :mcmc_refit)` sample a structured
+  `RealLiePSDMatrix` (`blocks` with more than one label, or `fix_eigenvalues`) on its free
+  coordinates, as MAP does, so cross-block entries stay 0 and fixed eigenvalues stay fixed
+  in every draw. Before, they sampled an unconstrained dense matrix. The matrix prior is
+  restricted to the structured matrices (density normalised with respect to the surface
+  measure of that set); for `blocks` with an `InverseWishart` this is the prior
+  conditioned on zero cross-block entries, not its marginal. Chain and VI columns change
+  from `name[i, j]` to `name[1]`, ..., `name[d]` (the free coordinates). Chain UQ now
+  supports such blocks with `calculate_se = true` and reports eigenvalues and rotation
+  coefficients, as Wald does. Unstructured blocks are unchanged (#532).
+
 - `x_axis_feature` applies to models with a `@DifferentialEquation` block in
   `get_residuals`, `plot_residuals`, `plot_fits`, `plot_vpc` (observed and simulated
   values) and the other plot functions: the x values are the covariate on the
