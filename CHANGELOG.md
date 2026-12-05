@@ -456,6 +456,11 @@ This release changes the plotting API without deprecation paths:
   duplicate (ID, time) observations per outcome, as the DataModel warning does, so
   long-format multi-outcome rows are no longer reported as duplicates (#536).
 
+- The first `fit_cv` call in a fresh Julia session no longer spends more than 20 minutes
+  in type inference (#537). Each fold's fit and scoring are compiled for the fold's
+  `DataModel` type instead of being inferred for every estimator at abstract types.
+  `CVSpec` gains a type parameter for its `DataModel`. Results are unchanged.
+
 ## v0.3.0
 
 ### Breaking
