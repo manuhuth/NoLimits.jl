@@ -287,6 +287,56 @@ end
                 ) for bi in infos_c
         )
         @test rlp_c ≈ 5 * logpdf(Normal(0.0, 1.0), 0.2) atol = 1.0e-12
+
+        # argument checks of the public covers (#533): a wrong-length b was truncated or
+        # raised a raw BoundsError, other invalid arguments raw internal errors
+        n_b = NoLimits.get_batch_re_dim(batch)
+        kw = (; const_cache = cc, cache = cache)
+        for bad in ([b; 9.0], b[1:(end - 1)])
+            msg = "the random-effect vector has length $(length(bad)); the batch has get_batch_re_dim(batch) = $(n_b)"
+            for f in (
+                    NoLimits.complete_data_loglikelihood, NoLimits.conditional_loglikelihood,
+                    NoLimits.re_logprior, NoLimits.complete_data_loglikelihood_gradient,
+                    NoLimits.complete_data_loglikelihood_hessian,
+                )
+                @test_throws msg f(dm, batch, θ, bad; kw...)
+            end
+            @test_throws DimensionMismatch NoLimits.laplace_marginal(dm, θ, batch, bad; kw...)
+            @test_throws DimensionMismatch NoLimits.laplace_marginal_gradient(dm, θ, batch, bad; kw...)
+            @test_throws DimensionMismatch NoLimits.empirical_bayes_covariance(dm, θ, batch, bad; kw...)
+            @test_throws DimensionMismatch NoLimits.sample_random_effect_draws(
+                dm, θ, batch, bad; const_cache = cc, n_samples = 4, rng = Xoshiro(1)
+            )
+        end
+        @test_throws "n_samples must be ≥ 1" NoLimits.sample_random_effect_draws(
+            dm, θ, batch, b; const_cache = cc, n_samples = 0
+        )
+        n_ind = length(NoLimits.get_individuals(dm))
+        η1 = (; η_id = 0.0, η_site = 0.0)
+        for f in (NoLimits.conditional_loglikelihood, NoLimits.re_logprior, NoLimits.complete_data_loglikelihood)
+            @test_throws "individual index $(n_ind + 1) is out of range 1:$(n_ind)" f(dm, n_ind + 1, θ, η1)
+            @test_throws ArgumentError f(dm, 0, θ, η1)
+        end
+        @test_throws ArgumentError NoLimits.obs_distributions(dm, n_ind + 1, θ, η1)
+        @test_throws ArgumentError NoLimits.solve_individual(dm, 0, θ, η1)
+        @test_throws "batch index 0 is out of range" NoLimits.complete_data_loglikelihood(
+            build_fit_context(dm), 0, θ, b
+        )
+        @test_throws "gradient scale must be" NoLimits.laplace_marginal_gradient(dm, θ; scale = "natural")
+        @test NoLimits.laplace_marginal_gradient(dm, θ, batch, b; scale = "transformed", kw...)[2] ==
+            NoLimits.laplace_marginal_gradient(dm, θ, batch, b; scale = :transformed, kw...)[2]
+        for lev in (2.0, :auto, 0, [3, 5], NamedTuple())
+            @test_throws "`level` must be a positive integer" NoLimits.ghq_marginal(dm, θ; level = lev)
+        end
+        @test_throws ArgumentError NoLimits.ghq_marginal(dm, θ, batch; level = 2.0, const_cache = cc)
+        fe = NoLimits.get_fixed(NoLimits.get_model(dm))
+        @test_throws "Unknown constant parameter bogus" NoLimits.free_parameter_layout(fe; constants = (; bogus = 1.0))
+        lay = NoLimits.free_parameter_layout(fe)
+        n_free = length(NoLimits.get_θ0_untransformed(fe))
+        @test_throws "got $(n_free + 1) values for $(n_free) free parameter coordinates" NoLimits.resolve_fitted_parameters(
+            lay, zeros(n_free + 1)
+        )
+        @test_throws DimensionMismatch NoLimits.resolve_fitted_parameters(lay, zeros(n_free - 1))
     end
 
     @testset "solve_individual + obs_distributions (ODE) reproduce the likelihood" begin

@@ -172,6 +172,15 @@ This release changes the plotting API without deprecation paths:
   `ArgumentError` pointing to `:auto`/`:mc`: on fixed quadrature nodes the flow ELBO is
   unbounded and was reported far above log p(y | θ) (#533).
 
+- The method-developer primitives check their arguments once per call (#533): a batch
+  random-effect vector `b` whose length differs from `get_batch_re_dim(batch)` raises a
+  `DimensionMismatch` (extra entries were ignored and the functions returned values),
+  as does a wrong number of values in `resolve_fitted_parameters`; an individual or
+  `FitContext` batch index out of range, a non-positive-integer `level` of `ghq_marginal`
+  and `n_samples < 1` raise an `ArgumentError`; `free_parameter_layout` rejects unknown
+  constant names; `laplace_marginal_gradient` accepts `scale` as a String, as
+  `objective_and_gradient` does.
+
 ## v0.3.0
 
 ### Breaking
