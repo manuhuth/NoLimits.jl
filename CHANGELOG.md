@@ -165,6 +165,11 @@ This release changes the plotting API without deprecation paths:
 - Pooled and PooledMap keep a random-effect dispersion parameter free when `penalty` or
   `extra_objective` depends on it (#507); the `pooled_init` pre-fit still freezes on the
   data term alone. Pooled and VEM warn when the objective was never finite.
+- `compute_uq` and `identifiability_report` check `constants` (names, shapes, domains)
+  and `penalty` (names, weights) as `fit_model` does, `identifiability_report` also the
+  shape and domain of a custom `at` point and `fd_abs_step`, `fd_rel_step`,
+  `fd_max_tries`. Invalid input raises an `ArgumentError` naming the option (#507).
+  Unknown names in UQ `constants` were ignored before.
 
 ## v0.3.0
 

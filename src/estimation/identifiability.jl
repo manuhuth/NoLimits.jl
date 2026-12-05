@@ -639,6 +639,35 @@ function _compute_hessian(
     error("Unknown hessian_backend $(backend). Use :auto, :forwarddiff, or :fd_gradient.")
 end
 
+# Option checks with the fit-time validators; invalid input is an ArgumentError (#507).
+function _validate_ident_options(dm, fe, at, constants, penalty, fd_abs_step, fd_rel_step, fd_max_tries)
+    for (name, v) in (("fd_abs_step", fd_abs_step), ("fd_rel_step", fd_rel_step))
+        (isfinite(v) && v > 0) || throw(
+            ArgumentError("identifiability_report: $(name) must be finite and > 0. Got $(v).")
+        )
+    end
+    fd_max_tries >= 1 || throw(
+        ArgumentError("identifiability_report: fd_max_tries must be >= 1. Got $(fd_max_tries).")
+    )
+    _rethrow_as_argerror("identifiability_report") do
+        _validate_constants_penalty(fe, constants, penalty)
+        at isa ComponentArray || return nothing
+        θ0 = get_θ0_untransformed(fe)
+        for n in get_names(fe)
+            hasproperty(at, n) || error("at is missing fixed effect $(n).")
+            ref, v = getproperty(θ0, n), getproperty(at, n)
+            ok = ref isa Number ? v isa Real : (v isa AbstractArray && length(v) == length(ref))
+            ok || error(
+                "at.$(n) must match the declared parameter: expected " *
+                    (ref isa Number ? "a real number" : "$(length(ref)) values (size $(size(ref)))") *
+                    ", got $(repr(v))."
+            )
+        end
+        _validate_theta_override(dm, at, "at"; check_bounds = false)
+    end
+    return nothing
+end
+
 function _identifiability_report(
         dm::DataModel,
         method,
@@ -661,6 +690,7 @@ function _identifiability_report(
         fd_max_tries::Int = 8
     )
     fe = get_fixed(get_model(dm))
+    _validate_ident_options(dm, fe, at, constants, penalty, fd_abs_step, fd_rel_step, fd_max_tries)
     θ_at_u, at_sym = _select_point(fe, at, fit_point)
     prep = _prepare_ident_point(fe, θ_at_u, constants)
 
@@ -792,6 +822,9 @@ at a specified parameter point and checking its rank.
 When called with a `DataModel`, the starting values from the model definition are used by
 default (`at=:start`). When called with a `FitResult`, the fitted parameter estimates are
 used by default (`at=:fit`).
+
+Invalid `constants`, `penalty`, `at` or finite-difference options raise an
+`ArgumentError`.
 
 # Keyword Arguments
 - `method::Union{Symbol, FittingMethod} = :auto`: estimation method whose objective is

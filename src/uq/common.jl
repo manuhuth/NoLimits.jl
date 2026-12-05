@@ -72,7 +72,7 @@ end
 function _validate_uq_options(
         res::FitResult; fd_abs_step, fd_rel_step,
         fd_max_tries, mcmc_warmup, mcmc_draws, constants, profile_max_iter,
-        profile_ftol_abs, profile_scan_width
+        profile_ftol_abs, profile_scan_width, penalty = nothing
     )
     for (name, v) in (
             ("fd_abs_step", fd_abs_step), ("fd_rel_step", fd_rel_step),
@@ -89,14 +89,20 @@ function _validate_uq_options(
         error("mcmc_warmup must be >= 0. Got $(mcmc_warmup).")
     mcmc_draws === nothing || mcmc_draws >= 1 ||
         error("mcmc_draws must be >= 1. Got $(mcmc_draws).")
-    constants === nothing && return nothing
+    constants === nothing && penalty === nothing && return nothing
     dm = get_data_model(res)
     dm === nothing && return nothing
-    θ = get_θ0_untransformed(get_fixed(get_model(dm)))
-    for (name, val) in Base.pairs(constants)
+    fe = get_fixed(get_model(dm))
+    θ = get_θ0_untransformed(fe)
+    for (name, val) in Base.pairs(something(constants, NamedTuple()))
         hasproperty(θ, name) || continue
         (val isa AbstractArray && length(getproperty(θ, name)) == 1) &&
             error("UQ constant $(name) is an array, but $(name) is a scalar parameter. Pass `$(name) = $(first(val))`.")
+    end
+    _rethrow_as_argerror("compute_uq") do
+        _validate_constants_penalty(
+            fe, something(constants, NamedTuple()), something(penalty, NamedTuple())
+        )
     end
     return nothing
 end

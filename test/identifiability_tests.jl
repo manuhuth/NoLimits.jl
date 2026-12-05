@@ -74,6 +74,28 @@ using Distributions
     @test rep_s.settings.raw_condition_number > 1.0e10
     @test rep_s.locally_identifiable
     @test rep_s.rank == 2
+
+    # Invalid options raise an ArgumentError naming the option (#507).
+    argmsg(f) =
+    try
+        f()
+        ""
+    catch err
+        err isa ArgumentError ? err.msg : "not an ArgumentError: $(typeof(err))"
+    end
+    θ_bad = copy(NoLimits.get_params(res; scale = :untransformed))
+    θ_bad.σ = -0.3
+    @test occursin("σ", argmsg(() -> identifiability_report(dm; at = θ_bad)))
+    @test occursin("qq", argmsg(() -> identifiability_report(dm; penalty = (; qq = 1.0))))
+    @test occursin("σ", argmsg(() -> identifiability_report(dm; constants = (; σ = -1.0))))
+    @test occursin("qq", argmsg(() -> identifiability_report(res; constants = (; qq = 1.0))))
+    @test occursin(
+        "fd_abs_step",
+        argmsg(() -> identifiability_report(res; hessian_backend = :fd_gradient, fd_abs_step = 0.0, fd_rel_step = 0.0))
+    )
+    @test occursin("σ", argmsg(() -> compute_uq(res; constants = (; σ = -2.0), n_draws = 5)))
+    @test occursin("qq", argmsg(() -> compute_uq(res; penalty = (; qq = 1.0), n_draws = 5)))
+    @test occursin("qq", argmsg(() -> compute_uq(res; constants = (; qq = 1.0), n_draws = 5)))
 end
 
 @testset "identifiability_report for Laplace includes RE information" begin

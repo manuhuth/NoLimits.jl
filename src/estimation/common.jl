@@ -1009,6 +1009,14 @@ function _validate_fit_overrides(dm::DataModel, kwargs::NamedTuple)
     )
     (isempty(keys(constants)) && isempty(keys(penalty))) && return nothing
     fe = get_fixed(get_model(dm))
+    _validate_constants_penalty(fe, constants, penalty)
+    isempty(keys(constants)) || _warn_constants_outside_bounds(fe, constants)
+    return nothing
+end
+
+# Names, shapes and natural-scale domains of `constants`, names and weights of `penalty`.
+# Shared by fit_model, compute_uq and identifiability_report (#507).
+function _validate_constants_penalty(fe::FixedEffects, constants::NamedTuple, penalty::NamedTuple)
     fixed_set = Set(get_names(fe))
     _validate_constant_names(fixed_set, constants)
     for name in keys(penalty)
@@ -1024,9 +1032,19 @@ function _validate_fit_overrides(dm::DataModel, kwargs::NamedTuple)
             haskey(constants, name) &&
                 _validate_constant_domain(name, ft.specs[i], getfield(constants, name))
         end
-        _warn_constants_outside_bounds(fe, constants)
     end
     return nothing
+end
+
+# compute_uq and identifiability_report reuse the fit-time validators, which throw
+# ErrorException; they report invalid options as an ArgumentError (#507).
+function _rethrow_as_argerror(f, ctx::AbstractString)
+    try
+        return f()
+    catch err
+        err isa ErrorException && throw(ArgumentError("$(ctx): $(err.msg)"))
+        rethrow()
+    end
 end
 
 # A constant of the wrong size or with NaN otherwise fails as an unnamed DimensionMismatch
@@ -1462,24 +1480,6 @@ end
 
 const _resolve_optim_bounds = resolve_optimizer_bounds
 
-# Per-coordinate first-step size for the outer optimizer, chosen from how the coordinate
-# is *parameterized* rather than from its magnitude — nlmixr2's `scaleC` idea ("keep the
-# derivatives similar on a log scale to have similar gradient sizes"), read off the
-# `TransformSpec` we already carry.
-#
-# NLopt (and Optim's NelderMead) size each coordinate's first step by that coordinate's own
-# value, which fails at both ends: a coordinate starting near zero is frozen (pheno's
-# log-Cholesky `log L22` starts at -5e-5 and must reach -2.03, i.e. 40,000 initial steps),
-# while a log-scale coordinate at log(0.001) = -6.9 gets a first step of 6.9, a factor-1000
-# probe. Optimizing `θt = θt0 + s .* z` from `z0 = 0` replaces both with a sane step:
-#   * a coordinate that already lives in log/logit space (`:log`, `:logit`, the Cholesky /
-#     expm / Lie matrix coordinates, the stick-breaking and log-rate ones) has natural
-#     scale 1 — a unit step there is a factor-e move in the natural parameter;
-#   * only `:identity` coordinates carry the parameter's own units, so they keep a
-#     magnitude-proportional step, floored at 1 so a near-zero start cannot freeze.
-# A too-large first step is recoverable (the optimizer shrinks it); a too-small one is not.
-# Fixed effects the model itself exponentiates (`cl = exp(tcl + η)`, the standard PK
-# idiom): log-scale by convention even though the declared block is `:identity`, so their
 # The box the optimizer searched, by name on the transformed scale, stored on the fit as
 # `fit_bounds` so that compute_uq uses the fit's own domain (#507). The fit's free set can
 # differ from the one UQ rebuilds (Pooled auto-freeze). Parameters outside `free_names` keep
@@ -1502,6 +1502,24 @@ function _fit_bounds_by_name(fe, free_names, lb, ub, use_bounds::Bool, ignore_mo
     return (; lb = side(lower_t, lb, -Inf), ub = side(upper_t, ub, Inf))
 end
 
+# Per-coordinate first-step size for the outer optimizer, chosen from how the coordinate
+# is *parameterized* rather than from its magnitude — nlmixr2's `scaleC` idea ("keep the
+# derivatives similar on a log scale to have similar gradient sizes"), read off the
+# `TransformSpec` we already carry.
+#
+# NLopt (and Optim's NelderMead) size each coordinate's first step by that coordinate's own
+# value, which fails at both ends: a coordinate starting near zero is frozen (pheno's
+# log-Cholesky `log L22` starts at -5e-5 and must reach -2.03, i.e. 40,000 initial steps),
+# while a log-scale coordinate at log(0.001) = -6.9 gets a first step of 6.9, a factor-1000
+# probe. Optimizing `θt = θt0 + s .* z` from `z0 = 0` replaces both with a sane step:
+#   * a coordinate that already lives in log/logit space (`:log`, `:logit`, the Cholesky /
+#     expm / Lie matrix coordinates, the stick-breaking and log-rate ones) has natural
+#     scale 1 — a unit step there is a factor-e move in the natural parameter;
+#   * only `:identity` coordinates carry the parameter's own units, so they keep a
+#     magnitude-proportional step, floored at 1 so a near-zero start cannot freeze.
+# A too-large first step is recoverable (the optimizer shrinks it); a too-small one is not.
+# Fixed effects the model itself exponentiates (`cl = exp(tcl + η)`, the standard PK
+# idiom): log-scale by convention even though the declared block is `:identity`, so their
 # natural step is 1 — this is nlmixr2 assigning `scaleC = 1` to "parameters in an
 # exponential", read off our stored model source instead of their parsed model.
 # ponytail: `exp` only. nlmixr2 also special-cases powers, boxCox/yeoJohnson, factorials
