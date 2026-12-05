@@ -172,6 +172,12 @@ This release changes the plotting API without deprecation paths:
   Archimedean copulas). Joe and Frank generators use cancellation-free derivatives; when
   the integral has no finite node, the four-term mass is used (#508).
 
+- Off-simplex `ProbabilityVector` and `DiscreteTransitionMatrix` values in `constants`,
+  `theta_0_untransformed` and `simulate_data(...; theta_untransformed)` raise an
+  `ArgumentError` when an entry lies outside `[0, 1]` or a vector (row) sum differs from 1
+  by more than `1e-6`, the tolerance of the constructors. Before, the last entry was
+  silently replaced by one minus the others (#533).
+
 ## v0.3.0
 
 ### Breaking

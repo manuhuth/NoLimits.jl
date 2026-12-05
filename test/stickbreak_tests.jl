@@ -307,6 +307,13 @@ import OptimizationOptimJL
         @test :pi in get_names(fe)
         θt = get_θ0_transformed(fe)
         @test length(θt.pi) == 2
+
+        # Off-simplex values are rejected, not silently renormalized (#533).
+        @test_throws ArgumentError fit_model(dm, NoLimits.MLE(); constants = (; pi = [0.3, 0.4, 0.1]))
+        @test_throws ArgumentError fit_model(dm, NoLimits.MLE(); theta_0_untransformed = (; pi = [0.3, 0.4, 0.9]))
+        @test_throws ArgumentError simulate_data(dm; theta_untransformed = (; pi = [0.3, 0.4, 0.1], sigma = 0.5))
+        @test NoLimits._validate_fit_overrides(dm, (; constants = (; pi = [0.3, 0.4, 0.3 + 5.0e-7]))) === nothing
+        @test NoLimits._validate_theta_override(dm, (; pi = [0.2, 0.2, 0.6], sigma = 0.5), "theta_untransformed") === nothing
     end
 
     @testset "@Model with DiscreteTransitionMatrix" begin
@@ -330,6 +337,12 @@ import OptimizationOptimJL
         @test :T in get_names(fe)
         θt = get_θ0_transformed(fe)
         @test length(θt.T) == 2  # n*(n-1) = 2
+
+        # Each row must lie on the simplex (#533).
+        @test_throws r"row 1 must sum to 1" fit_model(dm, NoLimits.MLE(); constants = (; T = [0.5 0.9; 0.1 0.9]))
+        @test_throws ArgumentError fit_model(dm, NoLimits.MLE(); theta_0_untransformed = (; T = [0.8 0.2; 0.1 0.8]))
+        @test_throws ArgumentError simulate_data(dm; theta_untransformed = (; T = [0.8 0.2; 0.3 0.9], sigma = 0.5))
+        @test NoLimits._validate_fit_overrides(dm, (; constants = (; T = [0.7 0.3; 0.4 0.6]))) === nothing
     end
 end
 

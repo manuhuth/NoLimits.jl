@@ -942,7 +942,31 @@ function _scale_domain(kind::Symbol)
 end
 _scale_domain(s::Logit) = ("values in ($(s.lower), $(s.upper))", x -> s.lower < x < s.upper)
 
+# Stick-breaking reads only the first k - 1 entries of each simplex, so an off-simplex
+# constant, start or simulation value was silently replaced (#533). Same tolerance as the
+# ProbabilityVector and DiscreteTransitionMatrix constructors.
+function _check_simplex_value(spec::TransformSpec, val, label::AbstractString)
+    spec.kind in (:stickbreak, :stickbreakrows) || return nothing
+    M = reshape(collect(val), spec.size)
+    rows = spec.kind === :stickbreak ? (vec(M),) : eachrow(M)
+    for (i, r) in enumerate(rows)
+        what = spec.kind === :stickbreak ? label : "$(label) row $(i)"
+        all(x -> 0 <= x <= 1, r) ||
+            throw(ArgumentError("$(what) must have entries in [0, 1]; got $(collect(r))."))
+        s = sum(r)
+        abs(s - 1) <= 1.0e-6 || throw(
+            ArgumentError(
+                "$(what) must sum to 1 (within 1e-6); got sum = $(s) for $(collect(r)). " *
+                    "The stick-breaking transform keeps only the first k - 1 entries and would replace the last one."
+            )
+        )
+    end
+    return nothing
+end
+
 function _validate_constant_domain(name::Symbol, spec::TransformSpec, val)
+    spec.kind in (:stickbreak, :stickbreakrows) &&
+        return _check_simplex_value(spec, val, "constants.$(name)")
     if spec.kind in (:cholesky, :expm, :lie)
         M = reshape(float.(collect(val)), spec.size)
         (isapprox(M, M'; rtol = 1.0e-8) && isposdef(Symmetric(M))) || throw(
@@ -1180,6 +1204,10 @@ function _validate_theta_override(
             a < x < b ||
                 error("Value of $(spec.name) in $(option) is $(x); scale $(repr(k)) needs a value strictly between $(a) and $(b).")
         end
+    end
+    for spec in get_transform(fe).specs
+        hasproperty(θ, spec.name) &&
+            _check_simplex_value(spec, getproperty(θ, spec.name), "$(option).$(spec.name)")
     end
     # Those bounds are inclusive, but the transform's domain is open: a value sitting
     # exactly on the boundary still transforms to -Inf/NaN (#249).
