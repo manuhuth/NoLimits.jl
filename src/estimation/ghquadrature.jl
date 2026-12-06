@@ -401,7 +401,7 @@ function _ghq_kink_measure(
         dm::DataModel, info::REBatchInfo, θu_re::ComponentArray,
         const_cache::REConstantsCache, ll_cache::_LLCache, b_star
     )
-    _re_kink_possible(dm) || return nothing
+    ll_cache.re_kink || return nothing
     θf = _laplace_floatize(θu_re)
     coords = _edge_coords(dm, info, θf, b_star, ll_cache)
     coords === nothing && return nothing

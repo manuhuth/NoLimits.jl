@@ -4643,6 +4643,8 @@ mutable struct _LLCache{H, M, S, A, O, K, P, V, SA, DT, EC, SL}
     dual_compress::Bool
     # formulas read states at parameter-dependent times: Enzyme solves stop there (#568)
     ptime_stops::Bool
+    # `_re_kink_possible(dm)`, read per batch: the RE types have no concrete type (#595)
+    re_kink::Bool
     # θ- and b-independent FOCEI data per cache slot: observed values per batch and the
     # ForwardDiff configs of its Gauss-Newton steps (`_focei_memo!`, focei.jl; #529)
     focei_memo::Dict{Any, Any}
@@ -6319,6 +6321,7 @@ function _build_ll_cache_single(
         _de_static_layout(_dm_state_layout_vec(dm)),
         !_dm_time_offsets_dynamic(dm),
         _has_param_time_queries(get_model(dm)),
+        _re_kink_possible(dm),
         Dict{Any, Any}(),
         false
     )

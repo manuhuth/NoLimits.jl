@@ -2106,7 +2106,7 @@ function _laplace_compute_bstar_batch!(
         end
     end
     # mode at the kink of a Laplace random effect (laplace_edge.jl, #595), on every path
-    if isfinite(best_f) && _re_kink_possible(dm)
+    if isfinite(best_f) && ll_cache.re_kink
         snapped = _re_kink_snap(
             dm, info, θ_val, const_cache, ll_cache, tctx, ebounds, b_best, best_f, grad_tol
         )
