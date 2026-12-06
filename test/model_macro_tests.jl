@@ -600,6 +600,13 @@ end
     @test free549(leak549) == Set([:*, :A533])
     @test free549(:((y; c = 2.0) -> y * c)) == Set([:*])
     @test free549(:((y; c) -> y * c * q)) == Set([:*, :q])
+    @test free549(:((y; c = q) -> y * c)) == Set([:*, :q])
+    kwwhere549 = quote
+        f(z::T; c = q) where {T} = z * c
+        f(1.0)
+    end
+    @test free549(kwwhere549) == Set([:*, :q])
+    @test free549(:((y, c = q) -> y * c)) == Set([:*])   # positional defaults are not scanned
     m549 = @Model begin
         @fixedEffects begin
             k = RealNumber(0.4; scale = :log)
@@ -662,6 +669,21 @@ end
         @formulas begin
             mu = begin
                 g = (y; c = 2.0) -> y * c * q549
+                g(k)
+            end
+            obs ~ Normal(mu, 1.0)
+        end
+    end
+    @test_throws "@formulas references undefined symbol(s) q549" @Model begin
+        @fixedEffects begin
+            k = RealNumber(0.4; scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @formulas begin
+            mu = begin
+                g = (y; c = q549) -> y * c
                 g(k)
             end
             obs ~ Normal(mu, 1.0)

@@ -58,6 +58,20 @@ function _nl_signature_args(sig)
     return Expr(:tuple, (_nl_is_call(sig) ? sig.args[2:end] : Any[sig])..., params...)
 end
 
+# Default values of the signatures bound since #549 (`where`, `(y; k = 1) ->`) are free;
+# positional defaults of the other forms are not scanned.
+function _nl_collect_default_syms!(out::Set{Symbol}, sig, bound::Set{Symbol})
+    sig isa Expr || return out
+    if sig.head in (:kw, :(=)) && length(sig.args) == 2
+        _nl_collect_free_syms!(out, sig.args[2], bound)
+    elseif sig.head in (:tuple, :parameters, :block, :where, :call)
+        args = sig.head == :call ? sig.args[2:end] : sig.head == :where ? sig.args[1:1] : sig.args
+        foreach(a -> _nl_collect_default_syms!(out, a, bound), args)
+    end
+    return out
+end
+_nl_scan_defaults(sig) = sig isa Expr && sig.head in (:where, :block)
+
 # Free symbols of a user expression: call heads included; property names, keyword-argument
 # names and locally bound names excluded (`x.Age` contributes `x`, `Normal(; σ = s)`
 # contributes `s`, `j -> f(j)` contributes neither).
@@ -93,6 +107,7 @@ function _nl_collect_free_syms!(out::Set{Symbol}, ex, bound::Set{Symbol} = Set{S
         lhs = ex.args[1]
         if _nl_is_call(lhs)   # short function definition
             inner = union(bound, _nl_collect_bound_syms!(Set{Symbol}(), _nl_signature_args(lhs)))
+            _nl_scan_defaults(lhs) && _nl_collect_default_syms!(out, lhs, inner)
             return _nl_collect_free_syms!(out, ex.args[2], inner)
         elseif lhs isa Expr && lhs.head in (:ref, :.)
             _nl_collect_free_syms!(out, lhs, bound)
@@ -107,6 +122,7 @@ function _nl_collect_free_syms!(out::Set{Symbol}, ex, bound::Set{Symbol} = Set{S
         return _nl_collect_free_syms!(out, ex.args[2], bound)
     elseif ex.head == :-> || ex.head == :function
         inner = union(bound, _nl_collect_bound_syms!(Set{Symbol}(), _nl_signature_args(ex.args[1])))
+        _nl_scan_defaults(ex.args[1]) && _nl_collect_default_syms!(out, ex.args[1], inner)
         return _nl_collect_free_syms!(out, ex.args[2], inner)
     elseif ex.head == :local
         foreach(a -> a isa Expr && _nl_collect_free_syms!(out, a, bound), ex.args)
