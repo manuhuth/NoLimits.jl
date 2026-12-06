@@ -276,6 +276,36 @@ import Turing   # MCMC/VI need the Turing extension loaded (#36)
             )
             @test ForwardDiff.gradient(p -> lp(bp(mk(2, p[1], p[2])), y), θδ) ≈ gref rtol = 1.0e-8 atol = 1.0e-12
         end
+        # Upper-tail counts whose cell bounds F(y - 1), F(y) round to 1 (formerly -Inf or off):
+        # survival-scale bounds; both margins in the upper tail; Frank with θ << 0. References
+        # from 2048-bit inclusion-exclusion at exact margins (Gaussian: quadrature).
+        ut(C, m1 = Poisson(3.0), m2 = Binomial(30, 0.2)) = Copulas.SklarDist(C, (m1, m2))
+        b15 = Binomial(15, 0.3)
+        for (d, y, ref) in (
+                (ut(Copulas.FrankCopula(2, 3.0)), [2, 24], -29.065096402357295),
+                (ut(Copulas.FrankCopula(2, 3.0)), [2, 28], -41.82918355445955),
+                (ut(Copulas.ClaytonCopula(2, 1.5)), [2, 30], -50.597747204061754),
+                (ut(Copulas.ClaytonCopula(2, 2.0)), [12, 27], -44.52065831738294),
+                (ut(Copulas.GumbelCopula(2, 2.0)), [2, 28], -80.52712118867696),
+                (ut(Copulas.GumbelCopula(2, 1.05)), [2, 30], -52.20729522418586),
+                (ut(Copulas.JoeCopula(2, 2.0)), [9, 28], -73.06153296393305),
+                (ut(Copulas.AMHCopula(2, 0.5)), [2, 28], -41.14040386621147),
+                (ut(Copulas.BB7Copula(2, 1.8, 1.5)), [2, 28], -72.42737427711124),
+                (ut(Copulas.GaussianCopula([1.0 0.5; 0.5 1.0])), [2, 28], -55.57211268687802),
+                (ut(Copulas.GaussianCopula([1.0 0.9; 0.9 1.0])), [12, 29], -88.37550032310905),
+                (ut(Copulas.FrankCopula(2, -25.0), b15, b15), [12, 12], -40.573416495277094),
+                (ut(Copulas.FrankCopula(2, -40.0), b15, b15), [9, 9], -44.45266463768854),
+                (ut(Copulas.FrankCopula(2, -40.0), b15, b15), [12, 12], -55.10190663646234),
+            )
+            @test lp(d, y) ≈ ref rtol = 1.0e-9
+        end
+        for (mk, θ, y) in (
+                (p -> Copulas.GumbelCopula(2, p), 2.0, [2, 28]),
+                (p -> Copulas.GaussianCopula([1.0 p; p 1.0]), 0.5, [25, 27]),
+            )
+            fu = v -> lp(ut(mk(v[1]), Poisson(v[2]), Binomial(30, v[3])), y)
+            @test ForwardDiff.gradient(fu, [θ, 3.0, 0.2]) ≈ FiniteDifferences.grad(FiniteDifferences.central_fdm(5, 1), fu, [θ, 3.0, 0.2])[1] rtol = 1.0e-7
+        end
         # Binomial probability as a Dual at the top of its support (cell bound F(8) = 1).
         @test ForwardDiff.derivative(q -> lp(Copulas.SklarDist(Copulas.BB7Copula(2, 4.0, 3.0), (Binomial(8, q), Poisson(4.0))), [8, 16]), 0.25) ≈
             1.0281203803074663 rtol = 1.0e-8
@@ -283,7 +313,7 @@ import Turing   # MCMC/VI need the Turing extension loaded (#36)
         # A node where the generator derivative is not finite and positive counts as empty.
         cext = Base.get_extension(NoLimits, :NoLimitsCopulasExt)
         Gj = Copulas.JoeCopula(2, 6.0).G
-        @test cext._Arch2CellLogIntegrand(Gj, Copulas.ϕ⁻¹(Gj, 0.9), nothing)(1.0) == -Inf
+        @test cext._Arch2CellLogIntegrand(Gj, Copulas.ϕ⁻¹(Gj, 0.9), nothing, false)(1.0) == -Inf
         fj = θ -> lp(bp(Copulas.JoeCopula(2, θ)), [5, 12])
         @test ForwardDiff.derivative(fj, 6.0) ≈ FiniteDifferences.central_fdm(5, 1)(fj, 6.0) rtol = 1.0e-6
         @test sum(exp(lp(bp(Copulas.GumbelCopula(2, 10.0)), [a, b])) for a in 0:8, b in 0:40) ≈ 1 atol = 1.0e-8
