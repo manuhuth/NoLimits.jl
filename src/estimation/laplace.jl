@@ -3601,7 +3601,8 @@ function _laplace_grad_term(
         res = _edge_grad_batch(
             dm, info, θ, b, const_cache, cache, bi;
             hessian = hessian, hmode = hmode, bstar_cache = ebe_cache.bstar_cache,
-            hess_cache = ebe_cache.hess_cache, use_cache = use_cache && eltype(θ) === Float64
+            hess_cache = ebe_cache.hess_cache, use_cache = use_cache && eltype(θ) === Float64,
+            ebe = ebe_cache
         )
         res === nothing || return res
     end

@@ -322,11 +322,14 @@ edge only (one-sided Laplace approximation).
 
 After a fit with modes on the edge at the estimate, an `@info` message names the random
 effects and the number of levels concerned; the fit is not marked as not converged for this
-reason, and the EBE gradient diagnostic ignores the slope of active coordinates. If a mode
-is pushed against an edge where the approximation cannot be applied (the log density is not
-finite at the edge, as for `Gamma` with shape below 1, or the constrained mode is not
-found), the standard formula is used for that level, a warning names the random effect, and
-the fit is marked as not converged. [`GHQuadrature`](ghquadrature.md) and an unbounded
+reason, and the EBE gradient diagnostic ignores the slope of active coordinates. If the
+log density diverges at the edge (`Gamma` or `Beta` with a shape parameter below 1), the
+approximation is not applied there: a level whose mode is pushed against such an edge makes
+the objective infeasible (`-Inf`). When this happens at every parameter value the optimizer
+visits, the fit returns the starting values with a warning and is marked as not converged.
+If `P` is singular at the mode (for example two additive `Exponential` random effects, whose
+log densities are linear on the support), the formula above is undefined, the objective is
+`-Inf` there and a warning names the random effects. [`GHQuadrature`](ghquadrature.md) and an unbounded
 reparameterisation (for example a `Normal` random effect on the log scale) do not rely on
 this approximation.
 

@@ -155,6 +155,30 @@ function _edge_far(g, C, b, e, coords)
     return true
 end
 
+# -P factorizes and no Cholesky pivot is zero up to rounding (nb·eps of the largest diagonal
+# entry). Additive Exponential REs make log f linear along a direction of b, so P = -H is
+# exactly singular and the one-sided formula has no value (#598).
+function _edge_full_rank(H::AbstractMatrix)
+    P = -_scalar_value.(H)
+    all(isfinite, P) || return false
+    C = cholesky(Symmetric(P); check = false)
+    issuccess(C) || return false
+    tol = size(P, 1) * eps(Float64) * maximum(abs, diag(P))
+    return all(j -> C.U[j, j]^2 > tol, axes(P, 1))
+end
+
+function _edge_warn_singular(dm::DataModel, info::REBatchInfo, θ::ComponentArray, cache::_LLCache)
+    tctx = _safe_theta_ctx(dm, info, _laplace_floatize(θ), cache)
+    names = Symbol[]
+    tctx === nothing || _edge_foreach_coord(dm, info, tctx.dists) do _, re, d
+        l, h = _edge_support(d)
+        (isfinite(l) || isfinite(h)) && !(re in names) && push!(names, re)
+        return nothing
+    end
+    @warn "Laplace/FOCEI: the curvature -H of the random effect(s) $(join(names, ", ")) is singular at the empirical Bayes mode (for example additive random effects with a log density linear on the support, such as Exponential), so the one-sided Laplace approximation at the support edge is undefined. The objective is -Inf there. Use GHQuadrature or an unbounded reparameterisation (e.g. a Normal random effect on the log scale)." maxlog = 1
+    return nothing
+end
+
 function _edge_unvech(h, nb::Int)
     H = Matrix{eltype(h)}(undef, nb, nb)
     idx = 1
@@ -210,6 +234,10 @@ function _edge_obj_term(
     logdet == Inf && return nothing
     C = cholesky(Symmetric(-H); check = false)
     C.info == 0 || return nothing
+    if !_edge_full_rank(H)
+        _edge_warn_singular(dm, info, θ, cache)
+        return (logf = -infT, logdet = infT)
+    end
     bv = map(_laplace_value, b)
     e = _edge_values(dm, info, θ, cache, coords)
     f = _LaplaceLogfBatch(dm, info, θ, const_cache, cache, tctx)
@@ -229,12 +257,16 @@ end
 # An outer ForwardDiff pass (Dual θ) sees the Float64 mode as a constant: give the active
 # coordinates the partials of their edge and the free ones those of the restricted
 # implicit-function derivative (as `_laplace_lift_bstar` does for interior modes).
-_edge_lift_bstar(dm, info, θ, b, const_cache, cache, coords, pinned, free) = b
+_edge_lift_bstar(dm, info, θ, b, const_cache, cache, coords, pinned, free, kink) = b
 function _edge_lift_bstar(
         dm::DataModel, info::REBatchInfo, θ::ComponentArray{<:ForwardDiff.Dual}, b,
-        const_cache::REConstantsCache, cache::_LLCache, coords, pinned, free
+        const_cache::REConstantsCache, cache::_LLCache, coords, pinned, free, kink
     )
     bv = map(_laplace_value, b)
+    if kink !== nothing
+        lifted = _kink_lift_bstar(dm, info, θ, bv, const_cache, cache, kink)
+        lifted === nothing || return lifted
+    end
     bl = convert(Vector{eltype(θ)}, bv)
     e = _edge_values(dm, info, θ, cache, coords)
     for m in pinned
@@ -243,6 +275,7 @@ function _edge_lift_bstar(
     end
     isempty(free) && return bl
     H = _laplace_hessian_b(dm, info, _laplace_floatize(θ), bv, const_cache, cache, nothing, 1)
+    _edge_full_rank(H[free, free]) || return bl   # the caller returns infeasible
     g = ForwardDiff.gradient(bw -> _laplace_logf_batch(dm, info, θ, bw, const_cache, cache), bl)
     Δ = (-H[free, free]) \ g[free]
     bl[free] .= bv[free] .+ (Δ .- ForwardDiff.value.(Δ))
@@ -252,12 +285,14 @@ end
 # Value and θ-gradient of the batch term with the one-sided term, or `nothing` (interior
 # path). Ψ = ψ(log f, g, vech H, b, e) with the total derivative
 # dΨ/dθ = ∂Ψ/∂θ + (db̂/dθ)' ∂Ψ/∂b: active coordinates move with their edge, the free ones by
-# db̂_F/dθ = (-H_FF)⁻¹ (∂g_F/∂θ + H_FA de_A/dθ) with the exact Hessian.
+# db̂_F/dθ = (-H_FF)⁻¹ (∂g_F/∂θ + H_FA de_A/dθ) with the exact Hessian. A mode on kinks of
+# log f with no coordinate on an edge takes d log f/dθ and db̂/dθ of the kink active set
+# (laplace_kink.jl, #597). `ebe`: the EBE cache holding the kink memo, or nothing.
 function _edge_grad_batch(
         dm::DataModel, info::REBatchInfo, θ::ComponentArray, b,
         const_cache::REConstantsCache, cache::_LLCache, bi::Int;
         hessian, hmode::_HessMode, bstar_cache = nothing, hess_cache = nothing,
-        use_cache::Bool = false
+        use_cache::Bool = false, ebe = nothing
     )
     coords = _edge_coords(dm, info, θ, b, cache)
     coords === nothing && return nothing
@@ -277,9 +312,16 @@ function _edge_grad_batch(
     pinned = findall(act)
     A = js[pinned]
     free = setdiff(1:nb, A)
+    # ponytail: kinks together with active edge coordinates keep the smooth formula; that
+    # needs the edge rows in the kink KKT system
+    kink = !isempty(A) ? nothing : ebe === nothing ?
+        _kink_active_set(dm, info, θ, b, const_cache, cache)[2] :
+        _kink_detect!(ebe, bi, dm, info, θ, b, const_cache, cache)
     dE = ForwardDiff.jacobian(θv -> _edge_values(dm, info, θv, cache, coords), θ)
     e0 = _edge_values(dm, info, θ, cache, coords)
-    b = _edge_lift_bstar(dm, info, θ, b, const_cache, cache, coords, pinned, free)
+    b = _edge_lift_bstar(dm, info, θ, b, const_cache, cache, coords, pinned, free, kink)
+    ksens = kink === nothing ? nothing :
+        _kink_sensitivity(dm, info, θ, b, const_cache, cache, kink)
     logf_at(θv, bv) = _laplace_logf_batch(dm, info, θv, bv, const_cache, cache)
     grad_at(θv, bv) = ForwardDiff.gradient(bw -> logf_at(θv, bw), bv)
     curv_at(θv, bv) = _vech(
@@ -292,7 +334,7 @@ function _edge_grad_batch(
     Jb = ForwardDiff.jacobian(Fb, b)
     g0 = v0[2:(nb + 1)]
     h0 = v0[(nb + 2):end]
-    negH_definite_without_jitter(_edge_unvech(h0, nb)) || return infeasible
+    _edge_full_rank(_edge_unvech(h0, nb)) || return infeasible
     # the slope enters only through the active coordinates
     gA = zero(g0)
     gA[A] .= g0[A]
@@ -303,16 +345,19 @@ function _edge_grad_batch(
     wb = w[(nb + nv + 1):(2nb + nv)]
     we = w[(2nb + nv + 1):end]
     Gθ = Jθ[2:(nb + 1), :]
-    dθ = Jθ[1, :] .+ Gθ' * wg .+ Jθ[(nb + 2):end, :]' * wh .+ dE' * we
+    env = ksens === nothing ? Jθ[1, :] : ksens.grad_logf   # d log f(b̂(θ), θ)/dθ at a kink
+    dθ = env .+ Gθ' * wg .+ Jθ[(nb + 2):end, :]' * wh .+ dE' * we
     Hex = Jb[1:nb, :]
     Hex = (Hex .+ Hex') ./ 2
-    db = g0 .+ Hex * wg .+ Jb[(nb + 1):end, :]' * wh .+ wb
+    db = (ksens === nothing ? g0 : zero(g0)) .+ Hex * wg .+ Jb[(nb + 1):end, :]' * wh .+ wb
     dbdθ = zeros(promote_type(eltype(Jθ), eltype(Jb), eltype(dE)), nb, nθ)
     dEA = dE[pinned, :]
     dbdθ[A, :] .= dEA
-    if !isempty(free)
+    if ksens !== nothing
+        dbdθ .= ksens.dbdθ
+    elseif !isempty(free)
         Pff = -Hex[free, free]
-        negH_definite_without_jitter(-Pff) || return infeasible
+        _edge_full_rank(-Pff) || return infeasible
         dbdθ[free, :] .= Pff \ (Gθ[free, :] .+ Hex[free, A] * dEA)
     end
     _laplace_store_predictor!(bstar_cache, bi, θ, b, dbdθ)
