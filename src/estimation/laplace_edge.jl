@@ -6,11 +6,13 @@
 # is finite and positive, the integral is restricted to the support side of the edge. With
 # P = -H (the curvature of the method), σ_j² = (P⁻¹)_jj, z_j the distance of the mode from
 # the edge in units of σ_j, and u_j the outward slope of log f times σ_j when the mode sits
-# on the edge (ACTIVE coordinate, z_j ≈ 0; u_j = 0 otherwise), the batch value is
-#     log f(b̂) + q/2 log 2π - 1/2 logdet P + Σ_j [u_j²/2 + log Φ(z_j - u_j)].
-# One such coordinate per batch: the exact Gaussian integral over the half-space. Several:
-# the product of the one-dimensional factors. log Φ(z) is exactly 0 in Float64 for
-# z > 8.3, and such batches take the interior code path unchanged.
+# on the edge (ACTIVE coordinate, z_j ≈ 0; u_j = 0 otherwise), the batch value for one
+# one-sided coordinate is
+#     log f(b̂) + q/2 log 2π - 1/2 logdet P + u_j²/2 + log Φ(z_j - u_j).
+# In general the term is the log Gaussian probability of the support box (both edges of a
+# coordinate together, #596) under the tilted expansion; exact for up to two coordinates
+# within 8.3 SD of an edge, the sum of the one-dimensional terms beyond. Edges farther than
+# 8.3 SD contribute exactly 0 in Float64, and such batches take the interior code path.
 
 # RE distribution constructors without a finite support edge of finite log density.
 const _EDGE_FREE_RE_TYPES = (
@@ -115,29 +117,191 @@ function _edge_coords(dm::DataModel, info::REBatchInfo, θ::ComponentArray, b, c
     return isempty(js) ? nothing : (js, sg, act)
 end
 
-# u²/2 + log Φ(z - u), stable for large u - z.
-function _edge_tau(z, u)
-    t = (u - z) / sqrt(2)
-    return t > 0 ? log(erfcx(t)) + z * (2u - z) / 2 - log(2) : log(erfc(t)) + u^2 / 2 - log(2)
+# G7-K15 rule on [-1, 1] (QUADPACK qk15): nodes of the upper half, Kronrod and Gauss weights.
+const _EDGE_XGK = (
+    0.991455371120812639206854697526329, 0.949107912342758524526189684047851,
+    0.864864423359769072789712788640926, 0.741531185599394439863864773280788,
+    0.586087235467691130294144845693013, 0.405845151377397166906606412076961,
+    0.207784955007898467600689403773245, 0.0,
+)
+const _EDGE_WGK = (
+    0.02293532201052922496373200805897, 0.063092092629978553290700663189204,
+    0.104790010322250183839876322541518, 0.140653259715525918745189590510238,
+    0.16900472663926790282658342659855, 0.190350578064785409913256402421014,
+    0.204432940075298892414161999234649, 0.209482141084727828012999174891714,
+)
+const _EDGE_WG = (
+    0.129484966168869693270611432679082, 0.27970539148927666790146777142378,
+    0.381830050505118944950369775488975, 0.417959183673469387755102040816327,
+)
+
+# Short interval: the difference of Φ values cancels, so integrate directly (K15 rule; the
+# log integrand varies by at most 1 over [a, b]).
+function _edge_logint_short(a, b, β)
+    c = (a + b) / 2
+    h = (b - a) / 2
+    q(t) = β * t - t^2 / 2
+    m = q(c)
+    acc = _EDGE_WGK[8] * one(m)
+    for i in 1:7
+        x = h * _EDGE_XGK[i]
+        acc += _EDGE_WGK[i] * (exp(q(c - x) - m) + exp(q(c + x) - m))
+    end
+    return log(h * acc) + m - log(2π) / 2
 end
 
-# Standardized distance z and outward slope u of edge m, from the gradient g of log f, the
-# Cholesky factor C of P = -H, the mode b and the edge value e.
-function _edge_zu(g, C, b, e, j::Int, s::Int, active::Bool, ::Type{T}) where {T}
-    ej = zeros(T, size(C, 1))
-    ej[j] = one(T)
-    σ = sqrt((C \ ej)[j])
-    z = (s == -1 ? b[j] - e : e - b[j]) / σ
-    u = active ? max(s * g[j], zero(T)) * σ : zero(T)
-    return z, u
+# log ∫_a^b φ(t) exp(βt) dt = β²/2 + log(Φ(b - β) - Φ(a - β)) for a < b, stable in both
+# tails. An infinite bound must carry zero partials (erfcx' is NaN at Inf).
+function _edge_logint(a, b, β)
+    if !isinf(a) && !isinf(b) && _laplace_value((b - a) * (abs(β) + max(-a, b) + 1)) <= 1
+        return _edge_logint_short(a, b, β)
+    end
+    A = a - β
+    B = b - β
+    if A >= 0
+        isinf(b) && return a * (2β - a) / 2 + log(erfcx(A / sqrt(2)) / 2)
+        # log Φc(A) + log(1 - Φc(B)/Φc(A))
+        lr = log(erfcx(B / sqrt(2)) / erfcx(A / sqrt(2))) - (B - A) * (B + A) / 2
+        return a * (2β - a) / 2 + log(erfcx(A / sqrt(2)) / 2) + log(-expm1(lr))
+    elseif B <= 0
+        return _edge_logint(-b, -a, -β)
+    end
+    eb = isinf(b) ? one(B) : erf(B / sqrt(2))
+    ea = isinf(a) ? one(A) : erf(-A / sqrt(2))
+    return β^2 / 2 + log((eb + ea) / 2)
 end
 
+# t ↦ log of the integrand of the outer integral in `_edge_logrect`, minus `shift`.
+struct _EdgeRectOuter{T}
+    γ::T
+    ρ::T
+    s::T
+    a2::T
+    b2::T
+    β2s::T
+    shift::Float64
+end
+
+@inline _edge_cond_bound(c, ρ, t, s) = isinf(c) ? c : (c - ρ * t) / s
+
+function (f::_EdgeRectOuter)(t)
+    a = _edge_cond_bound(f.a2, f.ρ, t, f.s)
+    b = _edge_cond_bound(f.b2, f.ρ, t, f.s)
+    return -t^2 / 2 - log(2π) / 2 + f.γ * t + _edge_logint(a, b, f.β2s) - f.shift
+end
+
+function _edge_gk15(f::F, lo, hi) where {F}
+    c = (lo + hi) / 2
+    h = (hi - lo) / 2
+    fc = exp(f(c))
+    k = _EDGE_WGK[8] * fc
+    gs = _EDGE_WG[4] * fc
+    for i in 1:7
+        x = h * _EDGE_XGK[i]
+        fs = exp(f(c - x)) + exp(f(c + x))
+        k += _EDGE_WGK[i] * fs
+        iseven(i) && (gs += _EDGE_WG[i ÷ 2] * fs)
+    end
+    return k * h, abs(_laplace_value((k - gs) * h))
+end
+
+# Globally adaptive G7-K15 over the pieces of `pts`: bisect the piece with the largest error
+# estimate (primal) until the summed estimate is below `rtol` of the integral; at most
+# `maxseg` pieces.
+function _edge_gk_integrate(f::F, pts, rtol::Float64; maxseg::Int = 200) where {F}
+    segs = [(pts[i], pts[i + 1]) for i in 1:(length(pts) - 1)]
+    vals = [_edge_gk15(f, lo, hi) for (lo, hi) in segs]
+    while length(segs) < maxseg
+        sum(last, vals) <= rtol * abs(sum(v -> _laplace_value(first(v)), vals)) && break
+        k = argmax(map(last, vals))
+        lo, hi = segs[k]
+        m = (lo + hi) / 2
+        segs[k] = (lo, m)
+        vals[k] = _edge_gk15(f, lo, m)
+        push!(segs, (m, hi))
+        push!(vals, _edge_gk15(f, m, hi))
+    end
+    return sum(first, vals)
+end
+
+# Truncation of the outer integral: the integrand is below e^-K of its bound beyond it.
+const _EDGE_RECT_K = 50.0
+
+# Two contributing coordinates: log of the integral of φ₂(t; ρ) exp(β't) over the box
+# [a1, b1] × [a2, b2] in standardized coordinates, computed as a one-dimensional integral
+# over t1 of the stable inner interval term in t2.
+function _edge_logrect(a1, b1, β1, a2, b2, β2, ρ)
+    if abs(_laplace_value(β2)) > abs(_laplace_value(β1))
+        a1, b1, β1, a2, b2, β2 = a2, b2, β2, a1, b1, β1
+    end
+    s = sqrt(1 - ρ^2)
+    # β't <= 0 on the box, so the 2-D integrand is at most exp(min(-t1²/2, β1 t1))
+    βv = abs(_laplace_value(β1))
+    T = βv > 0 ? min(sqrt(2 * _EDGE_RECT_K), _EDGE_RECT_K / βv) : sqrt(2 * _EDGE_RECT_K)
+    lo = _laplace_value(a1) > -T ? a1 : oftype(a1, -T)
+    hi = _laplace_value(b1) < T ? b1 : oftype(b1, T)
+    f0 = _EdgeRectOuter(β1 + ρ * β2, ρ, s, a2, b2, s * β2, 0.0)
+    f = _EdgeRectOuter(f0.γ, ρ, s, a2, b2, f0.β2s, _laplace_value(f0(zero(ρ))))
+    # split where the inner bounds cross the conditional mean (with and without tilt); the
+    # inner term changes over a width s/|ρ| there, so grade the pieces geometrically around
+    # these points (a sharp step next to a long piece is invisible to its nodes)
+    lv, hv = _laplace_value(lo), _laplace_value(hi)
+    ρv, sv, β2v = _laplace_value(ρ), _laplace_value(s), _laplace_value(β2)
+    cuts = Float64[0.0]
+    for c in (a2, b2)
+        (isinf(c) || ρv == 0) && continue
+        for x in (_laplace_value(c) / ρv, (_laplace_value(c) - sv^2 * β2v) / ρv)
+            push!(cuts, x)
+            d = sv / abs(ρv)
+            while d < hv - lv
+                push!(cuts, x - d, x + d)
+                d *= 4
+            end
+        end
+    end
+    cuts = unique!(sort!(filter!(x -> lv < x < hv, cuts)))
+    pts = vcat(lo, oftype.(Ref(lo), cuts), hi)
+    # |K15 - G7| bounds the G7 error; the K15 value is far more accurate
+    return log(_edge_gk_integrate(f, pts, 1.0e-10)) + f.shift
+end
+
+# Coordinates within this many posterior SD of an edge (or held on it) enter the edge term.
+_edge_near(a, b) = min(-_laplace_value(a), _laplace_value(b)) <= _EDGE_FAR_Z
+
+# Edge term of the batch: log of the Gaussian expansion integrated over the support box,
+# relative to the integral over R^q. Per coordinate j: σ_j² = (P⁻¹)_jj, bounds
+# (e - b_j)/σ_j, tilt β_j = g_j σ_j on active coordinates. One or two contributing
+# coordinates: exact; more: the sum of the one-dimensional terms.
 function _edge_corr_chol(g, C, b, e, coords, ::Type{T}) where {T}
     js, sg, act = coords
-    acc = zero(T)
+    cs = unique(js)
+    nc = length(cs)
+    n = size(C, 1)
+    cols = map(cs) do j
+        ej = zeros(T, n)
+        ej[j] = one(T)
+        C \ ej
+    end
+    σ = [sqrt(cols[i][cs[i]]) for i in 1:nc]
+    lo = fill(convert(T, -Inf), nc)
+    hi = fill(convert(T, Inf), nc)
+    β = zeros(T, nc)
     for m in eachindex(js)
-        z, u = _edge_zu(g, C, b, e[m], js[m], sg[m], act[m], T)
-        acc += _edge_tau(z, u)
+        i = findfirst(==(js[m]), cs)
+        j = js[m]
+        t = (e[m] - b[j]) / σ[i]
+        sg[m] == -1 ? (lo[i] = t) : (hi[i] = t)
+        act[m] && (β[i] = sg[m] * max(sg[m] * g[j], zero(T)) * σ[i])
+    end
+    near = [i for i in 1:nc if _edge_near(lo[i], hi[i])]
+    if length(near) == 2
+        i, k = near
+        ρ = cols[i][cs[k]] / (σ[i] * σ[k])
+        return convert(T, _edge_logrect(lo[i], hi[i], β[i], lo[k], hi[k], β[k], ρ))
+    end
+    acc = zero(T)
+    for i in near
+        acc += _edge_logint(lo[i], hi[i], β[i])
     end
     return acc
 end
@@ -149,7 +313,11 @@ function _edge_far(g, C, b, e, coords)
     any(act) && return false
     T = promote_type(eltype(g), eltype(C), eltype(b), eltype(e))
     for m in eachindex(js)
-        z, _ = _edge_zu(g, C, b, e[m], js[m], sg[m], false, T)
+        j = js[m]
+        ej = zeros(T, size(C, 1))
+        ej[j] = one(T)
+        σ = sqrt((C \ ej)[j])
+        z = (sg[m] == -1 ? b[j] - e[m] : e[m] - b[j]) / σ
         _laplace_value(z) > _EDGE_FAR_Z || return false
     end
     return true

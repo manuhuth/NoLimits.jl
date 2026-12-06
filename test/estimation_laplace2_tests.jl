@@ -1545,6 +1545,104 @@ end
     end
 end
 
+@testset "edge term: interval probability and two correlated bounded coordinates (#596)" begin
+    # the one-dimensional interval term and the two-coordinate box integral
+    @test NoLimits._edge_logint(-0.4, 0.9, 0.0) ≈ log(cdf(Normal(), 0.9) - cdf(Normal(), -0.4)) rtol = 1.0e-14
+    @test NoLimits._edge_logint(-1.0e-12, Inf, -30.0) ≈ 450 + logcdf(Normal(), -30 + 1.0e-12) rtol = 1.0e-13
+    @test NoLimits._edge_logint(-Inf, 0.0, 30.0) ≈ 450 + logcdf(Normal(), -30.0) rtol = 1.0e-13
+    @test NoLimits._edge_logint(-0.2, 1.3, -2.0) ≈ 2 + logdiffcdf(Normal(), 3.3, 1.8) rtol = 1.0e-13
+    @test NoLimits._edge_logrect(0.0, Inf, -3.0, -0.7, 1.3, 0.0, 0.0) ≈
+        NoLimits._edge_logint(0.0, Inf, -3.0) + NoLimits._edge_logint(-0.7, 1.3, 0.0) rtol = 1.0e-12
+    # ψ with two contributing coordinates (one active), a third far from its edge; and with
+    # all three contributing, the sum of the one-dimensional terms
+    P = [2.0 0.9 0.3; 0.9 1.5 -0.4; 0.3 -0.4 1.2]
+    coords = ([1, 2, 2, 3], [-1, -1, 1, -1], [true, false, false, false])
+    nb = 3
+    x0 = vcat([-1.2, 0.0, 0.0], NoLimits._vech(-P), [nextfloat(0.0), 0.4, 6.0], [0.0, -0.3, 1.2, -50.0])
+    ψ = x -> NoLimits._edge_psi(x, nb, coords)
+    Hψ = ForwardDiff.hessian(ψ, x0)
+    @test all(isfinite, Hψ)
+    @test Hψ ≈ Hψ' atol = 1.0e-10
+    gψ = FiniteDifferences.grad(central_fdm(5, 1), ψ, x0)[1]
+    @test ForwardDiff.gradient(ψ, x0) ≈ gψ rtol = 1.0e-7 atol = 1.0e-8
+    b3 = [nextfloat(0.0), 0.4, 0.5]
+    e3 = [0.0, -0.3, 1.2, 0.0]
+    σ = sqrt.(diag(inv(P)))
+    t3 = NoLimits._edge_logint(0.0, Inf, -1.2 * σ[1]) + NoLimits._edge_logint(-0.7 / σ[2], 0.8 / σ[2], 0.0) +
+        NoLimits._edge_logint(-0.5 / σ[3], Inf, 0.0)
+    @test NoLimits._edge_corr_chol([-1.2, 0.0, 0.0], cholesky(P), b3, e3, coords, Float64) ≈ t3 rtol = 1.0e-12
+
+    # y linear in (η1, η2), η1 two-sided, η2 one-sided: the posterior of each ID is a
+    # Gaussian truncated to the box. IDs 1-3: η2 far from its edge, η1 two-sided (#596 item
+    # 1); IDs 4-6: both coordinates near or on an edge and correlated (item 2).
+    model = @Model begin
+        @fixedEffects begin
+            μ = RealNumber(0.2)
+            ω = RealNumber(0.5; scale = :log)
+            s2 = RealNumber(1.0; scale = :log)
+            σ = RealNumber(0.3; scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+            x = Covariate()
+        end
+        @randomEffects begin
+            η1 = RandomEffect(truncated(Normal(0.0, ω), -0.6, 0.6); column = :ID)
+            η2 = RandomEffect(Exponential(s2); column = :ID)
+        end
+        @formulas begin
+            y ~ Normal(μ + η1 + η2 * x, σ)
+        end
+    end
+    rng = Xoshiro(596)
+    df = DataFrame(ID = String[], t = Float64[], x = Float64[], y = Float64[])
+    for (i, (o1, e2)) in enumerate(((-0.9, 3.0), (0.0, 3.0), (0.8, 3.0), (0.7, -0.2), (-0.3, 0.05), (-0.75, 0.3))),
+            x in 1.0:4.0
+        push!(df, ("k$i", x, x, 0.2 + o1 + e2 * x + 0.3 * randn(rng)))
+    end
+    dm = DataModel(model, df; primary_id = :ID, time_col = :t)
+    groups = [(df.y[df.ID .== id], df.x[df.ID .== id]) for id in unique(df.ID)]
+    # exact log marginal: η1 in closed form, η2 by Simpson's rule on [0, 6]
+    function reference(μ, ω, s2, σ)
+        lZ = logdiffcdf(Normal(), 0.6 / ω, -0.6 / ω)
+        tot = zero(μ)
+        for (y, x) in groups
+            n = length(y)
+            r = y .- μ
+            A = n / σ^2 + 1 / ω^2
+            lf = η2 -> begin
+                rr = r .- η2 .* x
+                m = sum(rr) / σ^2 / A
+                -n / 2 * log(2π * σ^2) - sum(abs2, rr) / (2σ^2) - log(ω) - log(2π) / 2 - lZ - log(s2) -
+                    η2 / s2 + log(2π / A) / 2 + A * m^2 / 2 +
+                    logdiffcdf(Normal(), sqrt(A) * (0.6 - m), sqrt(A) * (-0.6 - m))
+            end
+            N = 6000
+            h = 6.0 / N
+            lv = [lf(k * h) for k in 0:N]
+            mx = maximum(lv)
+            w = [k == 0 || k == N ? 1.0 : (isodd(k) ? 4.0 : 2.0) for k in 0:N]
+            tot += mx + log(h / 3 * sum(w .* exp.(lv .- mx)))
+        end
+        return tot
+    end
+    for θv in ((0.2, 0.5, 1.0, 0.3), (0.0, 0.9, 0.5, 0.4), (0.3, 0.3, 2.0, 0.25))
+        θ = ComponentArray(μ = θv[1], ω = θv[2], s2 = θv[3], σ = θv[4])
+        gref = FiniteDifferences.grad(central_fdm(5, 1), x -> reference(x...), collect(θ))[1]
+        for method in (NoLimits.Laplace(), NoLimits.FOCEI())
+            v, g = NoLimits.objective_and_gradient(method, dm, θ)
+            @test isapprox(v, reference(θv...); atol = 1.0e-7)
+            @test isapprox(collect(g), gref; rtol = 1.0e-5, atol = 1.0e-6)
+        end
+    end
+    # outer ForwardDiff over the analytic gradient (nested Duals through the box integral)
+    θ0 = ComponentArray(μ = 0.2, ω = 0.5, s2 = 1.0, σ = 0.3)
+    gfun = x -> collect(NoLimits.objective_and_gradient(NoLimits.Laplace(), dm, ComponentArray(x, getaxes(θ0)))[2])
+    Had = ForwardDiff.jacobian(gfun, collect(θ0))
+    Hfd = FiniteDifferences.jacobian(central_fdm(5, 1), gfun, collect(θ0))[1]
+    @test isapprox(Had, Hfd; rtol = 1.0e-5, atol = 1.0e-5)
+end
+
 @testset "singular curvature of additive edge random effects is infeasible (#598)" begin
     # log f depends on η1 + η2 only and the Exponential log densities are linear: -H is
     # exactly singular, and the one-sided formula is undefined

@@ -293,20 +293,32 @@ edge only (one-sided Laplace approximation).
   support; the other coordinates of the batch satisfy the usual stationarity condition. An
   active coordinate is stored as the floating-point number next to the edge inside the
   support, so the reported empirical Bayes estimate differs from the edge in the last bit.
-- With `P = -H` the curvature at the constrained mode, `σ_j² = (P⁻¹)_jj`, `z_j` the
-  distance of the mode from the edge divided by `σ_j` (0 for an active coordinate) and `u_j`
-  the outward slope of an active coordinate times `σ_j` (0 otherwise), the batch
-  contribution is `log f(b*) + (q/2) log 2π - ½ logdet P + Σ_j [u_j²/2 + log Φ(z_j - u_j)]`.
-- For one bounded coordinate per batch (with any number of unbounded random effects) this
-  is the exact integral of the second-order expansion over the half-space, so the value is
-  the exact marginal when the log joint density is quadratic on the support. For several
-  bounded coordinates the product of the one-dimensional factors is used, which is exact
-  when these coordinates are uncorrelated under `P⁻¹`.
+- With `P = -H` the curvature at the constrained mode `b*`, `σ_j² = (P⁻¹)_jj`, the
+  standardized bounds `l_j = (lo_j - b*_j)/σ_j` and `h_j = (hi_j - b*_j)/σ_j` of the support
+  `[lo_j, hi_j]` (infinite for a side without such an edge) and `β_j` the slope of the log
+  joint density at an active coordinate times `σ_j` (0 otherwise), the term for one bounded
+  coordinate is `β_j²/2 + log(Φ(h_j - β_j) - Φ(l_j - β_j))`, and the batch contribution is
+  `log f(b*) + (q/2) log 2π - ½ logdet P` plus this term. Both edges of a two-sided support
+  (`Uniform`, `truncated(d, lo, hi)`) enter together as one interval probability.
+- A bounded coordinate *contributes* when it is active or its mode is within 8.3 posterior
+  standard deviations of an edge. For one or two contributing coordinates per batch (with
+  any number of unbounded random effects and of bounded ones farther from their edges) the
+  term is the exact integral of the second-order expansion over the support box, so the
+  value is the exact marginal when the log joint density is quadratic on the support. Two
+  coordinates use their correlation under `P⁻¹` (a bivariate Gaussian box probability,
+  computed as a one-dimensional adaptive Gauss-Kronrod integral of the closed-form
+  conditional term, to about `1e-13` for moderate correlation and `1e-11` as `|ρ|`
+  approaches 1). For three or more contributing coordinates
+  the sum of the one-dimensional terms is used, which is exact when these coordinates are
+  uncorrelated under `P⁻¹`; for correlated coordinates [`GHQuadrature`](ghquadrature.md)
+  gives the exact marginal.
 - The objective is continuous when a mode moves onto or off the edge, and continuously
-  differentiable when the third derivatives of the log joint density vanish there.
-  `log Φ(z)` is below `1.4e-3` in absolute value for `z ≥ 3` and exactly zero in double
-  precision for `z > 8.3`: modes farther than that from the edge, and all models without
-  such random effects, keep the value of the standard formula bit for bit.
+  differentiable when the third derivatives of the log joint density vanish there. It jumps
+  by the error of the sum rule where the number of contributing coordinates of a batch
+  changes between two and three. An edge `z ≥ 3` posterior standard deviations from the
+  mode changes the term by at most `1.4e-3`, and by exactly zero in double precision for
+  `z > 8.3`: modes farther than that from every edge, and all models without such random
+  effects, keep the value of the standard formula bit for bit.
 - The outer gradient is exact: active coordinates move with the edge (not at all for a fixed
   edge), free coordinates by the implicit function theorem restricted to them.
 
