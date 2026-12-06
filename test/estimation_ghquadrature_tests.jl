@@ -607,7 +607,9 @@ end  # @testset "GHQuadrature nodes.jl"
         @test kern(sg25) ≈ NoLimits.batch_loglik_ghq(dm, info, θ, re_m, sg25, const_cache, ll_cache) atol = 1.0e-6
         kern(sg9)
         # 16 extra nodes: only the per-node result vector may grow
-        @test @allocated(kern(sg25)) - @allocated(kern(sg9)) <= 16 * 32
+        # Below -O2 (suite children run -O0) BLAS trmv! boxes its arguments, 104 B per node.
+        limit = Base.JLOptions().opt_level >= 2 ? 512 : 2048
+        @test @allocated(kern(sg25)) - @allocated(kern(sg9)) <= limit
     end
 
     @testset "_ghq_validate_re_distributions: Normal passes" begin
