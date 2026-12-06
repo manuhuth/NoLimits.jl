@@ -175,10 +175,18 @@ using OrdinaryDiffEq
         # truncated there, so less than AMT is delivered (#308).
         df_over = copy(df_evt)
         df_over.AMT = [0.0, 2.0, 0.0]
-        @test_logs (:warn, r"truncat") match_mode = :any DataModel(
-            model, df_over; primary_id = :ID, time_col = :t,
+        dm_over = @test_logs (:warn, r"truncat") match_mode = :any DataModel(
+            set_solver_config(model; closed_form = :off), df_over; primary_id = :ID, time_col = :t,
             evid_col = :EVID, amt_col = :AMT, rate_col = :RATE, cmt_col = :CMT
         )
+        # The dense plotting grid keeps the stop time (t = 4) out of the span (0, 2): a
+        # numerical solution has no value there.
+        ind_over = get_individual(dm_over, 1)
+        @test maximum(NoLimits._dense_time_grid(ind_over)) == 2.0
+        curve = NoLimits._fit_curve_from_cache(
+            dm_over, NoLimits.build_plot_cache(dm_over), 1, :y, nothing, d -> d.μ
+        )
+        @test curve.preds ≈ 0.5 .* curve.x_fit atol = 1.0e-6
 
         # A RATE opposing AMT would silently reverse the dose direction (#170).
         df_bad = copy(df_evt)

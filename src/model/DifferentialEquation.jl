@@ -185,7 +185,7 @@ _de_start_time(sol::SciMLBase.AbstractODESolution) = first(sol.prob.tspan)
 _de_start_time(sol) = nothing
 @noinline _de_before_start(t, t0) = throw(
     DomainError(
-        t, "A formula requests the ODE solution at t = $(t), before the start of the integration at t = $(t0). Change the time offset or pass an earlier t0 to DataModel."
+        t, "A formula requests the ODE solution at t = $(t), before the start of the integration at t = $(t0). A time offset that depends on parameters must keep the formula times inside the integration span."
     )
 )
 

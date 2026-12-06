@@ -282,6 +282,13 @@ end
         @test f(v0) ≈ ll_an(v0) rtol = 1.0e-7
         @test ForwardDiff.gradient(f, v0) ≈ g_an rtol = 1.0e-6
         @test ForwardDiff.derivative(τ -> f([0.5, τ, 0.2]), 0.3) ≈ g_an[2] rtol = 1.0e-6
+        # The dense plotting grid starts at t0 = 0, before t0 + τ: there the lagged time is
+        # clamped to the start and the curve reads the initial state.
+        curve = NoLimits._fit_curve_from_cache(
+            dm_lag, NoLimits.build_plot_cache(dm_lag), 1, :y, nothing, mean
+        )
+        @test first(curve.x_fit) == 0.0
+        @test curve.preds ≈ 5.0 .* exp.(-0.5 .* max.(curve.x_fit .- 0.3, 0.0)) rtol = 1.0e-7
         # Past the end of the span (t - τ = 5.5 > 5) a numerical solution would be
         # extrapolated, so the point scores -Inf (#533); the closed form is exact there.
         v_late = [0.5, -0.5, 0.2]

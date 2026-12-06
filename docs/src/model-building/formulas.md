@@ -71,7 +71,7 @@ These offsets are exposed through `get_formulas_time_offsets(...)` and handled a
 - Constant offsets extend the integration window and save grid as needed.
 - Times built from `t`, numbers and covariates (e.g., `x1(t + dt)` with a covariate `dt`) also extend the integration window.
 - These times are checked per outcome, on the rows where that outcome is observed: a time before the start of an individual's trajectory is rejected. On rows where the outcome is missing, the time is clamped into the integration window.
-- Times that depend on parameters (e.g., `x1(t - τ)`) are checked at evaluation: on the numerical ODE path, a time before the start or after the end of the integration window raises a `DomainError`, which estimation scores as `-Inf`. Plotting, prediction and simulation solve up to the end such a time needs at the given parameters.
+- Times that depend on parameters (e.g., `x1(t - τ)`) are checked at evaluation: on the numerical ODE path, a time before the start or after the end of the integration window raises a `DomainError`, which estimation scores as `-Inf`. Plotting, prediction and simulation solve up to the end such a time needs at the given parameters. On the dense time grid of `plot_fits`, which starts at the start of the integration, a time before the start (`x1(t - τ)` with `t < t0 + τ`) reads the initial state.
 - Non-constant offsets (e.g., expressions involving covariates) require dense ODE solving mode.
 
 ## Example: Multiple Deterministic Nodes and Outcomes

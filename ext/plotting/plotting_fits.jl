@@ -610,7 +610,7 @@ function plot_fits(
                     for (j, t) in enumerate(x_fit)
                         vary = _dense_vary(dm, t)
                         obs = calculate_formulas_obs(
-                            get_model(dm), θ, η_ind, get_const_cov(ind), vary, sol_accessors
+                            get_model(dm), θ, η_ind, get_const_cov(ind), vary, _dense_accessors(sol_accessors)
                         )
                         dist = getproperty(obs, obs_name)
                         _store_stat!(preds, d, j, dist, plot_func, is_mv, n_marginals)
@@ -705,7 +705,7 @@ function plot_fits(
                 if use_dense
                     vary = _dense_vary(dm, x_fit[j])
                     obs = calculate_formulas_obs(
-                        get_model(dm), θ, η_ind, get_const_cov(ind), vary, sol_accessors
+                        get_model(dm), θ, η_ind, get_const_cov(ind), vary, _dense_accessors(sol_accessors)
                     )
                     dist = getproperty(obs, obs_name)
                 else
