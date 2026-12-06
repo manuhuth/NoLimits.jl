@@ -208,6 +208,7 @@ function plot_vpc(
         end
         n_bins_eff = _resolve_n_bins(x_for_bins, n_bins)
         edges = _bin_edges_quantile(x_for_bins, n_bins_eff)
+        n_bins_eff = length(edges) - 1
         x_centers = _bin_centers(x_for_bins, edges)
 
         sim_x_all = Float64[]
