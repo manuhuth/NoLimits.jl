@@ -67,6 +67,24 @@ end
     length(b) == get_batch_re_dim(batch) || _dev_b_length_error(fname, length(b), get_batch_re_dim(batch))
     return nothing
 end
+# Every simplex level of the natural batch vector b (chart layout `cbatch`) has entries >= 0
+# that sum to 1.
+function _dev_check_simplex(fname::Symbol, dm::DataModel, cbatch::REBatchInfo, b)
+    names = get_re_names(get_laplace_cache(get_re_group_info(dm)))
+    pos = 0
+    for (ri, rinfo) in enumerate(get_re_info(cbatch)), _ in rinfo.ranges
+        n = rinfo.nat_dim
+        if _is_chart(rinfo)
+            x = [Float64(_scalar_value(b[pos + k])) for k in 1:n]
+            tol = max(1.0e-6, n * Float64(eps(typeof(_scalar_value(b[pos + 1])))))
+            (all(>=(0), x) && abs(sum(x) - 1) <= tol) || throw(
+                ArgumentError("$(fname): the value $(x) of the simplex-valued random effect $(names[ri]) is not on the simplex (entries >= 0 that sum to 1; the sum is $(sum(x)))."),
+            )
+        end
+        pos += n
+    end
+    return nothing
+end
 # Draws laid out for another `constants_re` would be read row by row against this layout.
 function _dev_check_draws(fname::Symbol, infos, draws)
     length(draws) == length(infos) ||
@@ -189,7 +207,7 @@ function re_logprior(
     _dev_check_b(:re_logprior, batch, b)
     anneal_sds = _as_namedtuple(anneal_sds)
     if _has_chart(dm)
-        cbatch, u = _dev_chart(dm, batch, b)
+        cbatch, u = _dev_chart(:re_logprior, dm, batch, b)
         return _re_logpdf_batch(
             dm, cbatch, θ, u, const_cache, _dev_ll_cache(dm, cache); anneal_sds = anneal_sds
         )::promote_type(eltype(θ), eltype(b))
@@ -255,7 +273,7 @@ function complete_data_loglikelihood(
     _dev_check_b(:complete_data_loglikelihood, batch, b)
     anneal_sds = _as_namedtuple(anneal_sds)
     if _has_chart(dm)
-        cbatch, u = _dev_chart(dm, batch, b)
+        cbatch, u = _dev_chart(:complete_data_loglikelihood, dm, batch, b)
         return _laplace_logf_batch(
             dm, cbatch, θ, u, const_cache, _dev_ll_cache(dm, cache);
             anneal_sds = anneal_sds, tctx = tctx
@@ -294,7 +312,7 @@ function complete_data_loglikelihood_gradient(
     )
     _dev_check_b(:complete_data_loglikelihood_gradient, batch, b)
     if _has_chart(dm)
-        cbatch, u = _dev_chart(dm, batch, b)
+        cbatch, u = _dev_chart(:complete_data_loglikelihood_gradient, dm, batch, b)
         return _dev_logf_gradient(
             dm, cbatch, θ, u, const_cache, _dev_ll_cache(dm, cache)
         )::Vector{promote_type(eltype(θ), eltype(b))}
@@ -333,7 +351,7 @@ function complete_data_loglikelihood_hessian(
         curvature::AbstractCurvature = ExactHessianCurvature()
     )
     _dev_check_b(:complete_data_loglikelihood_hessian, batch, b)
-    batch, b = _dev_chart(dm, batch, b)
+    batch, b = _dev_chart(:complete_data_loglikelihood_hessian, dm, batch, b)
     return inner_curvature(
         curvature, dm, batch, θ, b, const_cache,
         _dev_ll_cache(dm, cache, curvature), CurvatureWorkspace()
@@ -410,10 +428,12 @@ end
 # ── Posterior / empirical Bayes / marginal ───────────────────────────────────
 
 # Laplace batch forms take a natural-layout batch and mode; simplex REs are evaluated in
-# the ALR chart (see re_batch.jl). The identity for every other model.
-function _dev_chart(dm::DataModel, batch::REBatchInfo, b_star)
+# the ALR chart (see re_batch.jl). The identity for every other model. The chart map is
+# invariant under scaling, so a value off the simplex is rejected here.
+function _dev_chart(fname::Symbol, dm::DataModel, batch::REBatchInfo, b_star)
     cbatch = _chart_batch_info(dm, batch)
     cbatch === batch && return batch, b_star
+    _dev_check_simplex(fname, dm, cbatch, b_star)
     return cbatch, _chart_from_natural(cbatch, b_star)
 end
 
@@ -495,7 +515,7 @@ function empirical_bayes_covariance(
     get_batch_re_dim(batch) == 0 && return zeros(eltype(θ), 0, 0)
     c = _dev_ll_cache(dm, cache, curvature)
     θ_re = symmetrize_psd_parameters(θ, get_fixed(get_model(dm)))
-    batch, b_star = _dev_chart(dm, batch, b_star)
+    batch, b_star = _dev_chart(:empirical_bayes_covariance, dm, batch, b_star)
     _, _, chol = _laplace_logdet_negH(
         dm, batch, θ_re, b_star, const_cache, c, nothing, 1;
         jitter = jitter, max_tries = max_tries, adaptive = adaptive,
@@ -568,7 +588,7 @@ function _laplace_marginal_batch(
     )
     _dev_check_b(:laplace_marginal, batch, b_star)
     c = _dev_ll_cache(dm, cache, curvature)
-    batch, b_star = _dev_chart(dm, batch, b_star)
+    batch, b_star = _dev_chart(:laplace_marginal, dm, batch, b_star)
     r = _edge_possible(dm) ? _edge_obj_term(
             dm, batch, θ, b_star, const_cache, c, 1;
             hessian = (; jitter, max_tries, growth = 10.0, adaptive, scale_factor),
@@ -675,7 +695,7 @@ function laplace_marginal_gradient(
     _depwarn_hutchinson(use_hutchinson, hutchinson_n)
     scale = _dev_check_scale(scale)
     c = _dev_ll_cache(dm, cache, curvature)
-    batch, b_star = _dev_chart(dm, batch, b_star)
+    batch, b_star = _dev_chart(:laplace_marginal_gradient, dm, batch, b_star)
     res = _edge_possible(dm) ? _edge_grad_batch(
             dm, batch, θ, b_star, const_cache, c, 1;
             hessian = (; jitter, max_tries, growth, adaptive, scale_factor), hmode = curvature
@@ -986,7 +1006,7 @@ function sample_random_effect_draws(
             Float64(n_samples), :importance
         )
         # Simplex REs: proposal and weights in the ALR chart (identity otherwise).
-        cbatch, u_star = _dev_chart(dm, batch, b_star)
+        cbatch, u_star = _dev_chart(:sample_random_effect_draws, dm, batch, b_star)
         Σ = empirical_bayes_covariance(
             _sampling_dm(dm), θ_re, cbatch, u_star; const_cache = const_cache, cache = c
         )

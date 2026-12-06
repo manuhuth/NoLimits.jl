@@ -261,7 +261,9 @@ This release changes the plotting API without deprecation paths:
   include the term `Σ_k log η_k` of the change of variables; their per-individual and
   population forms are unchanged. The `:importance` proposal of
   `sample_random_effect_draws` is Gaussian in `u`, with draws returned on the simplex;
-  before, its covariance was singular.
+  before, its covariance was singular. A batch vector whose simplex part has a negative
+  entry or does not sum to 1 (tolerance `1e-6`) raises an `ArgumentError`; before, the
+  mode-based primitives evaluated it at its normalization or raised a `DomainError`.
 
 - `get_loglikelihood` of a `GHQuadrature` fit, its Wald and profile intervals in
   `compute_uq`, and the method-developer `ghq_marginal` solve the empirical-Bayes modes

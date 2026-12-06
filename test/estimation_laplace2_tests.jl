@@ -2022,6 +2022,24 @@ end
             @test gr[1] ≈ FiniteDifferences.central_fdm(5, 1)(g, zx) rtol = 1.0e-7
             @test abs(only(complete_data_loglikelihood_gradient(dm, infos[bi], θ, eb[bi]; const_cache = cc))) < 1.0e-6
         end
+        # A batch vector off the simplex is rejected by every chart-routed primitive.
+        for x in ([0.36, 0.84], [-0.1, 1.1])
+            for f in (
+                    complete_data_loglikelihood, re_logprior, complete_data_loglikelihood_gradient,
+                    complete_data_loglikelihood_hessian,
+                )
+                @test_throws ArgumentError f(dm, infos[1], θ, x; const_cache = cc)
+            end
+            for f in (
+                    laplace_marginal, laplace_marginal_gradient, empirical_bayes_covariance,
+                    sample_random_effect_draws,
+                )
+                @test_throws ArgumentError f(dm, θ, infos[1], x; const_cache = cc)
+            end
+        end
+        @test_throws r"laplace_marginal: .* random effect η is not on the simplex" laplace_marginal(
+            dm, θ, infos[1], [0.36, 0.84]; const_cache = cc
+        )
         for method in (NoLimits.Laplace(), NoLimits.FOCEI(), NoLimits.FOCEI(; interaction = false))
             obj(x) = NoLimits.objective_and_gradient(method, dm, ComponentArray(x, getaxes(θ)))[1]
             v, g = NoLimits.objective_and_gradient(method, dm, θ)

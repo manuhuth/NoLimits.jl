@@ -287,7 +287,8 @@ Simplex-valued random effects (`MvLogitNormal`, `Dirichlet`) with `d + 1` compon
 mode or curvature in their natural coordinates, so the mode-based primitives work in the `d`
 additive-log-ratio coordinates `u_k = log(η_k / η_{d+1})`. The batch vector `b` is passed and
 returned on the natural scale in every function. `empirical_bayes` returns the mode in `u`
-mapped to the simplex; `laplace_marginal` and `ghq_marginal` integrate over `u`. The batch
+mapped to the simplex; `laplace_marginal` and `ghq_marginal` integrate over `u`. A batch vector whose simplex part
+has a negative entry or does not sum to 1 raises an `ArgumentError` in the functions below. The batch
 forms of `complete_data_loglikelihood` and `re_logprior` return the densities in `u`,
 `log p(y, u | θ) = log p(y, η | θ) + Σ_k log η_k` and `log p(u | θ) = log p(η | θ) + Σ_k log η_k`;
 `complete_data_loglikelihood_gradient` and `complete_data_loglikelihood_hessian` return the
