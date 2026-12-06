@@ -237,6 +237,29 @@ end
         @test isfinite(vLn) && isfinite(vFn)
         @test vLn ≈ -19.10298 rtol = 1.0e-4    # best mode by an independent multistart Newton
         @test vFn ≈ vLn rtol = 0.01
+
+        @testset "multistart_progress counts individuals (#587)" begin
+            # Site A: one individual with its mode at 0 (no multistart), RE dimension 2;
+            # site B: three saddle individuals, dimension 4.
+            # The bar starts at the work done before B: 1 of 4 individuals, not 2 of 6 coordinates.
+            df_p = DataFrame(
+                ID = repeat(1:4, inner = 2), SITE = repeat(["A", "B", "B", "B"], inner = 2),
+                t = repeat([0.0, 1.0], 4), y = [-1.0, -1.2, 2.3, 2.0, 1.8, 2.2, 2.6, 2.4]
+            )
+            dm_p = DataModel(model_n, df_p; primary_id = :ID, time_col = :t)
+            txt = mktemp() do path, io
+                redirect_stderr(io) do
+                    NoLimits.objective_and_gradient(
+                        NoLimits.Laplace(; multistart_progress = true), dm_p, θn;
+                        serialization = SciMLBase.EnsembleSerial()
+                    )
+                end
+                flush(io)
+                read(path, String)
+            end
+            pct = [parse(Int, m.captures[1]) for m in eachmatch(r"EBE multistart\s+(\d+)%", txt)]
+            @test !isempty(pct) && first(pct) == 25 && last(pct) == 100
+        end
     end
 
     @testset "EB multistart streams keyed by ID label (#532)" begin

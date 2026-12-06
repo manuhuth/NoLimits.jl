@@ -525,6 +525,16 @@ function _ba_optim_solve(
         end
         return H
     end
-    optf = OptimizationFunction(obj; grad = grad!, hess = hess!)
+    optf = if SciMLBase.requireshessian(optimizer)
+        # SecondOrder adtype silences OptimizationBase's per-solve warning (#587); `fg`
+        # and `hv` are supplied so no derivative is taken by AD over `obj`.
+        fg!(G, b, p) = (grad!(G, b, p); obj(b, p))
+        hv!(Hv, b, v, p) = mul!(Hv, hess!(similar(b, length(b), length(b)), b, p), v)
+        DI = Optimization.OptimizationBase.DifferentiationInterface
+        ad = Optimization.AutoForwardDiff()
+        OptimizationFunction(obj, DI.SecondOrder(ad, ad); grad = grad!, hess = hess!, fg = fg!, hv = hv!)
+    else
+        OptimizationFunction(obj; grad = grad!, hess = hess!)
+    end
     return solve(OptimizationProblem(optf, b0), optimizer; optim_kwargs...)
 end

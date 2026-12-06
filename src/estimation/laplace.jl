@@ -2264,6 +2264,9 @@ function _ms_showvalues(t::_MSProgressTally)
     ]
 end
 
+# Individuals of a batch for the EBE progress bars; batches without random effects count 0.
+_progress_n_inds(info) = get_n_b(info) > 0 ? length(get_inds(info)) : 0
+
 # `nbi`: individuals of batch `bi`; counted under the lock, so the 100% update comes last.
 function _ms_progress_update!(t::_MSProgressTally, nbi, bi, stats)
     lock(t.lock) do
@@ -2416,7 +2419,7 @@ function _laplace_get_bstar_impl!(
         fill!(cache.grad_cache.last_valid, false)
     end
     total_inds = sum(
-        max(0, get_n_b(info))
+        _progress_n_inds(info)
             for (bi, info) in enumerate(batch_infos)
             if active_batches === nothing || bi ∈ active_batches;
         init = 0
@@ -2458,10 +2461,10 @@ function _laplace_get_bstar_impl!(
                     mcmc_candidates_by_batch[bi],
                 edge = edge
             )
-            new_count = Threads.atomic_add!(ind_counter, max(0, get_n_b(info))) +
-                max(0, get_n_b(info))
+            n_ind = _progress_n_inds(info)
+            new_count = Threads.atomic_add!(ind_counter, n_ind) + n_ind
             ProgressMeter.update!(p, new_count)
-            tally === nothing || _ms_progress_update!(tally, max(0, get_n_b(info)), bi, stats)
+            tally === nothing || _ms_progress_update!(tally, n_ind, bi, stats)
         end
     else
         ll_cache_local = ll_cache isa AbstractVector ? ll_cache[1] : ll_cache
@@ -2480,9 +2483,9 @@ function _laplace_get_bstar_impl!(
                     mcmc_candidates_by_batch[bi],
                 edge = edge
             )
-            ind_done += max(0, get_n_b(info))
+            ind_done += _progress_n_inds(info)
             ProgressMeter.update!(p, ind_done)
-            tally === nothing || _ms_progress_update!(tally, max(0, get_n_b(info)), bi, stats)
+            tally === nothing || _ms_progress_update!(tally, _progress_n_inds(info), bi, stats)
         end
     end
     ProgressMeter.finish!(p)

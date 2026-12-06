@@ -326,14 +326,19 @@ end
     ) == (Int8(0), nothing)
 end
 
-@testset "Hessian-based inner optimizer gets a SecondOrder adtype (#471)" begin
+@testset "Hessian-based inner optimizer gets a SecondOrder adtype (#471, #587)" begin
     # OptimizationBase warned once per inner solve when the adtype was not SecondOrder.
-    for M in (NoLimits.Laplace, NoLimits.FOCEI)
+    # fx_mg_dm has nested batches, solved on the block-arrow path (#587)
+    cases = (
+        (fx_re_dm(), NoLimits.Laplace, (;), OptimizationOptimJL.Newton()),
+        (fx_re_dm(), NoLimits.FOCEI, (;), OptimizationOptimJL.Newton()),
+        (fx_mg_dm(), NoLimits.Laplace, (;), OptimizationOptimJL.NewtonTrustRegion()),
+        (fx_mg_dm(), NoLimits.FOCEI, (;), OptimizationOptimJL.NewtonTrustRegion()),
+        (fx_mg_dm(), NoLimits.FOCEI, (; interaction = false), OptimizationOptimJL.Newton()),
+    )
+    for (dm, M, extra, inner) in cases
         logs, res = Test.collect_test_logs(min_level = Base.CoreLogging.Warn) do
-            fit_model(
-                fx_re_dm(),
-                M(; inner_optimizer = OptimizationOptimJL.Newton(), optim_kwargs = (maxiters = 2,))
-            )
+            fit_model(dm, M(; extra..., inner_optimizer = inner, optim_kwargs = (maxiters = 2,)))
         end
         @test isfinite(NoLimits.get_objective(res))
         @test !any(l -> occursin("second order", string(l.message)), logs)
