@@ -7,6 +7,7 @@ module NoLimitsCopulasExt
 
 using NoLimits: NoLimits
 using Copulas: Copulas, SklarDist
+using SpecialFunctions: loggamma
 using Distributions: Distributions, ContinuousUnivariateDistribution,
     DiscreteUnivariateDistribution
 
@@ -23,7 +24,14 @@ function NoLimits._fast_logpdf(d::SklarDist, y::AbstractVector{<:Real})
     C = d.C
     gauss2 = C isa Copulas.GaussianCopula && length(ms) == 2
     C isa Copulas.EllipticalCopula && !gauss2 &&
-        throw(ArgumentError("SklarDist outcomes with discrete marginals need a copula with a deterministic cdf; Copulas.jl evaluates elliptical copula cdfs such as that of $(nameof(typeof(C))) in $(length(ms)) dimensions numerically, by randomized quasi-Monte Carlo for GaussianCopula. Use a bivariate GaussianCopula or an Archimedean copula such as ClaytonCopula, GumbelCopula or FrankCopula."))
+        throw(ArgumentError("SklarDist outcomes with discrete marginals need a copula with a deterministic cdf; Copulas.jl evaluates elliptical copula cdfs such as that of $(nameof(typeof(C))) in $(length(ms)) dimensions numerically, by randomized quasi-Monte Carlo for GaussianCopula. $_DISCRETE_SUPPORTED"))
+    # Other classes have no evaluator of small cells, where inclusion-exclusion cancels (#557).
+    (
+        C isa Copulas.IndependentCopula || gauss2 || C isa Copulas.ArchimedeanCopula{2} ||
+            C isa Copulas.FGMCopula || C isa Copulas.ClaytonCopula
+    ) || throw(ArgumentError("SklarDist outcomes with discrete marginals are not supported for $(_copula_name(C)) in $(length(ms)) dimensions: its small cell probabilities cannot be evaluated accurately. $_DISCRETE_SUPPORTED"))
+    C isa Copulas.ClaytonCopula && length(ms) > 2 && _primal(C.G.θ) < 0 &&
+        throw(ArgumentError("SklarDist outcomes with discrete marginals need θ >= 0 for a ClaytonCopula in more than two dimensions (got θ = $(_primal(C.G.θ))). $_DISCRETE_SUPPORTED"))
     length(y) == length(ms) ||
         throw(DimensionMismatch("SklarDist of length $(length(ms)) evaluated at a vector of length $(length(y))"))
     all(i -> Distributions.insupport(ms[i], y[i]), eachindex(ms)) || return -Inf
@@ -32,10 +40,15 @@ function NoLimits._fast_logpdf(d::SklarDist, y::AbstractVector{<:Real})
     C isa Copulas.IndependentCopula && return sum(i -> Distributions.logpdf(ms[i], y[i]), eachindex(ms))
     lo = [_discrete_cdf(ms[i], y[i] - 1) for i in eachindex(ms)]
     hi = [_discrete_cdf(ms[i], y[i]) for i in eachindex(ms)]
+    C isa Copulas.FGMCopula && return _fgm_cell_logmass(C, ms, y, lo, hi)
     if !gauss2
         p = _cell_measure(C, lo, hi)
-        if C isa Copulas.ArchimedeanCopula{2} && !(_primal(p) >= _CELL_QUAD_BELOW)
-            lp = _archimedean2_cell_logmass(C.G, _cell_bounds(ms[1], y[1], lo[1], hi[1]), _cell_bounds(ms[2], y[2], lo[2], hi[2]))
+        if !(_primal(p) >= _CELL_QUAD_BELOW)
+            lp = if C isa Copulas.ArchimedeanCopula{2}
+                _archimedean2_cell_logmass(C.G, _cell_bounds(ms[1], y[1], lo[1], hi[1]), _cell_bounds(ms[2], y[2], lo[2], hi[2]))
+            else
+                _clayton_cell_logmass(C.G.θ, [_cell_bounds(ms[i], y[i], lo[i], hi[i]) for i in eachindex(ms)], [Distributions.pdf(ms[i], y[i]) for i in eachindex(ms)])
+            end
             (lp === nothing || !isfinite(_primal(lp))) || return lp
         end
         return log(p)
@@ -50,6 +63,77 @@ function NoLimits._fast_logpdf(d::SklarDist, y::AbstractVector{<:Real})
         (lp === nothing || !isfinite(_primal(lp))) || return lp
     end
     return log(max(p, zero(p)))
+end
+
+const _DISCRETE_SUPPORTED = "Supported with discrete marginals: IndependentCopula, a bivariate GaussianCopula, bivariate Archimedean copulas (for example ClaytonCopula, GumbelCopula, FrankCopula, JoeCopula, AMHCopula, BB3Copula), FGMCopula and ClaytonCopula with θ >= 0 in any dimension."
+_copula_name(C) = C isa Copulas.ArchimedeanCopula ? "ArchimedeanCopula with $(nameof(typeof(C.G)))" : string(nameof(typeof(C)))
+
+# FGM cell mass in closed form: C(u) = ∏ u_i [1 + Σ_S θ_S ∏_{i∈S} (1 - u_i)] and
+# Δ[u(1 - u)] = (hi - lo)(1 - lo - hi) give ∏ pmf_i [1 + Σ_S θ_S ∏_{i∈S} (1 - lo_i - hi_i)].
+function _fgm_cell_logmass(C, ms, y, lo, hi)
+    w = map(eachindex(ms)) do i
+        up, x0, x1 = _cell_bounds(ms[i], y[i], lo[i], hi[i])
+        up ? x0 + x1 - 1 : 1 - x0 - x1
+    end
+    # ponytail: the bracket cancels only at the parameter boundary (some θ_S = ±1).
+    return sum(i -> Distributions.logpdf(ms[i], y[i]), eachindex(ms)) + log1p(Copulas._fgm_red(C.θ, w))
+end
+
+# Clayton (θ > 0) in any dimension as a gamma frailty mixture: with Γ ~ Gamma(1/θ, θ) and
+# a(u) = ϕ⁻¹(u) = (u^-θ - 1)/θ, the cell mass is E ∏_i [exp(-Γ a(hi_i)) - exp(-Γ a(lo_i))],
+# a one-dimensional integral of a nonnegative integrand, here in x = log Γ (log-concave).
+# Margin i enters through log a(hi_i) and log(a(lo_i) - a(hi_i)), the latter from the pmf.
+struct _ClaytonFrailtyLogIntegrand{T, V}
+    θ::T
+    c::T             # -loggamma(1/θ) - log(θ)/θ
+    la_hi::V         # log a(hi_i), -Inf for hi_i = 1
+    ldelta::V        # log(a(lo_i) - a(hi_i)), Inf for lo_i = 0
+end
+
+# log(1 - exp(-exp(z)))
+_log1mexp_exp(z) = _primal(z) < -20 ? z - exp(z) / 2 : log(-expm1(-exp(z)))
+
+function (f::_ClaytonFrailtyLogIntegrand)(x)
+    v = x / f.θ - exp(x) / f.θ + f.c
+    for i in eachindex(f.la_hi)
+        _primal(f.la_hi[i]) == -Inf || (v -= exp(x + f.la_hi[i]))
+        _primal(f.ldelta[i]) == Inf || (v += _log1mexp_exp(x + f.ldelta[i]))
+    end
+    return v
+end
+
+# log ϕ⁻¹(u) from log u: (u^-θ - 1)/θ = u^-θ (1 - u^θ)/θ
+_clayton_log_a(θ, logu) = -θ * logu + log(-expm1(θ * logu)) - log(θ)
+
+function _clayton_cell_logmass(θ, cells, pmfs)
+    iszero(_primal(θ)) && return sum(log, pmfs)
+    T = typeof(float(θ * prod(pmfs)))
+    la_hi = Vector{T}(undef, length(cells))
+    ldelta = similar(la_hi)
+    for (i, (up, x0, x1)) in enumerate(cells)
+        logu_hi = up ? log1p(-x1) : log(x1)
+        la_hi[i] = iszero(_primal(logu_hi)) ? convert(T, -Inf) : _clayton_log_a(θ, logu_hi)
+        if !up && iszero(_primal(x0))
+            ldelta[i] = convert(T, Inf)
+        else
+            # a(lo) - a(hi) = lo^-θ (1 - (lo/hi)^θ)/θ with hi/lo = 1 + pmf/lo
+            loglo, lo = up ? (log1p(-x0), 1 - x0) : (log(x0), x0)
+            ldelta[i] = -θ * loglo + log(-expm1(-θ * log1p(pmfs[i] / lo))) - log(θ)
+        end
+    end
+    finite_la = [l for l in la_hi if _primal(l) > -Inf]
+    lsum = isempty(finite_la) ? convert(T, -Inf) : reduce(_logaddexp, finite_la)
+    # All cells start at 0: the mass is the cdf C(hi) = (1 + θ Σ a(hi_i))^(-1/θ).
+    all(l -> _primal(l) == Inf, ldelta) && return -_logaddexp(zero(T), log(θ) + lsum) / θ
+    # The integrand peaks near Γ = 1/(1/θ + Σ a(hi)) times O(1/θ + d) and decays at least
+    # like Γ^(1/θ) below and like exp(-Γ/θ) above.
+    k = 1 / _primal(θ)
+    xc = -Float64(_primal(_logaddexp(-log(θ), lsum)))
+    d = length(cells)
+    U = log(_primal(θ)) + log(k + d + 20 * sqrt(k + d) + 100)
+    L = min(xc, U) + log(k / 2) - 100 * _primal(θ) - 50
+    f = _ClaytonFrailtyLogIntegrand(θ, -loggamma(1 / θ) - log(θ) / θ, la_hi, ldelta)
+    return _log_integral(f, L, U; panel_width = 2.0)
 end
 
 # The four-term cell mass cancels to round-off once the cell mass is far below the corner
@@ -80,7 +164,7 @@ _log1mexp(x) = x < -log(2) ? log1p(-exp(x)) : log(-expm1(x))
 # A midpoint grid narrows the range to where g > max(g) - 40, then 4 panels of 20-point
 # Gauss-Legendre integrate. Nodes are placed on primal values, `g` carries the Duals, and an
 # unchanged end keeps its own derivative. Returns nothing when g is nowhere finite.
-function _log_integral(g, lo, hi)
+function _log_integral(g, lo, hi; panel_width = Inf)
     n = 64
     L, U = Float64(_primal(lo)), Float64(_primal(hi))
     L < U || return nothing
@@ -101,7 +185,8 @@ function _log_integral(g, lo, hi)
     # it is recognised by the flag; it keeps the value U and takes the partials of `hi`.
     b = hi_kept ? U + (hi - _primal(hi)) : U
     W, X = _BVN_W[3], _BVN_X[3]
-    panels = 4
+    # Ranges much wider than the integrand's features (long log-linear tails) need narrower panels.
+    panels = clamp(ceil(Int, (_primal(b) - _primal(a)) / panel_width), 4, 500)
     hw = (b - a) / (2 * panels)
     terms = [
         log(W[i]) + g(a + hw * (2k + 1 + j * X[i])) for k in 0:(panels - 1) for i in eachindex(W) for j in (-1, 1)
