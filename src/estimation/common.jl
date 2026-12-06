@@ -3687,7 +3687,8 @@ function _loglikelihood_quadrature_level(
         nothing
     end
     kink_check && bstars !== nothing && _warn_re_kink(
-        "get_loglikelihood_quadrature", _re_kink_count(dm, batch_infos, θu, bstars, ll_cache)
+        "get_loglikelihood_quadrature",
+        _re_kink_count(dm, batch_infos, θu, bstars, ll_cache; unsplit = true)
     )
 
     if mc_integrator === nothing
@@ -3748,10 +3749,11 @@ function _quadrature_batch_ll(
                 mc = _ghq_adaptive_measure(dm, info, θu_re, const_cache, ll_cache, prior_m, b_star)
                 mc === nothing ? prior_m : mc
             else
-                build_centered_re_measure(
-                    b_star, info, bi, θu_re, const_cache, dm, ll_cache;
-                    jitter = jitter
-                )
+                mk = _ghq_kink_measure(dm, info, θu_re, const_cache, ll_cache, b_star)
+                mk !== nothing ? mk : build_centered_re_measure(
+                        b_star, info, bi, θu_re, const_cache, dm, ll_cache;
+                        jitter = jitter
+                    )
             end
             if re_measure !== nothing
                 sgrid = level isa Int ? get_sparse_grid(get_n_b(info), level) :

@@ -2105,6 +2105,16 @@ function _laplace_compute_bstar_batch!(
             pinned_here = true
         end
     end
+    # mode at the kink of a Laplace random effect (laplace_edge.jl, #595), on every path
+    if isfinite(best_f) && _re_kink_possible(dm)
+        snapped = _re_kink_snap(
+            dm, info, θ_val, const_cache, ll_cache, tctx, ebounds, b_best, best_f, grad_tol
+        )
+        if snapped !== nothing
+            b_best, best_f, g_best_norm, H_best = snapped.b, snapped.logf, snapped.g_norm, nothing
+            pinned_here = true
+        end
+    end
     use_mcmc = mcmc_candidates !== nothing && size(mcmc_candidates, 2) > 0
     # The inner multistart fires on cold starts (no usable previous mode for this
     # batch), on failed/non-finite solves, or when MCMC candidates were explicitly
@@ -4707,12 +4717,12 @@ function _fit_laplace_family(
         ebe_cache, dm, batch_infos, fitted.untransformed, const_cache, ll_cache,
         inner_opts.grad_tol, string(nameof(typeof(method)))
     ) || (converged = false)
-    # Modes at the kink of a Laplace random effect (#595).
-    infeasible_fit || !_warn_re_kink(
+    # Modes at the kink of a Laplace random effect, where the integral is split (#595).
+    infeasible_fit || _note_re_kink(
         string(nameof(typeof(method))),
-        _re_kink_count(dm, batch_infos, fitted.untransformed, ebe_cache.bstar_cache.b_star, ll_cache);
-        fit = true
-    ) || (converged = false)
+        _re_kink_count(dm, batch_infos, fitted.untransformed, ebe_cache.bstar_cache.b_star, ll_cache),
+        "Laplace approximation"
+    )
     _warn_warm_cold_gap(
         warm_obj, final_obj, dm, string(nameof(typeof(method)));
         noise = n_batches * Float64(inner_opts.grad_tol)^2

@@ -166,6 +166,29 @@ function batch_loglik_ghq(
     )
 end
 
+# A rule split at the kinks of Laplace random effects (#595): the sum of its pieces. A
+# negative signed sum on any piece falls back to the level-1 rule on every piece.
+function batch_loglik_ghq(
+        dm::DataModel, batch_info::REBatchInfo, θ::ComponentArray, re_measure::_KinkSplitREs,
+        sgrid::GHQuadratureNodes{Float64}, const_cache::REConstantsCache, ll_cache::_LLCache;
+        fallback::Bool = true
+    )
+    ll(g) = [
+        batch_loglik_ghq(dm, batch_info, θ, p, g, const_cache, ll_cache; fallback = false)
+            for p in re_measure.pieces
+    ]
+    vals = ll(sgrid)
+    if any(==(-Inf), vals) && size(sgrid.nodes, 2) > 1
+        fallback || return convert(eltype(vals), -Inf)
+        @warn "GHQuadrature: the signed sparse-grid sum of a $(sgrid.dim)-dimensional batch is " *
+            "not positive (the rule is not accurate for this non-Gaussian integrand); using " *
+            "the level-1 rule for this batch. A higher `level` or SAEM/MCEM gives a more " *
+            "accurate marginal." maxlog = 1
+        vals = ll(get_sparse_grid(sgrid.dim, 1))
+    end
+    return _edge_lse(vals)
+end
+
 # ---------------------------------------------------------------------------
 # Batch log-likelihood via Monte Carlo integration
 # ---------------------------------------------------------------------------

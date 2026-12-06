@@ -13,11 +13,19 @@
 # coordinate together, #596) under the tilted expansion; exact for up to two coordinates
 # within 8.3 SD of an edge, the sum of the one-dimensional terms beyond. Edges farther than
 # 8.3 SD contribute exactly 0 in Float64, and such batches take the interior code path.
+#
+# A `Distributions.Laplace(μ, s)` random effect has a kink of log f at μ (#595): the slope
+# jumps by 2/s there, which the Gaussian expansion ignores. Within 8.3 SD of the mode the
+# integral is split at μ into one half-line per side, each integrated under the expansion
+# of its own smooth branch (log f + |b_j - μ|/s ∓ (b_j - μ)/s) at the mode: the same tilted
+# half-line terms, combined by log-sum-exp. A mode held at μ (`act`) is set to μ exactly; it
+# moves with μ in the gradient, as a mode held on an edge moves with the edge. Coordinate
+# entries: side `sg` -1/+1 for an edge, 0 for the kink location and 2 for 1/s.
 
-# RE distribution constructors without a finite support edge of finite log density.
+# RE distribution constructors without a finite support edge of finite log density or kink.
 const _EDGE_FREE_RE_TYPES = (
     :Normal, :MvNormal, :LogNormal, :MvLogNormal, :TDist, :MvTDist, :Cauchy, :Logistic,
-    :Laplace, :Gumbel, :SkewNormal, :NormalizingPlanarFlow,
+    :Gumbel, :SkewNormal, :NormalizingPlanarFlow,
 )
 
 # Distance (in posterior standard deviations) beyond which log Φ(z) == 0.0.
@@ -95,7 +103,8 @@ end
 
 # Edges that enter the one-sided term at the mode b: coordinate `js[m]`, side `sg[m]` (-1
 # lower, +1 upper edge) and whether the mode is held on the edge (`act[m]`, as `_edge_pin`
-# leaves it). `nothing` when the batch has none.
+# leaves it). A Laplace kink gives the entries `sg` 0 (held when b_j is within
+# `_RE_KINK_TOL` of μ) and 2 (1/s, never held). `nothing` when the batch has none.
 function _edge_coords(dm::DataModel, info::REBatchInfo, θ::ComponentArray, b, cache::_LLCache)
     get_n_b(info) == 0 && return nothing
     tctx = _safe_theta_ctx(dm, info, _laplace_floatize(θ), cache)
@@ -104,8 +113,16 @@ function _edge_coords(dm::DataModel, info::REBatchInfo, θ::ComponentArray, b, c
     sg = Int[]
     act = Bool[]
     _edge_foreach_coord(dm, info, tctx.dists) do j, _, d
+        bj = Float64(_laplace_value(b[j]))
+        if d isa Distributions.Laplace
+            μ = Float64(_laplace_value(Distributions.location(d)))
+            held = abs(bj - μ) <= _RE_KINK_TOL * max(1.0, abs(μ))
+            append!(js, (j, j))
+            append!(sg, (0, 2))
+            append!(act, (held, false))
+            return nothing
+        end
         l, h = _edge_support(d)
-        bj = _laplace_value(b[j])
         for (e, s) in ((l, -1), (h, 1))
             (isfinite(e) && _edge_density_finite(d, e)) || continue
             push!(js, j)
@@ -115,6 +132,25 @@ function _edge_coords(dm::DataModel, info::REBatchInfo, θ::ComponentArray, b, c
         return nothing
     end
     return isempty(js) ? nothing : (js, sg, act)
+end
+
+# A held kink coordinate sits one ulp above the location μ: at x = μ exactly, nested
+# ForwardDiff passes take different sides of |x - μ| in the value and in its θ-partials, so
+# the slope there is the upper-branch one g_s - 1/s at every nesting level.
+_kink_up(v) = v + (nextfloat(Float64(_laplace_value(v))) - Float64(_laplace_value(v)))
+
+# Kink coordinates held at the location are set to `_kink_up` of it (`e`: `_edge_values`).
+function _edge_snap(b, coords, e)
+    js, sg, act = coords
+    bs = b
+    for m in eachindex(js)
+        (sg[m] == 0 && act[m]) || continue
+        v = _kink_up(Float64(_laplace_value(e[m])))
+        _laplace_value(bs[js[m]]) == v && continue
+        bs === b && (bs = copy(b))
+        bs[js[m]] = v
+    end
+    return bs
 end
 
 # G7-K15 rule on [-1, 1] (QUADPACK qk15): nodes of the upper half, Kronrod and Gauss weights.
@@ -150,6 +186,14 @@ function _edge_logint_short(a, b, β)
     return log(h * acc) + m - log(2π) / 2
 end
 
+# log erfcx(x). ForwardDiff's erfcx' = 2x erfcx - 2/√π cancels by a factor x² per derivative
+# order, so large x takes the asymptotic series (relative error below 1e-14).
+function _logerfcx(x)
+    _laplace_value(x) > 25 || return log(erfcx(x))
+    u = inv(2 * x^2)
+    return log1p(-u * evalpoly(u, (1, -3, 15, -105, 945))) - log(x) - log(π) / 2
+end
+
 # log ∫_a^b φ(t) exp(βt) dt = β²/2 + log(Φ(b - β) - Φ(a - β)) for a < b, stable in both
 # tails. An infinite bound must carry zero partials (erfcx' is NaN at Inf).
 function _edge_logint(a, b, β)
@@ -159,10 +203,11 @@ function _edge_logint(a, b, β)
     A = a - β
     B = b - β
     if A >= 0
-        isinf(b) && return a * (2β - a) / 2 + log(erfcx(A / sqrt(2)) / 2)
+        isinf(b) && return a * (2β - a) / 2 + _logerfcx(A / sqrt(2)) - log(2)
         # log Φc(A) + log(1 - Φc(B)/Φc(A))
-        lr = log(erfcx(B / sqrt(2)) / erfcx(A / sqrt(2))) - (B - A) * (B + A) / 2
-        return a * (2β - a) / 2 + log(erfcx(A / sqrt(2)) / 2) + log(-expm1(lr))
+        lA = _logerfcx(A / sqrt(2))
+        lr = _logerfcx(B / sqrt(2)) - lA - (B - A) * (B + A) / 2
+        return a * (2β - a) / 2 + lA - log(2) + log(-expm1(lr))
     elseif B <= 0
         return _edge_logint(-b, -a, -β)
     end
@@ -268,13 +313,21 @@ end
 # Coordinates within this many posterior SD of an edge (or held on it) enter the edge term.
 _edge_near(a, b) = min(-_laplace_value(a), _laplace_value(b)) <= _EDGE_FAR_Z
 
+# log Σ exp(x) for a few terms (one Float64 shift, so Duals keep their partials).
+function _edge_lse(xs)
+    m = maximum(x -> _laplace_value(x), xs)
+    isfinite(m) || return first(xs) + 0 * m
+    return m + log(sum(x -> exp(x - m), xs))
+end
+
 # Edge term of the batch: log of the Gaussian expansion integrated over the support box,
 # relative to the integral over R^q. Per coordinate j: σ_j² = (P⁻¹)_jj, bounds
-# (e - b_j)/σ_j, tilt β_j = g_j σ_j on active coordinates. One or two contributing
-# coordinates: exact; more: the sum of the one-dimensional terms.
+# (e - b_j)/σ_j, tilt β_j = g_j σ_j on active coordinates. A Laplace kink coordinate has
+# two pieces (`_edge_kink_pieces`), summed. One or two contributing coordinates: exact;
+# more: the sum of the one-dimensional terms.
 function _edge_corr_chol(g, C, b, e, coords, ::Type{T}) where {T}
     js, sg, act = coords
-    cs = unique(js)
+    cs = unique(js[m] for m in eachindex(js) if sg[m] != 2)
     nc = length(cs)
     n = size(C, 1)
     cols = map(cs) do j
@@ -286,24 +339,59 @@ function _edge_corr_chol(g, C, b, e, coords, ::Type{T}) where {T}
     lo = fill(convert(T, -Inf), nc)
     hi = fill(convert(T, Inf), nc)
     β = zeros(T, nc)
+    pcs = Vector{Union{Nothing, NTuple{2, NTuple{4, T}}}}(nothing, nc)
     for m in eachindex(js)
+        sg[m] == 2 && continue
         i = findfirst(==(js[m]), cs)
         j = js[m]
+        if sg[m] == 0
+            pcs[i] = _edge_kink_pieces(g, b, e, coords, m, σ[i], T)
+            continue
+        end
         t = (e[m] - b[j]) / σ[i]
         sg[m] == -1 ? (lo[i] = t) : (hi[i] = t)
         act[m] && (β[i] = sg[m] * max(sg[m] * g[j], zero(T)) * σ[i])
     end
-    near = [i for i in 1:nc if _edge_near(lo[i], hi[i])]
+    pieces(i) = pcs[i] === nothing ? ((lo[i], hi[i], β[i], zero(T)),) : pcs[i]
+    near = [
+        i for i in 1:nc if pcs[i] === nothing ? _edge_near(lo[i], hi[i]) :
+            (act[_edge_kink_entry(coords, cs[i])] || abs(_laplace_value(pcs[i][1][1])) <= _EDGE_FAR_Z)
+    ]
     if length(near) == 2
         i, k = near
         ρ = cols[i][cs[k]] / (σ[i] * σ[k])
-        return convert(T, _edge_logrect(lo[i], hi[i], β[i], lo[k], hi[k], β[k], ρ))
+        terms = [
+            p[4] + q[4] + _edge_logrect(p[1], p[2], p[3], q[1], q[2], q[3], ρ)
+                for p in pieces(i) for q in pieces(k)
+        ]
+        return convert(T, _edge_lse(terms))
     end
     acc = zero(T)
     for i in near
-        acc += _edge_logint(lo[i], hi[i], β[i])
+        acc += _edge_lse([p[4] + _edge_logint(p[1], p[2], p[3]) for p in pieces(i)])
     end
     return acc
+end
+
+_edge_kink_entry(coords, j) = findfirst(m -> coords[1][m] == j && coords[2][m] == 0, eachindex(coords[1]))
+
+# The two half-lines of a Laplace kink coordinate (entry `m`, location e[m] = μ, 1/s in the
+# entry `sg` 2 of the same coordinate), as (lo, hi, tilt, log offset) in units of σ: branch
+# ± of log f, -(b_j - μ)/s on the upper and +(b_j - μ)/s on the lower half-line, expanded at
+# the mode. Held mode (x = b_j - μ = 0, `_kink_up`): slopes g_s ∓ 1/s from the kink-free
+# slope g_s = g_j + 1/s. Otherwise the mode is a stationary point of its own branch (slope 0) and
+# the other branch lies 2|x|/s above it at the mode with slope ±2/s.
+function _edge_kink_pieces(g, b, e, coords, m, σ, ::Type{T}) where {T}
+    js, sg, act = coords
+    j = js[m]
+    r = e[findfirst(k -> js[k] == j && sg[k] == 2, eachindex(js))]
+    x = b[j] - e[m]
+    gs = act[m] ? g[j] + r : (x >= 0 ? r : -r)
+    t = -x / σ
+    inf = convert(T, Inf)
+    up = (convert(T, t), inf, convert(T, (gs - r) * σ), convert(T, (abs(x) - x) * r))
+    dn = (-inf, convert(T, t), convert(T, (gs + r) * σ), convert(T, (abs(x) + x) * r))
+    return (up, dn)
 end
 
 # No active coordinate and every edge farther than `_EDGE_FAR_Z` standard deviations: the
@@ -313,11 +401,12 @@ function _edge_far(g, C, b, e, coords)
     any(act) && return false
     T = promote_type(eltype(g), eltype(C), eltype(b), eltype(e))
     for m in eachindex(js)
+        sg[m] == 2 && continue
         j = js[m]
         ej = zeros(T, size(C, 1))
         ej[j] = one(T)
         σ = sqrt((C \ ej)[j])
-        z = (sg[m] == -1 ? b[j] - e[m] : e[m] - b[j]) / σ
+        z = (sg[m] == 0 ? abs(b[j] - e[m]) : sg[m] == -1 ? b[j] - e[m] : e[m] - b[j]) / σ
         _laplace_value(z) > _EDGE_FAR_Z || return false
     end
     return true
@@ -367,7 +456,7 @@ function _edge_psi(x, nb::Int, coords)
     return -logdet(C) / 2 + _edge_corr_chol(view(x, 1:nb), C, b, e, coords, eltype(x))
 end
 
-# Support edges `coords` as a function of θ.
+# Support edges `coords` as a function of θ (kink entries: location and 1/scale).
 function _edge_values(dm::DataModel, info::REBatchInfo, θ::ComponentArray, cache::_LLCache, coords)
     js, sg, _ = coords
     out = zeros(eltype(θ), length(js))
@@ -375,7 +464,8 @@ function _edge_values(dm::DataModel, info::REBatchInfo, θ::ComponentArray, cach
     _edge_foreach_coord(dm, info, tctx.dists) do j, _, d
         for m in eachindex(js)
             js[m] == j || continue
-            out[m] = sg[m] == -1 ? minimum(d) : maximum(d)
+            out[m] = sg[m] == -1 ? minimum(d) : sg[m] == 1 ? maximum(d) :
+                sg[m] == 0 ? Distributions.location(d) : inv(scale(d))
         end
         return nothing
     end
@@ -393,6 +483,7 @@ function _edge_obj_term(
     )
     coords === nothing && return nothing
     infT = convert(eltype(θ), Inf)
+    b = _edge_snap(b, coords, _edge_values(dm, info, _laplace_floatize(θ), cache, coords))
     tctx = _objective_theta_ctx(dm, info, θ, const_cache, cache, b, hmode)
     logdet, H, _ = _laplace_logdet_negH(
         dm, info, θ, b, const_cache, cache, ad_cache, bi;
@@ -408,8 +499,8 @@ function _edge_obj_term(
         _edge_warn_singular(dm, info, θ, cache)
         return (logf = -infT, logdet = infT)
     end
-    bv = map(_laplace_value, b)
     e = _edge_values(dm, info, θ, cache, coords)
+    bv = map(_laplace_value, b)
     f = _LaplaceLogfBatch(dm, info, θ, const_cache, cache, tctx)
     if any(coords[3])
         g = ForwardDiff.gradient(f, bv, _logfb_grad_cfg(f, bv), Val(false))
@@ -483,6 +574,7 @@ function _edge_grad_batch(
     )
     coords = _edge_coords(dm, info, θ, b, cache)
     coords === nothing && return nothing
+    b = _edge_snap(b, coords, _edge_values(dm, info, _laplace_floatize(θ), cache, coords))
     kink = any(coords[3]) ?
         _edge_kink_set(dm, info, θ, b, const_cache, cache, bi, ebe, coords) : missing
     val = _edge_obj_term(
@@ -582,9 +674,11 @@ end
 function _edge_pin(f::F, b0, g0, lo, hi, gtol::Float64; maxiters::Int = 50, gnorm = nothing) where {F}
     nb = length(b0)
     b = Float64[clamp(_laplace_value(b0[j]), lo[j], hi[j]) for j in 1:nb]
-    act = zeros(Int, nb)
+    act = zeros(Int, nb)   # 2: fixed (lo == hi, a Laplace kink)
     for j in 1:nb
-        if b[j] == lo[j] || (g0 !== nothing && isfinite(lo[j]) && g0[j] < -gtol)
+        if lo[j] == hi[j]
+            act[j] = 2
+        elseif b[j] == lo[j] || (g0 !== nothing && isfinite(lo[j]) && g0[j] < -gtol)
             act[j] = -1
             b[j] = lo[j]
         elseif b[j] == hi[j] || (g0 !== nothing && isfinite(hi[j]) && g0[j] > gtol)
@@ -647,7 +741,7 @@ function _edge_pin(f::F, b0, g0, lo, hi, gtol::Float64; maxiters::Int = 50, gnor
     fval = Float64(f(b))
     (isfinite(fval) && all(isfinite, g)) || return nothing
     for j in 1:nb
-        act[j] == 0 || act[j] * g[j] >= 0 || return nothing
+        act[j] in (-1, 1) && (act[j] * g[j] >= 0 || return nothing)
     end
     free = findall(==(0), act)
     gn = maximum(abs, view(g, free); init = 0.0)
@@ -718,6 +812,40 @@ function _edge_pin_solved(
     return r
 end
 
+# After the interior solve: a mode within `_RE_KINK_TOL` of the location of a Laplace random
+# effect is held there exactly and the other coordinates are re-solved (`_edge_pin` with
+# lo = hi = μ; edges of `bounds` as there). `nothing` when no coordinate is that close, the
+# solve fails or the result is worse.
+function _re_kink_snap(
+        dm::DataModel, info::REBatchInfo, θ_val, const_cache::REConstantsCache,
+        ll_cache::_LLCache, tctx, bounds, b, logf_b, grad_tol
+    )
+    tctx === nothing && return nothing
+    nb = length(b)
+    nb == get_n_b(info) || return nothing
+    lo = bounds === nothing ? fill(-Inf, nb) : copy(bounds[1])
+    hi = bounds === nothing ? fill(Inf, nb) : copy(bounds[2])
+    hit = false
+    _edge_foreach_coord(dm, info, tctx.dists) do j, _, d
+        d isa Distributions.Laplace || return nothing
+        μ = Float64(_laplace_value(Distributions.location(d)))
+        if abs(Float64(_laplace_value(b[j])) - μ) <= _RE_KINK_TOL * max(1.0, abs(μ))
+            lo[j] = hi[j] = μ
+            hit = true
+        end
+        return nothing
+    end
+    hit || return nothing
+    f = _LaplaceLogfBatch(dm, info, θ_val, const_cache, ll_cache, tctx)
+    r = _edge_pin(
+        f, b, nothing, lo, hi, Float64(grad_tol);
+        gnorm = _EdgeKinkNorm(dm, info, θ_val, const_cache, ll_cache)
+    )
+    r === nothing && return nothing
+    r.logf >= logf_b - 1.0e-8 * (1 + abs(logf_b)) || return nothing
+    return r
+end
+
 # Gradient norm of a stored mode over the coordinates that are not held on an edge by an
 # outward slope.
 function _edge_projected_norm(dm::DataModel, info::REBatchInfo, θ::ComponentArray, b, g, cache::_LLCache)
@@ -726,7 +854,7 @@ function _edge_projected_norm(dm::DataModel, info::REBatchInfo, θ::ComponentArr
     js, sg, act = coords
     gn = zero(eltype(g))
     for j in eachindex(g)
-        held = any(m -> js[m] == j && act[m] && sg[m] * g[j] > 0, eachindex(js))
+        held = any(m -> js[m] == j && act[m] && (sg[m] == 0 || sg[m] * g[j] > 0), eachindex(js))
         held || (gn = max(gn, abs(g[j])))
     end
     return gn

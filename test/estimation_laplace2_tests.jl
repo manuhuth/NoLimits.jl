@@ -1605,6 +1605,10 @@ end
     @test NoLimits._edge_logint(-1.0e-12, Inf, -30.0) ≈ 450 + logcdf(Normal(), -30 + 1.0e-12) rtol = 1.0e-13
     @test NoLimits._edge_logint(-Inf, 0.0, 30.0) ≈ 450 + logcdf(Normal(), -30.0) rtol = 1.0e-13
     @test NoLimits._edge_logint(-0.2, 1.3, -2.0) ≈ 2 + logdiffcdf(Normal(), 3.3, 1.8) rtol = 1.0e-13
+    # second derivative at a large tilt: the variance β⁻² - 6β⁻⁴ + 50β⁻⁶ - … of the truncated normal
+    @test ForwardDiff.derivative(
+        b -> ForwardDiff.derivative(v -> NoLimits._edge_logint(0.0, Inf, v), b), -1000.0
+    ) ≈ 1.0e-6 - 6.0e-12 + 5.0e-17 rtol = 1.0e-11
     @test NoLimits._edge_logrect(0.0, Inf, -3.0, -0.7, 1.3, 0.0, 0.0) ≈
         NoLimits._edge_logint(0.0, Inf, -3.0) + NoLimits._edge_logint(-0.7, 1.3, 0.0) rtol = 1.0e-12
     # ψ with two contributing coordinates (one active), a third far from its edge; and with

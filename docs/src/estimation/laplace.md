@@ -18,11 +18,8 @@ The Laplace approximation is a widely used technique for integrating out random 
   [`get_marginal_likelihood`](@ref) scales its quadrature rule by the Fisher-information
   curvature for these outcomes, and needs a higher `level` than for smooth outcomes.
 - A `Distributions.Laplace` random effect has a kink at its location, and empirical Bayes
-  modes often sit exactly there. The Laplace formula ignores the kink: its value then exceeds
-  the marginal likelihood by an amount that grows without bound as the Laplace scale goes to
-  0, and its gradient is wrong. `Laplace` and `FOCEI` fits warn and are marked as not
-  converged in this case; [`laplace_marginal`](@ref) and [`get_marginal_likelihood`](@ref)
-  warn. Use [SAEM](saem.md), [MCEM](mcem.md) or [MCMC](mcmc.md) for such models.
+  modes often sit exactly there. `Laplace` and `FOCEI` then split the integral at the kink;
+  see [Modes at the Kink of a Laplace Random Effect](#Modes-at-the-Kink-of-a-Laplace-Random-Effect).
 
 - Random effects with bounded support (for example `Exponential`, `Uniform`, or a
   `truncated` distribution) are handled by a one-sided approximation when an EB mode lies on
@@ -348,6 +345,33 @@ this approximation.
 A batch can have active edge coordinates and, at the same time, a mode on a kink of a
 piecewise-linear outcome such as `Distributions.Laplace` (see [FOCEI](focei.md)). The outer
 gradient then holds the active coordinates on their edges and the kinks active together.
+
+## Modes at the Kink of a Laplace Random Effect
+
+The log density `-log(2s) - |b - μ|/s` of a `Distributions.Laplace(μ, s)` random effect has a
+kink at μ: its slope jumps by `2/s`. For a small scale `s` the empirical Bayes mode of a
+coordinate is often held exactly at μ. The Gaussian expansion at such a mode does not
+describe the integrand, and the standard formula exceeds the marginal likelihood by an
+amount that grows without bound as `s → 0`. `Laplace` and `FOCEI` therefore split the
+integral at the kink into the two half-lines `b_j ≥ μ` and `b_j ≤ μ`, and integrate the
+expansion of each branch of the log density over its own half-line.
+
+- At a held mode the two branches have the slopes `g_s - 1/s` (above μ) and `g_s + 1/s`
+  (below μ), where `g_s` is the slope of the rest of the log joint density. A coordinate
+  whose mode is not held but lies within 8.3 posterior standard deviations of μ is also
+  split: its own branch has slope 0 at the mode, and the other branch lies `2|b*_j - μ|/s`
+  higher there, with slope `±2/s`. The pieces enter the one-sided term of
+  [Modes on the Support Edge](#Modes-on-the-Support-Edge) in place of the support box, with
+  the same rules for one, two and more contributing coordinates.
+- The value is the exact marginal, for any scale, when the rest of the log joint density is
+  quadratic in the random effects and at most two coordinates of the batch contribute. It is
+  continuous when a mode moves onto or off the kink.
+- The inner solve holds a coordinate at μ when its mode is within `1e-6` (relative to
+  `max(1, |μ|)`) of μ and this does not lower the log joint density. In the outer gradient,
+  a held coordinate moves with μ; the other coordinates move by the implicit function
+  theorem restricted to them.
+- After a fit with modes held at the kink, an `@info` message gives the number of batches
+  concerned; the fit is not marked as not converged for this reason.
 
 ## Fixing Known Random-Effect Levels (`constants_re`)
 
