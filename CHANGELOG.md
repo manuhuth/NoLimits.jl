@@ -461,6 +461,17 @@ This release changes the plotting API without deprecation paths:
   `DataModel` type instead of being inferred for every estimator at abstract types.
   `CVSpec` gains a type parameter for its `DataModel`. Results are unchanged.
 
+- Wald and profile UQ report the natural-scale slots of a structured `RealLiePSDMatrix`
+  (`blocks` with more than one label, or `fix_eigenvalues`) as `exp` of the free
+  log-eigenvalue coordinate and as the free rotation coefficient itself, as chain UQ
+  already did (#572). Before, they were recomputed from the matrix through a block
+  eigendecomposition, which orders the eigenvalues and reduces the rotation modulo `π`:
+  intervals of a block near equal eigenvalues, or with equal variances and positive
+  covariance, could be far too wide, have lower above upper, or be NaN. Natural
+  intervals and variances of these slots are now closed forms (lognormal for
+  eigenvalues, normal for rotations) and no longer depend on `n_draws` or the seed.
+  Point estimates are unchanged.
+
 ## v0.3.0
 
 ### Breaking

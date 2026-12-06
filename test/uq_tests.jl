@@ -677,9 +677,9 @@ end
 end
 
 @testset "Natural-scale UQ of structured RealLiePSDMatrix slots (#572)" begin
-    # blocks = [1, 2, 2]: slot 1 is the only dimension of its block, so its natural value
-    # Ω[1, 1] is exp of its own coordinate everywhere. Slots 2-4 are the two eigenvalues
-    # and the rotation of block 2, recomputed from the matrix.
+    # blocks = [1, 2, 2]: slot 1 is Ω[1, 1], slots 2-4 are the two eigenvalues and the
+    # rotation of block 2. Every slot is exp (eigenvalue) or the identity (rotation) of its
+    # own transformed coordinate, not recomputed from the matrix.
     model = @Model begin
         @fixedEffects begin
             Ω = RealLiePSDMatrix([0.5 0.0 0.0; 0.0 1.0 0.2; 0.0 0.2 0.6]; blocks = [1, 2, 2], calculate_se = true)
@@ -694,50 +694,66 @@ end
     end
     fe = NoLimits.get_fixed(model)
     spec = NoLimits._spec_map(fe)[:Ω]
-    @test NoLimits._natural_kinds_for_free(fe, [:Ω]) == [:log, :lie, :lie, :lie]
-    # Also outside the chart of block 2 (eigenvalue coordinates descending, rotation
-    # beyond the cut), where slots 2-4 are not exp/identity of their coordinates.
-    for x in ([-1.0, -0.2, 0.8, -0.9], [-1.0, 0.8, -0.2, -0.9], [-1.0, -0.2, 0.8, 1.7])
-        nat = NoLimits._coords_for_param(NoLimits._liepsd_inverse_layout(x, spec.lie), spec; natural = true)
-        @test nat[1] ≈ exp(x[1]) rtol = 1.0e-12
+    @test NoLimits._natural_kinds_for_free(fe, [:Ω]) == [:log, :log, :log, :identity]
+    # Also outside the chart of the block eigendecomposition (eigenvalue coordinates
+    # descending, rotation beyond the cut at π/4), where `eigen` would reorder or wrap.
+    for x in ([-1.0, -0.2, 0.8, -0.9], [-1.0, 0.8, -0.2, -0.9], [-1.0, -0.2, 0.8, 1.7], [-1.0, 0.0, 0.0, π / 4 + 1.0e-6])
+        θu = ComponentArray(Ω = NoLimits._liepsd_inverse_layout(x, spec.lie))
+        nat = NoLimits._natural_coords_from_free(fe, θu, x, [:Ω])
+        @test nat ≈ [exp.(x[1:3]); x[4]] rtol = 1.0e-14
     end
+    # At the canonical chart the matrix-based slots agree (the estimate is reported there).
+    xc = NoLimits._liepsd_forward_layout([0.5 0.0 0.0; 0.0 1.0 0.2; 0.0 0.2 0.6], spec.lie)
+    @test NoLimits._natural_coords_from_free(fe, ComponentArray(Ω = NoLimits._liepsd_inverse_layout(xc, spec.lie)), xc, [:Ω]) ≈
+        NoLimits._coords_for_param(NoLimits._liepsd_inverse_layout(xc, spec.lie), spec; natural = true) rtol = 1.0e-10
 
-    function fit_lie(n, ω11, seed)
+    function fit_lie(n, ω11, seed; ω22 = 1.5, ω23 = -0.4, ω33 = 0.9)
         tv = [(0.0, 0.5, 1.0, 2.0)[mod1(i, 4)] for i in 1:n]
         zv = [Float64(isodd(cld(i, 4))) for i in 1:n]
-        yv = sqrt.(ω11 .* zv .+ 1.5 .- 0.8 .* tv .+ 0.9 .* tv .^ 2) .* randn(Random.Xoshiro(seed), n)
+        yv = sqrt.(ω11 .* zv .+ ω22 .+ 2 .* ω23 .* tv .+ ω33 .* tv .^ 2) .* randn(Random.Xoshiro(seed), n)
         dm = DataModel(model, DataFrame(ID = 1:n, t = tv, z = zv, y = yv); primary_id = :ID, time_col = :t)
         return fit_model(dm, NoLimits.MLE())
     end
 
-    # Wald: closed forms for slot 1 (interval exp(est ± z se), lognormal variance), for
-    # every seed.
-    res_w = fit_lie(800, 2.0, 9)
+    # Wald: closed forms for every slot (interval exp(est ± z se) or est ± z se, lognormal
+    # or transformed variance), for every seed.
     zq = quantile(Normal(), 0.975)
-    for seed in (1, 2)
-        uw = compute_uq(res_w; method = :wald, rng = Random.Xoshiro(seed))
+    function check_wald(res, seed)
+        uw = compute_uq(res; method = :wald, rng = Random.Xoshiro(seed))
         est = get_uq_estimates(uw; scale = :transformed, as_component = false)
-        v = get_uq_vcov(uw; scale = :transformed)[1, 1]
+        V = get_uq_vcov(uw; scale = :transformed)
+        Vn = get_uq_vcov(uw; scale = :natural)
         iw = get_uq_intervals(uw; scale = :natural, as_component = false)
-        @test iw.lower[1] ≈ exp(est[1] - zq * sqrt(v)) rtol = 1.0e-10
-        @test iw.upper[1] ≈ exp(est[1] + zq * sqrt(v)) rtol = 1.0e-10
-        @test get_uq_vcov(uw; scale = :natural)[1, 1] ≈ expm1(v) * exp(2 * est[1] + v) rtol = 1.0e-10
+        for k in 1:4
+            v = V[k, k]
+            f = k <= 3 ? exp : identity
+            @test iw.lower[k] ≈ f(est[k] - zq * sqrt(v)) rtol = 1.0e-10
+            @test iw.upper[k] ≈ f(est[k] + zq * sqrt(v)) rtol = 1.0e-10
+            @test Vn[k, k] ≈ (k <= 3 ? expm1(v) * exp(2 * est[k] + v) : v) rtol = 1.0e-10
+        end
+        return uw
     end
+    res_w = fit_lie(800, 2.0, 9)
+    for seed in (1, 2)
+        check_wald(res_w, seed)
+    end
+    # Equal variances and positive covariance put the rotation on the cut of the
+    # eigendecomposition; its natural interval is still the transformed one.
+    uw_cut = check_wald(fit_lie(2500, 2.0, 5; ω22 = 1.2, ω23 = 0.5, ω33 = 1.2), 1)
+    icut = get_uq_intervals(uw_cut; scale = :natural, as_component = false)
+    @test icut.lower[4] < icut.upper[4]
 
-    # Profile with a weak Ω[1, 1] (true value 0.05), whose profile is open towards zero.
-    # The fitted region lies in the chart of block 2, where each slot is an increasing map
-    # of its own coordinate, so a natural endpoint is the image of the transformed one,
-    # also when the other side of the slot is open.
+    # Profile with a weak Ω[1, 1] (true value 0.05), whose profile is open towards zero:
+    # each natural endpoint is the image of the transformed one, also when the other side
+    # of the slot is open.
     up = compute_uq(fit_lie(300, 0.05, 4); method = :profile, profile_ftol_abs = 1.0e-10)
     it = get_uq_intervals(up; scale = :transformed, as_component = false)
     ip = get_uq_intervals(up; scale = :natural, as_component = false)
-    en = get_uq_estimates(up; scale = :natural, as_component = false)
     @test isnan(it.lower[1]) && isfinite(it.upper[1])
     @test all(isfinite, it.lower[2:4]) && all(isfinite, it.upper[2:4])
     for k in 1:4, (bt, bn) in ((it.lower, ip.lower), (it.upper, ip.upper))
         if isfinite(bt[k])
-            ref = k <= 3 ? exp(bt[k]) : bt[k]
-            @test abs(bn[k] - ref) < 0.005 * abs(ref - en[k])
+            @test bn[k] ≈ (k <= 3 ? exp(bt[k]) : bt[k]) rtol = 1.0e-12
         else
             @test isnan(bn[k])
         end

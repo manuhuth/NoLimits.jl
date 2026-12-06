@@ -96,7 +96,8 @@ Fields:
 - `locally_identifiable::Bool`: `true` if the matrix has full rank (nullity = 0).
 - `positive_definite::Bool`: `true` if the scaled Hessian of the objective is positive
   definite at the point. It is `false` at a saddle point and typically away from a
-  minimum.
+  minimum. It does not test stationarity: at a non-stationary point with a positive
+  definite Hessian it is `true`; `settings.stationary` reports stationarity.
 - `null_directions::Vector{NullDirection}`: directions of non-identifiability.
 - `random_effect_information::Vector{RandomEffectInformation}`: per-batch RE information.
 - `settings::S`: NamedTuple of the tolerances and backend settings used, and
@@ -998,10 +999,13 @@ the per-individual scores (per-batch marginal scores for `Laplace`/`FOCEI`) plus
 Hessian of the prior, `penalty` and `extra_objective` terms. This information matrix is
 valid at any point, and a structurally non-identifiable direction is in its null space.
 With fewer individuals (batches) than free coordinates it cannot have full rank, so the
-Hessian is kept (a unit with a negligible score, such as one with zero weight, does not
-count) and the warning says so. In both cases only eigenvalues above the
-tolerance count towards the rank, so a negative-curvature direction is reported as a null
-direction, and `positive_definite` tells whether the Hessian is positive definite.
+Hessian is kept and the warning says so. Only informative units count here: a unit counts
+when the norm of its score, with each coordinate divided by the square root of the
+corresponding Hessian diagonal entry, exceeds `sqrt(rtol)` times the largest such norm
+(about `1.2e-4` at the default `rtol`), so a unit with zero or negligible weight does not
+count. In both cases only eigenvalues above the tolerance count towards the rank, so a
+negative-curvature direction is reported as a null direction, and `positive_definite`
+tells whether the Hessian is positive definite, also at a non-stationary point.
 
 Invalid `constants`, `penalty`, `at` or finite-difference options raise an
 `ArgumentError`.
