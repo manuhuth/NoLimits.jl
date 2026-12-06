@@ -271,14 +271,10 @@ This release changes the plotting API without deprecation paths:
     floating-point number next to the edge inside the support (a change of about `1e-16`).
   - A mode outside the support of its random effect raises an `ArgumentError` in these batch
     forms and in `empirical_bayes_covariance`.
-- Method-developer API (#591):
-  - The batch forms of `laplace_marginal` and `empirical_bayes_covariance`,
-    `empirical_bayes`, the `FitContext` forms of `laplace_marginal` and `ghq_marginal`, and
-    the value of `mcem_q_objective_and_gradient` infer concrete return types.
-  - `mcem_e_step` applies the sample-size ramp of `MCEM_IS(ramp = true)`, as the fit does,
-    and returns `ramp_full` in its state. Before, it drew `n_samples` in every iteration.
-  - `saem_sufficient_statistics` raises an `ArgumentError` for draws with importance
-    weights. Before, it treated them as equally weighted.
+- Method-developer API (#591): the batch forms of `laplace_marginal` and
+  `empirical_bayes_covariance`, `empirical_bayes`, the `FitContext` forms of
+  `laplace_marginal` and `ghq_marginal`, and the value of `mcem_q_objective_and_gradient`
+  infer concrete return types.
 - Method-developer API, simplex-valued random effects (`MvLogitNormal`, `Dirichlet`) with
   `d + 1` components (#509): the batch-level primitives refer to the `d`
   additive-log-ratio coordinates `u`, and the batch vector `b` is still passed on the
