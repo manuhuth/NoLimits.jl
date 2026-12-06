@@ -4148,11 +4148,12 @@ function _check_serialization(s, option::AbstractString = "serialization")
 end
 
 # A typo or a method option passed to `fit_model` otherwise fails as a multi-screen
-# "unsupported keyword" MethodError from the estimator (#465). Methods that slurp
-# `kwargs...` (MCMC, VI) are not checked.
+# "unsupported keyword" MethodError from the estimator (#465). MCMC and VI slurp
+# `kwargs...`, so their keywords are checked against the extension implementations.
 function _check_fit_kwargs(dm::DataModel, method, args, kwargs::NamedTuple)
     m = _base_method(method)
-    f = m isa GHQuadrature ? _fit_model_scalar : _fit_model
+    f = m isa GHQuadrature ? _fit_model_scalar :
+        m isa MCMC ? _mcmc_fit_impl : m isa VI ? _vi_fit_impl : _fit_model
     decl = try
         Base.kwarg_decl(which(f, Tuple{typeof(dm), typeof(m), map(typeof, args)...}))
     catch
@@ -4160,12 +4161,24 @@ function _check_fit_kwargs(dm::DataModel, method, args, kwargs::NamedTuple)
     end
     any(k -> endswith(string(k), "..."), decl) && return nothing
     name = nameof(typeof(m))
+    # VI ignores `constants_re`; MCMC has nothing to fix on a model without random effects.
+    if (m isa VI || (m isa MCMC && isempty(get_re_names(get_random(get_model(dm)))))) &&
+            !isempty(get(kwargs, :constants_re, NamedTuple()))
+        throw(
+            ArgumentError(
+                "fit_model: $(name) does not support `constants_re` for this model" *
+                    (m isa VI ? " (VI is fixed-effects only)." : " (it has no random effects).")
+            )
+        )
+    end
     for k in keys(kwargs)
         k in decl && continue
         hint = if k in (:optim_kwargs, :optimizer, :adtype, :lb, :ub, :ignore_model_bounds)
             " `$(k)` is an option of the method: pass it to the constructor, e.g. `$(name)(; $(k) = ...)`."
         elseif k === :constants_re
             " $(name) does not support `constants_re`."
+        elseif k in (:n_samples, :n_adapt, :max_iter) && (m isa MCMC || m isa VI)
+            " `$(k)` is an option of the method: pass it in `turing_kwargs`, e.g. `$(name)(; turing_kwargs = ($(k) = ...,))`."
         else
             ""
         end

@@ -376,6 +376,48 @@ end
     )
 end
 
+@testset "MCMC and VI check fit_model keywords; mcmc_refit names a bad source estimate (#563, #562)" begin
+    dm = fx_nore_prior_dm()
+    mh = NoLimits.MCMC(; sampler = MH(), turing_kwargs = (n_samples = 5, progress = false))
+    vi = NoLimits.VI(; turing_kwargs = (max_iter = 5, progress = false))
+    @test_throws r"unsupported keyword .n_samples. for MCMC.*turing_kwargs" fit_model(
+        dm, mh; n_samples = 5
+    )
+    @test_throws r"unsupported keyword .theta0_untransformed. for MCMC" fit_model(
+        dm, mh; theta0_untransformed = NoLimits.get_params(dm; scale = :untransformed)
+    )
+    @test_throws r"unsupported keyword .max_iter. for VI.*turing_kwargs" fit_model(
+        dm, vi; max_iter = 5
+    )
+    @test_throws r"MCMC does not support .constants_re." fit_model(
+        dm, mh; constants_re = (η = Dict(1 => 0.0),)
+    )
+    @test_throws r"VI does not support .constants_re." fit_model(
+        dm, vi; constants_re = (η = Dict(1 => 0.0),)
+    )
+    # empty constants_re stays accepted (mcmc_refit always passes it)
+    @test fit_model(dm, vi; constants_re = NamedTuple()) isa NoLimits.FitResult
+
+    # The refit start is the source estimate: an estimate outside (or on the edge of) the
+    # prior support is reported as such, not as a keyword the caller never passed.
+    th = NoLimits.get_params(dm; scale = :untransformed)
+    for σ in (-1.0, 0.0)
+        th.σ = σ
+        err = try
+            NoLimits._check_mcmc_refit_start(dm, th, [:a, :b, :σ])
+            nothing
+        catch e
+            e
+        end
+        @test err isa ArgumentError
+        msg = sprint(showerror, err)
+        @test occursin("source fit", msg) && occursin("σ = $(σ)", msg)
+        @test occursin("mcmc_fit_kwargs", msg)
+    end
+    th.σ = 0.3
+    @test NoLimits._check_mcmc_refit_start(dm, th, [:a, :b, :σ]) === nothing
+end
+
 @testset "MCMC accepts fixed effects named like the Turing model arguments (#467)" begin
     model = @Model begin
         @covariates begin
