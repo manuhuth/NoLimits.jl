@@ -2908,7 +2908,9 @@ conditional distribution, so the draws are consistent with the E-step:
   at ``\\hat{\\theta}``.
 - `MCEM`, `SAEM`: MCMC samples drawn from the exact conditional with the same
   sampler used in the E-step (Turing sampler for MCEM, `SaemixMH` or Turing
-  sampler for SAEM), seeded at the EBE mode.
+  sampler for SAEM), seeded at the EBE mode. Each draw is the chain state after one call
+  of the sampler: one sweep for `SaemixMH`, a single Metropolis-within-Gibbs update for
+  `AdaptiveNoLimitsMH` (so its consecutive draws are strongly autocorrelated).
 
 The draws ignore `likelihood_weights` (see [`get_likelihood_weights`](@ref)): with them,
 `Laplace`/`GHQuadrature`/`VEM` fits draw from the Laplace approximation of the unweighted

@@ -1825,9 +1825,10 @@ function _fit_model(
     fill!(last_params, nothing)
     batch_rngs = _mcem_thread_rngs(rng, length(batch_infos))
 
-    # Pre-loop initialization: seed last_params from prior mean so that the first MCMC chain
-    # (when warm_start=true) starts at a valid, finite-likelihood point — analogous to saemix's
-    # initialization filter, but checking the full joint density via _laplace_logf_batch.
+    # Pre-loop initialization: seed last_params from the prior mean, a valid, finite-likelihood
+    # point (analogous to saemix's initialization filter, but checking the full joint density
+    # via _laplace_logf_batch). Turing samplers start their first chain there; the native
+    # samplers take only a flat start and draw it from the prior instead (#580).
     # A user `re_0` is stored as the flat b itself: every MCMC sampler starts its chain there.
     b0s = re_0 === nothing ? nothing : _em_re_0_bstars(dm, batch_infos, re_0)
     let cache_init = ll_cache isa Vector ? ll_cache[1] : ll_cache

@@ -697,6 +697,11 @@ end
     re = NoLimits.get_random_effects(dm, res)
     @test all(==(0.0), re.η_site.η_site_1)
     @test nrow(re.η_id) == 4 && all(isfinite, re.η_id.η_id_1)
+    # Wald falls back to the declared model's marginal Hessian and says so (#579)
+    @test_logs (:warn, r"Louis information unavailable.*declared model") match_mode = :any try
+        compute_uq(res; method = :wald)
+    catch
+    end
 
     # The DataModel check counts batches with the annealed level pinned, as the stored modes do.
     @test length(NoLimits.get_eb_modes(NoLimits.get_result(res))) == 4

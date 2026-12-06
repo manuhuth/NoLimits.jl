@@ -456,8 +456,12 @@ function _louis_for_uq(res, source_method, re_approx, re_approx_method, constant
     (re_approx === :auto && re_approx_method === nothing) || return nothing
     (constants === nothing && constants_re === nothing) || return nothing
     if lou.status !== :ok
+        # the marginal Hessian is that of the declared model (#579)
+        anneal_note = lou.status === :anneal_to_fixed ?
+            " The standard errors are those of the declared model, in which the annealed random effects keep their declared prior, not of the collapsed model that the fit represents; for final uncertainty quantification refit the model with each annealed random effect replaced by its mean." :
+            ""
         lou.status === :off ||
-            @warn "Louis information unavailable for this fit ($(lou.status)); Wald UQ uses the FOCEI/Laplace marginal Hessian instead." status = lou.status
+            @warn "Louis information unavailable for this fit ($(lou.status)); Wald UQ uses the FOCEI/Laplace marginal Hessian instead.$(anneal_note)" status = lou.status
         return nothing
     end
     lou.coords == coords || return nothing

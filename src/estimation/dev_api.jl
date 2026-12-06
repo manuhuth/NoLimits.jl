@@ -1668,6 +1668,7 @@ const _MCEMLastParams = Union{Nothing, NamedTuple, AbstractVector, _AdaptiveMHSt
 
 # Fresh state (iter 1): build caches, spawn per-batch RNGs, seed warm-start from the
 # prior mean exactly as the fit's pre-loop does (`_em_seed_batch_b`/`_b_to_last_params`).
+# Only Turing samplers start there; the native samplers draw their first start from the prior.
 function _mcem_estep_init(dm::DataModel, θ::ComponentArray, method::MCEM, rng::AbstractRNG, constants_re)
     re_names = get_re_names(get_random(get_model(dm)))
     isempty(re_names) && error("mcem_e_step requires random effects; MLE/MAP are for fixed-effects models.")

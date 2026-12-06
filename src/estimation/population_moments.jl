@@ -51,7 +51,8 @@ over the random-effect distribution.
   vector (interpreted as the diagonal of `D^{1/2}`, i.e. independent random effects)
   or an `n_re × n_re` matrix `Dh` for correlated effects. The draws are `b = Dh * r`, so
   `Dh` must satisfy `Dh * Dh' = D`, e.g. `cholesky(D).L` or `sqrt(D)`. The upper factor
-  `cholesky(D).U` satisfies `Dh' * Dh = D` instead and gives wrong moments.
+  `cholesky(D).U` satisfies `Dh' * Dh = D` instead and gives wrong moments; an
+  `UpperTriangular` return value is rejected with an `ArgumentError`.
 - `R`: the fixed `n_re × n_samples` draw matrix from [`fixed_re_normals`](@ref),
   with at least two sample columns.
 
@@ -62,6 +63,9 @@ function ensemble_moments(simulate, θu, re_half, R::AbstractMatrix)
     n_s = size(R, 2)
     n_s >= 2 || throw(ArgumentError("ensemble_moments: `R` must have at least two sample columns."))
     Dh = re_half(θu)
+    # cholesky(D).U satisfies Dh' * Dh = D, not Dh * Dh' = D (#585)
+    Dh isa UpperTriangular &&
+        throw(ArgumentError("ensemble_moments: `re_half` returned an `UpperTriangular` matrix, such as `cholesky(D).U`; it must satisfy `Dh * Dh' = D`, e.g. `cholesky(D).L`."))
     n_re = size(R, 1)
     (size(Dh) == (n_re,) || size(Dh) == (n_re, n_re)) ||
         throw(ArgumentError("ensemble_moments: `re_half` must return a length-$(n_re) vector or a $(n_re)×$(n_re) matrix for the $(n_re) rows of `R`; got size $(size(Dh))."))
@@ -134,7 +138,8 @@ and directly informs the random-effect SDs in `re_half`.
   the fixed draw matrix from [`fixed_re_normals`](@ref), with at least two columns).
 - `mean`: observed population-mean time series (omit for a variance-only SCSH term);
   `sd_mean`: its noise SD (scalar or per-time vector; typically from experimental
-  replicates). Required iff `mean` is supplied.
+  replicates). Required iff `mean` is supplied; `sd_mean` without `mean` is an
+  `ArgumentError`.
 - `var`, `sd_var`: observed population-variance time series and its noise SD (SCSH).
 - `meas_var`: single-cell measurement-noise variance added to the model variance (SCSH;
   scalar or per-time vector matching `var`).
@@ -157,6 +162,8 @@ function population_moment_term(;
         error("population_moment_term: supply `mean` (PA/SCSH) and/or `var` (SCSH).")
     has_mean && sd_mean === nothing &&
         error("population_moment_term: `sd_mean` is required when `mean` is supplied.")
+    !has_mean && sd_mean !== nothing &&
+        throw(ArgumentError("population_moment_term: `sd_mean` is given without `mean`; it would be ignored. Supply `mean` or omit `sd_mean`."))
     has_var && sd_var === nothing &&
         error("population_moment_term: `sd_var` is required when `var` is supplied (SCSH).")
     # An empty series scores exactly zero and looks like a successful term (#343).

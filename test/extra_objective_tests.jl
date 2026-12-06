@@ -4,6 +4,7 @@ using DataFrames
 using Distributions
 using ComponentArrays
 using ForwardDiff
+import LinearAlgebra
 using Random
 using Turing
 using MCMCChains
@@ -230,6 +231,10 @@ end
     s2 = (θ, b) -> [b[2]]
     @test ensemble_moments(s2, nothing, θ -> Lh, R2)[2][1] ≈ 2.5 / 3
     @test ensemble_moments(s2, nothing, θ -> Matrix(Lh'), R2)[2][1] ≈ 2 / 3
+    # The upper Cholesky factor is rejected, and sd_mean without mean is not ignored.
+    @test_throws ArgumentError ensemble_moments(s2, nothing, θ -> LinearAlgebra.cholesky(Lh * Lh').U, R2)
+    @test ensemble_moments(s2, nothing, θ -> LinearAlgebra.cholesky(Lh * Lh').L, R2)[2][1] ≈ 2.5 / 3
+    @test_throws ArgumentError mt(var = [1.0, 1.0], sd_var = 0.1, sd_mean = 0.1)
 
     # Prediction/observation and noise lengths must line up; a prefix is not scored.
     @test_throws ErrorException population_moment_term(
