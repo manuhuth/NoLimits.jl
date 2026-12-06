@@ -6074,6 +6074,14 @@ end
     return _xlogy(y, p) + _xlogy(n - y, 1 - p)
 end
 
+# `logpdf` at outcome sites outside `_accum_obs_val` (FOCE, HMM emissions); a saturated Dual
+# Binomial is scored as there (#593). Every other distribution is plain `logpdf`.
+@inline _outcome_logpdf(d, y) = logpdf(d, y)
+@inline function _outcome_logpdf(d::Binomial{<:ForwardDiff.Dual}, y)
+    v = _fast_logpdf(d, y)
+    return v === nothing ? logpdf(d, y) : v
+end
+
 # Formulas build Bernoulli, Binomial, Geometric, NegativeBinomial and Categorical through
 # here (`_PROB_CHECKED_DISTS`). Float64 arguments take the plain constructor; with Duals the
 # argument check runs on the primal values (same DomainError as Float64) and is skipped on
@@ -6087,6 +6095,9 @@ end
     D(map(_primal, args)...)
     return D(args...; check_args = false)
 end
+# The constructor as a function value, for `map(Bernoulli, p)` in @formulas and @helpers.
+struct _OutcomeCtor{D} end
+@inline (::_OutcomeCtor{D})(args...) where {D} = _outcome_dist(D, args...)
 @inline _any_dual() = false
 @inline _any_dual(a, rest...) = a isa ForwardDiff.Dual || a isa AbstractArray{<:ForwardDiff.Dual} || _any_dual(rest...)
 

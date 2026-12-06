@@ -52,9 +52,9 @@ end
 # A recursive fold is deliberately avoided: its accumulator is a small Union
 # (missing vs. observed), which gets union-split at every recursive call and makes
 # the inlined code grow exponentially in M.
-@inline _mv_emission_term(d, vals, ::Nothing, m, ::Type{T}) where {T} = logpdf(d, vals[m])
+@inline _mv_emission_term(d, vals, ::Nothing, m, ::Type{T}) where {T} = _outcome_logpdf(d, vals[m])
 @inline _mv_emission_term(d, vals, mask, m, ::Type{T}) where {T} =
-    mask[m] ? logpdf(d, vals[m]) : zero(T)
+    mask[m] ? _outcome_logpdf(d, vals[m]) : zero(T)
 
 @generated function _mv_emission_logpdf(dists::Tuple, row::Tuple)
     M = fieldcount(dists)
