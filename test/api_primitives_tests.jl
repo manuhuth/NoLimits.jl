@@ -912,6 +912,21 @@ end
             @test η1.η_id == 1.0 && collect(η1.η_site) == site1
             @test η2.η_id == 2.0 && η2.η_site == 3.0
         end
+        # A vector effect per site: the row layout is the data model's row template, so the
+        # row-wise likelihood is dispatched statically, also for Dual b.
+        dmw = DataModel(fx_mvn_model(), dfm; primary_id = :ID, time_col = :t)
+        θw = NoLimits.get_θ0_untransformed(NoLimits.get_fixed(fx_mvn_model()))
+        _, infos_w, cc_w = NoLimits.build_re_batch_infos(dmw, NamedTuple())
+        bw = collect(0.1:0.1:(0.1 * infos_w[1].n_b))
+        cache_w = NoLimits.build_ll_cache(dmw)
+        ll1(b) = NoLimits._loglikelihood_individual(
+            dmw, 1, θw, NoLimits.build_eta_individual(dmw, 1, infos_w[1], b, cc_w, θw), cache_w
+        )
+        ref(b) = sum(logpdf(Normal(θw.a + b[1] + b[k], θw.σ), y) for (k, y) in ((6, 1.0), (8, 1.1)))
+        @test ll1(bw) ≈ ref(bw) rtol = 1.0e-12
+        @test ForwardDiff.gradient(ll1, bw) ≈ ForwardDiff.gradient(ref, bw) rtol = 1.0e-12
+        ηw = NoLimits.build_eta_individual(dmw, 1, infos_w[1], bw, cc_w, θw)
+        @test NoLimits._row_re_static_layout(dmw, 1, ηw, cache_w, 2) === cache_w.row_re[1]
         df = fx_re_df()
         perm = [4, 1, 6, 2, 5, 3]
         dfp = permute_relabel_ids(df, perm)

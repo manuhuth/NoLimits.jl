@@ -4630,27 +4630,23 @@ function _row_re_layout(dm::DataModel, idx::Int, η_ind::ComponentArray, cache, 
     return ent
 end
 
-# Row-η axes when every random effect of `η_ind` gives one scalar per row (the usual case),
-# known from the type alone.
-@generated function _row_re_scalar_axes(::Tuple{ComponentArrays.Axis{IA}}) where {IA}
-    names = keys(IA)
-    return :((ComponentArrays.Axis{$(NamedTuple{names}(Tuple(1:length(names))))}(),))
-end
-_row_re_scalar_axes(_) = nothing
-
-# The cached layout when its row axes are the all-scalar ones, else `nothing`. The entry
-# type is then known from the type of `η_ind`, so the lookup is a type-tag check instead of
-# dynamic calls on the `Any` cache slot, and the row loop is dispatched statically (#529).
-@inline function _row_re_scalar_layout(dm::DataModel, idx::Int, η_ind::ComponentArray, cache, n_rows::Int)
-    L = _RowRELayout{typeof(getaxes(η_ind)), typeof(_row_re_scalar_axes(getaxes(η_ind)))}
+# The cached layout when its row axes are those of the data model's row template (one value
+# per random effect), else `nothing`. The entry type is then known statically, so the lookup
+# is a type-tag check instead of dynamic calls on the `Any` cache slot, and the row loop is
+# dispatched statically (#529, #582).
+@inline function _row_re_static_layout(dm::DataModel, idx::Int, η_ind::ComponentArray, cache, n_rows::Int)
+    row_axs = getaxes(get_row_template(get_laplace_cache(get_re_group_info(dm))))
+    L = _RowRELayout{typeof(getaxes(η_ind)), typeof(row_axs)}
     ent = cache.row_re[idx]
     ent isa L && return ent
     ent = _row_re_layout(dm, idx, η_ind, cache, n_rows)
     return ent isa L ? ent : nothing
 end
 
-@inline function _row_re_gather(η_ind::ComponentArray, axs, row_map::Matrix{Int}, r::Int)
-    vals = Vector{eltype(η_ind)}(undef, size(row_map, 1))
+@inline function _row_re_gather(
+        η_ind::ComponentArray, axs, row_map::Matrix{Int}, r::Int,
+        vals = Vector{eltype(η_ind)}(undef, size(row_map, 1))
+    )
     @inbounds for k in axes(row_map, 1)
         vals[k] = η_ind[row_map[k, r]]
     end
@@ -5867,23 +5863,25 @@ function _loglikelihood_individual_rowwise(
             _get_col(get_df(dm), get_time_col(dm))[obs_rows], length(obs_rows)
         )
     # Behind the barrier below the row-η axes are concrete, and each row's η is gathered
-    # by index from `row_map`.
-    lay = _row_re_scalar_layout(dm, idx, η_ind, cache, length(obs_rows))
+    # by index from `row_map`. `convert` pins the result to `T_el` (AD-safe, identity when
+    # already `T_el`), per branch so that it is static for the usual layout.
+    lay = _row_re_static_layout(dm, idx, η_ind, cache, length(obs_rows))
     sol_acc = sol_accessors === nothing ? NamedTuple() : sol_accessors
-    ll = if lay !== nothing
+    lay !== nothing && return convert(
+        T_el,
         _ll_rows_obs_rowwise(
-            dm, idx, θ, η_ind, cache, sol_accessors, model, model.formulas.obs,
+            dm, idx, θ, η_ind, cache, sol_accessors, model.formulas.obs,
             sol_acc, const_cov, obs_series, vrows, lay.axs, lay.row_map, T_el
         )
-    else
-        lay_any = _row_re_layout(dm, idx, η_ind, cache, length(obs_rows))
+    )::T_el
+    lay_any = _row_re_layout(dm, idx, η_ind, cache, length(obs_rows))
+    return convert(
+        T_el,
         _ll_rows_obs_rowwise(
-            dm, idx, θ, η_ind, cache, sol_accessors, model, model.formulas.obs,
+            dm, idx, θ, η_ind, cache, sol_accessors, model.formulas.obs,
             sol_acc, const_cov, obs_series, vrows, lay_any.axs, lay_any.row_map, T_el
         )
-    end
-    # `convert` pins the result to `T_el` (AD-safe, identity when already `T_el`).
-    return convert(T_el, ll)::T_el
+    )::T_el
 end
 
 # Row loop of `_loglikelihood_individual_rowwise` behind a function barrier: every
@@ -5891,14 +5889,16 @@ end
 # dispatch statically (as in `_ll_rows_obs`, with the per-row η). HMM-free fast path;
 # the first HMM-producing row hands the remainder to `_loglikelihood_rows_hmm`.
 function _ll_rows_obs_rowwise(
-        dm::DataModel, idx::Int, θ, η_ind, cache::_LLCache, sol_accessors, model::M,
-        obs_f::F, sol_acc::SA, const_cov::CC, obs_series::OS, vrows::Vector{V}, axs::AX,
+        dm::DataModel, idx::Int, θ, η_ind, cache::_LLCache, sol_accessors, obs_f::F,
+        sol_acc::SA, const_cov::CC, obs_series::OS, vrows::Vector{V}, axs::AX,
         row_map::Matrix{Int}, ::Type{T}
-    ) where {M, F, SA, CC, OS, V, AX, T}
+    ) where {F, SA, CC, OS, V, AX, T}
     ll = zero(T)
+    # One buffer for all rows: a row's η is consumed before the next one is gathered.
+    buf = Vector{eltype(η_ind)}(undef, size(row_map, 1))
     for i in eachindex(vrows)
-        η_row = _row_re_gather(η_ind, axs, row_map, i)
-        pre = calculate_prede(model, θ, η_row, const_cov)
+        η_row = _row_re_gather(η_ind, axs, row_map, i, buf)
+        pre = calculate_prede(get_model(dm), θ, η_row, const_cov)
         ctx = (;
             fixed_effects = θ, random_effects = η_row, prede = pre,
             helpers = cache.helpers, model_funs = cache.model_funs,

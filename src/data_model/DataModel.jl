@@ -75,7 +75,7 @@ struct LaplaceREIndex{L, M}
     level_to_index::M
 end
 
-struct LaplaceRECache{N, D, S, I, X, TMP, TMPS}
+struct LaplaceRECache{N, D, S, I, X, TMP, TMPS, ROW}
     re_names::N
     dims::D
     is_scalar::S
@@ -90,6 +90,8 @@ struct LaplaceRECache{N, D, S, I, X, TMP, TMPS}
     # Heterogeneous case only: one template per individual, shared between individuals
     # with the same level counts (#582). `nothing` when `eta_template` is set.
     eta_templates::TMPS
+    # One level per RE group: the η of a single row, whatever the level counts (#582).
+    row_template::ROW
 end
 
 struct REIndividualRowIndex{LA, LO, PA, PO}
@@ -1986,29 +1988,26 @@ function _build_laplace_re_cache(model, individuals, values_nt)
         fill!(dims, 0)
         fill!(is_scalar, true)
     end
-    # Build a concrete-typed Float64 template for the common case where every
-    # individual has exactly one RE level per RE group (e.g. column=:ID).
+    # Concrete-typed Float64 template with one level per RE group. It is also the η
+    # template in the common case where every individual has exactly one RE level per RE
+    # group (e.g. column=:ID).
     # Used by `_build_eta_ind` to avoid Pair{Symbol,Any}[] boxing on the hot path.
-    eta_template = if !isempty(individuals) && !isempty(re_names) &&
-            all(
-            all(length(ind_level_ids[i][ri]) == 1 for ri in 1:nre)
-                for i in eachindex(ind_level_ids)
-        )
-        nt_pairs = Pair{Symbol, Any}[]
-        for (ri, re) in enumerate(re_names)
-            # Only univariate REs become a scalar component. A length-1 multivariate
-            # RE (e.g. 1-D MvNormal) keeps a 1-vector component so its logpdf is fed a
-            # vector.
-            if is_scalar[ri]
-                push!(nt_pairs, re => 0.0)
-            else
-                push!(nt_pairs, re => zeros(dims[ri]))
-            end
-        end
-        ComponentArray(NamedTuple(nt_pairs))
-    else
+    row_template = if isempty(individuals)
         nothing
+    else
+        # Only univariate REs become a scalar component. A length-1 multivariate
+        # RE (e.g. 1-D MvNormal) keeps a 1-vector component so its logpdf is fed a
+        # vector.
+        ComponentArray(
+            NamedTuple(
+                Pair{Symbol, Any}[
+                    re => (is_scalar[ri] ? 0.0 : zeros(dims[ri])) for (ri, re) in enumerate(re_names)
+                ]
+            )
+        )
     end
+    one_level = all(ids_by_re -> all(ids -> length(ids) == 1, ids_by_re), ind_level_ids)
+    eta_template = one_level ? row_template : nothing
     eta_templates = if eta_template === nothing && !isempty(individuals)
         # Same shapes as the NamedTuple `build_eta_individual` assembled per call before
         # #582: one level gives a scalar or a vector, several give a vector of them.
@@ -2029,7 +2028,8 @@ function _build_laplace_re_cache(model, individuals, values_nt)
         nothing
     end
     return LaplaceRECache(
-        re_names, dims, is_scalar, ind_level_ids, re_index, eta_template, eta_templates
+        re_names, dims, is_scalar, ind_level_ids, re_index, eta_template, eta_templates,
+        row_template
     )
 end
 
@@ -2661,6 +2661,7 @@ end
 @inline get_ind_level_ids(c::LaplaceRECache) = c.ind_level_ids
 @inline get_re_index(c::LaplaceRECache) = c.re_index
 @inline get_eta_template(c::LaplaceRECache) = c.eta_template
+@inline get_row_template(c::LaplaceRECache) = c.row_template
 
 function _find_individual_index(dm::DataModel, ind::Individual)
     for i in eachindex(dm.individuals)

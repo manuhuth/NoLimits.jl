@@ -2857,7 +2857,7 @@ function _saem_collect_outcome_stats_individual(
             cols, vrows, nothing, nothing, rng, Tstats
         )
     end
-    lay = _row_re_scalar_layout(dm, idx, η_ind, cache, length(obs_rows))
+    lay = _row_re_static_layout(dm, idx, η_ind, cache, length(obs_rows))
     lay !== nothing && return _saem_outcome_stats_rows(
         model, model.formulas.obs, θ, η_ind, cache, sol_acc, const_cov, obs_series,
         cols, vrows, lay.axs, lay.row_map, rng, Tstats
