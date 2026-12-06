@@ -429,6 +429,15 @@ end
     re = get_random_effects(res_new)
     @test re isa NamedTuple && haskey(re, :η) &&
         nrow(re.η) == length(get_individuals(fx_re_dm()))
+    # the string spelling is accepted like the other sampling options (#555)
+    res_str = reestimate_ebes(
+        fx_laplace(); ebe_multistart_sampling = "mcmc",
+        ebe_multistart_n = 5, ebe_mcmc_n_adapt = 2
+    )
+    @test nrow(get_random_effects(res_str).η) == length(get_individuals(fx_re_dm()))
+    @test_throws r":lhs, :random or :mcmc" reestimate_ebes(
+        fx_laplace(); ebe_multistart_sampling = :sobol
+    )
 end
 
 @testset "Laplace with NormalizingPlanarFlow custom base_dist" begin

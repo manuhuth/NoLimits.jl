@@ -817,6 +817,11 @@ end
     θu = NoLimits._pooled_init_theta(dmu, NoLimits.Laplace(), true, NamedTuple(), ser)
     @test θw.b ≈ 0.5 atol = 0.1
     @test θu.b ≈ 0.0 atol = 0.1
+    # a tiny common weight shrinks the objective below the optimizer tolerances (#554)
+    dfs = copy(dfw)
+    dfs.w .= 1.0e-12
+    dms = DataModel(model, dfs; primary_id = :ID, time_col = :t, weights = :w)
+    @test NoLimits.get_converged(fit_model(dms, NoLimits.Pooled(); ser...)) === false
 
     # a penalty on ω keeps it frozen in the pre-fit: the pooled data term carries no
     # information on ω and would drive it towards 0, a stationary point of the main fit

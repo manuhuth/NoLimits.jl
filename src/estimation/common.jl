@@ -3060,6 +3060,9 @@ function reestimate_ebes(
     supported = get_result(res) isa FrequentistREResult ||
         get_result(res) isa MCEMResult || get_result(res) isa SAEMResult
     supported || error("reestimate_ebes is not supported for this fitting method.")
+    ebe_multistart_sampling = _as_symbol(ebe_multistart_sampling)
+    ebe_multistart_sampling in (:lhs, :random, :mcmc) ||
+        error("reestimate_ebes: ebe_multistart_sampling must be :lhs, :random or :mcmc, got :$(ebe_multistart_sampling).")
     sampling_sym = ebe_multistart_sampling == :mcmc ? :lhs : ebe_multistart_sampling
     ebe = EBEOptions(
         ebe_optimizer, ebe_optim_kwargs, ebe_adtype, ebe_grad_tol,
@@ -4691,22 +4694,23 @@ function _postfit_stationary(g, z; scale = 1.0)
     return all(isfinite, gz) && maximum(abs, gz; init = 0.0) <= 1.0e-3 * scale
 end
 
+# Per individual: batch weight times likelihood weight.
+_ind_wvs(dm::DataModel) = [_ind_wv(dm, i) for i in eachindex(get_individuals(dm))]
+
 # A common weight factor below 1 scales the objective down; the post-fit tolerances follow
 # it (#459). Capped at 1 so large weights do not loosen the checks.
 function _weight_scale(dm::DataModel)
-    w = get_weights(dm)
-    w === nothing && return 1.0
-    pos = [x for x in w if x > 0]
+    _no_weights(dm) && return 1.0
+    pos = [x for x in _ind_wvs(dm) if x > 0]
     isempty(pos) && return 1.0
     return min(1.0, sum(pos) / length(pos))
 end
 
 function _warn_small_weights(dm::DataModel)
-    w = get_weights(dm)
-    (w === nothing || isempty(w)) && return nothing
-    wmax = maximum(w)
+    _no_weights(dm) && return nothing
+    wmax = maximum(_ind_wvs(dm); init = 0.0)
     0 < wmax < 1.0e-6 &&
-        @warn "All DataModel weights are below 1e-6 (largest $(wmax)). The objective shrinks by the same factor, so optimizer tolerances can stop the fit near its start. Estimates do not depend on a common weight factor; rescale the weights, e.g. to mean 1."
+        @warn "All DataModel weights are below 1e-6 (`weights` times `likelihood_weights` per individual, largest $(wmax)). The objective shrinks by the same factor, so optimizer tolerances can stop the fit near its start. Estimates do not depend on a common weight factor; rescale the weights, e.g. to mean 1."
     return nothing
 end
 

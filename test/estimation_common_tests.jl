@@ -1657,6 +1657,13 @@ end
     @test NL._weight_scale(dmw) ≈ 1.0e-9
     @test NL._weight_scale(dm) == 1.0
     @test_logs (:warn, r"weights are below 1e-6") NL._warn_small_weights(dmw)
+    # likelihood_weights scale the objective as well (#554)
+    dfl = copy(df)
+    dfl.lw = fill(1.0e-12, nrow(dfl))
+    dml = DataModel(model, dfl; primary_id = :ID, time_col = :t, likelihood_weights = :lw)
+    @test NL._weight_scale(dml) ≈ 1.0e-12
+    @test_logs (:warn, r"weights are below 1e-6") NL._warn_small_weights(dml)
+    @test NL.get_converged(fit_model(dml, NL.Laplace())) === false
 
     # Zero iterations (e.g. a NaN gradient at the start) is not convergence for a
     # gradient-based optimizer; derivative-free optimizers and unconverged fits are untouched.

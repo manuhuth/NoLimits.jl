@@ -1282,7 +1282,7 @@ function _fit_pooled(
     θ_round_u = θ0_u
     unfrozen_postfit = Symbol[]
     postfit_violations = Symbol[]
-    local sol, θ_hat_t, θ_hat_u, merged_constants, fit_bounds
+    local sol, θ_hat_t, θ_hat_u, merged_constants, fit_bounds, post
     for round in 1:max_rounds
         auto_constants = NamedTuple(
             n => getproperty(θ0_u, n)
@@ -1295,7 +1295,7 @@ function _fit_pooled(
                 "distribution parameters with no likelihood contribution). Add at " *
                 "least one fixed effect in @formulas or @DifferentialEquation."
         )
-        sol, θ_hat_t, θ_hat_u, fit_bounds = _pooled_solve(
+        sol, θ_hat_t, θ_hat_u, fit_bounds, post = _pooled_solve(
             dm, method, θ_round_u, merged_constants,
             penalty, add_term, cache, serialization,
             strategies, re_dist_syms, fe,
@@ -1361,15 +1361,25 @@ function _fit_pooled(
 
     isfinite(sol.objective) ||
         _warn_nonfinite_fit(dm, θ_hat_u, string(nameof(typeof(method))))
+    niter = hasproperty(sol, :stats) && hasproperty(sol.stats, :iterations) ?
+        sol.stats.iterations : missing
+    converged = sol.retcode == SciMLBase.ReturnCode.Success
+    # Not on the pooled_init pre-fit, which returns only its estimate. No θt_start/θt_hat:
+    # dispersion parameters are frozen by design, which the RE-scale rule would flag.
+    if !freeze_on_data_only
+        obj_z = z -> post.obj(z, nothing)
+        converged = _postfit_converged(
+            converged, string(nameof(typeof(method))), dm, post.opt;
+            niter = niter, f = obj_z, g = z -> ForwardDiff.gradient(obj_z, z), z = sol.u,
+            lb = post.use_bounds ? post.lb : nothing, ub = post.use_bounds ? post.ub : nothing
+        )
+    end
     summary = FitSummary(
-        sol.objective, sol.retcode == SciMLBase.ReturnCode.Success,
-        FitParameters(θ_hat_t, θ_hat_u), NamedTuple()
+        sol.objective, converged, FitParameters(θ_hat_t, θ_hat_u), NamedTuple()
     )
     diag = FitDiagnostics(
         (;), (optimizer = method.optimizer,), (retcode = sol.retcode,), NamedTuple()
     )
-    niter = hasproperty(sol, :stats) && hasproperty(sol.stats, :iterations) ?
-        sol.stats.iterations : missing
     raw = hasproperty(sol, :original) ? sol.original : sol
     result = PooledResult(sol, sol.objective, niter, raw, notes, η_hat, strategies)
     fit_kwargs = (
@@ -1478,7 +1488,8 @@ function _pooled_solve(
         setproperty!(θ_hat_t, name, getproperty(θ_hat_t_free, name))
     end
     θ_hat_u = inv_transform(θ_hat_t)
-    return sol, θ_hat_t, θ_hat_u, fit_bounds
+    post = (; obj = obj, opt = opt_use, lb = lb_z, ub = ub_z, use_bounds = use_bounds)
+    return sol, θ_hat_t, θ_hat_u, fit_bounds, post
 end
 
 # ─── pooled warm-start initialization (fit_model's pooled_init option) ────────────

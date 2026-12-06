@@ -1700,6 +1700,22 @@ function _fit_model(
     # stops at MaxIters on an ELBO plateau in 10/10 starts although the refinement converged)
     converged = (refined ? refine_ok : sol.retcode == SciMLBase.ReturnCode.Success) &&
         isfinite(objective)
+    # post-fit check on the stage that produced θ̂
+    grad_of(fg) = z -> (G = zeros(length(z)); fg(G, z); G)
+    converged = if refined
+        _postfit_converged(
+            converged, string(nameof(typeof(method))), dm, ropt; niter = niter + refine_iters, f = fr,
+            g = grad_of((G, z) -> fgr!(nothing, G, z)), z = xθ_hat,
+            lb = rbounds ? lb : nothing, ub = rbounds ? ub : nothing
+        )
+    else
+        _postfit_converged(
+            converged, string(nameof(typeof(method))), dm, opt_use; niter = niter,
+            f = mb === nothing ? (y -> fy(y, nothing)) : nothing,
+            g = grad_of((G, y) -> fgy!(nothing, G, y)), z = sol.u,
+            lb = use_bounds_y ? lb_y : nothing, ub = use_bounds_y ? ub_y : nothing
+        )
+    end
     isfinite(objective) ||
         _warn_nonfinite_fit(dm, θ_hat_u, string(nameof(typeof(method))))
     q_params = [

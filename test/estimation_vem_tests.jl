@@ -401,6 +401,12 @@ end
     @test collect(get_params(rw; scale = :untransformed)) ≈
         collect(get_params(rd; scale = :untransformed)) atol = 2.0e-3
     @test get_objective(rw) ≈ get_objective(rd) atol = 1.0e-3
+    # a tiny common weight shrinks the objective below the optimizer tolerances (#554)
+    df1.ws = fill(1.0e-12, nrow(df1))
+    dms = mk(df1; weights = :ws)
+    for m in (NoLimits.VEM(), NoLimits.VEM(; refine = false))
+        @test get_converged(fit_model(dms, m; rng = Xoshiro(3))) === false
+    end
 
     # MiniBatch: weighted batch terms scale by K/|B| like unweighted ones
     obj(sched) = get_result(
