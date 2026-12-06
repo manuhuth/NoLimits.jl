@@ -440,8 +440,7 @@ end
 # A caller's mode: a coordinate on a support edge of finite RE density, up to rounding, moves
 # to the value the one-sided term expects (`_edge_inside`); outside the support it throws (#589).
 function _dev_edge_mode(fname::Symbol, dm::DataModel, batch::REBatchInfo, θ::ComponentArray, b, cache)
-    types = values(get_re_types(get_random(get_model(dm))))
-    (get_n_b(batch) > 0 && (_edge_possible(dm) || :LogNormal in types)) || return b
+    (get_n_b(batch) > 0 && cache.re_support) || return b
     tctx = _safe_theta_ctx(dm, batch, _laplace_floatize(θ), cache)
     tctx === nothing && return b
     bs = float.(collect(b))
@@ -628,7 +627,7 @@ function _laplace_marginal_batch(
     T = promote_type(Float64, eltype(θ), eltype(b_star))
     c = _dev_ll_cache(dm, cache, curvature)
     batch, b_star = _dev_chart(:laplace_marginal, dm, batch, b_star)
-    r = _edge_possible(dm) ? _edge_obj_term(
+    r = c.re_edge ? _edge_obj_term(
             dm, batch, θ, b_star, const_cache, c, 1;
             hessian = (; jitter, max_tries, growth = 10.0, adaptive, scale_factor),
             hmode = curvature
@@ -743,7 +742,7 @@ function laplace_marginal_gradient(
     c = _dev_ll_cache(dm, cache, curvature)
     b_star = _dev_edge_mode(:laplace_marginal_gradient, dm, batch, θ, b_star, c)
     batch, b_star = _dev_chart(:laplace_marginal_gradient, dm, batch, b_star)
-    res = _edge_possible(dm) ? _edge_grad_batch(
+    res = c.re_edge ? _edge_grad_batch(
             dm, batch, θ, b_star, const_cache, c, 1;
             hessian = (; jitter, max_tries, growth, adaptive, scale_factor), hmode = curvature
         ) : nothing
@@ -958,7 +957,7 @@ end
 # not split.
 function _dev_ghq_kink_modes(dm::DataModel, infos, θ_re, cc, c, inner, kink_check::Bool)
     bs = Vector{Any}(nothing, length(infos))
-    (kink_check && _re_kink_possible(dm)) || return bs
+    (kink_check && c.re_kink) || return bs
     θf = _laplace_floatize(θ_re)
     for bi in eachindex(infos)
         (get_n_b(infos[bi]) == 0 || iszero(_batch_weight(dm, get_inds(infos[bi])))) && continue

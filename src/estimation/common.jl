@@ -4681,6 +4681,10 @@ mutable struct _LLCache{H, M, S, A, O, K, P, V, SA, DT, EC, SL}
     ptime_stops::Bool
     # `_re_kink_possible(dm)`, read per batch: the RE types have no concrete type (#595)
     re_kink::Bool
+    # likewise `_edge_possible(dm)`, and whether a mode can lie outside the support or on an
+    # edge of it (`_dev_edge_mode`, #589)
+    re_edge::Bool
+    re_support::Bool
     # θ- and b-independent FOCEI data per cache slot: observed values per batch and the
     # ForwardDiff configs of its Gauss-Newton steps (`_focei_memo!`, focei.jl; #529)
     focei_memo::Dict{Any, Any}
@@ -6389,6 +6393,8 @@ function _build_ll_cache_single(
         !_dm_time_offsets_dynamic(dm),
         _has_param_time_queries(get_model(dm)),
         _re_kink_possible(dm),
+        _edge_possible(dm),
+        _edge_possible(dm) || :LogNormal in values(get_re_types(get_random(get_model(dm)))),
         Dict{Any, Any}(),
         false
     )
