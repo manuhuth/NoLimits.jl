@@ -1805,9 +1805,9 @@ end
     # batch form with the modes exactly on ±w (#589)
     ctx_w = build_fit_context(dm_w)
     @test laplace_marginal(ctx_w, θ_w) ≈ exact_w(x_w...) atol = 1.0e-6
-    @test sum(
-        laplace_marginal(ctx_w, i, θ_w, [clamp(sum(yi .- θ_w.a) / nt, -θ_w.w, θ_w.w)]) for (i, yi) in enumerate(ys_w)
-    ) ≈ exact_w(x_w...) atol = 1.0e-6
+    bs_w = [abs(b[1]) == prevfloat(θ_w.w) ? [sign(b[1]) * θ_w.w] : b for b in empirical_bayes(ctx_w, θ_w)]
+    @test any(b -> b[1] == θ_w.w, bs_w) && any(b -> b[1] == -θ_w.w, bs_w)
+    @test sum(laplace_marginal(ctx_w, i, θ_w, bs_w[i]) for i in eachindex(bs_w)) ≈ exact_w(x_w...) atol = 1.0e-6
     for method in (NoLimits.Laplace(), NoLimits.FOCEI())
         og_w(x) = NoLimits.objective_and_gradient(method, dm_w, ComponentArray(x, getaxes(θ_w)))
         v, g = og_w(x_w)
