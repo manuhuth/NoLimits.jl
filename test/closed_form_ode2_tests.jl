@@ -383,6 +383,37 @@ end
     end
     @test isfinite(lls[1])
     @test lls[1] ≈ lls[2] rtol = 1.0e-6
+
+    # A state read at a parameter time: the split solve takes no extra stops for Enzyme
+    # reverse, so the fit refuses it; the numerical path is accepted (#568).
+    m_lag = @Model begin
+        @fixedEffects begin
+            k = RealNumber(0.5, scale = :log)
+            τ = RealNumber(0.3)
+            σ = RealNumber(0.3, scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @DifferentialEquation begin
+            D(x1) ~ -k * x1
+            D(x2) ~ x1 - k * x2^2
+        end
+        @initialDE begin
+            x1 = 1.0
+            x2 = 0.0
+        end
+        @formulas begin
+            y ~ Normal(x2(t - τ), σ)
+        end
+    end
+    mle_enz = NoLimits.MLE(; adtype = NoLimits.Optimization.AutoEnzyme())
+    dm_lag(cf) = DataModel(set_solver_config(m_lag; closed_form = cf), df; primary_id = :ID, time_col = :t)
+    plan_lag = get_closed_form_plan(dm_lag(:all))
+    @test plan_lag.eligible && length(plan_lag.cf_states) < plan_lag.n
+    @test_throws ArgumentError NoLimits._check_enzyme_param_times(dm_lag(:all), mle_enz)
+    @test_throws "parameter-dependent time" fit_model(dm_lag(:all), mle_enz)
+    @test NoLimits._check_enzyme_param_times(dm_lag(:off), mle_enz) === nothing
 end
 
 # Bidirectional two-compartment (genuinely `:linear`, so opt-in via `closed_form = :all`)

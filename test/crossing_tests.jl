@@ -366,6 +366,10 @@ end
     @test sim.rz[4] ≈ -0.5 atol = 1.0e-8
     r = get_residuals(dm; residuals = [:raw])
     @test r.fitted[r.observable .== :y] ≈ tt .+ 0.75 rtol = 1.0e-8
+    # crossing solves take no extra stops for Enzyme reverse, so the fit refuses it (#568)
+    mle_enz = NoLimits.MLE(; adtype = NoLimits.Optimization.AutoEnzyme())
+    @test_throws ArgumentError NoLimits._check_enzyme_param_times(dm, mle_enz)
+    @test_throws "parameter-dependent time" fit_model(dm, mle_enz)
 end
 
 @testset "crossing symbols are validated at build time" begin
