@@ -588,7 +588,7 @@ end
 function _reconstruct_partial_result(r::SavedFitResult, model, dm; warn_fp::Bool = true)
     return _reconstruct_fit_result(r, model, dm; warn_fp = warn_fp)
 end
-_reconstruct_partial_result(_, model, dm; warn_fp::Bool = true) = nothing  # Nothing or unknown type
+_reconstruct_partial_result(::Any, model, dm; warn_fp::Bool = true) = nothing  # Nothing or unknown type
 
 function _reconstruct_multistart(saved::SavedMultistartFitResult, model, dm)
     dm_r = _resolve_dm(saved.df, saved.data_model_config, model, dm)
