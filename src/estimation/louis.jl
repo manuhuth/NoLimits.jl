@@ -68,7 +68,9 @@ end
 # Per-batch functors, ForwardDiff configs and buffers (one set per batch, so configs are
 # built once and threads never share one). Natural free coordinates F (length q); the RE
 # part uses loc_re ⊂ 1:q, the observation part loc_obs ⊂ 1:q (each nothing when empty). fu is
-# the unweighted observation part, nothing without likelihood_weights.
+# the unweighted observation part, nothing without likelihood_weights. With K > 0 segments
+# the draws of each batch are also split into K contiguous segments whose moments give K
+# replicate informations Aseg (batch means for the Monte Carlo error, see _louis_se_mc).
 struct _LouisWork{FR, RR, RC, FO, OR, OC, FU, GC}
     posF::Vector{Int}
     loc_re::Vector{Int}
@@ -91,6 +93,12 @@ struct _LouisWork{FR, RR, RC, FO, OR, OC, FU, GC}
     Δw::Matrix{Float64}
     Δu::Matrix{Float64}
     ok::Vector{Bool}
+    K::Int
+    Sseg::Array{Float64, 4}
+    Δwseg::Array{Float64, 3}
+    Δuseg::Array{Float64, 3}
+    Wseg::Matrix{Float64}
+    Aseg::Array{Float64, 3}
 end
 
 # natural flat positions of the given fixed effects
@@ -101,7 +109,7 @@ end
 
 function _louis_work(
         dm::DataModel, batch_infos, map::_LouisThetaMap, const_cache, ll_cache, x::Vector{Float64};
-        shift::Bool = true
+        shift::Bool = true, segments::Int = 0
     )
     c1 = ll_cache isa Vector ? ll_cache[1] : ll_cache
     nb, p = length(batch_infos), length(x)
@@ -139,11 +147,15 @@ function _louis_work(
     gcfg = weighted ? [ForwardDiff.GradientConfig(fu[bi], zo) for bi in 1:nb] : nothing
     gw = [zeros(q) for _ in 1:nb]
     Δwn, Δw = zeros(q, nb), zeros(p, nb)
+    K = segments
+    # ponytail: K x the per-batch moment storage; reduce per thread chunk if memory matters
+    Δwseg = zeros(q, K, nb)
     return _LouisWork(
         posF, loc_re, loc_obs, fr, rres, rcfg, fo, ores, ocfg, fu, gcfg,
         [zeros(length(loc_obs)) for _ in 1:nb], gw, weighted ? [zeros(q) for _ in 1:nb] : gw,
         [zeros(q, q) for _ in 1:nb], Δwn, weighted ? zeros(q, nb) : Δwn, zeros(q, q, nb),
-        Δw, weighted ? zeros(p, nb) : Δw, fill(true, nb)
+        Δw, weighted ? zeros(p, nb) : Δw, fill(true, nb),
+        K, zeros(q, q, K, nb), Δwseg, weighted ? zeros(q, K, nb) : Δwseg, zeros(K, nb), zeros(p, p, K)
     )
 end
 
@@ -178,6 +190,13 @@ function _louis_batch!(W::_LouisWork, bi::Int, u::Vector{Float64}, draws, ws, ca
     fill!(Δw, 0.0)
     fill!(Δu, 0.0)
     fill!(S, 0.0)
+    K = W.K
+    if K > 0
+        W.Sseg[:, :, :, bi] .= 0.0
+        W.Δwseg[:, :, bi] .= 0.0
+        W.Δuseg[:, :, bi] .= 0.0
+        W.Wseg[:, bi] .= 0.0
+    end
     g, gu, H = W.gw[bi], W.gu[bi], W.Hw[bi]
     n = length(draws)
     for (s, b) in enumerate(draws)
@@ -215,6 +234,24 @@ function _louis_batch!(W::_LouisWork, bi::Int, u::Vector{Float64}, draws, ws, ca
                 S[i, j] += w * (H[i, j] + g[i] * gu[j])
             end
         end
+        if K > 0
+            c = cld(s * K, n)
+            W.Wseg[c, bi] += w
+            @inbounds for j in 1:q
+                weighted && (W.Δuseg[j, c, bi] += w * gu[j])
+                W.Δwseg[j, c, bi] += w * g[j]
+                for i in 1:q
+                    W.Sseg[i, j, c, bi] += w * (H[i, j] + g[i] * gu[j])
+                end
+            end
+        end
+    end
+    # segment means (self-normalized within the segment; an empty segment gives NaN)
+    for c in 1:K
+        ωc = W.Wseg[c, bi]
+        W.Sseg[:, :, c, bi] ./= ωc
+        W.Δwseg[:, c, bi] ./= ωc
+        weighted && (W.Δuseg[:, c, bi] ./= ωc)
     end
     return true
 end
@@ -237,6 +274,12 @@ function _louis_eval!(
         else
             draws = get_n_b(info) == 0 ? (Float64[],) : draws_of(bi)
             W.ok[bi] = _louis_batch!(W, bi, u, draws, get_n_b(info) == 0 ? nothing : ws_of(bi), cache)
+            # a batch without random effects is exact: the same moments in every segment
+            if W.K > 0 && get_n_b(info) == 0
+                W.Sseg[:, :, :, bi] .= view(W.Sbn, :, :, bi)
+                W.Δwseg[:, :, bi] .= view(W.Δwn, :, bi)
+                W.Δuseg[:, :, bi] .= view(W.Δun, :, bi)
+            end
         end
     end
     all(W.ok) || return nothing
@@ -255,6 +298,22 @@ function _louis_eval!(
     S = J' * Sn * J
     for k in 1:q
         S .+= dbar[k] .* view(T, k, :, :)
+    end
+    for c in 1:W.K
+        Snc, dc = zeros(q, q), zeros(q)
+        for (bi, info) in enumerate(batch_infos)
+            wb = _batch_weight(dm, get_inds(info))
+            iszero(wb) && continue
+            Snc .+= wb .* view(W.Sseg, :, :, c, bi)
+            dc .+= wb .* view(W.Δwseg, :, c, bi)
+        end
+        Sc = J' * Snc * J
+        for k in 1:q
+            Sc .+= dc[k] .* view(T, k, :, :)
+        end
+        Δwc = J' * view(W.Δwseg, :, c, :)
+        Δuc = W.Δuseg === W.Δwseg ? Δwc : J' * view(W.Δuseg, :, c, :)
+        W.Aseg[:, :, c] .= _louis_matrices(Sc, Δwc, Δuc, dm, batch_infos)[1]
     end
     return S
 end
@@ -284,8 +343,42 @@ function _louis_mode(label::AbstractString, louis, louis_draws::Int)
     return louis
 end
 
-_louis_note(A, B, coords, n, status::Symbol) = (; A = A, B = B, coords = coords, n = n, status = status)
-_louis_note(status::Symbol) = (; A = nothing, B = nothing, coords = nothing, n = 0, status = status)
+# A_segments: the K replicate informations of the batch means; se_mc / se_mc_rel: Monte
+# Carlo sd of the SEs sqrt(diag(A⁻¹)) and its ratio to them (nothing when not estimated).
+function _louis_note(A, B, coords, n, status::Symbol; A_segments = nothing)
+    mc = _louis_se_mc(A, A_segments)
+    return (;
+        A = A, B = B, coords = coords, n = n, status = status, A_segments = A_segments,
+        se_mc = mc === nothing ? nothing : mc.se_mc, se_mc_rel = mc === nothing ? nothing : mc.se_mc_rel,
+    )
+end
+_louis_note(status::Symbol) = (;
+    A = nothing, B = nothing, coords = nothing, n = 0, status = status,
+    A_segments = nothing, se_mc = nothing, se_mc_rel = nothing,
+)
+
+# Monte Carlo error of the SEs sqrt(diag(V)), V = A⁻¹, by batch means: the draws of every
+# batch are split into K contiguous segments, Aseg[:, :, j] is the information from segment j
+# alone, and A ≈ mean_j Aseg[:, :, j]. With dV = -V dA V, V_kk moves by -v_kᵀ dA v_k, so
+# Var(V_kk) ≈ Var_j(v_kᵀ Aseg_j v_k) / K, sd(SE_k) = sd(V_kk) / (2 SE_k) and the relative
+# error is sd(V_kk) / (2 V_kk).
+function _louis_se_mc(A, Aseg)
+    Aseg === nothing && return nothing
+    As = Symmetric((A + A') / 2)
+    isposdef(As) || return nothing
+    V = inv(As)
+    K = size(Aseg, 3)
+    z = [dot(view(V, :, k), view(Aseg, :, :, j), view(V, :, k)) for j in 1:K, k in axes(V, 2)]
+    all(isfinite, z) || return nothing
+    sdV = vec(std(z; dims = 1)) ./ sqrt(K)
+    return (; se_mc = sdV ./ (2 .* sqrt.(diag(V))), se_mc_rel = sdV ./ (2 .* diag(V)))
+end
+
+# Segments of the batch means for the Monte Carlo error (one replicate information each).
+const _LOUIS_MC_SEGMENTS = 10
+
+# compute_uq warns above this relative Monte Carlo error of a Louis SE.
+const _LOUIS_MC_RTOL = 0.1
 
 # Fewest averaged SAEM iterations for the Louis information; below it compute_uq falls
 # back to the FOCEI/Laplace marginal Hessian.
@@ -298,18 +391,19 @@ const _LOUIS_DRAWS = 500
 # work buffers and the running averages of S and the per-batch scores.
 function _louis_init(
         dm::DataModel, batch_infos, map::_LouisThetaMap, const_cache, x::Vector{Float64};
-        ode_args, ode_kwargs, serialization, shift::Bool = true
+        ode_args, ode_kwargs, serialization, shift::Bool = true, segments::Int = 0
     )
     cache = build_ll_cache(
         dm; ode_args = ode_args, ode_kwargs = ode_kwargs,
         serialization = serialization, force_saveat = true
     )
-    W = _louis_work(dm, batch_infos, map, const_cache, cache, x; shift = shift)
+    W = _louis_work(dm, batch_infos, map, const_cache, cache, x; shift = shift, segments = segments)
     p, nb = length(x), length(batch_infos)
     Δw = zeros(p, nb)
     return (;
         cache = cache, W = W, map = map, S = zeros(p, p), Δw = Δw,
         Δu = W.Δu === W.Δw ? Δw : zeros(p, nb), n = Ref(0), nfail = Ref(0),
+        Aseg = segments > 0 ? zeros(p, p, segments) : nothing,
     )
 end
 
@@ -321,6 +415,7 @@ function _louis_average!(st, dm::DataModel, batch_infos, x::Vector{Float64}, dra
     st.S .+= γ .* (S .- st.S)
     st.Δw .+= γ .* (st.W.Δw .- st.Δw)
     st.Δu === st.Δw || (st.Δu .+= γ .* (st.W.Δu .- st.Δu))
+    st.Aseg === nothing || (st.Aseg .+= γ .* (st.W.Aseg .- st.Aseg))
     return st
 end
 
@@ -347,7 +442,7 @@ function _louis_finish(
     (all(isfinite, A) && all(isfinite, B)) || return _louis_note(:nonfinite)
     status = check ? _louis_check(A) : :ok
     status === :ok || return _louis_note(status)
-    return _louis_note(A, B, coords, st.n[], :ok)
+    return _louis_note(A, B, coords, st.n[], :ok; A_segments = st.Aseg)
 end
 
 # SAEM post-fit Louis phase (as nlmixr2 covMethod = "sa"): θ frozen at θ̂, so the target is

@@ -68,7 +68,9 @@ Four backends are supported:
   distribution has no closed-form Fisher information; `:focei` or `:laplace` select one.
   An `MCEM`/`SAEM` fit that stores its Louis information (the default) uses
   that information instead, unless `re_approx`, `re_approx_method`, `constants` or
-  `constants_re` is passed; the diagnostics then report `approximation_method = :louis`.
+  `constants_re` is passed; the diagnostics then report `approximation_method = :louis`
+  and the estimated relative Monte Carlo error of each standard error (`louis_se_mc_rel`),
+  with a warning when one exceeds 10 %.
 - `re_approx_method`: a `Laplace` or `FOCEI` instance used for the RE approximation, or `nothing`.
 - `level::Real = 0.95`: nominal coverage level for the intervals.
 - `pseudo_inverse::Bool = false`: use the Moore-Penrose pseudo-inverse for singular

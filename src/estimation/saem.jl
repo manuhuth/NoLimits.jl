@@ -693,6 +693,9 @@ that `Laplace`/`FOCEI`/`GHQuadrature` maximize.
   Louis draws no random numbers from the fit's streams, so the estimates are bitwise
   identical for every value. No information is stored under `MiniBatch` or
   `anneal_to_fixed`.
+  `get_notes(res).louis` also stores a batch-means estimate of the Monte Carlo error of
+  the Louis standard errors under `:posterior` (`se_mc`, `se_mc_rel`), and `compute_uq` warns when a relative
+  error exceeds 10 %; it is large for the SD of a random effect with few levels.
 - `louis_draws::Int = 500`: E-step iterations of the `:posterior` phase.
 """
 struct SAEM{O, K, A, SO, L, U} <: FittingMethod
@@ -4560,7 +4563,8 @@ function _fit_model(
             dm, batch_infos,
             _LouisThetaMap(axs_free, θ_const_t, axs_full, louis_names, inv_transform),
             const_cache, Vector{Float64}(collect(θt_full_init[louis_names]));
-            ode_args = ode_args, ode_kwargs = ode_kwargs, serialization = serialization
+            ode_args = ode_args, ode_kwargs = ode_kwargs, serialization = serialization,
+            segments = method.saem.louis === :posterior ? _LOUIS_MC_SEGMENTS : 0
         ) : nothing
     mstep_curv = _SAEMMStepCurvature()
     for iter in 1:(method.saem.maxiters)

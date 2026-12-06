@@ -759,14 +759,25 @@ function _compute_uq_wald_re(
         end
     end
     if A !== nothing
+        # Monte Carlo error of the SEs of the matrix inverted here (segments shifted by the same
+        # deterministic penalty/extra_objective Hessian)
+        Aseg = hasproperty(lou, :A_segments) ? lou.A_segments : nothing
+        mc = Aseg === nothing ? nothing :
+            _louis_se_mc(A, Aseg[active_idx, active_idx, :] .+ (A .- lou.A[active_idx, active_idx]))
+        mc_rel = mc === nothing ? nothing : mc.se_mc_rel
+        if mc_rel !== nothing && maximum(mc_rel) > _LOUIS_MC_RTOL
+            big = findall(>(_LOUIS_MC_RTOL), mc_rel)
+            lst = join(["$(active_names[k]) $(round(100 * mc_rel[k]; digits = 1)) %" for k in big], ", ")
+            @warn "Louis standard errors carry a relative Monte Carlo error above $(round(Int, 100 * _LOUIS_MC_RTOL)) % ($lst). Refit with a larger `louis_draws`, or pass `re_approx` to compute_uq to use the marginal Hessian instead."
+        end
         weighted = _has_likelihood_weights(dm)
-        meat_diag = NamedTuple()
+        meat_diag = (; louis_se_mc_rel = mc_rel)
         Vt_raw = if vcov == :hessian
             _wald_bread(0.5 .* (A .+ A'), pseudo_inverse, active_names)
         else
             B = lou.B[active_idx, active_idx]
             bread = _wald_bread(A, pseudo_inverse, active_names; symmetrize = false)
-            meat_diag = _wald_meat_diag(B, A, length(batch_infos), weighted)
+            meat_diag = merge(meat_diag, _wald_meat_diag(B, A, length(batch_infos), weighted))
             M = bread * B * bread'
             Matrix{Float64}(0.5 .* (M .+ M'))
         end

@@ -994,6 +994,30 @@ end
     @test lou_u.status == :ok
     @test lou_u.A ≈ D * A * D
 
+    # Monte Carlo error of the SEs by batch means (#584): the segments leave A unchanged, and
+    # the predicted sd of the SEs matches their spread over independent sets of draws.
+    st10 = NoLimits._louis_init(dm, bis, lmap, cc, x; ode_args = (), ode_kwargs = NamedTuple(), serialization = ser, segments = 10)
+    NoLimits._louis_average!(st10, dm, bis, x, bi -> eachcol(draws[bi]), _ -> nothing, ser)
+    @test st10.S == st.S && st10.Δw == st.Δw
+    @test size(st10.Aseg) == (3, 3, 10)
+    rng_mc = Random.Xoshiro(5)
+    se_rep, mc_rep = Vector{Float64}[], Vector{Float64}[]
+    for _ in 1:40
+        dr = [
+            let y = ys[only(NoLimits.get_batch_individuals(b))]
+                    v * sum(y .- θ.a) / θ.σ^2 .+ sqrt(v) .* randn(rng_mc, 1, 200)
+            end for b in bis
+        ]
+        st10.n[] = 0   # overwrite instead of averaging
+        NoLimits._louis_average!(st10, dm, bis, x, bi -> eachcol(dr[bi]), _ -> nothing, ser)
+        lou10 = NoLimits._louis_finish(st10, dm, bis, [:a, :σ, :ω])
+        push!(se_rep, sqrt.(diag(inv(lou10.A))))
+        push!(mc_rep, lou10.se_mc)
+        @test lou10.se_mc_rel ≈ lou10.se_mc ./ se_rep[end]
+    end
+    ratio = vec(std(reduce(hcat, se_rep); dims = 2)) ./ sqrt.(vec(mean(reduce(hcat, mc_rep) .^ 2; dims = 2)))
+    @test all(0.6 .< ratio .< 1.6)
+
     # Fits with default settings: Louis SEs vs exact-marginal Wald SEs at the same estimate.
     se_exact(r) = sqrt.(diag(inv(ForwardDiff.hessian(negll, collect(Tf(get_params(r; scale = :untransformed)))))))
     se(u) = sqrt.(diag(get_uq_vcov(u; scale = :transformed)))
@@ -1008,6 +1032,10 @@ end
         @test NoLimits.get_eb_modes(NoLimits.get_result(r1)) == NoLimits.get_eb_modes(NoLimits.get_result(r0))
         u1 = compute_uq(r1; serialization = ser)
         @test get_uq_diagnostics(u1).approximation_method == :louis
+        lou1 = NoLimits.get_notes(r1).louis
+        @test size(lou1.A_segments) == (3, 3, 10)
+        @test all(isfinite, lou1.se_mc) && all(0 .< lou1.se_mc_rel .< 0.1)
+        @test get_uq_diagnostics(u1).louis_se_mc_rel ≈ lou1.se_mc_rel
         @test all(isapprox.(se(u1), se_exact(r1); rtol = 0.2))
         us = compute_uq(r1; vcov = :sandwich, serialization = ser)
         @test get_uq_diagnostics(us).approximation_method == :louis
@@ -1025,6 +1053,9 @@ end
     @test get_uq_diagnostics(u_pen).approximation_method == :louis
     H_pen = ForwardDiff.hessian(x -> negll(x) + λ * x[1]^2, x_pen)
     @test all(isapprox.(se(u_pen), sqrt.(diag(inv(H_pen))); rtol = 0.2))
+    # A alone is indefinite: no error at fit time, compute_uq reports it for A + penalty Hessian
+    @test NoLimits.get_notes(r_pen).louis.se_mc_rel === nothing
+    @test all(isfinite, get_uq_diagnostics(u_pen).louis_se_mc_rel)
     # compute_uq tests the matrix again: without the penalty it is indefinite here
     u_nopen = @test_logs (:warn, r"Louis information unavailable") match_mode = :any compute_uq(r_pen; penalty = NamedTuple(), serialization = ser)
     @test get_uq_diagnostics(u_nopen).approximation_method == :focei
@@ -1037,6 +1068,11 @@ end
     @test get_uq_diagnostics(u_short).approximation_method == :focei
     r_loop = fit(NoLimits.SAEM(; progress = false, louis = :online))
     @test NoLimits.get_notes(r_loop).louis.n >= NoLimits._LOUIS_MIN_ITERS
+    @test NoLimits.get_notes(r_loop).louis.se_mc_rel === nothing   # :online is not segmented
+    # few draws: compute_uq warns about the Monte Carlo error and names the coordinate
+    r_few = fit(NoLimits.MCEM(; progress = false, louis_draws = 20))
+    @test maximum(NoLimits.get_notes(r_few).louis.se_mc_rel) > NoLimits._LOUIS_MC_RTOL
+    @test_logs (:warn, r"relative Monte Carlo error above 10 %") match_mode = :any compute_uq(r_few; serialization = ser)
     @test all(isapprox.(se(compute_uq(r_loop; serialization = ser)), se_exact(r_loop); rtol = 0.25))
     # no free parameter in the RE distribution (ω fixed): the RE part of the kernel is empty
     r_fixω = fit_model(

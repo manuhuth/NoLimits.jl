@@ -258,6 +258,7 @@ end
     @test l2.A == l1.A
     @test l2.B == l1.B
     @test l2.coords == l1.coords
+    @test l2.A_segments == l1.A_segments && l2.se_mc_rel == l1.se_mc_rel
 end
 
 @testset "Serialization Pooled" begin
