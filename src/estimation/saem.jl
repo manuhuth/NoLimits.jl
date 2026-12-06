@@ -599,9 +599,9 @@ that `Laplace`/`FOCEI`/`GHQuadrature` maximize.
   `convergence_window ÷ 2`) for the drift tests. The window collects only
   post-stabilization iterates (after burn-in plus `t0` for `:robbins_monro`, after
   phase 1 for `:two_phase`) outside any active SA-anneal clamp, so the earliest possible
-  stop is `2 * convergence_window + consecutive_params` iterations after stabilization
-  ends (the tests first pass after `convergence_window + consecutive_params`, then the
-  terminal phase runs).
+  stop is `2 * convergence_window + consecutive_params - 1` iterations after
+  stabilization ends (the tests first pass after `convergence_window + consecutive_params - 1`,
+  then the terminal phase runs).
 - `suffstats`: custom sufficient statistics function, or `nothing` to use the built-in. It
   receives the `DataModel` and must apply `get_weights(dm)` itself; it cannot be combined
   with `likelihood_weights` (nor can `q_from_stats` or `mstep_closed_form`). With
@@ -5246,7 +5246,8 @@ function _fit_model(
             # iterate carries about twice the Monte Carlo error of the full schedule: finish
             # with γ_j = 1/j (j from ⌈1/γ⌉, so the step does not grow) for up to
             # `convergence_window` iterations.
-            γ > 0 || break
+            # γ = 0 or 1/γ beyond Int: θ is frozen, no terminal phase
+            1 / γ < 2.0^62 || break
             terminal_j = ceil(Int, 1 / γ)
             terminal_left = conv_window
         end

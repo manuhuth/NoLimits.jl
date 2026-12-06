@@ -247,6 +247,25 @@ end
     @test all(γ ≈ 0.5 for γ in conv.gamma)
 end
 
+@testset "SA schedule: tiny γ at convergence skips the terminal phase" begin
+    dm = _sched_dm()
+    res = fit_model(
+        dm,
+        NoLimits.SAEM(;
+            louis_draws = 50, sampler = MH(),
+            turing_kwargs = (n_samples = 2, n_adapt = 2, progress = false),
+            maxiters = 30, convergence_window = 4, consecutive_params = 1,
+            sa_schedule = :custom, sa_schedule_fn = (i, _) -> i <= 3 ? 1.0 : 1.0e-25,
+            progress = false
+        );
+        rng = MersenneTwister(7)
+    )
+    conv = NoLimits.get_diagnostics(res).convergence
+    @test NoLimits.get_converged(res) === true
+    @test length(conv.gamma) < 30
+    @test :terminal ∉ conv.schedule_phase
+end
+
 @testset "SA schedule: γ = 0 skips the M-step and keeps θ" begin
     dm = _sched_dm()
     k, n = 3, 10
