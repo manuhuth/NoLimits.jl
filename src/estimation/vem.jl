@@ -29,7 +29,9 @@ Planar layers can represent skewed random-effect posteriors (few binary or count
 observations per subject). û is the invertible reparameterization of u, with
 -1 < wᵀû ≤ 10: each layer scales the density by at most a factor 11. The cap keeps the
 sample-average ELBO over the fixed draws bounded; without it a layer through one draw could
-raise the log-determinant there without limit.
+raise the log-determinant there without limit. The ELBO over fixed draws still has no
+maximum, so a fit without refinement can drift to the iteration cap; VEM then warns and
+reports `converged = false` (use more draws, fewer layers or a Gaussian family).
 Layers start at the identity (û = 0) with random nonzero w (|w| ≈ 1), drawn from the fit `rng`
 (`seed = 0`) or from `Xoshiro(seed)`. Flow fits use the Monte Carlo expectation with
 max(64, 8 n_b) draws per batch (`n_samples = :auto`) and a joint ForwardDiff gradient;
@@ -1779,6 +1781,12 @@ function _fit_model(
             g = grad_of((G, y) -> fgy!(nothing, G, y)), z = sol.u,
             lb = use_bounds_y ? lb_y : nothing, ub = use_bounds_y ? ub_y : nothing
         )
+    end
+    # #565: the flow ELBO over fixed draws has no maximum, so an unrefined flow fit can drift
+    # (Optimisers rules always run to maxiters)
+    if method.flow > 0 && !refined && !(opt_use isa Optimisers.AbstractRule) &&
+            sol.retcode == SciMLBase.ReturnCode.MaxIters
+        @warn "VEM: the PlanarFlowFamily fit stopped at the iteration cap and is marked as not converged. A flow family optimizes the ELBO against fixed base draws, which has no maximum, so the layers can keep fitting single draws. Use more draws (n_samples), fewer layers, a Gaussian family (dense or diagonal), or refine = true."
     end
     isfinite(objective) ||
         _warn_nonfinite_fit(dm, θ_hat_u, string(nameof(typeof(method))))

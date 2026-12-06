@@ -150,9 +150,12 @@ With `DataModel(...; likelihood_weights = :v)` each individual's conditional log
   A `PlanarFlowFamily` always uses Monte Carlo draws; `expectation = :quadrature` is rejected
   for it. Each planar layer scales the density by at most a factor 11 (wᵀû ≤ 10), which
   keeps the sample-average ELBO of the flow family bounded. The bound does not give a
-  maximum: the optimizer can still fit layers to single draws, so the ELBO of a flow fit is
-  biased upward, and a fit without refinement (`refine = false`, or when `:auto` does not
-  refine) can end at the iteration cap with `converged = false`.
+  maximum: a flow family optimizes the ELBO against fixed base draws, and the optimizer can
+  keep fitting layers to single draws, so the ELBO of a flow fit is biased upward and the
+  parameters can keep drifting. A fit without refinement (`refine = false`, or when `:auto`
+  does not refine) can therefore end at the iteration cap; it then keeps `converged = false`
+  and VEM warns. In that case use more draws (`n_samples`), fewer layers, or a Gaussian
+  family (`:dense` or `:diagonal`).
 - `init = :laplace`: start each q at the Laplace approximation of the batch posterior at
   the starting values; `:prior` starts from the random-effect prior.
 - `refine = :auto`, `refine_nodes = 64`: after the joint fit, maximize an adaptive
