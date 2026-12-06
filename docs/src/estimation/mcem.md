@@ -272,7 +272,7 @@ Mini-batch MCEM (the E-step on a random subset of batches per iteration) is a wr
 | Group | Keywords | What they control |
 | --- | --- | --- |
 | E-step | `e_step` | Sampling or IS strategy for the random effects. |
-| M-step optimizer | `optimizer`, `optim_kwargs`, `adtype` | Optimization of fixed effects using [Optimization.jl](https://docs.sciml.ai/Optimization/stable/). |
+| M-step optimizer | `optimizer`, `optim_kwargs`, `adtype` | Optimization of fixed effects using [Optimization.jl](https://docs.sciml.ai/Optimization/stable/). An `adtype` other than ForwardDiff or FiniteDiff evaluates the numeric M-step objective serially. |
 | EM stopping | `maxiters`, `rtol_theta`, `atol_theta`, `rtol_Q`, `atol_Q`, `consecutive_params`, `convergence_window` | Iteration limit and windowed drift test for early stopping. |
 | Logging | `verbose`, `progress` | Diagnostic output and progress bar. |
 | Final EB estimation | `ebe_*` and `ebe_rescue_*` options | Post-fit empirical Bayes mode computation used by random-effects accessors and diagnostics. |

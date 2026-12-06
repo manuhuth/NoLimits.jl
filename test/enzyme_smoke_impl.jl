@@ -378,6 +378,15 @@ end
     # the M-step optimizer stops at slightly different points with the two gradients
     @test est(r_en) ≈ est(r_fd) rtol = 1.0e-2
 
+    # Default (threaded) serialization: the Q2 (builtin_stats = :none) and Q1 (default
+    # builtin_stats) objectives are evaluated serially under Enzyme (#583).
+    for kw in ((; builtin_stats = :none), NamedTuple())
+        mk = adt -> NoLimits.MCEM(; adtype = adt, maxiters = 2, progress = false, louis = false, kw...)
+        f_fd = fit_model(dm, mk(NoLimits.Optimization.AutoForwardDiff()); rng = Xoshiro(7))
+        f_en = fit_model(dm, mk(NoLimits.Optimization.AutoEnzyme()); rng = Xoshiro(7))
+        @test est(f_en) ≈ est(f_fd) rtol = 1.0e-2
+    end
+
     # SAEM refuses Enzyme when its M-step is numeric (here a and g) and keeps working
     # when every free parameter has a closed-form update (a and g held constant) (#527).
     saem(adt) = NoLimits.SAEM(; adtype = adt, maxiters = 3, progress = false, louis = false)
