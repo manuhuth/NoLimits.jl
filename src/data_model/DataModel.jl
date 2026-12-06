@@ -392,7 +392,10 @@ function _warn_time_layout(df, config::DataModelConfig)
         _get_col(df, config.evid_col) : nothing
     unsorted = String[]
     dups = String[]
-    for (id, rows) in pairs(_group_row_indices(ids))
+    groups = _group_row_indices(ids)
+    # Data order, so the listed IDs are the first offending ones.
+    for id in unique(ids)
+        rows = groups[id]
         ts = tvals[rows]
         issorted(ts) || push!(unsorted, string(id))
         obs_rows = evid === nothing ? rows : filter(r -> isequal(evid[r], 0), rows)
@@ -406,11 +409,13 @@ function _warn_time_layout(df, config::DataModelConfig)
         dup && push!(dups, string(id))
     end
     isempty(unsorted) ||
-        @warn "Rows are not sorted by $(config.time_col) within $(config.primary_id) $(join(string.(unsorted[1:min(end, 5)]), ", ")). Sequential outcomes (HMMs) and dynamic covariates are interpreted in row order."
+        @warn "Rows are not sorted by $(config.time_col) within $(config.primary_id) $(join(string.(unsorted[1:min(end, 5)]), ", "))$(_more_ids(unsorted)). Sequential outcomes (HMMs) and dynamic covariates are interpreted in row order."
     isempty(dups) ||
-        @warn "Duplicate $(config.time_col) values within $(config.primary_id) $(join(string.(dups[1:min(end, 5)]), ", ")). Repeated timepoints are counted as independent observations in the likelihood."
+        @warn "Duplicate $(config.time_col) values within $(config.primary_id) $(join(string.(dups[1:min(end, 5)]), ", "))$(_more_ids(dups)). Repeated timepoints are counted as independent observations in the likelihood."
     return nothing
 end
+
+_more_ids(v) = length(v) > 5 ? " ($(length(v)) IDs in total)" : ""
 
 function _group_row_indices(ids)
     out = Dict{Any, Vector{Int}}()
@@ -496,8 +501,8 @@ function _validate_schema(model, df, config::DataModelConfig)
             _check_missing(_get_col(df, config.rate_col)[evt_idx], config.rate_col)
             _check_missing(_get_col(df, config.cmt_col)[evt_idx], config.cmt_col)
             # Observation rows do not use AMT/RATE, so only event rows must be finite.
-            _check_finite(_get_col(df, config.amt_col)[evt_idx], config.amt_col)
-            _check_finite(_get_col(df, config.rate_col)[evt_idx], config.rate_col)
+            _check_finite(_get_col(df, config.amt_col), config.amt_col, evt_idx)
+            _check_finite(_get_col(df, config.rate_col), config.rate_col, evt_idx)
             # A zero-amount infusion has zero duration: the numerical path stops the rate
             # at once while the closed-form path leaves it running forever (#308).
             # Event-only individuals stay legal without a DE (#237.29); with one, every
@@ -884,7 +889,7 @@ end
 function _re_used_covariates(re, covariates)
     cov_syms = Set(
         vcat(
-            covariates.names, covariates.flat_names, covariates.constants,
+            covariates.names, covariates.constants,
             covariates.varying, covariates.dynamic
         )
     )
@@ -1190,11 +1195,11 @@ function _build_vary_cov(covariates, df, rows, obs_rows, time_col, include_t::Bo
         p = getfield(params, name)
         if p isa Covariate
             col = p.column
-            push!(out, name => _get_col(df, col)[obs_rows])
+            push!(out, name => _narrow_if_observed(_get_col(df, col)[obs_rows]))
         elseif p isa CovariateVector
             vals = NamedTuple{Tuple(p.columns)}(
                 Tuple(
-                    _get_col(df, c)[obs_rows]
+                    _narrow_if_observed(_get_col(df, c)[obs_rows])
                         for c in p.columns
                 )
             )
