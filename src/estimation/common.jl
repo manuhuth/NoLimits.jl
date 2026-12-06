@@ -322,6 +322,7 @@ end
 end
 
 @inline function _resolve_ebe_options(ebe::EBEOptions, dm::DataModel)
+    _check_enzyme_reverse_param_times(dm, ebe.adtype)
     grad_tol = _resolve_ebe_grad_tol(ebe.grad_tol, dm)
     sampling = _resolve_multistart_sampling(ebe.sampling, "EBE multistart sampling")
     return EBEOptions(
@@ -4358,17 +4359,33 @@ end
 # so a state read at a parameter-dependent time (`x(t - τ)`) gets a biased gradient unless
 # the solve stops there (#568). The plain numerical path and a whole closed form handle it
 # (`_ll_ptime_prob`, `_de_param_read`); the crossing and partly closed-form solves do not.
+#
+# Optimization.jl differentiates in reverse for every `AutoEnzyme` mode, so its backends are
+# checked whatever the mode (#606). DifferentiationInterface (VEM's objective, Turing) runs
+# the mode it is given, and Laplace, FOCEI and SAEM never differentiate with `adtype`: there
+# a forward mode passes.
 function _check_enzyme_param_times(dm::DataModel, method)
-    ads = (
-        hasproperty(method, :adtype) ? method.adtype : nothing,
-        hasproperty(method, :inner) && hasproperty(method.inner, :adtype) ? method.inner.adtype : nothing,
+    prop(x, n) = hasproperty(x, n) ? getproperty(x, n) : nothing
+    _check_enzyme_reverse_param_times(
+        dm, prop(method, :adtype); any_mode = !(method isa Union{VEM, MCMC, Laplace, FOCEI, SAEM})
     )
-    return foreach(ad -> _check_enzyme_reverse_param_times(dm, ad), ads)
+    for ad in (prop(prop(method, :inner), :adtype), prop(prop(method, :ebe), :adtype), prop(prop(method, :saem), :ebe_adtype))
+        _check_enzyme_reverse_param_times(dm, ad)
+    end
+    for x in (method, prop(method, :saem), prop(method, :e_step), prop(prop(method, :e_step), :mcmc_warmup))
+        _check_enzyme_reverse_param_times(dm, prop(prop(x, :sampler), :adtype); any_mode = false)
+    end
+    method isa VI && _check_enzyme_reverse_param_times(dm, get(method.turing_kwargs, :adtype, nothing); any_mode = false)
+    return nothing
 end
-function _check_enzyme_reverse_param_times(dm::DataModel, adtype)
-    # forward mode was not tested; only the reverse rule is known to be wrong
-    (nameof(typeof(adtype)) === :AutoEnzyme && nameof(typeof(adtype.mode)) !== :ForwardMode) ||
-        return nothing
+
+function _check_enzyme_reverse_param_times(dm::DataModel, adtype; any_mode::Bool = true)
+    if adtype isa Optimization.OptimizationBase.DifferentiationInterface.SecondOrder
+        _check_enzyme_reverse_param_times(dm, adtype.inner; any_mode)
+        return _check_enzyme_reverse_param_times(dm, adtype.outer; any_mode)
+    end
+    adtype isa Optimization.AutoEnzyme || return nothing
+    any_mode || nameof(typeof(adtype.mode)) !== :ForwardMode || return nothing
     model = get_model(dm)
     calls = _param_time_calls(model)
     isempty(calls) && return nothing
@@ -4377,9 +4394,10 @@ function _check_enzyme_reverse_param_times(dm::DataModel, adtype)
         return nothing
     throw(
         ArgumentError(
-            "adtype = AutoEnzyme() (reverse mode) gives biased gradients for formulas that read an " *
-                "ODE state at a parameter-dependent time ($(join(string.(calls), ", "))) in models " *
-                "with crossing nodes or an ODE system solved partly in closed form. Use " *
+            "adtype = AutoEnzyme() gives biased gradients for formulas that read an ODE state at a " *
+                "parameter-dependent time ($(join(string.(calls), ", "))) in models with crossing " *
+                "nodes or an ODE system solved partly in closed form: the gradient is taken in " *
+                "reverse mode, for optimizers also with `mode = Enzyme.Forward`. Use " *
                 "AutoForwardDiff() (the default), or `closed_form = :off` in `set_solver_config` " *
                 "for a model without crossing nodes."
         )

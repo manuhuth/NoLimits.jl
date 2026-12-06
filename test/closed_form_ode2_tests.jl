@@ -414,6 +414,11 @@ end
     @test_throws ArgumentError NoLimits._check_enzyme_param_times(dm_lag(:all), mle_enz)
     @test_throws "parameter-dependent time" fit_model(dm_lag(:all), mle_enz)
     @test NoLimits._check_enzyme_param_times(dm_lag(:off), mle_enz) === nothing
+    # a forward mode is refused as well: the optimizer's gradient is taken in reverse (#606)
+    EC = Base.get_extension(NoLimits, :NoLimitsEnzymeCoreExt).EnzymeCore
+    mle_fwd = NoLimits.MLE(; adtype = NoLimits.Optimization.AutoEnzyme(; mode = EC.Forward))
+    @test_throws "parameter-dependent time" fit_model(dm_lag(:all), mle_fwd)
+    @test NoLimits._check_enzyme_param_times(dm_lag(:off), mle_fwd) === nothing
 end
 
 # Bidirectional two-compartment (genuinely `:linear`, so opt-in via `closed_form = :all`)

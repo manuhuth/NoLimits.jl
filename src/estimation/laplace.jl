@@ -3267,6 +3267,7 @@ end
     1.0e-2
 
 @inline function _resolve_inner_options(inner::LaplaceInnerOptions, dm::DataModel)
+    _check_enzyme_reverse_param_times(dm, inner.adtype)
     gt = inner.grad_tol
     if gt isa Symbol
         gt === :auto || error("inner_grad_tol must be numeric or :auto.")

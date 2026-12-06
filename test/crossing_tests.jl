@@ -1,4 +1,5 @@
 using Test
+import Turing
 using NoLimits
 using DataFrames
 using Distributions
@@ -370,6 +371,35 @@ end
     mle_enz = NoLimits.MLE(; adtype = NoLimits.Optimization.AutoEnzyme())
     @test_throws ArgumentError NoLimits._check_enzyme_param_times(dm, mle_enz)
     @test_throws "parameter-dependent time" fit_model(dm, mle_enz)
+    # Optimization.jl takes the reverse gradient also for a forward mode (#606); VEM and
+    # Turing run the mode they are given.
+    AE = NoLimits.Optimization.AutoEnzyme
+    fwd = AE(; mode = Base.get_extension(NoLimits, :NoLimitsEnzymeCoreExt).EnzymeCore.Forward)
+    check(m) = NoLimits._check_enzyme_param_times(dm, m)
+    for M in (NoLimits.MLE, NoLimits.MAP, NoLimits.Pooled, NoLimits.PooledMap, NoLimits.MCEM)
+        @test_throws "parameter-dependent time" check(M(; adtype = fwd))
+    end
+    @test_throws "parameter-dependent time" fit_model(dm, NoLimits.MLE(; adtype = fwd))
+    for ad in (AE(), fwd)
+        for M in (NoLimits.Laplace, NoLimits.FOCEI, NoLimits.GHQuadrature)
+            @test_throws "parameter-dependent time" check(M(; inner_adtype = ad))
+        end
+        for M in (NoLimits.MCEM, NoLimits.SAEM, NoLimits.VEM)
+            @test_throws "parameter-dependent time" check(M(; ebe_adtype = ad))
+        end
+        @test_throws "parameter-dependent time" NoLimits._resolve_ebe_options(EBEOptions(; adtype = ad), dm)
+    end
+    nuts(ad) = Turing.NUTS(5, 0.65; adtype = ad)
+    given_mode(ad) = (
+        NoLimits.VEM(; adtype = ad), NoLimits.MCMC(; adtype = ad), NoLimits.MCMC(; sampler = nuts(ad)),
+        NoLimits.VI(; turing_kwargs = (; adtype = ad)),
+        NoLimits.SAEM(; sampler = nuts(ad)), NoLimits.MCEM(; sampler = nuts(ad)),
+        NoLimits.MCEM(; e_step = NoLimits.MCEM_IS(; mcmc_warmup = NoLimits.MCEM_MCMC(; sampler = nuts(ad)))),
+    )
+    for m in given_mode(AE())
+        @test_throws "parameter-dependent time" check(m)
+    end
+    @test all(m -> check(m) === nothing, given_mode(fwd))
 end
 
 @testset "crossing symbols are validated at build time" begin

@@ -663,6 +663,11 @@ This release changes the plotting API without deprecation paths:
   impossible component or a weight of 0 gave a `NaN` gradient or a `DomainError`. Float64
   values are unchanged.
 
+- The refusal of `AutoEnzyme` for parameter-dependent state times in models with crossing
+  nodes or a system solved partly in closed form also covers `mode = Enzyme.Forward`, which
+  the optimizers run in reverse (#606), and the backends of the EBE solves, of the samplers
+  and of `VI`.
+
 ## v0.3.0
 
 ### Breaking
