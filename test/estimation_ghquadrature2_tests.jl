@@ -427,6 +427,10 @@ end
     θw = ComponentArray(a = 1.0, σ = 0.2, b = 5.0)
     @test NoLimits._re_kink_count(dm, infos, θw, empirical_bayes(dm, θw), cache) == 0
     @test_logs (:warn, Regex("laplace_marginal: the empirical Bayes modes of $n batch")) match_mode = :any laplace_marginal(dm, θs)
+    @test_logs (:warn, Regex("laplace_marginal_gradient: the empirical Bayes modes of $n batch")) match_mode = :any laplace_marginal_gradient(dm, θs)
+    # the check passes its modes on to the rule, so the value is unchanged
+    v = @test_logs (:warn, Regex("ghq_marginal: the empirical Bayes modes of $n batch")) match_mode = :any ghq_marginal(dm, θs; level = 3)
+    @test v === NoLimits._ghq_marginal_population(dm, θs, false; level = 3)
     # fits started there warn and are not converged; so does the marginal likelihood
     for method in (
             NoLimits.GHQuadrature(level = 2; optim_kwargs = (maxiters = 2,)),
@@ -436,6 +440,10 @@ end
         @test !NoLimits.get_converged(res)
         @test_logs (:warn, kinked) match_mode = :any get_marginal_likelihood(res; level = 2)
     end
+    # the level = :auto search checks once, not per level
+    res = fit_model(dm, NoLimits.Laplace(; optim_kwargs = (maxiters = 2,)); theta_0_untransformed = θs)
+    logs, _ = Test.collect_test_logs(() -> get_marginal_likelihood(res))
+    @test count(l -> occursin(kinked, string(l.message)), logs) == 1
 end
 
 @testset "adaptive transport rule: nodes in place, typed batch value (#515, #520)" begin

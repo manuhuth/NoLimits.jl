@@ -773,24 +773,41 @@ there (in the transport reference space for bounded-support random effects). `le
 per-batch level `GHQuadrature(level = :auto)` starts from). The `ForwardDiff` gradient
 differentiates the mode and
 curvature as well, so it is the gradient of this value. Batches of weight 0 are skipped.
+A mode at the location of a `Distributions.Laplace` random effect, where its log density has
+a kink, gives a warning: the mode-centered rule does not hold there.
 """
 function ghq_marginal(
         dm::DataModel, θ::ComponentArray, batch::REBatchInfo;
         level = 3, const_cache::REConstantsCache, cache = nothing
     )
+    return _ghq_marginal_batch(dm, θ, batch, level, const_cache, cache, true)
+end
+
+function _ghq_marginal_batch(
+        dm::DataModel, θ::ComponentArray, batch::REBatchInfo, level,
+        const_cache::REConstantsCache, cache, kink_check::Bool
+    )
     level = _dev_ghq_level(level)
     θ_re = symmetrize_psd_parameters(θ, get_fixed(get_model(dm)))
     T = eltype(θ_re)
-    return convert(
-        T, _ghq_batch_ll(
-            dm, batch, θ_re, const_cache, _dev_ll_cache(dm, cache), level;
-            inner = _ghq_inner_kwargs(GHQuadrature(), dm)
-        )
-    )::T
+    c = _dev_ll_cache(dm, cache)
+    inner = _ghq_inner_kwargs(GHQuadrature(), dm)
+    b = _dev_ghq_kink_modes(dm, (batch,), θ_re, const_cache, c, inner, kink_check)[1]
+    return convert(T, _ghq_batch_ll(dm, batch, θ_re, const_cache, c, level, b; inner = inner))::T
 end
 
 function ghq_marginal(
         dm::DataModel, θ::ComponentArray;
+        level = 3, constants_re::Union{NamedTuple, AbstractDict} = NamedTuple(),
+        ode_args::Tuple = (), ode_kwargs::Union{NamedTuple, AbstractDict} = NamedTuple()
+    )
+    return _ghq_marginal_population(dm, θ, true; level, constants_re, ode_args, ode_kwargs)
+end
+
+# `kink_check = false` for the rule check of the `GHQuadrature(level = :auto)` fit, which
+# reports modes at a Laplace kink itself.
+function _ghq_marginal_population(
+        dm::DataModel, θ::ComponentArray, kink_check::Bool;
         level = 3, constants_re::Union{NamedTuple, AbstractDict} = NamedTuple(),
         ode_args::Tuple = (), ode_kwargs::Union{NamedTuple, AbstractDict} = NamedTuple()
     )
@@ -807,12 +824,29 @@ function ghq_marginal(
     isempty(infos) && return convert(T, _dev_marginal_no_re(dm, θ_re, c))::T
     total = zero(T)
     inner = _ghq_inner_kwargs(GHQuadrature(), dm)
+    bs = _dev_ghq_kink_modes(dm, infos, θ_re, cc, c, inner, kink_check)
     for bi in eachindex(infos)
         w = _batch_weight(dm, get_inds(infos[bi]))
         iszero(w) && continue
-        total += convert(T, w * _ghq_batch_ll(dm, infos[bi], θ_re, cc, c, level; inner = inner))::T
+        total += convert(T, w * _ghq_batch_ll(dm, infos[bi], θ_re, cc, c, level, bs[bi]; inner = inner))::T
     end
     return total
+end
+
+# EB modes for the kink check of the GHQ primitives (#595), solved as `_ghq_batch_ll` would
+# solve them and passed on to it, so the value is unchanged; `nothing` entries without a
+# Laplace random effect. Warns once for the batches with a mode at the kink.
+function _dev_ghq_kink_modes(dm::DataModel, infos, θ_re, cc, c, inner, kink_check::Bool)
+    bs = Vector{Any}(nothing, length(infos))
+    (kink_check && _re_kink_possible(dm)) || return bs
+    θf = _laplace_floatize(θ_re)
+    for bi in eachindex(infos)
+        (get_n_b(infos[bi]) == 0 || iszero(_batch_weight(dm, get_inds(infos[bi])))) && continue
+        bs[bi] = _ghq_bstar_batch(dm, infos[bi], θf, cc, c; inner = inner)
+    end
+    n = count(bi -> bs[bi] !== nothing && _re_kink_pinned(dm, infos[bi], θf, bs[bi], c), eachindex(infos))
+    _warn_re_kink("ghq_marginal", n)
+    return bs
 end
 
 """
@@ -1316,12 +1350,22 @@ end
     for bi in eachindex(o.infos)
         w = o.weighted ? _batch_weight(o.dm, get_inds(o.infos[bi])) : 1.0
         iszero(w) && continue
-        total += w * ghq_marginal(
-            o.dm, θ, o.infos[bi]; level = o.level,
-            const_cache = o.const_cache, cache = o.cache
+        total += w * _ghq_marginal_batch(
+            o.dm, θ, o.infos[bi], o.level, o.const_cache, o.cache, false
         )
     end
     return total
+end
+
+# The kink check of the GHQ objective (#595), once per call and outside the AD sweep.
+function _dev_ghq_kink_warn(o::_DevGHQObjective, θ::ComponentArray)
+    _re_kink_possible(o.dm) || return nothing
+    θ_re = symmetrize_psd_parameters(θ, get_fixed(get_model(o.dm)))
+    _dev_ghq_kink_modes(
+        o.dm, o.infos, θ_re, o.const_cache, _dev_ll_cache(o.dm, o.cache),
+        _ghq_inner_kwargs(GHQuadrature(), o.dm), true
+    )
+    return nothing
 end
 
 function objective_and_gradient(
@@ -1343,6 +1387,7 @@ function objective_and_gradient(
     f = _DevGHQObjective(
         dm, infos, cc, c, level, _as_namedtuple(penalty), include_penalty, true
     )
+    _dev_ghq_kink_warn(f, θ)
     return _dev_sweep(f, dm, θ, scale, hessian)
 end
 
@@ -1355,6 +1400,7 @@ function objective_and_gradient(
     f = _DevGHQObjective(
         dm, [batch], const_cache, _dev_ll_cache(dm, cache), level, NamedTuple(), false, false
     )
+    _dev_ghq_kink_warn(f, θ)
     return _dev_sweep(f, dm, θ, scale, hessian)
 end
 
@@ -2267,8 +2313,16 @@ end
 
 function ghq_marginal(ctx::FitContext, θ::ComponentArray; level = 3)
     isempty(ctx.batch_infos) && return _dev_marginal_no_re(ctx.dm, θ, ctx.cache)
+    level = _dev_ghq_level(level)
+    θ_re = symmetrize_psd_parameters(θ, get_fixed(get_model(ctx.dm)))
+    T = eltype(θ_re)
+    c = _dev_ll_cache(ctx.dm, ctx.cache)
+    inner = _ghq_inner_kwargs(GHQuadrature(), ctx.dm)
+    bs = _dev_ghq_kink_modes(ctx.dm, ctx.batch_infos, θ_re, ctx.const_cache, c, inner, true)
     return sum(
-        _batch_weight(ctx.dm, get_inds(ctx.batch_infos[bi])) * ghq_marginal(ctx, bi, θ; level = level)
+        _batch_weight(ctx.dm, get_inds(ctx.batch_infos[bi])) * convert(
+                T, _ghq_batch_ll(ctx.dm, ctx.batch_infos[bi], θ_re, ctx.const_cache, c, level, bs[bi]; inner = inner)
+            )::T
             for bi in eachindex(ctx.batch_infos) if !iszero(_batch_weight(ctx.dm, get_inds(ctx.batch_infos[bi])))
     )
 end
@@ -2376,6 +2430,7 @@ function objective_and_gradient(
         ctx.dm, ctx.batch_infos, ctx.const_cache, ctx.cache, level,
         _as_namedtuple(penalty), include_penalty, true
     )
+    _dev_ghq_kink_warn(f, θ)
     return _dev_sweep(f, ctx.dm, θ, scale, hessian)
 end
 

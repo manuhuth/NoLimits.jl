@@ -961,8 +961,8 @@ function _ghq_fit_auto(
         maximum(info -> get_n_b(info) == 0 ? 0 : _batch_grid_bound(dm, info, L2), infos) >
             _GHQ_AUTO_MAX_NODES && break
         θ̂ = get_params(res; scale = :untransformed)
-        ll1 = ghq_marginal(dm, θ̂; level = L, constants_re = constants_re, ode...)
-        ll2 = ghq_marginal(dm, θ̂; level = L2, constants_re = constants_re, ode...)
+        ll1 = _ghq_marginal_population(dm, θ̂, false; level = L, constants_re = constants_re, ode...)
+        ll2 = _ghq_marginal_population(dm, θ̂, false; level = L2, constants_re = constants_re, ode...)
         (isfinite(ll1) && isfinite(ll2)) || break
         abs(ll2 - ll1) <= _GHQ_AUTO_TOL && break
         if k == _GHQ_AUTO_MAX_REFINE
