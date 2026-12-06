@@ -6165,18 +6165,83 @@ end
     return _xlogy(y, p) + _xlogy(n - y, 1 - p)
 end
 
-# `logpdf` at outcome sites outside `_accum_obs_val` (FOCE, HMM emissions); a saturated Dual
-# Binomial is scored as there (#593). Every other distribution is plain `logpdf`.
+# Outcome distributions built from others. With Dual parameters the components are scored
+# like scalar outcomes, recursively (#604); without Duals Distributions evaluates them.
+const _UnivariateProduct = Union{Distributions.Product, Distributions.ProductDistribution{<:Any, 0}}
+const _DiscreteAffine = Distributions.AffineDistribution{<:Any, Distributions.Discrete}
+const _OutcomeContainer = Union{_UnivariateProduct, MixtureModel, Distributions.Censored, Truncated, _DiscreteAffine}
+
+@inline _outcome_parts(d::Distributions.Product) = d.v
+@inline _outcome_parts(d::Distributions.ProductDistribution) = d.dists
+@inline _outcome_parts(d::MixtureModel) = components(d)
+@inline _outcome_parts(d::Distributions.Censored) = (d.uncensored,)
+@inline _outcome_parts(d::Truncated) = (d.untruncated,)
+@inline _outcome_parts(d::_DiscreteAffine) = (d.ρ,)
+
+# Read off the type, except that a vector of different component types hides theirs.
+_type_has_dual(T) = T isa DataType && (T <: ForwardDiff.Dual || any(_type_has_dual, T.parameters))
+@generated _holds_dual(d) = _type_has_dual(d)
+@inline _has_dual(d) = _holds_dual(d)
+@inline _has_dual(d::_OutcomeContainer) = _holds_dual(d) || any(_has_dual, _outcome_parts(d))
+
+@inline _fast_logpdf(d::_OutcomeContainer, y) = _has_dual(d) ? _container_logpdf(d, y) : nothing
+
+@inline function _component_logpdf(d, y)
+    v = _fast_logpdf(d, y)
+    return v === nothing ? _logpdf_ad(d, y) : v
+end
+
+# `nothing` leaves the value to `logpdf`, e.g. for a DimensionMismatch or a missing component.
+@inline _container_logpdf(d, y) = nothing
+function _container_logpdf(d::_UnivariateProduct, y::AbstractArray{<:Real})
+    size(d) == size(y) || return nothing
+    return sum(Broadcast.instantiate(Broadcast.broadcasted(_component_logpdf, _outcome_parts(d), y)))
+end
+
+# log Σ w exp(l) with a running primal shift m. The weights stay outside the logs, so a
+# weight of 0 keeps its derivative (second pass, after m is known). ponytail: a component
+# with l = -Inf (partials NaN or Inf) adds no derivative; the exact one needs its density.
+function _container_logpdf(d::MixtureModel, y)
+    w, cs = probs(d), components(d)
+    m = -Inf
+    s = zero(eltype(w))
+    for positive in (true, false), k in eachindex(w, cs)
+        (_primal(w[k]) > 0) == positive || continue
+        l = _component_logpdf(cs[k], y)
+        l0 = _primal(l)
+        l0 == -Inf && continue
+        if positive
+            l0 < Inf || return l
+            l0 > m && (s *= exp(m - l0); m = l0)
+        end
+        # above m + 700 only at weight 0, where exp would overflow
+        l0 < m + 700 && (s += w[k] * exp(l - m))
+    end
+    return m == -Inf ? m : m + log(s)
+end
+
+# At a censoring bound the mass is a cdf, left to Distributions.
+function _container_logpdf(d::Distributions.Censored, y::Real)
+    inside = (d.lower === nothing || y > d.lower) && (d.upper === nothing || y < d.upper)
+    return inside ? _component_logpdf(d.uncensored, y) : nothing
+end
+_container_logpdf(d::Truncated, y::Real) = _logpdf_ad(d, y)
+_container_logpdf(d::_DiscreteAffine, y::Real) = _component_logpdf(d.ρ, (y - d.μ) / d.σ)
+
+# `logpdf` at outcome sites outside `_accum_obs_val` (FOCE, HMM emissions, copula margins);
+# a saturated Dual Binomial is scored as there (#593), also inside a container (#604).
+# Every other distribution is plain `logpdf`.
 @inline _outcome_logpdf(d, y) = logpdf(d, y)
-@inline function _outcome_logpdf(d::Binomial{<:ForwardDiff.Dual}, y)
+@inline function _outcome_logpdf(d::Union{Binomial{<:ForwardDiff.Dual}, _OutcomeContainer}, y)
     v = _fast_logpdf(d, y)
     return v === nothing ? logpdf(d, y) : v
 end
 
-# Formulas build Bernoulli, Binomial, Geometric, NegativeBinomial and Categorical through
-# here (`_PROB_CHECKED_DISTS`). Float64 arguments take the plain constructor; with Duals the
-# argument check runs on the primal values (same DomainError as Float64) and is skipped on
-# the Duals, whose lexicographic order rejects a saturated p = Dual(1.0, +ε).
+# Formulas build Bernoulli, Binomial, Geometric, NegativeBinomial, Categorical and
+# MixtureModel (its weights, #604) through here (`_PROB_CHECKED_DISTS`). Float64 arguments
+# take the plain constructor; with Duals the argument check runs on the primal values (same
+# DomainError as Float64) and is skipped on the Duals, whose lexicographic order rejects a
+# saturated p = Dual(1.0, +ε).
 @inline _outcome_dist(D, args...) = D(args...)
 @inline function _outcome_dist(
         D::Union{Type{Bernoulli}, Type{Binomial}, Type{Geometric}, Type{NegativeBinomial}, Type{Categorical}},
@@ -6186,6 +6251,8 @@ end
     D(map(_primal, args)...)
     return D(args...; check_args = false)
 end
+@inline _outcome_dist(D::Type{MixtureModel}, c::Vector{<:Distribution}, w::AbstractVector{<:ForwardDiff.Dual}) =
+    D(c, _outcome_dist(Categorical, w))
 # The constructor as a function value, for `map(Bernoulli, p)` in @formulas and @helpers.
 struct _OutcomeCtor{D} end
 @inline (::_OutcomeCtor{D})(args...) where {D} = _outcome_dist(D, args...)
@@ -6222,9 +6289,8 @@ function _logpdf_ad(d::Truncated{<:ContinuousUnivariateDistribution}, x::Real)
     lo_inf, hi_inf = _trunc_inert(d)
     d0 = d.untruncated
     insupport(d, x) || return logpdf(d, x)
-    lo_inf && hi_inf && return logpdf(d0, x)
-    (lo_inf || hi_inf) || return logpdf(d, x)
-    return logpdf(d0, x) - (lo_inf ? logcdf(d0, d.upper) : logccdf(d0, d.lower))
+    lo_inf && hi_inf && return _outcome_logpdf(d0, x)
+    return _outcome_logpdf(d0, x) - (lo_inf ? logcdf(d0, d.upper) : hi_inf ? logccdf(d0, d.lower) : d.logtp)
 end
 
 # Bounds of a truncation that truncate nothing (absent, ±Inf, or outside the support).

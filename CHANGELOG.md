@@ -657,6 +657,12 @@ This release changes the plotting API without deprecation paths:
   parameter-dependent time (`x(t - τ)`) on the numerical ODE path (#568). It is still
   refused for models with crossing nodes and for systems solved partly in closed form.
 
+- ForwardDiff gradients are correct when a probability inside a composed outcome rounds to 0
+  or 1 (#604): a `Binomial` in a `product_distribution`, `MixtureModel`, `censored` outcome,
+  copula margin or multivariate HMM emission was scored as impossible, and a mixture with an
+  impossible component or a weight of 0 gave a `NaN` gradient or a `DomainError`. Float64
+  values are unchanged.
+
 ## v0.3.0
 
 ### Breaking

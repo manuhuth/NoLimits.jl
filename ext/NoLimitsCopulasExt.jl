@@ -8,6 +8,7 @@ module NoLimitsCopulasExt
 using NoLimits: NoLimits
 using Copulas: Copulas, SklarDist
 using SpecialFunctions: loggamma
+using NoLimits.ForwardDiff: Dual
 using Distributions: Distributions, ContinuousUnivariateDistribution,
     DiscreteUnivariateDistribution
 
@@ -37,7 +38,7 @@ function NoLimits._fast_logpdf(d::SklarDist, y::AbstractVector{<:Real})
     all(i -> Distributions.insupport(ms[i], y[i]), eachindex(ms)) || return -Inf
     # Under independence the cell mass is the product of the pmfs; the inclusion-exclusion
     # sum of cdf products cancels for cells in the upper tails.
-    C isa Copulas.IndependentCopula && return sum(i -> Distributions.logpdf(ms[i], y[i]), eachindex(ms))
+    C isa Copulas.IndependentCopula && return sum(i -> NoLimits._outcome_logpdf(ms[i], y[i]), eachindex(ms))
     lo = [_discrete_cdf(ms[i], y[i] - 1) for i in eachindex(ms)]
     hi = [_discrete_cdf(ms[i], y[i]) for i in eachindex(ms)]
     C isa Copulas.FGMCopula && return _fgm_cell_logmass(C, ms, y, lo, hi)
@@ -47,7 +48,7 @@ function NoLimits._fast_logpdf(d::SklarDist, y::AbstractVector{<:Real})
             lp = if C isa Copulas.ArchimedeanCopula{2}
                 _archimedean2_cell_logmass(C.G, _cell_bounds(ms[1], y[1], lo[1], hi[1]), _cell_bounds(ms[2], y[2], lo[2], hi[2]))
             else
-                _clayton_cell_logmass(C.G.θ, [_cell_bounds(ms[i], y[i], lo[i], hi[i]) for i in eachindex(ms)], [Distributions.pdf(ms[i], y[i]) for i in eachindex(ms)])
+                _clayton_cell_logmass(C.G.θ, [_cell_bounds(ms[i], y[i], lo[i], hi[i]) for i in eachindex(ms)], [_discrete_pdf(ms[i], y[i]) for i in eachindex(ms)])
             end
             (lp === nothing || !isfinite(_primal(lp))) || return lp
         end
@@ -76,7 +77,7 @@ function _fgm_cell_logmass(C, ms, y, lo, hi)
         up ? x0 + x1 - 1 : 1 - x0 - x1
     end
     # ponytail: the bracket cancels only at the parameter boundary (some θ_S = ±1).
-    return sum(i -> Distributions.logpdf(ms[i], y[i]), eachindex(ms)) + log1p(Copulas._fgm_red(C.θ, w))
+    return sum(i -> NoLimits._outcome_logpdf(ms[i], y[i]), eachindex(ms)) + log1p(Copulas._fgm_red(C.θ, w))
 end
 
 # Clayton (θ > 0) in any dimension as a gamma frailty mixture: with Γ ~ Gamma(1/θ, θ) and
@@ -539,6 +540,19 @@ function _bvnu(h, k, r)
     return bvn
 end
 
+# StatsFuns scores a Dual Binomial at p = 1 as 0 (#604). At p = 0 or 1 the pmf is a polynomial
+# with a zero factor to the power k; from k = 4 on all derivatives in use vanish.
+_discrete_pdf(m, j) = Distributions.pdf(m, j)
+function _discrete_pdf(m::Distributions.Binomial{<:Dual}, j)
+    n, p = Distributions.params(m)
+    0 < _primal(p) < 1 && return Distributions.pdf(m, j)
+    k = iszero(_primal(p)) ? j : n - j
+    return 0 <= k <= 3 && k <= n && isinteger(k) ? binomial(n, Int(k)) * p^Int(j) * (1 - p)^Int(n - j) : zero(p)
+end
+_discrete_pdf(m::Distributions.MixtureModel, j) = NoLimits._has_dual(m) ?
+    sum(w * _discrete_pdf(c, j) for (w, c) in zip(Distributions.probs(m), Distributions.components(m))) :
+    Distributions.pdf(m, j)
+
 # Summing the pmf keeps ForwardDiff working: the incomplete gamma/beta cdfs of
 # Poisson, Binomial or NegativeBinomial have no Dual methods.
 # ponytail: O(y) per margin, switch to cdf once those have Dual rules.
@@ -546,7 +560,7 @@ function _discrete_cdf(m, k)
     lo = minimum(m)
     isfinite(lo) || return Distributions.cdf(m, k)
     k < lo && return float(zero(Distributions.partype(m)))
-    return sum(j -> Distributions.pdf(m, j), lo:floor(Int, k))
+    return sum(j -> _discrete_pdf(m, j), lo:floor(Int, k))
 end
 
 # 1 - F(k) as an upper pmf sum (accurate where F(k) rounds to 1). It stops once the terms
@@ -558,7 +572,7 @@ function _discrete_ccdf(m, k)
     s = float(zero(Distributions.partype(m)))
     prev = Inf
     for j in j0:(isfinite(hi) ? min(Int(hi), j0 + 10^6) : j0 + 10^6)
-        p = Distributions.pdf(m, j)
+        p = _discrete_pdf(m, j)
         s += p
         q = _primal(p)
         q <= prev && q <= 1.0e-20 * _primal(s) && break

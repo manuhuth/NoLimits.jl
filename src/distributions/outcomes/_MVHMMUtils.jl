@@ -92,7 +92,7 @@ function _mv_emission_logpdf(dist::Distribution{Multivariate}, row::Tuple)
         "Missing observations in multivariate HMM are only supported for " *
             "MvNormal emission distributions. Got $(typeof(dist))."
     )
-    return logpdf(dist, vals)
+    return _outcome_logpdf(dist, vals)
 end
 
 # Unprepared row (SAEM's emission probabilities).
