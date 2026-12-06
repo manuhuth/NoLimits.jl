@@ -260,6 +260,17 @@ This release changes the plotting API without deprecation paths:
   results change only by rounding. A batch now has `d` instead of `d + 1` dimensions:
   `level = :auto` therefore refines a fit with `d = 1` (its level, objective value and
   estimates change), and the `rule_check` note is no longer computed for `d = 1`.
+- Method-developer API, random effects with a support edge of finite density (#589):
+  - `laplace_marginal(ctx, θ)` and the batch forms of `laplace_marginal`,
+    `laplace_marginal_gradient` and `objective_and_gradient(Laplace()/FOCEI(), ...)` apply
+    the one-sided term of #525 to a mode on the edge, or within `1e-12` of it. Before, they
+    did so only at the floating-point number next to the edge, so `laplace_marginal(ctx, θ)`
+    and the sum over the batches at the `empirical_bayes` modes were too high (0.4 to 2 nats
+    per individual with a mode on the edge).
+  - `empirical_bayes` returns modes on an edge as the `Laplace` objective holds them, at the
+    floating-point number next to the edge inside the support (a change of about `1e-16`).
+  - A mode outside the support of its random effect raises an `ArgumentError` in these batch
+    forms and in `empirical_bayes_covariance`.
 - Method-developer API, simplex-valued random effects (`MvLogitNormal`, `Dirichlet`) with
   `d + 1` components (#509): the batch-level primitives refer to the `d`
   additive-log-ratio coordinates `u`, and the batch vector `b` is still passed on the

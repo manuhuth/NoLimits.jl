@@ -509,7 +509,7 @@ end
     dm = DataModel(_LAPLACE_OUTCOME_EDGE_MODEL2, df; primary_id = :ID, time_col = :t)
     θ = ComponentArray(μ = 0.8, ω = 0.6, τ = 0.5, bL = 0.25)
     x0 = collect(θ)
-    bstars, infos, cc, _, cache = NoLimits._empirical_bayes_batches(dm, θ; edge = true)
+    bstars, infos, cc, _, cache = NoLimits._empirical_bayes_batches(dm, θ)
     llc = cache isa AbstractVector ? cache[1] : cache
     both = count(eachindex(infos)) do i
         co = NoLimits._edge_coords(dm, infos[i], θ, bstars[i], llc)
@@ -1718,6 +1718,35 @@ end
         collect(NoLimits.objective_and_gradient(NoLimits.Laplace(), dm, ComponentArray(x, getaxes(θ0)))[2])
     end
     @test isapprox(Had, NoLimits.ForwardDiff.hessian(x -> reference(x...)[1], x0); rtol = 1.0e-6)
+    # The batch and FitContext covers apply the one-sided term at modes given on the edge up
+    # to rounding, as `empirical_bayes` returns them (#589)
+    ex0, ne0 = reference(θ0.a, θ0.λ, θ0.σ)
+    ctx = build_fit_context(dm)
+    modes = empirical_bayes(dm, θ0)
+    on_edge = [b[1] == nextfloat(0.0) for b in modes]
+    @test count(on_edge) == ne0
+    @test empirical_bayes(ctx, θ0) ≈ modes
+    @test [b[1] == nextfloat(0.0) for b in empirical_bayes(ctx, θ0)] == on_edge
+    @test laplace_marginal(ctx, θ0) ≈ laplace_marginal(dm, θ0) rtol = 1.0e-12
+    @test laplace_marginal(ctx, θ0) ≈ ex0 atol = 1.0e-6
+    infos, cc = get_batch_infos(ctx), ctx.const_cache
+    for e in (nextfloat(0.0), 0.0, 1.0e-17, -1.0e-17)
+        bs = [on_edge[i] ? [e] : modes[i] for i in eachindex(modes)]
+        @test sum(laplace_marginal(ctx, i, θ0, bs[i]) for i in eachindex(bs)) ≈ ex0 atol = 1.0e-6
+        for f in (
+                i -> laplace_marginal_gradient(dm, θ0, infos[i], bs[i]; const_cache = cc),
+                i -> NoLimits.objective_and_gradient(NoLimits.FOCEI(), dm, θ0, infos[i], bs[i]; const_cache = cc),
+            )
+            vg = map(f, eachindex(bs))
+            @test sum(first, vg) ≈ ex0 atol = 1.0e-6
+            @test sum(collect ∘ last, vg) ≈ ForwardDiff.gradient(x -> reference(x...)[1], collect(θ0)) rtol = 1.0e-5
+        end
+        i = findfirst(on_edge)
+        @test only(empirical_bayes_covariance(dm, θ0, infos[i], bs[i]; const_cache = cc)) ≈ θ0.σ^2 / nt rtol = 1.0e-5
+    end
+    for f in (laplace_marginal, laplace_marginal_gradient, empirical_bayes_covariance)
+        @test_throws r"random effect η is outside the support" f(dm, θ0, infos[1], [-1.0e-6]; const_cache = cc)
+    end
     # the interior formula sent λ to 0 with an unbounded objective
     res = @test_logs (:info, r"support edge of the random effect\(s\) η") match_mode = :any fit_model(
         dm, NoLimits.Laplace(); serialization = SciMLBase.EnsembleSerial()
@@ -1771,6 +1800,12 @@ end
     θ_w = NoLimits.get_params(dm_w; scale = :untransformed)
     x_w = collect(θ_w)
     @test count(yi -> sum(yi .- θ_w.a) / nt > θ_w.w, ys_w) >= 2   # modes on the upper edge
+    # batch form with the modes exactly on ±w (#589)
+    ctx_w = build_fit_context(dm_w)
+    @test laplace_marginal(ctx_w, θ_w) ≈ exact_w(x_w...) atol = 1.0e-6
+    @test sum(
+        laplace_marginal(ctx_w, i, θ_w, [clamp(sum(yi .- θ_w.a) / nt, -θ_w.w, θ_w.w)]) for (i, yi) in enumerate(ys_w)
+    ) ≈ exact_w(x_w...) atol = 1.0e-6
     for method in (NoLimits.Laplace(), NoLimits.FOCEI())
         og_w(x) = NoLimits.objective_and_gradient(method, dm_w, ComponentArray(x, getaxes(θ_w)))
         v, g = og_w(x_w)

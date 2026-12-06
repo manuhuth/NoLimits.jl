@@ -437,6 +437,42 @@ function _dev_chart(fname::Symbol, dm::DataModel, batch::REBatchInfo, b_star)
     return cbatch, _chart_from_natural(cbatch, b_star)
 end
 
+# A caller's mode: a coordinate on a support edge of finite RE density, up to rounding, moves
+# to the value the one-sided term expects (`_edge_inside`); outside the support it throws (#589).
+function _dev_edge_mode(fname::Symbol, dm::DataModel, batch::REBatchInfo, θ::ComponentArray, b, cache)
+    types = values(get_re_types(get_random(get_model(dm))))
+    (get_n_b(batch) > 0 && (_edge_possible(dm) || :LogNormal in types)) || return b
+    tctx = _safe_theta_ctx(dm, batch, _laplace_floatize(θ), cache)
+    tctx === nothing && return b
+    bs = float.(collect(b))
+    _edge_foreach_coord(dm, batch, tctx.dists) do j, re, d
+        v = _laplace_value(bs[j])
+        sup = _edge_support(d)
+        for (e, s) in zip(sup, (-1, 1))
+            isfinite(e) || continue
+            tol = 1.0e-12 * max(1.0, abs(e))
+            s * (v - e) > tol && throw(
+                ArgumentError("$(fname): the value $(v) of the random effect $(re) is outside the support $(sup) of its distribution."),
+            )
+            abs(v - e) <= tol && _edge_density_finite(d, e) &&
+                (bs[j] = (bs[j] - v) + _edge_inside(e, s))
+        end
+        return nothing
+    end
+    return bs
+end
+
+# Natural-layout modes at θ_re, one per batch of `infos`. Modes on a support edge are solved as
+# the Laplace/FOCEI objective does (#525).
+function _dev_bstars(dm::DataModel, infos, θ_re::ComponentArray, constants_re, cache, ebe_options, rng, rescue)
+    ebe_cache = _init_laplace_eval_cache(length(infos), eltype(θ_re))
+    ebe_cache.edge = _edge_possible(dm)
+    bstars, _ = _compute_bstars(
+        dm, θ_re, constants_re, cache, ebe_options, rng; rescue = rescue, ebe_cache = ebe_cache
+    )
+    return bstars
+end
+
 # Modes + aligned batch structure at natural-scale θ. Batch order matches a fresh
 # build_re_batch_infos(dm, constants_re), so bstars[bi] pairs with infos[bi]/cc.
 function _empirical_bayes_batches(
@@ -445,7 +481,7 @@ function _empirical_bayes_batches(
         ebe_options::EBEOptions = EBEOptions(), rescue = nothing, ode_args::Tuple = (),
         ode_kwargs::Union{NamedTuple, AbstractDict} = NamedTuple(),
         serialization::SciMLBase.EnsembleAlgorithm = EnsembleThreads(),
-        rng::AbstractRNG = _default_rng(), foce::Bool = false, edge::Bool = false
+        rng::AbstractRNG = _default_rng(), foce::Bool = false
     )
     constants_re = _as_namedtuple(constants_re)
     ode_kwargs = _as_namedtuple(ode_kwargs)
@@ -457,13 +493,7 @@ function _empirical_bayes_batches(
         ), foce
     )
     _, infos, cc = build_re_batch_infos(dm, constants_re)
-    # `edge`: modes on a support edge are solved as the Laplace/FOCEI objective does (#525)
-    ebe_cache = _init_laplace_eval_cache(length(infos), eltype(θ_re))
-    ebe_cache.edge = edge && _edge_possible(dm)
-    bstars, _ = _compute_bstars(
-        dm, θ_re, constants_re, cache, ebe_options, rng;
-        rescue = rescue, ebe_cache = ebe_cache
-    )
+    bstars = _dev_bstars(dm, infos, θ_re, constants_re, cache, ebe_options, rng, rescue)
     return bstars, infos, cc, θ_re, cache
 end
 
@@ -473,7 +503,9 @@ end
 
 Empirical-Bayes (posterior-mode) random effects at an arbitrary natural-scale `θ`. The
 population form returns the per-batch mode vectors `b*` in `build_re_batch_infos(dm, constants_re)`
-order; the per-individual form returns that subject's η as a `ComponentArray`. NOT
+order; the per-individual form returns that subject's η as a `ComponentArray`. A mode on the
+support edge of a bounded random effect is returned one floating-point number inside the
+support, as the `Laplace` objective holds it. NOT
 differentiable in `θ` (the inner mode solver floatizes `θ`); for a θ-gradient of the marginal
 use the Laplace fit's analytic gradient.
 """
@@ -503,7 +535,8 @@ matrix for a batch whose random effects are all fixed through `constants_re`.
 For a simplex-valued random effect (`MvLogitNormal`, `Dirichlet`) with `d + 1` components `H`
 and `Σ` refer to its `d` additive-log-ratio coordinates `u_k = log(x_k / x_{d+1})`: `Σ` is the
 inverse of the negative [`complete_data_loglikelihood_hessian`](@ref), with `d` rows per
-simplex level instead of `d + 1`. `b_star` is passed on the natural scale.
+simplex level instead of `d + 1`. `b_star` is passed on the natural scale. A value outside the
+support of its random effect raises an `ArgumentError`.
 """
 function empirical_bayes_covariance(
         dm::DataModel, θ::ComponentArray, batch::REBatchInfo, b_star;
@@ -515,6 +548,7 @@ function empirical_bayes_covariance(
     get_batch_re_dim(batch) == 0 && return zeros(eltype(θ), 0, 0)
     c = _dev_ll_cache(dm, cache, curvature)
     θ_re = symmetrize_psd_parameters(θ, get_fixed(get_model(dm)))
+    b_star = _dev_edge_mode(:empirical_bayes_covariance, dm, batch, θ_re, b_star, c)
     batch, b_star = _dev_chart(:empirical_bayes_covariance, dm, batch, b_star)
     _, _, chol = _laplace_logdet_negH(
         dm, batch, θ_re, b_star, const_cache, c, nothing, 1;
@@ -556,7 +590,8 @@ Laplace-approximate marginal log-likelihood
 `b_star`; the population form finds the modes and sums over batches. A mode on or near the
 support edge of a bounded univariate random effect gets the one-sided term of the `Laplace`
 objective (see the Laplace documentation); the population form solves modes that are pushed
-against an edge on the edge. A simplex-valued random effect (`MvLogitNormal`, `Dirichlet`)
+against an edge on the edge. A coordinate of `b_star` within rounding (`1e-12`) of an edge is
+taken as a mode on the edge, and a value outside the support raises an `ArgumentError`. A simplex-valued random effect (`MvLogitNormal`, `Dirichlet`)
 with `d + 1` components enters through its `d` additive-log-ratio coordinates (`f`, `H` and
 `n_b` refer to them); `b_star` is still passed on the natural scale. For a θ-gradient of the
 marginal use [`laplace_marginal_gradient`](@ref) (the Laplace fit's analytic envelope +
@@ -574,9 +609,11 @@ function laplace_marginal(
         curvature::AbstractCurvature = ExactHessianCurvature(), jitter = 1.0e-6,
         max_tries::Int = 6, adaptive::Bool = false, scale_factor = 0.0
     )
+    _dev_check_b(:laplace_marginal, batch, b_star)
+    c = _dev_ll_cache(dm, cache, curvature)
     return _laplace_marginal_batch(
-        dm, θ, batch, b_star; const_cache, cache, curvature, jitter, max_tries,
-        adaptive, scale_factor
+        dm, θ, batch, _dev_edge_mode(:laplace_marginal, dm, batch, θ, b_star, c);
+        const_cache, cache = c, curvature, jitter, max_tries, adaptive, scale_factor
     )
 end
 
@@ -586,7 +623,6 @@ function _laplace_marginal_batch(
         curvature::AbstractCurvature = ExactHessianCurvature(), jitter = 1.0e-6,
         max_tries::Int = 6, adaptive::Bool = false, scale_factor = 0.0
     )
-    _dev_check_b(:laplace_marginal, batch, b_star)
     c = _dev_ll_cache(dm, cache, curvature)
     batch, b_star = _dev_chart(:laplace_marginal, dm, batch, b_star)
     r = _edge_possible(dm) ? _edge_obj_term(
@@ -624,18 +660,23 @@ function laplace_marginal(
     )
     constants_re = _as_namedtuple(constants_re)
     bstars, infos, cc, θ_re, cache = _empirical_bayes_batches(
-        dm, θ; constants_re = constants_re, foce = _foce_of(curvature), edge = true, kwargs...
+        dm, θ; constants_re = constants_re, foce = _foce_of(curvature), kwargs...
     )
-    T = promote_type(Float64, eltype(θ))
+    return _laplace_marginal_sum(
+        dm, infos, bstars, θ_re, cc, cache; curvature, jitter, max_tries, adaptive, scale_factor
+    )
+end
+
+# Σ_b w_b log p(y_b | θ) at the modes `bstars`, for the dm and ctx forms.
+function _laplace_marginal_sum(dm::DataModel, infos, bstars, θ_re::ComponentArray, cc, cache; kwargs...)
+    T = promote_type(Float64, eltype(θ_re))
     isempty(infos) && return convert(T, _dev_marginal_no_re(dm, θ_re, cache))::T
     total = zero(T)
     for bi in eachindex(infos)
         w = _batch_weight(dm, get_inds(infos[bi]))
         iszero(w) && continue
         lm = _laplace_marginal_batch(
-            dm, θ_re, infos[bi], bstars[bi]; const_cache = cc,
-            cache = cache, curvature = curvature, jitter = jitter,
-            max_tries = max_tries, adaptive = adaptive, scale_factor = scale_factor
+            dm, θ_re, infos[bi], bstars[bi]; const_cache = cc, cache = cache, kwargs...
         )
         total += convert(T, w * lm)::T
     end
@@ -695,6 +736,7 @@ function laplace_marginal_gradient(
     _depwarn_hutchinson(use_hutchinson, hutchinson_n)
     scale = _dev_check_scale(scale)
     c = _dev_ll_cache(dm, cache, curvature)
+    b_star = _dev_edge_mode(:laplace_marginal_gradient, dm, batch, θ, b_star, c)
     batch, b_star = _dev_chart(:laplace_marginal_gradient, dm, batch, b_star)
     res = _edge_possible(dm) ? _edge_grad_batch(
             dm, batch, θ, b_star, const_cache, c, 1;
@@ -2425,11 +2467,9 @@ function empirical_bayes(
         rng::AbstractRNG = _default_rng()
     )
     θ_re = symmetrize_psd_parameters(θ, get_fixed(get_model(ctx.dm)))
-    bstars, _ = _compute_bstars(
-        ctx.dm, θ_re, ctx.constants_re, ctx.cache, ebe_options, rng;
-        rescue = rescue
+    return _dev_bstars(
+        ctx.dm, ctx.batch_infos, θ_re, ctx.constants_re, ctx.cache, ebe_options, rng, rescue
     )
-    return bstars
 end
 
 @inline function empirical_bayes_covariance(
@@ -2458,19 +2498,13 @@ function laplace_marginal(
         ebe_options::EBEOptions = EBEOptions(), rescue = nothing,
         rng::AbstractRNG = _default_rng(), kwargs...
     )
-    isempty(ctx.batch_infos) && return _dev_marginal_no_re(ctx.dm, θ, ctx.cache)
     cache = _with_foce(ctx.cache, _foce_of(curvature))
-    bstars, _ = _compute_bstars(
-        ctx.dm, symmetrize_psd_parameters(θ, get_fixed(get_model(ctx.dm))), ctx.constants_re,
-        cache, ebe_options, rng; rescue = rescue
+    θ_re = symmetrize_psd_parameters(θ, get_fixed(get_model(ctx.dm)))
+    bstars = _dev_bstars(
+        ctx.dm, ctx.batch_infos, θ_re, ctx.constants_re, cache, ebe_options, rng, rescue
     )
-    return sum(
-        _batch_weight(ctx.dm, get_inds(ctx.batch_infos[bi])) * _laplace_marginal_batch(
-                ctx.dm, θ, ctx.batch_infos[bi], bstars[bi];
-                const_cache = ctx.const_cache, cache = cache,
-                curvature = curvature, kwargs...
-            )
-            for bi in eachindex(ctx.batch_infos) if !iszero(_batch_weight(ctx.dm, get_inds(ctx.batch_infos[bi])))
+    return _laplace_marginal_sum(
+        ctx.dm, ctx.batch_infos, bstars, θ_re, ctx.const_cache, cache; curvature, kwargs...
     )
 end
 
