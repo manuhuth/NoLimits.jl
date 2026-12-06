@@ -67,7 +67,17 @@ uq_robust = compute_uq(
 )
 ```
 
-When the covariance matrix requires projection to restore positive semi-definiteness, this is reported in the diagnostics (via `vcov_projected` and eigenvalue-related fields).
+### Hessian That Is Not Positive Definite
+
+A Wald covariance exists only at an interior local minimum of the objective. When the Hessian at the estimate has a negative eigenvalue, for example because the fit stopped early or a random-effect standard deviation was estimated near zero, `compute_uq` reports `NaN` for the standard errors, covariances, intervals and draws of the parameters affected by that direction. The other parameters keep finite values. `compute_uq` warns on every call and names the affected parameters, and the diagnostics list them as `indefinite_parameters`. This applies to `vcov=:hessian` and `vcov=:sandwich`. Check the convergence of the fit, or use the profile or MCMC-refit backend for these parameters.
+
+The decision is made on the Hessian ``H`` after scaling, ``H_{ij} / (d_i d_j)`` with ``d_i = \sqrt{|H_{ii}|}`` (at least 1 for coordinates without units, such as log- and logit-scale ones), so it does not depend on the units of the parameters:
+
+- An eigenvalue below ``-10^{-6}`` times the largest absolute eigenvalue counts as negative. A negative eigenvalue closer to zero is numerical noise of a flat direction; its absolute value is used, which gives a large finite standard error.
+- A parameter is affected when its squared loading on the eigenvector of a negative eigenvalue exceeds 1 % of the largest one, or when that direction contributes more than 1 % of its variance (for the sandwich, 1 % of its standard deviation), computed with the absolute eigenvalues.
+- On the natural scale, an entry of a structured parameter (such as a covariance matrix or a probability vector) is `NaN` when it depends on an affected transformed coordinate.
+
+When the covariance matrix requires projection to restore positive semi-definiteness after rounding errors, this is reported in the diagnostics (via `vcov_projected` and eigenvalue-related fields).
 
 The Wald interval assumes an interior estimate. A coordinate whose estimate lies on a finite bound (of the model or of the fit's `lb`/`ub`) is listed in the diagnostics as `at_bound` with a warning. Its interval is not clipped and is not valid there, and the intervals of parameters correlated with it are affected as well; use the profile backend instead. A `:log` or `:logit` coordinate with a transformed-scale standard error above 10 (for example a random-effect standard deviation estimated near zero) is listed as `at_support_boundary`; its natural-scale variance is reported as `NaN`, while its interval keeps the closed-form transformation of the transformed-scale interval.
 

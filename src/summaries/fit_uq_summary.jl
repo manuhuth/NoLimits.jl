@@ -613,6 +613,13 @@ function _fq_uq_interval_label(uq::UQResult)
     return inf == :bayesian ? "CrI" : "CI"
 end
 
+# Wald coordinates set to NaN because the Hessian is not positive definite (#602).
+function _fq_uq_notes(uq::UQResult)
+    bad = get(get_uq_diagnostics(uq), :indefinite_parameters, Symbol[])
+    isempty(bad) && return String[]
+    return ["No Wald standard error for $(join(bad, ", ")) (NaN): the Hessian is not positive definite at the estimate."]
+end
+
 function summarize(uq::UQResult; scale::Union{Symbol, AbstractString} = :natural)
     scale = _fq_scale_symbol(scale)
     inference = _fq_inference_from_uq(uq)
@@ -658,7 +665,7 @@ function summarize(uq::UQResult; scale::Union{Symbol, AbstractString} = :natural
         nothing,
         "",
         NamedTuple[],
-        String[]
+        _fq_uq_notes(uq)
     )
 end
 
@@ -862,6 +869,7 @@ function summarize(
     cov_rows, n_obs_total, n_missing_total, notes_cov = _fq_try_outcome_coverage(dm)
     re_label, re_rows, notes_re = _fq_random_effect_block(res, dm; constants_re = constants_re)
     notes = String[]
+    append!(notes, _fq_uq_notes(uq))
     append!(notes, align_notes)
     append!(notes, notes_cov)
     append!(notes, notes_re)

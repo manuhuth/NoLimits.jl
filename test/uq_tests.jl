@@ -120,9 +120,14 @@ end
         y = [0.2, 0.3, 0.1, 0.2, 0.25, 0.35]
     )
     dm = DataModel(_UQ_NORE_MODEL, df; primary_id = :ID, time_col = :t)
-    res = fit_model(dm, NoLimits.MLE(; optim_kwargs = (maxiters = 2,)))
+    # After two iterations the Hessian is indefinite: no finite standard errors (#602).
+    res2 = fit_model(dm, NoLimits.MLE(; optim_kwargs = (maxiters = 2,)))
+    uq2 = @test_logs (:warn, r"not positive definite") match_mode = :any compute_uq(res2; method = :wald, n_draws = 30)
+    @test all(isnan, get_uq_vcov(uq2))
+    res = fit_model(dm, NoLimits.MLE())
 
     uq = compute_uq(res; method = :wald, n_draws = 30, rng = Random.Xoshiro(1))
+    @test isempty(get_uq_diagnostics(uq).indefinite_parameters)
     @test get_uq_backend(uq) == :wald
     @test get_uq_source_method(uq) == :mle
     names = get_uq_parameter_names(uq)
@@ -1059,6 +1064,9 @@ end
     # compute_uq tests the matrix again: without the penalty it is indefinite here
     u_nopen = @test_logs (:warn, r"Louis information unavailable") match_mode = :any compute_uq(r_pen; penalty = NamedTuple(), serialization = ser)
     @test get_uq_diagnostics(u_nopen).approximation_method == :focei
+    # that marginal Hessian is indefinite as well: NaN, not a small standard error (#602)
+    @test !isempty(get_uq_diagnostics(u_nopen).indefinite_parameters)
+    @test isnan.(se(u_nopen)) == in.([:a, :σ, :ω], Ref(get_uq_diagnostics(u_nopen).indefinite_parameters))
     # a positive definite Louis matrix with a large Monte Carlo error at a point where the
     # marginal Hessian is indefinite (r_pen without its penalty): compute_uq keeps the Louis
     # information and warns instead of falling back (#584)
@@ -1076,6 +1084,36 @@ end
     @test get_uq_diagnostics(u_fake).approximation_method == :louis
     @test maximum(get_uq_diagnostics(u_fake).louis_se_mc_rel) > NoLimits._LOUIS_MC_RTOL
     @test se(u_fake) ≈ sqrt.(diag(inv(A_fake)))
+
+    # An estimate with ω far below its optimum (#602): the fit stored no Louis information and
+    # the marginal Hessian is indefinite. ω and the correlated σ get NaN, a stays finite, for
+    # both covariances, and every call warns.
+    θ0 = ComponentArray(a = sum(df.y) / (n * m), σ = 0.5, ω = 0.1)
+    @test eigmin(Symmetric(ForwardDiff.hessian(negll, collect(Tf(θ0))))) < -1
+    r0 = NoLimits.FitResult(
+        NoLimits.get_method(r_pen),
+        NoLimits.MCEMResult(rp.solution, rp.objective, rp.iterations, rp.raw, merge(NoLimits.get_notes(r_pen), (; louis = NoLimits._louis_note(:indefinite))), rp.eb_modes),
+        NoLimits.FitSummary(rp.objective, true, NoLimits.FitParameters(Tf(θ0), θ0), nothing),
+        NoLimits.get_diagnostics(r_pen), NoLimits.get_data_model(r_pen),
+        NoLimits.get_fit_args(r_pen), NoLimits.get_fit_kwargs(r_pen)
+    )
+    io = IOBuffer()
+    us = Base.CoreLogging.with_logger(Base.CoreLogging.SimpleLogger(io)) do
+        [compute_uq(r0; vcov = v, penalty = NamedTuple(), serialization = ser) for v in (:hessian, :hessian, :hessian, :hessian, :sandwich)]
+    end
+    @test count("no Wald standard error exists for σ, ω", String(take!(io))) == 5
+    for u in us
+        @test get_uq_diagnostics(u).indefinite_parameters == [:σ, :ω]
+        for scale in (:natural, :transformed)
+            iv = get_uq_intervals(u; scale = scale, as_component = false)
+            @test isnan.(diag(get_uq_vcov(u; scale = scale))) == isnan.(iv.lower) == isnan.(iv.upper) == [false, true, true]
+            @test vec(all(isnan, get_uq_draws(u; scale = scale); dims = 1)) == [false, true, true]
+        end
+        s = NoLimits.summarize(r0, u)
+        @test any(contains("No Wald standard error for σ, ω"), s.notes)
+        @test occursin("NaN", sprint(show, MIME("text/plain"), s))
+    end
+    @test se(us[1])[1] ≈ sqrt((θ0.σ^2 / m + θ0.ω^2) / n) rtol = 1.0e-4
 
     # louis = :online: a fit that never reaches the decreasing-step
     # phase stores no information, and compute_uq falls back with a warning.
@@ -1295,6 +1333,13 @@ end
         [-1.0 0.0; 0.0 1.0]
     )
 
+    # ... on every call, not only the first three (#602)
+    io = IOBuffer()
+    Base.CoreLogging.with_logger(Base.CoreLogging.SimpleLogger(io)) do
+        foreach(_ -> NoLimits._project_psd_covariance([-1.0 0.0; 0.0 1.0]), 1:5)
+    end
+    @test count("far beyond roundoff", String(take!(io))) == 5
+
     # The alternative the warning names must exist for the fit at hand: profile UQ is
     # restricted to MLE/MAP/Laplace/GHQuadrature, so an MCEM or SAEM fit is sent to
     # :mcmc_refit only.
@@ -1325,6 +1370,100 @@ end
     @test md.n_cluster == 1
     @test md.meat_rank == 0
     @test md.meat_degenerate
+end
+
+# #602: standard errors at a Hessian that is not positive definite.
+@testset "Wald bread at an indefinite Hessian" begin
+    names = [:a, :b, :c]
+    none = falses(3)
+    split(H, unit_free = none; pinv = false) = NoLimits._wald_bread_split(H, pinv, names, unit_free)
+    # positive definite: the plain inverse, bit for bit
+    Hp = [4.0 1.0 0.2; 1.0 3.0 0.1; 0.2 0.1 2.0]
+    b, neg = split(Hp)
+    @test neg === nothing && b == NoLimits._wald_bread(Hp, false, names)
+    @test isempty(NoLimits._wald_affected(b, neg))
+
+    # c has negative curvature; a and b load on that direction at rounding level only
+    H = [4.0 1.0 1.0e-13; 1.0 3.0 -1.0e-13; 1.0e-13 -1.0e-13 -0.07]
+    B = [3.0 0.5 0.1; 0.5 2.0 0.1; 0.1 0.1 1.0]
+    for pinv in (false, true)
+        b, neg = split(H; pinv = pinv)
+        @test NoLimits._wald_affected(b, neg) == NoLimits._wald_affected(b, neg, B) == [3]
+        @test b[1:2, 1:2] ≈ inv(H[1:2, 1:2])
+    end
+    # a strongly coupled parameter has no standard error either, in any units
+    Hc = [4.0 0.0 1.0; 0.0 3.0 1.0e-6; 1.0 1.0e-6 -0.5]
+    bc, negc = split(Hc)
+    @test NoLimits._wald_affected(bc, negc) == NoLimits._wald_affected(bc, negc, B) == [1, 3]
+    for s in ([1.0e6, 1.0, 1.0e-5], [1.0e-4, 1.0e5, 1.0])
+        bs, negs = split(Hc .* (s .* s'))
+        @test NoLimits._wald_affected(bs, negs) == NoLimits._wald_affected(bs, negs, B .* (s .* s')) == [1, 3]
+        @test bs .* (s .* s') ≈ bc
+    end
+    # both loadings are large but the direction (1, 1) dominates the variances
+    b2, neg2 = NoLimits._wald_bread_split([-1.0 -1.0 - 1.0e-4; -1.0 - 1.0e-4 -1.0], false, [:a, :b], falses(2))
+    @test NoLimits._wald_affected(b2, neg2) == [1, 2]
+
+    # Noise at a flat direction keeps a finite, large standard error: a collinear pair, and a
+    # log-scale coordinate (RE sd near zero) with a curvature of -1e-9.
+    Hn = [1.0 1.0 0.0; 1.0 1.0 - 1.0e-8 0.0; 0.0 0.0 2.0]
+    bn, negn = @test_logs (:warn, r"weakly identified") split(Hn)
+    @test negn === nothing
+    @test all(diag(bn)[1:2] .> 1.0e7) && bn[3, 3] ≈ 0.5
+    bl, negl = @test_logs (:warn, r"weakly identified") split([4.0 1.0 0.0; 1.0 3.0 0.0; 0.0 0.0 -1.0e-9], [false, false, true])
+    @test negl === nothing
+    @test bl[3, 3] ≈ 1.0e9 && bl[1:2, 1:2] ≈ inv([4.0 1.0; 1.0 3.0])
+end
+
+@testset "Wald result with undefined coordinates of structured blocks" begin
+    fe = @fixedEffects begin
+        a = RealNumber(0.2; calculate_se = true)
+        p = RealNumber(0.4; scale = :logit, calculate_se = true)
+        Ω = RealPSDMatrix([1.0 0.0; 0.0 0.5]; scale = :cholesky, calculate_se = true)
+        q = ProbabilityVector([0.3, 0.4, 0.3]; calculate_se = true)
+    end
+    free = NoLimits.get_names(fe)
+    nm = NoLimits._flat_names_for_free(fe, free)
+    @test nm == [:a, :p, :Ω_1_1, :Ω_2_1, :Ω_2_2, :q_1, :q_2]
+    @test NoLimits._wald_unit_free(fe, free) == [false, true, true, false, true, true, true]
+    θu = NoLimits.get_θ0_untransformed(fe)
+    θt = NoLimits.get_transform(fe)(θu)
+    itr = NoLimits.get_inverse_transform(fe)
+    # the variance of the undefined coordinates is huge: their draws must not enter
+    cov(affected) = Diagonal([j in affected ? 1.0e8 : 0.01 for j in 1:7])
+    finalize(affected; n_draws = 2000) = NoLimits._finalize_wald_uqresult(
+        fe, θt, θu, free, collect(1:7), nm, NoLimits._natural_kinds_for_free(fe, free),
+        x -> itr(ComponentArray(collect(x), getaxes(θt))), Matrix(cov(affected)), :forwarddiff, :hessian,
+        false, n_draws, 0.95, Xoshiro(1), :mle, NamedTuple(); method = NoLimits.MLE(),
+        affected = affected, neg = (; min_eig_rel = -0.5)
+    )
+    ref = finalize(Int[])
+    @test isempty(get_uq_diagnostics(ref).indefinite_parameters)
+    # transformed coordinate => natural coordinates that depend on it
+    for (aff, nat) in (
+                [1] => [:a], [2] => [:p], [3] => [:Ω_1_1, :Ω_2_1], [4] => [:Ω_2_1, :Ω_2_2],
+                [5] => [:Ω_2_2], [6] => [:q_1, :q_2, :q_3], [7] => [:q_2, :q_3],
+                collect(1:7) => [nm; :q_3],
+            ), n_draws in (1, 2000)
+        n_draws == 1 && length(aff) == 1 && continue
+        u = @test_logs (:warn, r"no Wald standard error exists") match_mode = :any finalize(aff; n_draws = n_draws)
+        for (scale, bad) in (:transformed => nm[aff], :natural => nat)
+            mask = in.(get_uq_parameter_names(u; scale = scale), Ref(bad))
+            V = get_uq_vcov(u; scale = scale)
+            iv = get_uq_intervals(u; scale = scale, as_component = false)
+            D = get_uq_draws(u; scale = scale)
+            @test isnan.(V) == (mask .| mask')
+            @test isnan.(iv.lower) == isnan.(iv.upper) == mask
+            @test isnan.(D) == repeat(mask', size(D, 1))
+            # the other coordinates are those of the full result (natural scale: sampled)
+            v, v_ref = diag(V)[.!mask], diag(get_uq_vcov(ref; scale = scale))[.!mask]
+            n_draws == 2000 && @test all(isapprox.(v, v_ref; rtol = scale == :natural ? 0.2 : 1.0e-10))
+            s = NoLimits.summarize(u; scale = scale)
+            @test any(contains("No Wald standard error"), s.notes)
+            @test occursin("NaN", sprint(show, MIME("text/plain"), s))
+        end
+        @test all(isfinite, get_uq_estimates(u; as_component = false))
+    end
 end
 
 # Issue #250 finding 7: non-finite Wald moments must not reach range/quantile/Makie.

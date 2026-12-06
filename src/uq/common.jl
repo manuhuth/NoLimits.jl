@@ -451,22 +451,24 @@ function _project_psd_covariance(
     min_used = isempty(vals) ? 0.0 : minimum(vals)
     # Clipping shrinks the variance along that direction, so never do it silently (#173),
     # and say so louder when the negative is far beyond roundoff relative to the matrix
-    # scale: that is numerical error, not a rounding repair (#306).
+    # scale: that is numerical error, not a rounding repair (#306). An indefinite Hessian does
+    # not reach this point with negative eigenvalues (`_wald_bread_split`, #602).
     scale = isempty(vals_raw) ? 0.0 : maximum(abs, vals_raw)
     min_rel = scale > 0.0 ? min_raw / scale : 0.0
-    n_clipped > 0 &&
-        @warn "Wald covariance was projected to the nearest PSD matrix: $(n_clipped) " *
-        "negative eigenvalue(s) clipped to zero (most negative $(min_raw), " *
-        "$(abs(min_rel)) of the matrix scale). " *
-        (
-        min_rel < -1.0e-8 ?
-            "That is far beyond roundoff: the estimate is not at a local minimum, or the " *
-            "Hessian is (near-)singular, so this covariance is dominated by numerical " *
-            "error and its standard errors are not usable. " :
-            "Standard errors along those directions are shrunk toward zero and understate " *
-            "the true uncertainty. "
-    ) *
-        "Prefer $(fallbacks) for those parameters." maxlog = 3
+    if n_clipped > 0
+        msg = "Wald covariance was projected to the nearest PSD matrix: $(n_clipped) " *
+            "negative eigenvalue(s) clipped to zero (most negative $(min_raw), " *
+            "$(abs(min_rel)) of the matrix scale). "
+        prefer = "Prefer $(fallbacks) for those parameters."
+        if min_rel < -1.0e-8
+            @warn msg * "That is far beyond roundoff: the Hessian is (near-)singular, so " *
+                "this covariance is dominated by numerical error and its standard errors " *
+                "are not usable. " * prefer
+        else
+            @warn msg * "Standard errors along those directions are shrunk toward zero and " *
+                "understate the true uncertainty. " * prefer maxlog = 3
+        end
+    end
     diag = (;
         vcov_projected = n_clipped > 0,
         vcov_min_eig_raw = min_raw,

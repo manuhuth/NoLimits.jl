@@ -63,6 +63,14 @@ This release changes the plotting API without deprecation paths:
 
 ### Changes
 
+- Wald `compute_uq` at an estimate whose Hessian is not positive definite returns `NaN`
+  standard errors, covariances, intervals and draws for the parameters that load on the
+  negative directions, and finite values for the others (#602). Before, the negative
+  eigenvalues of the covariance were set to zero and these parameters got standard errors
+  close to zero; with `vcov = :sandwich` there was no warning either. A warning on every
+  call names the parameters, the diagnostics list them as `indefinite_parameters`, and
+  `summarize` and `plot_uq_distributions` report them. Results at a positive definite
+  Hessian are unchanged.
 - `SAEM` with `anneal_to_fixed` on a random effect shared by several individuals (e.g. a
   site-level effect) no longer fails with a `BoundsError` in the final EBE pass (#540). The
   last E-step draws used as EBE multistart candidates are mapped onto the batches of that

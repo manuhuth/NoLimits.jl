@@ -272,7 +272,13 @@ end
     )
     @test NoLimits.get_data_model(res_nd) === nothing
     uq_nd = compute_uq(res_nd; dm = _UQE_FIXED_DM_P, n_draws = 8, rng = Random.Xoshiro(201))
-    @test get_uq_vcov(uq_nd; scale = :transformed) ≈ get_uq_vcov(uq_mle; scale = :transformed)
+    # two iterations: the Hessian is indefinite and the standard errors are NaN (#602)
+    @test get_uq_vcov(uq_nd; scale = :transformed) ≈ get_uq_vcov(uq_mle; scale = :transformed) nans = true
+    # a penalty makes it positive definite, so that finite covariances are compared
+    pen = (; penalty = (; a = 1.0e3, β = 1.0e3), n_draws = 8)
+    V_pen = get_uq_vcov(compute_uq(res_mle; pen...); scale = :transformed)
+    @test all(isfinite, V_pen)
+    @test get_uq_vcov(compute_uq(res_nd; dm = _UQE_FIXED_DM_P, pen...); scale = :transformed) ≈ V_pen
 
     # A loaded MLE fit keeps its MLE objective in identifiability_report (#491).
     path = tempname() * ".jld2"
