@@ -676,6 +676,74 @@ end
     end
 end
 
+@testset "Natural-scale UQ of structured RealLiePSDMatrix slots (#572)" begin
+    # blocks = [1, 2, 2]: slot 1 is the only dimension of its block, so its natural value
+    # Ω[1, 1] is exp of its own coordinate everywhere. Slots 2-4 are the two eigenvalues
+    # and the rotation of block 2, recomputed from the matrix.
+    model = @Model begin
+        @fixedEffects begin
+            Ω = RealLiePSDMatrix([0.5 0.0 0.0; 0.0 1.0 0.2; 0.0 0.2 0.6]; blocks = [1, 2, 2], calculate_se = true)
+        end
+        @covariates begin
+            t = Covariate()
+            z = Covariate()
+        end
+        @formulas begin
+            y ~ Normal(0.0, sqrt(Ω[1, 1] * z + Ω[2, 2] + 2 * Ω[2, 3] * t + Ω[3, 3] * t^2))
+        end
+    end
+    fe = NoLimits.get_fixed(model)
+    spec = NoLimits._spec_map(fe)[:Ω]
+    @test NoLimits._natural_kinds_for_free(fe, [:Ω]) == [:log, :lie, :lie, :lie]
+    # Also outside the chart of block 2 (eigenvalue coordinates descending, rotation
+    # beyond the cut), where slots 2-4 are not exp/identity of their coordinates.
+    for x in ([-1.0, -0.2, 0.8, -0.9], [-1.0, 0.8, -0.2, -0.9], [-1.0, -0.2, 0.8, 1.7])
+        nat = NoLimits._coords_for_param(NoLimits._liepsd_inverse_layout(x, spec.lie), spec; natural = true)
+        @test nat[1] ≈ exp(x[1]) rtol = 1.0e-12
+    end
+
+    function fit_lie(n, ω11, seed)
+        tv = [(0.0, 0.5, 1.0, 2.0)[mod1(i, 4)] for i in 1:n]
+        zv = [Float64(isodd(cld(i, 4))) for i in 1:n]
+        yv = sqrt.(ω11 .* zv .+ 1.5 .- 0.8 .* tv .+ 0.9 .* tv .^ 2) .* randn(Random.Xoshiro(seed), n)
+        dm = DataModel(model, DataFrame(ID = 1:n, t = tv, z = zv, y = yv); primary_id = :ID, time_col = :t)
+        return fit_model(dm, NoLimits.MLE())
+    end
+
+    # Wald: closed forms for slot 1 (interval exp(est ± z se), lognormal variance), for
+    # every seed.
+    res_w = fit_lie(800, 2.0, 9)
+    zq = quantile(Normal(), 0.975)
+    for seed in (1, 2)
+        uw = compute_uq(res_w; method = :wald, rng = Random.Xoshiro(seed))
+        est = get_uq_estimates(uw; scale = :transformed, as_component = false)
+        v = get_uq_vcov(uw; scale = :transformed)[1, 1]
+        iw = get_uq_intervals(uw; scale = :natural, as_component = false)
+        @test iw.lower[1] ≈ exp(est[1] - zq * sqrt(v)) rtol = 1.0e-10
+        @test iw.upper[1] ≈ exp(est[1] + zq * sqrt(v)) rtol = 1.0e-10
+        @test get_uq_vcov(uw; scale = :natural)[1, 1] ≈ expm1(v) * exp(2 * est[1] + v) rtol = 1.0e-10
+    end
+
+    # Profile with a weak Ω[1, 1] (true value 0.05), whose profile is open towards zero.
+    # The fitted region lies in the chart of block 2, where each slot is an increasing map
+    # of its own coordinate, so a natural endpoint is the image of the transformed one,
+    # also when the other side of the slot is open.
+    up = compute_uq(fit_lie(300, 0.05, 4); method = :profile, profile_ftol_abs = 1.0e-10)
+    it = get_uq_intervals(up; scale = :transformed, as_component = false)
+    ip = get_uq_intervals(up; scale = :natural, as_component = false)
+    en = get_uq_estimates(up; scale = :natural, as_component = false)
+    @test isnan(it.lower[1]) && isfinite(it.upper[1])
+    @test all(isfinite, it.lower[2:4]) && all(isfinite, it.upper[2:4])
+    for k in 1:4, (bt, bn) in ((it.lower, ip.lower), (it.upper, ip.upper))
+        if isfinite(bt[k])
+            ref = k <= 3 ? exp(bt[k]) : bt[k]
+            @test abs(bn[k] - ref) < 0.005 * abs(ref - en[k])
+        else
+            @test isnan(bn[k])
+        end
+    end
+end
+
 @testset "UQ profile for Laplace" begin
     model = @Model begin
         @covariates begin
