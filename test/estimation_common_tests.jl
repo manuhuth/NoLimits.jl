@@ -876,22 +876,40 @@ end
     )
     @test isapprox(ml_cap, get_marginal_likelihood(res_p; level = 3, serialization = _INV_SER); rtol = 1.0e-12)
     @test_throws ArgumentError get_marginal_likelihood(res_p; max_level = 0)
-    @test NoLimits._quadrature_auto_remaining(0.01, 0.1) ≈ 0.01 * 0.1 / 0.9
-    @test NoLimits._quadrature_auto_remaining(0.2, 0.1) === nothing
-    # The stopping test (#533): an algebraically converging sequence (error 0.4 / (L / 41))
-    # whose neighbouring steps are below 0.01 does not stop the multi-dimensional rule;
-    # a geometrically converging one does, once its extrapolated remaining error is small.
-    alg(L) = -90.0 - 0.4 * 41 / L
-    s1, s2 = abs(alg(41) - alg(40)), abs(alg(42) - alg(41))
-    @test s2 < 1.0e-2
-    @test !NoLimits._quadrature_auto_done(false, s2, s1, 1.0e-2)
-    @test !NoLimits._quadrature_auto_done(false, s2, NaN, 1.0e-2)   # first step
-    @test !NoLimits._quadrature_auto_done(false, 0.02, 0.01, 1.0e-2)  # steps grow
-    geo(L) = -90.0 + 0.3^L
-    @test NoLimits._quadrature_auto_done(false, abs(geo(6) - geo(5)), abs(geo(5) - geo(4)), 1.0e-2)
+    # The stopping test (#533, #595): multi-dimensional batches compare levels of the same
+    # parity and stop once that change is at most 0.01 and smaller than the previous one.
+    @test !NoLimits._quadrature_auto_done(false, 0.0109, 0.209, 1.0e-2)  # above tol
+    @test !NoLimits._quadrature_auto_done(false, 0.0076, NaN, 1.0e-2)    # first change
+    @test !NoLimits._quadrature_auto_done(false, 0.008, 0.005, 1.0e-2)   # changes grow
+    @test NoLimits._quadrature_auto_done(false, 0.008, 0.02, 1.0e-2)
     @test NoLimits._quadrature_auto_done(false, 0.0, NaN, 1.0e-2)
     @test NoLimits._quadrature_auto_done(true, 5.0e-3, NaN, 1.0e-2)
     @test !NoLimits._quadrature_auto_done(true, 2.0e-2, 1.0, 1.0e-2)
+    # changes below 1e-9 relative are rounding and count as 0
+    @test NoLimits._quadrature_auto_step(-100.0, -100.0 + 1.0e-12) == 0.0
+    @test NoLimits._quadrature_auto_step(-100.0, -100.1) ≈ 0.1
+    # The search on level errors measured in #595 (reference value -50): intercept + slope
+    # REs (odd/even pattern, stopped at level 5 with error 0.015 before) now stops at 9;
+    # the nested batch at the node budget (level 6) and the plateau of two bounded REs warn.
+    search(err, budget, start; max_level = 15) = NoLimits._quadrature_auto_search(
+        l -> -50.0 + err[l], l -> l <= budget, start, max_level, false, 1.0e-2
+    )
+    e304 = Dict(3 => -0.137, 4 => -0.0054, 5 => -0.0154, 6 => -0.0013, 7 => -0.0007, 8 => -0.0004, 9 => -0.0003)
+    v = @test_logs (:info, r"level = 9 \(levels 7 and 9 agree within 0.01, closer than levels 5 and 7") search(e304, 9, 3)
+    @test v == -50.0 + e304[9]
+    e31 = Dict(3 => -0.346, 4 => 0.0503, 5 => -0.0432, 6 => -0.0329)
+    v = @test_logs (:warn, r"budget of 10 000 nodes per batch at level 6.*between levels 5 and 6, is 0.0103 nats") search(e31, 6, 3)
+    @test v == -50.0 + e31[6]
+    eB = Dict(5 => -0.531, 6 => -0.263, 7 => -0.173, 8 => -0.166, 9 => -0.0837, 10 => -0.0867)
+    @test_logs (:warn, r"budget of 10 000 nodes per batch at level 10") search(eB, 10, 5)
+    # a single L to L + 1 step at rounding level stops (the budget allows no L + 2)
+    @test_logs (:info, r"level = 4 \(levels 3 and 4 agree") search(Dict(3 => 0.0, 4 => 1.0e-12), 4, 3)
+    # max_level = L + 1 gives a mixed-parity pair, which stops only at rounding level
+    @test_logs (:warn, r"reached max_level = 4") search(Dict(3 => 0.0, 4 => 1.0e-3), 15, 3; max_level = 4)
+    # nested linear-Gaussian batches: AGHQ is exact, so levels L and L + 2 agree to rounding
+    logs, _ = Test.collect_test_logs(() -> get_marginal_likelihood(fx_mg_laplace(); serialization = _INV_SER))
+    lv = parse.(Int, match(r"levels (\d+) and (\d+) agree", only(string(l.message) for l in logs if occursin("agree", string(l.message)))).captures)
+    @test lv[2] == lv[1] + 2
 
     # Laplace: the accessor re-solves the EB modes instead of reusing the fit's, and
     # -½logdet(-H(b*)) is not stationary in b*, so the gap tracks the mode tolerance

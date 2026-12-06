@@ -17,6 +17,12 @@ The Laplace approximation is a widely used technique for integrating out random 
   models; use [FOCEI](focei.md), [SAEM](saem.md) or [MCEM](mcem.md) instead.
   [`get_marginal_likelihood`](@ref) scales its quadrature rule by the Fisher-information
   curvature for these outcomes, and needs a higher `level` than for smooth outcomes.
+- A `Distributions.Laplace` random effect has a kink at its location, and empirical Bayes
+  modes often sit exactly there. The Laplace formula ignores the kink: its value then exceeds
+  the marginal likelihood by an amount that grows without bound as the Laplace scale goes to
+  0, and its gradient is wrong. `Laplace` and `FOCEI` fits warn and are marked as not
+  converged in this case; [`laplace_marginal`](@ref) and [`get_marginal_likelihood`](@ref)
+  warn. Use [SAEM](saem.md), [MCEM](mcem.md) or [MCMC](mcmc.md) for such models.
 
 - Random effects with bounded support (for example `Exponential`, `Uniform`, or a
   `truncated` distribution) are handled by a one-sided approximation when an EB mode lies on

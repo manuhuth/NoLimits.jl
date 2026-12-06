@@ -494,6 +494,8 @@ with `d + 1` components enters through its `d` additive-log-ratio coordinates (`
 `n_b` refer to them); `b_star` is still passed on the natural scale. For a θ-gradient of the
 marginal use [`laplace_marginal_gradient`](@ref) (the Laplace fit's analytic envelope +
 trace-estimator gradient); naive AD through the recomputed mode is not supported.
+A mode at the location of a `Distributions.Laplace` random effect, where its log density has
+a kink, gives a warning: the expansion does not hold there (see the Laplace documentation).
 For a model without random effects the population forms (here, in [`ghq_marginal`](@ref),
 [`laplace_marginal_gradient`](@ref) and `objective_and_gradient`) return the exact
 `log p(y | θ)`, the log-likelihood, and its gradient.
@@ -504,8 +506,23 @@ function laplace_marginal(
         curvature::AbstractCurvature = ExactHessianCurvature(), jitter = 1.0e-6,
         max_tries::Int = 6, adaptive::Bool = false, scale_factor = 0.0
     )
+    return _laplace_marginal_batch(
+        dm, θ, batch, b_star, true; const_cache, cache, curvature, jitter, max_tries,
+        adaptive, scale_factor
+    )
+end
+
+# `kink_check`: warn for a mode at the kink of a Laplace random effect (the population
+# forms check all batches at once).
+function _laplace_marginal_batch(
+        dm::DataModel, θ::ComponentArray, batch::REBatchInfo, b_star, kink_check::Bool;
+        const_cache::REConstantsCache, cache = nothing,
+        curvature::AbstractCurvature = ExactHessianCurvature(), jitter = 1.0e-6,
+        max_tries::Int = 6, adaptive::Bool = false, scale_factor = 0.0
+    )
     _dev_check_b(:laplace_marginal, batch, b_star)
     c = _dev_ll_cache(dm, cache, curvature)
+    kink_check && _warn_re_kink("laplace_marginal", _re_kink_count(dm, (batch,), θ, (b_star,), c))
     batch, b_star = _dev_chart(dm, batch, b_star)
     r = _edge_possible(dm) ? _edge_obj_term(
             dm, batch, θ, b_star, const_cache, c, 1;
@@ -546,12 +563,13 @@ function laplace_marginal(
     )
     T = promote_type(Float64, eltype(θ))
     isempty(infos) && return convert(T, _dev_marginal_no_re(dm, θ_re, cache))::T
+    _warn_re_kink("laplace_marginal", _re_kink_count(dm, infos, θ_re, bstars, cache))
     total = zero(T)
     for bi in eachindex(infos)
         w = _batch_weight(dm, get_inds(infos[bi]))
         iszero(w) && continue
-        lm = laplace_marginal(
-            dm, θ_re, infos[bi], bstars[bi]; const_cache = cc,
+        lm = _laplace_marginal_batch(
+            dm, θ_re, infos[bi], bstars[bi], false; const_cache = cc,
             cache = cache, curvature = curvature, jitter = jitter,
             max_tries = max_tries, adaptive = adaptive, scale_factor = scale_factor
         )
@@ -715,6 +733,10 @@ function _dev_laplace_population(
         dm, infos, θ_re, cc, cache, ebe;
         inner = inner, hessian = hess, cache_opts = LaplaceCacheOptions(0.0),
         multistart = multistart, rng = rng, serialization = serialization, hmode = curvature
+    )
+    _warn_re_kink(
+        "laplace_marginal_gradient",
+        _re_kink_count(dm, infos, θ_re, ebe.bstar_cache.b_star, cache)
     )
     if !isfinite(obj)
         @warn "laplace_marginal_gradient: the Laplace expansion is invalid at b* (-H " *
@@ -2297,9 +2319,10 @@ function laplace_marginal(
         ctx.dm, symmetrize_psd_parameters(θ, get_fixed(get_model(ctx.dm))), ctx.constants_re,
         cache, ebe_options, rng; rescue = rescue
     )
+    _warn_re_kink("laplace_marginal", _re_kink_count(ctx.dm, ctx.batch_infos, θ, bstars, cache))
     return sum(
-        _batch_weight(ctx.dm, get_inds(ctx.batch_infos[bi])) * laplace_marginal(
-                ctx.dm, θ, ctx.batch_infos[bi], bstars[bi];
+        _batch_weight(ctx.dm, get_inds(ctx.batch_infos[bi])) * _laplace_marginal_batch(
+                ctx.dm, θ, ctx.batch_infos[bi], bstars[bi], false;
                 const_cache = ctx.const_cache, cache = cache,
                 curvature = curvature, kwargs...
             )

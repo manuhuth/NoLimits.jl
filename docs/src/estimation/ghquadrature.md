@@ -38,6 +38,8 @@ Every interval support is covered, with either bound finite or infinite.
 
 Discrete distributions (`Poisson`, `Bernoulli`, etc.) are not supported and raise an error at validation time. Continuous univariate distributions whose `logpdf` calls the Rmath C library (`NoncentralT`, `NoncentralF`, `NoncentralChisq`, `NoncentralBeta`, `StudentizedRange`) are also rejected: that `logpdf` is not ForwardDiff-compatible, so no gradient-based marginal estimator (`GHQuadrature`, `Laplace`, `FOCEI`) can use them. For a `Distributions.Laplace` outcome the `GHQuadrature` fit objective scales its rule by the exact Hessian, while [`get_marginal_likelihood`](@ref) scales it by the Fisher information, so the two values can differ.
 
+A `Distributions.Laplace` random effect has a kink at its location. When empirical Bayes modes sit there (common for a small Laplace scale), the mode-centered rule is not valid: the value exceeds the marginal likelihood by an amount that grows without bound as the scale goes to 0, and the gradient is wrong. The fit then warns and is marked as not converged, and [`get_marginal_likelihood`](@ref) warns as well. Use `SAEM`, `MCEM` or `MCMC` for such models.
+
 ## Adaptive and Prior-Centered Rules
 
 On every objective evaluation, `GHQuadrature` first solves the empirical-Bayes (EB) mode of each batch with the inner optimizer (warm-started from the previous evaluation). How the nodes are then placed depends on the support of the batch's random effects.

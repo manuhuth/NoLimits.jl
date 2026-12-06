@@ -796,6 +796,12 @@ function _fit_model_scalar(
         ebe_cache, dm, batch_infos, θ_hat_u, const_cache, ll_cache,
         inner_opts.grad_tol; label = string(nameof(typeof(method)))
     )
+    # Modes at the kink of a Laplace random effect (#595).
+    _warn_re_kink(
+        string(nameof(typeof(method))),
+        _re_kink_count(dm, batch_infos, θ_hat_u, ebe_cache.bstar_cache.b_star, ll_cache);
+        fit = true
+    ) && (converged = false)
 
     rule_check = _ghq_rule_check(
         dm, batch_infos, θ_hat_u, const_cache, ll_cache, method.level,

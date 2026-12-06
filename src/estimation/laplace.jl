@@ -4625,6 +4625,12 @@ function _fit_laplace_family(
         ebe_cache, dm, batch_infos, fitted.untransformed, const_cache, ll_cache,
         inner_opts.grad_tol, string(nameof(typeof(method)))
     ) || (converged = false)
+    # Modes at the kink of a Laplace random effect (#595).
+    infeasible_fit || !_warn_re_kink(
+        string(nameof(typeof(method))),
+        _re_kink_count(dm, batch_infos, fitted.untransformed, ebe_cache.bstar_cache.b_star, ll_cache);
+        fit = true
+    ) || (converged = false)
     summary = FitSummary(
         final_obj,
         !infeasible_fit && converged,
