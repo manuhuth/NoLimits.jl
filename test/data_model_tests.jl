@@ -2150,7 +2150,7 @@ end
         )
     )
     # The listed IDs are the first ones in data order.
-    @test_logs (:warn, r"within ID s1, s2, s3, s4, s5 \(12 IDs in total\)") match_mode = :any build(
+    @test_logs (:warn, r"within ID s1, s2, s3, s4, s5\.") match_mode = :any build(
         DataFrame(
             ID = repeat(["s$i" for i in 1:12]; inner = 2), t = repeat([1.0, 0.0], 12),
             y = collect(range(0.5, 1.5; length = 24))

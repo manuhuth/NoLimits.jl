@@ -409,13 +409,11 @@ function _warn_time_layout(df, config::DataModelConfig)
         dup && push!(dups, string(id))
     end
     isempty(unsorted) ||
-        @warn "Rows are not sorted by $(config.time_col) within $(config.primary_id) $(join(string.(unsorted[1:min(end, 5)]), ", "))$(_more_ids(unsorted)). Sequential outcomes (HMMs) and dynamic covariates are interpreted in row order."
+        @warn "Rows are not sorted by $(config.time_col) within $(config.primary_id) $(join(string.(unsorted[1:min(end, 5)]), ", ")). Sequential outcomes (HMMs) and dynamic covariates are interpreted in row order."
     isempty(dups) ||
-        @warn "Duplicate $(config.time_col) values within $(config.primary_id) $(join(string.(dups[1:min(end, 5)]), ", "))$(_more_ids(dups)). Repeated timepoints are counted as independent observations in the likelihood."
+        @warn "Duplicate $(config.time_col) values within $(config.primary_id) $(join(string.(dups[1:min(end, 5)]), ", ")). Repeated timepoints are counted as independent observations in the likelihood."
     return nothing
 end
-
-_more_ids(v) = length(v) > 5 ? " ($(length(v)) IDs in total)" : ""
 
 function _group_row_indices(ids)
     out = Dict{Any, Vector{Int}}()
