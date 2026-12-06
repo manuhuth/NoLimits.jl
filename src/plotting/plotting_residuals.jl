@@ -623,7 +623,7 @@ function get_residuals(
                         dm, ind, θ, η_ind; ode_args = ode_args, ode_kwargs = ode_kwargs
                     )
                     sol_accessors_draw[d] = _sol_accessors_with_crossings(
-                        get_model(dm), sol, compiled, θ, η_ind, get_const_cov(ind)
+                        get_model(dm), sol, compiled, θ, η_ind, get_const_cov(ind); tend = last(get_tspan(ind))
                     )
                 end
             end

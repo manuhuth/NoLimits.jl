@@ -1289,27 +1289,12 @@ function _formula_time_queries(model, state_names, signal_names, cov)
     out = Tuple{Symbol, Vector{Float64}, Vector{Any}, Bool}[]
     name_set = Set{Symbol}(vcat(state_names, signal_names))
     isempty(name_set) && return out
-    ir = get_formulas_ir(model.formulas.formulas)
     known = _formula_time_known_syms(cov.constants, cov.varying, cov.dynamic)
     vc_syms = Set{Symbol}(cov.varying)
     excl = Set{Symbol}(vcat(collect(keys(get_helper_funs(model))), collect(keys(get_model_funs(model)))))
-    det_index = Dict(n => i for (i, n) in enumerate(ir.det_names))
-    deps(ex) = [d for d in _nl_collect_free_syms!(Set{Symbol}(), ex) if haskey(det_index, d)]
-    for (j, y) in enumerate(ir.obs_names)
-        ex = ir.obs_exprs[j]
-        args = _collect_known_time_args!(Any[], ex, name_set, vc_syms, known, excl)
-        heads = _formulas_collect_call_symbols(ex, Set{Symbol}())
-        seen = Set{Symbol}()
-        stack = deps(ex)
-        while !isempty(stack)
-            d = pop!(stack)
-            d in seen && continue
-            push!(seen, d)
-            dex = ir.det_exprs[det_index[d]]
-            _collect_known_time_args!(args, dex, name_set, vc_syms, known, excl)
-            _formulas_collect_call_symbols(dex, heads)
-            append!(stack, deps(dex))
-        end
+    for (y, exs, all_rows) in _outcome_exprs(get_formulas_ir(model.formulas.formulas))
+        args = Any[]
+        foreach(ex -> _collect_known_time_args!(args, ex, name_set, vc_syms, known, excl), exs)
         isempty(args) && continue
         unique!(args)
         lit = Float64[]
@@ -1318,39 +1303,88 @@ function _formula_time_queries(model, state_names, signal_names, cov)
             off = _extract_time_offset(a)
             off === nothing ? push!(other, a) : push!(lit, off)
         end
-        push!(out, (y, unique!(lit), other, !isdisjoint(heads, _SEQUENTIAL_OUTCOME_HEADS)))
+        push!(out, (y, unique!(lit), other, all_rows))
     end
     return out
 end
 
-function _has_param_time_call(ex, name_set, vc_syms, known, excl)
-    ex isa Expr || return false
+"""
+    _outcome_exprs(ir)
+
+Per outcome of the formulas: `(outcome, expressions, all_rows)`, the expressions being the
+outcome's own and those of the deterministic nodes it uses. `all_rows` marks sequential
+outcomes, whose rows without an observation also enter the likelihood.
+"""
+function _outcome_exprs(ir)
+    dets = _formulas_outcome_dets(ir)
+    return map(eachindex(ir.obs_names)) do j
+        exs = Any[ir.obs_exprs[j]; ir.det_exprs[dets[j]]]
+        heads = Set{Symbol}()
+        foreach(ex -> _formulas_collect_call_symbols(ex, heads), exs)
+        (ir.obs_names[j], exs, !isdisjoint(heads, _SEQUENTIAL_OUTCOME_HEADS))
+    end
+end
+
+# Literal offsets of the shifted dynamic-covariate calls outside guarded branches, per
+# outcome: `(outcome, covariate names, offsets, all_rows)` (see `_formulas_clamp_dyn_calls`).
+function _dyn_cov_offset_queries(ir, dynamic::Vector{Symbol})
+    out = Tuple{Symbol, Vector{Symbol}, Vector{Float64}, Bool}[]
+    for (y, exs, all_rows) in _outcome_exprs(ir)
+        names = Symbol[]
+        offs = Float64[]
+        for name in dynamic
+            o = Float64[]
+            foreach(ex -> _collect_time_offsets(ex, Set([name]), o, Ref(false); skip_guarded = true), exs)
+            filter!(!iszero, o)
+            isempty(o) || (push!(names, name); append!(offs, o))
+        end
+        isempty(offs) || push!(out, (y, names, unique!(offs), all_rows))
+    end
+    return out
+end
+
+# Per observation row, whether each outcome is scored there: observed, or sequential (#567).
+function _scored_rows(obs::NamedTuple, outcomes)
+    n = isempty(obs) ? 0 : length(first(obs))
+    names = Tuple(first.(outcomes))
+    return [
+        NamedTuple{names}(map(o -> o[2] || !_obs_is_missing(getfield(obs, o[1])[k]), Tuple(outcomes)))
+            for k in 1:n
+    ]
+end
+
+function _param_time_calls!(out, ex, name_set, vc_syms, known, excl)
+    ex isa Expr || return out
     if ex.head == :call && ex.args[1] isa Symbol && ex.args[1] in name_set && length(ex.args) == 2
         arg = ex.args[2]
         # the same selection as `_formulas_replace_state_calls`, minus the known times
         arg !== :t && (_formulas_arg_uses_time(arg) || (arg isa Symbol && arg in vc_syms)) &&
-            !_formula_time_known(arg, known, excl) && return true
+            !_formula_time_known(arg, known, excl) && push!(out, ex)
     end
-    return any(a -> _has_param_time_call(a, name_set, vc_syms, known, excl), ex.args)
+    foreach(a -> _param_time_calls!(out, a, name_set, vc_syms, known, excl), ex.args)
+    return out
 end
 
 """
-    _has_param_time_queries(model) -> Bool
+    _param_time_calls(model) -> Vector{Expr}
 
-Whether `@formulas` call a DE state or signal at a time that depends on parameters
+The `@formulas` calls of a DE state or signal at a time that depends on parameters
 (`x(t + τ)`), which `DataModel` cannot check or include in the integration span.
 """
-function _has_param_time_queries(model)
+function _param_time_calls(model)
+    out = Expr[]
     de = get_de(model)
-    de === nothing && return false
+    de === nothing && return out
     name_set = Set{Symbol}(vcat(get_de_states(de), get_de_signals(de)))
     cov = get_covariates(model)
     known = _formula_time_known_syms(cov.constants, cov.varying, cov.dynamic)
     excl = Set{Symbol}(vcat(collect(keys(get_helper_funs(model))), collect(keys(get_model_funs(model)))))
     ir = get_formulas_ir(model.formulas.formulas)
     vc_syms = Set{Symbol}(cov.varying)
-    return any(ex -> _has_param_time_call(ex, name_set, vc_syms, known, excl), vcat(ir.det_exprs, ir.obs_exprs))
+    foreach(ex -> _param_time_calls!(out, ex, name_set, vc_syms, known, excl), vcat(ir.det_exprs, ir.obs_exprs))
+    return unique!(out)
 end
+_has_param_time_queries(model) = !isempty(_param_time_calls(model))
 
 # Value of a time argument accepted by `_formula_time_known` on one row.
 function _formula_time_value(ex, vrow::NamedTuple, const_cov::NamedTuple)
@@ -2111,19 +2145,13 @@ function DataModel(
     # Formula calls of dynamic covariates at shifted times (`w(t + c)`) must stay
     # inside the covariate support as well. Guarded calls (`t >= 1 ? w(t - 1) : ...`)
     # are skipped: they need not run on every row.
-    fdyn_off = Float64[]
-    fdyn_names = Symbol[]
+    # Checked per outcome on the rows where it is scored; on the other rows the formulas
+    # clamp the time into the support (#567).
     fir = model.formulas.formulas.ir
-    for name in cov.dynamic
-        offs = Float64[]
-        for ex in vcat(fir.det_exprs, fir.obs_exprs)
-            _collect_time_offsets(ex, Set([name]), offs, Ref(false); skip_guarded = true)
-        end
-        filter!(!iszero, unique!(offs))
-        isempty(offs) && continue
-        push!(fdyn_names, name)
-        append!(fdyn_off, offs)
-    end
+    fdyn_q = _dyn_cov_offset_queries(fir, cov.dynamic)
+    # Per-row scored flags for parameter-dependent formula times (`_de_query_param`).
+    scored_outcomes = _has_param_time_queries(model) ?
+        [(y, all_rows) for (y, _, all_rows) in _outcome_exprs(fir)] : nothing
     off_min = isempty(time_offsets) ? 0.0 : minimum(time_offsets)
     off_max = isempty(time_offsets) ? 0.0 : maximum(time_offsets)
     tqueries = _formula_time_queries(model, state_names, signal_names, cov)
@@ -2146,6 +2174,8 @@ function DataModel(
         obs_groups[i] = obs_rows
         obs = _build_obs(df, rows, obs_rows, obs_cols)
         vary = _build_vary_cov(cov, df, rows, obs_rows, time_col, include_t)
+        scored_outcomes === nothing ||
+            (vary = merge(vary, NamedTuple{(_SCORED_KEY,)}((_scored_rows(obs, scored_outcomes),))))
         dyn = _build_dyn_cov(cov, df, rows, time_col)
         series = IndividualSeries(obs, vary, dyn)
         const_cov = _build_const_cov(cov, df, rows)
@@ -2189,12 +2219,17 @@ function DataModel(
         if !isempty(de_dyn) && tspan[2] > maximum(tvals)
             error("Formulas request times later than the dynamic covariate support for individual $(keys_sorted[i]): the integration span ends at t=$(tspan[2]) (largest formula time offset $(off_max)), but the dynamic covariate(s) $(join(de_dyn, ", ")) used in @DifferentialEquation are only supported on [$(minimum(tvals)), $(maximum(tvals))] and cannot be extrapolated. Add covariate rows covering t=$(tspan[2]), or change the formula offset so that the integration ends at or before $(maximum(tvals)).")
         end
-        if !isempty(fdyn_off) && !isempty(obs_rows)
+        if !isempty(fdyn_q) && !isempty(obs_rows)
             tobs_f = _get_col(df, time_col)[obs_rows]
-            lo_f = minimum(tobs_f) + minimum(fdyn_off)
-            hi_f = maximum(tobs_f) + maximum(fdyn_off)
-            if lo_f < minimum(tvals) || hi_f > maximum(tvals)
-                error("Formulas request the dynamic covariate(s) $(join(fdyn_names, ", ")) at shifted times outside their support for individual $(keys_sorted[i]): the shifted calls reach [$(min(lo_f, minimum(tobs_f))), $(max(hi_f, maximum(tobs_f)))], but the covariates are only supported on [$(minimum(tvals)), $(maximum(tvals))] and cannot be extrapolated. Add covariate rows covering these times, or change the time shift in @formulas.")
+            for (y, names, offs, all_rows) in fdyn_q
+                ycol = _get_col(df, y)
+                ks = [k for k in eachindex(obs_rows) if all_rows || !ismissing(ycol[obs_rows[k]])]
+                isempty(ks) && continue
+                lo_f = minimum(tobs_f[ks]) + minimum(offs)
+                hi_f = maximum(tobs_f[ks]) + maximum(offs)
+                if lo_f < minimum(tvals) || hi_f > maximum(tvals)
+                    error("Formulas request the dynamic covariate(s) $(join(names, ", ")) at shifted times outside their support for individual $(keys_sorted[i]): on the rows where outcome $(y) is observed the shifted calls reach [$(lo_f), $(hi_f)], but the covariates are only supported on [$(minimum(tvals)), $(maximum(tvals))] and cannot be extrapolated. Add covariate rows covering these times, or change the time shift in @formulas.")
+                end
             end
         end
         # Every dynamic-covariate knot is a kink (linear) or jump (constant) in the DE

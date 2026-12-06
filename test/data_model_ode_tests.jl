@@ -302,6 +302,24 @@ end
         @test f(v0) ≈ ll_an(v0) rtol = 1.0e-7
         @test ForwardDiff.gradient(f, v0) ≈ g_an rtol = 1.0e-6
         @test ForwardDiff.derivative(τ -> f([0.5, τ, 0.2]), 0.3) ≈ g_an[2] rtol = 1.0e-6
+        # Rows where `y` is missing are not scored (#567): there a parameter time outside
+        # the span is clamped (t = 0, 0.2 before the start; t = 6 after the end with a lead),
+        # as a known time is (#512). On an observed row it still scores -Inf.
+        df_m = DataFrame(
+            ID = 1, t = [0.0, 0.2, tt..., 6.0], y = Union{Missing, Float64}[missing, missing, yy..., missing]
+        )
+        dm_m = DataModel(m, df_m; primary_id = :ID, time_col = :t)
+        f_m = v -> NoLimits.loglikelihood(dm_m, ComponentArray(v, getaxes(θl)), ComponentArray())
+        @test f_m(v0) ≈ ll_an(v0) rtol = 1.0e-7
+        @test ForwardDiff.gradient(f_m, v0) ≈ g_an rtol = 1.0e-6
+        @test f_m([0.5, -0.5, 0.2]) ≈ ll_an([0.5, -0.5, 0.2]) rtol = 1.0e-7
+        @test f_m([0.5, 0.6, 0.2]) == -Inf
+        sim_m = simulate_data(dm_m; replace_missings = true, noise = false)
+        @test sim_m.y[1:2] == [5.0, 5.0]
+        @test sim_m.y[end] ≈ 5.0 * exp(-0.5 * 5.7) rtol = 1.0e-6
+        r_m = get_residuals(dm_m; residuals = [:raw])
+        @test r_m.fitted[r_m.time .<= 0.2] == [5.0, 5.0]
+        @test r_m.fitted[r_m.time .== 2.0] ≈ [5.0 * exp(-0.5 * 1.7)] rtol = 1.0e-6
         # The dense plotting grid starts at t0 = 0, before t0 + τ: there the lagged time is
         # clamped to the start and the curve reads the initial state.
         curve = NoLimits._fit_curve_from_cache(

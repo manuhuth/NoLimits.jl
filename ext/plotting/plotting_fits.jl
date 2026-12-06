@@ -599,7 +599,7 @@ function plot_fits(
                 if get_de(get_model(dm)) !== nothing
                     sol, compiled = _solve_dense_individual(dm, ind, θ, η_ind)
                     sol_accessors = _sol_accessors_with_crossings(
-                        get_model(dm), sol, compiled, θ, η_ind, get_const_cov(ind)
+                        get_model(dm), sol, compiled, θ, η_ind, get_const_cov(ind); tend = last(get_tspan(ind))
                     )
                 end
                 if use_dense
@@ -689,7 +689,7 @@ function plot_fits(
                     )
                 )
                 sol_accessors = _sol_accessors_with_crossings(
-                    get_model(dm), sol, compiled, θ, η_ind, get_const_cov(ind)
+                    get_model(dm), sol, compiled, θ, η_ind, get_const_cov(ind); tend = last(get_tspan(ind))
                 )
             end
 

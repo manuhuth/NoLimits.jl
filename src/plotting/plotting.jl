@@ -496,7 +496,7 @@ function _solve_dense_individual(
     # A parameter-dependent formula time (`x(t + τ)`) past the span end would raise a
     # DomainError on the dense grid; solve up to the end it needs instead (#533).
     _needs_offset_probe(get_model(dm)) || return sol, compiled
-    acc = _sol_accessors_with_crossings(get_model(dm), sol, compiled, θ, η_ind, get_const_cov(ind))
+    acc = _sol_accessors_with_crossings(get_model(dm), sol, compiled, θ, η_ind, get_const_cov(ind); tend = last(get_tspan(ind)))
     t1 = _formula_offset_end(dm, ind, θ, η_ind, acc)
     t1 === nothing && return sol, compiled
     tspan = promote(first(get_tspan(ind)), t1)
@@ -580,7 +580,7 @@ function _sol_accessors_from_cached(dm::DataModel, ind::Individual, sol, θ, η_
         )
     )
     return _sol_accessors_with_crossings(
-        get_model(dm), sol, compiled, θ, η_ind, get_const_cov(ind)
+        get_model(dm), sol, compiled, θ, η_ind, get_const_cov(ind); tend = last(get_tspan(ind))
     )
 end
 
@@ -1504,7 +1504,7 @@ function _fill_plot_cache(
             rowwise_re = _needs_rowwise_random_effects(dm, i; obs_only = true)
             sol_accessors = get_de(get_model(dm)) === nothing ? nothing :
                 _sol_accessors_with_crossings(
-                    get_model(dm), sols[i], compiled_cache[i], θ, η_ind, get_const_cov(ind)
+                    get_model(dm), sols[i], compiled_cache[i], θ, η_ind, get_const_cov(ind); tend = last(get_tspan(ind))
                 )
             dists_i = Vector{NamedTuple}(undef, length(obs_rows))
             hmm_priors = Dict{Symbol, Any}()

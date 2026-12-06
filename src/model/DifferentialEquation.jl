@@ -197,7 +197,7 @@ _de_start_time(sol::SciMLBase.AbstractODESolution) = first(sol.prob.tspan)
 _de_start_time(sol) = nothing
 @noinline _de_before_start(t, t0) = throw(
     DomainError(
-        t, "A formula requests the ODE solution at t = $(t), before the start of the integration at t = $(t0). A time offset that depends on parameters must keep the formula times inside the integration span."
+        t, "A formula requests the ODE solution at t = $(t), before the start of the integration at t = $(t0). A time offset that depends on parameters must keep the formula times of observed outcomes inside the integration span."
     )
 )
 
@@ -214,7 +214,7 @@ _de_end_time(sol::SciMLBase.AbstractODESolution) = last(sol.prob.tspan)
 _de_end_time(sol) = nothing
 @noinline _de_after_end(t, t1) = throw(
     DomainError(
-        t, "A formula requests the ODE solution at t = $(t), after the end of the integration at t = $(t1). A time offset that depends on parameters must keep the formula times inside the integration span."
+        t, "A formula requests the ODE solution at t = $(t), after the end of the integration at t = $(t1). A time offset that depends on parameters must keep the formula times of observed outcomes inside the integration span."
     )
 )
 
@@ -232,6 +232,26 @@ _de_end_time(sol) = nothing
     t1 !== nothing && _primal(t) > t1 && return oftype(t, _primal(t1))
     return t
 end
+
+# Parameter-dependent formula times (`x(t - τ)`) cannot be checked when the DataModel is
+# built. On rows where one of the outcomes `Y` that use the call is scored they keep the
+# DomainError (-Inf score); on the other rows they are clamped like known times (#567).
+# `DataModel` stores the per-row flags under `_SCORED_KEY` in the varying covariates; rows
+# without them (dense grids) count as scored.
+const _SCORED_KEY = Symbol("#scored")
+@inline _de_query_param(acc, t, vrow, ::Val{Y}) where {Y} =
+    _row_scored(vrow, Y) ? acc(t) : _de_query_clamped(acc, t)
+@inline function _row_scored(vrow::NamedTuple{N}, Y) where {N}
+    _SCORED_KEY in N || return true
+    flags = getfield(vrow, _SCORED_KEY)
+    return any(y -> getfield(flags, y), Y)
+end
+@inline _row_scored(vrow, Y) = true
+
+# Shifted dynamic-covariate call (see `_formulas_clamp_dyn_calls`): the time is clamped into
+# the interpolant's support.
+@inline _dyn_query_clamped(f, t) =
+    hasproperty(f, :t) ? f(clamp(t, first(f.t), last(f.t))) : f(t)
 
 @inline (a::DEStateAccessor)(t) = _de_state_at(a.sol, a.idx, t)
 

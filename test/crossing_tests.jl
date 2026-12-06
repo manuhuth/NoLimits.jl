@@ -56,7 +56,7 @@ end
     accs = map(1:2) do i
         ind = dm.individuals[i]
         sol, comp = NoLimits._solve_dense_individual(dm, ind, θ, ηz[i])
-        NoLimits._sol_accessors_with_crossings(dm.model, sol, comp, θ, ηz[i], ind.const_cov)
+        NoLimits._sol_accessors_with_crossings(dm.model, sol, comp, θ, ηz[i], ind.const_cov; tend = last(ind.tspan))
     end
 
     # ind 1 crosses at t = level = 1 → rootvalue 0
@@ -123,7 +123,7 @@ end
     η = ComponentArray(NamedTuple())
     ind = dm.individuals[1]
     sol, comp = NoLimits._solve_dense_individual(dm, ind, θ, η)
-    acc = NoLimits._sol_accessors_with_crossings(dm.model, sol, comp, θ, η, ind.const_cov)
+    acc = NoLimits._sol_accessors_with_crossings(dm.model, sol, comp, θ, η, ind.const_cov; tend = last(ind.tspan))
     @test acc.rv == 0.0
     @test isapprox(acc.rv2, rv2_ref; atol = 1.0e-5)
     @test acc.tc2 == 0.2
@@ -160,7 +160,7 @@ end
     acc_ll = NoLimits._ll_solve_de(dm, 1, θ, ηz[1], cache, pre)
     sol, comp = NoLimits._solve_dense_individual(dm, ind, θ, ηz[1])
     acc_pl = NoLimits._sol_accessors_with_crossings(
-        dm.model, sol, comp, θ, ηz[1], ind.const_cov
+        dm.model, sol, comp, θ, ηz[1], ind.const_cov; tend = last(ind.tspan)
     )
     @test isapprox(acc_ll.tc, 0.5; atol = 1.0e-6)
     @test isapprox(acc_pl.tc, 0.5; atol = 1.0e-6)
@@ -263,7 +263,7 @@ end
     η = ComponentArray(NamedTuple())
     ind = dm.individuals[1]
     sol, comp = NoLimits._solve_dense_individual(dm, ind, θ, η)
-    acc = NoLimits._sol_accessors_with_crossings(dm.model, sol, comp, θ, η, ind.const_cov)
+    acc = NoLimits._sol_accessors_with_crossings(dm.model, sol, comp, θ, η, ind.const_cov; tend = last(ind.tspan))
     @test maximum(u[2] for u in sol.u) < θ.level
     @test 0.07 < acc.tc2 < 0.14
     tr = get_transform(dm.model.fixed.fixed)
@@ -294,7 +294,7 @@ end
         pre = NoLimits.calculate_prede(dm.model, θ0, ηz[1], ind.const_cov)
         acc_ll = NoLimits._ll_solve_de(dm, 1, θ0, ηz[1], cache, pre)
         sol, comp = NoLimits._solve_dense_individual(dm, ind, θ0, ηz[1])
-        acc_pl = NoLimits._sol_accessors_with_crossings(dm.model, sol, comp, θ0, ηz[1], ind.const_cov)
+        acc_pl = NoLimits._sol_accessors_with_crossings(dm.model, sol, comp, θ0, ηz[1], ind.const_cov; tend = last(ind.tspan))
         @test acc_ll.tc == 0.0 && acc_pl.tc == 0.0
         @test acc_ll.rv == 0.0 && acc_pl.rv == 0.0
     end
@@ -304,11 +304,68 @@ end
         acc_ll = NoLimits._ll_solve_de(dm, i, θ, ηz[i], cache, pre)
         sol, comp = NoLimits._solve_dense_individual(dm, ind, θ, ηz[i])
         acc_pl = NoLimits._sol_accessors_with_crossings(
-            dm.model, sol, comp, θ, ηz[i], ind.const_cov
+            dm.model, sol, comp, θ, ηz[i], ind.const_cov; tend = last(ind.tspan)
         )
         @test isapprox(acc_ll.tc, acc_pl.tc; atol = 1.0e-6)
         @test isapprox(acc_ll.rv, acc_pl.rv; atol = 1.0e-6)
     end
+end
+
+# A parameter lead x(t + τ) past the span end: output paths solve up to the time it needs,
+# crossing nodes keep the horizon min(tmax, span end) of the likelihood (#567). x(t) = t, span
+# (0, 3), level 3.5: crossed at 3.5 only in the extended solve, so tc = tmax, rv = x(3) - 3.5.
+@testset "crossing nodes keep their horizon in extended output solves" begin
+    m = @Model begin
+        @fixedEffects begin
+            k = RealNumber(1.0)
+            τ = RealNumber(0.75)
+            σ = RealNumber(0.2, scale = :log)
+            level = RealNumber(3.5)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @preDifferentialEquation begin
+            thr = level
+        end
+        @DifferentialEquation begin
+            D(x) ~ k
+        end
+        @initialDE begin
+            x = 0.0
+        end
+        @formulas begin
+            tc = crossing_time(:x, :thr; tmax = 4.5)
+            rv = crossing_rootval(:x, :thr)
+            y ~ Normal(x(t + τ), σ)
+            zt ~ Normal(tc, 0.5)
+            rz ~ Normal(rv, 0.5)
+        end
+    end
+    tt = [0.0, 1.0, 2.0, 3.0]
+    df = DataFrame(
+        ID = 1, t = tt, y = tt .+ 0.75,
+        zt = [missing, missing, missing, 4.5], rz = [missing, missing, missing, -0.5]
+    )
+    dm = DataModel(m, df; primary_id = :ID, time_col = :t)
+    θ = get_θ0_untransformed(dm.model.fixed.fixed)
+    η = ComponentArray(NamedTuple())
+    ind = dm.individuals[1]
+    @test ind.tspan == (0.0, 3.0)
+    acc_ll = NoLimits._ll_solve_de(dm, 1, θ, η, NoLimits._build_ll_cache_single(dm), NoLimits.calculate_prede(dm.model, θ, η, ind.const_cov))
+    @test acc_ll.tc == 4.5
+    @test acc_ll.rv ≈ -0.5 atol = 1.0e-8
+    sol, comp = NoLimits._solve_dense_individual(dm, ind, θ, η)
+    @test last(sol.prob.tspan) >= 3.75
+    acc = NoLimits._sol_accessors_with_crossings(dm.model, sol, comp, θ, η, ind.const_cov; tend = last(ind.tspan))
+    @test acc.tc == 4.5
+    @test acc.rv ≈ -0.5 atol = 1.0e-8
+    sim = simulate_data(dm; noise = false)
+    @test sim.y ≈ tt .+ 0.75 rtol = 1.0e-8
+    @test sim.zt[4] == 4.5
+    @test sim.rz[4] ≈ -0.5 atol = 1.0e-8
+    r = get_residuals(dm; residuals = [:raw])
+    @test r.fitted[r.observable .== :y] ≈ tt .+ 0.75 rtol = 1.0e-8
 end
 
 @testset "crossing symbols are validated at build time" begin

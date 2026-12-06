@@ -69,7 +69,7 @@ end
 # times stay clamped.
 function _needs_offset_probe(model)
     de = get_de(model)
-    (de === nothing || !isempty(get_formulas_crossings(model.formulas.formulas))) && return false
+    de === nothing && return false
     _has_param_time_queries(model) && return true
     cov = get_covariates(model)
     isdisjoint(cov.dynamic, get_de_meta(de).fun_syms) || return false
@@ -84,8 +84,8 @@ End time that the formula times of `ind` need outside the likelihood: parameter-
 times (`x(t + τ)`, #533) and known times on rows whose outcome is missing (#567). The
 formulas are evaluated on the observation rows with recording accessors, and the largest offset of a requested time over its row time is added to the end
 of the span, so a dense grid up to that end stays inside the solve. `nothing` when the span
-suffices, the model has no such times or has crossings (whose horizon is the span end), or
-no solution has an end (closed form).
+suffices, the model has no such times, or no solution has an end (closed form). Crossing
+nodes keep the horizon of the span end (`_sol_accessors_with_crossings`).
 """
 function _formula_offset_end(dm::DataModel, ind::Individual, θ, η, acc)
     acc isa NamedTuple || return nothing
@@ -203,7 +203,7 @@ function _simulate_sol_accessors(dm::DataModel, idx::Int, θ, η; tspan = nothin
             _solve_with_fallback(prob, alg, solver_cfg.fallback_alg, solver_cfg.args, reset!; sc..., solve_kwargs..., callback = cb)
     end
     _nan_if_failed!(sol, idx)
-    return _sim_acc_extended(dm, idx, θ, η, tspan, _sol_accessors_with_crossings(model, sol, compiled, θ, η, const_cov))
+    return _sim_acc_extended(dm, idx, θ, η, tspan, _sol_accessors_with_crossings(model, sol, compiled, θ, η, const_cov; tend = last(get_tspan(ind))))
 end
 
 # Shared per-(i, row, col) simulation body for both individual simulators. `check_df`
