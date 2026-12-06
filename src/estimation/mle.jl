@@ -118,8 +118,8 @@ _ad_serialization(adtype, serialization) =
 
 # Bare `AutoEnzyme()` gets runtime activity (and `Duplicated` where the objective captures
 # mutable caches); the conversion lives in NoLimitsEnzymeCoreExt (#432). `differentiates =
-# false` marks methods that never differentiate with `adtype` (Laplace, FOCEI) or reject
-# `AutoEnzyme()` at fit time with their own message (GHQuadrature, numeric SAEM M-step).
+# false` marks methods that never differentiate with `adtype` (Laplace, FOCEI), only in a
+# numeric M-step (MCEM, SAEM; checked there) or reject `AutoEnzyme()` at fit (GHQuadrature).
 function _normalize_adtype(adtype; duplicated::Bool = false, differentiates::Bool = true)
     adtype isa Optimization.AbstractADType || throw(
         ArgumentError(
@@ -130,15 +130,18 @@ function _normalize_adtype(adtype; duplicated::Bool = false, differentiates::Boo
 end
 function _normalize_adtype(adtype::Optimization.AutoEnzyme; duplicated::Bool = false, differentiates::Bool = true)
     _require_ext(:NoLimitsEnzymeCoreExt, :Enzyme, "`adtype = AutoEnzyme()`")
-    # EnzymeCore (the trigger above) is loaded by other dependencies; the gradient needs the
-    # DifferentiationInterface backend, which only Enzyme itself loads (#548).
-    differentiates && _require_ext(
-        :DifferentiationInterfaceEnzymeExt, :Enzyme, "`adtype = AutoEnzyme()`";
-        mod = Optimization.OptimizationBase.DifferentiationInterface
-    )
+    differentiates && _require_enzyme_backend(adtype)
     return _normalize_enzyme_adtype(adtype, duplicated)
 end
 function _normalize_enzyme_adtype end
+
+# EnzymeCore (the NoLimitsEnzymeCoreExt trigger) is loaded by other dependencies; the gradient
+# needs DifferentiationInterface's Enzyme backend, which only Enzyme itself loads (#548).
+_require_enzyme_backend(adtype) = nothing
+_require_enzyme_backend(::Optimization.AutoEnzyme) = _require_ext(
+    :DifferentiationInterfaceEnzymeExt, :Enzyme, "`adtype = AutoEnzyme()`";
+    mod = Optimization.OptimizationBase.DifferentiationInterface
+)
 
 function _fit_no_re(
         dm::DataModel, method;

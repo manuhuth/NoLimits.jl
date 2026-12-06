@@ -329,7 +329,10 @@ end
 (o::_MStepTypedObjective)(z, p) = o.f(z, p)
 
 _mstep_plain_optf(obj, adtype::Optimization.AutoForwardDiff) = OptimizationFunction(obj, adtype)
-_mstep_plain_optf(obj, adtype) = OptimizationFunction(_MStepTypedObjective(obj), adtype)
+function _mstep_plain_optf(obj, adtype)
+    _require_enzyme_backend(adtype)
+    return OptimizationFunction(_MStepTypedObjective(obj), adtype)
+end
 
 # The M-step objectives cache their last Float64 value. Only safe where a Float64 call is
 # never differentiated: a backend tracing the primal call (Enzyme) would get a constant.
