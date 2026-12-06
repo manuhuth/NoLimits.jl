@@ -722,6 +722,33 @@ end
     @test res isa FitResult
 end
 
+@testset "SAEM anneal_to_fixed with user-pinned levels of the annealed RE (#578)" begin
+    dm = fx_mg_dm()
+    anneal = NoLimits.SAEM(;
+        louis_draws = 50, sampler = MH(),
+        turing_kwargs = (n_samples = 2, n_adapt = 2, progress = false),
+        anneal_to_fixed = (:η_site,), SAEM_FAST...
+    )
+    res = fit_model(dm, anneal)
+    # one annealed level pinned by the user: the other levels keep the prior mean
+    pinA = (; η_site = (; A = 0.3))
+    resA = fit_model(dm, anneal; constants_re = pinA)
+    for re_site in (
+            NoLimits.get_random_effects(dm, resA).η_site,
+            NoLimits.get_random_effects(dm, res; constants_re = pinA).η_site,
+        )
+        site = Dict(string.(re_site.SITE) .=> re_site.η_site_1)
+        @test site["A"] == 0.3 && site["B"] == 0.0
+    end
+
+    # the level = :auto search uses the evaluated layout (annealed levels pinned): scalar
+    # batches, so it compares level L with 2L + 1
+    logs, _ = Test.collect_test_logs(() -> NoLimits.get_marginal_likelihood(dm, res))
+    msg = only(string(l.message) for l in logs if occursin("agree", string(l.message)))
+    lv = parse.(Int, match(r"levels (\d+) and (\d+) agree", msg).captures)
+    @test lv[2] == 2 * lv[1] + 1
+end
+
 @testset "SAEM threaded updates" begin
     dm = _SAEM_DM_M
     res = fit_model(

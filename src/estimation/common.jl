@@ -3684,7 +3684,13 @@ const _QUAD_AUTO_MAX_LEVEL_SCALAR = 255
 const _QUAD_AUTO_MAX_LEVEL_MULTI = 15
 
 function _quadrature_auto_level(dm::DataModel, res::FitResult, kw; tol = 1.0e-2, max_level = nothing)
-    _, batch_infos, _ = _build_re_batch_infos(dm, _res_constants_re(res, kw.constants_re))
+    cre = _res_constants_re(res, kw.constants_re)
+    # the same layout as the evaluation, with the annealed SAEM levels pinned (#578)
+    if get_result(res) isa SAEMResult && hasproperty(res.result.notes, :anneal_to_fixed)
+        θu = _symmetrize_psd_params(get_params(res; scale = :untransformed), get_fixed(get_model(dm)))
+        cre = _saem_anneal_constants_re(dm, θu, res.result.notes.anneal_to_fixed, cre)
+    end
+    _, batch_infos, _ = _build_re_batch_infos(dm, cre)
     infos = [info for info in batch_infos if get_n_b(info) > 0]
     fit_lvl = get_result(res) isa GHQuadratureResult ? _ghq_fit_level(res) : :auto
     lvl = fit_lvl isa Integer ? Int(fit_lvl) :

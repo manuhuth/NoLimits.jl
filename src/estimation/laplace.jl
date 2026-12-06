@@ -199,7 +199,7 @@ end
 
 # For each annealed RE, compute the prior-distribution mean per group level at
 # the final θu, and pin those levels via constants_re so the EBE optimizer
-# excludes them entirely.  User-supplied constants_re entries take precedence.
+# excludes them entirely.  Levels the user pins in constants_re keep the user value.
 function _saem_anneal_constants_re(
         dm::DataModel,
         θu::ComponentArray,
@@ -233,8 +233,14 @@ function _saem_anneal_constants_re(
     pairs = Pair{Symbol, Any}[k => v for (k, v) in Base.pairs(constants_re)]
     for name in anneal_names
         sym = Symbol(name)
-        haskey(constants_re, sym) && continue   # user-supplied wins
-        push!(pairs, sym => level_means[sym])
+        i = findfirst(p -> first(p) === sym, pairs)
+        if i === nothing
+            push!(pairs, sym => level_means[sym])
+        else
+            # user-pinned levels win; the other levels keep their mean (#578)
+            user = _normalize_constants_re(dm, NamedTuple{(sym,)}((last(pairs[i]),)))
+            pairs[i] = sym => merge(level_means[sym], getfield(user, sym))
+        end
     end
     return NamedTuple(pairs)
 end
