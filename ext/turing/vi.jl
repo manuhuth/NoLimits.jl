@@ -72,7 +72,8 @@ function _vi_coord_names(varinfo, θ0_u::ComponentArray)
         n = length(DynamicPPL.getindex_internal(varinfo, vn))
         sym = Symbol(base)
         val = hasproperty(θ0_u, sym) ? getproperty(θ0_u, sym) : nothing
-        if n == 1
+        # A length-1 array block still gets an index, as in MCMC chains.
+        if n == 1 && !(val isa AbstractArray)
             push!(names, sym)
         elseif val isa AbstractArray && length(val) == n
             for idx in CartesianIndices(val)
