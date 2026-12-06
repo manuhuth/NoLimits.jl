@@ -150,6 +150,15 @@ import Turing   # MCMC/VI need the Turing extension loaded (#36)
         @test sim[1, :y] isa AbstractVector
         @test length(sim[1, :y]) == 2
 
+        # A partially observed cell keeps its missing component (#575).
+        df_p = copy(df_out)
+        df_p.y = Any[c for c in df_out.y]
+        df_p.y[1] = [df_out.y[1][1], missing]
+        sim_p = simulate_data(DataModel(fx_out, df_p; primary_id = :ID, time_col = :t); rng = Xoshiro(2))
+        @test ismissing(sim_p.y[1][2]) && !ismissing(sim_p.y[1][1])
+        @test sim_p.y[1][1] == sim.y[1][1]
+        @test all(c -> !any(ismissing, c), sim_p.y[2:end])
+
         # Multivariate residual schema (#240 group 3): vector cells per component,
         # scalar joint logscore, and prediction modes that keep the components.
         resid = NoLimits.get_residuals(res)

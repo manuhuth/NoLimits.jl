@@ -267,14 +267,16 @@ function _simulate_obs_rows!(
             if val isa Number && (isnan(val) || isinf(val))
                 _warn_bad_value(dm, row, col, dist, val)
             end
-            !replace_missings && _is_hmm_dist(dist) && (val = _keep_missing_components(val, check_df[row, col]))
+            !replace_missings && (val = _keep_missing_components(val, check_df[row, col]))
             store(col, i, row, val)
         end
     end
     return nothing
 end
 
-# The likelihood of a multivariate HMM marginalises over missing components (#575).
+# Missing components of a partially observed vector cell stay missing (#575). The
+# multivariate HMM likelihood marginalises over them; MvNormal and SklarDist outcomes
+# reject such cells (#249), as they reject the input.
 function _keep_missing_components(val, cell)
     (val isa AbstractVector && cell isa AbstractVector && length(val) == length(cell) && any(ismissing, cell)) ||
         return val
@@ -533,7 +535,7 @@ are left unchanged.
 # Keyword Arguments
 - `rng::AbstractRNG = Random.default_rng()`: random-number generator.
 - `replace_missings::Bool = false`: if `true`, fill `missing` observation entries with
-  simulated values; otherwise leave them as `missing`. For multivariate HMM outcomes this
+  simulated values; otherwise leave them as `missing`. For vector-valued outcomes this
   also applies to the missing components of a partially observed vector.
 - `serialization::SciMLBase.EnsembleAlgorithm = EnsembleSerial()`: parallelisation
   strategy (e.g. `EnsembleThreads()`). The `serialization` stored in the `DataModel` is
