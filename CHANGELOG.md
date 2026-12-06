@@ -603,6 +603,11 @@ This release changes the plotting API without deprecation paths:
   can be estimated, and warn when a zero plug-in is chosen at the start. `Pooled` with a
   scalar `LogitNormal` keeps the median, which the documentation now states.
 
+- `MCMC` with NUTS, HMC or another sampler that works in the unconstrained space raises an
+  `ArgumentError` for a `theta_0_untransformed` value on a bound of its prior support
+  (#605). It names the parameter, the value and the bound; before, Turing failed with
+  "failed to find valid initial parameters". `MH()` still accepts such a start.
+
 - `MCMC`, `VI` and `:mcmc_refit` restrict the rotation coefficients of a structured
   `RealLiePSDMatrix` to a bounded domain (#561). The matrix is periodic in them, so the
   sampled density in the free coordinates had no finite normalizing constant: NUTS ran

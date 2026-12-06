@@ -7,6 +7,7 @@ using LinearAlgebra
 using Turing
 using MCMCChains
 using Lux
+using OptimizationNLopt: NLopt
 using Random
 using SciMLBase
 
@@ -543,6 +544,39 @@ end
     end
     @test err isa ArgumentError
     @test occursin("theta_0_untransformed.priors", sprint(showerror, err))
+
+    # On a closed edge the linked value is infinite: an ArgumentError for samplers in the
+    # unconstrained space, while MH runs (#605).
+    run1(sampler, θ) = fit_model(
+        d, NoLimits.MCMC(; sampler = sampler, turing_kwargs = (n_samples = 5, n_adapt = 5, progress = false));
+        theta_0_untransformed = θ, rng = MersenneTwister(1)
+    )
+    for (v, bound) in ((1.0, "upper bound 1.0"), (-1.0, "lower bound -1.0"))
+        th.priors = v
+        for sampler in (nothing, HMC(0.01, 2))
+            @test_throws Regex("theta_0_untransformed.priors = $(v) lies on the $(bound) of the support of its prior Uniform") run1(sampler, th)
+        end
+        @test run1(MH(), th) isa NoLimits.FitResult
+    end
+    th.priors = prevfloat(1.0, 2)  # prevfloat(1.0) rounds to the bound on [-1, 1]
+    @test run1(HMC(0.01, 2), th) isa NoLimits.FitResult
+
+    # An estimate that ended on the bound (BOBYQA reaches it exactly), passed on as the start.
+    up = DataModel(model, DataFrames.transform(fx_re_df(), :y => ByRow(y -> y + 10.0) => :y); primary_id = :ID, time_col = :t)
+    mode = fit_model(up, NoLimits.PooledMap(; optimizer = NLopt.LN_BOBYQA(), precondition = false); constants = (dm = 0.2, re_meta = 0.4), serialization = SciMLBase.EnsembleSerial())
+    th_hat = NoLimits.get_params(mode; scale = :untransformed)
+    @test th_hat.priors ≈ 1.0 atol = eps()
+    @test_throws r"theta_0_untransformed.priors = \S+ lies (on|within rounding of) the upper bound 1.0" run1(nothing, th_hat)
+
+    # Per parameter in Gibbs, per element for vector priors.
+    ext = Base.get_extension(NoLimits, :NoLimitsTuringExt)
+    gibbs = Turing.Gibbs(:a => HMC(0.01, 2), :v => MH())
+    U = Uniform(0.0, 1.0)
+    @test_throws r"a = 1.0 lies on the upper bound" ext._mcmc_check_start_edge(:a, 1.0, U, gibbs)
+    @test ext._mcmc_check_start_edge(:v, 1.0, U, gibbs) === nothing
+    pv = product_distribution([U, U])
+    @test_throws r"v\[2\] = 1.0 lies on a bound" ext._mcmc_check_start_edge(:v, [0.5, 1.0], pv, HMC(0.01, 2))
+    @test ext._mcmc_check_start_edge(:v, [0.5, 0.9], pv, HMC(0.01, 2)) === nothing
 end
 
 @testset "MCMC runs several chains via turing_kwargs.n_chains (#495)" begin

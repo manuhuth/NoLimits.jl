@@ -37,6 +37,47 @@ end
 # count; `_mcmc_warmup_rows` records its adaptation rows (#335, #468, #559).
 @inline _mcmc_is_adaptive(sampler) = NoLimits._mcmc_sampler_kind(sampler) === :nuts
 
+# Whether `sampler` moves parameter `n` in the unconstrained (linked) space. `MH()` and the
+# other samplers that fall through to `false` can start on a closed edge of the support.
+_mcmc_samples_linked(sampler, n::Symbol) = false
+_mcmc_samples_linked(::Turing.Inference.Hamiltonian, n::Symbol) = true
+_mcmc_samples_linked(::Turing.Inference.ExternalSampler{true}, n::Symbol) = true
+_mcmc_samples_linked(s::Turing.Inference.RepeatSampler, n::Symbol) = _mcmc_samples_linked(s.sampler, n)
+_mcmc_samples_linked(s::Gibbs, n::Symbol) = any(zip(s.varnames, s.samplers)) do (vns, spl)
+    any(vn -> DynamicPPL.AbstractPPL.getsym(vn) === n, vns) && _mcmc_samples_linked(spl, n)
+end
+
+# A start on a closed edge of the prior support passes `insupport`, but its linked value is
+# infinite and Turing fails without naming the parameter (#605).
+function _mcmc_check_start_edge(n::Symbol, v, pr, sampler)
+    _mcmc_samples_linked(sampler, n) || return nothing
+    d = NoLimits._mcmc_sampling_dist(pr)
+    z = try
+        Bijectors.link(d, NoLimits._mcmc_sampling_value(pr, v))
+    catch err
+        err isa InterruptException && rethrow()
+        return nothing  # no link to check; Turing decides
+    end
+    all(isfinite, z) && return nothing
+    where_ = if v isa Number && d isa UnivariateDistribution
+        lo, hi = extrema(d)
+        side, b = abs(v - lo) <= abs(v - hi) ? ("lower", lo) : ("upper", hi)
+        "$(n) = $(v) lies $(v == b ? "on" : "within rounding of") the $(side) bound $(b)"
+    elseif v isa AbstractVector && z isa AbstractVector && length(z) == length(v)
+        join(("$(n)[$(i)] = $(v[i])" for i in eachindex(v, z) if !isfinite(z[i])), ", ") *
+            " lies on a bound"
+    else
+        "$(n) = $(v) lies on the edge"
+    end
+    throw(
+        ArgumentError(
+            "MCMC: theta_0_untransformed.$(where_) of the support of its prior $(pr). " *
+                "$(nameof(typeof(sampler))) samples in an unconstrained space, where this " *
+                "start is infinite. Pass a start strictly inside the support."
+        )
+    )
+end
+
 # Adaptation iterations Turing runs and how many of them stay in the returned chain as rows.
 # Mirrors Turing's adaptive Hamiltonian `sample`: `nadapts = -1` (convenience constructors)
 # means min(1000, N ÷ 2), `discard_initial = -1` means unset, `initial_state` turns adaptation
@@ -608,6 +649,7 @@ function NoLimits._mcmc_fit_impl(
                     "MCMC: theta_0_untransformed.$(n) = $(v) lies outside the support of its prior $(pr)."
                 )
             )
+            _mcmc_check_start_edge(n, v, pr, sampler)
         end
         init_nt = NamedTuple{free_names_t}(
             Tuple(
