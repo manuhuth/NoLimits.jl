@@ -227,18 +227,65 @@ function _ct_hmm_stationary(Q::AbstractMatrix{T}) where {T}
     return π ./ s  # renormalize for floating-point safety
 end
 
+# exp(QᵀΔt) p0 by uniformization: with q the largest exit rate and P = I + Q/q (a stochastic
+# matrix), exp(QᵀΔt) p0 = Σ_k Poisson(k; qΔt) (Pᵀ)^k p0. All terms are nonnegative, so every
+# entry is nonnegative and accurate relative to itself. The truncated Taylor series of
+# `expv` is accurate relative to the norm of the vector only and returned negative or zero
+# values for entries far below it (#556). q and the stopping rule use primal values.
+function _ct_hmm_uniformization(Q::AbstractMatrix, p0::AbstractVector, Δt::Real)
+    n = size(Q, 1)
+    δt = float(_ct_hmm_primal(Δt))
+    q = float(maximum(i -> -_ct_hmm_primal(Q[i, i]), 1:n))
+    # No transitions: any q > 0 is valid, and qΔt = 1 keeps the derivatives.
+    q > 0 || (q = δt > 0 ? inv(δt) : one(δt))
+    qt = q * Δt
+    x = q * δt
+    T = promote_type(eltype(Q), eltype(p0), typeof(qt))
+    P = Matrix{T}(undef, n, n)
+    @inbounds for j in 1:n, i in 1:n
+        P[i, j] = Q[i, j] / q + (i == j)
+    end
+    v = Vector{T}(p0)
+    vnext = similar(v)
+    w = exp(-qt)
+    p = w .* v
+    k = 0
+    @inbounds while true
+        k += 1
+        for j in 1:n
+            s = zero(T)
+            for i in 1:n
+                s += P[i, j] * v[i]
+            end
+            vnext[j] = s
+        end
+        v, vnext = vnext, v
+        w *= qt / k
+        for j in 1:n
+            p[j] += w * v[j]
+        end
+        # Every reachable state is positive after n - 1 terms. Stop when the remaining
+        # Poisson mass, times (k + 1)² for first and second derivatives, is below eps times
+        # the smallest positive entry (an absolute bound would lose the small entries).
+        (k >= n && k + 2 > x) || continue
+        tail = _ct_hmm_primal(w) * x / (k + 1) / (1 - x / (k + 2))
+        pmin = minimum(pj -> (pv = _ct_hmm_primal(pj); pv > 0 ? pv : Inf), p)
+        tail * (k + 1)^2 > eps(Float64) * pmin || break   # also stops on NaN
+    end
+    return p
+end
+
 # `expv` takes a number of Taylor substeps proportional to ‖QΔt‖, so extreme rates made a
 # single propagation run for minutes (#371). Past the equilibrium threshold (and when the
 # stationary shortcut does not apply) use Padé scaling and squaring of exp(QᵀΔt), whose
-# cost grows with log2‖QΔt‖. Below the threshold `expv` is used unchanged, except under
-# Enzyme: forward mode with runtime activity returned wrong derivatives through the BLAS
-# calls inside `expv` (#539), so Enzyme always differentiates the BLAS-free Padé path.
+# cost grows with log2‖QΔt‖. Below the threshold uniformization is used, except under
+# Enzyme, which keeps the Padé path of #539 (uniformization is untested there).
 function _ct_hmm_expv(Q::AbstractMatrix, p0::AbstractVector, Δt::Real, max_exit_dt::Real)
     (isfinite(max_exit_dt) && all(x -> isfinite(_ct_hmm_primal(x)), Q)) || throw(
         DomainError(max_exit_dt, "CT-HMM propagation needs finite rates × Δt.")
     )
     (max_exit_dt > _CT_HMM_EQUIL_THRESHOLD || _nl_within_enzyme(nothing)) ||
-        return expv(Δt, transpose(Q), p0)
+        return _ct_hmm_uniformization(Q, p0, Δt)
     n = size(Q, 1)
     E = _matexp_pade([Q[j, i] * Δt for i in 1:n, j in 1:n])   # exp(QᵀΔt), no BLAS
     p = zeros(promote_type(eltype(E), eltype(p0)), n)
@@ -306,7 +353,8 @@ The value support `S` is inferred from the emissions: `Discrete` when every emis
 discrete, `Continuous` otherwise (including mixed emissions).
 
 State propagation is performed via the matrix exponential `exp(Q·Δt)` where `Q` is the
-rate matrix (`transition_matrix`). When the largest exit rate times `Δt` exceeds 200, the
+rate matrix (`transition_matrix`), evaluated by uniformization (a sum of nonnegative
+terms). When the largest exit rate times `Δt` exceeds 200, the
 stationary distribution is used for ergodic `Q`, and otherwise `exp(Q·Δt)` is formed by
 scaling and squaring, so extreme rates stay cheap. On the matrix-exponential path,
 non-finite rates throw a `DomainError`.

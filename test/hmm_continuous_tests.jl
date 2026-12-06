@@ -7,6 +7,7 @@ using ForwardDiff
 using ComponentArrays
 using Turing
 using LinearAlgebra
+using Random
 
 
 @testset "HMM DataModel + loglikelihood" begin
@@ -249,6 +250,62 @@ end
     @test logpdf(hmm_int, 1) == logpdf(hmm_flt, 1)
 end
 
+@testset "CT propagation keeps small state probabilities positive and accurate (#556)" begin
+    # State 4 has no inflow and exit rate 12.6: p[4] = p0[4] exp(Q[4, 4] Δt) = 1.06e-20.
+    # The truncated Taylor series of `expv` returned -3.6e-22 (DomainError in logpdf, -Inf
+    # likelihood, `rand` rejected the vector).
+    Q = [
+        -0.820023676843623 0.4167478437067184 0.4000194899724264 0.0 0.0032563431644782393;
+        0.13498861056317057 -0.8728629192215027 0.7378743086583321 0.0 0.0;
+        0.0013897394042963007 0.3881447986138089 -0.39074507332670194 0.0 0.0012105353085966988;
+        4.421037846026732 3.7751382659908646 2.0231540653232094 -12.576007734916738 2.356677557575931;
+        0.6608510566399842 0.0022498029954610517 0.0 0.0 -0.6631008596354453
+    ]
+    p0 = [0.07084673999980863, 0.32877717493876435, 0.06965579534173767, 0.2628447528079964, 0.26787553691169286]
+    Δt = 3.551098806954299
+    pref = exp(transpose(Q) .* Δt) * p0
+    pref[4] = p0[4] * exp(Q[4, 4] * Δt)
+    em = ntuple(k -> Poisson(1.5 * k), 5)
+    mvem = ntuple(k -> (Normal(Float64(k), 1.0), Normal(-Float64(k), 2.0)), 5)
+    for mode in (:auto, :expv)
+        p = NoLimits._ct_hmm_probabilities_hidden_states(Q, p0, Δt; mode = mode)
+        @test all(>(0), p)
+        @test maximum(abs.(p ./ pref .- 1)) < 1.0e-12
+        @test logpdf(ContinuousTimeDiscreteStatesHMM(Q, em, Categorical(p0), Δt; propagation_mode = mode), 2) ≈
+            log(sum(pref .* pdf.(em, 2))) rtol = 1.0e-12
+        @test logpdf(MVContinuousTimeDiscreteStatesHMM(Q, mvem, Categorical(p0), Δt; propagation_mode = mode), [0.3, 0.1]) ≈
+            log(sum(pref[k] * pdf(mvem[k][1], 0.3) * pdf(mvem[k][2], 0.1) for k in 1:5)) rtol = 1.0e-12
+        osm = ContinuousTimeObservedStatesMarkovModel(Q, Categorical(p0), Δt; propagation_mode = mode)
+        @test logpdf(osm, 4) ≈ log(p0[4]) + Q[4, 4] * Δt rtol = 1.0e-12
+        @test rand(Random.MersenneTwister(1), osm) in 1:5
+        # log p[4] = log p0[4] + Q[4, 4] Δt exp(x[1] + x[2])
+        lp4(x) = logpdf(
+            ContinuousTimeObservedStatesMarkovModel(Q .* exp(x[1]), Categorical(p0), Δt * exp(x[2]); propagation_mode = mode), 4
+        )
+        c = Q[4, 4] * Δt
+        @test ForwardDiff.gradient(lp4, [0.0, 0.0]) ≈ [c, c] rtol = 1.0e-11
+        @test ForwardDiff.hessian(lp4, [0.0, 0.0]) ≈ [c c; c c] rtol = 1.0e-11
+
+        # Chain 1 -> 2 -> 3 -> 4 -> 5 from state 1: p[5] ∝ Δt⁴ for short gaps, far below the
+        # absolute accuracy of the matrix exponential (-Inf at Δt = 1e-6 before).
+        # References: 320-bit Taylor series with scaling and squaring.
+        Qc = [-1.0 1 0 0 0; 0 -2.0 2 0 0; 0 0 -3.0 3 0; 0 0 0 -4.0 4; 1.0e-3 0 0 0 -1.0e-3]
+        lp5(d) = logpdf(
+            ContinuousTimeObservedStatesMarkovModel(Qc, Categorical([1.0, 0, 0, 0, 0]), d; propagation_mode = mode), 5
+        )
+        for (d, ref) in ((1.0e-4, -36.84156150623873), (1.0e-6, -55.26204423205693), (1.0e-9, -82.89306334978585))
+            @test lp5(d) ≈ ref rtol = 1.0e-13
+            @test ForwardDiff.derivative(x -> lp5(d * exp(x)), 0.0) ≈ 4 atol = 20 * d
+        end
+    end
+    # Δt = 0 and a generator without transitions keep p0, with the derivative Qᵀ p0
+    prop(Qx, d) = NoLimits._ct_hmm_probabilities_hidden_states(Qx, p0, d; mode = :expv)
+    @test prop(Q, 0.0) == p0
+    @test ForwardDiff.derivative(d -> prop(Q, d), 0.0) ≈ transpose(Q) * p0
+    @test prop(0 .* Q, 2.0) ≈ p0 rtol = 1.0e-14
+    @test ForwardDiff.derivative(s -> prop(s .* Q, 2.0), 0.0) ≈ 2 .* transpose(Q) * p0
+end
+
 @testset "CT HMM propagation stays bounded-time at extreme rates (#371)" begin
     # A fast 1<->2 exchange and a slow return from state 3: the spectral gap is ~ε, so the
     # stationary shortcut does not apply and `expv` would need ~K·Δt/10 Taylor substeps.
@@ -274,11 +331,10 @@ end
     # forward error allowed by the conditioning: eps × ‖QΔt‖₁ (measured: <= 0.13 of it)
     tol(Q; Δt = 1.5) = max(eps() * opnorm(Q .* Δt, 1), 1.0e-14)
 
-    # normal rates: max exit rate × Δt <= 200 keeps the `expv` result bit for bit
+    # normal rates: max exit rate × Δt <= 200 uses uniformization
     for (K, Δt) in ((2.0, 1.5), (60.0, 3.0))
         Q = Qf(K, 0.3)
-        @test probabilities_hidden_states(hmm(Q; Δt)) ==
-            NoLimits.expv(Δt, transpose(Q), p0)
+        @test maximum(abs.(probabilities_hidden_states(hmm(Q; Δt)) .- pref(Q; Δt))) <= tol(Q; Δt)
     end
 
     # extreme rates: fast, a probability vector, and equal to the dense exponential
