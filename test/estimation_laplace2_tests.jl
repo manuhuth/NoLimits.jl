@@ -2040,6 +2040,19 @@ end
         @test_throws r"laplace_marginal: .* random effect η is not on the simplex" laplace_marginal(
             dm, θ, infos[1], [0.36, 0.84]; const_cache = cc
         )
+        # GHQuadrature does not support Dirichlet: every entry point names it.
+        if prior === prior_dir
+            msg = r"does not support discrete or unsupported multivariate"
+            @test_throws msg ghq_marginal(dm, θ)
+            @test_throws msg ghq_marginal(dm, θ, infos[1]; const_cache = cc)
+            @test_throws msg ghq_marginal(ctx, θ)
+            @test_throws msg NoLimits.objective_and_gradient(NoLimits.GHQuadrature(), dm, θ)
+            rd = fit_model(dm, NoLimits.Laplace(; optim_kwargs = (; maxiters = 2)); serialization = SciMLBase.EnsembleSerial())
+            @test_throws msg NoLimits.get_marginal_likelihood(rd; level = 3)
+            # levels fixed through `constants_re` are not integrated
+            pinned = (; η = NamedTuple(Symbol(id) => [0.4, 0.6] for id in unique(df.ID)))
+            @test isfinite(ghq_marginal(dm, θ; constants_re = pinned))
+        end
         for method in (NoLimits.Laplace(), NoLimits.FOCEI(), NoLimits.FOCEI(; interaction = false))
             obj(x) = NoLimits.objective_and_gradient(method, dm, ComponentArray(x, getaxes(θ)))[1]
             v, g = NoLimits.objective_and_gradient(method, dm, θ)
@@ -2090,6 +2103,16 @@ end
     )
     @test ghq_marginal(dm_ln, θ; level = 1) ≈ reference(prior_ln, θ) atol = 1.0e-6
     @test ghq_marginal(dm_ln, θ; level = 15) ≈ exact(θ) atol = 1.0e-5
+    # the population, batch and context forms use the same (chart) layout
+    ctx_ln = build_fit_context(dm_ln)
+    for level in (3, :auto)
+        @test ghq_marginal(ctx_ln, θ; level) == ghq_marginal(dm_ln, θ; level)
+        @test ghq_marginal(ctx_ln, θ; level) ≈ sum(
+            ghq_marginal(ctx_ln, bi, θ; level) for bi in eachindex(get_batch_infos(ctx_ln))
+        ) rtol = 1.0e-12
+    end
+    @test NoLimits.objective_and_gradient(NoLimits.GHQuadrature(; level = 3), ctx_ln, θ)[1] ≈
+        ghq_marginal(dm_ln, θ; level = 3) rtol = 1.0e-12
     res_g = @test_logs min_level = Base.CoreLogging.Warn fit_model(
         dm_ln, NoLimits.GHQuadrature(; level = 15); serialization = SciMLBase.EnsembleSerial()
     )
@@ -2098,6 +2121,15 @@ end
     @test NoLimits.get_loglikelihood(res_g) ≈ -NoLimits.get_objective(res_g) atol = 1.0e-8
     @test all(b -> length(b) == 2 && abs(sum(b) - 1) < 1.0e-12, res_g.result.eb_modes)
     @test all(isapprox.(res_g.result.eb_modes, empirical_bayes(dm_ln, θg); atol = 1.0e-6))
+    # get_marginal_likelihood integrates in the chart, with the level search of a scalar batch
+    for level in (3, 9)
+        @test NoLimits.get_marginal_likelihood(res; level) ≈ ghq_marginal(dm_ln, θ̂; level) atol = 1.0e-8
+    end
+    ml = @test_logs (:info, r"level = 11 \(levels 5 and 11 agree") NoLimits.get_marginal_likelihood(res)
+    @test ml ≈ exact(θ̂) atol = 1.0e-3
+    @test isfinite(
+        NoLimits.get_marginal_likelihood(res; mc_integrator = NoLimits.MCIntegrator(; mode = :prior, n_samples = 50))
+    )
 
     _, infos, cc = build_re_batch_infos(dm_ln, NamedTuple())
     b1 = empirical_bayes(dm_ln, θ)[1]

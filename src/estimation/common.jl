@@ -3682,7 +3682,12 @@ function _loglikelihood_quadrature_level(
         )
     end
 
-    _, batch_infos, const_cache = _build_re_batch_infos(dm, constants_re)
+    # The quadrature runs in the chart layout of simplex REs, as the GHQuadrature fit (#509);
+    # stored modes and the Monte Carlo integrators use the natural one.
+    _, nat_infos, const_cache = _build_re_batch_infos(dm, constants_re)
+    batch_infos = mc_integrator === nothing ? _chart_batch_infos(dm, nat_infos) : nat_infos
+    mc_integrator === nothing &&
+        _ghq_validate_re_distributions(dm, "get_loglikelihood_quadrature", nat_infos)
     ll_cache = build_ll_cache(
         dm; ode_args = ode_args, ode_kwargs = ode_kwargs,
         serialization = serialization, force_saveat = true
@@ -3692,14 +3697,15 @@ function _loglikelihood_quadrature_level(
     # Not needed when mc_integrator is set (pure MC path skips EBE/Hessian entirely).
     bstars = if mc_integrator === nothing
         stored = hasproperty(get_result(res), :eb_modes) ?
-            _stored_eb_modes(dm, res, batch_infos, constants_re_in) : nothing
-        if stored !== nothing
+            _stored_eb_modes(dm, res, nat_infos, constants_re_in) : nothing
+        modes = if stored !== nothing
             stored
         else
             ebe = ebe_options === nothing ? _default_ebe_options() : ebe_options
             bstars_new, _ = _compute_bstars(dm, θu, constants_re, ll_cache, ebe, rng)
             bstars_new
         end
+        batch_infos === nat_infos ? modes : map(_chart_from_natural, batch_infos, modes)
     else
         nothing
     end
@@ -3722,14 +3728,14 @@ function _loglikelihood_quadrature_level(
         # Slot-indexed caches: `threadid()` indexing is unsafe under task migration.
         _greedy_foreach(length(batch_infos), length(ll_cache)) do bi, c
             parts[bi] = _quadrature_batch_ll(
-                dm, bi, batch_infos[bi], θu_re, const_cache, ll_cache[c], bstars,
+                dm, bi, batch_infos[bi], nat_infos[bi], θu_re, const_cache, ll_cache[c], bstars,
                 level, jitter, mc_integrator, fallback, batch_rngs[bi]
             )
         end
     else
         for bi in eachindex(batch_infos)
             parts[bi] = _quadrature_batch_ll(
-                dm, bi, batch_infos[bi], θu_re, const_cache, ll_cache, bstars,
+                dm, bi, batch_infos[bi], nat_infos[bi], θu_re, const_cache, ll_cache, bstars,
                 level, jitter, mc_integrator, fallback, batch_rngs[bi]
             )
         end
@@ -3739,7 +3745,7 @@ function _loglikelihood_quadrature_level(
 end
 
 function _quadrature_batch_ll(
-        dm, bi, info, θu_re, const_cache, ll_cache, bstars,
+        dm, bi, info, nat_info, θu_re, const_cache, ll_cache, bstars,
         level, jitter, mc_integrator, fallback, rng
     )
     iszero(_batch_weight(dm, get_inds(info))) && return 0.0
@@ -3783,7 +3789,7 @@ function _quadrature_batch_ll(
                     "(b* may not be a true mode or posterior is near-flat). " *
                     "Falling back to $(fallback.mode) MC sampling with $(fallback.n_samples) samples."
                 _batch_loglik_from_mc(
-                    dm, info, θu_re, const_cache, ll_cache, fallback, rng
+                    dm, nat_info, θu_re, const_cache, ll_cache, fallback, rng
                 )
             else
                 error(
@@ -3863,7 +3869,7 @@ function _quadrature_auto_level(dm::DataModel, res::FitResult, kw; tol = 1.0e-2,
         θu = _symmetrize_psd_params(get_params(res; scale = :untransformed), get_fixed(get_model(dm)))
         cre = _saem_anneal_constants_re(dm, θu, res.result.notes.anneal_to_fixed, cre)
     end
-    _, batch_infos, _ = _build_re_batch_infos(dm, cre)
+    _, batch_infos, _ = _build_re_chart_batch_infos(dm, cre)
     infos = [info for info in batch_infos if get_n_b(info) > 0]
     fit_lvl = get_result(res) isa GHQuadratureResult ? _ghq_fit_level(res) : :auto
     lvl = fit_lvl isa Integer ? Int(fit_lvl) :

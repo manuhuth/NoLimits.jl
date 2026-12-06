@@ -844,6 +844,7 @@ function ghq_marginal(
         dm::DataModel, θ::ComponentArray, batch::REBatchInfo;
         level = 3, const_cache::REConstantsCache, cache = nothing
     )
+    _ghq_validate_re_distributions(dm, "ghq_marginal", (batch,))
     return _ghq_marginal_batch(dm, θ, batch, level, const_cache, cache, true)
 end
 
@@ -885,8 +886,14 @@ function _ghq_marginal_population(
         serialization = EnsembleSerial(), force_saveat = true
     )
     _, infos, cc = _build_re_chart_batch_infos(dm, constants_re)
-    T = promote_type(Float64, eltype(θ))
+    return _ghq_marginal_sum(dm, infos, θ_re, cc, c, level, kink_check)
+end
+
+# Σ_b w_b log p(y_b | θ) over the chart-layout batches `infos`, for the dm and ctx forms.
+function _ghq_marginal_sum(dm::DataModel, infos, θ_re::ComponentArray, cc, c, level, kink_check::Bool)
+    T = promote_type(Float64, eltype(θ_re))
     isempty(infos) && return convert(T, _dev_marginal_no_re(dm, θ_re, c))::T
+    _ghq_validate_re_distributions(dm, "ghq_marginal", infos)
     total = zero(T)
     inner = _ghq_inner_kwargs(GHQuadrature(), dm)
     bs = _dev_ghq_kink_modes(dm, infos, θ_re, cc, c, inner, kink_check)
@@ -1452,7 +1459,8 @@ function objective_and_gradient(
         cache = nothing
     )
     scale = _dev_check_scale(scale)
-    _, infos, cc = build_re_batch_infos(dm, _as_namedtuple(constants_re))
+    _, infos, cc = _build_re_chart_batch_infos(dm, _as_namedtuple(constants_re))
+    _ghq_validate_re_distributions(dm, "GHQuadrature", infos)
     c = cache === nothing ?
         build_likelihood_cache(
             dm; ode_args = ode_args, ode_kwargs = _as_namedtuple(ode_kwargs),
@@ -1471,8 +1479,9 @@ function objective_and_gradient(
         hessian::Bool = false, level = method.level
     )
     scale = _dev_check_scale(scale)
+    _ghq_validate_re_distributions(dm, "GHQuadrature", (batch,))
     f = _DevGHQObjective(
-        dm, [batch], const_cache, _dev_ll_cache(dm, cache), level, NamedTuple(), false, false
+        dm, [_chart_batch_info(dm, batch)], const_cache, _dev_ll_cache(dm, cache), level, NamedTuple(), false, false
     )
     _dev_ghq_kink_warn(f, θ)
     return _dev_sweep(f, dm, θ, scale, hessian)
@@ -2402,18 +2411,10 @@ end
 end
 
 function ghq_marginal(ctx::FitContext, θ::ComponentArray; level = 3)
-    isempty(ctx.batch_infos) && return _dev_marginal_no_re(ctx.dm, θ, ctx.cache)
-    level = _dev_ghq_level(level)
-    θ_re = symmetrize_psd_parameters(θ, get_fixed(get_model(ctx.dm)))
-    T = eltype(θ_re)
-    c = _dev_ll_cache(ctx.dm, ctx.cache)
-    inner = _ghq_inner_kwargs(GHQuadrature(), ctx.dm)
-    bs = _dev_ghq_kink_modes(ctx.dm, ctx.batch_infos, θ_re, ctx.const_cache, c, inner, true)
-    return sum(
-        _batch_weight(ctx.dm, get_inds(ctx.batch_infos[bi])) * convert(
-                T, _ghq_batch_ll(ctx.dm, ctx.batch_infos[bi], θ_re, ctx.const_cache, c, level, bs[bi]; inner = inner)
-            )::T
-            for bi in eachindex(ctx.batch_infos) if !iszero(_batch_weight(ctx.dm, get_inds(ctx.batch_infos[bi])))
+    return _ghq_marginal_sum(
+        ctx.dm, _chart_batch_infos(ctx.dm, ctx.batch_infos),
+        symmetrize_psd_parameters(θ, get_fixed(get_model(ctx.dm))), ctx.const_cache,
+        _dev_ll_cache(ctx.dm, ctx.cache), _dev_ghq_level(level), true
     )
 end
 
@@ -2515,8 +2516,9 @@ function objective_and_gradient(
     )
     _ctx_check_kwargs(:objective_and_gradient, kwargs)
     scale = _dev_check_scale(scale)
+    _ghq_validate_re_distributions(ctx.dm, "GHQuadrature", ctx.batch_infos)
     f = _DevGHQObjective(
-        ctx.dm, ctx.batch_infos, ctx.const_cache, ctx.cache, level,
+        ctx.dm, _chart_batch_infos(ctx.dm, ctx.batch_infos), ctx.const_cache, ctx.cache, level,
         _as_namedtuple(penalty), include_penalty, true
     )
     _dev_ghq_kink_warn(f, θ)

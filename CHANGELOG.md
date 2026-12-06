@@ -264,6 +264,15 @@ This release changes the plotting API without deprecation paths:
   before, its covariance was singular. A batch vector whose simplex part has a negative
   entry or does not sum to 1 (tolerance `1e-6`) raises an `ArgumentError`; before, the
   mode-based primitives evaluated it at its normalization or raised a `DomainError`.
+- `get_marginal_likelihood` (`get_loglikelihood_quadrature`) integrates an `MvLogitNormal`
+  random effect in the same `d` coordinates (#509). Values at a fixed `level` are unchanged
+  up to rounding; the node count is smaller, and `level = :auto` uses the level search of
+  scalar random effects for `d = 1`.
+- `ghq_marginal`, `objective_and_gradient(GHQuadrature(), ...)` and
+  `get_marginal_likelihood` report a random-effect distribution that the quadrature does not
+  support (discrete, `Dirichlet`, noncentral families) with the message of the
+  `GHQuadrature` fit instead of an internal error. Random effects whose levels are all fixed
+  through `constants_re` are not checked.
 
 - `get_loglikelihood` of a `GHQuadrature` fit, its Wald and profile intervals in
   `compute_uq`, and the method-developer `ghq_marginal` solve the empirical-Bayes modes
