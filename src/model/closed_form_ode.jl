@@ -464,7 +464,10 @@ _de_start_time(s::ClosedFormLinearSolution) = s.t0
     # avoids recomputing the matrix-exp action per state in :linear mode.
     i = searchsortedfirst(s.t, t)
     (i <= length(s.t) && @inbounds(s.t[i] == t)) && return @inbounds s.u[idxs, i]
-    return _cf_state_vector(s.mode, s.A, s.seg_t, s.seg_x0, s.seg_b, t)[idxs]
+    # Segment from the primal: ForwardDiff orders a dual time with positive partials after
+    # an equal event time, which would select the post-event segment (#568).
+    k = _cf_seg_index(s.seg_t, _primal(t))
+    return _cf_propagate(s.mode, s.A, s.seg_b[k], s.seg_x0[k], t - s.seg_t[k])[idxs]
 end
 
 SciMLBase.successful_retcode(::ClosedFormLinearSolution) = true

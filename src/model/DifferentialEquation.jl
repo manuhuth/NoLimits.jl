@@ -149,23 +149,35 @@ sensitivity analysis").
 end
 
 @inline function _de_state_at(sol::SciMLBase.AbstractODESolution, idx, t)
-    ts = sol.t
-    i = searchsortedfirst(ts, t)
-    if i <= length(ts) && @inbounds(ts[i] == t)
-        return @inbounds sol.u[i][idx]
-    end
-    _de_check_after_start(sol, t)
-    _de_check_before_end(sol, t)
-    return sol(t; idxs = idx)
+    i = _de_saved_index(sol.t, t)
+    i > 0 && @inbounds(sol.t[i] == t) && return @inbounds sol.u[i][idx]
+    return _de_interpolate(sol, idx, t, i)
 end
 
 # Vector state at a saved time: a view into the saved state (no copy); off-grid times
 # interpolate (a new vector).
 @inline function _de_state_at(sol::SciMLBase.AbstractODESolution, idx::AbstractUnitRange, t)
+    i = _de_saved_index(sol.t, t)
+    i > 0 && @inbounds(sol.t[i] == t) && return @inbounds view(sol.u[i], idx)
+    return _de_interpolate(sol, idx, t, i)
+end
+
+# Index of the saved point at the primal of `t` (the first one of an event time, which is
+# saved before and after the event), or 0. ForwardDiff orders a dual time by its partials.
+@inline function _de_saved_index(ts, t)
+    tp = _primal(t)
+    i = searchsortedfirst(ts, tp)
+    return (i <= length(ts) && @inbounds(ts[i] == tp)) ? i : 0
+end
+
+# `i`: `_de_saved_index` of `t`. A dual time on an event time reads the pre-event state,
+# like a Float64 time: with positive partials the interpolant would take the interval after
+# the event, so it is evaluated one ulp earlier, on the interval that ends there (#568).
+@inline function _de_interpolate(sol, idx, t, i)
     ts = sol.t
-    i = searchsortedfirst(ts, t)
-    if i <= length(ts) && @inbounds(ts[i] == t)
-        return @inbounds view(sol.u[i], idx)
+    if 1 < i < length(ts) && @inbounds(ts[i + 1] == ts[i])
+        tp = _primal(t)
+        return sol(t - (tp - prevfloat(tp)); idxs = idx)
     end
     _de_check_after_start(sol, t)
     _de_check_before_end(sol, t)

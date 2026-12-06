@@ -282,6 +282,14 @@ end
     ll_an(v) = sum(logpdf(Normal(5.0 * exp(-v[1] * (s - v[2])), v[3]), y) for (s, y) in zip(tt, yy))
     v0 = [0.5, 0.3, 0.2]
     g_an = ForwardDiff.gradient(ll_an, v0)
+    # A lead of 0.5 (v[2] = -τ) asks x1(2.5) on the second row, the time of a bolus of 6:
+    # the pre-dose state, also with the positive time partial of ForwardDiff (#568).
+    df_ev = DataFrame(
+        ID = 1, t = [1.0, 2.0, 2.5, 6.0], EVID = [0, 0, 1, 1], AMT = [0.0, 0.0, 6.0, 1.0],
+        RATE = 0.0, CMT = 1, y = [3.2, 2.0, missing, missing]
+    )
+    ll_ev(v) = sum(logpdf(Normal(5.0 * exp(-v[1] * (s + v[2])), v[3]), y) for (s, y) in zip((1.0, 2.0), (3.2, 2.0)))
+    v_ev = [0.5, 0.5, 0.2]
     for cf in (:off, :auto)
         m = set_solver_config(
             lag_model; saveat_mode = :auto, closed_form = cf,
@@ -301,6 +309,10 @@ end
         )
         @test first(curve.x_fit) == 0.0
         @test curve.preds ≈ 5.0 .* exp.(-0.5 .* max.(curve.x_fit .- 0.3, 0.0)) rtol = 1.0e-7
+        dm_ev = DataModel(m, df_ev; primary_id = :ID, time_col = :t, evid_col = :EVID)
+        f_ev = v -> NoLimits.loglikelihood(dm_ev, ComponentArray([v[1], -v[2], v[3]], getaxes(θl)), ComponentArray())
+        @test f_ev(v_ev) ≈ ll_ev(v_ev) rtol = 1.0e-7
+        @test ForwardDiff.gradient(f_ev, v_ev) ≈ ForwardDiff.gradient(ll_ev, v_ev) rtol = 1.0e-6
         # Past the end of the span (t - τ = 5.5 > 5) a numerical solution would be
         # extrapolated, so the point scores -Inf (#533); the closed form is exact there.
         v_late = [0.5, -0.5, 0.2]
