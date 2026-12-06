@@ -188,7 +188,7 @@ Fit plot:
 p_fit_vi
 ```
 
-![Variational-inference fits with posterior predictive bands for the first two individuals.](figures/fe2/p_fit_vi.png)
+![Variational-inference fits with posterior credible bands for the first two individuals.](figures/fe2/p_fit_vi.png)
 
 Observation distribution plot:
 

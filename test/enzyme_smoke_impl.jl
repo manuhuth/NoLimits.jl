@@ -7,6 +7,7 @@ using ForwardDiff
 using Random
 using Lux
 using OrdinaryDiffEq
+using SciMLSensitivity
 using Enzyme
 
 Enzyme.API.strictAliasing!(false)
@@ -124,6 +125,64 @@ end
         )[1]
     )
     @test isapprox(g_rev, g_fd; rtol = 1.0e-6, atol = 1.0e-9)
+
+    # Numerical solve in the default dense mode (observations read at saved points, not
+    # through the interpolant) and with an infusion that stops before the last
+    # observation (each solve restarts from the t0 infusion rates).
+    model_num = set_solver_config(
+        model; saveat_mode = :dense, closed_form = :off,
+        kwargs = (; abstol = 1.0e-11, reltol = 1.0e-11)
+    )
+    df_inf = DataFrame(
+        ID = fill(1, 5), t = [0.0, 0.5, 1.0, 2.0, 3.0],
+        y = Union{Missing, Float64}[missing, 1.9, 2.4, 1.6, 0.9],
+        EVID = [1, 0, 0, 0, 0], AMT = [3.0, 0, 0, 0, 0], RATE = [2.0, 0, 0, 0, 0], CMT = fill(1, 5)
+    )
+    dms = (
+        DataModel(model_num, df; primary_id = :ID, time_col = :t),
+        DataModel(
+            model_num, df_inf; primary_id = :ID, time_col = :t,
+            evid_col = :EVID, amt_col = :AMT, rate_col = :RATE, cmt_col = :CMT
+        ),
+    )
+    for dm_num in dms
+        cache_num = NoLimits.build_ll_cache(dm_num)
+        f_num = let dm = dm_num, cache = cache_num, ax = ax
+            xv -> NoLimits.loglikelihood(
+                dm, ComponentArray(xv, ax), ComponentArray();
+                cache = cache, serialization = NoLimits.EnsembleSerial()
+            )
+        end
+        # Enzyme first, on the fresh cache (the solve template is built inside the gradient)
+        g_rev_num = collect(
+            Enzyme.gradient(
+                set_runtime_activity(Enzyme.Reverse), Const(f_num), copy(x0)
+            )[1]
+        )
+        g_fd_num = ForwardDiff.gradient(f_num, x0)
+        @test isapprox(g_rev_num, g_fd_num; rtol = 1.0e-6, atol = 1.0e-8)
+    end
+end
+
+@testset "Enzyme smoke: spline input derivative and HMM log rescaling (rev)" begin
+    # Clamped knots: the Cox-de Boor triangle meets zero knot differences in every span.
+    knots = [0.0, 0.0, 0.0, 0.0, 0.4, 0.7, 1.0, 1.0, 1.0, 1.0]
+    coeffs = [0.3, -0.5, 1.2, 0.8, -0.2, 0.6]
+    sp(z) = NoLimits.bspline_eval(z, coeffs, knots, 3)
+    for x in (0.05, 0.35, 0.5, 0.8, 0.97)
+        g_rev = Enzyme.gradient(set_runtime_activity(Enzyme.Reverse), sp, x)[1]
+        @test g_rev ≈ ForwardDiff.derivative(sp, x) rtol = 1.0e-10
+    end
+    # with Enzyme's default strict aliasing, which rejects integer power-of-two scaling
+    Enzyme.API.strictAliasing!(true)
+    try
+        for p in (0.3, 1.0e-200)
+            @test Enzyme.gradient(set_runtime_activity(Enzyme.Reverse), NoLimits._hmm_log, p)[1] ≈
+                1 / p rtol = 1.0e-12
+        end
+    finally
+        Enzyme.API.strictAliasing!(false)
+    end
 end
 
 @testset "Enzyme smoke: CT-HMM loglik at extreme rates (fwd + rev)" begin
@@ -180,6 +239,112 @@ end
     end
 end
 
+@testset "Enzyme smoke: MV HMM loglik, complete and with a missing component (fwd + rev) (#527, #539)" begin
+    # A partially missing observation vector aborted the process in reverse mode (#527).
+    # Forward mode shifted every component by one constant: BLAS propagation (#539).
+    model_ct = @Model begin
+        @covariates begin
+            t = Covariate()
+            dt = Covariate()
+        end
+        @fixedEffects begin
+            μ = RealNumber(1.0)
+            λ2 = RealNumber(4.0)
+            r = RealNumber(0.6)
+        end
+        @formulas begin
+            Q = [-r r; 0.5 -0.5]
+            y ~ MVContinuousTimeDiscreteStatesHMM(
+                Q, ((Normal(μ, 1.0), Poisson(1.0)), (Normal(-1.0, 1.0), Poisson(λ2))),
+                Categorical([0.5, 0.5]), dt
+            )
+        end
+    end
+    model_dt = @Model begin
+        @covariates begin
+            t = Covariate()
+            dt = Covariate()
+        end
+        @fixedEffects begin
+            μ = RealNumber(1.0)
+            λ2 = RealNumber(4.0)
+        end
+        @formulas begin
+            P = [0.9 0.1; 0.2 0.8]
+            y ~ MVDiscreteTimeDiscreteStatesHMM(
+                P, ((Normal(μ, 1.0), Poisson(1.0)), (Normal(-1.0, 1.0), Poisson(λ2))),
+                Categorical([0.6, 0.4])
+            )
+        end
+    end
+    for (model, x0) in ((model_ct, [0.8, 3.5, 0.7]), (model_dt, [0.8, 3.5]))
+        for ycol in (
+                [[1.2, 0.0], [0.3, 2.0], [-0.8, 5.0], [-1.4, 3.0]],
+                [[1.2, 0.0], [0.3, missing], [-0.8, 5.0], [-1.4, 3.0]],
+            )
+            df = DataFrame(ID = [1, 1, 1, 1], t = [0.0, 0.5, 1.5, 3.0], dt = [0.0, 0.5, 1.0, 1.5], y = ycol)
+            dm = DataModel(model, df; primary_id = :ID, time_col = :t)
+            cache = NoLimits.build_ll_cache(dm)
+            ax = getaxes(get_θ0_untransformed(dm.model.fixed.fixed))
+            f = let dm = dm, cache = cache, ax = ax
+                xv -> NoLimits.loglikelihood(
+                    dm, ComponentArray(xv, ax), ComponentArray();
+                    cache = cache, serialization = NoLimits.EnsembleSerial()
+                )
+            end
+            g_fd = ForwardDiff.gradient(f, x0)
+            for mode in (set_runtime_activity(Enzyme.Forward), set_runtime_activity(Enzyme.Reverse))
+                g = collect(Enzyme.gradient(mode, Const(f), copy(x0))[1])
+                @test isapprox(g, g_fd; rtol = 1.0e-10, atol = 1.0e-12)
+            end
+        end
+    end
+end
+
+@testset "Enzyme smoke: MCEM numeric M-step (rev)" begin
+    # The numeric M-step differentiates its objectives with Enzyme (it threw before).
+    rng = Xoshiro(2)
+    ID = repeat(1:8, inner = 5)
+    tt = repeat(Float64.(1:5), 8)
+    df = DataFrame(; ID, t = tt, y = 1.0 .+ randn(rng, 8)[ID] .+ 0.3 .* tt .+ 0.4 .* randn(rng, 40))
+    m = @Model begin
+        @fixedEffects begin
+            a = RealNumber(0.5)
+            g = RealNumber(0.2)
+            ω = RealNumber(0.6; scale = :log)
+            σ = RealNumber(0.5; scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @randomEffects begin
+            η = RandomEffect(Normal(0.0, ω); column = :ID)
+        end
+        @formulas begin
+            y ~ Normal(a + η + g * t, σ)
+        end
+    end
+    dm = DataModel(m, df; primary_id = :ID, time_col = :t)
+    ser = NoLimits.EnsembleSerial()
+    est(r) = collect(get_params(r; scale = :transformed))
+    mcem(adt) = NoLimits.MCEM(; adtype = adt, maxiters = 2, builtin_stats = :none, progress = false, louis = false)
+    r_fd = fit_model(dm, mcem(NoLimits.Optimization.AutoForwardDiff()); rng = Xoshiro(7), serialization = ser)
+    r_en = fit_model(dm, mcem(NoLimits.Optimization.AutoEnzyme()); rng = Xoshiro(7), serialization = ser)
+    # the M-step optimizer stops at slightly different points with the two gradients
+    @test est(r_en) ≈ est(r_fd) rtol = 1.0e-2
+
+    # SAEM refuses Enzyme when its M-step is numeric (here a and g) and keeps working
+    # when every free parameter has a closed-form update (a and g held constant) (#527).
+    saem(adt) = NoLimits.SAEM(; adtype = adt, maxiters = 3, progress = false, louis = false)
+    @test_throws ArgumentError fit_model(
+        dm, saem(NoLimits.Optimization.AutoEnzyme()); rng = Xoshiro(7), serialization = ser
+    )
+    cst = (; a = 0.5, g = 0.2)
+    s_fd = fit_model(dm, saem(NoLimits.Optimization.AutoForwardDiff()); constants = cst, rng = Xoshiro(7), serialization = ser)
+    s_en = fit_model(dm, saem(NoLimits.Optimization.AutoEnzyme()); constants = cst, rng = Xoshiro(7), serialization = ser)
+    @test est(s_en) == est(s_fd)
+end
+
 
 # #432: a non-const global named like a covariate (seeded into the RE builder before the fix)
 _nl432_w = [0.0]
@@ -212,6 +377,17 @@ _nl432_w = [0.0]
         end
     end
     dm = DataModel(m, df; primary_id = :ID, time_col = :t)
+    # Pooled: the plug-in η vectors come from a typed loop that walks the RE distributions
+    # by position (#527; a closure capturing the element type and a runtime-Symbol RE
+    # lookup made Enzyme fail)
+    pooled(adt) = fit_model(
+        dm, NoLimits.Pooled(; adtype = adt, optim_kwargs = (; maxiters = 30));
+        serialization = NoLimits.EnsembleSerial()
+    )
+    pf, pe = pooled(NoLimits.Optimization.AutoForwardDiff()), pooled(NoLimits.Optimization.AutoEnzyme())
+    @test collect(get_params(pe; scale = :transformed)) ≈
+        collect(get_params(pf; scale = :transformed)) rtol = 1.0e-6
+
     fit(adt) = fit_model(
         dm, NoLimits.VEM(; adtype = adt, optim_kwargs = (; maxiters = 5)); rng = Xoshiro(1)
     )

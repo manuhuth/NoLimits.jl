@@ -86,8 +86,13 @@ simulated probability `P(Y=1)` (Bernoulli) or PMF instead of percentile lines.
 - `obs_percentiles_mode::Symbol = :pooled`: `:pooled` or `:per_individual` percentile
   computation.
 - `bandwidth::Union{Nothing, Float64} = nothing`: smoothing bandwidth for percentile
-  curves, or `nothing` for no smoothing.
-- `obs_percentiles_method::Symbol = :kernel`: `:kernel` (smooth, default) or `:quantile` (bin-based).
+  curves, or `nothing` for no smoothing. With a bandwidth, the simulated percentiles are
+  Gaussian-kernel quantiles; without one, they are binned.
+- `obs_percentiles_method::Union{Nothing, Symbol} = nothing`: `:quantile` (bin-based, on
+  the same bins as the simulated percentiles) or `:kernel` (Gaussian-kernel quantiles with
+  `bandwidth`, or `(max(x) - min(x)) / 10` without one). `nothing` (default) uses
+  `:quantile` when `bandwidth = nothing` and `:kernel` otherwise, so observed and
+  simulated percentiles use the same estimator.
 - `constants_re::NamedTuple = NamedTuple()`: random-effect constants.
 - `mcmc_draws::Int = 1000`, `mcmc_warmup`: MCMC draw settings.
 - `style::PlotStyle = PlotStyle()`: visual style configuration.
@@ -113,7 +118,7 @@ function plot_vpc(
         return_panel::Bool = false,
         obs_percentiles_mode::Symbol = :pooled,
         bandwidth::Union{Nothing, Float64} = nothing,
-        obs_percentiles_method::Symbol = :kernel,
+        obs_percentiles_method::Union{Nothing, Symbol} = nothing,
         constants_re::NamedTuple = NamedTuple(),
         mcmc_draws::Int = 1000,
         mcmc_warmup::Union{Nothing, Int} = nothing,
@@ -122,6 +127,8 @@ function plot_vpc(
     )
     dm = _get_dm(res, dm)
     bandwidth === nothing || _check_positive(bandwidth, "bandwidth")
+    obs_percentiles_method === nothing &&
+        (obs_percentiles_method = bandwidth === nothing ? :quantile : :kernel)
     _check_positive_int(ncols, "ncols")
     obs_percentiles_mode in (:pooled, :per_individual) ||
         error("obs_percentiles_mode must be :pooled or :per_individual; got $(repr(obs_percentiles_mode)).")
@@ -137,9 +144,7 @@ function plot_vpc(
         throw(ArgumentError("`serialization` is not supported by `plot_vpc`."))
     constants_re_use = _res_constants_re(res, constants_re)
     model = get_model(dm)
-    if get_de(model) === nothing
-        x_axis_feature = _require_varying_covariate(dm, x_axis_feature)
-    end
+    x_axis_feature = _require_varying_covariate(dm, x_axis_feature)
 
     rng = Random.MersenneTwister(seed)
     obs_names = get_formulas_meta(get_formulas(model)).obs_names
@@ -203,11 +208,15 @@ function plot_vpc(
         end
         n_bins_eff = _resolve_n_bins(x_for_bins, n_bins)
         edges = _bin_edges_quantile(x_for_bins, n_bins_eff)
+        x_centers = _bin_centers(x_for_bins, edges)
 
         sim_x_all = Float64[]
         sim_y_all = Float64[]
 
-        dist_rep = _representative_dist(dm, obs_name, x_axis_feature)
+        dist_rep = _representative_dist(
+            dm, obs_name, x_axis_feature;
+            θ = get_params(res; scale = :untransformed), constants_re = constants_re_use
+        )
         if marginal !== nothing
             dist_rep = _obs_marginals_or_throw(
                 "plot_vpc", obs_name, dist_rep, n_marginals
@@ -270,7 +279,6 @@ function plot_vpc(
                 )
             elseif obs_percentiles_method == :quantile
                 bins = _assign_bins(all_x, edges)
-                x_centers = [mean(edges[b:(b + 1)]) for b in 1:n_bins_eff]
                 obs_q = Dict{Float64, Vector{Float64}}(
                     (pc => Vector{Float64}(undef, n_bins_eff)) for pc in percentiles
                 )
@@ -314,7 +322,6 @@ function plot_vpc(
 
         if !isempty(sim_x_all)
             bins_sim = _assign_bins(sim_x_all, edges)
-            x_centers = [mean(edges[b:(b + 1)]) for b in 1:n_bins_eff]
             if is_discrete
                 if is_bern
                     p1 = [mean(sim_y_all[bins_sim .== b]) for b in 1:n_bins_eff]

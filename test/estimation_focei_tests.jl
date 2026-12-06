@@ -8,9 +8,16 @@ using FiniteDifferences
 using LinearAlgebra
 using Random
 using OrdinaryDiffEq
+using JLD2
 using SpecialFunctions: trigamma
 
 const NL = NoLimits
+
+# Counts model evaluations by number type (Float64 pass vs. dual Jacobian pass).
+const _FOCEI_N_F64 = Ref(0)
+const _FOCEI_N_DUAL = Ref(0)
+_focei_count_eval(x::Float64) = (_FOCEI_N_F64[] += 1; x)
+_focei_count_eval(x) = (_FOCEI_N_DUAL[] += 1; x)
 
 @testset "FOCEI Fisher-information registry" begin
     # Closed-form values (Distributions.jl native parameterization).
@@ -178,6 +185,10 @@ end
     @test gH[1] ≈ ForwardDiff.gradient(lf, b) rtol = 1.0e-12
     @test gH[2] ≈ Hfoce rtol = 1.0e-12
     @test -ForwardDiff.hessian(lf, b) ≈ Hfoce rtol = 1.0e-10
+    # the log-joint infers its eltype on both branches (an `Any` sum broke Enzyme, #527)
+    for c in (ll_cache, foce_cache)
+        @test (@inferred NL._laplace_logf_batch_impl(dm, info, θu, b, const_cache, c)) isa Float64
+    end
 
     # MvNormal outcome: `interaction=false` must freeze the covariance block too, so
     # the two Hessians differ (they were byte-identical before #284).
@@ -223,6 +234,18 @@ end
     vf, gf = NL.objective_and_gradient(NL.FOCE(), dm, θd)
     objf(x) = NL.objective_and_gradient(NL.FOCE(), dm, ComponentArray(x, getaxes(θd)))[1]
     @test collect(gf) ≈ FiniteDifferences.grad(central_fdm(5, 1), objf, collect(θd))[1] rtol = 1.0e-5
+    # the non-trace log-determinant gradient differentiates the method's own curvature
+    for M in (NL.FOCE, NL.FOCEI)
+        _, gn = NL.objective_and_gradient(M(), dm, θd; use_trace_logdet_grad = false)
+        objm(x) = NL.objective_and_gradient(M(), dm, ComponentArray(x, getaxes(θd)))[1]
+        @test collect(gn) ≈ FiniteDifferences.grad(central_fdm(5, 1), objm, collect(θd))[1] rtol = 1.0e-5
+    end
+    # the FOCE curvature as the inner Newton step of FOCEI/Laplace changes the step, not the mode
+    inner_foce = NL.NewtonInner(curvature = foce, x_abstol = 1.0e-12)
+    for M in (NL.FOCEI, NL.Laplace)
+        v_def = NL.objective_and_gradient(M(), dm, θd)[1]
+        @test NL.objective_and_gradient(M(; inner_optimizer = inner_foce), dm, θd)[1] ≈ v_def atol = 1.0e-8
+    end
 
     # FOCE() is FOCEI(interaction = false) (#435): same objective and gradient, here and on
     # the shared fixture; interaction=true differs since σ depends on η.
@@ -251,6 +274,32 @@ end
         serialization = NL.EnsembleSerial()
     )
     @test isfinite(NL.get_objective(rf))
+    # Recomputed EB modes are the FOCE log-joint modes the fit stores (several subjects,
+    # so the modes differ from μη).
+    df3 = DataFrame(
+        ID = repeat(1:3, inner = 2), t = repeat([0.0, 1.0], 3),
+        y = [1.3, 1.1, 2.4, 2.9, 0.2, 0.5]
+    )
+    rf3 = fit_model(
+        DataModel(model, df3; primary_id = :ID, time_col = :t),
+        NL.FOCEI(
+            interaction = false, multistart_n = 1,
+            multistart_k = 1, optim_kwargs = (maxiters = 3,)
+        );
+        serialization = NL.EnsembleSerial()
+    )
+    η_fit = NL.get_random_effects(rf3).η[!, :η_1]
+    dm3_copy = DataModel(model, copy(df3); primary_id = :ID, time_col = :t)
+    @test NL.get_random_effects(NL.reestimate_ebes(rf3)).η[!, :η_1] ≈ η_fit atol = 1.0e-6
+    @test NL.get_random_effects(dm3_copy, rf3).η[!, :η_1] ≈ η_fit atol = 1.0e-6
+    # load_fit keeps the FOCE flag: on other data the loaded fit recomputes the same modes.
+    df3b = copy(df3)
+    df3b.y = df3b.y .+ [0.5, 0.4, -0.3, -0.2, 0.6, 0.1]
+    dm3b = DataModel(model, df3b; primary_id = :ID, time_col = :t)
+    path = joinpath(mktempdir(), "foce.jld2")
+    save_fit(path, rf3)
+    @test NL.get_random_effects(dm3b, load_fit(path)).η[!, :η_1] ≈
+        NL.get_random_effects(dm3b, rf3).η[!, :η_1] atol = 1.0e-6
 end
 
 @testset "FOCEI outer gradient matches finite differences" begin
@@ -502,7 +551,7 @@ end
             η = RandomEffect(Normal(0.0, 1.0); column = :ID)
         end
         @formulas begin
-            y ~ Normal(a + η, σ)
+            y ~ Normal(_focei_count_eval(a + η), σ)
         end
     end
     df = DataFrame(
@@ -517,6 +566,30 @@ end
     dists = NL._focei_obs_dists_batch(dm, info, θu, zeros(info.n_b), const_cache, ll_cache)
     @test isconcretetype(eltype(dists))
     @test eltype(dists) <: Normal
+
+    # #529: a Gauss-Newton step evaluates the model once (the dual Jacobian pass) and takes
+    # the outcome distributions at b from its primal, equal to the Float64 pass.
+    llc = ll_cache isa AbstractVector ? ll_cache[1] : ll_cache
+    b = [0.3]
+    gn_step() = NL._focei_grad_negH_batch(dm, info, θu, b, const_cache, llc; interaction = true)
+    ref = gn_step()
+    _FOCEI_N_F64[] = 0
+    _FOCEI_N_DUAL[] = 0
+    @test gn_step() == ref
+    @test _FOCEI_N_F64[] == 0 && _FOCEI_N_DUAL[] == 3
+    parts = NL._focei_dists_jacobian(dm, info, θu, b, const_cache, llc, true)
+    @test parts[1] == NL._focei_obs_dists_batch(dm, info, θu, b, const_cache, llc)
+    # θ-dual outer pass: the primal keeps the θ partials
+    g = ForwardDiff.gradient(
+        v -> sum(NL._focei_negH_batch(dm, info, ComponentArray(v, getaxes(θu)), b, const_cache, llc; interaction = true)),
+        collect(θu)
+    )
+    @test all(isfinite, g)
+    # observed values and the step's ForwardDiff configs are built once per cache slot
+    ys = NL._focei_obs_values_batch(dm, info, llc)
+    @test NL._focei_obs_values_batch(dm, info, llc) === ys
+    @test ys == NL._focei_obs_values_batch(dm, info)
+    @test any(k -> k isa Tuple && first(k) === :phi_jac, keys(llc.focei_memo))
 end
 
 @testset "FOCEI closed-form scores match AD of logpdf" begin
@@ -589,6 +662,44 @@ end
     dm = DataModel(model, df; primary_id = :ID, time_col = :t)
     @test_throws ArgumentError fit_model(dm, NL.FOCE())
     @test NL._focei_validate_distributions(dm; ode_args = (), ode_kwargs = NamedTuple()) === nothing
+
+    # A LogitNormal random effect: b = 0 is outside its support (Exponential(0) throws in the
+    # up-front outcome check) and Distributions has no `mean` for it (FOCE's prior mean).
+    model_ln = @Model begin
+        @fixedEffects begin
+            mp = RealNumber(-0.5)
+            ω = RealNumber(0.7; scale = :log)
+            σ = RealNumber(0.2; scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @randomEffects begin
+            p = RandomEffect(LogitNormal(mp, ω); column = :ID)
+        end
+        @formulas begin
+            y ~ Exponential(p)
+            z ~ Normal(p, σ * (1 + p))
+        end
+    end
+    df_ln = DataFrame(
+        ID = repeat(1:4, inner = 2), t = repeat([0.0, 1.0], 4),
+        y = [0.3, 0.5, 0.2, 0.6, 0.4, 0.1, 0.7, 0.3],
+        z = [0.35, 0.42, 0.28, 0.33, 0.51, 0.47, 0.3, 0.38]
+    )
+    dm_ln = DataModel(model_ln, df_ln; primary_id = :ID, time_col = :t)
+    @test NL._default_re_approx(dm_ln) isa NL.FOCEI
+    m_ref = sum(w * (1 / (1 + exp(0.5 - 0.7 * x))) * pdf(Normal(), x) for (x, w) in zip(-12:0.001:12, Iterators.repeated(0.001)))
+    @test NL._foce_re_mean(LogitNormal(-0.5, 0.7)) ≈ m_ref rtol = 1.0e-8
+    θln = NL.get_params(dm_ln; scale = :untransformed)
+    vln, gln = NL.objective_and_gradient(NL.FOCE(), dm_ln, θln)
+    objln(x) = NL.objective_and_gradient(NL.FOCE(), dm_ln, ComponentArray(x, getaxes(θln)))[1]
+    @test isfinite(vln)
+    @test collect(gln) ≈ FiniteDifferences.grad(central_fdm(5, 1), objln, collect(θln))[1] rtol = 1.0e-5
+    for M in (NL.FOCEI, NL.FOCE)
+        r = fit_model(dm_ln, M(; optim_kwargs = (; maxiters = 3)); serialization = NL.EnsembleSerial())
+        @test isfinite(NL.get_objective(r))
+    end
 end
 
 @testset "FOCE objective is bounded when the frozen dispersion depends on θ (#457)" begin

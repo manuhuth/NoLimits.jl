@@ -39,6 +39,19 @@ function _assign_bins(x::Vector{Float64}, edges::Vector{Float64})
     return bins
 end
 
+# Bin positions: mean x of the binned data (edge midpoint for an empty bin). Quantile
+# edges of tied sampling times fall between the times, so edge midpoints shift the lines.
+function _bin_centers(x::Vector{Float64}, edges::Vector{Float64})
+    n_bins = length(edges) - 1
+    bins = _assign_bins(x, edges)
+    centers = Vector{Float64}(undef, n_bins)
+    for b in 1:n_bins
+        xb = x[bins .== b]
+        centers[b] = isempty(xb) ? (edges[b] + edges[b + 1]) / 2 : mean(xb)
+    end
+    return centers
+end
+
 function _weighted_quantile(values::Vector{Float64}, weights::Vector{Float64}, p::Float64)
     idx = sortperm(values)
     v = values[idx]
@@ -259,9 +272,13 @@ function _simulate_obs(
     return sim_x, sim_vals
 end
 
-function _representative_dist(dm::DataModel, obs_name::Symbol, x_axis_feature)
-    θ = get_θ0_untransformed(get_fixed(get_model(dm)))
-    η_vec = _default_random_effects_from_dm(dm, NamedTuple(), θ)
+# Outcome distribution at the first observation row; used only to classify the outcome type.
+function _representative_dist(
+        dm::DataModel, obs_name::Symbol, x_axis_feature;
+        θ::ComponentArray = get_θ0_untransformed(get_fixed(get_model(dm))),
+        constants_re::NamedTuple = NamedTuple()
+    )
+    η_vec = _default_random_effects_from_dm(dm, constants_re, θ)
     ind = get_individuals(dm)[1]
     obs_rows = get_obs_rows(get_row_groups(dm))[1]
     η_ind = η_vec[1]
@@ -274,9 +291,6 @@ function _representative_dist(dm::DataModel, obs_name::Symbol, x_axis_feature)
         )
     end
     vary = _varying_at(dm, ind, 1, obs_rows[1])
-    if get_de(get_model(dm)) === nothing && x_axis_feature !== nothing
-        vary = merge(vary, _dense_vary(dm, 0.0))
-    end
     η_row = _row_random_effects_at(dm, 1, 1, η_ind, rowwise_re; obs_only = true)
     obs = sol_accessors === nothing ?
         calculate_formulas_obs(get_model(dm), θ, η_row, get_const_cov(ind), vary) :

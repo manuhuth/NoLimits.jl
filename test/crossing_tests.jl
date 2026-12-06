@@ -164,6 +164,32 @@ end
     )
     @test isapprox(acc_ll.tc, 0.5; atol = 1.0e-6)
     @test isapprox(acc_pl.tc, 0.5; atol = 1.0e-6)
+
+    # Rosenbrock dense output joins the pre- and post-dose states, so the jump must not be
+    # located on it; a reset back below the level must not hide the smooth crossing at 0.95
+    # in the step that ends at the reset.
+    df_reset = DataFrame(
+        ID = [1, 1, 1], t = [0.0, 1.0, 2.0], y = [0.0, missing, -4.0],
+        zt = [missing, missing, 0.95], rz = [missing, missing, 0.0],
+        EVID = [0, 2, 0], AMT = [0.0, -5.0, 0.0], RATE = zeros(3), CMT = [1, 1, 1]
+    )
+    for alg in (nothing, Rodas5P())
+        m = alg === nothing ? _crossing_model() : set_solver_config(_crossing_model(); alg = alg)
+        for (d, lvl, tc_ref) in ((df, 1.0, 0.5), (df_reset, 0.95, 0.95))
+            dmk = DataModel(
+                m, d; primary_id = :ID, time_col = :t, evid_col = :EVID,
+                amt_col = :AMT, rate_col = :RATE, cmt_col = :CMT
+            )
+            θk = get_θ0_untransformed(dmk.model.fixed.fixed)
+            θk.level = lvl
+            ηk = NoLimits._default_random_effects_from_dm(dmk, NamedTuple(), θk)
+            indk = dmk.individuals[1]
+            prek = NoLimits.calculate_prede(dmk.model, θk, ηk[1], indk.const_cov)
+            acc = NoLimits._ll_solve_de(dmk, 1, θk, ηk[1], NoLimits._build_ll_cache_single(dmk), prek)
+            @test isapprox(acc.tc, tc_ref; atol = 1.0e-6)
+            @test acc.rv == 0.0
+        end
+    end
 end
 
 @testset "crossing_rootval likelihood is finite and AD-differentiable" begin

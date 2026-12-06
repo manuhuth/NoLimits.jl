@@ -29,6 +29,13 @@ Every function here obeys two conventions:
    individual `η`. Independent-subject models are simply the special case of one individual per
    batch.
 
+The public functions check their arguments once per call. A `b` of another length and a wrong
+number of values in `resolve_fitted_parameters` raise a `DimensionMismatch`; an individual or
+batch index outside the data, an unknown `scale`, a `level` that is not a positive integer or a
+NamedTuple of them, and `n_samples < 1` raise an `ArgumentError`; an unknown constant name in
+`free_parameter_layout` raises an error naming it. The internal kernels the fits use are not
+checked.
+
 ## The primitives
 
 | Layer | Functions |
@@ -66,8 +73,8 @@ preconditioning and free/constant merging stay in the fit. The gradient is a `Co
 on θ's axes (or the transformed axes), and each dispatch reuses the route its own fit
 differentiates, so the gradient vanishes at that method's own optimum. `Laplace` and `FOCEI`
 forward to the analytic `laplace_marginal_gradient` kernel with their own curvature;
-`GHQuadrature` sweeps the quadrature sum with the adaptive centers held fixed at θ, exactly as
-its fit does; `Pooled` differentiates through the plug-in `η(θ)`; `MLE` and `MAP` sweep the
+`GHQuadrature` sweeps the quadrature sum and differentiates the adaptive centers and scale as
+well, exactly as its fit does; `Pooled` differentiates through the plug-in `η(θ)`; `MLE` and `MAP` sweep the
 log-likelihood, with MAP's log-priors included. Penalties are opt-in
 (`include_penalty = true`, `penalty = (; a = 100.0)`).
 
@@ -76,7 +83,9 @@ order: central finite differences over the analytic gradient for `Laplace`/`FOCE
 evaluations, roughly five to six digits), a second-order ForwardDiff sweep elsewhere. Marginal
 methods also have per-batch forms (`objective_and_gradient(method, dm, θ, batch, b_star; …)`)
 and `MLE` a per-individual form, whose value and gradient pairs sum to the population pair -
-the property federated aggregation and per-subject clipping rely on.
+the property federated aggregation and per-subject clipping rely on. These pairs are
+unweighted: with `DataModel(...; weights)`, multiply each by its batch (individual) weight
+before summing.
 
 A user-defined `FittingMethod` joins this protocol by adding its own `objective_and_gradient`
 method; sampling-based methods (SAEM, MCEM, MCMC, VI) have no deterministic θ-objective and
@@ -314,6 +323,7 @@ complete_data_loglikelihood_per_individual
 re_logprior
 complete_data_loglikelihood_gradient
 complete_data_loglikelihood_hessian
+NoLimits.loglikelihood
 ```
 
 ### Posterior, empirical Bayes, and sampling
@@ -326,6 +336,9 @@ laplace_marginal_gradient
 ghq_marginal
 sample_random_effect_draws
 RandomEffectPosteriorSample
+NoLimits.get_draws
+NoLimits.get_log_weights
+NoLimits.get_ess
 EBEOptions
 ```
 
@@ -337,6 +350,10 @@ ExactHessianCurvature
 FisherInformationCurvature
 inner_curvature
 CurvatureWorkspace
+NoLimits.expected_information
+NoLimits.outcome_parameters
+NoLimits.dispersion_indices
+NoLimits.has_expected_information
 ```
 
 ### Fitting drivers and objective factory
@@ -367,6 +384,11 @@ optimize_parameters
 
 ```@docs
 GHQuadratureNodes
+NoLimits.get_nodes
+NoLimits.get_logweights
+NoLimits.get_signs
+NoLimits.get_dimension
+NoLimits.get_level
 build_sparse_grid
 get_sparse_grid
 build_tensor_product_grid

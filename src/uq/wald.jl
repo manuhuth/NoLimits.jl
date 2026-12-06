@@ -155,12 +155,50 @@ function _wald_closed_form_natural_vcov(
             push!(direct, j => v_new)
         end
     end
-    (all(isone, r) && isempty(direct)) && return Vn
+    (all(isone, r) && isempty(direct)) &&
+        return _wald_closed_form_natural_cov(Vn, est_t, Vt, active_kinds)
     Vn2 = Diagonal(r) * Vn * Diagonal(r)
     for (j, v) in direct
         Vn2[j, j] = v
     end
-    return Matrix{Float64}(0.5 .* (Vn2 .+ Vn2'))
+    Vn2 = Matrix{Float64}(0.5 .* (Vn2 .+ Vn2'))
+    return _wald_closed_form_natural_cov(Vn2, est_t, Vt, active_kinds)
+end
+
+# Exact covariances between :identity/:log coordinates (Gaussian and lognormal moments of
+# the transformed normal), replacing the sampled ones. When other kinds remain draw-based,
+# the mixed matrix is kept only if it is still PSD.
+function _wald_closed_form_natural_cov(
+        Vn::Matrix{Float64}, est_t::Vector{Float64}, Vt::Matrix{Float64},
+        active_kinds::AbstractVector
+    )
+    m = min(size(Vn, 1), length(active_kinds), size(Vt, 1))
+    exact = [active_kinds[j] === :identity || active_kinds[j] === :log for j in 1:m]
+    count(exact) >= 2 || return Vn
+    Vc = copy(Vn)
+    for i in 1:m, j in (i + 1):m
+        (exact[i] && exact[j]) || continue
+        li = active_kinds[i] === :log
+        lj = active_kinds[j] === :log
+        c = if !li && !lj
+            Vt[i, j]
+        elseif li && lj
+            exp(est_t[i] + est_t[j] + (Vt[i, i] + Vt[j, j]) / 2) * expm1(Vt[i, j])
+        else
+            # Stein's lemma: Cov(X, exp(Y)) = Cov(X, Y) E[exp(Y)]
+            k = li ? i : j
+            Vt[i, j] * exp(est_t[k] + Vt[k, k] / 2)
+        end
+        isfinite(c) || continue
+        Vc[i, j] = c
+        Vc[j, i] = c
+    end
+    if !(m == size(Vn, 1) && all(exact))
+        all(isfinite, Vc) || return Vn
+        λmin = eigmin(Symmetric(Vc))
+        λmin >= -1.0e-10 * max(maximum(abs, diag(Vc)), floatmin(Float64)) || return Vn
+    end
+    return Vc
 end
 
 # A :log/:logit coordinate whose transformed SE exceeds 10 sits at the boundary of its
@@ -183,12 +221,18 @@ end
 
 # Coordinates on a finite bound of their domain (#461). The Hessian there is that of the
 # unconstrained objective, so the Wald interval ignores the bound and is not valid.
-function _wald_at_bound(fe, method, free_names, active_idx, active_names, est_t, se_t)
+function _wald_at_bound(
+        fe, method, free_names, active_idx, active_names, est_t, se_t,
+        fit_constants = NamedTuple(), fit_bounds = nothing
+    )
     lower_t, upper_t = get_bounds_transformed(fe)
     lo_full = _coords_on_transformed_layout(fe, lower_t, free_names; natural = false)
     hi_full = _coords_on_transformed_layout(fe, upper_t, free_names; natural = false)
     # the fit's own lb/ub, as for the profile scan (#340)
-    lo_full, hi_full = _profile_effective_bounds(method, free_names, lo_full, hi_full)
+    lo_full, hi_full = _profile_effective_bounds(
+        fe, method, free_names, lo_full, hi_full;
+        fit_constants = fit_constants, fit_bounds = fit_bounds
+    )
     lo = lo_full[active_idx]
     hi = hi_full[active_idx]
     out = Symbol[]
@@ -211,7 +255,7 @@ function _finalize_wald_uqresult(
         fe, θ_hat_t, θ_hat_u, free_names, active_idx,
         active_names, active_kinds, θu_from_active, Vt_raw, backend_used, vcov,
         pseudo_inverse, n_draws, level, rng, method_sym, extra_diag, weighted::Bool = false;
-        method = nothing
+        method = nothing, fit_constants = NamedTuple(), fit_bounds = nothing
     )
     Vt, vcov_diag = _project_psd_covariance(
         Vt_raw; fallbacks = _wald_fallback_methods(method_sym, weighted)
@@ -290,7 +334,7 @@ function _finalize_wald_uqresult(
     Vn_use = _cov_from_draws(all(Vn_rows) ? Vn_src : Vn_src[Vn_rows, :])
     Vn_use = _wald_closed_form_natural_vcov(Vn_use, est_t, Vt, active_kinds)
     at_boundary = _wald_support_boundary!(Vn_use, se_t, active_kinds, active_names)
-    at_bound = _wald_at_bound(fe, method, free_names, active_idx, active_names, est_t, se_t)
+    at_bound = _wald_at_bound(fe, method, free_names, active_idx, active_names, est_t, se_t, fit_constants, fit_bounds)
     # Fewer than two usable draws leaves the sampled moments undefined. The closed forms
     # above still fill the :identity and :log coordinates exactly; the rest would read as
     # zero uncertainty, which is a lack of samples, not certainty (#338).
@@ -433,6 +477,7 @@ function _compute_uq_wald_no_re(
     active_idx = findall(identity, active_mask)
     isempty(active_idx) &&
         error("No UQ-eligible fixed-effect coordinates found. Mark parameters with calculate_se=true and ensure they are not fixed via constants.")
+    _info_conditional_se(fe, free_names, "wald")
 
     free_flat_names = _flat_names_for_free(fe, free_names)
     active_names = free_flat_names[active_idx]
@@ -560,7 +605,9 @@ function _compute_uq_wald_no_re(
         fe, θ_hat_t, θ_hat_u, free_names, active_idx,
         active_names, active_kinds, _θu_from_active, Vt_raw, backend_used, vcov,
         pseudo_inverse, n_draws, level, rng, _method_symbol(method), meat_diag,
-        _has_likelihood_weights(dm); method = method
+        _has_likelihood_weights(dm); method = method,
+        fit_constants = _fit_kw(res, :constants, NamedTuple()),
+        fit_bounds = _fit_kw(res, :fit_bounds, nothing)
     )
 end
 
@@ -619,6 +666,7 @@ function _compute_uq_wald_re(
     active_idx = findall(identity, active_mask)
     isempty(active_idx) &&
         error("No UQ-eligible fixed-effect coordinates found. Mark parameters with calculate_se=true and ensure they are not fixed via constants.")
+    _info_conditional_se(fe, free_names, "wald")
 
     free_flat_names = _flat_names_for_free(fe, free_names)
     active_names = free_flat_names[active_idx]
@@ -641,6 +689,7 @@ function _compute_uq_wald_re(
     xhat_active = xhat_full[active_idx]
 
     _, batch_infos, const_cache = _build_re_batch_infos(dm, constants_re_use)
+    approx_method isa GHQuadrature || (batch_infos = _chart_batch_infos(dm, batch_infos))
     ebe_cache = _init_laplace_eval_cache(length(batch_infos), Float64)
     cache_opts = LaplaceCacheOptions(0.0)
     use_penalty = !isempty(keys(penalty_use))
@@ -697,7 +746,8 @@ function _compute_uq_wald_re(
             active_names, active_kinds, _θu_from_active, Vt_raw, :louis, vcov,
             pseudo_inverse, n_draws, level, rng, _method_symbol(source_method),
             merge((; approximation_method = :louis), meat_diag), weighted;
-            method = source_method
+            method = source_method, fit_constants = _fit_kw(res, :constants, NamedTuple()),
+            fit_bounds = _fit_kw(res, :fit_bounds, nothing)
         )
     end
 
@@ -712,7 +762,8 @@ function _compute_uq_wald_re(
                 bll = _ghq_batch_ll(
                     dm, info,
                     _symmetrize_psd_params(θu, fe),
-                    const_cache, ll_cache_local, approx_method.level
+                    const_cache, ll_cache_local, approx_method.level;
+                    inner = _ghq_inner_kwargs(approx_method, dm)
                 )
                 bll == -Inf && return Inf
                 total += _batch_weight(dm, get_inds(info)) * bll
@@ -804,7 +855,8 @@ function _compute_uq_wald_re(
                     bll = _ghq_batch_ll(
                         dm, info_single[1],
                         _symmetrize_psd_params(θu, fe),
-                        const_cache, ll_cache_local, approx_method.level
+                        const_cache, ll_cache_local, approx_method.level;
+                        inner = _ghq_inner_kwargs(approx_method, dm)
                     )
                     # The Laplace branch below is already weighted per batch.
                     bll == -Inf ? Inf : -_batch_weight(dm, get_inds(info)) * bll
@@ -843,6 +895,8 @@ function _compute_uq_wald_re(
         active_names, active_kinds, _θu_from_active, Vt_raw, backend_used, vcov,
         pseudo_inverse, n_draws, level, rng, _method_symbol(source_method),
         merge((; approximation_method = _method_symbol(approx_method)), meat_diag),
-        _has_likelihood_weights(dm); method = source_method
+        _has_likelihood_weights(dm); method = source_method,
+        fit_constants = _fit_kw(res, :constants, NamedTuple()),
+        fit_bounds = _fit_kw(res, :fit_bounds, nothing)
     )
 end

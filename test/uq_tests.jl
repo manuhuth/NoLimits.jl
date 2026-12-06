@@ -462,6 +462,33 @@ end
     @test ion.lower[1] == 0.25
     @test get_uq_diagnostics(up_on).right_status == [:Identifiable]
 
+    # A partial NamedTuple bound is resolved as the fit resolved it (it raised a FieldError),
+    # and a vector bound is ordered over the fit's free parameters, also when compute_uq
+    # fixes some of them.
+    res_nt = fit_model(dm, NoLimits.MLE(; lb = (; a = 0.25)))
+    @test get_uq_diagnostics(compute_uq(res_nt; method = :wald, n_draws = 20)).at_bound == [:a]
+    up_nt = compute_uq(res_nt; method = :profile)
+    @test get_uq_intervals(up_nt; scale = :transformed, as_component = false).lower[1] == 0.25
+    σ_on = NoLimits.get_params(res_on; scale = :untransformed).σ
+    uq_c = compute_uq(res_on; method = :wald, n_draws = 20, constants = (; σ = σ_on))
+    @test get_uq_diagnostics(uq_c).at_bound == [:a]
+
+    # The fit stores the box it searched; a result without it (an older saved fit) is
+    # resolved from the method, and a vector bound that matches no layout of the fit is an
+    # error instead of a silent fallback to the declared bounds (#507).
+    @test NoLimits.get_fit_kwargs(res_on).fit_bounds.lb.a == 0.25
+    @test NoLimits.get_fit_kwargs(res_on).fit_bounds.ub.a == Inf
+    kw_old = Base.structdiff(NoLimits.get_fit_kwargs(res_on), NamedTuple{(:fit_bounds,)})
+    old_fit(m) = NoLimits.FitResult(
+        m, NoLimits.get_result(res_on), NoLimits.get_summary(res_on),
+        NoLimits.get_diagnostics(res_on), dm, NoLimits.get_fit_args(res_on), kw_old
+    )
+    res_old = old_fit(NoLimits.get_method(res_on))
+    @test get_uq_diagnostics(compute_uq(res_old; method = :wald, n_draws = 20)).at_bound == [:a]
+    @test_throws ArgumentError compute_uq(
+        old_fit(NoLimits.MLE(; lb = [0.25, -Inf, 0.0])); method = :wald, n_draws = 20
+    )
+
     # Control: the same model fitted without the box does find both endpoints, and they
     # lie outside it — which is exactly what the bounded profile must not report.
     res_free = fit_model(dm, NoLimits.MLE())
@@ -480,6 +507,22 @@ end
     # single draw used to report it as exactly zero.
     @test get_uq_vcov(uq; scale = :natural)[1, 1] ≈ get_uq_vcov(uq; scale = :transformed)[1, 1]
     @test get_uq_vcov(uq; scale = :natural)[1, 1] > 0
+
+    # Covariances between :identity/:log coordinates are closed-form too, so they neither
+    # vanish for one draw nor collapse to correlation ±1 for two.
+    res3 = fit_model(fx_nore_dm(), NoLimits.MLE())
+    for (nd, seed) in ((1, 1), (2, 1), (2, 2))
+        u3 = compute_uq(res3; method = :wald, n_draws = nd, rng = Random.Xoshiro(seed))
+        Vt = get_uq_vcov(u3; scale = :transformed)
+        μ = get_uq_estimates(u3; scale = :transformed, as_component = false)
+        Vn = get_uq_vcov(u3; scale = :natural)
+        Eσ = exp(μ[3] + Vt[3, 3] / 2)   # coordinates (a, b, log σ)
+        @test Vn[1, 2] ≈ Vt[1, 2] rtol = 1.0e-10
+        @test Vn[1, 3] ≈ Vt[1, 3] * Eσ rtol = 1.0e-10
+        @test Vn[2, 3] ≈ Vt[2, 3] * Eσ rtol = 1.0e-10
+        @test Vn[3, 3] ≈ expm1(Vt[3, 3]) * Eσ^2 rtol = 1.0e-10
+        @test Vn ≈ Vn'
+    end
 end
 
 @testset "_profile_scan_bounds: interior estimates near a bound survive (#341)" begin
@@ -551,6 +594,86 @@ end
     )
     @test get_uq_diagnostics(uq_w).left_status == [:NonIdentifiable]
     @test get_uq_diagnostics(uq_w).right_status == [:NonIdentifiable]
+
+    # Linear regression references: the profile of the intercept `a` with `b` (clipped to
+    # its box) and σ profiled out rises by n/2 log(RSS(a)/RSS(â)).
+    q2 = quantile(Chisq(1), 0.95) / 2
+    function bisect(f, lo, hi)
+        flo = f(lo)
+        for _ in 1:200
+            m = (lo + hi) / 2
+            (f(m) > 0) == (flo > 0) ? (lo = m) : (hi = m)
+        end
+        return (lo + hi) / 2
+    end
+    function exact_a_ci(t, y, blo, bhi, ah, span)
+        bstar(a) = clamp(sum(t .* (y .- a)) / sum(t .^ 2), blo, bhi)
+        rss(a) = sum((y .- a .- bstar(a) .* t) .^ 2)
+        lr(a) = length(y) / 2 * log(rss(a) / rss(ah))
+        return (bisect(a -> lr(a) - q2, ah - span, ah), bisect(a -> lr(a) - q2, ah, ah + span))
+    end
+
+    # An uncentred covariate makes `a` and `b` almost collinear: the profile interval of
+    # `a` is ~700 conditional standard errors wide, and the default window must reach it.
+    n5 = 30
+    df5 = DataFrame(ID = 1:n5, t = collect(range(1000.0, 1005.0; length = n5)))
+    df5.y = 3.0 .+ 0.2 .* df5.t .+ 0.8 .* randn(Random.Xoshiro(11), n5)
+    res5 = fit_model(DataModel(fx_nore_model(), df5; primary_id = :ID, time_col = :t), NoLimits.MLE())
+    ah5 = (hcat(ones(n5), df5.t) \ df5.y)[1]
+    lo5, hi5 = exact_a_ci(df5.t, df5.y, -Inf, Inf, ah5, 5000.0)
+    i5 = get_uq_intervals(compute_uq(res5; method = :profile); as_component = false)
+    hw5 = (hi5 - lo5) / 2
+    @test abs(i5.lower[1] - lo5) < 0.01 * hw5
+    @test abs(i5.upper[1] - hi5) < 0.01 * hw5
+
+    # `b` pinned to a fit-time bound it leaves along one branch of the profile of `a`: the
+    # endpoint must follow the re-optimized `b`, for the default and the fixed-step profiler.
+    n10 = 40
+    df10 = DataFrame(ID = 1:n10, t = collect(range(0.5, 4.0; length = n10)))
+    df10.y = 1.0 .+ 2.0 .* df10.t .+ 0.5 .* randn(Random.Xoshiro(4), n10)
+    dm10 = DataModel(fx_nore_model(), df10; primary_id = :ID, time_col = :t)
+    bols = (hcat(ones(n10), df10.t) \ df10.y)[2]
+    for (blo, bhi) in ((bols + 0.3, Inf), (-Inf, bols - 0.3))
+        res10 = fit_model(dm10, NoLimits.MLE(; lb = (; a = -Inf, b = blo, σ = -Inf), ub = (; a = Inf, b = bhi, σ = Inf)))
+        ah10 = sum(df10.y .- clamp(bols, blo, bhi) .* df10.t) / n10
+        lo10, hi10 = exact_a_ci(df10.t, df10.y, blo, bhi, ah10, 10.0)
+        hw10 = (hi10 - lo10) / 2
+        for pm in (:LIN_EXTRAPOL, :FIXED_STEP)
+            i10 = get_uq_intervals(compute_uq(res10; method = :profile, profile_method = pm); as_component = false)
+            @test abs(i10.lower[1] - lo10) < 0.01 * hw10
+            @test abs(i10.upper[1] - hi10) < 0.01 * hw10
+        end
+    end
+
+    # ProbabilityVector: the natural-scale interval of each cell probability, including the
+    # derived last one, is its binomial profile interval (not the stick endpoints pushed
+    # through the inverse transform with the other sticks at the estimate).
+    model_pv = @Model begin
+        @fixedEffects begin
+            p = ProbabilityVector([0.25, 0.25, 0.25, 0.25])
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @formulas begin
+            y ~ Categorical(p)
+        end
+    end
+    counts = [20, 40, 25, 15]
+    npv = sum(counts)
+    ys = vcat([fill(j, counts[j]) for j in 1:4]...)
+    dm_pv = DataModel(model_pv, DataFrame(ID = 1:npv, t = zeros(npv), y = ys); primary_id = :ID, time_col = :t)
+    uq_pv = compute_uq(fit_model(dm_pv, NoLimits.MLE()); method = :profile, profile_ftol_abs = 1.0e-10)
+    names_pv = get_uq_parameter_names(uq_pv; scale = :natural)
+    @test names_pv == [:p_1, :p_2, :p_3, :p_4]
+    ipv = get_uq_intervals(uq_pv; scale = :natural, as_component = false)
+    for j in 1:4
+        k, ph = counts[j], counts[j] / npv
+        lr(p) = k * log(ph / p) + (npv - k) * log((1 - ph) / (1 - p))
+        lo, hi = bisect(p -> lr(p) - q2, 1.0e-12, ph), bisect(p -> lr(p) - q2, ph, 1 - 1.0e-12)
+        @test abs(ipv.lower[j] - lo) < 0.01 * (hi - lo) / 2
+        @test abs(ipv.upper[j] - hi) < 0.01 * (hi - lo) / 2
+    end
 end
 
 @testset "UQ profile for Laplace" begin

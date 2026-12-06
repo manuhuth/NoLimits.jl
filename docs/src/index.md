@@ -81,8 +81,9 @@ plot_fits(res; ncols=2)
 
 ![Fitted exponential-decay trajectories against the observations, one panel per subject.](figures/qs/p_fit.png)
 
-Swapping `NoLimits.Laplace()` for `NoLimits.SAEM()`, `NoLimits.MCEM()`, or `NoLimits.MCMC()`
-refits the same model with a different estimator, and nothing else changes. The full walkthrough
+Swapping `NoLimits.Laplace()` for `NoLimits.SAEM()` or `NoLimits.MCEM()` refits the same model
+with a different estimator. `NoLimits.MCMC()` (with `import Turing`) additionally needs a prior on
+each fixed effect, e.g. `RealNumber(10.0, scale=:log, prior=LogNormal(log(10.0), 1.0))`. The full walkthrough
 is in the [Quickstart](quickstart.md).
 
 ## Why NoLimits.jl?

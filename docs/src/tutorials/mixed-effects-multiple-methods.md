@@ -393,7 +393,7 @@ compare_parameters(
 
 ## Step 7: Fitted Trajectories for the First Two Individuals
 
-The clearest comparison is in predictive space: do the fitted trajectories agree on the data? Below are the first two trees under each method; for MCMC we add posterior predictive bands (5th/95th percentiles), which fold in both parameter and random-effect uncertainty.
+The clearest comparison is in predictive space: do the fitted trajectories agree on the data? Below are the first two trees under each method; for MCMC we add posterior credible bands (5th/95th percentiles) of the predicted mean, which fold in both parameter and random-effect uncertainty but not observation noise.
 
 ```julia
 inds = collect(1:min(2, length(dm.individuals)))
@@ -472,14 +472,14 @@ p_fit_saem
 
 With default settings and sensible starts, SAEM is visually indistinguishable from the others, tracking the saturating curve cleanly. This is the payoff of the starting-value discussion in Step 3: once the sampler begins in a sensible region, the out-of-the-box configuration recovers the population parameters (`phi3 ≈ 639`, `log_vmax ≈ 5.04`, `omega ≈ 0.16`) to within stochastic noise.
 
-MCMC fit plot (with posterior predictive bands):
+MCMC fit plot (with posterior credible bands):
 
 ```julia
 p_fit_mcmc
 ```
 
 <!- injected:t1-pfitmcmc ->
-![MCMC fitted trajectories with posterior predictive bands for the first two trees.](figures/t1/p_fit_mcmc.png)
+![MCMC fitted trajectories with posterior credible bands for the first two trees.](figures/t1/p_fit_mcmc.png)
 
 ## Step 8: Observation Distribution Diagnostics (First Individual)
 

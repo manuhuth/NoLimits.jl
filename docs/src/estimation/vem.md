@@ -130,10 +130,11 @@ Batch weights of the `DataModel` (`DataModel(...; weights = :w)`) multiply the E
 term of each random-effect batch, and its marginal-likelihood term in the `refine` step and
 in the reported objective, so a weight of 2 is equivalent to a duplicated individual. The
 optimal variational distribution of a batch does not depend on its weight. Random-effect
-levels fixed through `constants_re` enter as for Laplace: with the prior density of the fixed
-values, counted once per fixed level (not once per batch that contains it), and a batch without
-free levels (and hence without variational distribution) with its log-likelihood at the fixed
-values. Batches of weight zero do not enter the objective; their reported variational
+levels fixed through `constants_re` are conditioned on, as for Laplace: they contribute the
+conditional likelihood of their observations, their prior density is not added (only whether
+the fixed value lies in the support of the random-effect distribution is checked), and a batch
+without free levels (and hence without variational distribution) contributes its
+log-likelihood at the fixed values. Batches of weight zero do not enter the objective; their reported variational
 distribution is the Laplace approximation at ``\hat\theta``.
 
 With `DataModel(...; likelihood_weights = :v)` each individual's conditional log-likelihood in the ELBO is multiplied by its weight, so `q` approximates the posterior of the weighted integrand of [Conditional-Likelihood Weights](../data-model-construction.md#Conditional-Likelihood-Weights). `sample_random_effects` therefore does not draw from `q` in this case but from the Laplace approximation of the unweighted conditional posterior at ``\hat\theta``.
@@ -143,7 +144,11 @@ With `DataModel(...; likelihood_weights = :v)` each individual's conditional log
 - `family = :dense`: full lower-triangular scale; `:diagonal` gives a mean-field family,
   which cannot represent posterior correlations between random effects.
 - `expectation = :auto`, `n_samples = :auto`: quadrature for batches with at most three
-  random effects, otherwise `n_samples` fixed draws (`:auto` uses max(16, 4 n_b)).
+  random effects, otherwise `n_samples` fixed draws (`:auto` uses max(16, 4 n_b)). With
+  fewer draws than n_b + 1 (dense family, `PlanarFlowFamily`) or a single draw (diagonal
+  family) the sample-average ELBO has no maximum, and `fit_model` raises an
+  `ArgumentError`. A `PlanarFlowFamily` always uses Monte Carlo draws;
+  `expectation = :quadrature` is rejected for it.
 - `init = :laplace`: start each q at the Laplace approximation of the batch posterior at
   the starting values; `:prior` starts from the random-effect prior.
 - `refine = :auto`, `refine_nodes = 64`: after the joint fit, maximize an adaptive

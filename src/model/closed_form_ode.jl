@@ -11,7 +11,7 @@ import Distributions
 # When a `@DifferentialEquation` system is provably linear in its states with a
 # diagonal, time-constant coefficient matrix and constant forcing, each state
 # decouples to a scalar ODE `xᵢ' = aᵢ·xᵢ + bᵢ` with the elementary closed form
-#     xᵢ(t) = xᵢ(0) + Δ·(aᵢ·xᵢ(0) + bᵢ)·φ(aᵢ·Δ),   φ(z) = expm1(z)/z
+#     xᵢ(t) = exp(aᵢΔ)·xᵢ(0) + Δ·bᵢ·φ(aᵢ·Δ),   φ(z) = expm1(z)/z
 # (equal to `exp(aᵢΔ)xᵢ(0) + (bᵢ/aᵢ)(exp(aᵢΔ)−1)`, with the aᵢ→0 limit built in).
 # Scalar `exp` only: no matrix exponential, no eigendecomposition, no nested AD.
 # ---------------------------------------------------------------------------
@@ -261,9 +261,9 @@ end
     return expm1(z) / z
 end
 
-# x(Δ) = x0 + Δ·(a·x0 + b)·φ(a·Δ) — the diagonal scalar closed form, exact and
-# regular as a→0.
-@inline _cf_state_value(a, b, x0, Δ) = x0 + Δ * (a * x0 + b) * _phi_expm1(a * Δ)
+# x(Δ) = exp(a·Δ)·x0 + Δ·b·φ(a·Δ) — the diagonal scalar closed form, regular as
+# a→0. Keeps x0 out of a difference, so decaying tails keep their relative accuracy.
+@inline _cf_state_value(a, b, x0, Δ) = exp(a * Δ) * x0 + Δ * b * _phi_expm1(a * Δ)
 
 # sinh(x)/x with the smooth x→0 limit (even Taylor). Underlies the divided
 # difference below, which is what makes the ka ≈ ke case numerically stable.
@@ -309,7 +309,7 @@ end
 # hybrid path — for a small dense system the numerical solver is hard to beat on the
 # gradient, so `:auto` does not route general-linear systems here; see
 # `get_closed_form_plan`.)
-_cf_matexp(M::AbstractMatrix{<:AbstractFloat}) = exp(M)
+_cf_matexp(M::AbstractMatrix{<:AbstractFloat}) = (_matexp_checked_norm(M); exp(M))
 _cf_matexp(M::AbstractMatrix{<:Real}) = _matexp(M)
 function _cf_matexp(
         M::AbstractMatrix{
@@ -321,6 +321,7 @@ function _cf_matexp(
         Tg, V <: AbstractFloat, N,
     }
     Mv = ForwardDiff.value.(M)
+    _matexp_checked_norm(Mv)
     Ev = exp(Mv)
     dEs = ntuple(N) do k
         _, F = _expm_frechet(Mv, ForwardDiff.partials.(M, k))

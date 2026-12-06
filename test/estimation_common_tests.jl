@@ -106,6 +106,14 @@ end
     ll1 = loglikelihood(dm, θ, η_list)
     ll2 = loglikelihood(dm, θ, η_list)
     @test ll1 == ll2
+
+    # A single cache keeps its own solver settings under EnsembleThreads.
+    crude = (; abstol = 1.0e-1, reltol = 1.0e-1)
+    c = build_ll_cache(dm; ode_kwargs = crude)
+    ll_c = loglikelihood(dm, θ, η_list; cache = c, serialization = EnsembleSerial())
+    @test ll_c != ll1
+    @test ll_c == loglikelihood(dm, θ, η_list; ode_kwargs = crude)
+    @test loglikelihood(dm, θ, η_list; cache = c, serialization = EnsembleThreads()) == ll_c
 end
 
 @testset "loglikelihood threading (non-ODE)" begin
@@ -532,6 +540,24 @@ end
     @test NoLimits._needs_rowwise_random_effects(dm, 1; obs_only = true)
     @test NoLimits._needs_rowwise_random_effects(dm, 2; obs_only = true)
     @test ll ≈ ll_expected atol = 1.0e-12
+
+    # The per-row η layout is cached per individual and keyed on the layout of η (#529)
+    cache = NoLimits.build_ll_cache(dm)
+    ll1 = NoLimits._loglikelihood_individual(dm, 1, θ, η_list[1], cache)
+    @test ll1 ≈ ll_expected - logpdf(Normal(0.1, 0.2), -0.15) - logpdf(Normal(0.3, 0.2), 0.2) atol = 1.0e-12
+    @test cache.row_re[1] !== nothing
+    η_other = ComponentArray((; ζ = 5.0, η_year = [0.1, 0.4]))
+    @test NoLimits._loglikelihood_individual(dm, 1, θ, η_other, cache) ≈ ll1 atol = 1.0e-12
+    @test NoLimits._loglikelihood_individual(dm, 1, θ, η_list[1], cache) ≈ ll1 atol = 1.0e-12
+    @test (@allocated NoLimits._loglikelihood_individual(dm, 1, θ, η_list[1], cache)) <= 3 * 256
+
+    # SAEM closed-form residual statistics on the same per-row η (#529)
+    st, ok = NoLimits._saem_collect_outcome_stats_individual(
+        dm, 1, θ, η_list[1], NoLimits.build_ll_cache(dm), (; y = :σ), Random.Xoshiro(1)
+    )
+    @test ok
+    @test st.y.n == 3
+    @test st.y.ss ≈ (0.05 - θ.a - 0.1)^2 + (0.55 - θ.a - 0.4)^2 + (0.35 - θ.a - 0.4)^2 atol = 1.0e-14
 end
 
 # A numeric error raised by the model itself (here `log` of a negative argument) must
@@ -830,12 +856,42 @@ end
         get_marginal_likelihood(res_g; level = 3, serialization = _INV_SER),
         ml2; rtol = 1.0e-8
     )
-    # Default level :auto starts at the fit's level and refines until two levels agree (#456).
-    ml_auto = @test_logs (:info, r"level = 3") match_mode = :any get_marginal_likelihood(
+    # Default level :auto starts at the fit's level and refines until two levels agree (#456);
+    # scalar batches compare L with 2L + 1 (#533).
+    ml_auto = @test_logs (:info, r"level = 5 \(levels 2 and 5 agree") match_mode = :any get_marginal_likelihood(
         res_g; serialization = _INV_SER
     )
     @test isapprox(ml_auto, ml2; rtol = 1.0e-8)
     @test_throws ArgumentError get_marginal_likelihood(res_g; level = :bogus)
+    # Poisson: not exact at any level, so the scalar rule is actually exercised; the value
+    # agrees with a fine explicit rule.
+    res_p = fx_pois_laplace()
+    ml_p = @test_logs (:info, r"agree within") match_mode = :any get_marginal_likelihood(
+        res_p; serialization = _INV_SER
+    )
+    @test isapprox(ml_p, get_marginal_likelihood(res_p; level = 201, serialization = _INV_SER); atol = 1.0e-2)
+    # The refinement stops at `max_level` with a warning (#533); here at the start level 3.
+    ml_cap = @test_logs (:warn, r"reached max_level = 3") match_mode = :any get_marginal_likelihood(
+        res_p; max_level = 3, serialization = _INV_SER
+    )
+    @test isapprox(ml_cap, get_marginal_likelihood(res_p; level = 3, serialization = _INV_SER); rtol = 1.0e-12)
+    @test_throws ArgumentError get_marginal_likelihood(res_p; max_level = 0)
+    @test NoLimits._quadrature_auto_remaining(0.01, 0.1) ≈ 0.01 * 0.1 / 0.9
+    @test NoLimits._quadrature_auto_remaining(0.2, 0.1) === nothing
+    # The stopping test (#533): an algebraically converging sequence (error 0.4 / (L / 41))
+    # whose neighbouring steps are below 0.01 does not stop the multi-dimensional rule;
+    # a geometrically converging one does, once its extrapolated remaining error is small.
+    alg(L) = -90.0 - 0.4 * 41 / L
+    s1, s2 = abs(alg(41) - alg(40)), abs(alg(42) - alg(41))
+    @test s2 < 1.0e-2
+    @test !NoLimits._quadrature_auto_done(false, s2, s1, 1.0e-2)
+    @test !NoLimits._quadrature_auto_done(false, s2, NaN, 1.0e-2)   # first step
+    @test !NoLimits._quadrature_auto_done(false, 0.02, 0.01, 1.0e-2)  # steps grow
+    geo(L) = -90.0 + 0.3^L
+    @test NoLimits._quadrature_auto_done(false, abs(geo(6) - geo(5)), abs(geo(5) - geo(4)), 1.0e-2)
+    @test NoLimits._quadrature_auto_done(false, 0.0, NaN, 1.0e-2)
+    @test NoLimits._quadrature_auto_done(true, 5.0e-3, NaN, 1.0e-2)
+    @test !NoLimits._quadrature_auto_done(true, 2.0e-2, 1.0, 1.0e-2)
 
     # Laplace: the accessor re-solves the EB modes instead of reusing the fit's, and
     # -½logdet(-H(b*)) is not stationary in b*, so the gap tracks the mode tolerance
@@ -961,6 +1017,20 @@ end
     # FOCEI dispatches on a fixed family whitelist for its Fisher-information
     # surrogate, so it rejects censored outcomes by design rather than silently.
     @test_throws ErrorException fit_model(dm, NoLimits.FOCEI())
+
+    # Truncation at ±Inf or at a support edge: Distributions' normalizer has NaN Dual
+    # partials in the scale, which left the scale of a truncated outcome at its start value.
+    for (mk, mref, x) in (
+            (s -> truncated(Normal(1.0, s), -Inf, 2.0), s -> truncated(Normal(1.0, s); upper = 2.0), 0.5),
+            (s -> truncated(Normal(1.0, s), 0.0, Inf), s -> truncated(Normal(1.0, s); lower = 0.0), 0.5),
+            (s -> truncated(LogNormal(0.0, s), 0.0, 5.0), s -> truncated(LogNormal(0.0, s); upper = 5.0), 1.2),
+            (s -> truncated(Exponential(s), 0.0, 5.0), s -> truncated(Exponential(s); upper = 5.0), 1.2),
+        )
+        f = s -> NoLimits._accum_obs_cols(zero(s), (; y = mk(s)), (; y = [x]), 1)
+        fref = s -> logpdf(mref(s), x)
+        @test f(0.8) ≈ fref(0.8)
+        @test ForwardDiff.derivative(f, 0.8) ≈ ForwardDiff.derivative(fref, 0.8)
+    end
 end
 
 # Invalid iteration/chain/sample counts used to construct fine and fail deep inside the
@@ -1150,6 +1220,15 @@ end
     @test m_d.optim_kwargs == m_nt.optim_kwargs
     @test m_d.e_step.turing_kwargs == m_nt.e_step.turing_kwargs
     @test m_d.ebe.optim_kwargs == m_nt.ebe.optim_kwargs
+    # Any other optim_kwargs value is rejected by every constructor (#533).
+    for T in (
+            NoLimits.MLE, NoLimits.MAP, NoLimits.Pooled, NoLimits.PooledMap, NoLimits.Laplace,
+            NoLimits.FOCEI, NoLimits.GHQuadrature, NoLimits.MCEM, NoLimits.VEM,
+        )
+        @test_throws "$(nameof(T)): optim_kwargs must be a NamedTuple" T(; optim_kwargs = 5)
+    end
+    @test_throws "SAEM: optim_kwargs must be a NamedTuple" NoLimits.SAEM(; louis_draws = 50, optim_kwargs = [1])
+    @test_throws "MiniBatch: optim_kwargs must be a NamedTuple" NoLimits.MiniBatch(NoLimits.MLE(); schedule = 2, optim_kwargs = 5)
     @test NoLimits.MCMC(; turing_kwargs = Dict("n_samples" => 2)).turing_kwargs ==
         NoLimits.MCMC(; turing_kwargs = (; n_samples = 2)).turing_kwargs
     @test_throws ErrorException NoLimits.MCMC(; turing_kwargs = Dict("n_samples" => 0))
@@ -1605,6 +1684,15 @@ end
         NL._postfit_param_problems(
             dm, ComponentArray(a = 0.2, σ = log(1000.0), ω = log(0.3)),
             ComponentArray(a = 0.2, σ = log(1000.0), ω = log(0.35))
+        )
+    )
+    # A restart at the estimate moves nothing; a large residual SD does not flag ω.
+    θ_opt = ComponentArray(a = 0.2, σ = log(1.0e4), ω = log(0.3))
+    @test isempty(NL._postfit_param_problems(dm, θ_opt, θ_opt))
+    @test !isempty(
+        NL._postfit_param_problems(
+            dm, ComponentArray(a = 0.2, σ = 0.0, ω = log(1.0e-6)),
+            ComponentArray(a = 1.5, σ = log(1.0e4), ω = log(1.0e-6))
         )
     )
 

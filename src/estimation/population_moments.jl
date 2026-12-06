@@ -87,8 +87,8 @@ end
 @inline _pm_scalar_or(v, j) = v isa Number ? v : v[j]
 
 # additive-Gaussian negative log-likelihood of an observed moment vector vs prediction,
-# with per-entry or scalar noise standard deviation σ. `offset` is added to each
-# prediction entry (the measurement-variance add-on), avoiding a per-eval temporary.
+# with per-entry or scalar noise standard deviation σ. `offset` (scalar or per-entry) is
+# added to each prediction entry (the measurement-variance add-on), avoiding a per-eval temporary.
 function _pm_gauss_nll(obs, pred, σ; offset = 0.0)
     length(pred) == length(obs) ||
         error("population_moment_term: the model predicts $(length(pred)) time point(s) but $(length(obs)) were observed; a prefix is not scored implicitly (#343).")
@@ -97,7 +97,7 @@ function _pm_gauss_nll(obs, pred, σ; offset = 0.0)
     acc = zero(eltype(pred))
     @inbounds for j in eachindex(obs)
         s = _pm_scalar_or(σ, j)
-        r = (obs[j] - (pred[j] + offset)) / s
+        r = (obs[j] - (pred[j] + _pm_scalar_or(offset, j))) / s
         acc += log(2π * s^2) + r^2
     end
     return 0.5 * acc
@@ -129,7 +129,8 @@ and directly informs the random-effect SDs in `re_half`.
   `sd_mean`: its noise SD (scalar or per-time vector; typically from experimental
   replicates). Required iff `mean` is supplied.
 - `var`, `sd_var`: observed population-variance time series and its noise SD (SCSH).
-- `meas_var`: single-cell measurement-noise variance added to the model variance (SCSH).
+- `meas_var`: single-cell measurement-noise variance added to the model variance (SCSH;
+  scalar or per-time vector matching `var`).
 - `postprocess`: optional `μ -> μ'` transform applied to the population MEAN before it is
   compared to `mean` — e.g. the apoptosis population-average fraction normalization
   (species means divided by their totals, paper eqs 68–73). Applied to the mean only;
@@ -161,10 +162,14 @@ function population_moment_term(;
         all(s -> isfinite(s) && s > 0, sd) ||
             throw(ArgumentError("population_moment_term: `$(name)` must be finite and strictly positive."))
     end
+    has_mean && !all(v -> v isa Real && isfinite(v), mean) &&
+        throw(ArgumentError("population_moment_term: `mean` must be finite (no NaN or missing entries)."))
     has_var && !all(v -> isfinite(v) && v >= 0, var) &&
         throw(ArgumentError("population_moment_term: `var` must be finite and nonnegative."))
     all(v -> isfinite(v) && v >= 0, meas_var) ||
         throw(ArgumentError("population_moment_term: `meas_var` must be finite and nonnegative."))
+    meas_var isa Number || !has_var || length(meas_var) == length(var) ||
+        throw(ArgumentError("population_moment_term: `meas_var` has $(length(meas_var)) entries but `var` has $(length(var)); pass a scalar or a matching vector."))
     size(samples, 2) >= 2 ||
         throw(ArgumentError("population_moment_term: `samples` must have at least two sample columns."))
     return function pop_moment_nll(θu)

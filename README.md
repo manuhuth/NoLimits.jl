@@ -211,8 +211,9 @@ compute_uq(res; method=:wald)           # uncertainty
 plot_fits(res)                          # fit vs. data
 ```
 
-Swapping the inference paradigm is a one-line change: `fit_model(dm, SAEM())`, `fit_model(dm, MCEM())`,
-or `fit_model(dm, MCMC())` all fit the *same* model (`MCMC` needs `import Turing`). More examples (neural-ODE models, Markov-model
+Swapping the estimator is a one-line change: `fit_model(dm, SAEM())` and `fit_model(dm, MCEM())`
+fit the *same* model. `fit_model(dm, MCMC())` (with `import Turing`) additionally needs a prior on each
+fixed effect, e.g. `RealNumber(10.0, scale=:log, prior=LogNormal(log(10.0), 1.0))`. More examples (neural-ODE models, Markov-model
 outcomes, normalizing-flow random effects, count outcomes, censored data, and multi-method
 comparison) are in the [Tutorials](https://manuhuth.github.io/NoLimits.jl/dev/tutorials/mixed-effects-multiple-methods).
 

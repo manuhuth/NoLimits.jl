@@ -56,8 +56,7 @@ df = DataFrame(
 dm = DataModel(model, df; primary_id=:ID, time_col=:t)
 
 method = NoLimits.SAEM(;
-    sampler=MH(),
-    turing_kwargs=(n_adapt=0, progress=false),
+    sampler=SaemixMH(),
     mcmc_steps=20,
     maxiters=40,
 )
@@ -70,13 +69,14 @@ res = fit_model(dm, method)
 The full set of constructor arguments is shown below. All arguments have defaults and are keyword-only.
 
 ```julia
+using NoLimits
 using Optimization
 using OptimizationOptimJL
 using LineSearches
 
 method = NoLimits.SAEM(;
     # M-step optimizer
-    optimizer=OptimizationOptimJL.LBFGS(linesearch=LineSearches.BackTracking()),
+    optimizer=OptimizationOptimJL.LBFGS(linesearch=LineSearches.BackTracking(maxstep=1.0)),
     optim_kwargs=(; iterations=4, g_abstol=1e-4, f_reltol=1e-6),
     adtype=Optimization.AutoForwardDiff(),
 
@@ -90,7 +90,7 @@ method = NoLimits.SAEM(;
     sa_schedule=:robbins_monro,
     sa_burnin_iters=6,
     maxiters=300,
-    t0=maxiters ÷ 2,
+    t0=nothing,   # resolves to maxiters ÷ 2
     kappa=0.65,
     sa_phase1_iters=200,
     sa_phase2_kappa=-1.0,
@@ -149,7 +149,7 @@ method = NoLimits.SAEM(;
     progress=true,
 
     # Final EB modes
-    ebe_optimizer=OptimizationOptimJL.LBFGS(linesearch=LineSearches.BackTracking()),
+    ebe_optimizer=OptimizationOptimJL.LBFGS(linesearch=LineSearches.BackTracking(maxstep=1.0)),
     ebe_optim_kwargs=NamedTuple(),
     ebe_adtype=Optimization.AutoForwardDiff(),
     ebe_grad_tol=:auto,
@@ -161,8 +161,8 @@ method = NoLimits.SAEM(;
     ebe_rescue_multistart_n=128,
     ebe_rescue_multistart_k=32,
     ebe_rescue_max_rounds=8,
-    ebe_rescue_grad_tol=:auto,
-    ebe_rescue_multistart_sampling=:lhs,
+    ebe_rescue_grad_tol=:auto,   # defaults to ebe_grad_tol
+    ebe_rescue_multistart_sampling=:lhs,   # defaults to ebe_multistart_sampling
 
     # Bounds
     lb=nothing,
@@ -172,6 +172,15 @@ method = NoLimits.SAEM(;
     anneal_to_fixed=(),
     anneal_schedule=:exponential,
     anneal_min_sd=1e-5,
+
+    # Diagnostics storage
+    store_obsLL=false,
+    obsLL_every=1,
+    store_diagnostics=false,
+    diagnostics_every=1,
+
+    # Fixed-effect preconditioning of the M-step
+    precondition=true,
 
     # Observed information for Wald UQ (Louis' identity)
     louis=:posterior,
@@ -199,11 +208,14 @@ The constructor arguments are organized into the following functional groups.
 | E-step retry | `max_estep_retries`, `retry_mcmc_steps` | Re-sample batches that yield a non-finite objective when `mstep_sa_on_params=true`. |
 | Final EB modes | `ebe_*`, `ebe_rescue_*` | Post-fit empirical Bayes mode optimization used by random-effects accessors. |
 | Bounds | `lb`, `ub` | Optional transformed-scale bounds on free fixed effects. |
-| RE annealing | `anneal_to_fixed`, `anneal_schedule`, `anneal_min_sd` | Progressive shrinkage of selected RE prior SDs toward zero, collapsing those effects to fixed by the final iteration. |
+| RE annealing | `anneal_to_fixed`, `anneal_schedule`, `anneal_min_sd` | Progressive shrinkage of selected RE prior SDs toward `anneal_min_sd`. `:exponential` and `:linear` reach it at the final iteration, collapsing those effects to fixed; `:gamma` ends at about 4% of the initial SD with the defaults. |
+| Diagnostics storage | `store_obsLL`, `obsLL_every`, `store_diagnostics`, `diagnostics_every` | Per-iteration observed-data log-likelihood and parameter histories stored in the fit diagnostics (needed by [`plot_em_trajectories`](@ref)). `obsLL_every` also sets how often the log-likelihood shown by `verbose` and the progress bar is computed. |
+| Preconditioning | `precondition` | M-step optimizes a scaled offset from the start values (see the [`SAEM`](@ref) docstring). |
+| Observed information | `louis`, `louis_draws` | Louis' identity information for Wald UQ (see [Observed Information Inputs](#observed-information-inputs)). |
 
 ## Constructor Input Reference
 
-The constructor signature block above lists every keyword with its default. See the [`SAEM`](@ref) entry in the API reference for the full list. This section explains the behavior of the option groups whose effect is not obvious from their names.
+The constructor signature block above lists every keyword with its default. The [`SAEM`](@ref) entry in the API reference describes the keywords one by one. This section explains the behavior of the option groups whose effect is not obvious from their names.
 
 ### E-step Sampling Inputs
 
@@ -220,6 +232,7 @@ These arguments configure the MCMC sampling of random effects at each SAEM itera
   - Must be at least `1`.
 - `warm_start`
   - When `true`, reuses latent-state sampler state between iterations where available.
+  - When `false`, every E-step after the first starts a new chain from a prior draw. With `SaemixMH` the new chain first runs `cold_start_sweeps` (default 50) burn-in sweeps that are discarded, so each E-step costs that many sweeps more than with `warm_start = true`.
 
 Mini-batch SAEM (the E-step on a random subset of batches per iteration) is a wrapper around the method: `fit_model(dm, MiniBatch(SAEM(); schedule = 20))`. See [Mini-batching](minibatch.md).
 
@@ -236,9 +249,13 @@ When the M-step is performed numerically (i.e., no closed-form update is provide
 
 SAEM uses the SciML [Optimization.jl](https://docs.sciml.ai/Optimization/stable/) interface for numerical M-step updates.
 
+- `adtype`
+  - AD backend that differentiates the numerical M-step objective. Default: `AutoForwardDiff()`.
+  - `AutoEnzyme()` is supported only when every free parameter has a closed-form update. When the M-step optimizes parameters numerically, `fit_model` raises an `ArgumentError` before the first iteration.
+
 ### Automatic Centering
 
-When a fixed effect and a random effect enter the model only through their sum, the likelihood is invariant under `a → a + δ`, `η → η - δ`, and plain SAEM moves slowly along this ridge. SAEM detects such pairs automatically and, after every M-step that is not skipped (γ > 0, and no RE annealing via `anneal_to_fixed` active), shifts the fixed effect by `δ`, the mean over levels and chains of `η` minus its prior mean, and the stored random-effect samples by `-δ`. The estimand is unchanged; only the iteration path changes. The detected pairs are reported in an `@info` message at the start of the fit. A fixed effect with a `penalty` or a finite user `lb`/`ub`, a random effect with levels pinned by `constants_re`, and any fit with an `extra_objective` are not centered.
+When a fixed effect and a random effect enter the model only through their sum, the likelihood is invariant under `a → a + δ`, `η → η - δ`, and plain SAEM moves slowly along this ridge. SAEM detects such pairs automatically and, after every M-step that is not skipped (γ > 0, and no RE annealing via `anneal_to_fixed` active), shifts the fixed effect by `γ·δ` and the stored random-effect samples by `-γ·δ`. Here `δ` is the mean over levels and chains of `η` minus its prior mean, weighted by the batch weights (levels with weight 0 are skipped), and `γ` is the current step size, so the shift does not carry one iteration's Monte Carlo noise into the fixed effect. The estimand is unchanged; only the iteration path changes. The detected pairs are reported in an `@info` message at the start of the fit. A fixed effect with a `penalty` or a finite user `lb`/`ub`, a random effect with levels pinned by `constants_re`, and any fit with an `extra_objective` are not centered.
 
 A pair `(a, η)` qualifies when `η` has a `Normal` or `MvNormal` distribution, `a` is a free scalar fixed effect that does not appear in any random-effect distribution, and in `@formulas`/`@preDifferentialEquation` both occur only as the two arguments of the same sum `a + η` (or `a + η[k]`), never in `@DifferentialEquation` or `@initialDE`. For a vector random effect, every component must be paired. `a` must either be on the identity scale and unbounded (additive shift), or on the log scale with lower bound 0 and appear as `a * exp(η)` (the shift is applied to `log a`).
 
@@ -277,7 +294,7 @@ The SA gain sequence `γ_t ∈ [0, 1]` controls how aggressively new samples upd
 where `phase3_total = maxiters - sa_burnin_iters - t0` and `k3 = iter - sa_burnin_iters - t0`.
 
 - `sa_burnin_iters::Int = 6`: iterations before SA updates begin. During burn-in no SA smoothing is performed, no samples are stored and the M-step is skipped, so θ stays at its start value. Any iteration with γ = 0 skips the M-step, which includes the final `:robbins_monro` iteration. If `maxiters <= sa_burnin_iters` (with any schedule other than `:custom`), every iteration is burn-in: θ is returned at its start value, up to the variance-floor and `sa_anneal` clamps, and a warning is emitted.
-- `t0::Int = maxiters ÷ 2`: length of the stabilization phase (γ = 1). Defaults to `nothing`, which resolves to `maxiters ÷ 2` (i.e. `150` at the default `maxiters=300`).
+- `t0::Union{Nothing,Int} = nothing`: length of the stabilization phase (γ = 1). `nothing` resolves to `maxiters ÷ 2` (i.e. `150` at the default `maxiters=300`).
 - `kappa::Float64 = 0.65`: decay exponent controlling how quickly γ falls off after stabilization.
 
 #### `:two_phase` schedule
@@ -291,7 +308,7 @@ where `phase3_total = maxiters - sa_burnin_iters - t0` and `k3 = iter - sa_burni
 where `k2 = iter - sa_burnin_iters - sa_phase1_iters`.
 
 - `sa_phase1_iters::Int = 200`: length of the full-weight phase.
-- `sa_phase2_kappa::Float64 = -1.0`: exponent for phase-2 decay. Negative values produce increasing γ (rarely useful); set to a small negative number close to 0 for a slow decay.
+- `sa_phase2_kappa::Float64 = -1.0`: exponent for phase-2 decay. It must be a finite negative number; γ = `k2^sa_phase2_kappa` then decreases, faster for more negative values. A value close to 0 gives a slow decay.
 
 #### `:custom` schedule
 
@@ -323,10 +340,10 @@ SA variance annealing is distinct from `anneal_to_fixed`. The latter collapses a
 
 ### Variance Lower Bound
 
-A hard, permanent lower bound is applied to scalar RE covariance and residual SD parameters after every M-step update. Unlike SA variance annealing, this floor does not decay - it is enforced for the entire run.
+A hard, permanent lower bound is applied to scalar RE covariance and residual SD parameters after every M-step update. Unlike SA variance annealing, this floor does not decay - it is enforced for the entire run. The bound in effect is `min(var_lb_value, anneal_min_sd)`; with the default `anneal_min_sd = 1e-5`, a larger `var_lb_value` has no effect unless `anneal_min_sd` is raised as well.
 
 - `auto_var_lb::Bool = true`: when `true`, automatically applies the lower bound to all scalar RE cov params (Normal, LogNormal, MvNormal scalar covariance) and the residual variance parameter.
-- `var_lb_value::Float64 = 1e-5`: minimum value enforced for the targeted parameters on the natural (untransformed) scale.
+- `var_lb_value::Float64 = 1e-5`: minimum value for the targeted parameters on the natural (untransformed) scale, capped at `anneal_min_sd` as described above.
 
 ### Convergence and Early Stopping
 
@@ -337,11 +354,11 @@ At each iteration past the SA stabilization phase (and outside any active SA var
 - θ test: every coordinate's drift between the half-window means (transformed scale) must satisfy `drift ≤ max(atol_theta, rtol_theta * scale_θ, 2 * mc_se)`, where `scale_θ = max(1, ‖older-half mean‖∞)` and `mc_se` is the Monte-Carlo standard error of the half-mean difference estimated from the within-half variance of the window.
 - Q test: the same rule applied to the Q history. Any non-finite Q value in the window fails the test.
 
-The `2 * mc_se` term is what makes the test fire in practice: both the θ trajectory and the per-iteration Q value fluctuate at Monte-Carlo noise scale that never fully decays, so a drift that is statistically indistinguishable from that noise counts as stationary, while a genuine trend (drift well above the noise level) blocks the stop. The absolute and relative tolerances act as deterministic floors on top of the statistical criterion.
+The `2 * mc_se` term is what makes the test fire in practice: while the step size γ is still large, both the θ trajectory and the per-iteration Q value fluctuate at Monte-Carlo noise scale, so a drift that is statistically indistinguishable from that noise counts as stationary, while a genuine trend (drift well above the noise level) blocks the stop. Under the default `:robbins_monro` schedule γ decreases to 0 over the run and the noise decays with it, but the test usually passes earlier, when γ is still about 0.5 to 0.75. The absolute and relative tolerances act as deterministic floors on top of the statistical criterion.
 
-Each passing test increments its streak counter; a failing test resets it to zero. The fit stops with `converged = true` once both streaks reach `consecutive_params`. Iterations whose M-step was skipped (non-finite optimizer result) fail both tests, so a frozen parameter vector cannot register as converged. The test detects stationarity only: a slow monotone drift along a weakly identified direction (for example the scale ridge between a fixed effect and a `LogNormal` random effect, which is not centered) can pass it, so compare with a longer run or another estimator when parameters are poorly identified.
+Each passing test increments its streak counter; a failing test resets it to zero. Once both streaks reach `consecutive_params`, the fit is marked `converged = true` and enters a terminal phase: up to `convergence_window` further iterations (fewer if `maxiters` is reached) with step size `γ_j = 1/j`, where `j` starts at `⌈1/γ⌉` for the γ at which the tests passed. The terminal phase averages the sufficient statistics over its draws, so the returned estimate has a smaller Monte-Carlo error than the iterate at which the tests passed. Its iterations are labelled `:terminal` in the `schedule_phase` diagnostics. Iterations whose M-step was skipped (non-finite optimizer result) fail both tests, so a frozen parameter vector cannot register as converged. The test detects stationarity only: a slow monotone drift along a weakly identified direction (for example the scale ridge between a fixed effect and a `LogNormal` random effect, which is not centered) can pass it, so compare with a longer run or another estimator when parameters are poorly identified.
 
-- `convergence_window::Int = 50`: window length (must be ≥ 4; the compared halves have length `convergence_window ÷ 2`). The earliest possible stop is `convergence_window + consecutive_params` iterations after stabilization ends.
+- `convergence_window::Int = 50`: window length (must be ≥ 4; the compared halves have length `convergence_window ÷ 2`) and maximum length of the terminal phase. The tests can first pass `convergence_window + consecutive_params` iterations after stabilization ends, so the earliest possible stop is `convergence_window` iterations later.
 - `rtol_theta = 1e-3`, `atol_theta = 1e-4`: tolerances for the θ drift test.
 - `rtol_Q = 1e-3`, `atol_Q = 1e-4`: tolerances for the Q drift test.
 - `consecutive_params::Int = 4`: consecutive passing iterations required of both tests.
@@ -412,16 +429,16 @@ After convergence, SAEM computes empirical Bayes modal estimates of the random e
 - `anneal_to_fixed`
   - A `Tuple` of RE name `Symbol`s to progressively collapse toward fixed effects.
   - Each named RE must satisfy two eligibility conditions:
-    1. Its distribution must be `Normal(μ, σ)`.
-    2. The SD `σ` must be a plain numeric literal in the `@randomEffects` block (e.g. `Normal(a, 2.0)`). Using a fixed-effect parameter or covariate as SD (e.g. `Normal(0.0, τ)`) raises an informative error at startup.
+    1. Its distribution must be `Normal(μ, σ)` or `MvNormal(μ, Σ)`.
+    2. For `Normal`, the SD `σ` must be a plain numeric literal in the `@randomEffects` block (e.g. `Normal(a, 2.0)`). Using a fixed-effect parameter or covariate as SD (e.g. `Normal(0.0, τ)`) raises an informative error at startup. For `MvNormal`, the start SD is the largest marginal SD of the initial distribution.
   - Default: `()` (no annealing).
 - `anneal_schedule`
   - Controls the shape of the SD decay curve. Supported values:
     - `:exponential` (default) - exponential decay from the initial SD to `anneal_min_sd`.
     - `:linear` - linear interpolation from the initial SD to `anneal_min_sd`.
-    - `:gamma` - decay tied to the SA gain sequence, using the same `t0` and `kappa` as the main schedule.
+    - `:gamma` - keeps the initial SD `sd0` for `iter ≤ t0` and then decays as `sd0 * (iter - t0)^(-kappa)`, using the same `t0` and `kappa` as the main schedule and floored at `anneal_min_sd`. It ends at `sd0 * (maxiters - t0)^(-kappa)` (about 4% of `sd0` with the defaults), not at `anneal_min_sd`.
 - `anneal_min_sd`
-  - Target SD reached at the final iteration.
+  - Target SD reached at the final iteration by `:exponential` and `:linear`; lower floor for `:gamma`. It also caps the variance lower bound `var_lb_value` (see [Variance Lower Bound](#variance-lower-bound)).
   - Default: `1e-5`.
 
 ### Observed Information Inputs
@@ -430,7 +447,7 @@ With `louis = :posterior` (the default) or `louis = :online` the fit stores the 
 
 Both modes follow the stochastic approximation of the information of [kuhn2005maximum](@citet).
 
-- `:posterior` runs a post-fit phase of `louis_draws` iterations (500 by default). The parameters are frozen at the estimate, copies of the final chains continue with forked per-batch random-number generators without a new burn-in, and the integrand of every iteration enters an equal-weight average. Since the parameters are fixed, each chain runs in one call of the fit's `sampler` per batch (`louis_draws` E-steps of the same length as in the fit, the last step of each kept), so a Turing sampler is set up once per batch and chain. It resembles nlmixr2's `covMethod = "sa"`, without identical numerics. The phase is decoupled from the cooling schedule. Averaging with the step sizes γ_k of the parameter updates would leave an effective sample size of about 2 iterations at the earliest windowed stop and about 16 at `maxiters = 300`, which is too few for the score cross-products.
+- `:posterior` runs a post-fit phase of `louis_draws` iterations (500 by default). The parameters are frozen at the estimate, copies of the final chains continue with forked per-batch random-number generators without a new burn-in, and the integrand of every iteration enters an equal-weight average. Since the parameters are fixed, each chain runs in one call of the fit's `sampler` per batch (`louis_draws` E-steps of the same length as in the fit, the last step of each kept), so a Turing sampler is set up once per batch and chain. It resembles nlmixr2's `covMethod = "sa"`, without identical numerics. The phase is decoupled from the cooling schedule. Averaging with the step sizes γ_k of the parameter updates would leave an effective sample size of about 50 iterations at the earliest windowed stop (the terminal phase) and about 16 at `maxiters = 300`, which is too few for the score cross-products.
 - `:online` averages, with equal weights, over the decreasing-step iterations of the fit itself, at no extra cost. It resembles nlmixr2's `covMethod = "fim"`, without identical numerics. If fewer than 20 such iterations are available, no information is stored and `compute_uq` falls back to the marginal Hessian with a warning.
 - `false` stores nothing; Wald UQ uses the marginal Hessian.
 

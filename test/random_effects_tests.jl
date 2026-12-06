@@ -358,6 +358,17 @@ end
     p = params(f)
     @test length(p) == 2
     @test NormalizingPlanarFlow(p...) isa NormalizingPlanarFlow
+    # Dual flow parameters (with the Dual-typed base the model functions build) average the
+    # same base draws as Float64 ones, so the sampled mean (FOCE's prior mean) is smooth
+    q0 = MvNormal(zeros(2), I)
+    mθ(θv) = mean(NormalizingPlanarFlow(θv, p[2], NoLimits._adapt_base_dist(q0, eltype(θv))); n_samples = 200)
+    θf = [0.4, -0.3, 0.6, 0.2, 0.1]
+    seen = Ref{Any}(nothing)
+    J = ForwardDiff.jacobian(θv -> (m = mθ(θv); seen[] = ForwardDiff.value.(m); m), θf)
+    @test seen[] ≈ mθ(θf) rtol = 1.0e-12
+    E = Matrix(1.0I, 5, 5)
+    Jfd = reduce(hcat, [(mθ(θf .+ 1.0e-6 .* e) .- mθ(θf .- 1.0e-6 .* e)) ./ 2.0e-6 for e in eachcol(E)])
+    @test J ≈ Jfd rtol = 1.0e-5
 
     rng = Xoshiro(1)
     for flow in (NormalizingPlanarFlow(1, 2), NormalizingPlanarFlow(1, 2; base_dist = MvTDist(5, zeros(1), ones(1, 1))))

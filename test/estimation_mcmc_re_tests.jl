@@ -134,6 +134,36 @@ end
         constants = (a = 0.2, σ = 0.5), constants_re = (; η = (; A = 0.0))
     )
     @test all(isfinite, NoLimits.get_random_effects(res2).η[!, end])
+    # #480: a pinned level is conditioned on, so the Turing model adds no prior density for
+    # it, only the support check (as `_const_re_prior_logf` does for the other estimators)
+    m = NoLimits.get_model(_MRE_DM3)
+    _TuringExt = Base.get_extension(NoLimits, :NoLimitsTuringExt)
+    θ = get_θ0_untransformed(NoLimits.get_fixed(m))
+    info = (; η = (vals = Any[2.0], reps = [1]))
+    lp = _TuringExt._mcmc_const_re_prior(
+        _MRE_DM3, θ, info, NoLimits.get_model_funs(m), NoLimits.get_helper_funs(m)
+    )
+    @test lp == 0.0
+end
+
+# MCMC fits carry no EB modes: fit_cv scores test rows at the RE prior mean (pinned
+# constants_re levels at their value) instead of failing on an empty η.
+@testset "MCMC RE fit_cv scores at the prior mean" begin
+    m = NoLimits.MCMC(;
+        sampler = NUTS(5, 0.3),
+        turing_kwargs = (n_samples = 5, n_adapt = 2, progress = false)
+    )
+    for kind in (:id, :observation)
+        cv = cross_validate(_MRE_DM4, 2; kind = kind, rng = Random.Xoshiro(1))
+        res = fit_cv(cv, m; store_results = true, constants_re = (; η = (; A = 0.3)))
+        os = get_obs_scores(res)
+        @test nrow(os) == 8
+        for r in eachrow(os)
+            θ = NoLimits.get_params(res.fold_results[r.fold].fit_result; scale = :untransformed)
+            μ = θ.a + (r.individual == :A ? 0.3 : 0.0)
+            @test r.loglikelihood ≈ logpdf(Normal(μ, θ.σ), r.obs) atol = 1.0e-8
+        end
+    end
 end
 
 @testset "MCMC RE-only sampling with fixed constants" begin
@@ -254,6 +284,9 @@ end
     @test NoLimits.get_chain(res_nuts) isa MCMCChains.Chains
     @test res_mh isa FitResult
     @test NoLimits.get_chain(res_mh) isa MCMCChains.Chains
+    # A 1-d flow is sampled as a vector, so the chain names it `η_flow_vals[i][1]`.
+    @test all(isfinite, NoLimits.get_random_effects(res_nuts).η_flow[!, end])
+    @test NoLimits.build_plot_cache(res_nuts) isa NoLimits.PlotCache
 end
 
 @testset "MCMC RE with NN/SoftTree/Spline" begin

@@ -363,6 +363,8 @@ end
 
     priors = (a = Normal(0.0, 1.0), v = MvNormal(zeros(2), I), d = Priorless())
     @test isapprox(logprior(priors, θ), expected; rtol = 1.0e-8, atol = 1.0e-10)
+    # prior names resolve at compile time (runtime Symbols inferred `Any`)
+    @test isconcretetype(only(Base.return_types(logprior, Base.typesof(priors, θ))))
 end
 
 @testset "_param_spec for :logit RealNumber" begin

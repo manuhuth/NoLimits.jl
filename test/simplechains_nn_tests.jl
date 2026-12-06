@@ -176,6 +176,14 @@ end
     x = [0.2, 0.5]
     @test mf.SC(x, collect(θ0.ζ_sc))[1] isa Real
     @test mf.LX(x, collect(θ0.ζ_lx))[1] isa Real
+
+    # Both backends check the parameter length exactly; SimpleChains read past a short vector (#533).
+    p_sc, p_lx = collect(θ0.ζ_sc), collect(θ0.ζ_lx)
+    @test_throws "ζ_sc: SC was called with a parameter vector of length 9; it expects 13" mf.SC(x, p_sc[1:9])
+    @test_throws DimensionMismatch mf.SC(x, [p_sc; 1.0])
+    @test_throws "ζ_lx: LX was called with a parameter vector of length 12; it expects 13" mf.LX(x, p_lx[1:12])
+    @test_throws DimensionMismatch mf.LX(x, [p_lx; 1.0])
+    @test_throws DimensionMismatch ForwardDiff.gradient(v -> mf.SC(x, v)[1], p_sc[1:9])
 end
 
 # Regression: SimpleChains returns its output as a value only while the forward scratch fits in

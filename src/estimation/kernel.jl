@@ -141,7 +141,7 @@ function batch_loglik_ghq(
         end
 
         a_vals[r] = if valid
-            T(sgrid.logweights[r]) + cond + logcorrection(re_measure, z_r)
+            T(sgrid.logweights[r]) + cond + _logcorrection_at(re_measure, z_r, b_r, b_buf)
         else
             T(-Inf)
         end
@@ -226,8 +226,10 @@ end
 Estimate the batch marginal log-likelihood via MCMC-guided Gaussian importance sampling.
 
 **Algorithm:**
-1. Run Turing MCMC with `n_warmup` adaptation (warmup) steps followed by `max(n_warmup, 50)`
-   kept steps to draw approximate posterior samples `b_r ~ p(b | y, θ)`.
+1. Run the MCMC sampler for `max(n_warmup, 50)` kept steps to draw approximate posterior
+   samples `b_r ~ p(b | y, θ)`. `n_warmup` additional adaptation steps (discarded) are run
+   only by adaptive Hamiltonian Turing samplers such as `NUTS`; `AdaptiveNoLimitsMH` and
+   `MH()` keep every step.
 2. Fit a Gaussian proposal `q = N(μ, Σ)` to those posterior samples (mean + regularized
    covariance). This captures the location and scale of the posterior without assuming
    anything about its shape at the mode.
@@ -242,7 +244,8 @@ used to fit the proposal shape.
 
 Returns `-Inf` if all IS weights are non-finite.
 
-The default sampler (when `sampler === nothing`) is `MH()`.
+The default sampler (when `sampler === nothing`) is the native `AdaptiveNoLimitsMH()`, which
+needs no Turing.
 """
 function batch_loglik_mc_turing(
         dm::DataModel,

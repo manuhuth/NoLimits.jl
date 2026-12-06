@@ -205,6 +205,9 @@ import Turing   # MCMC/VI need the Turing extension loaded (#36)
         @test lp(d, [2.5, 1.0]) == -Inf
         ind = Copulas.SklarDist(Copulas.IndependentCopula(2), (Poisson(2.0), Poisson(3.0)))
         @test lp(ind, [1, 2]) ≈ logpdf(Poisson(2.0), 1) + logpdf(Poisson(3.0), 2)
+        # Upper-tail cells: the cdf differences of the four-term formula round to 0.
+        ind3 = Copulas.SklarDist(Copulas.IndependentCopula(3), (Binomial(8, 0.25), Poisson(30.0), Poisson(1.5)))
+        @test lp(ind3, [8, 80, 9]) ≈ logpdf(Binomial(8, 0.25), 8) + logpdf(Poisson(30.0), 80) + logpdf(Poisson(1.5), 9) rtol = 1.0e-14
         g = ForwardDiff.gradient(
             p -> lp(Copulas.SklarDist(Copulas.ClaytonCopula(2, p[1]), (Poisson(p[2]), NegativeBinomial(3.0, p[3]))), [1, 2]),
             [2.0, 2.0, 0.4]
@@ -229,6 +232,61 @@ import Turing   # MCMC/VI need the Turing extension loaded (#36)
         @test_throws ArgumentError lp(
             Copulas.SklarDist(Copulas.TCopula(4, [1.0 0.3; 0.3 1.0]), (Poisson(2.0), Poisson(3.0))), [1, 2]
         )
+        # Cells with tiny mass: the four-term formula cancels to <= 0; references from
+        # quadrature (Gaussian) and high-precision inclusion-exclusion (Archimedean).
+        bp(C) = Copulas.SklarDist(C, (Binomial(8, 0.25), Poisson(4.0)))
+        for (C, y, ref) in (
+                (Copulas.GaussianCopula([1.0 0.93; 0.93 1.0]), [6, 0], -87.60659296164492),
+                (Copulas.GaussianCopula([1.0 0.97; 0.97 1.0]), [0, 11], -145.59764440770022),
+                (Copulas.GaussianCopula([1.0 -0.95; -0.95 1.0]), [7, 12], -219.1364590193765),
+                (Copulas.ClaytonCopula(2, 8.0), [6, 0], -41.54010947838685),
+                (Copulas.ClaytonCopula(2, 20.0), [0, 11], -54.54412196955022),
+                (Copulas.GumbelCopula(2, 10.0), [1, 10], -51.40286521107501),
+                (Copulas.GumbelCopula(2, 5.0), [1, 11], -31.946677409304655),
+                # Joe near u = 1 (generator derivative overflows there) and Frank at strong
+                # dependence: cancellation-free -ϕ' (#508); AMH through the generic one.
+                (Copulas.JoeCopula(2, 6.0), [5, 12], -16.438936862549614),
+                (Copulas.JoeCopula(2, 6.0), [6, 8], -15.372248735651876),
+                (Copulas.JoeCopula(2, 6.0), [0, 12], -44.00030196721309),
+                (Copulas.JoeCopula(2, 15.0), [0, 10], -73.6400717860853),
+                (Copulas.FrankCopula(2, 40.0), [4, 4], -14.015122476561116),
+                (Copulas.FrankCopula(2, 40.0), [0, 10], -41.03404689742684),
+                (Copulas.AMHCopula(2, 0.95), [8, 21], -30.690490298381242),
+                (Copulas.AMHCopula(2, -0.9), [8, 21], -33.660759988953615),
+                # BB3/BB6/BB7: log-space cdf and cell integrand (#508 follow-up), references from the
+                # closed-form copula cdf in high precision (formerly -Inf or inaccurate).
+                (Copulas.BB3Copula(2, 3.0, 2.0), [8, 14], -12.93241840586151),
+                (Copulas.BB3Copula(2, 6.0, 0.3), [0, 0], -4.0),
+                (Copulas.BB3Copula(2, 6.0, 0.3), [6, 9], -10.561839705994501),
+                (Copulas.BB6Copula(2, 3.0, 2.0), [0, 16], -76.51818859372895),
+                (Copulas.BB6Copula(2, 3.0, 2.0), [3, 18], -82.18820438582944),
+                (Copulas.BB6Copula(2, 3.0, 2.0), [8, 16], -12.491885224502195),
+                (Copulas.BB6Copula(2, 6.0, 1.5), [0, 22], -198.33886244079883),
+                (Copulas.BB7Copula(2, 4.0, 3.0), [7, 13], -8.654070287099362),
+                (Copulas.BB7Copula(2, 4.0, 3.0), [8, 3], -44.608842915278046),
+                (Copulas.BB7Copula(2, 4.0, 3.0), [1, 15], -44.02001964277619),
+                (Copulas.BB7Copula(2, 6.0, 0.2), [1, 21], -120.07865175309817),
+            )
+            @test lp(bp(C), y) ≈ ref rtol = 1.0e-6
+        end
+        # Gradients against high-precision central differences of the closed-form cell mass.
+        for (mk, θδ, y, gref) in (
+                (Copulas.BB6Copula, [3.0, 2.0], [8, 16], [0.0019163895003947195, 0.002874584250592144]),
+                (Copulas.BB7Copula, [4.0, 3.0], [7, 13], [0.07310452635062512, 2.5544152286897607e-15]),
+            )
+            @test ForwardDiff.gradient(p -> lp(bp(mk(2, p[1], p[2])), y), θδ) ≈ gref rtol = 1.0e-8 atol = 1.0e-12
+        end
+        # Binomial probability as a Dual at the top of its support (cell bound F(8) = 1).
+        @test ForwardDiff.derivative(q -> lp(Copulas.SklarDist(Copulas.BB7Copula(2, 4.0, 3.0), (Binomial(8, q), Poisson(4.0))), [8, 16]), 0.25) ≈
+            1.0281203803074663 rtol = 1.0e-8
+        @test sum(exp(lp(bp(Copulas.BB7Copula(2, 4.0, 3.0)), [a, b])) for a in 0:8, b in 0:40) ≈ 1 atol = 1.0e-8
+        # A node where the generator derivative is not finite and positive counts as empty.
+        cext = Base.get_extension(NoLimits, :NoLimitsCopulasExt)
+        Gj = Copulas.JoeCopula(2, 6.0).G
+        @test cext._Arch2CellLogIntegrand(Gj, Copulas.ϕ⁻¹(Gj, 0.9), nothing)(1.0) == -Inf
+        fj = θ -> lp(bp(Copulas.JoeCopula(2, θ)), [5, 12])
+        @test ForwardDiff.derivative(fj, 6.0) ≈ FiniteDifferences.central_fdm(5, 1)(fj, 6.0) rtol = 1.0e-6
+        @test sum(exp(lp(bp(Copulas.GumbelCopula(2, 10.0)), [a, b])) for a in 0:8, b in 0:40) ≈ 1 atol = 1.0e-8
 
         drng = Xoshiro(3)
         df_d = DataFrame(vec([(ID = i, t = Float64(j), y = rand(drng, d)) for i in 1:6, j in 1:4]))

@@ -460,7 +460,8 @@ Goodness-of-fit scatter plot of observed values (DV) against population
 predictions (PRED). PRED is the model prediction evaluated at each
 individual's population-mean random effects using that individual's own
 constant covariates, preserving covariate-driven shifts such as allometric
-weight scaling. A dashed identity line is overlaid for reference.
+weight scaling. Random-effect levels fixed through the fit's `constants_re` keep
+their fixed values. A dashed identity line is overlaid for reference.
 
 A vector-valued observable gets one panel per component (free axes). Logarithmic axes
 (`kwargs_subplot = (; xscale = log10, yscale = log10)`) are supported; non-positive
@@ -489,7 +490,7 @@ function plot_dv_pred(
     dm = _get_dm(res, dm)
     obs_name = _get_observable(dm, observable)
     θ = get_params(res; scale = :untransformed)
-    η_pred = _pred_re_per_individual(dm, θ)
+    η_pred = _default_random_effects_from_dm(dm, _res_constants_re(res, NamedTuple(), dm), θ)
 
     panels_spec, n_marginals = _marginal_panels(dm, obs_name)
     return_panel && length(panels_spec) > 1 &&
@@ -512,13 +513,13 @@ function plot_dv_pred(
 end
 
 """
-    plot_dv_ipred(res::FitResult; dm, observable, style, rng, kwargs_subplot,
+    plot_dv_ipred(res::FitResult; dm, observable, style, mcmc_draws, rng, kwargs_subplot,
                   kwargs_layout, save_path, return_panel) -> Makie.Figure
 
 Goodness-of-fit scatter plot of observed values (DV) against individual
 predictions (IPRED). IPRED is the model prediction evaluated at each
-individual's empirical Bayes estimates of the random effects. A dashed identity
-line is overlaid for reference.
+individual's empirical Bayes estimates of the random effects; for MCMC fits, at the
+posterior means of the random effects. A dashed identity line is overlaid for reference.
 
 A vector-valued observable gets one panel per component (free axes). Logarithmic axes
 (`kwargs_subplot = (; xscale = log10, yscale = log10)`) are supported; non-positive
@@ -528,8 +529,10 @@ values are dropped with a warning.
 - `dm::Union{Nothing, DataModel} = nothing`: data model (inferred from `res` by default).
 - `observable`: name of the outcome variable, or `nothing` for the first.
 - `style::PlotStyle = PlotStyle()`: visual style configuration.
-- `rng::AbstractRNG = Xoshiro(42)`: random-number generator for the random effects of
-  posterior-draw fits. A fresh generator with this fixed seed is created per call.
+- `mcmc_draws::Int = 1000`: number of posterior draws averaged for the random effects of
+  MCMC fits.
+- `rng::AbstractRNG = Xoshiro(42)`: random-number generator for the selection of posterior
+  draws. A fresh generator with this fixed seed is created per call.
 - `kwargs_subplot`: additional Makie `Axis` attributes (user values win, e.g. `limits`).
 - `kwargs_layout`: additional Makie `Figure` attributes forwarded to the layout.
 - `save_path::Union{Nothing, String} = nothing`: file path to save the plot.
@@ -541,6 +544,7 @@ function plot_dv_ipred(
         dm::Union{Nothing, DataModel} = nothing,
         observable = nothing,
         style::PlotStyle = PlotStyle(),
+        mcmc_draws::Int = 1000,
         rng::AbstractRNG = _default_rng(),
         kwargs_subplot = NamedTuple(),
         kwargs_layout = NamedTuple(),
@@ -551,7 +555,8 @@ function plot_dv_ipred(
     obs_name = _get_observable(dm, observable)
     θ = get_params(res; scale = :untransformed)
     constants_re = _res_constants_re(res, NamedTuple())
-    η_ebe = _default_random_effects(res, dm, constants_re, θ, rng, 1)
+    mcmc_draws >= 1 || error("mcmc_draws must be >= 1.")
+    η_ebe = _default_random_effects(res, dm, constants_re, θ, rng, mcmc_draws)
 
     panels_spec, n_marginals = _marginal_panels(dm, obs_name)
     return_panel && length(panels_spec) > 1 &&
@@ -610,7 +615,7 @@ function plot_wres_pred(
     dm = _get_dm(res, dm)
     obs_name = _get_observable(dm, observable)
     θ = get_params(res; scale = :untransformed)
-    η_pred = _pred_re_per_individual(dm, θ)
+    η_pred = _default_random_effects_from_dm(dm, _res_constants_re(res, NamedTuple(), dm), θ)
 
     panels_spec, n_marginals = _marginal_panels(dm, obs_name)
     return_panel && length(panels_spec) > 1 &&

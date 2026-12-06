@@ -68,9 +68,45 @@ _focei_paramcount(d) = length(_focei_params(d))
 
 # Public names for the closed-form Fisher-information registry: a reusable asset for any
 # first-order / FOCE-style method and for analytic uncertainty quantification.
+"""
+    expected_information(d::Distribution) -> Matrix
+
+Closed-form Fisher information of the outcome distribution `d` per observation, in the
+order of [`outcome_parameters`](@ref)`(d)` and in the native parameterization of
+Distributions.jl. Defined for the families for which
+[`has_expected_information`](@ref) is `true` (`Normal`, `LogNormal`, `Laplace`, `Cauchy`,
+`Exponential`, `Poisson`, `Bernoulli`, `Binomial`, `Geometric`, `Gamma`, `Beta`,
+`MvNormal`); other distributions throw an error. `FOCEI`, `FOCE` and
+[`FisherInformationCurvature`](@ref) use it.
+"""
 const expected_information = _focei_expected_information
+
+"""
+    outcome_parameters(d::Distribution) -> Vector
+
+Parameters of the outcome distribution `d` as a flat vector, in the order used by
+[`expected_information`](@ref): for example `[μ, σ]` for `Normal`, `[p]` for `Bernoulli`,
+`[α, θ]` (shape, scale) for `Gamma`, and the mean followed by the column-major upper
+triangle of the covariance for `MvNormal`. Throws an error for unsupported distributions.
+"""
 const outcome_parameters = _focei_params
+
+"""
+    dispersion_indices(d::Distribution) -> Vector{Int}
+
+Indices into [`outcome_parameters`](@ref)`(d)` of the dispersion parameters that `FOCE`
+(`FOCEI(interaction = false)`) evaluates at the random-effect prior mean: `σ` of `Normal`,
+`LogNormal` and `Cauchy`, the scale of `Laplace`, and the covariance block of `MvNormal`.
+Empty for all other distributions.
+"""
 const dispersion_indices = _focei_dispersion_indices
+
+"""
+    has_expected_information(d::Distribution) -> Bool
+
+`true` if [`expected_information`](@ref) has a closed form for `d`, i.e. if `d` can be an
+outcome of a `FOCEI` fit.
+"""
 const has_expected_information = _focei_is_supported
 
 # Full (diagonal) Fisher information assembled from the per-element weights in
@@ -352,12 +388,7 @@ function _focei_push_ys_ind!(out::Vector{Any}, obs_series::OS, n::Int, cols::Val
     return nothing
 end
 
-# Element push dispatch: distribution objects for the dists collector, flattened
-# native parameters for the typed Jacobian target.
 @inline _focei_collect_push!(out::Vector{Any}, dist) = push!(out, dist)
-@inline _focei_collect_push!(out::Vector{T}, dist) where {T <: Real} = _focei_push_params!(
-    out, dist
-)
 
 # `append!(out, _focei_params(d))` without the per-observation temporary vector for the
 # scalar families (same values, same order as `_focei_params`).
@@ -420,43 +451,83 @@ function _focei_obs_dists_batch(
         dm::DataModel, batch_info::REBatchInfo, θ_re::ComponentArray,
         b, const_cache::REConstantsCache, cache::_LLCache
     )
+    dists = _focei_obs_dists_or_nothing(dm, batch_info, θ_re, b, const_cache, cache)
+    return dists === nothing ? Vector{Any}() : dists
+end
+
+# `_focei_obs_dists_batch`, but `nothing` when the model fails to evaluate (an empty vector
+# then means: no observations).
+function _focei_obs_dists_or_nothing(
+        dm::DataModel, batch_info::REBatchInfo, θ_re::ComponentArray,
+        b, const_cache::REConstantsCache, cache::_LLCache
+    )
     out = Vector{Any}()
     for i in get_inds(batch_info)
         η_ind = _build_eta_ind(dm, i, batch_info, b, const_cache, θ_re)
         ok = _focei_collect_obs_dists!(out, dm, i, θ_re, η_ind, cache)
-        ok || return Vector{Any}()
+        ok || return nothing
     end
     return _focei_narrow(out)
 end
 
-# Stacked outcome-distribution parameters Φ(b) — the Jacobian target. Collected
-# straight into a concretely-typed vector (this function runs under ForwardDiff
-# duals once per Jacobian chunk; the old Vector{Any}-of-dists + reduce(vcat)
-# route boxed every distribution and re-allocated the stack repeatedly).
-function _focei_obs_params_batch(
-        dm::DataModel, batch_info::REBatchInfo, θ_re::ComponentArray,
-        b, const_cache::REConstantsCache, cache::_LLCache
-    )
-    T = promote_type(eltype(θ_re), eltype(b))
-    out = Vector{T}()
-    for i in get_inds(batch_info)
-        η_ind = _build_eta_ind(dm, i, batch_info, b, const_cache, θ_re)
-        ok = _focei_collect_obs!(_focei_rows_push!, out, dm, i, θ_re, η_ind, cache)
-        ok || return Vector{T}()
-    end
-    return out
-end
-
+# Stacked outcome-distribution parameters Φ(b), the Jacobian target. The distributions of
+# the last evaluation are kept in `dists`, so the Jacobian pass also yields the outcome
+# distributions at b (their primal) without a second model evaluation (#529).
 struct _FOCEIPhi{DM, INFO, TH, CC, CA}
     dm::DM
     info::INFO
     θ::TH
     const_cache::CC
     cache::CA
+    dists::Base.RefValue{Any}
 end
-@inline (f::_FOCEIPhi)(b) = _focei_obs_params_batch(
-    f.dm, f.info, f.θ, b, f.const_cache, f.cache
-)
+_FOCEIPhi(dm, info, θ, const_cache, cache) =
+    _FOCEIPhi(dm, info, θ, const_cache, cache, Base.RefValue{Any}(nothing))
+function (f::_FOCEIPhi)(b)
+    dists = _focei_obs_dists_or_nothing(f.dm, f.info, f.θ, b, f.const_cache, f.cache)
+    f.dists[] = dists
+    T = promote_type(eltype(f.θ), eltype(b))
+    dists === nothing && return Vector{T}()
+    return _focei_stack_params(dists, T)
+end
+function _focei_stack_params(dists, ::Type{T}) where {T}
+    out = Vector{T}()
+    for d in dists
+        _focei_push_params!(out, d)
+    end
+    return out
+end
+
+# Primal (outcome) distributions of the dual-typed ones of a Jacobian pass with tag `TG`:
+# the values the same model gives in Float64 (outer θ partials kept).
+_focei_primal_dists(::Nothing, ::Type) = nothing
+_focei_primal_dists(dists, ::Type{TG}) where {TG} =
+    _focei_narrow(Any[_focei_primal(TG, d) for d in dists])
+@inline _fv(::Type{TG}, x) where {TG} = ForwardDiff.value(TG, x)
+_focei_primal(::Type, d) = d
+_focei_primal(::Type{TG}, d::Normal) where {TG} = Normal(_fv(TG, d.μ), _fv(TG, d.σ); check_args = false)
+_focei_primal(::Type{TG}, d::LogNormal) where {TG} = LogNormal(_fv(TG, d.μ), _fv(TG, d.σ); check_args = false)
+_focei_primal(::Type{TG}, d::Cauchy) where {TG} = Cauchy(_fv(TG, d.μ), _fv(TG, d.σ); check_args = false)
+_focei_primal(::Type{TG}, d::Distributions.Laplace) where {TG} =
+    Distributions.Laplace(_fv(TG, d.μ), _fv(TG, d.θ); check_args = false)
+_focei_primal(::Type{TG}, d::Exponential) where {TG} = Exponential(_fv(TG, d.θ); check_args = false)
+_focei_primal(::Type{TG}, d::Poisson) where {TG} = Poisson(_fv(TG, d.λ); check_args = false)
+_focei_primal(::Type{TG}, d::Bernoulli) where {TG} = Bernoulli(_fv(TG, d.p); check_args = false)
+_focei_primal(::Type{TG}, d::Binomial) where {TG} = Binomial(d.n, _fv(TG, d.p); check_args = false)
+_focei_primal(::Type{TG}, d::Geometric) where {TG} = Geometric(_fv(TG, d.p); check_args = false)
+_focei_primal(::Type{TG}, d::Gamma) where {TG} = Gamma(_fv(TG, d.α), _fv(TG, d.θ); check_args = false)
+_focei_primal(::Type{TG}, d::Beta) where {TG} = Beta(_fv(TG, d.α), _fv(TG, d.β); check_args = false)
+function _focei_primal(::Type{TG}, d::MvNormal) where {TG}
+    (_has_tag(eltype(d.μ), TG) || _has_tag(eltype(d.Σ), TG)) || return d
+    return MvNormal(map(x -> _fv(TG, x), d.μ), _focei_primal_cov(TG, d.Σ))
+end
+_focei_primal_cov(::Type{TG}, Σ::Distributions.PDMats.PDMat) where {TG} =
+    Distributions.PDMats.PDMat(map(x -> _fv(TG, x), Σ.mat))
+_focei_primal_cov(::Type{TG}, Σ::Distributions.PDMats.PDiagMat) where {TG} =
+    Distributions.PDMats.PDiagMat(map(x -> _fv(TG, x), Σ.diag))
+_focei_primal_cov(::Type{TG}, Σ::Distributions.PDMats.ScalMat) where {TG} =
+    Distributions.PDMats.ScalMat(Σ.dim, _fv(TG, Σ.value))
+_focei_primal_cov(::Type{TG}, Σ) where {TG} = map(x -> _fv(TG, x), Matrix(Σ))
 
 # `tctx`: a θ-context built from `θ`, `own`: a single individual's builder output at `θ`
 # (read instead of rebuilt), or nothing.
@@ -485,6 +556,14 @@ _FOCEIPriorLogf(dm, info, θ, const_cache, cache, tctx = nothing) =
 @inline _phi_jac_cfg(f::_FOCEIPhi, b) = ForwardDiff.JacobianConfig(
     f, b, ForwardDiff.Chunk(b), _nl_tag(_TagFOCEIPhiB(), b, f.θ)
 )
+@inline _cfg_tag(::ForwardDiff.JacobianConfig{TG}) where {TG} = TG
+
+# Memoized `build()` under `key` in the cache slot's FOCEI memo: ForwardDiff configs depend
+# only on the function type, eltype and length of b, so a Gauss-Newton step reuses them
+# instead of rebuilding them (#529). A slot is owned by one task at a time.
+@inline _focei_memo!(build, cache::_LLCache, key) = get!(build, cache.focei_memo, key)
+@inline _focei_cfg!(build, cache::_LLCache, kind::Symbol, f, b) =
+    _focei_memo!(build, cache, (kind, typeof(f), eltype(b), length(b)))
 
 # `tctx` when it was built from exactly this θ_re (so its distributions carry the same θ
 # partials), else nothing.
@@ -539,15 +618,17 @@ function _focei_prior_mean_b_impl(
             idx == 0 && continue
             rep = get_reps(info)[li]
             r = get_ranges(info)[idx]
+            # chart layout: the centre of the ALR coordinates
+            fmean = _is_chart(info) ? _alr_center : _foce_re_mean
             mv = if single == 0
-                _re_mean(getproperty(_level_re_dists(shared, dm, info, ri, li, θ_re, cache), re))
+                fmean(getproperty(_level_re_dists(shared, dm, info, ri, li, θ_re, cache), re))
             elseif rep == single
                 own === nothing && (own = _own_re_dists(dm, single, θ_re, cache))
-                v = _re_mean(getproperty(own, re))
+                v = fmean(getproperty(own, re))
                 _focei_store_mean!(shared_means, ri, level_id, θ_re, v)
                 v
             else
-                _focei_shared_mean(shared_means, dm, ri, level_id, rep, re, θ_re, cache)
+                _focei_shared_mean(shared_means, dm, ri, level_id, rep, re, θ_re, cache, fmean)
             end
             if get_is_scalar(info)
                 m[first(r)] = mv isa AbstractVector ? mv[1] : mv
@@ -586,12 +667,12 @@ function _focei_store_mean!(sm::_SharedMeans, ri, level_id, θ_re, mv)
     return nothing
 end
 
-function _focei_shared_mean(sm, dm::DataModel, ri, level_id, rep, re, θ_re, cache::_LLCache)
+function _focei_shared_mean(sm, dm::DataModel, ri, level_id, rep, re, θ_re, cache::_LLCache, fmean = _foce_re_mean)
     if sm !== nothing
         hit = lock(() -> get(sm.d, (ri, level_id), nothing), sm.lock)
         hit !== nothing && _bits_equal(θ_re, hit[1]) && return hit[2]
     end
-    mv = _re_mean(getproperty(_own_re_dists(dm, rep, θ_re, cache), re))
+    mv = fmean(getproperty(_own_re_dists(dm, rep, θ_re, cache), re))
     _focei_store_mean!(sm, ri, level_id, θ_re, mv)
     return mv
 end
@@ -759,10 +840,23 @@ function _focei_dists_jacobian(
         const_cache::REConstantsCache, cache::_LLCache, interaction::Bool, tctx = nothing,
         own = nothing, shared_means = nothing
     )
-    dists_b = _focei_obs_dists_batch(dm, batch_info, θ_re, b, const_cache, cache)
-    isempty(dists_b) && return (dists_b, nothing)
+    # Without an ODE solve the outcome distributions at b are the primal of the Jacobian pass
+    # (one model evaluation, #529). An adaptive ODE solve under duals takes the partials into
+    # its error norm, so there its primal is not the Float64 solution: a separate pass.
+    ode = get_de(get_model(dm)) !== nothing
+    dists_b = ode ? _focei_obs_dists_batch(dm, batch_info, θ_re, b, const_cache, cache) : nothing
+    ode && isempty(dists_b) && return (dists_b, nothing)
     Φ = _FOCEIPhi(dm, batch_info, θ_re, const_cache, cache)
-    J = ForwardDiff.jacobian(Φ, b, _phi_jac_cfg(Φ, b), Val(false))
+    cfg = _focei_cfg!(() -> _phi_jac_cfg(Φ, b), cache, :phi_jac, Φ, b)
+    J = ForwardDiff.jacobian(Φ, b, cfg, Val(false))
+    ode || (dists_b = _focei_primal_dists(Φ.dists[], _cfg_tag(cfg)))
+    if dists_b === nothing
+        # no evaluation under the AD seed: as before, failure unless the model gives no
+        # observations in Float64 either
+        dists_b = _focei_obs_dists_batch(dm, batch_info, θ_re, b, const_cache, cache)
+        return isempty(dists_b) ? (dists_b, nothing) : nothing
+    end
+    isempty(dists_b) && return (dists_b, nothing)
     # Guard against an ODE solve that succeeds at the base point but reports failure
     # under the AD seed (length mismatch): signal a non-finite Hessian so the marginal
     # becomes -Inf and the outer optimizer backtracks out of the unstable region.
@@ -813,13 +907,13 @@ function _foce_data_logf(
         dm::DataModel, batch_info::REBatchInfo, θ_re, b, const_cache::REConstantsCache,
         cache::_LLCache, tctx, ::Type{T}
     ) where {T}
-    ys = _focei_obs_values_batch(dm, batch_info)
+    ys = _focei_obs_values_batch(dm, batch_info, cache)
     isempty(ys) && return zero(T)
     dists_b = _focei_obs_dists_batch(dm, batch_info, θ_re, b, const_cache, cache)
     length(dists_b) == length(ys) || return T(-Inf)
     dists = _foce_mixed_dists(dists_b, dm, batch_info, θ_re, const_cache, cache, tctx)
     dists === nothing && return T(-Inf)
-    return _foce_sum_logpdf(dists, ys, _focei_obs_weights_batch(dm, batch_info), T)
+    return _foce_sum_logpdf(dists, ys, _focei_obs_weights_batch(dm, batch_info), T)::T
 end
 
 function _foce_sum_logpdf(dists, ys, vobs, ::Type{T}) where {T}
@@ -843,7 +937,8 @@ function _focei_prior_negH(
     lp = _FOCEIPriorLogf(
         dm, batch_info, θ_re, const_cache, cache, _focei_ctx_for(tctx, θ_re), own
     )
-    return -ForwardDiff.hessian(lp, b, _prior_hess_cfg(lp, b), Val(false))
+    cfg = _focei_cfg!(() -> _prior_hess_cfg(lp, b), cache, :prior_hess, lp, b)
+    return -ForwardDiff.hessian(lp, b, cfg, Val(false))
 end
 
 # Score ∂ log p(y | φ)/∂φ in the `_focei_params` order, for every family with a registered
@@ -910,6 +1005,19 @@ function _focei_obs_values_batch(dm::DataModel, batch_info::REBatchInfo)
     return ys
 end
 
+# The observed values of a batch are data: built once per cache slot (#529), keyed by the
+# batch's individuals and checked against the DataModel's individuals vector (which holds
+# the observations; a cache built for another DataModel then rebuilds them).
+function _focei_obs_values_batch(dm::DataModel, batch_info::REBatchInfo, cache::_LLCache)
+    inds = get_individuals(dm)
+    key = (:obs_values, get_inds(batch_info))
+    entry = _focei_memo!(() -> (inds, _focei_obs_values_batch(dm, batch_info)), cache, key)
+    entry[1] === inds && return entry[2]
+    ys = _focei_obs_values_batch(dm, batch_info)
+    cache.focei_memo[key] = (inds, ys)
+    return ys
+end
+
 # grad += Σⱼ Jⱼᵀ sⱼ; `false` when a family has no closed-form score. Function barrier: the
 # caller sees `ys` and `grad` abstractly typed, which made every per-observation score and
 # broadcast a dynamic dispatch with heap allocations (dual-typed in the one-pass kernel).
@@ -954,10 +1062,11 @@ function _focei_grad_negH_batch(
         lp = _FOCEIPriorLogf(
             dm, batch_info, θ_re, const_cache, cache, _focei_ctx_for(tctx, θ_re), own
         )
-        grad = ForwardDiff.gradient(lp, b, _prior_grad_cfg(lp, b), Val(false))
+        cfg = _focei_cfg!(() -> _prior_grad_cfg(lp, b), cache, :prior_grad, lp, b)
+        grad = ForwardDiff.gradient(lp, b, cfg, Val(false))
         Hdata = zeros(T, nb, nb)
         if J !== nothing
-            ys = _focei_obs_values_batch(dm, batch_info)
+            ys = _focei_obs_values_batch(dm, batch_info, cache)
             length(ys) == length(dists) || return nothing
             vobs = _focei_obs_weights_batch(dm, batch_info)
             _focei_add_scores!(grad, dists, ys, J, vobs) || (grad = nothing)
@@ -1047,7 +1156,9 @@ function _newton_grad_hess!(
     r = _focei_grad_negH_batch(
         dm, batch_info, θ, b, const_cache, cache; interaction = c.interaction, tctx = tctx
     )
-    if r === nothing || r[1] === nothing
+    # FOCE score (dispersion frozen at the prior mean) on a FOCEI/Laplace log-joint: the
+    # curvature is the Newton step only, the gradient must be the one of `f`.
+    if r === nothing || r[1] === nothing || !(c.interaction || _is_foce(cache))
         ForwardDiff.gradient!(g, f, b, cfg, Val(false))
         return r === nothing ? nothing : -r[2]
     end
@@ -1135,7 +1246,7 @@ function FOCEI(;
         inner_adtype = Optimization.AutoForwardDiff(),
         inner_grad_tol = :auto,
         multistart_n = 50,
-        multistart_k = 10,
+        multistart_k = nothing,
         multistart_grad_tol = inner_grad_tol,
         multistart_max_rounds = 1,
         multistart_sampling = :lhs,
@@ -1159,15 +1270,17 @@ function FOCEI(;
             inner_optimizer, _as_namedtuple(inner_kwargs), inner_adtype, inner_grad_tol
         ) : inner_options
     hess = hessian_options === nothing ?
-        LaplaceHessianOptions(
+        _laplace_hessian_options(
             jitter, max_tries, jitter_growth, adaptive_jitter, jitter_scale, true, false, 8
         ) :
         hessian_options
-    _validate_laplace_hessian_options(hess, "FOCEI")
+    label = interaction ? "FOCEI" : "FOCE"
+    _validate_laplace_hessian_options(hess, label)
     _validate_laplace_keywords(
-        "FOCEI", inner_grad_tol, multistart_n, multistart_k, multistart_max_rounds, :backtrack,
+        label, inner_grad_tol, multistart_n, multistart_k, multistart_max_rounds, :backtrack,
         multistart_grad_tol
     )
+    multistart_k = something(multistart_k, 10)
     cache = cache_options === nothing ? LaplaceCacheOptions(theta_tol) : cache_options
     ms = multistart_options === nothing ?
         LaplaceMultistartOptions(
@@ -1177,7 +1290,7 @@ function FOCEI(;
     optim_kwargs === nothing &&
         (optim_kwargs = _outer_default_optim_kwargs(optimizer, (; maxiters = 1000)))
     return FOCEI(
-        optimizer, _as_namedtuple(optim_kwargs), _normalize_adtype(adtype), inner, hess, cache,
+        optimizer, _optim_kwargs_nt("FOCEI", optim_kwargs), _normalize_adtype(adtype), inner, hess, cache,
         ms, lb, ub, ignore_model_bounds, precondition, interaction, :all,
         warm_starts, batch_threading
     )
@@ -1221,16 +1334,29 @@ end
 function _foce_validate_prior_means(dm::DataModel; ode_args::Tuple, ode_kwargs::NamedTuple)
     fe = get_fixed(get_model(dm))
     θ_re = _symmetrize_psd_params(get_θ0_untransformed(fe), fe)
-    _, batch_infos, const_cache = _build_re_batch_infos(dm, NamedTuple())
+    _, batch_infos, const_cache = _build_re_chart_batch_infos(dm, NamedTuple())
     ll_cache = build_ll_cache(
         dm; ode_args = ode_args, ode_kwargs = ode_kwargs, force_saveat = true
     )
     for info in batch_infos
         nb = get_n_b(info)
         nb == 0 && continue
-        dists = _focei_obs_dists_batch(dm, info, θ_re, zeros(nb), const_cache, ll_cache)
+        dists = _focei_obs_dists_at_start(dm, info, θ_re, const_cache, ll_cache)
+        dists === nothing && continue
         any(d -> !isempty(_focei_dispersion_indices(d)), dists) || continue
-        m = _focei_prior_mean_b(dm, info, θ_re, const_cache, ll_cache)
+        m = try
+            _focei_prior_mean_b(dm, info, θ_re, const_cache, ll_cache)
+        catch err
+            err isa MethodError || rethrow(err)
+            throw(
+                ArgumentError(
+                    "FOCE evaluates dispersion parameters at the random-effects prior mean, " *
+                        "which is not available for this random-effects distribution " *
+                        "($(sprint(showerror, err; context = :limit => true))). " *
+                        "Use FOCEI or Laplace instead."
+                )
+            )
+        end
         all(isfinite, m) || throw(
             ArgumentError(
                 "FOCE evaluates dispersion parameters at the random-effects prior mean, " *
@@ -1249,25 +1375,38 @@ function _default_re_approx(dm::DataModel; ode_args::Tuple = (), ode_kwargs::Nam
         FOCEI() : Laplace()
 end
 
-# First outcome distribution FOCEI cannot handle (at the initial values, b = 0), or nothing.
+# First outcome distribution FOCEI cannot handle (at the initial values and the default
+# inner start), or nothing.
 function _focei_unsupported_dist(dm::DataModel; ode_args::Tuple, ode_kwargs::NamedTuple)
     fe = get_fixed(get_model(dm))
     θ0 = get_θ0_untransformed(fe)
     θ_re = _symmetrize_psd_params(θ0, fe)
-    _, batch_infos, const_cache = _build_re_batch_infos(dm, NamedTuple())
+    _, batch_infos, const_cache = _build_re_chart_batch_infos(dm, NamedTuple())
     ll_cache = build_ll_cache(
         dm; ode_args = ode_args, ode_kwargs = ode_kwargs, force_saveat = true
     )
     for info in batch_infos
         get_n_b(info) == 0 && continue
-        b0 = zeros(Float64, get_n_b(info))
-        dists = _focei_obs_dists_batch(dm, info, θ_re, b0, const_cache, ll_cache)
-        isempty(dists) && continue
+        dists = _focei_obs_dists_at_start(dm, info, θ_re, const_cache, ll_cache)
+        (dists === nothing || isempty(dists)) && continue
         for d in dists
             _focei_is_supported(d) || return d
         end
     end
     return nothing
+end
+
+# Outcome distributions of a batch at the default inner start (the prior mean, inside the
+# random-effects support, unlike b = 0 for e.g. a LogNormal random effect); `nothing` when
+# they cannot be built there.
+function _focei_obs_dists_at_start(dm::DataModel, info::REBatchInfo, θ_re, const_cache, ll_cache)
+    b0 = _laplace_default_b0(dm, info, θ_re, const_cache, ll_cache)
+    return try
+        _focei_obs_dists_batch(dm, info, θ_re, b0, const_cache, ll_cache)
+    catch err
+        _is_numeric_error(err) || rethrow(err)
+        nothing
+    end
 end
 
 # -------------------------------------------------------------------------------------

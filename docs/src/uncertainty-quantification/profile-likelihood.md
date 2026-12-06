@@ -18,7 +18,7 @@ compute_uq(res; method=:profile, ...)
     `using Pkg; Pkg.add(["LikelihoodProfiler", "OptimizationNLopt"])` once, then `using` both.
     Requesting `method=:profile` without them raises an error saying exactly this.
 
-The underlying interval computation is performed via [LikelihoodProfiler.jl](https://insysbio.github.io/LikelihoodProfiler.jl/v0.3/).
+The underlying interval computation is performed via [LikelihoodProfiler.jl](https://insysbio.github.io/LikelihoodProfiler.jl/stable/).
 
 ## Applicability
 
@@ -27,6 +27,9 @@ Profile UQ is available for fitted results from the following estimation methods
 - `MLE`
 - `MAP`
 - `Laplace`
+- `GHQuadrature`
+
+A fit restored with `load_fit` does not store its method options; refit it before computing profile intervals.
 
 ## Minimal Usage
 
@@ -50,7 +53,7 @@ uq_profile = compute_uq(
 The following parameters govern the profile-likelihood algorithm and are exposed through `compute_uq`:
 
 - `profile_method` (default `:LIN_EXTRAPOL`): how the profiler proposes the next profile point. `:LIN_EXTRAPOL` extrapolates all parameters from the last two points, `:SINGLE_AXIS` extrapolates only the profiled parameter, and `:FIXED_STEP` disables adaptive stepping. The LikelihoodProfiler 0.x values `:CICO_ONE_PASS` and `:QUADR_EXTRAPOL` no longer exist and are rejected.
-- `profile_scan_width` (must be positive): search window around the point estimate, specified in transformed-coordinate units and subject to parameter bounds. Internally each coordinate is profiled in units of its conditional standard error, so the profiler's step sizes do not depend on the magnitude of the parameter. The default `nothing` uses, per coordinate, the larger of 3.0 and ten conditional standard errors `1/sqrt(∂²f/∂x²)` from a finite-difference curvature at the estimate; the widths used are stored in the diagnostics as `profile_scan_widths`.
+- `profile_scan_width` (must be positive): search window around the point estimate, specified in transformed-coordinate units and subject to parameter bounds. Internally each coordinate is profiled in units of its conditional standard error, so the profiler's step sizes do not depend on the magnitude of the parameter. The default `nothing` uses, per coordinate, the larger of 3.0 and ten marginal standard errors from a finite-difference Hessian at the estimate (ten conditional standard errors `1/sqrt(∂²f/∂x²)` when that Hessian is not positive definite); the widths used are stored in the diagnostics as `profile_scan_widths`.
 - `profile_local_alg` (default `:LN_NELDERMEAD`): NLopt algorithm used to re-optimize the remaining parameters at each profile point. Derivative-free algorithms are required, since the profiled objective is evaluated without automatic differentiation.
 - `profile_max_iter`: maximum number of iterations for that inner optimizer.
 - `profile_ftol_abs`: absolute function tolerance for that inner optimizer.
@@ -83,6 +86,8 @@ A coordinate is excluded when:
 - its block has `calculate_se=false`.
 
 If no eligible coordinates remain, profile UQ raises an error.
+
+Wald and profile UQ hold a block with `calculate_se = false` at its estimate, so the standard errors and intervals of the other parameters are conditional on that block, not marginal. A conditional standard error is never larger than the marginal one, and it is smaller when the parameter is correlated with the held block. `compute_uq` names the held blocks in an `@info` message. Covariance blocks have `calculate_se = false` by default, so the standard errors of a mixed-effects model with a `RealPSDMatrix` are conditional on that matrix unless it is set to `calculate_se = true`. Marginal standard errors over learned-function blocks would need the Hessian over all their coefficients, which is costly.
 
 ```julia
 fe = @fixedEffects begin

@@ -13,7 +13,8 @@ Structured summary of a [`FitResult`](@ref). Created by `summarize(res)` or
 `summarize(res, uq)`. Contains per-parameter rows with estimates and optional
 standard errors, outcome coverage statistics, and random-effects summaries.
 Parameter counts are over free (transformed-scale) coordinates; derived natural-scale
-rows are shown but not counted. Displayed via `Base.show`.
+rows and coordinates fixed through `constants` are shown but not counted. Displayed via
+`Base.show`.
 """
 struct FitResultSummary
     method::Symbol
@@ -42,7 +43,8 @@ end
 Structured summary of a [`UQResult`](@ref). Created by `summarize(uq)`. Contains
 per-parameter rows with point estimates, standard errors, and confidence/credible
 intervals. Parameter counts are over free (transformed-scale) coordinates; derived
-natural-scale rows are shown but not counted. Displayed via `Base.show`.
+natural-scale rows and coordinates fixed through `constants` are shown but not counted.
+Displayed via `Base.show`.
 """
 struct UQResultSummary
     backend::Symbol
@@ -217,7 +219,7 @@ function _fq_names_idx_map(names)
 end
 
 function _fq_chain_idx_map(chain)
-    return _fq_names_idx_map(MCMCChains.names(chain, :parameters))
+    return _fq_names_idx_map(_chain_param_names(chain))
 end
 
 function _fq_chain_values(arr, var_idx::Int, warmup::Int)
@@ -281,13 +283,16 @@ function _fq_fit_parameter_rows(
     )
     dm === nothing && return (
         NamedTuple[], 0, 0,
-        ["Parameter table unavailable: FitResult does not store DataModel."],
+        ["Parameter table unavailable: FitResult does not store DataModel."], 0,
     )
     lay = _fq_fit_layout(res, dm, scale; include_derived = true)
-    # Counts are over free coordinates; derived natural-scale rows come after them.
-    n_free = length(get_flat_names(get_fixed(get_model(dm))))
+    # Derived natural-scale rows come after the transformed-layout coordinates.
+    n_coord = length(get_flat_names(get_fixed(get_model(dm))))
+    # Counts are over free coordinates: blocks fixed through `constants` are shown, not counted.
+    free = _fq_free_coordinate_mask(res, lay.parent_names)
 
     rows = NamedTuple[]
+    n_reported = 0
     for i in eachindex(lay.flat_names)
         if !include_non_se && !lay.se_mask[i]
             continue
@@ -297,13 +302,22 @@ function _fq_fit_parameter_rows(
             rows,
             (;
                 parameter = lay.flat_names[i],
-                role = i > n_free ? _FQ_DERIVED_ROLE : _fq_role_label(role),
+                role = i > n_coord ? _FQ_DERIVED_ROLE : _fq_role_label(role),
                 estimate = lay.estimates[i],
                 calculate_se = lay.se_mask[i],
             )
         )
+        n_reported += i <= n_coord && free[i]
     end
-    return (rows, n_free, count(identity, view(lay.se_mask, 1:n_free)), String[])
+    n_free = count(view(free, 1:n_coord))
+    n_eligible = count(i -> free[i] && lay.se_mask[i], 1:n_coord)
+    return (rows, n_free, n_eligible, String[], n_reported)
+end
+
+# Coordinates whose parameter block is not fixed through the fit's `constants`.
+function _fq_free_coordinate_mask(res::FitResult, parent_names)
+    consts = keys(_fit_kw(res, :constants, NamedTuple()))
+    return Bool[!(p in consts) for p in parent_names]
 end
 
 function _fq_re_stats_rows_from_df_nt(re_nt::NamedTuple)
@@ -510,7 +524,7 @@ function summarize(
     inference = (get_result(res) isa MCMCResult || get_result(res) isa VIResult) ?
         :bayesian : _fq_inference_from_method(method)
 
-    param_rows, n_total, n_eligible, notes1 = _fq_fit_parameter_rows(
+    param_rows, n_total, n_eligible, notes1, n_reported = _fq_fit_parameter_rows(
         res; scale = scale, include_non_se = include_non_se, dm = dm
     )
     cov_rows, n_obs_total, n_missing_total, notes2 = _fq_try_outcome_coverage(dm)
@@ -533,7 +547,7 @@ function summarize(
         loglik,
         include_non_se,
         n_total,
-        count(r -> r.role != _FQ_DERIVED_ROLE, param_rows),
+        n_reported,
         n_eligible,
         param_rows,
         cov_rows,
@@ -659,13 +673,22 @@ end
 
 function _fq_check_chain_draws(res::FitResult, uq::UQResult, fe::FixedEffects, names, draws)
     chain = get_chain(res)
-    indices = _fq_chain_indices(fe, names, MCMCChains.names(chain, :parameters))
+    indices = _fq_chain_indices(fe, names, _chain_param_names(chain))
     arr = _fq_chain_array(chain)
     warmup = get(uq.diagnostics, :warmup, _uq_mcmc_warmup(res))
+    # Structured Lie log-eigenvalue columns enter the UQ draws as eigenvalues.
+    slot_by_name = Dict(zip(get_flat_names(fe), _structured_lie_slots(fe, get_names(fe))))
+    eigen = [slot_by_name[name] === :eigen for name in names]
     # UQ can use a different warmup and a random subset of the fit's draws.
     unmatched = Set(Tuple(row) for row in eachrow(draws))
     for c in axes(arr, 3), it in (warmup + 1):size(arr, 1)
-        delete!(unmatched, Tuple(Float64(arr[it, j, c]) for j in indices))
+        delete!(
+            unmatched,
+            Tuple(
+                (v = Float64(arr[it, indices[k], c]); eigen[k] ? exp(v) : v)
+                    for k in eachindex(indices)
+            )
+        )
         isempty(unmatched) && return nothing
     end
     error("UQ result contains draws absent from the fit's chain.")
@@ -773,12 +796,15 @@ function summarize(
     interval_label = _fq_uq_interval_label(uq)
     level = base.ints === nothing ? nothing : base.ints.level
 
+    free = _fq_free_coordinate_mask(res, parent_names)
     rows = NamedTuple[]
+    n_reported = 0
     for i in eachindex(flat_names)
         name = flat_names[i]
         if !include_non_se && !se_mask[i]
             continue
         end
+        n_rows = length(rows)
         role = _fq_role_label(get(roles_by_parent, parent_names[i], :General_Outcome))
         if haskey(uq_idx, name)
             j = uq_idx[name]
@@ -811,6 +837,7 @@ function summarize(
                 )
             )
         end
+        n_reported += length(rows) > n_rows && free[i]
     end
 
     for j in extra_idx
@@ -844,9 +871,9 @@ function summarize(
         level,
         interval_label,
         include_non_se,
-        length(flat_names),
-        length(rows) - length(extra_idx),
-        count(identity, se_mask),
+        count(free),
+        n_reported,
+        count(i -> free[i] && se_mask[i], eachindex(se_mask)),
         rows,
         cov_rows,
         n_obs_total,

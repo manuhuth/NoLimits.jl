@@ -1,0 +1,519 @@
+# One-sided Laplace approximation near the support edge of a bounded univariate random
+# effect (#525). Laplace and FOCEI only.
+#
+# The Laplace formula integrates the Gaussian expansion of log f over all of R^q. For a
+# coordinate j of the batch vector b with a finite support edge e_j at which the RE density
+# is finite and positive, the integral is restricted to the support side of the edge. With
+# P = -H (the curvature of the method), σ_j² = (P⁻¹)_jj, z_j the distance of the mode from
+# the edge in units of σ_j, and u_j the outward slope of log f times σ_j when the mode sits
+# on the edge (ACTIVE coordinate, z_j ≈ 0; u_j = 0 otherwise), the batch value is
+#     log f(b̂) + q/2 log 2π - 1/2 logdet P + Σ_j [u_j²/2 + log Φ(z_j - u_j)].
+# One such coordinate per batch: the exact Gaussian integral over the half-space. Several:
+# the product of the one-dimensional factors. log Φ(z) is exactly 0 in Float64 for
+# z > 8.3, and such batches take the interior code path unchanged.
+
+# RE distribution constructors without a finite support edge of finite log density.
+const _EDGE_FREE_RE_TYPES = (
+    :Normal, :MvNormal, :LogNormal, :MvLogNormal, :TDist, :MvTDist, :Cauchy, :Logistic,
+    :Laplace, :Gumbel, :SkewNormal, :NormalizingPlanarFlow,
+)
+
+# Distance (in posterior standard deviations) beyond which log Φ(z) == 0.0.
+const _EDGE_FAR_Z = 8.3
+
+function _edge_possible(dm::DataModel)
+    types = get_re_types(get_random(get_model(dm)))
+    return any(s -> !(s in _EDGE_FREE_RE_TYPES), values(types))
+end
+
+function _edge_support(d)
+    return try
+        (Float64(_laplace_value(minimum(d))), Float64(_laplace_value(maximum(d))))
+    catch
+        (-Inf, Inf)
+    end
+end
+
+# The RE density is finite and positive at the edge e (Exponential, Uniform, truncated;
+# not LogNormal or Gamma with shape != 1).
+function _edge_density_finite(d, e)
+    return try
+        isfinite(_laplace_value(logpdf(d, e)))
+    catch
+        false
+    end
+end
+
+# f(j, re, d) for every free scalar level of the batch: coordinate j of b, RE name, distribution.
+function _edge_foreach_coord(f::F, dm::DataModel, info::REBatchInfo, dists) where {F}
+    re_names = get_re_names(get_laplace_cache(get_re_group_info(dm)))
+    for (ri, re) in enumerate(re_names)
+        rinfo = get_re_info(info)[ri]
+        get_is_scalar(rinfo) || continue
+        map = get_re_map(rinfo)
+        for (li, level_id) in enumerate(get_levels(map))
+            idx = map.level_to_index[level_id]
+            idx == 0 && continue
+            d = getproperty(dists[ri][li], re)
+            d isa Distributions.UnivariateDistribution || continue
+            f(first(get_ranges(rinfo)[idx]), re, d)
+        end
+    end
+    return nothing
+end
+
+# A mode on an edge is held one float inside the support: ForwardDiff orders Duals by value,
+# then partials, so at the exact edge a seed that points outward leaves the support.
+_edge_inside(e, s::Int) = s == -1 ? nextfloat(e) : prevfloat(e)
+
+# (lo, hi) support edges per coordinate of b, or `nothing` when no coordinate has one. With
+# `pin` the values a mode is held at (`_edge_inside`), only for edges of finite log density.
+function _edge_bounds(dm::DataModel, info::REBatchInfo, tctx; pin::Bool = false)
+    tctx === nothing && return nothing
+    nb = get_n_b(info)
+    lo = Float64[]
+    hi = Float64[]
+    _edge_foreach_coord(dm, info, tctx.dists) do j, _, d
+        l, h = _edge_support(d)
+        if pin
+            l = isfinite(l) && _edge_density_finite(d, l) ? _edge_inside(l, -1) : -Inf
+            h = isfinite(h) && _edge_density_finite(d, h) ? _edge_inside(h, 1) : Inf
+        end
+        (isfinite(l) || isfinite(h)) || return nothing
+        if isempty(lo)
+            append!(lo, fill(-Inf, nb))
+            append!(hi, fill(Inf, nb))
+        end
+        lo[j] = l
+        hi[j] = h
+        return nothing
+    end
+    return isempty(lo) ? nothing : (lo, hi)
+end
+
+# Edges that enter the one-sided term at the mode b: coordinate `js[m]`, side `sg[m]` (-1
+# lower, +1 upper edge) and whether the mode is held on the edge (`act[m]`, as `_edge_pin`
+# leaves it). `nothing` when the batch has none.
+function _edge_coords(dm::DataModel, info::REBatchInfo, θ::ComponentArray, b, cache::_LLCache)
+    get_n_b(info) == 0 && return nothing
+    tctx = _safe_theta_ctx(dm, info, _laplace_floatize(θ), cache)
+    tctx === nothing && return nothing
+    js = Int[]
+    sg = Int[]
+    act = Bool[]
+    _edge_foreach_coord(dm, info, tctx.dists) do j, _, d
+        l, h = _edge_support(d)
+        bj = _laplace_value(b[j])
+        for (e, s) in ((l, -1), (h, 1))
+            (isfinite(e) && _edge_density_finite(d, e)) || continue
+            push!(js, j)
+            push!(sg, s)
+            push!(act, bj == _edge_inside(e, s))
+        end
+        return nothing
+    end
+    return isempty(js) ? nothing : (js, sg, act)
+end
+
+# u²/2 + log Φ(z - u), stable for large u - z.
+function _edge_tau(z, u)
+    t = (u - z) / sqrt(2)
+    return t > 0 ? log(erfcx(t)) + z * (2u - z) / 2 - log(2) : log(erfc(t)) + u^2 / 2 - log(2)
+end
+
+# Standardized distance z and outward slope u of edge m, from the gradient g of log f, the
+# Cholesky factor C of P = -H, the mode b and the edge value e.
+function _edge_zu(g, C, b, e, j::Int, s::Int, active::Bool, ::Type{T}) where {T}
+    ej = zeros(T, size(C, 1))
+    ej[j] = one(T)
+    σ = sqrt((C \ ej)[j])
+    z = (s == -1 ? b[j] - e : e - b[j]) / σ
+    u = active ? max(s * g[j], zero(T)) * σ : zero(T)
+    return z, u
+end
+
+function _edge_corr_chol(g, C, b, e, coords, ::Type{T}) where {T}
+    js, sg, act = coords
+    acc = zero(T)
+    for m in eachindex(js)
+        z, u = _edge_zu(g, C, b, e[m], js[m], sg[m], act[m], T)
+        acc += _edge_tau(z, u)
+    end
+    return acc
+end
+
+# No active coordinate and every edge farther than `_EDGE_FAR_Z` standard deviations: the
+# one-sided term is exactly zero.
+function _edge_far(g, C, b, e, coords)
+    js, sg, act = coords
+    any(act) && return false
+    T = promote_type(eltype(g), eltype(C), eltype(b), eltype(e))
+    for m in eachindex(js)
+        z, _ = _edge_zu(g, C, b, e[m], js[m], sg[m], false, T)
+        _laplace_value(z) > _EDGE_FAR_Z || return false
+    end
+    return true
+end
+
+function _edge_unvech(h, nb::Int)
+    H = Matrix{eltype(h)}(undef, nb, nb)
+    idx = 1
+    @inbounds for j in 1:nb, i in 1:j
+        H[i, j] = h[idx]
+        H[j, i] = h[idx]
+        idx += 1
+    end
+    return H
+end
+
+# ψ(g, vech H, b, e) = -1/2 logdet(-H) + Σ_m τ(z_m, u_m); x = [g; vech H; b; e].
+function _edge_psi(x, nb::Int, coords)
+    nv = _ntri(nb)
+    C = cholesky(Symmetric(-_edge_unvech(view(x, (nb + 1):(nb + nv)), nb)))
+    b = view(x, (nb + nv + 1):(2nb + nv))
+    e = view(x, (2nb + nv + 1):length(x))
+    return -logdet(C) / 2 + _edge_corr_chol(view(x, 1:nb), C, b, e, coords, eltype(x))
+end
+
+# Support edges `coords` as a function of θ.
+function _edge_values(dm::DataModel, info::REBatchInfo, θ::ComponentArray, cache::_LLCache, coords)
+    js, sg, _ = coords
+    out = zeros(eltype(θ), length(js))
+    tctx = _build_theta_ctx(dm, info, θ, cache)
+    _edge_foreach_coord(dm, info, tctx.dists) do j, _, d
+        for m in eachindex(js)
+            js[m] == j || continue
+            out[m] = sg[m] == -1 ? minimum(d) : maximum(d)
+        end
+        return nothing
+    end
+    return out
+end
+
+# Batch value with the one-sided term: (log f + Σ τ, logdet(-H)), same calls as the interior
+# term. `nothing` when no edge of the batch contributes (the caller takes the interior path).
+function _edge_obj_term(
+        dm::DataModel, info::REBatchInfo, θ::ComponentArray, b,
+        const_cache::REConstantsCache, cache::_LLCache, bi::Int;
+        hessian, hmode::_HessMode, hess_cache = nothing, use_cache::Bool = false,
+        ad_cache = nothing, coords = _edge_coords(dm, info, θ, b, cache)
+    )
+    coords === nothing && return nothing
+    infT = convert(eltype(θ), Inf)
+    tctx = _objective_theta_ctx(dm, info, θ, const_cache, cache, b, hmode)
+    logdet, H, _ = _laplace_logdet_negH(
+        dm, info, θ, b, const_cache, cache, ad_cache, bi;
+        jitter = hessian.jitter, max_tries = hessian.max_tries, growth = hessian.growth,
+        adaptive = hessian.adaptive, scale_factor = hessian.scale_factor,
+        hmode = hmode, tctx = tctx, hess_cache = hess_cache, use_cache = use_cache
+    )
+    logdet == Inf && return nothing
+    C = cholesky(Symmetric(-H); check = false)
+    C.info == 0 || return nothing
+    bv = map(_laplace_value, b)
+    e = _edge_values(dm, info, θ, cache, coords)
+    f = _LaplaceLogfBatch(dm, info, θ, const_cache, cache, tctx)
+    if any(coords[3])
+        g = ForwardDiff.gradient(f, bv, _logfb_grad_cfg(f, bv), Val(false))
+    else
+        g = zeros(eltype(θ), length(bv))   # no active coordinate: the slope is not used
+        _edge_far(g, C, bv, e, coords) && return nothing
+    end
+    logf = _laplace_logf_batch(dm, info, θ, b, const_cache, cache; tctx = tctx)
+    logf == -Inf && return (logf = logf, logdet = infT)
+    corr = _edge_corr_chol(g, C, bv, e, coords, promote_type(eltype(g), eltype(H), eltype(e)))
+    isfinite(corr) || return (logf = -infT, logdet = infT)
+    return (logf = logf + corr, logdet = logdet)
+end
+
+# An outer ForwardDiff pass (Dual θ) sees the Float64 mode as a constant: give the active
+# coordinates the partials of their edge and the free ones those of the restricted
+# implicit-function derivative (as `_laplace_lift_bstar` does for interior modes).
+_edge_lift_bstar(dm, info, θ, b, const_cache, cache, coords, pinned, free) = b
+function _edge_lift_bstar(
+        dm::DataModel, info::REBatchInfo, θ::ComponentArray{<:ForwardDiff.Dual}, b,
+        const_cache::REConstantsCache, cache::_LLCache, coords, pinned, free
+    )
+    bv = map(_laplace_value, b)
+    bl = convert(Vector{eltype(θ)}, bv)
+    e = _edge_values(dm, info, θ, cache, coords)
+    for m in pinned
+        k = coords[1][m]
+        bl[k] = bv[k] + (e[m] - ForwardDiff.value(e[m]))
+    end
+    isempty(free) && return bl
+    H = _laplace_hessian_b(dm, info, _laplace_floatize(θ), bv, const_cache, cache, nothing, 1)
+    g = ForwardDiff.gradient(bw -> _laplace_logf_batch(dm, info, θ, bw, const_cache, cache), bl)
+    Δ = (-H[free, free]) \ g[free]
+    bl[free] .= bv[free] .+ (Δ .- ForwardDiff.value.(Δ))
+    return bl
+end
+
+# Value and θ-gradient of the batch term with the one-sided term, or `nothing` (interior
+# path). Ψ = ψ(log f, g, vech H, b, e) with the total derivative
+# dΨ/dθ = ∂Ψ/∂θ + (db̂/dθ)' ∂Ψ/∂b: active coordinates move with their edge, the free ones by
+# db̂_F/dθ = (-H_FF)⁻¹ (∂g_F/∂θ + H_FA de_A/dθ) with the exact Hessian.
+function _edge_grad_batch(
+        dm::DataModel, info::REBatchInfo, θ::ComponentArray, b,
+        const_cache::REConstantsCache, cache::_LLCache, bi::Int;
+        hessian, hmode::_HessMode, bstar_cache = nothing, hess_cache = nothing,
+        use_cache::Bool = false
+    )
+    coords = _edge_coords(dm, info, θ, b, cache)
+    coords === nothing && return nothing
+    val = _edge_obj_term(
+        dm, info, θ, b, const_cache, cache, bi; hessian = hessian, hmode = hmode,
+        hess_cache = hess_cache, use_cache = use_cache, coords = coords
+    )
+    val === nothing && return nothing
+    nb = length(b)
+    nθ = length(θ)
+    nv = _ntri(nb)
+    axs = getaxes(θ)
+    infT = convert(eltype(θ), Inf)
+    infeasible = (logf = -infT, logdet = infT, grad = ComponentArray(zeros(nθ), axs))
+    (val.logf == -Inf || val.logdet == Inf) && return infeasible
+    js, _, act = coords
+    pinned = findall(act)
+    A = js[pinned]
+    free = setdiff(1:nb, A)
+    dE = ForwardDiff.jacobian(θv -> _edge_values(dm, info, θv, cache, coords), θ)
+    e0 = _edge_values(dm, info, θ, cache, coords)
+    b = _edge_lift_bstar(dm, info, θ, b, const_cache, cache, coords, pinned, free)
+    logf_at(θv, bv) = _laplace_logf_batch(dm, info, θv, bv, const_cache, cache)
+    grad_at(θv, bv) = ForwardDiff.gradient(bw -> logf_at(θv, bw), bv)
+    curv_at(θv, bv) = _vech(
+        _build_hess_b(hmode, dm, info, θv, bv, const_cache, cache, nothing, bi; ctx = "edge")
+    )
+    Fθ = θv -> vcat(logf_at(θv, b), grad_at(θv, b), curv_at(θv, b))
+    Fb = bv -> vcat(grad_at(θ, bv), curv_at(θ, bv))
+    v0 = Fθ(θ)
+    Jθ = ForwardDiff.jacobian(Fθ, θ)
+    Jb = ForwardDiff.jacobian(Fb, b)
+    g0 = v0[2:(nb + 1)]
+    h0 = v0[(nb + 2):end]
+    negH_definite_without_jitter(_edge_unvech(h0, nb)) || return infeasible
+    # the slope enters only through the active coordinates
+    gA = zero(g0)
+    gA[A] .= g0[A]
+    w = ForwardDiff.gradient(x -> _edge_psi(x, nb, coords), vcat(gA, h0, b, e0))
+    wg = zero(g0)
+    wg[A] .= w[A]
+    wh = w[(nb + 1):(nb + nv)]
+    wb = w[(nb + nv + 1):(2nb + nv)]
+    we = w[(2nb + nv + 1):end]
+    Gθ = Jθ[2:(nb + 1), :]
+    dθ = Jθ[1, :] .+ Gθ' * wg .+ Jθ[(nb + 2):end, :]' * wh .+ dE' * we
+    Hex = Jb[1:nb, :]
+    Hex = (Hex .+ Hex') ./ 2
+    db = g0 .+ Hex * wg .+ Jb[(nb + 1):end, :]' * wh .+ wb
+    dbdθ = zeros(promote_type(eltype(Jθ), eltype(Jb), eltype(dE)), nb, nθ)
+    dEA = dE[pinned, :]
+    dbdθ[A, :] .= dEA
+    if !isempty(free)
+        Pff = -Hex[free, free]
+        negH_definite_without_jitter(-Pff) || return infeasible
+        dbdθ[free, :] .= Pff \ (Gθ[free, :] .+ Hex[free, A] * dEA)
+    end
+    _laplace_store_predictor!(bstar_cache, bi, θ, b, dbdθ)
+    grad = dθ .+ dbdθ' * db
+    return (logf = val.logf, logdet = val.logdet, grad = ComponentArray(grad, axs))
+end
+
+# Primal active-set Newton ascent of log f over the box [lo, hi] (`_edge_bounds` with `pin`)
+# from b0 (Float64 θ). Coordinates on an edge (or, with the gradient `g0` of a failed
+# interior solve, pushed toward one) start active and are set to the edge; a free coordinate that reaches
+# an edge becomes active, an active one whose slope points inward is released. Returns
+# (b, logf, g_norm) with g_norm the gradient norm over the free coordinates, or `nothing`
+# when the iteration fails.
+function _edge_pin(f::F, b0, g0, lo, hi, gtol::Float64; maxiters::Int = 50) where {F}
+    nb = length(b0)
+    b = Float64[clamp(_laplace_value(b0[j]), lo[j], hi[j]) for j in 1:nb]
+    act = zeros(Int, nb)
+    for j in 1:nb
+        if b[j] == lo[j] || (g0 !== nothing && isfinite(lo[j]) && g0[j] < -gtol)
+            act[j] = -1
+            b[j] = lo[j]
+        elseif b[j] == hi[j] || (g0 !== nothing && isfinite(hi[j]) && g0[j] > gtol)
+            act[j] = 1
+            b[j] = hi[j]
+        end
+    end
+    any(!=(0), act) || return nothing
+    tight = min(gtol, 1.0e-8)
+    rc = ForwardDiff.DiffResults.HessianResult(b)
+    cfg = _logfb_hess_cfg(f, rc, b)
+    b_try = similar(b)
+    for _ in 1:maxiters
+        rc = ForwardDiff.hessian!(rc, f, b, cfg, Val(false))
+        fval = Float64(ForwardDiff.DiffResults.value(rc))
+        g = ForwardDiff.DiffResults.gradient(rc)
+        H = ForwardDiff.DiffResults.hessian(rc)
+        (isfinite(fval) && all(isfinite, g) && all(isfinite, H)) || return nothing
+        for j in 1:nb
+            (act[j] == -1 && g[j] > 0) && (act[j] = 0)
+            (act[j] == 1 && g[j] < 0) && (act[j] = 0)
+        end
+        free = findall(==(0), act)
+        (isempty(free) || maximum(abs, view(g, free)) <= tight) && break
+        chol, _ = _laplace_cholesky_negH(
+            H[free, free]; jitter = 1.0e-6, max_tries = 8, growth = 10.0,
+            adaptive = true, scale_factor = 1.0e-6
+        )
+        (chol === nothing || chol.info != 0) && break
+        Δ = chol \ g[free]
+        α = 1.0
+        moved = false
+        clamped = false
+        while α >= 1.0e-8
+            copyto!(b_try, b)
+            pred = 0.0
+            clamped = false
+            for (i, j) in enumerate(free)
+                b_try[j] = clamp(b[j] + α * Δ[i], lo[j], hi[j])
+                clamped |= b_try[j] == lo[j] || b_try[j] == hi[j]
+                pred += g[j] * (b_try[j] - b[j])
+            end
+            b_try == b && break
+            f_try = f(b_try)
+            if isfinite(f_try) && pred > 0 && f_try >= fval + 1.0e-4 * pred
+                b, b_try = b_try, b
+                moved = true
+                break
+            end
+            α /= 2
+        end
+        (moved || clamped) || break
+        for j in free
+            b[j] == lo[j] && (act[j] = -1)
+            b[j] == hi[j] && (act[j] = 1)
+        end
+    end
+    # the loop can end right after a step: test the returned point itself
+    g = ForwardDiff.gradient(f, b, _logfb_grad_cfg(f, b), Val(false))
+    fval = Float64(f(b))
+    (isfinite(fval) && all(isfinite, g)) || return nothing
+    gn = 0.0
+    for j in 1:nb
+        act[j] == 0 ? (gn = max(gn, abs(g[j]))) : (act[j] * g[j] >= 0 || return nothing)
+    end
+    gn <= gtol || return nothing
+    return (b = b, logf = fval, g_norm = gn)
+end
+
+function _edge_store!(cache::_LaplaceCache, bi::Int, r)
+    _laplace_store_bstar!(cache, bi, r.b)
+    _laplace_store_mode_hess!(cache.hess_cache, bi, r.b, nothing, r.logf, nothing)
+    return nothing
+end
+
+# A coordinate of b on its edge (or on the exact support edge, one float beyond).
+function _edge_reached(b, bounds)
+    lo, hi = bounds
+    return any(j -> _laplace_value(b[j]) <= lo[j] || _laplace_value(b[j]) >= hi[j], eachindex(lo))
+end
+
+# Warm start with coordinates on an edge (the previous constrained mode): solve the
+# constrained problem from it directly. Returns true when the batch is done.
+function _edge_pin_warm!(
+        cache::_LaplaceCache, bi::Int, dm::DataModel, info::REBatchInfo, θ_val,
+        const_cache::REConstantsCache, ll_cache::_LLCache, tctx, bounds, grad_tol
+    )
+    w = cache.warm !== nothing ? cache.warm[bi] :
+        cache.bstar_cache.has_bstar[bi] ? cache.bstar_cache.b_star[bi] : nothing
+    lo, hi = bounds
+    (w !== nothing && length(w) == length(lo)) || return false
+    _edge_reached(w, bounds) || return false
+    f = _LaplaceLogfBatch(dm, info, θ_val, const_cache, ll_cache, tctx)
+    r = _edge_pin(f, w, nothing, lo, hi, Float64(grad_tol))
+    r === nothing && return false
+    _edge_store!(cache, bi, r)
+    return true
+end
+
+# After an interior solve that did not reach the gradient tolerance or ended on an edge: the
+# constrained mode, when a coordinate is pushed against a support edge and the result is not
+# worse.
+function _edge_pin_solved(
+        cache::_LaplaceCache, bi::Int, dm::DataModel, info::REBatchInfo, θ_val,
+        const_cache::REConstantsCache, ll_cache::_LLCache, tctx, bounds, b, logf_b, grad_tol
+    )
+    lo, hi = bounds
+    length(b) == length(lo) || return nothing
+    f = _LaplaceLogfBatch(dm, info, θ_val, const_cache, ll_cache, tctx)
+    bc = Float64[clamp(_laplace_value(b[j]), lo[j], hi[j]) for j in eachindex(lo)]
+    g = ForwardDiff.gradient(f, bc, _logfb_grad_cfg(f, bc), Val(false))
+    all(isfinite, g) || return nothing
+    r = _edge_pin(f, bc, g, lo, hi, Float64(grad_tol))
+    r === nothing && return nothing
+    r.logf >= logf_b - 1.0e-8 * (1 + abs(logf_b)) || return nothing
+    return r
+end
+
+# Gradient norm of a stored mode over the coordinates that are not held on an edge by an
+# outward slope.
+function _edge_projected_norm(dm::DataModel, info::REBatchInfo, θ::ComponentArray, b, g, cache::_LLCache)
+    coords = _edge_coords(dm, info, θ, b, cache)
+    coords === nothing && return maximum(abs, g)
+    js, sg, act = coords
+    gn = zero(eltype(g))
+    for j in eachindex(g)
+        held = any(m -> js[m] == j && act[m] && sg[m] * g[j] > 0, eachindex(js))
+        held || (gn = max(gn, abs(g[j])))
+    end
+    return gn
+end
+
+# Post-fit summary of edge modes at the estimate: REs and level counts with a mode on the
+# edge and the one-sided term applied (`handled`), and with a mode pushed against an edge
+# that was not solved on it (`unhandled`: log density not finite at the edge, or the
+# constrained solve failed).
+function _edge_report(
+        ebe_cache::_LaplaceCache, dm::DataModel, batch_infos, θu::ComponentArray,
+        const_cache, ll_cache, grad_tol
+    )
+    handled = Dict{Symbol, Int}()
+    unhandled = Dict{Symbol, Int}()
+    (ebe_cache.edge && eltype(θu) <: AbstractFloat) || return (handled, unhandled)
+    ll_local = ll_cache isa AbstractVector ? ll_cache[1] : ll_cache
+    tol = 100 * Float64(grad_tol)
+    for (bi, info) in enumerate(batch_infos)
+        get_n_b(info) == 0 && continue
+        b = ebe_cache.bstar_cache.b_star[bi]
+        length(b) == get_n_b(info) || continue
+        tctx = _safe_theta_ctx(dm, info, θu, ll_local)
+        bounds = _edge_bounds(dm, info, tctx)
+        bounds === nothing && continue
+        lo, hi = bounds
+        g, _ = _laplace_gradb_cached!(ebe_cache, bi, dm, info, θu, const_cache, ll_local, b)
+        _edge_foreach_coord(dm, info, tctx.dists) do j, re, d
+            for (e, s) in ((lo[j], -1), (hi[j], 1))
+                isfinite(e) || continue
+                out = s * g[j]
+                if _laplace_value(b[j]) == _edge_inside(e, s) && _edge_density_finite(d, e)
+                    out > 0 && (handled[re] = get(handled, re, 0) + 1)
+                elseif isfinite(out) && out > tol && abs(b[j] - e) <= 1.0e-3 * max(1.0, abs(e), abs(b[j]))
+                    unhandled[re] = get(unhandled, re, 0) + 1
+                end
+            end
+            return nothing
+        end
+    end
+    return (handled, unhandled)
+end
+
+_edge_count_text(d) = join(("$(re) ($(n) level$(n == 1 ? "" : "s"))" for (re, n) in sort!(collect(d); by = first)), ", ")
+
+# Emits the edge-mode note (one-sided approximation applied) or warning (not applied) and
+# returns whether the fit has to be marked not converged.
+function _edge_postfit(
+        ebe_cache::_LaplaceCache, dm::DataModel, batch_infos, θu::ComponentArray,
+        const_cache, ll_cache, grad_tol, label::AbstractString
+    )
+    handled, unhandled = _edge_report(ebe_cache, dm, batch_infos, θu, const_cache, ll_cache, grad_tol)
+    isempty(handled) ||
+        @info "$(label): empirical Bayes modes lie on the support edge of the random effect(s) $(_edge_count_text(handled)) at the estimate. The one-sided Laplace approximation is used for these levels. GHQuadrature or an unbounded reparameterisation (e.g. a Normal random effect on the log scale) does not depend on it."
+    isempty(unhandled) && return false
+    @warn "$(label): empirical Bayes modes are pushed against the support edge of the random effect(s) $(_edge_count_text(unhandled)) at the estimate, and the one-sided Laplace approximation could not be applied there (the log density is not finite at the edge, or the constrained mode was not found). The interior Laplace formula was used for these levels, which is biased at an edge. Use GHQuadrature or an unbounded reparameterisation (e.g. a Normal random effect on the log scale). The fit is marked as not converged."
+    return true
+end

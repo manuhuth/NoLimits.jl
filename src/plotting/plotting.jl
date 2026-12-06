@@ -414,6 +414,18 @@ function _apply_hmm_filter!(hmm_priors::Dict{Symbol, Any}, col::Symbol, dist, y_
     return dist_filtered
 end
 
+# Outcome distribution of row `j` from `dist_at(k)` (row k). An HMM outcome is filtered
+# on the observations of rows 1..j-1, as in the plot cache and the residuals.
+function _hmm_filtered_row_dist(dist_at, j::Int, yvals, obs_name::Symbol)
+    d = dist_at(j)
+    _is_hmm_dist(d) || return d
+    hmm_priors = Dict{Symbol, Any}()
+    for k in 1:(j - 1)
+        _apply_hmm_filter!(hmm_priors, obs_name, dist_at(k), yvals[k])
+    end
+    return _apply_hmm_filter!(hmm_priors, obs_name, d, yvals[j])
+end
+
 @inline function _plot_with_infusion(f!, infusion_rates)
     infusion_rates === nothing && return f!
     return function (du, u, p, t)
@@ -472,6 +484,26 @@ function _solve_dense_individual(
         ode_args::Tuple = (),
         ode_kwargs::NamedTuple = NamedTuple()
     )
+    sol, compiled = _solve_dense_individual(dm, ind, θ, η_ind, get_tspan(ind); ode_args, ode_kwargs)
+    # A parameter-dependent formula time (`x(t + τ)`) past the span end would raise a
+    # DomainError on the dense grid; solve up to the end it needs instead (#533).
+    _needs_offset_probe(get_model(dm)) || return sol, compiled
+    acc = _sol_accessors_with_crossings(get_model(dm), sol, compiled, θ, η_ind, get_const_cov(ind))
+    t1 = _formula_offset_end(dm, ind, θ, η_ind, acc)
+    t1 === nothing && return sol, compiled
+    tspan = promote(first(get_tspan(ind)), t1)
+    return _solve_dense_individual(dm, ind, θ, η_ind, tspan; ode_args, ode_kwargs)
+end
+
+function _solve_dense_individual(
+        dm::DataModel,
+        ind::Individual,
+        θ::ComponentArray,
+        η_ind::ComponentArray,
+        tspan::Tuple;
+        ode_args::Tuple = (),
+        ode_kwargs::NamedTuple = NamedTuple()
+    )
     model = get_model(dm)
     pre = calculate_prede(model, θ, η_ind, get_const_cov(ind))
     events = _private_event_callbacks(get_callbacks(ind))
@@ -486,13 +518,15 @@ function _solve_dense_individual(
         solver_cfg = get_solver_config(model)
         cf_alg = _resolve_ode_alg(solver_cfg.alg)
         sol = _cf_dispatch_solve(
-            model, compiled, u0, get_tspan(ind), nothing, plan,
+            model, compiled, u0, tspan, nothing, plan,
             events, cf_alg, solver_cfg.args,
-            _ode_solve_kwargs(solver_cfg.kwargs, ode_kwargs, NamedTuple()), solver_cfg
+            _ode_solve_kwargs(solver_cfg.kwargs, ode_kwargs, NamedTuple()), solver_cfg;
+            tstops = get_tstops(ind)
         )
         sol !== nothing && return sol, compiled
     end
-    prob = ODEProblem(f!, u0, get_tspan(ind), compiled)
+    # Dynamic-covariate knots as problem-level tstops, as in the likelihood solve (#309).
+    prob = ODEProblem(f!, u0, tspan, compiled; tstops = get_tstops(ind))
     solver_cfg = get_solver_config(model)
     alg = _resolve_ode_alg(solver_cfg.alg)
     solve_kwargs = _ode_solve_kwargs(solver_cfg.kwargs, ode_kwargs, (dense = true,))
@@ -549,12 +583,15 @@ function _mcmc_param_means(
         rng::AbstractRNG = _default_rng()
     )
     max_draws >= 1 || error("max_draws must be >= 1.")
-    names_all = MCMCChains.names(chain, :parameters)
-    idxs = findall(in(names_all), MCMCChains.names(chain))
+    names_all = _chain_param_names(chain)
     vals = _chain_array3(chain)
     draw_idxs = _mcmc_draw_indices(chain, n_adapt, max_draws, rng)
     isempty(draw_idxs) && error("No MCMC draws available after warmup.")
-    means = dropdims(mean(vals[draw_idxs, idxs, :], dims = (1, 3)), dims = (1, 3))
+    means = zeros(Float64, length(names_all))
+    for (it, c) in draw_idxs
+        means .+= view(vals, it, :, c)
+    end
+    means ./= length(draw_idxs)
     return Dict{Symbol, Float64}((names_all[i] => means[i]) for i in eachindex(names_all))
 end
 
@@ -578,6 +615,21 @@ function _missing_posterior_coord(source::AbstractString, key::AbstractString)
     )
 end
 
+# A structured RealLiePSDMatrix is sampled on its free coordinates `name[1..d]` (#532):
+# rebuild the matrix from them. `nothing` for other blocks, or when the coordinates are
+# absent (a chain saved before that change holds the dense entries instead).
+function _structured_lie_from_coords(spec::TransformSpec, name::Symbol, lookup)
+    (spec.kind === :lie && spec.lie !== nothing) || return nothing
+    d = length(spec.lie.free_idx)
+    z = Vector{Float64}(undef, d)
+    for k in 1:d
+        v = _lookup_coord(lookup, string(name, "[", k, "]"))
+        v === nothing && return nothing
+        z[k] = v
+    end
+    return _liepsd_inverse_layout(z, spec.lie)
+end
+
 # Reconstruct a fixed-effect ComponentArray coordinate-by-coordinate. `lookup(key)`
 # maps a coordinate key string ("name" for scalars, "name[i,j]" for array elements) to
 # its value, or `nothing` when absent. Names in `overrides` bypass the lookup (constants
@@ -589,6 +641,7 @@ function _coordwise_fixed_from_means(
     )
     fe_names = get_names(get_fixed(get_model(dm)))
     θ0_u = get_θ0_untransformed(get_fixed(get_model(dm)))
+    spec_map = _spec_map(get_fixed(get_model(dm)))
     pairs = Pair{Symbol, Any}[]
     for name in fe_names
         if haskey(overrides, name)
@@ -596,8 +649,11 @@ function _coordwise_fixed_from_means(
             continue
         end
         v = _lookup_coord(lookup, string(name))
+        Σ = v === nothing ? _structured_lie_from_coords(spec_map[name], name, lookup) : nothing
         if v !== nothing
             push!(pairs, name => v)
+        elseif Σ !== nothing
+            push!(pairs, name => Σ)
         else
             val0 = getproperty(θ0_u, name)
             if val0 isa AbstractArray
@@ -710,12 +766,13 @@ function _vi_fixed_means(
     return θ, nothing
 end
 
+# Constants were pinned during the fit and never sampled, so they default to the overrides.
 function _posterior_fixed_means(
         res::FitResult,
         dm::DataModel;
         max_draws::Int = typemax(Int),
         rng::AbstractRNG = _default_rng(),
-        overrides::NamedTuple = NamedTuple()
+        overrides::NamedTuple = _fit_kw(res, :constants, NamedTuple())
     )
     if get_result(res) isa MCMCResult
         return _mcmc_fixed_means(
@@ -735,8 +792,10 @@ function _mcmc_warmup(res::FitResult)
     return hasproperty(conv, :n_adapt) ? getproperty(conv, :n_adapt) : 0
 end
 
+# Post-warmup `(iteration, chain)` pairs; the warmup is dropped from every chain.
 function _mcmc_draw_indices(chain::Chains, n_adapt::Int, max_draws::Int, rng::AbstractRNG)
-    n_iter = size(_chain_array3(chain), 1)
+    n_iter = size(chain, 1)
+    n_chains = size(chain, 3)
     n_adapt < n_iter || throw(
         ArgumentError(
             "The stored MCMC chain has $(n_iter) iteration(s) of which $(n_adapt) are " *
@@ -744,14 +803,15 @@ function _mcmc_draw_indices(chain::Chains, n_adapt::Int, max_draws::Int, rng::Ab
                 "more iterations."
         )
     )
-    idxs = collect((n_adapt + 1):n_iter)
+    idxs = [(it, c) for c in 1:n_chains for it in (n_adapt + 1):n_iter]
     n_keep = min(length(idxs), max_draws)
     n_keep == length(idxs) && return idxs
     return idxs[Random.randperm(rng, length(idxs))[1:n_keep]]
 end
 
+# Name -> column of `_chain_array3(chain)`.
 function _mcmc_param_index_map(chain::Chains)
-    nms = MCMCChains.names(chain)
+    nms = _chain_param_names(chain)
     return Dict{Symbol, Int}((nms[i] => i) for i in eachindex(nms))
 end
 
@@ -794,6 +854,9 @@ function _mcmc_random_effects_means(
         for (i, lvl) in enumerate(levels_free)
             if dim == 1
                 name = Symbol(string(re), "_vals[", i, "]")
+                # A length-1 multivariate RE is sampled as a vector: `η_vals[i][1]`.
+                name_mv = Symbol(string(re), "_vals[", i, "][1]")
+                haskey(means, name) || (name = name_mv)
                 haskey(means, name) || error("MCMC chain is missing random effect $(name).")
                 re_map[lvl] = means[name]
             else
@@ -913,10 +976,8 @@ function _mcmc_drawn_params(
     draw_idxs = _mcmc_draw_indices(chain, n_adapt, max_draws, rng)
     # Constants were pinned during the fit, so they are absent from the chain by design.
     consts = _fit_kw(res, :constants, NamedTuple())
-    nms = MCMCChains.names(chain)
     idx_map = _mcmc_param_index_map(chain)
     vals = _chain_array3(chain)
-    n_chains = size(vals, 3)
 
     re_names = get_re_names(get_random(get_model(dm)))
     fixed_maps = _normalize_constants_re(dm, constants_re)
@@ -924,8 +985,7 @@ function _mcmc_drawn_params(
     model_funs = get_model_funs(get_model(dm))
     helpers = get_helper_funs(get_model(dm))
     isempty(draw_idxs) && error("No MCMC draws available after warmup.")
-    rep_iter = first(draw_idxs)
-    rep_chain = 1
+    rep_iter, rep_chain = first(draw_idxs)
     θ_rep = _apply_param_overrides(
         _coordwise_fixed_from_means(
             dm, "MCMC chain",
@@ -989,8 +1049,7 @@ function _mcmc_drawn_params(
 
     θ_draws = Vector{ComponentArray}(undef, length(draw_idxs))
     η_draws = Vector{Vector{ComponentArray}}(undef, length(draw_idxs))
-    for (k, iter_idx) in enumerate(draw_idxs)
-        chain_idx = rand(rng, 1:n_chains)
+    for (k, (iter_idx, chain_idx)) in enumerate(draw_idxs)
         θ = _apply_param_overrides(
             _coordwise_fixed_from_means(
                 dm, "MCMC chain",
@@ -1170,21 +1229,17 @@ function _posterior_theta_draws(
         isempty(draw_idxs) && error("No MCMC draws available after warmup.")
         idx_map = _mcmc_param_index_map(chain)
         vals = _chain_array3(chain)
-        n_chains = size(vals, 3)
         return [
-            begin
-                    chain_idx = rand(rng, 1:n_chains)
-                    _coordwise_fixed_from_means(
-                        dm, "MCMC chain",
-                        key -> (
-                            sym = Symbol(key);
-                            haskey(idx_map, sym) ?
-                            _mcmc_param_value(vals, iter_idx, idx_map[sym], chain_idx) :
-                            nothing
-                        );
-                        overrides = consts
-                    )
-                end for iter_idx in draw_idxs
+            _coordwise_fixed_from_means(
+                    dm, "MCMC chain",
+                    key -> (
+                        sym = Symbol(key);
+                        haskey(idx_map, sym) ?
+                        _mcmc_param_value(vals, iter_idx, idx_map[sym], chain_idx) :
+                        nothing
+                    );
+                    overrides = consts
+                ) for (iter_idx, chain_idx) in draw_idxs
         ]
     elseif get_result(res) isa VIResult
         raw = sample_posterior(res; n_draws = max_draws, rng = rng, return_names = true)

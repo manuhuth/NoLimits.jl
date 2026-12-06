@@ -50,6 +50,9 @@ using OrdinaryDiffEq
     @test length(unique(sim.η[sim.SITE .== :A])) == 1
     @test length(unique(sim.η[sim.SITE .== :B])) == 1
     @test any(sim.y .!= df.y)
+    # `rng` must be an AbstractRNG; a seed is refused at the keyword.
+    @test_throws TypeError simulate_data(dm; rng = 1)
+    @test_throws TypeError simulate_data(dm; rng = nothing)
 end
 
 # Shared scalar-RE model for the events/simulate_data_model/threading testsets.
@@ -140,6 +143,7 @@ end
 
     @test dm_sim isa DataModel
     @test length(get_individuals(dm_sim)) == length(get_individuals(dm))
+    @test_throws TypeError simulate_data_model(dm; rng = 1)
 end
 
 @testset "simulate_data random_effects and noise keywords" begin
@@ -635,6 +639,18 @@ end
 
     @test all(path -> all(diff(path) .>= 0), paths)
     @test any(path -> any(==(3), path), paths)
+
+    # rows after the first are drawn with the declared propagation mode
+    Qd = [-1.2 1.2 0.0; 0.0 -1.0 1.0; 0.0 0.0 0.0]
+    init = Categorical([1.0, 0.0, 0.0])
+    d_ct = ContinuousTimeDiscreteStatesHMM(
+        Qd, (Normal(0.0, 1.0), Normal(1.0, 1.0), Normal(2.0, 1.0)), init, 0.5;
+        propagation_mode = :expv
+    )
+    em_mv = ntuple(k -> (Normal(Float64(k), 1.0), Normal(-Float64(k), 1.0)), 3)
+    d_mv = MVContinuousTimeDiscreteStatesHMM(Qd, em_mv, init, 0.5; propagation_mode = :expv)
+    @test NoLimits._hmm_with_initial_state(d_ct, 2).propagation_mode === :expv
+    @test NoLimits._hmm_with_initial_state(d_mv, 2).propagation_mode === :expv
 end
 
 @testset "simulate_data uses theta_untransformed for random effect distributions" begin

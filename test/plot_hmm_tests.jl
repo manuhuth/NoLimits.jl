@@ -205,6 +205,40 @@ end
         @test ylims_(_hm_axes(vec[1])[1]) == ylims_(_hm_axes(vec[2])[1])
     end
 
+    @testset "observation distributions and IPRED filter the HMM states" begin
+        # without cached distributions every row showed the unfiltered state mixture
+        flat(fig) = Float64[
+            c for ax in _hm_axes(fig) for pl in ax.scene.plots
+                if pl isa Union{_HM.BarPlot, _HM.Lines} for p in _HM.to_value(pl[1]) for c in p
+        ]
+        cache = build_plot_cache(dm; cache_obs_dists = true)
+        for ind in ("a", "b")
+            v_def = flat(plot_observation_distributions(dm; observables = :y, individuals_idx = ind))
+            v_cache = flat(
+                plot_observation_distributions(
+                    dm; observables = :y, individuals_idx = ind, cache = cache,
+                    cache_obs_dists = true
+                )
+            )
+            @test length(v_def) == length(v_cache)
+            @test isapprox(v_def, v_cache; atol = 1.0e-5, nans = true)
+        end
+
+        θ = NoLimits.get_θ0_untransformed(dm.model.fixed.fixed)
+        η = NoLimits._default_random_effects_from_dm(dm, NamedTuple(), θ)
+        _, ipred = NoLimits._collect_ipred_series(dm, :y, θ, η; marginal = 2, n_marginals = 2)
+        ref = Float64[]
+        for (i, ind) in enumerate(NoLimits.get_individuals(dm))
+            ys = NoLimits.get_obs(NoLimits.get_series(ind)).y
+            for j in eachindex(ys)
+                ismissing(ys[j][2]) && continue
+                d = NoLimits._obs_marginals_or_throw("t", :y, cache.obs_dists[i][j].y, 2)[2]
+                push!(ref, mean(d))
+            end
+        end
+        @test ipred ≈ ref
+    end
+
     @testset "HMM plot argument errors" begin
         # unknown observable used to surface as a raw FieldError / ErrorException
         @test_throws ArgumentError plot_hidden_states(dm; observable = :nope)

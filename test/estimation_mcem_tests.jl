@@ -176,6 +176,25 @@ end
         constants_re = (; η = (; A = 0.0))
     )
     @test res isa FitResult
+
+    # Individuals whose REs are all pinned still enter the closed-form σ update.
+    let rng = Xoshiro(17), nid = 10, nobs = 4
+        ids = repeat(1:nid, inner = nobs)
+        b = 0.5 .* randn(rng, nid)
+        noise = [i <= 3 ? 2.0 : 0.3 for i in ids]
+        df = DataFrame(
+            ID = ids, t = repeat(collect(0.0:(nobs - 1)), nid),
+            y = 0.2 .+ b[ids] .+ noise .* randn(rng, nid * nobs)
+        )
+        dm = DataModel(fx_re_model(), df; primary_id = :ID, time_col = :t)
+        fitσ(bs) = NoLimits.get_params(
+            fit_model(
+                dm, NoLimits.MCEM(; maxiters = 15, builtin_stats = bs, progress = false);
+                constants_re = (; η = Dict(1 => 0.0, 2 => 0.0, 3 => 0.0)), rng = Xoshiro(5)
+            ); scale = :untransformed
+        ).σ
+        @test abs(log(fitσ(:auto) / fitσ(:none))) < 0.15
+    end
 end
 
 @testset "MCEM constants for fixed effects" begin
@@ -266,6 +285,24 @@ end
             NoLimits.get_params(r0; scale = :transformed) rtol = 1.0e-10
         @test NoLimits.get_objective(r1) ≈ NoLimits.get_objective(r0) rtol = 1.0e-10
     end
+    # Incremental variant: duplicated callable indices are ignored (they used to sample a
+    # batch twice, concurrently under threads); empty or out-of-range selections error.
+    m_inc = NoLimits.MCEM(; maxiters = 4, progress = false)
+    dup(n, it, r) = [mod1(it, n), mod1(it, n), mod1(it + 2, n), mod1(it + 2, n)]
+    ded(n, it, r) = [mod1(it, n), mod1(it + 2, n)]
+    fit_s(s, ser) = NoLimits.get_params(
+        fit_model(_MCEM_DM4, NoLimits.MiniBatch(m_inc; schedule = s); serialization = ser, rng = MersenneTwister(5));
+        scale = :transformed
+    )
+    p_ded = fit_s(ded, EnsembleSerial())
+    @test fit_s(dup, EnsembleSerial()) == p_ded
+    @test all(_ -> fit_s(dup, EnsembleThreads()) == p_ded, 1:3)
+    @test_throws r"empty batch selection" fit_model(
+        _MCEM_DM4, NoLimits.MiniBatch(m_inc; schedule = (n, it, r) -> Int[])
+    )
+    @test_throws r"outside the valid range 1:4" fit_model(
+        _MCEM_DM4, NoLimits.MiniBatch(m_inc; schedule = (n, it, r) -> [n + 1])
+    )
 end
 
 @testset "MCEM multivariate RE" begin
@@ -402,6 +439,16 @@ const _MIS_DM = DataModel(
     # Backward compat: MCEM() still creates MCEM_MCMC
     method2 = NoLimits.MCEM()
     @test method2.e_step isa NoLimits.MCEM_MCMC
+
+    # wrongly typed E-step options fail at construction, naming the option
+    @test_throws ArgumentError NoLimits.MCEM(e_step = SaemixMH())
+    @test_throws ArgumentError NoLimits.MCEM_IS(warm_start_mcmc_iters = 1, mcmc_warmup = SaemixMH())
+    @test_throws ErrorException NoLimits.MCEM(sample_schedule = 25.0)
+    @test_throws ErrorException NoLimits.MCEM(sample_schedule = [8.0, 12.0])
+    @test_throws ErrorException NoLimits._mcem_schedule(it -> 7.5, 1)
+    @test NoLimits._mcem_schedule(it -> 7, 1) == 7
+    @test NoLimits.MCEM(sample_schedule = it -> 10).e_step isa NoLimits.MCEM_MCMC
+    @test NoLimits.MCEM(sample_schedule = [8, 12]).e_step.sample_schedule == [8, 12]
 end
 
 @testset "IS prior proposal — basic fit" begin
@@ -582,6 +629,49 @@ end
     @test all(isfinite, diag.ess_hist)
     params = NoLimits.get_params(res; scale = :untransformed)
     @test all(isfinite, collect(params))
+
+    # One-dimensional vector REs: a 1-D MvLogNormal (non-scalar, so the vector bijection
+    # applies) and an MvLogitNormal on the 2-simplex (1-D proposal space).
+    model_mv1 = @Model begin
+        @covariates begin
+            t = Covariate()
+        end
+        @fixedEffects begin
+            σ = RealNumber(0.3, scale = :log)
+        end
+        @randomEffects begin
+            η_ln = RandomEffect(MvLogNormal([0.0], fill(0.25, 1, 1)); column = :ID)
+            η_lt = RandomEffect(MvLogitNormal([0.0], fill(0.5, 1, 1)); column = :ID)
+        end
+        @formulas begin
+            y ~ Normal(η_ln[1] + η_lt[1], σ)
+        end
+    end
+    dm1 = DataModel(model_mv1, df; primary_id = :ID, time_col = :t)
+    _, infos1, _ = NoLimits.build_re_batch_infos(dm1, NamedTuple())
+    cache1 = NoLimits.build_ll_cache(dm1)
+    θ1 = NoLimits.get_θ0_untransformed(NoLimits.get_fixed(NoLimits.get_model(dm1)))
+    re_names1 = NoLimits.get_re_names(NoLimits.get_laplace_cache(NoLimits.get_re_group_info(dm1)))
+    re_types1 = NoLimits.get_re_types(NoLimits.get_random(NoLimits.get_model(dm1)))
+    info1 = infos1[1]
+    blocks1 = NoLimits._is_init_proposal_blocks(dm1, info1, θ1, cache1, re_names1, re_types1)
+    i_ln = findfirst(==(:η_ln), re_names1)
+    i_lt = findfirst(==(:η_lt), re_names1)
+    @test size(blocks1[i_lt].C_chol_L) == (1, 1)
+    @test length(blocks1[i_lt].μ_run) == 1
+    blocks1[i_ln].μ_run .= log(2.0)
+    blocks1[i_ln].C .= 1.0e-4
+    blocks1[i_ln].C_chol_L .= 1.0e-2
+    samples1, log_qs1 = NoLimits._is_gaussian_sample_batch(
+        dm1, info1, MersenneTwister(1), 400, re_names1, re_types1, blocks1
+    )
+    r_ln = NoLimits.get_ranges(NoLimits.get_re_info(info1)[i_ln])[1]
+    r_lt = NoLimits.get_ranges(NoLimits.get_re_info(info1)[i_lt])[1]
+    @test isapprox(sum(samples1[first(r_ln), :]) / 400, 2.0; atol = 0.05)   # exp(z), not z
+    @test all(s -> isapprox(sum(s), 1.0; atol = 1.0e-12), eachcol(samples1[r_lt, :]))
+    @test all(isfinite, log_qs1)
+    NoLimits._is_update_blocks!(blocks1, samples1, info1, re_names1, re_types1, 0, 1.0e-6)
+    @test blocks1[i_lt].n_samples > 0
 end
 
 @testset "IS backward compat — MCEM() legacy kwargs still work" begin
@@ -666,6 +756,21 @@ end
     wbb0 = [vcat(w, 0.0) for w in wbb]
     for ser in (NoLimits.EnsembleSerial(), NoLimits.EnsembleThreads())
         @test NoLimits._mcem_Q(dm, bis, θ, cc, llc, sbb0, wbb0; serialization = ser) ≈ Qref
+    end
+
+    # Where Q is undefined (zero density: σ = 0 for the outcome, ω = 0 for the RE prior)
+    # it is -Inf, not the +Inf sentinel of the minimizing fit, with a zero gradient.
+    for (prt, nm) in ((:q1, :σ), (:q2, :ω)), ser in (NoLimits.EnsembleSerial(), NoLimits.EnsembleThreads())
+        θbad = copy(θ)
+        setproperty!(θbad, nm, 0.0)
+        Qb, gb = NoLimits.mcem_q_objective_and_gradient(
+            dm, θbad, draws; part = prt, scale = :untransformed, serialization = ser
+        )
+        @test Qb == -Inf
+        @test all(iszero, gb)
+        @test NoLimits.mcem_q_objective_and_gradient(
+            dm, θbad, draws, 1; part = prt, scale = :untransformed
+        )[1] == -Inf
     end
 
     # free_names subset freezes the complement; gradient is on the free axes.
@@ -1119,6 +1224,34 @@ end
             collect(NoLimits.get_params(r0; scale = :transformed))
         rw = fit_model(dmr, mfit; serialization = ser, rng = MersenneTwister(2))
         @test all(isfinite, collect(NoLimits.get_params(rw; scale = :transformed)))
+    end
+
+    # The a + η centering shift maximizes the weighted RE prior: δ is the batch-weighted
+    # mean of η (weight 0 removes the individual); SAEM shifts by γ δ.
+    dfz = copy(df)
+    dfz.wz = [id == 2 ? 0.0 : 1.0 for id in dfz.ID]
+    re_names = NoLimits.get_re_names(NoLimits.get_random(model))
+    for (d, wv) in ((dmw, [2.0, 1, 1, 1, 1, 1]), (mk(dfz; weights = :wz), [1.0, 0, 1, 1, 1, 1]))
+        cp = NoLimits._saem_detect_centering_pairs(d, [:a, :σ, :ω])
+        @test only(cp).fe === :a
+        _, bis, cc = NoLimits.build_re_batch_infos(d, NamedTuple())
+        llc = NoLimits.build_ll_cache(d; serialization = ser)
+        ids = [only(NoLimits.get_batch_individuals(b)) for b in bis]
+        vals = 0.1 .* ids
+        δ = sum(wv[ids] .* vals) / sum(wv[ids])
+        S = [fill(v, 1, 4) for v in vals]
+        θm = NoLimits._mcem_center!(
+            cp, copy(θ), d, bis, S, nothing, nothing, Any[nothing for _ in bis], cc, llc, re_names
+        )
+        @test θm.a ≈ θ.a + δ
+        @test S[1][1, 3] ≈ vals[1] - δ
+        bch = [[[v]] for v in vals]
+        θs = NoLimits._saem_center!(
+            cp, copy(θ), d, bis, [[v] for v in vals], bch, [Any[nothing] for _ in bis],
+            NoLimits._init_saem_sample_store(1, 0.0, 1, bis), cc, llc, re_names, 1, 0.25
+        )
+        @test θs.a ≈ θ.a + 0.25 * δ
+        @test bch[1][1][1] ≈ vals[1] - 0.25 * δ
     end
 end
 

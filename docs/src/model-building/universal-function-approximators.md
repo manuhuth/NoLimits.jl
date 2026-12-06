@@ -102,7 +102,7 @@ end
 
 ## Pattern 2: Full-Parameter Individualization via Random Effects
 
-When the functional form itself is expected to vary across individuals, the entire parameter vector of an approximator can be treated as a random effect. Each individual receives a personalized set of network or tree weights drawn from a multivariate distribution centered on the population-level parameters. This enables fully individualized nonlinear mappings at the cost of a high-dimensional random-effects distribution.
+When the functional form itself is expected to vary across individuals, the entire parameter vector of an approximator can be treated as a random effect. Each individual receives a personalized set of network or tree weights drawn from a multivariate distribution centered on the population-level parameters. This enables fully individualized nonlinear mappings at the cost of a high-dimensional random-effects distribution. The random-effect vector must have exactly the length of the approximator's parameter vector (`length(zA1)` below); a model function called with a vector of another length raises a `DimensionMismatch`.
 
 ```julia
 using NoLimits

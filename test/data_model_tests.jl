@@ -8,6 +8,7 @@ using DataInterpolations
 using LinearAlgebra
 using Random
 using SentinelArrays: ChainedVector
+using ForwardDiff
 
 @testset "row-varying RE capability detection" begin
     df_basic = DataFrame(
@@ -258,6 +259,26 @@ end
     @test get_df(dm_tbl) == get_df(dm)
     @test length(get_individuals(dm_tbl)) == length(get_individuals(dm))
     @test get_individual(dm_tbl, 1).series.obs.y == ind1.series.obs.y
+
+    # Later in-place edits of the caller's frame do not reach the DataModel.
+    df_edit = copy(df_ok)
+    dm_edit = DataModel(model, df_edit; primary_id = :ID, time_col = :t)
+    df_edit.t .+= 1.0
+    df_edit.y .= 0.0
+    @test get_df(dm_edit).t == df_ok.t
+    @test get_df(dm_edit).y == df_ok.y
+
+    # The large members sit behind one pointer (#529): a DataModel captured by a closure or
+    # boxed in a dynamic call no longer copies ~1 kB. Field access and equality unchanged.
+    @test sizeof(typeof(dm)) <= 128
+    @test dm.model === get_model(dm) && dm.config === dm.config
+    @test propertynames(dm) == (
+        :model, :df, :individuals, :pairing, :config, :id_index, :row_groups,
+        :re_group_info, :weights, :likelihood_weights, :closed_form_plan, :state_layout,
+    )
+    dm_s = NoLimits._sampling_dm(dm)
+    @test dm_s.model === dm.model && dm_s.row_groups === dm.row_groups
+    @test dm == dm && dm != dm_edit
 end
 
 # Shared across the events and validation-errors testsets below.
@@ -493,6 +514,29 @@ end
 
     dm = DataModel(dm_model_no_re, df; primary_id = :ID, time_col = :t)
     @test dm isa DataModel
+
+    # A time column declared as DynamicCovariate still gives the row time as `t`.
+    model_dyn_t = @Model begin
+        @covariates begin
+            t = DynamicCovariate(; interpolation = LinearInterpolation)
+        end
+
+        @fixedEffects begin
+            a = RealNumber(0.3)
+            b = RealNumber(0.8)
+            σ = RealNumber(0.5)
+        end
+
+        @formulas begin
+            y ~ Normal(a + b * t, σ)
+        end
+    end
+    df_dyn = DataFrame(ID = [1, 1, 1, 2, 2], t = [0.5, 1.5, 2.5, 0.0, 2.0], y = [0.9, 1.6, 2.4, 0.2, 2.1])
+    dm_dyn = DataModel(model_dyn_t, df_dyn; primary_id = :ID, time_col = :t)
+    ll_ref = sum(logpdf.(Normal.(0.3 .+ 0.8 .* df_dyn.t, 0.5), df_dyn.y))
+    θ_dyn = NoLimits.get_params(dm_dyn; scale = :untransformed)
+    @test NoLimits.loglikelihood(dm_dyn, θ_dyn, ComponentArray()) ≈ ll_ref rtol = 1.0e-12
+    @test nrow(simulate_data(dm_dyn; rng = Random.Xoshiro(1))) == nrow(df_dyn)
 end
 
 @testset "DataModel validates RE constant covariates within groups" begin
@@ -1131,9 +1175,67 @@ end
         c2 = [1.0, 1.0, 3.0, 3.0],
         y = [1.0, 1.1, 0.9, 1.0]
     )
-    @test_throws "contains missing values" DataModel(
+    @test_throws "missing on every row of ID 2" DataModel(
         model, df_missing_c1; primary_id = :ID, time_col = :t
     )
+end
+
+@testset "Covariates are validated on the rows that use them (#536)" begin
+    model = @Model begin
+        @fixedEffects begin
+            a = RealNumber(0.2)
+            s = RealNumber(0.4; scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+            z = Covariate()
+            wt = ConstantCovariate(; constant_on = [:ID, :SITE])
+        end
+        @formulas begin
+            y ~ Normal(a + 0.1 * z + 0.01 * wt, s)
+        end
+    end
+    F = Union{Missing, Float64}
+    ref = DataFrame(
+        ID = [1, 1, 1, 2, 2, 2], SITE = [1, 1, 1, 2, 2, 2], t = [0.0, 0.5, 1.0, 0.0, 1.0, 2.0],
+        EVID = [1, 0, 0, 0, 0, 1],
+        AMT = zeros(6), RATE = zeros(6), CMT = ones(Int, 6),
+        z = F[1.0, 2.0, 0.5, 1.5, 0.7, 1.1], wt = F[70, 70, 70, 55, 55, 55],
+        y = F[missing, 0.1, -0.2, 0.3, 0.0, missing]
+    )
+    mk(d) = DataModel(model, d; primary_id = :ID, time_col = :t, evid_col = :EVID)
+    ll(dm) = complete_data_loglikelihood(dm, NoLimits.get_params(dm; scale = :untransformed))
+    ll_ref = ll(mk(ref))
+    evt = findall(!=(0), ref.EVID)
+
+    # Varying covariates: missing and non-finite cells on event rows are both unused.
+    d = copy(ref); d.z[evt] .= NaN
+    @test ll(mk(d)) == ll_ref
+    d = copy(ref); d.z[evt] .= missing
+    @test ll(mk(d)) == ll_ref
+    d = copy(ref); d.z[2] = NaN
+    @test_throws "non-finite value NaN in row 2" mk(d)
+
+    # Constant covariates: read from the individual's non-missing rows.
+    d = copy(ref); d.wt[evt] .= missing
+    dm = mk(d)
+    @test ll(dm) == ll_ref
+    @test [NoLimits.get_const_cov(ind).wt for ind in NoLimits.get_individuals(dm)] == [70.0, 55.0]
+    @test only(filter(r -> r.name == Symbol("wt.wt"), summarize(dm).covariate_stats)).stats.mean == 62.5
+    d = copy(ref); d.wt[evt] .= 999.0
+    @test_throws "varies within primary_id" mk(d)
+    d = copy(ref); d.wt[4:6] .= missing
+    @test_throws "missing on every row of ID 2" mk(d)
+
+    # A constant_on column absent from the data names the covariate (#536).
+    err = try
+        mk(select(ref, Not(:SITE)))
+        nothing
+    catch e
+        e
+    end
+    @test err isa ArgumentError
+    @test occursin("Constant covariate wt", err.msg) && occursin("constant_on = :SITE", err.msg)
 end
 
 @testset "DataModel RE validation only checks used covariates (valid)" begin
@@ -1375,6 +1477,65 @@ end
     )
     dm_dose = DataModel(model_saveat, df_dose; primary_id = :ID, time_col = :t, evid_col = :EVID)
     @test get_individual(dm_dose, 1).tspan == (0.0, 0.5)
+
+    # Rows where the outcome is missing are not checked (#512): there the lagged time is
+    # clamped into the span, and the clamped time is a saved point.
+    df_miss = DataFrame(ID = 1, t = [0.0, 1.0, 2.0], y = [missing, 1.1, 0.9])
+    ind_miss = get_individual(DataModel(model_saveat, df_miss; primary_id = :ID, time_col = :t), 1)
+    @test ind_miss.tspan == (0.0, 1.5)
+    @test ind_miss.saveat == [0.0, 0.5, 1.5]
+
+    # Per outcome (#512): x(t - 1) feeds only y2, which is missing at t = 0 and 1. The
+    # covariate time x(t + 2dt) extends the span on observed rows (#533) and is clamped
+    # into it where y1 is missing (t = 2, x(12)).
+    model2 = @Model begin
+        @fixedEffects begin
+            k = RealNumber(0.3; scale = :log)
+            σ = RealNumber(0.2; scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+            dt = Covariate()
+        end
+        @DifferentialEquation begin
+            D(x) ~ -k * x
+        end
+        @initialDE begin
+            x = 1.0
+        end
+        @formulas begin
+            y1 ~ Normal(x(t + 2 * dt), σ)
+            y2 ~ Normal(x(t - 1.0), σ)
+        end
+    end
+    m2 = set_solver_config(model2; closed_form = :off, kwargs = (; abstol = 1.0e-10, reltol = 1.0e-10))
+    df2 = DataFrame(
+        ID = 1, t = [0.0, 1.0, 2.0, 3.0], dt = [0.0, 0.0, 5.0, 1.0],
+        y1 = Union{Missing, Float64}[1.02, 0.7, missing, 0.25],
+        y2 = Union{Missing, Float64}[missing, missing, 0.78, 0.52]
+    )
+    dm2 = DataModel(m2, df2; primary_id = :ID, time_col = :t)
+    @test get_individual(dm2, 1).tspan == (0.0, 5.0)
+    θ2 = NoLimits.get_params(dm2; scale = :untransformed)
+    ll2(v) = NoLimits.loglikelihood(dm2, ComponentArray(v, getaxes(θ2)), ComponentArray())
+    ll2_an(v) = logpdf(Normal(1.0, v[2]), 1.02) + logpdf(Normal(exp(-v[1]), v[2]), 0.7) +
+        logpdf(Normal(exp(-5v[1]), v[2]), 0.25) + logpdf(Normal(exp(-v[1]), v[2]), 0.78) +
+        logpdf(Normal(exp(-2v[1]), v[2]), 0.52)
+    @test ll2(collect(θ2)) ≈ ll2_an(collect(θ2)) rtol = 1.0e-7
+    @test ForwardDiff.gradient(ll2, collect(θ2)) ≈ ForwardDiff.gradient(ll2_an, collect(θ2)) rtol = 1.0e-5
+    # y2 observed at t = 0.5 needs x(-0.5): still rejected, naming the outcome.
+    df2_bad = DataFrame(
+        ID = 1, t = [0.5, 1.0], dt = 0.0,
+        y1 = Union{Missing, Float64}[missing, 0.7], y2 = Union{Missing, Float64}[0.9, missing]
+    )
+    err2 = try
+        DataModel(m2, df2_bad; primary_id = :ID, time_col = :t)
+        nothing
+    catch e
+        e
+    end
+    @test err2 isa ErrorException
+    @test occursin("outcome y2", err2.msg)
 end
 
 @testset "DataModel errors on offsets below dynamic covariate support" begin
@@ -1444,6 +1605,49 @@ end
     @test err_up isa ErrorException
     @test occursin("later than the dynamic covariate support", err_up.msg)
     @test occursin("2.5", err_up.msg)
+
+    # Shifted dynamic-covariate calls in @formulas are checked against the support too.
+    shift_model = @Model begin
+        @fixedEffects begin
+            c = RealNumber(1.5)
+            σ = RealNumber(0.5)
+        end
+        @covariates begin
+            t = Covariate()
+            w1 = DynamicCovariate(; interpolation = LinearInterpolation)
+        end
+        @formulas begin
+            y ~ Normal(c + w1(t - 1.0), σ)
+        end
+    end
+    err_shift = try
+        DataModel(shift_model, df_up; primary_id = :ID, time_col = :t)
+        nothing
+    catch e
+        e
+    end
+    @test err_shift isa ErrorException
+    @test occursin("w1 at shifted times outside their support", err_shift.msg)
+    @test occursin("[0.0, 2.0]", err_shift.msg)
+
+    # A guarded shifted call need not run on every row, so it is not rejected.
+    guard_model = @Model begin
+        @fixedEffects begin
+            c = RealNumber(1.5)
+            σ = RealNumber(0.5)
+        end
+        @covariates begin
+            t = Covariate()
+            w1 = DynamicCovariate(; interpolation = LinearInterpolation)
+        end
+        @formulas begin
+            y ~ Normal(c + (t >= 1.0 ? w1(t - 1.0) : w1(t)), σ)
+        end
+    end
+    dm_guard = DataModel(guard_model, df_up; primary_id = :ID, time_col = :t)
+    θg = NoLimits.get_params(dm_guard; scale = :untransformed)
+    ref_guard = sum(logpdf.(Normal.([2.5, 2.5, 2.7], 0.5), df_up.y))
+    @test NoLimits.complete_data_loglikelihood(dm_guard, θg) ≈ ref_guard rtol = 1.0e-12
 end
 
 @testset "DataModel pairing creates multiple batches" begin
@@ -1479,6 +1683,11 @@ end
     batches = get_batches(dm)
     @test length(batches) == 2
     @test all(length.(batches) .== 2)
+    # get_batch_ids indexes get_batches, also for the estimation pairing.
+    in_own_batch(ids, bs) = all(i -> checkbounds(Bool, bs, ids[i]) && i in bs[ids[i]], eachindex(ids))
+    @test in_own_batch(get_batch_ids(dm), batches)
+    pairing, _, _ = NoLimits._build_re_batch_infos(dm, NamedTuple())
+    @test in_own_batch(pairing.batch_ids, pairing.batches)
 end
 
 @testset "DataModel dynamic covariates" begin

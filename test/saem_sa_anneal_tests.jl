@@ -167,6 +167,16 @@ end
     @test opts.sa_anneal_schedule == :linear
     @test opts.sa_anneal_iters == 30
     @test opts.sa_anneal_alpha ≈ 0.7
+
+    # integer values for real-valued options
+    opts_int = NoLimits.SAEM(;
+        louis_draws = 50, sa_anneal_alpha = 0, var_lb_value = 1, sa_phase2_kappa = -1,
+        q_store_epsilon = 1 // 2
+    ).saem
+    @test opts_int.sa_anneal_alpha === 0.0
+    @test opts_int.var_lb_value === 1.0
+    @test opts_int.sa_phase2_kappa === -1.0
+    @test opts_int.q_store_epsilon === 0.5
 end
 
 # ── helpers for integration tests ─────────────────────────────────────────────
@@ -249,6 +259,19 @@ end
     # maxiters=2 < sa_anneal_iters=4, so all iterations are within anneal period
     @test length(conv.anneal_active) == 2
     @test all(conv.anneal_active[1:2])
+
+    # A constant ω below the floor is neither annealed nor floored in any iteration.
+    res_c = fit_model(
+        dm,
+        NoLimits.SAEM(;
+            louis_draws = 50, sampler = SaemixMH(), maxiters = 4, t0 = 4, progress = false,
+            q_store_max = 2, store_diagnostics = true, diagnostics_every = 1,
+            sa_anneal_iters = 8, sa_anneal_alpha = 0.9
+        );
+        constants = (; ω = 0.05)
+    )
+    @test NoLimits.get_params(res_c; scale = :untransformed).ω ≈ 0.05
+    @test all(h -> exp(h.ω) ≈ 0.05, NoLimits.get_notes(res_c).diagnostics.θ_hist)
 end
 
 @testset "SA anneal: Normal RE — no clamp when ω starts large" begin

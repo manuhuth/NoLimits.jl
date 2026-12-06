@@ -102,7 +102,8 @@ end
     # Negative observation times are legitimate (#287): the integration starts at `t0`
     # when it is given and at the individual's first time when it is `nothing`.
     df_neg = DataFrame(ID = [1, 1, 1], t = [-6.0, -4.0, -2.0], y = [1.0, 0.9, 0.8])
-    for (t0_val, start) in ((nothing, -6.0), (-10.0, -10.0))
+    # The start is min(t0, first row time): a later t0 does not cut off earlier rows.
+    for (t0_val, start) in ((nothing, -6.0), (-10.0, -10.0), (-2.0, -6.0))
         dm_neg = DataModel(
             model_saveat, df_neg; primary_id = :ID, time_col = :t, t0 = t0_val
         )
@@ -241,6 +242,78 @@ end
         collect(θv)
     )
     @test all(isfinite, g)
+
+    # A parameter time offset `x1(t - τ)`: `saveat_mode = :auto` resolves to `:dense`,
+    # and ForwardDiff keeps the time partials on the numerical path.
+    lag_model = @Model begin
+        @fixedEffects begin
+            k = RealNumber(0.5; scale = :log)
+            τ = RealNumber(0.3)
+            σ = RealNumber(0.2; scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @DifferentialEquation begin
+            D(x1) ~ -k * x1
+        end
+        @initialDE begin
+            x1 = 5.0
+        end
+        @formulas begin
+            y ~ Normal(x1(t - τ), σ)
+        end
+    end
+    tt = [0.5, 1.0, 2.0, 3.0, 5.0]
+    yy = [4.4, 3.6, 2.1, 1.35, 0.45]
+    df_lag = DataFrame(ID = 1, t = tt, y = yy)
+    ll_an(v) = sum(logpdf(Normal(5.0 * exp(-v[1] * (s - v[2])), v[3]), y) for (s, y) in zip(tt, yy))
+    v0 = [0.5, 0.3, 0.2]
+    g_an = ForwardDiff.gradient(ll_an, v0)
+    for cf in (:off, :auto)
+        m = set_solver_config(
+            lag_model; saveat_mode = :auto, closed_form = cf,
+            kwargs = (; abstol = 1.0e-10, reltol = 1.0e-10)
+        )
+        dm_lag = DataModel(m, df_lag; primary_id = :ID, time_col = :t)
+        @test get_individual(dm_lag, 1).saveat === nothing
+        θl = NoLimits.get_params(dm_lag; scale = :untransformed)
+        f = v -> NoLimits.loglikelihood(dm_lag, ComponentArray(v, getaxes(θl)), ComponentArray())
+        @test f(v0) ≈ ll_an(v0) rtol = 1.0e-7
+        @test ForwardDiff.gradient(f, v0) ≈ g_an rtol = 1.0e-6
+        @test ForwardDiff.derivative(τ -> f([0.5, τ, 0.2]), 0.3) ≈ g_an[2] rtol = 1.0e-6
+        # Past the end of the span (t - τ = 5.5 > 5) a numerical solution would be
+        # extrapolated, so the point scores -Inf (#533); the closed form is exact there.
+        v_late = [0.5, -0.5, 0.2]
+        if cf === :off
+            @test f(v_late) == -Inf
+            # Plotting, prediction and simulation solve up to the end the offset needs, so
+            # a dense grid up to the last time point stays inside the solve (#533).
+            θ_late = ComponentArray(v_late, getaxes(θl))
+            η0 = ComponentArray()
+            ind = get_individual(dm_lag, 1)
+            sol, _ = NoLimits._solve_dense_individual(dm_lag, ind, θ_late, η0)
+            @test last(sol.prob.tspan) >= 5.5
+            acc = NoLimits._sol_accessors_from_cached(dm_lag, ind, sol, θ_late, η0)
+            grid = NoLimits._dense_time_grid(ind)
+            @test last(grid) == 5.0
+            μ = [
+                mean(
+                        NoLimits.calculate_formulas_obs(
+                            NoLimits.get_model(dm_lag), θ_late, η0, ind.const_cov, NoLimits._dense_vary(dm_lag, s), acc
+                        ).y
+                    ) for s in grid
+            ]
+            @test μ ≈ 5.0 .* exp.(-0.5 .* (grid .+ 0.5)) rtol = 1.0e-7
+            sim_acc = NoLimits._simulate_sol_accessors(dm_lag, 1, θ_late, η0)
+            @test sim_acc.x1(5.5) ≈ 5.0 * exp(-0.5 * 5.5) rtol = 1.0e-7
+            # without a later time the span is left as it is
+            sol0, _ = NoLimits._solve_dense_individual(dm_lag, ind, ComponentArray(v0, getaxes(θl)), η0)
+            @test sol0.prob.tspan == get_individual(dm_lag, 1).tspan
+        else
+            @test f(v_late) ≈ ll_an(v_late) rtol = 1.0e-7
+        end
+    end
 end
 
 @testset "DataModel ODE logpdf with covariate interpolation" begin
@@ -277,6 +350,8 @@ end
 
     model_saveat = set_solver_config(model; saveat_mode = :saveat)
     dm = DataModel(model_saveat, df; primary_id = :ID, time_col = :t)
+    # An amt_col that the model reads as a covariate is not an unused event column.
+    @test_logs DataModel(model_saveat, df; primary_id = :ID, time_col = :t, amt_col = :w1)
 
     ind = get_individual(dm, 1)
     # The covariate knots are kinks in the RHS and are handed to the solver (#309).
@@ -311,6 +386,25 @@ end
         loglik += logpdf(obs.y, y)
     end
     @test isfinite(loglik)
+
+    # Plotting/prediction and simulation solves also stop at the covariate knots: a
+    # short input pulse after a stretch at equilibrium must not be stepped over.
+    knots = [0.0, 5.0, 5.1, 5.2, 10.0]
+    df_pulse = DataFrame(
+        ID = 1, t = knots, w1 = [0.2, 0.2, 10.2, 0.2, 0.2], y = [1.0, 1.0, 1.0, 1.5, 1.4]
+    )
+    wp = LinearInterpolation(df_pulse.w1, knots)
+    ref_sol = solve(
+        ODEProblem((du, u, p, s) -> (du[1] = -0.2 * u[1] + wp(s); nothing), [1.0], (0.0, 10.0)),
+        Vern9(); abstol = 1.0e-12, reltol = 1.0e-12, tstops = knots
+    )
+    for m in (model, model_saveat)
+        dm_p = DataModel(m, df_pulse; primary_id = :ID, time_col = :t)
+        sol_p, _ = NoLimits._solve_dense_individual(dm_p, get_individual(dm_p, 1), θ, η)
+        @test sol_p(10.0)[1] ≈ ref_sol(10.0)[1] rtol = 1.0e-4
+        acc = solve_individual(dm_p, 1, θ, η; dense = true)
+        @test acc.x1(10.0) ≈ ref_sol(10.0)[1] rtol = 1.0e-4
+    end
 end
 
 @testset "DataModel ODE logpdf with NN/SoftTree/Spline + multiple RE groups (1)" begin

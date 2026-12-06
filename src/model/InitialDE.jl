@@ -82,7 +82,11 @@ condition. The symbols `t` and `ξ` are forbidden.
 Right-hand sides may reference fixed effects, random effects, constant covariates,
 pre-DE variables, model functions, and helper functions, and (when the name is none of
 these) global constants of the module the block is written in, e.g.
-`x = zeros(NSTATE)` with `const NSTATE = 4`.
+`x = zeros(NSTATE)` with `const NSTATE = 4`. A function name NoLimits also sees, but which
+that module defines differently (its own `norm`), calls the module's function.
+A DE state name on a right-hand side, including another initial value of the block
+(`B = A + 1.0`), is rejected by `@Model`, also when the calling module has a global of
+that name.
 
 The values are concatenated, in `@DifferentialEquation` state order, into the one flat
 initial state vector the solver integrates.
@@ -105,11 +109,17 @@ macro initialDE(block)
     delete!(var_syms, :helpers)
     delete!(var_syms, :preDE)
 
+    # A NoLimits-visible name the calling module redefines (its own `norm`) calls the
+    # caller's function, as in the other blocks.
+    caller_funs = [
+        s for s in call_syms
+            if (isdefined(Base, s) || isdefined(@__MODULE__, s)) && _nl_caller_redefines(__module__, s)
+    ]
     call_syms = Set(
         [
             s
                 for s in call_syms
-                if !(isdefined(Base, s) || isdefined(@__MODULE__, s))
+                if !(isdefined(Base, s) || isdefined(@__MODULE__, s)) || s in caller_funs
         ]
     )
     var_syms = _macro_filter_var_syms(var_syms)
@@ -121,7 +131,10 @@ macro initialDE(block)
         collect(call_syms),
         collect(var_syms),
         collect(prop_syms),
-        Expr[_caller_global(__module__, s) for s in var_syms if isdefined(__module__, s)]
+        Expr[
+            _caller_global(__module__, s)
+                for s in union(var_syms, caller_funs) if isdefined(__module__, s)
+        ]
     )
     return :(InitialDE($meta, $ir))
 end
@@ -175,7 +188,7 @@ function get_initialde_builder(
         [
             s
                 for s in call_syms
-                if !(isdefined(Base, s) || isdefined(@__MODULE__, s))
+                if !(isdefined(Base, s) || isdefined(@__MODULE__, s)) || haskey(globals, s)
         ]
     )
 
@@ -215,13 +228,18 @@ function get_initialde_builder(
     ]
 
     binds_funs = [
-        quote
+        _helper_unmarker(sym) !== nothing ?
+            :($(sym) = getproperty(helpers, $(QuoteNode(_helper_unmarker(sym))))) :
+            quote
                 if hasproperty(model_funs, $(QuoteNode(sym)))
                     $(sym) = getproperty(model_funs, $(QuoteNode(sym)))
             elseif hasproperty(helpers, $(QuoteNode(sym)))
                     $(sym) = getproperty(helpers, $(QuoteNode(sym)))
             else
-                    error("Unknown function $(string($(QuoteNode(sym)))) in initialDE.")
+                    $(
+                        haskey(globals, sym) ? :($(sym) = $(globals[sym])) :
+                        :(error($("Unknown function $(sym) in initialDE.")))
+                    )
             end
             end
             for sym in fun_syms
@@ -250,6 +268,6 @@ function get_initialde_builder(
         end
     )
 
-    init_rgf = RuntimeGeneratedFunction(@__MODULE__, @__MODULE__, func_expr)
+    init_rgf = RuntimeGeneratedFunction(@__MODULE__, @__MODULE__, _rewrite_filtered_generators(func_expr))
     return init_rgf
 end

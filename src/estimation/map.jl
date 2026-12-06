@@ -21,7 +21,9 @@ Requires prior distributions on at least one free fixed effect.
 - `optim_kwargs::NamedTuple = NamedTuple()`: keyword arguments forwarded to `Optimization.solve`
   (e.g. `maxiters`, `reltol`). With finite bounds (declared or `lb`/`ub`) Optimization.jl
   wraps an Optim.jl optimizer in `Optim.Fminbox`; `maxiters`, `reltol` and `abstol` then
-  act on the outer barrier rounds, not on the inner iterations.
+  act on the outer barrier rounds, not on the inner iterations. The finite support of a
+  univariate prior on a scalar parameter counts as such a bound (also with
+  `ignore_model_bounds = true`), so a posterior mode on the edge of the prior support is found.
 - `adtype`: automatic-differentiation backend. Defaults to `AutoForwardDiff()`. With
   Enzyme loaded, `AutoEnzyme()` works (runtime activity is switched on for you). Any
   `adtype` other than ForwardDiff or FiniteDiff evaluates the objective serially, whatever
@@ -30,7 +32,7 @@ Requires prior distributions on at least one free fixed effect.
   model-declared bounds.
 - `ub`: upper bounds on the transformed parameter scale, or `nothing`.
 - `ignore_model_bounds::Bool = false`: when `true`, ignore bounds declared in
-  `@fixedEffects` unless explicit `lb`/`ub` are passed.
+  `@fixedEffects` (explicit `lb`/`ub` still apply).
 - `precondition::Bool = true`: optimize the scaled offset `z` with
   `θ_transformed = θ0 + s .* z`, so every fit starts at `z = 0` and no coordinate can be
   frozen by an unlucky starting value. `s` is 1 for any coordinate already in log/logit
@@ -66,7 +68,7 @@ function MAP(;
     )
     optimizer = _resolve_outer_optimizer(optimizer)
     return MAP(
-        optimizer, _as_namedtuple(optim_kwargs), _normalize_adtype(adtype), lb, ub,
+        optimizer, _optim_kwargs_nt("MAP", optim_kwargs), _normalize_adtype(adtype), lb, ub,
         ignore_model_bounds, precondition, :all
     )
 end

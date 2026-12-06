@@ -301,6 +301,34 @@ end
     )
     @test maximum(abs.(probabilities_hidden_states(hmm_expv) .- pref(Qa))) <= tol(Qa)
 
+    # The stationary shortcut needs an irreducible Q and a gap measured relative to Q:
+    # two absorbing states reached from a cyclic part (absorption probabilities 0.16, 0.84),
+    # an ergodic Q with a slow mode of 1.5e-9, and a Q whose modes are all slow.
+    Q2a = [-0.35 0.3 0.05 0.0; 0.2 -0.35 0.0 0.15; 0.0 0.0 0.0 0.0; 0.0 0.0 0.0 0.0]
+    emis4 = ntuple(k -> Normal(Float64(k), 1.0), 4)
+    Qs = [-(50 + 1.0e-9) 50 1.0e-9; 50 -50 0.0; 1.0e-9 0.0 -1.0e-9]
+    Qslow = [-3.0e-9 3.0e-9; 1.0e-9 -1.0e-9]
+    for mode in (:auto, :expv)
+        p2a = probabilities_hidden_states(
+            ContinuousTimeDiscreteStatesHMM(
+                Q2a, emis4, Categorical([0.0, 1.0, 0.0, 0.0]), 2000.0; propagation_mode = mode
+            )
+        )
+        @test maximum(abs.(p2a .- [0.0, 0.0, 0.16, 0.84])) < 1.0e-12
+        ps = probabilities_hidden_states(
+            ContinuousTimeDiscreteStatesHMM(
+                Qs, emis, Categorical([0.0, 0.0, 1.0]), 5.0; propagation_mode = mode
+            )
+        )
+        @test maximum(abs.(ps .- exp(transpose(Qs) * 5.0) * [0.0, 0.0, 1.0])) < 1.0e-12
+        pslow = probabilities_hidden_states(
+            ContinuousTimeDiscreteStatesHMM(
+                Qslow, emis[1:2], Categorical([1.0, 0.0]), 5.0e11; propagation_mode = mode
+            )
+        )
+        @test pslow ≈ [0.25, 0.75] atol = 1.0e-12
+    end
+
     # ForwardDiff through the scaling-and-squaring path matches ForwardDiff through `expv`
     # (max exit rate × Δt = 450 > 200, cheap enough for `expv` as the reference)
     f(x) = logpdf(hmm(Qf(exp(x[1]), exp(x[2]))), 0.7)
@@ -325,6 +353,12 @@ end
     @test err isa DomainError
     @test NoLimits._is_numeric_error(err)
     @test_throws DomainError probabilities_hidden_states(hmm([-1.0 NaN 1.0; 1.0 -1.0 0.0; 0.0 1.0 -1.0]))
+    # finite max exit rate × Δt but ‖QᵀΔt‖₁ = Inf: a DomainError, not an InexactError
+    r = 1.0e300
+    Qo = [-2r r r; 0.0 0.0 0.0; 0.0 0.0 0.0]
+    @test_throws DomainError logpdf(
+        ContinuousTimeDiscreteStatesHMM(Qo, emis, Categorical(p0), 6.0e7; propagation_mode = :expv), 0.5
+    )
 
     # the plain-loop solve used by the Padé step and the stationary shortcut
     A = [4.0 1.0 -2.0; 0.5 -3.0 1.0; 2.0 1.0 0.1]

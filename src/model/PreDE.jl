@@ -18,9 +18,19 @@ struct PreDEMeta
     lines::Vector{Expr}
 end
 
-struct PreDEBuilder
-    build::Function
+struct PreDEBuilder{F}
+    build::F
 end
+
+# Callable builder around the generated function: a concrete type, so `calculate_prede`
+# infers (an abstract `Function` field returned `Any`).
+struct _PreDEFn{F}
+    f::F
+end
+@inline (b::_PreDEFn)(fe::ComponentArray, re::ComponentArray, consts::NamedTuple, model_funs::NamedTuple) =
+    b.f(fe, re, consts, model_funs, NamedTuple())
+@inline (b::_PreDEFn)(fe::ComponentArray, re::ComponentArray, consts::NamedTuple, model_funs::NamedTuple, helpers::NamedTuple) =
+    b.f(fe, re, consts, model_funs, helpers)
 
 """
     PreDifferentialEquation
@@ -32,9 +42,9 @@ Pre-DE variables are time-constant quantities computed from fixed effects, rando
 effects, and constant covariates before the ODE is solved. They are available inside
 `@DifferentialEquation` and `@initialDE`.
 """
-struct PreDifferentialEquation
+struct PreDifferentialEquation{B <: PreDEBuilder}
     meta::PreDEMeta
-    builder::PreDEBuilder
+    builder::B
 end
 
 """
@@ -45,9 +55,9 @@ Return the metadata struct (names, symbol dependencies, expression lines).
 get_prede_meta(p::PreDifferentialEquation) = p.meta
 
 """
-    get_prede_builder(p::PreDifferentialEquation) -> Function
+    get_prede_builder(p::PreDifferentialEquation)
 
-Return the builder function with signature:
+Return the callable builder with signature:
 
     (θ::ComponentArray, η::ComponentArray, const_cov::NamedTuple,
      model_funs::NamedTuple, helpers::NamedTuple) -> NamedTuple
@@ -138,9 +148,13 @@ Each statement must be an assignment `name = expr`. The right-hand side may refe
 
 A variable name resolves from constant covariates, random effects and fixed effects first,
 then from a global of the calling module, then from a NoLimits global. A function name in
-call position resolves from model functions and helper functions only.
+call position resolves from model functions and helper functions only, except a name
+NoLimits also sees: that calls the NoLimits function, or the calling module's function if
+the module defines the name differently (its own `norm`).
 
 The symbols `t` and `ξ` are forbidden (pre-DE variables are time-constant).
+DE state names are rejected by `@Model`: pre-DE variables are computed before the ODE is
+solved, so a state has no value there (a same-named global of the calling module is not used).
 
 Pre-DE variables are computed once per individual before the ODE is integrated and
 are available inside `@DifferentialEquation` and `@initialDE`.
@@ -220,7 +234,9 @@ macro preDifferentialEquation(block)
     _unknown_fun = sym -> sym in names ? :() :
         :(error($("Unknown function $(sym) in preDifferentialEquation.")))
     binds_funs = [
-        quote
+        _helper_unmarker(sym) !== nothing ?
+            :($(sym) = getproperty(helper_functions, $(QuoteNode(_helper_unmarker(sym))))) :
+            quote
                 if hasproperty(model_funs, $(QuoteNode(sym)))
                     $(sym) = getproperty(model_funs, $(QuoteNode(sym)))
             elseif hasproperty(helper_functions, $(QuoteNode(sym)))
@@ -253,35 +269,13 @@ macro preDifferentialEquation(block)
     names_expr = Expr(:vect, QuoteNode.(names)...)
     syms_expr = Expr(:vect, QuoteNode.(collect(var_syms))...)
     lines_expr = Expr(:vect, QuoteNode.(lines)...)
+    # As in the other blocks: the RGF lives in NoLimits (NoLimits-visible names resolve, and
+    # the type does not carry the caller module); caller-only globals are qualified.
+    mod = @__MODULE__
+    func_expr = _rewrite_filtered_generators(_qualify_context_globals(func_expr, __module__))
     return quote
-        prede_fn = RuntimeGeneratedFunction(
-            @__MODULE__, @__MODULE__, $(QuoteNode(func_expr))
-        )
-        function prede_wrapper(
-                fixed_effects::ComponentArray,
-                random_effects::ComponentArray,
-                constant_features_i::NamedTuple,
-                model_funs::NamedTuple
-            )
-            return prede_fn(
-                fixed_effects, random_effects,
-                constant_features_i, model_funs, NamedTuple()
-            )
-        end
-        function prede_wrapper(
-                fixed_effects::ComponentArray,
-                random_effects::ComponentArray,
-                constant_features_i::NamedTuple,
-                model_funs::NamedTuple,
-                helper_functions::NamedTuple
-            )
-            return prede_fn(
-                fixed_effects, random_effects,
-                constant_features_i, model_funs, helper_functions
-            )
-        end
+        prede_fn = RuntimeGeneratedFunction($mod, $mod, $(QuoteNode(func_expr)))
         meta = PreDEMeta($names_expr, $syms_expr, $lines_expr)
-        builder = PreDEBuilder(prede_wrapper)
-        PreDifferentialEquation(meta, builder)
+        PreDifferentialEquation(meta, PreDEBuilder(_PreDEFn(prede_fn)))
     end
 end

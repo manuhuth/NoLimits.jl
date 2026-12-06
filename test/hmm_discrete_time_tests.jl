@@ -239,6 +239,16 @@ end
     @test_throws DomainError ContinuousTimeDiscreteStatesHMM(
         [-1.0 2.0; 2.0 -2.0], E, C, 1.0
     )
+    # Generator row sums are checked relative to the row's rates, in any time unit (#533).
+    Qsmall = [-1.0e-8 2.0e-8; 1.0e-8 -1.0e-8]
+    @test_throws DomainError ContinuousTimeDiscreteStatesHMM(Qsmall, E, C, 5.0e7)
+    @test_throws DomainError MVContinuousTimeDiscreteStatesHMM(Qsmall, ((Normal(), Normal()), (Normal(), Normal())), C, 5.0e7)
+    @test_throws DomainError ContinuousTimeObservedStatesMarkovModel(Qsmall, C, 5.0e7)
+    @test_throws DomainError ContinuousTimeDiscreteStatesHMM([-1.0 (1.0 + 1.0e-7); 2.0 -2.0], E, C, 1.0)
+    p_small = probabilities_hidden_states(
+        ContinuousTimeDiscreteStatesHMM([-2.0e-8 2.0e-8; 1.0e-8 -1.0e-8], E, C, 5.0e7; propagation_mode = :expv)
+    )
+    @test sum(p_small) ≈ 1 atol = 1.0e-12
     @test_throws "must be finite" ContinuousTimeDiscreteStatesHMM([-1.0 1.0; 2.0 -2.0], E, C, NaN)
     @test_throws "must be finite" ContinuousTimeDiscreteStatesHMM([-1.0 1.0; 2.0 -2.0], E, C, Inf)
     @test_throws "unique" DiscreteTimeObservedStatesMarkovModel([0.8 0.2; 0.3 0.7], C, [1, 1])
@@ -313,6 +323,19 @@ end
     # Continuous emissions still invert the mixture CDF.
     cont = DiscreteTimeDiscreteStatesHMM([0.8 0.2; 0.1 0.9], E, C)
     @test cdf(cont, quantile(cont, 0.5)) ≈ 0.5 atol = 1.0e-6
+
+    # Far tails are not cut off at a fixed bracket (DT and CT, continuous and discrete).
+    ct = ContinuousTimeDiscreteStatesHMM(
+        [-0.4 0.4; 0.3 -0.3], (Normal(1.0, 0.5), LogNormal(1.0, 0.3)), C, 2.0
+    )
+    for h in (cont, ct), p in (1.0e-11, 1.0e-14)
+        @test cdf(h, quantile(h, p)) ≈ p rtol = 1.0e-4
+    end
+    @test 1 - cdf(ct, quantile(ct, 1 - 1.0e-11)) ≈ 1.0e-11 rtol = 1.0e-2
+    pois = DiscreteTimeDiscreteStatesHMM([0.8 0.2; 0.1 0.9], (Poisson(1.0), Poisson(12.0)), C)
+    pt = 1 - 1.0e-13
+    qt = quantile(pois, pt)
+    @test cdf(pois, qt) >= pt && cdf(pois, qt - 1) < pt
 
     mv = MVDiscreteTimeDiscreteStatesHMM(
         [0.8 0.2; 0.1 0.9],

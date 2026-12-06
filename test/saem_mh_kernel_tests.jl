@@ -11,6 +11,7 @@ using ComponentArrays
 using LinearAlgebra
 using Random
 using SciMLBase
+using Statistics
 using Turing
 
 # All scalar recovery/warm-start/kernel testsets share fx_re_model (RE sd is ω);
@@ -40,6 +41,9 @@ end
     @test_throws ArgumentError AdaptiveNoLimitsMH(adapt_start = -1)
     @test_throws ArgumentError AdaptiveNoLimitsMH(init_scale = 0.0)
     @test_throws ArgumentError AdaptiveNoLimitsMH(eps_reg = 0.0)
+    s_int = AdaptiveNoLimitsMH(init_scale = 2, eps_reg = 1)
+    @test s_int.init_scale === 2.0
+    @test s_int.eps_reg === 1.0
 end
 
 @testset "AdaptiveNoLimitsMH Normal RE recovery" begin
@@ -81,6 +85,20 @@ end
         )
     )
     @test NoLimits.get_iterations(res) == 2
+
+    # Under annealing the cached RE log-prior is the annealed one, at a cold and a warm start.
+    _, infos, cc = NoLimits.build_re_batch_infos(dm, NamedTuple())
+    cache = NoLimits.build_ll_cache(dm)
+    θ = NoLimits.get_θ0_untransformed(NoLimits.get_fixed(NoLimits.get_model(dm)))
+    for info in infos
+        st = NoLimits._amh_init_state(
+            dm, info, θ, [:η], cc, cache, AdaptiveNoLimitsMH(), MersenneTwister(1);
+            anneal_sds = (η = 0.3,)
+        )
+        @test st.re_lp[1] ≈ logpdf(Normal(0.0, 0.3), st.b_current[1])
+        NoLimits._amh_recompute_ll_cache!(st, dm, info, θ, cc, cache; anneal_sds = (η = 0.2,))
+        @test st.re_lp[1] ≈ logpdf(Normal(0.0, 0.2), st.b_current[1])
+    end
 end
 
 @testset "AdaptiveNoLimitsMH MvNormal RE (d=2)" begin
@@ -200,6 +218,63 @@ end
     @test plot_random_effects_pdf(res_lit) !== nothing
     @test plot_random_effects_scatter(res_lit) !== nothing
     @test plot_random_effect_pairplot(res_lit) !== nothing
+
+    # MCEM_IS sizes its Gaussian proposal by the inner dimension (2), not the simplex (3)
+    res_lit_is = fit_model(
+        dm_lit,
+        MCEM(
+            e_step = NoLimits.MCEM_IS(n_samples = 20, proposal = :gaussian),
+            maxiters = 2, progress = false, louis = false
+        )
+    )
+    @test isfinite(NoLimits.get_params(res_lit_is; scale = :untransformed).σ)
+
+    # Dirichlet RE: proposals stay on the simplex (ALR bijection), the chain mixes and
+    # matches the exact posterior mean of η[1] (quadrature over the simplex).
+    model_dir = @Model begin
+        @fixedEffects begin
+            α = RealVector([1.5, 1.5, 1.5]; scale = :log)
+            σ = RealNumber(0.3, scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @randomEffects begin
+            η = RandomEffect(Dirichlet(α); column = :ID)
+        end
+        @formulas begin
+            y ~ Normal(η[1] - η[2], σ)
+        end
+    end
+    y_dir = [0.55, 0.38, 0.61]
+    df_dir = DataFrame(ID = [1, 1, 1], t = [0.0, 1.0, 2.0], y = y_dir)
+    dm_dir = DataModel(model_dir, df_dir; primary_id = :ID, time_col = :t)
+    _, infos_dir, cc_dir = NoLimits.build_re_batch_infos(dm_dir, NamedTuple())
+    cache_dir = NoLimits.build_ll_cache(dm_dir)
+    θ_dir = NoLimits.get_θ0_untransformed(NoLimits.get_fixed(NoLimits.get_model(dm_dir)))
+    g = range(0.0025, 0.9975; length = 400)
+    W = m1 = 0.0
+    for p1 in g, p2 in g
+        p1 + p2 < 1 || continue
+        w = exp(
+            logpdf(Dirichlet([1.5, 1.5, 1.5]), [p1, p2, 1 - p1 - p2]) +
+                sum(logpdf.(Normal(p1 - p2, 0.3), y_dir))
+        )
+        W += w
+        m1 += w * p1
+    end
+    rng_dir = MersenneTwister(3)
+    lastp = nothing
+    draws = Float64[]
+    for k in 1:300
+        s, lastp, _ = NoLimits._mcem_sample_batch(
+            dm_dir, infos_dir[1], θ_dir, cc_dir, cache_dir, AdaptiveNoLimitsMH(),
+            (n_samples = 40,), rng_dir, [:η], true, lastp
+        )
+        append!(draws, s[1, :])
+    end
+    @test lastp.n_accept > 0.1 * lastp.n_total
+    @test abs(sum(draws) / length(draws) - m1 / W) < 0.03
 end
 
 @testset "AdaptiveNoLimitsMH LogNormal RE" begin
@@ -296,10 +371,51 @@ end
     @test s3.proba_mcmc == 0.31
     @test s3.stepsize_rw == 0.2
 
+    s4 = SaemixMH(proba_mcmc = 1, stepsize_rw = 0, rw_init = 1)
+    @test s4.proba_mcmc === 1.0
+    @test s4.stepsize_rw === 0.0
+    @test s4.rw_init === 1.0
+
     @test_throws ArgumentError SaemixMH(n_kern1 = -3)
     @test_throws ArgumentError SaemixMH(proba_mcmc = 5.0)
     @test_throws ArgumentError SaemixMH(stepsize_rw = -1.0)
     @test_throws ArgumentError SaemixMH(rw_init = 0.0)
+    @test s.cold_start_sweeps == 50
+    @test SaemixMH(cold_start_sweeps = 0).cold_start_sweeps == 0
+    @test_throws ArgumentError SaemixMH(cold_start_sweeps = -1)
+end
+
+@testset "SaemixMH warm_start = false: burn-in after a chain restart (#530)" begin
+    # One individual with 40 rows: the posterior of η is narrow (sd ≈ σ/√40) inside a wide
+    # prior (ω = 1). A restart draws from the prior; without a burn-in the single recorded
+    # sweep is often still far out in posterior-sd units. For exact posterior draws the mean
+    # of z² is 1.
+    dm = _mh_scalar_dm(MersenneTwister(8); n_id = 1, inner = 40, true_ω = 1.0)
+    _, infos, cc = NoLimits.build_re_batch_infos(dm, NamedTuple())
+    cache = NoLimits.build_ll_cache(dm)
+    θ = copy(NoLimits.get_θ0_untransformed(NoLimits.get_fixed(NoLimits.get_model(dm))))
+    θ.a = 1.0
+    θ.σ = 0.3
+    θ.ω = 1.0
+    y = NoLimits.get_obs(NoLimits.get_series(NoLimits.get_individuals(dm)[1])).y
+    prec = length(y) / θ.σ^2 + 1 / θ.ω^2
+    post_mean, post_sd = (sum(y .- θ.a) / θ.σ^2) / prec, sqrt(1 / prec)
+    function restart_z2(sampler)
+        rng = MersenneTwister(4)
+        _, state, _ = NoLimits._mcem_sample_batch(
+            dm, infos[1], θ, cc, cache, sampler, (n_samples = 1,), rng, [:η], true, nothing
+        )
+        z = Float64[]
+        for _ in 1:40
+            s, state, _ = NoLimits._mcem_sample_batch(
+                dm, infos[1], θ, cc, cache, sampler, (n_samples = 1,), rng, [:η], false, state
+            )
+            push!(z, (s[1, 1] - post_mean) / post_sd)
+        end
+        return mean(abs2, z)
+    end
+    @test restart_z2(SaemixMH()) < 2
+    @test restart_z2(SaemixMH(cold_start_sweeps = 0)) > 5   # the behaviour before #530
 end
 
 @testset "SaemixMH Normal RE recovery" begin
@@ -684,4 +800,30 @@ end
     p2 = NoLimits.get_params(fit_model(dm, m; re_0 = nothing, rng = MersenneTwister(5)); scale = :untransformed)
     @test p1 == p2
     @test_throws ErrorException fit_model(dm, NoLimits.Laplace(); re_0 = re0)
+    @test_throws ArgumentError NoLimits._em_re_0_bstars(dm, infos, zeros(6))
+end
+
+@testset "Turing E-step starts at the given random effects (vector REs, levels ≥ 2)" begin
+    # A near-frozen HMC chain stays at its initial point, so the first draw shows where the
+    # chain started: at `re_0` (flat b) and, warm-started, at the previous chain's last draw.
+    frozen = Turing.HMC(1.0e-12, 1)
+    for dm in (fx_mg_dm(), fx_mvn_dm())
+        _, infos, cc = NoLimits.build_re_batch_infos(dm, NamedTuple())
+        cache = NoLimits.build_ll_cache(dm)
+        θ = NoLimits.get_θ0_untransformed(NoLimits.get_fixed(NoLimits.get_model(dm)))
+        re_names = NoLimits.get_re_names(NoLimits.get_laplace_cache(NoLimits.get_re_group_info(dm)))
+        for info in infos
+            b0 = collect(range(0.1, 0.9; length = NoLimits.get_n_b(info)))
+            s, lastp, _ = NoLimits._mcem_sample_batch(
+                dm, info, θ, cc, cache, frozen, (n_samples = 2,), MersenneTwister(1),
+                re_names, false, b0
+            )
+            @test isapprox(s[:, 1], b0; atol = 1.0e-8)
+            s2, _, _ = NoLimits._mcem_sample_batch(
+                dm, info, θ, cc, cache, frozen, (n_samples = 2,), MersenneTwister(2),
+                re_names, true, lastp
+            )
+            @test isapprox(s2[:, 1], s[:, end]; atol = 1.0e-8)
+        end
+    end
 end

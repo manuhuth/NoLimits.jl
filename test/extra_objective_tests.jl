@@ -244,6 +244,14 @@ end
     end
     @test_throws ArgumentError moment_term(var = [-1.0, 1.0], sd_var = 1.0)
     @test_throws ArgumentError moment_term(var = [1.0, 1.0], sd_var = 1.0, meas_var = -1.0)
+    # A per-time `meas_var` is added entrywise (model variances are [2, 8] here); a length
+    # mismatch is rejected up front, as is a non-finite `mean` (like `var`).
+    @test moment_term(var = [1.0, 1.0], sd_var = 1.0, meas_var = [0.5, 1.0])(nothing) ≈
+        0.5 * (2 * log(2π) + 1.5^2 + 8.0^2) rtol = 1.0e-12
+    @test_throws ArgumentError moment_term(var = [1.0, 1.0], sd_var = 1.0, meas_var = [0.5])
+    for bad in ([0.0, NaN], [0.0, Inf], [0.0, missing])
+        @test_throws ArgumentError moment_term(mean = bad, sd_mean = 1.0)
+    end
     for n in 0:1
         @test_throws ArgumentError moment_term(
             samples = R[:, 1:n], mean = [0.0, 0.0], sd_mean = 1.0

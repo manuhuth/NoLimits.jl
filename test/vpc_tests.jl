@@ -1,6 +1,7 @@
 using Test
 using NoLimits
 using CairoMakie
+using ComponentArrays
 import AlgebraOfGraphics  # the plotting extension needs Makie AND AlgebraOfGraphics
 using DataFrames
 using Distributions
@@ -18,6 +19,7 @@ using Turing
         end
         @covariates begin
             t = Covariate()
+            z = Covariate()
         end
         @DifferentialEquation begin
             D(x1) ~ -a * x1
@@ -26,14 +28,35 @@ using Turing
             x1 = 1.0
         end
         @formulas begin
-            y ~ Normal(x1(t), σ)
+            y ~ Normal(x1(t) + 0.001 * z, σ)
         end
     end
 
-    df = DataFrame(ID = [1, 1, 1], t = [0.0, 0.5, 1.0], y = [1.0, 0.95, 0.9])
+    df = DataFrame(ID = [1, 1, 1], t = [0.0, 0.5, 1.0], z = [40.0, 10.0, 70.0], y = [1.0, 0.95, 0.9])
     dm = DataModel(model, df; primary_id = :ID, time_col = :t)
     res = fit_model(dm, NoLimits.MLE(; optim_kwargs = (maxiters = 2,)))
     @test plot_vpc(res; n_simulations = 5, n_bins = 3) !== nothing
+
+    # x_axis_feature applies to ODE models on the observation rows (#532)
+    @test NoLimits.get_residuals(res; x_axis_feature = :z).x == df.z
+    θ = NoLimits.get_params(res; scale = :untransformed)
+    η_vec = NoLimits._default_random_effects_from_dm(dm, NamedTuple(), θ)
+    sim_x, _ = NoLimits._simulate_obs(dm, θ, ComponentArray[η_vec...], :y, Random.Xoshiro(1), :z)
+    @test only(sim_x) == df.z
+    scatter_x(fig) = sort(
+        [
+            Float64(p[1]) for ax in fig.content if ax isa CairoMakie.Axis
+                for pl in ax.scene.plots if pl isa CairoMakie.Scatter
+                for p in CairoMakie.Makie.to_value(pl[1])
+        ]
+    )
+    vpc_z = plot_vpc(res; x_axis_feature = :z, n_simulations = 5, n_bins = 2)
+    @test scatter_x(vpc_z) == sort(df.z)
+    @test scatter_x(plot_fits(res; x_axis_feature = :z)) == sort(df.z)
+    # unknown names are rejected as for models without differential equations
+    @test_throws "must be a varying covariate" NoLimits.get_residuals(res; x_axis_feature = :no_such_col)
+    @test_throws "must be a varying covariate" plot_vpc(res; x_axis_feature = :no_such_col, n_simulations = 2)
+    @test_throws "must be a varying covariate" plot_fits(res; x_axis_feature = :no_such_col)
 end
 
 @testset "plot_vpc skips missing observed outcomes (regression)" begin
@@ -99,6 +122,17 @@ end
         )
     )
     @test plot_vpc(res_bern; n_simulations = 5, n_bins = 3, mcmc_draws = 5) !== nothing
+
+    # Randomized PIT of a discrete outcome on posterior draws: one uniform per observation
+    # shared by all draws; independent per-draw uniforms average to the interval midpoint.
+    rd = get_residuals(res_bern; residuals = [:pit], return_draw_level = true, mcmc_warmup = 0)
+    u_of(y, p, pit) = y == 0 ? pit / (1 - p) : (pit - (1 - p)) / p
+    for r in unique(rd.row)
+        sub = rd[rd.row .== r, :]
+        u = [u_of(sub.y[k], sub.fitted[k], sub.pit[k]) for k in 1:nrow(sub)]
+        @test nrow(sub) >= 2
+        @test maximum(u) - minimum(u) < 1.0e-8
+    end
 
     model_pois = @Model begin
         @fixedEffects begin
@@ -166,6 +200,26 @@ end
     @test sim_vals[2] ≈ [0.1, 0.3] atol = 1.0e-3
 end
 
+@testset "plot_vpc classifies the outcome at the first observed row" begin
+    # the type check evaluated the outcome at t = 0, which a model may not define
+    df = DataFrame(ID = [1, 1, 2, 2], t = [2.0, 3.0, 2.0, 3.0], y = [0.4, 0.5, 0.4, 0.5])
+    dm = DataModel(fx_nore_model(), df; primary_id = :ID, time_col = :t)
+    θ = NoLimits.get_θ0_untransformed(dm.model.fixed.fixed)
+    d = NoLimits._representative_dist(dm, :y, :t; θ = θ)
+    @test mean(d) ≈ θ.a + θ.b * 2.0
+    @test mean(NoLimits._representative_dist(dm, :y, :t; θ = θ .+ 1.0)) ≈
+        (θ.a + 1.0) + (θ.b + 1.0) * 2.0
+end
+
+@testset "VPC bins are drawn at the mean x of their data" begin
+    # quantile edges of tied sampling times fall between the times
+    x = repeat([0.0, 0.5, 1.0, 2.0, 3.0, 5.0, 8.0, 12.0], 10)
+    edges = NoLimits._bin_edges_quantile(x, 8)
+    @test NoLimits._bin_centers(x, edges) ≈ [0.0, 0.5, 1.0, 2.0, 3.0, 5.0, 8.0, 12.0]
+    # an empty bin falls back to the edge midpoint
+    @test NoLimits._bin_centers([0.0, 0.1, 3.0], [0.0, 1.0, 2.0, 3.0]) ≈ [0.05, 1.5, 3.0]
+end
+
 @testset "kernel VPC quantiles survive a degenerate bandwidth (#250.2)" begin
     # Constant x makes the default bandwidth zero; pooling must replace the 0/0 weights.
     y = [1.0, 2.0, 3.0, 4.0, 5.0]
@@ -210,6 +264,9 @@ end
     ax = only(_vpc_axes(fig))
     @test CairoMakie.Makie.to_value(ax.xlabel) == "Time"
     lines = [pl for pl in ax.scene.plots if pl isa CairoMakie.Lines]
+    # three bins of the sampling times 0, 1, 2: vertices at the times, not edge midpoints
+    line_x = [Float64(pt[1]) for pl in lines for pt in CairoMakie.Makie.to_value(pl[1])]
+    @test sort(unique(round.(line_x; digits = 5))) == [0.0, 1.0, 2.0]
     # Makie stores the converted line style (`nothing`/a pattern vector, or from Makie
     # 0.24.16 a `Linestyle` wrapper that defines `==` but not `hash`), so compare with `==`
     # against Makie's own conversion of :solid / :dash instead of hashing (`unique`).
@@ -229,9 +286,18 @@ end
     end
 
     # the kernel method labels the observed percentiles in the same way
-    kern = plot_vpc(res; n_simulations = 5, n_bins = 3)
+    kern = plot_vpc(res; n_simulations = 5, n_bins = 3, obs_percentiles_method = :kernel)
     @test _vpc_legend_labels(only(_vpc_legends(kern))) ==
         ["obs", "obs median", "obs 5–95%", "sim median", "sim 5–95%"]
+    # without a bandwidth the default bins the observed percentiles like the simulated
+    # ones (#532); the kernel lines differ
+    line_pts(f) = [
+        Float64.(collect(pt)) for pl in only(_vpc_axes(f)).scene.plots if pl isa CairoMakie.Lines
+            for pt in CairoMakie.Makie.to_value(pl[1])
+    ]
+    dflt = plot_vpc(res; n_simulations = 5, n_bins = 3)
+    @test isequal(line_pts(dflt), line_pts(fig))
+    @test !isequal(line_pts(dflt), line_pts(kern))
     # smoothed simulated percentiles (bandwidth) as well
     smooth = plot_vpc(res; n_simulations = 5, n_bins = 3, bandwidth = 0.5)
     @test _vpc_legend_labels(only(_vpc_legends(smooth))) ==

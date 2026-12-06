@@ -27,13 +27,234 @@ function NoLimits._fast_logpdf(d::SklarDist, y::AbstractVector{<:Real})
     length(y) == length(ms) ||
         throw(DimensionMismatch("SklarDist of length $(length(ms)) evaluated at a vector of length $(length(y))"))
     all(i -> Distributions.insupport(ms[i], y[i]), eachindex(ms)) || return -Inf
+    # Under independence the cell mass is the product of the pmfs; the inclusion-exclusion
+    # sum of cdf products cancels for cells in the upper tails.
+    C isa Copulas.IndependentCopula && return sum(i -> Distributions.logpdf(ms[i], y[i]), eachindex(ms))
     lo = [_discrete_cdf(ms[i], y[i] - 1) for i in eachindex(ms)]
     hi = [_discrete_cdf(ms[i], y[i]) for i in eachindex(ms)]
-    gauss2 || return log(Copulas.measure(C, lo, hi))
+    if !gauss2
+        p = _cell_measure(C, lo, hi)
+        if C isa Copulas.ArchimedeanCopula{2} && _primal(p) < _CELL_QUAD_BELOW
+            lp = _archimedean2_cell_logmass(C.G, lo, hi)
+            (lp === nothing || !isfinite(_primal(lp))) || return lp
+        end
+        return log(p)
+    end
     r = C.Σ[1, 2]
     h0, h1, k0, k1 = _normquantile(lo[1]), _normquantile(hi[1]), _normquantile(lo[2]), _normquantile(hi[2])
     p = _bvncdf(h1, k1, r) - _bvncdf(h0, k1, r) - _bvncdf(h1, k0, r) + _bvncdf(h0, k0, r)
+    if _primal(p) < _CELL_QUAD_BELOW
+        lp = _gauss2_cell_logmass(h0, h1, k0, k1, r)
+        (lp === nothing || !isfinite(_primal(lp))) || return lp
+    end
     return log(max(p, zero(p)))
+end
+
+# The four-term cell mass cancels to round-off once the cell mass is far below the corner
+# cdf values (#484 follow-up). Below this mass, the cell is integrated directly.
+const _CELL_QUAD_BELOW = 1.0e-6
+
+_primal(x) = NoLimits._ct_hmm_primal(x)
+_finite_or_neg_inf(x) = isfinite(x) ? Float64(x) : -Inf
+_log1mexp(x) = x < -log(2) ? log1p(-exp(x)) : log(-expm1(x))
+
+# log ∫_lo^hi exp(g(x)) dx for a unimodal g whose mass may sit in a small part of [lo, hi].
+# A midpoint grid narrows the range to where g > max(g) - 40, then 4 panels of 20-point
+# Gauss-Legendre integrate. Nodes are placed on primal values, `g` carries the Duals, and an
+# unchanged end keeps its own derivative. Returns nothing when g is nowhere finite.
+function _log_integral(g, lo, hi)
+    n = 64
+    L, U = Float64(_primal(lo)), Float64(_primal(hi))
+    L < U || return nothing
+    for _ in 1:12
+        Δ = (U - L) / n
+        gs = [_finite_or_neg_inf(_primal(g(L + (i - 0.5) * Δ))) for i in 1:n]
+        gmax = maximum(gs)
+        gmax == -Inf && return nothing
+        i1 = findfirst(>(gmax - 40), gs)
+        i2 = findlast(>(gmax - 40), gs)
+        L, U = L + max(i1 - 2, 0) * Δ, L + min(i2 + 1, n) * Δ
+        i2 - i1 >= 8 && break
+    end
+    a = L == _primal(lo) ? lo : L
+    b = U == _primal(hi) ? hi : U
+    W, X = _BVN_W[3], _BVN_X[3]
+    panels = 4
+    hw = (b - a) / (2 * panels)
+    terms = [
+        log(W[i]) + g(a + hw * (2k + 1 + j * X[i])) for k in 0:(panels - 1) for i in eachindex(W) for j in (-1, 1)
+    ]
+    m = maximum(t -> _finite_or_neg_inf(_primal(t)), terms)
+    m == -Inf && return nothing
+    return log(hw) + m + log(sum(t -> isfinite(_primal(t)) ? exp(t - m) : zero(t), terms))
+end
+
+# Gaussian cell mass = ∫_{h0}^{h1} φ(x) P(k0 < Y <= k1 | X = x) dx, the conditional mass
+# taken from the tail that avoids cancellation.
+struct _Gauss2CellLogIntegrand{K0, K1, R}
+    k0::K0
+    k1::K1
+    r::R
+    s::R
+end
+
+function (f::_Gauss2CellLogIntegrand)(x)
+    N = Distributions.Normal()
+    lx = Distributions.logpdf(N, x)
+    lo_inf, hi_inf = f.k0 == -Inf, f.k1 == Inf
+    lo_inf && hi_inf && return lx
+    lo_inf && return lx + Distributions.logcdf(N, (f.k1 - f.r * x) / f.s)
+    a = (f.k0 - f.r * x) / f.s
+    hi_inf && return lx + Distributions.logccdf(N, a)
+    b = (f.k1 - f.r * x) / f.s
+    if _primal(a) > 0
+        la = Distributions.logccdf(N, a)
+        return lx + la + _log1mexp(Distributions.logccdf(N, b) - la)
+    end
+    lb = Distributions.logcdf(N, b)
+    return lx + lb + _log1mexp(Distributions.logcdf(N, a) - lb)
+end
+
+function _gauss2_cell_logmass(h0, h1, k0, k1, r)
+    (_primal(h0) < _primal(h1) && _primal(k0) < _primal(k1)) || return nothing
+    s = sqrt((1 - r) * (1 + r))
+    g = _Gauss2CellLogIntegrand(k0, k1, promote(r, s)...)
+    # φ(±40) underflows, so infinite ends are cut there.
+    return _log_integral(g, isinf(h0) ? -40.0 : h0, isinf(h1) ? 40.0 : h1)
+end
+
+# Archimedean cell mass = ∫_{u0}^{u1} ∂C/∂u(u, v1) - ∂C/∂u(u, v0) du with
+# ∂C/∂u(u, v) = ϕ'(ϕ⁻¹(u) + ϕ⁻¹(v)) / ϕ'(ϕ⁻¹(u)); v0 = 0 drops the second term.
+struct _Arch2CellLogIntegrand{G, B1, B0}
+    G::G
+    b1::B1
+    b0::B0
+end
+
+function (f::_Arch2CellLogIntegrand)(u)
+    a = Copulas.ϕ⁻¹(f.G, u)
+    num = _neg_dϕ(f.G, a + f.b1)
+    f.b0 === nothing || (num -= _neg_dϕ(f.G, a + f.b0))
+    den = _neg_dϕ(f.G, a)
+    # A generator derivative can still overflow or lose its sign, so such nodes count as
+    # empty and a cell without valid nodes falls back to the four-term mass.
+    (isfinite(_primal(num)) && _primal(num) > 0 && isfinite(_primal(den)) && _primal(den) > 0) ||
+        return oftype(num / den, -Inf)
+    return log(num) - log(den)
+end
+
+# -ϕ'(t). Copulas.jl's derivatives of the Joe and Frank generators cancel near t = 0, which
+# strong dependence reaches for cells near u = 1; those two get cancellation-free forms.
+_neg_dϕ(G, t) = -Copulas.ϕ⁽¹⁾(G, t)
+_neg_dϕ(G::Copulas.JoeGenerator, t) = (-expm1(-t))^(1 / G.θ) / (G.θ * expm1(t))
+function _neg_dϕ(G::Copulas.FrankGenerator, t)
+    iszero(G.θ) && return exp(-t)
+    e = exp(-t)
+    return -expm1(-G.θ) * e / (G.θ * (exp(-t - G.θ) - expm1(-t)))
+end
+
+# BB3, BB6 and BB7: Copulas.jl's Float64 generator inverse, derivative and cdf overflow,
+# underflow or cancel for strong dependence (cells -Inf or off by percent). Their cdf and
+# cell integrand are evaluated in log space on a reparametrised generator argument
+# r = _ls_rep(G, u): log1p(ϕ⁻¹(u)) for BB3 and BB7, log(ϕ⁻¹(u)) for BB6.
+const _LogSpaceGenerator = Union{Copulas.BB3Generator, Copulas.BB6Generator, Copulas.BB7Generator}
+
+# log(1 - (1 - u)^θ)
+_log1m_pow1m(u, θ) = _log1mexp(θ * log1p(-u))
+
+# log(exp(x) + exp(y) - 1) for x, y >= 0, i.e. log1p(s + t) from x = log1p(s), y = log1p(t).
+function _log1p_add(x, y)
+    _primal(x) < _primal(y) && ((x, y) = (y, x))
+    return x + log1p(exp(y - x) * -expm1(-y))
+end
+
+function _logaddexp(x, y)
+    _primal(x) < _primal(y) && ((x, y) = (y, x))
+    _primal(y) == -Inf && return x
+    return x + log1p(exp(y - x))
+end
+
+_ls_rep(G::Copulas.BB3Generator, u) = G.δ * (-log(u))^G.θ
+_ls_rep(G::Copulas.BB6Generator, u) = G.δ * log(-_log1m_pow1m(u, G.θ))
+_ls_rep(G::Copulas.BB7Generator, u) = -G.δ * _log1m_pow1m(u, G.θ)
+# ϕ⁻¹(1) = 0, set directly: log1p(-u) has an infinite derivative at u = 1.
+_ls_rep_at_one(::Copulas.BB6Generator, u) = oftype(float(u), -Inf)
+_ls_rep_at_one(::_LogSpaceGenerator, u) = zero(float(u))
+_ls_rep_bounded(G, u) = isone(_primal(u)) ? _ls_rep_at_one(G, u) : _ls_rep(G, u)
+
+_ls_add(::Copulas.BB6Generator, r, q) = _logaddexp(r, q)
+_ls_add(::_LogSpaceGenerator, r, q) = _log1p_add(r, q)
+
+# log C(u, v) from the summed representation s of ϕ⁻¹(u) + ϕ⁻¹(v).
+_ls_logcdf(G::Copulas.BB3Generator, s) = -(s / G.δ)^(1 / G.θ)
+_ls_logcdf(G::Copulas.BB6Generator, s) = _log1mexp(_log1mexp(-exp(s / G.δ)) / G.θ)
+_ls_logcdf(G::Copulas.BB7Generator, s) = _log1mexp(_log1mexp(-s / G.δ) / G.θ)
+
+function _ls_cdf(G, u, v)
+    T = typeof(float(u * v * G.θ))
+    (iszero(_primal(u)) || iszero(_primal(v))) && return zero(T)
+    isone(_primal(u)) && return convert(T, v)
+    isone(_primal(v)) && return convert(T, u)
+    return convert(T, exp(_ls_logcdf(G, _ls_add(G, _ls_rep(G, u), _ls_rep(G, v)))))
+end
+
+# Copulas.measure, with the log-space cdf for these families.
+_cell_measure(C, lo, hi) = Copulas.measure(C, lo, hi)
+function _cell_measure(C::Copulas.ArchimedeanCopula{2, <:_LogSpaceGenerator}, lo, hi)
+    u0, v0, u1, v1 = map(x -> _primal(x) > 1 ? one(x) : x, (lo[1], lo[2], hi[1], hi[2]))
+    G = C.G
+    p = _ls_cdf(G, u1, v1) - _ls_cdf(G, u0, v1) - _ls_cdf(G, u1, v0) + _ls_cdf(G, u0, v0)
+    return max(p, zero(p))
+end
+
+# log(-ϕ'(s)) at the representation r of s.
+function _ls_log_neg_dϕ(G::Copulas.BB3Generator, r)
+    A = r / G.δ
+    return -A^(1 / G.θ) + (1 / G.θ - 1) * log(A) - log(G.θ * G.δ) - r
+end
+function _ls_log_neg_dϕ(G::Copulas.BB6Generator, r)
+    q = exp(r / G.δ)
+    return (1 / G.θ - 1) * _log1mexp(-q) - q + (1 / G.δ - 1) * r - log(G.θ * G.δ)
+end
+_ls_log_neg_dϕ(G::Copulas.BB7Generator, r) =
+    (1 / G.θ - 1) * _log1mexp(-r / G.δ) - (1 / G.δ + 1) * r - log(G.θ * G.δ)
+
+struct _Arch2CellLogSpaceIntegrand{G, B1, B0}
+    G::G
+    b1::B1
+    b0::B0
+end
+
+function (f::_Arch2CellLogSpaceIntegrand)(u)
+    r = _ls_rep(f.G, u)
+    l1 = _ls_log_neg_dϕ(f.G, _ls_add(f.G, r, f.b1))
+    if f.b0 !== nothing
+        # -ϕ' decreases, so the v0 term is the smaller one.
+        l0 = _ls_log_neg_dϕ(f.G, _ls_add(f.G, r, f.b0))
+        l1 = _primal(l0) < _primal(l1) ? l1 + _log1mexp(l0 - l1) : oftype(l1, -Inf)
+    end
+    v = l1 - _ls_log_neg_dϕ(f.G, r)
+    return isfinite(_primal(v)) ? v : oftype(v, -Inf)
+end
+
+_cell_integrand(G, v1, v0) =
+    _Arch2CellLogIntegrand(G, Copulas.ϕ⁻¹(G, v1), iszero(_primal(v0)) ? nothing : Copulas.ϕ⁻¹(G, v0))
+_cell_integrand(G::_LogSpaceGenerator, v1, v0) =
+    _Arch2CellLogSpaceIntegrand(G, _ls_rep_bounded(G, v1), iszero(_primal(v0)) ? nothing : _ls_rep(G, v0))
+
+function _archimedean2_cell_logmass(G, lo, hi)
+    # Summed pmf values can exceed 1 by round-off, outside the domain of ϕ⁻¹.
+    u0, v0, u1, v1 = map(x -> _primal(x) > 1 ? one(x) : x, (lo[1], lo[2], hi[1], hi[2]))
+    # The copula is exchangeable: integrate along the margin whose cell starts higher. The
+    # partner cell then starts lower, so its two conditional cdfs are not both close to 1
+    # (cancellation), and a partner cell starting at 0 gives a single-term integrand.
+    if _primal(v0) > _primal(u0)
+        u0, v0, u1, v1 = v0, u0, v1, u1
+    end
+    # A cell at the origin has mass C(u1, v1); the integrand varies too fast near u = 0.
+    G isa _LogSpaceGenerator && iszero(_primal(u0)) &&
+        return _ls_logcdf(G, _ls_add(G, _ls_rep_bounded(G, u1), _ls_rep_bounded(G, v1)))
+    return _log_integral(_cell_integrand(G, v1, v0), u0, u1)
 end
 
 # Copulas.jl's Gaussian copula cdf is randomized QMC, so d = 2 uses a deterministic

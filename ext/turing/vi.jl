@@ -114,7 +114,7 @@ end
 
 # Start `theta_0` in the linked space of `q` (VarInfo order, as `_vi_unlink_draws`), so the
 # variational family is centred on the supplied start and Multistart starts differ.
-function _vi_linked_location(model, θ0::ComponentArray)
+function _vi_linked_location(model, θ0)
     loc = try
         vi0 = DynamicPPL.VarInfo(model)
         z = Float64[]
@@ -133,6 +133,16 @@ function _vi_linked_location(model, θ0::ComponentArray)
     return nothing
 end
 
+# Start values as the sampled variables: structured Lie blocks by their free coordinates.
+function _vi_start_values(fe, free_names, θ0::ComponentArray)
+    priors_nt = NoLimits._turing_priors(fe, free_names)
+    vals = map(
+        n -> NoLimits._mcmc_sampling_value(getfield(priors_nt, n), getproperty(θ0, n)),
+        Tuple(free_names)
+    )
+    return NamedTuple{Tuple(free_names)}(vals)
+end
+
 # The DynamicPPL model VI runs on. Its VarInfo layout and the priors' bijectors define the
 # linked space of the variational draws, so `_vi_unlink_draws` needs exactly this model.
 function _vi_turing_model(
@@ -140,28 +150,21 @@ function _vi_turing_model(
         constants::NamedTuple = NamedTuple(), ode_args::Tuple = (),
         ode_kwargs::NamedTuple = NamedTuple(),
         serialization::SciMLBase.EnsembleAlgorithm = EnsembleThreads(),
-        extra_objective = nothing
+        extra_objective = nothing, wrap::Bool = true
     )
     fe = get_fixed(get_model(dm))
-    priors = get_priors(fe)
     fixed_names = get_names(fe)
     cache = build_ll_cache(
         dm; ode_args = ode_args, ode_kwargs = ode_kwargs,
         serialization = serialization, force_saveat = true
     )
-    free_names_t = Tuple(free_names)
-    priors_nt = NamedTuple{free_names_t}(
-        Tuple(
-            _turing_prior(getfield(priors, n), n)
-                for n in free_names
-        )
-    )
+    priors_nt = NoLimits._turing_priors(fe, free_names)
     fname = _build_turing_model(fixed_names, free_names)
     model_fn = Base.invokelatest(getfield, @__MODULE__, fname)
     model = Base.invokelatest(
         model_fn, dm, cache, serialization, priors_nt, constants, extra_objective
     )
-    return _invokelatest_model(model)
+    return wrap ? _invokelatest_model(model) : model
 end
 
 # Rebuild the VI model of a reloaded fit (`load_fit` drops it) from its DataModel and the
@@ -241,11 +244,14 @@ function NoLimits._vi_fit_impl(
         end
     end
 
-    model = _vi_turing_model(
+    # `Turing.vi` gets the unwrapped model, called through `invokelatest` once: the
+    # wrapper's evaluator infers `Any`, which AdvancedVI's Enzyme rule cannot handle.
+    model_raw = _vi_turing_model(
         dm, free_names; constants = constants, ode_args = ode_args,
         ode_kwargs = ode_kwargs, serialization = serialization,
-        extra_objective = extra_objective
+        extra_objective = extra_objective, wrap = false
     )
+    model = _invokelatest_model(model_raw)
 
     max_iter = Int(get(method.turing_kwargs, :max_iter, 1000))
     max_iter >= 1 || error("VI requires max_iter >= 1.")
@@ -290,21 +296,30 @@ function NoLimits._vi_fit_impl(
         q_fam = family == :meanfield ? Turing.q_meanfield_gaussian :
             Turing.q_fullrank_gaussian
         loc = theta_0_untransformed === nothing ? nothing :
-            _vi_linked_location(model, theta_0_untransformed)
+            _vi_linked_location(model, _vi_start_values(fe, free_names, theta_0_untransformed))
         q_init = loc === nothing ? q_fam :
             ((r, ldf; kw...) -> q_fam(r, ldf; location = loc, kw...))
+    elseif q_init isa Distribution
+        throw(
+            ArgumentError(
+                "VI: `q_init` must be a variational family, a function " *
+                    "`(rng, ldf; kwargs...) -> q` such as `Turing.q_meanfield_gaussian` " *
+                    "or `Turing.q_fullrank_gaussian`; got a distribution of type " *
+                    "$(nameof(typeof(q_init)))."
+            )
+        )
     elseif theta_0_untransformed !== nothing
         @debug "theta_0_untransformed ignored because turing_kwargs provides q_init."
     end
 
     out = if algorithm === nothing
-        Turing.vi(
-            rng, model, q_init, max_iter; adtype = adtype,
+        Base.invokelatest(
+            Turing.vi, rng, model_raw, q_init, max_iter; adtype = adtype,
             show_progress = show_progress, vi_kwargs...
         )
     else
-        Turing.vi(
-            rng, model, q_init, max_iter; adtype = adtype,
+        Base.invokelatest(
+            Turing.vi, rng, model_raw, q_init, max_iter; adtype = adtype,
             algorithm = algorithm, show_progress = show_progress, vi_kwargs...
         )
     end

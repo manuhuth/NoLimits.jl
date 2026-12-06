@@ -593,10 +593,7 @@ function get_residuals(
     qlo = qvec[1] / 100
     qhi = qvec[end] / 100
 
-    x_axis_use = x_axis_feature
-    if get_de(get_model(dm)) === nothing
-        x_axis_use = _require_varying_covariate(dm, x_axis_feature)
-    end
+    x_axis_use = _require_varying_covariate(dm, x_axis_feature)
 
     rows = Vector{Any}()
     is_mcmc = _is_posterior_draw_fit(res)
@@ -681,10 +678,14 @@ function get_residuals(
                     pearson_vals = Vector{_ResidualCell}(undef, n_draws)
                     ls_vals = Vector{_ResidualCell}(undef, n_draws)
 
+                    # Common random numbers across draws: independent per-draw
+                    # randomizations of a point-mass PIT average to the interval
+                    # midpoint, so the summary PIT would not be uniform.
+                    obs_seed = rand(rng, UInt64)
                     for d in 1:n_draws
                         met = _compute_residual_metrics(
                             dists_by_draw[d][j], yval, residual_list, fitted_stat,
-                            randomize_discrete, cdf_fallback_mc, rng
+                            randomize_discrete, cdf_fallback_mc, Random.Xoshiro(obs_seed)
                         )
                         fitted_vals[d] = met.fitted
                         pit_vals[d] = met.pit
@@ -1161,7 +1162,7 @@ function _validate_predict_re_mode(res::FitResult, dm::DataModel, re_mode::Symbo
 end
 
 # Build the per-individual η for :ebe — training EBE for seen subjects (matched on the
-# whole re_groups signature), RE prior mean for the rest. Mirrors _cv_evaluate_ebe.
+# whole re_groups signature), RE prior mean for the rest.
 function _predict_eta_ebe(
         res::FitResult, dm_new::DataModel, θ::ComponentArray,
         constants_re::NamedTuple

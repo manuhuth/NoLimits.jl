@@ -306,6 +306,35 @@ end
         end
     end
 
+    @testset "restricted InverseWishart prior is the per-block conditional (#532)" begin
+        # On block-diagonal Σ, IW(ν, Ψ) restricted to the blocks is ∏_b IW(ν + n - n_b, Ψ_b)
+        # up to a constant; the volume term is the Jacobian of z ↦ within-block entries.
+        ν, Ψ = 6.0, [2.0 0.3 0.0; 0.3 1.5 0.0; 0.0 0.0 1.0]
+        p = NoLimits._StructuredLiePrior(
+            NoLimits._SafeMatrixPrior(InverseWishart(ν, Ψ), :Ω), spec.lie,
+            MvNormal(collect(θ0t.Ω), Diagonal(ones(4))), :Ω
+        )
+        within(t) = (S = NoLimits._liepsd_inverse_layout(t, spec.lie); [S[1, 1], S[2, 1], S[2, 2], S[3, 3]])
+        function cond_logpdf(t)
+            S = NoLimits._liepsd_inverse_layout(t, spec.lie)
+            return logpdf(InverseWishart(ν + 1, Ψ[1:2, 1:2]), S[1:2, 1:2]) +
+                logpdf(InverseWishart(ν + 2, Ψ[3:3, 3:3]), S[3:3, 3:3]) +
+                logabsdet(ForwardDiff.jacobian(within, t))[1]
+        end
+        rng = MersenneTwister(12)
+        diffs = map(1:4) do _
+            t = collect(θ0t.Ω) .+ 0.6 .* randn(rng, 4)
+            NoLimits._structured_lie_logprior(p, t) - cond_logpdf(t)
+        end
+        @test maximum(diffs) - minimum(diffs) < 1.0e-9
+        t = collect(θ0t.Ω)
+        @test NoLimits._mcmc_prior_correction(p, t) + logpdf(p.base, t) ≈
+            NoLimits._structured_lie_logprior(p, t)
+        g = ForwardDiff.gradient(x -> NoLimits._structured_lie_logprior(p, x), t)
+        @test all(isfinite, g)
+        @test NoLimits._mcmc_sampling_value(p, NoLimits._mcmc_natural_value(p, t)) ≈ t
+    end
+
     @testset "UQ natural-coord count equals transformed count" begin
         using NoLimits: _coords_for_param
         coords_t = _coords_for_param(collect(θ0t.Ω), spec; natural = false)
@@ -354,6 +383,28 @@ end
         nat3 = iv3(ComponentArray(Ω = 0.8 .* randn(rng, 5)))
         @test isapprox(iv3(fw3(nat3)).Ω, nat3.Ω; atol = 1.0e-9)
     end
+    # identity start: the pinned value is already in place, so no rotation
+    @test all(iszero, get_θ0_transformed(fe3).Ω)
+
+    # A diagonal natural matrix holding the pinned eigenvalue at another position
+    # (start values, constants) must map back to itself.
+    fe4 = @fixedEffects begin
+        Ω = RealLiePSDMatrix([3.0 0.4 0.2; 0.4 2.0 0.1; 0.2 0.1 1.0]; fix_eigenvalues = [3])
+    end
+    p4 = exp(get_transforms(fe4).forward.specs[1].lie.fixed_val[1])
+    for v in ([p4, 1.5, 0.8], [1.5, p4, 0.8], [0.8, 1.5, p4], [p4, 0.8, p4])
+        nat4 = ComponentArray(Ω = Matrix(Diagonal(v)))
+        @test isapprox(Matrix(get_inverse_transform(fe4)(get_transform(fe4)(nat4)).Ω), nat4.Ω; atol = 1.0e-10)
+    end
+    fe5 = @fixedEffects begin
+        Ω = RealLiePSDMatrix(
+            [1.0 0.3 0 0; 0.3 2.0 0 0; 0 0 4.0 0.5; 0 0 0.5 0.6];
+            blocks = [1, 1, 2, 2], fix_eigenvalues = [3]
+        )
+    end
+    p5 = exp(get_transforms(fe5).forward.specs[1].lie.fixed_val[1])
+    nat5 = ComponentArray(Ω = Matrix(Diagonal([1.2, 0.7, 2.5, p5])))
+    @test isapprox(Matrix(get_inverse_transform(fe5)(get_transform(fe5)(nat5)).Ω), nat5.Ω; atol = 1.0e-10)
 end
 
 # ---------------------------------------------------------------------------
@@ -414,7 +465,7 @@ end
             σ = RealNumber(0.5, scale = :log)
             Ω = RealLiePSDMatrix(
                 Matrix{Float64}(I, 3, 3); blocks = [1, 1, 2],
-                eigenvalue_lower = 1.0e-3, eigenvalue_upper = 1.0e3
+                eigenvalue_lower = 1.0e-3, eigenvalue_upper = 1.0e3, calculate_se = true
             )
         end
         @randomEffects begin
@@ -442,4 +493,26 @@ end
     @test abs(Ω_est[1, 3]) < 1.0e-8
     @test abs(Ω_est[2, 3]) < 1.0e-8
     @test minimum(eigen(Symmetric(Ω_est)).values) > 0
+
+    # The chain holds the free coordinates Ω[1..4] (#532). Chain UQ reports eigenvalues
+    # exp(z) for the log-eigenvalue slots and the rotation coefficient as sampled.
+    using MCMCChains
+    nms = vcat([:a, :σ], [Symbol("Ω[$k]") for k in 1:4])
+    z = 0.2 .* randn(MersenneTwister(4), 20, 4)
+    vals = reshape(hcat(1.0 .+ 0.1 .* randn(MersenneTwister(5), 20), fill(0.3, 20), z), 20, 6, 1)
+    res_c = NoLimits.build_fit_result(
+        dm, NoLimits.MCMC(), MCMCChains.Chains(vals, nms); sampler = nothing, n_samples = 20
+    )
+    uq = compute_uq(res_c; method = :chain)
+    pn = NoLimits.get_uq_parameter_names(uq; scale = :natural)
+    dr = NoLimits.get_uq_draws(uq; scale = :natural)
+    @test sort(dr[:, findfirst(==(:Ω_1), pn)]) == sort(exp.(z[:, 1]))
+    @test sort(dr[:, findfirst(==(:Ω_4), pn)]) == sort(z[:, 4])
+    θc = NoLimits.get_params(res_c; scale = :untransformed)
+    spec_Ω = NoLimits._spec_map(NoLimits.get_fixed(NoLimits.get_model(dm)))[:Ω]
+    @test θc.Ω[1, 3] == 0 && θc.Ω[2, 3] == 0
+    @test isapprox(
+        Matrix(θc.Ω), NoLimits._liepsd_inverse_layout(vec(sum(z; dims = 1)) ./ 20, spec_Ω.lie);
+        atol = 1.0e-12
+    )
 end

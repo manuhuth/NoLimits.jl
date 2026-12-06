@@ -26,6 +26,7 @@ The sampler works in the natural proposal space for each distribution family:
 | `MvNormal`        | η ∈ ℝ^d        | identity      |
 | `MvLogNormal`     | z = log.(η)    | log / exp (component-wise) |
 | `MvLogitNormal`   | z = alr(η) ∈ ℝ^d | additive log-ratio / softmax |
+| `Dirichlet`       | z = alr(η) ∈ ℝ^d | additive log-ratio / softmax |
 | `LogNormal`       | z = log(η)     | log / exp     |
 | `Exponential`     | z = log(η)     | log / exp     |
 | `Beta`            | z = logit(η)   | logit / sigmoid |
@@ -61,9 +62,11 @@ end
 
 function AdaptiveNoLimitsMH(;
         adapt_start::Int = 50,
-        init_scale::Float64 = 1.0,
-        eps_reg::Float64 = 1.0e-6
+        init_scale::Real = 1.0,
+        eps_reg::Real = 1.0e-6
     )
+    init_scale = Float64(init_scale)
+    eps_reg = Float64(eps_reg)
     adapt_start >= 0 || throw(ArgumentError("adapt_start must be ≥ 0"))
     init_scale > 0 || throw(ArgumentError("init_scale must be > 0"))
     eps_reg > 0 || throw(ArgumentError("eps_reg must be > 0"))
@@ -226,6 +229,7 @@ end
     s === :MvNormal && return _amh_bij_forward(Val(:MvNormal), η)
     s === :MvLogNormal && return _amh_bij_forward(Val(:MvLogNormal), η)
     s === :MvLogitNormal && return _amh_bij_forward(Val(:MvLogitNormal), η)
+    s === :Dirichlet && return _amh_bij_forward(Val(:MvLogitNormal), η)
     s === :NormalizingPlanarFlow && return _amh_bij_forward(Val(:NormalizingPlanarFlow), η)
     return _amh_bij_forward(Val(:__generic__), η)
 end
@@ -237,6 +241,7 @@ end
     s === :MvNormal && return _amh_bij_inverse(Val(:MvNormal), z)
     s === :MvLogNormal && return _amh_bij_inverse(Val(:MvLogNormal), z)
     s === :MvLogitNormal && return _amh_bij_inverse(Val(:MvLogitNormal), z)
+    s === :Dirichlet && return _amh_bij_inverse(Val(:MvLogitNormal), z)
     s === :NormalizingPlanarFlow && return _amh_bij_inverse(Val(:NormalizingPlanarFlow), z)
     return _amh_bij_inverse(Val(:__generic__), z)
 end
@@ -248,6 +253,7 @@ end
     s === :MvNormal && return _amh_bij_log_jac(Val(:MvNormal), z_new, z_old)
     s === :MvLogNormal && return _amh_bij_log_jac(Val(:MvLogNormal), z_new, z_old)
     s === :MvLogitNormal && return _amh_bij_log_jac(Val(:MvLogitNormal), z_new, z_old)
+    s === :Dirichlet && return _amh_bij_log_jac(Val(:MvLogitNormal), z_new, z_old)
     s === :NormalizingPlanarFlow &&
         return _amh_bij_log_jac(Val(:NormalizingPlanarFlow), z_new, z_old)
     return _amh_bij_log_jac(Val(:__generic__), z_new, z_old)
@@ -312,6 +318,7 @@ end
     s === :MvNormal && return _bij_log_jac_forward(Val(:MvNormal), z)
     s === :MvLogNormal && return _bij_log_jac_forward(Val(:MvLogNormal), z)
     s === :MvLogitNormal && return _bij_log_jac_forward(Val(:MvLogitNormal), z)
+    s === :Dirichlet && return _bij_log_jac_forward(Val(:MvLogitNormal), z)
     s === :NormalizingPlanarFlow &&
         return _bij_log_jac_forward(Val(:NormalizingPlanarFlow), z)
     return _bij_log_jac_forward(Val(s), z)
@@ -356,6 +363,22 @@ function _amh_init_cov(
     d = length(dist.normal)   # proposal dimension = inner normal dim (NOT length(dist) = d+1)
     λ = 2.38^2 / d * init_scale
     Ω = Matrix{Float64}(cov(dist.normal))
+    return λ .* Ω .+ eps_reg .* Matrix{Float64}(I(d))
+end
+
+# Dirichlet(α) on the (d+1)-simplex: alr(η)_i = log G_i - log G_{d+1} with G_k ~ Gamma(α_k),
+# so Cov[alr(η)] = Diagonal(trigamma.(α[1:d])) + trigamma(α[d+1]).
+function _amh_init_cov(
+        dist::Dirichlet, ::Int,
+        init_scale::Float64, eps_reg::Float64
+    )
+    α = Float64.(dist.alpha)
+    d = length(α) - 1
+    λ = 2.38^2 / d * init_scale
+    Ω = fill(SpecialFunctions.trigamma(α[end]), d, d)
+    for i in 1:d
+        Ω[i, i] += SpecialFunctions.trigamma(α[i])
+    end
     return λ .* Ω .+ eps_reg .* Matrix{Float64}(I(d))
 end
 
@@ -510,7 +533,7 @@ function _amh_init_state(
         θ::ComponentArray, re_names::Vector{Symbol},
         const_cache::REConstantsCache, cache::_LLCache,
         sampler::AdaptiveNoLimitsMH, rng::AbstractRNG;
-        b0 = nothing
+        b0 = nothing, anneal_sds::NamedTuple = NamedTuple()
     )
     nb = get_n_b(info)
     b_current = zeros(Float64, nb)
@@ -579,7 +602,7 @@ function _amh_init_state(
     ind_ll, re_lp, logp = _amh_compute_full_ll(
         dm, info, θ_re, b_current,
         const_cache, cache, blocks,
-        dists_builder, model_funs, helpers
+        dists_builder, model_funs, helpers; anneal_sds = anneal_sds
     )
     return _AdaptiveMHState(b_current, ind_ll, re_lp, logp, blocks, 0, 0)
 end
@@ -595,7 +618,8 @@ function _amh_fill_ll!(
         ind_ll::Vector{Float64}, re_lp::Vector{Float64},
         dm::DataModel, info::REBatchInfo, θ_re::ComponentArray,
         b::Vector{Float64}, const_cache::REConstantsCache, cache::_LLCache,
-        blocks::Vector{_REAdaptBlock}, dists_builder, model_funs, helpers
+        blocks::Vector{_REAdaptBlock}, dists_builder, model_funs, helpers;
+        anneal_sds::NamedTuple = NamedTuple()
     )
     # Per-individual likelihoods
     for (j, ind_global) in enumerate(get_inds(info))
@@ -612,6 +636,10 @@ function _amh_fill_ll!(
             const_cov = get_const_cov(get_individuals(dm)[get_reps(re_info)[li]])
             dists = dists_builder(θ_re, const_cov, model_funs, helpers)
             dist = getproperty(dists, block.re_name)
+            # must match the (annealed) target that `_amh_step!` scores proposals with
+            if haskey(anneal_sds, block.re_name)
+                dist = _saem_apply_anneal_dist(dist, getfield(anneal_sds, block.re_name))
+            end
             v = _re_value_from_b(re_info, level_id, b)
             re_lp[lp_idx] = (v === nothing) ? 0.0 : Float64(logpdf(dist, v))
         end
@@ -625,7 +653,8 @@ function _amh_compute_full_ll(
         θ_re::ComponentArray, b::Vector{Float64},
         const_cache::REConstantsCache, cache::_LLCache,
         blocks::Vector{_REAdaptBlock},
-        dists_builder, model_funs, helpers
+        dists_builder, model_funs, helpers;
+        anneal_sds::NamedTuple = NamedTuple()
     )
     n_inds = length(get_inds(info))
     n_lp = isempty(blocks) ? 0 : blocks[end].lp_offset + blocks[end].n_levels
@@ -633,7 +662,7 @@ function _amh_compute_full_ll(
     re_lp = Vector{Float64}(undef, n_lp)
     logp = _amh_fill_ll!(
         ind_ll, re_lp, dm, info, θ_re, b, const_cache, cache,
-        blocks, dists_builder, model_funs, helpers
+        blocks, dists_builder, model_funs, helpers; anneal_sds = anneal_sds
     )
     return ind_ll, re_lp, logp
 end
@@ -644,13 +673,14 @@ function _amh_recompute_ll_cache!(
         dm::DataModel, info::REBatchInfo,
         θ_re::ComponentArray,   # pre-symmetrized by the caller
         const_cache::REConstantsCache,
-        cache::_LLCache
+        cache::_LLCache;
+        anneal_sds::NamedTuple = NamedTuple()
     )
     dists_builder = create_random_effect_distribution(get_random(get_model(dm)))
     return state.logp = _amh_fill_ll!(
         state.ind_ll, state.re_lp, dm, info, θ_re,
         state.b_current, const_cache, cache, state.blocks, dists_builder,
-        cache.model_funs, cache.helpers
+        cache.model_funs, cache.helpers; anneal_sds = anneal_sds
     )
 end
 
@@ -842,12 +872,15 @@ function _mcem_sample_batch(
     # Restore adaptation state or initialize from prior
     state = if warm_start && last_params isa _AdaptiveMHState
         # θ has changed since last iteration — recompute ind_ll and re_lp in-place.
-        _amh_recompute_ll_cache!(last_params, dm, info, θ_re, const_cache, cache)
+        _amh_recompute_ll_cache!(
+            last_params, dm, info, θ_re, const_cache, cache; anneal_sds = anneal_sds
+        )
         last_params
     else
         _amh_init_state(
             dm, info, θ, re_names, const_cache, cache, sampler, rng;
-            b0 = last_params isa AbstractVector{<:Real} ? last_params : nothing
+            b0 = last_params isa AbstractVector{<:Real} ? last_params : nothing,
+            anneal_sds = anneal_sds
         )
     end
 

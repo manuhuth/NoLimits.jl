@@ -7,6 +7,8 @@ using EnzymeCore: EnzymeCore, EnzymeRules
 # LAPACK `eigvals` has no Enzyme rule, so Enzyme runs it as a constant.
 EnzymeRules.inactive(::typeof(NoLimits._ct_hmm_spectral_gap), args...) = nothing
 
+NoLimits._nl_within_enzyme(::Nothing) = EnzymeCore.within_autodiff()
+
 # Bare or plain-Reverse AutoEnzyme fails with EnzymeRuntimeActivityError on NoLimits
 # objectives; other modes and explicit annotations are kept (#432).
 function NoLimits._normalize_enzyme_adtype(

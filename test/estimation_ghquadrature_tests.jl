@@ -133,6 +133,40 @@ end
         end
     end
 
+    @testset "High-order GH rules keep every node with its exact weight" begin
+        # closed form log w_k = log n! - 2 log n - 2 log|He_{n-1}(x_k)| in BigFloat
+        function he_prev(n, x)
+            p0, p1 = one(x), x
+            for k in 1:(n - 2)
+                p0, p1 = p1, x * p1 - k * p0
+            end
+            return n == 1 ? p0 : p1
+        end
+        setprecision(BigFloat, 256) do
+            for n in (54, 63, 95, 127)
+                x, lw = _gh_rule(n)
+                @test all(isfinite, lw)
+                @test NoLimits.n_ghq_points(1, n) == n
+                exact = [
+                    Float64(
+                            sum(log, big.(1:n)) - 2 * log(big(n)) -
+                            2 * log(abs(he_prev(n, big(xk))))
+                        ) for xk in x
+                ]
+                @test maximum(abs.(lw .- exact)) < 1.0e-9
+            end
+        end
+    end
+
+    @testset "Odd GH rules have an exact zero node; sparse grids merge it" begin
+        for n in (3, 5, 7, 9)
+            @test _gh_rule(n)[1][(n + 1) ÷ 2] === 0.0
+        end
+        @test size(build_sparse_grid(2, 3).nodes, 2) == 13
+        @test size(build_sparse_grid(3, 5).nodes, 2) == 165
+        @test size(build_sparse_grid(4, 5).nodes, 2) == 385
+    end
+
     # ----------------------------------------------------------
     # 1D sparse grid at level=1 and level=2
     # ----------------------------------------------------------
@@ -259,6 +293,11 @@ end
         end
         # Returns instantly for a batch whose grid would need tens of GB.
         @test NoLimits.ghq_points_bound(65, 5) > NoLimits.GHQ_MAX_NODES
+        # only the multi-indices with a non-zero Smolyak coefficient count: a 1-D rule
+        # has `level` nodes (the `:auto` node budget relies on this)
+        @test NoLimits.ghq_points_bound(1, 63) == 63
+        @test NoLimits.ghq_points_bound(2, 9) >= NoLimits.n_ghq_points(2, 9)
+        @test NoLimits.ghq_points_bound(2, 9) < 495
     end
 
     # ----------------------------------------------------------
@@ -554,6 +593,23 @@ end  # @testset "GHQuadrature nodes.jl"
         end
     end
 
+    @testset "batch_loglik_ghq: mode-centered measure does not allocate per node" begin
+        model, dm = _make_simple_dm(1.0)
+        θ = get_θ0_untransformed(model.fixed.fixed)
+        _, batch_infos, const_cache = NoLimits._build_re_batch_infos(dm, NamedTuple())
+        ll_cache = build_ll_cache(dm)
+        info = first(i for i in batch_infos if i.n_b > 0)
+        re_m = NoLimits.build_re_measure_from_batch(info, θ, const_cache, dm, ll_cache)
+        mc = NoLimits._ghq_adaptive_measure(dm, info, θ, const_cache, ll_cache, re_m, nothing)
+        @test mc isa NoLimits.CenteredREMeasure
+        sg9, sg25 = NoLimits.get_sparse_grid(1, 9), NoLimits.get_sparse_grid(1, 25)
+        kern(sg) = NoLimits.batch_loglik_ghq(dm, info, θ, mc, sg, const_cache, ll_cache)
+        @test kern(sg25) ≈ NoLimits.batch_loglik_ghq(dm, info, θ, re_m, sg25, const_cache, ll_cache) atol = 1.0e-6
+        kern(sg9)
+        # 16 extra nodes: only the per-node result vector may grow
+        @test @allocated(kern(sg25)) - @allocated(kern(sg9)) <= 16 * 32
+    end
+
     @testset "_ghq_validate_re_distributions: Normal passes" begin
         _, dm = _make_simple_dm()
         # Should not throw
@@ -621,6 +677,24 @@ end
         ll = get_loglikelihood(dm, res_l1)
         # objective = -LL (no penalty), so ll ≈ -objective
         @test abs(ll - (-get_objective(res_l1))) < 1.0  # within 1 nll unit (EB modes vs quadrature differ slightly)
+
+        # #529: the modes are solved with the fit's inner solver (NewtonInner), not a fixed
+        # LBFGS; a fit without method options (loaded from disk) keeps the defaults.
+        inner = NoLimits._ghq_inner_kwargs(get_method(res_l1), dm)
+        @test inner.optimizer isa NoLimits.NewtonInner
+        @test inner.multistart isa NoLimits.LaplaceMultistartOptions
+        @test NoLimits._ghq_inner_kwargs(nothing, dm) == NamedTuple()
+        _, infos, cc = NoLimits._build_re_batch_infos(dm, NamedTuple())
+        llc = build_ll_cache(dm; force_saveat = true)
+        θre = NoLimits._symmetrize_psd_params(
+            NoLimits.get_params(res_l1; scale = :untransformed), dm.model.fixed.fixed
+        )
+        ref = sum(infos) do info
+            c = NoLimits._init_laplace_eval_cache(1, Float64)
+            NoLimits._laplace_compute_bstar_batch!(c, 1, dm, info, θre, cc, llc; inner...)
+            NoLimits._ghq_batch_ll(dm, info, θre, cc, llc, 1, copy(c.bstar_cache.b_star[1]))
+        end
+        @test ll ≈ ref rtol = 1.0e-12
     end
 
     # ── Level comparison: higher level → lower (or equal) -LL ────────────────
@@ -791,6 +865,17 @@ end
         t0 = time()
         @test_throws ErrorException fit_model(dm_big, GHQuadrature(level = 5))
         @test time() - t0 < 60   # refused, not ground to death building the grid
+    end
+
+    # ── AutoEnzyme is refused with a clear error, not an internal Enzyme failure ──
+    @testset "AutoEnzyme adtype is refused at fit time" begin
+        m = GHQuadrature(level = 1)
+        # positional constructor: the keyword one needs Enzyme loaded to normalize the adtype
+        m_enz = GHQuadrature(
+            m.level, m.optimizer, m.optim_kwargs, NoLimits.Optimization.AutoEnzyme(), m.inner,
+            m.multistart, m.lb, m.ub, m.ignore_model_bounds, m.precondition, m.update_schedule
+        )
+        @test_throws "does not support adtype = AutoEnzyme()" fit_model(dm, m_enz)
     end
 
     # ── store_data_model=false ────────────────────────────────────────────────

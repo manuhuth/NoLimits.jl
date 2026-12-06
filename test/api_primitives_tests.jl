@@ -229,6 +229,13 @@ end
             b
         )[1]
         @test g ≈ gfd atol = 1.0e-6
+        # the per-batch covers and population marginals infer a concrete return type
+        @test (@inferred NoLimits.complete_data_loglikelihood_gradient(dm, batch, θ, b; const_cache = cc, cache = cache)) == g
+        @test (@inferred NoLimits.ghq_marginal(dm, θ, batch; level = 2, const_cache = cc, cache = cache)) isa Float64
+        @test (@inferred NoLimits.laplace_marginal_gradient(dm, θ, batch, b; const_cache = cc, cache = cache))[1] isa Float64
+        @test (@inferred NoLimits._ghq_batch_ll(dm, batch, θ, cc, cache, 2)) isa Float64
+        @test (@inferred NoLimits.ghq_marginal(dm, θ; level = 2)) isa Float64
+        @test (@inferred NoLimits.laplace_marginal(dm, θ)) isa Float64
         # ∇²_b: pure cover -> bit-identical, symmetric
         H = NoLimits.complete_data_loglikelihood_hessian(
             dm, batch, θ, b; const_cache = cc, cache = cache
@@ -270,6 +277,67 @@ end
             b
         )[1]
         @test g ≈ gfd atol = 1.0e-6
+        # a level pinned by constants_re is conditioned on: Σ re_logprior over the batches
+        # is the density of the 5 free levels (4 IDs, site B) only (#480)
+        _, infos_c, cc_c = NoLimits.build_re_batch_infos(dm, (; η_site = Dict(:A => 0.3)))
+        rlp_c = sum(
+            NoLimits.re_logprior(
+                    dm, bi, θ, fill(0.2, NoLimits.get_batch_re_dim(bi));
+                    const_cache = cc_c, cache = cache
+                ) for bi in infos_c
+        )
+        @test rlp_c ≈ 5 * logpdf(Normal(0.0, 1.0), 0.2) atol = 1.0e-12
+
+        # argument checks of the public covers (#533): a wrong-length b was truncated or
+        # raised a raw BoundsError, other invalid arguments raw internal errors
+        n_b = NoLimits.get_batch_re_dim(batch)
+        kw = (; const_cache = cc, cache = cache)
+        for bad in ([b; 9.0], b[1:(end - 1)])
+            msg = "the random-effect vector has length $(length(bad)); the batch has get_batch_re_dim(batch) = $(n_b)"
+            for f in (
+                    NoLimits.complete_data_loglikelihood, NoLimits.conditional_loglikelihood,
+                    NoLimits.re_logprior, NoLimits.complete_data_loglikelihood_gradient,
+                    NoLimits.complete_data_loglikelihood_hessian,
+                )
+                @test_throws msg f(dm, batch, θ, bad; kw...)
+            end
+            @test_throws DimensionMismatch NoLimits.laplace_marginal(dm, θ, batch, bad; kw...)
+            @test_throws DimensionMismatch NoLimits.laplace_marginal_gradient(dm, θ, batch, bad; kw...)
+            @test_throws DimensionMismatch NoLimits.empirical_bayes_covariance(dm, θ, batch, bad; kw...)
+            @test_throws DimensionMismatch NoLimits.sample_random_effect_draws(
+                dm, θ, batch, bad; const_cache = cc, n_samples = 4, rng = Xoshiro(1)
+            )
+        end
+        @test_throws "n_samples must be ≥ 1" NoLimits.sample_random_effect_draws(
+            dm, θ, batch, b; const_cache = cc, n_samples = 0
+        )
+        n_ind = length(NoLimits.get_individuals(dm))
+        η1 = (; η_id = 0.0, η_site = 0.0)
+        for f in (NoLimits.conditional_loglikelihood, NoLimits.re_logprior, NoLimits.complete_data_loglikelihood)
+            @test_throws "individual index $(n_ind + 1) is out of range 1:$(n_ind)" f(dm, n_ind + 1, θ, η1)
+            @test_throws ArgumentError f(dm, 0, θ, η1)
+        end
+        @test_throws ArgumentError NoLimits.obs_distributions(dm, n_ind + 1, θ, η1)
+        @test_throws ArgumentError NoLimits.solve_individual(dm, 0, θ, η1)
+        @test_throws "batch index 0 is out of range" NoLimits.complete_data_loglikelihood(
+            build_fit_context(dm), 0, θ, b
+        )
+        @test_throws "gradient scale must be" NoLimits.laplace_marginal_gradient(dm, θ; scale = "natural")
+        @test NoLimits.laplace_marginal_gradient(dm, θ, batch, b; scale = "transformed", kw...)[2] ==
+            NoLimits.laplace_marginal_gradient(dm, θ, batch, b; scale = :transformed, kw...)[2]
+        for lev in (2.0, :fixed, 0, [3, 5], NamedTuple())
+            @test_throws "`level` must be a positive integer" NoLimits.ghq_marginal(dm, θ; level = lev)
+        end
+        @test isfinite(NoLimits.ghq_marginal(dm, θ; level = :auto))
+        @test_throws ArgumentError NoLimits.ghq_marginal(dm, θ, batch; level = 2.0, const_cache = cc)
+        fe = NoLimits.get_fixed(NoLimits.get_model(dm))
+        @test_throws "Unknown constant parameter bogus" NoLimits.free_parameter_layout(fe; constants = (; bogus = 1.0))
+        lay = NoLimits.free_parameter_layout(fe)
+        n_free = length(NoLimits.get_θ0_untransformed(fe))
+        @test_throws "got $(n_free + 1) values for $(n_free) free parameter coordinates" NoLimits.resolve_fitted_parameters(
+            lay, zeros(n_free + 1)
+        )
+        @test_throws DimensionMismatch NoLimits.resolve_fitted_parameters(lay, zeros(n_free - 1))
     end
 
     @testset "solve_individual + obs_distributions (ODE) reproduce the likelihood" begin
@@ -605,7 +673,7 @@ end
             @test NoLimits._ba_structure(dmg, infos_g[1], cc_g) !== nothing
         end
 
-        @testset "GHQuadrature keeps the fit's fixed centers" begin
+        @testset "GHQuadrature differentiates the fit's adaptive centers" begin
             m = NoLimits.GHQuadrature(; level = 3)
             gm(θx) = NoLimits.ghq_marginal(dm, θx; level = 3)
             for s in (1.0, 0.85)
@@ -613,9 +681,8 @@ end
                 v, g = og(m, dm, θ)
                 @test v ≈ gm(θ) rtol = 1.0e-12
                 @test getaxes(g) == getaxes(θ)
-                # FD of `ghq_marginal` pins the fixed-center convention: the adaptive
-                # centers are built from the Dual-stripped θ, so the FD of the scalar cover
-                # and the AD gradient are the same object.
+                # FD of `ghq_marginal` pins the convention: the adaptive centers and scale
+                # move with θ, so the FD of the scalar cover and the AD gradient agree.
                 fd_check(gm, θ, g)
                 _, gt = og(m, dm, θ; scale = :transformed)
                 fd_check(θtx -> gm(it(θtx)), ft(θ), gt)
@@ -711,6 +778,24 @@ end
             @test vs ≈ v rtol = 1.0e-10
             @test gs ≈ g rtol = 1.0e-8
 
+            # Without random effects the marginal primitives integrate nothing: they return
+            # the log-likelihood and its gradient, not 0.0 and a zero gradient.
+            ctxn = build_fit_context(dmn)
+            @test NoLimits.laplace_marginal(dmn, θn) ≈ v rtol = 1.0e-12
+            @test NoLimits.ghq_marginal(dmn, θn) ≈ v rtol = 1.0e-12
+            @test NoLimits.laplace_marginal(ctxn, θn) ≈ v rtol = 1.0e-12
+            @test NoLimits.ghq_marginal(ctxn, θn) ≈ v rtol = 1.0e-12
+            for (vm, gm) in (
+                    NoLimits.laplace_marginal_gradient(dmn, θn),
+                    NoLimits.laplace_marginal_gradient(ctxn, θn),
+                    og(NoLimits.Laplace(), dmn, θn), og(NoLimits.FOCEI(), dmn, θn),
+                    og(NoLimits.GHQuadrature(), dmn, θn),
+                    og(NoLimits.Laplace(), ctxn, θn), og(NoLimits.GHQuadrature(), ctxn, θn),
+                )
+                @test vm ≈ v rtol = 1.0e-12
+                @test collect(gm) ≈ collect(g) rtol = 1.0e-8
+            end
+
             res_m = fit_model(dmn, NoLimits.MLE(); serialization = ser)
             _, gc = og(
                 NoLimits.MLE(), dmn, NoLimits.get_params(res_m; scale = :untransformed);
@@ -767,6 +852,20 @@ end
     # Issue #116: per-individual quantities must key off identity, not row position, so
     # permuting/relabelling individuals may only change the order of the outer sum.
     @testset "per-individual terms are position-independent" begin
+        # An individual with several levels of one RE: one prior term per own level.
+        dmv = fx_varyre_dm()
+        θv = NoLimits.get_θ0_untransformed(NoLimits.get_fixed(NoLimits.get_model(dmv)))
+        _, infos_v, cc_v = NoLimits.build_re_batch_infos(dmv, NamedTuple())
+        @test length(infos_v) == 1
+        bv = [0.1, 0.4, 0.3]
+        for i in 1:2
+            ηi = NoLimits.build_eta_individual(dmv, i, infos_v[1], bv, cc_v, θv)
+            lv = collect(ηi.η_year)
+            @test length(lv) == 2
+            @test NoLimits.re_logprior(dmv, i, θv, ηi) ≈ sum(logpdf.(Normal(0.0, 1.0), lv)) rtol = 1.0e-12
+            @test NoLimits.complete_data_loglikelihood(dmv, i, θv, ηi) ≈
+                NoLimits.conditional_loglikelihood(dmv, i, θv, ηi) + NoLimits.re_logprior(dmv, i, θv, ηi) rtol = 1.0e-12
+        end
         df = fx_re_df()
         perm = [4, 1, 6, 2, 5, 3]
         dfp = permute_relabel_ids(df, perm)
@@ -819,11 +918,15 @@ end
         _, infos, cc = NoLimits.build_re_batch_infos(dm, NamedTuple())
         cache = NoLimits.build_likelihood_cache(dm; force_saveat = true)
 
-        # ghq_marginal batch is a bit-identical cover of _ghq_batch_ll; pop is finite
+        # ghq_marginal batch is a bit-identical cover of _ghq_batch_ll with the inner solver
+        # of GHQuadrature() (#529); pop is finite
         @test NoLimits.ghq_marginal(
             dm, θ, infos[1]; level = 5, const_cache = cc, cache = cache
         ) ===
-            NoLimits._ghq_batch_ll(dm, infos[1], θ, cc, cache, 5)
+            NoLimits._ghq_batch_ll(
+            dm, infos[1], θ, cc, cache, 5;
+            inner = NoLimits._ghq_inner_kwargs(NoLimits.GHQuadrature(), dm)
+        )
         @test isfinite(NoLimits.ghq_marginal(dm, θ; level = 5))
 
         # Dict spellings of the NamedTuple-shaped options (#257). An integer group
@@ -1480,6 +1583,20 @@ end
         @test_throws r"likelihood_weights" compute_uq(rw; method = :wald, vcov = :hessian)
     end
 
+    # Per-batch GHQ pairs are unweighted; Σ w_b · pair is the weighted population pair.
+    ghq2 = NoLimits.GHQuadrature(level = 2)
+    _, infos_w, cc_w = NoLimits.build_re_batch_infos(dmw, NamedTuple())
+    vpop, gpop = og(ghq2, dmw, θ)
+    vsum, gsum = 0.0, zeros(length(gpop))
+    for info in infos_w
+        vb, gb = og(ghq2, dmw, θ, info; const_cache = cc_w)
+        wb = NoLimits.get_weights(dmw)[first(NoLimits.get_batch_individuals(info))]
+        vsum += wb * vb
+        gsum .+= wb .* collect(gb)
+    end
+    @test vsum ≈ vpop rtol = 1.0e-10
+    @test gsum ≈ collect(gpop) rtol = 1.0e-8
+
     # Weight 0 is removal, also for an individual whose log-likelihood is -Inf (#425).
     bad = df[df.ID .== 1, :]
     bad.ID .= maximum(df.ID) + 1
@@ -1529,6 +1646,11 @@ end
     vd, gd = og(NoLimits.MLE(), dmn_d, θn)
     @test vw ≈ vd rtol = 1.0e-12
     @test collect(gw) ≈ collect(gd) rtol = 1.0e-10
+    # Per-individual MLE pairs are unweighted; Σ w_i · pair is the population pair.
+    wn = NoLimits.get_weights(dmn_w)
+    pairs_n = [og(NoLimits.MLE(), dmn_w, θn, i) for i in eachindex(wn)]
+    @test sum(wn[i] * pairs_n[i][1] for i in eachindex(wn)) ≈ vw rtol = 1.0e-12
+    @test sum(wn[i] .* collect(pairs_n[i][2]) for i in eachindex(wn)) ≈ collect(gw) rtol = 1.0e-10
 
     # Wald: a weighted DataModel defaults to the sandwich. A constant weight c scales H by c
     # and the meat by c^2, so the sandwich equals the unweighted one.

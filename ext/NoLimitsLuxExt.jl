@@ -10,7 +10,7 @@ using Functors
 using Optimisers
 using Random: Xoshiro
 import NoLimits: NNParameters, _nn_model_fun, _nn_axes_template, _to_type, _value_type,
-    _check_nn_prior, Priorless
+    _check_nn_prior, Priorless, _check_param_length
 
 function NNParameters(
         chain::Lux.Chain; name::Symbol = :unnamed, function_name::Symbol,
@@ -99,16 +99,24 @@ struct _LuxModelFun{T, C, S, A, P}
     st::S
     axes::A
     plan::P
+    name::Symbol
+    fname::Symbol
+    n_par::Int
 end
 
 function _nn_model_fun(chain::Lux.Chain, p::NNParameters, ::Type{T}) where {T}
     st = Functors.fmap(y -> _to_type(T, y), _nn_states(chain))
     ps_axes = _nn_axes_template(p, T)
     plan = _nn_plan(only(ps_axes), 0)
-    return _LuxModelFun{T, typeof(chain), typeof(st), typeof(ps_axes), typeof(plan)}(chain, st, ps_axes, plan)
+    return _LuxModelFun{T, typeof(chain), typeof(st), typeof(ps_axes), typeof(plan)}(
+        chain, st, ps_axes, plan, p.name, p.function_name, length(p.value)
+    )
 end
 
-(f::_LuxModelFun)(x, θ) = _lux_forward(f, x, θ, promote_type(eltype(θ), _value_type(x)))
+function (f::_LuxModelFun)(x, θ)
+    _check_param_length("NN", f.name, f.fname, θ, f.n_par)
+    return _lux_forward(f, x, θ, promote_type(eltype(θ), _value_type(x)))
+end
 
 function _lux_forward(f::_LuxModelFun{T}, x, θ, ::Type{T}) where {T}
     ps = _nn_take(T, _nn_flat(θ), f.plan)

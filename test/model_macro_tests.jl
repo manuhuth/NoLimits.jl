@@ -7,6 +7,7 @@ using DataFrames
 const _NL404_FEATS = [0.1, 0.2]
 const _NL467_LOCAL_CALL = identity
 const _NL467_INITIAL_VALUE = 2.0
+const A533 = 50.0   # shares a state name in "Model macro validation"
 
 @testset "Model macro wiring (no DE)" begin
     model = @Model begin
@@ -77,6 +78,24 @@ const _NL467_INITIAL_VALUE = 2.0
     end
     @test NoLimits.get_helper_funs(local_helpers).add_local(1.0) == 2.0
 
+    # Long-form helper override; a replaced node depending on a new node; filtered
+    # generators in a helper and in @formulas.
+    ext = @Model model begin
+        @helpers begin
+            function add(x, y)
+                return x + y + 1.0
+            end
+            npos(v) = length(Float64[w for w in v if w > 0.5])
+        end
+        @formulas begin
+            s = 3a
+            lin = s + add1(0.0) + η
+            filt = sum(u * v for u in (1.0, 2.0), v in (a, 3.0) if u < 2.0) + npos([0.2, 0.7, 0.9])
+        end
+    end
+    all_ext = calculate_formulas_all(ext, θ, η, const_covariates_i, varying_covariates)
+    @test [all_ext.s, all_ext.lin, all_ext.filt] ≈ [3.0, 5.1, 6.0]
+
     @test_throws "Pass model values as arguments" @Model model begin
         @helpers begin
             add1(x) = x + a
@@ -120,6 +139,46 @@ end
 
     u0 = calculate_initial_state(model, θ, η, const_covariates_i)
     @test u0 == [θ.a + θ.b + 2.0 + _NL467_INITIAL_VALUE]
+    @test (@inferred NoLimits.calculate_prede(model, θ, η, const_covariates_i)).pre == θ.a + θ.b + 2.0
+
+    # A helper named like a NoLimits-visible function (`logistic`) is the one called in
+    # @randomEffects, @preDifferentialEquation, @DifferentialEquation and @initialDE.
+    m_h = @Model model begin
+        @helpers begin
+            logistic(v) = v + 1.0
+        end
+        @randomEffects begin
+            η = RandomEffect(Normal(logistic(a), 1.0); column = :ID)
+        end
+        @preDifferentialEquation begin
+            pre = logistic(a) + b + x.Age
+        end
+        @DifferentialEquation begin
+            D(x1) ~ -logistic(a) * x1 + pre
+        end
+        @initialDE begin
+            x1 = logistic(pre)
+        end
+        @formulas begin
+            y = x1(t) + η
+        end
+    end
+    m_h = set_solver_config(m_h; kwargs = (; abstol = 1.0e-10, reltol = 1.0e-10))
+    pre_h = NoLimits.calculate_prede(m_h, θ, ComponentArray(η = 0.3), const_covariates_i).pre
+    @test pre_h ≈ 3.3
+    @test calculate_initial_state(m_h, θ, ComponentArray(η = 0.3), const_covariates_i) ≈ [4.3]
+    dists_h = create_random_effect_distribution(m_h.random.random)(
+        θ, const_covariates_i, get_model_funs(m_h), get_helper_funs(m_h)
+    )
+    @test dists_h.η == Normal(1.2, 1.0)
+    df_h = DataFrame(ID = [1, 1], t = [0.0, 1.0], Age = [2.0, 2.0], obs = [4.0, 3.0])
+    dm_h = DataModel(m_h, df_h; primary_id = :ID, time_col = :t)
+    x1_h(tt) = pre_h / 1.2 + (4.3 - pre_h / 1.2) * exp(-1.2 * tt)
+    ll_ref = sum(logpdf(Normal(x1_h(tt) + 0.3, 1.0), yv) for (tt, yv) in zip(df_h.t, df_h.obs)) +
+        logpdf(Normal(1.2, 1.0), 0.3)
+    @test isapprox(
+        complete_data_loglikelihood(dm_h, 1, θ, ComponentArray(η = 0.3)), ll_ref; atol = 1.0e-6
+    )
     @test_throws "Unknown symbol missing_initial_value in initialDE." @Model model begin
         @initialDE begin
             x1 = missing_initial_value
@@ -479,6 +538,47 @@ end
             obs ~ Normal(eta, sig)
         end
     end
+
+    # A state name on these right-hand sides bound to the same-named caller global `A533` (#533).
+    @test_throws "@initialDE: the right-hand side of `B533` references the DE state A533" @Model begin
+        @fixedEffects begin
+            k = RealNumber(0.4; scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @DifferentialEquation begin
+            D(A533) ~ -k * A533
+            D(B533) ~ -k * B533
+        end
+        @initialDE begin
+            A533 = 2.0
+            B533 = A533 + 1.0
+        end
+        @formulas begin
+            obs ~ Normal(B533(t), 1.0)
+        end
+    end
+    @test_throws "@preDifferentialEquation: the right-hand side of `kk` references the DE state A533" @Model begin
+        @fixedEffects begin
+            k = RealNumber(0.4; scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @preDifferentialEquation begin
+            kk = k * A533 / 50
+        end
+        @DifferentialEquation begin
+            D(A533) ~ -kk * A533
+        end
+        @initialDE begin
+            A533 = 2.0
+        end
+        @formulas begin
+            obs ~ Normal(A533(t), 1.0)
+        end
+    end
 end
 
 @testset "Model macro rejects names and calls that fail at evaluation (F39)" begin
@@ -677,6 +777,59 @@ end
     end
 
     @test model isa Model
+
+    # A caller function named like one NoLimits sees (`norm`, `gamma`) is the caller's.
+    mod_f = Core.eval(
+        Main, :(
+            module $(gensym(:NLCallerFuns))
+            using NoLimits, Distributions
+            end
+        )
+    )
+    Core.eval(mod_f, :(norm(w) = w / 70))
+    Core.eval(mod_f, :(gamma(x) = 2x))
+    m_f = Core.eval(
+        mod_f, quote
+            @Model begin
+                @fixedEffects begin
+                    a = RealNumber(1.5)
+                    σ = RealNumber(0.5)
+                end
+                @covariates begin
+                    t = Covariate()
+                end
+                @randomEffects begin
+                    η = RandomEffect(Normal(gamma(a), 1.0); column = :ID)
+                end
+                @formulas begin
+                    y ~ Normal(a * norm(140.0) + η, σ)
+                end
+            end
+        end
+    )
+    θ_f = get_θ0_untransformed(m_f.fixed.fixed)
+    obs_f = calculate_formulas_obs(m_f, θ_f, ComponentArray(η = 0.4), NamedTuple(), (t = 0.0,))
+    @test mean(obs_f.y) ≈ 3.4
+    dists_f = create_random_effect_distribution(m_f.random.random)(
+        θ_f, NamedTuple(), get_model_funs(m_f), get_helper_funs(m_f)
+    )
+    @test mean(dists_f.η) ≈ 3.0
+    init_f = Core.eval(
+        mod_f, :(
+            @initialDE begin
+                x1 = a * norm(140.0)
+            end
+        )
+    )
+    NoLimits._validate_initialde_symbols(
+        init_f; fixed_names = [:a], re_names = Symbol[], prede_names = Symbol[],
+        const_cov_names = Symbol[], helper_names = Symbol[], model_fun_names = Symbol[]
+    )
+    u0_f = get_initialde_builder(init_f, [:x1])(
+        ComponentArray(a = 1.5), ComponentArray(NamedTuple()), NamedTuple(), NamedTuple(),
+        NamedTuple(), NamedTuple()
+    )
+    @test u0_f == [3.0]
     @test fixed === :outer_fixed
     @test random === :outer_random
     @test covariates === :outer_covariates
@@ -755,8 +908,11 @@ end
             @randomEffects begin
                 η = RandomEffect(Normal(0.0, 1.0); column = :ID)
             end
+            @preDifferentialEquation begin
+                k = a * exp(η)
+            end
             @DifferentialEquation begin
-                D(x1) ~ -a * exp(η) * x1
+                D(x1) ~ -k * x1
                 sig(t) = 2.0 * x1
             end
             @initialDE begin
