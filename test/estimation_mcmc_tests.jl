@@ -100,6 +100,13 @@ end
         a = vec(Array(ch[:a]))
         @test NoLimits.get_params(res; scale = :untransformed).a ≈ mean(a[(n + 1):end])
     end
+    # n_adapt does not reach HMCDA, so setting it warns (#559).
+    @test_logs (:warn, r"no effect on HMCDA") match_mode = :any fit_model(
+        dm, NoLimits.MCMC(;
+            sampler = HMCDA(20, 0.65, 0.3), turing_kwargs = (n_samples = 30, n_adapt = 5, progress = false)
+        );
+        rng = MersenneTwister(4)
+    )
 end
 
 @testset "MCMC basic (no RE)" begin
@@ -393,6 +400,28 @@ end
         w = RealNumber(0.3, prior = Normal(0.0, 1.0))
     end
     @test_logs NoLimits._warn_if_scaled_params(fe_ok)
+
+    # mcmc_refit warns about the source fit's lb/ub, not about the declared bounds (#562).
+    wb = NoLimits._warn_mcmc_refit_fit_bounds
+    fb = (lb, ub) -> NoLimits._fit_bounds_by_name(fe_ok, [:u, :v, :w], lb, ub, true, false)
+    lo_t, hi_t = NoLimits.get_bounds_transformed(fe_ok)
+    @test_logs wb(fe_ok, fb(collect(lo_t), collect(hi_t)), [:u, :v, :w])
+    @test_logs (:warn, r"bounds of w used by the source fit") wb(
+        fe_ok, fb(collect(lo_t), [1.0, Inf, 0.5]), [:u, :v, :w]
+    )
+    @test_logs (:warn, r"bounds of v used by the source fit") wb(
+        fe_ok, fb([0.0, log(0.2), -Inf], collect(hi_t)), [:u, :v, :w]
+    )
+    @test_logs wb(fe_ok, fb([0.0, -Inf, -Inf], collect(hi_t)), [:u, :v, :w])
+    @test_logs wb(fe_ok, fb(collect(lo_t), [1.0, Inf, 0.5]), [:u, :v])
+    @test_logs wb(fe_ok, nothing, [:u, :v, :w])
+
+    # End to end: an MLE with ub on b, refit with MH (#562).
+    dm = fx_nore_prior_dm()
+    @test_logs (:warn, r"bounds of b used by the source fit") match_mode = :any compute_uq(
+        fit_model(dm, NoLimits.MLE(; ub = (b = 0.5,))); method = :mcmc_refit, mcmc_sampler = MH(),
+        mcmc_turing_kwargs = (n_samples = 100, progress = false), rng = Xoshiro(3)
+    )
 end
 
 @testset "MCMC fixed-effects-only rejects all constants" begin

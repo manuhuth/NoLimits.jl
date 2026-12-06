@@ -98,7 +98,7 @@ When `n_samples` and `n_adapt` are not explicitly provided in `turing_kwargs`, N
 | `MH` | `2500` | `0` |
 | Other | `1000` | `0` |
 
-`NUTS` and `HMCDA` adapt their step size; static `HMC` and `MH` do not. `n_adapt` applies to `NUTS` only: NoLimits passes it to `Turing.sample` as `nadapts`, so the default of `500` also replaces the adaptation count of a sampler built as `NUTS(n_adapts, δ)`. To keep that count, set `n_adapt` (or `nadapts`) in `turing_kwargs`. `HMCDA` adapts for its own `n_adapts`, or for `nadapts` if given; `n_adapt` has no effect on it. With `NUTS`, `n_samples = 1` requires `n_adapt >= 1`.
+`NUTS` and `HMCDA` adapt their step size; static `HMC` and `MH` do not. `n_adapt` applies to `NUTS` only: NoLimits passes it to `Turing.sample` as `nadapts`, so the default of `500` also replaces the adaptation count of a sampler built as `NUTS(n_adapts, δ)`. To keep that count, set `n_adapt` (or `nadapts`) in `turing_kwargs`. `HMCDA` adapts for its own `n_adapts`, or for `nadapts` if given; `n_adapt` has no effect on it, and setting it with `HMCDA` raises a warning. With `NUTS`, `n_samples = 1` requires `n_adapt >= 1`.
 
 Turing discards the adaptation iterations by default. If they are kept (`discard_adapt = false`, or `discard_initial` smaller than the adaptation count), NoLimits records how many rows of each returned chain were drawn during adaptation, after `thinning`, and posterior means, chain-based UQ and summaries skip those rows.
 

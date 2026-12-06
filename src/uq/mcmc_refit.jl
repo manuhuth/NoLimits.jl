@@ -86,6 +86,50 @@ function _check_mcmc_refit_start(
     return nothing
 end
 
+# The refit samples the prior and does not see the box the source fit searched
+# (`fit_bounds`, #507). Warn, as for declared bounds (#495), on the sides that `lb`/`ub`
+# or `ignore_model_bounds` changed and beyond which the prior has mass (#562).
+function _warn_mcmc_refit_fit_bounds(fe::FixedEffects, fit_bounds, names)
+    fit_bounds === nothing && return nothing
+    lower_t, upper_t = get_bounds_transformed(fe)
+    priors = get_priors(fe)
+    for spec in get_transforms(fe).forward.specs
+        n, k = spec.name, spec.kind
+        n in names || continue
+        (k === :identity || k === :log || k === :elementwise || _is_logit_scale(k)) || continue
+        haskey(priors, n) || continue
+        pr = getfield(priors, n)
+        pr isa Priorless && continue
+        lo_t, hi_t = getproperty(fit_bounds.lb, n), getproperty(fit_bounds.ub, n)
+        kinds = k === :elementwise ? spec.mask : Ref(k)
+        # Unchanged sides are the declared ones, which the refit already warns about;
+        # an infinite side is no box (the scale domain has its own warning).
+        lo = ifelse.((lo_t .== getproperty(lower_t, n)) .| isinf.(lo_t), -Inf, _scalar_inverse.(kinds, lo_t))
+        hi = ifelse.((hi_t .== getproperty(upper_t, n)) .| isinf.(hi_t), Inf, _scalar_inverse.(kinds, hi_t))
+        (any(isfinite, lo) || any(isfinite, hi)) || continue
+        _prior_exceeds_bounds(pr, lo, hi) &&
+            @warn "mcmc_refit ignores the bounds of $(n) used by the source fit (lower = $(lo), upper = $(hi)): sampling uses its prior, whose support extends beyond them, so the interval can leave the fitted domain. Use a prior restricted to the bounds, e.g. truncated(prior, lower, upper)."
+    end
+    return nothing
+end
+
+# The source fit's box by name on the transformed scale. Methods that do not store
+# `fit_bounds` are resolved from their `lb`/`ub` as the profile does.
+function _mcmc_refit_source_bounds(res::FitResult, fe::FixedEffects, free_names)
+    fb = _fit_kw(res, :fit_bounds, nothing)
+    fb === nothing || return fb
+    lower_t, upper_t = get_bounds_transformed(fe)
+    names = collect(free_names)
+    lb, ub = _profile_effective_bounds(
+        fe, get_method(res), names,
+        _coords_on_transformed_layout(fe, lower_t, names; natural = false),
+        _coords_on_transformed_layout(fe, upper_t, names; natural = false);
+        fit_constants = _fit_kw(res, :constants, NamedTuple())
+    )
+    ax = getaxes(_ca_subset(lower_t, names))
+    return (; lb = ComponentArray(lb, ax), ub = ComponentArray(ub, ax))
+end
+
 function _compute_uq_mcmc_refit(
         res::FitResult;
         level::Float64,
@@ -127,6 +171,7 @@ function _compute_uq_mcmc_refit(
     _validate_mcmc_refit_priors(fe, sampled_fixed_names)
     haskey(mcmc_fit_kwargs, :theta_0_untransformed) ||
         _check_mcmc_refit_start(dm, θ_hat_u, sampled_fixed_names)
+    _warn_mcmc_refit_fit_bounds(fe, _mcmc_refit_source_bounds(res, fe, free_names), sampled_fixed_names)
 
     if isempty(sampled_fixed_names) && isempty(get_re_names(get_random(get_model(dm))))
         error("mcmc_refit requires at least one sampled parameter. With current constants/calculate_se settings there are no sampled fixed or random effects.")

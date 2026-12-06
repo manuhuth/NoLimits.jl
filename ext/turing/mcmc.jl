@@ -584,6 +584,9 @@ function NoLimits._mcmc_fit_impl(
     sampler_defaults = _mcmc_sampler_defaults(sampler)
     n_samples = get(method.turing_kwargs, :n_samples, sampler_defaults.n_samples)
     n_adapt = get(method.turing_kwargs, :n_adapt, sampler_defaults.n_adapt)
+    # HMCDA keeps its own adaptation count; only `nadapts` overrides it (#559).
+    sampler isa HMCDA && haskey(method.turing_kwargs, :n_adapt) &&
+        @warn "MCMC: turing_kwargs.n_adapt has no effect on HMCDA, which adapts for its own n_adapts = $(sampler.n_adapts). Set the count in the sampler, HMCDA(n_adapts, δ, λ), or pass nadapts in turing_kwargs."
     # Several chains go through Turing's multi-chain method (#495).
     n_chains = Int(get(method.turing_kwargs, :n_chains, get(method.turing_kwargs, :nchains, 1)))
     parallel = get(method.turing_kwargs, :parallel, MCMCSerial())
