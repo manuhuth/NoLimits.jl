@@ -1059,6 +1059,23 @@ end
     # compute_uq tests the matrix again: without the penalty it is indefinite here
     u_nopen = @test_logs (:warn, r"Louis information unavailable") match_mode = :any compute_uq(r_pen; penalty = NamedTuple(), serialization = ser)
     @test get_uq_diagnostics(u_nopen).approximation_method == :focei
+    # a positive definite Louis matrix with a large Monte Carlo error at a point where the
+    # marginal Hessian is indefinite (r_pen without its penalty): compute_uq keeps the Louis
+    # information and warns instead of falling back (#584)
+    A_fake = ForwardDiff.hessian(negll, x)
+    segs = cat((A_fake .* (1 + 0.9 * (-1)^j) for j in 1:10)...; dims = 3)
+    rp = NoLimits.get_result(r_pen)
+    lou_f = merge(NoLimits.get_notes(r_pen).louis, (; A = A_fake, A_segments = segs))
+    r_fake = NoLimits.FitResult(
+        NoLimits.get_method(r_pen),
+        NoLimits.MCEMResult(rp.solution, rp.objective, rp.iterations, rp.raw, merge(NoLimits.get_notes(r_pen), (; louis = lou_f)), rp.eb_modes),
+        NoLimits.get_summary(r_pen), NoLimits.get_diagnostics(r_pen), NoLimits.get_data_model(r_pen),
+        NoLimits.get_fit_args(r_pen), NoLimits.get_fit_kwargs(r_pen)
+    )
+    u_fake = @test_logs (:warn, r"marginal Hessian is not positive definite at the estimate, so Wald UQ keeps the Louis information") match_mode = :any compute_uq(r_fake; penalty = NamedTuple(), serialization = ser)
+    @test get_uq_diagnostics(u_fake).approximation_method == :louis
+    @test maximum(get_uq_diagnostics(u_fake).louis_se_mc_rel) > NoLimits._LOUIS_MC_RTOL
+    @test se(u_fake) ≈ sqrt.(diag(inv(A_fake)))
 
     # louis = :online: a fit that never reaches the decreasing-step
     # phase stores no information, and compute_uq falls back with a warning.
@@ -1071,14 +1088,15 @@ end
     @test NoLimits.get_notes(r_loop).louis.se_mc_rel === nothing   # :online is not segmented
     @test all(isapprox.(se(compute_uq(r_loop; serialization = ser)), se_exact(r_loop); rtol = 0.25))
     # weakly identified ω (2 observations per subject, small ω) and few draws: compute_uq
-    # warns about the Monte Carlo error of the Louis SEs
+    # falls back to the marginal Hessian, with a warning naming the Monte Carlo error
     rng_w = Random.Xoshiro(11)
     ηw = 0.2 .* randn(rng_w, n)
     dfw = DataFrame(ID = repeat(1:n, inner = 2), t = repeat(0.0:1.0, n), y = [1.0 + ηw[i] + 0.5 * randn(rng_w) for i in repeat(1:n, inner = 2)])
     dm_w = DataModel(model, dfw; primary_id = :ID, time_col = :t)
     r_few = fit_model(dm_w, NoLimits.MCEM(; progress = false, louis_draws = 50); rng = Random.Xoshiro(2), serialization = ser)
     @test maximum(NoLimits.get_notes(r_few).louis.se_mc_rel) > NoLimits._LOUIS_MC_RTOL
-    @test_logs (:warn, r"relative Monte Carlo error above 10 %") match_mode = :any compute_uq(r_few; serialization = ser)
+    u_few = @test_logs (:warn, r"relative Monte Carlo error above 10 %.*uses the FOCEI/Laplace marginal Hessian instead") match_mode = :any compute_uq(r_few; serialization = ser)
+    @test get_uq_diagnostics(u_few).approximation_method == :focei
     # no free parameter in the RE distribution (ω fixed): the RE part of the kernel is empty
     r_fixω = fit_model(
         dm, NoLimits.MCEM(; progress = false); constants = (; ω = 0.7),

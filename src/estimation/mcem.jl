@@ -337,8 +337,9 @@ marginal likelihood that `Laplace`/`FOCEI`/`GHQuadrature` maximize.
   Louis draws no random numbers from the fit's streams, so the estimates are bitwise
   identical for every value. No information is stored under `MiniBatch`.
   `get_notes(res).louis` also stores a batch-means estimate of the Monte Carlo error of
-  the Louis standard errors (`se_mc`, `se_mc_rel`), and `compute_uq` warns when a relative
-  error exceeds 10 %; it is large for the SD of a random effect with few levels.
+  the Louis standard errors (`se_mc`, `se_mc_rel`); when a relative error exceeds 10 %,
+  `compute_uq` warns and falls back to the marginal Hessian. The error is large for the SD
+  of a random effect with few levels.
 - `louis_draws::Int = 500`: draws per batch for `louis = :posterior`.
 """
 struct MCEM{O, K, A, ES, EO, EB, ER, L, U, US, RV, RC, RM} <: FittingMethod
