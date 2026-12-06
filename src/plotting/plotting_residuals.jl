@@ -986,7 +986,8 @@ the grouping, time and event columns of the original fit, or as a ready-made
 `observable` (outcome name), `y` (the observed value of that row, as in the `y` column of
 [`get_residuals`](@ref); `missing` where `newdata` has no observation) and `prediction`
 (the predicted response), so predictions and data can be plotted from one table without
-a join. For a multivariate outcome each `y` and `prediction` cell is a vector with one
+a join. Rows are grouped by individual in the order of the rebuilt `DataModel`, not in
+the row order of `newdata`; match them to `newdata` on `id` and `time`. For a multivariate outcome each `y` and `prediction` cell is a vector with one
 entry per outcome component. Extra keyword arguments are forwarded to
 [`get_residuals`](@ref).
 
