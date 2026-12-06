@@ -491,6 +491,9 @@ end
             a = RealNumber(0.2)
             σ = RealNumber(0.3, scale = :log)
         end
+        @covariates begin
+            t = Covariate()
+        end
         @formulas begin
             y ~ Normal(a, σ)
         end
