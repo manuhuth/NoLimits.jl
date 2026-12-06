@@ -2456,8 +2456,13 @@ end
 function _model_signature(m::Model)
     src = get_source(m)
     src === nothing && return _nl_model_show_line(m)
-    return string(map(x -> x isa Expr ? Base.remove_linenums!(copy(x)) : x, src))
+    return string(map(_strip_linenums, src))
 end
+
+# Source without line numbers (also those of macro calls): a model defined elsewhere matches.
+_strip_linenums(x) = x
+_strip_linenums(::LineNumberNode) = nothing
+_strip_linenums(ex::Expr) = Expr(ex.head, map(_strip_linenums, ex.args)...)
 
 # Element-wise: `hash(::AbstractArray)` samples long arrays.
 function _hash_elements(c, h::UInt)

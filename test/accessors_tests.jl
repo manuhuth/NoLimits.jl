@@ -289,6 +289,8 @@ end
     @test fp(fx_re_model(); likelihood_weights = :v) != fp(fx_re_model())
     @test fp(fx_re_model(); weights = :v) != fp(fx_re_model())
     @test fp(fx_re_prior_model()) != fp(fx_re_model())
+    mc(l) = Expr(:block, LineNumberNode(l, :f), Expr(:macrocall, Symbol("@m"), LineNumberNode(l + 1, :f), :x))
+    @test NL._strip_linenums(mc(1)) == NL._strip_linenums(mc(7))
     η_ref = NL.get_random_effects(NL.reestimate_ebes(dm2, nostore)).η[!, :η_1]
     @test isapprox(NL.get_random_effects(dm2, nostore).η[!, :η_1], η_ref; atol = 1.0e-6)
     @test NL.get_loglikelihood(dm2, nostore) ≈ NL.get_loglikelihood(NL.reestimate_ebes(dm2, nostore)) atol = 1.0e-6
