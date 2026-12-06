@@ -754,6 +754,17 @@ end
     # Mismatched label count is an error.
     @test_throws ErrorException compare_parameters(fit1, fit2; labels = ["only one"])
 
+    # One fit is supported; bad labels and mixed arguments raise ArgumentError (#545).
+    c_one = compare_parameters(fit1; labels = "A")
+    @test c_one.labels == ["A"] && size(c_one.estimates, 2) == 1
+    @test_throws ArgumentError compare_parameters(fit1, fit2; labels = "ab")
+    @test_throws ArgumentError compare_parameters(fit1, fit2; labels = ["x", "x"])
+    @test_throws ArgumentError compare_parameters(fit1, fit2; labels = [:x, "x"])
+    @test_throws ArgumentError compare_parameters(fit1, fit2; labels = [nothing, "x"])
+    @test_throws ArgumentError compare_parameters("x" => fit1, "x" => fit2)
+    @test_throws ArgumentError compare_parameters(fit1, "y" => fit2)
+    @test_throws ArgumentError compare_parameters("x" => fit1, "y" => fit2; labels = ["p", "q"])
+
     # Rendered table shows the title, labels, parameter names, and "-" for absences.
     txt = sprint(show, MIME"text/plain"(), c)
     @test occursin("ParameterComparison", txt)

@@ -91,9 +91,7 @@ function plot_observation_distributions(
         θ_draws, η_draws, _ = _posterior_drawn_params(
             res, dm, constants_re_use, NamedTuple(), mcmc_draws, rng
         )
-        mcmc_quantiles = sort(Float64.(collect(mcmc_quantiles)))
-        (length(mcmc_quantiles) >= 2 && all(0 .<= mcmc_quantiles .<= 100)) ||
-            error("mcmc_quantiles must be in [0,100] with length >= 2.")
+        mcmc_quantiles = _sorted_percent_levels(mcmc_quantiles, "mcmc_quantiles")
     end
 
     for i in inds

@@ -242,6 +242,10 @@ end
     @test_throws ErrorException plot_vpc(_PLOT_RES_MLE; n_simulations = 6, n_sim = 5)
     @test_throws ErrorException plot_vpc(_PLOT_RES_MLE; percentiles = [50])
     @test_throws ErrorException plot_vpc(_PLOT_RES_MLE; percentiles = [-5, 50, 95])
+    # Duplicate percentiles are rejected (#545).
+    @test_throws ErrorException plot_vpc(_PLOT_RES_MLE; percentiles = [5, 5])
+    @test_throws ErrorException plot_vpc(_PLOT_RES_MLE; percentiles = [50, 50])
+    @test_throws ErrorException plot_vpc(_PLOT_RES_MLE; percentiles = [5, 95, 95])
     @test_throws ErrorException plot_vpc(_PLOT_RES_MLE; n_bins = 0)
     @test_throws ErrorException plot_vpc(_PLOT_RES_MLE; obs_percentiles_method = :invalid)
     @test_throws ErrorException plot_vpc(_PLOT_RES_MLE; obs_percentiles_mode = :invalid)

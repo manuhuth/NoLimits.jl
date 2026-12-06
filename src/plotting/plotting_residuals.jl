@@ -587,9 +587,7 @@ function get_residuals(
     residual_list = _validate_residual_metrics(residuals)
     obs_list = _resolve_residual_observables(dm, observables)
     inds = _resolve_individuals(dm, individuals_idx; default_all = true)
-    qvec = sort(Float64.(collect(mcmc_quantiles)))
-    (length(qvec) >= 2 && all(0 .<= qvec .<= 100)) ||
-        error("mcmc_quantiles must be in [0,100] with length >= 2.")
+    qvec = _sorted_percent_levels(mcmc_quantiles, "mcmc_quantiles")
     qlo = qvec[1] / 100
     qhi = qvec[end] / 100
 

@@ -123,6 +123,14 @@ function _check_unit_interval(v, name::AbstractString)
     return nothing
 end
 
+# Sorted percentiles for VPC bands and MCMC quantile bands; duplicates are rejected (#545).
+function _sorted_percent_levels(v, name::AbstractString)
+    q = sort(Float64.(collect(v)))
+    (length(q) >= 2 && allunique(q) && all(0 .<= q .<= 100)) ||
+        error("$(name) must be at least two distinct values in [0,100]; got $(v).")
+    return q
+end
+
 # Smallest default share of `base_subplot_width/height` a panel gets: the MAX_FIGURE_*
 # caps must not squeeze many rows/columns into unreadable strips (e.g. 50 individuals at
 # `ncols = 1` gave 2400 / 50 = 48 px per panel including its title).
