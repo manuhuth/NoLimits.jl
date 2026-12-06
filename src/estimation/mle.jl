@@ -117,8 +117,10 @@ _ad_serialization(adtype, serialization) =
     EnsembleSerial()
 
 # Bare `AutoEnzyme()` gets runtime activity (and `Duplicated` where the objective captures
-# mutable caches); the conversion lives in NoLimitsEnzymeCoreExt (#432).
-function _normalize_adtype(adtype; duplicated::Bool = false)
+# mutable caches); the conversion lives in NoLimitsEnzymeCoreExt (#432). `differentiates =
+# false` marks methods that never differentiate with `adtype` (Laplace, FOCEI) or reject
+# `AutoEnzyme()` at fit time with their own message (GHQuadrature, numeric SAEM M-step).
+function _normalize_adtype(adtype; duplicated::Bool = false, differentiates::Bool = true)
     adtype isa Optimization.AbstractADType || throw(
         ArgumentError(
             "adtype must be an ADTypes backend such as Optimization.AutoForwardDiff(); got $(repr(adtype))."
@@ -126,8 +128,14 @@ function _normalize_adtype(adtype; duplicated::Bool = false)
     )
     return adtype
 end
-function _normalize_adtype(adtype::Optimization.AutoEnzyme; duplicated::Bool = false)
+function _normalize_adtype(adtype::Optimization.AutoEnzyme; duplicated::Bool = false, differentiates::Bool = true)
     _require_ext(:NoLimitsEnzymeCoreExt, :Enzyme, "`adtype = AutoEnzyme()`")
+    # EnzymeCore (the trigger above) is loaded by other dependencies; the gradient needs the
+    # DifferentiationInterface backend, which only Enzyme itself loads (#548).
+    differentiates && _require_ext(
+        :DifferentiationInterfaceEnzymeExt, :Enzyme, "`adtype = AutoEnzyme()`";
+        mod = Optimization.OptimizationBase.DifferentiationInterface
+    )
     return _normalize_enzyme_adtype(adtype, duplicated)
 end
 function _normalize_enzyme_adtype end

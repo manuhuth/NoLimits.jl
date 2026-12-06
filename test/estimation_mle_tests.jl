@@ -476,6 +476,20 @@ end
     @test_throws ErrorException rb(nothing, nothing; opt = OptimizationNLopt.NLopt.GN_DIRECT())
     @test_throws ArgumentError NoLimits.MLE(adtype = :forward)
 
+    # #548: EnzymeCore is loaded by dependencies, Enzyme is not. Methods that differentiate
+    # with `AutoEnzyme()` must name Enzyme.jl; Laplace/FOCEI never use `adtype` and still build.
+    script = """
+    using NoLimits
+    AE = NoLimits.Optimization.AutoEnzyme
+    msg(f) = try f(); "built" catch e; sprint(showerror, e) end
+    println(occursin("requires Enzyme.jl", msg(() -> NoLimits.MLE(adtype = AE()))))
+    println(occursin("requires Enzyme.jl", msg(() -> NoLimits.MCEM(adtype = AE()))))
+    println(msg(() -> NoLimits.Laplace(adtype = AE())) == "built")
+    println(msg(() -> NoLimits.FOCEI(adtype = AE())) == "built")
+    """
+    out = readchomp(`$(Base.julia_cmd()) --startup-file=no --project=$(Base.active_project()) -e $script`)
+    @test split(strip(out), '\n')[(end - 3):end] == ["true", "true", "true", "true"]
+
     # a start exactly on a one-sided bound gave ±Inf estimates through Fminbox
     for (lb, ub) in (((; a = 0.2), nothing), (nothing, (; a = 0.2)))
         r = fit_model(dm, NoLimits.MLE(lb = lb, ub = ub))

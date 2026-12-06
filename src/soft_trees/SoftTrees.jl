@@ -21,7 +21,7 @@ to both inputs and parameters.
 
 # Arguments
 - `input_dim::Int`: number of input features (must be > 0).
-- `depth::Int`: number of tree levels (must be > 0).
+- `depth::Int`: number of tree levels (between 1 and 20).
 - `n_output::Int`: number of output values per evaluation (must be > 0).
 """
 struct SoftTree
@@ -32,6 +32,9 @@ struct SoftTree
         input_dim > 0 ||
             error("Invalid input_dim. Expected input_dim > 0; got $(input_dim).")
         depth > 0 || error("Invalid depth. Expected depth > 0; got $(depth).")
+        # 2^20 leaves already means millions of parameters; deeper trees exhaust memory and
+        # 2^depth overflows Int from depth 63.
+        depth <= 20 || throw(ArgumentError("Invalid depth. Expected depth <= 20; got $(depth)."))
         n_output > 0 || error("Invalid n_output. Expected n_output > 0; got $(n_output).")
         return new(input_dim, depth, n_output)
     end

@@ -764,6 +764,10 @@ function NPFParameter(
     if !isnothing(weights)
         length(weights) == length(flat) ||
             error("Provided weights length ($(length(weights))) does not match expected flat parameter length ($(length(flat))) for parameter $(name).")
+        let bad = findfirst(!isfinite, weights)
+            bad === nothing ||
+                error("Invalid weights for parameter $(name) at index $(bad). Expected finite numbers; got $(weights[bad]).")
+        end
         v = T.(weights)
     else
         v = T.(flat)
@@ -863,7 +867,7 @@ the tree is called as `function_name(x, θ_slice)`.
 
 # Arguments
 - `input_dim::Integer`: number of input features.
-- `depth::Integer`: depth of the tree (number of internal split levels).
+- `depth::Integer`: depth of the tree (number of internal split levels, between 1 and 20).
 
 # Keyword Arguments
 - `name::Symbol = :unnamed`: parameter name (injected automatically by `@fixedEffects`).

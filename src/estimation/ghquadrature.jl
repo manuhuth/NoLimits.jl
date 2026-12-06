@@ -194,7 +194,7 @@ function GHQuadrature(;
     optim_kwargs === nothing &&
         (optim_kwargs = _outer_default_optim_kwargs(optimizer, NamedTuple()))
     return GHQuadrature(
-        level, optimizer, _optim_kwargs_nt("GHQuadrature", optim_kwargs), _normalize_adtype(adtype), inner, ms, lb, ub,
+        level, optimizer, _optim_kwargs_nt("GHQuadrature", optim_kwargs), _normalize_adtype(adtype; differentiates = false), inner, ms, lb, ub,
         ignore_model_bounds, precondition, :all
     )
 end
