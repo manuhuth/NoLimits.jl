@@ -169,7 +169,7 @@ Monte Carlo approximation of the Q-function.
   - `Function` — user-supplied function with signature
     `(θ, batch_info, re_dists, rng, n_samples) -> (samples::Matrix, log_qs::Vector)`.
 - `adapt::Bool = true`: update Gaussian proposal blocks after each IS iteration.
-- `ramp::Bool = true`: grow the number of draws linearly from `max(20, n_samples ÷ 10)` at
+- `ramp::Bool = true`: grow the number of draws linearly from `min(n_samples, max(20, n_samples ÷ 10))` at
   the first iteration to `n_samples` at half of `maxiters` (full size afterwards), as in
   MCEM practice (Wei & Tanner 1990; Booth & Hobert 1999): early iterations far from the
   optimum need no precise E-step. The convergence test only stops at the full size.

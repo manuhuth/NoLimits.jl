@@ -1766,7 +1766,7 @@ function _mcem_estep_init(dm::DataModel, θ::ComponentArray, method::MCEM, rng::
         cache1 = cache1, batch_infos = batch_infos, re_names = re_names, re_types = re_types,
         samples_by_batch = Vector{Matrix{Float64}}(undef, nb),
         weights_store = Vector{Union{Nothing, Vector{Float64}}}(nothing, nb),
-        ess_store = fill(NaN, nb), batches_buf = Int[],
+        ess_store = fill(NaN, nb), batches_buf = Int[], ramp_full = true,
     )
 end
 
@@ -1782,6 +1782,11 @@ call (reproduces the fit's prior-mean seeding); thread the returned `new_state` 
 next call so warm-start / IS-proposal adaptation / per-batch RNGs persist across iterations.
 `constants_re` is fixed by the first call; a later call may omit it, and a different one is an
 `ArgumentError`.
+
+With `MCEM_IS(ramp = true)` the number of draws per batch follows the fit's ramp, which
+depends on `state.iter` and the method's `maxiters`. `new_state.ramp_full` is `false` while that
+number is below `n_samples`; the fit does not stop on its convergence test in such an
+iteration, and a driver should not either. It is `true` for MCMC E-steps.
 
 Returns the per-batch posterior draws (feed directly to [`mcem_q_objective_and_gradient`](@ref))
 and the updated state. Draws are deterministic in the per-batch RNGs, so a fixed `rng` on the
@@ -1807,6 +1812,7 @@ function mcem_e_step(
     # Force a full refresh on iter 1 and on the MCMC-warmup -> IS switch (matches the fit).
     sched = st.prev_use_mcmc === use_mcmc ? method.update_schedule : :all
     updated = copy(_schedule_batches!(st.batches_buf, sched, nb, iter, rng))
+    ramp_full = true
 
     if use_mcmc
         mcmc_es = _mcmc_e_step(method.e_step)
@@ -1837,11 +1843,13 @@ function mcem_e_step(
         end
     else
         is_es = method.e_step
+        n_iter = is_es.ramp ? _mcem_is_ramp(iter, is_es.n_samples, method.em.maxiters) : is_es.n_samples
+        ramp_full = n_iter == is_es.n_samples
         for bi in updated
             info = batch_infos[bi]
             samps, log_ws, ess = _is_sample_batch(
                 dm_s, info, θ, st.const_cache, st.cache1, st.batch_rngs[bi],
-                st.re_names, st.re_types, is_es, st.proposal_blocks[bi]
+                st.re_names, st.re_types, is_es, st.proposal_blocks[bi]; n_samples = n_iter
             )
             st.samples_by_batch[bi] = samps
             st.weights_store[bi] = log_ws
@@ -1861,7 +1869,7 @@ function mcem_e_step(
             draws[bi] = RandomEffectPosteriorSample(S_bi, st.weights_store[bi], st.ess_store[bi], :importance)
         end
     end
-    new_state = merge(st, (iter = iter + 1, prev_use_mcmc = use_mcmc))
+    new_state = merge(st, (iter = iter + 1, prev_use_mcmc = use_mcmc, ramp_full = ramp_full))
     return draws, new_state
 end
 
@@ -1930,6 +1938,11 @@ function _saem_draws_to_chains(draws::AbstractVector{<:RandomEffectPosteriorSamp
         c > 0 && (S = S == 0 ? c : min(S, c))
     end
     S == 0 && error("saem_sufficient_statistics: draws contain no samples.")
+    any(d -> get_log_weights(d) !== nothing, draws) && throw(
+        ArgumentError(
+            "saem_sufficient_statistics: the draws carry importance weights, which the SAEM statistics do not use. Pass equally weighted draws: `sample_random_effect_draws(...; method = :mcmc)` or `mcem_e_step` with an `MCEM_MCMC` E-step."
+        )
+    )
     b_chains = Vector{Vector{Vector{Float64}}}(undef, nb)
     for bi in 1:nb
         m = get_draws(draws[bi])
@@ -1967,7 +1980,8 @@ end
     saem_sufficient_statistics(dm, θ, draws, idx; ...) -> stats
 
 Per-subject-additive SAEM sufficient statistics at natural-scale `θ` and FIXED posterior
-`draws` (`Vector{RandomEffectPosteriorSample}`, one per batch, e.g. from [`mcem_e_step`]).
+`draws` (`Vector{RandomEffectPosteriorSample}`, one per batch, e.g. from [`mcem_e_step`] with
+an `MCEM_MCMC` E-step).
 Reuses the fit's `_saem_builtin_collect_current_stats`, so the population form (all batches)
 is bit-identical to the SAEM fit's per-iteration current statistics and plugs straight into
 [`saem_closed_form_mstep`].
@@ -1988,7 +2002,9 @@ Federated aggregation: `outcome`/`hmm` fields are plain sums (add directly acros
 `re` moments are additive after de-normalizing (`Σx = mean*n`, `Σxx' = second*n`), summing,
 then re-dividing by the pooled `n`. The `idx` form returns batch `idx`'s contribution; summed
 this way over batches it equals the population form (the per-subject seam for DP / federation).
-Draws are treated as equally-weighted MCMC draws, matching the SAEM MH sampler.
+Draws must be equally weighted, as the SAEM MH sampler's are: draws with importance weights
+(`sample_random_effect_draws` with its default `method = :importance`, or `mcem_e_step` with
+`MCEM_IS`) raise an `ArgumentError`.
 Pass the fit's fixed-effect `constants` (as to [`saem_closed_form_mstep`]) so that a random
 effect whose mean is fixed by them gets its moments about that known mean, as in the fit.
 With batch weights ([`get_weights`](@ref)) every contribution is multiplied by its
