@@ -957,7 +957,9 @@ Predict the response on new data from a fitted model. The fixed effects are take
 from `res`; how the random effects are chosen is controlled by `re_mode`:
 
 - `:population` (default): random effects at their prior mean (the typical-subject
-  "PRED"), so the predictions apply to previously unseen subjects. For an MCMC/VI fit
+  "PRED"), so the predictions apply to previously unseen subjects. The prior mean is the
+  value `complete_data_loglikelihood(eta = :mean)` uses: a fixed Gauss-Hermite quadrature
+  for `LogitNormal` and `MvLogitNormal`. For an MCMC/VI fit
   the fixed effects are integrated over `marginal_draws` posterior draws rather than
   plugged in at their posterior mean.
 - `:ebe`: reuse the empirical-Bayes estimates from the fit (the individual "IPRED").

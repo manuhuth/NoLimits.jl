@@ -1776,12 +1776,28 @@ end
     @test all(b -> length(b) == 2 && abs(sum(b) - 1) < 1.0e-12, res.result.eb_modes)
     re = get_random_effects(res)
     @test nrow(re.η) == 6
-    # `MvLogitNormal` has no `mean`: the population value is the Monte Carlo mean of
+    # `MvLogitNormal` has no `mean`: the population value is the quadrature mean of
     # `predict(re_mode = :population)`, on the simplex, not zeros (#592).
-    pop = NoLimits._mc_mean(MvLogitNormal([θ̂.m], Diagonal([θ̂.s^2])), 2)
+    pop = NoLimits._foce_re_mean(MvLogitNormal([θ̂.m], Diagonal([θ̂.s^2])))
+    pop_ref = sum(w * logistic(θ̂.m + θ̂.s * x) * pdf(Normal(), x) for (x, w) in zip(-12:0.001:12, Iterators.repeated(0.001)))
+    @test pop ≈ [pop_ref, 1 - pop_ref] rtol = 1.0e-8
+    @test NoLimits._default_random_effects_from_dm(dm_ln, NamedTuple(), θ̂)[1].η == pop
     dm_ln2 = DataModel(model_ln, df; primary_id = :ID, time_col = :t)
     r2 = NoLimits.reestimate_ebes(dm_ln2, res; individuals = ["i3"])
     rows = [collect(r[2:end]) for r in eachrow(get_random_effects(dm_ln2, r2).η) if string(r[1]) != "i3"]
     @test length(rows) == 5 && all(r -> r ≈ pop, rows)
-    @test isfinite(NoLimits.complete_data_loglikelihood(dm_ln, θ̂; eta = :mean))
+    cdll_ln(x) = NoLimits.complete_data_loglikelihood(dm_ln, ComponentArray(x, getaxes(θ̂)); eta = :mean)
+    x̂ = collect(θ̂)
+    @test isfinite(cdll_ln(x̂))
+    @test ForwardDiff.gradient(cdll_ln, x̂) ≈ FiniteDifferences.grad(FiniteDifferences.central_fdm(5, 1), cdll_ln, x̂)[1] rtol = 1.0e-6
+    # Two Gaussian coordinates, wide dense covariance: tensor rule against a fine Riemann sum.
+    μ2, Σ2 = [0.3, -0.2], [4.0 1.2; 1.2 2.25]
+    L2 = cholesky(Σ2).L
+    grid = -9:0.01:9
+    ref2 = zeros(3)
+    for z1 in grid, z2 in grid
+        u = μ2 .+ L2 * [z1, z2]
+        ref2 .+= (pdf(Normal(), z1) * pdf(Normal(), z2) * 1.0e-4) .* (exp.([u; 0.0]) ./ sum(exp.([u; 0.0])))
+    end
+    @test NoLimits._foce_re_mean(MvLogitNormal(μ2, Σ2)) ≈ ref2 rtol = 1.0e-6
 end

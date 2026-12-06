@@ -4050,11 +4050,11 @@ function _cdll_terms(
         elseif eta isa NamedTuple
             return getproperty(getproperty(eta, rn), Symbol(string(levval)))
         elseif eta === :mean
-            dist = level_dist[ri][li]
-            return _re_value_in_support(
-                rn, dist,
-                _re_mean_or_zero(dist, get_dims(re_cache)[ri], get_is_scalar(re_cache)[ri])
-            )
+            # The value of `predict(re_mode = :population)`, Dual-typed under AD (#592).
+            dim = get_dims(re_cache)[ri]
+            m = _re_population_mean(rn, level_dist[ri][li], dim)
+            (get_is_scalar(re_cache)[ri] || dim == 1) || return collect(m)
+            return m isa AbstractVector ? first(m) : m
         else # :ebe
             return ebe_map[ri][Symbol(string(levval))]
         end
@@ -4111,8 +4111,10 @@ log-likelihood, not the random-effect prior.
 `eta` supplies the random-effect values to plug in:
 - a `NamedTuple` keyed by random-effect name, then by grouping-level id, e.g.
   `(; η = (; s1 = 0.2, s2 = -0.1))`;
-- `:mean` — the prior mean of each level's random-effect distribution (median/zero
-  fallback when the mean is undefined);
+- `:mean` — the prior mean of each level's random-effect distribution, the value
+  `predict(re_mode = :population)` uses. `LogitNormal` and `MvLogitNormal`, which have no
+  analytic mean, use a fixed Gauss-Hermite quadrature; other distributions without a
+  `mean` use a Monte Carlo estimate with a fixed seed;
 - `:ebe` — empirical-Bayes estimates. Taken from `res` when a fit result is given,
   otherwise computed at `θ` by maximizing each level's posterior mode; the EBE optimizer
   is set by `ebe_options::EBEOptions` (defaults to the `Laplace()` EBE settings).
@@ -6541,17 +6543,16 @@ _re_mean(d::Truncated) = mean(_trunc_finite(d))
 _re_median(d) = median(d)
 _re_median(d::Truncated) = median(_trunc_finite(d))
 
-# Population plug-in `v` (prior mean, or the zero fallback when `mean` is undefined)
-# replaced by the Monte Carlo mean of `predict(re_mode = :population)` where the prior
-# has no density at `v` (LogitNormal, MvLogitNormal); other priors keep `v`. The Monte
-# Carlo draws are Float64 only, so a Dual prior (AD over θ) keeps `v` as before.
+# Plug-in `v` (prior mean, or the zero fallback when `mean` is undefined) replaced by the
+# population mean of `predict(re_mode = :population)` where the prior has no density at
+# `v` (LogitNormal, MvLogitNormal); other priors keep `v`.
 function _re_value_in_support(re::Symbol, dist, v)
     lp = try
         logpdf(dist, v)
     catch
         return v
     end
-    (lp isa Float64 && !isfinite(lp)) || return v
+    isfinite(_primal(lp)) && return v
     m = _re_population_mean(re, dist, length(v))
     return v isa AbstractVector ? collect(float.(m)) : float(first(m))
 end
