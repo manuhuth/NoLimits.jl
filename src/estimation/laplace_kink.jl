@@ -301,9 +301,15 @@ end
 # at most `_GHQ_MAX_KINKS` Laplace random-effect coordinates; fits report such modes with a
 # note, and only an unsplit GHQ batch with a warning.
 const _RE_KINK_TOL = 1.0e-6
+# RE constructors without a kink, besides `_EDGE_FREE_RE_TYPES`. Any other name can return a
+# `Distributions.Laplace`, e.g. `ifelse` or a helper function; the distributions decide then.
+const _KINK_FREE_RE_TYPES = (
+    :Beta, :Chisq, :Dirichlet, :Exponential, :Gamma, :InverseGamma, :InverseGaussian,
+    :LogitNormal, :MvLogitNormal, :Rayleigh, :Uniform, :Weibull,
+)
 function _re_kink_possible(dm::DataModel)
     types = values(get_re_types(get_random(get_model(dm))))
-    return any(s -> s === :Laplace || s === :unknown, types)
+    return any(s -> !(s in _EDGE_FREE_RE_TYPES || s in _KINK_FREE_RE_TYPES), types)
 end
 
 # (held, total): Laplace random-effect coordinates of the batch with the mode at the

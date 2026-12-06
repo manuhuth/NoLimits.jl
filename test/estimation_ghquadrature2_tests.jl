@@ -182,6 +182,25 @@ const _GHQ_LAPL_MODEL = @Model begin
     end
 end
 
+# The same model with a constructor name that does not show the Laplace distribution.
+const _GHQ_LAPL_IFELSE_MODEL = @Model begin
+    @fixedEffects begin
+        a = RealNumber(1.0)
+        σ = RealNumber(0.2, scale = :log)
+        b = RealNumber(0.5, scale = :log)
+    end
+    @covariates begin
+        t = Covariate()
+        x = ConstantCovariateVector([:c]; constant_on = :ID)
+    end
+    @randomEffects begin
+        η = RandomEffect(ifelse(x.c > 0.5, Distributions.Laplace(0.0, b), Normal(0.0, b)); column = :ID)
+    end
+    @formulas begin
+        y ~ Normal(a + η, σ)
+    end
+end
+
 # (0,∞)-supported generic fallback (exp transport) — hits the generic branch.
 const _GHQ_INVG_MODEL = @Model begin
     @fixedEffects begin
@@ -482,6 +501,16 @@ end
         # held modes count as converged in the EBE gradient check
         @test !any(l -> occursin("EBE gradient tolerance", string(l.message)), logs)
         @test !warned(first(Test.collect_test_logs(() -> get_marginal_likelihood(res; level = 2))))
+    end
+    # A Laplace random effect behind `ifelse` gives the values of the direct model.
+    df_c = insertcols(NoLimits.get_df(dm), :c => 1.0)
+    dm_c = DataModel(_GHQ_LAPL_IFELSE_MODEL, df_c; primary_id = :ID, time_col = :t)
+    @test NoLimits._re_kink_possible(dm_c) && NoLimits._edge_possible(dm_c)
+    for m in (NoLimits.Laplace(), NoLimits.FOCEI(), NoLimits.GHQuadrature(level = 3))
+        v, g = NoLimits.objective_and_gradient(m, dm, θs)
+        v_c, g_c = NoLimits.objective_and_gradient(m, dm_c, θs)
+        @test v_c ≈ v rtol = 1.0e-10
+        @test collect(g_c) ≈ collect(g) rtol = 1.0e-8
     end
 end
 
