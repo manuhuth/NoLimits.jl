@@ -66,6 +66,40 @@ end
         @test conv.n_adapt == 0
         @test conv.n_adapt_requested == n_adapt
     end
+
+    # Kept adaptation iterations are counted in chain rows: after `thinning`, below
+    # `discard_initial`, and for HMCDA, which adapts with its own count (#559).
+    _TuringExt = Base.get_extension(NoLimits, :NoLimitsTuringExt)
+    w = _TuringExt._mcmc_warmup_rows
+    @test w(NUTS(0.7), (thinning = 5, discard_adapt = false), 150, 120) == (requested = 150, rows = 30)
+    @test w(NUTS(0.7), (thinning = 5, discard_initial = 50), 150, 120).rows == 20
+    @test w(NUTS(0.7), (thinning = 5,), 150, 120).rows == 0
+    @test w(NUTS(0.7), (discard_initial = -1, discard_adapt = false), 50, 100).rows == 50
+    @test w(NUTS(0, 0.65), (discard_adapt = false,), 500, 100).rows == 0
+    @test w(NUTS(0.7), (discard_adapt = false, initial_state = 1), 50, 100).rows == 0
+    @test w(HMCDA(0.65, 0.3), (discard_adapt = false,), 0, 300) == (requested = 150, rows = 150)
+    @test w(HMCDA(100, 0.65, 0.3), (nadapts = 40, discard_adapt = false, thinning = 3), 0, 300).rows == 14
+    @test w(MH(), (discard_adapt = false,), 50, 100) == (requested = 0, rows = 0)
+    @test w(HMC(0.01, 5), (discard_adapt = false,), 50, 100).rows == 0
+
+    for (sampler, tk, rows) in (
+            (NUTS(0.75), (n_samples = 30, n_adapt = 40, thinning = 4, discard_adapt = false), 10),
+            (NUTS(0.75), (n_samples = 30, n_adapt = 40, thinning = 4, discard_initial = 20), 5),
+            (HMCDA(20, 0.65, 0.3), (n_samples = 30, discard_adapt = false), 20),
+        )
+        res = fit_model(
+            dm, NoLimits.MCMC(; sampler, turing_kwargs = merge(tk, (progress = false,)));
+            rng = MersenneTwister(4)
+        )
+        ch = NoLimits.get_chain(res)
+        n = NoLimits.get_diagnostics(res).convergence.n_adapt
+        @test n == rows
+        # the last row drawn with a step size still being adapted
+        ss = vec(Array(ch[:step_size]))
+        @test n <= findlast(x -> !isequal(x, ss[end]), ss) <= n + 1
+        a = vec(Array(ch[:a]))
+        @test NoLimits.get_params(res; scale = :untransformed).a ≈ mean(a[(n + 1):end])
+    end
 end
 
 @testset "MCMC basic (no RE)" begin

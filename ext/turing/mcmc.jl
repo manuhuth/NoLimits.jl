@@ -33,9 +33,26 @@ end
 @inline NoLimits._mcmc_sampler_kind(::HMC) = :hmc
 @inline NoLimits._mcmc_sampler_kind(::MH) = :mh
 
-# Only NUTS adapts (static HMC does not); anything else would carry a phantom warmup count
-# that later trims real posterior draws (#335, #468).
+# Samplers that receive `nadapts = n_adapt`: NUTS only. HMCDA adapts too but keeps its own
+# count; `_mcmc_warmup_rows` records its adaptation rows (#335, #468, #559).
 @inline _mcmc_is_adaptive(sampler) = NoLimits._mcmc_sampler_kind(sampler) === :nuts
+
+# Adaptation iterations Turing runs and how many of them stay in the returned chain as rows.
+# Mirrors Turing's adaptive Hamiltonian `sample`: `nadapts = -1` (convenience constructors)
+# means min(1000, N ÷ 2), `discard_initial = -1` means unset, `initial_state` turns adaptation
+# off, and a sampler built with `n_adapts = 0` never adapts. Row k of the chain is iteration
+# discard_initial + (k - 1) * thinning, and iterations below nadapts count as warm-up (#559).
+function _mcmc_warmup_rows(sampler, turing_kwargs, n_adapt::Integer, n_samples::Integer)
+    sampler isa Union{NUTS, HMCDA} || return (requested = 0, rows = 0)
+    get(turing_kwargs, :initial_state, nothing) === nothing || return (requested = 0, rows = 0)
+    nadapts = Int(get(turing_kwargs, :nadapts, _mcmc_is_adaptive(sampler) ? n_adapt : sampler.n_adapts))
+    nadapts == -1 && (nadapts = min(1000, n_samples ÷ 2))
+    discard = Int(get(turing_kwargs, :discard_initial, -1))
+    discard == -1 && (discard = get(turing_kwargs, :discard_adapt, true) ? nadapts : 0)
+    n_iter = iszero(sampler.n_adapts) ? 0 : nadapts
+    thinning = Int(get(turing_kwargs, :thinning, 1))
+    return (requested = nadapts, rows = cld(max(n_iter - discard, 0), thinning))
+end
 
 @inline function _mcmc_sampler_defaults(sampler)
     kind = NoLimits._mcmc_sampler_kind(sampler)
@@ -634,14 +651,9 @@ function NoLimits._mcmc_fit_impl(
     # normally holds NO warmup rows. Everything downstream (posterior means, chain UQ,
     # the objective summary) drops `n_adapt` rows from the STORED chain, so record the
     # rows that are actually there instead of the number requested (#335).
-    n_adapt_eff = is_adaptive ? Int(get(turing_kwargs, :nadapts, n_adapt)) : 0
-    discard_initial = Int(
-        get(
-            turing_kwargs, :discard_initial,
-            get(turing_kwargs, :discard_adapt, true) ? n_adapt_eff : 0
-        )
-    )
-    n_warmup = clamp(n_adapt_eff - discard_initial, 0, max(0, size(chain, 1) - 1))
+    warmup = _mcmc_warmup_rows(sampler, turing_kwargs, n_adapt, n_samples)
+    n_adapt_eff = warmup.requested
+    n_warmup = clamp(warmup.rows, 0, max(0, size(chain, 1) - 1))
 
     obs = get_df(dm)[:, get_obs_cols(dm)]
     summary = FitSummary(
