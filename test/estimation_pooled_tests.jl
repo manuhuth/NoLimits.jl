@@ -172,6 +172,24 @@ end
     ages = [20.0 + 2.0 * id for id in re.η.ID]
     @test all(isapprox.(re.η.η_1, θ̂.γ .* ages; atol = 1.0e-8))
 
+    # Another DataModel gets the stored plug-ins of its own individuals, by ID (#553).
+    df_sub = df[df.ID .>= 7, :][end:-1:1, :]
+    dm_sub = DataModel(model, df_sub; primary_id = :ID, time_col = :t)
+    re_sub = NoLimits.get_random_effects(dm_sub, res)
+    @test sort(re_sub.η.ID) == 7:12
+    @test all(isapprox.(re_sub.η.η_1, θ̂.γ .* [20.0 + 2.0 * id for id in re_sub.η.ID]; atol = 1.0e-8))
+    η_sub = [
+        ComponentArray(η = θ̂.γ * (20.0 + 2.0 * NoLimits._individual_id(dm_sub, i)))
+            for i in eachindex(NoLimits.get_individuals(dm_sub))
+    ]
+    @test NoLimits.get_loglikelihood(dm_sub, res; serialization = NoLimits.EnsembleSerial()) ≈
+        NoLimits.loglikelihood(dm_sub, θ̂, η_sub) atol = 1.0e-8
+    df_new = df[df.ID .== 1, :]
+    df_new.ID .= 99
+    dm_new = DataModel(model, df_new; primary_id = :ID, time_col = :t)
+    @test_throws ArgumentError NoLimits.get_random_effects(dm_new, res)
+    @test_throws ArgumentError NoLimits.get_loglikelihood(dm_new, res)
+
     df_flat = copy(fx_recov_df())
     df_flat.Age .= 30.0
     dm_flat = DataModel(fx_recov_model(), df_flat; primary_id = :ID, time_col = :t)

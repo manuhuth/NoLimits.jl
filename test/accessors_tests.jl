@@ -278,6 +278,17 @@ end
         NL.get_random_effects(dm1, nostore).η[!, :η_1],
         NL.get_random_effects(fx_laplace()).η[!, :η_1]; atol = 1.0e-10
     )
+    _, bi1, _ = NL.build_re_batch_infos(dm1, NamedTuple())
+    @test NL._stored_eb_modes(dm1, nostore, bi1, NamedTuple()) !== nothing
+    # The fingerprint covers the DataModel options and the model, not only the table (#553).
+    df_w = copy(fx_re_df())
+    df_w.v = repeat([0.2, 0.4, 0.6, 0.8, 1.0, 0.3]; inner = 3)
+    fp(mod; kw...) = NL._data_fingerprint(DataModel(mod, df_w; primary_id = :ID, time_col = :t, kw...))
+    @test fp(fx_re_model()) == fp(fx_re_model())
+    @test fp(fx_re_model(); likelihood_weights = :v) == fp(fx_re_model(); likelihood_weights = :v)
+    @test fp(fx_re_model(); likelihood_weights = :v) != fp(fx_re_model())
+    @test fp(fx_re_model(); weights = :v) != fp(fx_re_model())
+    @test fp(fx_re_prior_model()) != fp(fx_re_model())
     η_ref = NL.get_random_effects(NL.reestimate_ebes(dm2, nostore)).η[!, :η_1]
     @test isapprox(NL.get_random_effects(dm2, nostore).η[!, :η_1], η_ref; atol = 1.0e-6)
     @test NL.get_loglikelihood(dm2, nostore) ≈ NL.get_loglikelihood(NL.reestimate_ebes(dm2, nostore)) atol = 1.0e-6

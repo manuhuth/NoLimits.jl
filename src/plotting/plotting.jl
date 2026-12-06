@@ -1293,7 +1293,7 @@ function _default_random_effects(
     # never reach here with non-empty `re_names`; no VI branch is needed.
 
     if get_result(res) isa PooledResult
-        return get_eta_vec(get_result(res))
+        return _pooled_eta_vec(dm, res)
     end
 
     return fill(ComponentArray(NamedTuple()), length(get_individuals(dm)))

@@ -2277,7 +2277,7 @@ function get_random_effects(
         )
     end
     if get_result(res) isa PooledResult
-        return _pooled_re_dataframes(dm, get_eta_vec(get_result(res)); flatten = flatten)
+        return _pooled_re_dataframes(dm, _pooled_eta_vec(dm, res); flatten = flatten)
     end
     if get_result(res) isa MCMCResult
         # posterior means over all post-warmup draws (#473)
@@ -2433,15 +2433,30 @@ _same_constants_re(dm::DataModel, a, b) = a === b ||
     _normalize_constants_re(dm, _as_namedtuple(a); strict = false) ==
     _normalize_constants_re(dm, _as_namedtuple(b); strict = false)
 
-# Content hash of the data a fit used, kept in the fit keywords when the fit does not store
-# its DataModel, so the stored EB modes are reused only for the same data.
+# Content hash of the data, the DataModel options and the model of a fit, kept in the fit
+# keywords when the fit does not store its DataModel, so the stored EB modes are reused only
+# for the same likelihood. Options and model enter as strings, so the hash is session-stable.
 function _data_fingerprint(dm::DataModel)
     df = get_df(dm)
-    h = hash(get_primary_id(dm), hash(propertynames(df)))
+    cfg = dm.config
+    opts = (
+        cfg.primary_id, cfg.time_col, cfg.evid_col, cfg.amt_col, cfg.rate_col, cfg.cmt_col,
+        cfg.obs_cols, cfg.saveat_mode, cfg.t0, cfg.weights_col, _lik_weights_col(dm),
+    )
+    h = hash(string(opts), hash(_model_signature(get_model(dm))))
+    h = hash(propertynames(df), h)
     for c in eachcol(df)
         h = _hash_elements(c, h)
     end
     return h
+end
+
+# ponytail: models that differ only in objects named in their source (a chain, a helper's
+# captured value) share a signature.
+function _model_signature(m::Model)
+    src = get_source(m)
+    src === nothing && return _nl_model_show_line(m)
+    return string(map(x -> x isa Expr ? Base.remove_linenums!(copy(x)) : x, src))
 end
 
 # Element-wise: `hash(::AbstractArray)` samples long arrays.
@@ -3282,7 +3297,7 @@ function get_loglikelihood(
         return sum(parts)
     elseif get_result(res) isa PooledResult
         return loglikelihood(
-            dm, θu, get_eta_vec(get_result(res)); ode_args = ode_args,
+            dm, θu, _pooled_eta_vec(dm, res); ode_args = ode_args,
             ode_kwargs = ode_kwargs, serialization = serialization
         )
     elseif get_result(res) isa Union{MCMCResult, VIResult}

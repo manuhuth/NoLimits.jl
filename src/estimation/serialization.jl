@@ -548,6 +548,11 @@ function _check_dm_matches_fit(dm::DataModel, θ, result, fkw, ctx::AbstractStri
     modes = hasproperty(result, :eb_modes) ? result.eb_modes : nothing
     if modes !== nothing
         cre = fkw isa NamedTuple ? get(fkw, :constants_re, NamedTuple()) : NamedTuple()
+        # SAEM stores the modes with the annealed levels pinned (#540).
+        notes = hasproperty(result, :notes) ? result.notes : nothing
+        if θ isa ComponentArray && notes isa NamedTuple && haskey(notes, :anneal_to_fixed)
+            cre = _saem_anneal_constants_re(dm, θ, notes.anneal_to_fixed, cre)
+        end
         _, batches, _ = _build_re_batch_infos(dm, cre)
         length(batches) == length(modes) || throw(
             ArgumentError("$(ctx): DataModel has $(length(batches)) random-effect batches, but the fit stores $(length(modes)) EB modes.")

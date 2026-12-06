@@ -1114,6 +1114,39 @@ function _pooled_postfit_violations(
     return viol
 end
 
+# Stored plug-in η of a Pooled fit for the individuals of `dm`, matched by individual ID.
+# Fits that store no IDs (saved before they were, or from `build_fit_result`) take them from
+# the attached DataModel, else match by position.
+function _pooled_eta_vec(dm::DataModel, res::FitResult)
+    r = get_result(res)
+    η = get_eta_vec(r)
+    notes = get_notes(r)
+    dm_fit = get_data_model(res)
+    ids = if notes isa NamedTuple && haskey(notes, :individual_ids)
+        notes.individual_ids
+    elseif dm_fit !== nothing
+        [_individual_id(dm_fit, i) for i in eachindex(get_individuals(dm_fit))]
+    else
+        nothing
+    end
+    n = length(get_individuals(dm))
+    if ids === nothing
+        length(η) == n || throw(
+            ArgumentError("The Pooled fit stores random effects for $(length(η)) individuals, but the DataModel has $(n), and the fit stores no individual IDs to match them.")
+        )
+        return η
+    end
+    pos = Dict(zip(ids, eachindex(η)))
+    return map(1:n) do i
+        id = _individual_id(dm, i)
+        j = get(pos, id, 0)
+        j == 0 && throw(
+            ArgumentError("Individual $(repr(id)) of the DataModel was not in the data of the Pooled fit, so the fit stores no random effects for it.")
+        )
+        η[j]
+    end
+end
+
 # ─── convert per-individual η to per-level DataFrames ────────────────────────────
 
 function _pooled_re_dataframes(
@@ -1357,6 +1390,7 @@ function _fit_pooled(
         unfrozen_postfit = Tuple(unfrozen_postfit),
         postfit_violations = Tuple(postfit_violations),
         probe_failed = part.probe_failed,
+        individual_ids = [_individual_id(dm, i) for i in eachindex(get_individuals(dm))],
     )
 
     isfinite(sol.objective) ||
