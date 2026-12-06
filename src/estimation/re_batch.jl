@@ -455,67 +455,9 @@ function build_eta_individual(
     if template !== nothing
         return _build_eta_ind_fast(template, ind_idx, batch_info, b, const_cache, cache)
     end
-    # Slow path: heterogeneous case (some individuals have multiple levels per RE group).
-    re_names = cache.re_names
-    nt_pairs = Pair{Symbol, Any}[]
-    T = eltype(b)
-    for (ri, re) in enumerate(re_names)
-        info = batch_info.re_info[ri]
-        ids = cache.ind_level_ids[ind_idx][ri]
-        const_mask = const_cache.is_const[ri]
-        const_scalars = const_cache.scalar_vals[ri]
-        const_vectors = const_cache.vector_vals[ri]
-        if length(ids) == 1
-            id = ids[1]
-            if const_mask[id]
-                if info.is_scalar
-                    v = const_scalars[id]
-                    push!(nt_pairs, re => T(v))
-                else
-                    v = const_vectors[id]
-                    push!(nt_pairs, re => T.(v))
-                end
-            else
-                v = _re_value_from_b(info, id, b)
-                v === nothing &&
-                    error("Missing random effect value for $(re) level $(cache.re_index[ri].levels[id]).")
-                if info.is_scalar
-                    push!(nt_pairs, re => T(v))
-                else
-                    push!(nt_pairs, re => _is_chart(info) ? _alr_inverse(v) : Vector{T}(v))
-                end
-            end
-        else
-            if info.is_scalar
-                vals = Vector{T}(undef, length(ids))
-            else
-                vals = Vector{Vector{T}}(undef, length(ids))
-            end
-            for (gi, id) in pairs(ids)
-                if const_mask[id]
-                    if info.is_scalar
-                        v = const_scalars[id]
-                        vals[gi] = convert(T, v)
-                    else
-                        v = const_vectors[id]
-                        vals[gi] = convert.(T, v)
-                    end
-                else
-                    v = _re_value_from_b(info, id, b)
-                    v === nothing &&
-                        error("Missing random effect value for $(re) level $(cache.re_index[ri].levels[id]).")
-                    if info.is_scalar
-                        vals[gi] = convert(T, v)
-                    else
-                        vals[gi] = _is_chart(info) ? _alr_inverse(v) : Vector{T}(v)
-                    end
-                end
-            end
-            push!(nt_pairs, re => vals)
-        end
-    end
-    nt = NamedTuple(nt_pairs)
-    return ComponentArray(nt)
+    return _build_eta_ind_het(
+        cache.eta_templates[ind_idx], ind_idx, batch_info, b, const_cache, cache
+    )
 end
 const _build_eta_ind = build_eta_individual
 
@@ -589,6 +531,58 @@ function _build_eta_ind_fast(
     return _build_eta_ind_fast!(
         vals, template, ind_idx, batch_info, b, const_cache, cache
     )
+end
+
+# Heterogeneous case (some individuals have several levels of an RE group, #582): fills
+# the levels of each RE in `ind_level_ids` order into a flat buffer and wraps it with the
+# individual's template, whose axes match the NamedTuple layout of one value per level.
+function _build_eta_ind_het(
+        template::ComponentArray{Float64},
+        ind_idx::Int,
+        batch_info::REBatchInfo,
+        b,
+        const_cache::REConstantsCache,
+        cache
+    )
+    T = eltype(b)
+    vals = Vector{T}(undef, length(template))
+    pos = 1
+    for (ri, re) in enumerate(cache.re_names)
+        info = batch_info.re_info[ri]
+        const_mask = const_cache.is_const[ri]
+        for id in cache.ind_level_ids[ind_idx][ri]
+            if const_mask[id]
+                if info.is_scalar
+                    vals[pos] = T(const_cache.scalar_vals[ri][id])
+                    pos += 1
+                else
+                    cv = const_cache.vector_vals[ri][id]
+                    for k in eachindex(cv)
+                        vals[pos] = T(cv[k])
+                        pos += 1
+                    end
+                end
+            else
+                b_idx = info.map.level_to_index[id]
+                b_idx == 0 &&
+                    error("Missing random effect value for $(re) level $(cache.re_index[ri].levels[id]).")
+                r = info.ranges[b_idx]
+                if info.is_scalar
+                    vals[pos] = b[first(r)]
+                    pos += 1
+                elseif _is_chart(info)
+                    _alr_inverse!(vals, pos, b, r)
+                    pos += info.nat_dim
+                else
+                    for k in r
+                        vals[pos] = b[k]
+                        pos += 1
+                    end
+                end
+            end
+        end
+    end
+    return ComponentArray(vals, getaxes(template))
 end
 
 # ── Accessors for the RE-batch structs (used across the estimators) ───────────
