@@ -627,8 +627,8 @@ end
     @test err_nan isa ErrorException
     @test occursin("Column Age contains the non-finite value", err_nan.msg)
 
-    # A repeated row time NaN-poisons the CubicSpline interpolant over its whole
-    # support, so it is rejected at construction naming the covariate (#309).
+    # CubicSpline is built on the distinct row times; rows at one time must agree on the
+    # covariate value (#309, #543).
     df_dup = copy(df)
     df_dup.t = [0.0, 0.5, 0.5, 0.0, 0.5, 1.0]
     err_dup = try
@@ -638,8 +638,16 @@ end
         e
     end
     @test err_dup isa ErrorException
-    @test occursin("repeated time", err_dup.msg)
+    @test occursin("values 0.45 and 0.6 at time 0.5", err_dup.msg)
     @test occursin("Dynamic covariate w", err_dup.msg)
+
+    # Equal values at a repeated time (e.g. a dose and an observation row) are accepted.
+    df_rep = allowmissing(vcat(df[1:2, :], df[2:3, :], df[4:6, :]), :y)
+    df_rep.y[2] = missing
+    dm_rep = DataModel(model_saveat, df_rep; primary_id = :ID, time_col = :t)
+    w_ref = CubicSpline([0.2, 0.45, 0.6], [0.0, 0.5, 1.0])
+    w_rep = get_individual(dm_rep, 1).series.dyn.w
+    @test all(w_rep(x) ≈ w_ref(x) for x in (0.1, 0.25, 0.5, 0.75, 1.0))
 
     ind = get_individual(dm, 1)
     θ = get_θ0_untransformed(model_saveat.fixed.fixed)

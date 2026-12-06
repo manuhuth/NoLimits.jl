@@ -947,6 +947,16 @@ end
     )
 
     @test_throws ErrorException DataModel(model, df_bad; primary_id = :ID, time_col = :t)
+
+    # 0.0 and -0.0 are the same covariate value within a YEAR group (#543).
+    df_zero = DataFrame(
+        ID = [1, 1, 2, 2],
+        YEAR = [2020, 2020, 2020, 2020],
+        t = [0.0, 1.0, 0.0, 1.0],
+        c_year = [0.0, 0.0, -0.0, -0.0],
+        y = [1.0, 1.1, 0.9, 1.0]
+    )
+    @test DataModel(model, df_zero; primary_id = :ID, time_col = :t) isa DataModel
 end
 
 @testset "DataModel errors when individual spans years and YEAR covariate is inconsistent" begin
@@ -991,7 +1001,19 @@ end
         y = [1.0, 1.1, 0.9, 1.0]
     )
 
-    @test_throws ErrorException DataModel(model, df_bad; primary_id = :ID, time_col = :t)
+    err = try
+        DataModel(model, df_bad; primary_id = :ID, time_col = :t)
+        nothing
+    catch e
+        e
+    end
+    @test err isa ErrorException
+    # The message names the differing values and rows (#543).
+    @test occursin("c_id: 1.0 (row 1) vs 2.0 (row 2)", err.msg)
+
+    df_zero = copy(df_bad)
+    df_zero.c_id = [0.0, -0.0, 3.0, 3.0]
+    @test DataModel(model, df_zero; primary_id = :ID, time_col = :t) isa DataModel
 end
 
 @testset "DataModel rejects time-varying REs in preDE" begin

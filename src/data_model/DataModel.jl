@@ -769,10 +769,16 @@ end
 
 # `skip_missing = true` compares only the non-missing cells of each column (constant
 # covariates, which are read from the non-missing rows; #536).
+# Covariate values: numbers compare with ==, so 0.0 and -0.0 are the same value (#543).
+_same_cov_value(a, b) = (a isa Number && b isa Number) ? a == b : isequal(a, b)
+
+# Returns group value => ["col: a (row i) vs b (row j)", ...], first differing pair per column.
+# Covariate callers pass skip_missing = true and get number ==; group labels keep isequal.
 function _check_constant_within_group(
         df, group_col::Symbol, cov_cols::Vector{Symbol}; skip_missing::Bool = false
     )
-    bad = Dict{Any, Vector{Symbol}}()
+    bad = Dict{Any, Vector{String}}()
+    same = skip_missing ? _same_cov_value : isequal
     gcol = _get_col(df, group_col)
     for c in cov_cols
         col = _get_col(df, c)
@@ -785,8 +791,10 @@ function _check_constant_within_group(
             ref = get(refs, g, 0)
             if ref == 0
                 refs[g] = i
-            elseif !isequal(col[i], col[ref])
-                push!(get!(bad, g, Symbol[]), c)
+            elseif !same(col[i], col[ref])
+                msgs = get!(bad, g, String[])
+                any(startswith(m, "$(c):") for m in msgs) ||
+                    push!(msgs, "$(c): $(repr(col[ref])) (row $(ref)) vs $(repr(col[i])) (row $(i))")
             end
         end
     end
@@ -821,7 +829,7 @@ function _validate_re_group_constants(model, df, covariates)
         isempty(cov_cols) && continue
         bad = _check_constant_within_group(df, group_col, cov_cols; skip_missing = true)
         if !isempty(bad)
-            details = join(["$(k) => $(unique(bad[k]))" for k in keys(bad)], ", ")
+            details = join(["$(k) => [$(join(bad[k], "; "))]" for k in keys(bad)], ", ")
             cols_str = join(cov_cols, ", ")
             deps_str = join(deps, ", ")
             error("RandomEffect $(re) uses constant covariates [$(deps_str)] (columns: $(cols_str)) in its distribution, but these vary within grouping column $(group_col). Offending group values: $(details). Ensure those covariates are constant within each $(group_col) group, or remove them from the RE distribution.")
@@ -841,9 +849,7 @@ function _validate_constant_covariates_primary(model, df, primary_id::Symbol, co
         # Must be constant within primary_id
         bad_primary = _check_constant_within_group(df, primary_id, cov_cols; skip_missing = true)
         if !isempty(bad_primary)
-            details = join(
-                ["$(k) => $(unique(bad_primary[k]))" for k in keys(bad_primary)], ", "
-            )
+            details = join(["$(k) => [$(join(bad_primary[k], "; "))]" for k in keys(bad_primary)], ", ")
             error("Constant covariate $(name) (columns: $(cov_cols)) varies within primary_id $(primary_id). Offending ids: $(details). Constant covariates must be constant within primary_id.")
         end
 
@@ -852,7 +858,7 @@ function _validate_constant_covariates_primary(model, df, primary_id::Symbol, co
         for grp in constant_on
             bad = _check_constant_within_group(df, grp, cov_cols; skip_missing = true)
             if !isempty(bad)
-                details = join(["$(k) => $(unique(bad[k]))" for k in keys(bad)], ", ")
+                details = join(["$(k) => [$(join(bad[k], "; "))]" for k in keys(bad)], ", ")
                 error("Constant covariate $(name) (columns: $(cov_cols)) varies within constant_on group $(grp). Offending group values: $(details). Constant covariates must be constant within all constant_on groups and primary_id.")
             end
         end
@@ -875,7 +881,7 @@ function _validate_prede_random_effects(model, df, primary_id::Symbol)
         # (e.g. site) is fine as long as its level does not change within an individual.
         bad = _check_constant_within_group(df, primary_id, [group_col])
         if !isempty(bad)
-            details = join(["$(k) => $(unique(bad[k]))" for k in keys(bad)], ", ")
+            details = join(["$(k) => [$(join(bad[k], "; "))]" for k in keys(bad)], ", ")
             error("@preDifferentialEquation uses random effect $(re) grouped by $(group_col), which varies within primary_id $(primary_id). Offending ids: $(details). Random effects used in preDE must be constant within each individual.")
         end
     end
@@ -1043,7 +1049,7 @@ function _validate_re_group_within_primary(model, df, config::DataModelConfig)
         group_col == primary_id && continue
         bad = _check_constant_within_group(df, primary_id, [group_col])
         if !isempty(bad)
-            details = join(["$(k) => $(unique(bad[k]))" for k in keys(bad)], ", ")
+            details = join(["$(k) => [$(join(bad[k], "; "))]" for k in keys(bad)], ", ")
             error("RandomEffect $(re) is grouped by $(group_col), which varies within primary_id $(primary_id). Offending ids: $(details). Time-varying random effects are not supported yet; ensure $(group_col) is constant within each $(primary_id) group or split the data.")
         end
     end
@@ -1387,6 +1393,32 @@ function _formula_query_range(queries, df, obs_rows, vary, dyn, tobs, const_cov)
     return lo, hi, lo_y
 end
 
+# Interpolation nodes with repeated times collapsed to the first row; also returns the
+# first time with two different values as (t, a, b), or nothing (#543).
+function _dyn_nodes(y, t)
+    isempty(t) && return y, t, nothing
+    keep = [1]
+    conflict = nothing
+    for i in 2:length(t)
+        j = keep[end]
+        if t[i] == t[j]
+            if conflict === nothing && !_same_cov_value(y[i], y[j])
+                conflict = (t[i], y[j], y[i])
+            end
+        else
+            push!(keep, i)
+        end
+    end
+    return y[keep], t[keep], conflict
+end
+
+# Spline/polynomial interpolants need distinct nodes; constant and linear ones keep all rows.
+function _dyn_interpolant(itp, y, t)
+    itp in _DUP_TIME_UNSAFE_INTERPOLATIONS || return itp(y, t)
+    yu, tu, _ = _dyn_nodes(y, t)
+    return itp(yu, tu)
+end
+
 function _build_dyn_cov(covariates, df, rows, time_col)
     params = covariates.params
     t = _get_col(df, time_col)[rows]
@@ -1396,15 +1428,13 @@ function _build_dyn_cov(covariates, df, rows, time_col)
         if p isa DynamicCovariate
             col = p.column
             y = _get_col(df, col)[rows]
-            interp = p.interpolation(y, t)
+            interp = _dyn_interpolant(p.interpolation, y, t)
             push!(out, name => interp)
         elseif p isa DynamicCovariateVector
             vals = NamedTuple{Tuple(p.columns)}(
                 Tuple(
-                    p.interpolations[i](
-                            _get_col(df, p.columns[i])[rows],
-                            t
-                        ) for i in eachindex(p.columns)
+                    _dyn_interpolant(p.interpolations[i], _get_col(df, p.columns[i])[rows], t)
+                        for i in eachindex(p.columns)
                 )
             )
             push!(out, name => vals)
@@ -1413,7 +1443,7 @@ function _build_dyn_cov(covariates, df, rows, time_col)
     return NamedTuple(out)
 end
 
-function _validate_dynamic_covariates(covariates, rows, t, id_val)
+function _validate_dynamic_covariates(covariates, df, rows, t, id_val)
     isempty(covariates.dynamic) && return nothing
     issorted(t) ||
         error("Dynamic covariates require time to be sorted for each individual. Individual $(id_val) has unsorted time values.")
@@ -1439,51 +1469,41 @@ function _validate_dynamic_covariates(covariates, rows, t, id_val)
         end
         return sort!(unique!(opts))
     end
-    # Interpolation nodes are the individual's row times; a repeated time NaN-poisons the
-    # polynomial/spline interpolants globally rather than locally (#309).
-    dup_t = nothing
-    for i in 2:length(t)
-        if t[i] == t[i - 1]
-            dup_t = t[i]
-            break
+    # Spline/polynomial interpolants are built on the distinct row times (see
+    # _dyn_interpolant); rows sharing a time must then share the covariate value (#309, #543).
+    function _check_one!(offenders, label, col, itp)
+        n_nodes = n
+        if itp in _DUP_TIME_UNSAFE_INTERPOLATIONS
+            _, tu, conflict = _dyn_nodes(_get_col(df, col)[rows], t)
+            n_nodes = length(tu)
+            if conflict !== nothing
+                push!(
+                    offenders,
+                    "Dynamic covariate $(label) uses $(Symbol(itp)) as interpolation method, which needs one value per time, but individual $(id_val) has the values $(repr(conflict[2])) and $(repr(conflict[3])) at time $(conflict[1]). Give rows with the same time (for example a dose row and an observation row) the same value, or use ConstantInterpolation, SmoothedConstantInterpolation or LinearInterpolation."
+                )
+            end
         end
-    end
-    function _dup_offender(label, itp)
-        return "Dynamic covariate $(label) uses $(Symbol(itp)) as interpolation method, which requires strictly increasing times, but individual $(id_val) has the repeated time $(dup_t). Repeated times make this interpolant return NaN over its whole support. Merge the duplicated rows (or nudge one of the times), or use ConstantInterpolation, SmoothedConstantInterpolation or LinearInterpolation."
+        req = get(min_obs, itp, 1)
+        if n_nodes < req
+            alts = _alternatives(req, n_nodes)
+            alt_str = isempty(alts) ? "none" : join(alts, ", ")
+            what = itp in _DUP_TIME_UNSAFE_INTERPOLATIONS ? "distinct times" : "observations"
+            push!(
+                offenders,
+                "Dynamic covariate $(label) uses $(Symbol(itp)) as interpolation method, this requires at least $(req) $(what) per individual. This is violated by individual $(id_val). It has only $(n_nodes) $(what). Alternatives requiring at most $(n_nodes) observations are: $(alt_str)."
+            )
+        end
+        return nothing
     end
     params = covariates.params
     offenders = String[]
     for name in covariates.dynamic
         p = getfield(params, name)
         if p isa DynamicCovariate
-            if dup_t !== nothing && p.interpolation in _DUP_TIME_UNSAFE_INTERPOLATIONS
-                push!(offenders, _dup_offender(name, p.interpolation))
-            end
-            req = get(min_obs, p.interpolation, 1)
-            if n < req
-                itp_name = Symbol(p.interpolation)
-                alts = _alternatives(req, n)
-                alt_str = isempty(alts) ? "none" : join(alts, ", ")
-                push!(
-                    offenders,
-                    "Dynamic covariate $(name) uses $(itp_name) as interpolation method, this requires at least $(req) observations per individual. This is violated by individual $(id_val). It has only $(n) observations. Alternatives requiring at most $(n) observations are: $(alt_str)."
-                )
-            end
+            _check_one!(offenders, name, p.column, p.interpolation)
         elseif p isa DynamicCovariateVector
             for (i, itp) in enumerate(p.interpolations)
-                if dup_t !== nothing && itp in _DUP_TIME_UNSAFE_INTERPOLATIONS
-                    push!(offenders, _dup_offender("$(name).$(p.columns[i])", itp))
-                end
-                req = get(min_obs, itp, 1)
-                if n < req
-                    itp_name = Symbol(itp)
-                    alts = _alternatives(req, n)
-                    alt_str = isempty(alts) ? "none" : join(alts, ", ")
-                    push!(
-                        offenders,
-                        "Dynamic covariate $(name).$(p.columns[i]) uses $(itp_name) as interpolation method, this requires at least $(req) observations per individual. This is violated by individual $(id_val). It has only $(n) observations. Alternatives requiring at most $(n) observations are: $(alt_str)."
-                    )
-                end
+                _check_one!(offenders, "$(name).$(p.columns[i])", p.columns[i], itp)
             end
         end
     end
@@ -2116,7 +2136,7 @@ function DataModel(
     truncated_infusions = Tuple{Any, Any, Any}[]
     for (i, rows) in enumerate(groups)
         tvals = _get_col(df, time_col)[rows]
-        _validate_dynamic_covariates(cov, rows, tvals, keys_sorted[i])
+        _validate_dynamic_covariates(cov, df, rows, tvals, keys_sorted[i])
         if evid_col === nothing
             obs_rows = rows
         else
