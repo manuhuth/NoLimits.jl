@@ -860,7 +860,7 @@ function _ghq_rule_check(dm, batch_infos, θu, const_cache, ll_cache, level, bst
     if !finer
         nmax = maximum(info -> get_n_b(info) == 0 ? 0 : _batch_grid_bound(dm, info, L2), batch_infos)
         @warn "GHQuadrature: the post-fit rule check was skipped: the level-$L2 rule needs " *
-            "up to $nmax nodes per batch, above the limit of $_GHQ_AUTO_MAX_NODES, so the " *
+            "up to $(nmax < 1.0e15 ? round(Int, nmax) : nmax) nodes per batch, above the limit of $_GHQ_AUTO_MAX_NODES, so the " *
             "accuracy of the level-$level rule at the estimate is not checked " *
             "(`get_notes(res).rule_check.loglikelihood_finer` is NaN)."
     end
