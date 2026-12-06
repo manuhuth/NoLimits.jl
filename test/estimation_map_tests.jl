@@ -283,4 +283,50 @@ end
     end
     @test_logs (:warn, r"Parameter p: .*lower bound 0\.0") (:warn, r"Parameter p: .*upper bound 1\.0") NoLimits._warn_unbounded_prior_at_bounds(fe_w)
     @test_logs (:warn, r"Parameter p") (:warn, r"Parameter p") (:warn, r"Parameter q") (:warn, r"Parameter q") NoLimits._warn_unbounded_prior_at_bounds(fe_w; ignore_model_bounds = true)
+    # Under ignore_model_bounds the implied Uniform(lower, upper) prior keeps the box, so the
+    # Newton advice does not point to ignore_model_bounds.
+    @test_throws r"MAP: Newton.*stays a bound under ignore_model_bounds" fit_model(
+        dm_b, NoLimits.MAP(; optimizer = NoLimits.OptimizationOptimJL.Newton())
+    )
+
+    # #564: the univariate element priors of a RealVector bound each coordinate.
+    model_v = @Model begin
+        @fixedEffects begin
+            a = RealVector([0.5, 0.5]; prior = [Uniform(0.0, 1.0), Uniform(-10.0, 10.0)])
+            σ = RealNumber(1.0; scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @formulas begin
+            y ~ Normal(a[1] + a[2] * t, σ)
+        end
+    end
+    dfv = DataFrame(ID = repeat(1:6, inner = 4), t = repeat([0.0, 1.0, 2.0, 3.0], 6))
+    dfv.y = 1.3 .+ 0.4 .* dfv.t .+ 0.3 .* randn(MersenneTwister(4), nrow(dfv))
+    dm_v = DataModel(model_v, dfv; primary_id = :ID, time_col = :t)
+    a2 = sum(dfv.t .* (dfv.y .- 1.0)) / sum(abs2, dfv.t)   # a[1] on the edge 1
+    σv = sqrt(sum(abs2, dfv.y .- 1.0 .- a2 .* dfv.t) / nrow(dfv))
+    res = fit_model(dm_v, NoLimits.MAP(); serialization = NoLimits.EnsembleSerial())
+    θ = NoLimits.get_params(res; scale = :untransformed)
+    @test isapprox(θ.a, [1.0, a2]; atol = 1.0e-5)
+    @test isapprox(θ.σ, σv; rtol = 1.0e-5)
+    @test NoLimits.get_converged(res)
+    @test_throws r"MAP: the bounds \[2\.0, 3\.0\].*support \[0\.0, 1\.0\]" fit_model(
+        dm_v, NoLimits.MAP(; lb = (; a = [2.0, -5.0]), ub = (; a = [3.0, 5.0]))
+    )
+    fe_v = @fixedEffects begin
+        b = RealVector([0.5, 0.5]; scale = [:identity, :log], prior = product_distribution([truncated(Normal(0.5, 2.0), 0.0, 1.0), Uniform(0.5, 2.0)]))
+        c = RealVector([0.5, 0.0]; lower = [0.0, -Inf], upper = [1.0, Inf])
+        d = RealVector([0.5, 0.5]; prior = MvNormal(zeros(2), I))
+    end
+    lo, hi = NoLimits._prior_support_bounds_t(fe_v, [:b, :c, :d])
+    @test all(lo .≈ [0.0, log(0.5), -Inf, -Inf, -Inf, -Inf]) && all(hi .≈ [1.0, log(2.0), Inf, Inf, Inf, Inf])
+    # declared bounds with the implied product prior (Uniform, Flat) under the flag
+    lo, hi = NoLimits._prior_support_bounds_t(fe_v, [:b, :c, :d]; ignore_model_bounds = true)
+    @test all(lo .≈ [0.0, log(0.5), 0.0, -Inf, -Inf, -Inf]) && all(hi .≈ [1.0, log(2.0), 1.0, Inf, Inf, Inf])
+    θt = NoLimits.get_θ0_transformed(fe_v)
+    θt.b .= [1.0, log(0.5)]
+    @test NoLimits._prior_edge_estimates(fe_v, [:b, :c, :d], θt, θt) ==
+        [(Symbol("b[1]"), "upper", 1.0), (Symbol("b[2]"), "lower", 0.5)]
 end

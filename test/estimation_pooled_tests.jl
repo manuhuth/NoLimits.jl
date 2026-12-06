@@ -357,9 +357,24 @@ end
     @test fitted ≈ mean(df.y) atol = 5.0e-3
 end
 
-# ─── 7b. truncated at Inf: mean/median are dual-NaN → demoted to :zero ────────────
+# ─── 7b. half-line truncation: Dual-safe mean; a Dual-unsafe plug-in demotes to :zero ───
 
 @testset "pooled dual-unsafe plug-in demotion" begin
+    # Distributions' mean of a Normal truncated at Inf (or with an absent bound) has NaN
+    # ForwardDiff partials; the closed form keeps the :mean plug-in (#566).
+    for (f, ref) in (
+            (μ -> NoLimits._re_mean(truncated(Normal(μ, 1.0), 0.0, Inf)), 0.6296862),
+            (μ -> NoLimits._re_mean(truncated(Normal(μ, 1.0); lower = 0.0)), 0.6296862),
+            (μ -> NoLimits._re_mean(truncated(Normal(μ, 0.8), -Inf, 3.0)), nothing),
+            (μ -> NoLimits._re_median(truncated(Normal(μ, 0.8), -Inf, 3.0)), nothing),
+        )
+        d = ForwardDiff.derivative(f, 1.0)
+        @test isfinite(d)
+        @test d ≈ (ref === nothing ? (f(1.0 + 1.0e-6) - f(1.0 - 1.0e-6)) / 2.0e-6 : ref) rtol = 1.0e-5
+    end
+    @test NoLimits._re_mean(truncated(Normal(1.0, 0.8), 0.0, Inf)) ≈ mean(truncated(Normal(1.0, 0.8), 0.0, Inf)) rtol = 1.0e-12
+    @test NoLimits._re_mean(truncated(Normal(1.0, 0.8), -Inf, 3.0)) ≈ mean(truncated(Normal(1.0, 0.8), -Inf, 3.0)) rtol = 1.0e-12
+
     model = @Model begin
         @fixedEffects begin
             μt = RealNumber(0.5)
@@ -379,15 +394,38 @@ end
     end
     df = _pooled_df(; gen = (id, t, rng) -> 0.9 + 0.1 * randn(rng))
     dm = DataModel(model, df; primary_id = :ID, time_col = :t)
+    res = fit_model(dm, NoLimits.Pooled(); serialization = NoLimits.EnsembleSerial())
+    @test NoLimits.get_notes(res).plugin.η == :mean
+    θ̂ = NoLimits.get_params(res; scale = :untransformed)
+    @test θ̂.a + mean(truncated(Normal(θ̂.μt, θ̂.ωt), 0.0, Inf)) ≈ mean(df.y) atol = 5.0e-3
+
+    # The median of a truncated Gamma has no ForwardDiff derivative (its quantile does not
+    # accept Duals): the plug-in demotes to :zero and the RE parameters freeze.
+    model_g = @Model begin
+        @fixedEffects begin
+            kt = RealNumber(2.0, scale = :log)
+            θt = RealNumber(0.5, scale = :log)
+            a = RealNumber(0.2)
+            σ = RealNumber(0.3, scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @randomEffects begin
+            η = RandomEffect(truncated(Gamma(kt, θt), 0.1, Inf); column = :ID)
+        end
+        @formulas begin
+            y ~ Normal(a + η, σ)
+        end
+    end
+    dm_g = DataModel(model_g, df; primary_id = :ID, time_col = :t)
     res = @test_logs (:warn, r"demoted") match_mode = :any begin
-        fit_model(dm, NoLimits.Pooled(); serialization = NoLimits.EnsembleSerial())
+        fit_model(dm_g, NoLimits.Pooled(); serialization = NoLimits.EnsembleSerial())
     end
     notes = NoLimits.get_notes(res)
-    # mean and median of an Inf-truncated Normal have NaN ForwardDiff partials —
-    # the plug-in demotes all the way to :zero and the RE params freeze
     @test notes.plugin.η == :zero
-    @test :μt in notes.frozen_dispersion
-    @test :ωt in notes.frozen_dispersion
+    @test :kt in notes.frozen_dispersion
+    @test :θt in notes.frozen_dispersion
     # the structural intercept absorbs the data mean with η ≡ 0
     θ̂ = NoLimits.get_params(res; scale = :untransformed)
     @test θ̂.a ≈ mean(df.y) atol = 5.0e-3

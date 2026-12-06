@@ -22,8 +22,11 @@ Requires prior distributions on at least one free fixed effect.
   (e.g. `maxiters`, `reltol`). With finite bounds (declared or `lb`/`ub`) Optimization.jl
   wraps an Optim.jl optimizer in `Optim.Fminbox`; `maxiters`, `reltol` and `abstol` then
   act on the outer barrier rounds, not on the inner iterations. The finite support of a
-  univariate prior on a scalar parameter counts as such a bound (also with
-  `ignore_model_bounds = true`), so a posterior mode on the edge of the prior support is found.
+  univariate prior on a scalar parameter, and of each univariate element prior of a
+  `RealVector` (a vector of univariate distributions or a product distribution), counts as
+  such a bound, so a posterior mode on the edge of the prior support is found. This holds
+  also with `ignore_model_bounds = true`, including the `Uniform(lower, upper)` prior implied
+  by declared bounds, so `Newton`-type optimizers stay rejected for such parameters.
 - `adtype`: automatic-differentiation backend. Defaults to `AutoForwardDiff()`. With
   Enzyme loaded, `AutoEnzyme()` works (runtime activity is switched on for you). Any
   `adtype` other than ForwardDiff or FiniteDiff evaluates the objective serially, whatever

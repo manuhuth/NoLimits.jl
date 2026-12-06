@@ -18,10 +18,14 @@ distribution ``p_\eta(\cdot \mid \theta)``:
 ```
 
 the distributional **mean** (falling back to the **median** when the mean is undefined,
-and to a fixed-draw **Monte-Carlo mean** for normalizing-flow random effects). If the
-Jacobian of the plug-in with respect to the parameters is not finite (for example the mean
-of a truncated distribution with an infinite bound), the plug-in is demoted along this
-sequence and ends at the **zero** plug-in, which keeps the distribution parameters at
+and to a fixed-draw **Monte-Carlo mean** for normalizing-flow random effects). Bounds of a
+truncation that truncate nothing (`±Inf`, absent, or outside the support) are dropped
+before the plug-in is evaluated, and a `Normal` truncated on one side uses the closed-form
+truncated mean, so `truncated(Normal(μ, ω), 0.0, Inf)` and `truncated(Normal(μ, ω); lower = 0.0)`
+both use the mean. If the Jacobian of the plug-in with respect to the parameters is not
+finite (for example the median of a truncated `Gamma`, whose quantile function does not
+accept ForwardDiff numbers), the plug-in is demoted along this sequence and ends at the
+**zero** plug-in, which keeps the distribution parameters at
 their starting values. Each demotion is reported by a warning and in `get_notes(res).plugin`. The
 population parameters are then estimated by maximizing the data likelihood with the
 plug-in substituted:
@@ -149,7 +153,8 @@ method = NoLimits.Pooled(;
 the objective (a MAP estimate on the data likelihood with the random effects plugged in at
 their distributional means). It requires a prior on at least one fixed effect. As for
 [`MAP`](mle.md#MAP-Estimation), the finite support of a univariate prior on a scalar
-parameter is added to the optimizer box, so such fits use the box-constrained optimizer;
+parameter, and of each univariate element prior of a `RealVector`, is added to the optimizer
+box (also with `ignore_model_bounds = true`), so such fits use the box-constrained optimizer;
 when an estimate lies on an edge of the prior support, a warning names the parameter. Auto-frozen
 parameters are held constant, and their priors contribute a constant offset to the reported
 objective.

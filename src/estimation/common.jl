@@ -1294,33 +1294,32 @@ end
 # The edges checked are those of the optimizer box: declared bounds (or the scale domain under
 # `ignore_model_bounds`) intersected with the prior support.
 function _warn_unbounded_prior_at_bounds(fe; ignore_model_bounds::Bool = false)
-    priors = get_priors(fe)
-    lower, upper = get_bounds_untransformed(fe)
-    for name in keys(priors)
-        prior = getfield(priors, name)
-        prior isa Priorless && continue
-        prior isa Distributions.UnivariateDistribution || continue
-        l, u = lower[name], upper[name]
-        (l isa Real && u isa Real) || continue
-        ignore_model_bounds && ((l, u) = _scale_domain(fe, name))
-        pl, pu = try
-            (minimum(prior), maximum(prior))
-        catch
-            (-Inf, Inf)
-        end
-        for (what, b) in (("lower", max(l, pl)), ("upper", min(u, pu)))
-            isfinite(b) || continue
-            lp = try
-                logpdf(prior, b)
+    for name in keys(get_priors(fe))
+        pc = _prior_coords(fe, name; ignore_model_bounds)
+        pc === nothing && continue
+        ps, ls, us, scalar = pc
+        for j in eachindex(ps)
+            prior = ps[j]
+            pl, pu = try
+                (minimum(prior), maximum(prior))
             catch
-                continue
+                (-Inf, Inf)
             end
-            lp == Inf &&
-                @warn "Parameter $(name): the prior density is unbounded at the $(what) " *
-                "bound $(b), so the posterior has no interior mode there. MAP will " *
-                "drive $(name) to the bound and report convergence at a degenerate " *
-                "point. Use a prior that is bounded on the closure of the domain, or " *
-                "tighten the bound."
+            for (what, b) in (("lower", max(ls[j], pl)), ("upper", min(us[j], pu)))
+                isfinite(b) || continue
+                lp = try
+                    logpdf(prior, b)
+                catch
+                    continue
+                end
+                lab = scalar ? name : "$(name)[$(j)]"
+                lp == Inf &&
+                    @warn "Parameter $(lab): the prior density is unbounded at the $(what) " *
+                    "bound $(b), so the posterior has no interior mode there. MAP will " *
+                    "drive $(lab) to the bound and report convergence at a degenerate " *
+                    "point. Use a prior that is bounded on the closure of the domain, or " *
+                    "tighten the bound."
+            end
         end
     end
     return nothing
@@ -1408,21 +1407,51 @@ end
 _is_fminbox_dfo(opt) = opt isa OptimizationOptimJL.Optim.ZerothOrderOptimizer &&
     !(opt isa OptimizationOptimJL.Optim.ParticleSwarm)
 
-# Natural-scale domain of a scalar parameter's scale.
-function _scale_domain(fe, name)
+# Natural-scale domain of the scale of a parameter (element `j` of a RealVector).
+function _scale_domain(fe, name, j::Int = 1)
     tf = get_transform(fe)
-    sk = tf.specs[findfirst(==(name), tf.names)].kind
+    spec = tf.specs[findfirst(==(name), tf.names)]
+    sk = spec.kind === :elementwise ? spec.mask[j] : spec.kind
     sk === :log && return (EPSILON, Inf)
     _is_logit_scale(sk) && return _logit_domain(sk)
     return (-Inf, Inf)
 end
 
+# Univariate priors of the coordinates of a parameter: the prior of a scalar, or the elements
+# of a vector of univariates or of a product distribution; `nothing` otherwise.
+_element_priors(p::Distributions.UnivariateDistribution) = [p]
+_element_priors(p::AbstractVector{<:Distributions.UnivariateDistribution}) = p
+function _element_priors(p::Distributions.MultivariateDistribution)
+    ds = hasfield(typeof(p), :v) ? p.v : hasfield(typeof(p), :dists) ? p.dists : nothing
+    return ds isa AbstractVector{<:Distributions.UnivariateDistribution} ? ds : nothing
+end
+_element_priors(p) = nothing
+
+# Coordinates of a RealNumber or RealVector with univariate (element) priors (#525, #564):
+# (priors, lower, upper, scalar) with the declared natural-scale bounds, or the domain of
+# each coordinate's scale under `ignore_model_bounds`; `nothing` for other parameters.
+function _prior_coords(fe, name; ignore_model_bounds::Bool = false)
+    ps = _element_priors(getfield(get_priors(fe), name))
+    ps === nothing && return nothing
+    blk = getfield(get_params(fe), name)
+    (blk isa RealNumber || blk isa RealVector) || return nothing
+    lo_u, hi_u = get_bounds_untransformed(fe)
+    ls = Float64.(vcat(getproperty(lo_u, name)))
+    us = Float64.(vcat(getproperty(hi_u, name)))
+    length(ps) == length(ls) || return nothing
+    if ignore_model_bounds
+        for j in eachindex(ls)
+            ls[j], us[j] = _scale_domain(fe, name, j)
+        end
+    end
+    return ps, ls, us, blk isa RealNumber
+end
+
 # Support edges of the priors on the transformed scale, per free coordinate (±Inf where a
 # prior adds nothing to the declared bounds, or to the scale domain under
-# `ignore_model_bounds`). Only univariate priors on scalar parameters; an edge outside the
-# domain of the parameter's scale is skipped (#525, #564).
+# `ignore_model_bounds`). Univariate priors on scalars and the univariate element priors of
+# a RealVector; an edge outside the domain of the coordinate's scale is skipped (#525, #564).
 function _prior_support_bounds_t(fe, free_names; ignore_model_bounds::Bool = false)
-    priors = get_priors(fe)
     lo_u, hi_u = get_bounds_untransformed(fe)
     tf = get_transform(fe)
     lo_t, hi_t = get_bounds_transformed(fe)
@@ -1431,29 +1460,39 @@ function _prior_support_bounds_t(fe, free_names; ignore_model_bounds::Bool = fal
     plo .= -Inf
     phi .= Inf
     for name in free_names
-        prior = getfield(priors, name)
-        prior isa Distributions.UnivariateDistribution || continue
-        l, u = getproperty(lo_u, name), getproperty(hi_u, name)
-        (l isa Real && u isa Real) || continue
-        ignore_model_bounds && ((l, u) = _scale_domain(fe, name))
-        pl, pu = try
-            (Float64(minimum(prior)), Float64(maximum(prior)))
-        catch
-            continue
+        pc = _prior_coords(fe, name; ignore_model_bounds)
+        pc === nothing && continue
+        ps, ls, us, scalar = pc
+        lo_n, hi_n = copy(ls), copy(us)
+        on_lo, on_hi = falses(length(ps)), falses(length(ps))
+        for j in eachindex(ps)
+            pl, pu = try
+                (Float64(minimum(ps[j])), Float64(maximum(ps[j])))
+            catch
+                continue
+            end
+            pl > ls[j] && (lo_n[j] = pl; on_lo[j] = true)
+            pu < us[j] && (hi_n[j] = pu; on_hi[j] = true)
         end
-        (pl > l || pu < u) || continue
+        (any(on_lo) || any(on_hi)) || continue
         i = findfirst(==(name), tf.names)
         lo_new = ComponentArray(float.(collect(lo_u)), getaxes(lo_u))
         hi_new = ComponentArray(float.(collect(hi_u)), getaxes(hi_u))
-        setproperty!(lo_new, name, max(l, pl))
-        setproperty!(hi_new, name, min(u, pu))
+        setproperty!(lo_new, name, scalar ? lo_n[1] : lo_n)
+        setproperty!(hi_new, name, scalar ? hi_n[1] : hi_n)
         tl, tu = try
             _transform_bounds((lo_new, hi_new), [name], [tf.specs[i]]; params = get_params(fe))
         catch
             continue
         end
-        pl > l && isfinite(tl[name]) && setproperty!(plo, name, tl[name])
-        pu < u && isfinite(tu[name]) && setproperty!(phi, name, tu[name])
+        tlv, tuv = vcat(tl[name]), vcat(tu[name])
+        plv, phv = vcat(getproperty(plo, name)), vcat(getproperty(phi, name))
+        for j in eachindex(ps)
+            on_lo[j] && isfinite(tlv[j]) && (plv[j] = tlv[j])
+            on_hi[j] && isfinite(tuv[j]) && (phv[j] = tuv[j])
+        end
+        setproperty!(plo, name, scalar ? plv[1] : plv)
+        setproperty!(phi, name, scalar ? phv[1] : phv)
     end
     return collect(plo), collect(phi)
 end
@@ -1473,12 +1512,16 @@ function _prior_edge_estimates(fe, free_names, θ_hat_t, θ_hat_u; ignore_model_
                 for i in eachindex(v)
         ], ax
     )
-    priors = get_priors(fe)
     for name in free_names
-        s = getproperty(at, name)
-        (s isa Real && s != 0) || continue
-        prior = getfield(priors, name)
-        push!(out, (name, s < 0 ? "lower" : "upper", Float64(s < 0 ? minimum(prior) : maximum(prior))))
+        pc = _prior_coords(fe, name; ignore_model_bounds)
+        pc === nothing && continue
+        ps, _, _, scalar = pc
+        sv = vcat(getproperty(at, name))
+        for j in eachindex(sv)
+            sv[j] == 0 && continue
+            lab = scalar ? name : Symbol("$(name)[$(j)]")
+            push!(out, (lab, sv[j] < 0 ? "lower" : "upper", Float64(sv[j] < 0 ? minimum(ps[j]) : maximum(ps[j]))))
+        end
     end
     return out
 end
@@ -1536,11 +1579,19 @@ function resolve_optimizer_bounds(
             ub = min.(ub, phi)
             empty = findfirst(i -> lb[i] > ub[i], eachindex(lb))
             if empty !== nothing
-                name = _flat_names_for_free(fe, collect(free_names))[empty]
-                prior = getfield(get_priors(fe), name)
+                label = _flat_names_for_free(fe, collect(free_names))[empty]
+                # parameter and element of the flat coordinate
+                k, name = empty, first(free_names)
+                for n in free_names
+                    name = n
+                    m = length(getproperty(lower_ca, n))
+                    k <= m && break
+                    k -= m
+                end
+                prior = _element_priors(getfield(get_priors(fe), name))[k]
                 throw(
                     ArgumentError(
-                        "$(method_label): the bounds [$(lb_user[empty]), $(ub_user[empty])] (transformed scale) of `$(name)` do not overlap the support [$(minimum(prior)), $(maximum(prior))] of its prior, so the posterior density is zero on the whole box. Widen lb/ub or change the prior."
+                        "$(method_label): the bounds [$(lb_user[empty]), $(ub_user[empty])] (transformed scale) of `$(label)` do not overlap the support [$(minimum(prior)), $(maximum(prior))] of its prior, so the posterior density is zero on the whole box. Widen lb/ub or change the prior."
                     )
                 )
             end
@@ -1574,9 +1625,12 @@ function resolve_optimizer_bounds(
     end
     # With a box Optimization.jl wraps Optim optimizers in Fminbox, which rejects Newton-type ones.
     if use_bounds && optimizer isa Union{OptimizationOptimJL.Newton, OptimizationOptimJL.NewtonTrustRegion}
+        # MAP/PooledMap keep the prior-support box under ignore_model_bounds (#564)
+        keeps_box = prior_support &&
+            any(isfinite, Iterators.flatten(_prior_support_bounds_t(fe, free_names; ignore_model_bounds = true)))
         throw(
             ArgumentError(
-                "$(method_label): $(nameof(typeof(optimizer))) cannot be used with bounds: Optimization.jl then wraps the optimizer in Optim.Fminbox, which supports only first-order optimizers. The bounds come from $(prior_bounds ? "the finite support of a prior, which MAP and PooledMap use as a bound" : user_bounds ? "lb/ub" : "the bounds declared in @fixedEffects"). $(prior_bounds ? "Use" : "Pass ignore_model_bounds = true (and no lb/ub), or use") a first-order optimizer such as LBFGS()."
+                "$(method_label): $(nameof(typeof(optimizer))) cannot be used with bounds: Optimization.jl then wraps the optimizer in Optim.Fminbox, which supports only first-order optimizers. The bounds come from $(prior_bounds ? "the finite support of a prior, which MAP and PooledMap use as a bound" : user_bounds ? "lb/ub" : "the bounds declared in @fixedEffects"). $(prior_bounds || keeps_box ? "Use" : "Pass ignore_model_bounds = true (and no lb/ub), or use") a first-order optimizer such as LBFGS().$(keeps_box && !prior_bounds ? " The finite support of a prior (also the Uniform(lower, upper) prior implied by declared bounds) stays a bound under ignore_model_bounds = true." : "")"
             )
         )
     end
@@ -6029,14 +6083,28 @@ end
 # ((Inf - μ) / σ), and likewise at a support edge (log(0) at 0 for LogNormal); such a
 # bound truncates nothing, so only the other bound enters the normalizer.
 function _logpdf_ad(d::Truncated{<:ContinuousUnivariateDistribution}, x::Real)
-    lo, hi = d.lower, d.upper
+    lo_inf, hi_inf = _trunc_inert(d)
     d0 = d.untruncated
-    lo_inf = lo === nothing || isinf(lo) || lo <= minimum(d0)
-    hi_inf = hi === nothing || isinf(hi) || hi >= maximum(d0)
     insupport(d, x) || return logpdf(d, x)
     lo_inf && hi_inf && return logpdf(d0, x)
     (lo_inf || hi_inf) || return logpdf(d, x)
-    return logpdf(d0, x) - (lo_inf ? logcdf(d0, hi) : logccdf(d0, lo))
+    return logpdf(d0, x) - (lo_inf ? logcdf(d0, d.upper) : logccdf(d0, d.lower))
+end
+
+# Bounds of a truncation that truncate nothing (absent, ±Inf, or outside the support).
+function _trunc_inert(d::Truncated)
+    lo, hi, d0 = d.lower, d.upper, d.untruncated
+    return lo === nothing || isinf(lo) || lo <= minimum(d0), hi === nothing || isinf(hi) || hi >= maximum(d0)
+end
+
+# `d` without its inert bounds: the moments of a Truncated with a Dual bound at ±Inf have
+# NaN partials, which demoted the Pooled plug-in to zero (#566).
+function _trunc_finite(d::Truncated)
+    lo_inf, hi_inf = _trunc_inert(d)
+    lo_inf && hi_inf && return d.untruncated
+    lo_inf && return truncated(d.untruncated; upper = d.upper)
+    hi_inf && return truncated(d.untruncated; lower = d.lower)
+    return d
 end
 function _logpdf_ad(d::MvNormal{<:Real, <:Distributions.PDMats.PDMat}, x::AbstractVector{<:Real})
     length(x) == length(d) ||
@@ -6423,6 +6491,23 @@ function _re_mean(dist)
     m === nothing && return mean(dist)
     return [mean(mi) for mi in m]
 end
+
+# One-sided truncated Normal: closed form μ ± σ φ(α) / Φ(∓α) in logs; Distributions' mean is
+# NaN under ForwardDiff there, also for the keyword form (#566).
+function _re_mean(d::Truncated{<:Normal})
+    d1 = _trunc_finite(d)
+    d1 isa Truncated || return mean(d1)
+    lo, hi = d1.lower, d1.upper
+    (lo === nothing || hi === nothing) || return mean(d1)
+    μ, σ = params(d1.untruncated)
+    α = ((lo === nothing ? hi : lo) - μ) / σ
+    lo === nothing && return μ - σ * exp(logpdf(Normal(), α) - logcdf(Normal(), α))
+    return μ + σ * exp(logpdf(Normal(), α) - logccdf(Normal(), α))
+end
+_re_mean(d::Truncated) = mean(_trunc_finite(d))
+
+_re_median(d) = median(d)
+_re_median(d::Truncated) = median(_trunc_finite(d))
 
 # Population plug-in `v` (prior mean, or the zero fallback when `mean` is undefined)
 # replaced by the Monte Carlo mean of `predict(re_mode = :population)` where the prior
