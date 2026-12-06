@@ -831,8 +831,12 @@ end
     end
 
     # A Laplace RE has no support edge but a kink at its location, so it takes the batch
-    # score too. For a Normal outcome the split integral is the exact marginal (#595).
+    # score too, also when a helper function returns it. For a Normal outcome the split
+    # integral is the exact marginal (#595).
     model_l = @Model begin
+        @helpers begin
+            lap(m, s) = Distributions.Laplace(m, s)
+        end
         @covariates begin
             t = Covariate()
         end
@@ -842,7 +846,7 @@ end
             σ = RealNumber(0.5, scale = :log)
         end
         @randomEffects begin
-            η = RandomEffect(Distributions.Laplace(a, s); column = :ID)
+            η = RandomEffect(lap(a, s); column = :ID)
         end
         @formulas begin
             y ~ Normal(η, σ)

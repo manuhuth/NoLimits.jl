@@ -506,6 +506,11 @@ end
     df_c = insertcols(NoLimits.get_df(dm), :c => 1.0)
     dm_c = DataModel(_GHQ_LAPL_IFELSE_MODEL, df_c; primary_id = :ID, time_col = :t)
     @test NoLimits._re_kink_possible(dm_c) && NoLimits._edge_possible(dm_c)
+    # The `:ebe` screen of Multistart takes the batch score for both (#550).
+    @test !NoLimits._ebe_screen_per_individual(dm) && !NoLimits._ebe_screen_per_individual(dm_c)
+    screen(d) = NoLimits._ebe_screen_batch_score(d, θs, (), NamedTuple(), 30)
+    @test screen(dm) ≈ laplace_marginal(dm, θs) rtol = 1.0e-8
+    @test screen(dm_c) ≈ screen(dm) rtol = 1.0e-8
     for m in (NoLimits.Laplace(), NoLimits.FOCEI(), NoLimits.GHQuadrature(level = 3))
         v, g = NoLimits.objective_and_gradient(m, dm, θs)
         v_c, g_c = NoLimits.objective_and_gradient(m, dm_c, θs)
