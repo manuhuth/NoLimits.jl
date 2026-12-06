@@ -321,6 +321,29 @@ import Turing   # MCMC/VI need the Turing extension loaded (#36)
         fj = θ -> lp(bp(Copulas.JoeCopula(2, θ)), [5, 12])
         @test ForwardDiff.derivative(fj, 6.0) ≈ FiniteDifferences.central_fdm(5, 1)(fj, 6.0) rtol = 1.0e-6
         @test sum(exp(lp(bp(Copulas.GumbelCopula(2, 10.0)), [a, b])) for a in 0:8, b in 0:40) ≈ 1 atol = 1.0e-8
+        # Derivatives of Gaussian cells (#558). A tiny cell is integrated along the first
+        # margin, whose parameter enters through the ends: the upper end lost its derivative.
+        N01 = Normal()
+        for h in (-3.0, -0.4, 1.3)
+            @test ForwardDiff.derivative(x -> cext._log_integral(z -> logpdf(N01, z), -40.0, x), h) ≈
+                pdf(N01, h) / cdf(N01, h) rtol = 1.0e-8
+        end
+        fdm7 = FiniteDifferences.central_fdm(7, 1; max_range = 0.005)
+        for (ρ, y) in ((-0.9, [0, 0]), (0.8, [0, 9]))
+            f1 = l -> lp(gsk(ρ, l, 3.0), y)
+            @test exp(f1(2.0)) < 1.0e-6
+            @test ForwardDiff.derivative(f1, 2.0) ≈ fdm7(f1, 2.0) rtol = 1.0e-6
+            # the same cell with the margins swapped: the parameter enters through the integrand
+            @test ForwardDiff.derivative(f1, 2.0) ≈ ForwardDiff.derivative(l -> lp(gsk(ρ, 3.0, l), reverse(y)), 2.0) rtol = 1.0e-8
+        end
+        # The bivariate normal cdf at ties of its arguments, |r| >= 0.925: closed-form partials.
+        dbvn(h, k, r) = pdf(N01, h) * cdf(N01, (k - r * h) / sqrt(1 - r^2))
+        for (h, k, r) in ((0.7, 0.7, 0.95), (0.0, 0.0, 0.99), (0.7, -0.7, -0.95), (0.7, 0.3, 0.95))
+            @test ForwardDiff.gradient(v -> cext._bvncdf(v[1], v[2], r), [h, k]) ≈ [dbvn(h, k, r), dbvn(k, h, r)] atol = 1.0e-10
+        end
+        # Two margins with separate parameters at equal values tie the cell bounds.
+        ft = l -> lp(gsk(0.95, l[1], l[2]), [2, 3])
+        @test ForwardDiff.gradient(ft, [2.0, 2.0]) ≈ FiniteDifferences.grad(fdm7, ft, [2.0, 2.0])[1] rtol = 1.0e-5
 
         drng = Xoshiro(3)
         df_d = DataFrame(vec([(ID = i, t = Float64(j), y = rand(drng, d)) for i in 1:6, j in 1:4]))

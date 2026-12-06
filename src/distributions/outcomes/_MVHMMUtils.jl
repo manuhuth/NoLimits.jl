@@ -71,17 +71,18 @@ end
     return Expr(:block, body...)
 end
 
-# Joint MvNormal emission: handles missings via analytic marginalization.
+# Joint MvNormal emission: handles missings via analytic marginalization. `_logpdf_ad`
+# keeps the off-diagonal covariance gradient under Enzyme reverse (#371).
 function _mv_emission_logpdf(dist::MvNormal, row::Tuple)
     vals, mask = row
-    mask === nothing && return logpdf(dist, vals)
+    mask === nothing && return _logpdf_ad(dist, vals)
     obs_idx = findall(mask)
     isempty(obs_idx) && return zero(float(Distributions.partype(dist)))
     y_obs = vals[obs_idx]
-    length(obs_idx) == length(vals) && return logpdf(dist, y_obs)
+    length(obs_idx) == length(vals) && return _logpdf_ad(dist, y_obs)
     μ_obs = dist.μ[obs_idx]
     Σ_obs = Matrix(dist.Σ)[obs_idx, obs_idx]
-    return logpdf(MvNormal(μ_obs, Σ_obs), y_obs)
+    return _logpdf_ad(MvNormal(μ_obs, Σ_obs), y_obs)
 end
 
 # Other multivariate distributions: missings not supported.

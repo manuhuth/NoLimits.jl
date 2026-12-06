@@ -776,3 +776,26 @@ end
     res_vi = fit_model(dm, NoLimits.VI(; turing_kwargs = (max_iter = 10, progress = false)))
     @test res_vi isa FitResult
 end
+
+# Opt-in like enzyme_compat_proxy_tests.jl: Enzyme is not a test dependency. Kept out of
+# enzyme_smoke_impl.jl: under its process-wide `strictAliasing!(false)` Enzyme fails on
+# MvNormal emissions with an EnzymeNoTypeError.
+if get(ENV, "NOLIMITS_TEST_ENZYME", "false") == "true" && VERSION >= v"1.12.5" &&
+        Base.find_package("Enzyme") !== nothing
+    import Enzyme
+    @testset "MV HMM: joint MvNormal emission under Enzyme reverse at a diagonal covariance (opt-in) (#558)" begin
+        # Distributions' logpdf loses the off-diagonal covariance gradient there (#371).
+        # Rows: no missing element type, complete, partially observed.
+        for y in ([-0.9, 0.4, 0.1], Union{Missing, Float64}[-0.9, 0.4, 0.1], [-0.9, 0.4, missing])
+            row = NoLimits._mv_prepare_row(y)
+            f = let row = row
+                v -> NoLimits._mv_emission_logpdf(
+                    MvNormal([v[1], 0.5, 0.0], [1.0 v[2] 0.0; v[2] 1.0 0.0; 0.0 0.0 1.5]), row
+                )
+            end
+            g = collect(Enzyme.gradient(Enzyme.set_runtime_activity(Enzyme.Reverse), Enzyme.Const(f), [-1.0, 0.0])[1])
+            @test g ≈ ForwardDiff.gradient(f, [-1.0, 0.0]) rtol = 1.0e-10
+            @test g[2] != 0
+        end
+    end
+end

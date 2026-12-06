@@ -84,6 +84,7 @@ function _log_integral(g, lo, hi)
     n = 64
     L, U = Float64(_primal(lo)), Float64(_primal(hi))
     L < U || return nothing
+    hi_kept = true
     for _ in 1:12
         Δ = (U - L) / n
         gs = [_finite_or_neg_inf(_primal(g(L + (i - 0.5) * Δ))) for i in 1:n]
@@ -91,11 +92,14 @@ function _log_integral(g, lo, hi)
         gmax == -Inf && return nothing
         i1 = findfirst(>(gmax - 40), gs)
         i2 = findlast(>(gmax - 40), gs)
+        hi_kept &= i2 + 1 >= n
         L, U = L + max(i1 - 2, 0) * Δ, L + min(i2 + 1, n) * Δ
         i2 - i1 >= 8 && break
     end
     a = L == _primal(lo) ? lo : L
-    b = U == _primal(hi) ? hi : U
+    # A kept upper end is recomputed as L + n * Δ and equals `hi` only up to rounding, so
+    # it is recognised by the flag; it keeps the value U and takes the partials of `hi`.
+    b = hi_kept ? U + (hi - _primal(hi)) : U
     W, X = _BVN_W[3], _BVN_X[3]
     panels = 4
     hw = (b - a) / (2 * panels)
@@ -370,7 +374,9 @@ end
 
 # Generic-type port of StatsFuns.bvnuppercdf (Genz's Drezner-Wesolowsky variant),
 # P(X > h, Y > k) for finite h, k. Differences: no r == 0 shortcut, so the
-# derivative in r survives at 0, and abs(h - k) instead of sqrt((h - k)^2).
+# derivative in r survives at 0, and one comparison `h >= k` orders h and k for |h - k|,
+# max(h, k) and the r < 0 correction: their kinks at h == k cancel, and abs, max and a
+# second comparison would pick different sides for a Dual at a tie.
 const _BVN_W = (
     (0.1713244923791705, 0.3607615730481384, 0.4679139345726904),
     (
@@ -414,10 +420,11 @@ function _bvnu(h, k, r)
         k = -k
         hk = -hk
     end
+    hgek = h >= k
     if abs(r) < 1
         as = (1 - r) * (1 + r)
         a = sqrt(as)
-        b = abs(h - k)
+        b = hgek ? h - k : k - h
         bs = b^2
         c = (4 - hk) / 8
         d = (12 - hk) / 16
@@ -440,10 +447,10 @@ function _bvnu(h, k, r)
         bvn /= -2pi
     end
     if r > 0
-        return bvn + _normcdf(-max(h, k))
+        return bvn + _normcdf(-(hgek ? h : k))
     end
     bvn = -bvn
-    k > h && (bvn += _normcdf(k) - _normcdf(h))
+    hgek || (bvn += _normcdf(k) - _normcdf(h))
     return bvn
 end
 
