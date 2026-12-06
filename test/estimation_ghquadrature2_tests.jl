@@ -1295,6 +1295,26 @@ end
     @test NoLimits.get_converged(r)
 end
 
+@testset "GHQuadrature edge modes of a bounded RE warn once, without self-advice (#594)" begin
+    # Gamma(0.5, b) prior and three subjects with negative data: EB modes on η = 0.
+    n = 12
+    rng = Xoshiro(2)
+    df = DataFrame(ID = repeat(1:n, inner = 4), t = repeat([0.0, 1, 2, 4], n), y = 0.0)
+    for i in 1:n
+        q = i <= 3 ? 0.0 : rand(rng, Gamma(0.5, 1.0))
+        for k in 1:4
+            r = 4(i - 1) + k
+            df.y[r] = (i <= 3 ? -0.5 : q * exp(-0.3 * df.t[r])) + 0.3 * randn(rng)
+        end
+    end
+    dm = DataModel(_GHQ_GAMMA_DECAY_MODEL, df; primary_id = :ID, time_col = :t)
+    # `:auto` refits at several levels; only the returned level reports.
+    res = @test_logs (:warn, r"only the returned empirical Bayes estimates are affected") min_level = Base.CoreLogging.Warn fit_model(
+        dm, GHQuadrature(); constants = (; a = 0.5)
+    )
+    @test NoLimits.get_method(res).level > 5
+end
+
 # ── Mini-batching over RE batches (#281) ─────────────────────────────────────
 
 struct _GHQMBRec
