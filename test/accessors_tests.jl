@@ -226,6 +226,23 @@ end
     @test_throws "got a Pooled fit" NL.predict(fx_pooled(), fx_re_df(); re_mode = :marginal)
 end
 
+@testset "EBEs of a crossed design: level-wise predict and simulate_data input (#576, #577)" begin
+    res = fx_mg_laplace()
+    θ = NL.get_params(res; scale = :untransformed)
+    re = NL.get_random_effects(res)
+    eid = Dict(zip(re.η_id.ID, re.η_id.η_id_1))
+    esite = Dict(zip(re.η_site.SITE, re.η_site.η_site_1))
+    # get_random_effects output is accepted as random_effects as it is.
+    sim = simulate_data(fx_mg_dm(); theta_untransformed = θ, random_effects = re, noise = false)
+    @test sim.y ≈ NL.get_residuals(res; residuals = [:raw]).fitted
+    # :ebe resolves each level separately: a seen ID at the other seen SITE keeps both
+    # EBEs, a new ID at a seen SITE gets the prior mean for ID only.
+    nd = DataFrame(ID = [1, 99], SITE = [:B, :A], t = [0.0, 0.0])
+    p = NL.predict(res, nd; re_mode = :ebe).prediction
+    @test p ≈ [θ.a + eid[1] + esite[:B], θ.a + esite[:A]]
+    @test NL.predict(res, fx_mg_df(); re_mode = :ebe).prediction ≈ sim.y
+end
+
 @testset "Post-fit accessors default to the fit's ODE settings (F18)" begin
     crude = (abstol = 0.1, reltol = 0.1)
     # closed_form = :off: the linear fixture ODE would otherwise skip the solver.

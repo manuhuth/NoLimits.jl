@@ -456,6 +456,11 @@ end
     @test [p[1] for p in pts] ≈ [0.1, 0.1, 0.3, 0.4, 0.4] atol = 1.0e-6
     @test [p[2] for p in pts] ≈ [0.0, 0.0, 0.0, 0.4, 0.4] atol = 1.0e-6
     @test plot_wres_pred(res_v) !== nothing
+    # predict(:ebe) per level (#577): subject 1 at its trained level A and a new level D,
+    # subject 2 at level B only (trained on subject 1, pinned by the fit).
+    e = Dict(zip(NoLimits.get_random_effects(res_v).η_year.YEAR, NoLimits.get_random_effects(res_v).η_year.η_year_1))
+    nd = DataFrame(ID = [1, 1, 2], YEAR = [:A, :D, :B], t = [0.0, 1.0, 0.0])
+    @test NoLimits.predict(res_v, nd; re_mode = :ebe).prediction ≈ [e[:A], 0.0, 0.4] atol = 1.0e-6
     @test plot_observed_profiles(res) !== nothing
     @test plot_observed_profiles(dm) !== nothing
 

@@ -960,9 +960,9 @@ from `res`; how the random effects are chosen is controlled by `re_mode`:
   "PRED"), so the predictions apply to previously unseen subjects. For an MCMC/VI fit
   the fixed effects are integrated over `marginal_draws` posterior draws rather than
   plugged in at their posterior mean.
-- `:ebe`: reuse the empirical-Bayes estimate from the fit for any subject whose
-  random-effect grouping signature is present in the training data (the individual
-  "IPRED"); subjects not seen in training fall back to the population value.
+- `:ebe`: reuse the empirical-Bayes estimates from the fit (the individual "IPRED").
+  Each random-effect level is resolved on its own: a level present in the training data
+  takes its estimate, a new level the prior mean, as in [`fit_cv`](@ref).
 - `:reestimate`: compute a fresh empirical-Bayes estimate on `newdata` while holding
   the fitted fixed effects, so new subjects that carry their own observations get an
   individual prediction.
@@ -972,9 +972,9 @@ from `res`; how the random effects are chosen is controlled by `re_mode`:
   nonlinearity of the model (`E[f(η)]` vs `f(E[η])`); use `:ebe`/`:reestimate` for
   subject-specific predictions.
 
-Matching in `:ebe` is on the whole random-effect grouping signature, so in
-a hierarchical model a subject with a new primary id counts as unseen even if it shares
-a known upper level. `:ebe`/`:reestimate`/`:marginal` need a random-effects method
+In a hierarchical or crossed design, a subject with a new primary id that shares a known
+upper level (say a site) gets the trained estimate for that level and the prior mean for
+its own, and a known subject at a new occasion keeps its own estimate. `:ebe`/`:reestimate`/`:marginal` need a random-effects method
 (Laplace, FOCEI, VEM, GHQuadrature, MCEM, or SAEM; `:reestimate` excludes GHQuadrature) and
 are not available for MCMC/VI posterior-draw fits (whose `:population` path already
 integrates the posterior).
@@ -1159,8 +1159,8 @@ function _validate_predict_re_mode(res::FitResult, dm::DataModel, re_mode::Symbo
     return nothing
 end
 
-# Build the per-individual η for :ebe — training EBE for seen subjects (matched on the
-# whole re_groups signature), RE prior mean for the rest.
+# Build the per-individual η for :ebe level by level, as fit_cv does (#577): a trained level
+# takes its EBE, a new level the RE prior mean, a level in constants_re its fixed value.
 function _predict_eta_ebe(
         res::FitResult, dm_new::DataModel, θ::ComponentArray,
         constants_re::NamedTuple
@@ -1178,43 +1178,24 @@ function _predict_eta_ebe(
         dm_old, res, NamedTuple()
     )
     η_train = _eta_from_eb(dm_old, batch_infos, bstars, const_cache, θu)
-    re_to_eta = Dict{Any, ComponentArray}(
-        get_re_groups(get_individuals(dm_old)[i]) => η_train[i]
-            for i in 1:length(get_individuals(dm_old))
-    )
     fixed_maps = _normalize_constants_re(dm_new, constants_re)
     re_names = get_re_names(get_random(get_model(dm_new)))
+    level_train = _cv_trained_levels(dm_old, re_names)
     for j in 1:length(get_individuals(dm_new))
         ind = get_individuals(dm_new)[j]
-        key = get_re_groups(ind)
-        haskey(re_to_eta, key) || continue
-        η_vec[j] = isempty(fixed_maps) ? re_to_eta[key] :
-            _eta_with_fixed_levels(ind, re_to_eta[key], re_names, fixed_maps)
+        g = get_re_groups(ind)
+        any(re -> any(l -> haskey(level_train, (re, l)), _cv_levels(g, re)), re_names) || continue
+        η0 = η_vec[j]
+        η_vec[j] = _cv_test_eta(
+            ind, re_names, fixed_maps, (re, lvl) -> begin
+                t = get(level_train, (re, lvl), nothing)
+                t === nothing || return _cv_level_value(η_train[t[1]], re, t[3], t[2])
+                lv = _cv_levels(g, re)
+                return _cv_level_value(η0, re, length(lv), findfirst(isequal(lvl), lv))
+            end
+        )
     end
     return η_vec
-end
-
-# Rebuild an individual's η so fixed random-effect levels win over the stored EBE,
-# which supplies every free level (#251).
-function _eta_with_fixed_levels(ind, η_ebe, re_names, fixed_maps::NamedTuple)
-    lookup = Dict{Tuple{Symbol, Any}, Any}()
-    dims = Dict{Symbol, Int}()
-    for re in re_names
-        g = getfield(get_re_groups(ind), re)
-        v = getproperty(η_ebe, re)
-        if g isa AbstractVector && length(g) > 1
-            for (gi, lvl) in pairs(g)
-                lookup[(re, lvl)] = v[gi]
-            end
-            dims[re] = v[1] isa AbstractVector ? length(v[1]) : 1
-        else
-            lookup[(re, g isa AbstractVector ? g[1] : g)] = v
-            dims[re] = v isa AbstractVector ? length(v) : 1
-        end
-    end
-    return _assemble_individual_eta(
-        ind, re_names, dims, fixed_maps, (re, lvl, dim) -> lookup[(re, lvl)]
-    )
 end
 
 # Draw-wise predictive mean for MCMC/VI fits: evaluate the population prediction at each
