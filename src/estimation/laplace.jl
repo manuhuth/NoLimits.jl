@@ -3684,7 +3684,8 @@ function _laplace_obj_term(
     if ebe_cache.edge
         r = _edge_obj_term(
             dm, info, θ, b, const_cache, cache, bi; hessian = hessian, hmode = hmode,
-            hess_cache = ebe_cache.hess_cache, use_cache = use_cache, ad_cache = ad_cache
+            hess_cache = ebe_cache.hess_cache, use_cache = use_cache, ad_cache = ad_cache,
+            ebe = ebe_cache
         )
         r === nothing || return r
     end

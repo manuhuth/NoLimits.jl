@@ -388,7 +388,8 @@ function _edge_obj_term(
         dm::DataModel, info::REBatchInfo, θ::ComponentArray, b,
         const_cache::REConstantsCache, cache::_LLCache, bi::Int;
         hessian, hmode::_HessMode, hess_cache = nothing, use_cache::Bool = false,
-        ad_cache = nothing, coords = _edge_coords(dm, info, θ, b, cache)
+        ad_cache = nothing, coords = _edge_coords(dm, info, θ, b, cache), ebe = nothing,
+        kink = missing
     )
     coords === nothing && return nothing
     infT = convert(eltype(θ), Inf)
@@ -412,6 +413,9 @@ function _edge_obj_term(
     f = _LaplaceLogfBatch(dm, info, θ, const_cache, cache, tctx)
     if any(coords[3])
         g = ForwardDiff.gradient(f, bv, _logfb_grad_cfg(f, bv), Val(false))
+        kink === missing &&
+            (kink = _edge_kink_set(dm, info, θ, b, const_cache, cache, bi, ebe, coords))
+        kink === nothing || kink.ecoords === nothing || (g = _kink_edge_tilt(g, kink))
     else
         g = zeros(eltype(θ), length(bv))   # no active coordinate: the slope is not used
         _edge_far(g, C, bv, e, coords) && return nothing
@@ -451,12 +455,26 @@ function _edge_lift_bstar(
     return bl
 end
 
+# Kinks of log f at the mode (laplace_kink.jl) with the active edges of `coords` stacked as
+# constraint rows (#597); `nothing` without kinks. `ebe`: EBE cache with the kink memo.
+function _edge_kink_set(
+        dm::DataModel, info::REBatchInfo, θ::ComponentArray, b,
+        const_cache::REConstantsCache, cache::_LLCache, bi::Int, ebe, coords
+    )
+    ks = ebe === nothing ? _kink_active_set(dm, info, θ, b, const_cache, cache)[2] :
+        _kink_detect!(ebe, bi, dm, info, θ, b, const_cache, cache)
+    ks === nothing && return nothing
+    return _kink_with_edges(ks, coords, findall(coords[3]), length(b))
+end
+
 # Value and θ-gradient of the batch term with the one-sided term, or `nothing` (interior
 # path). Ψ = ψ(log f, g, vech H, b, e) with the total derivative
 # dΨ/dθ = ∂Ψ/∂θ + (db̂/dθ)' ∂Ψ/∂b: active coordinates move with their edge, the free ones by
 # db̂_F/dθ = (-H_FF)⁻¹ (∂g_F/∂θ + H_FA de_A/dθ) with the exact Hessian. A mode on kinks of
-# log f with no coordinate on an edge takes d log f/dθ and db̂/dθ of the kink active set
-# (laplace_kink.jl, #597). `ebe`: the EBE cache holding the kink memo, or nothing.
+# log f takes d log f/dθ and db̂/dθ of the kink active set (laplace_kink.jl, #597), with the
+# active edges as constraint rows; the slope on those edges is then the edge multiplier
+# (`_kink_edge_tilt`), with its θ-derivative from the same system. `ebe`: the EBE cache
+# holding the kink memo, or nothing.
 function _edge_grad_batch(
         dm::DataModel, info::REBatchInfo, θ::ComponentArray, b,
         const_cache::REConstantsCache, cache::_LLCache, bi::Int;
@@ -465,11 +483,15 @@ function _edge_grad_batch(
     )
     coords = _edge_coords(dm, info, θ, b, cache)
     coords === nothing && return nothing
+    kink = any(coords[3]) ?
+        _edge_kink_set(dm, info, θ, b, const_cache, cache, bi, ebe, coords) : missing
     val = _edge_obj_term(
         dm, info, θ, b, const_cache, cache, bi; hessian = hessian, hmode = hmode,
-        hess_cache = hess_cache, use_cache = use_cache, coords = coords
+        hess_cache = hess_cache, use_cache = use_cache, coords = coords, kink = kink
     )
     val === nothing && return nothing
+    kink === missing &&
+        (kink = _edge_kink_set(dm, info, θ, b, const_cache, cache, bi, ebe, coords))
     nb = length(b)
     nθ = length(θ)
     nv = _ntri(nb)
@@ -481,11 +503,6 @@ function _edge_grad_batch(
     pinned = findall(act)
     A = js[pinned]
     free = setdiff(1:nb, A)
-    # ponytail: kinks together with active edge coordinates keep the smooth formula; that
-    # needs the edge rows in the kink KKT system
-    kink = !isempty(A) ? nothing : ebe === nothing ?
-        _kink_active_set(dm, info, θ, b, const_cache, cache)[2] :
-        _kink_detect!(ebe, bi, dm, info, θ, b, const_cache, cache)
     dE = ForwardDiff.jacobian(θv -> _edge_values(dm, info, θv, cache, coords), θ)
     e0 = _edge_values(dm, info, θ, cache, coords)
     b = _edge_lift_bstar(dm, info, θ, b, const_cache, cache, coords, pinned, free, kink)
@@ -505,8 +522,10 @@ function _edge_grad_batch(
     h0 = v0[(nb + 2):end]
     _edge_full_rank(_edge_unvech(h0, nb)) || return infeasible
     # the slope enters only through the active coordinates
+    kedge = kink !== nothing && kink.ecoords !== nothing
+    ktilt = kedge && ksens !== nothing
     gA = zero(g0)
-    gA[A] .= g0[A]
+    gA[A] .= (kedge ? _kink_edge_tilt(g0, kink) : g0)[A]
     w = ForwardDiff.gradient(x -> _edge_psi(x, nb, coords), vcat(gA, h0, b, e0))
     wg = zero(g0)
     wg[A] .= w[A]
@@ -515,10 +534,12 @@ function _edge_grad_batch(
     we = w[(2nb + nv + 1):end]
     Gθ = Jθ[2:(nb + 1), :]
     env = ksens === nothing ? Jθ[1, :] : ksens.grad_logf   # d log f(b̂(θ), θ)/dθ at a kink
-    dθ = env .+ Gθ' * wg .+ Jθ[(nb + 2):end, :]' * wh .+ dE' * we
+    tθ = ktilt ? transpose(ksens.dtilt) * wg[js[kink.em]] : Gθ' * wg
+    dθ = env .+ tθ .+ Jθ[(nb + 2):end, :]' * wh .+ dE' * we
     Hex = Jb[1:nb, :]
     Hex = (Hex .+ Hex') ./ 2
-    db = (ksens === nothing ? g0 : zero(g0)) .+ Hex * wg .+ Jb[(nb + 1):end, :]' * wh .+ wb
+    db = (ksens === nothing ? g0 : zero(g0)) .+ (ktilt ? zero(g0) : Hex * wg) .+
+        Jb[(nb + 1):end, :]' * wh .+ wb
     dbdθ = zeros(promote_type(eltype(Jθ), eltype(Jb), eltype(dE)), nb, nθ)
     dEA = dE[pinned, :]
     dbdθ[A, :] .= dEA
@@ -534,13 +555,31 @@ function _edge_grad_batch(
     return (logf = val.logf, logdet = val.logdet, grad = ComponentArray(grad, axs))
 end
 
+# Gradient norm of log f over the free coordinates `free` of a constrained mode b, with the
+# rows of the outcome kinks active at b projected out (#597): a free coordinate on a kink
+# keeps a one-sided slope.
+struct _EdgeKinkNorm{D, I, T, C, L}
+    dm::D
+    info::I
+    θ::T
+    const_cache::C
+    cache::L
+end
+function (k::_EdgeKinkNorm)(b, g, free)
+    gf = g[free]
+    ks = _kink_active_set(k.dm, k.info, k.θ, b, k.const_cache, k.cache)[2]
+    ks === nothing && return maximum(abs, gf)
+    Jt = transpose(ks.J[:, free])
+    return maximum(abs, gf .- Jt * (Jt \ gf))
+end
+
 # Primal active-set Newton ascent of log f over the box [lo, hi] (`_edge_bounds` with `pin`)
 # from b0 (Float64 θ). Coordinates on an edge (or, with the gradient `g0` of a failed
 # interior solve, pushed toward one) start active and are set to the edge; a free coordinate that reaches
 # an edge becomes active, an active one whose slope points inward is released. Returns
 # (b, logf, g_norm) with g_norm the gradient norm over the free coordinates, or `nothing`
 # when the iteration fails.
-function _edge_pin(f::F, b0, g0, lo, hi, gtol::Float64; maxiters::Int = 50) where {F}
+function _edge_pin(f::F, b0, g0, lo, hi, gtol::Float64; maxiters::Int = 50, gnorm = nothing) where {F}
     nb = length(b0)
     b = Float64[clamp(_laplace_value(b0[j]), lo[j], hi[j]) for j in 1:nb]
     act = zeros(Int, nb)
@@ -607,10 +646,12 @@ function _edge_pin(f::F, b0, g0, lo, hi, gtol::Float64; maxiters::Int = 50) wher
     g = ForwardDiff.gradient(f, b, _logfb_grad_cfg(f, b), Val(false))
     fval = Float64(f(b))
     (isfinite(fval) && all(isfinite, g)) || return nothing
-    gn = 0.0
     for j in 1:nb
-        act[j] == 0 ? (gn = max(gn, abs(g[j]))) : (act[j] * g[j] >= 0 || return nothing)
+        act[j] == 0 || act[j] * g[j] >= 0 || return nothing
     end
+    free = findall(==(0), act)
+    gn = maximum(abs, view(g, free); init = 0.0)
+    (gn > gtol && gnorm !== nothing) && (gn = gnorm(b, g, free))
     gn <= gtol || return nothing
     return (b = b, logf = fval, g_norm = gn)
 end
@@ -621,10 +662,15 @@ function _edge_store!(cache::_LaplaceCache, bi::Int, r)
     return nothing
 end
 
-# A coordinate of b on its edge (or on the exact support edge, one float beyond).
+# A coordinate of b on its edge (or on the exact support edge, one float beyond), or within
+# 1e-8 (relative) of it: an interior solve can stop there with the slope pointing out.
 function _edge_reached(b, bounds)
     lo, hi = bounds
-    return any(j -> _laplace_value(b[j]) <= lo[j] || _laplace_value(b[j]) >= hi[j], eachindex(lo))
+    near(v, e) = isfinite(e) && abs(v - e) <= 1.0e-8 * max(1.0, abs(e))
+    return any(eachindex(lo)) do j
+        v = Float64(_laplace_value(b[j]))
+        v <= lo[j] || v >= hi[j] || near(v, lo[j]) || near(v, hi[j])
+    end
 end
 
 # Warm start with coordinates on an edge (the previous constrained mode): solve the
@@ -639,7 +685,10 @@ function _edge_pin_warm!(
     (w !== nothing && length(w) == length(lo)) || return false
     _edge_reached(w, bounds) || return false
     f = _LaplaceLogfBatch(dm, info, θ_val, const_cache, ll_cache, tctx)
-    r = _edge_pin(f, w, nothing, lo, hi, Float64(grad_tol))
+    r = _edge_pin(
+        f, w, nothing, lo, hi, Float64(grad_tol);
+        gnorm = _EdgeKinkNorm(dm, info, θ_val, const_cache, ll_cache)
+    )
     r === nothing && return false
     _edge_store!(cache, bi, r)
     return true
@@ -658,8 +707,13 @@ function _edge_pin_solved(
     bc = Float64[clamp(_laplace_value(b[j]), lo[j], hi[j]) for j in eachindex(lo)]
     g = ForwardDiff.gradient(f, bc, _logfb_grad_cfg(f, bc), Val(false))
     all(isfinite, g) || return nothing
-    r = _edge_pin(f, bc, g, lo, hi, Float64(grad_tol))
-    r === nothing && return nothing
+    r = _edge_pin(
+        f, bc, g, lo, hi, Float64(grad_tol);
+        gnorm = _EdgeKinkNorm(dm, info, θ_val, const_cache, ll_cache)
+    )
+    # a result off every edge would only replace the interior mode (and its kinks) by a
+    # less accurate one
+    (r === nothing || !_edge_reached(r.b, bounds)) && return nothing
     r.logf >= logf_b - 1.0e-8 * (1 + abs(logf_b)) || return nothing
     return r
 end

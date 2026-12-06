@@ -371,6 +371,60 @@ end
     @test collect(g1) ≈ FiniteDifferences.grad(fdm, lm, x0)[1] rtol = 1.0e-6
 end
 
+# A bounded intercept and a free slope: a mode can be held on the edge and on a kink at once.
+const _LAPLACE_OUTCOME_EDGE_MODEL2 = @Model begin
+    @fixedEffects begin
+        μ = RealNumber(0.8)
+        ω = RealNumber(0.6, scale = :log)
+        τ = RealNumber(0.5, scale = :log)
+        bL = RealNumber(0.25, scale = :log)
+    end
+    @covariates begin
+        t = Covariate()
+    end
+    @randomEffects begin
+        η = RandomEffect(truncated(Normal(0.0, ω), 0.0, Inf); column = :ID)
+        κ = RandomEffect(Normal(0.0, τ); column = :ID)
+    end
+    @formulas begin
+        y ~ Distributions.Laplace(μ + η + κ * t, bL)
+    end
+end
+
+@testset "Outer gradient with an active edge and a kink in one batch (#597)" begin
+    # subjects 1-4 lie below μ: η is held on its edge while κ sits on a kink
+    rng = Xoshiro(597)
+    df = DataFrame(ID = String[], t = Float64[], y = Float64[])
+    for i in 1:8
+        e = i <= 4 ? -0.6 : 0.3 + 0.5 * rand(rng)
+        k = 0.3 * randn(rng)
+        for tj in (0.0, 0.5, 1.0, 1.5)
+            push!(df, ("p$i", tj, 0.8 + e + k * tj + rand(rng, Distributions.Laplace(0.0, 0.1))))
+        end
+    end
+    dm = DataModel(_LAPLACE_OUTCOME_EDGE_MODEL2, df; primary_id = :ID, time_col = :t)
+    θ = ComponentArray(μ = 0.8, ω = 0.6, τ = 0.5, bL = 0.25)
+    x0 = collect(θ)
+    bstars, infos, cc, _, cache = NoLimits._empirical_bayes_batches(dm, θ; edge = true)
+    llc = cache isa AbstractVector ? cache[1] : cache
+    both = count(eachindex(infos)) do i
+        co = NoLimits._edge_coords(dm, infos[i], θ, bstars[i], llc)
+        co !== nothing && any(co[3]) &&
+            NoLimits._kink_active_set(dm, infos[i], θ, bstars[i], cc, llc)[2] !== nothing
+    end
+    @test both >= 2
+    # the inner solve ends within about 1e-9 of a kink, which leaves noise of about 1e-8 in
+    # the value: a fixed wide step keeps it out of the differences
+    fdm = central_fdm(5, 1; adapt = 0, factor = 1.0e8, max_range = 1.0e-3)
+    for m in (NoLimits.Laplace(), NoLimits.FOCEI())
+        _, g = NoLimits.objective_and_gradient(m, dm, θ)
+        obj(x) = NoLimits.objective_and_gradient(m, dm, ComponentArray(x, getaxes(θ)))[1]
+        @test collect(g) ≈ FiniteDifferences.grad(fdm, obj, x0)[1] rtol = 1.0e-4
+    end
+    gu(x) = collect(NoLimits.objective_and_gradient(NoLimits.Laplace(), dm, ComponentArray(x, getaxes(θ)))[2])
+    @test ForwardDiff.jacobian(gu, x0) ≈ FiniteDifferences.jacobian(fdm, gu, x0)[1] rtol = 1.0e-4
+end
+
 @testset "Hessian-based inner optimizer gets a SecondOrder adtype (#471, #587)" begin
     # OptimizationBase warned once per inner solve when the adtype was not SecondOrder.
     # fx_mg_dm has nested batches, solved on the block-arrow path (#587)

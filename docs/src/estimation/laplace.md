@@ -345,6 +345,10 @@ log densities are linear on the support), the formula above is undefined, the ob
 reparameterisation (for example a `Normal` random effect on the log scale) do not rely on
 this approximation.
 
+A batch can have active edge coordinates and, at the same time, a mode on a kink of a
+piecewise-linear outcome such as `Distributions.Laplace` (see [FOCEI](focei.md)). The outer
+gradient then holds the active coordinates on their edges and the kinks active together.
+
 ## Fixing Known Random-Effect Levels (`constants_re`)
 
 In some settings, certain random-effect levels are known a priori - for example, a reference group set to zero or a level estimated in a previous analysis. `Laplace` supports fixing selected random-effect levels to specified values while estimating the remaining levels via EB.

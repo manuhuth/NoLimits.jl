@@ -23,11 +23,71 @@
 # tolerance of the default inner solve (`NewtonInner(x_abstol = 1e-10)`).
 const _KINK_TOL = 1.0e-8
 
-struct _KinkSet
+struct _KinkSet{E}
     ys::Vector{Float64}    # observed values of the active observations
     sel::Vector{Int}       # their positions in `_focei_obs_dists_batch` order
-    c::Vector{Float64}     # their residuals at the mode
-    J::Matrix{Float64}     # ∂c/∂b at the mode (full row rank)
+    c::Vector{Float64}     # their residuals at the mode, then 0 for each edge row
+    J::Matrix{Float64}     # ∂c/∂b at the mode (full row rank), edge rows last
+    ecoords::E             # `nothing`, or the batch edges `(js, sg, act)` (laplace_edge.jl)
+    em::Vector{Int}        # entries of `ecoords` held on their edge: rows `_edge_row`
+end
+_KinkSet(ys, sel, c, J) = _KinkSet(ys, sel, c, J, nothing, Int[])
+
+# Constraint row of a held entry of `_edge_coords`: -sg (b_j - e) >= 0 inside the support
+# for an edge, b_j - μ for a Laplace random-effect kink (`sg` 0).
+_edge_row(s::Int) = s == 0 ? 1 : -s
+
+# The kink set `ks` with the active support edges `em` of `coords` stacked as constraint
+# rows (#597): the kink rows kept are linearly independent on the free coordinates (a row
+# in the span of the edge rows is implied by them). `nothing` when no kink row remains.
+function _kink_with_edges(ks::_KinkSet, coords, em::Vector{Int}, nb::Int)
+    isempty(em) && return ks
+    js, sg, _ = coords
+    free = setdiff(1:nb, js[em])
+    isempty(free) && return nothing
+    Jf = ks.J[:, free]
+    F = qr(Matrix(transpose(Jf)), ColumnNorm())
+    d = abs.(diag(F.R))
+    (isempty(d) || d[1] == 0) && return nothing
+    rank = count(>(1.0e-10 * d[1]), d)
+    keep = sort!(F.p[1:rank])
+    E = zeros(length(em), nb)
+    for (r, m) in enumerate(em)
+        E[r, js[m]] = _edge_row(sg[m])
+    end
+    return _KinkSet(
+        ks.ys[keep], ks.sel[keep], vcat(ks.c[keep], zeros(length(em))),
+        vcat(ks.J[keep, :], E), coords, em
+    )
+end
+
+# The constraints of `ks` at (θ, b): kink residuals, then the rows of the held entries.
+function _kink_constraints(
+        dm::DataModel, info::REBatchInfo, θ::ComponentArray, b,
+        const_cache::REConstantsCache, cache::_LLCache, ks::_KinkSet
+    )
+    r = _kink_residuals(dm, info, θ, b, const_cache, cache, ks.ys, ks.sel)
+    ks.ecoords === nothing && return r
+    js, sg, _ = ks.ecoords
+    e = _edge_values(dm, info, θ, cache, ks.ecoords)
+    return vcat(r, [_edge_row(sg[m]) * (b[js[m]] - e[m]) for m in ks.em])
+end
+
+# Slope of log f along the active edge coordinates on the kink manifold (#597): the edge
+# multipliers of the stacked system, g + Jᵀν on those coordinates. The one-sided slope
+# ForwardDiff returns there depends on the side of the kink.
+function _kink_edge_tilt(g::AbstractVector, ks::_KinkSet)
+    nk = length(ks.sel)
+    F = lu(ks.J * transpose(ks.J); check = false)
+    issuccess(F) || return g
+    ν = -(F \ (ks.J * g))
+    gt = g .+ transpose(ks.J[1:nk, :]) * ν[1:nk]
+    out = copy(g)
+    js = ks.ecoords[1]
+    for m in ks.em
+        out[js[m]] = gt[js[m]]
+    end
+    return out
 end
 
 # c_A(θ, b) = y_A - μ_A(θ, b) for the observations `sel`; NaN when the model fails.
@@ -110,11 +170,21 @@ function _kink_sensitivity(
         const_cache::REConstantsCache, cache::_LLCache, ks::_KinkSet
     )
     J = ks.J
+    nk = length(ks.sel)
     F = lu(J * transpose(J); check = false)
     issuccess(F) || return nothing
-    # u moves every active residual to c > 0; p is the step back onto the manifold
-    u = transpose(J) * (F \ Float64[sum(abs, view(J, k, :)) for k in axes(J, 1)])
+    # u moves every kink residual to c > 0 and keeps the edge rows (u = 0 on coordinates
+    # held on an edge); p is the step back onto the manifold
+    u = transpose(J) *
+        (F \ Float64[k <= nk ? sum(abs, view(J, k, :)) : 0.0 for k in axes(J, 1)])
     p = transpose(J) * (F \ ks.c)
+    # exactly 0 on held coordinates: a rounding step could leave the support
+    if ks.ecoords !== nothing
+        for m in ks.em
+            u[ks.ecoords[1][m]] = 0.0
+            p[ks.ecoords[1][m]] = 0.0
+        end
+    end
     t = _KINK_TOL / (2 * maximum(abs, u))
     s1 = _kink_branch_sensitivity(dm, info, θ, b .- p .+ t .* u, const_cache, cache, ks)
     s1 === nothing && return nothing
@@ -122,6 +192,7 @@ function _kink_sensitivity(
     s2 === nothing && return nothing
     return (
         grad_logf = 2 .* s1.grad_logf .- s2.grad_logf, dbdθ = 2 .* s1.dbdθ .- s2.dbdθ,
+        dtilt = 2 .* s1.dtilt .- s2.dtilt,
     )
 end
 
@@ -131,7 +202,7 @@ function _kink_branch_sensitivity(
         const_cache::REConstantsCache, cache::_LLCache, ks::_KinkSet
     )
     axs = getaxes(θ)
-    nθ, nb, m = length(θ), length(b), length(ks.sel)
+    nθ, nb, m = length(θ), length(b), size(ks.J, 1)
     T = promote_type(eltype(θ), eltype(b))
     x = Vector{T}(undef, nθ + nb)
     copyto!(x, 1, θ, 1, nθ)
@@ -139,7 +210,7 @@ function _kink_branch_sensitivity(
     θof = z -> ComponentArray(z[1:nθ], axs)
     bof = z -> z[(nθ + 1):end]
     logf = z -> _laplace_logf_batch(dm, info, θof(z), bof(z), const_cache, cache)
-    cfun = z -> _kink_residuals(dm, info, θof(z), bof(z), const_cache, cache, ks.ys, ks.sel)
+    cfun = z -> _kink_constraints(dm, info, θof(z), bof(z), const_cache, cache, ks)
     tag = _nl_tag(_TagOnePassX(), x)
     chunk = ForwardDiff.Chunk(x)
     g = ForwardDiff.gradient(
@@ -153,7 +224,8 @@ function _kink_branch_sensitivity(
     Cθ, J = Jc[:, 1:nθ], Jc[:, (nθ + 1):end]
     W = zeros(T, nb, nb)
     C = zeros(T, nb, nθ)
-    if m < nb
+    ne = length(ks.em)
+    if m < nb || ne > 0
         # free directions remain: second derivatives of the Lagrangian B + νᵀc
         Fν = lu(J * transpose(J); check = false)
         issuccess(Fν) || return nothing
@@ -161,7 +233,7 @@ function _kink_branch_sensitivity(
         gbfun = z -> begin
             θz, bz = θof(z), bof(z)
             lag = bw -> _laplace_logf_batch(dm, info, θz, bw, const_cache, cache) +
-                dot(ν, _kink_residuals(dm, info, θz, bw, const_cache, cache, ks.ys, ks.sel))
+                dot(ν, _kink_constraints(dm, info, θz, bw, const_cache, cache, ks))
             cfg = ForwardDiff.GradientConfig(
                 lag, bz, ForwardDiff.Chunk(bz), _nl_tag(_TagOnePassFb(), bz, θz)
             )
@@ -175,12 +247,16 @@ function _kink_branch_sensitivity(
         Wm = M[:, (nθ + 1):end]
         W = (Wm .+ transpose(Wm)) ./ 2
     end
-    # m == n_b: W and C only enter dν/dθ, so zeros give db*/dθ = -J⁻¹ C_θ
+    # m == n_b without edge rows: W and C only enter dν/dθ, so zeros give db*/dθ = -J⁻¹ C_θ
     FK = lu([W transpose(J); J zeros(T, m, m)]; check = false)
     issuccess(FK) || return nothing
-    dbdθ = -(FK \ [C; Cθ])[1:nb, :]
+    sol = -(FK \ [C; Cθ])
+    dbdθ = sol[1:nb, :]
     all(isfinite, dbdθ) || return nothing
-    return (grad_logf = gθ .+ transpose(dbdθ) * gb, dbdθ = dbdθ)
+    # d/dθ of the held-coordinate slope g_j + (Jᵀν)_j = -row λ (`_kink_edge_tilt`)
+    sg = ks.ecoords === nothing ? Int[] : ks.ecoords[2][ks.em]
+    dtilt = -_edge_row.(sg) .* sol[(nb + m - ne + 1):(nb + m), :]
+    return (grad_logf = gθ .+ transpose(dbdθ) * gb, dbdθ = dbdθ, dtilt = dtilt)
 end
 
 # `_laplace_lift_bstar` for a mode on the kinks `ks`: the value of b* with the partials
