@@ -1581,6 +1581,34 @@ end
         logpdf(Normal(exp(-2v[1]), v[2]), 0.52)
     @test ll2(collect(θ2)) ≈ ll2_an(collect(θ2)) rtol = 1.0e-7
     @test ForwardDiff.gradient(ll2, collect(θ2)) ≈ ForwardDiff.gradient(ll2_an, collect(θ2)) rtol = 1.0e-5
+    # Output paths solve up to such a time instead of clamping it (#567): simulate_data and
+    # get_residuals report x(12) on the missing y1 row on both ODE paths. Before the start
+    # (y2 at t = 0) the clamp to x(0) stays (#512).
+    k2 = θ2.k
+    for cf in (:off, :auto)
+        mc = set_solver_config(model2; closed_form = cf, kwargs = (; abstol = 1.0e-10, reltol = 1.0e-10))
+        dmc = DataModel(mc, df2; primary_id = :ID, time_col = :t)
+        sim2 = simulate_data(dmc; replace_missings = true, noise = false)
+        @test sim2.y1[3] ≈ exp(-12k2) rtol = 1.0e-6
+        @test sim2.y2[1:2] ≈ [1.0, 1.0] rtol = 1.0e-8
+        r2 = get_residuals(dmc; residuals = [:raw])
+        @test only(r2.fitted[(r2.observable .== :y1) .& (r2.time .== 2.0)]) ≈ exp(-12k2) rtol = 1.0e-6
+        # An infusion (rate 0.5 on [0.5, 4.5]) that stops after the span end: x(9) on the
+        # missing y1 row includes the stop on both paths.
+        df3 = DataFrame(
+            ID = 1, t = [0.5, 1.0, 2.0, 3.0], dt = [0.0, 0.0, 0.0, 3.0], EVID = [1, 0, 0, 0],
+            AMT = [2.0, 0.0, 0.0, 0.0], RATE = [0.5, 0.0, 0.0, 0.0], CMT = 1,
+            y1 = Union{Missing, Float64}[missing, 1.1, 1.3, missing],
+            y2 = Vector{Union{Missing, Float64}}(missing, 4)
+        )
+        dm3 = @test_logs (:warn, r"truncat") match_mode = :any DataModel(
+            mc, df3; primary_id = :ID, time_col = :t, evid_col = :EVID, amt_col = :AMT,
+            rate_col = :RATE, cmt_col = :CMT
+        )
+        @test last(get_individual(dm3, 1).tspan) < 4.5
+        x9 = exp(-9k2) + 0.5 / k2 * (1 - exp(-4k2)) * exp(-4.5k2)
+        @test simulate_data(dm3; replace_missings = true, noise = false).y1[4] ≈ x9 rtol = 1.0e-6
+    end
     # y2 observed at t = 0.5 needs x(-0.5): still rejected, naming the outcome.
     df2_bad = DataFrame(
         ID = 1, t = [0.5, 1.0], dt = 0.0,
@@ -1663,6 +1691,8 @@ end
     @test err_up isa ErrorException
     @test occursin("later than the dynamic covariate support", err_up.msg)
     @test occursin("2.5", err_up.msg)
+    # Output paths do not solve this DE past the covariate support for x1(t + 0.5) (#567).
+    @test !NoLimits._needs_offset_probe(model)
 
     # Shifted dynamic-covariate calls in @formulas are checked against the support too.
     shift_model = @Model begin

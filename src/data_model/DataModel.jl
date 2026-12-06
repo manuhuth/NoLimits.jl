@@ -2189,7 +2189,7 @@ function DataModel(
 
     if !isempty(truncated_infusions)
         details = join(["$(id): dose at t=$(t0i) stops at t=$(st)" for (id, t0i, st) in truncated_infusions], ", ")
-        @warn "Infusion stop time is after the end of the integration span, so the infusion is truncated and less than AMT is delivered ($(details)). Extend the observation times (or t0/formula offsets) past the infusion end if the full dose should be delivered."
+        @warn "Infusion stop time is after the end of the integration span ($(details)): the data cover only part of the infusion, so less than AMT is delivered within the span (the dose is truncated at the span end). Formula times after the span end (closed-form solutions, and plotting, prediction and simulation) use the infusion up to its stop time. Extend the observation times (or t0/formula offsets) past the infusion end if the fit should see the full dose."
     end
 
     if !isempty(bad_ids)

@@ -180,6 +180,18 @@ end
     end
     @test isfinite(loglik)
 
+    # The dense plotting grid ends at the span end 1.25, where x1(t + 0.25) needs x1(1.5):
+    # the numerical plotting solve extends to it (#567). Simulation keeps the `:saveat` span.
+    m_off = set_solver_config(model; saveat_mode = :saveat, closed_form = :off)
+    dm_off = DataModel(m_off, df; primary_id = :ID, time_col = :t)
+    ind_off = get_individual(dm_off, 1)
+    sol_d, _ = NoLimits._solve_dense_individual(dm_off, ind_off, θ, η)
+    @test last(sol_d.prob.tspan) >= 1.5
+    acc_d = NoLimits._sol_accessors_from_cached(dm_off, ind_off, sol_d, θ, η)
+    obs_end = calculate_formulas_obs(m_off, θ, η, const_covariates_i, NoLimits._dense_vary(dm_off, 1.25), acc_d)
+    @test mean(obs_end.y) ≈ exp(-0.3 * 1.25) + exp(-0.3 * 1.5) rtol = 1.0e-3
+    @test NoLimits._simulate_sol_accessors(dm_off, 1, θ, η).x1.sol.prob.tspan == ind_off.tspan
+
     # DynamicCovariateVector components `w.a(t)` in DE states and signals must match
     # the equivalent scalar DynamicCovariates.
     vec_model = @Model begin
@@ -320,6 +332,31 @@ end
         else
             @test f(v_late) ≈ ll_an(v_late) rtol = 1.0e-7
         end
+        # An infusion (rate 1 on [0.75, 3.75]) that stops after the span end 3 (#567): the
+        # closed form keeps the stop for the lead t - τ = 5, and both paths simulate it.
+        xinf(s, k) = 5.0 * exp(-k * s) +
+            (s <= 0.75 ? 0.0 : (1 - exp(-k * (min(s, 3.75) - 0.75))) / k * exp(-k * max(s - 3.75, 0.0)))
+        tt_inf = [0.5, 1.0, 2.0, 3.0]
+        yy_inf = [2.6, 2.45, 2.05, 1.25]
+        df_inf = DataFrame(
+            ID = 1, t = [0.5, 0.75, 1.0, 2.0, 3.0], EVID = [0, 1, 0, 0, 0], AMT = [0.0, 3.0, 0.0, 0.0, 0.0],
+            RATE = [0.0, 1.0, 0.0, 0.0, 0.0], CMT = 1, y = Union{Missing, Float64}[2.6, missing, 2.45, 2.05, 1.25]
+        )
+        dm_inf = @test_logs (:warn, r"truncat") match_mode = :any DataModel(
+            m, df_inf; primary_id = :ID, time_col = :t, evid_col = :EVID, amt_col = :AMT,
+            rate_col = :RATE, cmt_col = :CMT
+        )
+        ll_inf_an(v) = sum(logpdf(Normal(xinf(s - v[2], v[1]), v[3]), y) for (s, y) in zip(tt_inf, yy_inf))
+        v_inf = [0.5, -2.0, 0.2]
+        f_inf = v -> NoLimits.loglikelihood(dm_inf, ComponentArray(v, getaxes(θl)), ComponentArray())
+        if cf === :off
+            @test f_inf(v_inf) == -Inf
+        else
+            @test f_inf(v_inf) ≈ ll_inf_an(v_inf) rtol = 1.0e-7
+            @test ForwardDiff.gradient(f_inf, v_inf) ≈ ForwardDiff.gradient(ll_inf_an, v_inf) rtol = 1.0e-6
+        end
+        acc_inf = NoLimits._simulate_sol_accessors(dm_inf, 1, ComponentArray(v_inf, getaxes(θl)), ComponentArray())
+        @test acc_inf.x1(5.0) ≈ xinf(5.0, 0.5) rtol = 1.0e-7
     end
 end
 

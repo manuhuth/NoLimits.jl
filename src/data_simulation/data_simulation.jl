@@ -63,15 +63,26 @@ end
 # context, solve the individual's ODE problem, and return the solution accessors
 # (`nothing` for non-DE models). Draws no randomness, so factoring this out of
 # the simulators leaves their RNG streams unchanged.
-_needs_offset_probe(model) =
-    isempty(get_formulas_crossings(model.formulas.formulas)) && _has_param_time_queries(model)
+# Whether a formula time can lie after the span end: a parameter-dependent time, or a known
+# time with a positive offset (past the span on a row whose outcome is missing, #567). A DE
+# driven by dynamic covariates cannot be solved past their support, so there the known
+# times stay clamped.
+function _needs_offset_probe(model)
+    de = get_de(model)
+    (de === nothing || !isempty(get_formulas_crossings(model.formulas.formulas))) && return false
+    _has_param_time_queries(model) && return true
+    cov = get_covariates(model)
+    isdisjoint(cov.dynamic, get_de_meta(de).fun_syms) || return false
+    queries = _formula_time_queries(model, get_de_states(de), get_de_signals(de), cov)
+    return any(q -> any(>(0), q[2]) || !isempty(q[3]), queries)
+end
 
 """
     _formula_offset_end(dm, ind, θ, η, acc) -> Union{Nothing, Float64}
 
-End time that the parameter-dependent formula times (`x(t + τ)`) of `ind` need outside the
-likelihood (#533): the formulas are evaluated on the observation rows with recording
-accessors, and the largest offset of a requested time over its row time is added to the end
+End time that the formula times of `ind` need outside the likelihood: parameter-dependent
+times (`x(t + τ)`, #533) and known times on rows whose outcome is missing (#567). The
+formulas are evaluated on the observation rows with recording accessors, and the largest offset of a requested time over its row time is added to the end
 of the span, so a dense grid up to that end stays inside the solve. `nothing` when the span
 suffices, the model has no such times or has crossings (whose horizon is the span end), or
 no solution has an end (closed form).
@@ -97,17 +108,20 @@ function _formula_offset_end(dm::DataModel, ind::Individual, θ, η, acc)
         catch err
             _is_numeric_error(err) || rethrow()
         end
-        isfinite(ref[]) && (need = max(need, t1 + (ref[] - Float64(vrow.t))))
+        # the row itself can lie after the span end (all its offsets negative, #567)
+        isfinite(ref[]) && (need = max(need, ref[], t1 + (ref[] - Float64(vrow.t))))
     end
     # margin: `t1 + τ` on the grid can round above `t1 + (t_k + τ - t_k)`
     return need > t1 ? need + 1.0e-8 * max(1.0, abs(need)) : nothing
 end
 
-# Solves with the individual's span unless a parameter-dependent formula time needs a later
-# end (#533); then solves once more up to that end.
+# Solves with the individual's span unless a formula time needs a later end (#533, #567);
+# then solves once more up to that end. A `:saveat` solve has only literal offsets, which the
+# span already covers on every row.
 function _sim_acc_extended(dm::DataModel, idx::Int, θ, η, tspan, acc)
     tspan === nothing || return acc
     ind = get_individuals(dm)[idx]
+    get_saveat(ind) === nothing || return acc
     t1 = _formula_offset_end(dm, ind, θ, η, acc)
     t1 === nothing && return acc
     return _simulate_sol_accessors(dm, idx, θ, η; tspan = promote(first(get_tspan(ind)), t1))

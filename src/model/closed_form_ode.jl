@@ -541,8 +541,8 @@ function _cf_build_segments(
         mode, A, b_base::Vector{T}, x0::Vector{T}, t0f, tspan,
         events
     ) where {T}
-    tend = float(tspan[2])
-    etimes = sort!(filter(t -> t > t0f && t <= tend, collect(events.all_times)))
+    # events after the span end too (an infusion stop), so later formula times stay exact (#567)
+    etimes = sort!(filter(>(t0f), collect(events.all_times)))
     infusion = collect(Float64, events.init_infusion_rates)
     seg_t = Float64[t0f]
     seg_x0 = Vector{T}[x0]
