@@ -37,7 +37,7 @@ function _vi_info_elbos(info)
 end
 
 function _vi_converged(
-        info, max_iter::Int; window::Int = 20, rtol::Float64 = 1.0e-3, atol::Float64 = 1.0e-6
+        info, max_iter::Int; window::Int = 20, rtol::Float64 = 0.0, atol::Float64 = 1.0e-6
     )
     isempty(info) && return false
     if length(info) < max_iter
@@ -279,7 +279,8 @@ function NoLimits._vi_fit_impl(
     )
     algorithm = get(method.turing_kwargs, :algorithm, nothing)
     conv_window = Int(get(method.turing_kwargs, :convergence_window, 20))
-    conv_rtol = Float64(get(method.turing_kwargs, :convergence_rtol, 1.0e-3))
+    # Default 0: an ELBO difference is in nats, so a tolerance relative to |ELBO| loosens the test as the data grow (#563).
+    conv_rtol = Float64(get(method.turing_kwargs, :convergence_rtol, 0.0))
     conv_atol = Float64(get(method.turing_kwargs, :convergence_atol, 1.0e-6))
     conv_window >= 1 || error("VI convergence_window must be >= 1.")
     conv_rtol >= 0 || error("VI convergence_rtol must be >= 0.")

@@ -420,6 +420,12 @@ NoLimits-managed keys:
 - `progress` / `show_progress` (default: `false`)
 - `convergence_window`, `convergence_rtol`, `convergence_atol` (NoLimits convergence rule)
 
+The convergence flag is `true` when the run stops before `max_iter`, or when the ELBO trace
+is stationary over the last `convergence_window` iterations (defaults `20`,
+`convergence_rtol = 0`, `convergence_atol = 1e-6`). It certifies ELBO stationarity only,
+not that the variational distribution is close to its optimum: the ELBO changes little
+with the scale of the variational distribution.
+
 !!! note
     VI is not supported for models with random effects. Use `MCMC` for full Bayesian
     inference on mixed-effects models.

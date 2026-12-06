@@ -84,6 +84,10 @@ end
     # A run of fewer than 10 windows is still transient, however flat its end looks.
     @test !_TuringExt._vi_converged(flat[1:20], 20)
     @test !_TuringExt._vi_converged(flat[1:150], 150)
+    # convergence_rtol defaults to 0: a shift of 0.5 nats at |ELBO| = 1e4 is not stationary (#563).
+    shifted = [(elbo = -1.0e4 + (i > 190 ? 0.5 : 0.0) + 0.01 * randn(rng),) for i in 1:200]
+    @test !_TuringExt._vi_converged(shifted, 200)
+    @test _TuringExt._vi_converged(shifted, 200; rtol = 1.0e-3)
 
     @test_logs (:warn, r"did you mean max_iter") NoLimits.VI(turing_kwargs = (max_iters = 50,))
     @test_logs NoLimits.VI(turing_kwargs = (max_iter = 50, convergence_rtol = 1.0e-3))

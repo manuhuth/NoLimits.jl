@@ -84,7 +84,7 @@ method = NoLimits.VI(; turing_kwargs=NamedTuple())
 - `algorithm` (optional AdvancedVI algorithm)
 - `convergence_window`, `convergence_rtol`, `convergence_atol` (NoLimits convergence rule)
 
-The convergence flag is `true` when the optimization stops before `max_iter`, or when the run has at least ten times `convergence_window` iterations and the ELBO trace is stationary at the end: the last `convergence_window` values (default `20`, at least `4`) are split into two halves, and the difference of the half means must not exceed twice its Monte Carlo standard error plus `convergence_atol + convergence_rtol * |ELBO|` (defaults `1e-6` and `1e-3`).
+The convergence flag is `true` when the optimization stops before `max_iter`, or when the run has at least ten times `convergence_window` iterations and the ELBO trace is stationary at the end: the last `convergence_window` values (default `20`, at least `4`) are split into two halves, and the difference of the half means must not exceed twice its Monte Carlo standard error plus `convergence_atol + convergence_rtol * |ELBO|` (defaults `1e-6` and `0`). The rule only decides whether the run is stopped or the ELBO is stationary over the last window; it does not certify that the variational distribution is close to its optimum. The ELBO changes little with the scale of the variational distribution, so a run whose scale is still adapting can be flagged `true`, and a share of stationary runs is flagged `false`. NoLimits does not stop the optimization on this rule.
 
 A key that is not one of the keys above but is within two edits of one (for example `max_iters`) raises a warning, since `Turing.vi` ignores unknown keywords.
 
