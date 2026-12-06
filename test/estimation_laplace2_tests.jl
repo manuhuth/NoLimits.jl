@@ -1594,4 +1594,12 @@ end
     @test all(b -> length(b) == 2 && abs(sum(b) - 1) < 1.0e-12, res.result.eb_modes)
     re = get_random_effects(res)
     @test nrow(re.η) == 6
+    # `MvLogitNormal` has no `mean`: the population value is the Monte Carlo mean of
+    # `predict(re_mode = :population)`, on the simplex, not zeros (#592).
+    pop = NoLimits._mc_mean(MvLogitNormal([θ̂.m], Diagonal([θ̂.s^2])), 2)
+    dm_ln2 = DataModel(model_ln, df; primary_id = :ID, time_col = :t)
+    r2 = NoLimits.reestimate_ebes(dm_ln2, res; individuals = ["i3"])
+    rows = [collect(r[2:end]) for r in eachrow(get_random_effects(dm_ln2, r2).η) if string(r[1]) != "i3"]
+    @test length(rows) == 5 && all(r -> r ≈ pop, rows)
+    @test isfinite(NoLimits.complete_data_loglikelihood(dm_ln, θ̂; eta = :mean))
 end

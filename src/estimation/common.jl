@@ -3185,8 +3185,11 @@ function reestimate_ebes(
             ll_cache_local = ll_cache isa Vector ? ll_cache[1] : ll_cache
             for bi in eachindex(bstars)
                 bi ∈ active_set && continue
-                bstars[bi] = _laplace_default_b0(
-                    dm, batch_infos[bi], θu, const_cache_pre, ll_cache_local
+                bstars[bi] = _re_b_in_support!(
+                    _laplace_default_b0(
+                        dm, batch_infos[bi], θu, const_cache_pre, ll_cache_local
+                    ),
+                    dm, batch_infos[bi], θu, ll_cache_local
                 )
             end
             bstars
@@ -3890,8 +3893,10 @@ function _cdll_terms(
         elseif eta isa NamedTuple
             return getproperty(getproperty(eta, rn), Symbol(string(levval)))
         elseif eta === :mean
-            return _re_mean_or_zero(
-                level_dist[ri][li], get_dims(re_cache)[ri], get_is_scalar(re_cache)[ri]
+            dist = level_dist[ri][li]
+            return _re_value_in_support(
+                rn, dist,
+                _re_mean_or_zero(dist, get_dims(re_cache)[ri], get_is_scalar(re_cache)[ri])
             )
         else # :ebe
             return ebe_map[ri][Symbol(string(levval))]
@@ -6285,6 +6290,37 @@ function _re_mean(dist)
     m = _re_marginals(dist)
     m === nothing && return mean(dist)
     return [mean(mi) for mi in m]
+end
+
+# Population plug-in `v` (prior mean, or the zero fallback when `mean` is undefined)
+# replaced by the Monte Carlo mean of `predict(re_mode = :population)` where the prior
+# has no density at `v` (LogitNormal, MvLogitNormal); other priors keep `v`. The Monte
+# Carlo draws are Float64 only, so a Dual prior (AD over θ) keeps `v` as before.
+function _re_value_in_support(re::Symbol, dist, v)
+    lp = try
+        logpdf(dist, v)
+    catch
+        return v
+    end
+    (lp isa Float64 && !isfinite(lp)) || return v
+    m = _re_population_mean(re, dist, length(v))
+    return v isa AbstractVector ? collect(float.(m)) : float(first(m))
+end
+
+# `_re_value_in_support` applied to every level of the natural-layout batch modes `b`.
+function _re_b_in_support!(b, dm::DataModel, info, θ::ComponentArray, cache)
+    dists_builder = create_random_effect_distribution(get_random(get_model(dm)))
+    θ_re = _symmetrize_psd_params(θ, get_fixed(get_model(dm)))
+    for (ri, re) in enumerate(get_re_names(get_laplace_cache(get_re_group_info(dm))))
+        rinfo = get_re_info(info)[ri]
+        for (li, _) in enumerate(get_levels(get_re_map(rinfo)))
+            const_cov = get_const_cov(get_individuals(dm)[get_reps(rinfo)[li]])
+            dist = getproperty(dists_builder(θ_re, const_cov, cache.model_funs, cache.helpers), re)
+            r = get_ranges(rinfo)[li]
+            b[r] .= _re_value_in_support(re, dist, length(r) == 1 ? b[first(r)] : b[r])
+        end
+    end
+    return b
 end
 
 """

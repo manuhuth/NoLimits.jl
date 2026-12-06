@@ -692,6 +692,8 @@ end
     m_ref = sum(w * (1 / (1 + exp(0.5 - 0.7 * x))) * pdf(Normal(), x) for (x, w) in zip(-12:0.001:12, Iterators.repeated(0.001)))
     @test NL._foce_re_mean(LogitNormal(-0.5, 0.7)) ≈ m_ref rtol = 1.0e-8
     θln = NL.get_params(dm_ln; scale = :untransformed)
+    # No analytic `mean`: the `eta = :mean` plug-in is the Monte Carlo population mean, not 0 (#592).
+    @test isfinite(NL.complete_data_loglikelihood(dm_ln, θln; eta = :mean))
     vln, gln = NL.objective_and_gradient(NL.FOCE(), dm_ln, θln)
     objln(x) = NL.objective_and_gradient(NL.FOCE(), dm_ln, ComponentArray(x, getaxes(θln)))[1]
     @test isfinite(vln)
