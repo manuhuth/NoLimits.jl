@@ -1462,6 +1462,7 @@ function _pooled_solve(
         return -ll + _penalty_value(θu, penalty) + add
     end
 
+    _require_enzyme_backend(method.adtype)
     optf = OptimizationFunction(obj, method.adtype)
     lb, ub, use_bounds, θ0_init = _resolve_optim_bounds(
         fe, free_names, θ0_free_t, method.optimizer, lb, ub, merged_constants;

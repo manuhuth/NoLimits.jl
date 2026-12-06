@@ -2435,6 +2435,7 @@ function optimize_parameters(
             dm, inv_transform(ComponentArray(θt_vec, axs))
         )
     )
+    _require_enzyme_backend(adtype)
     prob = OptimizationProblem(OptimizationFunction(obj, _normalize_adtype(adtype)), collect(θt0))
     sol = Optimization.solve(prob, optimizer; optim_kwargs...)
     θ̂ = symmetrize_psd_parameters(dm, inv_transform(ComponentArray(sol.u, axs)))

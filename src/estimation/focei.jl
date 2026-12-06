@@ -1290,7 +1290,7 @@ function FOCEI(;
     optim_kwargs === nothing &&
         (optim_kwargs = _outer_default_optim_kwargs(optimizer, (; maxiters = 1000)))
     return FOCEI(
-        optimizer, _optim_kwargs_nt("FOCEI", optim_kwargs), _normalize_adtype(adtype; differentiates = false), inner, hess, cache,
+        optimizer, _optim_kwargs_nt("FOCEI", optim_kwargs), _normalize_adtype(adtype), inner, hess, cache,
         ms, lb, ub, ignore_model_bounds, precondition, interaction, :all,
         warm_starts, batch_threading
     )

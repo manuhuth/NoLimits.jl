@@ -1276,6 +1276,7 @@ function _fit_model(
     # differ in size, e.g. nested or partly fixed levels).
     use_fd = nameof(typeof(method.adtype)) === :AutoForwardDiff
     if !use_fd
+        _require_enzyme_backend(method.adtype)
         for bi in keep
             build_re_measure_from_batch(batch_infos[bi], θu0, const_cache, dm, ll_cache) isa
                 GaussianRE || error("VEM: adtype = $(nameof(typeof(method.adtype))) requires Gaussian (Normal/MvNormal) random effects; use the default AutoForwardDiff().")

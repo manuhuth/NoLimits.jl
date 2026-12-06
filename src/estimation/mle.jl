@@ -117,10 +117,8 @@ _ad_serialization(adtype, serialization) =
     EnsembleSerial()
 
 # Bare `AutoEnzyme()` gets runtime activity (and `Duplicated` where the objective captures
-# mutable caches); the conversion lives in NoLimitsEnzymeCoreExt (#432). `differentiates =
-# false` marks methods that never differentiate with `adtype` (Laplace, FOCEI), only in a
-# numeric M-step (MCEM, SAEM; checked there) or reject `AutoEnzyme()` at fit (GHQuadrature).
-function _normalize_adtype(adtype; duplicated::Bool = false, differentiates::Bool = true)
+# mutable caches); the conversion lives in NoLimitsEnzymeCoreExt (#432).
+function _normalize_adtype(adtype; duplicated::Bool = false)
     adtype isa Optimization.AbstractADType || throw(
         ArgumentError(
             "adtype must be an ADTypes backend such as Optimization.AutoForwardDiff(); got $(repr(adtype))."
@@ -128,15 +126,16 @@ function _normalize_adtype(adtype; duplicated::Bool = false, differentiates::Boo
     )
     return adtype
 end
-function _normalize_adtype(adtype::Optimization.AutoEnzyme; duplicated::Bool = false, differentiates::Bool = true)
+function _normalize_adtype(adtype::Optimization.AutoEnzyme; duplicated::Bool = false)
     _require_ext(:NoLimitsEnzymeCoreExt, :Enzyme, "`adtype = AutoEnzyme()`")
-    differentiates && _require_enzyme_backend(adtype)
     return _normalize_enzyme_adtype(adtype, duplicated)
 end
 function _normalize_enzyme_adtype end
 
 # EnzymeCore (the NoLimitsEnzymeCoreExt trigger) is loaded by other dependencies; the gradient
 # needs DifferentiationInterface's Enzyme backend, which only Enzyme itself loads (#548).
+# Checked where a fit first differentiates with `adtype`, so a method may be built before
+# `using Enzyme`.
 _require_enzyme_backend(adtype) = nothing
 _require_enzyme_backend(::Optimization.AutoEnzyme) = _require_ext(
     :DifferentiationInterfaceEnzymeExt, :Enzyme, "`adtype = AutoEnzyme()`";
@@ -213,6 +212,7 @@ function _fit_no_re(
         return -ll + _penalty_value(θu, penalty) + add
     end
 
+    _require_enzyme_backend(method.adtype)
     optf = OptimizationFunction(obj, method.adtype)
     lb, ub, use_bounds, θ0_init = _resolve_optim_bounds(
         fe, free_names, θ0_free_t, method.optimizer, method.lb, method.ub, constants;
