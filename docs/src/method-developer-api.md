@@ -29,12 +29,14 @@ Every function here obeys two conventions:
    individual `η`. Independent-subject models are simply the special case of one individual per
    batch.
 
-The public functions check their arguments once per call. A `b` of another length and a wrong
-number of values in `resolve_fitted_parameters` raise a `DimensionMismatch`; an individual or
-batch index outside the data, an unknown `scale`, a `level` that is not a positive integer or a
-NamedTuple of them, and `n_samples < 1` raise an `ArgumentError`; an unknown constant name in
-`free_parameter_layout` raises an error naming it. The internal kernels the fits use are not
-checked.
+The public functions check their arguments once per call. A `b` of another length, a wrong
+number of values in `resolve_fitted_parameters`, and draws or modes whose batch count or
+per-batch row count does not match `build_re_batch_infos(dm, constants_re)` raise a
+`DimensionMismatch`; an individual or batch index outside the data, an unknown `scale`, a
+`level` that is not a positive integer or a NamedTuple of them, `n_samples < 1`, and a
+`constants_re` passed to `mcem_e_step` that differs from the one of its state raise an
+`ArgumentError`; an unknown constant name in `free_parameter_layout` raises an error naming it.
+The internal kernels the fits use are not checked.
 
 ## The primitives
 

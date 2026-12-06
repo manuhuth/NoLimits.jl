@@ -776,7 +776,7 @@ end
     # free_names subset freezes the complement; gradient is on the free axes.
     _, gsub = NoLimits.mcem_q_objective_and_gradient(dm, θ, draws; part = :q1, free_names = [:a])
     @test length(gsub) == 1
-    @test_throws ErrorException NoLimits.mcem_q_objective_and_gradient(dm, θ, draws, nb + 1; part = :q1)
+    @test_throws ArgumentError NoLimits.mcem_q_objective_and_gradient(dm, θ, draws, nb + 1; part = :q1)
     @test_throws ErrorException NoLimits.mcem_q_objective_and_gradient(dm, θ, draws; part = :bogus)
 end
 
@@ -803,6 +803,24 @@ end
     # Draws feed straight into the M-step primitive.
     Q, g = NoLimits.mcem_q_objective_and_gradient(dm, θ0, d_a; part = :q1, serialization = NoLimits.EnsembleSerial())
     @test isfinite(Q) && all(isfinite, collect(g))
+
+    # #590: draws follow the constants_re layout and are checked against it; a state keeps
+    # the constants_re it was built with
+    cre = (; η = Dict(1 => 0.05))
+    d_p, s_p = NoLimits.mcem_e_step(dm, θ0, method, nothing; rng = MersenneTwister(11), constants_re = cre)
+    @test [size(NoLimits.get_draws(d), 1) for d in d_p] ==
+        [NoLimits.get_batch_re_dim(bi) for bi in NoLimits.build_re_batch_infos(dm, cre)[2]]
+    @test isfinite(
+        NoLimits.mcem_q_objective_and_gradient(
+            dm, θ0, d_p; part = :q2, constants_re = cre, serialization = NoLimits.EnsembleSerial()
+        )[1]
+    )
+    @test all(isfinite, NoLimits.saem_sufficient_statistics(dm, θ0, d_p; constants_re = cre).re.η.mean)
+    @test_throws DimensionMismatch NoLimits.mcem_q_objective_and_gradient(dm, θ0, d_a; part = :q2, constants_re = cre)
+    @test_throws DimensionMismatch NoLimits.saem_sufficient_statistics(dm, θ0, d_a; constants_re = cre)
+    @test_throws ArgumentError NoLimits.mcem_e_step(dm, θ0, method, s_a; constants_re = cre)
+    @test NoLimits.mcem_e_step(dm, θ0, method, s_p; constants_re = cre)[2].iter == 3
+    @test NoLimits.mcem_e_step(dm, θ0, method, s_p)[2].iter == 3
 
     # Round trip: the federated protocol { E-step local -> M-step Q2 (LBFGS over the
     # summed grad) -> M-step Q1 -> repeat } reproduces fit_model(dm, MCEM()).

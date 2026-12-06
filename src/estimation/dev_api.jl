@@ -67,6 +67,17 @@ end
     length(b) == get_batch_re_dim(batch) || _dev_b_length_error(fname, length(b), get_batch_re_dim(batch))
     return nothing
 end
+# Draws laid out for another `constants_re` would be read row by row against this layout.
+function _dev_check_draws(fname::Symbol, infos, draws)
+    length(draws) == length(infos) ||
+        throw(DimensionMismatch("$(fname): got $(length(draws)) draw batches but the model has $(length(infos)); draws must come from the same `dm`/`constants_re`."))
+    for (k, d) in enumerate(draws)
+        n = size(get_draws(d), 1)
+        n == get_batch_re_dim(infos[k]) ||
+            throw(DimensionMismatch("$(fname): draws of batch $(k) have $(n) rows; the batch has get_batch_re_dim = $(get_batch_re_dim(infos[k])). Draws must come from the same `dm`/`constants_re`."))
+    end
+    return nothing
+end
 @inline function _dev_check_index(fname::Symbol, what::String, idx::Integer, n::Int)
     1 <= idx <= n ||
         throw(ArgumentError("$(fname): $(what) index $(idx) is out of range 1:$(n)."))
@@ -413,7 +424,8 @@ random-effect posterior `p(b | y, θ)` - exact when the model is linear in `b` w
 noise. The batch form takes one mode `b_star` and returns its `Σ`; the vector form takes the
 per-batch modes (aligned with `build_re_batch_infos` order) and returns one `Σ` per batch.
 Call [`empirical_bayes`](@ref) alone when only the modes are needed - the Hessian is never
-computed there. `Σ` is `nothing` when `−H` is not positive definite after jitter.
+computed there. `Σ` is `nothing` when `−H` is not positive definite after jitter, and a 0×0
+matrix for a batch whose random effects are all fixed through `constants_re`.
 For a simplex-valued random effect (`MvLogitNormal`, `Dirichlet`) the curvature is taken in
 its additive-log-ratio coordinates and `Σ` is the delta-method covariance on the natural
 coordinates (singular, rows sum to 0).
@@ -425,6 +437,7 @@ function empirical_bayes_covariance(
         max_tries::Int = 6, adaptive::Bool = false, scale_factor = 0.0
     )
     _dev_check_b(:empirical_bayes_covariance, batch, b_star)
+    get_batch_re_dim(batch) == 0 && return zeros(eltype(θ), 0, 0)
     c = _dev_ll_cache(dm, cache, curvature)
     θ_re = symmetrize_psd_parameters(θ, get_fixed(get_model(dm)))
     nat_batch = batch
@@ -455,7 +468,7 @@ function empirical_bayes_covariance(
     )
     _, infos, cc = build_re_batch_infos(dm, constants_re)
     length(bstars) == length(infos) ||
-        error("empirical_bayes_covariance: got $(length(bstars)) modes for $(length(infos)) batches.")
+        throw(DimensionMismatch("empirical_bayes_covariance: got $(length(bstars)) modes for $(length(infos)) batches."))
     return [
         empirical_bayes_covariance(
                 dm, θ, infos[bi], bstars[bi]; const_cache = cc,
@@ -549,7 +562,7 @@ end
 function _dev_gradient_scale(dm::DataModel, θ::ComponentArray, grad::ComponentArray, scale::Symbol)
     scale === :untransformed && return grad
     scale === :transformed ||
-        error("gradient scale must be :untransformed or :transformed, got :$scale.")
+        throw(ArgumentError("gradient scale must be :untransformed or :transformed, got :$scale."))
     fe = get_fixed(get_model(dm))
     θ_re = symmetrize_psd_parameters(θ, fe)
     return apply_inv_jacobian_T(get_inverse_transform(fe), get_transform(fe)(θ_re), grad)
@@ -1006,7 +1019,7 @@ const _DiffResults = ForwardDiff.DiffResults
 @inline function _dev_check_scale(scale::Union{Symbol, AbstractString})
     s = _as_symbol(scale)
     s in (:untransformed, :transformed) ||
-        error("gradient scale must be :untransformed or :transformed, got :$s.")
+        throw(ArgumentError("gradient scale must be :untransformed or :transformed, got :$s."))
     return s
 end
 
@@ -1471,8 +1484,7 @@ function _mcem_q_setup(
     )
     constants_re = _as_namedtuple(constants_re)
     _, batch_infos, const_cache = build_re_batch_infos(dm, constants_re)
-    length(draws) == length(batch_infos) ||
-        error("mcem_q_objective_and_gradient: got $(length(draws)) draw batches but the model has $(length(batch_infos)); draws must come from the same `dm`/`constants_re`.")
+    _dev_check_draws(:mcem_q_objective_and_gradient, batch_infos, draws)
     ll_cache = cache === nothing ?
         build_ll_cache(dm; serialization = serialization, force_saveat = true) : cache
     samples_by_batch = [get_draws(d) for d in draws]
@@ -1620,8 +1632,7 @@ function mcem_q_objective_and_gradient(
     part in (:q1, :q2) || error("mcem_q_objective_and_gradient: `part` must be :q1 or :q2, got :$part.")
     fnames = _mcem_resolve_free_names(dm, part, free_names)
     bi, cc, llc, sbb, wbb = _mcem_q_setup(dm, draws, constants_re, serialization, cache)
-    (1 <= idx <= length(bi)) ||
-        error("mcem_q_objective_and_gradient: batch idx $idx out of range 1:$(length(bi)).")
+    idx = _dev_check_index(:mcem_q_objective_and_gradient, "batch", idx, length(bi))
     wbb_i = wbb === nothing ? nothing : wbb[idx:idx]
     qf = _MCEMQObjective(dm, bi[idx:idx], cc, llc, sbb[idx:idx], wbb_i, serialization, part)
     return _mcem_dev_sweep(qf, dm, θ, fnames, _as_symbol(scale))
@@ -1662,7 +1673,8 @@ function _mcem_estep_init(dm::DataModel, θ::ComponentArray, method::MCEM, rng::
         nothing
     return (
         iter = 1, prev_use_mcmc = nothing, last_params = last_params, batch_rngs = batch_rngs,
-        proposal_blocks = proposal_blocks, const_cache = const_cache, ll_cache = ll_cache,
+        proposal_blocks = proposal_blocks, constants_re = constants_re,
+        const_cache = const_cache, ll_cache = ll_cache,
         cache1 = cache1, batch_infos = batch_infos, re_names = re_names, re_types = re_types,
         samples_by_batch = Vector{Matrix{Float64}}(undef, nb),
         weights_store = Vector{Union{Nothing, Vector{Float64}}}(nothing, nb),
@@ -1680,6 +1692,8 @@ are ignored, as in the fit), honoring
 `sample_schedule` and warm-start (every batch is refreshed). Pass `state === nothing` on the first
 call (reproduces the fit's prior-mean seeding); thread the returned `new_state` into the
 next call so warm-start / IS-proposal adaptation / per-batch RNGs persist across iterations.
+`constants_re` is fixed by the first call; a later call may omit it, and a different one is an
+`ArgumentError`.
 
 Returns the per-batch posterior draws (feed directly to [`mcem_q_objective_and_gradient`](@ref))
 and the updated state. Draws are deterministic in the per-batch RNGs, so a fixed `rng` on the
@@ -1693,6 +1707,11 @@ function mcem_e_step(
     # draws target the unweighted conditional posterior (likelihood weights act on the M-step)
     dm_s = _sampling_dm(dm)
     st = state === nothing ? _mcem_estep_init(dm_s, θ, method, rng, constants_re) : state
+    # the state's batch layout and caches are built for its own constants_re
+    if state !== nothing && !isempty(constants_re) &&
+            _normalize_constants_re(dm_s, _as_namedtuple(constants_re)) != st.constants_re
+        throw(ArgumentError("mcem_e_step: constants_re differs from the one the state was built with; pass it with `state = nothing` to start a new state."))
+    end
     batch_infos = st.batch_infos
     nb = length(batch_infos)
     iter = st.iter
@@ -1837,8 +1856,7 @@ end
 function _saem_stats_setup(dm::DataModel, draws, constants_re, cache)
     constants_re = _as_namedtuple(constants_re)
     _, batch_infos, const_cache = build_re_batch_infos(dm, constants_re)
-    length(draws) == length(batch_infos) ||
-        error("saem_sufficient_statistics: got $(length(draws)) draw batches but the model has $(length(batch_infos)); draws must come from the same dm/constants_re.")
+    _dev_check_draws(:saem_sufficient_statistics, batch_infos, draws)
     ll_cache = cache === nothing ?
         build_ll_cache(dm; serialization = EnsembleSerial(), force_saveat = true) : cache
     llc = ll_cache isa Vector ? ll_cache[1] : ll_cache
@@ -1910,8 +1928,7 @@ function saem_sufficient_statistics(
         rng::AbstractRNG = Random.default_rng()
     )
     batch_infos, const_cache, llc = _saem_stats_setup(dm, draws, constants_re, cache)
-    (1 <= idx <= length(batch_infos)) ||
-        error("saem_sufficient_statistics: batch idx $idx out of range 1:$(length(batch_infos)).")
+    idx = _dev_check_index(:saem_sufficient_statistics, "batch", idx, length(batch_infos))
     b_chains, n_chains = _saem_draws_to_chains(draws)
     return _saem_stats_collect(
         dm, batch_infos[idx:idx], b_chains[idx:idx], n_chains, θ, const_cache, llc, method, rng,
@@ -2241,7 +2258,7 @@ function empirical_bayes_covariance(
         ctx::FitContext, θ::ComponentArray, bstars::AbstractVector; kwargs...
     )
     length(bstars) == length(ctx.batch_infos) ||
-        error("empirical_bayes_covariance: got $(length(bstars)) modes for $(length(ctx.batch_infos)) batches.")
+        throw(DimensionMismatch("empirical_bayes_covariance: got $(length(bstars)) modes for $(length(ctx.batch_infos)) batches."))
     return [
         empirical_bayes_covariance(ctx, bi, θ, bstars[bi]; kwargs...)
             for bi in eachindex(ctx.batch_infos)
@@ -2452,12 +2469,16 @@ empirical-Bayes modes via `empirical_bayes(ctx, θ)` for random-effect kinds (an
 """
 function build_fit_result(
         ctx::FitContext, method::FittingMethod, θ::ComponentArray;
-        kind::Symbol = :frequentist, eb_modes = :auto, kwargs...
+        kind::Symbol = :frequentist, eb_modes = :auto, fit_kwargs = NamedTuple(), kwargs...
     )
+    # the post-fit accessors take the pinned levels from fit_kwargs
+    if !isempty(ctx.constants_re) && !haskey(fit_kwargs, :constants_re)
+        fit_kwargs = merge(fit_kwargs, (constants_re = ctx.constants_re,))
+    end
     modes = eb_modes === :auto ?
         (
             kind in (:frequentist_re, :ghquadrature, :saem, :mcem) ?
             empirical_bayes(_dev_foce_ctx(ctx, method), θ) : nothing
         ) : eb_modes
-    return build_fit_result(ctx.dm, method, θ; kind = kind, eb_modes = modes, kwargs...)
+    return build_fit_result(ctx.dm, method, θ; kind = kind, eb_modes = modes, fit_kwargs = fit_kwargs, kwargs...)
 end
