@@ -10,9 +10,14 @@ using StaticArrays
         x1 = 1.0
         x2 = β_x[1]
         x3 = a + b
+        # Block-local names stay local to the right-hand side (#549).
+        x4 = begin
+            w = a + 0.2
+            2w
+        end
     end
 
-    builder = get_initialde_builder(init, [:x1, :x2, :x3])
+    builder = get_initialde_builder(init, [:x1, :x2, :x3, :x4])
     θ = ComponentArray((a = 2.0, b = 3.0, β_x = [10.0]))
     η = ComponentArray(NamedTuple())
     const_covariates = NamedTuple()
@@ -21,7 +26,15 @@ using StaticArrays
     preDE = NamedTuple()
 
     v = builder(θ, η, const_covariates, model_funs, helpers, preDE)
-    @test v == [1.0, 10.0, 5.0]
+    @test v ≈ [1.0, 10.0, 5.0, 4.4]
+    # A local that another right-hand side reads would leak into it.
+    @test_throws "assigns the local name(s) b" @eval @initialDE begin
+        x1 = begin
+            b = 2.0
+            b
+        end
+        x2 = a + b
+    end
 end
 
 @testset "InitialDE uses helpers, model_funs, constants, and preDE" begin

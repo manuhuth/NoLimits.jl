@@ -86,7 +86,9 @@ these) global constants of the module the block is written in, e.g.
 that module defines differently (its own `norm`), calls the module's function.
 A DE state name on a right-hand side, including another initial value of the block
 (`B = A + 1.0`), is rejected by `@Model`, also when the calling module has a global of
-that name.
+that name. A right-hand side may hold block-local statements, e.g.
+`x = begin w = a + 0.2; 2w end`; names assigned there are local and must not be names
+another right-hand side of the block uses.
 
 The values are concatenated, in `@DifferentialEquation` state order, into the one flat
 initial state vector the solver integrates.
@@ -96,10 +98,25 @@ macro initialDE(block)
     call_syms = Set{Symbol}()
     var_syms = Set{Symbol}()
     prop_syms = Set{Symbol}()
+    # Names bound inside a right-hand side (`begin w = a + 0.2; 2w end`) are locals,
+    # as in @preDifferentialEquation (#549). They share the builder's scope, so a local
+    # must not be a name another right-hand side reads.
+    frees = Set{Symbol}[]
+    locals = Set{Symbol}[]
     for ex in exprs
-        _macro_collect_call_symbols(ex, call_syms)
-        _macro_collect_var_symbols(ex, var_syms)
-        _macro_collect_property_bases(ex, prop_syms)
+        bound = Set{Symbol}()
+        free = _nl_collect_free_syms!(Set{Symbol}(), ex, bound)
+        push!(frees, free)
+        push!(locals, bound)
+        union!(call_syms, intersect!(_macro_collect_call_symbols(ex, Set{Symbol}()), free))
+        union!(var_syms, intersect!(_macro_collect_var_symbols(ex, Set{Symbol}()), free))
+        union!(prop_syms, intersect!(_macro_collect_property_bases(ex, Set{Symbol}()), free))
+    end
+    for (i, loc) in enumerate(locals), (j, free) in enumerate(frees)
+        i == j && continue
+        clash = sort!(collect(intersect(loc, free)))
+        isempty(clash) ||
+            error("@initialDE: the right-hand side of `$(names[i])` assigns the local name(s) $(join(string.(clash), ", ")), which the right-hand side of `$(names[j])` also uses. Rename the local.")
     end
 
     delete!(var_syms, :fixed_effects)

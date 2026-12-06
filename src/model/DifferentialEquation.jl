@@ -1454,6 +1454,25 @@ function _de_rewrite_small_vectors(ex)
     return Expr(ex.head, map(arg -> _de_rewrite_small_vectors(arg), ex.args)...)
 end
 
+const _DE_LOCAL_HEADS = (
+    :(=), :for, :while, :function, :let, :local, :global, :+=, :-=, :*=, :/=, :^=, :.=,
+)
+
+# Statement forms that bind local names; the RHS generator does not track scope (#549).
+# Generator specs (`for i in 1:n`) and named-tuple/keyword fields are not statements.
+function _de_has_local_statement(ex)
+    ex isa Expr || return false
+    ex.head in _DE_LOCAL_HEADS && return true
+    ex.head in (:generator, :filter) && return _de_has_local_statement(ex.args[1])
+    if ex.head in (:tuple, :parameters)
+        return any(
+            a -> a isa Expr && a.head == :(=) ? _de_has_local_statement(a.args[2]) :
+                _de_has_local_statement(a), ex.args
+        )
+    end
+    return any(_de_has_local_statement, ex.args)
+end
+
 function _parse_de(block::Expr)
     block.head == :block || error("@DifferentialEquation expects a begin ... end block.")
     state_names = Symbol[]
@@ -1471,6 +1490,8 @@ function _parse_de(block::Expr)
             continue
         end
         stmt isa Expr || error("Invalid statement in @DifferentialEquation block." * _stmt_loc(ln, stmt))
+        stmt.head in (:(=), :call) && length(stmt.args) >= 2 && _de_has_local_statement(stmt.args[end]) &&
+            error("Local assignments, loops and function definitions are not supported in @DifferentialEquation; compute them in @preDifferentialEquation or a @helpers function." * _stmt_loc(ln, stmt))
 
         if stmt.head == :(=)
             lhs, rhs = stmt.args
@@ -1588,6 +1609,9 @@ Statement forms:
   written as a whole or element-wise, never both.
 - `signal(t) = expr`: defines a derived signal computed from states and parameters.
   A signal may call other signals defined earlier in the block.
+
+Right-hand sides are expressions: local assignments, loops and function definitions are
+rejected; compute such values in `@preDifferentialEquation` or a `@helpers` function.
 
 A state is vector-valued when its `@initialDE` value is a vector (e.g. `x = zeros(4)`).
 Inside the block it is then a vector (`x[2]`, `x ./ 100`, `NN(x, ζ)`), `D(x) ~ ...` must
