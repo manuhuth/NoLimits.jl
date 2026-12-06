@@ -1337,7 +1337,7 @@ function _fit_pooled(
     # The prior support is part of the optimizer box (#525): name an estimate on its edge.
     if method isa PooledMap
         free = [n for n in fixed_names if !(n in keys(merged_constants))]
-        for (name, side, edge) in _prior_edge_estimates(fe, free, θ_hat_t, θ_hat_u)
+        for (name, side, edge) in _prior_edge_estimates(fe, free, θ_hat_t, θ_hat_u; ignore_model_bounds = method.ignore_model_bounds)
             @warn "PooledMap: the estimate of $(name) lies on the $(side) edge ($(edge)) of the support of its prior. The posterior mode is on the boundary of the prior support, so the gradient is not zero there."
         end
     end
@@ -1643,7 +1643,7 @@ function _fit_model(
         "PooledMap() requires priors on free fixed effects. Define priors in " *
             "@fixedEffects (e.g. RealNumber(...; prior=Normal(...))) or use Pooled() instead."
     )
-    _warn_unbounded_prior_at_bounds(fe)
+    _warn_unbounded_prior_at_bounds(fe; ignore_model_bounds = method.ignore_model_bounds)
 
     return _fit_pooled(
         dm, method;

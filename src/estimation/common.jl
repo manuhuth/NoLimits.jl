@@ -1291,15 +1291,25 @@ end
 # interior posterior mode: the optimizer walks to the bound, the objective keeps improving,
 # and it reports Success at a degenerate point. Say so upfront - it cannot be fixed by
 # clamping, only by a different prior or bound (issue #165).
-function _warn_unbounded_prior_at_bounds(fe)
+# The edges checked are those of the optimizer box: declared bounds (or the scale domain under
+# `ignore_model_bounds`) intersected with the prior support.
+function _warn_unbounded_prior_at_bounds(fe; ignore_model_bounds::Bool = false)
     priors = get_priors(fe)
     lower, upper = get_bounds_untransformed(fe)
     for name in keys(priors)
         prior = getfield(priors, name)
         prior isa Priorless && continue
         prior isa Distributions.UnivariateDistribution || continue
-        for (what, b) in (("lower", lower[name]), ("upper", upper[name]))
-            b isa Real && isfinite(b) || continue
+        l, u = lower[name], upper[name]
+        (l isa Real && u isa Real) || continue
+        ignore_model_bounds && ((l, u) = _scale_domain(fe, name))
+        pl, pu = try
+            (minimum(prior), maximum(prior))
+        catch
+            (-Inf, Inf)
+        end
+        for (what, b) in (("lower", max(l, pl)), ("upper", min(u, pu)))
+            isfinite(b) || continue
             lp = try
                 logpdf(prior, b)
             catch
@@ -1398,10 +1408,20 @@ end
 _is_fminbox_dfo(opt) = opt isa OptimizationOptimJL.Optim.ZerothOrderOptimizer &&
     !(opt isa OptimizationOptimJL.Optim.ParticleSwarm)
 
+# Natural-scale domain of a scalar parameter's scale.
+function _scale_domain(fe, name)
+    tf = get_transform(fe)
+    sk = tf.specs[findfirst(==(name), tf.names)].kind
+    sk === :log && return (EPSILON, Inf)
+    _is_logit_scale(sk) && return _logit_domain(sk)
+    return (-Inf, Inf)
+end
+
 # Support edges of the priors on the transformed scale, per free coordinate (±Inf where a
-# prior adds nothing to the declared bounds). Only univariate priors on scalar parameters;
-# an edge outside the domain of the parameter's scale is skipped (#525).
-function _prior_support_bounds_t(fe, free_names)
+# prior adds nothing to the declared bounds, or to the scale domain under
+# `ignore_model_bounds`). Only univariate priors on scalar parameters; an edge outside the
+# domain of the parameter's scale is skipped (#525, #564).
+function _prior_support_bounds_t(fe, free_names; ignore_model_bounds::Bool = false)
     priors = get_priors(fe)
     lo_u, hi_u = get_bounds_untransformed(fe)
     tf = get_transform(fe)
@@ -1415,6 +1435,7 @@ function _prior_support_bounds_t(fe, free_names)
         prior isa Distributions.UnivariateDistribution || continue
         l, u = getproperty(lo_u, name), getproperty(hi_u, name)
         (l isa Real && u isa Real) || continue
+        ignore_model_bounds && ((l, u) = _scale_domain(fe, name))
         pl, pu = try
             (Float64(minimum(prior)), Float64(maximum(prior)))
         catch
@@ -1439,8 +1460,8 @@ end
 
 # Free parameters whose estimate sits on a support edge of their prior that the declared
 # bounds do not already impose: (name, "lower"/"upper", edge on the natural scale).
-function _prior_edge_estimates(fe, free_names, θ_hat_t, θ_hat_u)
-    plo, phi = _prior_support_bounds_t(fe, free_names)
+function _prior_edge_estimates(fe, free_names, θ_hat_t, θ_hat_u; ignore_model_bounds::Bool = false)
+    plo, phi = _prior_support_bounds_t(fe, free_names; ignore_model_bounds)
     out = Tuple{Symbol, String, Float64}[]
     (any(isfinite, plo) || any(isfinite, phi)) || return out
     v = collect(_ca_subset(θ_hat_t, free_names))
@@ -1507,11 +1528,22 @@ function resolve_optimizer_bounds(
     # box; a mode on the support edge is otherwise never reached (#525).
     prior_bounds = false
     if prior_support
-        plo, phi = _prior_support_bounds_t(fe, free_names)
+        plo, phi = _prior_support_bounds_t(fe, free_names; ignore_model_bounds)
         if any(isfinite, plo) || any(isfinite, phi)
             use_bounds || (lb = fill(-Inf, length(plo)); ub = fill(Inf, length(phi)))
+            lb_user, ub_user = lb, ub
             lb = max.(lb, plo)
             ub = min.(ub, phi)
+            empty = findfirst(i -> lb[i] > ub[i], eachindex(lb))
+            if empty !== nothing
+                name = _flat_names_for_free(fe, collect(free_names))[empty]
+                prior = getfield(get_priors(fe), name)
+                throw(
+                    ArgumentError(
+                        "$(method_label): the bounds [$(lb_user[empty]), $(ub_user[empty])] (transformed scale) of `$(name)` do not overlap the support [$(minimum(prior)), $(maximum(prior))] of its prior, so the posterior density is zero on the whole box. Widen lb/ub or change the prior."
+                    )
+                )
+            end
             prior_bounds = !use_bounds
             use_bounds = true
         end

@@ -103,7 +103,7 @@ function _fit_model(
 
     _map_only_bound_priors(fe, constants) &&
         @warn "MAP: no free fixed effect has an explicit prior. The Uniform(lower, upper) priors implied by finite bounds only add a constant, so MAP returns the MLE estimates with the objective shifted by that constant. Declare priors with `prior = ...` or use MLE."
-    _warn_unbounded_prior_at_bounds(fe)
+    _warn_unbounded_prior_at_bounds(fe; ignore_model_bounds = method.ignore_model_bounds)
     add_term = _combine_add_terms(_MAPTerm(fe), extra_objective)
     fit_kwargs = (
         constants = constants,

@@ -676,6 +676,10 @@ end
     @test isapprox(θ̂.μ, 2.0; atol = 1.0e-6)
     @test isapprox(θ̂.σ, sqrt(sum(abs2, df.y .- 2.0) / nrow(df)); rtol = 1.0e-5)
     @test NoLimits.get_converged(res)
+    # #564: lb/ub outside the prior support is an empty box.
+    @test_throws r"PooledMap: the bounds .*`μ`.*support \[0\.0, 2\.0\]" fit_model(
+        dm, NoLimits.PooledMap(; lb = (; μ = 3.0), ub = (; μ = 4.0)); serialization = NoLimits.EnsembleSerial()
+    )
 end
 
 # ─── 15. method option validation ─────────────────────────────────────────────────
