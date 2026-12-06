@@ -745,10 +745,13 @@ end  # @testset "GHQuadrature progressive refinement"
 
     @testset "fallback MCIntegrator path works end-to-end" begin
         dm, res = _mc_test_dm(n_id = 8, n_obs = 4)
-        ll = get_loglikelihood_quadrature(
-            res; seed = 10, jitter = 1.0e-6,
-            fallback = MCIntegrator(n_samples = 2, mode = :prior)
+        fb = MCIntegrator(n_samples = 2, mode = :prior)
+        ll = get_loglikelihood_quadrature(res; seed = 10, fallback = fb)
+        # `jitter` is deprecated and has no effect (#594)
+        ll_j = @test_deprecated get_loglikelihood_quadrature(
+            res; seed = 10, jitter = 1.0, fallback = fb
         )
+        @test ll_j == ll
     end
 end  # @testset "get_loglikelihood_quadrature MC sampling"
 
@@ -1292,6 +1295,10 @@ end
     # level 9, 0.01 at 25); before the fix the error was > 10 nats at every level
     @test NoLimits.ghq_marginal(dm, θ; level = 9) ≈ brute atol = 0.1
     @test NoLimits.ghq_marginal(dm, θ; level = 25) ≈ brute atol = 2.0e-2
+    # The Exponential density is finite at 0: the fit holds these modes on the edge, where
+    # they count as converged, so it does not warn (#594).
+    res = @test_logs min_level = Base.CoreLogging.Warn fit_model(dm, GHQuadrature(level = 9))
+    @test count(==(nextfloat(0.0)), NoLimits.get_random_effects(res).η.η_1) >= 2
 end
 
 const _GHQ_GAMMA_DECAY_MODEL = @Model begin

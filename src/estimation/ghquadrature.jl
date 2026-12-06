@@ -788,7 +788,9 @@ function _fit_model_scalar(
         grad_tol = inner_opts.grad_tol,
         multistart = multistart_opts,
         rng = rng,
-        serialization = serialization
+        serialization = serialization,
+        # modes held on a support edge count as converged in the EBE check (#594)
+        edge = _edge_possible(dm)
     )
 
     # Post-hoc EBE diagnostic (#311), same check as the Laplace family.

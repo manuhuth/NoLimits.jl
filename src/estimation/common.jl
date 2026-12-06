@@ -3571,8 +3571,9 @@ Laplace, FOCEI, VEM, SAEM, MCEM, GHQuadrature.
 - `rng`: random number generator for EBE multistart (if needed). Monte Carlo
   sampling (`mc_integrator`, `fallback`) uses one independent stream per batch, seeded
   from `rng`, so results do not depend on `serialization`.
-- `jitter`: has no effect. Nodes are placed only where `-H` is positive definite without
-  jitter; otherwise `fallback` applies.
+- `jitter`: deprecated and has no effect; it will be removed in the next breaking release.
+  Nodes are placed only where `-H` is positive definite without jitter; otherwise
+  `fallback` applies.
 - `mc_integrator::Union{Nothing, MCIntegrator}`: if not `nothing`, use Monte Carlo
   sampling for **all** batches instead of AGHQ. See [`MCIntegrator`](@ref).
 - `fallback::Union{Nothing, MCIntegrator}`: what to do when the Cholesky of `-H` fails
@@ -3592,11 +3593,16 @@ function get_loglikelihood_quadrature(
         ebe_options::Union{Nothing, EBEOptions} = nothing,
         seed::Int = 0,
         rng::AbstractRNG = Random.Xoshiro(seed),
-        jitter::Float64 = 1.0e-6,
+        jitter::Union{Nothing, Real} = nothing,
         mc_integrator::Union{Nothing, MCIntegrator} = nothing,
         fallback::Union{Nothing, MCIntegrator} = MCIntegrator()
     )
     constants_re = _as_namedtuple(constants_re)
+    jitter === nothing || Base.depwarn(
+        "`jitter` is deprecated, has no effect and will be removed in the next breaking release.",
+        :get_loglikelihood_quadrature
+    )
+    jitter = 1.0e-6
     ode_args, ode_kwargs = _fit_ode_settings(res, ode_args, ode_kwargs)
     max_level === nothing || max_level >= 1 ||
         throw(ArgumentError("max_level must be a positive integer or nothing; got $(max_level)."))
@@ -3607,7 +3613,7 @@ function get_loglikelihood_quadrature(
             seed, rng, jitter, mc_integrator, fallback,
         )
         mc_integrator === nothing ||
-            return get_loglikelihood_quadrature(dm, res; kw..., level = 3)
+            return _loglikelihood_quadrature_level(dm, res, 3; kw...)
         return _quadrature_auto_level(dm, res, kw; max_level)
     end
     return _loglikelihood_quadrature_level(
@@ -3787,7 +3793,7 @@ function get_loglikelihood_quadrature(
         ebe_options::Union{Nothing, EBEOptions} = nothing,
         seed::Int = 0,
         rng::AbstractRNG = Random.Xoshiro(seed),
-        jitter::Float64 = 1.0e-6,
+        jitter::Union{Nothing, Real} = nothing,
         mc_integrator::Union{Nothing, MCIntegrator} = nothing,
         fallback::Union{Nothing, MCIntegrator} = MCIntegrator()
     )
