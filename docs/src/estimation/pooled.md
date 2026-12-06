@@ -18,7 +18,11 @@ distribution ``p_\eta(\cdot \mid \theta)``:
 ```
 
 the distributional **mean** (falling back to the **median** when the mean is undefined,
-and to a fixed-draw **Monte-Carlo mean** for normalizing-flow random effects). The
+and to a fixed-draw **Monte-Carlo mean** for normalizing-flow random effects). If the
+Jacobian of the plug-in with respect to the parameters is not finite (for example the mean
+of a truncated distribution with an infinite bound), the plug-in is demoted along this
+sequence and ends at the **zero** plug-in, which keeps the distribution parameters at
+their starting values. Each demotion is reported by a warning and in `get_notes(res).plugin`. The
 population parameters are then estimated by maximizing the data likelihood with the
 plug-in substituted:
 

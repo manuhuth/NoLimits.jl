@@ -1773,8 +1773,9 @@ end
     get_variational_distributions(dm::DataModel, res::FitResult) -> DataFrame
 
 Fitted variational distributions ``q`` of a [`VEM`](@ref) fit, one row per individual in
-the order of the individuals of the `DataModel` (the order that
-[`get_random_effects`](@ref) uses for random effects grouped by the primary id).
+the order of the individuals of the `DataModel`, which is the sorted order of the IDs
+(this can differ from the data order that `get_random_effects` uses for random effects
+grouped by the primary id; join the tables by their `ID` column).
 Individuals linked by a shared random-effect level (e.g. a site effect next to a subject
 effect) form one random-effect batch and share one joint ``q``.
 
