@@ -312,7 +312,7 @@ end
         ν, Ψ = 6.0, [2.0 0.3 0.0; 0.3 1.5 0.0; 0.0 0.0 1.0]
         p = NoLimits._StructuredLiePrior(
             NoLimits._SafeMatrixPrior(InverseWishart(ν, Ψ), :Ω), spec.lie,
-            MvNormal(collect(θ0t.Ω), Diagonal(ones(4))), :Ω
+            NoLimits._structured_lie_base(spec.lie, collect(θ0t.Ω)), :Ω
         )
         within(t) = (S = NoLimits._liepsd_inverse_layout(t, spec.lie); [S[1, 1], S[2, 1], S[2, 2], S[3, 3]])
         function cond_logpdf(t)
@@ -333,6 +333,42 @@ end
         g = ForwardDiff.gradient(x -> NoLimits._structured_lie_logprior(p, x), t)
         @test all(isfinite, g)
         @test NoLimits._mcmc_sampling_value(p, NoLimits._mcmc_natural_value(p, t)) ≈ t
+
+        # Σ(z) and the restricted density are periodic in the rotation coefficient (period
+        # π), so the target is restricted to one period around the start (#561): the base
+        # bounds the 2x2 rotation, the correction is -Inf outside, and a start whose
+        # coefficient lies outside is moved into the period without changing Σ.
+        e4 = [0.0, 0.0, 0.0, 1.0]
+        @test NoLimits._liepsd_inverse_layout(t .+ π .* e4, spec.lie) ≈ NoLimits._liepsd_inverse_layout(t, spec.lie)
+        @test NoLimits._structured_lie_logprior(p, t .+ π .* e4) ≈ NoLimits._structured_lie_logprior(p, t)
+        @test NoLimits._liepsd_rotation_block_sizes(spec.lie) == [0, 0, 0, 2]
+        @test minimum(p.base.v[4]) ≈ t[4] - π / 2 && maximum(p.base.v[4]) ≈ t[4] + π / 2
+        @test p.base.v[1] == Normal(t[1], 1.0)
+        @test NoLimits._mcmc_prior_correction(p, t .+ 2.0 .* e4) == -Inf
+        for shift in (1.9, -2.6, 7.0)
+            Σs = NoLimits._liepsd_inverse_layout(t .+ shift .* e4, spec.lie)
+            zs = NoLimits._mcmc_sampling_value(p, Σs)
+            @test insupport(p.base, zs)
+            @test NoLimits._liepsd_inverse_layout(zs, spec.lie) ≈ Σs
+        end
+
+        # A block of 3 dimensions: generator spectral norm at most π (-Inf outside).
+        fe3 = @fixedEffects begin
+            Ω3 = RealLiePSDMatrix(
+                [2.0 0.5 0.1 0.0; 0.5 1.0 0.2 0.0; 0.1 0.2 1.5 0.0; 0.0 0.0 0.0 3.0]; blocks = [1, 1, 1, 2]
+            )
+        end
+        lay3 = NoLimits._spec_map(fe3)[:Ω3].lie
+        z3 = collect(get_θ0_transformed(fe3).Ω3)
+        @test NoLimits._liepsd_rotation_block_sizes(lay3) == [0, 0, 0, 0, 3, 3, 3]
+        @test NoLimits._liepsd_in_domain(z3, lay3)
+        @test !NoLimits._liepsd_in_domain([z3[1:4]; 2.0; 2.0; 2.0], lay3)
+        p3 = NoLimits._StructuredLiePrior(
+            NoLimits._SafeMatrixPrior(InverseWishart(8.0, Matrix(4.0I, 4, 4)), :Ω3), lay3,
+            NoLimits._structured_lie_base(lay3, z3), :Ω3
+        )
+        @test NoLimits._structured_lie_logprior(p3, [z3[1:4]; 2.0; 2.0; 2.0]) == -Inf
+        @test all(isfinite, ForwardDiff.gradient(x -> NoLimits._structured_lie_logprior(p3, x), z3))
     end
 
     @testset "UQ natural-coord count equals transformed count" begin
@@ -508,11 +544,11 @@ end
     dr = NoLimits.get_uq_draws(uq; scale = :natural)
     @test sort(dr[:, findfirst(==(:Ω_1), pn)]) == sort(exp.(z[:, 1]))
     @test sort(dr[:, findfirst(==(:Ω_4), pn)]) == sort(z[:, 4])
+    # get_params is the mean of the matrices Σ(z_i), not Σ at the mean of z (#561).
     θc = NoLimits.get_params(res_c; scale = :untransformed)
     spec_Ω = NoLimits._spec_map(NoLimits.get_fixed(NoLimits.get_model(dm)))[:Ω]
     @test θc.Ω[1, 3] == 0 && θc.Ω[2, 3] == 0
-    @test isapprox(
-        Matrix(θc.Ω), NoLimits._liepsd_inverse_layout(vec(sum(z; dims = 1)) ./ 20, spec_Ω.lie);
-        atol = 1.0e-12
-    )
+    w0 = NoLimits._mcmc_warmup(res_c)
+    Σbar = sum(NoLimits._liepsd_inverse_layout(z[i, :], spec_Ω.lie) for i in (w0 + 1):20) ./ (20 - w0)
+    @test isapprox(Matrix(θc.Ω), Σbar; atol = 1.0e-12)
 end

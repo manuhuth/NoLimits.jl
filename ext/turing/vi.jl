@@ -238,6 +238,18 @@ function NoLimits._vi_fit_impl(
         getfield(priors, name) isa Priorless &&
             error("VI requires priors on all free fixed effects. Priorless for $(name).")
     end
+    # The rotation of a block of 3 or more dimensions is restricted by a -Inf wall (#561),
+    # which a Gaussian variational family on the linked space cannot represent.
+    for pr in values(NoLimits._turing_priors(fe, free_names))
+        pr isa NoLimits._StructuredLiePrior &&
+            any(>=(3), NoLimits._liepsd_rotation_block_sizes(pr.layout)) &&
+            error(
+            "VI does not support the structured RealLiePSDMatrix $(pr.name): it has a " *
+                "free rotation in a block of 3 or more dimensions, which is sampled on a " *
+                "bounded domain that the variational family cannot represent. Use MCMC, " *
+                "or blocks of at most 2 dimensions."
+        )
+    end
     if theta_0_untransformed !== nothing
         for n in fixed_names
             hasproperty(theta_0_untransformed, n) ||

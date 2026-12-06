@@ -175,7 +175,7 @@ The screening phase evaluates the marginal log-likelihood at η = 0 for each can
 
 ## Practical Notes
 
-- A structured `RealLiePSDMatrix` (`blocks` or `fix_eigenvalues`) is approximated on its free coordinates, with its matrix prior restricted to the structured matrices, as for `MCMC`; see [Structured `RealLiePSDMatrix` blocks](mcmc.md#Structured-Lie-Covariance-Blocks). Its draws are named `name[1]`, ..., `name[d]`, and the ELBO omits the normalizing constant of the restricted prior.
+- A structured `RealLiePSDMatrix` (`blocks` or `fix_eigenvalues`) is approximated on its free coordinates, with its matrix prior restricted to the structured matrices, as for `MCMC`; see [Structured `RealLiePSDMatrix` blocks](mcmc.md#Structured-Lie-Covariance-Blocks). Its draws are named `name[1]`, ..., `name[d]`, and the ELBO omits the normalizing constant of the restricted prior. The rotation coefficient of a 2x2 block is restricted to an interval of length ``\pi`` (the variational family acts on its logit-linked value); a block of 3 or more dimensions with a free rotation is not supported and raises an error (use `MCMC`). `get_params` is the mean of the matrices over posterior draws.
 - Start with `family=:meanfield` for speed, then compare with `:fullrank` when posterior correlations are expected.
 - Check `get_vi_trace(res)` and downstream predictive diagnostics (`plot_fits`, residual plots, VPC) to assess approximation quality.
 - For highly multimodal or strongly non-Gaussian posteriors, `MCMC` remains the more faithful Bayesian baseline.

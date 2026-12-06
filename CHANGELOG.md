@@ -472,6 +472,17 @@ This release changes the plotting API without deprecation paths:
   eigenvalues, normal for rotations) and no longer depend on `n_draws` or the seed.
   Point estimates are unchanged.
 
+- `MCMC`, `VI` and `:mcmc_refit` restrict the rotation coefficients of a structured
+  `RealLiePSDMatrix` to a bounded domain (#561). The matrix is periodic in them, so the
+  sampled density in the free coordinates had no finite normalizing constant: NUTS ran
+  at the maximum tree depth, the VI ELBO had no maximum, and rotation slots drifted over
+  many periods. A 2x2 block's coefficient now lies in an interval of length `π` around
+  its start (a bounded base distribution, linked by Turing); a larger block's generator
+  has spectral norm at most `π` (log density `-Inf` outside). `VI` raises an error for a
+  free rotation in a block of 3 or more dimensions. `get_params` of such a block is the
+  mean of the matrices over the draws (mapped back into the structured set when
+  eigenvalues are pinned) instead of the matrix at the mean of the free coordinates.
+
 ## v0.3.0
 
 ### Breaking
