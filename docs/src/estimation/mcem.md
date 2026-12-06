@@ -62,7 +62,7 @@ NoLimits.MCEM_IS(;
 - `adapt` - when `true`, updates the Gaussian proposal blocks after each IS iteration using IS-weighted statistics of the current samples.
 - `ramp` - when `true`, the number of draws grows linearly from `min(n_samples, max(20, n_samples ÷ 10))` at the first iteration to `n_samples` at iteration `maxiters ÷ 2`, and stays at `n_samples` afterwards. The convergence test can only stop the fit once the full sample size is reached. With `ramp = false` every iteration uses `n_samples` draws.
 - `warm_start_mcmc_iters` - number of initial iterations to run with the MCMC E-step before switching to IS. Use this to pre-warm the Gaussian proposal.
-- `mcmc_warmup` - an `MCEM_MCMC` configuration used during the warm-up phase (required when `warm_start_mcmc_iters > 0`).
+- `mcmc_warmup` - an `MCEM_MCMC` configuration used during the warm-up phase (defaults to `MCEM_MCMC()` when `warm_start_mcmc_iters > 0`).
 
 #### Proposal Modes
 
@@ -336,8 +336,8 @@ The ESS is a per-iteration summary of proposal quality. Values close to `n_sampl
 
 ```julia
 using CairoMakie, AlgebraOfGraphics
-plot(diag.Q_hist,   label="Q", xlabel="iteration")
-plot(diag.ess_hist, label="ESS", xlabel="iteration")
+lines(diag.Q_hist;   axis = (; xlabel = "iteration", ylabel = "Q"))
+lines(diag.ess_hist; axis = (; xlabel = "iteration", ylabel = "ESS"))
 ```
 
 ## Backward Compatibility
