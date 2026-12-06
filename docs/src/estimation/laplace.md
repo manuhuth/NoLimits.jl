@@ -327,6 +327,8 @@ log density diverges at the edge (`Gamma` or `Beta` with a shape parameter below
 approximation is not applied there: a level whose mode is pushed against such an edge makes
 the objective infeasible (`-Inf`). When this happens at every parameter value the optimizer
 visits, the fit returns the starting values with a warning and is marked as not converged.
+If the constrained mode is not found, the standard formula is used for that level, a warning
+names the random effect, and the fit is marked as not converged.
 If `P` is singular at the mode (for example two additive `Exponential` random effects, whose
 log densities are linear on the support), the formula above is undefined, the objective is
 `-Inf` there and a warning names the random effects. [`GHQuadrature`](ghquadrature.md) and an unbounded

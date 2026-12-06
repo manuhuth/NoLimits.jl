@@ -155,15 +155,15 @@ function _edge_far(g, C, b, e, coords)
     return true
 end
 
-# -P factorizes and no Cholesky pivot is zero up to rounding (nb·eps of the largest diagonal
-# entry). Additive Exponential REs make log f linear along a direction of b, so P = -H is
+# -H factorizes and no Cholesky pivot is zero up to rounding (16·nb·eps of the largest
+# diagonal entry). Additive Exponential REs make log f linear along a direction of b, so P = -H is
 # exactly singular and the one-sided formula has no value (#598).
 function _edge_full_rank(H::AbstractMatrix)
     P = -_scalar_value.(H)
     all(isfinite, P) || return false
     C = cholesky(Symmetric(P); check = false)
     issuccess(C) || return false
-    tol = size(P, 1) * eps(Float64) * maximum(abs, diag(P))
+    tol = 16 * size(P, 1) * eps(Float64) * maximum(abs, diag(P))
     return all(j -> C.U[j, j]^2 > tol, axes(P, 1))
 end
 
@@ -231,7 +231,8 @@ function _edge_obj_term(
         adaptive = hessian.adaptive, scale_factor = hessian.scale_factor,
         hmode = hmode, tctx = tctx, hess_cache = hess_cache, use_cache = use_cache
     )
-    logdet == Inf && return nothing
+    # infeasible, not `nothing`: the block-arrow path factorizes the same matrix separately
+    logdet == Inf && return (logf = -infT, logdet = infT)
     C = cholesky(Symmetric(-H); check = false)
     C.info == 0 || return nothing
     if !_edge_full_rank(H)
