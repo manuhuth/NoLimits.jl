@@ -2801,8 +2801,8 @@ end
 
 # Draw n_samples from the conditional posterior of the random effects for every
 # batch, dispatching on the fit type: Laplace/GHQuadrature use the Gaussian Laplace
-# approximation, VEM its fitted variational q, MCEM/SAEM reuse the E-step MCMC kernel. Shared by fit_cv's
-# :conditional CV path and predict's :marginal mode.
+# approximation, VEM its fitted variational q, MCEM/SAEM reuse the E-step MCMC kernel. Used by fit_cv's
+# :conditional CV path.
 function _sample_conditional_bstars(
         dm::DataModel, batch_infos, bstars, θu, const_cache,
         ll_cache, res::FitResult, n_samples::Int, rng::AbstractRNG;
