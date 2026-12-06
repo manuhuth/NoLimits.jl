@@ -892,9 +892,10 @@ function ghq_marginal(
         level = 3, const_cache::REConstantsCache, cache = nothing
     )
     _ghq_validate_re_distributions(dm, "ghq_marginal", (batch,))
-    return _ghq_marginal_batch(dm, θ, batch, level, const_cache, cache, true)
+    return _ghq_marginal_batch(dm, θ, _chart_batch_info(dm, batch), level, const_cache, cache, true)
 end
 
+# `batch` in the chart layout.
 function _ghq_marginal_batch(
         dm::DataModel, θ::ComponentArray, batch::REBatchInfo, level,
         const_cache::REConstantsCache, cache, kink_check::Bool
@@ -902,7 +903,6 @@ function _ghq_marginal_batch(
     level = _dev_ghq_level(level)
     θ_re = symmetrize_psd_parameters(θ, get_fixed(get_model(dm)))
     T = eltype(θ_re)
-    batch = _chart_batch_info(dm, batch)
     c = _dev_ll_cache(dm, cache)
     inner = _ghq_inner_kwargs(GHQuadrature(), dm)
     b = _dev_ghq_kink_modes(dm, (batch,), θ_re, const_cache, c, inner, kink_check)[1]
