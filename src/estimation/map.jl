@@ -28,7 +28,10 @@ Requires prior distributions on at least one free fixed effect.
   also with `ignore_model_bounds = true`, including the `Uniform(lower, upper)` prior implied
   by declared bounds, so `Newton`-type optimizers stay rejected for such parameters.
 - `adtype`: automatic-differentiation backend. Defaults to `AutoForwardDiff()`. With
-  Enzyme loaded, `AutoEnzyme()` works (runtime activity is switched on for you). Any
+  Enzyme loaded, `AutoEnzyme()` works (runtime activity is switched on for you), except
+  for an estimated parameter of an Archimedean copula (for example `ClaytonCopula`,
+  `FrankCopula`, `GumbelCopula` or `JoeCopula`): Enzyme cannot differentiate the Copulas.jl
+  constructor, so such models need the default ForwardDiff backend. Any
   `adtype` other than ForwardDiff or FiniteDiff evaluates the objective serially, whatever
   `serialization` is.
 - `lb`: lower bounds on the transformed parameter scale, or `nothing` to use the

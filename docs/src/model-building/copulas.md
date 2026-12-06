@@ -146,6 +146,8 @@ Copulas.jl scores a `SklarDist` by the marginal log-densities plus the copula lo
 
 Note that `FOCEI` builds its Fisher-information surrogate from a fixed list of outcome families and rejects a `SklarDist` outcome. Use `Laplace`, which makes no distributional assumption beyond a twice-differentiable log-density. This restriction applies to the outcome distribution only; a copula random effect is fine under `FOCEI`.
 
+With an Archimedean copula (for example `ClaytonCopula`, `FrankCopula`, `GumbelCopula` or `JoeCopula`) whose parameter is estimated, use the default ForwardDiff backend. Enzyme reverse mode cannot differentiate the construction of these Copulas.jl copulas from an active parameter, so `adtype = AutoEnzyme()` fails with a `MethodError`. A constant copula parameter and `GaussianCopula` work with `AutoEnzyme()`.
+
 ## Related Pages
 
 - [Copula random effects tutorial](../tutorials/mixed-effects-copula-random-effects-laplace.md) for a full simulate-and-recover walkthrough with figures.
