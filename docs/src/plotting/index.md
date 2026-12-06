@@ -149,7 +149,7 @@ p_fits
 
 ## Multistart objective-value plot
 
-When the optimization landscape is multimodal, a single fit may converge to a local rather than global optimum. `plot_multistart_waterfall` shows the scores of all successful multistart runs, sorted by rank. The score is the ranking score of [`Multistart`](@ref): the objective for most methods, the negated ELBO for VI, and the negated Laplace marginal log-likelihood at the run's estimate for SAEM and MCEM. Lower is better for every method. A flat plateau among the top runs suggests convergence to a consistent solution, while large gaps or a smooth decline may signal identifiability issues or the presence of multiple basins of attraction.
+When the optimization landscape is multimodal, a single fit may converge to a local rather than global optimum. `plot_multistart_waterfall` shows the scores of all successful multistart runs, sorted by rank. The score is the ranking score of [`Multistart`](@ref): the objective for most methods, the negated ELBO for VI, and the negated Laplace marginal log-likelihood at the run's estimate, plus `penalty` and `extra_objective`, for SAEM and MCEM. Lower is better for every method. A flat plateau among the top runs suggests convergence to a consistent solution, while large gaps or a smooth decline may signal identifiability issues or the presence of multiple basins of attraction.
 
 ```@example plotting_overview
 ms = NoLimits.Multistart(;

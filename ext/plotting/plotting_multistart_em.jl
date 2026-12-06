@@ -9,7 +9,8 @@ using NoLimits: _SavedFittingMethod, _flat_linear_indices, _resolve_component_se
 Plot the scores of all successful multistart runs from best to worst (waterfall plot).
 The score is the ranking score of [`Multistart`](@ref): the run's objective (negated for VI,
 whose objective is maximized) and, for SAEM and MCEM, the negated Laplace marginal
-log-likelihood at the run's estimate, so lower is better for every method.
+log-likelihood at the run's estimate plus `penalty` and `extra_objective`, so lower is
+better for every method.
 
 # Keyword Arguments
 - `style::PlotStyle = PlotStyle()`: visual style configuration.

@@ -442,6 +442,16 @@ This release changes the plotting API without deprecation paths:
   log-determinant term (#531). Before, the score grew without bound as a random-effect
   scale went to 0, and the screen kept the worst candidates. The kept candidates and the
   logged screening range (now `best_screening_laplace_ll`) change.
+- The Laplace values by which `Multistart` ranks SAEM and MCEM runs and scores
+  `screening = :ebe` candidates are those of the `Laplace` objective (#550): modes on the
+  support edge of a bounded random effect get the one-sided term, simplex-valued random
+  effects (`MvLogitNormal`, `Dirichlet`) are integrated in their additive-log-ratio
+  coordinates, and `:ebe` scores individuals that share a random-effect level as one batch
+  instead of integrating the shared level once per individual. `:ebe` scores of models with
+  `LogitNormal` random effects, all `-Inf` before, are finite. The ranking also includes
+  `penalty` and `extra_objective`, and with `likelihood_weights` it uses the modes of the
+  weighted integrand. The returned run, the run scores and the kept candidates can change
+  for these models; other models are unchanged.
 - `Multistart(serialization = ...)` raises an `ArgumentError` for ensembles other than
   `EnsembleSerial()` and `EnsembleThreads()`, as `fit_model` does (#531); they used to
   run the starts serially without notice.
