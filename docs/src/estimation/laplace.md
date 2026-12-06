@@ -90,9 +90,9 @@ The `Laplace` constructor exposes options that control the outer fixed-effects o
 | `adaptive_jitter` | `true` | scale the jitter to the matrix |
 | `jitter_scale` | `1e-6` | reference scale for adaptive jitter |
 | `use_trace_logdet_grad` | `true` | trace-based log-determinant gradient path |
-| `use_hutchinson` | `false` | stochastic Hutchinson estimator instead |
-| `hutchinson_n` | `8` | Hutchinson probe vectors |
-| `theta_tol` | `0.0` | cache reuse tolerance across nearby θ |
+| `use_hutchinson` | `false` | deprecated; stochastic trace estimate in the log-determinant gradient |
+| `hutchinson_n` | `8` | deprecated; Hutchinson probe vectors |
+| `theta_tol` | `0.0` | deprecated; reuse tolerance for values at nearby θ |
 | `lb` / `ub` | `nothing` | bounds on transformed fixed effects |
 | `ignore_model_bounds` | `false` | disable model-declared bounds |
 | `precondition` | `true` | precondition the outer problem |
@@ -126,9 +126,6 @@ laplace_method = NoLimits.Laplace(;
     adaptive_jitter=true,
     jitter_scale=1e-6,
     use_trace_logdet_grad=true,
-    use_hutchinson=false,
-    hutchinson_n=8,
-    theta_tol=0.0,
     lb=nothing,
     ub=nothing,
     ignore_model_bounds=false,
@@ -140,7 +137,6 @@ Notes:
 
 - `inner_grad_tol=:auto` uses method-specific defaults (`1e-8` for non-ODE, `1e-2` for ODE paths).
 - `use_trace_logdet_grad=true` is the default gradient path for the log-determinant term.
-- `use_hutchinson=true` activates the stochastic Hutchinson approximation for logdet-related terms.
 - `lb`/`ub` are bounds on transformed fixed-effect parameters.
 - `ignore_model_bounds=false` by default; set `true` to disable the model-declared parameter bounds during optimization.
 - `adtype` is not used: the outer gradient is analytic, and a second-order outer optimizer differences that gradient.
@@ -160,8 +156,8 @@ The constructor keywords fall into several logical groups, summarized in the tab
 | Inner EB optimization | `inner_optimizer`, `inner_kwargs`, `inner_adtype`, `inner_grad_tol` | Optimization of batch-level EB modes used by Laplace objective/gradient evaluation. |
 | EB multistart | `multistart_n`, `multistart_k`, `multistart_grad_tol`, `multistart_max_rounds`, `multistart_sampling`, `multistart_progress` | Number/selection of initial points and restart policy for EB optimization; optional progress display. |
 | Hessian stabilization | `jitter`, `max_tries`, `jitter_growth`, `adaptive_jitter`, `jitter_scale` | Cholesky stabilization for `-H` in log-determinant calculations. |
-| Logdet gradient strategy | `use_trace_logdet_grad`, `use_hutchinson`, `hutchinson_n` | Computational path for logdet-related derivatives. |
-| Caching | `theta_tol` | Reuse tolerance for objective/gradient cache across nearby fixed-effect values. |
+| Logdet gradient strategy | `use_trace_logdet_grad`, `use_hutchinson`, `hutchinson_n` | Computational path for logdet-related derivatives (`use_hutchinson` and `hutchinson_n` are deprecated). |
+| Caching | `theta_tol` | Deprecated reuse tolerance for objective, gradient and mode values across nearby fixed-effect values. |
 | Bounds | `lb`, `ub`, `ignore_model_bounds` | Optional transformed-scale bounds for free fixed effects; `ignore_model_bounds` disables model-declared bounds. |
 | NaN recovery | `nan_recovery` | Strategy when the outer gradient contains `NaN` values. |
 
@@ -229,8 +225,8 @@ This section explains the behavior of the options whose effect is not obvious fr
 - `multistart_sampling` supports `:lhs` (Latin hypercube sampling) and `:random`.
 - Hessian jitter (`jitter`, `max_tries`, `jitter_growth`): if the Cholesky factorization of `-H` fails, it is retried with increasing diagonal jitter (`jitter * jitter_growth^attempt`). When `adaptive_jitter=true`, the initial jitter is scaled by the Hessian diagonal magnitude (`jitter_scale * mean(abs(diag(-H)))`), then bounded below by `jitter`. The jitter retry acts in the inner Newton steps and helper paths: in the marginal objective a `-H` that is not positive definite without jitter scores its batch `-Inf`, so the outer optimizer backtracks (#157).
 - When the inner solve stops at a stationary point where `-H` is not positive definite (for example at the prior mean of a model that is even in the random effect), the inner multistart runs as for a large gradient. This check also covers a solve started from a warm start (the mode at an earlier `θ`), which can stay stationary after it has stopped being the mode.
-- Logdet gradient (`use_trace_logdet_grad`, `use_hutchinson`, `hutchinson_n`): the default uses trace-based derivatives of the logdet terms. When `use_hutchinson=true`, stochastic Hutchinson estimation with `hutchinson_n` probe vectors is used instead of the exact logdet gradient.
-- `theta_tol` is the cache tolerance for reusing objective/gradient values at nearby parameter vectors; `0.0` means reuse only for effectively identical vectors.
+- Logdet gradient (`use_trace_logdet_grad`, `use_hutchinson`, `hutchinson_n`): the default uses trace-based derivatives of the logdet terms. `use_hutchinson` and `hutchinson_n` are deprecated and will be removed in the next breaking release. With `use_hutchinson=true` the trace in the gradient of the log-determinant is estimated from `hutchinson_n` Rademacher probes; the value and the Cholesky factor stay exact. With ForwardDiff this is slower than the default for every `hutchinson_n`, and the gradient becomes stochastic.
+- `theta_tol` is deprecated and will be removed in the next breaking release. It is the tolerance within which objective, gradient and mode values computed at a nearby θ are reused. A positive value makes the fit unable to resolve θ below the tolerance, so it ends at a less accurate estimate; part of the comparison is on natural-scale θ, so the effect depends on the units of the data. The default `0.0` reuses values only for identical θ.
 - `lb`, `ub` are interpreted on transformed parameters and applied only to free fixed effects; bounds for parameters held constant via `constants` are ignored. `ignore_model_bounds=true` additionally disables the model-declared parameter bounds.
 - `nan_recovery` controls what happens when the outer fixed-effect gradient contains `NaN`. This can occur when a parameter is pushed to an extreme value during optimization (e.g., a log-scale parameter so large that the corresponding natural-scale value overflows), making certain Jacobian chain-rule products numerically undefined (`0 * Inf = NaN`).
   - `:backtrack` (default) - treats a `NaN` gradient as a non-finite objective, forcing the line search to backtrack out of the offending region so optimization can continue.
@@ -275,12 +271,6 @@ laplace_robust = NoLimits.Laplace(;
     multistart_k=24,
     multistart_max_rounds=3,
     multistart_sampling=:lhs,
-)
-
-# Stochastic logdet-gradient path
-laplace_hutch = NoLimits.Laplace(;
-    use_hutchinson=true,
-    hutchinson_n=16,
 )
 ```
 

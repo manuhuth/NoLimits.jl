@@ -1211,6 +1211,7 @@ which needs first-order AD only and falls back to LBFGS where it stalls. Pass
 `inner_optimizer = LBFGS(linesearch = LineSearches.BackTracking(maxstep = 1.0))` for the
 previous default; give any user-supplied Optim.jl inner optimizer such a bounded first step.
 As in `Laplace`, `adtype` is accepted but not used: the outer gradient is analytic.
+`theta_tol` is deprecated, to be removed in the next breaking release; see [`Laplace`](@ref).
 """
 struct FOCEI{O, K, A, IO, HO, CO, MS, L, U, US, WS} <: FittingMethod
     optimizer::O

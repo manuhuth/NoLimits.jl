@@ -1073,6 +1073,12 @@ end
     @test_throws ErrorException NoLimits.MCMC(; turing_kwargs = (n_adapt = -1,))
     @test_throws ErrorException NoLimits.MCMC(; turing_kwargs = (n_samples = 0,))
     @test_throws ErrorException NoLimits.Laplace(; theta_tol = -1.0)
+    # Deprecated keywords (#588) stay accepted; defaults do not warn.
+    @test_deprecated NoLimits.Laplace(; theta_tol = 0.01)
+    @test_deprecated NoLimits.FOCEI(; theta_tol = 0.01)
+    @test_deprecated NoLimits.Laplace(; use_hutchinson = true)
+    @test_deprecated NoLimits.Laplace(; hutchinson_n = 4)
+    @test_logs NoLimits.Laplace(; theta_tol = 0.0, use_hutchinson = false, hutchinson_n = 8)
     # sa_anneal_alpha = 0 stays valid: it is the documented way to disable annealing.
     @test NoLimits.SAEM(; louis_draws = 50, sa_anneal_alpha = 0.0) isa NoLimits.SAEM
 

@@ -44,6 +44,20 @@ This release changes the plotting API without deprecation paths:
   legends, linked shared axes, facet titles as figure labels instead of `ax.title`,
   individuals in data order.
 
+### Deprecations
+
+- `Laplace`/`FOCEI`/`FOCE` keyword `theta_tol` is deprecated and will be removed in the
+  next breaking release (#588). A positive value reuses objective, gradient and mode
+  values within the tolerance, so the fit cannot resolve θ below it and ends at a less
+  accurate estimate. Setting a nonzero value emits a deprecation warning; the behaviour is
+  unchanged. The docstring now describes what the option does.
+- `Laplace` keywords `use_hutchinson` and `hutchinson_n` (also of
+  `laplace_marginal_gradient`) are deprecated and will be removed in the next breaking
+  release (#588). With ForwardDiff the Hutchinson trace estimate is slower than the exact
+  default for every `hutchinson_n` and makes the gradient stochastic. A non-default value
+  emits a deprecation warning; the behaviour is unchanged. The docs example using them is
+  removed.
+
 ### Changes
 
 - `SAEM` with `anneal_to_fixed` on a random effect shared by several individuals (e.g. a

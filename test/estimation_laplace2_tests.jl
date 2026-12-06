@@ -670,7 +670,7 @@ end
     _, batch_infos, const_cache = NoLimits._build_re_batch_infos(dm, NamedTuple())
     ll_cache = build_ll_cache(dm)
     θu = get_θ0_untransformed(model.fixed.fixed)
-    method = NoLimits.Laplace(; use_hutchinson = true, hutchinson_n = 1)
+    method = @test_deprecated NoLimits.Laplace(; use_hutchinson = true, hutchinson_n = 1)
 
     function eval_grad(global_seed::Int, rng_seed::Int)
         Random.seed!(global_seed)

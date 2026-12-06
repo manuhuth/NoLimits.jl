@@ -596,6 +596,9 @@ scale of the RETURNED gradient. `:untransformed` (default) is `∂/∂θ` on the
 optimizer's transformed scale (`:log`, `:logit`, `Logit(a, b)`, Cholesky, ... - see
 `get_transform`). The gradient is a `ComponentArray` on `θ`'s axes for
 `:untransformed` and on the transformed-θ axes for `:transformed`.
+
+`use_hutchinson` and `hutchinson_n` are deprecated, to be removed in the next breaking
+release (see [`Laplace`](@ref)).
 """
 function laplace_marginal_gradient(
         dm::DataModel, θ::ComponentArray, batch::REBatchInfo, b_star;
@@ -607,6 +610,7 @@ function laplace_marginal_gradient(
         hutchinson_n::Int = 8, rng::AbstractRNG = _default_rng()
     )
     _dev_check_b(:laplace_marginal_gradient, batch, b_star)
+    _depwarn_hutchinson(use_hutchinson, hutchinson_n)
     scale = _dev_check_scale(scale)
     c = _dev_ll_cache(dm, cache, curvature)
     batch, b_star = _dev_chart(dm, batch, b_star)
@@ -689,6 +693,7 @@ function _dev_laplace_population(
     end
     inner = _resolve_inner_options(inner, dm)
     multistart = _resolve_multistart_options(multistart, inner)
+    _depwarn_hutchinson(use_hutchinson, hutchinson_n)
     j, g, sf = promote(jitter, growth, scale_factor)
     hess = LaplaceHessianOptions(
         j, max_tries, g, adaptive, sf, use_trace_logdet_grad, use_hutchinson, hutchinson_n

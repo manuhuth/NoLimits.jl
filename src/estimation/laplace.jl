@@ -3132,6 +3132,12 @@ struct LaplaceCacheOptions{T}
     function LaplaceCacheOptions(theta_tol::T) where {T}
         (isfinite(theta_tol) && theta_tol >= 0) ||
             error("LaplaceCacheOptions: theta_tol must be a finite number ≥ 0. Got: $theta_tol")
+        iszero(theta_tol) || Base.depwarn(
+            "`theta_tol` is deprecated and will be removed in the next breaking release. " *
+                "A positive value reuses objective and gradient values within the tolerance, " *
+                "so the fit cannot resolve θ below it; use the default `theta_tol = 0.0`.",
+            :Laplace
+        )
         return new{T}(theta_tol)
     end
 end
@@ -3322,9 +3328,16 @@ random effects.
   unit-invariant. Only consulted when the un-jittered Cholesky has already failed.
 - `jitter_scale::Float64 = 1e-6`: proportionality factor for the adaptive jitter.
 - `use_trace_logdet_grad::Bool = true`: use trace estimator for log-determinant gradient.
-- `use_hutchinson::Bool = false`: use Hutchinson estimator instead of Cholesky for log-det.
-- `hutchinson_n::Int = 8`: number of Rademacher vectors for the Hutchinson estimator.
-- `theta_tol::Float64 = 0.0`: fixed-effect change tolerance for EBE caching.
+- `use_hutchinson::Bool = false`: deprecated, to be removed in the next breaking release.
+  Estimates the trace in the gradient of the log-determinant from `hutchinson_n` Rademacher
+  probes; the value and the Cholesky factor stay exact. With ForwardDiff this is slower than
+  the default for every `hutchinson_n` and makes the gradient stochastic.
+- `hutchinson_n::Int = 8`: deprecated; number of Rademacher probes for `use_hutchinson`.
+- `theta_tol::Float64 = 0.0`: deprecated, to be removed in the next breaking release.
+  Tolerance (max abs change of θ) within which stored objective, gradient and mode values
+  are reused. A positive value makes the fit unable to resolve θ below it, so it ends at a
+  less accurate estimate. Part of the comparison is on natural-scale θ, so the effect depends
+  on the units of the data. `0.0` is exact.
 - `nan_recovery::Symbol = :backtrack`: handling of a non-finite outer gradient. `:backtrack`
   reports a non-finite objective so the line search backtracks, `:fd` falls back to a
   finite-difference gradient, and `:nan` passes the NaN gradient to the optimizer.
@@ -3396,6 +3409,18 @@ function _validate_laplace_hessian_options(h, label = "Laplace")
         error("$label: jitter_scale must be finite and > 0; got $(h.scale_factor).")
     h.hutchinson_n >= 1 ||
         error("$label: hutchinson_n must be >= 1; got $(h.hutchinson_n).")
+    _depwarn_hutchinson(h.use_hutchinson, h.hutchinson_n)
+    return nothing
+end
+
+function _depwarn_hutchinson(use_hutchinson, hutchinson_n)
+    (use_hutchinson || hutchinson_n != 8) || return nothing
+    Base.depwarn(
+        "`use_hutchinson` and `hutchinson_n` are deprecated and will be removed in the next " *
+            "breaking release. With ForwardDiff the Hutchinson trace estimate is slower than " *
+            "the exact default for every `hutchinson_n` and makes the gradient stochastic.",
+        :Laplace
+    )
     return nothing
 end
 

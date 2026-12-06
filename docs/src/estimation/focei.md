@@ -144,7 +144,7 @@ res_foce = fit_model(dm, NoLimits.FOCE())
 ## Constructor Options
 
 Most keyword arguments of `FOCEI` match those of [`Laplace`](laplace.md): the outer
-fixed-effects optimizer, the inner EB optimization, the EB multistart policy, caching and
+fixed-effects optimizer, the inner EB optimization, the EB multistart policy, caching (`theta_tol` is deprecated) and
 bounds behave identically. Of the Hessian options, `FOCEI` takes only the jitter keywords
 (`jitter`, `max_tries`, `jitter_growth`, `adaptive_jitter`, `jitter_scale`). The
 Laplace-only keywords `nan_recovery`, `use_trace_logdet_grad`, `use_hutchinson` and
