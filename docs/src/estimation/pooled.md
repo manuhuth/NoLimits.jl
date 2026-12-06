@@ -18,7 +18,12 @@ distribution ``p_\eta(\cdot \mid \theta)``:
 ```
 
 the distributional **mean** (falling back to the **median** when the mean is undefined,
-and to a fixed-draw **Monte-Carlo mean** for normalizing-flow random effects). Bounds of a
+and to a fixed-draw **Monte-Carlo mean** for normalizing-flow random effects). The mean of
+`LogitNormal` and `MvLogitNormal` has no closed form. A scalar `LogitNormal(μ, ω)` random
+effect uses the median, `logistic(μ)`, which does not depend on `ω` and differs from the mean
+that `predict(re_mode = :population)` and `fit_cv` use for other methods. An `MvLogitNormal`
+random effect has no median and uses the mean from a fixed Gauss-Hermite rule, the same value
+as `predict(re_mode = :population)`. Bounds of a
 truncation that truncate nothing (`±Inf`, absent, or outside the support) are dropped
 before the plug-in is evaluated, and a `Normal` truncated on one side uses the closed-form
 truncated mean, so `truncated(Normal(μ, ω), 0.0, Inf)` and `truncated(Normal(μ, ω); lower = 0.0)`
@@ -26,7 +31,8 @@ both use the mean. If the Jacobian of the plug-in with respect to the parameters
 finite (for example the median of a truncated `Gamma`, whose quantile function does not
 accept ForwardDiff numbers), the plug-in is demoted along this sequence and ends at the
 **zero** plug-in, which keeps the distribution parameters at
-their starting values. Each demotion is reported by a warning and in `get_notes(res).plugin`. The
+their starting values. Each demotion, and a zero plug-in chosen at the start because neither
+a finite mean nor a finite median exists, is reported by a warning and in `get_notes(res).plugin`. The
 population parameters are then estimated by maximizing the data likelihood with the
 plug-in substituted:
 

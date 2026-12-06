@@ -738,6 +738,33 @@ end
     )
 end
 
+@testset "pooled warns when the zero plug-in is chosen at the start (#603)" begin
+    # MvTDist with one degree of freedom has no finite mean and no median.
+    model = @Model begin
+        @fixedEffects begin
+            a = RealNumber(0.2)
+            m = RealNumber(0.5)
+            σ = RealNumber(0.3; scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @randomEffects begin
+            η = RandomEffect(MvTDist(1.0, [m, 0.0], [1.0 0.0; 0.0 1.0]); column = :ID)
+        end
+        @formulas begin
+            y ~ Normal(a + η[1] + η[2], σ)
+        end
+    end
+    df = _pooled_df(; gen = (id, t, rng) -> 0.9 + 0.1 * randn(rng))
+    dm = DataModel(model, df; primary_id = :ID, time_col = :t)
+    res = @test_logs (:warn, r"random effect η has neither a finite mean nor a finite median") match_mode = :any fit_model(
+        dm, NoLimits.Pooled(); serialization = NoLimits.EnsembleSerial()
+    )
+    @test NoLimits.get_notes(res).plugin.η == :zero
+    @test NoLimits.get_params(res; scale = :untransformed).a ≈ mean(df.y) atol = 1.0e-4
+end
+
 # ─── 15. method option validation ─────────────────────────────────────────────────
 
 @testset "pooled option validation" begin

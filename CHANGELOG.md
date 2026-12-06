@@ -595,6 +595,14 @@ This release changes the plotting API without deprecation paths:
   eigenvalues, normal for rotations) and no longer depend on `n_draws` or the seed.
   Point estimates are unchanged.
 
+- `fit_cv` takes unseen random-effect levels at the population mean that
+  `predict(re_mode = :population)` uses (#603). Before, a `LogitNormal` random effect was
+  set to its median and an `MvLogitNormal` one to the zero vector, which is not on the
+  simplex, so cross-validation scores of such models change. `Pooled` and `PooledMap` use
+  the Gauss-Hermite mean for `MvLogitNormal` instead of the zero vector, so its parameters
+  can be estimated, and warn when a zero plug-in is chosen at the start. `Pooled` with a
+  scalar `LogitNormal` keeps the median, which the documentation now states.
+
 - `MCMC`, `VI` and `:mcmc_refit` restrict the rotation coefficients of a structured
   `RealLiePSDMatrix` to a bounded domain (#561). The matrix is periodic in them, so the
   sampled density in the free coordinates had no finite normalizing constant: NUTS ran

@@ -2119,6 +2119,36 @@ end
     x̂ = collect(θ̂)
     @test isfinite(cdll_ln(x̂))
     @test ForwardDiff.gradient(cdll_ln, x̂) ≈ FiniteDifferences.grad(FiniteDifferences.central_fdm(5, 1), cdll_ln, x̂)[1] rtol = 1.0e-6
+    # fit_cv and Pooled use the same value, not zeros (#603).
+    newdf = transform(df, :ID => ByRow(id -> "new_" * id) => :ID)
+    folds = cross_validate(dm_ln, 3; kind = :id, rng = Xoshiro(1))
+    cv = fit_cv(
+        folds, NoLimits.Laplace(); constants = (m = θ̂.m, s = θ̂.s),
+        serialization = SciMLBase.EnsembleSerial()
+    )
+    pred = NoLimits.predict(res, newdf; re_mode = :population)
+    for r in eachrow(get_obs_scores(cv))
+        ref_t = first(pred.prediction[newdf.t .== r.time])
+        @test r.predicted_mean ≈ ref_t rtol = 1.0e-12
+    end
+    @test NoLimits._cv_population_eta(dm_ln, θ̂, [:η], NamedTuple())[1].η == pop
+    strategies = NoLimits._pooled_plugin_strategies(dm_ln, θ̂)
+    @test strategies == (:mean,)
+    @test NoLimits._compute_pooled_etas(dm_ln, θ̂, strategies)[1].η == pop
+    function pooled_ll(x)
+        θx = ComponentArray(x, getaxes(θ̂))
+        return NoLimits.loglikelihood(dm_ln, θx, NoLimits._compute_pooled_etas(dm_ln, θx, strategies))
+    end
+    g_pool = ForwardDiff.gradient(pooled_ll, x̂)
+    @test g_pool ≈ FiniteDifferences.grad(FiniteDifferences.central_fdm(5, 1), pooled_ll, x̂)[1] rtol = 1.0e-6
+    @test all(!iszero, g_pool)  # m and s enter only through the plug-in
+    res_pool = fit_model(dm_ln, NoLimits.Pooled(); serialization = SciMLBase.EnsembleSerial())
+    @test NoLimits.get_notes(res_pool).plugin.η == :mean
+    η_pool = res_pool.result.eta_vec[1].η
+    @test sum(η_pool) ≈ 1 && all(>(0), η_pool)
+    # least squares for the shared plug-in p: y = 0.5t + p (2exp(-0.3t) - 0.5t)
+    xls = 2 .* exp.(-0.3 .* df.t) .- 0.5 .* df.t
+    @test η_pool[1] ≈ sum(xls .* (df.y .- 0.5 .* df.t)) / sum(abs2, xls) rtol = 1.0e-4
     # Two Gaussian coordinates, wide dense covariance: tensor rule against a fine Riemann sum.
     μ2, Σ2 = [0.3, -0.2], [4.0 1.2; 1.2 2.25]
     L2 = cholesky(Σ2).L

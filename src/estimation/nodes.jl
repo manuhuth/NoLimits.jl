@@ -134,13 +134,14 @@ end
 # MvLogitNormal; a fixed Gauss-Hermite rule keeps it a smooth function of the parameters,
 # identical for Dual inputs. ponytail: 40 nodes, relative error 3e-8 at σ = 2, 1e-4 at
 # σ = 4, 4e-3 at σ = 8; use more nodes for large σ if such logit-scale spreads matter.
-const _LOGITNORMAL_MEAN_RULE = _gh_rule(40)
+# Rules are tabulated: building one inside a differentiated call gives NaN under Enzyme (#603).
+const _LOGITNORMAL_MEAN_RULES = [_gh_rule(n) for n in 1:40]
 
 _foce_re_mean(d) = _re_mean(d)
 
 function _foce_re_mean(d::LogitNormal)
     μ, σ = Distributions.params(d)
-    x, lw = _LOGITNORMAL_MEAN_RULE
+    x, lw = _LOGITNORMAL_MEAN_RULES[40]
     return sum(exp(lw[k]) * logistic(μ + σ * x[k]) for k in eachindex(x))
 end
 
@@ -151,7 +152,7 @@ function _foce_re_mean(d::Distributions.MvLogitNormal)
     μ, Σ = Distributions.params(d)
     L = cholesky(Σ).L
     k = length(μ)
-    x, lw = _gh_rule(clamp(floor(Int, 4000^(1 / k)), 5, 40))
+    x, lw = _LOGITNORMAL_MEAN_RULES[clamp(floor(Int, 4000^(1 / k)), 5, 40)]
     acc = zeros(promote_type(eltype(μ), eltype(L)), k + 1)
     z = zeros(k)
     for I in CartesianIndices(ntuple(_ -> length(x), k))
