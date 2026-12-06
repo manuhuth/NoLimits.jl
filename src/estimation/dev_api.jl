@@ -2473,6 +2473,7 @@ function optimize_parameters(
         )
     )
     _require_enzyme_backend(adtype)
+    _check_enzyme_reverse_param_times(dm, adtype)
     prob = OptimizationProblem(OptimizationFunction(obj, _normalize_adtype(adtype)), collect(θt0))
     sol = Optimization.solve(prob, optimizer; optim_kwargs...)
     θ̂ = symmetrize_psd_parameters(dm, inv_transform(ComponentArray(sol.u, axs)))

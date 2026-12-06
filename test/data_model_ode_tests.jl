@@ -317,6 +317,18 @@ end
         sim_m = simulate_data(dm_m; replace_missings = true, noise = false)
         @test sim_m.y[1:2] == [5.0, 5.0]
         @test sim_m.y[end] ≈ 5.0 * exp(-0.5 * 5.7) rtol = 1.0e-6
+        # Enzyme reverse mode is refused for parameter times on the numerical path, where its
+        # gradient is biased; the whole closed form has no interpolant (#568).
+        ad_enz = NoLimits.Optimization.AutoEnzyme()
+        if cf === :off
+            @test_throws "x1(t - τ)" NoLimits._check_enzyme_param_times(dm_lag, (; adtype = ad_enz))
+            @test_throws "parameter-dependent time" fit_model(dm_lag, MLE(; adtype = ad_enz))
+            @test_throws "parameter-dependent time" fit_model(
+                Multistart(; n_draws_requested = 2, n_draws_used = 2), dm_lag, MLE(; adtype = ad_enz)
+            )
+        else
+            @test NoLimits._check_enzyme_param_times(dm_lag, (; adtype = ad_enz)) === nothing
+        end
         r_m = get_residuals(dm_m; residuals = [:raw])
         @test r_m.fitted[r_m.time .<= 0.2] == [5.0, 5.0]
         @test r_m.fitted[r_m.time .== 2.0] ≈ [5.0 * exp(-0.5 * 1.7)] rtol = 1.0e-6

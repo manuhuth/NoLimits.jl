@@ -4155,6 +4155,7 @@ function fit_model(
     get(kwargs, :re_0, nothing) === nothing || _base_method(method) isa Union{SAEM, MCEM} ||
         error("re_0 is supported only by SAEM and MCEM; got $(nameof(typeof(method))).")
     _check_fit_kwargs(dm, method, args, kwargs)
+    _check_enzyme_param_times(dm, _base_method(method))
     _check_serialization(get(kwargs, :serialization, EnsembleThreads()))
     _warn_small_weights(dm)
     _warn_degenerate_soft_trees(dm, get(kwargs, :theta_0_untransformed, nothing))
@@ -4177,6 +4178,35 @@ function fit_model(
             throw(_not_forwarddiff_error(method, unwrapped))
         unwrapped === e ? rethrow() : throw(unwrapped)
     end
+end
+
+# Enzyme's reverse rule of the ODE solve drops the cotangent of the interpolation stages,
+# so a state read at a parameter-dependent time (`x(t - τ)`), which is no solver stop, gets
+# a biased gradient (#568). Only a whole closed-form solution has no interpolant.
+function _check_enzyme_param_times(dm::DataModel, method)
+    ads = (
+        hasproperty(method, :adtype) ? method.adtype : nothing,
+        hasproperty(method, :inner) && hasproperty(method.inner, :adtype) ? method.inner.adtype : nothing,
+    )
+    return foreach(ad -> _check_enzyme_reverse_param_times(dm, ad), ads)
+end
+function _check_enzyme_reverse_param_times(dm::DataModel, adtype)
+    # forward mode was not tested; only the reverse rule is known to be wrong
+    (nameof(typeof(adtype)) === :AutoEnzyme && nameof(typeof(adtype.mode)) !== :ForwardMode) ||
+        return nothing
+    model = get_model(dm)
+    calls = _param_time_calls(model)
+    isempty(calls) && return nothing
+    isempty(get_formulas_crossings(get_formulas(model))) && _cf_is_whole(get_closed_form_plan(dm)) &&
+        return nothing
+    throw(
+        ArgumentError(
+            "adtype = AutoEnzyme() (reverse mode) gives biased gradients for formulas that read an " *
+                "ODE state at a parameter-dependent time on the numerical ODE path " *
+                "($(join(string.(calls), ", "))). Use AutoForwardDiff() (the default), or an ODE " *
+                "system whose whole solution has a closed form (`closed_form` in `set_solver_config`)."
+        )
+    )
 end
 
 # Only serial and threaded evaluation are implemented; others used to run serially
