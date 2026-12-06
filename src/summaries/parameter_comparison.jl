@@ -122,10 +122,10 @@ function compare_parameters(
         common_only::Bool = false
     )
     pairs = (p1, prest...)
-    all(p -> last(p) isa FitResult, pairs) ||
+    all(p -> last(p) isa Union{FitResult, MultistartFitResult}, pairs) ||
         error("compare_parameters: each pair must map a label to a FitResult.")
     labels = [string(first(p)) for p in pairs]
-    fits = FitResult[last(p) for p in pairs]
+    fits = FitResult[_ms_best(last(p)) for p in pairs]
     return compare_parameters(
         fits...; labels = labels, scale = scale,
         include_non_se = include_non_se, common_only = common_only
