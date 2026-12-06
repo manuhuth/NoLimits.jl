@@ -408,8 +408,9 @@ end
 # Segment holding `t`: the last one starting strictly before `t`, so exactly at an event
 # time the state is the PRE-event value — the numerical path's convention (its callback
 # fires after the save, so `sol(t_event)` is pre-event too). Clamped to the first segment
-# at `t == t0`, where initial events are already folded into `x0`.
-@inline _cf_seg_index(seg_t, t) = max(searchsortedfirst(seg_t, t) - 1, 1)
+# at `t == t0`, where initial events are already folded into `x0`. Primal: ForwardDiff
+# orders a dual time with positive partials after an equal event time (#568).
+@inline _cf_seg_index(seg_t, t) = max(searchsortedfirst(seg_t, _primal(t)) - 1, 1)
 
 # Full state vector at time `t`: locate its segment (event-free interval), then
 # propagate from that segment's start state with its constant forcing.
@@ -464,10 +465,7 @@ _de_start_time(s::ClosedFormLinearSolution) = s.t0
     # avoids recomputing the matrix-exp action per state in :linear mode.
     i = searchsortedfirst(s.t, t)
     (i <= length(s.t) && @inbounds(s.t[i] == t)) && return @inbounds s.u[idxs, i]
-    # Segment from the primal: ForwardDiff orders a dual time with positive partials after
-    # an equal event time, which would select the post-event segment (#568).
-    k = _cf_seg_index(s.seg_t, _primal(t))
-    return _cf_propagate(s.mode, s.A, s.seg_b[k], s.seg_x0[k], t - s.seg_t[k])[idxs]
+    return _cf_state_vector(s.mode, s.A, s.seg_t, s.seg_x0, s.seg_b, t)[idxs]
 end
 
 SciMLBase.successful_retcode(::ClosedFormLinearSolution) = true
