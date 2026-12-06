@@ -100,7 +100,8 @@ Four backends are supported:
 - `mcmc_method`, `mcmc_sampler`, `mcmc_turing_kwargs`, `mcmc_adtype`, `mcmc_fit_kwargs`:
   MCMC backend settings.
 - `dm::Union{Nothing, DataModel} = nothing`: data model for a fit made with
-  `store_data_model = false`; ignored when the fit stores its own.
+  `store_data_model = false`; ignored when the fit stores its own. Data that differ
+  from the fitted data give a warning.
 - `rng::AbstractRNG = Xoshiro(42)`: random-number generator. A fresh generator with
   this fixed seed is created per call, so repeated calls are reproducible.
 

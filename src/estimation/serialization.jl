@@ -522,22 +522,31 @@ function _resolve_dm(saved_df, saved_config, model, dm)
     return nothing
 end
 
-function _validate_saved_result_dm(dm::DataModel, saved::SavedFitResult, fkw::NamedTuple)
+function _validate_saved_result_dm(dm::DataModel, saved::SavedFitResult, fkw::NamedTuple; warn_fp::Bool = true)
     # Older chain fits may have no saved point estimates.
     chain_fit = saved.result isa Union{SavedMCMCResult, SavedVIResult}
     return _check_dm_matches_fit(
-        dm, saved.summary.params.untransformed, saved.result, fkw, "load_fit", chain_fit
+        dm, saved.summary.params.untransformed, saved.result, fkw, "load_fit", chain_fit;
+        warn_fp = warn_fp
     )
 end
 
 # A DataModel passed for a fit must have the fit's fixed-effect names and RE batch count.
-_check_dm_matches_fit(dm::DataModel, res::FitResult, ctx::AbstractString) =
-    _check_dm_matches_fit(
-    dm, get_params(res; scale = :untransformed), get_result(res), get_fit_kwargs(res), ctx,
-    get_result(res) isa Union{MCMCResult, VIResult}
-)
+function _check_dm_matches_fit(dm::DataModel, res::FitResult, ctx::AbstractString)
+    fkw = get_fit_kwargs(res)
+    dm_fit = get_data_model(res)
+    if dm_fit !== nothing && dm !== dm_fit && !(fkw isa NamedTuple && haskey(fkw, :data_fingerprint))
+        fkw = merge(fkw isa NamedTuple ? fkw : NamedTuple(), (; data_fingerprint = _data_fingerprint(dm_fit)))
+    end
+    return _check_dm_matches_fit(
+        dm, get_params(res; scale = :untransformed), get_result(res), fkw, ctx,
+        get_result(res) isa Union{MCMCResult, VIResult}
+    )
+end
 
-function _check_dm_matches_fit(dm::DataModel, θ, result, fkw, ctx::AbstractString, chain_fit::Bool)
+function _check_dm_matches_fit(
+        dm::DataModel, θ, result, fkw, ctx::AbstractString, chain_fit::Bool; warn_fp::Bool = true
+    )
     if θ isa ComponentArray && !(chain_fit && isempty(θ))
         actual = propertynames(get_θ0_untransformed(dm))
         expected = propertynames(θ)
@@ -558,13 +567,17 @@ function _check_dm_matches_fit(dm::DataModel, θ, result, fkw, ctx::AbstractStri
             ArgumentError("$(ctx): DataModel has $(length(batches)) random-effect batches, but the fit stores $(length(modes)) EB modes.")
         )
     end
+    fp = fkw isa NamedTuple ? get(fkw, :data_fingerprint, nothing) : nothing
+    if warn_fp && fp !== nothing && fp != _data_fingerprint(dm)
+        @warn "$(ctx): the DataModel differs from the data, DataModel options or model of the fit (data fingerprint mismatch). Stored empirical Bayes modes are not used; random effects are recomputed for this DataModel. A file saved by an earlier NoLimits version carries an older fingerprint and also gives this warning."
+    end
     return nothing
 end
 
-function _reconstruct_fit_result(saved::SavedFitResult, model, dm)
+function _reconstruct_fit_result(saved::SavedFitResult, model, dm; warn_fp::Bool = true)
     dm_r = _resolve_dm(saved.df, saved.data_model_config, model, dm)
     fkw = _reconstruct_fit_kwargs(saved.fit_kwargs_saved)
-    dm_r === nothing || _validate_saved_result_dm(dm_r, saved, fkw)
+    dm_r === nothing || _validate_saved_result_dm(dm_r, saved, fkw; warn_fp = warn_fp)
     result = _restore_vi_model(_reconstruct_method_result(saved.result), dm_r, fkw)
     return FitResult(
         saved.method, result, saved.summary, saved.diagnostics,
@@ -572,19 +585,20 @@ function _reconstruct_fit_result(saved::SavedFitResult, model, dm)
     )
 end
 
-function _reconstruct_partial_result(r::SavedFitResult, model, dm)
-    return _reconstruct_fit_result(r, model, dm)
+function _reconstruct_partial_result(r::SavedFitResult, model, dm; warn_fp::Bool = true)
+    return _reconstruct_fit_result(r, model, dm; warn_fp = warn_fp)
 end
-_reconstruct_partial_result(_, model, dm) = nothing  # Nothing or unknown type
+_reconstruct_partial_result(_, model, dm; warn_fp::Bool = true) = nothing  # Nothing or unknown type
 
 function _reconstruct_multistart(saved::SavedMultistartFitResult, model, dm)
     dm_r = _resolve_dm(saved.df, saved.data_model_config, model, dm)
+    # One fingerprint warning per file, not per start.
     results_ok = FitResult[
-        _reconstruct_fit_result(r, model, dm_r)
-            for r in saved.saved_results_ok
+        _reconstruct_fit_result(r, model, dm_r; warn_fp = k == 1)
+            for (k, r) in enumerate(saved.saved_results_ok)
     ]
     results_err = [
-        _reconstruct_partial_result(r, model, dm_r)
+        _reconstruct_partial_result(r, model, dm_r; warn_fp = false)
             for r in saved.saved_results_err
     ]
     return MultistartFitResult(
@@ -651,7 +665,9 @@ require a DataModel.
 - `model`: the [`Model`](@ref) used during fitting. Pass it to reconstruct the
   DataModel from a file saved with `include_data=true` when `dm` is omitted.
 - `dm`: the [`DataModel`](@ref) used during fitting. If provided, takes precedence
-  over any saved `DataFrame`.
+  over any saved `DataFrame`. A DataModel whose data, options or model differ from the
+  fitted ones (data fingerprint) is accepted with a warning, and the stored empirical
+  Bayes modes are then recomputed for it.
 
 # Limitations after loading
 | Accessor | After load |

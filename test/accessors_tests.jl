@@ -306,7 +306,11 @@ end
     @test fp(fx_re_prior_model()) != fp(fx_re_model())
     mc(l) = Expr(:block, LineNumberNode(l, :f), Expr(:macrocall, Symbol("@m"), LineNumberNode(l + 1, :f), :x))
     @test NL._strip_linenums(mc(1)) == NL._strip_linenums(mc(7))
-    η_ref = NL.get_random_effects(NL.reestimate_ebes(dm2, nostore)).η[!, :η_1]
+    re_ns = NL.reestimate_ebes(dm2, nostore)
+    # The re-estimated modes for dm2 are the ones the accessors reuse (#553).
+    _, bi2, _ = NL.build_re_batch_infos(dm2, NamedTuple())
+    @test NL._stored_eb_modes(dm2, re_ns, bi2, NamedTuple()) === NL.get_eb_modes(NL.get_result(re_ns))
+    η_ref = NL.get_random_effects(re_ns).η[!, :η_1]
     @test isapprox(NL.get_random_effects(dm2, nostore).η[!, :η_1], η_ref; atol = 1.0e-6)
     @test NL.get_loglikelihood(dm2, nostore) ≈ NL.get_loglikelihood(NL.reestimate_ebes(dm2, nostore)) atol = 1.0e-6
 

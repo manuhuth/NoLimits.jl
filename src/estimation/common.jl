@@ -2420,11 +2420,13 @@ function _stored_eb_modes(dm::DataModel, res::FitResult, batch_infos, constants_
     bstars = get_eb_modes(get_result(res))
     bstars === nothing && return nothing
     dm_fit = get_data_model(res)
+    fp = _fit_kw(res, :data_fingerprint, nothing)
     if dm_fit === nothing
-        fp = _fit_kw(res, :data_fingerprint, nothing)
         (fp !== nothing && fp == _data_fingerprint(dm)) || return nothing
     else
         dm === dm_fit || return nothing
+        # A DataModel attached by load_fit/compute_uq may hold other data (#553).
+        (fp === nothing || fp == _data_fingerprint(dm)) || return nothing
     end
     _same_constants_re(dm, constants_re, _fit_kw(res, :constants_re, NamedTuple())) ||
         return nothing
@@ -3198,11 +3200,17 @@ function reestimate_ebes(
         bstars
     end
     new_res = _with_result(res, _with_eb_modes(get_result(res), new_eb_modes))
-    dm === get_data_model(res) && return new_res
+    # A stored fingerprint must describe `dm`, or `_stored_eb_modes` drops the new modes.
+    fkw = get_fit_kwargs(res)
+    if fkw isa NamedTuple && haskey(fkw, :data_fingerprint)
+        fkw = merge(fkw, (; data_fingerprint = _data_fingerprint(dm)))
+    elseif dm === get_data_model(res)
+        return new_res
+    end
     # The new modes belong to `dm`; store it so the accessors reuse them (`_stored_eb_modes`).
     return FitResult(
         get_method(res), get_result(new_res), get_summary(res), get_diagnostics(res), dm,
-        get_fit_args(res), get_fit_kwargs(res)
+        get_fit_args(res), fkw
     )
 end
 
