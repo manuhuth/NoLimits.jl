@@ -830,6 +830,50 @@ end
         @test -r.scores_ok ≈ ref_b.(nat.(runs)) rtol = 1.0e-6
     end
 
+    # A Laplace RE has no support edge but a kink at its location, so it takes the batch
+    # score too. For a Normal outcome the split integral is the exact marginal (#595).
+    model_l = @Model begin
+        @covariates begin
+            t = Covariate()
+        end
+        @fixedEffects begin
+            a = RealNumber(0.7)
+            s = RealNumber(0.4, scale = :log)
+            σ = RealNumber(0.5, scale = :log)
+        end
+        @randomEffects begin
+            η = RandomEffect(Distributions.Laplace(a, s); column = :ID)
+        end
+        @formulas begin
+            y ~ Normal(η, σ)
+        end
+    end
+    df_l = DataFrame(
+        ID = repeat(1:6, inner = 3), t = repeat(0.0:2.0, 6),
+        y = repeat([0.0, 0.6, 0.7, 0.75, 1.1, 2.2], inner = 3) .+ repeat([-0.6, 0.0, 0.6], 6)
+    )
+    dm_l = DataModel(model_l, df_l; primary_id = :ID, time_col = :t)
+    function exact_l(θ)
+        return sum(1:6) do id
+            y = df_l.y[df_l.ID .== id]
+            x = sum(y) / 3 - θ.a
+            v = θ.σ^2 / 3
+            lo, hi = minmax((logcdf(Normal(), (c * x - v / θ.s) / sqrt(v)) - c * x / θ.s for c in (-1, 1))...)
+            -log(2π * θ.σ^2) - log(3) / 2 - sum(abs2, y .- sum(y) / 3) / (2 * θ.σ^2) -
+                log(2 * θ.s) + v / (2 * θ.s^2) + hi + log1p(exp(lo - hi))
+        end
+    end
+    @test !NoLimits._ebe_screen_per_individual(dm_l)
+    sel_l, sc_l = ebe_scores(dm_l, (; a = Normal(0.7, 0.3), s = LogNormal(-1.0, 0.5)), 6)
+    @test sc_l ≈ exact_l.(sel_l) rtol = 1.0e-6
+    for method in (saem, mcem)
+        r = fit_model(ms((; a = Normal(0.7, 0.3))), dm_l, method)
+        runs = NoLimits.get_multistart_results(r)
+        at_kink = [abs.(NoLimits.get_random_effects(dm_l, x).η[:, 2] .- nat(x).a) .< 1.0e-6 for x in runs]
+        @test any(any, at_kink) && !any(all, at_kink)
+        @test -r.scores_ok ≈ exact_l.(nat.(runs)) rtol = 1.0e-6
+    end
+
     # penalty, extra_objective and likelihood_weights: exact marginal of fx_re_model
     function exact_re(θ, v)
         return sum(1:6) do id
