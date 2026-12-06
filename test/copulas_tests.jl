@@ -296,9 +296,13 @@ import Turing   # MCMC/VI need the Turing extension loaded (#36)
                 (ut(Copulas.FrankCopula(2, -25.0), b15, b15), [12, 12], -40.573416495277094),
                 (ut(Copulas.FrankCopula(2, -40.0), b15, b15), [9, 9], -44.45266463768854),
                 (ut(Copulas.FrankCopula(2, -40.0), b15, b15), [12, 12], -55.10190663646234),
+                (ut(Copulas.FrankCopula(2, -200.0), b15, b15), [5, 6], -52.720817252789615),
             )
             @test lp(d, y) ≈ ref rtol = 1.0e-9
         end
+        # A gap in the support stops the upper pmf sum early; such cells keep the cdf bounds.
+        mgap = DiscreteNonParametric([0, 1, 2, 4], [0.6, 0.39, 1.0e-8, 0.01 - 1.0e-8])
+        @test lp(ut(Copulas.ClaytonCopula(2, 2.0), mgap, mgap), [2, 2]) ≈ -35.78196030235238 rtol = 1.0e-9
         for (mk, θ, y) in (
                 (p -> Copulas.GumbelCopula(2, p), 2.0, [2, 28]),
                 (p -> Copulas.GaussianCopula([1.0 p; p 1.0]), 0.5, [25, 27]),

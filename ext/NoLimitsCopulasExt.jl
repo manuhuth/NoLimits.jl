@@ -61,7 +61,13 @@ const _CELL_QUAD_BELOW = 1.0e-6
 # (x0, x1] = (F(y - 1), F(y)], or for cells in the upper half up = true and the survival
 # values x0 = 1 - F(y - 1) > x1 = 1 - F(y), which stay resolved where F rounds to 1.
 function _cell_bounds(m, y, lo, hi)
-    _primal(lo) > 0.5 && return (true, _discrete_ccdf(m, y - 1), _discrete_ccdf(m, y))
+    if _primal(lo) > 0.5
+        s0, s1 = _discrete_ccdf(m, y - 1), _discrete_ccdf(m, y)
+        # The upper sum stops early at gaps or a second mode of the pmf: use it only where it
+        # matches the cdf to round-off.
+        abs(_primal(s0) + _primal(lo) - 1) <= 1.0e-12 && abs(_primal(s1) + _primal(hi) - 1) <= 1.0e-12 &&
+            return (true, s0, s1)
+    end
     # Summed pmf values can exceed 1 by round-off, outside the domain of ϕ⁻¹.
     return (false, lo, _primal(hi) > 1 ? one(hi) : hi)
 end
@@ -211,7 +217,9 @@ function _ϕ⁻¹_1m(G::Copulas.FrankGenerator, s)
     iszero(θ) && return -log1p(-s)
     # expm1(θs) / expm1(θ), written without overflow for large θ
     q = θ > 0 ? exp(θ * (s - 1)) * expm1(-θ * s) / expm1(-θ) : expm1(θ * s) / expm1(θ)
-    return -log1p(-q)
+    _primal(q) <= 0.5 && return -log1p(-q)
+    # q rounds to 1 for θ << 0: 1 - q = exp(θs) expm1(θ(1 - s)) / expm1(θ)
+    return -θ * s - log(expm1(θ * (1 - s)) / expm1(θ))
 end
 _ϕ⁻¹_1m_bounded(G, s) = iszero(_primal(s)) ? zero(float(s)) : _ϕ⁻¹_1m(G, s)
 
@@ -449,9 +457,8 @@ function _discrete_cdf(m, k)
     return sum(j -> Distributions.pdf(m, j), lo:floor(Int, k))
 end
 
-# 1 - F(k) as an upper pmf sum (accurate where F(k) rounds to 1). An unbounded support stops
-# once the terms decrease and fall below 1e-20 of the sum.
-# ponytail: assumes a pmf that keeps decreasing past that point (unimodal counts); 10^6-term cap.
+# 1 - F(k) as an upper pmf sum (accurate where F(k) rounds to 1). It stops once the terms
+# decrease and fall below 1e-20 of the sum, or after 10^6 terms; _cell_bounds checks it.
 function _discrete_ccdf(m, k)
     isfinite(minimum(m)) || return Distributions.ccdf(m, k)
     j0 = max(floor(Int, k) + 1, minimum(m))
