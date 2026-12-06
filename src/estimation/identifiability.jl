@@ -751,9 +751,10 @@ end
 
 # The matrix the verdict is based on: the Hessian at a stationary point; otherwise the
 # score outer product plus the Hessian of the non-data terms, which is a valid information
-# matrix at any point. With fewer units than free coordinates the outer product cannot
-# have full rank, so the Hessian is kept and only its positive eigenvalues count.
-function _ident_information(H, x0, stationary::Bool, scaled_grad, score_fun, nondata_fun)
+# matrix at any point. With fewer informative units than free coordinates the outer
+# product cannot have full rank, so the Hessian is kept and only its positive eigenvalues
+# count.
+function _ident_information(H, x0, stationary::Bool, scaled_grad, score_fun, nondata_fun, rtol::Real)
     stationary && return H, :hessian
     p = length(x0)
     S = score_fun === nothing ? nothing : score_fun(x0)
@@ -762,15 +763,29 @@ function _ident_information(H, x0, stationary::Bool, scaled_grad, score_fun, non
     catch
             fill(NaN, p, p)
     end
-    usable = S !== nothing && size(S, 2) >= p && all(isfinite, S) && all(isfinite, Hn)
+    finite = S !== nothing && all(isfinite, S) && all(isfinite, Hn)
+    n_units = finite ? _ident_score_units(S, H, rtol) : 0
+    usable = finite && n_units >= p
     head = "identifiability_report: the evaluation point is not a stationary point of the objective (largest gradient entry $(round(scaled_grad; sigdigits = 3)) standard errors), so its Hessian does not measure information there."
     if !usable
-        @warn head * " The score outer product is not available ($(S === nothing ? "no scores" : size(S, 2) < p ? "$(size(S, 2)) individual(s) or batch(es) for $(p) free coordinate(s)" : "non-finite scores")), so the verdict uses the Hessian and counts only its positive eigenvalues. Evaluate at a fitted optimum (at = :fit) for a reliable verdict."
+        @warn head * " The score outer product is not available ($(S === nothing ? "no scores" : !finite ? "non-finite scores" : "$(n_units) informative individual(s) or batch(es) for $(p) free coordinate(s)")), so the verdict uses the Hessian and counts only its positive eigenvalues. Evaluate at a fitted optimum (at = :fit) for a reliable verdict."
         return H, :hessian
     end
     @warn head * " The verdict uses the outer product of the per-individual scores (per batch for Laplace/FOCEI) instead. Evaluate at a fitted optimum (at = :fit) for the Hessian-based verdict."
     M = S * S' .+ Hn
     return 0.5 .* (M .+ M'), :score_outer_product
+end
+
+# Units (score columns) that can add rank: a zero- or tiny-weight unit gives a negligible
+# column (#571). Rows scaled by the Hessian diagonal, which does not depend on the columns
+# judged, so that parameters in different units count alike; the squared threshold
+# matches the rank tolerance `rtol`.
+function _ident_score_units(S::AbstractMatrix, H::AbstractMatrix, rtol::Real)
+    d = abs.(diag(H))
+    floor = 1.0e-8 * max(maximum(x -> isfinite(x) ? x : 0.0, d; init = 0.0), eps())
+    c = vec(sqrt.(sum(abs2, S ./ sqrt.(max.(d, floor)); dims = 1)))
+    isempty(c) && return 0
+    return count(>(sqrt(rtol) * maximum(c)), c)
 end
 
 # Option checks with the fit-time validators; invalid input is an ArgumentError (#507).
@@ -903,7 +918,7 @@ function _identifiability_report(
     scaled_grad = _ident_scaled_gradient(grad_fun(x0), Hsym)
     stationary = scaled_grad <= _IDENT_STATIONARY_TOL
     M, information = _ident_information(
-        Hsym, x0, stationary, scaled_grad, score_fun, nondata_fun
+        Hsym, x0, stationary, scaled_grad, score_fun, nondata_fun, rtol
     )
 
     dscale, Hs = _corr_scale(M)
@@ -983,7 +998,8 @@ the per-individual scores (per-batch marginal scores for `Laplace`/`FOCEI`) plus
 Hessian of the prior, `penalty` and `extra_objective` terms. This information matrix is
 valid at any point, and a structurally non-identifiable direction is in its null space.
 With fewer individuals (batches) than free coordinates it cannot have full rank, so the
-Hessian is kept and the warning says so. In both cases only eigenvalues above the
+Hessian is kept (a unit with a negligible score, such as one with zero weight, does not
+count) and the warning says so. In both cases only eigenvalues above the
 tolerance count towards the rank, so a negative-curvature direction is reported as a null
 direction, and `positive_definite` tells whether the Hessian is positive definite.
 
@@ -1138,8 +1154,7 @@ function identifiability_report(
             haskey(fitkw, :serialization) ? getfield(fitkw, :serialization) :
             EnsembleThreads()
         ) : serialization
-    rng_use = rng === nothing ?
-        (haskey(fitkw, :rng) ? getfield(fitkw, :rng) : _default_rng()) : rng
+    rng_use = rng === nothing ? _fit_rng_copy(res, _default_rng()) : rng
     method_use = _resolve_ident_method(
         dm, method_use; ode_args = ode_args_use, ode_kwargs = ode_kwargs_use
     )

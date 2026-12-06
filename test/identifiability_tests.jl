@@ -86,6 +86,24 @@ using Distributions
     @test !rep_w.settings.stationary
     @test rep_w.locally_identifiable
 
+    # Units with zero or negligible weight add no rank to the score outer product and do
+    # not count towards the free coordinates: same verdict as without them (#571).
+    rep_1 = @test_logs match_mode = :any (:warn, r"1 informative") identifiability_report(
+        DataModel(model, df[df.ID .== 1, :]; primary_id = :ID, time_col = :t); method = :mle, at = :start
+    )
+    @test rep_1.settings.information === :hessian
+    @test rep_1.locally_identifiable
+    for w0 in (0.0, 1.0e-8)
+        dfw = copy(df)
+        dfw.w = ifelse.(dfw.ID .== 1, 1.0, w0)
+        dm_w = DataModel(model, dfw; primary_id = :ID, time_col = :t, weights = :w)
+        rep_z = @test_logs match_mode = :any (:warn, r"1 informative") identifiability_report(dm_w; method = :mle, at = :start)
+        @test rep_z.settings.information === :hessian
+        @test rep_z.locally_identifiable == rep_1.locally_identifiable
+        @test rep_z.nullity == rep_1.nullity
+        @test rep_z.hessian ≈ rep_1.hessian rtol = 1.0e-6
+    end
+
     # Invalid options raise an ArgumentError naming the option (#507).
     argmsg(f) =
     try
@@ -107,6 +125,29 @@ using Distributions
     @test occursin("σ", argmsg(() -> compute_uq(res; constants = (; σ = -2.0), n_draws = 5)))
     @test occursin("qq", argmsg(() -> compute_uq(res; penalty = (; qq = 1.0), n_draws = 5)))
     @test occursin("qq", argmsg(() -> compute_uq(res; constants = (; qq = 1.0), n_draws = 5)))
+
+    # A one-element vector takes array constants in compute_uq as in fit_model (#573).
+    model_v = @Model begin
+        @fixedEffects begin
+            a = RealVector([0.2])
+            σ = RealNumber(0.5, scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @formulas begin
+            y ~ Normal(a[1] * t, σ)
+        end
+    end
+    res_v = fit_model(
+        DataModel(model_v, df; primary_id = :ID, time_col = :t),
+        NoLimits.MLE(; optim_kwargs = (maxiters = 2,))
+    )
+    uq_v = compute_uq(res_v; constants = (; a = [0.3]), n_draws = 5)
+    @test NoLimits.get_uq_parameter_names(uq_v) == [:σ]
+    @test occursin("constants.a", argmsg(() -> compute_uq(res_v; constants = (; a = 0.3), n_draws = 5)))
+    @test occursin("constants.a", argmsg(() -> compute_uq(res_v; constants = (; a = [0.3, 0.4]), n_draws = 5)))
+    @test occursin("constants.σ", argmsg(() -> compute_uq(res_v; constants = (; σ = [0.3]), n_draws = 5)))
 end
 
 @testset "identifiability_report for Laplace includes RE information" begin
@@ -165,6 +206,15 @@ end
     @test !rep.locally_identifiable
     @test rep.nullity == 1
     @test only(rep.null_directions).loadings.a < 1.0e-6
+
+    # Zero-weight batches do not count towards the free coordinates (#571).
+    df.w = [1.0, 1.0, zeros(8)...]
+    dm_w = DataModel(model, df; primary_id = :OBS, time_col = :t, weights = :w)
+    rep_w = @test_logs match_mode = :any (:warn, r"2 informative") identifiability_report(
+        dm_w; method = lap, at = :start, hessian_backend = :fd_gradient, rtol = 1.0e-4,
+        fd_abs_step = 1.0e-4, fd_rel_step = 1.0e-3
+    )
+    @test rep_w.settings.information === :hessian
 end
 
 @testset "identifiability_report for FOCEI uses the FOCEI objective" begin
@@ -208,6 +258,11 @@ end
     )
     @test rep.method === :focei
     @test !isempty(rep.random_effect_information)
+    # the report works on a copy of the fit's generator: repeatable, stored state unchanged
+    rng0 = copy(NoLimits.get_fit_kwargs(res).rng)
+    rep2 = identifiability_report(res; hessian_backend = :fd_gradient)
+    @test NoLimits.get_fit_kwargs(res).rng == rng0
+    @test rep2.hessian == rep.hessian
     @test identifiability_report(dm; method = :focei, hessian_backend = :fd_gradient).method === :focei
     @test identifiability_report(dm).method === :focei     # :auto for random effects
     # ForwardDiff of the Laplace/FOCEI objective holds the modes fixed: an error, no fallback
