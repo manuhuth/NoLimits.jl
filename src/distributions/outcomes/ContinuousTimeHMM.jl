@@ -431,8 +431,8 @@ function ContinuousTimeDiscreteStatesHMM(
     )
 end
 
-# _ct_hmm_probabilities_hidden_states transposes the rate matrix internally, because
-# expv expects a generator whose columns (not rows) sum to zero.
+# _ct_hmm_probabilities_hidden_states propagates with the transposed rate matrix
+# internally (state probabilities are a row vector times exp(Q·Δt)).
 function probabilities_hidden_states(hmm::ContinuousTimeDiscreteStatesHMM)
     return _ct_hmm_probabilities_hidden_states(
         hmm.transition_matrix, hmm.initial_dist.p, hmm.Δt; mode = hmm.propagation_mode
