@@ -271,6 +271,14 @@ This release changes the plotting API without deprecation paths:
     floating-point number next to the edge inside the support (a change of about `1e-16`).
   - A mode outside the support of its random effect raises an `ArgumentError` in these batch
     forms and in `empirical_bayes_covariance`.
+- Method-developer API (#591):
+  - The batch forms of `laplace_marginal` and `empirical_bayes_covariance`,
+    `empirical_bayes`, the `FitContext` forms of `laplace_marginal` and `ghq_marginal`, and
+    the value of `mcem_q_objective_and_gradient` infer concrete return types.
+  - `mcem_e_step` applies the sample-size ramp of `MCEM_IS(ramp = true)`, as the fit does,
+    and returns `ramp_full` in its state. Before, it drew `n_samples` in every iteration.
+  - `saem_sufficient_statistics` raises an `ArgumentError` for draws with importance
+    weights. Before, it treated them as equally weighted.
 - Method-developer API, simplex-valued random effects (`MvLogitNormal`, `Dirichlet`) with
   `d + 1` components (#509): the batch-level primitives refer to the `d`
   additive-log-ratio coordinates `u`, and the batch vector `b` is still passed on the
@@ -312,6 +320,13 @@ This release changes the plotting API without deprecation paths:
   allocates nothing (#515). Before, the mode-centered GHQ rule of a two-dimensional
   `MvNormal` random effect allocated 168 B per node. In three and four dimensions the
   values can change in the last bit.
+  The mode-centered GHQ rule forms its nodes without BLAS calls (#515); values can change
+  by rounding.
+- Models in which an individual has several levels of a random effect (e.g. one per
+  occasion) evaluate the likelihood faster (#582): the random effects of a row are selected
+  with a layout that the `DataModel` stores. In the example of the issue a `SAEM` iteration
+  with the default sweeps takes 75 ms instead of 387 ms. Values, gradients and seeded fits
+  are unchanged.
 
 - The empirical-Bayes multistart of `Laplace`/`FOCEI` (and the draws of
   `AcceptedWarmStarts`) seeds each batch's random stream from the master `rng` (or `seed`)
@@ -444,7 +459,8 @@ This release changes the plotting API without deprecation paths:
   logged screening range (now `best_screening_laplace_ll`) change.
 - The Laplace values by which `Multistart` ranks SAEM and MCEM runs and scores
   `screening = :ebe` candidates are those of the `Laplace` objective (#550): modes on the
-  support edge of a bounded random effect get the one-sided term, simplex-valued random
+  support edge of a bounded random effect get the one-sided term, the integral over a
+  `Distributions.Laplace` random effect is split at its location, simplex-valued random
   effects (`MvLogitNormal`, `Dirichlet`) are integrated in their additive-log-ratio
   coordinates, and `:ebe` scores individuals that share a random-effect level as one batch
   instead of integrating the shared level once per individual. `:ebe` scores of models with
