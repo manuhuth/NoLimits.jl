@@ -2690,6 +2690,12 @@ function _sample_laplace_bstars_raw(
         chols[bi] = get_n_b(info) == 0 ? nothing :
             _laplace_batch_chol(dm, info, θu, modes[bi], const_cache, ll_cache_local, bi, jitter)
     end
+    θ_re = _symmetrize_psd_params(θu, get_fixed(get_model(dm)))
+    segs = [
+        get_n_b(cinfos[bi]) == 0 ? nothing :
+            _bounded_re_segments(dm, batch_infos[bi], θ_re, ll_cache_local)
+            for bi in 1:n_batches
+    ]
     bstars_per_sample = Vector{Vector{Any}}(undef, n_samples)
     for s in 1:n_samples
         sampled = Vector{Any}(undef, n_batches)
@@ -2700,12 +2706,60 @@ function _sample_laplace_bstars_raw(
                 sampled[bi] = bstars[bi]
                 continue
             end
-            z = randn(rng, eltype(b0), get_n_b(info))
-            sampled[bi] = _natural_from_chart(info, b0 .+ (chols[bi].U \ z))
+            sampled[bi] = _laplace_draw_in_support(rng, info, b0, chols[bi], segs[bi])
         end
         bstars_per_sample[s] = sampled
     end
     return bstars_per_sample
+end
+
+const _MAX_SUPPORT_REDRAWS = 100
+
+# One draw of the Gaussian Laplace approximation, restricted to the support of bounded REs
+# (#574): the whole batch vector is redrawn, so batches of unbounded REs keep their stream.
+function _laplace_draw_in_support(rng::AbstractRNG, cinfo, b0, chol, segs)
+    b = _natural_from_chart(cinfo, b0 .+ (chol.U \ randn(rng, eltype(b0), length(b0))))
+    tries = 1
+    while (bad = _re_support_violation(segs, b)) !== nothing
+        if tries >= _MAX_SUPPORT_REDRAWS
+            @warn "$(_MAX_SUPPORT_REDRAWS) Laplace draws in a row left the support of random effect $(bad); keeping the last draw." maxlog = 1
+            break
+        end
+        b = _natural_from_chart(cinfo, b0 .+ (chol.U \ randn(rng, eltype(b0), length(b0))))
+        tries += 1
+    end
+    return b
+end
+
+# (re, distribution, natural range) of the batch levels whose support is not all of ℝ^d.
+# Simplex REs are skipped: the Laplace path draws them in their chart.
+function _bounded_re_segments(dm::DataModel, info, θ_re, ll_cache)
+    dists = _batch_re_dists(dm, info, θ_re, ll_cache)
+    re_names = get_re_names(get_laplace_cache(get_re_group_info(dm)))
+    out = Tuple{Symbol, Any, UnitRange{Int}}[]
+    for (ri, re) in enumerate(re_names)
+        rinfo = get_re_info(info)[ri]
+        for li in eachindex(get_levels(get_re_map(rinfo)))
+            d = getproperty(dists[ri][li], re)
+            d isa Union{Normal, MvNormal, Dirichlet, MvLogitNormal} && continue
+            push!(out, (re, d, get_ranges(rinfo)[li]))
+        end
+    end
+    return isempty(out) ? nothing : out
+end
+
+_re_support_violation(::Nothing, b) = nothing
+function _re_support_violation(segs, b)
+    for (re, d, r) in segs
+        v = d isa UnivariateDistribution ? b[first(r)] : b[r]
+        ok = try
+            insupport(d, v)
+        catch err
+            err isa MethodError ? true : rethrow()
+        end
+        ok || return re
+    end
+    return nothing
 end
 
 function _sample_re_laplace_path(
@@ -2749,10 +2803,14 @@ function _sample_vem_bstars_raw(
         error("The batch layout differs from the VEM fit; sample with the fit's constants_re.")
     qs = Vector{Any}(nothing, length(batch_infos))
     chols = Vector{Any}(nothing, length(batch_infos))
+    segs = Vector{Any}(nothing, length(batch_infos))
     for (k, bi) in enumerate(keep)
         if iszero(_batch_weight(dm, get_inds(batch_infos[bi])))
             chols[bi] = _laplace_batch_chol(
                 dm, batch_infos[bi], θu, bstars[bi], const_cache, ll_cache_local, bi, jitter
+            )
+            segs[bi] = _bounded_re_segments(
+                dm, batch_infos[bi], _symmetrize_psd_params(θu, get_fixed(get_model(dm))), ll_cache_local
             )
             continue
         end
@@ -2764,8 +2822,7 @@ function _sample_vem_bstars_raw(
         sampled = Vector{Any}(undef, length(batch_infos))
         for bi in eachindex(batch_infos)
             if chols[bi] !== nothing
-                b0 = bstars[bi]
-                sampled[bi] = b0 .+ (chols[bi].U \ randn(rng, eltype(b0), length(b0)))
+                sampled[bi] = _laplace_draw_in_support(rng, batch_infos[bi], bstars[bi], chols[bi], segs[bi])
                 continue
             elseif qs[bi] === nothing
                 sampled[bi] = bstars[bi]
@@ -2897,9 +2954,13 @@ Draw samples from the conditional posterior of the random effects
 The sampling mechanism matches the one the fitting method itself uses for the
 conditional distribution, so the draws are consistent with the E-step:
 
-- `Laplace`, `GHQuadrature`: Gaussian Laplace
+- `Laplace`, `FOCEI`, `GHQuadrature`: Gaussian Laplace
   approximation centered at the EBE mode ``b^\\star`` with covariance
-  ``(-H)^{-1}``, where ``H`` is the Hessian of the joint log-density at ``b^\\star``.
+  ``(-H)^{-1}``, where ``H`` is the Hessian of the joint log-density at ``b^\\star``,
+  restricted to the support of bounded random effects (e.g. `LogNormal`, `Gamma`,
+  `Beta`): a batch draw outside it is redrawn, up to 100 times, after which the last
+  draw is kept with a warning. Simplex random effects are drawn in their additive
+  log-ratio chart.
 - `VEM`: draws from the fitted variational distribution ``q_i`` of each batch
   (`get_result(res).notes.variational_params`), also for a fit loaded with
   [`load_fit`](@ref). For a [`PlanarFlowFamily`](@ref) only the moment-matched Gaussian

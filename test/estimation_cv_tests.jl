@@ -652,3 +652,32 @@ end
     @test_throws ErrorException cross_validate(dm, 2; kind = :observation)
     @test cross_validate(dm, 2; kind = :id) isa CVSpec
 end
+
+@testset "Laplace conditional draws stay in the support of bounded REs (#574)" begin
+    m = @Model begin
+        @fixedEffects begin
+            μ = RealNumber(0.0)
+            ω = RealNumber(0.8, scale = :log)
+            σ = RealNumber(1.0, scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @randomEffects begin
+            κ = RandomEffect(LogNormal(μ, ω); column = :ID)
+        end
+        @formulas begin
+            y ~ Normal(log(κ) + 0.2 * t, σ)
+        end
+    end
+    df = DataFrame(ID = repeat(1:10, inner = 3), t = repeat([0.0, 1.0, 2.0], 10), y = zeros(30))
+    df = select(simulate_data(DataModel(m, df; primary_id = :ID, time_col = :t); rng = Xoshiro(2)), :ID, :t, :y)
+    dm = DataModel(m, df; primary_id = :ID, time_col = :t)
+    res = fit_model(dm, NoLimits.Laplace())
+    # Unrestricted, about 2 % of these draws were <= 0.
+    s = sample_random_effects(dm, res; n_samples = 500, rng = Xoshiro(1))
+    @test all(>(0), s.κ[!, end])
+    spec = cross_validate(dm, 3; kind = :observation, rng = Xoshiro(1))
+    cv = fit_cv(spec, NoLimits.Laplace(); seen_re_mode = :conditional, n_mc_samples = 300, rng = Xoshiro(5))
+    @test isfinite(sum(get_obs_scores(cv)[!, :loglikelihood]))
+end
