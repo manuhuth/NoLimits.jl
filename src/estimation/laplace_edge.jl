@@ -72,9 +72,13 @@ function _edge_foreach_coord(f::F, dm::DataModel, info::REBatchInfo, dists) wher
     return nothing
 end
 
-# A mode on an edge is held one float inside the support: ForwardDiff orders Duals by value,
-# then partials, so at the exact edge a seed that points outward leaves the support.
-_edge_inside(e, s::Int) = s == -1 ? nextfloat(e) : prevfloat(e)
+# A mode on an edge is held just inside the support: ForwardDiff orders Duals by value, then
+# partials, so at the exact edge a seed that points outward leaves the support. One float,
+# but at least 1e-50: at an edge at 0 the partials of (k - 1) log(x), k = 1, divide by powers
+# of x (up to x⁴ in outer Hessians), which underflow at nextfloat(0.0) and give NaN (#601).
+const _EDGE_MIN_OFFSET = 1.0e-50
+_edge_inside(e, s::Int) =
+    s == -1 ? max(nextfloat(e), e + _EDGE_MIN_OFFSET) : min(prevfloat(e), e - _EDGE_MIN_OFFSET)
 
 # (lo, hi) support edges per coordinate of b, or `nothing` when no coordinate has one. With
 # `pin` the values a mode is held at (`_edge_inside`), only for edges of finite log density.
@@ -757,7 +761,7 @@ function _edge_store!(cache::_LaplaceCache, bi::Int, r)
     return nothing
 end
 
-# A coordinate of b on its edge (or on the exact support edge, one float beyond), or within
+# A coordinate of b on its edge (or on the exact support edge, just beyond), or within
 # 1e-8 (relative) of it: an interior solve can stop there with the slope pointing out.
 function _edge_reached(b, bounds)
     lo, hi = bounds

@@ -505,7 +505,7 @@ Empirical-Bayes (posterior-mode) random effects at an arbitrary natural-scale `�
 population form returns the per-batch mode vectors `b*` in `build_re_batch_infos(dm, constants_re)`
 order; the per-individual form returns that subject's η as a `ComponentArray`. A mode on the
 support edge of a bounded random effect is returned one floating-point number inside the
-support, as the `Laplace` objective holds it. NOT
+support (`1e-50` inside for an edge at 0), as the `Laplace` objective holds it. NOT
 differentiable in `θ` (the inner mode solver floatizes `θ`); for a θ-gradient of the marginal
 use the Laplace fit's analytic gradient.
 """

@@ -470,7 +470,7 @@ end
     @test NoLimits._ebe_grad_norms(st...)[1] > 1
     @test_logs (:warn, r"treat the marginal-likelihood approximation with care\.$") NoLimits._warn_ebe_grad_tol(st..., tol)
     # a mode left at the edge where the slope points inward: the warning names the edge
-    bs[1] = [nextfloat(0.0)]
+    bs[1] = [NoLimits._edge_inside(0.0, -1)]
     @test NoLimits._ebe_grad_norms(st...)[1] > 1
     @test_logs (:warn, r"Random effect\(s\) η have bounded support") NoLimits._warn_ebe_grad_tol(st..., tol)
 end
@@ -1723,10 +1723,10 @@ end
     ex0, ne0 = reference(θ0.a, θ0.λ, θ0.σ)
     ctx = build_fit_context(dm)
     modes = empirical_bayes(dm, θ0)
-    on_edge = [b[1] == nextfloat(0.0) for b in modes]
+    on_edge = [b[1] == NoLimits._edge_inside(0.0, -1) for b in modes]
     @test count(on_edge) == ne0
     @test empirical_bayes(ctx, θ0) ≈ modes
-    @test [b[1] == nextfloat(0.0) for b in empirical_bayes(ctx, θ0)] == on_edge
+    @test [b[1] == NoLimits._edge_inside(0.0, -1) for b in empirical_bayes(ctx, θ0)] == on_edge
     @test laplace_marginal(ctx, θ0) ≈ laplace_marginal(dm, θ0) rtol = 1.0e-12
     @test laplace_marginal(ctx, θ0) ≈ ex0 atol = 1.0e-6
     infos, cc = get_batch_infos(ctx), ctx.const_cache
@@ -1762,6 +1762,71 @@ end
         θs = collect(θ̂)
         θs[i] += s
         @test reference(θs...)[1] <= reference(θ̂.a, θ̂.λ, θ̂.σ)[1] + 1.0e-6
+    end
+
+    # Shape 1: the density is finite at 0, but the partials of (k - 1) log(x) divide by powers
+    # of the held value, which was nextfloat(0.0) (#601). All derivatives that the outer
+    # gradient and Hessian use are finite there.
+    x1 = NoLimits._edge_inside(0.0, -1)
+    @test NoLimits._edge_inside(0.0, 1) == -x1
+    dn(f, n) = n == 0 ? f : dn(x -> ForwardDiff.derivative(f, x), n - 1)
+    for d in (
+                b -> Gamma(1.0, b), b -> Erlang(1, b), b -> Weibull(1.0, b), b -> Beta(1.0, b),
+                b -> b * Gamma(1.0, 2.0), b -> b * Chisq(2.0), b -> b * Chi(1.0),
+            ), n in 0:4
+        @test isfinite(dn(x -> logpdf(d(1.7), x), n)(x1))
+        @test isfinite(ForwardDiff.derivative(b -> dn(x -> logpdf(d(b), x), n)(x1), 1.7))
+    end
+    # Gamma(1, λ) and Weibull(1, λ) are Exponential(λ)
+    model_gamma = @Model model begin
+        @randomEffects begin
+            η = RandomEffect(Gamma(1.0, λ); column = :ID)
+        end
+    end
+    model_weibull = @Model model begin
+        @randomEffects begin
+            η = RandomEffect(Weibull(1.0, λ); column = :ID)
+        end
+    end
+    for m1 in (model_gamma, model_weibull)
+        dm1 = DataModel(m1, df; primary_id = :ID, time_col = :t)
+        for method in (NoLimits.Laplace(), NoLimits.FOCEI()), λ in (0.6, 0.01)
+            v, g = NoLimits.objective_and_gradient(method, dm1, ComponentArray([θ0.a, λ, θ0.σ], getaxes(θ0)))
+            @test isapprox(v, reference(θ0.a, λ, θ0.σ)[1]; atol = 1.0e-6)
+            @test collect(g) ≈ ForwardDiff.gradient(x -> reference(x...)[1], [θ0.a, λ, θ0.σ]) rtol = 1.0e-5
+        end
+        H1 = ForwardDiff.jacobian(x0) do x
+            collect(NoLimits.objective_and_gradient(NoLimits.Laplace(), dm1, ComponentArray(x, getaxes(θ0)))[2])
+        end
+        @test H1 ≈ Had rtol = 1.0e-6
+        res1 = fit_model(dm1, NoLimits.Laplace(); serialization = SciMLBase.EnsembleSerial())
+        @test NoLimits.get_converged(res1)
+        @test NoLimits.get_objective(res1) ≈ NoLimits.get_objective(res) rtol = 1.0e-8
+        @test collect(NoLimits.get_params(res1; scale = :untransformed)) ≈ collect(θ̂) rtol = 1.0e-4
+    end
+    # Beta(1, 5λ) with a + η is Beta(5λ, 1) with a + 1 - η, whose edge modes lie at 1
+    model_beta = @Model model begin
+        @randomEffects begin
+            η = RandomEffect(Beta(1.0, 5 * λ); column = :ID)
+        end
+    end
+    model_mirror = @Model model begin
+        @randomEffects begin
+            η = RandomEffect(Beta(5 * λ, 1.0); column = :ID)
+        end
+        @formulas begin
+            y ~ Normal(a + 1 - η, σ)
+        end
+    end
+    dm_b, dm_m = (DataModel(m, df; primary_id = :ID, time_col = :t) for m in (model_beta, model_mirror))
+    @test any(b -> b[1] == x1, empirical_bayes(dm_b, θ0))
+    for method in (NoLimits.Laplace(), NoLimits.FOCEI())
+        v, g = NoLimits.objective_and_gradient(method, dm_b, θ0)
+        vm, gm = NoLimits.objective_and_gradient(method, dm_m, θ0)
+        @test v ≈ vm rtol = 1.0e-9
+        @test collect(g) ≈ collect(gm) rtol = 1.0e-6
+        obj_b(x) = NoLimits.objective_and_gradient(method, dm_b, ComponentArray(x, getaxes(θ0)))[1]
+        @test collect(g) ≈ FiniteDifferences.grad(central_fdm(5, 1), obj_b, collect(θ0))[1] rtol = 1.0e-5
     end
 
     # an upper edge that depends on θ: Uniform(-w, w). ForwardDiff orders Duals by value, then

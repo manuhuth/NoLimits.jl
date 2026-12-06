@@ -1380,7 +1380,7 @@ end
     # The Exponential density is finite at 0: the fit holds these modes on the edge, where
     # they count as converged, so it does not warn (#594).
     res = @test_logs min_level = Base.CoreLogging.Warn fit_model(dm, GHQuadrature(level = 9))
-    @test count(==(nextfloat(0.0)), NoLimits.get_random_effects(res).η.η_1) >= 2
+    @test count(==(NoLimits._edge_inside(0.0, -1)), NoLimits.get_random_effects(res).η.η_1) >= 2
 end
 
 const _GHQ_GAMMA_DECAY_MODEL = @Model begin

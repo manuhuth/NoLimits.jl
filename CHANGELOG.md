@@ -218,9 +218,15 @@ This release changes the plotting API without deprecation paths:
   `Uniform(-1, 1)` with data far outside) is now fitted with this approximation; the
   infeasible-fit result reported for that case since #247 (objective at the infeasibility
   wall, not converged, a note in the summary) no longer occurs there (#525). A stored
-  mode on an edge is the floating-point number next to the edge inside the support.
+  mode on an edge is the floating-point number next to the edge inside the support (`1e-50`
+  inside for an edge at 0).
+- `Laplace` and `FOCEI` treat a mode on the support edge 0 of a random effect with shape 1
+  (`Gamma(1, b)`, `Erlang(1, b)`, `Weibull(1, b)`, `Beta(1, b)`, also scaled) like one of
+  `Exponential(b)`, with the one-sided approximation (#601). Before, `Gamma`, `Erlang` and `Beta` used the standard
+  formula there, which gave a wrong objective and biased estimates, and `Weibull` had a NaN
+  outer gradient, so the fit returned its starting values.
 - With `warm_starts = AcceptedWarmStarts(...)`, a mode that the multistart at an accepted
-  iterate finds on the support edge of a bounded random effect is held one float inside
+  iterate finds on the support edge of a bounded random effect is held just inside
   the edge, as in the inner solve (#525). Before, it was stored where the unconstrained
   local run stopped (e.g. exactly on the edge), so the one-sided approximation did not
   treat it as an edge mode and the EBE gradient warning fired.
