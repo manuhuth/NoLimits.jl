@@ -409,7 +409,7 @@ function _warn_time_layout(df, config::DataModelConfig)
         dup && push!(dups, string(id))
     end
     isempty(unsorted) ||
-        @warn "Rows are not sorted by $(config.time_col) within $(config.primary_id) $(join(string.(unsorted[1:min(end, 5)]), ", ")). Sequential outcomes (HMMs) and dynamic covariates are interpreted in row order."
+        @warn "Rows are not sorted by $(config.time_col) within $(config.primary_id) $(join(string.(unsorted[1:min(end, 5)]), ", ")). Sequential outcomes (HMMs) are interpreted in row order."
     isempty(dups) ||
         @warn "Duplicate $(config.time_col) values within $(config.primary_id) $(join(string.(dups[1:min(end, 5)]), ", ")). Repeated timepoints are counted as independent observations in the likelihood."
     return nothing
