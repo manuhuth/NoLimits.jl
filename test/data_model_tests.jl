@@ -1454,6 +1454,29 @@ end
     dm_dense = DataModel(model_dense, df; primary_id = :ID, time_col = :t)
     ind1_dense = get_individual(dm_dense, 1)
     @test ind1_dense.tspan == (0.0, 1.25)
+
+    # An offset that is not `t +- literal` is named as such under :saveat.
+    model_expr = @Model begin
+        @fixedEffects begin
+            a = RealNumber(0.1)
+            σ = RealNumber(0.5)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @DifferentialEquation begin
+            D(x1) ~ -a * x1
+        end
+        @initialDE begin
+            x1 = 1.0
+        end
+        @formulas begin
+            y ~ Normal(x1(t + 2 * 0.125), σ)
+        end
+    end
+    @test_throws "time offsets that are not" DataModel(
+        set_solver_config(model_expr; saveat_mode = :saveat), df; primary_id = :ID, time_col = :t
+    )
 end
 
 @testset "DataModel errors on negative time offsets" begin

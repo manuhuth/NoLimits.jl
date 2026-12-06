@@ -2082,7 +2082,7 @@ function DataModel(
     _validate_re_group_identifiability(model, df, config)
     _validate_prede_random_effects(model, df, primary_id)
     if saveat_mode != :dense && requires_dense
-        error("Formulas include non-constant time offsets for DE states/signals. Use saveat_mode=:dense or rewrite formulas to use constant offsets.")
+        error("Formulas include time offsets that are not `t + c` or `t - c` with c a number or a ratio of numbers (e.g. `1/4`) for DE states/signals. Use saveat_mode=:dense or write the offsets in that form.")
     end
     # Dynamic covariates used inside the DE are interpolated over an individual's row
     # times only, so the integration span must not start below that support.

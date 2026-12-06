@@ -361,3 +361,36 @@ end
         end
     )
 end
+
+@testset "crossing keywords other than tmax are rejected at build time" begin
+    mk(call) = Core.eval(
+        @__MODULE__, Expr(
+            :macrocall, Symbol("@Model"), LineNumberNode(0), quote
+                @fixedEffects begin
+                    k = RealNumber(1.0)
+                    level = RealNumber(1.0)
+                    tmax = RealNumber(2.0)
+                end
+                @covariates begin
+                    t = Covariate()
+                end
+                @DifferentialEquation begin
+                    D(x) ~ k
+                end
+                @initialDE begin
+                    x = 0.0
+                end
+                @formulas begin
+                    tc = $call
+                    y ~ Normal(tc, 1.0)
+                end
+            end
+        )
+    )
+    @test mk(:(crossing_time(:x, :level; tmax = 2.0))) isa NoLimits.Model
+    @test_throws "unknown keyword `tmx`" mk(:(crossing_time(:x, :level; tmx = 2.0)))
+    @test_throws "unknown keyword `Tmax`" mk(:(crossing_rootval(:x, :level; Tmax = 2.0)))
+    @test_throws "unknown keyword `direction`" mk(:(crossing_time(:x, :level; tmax = 2.0, direction = :up)))
+    @test_throws "must be written" mk(:(crossing_time(:x, :level; tmax)))
+    @test_throws "more than once" mk(:(crossing_time(:x, :level; tmax = 2.0, tmax = 3.0)))
+end

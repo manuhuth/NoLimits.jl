@@ -24,6 +24,7 @@ The macro enforces the following constraints at model-construction time:
 - Only assignments (`=`) and observation statements (`~`) are permitted.
 - The left-hand side of each statement must be a plain symbol.
 - The reserved symbols `t` and `ξ` cannot appear on the left-hand side.
+- `ξ` is not a time symbol in `@formulas`: it can only be used as the name of a declared effect, covariate or helper. A state call such as `x(ξ)` is rejected; write `x(t)`.
 - Duplicate names within deterministic definitions, within observation definitions, or across both categories are rejected.
 
 ## Symbol Resolution and Namespace Rules
