@@ -756,12 +756,15 @@ function _multistart_laplace_ll(dm::DataModel, res::FitResult)
         if get_likelihood_weights(dm) !== nothing || _multistart_has_edges(dm, θ_re, infos, cache)
             bstars = _multistart_laplace_modes(dm, θ_re, bstars, infos, constants_re, ll_cache)
         end
+        _dev_laplace_kink_warn("Multistart (ranking by the Laplace marginal)", dm, infos, θ_re, bstars, cc, cache)
         total = 0.0
         for bi in eachindex(infos)
             w = _batch_weight(dm, get_inds(infos[bi]))
             iszero(w) && continue
-            total += w * laplace_marginal(
-                dm, θ_re, infos[bi], bstars[bi]; const_cache = cc, cache = cache
+            total += w * _laplace_marginal_batch(
+                dm, θ_re, infos[bi],
+                _dev_edge_mode(:laplace_marginal, dm, infos[bi], θ_re, bstars[bi], cache);
+                const_cache = cc, cache = cache
             )
             isfinite(total) || break
         end

@@ -394,6 +394,17 @@ end
 # pieces for K kinks near the mode); larger ones keep the unsplit rule, with a warning.
 const _GHQ_MAX_KINKS = 6
 
+# The rule of a batch with the kinks `ks` (`_re_batch_kinks`) is split at those of its
+# `Distributions.Laplace` random effects when one is near the mode (`_ghq_kink_measure`).
+function _ghq_kinks_split(
+        dm::DataModel, info::REBatchInfo, θ::ComponentArray, const_cache::REConstantsCache,
+        ll_cache::_LLCache, ks
+    )
+    count(k -> k.split, ks) <= _GHQ_MAX_KINKS || return false
+    m = build_re_measure_from_batch(info, θ, const_cache, dm, ll_cache)
+    return m isa CompositeRE && m.unbounded
+end
+
 # The mode-centered rule split at the kinks of `Distributions.Laplace` random effects (#595):
 # for a batch whose mode `b_star` is held at the location μ of such a coordinate, or within
 # 8.3 posterior SD of it, one piece per side of each such kink ([`KinkSplitRE`](@ref)). A held
@@ -904,13 +915,12 @@ function _fit_model_scalar(
         ebe_cache, dm, batch_infos, θ_hat_u, const_cache, ll_cache,
         inner_opts.grad_tol; label = string(nameof(typeof(method)))
     )
-    # Modes at the kink of a Laplace random effect (#595): a note where the rule is split, a
-    # warning where it is not.
-    let bs = ebe_cache.bstar_cache.b_star, label = string(nameof(typeof(method)))
-        nu = _re_kink_count(dm, batch_infos, θ_hat_u, bs, ll_cache; unsplit = true)
-        _note_re_kink(label, _re_kink_count(dm, batch_infos, θ_hat_u, bs, ll_cache) - nu, "quadrature rule")
-        _warn_re_kink(label, nu; fit = true) && (converged = false)
-    end
+    # Modes at a kink of a random-effect density (#595, #607): a note where the rule is split,
+    # a warning where it is not.
+    _re_kink_postfit(
+        string(nameof(typeof(method))), dm, batch_infos, θ_hat_u, ebe_cache.bstar_cache.b_star,
+        const_cache, ll_cache; ghq = true
+    ) && (converged = false)
 
     rule_check = _ghq_rule_check(
         dm, batch_infos, θ_hat_u, const_cache, ll_cache, method.level,

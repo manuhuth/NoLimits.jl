@@ -660,6 +660,14 @@ This release changes the plotting API without deprecation paths:
   convergence flag. `GHQuadrature` does not split batches with more than 6 such
   coordinates; with a held mode these still warn and are marked as not converged.
 
+- `Laplace`, `FOCEI` and `GHQuadrature` fits, their developer-API functions,
+  `get_marginal_likelihood` and the Laplace ranking of `Multistart` recognize the kinks of
+  `truncated` and `MixtureModel` random effects with a `Distributions.Laplace` component
+  (#607). The integral is not split there, so a mode at or near such a kink gives a warning
+  and the fit is marked as not converged; before, fits could report convergence at a wrong
+  estimate. `GHQuadrature` also warns for a `Distributions.Laplace` random effect in a batch
+  with a bounded-support random effect, whose rule is not split.
+
 - The convergence flag of `VI` also requires that the marginal means and standard
   deviations of the variational distribution are stationary over the last
   `convergence_window` iterations (#563), so some fits that were flagged converged no

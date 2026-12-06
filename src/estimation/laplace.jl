@@ -4755,12 +4755,12 @@ function _fit_laplace_family(
         ebe_cache, dm, batch_infos, fitted.untransformed, const_cache, ll_cache,
         inner_opts.grad_tol, string(nameof(typeof(method)))
     ) || (converged = false)
-    # Modes at the kink of a Laplace random effect, where the integral is split (#595).
-    infeasible_fit || _note_re_kink(
-        string(nameof(typeof(method))),
-        _re_kink_count(dm, batch_infos, fitted.untransformed, ebe_cache.bstar_cache.b_star, ll_cache),
-        "Laplace approximation"
-    )
+    # Modes at a kink of a random-effect density (#595, #607): a note where the integral is
+    # split, a warning where it is not.
+    infeasible_fit || !_re_kink_postfit(
+        string(nameof(typeof(method))), dm, batch_infos, fitted.untransformed,
+        ebe_cache.bstar_cache.b_star, const_cache, ll_cache; ghq = false
+    ) || (converged = false)
     _warn_warm_cold_gap(
         warm_obj, final_obj, dm, string(nameof(typeof(method)));
         noise = n_batches * Float64(inner_opts.grad_tol)^2

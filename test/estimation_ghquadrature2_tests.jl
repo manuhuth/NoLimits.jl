@@ -182,7 +182,8 @@ const _GHQ_LAPL_MODEL = @Model begin
     end
 end
 
-# The same model with a constructor name that does not show the Laplace distribution.
+# The same model with a constructor name that does not show the distribution: x.c = 0 Normal,
+# 1 Laplace, 2 truncated Laplace, 3 mixture with a Laplace component.
 const _GHQ_LAPL_IFELSE_MODEL = @Model begin
     @fixedEffects begin
         a = RealNumber(1.0)
@@ -194,7 +195,15 @@ const _GHQ_LAPL_IFELSE_MODEL = @Model begin
         x = ConstantCovariateVector([:c]; constant_on = :ID)
     end
     @randomEffects begin
-        η = RandomEffect(ifelse(x.c > 0.5, Distributions.Laplace(0.0, b), Normal(0.0, b)); column = :ID)
+        η = RandomEffect(
+            ifelse(
+                x.c > 2.5, MixtureModel([Distributions.Laplace(0.0, b), Normal(0.0, 1.0)], [0.7, 0.3]),
+                ifelse(
+                    x.c > 1.5, truncated(Distributions.Laplace(0.0, b), -0.5, 2.0),
+                    ifelse(x.c > 0.5, Distributions.Laplace(0.0, b), Normal(0.0, b))
+                )
+            ); column = :ID
+        )
     end
     @formulas begin
         y ~ Normal(a + η, σ)
@@ -458,14 +467,15 @@ end
     # likelihood is Gaussian in η, so the split Laplace value and rule are exact.
     spec = only(c.fit for c in _GHQ_RE_FAMILY_CASES if c.label == "Laplace")
     dm = _ghq_family_dm(_GHQ_LAPL_MODEL, spec)
-    _, infos, _ = NoLimits.build_re_batch_infos(dm, NamedTuple())
+    _, infos, cc = NoLimits.build_re_batch_infos(dm, NamedTuple())
     cache = NoLimits.build_likelihood_cache(dm)
     kinked = r"lie at the location of a `Distributions.Laplace` random-effect distribution"
     θs = ComponentArray(a = 1.0, σ = 0.2, b = 0.01)
-    n = NoLimits._re_kink_count(dm, infos, θs, empirical_bayes(dm, θs), cache)
-    @test 0 < n <= length(infos)
+    count_kinks(θ, ghq) = NoLimits._re_kink_count(dm, infos, θ, empirical_bayes(dm, θ), cc, cache; ghq = ghq)
+    @test 0 < count_kinks(θs, true)[1] <= length(infos)
+    @test count_kinks(θs, false) == count_kinks(θs, true) && count_kinks(θs, true)[2] == 0
     θw = ComponentArray(a = 1.0, σ = 0.2, b = 5.0)
-    @test NoLimits._re_kink_count(dm, infos, θw, empirical_bayes(dm, θw), cache) == 0
+    @test count_kinks(θw, true) == count_kinks(θw, false) == (0, 0)
     for θ in (θs, ComponentArray(a = 1.0, σ = 0.2, b = 0.3), θw)
         x = collect(θ)
         ex(v) = _ghq_lapl_exact(dm, ComponentArray(v, getaxes(θ)))
@@ -516,6 +526,65 @@ end
         v_c, g_c = NoLimits.objective_and_gradient(m, dm_c, θs)
         @test v_c ≈ v rtol = 1.0e-10
         @test collect(g_c) ≈ collect(g) rtol = 1.0e-8
+    end
+end
+
+@testset "kinks of truncated and mixture random effects (#607)" begin
+    L = Distributions.Laplace(0.2, 0.3)
+    mix = MixtureModel([L, Normal(0.0, 1.0), Distributions.Laplace(1.0, 0.5)], [0.5, 0.2, 0.3])
+    nested = MixtureModel([truncated(L, -1.0, 2.0), L], [0.4, 0.6])
+    # locations and slope drops against one-sided differences of the log density
+    for (d, locs) in (
+            (L, [0.2]), (truncated(L, -1.0, 2.0), [0.2]), (truncated(L; upper = 1.0), [0.2]), (mix, [0.2, 1.0]),
+            (truncated(mix, -1.0, 0.5), [0.2]), (nested, [0.2]), (-2.0 * truncated(L, -1.0, 2.0) + 0.5, [0.1]),
+            (truncated(L, 0.2, 2.0), Float64[]), (truncated(L, 0.5, 2.0), Float64[]), (Normal(), Float64[]),
+        )
+        ks = NoLimits._re_kinks(d)
+        @test Float64[k[1] for k in ks] ≈ locs
+        for (μ, drop) in ks
+            h = 1.0e-5
+            @test (2 * logpdf(d, μ) - logpdf(d, μ - h) - logpdf(d, μ + h)) / h ≈ drop rtol = 1.0e-4
+        end
+    end
+    @test length(NoLimits._kink_marginals(product_distribution([L, L]))) == 2
+    # Φc(z) - ∫_z^∞ φ(t) exp(-δ(t - z)) dt by the midpoint rule
+    for (z, δ) in ((0.0, 1.0), (1.0, 3.0), (2.5, 0.5))
+        ts = (z + 0.0005):0.001:(z + 12)
+        @test NoLimits._re_kink_excess(z, δ) ≈
+            0.001 * sum(t -> pdf(Normal(), t) * (1 - exp(-δ * (t - z))), ts) rtol = 1.0e-5
+    end
+
+    spec = only(c.fit for c in _GHQ_RE_FAMILY_CASES if c.label == "Laplace")
+    base = NoLimits.get_df(_ghq_family_dm(_GHQ_LAPL_MODEL, spec))
+    θs = ComponentArray(a = 1.0, σ = 0.2, b = 0.05)
+    unsplit = r"lie at or near the location of a `Distributions.Laplace` random-effect distribution"
+    methods = (
+        NoLimits.Laplace(; optim_kwargs = (maxiters = 2,)), NoLimits.FOCEI(; optim_kwargs = (maxiters = 2,)),
+        NoLimits.GHQuadrature(level = 3; optim_kwargs = (maxiters = 2,)),
+    )
+    for c in (2.0, 3.0)
+        dm = DataModel(_GHQ_LAPL_IFELSE_MODEL, insertcols(base, :c => c); primary_id = :ID, time_col = :t)
+        # one warning per call, also with the finite-difference Hessian
+        @test_logs (:warn, unsplit) min_level = Base.CoreLogging.Warn laplace_marginal(dm, θs)
+        @test_logs (:warn, unsplit) min_level = Base.CoreLogging.Warn laplace_marginal_gradient(dm, θs)
+        @test_logs (:warn, unsplit) min_level = Base.CoreLogging.Warn ghq_marginal(dm, θs)
+        @test_logs (:warn, unsplit) min_level = Base.CoreLogging.Warn NoLimits.objective_and_gradient(
+            NoLimits.Laplace(), dm, θs; hessian = true
+        )
+        for m in methods
+            @test_logs (:warn, unsplit) min_level = Base.CoreLogging.Warn NoLimits.objective_and_gradient(m, dm, θs)
+            logs, res = Test.collect_test_logs(() -> fit_model(dm, m; theta_0_untransformed = θs))
+            @test count(l -> occursin(unsplit, string(l.message)), logs) == 1
+            # held modes count as converged in the EBE gradient check
+            @test !any(l -> occursin("EBE gradient tolerance", string(l.message)), logs)
+            @test NoLimits.get_converged(res) === false
+        end
+    end
+    # a kink far from every mode, or of a negligible slope drop, is not reported
+    dm3 = DataModel(_GHQ_LAPL_IFELSE_MODEL, insertcols(base, :c => 3.0); primary_id = :ID, time_col = :t)
+    for θ in (ComponentArray(a = -5.0, σ = 0.2, b = 0.5), ComponentArray(a = 1.0, σ = 0.2, b = 500.0))
+        @test_logs min_level = Base.CoreLogging.Warn laplace_marginal(dm3, θ)
+        @test_logs min_level = Base.CoreLogging.Warn ghq_marginal(dm3, θ)
     end
 end
 

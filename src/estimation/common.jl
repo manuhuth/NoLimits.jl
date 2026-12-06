@@ -2109,8 +2109,10 @@ function _ebe_grad_norms(
         g, _ = _laplace_gradb_cached!(
             ebe_cache, bi, dm, info, θu, const_cache, ll_local, b
         )
-        # a coordinate held on a support edge by an outward slope is at its mode (#525)
+        # a coordinate held on a support edge by an outward slope (#525), or at a kink of the
+        # random-effect density (#607), is at its mode
         coords = ebe_cache.edge ? _edge_coords(dm, info, θu, b, ll_local) : nothing
+        ebe_cache.edge && (g = _re_kink_project(g, dm, info, θu, b, ll_local))
         gn = _edge_projected_norm(g, coords)
         # a mode on a kink of a Laplace outcome is judged on its active set, with the held
         # edges as further constraints (#510)
@@ -3712,7 +3714,7 @@ function _loglikelihood_quadrature_level(
     end
     kink_check && bstars !== nothing && _warn_re_kink(
         "get_loglikelihood_quadrature",
-        _re_kink_count(dm, batch_infos, θu, bstars, ll_cache; unsplit = true)
+        _re_kink_count(dm, batch_infos, θu, bstars, const_cache, ll_cache; ghq = true)[2]; ghq = true
     )
 
     if mc_integrator === nothing

@@ -379,6 +379,11 @@ expansion of each branch of the log density over its own half-line.
   theorem restricted to them.
 - After a fit with modes held at the kink, an `@info` message gives the number of batches
   concerned; the fit is not marked as not converged for this reason.
+- The density of a `truncated` or `MixtureModel` random effect with a
+  `Distributions.Laplace` component has the same kind of kink, but the integral is not split
+  there. When a mode is at such a kink, or so close that the kink changes the value of the
+  batch by more than 0.01, the fit warns and is marked as not converged. `SAEM`, `MCEM` and
+  `MCMC` do not use this approximation.
 
 ## Fixing Known Random-Effect Levels (`constants_re`)
 
