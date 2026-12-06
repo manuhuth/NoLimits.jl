@@ -579,6 +579,94 @@ end
             obs ~ Normal(A533(t), 1.0)
         end
     end
+    # `where` signatures and keyword lambdas bind their arguments (#549).
+    free549(ex) = NoLimits._nl_collect_free_syms!(Set{Symbol}(), ex)
+    short549 = quote
+        f(A533::T) where {T} = A533 * k
+        f(1.0)
+    end
+    long549 = quote
+        function f(A533::T) where {T <: Real}
+            return zero(T) + A533
+        end
+        f(1.0)
+    end
+    leak549 = quote
+        f(z::T) where {T} = z * A533
+        f(1.0)
+    end
+    @test free549(short549) == Set([:*, :k])
+    @test free549(long549) == Set([:+, :zero])
+    @test free549(leak549) == Set([:*, :A533])
+    @test free549(:((y; c = 2.0) -> y * c)) == Set([:*])
+    @test free549(:((y; c) -> y * c * q)) == Set([:*, :q])
+    m549 = @Model begin
+        @fixedEffects begin
+            k = RealNumber(0.4; scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @preDifferentialEquation begin
+            kk = begin
+                f(A533::T) where {T} = A533 * k
+                f(0.02)
+            end
+        end
+        @DifferentialEquation begin
+            D(A533) ~ -kk * A533
+        end
+        @initialDE begin
+            A533 = 2.0
+        end
+        @formulas begin
+            mu = begin
+                h(z::T) where {T} = z * k
+                g = (y; c = 2.0) -> y * c
+                g(h(A533(t)))
+            end
+            obs ~ Normal(mu, 1.0)
+        end
+    end
+    @test m549 isa NoLimits.Model
+    @test_throws "@preDifferentialEquation: the right-hand side of `kk` references the DE state A533" @Model begin
+        @fixedEffects begin
+            k = RealNumber(0.4; scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @preDifferentialEquation begin
+            kk = begin
+                f(z::T) where {T} = z * A533
+                f(k)
+            end
+        end
+        @DifferentialEquation begin
+            D(A533) ~ -kk * A533
+        end
+        @initialDE begin
+            A533 = 2.0
+        end
+        @formulas begin
+            obs ~ Normal(A533(t), 1.0)
+        end
+    end
+    @test_throws "@formulas references undefined symbol(s) q549" @Model begin
+        @fixedEffects begin
+            k = RealNumber(0.4; scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @formulas begin
+            mu = begin
+                g = (y; c = 2.0) -> y * c * q549
+                g(k)
+            end
+            obs ~ Normal(mu, 1.0)
+        end
+    end
 end
 
 @testset "Model macro rejects names and calls that fail at evaluation (F39)" begin
