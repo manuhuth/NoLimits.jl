@@ -26,7 +26,10 @@ Variational family for [`VEM`](@ref) (`family = PlanarFlowFamily(K)`): `K` plana
 F(z) = z + û tanh(wᵀz + b) on the base draw of a Gaussian family, so each batch's q is
 the law of m₀ + S₀(μ + L F(ξ)), ξ ~ N(0, I) (`base = :dense` or `:diagonal` for L).
 Planar layers can represent skewed random-effect posteriors (few binary or count
-observations per subject). û is the invertible reparameterization of u (wᵀû > -1).
+observations per subject). û is the invertible reparameterization of u, with
+-1 < wᵀû ≤ 10: each layer scales the density by at most a factor 11. The cap keeps the
+sample-average ELBO over the fixed draws bounded; without it a layer through one draw could
+raise the log-determinant there without limit.
 Layers start at the identity (û = 0) with random nonzero w (|w| ≈ 1), drawn from the fit `rng`
 (`seed = 0`) or from `Xoshiro(seed)`. Flow fits use the Monte Carlo expectation with
 max(64, 8 n_b) draws per batch (`n_samples = :auto`) and a joint ForwardDiff gradient;
@@ -114,12 +117,20 @@ effects: no inner mode finding or Hessian per objective evaluation, unlike Lapla
 - `n_is::Int = 1000`, `is_df = 5.0`: importance-sampling draws and t degrees of freedom for
   the final marginal-likelihood estimate (the reported objective) of batches with more than
   3 random effects; batches with 1-3 random effects use adaptive Gauss-Hermite quadrature
-  around q (21 / 9² / 7³ nodes, as `refine`). `n_is = 0` reports -ELBO instead (at θ̂ and
+  around q (the rule of `refine`, see there). `n_is = 0` reports -ELBO instead (at θ̂ and
   the fitted q).
 - `refine = :auto`, `refine_nodes = 64`: after the joint VEM optimization, maximize the
   marginal likelihood over the fixed effects with fixed base nodes: a tensor Gauss-Hermite
-  rule for batches with 1-3 random effects (adaptive quadrature; 21 / 9² / 7³ nodes),
-  `refine_nodes` multivariate-t draws (ν = `is_df`) otherwise. At every θ the rule of each
+  rule for batches with 1-3 random effects (adaptive quadrature; 21 / 9² / 7³ nodes to
+  start), `refine_nodes` multivariate-t draws (ν = `is_df`) otherwise. As for
+  `GHQuadrature(level = :auto)`, when every batch has one random effect the node count is
+  raised (n → 2n + 1, at most 4 times; the refinement is refitted from the estimate) until
+  the marginal log-likelihood at the estimate changes by at most 0.01 between two rules (a
+  half-line random effect such as `Exponential` or `truncated(Normal(μ, ω), 0, Inf)` needs
+  more than 21 nodes); batches with 2-3 random effects are compared with the next finer rule
+  (11² / 9³ nodes) after the fit, with a warning above 0.5. Both values and node counts are
+  in `get_notes(res).rule_check`. This rule check also runs without refinement for the
+  reported objective (`n_is > 0`). At every θ the rule of each
   batch is centered at the mode of its integrand and scaled by the curvature there (Newton
   from the fitted q's mean; q where the curvature is not negative definite), and the
   reported objective uses the rule at θ̂. This removes the
@@ -279,8 +290,12 @@ _vem_nflow(n::Int, K::Int) = K * (2n + 1)
 @inline _vem_softplus(x) = x > 30 ? x : log1p(exp(x))
 
 # K planar layers on the base draw ξ (θ = κ, flow block after offset `off`):
-# z ← z + û tanh(wᵀz + b), û = u + (m(wᵀu) - wᵀu) w / |w|², m(x) = softplus(x) - 1, so
-# wᵀû = m(wᵀu) > -1 and log|det ∂z'/∂z| = log1p((1 - tanh²) m(wᵀu)). Plain loops (Enzyme).
+# z ← z + û tanh(wᵀz + b), û = u + (m(wᵀu) - wᵀu) w / |w|², m(x) = min(softplus(x) - 1, C), so
+# -1 < wᵀû = m(wᵀu) <= C and log|det ∂z'/∂z| = log1p((1 - tanh²) m(wᵀu)). Plain loops (Enzyme).
+# The cap C bounds the log-determinant: without it a layer through one fixed draw with a
+# large |w| raised it there without limit at a vanishing displacement (#565).
+const _VEM_FLOW_MAX_SLOPE = 10.0
+
 function _vem_flow(θ::AbstractVector, off::Int, ξ::AbstractVector, n::Int, K::Int)
     T = promote_type(eltype(θ), eltype(ξ))
     z = Vector{T}(undef, n)
@@ -298,7 +313,7 @@ function _vem_flow(θ::AbstractVector, off::Int, ξ::AbstractVector, n::Int, K::
             ww += θ[o + n + i]^2
             a += θ[o + n + i] * z[i]
         end
-        m = _vem_softplus(wu) - 1
+        m = min(_vem_softplus(wu) - 1, T(_VEM_FLOW_MAX_SLOPE))
         c = (m - wu) / ww
         h = tanh(a + θ[o + 2n + 1])
         for i in 1:n
@@ -617,15 +632,18 @@ end
 _vem_split_cheaper(p::Int, v::Int, n_b::Int) = cld(p + v, 12) > cld(p, 12) + cld(n_b, 12)
 
 # IS-refinement nodes of one batch: base-space nodes x (n, K) and log weights such that
+# Starting Gauss-Hermite nodes per dimension of batches with 1, 2, 3 random effects.
+const _VEM_NODES = (21, 9, 7)
+
 # log p(y_b | θ) ≈ logsumexp_k [lw_k + logint(μ + L x_k)] (+ the u-space Jacobian log|L|).
 # 1-3 REs: tensor Gauss-Hermite (lw = log w + |x|²/2; adaptive quadrature around q);
 # otherwise multivariate-t draws (lw = -log K - log t_ν(x) - n/2 log 2π; `refine = true` only:
 # optimizing θ over a fixed draw set fits its noise - 64 draws moved a 2-D Gaussian fit).
-function _vem_refine_nodes(n::Int, K::Int, ν::Float64, rng::AbstractRNG)
+function _vem_refine_nodes(n::Int, K::Int, ν::Float64, rng::AbstractRNG; nodes::Int = _VEM_NODES[min(n, 3)])
     if n <= 3
-        # tensor Gauss-Hermite (positive weights): 21 (n = 1), 9² (n = 2), 7³ (n = 3) nodes;
+        # tensor Gauss-Hermite (positive weights), `nodes` per dimension;
         # 3 REs: the Gaussian-q bias of a skewed binary posterior (Ω₃₃ 12% low) is refined away
-        g = get_sparse_grid(1, n == 1 ? 21 : n == 2 ? 9 : 7)
+        g = get_sparse_grid(1, nodes)
         x1, w1 = vec(g.nodes), g.logweights
         idx = collect(Iterators.product(ntuple(_ -> eachindex(x1), n)...))
         x = reduce(hcat, [[x1[i] for i in I] for I in vec(idx)])
@@ -1619,21 +1637,14 @@ function _fit_model(
             refined = true
         end
     end
-    θ_hat_t = transform(θ_hat_u)
-    # -ELBO at the returned θ̂ and the fitted κ̂ (the n_is = 0 objective). notes.elbo is the
-    # ELBO of the joint fit (θ, κ̂), also after an accepted refinement (κ̂ was not fitted at
-    # the refined θ); the penalty and extra_objective are reported only in the objective
-    obj_joint = fg!(0.0, nothing, vcat(xθ_hat, x̂[(p + 1):end]))
-    obj_elbo = refined ? fg!(0.0, nothing, x̂) : obj_joint
-    elbo = has_pen ? -(obj_elbo - pen_of(θu_of(x̂[1:p]))) : -obj_elbo
-
     # ---- objective: importance-sampling marginal likelihood around the fitted q ----
     # batches with 1-3 REs: adaptive tensor Gauss-Hermite around q (the refinement rule;
     # deterministic and more accurate than n_is draws), otherwise t importance sampling.
     # After a refinement the rule is re-centered at θ̂ (q was fitted at the VEM estimate).
-    # -log marginal at θu: adaptive GH (1-3 REs) or t importance sampling around q, the rule
-    # re-centered at θu when `adapt`; `rngs` drive the nodes and draws
-    function marg_nll(θu, xθ, adapt, rngs)
+    # log marginal at θu: adaptive GH (1-3 REs, `nodes` per dimension) or t importance
+    # sampling around q (skipped without `rngs`), the rule re-centered at θu when `adapt`
+    rule_nodes = collect(_VEM_NODES)
+    function marg_ll(θu, adapt, rngs, nodes)
         lls = Vector{Float64}(undef, nk)
         _vem_foreach(nk, caches) do k, lc
             iszero(wk[k]) && (lls[k] = 0.0; return)
@@ -1646,9 +1657,9 @@ function _fit_model(
                 ((μq, Lq) = _vem_adapt_rule(θu, μq, Lq, dm, batch_infos[bi], const_cache, lc))
             lls[k] = nb[bi] <= 3 ?
                 _vem_refine_batch_ll(
-                    θu, μq, Lq, _vem_refine_nodes(nb[bi], 0, method.is_df, rngs[k])...,
+                    θu, μq, Lq, _vem_refine_nodes(nb[bi], 0, method.is_df, rng; nodes = nodes[nb[bi]])...,
                     dm, batch_infos[bi], const_cache, lc
-                ) :
+                ) : rngs === nothing ? 0.0 :
                 _vem_is_loglik(
                     θu, μq, Lq, nb[bi], method.n_is, method.is_df,
                     rngs[k], dm, batch_infos[bi], const_cache, lc
@@ -1658,9 +1669,11 @@ function _fit_model(
         for k in 1:nk
             ll += wk[k] * lls[k]
         end
-        # fixed batches, penalty and extra_objective (glob is their negative sum)
-        return -ll + (has_glob ? glob(xθ, nothing) : 0.0)
+        return ll
     end
+    # fixed batches, penalty and extra_objective (glob is their negative sum)
+    marg_nll(θu, xθ, adapt, rngs) =
+        -marg_ll(θu, adapt, rngs, rule_nodes) + (has_glob ? glob(xθ, nothing) : 0.0)
     is_rngs = method.n_is > 0 ? _spawn_child_rngs(rng, nk) : nothing
     # #430 without refinement: warn when an RE sd ended far below its start while larger sds
     # have a smaller marginal objective (common random numbers); a fit at a genuine
@@ -1694,6 +1707,56 @@ function _fit_model(
             end
         end
     end
+    # Accuracy of the quadrature rule at θ̂ (#565), as GHQuadrature(level = :auto): with
+    # scalar batches only, the nodes go n → 2n + 1 (a refinement is refitted from θ̂) while the
+    # value moves by more than _GHQ_AUTO_TOL; a half-line random effect (η = a + exp(z)) has
+    # an exponential tail in z, so 21 nodes were 0.08 nats off. Batches with 2-3 random
+    # effects get the post-fit check only. The last pair is stored in the notes.
+    rule_check = NamedTuple()
+    quad = [k for k in 1:nk if 1 <= nb[keep[k]] <= 3 && !iszero(wk[k])]
+    if !isempty(quad) && (do_refine || is_rngs !== nothing)
+        maxdim = maximum(nb[keep[k]] for k in quad)
+        for r in 0:_GHQ_AUTO_MAX_REFINE
+            finer = [_ghq_next_level(rule_nodes[d], d) for d in 1:3]
+            l1 = marg_ll(θ_hat_u, do_refine, nothing, rule_nodes)
+            l2 = marg_ll(θ_hat_u, do_refine, nothing, finer)
+            rule_check = (
+                nodes = Tuple(rule_nodes), loglikelihood = l1,
+                finer_nodes = Tuple(finer), loglikelihood_finer = l2,
+            )
+            (isfinite(l1) && isfinite(l2)) || break
+            if maxdim > 1
+                abs(l2 - l1) > _GHQ_RULE_CHECK_TOL &&
+                    @warn "VEM: at the estimate the quadrature marginal log-likelihood is $(round(l1; sigdigits = 8)) with $(rule_nodes[maxdim]) nodes and $(round(l2; sigdigits = 8)) with $(finer[maxdim]) nodes per dimension. The rule is not accurate for these multi-dimensional random-effect batches, so the objective and the estimates may be off; compare with GHQuadrature at a higher level."
+                break
+            end
+            abs(l2 - l1) <= _GHQ_AUTO_TOL && break
+            if r == _GHQ_AUTO_MAX_REFINE
+                @warn "VEM: the quadrature rule stopped after $_GHQ_AUTO_MAX_REFINE refinements; at the estimate the marginal log-likelihood is $(round(l1; sigdigits = 8)) with $(rule_nodes[1]) nodes and $(round(l2; sigdigits = 8)) with $(finer[1]) nodes, which differ by more than $_GHQ_AUTO_TOL. The objective is not accurate; compare with GHQuadrature or Laplace."
+                break
+            end
+            rule_nodes[1] = finer[1]
+            refined || continue
+            for k in 1:nk
+                nb[keep[k]] == 1 &&
+                    (qs[k] = (qs[k][1], qs[k][2], _vem_refine_nodes(1, 0, method.is_df, rng; nodes = rule_nodes[1])))
+            end
+            xr2, fθ2, ok2, its2, rc2 = refine_from(xθ_hat)
+            refine_iters += its2
+            if isfinite(fθ2)
+                xθ_hat, refine_ok, refine_retcode = xr2, ok2, rc2
+                θ_hat_u = θu_of(xθ_hat)
+            end
+        end
+    end
+    θ_hat_t = transform(θ_hat_u)
+    # -ELBO at the returned θ̂ and the fitted κ̂ (the n_is = 0 objective). notes.elbo is the
+    # ELBO of the joint fit (θ, κ̂), also after an accepted refinement (κ̂ was not fitted at
+    # the refined θ); the penalty and extra_objective are reported only in the objective
+    obj_joint = fg!(0.0, nothing, vcat(xθ_hat, x̂[(p + 1):end]))
+    obj_elbo = refined ? fg!(0.0, nothing, x̂) : obj_joint
+    elbo = has_pen ? -(obj_elbo - pen_of(θu_of(x̂[1:p]))) : -obj_elbo
+
     objective = is_rngs === nothing ? obj_joint : marg_nll(θ_hat_u, xθ_hat, do_refine, is_rngs)
     niter = _sol_iterations(sol)
     # after an accepted refinement θ̂ is the refinement's optimum and the objective is
@@ -1759,7 +1822,7 @@ function _fit_model(
     notes = (
         elbo = elbo, objective_kind = method.n_is > 0 ? :importance_sampling : :neg_elbo,
         refine_iterations = refine_iters, family = family, n_nodes = [length(ξ.w) for ξ in ξs], variational_params = q_params,
-        variational_batches = keep,
+        variational_batches = keep, rule_check = rule_check,
     )
     raw = hasproperty(sol, :original) ? sol.original : sol
     result = FrequentistREResult(sol, objective, niter, raw, notes, eb_modes)

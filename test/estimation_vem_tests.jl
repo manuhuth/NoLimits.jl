@@ -220,6 +220,15 @@ end
     _, ldr = NoLimits._vem_flow(θr, 0, ξ, n, K)
     J = ForwardDiff.jacobian(x -> NoLimits._vem_flow(θr, 0, x, n, K)[1], ξ)
     @test ldr ≈ logabsdet(J)[1] rtol = 1.0e-10
+    # #565: a layer through a draw with a large |w| and a small step: the log-determinant
+    # there is capped at log(1 + 10), so the sample-average ELBO stays bounded
+    d = normalize(randn(rng, n))
+    for W in (1.0e2, 1.0e8)
+        θc = vcat(0.01 .* d, W .* d, -W * dot(d, ξ))
+        zc, ldc = NoLimits._vem_flow(θc, 0, ξ, n, 1)
+        @test ldc <= log(11.0) + 1.0e-12
+        @test maximum(abs, zc .- ξ) <= 0.011
+    end
     # Gaussian posterior: the flow family contains the exact q, so the fit matches Laplace
     dm = _vem_lin_dm(Xoshiro(11))
     rl = fit_model(dm, NoLimits.Laplace())
@@ -788,6 +797,48 @@ end
         res = fit_model(dm, NoLimits.VEM(; optim_kwargs = (; maxiters = 3)); rng = Xoshiro(1))
         @test get_result(res).notes.refine_iterations > 0
         @test isapprox(get_objective(res), -get_loglikelihood_quadrature(dm, res; level); atol = tol)
+        rc = get_notes(res).rule_check
+        @test abs(rc.loglikelihood_finer - rc.loglikelihood) <= (dm === dm1 ? 0.01 : 0.5)
+    end
+
+    # #565: a half-line random effect (η = exp(z)) has an exponential tail in z; 21 nodes
+    # were 0.10 nats off the closed form, so the nodes are doubled until the rule agrees.
+    mex = @Model begin
+        @fixedEffects begin
+            λ = RealNumber(1.0; scale = :log)
+            σ = RealNumber(1.0; scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @randomEffects begin
+            η = RandomEffect(Exponential(λ); column = :ID)
+        end
+        @formulas begin
+            y ~ Normal(η, σ)
+        end
+    end
+    rng = MersenneTwister(99)
+    ηe = rand(rng, Exponential(0.5), 30)
+    Ye = [ηe[i] + 0.4 * randn(rng) for j in 1:2, i in 1:30]
+    dfe = DataFrame(ID = repeat(1:30, inner = 2), t = repeat([0.0, 1.0], 30), y = vec(Ye))
+    dme = DataModel(mex, dfe; primary_id = :ID, time_col = :t)
+    # y_i1, y_i2 | η ~ Normal(η, σ), η ~ Exponential(λ): closed-form marginal
+    function ll_ex(λ, σ)
+        s = 0.0
+        for i in 1:30
+            yi = Ye[:, i]
+            ȳ = mean(yi); v = σ^2 / 2
+            s += -log(2π * σ^2) - sum(abs2, yi .- ȳ) / (2σ^2) + log(2π * v) / 2 - log(λ) - ȳ / λ +
+                v / (2λ^2) + logcdf(Normal(), (ȳ - v / λ) / sqrt(v))
+        end
+        return s
+    end
+    for meth in (NoLimits.VEM(), NoLimits.VEM(; refine = false))
+        res = fit_model(dme, meth; rng = MersenneTwister(1))
+        θ = get_params(res; scale = :untransformed)
+        @test abs(get_objective(res) + ll_ex(θ.λ, θ.σ)) < 0.02
+        @test get_notes(res).rule_check.nodes[1] > 21
     end
 
     @testset "saturated success probability scores like Float64 under ForwardDiff (#593)" begin
