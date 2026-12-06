@@ -1945,7 +1945,8 @@ function _laplace_compute_bstar_batch!(
         rng::AbstractRNG = _default_rng(),
         mcmc_candidates::Union{Nothing, AbstractMatrix} = nothing,
         pool = nothing,
-        edge::Bool = false
+        edge::Bool = false,
+        warm_saddle_check::Bool = false
     )
     nb = get_n_b(info)
     st = _ba_get(cache, bi, info)
@@ -2089,6 +2090,7 @@ function _laplace_compute_bstar_batch!(
         g_best_norm = isfinite(g0_norm) ? g0_norm : Inf
     end
     # mode on a support edge of a bounded random effect (laplace_edge.jl)
+    pinned_here = false
     if ebounds !== nothing && isfinite(best_f) &&
             (g_best_norm > grad_tol || _edge_reached(b_best, ebounds))
         pinned = _edge_pin_solved(
@@ -2097,6 +2099,7 @@ function _laplace_compute_bstar_batch!(
         )
         if pinned !== nothing
             b_best, best_f, g_best_norm, H_best = pinned.b, pinned.logf, pinned.g_norm, nothing
+            pinned_here = true
         end
     end
     use_mcmc = mcmc_candidates !== nothing && size(mcmc_candidates, 2) > 0
@@ -2111,7 +2114,11 @@ function _laplace_compute_bstar_batch!(
     # rescue passes, and `reestimate_ebes` (all of which build fresh b*-caches).
     multistart_allowed = use_mcmc || !warm_start_usable ||
         !isfinite(best_f) || !isfinite(g_best_norm)
-    ms_possible = multistart_allowed && multistart.k > 0 && (multistart.n > 0 || use_mcmc)
+    # A warm start can stay a stationary point after it stopped being the mode (log f even
+    # in η): such a batch gets the saddle check below, but no multistart otherwise (#586).
+    warm_check = warm_saddle_check && !multistart_allowed && !pinned_here
+    ms_possible = (multistart_allowed || warm_check) && multistart.k > 0 &&
+        (multistart.n > 0 || use_mcmc)
     # A stationary point with an indefinite -H (e.g. log f even in η at the prior mean) is a
     # saddle or minimum, not the mode: it must not stop the multistart.
     indefinite = ms_possible && g_best_norm <= multistart.grad_tol && isfinite(best_f) && (
@@ -2119,10 +2126,10 @@ function _laplace_compute_bstar_batch!(
                 optimizer, H_best, dm, info, θ_val, b_best, const_cache, ll_cache,
                 cache.ad_cache, bi, tctx
             ) :
-            _ba_mode_indefinite(st, dm, θ_val, b_best, const_cache, ll_cache, pool, tctx)
+            _ba_mode_indefinite(st, dm, θ_val, b_best, const_cache, ll_cache, pool, tctx, H_best)
     )
     stats = nothing   # summary only when a multistart ran: no return value on the hot path
-    if ms_possible && (g_best_norm > multistart.grad_tol || indefinite)
+    if ms_possible && ((multistart_allowed && g_best_norm > multistart.grad_tol) || indefinite)
         g_before, f_before, n_starts, rounds = g_best_norm, best_f, 0, 0
         n_mcmc_stored = use_mcmc ? size(mcmc_candidates, 2) : 0
         n = use_mcmc ? max(multistart.n, n_mcmc_stored) : multistart.n
@@ -2407,7 +2414,8 @@ function _laplace_get_bstar_impl!(
         progress_desc::AbstractString = "EBE",
         mcmc_candidates_by_batch::Union{Nothing, Vector} = nothing,
         active_batches::Union{Nothing, AbstractSet{Int}} = nothing,
-        edge::Bool = cache.edge
+        edge::Bool = cache.edge,
+        warm_saddle_check::Bool = false
     )
     θ_vec = θ
     # modes cached without the edge treatment are solved again
@@ -2465,7 +2473,8 @@ function _laplace_get_bstar_impl!(
                 rng = batch_rngs[bi],
                 mcmc_candidates = mcmc_candidates_by_batch === nothing ? nothing :
                     mcmc_candidates_by_batch[bi],
-                edge = edge
+                edge = edge,
+                warm_saddle_check = warm_saddle_check
             )
             n_ind = _progress_n_inds(info)
             new_count = Threads.atomic_add!(ind_counter, n_ind) + n_ind
@@ -2487,7 +2496,8 @@ function _laplace_get_bstar_impl!(
                 rng = batch_rngs[bi],
                 mcmc_candidates = mcmc_candidates_by_batch === nothing ? nothing :
                     mcmc_candidates_by_batch[bi],
-                edge = edge
+                edge = edge,
+                warm_saddle_check = warm_saddle_check
             )
             ind_done += _progress_n_inds(info)
             ProgressMeter.update!(p, ind_done)
@@ -3731,7 +3741,9 @@ function _laplace_objective_and_grad_impl(
         rng = rng,
         serialization = serialization,
         active_batches = active,
-        edge = _edge_possible(dm)
+        edge = _edge_possible(dm),
+        # FOCEI's curvature cannot see the saddle; its warm starts stay unchecked
+        warm_saddle_check = hmode isa _ExactHess
     )
     # b* (and the log-determinant cache keyed by it) belong to this θ
     use_cache = ebe_cache.θ_cache !== nothing && length(ebe_cache.θ_cache) == length(θ) &&
@@ -3851,7 +3863,9 @@ function _laplace_objective_only_impl(
         rng = rng,
         serialization = serialization,
         active_batches = active,
-        edge = _edge_possible(dm)
+        edge = _edge_possible(dm),
+        # FOCEI's curvature cannot see the saddle; its warm starts stay unchecked
+        warm_saddle_check = hmode isa _ExactHess
     )
     infT = convert(eltype(θ), Inf)
     use_cache = false
