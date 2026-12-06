@@ -737,9 +737,8 @@ function _compute_uq_wald_re(
         res, source_method, re_approx, re_approx_method, constants, constants_re,
         free_flat_names
     )
-    if lou !== nothing
-        weighted = _has_likelihood_weights(dm)
-        A = lou.A[active_idx, active_idx]
+    A = lou === nothing ? nothing : lou.A[active_idx, active_idx]
+    if A !== nothing
         # deterministic terms of the Wald objective (no priors there)
         if use_penalty || extra_use !== nothing
             A = A .+ ForwardDiff.hessian(
@@ -752,6 +751,15 @@ function _compute_uq_wald_re(
         end
         all(isfinite, A) ||
             error("Wald covariance unavailable: the stored Louis information is not finite.")
+        # the fit tests A alone, and only without penalty and extra_objective (#584)
+        lou_status = _louis_check(A)
+        if lou_status !== :ok
+            @warn "Louis information unavailable for this fit ($(lou_status)); Wald UQ uses the FOCEI/Laplace marginal Hessian instead." status = lou_status
+            A = nothing
+        end
+    end
+    if A !== nothing
+        weighted = _has_likelihood_weights(dm)
         meat_diag = NamedTuple()
         Vt_raw = if vcov == :hessian
             _wald_bread(0.5 .* (A .+ A'), pseudo_inverse, active_names)

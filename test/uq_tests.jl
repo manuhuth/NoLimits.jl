@@ -971,11 +971,17 @@ end
     A, _ = NoLimits._louis_matrices(st.S, st.Δw, st.Δu, dm, bis)
     H = ForwardDiff.hessian(negll, x)
     @test maximum(abs.(A .- H) ./ sqrt.(diag(H) * diag(H)')) < 0.02
+    # a in other units (A -> D A D): the condition test does not depend on units (#584)
+    D = Diagonal([1.0e7, 1.0, 1.0])
+    st_u = merge(st, (; S = D * st.S * D, Δw = D * st.Δw, Δu = D * st.Δu))
+    lou_u = NoLimits._louis_finish(st_u, dm, bis, [:a, :σ, :ω])
+    @test lou_u.status == :ok
+    @test lou_u.A ≈ D * A * D
 
     # Fits with default settings: Louis SEs vs exact-marginal Wald SEs at the same estimate.
     se_exact(r) = sqrt.(diag(inv(ForwardDiff.hessian(negll, collect(Tf(get_params(r; scale = :untransformed)))))))
     se(u) = sqrt.(diag(get_uq_vcov(u; scale = :transformed)))
-    fit(meth) = fit_model(dm, meth; rng = Random.Xoshiro(2), serialization = ser)
+    fit(meth; kw...) = fit_model(dm, meth; rng = Random.Xoshiro(2), serialization = ser, kw...)
     for (on, off) in (
             (NoLimits.SAEM(; progress = false), NoLimits.SAEM(; progress = false, louis = false)),
             (NoLimits.MCEM(; progress = false, louis = :posterior), NoLimits.MCEM(; progress = false, louis = false)),
@@ -992,6 +998,20 @@ end
         @test all(isfinite, get_uq_vcov(us))
         @test get_uq_diagnostics(compute_uq(r0; serialization = ser)).approximation_method == :focei
     end
+
+    # Penalty: the marginal information alone is indefinite at this estimate; the tests apply
+    # to it plus the penalty Hessian, the matrix compute_uq inverts (#584).
+    λ = 100.0
+    r_pen = fit(NoLimits.MCEM(; progress = false); penalty = (; a = λ))
+    x_pen = collect(Tf(get_params(r_pen; scale = :untransformed)))
+    @test !isposdef(Symmetric(ForwardDiff.hessian(negll, x_pen)))
+    u_pen = compute_uq(r_pen; serialization = ser)
+    @test get_uq_diagnostics(u_pen).approximation_method == :louis
+    H_pen = ForwardDiff.hessian(x -> negll(x) + λ * x[1]^2, x_pen)
+    @test all(isapprox.(se(u_pen), sqrt.(diag(inv(H_pen))); rtol = 0.2))
+    # compute_uq tests the matrix again: without the penalty it is indefinite here
+    u_nopen = @test_logs (:warn, r"Louis information unavailable") match_mode = :any compute_uq(r_pen; penalty = NamedTuple(), serialization = ser)
+    @test get_uq_diagnostics(u_nopen).approximation_method == :focei
 
     # louis = :online: a fit that never reaches the decreasing-step
     # phase stores no information, and compute_uq falls back with a warning.

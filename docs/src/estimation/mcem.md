@@ -426,7 +426,7 @@ With `louis = :posterior` (the default) or `louis = :online` the fit stores the 
 - `:posterior` (the default) draws `louis_draws` (500 by default) fresh samples per batch at the estimate, continuing copies of the final chains in one call of the E-step sampler per batch, with forked per-batch random-number generators.
 - `false` stores nothing; Wald UQ uses the marginal Hessian.
 
-The estimates are bitwise identical for every value of `louis`. If the estimated information is not positive definite or its condition number exceeds 10¹², for example when an estimated random-effect standard deviation is close to zero, it is not used: `compute_uq` warns and falls back to the marginal Hessian.
+The estimates are bitwise identical for every value of `louis`. If the estimated information, with the Hessian of the fit's `penalty` and `extra_objective` terms added, is not positive definite or its condition number after scaling to unit diagonal exceeds 10¹², for example when an estimated random-effect standard deviation is close to zero, it is not used: `compute_uq` warns and falls back to the marginal Hessian.
 
 ## Likelihood Weights
 

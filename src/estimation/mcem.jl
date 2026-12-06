@@ -2410,7 +2410,10 @@ function _fit_model(
             bi -> eachcol(smp_l[bi]), bi -> ws_l === nothing ? nothing : ws_l[bi],
             serialization
         )
-        _louis_finish(louis_st, dm, batch_infos, _flat_names_for_free(fe, free_names))
+        _louis_finish(
+            louis_st, dm, batch_infos, _flat_names_for_free(fe, free_names);
+            check = isempty(keys(penalty)) && extra_objective === nothing
+        )
     end
 
     mstep_mode = closed_form_used ? (numeric_mstep_used ? :hybrid : :closed_form_only) :

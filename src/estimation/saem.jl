@@ -5263,6 +5263,7 @@ function _fit_model(
     θ_hat_u = inv_transform(θ_hat_t)
 
     louis_coords = _flat_names_for_free(fe, louis_names)
+    louis_check = isempty(keys(penalty)) && extra_objective === nothing
     louis_note = if louis_st === nothing
         _louis_note(louis_status)
     elseif method.saem.louis === :posterior
@@ -5273,9 +5274,9 @@ function _fit_model(
             last_chain_params, effective_n_chains, serialization,
             method.saem.louis_draws, length(diag.Q_hist)
         )
-        _louis_finish(louis_st, dm, batch_infos, louis_coords)
+        _louis_finish(louis_st, dm, batch_infos, louis_coords; check = louis_check)
     else
-        _louis_finish(louis_st, dm, batch_infos, louis_coords; min_n = _LOUIS_MIN_ITERS)
+        _louis_finish(louis_st, dm, batch_infos, louis_coords; min_n = _LOUIS_MIN_ITERS, check = louis_check)
     end
 
     closed_form_used = closed_form_builtin_used || closed_form_custom_used
