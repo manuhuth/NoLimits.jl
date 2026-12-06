@@ -17,13 +17,13 @@ struct REConstantsCache{M, S, V, O}
 end
 function _normalize_constants_re(
         dm::DataModel, constants_re::NamedTuple;
-        strict::Bool = true
+        strict::Bool = true, label::AbstractString = "constants_re"
     )
     isempty(constants_re) && return NamedTuple()
     re_names = get_re_names(dm.model.random.random)
     for k in keys(constants_re)
         k in re_names ||
-            error("Unknown random effect $(k) in constants_re. Random effects of this model: $(join(re_names, ", ")).")
+            error("Unknown random effect $(k) in $(label). Random effects of this model: $(join(re_names, ", ")).")
     end
     isempty(re_names) && return NamedTuple()
     values = dm.re_group_info.values
@@ -39,14 +39,14 @@ function _normalize_constants_re(
         elseif spec isa Pair
             spec = NamedTuple((spec,))
         else
-            error("constants_re for $(re) must be a NamedTuple of level => value.")
+            error("$(label) for $(re) must be a NamedTuple of level => value.")
         end
         vals = getfield(values, re)
         dict = Dict{Any, Any}()
         col = getfield(get_re_groups(dm.model.random.random), re)
         for (k, v) in Base.pairs(spec)
             (v isa Number || v isa AbstractArray{<:Number}) && !all(isfinite, v) &&
-                error("constants_re for $(re) level $(k) must be finite; got $(v).")
+                error("$(label) for $(re) level $(k) must be finite; got $(v).")
             matched = false
             for gv in vals
                 if gv == k ||
@@ -61,8 +61,8 @@ function _normalize_constants_re(
             # skips a level this data lacks; the constant simply has nothing to pin.
             if !matched
                 strict &&
-                    error("constants_re for $(re) includes level $(k) not found in column $(col). The value must be present in that column.")
-                @warn "constants_re for $(re) includes level $(k), which is absent from column $(col); ignoring it." maxlog = 1
+                    error("$(label) for $(re) includes level $(k) not found in column $(col). The value must be present in that column.")
+                @warn "$(label) for $(re) includes level $(k), which is absent from column $(col); ignoring it." maxlog = 1
             end
         end
         push!(pairs, re => dict)

@@ -95,7 +95,8 @@ get_mean_obs_loglikelihood(r::CVResult) = r.mean_obs_loglikelihood
 """
     get_n_scored_obs(cv_res::CVResult) -> Int
 
-Return the number of held-out observations with a finite log-likelihood across all folds.
+Return the number of held-out observations that were scored across all folds: every
+score that is not `NaN`, so a score of `-Inf` counts.
 """
 get_n_scored_obs(r::CVResult) = r.n_scored_obs
 

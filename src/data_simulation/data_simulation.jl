@@ -253,10 +253,18 @@ function _simulate_obs_rows!(
             if val isa Number && (isnan(val) || isinf(val))
                 _warn_bad_value(dm, row, col, dist, val)
             end
+            !replace_missings && _is_hmm_dist(dist) && (val = _keep_missing_components(val, check_df[row, col]))
             store(col, i, row, val)
         end
     end
     return nothing
+end
+
+# The likelihood of a multivariate HMM marginalises over missing components (#575).
+function _keep_missing_components(val, cell)
+    (val isa AbstractVector && cell isa AbstractVector && length(val) == length(cell) && any(ismissing, cell)) ||
+        return val
+    return Union{Missing, eltype(val)}[ismissing(c) ? missing : v for (v, c) in zip(val, cell)]
 end
 
 function _simulate_individual!(
@@ -278,7 +286,7 @@ function _sim_mean(dist, col::Symbol)
         return dist isa Distributions.MultivariateDistribution ? _re_mean(dist) : mean(dist)
     catch err
         err isa MethodError || rethrow()
-        error("simulate_data(noise = false): outcome $(col) has a $(nameof(typeof(dist))) distribution, which defines no mean.")
+        error("simulate_data(noise = false): outcome $(col) has a $(nameof(typeof(dist))) distribution, for which no `mean` method is available.")
     end
 end
 
@@ -357,7 +365,14 @@ function _supplied_random_effects(dm::DataModel, src::AbstractDataFrame, drawn)
 end
 
 function _supplied_random_effects(dm::DataModel, src::Union{NamedTuple, AbstractDict}, drawn)
-    spec = _normalize_constants_re(dm, _as_namedtuple(src))
+    nt = _as_namedtuple(src)
+    groups = get_re_groups(get_random(get_model(dm)))
+    for (re, v) in Base.pairs(nt)
+        (v isa AbstractDataFrame && haskey(drawn, re)) || continue
+        cols = vcat(getfield(groups, re), flatten_re_names(re, drawn[re][1]))
+        error("random_effects for $(re) is a DataFrame, such as an entry of get_random_effects. Pass one DataFrame with the columns $(join(cols, ", ")) for all random effects, or a NamedTuple of level => value per random effect.")
+    end
+    spec = _normalize_constants_re(dm, nt; label = "random_effects")
     levels = get_re_group_info(dm).values
     out = Dict{Symbol, Vector{Any}}()
     for (re, vals) in drawn
@@ -402,11 +417,13 @@ function _attach_random_effects!(df::DataFrame, dm::DataModel, re_samples)
             end
         end
         for (j, name) in enumerate(flat_names)
-            df[!, name] = flat_vals[j]
+            df[!, name] = identity.(flat_vals[j])
         end
     end
     return nothing
 end
+
+_n_missing_entries(x) = ismissing(x) ? 1 : x isa AbstractVector ? count(ismissing, x) : 0
 
 # Integer, Float32 or all-missing outcome columns cannot hold continuous draws.
 function _widen_sim_cols!(df::DataFrame, cols)
@@ -470,7 +487,8 @@ are left unchanged.
 # Keyword Arguments
 - `rng::AbstractRNG = Random.default_rng()`: random-number generator.
 - `replace_missings::Bool = false`: if `true`, fill `missing` observation entries with
-  simulated values; otherwise leave them as `missing`.
+  simulated values; otherwise leave them as `missing`. For multivariate HMM outcomes this
+  also applies to the missing components of a partially observed vector.
 - `serialization::SciMLBase.EnsembleAlgorithm = EnsembleSerial()`: parallelisation
   strategy (e.g. `EnsembleThreads()`). The `serialization` stored in the `DataModel` is
   not read here; [`simulate_data_model`](@ref) uses it as its default.
@@ -486,8 +504,10 @@ are left unchanged.
   the call without `random_effects` and the same `rng` seed.
 - `noise::Bool = true`: if `false`, each observation is the mean of its observation
   distribution at the given parameters and random effects, and `rng` is used only for
-  random effects. For censored outcomes this is the mean of the censored distribution
-  (including the mass at the bounds). For HMM and observed-states Markov outcomes it is the
+  random effects. For censored outcomes whose base distribution has a censored `mean`
+  method in Distributions.jl (e.g. `Normal`, `Exponential`, `Uniform`) this is the mean of
+  the censored distribution (including the mass at the bounds); other censored and
+  truncated outcomes throw. For HMM and observed-states Markov outcomes it is the
   mean over the hidden-state path: the state probabilities are propagated from row to row
   instead of a sampled state. An outcome whose distribution has no `mean` method
   (including coarsed Markov outcomes) throws; a mean that is `NaN` or infinite (e.g.
@@ -537,9 +557,9 @@ function simulate_data(
     # With the default `replace_missings=false` a frame whose outcomes were mostly
     # `missing` comes back looking simulated but is not (#212).
     if !replace_missings
-        skipped = sum(c -> count(ismissing, df[!, c]), get_obs_cols(dm); init = 0)
+        skipped = sum(c -> sum(_n_missing_entries, df[!, c]; init = 0), get_obs_cols(dm); init = 0)
         skipped > 0 &&
-            @info "simulate_data left $(skipped) missing observation entries untouched (replace_missings=false). Pass replace_missings=true to simulate them."
+            @info "simulate_data left $(skipped) missing observation entries (cells or vector components) untouched (replace_missings=false). Pass replace_missings=true to simulate them."
     end
     return df
 end

@@ -355,6 +355,18 @@ end
     dm = DataModel(model, df; primary_id = :ID, time_col = :t)
     θ = get_θ0_untransformed(dm.model.fixed.fixed)
     ll = NoLimits.loglikelihood(dm, θ, ComponentArray())
+
+    # simulate_data keeps the missing components of partially observed cells (#575).
+    df_p = DataFrame(ID = [1, 1, 1], t = [0.0, 1.0, 2.0], y = Any[[0.1, missing], missing, [missing, -0.9]])
+    dm_p = DataModel(model, df_p; primary_id = :ID, time_col = :t)
+    pattern(y) = [c === missing ? missing : ismissing.(c) for c in y]
+    for sim in (simulate_data(dm_p; rng = MersenneTwister(1)), simulate_data(dm_p; noise = false))
+        @test isequal(pattern(sim.y), pattern(df_p.y))
+        @test !ismissing(sim.y[1][1]) && sim.y[1][1] != 0.1
+        dm_s = DataModel(model, sim; primary_id = :ID, time_col = :t)
+        @test isfinite(NoLimits.loglikelihood(dm_s, θ, ComponentArray()))
+    end
+    @test all(c -> c isa AbstractVector && !any(ismissing, c), simulate_data(dm_p; replace_missings = true).y)
 end
 
 @testset "MVDiscreteTimeHMM: loglikelihood uses recursive filtering" begin
