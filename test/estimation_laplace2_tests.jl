@@ -1730,6 +1730,8 @@ end
     @test laplace_marginal(ctx, θ0) ≈ laplace_marginal(dm, θ0) rtol = 1.0e-12
     @test laplace_marginal(ctx, θ0) ≈ ex0 atol = 1.0e-6
     infos, cc = get_batch_infos(ctx), ctx.const_cache
+    @test (@inferred laplace_marginal(dm, θ0, infos[1], modes[1]; const_cache = cc)) isa Float64   # #591
+    @test (@inferred Nothing empirical_bayes_covariance(dm, θ0, infos[1], modes[1]; const_cache = cc)) isa Matrix{Float64}
     for e in (nextfloat(0.0), 0.0, 1.0e-17, -1.0e-17)
         bs = [on_edge[i] ? [e] : modes[i] for i in eachindex(modes)]
         @test sum(laplace_marginal(ctx, i, θ0, bs[i]) for i in eachindex(bs)) ≈ ex0 atol = 1.0e-6

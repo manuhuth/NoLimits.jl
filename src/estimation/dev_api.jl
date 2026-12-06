@@ -465,12 +465,13 @@ end
 # Natural-layout modes at θ_re, one per batch of `infos`. Modes on a support edge are solved as
 # the Laplace/FOCEI objective does (#525).
 function _dev_bstars(dm::DataModel, infos, θ_re::ComponentArray, constants_re, cache, ebe_options, rng, rescue)
-    ebe_cache = _init_laplace_eval_cache(length(infos), eltype(θ_re))
+    T = eltype(θ_re)
+    ebe_cache = _init_laplace_eval_cache(length(infos), T)
     ebe_cache.edge = _edge_possible(dm)
     bstars, _ = _compute_bstars(
         dm, θ_re, constants_re, cache, ebe_options, rng; rescue = rescue, ebe_cache = ebe_cache
     )
-    return bstars
+    return bstars::Vector{Vector{T}}
 end
 
 # Modes + aligned batch structure at natural-scale θ. Batch order matches a fresh
@@ -545,7 +546,8 @@ function empirical_bayes_covariance(
         max_tries::Int = 6, adaptive::Bool = false, scale_factor = 0.0
     )
     _dev_check_b(:empirical_bayes_covariance, batch, b_star)
-    get_batch_re_dim(batch) == 0 && return zeros(eltype(θ), 0, 0)
+    T = promote_type(Float64, eltype(θ), eltype(b_star))
+    get_batch_re_dim(batch) == 0 && return zeros(T, 0, 0)
     c = _dev_ll_cache(dm, cache, curvature)
     θ_re = symmetrize_psd_parameters(θ, get_fixed(get_model(dm)))
     b_star = _dev_edge_mode(:empirical_bayes_covariance, dm, batch, θ_re, b_star, c)
@@ -556,7 +558,7 @@ function empirical_bayes_covariance(
         scale_factor = scale_factor, hmode = curvature
     )
     (chol === nothing || chol.info != 0) && return nothing
-    return Matrix(inv(chol))
+    return convert(Matrix{T}, Matrix(inv(chol)))::Matrix{T}
 end
 
 function empirical_bayes_covariance(
@@ -623,6 +625,7 @@ function _laplace_marginal_batch(
         curvature::AbstractCurvature = ExactHessianCurvature(), jitter = 1.0e-6,
         max_tries::Int = 6, adaptive::Bool = false, scale_factor = 0.0
     )
+    T = promote_type(Float64, eltype(θ), eltype(b_star))
     c = _dev_ll_cache(dm, cache, curvature)
     batch, b_star = _dev_chart(:laplace_marginal, dm, batch, b_star)
     r = _edge_possible(dm) ? _edge_obj_term(
@@ -630,7 +633,7 @@ function _laplace_marginal_batch(
             hessian = (; jitter, max_tries, growth = 10.0, adaptive, scale_factor),
             hmode = curvature
         ) : nothing
-    logf, logdet_negH = if r === nothing
+    lf, ld = if r === nothing
         lf = _laplace_logf_batch(dm, batch, θ, b_star, const_cache, c)
         ld, _, _ = _laplace_logdet_negH(
             dm, batch, θ, b_star, const_cache, c, nothing, 1;
@@ -641,12 +644,14 @@ function _laplace_marginal_batch(
     else
         (r.logf, r.logdet)
     end
+    logf = convert(T, lf)::T
+    logdet_negH = convert(T, ld)::T
     # `_laplace_logdet_negH` already returns Inf for a degenerate or non-factorizable -H,
     # which makes the result -Inf; warn here (a reporting path) rather than in the hot loop.
     if isinf(logdet_negH)
         @warn "laplace_marginal: the Laplace expansion is invalid at b* (-H degenerate or " *
             "not factorizable; b* may not be a true mode). Returning -Inf."
-        return convert(typeof(logf), -Inf)
+        return convert(T, -Inf)
     end
     n_b = get_batch_re_dim(batch)
     return logf + (n_b / 2) * log(2 * pi) - logdet_negH / 2
@@ -1772,11 +1777,12 @@ function _mcem_dev_sweep(qf, dm::DataModel, θ::ComponentArray, free_names::Vect
     scale = _dev_check_scale(scale)
     fe = get_fixed(get_model(dm))
     θ_re = symmetrize_psd_parameters(θ, fe)
+    T = eltype(θ_re)
     if scale === :untransformed
         tmpl = collect(ComponentArrays.getdata(θ_re))
         axs_full = getaxes(θ_re)
         θ_free = ComponentArray(NamedTuple{Tuple(free_names)}(Tuple(getproperty(θ_re, n) for n in free_names)))
-        isempty(free_names) && return (qf(θ_re), θ_free)
+        isempty(free_names) && return (convert(T, qf(θ_re))::T, θ_free)
         axs_free = getaxes(θ_free)
         x0 = collect(ComponentArrays.getdata(θ_free))
         g = _MCEMFreeObjNatural(qf, tmpl, axs_full, free_names, axs_free)
@@ -1785,13 +1791,13 @@ function _mcem_dev_sweep(qf, dm::DataModel, θ::ComponentArray, free_names::Vect
         tmpl = collect(ComponentArrays.getdata(θt_full))
         axs_full = getaxes(θt_full)
         θt_free = ComponentArray(NamedTuple{Tuple(free_names)}(Tuple(getproperty(θt_full, n) for n in free_names)))
-        isempty(free_names) && return (qf(θ_re), θt_free)
+        isempty(free_names) && return (convert(T, qf(θ_re))::T, θt_free)
         axs_free = getaxes(θt_free)
         x0 = collect(ComponentArrays.getdata(θt_free))
         g = _MCEMFreeObjTransformed(qf, get_inverse_transform(fe), tmpl, axs_full, free_names, axs_free)
     end
     res = ForwardDiff.gradient!(_DiffResults.GradientResult(x0), g, x0)
-    return (_DiffResults.value(res), ComponentArray(_DiffResults.gradient(res), axs_free))
+    return (_DiffResults.value(res)::T, ComponentArray(_DiffResults.gradient(res)::Vector{T}, axs_free))
 end
 
 """

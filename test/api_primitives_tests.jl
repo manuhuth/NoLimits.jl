@@ -236,6 +236,18 @@ end
         @test (@inferred NoLimits._ghq_batch_ll(dm, batch, θ, cc, cache, 2)) isa Float64
         @test (@inferred NoLimits.ghq_marginal(dm, θ; level = 2)) isa Float64
         @test (@inferred NoLimits.laplace_marginal(dm, θ)) isa Float64
+        @test (@inferred NoLimits.laplace_marginal(dm, θ, batch, b; const_cache = cc, cache = cache)) isa Float64
+        @test (@inferred Nothing NoLimits.empirical_bayes_covariance(dm, θ, batch, b; const_cache = cc, cache = cache)) isa Matrix{Float64}
+        @test (@inferred NoLimits.empirical_bayes(dm, θ)) isa Vector{Vector{Float64}}
+        ctx = build_fit_context(dm)
+        @test (@inferred empirical_bayes(ctx, θ)) isa Vector{Vector{Float64}}
+        @test (@inferred laplace_marginal(ctx, θ)) === NoLimits.laplace_marginal(dm, θ)
+        @test (@inferred ghq_marginal(ctx, θ; level = 2)) === NoLimits.ghq_marginal(dm, θ; level = 2)
+        # the gradient's axes depend on `free_names`, so only the value and the data are concrete
+        dr = NoLimits.sample_random_effect_draws(dm, θ; n_samples = 5, rng = Random.MersenneTwister(4))
+        q_value(part) = NoLimits.mcem_q_objective_and_gradient(dm, θ, dr; part)[1]
+        @test (@inferred q_value(:q1)) isa Float64
+        @test (@inferred q_value(:q2)) isa Float64
         # ∇²_b: pure cover -> bit-identical, symmetric
         H = NoLimits.complete_data_loglikelihood_hessian(
             dm, batch, θ, b; const_cache = cc, cache = cache
