@@ -334,6 +334,9 @@ function _formulas_rewrite_all(ex, fun_syms::Set{Symbol})
     end
 end
 
+# Built through `_outcome_dist` so a Dual probability is range-checked on its primal value.
+const _PROB_CHECKED_DISTS = (:Bernoulli, :Binomial, :Geometric, :NegativeBinomial, :Categorical)
+
 function _formulas_rewrite_calls(ex, helper_syms::Set{Symbol}, model_fun_syms::Set{Symbol})
     ex isa Expr || return ex
     if ex.head == :call
@@ -349,6 +352,15 @@ function _formulas_rewrite_calls(ex, helper_syms::Set{Symbol}, model_fun_syms::S
         elseif f isa Symbol && f in model_fun_syms
             return Expr(
                 :call, Expr(:., :model_funs, QuoteNode(f)),
+                map(
+                    arg -> _formulas_rewrite_calls(arg, helper_syms, model_fun_syms),
+                    ex.args[2:end]
+                )...
+            )
+        elseif f isa Symbol && f in _PROB_CHECKED_DISTS &&
+                !any(a -> a isa Expr && a.head in (:parameters, :kw), ex.args)
+            return Expr(
+                :call, :_outcome_dist, f,
                 map(
                     arg -> _formulas_rewrite_calls(arg, helper_syms, model_fun_syms),
                     ex.args[2:end]
@@ -437,14 +449,20 @@ function _formulas_crossing_spec(name::Symbol, rhs)
     kind = rhs.args[1] === :crossing_rootval ? :rootval : :time
     tmax = :nothing
     pos = Any[]
+    fname = rhs.args[1]
+    function _kw!(kw)
+        (kw isa Expr && kw.head in (:kw, :(=)) && kw.args[1] isa Symbol) ||
+            error("$(fname): keyword arguments must be written `tmax = T`; got `$(kw)`.")
+        kw.args[1] === :tmax ||
+            error("$(fname): unknown keyword `$(kw.args[1])`; the only accepted keyword is `tmax`.")
+        tmax === :nothing || error("$(fname): keyword `tmax` given more than once.")
+        return tmax = kw.args[2]
+    end
     for a in rhs.args[2:end]
         if a isa Expr && a.head == :parameters
-            for kw in a.args
-                (kw isa Expr && kw.head == :kw && kw.args[1] === :tmax) &&
-                    (tmax = kw.args[2])
-            end
+            foreach(_kw!, a.args)
         elseif a isa Expr && a.head == :kw && a.args[1] === :tmax
-            tmax = a.args[2]
+            _kw!(a)
         else
             push!(pos, a)
         end
@@ -536,6 +554,16 @@ function _formulas_build_formulas_expr(
         if _formulas_state_used_bare.(all_exprs, s) |> any
             error("State or derived signal $(s) must be called as $(s)(t) in @formulas.")
         end
+    end
+
+    # `ξ` is not a time symbol in @formulas: it binds only when the model declares a name ξ,
+    # otherwise it fails with UndefVarError at the first evaluation.
+    if :ξ in var_syms && !(
+            :ξ in fixed_names || :ξ in re_names || :ξ in prede_names ||
+                :ξ in const_cov_names || :ξ in varying_cov_names || :ξ in helper_names ||
+                :ξ in model_fun_names
+        )
+        error("`ξ` is used in @formulas but the model declares no name ξ; it is not a time symbol there. Use `t`, e.g. `x(t)`.")
     end
 
     # Also recognize S(vc) as a state-time call when vc is a varying covariate.

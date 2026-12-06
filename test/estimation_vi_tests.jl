@@ -42,6 +42,36 @@ using Random
     @test a50 > a0 + 10
 end
 
+@testset "VI names array blocks of internal length 1 with an index (#560)" begin
+    model = @Model begin
+        @fixedEffects begin
+            w = RealVector([0.0]; prior = [Normal(0.0, 2.0)])
+            Ω = RealLiePSDMatrix(
+                [1.0 0.0; 0.0 2.0]; blocks = [1, 2], fix_eigenvalues = [1], calculate_se = true,
+                prior = InverseWishart(5.0, 2.0 .* [1.0 0.0; 0.0 2.0])
+            )
+            V = RealPSDMatrix(reshape([0.3], 1, 1); prior = InverseWishart(4.0, reshape([0.5], 1, 1)))
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @formulas begin
+            y ~ Normal(w[1] * t + 0.01 * Ω[2, 2], sqrt(V[1, 1]))
+        end
+    end
+    df = DataFrame(ID = repeat(1:6, inner = 4), t = repeat(collect(1.0:4.0), 6))
+    df.y = 0.7 .* df.t .+ 0.4 .* randn(Random.Xoshiro(17), nrow(df))
+    dm = DataModel(model, df; primary_id = :ID, time_col = :t)
+    res = fit_model(dm, NoLimits.VI(; turing_kwargs = (max_iter = 200, progress = false)); rng = Random.Xoshiro(1))
+    @test string.(NoLimits.get_result(res).coord_names) == ["w[1]", "Ω[1]", "V[1,1]"]
+    θ = NoLimits.get_params(res; scale = :untransformed)
+    @test θ.w isa AbstractVector && length(θ.w) == 1
+    @test θ.Ω isa AbstractMatrix && size(θ.Ω) == (2, 2) && θ.Ω[1, 2] == 0
+    @test θ.V isa AbstractMatrix && size(θ.V) == (1, 1)
+    uq = compute_uq(res; method = :chain, mcmc_draws = 50, rng = Random.Xoshiro(2))
+    @test all(isfinite, NoLimits.get_uq_estimates(uq; as_component = false))
+end
+
 @testset "VI convergence flag and turing_kwargs typos (#495)" begin
     _TuringExt = Base.get_extension(NoLimits, :NoLimitsTuringExt)
     rng = Random.Xoshiro(1)

@@ -122,6 +122,29 @@ end
 end
 _is_monotone_scalar_kind(::Logit) = true
 
+# Kinds for natural-scale summaries. An eigenvalue slot of a structured RealLiePSDMatrix
+# that is the only dimension of its block is the diagonal entry, exactly `exp` of its own
+# coordinate, so it is a `:log` coordinate here. Slots of larger blocks are recomputed
+# through `eigen` (ordered eigenvalues, rotation modulo π) and have no such map.
+function _natural_kinds_for_free(fe::FixedEffects, free_names::Vector{Symbol})
+    kinds = _flat_transform_kinds_for_free(fe, free_names)
+    spec_map = _spec_map(fe)
+    θt = get_θ0_transformed(fe)
+    pos = 0
+    for name in free_names
+        spec = spec_map[name]
+        lay = spec.lie
+        if spec.kind === :lie && lay !== nothing
+            for (k, idx) in enumerate(lay.free_idx)
+                idx <= lay.n && count(==(lay.blocks[idx]), lay.blocks) == 1 &&
+                    (kinds[pos + k] = :log)
+            end
+        end
+        pos += length(getproperty(θt, name))
+    end
+    return kinds
+end
+
 # Exact natural-scale variances where they exist: identity copies the transformed one,
 # `:log` uses the lognormal closed form. Rows/columns are rescaled by the same factor so
 # the drawn correlations - and with them PSD-ness - are preserved.
@@ -306,7 +329,7 @@ function _finalize_wald_uqresult(
     # endpoints to the natural scale exactly (quantiles are equivariant). `:identity`,
     # `:log` and `:logit` are all increasing, so the endpoints keep their order. Structured
     # blocks (cholesky/expm/lie/stickbreak/lograterows) have no per-coordinate map and stay
-    # draw-based.
+    # draw-based, except the `:log` slots of `_natural_kinds_for_free`.
     z = quantile(Normal(), 1.0 - (1.0 - level) / 2)
     se_t = [sqrt(max(Vt[i, i], 0.0)) for i in axes(Vt, 1)]
     intervals_t = UQIntervals(level, est_t .- z .* se_t, est_t .+ z .* se_t)
@@ -481,8 +504,7 @@ function _compute_uq_wald_no_re(
 
     free_flat_names = _flat_names_for_free(fe, free_names)
     active_names = free_flat_names[active_idx]
-    free_flat_kinds = _flat_transform_kinds_for_free(fe, free_names)
-    active_kinds = free_flat_kinds[active_idx]
+    active_kinds = _natural_kinds_for_free(fe, free_names)[active_idx]
 
     θ_hat_u = get_params(res; scale = :untransformed)
     transform = get_transform(fe)
@@ -670,8 +692,7 @@ function _compute_uq_wald_re(
 
     free_flat_names = _flat_names_for_free(fe, free_names)
     active_names = free_flat_names[active_idx]
-    free_flat_kinds = _flat_transform_kinds_for_free(fe, free_names)
-    active_kinds = free_flat_kinds[active_idx]
+    active_kinds = _natural_kinds_for_free(fe, free_names)[active_idx]
 
     θ_hat_u = get_params(res; scale = :untransformed)
     transform = get_transform(fe)
@@ -716,9 +737,8 @@ function _compute_uq_wald_re(
         res, source_method, re_approx, re_approx_method, constants, constants_re,
         free_flat_names
     )
-    if lou !== nothing
-        weighted = _has_likelihood_weights(dm)
-        A = lou.A[active_idx, active_idx]
+    A = lou === nothing ? nothing : lou.A[active_idx, active_idx]
+    if A !== nothing
         # deterministic terms of the Wald objective (no priors there)
         if use_penalty || extra_use !== nothing
             A = A .+ ForwardDiff.hessian(
@@ -731,6 +751,15 @@ function _compute_uq_wald_re(
         end
         all(isfinite, A) ||
             error("Wald covariance unavailable: the stored Louis information is not finite.")
+        # the fit tests A alone, and only without penalty and extra_objective (#584)
+        lou_status = _louis_check(A)
+        if lou_status !== :ok
+            @warn "Louis information unavailable for this fit ($(lou_status)); Wald UQ uses the FOCEI/Laplace marginal Hessian instead." status = lou_status
+            A = nothing
+        end
+    end
+    if A !== nothing
+        weighted = _has_likelihood_weights(dm)
         meat_diag = NamedTuple()
         Vt_raw = if vcov == :hessian
             _wald_bread(0.5 .* (A .+ A'), pseudo_inverse, active_names)

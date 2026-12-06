@@ -150,7 +150,7 @@ bounds behave identically. Of the Hessian options, `FOCEI` takes only the jitter
 Laplace-only keywords `nan_recovery`, `use_trace_logdet_grad`, `use_hutchinson` and
 `hutchinson_n` are not accepted. The only addition is `interaction::Bool=true`. See the
 [Laplace](laplace.md) page for the shared option groups, and the [`FOCEI`](@ref) API entry
-for the complete keyword list. As for `Laplace`, `adtype` is accepted but not used: the outer
+for the complete keyword list. One difference: the check that restarts the inner multistart at a stationary point where the exact `-H` is not positive definite runs only for batches without a usable warm start. As for `Laplace`, `adtype` is accepted but not used: the outer
 gradient is analytic, so `FOCEI(; adtype = AutoFiniteDiff())` gives the same result as the default.
 
 As with `Laplace`, the **outer** fixed-effects optimizer defaults to

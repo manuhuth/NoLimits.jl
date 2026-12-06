@@ -322,6 +322,7 @@ function _ba_newton_solve(
         pctx = _safe_theta_ctx(dm, st.info, θ, cache)
     )
     curv = newton.curvature
+    exact = curv isa ExactHessianCurvature   # return the blocks for `_ba_mode_indefinite`
     ctxs = _ba_theta_ctxs(st, curv, dm, θ, const_cache, cache, pool, b0; pctx = pctx)
     gh(b) = _ba_grad_hess(st, curv, dm, θ, b, const_cache, cache, pool, ctxs)
     b = copy(b0)
@@ -331,7 +332,7 @@ function _ba_newton_solve(
     for _ in 1:(newton.maxiters)
         gn = maximum(abs, g)
         isfinite(gn) || return _NewtonSol(b, fval, Inf, false)
-        gn <= newton.g_abstol && return _NewtonSol(b, fval, gn, true)
+        gn <= newton.g_abstol && return _NewtonSol(b, fval, gn, true, exact ? Hs : nothing)
         F = _ba_factor_jittered(st, Hs)
         F === nothing && return _NewtonSol(b, fval, gn, false)
         Δ = _ba_solve(st, F, g)
@@ -341,7 +342,8 @@ function _ba_newton_solve(
         accepted = false
         Δmax = maximum(abs, Δ)
         while α >= newton.alpha_min
-            α * Δmax <= newton.x_abstol && return _NewtonSol(b, fval, gn, true)
+            α * Δmax <= newton.x_abstol &&
+                return _NewtonSol(b, fval, gn, true, exact ? Hs : nothing)
             b_try = b .+ α .* Δ
             if α == 1.0
                 f_try, g_try, H_try = gh(b_try)
@@ -349,7 +351,7 @@ function _ba_newton_solve(
                 # full step at the mode up to solver noise in log f (see `_newton_exact_loop`)
                 isfinite(f_try) && f_try >= fval - 1.0e-8 * (1 + abs(fval)) &&
                     gn_try <= newton.g_abstol &&
-                    return _NewtonSol(b_try, f_try, gn_try, true)
+                    return _NewtonSol(b_try, f_try, gn_try, true, exact ? H_try : nothing)
             else
                 f_try = _ba_logf(st, dm, θ, b_try, const_cache, cache, pool, ctxs)
             end
@@ -372,10 +374,13 @@ function _ba_newton_solve(
 end
 
 # `_laplace_mode_indefinite` on a structured batch: the exact per-individual blocks, tested
-# by the block factorization, so no dense Hessian is formed.
+# by the block factorization, so no dense Hessian is formed. `Hs`: exact blocks at `b` left
+# by `_ba_newton_solve`.
 function _ba_mode_indefinite(
-        st::_BAStructure, dm::DataModel, θ::ComponentArray, b, const_cache, cache, pool, pctx
+        st::_BAStructure, dm::DataModel, θ::ComponentArray, b, const_cache, cache, pool, pctx,
+        Hs = nothing
     )
+    Hs isa AbstractVector{<:AbstractMatrix} && return _ba_factor(st, Hs) === nothing
     curv = ExactHessianCurvature()
     Hs = try
         ctxs = _ba_theta_ctxs(st, curv, dm, θ, const_cache, cache, pool, b; pctx = pctx)
@@ -525,6 +530,16 @@ function _ba_optim_solve(
         end
         return H
     end
-    optf = OptimizationFunction(obj; grad = grad!, hess = hess!)
+    optf = if SciMLBase.requireshessian(optimizer)
+        # SecondOrder adtype silences OptimizationBase's per-solve warning (#587); `fg`
+        # and `hv` are supplied so no derivative is taken by AD over `obj`.
+        fg!(G, b, p) = (grad!(G, b, p); obj(b, p))
+        hv!(Hv, b, v, p) = mul!(Hv, hess!(similar(b, length(b), length(b)), b, p), v)
+        DI = Optimization.OptimizationBase.DifferentiationInterface
+        ad = Optimization.AutoForwardDiff()
+        OptimizationFunction(obj, DI.SecondOrder(ad, ad); grad = grad!, hess = hess!, fg = fg!, hv = hv!)
+    else
+        OptimizationFunction(obj; grad = grad!, hess = hess!)
+    end
     return solve(OptimizationProblem(optf, b0), optimizer; optim_kwargs...)
 end

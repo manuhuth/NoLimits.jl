@@ -66,6 +66,40 @@ end
         @test conv.n_adapt == 0
         @test conv.n_adapt_requested == n_adapt
     end
+
+    # Kept adaptation iterations are counted in chain rows: after `thinning`, below
+    # `discard_initial`, and for HMCDA, which adapts with its own count (#559).
+    _TuringExt = Base.get_extension(NoLimits, :NoLimitsTuringExt)
+    w = _TuringExt._mcmc_warmup_rows
+    @test w(NUTS(0.7), (thinning = 5, discard_adapt = false), 150, 120) == (requested = 150, rows = 30)
+    @test w(NUTS(0.7), (thinning = 5, discard_initial = 50), 150, 120).rows == 20
+    @test w(NUTS(0.7), (thinning = 5,), 150, 120).rows == 0
+    @test w(NUTS(0.7), (discard_initial = -1, discard_adapt = false), 50, 100).rows == 50
+    @test w(NUTS(0, 0.65), (discard_adapt = false,), 500, 100).rows == 0
+    @test w(NUTS(0.7), (discard_adapt = false, initial_state = 1), 50, 100).rows == 0
+    @test w(HMCDA(0.65, 0.3), (discard_adapt = false,), 0, 300) == (requested = 150, rows = 150)
+    @test w(HMCDA(100, 0.65, 0.3), (nadapts = 40, discard_adapt = false, thinning = 3), 0, 300).rows == 14
+    @test w(MH(), (discard_adapt = false,), 50, 100) == (requested = 0, rows = 0)
+    @test w(HMC(0.01, 5), (discard_adapt = false,), 50, 100).rows == 0
+
+    for (sampler, tk, rows) in (
+            (NUTS(0.75), (n_samples = 30, n_adapt = 40, thinning = 4, discard_adapt = false), 10),
+            (NUTS(0.75), (n_samples = 30, n_adapt = 40, thinning = 4, discard_initial = 20), 5),
+            (HMCDA(20, 0.65, 0.3), (n_samples = 30, discard_adapt = false), 20),
+        )
+        res = fit_model(
+            dm, NoLimits.MCMC(; sampler, turing_kwargs = merge(tk, (progress = false,)));
+            rng = MersenneTwister(4)
+        )
+        ch = NoLimits.get_chain(res)
+        n = NoLimits.get_diagnostics(res).convergence.n_adapt
+        @test n == rows
+        # the last row drawn with a step size still being adapted
+        ss = vec(Array(ch[:step_size]))
+        @test n <= findlast(x -> !isequal(x, ss[end]), ss) <= n + 1
+        a = vec(Array(ch[:a]))
+        @test NoLimits.get_params(res; scale = :untransformed).a ≈ mean(a[(n + 1):end])
+    end
 end
 
 @testset "MCMC basic (no RE)" begin
@@ -340,6 +374,48 @@ end
     @test_throws ArgumentError fit_model(
         dm, NoLimits.MCMC(; sampler = NUTS(5, 0.3), turing_kwargs = (n_samples = 1, n_adapt = 0))
     )
+end
+
+@testset "MCMC and VI check fit_model keywords; mcmc_refit names a bad source estimate (#563, #562)" begin
+    dm = fx_nore_prior_dm()
+    mh = NoLimits.MCMC(; sampler = MH(), turing_kwargs = (n_samples = 5, progress = false))
+    vi = NoLimits.VI(; turing_kwargs = (max_iter = 5, progress = false))
+    @test_throws r"unsupported keyword .n_samples. for MCMC.*turing_kwargs" fit_model(
+        dm, mh; n_samples = 5
+    )
+    @test_throws r"unsupported keyword .theta0_untransformed. for MCMC" fit_model(
+        dm, mh; theta0_untransformed = NoLimits.get_params(dm; scale = :untransformed)
+    )
+    @test_throws r"unsupported keyword .max_iter. for VI.*turing_kwargs" fit_model(
+        dm, vi; max_iter = 5
+    )
+    @test_throws r"MCMC does not support .constants_re." fit_model(
+        dm, mh; constants_re = (η = Dict(1 => 0.0),)
+    )
+    @test_throws r"VI does not support .constants_re." fit_model(
+        dm, vi; constants_re = (η = Dict(1 => 0.0),)
+    )
+    # empty constants_re stays accepted (mcmc_refit always passes it)
+    @test fit_model(dm, vi; constants_re = NamedTuple()) isa NoLimits.FitResult
+
+    # The refit start is the source estimate: an estimate outside (or on the edge of) the
+    # prior support is reported as such, not as a keyword the caller never passed.
+    th = NoLimits.get_params(dm; scale = :untransformed)
+    for σ in (-1.0, 0.0)
+        th.σ = σ
+        err = try
+            NoLimits._check_mcmc_refit_start(dm, th, [:a, :b, :σ])
+            nothing
+        catch e
+            e
+        end
+        @test err isa ArgumentError
+        msg = sprint(showerror, err)
+        @test occursin("source fit", msg) && occursin("σ = $(σ)", msg)
+        @test occursin("mcmc_fit_kwargs", msg)
+    end
+    th.σ = 0.3
+    @test NoLimits._check_mcmc_refit_start(dm, th, [:a, :b, :σ]) === nothing
 end
 
 @testset "MCMC accepts fixed effects named like the Turing model arguments (#467)" begin

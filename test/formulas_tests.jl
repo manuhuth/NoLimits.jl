@@ -377,6 +377,26 @@ end
     dm_xi = DataModel(m_xi, DataFrames.DataFrame(ID = [1, 1], t = [0.0, 1.0], y = [0.5, 0.5]); primary_id = :ID, time_col = :t)
     @test NoLimits.loglikelihood(dm_xi, get_θ0_untransformed(m_xi.fixed.fixed), ComponentArray()) ≈
         2 * logpdf(Normal(0.5, 1.0), 0.5)
+    # ξ is not a time symbol in a state call; without a declared ξ it is rejected at build.
+    @test_throws "declares no name ξ" mk(
+        quote
+            @fixedEffects begin
+                a = RealNumber(0.1)
+            end
+            @covariates begin
+                t = Covariate()
+            end
+            @DifferentialEquation begin
+                D(x1) ~ -a * x1
+            end
+            @initialDE begin
+                x1 = 1.0
+            end
+            @formulas begin
+                y ~ Normal(x1(ξ), 1.0)
+            end
+        end
+    )
     # Undefined symbol in @formulas / @randomEffects.
     @test_throws ErrorException mk(
         quote

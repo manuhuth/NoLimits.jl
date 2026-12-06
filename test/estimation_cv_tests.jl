@@ -1,4 +1,5 @@
 using Test
+using ComponentArrays
 using DataFrames
 using NoLimits
 using Distributions
@@ -369,6 +370,8 @@ end
     expected = 3 * (log(0.5) + log(0.9) + log(0.1))
     @test nrow(res.obs_scores) == nrow(df)
     @test isapprox(sum(res.obs_scores[!, :loglikelihood]), expected; atol = 1.0e-8)
+    # Predictive means given the same history: 1.5 at the start, then 1.1 after y = 1.
+    @test res.obs_scores[!, :predicted_mean] ≈ [t == 0.0 ? 1.5 : 1.1 for t in res.obs_scores[!, :time]]
 
     # Training keeps the held-out rows with their outcome missing, so the filter steps
     # through them instead of joining the remaining rows.
@@ -472,6 +475,18 @@ end
     @test nrow(out) == length(NoLimits.get_obs_rows(NoLimits.get_row_groups(dm))[1])
     @test all(==(-Inf), out[!, :loglikelihood])
     @test all(isnan, out[!, :loss])
+
+    # A numeric error of the formulas (here Normal with σ < 0) is scored like a failed
+    # solve: -Inf rows on the plug-in path, an empty frame (zero-probability draw) on the
+    # Monte Carlo path.
+    dm_re = DataModel(_make_re_model(), _make_df(); primary_id = :ID, time_col = :t)
+    cache = NoLimits.build_ll_cache(dm_re)
+    θbad = ComponentArray(a = 1.0, σ = -1.0)
+    η = ComponentArray(η = 0.0)
+    out = NoLimits._eval_individual_obs(dm_re, 1, θbad, η, cache, nothing; score_failed = true)
+    @test nrow(out) == 3
+    @test all(==(-Inf), out[!, :loglikelihood])
+    @test isempty(NoLimits._eval_individual_obs(dm_re, 1, θbad, η, cache, nothing))
 end
 
 # Zero-weight individuals are out of the objective and must not enter the EBE SD.

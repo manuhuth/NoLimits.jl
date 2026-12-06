@@ -323,6 +323,16 @@ end
             build_fit_context(dm), 0, θ, b
         )
         @test_throws "gradient scale must be" NoLimits.laplace_marginal_gradient(dm, θ; scale = "natural")
+        # #590: draws laid out without the pin were read row by row against the pinned layout
+        cre_s = (; η_site = Dict(:A => 0.3))
+        dr = NoLimits.sample_random_effect_draws(dm, θ; n_samples = 4, rng = Xoshiro(1))
+        @test_throws DimensionMismatch NoLimits.mcem_q_objective_and_gradient(dm, θ, dr; part = :q1, constants_re = cre_s)
+        @test_throws DimensionMismatch NoLimits.saem_sufficient_statistics(dm, θ, dr; constants_re = cre_s)
+        @test_throws DimensionMismatch NoLimits.mcem_q_objective_and_gradient(dm, θ, dr[1:(end - 1)]; part = :q1)
+        @test_throws ArgumentError NoLimits.mcem_q_objective_and_gradient(dm, θ, dr, length(infos) + 1; part = :q1)
+        @test_throws ArgumentError NoLimits.mcem_q_objective_and_gradient(dm, θ, dr; part = :q1, scale = :foo)
+        @test_throws ArgumentError NoLimits.saem_sufficient_statistics(dm, θ, dr, 0)
+        @test_throws DimensionMismatch NoLimits.empirical_bayes_covariance(dm, θ, fill(b, length(infos) + 1))
         @test NoLimits.laplace_marginal_gradient(dm, θ, batch, b; scale = "transformed", kw...)[2] ==
             NoLimits.laplace_marginal_gradient(dm, θ, batch, b; scale = :transformed, kw...)[2]
         for lev in (2.0, :fixed, 0, [3, 5], NamedTuple())
@@ -506,7 +516,7 @@ end
         _, gc = lmg(θc; scale = :transformed)
         @test maximum(abs, gc) < 1.0e-4
 
-        @test_throws ErrorException lmg(θ0; scale = :nonsense)
+        @test_throws ArgumentError lmg(θ0; scale = :nonsense)
     end
 
     # Issue #271: the method-dispatched joint value+gradient protocol. Each dispatch must
@@ -823,8 +833,8 @@ end
 
         # sampling-based methods have no deterministic θ-objective, and the scale is checked
         @test_throws ErrorException og(NoLimits.SAEM(; louis_draws = 50), dm, θ0)
-        @test_throws ErrorException og(NoLimits.Laplace(), dm, θ0; scale = :nonsense)
-        @test_throws ErrorException og(NoLimits.GHQuadrature(), dm, θ0; scale = :nonsense)
+        @test_throws ArgumentError og(NoLimits.Laplace(), dm, θ0; scale = :nonsense)
+        @test_throws ArgumentError og(NoLimits.GHQuadrature(), dm, θ0; scale = :nonsense)
 
         # MLE/MAP carry `fit_model`'s no-random-effects precondition, with its message
         for m in (NoLimits.MLE(), NoLimits.MAP())
@@ -846,7 +856,7 @@ end
         @test collect(gs2) == collect(gr)
         @test og(NoLimits.GHQuadrature(), dm, θ0; scale = "untransformed")[1] ==
             og(NoLimits.GHQuadrature(), dm, θ0; scale = :untransformed)[1]
-        @test_throws ErrorException og(NoLimits.Laplace(), dm, θ0; scale = "nonsense")
+        @test_throws ArgumentError og(NoLimits.Laplace(), dm, θ0; scale = "nonsense")
     end
 
     # Issue #116: per-individual quantities must key off identity, not row position, so
@@ -1302,6 +1312,26 @@ end
             converged = NoLimits.SciMLBase.successful_retcode(sol)
         )
         @test NoLimits.get_converged(res_conv) isa Bool
+
+        # #590: a level pinned in the context leaves an n_b = 0 batch with a 0×0 covariance,
+        # and build_fit_result keeps the pin for the post-fit accessors
+        ctxp = build_fit_context(dm; constants_re = (; η = Dict(1 => 0.25)))
+        mp = empirical_bayes(ctxp, θ̂)
+        covp = empirical_bayes_covariance(ctxp, θ̂, mp)
+        k0 = findfirst(isempty, mp)
+        @test k0 !== nothing && covp[k0] == zeros(0, 0)
+        @test isfinite(
+            sum(
+                complete_data_loglikelihood(ctxp, bi, θ̂, mp[bi]) +
+                    0.5 * tr(covp[bi] * complete_data_loglikelihood_hessian(ctxp, bi, θ̂, mp[bi]))
+                    for bi in eachindex(mp)
+            )
+        )
+        resp = build_fit_result(ctxp, APITestClosedFormEM(), θ̂; kind = :frequentist_re, objective = sol.objective)
+        rep = NoLimits.get_random_effects(dm, resp).η
+        @test rep[rep.ID .== 1, end][1] == 0.25
+        @test NoLimits.get_loglikelihood(resp) ≈
+            sum(conditional_loglikelihood(ctxp, bi, θ̂, mp[bi]) for bi in eachindex(mp)) rtol = 1.0e-8
     end
 
     # Issue #273: the gradient-bearing primitives get FitContext forms that reuse the

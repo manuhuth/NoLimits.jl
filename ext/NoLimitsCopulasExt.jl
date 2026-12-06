@@ -34,8 +34,8 @@ function NoLimits._fast_logpdf(d::SklarDist, y::AbstractVector{<:Real})
     hi = [_discrete_cdf(ms[i], y[i]) for i in eachindex(ms)]
     if !gauss2
         p = _cell_measure(C, lo, hi)
-        if C isa Copulas.ArchimedeanCopula{2} && _primal(p) < _CELL_QUAD_BELOW
-            lp = _archimedean2_cell_logmass(C.G, lo, hi)
+        if C isa Copulas.ArchimedeanCopula{2} && !(_primal(p) >= _CELL_QUAD_BELOW)
+            lp = _archimedean2_cell_logmass(C.G, _cell_bounds(ms[1], y[1], lo[1], hi[1]), _cell_bounds(ms[2], y[2], lo[2], hi[2]))
             (lp === nothing || !isfinite(_primal(lp))) || return lp
         end
         return log(p)
@@ -43,7 +43,9 @@ function NoLimits._fast_logpdf(d::SklarDist, y::AbstractVector{<:Real})
     r = C.Σ[1, 2]
     h0, h1, k0, k1 = _normquantile(lo[1]), _normquantile(hi[1]), _normquantile(lo[2]), _normquantile(hi[2])
     p = _bvncdf(h1, k1, r) - _bvncdf(h0, k1, r) - _bvncdf(h1, k0, r) + _bvncdf(h0, k0, r)
-    if _primal(p) < _CELL_QUAD_BELOW
+    if !(_primal(p) >= _CELL_QUAD_BELOW)
+        h0, h1 = _normbounds(_cell_bounds(ms[1], y[1], lo[1], hi[1]))
+        k0, k1 = _normbounds(_cell_bounds(ms[2], y[2], lo[2], hi[2]))
         lp = _gauss2_cell_logmass(h0, h1, k0, k1, r)
         (lp === nothing || !isfinite(_primal(lp))) || return lp
     end
@@ -51,8 +53,24 @@ function NoLimits._fast_logpdf(d::SklarDist, y::AbstractVector{<:Real})
 end
 
 # The four-term cell mass cancels to round-off once the cell mass is far below the corner
-# cdf values (#484 follow-up). Below this mass, the cell is integrated directly.
+# cdf values (#484 follow-up). Below this mass, or for a NaN mass (Dual quantiles of bounds
+# that round to 1), the cell is integrated directly.
 const _CELL_QUAD_BELOW = 1.0e-6
+
+# Cell of one margin in the coordinate the guarded evaluators work in: (up, x0, x1) with
+# (x0, x1] = (F(y - 1), F(y)], or for cells in the upper half up = true and the survival
+# values x0 = 1 - F(y - 1) > x1 = 1 - F(y), which stay resolved where F rounds to 1.
+function _cell_bounds(m, y, lo, hi)
+    if _primal(lo) > 0.5
+        s0, s1 = _discrete_ccdf(m, y - 1), _discrete_ccdf(m, y)
+        # The upper sum stops early at gaps or a second mode of the pmf: use it only where it
+        # matches the cdf to round-off.
+        abs(_primal(s0) + _primal(lo) - 1) <= 1.0e-12 && abs(_primal(s1) + _primal(hi) - 1) <= 1.0e-12 &&
+            return (true, s0, s1)
+    end
+    # Summed pmf values can exceed 1 by round-off, outside the domain of ϕ⁻¹.
+    return (false, lo, _primal(hi) > 1 ? one(hi) : hi)
+end
 
 _primal(x) = NoLimits._ct_hmm_primal(x)
 _finite_or_neg_inf(x) = isfinite(x) ? Float64(x) : -Inf
@@ -66,6 +84,7 @@ function _log_integral(g, lo, hi)
     n = 64
     L, U = Float64(_primal(lo)), Float64(_primal(hi))
     L < U || return nothing
+    hi_kept = true
     for _ in 1:12
         Δ = (U - L) / n
         gs = [_finite_or_neg_inf(_primal(g(L + (i - 0.5) * Δ))) for i in 1:n]
@@ -73,11 +92,14 @@ function _log_integral(g, lo, hi)
         gmax == -Inf && return nothing
         i1 = findfirst(>(gmax - 40), gs)
         i2 = findlast(>(gmax - 40), gs)
+        hi_kept &= i2 + 1 >= n
         L, U = L + max(i1 - 2, 0) * Δ, L + min(i2 + 1, n) * Δ
         i2 - i1 >= 8 && break
     end
     a = L == _primal(lo) ? lo : L
-    b = U == _primal(hi) ? hi : U
+    # A kept upper end is recomputed as L + n * Δ and equals `hi` only up to rounding, so
+    # it is recognised by the flag; it keeps the value U and takes the partials of `hi`.
+    b = hi_kept ? U + (hi - _primal(hi)) : U
     W, X = _BVN_W[3], _BVN_X[3]
     panels = 4
     hw = (b - a) / (2 * panels)
@@ -125,16 +147,17 @@ end
 
 # Archimedean cell mass = ∫_{u0}^{u1} ∂C/∂u(u, v1) - ∂C/∂u(u, v0) du with
 # ∂C/∂u(u, v) = ϕ'(ϕ⁻¹(u) + ϕ⁻¹(v)) / ϕ'(ϕ⁻¹(u)); v0 = 0 drops the second term.
+# With up = true the variable is s = 1 - u.
 struct _Arch2CellLogIntegrand{G, B1, B0}
     G::G
     b1::B1
     b0::B0
+    up::Bool
 end
 
-function (f::_Arch2CellLogIntegrand)(u)
-    a = Copulas.ϕ⁻¹(f.G, u)
-    num = _neg_dϕ(f.G, a + f.b1)
-    f.b0 === nothing || (num -= _neg_dϕ(f.G, a + f.b0))
+function (f::_Arch2CellLogIntegrand)(x)
+    a = f.up ? _ϕ⁻¹_1m(f.G, x) : Copulas.ϕ⁻¹(f.G, x)
+    num = f.b0 === nothing ? _neg_dϕ(f.G, a + f.b1) : _neg_dϕ_diff(f.G, a, f.b1, f.b0)
     den = _neg_dϕ(f.G, a)
     # A generator derivative can still overflow or lose its sign, so such nodes count as
     # empty and a cell without valid nodes falls back to the four-term mass.
@@ -150,8 +173,59 @@ _neg_dϕ(G::Copulas.JoeGenerator, t) = (-expm1(-t))^(1 / G.θ) / (G.θ * expm1(t
 function _neg_dϕ(G::Copulas.FrankGenerator, t)
     iszero(G.θ) && return exp(-t)
     e = exp(-t)
-    return -expm1(-G.θ) * e / (G.θ * (exp(-t - G.θ) - expm1(-t)))
+    return -expm1(-G.θ) * e / (G.θ * _frank_1mw(G.θ, t))
 end
+# 1 - w(t) with w(t) = -expm1(-θ) exp(-t), so that -ϕ'(t) = w / (θ (1 - w)).
+_frank_1mw(θ, t) = exp(-t - θ) - expm1(-t)
+
+# -ϕ'(a + b1) + ϕ'(a + b0) for b1 < b0. -ϕ' is nearly constant, so the two terms cancel, when
+# both cells lie near u = 1 (a, b small and ϕ'(0) finite) and for Frank with θ << 0. These
+# families get forms -ϕ'(t1) (1 - exp(Δ)), Δ = log(-ϕ'(t0)) - log(-ϕ'(t1)) computed from δ = b0 - b1.
+_neg_dϕ_diff(G, a, b1, b0) = _neg_dϕ(G, a + b1) - _neg_dϕ(G, a + b0)
+function _neg_dϕ_diff(G::Copulas.FrankGenerator, a, b1, b0)
+    t1, δ = a + b1, b0 - b1
+    iszero(G.θ) && return exp(-t1) * -expm1(-δ)
+    # w(t1) - w(t0) = w(t1) (1 - exp(-δ))
+    return _neg_dϕ(G, t1) * -expm1(-δ) / _frank_1mw(G.θ, a + b0)
+end
+const _DiffGenerator = Union{Copulas.ClaytonGenerator, Copulas.GumbelGenerator, Copulas.JoeGenerator, Copulas.AMHGenerator}
+_neg_dϕ_diff(G::_DiffGenerator, a, b1, b0) = _neg_dϕ(G, a + b1) * -expm1(_neg_dϕ_logratio(G, a + b1, b0 - b1))
+# -ϕ'(t) = (1 + θt)^(-1 - 1/θ), zero for 1 + θt <= 0 (θ < 0).
+function _neg_dϕ_logratio(G::Copulas.ClaytonGenerator, t, δ)
+    iszero(G.θ) && return -δ
+    x = G.θ * δ / (1 + G.θ * t)
+    return _primal(x) <= -1 ? oftype(x, -Inf) : -(1 + 1 / G.θ) * log1p(x)
+end
+# -ϕ'(t) = t^(1/θ - 1) exp(-t^(1/θ)) / θ
+function _neg_dϕ_logratio(G::Copulas.GumbelGenerator, t, δ)
+    l = log1p(δ / t)
+    return (1 / G.θ - 1) * l - t^(1 / G.θ) * expm1(l / G.θ)
+end
+# -ϕ'(t) = (1 - exp(-t))^(1/θ - 1) exp(-t) / θ
+_neg_dϕ_logratio(G::Copulas.JoeGenerator, t, δ) = (1 / G.θ - 1) * log1p(exp(-t) * -expm1(-δ) / -expm1(-t)) - δ
+# -ϕ'(t) = (1 - θ) x / (1 - θx)^2 with x = exp(-t); 1 - θx = (1 - θ) - θ expm1(-t).
+function _neg_dϕ_logratio(G::Copulas.AMHGenerator, t, δ)
+    θ = G.θ
+    return -δ + 2 * log1p(θ * exp(-t) * expm1(-δ) / ((1 - θ) - θ * expm1(-t - δ)))
+end
+
+# ϕ⁻¹(1 - s), resolved for small s (cells of upper-tail counts). s = 0 is set directly, as
+# s^θ and (-log1p(-s))^θ have no finite θ-derivative there.
+_ϕ⁻¹_1m(G, s) = Copulas.ϕ⁻¹(G, 1 - s)
+_ϕ⁻¹_1m(G::Copulas.ClaytonGenerator, s) = iszero(G.θ) ? -log1p(-s) : expm1(-G.θ * log1p(-s)) / G.θ
+_ϕ⁻¹_1m(G::Copulas.GumbelGenerator, s) = (-log1p(-s))^G.θ
+_ϕ⁻¹_1m(G::Copulas.JoeGenerator, s) = -log1p(-s^G.θ)
+_ϕ⁻¹_1m(G::Copulas.AMHGenerator, s) = log1p((1 - G.θ) * s / (1 - s))
+function _ϕ⁻¹_1m(G::Copulas.FrankGenerator, s)
+    θ = G.θ
+    iszero(θ) && return -log1p(-s)
+    # expm1(θs) / expm1(θ), written without overflow for large θ
+    q = θ > 0 ? exp(θ * (s - 1)) * expm1(-θ * s) / expm1(-θ) : expm1(θ * s) / expm1(θ)
+    _primal(q) <= 0.5 && return -log1p(-q)
+    # q rounds to 1 for θ << 0: 1 - q = exp(θs) expm1(θ(1 - s)) / expm1(θ)
+    return -θ * s - log(expm1(θ * (1 - s)) / expm1(θ))
+end
+_ϕ⁻¹_1m_bounded(G, s) = iszero(_primal(s)) ? zero(float(s)) : _ϕ⁻¹_1m(G, s)
 
 # BB3, BB6 and BB7: Copulas.jl's Float64 generator inverse, derivative and cdf overflow,
 # underflow or cancel for strong dependence (cells -Inf or off by percent). Their cdf and
@@ -181,6 +255,11 @@ _ls_rep(G::Copulas.BB7Generator, u) = -G.δ * _log1m_pow1m(u, G.θ)
 _ls_rep_at_one(::Copulas.BB6Generator, u) = oftype(float(u), -Inf)
 _ls_rep_at_one(::_LogSpaceGenerator, u) = zero(float(u))
 _ls_rep_bounded(G, u) = isone(_primal(u)) ? _ls_rep_at_one(G, u) : _ls_rep(G, u)
+# _ls_rep at u = 1 - s
+_ls_rep_1m(G::Copulas.BB3Generator, s) = G.δ * (-log1p(-s))^G.θ
+_ls_rep_1m(G::Copulas.BB6Generator, s) = G.δ * log(-log1p(-s^G.θ))
+_ls_rep_1m(G::Copulas.BB7Generator, s) = -G.δ * log1p(-s^G.θ)
+_ls_rep_1m_bounded(G, s) = iszero(_primal(s)) ? _ls_rep_at_one(G, s) : _ls_rep_1m(G, s)
 
 _ls_add(::Copulas.BB6Generator, r, q) = _logaddexp(r, q)
 _ls_add(::_LogSpaceGenerator, r, q) = _log1p_add(r, q)
@@ -223,10 +302,11 @@ struct _Arch2CellLogSpaceIntegrand{G, B1, B0}
     G::G
     b1::B1
     b0::B0
+    up::Bool
 end
 
-function (f::_Arch2CellLogSpaceIntegrand)(u)
-    r = _ls_rep(f.G, u)
+function (f::_Arch2CellLogSpaceIntegrand)(x)
+    r = f.up ? _ls_rep_1m(f.G, x) : _ls_rep(f.G, x)
     l1 = _ls_log_neg_dϕ(f.G, _ls_add(f.G, r, f.b1))
     if f.b0 !== nothing
         # -ϕ' decreases, so the v0 term is the smaller one.
@@ -237,30 +317,53 @@ function (f::_Arch2CellLogSpaceIntegrand)(u)
     return isfinite(_primal(v)) ? v : oftype(v, -Inf)
 end
 
-_cell_integrand(G, v1, v0) =
-    _Arch2CellLogIntegrand(G, Copulas.ϕ⁻¹(G, v1), iszero(_primal(v0)) ? nothing : Copulas.ϕ⁻¹(G, v0))
-_cell_integrand(G::_LogSpaceGenerator, v1, v0) =
-    _Arch2CellLogSpaceIntegrand(G, _ls_rep_bounded(G, v1), iszero(_primal(v0)) ? nothing : _ls_rep(G, v0))
+# Partner cell (vup, v0, v1) in generator coordinates: v0 = 0 drops the second term.
+function _cell_integrand(G, up, (vup, v0, v1))
+    vup && return _Arch2CellLogIntegrand(G, _ϕ⁻¹_1m_bounded(G, v1), _ϕ⁻¹_1m_bounded(G, v0), up)
+    return _Arch2CellLogIntegrand(G, Copulas.ϕ⁻¹(G, v1), iszero(_primal(v0)) ? nothing : Copulas.ϕ⁻¹(G, v0), up)
+end
+function _cell_integrand(G::_LogSpaceGenerator, up, (vup, v0, v1))
+    vup && return _Arch2CellLogSpaceIntegrand(G, _ls_rep_1m_bounded(G, v1), _ls_rep_1m_bounded(G, v0), up)
+    return _Arch2CellLogSpaceIntegrand(G, _ls_rep_bounded(G, v1), iszero(_primal(v0)) ? nothing : _ls_rep(G, v0), up)
+end
 
-function _archimedean2_cell_logmass(G, lo, hi)
-    # Summed pmf values can exceed 1 by round-off, outside the domain of ϕ⁻¹.
-    u0, v0, u1, v1 = map(x -> _primal(x) > 1 ? one(x) : x, (lo[1], lo[2], hi[1], hi[2]))
+# Whether cell c (from _cell_bounds) starts above cell d.
+function _starts_higher(c, d)
+    c[1] == d[1] || return c[1]
+    return c[1] ? _primal(c[2]) < _primal(d[2]) : _primal(c[2]) > _primal(d[2])
+end
+
+function _archimedean2_cell_logmass(G, cu, cv)
     # The copula is exchangeable: integrate along the margin whose cell starts higher. The
     # partner cell then starts lower, so its two conditional cdfs are not both close to 1
     # (cancellation), and a partner cell starting at 0 gives a single-term integrand.
-    if _primal(v0) > _primal(u0)
-        u0, v0, u1, v1 = v0, u0, v1, u1
-    end
+    _starts_higher(cv, cu) && ((cu, cv) = (cv, cu))
+    up, u0, u1 = cu
     # A cell at the origin has mass C(u1, v1); the integrand varies too fast near u = 0.
-    G isa _LogSpaceGenerator && iszero(_primal(u0)) &&
-        return _ls_logcdf(G, _ls_add(G, _ls_rep_bounded(G, u1), _ls_rep_bounded(G, v1)))
-    return _log_integral(_cell_integrand(G, v1, v0), u0, u1)
+    G isa _LogSpaceGenerator && !up && iszero(_primal(u0)) &&
+        return _ls_logcdf(G, _ls_add(G, _ls_rep_bounded(G, u1), _ls_rep_bounded(G, cv[3])))
+    f = _cell_integrand(G, up, cv)
+    up || return _log_integral(f, u0, u1)
+    # In survival coordinates the cell is [1 - F(y), 1 - F(y - 1)]. A cell at the top of the
+    # support reaches s = 0, where the integrand of tail-dependent families is singular unless
+    # the partner cell reaches its top as well: integrate in z = log(s).
+    iszero(_primal(u1)) && !(cv[1] && iszero(_primal(cv[3]))) &&
+        return _log_integral(_ExpVarLogIntegrand(f), min(-700.0, log(u0) - 40), log(u0))
+    return _log_integral(f, u1, u0)
 end
+
+# log integrand in z = log(s)
+struct _ExpVarLogIntegrand{F}
+    f::F
+end
+(g::_ExpVarLogIntegrand)(z) = g.f(exp(z)) + z
 
 # Copulas.jl's Gaussian copula cdf is randomized QMC, so d = 2 uses a deterministic
 # bivariate normal cdf. The boundaries avoid the infinite quantile derivative at 0 and 1.
 _normquantile(u) = u <= 0 ? -Inf : u >= 1 ? Inf : Distributions.quantile(Distributions.Normal(), u)
 _normcdf(x) = Distributions.cdf(Distributions.Normal(), x)
+# Normal-scale cell bounds; quantile(1 - s) = -quantile(s) for survival values.
+_normbounds((up, x0, x1)) = up ? (-_normquantile(x0), -_normquantile(x1)) : (_normquantile(x0), _normquantile(x1))
 
 function _bvncdf(h, k, r)
     (h == -Inf || k == -Inf) && return zero(r)
@@ -271,7 +374,9 @@ end
 
 # Generic-type port of StatsFuns.bvnuppercdf (Genz's Drezner-Wesolowsky variant),
 # P(X > h, Y > k) for finite h, k. Differences: no r == 0 shortcut, so the
-# derivative in r survives at 0, and abs(h - k) instead of sqrt((h - k)^2).
+# derivative in r survives at 0, and one comparison `h >= k` orders h and k for |h - k|,
+# max(h, k) and the r < 0 correction: their kinks at h == k cancel, and abs, max and a
+# second comparison would pick different sides for a Dual at a tie.
 const _BVN_W = (
     (0.1713244923791705, 0.3607615730481384, 0.4679139345726904),
     (
@@ -315,10 +420,11 @@ function _bvnu(h, k, r)
         k = -k
         hk = -hk
     end
+    hgek = h >= k
     if abs(r) < 1
         as = (1 - r) * (1 + r)
         a = sqrt(as)
-        b = abs(h - k)
+        b = hgek ? h - k : k - h
         bs = b^2
         c = (4 - hk) / 8
         d = (12 - hk) / 16
@@ -341,10 +447,10 @@ function _bvnu(h, k, r)
         bvn /= -2pi
     end
     if r > 0
-        return bvn + _normcdf(-max(h, k))
+        return bvn + _normcdf(-(hgek ? h : k))
     end
     bvn = -bvn
-    k > h && (bvn += _normcdf(k) - _normcdf(h))
+    hgek || (bvn += _normcdf(k) - _normcdf(h))
     return bvn
 end
 
@@ -356,6 +462,24 @@ function _discrete_cdf(m, k)
     isfinite(lo) || return Distributions.cdf(m, k)
     k < lo && return float(zero(Distributions.partype(m)))
     return sum(j -> Distributions.pdf(m, j), lo:floor(Int, k))
+end
+
+# 1 - F(k) as an upper pmf sum (accurate where F(k) rounds to 1). It stops once the terms
+# decrease and fall below 1e-20 of the sum, or after 10^6 terms; _cell_bounds checks it.
+function _discrete_ccdf(m, k)
+    isfinite(minimum(m)) || return Distributions.ccdf(m, k)
+    j0 = max(floor(Int, k) + 1, minimum(m))
+    hi = maximum(m)
+    s = float(zero(Distributions.partype(m)))
+    prev = Inf
+    for j in j0:(isfinite(hi) ? min(Int(hi), j0 + 10^6) : j0 + 10^6)
+        p = Distributions.pdf(m, j)
+        s += p
+        q = _primal(p)
+        q <= prev && q <= 1.0e-20 * _primal(s) && break
+        prev = q
+    end
+    return s
 end
 
 end

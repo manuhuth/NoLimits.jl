@@ -1114,6 +1114,39 @@ function _pooled_postfit_violations(
     return viol
 end
 
+# Stored plug-in η of a Pooled fit for the individuals of `dm`, matched by individual ID.
+# Fits that store no IDs (saved before they were, or from `build_fit_result`) take them from
+# the attached DataModel, else match by position.
+function _pooled_eta_vec(dm::DataModel, res::FitResult)
+    r = get_result(res)
+    η = get_eta_vec(r)
+    notes = get_notes(r)
+    dm_fit = get_data_model(res)
+    ids = if notes isa NamedTuple && haskey(notes, :individual_ids)
+        notes.individual_ids
+    elseif dm_fit !== nothing
+        [_individual_id(dm_fit, i) for i in eachindex(get_individuals(dm_fit))]
+    else
+        nothing
+    end
+    n = length(get_individuals(dm))
+    if ids === nothing
+        length(η) == n || throw(
+            ArgumentError("The Pooled fit stores random effects for $(length(η)) individuals, but the DataModel has $(n), and the fit stores no individual IDs to match them.")
+        )
+        return η
+    end
+    pos = Dict(zip(ids, eachindex(η)))
+    return map(1:n) do i
+        id = _individual_id(dm, i)
+        j = get(pos, id, 0)
+        j == 0 && throw(
+            ArgumentError("Individual $(repr(id)) of the DataModel was not in the data of the Pooled fit, so the fit stores no random effects for it.")
+        )
+        η[j]
+    end
+end
+
 # ─── convert per-individual η to per-level DataFrames ────────────────────────────
 
 function _pooled_re_dataframes(
@@ -1282,7 +1315,7 @@ function _fit_pooled(
     θ_round_u = θ0_u
     unfrozen_postfit = Symbol[]
     postfit_violations = Symbol[]
-    local sol, θ_hat_t, θ_hat_u, merged_constants, fit_bounds
+    local sol, θ_hat_t, θ_hat_u, merged_constants, fit_bounds, post
     for round in 1:max_rounds
         auto_constants = NamedTuple(
             n => getproperty(θ0_u, n)
@@ -1295,7 +1328,7 @@ function _fit_pooled(
                 "distribution parameters with no likelihood contribution). Add at " *
                 "least one fixed effect in @formulas or @DifferentialEquation."
         )
-        sol, θ_hat_t, θ_hat_u, fit_bounds = _pooled_solve(
+        sol, θ_hat_t, θ_hat_u, fit_bounds, post = _pooled_solve(
             dm, method, θ_round_u, merged_constants,
             penalty, add_term, cache, serialization,
             strategies, re_dist_syms, fe,
@@ -1337,7 +1370,7 @@ function _fit_pooled(
     # The prior support is part of the optimizer box (#525): name an estimate on its edge.
     if method isa PooledMap
         free = [n for n in fixed_names if !(n in keys(merged_constants))]
-        for (name, side, edge) in _prior_edge_estimates(fe, free, θ_hat_t, θ_hat_u)
+        for (name, side, edge) in _prior_edge_estimates(fe, free, θ_hat_t, θ_hat_u; ignore_model_bounds = method.ignore_model_bounds)
             @warn "PooledMap: the estimate of $(name) lies on the $(side) edge ($(edge)) of the support of its prior. The posterior mode is on the boundary of the prior support, so the gradient is not zero there."
         end
     end
@@ -1357,19 +1390,30 @@ function _fit_pooled(
         unfrozen_postfit = Tuple(unfrozen_postfit),
         postfit_violations = Tuple(postfit_violations),
         probe_failed = part.probe_failed,
+        individual_ids = [_individual_id(dm, i) for i in eachindex(get_individuals(dm))],
     )
 
     isfinite(sol.objective) ||
         _warn_nonfinite_fit(dm, θ_hat_u, string(nameof(typeof(method))))
+    niter = hasproperty(sol, :stats) && hasproperty(sol.stats, :iterations) ?
+        sol.stats.iterations : missing
+    converged = sol.retcode == SciMLBase.ReturnCode.Success
+    # Not on the pooled_init pre-fit, which returns only its estimate. No θt_start/θt_hat:
+    # dispersion parameters are frozen by design, which the RE-scale rule would flag.
+    if !freeze_on_data_only
+        obj_z = z -> post.obj(z, nothing)
+        converged = _postfit_converged(
+            converged, string(nameof(typeof(method))), dm, post.opt;
+            niter = niter, f = obj_z, g = z -> ForwardDiff.gradient(obj_z, z), z = sol.u,
+            lb = post.use_bounds ? post.lb : nothing, ub = post.use_bounds ? post.ub : nothing
+        )
+    end
     summary = FitSummary(
-        sol.objective, sol.retcode == SciMLBase.ReturnCode.Success,
-        FitParameters(θ_hat_t, θ_hat_u), NamedTuple()
+        sol.objective, converged, FitParameters(θ_hat_t, θ_hat_u), NamedTuple()
     )
     diag = FitDiagnostics(
         (;), (optimizer = method.optimizer,), (retcode = sol.retcode,), NamedTuple()
     )
-    niter = hasproperty(sol, :stats) && hasproperty(sol.stats, :iterations) ?
-        sol.stats.iterations : missing
     raw = hasproperty(sol, :original) ? sol.original : sol
     result = PooledResult(sol, sol.objective, niter, raw, notes, η_hat, strategies)
     fit_kwargs = (
@@ -1452,6 +1496,7 @@ function _pooled_solve(
         return -ll + _penalty_value(θu, penalty) + add
     end
 
+    _require_enzyme_backend(method.adtype)
     optf = OptimizationFunction(obj, method.adtype)
     lb, ub, use_bounds, θ0_init = _resolve_optim_bounds(
         fe, free_names, θ0_free_t, method.optimizer, lb, ub, merged_constants;
@@ -1478,7 +1523,8 @@ function _pooled_solve(
         setproperty!(θ_hat_t, name, getproperty(θ_hat_t_free, name))
     end
     θ_hat_u = inv_transform(θ_hat_t)
-    return sol, θ_hat_t, θ_hat_u, fit_bounds
+    post = (; obj = obj, opt = opt_use, lb = lb_z, ub = ub_z, use_bounds = use_bounds)
+    return sol, θ_hat_t, θ_hat_u, fit_bounds, post
 end
 
 # ─── pooled warm-start initialization (fit_model's pooled_init option) ────────────
@@ -1632,7 +1678,7 @@ function _fit_model(
         "PooledMap() requires priors on free fixed effects. Define priors in " *
             "@fixedEffects (e.g. RealNumber(...; prior=Normal(...))) or use Pooled() instead."
     )
-    _warn_unbounded_prior_at_bounds(fe)
+    _warn_unbounded_prior_at_bounds(fe; ignore_model_bounds = method.ignore_model_bounds)
 
     return _fit_pooled(
         dm, method;

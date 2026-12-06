@@ -22,11 +22,19 @@ function _bin_edges_quantile(x::Vector{Float64}, n_bins::Int)
     if x_min == x_max
         return [x_min, x_max]
     end
+    ux = sort!(unique(x))
+    if n_bins >= length(ux)
+        # one bin per distinct x; quantile edges of tied x repeat and merge or empty bins
+        return [x_min; (ux[1:(end - 1)] .+ ux[2:end]) ./ 2; x_max]
+    end
     qs = range(0.0, 1.0; length = n_bins + 1)
     edges = [quantile(x, q) for q in qs]
     edges[1] = x_min
     edges[end] = x_max
-    return edges
+    # repeated quantile edges leave bins empty; drop them, keeping every other bin as is
+    bins = _assign_bins(x, edges)
+    keep = filter(b -> any(==(b), bins), 1:n_bins)
+    return [edges[keep]; x_max]
 end
 
 function _assign_bins(x::Vector{Float64}, edges::Vector{Float64})

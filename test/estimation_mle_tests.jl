@@ -476,6 +476,36 @@ end
     @test_throws ErrorException rb(nothing, nothing; opt = OptimizationNLopt.NLopt.GN_DIRECT())
     @test_throws ArgumentError NoLimits.MLE(adtype = :forward)
 
+    # #548: EnzymeCore is loaded by dependencies, Enzyme is not. Every method builds with
+    # `AutoEnzyme()` (Enzyme may be loaded later); a fit that differentiates with it names
+    # Enzyme.jl instead of failing inside DifferentiationInterface.
+    script = """
+    using NoLimits, DataFrames, Distributions
+    AE = NoLimits.Optimization.AutoEnzyme
+    msg(f) = try f(); "built" catch e; sprint(showerror, e) end
+    ms = (NoLimits.MLE, NoLimits.MAP, NoLimits.Pooled, NoLimits.PooledMap, NoLimits.VEM,
+        NoLimits.MCEM, NoLimits.Laplace, NoLimits.FOCEI)
+    println(all(M -> msg(() -> M(adtype = AE())) == "built", ms))
+    m = @Model begin
+        @fixedEffects begin
+            a = RealNumber(0.2)
+            σ = RealNumber(0.3, scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @formulas begin
+            y ~ Normal(a, σ)
+        end
+    end
+    dm = DataModel(m, DataFrame(ID = [1, 1, 2, 2], t = [0.0, 1.0, 0.0, 1.0], y = [0.1, 0.3, -0.2, 0.4]);
+        primary_id = :ID, time_col = :t)
+    println(occursin("requires Enzyme.jl", msg(() -> fit_model(dm, NoLimits.MLE(adtype = AE())))))
+    println(occursin("requires Enzyme.jl", msg(() -> NoLimits._mstep_plain_optf((z, p) -> 0.0, AE()))))
+    """
+    out = readchomp(`$(Base.julia_cmd()) --startup-file=no --project=$(Base.active_project()) -e $script`)
+    @test split(strip(out), '\n')[(end - 2):end] == fill("true", 3)
+
     # a start exactly on a one-sided bound gave ±Inf estimates through Fminbox
     for (lb, ub) in (((; a = 0.2), nothing), (nothing, (; a = 0.2)))
         r = fit_model(dm, NoLimits.MLE(lb = lb, ub = ub))

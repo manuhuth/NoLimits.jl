@@ -237,6 +237,57 @@ end
         @test isfinite(vLn) && isfinite(vFn)
         @test vLn ≈ -19.10298 rtol = 1.0e-4    # best mode by an independent multistart Newton
         @test vFn ≈ vLn rtol = 0.01
+
+        @testset "multistart_progress counts individuals (#587)" begin
+            # Site A: one individual with its mode at 0 (no multistart), RE dimension 2;
+            # site B: three saddle individuals, dimension 4.
+            # The bar starts at the work done before B: 1 of 4 individuals, not 2 of 6 coordinates.
+            df_p = DataFrame(
+                ID = repeat(1:4, inner = 2), SITE = repeat(["A", "B", "B", "B"], inner = 2),
+                t = repeat([0.0, 1.0], 4), y = [-1.0, -1.2, 2.3, 2.0, 1.8, 2.2, 2.6, 2.4]
+            )
+            dm_p = DataModel(model_n, df_p; primary_id = :ID, time_col = :t)
+            txt = mktemp() do path, io
+                redirect_stderr(io) do
+                    NoLimits.objective_and_gradient(
+                        NoLimits.Laplace(; multistart_progress = true), dm_p, θn;
+                        serialization = SciMLBase.EnsembleSerial()
+                    )
+                end
+                flush(io)
+                read(path, String)
+            end
+            pct = [parse(Int, m.captures[1]) for m in eachmatch(r"EBE multistart\s+(\d+)%", txt)]
+            @test !isempty(pct) && first(pct) == 25 && last(pct) == 100
+        end
+
+        @testset "warm-started inner solve leaves a saddle (#586)" begin
+            # At c = 0.005 η = 0 is the mode of every individual, at θn a saddle that stays
+            # stationary. One cache, θa then θn, as in consecutive fit evaluations; structured
+            # (block-arrow) and dense batches, with and without AcceptedWarmStarts. The
+            # warm-started value was -Inf.
+            θa = ComponentArray(μ = 0.0, c = 0.005, ωs = 0.4, σ = 0.3)
+            _, binfos, cc = NoLimits._build_re_batch_infos(dm_n, NamedTuple())
+            llc = build_ll_cache(dm_n; force_saveat = true)
+            M = NoLimits.Laplace()
+            inner = NoLimits._resolve_inner_options(M.inner, dm_n)
+            kw = (;
+                inner = inner, hessian = M.hessian, cache_opts = M.cache,
+                multistart = NoLimits._resolve_multistart_options(M.multistart, inner),
+                rng = Random.Xoshiro(1), serialization = SciMLBase.EnsembleSerial(),
+            )
+            for structured in (true, false), aws in (false, true)
+                cache = NoLimits._init_laplace_eval_cache(length(binfos), Float64)
+                aws && (cache.warm = [Float64[] for _ in binfos])
+                obj(θ) = structured ?
+                    NoLimits._laplace_objective_only(dm_n, binfos, θ, cc, llc, cache; kw...) :
+                    NoLimits._laplace_objective_only_impl(dm_n, binfos, θ, cc, llc, cache; kw...)
+                obj(θa)
+                @test all(b -> all(iszero, b[1:3]), cache.bstar_cache.b_star)
+                aws && NoLimits._commit_warm!(cache)
+                @test -obj(θn) ≈ vLn rtol = 1.0e-8
+            end
+        end
     end
 
     @testset "EB multistart streams keyed by ID label (#532)" begin

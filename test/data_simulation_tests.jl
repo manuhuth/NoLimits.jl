@@ -166,7 +166,15 @@ end
     @test_throws ErrorException simulate_data(dm; random_effects = sim[sim.ID .!= 2, :])
     @test_throws ErrorException simulate_data(dm; random_effects = (; η = Dict(1 => [0.1, 0.2], 2 => 0.0, 3 => 0.0)))
     @test_throws ErrorException simulate_data(dm; random_effects = (; η = Dict(1 => 0.1, 2 => 0.0)))
-    @test_throws ErrorException simulate_data(dm; random_effects = (; ζ = Dict(1 => 0.1)))
+    @test_throws "Unknown random effect ζ in random_effects" simulate_data(dm; random_effects = (; ζ = Dict(1 => 0.1)))
+    @test_throws "random_effects for η includes level 4" simulate_data(dm; random_effects = (; η = Dict(1 => 0.1, 2 => 0.0, 3 => 0.0, 4 => 0.0)))
+    @test_throws "random_effects for η level 1 must be finite" simulate_data(dm; random_effects = (; η = Dict(1 => Inf, 2 => 0.0, 3 => 0.0)))
+    @test_throws "random_effects for η is a DataFrame" simulate_data(dm; random_effects = (; η = DataFrame(ID = 1:3, η_1 = zeros(3))))
+    @test eltype(sim.η) == Float64
+    @test eltype(simulate_data(dm; random_effects = (; η = η_lv)).η) == Float64
+    # Censored means only where Distributions.jl has a method; no quadrature.
+    @test NoLimits._sim_mean(censored(Normal(0.3, 0.8), -0.2, 1.5), :y) ≈ 0.406091 atol = 1.0e-6
+    @test_throws "for which no `mean` method is available" NoLimits._sim_mean(censored(LogNormal(0.3, 0.5), 0.5, 3.0), :y)
     bad = copy(sim)
     bad.η[1] = 9.0
     @test_throws ErrorException simulate_data(dm; random_effects = bad)

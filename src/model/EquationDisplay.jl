@@ -13,7 +13,24 @@ function _eq_latexify end
     if _eq_is_tilde(ex) && _eq_derivative_state(ex.args[2]) !== nothing
         return Expr(:(=), ex.args[2], ex.args[3])
     end
+    # short function definition `s(t) = body` carries its body as a one-statement block
+    if ex.head == :(=) && length(ex.args) == 2 && ex.args[2] isa Expr &&
+            ex.args[2].head == :block && length(ex.args[2].args) == 1
+        return Expr(:(=), ex.args[1], ex.args[2].args[1])
+    end
     return ex
+end
+
+# `x(t)[k]` -> `x_k(t)`; Latexify would wrap the call in `\mathrm`.
+_eq_state_ref_to_call(x) = x
+function _eq_state_ref_to_call(ex::Expr)
+    args = Any[_eq_state_ref_to_call(a) for a in ex.args]
+    if ex.head == :ref && length(args) == 2 && args[2] isa Integer &&
+            args[1] isa Expr && args[1].head == :call && args[1].args[1] isa Symbol
+        c = args[1]
+        return Expr(:call, Symbol(c.args[1], "_", args[2]), c.args[2:end]...)
+    end
+    return Expr(ex.head, args...)
 end
 
 @inline function _eq_derivative_state(lhs)
@@ -88,7 +105,10 @@ function _eq_apply_vector_component_notation(line::String, ex::Expr)
         base_tex, idx_tex = pair
         base_pat = _eq_regex_escape(base_tex)
         idx_pat = _eq_regex_escape(idx_tex)
-        pat = Regex(base_pat * raw"\\left\(\s*" * idx_pat * raw"\s*\\right\)")
+        pat = Regex(
+            raw"(?<![A-Za-z0-9\\])" * base_pat * raw"\\left\(\s*" * idx_pat *
+                raw"\s*\\right\)"
+        )
         repl = base_tex * raw"^{\left(" * idx_tex * raw"\right)}"
         out = replace(out, pat => repl)
     end
@@ -122,7 +142,7 @@ function _eq_derivative_latex_line(ex_clean::Expr)
 end
 
 function _eq_latex_string(ex::Expr)
-    ex_clean = _eq_assignment_expr(_eq_clean_expr(ex))
+    ex_clean = _eq_state_ref_to_call(_eq_assignment_expr(_eq_clean_expr(ex)))
     dl = _eq_derivative_latex_line(ex_clean)
     dl === nothing || return dl
     try
@@ -134,7 +154,7 @@ function _eq_latex_string(ex::Expr)
 end
 
 function _eq_latex_line(ex::Expr)
-    ex_clean = _eq_assignment_expr(_eq_clean_expr(ex))
+    ex_clean = _eq_state_ref_to_call(_eq_assignment_expr(_eq_clean_expr(ex)))
     dl = _eq_derivative_latex_line(ex_clean)
     dl === nothing || return dl
     if _eq_is_tilde(ex_clean)

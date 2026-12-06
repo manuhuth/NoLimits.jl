@@ -238,7 +238,49 @@ end
     fe = NoLimits.get_fixed(model)
     lo, hi = NoLimits._prior_support_bounds_t(fe, [:m, :σ])
     @test lo == [0.0, -Inf] && hi == [2.0, Inf]
-    @test_throws ArgumentError fit_model(
+    @test_throws r"MAP: Newton" fit_model(
         dm, NoLimits.MAP(; optimizer = NoLimits.OptimizationOptimJL.Newton())
     )
+    # #564: lb/ub outside the prior support is an empty box.
+    @test_throws r"MAP: the bounds \[3\.0, 4\.0\].*`m`.*support \[0\.0, 2\.0\]" fit_model(
+        dm, NoLimits.MAP(; lb = (; m = 3.0), ub = (; m = 4.0))
+    )
+
+    # #564: under ignore_model_bounds the prior support stays the box, also where it
+    # equals or lies outside the declared bounds.
+    model_b = @Model begin
+        @fixedEffects begin
+            m = RealNumber(0.5; lower = 0.0, upper = 2.0, prior = Uniform(0.0, 2.0))
+            σ = RealNumber(1.0; scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @formulas begin
+            y ~ Normal(m, σ)
+        end
+    end
+    dm_b = DataModel(model_b, df; primary_id = :ID, time_col = :t)
+    res = fit_model(dm_b, NoLimits.MAP(; ignore_model_bounds = true); serialization = NoLimits.EnsembleSerial())
+    θ = NoLimits.get_params(res; scale = :untransformed)
+    @test isapprox(θ.m, 2.0; atol = 1.0e-6)
+    @test isapprox(θ.σ, σ_ref; rtol = 1.0e-5)
+    @test NoLimits.get_converged(res)
+    fe_s = @fixedEffects begin
+        a = RealNumber(1.0; lower = 0.5, upper = 2.0)
+        b = RealNumber(1.0; lower = 0.5, upper = 2.0, prior = Uniform(0.1, 2.5))
+        c = RealNumber(1.0; scale = :log, upper = 2.0, prior = Uniform(0.5, 2.0))
+    end
+    lo, hi = NoLimits._prior_support_bounds_t(fe_s, [:a, :b, :c])
+    @test lo == [-Inf, -Inf, log(0.5)] && hi == [Inf, Inf, Inf]
+    lo, hi = NoLimits._prior_support_bounds_t(fe_s, [:a, :b, :c]; ignore_model_bounds = true)
+    @test lo ≈ [0.5, 0.1, log(0.5)] && hi ≈ [2.0, 2.5, log(2.0)]
+
+    # The unbounded-density warning checks the box edges, including prior-support edges.
+    fe_w = @fixedEffects begin
+        p = RealNumber(0.5; prior = Beta(0.5, 0.5))
+        q = RealNumber(0.5; lower = 0.2, upper = 0.8, prior = Beta(0.5, 0.5))
+    end
+    @test_logs (:warn, r"Parameter p: .*lower bound 0\.0") (:warn, r"Parameter p: .*upper bound 1\.0") NoLimits._warn_unbounded_prior_at_bounds(fe_w)
+    @test_logs (:warn, r"Parameter p") (:warn, r"Parameter p") (:warn, r"Parameter q") (:warn, r"Parameter q") NoLimits._warn_unbounded_prior_at_bounds(fe_w; ignore_model_bounds = true)
 end

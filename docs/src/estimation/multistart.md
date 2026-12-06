@@ -155,7 +155,7 @@ The `ms.serialization` field controls execution of the individual fits and defau
 
 Other ensembles (for example `EnsembleDistributed()`) are not supported, and the `Multistart` constructor raises an `ArgumentError` for them, as `fit_model` does.
 
-Note that screening (Phase 1) always runs serially regardless of `serialization`; only Phase 2 (the full optimizations) is parallelized.
+Screening (Phase 1) scores the candidates one after another, independent of `ms.serialization`; only Phase 2 (the full optimizations) is parallelized. A `:prior_mean` score evaluates the individuals with the `serialization` keyword of `fit_model` (default `EnsembleThreads()`), `:ebe` scores are computed serially.
 
 Random number generator behavior depends on how `rng` is supplied. The constructor default `rng = nothing` creates a fresh `Xoshiro(42)` at every `fit_model(ms, ...)` call, so a multistart fit is reproducible by default, also when the same `Multistart` object is reused. The starts are sampled from this generator.
 

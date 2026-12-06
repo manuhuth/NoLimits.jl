@@ -242,6 +242,8 @@ marginal likelihood that `Laplace`/`FOCEI`/`GHQuadrature` maximize.
   maximizer is itself only known up to Monte Carlo error, so a few quasi-Newton iterations
   per EM iteration suffice; the EM fixed point is unchanged.
 - `adtype`: AD backend for the M-step. Defaults to `AutoForwardDiff()`.
+  Any `adtype` other than ForwardDiff or FiniteDiff evaluates the numeric M-step objective
+  serially, whatever `serialization` is.
 - `e_step`: E-step strategy. Either [`MCEM_MCMC`](@ref) or [`MCEM_IS`](@ref). When
   omitted, defaults to `MCEM_MCMC` constructed from the legacy keyword arguments below.
 - `sampler`: (legacy) E-step sampler; used when `e_step` is not provided. Defaults to `SaemixMH()`.
@@ -1810,6 +1812,8 @@ function _fit_model(
     )
 
     q_cache = _init_mcem_q_cache(T0, serialization)
+    # the differentiated M-step objectives run serially for non-ForwardDiff backends (#583)
+    mstep_serialization = _ad_serialization(method.adtype, serialization)
 
     last_params = Vector{
         Union{
@@ -2110,7 +2114,7 @@ function _fit_model(
                     Q2val = _mcem_Q2(
                         dm, batch_infos, θu_q2, const_cache, ll_cache,
                         samples_by_batch, weights_by_batch;
-                        serialization = serialization
+                        serialization = mstep_serialization
                     )
                     isfinite(Q2val) || return T(Inf)
                     return -Q2val + _penalty_value(θu_q2, penalty)
@@ -2204,11 +2208,11 @@ function _fit_model(
                     _mcem_Q_core(
                         _mcem_obs_logf_batch, dm, batch_infos, θu, const_cache, ll_cache,
                         samples_by_batch, weights_by_batch;
-                        serialization = serialization, q_cache = q_cache
+                        serialization = mstep_serialization, q_cache = q_cache
                     ) :
                     _mcem_Q(
                         dm, batch_infos, θu, const_cache, ll_cache, samples_by_batch,
-                        weights_by_batch; serialization = serialization, q_cache = q_cache
+                        weights_by_batch; serialization = mstep_serialization, q_cache = q_cache
                     )
                 !isfinite(Q) && return T(Inf)
                 obj = -Q + _penalty_value(θu, penalty)
@@ -2406,7 +2410,10 @@ function _fit_model(
             bi -> eachcol(smp_l[bi]), bi -> ws_l === nothing ? nothing : ws_l[bi],
             serialization
         )
-        _louis_finish(louis_st, dm, batch_infos, _flat_names_for_free(fe, free_names))
+        _louis_finish(
+            louis_st, dm, batch_infos, _flat_names_for_free(fe, free_names);
+            check = isempty(keys(penalty)) && extra_objective === nothing
+        )
     end
 
     mstep_mode = closed_form_used ? (numeric_mstep_used ? :hybrid : :closed_form_only) :

@@ -214,6 +214,23 @@ end
     @test_throws ArgumentError ensemble_moments(sim, nothing, θ -> ones(1, 2), zeros(2, 2))
     @test_throws ArgumentError ensemble_moments(sim, nothing, θ -> [1.0], R[:, 1:1])
 
+    # Missing entries give ArgumentErrors; integer/Bool observables are accepted (#585).
+    mt(; kw...) = population_moment_term(; simulate = sim, re_half = θ -> [1.0], samples = R, kw...)
+    @test_throws ArgumentError mt(var = [1.0, missing], sd_var = 0.1)
+    @test_throws ArgumentError mt(var = [1.0, 1.0], sd_var = [0.1, missing])
+    @test_throws ArgumentError mt(mean = [1.0, 1.0], sd_mean = [missing, 0.1])
+    @test_throws ArgumentError mt(var = [1.0, 1.0], sd_var = 0.1, meas_var = missing)
+    @test_throws ArgumentError mt(var = [1.0, 1.0], sd_var = 0.1, meas_var = [0.0, missing])
+    @test ensemble_moments((θ, b) -> [round(Int, 10 * b[1]) + 5], nothing, θ -> [0.3], R) ==
+        ensemble_moments((θ, b) -> [float(round(Int, 10 * b[1]) + 5)], nothing, θ -> [0.3], R)
+    @test ensemble_moments((θ, b) -> [b[1] > 0], nothing, θ -> [1.0], R)[1] == [0.5]
+    # A matrix re_half must satisfy Dh * Dh' = D: the lower factor, not the upper one.
+    Lh = [1.0 0.0; 0.5 1.0]
+    R2 = [-1.0 1.0 0.0 0.0; 0.0 0.0 -1.0 1.0]
+    s2 = (θ, b) -> [b[2]]
+    @test ensemble_moments(s2, nothing, θ -> Lh, R2)[2][1] ≈ 2.5 / 3
+    @test ensemble_moments(s2, nothing, θ -> Matrix(Lh'), R2)[2][1] ≈ 2 / 3
+
     # Prediction/observation and noise lengths must line up; a prefix is not scored.
     @test_throws ErrorException population_moment_term(
         simulate = sim, re_half = θ -> [1.0], samples = R, mean = [0.0], sd_mean = 1.0

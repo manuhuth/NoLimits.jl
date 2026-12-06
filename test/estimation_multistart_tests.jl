@@ -320,6 +320,13 @@ end
         @test_throws ArgumentError NoLimits.Multistart(; serialization = ens)
     end
     @test NoLimits.Multistart(; serialization = EnsembleSerial()).serialization isa EnsembleSerial
+    # The fit keyword is checked before screening, with the fit_model message.
+    ms_s = NoLimits.Multistart(;
+        dists = (; a = Normal(0.0, 1.0)), n_draws_requested = 4, n_draws_used = 2, progress = false
+    )
+    @test_throws ArgumentError fit_model(
+        ms_s, fx_nore_dm(), NoLimits.MLE(); serialization = SciMLBase.EnsembleDistributed()
+    )
 end
 
 @testset "Multistart failed and non-finite runs" begin
@@ -785,4 +792,9 @@ end
     @test NoLimits.get_re_covariate_usage(res_re) == NoLimits.get_re_covariate_usage(best_re)
     @test NoLimits.compare_parameters(res_re, best_re).estimates[:, 1] ==
         NoLimits.compare_parameters(best_re).estimates[:, 1]
+    @test NoLimits.compare_parameters(:ms => res_re, :single => best_re).estimates ==
+        NoLimits.compare_parameters(best_re, best_re).estimates
+    @test hasmethod(
+        NoLimits.get_variational_distributions, Tuple{NoLimits.DataModel, NoLimits.MultistartFitResult}
+    )
 end

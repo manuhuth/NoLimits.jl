@@ -95,7 +95,8 @@ get_mean_obs_loglikelihood(r::CVResult) = r.mean_obs_loglikelihood
 """
     get_n_scored_obs(cv_res::CVResult) -> Int
 
-Return the number of held-out observations with a finite log-likelihood across all folds.
+Return the number of held-out observations that were scored across all folds: every
+score that is not `NaN`, so a score of `-Inf` counts.
 """
 get_n_scored_obs(r::CVResult) = r.n_scored_obs
 
@@ -291,7 +292,23 @@ end
 # Mirrors _loglikelihood_individual but collects per-obs rows instead of
 # accumulating. HMM filter state (hmm_priors) is maintained sequentially.
 # Returns empty DataFrame on ODE failure; records NaN for non-finite logpdf.
+# A numeric error of the model (preDE, DE right-hand side, formulas) is scored like a
+# failed solve, as `_loglikelihood_individual` scores it -Inf.
 function _eval_individual_obs(
+        dm::DataModel, idx::Int, θ, η_ind, cache::_LLCache,
+        loss::Union{Nothing, Function};
+        score_rows::Union{Nothing, BitVector} = nothing,
+        score_failed::Bool = false
+    )
+    try
+        return __eval_individual_obs(dm, idx, θ, η_ind, cache, loss; score_rows, score_failed)
+    catch err
+        _is_numeric_error(err) || rethrow(err)
+        return score_failed ? _cv_failed_obs(dm, idx, loss, score_rows) : DataFrame()
+    end
+end
+
+function __eval_individual_obs(
         dm::DataModel, idx::Int, θ, η_ind, cache::_LLCache,
         loss::Union{Nothing, Function};
         score_rows::Union{Nothing, BitVector} = nothing,
@@ -385,6 +402,11 @@ function _eval_individual_obs(
                 catch e
                     (e isa DomainError || e isa ArgumentError) ? NaN : rethrow(e)
                 end
+                pm = try
+                    Float64(mean(dist_use))
+                catch
+                    NaN
+                end
                 (hmm_priors::Dict{Symbol, Any})[col] = try
                     posterior_hidden_states(dist_use, y_raw)
                 catch
@@ -398,12 +420,12 @@ function _eval_individual_obs(
                     end
                     (
                         individual = id_val, time = t_i, outcome = col,
-                        obs = _cv_obs_float(y_raw), loglikelihood = lp, predicted_mean = NaN, loss = lv,
+                        obs = _cv_obs_float(y_raw), loglikelihood = lp, predicted_mean = pm, loss = lv,
                     )
                 else
                     (
                         individual = id_val, time = t_i, outcome = col,
-                        obs = _cv_obs_float(y_raw), loglikelihood = lp, predicted_mean = NaN,
+                        obs = _cv_obs_float(y_raw), loglikelihood = lp, predicted_mean = pm,
                     )
                 end
                 keep_row && push!(rows_out, row)

@@ -1291,15 +1291,25 @@ end
 # interior posterior mode: the optimizer walks to the bound, the objective keeps improving,
 # and it reports Success at a degenerate point. Say so upfront - it cannot be fixed by
 # clamping, only by a different prior or bound (issue #165).
-function _warn_unbounded_prior_at_bounds(fe)
+# The edges checked are those of the optimizer box: declared bounds (or the scale domain under
+# `ignore_model_bounds`) intersected with the prior support.
+function _warn_unbounded_prior_at_bounds(fe; ignore_model_bounds::Bool = false)
     priors = get_priors(fe)
     lower, upper = get_bounds_untransformed(fe)
     for name in keys(priors)
         prior = getfield(priors, name)
         prior isa Priorless && continue
         prior isa Distributions.UnivariateDistribution || continue
-        for (what, b) in (("lower", lower[name]), ("upper", upper[name]))
-            b isa Real && isfinite(b) || continue
+        l, u = lower[name], upper[name]
+        (l isa Real && u isa Real) || continue
+        ignore_model_bounds && ((l, u) = _scale_domain(fe, name))
+        pl, pu = try
+            (minimum(prior), maximum(prior))
+        catch
+            (-Inf, Inf)
+        end
+        for (what, b) in (("lower", max(l, pl)), ("upper", min(u, pu)))
+            isfinite(b) || continue
             lp = try
                 logpdf(prior, b)
             catch
@@ -1398,10 +1408,20 @@ end
 _is_fminbox_dfo(opt) = opt isa OptimizationOptimJL.Optim.ZerothOrderOptimizer &&
     !(opt isa OptimizationOptimJL.Optim.ParticleSwarm)
 
+# Natural-scale domain of a scalar parameter's scale.
+function _scale_domain(fe, name)
+    tf = get_transform(fe)
+    sk = tf.specs[findfirst(==(name), tf.names)].kind
+    sk === :log && return (EPSILON, Inf)
+    _is_logit_scale(sk) && return _logit_domain(sk)
+    return (-Inf, Inf)
+end
+
 # Support edges of the priors on the transformed scale, per free coordinate (±Inf where a
-# prior adds nothing to the declared bounds). Only univariate priors on scalar parameters;
-# an edge outside the domain of the parameter's scale is skipped (#525).
-function _prior_support_bounds_t(fe, free_names)
+# prior adds nothing to the declared bounds, or to the scale domain under
+# `ignore_model_bounds`). Only univariate priors on scalar parameters; an edge outside the
+# domain of the parameter's scale is skipped (#525, #564).
+function _prior_support_bounds_t(fe, free_names; ignore_model_bounds::Bool = false)
     priors = get_priors(fe)
     lo_u, hi_u = get_bounds_untransformed(fe)
     tf = get_transform(fe)
@@ -1415,6 +1435,7 @@ function _prior_support_bounds_t(fe, free_names)
         prior isa Distributions.UnivariateDistribution || continue
         l, u = getproperty(lo_u, name), getproperty(hi_u, name)
         (l isa Real && u isa Real) || continue
+        ignore_model_bounds && ((l, u) = _scale_domain(fe, name))
         pl, pu = try
             (Float64(minimum(prior)), Float64(maximum(prior)))
         catch
@@ -1439,8 +1460,8 @@ end
 
 # Free parameters whose estimate sits on a support edge of their prior that the declared
 # bounds do not already impose: (name, "lower"/"upper", edge on the natural scale).
-function _prior_edge_estimates(fe, free_names, θ_hat_t, θ_hat_u)
-    plo, phi = _prior_support_bounds_t(fe, free_names)
+function _prior_edge_estimates(fe, free_names, θ_hat_t, θ_hat_u; ignore_model_bounds::Bool = false)
+    plo, phi = _prior_support_bounds_t(fe, free_names; ignore_model_bounds)
     out = Tuple{Symbol, String, Float64}[]
     (any(isfinite, plo) || any(isfinite, phi)) || return out
     v = collect(_ca_subset(θ_hat_t, free_names))
@@ -1507,11 +1528,22 @@ function resolve_optimizer_bounds(
     # box; a mode on the support edge is otherwise never reached (#525).
     prior_bounds = false
     if prior_support
-        plo, phi = _prior_support_bounds_t(fe, free_names)
+        plo, phi = _prior_support_bounds_t(fe, free_names; ignore_model_bounds)
         if any(isfinite, plo) || any(isfinite, phi)
             use_bounds || (lb = fill(-Inf, length(plo)); ub = fill(Inf, length(phi)))
+            lb_user, ub_user = lb, ub
             lb = max.(lb, plo)
             ub = min.(ub, phi)
+            empty = findfirst(i -> lb[i] > ub[i], eachindex(lb))
+            if empty !== nothing
+                name = _flat_names_for_free(fe, collect(free_names))[empty]
+                prior = getfield(get_priors(fe), name)
+                throw(
+                    ArgumentError(
+                        "$(method_label): the bounds [$(lb_user[empty]), $(ub_user[empty])] (transformed scale) of `$(name)` do not overlap the support [$(minimum(prior)), $(maximum(prior))] of its prior, so the posterior density is zero on the whole box. Widen lb/ub or change the prior."
+                    )
+                )
+            end
             prior_bounds = !use_bounds
             use_bounds = true
         end
@@ -2047,9 +2079,14 @@ function _warn_ebe_grad_tol(
     all(iszero, norms) && return nothing
     if _ebe_grad_exceeds(norms, tol)
         bounded = _bounded_support_res(dm, θu)
-        hint = isempty(bounded) ? "" :
-            " Random effect(s) $(join(string.(bounded), ", ")) have bounded support: a mode on the support edge has a non-zero gradient there; GHQuadrature or an unbounded reparameterisation (e.g. a Normal random effect on the log scale) avoids this."
-        @warn "$(label): the returned empirical Bayes estimates do not satisfy the EBE gradient tolerance for all batches; treat the marginal-likelihood approximation with care.$(hint)" max_grad = maximum(norms) grad_tol = tol
+        res_list = join(string.(bounded), ", ")
+        # GHQuadrature centers batches with bounded REs in the transport reference space
+        ghq = label == "GHQuadrature" && !isempty(bounded)
+        care = ghq ? "." : "; treat the marginal-likelihood approximation with care."
+        hint = isempty(bounded) ? "" : ghq ?
+            " Random effect(s) $(res_list) have bounded support: a mode on the support edge has a non-zero gradient there. GHQuadrature places the nodes of batches with these random effects in the transport reference space, where this mode is only a starting point, so for them only the returned empirical Bayes estimates are affected, not the marginal likelihood." :
+            " Random effect(s) $(res_list) have bounded support: a mode on the support edge has a non-zero gradient there; GHQuadrature or an unbounded reparameterisation (e.g. a Normal random effect on the log scale) avoids this."
+        @warn "$(label): the returned empirical Bayes estimates do not satisfy the EBE gradient tolerance for all batches$(care)$(hint)" max_grad = maximum(norms) grad_tol = tol
     end
     return nothing
 end
@@ -2245,7 +2282,7 @@ function get_random_effects(
         )
     end
     if get_result(res) isa PooledResult
-        return _pooled_re_dataframes(dm, get_eta_vec(get_result(res)); flatten = flatten)
+        return _pooled_re_dataframes(dm, _pooled_eta_vec(dm, res); flatten = flatten)
     end
     if get_result(res) isa MCMCResult
         # posterior means over all post-warmup draws (#473)
@@ -2401,16 +2438,36 @@ _same_constants_re(dm::DataModel, a, b) = a === b ||
     _normalize_constants_re(dm, _as_namedtuple(a); strict = false) ==
     _normalize_constants_re(dm, _as_namedtuple(b); strict = false)
 
-# Content hash of the data a fit used, kept in the fit keywords when the fit does not store
-# its DataModel, so the stored EB modes are reused only for the same data.
+# Content hash of the data, the DataModel options and the model of a fit, kept in the fit
+# keywords when the fit does not store its DataModel, so the stored EB modes are reused only
+# for the same likelihood. Options and model enter as strings, so the hash is session-stable.
 function _data_fingerprint(dm::DataModel)
     df = get_df(dm)
-    h = hash(get_primary_id(dm), hash(propertynames(df)))
+    cfg = dm.config
+    opts = (
+        cfg.primary_id, cfg.time_col, cfg.evid_col, cfg.amt_col, cfg.rate_col, cfg.cmt_col,
+        cfg.obs_cols, cfg.saveat_mode, cfg.t0, cfg.weights_col, _lik_weights_col(dm),
+    )
+    h = hash(string(opts), hash(_model_signature(get_model(dm))))
+    h = hash(propertynames(df), h)
     for c in eachcol(df)
         h = _hash_elements(c, h)
     end
     return h
 end
+
+# ponytail: models that differ only in objects named in their source (a chain, a helper's
+# captured value) share a signature.
+function _model_signature(m::Model)
+    src = get_source(m)
+    src === nothing && return _nl_model_show_line(m)
+    return string(map(_strip_linenums, src))
+end
+
+# Source without line numbers (also those of macro calls): a model defined elsewhere matches.
+_strip_linenums(x) = x
+_strip_linenums(::LineNumberNode) = nothing
+_strip_linenums(ex::Expr) = Expr(ex.head, map(_strip_linenums, ex.args)...)
 
 # Element-wise: `hash(::AbstractArray)` samples long arrays.
 function _hash_elements(c, h::UInt)
@@ -2738,12 +2795,9 @@ function _sample_mcmc_bstars_raw(
     haskey(tkwargs, :progress) || (tkwargs = merge(tkwargs, (progress = false,)))
     haskey(tkwargs, :verbose) || (tkwargs = merge(tkwargs, (verbose = false,)))
     batch_rngs = _spawn_child_rngs(rng, n_batches)
-    last_params = Vector{Any}(undef, n_batches)
-    for bi in 1:n_batches
-        info = batch_infos[bi]
-        last_params[bi] = get_n_b(info) == 0 ? nothing :
-            _b_to_last_params(bstars[bi], info, re_names)
-    end
+    # Every sampler takes a flat b as its start (the Turing ext converts it); a
+    # NamedTuple start is ignored by the native samplers, which then draw from the prior.
+    last_params = Any[warm_start ? Vector{Float64}(bstars[bi]) : nothing for bi in 1:n_batches]
     bstars_per_sample = Vector{Vector{Any}}(undef, n_samples)
     tkwargs_noadapt = merge(tkwargs, (n_adapt = 0,))
     for s in 1:n_samples
@@ -2769,8 +2823,8 @@ end
 
 # Draw n_samples from the conditional posterior of the random effects for every
 # batch, dispatching on the fit type: Laplace/GHQuadrature use the Gaussian Laplace
-# approximation, VEM its fitted variational q, MCEM/SAEM reuse the E-step MCMC kernel. Shared by fit_cv's
-# :conditional CV path and predict's :marginal mode.
+# approximation, VEM its fitted variational q, MCEM/SAEM reuse the E-step MCMC kernel. Used by fit_cv's
+# :conditional CV path.
 function _sample_conditional_bstars(
         dm::DataModel, batch_infos, bstars, θu, const_cache,
         ll_cache, res::FitResult, n_samples::Int, rng::AbstractRNG;
@@ -3060,6 +3114,9 @@ function reestimate_ebes(
     supported = get_result(res) isa FrequentistREResult ||
         get_result(res) isa MCEMResult || get_result(res) isa SAEMResult
     supported || error("reestimate_ebes is not supported for this fitting method.")
+    ebe_multistart_sampling = _as_symbol(ebe_multistart_sampling)
+    ebe_multistart_sampling in (:lhs, :random, :mcmc) ||
+        error("reestimate_ebes: ebe_multistart_sampling must be :lhs, :random or :mcmc, got :$(ebe_multistart_sampling).")
     sampling_sym = ebe_multistart_sampling == :mcmc ? :lhs : ebe_multistart_sampling
     ebe = EBEOptions(
         ebe_optimizer, ebe_optim_kwargs, ebe_adtype, ebe_grad_tol,
@@ -3128,8 +3185,11 @@ function reestimate_ebes(
             ll_cache_local = ll_cache isa Vector ? ll_cache[1] : ll_cache
             for bi in eachindex(bstars)
                 bi ∈ active_set && continue
-                bstars[bi] = _laplace_default_b0(
-                    dm, batch_infos[bi], θu, const_cache_pre, ll_cache_local
+                bstars[bi] = _re_b_in_support!(
+                    _laplace_default_b0(
+                        dm, batch_infos[bi], θu, const_cache_pre, ll_cache_local
+                    ),
+                    dm, batch_infos[bi], θu, ll_cache_local
                 )
             end
             bstars
@@ -3247,7 +3307,7 @@ function get_loglikelihood(
         return sum(parts)
     elseif get_result(res) isa PooledResult
         return loglikelihood(
-            dm, θu, get_eta_vec(get_result(res)); ode_args = ode_args,
+            dm, θu, _pooled_eta_vec(dm, res); ode_args = ode_args,
             ode_kwargs = ode_kwargs, serialization = serialization
         )
     elseif get_result(res) isa Union{MCMCResult, VIResult}
@@ -3385,7 +3445,8 @@ Laplace, FOCEI, VEM, SAEM, MCEM, GHQuadrature.
 - `rng`: random number generator for EBE multistart (if needed). Monte Carlo
   sampling (`mc_integrator`, `fallback`) uses one independent stream per batch, seeded
   from `rng`, so results do not depend on `serialization`.
-- `jitter`: initial jitter for Cholesky of negative Hessian (default 1e-6).
+- `jitter`: has no effect. Nodes are placed only where `-H` is positive definite without
+  jitter; otherwise `fallback` applies.
 - `mc_integrator::Union{Nothing, MCIntegrator}`: if not `nothing`, use Monte Carlo
   sampling for **all** batches instead of AGHQ. See [`MCIntegrator`](@ref).
 - `fallback::Union{Nothing, MCIntegrator}`: what to do when the Cholesky of `-H` fails
@@ -3560,8 +3621,7 @@ function _quadrature_batch_ll(
             else
                 error(
                     "get_loglikelihood_quadrature: Cholesky of -H failed for batch $bi. " *
-                        "Pass fallback=MCIntegrator(...) to use sampling as fallback, " *
-                        "or increase `jitter`."
+                        "Pass fallback=MCIntegrator(...) to use sampling as fallback."
                 )
             end
         end
@@ -3629,7 +3689,13 @@ const _QUAD_AUTO_MAX_LEVEL_SCALAR = 255
 const _QUAD_AUTO_MAX_LEVEL_MULTI = 15
 
 function _quadrature_auto_level(dm::DataModel, res::FitResult, kw; tol = 1.0e-2, max_level = nothing)
-    _, batch_infos, _ = _build_re_batch_infos(dm, _res_constants_re(res, kw.constants_re))
+    cre = _res_constants_re(res, kw.constants_re)
+    # the same layout as the evaluation, with the annealed SAEM levels pinned (#578)
+    if get_result(res) isa SAEMResult && hasproperty(res.result.notes, :anneal_to_fixed)
+        θu = _symmetrize_psd_params(get_params(res; scale = :untransformed), get_fixed(get_model(dm)))
+        cre = _saem_anneal_constants_re(dm, θu, res.result.notes.anneal_to_fixed, cre)
+    end
+    _, batch_infos, _ = _build_re_batch_infos(dm, cre)
     infos = [info for info in batch_infos if get_n_b(info) > 0]
     fit_lvl = get_result(res) isa GHQuadratureResult ? _ghq_fit_level(res) : :auto
     lvl = fit_lvl isa Integer ? Int(fit_lvl) :
@@ -3827,8 +3893,10 @@ function _cdll_terms(
         elseif eta isa NamedTuple
             return getproperty(getproperty(eta, rn), Symbol(string(levval)))
         elseif eta === :mean
-            return _re_mean_or_zero(
-                level_dist[ri][li], get_dims(re_cache)[ri], get_is_scalar(re_cache)[ri]
+            dist = level_dist[ri][li]
+            return _re_value_in_support(
+                rn, dist,
+                _re_mean_or_zero(dist, get_dims(re_cache)[ri], get_is_scalar(re_cache)[ri])
             )
         else # :ebe
             return ebe_map[ri][Symbol(string(levval))]
@@ -4113,11 +4181,12 @@ function _check_serialization(s, option::AbstractString = "serialization")
 end
 
 # A typo or a method option passed to `fit_model` otherwise fails as a multi-screen
-# "unsupported keyword" MethodError from the estimator (#465). Methods that slurp
-# `kwargs...` (MCMC, VI) are not checked.
+# "unsupported keyword" MethodError from the estimator (#465). MCMC and VI slurp
+# `kwargs...`, so their keywords are checked against the extension implementations.
 function _check_fit_kwargs(dm::DataModel, method, args, kwargs::NamedTuple)
     m = _base_method(method)
-    f = m isa GHQuadrature ? _fit_model_scalar : _fit_model
+    f = m isa GHQuadrature ? _fit_model_scalar :
+        m isa MCMC ? _mcmc_fit_impl : m isa VI ? _vi_fit_impl : _fit_model
     decl = try
         Base.kwarg_decl(which(f, Tuple{typeof(dm), typeof(m), map(typeof, args)...}))
     catch
@@ -4125,12 +4194,24 @@ function _check_fit_kwargs(dm::DataModel, method, args, kwargs::NamedTuple)
     end
     any(k -> endswith(string(k), "..."), decl) && return nothing
     name = nameof(typeof(m))
+    # VI ignores `constants_re`; MCMC has nothing to fix on a model without random effects.
+    if (m isa VI || (m isa MCMC && isempty(get_re_names(get_random(get_model(dm)))))) &&
+            !isempty(get(kwargs, :constants_re, NamedTuple()))
+        throw(
+            ArgumentError(
+                "fit_model: $(name) does not support `constants_re` for this model" *
+                    (m isa VI ? " (VI is fixed-effects only)." : " (it has no random effects).")
+            )
+        )
+    end
     for k in keys(kwargs)
         k in decl && continue
         hint = if k in (:optim_kwargs, :optimizer, :adtype, :lb, :ub, :ignore_model_bounds)
             " `$(k)` is an option of the method: pass it to the constructor, e.g. `$(name)(; $(k) = ...)`."
         elseif k === :constants_re
             " $(name) does not support `constants_re`."
+        elseif k in (:n_samples, :n_adapt, :max_iter) && (m isa MCMC || m isa VI)
+            " `$(k)` is an option of the method: pass it in `turing_kwargs`, e.g. `$(name)(; turing_kwargs = ($(k) = ...,))`."
         else
             ""
         end
@@ -4440,10 +4521,11 @@ end
     return cb === nothing ? base : merge(base, (callback = cb,))
 end
 
-# A dense solve also steps onto the observation times (with the formulas' constant time
-# offsets), so states are read at saved points: Enzyme's reverse solve rule drops the
-# cotangent of the interpolation stages, which biased the gradient.
-function _ll_dense_tstops(dm::DataModel, idx::Int, ind::Individual)
+# A dense solve also steps onto the observation times and the formula times known per row
+# (constant offsets; `known`: covariate and constant-expression times), so states are read
+# at saved points: Enzyme's reverse solve rule drops the cotangent of the interpolation
+# stages, which biased the gradient.
+function _ll_dense_tstops(dm::DataModel, idx::Int, ind::Individual, known)
     model = get_model(dm)
     de = get_de(model)
     offsets, _ = get_formulas_time_offsets(
@@ -4456,7 +4538,26 @@ function _ll_dense_tstops(dm::DataModel, idx::Int, ind::Individual)
         τ = Float64(t + off)
         t0 < τ <= t1 && push!(ts, τ)
     end
+    if !isempty(known)
+        vary, dyn = get_vary(get_series(ind)), get_dyn(get_series(ind))
+        for k in eachindex(tvals)
+            vrow = _vary_row(vary, dyn, tvals, k)
+            for a in known
+                τ = _formula_time_value(a, vrow, get_const_cov(ind))
+                τ isa Real && t0 < τ <= t1 && push!(ts, Float64(τ))
+            end
+        end
+    end
     return sort!(unique!(ts))
+end
+
+# Time arguments of state/signal calls that are known per row without being a constant
+# offset of `t` (`x(t + dt)` with `dt` a covariate), see `_formula_time_queries`.
+function _ll_known_time_args(dm::DataModel)
+    model = get_model(dm)
+    de = get_de(model)
+    queries = _formula_time_queries(model, get_de_states(de), get_de_signals(de), get_covariates(model))
+    return unique!(reduce(vcat, (q[3] for q in queries); init = Any[]))
 end
 
 function _ll_build_prob_template(f!_use, u0, tspan, p_flat, cb, saveat_use, tstops)
@@ -4691,22 +4792,23 @@ function _postfit_stationary(g, z; scale = 1.0)
     return all(isfinite, gz) && maximum(abs, gz; init = 0.0) <= 1.0e-3 * scale
 end
 
+# Per individual: batch weight times likelihood weight.
+_ind_wvs(dm::DataModel) = [_ind_wv(dm, i) for i in eachindex(get_individuals(dm))]
+
 # A common weight factor below 1 scales the objective down; the post-fit tolerances follow
 # it (#459). Capped at 1 so large weights do not loosen the checks.
 function _weight_scale(dm::DataModel)
-    w = get_weights(dm)
-    w === nothing && return 1.0
-    pos = [x for x in w if x > 0]
+    _no_weights(dm) && return 1.0
+    pos = [x for x in _ind_wvs(dm) if x > 0]
     isempty(pos) && return 1.0
     return min(1.0, sum(pos) / length(pos))
 end
 
 function _warn_small_weights(dm::DataModel)
-    w = get_weights(dm)
-    (w === nothing || isempty(w)) && return nothing
-    wmax = maximum(w)
+    _no_weights(dm) && return nothing
+    wmax = maximum(_ind_wvs(dm); init = 0.0)
     0 < wmax < 1.0e-6 &&
-        @warn "All DataModel weights are below 1e-6 (largest $(wmax)). The objective shrinks by the same factor, so optimizer tolerances can stop the fit near its start. Estimates do not depend on a common weight factor; rescale the weights, e.g. to mean 1."
+        @warn "All DataModel weights are below 1e-6 (`weights` times `likelihood_weights` per individual, largest $(wmax)). The objective shrinks by the same factor, so optimizer tolerances can stop the fit near its start. Estimates do not depend on a common weight factor; rescale the weights, e.g. to mean 1."
     return nothing
 end
 
@@ -5762,11 +5864,42 @@ end
     return -ly - log(σ) - 0.5 * log(2π) - 0.5 * z * z
 end
 
+# ForwardDiff orders Duals lexicographically, so p = Dual(1.0, +ε) fails `p <= 1` although
+# p = 1.0 passes: range checks on a probability compare its primal value (#593).
 @inline function _fast_logpdf(dist::Bernoulli, y)
     p = dist.p
-    (p >= 0 && p <= 1) || return -Inf
+    p0 = _primal(p)
+    (p0 >= 0 && p0 <= 1) || return -Inf
     return y == 1 ? log(p) : y == 0 ? log1p(-p) : -Inf
 end
+
+# StatsFuns' `binomlogpdf` clamps p and tests `p > 1`, which drops a saturated Dual to -Inf
+# (or its derivative to 0). Only p0 in {0, 1} is handled here; interior p keeps Distributions.
+@inline function _fast_logpdf(dist::Binomial{<:ForwardDiff.Dual}, y)
+    p = dist.p
+    p0 = _primal(p)
+    0 < p0 < 1 && return nothing
+    (p0 == 0 || p0 == 1) || return -Inf
+    n = dist.n
+    (0 <= y <= n && isinteger(y)) || return -Inf
+    return _xlogy(y, p) + _xlogy(n - y, 1 - p)
+end
+
+# Formulas build Bernoulli, Binomial, Geometric, NegativeBinomial and Categorical through
+# here (`_PROB_CHECKED_DISTS`). Float64 arguments take the plain constructor; with Duals the
+# argument check runs on the primal values (same DomainError as Float64) and is skipped on
+# the Duals, whose lexicographic order rejects a saturated p = Dual(1.0, +ε).
+@inline _outcome_dist(D, args...) = D(args...)
+@inline function _outcome_dist(
+        D::Union{Type{Bernoulli}, Type{Binomial}, Type{Geometric}, Type{NegativeBinomial}, Type{Categorical}},
+        args...
+    )
+    _any_dual(args...) || return D(args...)
+    D(map(_primal, args)...)
+    return D(args...; check_args = false)
+end
+@inline _any_dual() = false
+@inline _any_dual(a, rest...) = a isa ForwardDiff.Dual || a isa AbstractArray{<:ForwardDiff.Dual} || _any_dual(rest...)
 
 # `0 * log(0) == NaN` would score the valid boundary case Poisson(0) at y=0 as
 # impossible; xlogy fixes the limit and keeps a zero (Dual) derivative there (#249).
@@ -5904,8 +6037,11 @@ function _build_ll_cache_single(
     end
     vary_cache = _build_vary_cache(dm)
     saveat_cache = _build_fit_saveat_cache(dm, force_saveat)
-    dense_tstops = (prob_templates === nothing || saveat_cache !== nothing) ? nothing :
-        [_ll_dense_tstops(dm, i, ind) for (i, ind) in enumerate(get_individuals(dm))]
+    dense_tstops = nothing
+    if prob_templates !== nothing && saveat_cache === nothing
+        known = _ll_known_time_args(dm)
+        dense_tstops = [_ll_dense_tstops(dm, i, ind, known) for (i, ind) in enumerate(get_individuals(dm))]
+    end
     event_cbs = _build_event_cache(dm)
     return _LLCache(
         get_helper_funs(get_model(dm)),
@@ -6185,6 +6321,37 @@ function _re_mean(dist)
     m = _re_marginals(dist)
     m === nothing && return mean(dist)
     return [mean(mi) for mi in m]
+end
+
+# Population plug-in `v` (prior mean, or the zero fallback when `mean` is undefined)
+# replaced by the Monte Carlo mean of `predict(re_mode = :population)` where the prior
+# has no density at `v` (LogitNormal, MvLogitNormal); other priors keep `v`. The Monte
+# Carlo draws are Float64 only, so a Dual prior (AD over θ) keeps `v` as before.
+function _re_value_in_support(re::Symbol, dist, v)
+    lp = try
+        logpdf(dist, v)
+    catch
+        return v
+    end
+    (lp isa Float64 && !isfinite(lp)) || return v
+    m = _re_population_mean(re, dist, length(v))
+    return v isa AbstractVector ? collect(float.(m)) : float(first(m))
+end
+
+# `_re_value_in_support` applied to every level of the natural-layout batch modes `b`.
+function _re_b_in_support!(b, dm::DataModel, info, θ::ComponentArray, cache)
+    dists_builder = create_random_effect_distribution(get_random(get_model(dm)))
+    θ_re = _symmetrize_psd_params(θ, get_fixed(get_model(dm)))
+    for (ri, re) in enumerate(get_re_names(get_laplace_cache(get_re_group_info(dm))))
+        rinfo = get_re_info(info)[ri]
+        for (li, _) in enumerate(get_levels(get_re_map(rinfo)))
+            const_cov = get_const_cov(get_individuals(dm)[get_reps(rinfo)[li]])
+            dist = getproperty(dists_builder(θ_re, const_cov, cache.model_funs, cache.helpers), re)
+            r = get_ranges(rinfo)[li]
+            b[r] .= _re_value_in_support(re, dist, length(r) == 1 ? b[first(r)] : b[r])
+        end
+    end
+    return b
 end
 
 """

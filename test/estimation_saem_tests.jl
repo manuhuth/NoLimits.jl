@@ -10,6 +10,7 @@ using OptimizationBBO
 using LinearAlgebra
 using ComponentArrays
 using ForwardDiff
+using JLD2
 
 const SAEM_FAST = (maxiters = 2, t0 = 1, kappa = 0.6, mcmc_steps = 1, q_store_max = 2)
 
@@ -696,6 +697,16 @@ end
     re = NoLimits.get_random_effects(dm, res)
     @test all(==(0.0), re.η_site.η_site_1)
     @test nrow(re.η_id) == 4 && all(isfinite, re.η_id.η_id_1)
+
+    # The DataModel check counts batches with the annealed level pinned, as the stored modes do.
+    @test length(NoLimits.get_eb_modes(NoLimits.get_result(res))) == 4
+    dm2 = DataModel(fx_mg_model(), fx_mg_df(); primary_id = :ID, time_col = :t)
+    @test NoLimits._check_dm_matches_fit(dm2, res, "test") === nothing
+    path = tempname() * ".jld2"
+    save_fit(path, res; include_data = true)
+    @test NoLimits.get_random_effects(load_fit(path; dm = dm2)).η_id == re.η_id
+    @test NoLimits.get_random_effects(load_fit(path; model = fx_mg_model())).η_id == re.η_id
+    rm(path)
 end
 
 @testset "SAEM constants_re" begin
@@ -709,6 +720,33 @@ end
         constants_re = (; η = (; A = 0.0))
     )
     @test res isa FitResult
+end
+
+@testset "SAEM anneal_to_fixed with user-pinned levels of the annealed RE (#578)" begin
+    dm = fx_mg_dm()
+    anneal = NoLimits.SAEM(;
+        louis_draws = 50, sampler = MH(),
+        turing_kwargs = (n_samples = 2, n_adapt = 2, progress = false),
+        anneal_to_fixed = (:η_site,), SAEM_FAST...
+    )
+    res = fit_model(dm, anneal)
+    # one annealed level pinned by the user: the other levels keep the prior mean
+    pinA = (; η_site = (; A = 0.3))
+    resA = fit_model(dm, anneal; constants_re = pinA)
+    for re_site in (
+            NoLimits.get_random_effects(dm, resA).η_site,
+            NoLimits.get_random_effects(dm, res; constants_re = pinA).η_site,
+        )
+        site = Dict(string.(re_site.SITE) .=> re_site.η_site_1)
+        @test site["A"] == 0.3 && site["B"] == 0.0
+    end
+
+    # the level = :auto search uses the evaluated layout (annealed levels pinned): scalar
+    # batches, so it compares level L with 2L + 1
+    logs, _ = Test.collect_test_logs(() -> NoLimits.get_marginal_likelihood(dm, res))
+    msg = only(string(l.message) for l in logs if occursin("agree", string(l.message)))
+    lv = parse.(Int, match(r"levels (\d+) and (\d+) agree", msg).captures)
+    @test lv[2] == 2 * lv[1] + 1
 end
 
 @testset "SAEM threaded updates" begin

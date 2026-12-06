@@ -1097,6 +1097,33 @@ end
     )
 
     @test_throws ErrorException DataModel(model, df_bad; primary_id = :ID, time_col = :t)
+
+    # A fixed effect named like a synthesized flat name (x_1) is not a covariate.
+    model_flat = @Model begin
+        @fixedEffects begin
+            x_1 = RealNumber(1.0)
+            σ = RealNumber(0.5; scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+            x = CovariateVector([:z1, :z2])
+        end
+        @randomEffects begin
+            η = RandomEffect(Normal(x_1, 0.3); column = :ID)
+        end
+        @formulas begin
+            y ~ Normal(η + 0.1 * x.z1 - 0.2 * x.z2, σ)
+        end
+    end
+    F = Union{Missing, Float64}
+    df_flat = DataFrame(
+        ID = [1, 1, 2, 2], t = [0.0, 1.0, 0.0, 1.0],
+        z1 = F[0.1, 0.2, 0.3, 0.4], z2 = [1.0, 2.0, 3.0, 4.0], y = [1.0, 1.1, 0.9, 1.2]
+    )
+    dm_flat = DataModel(model_flat, df_flat; primary_id = :ID, time_col = :t)
+    @test get_re_covariate_usage(dm_flat).η == Symbol[]
+    # A missing-free Union column is stored narrowed.
+    @test eltype(get_individual(dm_flat, 1).series.vary.x.z1) === Float64
 end
 
 @testset "DataModel RE validation ignores varying covariates" begin
@@ -1212,9 +1239,17 @@ end
     d = copy(ref); d.z[evt] .= NaN
     @test ll(mk(d)) == ll_ref
     d = copy(ref); d.z[evt] .= missing
-    @test ll(mk(d)) == ll_ref
+    dm = mk(d)
+    @test ll(dm) == ll_ref
+    @test eltype(get_individual(dm, 1).series.vary.z) === Float64
     d = copy(ref); d.z[2] = NaN
     @test_throws "non-finite value NaN in row 2" mk(d)
+
+    # Non-finite AMT/RATE name the row of the frame.
+    d = copy(ref); d.AMT[evt[end]] = NaN
+    @test_throws "non-finite value NaN in row $(evt[end])" mk(d)
+    d = copy(ref); d.RATE[evt[end]] = Inf
+    @test_throws "non-finite value Inf in row $(evt[end])" mk(d)
 
     # Constant covariates: read from the individual's non-missing rows.
     d = copy(ref); d.wt[evt] .= missing
@@ -1419,6 +1454,29 @@ end
     dm_dense = DataModel(model_dense, df; primary_id = :ID, time_col = :t)
     ind1_dense = get_individual(dm_dense, 1)
     @test ind1_dense.tspan == (0.0, 1.25)
+
+    # An offset that is not `t +- literal` is named as such under :saveat.
+    model_expr = @Model begin
+        @fixedEffects begin
+            a = RealNumber(0.1)
+            σ = RealNumber(0.5)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @DifferentialEquation begin
+            D(x1) ~ -a * x1
+        end
+        @initialDE begin
+            x1 = 1.0
+        end
+        @formulas begin
+            y ~ Normal(x1(t + 2 * 0.125), σ)
+        end
+    end
+    @test_throws "time offsets that are not" DataModel(
+        set_solver_config(model_expr; saveat_mode = :saveat), df; primary_id = :ID, time_col = :t
+    )
 end
 
 @testset "DataModel errors on negative time offsets" begin
@@ -1523,6 +1581,42 @@ end
         logpdf(Normal(exp(-2v[1]), v[2]), 0.52)
     @test ll2(collect(θ2)) ≈ ll2_an(collect(θ2)) rtol = 1.0e-7
     @test ForwardDiff.gradient(ll2, collect(θ2)) ≈ ForwardDiff.gradient(ll2_an, collect(θ2)) rtol = 1.0e-5
+    # Output paths solve up to such a time instead of clamping it (#567): simulate_data and
+    # get_residuals report x(12) on the missing y1 row on both ODE paths. Before the start
+    # (y2 at t = 0) the clamp to x(0) stays (#512).
+    k2 = θ2.k
+    for cf in (:off, :auto)
+        mc = set_solver_config(model2; closed_form = cf, kwargs = (; abstol = 1.0e-10, reltol = 1.0e-10))
+        dmc = DataModel(mc, df2; primary_id = :ID, time_col = :t)
+        sim2 = simulate_data(dmc; replace_missings = true, noise = false)
+        @test sim2.y1[3] ≈ exp(-12k2) rtol = 1.0e-6
+        @test sim2.y2[1:2] ≈ [1.0, 1.0] rtol = 1.0e-8
+        r2 = get_residuals(dmc; residuals = [:raw])
+        @test only(r2.fitted[(r2.observable .== :y1) .& (r2.time .== 2.0)]) ≈ exp(-12k2) rtol = 1.0e-6
+        # An infusion (rate 0.5 on [0.5, 4.5]) that stops after the span end: x(9) on the
+        # missing y1 row includes the stop on both paths.
+        df3 = DataFrame(
+            ID = 1, t = [0.5, 1.0, 2.0, 3.0], dt = [0.0, 0.0, 0.0, 3.0], EVID = [1, 0, 0, 0],
+            AMT = [2.0, 0.0, 0.0, 0.0], RATE = [0.5, 0.0, 0.0, 0.0], CMT = 1,
+            y1 = Union{Missing, Float64}[missing, 1.1, 1.3, missing],
+            y2 = Vector{Union{Missing, Float64}}(missing, 4)
+        )
+        dm3 = @test_logs (:warn, r"truncat") match_mode = :any DataModel(
+            mc, df3; primary_id = :ID, time_col = :t, evid_col = :EVID, amt_col = :AMT,
+            rate_col = :RATE, cmt_col = :CMT
+        )
+        @test last(get_individual(dm3, 1).tspan) < 4.5
+        x9 = exp(-9k2) + 0.5 / k2 * (1 - exp(-4k2)) * exp(-4.5k2)
+        @test simulate_data(dm3; replace_missings = true, noise = false).y1[4] ≈ x9 rtol = 1.0e-6
+    end
+    # Covariate formula times inside the span are stops of the dense likelihood solve, like
+    # the observation times and the constant offsets: states are read at saved points (#568).
+    df2c = DataFrame(
+        ID = 1, t = [0.0, 1.0, 2.0, 3.0], dt = [0.15, 0.2, 0.0, 0.0],
+        y1 = [1.0, 0.7, 0.5, 0.4], y2 = Union{Missing, Float64}[missing, missing, 0.78, 0.52]
+    )
+    dm2c = DataModel(m2, df2c; primary_id = :ID, time_col = :t)
+    @test NoLimits.build_ll_cache(dm2c).dense_tstops[1] == [0.0 + 2 * 0.15, 1.0, 1.0 + 2 * 0.2, 2.0, 3.0]
     # y2 observed at t = 0.5 needs x(-0.5): still rejected, naming the outcome.
     df2_bad = DataFrame(
         ID = 1, t = [0.5, 1.0], dt = 0.0,
@@ -1605,6 +1699,8 @@ end
     @test err_up isa ErrorException
     @test occursin("later than the dynamic covariate support", err_up.msg)
     @test occursin("2.5", err_up.msg)
+    # Output paths do not solve this DE past the covariate support for x1(t + 0.5) (#567).
+    @test !NoLimits._needs_offset_probe(model)
 
     # Shifted dynamic-covariate calls in @formulas are checked against the support too.
     shift_model = @Model begin
@@ -2114,6 +2210,13 @@ end
             ID = [1, 1], t = [1.0, 0.0], y = [1.0, 1.1]
         )
     )
+    # The listed IDs are the first ones in data order.
+    @test_logs (:warn, r"within ID s1, s2, s3, s4, s5\.") match_mode = :any build(
+        DataFrame(
+            ID = repeat(["s$i" for i in 1:12]; inner = 2), t = repeat([1.0, 0.0], 12),
+            y = collect(range(0.5, 1.5; length = 24))
+        )
+    )
 
     model_re = @Model begin
         @fixedEffects begin
@@ -2191,6 +2294,15 @@ end
     @test !NoLimits._has_observations(dm_none)
     @test NoLimits._obs_is_missing([missing, missing])
     @test !NoLimits._obs_is_missing([0.1, 0.2])
+
+    # Vector cells are copied: in-place edits of the caller's cells do not reach a DataModel.
+    for src in (identity, DataFrames.Tables.columntable)
+        df_cells = DataFrame(ID = [1, 1], t = [0.0, 1.0], y = [[0.1, 0.2], [0.3, 0.4]])
+        dm_cells = DataModel(model, src(df_cells); primary_id = :ID, time_col = :t)
+        df_cells.y[1] .= 99.0
+        @test get_df(dm_cells).y[1] == [0.1, 0.2]
+        @test get_individual(dm_cells, 1).series.obs.y[1] == [0.1, 0.2]
+    end
 end
 
 @testset "batch and likelihood weights column validation" begin

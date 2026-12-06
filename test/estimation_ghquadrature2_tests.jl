@@ -532,6 +532,14 @@ end  # @testset "Anisotropic sparse grids"
 # Progressive refinement: level::Vector{Int}
 # ============================================================
 
+@testset "GHQuadrature holds warnings until the returned level is known (#594)" begin
+    v, logs = @test_logs (:info, "passed") NoLimits._ghq_held(
+        () -> (@warn "held"; @info "passed"; 1)
+    )
+    @test v == 1
+    @test_logs (:warn, "held") NoLimits._ghq_replay(logs)
+end
+
 @testset "GHQuadrature progressive refinement (level::Vector{Int})" begin
     function _make_progressive_dm(; n_id = 10, n_obs = 5, rng = MersenneTwister(42))
         ids = repeat(1:n_id, inner = n_obs)
@@ -916,6 +924,12 @@ end
     @test rc.rule_check.loglikelihood ≈ exact atol = 1.0e-8
     @test rc.rule_check.loglikelihood_finer ≈ exact atol = 1.0e-8
     @test isempty(rc.rule_check.fallback_batches)
+    # The level-5 rule for 8 REs exceeds the node limit: the skipped check is reported (#594).
+    @test NoLimits._batch_grid_bound(dm, infos[1], 5) > NoLimits._GHQ_AUTO_MAX_NODES
+    rc3 = @test_logs (:warn, r"rule check was skipped") NoLimits._ghq_rule_check(
+        dm, infos, θ, cc, cache, 3, Any[nothing]
+    )
+    @test isnan(rc3.rule_check.loglikelihood_finer)
 end
 
 # Issue #151: on ill-conditioned batches the adaptive rule was rejected by the
@@ -1279,6 +1293,26 @@ end
     p = NoLimits.get_params(r; scale = :untransformed)
     @test maximum(abs, collect(p) .- collect(θ0)) > 1.0e-3
     @test NoLimits.get_converged(r)
+end
+
+@testset "GHQuadrature edge modes of a bounded RE warn once, without self-advice (#594)" begin
+    # Gamma(0.5, b) prior and three subjects with negative data: EB modes on η = 0.
+    n = 12
+    rng = Xoshiro(2)
+    df = DataFrame(ID = repeat(1:n, inner = 4), t = repeat([0.0, 1, 2, 4], n), y = 0.0)
+    for i in 1:n
+        q = i <= 3 ? 0.0 : rand(rng, Gamma(0.5, 1.0))
+        for k in 1:4
+            r = 4(i - 1) + k
+            df.y[r] = (i <= 3 ? -0.5 : q * exp(-0.3 * df.t[r])) + 0.3 * randn(rng)
+        end
+    end
+    dm = DataModel(_GHQ_GAMMA_DECAY_MODEL, df; primary_id = :ID, time_col = :t)
+    # `:auto` refits at several levels; only the returned level reports.
+    res = @test_logs (:warn, r"only the returned empirical Bayes estimates are affected") min_level = Base.CoreLogging.Warn fit_model(
+        dm, GHQuadrature(); constants = (; a = 0.5)
+    )
+    @test NoLimits.get_method(res).level > 5
 end
 
 # ── Mini-batching over RE batches (#281) ─────────────────────────────────────

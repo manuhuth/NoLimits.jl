@@ -162,6 +162,51 @@ end
         g_fd_num = ForwardDiff.gradient(f_num, x0)
         @test isapprox(g_rev_num, g_fd_num; rtol = 1.0e-6, atol = 1.0e-8)
     end
+
+    # Covariate formula times `x1(t + dt)` off the observation times are stops of the dense
+    # solve too, so they are not read through the interpolant either (#568).
+    model_dt = @Model begin
+        @fixedEffects begin
+            k = RealNumber(0.8, scale = :log)
+            a = RealNumber(1.2)
+            σ = RealNumber(0.3, scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+            dt = Covariate()
+        end
+        @DifferentialEquation begin
+            D(x1) ~ -k * x1
+        end
+        @initialDE begin
+            x1 = a
+        end
+        @formulas begin
+            y ~ Normal(x1(t + dt), σ)
+        end
+    end
+    model_dt = set_solver_config(
+        model_dt; saveat_mode = :dense, closed_form = :off,
+        kwargs = (; abstol = 1.0e-11, reltol = 1.0e-11)
+    )
+    df_dt = DataFrame(
+        ID = fill(1, 4), t = [0.5, 1.0, 2.0, 3.0], dt = [0.3, 0.7, 0.45, 0.0],
+        y = [0.9, 0.45, 0.3, 0.2]
+    )
+    dm_dt = DataModel(model_dt, df_dt; primary_id = :ID, time_col = :t)
+    cache_dt = NoLimits.build_ll_cache(dm_dt)
+    f_dt = let dm = dm_dt, cache = cache_dt, ax = ax
+        xv -> NoLimits.loglikelihood(
+            dm, ComponentArray(xv, ax), ComponentArray();
+            cache = cache, serialization = NoLimits.EnsembleSerial()
+        )
+    end
+    g_rev_dt = collect(
+        Enzyme.gradient(
+            set_runtime_activity(Enzyme.Reverse), Const(f_dt), copy(x0)
+        )[1]
+    )
+    @test isapprox(g_rev_dt, ForwardDiff.gradient(f_dt, x0); rtol = 1.0e-6, atol = 1.0e-8)
 end
 
 @testset "Enzyme smoke: spline input derivative and HMM log rescaling (rev)" begin
@@ -332,6 +377,15 @@ end
     r_en = fit_model(dm, mcem(NoLimits.Optimization.AutoEnzyme()); rng = Xoshiro(7), serialization = ser)
     # the M-step optimizer stops at slightly different points with the two gradients
     @test est(r_en) ≈ est(r_fd) rtol = 1.0e-2
+
+    # Default (threaded) serialization: the Q2 (builtin_stats = :none) and Q1 (default
+    # builtin_stats) objectives are evaluated serially under Enzyme (#583).
+    for kw in ((; builtin_stats = :none), NamedTuple())
+        mk = adt -> NoLimits.MCEM(; adtype = adt, maxiters = 2, progress = false, louis = false, kw...)
+        f_fd = fit_model(dm, mk(NoLimits.Optimization.AutoForwardDiff()); rng = Xoshiro(7))
+        f_en = fit_model(dm, mk(NoLimits.Optimization.AutoEnzyme()); rng = Xoshiro(7))
+        @test est(f_en) ≈ est(f_fd) rtol = 1.0e-2
+    end
 
     # SAEM refuses Enzyme when its M-step is numeric (here a and g) and keeps working
     # when every free parameter has a closed-form update (a and g held constant) (#527).

@@ -228,7 +228,7 @@ This section explains the behavior of the options whose effect is not obvious fr
 - `inner_grad_tol=:auto` resolves to `1e-8` for non-ODE models and `1e-2` for ODE models.
 - `multistart_sampling` supports `:lhs` (Latin hypercube sampling) and `:random`.
 - Hessian jitter (`jitter`, `max_tries`, `jitter_growth`): if the Cholesky factorization of `-H` fails, it is retried with increasing diagonal jitter (`jitter * jitter_growth^attempt`). When `adaptive_jitter=true`, the initial jitter is scaled by the Hessian diagonal magnitude (`jitter_scale * mean(abs(diag(-H)))`), then bounded below by `jitter`. The jitter retry acts in the inner Newton steps and helper paths: in the marginal objective a `-H` that is not positive definite without jitter scores its batch `-Inf`, so the outer optimizer backtracks (#157).
-- When the inner solve stops at a stationary point where `-H` is not positive definite (for example at the prior mean of a model that is even in the random effect), the inner multistart runs as for a large gradient, provided the batch has no usable warm start.
+- When the inner solve stops at a stationary point where `-H` is not positive definite (for example at the prior mean of a model that is even in the random effect), the inner multistart runs as for a large gradient. This check also covers a solve started from a warm start (the mode at an earlier `θ`), which can stay stationary after it has stopped being the mode.
 - Logdet gradient (`use_trace_logdet_grad`, `use_hutchinson`, `hutchinson_n`): the default uses trace-based derivatives of the logdet terms. When `use_hutchinson=true`, stochastic Hutchinson estimation with `hutchinson_n` probe vectors is used instead of the exact logdet gradient.
 - `theta_tol` is the cache tolerance for reusing objective/gradient values at nearby parameter vectors; `0.0` means reuse only for effectively identical vectors.
 - `lb`, `ub` are interpreted on transformed parameters and applied only to free fixed effects; bounds for parameters held constant via `constants` are ignored. `ignore_model_bounds=true` additionally disables the model-declared parameter bounds.
@@ -322,11 +322,16 @@ edge only (one-sided Laplace approximation).
 
 After a fit with modes on the edge at the estimate, an `@info` message names the random
 effects and the number of levels concerned; the fit is not marked as not converged for this
-reason, and the EBE gradient diagnostic ignores the slope of active coordinates. If a mode
-is pushed against an edge where the approximation cannot be applied (the log density is not
-finite at the edge, as for `Gamma` with shape below 1, or the constrained mode is not
-found), the standard formula is used for that level, a warning names the random effect, and
-the fit is marked as not converged. [`GHQuadrature`](ghquadrature.md) and an unbounded
+reason, and the EBE gradient diagnostic ignores the slope of active coordinates. If the
+log density diverges at the edge (`Gamma` or `Beta` with a shape parameter below 1), the
+approximation is not applied there: a level whose mode is pushed against such an edge makes
+the objective infeasible (`-Inf`). When this happens at every parameter value the optimizer
+visits, the fit returns the starting values with a warning and is marked as not converged.
+If the constrained mode is not found, the standard formula is used for that level, a warning
+names the random effect, and the fit is marked as not converged.
+If `P` is singular at the mode (for example two additive `Exponential` random effects, whose
+log densities are linear on the support), the formula above is undefined, the objective is
+`-Inf` there and a warning names the random effects. [`GHQuadrature`](ghquadrature.md) and an unbounded
 reparameterisation (for example a `Normal` random effect on the log scale) do not rely on
 this approximation.
 
@@ -383,7 +388,7 @@ res_threads = fit_model(dm, NoLimits.Laplace(); serialization=EnsembleThreads())
 ```
 
 !!! note "Bit-reproducibility"
-    Threaded and serial fits are bitwise identical. Each batch has its own cache slot and
+    Threaded and serial fits are bitwise identical. Each task owns a cache slot, each batch has its own
     random-number stream, results are stored by batch index, and the objective and gradient
     are summed in batch order after the threaded loop, so the thread schedule does not change
     the order of floating-point operations.

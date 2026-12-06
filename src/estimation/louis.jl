@@ -324,17 +324,29 @@ function _louis_average!(st, dm::DataModel, batch_infos, x::Vector{Float64}, dra
     return st
 end
 
-function _louis_finish(st, dm::DataModel, batch_infos, coords::Vector{Symbol}; min_n::Int = 1)
+# Monte-Carlo cancellation in E[-H] - Cov(score) (e.g. an RE sd near 0) leaves A
+# indefinite or near-singular; the marginal Hessian is then used instead (#485). The
+# condition number is taken after scaling to unit diagonal, so units do not matter (#461).
+function _louis_check(A::AbstractMatrix)
+    As = Symmetric((A + A') / 2)
+    isposdef(As) || return :indefinite
+    cond(_corr_scale(As)[2]) <= 1.0e12 || return :ill_conditioned
+    return :ok
+end
+
+# check = false (fits with penalty or extra_objective): compute_uq tests A plus their Hessian,
+# the matrix it inverts.
+function _louis_finish(
+        st, dm::DataModel, batch_infos, coords::Vector{Symbol};
+        min_n::Int = 1, check::Bool = true
+    )
     if st.n[] < min_n
         return _louis_note(st.n[] == 0 && st.nfail[] > 0 ? :nonfinite : :too_few_iterations)
     end
     A, B = _louis_matrices(st.S, st.Δw, st.Δu, dm, batch_infos)
     (all(isfinite, A) && all(isfinite, B)) || return _louis_note(:nonfinite)
-    # Monte-Carlo cancellation in E[-H] - Cov(score) (e.g. an RE sd near 0) leaves A
-    # indefinite or near-singular; the marginal Hessian is then used instead (#485).
-    As = Symmetric((A + A') / 2)
-    isposdef(As) || return _louis_note(:indefinite)
-    cond(As) <= 1.0e12 || return _louis_note(:ill_conditioned)
+    status = check ? _louis_check(A) : :ok
+    status === :ok || return _louis_note(status)
     return _louis_note(A, B, coords, st.n[], :ok)
 end
 

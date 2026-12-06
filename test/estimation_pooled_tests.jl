@@ -172,6 +172,24 @@ end
     ages = [20.0 + 2.0 * id for id in re.η.ID]
     @test all(isapprox.(re.η.η_1, θ̂.γ .* ages; atol = 1.0e-8))
 
+    # Another DataModel gets the stored plug-ins of its own individuals, by ID (#553).
+    df_sub = df[df.ID .>= 7, :][end:-1:1, :]
+    dm_sub = DataModel(model, df_sub; primary_id = :ID, time_col = :t)
+    re_sub = NoLimits.get_random_effects(dm_sub, res)
+    @test sort(re_sub.η.ID) == 7:12
+    @test all(isapprox.(re_sub.η.η_1, θ̂.γ .* [20.0 + 2.0 * id for id in re_sub.η.ID]; atol = 1.0e-8))
+    η_sub = [
+        ComponentArray(η = θ̂.γ * (20.0 + 2.0 * NoLimits._individual_id(dm_sub, i)))
+            for i in eachindex(NoLimits.get_individuals(dm_sub))
+    ]
+    @test NoLimits.get_loglikelihood(dm_sub, res; serialization = NoLimits.EnsembleSerial()) ≈
+        NoLimits.loglikelihood(dm_sub, θ̂, η_sub) atol = 1.0e-8
+    df_new = df[df.ID .== 1, :]
+    df_new.ID .= 99
+    dm_new = DataModel(model, df_new; primary_id = :ID, time_col = :t)
+    @test_throws ArgumentError NoLimits.get_random_effects(dm_new, res)
+    @test_throws ArgumentError NoLimits.get_loglikelihood(dm_new, res)
+
     df_flat = copy(fx_recov_df())
     df_flat.Age .= 30.0
     dm_flat = DataModel(fx_recov_model(), df_flat; primary_id = :ID, time_col = :t)
@@ -676,6 +694,10 @@ end
     @test isapprox(θ̂.μ, 2.0; atol = 1.0e-6)
     @test isapprox(θ̂.σ, sqrt(sum(abs2, df.y .- 2.0) / nrow(df)); rtol = 1.0e-5)
     @test NoLimits.get_converged(res)
+    # #564: lb/ub outside the prior support is an empty box.
+    @test_throws r"PooledMap: the bounds .*`μ`.*support \[0\.0, 2\.0\]" fit_model(
+        dm, NoLimits.PooledMap(; lb = (; μ = 3.0), ub = (; μ = 4.0)); serialization = NoLimits.EnsembleSerial()
+    )
 end
 
 # ─── 15. method option validation ─────────────────────────────────────────────────
@@ -817,6 +839,11 @@ end
     θu = NoLimits._pooled_init_theta(dmu, NoLimits.Laplace(), true, NamedTuple(), ser)
     @test θw.b ≈ 0.5 atol = 0.1
     @test θu.b ≈ 0.0 atol = 0.1
+    # a tiny common weight shrinks the objective below the optimizer tolerances (#554)
+    dfs = copy(dfw)
+    dfs.w .= 1.0e-12
+    dms = DataModel(model, dfs; primary_id = :ID, time_col = :t, weights = :w)
+    @test NoLimits.get_converged(fit_model(dms, NoLimits.Pooled(); ser...)) === false
 
     # a penalty on ω keeps it frozen in the pre-fit: the pooled data term carries no
     # information on ω and would drive it towards 0, a stationary point of the main fit

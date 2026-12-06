@@ -218,6 +218,25 @@ end
     @test NoLimits._bin_centers(x, edges) ≈ [0.0, 0.5, 1.0, 2.0, 3.0, 5.0, 8.0, 12.0]
     # an empty bin falls back to the edge midpoint
     @test NoLimits._bin_centers([0.0, 0.1, 3.0], [0.0, 1.0, 2.0, 3.0]) ≈ [0.05, 1.5, 3.0]
+    # tied times with unequal counts (dropout): one bin per time, none empty
+    times = [0.0, 0.5, 1.0, 3.0, 6.0, 12.0]
+    for counts in ([20, 20, 20, 20, 6, 3], fill(20, 6))
+        xt = reduce(vcat, [fill(t, c) for (t, c) in zip(times, counts)])
+        nb = NoLimits._resolve_n_bins(xt, nothing)
+        et = NoLimits._bin_edges_quantile(xt, nb)
+        bt = NoLimits._assign_bins(xt, et)
+        @test length(et) - 1 == nb == 6
+        @test [count(==(b), bt) for b in 1:nb] == counts
+        @test NoLimits._bin_centers(xt, et) ≈ times
+    end
+    # fewer bins than times: empty bins are dropped, the others keep their data
+    xt = reduce(vcat, [fill(t, c) for (t, c) in zip(1.0:12.0, [50; fill(2, 11)])])
+    et = NoLimits._bin_edges_quantile(xt, 10)
+    @test all(b -> any(==(b), NoLimits._assign_bins(xt, et)), 1:(length(et) - 1))
+    @test length(et) - 1 < 10
+    xt = [fill(10.0, 30); 11.0; fill(12.0, 60)]
+    bt = NoLimits._assign_bins(xt, NoLimits._bin_edges_quantile(xt, 2))
+    @test bt == [fill(1, 31); fill(2, 60)]
 end
 
 @testset "kernel VPC quantiles survive a degenerate bandwidth (#250.2)" begin

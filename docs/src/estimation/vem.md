@@ -145,10 +145,12 @@ With `DataModel(...; likelihood_weights = :v)` each individual's conditional log
   which cannot represent posterior correlations between random effects.
 - `expectation = :auto`, `n_samples = :auto`: quadrature for batches with at most three
   random effects, otherwise `n_samples` fixed draws (`:auto` uses max(16, 4 n_b)). With
-  fewer draws than n_b + 1 (dense family, `PlanarFlowFamily`) or a single draw (diagonal
-  family) the sample-average ELBO has no maximum, and `fit_model` raises an
-  `ArgumentError`. A `PlanarFlowFamily` always uses Monte Carlo draws;
-  `expectation = :quadrature` is rejected for it.
+  fewer draws than n_b + 1 (dense family) or a single draw (diagonal family) the
+  sample-average ELBO has no maximum, and `fit_model` raises an `ArgumentError`. A
+  `PlanarFlowFamily` always uses Monte Carlo draws; `expectation = :quadrature` is rejected
+  for it. For the flow family, more draws do not guarantee a maximum: a fit without
+  refinement (`refine = false`, or when `:auto` does not refine) can end at the iteration
+  cap with `converged = false`.
 - `init = :laplace`: start each q at the Laplace approximation of the batch posterior at
   the starting values; `:prior` starts from the random-effect prior.
 - `refine = :auto`, `refine_nodes = 64`: after the joint fit, maximize an adaptive

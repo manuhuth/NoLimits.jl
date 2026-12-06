@@ -6,6 +6,7 @@ using DataFrames
 using ComponentArrays
 using Turing
 using Random
+using Statistics
 
 const NL = NoLimits
 
@@ -58,6 +59,20 @@ end
     end
     @test sort(unique(NL.sample_random_effects(fx_laplace(); n_samples = 5).η.sample)) ==
         collect(1:5)
+
+    # SAEM/SaemixMH: the chain starts at the EB mode, so draw 1 is a posterior draw and
+    # not one sweep away from a prior draw; `warm_start = false` starts from the prior.
+    let res = fx_saem(), θ = NL.get_params(res; scale = :untransformed)
+        eb = NL.get_random_effects(res).η
+        mode = Dict(zip(eb.ID, eb.η_1))
+        psd = 1 / sqrt(1 / θ.ω^2 + 3 / θ.σ^2)   # exact posterior sd, 3 obs per ID
+        draw1(seed; kw...) = NL.sample_random_effects(
+            res; n_samples = 1, rng = Random.Xoshiro(seed), kw...
+        ).η
+        z2 = [((r.η_1 - mode[r.ID]) / psd)^2 for seed in 1:20 for r in eachrow(draw1(seed))]
+        @test mean(z2) < 2
+        @test draw1(1).η_1 != draw1(1; warm_start = false).η_1
+    end
 
     # get_random_effect_distribution rebuilds the fitted population distribution p(b | θ̂).
     d_re = NL.get_random_effect_distribution(fx_laplace(), :η)
@@ -278,6 +293,19 @@ end
         NL.get_random_effects(dm1, nostore).η[!, :η_1],
         NL.get_random_effects(fx_laplace()).η[!, :η_1]; atol = 1.0e-10
     )
+    _, bi1, _ = NL.build_re_batch_infos(dm1, NamedTuple())
+    @test NL._stored_eb_modes(dm1, nostore, bi1, NamedTuple()) !== nothing
+    # The fingerprint covers the DataModel options and the model, not only the table (#553).
+    df_w = copy(fx_re_df())
+    df_w.v = repeat([0.2, 0.4, 0.6, 0.8, 1.0, 0.3]; inner = 3)
+    fp(mod; kw...) = NL._data_fingerprint(DataModel(mod, df_w; primary_id = :ID, time_col = :t, kw...))
+    @test fp(fx_re_model()) == fp(fx_re_model())
+    @test fp(fx_re_model(); likelihood_weights = :v) == fp(fx_re_model(); likelihood_weights = :v)
+    @test fp(fx_re_model(); likelihood_weights = :v) != fp(fx_re_model())
+    @test fp(fx_re_model(); weights = :v) != fp(fx_re_model())
+    @test fp(fx_re_prior_model()) != fp(fx_re_model())
+    mc(l) = Expr(:block, LineNumberNode(l, :f), Expr(:macrocall, Symbol("@m"), LineNumberNode(l + 1, :f), :x))
+    @test NL._strip_linenums(mc(1)) == NL._strip_linenums(mc(7))
     η_ref = NL.get_random_effects(NL.reestimate_ebes(dm2, nostore)).η[!, :η_1]
     @test isapprox(NL.get_random_effects(dm2, nostore).η[!, :η_1], η_ref; atol = 1.0e-6)
     @test NL.get_loglikelihood(dm2, nostore) ≈ NL.get_loglikelihood(NL.reestimate_ebes(dm2, nostore)) atol = 1.0e-6

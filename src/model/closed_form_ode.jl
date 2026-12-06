@@ -408,8 +408,9 @@ end
 # Segment holding `t`: the last one starting strictly before `t`, so exactly at an event
 # time the state is the PRE-event value — the numerical path's convention (its callback
 # fires after the save, so `sol(t_event)` is pre-event too). Clamped to the first segment
-# at `t == t0`, where initial events are already folded into `x0`.
-@inline _cf_seg_index(seg_t, t) = max(searchsortedfirst(seg_t, t) - 1, 1)
+# at `t == t0`, where initial events are already folded into `x0`. Primal: ForwardDiff
+# orders a dual time with positive partials after an equal event time (#568).
+@inline _cf_seg_index(seg_t, t) = max(searchsortedfirst(seg_t, _primal(t)) - 1, 1)
 
 # Full state vector at time `t`: locate its segment (event-free interval), then
 # propagate from that segment's start state with its constant forcing.
@@ -541,8 +542,8 @@ function _cf_build_segments(
         mode, A, b_base::Vector{T}, x0::Vector{T}, t0f, tspan,
         events
     ) where {T}
-    tend = float(tspan[2])
-    etimes = sort!(filter(t -> t > t0f && t <= tend, collect(events.all_times)))
+    # events after the span end too (an infusion stop), so later formula times stay exact (#567)
+    etimes = sort!(filter(>(t0f), collect(events.all_times)))
     infusion = collect(Float64, events.init_infusion_rates)
     seg_t = Float64[t0f]
     seg_x0 = Vector{T}[x0]

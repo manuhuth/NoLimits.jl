@@ -93,12 +93,6 @@ function _validate_uq_options(
     dm = get_data_model(res)
     dm === nothing && return nothing
     fe = get_fixed(get_model(dm))
-    θ = get_θ0_untransformed(fe)
-    for (name, val) in Base.pairs(something(constants, NamedTuple()))
-        hasproperty(θ, name) || continue
-        (val isa AbstractArray && length(getproperty(θ, name)) == 1) &&
-            error("UQ constant $(name) is an array, but $(name) is a scalar parameter. Pass `$(name) = $(first(val))`.")
-    end
     _rethrow_as_argerror("compute_uq") do
         _validate_constants_penalty(
             fe, something(constants, NamedTuple()), something(penalty, NamedTuple())

@@ -132,6 +132,16 @@ function _normalize_adtype(adtype::Optimization.AutoEnzyme; duplicated::Bool = f
 end
 function _normalize_enzyme_adtype end
 
+# EnzymeCore (the NoLimitsEnzymeCoreExt trigger) is loaded by other dependencies; the gradient
+# needs DifferentiationInterface's Enzyme backend, which only Enzyme itself loads (#548).
+# Checked where a fit first differentiates with `adtype`, so a method may be built before
+# `using Enzyme`.
+_require_enzyme_backend(adtype) = nothing
+_require_enzyme_backend(::Optimization.AutoEnzyme) = _require_ext(
+    :DifferentiationInterfaceEnzymeExt, :Enzyme, "`adtype = AutoEnzyme()`";
+    mod = Optimization.OptimizationBase.DifferentiationInterface
+)
+
 function _fit_no_re(
         dm::DataModel, method;
         constants::NamedTuple,
@@ -202,10 +212,11 @@ function _fit_no_re(
         return -ll + _penalty_value(θu, penalty) + add
     end
 
+    _require_enzyme_backend(method.adtype)
     optf = OptimizationFunction(obj, method.adtype)
     lb, ub, use_bounds, θ0_init = _resolve_optim_bounds(
         fe, free_names, θ0_free_t, method.optimizer, method.lb, method.ub, constants;
-        ignore_model_bounds = method.ignore_model_bounds, method_label = "MLE",
+        ignore_model_bounds = method.ignore_model_bounds, method_label = string(nameof(typeof(method))),
         prior_support = method isa MAP
     )
     fit_bounds = _fit_bounds_by_name(fe, free_names, lb, ub, use_bounds, method.ignore_model_bounds)

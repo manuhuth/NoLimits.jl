@@ -329,7 +329,10 @@ end
 (o::_MStepTypedObjective)(z, p) = o.f(z, p)
 
 _mstep_plain_optf(obj, adtype::Optimization.AutoForwardDiff) = OptimizationFunction(obj, adtype)
-_mstep_plain_optf(obj, adtype) = OptimizationFunction(_MStepTypedObjective(obj), adtype)
+function _mstep_plain_optf(obj, adtype)
+    _require_enzyme_backend(adtype)
+    return OptimizationFunction(_MStepTypedObjective(obj), adtype)
+end
 
 # The M-step objectives cache their last Float64 value. Only safe where a Float64 call is
 # never differentiated: a backend tracing the primal call (Enzyme) would get a constant.
@@ -596,9 +599,9 @@ that `Laplace`/`FOCEI`/`GHQuadrature` maximize.
   `convergence_window ÷ 2`) for the drift tests. The window collects only
   post-stabilization iterates (after burn-in plus `t0` for `:robbins_monro`, after
   phase 1 for `:two_phase`) outside any active SA-anneal clamp, so the earliest possible
-  stop is `2 * convergence_window + consecutive_params` iterations after stabilization
-  ends (the tests first pass after `convergence_window + consecutive_params`, then the
-  terminal phase runs).
+  stop is `2 * convergence_window + consecutive_params - 1` iterations after
+  stabilization ends (the tests first pass after `convergence_window + consecutive_params - 1`,
+  then the terminal phase runs).
 - `suffstats`: custom sufficient statistics function, or `nothing` to use the built-in. It
   receives the `DataModel` and must apply `get_weights(dm)` itself; it cannot be combined
   with `likelihood_weights` (nor can `q_from_stats` or `mstep_closed_form`). With
@@ -5243,7 +5246,8 @@ function _fit_model(
             # iterate carries about twice the Monte Carlo error of the full schedule: finish
             # with γ_j = 1/j (j from ⌈1/γ⌉, so the step does not grow) for up to
             # `convergence_window` iterations.
-            γ > 0 || break
+            # γ = 0 or 1/γ beyond Int: θ is frozen, no terminal phase
+            1 / γ < 2.0^62 || break
             terminal_j = ceil(Int, 1 / γ)
             terminal_left = conv_window
         end
@@ -5259,6 +5263,7 @@ function _fit_model(
     θ_hat_u = inv_transform(θ_hat_t)
 
     louis_coords = _flat_names_for_free(fe, louis_names)
+    louis_check = isempty(keys(penalty)) && extra_objective === nothing
     louis_note = if louis_st === nothing
         _louis_note(louis_status)
     elseif method.saem.louis === :posterior
@@ -5269,9 +5274,9 @@ function _fit_model(
             last_chain_params, effective_n_chains, serialization,
             method.saem.louis_draws, length(diag.Q_hist)
         )
-        _louis_finish(louis_st, dm, batch_infos, louis_coords)
+        _louis_finish(louis_st, dm, batch_infos, louis_coords; check = louis_check)
     else
-        _louis_finish(louis_st, dm, batch_infos, louis_coords; min_n = _LOUIS_MIN_ITERS)
+        _louis_finish(louis_st, dm, batch_infos, louis_coords; min_n = _LOUIS_MIN_ITERS, check = louis_check)
     end
 
     closed_form_used = closed_form_builtin_used || closed_form_custom_used

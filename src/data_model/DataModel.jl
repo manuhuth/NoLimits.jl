@@ -392,7 +392,10 @@ function _warn_time_layout(df, config::DataModelConfig)
         _get_col(df, config.evid_col) : nothing
     unsorted = String[]
     dups = String[]
-    for (id, rows) in pairs(_group_row_indices(ids))
+    groups = _group_row_indices(ids)
+    # Data order, so the listed IDs are the first offending ones.
+    for id in unique(ids)
+        rows = groups[id]
         ts = tvals[rows]
         issorted(ts) || push!(unsorted, string(id))
         obs_rows = evid === nothing ? rows : filter(r -> isequal(evid[r], 0), rows)
@@ -406,7 +409,7 @@ function _warn_time_layout(df, config::DataModelConfig)
         dup && push!(dups, string(id))
     end
     isempty(unsorted) ||
-        @warn "Rows are not sorted by $(config.time_col) within $(config.primary_id) $(join(string.(unsorted[1:min(end, 5)]), ", ")). Sequential outcomes (HMMs) and dynamic covariates are interpreted in row order."
+        @warn "Rows are not sorted by $(config.time_col) within $(config.primary_id) $(join(string.(unsorted[1:min(end, 5)]), ", ")). Sequential outcomes (HMMs) are interpreted in row order."
     isempty(dups) ||
         @warn "Duplicate $(config.time_col) values within $(config.primary_id) $(join(string.(dups[1:min(end, 5)]), ", ")). Repeated timepoints are counted as independent observations in the likelihood."
     return nothing
@@ -496,8 +499,8 @@ function _validate_schema(model, df, config::DataModelConfig)
             _check_missing(_get_col(df, config.rate_col)[evt_idx], config.rate_col)
             _check_missing(_get_col(df, config.cmt_col)[evt_idx], config.cmt_col)
             # Observation rows do not use AMT/RATE, so only event rows must be finite.
-            _check_finite(_get_col(df, config.amt_col)[evt_idx], config.amt_col)
-            _check_finite(_get_col(df, config.rate_col)[evt_idx], config.rate_col)
+            _check_finite(_get_col(df, config.amt_col), config.amt_col, evt_idx)
+            _check_finite(_get_col(df, config.rate_col), config.rate_col, evt_idx)
             # A zero-amount infusion has zero duration: the numerical path stops the rate
             # at once while the closed-form path leaves it running forever (#308).
             # Event-only individuals stay legal without a DE (#237.29); with one, every
@@ -884,7 +887,7 @@ end
 function _re_used_covariates(re, covariates)
     cov_syms = Set(
         vcat(
-            covariates.names, covariates.flat_names, covariates.constants,
+            covariates.names, covariates.constants,
             covariates.varying, covariates.dynamic
         )
     )
@@ -1190,11 +1193,11 @@ function _build_vary_cov(covariates, df, rows, obs_rows, time_col, include_t::Bo
         p = getfield(params, name)
         if p isa Covariate
             col = p.column
-            push!(out, name => _get_col(df, col)[obs_rows])
+            push!(out, name => _narrow_if_observed(_get_col(df, col)[obs_rows]))
         elseif p isa CovariateVector
             vals = NamedTuple{Tuple(p.columns)}(
                 Tuple(
-                    _get_col(df, c)[obs_rows]
+                    _narrow_if_observed(_get_col(df, c)[obs_rows])
                         for c in p.columns
                 )
             )
@@ -2079,7 +2082,7 @@ function DataModel(
     _validate_re_group_identifiability(model, df, config)
     _validate_prede_random_effects(model, df, primary_id)
     if saveat_mode != :dense && requires_dense
-        error("Formulas include non-constant time offsets for DE states/signals. Use saveat_mode=:dense or rewrite formulas to use constant offsets.")
+        error("Formulas include time offsets that are not `t + c` or `t - c` with c a number or a ratio of numbers (e.g. `1/4`) for DE states/signals. Use saveat_mode=:dense or write the offsets in that form.")
     end
     # Dynamic covariates used inside the DE are interpolated over an individual's row
     # times only, so the integration span must not start below that support.
@@ -2186,7 +2189,7 @@ function DataModel(
 
     if !isempty(truncated_infusions)
         details = join(["$(id): dose at t=$(t0i) stops at t=$(st)" for (id, t0i, st) in truncated_infusions], ", ")
-        @warn "Infusion stop time is after the end of the integration span, so the infusion is truncated and less than AMT is delivered ($(details)). Extend the observation times (or t0/formula offsets) past the infusion end if the full dose should be delivered."
+        @warn "Infusion stop time is after the end of the integration span ($(details)): the data cover only part of the infusion, so less than AMT is delivered within the span (the dose is truncated at the span end). Formula times after the span end (closed-form solutions, and plotting, prediction and simulation) use the infusion up to its stop time. Extend the observation times (or t0/formula offsets) past the infusion end if the fit should see the full dose."
     end
 
     if !isempty(bad_ids)

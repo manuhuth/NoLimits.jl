@@ -808,6 +808,7 @@ function fit_model(ms::Multistart, dm::DataModel, method::FittingMethod, args...
     serialization = get(kw_nt, :serialization, EnsembleThreads())
 
     _validate_fit_overrides(dm, kw_nt)
+    _check_serialization(serialization)
     # Checked before any start runs, not as "All N multistart runs failed" (#465).
     _check_fit_kwargs(
         dm, method, args,
@@ -977,6 +978,7 @@ for f in (
         :complete_data_loglikelihood, :get_loglikelihood_quadrature, :get_random_effects,
         :get_loglikelihood, :get_laplace_random_effects, :sample_random_effects,
         :reestimate_ebes, :complete_data_loglikelihood_per_individual,
+        :get_variational_distributions,
     )
     @eval function $f(dm::DataModel, res::MultistartFitResult, args...; kwargs...)
         return $f(dm, get_multistart_best(res), args...; kwargs...)

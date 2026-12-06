@@ -208,6 +208,8 @@ end
     @test_throws ArgumentError NPFParameter(
         2, 2; name = :bad_npf_prior_len, prior = fill(Normal(), n - 1)
     )
+    @test_throws ErrorException NPFParameter(2, 2; name = :bad_npf_w, weights = fill(NaN, n))
+    @test_throws ErrorException NPFParameter(2, 2; name = :bad_npf_w, weights = [Inf; zeros(n - 1)])
 
     q0 = MvNormal(zeros(npf.n_input), I)
     flow = NormalizingPlanarFlow(npf.value, npf.reconstructor, q0)
@@ -262,6 +264,10 @@ end
     @test_throws ErrorException SoftTreeParameters(
         2, 0; name = :bad_st2, function_name = :ST
     )
+    # depth 40 exhausted memory; 2^depth overflows Int from 63
+    for d in (21, 40, 64)
+        @test_throws ArgumentError SoftTreeParameters(2, d; name = :bad_st3, function_name = :ST)
+    end
     st0 = SoftTreeParameters(2, 2; name = :st0, function_name = :ST)
     n = length(st0.value)
     @test_throws ArgumentError SoftTreeParameters(

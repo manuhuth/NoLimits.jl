@@ -30,7 +30,7 @@ end
 function _nl_collect_bound_syms!(out::Set{Symbol}, ex)
     ex isa Symbol && (push!(out, ex); return out)
     ex isa Expr || return out
-    if ex.head == :tuple || ex.head == :parameters
+    if ex.head == :tuple || ex.head == :parameters || ex.head == :block   # `(y; k = 1) ->` is a block
         for a in ex.args
             _nl_collect_bound_syms!(out, a)
         end
@@ -46,8 +46,31 @@ function _nl_collect_bound_syms!(out::Set{Symbol}, ex)
     return out
 end
 
-_nl_is_call(ex) = ex isa Expr && ex.head == :call
-_nl_signature_args(sig) = _nl_is_call(sig) ? Expr(:tuple, sig.args[2:end]...) : sig
+_nl_unwhere(ex) = ex isa Expr && ex.head == :where ? _nl_unwhere(ex.args[1]) : ex
+_nl_is_call(ex) = (ex = _nl_unwhere(ex); ex isa Expr && ex.head == :call)
+# Argument names and `where` type parameters of a signature.
+function _nl_signature_args(sig)
+    params = Any[]
+    while sig isa Expr && sig.head == :where
+        append!(params, (p isa Expr && p.head in (:<:, :>:) ? p.args[1] : p for p in sig.args[2:end]))
+        sig = sig.args[1]
+    end
+    return Expr(:tuple, (_nl_is_call(sig) ? sig.args[2:end] : Any[sig])..., params...)
+end
+
+# Default values of the signatures bound since #549 (`where`, `(y; k = 1) ->`) are free;
+# positional defaults of the other forms are not scanned.
+function _nl_collect_default_syms!(out::Set{Symbol}, sig, bound::Set{Symbol})
+    sig isa Expr || return out
+    if sig.head in (:kw, :(=)) && length(sig.args) == 2
+        _nl_collect_free_syms!(out, sig.args[2], bound)
+    elseif sig.head in (:tuple, :parameters, :block, :where, :call)
+        args = sig.head == :call ? sig.args[2:end] : sig.head == :where ? sig.args[1:1] : sig.args
+        foreach(a -> _nl_collect_default_syms!(out, a, bound), args)
+    end
+    return out
+end
+_nl_scan_defaults(sig) = sig isa Expr && sig.head in (:where, :block)
 
 # Free symbols of a user expression: call heads included; property names, keyword-argument
 # names and locally bound names excluded (`x.Age` contributes `x`, `Normal(; σ = s)`
@@ -66,7 +89,7 @@ function _nl_collect_free_syms!(out::Set{Symbol}, ex, bound::Set{Symbol} = Set{S
             _nl_collect_free_syms!(out, stmt, bound)
             stmt isa Expr || continue
             if stmt.head in (:(=), :function) && _nl_is_call(stmt.args[1])
-                push!(bound, stmt.args[1].args[1])   # local function name
+                push!(bound, _nl_unwhere(stmt.args[1]).args[1])   # local function name
             elseif stmt.head == :(=) || stmt.head == :local
                 foreach(a -> _nl_collect_bound_syms!(bound, a), stmt.head == :local ? stmt.args : stmt.args[1:1])
             end
@@ -84,6 +107,7 @@ function _nl_collect_free_syms!(out::Set{Symbol}, ex, bound::Set{Symbol} = Set{S
         lhs = ex.args[1]
         if _nl_is_call(lhs)   # short function definition
             inner = union(bound, _nl_collect_bound_syms!(Set{Symbol}(), _nl_signature_args(lhs)))
+            _nl_scan_defaults(lhs) && _nl_collect_default_syms!(out, lhs, inner)
             return _nl_collect_free_syms!(out, ex.args[2], inner)
         elseif lhs isa Expr && lhs.head in (:ref, :.)
             _nl_collect_free_syms!(out, lhs, bound)
@@ -98,6 +122,7 @@ function _nl_collect_free_syms!(out::Set{Symbol}, ex, bound::Set{Symbol} = Set{S
         return _nl_collect_free_syms!(out, ex.args[2], bound)
     elseif ex.head == :-> || ex.head == :function
         inner = union(bound, _nl_collect_bound_syms!(Set{Symbol}(), _nl_signature_args(ex.args[1])))
+        _nl_scan_defaults(ex.args[1]) && _nl_collect_default_syms!(out, ex.args[1], inner)
         return _nl_collect_free_syms!(out, ex.args[2], inner)
     elseif ex.head == :local
         foreach(a -> a isa Expr && _nl_collect_free_syms!(out, a, bound), ex.args)

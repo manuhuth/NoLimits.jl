@@ -62,7 +62,7 @@ NoLimits.MCEM_IS(;
 - `adapt` - when `true`, updates the Gaussian proposal blocks after each IS iteration using IS-weighted statistics of the current samples.
 - `ramp` - when `true`, the number of draws grows linearly from `min(n_samples, max(20, n_samples ÷ 10))` at the first iteration to `n_samples` at iteration `maxiters ÷ 2`, and stays at `n_samples` afterwards. The convergence test can only stop the fit once the full sample size is reached. With `ramp = false` every iteration uses `n_samples` draws.
 - `warm_start_mcmc_iters` - number of initial iterations to run with the MCMC E-step before switching to IS. Use this to pre-warm the Gaussian proposal.
-- `mcmc_warmup` - an `MCEM_MCMC` configuration used during the warm-up phase (required when `warm_start_mcmc_iters > 0`).
+- `mcmc_warmup` - an `MCEM_MCMC` configuration used during the warm-up phase (defaults to `MCEM_MCMC()` when `warm_start_mcmc_iters > 0`).
 
 #### Proposal Modes
 
@@ -272,7 +272,7 @@ Mini-batch MCEM (the E-step on a random subset of batches per iteration) is a wr
 | Group | Keywords | What they control |
 | --- | --- | --- |
 | E-step | `e_step` | Sampling or IS strategy for the random effects. |
-| M-step optimizer | `optimizer`, `optim_kwargs`, `adtype` | Optimization of fixed effects using [Optimization.jl](https://docs.sciml.ai/Optimization/stable/). |
+| M-step optimizer | `optimizer`, `optim_kwargs`, `adtype` | Optimization of fixed effects using [Optimization.jl](https://docs.sciml.ai/Optimization/stable/). An `adtype` other than ForwardDiff or FiniteDiff evaluates the numeric M-step objective serially. |
 | EM stopping | `maxiters`, `rtol_theta`, `atol_theta`, `rtol_Q`, `atol_Q`, `consecutive_params`, `convergence_window` | Iteration limit and windowed drift test for early stopping. |
 | Logging | `verbose`, `progress` | Diagnostic output and progress bar. |
 | Final EB estimation | `ebe_*` and `ebe_rescue_*` options | Post-fit empirical Bayes mode computation used by random-effects accessors and diagnostics. |
@@ -336,8 +336,8 @@ The ESS is a per-iteration summary of proposal quality. Values close to `n_sampl
 
 ```julia
 using CairoMakie, AlgebraOfGraphics
-plot(diag.Q_hist,   label="Q", xlabel="iteration")
-plot(diag.ess_hist, label="ESS", xlabel="iteration")
+lines(diag.Q_hist;   axis = (; xlabel = "iteration", ylabel = "Q"))
+lines(diag.ess_hist; axis = (; xlabel = "iteration", ylabel = "ESS"))
 ```
 
 ## Backward Compatibility
@@ -426,7 +426,7 @@ With `louis = :posterior` (the default) or `louis = :online` the fit stores the 
 - `:posterior` (the default) draws `louis_draws` (500 by default) fresh samples per batch at the estimate, continuing copies of the final chains in one call of the E-step sampler per batch, with forked per-batch random-number generators.
 - `false` stores nothing; Wald UQ uses the marginal Hessian.
 
-The estimates are bitwise identical for every value of `louis`. If the estimated information is not positive definite or its condition number exceeds 10¹², for example when an estimated random-effect standard deviation is close to zero, it is not used: `compute_uq` warns and falls back to the marginal Hessian.
+The estimates are bitwise identical for every value of `louis`. If the estimated information, with the Hessian of the fit's `penalty` and `extra_objective` terms added, is not positive definite or its condition number after scaling to unit diagonal exceeds 10¹², for example when an estimated random-effect standard deviation is close to zero, it is not used: `compute_uq` warns and falls back to the marginal Hessian.
 
 ## Likelihood Weights
 

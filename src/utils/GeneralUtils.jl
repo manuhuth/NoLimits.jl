@@ -60,8 +60,20 @@ Base.length(c::_SharedCache) = length(_cache_snapshot(c))
 # data.frame through JuliaConnectoR, ...). Non-tables pass through so the existing
 # schema validation still reports them. A DataFrame is copied so later in-place edits of
 # the caller's frame cannot reach a stored DataModel (parts of it are re-read lazily).
-_as_dataframe(df::DataFrames.DataFrame) = copy(df)
-_as_dataframe(x) = DataFrames.Tables.istable(x) ? DataFrames.DataFrame(x) : x
+# Container cells (multivariate outcomes, vector covariates) are copied too.
+_as_dataframe(df::DataFrames.DataFrame) = _copy_array_cells!(copy(df))
+_as_dataframe(x) = DataFrames.Tables.istable(x) ? _copy_array_cells!(DataFrames.DataFrame(x)) : x
+
+function _copy_array_cells!(df::DataFrames.DataFrame)
+    for col in DataFrames.eachcol(df)
+        isbitstype(nonmissingtype(eltype(col))) && continue
+        for i in eachindex(col)
+            x = col[i]
+            x isa AbstractArray && (col[i] = deepcopy(x))
+        end
+    end
+    return df
+end
 
 # Same idea for the NamedTuple-shaped options: a Python dict arrives as a `PyDict`
 # (an `AbstractDict`), which has no NamedTuple literal on the binding side. Values are

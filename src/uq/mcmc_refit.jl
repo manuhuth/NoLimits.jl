@@ -42,6 +42,50 @@ function _validate_mcmc_refit_priors(fe::FixedEffects, sampled_fixed_names::Vect
     return
 end
 
+# The refit starts at the source estimate. Fail with a message about that estimate
+# instead of the start checks of `fit_model` (which name a keyword the caller never passed).
+function _check_mcmc_refit_start(
+        dm::DataModel, θ_hat_u, sampled_fixed_names::Vector{Symbol}
+    )
+    hint = "Pass a valid start with `mcmc_fit_kwargs = (theta_0_untransformed = ...,)`."
+    priors = get_priors(get_fixed(get_model(dm)))
+    for n in sampled_fixed_names
+        pr = getfield(priors, n)
+        v = getproperty(θ_hat_u, n)
+        d = _mcmc_sampling_dist(pr)
+        sv = _mcmc_sampling_value(pr, v)
+        # An estimate on the support edge links to an infinite value.
+        on_edge = d isa ContinuousUnivariateDistribution && sv isa Real &&
+            !(minimum(d) < sv < maximum(d))
+        # Matrix-variate priors may lack an `insupport` method for the stored layout; skip them.
+        ok = try
+            insupport(d, sv)
+        catch err
+            err isa MethodError ? true : rethrow()
+        end
+        (ok && !on_edge) ||
+            throw(
+            ArgumentError(
+                "mcmc_refit starts the chain at the estimate of the source fit, " *
+                    "$(n) = $(v), which lies outside the support of its prior $(pr) " *
+                    "(or on its edge). $(hint)"
+            )
+        )
+    end
+    try
+        _validate_theta_0(dm, θ_hat_u)
+    catch err
+        err isa ErrorException || err isa ArgumentError || rethrow()
+        throw(
+            ArgumentError(
+                "mcmc_refit starts the chain at the estimate of the source fit, " *
+                    "which is not a valid start: $(err.msg) $(hint)"
+            )
+        )
+    end
+    return nothing
+end
+
 function _compute_uq_mcmc_refit(
         res::FitResult;
         level::Float64,
@@ -81,6 +125,8 @@ function _compute_uq_mcmc_refit(
     constants_all = _mcmc_refit_constants(fe, θ_hat_u, constants_user, free_names)
     sampled_fixed_names = [n for n in free_names if !(n in keys(constants_all))]
     _validate_mcmc_refit_priors(fe, sampled_fixed_names)
+    haskey(mcmc_fit_kwargs, :theta_0_untransformed) ||
+        _check_mcmc_refit_start(dm, θ_hat_u, sampled_fixed_names)
 
     if isempty(sampled_fixed_names) && isempty(get_re_names(get_random(get_model(dm))))
         error("mcmc_refit requires at least one sampled parameter. With current constants/calculate_se settings there are no sampled fixed or random effects.")

@@ -302,6 +302,24 @@ end
     @test NoLimits._de_query_clamped(acc, -0.5) == sol.u[1][1]
     @test NoLimits._de_query_clamped(acc, 2.0) == sol.u[3][1]
     @test NoLimits._de_query_clamped(acc, 0.5) == sol.u[2][1]
+    # A dual time on an event time (saved before and after the jump) reads the pre-event
+    # state like a Float64 time, whatever the sign of its partials (#568).
+    jump = DiscreteCallback((u, t, integ) -> t == 0.5, integ -> (integ.u[1] += 2.0))
+    solj = solve(
+        ODEProblem(decay!, [1.0], (0.0, 1.0), [0.8]), Tsit5();
+        callback = jump, tstops = [0.5], abstol = 1.0e-10, reltol = 1.0e-10
+    )
+    pre = NoLimits._de_state_at(solj, 1, 0.5)
+    @test pre ≈ exp(-0.4) rtol = 1.0e-8
+    for s in (1.0, -1.0)
+        yj = NoLimits._de_state_at(solj, 1, ForwardDiff.Dual(0.5, s))
+        @test ForwardDiff.value(yj) ≈ pre rtol = 1.0e-12
+        @test ForwardDiff.partials(yj)[1] ≈ -0.8 * pre * s rtol = 1.0e-7
+        @test NoLimits._de_state_at(solj, 1:1, ForwardDiff.Dual(0.5, s)) == [yj]
+    end
+    # nested duals (second derivatives) stay on the pre-event interval too
+    y2 = NoLimits._de_state_at(solj, 1, ForwardDiff.Dual(ForwardDiff.Dual(0.5, 1.0), 1.0))
+    @test ForwardDiff.partials(ForwardDiff.partials(y2)[1])[1] ≈ 0.64 * pre rtol = 1.0e-5
 end
 
 @testset "_logpdf_re_static ≡ dynamic logpdf dispatch" begin

@@ -93,6 +93,7 @@ using LinearAlgebra
             omega1 = RealNumber(1.0, scale = :log)
             omega2 = RealNumber(1.0, scale = :log)
             sigma = RealNumber(0.3, scale = :log)
+            g = RealVector([0.5, 1.0])
         end
 
         @covariates begin
@@ -107,7 +108,7 @@ using LinearAlgebra
         end
 
         @formulas begin
-            mu = eta[1] + 2 * eta[2] + t
+            mu = eta[1] + 2 * eta[2] + t + log(2) * g[1] + g[2]
             y ~ Normal(mu, sigma)
         end
     end
@@ -116,6 +117,37 @@ using LinearAlgebra
     @test occursin(raw"\eta^{\left(1\right)}", txt_vec_latex)
     @test occursin(raw"\eta^{\left(2\right)}", txt_vec_latex)
     @test !occursin(raw"\eta\left( 1 \right)", txt_vec_latex)
+    # a call whose name ends in an indexed vector's name is not a component
+    @test occursin(raw"\log\left( 2 \right)", txt_vec_latex)
+    @test !occursin(raw"\log^{", txt_vec_latex)
+
+    # signal definitions print without begin/end; x(t)[k] avoids \mathrm
+    model_sig = @Model begin
+        @fixedEffects begin
+            k = RealNumber(0.5, scale = :log)
+            sigma = RealNumber(0.3, scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @DifferentialEquation begin
+            D(x[1]) ~ -k * x[1]
+            D(x[2]) ~ k * x[1]
+            tot(t) = x[1] + 2 * x[2]
+        end
+        @initialDE begin
+            x = [1.0, 0.0]
+        end
+        @formulas begin
+            y ~ Normal(x(t)[2] + tot(t), sigma)
+        end
+    end
+    txt_sig = NoLimits.show_equations(model_sig; latex = false)
+    @test !occursin("begin", txt_sig)
+    @test occursin("tot(t) = x[1] + 2 * x[2]", txt_sig)
+    tex_sig = string(NoLimits.show_equations(model_sig; latex = true))
+    @test !occursin(raw"\mathrm{x", tex_sig)
+    @test occursin(raw"x_{2}\left( t \right)", tex_sig)
 end
 
 @testset "Equation display rendering paths" begin

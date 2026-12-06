@@ -4,13 +4,13 @@
 # into one actionable sentence instead of a MethodError from somewhere inside the call.
 
 """
-    _require_ext(ext::Symbol, pkgs, what::AbstractString)
+    _require_ext(ext::Symbol, pkgs, what::AbstractString; mod::Module = NoLimits)
 
-Return `nothing` when the `ext` extension is loaded; otherwise throw an error naming the
-package(s) the user has to add and load. `pkgs` is a `Symbol` or a tuple of `Symbol`s.
+Return `nothing` when the `ext` extension of `mod` is loaded; otherwise throw an error naming
+the package(s) the user has to add and load. `pkgs` is a `Symbol` or a tuple of `Symbol`s.
 """
-@noinline function _require_ext(ext::Symbol, pkgs, what::AbstractString)
-    Base.get_extension(@__MODULE__, ext) === nothing || return nothing
+@noinline function _require_ext(ext::Symbol, pkgs, what::AbstractString; mod::Module = @__MODULE__)
+    Base.get_extension(mod, ext) === nothing || return nothing
     names = pkgs isa Symbol ? (pkgs,) : pkgs
     adds = join(("\"$(p)\"" for p in names), ", ")
     uses = join(names, ", ")

@@ -180,6 +180,18 @@ end
     end
     @test isfinite(loglik)
 
+    # The dense plotting grid ends at the span end 1.25, where x1(t + 0.25) needs x1(1.5):
+    # the numerical plotting solve extends to it (#567). Simulation keeps the `:saveat` span.
+    m_off = set_solver_config(model; saveat_mode = :saveat, closed_form = :off)
+    dm_off = DataModel(m_off, df; primary_id = :ID, time_col = :t)
+    ind_off = get_individual(dm_off, 1)
+    sol_d, _ = NoLimits._solve_dense_individual(dm_off, ind_off, θ, η)
+    @test last(sol_d.prob.tspan) >= 1.5
+    acc_d = NoLimits._sol_accessors_from_cached(dm_off, ind_off, sol_d, θ, η)
+    obs_end = calculate_formulas_obs(m_off, θ, η, const_covariates_i, NoLimits._dense_vary(dm_off, 1.25), acc_d)
+    @test mean(obs_end.y) ≈ exp(-0.3 * 1.25) + exp(-0.3 * 1.5) rtol = 1.0e-3
+    @test NoLimits._simulate_sol_accessors(dm_off, 1, θ, η).x1.sol.prob.tspan == ind_off.tspan
+
     # DynamicCovariateVector components `w.a(t)` in DE states and signals must match
     # the equivalent scalar DynamicCovariates.
     vec_model = @Model begin
@@ -270,6 +282,14 @@ end
     ll_an(v) = sum(logpdf(Normal(5.0 * exp(-v[1] * (s - v[2])), v[3]), y) for (s, y) in zip(tt, yy))
     v0 = [0.5, 0.3, 0.2]
     g_an = ForwardDiff.gradient(ll_an, v0)
+    # A lead of 0.5 (v[2] = -τ) asks x1(2.5) on the second row, the time of a bolus of 6:
+    # the pre-dose state, also with the positive time partial of ForwardDiff (#568).
+    df_ev = DataFrame(
+        ID = 1, t = [1.0, 2.0, 2.5, 6.0], EVID = [0, 0, 1, 1], AMT = [0.0, 0.0, 6.0, 1.0],
+        RATE = 0.0, CMT = 1, y = [3.2, 2.0, missing, missing]
+    )
+    ll_ev(v) = sum(logpdf(Normal(5.0 * exp(-v[1] * (s + v[2])), v[3]), y) for (s, y) in zip((1.0, 2.0), (3.2, 2.0)))
+    v_ev = [0.5, 0.5, 0.2]
     for cf in (:off, :auto)
         m = set_solver_config(
             lag_model; saveat_mode = :auto, closed_form = cf,
@@ -282,6 +302,17 @@ end
         @test f(v0) ≈ ll_an(v0) rtol = 1.0e-7
         @test ForwardDiff.gradient(f, v0) ≈ g_an rtol = 1.0e-6
         @test ForwardDiff.derivative(τ -> f([0.5, τ, 0.2]), 0.3) ≈ g_an[2] rtol = 1.0e-6
+        # The dense plotting grid starts at t0 = 0, before t0 + τ: there the lagged time is
+        # clamped to the start and the curve reads the initial state.
+        curve = NoLimits._fit_curve_from_cache(
+            dm_lag, NoLimits.build_plot_cache(dm_lag), 1, :y, nothing, mean
+        )
+        @test first(curve.x_fit) == 0.0
+        @test curve.preds ≈ 5.0 .* exp.(-0.5 .* max.(curve.x_fit .- 0.3, 0.0)) rtol = 1.0e-7
+        dm_ev = DataModel(m, df_ev; primary_id = :ID, time_col = :t, evid_col = :EVID)
+        f_ev = v -> NoLimits.loglikelihood(dm_ev, ComponentArray([v[1], -v[2], v[3]], getaxes(θl)), ComponentArray())
+        @test f_ev(v_ev) ≈ ll_ev(v_ev) rtol = 1.0e-7
+        @test ForwardDiff.gradient(f_ev, v_ev) ≈ ForwardDiff.gradient(ll_ev, v_ev) rtol = 1.0e-6
         # Past the end of the span (t - τ = 5.5 > 5) a numerical solution would be
         # extrapolated, so the point scores -Inf (#533); the closed form is exact there.
         v_late = [0.5, -0.5, 0.2]
@@ -313,6 +344,31 @@ end
         else
             @test f(v_late) ≈ ll_an(v_late) rtol = 1.0e-7
         end
+        # An infusion (rate 1 on [0.75, 3.75]) that stops after the span end 3 (#567): the
+        # closed form keeps the stop for the lead t - τ = 5, and both paths simulate it.
+        xinf(s, k) = 5.0 * exp(-k * s) +
+            (s <= 0.75 ? 0.0 : (1 - exp(-k * (min(s, 3.75) - 0.75))) / k * exp(-k * max(s - 3.75, 0.0)))
+        tt_inf = [0.5, 1.0, 2.0, 3.0]
+        yy_inf = [2.6, 2.45, 2.05, 1.25]
+        df_inf = DataFrame(
+            ID = 1, t = [0.5, 0.75, 1.0, 2.0, 3.0], EVID = [0, 1, 0, 0, 0], AMT = [0.0, 3.0, 0.0, 0.0, 0.0],
+            RATE = [0.0, 1.0, 0.0, 0.0, 0.0], CMT = 1, y = Union{Missing, Float64}[2.6, missing, 2.45, 2.05, 1.25]
+        )
+        dm_inf = @test_logs (:warn, r"truncat") match_mode = :any DataModel(
+            m, df_inf; primary_id = :ID, time_col = :t, evid_col = :EVID, amt_col = :AMT,
+            rate_col = :RATE, cmt_col = :CMT
+        )
+        ll_inf_an(v) = sum(logpdf(Normal(xinf(s - v[2], v[1]), v[3]), y) for (s, y) in zip(tt_inf, yy_inf))
+        v_inf = [0.5, -2.0, 0.2]
+        f_inf = v -> NoLimits.loglikelihood(dm_inf, ComponentArray(v, getaxes(θl)), ComponentArray())
+        if cf === :off
+            @test f_inf(v_inf) == -Inf
+        else
+            @test f_inf(v_inf) ≈ ll_inf_an(v_inf) rtol = 1.0e-7
+            @test ForwardDiff.gradient(f_inf, v_inf) ≈ ForwardDiff.gradient(ll_inf_an, v_inf) rtol = 1.0e-6
+        end
+        acc_inf = NoLimits._simulate_sol_accessors(dm_inf, 1, ComponentArray(v_inf, getaxes(θl)), ComponentArray())
+        @test acc_inf.x1(5.0) ≈ xinf(5.0, 0.5) rtol = 1.0e-7
     end
 end
 

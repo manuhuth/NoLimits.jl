@@ -300,7 +300,7 @@ For continuous-time models, NoLimits offers different state-propagation modes fo
 
 In CT-HMMs, propagation is executed at every observation interval. For long sequences or many individuals, this can dominate runtime.
 
-- If the transition graph is acyclic, `:pathsum` can be substantially faster because it exploits graph structure and avoids generic dense operations.
+- If the transition graph is acyclic, `:pathsum` exploits the graph structure and avoids generic dense operations; the runtime comparison below shows how it compares with `:expv` on this example.
 - If the graph has cycles, `:pathsum` is not applicable and `:expv` (or `:auto` fallback to `:expv`) should be used.
 - The path sum is an alternating sum of exponentials, which cancels for short gaps or nearly equal exit rates. When its round-off bound exceeds `1e-8` times a state probability, `:auto` switches to `:expv`, while an explicit `:pathsum` throws an error, which also stops a fit, that names `:auto` and `:expv` as alternatives.
 

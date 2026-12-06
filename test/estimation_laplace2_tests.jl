@@ -326,14 +326,64 @@ end
     ) == (Int8(0), nothing)
 end
 
-@testset "Hessian-based inner optimizer gets a SecondOrder adtype (#471)" begin
+const _LAPLACE_OUTCOME_EDGE_MODEL = @Model begin
+    @fixedEffects begin
+        μ = RealNumber(0.8)
+        ω = RealNumber(0.6, scale = :log)
+        bL = RealNumber(0.25, scale = :log)
+    end
+    @covariates begin
+        t = Covariate()
+    end
+    @randomEffects begin
+        η = RandomEffect(truncated(Normal(0.0, ω), 0.0, Inf); column = :ID)
+    end
+    @formulas begin
+        y ~ Distributions.Laplace(μ + η, bL)
+    end
+end
+
+@testset "Outer gradient at kink modes near a support edge (#597)" begin
+    # every mode on a kink, within 1.5 SD of the edge of its truncated prior
+    rng = Xoshiro(515)
+    df = DataFrame(ID = String[], t = Float64[], y = Float64[])
+    for i in 1:8
+        e = 0.3 + 0.6 * rand(rng)
+        for j in 1:4
+            push!(df, ("p$i", Float64(j), 0.8 + e + rand(rng, Distributions.Laplace(0.0, 0.25))))
+        end
+    end
+    dm = DataModel(_LAPLACE_OUTCOME_EDGE_MODEL, df; primary_id = :ID, time_col = :t)
+    θ = ComponentArray(μ = 0.8, ω = 0.6, bL = 0.25)
+    x0 = collect(θ)
+    fdm = central_fdm(5, 1; max_range = 1.0e-4)
+    for m in (NoLimits.Laplace(), NoLimits.FOCEI())
+        _, g = NoLimits.objective_and_gradient(m, dm, θ)
+        obj(x) = NoLimits.objective_and_gradient(m, dm, ComponentArray(x, getaxes(θ)))[1]
+        @test collect(g) ≈ FiniteDifferences.grad(fdm, obj, x0)[1] rtol = 1.0e-6
+    end
+    # Dual θ: the mode carries the active-set partials
+    gu(x) = collect(NoLimits.objective_and_gradient(NoLimits.Laplace(), dm, ComponentArray(x, getaxes(θ)))[2])
+    @test ForwardDiff.jacobian(gu, x0) ≈ FiniteDifferences.jacobian(fdm, gu, x0)[1] rtol = 1.0e-5
+    # method-developer API, batch form
+    _, g1 = NoLimits.laplace_marginal_gradient(dm, θ)
+    lm(x) = NoLimits.laplace_marginal(dm, ComponentArray(x, getaxes(θ)))
+    @test collect(g1) ≈ FiniteDifferences.grad(fdm, lm, x0)[1] rtol = 1.0e-6
+end
+
+@testset "Hessian-based inner optimizer gets a SecondOrder adtype (#471, #587)" begin
     # OptimizationBase warned once per inner solve when the adtype was not SecondOrder.
-    for M in (NoLimits.Laplace, NoLimits.FOCEI)
+    # fx_mg_dm has nested batches, solved on the block-arrow path (#587)
+    cases = (
+        (fx_re_dm(), NoLimits.Laplace, (;), OptimizationOptimJL.Newton()),
+        (fx_re_dm(), NoLimits.FOCEI, (;), OptimizationOptimJL.Newton()),
+        (fx_mg_dm(), NoLimits.Laplace, (;), OptimizationOptimJL.NewtonTrustRegion()),
+        (fx_mg_dm(), NoLimits.FOCEI, (;), OptimizationOptimJL.NewtonTrustRegion()),
+        (fx_mg_dm(), NoLimits.FOCEI, (; interaction = false), OptimizationOptimJL.Newton()),
+    )
+    for (dm, M, extra, inner) in cases
         logs, res = Test.collect_test_logs(min_level = Base.CoreLogging.Warn) do
-            fit_model(
-                fx_re_dm(),
-                M(; inner_optimizer = OptimizationOptimJL.Newton(), optim_kwargs = (maxiters = 2,))
-            )
+            fit_model(dm, M(; extra..., inner_optimizer = inner, optim_kwargs = (maxiters = 2,)))
         end
         @test isfinite(NoLimits.get_objective(res))
         @test !any(l -> occursin("second order", string(l.message)), logs)
@@ -429,6 +479,15 @@ end
     re = get_random_effects(res_new)
     @test re isa NamedTuple && haskey(re, :η) &&
         nrow(re.η) == length(get_individuals(fx_re_dm()))
+    # the string spelling is accepted like the other sampling options (#555)
+    res_str = reestimate_ebes(
+        fx_laplace(); ebe_multistart_sampling = "mcmc",
+        ebe_multistart_n = 5, ebe_mcmc_n_adapt = 2
+    )
+    @test nrow(get_random_effects(res_str).η) == length(get_individuals(fx_re_dm()))
+    @test_throws r":lhs, :random or :mcmc" reestimate_ebes(
+        fx_laplace(); ebe_multistart_sampling = :sobol
+    )
 end
 
 @testset "Laplace with NormalizingPlanarFlow custom base_dist" begin
@@ -1486,6 +1545,45 @@ end
     end
 end
 
+@testset "singular curvature of additive edge random effects is infeasible (#598)" begin
+    # log f depends on η1 + η2 only and the Exponential log densities are linear: -H is
+    # exactly singular, and the one-sided formula is undefined
+    model = @Model begin
+        @fixedEffects begin
+            μ = RealNumber(0.7)
+            s1 = RealNumber(0.5, scale = :log)
+            s2 = RealNumber(0.3, scale = :log)
+            σ = RealNumber(0.35, scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @randomEffects begin
+            η1 = RandomEffect(Exponential(s1); column = :ID)
+            η2 = RandomEffect(Exponential(s2); column = :ID)
+        end
+        @formulas begin
+            y ~ Normal(μ + η1 + η2, σ)
+        end
+    end
+    rng = Xoshiro(4242)
+    df = DataFrame(ID = String[], t = Float64[], y = Float64[])
+    seff = (0.2, 0.2, 0.6, 0.6, 0.6, 0.0, 0.0, 0.0)
+    for i in 1:8, j in 1:2
+        push!(df, ("i$i", Float64(j), 0.7 + seff[i] + 0.3 * rand(rng) + 0.35 * randn(rng)))
+    end
+    dm = DataModel(model, df; primary_id = :ID, time_col = :t)
+    θ(σ) = ComponentArray(μ = 0.7, s1 = 0.5, s2 = 0.3, σ = σ)
+    @test_logs (:warn, r"singular at the empirical Bayes mode") match_mode = :any NoLimits.objective_and_gradient(
+        NoLimits.Laplace(), dm, θ(0.31); serialization = SciMLBase.EnsembleSerial()
+    )
+    for σ in (0.31, 0.34, 0.35, 0.38), m in (NoLimits.Laplace(), NoLimits.FOCEI()),
+            ser in (SciMLBase.EnsembleSerial(), SciMLBase.EnsembleThreads())
+        v, g = NoLimits.objective_and_gradient(m, dm, θ(σ); serialization = ser)
+        @test v == -Inf
+    end
+end
+
 # Issue #509: a simplex RE (`MvLogitNormal`, `Dirichlet`) on d + 1 components is integrated
 # in its d additive-log-ratio coordinates. Reference: a Laplace approximation written out in
 # the 1-D logit chart (d = 1), prior density including the change of variables.
@@ -1580,4 +1678,12 @@ end
     @test all(b -> length(b) == 2 && abs(sum(b) - 1) < 1.0e-12, res.result.eb_modes)
     re = get_random_effects(res)
     @test nrow(re.η) == 6
+    # `MvLogitNormal` has no `mean`: the population value is the Monte Carlo mean of
+    # `predict(re_mode = :population)`, on the simplex, not zeros (#592).
+    pop = NoLimits._mc_mean(MvLogitNormal([θ̂.m], Diagonal([θ̂.s^2])), 2)
+    dm_ln2 = DataModel(model_ln, df; primary_id = :ID, time_col = :t)
+    r2 = NoLimits.reestimate_ebes(dm_ln2, res; individuals = ["i3"])
+    rows = [collect(r[2:end]) for r in eachrow(get_random_effects(dm_ln2, r2).η) if string(r[1]) != "i3"]
+    @test length(rows) == 5 && all(r -> r ≈ pop, rows)
+    @test isfinite(NoLimits.complete_data_loglikelihood(dm_ln, θ̂; eta = :mean))
 end

@@ -34,7 +34,8 @@ fixed_re_normals(n_re::Int, n_samples::Int; rng::AbstractRNG = Random.default_rn
 )
 
 # draw b = D^{1/2} r for sample column l — dispatched (not branched) on the shape of
-# D^{1/2}: a vector (diagonal, independent REs) or a matrix (Cholesky factor).
+# D^{1/2}: a vector (diagonal, independent REs) or a matrix `Dh` with `Dh * Dh' = D`
+# (lower Cholesky factor or symmetric root; not the upper factor).
 @inline _ens_draw(Dh::AbstractMatrix, R, l) = Dh * view(R, :, l)
 @inline _ens_draw(Dh::AbstractVector, R, l) = Dh .* view(R, :, l)
 
@@ -48,7 +49,9 @@ over the random-effect distribution.
   whose random-effect realization is `b` (length `n_re`).
 - `re_half(θu)`: maps the current parameters to `D^{1/2}` — either a length-`n_re`
   vector (interpreted as the diagonal of `D^{1/2}`, i.e. independent random effects)
-  or an `n_re × n_re` matrix (a Cholesky/matrix square root for correlated effects).
+  or an `n_re × n_re` matrix `Dh` for correlated effects. The draws are `b = Dh * r`, so
+  `Dh` must satisfy `Dh * Dh' = D`, e.g. `cholesky(D).L` or `sqrt(D)`. The upper factor
+  `cholesky(D).U` satisfies `Dh' * Dh = D` instead and gives wrong moments.
 - `R`: the fixed `n_re × n_samples` draw matrix from [`fixed_re_normals`](@ref),
   with at least two sample columns.
 
@@ -66,7 +69,7 @@ function ensemble_moments(simulate, θu, re_half, R::AbstractMatrix)
     # numerically stable, and ForwardDiff-compatible (in-place dual accumulators).
     y1 = simulate(θu, _ens_draw(Dh, R, 1))
     nt = length(y1)
-    μ = collect(y1)
+    μ = collect(float(eltype(y1)), y1)
     M2 = zeros(eltype(μ), nt)
     @inbounds for l in 2:n_s
         y = simulate(θu, _ens_draw(Dh, R, l))
@@ -85,6 +88,9 @@ function ensemble_moments(simulate, θu, re_half, R::AbstractMatrix)
 end
 
 @inline _pm_scalar_or(v, j) = v isa Number ? v : v[j]
+
+# `all(f, x)` for arrays, `f(x)` for scalars (also non-numeric ones such as `missing`).
+_pm_all(f, x) = x isa AbstractArray ? all(f, x) : f(x)
 
 # additive-Gaussian negative log-likelihood of an observed moment vector vs prediction,
 # with per-entry or scalar noise standard deviation σ. `offset` (scalar or per-entry) is
@@ -123,7 +129,8 @@ apoptosis SCSH case, whose data stores variances only (population means are unav
 and directly informs the random-effect SDs in `re_half`.
 
 # Keyword arguments
-- `simulate`, `re_half`, `samples`: passed to [`ensemble_moments`](@ref) (`samples` is
+- `simulate`, `re_half`, `samples`: passed to [`ensemble_moments`](@ref); a matrix
+  `re_half` must satisfy `Dh * Dh' = D`, e.g. `cholesky(D).L` (`samples` is
   the fixed draw matrix from [`fixed_re_normals`](@ref), with at least two columns).
 - `mean`: observed population-mean time series (omit for a variance-only SCSH term);
   `sd_mean`: its noise SD (scalar or per-time vector; typically from experimental
@@ -159,15 +166,15 @@ function population_moment_term(;
         error("population_moment_term: `var` is empty; supply at least one observed time point or omit it.")
     for (name, sd) in ((:sd_mean, sd_mean), (:sd_var, sd_var))
         sd === nothing && continue
-        all(s -> isfinite(s) && s > 0, sd) ||
-            throw(ArgumentError("population_moment_term: `$(name)` must be finite and strictly positive."))
+        _pm_all(s -> s isa Real && isfinite(s) && s > 0, sd) ||
+            throw(ArgumentError("population_moment_term: `$(name)` must be finite and strictly positive (no NaN or missing entries)."))
     end
     has_mean && !all(v -> v isa Real && isfinite(v), mean) &&
         throw(ArgumentError("population_moment_term: `mean` must be finite (no NaN or missing entries)."))
-    has_var && !all(v -> isfinite(v) && v >= 0, var) &&
-        throw(ArgumentError("population_moment_term: `var` must be finite and nonnegative."))
-    all(v -> isfinite(v) && v >= 0, meas_var) ||
-        throw(ArgumentError("population_moment_term: `meas_var` must be finite and nonnegative."))
+    has_var && !_pm_all(v -> v isa Real && isfinite(v) && v >= 0, var) &&
+        throw(ArgumentError("population_moment_term: `var` must be finite and nonnegative (no NaN or missing entries)."))
+    _pm_all(v -> v isa Real && isfinite(v) && v >= 0, meas_var) ||
+        throw(ArgumentError("population_moment_term: `meas_var` must be finite and nonnegative (no NaN or missing entries)."))
     meas_var isa Number || !has_var || length(meas_var) == length(var) ||
         throw(ArgumentError("population_moment_term: `meas_var` has $(length(meas_var)) entries but `var` has $(length(var)); pass a scalar or a matching vector."))
     size(samples, 2) >= 2 ||

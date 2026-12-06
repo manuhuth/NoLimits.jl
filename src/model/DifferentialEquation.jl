@@ -149,23 +149,35 @@ sensitivity analysis").
 end
 
 @inline function _de_state_at(sol::SciMLBase.AbstractODESolution, idx, t)
-    ts = sol.t
-    i = searchsortedfirst(ts, t)
-    if i <= length(ts) && @inbounds(ts[i] == t)
-        return @inbounds sol.u[i][idx]
-    end
-    _de_check_after_start(sol, t)
-    _de_check_before_end(sol, t)
-    return sol(t; idxs = idx)
+    i = _de_saved_index(sol.t, t)
+    i > 0 && @inbounds(sol.t[i] == t) && return @inbounds sol.u[i][idx]
+    return _de_interpolate(sol, idx, t, i)
 end
 
 # Vector state at a saved time: a view into the saved state (no copy); off-grid times
 # interpolate (a new vector).
 @inline function _de_state_at(sol::SciMLBase.AbstractODESolution, idx::AbstractUnitRange, t)
+    i = _de_saved_index(sol.t, t)
+    i > 0 && @inbounds(sol.t[i] == t) && return @inbounds view(sol.u[i], idx)
+    return _de_interpolate(sol, idx, t, i)
+end
+
+# Index of the saved point at the primal of `t` (the first one of an event time, which is
+# saved before and after the event), or 0. ForwardDiff orders a dual time by its partials.
+@inline function _de_saved_index(ts, t)
+    tp = _primal(t)
+    i = searchsortedfirst(ts, tp)
+    return (i <= length(ts) && @inbounds(ts[i] == tp)) ? i : 0
+end
+
+# `i`: `_de_saved_index` of `t`. A dual time on an event time reads the pre-event state,
+# like a Float64 time: with positive partials the interpolant would take the interval after
+# the event, so it is evaluated one ulp earlier, on the interval that ends there (#568).
+@inline function _de_interpolate(sol, idx, t, i)
     ts = sol.t
-    i = searchsortedfirst(ts, t)
-    if i <= length(ts) && @inbounds(ts[i] == t)
-        return @inbounds view(sol.u[i], idx)
+    if 1 < i < length(ts) && @inbounds(ts[i + 1] == ts[i])
+        tp = _primal(t)
+        return sol(t - (tp - prevfloat(tp)); idxs = idx)
     end
     _de_check_after_start(sol, t)
     _de_check_before_end(sol, t)
@@ -185,7 +197,7 @@ _de_start_time(sol::SciMLBase.AbstractODESolution) = first(sol.prob.tspan)
 _de_start_time(sol) = nothing
 @noinline _de_before_start(t, t0) = throw(
     DomainError(
-        t, "A formula requests the ODE solution at t = $(t), before the start of the integration at t = $(t0). Change the time offset or pass an earlier t0 to DataModel."
+        t, "A formula requests the ODE solution at t = $(t), before the start of the integration at t = $(t0). A time offset that depends on parameters must keep the formula times inside the integration span."
     )
 )
 
@@ -209,7 +221,8 @@ _de_end_time(sol) = nothing
 # Formula times known when the DataModel is built (`x(t - 0.5)`, `x(t + dt)` with `dt` a
 # covariate) are checked there per outcome on the rows where it is observed, and the span
 # is extended to cover them. On rows where the outcome is missing they are clamped into
-# the span here, since the formulas evaluate every outcome on every row (#512, #533).
+# the span here, since the formulas evaluate every outcome on every row (#512, #533); such
+# rows are not scored. Output paths solve up to the later times instead (#567).
 @inline _de_query_clamped(acc, t) = acc(t)
 @inline _de_query_clamped(acc::DEStateAccessor, t) = acc(_de_clamp_time(acc.sol, t))
 @inline function _de_clamp_time(sol, t)
@@ -694,9 +707,8 @@ end
 @inline (a::DESignalAccessor)(t) = a.f(a.sol, a.pc, t)
 @inline _de_query_clamped(acc::DESignalAccessor, t) = acc(_de_clamp_time(acc.sol, t))
 
-# Accessor that records the latest time a formula requests directly (parameter-dependent
-# times; `_de_query_clamped` calls are not recorded) and answers with the clamped value.
-# Used to size the span of plotting, prediction and simulation solves (#533).
+# Accessor that records the latest time a formula requests and answers with the clamped
+# value. Used to size the span of plotting, prediction and simulation solves (#533, #567).
 struct _DETimeRecorder{A}
     acc::A
     tmax::Base.RefValue{Float64}
@@ -705,7 +717,7 @@ end
     r.tmax[] = max(r.tmax[], Float64(_primal(t)))
     return r.acc(_de_clamp_time(r.acc.sol, t))
 end
-@inline _de_query_clamped(r::_DETimeRecorder, t) = _de_query_clamped(r.acc, t)
+@inline _de_query_clamped(r::_DETimeRecorder, t) = r(t)
 
 # Callable struct instead of a gensym'd closure over `signal_fns`: two byte-identical
 # `@DifferentialEquation` blocks must produce the same type regardless of the module

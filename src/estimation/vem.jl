@@ -1276,6 +1276,7 @@ function _fit_model(
     # differ in size, e.g. nested or partly fixed levels).
     use_fd = nameof(typeof(method.adtype)) === :AutoForwardDiff
     if !use_fd
+        _require_enzyme_backend(method.adtype)
         for bi in keep
             build_re_measure_from_batch(batch_infos[bi], θu0, const_cache, dm, ll_cache) isa
                 GaussianRE || error("VEM: adtype = $(nameof(typeof(method.adtype))) requires Gaussian (Normal/MvNormal) random effects; use the default AutoForwardDiff().")
@@ -1700,6 +1701,22 @@ function _fit_model(
     # stops at MaxIters on an ELBO plateau in 10/10 starts although the refinement converged)
     converged = (refined ? refine_ok : sol.retcode == SciMLBase.ReturnCode.Success) &&
         isfinite(objective)
+    # post-fit check on the stage that produced θ̂
+    grad_of(fg) = z -> (G = zeros(length(z)); fg(G, z); G)
+    converged = if refined
+        _postfit_converged(
+            converged, string(nameof(typeof(method))), dm, ropt; niter = niter + refine_iters, f = fr,
+            g = grad_of((G, z) -> fgr!(nothing, G, z)), z = xθ_hat,
+            lb = rbounds ? lb : nothing, ub = rbounds ? ub : nothing
+        )
+    else
+        _postfit_converged(
+            converged, string(nameof(typeof(method))), dm, opt_use; niter = niter,
+            f = mb === nothing ? (y -> fy(y, nothing)) : nothing,
+            g = grad_of((G, y) -> fgy!(nothing, G, y)), z = sol.u,
+            lb = use_bounds_y ? lb_y : nothing, ub = use_bounds_y ? ub_y : nothing
+        )
+    end
     isfinite(objective) ||
         _warn_nonfinite_fit(dm, θ_hat_u, string(nameof(typeof(method))))
     q_params = [
@@ -1757,8 +1774,9 @@ end
     get_variational_distributions(dm::DataModel, res::FitResult) -> DataFrame
 
 Fitted variational distributions ``q`` of a [`VEM`](@ref) fit, one row per individual in
-the order of the individuals of the `DataModel` (the order that
-[`get_random_effects`](@ref) uses for random effects grouped by the primary id).
+the order of the individuals of the `DataModel`, which is the sorted order of the IDs
+(this can differ from the data order that `get_random_effects` uses for random effects
+grouped by the primary id; join the tables by their `ID` column).
 Individuals linked by a shared random-effect level (e.g. a site effect next to a subject
 effect) form one random-effect batch and share one joint ``q``.
 

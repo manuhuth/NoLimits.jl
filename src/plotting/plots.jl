@@ -69,8 +69,10 @@ function _dense_time_grid(ind::Individual; n::Int = 200)
     # short infusions whose stop time falls between uniform grid points are not missed.
     # Without this, a 1-day infusion in a 400-day tspan (grid step ~2 days) would be
     # invisible and V would appear to peak at t≈2 instead of t=1.
+    # Only times inside the span: an infusion may stop after the last row.
     if get_callbacks(ind) !== nothing && !isempty(get_callbacks(ind).all_times)
-        return sort!(unique!(vcat(base, get_callbacks(ind).all_times)))
+        ev = filter(t -> t0 <= t <= t1, get_callbacks(ind).all_times)
+        return sort!(unique!(vcat(base, ev)))
     end
     return base
 end
@@ -82,6 +84,22 @@ end
 
 # Varying covariates for a dense evaluation at time `t`, under `t` and the time column name.
 _dense_vary(dm::DataModel, t) = merge((t = t,), NamedTuple{(get_time_col(dm),)}((t,)))
+
+# The dense grid starts at t0, so a parameter time `x(t - τ)` falls before the start on its
+# first points; there it reads the initial state, as a literal lag on a row with a missing
+# outcome does (#512). The likelihood keeps its DomainError.
+struct _DEStartClamped{A}
+    acc::A
+end
+@inline function (c::_DEStartClamped)(t)
+    t0 = _de_start_time(c.acc.sol)
+    return c.acc(t0 !== nothing && _primal(t) < t0 ? oftype(t, _primal(t0)) : t)
+end
+@inline _de_query_clamped(c::_DEStartClamped, t) = _de_query_clamped(c.acc, t)
+
+_dense_accessors(acc::NamedTuple) =
+    map(a -> a isa Union{DEStateAccessor, DESignalAccessor} ? _DEStartClamped(a) : a, acc)
+_dense_accessors(acc) = acc
 
 function _stat_from_dist(dist, f)
     try
@@ -435,7 +453,7 @@ function _fit_curve_from_cache(
         for (j, t) in enumerate(x_fit)
             vary = _dense_vary(dm, t)
             obs = calculate_formulas_obs(
-                get_model(dm), θ, η_ind, get_const_cov(ind), vary, sol_accessors
+                get_model(dm), θ, η_ind, get_const_cov(ind), vary, _dense_accessors(sol_accessors)
             )
             preds[j] = _stat_from_dist(getproperty(obs, obs_name), plot_func)
         end
