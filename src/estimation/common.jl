@@ -2790,12 +2790,9 @@ function _sample_mcmc_bstars_raw(
     haskey(tkwargs, :progress) || (tkwargs = merge(tkwargs, (progress = false,)))
     haskey(tkwargs, :verbose) || (tkwargs = merge(tkwargs, (verbose = false,)))
     batch_rngs = _spawn_child_rngs(rng, n_batches)
-    last_params = Vector{Any}(undef, n_batches)
-    for bi in 1:n_batches
-        info = batch_infos[bi]
-        last_params[bi] = get_n_b(info) == 0 ? nothing :
-            _b_to_last_params(bstars[bi], info, re_names)
-    end
+    # Every sampler takes a flat b as its start (the Turing ext converts it); a
+    # NamedTuple start is ignored by the native samplers, which then draw from the prior.
+    last_params = Any[warm_start ? Vector{Float64}(bstars[bi]) : nothing for bi in 1:n_batches]
     bstars_per_sample = Vector{Vector{Any}}(undef, n_samples)
     tkwargs_noadapt = merge(tkwargs, (n_adapt = 0,))
     for s in 1:n_samples

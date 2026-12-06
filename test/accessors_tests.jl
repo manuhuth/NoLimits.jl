@@ -6,6 +6,7 @@ using DataFrames
 using ComponentArrays
 using Turing
 using Random
+using Statistics
 
 const NL = NoLimits
 
@@ -58,6 +59,20 @@ end
     end
     @test sort(unique(NL.sample_random_effects(fx_laplace(); n_samples = 5).η.sample)) ==
         collect(1:5)
+
+    # SAEM/SaemixMH: the chain starts at the EB mode, so draw 1 is a posterior draw and
+    # not one sweep away from a prior draw; `warm_start = false` starts from the prior.
+    let res = fx_saem(), θ = NL.get_params(res; scale = :untransformed)
+        eb = NL.get_random_effects(res).η
+        mode = Dict(zip(eb.ID, eb.η_1))
+        psd = 1 / sqrt(1 / θ.ω^2 + 3 / θ.σ^2)   # exact posterior sd, 3 obs per ID
+        draw1(seed; kw...) = NL.sample_random_effects(
+            res; n_samples = 1, rng = Random.Xoshiro(seed), kw...
+        ).η
+        z2 = [((r.η_1 - mode[r.ID]) / psd)^2 for seed in 1:20 for r in eachrow(draw1(seed))]
+        @test mean(z2) < 2
+        @test draw1(1).η_1 != draw1(1; warm_start = false).η_1
+    end
 
     # get_random_effect_distribution rebuilds the fitted population distribution p(b | θ̂).
     d_re = NL.get_random_effect_distribution(fx_laplace(), :η)
