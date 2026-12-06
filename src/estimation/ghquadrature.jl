@@ -796,6 +796,12 @@ function _fit_model_scalar(
         ebe_cache, dm, batch_infos, θ_hat_u, const_cache, ll_cache,
         inner_opts.grad_tol; label = string(nameof(typeof(method)))
     )
+    # Modes at the kink of a Laplace random effect (#595).
+    _warn_re_kink(
+        string(nameof(typeof(method))),
+        _re_kink_count(dm, batch_infos, θ_hat_u, ebe_cache.bstar_cache.b_star, ll_cache);
+        fit = true
+    ) && (converged = false)
 
     rule_check = _ghq_rule_check(
         dm, batch_infos, θ_hat_u, const_cache, ll_cache, method.level,
@@ -955,8 +961,8 @@ function _ghq_fit_auto(
         maximum(info -> get_n_b(info) == 0 ? 0 : _batch_grid_bound(dm, info, L2), infos) >
             _GHQ_AUTO_MAX_NODES && break
         θ̂ = get_params(res; scale = :untransformed)
-        ll1 = ghq_marginal(dm, θ̂; level = L, constants_re = constants_re, ode...)
-        ll2 = ghq_marginal(dm, θ̂; level = L2, constants_re = constants_re, ode...)
+        ll1 = _ghq_marginal_population(dm, θ̂, false; level = L, constants_re = constants_re, ode...)
+        ll2 = _ghq_marginal_population(dm, θ̂, false; level = L2, constants_re = constants_re, ode...)
         (isfinite(ll1) && isfinite(ll2)) || break
         abs(ll2 - ll1) <= _GHQ_AUTO_TOL && break
         if k == _GHQ_AUTO_MAX_REFINE

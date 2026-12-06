@@ -37,7 +37,7 @@ function _vi_info_elbos(info)
 end
 
 function _vi_converged(
-        info, max_iter::Int; window::Int = 20, rtol::Float64 = 1.0e-3, atol::Float64 = 1.0e-6
+        info, max_iter::Int; window::Int = 20, rtol::Float64 = 0.0, atol::Float64 = 1.0e-6
     )
     isempty(info) && return false
     if length(info) < max_iter
@@ -238,6 +238,18 @@ function NoLimits._vi_fit_impl(
         getfield(priors, name) isa Priorless &&
             error("VI requires priors on all free fixed effects. Priorless for $(name).")
     end
+    # The rotation of a block of 3 or more dimensions is restricted by a -Inf wall (#561),
+    # which a Gaussian variational family on the linked space cannot represent.
+    for pr in values(NoLimits._turing_priors(fe, free_names))
+        pr isa NoLimits._StructuredLiePrior &&
+            any(>=(3), NoLimits._liepsd_rotation_block_sizes(pr.layout)) &&
+            error(
+            "VI does not support the structured RealLiePSDMatrix $(pr.name): it has a " *
+                "free rotation in a block of 3 or more dimensions, which is sampled on a " *
+                "bounded domain that the variational family cannot represent. Use MCMC, " *
+                "or blocks of at most 2 dimensions."
+        )
+    end
     if theta_0_untransformed !== nothing
         for n in fixed_names
             hasproperty(theta_0_untransformed, n) ||
@@ -267,7 +279,8 @@ function NoLimits._vi_fit_impl(
     )
     algorithm = get(method.turing_kwargs, :algorithm, nothing)
     conv_window = Int(get(method.turing_kwargs, :convergence_window, 20))
-    conv_rtol = Float64(get(method.turing_kwargs, :convergence_rtol, 1.0e-3))
+    # Default 0: an ELBO difference is in nats, so a tolerance relative to |ELBO| loosens the test as the data grow (#563).
+    conv_rtol = Float64(get(method.turing_kwargs, :convergence_rtol, 0.0))
     conv_atol = Float64(get(method.turing_kwargs, :convergence_atol, 1.0e-6))
     conv_window >= 1 || error("VI convergence_window must be >= 1.")
     conv_rtol >= 0 || error("VI convergence_rtol must be >= 0.")

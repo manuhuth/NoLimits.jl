@@ -68,7 +68,9 @@ Four backends are supported:
   distribution has no closed-form Fisher information; `:focei` or `:laplace` select one.
   An `MCEM`/`SAEM` fit that stores its Louis information (the default) uses
   that information instead, unless `re_approx`, `re_approx_method`, `constants` or
-  `constants_re` is passed; the diagnostics then report `approximation_method = :louis`.
+  `constants_re` is passed; the diagnostics then report `approximation_method = :louis`
+  and the estimated relative Monte Carlo error of each standard error (`louis_se_mc_rel`),
+  with a warning when one exceeds 10 %.
 - `re_approx_method`: a `Laplace` or `FOCEI` instance used for the RE approximation, or `nothing`.
 - `level::Real = 0.95`: nominal coverage level for the intervals.
 - `pseudo_inverse::Bool = false`: use the Moore-Penrose pseudo-inverse for singular
@@ -100,7 +102,8 @@ Four backends are supported:
 - `mcmc_method`, `mcmc_sampler`, `mcmc_turing_kwargs`, `mcmc_adtype`, `mcmc_fit_kwargs`:
   MCMC backend settings.
 - `dm::Union{Nothing, DataModel} = nothing`: data model for a fit made with
-  `store_data_model = false`; ignored when the fit stores its own.
+  `store_data_model = false`; ignored when the fit stores its own. Data that differ
+  from the fitted data give a warning.
 - `rng::AbstractRNG = Xoshiro(42)`: random-number generator. A fresh generator with
   this fixed seed is created per call, so repeated calls are reproducible.
 

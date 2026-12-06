@@ -320,6 +320,27 @@ end
     # nested duals (second derivatives) stay on the pre-event interval too
     y2 = NoLimits._de_state_at(solj, 1, ForwardDiff.Dual(ForwardDiff.Dual(0.5, 1.0), 1.0))
     @test ForwardDiff.partials(ForwardDiff.partials(y2)[1])[1] ≈ 0.64 * pre rtol = 1.0e-5
+
+    # A parameter time `x1(t - τ)` before the start (#567): DomainError where an outcome
+    # that uses it (here `z`, through `lagged`) is scored, the clamp where none is. Rows
+    # without the DataModel's scored flags (dense grids) count as scored.
+    fl = @formulas begin
+        lagged = x1(t - τ)
+        y ~ Normal(x1(t), σ)
+        z ~ Normal(lagged, σ)
+    end
+    (_, f_obs, _, _) = get_formulas_builders(fl; fixed_names = [:τ, :σ], state_names = [:x1])
+    ctx = (;
+        fixed_effects = (τ = 0.5, σ = 0.1), random_effects = NamedTuple(), prede = NamedTuple(),
+        helpers = NamedTuple(), model_funs = NamedTuple(),
+    )
+    row(y, z) = NamedTuple{(:t, NoLimits._SCORED_KEY)}((0.25, (y = y, z = z)))
+    accs = (x1 = acc,)
+    @test mean(f_obs(ctx, accs, NamedTuple(), row(true, false)).z) == sol.u[1][1]
+    @test_throws DomainError f_obs(ctx, accs, NamedTuple(), row(false, true))
+    @test_throws DomainError f_obs(ctx, accs, NamedTuple(), (t = 0.25,))
+    @test mean(f_obs(ctx, accs, NamedTuple(), merge(row(false, true), (t = 0.75,))).z) ≈
+        sol(0.25; idxs = 1) rtol = 1.0e-12
 end
 
 @testset "_logpdf_re_static ≡ dynamic logpdf dispatch" begin

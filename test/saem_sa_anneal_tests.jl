@@ -376,23 +376,25 @@ end
     @test length(conv.anneal_active) == 2
 end
 
-@testset "SA anneal: auto effective_iters = 30% of maxiters" begin
-    # sa_anneal_iters=0 triggers auto: 30% of maxiters=2 = 3
+@testset "SA anneal: t0 = 0 gives no floor (#581)" begin
+    # sa_anneal_iters = nothing resolves to t0 = 0; there is no hidden fallback length.
+    @test NoLimits.SAEM(; louis_draws = 50, t0 = 0).saem.sa_anneal_iters == 0
     dm = _anneal_dm_normal()
-    res = fit_model(
+    fit(; kw...) = fit_model(
         dm,
         NoLimits.SAEM(;
             louis_draws = 50,
             sampler = MH(),
             turing_kwargs = (n_samples = 2, n_adapt = 2, progress = false),
-            maxiters = 2, t0 = 2, progress = false, q_store_max = 2, builtin_stats = :none,
-            sa_anneal_alpha = 0.9  # sa_anneal_iters=0 (default) → auto = 3
+            maxiters = 4, t0 = 0, sa_burnin_iters = 0, progress = false, q_store_max = 2,
+            builtin_stats = :none, sa_anneal_alpha = 0.9, kw...
         )
     )
-    conv = NoLimits.get_diagnostics(res).convergence
-    # First 3 iters should have clamp active (some of them may clamp, some may not)
-    # Just verify the diagnostics vector has the right length
-    @test length(conv.anneal_active) == length(conv.gamma)
+    conv = NoLimits.get_diagnostics(fit()).convergence
+    @test length(conv.anneal_active) == 4
+    @test !any(conv.anneal_active)
+    conv2 = NoLimits.get_diagnostics(fit(; sa_anneal_iters = 2)).convergence
+    @test conv2.anneal_active == [true, true, false, false]
 end
 
 @testset "SA anneal: closed-form variance floored in returned params" begin

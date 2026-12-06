@@ -413,7 +413,7 @@ Plot model predictions against observed data for each individual as a multi-pane
 - `plot_mcmc_quantiles::Bool = false`: plot posterior quantile bands (credible bands) of
   `plot_func` of the outcome distribution (MCMC/VI). The bands do not include observation
   noise; they are not posterior predictive intervals.
-- `mcmc_quantiles::Vector = [5, 95]`: quantile percentages for posterior bands.
+- `mcmc_quantiles::Vector = [5, 95]`: quantile percentages for posterior bands (distinct values in [0, 100], at least two).
 - `mcmc_quantiles_alpha::Float64 = 0.8`: opacity of the quantile band.
 - `mcmc_draws::Int = 1000`: number of posterior draws used for the line and the bands.
 - `mcmc_warmup::Union{Nothing, Int} = nothing`: warm-up count override for MCMC.
@@ -544,9 +544,7 @@ function plot_fits(
         plot_mcmc_quantiles = false
     end
     if plot_mcmc_quantiles
-        mcmc_quantiles = sort(Float64.(collect(mcmc_quantiles)))
-        (length(mcmc_quantiles) >= 2 && all(0 .<= mcmc_quantiles .<= 100)) ||
-            error("mcmc_quantiles must be in [0,100] with length >= 2.")
+        mcmc_quantiles = _sorted_percent_levels(mcmc_quantiles, "mcmc_quantiles")
     end
     # Component indices to draw; `nothing` marks the scalar (single-curve) case.
     margin_range = is_mv ?
@@ -601,7 +599,7 @@ function plot_fits(
                 if get_de(get_model(dm)) !== nothing
                     sol, compiled = _solve_dense_individual(dm, ind, θ, η_ind)
                     sol_accessors = _sol_accessors_with_crossings(
-                        get_model(dm), sol, compiled, θ, η_ind, get_const_cov(ind)
+                        get_model(dm), sol, compiled, θ, η_ind, get_const_cov(ind); tend = last(get_tspan(ind))
                     )
                 end
                 if use_dense
@@ -691,7 +689,7 @@ function plot_fits(
                     )
                 )
                 sol_accessors = _sol_accessors_with_crossings(
-                    get_model(dm), sol, compiled, θ, η_ind, get_const_cov(ind)
+                    get_model(dm), sol, compiled, θ, η_ind, get_const_cov(ind); tend = last(get_tspan(ind))
                 )
             end
 

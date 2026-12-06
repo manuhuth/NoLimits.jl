@@ -2,6 +2,7 @@ using Test
 using NoLimits
 using DataFrames
 using Distributions
+using LinearAlgebra
 
 @testset "identifiability_report works for fixed-effects models" begin
     model = @Model begin
@@ -85,6 +86,10 @@ using Distributions
     @test rep_w.settings.information === :score_outer_product
     @test !rep_w.settings.stationary
     @test rep_w.locally_identifiable
+    # `positive_definite` is the definiteness of the Hessian, not forced off away from a
+    # stationary point.
+    @test rep_w.positive_definite == isposdef(Symmetric(rep_w.hessian))
+    @test rep_w.positive_definite
 
     # Units with zero or negligible weight add no rank to the score outer product and do
     # not count towards the free coordinates: same verdict as without them (#571).

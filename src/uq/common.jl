@@ -196,7 +196,8 @@ end
             value isa AbstractMatrix
         # Structured Lie covariance: report per free slot — the eigenvalue for a free
         # log-eigenvalue slot, the coefficient for a free rotation slot. Count equals the
-        # transformed free-parameter count (Wald delta-method stays square).
+        # transformed free-parameter count (Wald delta-method stays square). From the
+        # matrix this is the canonical chart; UQ uses `_natural_coords_from_free` (#572).
         layout = spec.lie
         p_full = _liepsd_forward_blocks(value, layout.blocks, layout)
         out = Float64[]
@@ -283,6 +284,30 @@ function _coords_on_transformed_layout(
         append!(
             out, _coords_for_param(getproperty(θ, name), spec_map[name]; natural = natural)
         )
+    end
+    return out
+end
+
+# Natural coordinates on the transformed layout, for the free transformed vector `x` and
+# its natural parameters `θu`. A slot of a structured RealLiePSDMatrix is `exp`
+# (log-eigenvalue) or the identity (rotation) of its own coordinate (#572); recomputing it
+# from the matrix through `eigen` orders the eigenvalues and takes the rotation modulo π,
+# which is discontinuous.
+function _natural_coords_from_free(fe::FixedEffects, θu, x::AbstractVector, names::Vector{Symbol})
+    spec_map = _spec_map(fe)
+    out = Float64[]
+    for name in names
+        spec = spec_map[name]
+        lay = spec.lie
+        if spec.kind === :lie && lay !== nothing
+            pos = length(out)
+            for (k, idx) in enumerate(lay.free_idx)
+                v = Float64(x[pos + k])
+                push!(out, idx <= lay.n ? exp(v) : v)
+            end
+        else
+            append!(out, _coords_for_param(getproperty(θu, name), spec; natural = true))
+        end
     end
     return out
 end

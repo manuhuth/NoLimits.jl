@@ -464,9 +464,6 @@ function _compute_uq_profile(
     endpoint_found = falses(p)
     left_rise = fill(NaN, p)
     right_rise = fill(NaN, p)
-    # endpoint points (z with the nuisance values), starts of the natural-scale search
-    left_z = Vector{Union{Nothing, Vector{Float64}}}(nothing, p)
-    right_z = Vector{Union{Nothing, Vector{Float64}}}(nothing, p)
     errors = Vector{Union{Nothing, String}}(undef, p)
 
     zlb = (lb_coords .- xhat_active) ./ zscale
@@ -522,9 +519,9 @@ function _compute_uq_profile(
         r.right === nothing || (upper_prof_t[j] = xhat_active[j] + zscale[j] * Float64(r.right))
         # Endpoints are interpolated, not verified. The objective at an endpoint with the
         # nuisance values interpolated from its bracket should rise by the threshold.
-        for (side, e, pars, st, sense, bnd, rise, zend) in (
-                (:left, r.left, r.left_pars, left_status, 1.0, lower_prof_t, left_rise, left_z),
-                (:right, r.right, r.right_pars, right_status, -1.0, upper_prof_t, right_rise, right_z),
+        for (side, e, pars, st, sense, bnd, rise) in (
+                (:left, r.left, r.left_pars, left_status, 1.0, lower_prof_t, left_rise),
+                (:right, r.right, r.right_pars, right_status, -1.0, upper_prof_t, right_rise),
             )
             z = nothing
             if e !== nothing && pars !== nothing
@@ -550,7 +547,6 @@ function _compute_uq_profile(
                 end
             end
             z === nothing && continue
-            zend[j] = z
             rise[j] = obj_z(z) - obj0
             abs(rise[j] - threshold) <= 0.2 * threshold ||
                 @warn "Profile UQ: the $(side) endpoint for $(active_names[j]) may be inaccurate; the objective rises by $(rise[j]) there instead of $(threshold). Try profile_method = :FIXED_STEP or a smaller profile_ftol_abs." maxlog = 10
@@ -567,21 +563,21 @@ function _compute_uq_profile(
     end
 
     θ_coords_t = _coords_on_transformed_layout(fe, θ_hat_t, free_names; natural = false)
-    θ_coords_u = _coords_on_transformed_layout(fe, θ_hat_u, free_names; natural = true)
+    θ_coords_u = _natural_coords_from_free(fe, θ_hat_u, θ_coords_t, free_names)
     est_t = θ_coords_t[active_idx]
     est_n = θ_coords_u[active_idx]
 
     # Natural coordinates as functions of z. For a coordinate that is not a monotone map of
-    # its own transformed coordinate (stick-breaking, matrix scales), pushing the transformed
+    # its own transformed coordinate (stick-breaking, matrix scales other than the slots
+    # of a structured RealLiePSDMatrix), pushing the transformed
     # endpoints through the inverse transform is not its profile interval; its endpoints
     # are the extremes of the coordinate over the confidence region instead.
-    active_kinds = _flat_transform_kinds_for_free(fe, free_names)[active_idx]
-    lie_slot = _structured_lie_slots(fe, free_names)[active_idx]
+    active_kinds = _natural_kinds_for_free(fe, free_names)[active_idx]
     natural_at = function (z::AbstractVector)
         x_full = copy(xhat_full)
         x_full[active_idx] .= xhat_active .+ zscale .* z
         θu = _theta_u_from_free_t(x_full, axs_free, θ_const_t, axs_full, free_names, inv_transform)
-        return _coords_on_transformed_layout(fe, θu, free_names; natural = true)[active_idx]
+        return _natural_coords_from_free(fe, θu, x_full, free_names)[active_idx]
     end
     ext_n = _extend_natural_stickbreak(fe, free_names, active_names, active_kinds, est_n, nothing, nothing)
     names_n = ext_n === nothing ? nothing : ext_n[1]
@@ -604,60 +600,13 @@ function _compute_uq_profile(
                 θu_j = _theta_u_from_free_t(
                     x_work, axs_free, θ_const_t, axs_full, free_names, inv_transform
                 )
-                coords_u_j = _coords_on_transformed_layout(fe, θu_j, free_names; natural = true)
+                coords_u_j = _natural_coords_from_free(fe, θu_j, x_work, free_names)
                 out[j] = coords_u_j[active_idx[j]]
             end
             continue
         end
-        target_j = z -> target_at(z)[j]
-        if j <= p && lie_slot[j] !== :none
-            # Slot of a structured RealLiePSDMatrix block. Inside the chart of the block
-            # eigendecomposition it is an increasing map of its own coordinate, so each
-            # side is searched on its own and an open side stays NaN. The search is local
-            # and can stop early: it runs from the estimate and, when that side's profile
-            # endpoint point is in the chart, also from there, and the most extreme value
-            # is kept. The endpoint point itself counts when it lies in the region.
-            for (sense, bnd, zend, rise, out) in (
-                    (1.0, lower_prof_t, left_z, left_rise, lower_prof_n),
-                    (-1.0, upper_prof_t, right_z, right_rise, upper_prof_n),
-                )
-                isfinite(bnd[j]) || continue
-                # Where a block loses a positive eigenvalue to roundoff its slots cannot be
-                # computed (NaN); the search gets the worst value there.
-                nat_j = z -> try
-                    target_j(z)
-                catch err
-                    _is_numeric_error(err) || rethrow()
-                    NaN
-                end
-                tgt = z -> (nv = nat_j(z); isnan(nv) ? sense * 1.0e10 : nv)
-                z0 = zend[j]
-                at_end = z0 === nothing ? NaN : nat_j(z0)
-                in_chart = isapprox(
-                    at_end, lie_slot[j] === :eigen ? exp(bnd[j]) : bnd[j];
-                    rtol = 1.0e-8, atol = 1.0e-8
-                )
-                # outside the chart a slot is searched only with both endpoints found
-                in_chart || endpoint_found[j] || continue
-                best = in_chart && rise[j] <= threshold ? at_end : NaN
-                for start in (zeros(p), in_chart ? z0 : nothing)
-                    start === nothing && continue
-                    v = _profile_natural_extremum(
-                        obj_z, tgt, p, loss_crit, threshold, zlb, zub, sense,
-                        profile_max_iter, start
-                    )
-                    (v === nothing || isnan(nat_j(v[2])) || sense * v[1] >= sense * best) ||
-                        (best = v[1])
-                end
-                # no search result: the image of the transformed endpoint
-                isnan(best) && in_chart && (best = at_end)
-                out[j] = best
-                isnan(best) &&
-                    @warn "Profile UQ: a natural-scale endpoint of $(active_names[j]) could not be located; it is NaN." maxlog = 10
-            end
-            continue
-        end
         (j <= p ? endpoint_found[j] : region_bounded) || continue
+        target_j = z -> target_at(z)[j]
         for (sense, out) in ((1.0, lower_prof_n), (-1.0, upper_prof_n))
             v = _profile_natural_extremum(
                 obj_z, target_j, p, loss_crit, threshold, zlb, zub, sense, profile_max_iter

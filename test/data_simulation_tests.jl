@@ -169,7 +169,12 @@ end
     @test_throws "Unknown random effect ζ in random_effects" simulate_data(dm; random_effects = (; ζ = Dict(1 => 0.1)))
     @test_throws "random_effects for η includes level 4" simulate_data(dm; random_effects = (; η = Dict(1 => 0.1, 2 => 0.0, 3 => 0.0, 4 => 0.0)))
     @test_throws "random_effects for η level 1 must be finite" simulate_data(dm; random_effects = (; η = Dict(1 => Inf, 2 => 0.0, 3 => 0.0)))
-    @test_throws "random_effects for η is a DataFrame" simulate_data(dm; random_effects = (; η = DataFrame(ID = 1:3, η_1 = zeros(3))))
+    # A DataFrame per random effect, as returned by get_random_effects (#576).
+    sim_lv = simulate_data(dm; random_effects = (; η = η_lv), noise = false)
+    @test simulate_data(dm; random_effects = (; η = DataFrame(ID = 1:3, η_1 = [η_lv[i] for i in 1:3])), noise = false).y == sim_lv.y
+    @test simulate_data(dm; random_effects = (; η = DataFrame(ID = 1:3, value = [η_lv[i] for i in 1:3])), noise = false).y == sim_lv.y
+    @test_throws "more than one row per level" simulate_data(dm; random_effects = (; η = DataFrame(ID = [1, 1, 2, 3], η_1 = zeros(4))))
+    @test_throws "without the column(s) η_1" simulate_data(dm; random_effects = (; η = DataFrame(ID = 1:3, x = zeros(3))))
     @test eltype(sim.η) == Float64
     @test eltype(simulate_data(dm; random_effects = (; η = η_lv)).η) == Float64
     # Censored means only where Distributions.jl has a method; no quadrature.
@@ -240,6 +245,14 @@ end
     @test length(unique(sim.η_id[sim.ID .== 1])) == 1
     @test length(unique(sim.η_site[sim.SITE .== :A])) == 1
     @test any(sim.y .!= df.y)
+
+    # Supplied values are checked against the support of their distribution (#576);
+    # the flow RE has no `insupport` method and is not checked.
+    @test isequal(simulate_data(dm; rng = MersenneTwister(10), random_effects = sim), sim)
+    bad = copy(sim)
+    bad.η_nn[bad.ID .== 2] .= -0.5
+    @test_throws ArgumentError simulate_data(dm; random_effects = bad)
+    @test_throws "η_nn at level 2 is -0.5, outside the support" simulate_data(dm; random_effects = bad)
 end
 
 @testset "simulate_data ODE (small, multi-RE)" begin

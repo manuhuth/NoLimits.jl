@@ -91,9 +91,7 @@ function plot_observation_distributions(
         θ_draws, η_draws, _ = _posterior_drawn_params(
             res, dm, constants_re_use, NamedTuple(), mcmc_draws, rng
         )
-        mcmc_quantiles = sort(Float64.(collect(mcmc_quantiles)))
-        (length(mcmc_quantiles) >= 2 && all(0 .<= mcmc_quantiles .<= 100)) ||
-            error("mcmc_quantiles must be in [0,100] with length >= 2.")
+        mcmc_quantiles = _sorted_percent_levels(mcmc_quantiles, "mcmc_quantiles")
     end
 
     for i in inds
@@ -135,7 +133,7 @@ function plot_observation_distributions(
                         if get_de(get_model(dm)) !== nothing
                             sol, compiled = _solve_dense_individual(dm, ind, θ, η_ind)
                             sol_accessors = _sol_accessors_with_crossings(
-                                get_model(dm), sol, compiled, θ, η_ind, get_const_cov(ind)
+                                get_model(dm), sol, compiled, θ, η_ind, get_const_cov(ind); tend = last(get_tspan(ind))
                             )
                         end
                         dist_at = k -> _row_obs_dist(
@@ -246,7 +244,7 @@ function plot_observation_distributions(
                             )
                         )
                         sol_accessors = _sol_accessors_with_crossings(
-                            get_model(dm), sol, compiled, θ, η_ind, get_const_cov(ind)
+                            get_model(dm), sol, compiled, θ, η_ind, get_const_cov(ind); tend = last(get_tspan(ind))
                         )
                     end
                     dist_raw = if cache_obs_dists && cache.obs_dists !== nothing

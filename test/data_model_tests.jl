@@ -947,6 +947,16 @@ end
     )
 
     @test_throws ErrorException DataModel(model, df_bad; primary_id = :ID, time_col = :t)
+
+    # 0.0 and -0.0 are the same covariate value within a YEAR group (#543).
+    df_zero = DataFrame(
+        ID = [1, 1, 2, 2],
+        YEAR = [2020, 2020, 2020, 2020],
+        t = [0.0, 1.0, 0.0, 1.0],
+        c_year = [0.0, 0.0, -0.0, -0.0],
+        y = [1.0, 1.1, 0.9, 1.0]
+    )
+    @test DataModel(model, df_zero; primary_id = :ID, time_col = :t) isa DataModel
 end
 
 @testset "DataModel errors when individual spans years and YEAR covariate is inconsistent" begin
@@ -991,7 +1001,19 @@ end
         y = [1.0, 1.1, 0.9, 1.0]
     )
 
-    @test_throws ErrorException DataModel(model, df_bad; primary_id = :ID, time_col = :t)
+    err = try
+        DataModel(model, df_bad; primary_id = :ID, time_col = :t)
+        nothing
+    catch e
+        e
+    end
+    @test err isa ErrorException
+    # The message names the differing values and rows (#543).
+    @test occursin("c_id: 1.0 (row 1) vs 2.0 (row 2)", err.msg)
+
+    df_zero = copy(df_bad)
+    df_zero.c_id = [0.0, -0.0, 3.0, 3.0]
+    @test DataModel(model, df_zero; primary_id = :ID, time_col = :t) isa DataModel
 end
 
 @testset "DataModel rejects time-varying REs in preDE" begin
@@ -1702,7 +1724,8 @@ end
     # Output paths do not solve this DE past the covariate support for x1(t + 0.5) (#567).
     @test !NoLimits._needs_offset_probe(model)
 
-    # Shifted dynamic-covariate calls in @formulas are checked against the support too.
+    # Shifted dynamic-covariate calls in @formulas are checked against the support too,
+    # per outcome on the rows where it is observed (#567).
     shift_model = @Model begin
         @fixedEffects begin
             c = RealNumber(1.5)
@@ -1714,17 +1737,31 @@ end
         end
         @formulas begin
             y ~ Normal(c + w1(t - 1.0), σ)
+            z ~ Normal(c + w1(t), σ)
         end
     end
+    df_shift = DataFrame(
+        ID = 1, t = [0.0, 1.0, 2.0], w1 = [1.0, 1.2, 1.4],
+        y = Union{Missing, Float64}[1.0, 1.1, 1.2], z = [2.4, 2.6, 2.9]
+    )
     err_shift = try
-        DataModel(shift_model, df_up; primary_id = :ID, time_col = :t)
+        DataModel(shift_model, df_shift; primary_id = :ID, time_col = :t)
         nothing
     catch e
         e
     end
     @test err_shift isa ErrorException
     @test occursin("w1 at shifted times outside their support", err_shift.msg)
+    @test occursin("outcome y", err_shift.msg)
     @test occursin("[0.0, 2.0]", err_shift.msg)
+    # Where y is missing (t = 0) the shifted time is clamped into the support: w1(0).
+    df_shift.y[1] = missing
+    dm_shift = DataModel(shift_model, df_shift; primary_id = :ID, time_col = :t)
+    θs = NoLimits.get_params(dm_shift; scale = :untransformed)
+    ref_shift = logpdf(Normal(2.5, 0.5), 1.1) + logpdf(Normal(2.7, 0.5), 1.2) +
+        sum(logpdf.(Normal.([2.5, 2.7, 2.9], 0.5), df_shift.z))
+    @test NoLimits.complete_data_loglikelihood(dm_shift, θs) ≈ ref_shift rtol = 1.0e-12
+    @test simulate_data(dm_shift; replace_missings = true, noise = false).y[1] ≈ 2.5
 
     # A guarded shifted call need not run on every row, so it is not rejected.
     guard_model = @Model begin

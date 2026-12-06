@@ -111,8 +111,9 @@ end
 Like [`Pooled`](@ref), but adds the log-prior of the fixed effects to the objective
 (MAP on the data likelihood with RE plugged in at their distributional means). Requires
 priors on at least one fixed effect. The finite support of a univariate prior on a scalar
-parameter is added to the optimizer box (as for [`MAP`](@ref)); a warning names an estimate
-that lies on an edge of the prior support.
+parameter, and of each univariate element prior of a `RealVector`, is added to the optimizer
+box (as for [`MAP`](@ref), also with `ignore_model_bounds = true`); a warning names an
+estimate that lies on an edge of the prior support.
 
 Auto-frozen parameters (see [`Pooled`](@ref)) are held constant; their priors contribute
 a constant offset to the reported objective.
@@ -210,7 +211,7 @@ function _pooled_plugin_strategies(
             _PooledMCPlugin([rand(rng, dist.base.dist) for _ in 1:mc_draws])
         elseif _pooled_finite_or_nothing(() -> _re_mean(dist)) !== nothing
             :mean
-        elseif _pooled_finite_or_nothing(() -> median(dist)) !== nothing
+        elseif _pooled_finite_or_nothing(() -> _re_median(dist)) !== nothing
             :median
         else
             :zero
@@ -236,7 +237,7 @@ function _pooled_eta_vector(dist, dim::Int, strategy, ::Type{T}) where {T}
     return Vector{T}(_pooled_eta_raw(dist, strategy))
 end
 
-_pooled_eta_raw(dist, strategy::Symbol) = strategy === :mean ? _re_mean(dist) : median(dist)
+_pooled_eta_raw(dist, strategy::Symbol) = strategy === :mean ? _re_mean(dist) : _re_median(dist)
 
 function _pooled_eta_raw(dist, strategy::_PooledMCPlugin)
     zs = strategy.z
@@ -541,7 +542,7 @@ end
 
 # Demotion ladder: :mean → :median → MC mean (flows) → :zero. Used when a
 # strategy's plug-in is not ForwardDiff-differentiable at the start values
-# (e.g. mean/median of a Normal truncated at Inf produce NaN partials).
+# (e.g. the median of a truncated Gamma: its quantile does not accept Duals).
 # `dists` holds the RE's distribution for EVERY individual: with covariate-dependent
 # distributions a median can exist for one individual and not for another, and the
 # plug-in has to work for all of them (#229).

@@ -4,7 +4,7 @@ export compare_parameters
 """
     ParameterComparison
 
-Side-by-side comparison of fixed-effect parameter estimates from two or more
+Side-by-side comparison of fixed-effect parameter estimates from one or more
 fitted models, created by [`compare_parameters`](@ref). The rows are the union
 of the reported parameters across all models, in declaration order. A parameter
 that is absent from a given model (for example a Gaussian scale that a different
@@ -30,13 +30,30 @@ struct ParameterComparison
     notes::Vector{String}
 end
 
+const _PC_FORMS = "Use compare_parameters(fit1, fit2, ...; labels = [...]) or compare_parameters(label1 => fit1, label2 => fit2, ...)."
+
+_pc_label_ok(l) = l isa Union{AbstractString, Symbol, AbstractChar, Number}
+
 function _pc_labels(labels, n::Int)
     if labels === nothing
         return ["model $(j)" for j in 1:n]
     end
+    # A single String or Symbol names a single model; it is not split into characters (#545).
+    if labels isa Union{AbstractString, Symbol}
+        n == 1 ||
+            throw(ArgumentError("compare_parameters: labels = $(repr(labels)) is a single label, but there are $(n) models. Pass a vector of $(n) labels."))
+        labels = [labels]
+    end
     length(labels) == n ||
         error("compare_parameters: length(labels) ($(length(labels))) must equal the number of models ($(n)).")
-    return [string(l) for l in labels]
+    for l in labels
+        _pc_label_ok(l) ||
+            throw(ArgumentError("compare_parameters: label $(repr(l)) is not a String, Symbol, Char or number."))
+    end
+    lbls = [string(l) for l in labels]
+    allunique(lbls) ||
+        throw(ArgumentError("compare_parameters: labels must be distinct, got $(repr(lbls))."))
+    return lbls
 end
 
 """
@@ -44,7 +61,7 @@ end
                        include_non_se=false, common_only=false) -> ParameterComparison
     compare_parameters((label => fit)...; kwargs...) -> ParameterComparison
 
-Compare fixed-effect estimates from two or more fitted models in a single
+Compare fixed-effect estimates from one or more fitted models in a single
 aligned table. Parameters are matched by name across models and reported on a
 common `scale` (`:natural` by default). Parameters present in only some models
 are shown as `-` in the columns where they are absent, unless `common_only=true`
@@ -53,7 +70,8 @@ restricts the table to parameters shared by every model.
 By default only standard-error-eligible parameters are listed (matching
 `summarize`); pass `include_non_se=true` to include the rest. Column
 labels default to `"model 1"`, `"model 2"`, and so on, and can be set either via
-the `labels` keyword or by passing `label => fit` pairs.
+the `labels` keyword or by passing `label => fit` pairs. Labels must be distinct
+Strings, Symbols, Chars or numbers; other inputs raise an `ArgumentError`.
 
 # Examples
 ```julia
@@ -117,19 +135,26 @@ end
 
 function compare_parameters(
         p1::Pair, prest::Pair...;
+        labels = nothing,
         scale::Union{Symbol, AbstractString} = :natural,
         include_non_se::Bool = false,
         common_only::Bool = false
     )
+    labels === nothing ||
+        throw(ArgumentError("compare_parameters: the `labels` keyword cannot be combined with label => fit pairs. " * _PC_FORMS))
     pairs = (p1, prest...)
     all(p -> last(p) isa Union{FitResult, MultistartFitResult}, pairs) ||
         error("compare_parameters: each pair must map a label to a FitResult.")
-    labels = [string(first(p)) for p in pairs]
+    labels = Any[first(p) for p in pairs]
     fits = FitResult[_ms_best(last(p)) for p in pairs]
     return compare_parameters(
         fits...; labels = labels, scale = scale,
         include_non_se = include_non_se, common_only = common_only
     )
+end
+
+function compare_parameters(args...; kwargs...)
+    throw(ArgumentError("compare_parameters: unsupported arguments of types $(join(map(typeof, args), ", ")). " * _PC_FORMS))
 end
 
 function Base.show(io::IO, ::MIME"text/plain", c::ParameterComparison)

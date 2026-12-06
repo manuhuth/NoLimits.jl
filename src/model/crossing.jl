@@ -316,14 +316,17 @@ function _crossing_rootval(sol, idx::Int, c, h, tcross)
     return tcross <= h ? zero(r) : r
 end
 
-# A crossing after `tmax` counts as not crossed (as in `crossing_rootval`), so `tmax` is returned.
-_crossing_capped(t, tmax) = t <= tmax ? t : oftype(t, tmax)
+# A crossing after the horizon `h` counts as not crossed (as in `crossing_rootval`), so
+# `tmax` is returned.
+_crossing_capped(t, tmax, h = tmax) = t <= h ? t : oftype(t, tmax)
 
 _crossing_horizon(spec, tend) = spec.tmax === nothing ? tend : min(spec.tmax, tend)
 
 # Accessors for plotting, with any crossing node values (time or rootvalue) merged in
-# (no-op when the model declares no crossings).
-function _sol_accessors_with_crossings(model, sol, compiled, θ, η, const_cov)
+# (no-op when the model declares no crossings). `tend`: the end of the individual's span.
+# An output-path solve can run past it (formula times after the span end, #567); the node
+# values keep the horizon of the likelihood, `min(tmax, tend)`.
+function _sol_accessors_with_crossings(model, sol, compiled, θ, η, const_cov; tend)
     # contexts rebuilt for a cached solution carry no state layout yet
     if !haskey(compiled, :states)
         compiled = _de_with_states(compiled, _de_states_at(model, θ, η, const_cov))
@@ -338,12 +341,13 @@ function _sol_accessors_with_crossings(model, sol, compiled, θ, η, const_cov)
         spec = crossings[k]
         sidx = _de_flat_state_index(_de_states(compiled), state_names, spec.state)
         c = _crossing_threshold(spec.threshold, θ, pre)
+        te = min(sol.t[end], tend)
+        h = _crossing_horizon(spec, te)
         if spec.kind === :rootval
-            h = _crossing_horizon(spec, sol.t[end])
             _crossing_rootval(sol, sidx, c, h, _crossing_time_from_sol(sol, sidx, c, Inf))
         else
-            tmax = spec.tmax === nothing ? sol.t[end] : spec.tmax
-            _crossing_capped(_crossing_time_from_sol(sol, sidx, c, tmax), tmax)
+            tmax = spec.tmax === nothing ? te : spec.tmax
+            _crossing_capped(_crossing_time_from_sol(sol, sidx, c, tmax), tmax, h)
         end
     end
     return merge(acc, NamedTuple{names}(vals))

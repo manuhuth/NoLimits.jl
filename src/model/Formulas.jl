@@ -259,10 +259,12 @@ end
 _formula_time_known_syms(const_cov_names, varying_cov_names, dynamic_cov_names) =
     setdiff(Set{Symbol}(vcat(const_cov_names, varying_cov_names)), dynamic_cov_names)
 
+# `outcomes`: the outcomes whose likelihood uses `ex` (through deterministic nodes too).
 function _formulas_replace_state_calls(
         ex, state_syms::Set{Symbol},
         vc_time_syms::Set{Symbol} = Set{Symbol}(),
-        known::Set{Symbol} = Set{Symbol}(), excl::Set{Symbol} = Set{Symbol}()
+        known::Set{Symbol} = Set{Symbol}(), excl::Set{Symbol} = Set{Symbol}(),
+        outcomes::Tuple = ()
     )
     ex isa Expr || return ex
     if ex.head == :call
@@ -273,19 +275,56 @@ function _formulas_replace_state_calls(
                 acc = Expr(:., :sol_accessors, QuoteNode(f))
                 # `t` itself always lies in the span; other construction-time times are
                 # clamped into it, which matters only on rows where their outcome is missing
-                arg !== :t && _formula_time_known(arg, known, excl) &&
+                arg === :t && return Expr(:call, acc, arg)
+                _formula_time_known(arg, known, excl) &&
                     return Expr(:call, _de_query_clamped, acc, arg)
-                return Expr(:call, acc, arg)
+                # parameter times: clamped only on rows where none of `outcomes` is scored
+                isempty(outcomes) && return Expr(:call, acc, arg)
+                return Expr(:call, _de_query_param, acc, arg, :varying_covariates, Val(outcomes))
             end
         end
     end
     return Expr(
         ex.head,
         map(
-            arg -> _formulas_replace_state_calls(arg, state_syms, vc_time_syms, known, excl),
+            arg -> _formulas_replace_state_calls(arg, state_syms, vc_time_syms, known, excl, outcomes),
             ex.args
         )...
     )
+end
+
+# Indices of the deterministic nodes that each outcome uses, directly or through other
+# nodes, in the order of `ir.obs_names`.
+function _formulas_outcome_dets(ir)
+    det_index = Dict(n => i for (i, n) in enumerate(ir.det_names))
+    return map(ir.obs_exprs) do ex
+        seen = Int[]
+        stack = Any[ex]
+        while !isempty(stack)
+            for d in _nl_collect_free_syms!(Set{Symbol}(), pop!(stack))
+                k = get(det_index, d, 0)
+                (k == 0 || k in seen) && continue
+                push!(seen, k)
+                push!(stack, ir.det_exprs[k])
+            end
+        end
+        seen
+    end
+end
+
+# Shifted dynamic-covariate calls `w(t - 1.0)` outside guarded branches (the ones `DataModel`
+# checks per outcome on its scored rows) clamp their time into the covariate support, which
+# matters only on rows where the outcome is missing (#567).
+function _formulas_clamp_dyn_calls(ex, dyn::Set{Symbol})
+    ex isa Expr || return ex
+    ex.head in (:if, :elseif, :&&, :||) &&
+        return Expr(ex.head, _formulas_clamp_dyn_calls(ex.args[1], dyn), ex.args[2:end]...)
+    if ex.head == :call && ex.args[1] isa Symbol && ex.args[1] in dyn && length(ex.args) == 2
+        off = _extract_time_offset(ex.args[2])
+        off !== nothing && !iszero(off) &&
+            return Expr(:call, _dyn_query_clamped, ex.args[1], ex.args[2])
+    end
+    return Expr(ex.head, map(a -> _formulas_clamp_dyn_calls(a, dyn), ex.args)...)
 end
 
 function _formulas_state_called(ex, s::Symbol)
@@ -582,14 +621,21 @@ function _formulas_build_formulas_expr(
     required_signals = [s for s in signal_names if s in time_call_syms]
 
     state_call_syms = Set(vcat(required_states, required_signals))
+    expr_outcomes = [Symbol[] for _ in ir.det_names]
+    for (j, dets) in enumerate(_formulas_outcome_dets(ir))
+        foreach(k -> push!(expr_outcomes[k], ir.obs_names[j]), dets)
+    end
+    append!(expr_outcomes, [[y] for y in ir.obs_names])
+    known_syms = _formula_time_known_syms(const_cov_names, varying_cov_names, dynamic_cov_names)
+    excl_syms = Set{Symbol}(vcat(helper_names, model_fun_names))
     all_exprs = [
         _formulas_replace_state_calls(
-                ex, state_call_syms, vc_time_args,
-                _formula_time_known_syms(const_cov_names, varying_cov_names, dynamic_cov_names),
-                Set{Symbol}(vcat(helper_names, model_fun_names))
+                ex, state_call_syms, vc_time_args, known_syms, excl_syms, Tuple(expr_outcomes[i])
             )
-            for ex in all_exprs
+            for (i, ex) in enumerate(all_exprs)
     ]
+    isempty(dynamic_cov_names) ||
+        (all_exprs = [_formulas_clamp_dyn_calls(ex, Set(dynamic_cov_names)) for ex in all_exprs])
     det_exprs = all_exprs[1:length(det_exprs)]
     obs_exprs = all_exprs[(length(det_exprs) + 1):end]
     # Calls left unrewritten (`x(1.0)`, `x(tt)`) used to fail with an UndefVarError.

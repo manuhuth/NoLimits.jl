@@ -17,6 +17,12 @@ The Laplace approximation is a widely used technique for integrating out random 
   models; use [FOCEI](focei.md), [SAEM](saem.md) or [MCEM](mcem.md) instead.
   [`get_marginal_likelihood`](@ref) scales its quadrature rule by the Fisher-information
   curvature for these outcomes, and needs a higher `level` than for smooth outcomes.
+- A `Distributions.Laplace` random effect has a kink at its location, and empirical Bayes
+  modes often sit exactly there. The Laplace formula ignores the kink: its value then exceeds
+  the marginal likelihood by an amount that grows without bound as the Laplace scale goes to
+  0, and its gradient is wrong. `Laplace` and `FOCEI` fits warn and are marked as not
+  converged in this case; [`laplace_marginal`](@ref) and [`get_marginal_likelihood`](@ref)
+  warn. Use [SAEM](saem.md), [MCEM](mcem.md) or [MCMC](mcmc.md) for such models.
 
 - Random effects with bounded support (for example `Exponential`, `Uniform`, or a
   `truncated` distribution) are handled by a one-sided approximation when an EB mode lies on
@@ -90,9 +96,9 @@ The `Laplace` constructor exposes options that control the outer fixed-effects o
 | `adaptive_jitter` | `true` | scale the jitter to the matrix |
 | `jitter_scale` | `1e-6` | reference scale for adaptive jitter |
 | `use_trace_logdet_grad` | `true` | trace-based log-determinant gradient path |
-| `use_hutchinson` | `false` | stochastic Hutchinson estimator instead |
-| `hutchinson_n` | `8` | Hutchinson probe vectors |
-| `theta_tol` | `0.0` | cache reuse tolerance across nearby θ |
+| `use_hutchinson` | `false` | deprecated; stochastic trace estimate in the log-determinant gradient |
+| `hutchinson_n` | `8` | deprecated; Hutchinson probe vectors |
+| `theta_tol` | `0.0` | deprecated; reuse tolerance for values at nearby θ |
 | `lb` / `ub` | `nothing` | bounds on transformed fixed effects |
 | `ignore_model_bounds` | `false` | disable model-declared bounds |
 | `precondition` | `true` | precondition the outer problem |
@@ -126,9 +132,6 @@ laplace_method = NoLimits.Laplace(;
     adaptive_jitter=true,
     jitter_scale=1e-6,
     use_trace_logdet_grad=true,
-    use_hutchinson=false,
-    hutchinson_n=8,
-    theta_tol=0.0,
     lb=nothing,
     ub=nothing,
     ignore_model_bounds=false,
@@ -140,7 +143,6 @@ Notes:
 
 - `inner_grad_tol=:auto` uses method-specific defaults (`1e-8` for non-ODE, `1e-2` for ODE paths).
 - `use_trace_logdet_grad=true` is the default gradient path for the log-determinant term.
-- `use_hutchinson=true` activates the stochastic Hutchinson approximation for logdet-related terms.
 - `lb`/`ub` are bounds on transformed fixed-effect parameters.
 - `ignore_model_bounds=false` by default; set `true` to disable the model-declared parameter bounds during optimization.
 - `adtype` is not used: the outer gradient is analytic, and a second-order outer optimizer differences that gradient.
@@ -160,8 +162,8 @@ The constructor keywords fall into several logical groups, summarized in the tab
 | Inner EB optimization | `inner_optimizer`, `inner_kwargs`, `inner_adtype`, `inner_grad_tol` | Optimization of batch-level EB modes used by Laplace objective/gradient evaluation. |
 | EB multistart | `multistart_n`, `multistart_k`, `multistart_grad_tol`, `multistart_max_rounds`, `multistart_sampling`, `multistart_progress` | Number/selection of initial points and restart policy for EB optimization; optional progress display. |
 | Hessian stabilization | `jitter`, `max_tries`, `jitter_growth`, `adaptive_jitter`, `jitter_scale` | Cholesky stabilization for `-H` in log-determinant calculations. |
-| Logdet gradient strategy | `use_trace_logdet_grad`, `use_hutchinson`, `hutchinson_n` | Computational path for logdet-related derivatives. |
-| Caching | `theta_tol` | Reuse tolerance for objective/gradient cache across nearby fixed-effect values. |
+| Logdet gradient strategy | `use_trace_logdet_grad`, `use_hutchinson`, `hutchinson_n` | Computational path for logdet-related derivatives (`use_hutchinson` and `hutchinson_n` are deprecated). |
+| Caching | `theta_tol` | Deprecated reuse tolerance for objective, gradient and mode values across nearby fixed-effect values. |
 | Bounds | `lb`, `ub`, `ignore_model_bounds` | Optional transformed-scale bounds for free fixed effects; `ignore_model_bounds` disables model-declared bounds. |
 | NaN recovery | `nan_recovery` | Strategy when the outer gradient contains `NaN` values. |
 
@@ -229,8 +231,10 @@ This section explains the behavior of the options whose effect is not obvious fr
 - `multistart_sampling` supports `:lhs` (Latin hypercube sampling) and `:random`.
 - Hessian jitter (`jitter`, `max_tries`, `jitter_growth`): if the Cholesky factorization of `-H` fails, it is retried with increasing diagonal jitter (`jitter * jitter_growth^attempt`). When `adaptive_jitter=true`, the initial jitter is scaled by the Hessian diagonal magnitude (`jitter_scale * mean(abs(diag(-H)))`), then bounded below by `jitter`. The jitter retry acts in the inner Newton steps and helper paths: in the marginal objective a `-H` that is not positive definite without jitter scores its batch `-Inf`, so the outer optimizer backtracks (#157).
 - When the inner solve stops at a stationary point where `-H` is not positive definite (for example at the prior mean of a model that is even in the random effect), the inner multistart runs as for a large gradient. This check also covers a solve started from a warm start (the mode at an earlier `θ`), which can stay stationary after it has stopped being the mode.
-- Logdet gradient (`use_trace_logdet_grad`, `use_hutchinson`, `hutchinson_n`): the default uses trace-based derivatives of the logdet terms. When `use_hutchinson=true`, stochastic Hutchinson estimation with `hutchinson_n` probe vectors is used instead of the exact logdet gradient.
-- `theta_tol` is the cache tolerance for reusing objective/gradient values at nearby parameter vectors; `0.0` means reuse only for effectively identical vectors.
+- After the fit the empirical Bayes modes are solved again at the estimate without warm starts, and the objective is reported at these modes. If this value differs from the objective at the modes the optimizer tracked during the fit (by more than `1e-3`, plus a relative `1e-8`, plus the number of batches times the squared `inner_grad_tol`), a warning is issued and the fit is marked as not converged: the optimizer then followed modes that are not the reported ones.
+- Modes that split. When the log joint density is not log-concave in the random effects (for example `y ~ Normal(a + c * η^2, σ)`), an empirical Bayes mode can split into several modes as `θ` changes. At the splitting point `-H` is singular, so the Laplace objective grows without bound towards it and the optimizer can stop there. After the fit, a batch is flagged when the smallest generalized eigenvalue of `-H` relative to the random-effect prior precision `P = -∇²_b log p(b | θ)` is below `1e-4` (tested as `-H - 1e-4 P` not positive definite). These eigenvalues are at least 1 for a log-concave likelihood and fall towards 0 only where the data cancel the prior curvature; the test does not depend on the units of the data or of the random effects. A warning names the individuals and the fit is marked as not converged. Near such points the Gaussian approximation is not reliable; [`GHQuadrature`](ghquadrature.md) does not rely on it.
+- Logdet gradient (`use_trace_logdet_grad`, `use_hutchinson`, `hutchinson_n`): the default uses trace-based derivatives of the logdet terms. `use_hutchinson` and `hutchinson_n` are deprecated and will be removed in the next breaking release. With `use_hutchinson=true` the trace in the gradient of the log-determinant is estimated from `hutchinson_n` Rademacher probes; the value and the Cholesky factor stay exact. With ForwardDiff this is slower than the default for every `hutchinson_n`, and the gradient becomes stochastic.
+- `theta_tol` is deprecated and will be removed in the next breaking release. It is the tolerance within which objective, gradient and mode values computed at a nearby θ are reused. A positive value makes the fit unable to resolve θ below the tolerance, so it ends at a less accurate estimate; part of the comparison is on natural-scale θ, so the effect depends on the units of the data. The default `0.0` reuses values only for identical θ.
 - `lb`, `ub` are interpreted on transformed parameters and applied only to free fixed effects; bounds for parameters held constant via `constants` are ignored. `ignore_model_bounds=true` additionally disables the model-declared parameter bounds.
 - `nan_recovery` controls what happens when the outer fixed-effect gradient contains `NaN`. This can occur when a parameter is pushed to an extreme value during optimization (e.g., a log-scale parameter so large that the corresponding natural-scale value overflows), making certain Jacobian chain-rule products numerically undefined (`0 * Inf = NaN`).
   - `:backtrack` (default) - treats a `NaN` gradient as a non-finite objective, forcing the line search to backtrack out of the offending region so optimization can continue.
@@ -276,12 +280,6 @@ laplace_robust = NoLimits.Laplace(;
     multistart_max_rounds=3,
     multistart_sampling=:lhs,
 )
-
-# Stochastic logdet-gradient path
-laplace_hutch = NoLimits.Laplace(;
-    use_hutchinson=true,
-    hutchinson_n=16,
-)
 ```
 
 ## Modes on the Support Edge
@@ -303,20 +301,32 @@ edge only (one-sided Laplace approximation).
   support; the other coordinates of the batch satisfy the usual stationarity condition. An
   active coordinate is stored as the floating-point number next to the edge inside the
   support, so the reported empirical Bayes estimate differs from the edge in the last bit.
-- With `P = -H` the curvature at the constrained mode, `σ_j² = (P⁻¹)_jj`, `z_j` the
-  distance of the mode from the edge divided by `σ_j` (0 for an active coordinate) and `u_j`
-  the outward slope of an active coordinate times `σ_j` (0 otherwise), the batch
-  contribution is `log f(b*) + (q/2) log 2π - ½ logdet P + Σ_j [u_j²/2 + log Φ(z_j - u_j)]`.
-- For one bounded coordinate per batch (with any number of unbounded random effects) this
-  is the exact integral of the second-order expansion over the half-space, so the value is
-  the exact marginal when the log joint density is quadratic on the support. For several
-  bounded coordinates the product of the one-dimensional factors is used, which is exact
-  when these coordinates are uncorrelated under `P⁻¹`.
+- With `P = -H` the curvature at the constrained mode `b*`, `σ_j² = (P⁻¹)_jj`, the
+  standardized bounds `l_j = (lo_j - b*_j)/σ_j` and `h_j = (hi_j - b*_j)/σ_j` of the support
+  `[lo_j, hi_j]` (infinite for a side without such an edge) and `β_j` the slope of the log
+  joint density at an active coordinate times `σ_j` (0 otherwise), the term for one bounded
+  coordinate is `β_j²/2 + log(Φ(h_j - β_j) - Φ(l_j - β_j))`, and the batch contribution is
+  `log f(b*) + (q/2) log 2π - ½ logdet P` plus this term. Both edges of a two-sided support
+  (`Uniform`, `truncated(d, lo, hi)`) enter together as one interval probability.
+- A bounded coordinate *contributes* when it is active or its mode is within 8.3 posterior
+  standard deviations of an edge. For one or two contributing coordinates per batch (with
+  any number of unbounded random effects and of bounded ones farther from their edges) the
+  term is the exact integral of the second-order expansion over the support box, so the
+  value is the exact marginal when the log joint density is quadratic on the support. Two
+  coordinates use their correlation under `P⁻¹` (a bivariate Gaussian box probability,
+  computed as a one-dimensional adaptive Gauss-Kronrod integral of the closed-form
+  conditional term, to about `1e-13` for moderate correlation and `1e-11` as `|ρ|`
+  approaches 1). For three or more contributing coordinates
+  the sum of the one-dimensional terms is used, which is exact when these coordinates are
+  uncorrelated under `P⁻¹`; for correlated coordinates [`GHQuadrature`](ghquadrature.md)
+  gives the exact marginal.
 - The objective is continuous when a mode moves onto or off the edge, and continuously
-  differentiable when the third derivatives of the log joint density vanish there.
-  `log Φ(z)` is below `1.4e-3` in absolute value for `z ≥ 3` and exactly zero in double
-  precision for `z > 8.3`: modes farther than that from the edge, and all models without
-  such random effects, keep the value of the standard formula bit for bit.
+  differentiable when the third derivatives of the log joint density vanish there. It jumps
+  by the error of the sum rule where the number of contributing coordinates of a batch
+  changes between two and three. An edge `z ≥ 3` posterior standard deviations from the
+  mode changes the term by at most `1.4e-3`, and by exactly zero in double precision for
+  `z > 8.3`: modes farther than that from every edge, and all models without such random
+  effects, keep the value of the standard formula bit for bit.
 - The outer gradient is exact: active coordinates move with the edge (not at all for a fixed
   edge), free coordinates by the implicit function theorem restricted to them.
 

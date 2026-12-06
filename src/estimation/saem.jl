@@ -563,7 +563,9 @@ that `Laplace`/`FOCEI`/`GHQuadrature` maximize.
   pruning would reduce the active count below this floor, the most-recent snapshots are
   kept unconditionally regardless of their weight.
 - `t0`: burn-in iterations before stochastic approximation averaging begins. Defaults to
-  `maxiters ÷ 2` (150 with the default `maxiters=300`).
+  `maxiters ÷ 2` (150 with the default `maxiters=300`). An explicit `t0` that leaves no
+  decreasing-step phase (`t0 >= maxiters - sa_burnin_iters - 1` under `:robbins_monro`)
+  gives a warning.
 - `kappa::Float64 = 0.65`: step-size decay exponent for the Robbins-Monro schedule.
 - `maxiters::Int = 300`: maximum number of SAEM iterations.
 - `sa_schedule = :robbins_monro`: step-size schedule, `:robbins_monro`, `:two_phase` or
@@ -577,7 +579,7 @@ that `Laplace`/`FOCEI`/`GHQuadrature` maximize.
   the statistics. `auto_small_n_chains::Bool = true` raises `n_chains` so that
   `n_batches * n_chains` reaches `small_n_chain_target::Int = 50`.
 - `sa_anneal_targets = NamedTuple()`, `sa_anneal_schedule = :exponential`,
-  `sa_anneal_iters = nothing` (resolves to `t0`), `sa_anneal_alpha::Float64 = 0.95`: decaying
+  `sa_anneal_iters = nothing` (resolves to `t0`, so `t0 = 0` gives no floor), `sa_anneal_alpha::Float64 = 0.95`: decaying
   lower floor on RE variance parameters, starting at `alpha` times the initial value. Empty
   `sa_anneal_targets` detects the targets from the Gaussian random effects.
   `sa_anneal_fn` is reserved; passing any value other than `nothing` throws an error.
@@ -691,6 +693,9 @@ that `Laplace`/`FOCEI`/`GHQuadrature` maximize.
   Louis draws no random numbers from the fit's streams, so the estimates are bitwise
   identical for every value. No information is stored under `MiniBatch` or
   `anneal_to_fixed`.
+  `get_notes(res).louis` also stores a batch-means estimate of the Monte Carlo error of
+  the Louis standard errors under `:posterior` (`se_mc`, `se_mc_rel`), and `compute_uq` warns when a relative
+  error exceeds 10 %; it is large for the SD of a random effect with few levels.
 - `louis_draws::Int = 500`: E-step iterations of the `:posterior` phase.
 """
 struct SAEM{O, K, A, SO, L, U} <: FittingMethod
@@ -864,6 +869,12 @@ function SAEM(;
     isnothing(sa_anneal_fn) ||
         error("SAEM: sa_anneal_fn is reserved for future use and is not active; passing it would silently do nothing.")
     resolved_t0 = isnothing(t0) ? (maxiters ÷ 2) : t0
+    # Under :robbins_monro the last iteration has γ = 0, so fewer than two iterations after
+    # burn-in plus t0 leave no decreasing-step phase (#581). maxiters <= sa_burnin_iters
+    # is warned about at fit time.
+    !isnothing(t0) && sa_schedule === :robbins_monro && maxiters > sa_burnin_iters &&
+        maxiters - sa_burnin_iters - t0 <= 1 &&
+        @warn "SAEM: t0 = $t0 >= maxiters - sa_burnin_iters - 1 = $(maxiters - sa_burnin_iters - 1), so there is no decreasing-step phase and the estimate is a single γ = 1 iterate without stochastic-approximation averaging. Lower t0 or raise maxiters."
     resolved_sa_anneal_iters = isnothing(sa_anneal_iters) ? resolved_t0 : sa_anneal_iters
     ebe_rescue = EBERescueOptions(
         ebe_rescue_on_high_grad, ebe_rescue_multistart_n, ebe_rescue_multistart_k,
@@ -4431,9 +4442,8 @@ function _fit_model(
     sa_anneal_targets_eff = NamedTuple(
         [k => v for (k, v) in Base.pairs(sa_anneal_targets_eff) if !(k in keys(constants))]
     )
-    sa_anneal_iters_eff = method.saem.sa_anneal_iters > 0 ?
-        method.saem.sa_anneal_iters :
-        max(0, round(Int, 0.3 * method.saem.maxiters))
+    # t0 = 0 resolves to 0: no floor (#581)
+    sa_anneal_iters_eff = method.saem.sa_anneal_iters
     sa_anneal_initial_vals = if !isempty(keys(sa_anneal_targets_eff))
         NamedTuple{Tuple(keys(sa_anneal_targets_eff))}(
             Tuple(getproperty(θ0_u, sym) for sym in keys(sa_anneal_targets_eff))
@@ -4519,8 +4529,9 @@ function _fit_model(
     # escape bad RE values cheaply — no need for full mixing on each retry).
     retry_tkwargs = merge(tkwargs, (n_samples = method.saem.retry_mcmc_steps,))
 
-    # Pre-loop initialization: seed b_current and last_chain_params from prior mean so that
-    # the first MCMC chain (warm_start=true) starts at a valid, finite-likelihood point.
+    # Pre-loop initialization: seed b_current and last_chain_params from the prior mean, a
+    # valid, finite-likelihood point. Turing samplers start their first chain there; the
+    # native samplers take only a flat start and draw it from the prior instead (#580).
     # A user `re_0` is stored as the flat b itself: every MCMC sampler starts its chain there.
     b0s = re_0 === nothing ? nothing : _em_re_0_bstars(dm, batch_infos, re_0)
     let cache_init = ll_cache isa Vector ? ll_cache[1] : ll_cache
@@ -4552,7 +4563,8 @@ function _fit_model(
             dm, batch_infos,
             _LouisThetaMap(axs_free, θ_const_t, axs_full, louis_names, inv_transform),
             const_cache, Vector{Float64}(collect(θt_full_init[louis_names]));
-            ode_args = ode_args, ode_kwargs = ode_kwargs, serialization = serialization
+            ode_args = ode_args, ode_kwargs = ode_kwargs, serialization = serialization,
+            segments = method.saem.louis === :posterior ? _LOUIS_MC_SEGMENTS : 0
         ) : nothing
     mstep_curv = _SAEMMStepCurvature()
     for iter in 1:(method.saem.maxiters)
@@ -4661,7 +4673,9 @@ function _fit_model(
             # kept; only the sa_anneal / var-lb clamps below can still move it onto their
             # floors. The E-step and the γ-gated sample store / sufficient statistics
             # updates above still run. This happens in the burn-in iterations and, under
-            # :robbins_monro, in the final iteration.
+            # :robbins_monro, in the final iteration. Before the final iteration it counts as
+            # a skipped M-step, so a frozen θ cannot register as converged (#581).
+            mstep_skipped = iter < method.saem.maxiters
             θt_free = copy(θt_curr)
             θ_prev_new = copy(θt_curr)
             θt_full = θt_full_curr

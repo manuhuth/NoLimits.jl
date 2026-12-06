@@ -1946,7 +1946,7 @@ function _laplace_compute_bstar_batch!(
         mcmc_candidates::Union{Nothing, AbstractMatrix} = nothing,
         pool = nothing,
         edge::Bool = false,
-        warm_saddle_check::Bool = false
+        warm_saddle_check::Symbol = :none
     )
     nb = get_n_b(info)
     st = _ba_get(cache, bi, info)
@@ -1983,11 +1983,13 @@ function _laplace_compute_bstar_batch!(
     presolved = nothing   # inner solve already run from b_start (screened predictor start)
     f_start = NaN   # log f(b_start), NaN = not evaluated yet
     warm_start_usable = false
+    b_warm = nothing   # the previous mode (or committed warm start) of this batch
     if cache.warm !== nothing
         # AcceptedWarmStarts: start from the warm start committed at the last accepted
         # outer iterate, so b* at θ does not depend on earlier trial points.
         w = cache.warm[bi]
         if length(w) == nb
+            b_warm = w
             f_w = logf(w)
             if isfinite(f_w)
                 b_start = copy(w)
@@ -1998,6 +2000,7 @@ function _laplace_compute_bstar_batch!(
     elseif cache.bstar_cache.has_bstar[bi]
         b_prev = cache.bstar_cache.b_star[bi]
         if length(b_prev) == nb
+            b_warm = b_prev
             f_def = logf(b0_default)
             # First choice: the mode extrapolated along db*/dθ from the last gradient
             # evaluation; the previous mode when there is none or it does not beat the
@@ -2116,7 +2119,12 @@ function _laplace_compute_bstar_batch!(
         !isfinite(best_f) || !isfinite(g_best_norm)
     # A warm start can stay a stationary point after it stopped being the mode (log f even
     # in η): such a batch gets the saddle check below, but no multistart otherwise (#586).
-    warm_check = warm_saddle_check && !multistart_allowed && !pinned_here
+    # `:stationary` (Laplace) checks every stationary warm solve; `:unmoved` (FOCEI/FOCE, whose
+    # curvature cannot see the saddle) only one that returned the previous mode unchanged, as a
+    # point held by symmetry does. Not every solve that stops at its start: the db*/dθ
+    # extrapolated start is often already within tolerance (measured: +18 % fit time).
+    warm_check = warm_saddle_check !== :none && !multistart_allowed && !pinned_here &&
+        (warm_saddle_check === :stationary || (b_warm !== nothing && b_best == b_warm))
     ms_possible = (multistart_allowed || warm_check) && multistart.k > 0 &&
         (multistart.n > 0 || use_mcmc)
     # A stationary point with an indefinite -H (e.g. log f even in η at the prior mean) is a
@@ -2335,6 +2343,10 @@ end
 @inline _laplace_sol_hess(sol::_NewtonSol) = sol.H
 @inline _laplace_sol_hess(sol) = nothing
 
+# Which warm-started inner solves get the saddle check (#586): FOCEI's curvature is positive
+# definite at a saddle, so only a solve that returned at its start pays for the exact Hessian.
+_warm_saddle_mode(hmode) = hmode isa _ExactHess ? :stationary : :unmoved
+
 # Is -∇²_b log f not positive definite at b? Reuses the Newton solve's Hessian when it is
 # exact (FOCEI's Gauss-Newton curvature is PD by construction, so it cannot tell).
 # Block-arrow batches: `_ba_mode_indefinite`.
@@ -2415,7 +2427,7 @@ function _laplace_get_bstar_impl!(
         mcmc_candidates_by_batch::Union{Nothing, Vector} = nothing,
         active_batches::Union{Nothing, AbstractSet{Int}} = nothing,
         edge::Bool = cache.edge,
-        warm_saddle_check::Bool = false
+        warm_saddle_check::Symbol = :none
     )
     θ_vec = θ
     # modes cached without the edge treatment are solved again
@@ -3132,6 +3144,12 @@ struct LaplaceCacheOptions{T}
     function LaplaceCacheOptions(theta_tol::T) where {T}
         (isfinite(theta_tol) && theta_tol >= 0) ||
             error("LaplaceCacheOptions: theta_tol must be a finite number ≥ 0. Got: $theta_tol")
+        iszero(theta_tol) || Base.depwarn(
+            "`theta_tol` is deprecated and will be removed in the next breaking release. " *
+                "A positive value reuses objective and gradient values within the tolerance, " *
+                "so the fit cannot resolve θ below it; use the default `theta_tol = 0.0`.",
+            :Laplace
+        )
         return new{T}(theta_tol)
     end
 end
@@ -3322,9 +3340,16 @@ random effects.
   unit-invariant. Only consulted when the un-jittered Cholesky has already failed.
 - `jitter_scale::Float64 = 1e-6`: proportionality factor for the adaptive jitter.
 - `use_trace_logdet_grad::Bool = true`: use trace estimator for log-determinant gradient.
-- `use_hutchinson::Bool = false`: use Hutchinson estimator instead of Cholesky for log-det.
-- `hutchinson_n::Int = 8`: number of Rademacher vectors for the Hutchinson estimator.
-- `theta_tol::Float64 = 0.0`: fixed-effect change tolerance for EBE caching.
+- `use_hutchinson::Bool = false`: deprecated, to be removed in the next breaking release.
+  Estimates the trace in the gradient of the log-determinant from `hutchinson_n` Rademacher
+  probes; the value and the Cholesky factor stay exact. With ForwardDiff this is slower than
+  the default for every `hutchinson_n` and makes the gradient stochastic.
+- `hutchinson_n::Int = 8`: deprecated; number of Rademacher probes for `use_hutchinson`.
+- `theta_tol::Float64 = 0.0`: deprecated, to be removed in the next breaking release.
+  Tolerance (max abs change of θ) within which stored objective, gradient and mode values
+  are reused. A positive value makes the fit unable to resolve θ below it, so it ends at a
+  less accurate estimate. Part of the comparison is on natural-scale θ, so the effect depends
+  on the units of the data. `0.0` is exact.
 - `nan_recovery::Symbol = :backtrack`: handling of a non-finite outer gradient. `:backtrack`
   reports a non-finite objective so the line search backtracks, `:fd` falls back to a
   finite-difference gradient, and `:nan` passes the NaN gradient to the optimizer.
@@ -3396,6 +3421,18 @@ function _validate_laplace_hessian_options(h, label = "Laplace")
         error("$label: jitter_scale must be finite and > 0; got $(h.scale_factor).")
     h.hutchinson_n >= 1 ||
         error("$label: hutchinson_n must be >= 1; got $(h.hutchinson_n).")
+    _depwarn_hutchinson(h.use_hutchinson, h.hutchinson_n)
+    return nothing
+end
+
+function _depwarn_hutchinson(use_hutchinson, hutchinson_n)
+    (use_hutchinson || hutchinson_n != 8) || return nothing
+    Base.depwarn(
+        "`use_hutchinson` and `hutchinson_n` are deprecated and will be removed in the next " *
+            "breaking release. With ForwardDiff the Hutchinson trace estimate is slower than " *
+            "the exact default for every `hutchinson_n` and makes the gradient stochastic.",
+        :Laplace
+    )
     return nothing
 end
 
@@ -3743,8 +3780,7 @@ function _laplace_objective_and_grad_impl(
         serialization = serialization,
         active_batches = active,
         edge = _edge_possible(dm),
-        # FOCEI's curvature cannot see the saddle; its warm starts stay unchecked
-        warm_saddle_check = hmode isa _ExactHess
+        warm_saddle_check = _warm_saddle_mode(hmode)
     )
     # b* (and the log-determinant cache keyed by it) belong to this θ
     use_cache = ebe_cache.θ_cache !== nothing && length(ebe_cache.θ_cache) == length(θ) &&
@@ -3865,8 +3901,7 @@ function _laplace_objective_only_impl(
         serialization = serialization,
         active_batches = active,
         edge = _edge_possible(dm),
-        # FOCEI's curvature cannot see the saddle; its warm starts stay unchecked
-        warm_saddle_check = hmode isa _ExactHess
+        warm_saddle_check = _warm_saddle_mode(hmode)
     )
     infT = convert(eltype(θ), Inf)
     use_cache = false
@@ -4237,6 +4272,75 @@ function _warn_foce_flat(g, z0, z, θ0_free_t)
     return nothing
 end
 
+# The optimizer saw the objective through warm-started EB modes; the reported one is solved
+# cold at θ̂ (#322). A gap means it followed modes the cold solve does not find, e.g. a
+# stationary point that stopped being the mode (#586). Tolerance of the descent probe plus
+# `noise` for modes solved only to the inner tolerance (measured: ODE models, inner_grad_tol
+# 1e-2, differ by ~5e-6 per batch; the caller allows n_batches * inner_grad_tol^2).
+function _warn_warm_cold_gap(warm, cold, dm::DataModel, label::AbstractString; noise = 0.0)
+    (isfinite(warm) && isfinite(cold)) || return false
+    abs(warm - cold) <= 1.0e-3 * _weight_scale(dm) + 1.0e-8 * abs(cold) + noise && return false
+    @warn "$(label): the objective at the estimate is $(cold) with the empirical Bayes modes solved afresh there, but $(warm) with the modes the optimizer tracked during the fit. The optimizer therefore followed modes that are not the reported ones (for example a stationary point that stopped being the mode), and the estimate need not be an optimum of the reported objective. The fit is marked as not converged; refit from the estimate or from other starting values."
+    return true
+end
+
+# Smallest generalized eigenvalue of (-H, P) at the mode, P = -∇² log p(b | θ) the prior
+# precision, allowed before a mode counts as singular. These eigenvalues are 1 + λ(P⁻¹J) for
+# the data curvature J, so they are >= 1 for a log-concave likelihood and fall to 0 only where
+# the data cancel the prior curvature, i.e. where the mode splits (#586). Scale-free: invariant
+# to any linear change of b and to the data units. At 1e-4 the Laplace term -1/2 log det(-H)
+# exceeds the prior's own by 4.6 nats in that direction alone.
+const _SINGULAR_MODE_TOL = 1.0e-4
+
+# Post-fit (#586): the Laplace objective is +Inf on every surface where an EB mode splits
+# (-H singular there), so the optimizer can end on one. Tests -H - τP ≻ 0 per batch at the
+# cold modes; P need not be definite (then the test is close to -H ≻ 0). Returns true when
+# a batch fails.
+function _warn_singular_modes(
+        ebe_cache, dm::DataModel, batch_infos, θu::ComponentArray, const_cache, ll_cache,
+        label::AbstractString
+    )
+    llc = ll_cache isa AbstractVector ? first(ll_cache) : ll_cache
+    edge = _edge_possible(dm)
+    ids = String[]
+    for (bi, info) in enumerate(batch_infos)
+        nb = get_n_b(info)
+        b = ebe_cache.bstar_cache.b_star[bi]
+        (nb == 0 || length(b) != nb || iszero(_batch_weight(dm, get_inds(info)))) && continue
+        tctx = _safe_theta_ctx(dm, info, θu, llc)
+        if edge   # modes on a support edge are `_edge_postfit`'s
+            eb = _edge_bounds(dm, info, tctx; pin = true)
+            eb !== nothing && _edge_reached(b, eb) && continue
+        end
+        negH = try
+            st = _ba_get(ebe_cache, bi, info)
+            if st === nothing
+                -_laplace_hessian_b(dm, info, θu, b, const_cache, llc, nothing, bi; tctx = tctx)
+            else
+                curv = ExactHessianCurvature()
+                ctxs = _ba_theta_ctxs(st, curv, dm, θu, const_cache, llc, nothing, b; pctx = tctx)
+                Hs = _ba_grad_hess(st, curv, dm, θu, b, const_cache, llc, nothing, ctxs)[3]
+                M = zeros(nb, nb)
+                for k in eachindex(Hs)
+                    M[st.maps[k], st.maps[k]] .-= Hs[k]
+                end
+                M
+            end
+        catch err
+            _is_numeric_error(err) || rethrow(err)
+            continue
+        end
+        P = ForwardDiff.hessian(x -> -_re_prior_logf_batch(dm, info, θu, x, const_cache, llc), b)
+        (all(isfinite, negH) && all(isfinite, P)) || continue
+        cholesky(Symmetric(negH .- _SINGULAR_MODE_TOL .* P); check = false).info == 0 && continue
+        append!(ids, string.(_individual_id.(Ref(dm), get_inds(info))))
+    end
+    isempty(ids) && return false
+    shown = length(ids) > 10 ? join(ids[1:10], ", ") * ", ..." : join(ids, ", ")
+    @warn "$(label): at the estimate the empirical Bayes mode of $(length(ids)) individual(s) ($(get_primary_id(dm)): $(shown)) is at or near a point where it splits into several modes: its curvature is almost cancelled there (smallest eigenvalue of -H relative to the random-effect prior precision below $(_SINGULAR_MODE_TOL)). The Laplace objective grows without bound towards such points, so the optimizer can stop on one, and the Gaussian approximation is not reliable near it. The fit is marked as not converged. GHQuadrature does not rely on this approximation."
+    return true
+end
+
 function _fit_laplace_family(
         dm::DataModel, method, hmode::_HessMode, args, fit_kwargs,
         validate_post_transform::V;
@@ -4570,6 +4674,8 @@ function _fit_laplace_family(
         return isfinite(o) ? s_pc .* gr : fill(NaN, length(gr))
     end
     converged = sol.retcode == SciMLBase.ReturnCode.Success
+    # the objective the optimizer saw at θ̂, before the probes below move the warm state
+    warm_obj = mb === nothing && wall_ref[] !== nothing ? obj_only(sol.u, nothing) : NaN
     wall_ref[] === nothing || (
         converged = _postfit_converged(
             converged, string(nameof(typeof(method))), dm, opt_use; niter = niter,
@@ -4600,6 +4706,21 @@ function _fit_laplace_family(
         ebe_cache, dm, batch_infos, fitted.untransformed, const_cache, ll_cache,
         inner_opts.grad_tol, string(nameof(typeof(method)))
     ) || (converged = false)
+    # Modes at the kink of a Laplace random effect (#595).
+    infeasible_fit || !_warn_re_kink(
+        string(nameof(typeof(method))),
+        _re_kink_count(dm, batch_infos, fitted.untransformed, ebe_cache.bstar_cache.b_star, ll_cache);
+        fit = true
+    ) || (converged = false)
+    _warn_warm_cold_gap(
+        warm_obj, final_obj, dm, string(nameof(typeof(method)));
+        noise = n_batches * Float64(inner_opts.grad_tol)^2
+    ) && (converged = false)
+    # FOCEI/FOCE: the Fisher curvature has no singular surface
+    hmode isa _ExactHess && !infeasible_fit && isfinite(final_obj) && _warn_singular_modes(
+        ebe_cache, dm, batch_infos, fitted.untransformed, const_cache, ll_cache,
+        string(nameof(typeof(method)))
+    ) && (converged = false)
     summary = FitSummary(
         final_obj,
         !infeasible_fit && converged,

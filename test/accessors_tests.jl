@@ -226,6 +226,23 @@ end
     @test_throws "got a Pooled fit" NL.predict(fx_pooled(), fx_re_df(); re_mode = :marginal)
 end
 
+@testset "EBEs of a crossed design: level-wise predict and simulate_data input (#576, #577)" begin
+    res = fx_mg_laplace()
+    θ = NL.get_params(res; scale = :untransformed)
+    re = NL.get_random_effects(res)
+    eid = Dict(zip(re.η_id.ID, re.η_id.η_id_1))
+    esite = Dict(zip(re.η_site.SITE, re.η_site.η_site_1))
+    # get_random_effects output is accepted as random_effects as it is.
+    sim = simulate_data(fx_mg_dm(); theta_untransformed = θ, random_effects = re, noise = false)
+    @test sim.y ≈ NL.get_residuals(res; residuals = [:raw]).fitted
+    # :ebe resolves each level separately: a seen ID at the other seen SITE keeps both
+    # EBEs, a new ID at a seen SITE gets the prior mean for ID only.
+    nd = DataFrame(ID = [1, 99], SITE = [:B, :A], t = [0.0, 0.0])
+    p = NL.predict(res, nd; re_mode = :ebe).prediction
+    @test p ≈ [θ.a + eid[1] + esite[:B], θ.a + esite[:A]]
+    @test NL.predict(res, fx_mg_df(); re_mode = :ebe).prediction ≈ sim.y
+end
+
 @testset "Post-fit accessors default to the fit's ODE settings (F18)" begin
     crude = (abstol = 0.1, reltol = 0.1)
     # closed_form = :off: the linear fixture ODE would otherwise skip the solver.
@@ -306,7 +323,11 @@ end
     @test fp(fx_re_prior_model()) != fp(fx_re_model())
     mc(l) = Expr(:block, LineNumberNode(l, :f), Expr(:macrocall, Symbol("@m"), LineNumberNode(l + 1, :f), :x))
     @test NL._strip_linenums(mc(1)) == NL._strip_linenums(mc(7))
-    η_ref = NL.get_random_effects(NL.reestimate_ebes(dm2, nostore)).η[!, :η_1]
+    re_ns = NL.reestimate_ebes(dm2, nostore)
+    # The re-estimated modes for dm2 are the ones the accessors reuse (#553).
+    _, bi2, _ = NL.build_re_batch_infos(dm2, NamedTuple())
+    @test NL._stored_eb_modes(dm2, re_ns, bi2, NamedTuple()) === NL.get_eb_modes(NL.get_result(re_ns))
+    η_ref = NL.get_random_effects(re_ns).η[!, :η_1]
     @test isapprox(NL.get_random_effects(dm2, nostore).η[!, :η_1], η_ref; atol = 1.0e-6)
     @test NL.get_loglikelihood(dm2, nostore) ≈ NL.get_loglikelihood(NL.reestimate_ebes(dm2, nostore)) atol = 1.0e-6
 

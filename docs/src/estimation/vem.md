@@ -145,12 +145,14 @@ With `DataModel(...; likelihood_weights = :v)` each individual's conditional log
   which cannot represent posterior correlations between random effects.
 - `expectation = :auto`, `n_samples = :auto`: quadrature for batches with at most three
   random effects, otherwise `n_samples` fixed draws (`:auto` uses max(16, 4 n_b)). With
-  fewer draws than n_b + 1 (dense family) or a single draw (diagonal family) the
-  sample-average ELBO has no maximum, and `fit_model` raises an `ArgumentError`. A
-  `PlanarFlowFamily` always uses Monte Carlo draws; `expectation = :quadrature` is rejected
-  for it. For the flow family, more draws do not guarantee a maximum: a fit without
-  refinement (`refine = false`, or when `:auto` does not refine) can end at the iteration
-  cap with `converged = false`.
+  fewer draws than n_b + 1 (dense family and `PlanarFlowFamily`) or a single draw (diagonal
+  family) the sample-average ELBO has no maximum, and `fit_model` raises an `ArgumentError`.
+  A `PlanarFlowFamily` always uses Monte Carlo draws; `expectation = :quadrature` is rejected
+  for it. Each planar layer scales the density by at most a factor 11 (wᵀû ≤ 10), which
+  keeps the sample-average ELBO of the flow family bounded. The bound does not give a
+  maximum: the optimizer can still fit layers to single draws, so the ELBO of a flow fit is
+  biased upward, and a fit without refinement (`refine = false`, or when `:auto` does not
+  refine) can end at the iteration cap with `converged = false`.
 - `init = :laplace`: start each q at the Laplace approximation of the batch posterior at
   the starting values; `:prior` starts from the random-effect prior.
 - `refine = :auto`, `refine_nodes = 64`: after the joint fit, maximize an adaptive
@@ -165,8 +167,17 @@ With `DataModel(...; likelihood_weights = :v)` each individual's conditional log
 - `n_is = 1000`, `is_df = 5.0`: importance-sampling draws and t degrees of freedom of the
   reported objective, an estimate of ``-\log p(y \mid \hat\theta)``, for batches with more
   than three random effects. Batches with one to three random effects use adaptive
-  Gauss-Hermite quadrature around q (21, 9² or 7³ nodes, the `refine` rule; after a
-  refinement centered at the mode at the estimate) instead.
+  Gauss-Hermite quadrature around q (the `refine` rule; after a refinement centered at the
+  mode at the estimate) instead. The rule starts with 21, 9² or 7³ nodes. As for
+  `GHQuadrature(level = :auto)`, when every batch has one random effect the number of nodes
+  is raised (n → 2n + 1, at most 4 times, refitting a refinement from the estimate) until the
+  marginal log-likelihood at the estimate changes by at most 0.01 between two rules; a
+  random effect on a half-line (`Exponential`, `Gamma`, `truncated(Normal(μ, ω), 0, Inf)`)
+  with posterior mass near the edge needs more than 21 nodes, since the transport
+  ``\eta = a + \exp(z)`` gives the integrand an exponential tail in ``z``. Batches with two or
+  three random effects are compared with the next finer rule (11² or 9³ nodes) at the
+  estimate, with a warning when the two values differ by more than 0.5. The values and node
+  counts of the last comparison are in `get_notes(res).rule_check`.
   `n_is = 0` reports the negative ELBO instead.
   `get_result(res).notes.elbo` is the ELBO of the joint fit (its fixed effects and fitted
   q, also after a refinement). With Monte Carlo draws it is the sample average over the

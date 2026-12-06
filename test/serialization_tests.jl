@@ -215,6 +215,13 @@ end
         df_more = vcat(df, DataFrame(ID = [4], t = [0.0], y = [1.0]))
         dm_more = DataModel(model, df_more; primary_id = :ID, time_col = :t)
         @test_throws r"ArgumentError: .*random-effect batches" load_fit(path_no_data; dm = dm_more)
+        # Same IDs and times, other outcomes: the stored EB modes are not reused (#553).
+        dm_other = DataModel(model, transform(df, :y => (y -> y .+ 0.3) => :y); primary_id = :ID, time_col = :t)
+        res_o = @test_logs (:warn, r"fingerprint mismatch") load_fit(path_no_data; dm = dm_other)
+        @test get_loglikelihood(res_o) ≈ get_loglikelihood(dm_other, res)
+        @test !(get_loglikelihood(res_o) ≈ ll1)
+        res_same = @test_logs min_level = Base.CoreLogging.Warn load_fit(path_no_data; dm = dm)
+        @test get_loglikelihood(res_same) ≈ ll1
         @test_throws r"ArgumentError: .*parent directory does not exist" save_fit(
             joinpath(dir, "missing", "fit.jld2"), res
         )
@@ -251,6 +258,7 @@ end
     @test l2.A == l1.A
     @test l2.B == l1.B
     @test l2.coords == l1.coords
+    @test l2.A_segments == l1.A_segments && l2.se_mc_rel == l1.se_mc_rel
 end
 
 @testset "Serialization Pooled" begin

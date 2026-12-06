@@ -188,9 +188,7 @@ _re_merge(lims, lo, hi) = lims === nothing ? (Float64(lo), Float64(hi)) :
 # Validated posterior settings shared by the pdf / distributions / PIT functions.
 function _re_mcmc_setup(res, mcmc_warmup, mcmc_quantiles)
     res = _with_posterior_warmup(res, mcmc_warmup)
-    qs = sort(Float64.(collect(mcmc_quantiles)))
-    (length(qs) >= 2 && all(0 .<= qs .<= 100)) ||
-        error("mcmc_quantiles must be in [0,100] with length >= 2.")
+    qs = _sorted_percent_levels(mcmc_quantiles, "mcmc_quantiles")
     return res, qs
 end
 

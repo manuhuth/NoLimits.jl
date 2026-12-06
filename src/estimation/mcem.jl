@@ -336,6 +336,9 @@ marginal likelihood that `Laplace`/`FOCEI`/`GHQuadrature` maximize.
   - `false`: no Louis information; Wald UQ uses the marginal Hessian.
   Louis draws no random numbers from the fit's streams, so the estimates are bitwise
   identical for every value. No information is stored under `MiniBatch`.
+  `get_notes(res).louis` also stores a batch-means estimate of the Monte Carlo error of
+  the Louis standard errors (`se_mc`, `se_mc_rel`), and `compute_uq` warns when a relative
+  error exceeds 10 %; it is large for the SD of a random effect with few levels.
 - `louis_draws::Int = 500`: draws per batch for `louis = :posterior`.
 """
 struct MCEM{O, K, A, ES, EO, EB, ER, L, U, US, RV, RC, RM} <: FittingMethod
@@ -1825,9 +1828,10 @@ function _fit_model(
     fill!(last_params, nothing)
     batch_rngs = _mcem_thread_rngs(rng, length(batch_infos))
 
-    # Pre-loop initialization: seed last_params from prior mean so that the first MCMC chain
-    # (when warm_start=true) starts at a valid, finite-likelihood point — analogous to saemix's
-    # initialization filter, but checking the full joint density via _laplace_logf_batch.
+    # Pre-loop initialization: seed last_params from the prior mean, a valid, finite-likelihood
+    # point (analogous to saemix's initialization filter, but checking the full joint density
+    # via _laplace_logf_batch). Turing samplers start their first chain there; the native
+    # samplers take only a flat start and draw it from the prior instead (#580).
     # A user `re_0` is stored as the flat b itself: every MCMC sampler starts its chain there.
     b0s = re_0 === nothing ? nothing : _em_re_0_bstars(dm, batch_infos, re_0)
     let cache_init = ll_cache isa Vector ? ll_cache[1] : ll_cache
@@ -2389,7 +2393,8 @@ function _fit_model(
             dm, batch_infos,
             _LouisThetaMap(axs_free, θ_const_t, axs_full, free_names, inv_transform),
             const_cache, Vector{Float64}(collect(θ_hat_t[free_names]));
-            ode_args = ode_args, ode_kwargs = ode_kwargs, serialization = serialization
+            ode_args = ode_args, ode_kwargs = ode_kwargs, serialization = serialization,
+            segments = _LOUIS_MC_SEGMENTS
         )
         smp_l, ws_l = if method.louis === :posterior
             _mcem_louis_draws(

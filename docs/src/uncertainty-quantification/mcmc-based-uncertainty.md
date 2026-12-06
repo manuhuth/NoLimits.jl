@@ -93,6 +93,8 @@ uq_refit = compute_uq(
 
 If no sampled fixed effects remain and no random effects are present, the refit will raise an error.
 
+The refit samples the priors and does not apply the bounds of the source fit, neither the declared bounds nor the method-level `lb`/`ub`. If a prior has mass beyond such a bound, a warning names the parameter, since the interval can then extend beyond the domain the estimate came from. Use a prior restricted to the bounds, e.g. `truncated(prior, lower, upper)`.
+
 ### How Parameters Are Selected for Refit
 
 The refit determines which parameters to sample as follows:

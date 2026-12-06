@@ -385,16 +385,16 @@ end
         @test pslow ≈ [0.25, 0.75] atol = 1.0e-12
     end
 
-    # ForwardDiff through the scaling-and-squaring path matches ForwardDiff through `expv`
-    # (max exit rate × Δt = 450 > 200, cheap enough for `expv` as the reference)
+    # ForwardDiff through the scaling-and-squaring path matches ForwardDiff through
+    # uniformization (max exit rate × Δt = 450 > 200, cheap enough for the series as reference)
     f(x) = logpdf(hmm(Qf(exp(x[1]), exp(x[2]))), 0.7)
-    f_expv(x) = log(
-        sum(NoLimits.expv(1.5, transpose(Qf(exp(x[1]), exp(x[2]))), p0) .* pdf.(collect(emis), 0.7))
+    f_unif(x) = log(
+        sum(NoLimits._ct_hmm_uniformization(Qf(exp(x[1]), exp(x[2])), p0, 1.5) .* pdf.(collect(emis), 0.7))
     )
     x0 = [log(300.0), log(0.2)]
-    @test f(x0) ≈ f_expv(x0) rtol = 1.0e-12
-    @test ForwardDiff.gradient(f, x0) ≈ ForwardDiff.gradient(f_expv, x0) rtol = 1.0e-8 atol = 1.0e-12
-    @test ForwardDiff.hessian(f, x0) ≈ ForwardDiff.hessian(f_expv, x0) rtol = 1.0e-6 atol = 1.0e-10
+    @test f(x0) ≈ f_unif(x0) rtol = 1.0e-12
+    @test ForwardDiff.gradient(f, x0) ≈ ForwardDiff.gradient(f_unif, x0) rtol = 1.0e-8 atol = 1.0e-12
+    @test ForwardDiff.hessian(f, x0) ≈ ForwardDiff.hessian(f_unif, x0) rtol = 1.0e-6 atol = 1.0e-10
     x1 = [log(1.0e6), log(1.0e-3)]
     @test all(isfinite, ForwardDiff.gradient(f, x1))
     @test all(isfinite, ForwardDiff.hessian(f, x1))

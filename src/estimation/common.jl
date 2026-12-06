@@ -1294,33 +1294,32 @@ end
 # The edges checked are those of the optimizer box: declared bounds (or the scale domain under
 # `ignore_model_bounds`) intersected with the prior support.
 function _warn_unbounded_prior_at_bounds(fe; ignore_model_bounds::Bool = false)
-    priors = get_priors(fe)
-    lower, upper = get_bounds_untransformed(fe)
-    for name in keys(priors)
-        prior = getfield(priors, name)
-        prior isa Priorless && continue
-        prior isa Distributions.UnivariateDistribution || continue
-        l, u = lower[name], upper[name]
-        (l isa Real && u isa Real) || continue
-        ignore_model_bounds && ((l, u) = _scale_domain(fe, name))
-        pl, pu = try
-            (minimum(prior), maximum(prior))
-        catch
-            (-Inf, Inf)
-        end
-        for (what, b) in (("lower", max(l, pl)), ("upper", min(u, pu)))
-            isfinite(b) || continue
-            lp = try
-                logpdf(prior, b)
+    for name in keys(get_priors(fe))
+        pc = _prior_coords(fe, name; ignore_model_bounds)
+        pc === nothing && continue
+        ps, ls, us, scalar = pc
+        for j in eachindex(ps)
+            prior = ps[j]
+            pl, pu = try
+                (minimum(prior), maximum(prior))
             catch
-                continue
+                (-Inf, Inf)
             end
-            lp == Inf &&
-                @warn "Parameter $(name): the prior density is unbounded at the $(what) " *
-                "bound $(b), so the posterior has no interior mode there. MAP will " *
-                "drive $(name) to the bound and report convergence at a degenerate " *
-                "point. Use a prior that is bounded on the closure of the domain, or " *
-                "tighten the bound."
+            for (what, b) in (("lower", max(ls[j], pl)), ("upper", min(us[j], pu)))
+                isfinite(b) || continue
+                lp = try
+                    logpdf(prior, b)
+                catch
+                    continue
+                end
+                lab = scalar ? name : "$(name)[$(j)]"
+                lp == Inf &&
+                    @warn "Parameter $(lab): the prior density is unbounded at the $(what) " *
+                    "bound $(b), so the posterior has no interior mode there. MAP will " *
+                    "drive $(lab) to the bound and report convergence at a degenerate " *
+                    "point. Use a prior that is bounded on the closure of the domain, or " *
+                    "tighten the bound."
+            end
         end
     end
     return nothing
@@ -1408,21 +1407,51 @@ end
 _is_fminbox_dfo(opt) = opt isa OptimizationOptimJL.Optim.ZerothOrderOptimizer &&
     !(opt isa OptimizationOptimJL.Optim.ParticleSwarm)
 
-# Natural-scale domain of a scalar parameter's scale.
-function _scale_domain(fe, name)
+# Natural-scale domain of the scale of a parameter (element `j` of a RealVector).
+function _scale_domain(fe, name, j::Int = 1)
     tf = get_transform(fe)
-    sk = tf.specs[findfirst(==(name), tf.names)].kind
+    spec = tf.specs[findfirst(==(name), tf.names)]
+    sk = spec.kind === :elementwise ? spec.mask[j] : spec.kind
     sk === :log && return (EPSILON, Inf)
     _is_logit_scale(sk) && return _logit_domain(sk)
     return (-Inf, Inf)
 end
 
+# Univariate priors of the coordinates of a parameter: the prior of a scalar, or the elements
+# of a vector of univariates or of a product distribution; `nothing` otherwise.
+_element_priors(p::Distributions.UnivariateDistribution) = [p]
+_element_priors(p::AbstractVector{<:Distributions.UnivariateDistribution}) = p
+function _element_priors(p::Distributions.MultivariateDistribution)
+    ds = hasfield(typeof(p), :v) ? p.v : hasfield(typeof(p), :dists) ? p.dists : nothing
+    return ds isa AbstractVector{<:Distributions.UnivariateDistribution} ? ds : nothing
+end
+_element_priors(p) = nothing
+
+# Coordinates of a RealNumber or RealVector with univariate (element) priors (#525, #564):
+# (priors, lower, upper, scalar) with the declared natural-scale bounds, or the domain of
+# each coordinate's scale under `ignore_model_bounds`; `nothing` for other parameters.
+function _prior_coords(fe, name; ignore_model_bounds::Bool = false)
+    ps = _element_priors(getfield(get_priors(fe), name))
+    ps === nothing && return nothing
+    blk = getfield(get_params(fe), name)
+    (blk isa RealNumber || blk isa RealVector) || return nothing
+    lo_u, hi_u = get_bounds_untransformed(fe)
+    ls = Float64.(vcat(getproperty(lo_u, name)))
+    us = Float64.(vcat(getproperty(hi_u, name)))
+    length(ps) == length(ls) || return nothing
+    if ignore_model_bounds
+        for j in eachindex(ls)
+            ls[j], us[j] = _scale_domain(fe, name, j)
+        end
+    end
+    return ps, ls, us, blk isa RealNumber
+end
+
 # Support edges of the priors on the transformed scale, per free coordinate (±Inf where a
 # prior adds nothing to the declared bounds, or to the scale domain under
-# `ignore_model_bounds`). Only univariate priors on scalar parameters; an edge outside the
-# domain of the parameter's scale is skipped (#525, #564).
+# `ignore_model_bounds`). Univariate priors on scalars and the univariate element priors of
+# a RealVector; an edge outside the domain of the coordinate's scale is skipped (#525, #564).
 function _prior_support_bounds_t(fe, free_names; ignore_model_bounds::Bool = false)
-    priors = get_priors(fe)
     lo_u, hi_u = get_bounds_untransformed(fe)
     tf = get_transform(fe)
     lo_t, hi_t = get_bounds_transformed(fe)
@@ -1431,29 +1460,39 @@ function _prior_support_bounds_t(fe, free_names; ignore_model_bounds::Bool = fal
     plo .= -Inf
     phi .= Inf
     for name in free_names
-        prior = getfield(priors, name)
-        prior isa Distributions.UnivariateDistribution || continue
-        l, u = getproperty(lo_u, name), getproperty(hi_u, name)
-        (l isa Real && u isa Real) || continue
-        ignore_model_bounds && ((l, u) = _scale_domain(fe, name))
-        pl, pu = try
-            (Float64(minimum(prior)), Float64(maximum(prior)))
-        catch
-            continue
+        pc = _prior_coords(fe, name; ignore_model_bounds)
+        pc === nothing && continue
+        ps, ls, us, scalar = pc
+        lo_n, hi_n = copy(ls), copy(us)
+        on_lo, on_hi = falses(length(ps)), falses(length(ps))
+        for j in eachindex(ps)
+            pl, pu = try
+                (Float64(minimum(ps[j])), Float64(maximum(ps[j])))
+            catch
+                continue
+            end
+            pl > ls[j] && (lo_n[j] = pl; on_lo[j] = true)
+            pu < us[j] && (hi_n[j] = pu; on_hi[j] = true)
         end
-        (pl > l || pu < u) || continue
+        (any(on_lo) || any(on_hi)) || continue
         i = findfirst(==(name), tf.names)
         lo_new = ComponentArray(float.(collect(lo_u)), getaxes(lo_u))
         hi_new = ComponentArray(float.(collect(hi_u)), getaxes(hi_u))
-        setproperty!(lo_new, name, max(l, pl))
-        setproperty!(hi_new, name, min(u, pu))
+        setproperty!(lo_new, name, scalar ? lo_n[1] : lo_n)
+        setproperty!(hi_new, name, scalar ? hi_n[1] : hi_n)
         tl, tu = try
             _transform_bounds((lo_new, hi_new), [name], [tf.specs[i]]; params = get_params(fe))
         catch
             continue
         end
-        pl > l && isfinite(tl[name]) && setproperty!(plo, name, tl[name])
-        pu < u && isfinite(tu[name]) && setproperty!(phi, name, tu[name])
+        tlv, tuv = vcat(tl[name]), vcat(tu[name])
+        plv, phv = vcat(getproperty(plo, name)), vcat(getproperty(phi, name))
+        for j in eachindex(ps)
+            on_lo[j] && isfinite(tlv[j]) && (plv[j] = tlv[j])
+            on_hi[j] && isfinite(tuv[j]) && (phv[j] = tuv[j])
+        end
+        setproperty!(plo, name, scalar ? plv[1] : plv)
+        setproperty!(phi, name, scalar ? phv[1] : phv)
     end
     return collect(plo), collect(phi)
 end
@@ -1473,12 +1512,16 @@ function _prior_edge_estimates(fe, free_names, θ_hat_t, θ_hat_u; ignore_model_
                 for i in eachindex(v)
         ], ax
     )
-    priors = get_priors(fe)
     for name in free_names
-        s = getproperty(at, name)
-        (s isa Real && s != 0) || continue
-        prior = getfield(priors, name)
-        push!(out, (name, s < 0 ? "lower" : "upper", Float64(s < 0 ? minimum(prior) : maximum(prior))))
+        pc = _prior_coords(fe, name; ignore_model_bounds)
+        pc === nothing && continue
+        ps, _, _, scalar = pc
+        sv = vcat(getproperty(at, name))
+        for j in eachindex(sv)
+            sv[j] == 0 && continue
+            lab = scalar ? name : Symbol("$(name)[$(j)]")
+            push!(out, (lab, sv[j] < 0 ? "lower" : "upper", Float64(sv[j] < 0 ? minimum(ps[j]) : maximum(ps[j]))))
+        end
     end
     return out
 end
@@ -1536,11 +1579,19 @@ function resolve_optimizer_bounds(
             ub = min.(ub, phi)
             empty = findfirst(i -> lb[i] > ub[i], eachindex(lb))
             if empty !== nothing
-                name = _flat_names_for_free(fe, collect(free_names))[empty]
-                prior = getfield(get_priors(fe), name)
+                label = _flat_names_for_free(fe, collect(free_names))[empty]
+                # parameter and element of the flat coordinate
+                k, name = empty, first(free_names)
+                for n in free_names
+                    name = n
+                    m = length(getproperty(lower_ca, n))
+                    k <= m && break
+                    k -= m
+                end
+                prior = _element_priors(getfield(get_priors(fe), name))[k]
                 throw(
                     ArgumentError(
-                        "$(method_label): the bounds [$(lb_user[empty]), $(ub_user[empty])] (transformed scale) of `$(name)` do not overlap the support [$(minimum(prior)), $(maximum(prior))] of its prior, so the posterior density is zero on the whole box. Widen lb/ub or change the prior."
+                        "$(method_label): the bounds [$(lb_user[empty]), $(ub_user[empty])] (transformed scale) of `$(label)` do not overlap the support [$(minimum(prior)), $(maximum(prior))] of its prior, so the posterior density is zero on the whole box. Widen lb/ub or change the prior."
                     )
                 )
             end
@@ -1574,9 +1625,12 @@ function resolve_optimizer_bounds(
     end
     # With a box Optimization.jl wraps Optim optimizers in Fminbox, which rejects Newton-type ones.
     if use_bounds && optimizer isa Union{OptimizationOptimJL.Newton, OptimizationOptimJL.NewtonTrustRegion}
+        # MAP/PooledMap keep the prior-support box under ignore_model_bounds (#564)
+        keeps_box = prior_support &&
+            any(isfinite, Iterators.flatten(_prior_support_bounds_t(fe, free_names; ignore_model_bounds = true)))
         throw(
             ArgumentError(
-                "$(method_label): $(nameof(typeof(optimizer))) cannot be used with bounds: Optimization.jl then wraps the optimizer in Optim.Fminbox, which supports only first-order optimizers. The bounds come from $(prior_bounds ? "the finite support of a prior, which MAP and PooledMap use as a bound" : user_bounds ? "lb/ub" : "the bounds declared in @fixedEffects"). $(prior_bounds ? "Use" : "Pass ignore_model_bounds = true (and no lb/ub), or use") a first-order optimizer such as LBFGS()."
+                "$(method_label): $(nameof(typeof(optimizer))) cannot be used with bounds: Optimization.jl then wraps the optimizer in Optim.Fminbox, which supports only first-order optimizers. The bounds come from $(prior_bounds ? "the finite support of a prior, which MAP and PooledMap use as a bound" : user_bounds ? "lb/ub" : "the bounds declared in @fixedEffects"). $(prior_bounds || keeps_box ? "Use" : "Pass ignore_model_bounds = true (and no lb/ub), or use") a first-order optimizer such as LBFGS().$(keeps_box && !prior_bounds ? " The finite support of a prior (also the Uniform(lower, upper) prior implied by declared bounds) stays a bound under ignore_model_bounds = true." : "")"
             )
         )
     end
@@ -2420,11 +2474,13 @@ function _stored_eb_modes(dm::DataModel, res::FitResult, batch_infos, constants_
     bstars = get_eb_modes(get_result(res))
     bstars === nothing && return nothing
     dm_fit = get_data_model(res)
+    fp = _fit_kw(res, :data_fingerprint, nothing)
     if dm_fit === nothing
-        fp = _fit_kw(res, :data_fingerprint, nothing)
         (fp !== nothing && fp == _data_fingerprint(dm)) || return nothing
     else
         dm === dm_fit || return nothing
+        # A DataModel attached by load_fit/compute_uq may hold other data (#553).
+        (fp === nothing || fp == _data_fingerprint(dm)) || return nothing
     end
     _same_constants_re(dm, constants_re, _fit_kw(res, :constants_re, NamedTuple())) ||
         return nothing
@@ -2688,6 +2744,12 @@ function _sample_laplace_bstars_raw(
         chols[bi] = get_n_b(info) == 0 ? nothing :
             _laplace_batch_chol(dm, info, θu, modes[bi], const_cache, ll_cache_local, bi, jitter)
     end
+    θ_re = _symmetrize_psd_params(θu, get_fixed(get_model(dm)))
+    segs = [
+        get_n_b(cinfos[bi]) == 0 ? nothing :
+            _bounded_re_segments(dm, batch_infos[bi], θ_re, ll_cache_local)
+            for bi in 1:n_batches
+    ]
     bstars_per_sample = Vector{Vector{Any}}(undef, n_samples)
     for s in 1:n_samples
         sampled = Vector{Any}(undef, n_batches)
@@ -2698,12 +2760,60 @@ function _sample_laplace_bstars_raw(
                 sampled[bi] = bstars[bi]
                 continue
             end
-            z = randn(rng, eltype(b0), get_n_b(info))
-            sampled[bi] = _natural_from_chart(info, b0 .+ (chols[bi].U \ z))
+            sampled[bi] = _laplace_draw_in_support(rng, info, b0, chols[bi], segs[bi])
         end
         bstars_per_sample[s] = sampled
     end
     return bstars_per_sample
+end
+
+const _MAX_SUPPORT_REDRAWS = 100
+
+# One draw of the Gaussian Laplace approximation, restricted to the support of bounded REs
+# (#574): the whole batch vector is redrawn, so batches of unbounded REs keep their stream.
+function _laplace_draw_in_support(rng::AbstractRNG, cinfo, b0, chol, segs)
+    b = _natural_from_chart(cinfo, b0 .+ (chol.U \ randn(rng, eltype(b0), length(b0))))
+    tries = 1
+    while (bad = _re_support_violation(segs, b)) !== nothing
+        if tries >= _MAX_SUPPORT_REDRAWS
+            @warn "$(_MAX_SUPPORT_REDRAWS) Laplace draws in a row left the support of random effect $(bad); keeping the last draw." maxlog = 1
+            break
+        end
+        b = _natural_from_chart(cinfo, b0 .+ (chol.U \ randn(rng, eltype(b0), length(b0))))
+        tries += 1
+    end
+    return b
+end
+
+# (re, distribution, natural range) of the batch levels whose support is not all of ℝ^d.
+# Simplex REs are skipped: the Laplace path draws them in their chart.
+function _bounded_re_segments(dm::DataModel, info, θ_re, ll_cache)
+    dists = _batch_re_dists(dm, info, θ_re, ll_cache)
+    re_names = get_re_names(get_laplace_cache(get_re_group_info(dm)))
+    out = Tuple{Symbol, Any, UnitRange{Int}}[]
+    for (ri, re) in enumerate(re_names)
+        rinfo = get_re_info(info)[ri]
+        for li in eachindex(get_levels(get_re_map(rinfo)))
+            d = getproperty(dists[ri][li], re)
+            d isa Union{Normal, MvNormal, Dirichlet, MvLogitNormal} && continue
+            push!(out, (re, d, get_ranges(rinfo)[li]))
+        end
+    end
+    return isempty(out) ? nothing : out
+end
+
+_re_support_violation(::Nothing, b) = nothing
+function _re_support_violation(segs, b)
+    for (re, d, r) in segs
+        v = d isa UnivariateDistribution ? b[first(r)] : b[r]
+        ok = try
+            insupport(d, v)
+        catch err
+            err isa MethodError ? true : rethrow()
+        end
+        ok || return re
+    end
+    return nothing
 end
 
 function _sample_re_laplace_path(
@@ -2747,10 +2857,14 @@ function _sample_vem_bstars_raw(
         error("The batch layout differs from the VEM fit; sample with the fit's constants_re.")
     qs = Vector{Any}(nothing, length(batch_infos))
     chols = Vector{Any}(nothing, length(batch_infos))
+    segs = Vector{Any}(nothing, length(batch_infos))
     for (k, bi) in enumerate(keep)
         if iszero(_batch_weight(dm, get_inds(batch_infos[bi])))
             chols[bi] = _laplace_batch_chol(
                 dm, batch_infos[bi], θu, bstars[bi], const_cache, ll_cache_local, bi, jitter
+            )
+            segs[bi] = _bounded_re_segments(
+                dm, batch_infos[bi], _symmetrize_psd_params(θu, get_fixed(get_model(dm))), ll_cache_local
             )
             continue
         end
@@ -2762,8 +2876,7 @@ function _sample_vem_bstars_raw(
         sampled = Vector{Any}(undef, length(batch_infos))
         for bi in eachindex(batch_infos)
             if chols[bi] !== nothing
-                b0 = bstars[bi]
-                sampled[bi] = b0 .+ (chols[bi].U \ randn(rng, eltype(b0), length(b0)))
+                sampled[bi] = _laplace_draw_in_support(rng, batch_infos[bi], bstars[bi], chols[bi], segs[bi])
                 continue
             elseif qs[bi] === nothing
                 sampled[bi] = bstars[bi]
@@ -2895,9 +3008,13 @@ Draw samples from the conditional posterior of the random effects
 The sampling mechanism matches the one the fitting method itself uses for the
 conditional distribution, so the draws are consistent with the E-step:
 
-- `Laplace`, `GHQuadrature`: Gaussian Laplace
+- `Laplace`, `FOCEI`, `GHQuadrature`: Gaussian Laplace
   approximation centered at the EBE mode ``b^\\star`` with covariance
-  ``(-H)^{-1}``, where ``H`` is the Hessian of the joint log-density at ``b^\\star``.
+  ``(-H)^{-1}``, where ``H`` is the Hessian of the joint log-density at ``b^\\star``,
+  restricted to the support of bounded random effects (e.g. `LogNormal`, `Gamma`,
+  `Beta`): a batch draw outside it is redrawn, up to 100 times, after which the last
+  draw is kept with a warning. Simplex random effects are drawn in their additive
+  log-ratio chart.
 - `VEM`: draws from the fitted variational distribution ``q_i`` of each batch
   (`get_result(res).notes.variational_params`), also for a fit loaded with
   [`load_fit`](@ref). For a [`PlanarFlowFamily`](@ref) only the moment-matched Gaussian
@@ -2906,7 +3023,9 @@ conditional distribution, so the draws are consistent with the E-step:
   at ``\\hat{\\theta}``.
 - `MCEM`, `SAEM`: MCMC samples drawn from the exact conditional with the same
   sampler used in the E-step (Turing sampler for MCEM, `SaemixMH` or Turing
-  sampler for SAEM), seeded at the EBE mode.
+  sampler for SAEM), seeded at the EBE mode. Each draw is the chain state after one call
+  of the sampler: one sweep for `SaemixMH`, a single Metropolis-within-Gibbs update for
+  `AdaptiveNoLimitsMH` (so its consecutive draws are strongly autocorrelated).
 
 The draws ignore `likelihood_weights` (see [`get_likelihood_weights`](@ref)): with them,
 `Laplace`/`GHQuadrature`/`VEM` fits draw from the Laplace approximation of the unweighted
@@ -3198,11 +3317,17 @@ function reestimate_ebes(
         bstars
     end
     new_res = _with_result(res, _with_eb_modes(get_result(res), new_eb_modes))
-    dm === get_data_model(res) && return new_res
+    # A stored fingerprint must describe `dm`, or `_stored_eb_modes` drops the new modes.
+    fkw = get_fit_kwargs(res)
+    if fkw isa NamedTuple && haskey(fkw, :data_fingerprint)
+        fkw = merge(fkw, (; data_fingerprint = _data_fingerprint(dm)))
+    elseif dm === get_data_model(res)
+        return new_res
+    end
     # The new modes belong to `dm`; store it so the accessors reuse them (`_stored_eb_modes`).
     return FitResult(
         get_method(res), get_result(new_res), get_summary(res), get_diagnostics(res), dm,
-        get_fit_args(res), get_fit_kwargs(res)
+        get_fit_args(res), fkw
     )
 end
 
@@ -3427,12 +3552,13 @@ Laplace, FOCEI, VEM, SAEM, MCEM, GHQuadrature.
   for bounded random effects of dimension up to 3) and refines it. With scalar random
   effects it compares level L with 2L + 1, as the `GHQuadrature(level = :auto)` fit does,
   and returns the finer value once the two agree within 0.01 nats. With
-  multi-dimensional batches it raises the level by one and stops once the changes
-  between levels decrease and the remaining error extrapolated from the last two changes
-  (|change| r / (1 - r), r their ratio) is at most 0.01 nats. The level used is reported
-  with `@info`. The refinement stops at `max_level` or at 10 000 nodes per batch; when the
-  test is not met by then, a warning with the estimated remaining error is issued and the
-  last value is returned.
+  multi-dimensional batches, whose quadrature error alternates between odd and even
+  levels, it compares level L with L + 2 and stops once that change is at most 0.01 nats
+  and smaller than the change from L - 2 to L. A change below 1e-9 relative counts as 0
+  and stops either search, also on a single L to L + 1 step when L + 2 exceeds the node
+  budget or `max_level`. The level used is reported with `@info`. The refinement stops at
+  `max_level` or at 10 000 nodes per batch; when the test is not met by then, a warning
+  with the last change between levels is issued and the last value is returned.
   An integer or a `NamedTuple` fixes the level as in `GHQuadrature`.
 - `max_level::Union{Nothing, Integer} = nothing`: highest level `level = :auto` refines to.
   `nothing` means 255 with scalar random effects and 15 with multi-dimensional batches.
@@ -3484,6 +3610,19 @@ function get_loglikelihood_quadrature(
             return get_loglikelihood_quadrature(dm, res; kw..., level = 3)
         return _quadrature_auto_level(dm, res, kw; max_level)
     end
+    return _loglikelihood_quadrature_level(
+        dm, res, level; constants_re, ode_args, ode_kwargs, serialization, ebe_options,
+        rng, jitter, mc_integrator, fallback
+    )
+end
+
+# The fixed-level evaluation. `kink_check` warns for modes at the kink of a Laplace random
+# effect; the `:auto` search checks only at its first level.
+function _loglikelihood_quadrature_level(
+        dm::DataModel, res::FitResult, level; constants_re, ode_args, ode_kwargs,
+        serialization, ebe_options, rng, jitter, mc_integrator, fallback, seed = 0,
+        kink_check::Bool = true
+    )
     level = _as_namedtuple(level)
     # Same normalization as the estimator path, so `Int8(3)`/`UInt(3)`/`3` all agree.
     level = _check_ghq_level(level)
@@ -3541,6 +3680,9 @@ function get_loglikelihood_quadrature(
     else
         nothing
     end
+    kink_check && bstars !== nothing && _warn_re_kink(
+        "get_loglikelihood_quadrature", _re_kink_count(dm, batch_infos, θu, bstars, ll_cache)
+    )
 
     if mc_integrator === nothing
         _check_batch_grid_sizes(
@@ -3662,27 +3804,28 @@ function get_loglikelihood_quadrature(
     )
 end
 
-# Default level (#456, #533). Neighbouring levels of an algebraically converging rule can
+# Default level (#456, #533, #595). Neighbouring levels of an algebraically converging rule can
 # differ by less than `tol` while the value is far from converged, so:
 # - scalar batches: compare level L with 2L + 1, as the `GHQuadrature(:auto)` fit does, and
 #   return the finer value once the two agree within `tol` nats;
-# - multi-dimensional batches: raise the level by one and stop once the steps decrease and
-#   the extrapolated remaining error |step| r / (1 - r), r the ratio of the last two
-#   steps, is at most `tol`.
-# The refinement stops at `max_level` (default 255 scalar, 15 multi-dimensional) or at the
-# node budget; then it warns with the estimated remaining error and returns the last value.
-# Each level reuses the stored EB modes; the rng is copied per level.
+# - multi-dimensional batches: the Smolyak error alternates between odd and even levels, so
+#   compare L with L + 2 and stop once that change is at most `tol` and smaller than the
+#   previous one (L - 2 to L).
+# A change below 1e-9 relative counts as 0 (rounding) and stops either search, also on a
+# single L to L + 1 step when L + 2 exceeds the node budget or `max_level`. The refinement
+# stops at `max_level` (default 255 scalar, 15 multi-dimensional) or at the node budget;
+# then it warns with the last change and returns the last value. Each level reuses the
+# stored EB modes; the rng is copied per level.
 function _quadrature_auto_done(scalar::Bool, step, step_prev, tol)
-    (step == 0 || (scalar && step <= tol)) && return true
-    scalar && return false
-    r = step / step_prev
-    return r < 1 && step * r / (1 - r) <= tol
+    step == 0 && return true
+    scalar && return step <= tol
+    return step <= tol && step < step_prev
 end
 
-# Remaining error extrapolated from the last two changes; `nothing` while they do not decrease.
-function _quadrature_auto_remaining(step, step_prev)
-    r = step / step_prev
-    return r < 1 ? step * r / (1 - r) : nothing
+function _quadrature_auto_step(cur, prev)
+    cur == prev && return 0.0
+    d = abs(cur - prev)
+    return d <= 1.0e-9 * max(1.0, abs(cur)) ? 0.0 : d
 end
 
 const _QUAD_AUTO_MAX_LEVEL_SCALAR = 255
@@ -3703,32 +3846,40 @@ function _quadrature_auto_level(dm::DataModel, res::FitResult, kw; tol = 1.0e-2,
     scalar = maximum(get_n_b, infos; init = 0) <= 1
     max_level === nothing &&
         (max_level = scalar ? _QUAD_AUTO_MAX_LEVEL_SCALAR : _QUAD_AUTO_MAX_LEVEL_MULTI)
-    ll(l) = get_loglikelihood_quadrature(dm, res; kw..., rng = copy(kw.rng), level = l)
+    ll(l) = _loglikelihood_quadrature_level(dm, res, l; kw..., rng = copy(kw.rng), kink_check = l == lvl)
     # same node budget at which _check_batch_grid_sizes starts warning
     fits(l) = all(info -> _batch_grid_bound(dm, info, l) <= 10_000, infos)
+    return _quadrature_auto_search(ll, fits, lvl, max_level, scalar, tol)
+end
+
+# The level search of `_quadrature_auto_level` on a value function `ll(level)` and a budget
+# test `fits(level)`.
+function _quadrature_auto_search(ll, fits, lvl::Int, max_level::Int, scalar::Bool, tol)
     prev = ll(lvl)
     step_prev = NaN
-    steps = Float64[]
+    seen = nothing
     capped = true
     while lvl < max_level
-        nxt = min(scalar ? 2lvl + 1 : lvl + 1, max_level)
-        fits(nxt) || (capped = false; break)
+        nxt = min(scalar ? 2lvl + 1 : lvl + 2, max_level)
+        if !fits(nxt)
+            # one L + 1 step can still show agreement at rounding level
+            (!scalar && nxt == lvl + 2 && fits(lvl + 1)) || (capped = false; break)
+            nxt = lvl + 1
+        end
         cur = ll(nxt)
-        step = cur == prev ? 0.0 : abs(cur - prev)
-        push!(steps, step)
-        if _quadrature_auto_done(scalar, step, step_prev, tol)
+        step = _quadrature_auto_step(cur, prev)
+        same = scalar || nxt == lvl + 2
+        if _quadrature_auto_done(scalar, step, same ? step_prev : NaN, tol)
             why = scalar || step == 0 ? "levels $(lvl) and $(nxt) agree within $(tol)" :
-                "remaining error extrapolated from the changes between levels $(lvl - 1), $(lvl) and $(nxt) is at most $(tol)"
+                "levels $(lvl) and $(nxt) agree within $(tol), closer than levels $(lvl - 2) and $(lvl)"
             @info "get_loglikelihood_quadrature: level = $(nxt) ($(why))."
             return cur
         end
+        seen = (lvl, nxt, step)
         prev, lvl, step_prev = cur, nxt, step
     end
-    rem = length(steps) < 2 ? nothing : _quadrature_auto_remaining(steps[end], steps[end - 1])
-    est = rem !== nothing ?
-        "estimated remaining error $(round(rem; sigdigits = 3)) nats (extrapolated from the last two changes between levels)" :
-        isempty(steps) ? "the remaining error is not estimated (no refinement step)" :
-        "the remaining error is not estimated (the changes between levels do not decrease; last change $(round(steps[end]; sigdigits = 3)) nats)"
+    est = seen === nothing ? "no refinement step was made" :
+        "the last change, between levels $(seen[1]) and $(seen[2]), is $(round(seen[3]; sigdigits = 3)) nats"
     stop = capped ? "reached max_level = $(max_level)" : "reached the budget of 10 000 nodes per batch at level $(lvl)"
     @warn "get_loglikelihood_quadrature: level = :auto $(stop) without converging to within $(tol) nats; $(est). Returning the level-$(lvl) value. Pass a larger `max_level` or an explicit `level` to refine further."
     return prev
@@ -4145,6 +4296,7 @@ function fit_model(
     get(kwargs, :re_0, nothing) === nothing || _base_method(method) isa Union{SAEM, MCEM} ||
         error("re_0 is supported only by SAEM and MCEM; got $(nameof(typeof(method))).")
     _check_fit_kwargs(dm, method, args, kwargs)
+    _check_enzyme_param_times(dm, _base_method(method))
     _check_serialization(get(kwargs, :serialization, EnsembleThreads()))
     _warn_small_weights(dm)
     _warn_degenerate_soft_trees(dm, get(kwargs, :theta_0_untransformed, nothing))
@@ -4167,6 +4319,35 @@ function fit_model(
             throw(_not_forwarddiff_error(method, unwrapped))
         unwrapped === e ? rethrow() : throw(unwrapped)
     end
+end
+
+# Enzyme's reverse rule of the ODE solve drops the cotangent of the interpolation stages,
+# so a state read at a parameter-dependent time (`x(t - τ)`), which is no solver stop, gets
+# a biased gradient (#568). Only a whole closed-form solution has no interpolant.
+function _check_enzyme_param_times(dm::DataModel, method)
+    ads = (
+        hasproperty(method, :adtype) ? method.adtype : nothing,
+        hasproperty(method, :inner) && hasproperty(method.inner, :adtype) ? method.inner.adtype : nothing,
+    )
+    return foreach(ad -> _check_enzyme_reverse_param_times(dm, ad), ads)
+end
+function _check_enzyme_reverse_param_times(dm::DataModel, adtype)
+    # forward mode was not tested; only the reverse rule is known to be wrong
+    (nameof(typeof(adtype)) === :AutoEnzyme && nameof(typeof(adtype.mode)) !== :ForwardMode) ||
+        return nothing
+    model = get_model(dm)
+    calls = _param_time_calls(model)
+    isempty(calls) && return nothing
+    isempty(get_formulas_crossings(get_formulas(model))) && _cf_is_whole(get_closed_form_plan(dm)) &&
+        return nothing
+    throw(
+        ArgumentError(
+            "adtype = AutoEnzyme() (reverse mode) gives biased gradients for formulas that read an " *
+                "ODE state at a parameter-dependent time on the numerical ODE path " *
+                "($(join(string.(calls), ", "))). Use AutoForwardDiff() (the default), or an ODE " *
+                "system whose whole solution has a closed form (`closed_form` in `set_solver_config`)."
+        )
+    )
 end
 
 # Only serial and threaded evaluation are implemented; others used to run serially
@@ -5928,14 +6109,28 @@ end
 # ((Inf - μ) / σ), and likewise at a support edge (log(0) at 0 for LogNormal); such a
 # bound truncates nothing, so only the other bound enters the normalizer.
 function _logpdf_ad(d::Truncated{<:ContinuousUnivariateDistribution}, x::Real)
-    lo, hi = d.lower, d.upper
+    lo_inf, hi_inf = _trunc_inert(d)
     d0 = d.untruncated
-    lo_inf = lo === nothing || isinf(lo) || lo <= minimum(d0)
-    hi_inf = hi === nothing || isinf(hi) || hi >= maximum(d0)
     insupport(d, x) || return logpdf(d, x)
     lo_inf && hi_inf && return logpdf(d0, x)
     (lo_inf || hi_inf) || return logpdf(d, x)
-    return logpdf(d0, x) - (lo_inf ? logcdf(d0, hi) : logccdf(d0, lo))
+    return logpdf(d0, x) - (lo_inf ? logcdf(d0, d.upper) : logccdf(d0, d.lower))
+end
+
+# Bounds of a truncation that truncate nothing (absent, ±Inf, or outside the support).
+function _trunc_inert(d::Truncated)
+    lo, hi, d0 = d.lower, d.upper, d.untruncated
+    return lo === nothing || isinf(lo) || lo <= minimum(d0), hi === nothing || isinf(hi) || hi >= maximum(d0)
+end
+
+# `d` without its inert bounds: the moments of a Truncated with a Dual bound at ±Inf have
+# NaN partials, which demoted the Pooled plug-in to zero (#566).
+function _trunc_finite(d::Truncated)
+    lo_inf, hi_inf = _trunc_inert(d)
+    lo_inf && hi_inf && return d.untruncated
+    lo_inf && return truncated(d.untruncated; upper = d.upper)
+    hi_inf && return truncated(d.untruncated; lower = d.lower)
+    return d
 end
 function _logpdf_ad(d::MvNormal{<:Real, <:Distributions.PDMats.PDMat}, x::AbstractVector{<:Real})
     length(x) == length(d) ||
@@ -6322,6 +6517,23 @@ function _re_mean(dist)
     m === nothing && return mean(dist)
     return [mean(mi) for mi in m]
 end
+
+# One-sided truncated Normal: closed form μ ± σ φ(α) / Φ(∓α) in logs; Distributions' mean is
+# NaN under ForwardDiff there, also for the keyword form (#566).
+function _re_mean(d::Truncated{<:Normal})
+    d1 = _trunc_finite(d)
+    d1 isa Truncated || return mean(d1)
+    lo, hi = d1.lower, d1.upper
+    (lo === nothing || hi === nothing) || return mean(d1)
+    μ, σ = params(d1.untruncated)
+    α = ((lo === nothing ? hi : lo) - μ) / σ
+    lo === nothing && return μ - σ * exp(logpdf(Normal(), α) - logcdf(Normal(), α))
+    return μ + σ * exp(logpdf(Normal(), α) - logccdf(Normal(), α))
+end
+_re_mean(d::Truncated) = mean(_trunc_finite(d))
+
+_re_median(d) = median(d)
+_re_median(d::Truncated) = median(_trunc_finite(d))
 
 # Population plug-in `v` (prior mean, or the zero fallback when `mean` is undefined)
 # replaced by the Monte Carlo mean of `predict(re_mode = :population)` where the prior

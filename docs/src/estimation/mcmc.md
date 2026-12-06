@@ -98,7 +98,7 @@ When `n_samples` and `n_adapt` are not explicitly provided in `turing_kwargs`, N
 | `MH` | `2500` | `0` |
 | Other | `1000` | `0` |
 
-`NUTS` and `HMCDA` adapt their step size; static `HMC` and `MH` do not. `n_adapt` applies to `NUTS` only: NoLimits passes it to `Turing.sample` as `nadapts`, so the default of `500` also replaces the adaptation count of a sampler built as `NUTS(n_adapts, δ)`. To keep that count, set `n_adapt` (or `nadapts`) in `turing_kwargs`. `HMCDA` adapts for its own `n_adapts`, or for `nadapts` if given; `n_adapt` has no effect on it. With `NUTS`, `n_samples = 1` requires `n_adapt >= 1`.
+`NUTS` and `HMCDA` adapt their step size; static `HMC` and `MH` do not. `n_adapt` applies to `NUTS` only: NoLimits passes it to `Turing.sample` as `nadapts`, so the default of `500` also replaces the adaptation count of a sampler built as `NUTS(n_adapts, δ)`. To keep that count, set `n_adapt` (or `nadapts`) in `turing_kwargs`. `HMCDA` adapts for its own `n_adapts`, or for `nadapts` if given; `n_adapt` has no effect on it, and setting it with `HMCDA` raises a warning. With `NUTS`, `n_samples = 1` requires `n_adapt >= 1`.
 
 Turing discards the adaptation iterations by default. If they are kept (`discard_adapt = false`, or `discard_initial` smaller than the adaptation count), NoLimits records how many rows of each returned chain were drawn during adaptation, after `thinning`, and posterior means, chain-based UQ and summaries skip those rows.
 
@@ -261,7 +261,7 @@ diagnostics = get_diagnostics(res)
 
 There is no single optimized objective value: `get_objective(res)` returns the mean negative log posterior density over the post-warm-up draws (lower is better, as for the optimization methods; `NaN` if the sampler records no log-density), and `get_converged(res)` returns `missing`.
 
-The point estimate `get_params(res)` and the one reported by `summarize(res)` is the posterior mean. For chain-based UQ (`compute_uq(res; method = :chain)`), `get_uq_estimates(uq; scale = :transformed)` returns means of the transformed draws, which generally differ from the transform of the natural-scale means.
+The point estimate `get_params(res)` and the one reported by `summarize(res)` is the posterior mean (for a structured `RealLiePSDMatrix` with pinned eigenvalues mapped back into the structured set, see [Structured Lie Covariance Blocks](#Structured-Lie-Covariance-Blocks)). For chain-based UQ (`compute_uq(res; method = :chain)`), `get_uq_estimates(uq; scale = :transformed)` returns means of the transformed draws, which generally differ from the transform of the natural-scale means.
 
 ## Structured Lie Covariance Blocks
 
@@ -290,20 +290,37 @@ marginal of the dense prior, under which block ``b`` has `InverseWishart(ν - n 
 choose ``ν`` accordingly. Unstructured blocks are sampled as before, as dense matrices from their
 prior.
 
-Turing draws ``z`` from ``N(z_0, I)``, with ``z_0`` the free coordinates of the block's initial
-value, and adds the difference between ``\log \pi`` and this density to the log density, so
+The matrix ``\Sigma(z)`` is periodic in the rotation coefficients (a 2x2 block is unchanged when
+its coefficient moves by ``\pi``), so on all of ``\mathbb{R}^d`` this density has no finite
+normalizing constant. The rotation of each block is therefore restricted to a bounded domain
+on which every matrix in ``S`` has the same finite number of preimages: the coefficient of a
+2x2 block lies in the interval of length ``\pi`` centered at its value in ``z_0`` (the free
+coordinates of the block's initial value), and the antisymmetric generator of a block of 3 or
+more dimensions has spectral norm at most ``\pi``. On this domain the target is proper, and
+the matrices ``\Sigma(z)`` of the draws follow the restricted prior (times the likelihood).
+
+Turing draws the log-eigenvalues from ``N(z_{0,k}, 1)`` and a 2x2 rotation coefficient from the
+uniform distribution on its interval (sampled through a logit link, so it never leaves the
+interval), and adds the difference between ``\log \pi`` and this density to the log density, so
 the target is exact. The default `MH()` sampler, which proposes from the prior, therefore proposes
-``z`` from ``N(z_0, I)``. A `theta_0_untransformed` start is mapped to ``z``.
+``z`` from these distributions. The domain of a larger block is enforced by a log density of
+``-\infty`` outside it; `VI` does not support such blocks and raises an error. A
+`theta_0_untransformed` start is mapped to ``z``, with a 2x2 rotation coefficient moved by a
+multiple of ``\pi`` into its interval.
 
 Outputs differ from a dense block:
 
 - The chain columns (and the `VI` draws) of the block are `name[1]`, ..., `name[d]` and hold
   ``z``, instead of the matrix entries `name[i, j]`.
-- `get_params(res)` is the matrix ``\Sigma(\bar z)`` at the posterior mean ``\bar z`` of the free
-  coordinates.
+- `get_params(res)` is the posterior mean of the matrix, the mean of ``\Sigma(z_i)`` over the
+  draws, mapped back into ``S`` when eigenvalues are pinned (the mean of matrices with a
+  pinned eigenvalue need not have it). It is not ``\Sigma(\bar z)`` at the mean ``\bar z`` of
+  the free coordinates, which depends on the rotation domain.
 - With `calculate_se = true`, chain UQ and `:mcmc_refit` report the natural coordinates used by
   Wald and profile UQ: the eigenvalue ``\exp(z_k)`` for a log-eigenvalue slot and the
-  coefficient ``z_k`` for a rotation slot; the transformed-scale draws are ``z``.
+  coefficient ``z_k`` for a rotation slot; the transformed-scale draws are ``z``. A rotation
+  slot is bounded by its domain; when the data do not identify the rotation (for example a
+  block with nearly equal eigenvalues), its draws cover the whole domain.
 
 ## Batch and Likelihood Weights
 

@@ -40,7 +40,7 @@ function _hmm_obs_dist_fn(dm::DataModel, obs_name::Symbol, θ, η_ind, i::Intege
     if get_de(model) !== nothing
         sol, compiled = _solve_dense_individual(dm, ind, θ, η_ind)
         sol_accessors = _sol_accessors_with_crossings(
-            model, sol, compiled, θ, η_ind, get_const_cov(ind)
+            model, sol, compiled, θ, η_ind, get_const_cov(ind); tend = last(get_tspan(ind))
         )
     end
     return function (j, row, η_row)

@@ -328,6 +328,12 @@ end
         dr = NoLimits.sample_random_effect_draws(dm, θ; n_samples = 4, rng = Xoshiro(1))
         @test_throws DimensionMismatch NoLimits.mcem_q_objective_and_gradient(dm, θ, dr; part = :q1, constants_re = cre_s)
         @test_throws DimensionMismatch NoLimits.saem_sufficient_statistics(dm, θ, dr; constants_re = cre_s)
+        # #590: Dict keywords are accepted where the siblings accept them.
+        cre_d = Dict(:η_site => Dict(:A => 0.3))
+        @test NoLimits.empirical_bayes(dm, θ; constants_re = cre_d, ode_kwargs = Dict()) ==
+            NoLimits.empirical_bayes(dm, θ; constants_re = cre_s)
+        @test length(NoLimits.sample_random_effect_draws(dm, θ; n_samples = 4, constants_re = cre_d, rng = Xoshiro(1))) ==
+            length(NoLimits.sample_random_effect_draws(dm, θ; n_samples = 4, constants_re = cre_s, rng = Xoshiro(1)))
         @test_throws DimensionMismatch NoLimits.mcem_q_objective_and_gradient(dm, θ, dr[1:(end - 1)]; part = :q1)
         @test_throws ArgumentError NoLimits.mcem_q_objective_and_gradient(dm, θ, dr, length(infos) + 1; part = :q1)
         @test_throws ArgumentError NoLimits.mcem_q_objective_and_gradient(dm, θ, dr; part = :q1, scale = :foo)
@@ -1866,15 +1872,15 @@ end
     end
     # Louis information (#441) at fixed θ and fixed draws vs per-draw ForwardDiff oracles:
     # A = Σ_b (-E[∇²ℓ_w] - Cov(∇ℓ_w, ∇ℓ_u)), B = Σ_b E[∇ℓ_w]E[∇ℓ_w]ᵀ.
-    function louis_AB(d)
+    function louis_AB(d; segments = 0)
         fe = NoLimits.get_fixed(model)
         θt = NoLimits.get_transform(fe)(θ)
         _, bis, cc = NoLimits.build_re_batch_infos(d, NamedTuple())
         lmap = NoLimits._LouisThetaMap(getaxes(θt), θt, getaxes(θt), collect(propertynames(θt)), NoLimits.get_inverse_transform(fe))
         x = collect(θt)
-        st = NoLimits._louis_init(d, bis, lmap, cc, x; ode_args = (), ode_kwargs = NamedTuple(), serialization = ser)
+        st = NoLimits._louis_init(d, bis, lmap, cc, x; ode_args = (), ode_kwargs = NamedTuple(), serialization = ser, segments = segments)
         NoLimits._louis_average!(st, d, bis, x, bi -> eachcol(NoLimits.get_draws(draws0[bi])), _ -> nothing, ser)
-        return NoLimits._louis_matrices(st.S, st.Δw, st.Δu, d, bis)
+        return (NoLimits._louis_matrices(st.S, st.Δw, st.Δu, d, bis)..., st.Aseg)
     end
     function louis_oracle(d)
         fe = NoLimits.get_fixed(model)
@@ -1921,6 +1927,11 @@ end
     end
     @test !(louis_AB(dmr)[1] ≈ louis_AB(dmr)[1]')   # the weighted A is not symmetric
     @test louis_AB(dm1)[1] ≈ louis_AB(dm0)[1] rtol = 1.0e-14   # v ≡ 1: plain Louis
+    # a single Monte Carlo error segment (#584) reproduces A, weighted or not
+    for d in (dm0, dmr)
+        A1, _, Aseg1 = louis_AB(d; segments = 1)
+        @test Aseg1[:, :, 1] ≈ A1 rtol = 1.0e-12
+    end
     # Post-fit draws of a Laplace fit come from the unweighted conditional posterior at θ̂.
     # (a weighted fit stores the modes of its weighted integrand; its draws equal those of an
     # unweighted fit at the same θ, whose stored modes are the unweighted ones)

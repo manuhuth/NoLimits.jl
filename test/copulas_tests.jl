@@ -150,6 +150,15 @@ import Turing   # MCMC/VI need the Turing extension loaded (#36)
         @test sim[1, :y] isa AbstractVector
         @test length(sim[1, :y]) == 2
 
+        # A partially observed cell keeps its missing component (#575).
+        df_p = copy(df_out)
+        df_p.y = Any[c for c in df_out.y]
+        df_p.y[1] = [df_out.y[1][1], missing]
+        sim_p = simulate_data(DataModel(fx_out, df_p; primary_id = :ID, time_col = :t); rng = Xoshiro(2))
+        @test ismissing(sim_p.y[1][2]) && !ismissing(sim_p.y[1][1])
+        @test sim_p.y[1][1] == sim.y[1][1]
+        @test all(c -> !any(ismissing, c), sim_p.y[2:end])
+
         # Multivariate residual schema (#240 group 3): vector cells per component,
         # scalar joint logscore, and prediction modes that keep the components.
         resid = NoLimits.get_residuals(res)
@@ -340,6 +349,39 @@ import Turing   # MCMC/VI need the Turing extension loaded (#36)
         dbvn(h, k, r) = pdf(N01, h) * cdf(N01, (k - r * h) / sqrt(1 - r^2))
         for (h, k, r) in ((0.7, 0.7, 0.95), (0.0, 0.0, 0.99), (0.7, -0.7, -0.95), (0.7, 0.3, 0.95))
             @test ForwardDiff.gradient(v -> cext._bvncdf(v[1], v[2], r), [h, k]) ≈ [dbvn(h, k, r), dbvn(k, h, r)] atol = 1.0e-10
+        end
+        # Clayton in three or more dimensions (gamma frailty integral) and FGM (closed form)
+        # on tiny cells, formerly off or -Inf (#557). References: 2048-bit inclusion-exclusion
+        # of the closed-form cdfs at exact margins.
+        P2, B12 = Poisson(2.0), Binomial(12, 0.3)
+        for (C, ms, y, ref) in (
+                (Copulas.ClaytonCopula(3, 2.0), (P2, P2, P2), [12, 12, 12], -38.30030421747387),
+                (Copulas.ClaytonCopula(3, 2.0), (P2, P2, P2), [0, 6, 12], -26.960300205794564),
+                (Copulas.ClaytonCopula(3, 2.0), (P2, P2, P2), [14, 0, 0], -24.51308136135436),
+                (Copulas.ClaytonCopula(3, 1.0), (B12, B12, B12), [12, 0, 12], -41.0424970642421),
+                (Copulas.ClaytonCopula(4, 1.0), (B12, B12, B12, B12), [0, 4, 9, 10], -30.874054256041724),
+                (Copulas.ClaytonCopula(3, 10.0), (P2, P2, P2), [0, 8, 12], -60.323625439084694),
+                (Copulas.ClaytonCopula(3, 30.0), (P2, P2, P2), [0, 0, 10], -72.88834328448802),
+                (Copulas.FGMCopula(2, 0.8), (P2, P2), [15, 15], -38.41634068984904),
+                (Copulas.FGMCopula(2, -0.6), (B12, B12), [12, 12], -29.811636441375313),
+                (Copulas.FGMCopula(3, [0.3, -0.2, 0.1, 0.2]), (P2, P2, B12), [15, 15, 12], -53.45180084379749),
+            )
+            @test lp(Copulas.SklarDist(C, ms), y) ≈ ref rtol = 1.0e-12
+        end
+        c3 = Copulas.SklarDist(Copulas.ClaytonCopula(3, 2.0), (P2, P2, Poisson(1.0)))
+        @test sum(exp(lp(c3, [a, b, c])) for a in 0:25, b in 0:25, c in 0:20) ≈ 1 atol = 1.0e-12
+        @test sum(exp(lp(Copulas.SklarDist(Copulas.FGMCopula(2, 0.8), (P2, Poisson(3.0))), [a, b])) for a in 0:40, b in 0:40) ≈ 1 atol = 1.0e-12
+        for y in ([0, 8, 12], [2, 1, 3])
+            fc = v -> lp(Copulas.SklarDist(Copulas.ClaytonCopula(3, v[1]), (Poisson(v[2]), P2, P2)), y)
+            @test ForwardDiff.gradient(fc, [2.0, 2.0]) ≈ FiniteDifferences.grad(FiniteDifferences.central_fdm(5, 1), fc, [2.0, 2.0])[1] rtol = 1.0e-8
+            Hc = ForwardDiff.hessian(fc, [2.0, 2.0])
+            @test all(isfinite, Hc) && Hc ≈ Hc'
+        end
+        ff = v -> lp(Copulas.SklarDist(Copulas.FGMCopula(2, v[1]), (Poisson(v[2]), P2)), [12, 12])
+        @test ForwardDiff.gradient(ff, [0.5, 2.0]) ≈ FiniteDifferences.grad(FiniteDifferences.central_fdm(5, 1), ff, [0.5, 2.0])[1] rtol = 1.0e-8
+        # Classes without an accurate small-cell evaluator are rejected.
+        for C in (Copulas.GumbelCopula(3, 2.0), Copulas.FrankCopula(3, 5.0), Copulas.PlackettCopula(5.0), Copulas.ClaytonCopula(3, -0.2))
+            @test_throws ArgumentError lp(Copulas.SklarDist(C, ntuple(_ -> P2, length(C))), fill(1, length(C)))
         end
         # Two margins with separate parameters at equal values tie the cell bounds.
         ft = l -> lp(gsk(0.95, l[1], l[2]), [2, 3])

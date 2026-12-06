@@ -1059,7 +1059,9 @@ performance on the held-out test set. All `kwargs` are forwarded to
 # Keyword Arguments
 - `seen_re_mode`: prediction strategy for individuals present in the training
   set.  `:ebe` uses the empirical Bayes estimate (MAP of posterior); `:conditional`
-  integrates over `n_mc_samples` draws from `p(b|y_train, θ̂)`.
+  integrates over `n_mc_samples` draws from `p(b|y_train, θ̂)`, taken as in
+  [`sample_random_effects`](@ref) (for Laplace-type fits the Gaussian approximation
+  restricted to the support of bounded random effects).
 - `unseen_re_mode`: prediction strategy for individuals absent from training.
   `:mean` plugs in the RE prior mean (zero for zero-mean priors); `:montecarlo`
   integrates over `n_mc_samples` draws from the RE prior `p(b|θ̂)`.

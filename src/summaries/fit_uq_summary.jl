@@ -732,6 +732,10 @@ function _fq_check_fit_uq(res::FitResult, uq::UQResult, dm::DataModel, scale::Sy
             indices = _fq_chain_indices(fe, names, reference.names)
             sd = vec(std(view(reference.draws, :, indices); dims = 1))
             tolerances .+= 6 .* sd .* sqrt(inv(size(draws, 1)) + inv(n_ref))
+            # The fit reports the mean matrix of a structured Lie block, the UQ the means
+            # of its slots (#561); those are not comparable.
+            slot = Dict(zip(get_flat_names(fe), _structured_lie_slots(fe, get_names(fe))))
+            tolerances[[get(slot, name, :none) !== :none for name in names]] .= Inf
         end
     end
     for (i, name) in enumerate(names)

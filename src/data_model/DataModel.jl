@@ -769,10 +769,16 @@ end
 
 # `skip_missing = true` compares only the non-missing cells of each column (constant
 # covariates, which are read from the non-missing rows; #536).
+# Covariate values: numbers compare with ==, so 0.0 and -0.0 are the same value (#543).
+_same_cov_value(a, b) = (a isa Number && b isa Number) ? a == b : isequal(a, b)
+
+# Returns group value => ["col: a (row i) vs b (row j)", ...], first differing pair per column.
+# Covariate callers pass skip_missing = true and get number ==; group labels keep isequal.
 function _check_constant_within_group(
         df, group_col::Symbol, cov_cols::Vector{Symbol}; skip_missing::Bool = false
     )
-    bad = Dict{Any, Vector{Symbol}}()
+    bad = Dict{Any, Vector{String}}()
+    same = skip_missing ? _same_cov_value : isequal
     gcol = _get_col(df, group_col)
     for c in cov_cols
         col = _get_col(df, c)
@@ -785,8 +791,10 @@ function _check_constant_within_group(
             ref = get(refs, g, 0)
             if ref == 0
                 refs[g] = i
-            elseif !isequal(col[i], col[ref])
-                push!(get!(bad, g, Symbol[]), c)
+            elseif !same(col[i], col[ref])
+                msgs = get!(bad, g, String[])
+                any(startswith(m, "$(c):") for m in msgs) ||
+                    push!(msgs, "$(c): $(repr(col[ref])) (row $(ref)) vs $(repr(col[i])) (row $(i))")
             end
         end
     end
@@ -821,7 +829,7 @@ function _validate_re_group_constants(model, df, covariates)
         isempty(cov_cols) && continue
         bad = _check_constant_within_group(df, group_col, cov_cols; skip_missing = true)
         if !isempty(bad)
-            details = join(["$(k) => $(unique(bad[k]))" for k in keys(bad)], ", ")
+            details = join(["$(k) => [$(join(bad[k], "; "))]" for k in keys(bad)], ", ")
             cols_str = join(cov_cols, ", ")
             deps_str = join(deps, ", ")
             error("RandomEffect $(re) uses constant covariates [$(deps_str)] (columns: $(cols_str)) in its distribution, but these vary within grouping column $(group_col). Offending group values: $(details). Ensure those covariates are constant within each $(group_col) group, or remove them from the RE distribution.")
@@ -841,9 +849,7 @@ function _validate_constant_covariates_primary(model, df, primary_id::Symbol, co
         # Must be constant within primary_id
         bad_primary = _check_constant_within_group(df, primary_id, cov_cols; skip_missing = true)
         if !isempty(bad_primary)
-            details = join(
-                ["$(k) => $(unique(bad_primary[k]))" for k in keys(bad_primary)], ", "
-            )
+            details = join(["$(k) => [$(join(bad_primary[k], "; "))]" for k in keys(bad_primary)], ", ")
             error("Constant covariate $(name) (columns: $(cov_cols)) varies within primary_id $(primary_id). Offending ids: $(details). Constant covariates must be constant within primary_id.")
         end
 
@@ -852,7 +858,7 @@ function _validate_constant_covariates_primary(model, df, primary_id::Symbol, co
         for grp in constant_on
             bad = _check_constant_within_group(df, grp, cov_cols; skip_missing = true)
             if !isempty(bad)
-                details = join(["$(k) => $(unique(bad[k]))" for k in keys(bad)], ", ")
+                details = join(["$(k) => [$(join(bad[k], "; "))]" for k in keys(bad)], ", ")
                 error("Constant covariate $(name) (columns: $(cov_cols)) varies within constant_on group $(grp). Offending group values: $(details). Constant covariates must be constant within all constant_on groups and primary_id.")
             end
         end
@@ -875,7 +881,7 @@ function _validate_prede_random_effects(model, df, primary_id::Symbol)
         # (e.g. site) is fine as long as its level does not change within an individual.
         bad = _check_constant_within_group(df, primary_id, [group_col])
         if !isempty(bad)
-            details = join(["$(k) => $(unique(bad[k]))" for k in keys(bad)], ", ")
+            details = join(["$(k) => [$(join(bad[k], "; "))]" for k in keys(bad)], ", ")
             error("@preDifferentialEquation uses random effect $(re) grouped by $(group_col), which varies within primary_id $(primary_id). Offending ids: $(details). Random effects used in preDE must be constant within each individual.")
         end
     end
@@ -1043,7 +1049,7 @@ function _validate_re_group_within_primary(model, df, config::DataModelConfig)
         group_col == primary_id && continue
         bad = _check_constant_within_group(df, primary_id, [group_col])
         if !isempty(bad)
-            details = join(["$(k) => $(unique(bad[k]))" for k in keys(bad)], ", ")
+            details = join(["$(k) => [$(join(bad[k], "; "))]" for k in keys(bad)], ", ")
             error("RandomEffect $(re) is grouped by $(group_col), which varies within primary_id $(primary_id). Offending ids: $(details). Time-varying random effects are not supported yet; ensure $(group_col) is constant within each $(primary_id) group or split the data.")
         end
     end
@@ -1283,27 +1289,12 @@ function _formula_time_queries(model, state_names, signal_names, cov)
     out = Tuple{Symbol, Vector{Float64}, Vector{Any}, Bool}[]
     name_set = Set{Symbol}(vcat(state_names, signal_names))
     isempty(name_set) && return out
-    ir = get_formulas_ir(model.formulas.formulas)
     known = _formula_time_known_syms(cov.constants, cov.varying, cov.dynamic)
     vc_syms = Set{Symbol}(cov.varying)
     excl = Set{Symbol}(vcat(collect(keys(get_helper_funs(model))), collect(keys(get_model_funs(model)))))
-    det_index = Dict(n => i for (i, n) in enumerate(ir.det_names))
-    deps(ex) = [d for d in _nl_collect_free_syms!(Set{Symbol}(), ex) if haskey(det_index, d)]
-    for (j, y) in enumerate(ir.obs_names)
-        ex = ir.obs_exprs[j]
-        args = _collect_known_time_args!(Any[], ex, name_set, vc_syms, known, excl)
-        heads = _formulas_collect_call_symbols(ex, Set{Symbol}())
-        seen = Set{Symbol}()
-        stack = deps(ex)
-        while !isempty(stack)
-            d = pop!(stack)
-            d in seen && continue
-            push!(seen, d)
-            dex = ir.det_exprs[det_index[d]]
-            _collect_known_time_args!(args, dex, name_set, vc_syms, known, excl)
-            _formulas_collect_call_symbols(dex, heads)
-            append!(stack, deps(dex))
-        end
+    for (y, exs, all_rows) in _outcome_exprs(get_formulas_ir(model.formulas.formulas))
+        args = Any[]
+        foreach(ex -> _collect_known_time_args!(args, ex, name_set, vc_syms, known, excl), exs)
         isempty(args) && continue
         unique!(args)
         lit = Float64[]
@@ -1312,39 +1303,88 @@ function _formula_time_queries(model, state_names, signal_names, cov)
             off = _extract_time_offset(a)
             off === nothing ? push!(other, a) : push!(lit, off)
         end
-        push!(out, (y, unique!(lit), other, !isdisjoint(heads, _SEQUENTIAL_OUTCOME_HEADS)))
+        push!(out, (y, unique!(lit), other, all_rows))
     end
     return out
 end
 
-function _has_param_time_call(ex, name_set, vc_syms, known, excl)
-    ex isa Expr || return false
+"""
+    _outcome_exprs(ir)
+
+Per outcome of the formulas: `(outcome, expressions, all_rows)`, the expressions being the
+outcome's own and those of the deterministic nodes it uses. `all_rows` marks sequential
+outcomes, whose rows without an observation also enter the likelihood.
+"""
+function _outcome_exprs(ir)
+    dets = _formulas_outcome_dets(ir)
+    return map(eachindex(ir.obs_names)) do j
+        exs = Any[ir.obs_exprs[j]; ir.det_exprs[dets[j]]]
+        heads = Set{Symbol}()
+        foreach(ex -> _formulas_collect_call_symbols(ex, heads), exs)
+        (ir.obs_names[j], exs, !isdisjoint(heads, _SEQUENTIAL_OUTCOME_HEADS))
+    end
+end
+
+# Literal offsets of the shifted dynamic-covariate calls outside guarded branches, per
+# outcome: `(outcome, covariate names, offsets, all_rows)` (see `_formulas_clamp_dyn_calls`).
+function _dyn_cov_offset_queries(ir, dynamic::Vector{Symbol})
+    out = Tuple{Symbol, Vector{Symbol}, Vector{Float64}, Bool}[]
+    for (y, exs, all_rows) in _outcome_exprs(ir)
+        names = Symbol[]
+        offs = Float64[]
+        for name in dynamic
+            o = Float64[]
+            foreach(ex -> _collect_time_offsets(ex, Set([name]), o, Ref(false); skip_guarded = true), exs)
+            filter!(!iszero, o)
+            isempty(o) || (push!(names, name); append!(offs, o))
+        end
+        isempty(offs) || push!(out, (y, names, unique!(offs), all_rows))
+    end
+    return out
+end
+
+# Per observation row, whether each outcome is scored there: observed, or sequential (#567).
+function _scored_rows(obs::NamedTuple, outcomes)
+    n = isempty(obs) ? 0 : length(first(obs))
+    names = Tuple(first.(outcomes))
+    return [
+        NamedTuple{names}(map(o -> o[2] || !_obs_is_missing(getfield(obs, o[1])[k]), Tuple(outcomes)))
+            for k in 1:n
+    ]
+end
+
+function _param_time_calls!(out, ex, name_set, vc_syms, known, excl)
+    ex isa Expr || return out
     if ex.head == :call && ex.args[1] isa Symbol && ex.args[1] in name_set && length(ex.args) == 2
         arg = ex.args[2]
         # the same selection as `_formulas_replace_state_calls`, minus the known times
         arg !== :t && (_formulas_arg_uses_time(arg) || (arg isa Symbol && arg in vc_syms)) &&
-            !_formula_time_known(arg, known, excl) && return true
+            !_formula_time_known(arg, known, excl) && push!(out, ex)
     end
-    return any(a -> _has_param_time_call(a, name_set, vc_syms, known, excl), ex.args)
+    foreach(a -> _param_time_calls!(out, a, name_set, vc_syms, known, excl), ex.args)
+    return out
 end
 
 """
-    _has_param_time_queries(model) -> Bool
+    _param_time_calls(model) -> Vector{Expr}
 
-Whether `@formulas` call a DE state or signal at a time that depends on parameters
+The `@formulas` calls of a DE state or signal at a time that depends on parameters
 (`x(t + τ)`), which `DataModel` cannot check or include in the integration span.
 """
-function _has_param_time_queries(model)
+function _param_time_calls(model)
+    out = Expr[]
     de = get_de(model)
-    de === nothing && return false
+    de === nothing && return out
     name_set = Set{Symbol}(vcat(get_de_states(de), get_de_signals(de)))
     cov = get_covariates(model)
     known = _formula_time_known_syms(cov.constants, cov.varying, cov.dynamic)
     excl = Set{Symbol}(vcat(collect(keys(get_helper_funs(model))), collect(keys(get_model_funs(model)))))
     ir = get_formulas_ir(model.formulas.formulas)
     vc_syms = Set{Symbol}(cov.varying)
-    return any(ex -> _has_param_time_call(ex, name_set, vc_syms, known, excl), vcat(ir.det_exprs, ir.obs_exprs))
+    foreach(ex -> _param_time_calls!(out, ex, name_set, vc_syms, known, excl), vcat(ir.det_exprs, ir.obs_exprs))
+    return unique!(out)
 end
+_has_param_time_queries(model) = !isempty(_param_time_calls(model))
 
 # Value of a time argument accepted by `_formula_time_known` on one row.
 function _formula_time_value(ex, vrow::NamedTuple, const_cov::NamedTuple)
@@ -1387,6 +1427,32 @@ function _formula_query_range(queries, df, obs_rows, vary, dyn, tobs, const_cov)
     return lo, hi, lo_y
 end
 
+# Interpolation nodes with repeated times collapsed to the first row; also returns the
+# first time with two different values as (t, a, b), or nothing (#543).
+function _dyn_nodes(y, t)
+    isempty(t) && return y, t, nothing
+    keep = [1]
+    conflict = nothing
+    for i in 2:length(t)
+        j = keep[end]
+        if t[i] == t[j]
+            if conflict === nothing && !_same_cov_value(y[i], y[j])
+                conflict = (t[i], y[j], y[i])
+            end
+        else
+            push!(keep, i)
+        end
+    end
+    return y[keep], t[keep], conflict
+end
+
+# Spline/polynomial interpolants need distinct nodes; constant and linear ones keep all rows.
+function _dyn_interpolant(itp, y, t)
+    itp in _DUP_TIME_UNSAFE_INTERPOLATIONS || return itp(y, t)
+    yu, tu, _ = _dyn_nodes(y, t)
+    return itp(yu, tu)
+end
+
 function _build_dyn_cov(covariates, df, rows, time_col)
     params = covariates.params
     t = _get_col(df, time_col)[rows]
@@ -1396,15 +1462,13 @@ function _build_dyn_cov(covariates, df, rows, time_col)
         if p isa DynamicCovariate
             col = p.column
             y = _get_col(df, col)[rows]
-            interp = p.interpolation(y, t)
+            interp = _dyn_interpolant(p.interpolation, y, t)
             push!(out, name => interp)
         elseif p isa DynamicCovariateVector
             vals = NamedTuple{Tuple(p.columns)}(
                 Tuple(
-                    p.interpolations[i](
-                            _get_col(df, p.columns[i])[rows],
-                            t
-                        ) for i in eachindex(p.columns)
+                    _dyn_interpolant(p.interpolations[i], _get_col(df, p.columns[i])[rows], t)
+                        for i in eachindex(p.columns)
                 )
             )
             push!(out, name => vals)
@@ -1413,7 +1477,7 @@ function _build_dyn_cov(covariates, df, rows, time_col)
     return NamedTuple(out)
 end
 
-function _validate_dynamic_covariates(covariates, rows, t, id_val)
+function _validate_dynamic_covariates(covariates, df, rows, t, id_val)
     isempty(covariates.dynamic) && return nothing
     issorted(t) ||
         error("Dynamic covariates require time to be sorted for each individual. Individual $(id_val) has unsorted time values.")
@@ -1439,51 +1503,41 @@ function _validate_dynamic_covariates(covariates, rows, t, id_val)
         end
         return sort!(unique!(opts))
     end
-    # Interpolation nodes are the individual's row times; a repeated time NaN-poisons the
-    # polynomial/spline interpolants globally rather than locally (#309).
-    dup_t = nothing
-    for i in 2:length(t)
-        if t[i] == t[i - 1]
-            dup_t = t[i]
-            break
+    # Spline/polynomial interpolants are built on the distinct row times (see
+    # _dyn_interpolant); rows sharing a time must then share the covariate value (#309, #543).
+    function _check_one!(offenders, label, col, itp)
+        n_nodes = n
+        if itp in _DUP_TIME_UNSAFE_INTERPOLATIONS
+            _, tu, conflict = _dyn_nodes(_get_col(df, col)[rows], t)
+            n_nodes = length(tu)
+            if conflict !== nothing
+                push!(
+                    offenders,
+                    "Dynamic covariate $(label) uses $(Symbol(itp)) as interpolation method, which needs one value per time, but individual $(id_val) has the values $(repr(conflict[2])) and $(repr(conflict[3])) at time $(conflict[1]). Give rows with the same time (for example a dose row and an observation row) the same value, or use ConstantInterpolation, SmoothedConstantInterpolation or LinearInterpolation."
+                )
+            end
         end
-    end
-    function _dup_offender(label, itp)
-        return "Dynamic covariate $(label) uses $(Symbol(itp)) as interpolation method, which requires strictly increasing times, but individual $(id_val) has the repeated time $(dup_t). Repeated times make this interpolant return NaN over its whole support. Merge the duplicated rows (or nudge one of the times), or use ConstantInterpolation, SmoothedConstantInterpolation or LinearInterpolation."
+        req = get(min_obs, itp, 1)
+        if n_nodes < req
+            alts = _alternatives(req, n_nodes)
+            alt_str = isempty(alts) ? "none" : join(alts, ", ")
+            what = itp in _DUP_TIME_UNSAFE_INTERPOLATIONS ? "distinct times" : "observations"
+            push!(
+                offenders,
+                "Dynamic covariate $(label) uses $(Symbol(itp)) as interpolation method, this requires at least $(req) $(what) per individual. This is violated by individual $(id_val). It has only $(n_nodes) $(what). Alternatives requiring at most $(n_nodes) observations are: $(alt_str)."
+            )
+        end
+        return nothing
     end
     params = covariates.params
     offenders = String[]
     for name in covariates.dynamic
         p = getfield(params, name)
         if p isa DynamicCovariate
-            if dup_t !== nothing && p.interpolation in _DUP_TIME_UNSAFE_INTERPOLATIONS
-                push!(offenders, _dup_offender(name, p.interpolation))
-            end
-            req = get(min_obs, p.interpolation, 1)
-            if n < req
-                itp_name = Symbol(p.interpolation)
-                alts = _alternatives(req, n)
-                alt_str = isempty(alts) ? "none" : join(alts, ", ")
-                push!(
-                    offenders,
-                    "Dynamic covariate $(name) uses $(itp_name) as interpolation method, this requires at least $(req) observations per individual. This is violated by individual $(id_val). It has only $(n) observations. Alternatives requiring at most $(n) observations are: $(alt_str)."
-                )
-            end
+            _check_one!(offenders, name, p.column, p.interpolation)
         elseif p isa DynamicCovariateVector
             for (i, itp) in enumerate(p.interpolations)
-                if dup_t !== nothing && itp in _DUP_TIME_UNSAFE_INTERPOLATIONS
-                    push!(offenders, _dup_offender("$(name).$(p.columns[i])", itp))
-                end
-                req = get(min_obs, itp, 1)
-                if n < req
-                    itp_name = Symbol(itp)
-                    alts = _alternatives(req, n)
-                    alt_str = isempty(alts) ? "none" : join(alts, ", ")
-                    push!(
-                        offenders,
-                        "Dynamic covariate $(name).$(p.columns[i]) uses $(itp_name) as interpolation method, this requires at least $(req) observations per individual. This is violated by individual $(id_val). It has only $(n) observations. Alternatives requiring at most $(n) observations are: $(alt_str)."
-                    )
-                end
+                _check_one!(offenders, "$(name).$(p.columns[i])", p.columns[i], itp)
             end
         end
     end
@@ -2091,19 +2145,13 @@ function DataModel(
     # Formula calls of dynamic covariates at shifted times (`w(t + c)`) must stay
     # inside the covariate support as well. Guarded calls (`t >= 1 ? w(t - 1) : ...`)
     # are skipped: they need not run on every row.
-    fdyn_off = Float64[]
-    fdyn_names = Symbol[]
+    # Checked per outcome on the rows where it is scored; on the other rows the formulas
+    # clamp the time into the support (#567).
     fir = model.formulas.formulas.ir
-    for name in cov.dynamic
-        offs = Float64[]
-        for ex in vcat(fir.det_exprs, fir.obs_exprs)
-            _collect_time_offsets(ex, Set([name]), offs, Ref(false); skip_guarded = true)
-        end
-        filter!(!iszero, unique!(offs))
-        isempty(offs) && continue
-        push!(fdyn_names, name)
-        append!(fdyn_off, offs)
-    end
+    fdyn_q = _dyn_cov_offset_queries(fir, cov.dynamic)
+    # Per-row scored flags for parameter-dependent formula times (`_de_query_param`).
+    scored_outcomes = _has_param_time_queries(model) ?
+        [(y, all_rows) for (y, _, all_rows) in _outcome_exprs(fir)] : nothing
     off_min = isempty(time_offsets) ? 0.0 : minimum(time_offsets)
     off_max = isempty(time_offsets) ? 0.0 : maximum(time_offsets)
     tqueries = _formula_time_queries(model, state_names, signal_names, cov)
@@ -2116,7 +2164,7 @@ function DataModel(
     truncated_infusions = Tuple{Any, Any, Any}[]
     for (i, rows) in enumerate(groups)
         tvals = _get_col(df, time_col)[rows]
-        _validate_dynamic_covariates(cov, rows, tvals, keys_sorted[i])
+        _validate_dynamic_covariates(cov, df, rows, tvals, keys_sorted[i])
         if evid_col === nothing
             obs_rows = rows
         else
@@ -2126,6 +2174,8 @@ function DataModel(
         obs_groups[i] = obs_rows
         obs = _build_obs(df, rows, obs_rows, obs_cols)
         vary = _build_vary_cov(cov, df, rows, obs_rows, time_col, include_t)
+        scored_outcomes === nothing ||
+            (vary = merge(vary, NamedTuple{(_SCORED_KEY,)}((_scored_rows(obs, scored_outcomes),))))
         dyn = _build_dyn_cov(cov, df, rows, time_col)
         series = IndividualSeries(obs, vary, dyn)
         const_cov = _build_const_cov(cov, df, rows)
@@ -2169,12 +2219,17 @@ function DataModel(
         if !isempty(de_dyn) && tspan[2] > maximum(tvals)
             error("Formulas request times later than the dynamic covariate support for individual $(keys_sorted[i]): the integration span ends at t=$(tspan[2]) (largest formula time offset $(off_max)), but the dynamic covariate(s) $(join(de_dyn, ", ")) used in @DifferentialEquation are only supported on [$(minimum(tvals)), $(maximum(tvals))] and cannot be extrapolated. Add covariate rows covering t=$(tspan[2]), or change the formula offset so that the integration ends at or before $(maximum(tvals)).")
         end
-        if !isempty(fdyn_off) && !isempty(obs_rows)
+        if !isempty(fdyn_q) && !isempty(obs_rows)
             tobs_f = _get_col(df, time_col)[obs_rows]
-            lo_f = minimum(tobs_f) + minimum(fdyn_off)
-            hi_f = maximum(tobs_f) + maximum(fdyn_off)
-            if lo_f < minimum(tvals) || hi_f > maximum(tvals)
-                error("Formulas request the dynamic covariate(s) $(join(fdyn_names, ", ")) at shifted times outside their support for individual $(keys_sorted[i]): the shifted calls reach [$(min(lo_f, minimum(tobs_f))), $(max(hi_f, maximum(tobs_f)))], but the covariates are only supported on [$(minimum(tvals)), $(maximum(tvals))] and cannot be extrapolated. Add covariate rows covering these times, or change the time shift in @formulas.")
+            for (y, names, offs, all_rows) in fdyn_q
+                ycol = _get_col(df, y)
+                ks = [k for k in eachindex(obs_rows) if all_rows || !ismissing(ycol[obs_rows[k]])]
+                isempty(ks) && continue
+                lo_f = minimum(tobs_f[ks]) + minimum(offs)
+                hi_f = maximum(tobs_f[ks]) + maximum(offs)
+                if lo_f < minimum(tvals) || hi_f > maximum(tvals)
+                    error("Formulas request the dynamic covariate(s) $(join(names, ", ")) at shifted times outside their support for individual $(keys_sorted[i]): on the rows where outcome $(y) is observed the shifted calls reach [$(lo_f), $(hi_f)], but the covariates are only supported on [$(minimum(tvals)), $(maximum(tvals))] and cannot be extrapolated. Add covariate rows covering these times, or change the time shift in @formulas.")
+                end
             end
         end
         # Every dynamic-covariate knot is a kink (linear) or jump (constant) in the DE

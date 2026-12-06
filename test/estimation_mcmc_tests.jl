@@ -100,6 +100,13 @@ end
         a = vec(Array(ch[:a]))
         @test NoLimits.get_params(res; scale = :untransformed).a ≈ mean(a[(n + 1):end])
     end
+    # n_adapt does not reach HMCDA, so setting it warns (#559).
+    @test_logs (:warn, r"no effect on HMCDA") match_mode = :any fit_model(
+        dm, NoLimits.MCMC(;
+            sampler = HMCDA(20, 0.65, 0.3), turing_kwargs = (n_samples = 30, n_adapt = 5, progress = false)
+        );
+        rng = MersenneTwister(4)
+    )
 end
 
 @testset "MCMC basic (no RE)" begin
@@ -298,6 +305,19 @@ end
     @test structured(θs)
     θm = NoLimits.get_params(res; scale = :untransformed)
     @test θm.ΩA[1, 2] == 0 && θm.ΩA[1, 3] == 0
+    # The rotation coordinates stay within one period (π) around the start, and
+    # get_params is the mean of the matrices Σ(z_i), mapped into S for ΩB (#561).
+    ch = NoLimits.get_chain(res)
+    w0 = NoLimits._mcmc_warmup(res)
+    zcol(c) = vec(Array(ch[Symbol(c)]))[(w0 + 1):end]
+    for c in ("ΩA[4]", "ΩB[2]")
+        @test maximum(zcol(c)) - minimum(zcol(c)) < π
+    end
+    layA = NoLimits._spec_map(fe)[:ΩA].lie
+    zA = hcat((zcol("ΩA[$k]") for k in 1:4)...)
+    ΣA = sum(NoLimits._liepsd_inverse_layout(zA[i, :], layA) for i in axes(zA, 1)) ./ size(zA, 1)
+    @test Matrix(θm.ΩA) ≈ ΣA rtol = 1.0e-12
+    @test minimum(abs.(eigvals(Symmetric(Matrix(θm.ΩB))) .- λfix)) < 1.0e-10
 
     # Chain UQ reports the natural coordinates: eigenvalues exp(z) for log-eigenvalue slots.
     uq = compute_uq(res; method = :chain)
@@ -315,6 +335,8 @@ end
         rng = Xoshiro(9)
     )
     @test structured(NoLimits._posterior_drawn_params(resN, dm, NamedTuple(), NamedTuple(), 30, Xoshiro(1))[1])
+    rN = vec(Array(NoLimits.get_chain(resN)[Symbol("ΩA[4]")]))
+    @test maximum(rN) - minimum(rN) < π
     uqR = compute_uq(
         fit_model(dm, NoLimits.MAP()); method = :mcmc_refit, mcmc_sampler = MH(),
         mcmc_turing_kwargs = (n_samples = 100, progress = false), rng = Xoshiro(3)
@@ -322,6 +344,48 @@ end
     @test all(isfinite, NoLimits.get_uq_estimates(uqR; as_component = false))
     resV = fit_model(dm, NoLimits.VI(; turing_kwargs = (max_iter = 50, progress = false)); rng = Xoshiro(10))
     @test structured(NoLimits._posterior_drawn_params(resV, dm, NamedTuple(), NamedTuple(), 50, Xoshiro(1))[1])
+end
+
+@testset "MCMC keeps a 3x3 structured Lie rotation in its domain; VI rejects it (#561)" begin
+    S0 = [1.0 0.3 0.1; 0.3 1.5 0.2; 0.1 0.2 2.0]
+    model = @Model begin
+        @fixedEffects begin
+            Ω = RealLiePSDMatrix(
+                [1.0 0.3 0.1; 0.3 1.5 0.2; 0.1 0.2 2.0]; fix_eigenvalues = [1],
+                prior = InverseWishart(8.0, 6.0 .* [1.0 0.3 0.1; 0.3 1.5 0.2; 0.1 0.2 2.0])
+            )
+            σ = RealNumber(0.5; scale = :log, prior = LogNormal(log(0.5), 0.3))
+        end
+        @covariates begin
+            x = Covariate()
+        end
+        @formulas begin
+            y ~ Normal(0.1 * Ω[2, 2] * x, σ)
+        end
+    end
+    df = DataFrame(ID = repeat(1:4, inner = 3), x = repeat([0.0, 1.0, 2.0], 4))
+    df.y = 0.15 .* df.x .+ 0.5 .* randn(Xoshiro(21), nrow(df))
+    dm = DataModel(model, df; primary_id = :ID, time_col = :x)
+    lay = NoLimits._spec_map(NoLimits.get_fixed(model))[:Ω].lie
+    @test NoLimits._liepsd_rotation_block_sizes(lay) == [0, 0, 3, 3, 3]
+    for sampler in (MH(), NUTS(20, 0.7))
+        res = fit_model(
+            dm, NoLimits.MCMC(; sampler = sampler, turing_kwargs = (n_samples = 60, progress = false));
+            rng = Xoshiro(4)
+        )
+        ch = NoLimits.get_chain(res)
+        Z = hcat((vec(Array(ch[Symbol("Ω[$k]")])) for k in 1:5)...)
+        @test all(i -> NoLimits._liepsd_in_domain(Z[i, :], lay), axes(Z, 1))
+        θ = NoLimits.get_params(res; scale = :untransformed)
+        @test minimum(abs.(eigvals(Symmetric(Matrix(θ.Ω))) .- minimum(eigvals(Symmetric(S0))))) < 1.0e-10
+    end
+    err = try
+        fit_model(dm, NoLimits.VI(; turing_kwargs = (max_iter = 5, progress = false)))
+        nothing
+    catch e
+        e
+    end
+    @test err isa ErrorException && occursin("3 or more dimensions", sprint(showerror, err))
 end
 
 @testset "MCMC/VI warn when the prior ignores declared bounds (F34)" begin
@@ -336,6 +400,28 @@ end
         w = RealNumber(0.3, prior = Normal(0.0, 1.0))
     end
     @test_logs NoLimits._warn_if_scaled_params(fe_ok)
+
+    # mcmc_refit warns about the source fit's lb/ub, not about the declared bounds (#562).
+    wb = NoLimits._warn_mcmc_refit_fit_bounds
+    fb = (lb, ub) -> NoLimits._fit_bounds_by_name(fe_ok, [:u, :v, :w], lb, ub, true, false)
+    lo_t, hi_t = NoLimits.get_bounds_transformed(fe_ok)
+    @test_logs wb(fe_ok, fb(collect(lo_t), collect(hi_t)), [:u, :v, :w])
+    @test_logs (:warn, r"bounds of w used by the source fit") wb(
+        fe_ok, fb(collect(lo_t), [1.0, Inf, 0.5]), [:u, :v, :w]
+    )
+    @test_logs (:warn, r"bounds of v used by the source fit") wb(
+        fe_ok, fb([0.0, log(0.2), -Inf], collect(hi_t)), [:u, :v, :w]
+    )
+    @test_logs wb(fe_ok, fb([0.0, -Inf, -Inf], collect(hi_t)), [:u, :v, :w])
+    @test_logs wb(fe_ok, fb(collect(lo_t), [1.0, Inf, 0.5]), [:u, :v])
+    @test_logs wb(fe_ok, nothing, [:u, :v, :w])
+
+    # End to end: an MLE with ub on b, refit with MH (#562).
+    dm = fx_nore_prior_dm()
+    @test_logs (:warn, r"bounds of b used by the source fit") match_mode = :any compute_uq(
+        fit_model(dm, NoLimits.MLE(; ub = (b = 0.5,))); method = :mcmc_refit, mcmc_sampler = MH(),
+        mcmc_turing_kwargs = (n_samples = 100, progress = false), rng = Xoshiro(3)
+    )
 end
 
 @testset "MCMC fixed-effects-only rejects all constants" begin

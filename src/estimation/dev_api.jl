@@ -370,11 +370,14 @@ end
 # build_re_batch_infos(dm, constants_re), so bstars[bi] pairs with infos[bi]/cc.
 function _empirical_bayes_batches(
         dm::DataModel, θ::ComponentArray;
-        constants_re::NamedTuple = NamedTuple(), ebe_options::EBEOptions = EBEOptions(),
-        rescue = nothing, ode_args::Tuple = (), ode_kwargs::NamedTuple = NamedTuple(),
+        constants_re::Union{NamedTuple, AbstractDict} = NamedTuple(),
+        ebe_options::EBEOptions = EBEOptions(), rescue = nothing, ode_args::Tuple = (),
+        ode_kwargs::Union{NamedTuple, AbstractDict} = NamedTuple(),
         serialization::SciMLBase.EnsembleAlgorithm = EnsembleThreads(),
         rng::AbstractRNG = _default_rng(), foce::Bool = false, edge::Bool = false
     )
+    constants_re = _as_namedtuple(constants_re)
+    ode_kwargs = _as_namedtuple(ode_kwargs)
     θ_re = symmetrize_psd_parameters(θ, get_fixed(get_model(dm)))
     cache = _with_foce(
         build_likelihood_cache(
@@ -491,6 +494,8 @@ with `d + 1` components enters through its `d` additive-log-ratio coordinates (`
 `n_b` refer to them); `b_star` is still passed on the natural scale. For a θ-gradient of the
 marginal use [`laplace_marginal_gradient`](@ref) (the Laplace fit's analytic envelope +
 trace-estimator gradient); naive AD through the recomputed mode is not supported.
+A mode at the location of a `Distributions.Laplace` random effect, where its log density has
+a kink, gives a warning: the expansion does not hold there (see the Laplace documentation).
 For a model without random effects the population forms (here, in [`ghq_marginal`](@ref),
 [`laplace_marginal_gradient`](@ref) and `objective_and_gradient`) return the exact
 `log p(y | θ)`, the log-likelihood, and its gradient.
@@ -501,8 +506,23 @@ function laplace_marginal(
         curvature::AbstractCurvature = ExactHessianCurvature(), jitter = 1.0e-6,
         max_tries::Int = 6, adaptive::Bool = false, scale_factor = 0.0
     )
+    return _laplace_marginal_batch(
+        dm, θ, batch, b_star, true; const_cache, cache, curvature, jitter, max_tries,
+        adaptive, scale_factor
+    )
+end
+
+# `kink_check`: warn for a mode at the kink of a Laplace random effect (the population
+# forms check all batches at once).
+function _laplace_marginal_batch(
+        dm::DataModel, θ::ComponentArray, batch::REBatchInfo, b_star, kink_check::Bool;
+        const_cache::REConstantsCache, cache = nothing,
+        curvature::AbstractCurvature = ExactHessianCurvature(), jitter = 1.0e-6,
+        max_tries::Int = 6, adaptive::Bool = false, scale_factor = 0.0
+    )
     _dev_check_b(:laplace_marginal, batch, b_star)
     c = _dev_ll_cache(dm, cache, curvature)
+    kink_check && _warn_re_kink("laplace_marginal", _re_kink_count(dm, (batch,), θ, (b_star,), c))
     batch, b_star = _dev_chart(dm, batch, b_star)
     r = _edge_possible(dm) ? _edge_obj_term(
             dm, batch, θ, b_star, const_cache, c, 1;
@@ -543,12 +563,13 @@ function laplace_marginal(
     )
     T = promote_type(Float64, eltype(θ))
     isempty(infos) && return convert(T, _dev_marginal_no_re(dm, θ_re, cache))::T
+    _warn_re_kink("laplace_marginal", _re_kink_count(dm, infos, θ_re, bstars, cache))
     total = zero(T)
     for bi in eachindex(infos)
         w = _batch_weight(dm, get_inds(infos[bi]))
         iszero(w) && continue
-        lm = laplace_marginal(
-            dm, θ_re, infos[bi], bstars[bi]; const_cache = cc,
+        lm = _laplace_marginal_batch(
+            dm, θ_re, infos[bi], bstars[bi], false; const_cache = cc,
             cache = cache, curvature = curvature, jitter = jitter,
             max_tries = max_tries, adaptive = adaptive, scale_factor = scale_factor
         )
@@ -593,6 +614,9 @@ scale of the RETURNED gradient. `:untransformed` (default) is `∂/∂θ` on the
 optimizer's transformed scale (`:log`, `:logit`, `Logit(a, b)`, Cholesky, ... - see
 `get_transform`). The gradient is a `ComponentArray` on `θ`'s axes for
 `:untransformed` and on the transformed-θ axes for `:transformed`.
+
+`use_hutchinson` and `hutchinson_n` are deprecated, to be removed in the next breaking
+release (see [`Laplace`](@ref)).
 """
 function laplace_marginal_gradient(
         dm::DataModel, θ::ComponentArray, batch::REBatchInfo, b_star;
@@ -604,6 +628,7 @@ function laplace_marginal_gradient(
         hutchinson_n::Int = 8, rng::AbstractRNG = _default_rng()
     )
     _dev_check_b(:laplace_marginal_gradient, batch, b_star)
+    _depwarn_hutchinson(use_hutchinson, hutchinson_n)
     scale = _dev_check_scale(scale)
     c = _dev_ll_cache(dm, cache, curvature)
     batch, b_star = _dev_chart(dm, batch, b_star)
@@ -686,6 +711,7 @@ function _dev_laplace_population(
     end
     inner = _resolve_inner_options(inner, dm)
     multistart = _resolve_multistart_options(multistart, inner)
+    _depwarn_hutchinson(use_hutchinson, hutchinson_n)
     j, g, sf = promote(jitter, growth, scale_factor)
     hess = LaplaceHessianOptions(
         j, max_tries, g, adaptive, sf, use_trace_logdet_grad, use_hutchinson, hutchinson_n
@@ -707,6 +733,10 @@ function _dev_laplace_population(
         dm, infos, θ_re, cc, cache, ebe;
         inner = inner, hessian = hess, cache_opts = LaplaceCacheOptions(0.0),
         multistart = multistart, rng = rng, serialization = serialization, hmode = curvature
+    )
+    _warn_re_kink(
+        "laplace_marginal_gradient",
+        _re_kink_count(dm, infos, θ_re, ebe.bstar_cache.b_star, cache)
     )
     if !isfinite(obj)
         @warn "laplace_marginal_gradient: the Laplace expansion is invalid at b* (-H " *
@@ -743,24 +773,41 @@ there (in the transport reference space for bounded-support random effects). `le
 per-batch level `GHQuadrature(level = :auto)` starts from). The `ForwardDiff` gradient
 differentiates the mode and
 curvature as well, so it is the gradient of this value. Batches of weight 0 are skipped.
+A mode at the location of a `Distributions.Laplace` random effect, where its log density has
+a kink, gives a warning: the mode-centered rule does not hold there.
 """
 function ghq_marginal(
         dm::DataModel, θ::ComponentArray, batch::REBatchInfo;
         level = 3, const_cache::REConstantsCache, cache = nothing
     )
+    return _ghq_marginal_batch(dm, θ, batch, level, const_cache, cache, true)
+end
+
+function _ghq_marginal_batch(
+        dm::DataModel, θ::ComponentArray, batch::REBatchInfo, level,
+        const_cache::REConstantsCache, cache, kink_check::Bool
+    )
     level = _dev_ghq_level(level)
     θ_re = symmetrize_psd_parameters(θ, get_fixed(get_model(dm)))
     T = eltype(θ_re)
-    return convert(
-        T, _ghq_batch_ll(
-            dm, batch, θ_re, const_cache, _dev_ll_cache(dm, cache), level;
-            inner = _ghq_inner_kwargs(GHQuadrature(), dm)
-        )
-    )::T
+    c = _dev_ll_cache(dm, cache)
+    inner = _ghq_inner_kwargs(GHQuadrature(), dm)
+    b = _dev_ghq_kink_modes(dm, (batch,), θ_re, const_cache, c, inner, kink_check)[1]
+    return convert(T, _ghq_batch_ll(dm, batch, θ_re, const_cache, c, level, b; inner = inner))::T
 end
 
 function ghq_marginal(
         dm::DataModel, θ::ComponentArray;
+        level = 3, constants_re::Union{NamedTuple, AbstractDict} = NamedTuple(),
+        ode_args::Tuple = (), ode_kwargs::Union{NamedTuple, AbstractDict} = NamedTuple()
+    )
+    return _ghq_marginal_population(dm, θ, true; level, constants_re, ode_args, ode_kwargs)
+end
+
+# `kink_check = false` for the rule check of the `GHQuadrature(level = :auto)` fit, which
+# reports modes at a Laplace kink itself.
+function _ghq_marginal_population(
+        dm::DataModel, θ::ComponentArray, kink_check::Bool;
         level = 3, constants_re::Union{NamedTuple, AbstractDict} = NamedTuple(),
         ode_args::Tuple = (), ode_kwargs::Union{NamedTuple, AbstractDict} = NamedTuple()
     )
@@ -777,12 +824,29 @@ function ghq_marginal(
     isempty(infos) && return convert(T, _dev_marginal_no_re(dm, θ_re, c))::T
     total = zero(T)
     inner = _ghq_inner_kwargs(GHQuadrature(), dm)
+    bs = _dev_ghq_kink_modes(dm, infos, θ_re, cc, c, inner, kink_check)
     for bi in eachindex(infos)
         w = _batch_weight(dm, get_inds(infos[bi]))
         iszero(w) && continue
-        total += convert(T, w * _ghq_batch_ll(dm, infos[bi], θ_re, cc, c, level; inner = inner))::T
+        total += convert(T, w * _ghq_batch_ll(dm, infos[bi], θ_re, cc, c, level, bs[bi]; inner = inner))::T
     end
     return total
+end
+
+# EB modes for the kink check of the GHQ primitives (#595), solved as `_ghq_batch_ll` would
+# solve them and passed on to it, so the value is unchanged; `nothing` entries without a
+# Laplace random effect. Warns once for the batches with a mode at the kink.
+function _dev_ghq_kink_modes(dm::DataModel, infos, θ_re, cc, c, inner, kink_check::Bool)
+    bs = Vector{Any}(nothing, length(infos))
+    (kink_check && _re_kink_possible(dm)) || return bs
+    θf = _laplace_floatize(θ_re)
+    for bi in eachindex(infos)
+        (get_n_b(infos[bi]) == 0 || iszero(_batch_weight(dm, get_inds(infos[bi])))) && continue
+        bs[bi] = _ghq_bstar_batch(dm, infos[bi], θf, cc, c; inner = inner)
+    end
+    n = count(bi -> bs[bi] !== nothing && _re_kink_pinned(dm, infos[bi], θf, bs[bi], c), eachindex(infos))
+    _warn_re_kink("ghq_marginal", n)
+    return bs
 end
 
 """
@@ -897,12 +961,14 @@ end
 function sample_random_effect_draws(
         dm::DataModel, θ::ComponentArray;
         method::Symbol = :importance, sampler = nothing, n_samples::Int = 100,
-        n_adapt::Int = 50, constants_re::NamedTuple = NamedTuple(),
-        ode_args::Tuple = (), ode_kwargs::NamedTuple = NamedTuple(),
+        n_adapt::Int = 50, constants_re::Union{NamedTuple, AbstractDict} = NamedTuple(),
+        ode_args::Tuple = (), ode_kwargs::Union{NamedTuple, AbstractDict} = NamedTuple(),
         serialization::SciMLBase.EnsembleAlgorithm = EnsembleThreads(),
         ebe_options::EBEOptions = EBEOptions(), rescue = nothing,
         rng::AbstractRNG = Random.default_rng()
     )
+    constants_re = _as_namedtuple(constants_re)
+    ode_kwargs = _as_namedtuple(ode_kwargs)
     _dev_check_n_samples(:sample_random_effect_draws, n_samples)
     if method === :mcmc
         θ_re = symmetrize_psd_parameters(θ, get_fixed(get_model(dm)))
@@ -963,14 +1029,18 @@ stored in the result as for `MLE`, so downstream uncertainty quantification inhe
 """
 function fit_fixed_effects(
         dm::DataModel, method; objective_term = _NoOpTerm(),
-        constants::NamedTuple = NamedTuple(), penalty::NamedTuple = NamedTuple(),
+        constants::Union{NamedTuple, AbstractDict} = NamedTuple(),
+        penalty::Union{NamedTuple, AbstractDict} = NamedTuple(),
         extra_objective = nothing, ode_args::Tuple = (),
-        ode_kwargs::NamedTuple = NamedTuple(),
+        ode_kwargs::Union{NamedTuple, AbstractDict} = NamedTuple(),
         serialization::SciMLBase.EnsembleAlgorithm = EnsembleThreads(),
         rng::AbstractRNG = _default_rng(),
         theta_0_untransformed::Union{Nothing, ComponentArray} = nothing,
         store_data_model::Bool = true, fit_args::Tuple = ()
     )
+    constants = _as_namedtuple(constants)
+    penalty = _as_namedtuple(penalty)
+    ode_kwargs = _as_namedtuple(ode_kwargs)
     fit_kwargs = (;
         constants, penalty, ode_args, ode_kwargs, serialization, rng,
         theta_0_untransformed, store_data_model, extra_objective,
@@ -994,14 +1064,19 @@ Keywords default to the values `fit_model` uses.
 function fit_laplace_family(
         dm::DataModel, method, curvature, args, fit_kwargs, validate_post_transform;
         nan_recovery::Symbol = hasproperty(method, :nan_recovery) ? method.nan_recovery : :backtrack,
-        allow_bbo::Bool = true, constants::NamedTuple = NamedTuple(),
-        constants_re::NamedTuple = NamedTuple(), penalty::NamedTuple = NamedTuple(),
-        ode_args::Tuple = (), ode_kwargs::NamedTuple = NamedTuple(),
+        allow_bbo::Bool = true, constants::Union{NamedTuple, AbstractDict} = NamedTuple(),
+        constants_re::Union{NamedTuple, AbstractDict} = NamedTuple(),
+        penalty::Union{NamedTuple, AbstractDict} = NamedTuple(),
+        ode_args::Tuple = (), ode_kwargs::Union{NamedTuple, AbstractDict} = NamedTuple(),
         serialization::SciMLBase.EnsembleAlgorithm = EnsembleThreads(),
         rng::AbstractRNG = _default_rng(),
         theta_0_untransformed::Union{Nothing, ComponentArray} = nothing,
         store_data_model::Bool = true, extra_objective = nothing
     )
+    constants = _as_namedtuple(constants)
+    constants_re = _as_namedtuple(constants_re)
+    penalty = _as_namedtuple(penalty)
+    ode_kwargs = _as_namedtuple(ode_kwargs)
     return _fit_laplace_family(
         dm, method, curvature, args, fit_kwargs, validate_post_transform;
         nan_recovery, allow_bbo, constants, constants_re, penalty, ode_args, ode_kwargs,
@@ -1275,12 +1350,22 @@ end
     for bi in eachindex(o.infos)
         w = o.weighted ? _batch_weight(o.dm, get_inds(o.infos[bi])) : 1.0
         iszero(w) && continue
-        total += w * ghq_marginal(
-            o.dm, θ, o.infos[bi]; level = o.level,
-            const_cache = o.const_cache, cache = o.cache
+        total += w * _ghq_marginal_batch(
+            o.dm, θ, o.infos[bi], o.level, o.const_cache, o.cache, false
         )
     end
     return total
+end
+
+# The kink check of the GHQ objective (#595), once per call and outside the AD sweep.
+function _dev_ghq_kink_warn(o::_DevGHQObjective, θ::ComponentArray)
+    _re_kink_possible(o.dm) || return nothing
+    θ_re = symmetrize_psd_parameters(θ, get_fixed(get_model(o.dm)))
+    _dev_ghq_kink_modes(
+        o.dm, o.infos, θ_re, o.const_cache, _dev_ll_cache(o.dm, o.cache),
+        _ghq_inner_kwargs(GHQuadrature(), o.dm), true
+    )
+    return nothing
 end
 
 function objective_and_gradient(
@@ -1302,6 +1387,7 @@ function objective_and_gradient(
     f = _DevGHQObjective(
         dm, infos, cc, c, level, _as_namedtuple(penalty), include_penalty, true
     )
+    _dev_ghq_kink_warn(f, θ)
     return _dev_sweep(f, dm, θ, scale, hessian)
 end
 
@@ -1314,6 +1400,7 @@ function objective_and_gradient(
     f = _DevGHQObjective(
         dm, [batch], const_cache, _dev_ll_cache(dm, cache), level, NamedTuple(), false, false
     )
+    _dev_ghq_kink_warn(f, θ)
     return _dev_sweep(f, dm, θ, scale, hessian)
 end
 
@@ -1649,6 +1736,7 @@ const _MCEMLastParams = Union{Nothing, NamedTuple, AbstractVector, _AdaptiveMHSt
 
 # Fresh state (iter 1): build caches, spawn per-batch RNGs, seed warm-start from the
 # prior mean exactly as the fit's pre-loop does (`_em_seed_batch_b`/`_b_to_last_params`).
+# Only Turing samplers start there; the native samplers draw their first start from the prior.
 function _mcem_estep_init(dm::DataModel, θ::ComponentArray, method::MCEM, rng::AbstractRNG, constants_re)
     re_names = get_re_names(get_random(get_model(dm)))
     isempty(re_names) && error("mcem_e_step requires random effects; MLE/MAP are for fixed-effects models.")
@@ -2225,8 +2313,16 @@ end
 
 function ghq_marginal(ctx::FitContext, θ::ComponentArray; level = 3)
     isempty(ctx.batch_infos) && return _dev_marginal_no_re(ctx.dm, θ, ctx.cache)
+    level = _dev_ghq_level(level)
+    θ_re = symmetrize_psd_parameters(θ, get_fixed(get_model(ctx.dm)))
+    T = eltype(θ_re)
+    c = _dev_ll_cache(ctx.dm, ctx.cache)
+    inner = _ghq_inner_kwargs(GHQuadrature(), ctx.dm)
+    bs = _dev_ghq_kink_modes(ctx.dm, ctx.batch_infos, θ_re, ctx.const_cache, c, inner, true)
     return sum(
-        _batch_weight(ctx.dm, get_inds(ctx.batch_infos[bi])) * ghq_marginal(ctx, bi, θ; level = level)
+        _batch_weight(ctx.dm, get_inds(ctx.batch_infos[bi])) * convert(
+                T, _ghq_batch_ll(ctx.dm, ctx.batch_infos[bi], θ_re, ctx.const_cache, c, level, bs[bi]; inner = inner)
+            )::T
             for bi in eachindex(ctx.batch_infos) if !iszero(_batch_weight(ctx.dm, get_inds(ctx.batch_infos[bi])))
     )
 end
@@ -2277,9 +2373,10 @@ function laplace_marginal(
         ctx.dm, symmetrize_psd_parameters(θ, get_fixed(get_model(ctx.dm))), ctx.constants_re,
         cache, ebe_options, rng; rescue = rescue
     )
+    _warn_re_kink("laplace_marginal", _re_kink_count(ctx.dm, ctx.batch_infos, θ, bstars, cache))
     return sum(
-        _batch_weight(ctx.dm, get_inds(ctx.batch_infos[bi])) * laplace_marginal(
-                ctx.dm, θ, ctx.batch_infos[bi], bstars[bi];
+        _batch_weight(ctx.dm, get_inds(ctx.batch_infos[bi])) * _laplace_marginal_batch(
+                ctx.dm, θ, ctx.batch_infos[bi], bstars[bi], false;
                 const_cache = ctx.const_cache, cache = cache,
                 curvature = curvature, kwargs...
             )
@@ -2333,6 +2430,7 @@ function objective_and_gradient(
         ctx.dm, ctx.batch_infos, ctx.const_cache, ctx.cache, level,
         _as_namedtuple(penalty), include_penalty, true
     )
+    _dev_ghq_kink_warn(f, θ)
     return _dev_sweep(f, ctx.dm, θ, scale, hessian)
 end
 
@@ -2453,6 +2551,7 @@ function optimize_parameters(
         )
     )
     _require_enzyme_backend(adtype)
+    _check_enzyme_reverse_param_times(dm, adtype)
     prob = OptimizationProblem(OptimizationFunction(obj, _normalize_adtype(adtype)), collect(θt0))
     sol = Optimization.solve(prob, optimizer; optim_kwargs...)
     θ̂ = symmetrize_psd_parameters(dm, inv_transform(ComponentArray(sol.u, axs)))

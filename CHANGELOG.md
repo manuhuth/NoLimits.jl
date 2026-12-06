@@ -44,6 +44,20 @@ This release changes the plotting API without deprecation paths:
   legends, linked shared axes, facet titles as figure labels instead of `ax.title`,
   individuals in data order.
 
+### Deprecations
+
+- `Laplace`/`FOCEI`/`FOCE` keyword `theta_tol` is deprecated and will be removed in the
+  next breaking release (#588). A positive value reuses objective, gradient and mode
+  values within the tolerance, so the fit cannot resolve θ below it and ends at a less
+  accurate estimate. Setting a nonzero value emits a deprecation warning; the behaviour is
+  unchanged. The docstring now describes what the option does.
+- `Laplace` keywords `use_hutchinson` and `hutchinson_n` (also of
+  `laplace_marginal_gradient`) are deprecated and will be removed in the next breaking
+  release (#588). With ForwardDiff the Hutchinson trace estimate is slower than the exact
+  default for every `hutchinson_n` and makes the gradient stochastic. A non-default value
+  emits a deprecation warning; the behaviour is unchanged. The docs example using them is
+  removed.
+
 ### Changes
 
 - `SAEM` with `anneal_to_fixed` on a random effect shared by several individuals (e.g. a
@@ -460,6 +474,28 @@ This release changes the plotting API without deprecation paths:
   in type inference (#537). Each fold's fit and scoring are compiled for the fold's
   `DataModel` type instead of being inferred for every estimator at abstract types.
   `CVSpec` gains a type parameter for its `DataModel`. Results are unchanged.
+
+- Wald and profile UQ report the natural-scale slots of a structured `RealLiePSDMatrix`
+  (`blocks` with more than one label, or `fix_eigenvalues`) as `exp` of the free
+  log-eigenvalue coordinate and as the free rotation coefficient itself, as chain UQ
+  already did (#572). Before, they were recomputed from the matrix through a block
+  eigendecomposition, which orders the eigenvalues and reduces the rotation modulo `π`:
+  intervals of a block near equal eigenvalues, or with equal variances and positive
+  covariance, could be far too wide, have lower above upper, or be NaN. Natural
+  intervals and variances of these slots are now closed forms (lognormal for
+  eigenvalues, normal for rotations) and no longer depend on `n_draws` or the seed.
+  Point estimates are unchanged.
+
+- `MCMC`, `VI` and `:mcmc_refit` restrict the rotation coefficients of a structured
+  `RealLiePSDMatrix` to a bounded domain (#561). The matrix is periodic in them, so the
+  sampled density in the free coordinates had no finite normalizing constant: NUTS ran
+  at the maximum tree depth, the VI ELBO had no maximum, and rotation slots drifted over
+  many periods. A 2x2 block's coefficient now lies in an interval of length `π` around
+  its start (a bounded base distribution, linked by Turing); a larger block's generator
+  has spectral norm at most `π` (log density `-Inf` outside). `VI` raises an error for a
+  free rotation in a block of 3 or more dimensions. `get_params` of such a block is the
+  mean of the matrices over the draws (mapped back into the structured set when
+  eigenvalues are pinned) instead of the matrix at the mean of the free coordinates.
 
 ## v0.3.0
 

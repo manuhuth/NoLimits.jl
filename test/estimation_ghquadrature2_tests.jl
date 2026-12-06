@@ -413,6 +413,39 @@ for c in _GHQ_RE_FAMILY_CASES
     end
 end
 
+@testset "modes at the kink of a Laplace random effect are reported (#595)" begin
+    # At scale 0.01 the prior slope 1/b = 100 holds the mode of every subject whose mean
+    # residual is below 1 at the location 0; at scale 5 no mode is held there.
+    spec = only(c.fit for c in _GHQ_RE_FAMILY_CASES if c.label == "Laplace")
+    dm = _ghq_family_dm(_GHQ_LAPL_MODEL, spec)
+    _, infos, _ = NoLimits.build_re_batch_infos(dm, NamedTuple())
+    cache = NoLimits.build_likelihood_cache(dm)
+    kinked = r"lie at the location of a `Distributions.Laplace` random-effect distribution"
+    θs = ComponentArray(a = 1.0, σ = 0.2, b = 0.01)
+    n = NoLimits._re_kink_count(dm, infos, θs, empirical_bayes(dm, θs), cache)
+    @test 0 < n <= length(infos)
+    θw = ComponentArray(a = 1.0, σ = 0.2, b = 5.0)
+    @test NoLimits._re_kink_count(dm, infos, θw, empirical_bayes(dm, θw), cache) == 0
+    @test_logs (:warn, Regex("laplace_marginal: the empirical Bayes modes of $n batch")) match_mode = :any laplace_marginal(dm, θs)
+    @test_logs (:warn, Regex("laplace_marginal_gradient: the empirical Bayes modes of $n batch")) match_mode = :any laplace_marginal_gradient(dm, θs)
+    # the check passes its modes on to the rule, so the value is unchanged
+    v = @test_logs (:warn, Regex("ghq_marginal: the empirical Bayes modes of $n batch")) match_mode = :any ghq_marginal(dm, θs; level = 3)
+    @test v === NoLimits._ghq_marginal_population(dm, θs, false; level = 3)
+    # fits started there warn and are not converged; so does the marginal likelihood
+    for method in (
+            NoLimits.GHQuadrature(level = 2; optim_kwargs = (maxiters = 2,)),
+            NoLimits.Laplace(; optim_kwargs = (maxiters = 2,)),
+        )
+        res = @test_logs (:warn, kinked) match_mode = :any fit_model(dm, method; theta_0_untransformed = θs)
+        @test !NoLimits.get_converged(res)
+        @test_logs (:warn, kinked) match_mode = :any get_marginal_likelihood(res; level = 2)
+    end
+    # the level = :auto search checks once, not per level
+    res = fit_model(dm, NoLimits.Laplace(; optim_kwargs = (maxiters = 2,)); theta_0_untransformed = θs)
+    logs, _ = Test.collect_test_logs(() -> get_marginal_likelihood(res))
+    @test count(l -> occursin(kinked, string(l.message)), logs) == 1
+end
+
 @testset "adaptive transport rule: nodes in place, typed batch value (#515, #520)" begin
     dm = _ghq_family_dm(_GHQ_LOGN_MODEL, _GHQ_RE_FAMILY_CASES[1].re)
     θ = NoLimits.get_θ0_untransformed(dm.model.fixed.fixed)

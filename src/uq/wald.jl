@@ -122,10 +122,9 @@ end
 end
 _is_monotone_scalar_kind(::Logit) = true
 
-# Kinds for natural-scale summaries. An eigenvalue slot of a structured RealLiePSDMatrix
-# that is the only dimension of its block is the diagonal entry, exactly `exp` of its own
-# coordinate, so it is a `:log` coordinate here. Slots of larger blocks are recomputed
-# through `eigen` (ordered eigenvalues, rotation modulo π) and have no such map.
+# Kinds for natural-scale summaries. A slot of a structured RealLiePSDMatrix is `exp` of
+# its log-eigenvalue or its rotation coefficient (`_natural_coords_from_free`, #572), so it
+# is a `:log` or `:identity` coordinate here.
 function _natural_kinds_for_free(fe::FixedEffects, free_names::Vector{Symbol})
     kinds = _flat_transform_kinds_for_free(fe, free_names)
     spec_map = _spec_map(fe)
@@ -136,8 +135,7 @@ function _natural_kinds_for_free(fe::FixedEffects, free_names::Vector{Symbol})
         lay = spec.lie
         if spec.kind === :lie && lay !== nothing
             for (k, idx) in enumerate(lay.free_idx)
-                idx <= lay.n && count(==(lay.blocks[idx]), lay.blocks) == 1 &&
-                    (kinds[pos + k] = :log)
+                kinds[pos + k] = idx <= lay.n ? :log : :identity
             end
         end
         pos += length(getproperty(θt, name))
@@ -285,15 +283,17 @@ function _finalize_wald_uqresult(
     )
 
     θ_coords_t = _coords_on_transformed_layout(fe, θ_hat_t, free_names; natural = false)
-    θ_coords_u = _coords_on_transformed_layout(fe, θ_hat_u, free_names; natural = true)
+    θ_coords_u = _natural_coords_from_free(fe, θ_hat_u, θ_coords_t, free_names)
     est_t = θ_coords_t[active_idx]
     est_n = θ_coords_u[active_idx]
 
     draws_t = _sample_gaussian_draws(rng, est_t, Vt, n_draws)
     draws_n = Matrix{Float64}(undef, size(draws_t, 1), size(draws_t, 2))
+    x_i = copy(θ_coords_t)
     for i in 1:size(draws_t, 1)
         θu_i = θu_from_active(@view(draws_t[i, :]))
-        coords_u_i = _coords_on_transformed_layout(fe, θu_i, free_names; natural = true)
+        x_i[active_idx] .= @view(draws_t[i, :])
+        coords_u_i = _natural_coords_from_free(fe, θu_i, x_i, free_names)
         draws_n[i, :] .= coords_u_i[active_idx]
     end
 
@@ -328,8 +328,8 @@ function _finalize_wald_uqresult(
     # interval is exactly `est ± z*SE`, and a monotone scalar transform carries those
     # endpoints to the natural scale exactly (quantiles are equivariant). `:identity`,
     # `:log` and `:logit` are all increasing, so the endpoints keep their order. Structured
-    # blocks (cholesky/expm/lie/stickbreak/lograterows) have no per-coordinate map and stay
-    # draw-based, except the `:log` slots of `_natural_kinds_for_free`.
+    # blocks (cholesky/expm/dense lie/stickbreak/lograterows) have no per-coordinate map and
+    # stay draw-based; structured RealLiePSDMatrix slots are `:log`/`:identity` here.
     z = quantile(Normal(), 1.0 - (1.0 - level) / 2)
     se_t = [sqrt(max(Vt[i, i], 0.0)) for i in axes(Vt, 1)]
     intervals_t = UQIntervals(level, est_t .- z .* se_t, est_t .+ z .* se_t)
@@ -759,14 +759,25 @@ function _compute_uq_wald_re(
         end
     end
     if A !== nothing
+        # Monte Carlo error of the SEs of the matrix inverted here (segments shifted by the same
+        # deterministic penalty/extra_objective Hessian)
+        Aseg = hasproperty(lou, :A_segments) ? lou.A_segments : nothing
+        mc = Aseg === nothing ? nothing :
+            _louis_se_mc(A, Aseg[active_idx, active_idx, :] .+ (A .- lou.A[active_idx, active_idx]))
+        mc_rel = mc === nothing ? nothing : mc.se_mc_rel
+        if mc_rel !== nothing && maximum(mc_rel) > _LOUIS_MC_RTOL
+            big = findall(>(_LOUIS_MC_RTOL), mc_rel)
+            lst = join(["$(active_names[k]) $(round(100 * mc_rel[k]; digits = 1)) %" for k in big], ", ")
+            @warn "Louis standard errors carry a relative Monte Carlo error above $(round(Int, 100 * _LOUIS_MC_RTOL)) % ($lst). Refit with a larger `louis_draws`, or pass `re_approx` to compute_uq to use the marginal Hessian instead."
+        end
         weighted = _has_likelihood_weights(dm)
-        meat_diag = NamedTuple()
+        meat_diag = (; louis_se_mc_rel = mc_rel)
         Vt_raw = if vcov == :hessian
             _wald_bread(0.5 .* (A .+ A'), pseudo_inverse, active_names)
         else
             B = lou.B[active_idx, active_idx]
             bread = _wald_bread(A, pseudo_inverse, active_names; symmetrize = false)
-            meat_diag = _wald_meat_diag(B, A, length(batch_infos), weighted)
+            meat_diag = merge(meat_diag, _wald_meat_diag(B, A, length(batch_infos), weighted))
             M = bread * B * bread'
             Matrix{Float64}(0.5 .* (M .+ M'))
         end

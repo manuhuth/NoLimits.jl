@@ -814,6 +814,7 @@ function fit_model(ms::Multistart, dm::DataModel, method::FittingMethod, args...
         dm, method, args,
         Base.structdiff(kw_nt, NamedTuple{(:store_data_model, :pooled_init, :fit_options_pooled_init)})
     )
+    _check_enzyme_param_times(dm, _base_method(method))
     constants = get(kw_nt, :constants, NamedTuple())
     ms_rng = something(ms.rng, _default_rng())
     all_starts = _multistart_initials(dm, ms, ms_rng; constants = constants)

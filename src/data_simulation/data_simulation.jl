@@ -69,7 +69,7 @@ end
 # times stay clamped.
 function _needs_offset_probe(model)
     de = get_de(model)
-    (de === nothing || !isempty(get_formulas_crossings(model.formulas.formulas))) && return false
+    de === nothing && return false
     _has_param_time_queries(model) && return true
     cov = get_covariates(model)
     isdisjoint(cov.dynamic, get_de_meta(de).fun_syms) || return false
@@ -84,8 +84,8 @@ End time that the formula times of `ind` need outside the likelihood: parameter-
 times (`x(t + τ)`, #533) and known times on rows whose outcome is missing (#567). The
 formulas are evaluated on the observation rows with recording accessors, and the largest offset of a requested time over its row time is added to the end
 of the span, so a dense grid up to that end stays inside the solve. `nothing` when the span
-suffices, the model has no such times or has crossings (whose horizon is the span end), or
-no solution has an end (closed form).
+suffices, the model has no such times, or no solution has an end (closed form). Crossing
+nodes keep the horizon of the span end (`_sol_accessors_with_crossings`).
 """
 function _formula_offset_end(dm::DataModel, ind::Individual, θ, η, acc)
     acc isa NamedTuple || return nothing
@@ -203,7 +203,7 @@ function _simulate_sol_accessors(dm::DataModel, idx::Int, θ, η; tspan = nothin
             _solve_with_fallback(prob, alg, solver_cfg.fallback_alg, solver_cfg.args, reset!; sc..., solve_kwargs..., callback = cb)
     end
     _nan_if_failed!(sol, idx)
-    return _sim_acc_extended(dm, idx, θ, η, tspan, _sol_accessors_with_crossings(model, sol, compiled, θ, η, const_cov))
+    return _sim_acc_extended(dm, idx, θ, η, tspan, _sol_accessors_with_crossings(model, sol, compiled, θ, η, const_cov; tend = last(get_tspan(ind))))
 end
 
 # Shared per-(i, row, col) simulation body for both individual simulators. `check_df`
@@ -267,14 +267,16 @@ function _simulate_obs_rows!(
             if val isa Number && (isnan(val) || isinf(val))
                 _warn_bad_value(dm, row, col, dist, val)
             end
-            !replace_missings && _is_hmm_dist(dist) && (val = _keep_missing_components(val, check_df[row, col]))
+            !replace_missings && (val = _keep_missing_components(val, check_df[row, col]))
             store(col, i, row, val)
         end
     end
     return nothing
 end
 
-# The likelihood of a multivariate HMM marginalises over missing components (#575).
+# Missing components of a partially observed vector cell stay missing (#575). The
+# multivariate HMM likelihood marginalises over them; MvNormal and SklarDist outcomes
+# reject such cells (#249), as they reject the input.
 function _keep_missing_components(val, cell)
     (val isa AbstractVector && cell isa AbstractVector && length(val) == length(cell) && any(ismissing, cell)) ||
         return val
@@ -319,7 +321,8 @@ function _warn_bad_value(dm::DataModel, row::Int, col::Symbol, dist, val)
     return nothing
 end
 
-function _sample_random_effects(dm::DataModel, rng, θ)
+# `level_dists`, if given, receives each level's distribution (for `random_effects` checks).
+function _sample_random_effects(dm::DataModel, rng, θ; level_dists = nothing)
     model = get_model(dm)
     re_names = get_re_names(get_random(model))
     isempty(re_names) && return Dict{Symbol, Any}()
@@ -342,19 +345,21 @@ function _sample_random_effects(dm::DataModel, rng, θ)
             push!(level_rows[index_by_row[i]], i)
         end
         vals = Vector{Any}(undef, length(group_vals))
+        ds = Vector{Any}(undef, length(group_vals))
         for gidx in eachindex(group_vals)
             const_cov = _build_const_cov(cov, get_df(dm), level_rows[gidx])
-            dists = create(θ, const_cov, model_funs, helpers)
-            vals[gidx] = rand(rng, getproperty(dists, re))
+            ds[gidx] = getproperty(create(θ, const_cov, model_funs, helpers), re)
+            vals[gidx] = rand(rng, ds[gidx])
         end
         samples[re] = vals
+        level_dists === nothing || (level_dists[re] = ds)
     end
     return samples
 end
 
 # User-supplied random effects in the per-level layout of `_sample_random_effects`;
 # `drawn` gives the expected names, levels and shapes.
-function _supplied_random_effects(dm::DataModel, src::AbstractDataFrame, drawn)
+function _supplied_random_effects(dm::DataModel, src::AbstractDataFrame, drawn, dists)
     groups = get_re_groups(get_random(get_model(dm)))
     levels = get_re_group_info(dm).values
     out = Dict{Symbol, Vector{Any}}()
@@ -372,20 +377,23 @@ function _supplied_random_effects(dm::DataModel, src::AbstractDataFrame, drawn)
             all(r -> isequal(x[r, :], x[1, :]), axes(x, 1)) ||
                 error("random_effects: $(re) differs across the rows with $(col) = $(repr(level)).")
             v = vals[g] isa Number ? x[1, 1] : reshape(x[1, :], size(vals[g]))
-            _checked_re_value(re, level, v, vals[g])
+            _checked_re_value(re, level, v, vals[g], dists[re][g])
         end
     end
     return out
 end
 
-function _supplied_random_effects(dm::DataModel, src::Union{NamedTuple, AbstractDict}, drawn)
+function _supplied_random_effects(dm::DataModel, src::Union{NamedTuple, AbstractDict}, drawn, dists)
     nt = _as_namedtuple(src)
     groups = get_re_groups(get_random(get_model(dm)))
-    for (re, v) in Base.pairs(nt)
-        (v isa AbstractDataFrame && haskey(drawn, re)) || continue
-        cols = vcat(getfield(groups, re), flatten_re_names(re, drawn[re][1]))
-        error("random_effects for $(re) is a DataFrame, such as an entry of get_random_effects. Pass one DataFrame with the columns $(join(cols, ", ")) for all random effects, or a NamedTuple of level => value per random effect.")
-    end
+    # A DataFrame per random effect, such as the output of get_random_effects (#576).
+    nt = NamedTuple{keys(nt)}(
+        Tuple(
+            (v isa AbstractDataFrame && haskey(drawn, re)) ?
+                _re_level_map(re, v, getfield(groups, re), drawn[re][1]) : v
+                for (re, v) in Base.pairs(nt)
+        )
+    )
     spec = _normalize_constants_re(dm, nt; label = "random_effects")
     levels = get_re_group_info(dm).values
     out = Dict{Symbol, Vector{Any}}()
@@ -395,13 +403,31 @@ function _supplied_random_effects(dm::DataModel, src::Union{NamedTuple, Abstract
         out[re] = map(enumerate(getfield(levels, re))) do (g, level)
             haskey(d, level) ||
                 error("random_effects for $(re) has no value for level $(repr(level)).")
-            _checked_re_value(re, level, d[level], vals[g])
+            _checked_re_value(re, level, d[level], vals[g], dists[re][g])
         end
     end
     return out
 end
 
-function _checked_re_value(re::Symbol, level, v, template)
+# level => value from a DataFrame with the grouping column `col` and the value column(s)
+# of get_random_effects (`η_1`, ...; `value` with `flatten = false`) or of simulate_data.
+function _re_level_map(re::Symbol, df::AbstractDataFrame, col::Symbol, template)
+    names = hasproperty(df, :value) ? [:value] :
+        template isa Number ? [hasproperty(df, re) ? re : Symbol(re, "_1")] :
+        flatten_re_names(re, template)
+    missing_cols = [n for n in vcat(col, names) if !hasproperty(df, n)]
+    isempty(missing_cols) ||
+        error("random_effects for $(re) is a DataFrame without the column(s) $(join(missing_cols, ", ")).")
+    allunique(df[!, col]) ||
+        error("random_effects for $(re) has more than one row per level of $(col) (e.g. the output of sample_random_effects); pass one row per level.")
+    cell = names == [:value] || template isa Number
+    return Dict{Any, Any}(
+        df[r, col] => (cell ? df[r, names[1]] : reshape([df[r, n] for n in names], size(template)))
+            for r in 1:nrow(df)
+    )
+end
+
+function _checked_re_value(re::Symbol, level, v, template, dist)
     ok = template isa Number ? v isa Real :
         (v isa AbstractArray{<:Real} && size(v) == size(template))
     ok || error(
@@ -410,6 +436,14 @@ function _checked_re_value(re::Symbol, level, v, template)
             ", got $(repr(v))."
     )
     all(isfinite, v) || error("random_effects: $(re) at level $(repr(level)) must be finite, got $(v).")
+    # A value of probability 0 under the model (#576); distributions without an
+    # `insupport` method (e.g. NormalizingPlanarFlow) are not checked.
+    ok = try
+        insupport(dist, v)
+    catch err
+        err isa MethodError ? true : rethrow()
+    end
+    ok || throw(ArgumentError("random_effects: $(re) at level $(repr(level)) is $(v), outside the support of its distribution $(dist)."))
     return float.(v)
 end
 
@@ -501,7 +535,7 @@ are left unchanged.
 # Keyword Arguments
 - `rng::AbstractRNG = Random.default_rng()`: random-number generator.
 - `replace_missings::Bool = false`: if `true`, fill `missing` observation entries with
-  simulated values; otherwise leave them as `missing`. For multivariate HMM outcomes this
+  simulated values; otherwise leave them as `missing`. For vector-valued outcomes this
   also applies to the missing components of a partially observed vector.
 - `serialization::SciMLBase.EnsembleAlgorithm = EnsembleSerial()`: parallelisation
   strategy (e.g. `EnsembleThreads()`). The `serialization` stored in the `DataModel` is
@@ -512,8 +546,11 @@ are left unchanged.
   Either a `DataFrame` holding each random effect's grouping column and its attached
   columns, such as the output of an earlier `simulate_data` call, or a `NamedTuple` keyed
   by random-effect name and then group level, as `constants_re` in `fit_model`
-  (`(; η = (; A = 0.1, B = -0.2))`; a `Dict` for non-`Symbol` levels). Every random effect
-  and every level in `dm` needs a finite value of the declared shape; anything else throws.
+  (`(; η = (; A = 0.1, B = -0.2))`; a `Dict` for non-`Symbol` levels). An entry of that
+  `NamedTuple` may also be a `DataFrame` with one row per level, so the output of
+  [`get_random_effects`](@ref) can be passed directly. Every random effect and every level
+  in `dm` needs a finite value of the declared shape inside the support of its
+  distribution; anything else throws (an `ArgumentError` for a value outside the support).
   The random effects are still drawn and discarded, so the observation draws equal those of
   the call without `random_effects` and the same `rng` seed.
 - `noise::Bool = true`: if `false`, each observation is the mean of its observation
@@ -544,9 +581,10 @@ function simulate_data(
     orig_types = _widen_sim_cols!(df, get_obs_cols(dm))
     _WARNED_FAILED_SOLVE[] = false
 
-    re_samples = _sample_random_effects(dm, rng, θ)
+    re_dists = random_effects === nothing ? nothing : Dict{Symbol, Vector{Any}}()
+    re_samples = _sample_random_effects(dm, rng, θ; level_dists = re_dists)
     random_effects === nothing ||
-        (re_samples = _supplied_random_effects(dm, random_effects, re_samples))
+        (re_samples = _supplied_random_effects(dm, random_effects, re_samples, re_dists))
     _attach_random_effects!(df, dm, re_samples)
 
     # One child stream per individual, so seeded output does not depend on the

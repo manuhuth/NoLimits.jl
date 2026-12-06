@@ -1,6 +1,6 @@
 export ContinuousTimeDiscreteStatesHMM
 
-using Distributions, ExponentialAction, Random
+using Distributions, Random
 import Distributions: pdf, logpdf, rand, mean, var, median, quantile, cdf, params
 import ForwardDiff
 

@@ -147,6 +147,27 @@ end
         D(x1) ~ -a * x1
         s1(t) = s1(t) + 1
     end
+    # Block-local statements in a right-hand side get a clear error (#549).
+    @test_throws "Local assignments, loops and function definitions are not supported" @eval @DifferentialEquation begin
+        D(x1) ~ begin
+            w = a + 0.2
+            -w * x1
+        end
+    end
+    @test_throws "Local assignments, loops and function definitions are not supported" @eval @DifferentialEquation begin
+        D(x1) ~ -a * x1
+        s1(t) = (
+            acc = 0.0; for k in 1:2
+                acc += k
+            end; acc
+        )
+    end
+    # Generator specs are not local statements.
+    @test @eval(
+        @DifferentialEquation begin
+            D(x1) ~ -sum(v for v in (a, 1.0)) * x1
+        end
+    ) isa DifferentialEquation
 end
 
 @testset "DifferentialEquation edge cases" begin

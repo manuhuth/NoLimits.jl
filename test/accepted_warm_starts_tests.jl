@@ -287,6 +287,58 @@ end
                 aws && NoLimits._commit_warm!(cache)
                 @test -obj(θn) ≈ vLn rtol = 1.0e-8
             end
+
+            # FOCEI: its curvature is positive definite at the saddle. With the site effects
+            # held at 0, η = 0 stays exactly stationary, the warm solve returns at its start
+            # and gets the exact-Hessian check; it gave a finite wrong value. Laplace alike.
+            cre = (; ηs = (; A = 0.0, B = 0.0))
+            _, binfos_c, cc_c = NoLimits._build_re_batch_infos(dm_n, cre)
+            for (Mc, hmode) in (
+                    (NoLimits.Laplace(), NoLimits._ExactHess()),
+                    (NoLimits.FOCEI(), NoLimits._FOCEIHess(true)),
+                )
+                inner_m = NoLimits._resolve_inner_options(Mc.inner, dm_n)
+                kw_m = (;
+                    inner = inner_m, hessian = Mc.hessian, cache_opts = Mc.cache, hmode = hmode,
+                    multistart = NoLimits._resolve_multistart_options(Mc.multistart, inner_m),
+                    rng = Random.Xoshiro(1), serialization = SciMLBase.EnsembleSerial(),
+                )
+                new_cache() = NoLimits._init_laplace_eval_cache(length(binfos_c), Float64)
+                obj_c(θ, cache) = NoLimits._laplace_objective_only(
+                    dm_n, binfos_c, θ, cc_c, llc, cache; kw_m...
+                )
+                cold = obj_c(θn, new_cache())
+                cache = new_cache()
+                obj_c(θa, cache)
+                @test all(b -> all(iszero, b), cache.bstar_cache.b_star)
+                @test isfinite(cold)
+                @test obj_c(θn, cache) ≈ cold rtol = 1.0e-8
+                @test !all(b -> all(iszero, b), cache.bstar_cache.b_star)
+            end
+
+            # safety net after the final cold re-solve
+            @test !NoLimits._warn_warm_cold_gap(10.0, 10.0 + 1.0e-6, dm_n, "FOCEI")
+            @test !NoLimits._warn_warm_cold_gap(NaN, 10.0, dm_n, "FOCEI")
+            @test (@test_logs (:warn, r"modes the optimizer tracked") NoLimits._warn_warm_cold_gap(14.0, 10.0, dm_n, "FOCEI"))
+
+            # singular-surface check: at c = σ²/(2 Σ y) individual 3 (Σ y = 5) has -H = 0
+            # at η = 0, where its mode splits; at c = 0.005 every -H is positive. Dense batches
+            # (site effects held) and block-arrow batches (site A holds individuals 1-3).
+            for (bis, ccs, who) in ((binfos_c, cc_c, r"\(ID: 3\)"), (binfos, cc, r"\(ID: 1, 2, 3\)")),
+                    (c, singular) in ((0.005, false), (0.3^2 / (2 * 5.0), true))
+                θs = ComponentArray(μ = 0.0, c = c, ωs = 0.4, σ = 0.3)
+                cache = NoLimits._init_laplace_eval_cache(length(bis), Float64)
+                NoLimits._laplace_objective_only(dm_n, bis, θs, ccs, llc, cache; kw...)
+                @test any(bi -> NoLimits._ba_get(cache, bi, bis[bi]) !== nothing, eachindex(bis)) ==
+                    (bis === binfos)
+                foreach(b -> fill!(b, 0.0), cache.bstar_cache.b_star)
+                chk() = NoLimits._warn_singular_modes(cache, dm_n, bis, θs, ccs, llc, "Laplace")
+                if singular
+                    @test (@test_logs (:warn, who) chk())
+                else
+                    @test !(@test_logs chk())
+                end
+            end
         end
     end
 

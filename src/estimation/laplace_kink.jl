@@ -218,3 +218,43 @@ function _kink_detect!(
     memo !== nothing && (memo[bi] = code)
     return ks
 end
+
+# Modes at the kink of a `Distributions.Laplace` random-effect distribution (#595). log f has
+# a slope jump of 2/scale there, which the Laplace and Gauss-Hermite expansions at the mode
+# ignore: their value grows like -log(scale) per such level as the scale goes to 0, and the
+# gradient drops the dependence of the mode on the location. Detected and reported only.
+# ponytail: detection only; the split integral (one half-line per side) is the follow-up.
+const _RE_KINK_TOL = 1.0e-6
+function _re_kink_possible(dm::DataModel)
+    types = values(get_re_types(get_random(get_model(dm))))
+    return any(s -> s === :Laplace || s === :unknown, types)
+end
+
+function _re_kink_pinned(dm::DataModel, info::REBatchInfo, θ::ComponentArray, b, cache::_LLCache)
+    (get_n_b(info) == 0 || length(b) != get_n_b(info)) && return false
+    tctx = _safe_theta_ctx(dm, info, _laplace_floatize(θ), cache)
+    tctx === nothing && return false
+    hit = Ref(false)
+    _edge_foreach_coord(dm, info, tctx.dists) do j, _, d
+        if d isa Distributions.Laplace
+            μ = Distributions.location(d)
+            abs(Float64(_laplace_value(b[j])) - μ) <= _RE_KINK_TOL * max(1.0, abs(μ)) && (hit[] = true)
+        end
+        return nothing
+    end
+    return hit[]
+end
+
+# Number of batches with a mode at such a kink; 0 without a Laplace random effect.
+function _re_kink_count(dm::DataModel, infos, θ::ComponentArray, bstars, cache)
+    _re_kink_possible(dm) || return 0
+    c = cache isa AbstractVector ? cache[1] : cache
+    return count(bi -> _re_kink_pinned(dm, infos[bi], θ, bstars[bi], c), eachindex(infos))
+end
+
+# Warns when `n` > 0 and returns whether it did.
+function _warn_re_kink(label::AbstractString, n::Integer; fit::Bool = false)
+    n > 0 || return false
+    @warn "$(label): the empirical Bayes modes of $(n) batch$(n == 1 ? "" : "es") lie at the location of a `Distributions.Laplace` random-effect distribution, where its log density has a kink. The Laplace, FOCEI and Gauss-Hermite approximations assume a smooth log density at the mode and do not hold there: their value exceeds the marginal likelihood by an amount that grows without bound as the Laplace scale goes to 0, and their gradient is wrong. SAEM, MCEM and MCMC do not use these approximations.$(fit ? " The fit is marked as not converged." : "")"
+    return true
+end

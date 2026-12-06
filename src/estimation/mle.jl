@@ -23,7 +23,10 @@ Maximum Likelihood Estimation for models without random effects.
   wraps an Optim.jl optimizer in `Optim.Fminbox`; `maxiters`, `reltol` and `abstol` then
   act on the outer barrier rounds, not on the inner iterations.
 - `adtype`: automatic-differentiation backend. Defaults to `AutoForwardDiff()`. With
-  Enzyme loaded, `AutoEnzyme()` works (runtime activity is switched on for you). Any
+  Enzyme loaded, `AutoEnzyme()` works (runtime activity is switched on for you), except
+  for an estimated parameter of an Archimedean copula (for example `ClaytonCopula`,
+  `FrankCopula`, `GumbelCopula` or `JoeCopula`): Enzyme cannot differentiate the Copulas.jl
+  constructor, so such models need the default ForwardDiff backend. Any
   `adtype` other than ForwardDiff or FiniteDiff evaluates the objective serially, whatever
   `serialization` is.
 - `lb`: lower bounds on the transformed parameter scale, or `nothing` to use the

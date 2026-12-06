@@ -292,8 +292,15 @@ end
 # coordinates z, the transformed scale of the optimisers (#532). The matrix prior `prior`
 # is restricted to the structured set S = {Σ(z)}: density log p(Σ(z)) + ½ log det(JᵀJ)
 # in z (J = ∂vech Σ/∂z), i.e. p normalised over S with respect to its surface measure.
-# Turing samples z from `base` = N(z0, I) and the difference to the restricted density is
-# added with `@addlogprob!`, so the target is exact and `MH()` proposals stay valid.
+# Turing samples z from `base` and the difference to the restricted density is added with
+# `@addlogprob!`, so the target is exact and `MH()` proposals stay valid.
+#
+# Σ(z) is periodic in the rotation coefficients, so on all of R^d the density is not
+# integrable (#561). The rotation of each block is restricted to a domain on which every
+# Σ in S has the same finite number of preimages: a 2x2 block's coefficient to an interval
+# of length π around its start (a bounded `base` component, which Turing links), the
+# generator of a larger block to spectral norm at most π (`_liepsd_in_domain`, -Inf
+# outside). Eigenvalue coordinates keep the base N(z0_k, 1).
 struct _StructuredLiePrior{D, B}
     prior::D
     layout::LiePSDLayout
@@ -309,7 +316,48 @@ function _liepsd_log_volume(z::AbstractVector, layout::LiePSDLayout)
     return logdet(C) / 2
 end
 
+# Block size of each free coordinate's block for rotation coordinates, 0 for eigenvalues.
+function _liepsd_rotation_block_sizes(layout::LiePSDLayout)
+    pairs = _lie_pairs(layout.n)
+    return [
+        idx <= layout.n ? 0 : count(==(layout.blocks[pairs[idx - layout.n][1]]), layout.blocks)
+            for idx in layout.free_idx
+    ]
+end
+
+# Generators of blocks with 3 or more dimensions have spectral norm at most π. The 2x2
+# blocks are bounded by `base`.
+function _liepsd_in_domain(z::AbstractVector, layout::LiePSDLayout)
+    n = layout.n
+    pairs = _lie_pairs(n)
+    for b in unique(layout.blocks)
+        dims = findall(==(b), layout.blocks)
+        length(dims) >= 3 || continue
+        A = zeros(Float64, n, n)
+        for (k, idx) in enumerate(layout.free_idx)
+            idx > n || continue
+            i, j = pairs[idx - n]
+            layout.blocks[i] == b || continue
+            A[i, j] = _primal(z[k])
+            A[j, i] = -A[i, j]
+        end
+        opnorm(A[dims, dims]) <= π || return false
+    end
+    return true
+end
+
+function _structured_lie_base(layout::LiePSDLayout, z0::AbstractVector)
+    sizes = _liepsd_rotation_block_sizes(layout)
+    return product_distribution(
+        Union{Normal{Float64}, Uniform{Float64}}[
+            sizes[k] == 2 ? Uniform(z0[k] - π / 2, z0[k] + π / 2) : Normal(z0[k], 1.0)
+                for k in eachindex(z0)
+        ]
+    )
+end
+
 function _structured_lie_logprior(p::_StructuredLiePrior, z::AbstractVector)
+    _liepsd_in_domain(z, p.layout) || return convert(float(eltype(z)), -Inf)
     Σ = _liepsd_inverse_layout(z, p.layout)
     lp = logpdf(p.prior, Σ)
     isfinite(lp) || return lp
@@ -327,7 +375,7 @@ function _turing_priors(fe::FixedEffects, free_names)
         spec = spec_map[n]
         (spec.kind === :lie && spec.lie !== nothing && pr isa MatrixDistribution) || return pr
         z0 = collect(Float64, getproperty(θ0_t, n))
-        return _StructuredLiePrior(pr, spec.lie, MvNormal(z0, Diagonal(ones(length(z0)))), n)
+        return _StructuredLiePrior(pr, spec.lie, _structured_lie_base(spec.lie, z0), n)
     end
     return NamedTuple{Tuple(free_names)}(vals)
 end
@@ -338,7 +386,9 @@ _mcmc_sampling_dist(p) = p
 _mcmc_sampling_dist(p::_StructuredLiePrior) = p.base
 _mcmc_prior_correction(p, x) = false
 function _mcmc_prior_correction(p::_StructuredLiePrior, z)
-    return _structured_lie_logprior(p, z) - logpdf(p.base, z)
+    lb = logpdf(p.base, z)
+    isfinite(lb) || return lb  # outside the rotation domain: -Inf, not Inf - Inf
+    return _structured_lie_logprior(p, z) - lb
 end
 _mcmc_prior_corrections(priors::NamedTuple, vals::Tuple) =
     sum(map(_mcmc_prior_correction, values(priors), vals); init = false)
@@ -346,7 +396,14 @@ _mcmc_natural_value(p, x) = x
 _mcmc_natural_value(p::_StructuredLiePrior, z) = _liepsd_inverse_layout(z, p.layout)
 # A natural-scale start value as the sampled variable (free coordinates for structured Lie).
 _mcmc_sampling_value(p, v) = v
-_mcmc_sampling_value(p::_StructuredLiePrior, Σ) = _liepsd_forward_layout(Σ, p.layout)
+function _mcmc_sampling_value(p::_StructuredLiePrior, Σ)
+    z = _liepsd_forward_layout(Σ, p.layout)
+    # Σ is unchanged by a shift of a 2x2 rotation coefficient by π: move it into the domain.
+    for (k, d) in enumerate(p.base.v)
+        d isa Uniform && (z[k] = mean(d) + rem(z[k] - mean(d), π, RoundNearest))
+    end
+    return z
+end
 
 """
     VI(; turing_kwargs=NamedTuple()) <: FittingMethod
@@ -362,6 +419,12 @@ NoLimits-managed keys:
 - `adtype` (default: `Turing.AutoForwardDiff()`)
 - `progress` / `show_progress` (default: `false`)
 - `convergence_window`, `convergence_rtol`, `convergence_atol` (NoLimits convergence rule)
+
+The convergence flag is `true` when the run stops before `max_iter`, or when the ELBO trace
+is stationary over the last `convergence_window` iterations (defaults `20`,
+`convergence_rtol = 0`, `convergence_atol = 1e-6`). It certifies ELBO stationarity only,
+not that the variational distribution is close to its optimum: the ELBO changes little
+with the scale of the variational distribution.
 
 !!! note
     VI is not supported for models with random effects. Use `MCMC` for full Bayesian

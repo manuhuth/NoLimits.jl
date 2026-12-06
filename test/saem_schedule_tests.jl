@@ -9,7 +9,10 @@ using Turing
 
 @testset "SA schedule: _saem_gamma_schedule robbins_monro" begin
     # maxiters=2, sa_burnin_iters=0, t0=5 (t0 > maxiters, so only stabilization phase runs)
-    opts = NoLimits.SAEM(; louis_draws = 50, sa_burnin_iters = 0, t0 = 5, kappa = 0.65, maxiters = 2).saem
+    # an explicit t0 that leaves no decreasing-step phase warns (#581); the default t0 does not
+    opts = (@test_logs (:warn, r"no decreasing-step phase") NoLimits.SAEM(; louis_draws = 50, sa_burnin_iters = 0, t0 = 5, kappa = 0.65, maxiters = 2)).saem
+    @test_logs NoLimits.SAEM(; louis_draws = 50, sa_burnin_iters = 0, t0 = 5, maxiters = 7)
+    @test_logs NoLimits.SAEM(; louis_draws = 50, maxiters = 10)
 
     @test opts.sa_schedule === :robbins_monro
 
@@ -264,6 +267,24 @@ end
     @test NoLimits.get_converged(res) === true
     @test length(conv.gamma) < 30
     @test :terminal ∉ conv.schedule_phase
+end
+
+@testset "SA schedule: γ = 0 before the last iteration cannot report convergence (#581)" begin
+    # the final iteration still counts, so a streak needs more than one iteration here
+    dm = _sched_dm()
+    res = fit_model(
+        dm,
+        NoLimits.SAEM(;
+            louis_draws = 50, sampler = MH(),
+            turing_kwargs = (n_samples = 2, n_adapt = 2, progress = false),
+            maxiters = 30, convergence_window = 4, consecutive_params = 2,
+            sa_schedule = :custom, sa_schedule_fn = (i, _) -> i <= 3 ? 1.0 : 0.0,
+            progress = false
+        );
+        rng = MersenneTwister(7)
+    )
+    @test NoLimits.get_converged(res) === false
+    @test length(NoLimits.get_diagnostics(res).convergence.gamma) == 30
 end
 
 @testset "SA schedule: γ = 0 skips the M-step and keeps θ" begin

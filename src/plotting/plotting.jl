@@ -123,6 +123,14 @@ function _check_unit_interval(v, name::AbstractString)
     return nothing
 end
 
+# Sorted percentiles for VPC bands and MCMC quantile bands; duplicates are rejected (#545).
+function _sorted_percent_levels(v, name::AbstractString)
+    q = sort(Float64.(collect(v)))
+    (length(q) >= 2 && allunique(q) && all(0 .<= q .<= 100)) ||
+        error("$(name) must be at least two distinct values in [0,100]; got $(v).")
+    return q
+end
+
 # Smallest default share of `base_subplot_width/height` a panel gets: the MAX_FIGURE_*
 # caps must not squeeze many rows/columns into unreadable strips (e.g. 50 individuals at
 # `ncols = 1` gave 2400 / 50 = 48 px per panel including its title).
@@ -488,7 +496,7 @@ function _solve_dense_individual(
     # A parameter-dependent formula time (`x(t + τ)`) past the span end would raise a
     # DomainError on the dense grid; solve up to the end it needs instead (#533).
     _needs_offset_probe(get_model(dm)) || return sol, compiled
-    acc = _sol_accessors_with_crossings(get_model(dm), sol, compiled, θ, η_ind, get_const_cov(ind))
+    acc = _sol_accessors_with_crossings(get_model(dm), sol, compiled, θ, η_ind, get_const_cov(ind); tend = last(get_tspan(ind)))
     t1 = _formula_offset_end(dm, ind, θ, η_ind, acc)
     t1 === nothing && return sol, compiled
     tspan = promote(first(get_tspan(ind)), t1)
@@ -572,7 +580,7 @@ function _sol_accessors_from_cached(dm::DataModel, ind::Individual, sol, θ, η_
         )
     )
     return _sol_accessors_with_crossings(
-        get_model(dm), sol, compiled, θ, η_ind, get_const_cov(ind)
+        get_model(dm), sol, compiled, θ, η_ind, get_const_cov(ind); tend = last(get_tspan(ind))
     )
 end
 
@@ -580,12 +588,13 @@ function _mcmc_param_means(
         chain::Chains;
         n_adapt::Int = 0,
         max_draws::Int = typemax(Int),
-        rng::AbstractRNG = _default_rng()
+        rng::AbstractRNG = _default_rng(),
+        draw_idxs = nothing
     )
     max_draws >= 1 || error("max_draws must be >= 1.")
     names_all = _chain_param_names(chain)
     vals = _chain_array3(chain)
-    draw_idxs = _mcmc_draw_indices(chain, n_adapt, max_draws, rng)
+    draw_idxs === nothing && (draw_idxs = _mcmc_draw_indices(chain, n_adapt, max_draws, rng))
     isempty(draw_idxs) && error("No MCMC draws available after warmup.")
     means = zeros(Float64, length(names_all))
     for (it, c) in draw_idxs
@@ -628,6 +637,29 @@ function _structured_lie_from_coords(spec::TransformSpec, name::Symbol, lookup)
         z[k] = v
     end
     return _liepsd_inverse_layout(z, spec.lie)
+end
+
+# Posterior mean of each structured RealLiePSDMatrix block: the mean of the matrices Σ(z_i)
+# over the draws (#561), mapped back into the structured set when eigenvalues are pinned.
+# Σ at the mean of z is not a posterior mean. `col(key)` is the column of coordinate `key`
+# (or `nothing`), `row(i)` is draw i; names in `skip` and blocks whose coordinates are
+# absent (a chain saved before #532) are left out.
+function _structured_lie_means(dm::DataModel, col, row, n::Int, skip::NamedTuple)
+    fe = get_fixed(get_model(dm))
+    spec_map = _spec_map(fe)
+    out = Pair{Symbol, Any}[]
+    for name in get_names(fe)
+        spec = spec_map[name]
+        lay = spec.lie
+        (spec.kind === :lie && lay !== nothing && !haskey(skip, name)) || continue
+        cols = [_lookup_coord(col, string(name, "[", k, "]")) for k in eachindex(lay.free_idx)]
+        any(isnothing, cols) && continue
+        Σ = sum(i -> _liepsd_inverse_layout(Float64.(row(i)[Int.(cols)]), lay), 1:n) ./ n
+        any(<=(lay.n), lay.fixed_idx) &&
+            (Σ = _liepsd_inverse_layout(_liepsd_forward_layout(Σ, lay), lay))
+        push!(out, name => Σ)
+    end
+    return NamedTuple(out)
 end
 
 # Reconstruct a fixed-effect ComponentArray coordinate-by-coordinate. `lookup(key)`
@@ -724,11 +756,19 @@ function _mcmc_fixed_means(
     )
     chain = get_chain(res)
     n_adapt = _mcmc_warmup(res)
-    means = _mcmc_param_means(chain; n_adapt = n_adapt, max_draws = max_draws, rng = rng)
+    max_draws >= 1 || error("max_draws must be >= 1.")
+    draw_idxs = _mcmc_draw_indices(chain, n_adapt, max_draws, rng)
+    means = _mcmc_param_means(chain; draw_idxs = draw_idxs)
+    vals = _chain_array3(chain)
+    col_of = _mcmc_param_index_map(chain)
+    lie = _structured_lie_means(
+        dm, key -> get(col_of, Symbol(key), nothing),
+        i -> view(vals, draw_idxs[i][1], :, draw_idxs[i][2]), length(draw_idxs), overrides
+    )
     θ = _coordwise_fixed_from_means(
         dm, "MCMC chain",
         key -> (sym = Symbol(key); haskey(means, sym) ? means[sym] : nothing);
-        overrides = overrides
+        overrides = merge(lie, overrides)
     )
     return θ, chain
 end
@@ -745,9 +785,9 @@ function _vi_param_means(
     names = raw.names
     means = vec(mean(draws; dims = 1))
     return Dict{Symbol, Float64}(
-        (Symbol(string(names[i])) => Float64(means[i]))
+            (Symbol(string(names[i])) => Float64(means[i]))
             for i in eachindex(names)
-    )
+        ), raw
 end
 
 function _vi_fixed_means(
@@ -757,11 +797,16 @@ function _vi_fixed_means(
         rng::AbstractRNG = _default_rng(),
         overrides::NamedTuple = NamedTuple()
     )
-    means = _vi_param_means(res; max_draws = max_draws, rng = rng)
+    means, raw = _vi_param_means(res; max_draws = max_draws, rng = rng)
+    col_of = Dict(Symbol(string(n)) => i for (i, n) in enumerate(raw.names))
+    lie = _structured_lie_means(
+        dm, key -> get(col_of, Symbol(key), nothing),
+        i -> view(raw.draws, i, :), size(raw.draws, 1), overrides
+    )
     θ = _coordwise_fixed_from_means(
         dm, "VI posterior",
         key -> (sym = Symbol(key); haskey(means, sym) ? means[sym] : nothing);
-        overrides = overrides
+        overrides = merge(lie, overrides)
     )
     return θ, nothing
 end
@@ -1459,7 +1504,7 @@ function _fill_plot_cache(
             rowwise_re = _needs_rowwise_random_effects(dm, i; obs_only = true)
             sol_accessors = get_de(get_model(dm)) === nothing ? nothing :
                 _sol_accessors_with_crossings(
-                    get_model(dm), sols[i], compiled_cache[i], θ, η_ind, get_const_cov(ind)
+                    get_model(dm), sols[i], compiled_cache[i], θ, η_ind, get_const_cov(ind); tend = last(get_tspan(ind))
                 )
             dists_i = Vector{NamedTuple}(undef, length(obs_rows))
             hmm_priors = Dict{Symbol, Any}()

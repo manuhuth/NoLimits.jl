@@ -68,6 +68,8 @@ The proposal space is adjusted per distribution family:
 
 Adaptation state persists across SAEM iterations via the warm-start mechanism.
 
+Each recorded draw is the chain state after one update, a single Metropolis-within-Gibbs step over the levels of the batch, without thinning. An SAEM E-step records `mcmc_steps` (80 by default) such updates; an MCEM E-step applies its `thin` setting to them. [`sample_random_effects`](@ref) also records one update per draw, so consecutive draws are autocorrelated and more draws are needed than with `SaemixMH` for the same accuracy.
+
 ```julia
 res = fit_model(dm, SAEM(sampler=AdaptiveNoLimitsMH()))
 ```
@@ -104,7 +106,7 @@ Both the E-step sampler and the M-step Q function see the shrunken SD at each it
 
 Annealing is useful when:
 
-- A random effect is suspected to be negligible and you want to assess the impact of removing it without refitting from scratch.
+- A random effect is suspected to be negligible and you want to assess the impact of removing it before refitting the reduced model.
 - You want to run an early exploration phase with tight RE priors, then let the priors relax (by using a second fit without annealing).
 - A model has identifiability issues in early iterations and annealing an RE stabilizes the trajectory before the final convergence phase.
 
@@ -137,6 +139,13 @@ The three built-in schedules all start from the initial SD (`sd0`). `:exponentia
 | `:exponential` | exponential decay | default; reaches `anneal_min_sd` smoothly and quickly |
 | `:linear` | straight-line decay | simple; slower initial shrinkage than exponential |
 | `:gamma` | SA-gain-coupled decay | ties annealing speed to the main SA schedule (`t0`, `kappa`) |
+
+### Uncertainty Quantification of Annealed Fits
+
+An annealed fit with the `:exponential` or `:linear` schedule represents the collapsed model, in which each annealed random effect is replaced by its mean: its EB modes, `sample_random_effects` and `get_marginal_likelihood` refer to that model. Two limitations follow, and for final estimates and their uncertainty quantification the collapsed model should be refitted, with each annealed random effect replaced by a fixed effect for its mean.
+
+- The mean of an annealed random effect is updated only through the mean of its draws. Once the annealed prior SD falls below the posterior SD of the effect, the draws stay close to the current mean and the update barely moves it. With the default `t0 = maxiters ÷ 2` and the `:exponential` schedule this happens during the γ = 1 phase, so the mean keeps the Monte Carlo error of a single iterate, about 0.2 standard errors in two examples, which does not decrease with `maxiters`. With the `:linear` schedule the collapse falls into the decreasing-step phase, and the mean showed a small systematic shift instead (about 0.2 standard errors in one example). The other parameters are not affected.
+- No Louis information is stored, and `compute_uq(res; method = :wald)` falls back to the marginal Hessian of the declared model, in which the annealed random effects keep their declared prior, with a warning (no warning is given with `louis = false` or `MiniBatch`, where no Louis information is computed in any case). The standard error of an annealed mean is then that of the declared model, several times larger than that of the collapsed model in the examples. The profile and MCMC-refit backends also use the declared model.
 
 ### Interaction with Built-in Statistics
 

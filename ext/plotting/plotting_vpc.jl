@@ -70,7 +70,7 @@ simulated probability `P(Y=1)` (Bernoulli) or PMF instead of percentile lines.
 # Keyword Arguments
 - `dm::Union{Nothing, DataModel} = nothing`: data model (inferred from `res` by default).
 - `n_simulations::Int = 100`: number of simulated datasets for the VPC envelopes.
-- `percentiles::Vector = [5, 50, 95]`: percentiles to display (in [0, 100], at least two);
+- `percentiles::Vector = [5, 50, 95]`: percentiles to display (distinct values in [0, 100], at least two);
   see above for the line styles and legend entries.
 - `show_obs_points::Bool = true`: overlay observed data points.
 - `show_obs_percentiles::Bool = true`: overlay observed percentile lines.
@@ -149,9 +149,7 @@ function plot_vpc(
     rng = Random.MersenneTwister(seed)
     obs_names = get_formulas_meta(get_formulas(model)).obs_names
     observables === nothing && (observables = obs_names)
-    percentiles = sort(Float64.(collect(percentiles)))
-    (length(percentiles) >= 2 && all(0 .<= percentiles .<= 100)) ||
-        error("percentiles must be in [0,100] with length >= 2.")
+    percentiles = _sorted_percent_levels(percentiles, "percentiles")
 
     is_mcmc = _is_posterior_draw_fit(res)
     if is_mcmc

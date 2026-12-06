@@ -302,6 +302,36 @@ end
         @test f(v0) ≈ ll_an(v0) rtol = 1.0e-7
         @test ForwardDiff.gradient(f, v0) ≈ g_an rtol = 1.0e-6
         @test ForwardDiff.derivative(τ -> f([0.5, τ, 0.2]), 0.3) ≈ g_an[2] rtol = 1.0e-6
+        # Rows where `y` is missing are not scored (#567): there a parameter time outside
+        # the span is clamped (t = 0, 0.2 before the start; t = 6 after the end with a lead),
+        # as a known time is (#512). On an observed row it still scores -Inf.
+        df_m = DataFrame(
+            ID = 1, t = [0.0, 0.2, tt..., 6.0], y = Union{Missing, Float64}[missing, missing, yy..., missing]
+        )
+        dm_m = DataModel(m, df_m; primary_id = :ID, time_col = :t)
+        f_m = v -> NoLimits.loglikelihood(dm_m, ComponentArray(v, getaxes(θl)), ComponentArray())
+        @test f_m(v0) ≈ ll_an(v0) rtol = 1.0e-7
+        @test ForwardDiff.gradient(f_m, v0) ≈ g_an rtol = 1.0e-6
+        @test f_m([0.5, -0.5, 0.2]) ≈ ll_an([0.5, -0.5, 0.2]) rtol = 1.0e-7
+        @test f_m([0.5, 0.6, 0.2]) == -Inf
+        sim_m = simulate_data(dm_m; replace_missings = true, noise = false)
+        @test sim_m.y[1:2] == [5.0, 5.0]
+        @test sim_m.y[end] ≈ 5.0 * exp(-0.5 * 5.7) rtol = 1.0e-6
+        # Enzyme reverse mode is refused for parameter times on the numerical path, where its
+        # gradient is biased; the whole closed form has no interpolant (#568).
+        ad_enz = NoLimits.Optimization.AutoEnzyme()
+        if cf === :off
+            @test_throws "x1(t - τ)" NoLimits._check_enzyme_param_times(dm_lag, (; adtype = ad_enz))
+            @test_throws "parameter-dependent time" fit_model(dm_lag, MLE(; adtype = ad_enz))
+            @test_throws "parameter-dependent time" fit_model(
+                Multistart(; n_draws_requested = 2, n_draws_used = 2), dm_lag, MLE(; adtype = ad_enz)
+            )
+        else
+            @test NoLimits._check_enzyme_param_times(dm_lag, (; adtype = ad_enz)) === nothing
+        end
+        r_m = get_residuals(dm_m; residuals = [:raw])
+        @test r_m.fitted[r_m.time .<= 0.2] == [5.0, 5.0]
+        @test r_m.fitted[r_m.time .== 2.0] ≈ [5.0 * exp(-0.5 * 1.7)] rtol = 1.0e-6
         # The dense plotting grid starts at t0 = 0, before t0 + τ: there the lagged time is
         # clamped to the start and the curve reads the initial state.
         curve = NoLimits._fit_curve_from_cache(
@@ -627,8 +657,8 @@ end
     @test err_nan isa ErrorException
     @test occursin("Column Age contains the non-finite value", err_nan.msg)
 
-    # A repeated row time NaN-poisons the CubicSpline interpolant over its whole
-    # support, so it is rejected at construction naming the covariate (#309).
+    # CubicSpline is built on the distinct row times; rows at one time must agree on the
+    # covariate value (#309, #543).
     df_dup = copy(df)
     df_dup.t = [0.0, 0.5, 0.5, 0.0, 0.5, 1.0]
     err_dup = try
@@ -638,8 +668,16 @@ end
         e
     end
     @test err_dup isa ErrorException
-    @test occursin("repeated time", err_dup.msg)
+    @test occursin("values 0.45 and 0.6 at time 0.5", err_dup.msg)
     @test occursin("Dynamic covariate w", err_dup.msg)
+
+    # Equal values at a repeated time (e.g. a dose and an observation row) are accepted.
+    df_rep = allowmissing(vcat(df[1:2, :], df[2:3, :], df[4:6, :]), :y)
+    df_rep.y[2] = missing
+    dm_rep = DataModel(model_saveat, df_rep; primary_id = :ID, time_col = :t)
+    w_ref = CubicSpline([0.2, 0.45, 0.6], [0.0, 0.5, 1.0])
+    w_rep = get_individual(dm_rep, 1).series.dyn.w
+    @test all(w_rep(x) ≈ w_ref(x) for x in (0.1, 0.25, 0.5, 0.75, 1.0))
 
     ind = get_individual(dm, 1)
     θ = get_θ0_untransformed(model_saveat.fixed.fixed)
