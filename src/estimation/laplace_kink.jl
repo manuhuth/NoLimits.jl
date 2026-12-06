@@ -326,8 +326,9 @@ end
 # g₊ + Jᵀν = 0 with 0 ≤ ν ≤ ω, where g₊ (g₋) is the gradient of the branch with every active
 # residual positive (negative) and Jᵀω = g₋ - g₊ (ω_k = 2 v_k / s_k). Returns
 # ‖g₊ + Jᵀ clamp(ν*, 0, ω)‖∞ with ν* the least-squares multipliers: zero exactly at a
-# stationary mode, at least the gradient component along the kink manifold otherwise.
-# `nothing` when it cannot be evaluated.
+# stationary mode, at least the gradient component along the kink manifold otherwise. The
+# rows of coordinates held on a support edge take a multiplier ≥ 0 (outward slope), those of
+# a Laplace random-effect kink any multiplier. `nothing` when it cannot be evaluated.
 function _kink_stationarity_norm(
         dm::DataModel, info::REBatchInfo, θ::ComponentArray, b,
         const_cache::REConstantsCache, cache::_LLCache, ks::_KinkSet
@@ -348,6 +349,10 @@ function _kink_stationarity_norm(
     ν = -(F \ (J * gp))
     ω = F \ (J * (gm .- gp))
     νc = clamp.(ν, 0.0, max.(ω, 0.0))
+    nk = length(ks.sel)
+    for (r, m) in enumerate(ks.em)
+        νc[nk + r] = ks.ecoords[2][m] == 0 ? ν[nk + r] : max(ν[nk + r], 0.0)
+    end
     return maximum(abs, gp .+ transpose(J) * νc)
 end
 

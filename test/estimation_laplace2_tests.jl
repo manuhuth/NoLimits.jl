@@ -418,6 +418,20 @@ const _LAPLACE_OUTCOME_EDGE_MODEL = @Model begin
     end
 end
 
+# Modes of the fit's inner solve with the edge handling on: arguments of `_ebe_grad_norms`.
+function _edge_ebe_state(dm, θ)
+    inner = NoLimits._resolve_inner_options(NoLimits.Laplace().inner, dm)
+    _, infos, cc = NoLimits._build_re_batch_infos(dm, NamedTuple())
+    llc = NoLimits.build_ll_cache(dm; force_saveat = true)
+    ebe = NoLimits._init_laplace_eval_cache(length(infos), Float64)
+    NoLimits._laplace_get_bstar!(
+        ebe, dm, infos, θ, cc, llc; optimizer = inner.optimizer, optim_kwargs = inner.kwargs,
+        adtype = inner.adtype, grad_tol = inner.grad_tol,
+        serialization = NoLimits.EnsembleSerial(), edge = true
+    )
+    return (ebe, dm, infos, θ, cc, llc), inner.grad_tol
+end
+
 @testset "Outer gradient at kink modes near a support edge (#597)" begin
     # every mode on a kink, within 1.5 SD of the edge of its truncated prior
     rng = Xoshiro(515)
@@ -444,6 +458,21 @@ end
     _, g1 = NoLimits.laplace_marginal_gradient(dm, θ)
     lm(x) = NoLimits.laplace_marginal(dm, ComponentArray(x, getaxes(θ)))
     @test collect(g1) ≈ FiniteDifferences.grad(fdm, lm, x0)[1] rtol = 1.0e-6
+    # post-fit EBE check: a bounded random effect does not switch off the kink check (#510)
+    st, tol = _edge_ebe_state(dm, θ)
+    bs = st[1].bstar_cache.b_star
+    @test st[1].edge
+    @test maximum(NoLimits._ebe_grad_norms(st...)) < 1.0e-6
+    @test_logs NoLimits._warn_ebe_grad_tol(st..., tol)
+    # a mode on another kink, away from the edge: the warning does not name the edge
+    r = df.y[df.ID .== "p1"] .- θ.μ
+    bs[1] = [maximum(r)]
+    @test NoLimits._ebe_grad_norms(st...)[1] > 1
+    @test_logs (:warn, r"treat the marginal-likelihood approximation with care\.$") NoLimits._warn_ebe_grad_tol(st..., tol)
+    # a mode left at the edge where the slope points inward: the warning names the edge
+    bs[1] = [nextfloat(0.0)]
+    @test NoLimits._ebe_grad_norms(st...)[1] > 1
+    @test_logs (:warn, r"Random effect\(s\) η have bounded support") NoLimits._warn_ebe_grad_tol(st..., tol)
 end
 
 # A bounded intercept and a free slope: a mode can be held on the edge and on a kink at once.
@@ -498,6 +527,19 @@ end
     end
     gu(x) = collect(NoLimits.objective_and_gradient(NoLimits.Laplace(), dm, ComponentArray(x, getaxes(θ)))[2])
     @test ForwardDiff.jacobian(gu, x0) ≈ FiniteDifferences.jacobian(fdm, gu, x0)[1] rtol = 1.0e-4
+    # post-fit EBE check on the held edges and the active kinks together (#510)
+    st, tol = _edge_ebe_state(dm, θ)
+    bs = st[1].bstar_cache.b_star
+    @test maximum(NoLimits._ebe_grad_norms(st...)) < 1.0e-5
+    k = findfirst(eachindex(infos)) do i
+        co = NoLimits._edge_coords(dm, infos[i], θ, bs[i], llc)
+        any(co[3]) && NoLimits._edge_kink_set(dm, infos[i], θ, bs[i], cc, llc, i, nothing, co) !== nothing
+    end
+    @test k !== nothing
+    # κ moved onto the kink of another observation, η still held on the edge
+    κs = [(y - θ.μ) / t for (y, t) in zip(df.y[df.ID .== "p$k"], df.t[df.ID .== "p$k"]) if t > 0]
+    bs[k] = [bs[k][1], κs[argmax(abs.(κs .- bs[k][2]))]]
+    @test NoLimits._ebe_grad_norms(st...)[k] > 1.0e-2
 end
 
 @testset "Hessian-based inner optimizer gets a SecondOrder adtype (#471, #587)" begin

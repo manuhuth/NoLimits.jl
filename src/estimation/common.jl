@@ -2109,11 +2109,14 @@ function _ebe_grad_norms(
             ebe_cache, bi, dm, info, θu, const_cache, ll_local, b
         )
         # a coordinate held on a support edge by an outward slope is at its mode (#525)
-        gn = ebe_cache.edge ? _edge_projected_norm(dm, info, θu, b, g, ll_local) :
-            maximum(abs, g)
-        # a mode on a kink of a Laplace outcome is judged on its active set (#510)
-        if !ebe_cache.edge && gn > 0
-            ks = _kink_detect!(ebe_cache, bi, dm, info, θu, b, const_cache, ll_local)
+        coords = ebe_cache.edge ? _edge_coords(dm, info, θu, b, ll_local) : nothing
+        gn = _edge_projected_norm(g, coords)
+        # a mode on a kink of a Laplace outcome is judged on its active set, with the held
+        # edges as further constraints (#510)
+        if gn > 0
+            ks = coords === nothing ?
+                _kink_detect!(ebe_cache, bi, dm, info, θu, b, const_cache, ll_local) :
+                _edge_kink_set(dm, info, θu, b, const_cache, ll_local, bi, ebe_cache, coords)
             kn = ks === nothing ? nothing :
                 _kink_stationarity_norm(dm, info, θu, b, const_cache, ll_local, ks)
             kn === nothing || (gn = kn)
@@ -2140,13 +2143,20 @@ function _warn_ebe_grad_tol(
     all(iszero, norms) && return nothing
     if _ebe_grad_exceeds(norms, tol)
         bounded = _bounded_support_res(dm, θu)
-        res_list = join(string.(bounded), ", ")
         # GHQuadrature centers batches with bounded REs in the transport reference space
         ghq = label == "GHQuadrature" && !isempty(bounded)
         care = ghq ? "." : "; treat the marginal-likelihood approximation with care."
-        hint = isempty(bounded) ? "" : ghq ?
-            " Random effect(s) $(res_list) have bounded support: a mode on the support edge has a non-zero gradient there. GHQuadrature places the nodes of batches with these random effects in the transport reference space, where this mode is only a starting point, so for them only the returned empirical Bayes estimates are affected, not the marginal likelihood." :
-            " Random effect(s) $(res_list) have bounded support: a mode on the support edge has a non-zero gradient there; GHQuadrature or an unbounded reparameterisation (e.g. a Normal random effect on the log scale) avoids this."
+        # the support edge is named only when a failing mode lies near it
+        near = isempty(bounded) ? bounded :
+            _edge_near_res(ebe_cache, dm, batch_infos, θu, ll_cache, findall(>(100 * tol), norms))
+        hint = isempty(near) ? "" :
+            " Random effect(s) $(join(near, ", ")) have bounded support: a mode on the support edge has a non-zero gradient there"
+        if ghq
+            isempty(hint) || (hint *= ".")
+            hint *= " GHQuadrature places the nodes of batches with the bounded random effect(s) $(join(bounded, ", ")) in the transport reference space, where this mode is only a starting point, so for them only the returned empirical Bayes estimates are affected, not the marginal likelihood."
+        elseif !isempty(hint)
+            hint *= "; GHQuadrature or an unbounded reparameterisation (e.g. a Normal random effect on the log scale) avoids this."
+        end
         @warn "$(label): the returned empirical Bayes estimates do not satisfy the EBE gradient tolerance for all batches$(care)$(hint)" max_grad = maximum(norms) grad_tol = tol
     end
     return nothing

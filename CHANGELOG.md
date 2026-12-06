@@ -85,7 +85,9 @@ This release changes the plotting API without deprecation paths:
   `Distributions.Laplace` outcome on its active kinks (#510). The gradient of the log-joint
   is not zero there, so the warning "do not satisfy the EBE gradient tolerance" and the
   final-EBE rescue multistart fired for correct modes; they now fire only for a mode that
-  is not stationary on its kinks.
+  is not stationary on its kinks. Coordinates held on a support edge are judged together
+  with the kinks, and the warning mentions the bounded support of a random effect only when
+  a failing mode lies near its support edge.
 - Batches of nested random effects whose modes lie on kinks of a `Distributions.Laplace`
   outcome take the structured per-individual gradient path of `Laplace` and `FOCEI`
   instead of the dense one (#510); on a two-level example the gradient is 3 to 24 times
