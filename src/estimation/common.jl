@@ -4508,10 +4508,11 @@ end
     return cb === nothing ? base : merge(base, (callback = cb,))
 end
 
-# A dense solve also steps onto the observation times (with the formulas' constant time
-# offsets), so states are read at saved points: Enzyme's reverse solve rule drops the
-# cotangent of the interpolation stages, which biased the gradient.
-function _ll_dense_tstops(dm::DataModel, idx::Int, ind::Individual)
+# A dense solve also steps onto the observation times and the formula times known per row
+# (constant offsets; `known`: covariate and constant-expression times), so states are read
+# at saved points: Enzyme's reverse solve rule drops the cotangent of the interpolation
+# stages, which biased the gradient.
+function _ll_dense_tstops(dm::DataModel, idx::Int, ind::Individual, known)
     model = get_model(dm)
     de = get_de(model)
     offsets, _ = get_formulas_time_offsets(
@@ -4524,7 +4525,26 @@ function _ll_dense_tstops(dm::DataModel, idx::Int, ind::Individual)
         τ = Float64(t + off)
         t0 < τ <= t1 && push!(ts, τ)
     end
+    if !isempty(known)
+        vary, dyn = get_vary(get_series(ind)), get_dyn(get_series(ind))
+        for k in eachindex(tvals)
+            vrow = _vary_row(vary, dyn, tvals, k)
+            for a in known
+                τ = _formula_time_value(a, vrow, get_const_cov(ind))
+                τ isa Real && t0 < τ <= t1 && push!(ts, Float64(τ))
+            end
+        end
+    end
     return sort!(unique!(ts))
+end
+
+# Time arguments of state/signal calls that are known per row without being a constant
+# offset of `t` (`x(t + dt)` with `dt` a covariate), see `_formula_time_queries`.
+function _ll_known_time_args(dm::DataModel)
+    model = get_model(dm)
+    de = get_de(model)
+    queries = _formula_time_queries(model, get_de_states(de), get_de_signals(de), get_covariates(model))
+    return unique!(reduce(vcat, (q[3] for q in queries); init = Any[]))
 end
 
 function _ll_build_prob_template(f!_use, u0, tspan, p_flat, cb, saveat_use, tstops)
@@ -5973,8 +5993,11 @@ function _build_ll_cache_single(
     end
     vary_cache = _build_vary_cache(dm)
     saveat_cache = _build_fit_saveat_cache(dm, force_saveat)
-    dense_tstops = (prob_templates === nothing || saveat_cache !== nothing) ? nothing :
-        [_ll_dense_tstops(dm, i, ind) for (i, ind) in enumerate(get_individuals(dm))]
+    dense_tstops = nothing
+    if prob_templates !== nothing && saveat_cache === nothing
+        known = _ll_known_time_args(dm)
+        dense_tstops = [_ll_dense_tstops(dm, i, ind, known) for (i, ind) in enumerate(get_individuals(dm))]
+    end
     event_cbs = _build_event_cache(dm)
     return _LLCache(
         get_helper_funs(get_model(dm)),

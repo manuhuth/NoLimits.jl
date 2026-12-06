@@ -1609,6 +1609,14 @@ end
         x9 = exp(-9k2) + 0.5 / k2 * (1 - exp(-4k2)) * exp(-4.5k2)
         @test simulate_data(dm3; replace_missings = true, noise = false).y1[4] ≈ x9 rtol = 1.0e-6
     end
+    # Covariate formula times inside the span are stops of the dense likelihood solve, like
+    # the observation times and the constant offsets: states are read at saved points (#568).
+    df2c = DataFrame(
+        ID = 1, t = [0.0, 1.0, 2.0, 3.0], dt = [0.15, 0.2, 0.0, 0.0],
+        y1 = [1.0, 0.7, 0.5, 0.4], y2 = Union{Missing, Float64}[missing, missing, 0.78, 0.52]
+    )
+    dm2c = DataModel(m2, df2c; primary_id = :ID, time_col = :t)
+    @test NoLimits.build_ll_cache(dm2c).dense_tstops[1] == [0.0 + 2 * 0.15, 1.0, 1.0 + 2 * 0.2, 2.0, 3.0]
     # y2 observed at t = 0.5 needs x(-0.5): still rejected, naming the outcome.
     df2_bad = DataFrame(
         ID = 1, t = [0.5, 1.0], dt = 0.0,
