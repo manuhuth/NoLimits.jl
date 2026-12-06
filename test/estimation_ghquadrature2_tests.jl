@@ -479,6 +479,8 @@ end
         logs, res = Test.collect_test_logs(() -> fit_model(dm, method; theta_0_untransformed = θs))
         @test any(l -> l.level == Base.CoreLogging.Info && occursin(kinked, string(l.message)), logs)
         @test !warned(logs)
+        # held modes count as converged in the EBE gradient check
+        @test !any(l -> occursin("EBE gradient tolerance", string(l.message)), logs)
         @test !warned(first(Test.collect_test_logs(() -> get_marginal_likelihood(res; level = 2))))
     end
 end
