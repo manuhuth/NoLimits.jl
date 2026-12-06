@@ -1404,6 +1404,33 @@ end
     @test ForwardDiff.derivative(λ -> NoLimits._fast_logpdf(Poisson(λ), 2.0), 1.5) ≈ 2 / 1.5 - 1
 end
 
+@testset "Saturated Dual probabilities score like Float64 (#593)" begin
+    # logistic(40) == 1.0 in Float64 but carries a partial; d/dx log logistic(x) = logistic(-x).
+    sat(x) = 1 / (1 + exp(-x))
+    score(d, y) = NoLimits._accum_obs_val(0.0, y, d, :y, 1)
+    ε = sat(-40.0)
+    cases = (
+        (Bernoulli, x -> (sat(x),), 1, ε),
+        (Binomial, x -> (3, sat(x)), 3, 3ε),
+        (Binomial, x -> (3, 1 - sat(x)), 0, 3ε),
+        (NegativeBinomial, x -> (2.0, sat(x)), 0, 2ε),
+        (Categorical, x -> ([sat(x), 1 - sat(x)],), 1, ε),
+        (Geometric, x -> (sat(x),), 2, nothing),
+    )
+    for (D, args, y, dexp) in cases
+        @test Distributions.params(NoLimits._outcome_dist(D, args(40.0)...)) == Distributions.params(D(args(40.0)...))
+        v64 = score(NoLimits._outcome_dist(D, args(40.0)...), y)
+        vd = score(NoLimits._outcome_dist(D, args(ForwardDiff.Dual(40.0, 1.0))...), y)
+        @test ForwardDiff.value(vd) == v64
+        if dexp !== nothing
+            @test ForwardDiff.derivative(x -> score(NoLimits._outcome_dist(D, args(x)...), y), 40.0) ≈ dexp rtol = 1.0e-8
+        end
+    end
+    # A primal value outside the support is still rejected, as for Float64.
+    @test_throws DomainError NoLimits._outcome_dist(Geometric, 1 - sat(ForwardDiff.Dual(40.0, 1.0)))
+    @test_throws DomainError Geometric(1 - sat(40.0))
+end
+
 # A dispatch-visible ensemble type: `_ensemble_nthreads` is the one place the
 # `serialization` object is dispatched on, so a spy can record that the exact object
 # passed by the caller reached the cache builder (#244).

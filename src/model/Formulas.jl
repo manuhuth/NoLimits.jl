@@ -334,6 +334,9 @@ function _formulas_rewrite_all(ex, fun_syms::Set{Symbol})
     end
 end
 
+# Built through `_outcome_dist` so a Dual probability is range-checked on its primal value.
+const _PROB_CHECKED_DISTS = (:Bernoulli, :Binomial, :Geometric, :NegativeBinomial, :Categorical)
+
 function _formulas_rewrite_calls(ex, helper_syms::Set{Symbol}, model_fun_syms::Set{Symbol})
     ex isa Expr || return ex
     if ex.head == :call
@@ -349,6 +352,15 @@ function _formulas_rewrite_calls(ex, helper_syms::Set{Symbol}, model_fun_syms::S
         elseif f isa Symbol && f in model_fun_syms
             return Expr(
                 :call, Expr(:., :model_funs, QuoteNode(f)),
+                map(
+                    arg -> _formulas_rewrite_calls(arg, helper_syms, model_fun_syms),
+                    ex.args[2:end]
+                )...
+            )
+        elseif f isa Symbol && f in _PROB_CHECKED_DISTS &&
+                !any(a -> a isa Expr && a.head in (:parameters, :kw), ex.args)
+            return Expr(
+                :call, :_outcome_dist, f,
                 map(
                     arg -> _formulas_rewrite_calls(arg, helper_syms, model_fun_syms),
                     ex.args[2:end]

@@ -5864,11 +5864,42 @@ end
     return -ly - log(σ) - 0.5 * log(2π) - 0.5 * z * z
 end
 
+# ForwardDiff orders Duals lexicographically, so p = Dual(1.0, +ε) fails `p <= 1` although
+# p = 1.0 passes: range checks on a probability compare its primal value (#593).
 @inline function _fast_logpdf(dist::Bernoulli, y)
     p = dist.p
-    (p >= 0 && p <= 1) || return -Inf
+    p0 = _primal(p)
+    (p0 >= 0 && p0 <= 1) || return -Inf
     return y == 1 ? log(p) : y == 0 ? log1p(-p) : -Inf
 end
+
+# StatsFuns' `binomlogpdf` clamps p and tests `p > 1`, which drops a saturated Dual to -Inf
+# (or its derivative to 0). Only p0 in {0, 1} is handled here; interior p keeps Distributions.
+@inline function _fast_logpdf(dist::Binomial{<:ForwardDiff.Dual}, y)
+    p = dist.p
+    p0 = _primal(p)
+    0 < p0 < 1 && return nothing
+    (p0 == 0 || p0 == 1) || return -Inf
+    n = dist.n
+    (0 <= y <= n && isinteger(y)) || return -Inf
+    return _xlogy(y, p) + _xlogy(n - y, 1 - p)
+end
+
+# Formulas build Bernoulli, Binomial, Geometric, NegativeBinomial and Categorical through
+# here (`_PROB_CHECKED_DISTS`). Float64 arguments take the plain constructor; with Duals the
+# argument check runs on the primal values (same DomainError as Float64) and is skipped on
+# the Duals, whose lexicographic order rejects a saturated p = Dual(1.0, +ε).
+@inline _outcome_dist(D, args...) = D(args...)
+@inline function _outcome_dist(
+        D::Union{Type{Bernoulli}, Type{Binomial}, Type{Geometric}, Type{NegativeBinomial}, Type{Categorical}},
+        args...
+    )
+    _any_dual(args...) || return D(args...)
+    D(map(_primal, args)...)
+    return D(args...; check_args = false)
+end
+@inline _any_dual() = false
+@inline _any_dual(a, rest...) = a isa ForwardDiff.Dual || a isa AbstractArray{<:ForwardDiff.Dual} || _any_dual(rest...)
 
 # `0 * log(0) == NaN` would score the valid boundary case Poisson(0) at y=0 as
 # impossible; xlogy fixes the limit and keeps a zero (Dual) derivative there (#249).

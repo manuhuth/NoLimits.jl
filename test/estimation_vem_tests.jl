@@ -7,6 +7,7 @@ using Random
 using OptimizationOptimJL
 using Statistics
 using ForwardDiff
+import FiniteDifferences
 using ComponentArrays
 import Optimisers
 
@@ -787,6 +788,21 @@ end
         res = fit_model(dm, NoLimits.VEM(; optim_kwargs = (; maxiters = 3)); rng = Xoshiro(1))
         @test get_result(res).notes.refine_iterations > 0
         @test isapprox(get_objective(res), -get_loglikelihood_quadrature(dm, res; level); atol = tol)
+    end
+
+    @testset "saturated success probability scores like Float64 under ForwardDiff (#593)" begin
+        # Far GHQ nodes at ω = 30 give p == 1.0 with a non-zero partial, which Bernoulli
+        # rejected for a Dual: the differentiated objective was 2.75 nats below the reported one.
+        df = DataFrame(ID = repeat(1:8, inner = 3), t = repeat(0.0:2.0, 8), y = 1)
+        dm = DataModel(m1, df; primary_id = :ID, time_col = :t)
+        th = ComponentArray(b0 = 3.0, b1 = 0.2, ω = 30.0)
+        f(x) = NoLimits.ghq_marginal(dm, ComponentArray(x, getaxes(th)); level = 7)
+        x = collect(th)
+        dr = ForwardDiff.DiffResults.GradientResult(x)
+        ForwardDiff.gradient!(dr, f, x)
+        @test ForwardDiff.DiffResults.value(dr) ≈ f(x) atol = 1.0e-6
+        g_fd = FiniteDifferences.grad(FiniteDifferences.central_fdm(5, 1), f, x)[1]
+        @test isapprox(ForwardDiff.DiffResults.gradient(dr), g_fd; rtol = 1.0e-5)
     end
 end
 
