@@ -370,11 +370,14 @@ end
 # build_re_batch_infos(dm, constants_re), so bstars[bi] pairs with infos[bi]/cc.
 function _empirical_bayes_batches(
         dm::DataModel, θ::ComponentArray;
-        constants_re::NamedTuple = NamedTuple(), ebe_options::EBEOptions = EBEOptions(),
-        rescue = nothing, ode_args::Tuple = (), ode_kwargs::NamedTuple = NamedTuple(),
+        constants_re::Union{NamedTuple, AbstractDict} = NamedTuple(),
+        ebe_options::EBEOptions = EBEOptions(), rescue = nothing, ode_args::Tuple = (),
+        ode_kwargs::Union{NamedTuple, AbstractDict} = NamedTuple(),
         serialization::SciMLBase.EnsembleAlgorithm = EnsembleThreads(),
         rng::AbstractRNG = _default_rng(), foce::Bool = false, edge::Bool = false
     )
+    constants_re = _as_namedtuple(constants_re)
+    ode_kwargs = _as_namedtuple(ode_kwargs)
     θ_re = symmetrize_psd_parameters(θ, get_fixed(get_model(dm)))
     cache = _with_foce(
         build_likelihood_cache(
@@ -897,12 +900,14 @@ end
 function sample_random_effect_draws(
         dm::DataModel, θ::ComponentArray;
         method::Symbol = :importance, sampler = nothing, n_samples::Int = 100,
-        n_adapt::Int = 50, constants_re::NamedTuple = NamedTuple(),
-        ode_args::Tuple = (), ode_kwargs::NamedTuple = NamedTuple(),
+        n_adapt::Int = 50, constants_re::Union{NamedTuple, AbstractDict} = NamedTuple(),
+        ode_args::Tuple = (), ode_kwargs::Union{NamedTuple, AbstractDict} = NamedTuple(),
         serialization::SciMLBase.EnsembleAlgorithm = EnsembleThreads(),
         ebe_options::EBEOptions = EBEOptions(), rescue = nothing,
         rng::AbstractRNG = Random.default_rng()
     )
+    constants_re = _as_namedtuple(constants_re)
+    ode_kwargs = _as_namedtuple(ode_kwargs)
     _dev_check_n_samples(:sample_random_effect_draws, n_samples)
     if method === :mcmc
         θ_re = symmetrize_psd_parameters(θ, get_fixed(get_model(dm)))
@@ -963,14 +968,18 @@ stored in the result as for `MLE`, so downstream uncertainty quantification inhe
 """
 function fit_fixed_effects(
         dm::DataModel, method; objective_term = _NoOpTerm(),
-        constants::NamedTuple = NamedTuple(), penalty::NamedTuple = NamedTuple(),
+        constants::Union{NamedTuple, AbstractDict} = NamedTuple(),
+        penalty::Union{NamedTuple, AbstractDict} = NamedTuple(),
         extra_objective = nothing, ode_args::Tuple = (),
-        ode_kwargs::NamedTuple = NamedTuple(),
+        ode_kwargs::Union{NamedTuple, AbstractDict} = NamedTuple(),
         serialization::SciMLBase.EnsembleAlgorithm = EnsembleThreads(),
         rng::AbstractRNG = _default_rng(),
         theta_0_untransformed::Union{Nothing, ComponentArray} = nothing,
         store_data_model::Bool = true, fit_args::Tuple = ()
     )
+    constants = _as_namedtuple(constants)
+    penalty = _as_namedtuple(penalty)
+    ode_kwargs = _as_namedtuple(ode_kwargs)
     fit_kwargs = (;
         constants, penalty, ode_args, ode_kwargs, serialization, rng,
         theta_0_untransformed, store_data_model, extra_objective,
@@ -994,14 +1003,19 @@ Keywords default to the values `fit_model` uses.
 function fit_laplace_family(
         dm::DataModel, method, curvature, args, fit_kwargs, validate_post_transform;
         nan_recovery::Symbol = hasproperty(method, :nan_recovery) ? method.nan_recovery : :backtrack,
-        allow_bbo::Bool = true, constants::NamedTuple = NamedTuple(),
-        constants_re::NamedTuple = NamedTuple(), penalty::NamedTuple = NamedTuple(),
-        ode_args::Tuple = (), ode_kwargs::NamedTuple = NamedTuple(),
+        allow_bbo::Bool = true, constants::Union{NamedTuple, AbstractDict} = NamedTuple(),
+        constants_re::Union{NamedTuple, AbstractDict} = NamedTuple(),
+        penalty::Union{NamedTuple, AbstractDict} = NamedTuple(),
+        ode_args::Tuple = (), ode_kwargs::Union{NamedTuple, AbstractDict} = NamedTuple(),
         serialization::SciMLBase.EnsembleAlgorithm = EnsembleThreads(),
         rng::AbstractRNG = _default_rng(),
         theta_0_untransformed::Union{Nothing, ComponentArray} = nothing,
         store_data_model::Bool = true, extra_objective = nothing
     )
+    constants = _as_namedtuple(constants)
+    constants_re = _as_namedtuple(constants_re)
+    penalty = _as_namedtuple(penalty)
+    ode_kwargs = _as_namedtuple(ode_kwargs)
     return _fit_laplace_family(
         dm, method, curvature, args, fit_kwargs, validate_post_transform;
         nan_recovery, allow_bbo, constants, constants_re, penalty, ode_args, ode_kwargs,

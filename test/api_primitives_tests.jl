@@ -328,6 +328,12 @@ end
         dr = NoLimits.sample_random_effect_draws(dm, θ; n_samples = 4, rng = Xoshiro(1))
         @test_throws DimensionMismatch NoLimits.mcem_q_objective_and_gradient(dm, θ, dr; part = :q1, constants_re = cre_s)
         @test_throws DimensionMismatch NoLimits.saem_sufficient_statistics(dm, θ, dr; constants_re = cre_s)
+        # #590: Dict keywords are accepted where the siblings accept them.
+        cre_d = Dict(:η_site => Dict(:A => 0.3))
+        @test NoLimits.empirical_bayes(dm, θ; constants_re = cre_d, ode_kwargs = Dict()) ==
+            NoLimits.empirical_bayes(dm, θ; constants_re = cre_s)
+        @test length(NoLimits.sample_random_effect_draws(dm, θ; n_samples = 4, constants_re = cre_d, rng = Xoshiro(1))) ==
+            length(NoLimits.sample_random_effect_draws(dm, θ; n_samples = 4, constants_re = cre_s, rng = Xoshiro(1)))
         @test_throws DimensionMismatch NoLimits.mcem_q_objective_and_gradient(dm, θ, dr[1:(end - 1)]; part = :q1)
         @test_throws ArgumentError NoLimits.mcem_q_objective_and_gradient(dm, θ, dr, length(infos) + 1; part = :q1)
         @test_throws ArgumentError NoLimits.mcem_q_objective_and_gradient(dm, θ, dr; part = :q1, scale = :foo)
