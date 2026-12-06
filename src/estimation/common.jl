@@ -2079,9 +2079,14 @@ function _warn_ebe_grad_tol(
     all(iszero, norms) && return nothing
     if _ebe_grad_exceeds(norms, tol)
         bounded = _bounded_support_res(dm, θu)
-        hint = isempty(bounded) ? "" :
-            " Random effect(s) $(join(string.(bounded), ", ")) have bounded support: a mode on the support edge has a non-zero gradient there; GHQuadrature or an unbounded reparameterisation (e.g. a Normal random effect on the log scale) avoids this."
-        @warn "$(label): the returned empirical Bayes estimates do not satisfy the EBE gradient tolerance for all batches; treat the marginal-likelihood approximation with care.$(hint)" max_grad = maximum(norms) grad_tol = tol
+        res_list = join(string.(bounded), ", ")
+        # GHQuadrature centers batches with bounded REs in the transport reference space
+        ghq = label == "GHQuadrature" && !isempty(bounded)
+        care = ghq ? "." : "; treat the marginal-likelihood approximation with care."
+        hint = isempty(bounded) ? "" : ghq ?
+            " Random effect(s) $(res_list) have bounded support: a mode on the support edge has a non-zero gradient there. GHQuadrature places the nodes of batches with these random effects in the transport reference space, where this mode is only a starting point, so for them only the returned empirical Bayes estimates are affected, not the marginal likelihood." :
+            " Random effect(s) $(res_list) have bounded support: a mode on the support edge has a non-zero gradient there; GHQuadrature or an unbounded reparameterisation (e.g. a Normal random effect on the log scale) avoids this."
+        @warn "$(label): the returned empirical Bayes estimates do not satisfy the EBE gradient tolerance for all batches$(care)$(hint)" max_grad = maximum(norms) grad_tol = tol
     end
     return nothing
 end
@@ -3437,7 +3442,8 @@ Laplace, FOCEI, VEM, SAEM, MCEM, GHQuadrature.
 - `rng`: random number generator for EBE multistart (if needed). Monte Carlo
   sampling (`mc_integrator`, `fallback`) uses one independent stream per batch, seeded
   from `rng`, so results do not depend on `serialization`.
-- `jitter`: initial jitter for Cholesky of negative Hessian (default 1e-6).
+- `jitter`: has no effect. Nodes are placed only where `-H` is positive definite without
+  jitter; otherwise `fallback` applies.
 - `mc_integrator::Union{Nothing, MCIntegrator}`: if not `nothing`, use Monte Carlo
   sampling for **all** batches instead of AGHQ. See [`MCIntegrator`](@ref).
 - `fallback::Union{Nothing, MCIntegrator}`: what to do when the Cholesky of `-H` fails
@@ -3612,8 +3618,7 @@ function _quadrature_batch_ll(
             else
                 error(
                     "get_loglikelihood_quadrature: Cholesky of -H failed for batch $bi. " *
-                        "Pass fallback=MCIntegrator(...) to use sampling as fallback, " *
-                        "or increase `jitter`."
+                        "Pass fallback=MCIntegrator(...) to use sampling as fallback."
                 )
             end
         end

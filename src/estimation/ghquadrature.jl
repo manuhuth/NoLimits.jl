@@ -10,6 +10,7 @@ using SciMLBase
 using ComponentArrays
 using Random
 using LineSearches
+using Logging: Logging
 
 # ---------------------------------------------------------------------------
 # Fitting method struct
@@ -63,7 +64,8 @@ Laplace approximation; `Laplace()` computes it faster, so use `level ≥ 3` here
   level. For batches with two or more random effects the fit therefore compares, at
   the estimate, the marginal log-likelihood under `level` with the next finer rule
   (`level + 2`) and warns when they differ by more than 0.5; the values and the
-  batches that fell back to level 1 are stored in `get_notes(res).rule_check`.
+  batches that fell back to level 1 are stored in `get_notes(res).rule_check`. When the
+  finer rule needs more than 2000 nodes per batch, the check is skipped with a warning.
   The ForwardDiff outer gradient differentiates the mode and curvature that place the
   nodes (implicit function theorem), so it is the exact gradient of this objective.
 - `optimizer`: outer Optimization.jl-compatible optimizer.  Defaults to LBFGS
@@ -855,6 +857,13 @@ function _ghq_rule_check(dm, batch_infos, θu, const_cache, ll_cache, level, bst
         info -> get_n_b(info) == 0 || _batch_grid_bound(dm, info, L2) <= _GHQ_AUTO_MAX_NODES,
         batch_infos
     )
+    if !finer
+        nmax = maximum(info -> get_n_b(info) == 0 ? 0 : _batch_grid_bound(dm, info, L2), batch_infos)
+        @warn "GHQuadrature: the post-fit rule check was skipped: the level-$L2 rule needs " *
+            "up to $nmax nodes per batch, above the limit of $_GHQ_AUTO_MAX_NODES, so the " *
+            "accuracy of the level-$level rule at the estimate is not checked " *
+            "(`get_notes(res).rule_check.loglikelihood_finer` is NaN)."
+    end
     c = ll_cache isa AbstractVector ? ll_cache[1] : ll_cache
     θ_re = _symmetrize_psd_params(θu, get_fixed(get_model(dm)))
     ll, ll2 = 0.0, finer ? 0.0 : NaN
@@ -888,6 +897,40 @@ function _ghq_rule_check(dm, batch_infos, θu, const_cache, ll_cache, level, bst
     )
 end
 
+# Holds the warnings of a fit whose level may still be discarded (`:auto`, vector
+# `level`), so that only the returned fit reports them; lower levels pass through.
+struct _GHQHeldLogs <: Logging.AbstractLogger
+    parent::Logging.AbstractLogger
+    records::Vector{Any}
+    lock::ReentrantLock
+end
+Logging.min_enabled_level(l::_GHQHeldLogs) = Logging.min_enabled_level(l.parent)
+Logging.shouldlog(l::_GHQHeldLogs, args...) = Logging.shouldlog(l.parent, args...)
+Logging.catch_exceptions(l::_GHQHeldLogs) = Logging.catch_exceptions(l.parent)
+function Logging.handle_message(l::_GHQHeldLogs, level, args...; kwargs...)
+    level >= Logging.Warn || return Logging.handle_message(l.parent, level, args...; kwargs...)
+    lock(() -> push!(l.records, (level, args, kwargs)), l.lock)
+    return nothing
+end
+
+function _ghq_held(f)
+    logs = _GHQHeldLogs(Logging.current_logger(), Any[], ReentrantLock())
+    v = try
+        Logging.with_logger(f, logs)
+    catch
+        _ghq_replay(logs)
+        rethrow()
+    end
+    return v, logs
+end
+
+function _ghq_replay(logs::_GHQHeldLogs)
+    for (level, args, kwargs) in logs.records
+        Logging.handle_message(Logging.current_logger(), level, args...; kwargs...)
+    end
+    return nothing
+end
+
 function _ghq_fit_auto(
         dm::DataModel, method::GHQuadrature, args...;
         theta_0_untransformed = nothing, kwargs...
@@ -895,14 +938,16 @@ function _ghq_fit_auto(
     constants_re = _normalize_constants_re(dm, get(kwargs, :constants_re, NamedTuple()))
     _, infos, _ = _build_re_batch_infos(dm, constants_re)
     m = _ghq_resolve_auto_level(method, dm, infos)
-    res = _fit_model_scalar(dm, m, args...; theta_0_untransformed = theta_0_untransformed, kwargs...)
+    res, logs = _ghq_held(
+        () -> _fit_model_scalar(dm, m, args...; theta_0_untransformed = theta_0_untransformed, kwargs...)
+    )
     # Refinement only for scalar random effects (1-D batches): there the finer rules are
     # nearly free and the base level is most often too coarse (binary data with a large RE
     # variance). Multi-dimensional/bounded batches keep the base rule: on M05 (two bounded
     # REs) the level-5 error hovers around the tolerance, so starts refined differently
     # (objectives at different levels) and the fit cost rose 4x without better estimates.
     maxdim = maximum((get_n_b(info) for info in infos); init = 0)
-    maxdim == 1 || return res
+    maxdim == 1 || (_ghq_replay(logs); return res)
     ode = (ode_args = get(kwargs, :ode_args, ()), ode_kwargs = get(kwargs, :ode_kwargs, NamedTuple()))
     # one comparison more than refinements, so the last refined rule is checked as well
     for k in 0:_GHQ_AUTO_MAX_REFINE
@@ -927,8 +972,11 @@ function _ghq_fit_auto(
             method.multistart, method.lb, method.ub, method.ignore_model_bounds,
             method.precondition, method.update_schedule
         )
-        res = _fit_model_scalar(dm, m, args...; theta_0_untransformed = θ̂, kwargs...)
+        res, logs = _ghq_held(
+            () -> _fit_model_scalar(dm, m, args...; theta_0_untransformed = θ̂, kwargs...)
+        )
     end
+    _ghq_replay(logs)
     return res
 end
 
@@ -964,7 +1012,7 @@ function _fit_model(
         error("GHQuadrature: all entries in `level` must be positive integers.")
 
     θ0 = theta_0_untransformed
-    local res
+    local res, logs
     for lv in level
         inner = GHQuadrature(
             lv,
@@ -972,8 +1020,11 @@ function _fit_model(
             method.inner, method.multistart, method.lb, method.ub,
             method.ignore_model_bounds, method.precondition, method.update_schedule
         )
-        res = _fit_model_scalar(dm, inner, args...; theta_0_untransformed = θ0, kwargs...)
+        res, logs = _ghq_held(
+            () -> _fit_model_scalar(dm, inner, args...; theta_0_untransformed = θ0, kwargs...)
+        )
         θ0 = get_params(res; scale = :untransformed)
     end
+    _ghq_replay(logs)
     return res
 end
