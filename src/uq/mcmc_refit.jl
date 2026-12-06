@@ -57,7 +57,13 @@ function _check_mcmc_refit_start(
         # An estimate on the support edge links to an infinite value.
         on_edge = d isa ContinuousUnivariateDistribution && sv isa Real &&
             !(minimum(d) < sv < maximum(d))
-        (insupport(d, sv) && !on_edge) ||
+        # Matrix-variate priors may lack an `insupport` method for the stored layout; skip them.
+        ok = try
+            insupport(d, sv)
+        catch err
+            err isa MethodError ? true : rethrow()
+        end
+        (ok && !on_edge) ||
             throw(
             ArgumentError(
                 "mcmc_refit starts the chain at the estimate of the source fit, " *
