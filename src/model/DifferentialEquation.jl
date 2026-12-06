@@ -240,7 +240,46 @@ end
 # without them (dense grids) count as scored.
 const _SCORED_KEY = Symbol("#scored")
 @inline _de_query_param(acc, t, vrow, ::Val{Y}) where {Y} =
-    _row_scored(vrow, Y) ? acc(t) : _de_query_clamped(acc, t)
+    _row_scored(vrow, Y) ? _de_param_read(acc, t) : _de_query_clamped(acc, t)
+
+# Enzyme reverse read of a parameter time (#568). The reverse rule of the ODE solve drops
+# the cotangent of the interpolation stages, and a saved point carries no derivative in the
+# time of the read. The likelihood solve therefore also stops at the parameter times
+# (`_ll_ptime_prob`), and the read at the stop `tᵢ` is `u(tᵢ) + u'(tᵢ) (t - tᵢ)`: exact
+# value and first derivatives.
+@inline _de_param_read(acc, t) = acc(t)
+@inline _de_param_read(acc::DEStateAccessor{<:SciMLBase.AbstractODESolution}, t) =
+    _nl_enzyme_reverse() ? _de_state_at(_TaylorSol(acc.sol), acc.idx, t) : acc(t)
+
+struct _TaylorSol{S}
+    sol::S
+end
+function _de_state_at(w::_TaylorSol, idx, t)
+    sol = w.sol
+    _de_check_after_start(sol, t)
+    _de_check_before_end(sol, t)
+    i = _de_stop_index(sol.t, t)
+    ti = @inbounds sol.t[i]
+    return @inbounds(sol.u[i][idx]) .+ _de_slope(sol, idx, ti) .* (t - ti)
+end
+# Enzyme-inactive (NoLimitsEnzymeCoreExt): multiplied by `t - tᵢ = 0`, so a constant is exact.
+_de_slope(sol, idx, ti) = sol(ti, Val{1}; idxs = idx)
+
+# Index of the saved point within `_de_stop_tol` of `t`; stops that close to another stop
+# are merged (`_ll_ptime_merge`). Without one the gradient would be biased, and for a dual
+# time the first-order read would drop second derivatives: both raise a non-numeric error.
+_de_stop_tol(t) = 1.0e-10 * max(1.0, abs(t))
+_de_stop_index(ts, t::ForwardDiff.Dual) = _de_no_stop(t)
+function _de_stop_index(ts, t)
+    i = searchsortedfirst(ts, t)
+    i <= length(ts) && @inbounds(ts[i]) - t <= _de_stop_tol(t) && return i
+    i > 1 && t - @inbounds(ts[i - 1]) <= _de_stop_tol(t) && return i - 1
+    return _de_no_stop(t)
+end
+@noinline _de_no_stop(t) = error(
+    "Enzyme reverse mode cannot read an ODE state at the parameter-dependent formula time t = $(t): no solver stop there, or a ForwardDiff dual time (#568). Use AutoForwardDiff()."
+)
+
 @inline function _row_scored(vrow::NamedTuple{N}, Y) where {N}
     _SCORED_KEY in N || return true
     flags = getfield(vrow, _SCORED_KEY)
@@ -726,15 +765,21 @@ end
 
 @inline (a::DESignalAccessor)(t) = a.f(a.sol, a.pc, t)
 @inline _de_query_clamped(acc::DESignalAccessor, t) = acc(_de_clamp_time(acc.sol, t))
+# Enzyme reverse read of a parameter time: the signal reads its states from `_TaylorSol`
+@inline _de_param_read(acc::DESignalAccessor{<:SciMLBase.AbstractODESolution}, t) =
+    _nl_enzyme_reverse() ? acc.f(_TaylorSol(acc.sol), acc.pc, t) : acc(t)
 
-# Accessor that records the latest time a formula requests and answers with the clamped
-# value. Used to size the span of plotting, prediction and simulation solves (#533, #567).
-struct _DETimeRecorder{A}
+# Accessor that records the times a formula requests (the latest in a Ref, or all in a
+# Vector) and answers with the clamped value. Used to size the span of plotting, prediction
+# and simulation solves (#533, #567) and for the stops of Enzyme solves (#568).
+struct _DETimeRecorder{A, R}
     acc::A
-    tmax::Base.RefValue{Float64}
+    rec::R
 end
+_record_time!(r::Base.RefValue{Float64}, t) = (r[] = max(r[], t))
+_record_time!(v::Vector{Float64}, t) = push!(v, t)
 @inline function (r::_DETimeRecorder)(t)
-    r.tmax[] = max(r.tmax[], Float64(_primal(t)))
+    _record_time!(r.rec, Float64(_primal(t)))
     return r.acc(_de_clamp_time(r.acc.sol, t))
 end
 @inline _de_query_clamped(r::_DETimeRecorder, t) = r(t)

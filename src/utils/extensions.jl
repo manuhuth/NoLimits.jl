@@ -30,3 +30,10 @@ end
 # `true` while Enzyme differentiates the caller. NoLimitsEnzymeCoreExt adds the `::Nothing`
 # method (`EnzymeCore.within_autodiff()`); without it the answer is always `false`.
 _nl_within_enzyme(::Any) = false
+
+# `true` only in Enzyme reverse mode, where a rule in NoLimitsEnzymeCoreExt replaces
+# `_nl_reverse_probe`. The `Ref` load keeps the probe from being constant-folded; outside
+# Enzyme the first test is a compile-time `false`.
+const _ENZYME_REVERSE = Ref(false)
+@noinline _nl_reverse_probe() = _ENZYME_REVERSE[]
+@inline _nl_enzyme_reverse() = _nl_within_enzyme(nothing) && _nl_reverse_probe()
