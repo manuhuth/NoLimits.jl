@@ -1069,11 +1069,16 @@ end
     r_loop = fit(NoLimits.SAEM(; progress = false, louis = :online))
     @test NoLimits.get_notes(r_loop).louis.n >= NoLimits._LOUIS_MIN_ITERS
     @test NoLimits.get_notes(r_loop).louis.se_mc_rel === nothing   # :online is not segmented
-    # few draws: compute_uq warns about the Monte Carlo error and names the coordinate
-    r_few = fit(NoLimits.MCEM(; progress = false, louis_draws = 20))
+    @test all(isapprox.(se(compute_uq(r_loop; serialization = ser)), se_exact(r_loop); rtol = 0.25))
+    # weakly identified ω (2 observations per subject, small ω) and few draws: compute_uq
+    # warns about the Monte Carlo error of the Louis SEs
+    rng_w = Random.Xoshiro(11)
+    ηw = 0.2 .* randn(rng_w, n)
+    dfw = DataFrame(ID = repeat(1:n, inner = 2), t = repeat(0.0:1.0, n), y = [1.0 + ηw[i] + 0.5 * randn(rng_w) for i in repeat(1:n, inner = 2)])
+    dm_w = DataModel(model, dfw; primary_id = :ID, time_col = :t)
+    r_few = fit_model(dm_w, NoLimits.MCEM(; progress = false, louis_draws = 50); rng = Random.Xoshiro(2), serialization = ser)
     @test maximum(NoLimits.get_notes(r_few).louis.se_mc_rel) > NoLimits._LOUIS_MC_RTOL
     @test_logs (:warn, r"relative Monte Carlo error above 10 %") match_mode = :any compute_uq(r_few; serialization = ser)
-    @test all(isapprox.(se(compute_uq(r_loop; serialization = ser)), se_exact(r_loop); rtol = 0.25))
     # no free parameter in the RE distribution (ω fixed): the RE part of the kernel is empty
     r_fixω = fit_model(
         dm, NoLimits.MCEM(; progress = false); constants = (; ω = 0.7),
