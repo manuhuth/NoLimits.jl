@@ -78,7 +78,7 @@ method = NoLimits.VI(; turing_kwargs=NamedTuple())
 
 - `max_iter::Int` (default `1000`)
 - `family::Symbol` (`:meanfield` or `:fullrank`, default `:meanfield`)
-- `q_init` (optional custom variational initialization)
+- `q_init` (optional variational family function `(rng, ldf; kwargs...) -> q`, e.g. `Turing.q_meanfield_gaussian`; a distribution is rejected)
 - `adtype` (default `Turing.AutoForwardDiff()`)
 - `progress` / `show_progress` (default `false`)
 - `algorithm` (optional AdvancedVI algorithm)

@@ -18,6 +18,7 @@ const _PRE_NORM_MODEL = @Model begin
     @covariates begin
         t = Covariate()
         Age = ConstantCovariate()
+        Site = ConstantCovariate()
     end
     @randomEffects begin
         η = RandomEffect(Normal(0.0, 0.5); column = :ID)
@@ -30,6 +31,7 @@ const _PRE_NORM_DF = DataFrame(
     ID = [1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6],
     t = [0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0],
     Age = [30.0, 30.0, 40.0, 40.0, 35.0, 35.0, 45.0, 45.0, 28.0, 28.0, 55.0, 55.0],
+    Site = repeat(["a", "b", "a", "b", "a", "b"], inner = 2),
     y = [0.1, 0.2, 0.0, 0.1, 0.15, 0.25, -0.05, 0.05, 0.2, 0.3, -0.1, 0.0]
 )
 const _PRE_NORM_DM = DataModel(
@@ -96,6 +98,10 @@ const _PRE_NORM_RES_MCMC = fit_model(
 
     p_std_sc = plot_random_effect_standardized_scatter(res)
     @test p_std_sc !== nothing
+
+    # non-numeric constant covariate on the x axis
+    @test_throws ArgumentError plot_random_effects_scatter(res; x_covariate = :Site)
+    @test_throws ArgumentError plot_random_effect_standardized_scatter(res; x_covariate = :Site)
 
     p_pit_hist = plot_random_effect_pit(
         res; show_hist = true, show_kde = false, show_qq = false

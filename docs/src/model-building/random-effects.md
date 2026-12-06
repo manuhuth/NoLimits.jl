@@ -218,7 +218,7 @@ Whether a non-`primary_id` grouping column may change within an individual depen
 Two related constraints still apply:
 
 - Random effects referenced in `@preDifferentialEquation` or `@DifferentialEquation` may be grouped by `primary_id` or by a coarser column (e.g. site), provided that column is constant within each `primary_id`. Only grouping columns that vary within an individual are rejected.
-- Constant covariates keep their current validation rules: they must remain constant within `primary_id` and within every declared `constant_on` grouping.
+- Constant covariates keep their current validation rules: their non-missing values must remain constant within `primary_id` and within every declared `constant_on` grouping.
 
 ## Where to go next
 

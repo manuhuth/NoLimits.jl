@@ -256,7 +256,7 @@ end
 res = fit_model(dm, MyBayes())                       # get_chain / compute_uq(:chain) / summarize
 ```
 
-As with the built-in `MCMC` fit, the point-estimate `get_params` slot is empty; the posterior
+As with the built-in `MCMC` fit, the point-estimate `get_params` slot holds the posterior mean; the posterior
 summaries (medians, credible intervals) are computed from the chain by `summarize` and
 `compute_uq`.
 

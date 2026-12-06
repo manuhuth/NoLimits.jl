@@ -110,7 +110,7 @@ Constant covariates that appear inside random-effect distributions must be invar
 Covariates used within `@DifferentialEquation` are subject to restrictions that reflect the continuous-time nature of ODE integration:
 
 - **Constant covariates** may appear as ordinary variables (they do not depend on time).
-- **Dynamic covariates** must be called as functions of time, e.g., `w(t)`. Referencing a dynamic covariate without `(t)` is rejected.
+- **Dynamic covariates** must be called as functions of time, e.g., `w(t)` or with a shifted time such as `w(t - c)`. Referencing a dynamic covariate without `(t)` is rejected.
 - **Varying covariates** (`Covariate`, `CovariateVector`) are not permitted in differential equations, as they lack a continuous-time representation. Use `DynamicCovariate` with an appropriate interpolation instead.
 - Calling a constant covariate as a function (e.g., `x(t)`) is rejected.
 
@@ -119,8 +119,11 @@ Covariates used within `@DifferentialEquation` are subject to restrictions that 
 When a `DataModel` is constructed, the covariate declarations are validated against the supplied DataFrame:
 
 - The configured `time_col` must be declared as `Covariate()` or `DynamicCovariate()` in the `@covariates` block.
-- All declared covariate columns must be present in the DataFrame and free of missing values.
-- Constant covariates are checked for consistency: values must be identical within each level of the `primary_id` column and within each declared `constant_on` group.
+- All declared covariate columns must be present in the DataFrame.
+- Missing values: varying covariates must be non-missing on observation rows (with `evid_col`, their cells on event rows are not checked); dynamic covariates must be non-missing on all rows; constant covariates may be `missing` on some rows of an individual, but each individual needs at least one non-missing value.
+- Constant covariates are checked for consistency: the non-missing values must be identical within each level of the `primary_id` column and within each declared `constant_on` group.
+
+See [Data Model Construction](../data-model-construction.md) for the complete rules.
 
 ## Where to go next
 

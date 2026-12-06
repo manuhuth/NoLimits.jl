@@ -383,7 +383,7 @@ res_threads = fit_model(dm, NoLimits.Laplace(); serialization=EnsembleThreads())
 ```
 
 !!! note "Bit-reproducibility"
-    Threaded and serial fits are bitwise identical. Each batch has its own cache slot and
+    Threaded and serial fits are bitwise identical. Each task owns a cache slot, each batch has its own
     random-number stream, results are stored by batch index, and the objective and gradient
     are summed in batch order after the threaded loop, so the thread schedule does not change
     the order of floating-point operations.

@@ -465,6 +465,10 @@ function _re_check_x_covariate(dm::DataModel, x_covariate)
     x_covariate === nothing && return nothing
     cov = get_covariates(get_model(dm))
     x_covariate in cov.constants || error("x_covariate must be a constant covariate.")
+    all(
+        ind -> (v = getfield(get_const_cov(ind), x_covariate); ismissing(v) || v isa Real),
+        get_individuals(dm)
+    ) || throw(ArgumentError("x_covariate :$(x_covariate) must be a numeric constant covariate."))
     return nothing
 end
 
