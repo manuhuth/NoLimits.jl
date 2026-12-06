@@ -745,7 +745,8 @@ function _edge_pin(f::F, b0, g0, lo, hi, gtol::Float64; maxiters::Int = 50, gnor
     end
     free = findall(==(0), act)
     gn = maximum(abs, view(g, free); init = 0.0)
-    (gn > gtol && gnorm !== nothing) && (gn = gnorm(b, g, free))
+    # without a held coordinate the interior solve finds modes on kinks more accurately
+    (gn > gtol && gnorm !== nothing && any(!=(0), act)) && (gn = gnorm(b, g, free))
     gn <= gtol || return nothing
     return (b = b, logf = fval, g_norm = gn)
 end
@@ -805,9 +806,7 @@ function _edge_pin_solved(
         f, bc, g, lo, hi, Float64(grad_tol);
         gnorm = _EdgeKinkNorm(dm, info, θ_val, const_cache, ll_cache)
     )
-    # a result off every edge would only replace the interior mode (and its kinks) by a
-    # less accurate one
-    (r === nothing || !_edge_reached(r.b, bounds)) && return nothing
+    r === nothing && return nothing
     r.logf >= logf_b - 1.0e-8 * (1 + abs(logf_b)) || return nothing
     return r
 end
