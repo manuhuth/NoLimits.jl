@@ -379,7 +379,8 @@ end
 # Segments of the batch means for the Monte Carlo error (one replicate information each).
 const _LOUIS_MC_SEGMENTS = 10
 
-# compute_uq warns above this relative Monte Carlo error of a Louis SE.
+# Above this relative Monte Carlo error of a Louis SE, compute_uq falls back to the marginal
+# Hessian, or keeps the Louis information with a warning when that is not positive definite.
 const _LOUIS_MC_RTOL = 0.1
 
 # The error estimate uses the same draws as the SEs: draws that miss the tails make both too
