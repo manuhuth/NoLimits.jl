@@ -418,6 +418,38 @@ end
     @test restart_z2(SaemixMH(cold_start_sweeps = 0)) > 5   # the behaviour before #530
 end
 
+@testset "SaemixMH step adaptation leaves the posterior invariant (#612)" begin
+    # Fixed θ, Gaussian posterior known exactly: the mean of z² over the draws is 1. With a
+    # constant adaptation gain it was 1.01 (Monte Carlo SE here about 0.0015).
+    dm = _mh_scalar_dm(MersenneTwister(8); n_id = 1, inner = 2)
+    _, infos, cc = NoLimits.build_re_batch_infos(dm, NamedTuple())
+    cache = NoLimits.build_ll_cache(dm)
+    θ = copy(NoLimits.get_θ0_untransformed(NoLimits.get_fixed(NoLimits.get_model(dm))))
+    θ.a = 1.0
+    θ.σ = 0.1
+    θ.ω = 0.5
+    y = NoLimits.get_obs(NoLimits.get_series(NoLimits.get_individuals(dm)[1])).y
+    prec = length(y) / θ.σ^2 + 1 / θ.ω^2
+    post_mean, post_sd = (sum(y .- θ.a) / θ.σ^2) / prec, sqrt(1 / prec)
+    rng = MersenneTwister(4)
+    draw(n, warm, st) = NoLimits._mcem_sample_batch(
+        dm, infos[1], θ, cc, cache, SaemixMH(), (n_samples = n,), rng, [:η], warm, st
+    )
+    _, state, _ = draw(1000, true, nothing)
+    # kernels 2 and 3 adapt the same step of a one-dimensional level, once per sweep each
+    @test state.n_adapt == [fill(2000, 1, 1)]
+    s, state, _ = draw(1_000_000, true, state)
+    @test state.n_adapt == [fill(2_002_000, 1, 1)]   # a warm start continues the count
+    @test abs(mean(abs2, (s .- post_mean) ./ post_sd) - 1) < 0.005
+    # the step stays adapted to the posterior and still follows a change of θ
+    @test 1.5 < state.domega2[1][1, 1] / post_sd < 4.5
+    _, state, _ = draw(1, false, state)
+    @test state.n_adapt == [fill(2 * 51, 1, 1)]      # a restarted chain adapts anew
+    θ.σ = 0.01
+    draw(1000, true, state)
+    @test 1.5 < state.domega2[1][1, 1] / (0.01 / sqrt(2)) < 4.5
+end
+
 @testset "SaemixMH Normal RE recovery" begin
     dm = _mh_scalar_dm(
         MersenneTwister(17); n_id = 30, inner = 4,

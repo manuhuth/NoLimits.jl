@@ -461,6 +461,13 @@ This release changes the plotting API without deprecation paths:
   chain ran only the recorded sweeps, and SAEM estimates were about 30 standard errors
   off. Results of `warm_start = false` fits change, and each of their E-steps costs 50
   sweeps more; `warm_start = true` (the default) is unchanged.
+- The default E-step sampler `SaemixMH` adapts its random-walk steps with a gain that
+  decreases with the number of adaptations, instead of a constant one (#612). With the
+  constant gain the variance of the draws was up to 1 % too large, and SAEM and MCEM
+  estimates were off by a fixed percentage, about 0.3 standard errors with 2000 individuals.
+  Seeded SAEM and MCEM results change. `stepsize_rw` is now the initial gain. The old bias
+  partly hid a separate error of SAEM: with one chain, weakly identified random-effect SDs
+  are now underestimated more often (#613); use `n_chains = 5` for such models.
 - When the SAEM drift test passes, the fit runs a terminal phase of up to
   `convergence_window` more iterations with step size `γ_j = 1/j` (from `j = ⌈1/γ⌉`)
   before it returns (#530). Before, it returned the iterate at the current step size,
