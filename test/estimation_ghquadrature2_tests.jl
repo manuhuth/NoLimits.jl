@@ -530,8 +530,10 @@ end
     sg9, sg25 = NoLimits.get_sparse_grid(1, 9), NoLimits.get_sparse_grid(1, 25)
     kern(sg) = NoLimits.batch_loglik_ghq(dm, info, θ, mc, sg, cc, llc)
     kern(sg9), kern(sg25)
-    # per extra node (before: ~460 B)
-    @test (@allocated(kern(sg25)) - @allocated(kern(sg9))) / 16 <= 300
+    # per extra node (before: ~460 B); `@allocated` also counts other tasks, so take the
+    # minimum of a few calls
+    alloc(sg) = minimum(@allocated(kern(sg)) for _ in 1:5)
+    @test (alloc(sg25) - alloc(sg9)) / 16 <= 300
     @test (@inferred NoLimits._ghq_batch_ll(dm, info, θ, cc, llc, 3)) isa Float64
     # all random effects fixed (n_b == 0)
     _, infos0, cc0 = NoLimits._build_re_batch_infos(dm, (; η = Dict(1 => 1.0)))
