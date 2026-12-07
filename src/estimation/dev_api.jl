@@ -934,7 +934,10 @@ function _ghq_marginal_batch(
     c = _dev_ll_cache(dm, cache)
     inner = _ghq_inner_kwargs(GHQuadrature(), dm)
     b = _dev_ghq_kink_modes(dm, (batch,), θ_re, const_cache, c, inner, kink_check)[1]
-    return convert(T, _ghq_batch_ll(dm, batch, θ_re, const_cache, c, level, b; inner = inner))::T
+    n_prior = kink_check ? Ref(0) : nothing
+    v = _ghq_batch_ll(dm, batch, θ_re, const_cache, c, level, b; inner = inner, n_prior = n_prior)
+    n_prior === nothing || _ghq_warn_prior_rule("ghq_marginal", n_prior[])
+    return convert(T, v)::T
 end
 
 function ghq_marginal(
@@ -972,11 +975,13 @@ function _ghq_marginal_sum(dm::DataModel, infos, θ_re::ComponentArray, cc, c, l
     total = zero(T)
     inner = _ghq_inner_kwargs(GHQuadrature(), dm)
     bs = _dev_ghq_kink_modes(dm, infos, θ_re, cc, c, inner, kink_check)
+    n_prior = kink_check ? Ref(0) : nothing
     for bi in eachindex(infos)
         w = _batch_weight(dm, get_inds(infos[bi]))
         iszero(w) && continue
-        total += convert(T, w * _ghq_batch_ll(dm, infos[bi], θ_re, cc, c, level, bs[bi]; inner = inner))::T
+        total += convert(T, w * _ghq_batch_ll(dm, infos[bi], θ_re, cc, c, level, bs[bi]; inner = inner, n_prior = n_prior))::T
     end
+    n_prior === nothing || _ghq_warn_prior_rule("ghq_marginal", n_prior[])
     return total
 end
 

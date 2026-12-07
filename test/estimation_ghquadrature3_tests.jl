@@ -537,6 +537,51 @@ end
     @test NoLimits._re_unbounded(1.5 + ForwardDiff.Dual(0.6, 1.0) * TDist(5.0), nothing)
 end
 
+@testset "a random effect with an upper support edge equals its mirrored model (#619, #620)" begin
+    df = DataFrame(ID = repeat(1:8, inner = 4), t = repeat([0.5, 1.0, 1.5, 2.0], 8), y = 0.0)
+    q = 0.2 .+ 0.5 .* [0.4, 1.1, 1.9, 2.4, 2.8, 3.7, 5.2, 12.0]
+    df.y = q[df.ID] .* exp.(-0.3 .* df.t) .+ 0.2 .* sin.(7.0 .* eachindex(df.t))
+    θ0 = ComponentArray(a = 2.0, b = 0.6, σ = 0.15)
+    x0 = collect(θ0)
+    lower = @Model _GHQ_GAMMA_DECAY_MODEL begin
+        @randomEffects begin
+            η = RandomEffect(-0.1 + b * Gamma(a, 1.0); column = :ID)
+        end
+    end
+    upper = @Model _GHQ_GAMMA_DECAY_MODEL begin
+        @randomEffects begin
+            η = RandomEffect(-b * Gamma(a, 1.0) + 0.1; column = :ID)
+        end
+        @formulas begin
+            y ~ Normal(-η * exp(-0.3 * t), σ)
+        end
+    end
+    dms = map(m -> DataModel(m, df; primary_id = :ID, time_col = :t), (lower, upper))
+    for level in (5, 15)
+        fl, fu = map(dm -> (x -> NoLimits.ghq_marginal(dm, ComponentArray(x, getaxes(θ0)); level = level)), dms)
+        @test fu(x0) ≈ fl(x0) rtol = 1.0e-8
+        g = ForwardDiff.gradient(fu, x0)
+        @test g ≈ ForwardDiff.gradient(fl, x0) rtol = 1.0e-6
+        level == 5 && @test g ≈ FiniteDifferences.grad(central_fdm(5, 1), fu, x0)[1] rtol = 1.0e-6
+    end
+    rl, ru = map(dm -> fit_model(dm, GHQuadrature(level = 5)), dms)
+    @test NoLimits.get_objective(ru) ≈ NoLimits.get_objective(rl) atol = 1.0e-4
+    @test NoLimits.get_converged(ru) == NoLimits.get_converged(rl)
+
+    # the warning for a rule that is not centered at the mode
+    @test_logs (:warn, r"ghq_marginal: the quadrature rule of 2 batch") NoLimits._ghq_warn_prior_rule("ghq_marginal", 2)
+    @test_logs NoLimits._ghq_warn_prior_rule("ghq_marginal", 0)
+    # individual 8 is far in the tail of this prior, individual 2 (near 1) is not
+    _, infos, cc = NoLimits._build_re_chart_batch_infos(dms[2], NamedTuple())
+    llc = NoLimits.build_ll_cache(dms[2]; force_saveat = true)
+    function misses(id)
+        info = only(filter(x -> NoLimits.get_inds(x) == [id], infos))
+        return NoLimits._ghq_misses_mode(dms[2], info, θ0, cc, llc, nothing, NamedTuple())
+    end
+    @test misses(8)
+    @test !misses(2)
+end
+
 @testset "GHQuadrature leaves the start: EB warm starts only from accepted iterates (#456)" begin
     # Warm starts from a far rejected trial made every backtracked trial near the start
     # fail Armijo; the fit returned the start values with retcode Failure.

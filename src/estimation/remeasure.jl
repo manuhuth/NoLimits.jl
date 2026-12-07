@@ -567,10 +567,8 @@ function build_re_measure_from_batch(
                             end
                         )
                     end
-                elseif lo == -Inf && isfinite(hi)
-                    # Mirrored shifted exp transport; same log-Jacobian z. Not compared by
-                    # value: the rule can miss the mode here (#619), so an estimated scale
-                    # stays an error.
+                elseif lo_v == -Inf && isfinite(hi_v)
+                    # Mirrored shifted exp transport; same log-Jacobian z.
                     let d = dist, b_hi = hi
                         push!(segment_fns, z_k -> [b_hi - exp(z_k[1])])
                         push!(
@@ -963,8 +961,10 @@ function _transport_inverse(base::CompositeRE, b::AbstractVector{<:Real})
         f = base.segment_fns[k]
         target = Float64.(b[r])
         if length(r) == 1
-            g = x -> f([x])[1] - target[1]
             lo, hi = -40.0, 40.0
+            # an upper support edge has the decreasing transport b - exp(z) (#619)
+            sgn = f([lo])[1] <= f([hi])[1] ? 1.0 : -1.0
+            g = x -> sgn * (f([x])[1] - target[1])
             (g(lo) <= 0 <= g(hi)) || return nothing
             x = 0.0
             for _ in 1:100

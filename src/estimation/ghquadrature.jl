@@ -241,7 +241,8 @@ function _ghq_batch_ll(
         level,   # Int, NamedTuple or :auto
         b_star = nothing,
         H_star = nothing;   # exact ∇²_b log f at b_star (Float64 θ), when known
-        fallback::Bool = true, inner::NamedTuple = NamedTuple()
+        fallback::Bool = true, inner::NamedTuple = NamedTuple(),
+        n_prior::Union{Nothing, Base.RefValue{Int}} = nothing   # counts batches whose rule misses the mode
     )
     level === :auto && (level = _ghq_auto_level(dm, info))
     T = eltype(θu_re)
@@ -268,7 +269,7 @@ function _ghq_batch_ll(
         v = _kink_foreach_part(dm, info, θu_re, const_cache, ll_cache, b_star, mix) do dmc, ebe
             _ghq_batch_ll(
                 dmc, info, θu_re, const_cache, ll_cache, level, ebe.bstar_cache.b_star[1];
-                fallback = fallback
+                fallback = fallback, n_prior = n_prior
             )
         end
         any(==(-Inf), v) && return T(-Inf)
@@ -290,6 +291,8 @@ function _ghq_batch_ll(
         mc = _ghq_adaptive_measure(
             dm, info, θu_re, const_cache, ll_cache, m, b_star, H_star; inner = inner
         )
+        mc === nothing && n_prior !== nothing &&
+            _ghq_misses_mode(dm, info, θu_re, const_cache, ll_cache, b_star, inner) && (n_prior[] += 1)
         mc === nothing ? m : mc
     catch e
         _is_numeric_error(e) && return T(-Inf)
@@ -314,6 +317,22 @@ function _ghq_measure_ll(
     const_ll = _const_re_prior_logf(dm, info, θu_re, const_cache, ll_cache)
     (!isfinite(ghq_ll) || !isfinite(const_ll)) && return T(-Inf)
     return convert(T, ghq_ll + T(const_ll))::T
+end
+
+# For a batch that keeps the prior-centered rule: its mode is more than one reference SD from
+# the center of the rule, or has no preimage under the transport (#619).
+function _ghq_misses_mode(dm, info, θu_re, const_cache, ll_cache, b_star, inner)
+    θ = _laplace_floatize(θu_re)
+    b = b_star === nothing ? _ghq_bstar_batch(dm, info, θ, const_cache, ll_cache; inner = inner) : b_star
+    b === nothing && return true
+    m = build_re_measure_from_batch(info, θ, const_cache, dm, ll_cache)
+    u = m isa CompositeRE ? _transport_inverse(m, b) : m.L \ (b .- m.μ)
+    return u === nothing || any(x -> !(abs(x) <= 1), u)
+end
+
+function _ghq_warn_prior_rule(label::String, n::Int)
+    n > 0 && @warn "$(label): the quadrature rule of $(n) batch(es) could not be centered at the mode of the integrand and has its nodes around the prior, away from the mode. The marginal likelihood can be far off there. Use Laplace or SAEM/MCEM to check the result."
+    return nothing
 end
 
 # Empirical-Bayes mode of one batch, standalone (own single-slot EBE cache, cold start),
@@ -997,6 +1016,16 @@ function _fit_model_scalar(
         string(nameof(typeof(method))), dm, batch_infos, θ_hat_u, ebe_cache.bstar_cache.b_star,
         const_cache, ll_cache; ghq = true
     ) && (converged = false)
+
+    n_prior = Ref(0)
+    let c = ll_cache isa AbstractVector ? ll_cache[1] : ll_cache,
+            θ_re = _symmetrize_psd_params(θ_hat_u, get_fixed(get_model(dm)))
+        for (bi, info) in enumerate(batch_infos)
+            iszero(_batch_weight(dm, get_inds(info))) && continue
+            _ghq_batch_ll(dm, info, θ_re, const_cache, c, 1, ebe_cache.bstar_cache.b_star[bi]; n_prior = n_prior)
+        end
+    end
+    _ghq_warn_prior_rule(string(nameof(typeof(method))), n_prior[])
 
     rule_check = _ghq_rule_check(
         dm, batch_infos, θ_hat_u, const_cache, ll_cache, method.level,

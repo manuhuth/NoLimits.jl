@@ -248,9 +248,15 @@ This release changes the plotting API without deprecation paths:
   level than the default, because `level = :auto` is not refined there (#617).
 - `GHQuadrature` fits models whose random effect has an estimated scale, such as
   `0.2 + b * Gamma(k, 1.0)` or `a + b * TDist(5.0)` (#620). Before, the gradient stopped with
-  "unsupported support for distribution LocationScale". Random effects that are bounded only
-  from above, such as `-Gamma(k, b)`, still raise this error, because the quadrature rule can
-  miss their mode (#619).
+  "unsupported support for distribution LocationScale".
+- `GHQuadrature`, `ghq_marginal` and `get_loglikelihood_quadrature` center the rule at the mode
+  for random effects that are bounded only from above, such as
+  `truncated(Normal(m, s); upper = 0.0)` or `c + (-b) * Gamma(k, 1.0)` (#619). The start of the
+  mode search was not found for these, so the search started at the prior and could end away
+  from the mode or keep the prior-centered rule: marginal log-likelihoods were off by any
+  amount, without a warning. The results now equal those of the mirrored model. `ghq_marginal`
+  and `GHQuadrature` fits warn when a batch keeps the prior-centered rule although its mode is
+  more than one standard deviation of the reference variable away from the center.
 - With `warm_starts = AcceptedWarmStarts(...)`, a mode that the multistart at an accepted
   iterate finds on the support edge of a bounded random effect is held just inside
   the edge, as in the inner solve (#525). Before, it was stored where the unconstrained
