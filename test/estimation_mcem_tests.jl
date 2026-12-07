@@ -1190,6 +1190,38 @@ end
     @test NoLimits.get_iterations(NoLimits.get_result(d1)) ==
         NoLimits.get_iterations(NoLimits.get_result(d2))
 
+    # Batches with different draw counts (a partial E-step whose schedule changes the count):
+    # the closed form maximizes the same Q, which averages the draws of each batch.
+    m_mb(n) = NoLimits.MCEM(; sample_schedule = it -> it == 1 ? 10 : 40, maxiters = n, progress = false)
+    cs = (; a = 0.2)   # σ and ω are then both closed-form
+    θ1, θ2 = map(1:2) do n
+        res = fit_model(fx_re_dm(), NoLimits.MiniBatch(m_mb(n); schedule = 2); constants = cs, rng = Xoshiro(3), serialization = NoLimits.EnsembleSerial())
+        @test notes_of(res).closed_form_mstep_mode == :closed_form_only
+        return NoLimits.get_params(res; scale = :untransformed)
+    end
+    # the draws of the two fit iterations, with the same rng
+    rng_mb = Xoshiro(3)
+    θ0_mb = NoLimits.get_θ0_untransformed(NoLimits.get_fixed(fx_re_model()))
+    es_mb = NoLimits._with_schedule(m_mb(2), 2)   # the method `MiniBatch` fits
+    d1, st_mb = NoLimits.mcem_e_step(fx_re_dm(), θ0_mb, es_mb, nothing; rng = rng_mb)
+    draws1 = copy.(NoLimits.get_draws.(d1))
+    d2, _ = NoLimits.mcem_e_step(fx_re_dm(), θ1, es_mb, st_mb; rng = rng_mb)
+    @test sort(unique(size(NoLimits.get_draws(d), 2) for d in d2)) == [10, 40]
+    second(ms) = sqrt(sum(m -> sum(abs2, m) / length(m), ms) / length(ms))
+    @test θ1.ω ≈ second(draws1) rtol = 1.0e-10
+    @test θ2.ω ≈ second(NoLimits.get_draws.(d2)) rtol = 1.0e-10
+    q_mb(x) = NoLimits.mcem_q_objective_and_gradient(
+        fx_re_dm(), ComponentArray(a = 0.2, σ = exp(x[1]), ω = exp(x[2])), d2;
+        free_names = [:σ, :ω], serialization = NoLimits.EnsembleSerial()
+    )
+    sol_mb = Optimization.solve(
+        OptimizationProblem(
+            OptimizationFunction((x, p) -> -q_mb(x)[1]; grad = (G, x, p) -> (G .= .-collect(q_mb(x)[2]); nothing)),
+            log.([θ1.σ, θ1.ω])
+        ), OptimizationOptimJL.LBFGS(); g_tol = 1.0e-10
+    )
+    @test [θ2.σ, θ2.ω] ≈ exp.(sol_mb.u) rtol = 1.0e-7
+
     # An importance-sampling E-step weights its draws; the statistics do not, so the
     # closed-form path switches itself off.
     res_is = fit_model(

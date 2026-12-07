@@ -730,6 +730,10 @@ This release changes the plotting API without deprecation paths:
   returns `new_state.ramp_full`; `saem_sufficient_statistics` uses the importance weights of
   the draws instead of treating them as equally weighted.
 
+- `MiniBatch(MCEM(...))` with a `sample_schedule` that changes the number of draws: the
+  closed-form M-step averages the draws within each batch, as the Q-function does. Before,
+  batches with more draws had a larger weight.
+
 - `VEM` warns when an unrefined planar-flow fit ends at the iteration cap and names the
   remedies (#565). Results are unchanged.
 

@@ -2068,11 +2068,14 @@ function _fit_model(
                 [view(s0, :, c) for c in axes(s0, 2)]
             end
             n_draws = [length(ch) for ch in b_chains]
+            # A partial E-step can leave different draw counts; Q averages within each batch.
+            n_max = maximum(n_draws)
+            draw_weights = all(==(n_max), n_draws) ? nothing : [fill(n_max / n, n) for n in n_draws]
             θ_cf = ComponentArray(θu_curr, getaxes(θu_curr))
             stats_cf = _saem_builtin_collect_current_stats(
                 dm, batch_infos, b_chains, n_draws, θ_cf, const_cache,
                 cf_resid, cf_hmm, cf_cov, cf_mean, _cf_cfg.re_family_map,
-                cache_cf, rng; re_mean_offsets = _cf_cfg.re_mean_offsets
+                cache_cf, rng; re_mean_offsets = _cf_cfg.re_mean_offsets, draw_weights = draw_weights
             )
             updates = _saem_builtin_updates_from_smoothed_stats(
                 dm, θ_cf, stats_cf, cf_resid, cf_hmm, cf_cov, cf_mean
