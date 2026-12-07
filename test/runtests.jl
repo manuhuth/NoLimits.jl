@@ -23,13 +23,15 @@ using Test
 # wall-clock floor. Keep each group's opening line as a bare `[` or `["...` —
 # parallel.sh and cluster job scripts count groups via `^\s+\[($|")`.
 const TEST_GROUPS = [
-    # ── G1: Aqua ambiguity scan + tiny unit/AD ───────────────────────────────
+    # ── G1: Aqua ambiguity scan + tiny unit/AD + Laplace part 3 (support edges,
+    # simplex random effects; no shared fixtures) ──────────────────────────────
     [
         "aqua_ambiguities_tests.jl",
         "helpers_tests.jl",
         "parameters_tests.jl",
         "softtrees_tests.jl",
         "ad_random_effects.jl",
+        "estimation_laplace3_tests.jl",
     ],
     # ── G2: Aqua rest — ALONE: the persistent-tasks check spawns precompile
     # workers that starve anything sharing the lane ─────────────────────────
@@ -85,7 +87,6 @@ const TEST_GROUPS = [
     [
         "estimation_common_tests.jl",
         "complete_data_loglikelihood_tests.jl",
-        "api_primitives_tests.jl",
         "accessors_tests.jl",
     ],
     [
@@ -99,14 +100,17 @@ const TEST_GROUPS = [
         "estimation_mcmc_tests.jl",
         "estimation_mcmc_re_tests.jl",
     ],
-    # ── G12-G14: Laplace family ──────────────────────────────────────────────
+    # ── G12-G14: Laplace family; API primitives ──────────────────────────────
+    # CI runs the Julia 1.10 job on groups 2, 8, 9 and 14: keep api_primitives in one.
     ["estimation_laplace_tests.jl"],
     [
         "estimation_laplace2_tests.jl",
-        "estimation_focei_tests.jl",
         "accepted_warm_starts_tests.jl",
     ],
-    ["estimation_pooled_tests.jl"],
+    [
+        "estimation_pooled_tests.jl",
+        "api_primitives_tests.jl",
+    ],
     # ── G15-G17: SAEM ────────────────────────────────────────────────────────
     [
         "estimation_saem_tests.jl",
@@ -122,7 +126,10 @@ const TEST_GROUPS = [
         "saem_var_lb_tests.jl",
     ],
     # ── G18-G23: quadrature / multistart / MCEM / UQ ─────────────────────────
-    ["estimation_ghquadrature_tests.jl"],
+    [
+        "estimation_ghquadrature_tests.jl",
+        "estimation_ghquadrature3_tests.jl",
+    ],
     ["estimation_vem_tests.jl"],
     [
         "estimation_multistart_tests.jl",
@@ -137,7 +144,7 @@ const TEST_GROUPS = [
         "uq_edge_cases_tests.jl",
         "vector_states_tests.jl",
     ],
-    # ── G24-G25: HMM / Markov / stickbreak / Enzyme ──────────────────────────
+    # ── G24-G25: HMM / Markov / stickbreak / Enzyme / FOCEI ──────────────────
     # Enzyme regression tests (merged from enzyme-compat). proxy = always-on,
     # ForwardDiff-only structural/numeric invariants; smoke = opt-in real Enzyme
     # gradients, no-op unless NOLIMITS_TEST_ENZYME=true (+ Julia>=1.12.5 + Enzyme).
@@ -156,6 +163,7 @@ const TEST_GROUPS = [
         "lie_psd_matrix_tests.jl",
         "logabsdetjac_tests.jl",
         "enzyme_compat_proxy_tests.jl",
+        "estimation_focei_tests.jl",
     ],
     # ── G26: RE-plotting part 2 + plotting integration ───────────────────────
     [
