@@ -245,6 +245,33 @@ const _GHQ_LAPL2_MODEL = @Model begin
     end
 end
 
+# Laplace individual effects nested in sites with a Normal (x.s = 0) or Laplace (x.s = 1)
+# effect; x.s = 2: mixtures with a Laplace component.
+const _GHQ_LAPL_SITE_MODEL = @Model begin
+    @fixedEffects begin
+        a = RealNumber(1.0)
+        σ = RealNumber(0.3, scale = :log)
+        b = RealNumber(0.1, scale = :log)
+        o = RealNumber(0.5, scale = :log)
+    end
+    @covariates begin
+        t = Covariate()
+        x = ConstantCovariateVector([:s]; constant_on = [:SITE, :ID])
+    end
+    @randomEffects begin
+        u = RandomEffect(ifelse(x.s == 1.0, Distributions.Laplace(0.0, o), Normal(0.0, o)); column = :SITE)
+        η = RandomEffect(
+            ifelse(
+                x.s > 1.5, MixtureModel([Distributions.Laplace(0.0, b), Normal(0.0, 1.0)], [0.7, 0.3]),
+                Distributions.Laplace(0.0, b)
+            ); column = :ID
+        )
+    end
+    @formulas begin
+        y ~ Normal(a + u + η, σ)
+    end
+end
+
 # (0,∞)-supported generic fallback (exp transport) — hits the generic branch.
 const _GHQ_INVG_MODEL = @Model begin
     @fixedEffects begin
@@ -497,6 +524,19 @@ _simpson(f, lo, hi, n) =
     (hi - lo) / (3n) * sum(i -> (i in (0, n) ? 1 : isodd(i) ? 4 : 2) * f(lo + i * (hi - lo) / n), 0:n)
 _simpson_split(f, lo, μ, hi, n) = _simpson(f, lo, μ, n) + _simpson(f, μ, hi, n)
 
+_ghq_site_dm(ys, s) = DataModel(
+    _GHQ_LAPL_SITE_MODEL,
+    reduce(vcat, [DataFrame(SITE = "A", ID = "i$i", t = 1.0:length(y), y = y, s = s) for (i, y) in enumerate(ys)]);
+    primary_id = :ID, time_col = :t
+)
+# Exact log marginal of one site: closed form in each η, Simpson's rule in u.
+function _ghq_site_exact(ys, s, (a, σ, b, o))
+    d = s == 1.0 ? Distributions.Laplace(0.0, o) : Normal(0.0, o)
+    lf(u) = logpdf(d, u) + sum(y -> _ghq_lapl_exact(y, a + u, σ, b), ys)
+    c = ForwardDiff.value(maximum(lf, -2.0:0.05:2.0))
+    return c + log(_simpson_split(u -> exp(lf(u) - c), -4.0, 0.0, 4.0, 2000))
+end
+
 @testset "the integral is split at the kink of a Laplace random effect (#595)" begin
     # At scale 0.01 the prior slope 1/b = 100 holds the mode of every subject whose mean
     # residual is below 1 at the location 0; at scale 5 no mode is held there. The
@@ -561,6 +601,42 @@ _simpson_split(f, lo, μ, hi, n) = _simpson(f, lo, μ, n) + _simpson(f, μ, hi, 
         v_c, g_c = NoLimits.objective_and_gradient(m, dm_c, θs)
         @test v_c ≈ v rtol = 1.0e-10
         @test collect(g_c) ≈ collect(g) rtol = 1.0e-8
+    end
+end
+
+@testset "GHQuadrature with many Laplace random effects in a batch (#595)" begin
+    # mass and quantile map of exp(-τ²/2 + β τ) with slope βu above and βl below 0
+    for (βu, βl) in ((-1.0, 2.0), (-30.0, 25.0), (3.0, 40.0), (-50.0, -8.0))
+        f(τ) = exp((τ > 0 ? βu : βl) * τ - τ^2 / 2 - NoLimits._kink_logmass(βu, βl)) / sqrt(2π)
+        lo, hi = min(βl, 0.0) - 10, max(βu, 0.0) + 10
+        I0 = _simpson_split(f, lo, 0.0, hi, 20000)
+        for z in (-4.0, -0.5, 0.0, 1.5)
+            τ, lq = NoLimits._kink_map(βu, βl, z)
+            @test lq ≈ log(f(τ) / I0) atol = 1.0e-6
+            below = τ <= 0 ? _simpson(f, lo, τ, 20000) : _simpson_split(f, lo, 0.0, τ, 20000)
+            @test below / I0 ≈ cdf(Normal(), z) rtol = 1.0e-5
+        end
+    end
+    arrow = [i == j || i == 1 || j == 1 ? -1.0 : 0.0 for i in 1:9, j in 1:9]
+    @test NoLimits._kink_separator(arrow, collect(1:9)) == [1]
+    @test isempty(NoLimits._kink_separator(arrow, collect(2:9)))
+    @test length(NoLimits._kink_separator(-ones(9, 9), collect(1:9))) == 8
+
+    rng = Random.Xoshiro(3)
+    ys = [1.2 + 0.3 * randn(rng) .+ 0.3 .* randn(rng, 3) for _ in 1:8]
+    fdm = central_fdm(5, 1; max_range = 1.0e-3)
+    # the unsplit rule was off by more than 1; with a Laplace site effect -H is singular
+    for s in (0.0, 1.0), b in (0.002, 0.05, 0.3), n in (3, 8)
+        dm = _ghq_site_dm(ys[1:n], s)
+        θ = ComponentArray(a = 1.0, σ = 0.3, b = b, o = 0.5)
+        ex(v) = _ghq_site_exact(ys[1:n], s, v)
+        @test (@test_logs min_level = Base.CoreLogging.Warn ghq_marginal(dm, θ; level = 3)) ≈ ex(collect(θ)) atol = 0.03
+        (b == 0.05 && n == 8) || continue
+        gh = NoLimits.GHQuadrature(level = 3)
+        v, g = @test_logs min_level = Base.CoreLogging.Warn NoLimits.objective_and_gradient(gh, dm, θ)
+        obj(x) = NoLimits.objective_and_gradient(gh, dm, ComponentArray(x, getaxes(θ)))[1]
+        @test collect(g) ≈ FiniteDifferences.grad(fdm, obj, collect(θ))[1] rtol = 1.0e-5
+        @test collect(g) ≈ ForwardDiff.gradient(ex, collect(θ)) rtol = 0.02
     end
 end
 

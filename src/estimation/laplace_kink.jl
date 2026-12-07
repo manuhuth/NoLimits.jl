@@ -384,8 +384,7 @@ end
 # `Distributions.Laplace(μ, s)` has a slope drop of 2/s at μ; truncations, mixtures and affine
 # maps of it have kinks of the same kind. The Laplace and FOCEI value splits the integral at
 # the kink of a `Distributions.Laplace` (`_re_kink_splits`, laplace_edge.jl), and GHQuadrature
-# splits its rule (`_ghq_kink_measure`) in batches supported on the whole space with at most
-# `_GHQ_MAX_KINKS` such coordinates. Fits report modes held at a split kink with a note, and a
+# splits its rule (`_ghq_kink_measure`). Fits report modes held at a split kink with a note, and a
 # mode at or near a kink that is not split with a warning.
 const _RE_KINK_TOL = 1.0e-6
 # RE constructors without a kink, besides `_EDGE_FREE_RE_TYPES`. Any other name can return a
@@ -531,7 +530,7 @@ function _warn_re_kink(label::AbstractString, n::Integer; ghq::Bool, fit::Bool =
     n > 0 || return false
     what = ghq ? "quadrature rule" : "Laplace approximation"
     mix = "a mixture distribution"
-    why = ghq ? "$(mix), more than $(_GHQ_MAX_KINKS) Laplace random-effect coordinates, or a mode at which the rest of the log joint density is not concave" : mix
+    why = ghq ? "$(mix), more than $(_GHQ_MAX_KINKS) coupled Laplace random-effect coordinates, or a mode at which the rest of the log joint density is not concave" : mix
     edge = ghq ? ", or it is split but not accurate enough (next to a random effect whose density is positive on the edge of its support)" : ""
     @warn "$(label): the empirical Bayes modes of $(_re_kink_batches(n)) lie at or near the location of a `Distributions.Laplace` random-effect distribution or component, where the log density has a kink, and the $(what) is not split there ($(why))$(edge). A mode-centered $(what) that is not split does not hold at a kink: its value can exceed the marginal likelihood by an amount that grows without bound as the Laplace scale goes to 0. SAEM, MCEM and MCMC do not use this approximation.$(fit ? " The fit is marked as not converged." : "")"
     return true
@@ -579,7 +578,7 @@ function _ghq_kink_transport(
     tctx = _safe_theta_ctx(dm, info, θf, ll_cache)
     tctx === nothing && return nothing
     kinks = _edge_kinks(dm, info, tctx)
-    (kinks === nothing || count(!isnan, kinks[1]) > _GHQ_MAX_KINKS) && return nothing
+    kinks === nothing && return nothing
     iskink = map(!isnan, kinks[1])
     function integrand(θ)
         θ_re = _symmetrize_psd_params(θ, get_fixed(get_model(dm)))
@@ -619,8 +618,81 @@ function _ghq_kink_transport(
     dual = eltype(θu_re) <: ForwardDiff.Dual
     base, F = dual ? integrand(θu_re) : (base0, F0)
     e = dual ? _edge_values(dm, info, θu_re, ll_cache, coords) : ef
-    pieces = _ghq_kink_pieces(
-        F, u, _logfb_hessian(F0, u), coords, ef, e, _TransportPriorLogf(base)
-    )
+    pieces = _ghq_kink_rule(F, u, _logfb_hessian(F0, u), coords, ef, e, _TransportPriorLogf(base))
     return pieces === nothing ? nothing : _KinkSplitREs([_KinkTransportRE(p, base) for p in pieces])
+end
+
+# Laplace coordinates `kj` to condition on so that the others are conditionally independent,
+# from the zero pattern of the Hessian H: those coupled to most others first.
+function _kink_separator(H::AbstractMatrix, kj::Vector{Int})
+    rest = copy(kj)
+    while true
+        deg = [count(i -> i != j && !iszero(H[i, j]), rest) for j in rest]
+        all(iszero, deg) && return setdiff(kj, rest)
+        deleteat!(rest, argmax(deg))
+    end
+    return
+end
+
+# The split rule of a batch. With two or more Laplace coordinates the conditional rule comes
+# first: it needs fewer pieces and is more accurate than the joint split.
+function _ghq_kink_rule(F, b, H0, coords, ef, e, prior)
+    pieces = count(==(0), coords[2]) > 1 ? _ghq_kink_cond(F, b, H0, coords, ef, e, prior) : nothing
+    return pieces === nothing ? _ghq_kink_pieces(F, b, H0, coords, ef, e, prior) : pieces
+end
+
+# The conditional rule (arguments as `_ghq_kink_pieces`): only a set of at most
+# `_GHQ_MAX_KINKS` Laplace coordinates that separates the others, e.g. the site effect of
+# individuals nested in sites, is split jointly ([`KinkCondRE`](@ref)). H0 can be singular, as
+# for a Laplace site effect next to Laplace individual effects. `nothing`: the set is larger,
+# a Laplace distribution is truncated, or the others have no curvature.
+function _ghq_kink_cond(F, b::Vector{Float64}, H0::AbstractMatrix, coords, ef, e, prior)
+    js, sg, _ = coords
+    all(in((0, 2)), sg) || return nothing
+    all(isfinite, H0) || return nothing
+    at(j, s) = findfirst(m -> js[m] == j && sg[m] == s, eachindex(js))
+    kj = js[findall(==(0), sg)]
+    sep = _kink_separator(H0, kj)
+    length(sep) > _GHQ_MAX_KINKS && return nothing
+    L = setdiff(kj, sep)
+    all(j -> H0[j, j] < 0, L) || return nothing
+    C = setdiff(eachindex(b), L)
+    xHg = _ghq_kink_center(F, b, H0, coords, ef, e)
+    xHg === nothing && return nothing
+    function marginal(x, H, g, e)
+        T = promote_type(eltype(x), eltype(H), eltype(g), eltype(e))
+        gs = T.(g)   # slope without the Laplace densities (a copy)
+        for j in kj
+            gs[j] += x[j] >= e[at(j, 0)] ? e[at(j, 2)] : -e[at(j, 2)]
+        end
+        μ, r = T[e[at(j, 0)] for j in L], T[e[at(j, 2)] for j in L]
+        κ = μ .- x[L]
+        return _KinkMarginal{T}(
+            C, L, x[C], gs[C] .+ H[C, L] * κ, -H[C, C], -H[L, C],
+            gs[L] .+ diag(H)[L] .* κ, μ, r, T[inv(sqrt(-H[j, j])) for j in L],
+            T[j in sep ? e[at(j, 0)] : x[j] for j in C], T[j in sep ? e[at(j, 2)] : 0 for j in C]
+        )
+    end
+    m = marginal(xHg..., e)
+    T = eltype(m.xC)
+    ldS = sum(log, m.s; init = zero(T))
+    if isempty(C)
+        pieces = [KinkSplitRE(T[], zeros(T, 0, 0), Int[], 0, T[], T[], T[], NTuple{2, Float64}[], zero(T), nothing, 0)]
+    else
+        vals(v) = map(x -> Float64(_laplace_value(x)), v)
+        m0 = marginal(b, H0, vals(xHg[3]), ef)
+        pos = findall(in(sep), C)
+        at_kink = fill(NaN, length(C))
+        at_kink[pos] .= _kink_up.(m0.μC[pos])
+        unb = fill(Inf, length(C))
+        c = _edge_pin(m0, b[C], nothing, -unb, unb, 1.0e-6; kinks = (at_kink, 2 .* m0.rC))
+        c === nothing && return nothing
+        cc = (repeat(pos, 2), repeat([0, 2]; inner = length(pos)), vcat(c.b[pos] .== at_kink[pos], falses(length(pos))))
+        pieces = _ghq_kink_pieces(
+            m, c.b, _logfb_hessian(m0, c.b), cc, vcat(m0.μC[pos], m0.rC[pos]),
+            vcat(m.μC[pos], m.rC[pos]), nothing; centered = true
+        )
+        pieces === nothing && return nothing
+    end
+    return [KinkCondRE(p, m, ldS + p.log_det_S, prior, length(b)) for p in pieces]
 end

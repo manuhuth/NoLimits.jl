@@ -699,8 +699,10 @@ This release changes the plotting API without deprecation paths:
   Gaussian expansion at a mode held there overstated the marginal likelihood without bound
   as the scale goes to 0. Objective values, gradients and estimates of models with such
   random effects change. Fits with held modes log an info message and keep their
-  convergence flag. `GHQuadrature` does not split batches with more than 6 such
-  coordinates; with a held mode these still warn and are marked as not converged.
+  convergence flag. In batches with several such coordinates, `GHQuadrature` uses their
+  conditional independence given the other random effects (for example individuals nested
+  in sites). Batches with more than 6 coupled coordinates near their kinks are not split;
+  with a held mode these warn and are marked as not converged.
 
 - `Laplace`, `FOCEI` and `GHQuadrature` fits, their developer-API functions,
   `get_marginal_likelihood` and the Laplace ranking of `Multistart` recognize the kinks of
