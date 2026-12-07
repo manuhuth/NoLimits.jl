@@ -601,7 +601,7 @@ end
     @test isfinite(cdll_ln(x̂))
     @test ForwardDiff.gradient(cdll_ln, x̂) ≈ FiniteDifferences.grad(FiniteDifferences.central_fdm(5, 1), cdll_ln, x̂)[1] rtol = 1.0e-6
     # fit_cv and Pooled use the same value, not zeros (#603).
-    newdf = transform(df, :ID => ByRow(id -> "new_" * id) => :ID)
+    newdf = DataFrames.transform(df, :ID => ByRow(id -> "new_" * id) => :ID)
     folds = cross_validate(dm_ln, 3; kind = :id, rng = Xoshiro(1))
     cv = fit_cv(
         folds, NoLimits.Laplace(); constants = (m = θ̂.m, s = θ̂.s),
