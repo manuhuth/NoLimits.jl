@@ -919,7 +919,7 @@ end
 function _foce_sum_logpdf(dists, ys, vobs, ::Type{T}) where {T}
     ll = zero(T)
     for j in eachindex(dists)
-        ll += convert(T, _focei_obs_scale(vobs, j, logpdf(dists[j], ys[j])))
+        ll += convert(T, _focei_obs_scale(vobs, j, _outcome_logpdf(dists[j], ys[j])))
     end
     return isfinite(ll) ? ll : T(-Inf)
 end

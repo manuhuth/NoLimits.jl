@@ -479,3 +479,64 @@ _nl432_w = [0.0]
     @test collect(get_params(fit(bare); scale = :transformed)) ≈
         collect(get_params(rf; scale = :transformed)) rtol = 1.0e-6
 end
+
+@testset "Enzyme smoke: ODE state at a parameter-dependent time (rev) (#568)" begin
+    # Logistic growth (numerical path only), read at t - τ exp(η): the solve also stops at
+    # the parameter times. Before #568 the reverse gradient was biased in r (0.2-6 %) and,
+    # with times on saved points (τ = 0.5, η = 0), lost most of the τ and η derivatives.
+    m = @Model begin
+        @fixedEffects begin
+            r = RealNumber(0.8; scale = :log)
+            τ = RealNumber(0.3)
+            ω = RealNumber(0.4; scale = :log)
+            σ = RealNumber(0.25; scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @randomEffects begin
+            η = RandomEffect(Normal(0.0, ω); column = :ID)
+        end
+        @DifferentialEquation begin
+            D(x1) ~ r * x1 * (1 - x1 / 10.0)
+        end
+        @initialDE begin
+            x1 = 1.0
+        end
+        @formulas begin
+            y ~ Normal(x1(t - τ * exp(η)), σ)
+        end
+    end
+    m = set_solver_config(m; kwargs = (; abstol = 1.0e-10, reltol = 1.0e-10))
+    tt = [1.0, 1.5, 2.0, 2.5, 3.0]
+    yy = [10.0 / (1 + 9.0 * exp(-0.75 * (s - 0.45))) + 0.2 * (-1)^i for (i, s) in enumerate(tt)]
+    dm = DataModel(m, DataFrame(ID = 1, t = tt, y = yy); primary_id = :ID, time_col = :t)
+    _, batch_infos, const_cache = NoLimits._build_re_batch_infos(dm, NamedTuple())
+    ll_cache = NoLimits.build_ll_cache(dm)
+    info = batch_infos[1]
+    θ0 = get_θ0_untransformed(dm.model.fixed.fixed)
+    θ5 = copy(θ0)
+    θ5.τ = 0.5
+    rev = set_runtime_activity(Enzyme.Reverse)
+    for (θu, b) in ((θ0, [0.2]), (θ5, [0.0]))
+        fb = bv -> NoLimits._laplace_logf_batch_impl(dm, info, θu, bv, const_cache, ll_cache)
+        # θ through the conditional likelihood (Enzyme cannot type the RE prior term)
+        ηb = ComponentArray(η = b[1])
+        fθ = v -> NoLimits._loglikelihood_individual(dm, 1, ComponentArray(v, getaxes(θu)), ηb, ll_cache)
+        @test collect(Enzyme.gradient(rev, Const(fb), copy(b))[1]) ≈ ForwardDiff.gradient(fb, b) rtol = 1.0e-6
+        v = collect(θu)
+        @test collect(Enzyme.gradient(rev, Const(fθ), copy(v))[1]) ≈ ForwardDiff.gradient(fθ, v) rtol = 1.0e-6
+    end
+
+    # the fit-time check no longer refuses the numerical path (VEM differentiates the joint
+    # objective by `adtype`)
+    ad = NoLimits.Optimization.AutoEnzyme(;
+        mode = rev, function_annotation = Enzyme.Duplicated
+    )
+    fit(adt) = fit_model(
+        dm, NoLimits.VEM(; adtype = adt, optim_kwargs = (; maxiters = 5)); rng = Xoshiro(1)
+    )
+    rf, re = fit(NoLimits.Optimization.AutoForwardDiff()), fit(ad)
+    @test collect(get_params(re; scale = :transformed)) ≈
+        collect(get_params(rf; scale = :transformed)) rtol = 1.0e-5
+end

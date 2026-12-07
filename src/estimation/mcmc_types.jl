@@ -418,13 +418,17 @@ NoLimits-managed keys:
 - `q_init` (optional custom variational family)
 - `adtype` (default: `Turing.AutoForwardDiff()`)
 - `progress` / `show_progress` (default: `false`)
-- `convergence_window`, `convergence_rtol`, `convergence_atol` (NoLimits convergence rule)
+- `convergence_window`, `convergence_rtol`, `convergence_atol`, `convergence_qtol`
+  (NoLimits convergence rule)
+- `callback` (optional, called after every iteration; still called when NoLimits records q)
 
-The convergence flag is `true` when the run stops before `max_iter`, or when the ELBO trace
-is stationary over the last `convergence_window` iterations (defaults `20`,
-`convergence_rtol = 0`, `convergence_atol = 1e-6`). It certifies ELBO stationarity only,
-not that the variational distribution is close to its optimum: the ELBO changes little
-with the scale of the variational distribution.
+The convergence flag is `true` when the run stops before `max_iter`, or when, over the last
+`convergence_window` iterations (default `20`), both the ELBO trace (`convergence_rtol = 0`,
+`convergence_atol = 1e-6`) and the marginal means and standard deviations of the variational
+distribution are stationary. The second test allows a drift of `convergence_qtol` (default
+`0.05`) marginal standard deviations between the two halves of the window;
+`convergence_qtol = Inf` turns it off. The flag certifies stationarity over the last window,
+not that the variational distribution is at its optimum.
 
 !!! note
     VI is not supported for models with random effects. Use `MCMC` for full Bayesian
@@ -441,7 +445,8 @@ function VI(; turing_kwargs = NamedTuple())
         "VI", turing_kwargs,
         (
             :max_iter, :family, :q_init, :algorithm, :adtype, :progress, :show_progress,
-            :convergence_window, :convergence_rtol, :convergence_atol,
+            :convergence_window, :convergence_rtol, :convergence_atol, :convergence_qtol,
+            :callback,
         )
     )
     return VI(turing_kwargs)

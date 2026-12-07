@@ -692,8 +692,18 @@ end
     m_ref = sum(w * (1 / (1 + exp(0.5 - 0.7 * x))) * pdf(Normal(), x) for (x, w) in zip(-12:0.001:12, Iterators.repeated(0.001)))
     @test NL._foce_re_mean(LogitNormal(-0.5, 0.7)) ≈ m_ref rtol = 1.0e-8
     θln = NL.get_params(dm_ln; scale = :untransformed)
-    # No analytic `mean`: the `eta = :mean` plug-in is the Monte Carlo population mean, not 0 (#592).
-    @test isfinite(NL.complete_data_loglikelihood(dm_ln, θln; eta = :mean))
+    # No analytic `mean`: the `eta = :mean` plug-in is the quadrature mean of
+    # `predict(re_mode = :population)`, not 0, and differentiable in θ (#592).
+    cdll_ln(x) = NL.complete_data_loglikelihood(dm_ln, ComponentArray(x, getaxes(θln)); eta = :mean)
+    x_ln = collect(θln)
+    @test isfinite(cdll_ln(x_ln))
+    @test NL._default_random_effects_from_dm(dm_ln, NamedTuple(), θln)[1].p == NL._foce_re_mean(LogitNormal(-0.5, 0.7))
+    eta_ref = (; p = NamedTuple{(Symbol.(1:4)...,)}(ntuple(_ -> m_ref, 4)))
+    @test cdll_ln(x_ln) ≈ NL.complete_data_loglikelihood(dm_ln, θln; eta = eta_ref) rtol = 1.0e-10
+    gr_ln = ForwardDiff.DiffResults.GradientResult(x_ln)
+    ForwardDiff.gradient!(gr_ln, cdll_ln, x_ln)
+    @test ForwardDiff.DiffResults.value(gr_ln) ≈ cdll_ln(x_ln) rtol = 1.0e-12
+    @test ForwardDiff.DiffResults.gradient(gr_ln) ≈ FiniteDifferences.grad(central_fdm(5, 1), cdll_ln, x_ln)[1] rtol = 1.0e-6
     vln, gln = NL.objective_and_gradient(NL.FOCE(), dm_ln, θln)
     objln(x) = NL.objective_and_gradient(NL.FOCE(), dm_ln, ComponentArray(x, getaxes(θln)))[1]
     @test isfinite(vln)

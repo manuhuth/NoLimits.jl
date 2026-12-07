@@ -75,7 +75,7 @@ struct LaplaceREIndex{L, M}
     level_to_index::M
 end
 
-struct LaplaceRECache{N, D, S, I, X, TMP}
+struct LaplaceRECache{N, D, S, I, X, TMP, TMPS}
     re_names::N
     dims::D
     is_scalar::S
@@ -87,6 +87,9 @@ struct LaplaceRECache{N, D, S, I, X, TMP}
     # `nothing` (TMP=Nothing) for the rare heterogeneous case (individuals with
     # different numbers of RE levels per RE group).
     eta_template::TMP
+    # Heterogeneous case only: one template per individual, shared between individuals
+    # with the same level counts (#582). `nothing` when `eta_template` is set.
+    eta_templates::TMPS
 end
 
 struct REIndividualRowIndex{LA, LO, PA, PO}
@@ -2006,7 +2009,28 @@ function _build_laplace_re_cache(model, individuals, values_nt)
     else
         nothing
     end
-    return LaplaceRECache(re_names, dims, is_scalar, ind_level_ids, re_index, eta_template)
+    eta_templates = if eta_template === nothing && !isempty(individuals)
+        # Same shapes as the NamedTuple `build_eta_individual` assembled per call before
+        # #582: one level gives a scalar or a vector, several give a vector of them.
+        by_sig = Dict{Vector{Int}, Any}()
+        templates = map(ind_level_ids) do ids_by_re
+            get!(by_sig, length.(ids_by_re)) do
+                nt_pairs = Pair{Symbol, Any}[]
+                for (ri, re) in enumerate(re_names)
+                    n = length(ids_by_re[ri])
+                    z = is_scalar[ri] ? 0.0 : zeros(dims[ri])
+                    push!(nt_pairs, re => (n == 1 ? z : [copy(z) for _ in 1:n]))
+                end
+                ComponentArray(NamedTuple(nt_pairs))
+            end
+        end
+        identity.(templates)   # concrete eltype when all individuals share a signature
+    else
+        nothing
+    end
+    return LaplaceRECache(
+        re_names, dims, is_scalar, ind_level_ids, re_index, eta_template, eta_templates
+    )
 end
 
 """

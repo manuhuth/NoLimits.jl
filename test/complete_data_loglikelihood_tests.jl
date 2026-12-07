@@ -4,6 +4,7 @@ using DataFrames
 using Distributions
 using ComponentArrays
 using ForwardDiff
+import FiniteDifferences
 using NoLimits: complete_data_loglikelihood, loglikelihood, get_random_effects,
     get_params, get_θ0_untransformed
 
@@ -217,6 +218,22 @@ end
     # per-individual breakdown sums to the scalar
     per = complete_data_loglikelihood_per_individual(npf_dm, θ0; eta = :ebe)
     @test isapprox(sum(per.complete_data_loglikelihood), ebe; rtol = 1.0e-8)
+end
+
+# The `eta = :mean` plug-in b * Age depends on θ and stays Dual under ForwardDiff; it used
+# to drop to 0 there, so the AD value and gradient belonged to another function (#592).
+@testset "complete_data_loglikelihood :mean is differentiable in θ (#592)" begin
+    dm = fx_recov_dm()
+    θ = get_θ0_untransformed(dm)
+    f(x) = complete_data_loglikelihood(dm, ComponentArray(x, getaxes(θ)); eta = :mean)
+    x = collect(θ)
+    eta = (; η = (; A = 30θ.b, B = 40θ.b, C = 35θ.b, D = 45θ.b))
+    @test f(x) ≈ complete_data_loglikelihood(dm, θ; eta = eta) rtol = 1.0e-12
+    r = ForwardDiff.DiffResults.GradientResult(x)
+    ForwardDiff.gradient!(r, f, x)
+    @test ForwardDiff.DiffResults.value(r) ≈ f(x) rtol = 1.0e-12
+    fd = FiniteDifferences.grad(FiniteDifferences.central_fdm(5, 1), f, x)[1]
+    @test ForwardDiff.DiffResults.gradient(r) ≈ fd rtol = 1.0e-6
 end
 
 # Crossed grouping columns (:ID and :RATER, rotating assignment): an individual spans

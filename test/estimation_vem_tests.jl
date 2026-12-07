@@ -617,7 +617,11 @@ end
     # planar layers start with |w| = 1: randn / √n gave small |w| for one RE and stopped
     # this flow fit at objective 82.2 against 64.03 for the dense family (#430)
     rd = fit_model(dm, NoLimits.VEM(; refine = false); rng = Xoshiro(2))
-    rf = fit_model(dm, NoLimits.VEM(; family = PlanarFlowFamily(2), refine = false); rng = Xoshiro(3))
+    # #565: the flow ELBO over fixed draws has no maximum; this unrefined fit ends at the cap
+    rf = @test_logs (:warn, r"PlanarFlowFamily fit stopped at the iteration cap") match_mode = :any fit_model(
+        dm, NoLimits.VEM(; family = PlanarFlowFamily(2), refine = false); rng = Xoshiro(3)
+    )
+    @test !get_converged(rf)
     @test abs(get_objective(rf) - get_objective(rd)) < 0.2
 end
 

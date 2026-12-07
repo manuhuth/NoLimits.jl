@@ -1344,17 +1344,20 @@ function _default_random_effects(
     return fill(ComponentArray(NamedTuple()), length(get_individuals(dm)))
 end
 
-# Population mean for RE distributions without an analytic `mean` (e.g. planar flows).
-# Fixed seed so predictions stay reproducible across calls.
+# Monte Carlo population mean, the last resort for RE distributions that have neither a
+# `mean` nor a quadrature rule in `_foce_re_mean`. Fixed seed so predictions stay
+# reproducible across calls.
 function _mc_mean(dist, dim::Int; n::Int = 2000)
     draws = rand(Xoshiro(0), dist, n)
     m = draws isa AbstractMatrix ? vec(mean(draws; dims = 2)) : [mean(draws)]
     return dim == 1 ? m[1] : m
 end
 
+# The one population value of a RE prior: `predict(re_mode = :population)` and
+# `complete_data_loglikelihood(eta = :mean)`. Keeps the Dual element type of `dist`.
 function _re_population_mean(re::Symbol, dist, dim::Int)
     return try
-        Distributions.mean(dist)
+        _foce_re_mean(dist)
     catch
         @warn "Random effect $(re): its distribution has no analytic mean; " *
             "using a Monte Carlo estimate of the population value." maxlog = 1

@@ -758,6 +758,9 @@ function _compute_uq_wald_re(
             A = nothing
         end
     end
+    # Louis information rejected only for its Monte Carlo error: used again below when the
+    # marginal Hessian is not positive definite (#584)
+    lou_mc = nothing
     if A !== nothing
         # Monte Carlo error of the SEs of the matrix inverted here (segments shifted by the same
         # deterministic penalty/extra_objective Hessian)
@@ -768,8 +771,11 @@ function _compute_uq_wald_re(
         if mc_rel !== nothing && maximum(mc_rel) > _LOUIS_MC_RTOL
             big = findall(>(_LOUIS_MC_RTOL), mc_rel)
             lst = join(["$(active_names[k]) $(round(100 * mc_rel[k]; digits = 1)) %" for k in big], ", ")
-            @warn "Louis standard errors carry a relative Monte Carlo error above $(round(Int, 100 * _LOUIS_MC_RTOL)) % ($lst). Refit with a larger `louis_draws`, or pass `re_approx` to compute_uq to use the marginal Hessian instead."
+            lou_mc = (; A = A, mc_rel = mc_rel, msg = "Louis standard errors carry an estimated relative Monte Carlo error above $(round(Int, 100 * _LOUIS_MC_RTOL)) % ($lst)")
+            A = nothing
         end
+    end
+    function louis_result(A, mc_rel)
         weighted = _has_likelihood_weights(dm)
         meat_diag = (; louis_se_mc_rel = mc_rel)
         Vt_raw = if vcov == :hessian
@@ -790,6 +796,7 @@ function _compute_uq_wald_re(
             fit_bounds = _fit_kw(res, :fit_bounds, nothing)
         )
     end
+    A === nothing || return louis_result(A, mc_rel)
 
     function obj_active(x_active::AbstractVector)
         θu = _θu_from_active(x_active)
@@ -875,6 +882,14 @@ function _compute_uq_wald_re(
         grad = grad_active
     )
     H_active = 0.5 .* (H_active .+ H_active')
+    if lou_mc !== nothing
+        # an indefinite marginal Hessian (estimate not at a maximum) gives no usable SEs
+        if !isposdef(Symmetric(H_active))
+            @warn "$(lou_mc.msg). The marginal Hessian is not positive definite at the estimate, so Wald UQ keeps the Louis information. Refit with a larger `louis_draws`." status = :monte_carlo_error
+            return louis_result(lou_mc.A, lou_mc.mc_rel)
+        end
+        @warn "$(lou_mc.msg); Wald UQ uses the FOCEI/Laplace marginal Hessian instead. Refit with a larger `louis_draws` to use the Louis information." status = :monte_carlo_error
+    end
 
     bread = _wald_bread(H_active, pseudo_inverse, active_names)
 

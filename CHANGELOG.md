@@ -57,6 +57,9 @@ This release changes the plotting API without deprecation paths:
   default for every `hutchinson_n` and makes the gradient stochastic. A non-default value
   emits a deprecation warning; the behaviour is unchanged. The docs example using them is
   removed.
+- Keyword `jitter` of `get_loglikelihood_quadrature` and `get_marginal_likelihood` is
+  deprecated and will be removed in the next breaking release (#594). It has no effect;
+  setting it emits a deprecation warning.
 
 ### Changes
 
@@ -496,6 +499,44 @@ This release changes the plotting API without deprecation paths:
   free rotation in a block of 3 or more dimensions. `get_params` of such a block is the
   mean of the matrices over the draws (mapped back into the structured set when
   eigenvalues are pinned) instead of the matrix at the mean of the free coordinates.
+
+- `Laplace`, `FOCEI` and `GHQuadrature` split the integral at the location of a
+  `Distributions.Laplace` random effect, where its log density has a kink (#595). The
+  Gaussian expansion at a mode held there overstated the marginal likelihood without bound
+  as the scale goes to 0. Objective values, gradients and estimates of models with such
+  random effects change. Fits with held modes log an info message and keep their
+  convergence flag. `GHQuadrature` does not split batches with more than 6 such
+  coordinates; with a held mode these still warn and are marked as not converged.
+
+- The convergence flag of `VI` also requires that the marginal means and standard
+  deviations of the variational distribution are stationary over the last
+  `convergence_window` iterations (#563), so some fits that were flagged converged no
+  longer are. The new `turing_kwargs` entry `convergence_qtol` (default `0.05` marginal
+  standard deviations) sets the tolerance; `Inf` turns the test off. Estimates are
+  unchanged.
+
+- Wald UQ with the Louis information falls back to the marginal Hessian when the estimated
+  relative Monte Carlo error of the Louis standard errors exceeds 10 % (#584); before, it
+  only warned. If that Hessian is not positive definite, the Louis information is kept,
+  with a warning. `louis = :online` is unchanged. The error estimate is itself noisy, so
+  some inaccurate standard errors are not detected.
+
+- `predict(re_mode = :population)` and `complete_data_loglikelihood(eta = :mean)` use a
+  fixed Gauss-Hermite quadrature for the mean of `LogitNormal` and `MvLogitNormal` random
+  effects instead of a Monte Carlo mean, which changes their values slightly (#592). The
+  `eta = :mean` value and gradient under ForwardDiff are now correct for priors whose mean
+  depends on the fixed effects; before, the mean was silently replaced by 0.
+
+- Developer API (#591): `mcem_e_step` applies the `MCEM_IS` sample-size ramp of the fit and
+  returns `new_state.ramp_full`; `saem_sufficient_statistics` throws an `ArgumentError`
+  for draws with importance weights instead of treating them as equally weighted.
+
+- `VEM` warns when an unrefined planar-flow fit ends at the iteration cap and names the
+  remedies (#565). Results are unchanged.
+
+- Enzyme reverse mode gives correct gradients for formulas that read an ODE state at a
+  parameter-dependent time (`x(t - τ)`) on the numerical ODE path (#568). It is still
+  refused for models with crossing nodes and for systems solved partly in closed form.
 
 ## v0.3.0
 

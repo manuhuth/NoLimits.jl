@@ -37,7 +37,8 @@ function _vi_info_elbos(info)
 end
 
 function _vi_converged(
-        info, max_iter::Int; window::Int = 20, rtol::Float64 = 0.0, atol::Float64 = 1.0e-6
+        info, max_iter::Int; window::Int = 20, rtol::Float64 = 0.0, atol::Float64 = 1.0e-6,
+        q_pass::Bool = true
     )
     isempty(info) && return false
     if length(info) < max_iter
@@ -55,7 +56,58 @@ function _vi_converged(
     a = @view elbos[(end - w + 1):(end - h)]
     b = @view elbos[(end - h + 1):end]
     se = sqrt(var(a) / length(a) + var(b) / length(b))
-    return abs(mean(a) - mean(b)) <= 2 * se + atol + rtol * abs(mean(b))
+    return q_pass && abs(mean(a) - mean(b)) <= 2 * se + atol + rtol * abs(mean(b))
+end
+
+# Marginal means and sds of the current variational distribution, from the keywords AdvancedVI
+# passes to `callback`; `nothing` for a family without `mean`/`var`.
+function _vi_q_snapshot(kw)
+    q = haskey(kw, :averaged_params) ? kw[:restructure](kw[:averaged_params]) : get(kw, :q, nothing)
+    q === nothing && return nothing
+    return try
+        vcat(Float64.(mean(q)), sqrt.(Float64.(var(q))))
+    catch err
+        err isa InterruptException && rethrow()
+        nothing
+    end
+end
+
+# `callback` of `Turing.vi`: keeps the q snapshots of the last `window` iterations, then calls
+# the user's callback. Earlier iterations are skipped, so the cost does not grow with max_iter.
+struct _VIQRecorder{F}
+    snaps::Vector{Vector{Float64}}
+    ok::Base.RefValue{Bool}
+    first_iter::Int
+    window::Int
+    user_cb::F
+end
+
+function (r::_VIQRecorder)(; kw...)
+    if r.ok[] && get(kw, :iteration, r.first_iter) >= r.first_iter
+        z = _vi_q_snapshot(kw)
+        if z === nothing
+            r.ok[] = false
+            empty!(r.snaps)
+        else
+            push!(r.snaps, z)
+            length(r.snaps) > r.window && popfirst!(r.snaps)
+        end
+    end
+    return r.user_cb === nothing ? nothing : r.user_cb(; kw...)
+end
+
+# The ELBO hardly changes with the scale of q, so the location and scale of q get the same
+# half-window test, each coordinate measured in marginal posterior sds of q (#563).
+function _vi_q_stationary(snaps, qtol::Float64)
+    (isinf(qtol) || isempty(snaps)) && return true, NaN
+    d = length(first(snaps)) ÷ 2
+    h = length(snaps) ÷ 2
+    h >= 2 || return false, NaN
+    σ = sum(z -> z[(d + 1):end], @view snaps[(end - h + 1):end]) / h
+    all(s -> isfinite(s) && s > 0, σ) || return false, NaN
+    σσ = vcat(σ, σ)
+    pass, drift, _ = NoLimits._half_window_test([z ./ σσ for z in snaps], qtol, 0.0)
+    return pass, Float64(drift)
 end
 
 function _vi_coord_names(varinfo, θ0_u::ComponentArray)
@@ -282,7 +334,9 @@ function NoLimits._vi_fit_impl(
     # Default 0: an ELBO difference is in nats, so a tolerance relative to |ELBO| loosens the test as the data grow (#563).
     conv_rtol = Float64(get(method.turing_kwargs, :convergence_rtol, 0.0))
     conv_atol = Float64(get(method.turing_kwargs, :convergence_atol, 1.0e-6))
+    conv_qtol = Float64(get(method.turing_kwargs, :convergence_qtol, 0.05))
     conv_window >= 1 || error("VI convergence_window must be >= 1.")
+    conv_qtol > 0 || error("VI convergence_qtol must be > 0 (Inf turns the test of q off).")
     conv_rtol >= 0 || error("VI convergence_rtol must be >= 0.")
     conv_atol >= 0 || error("VI convergence_atol must be >= 0.")
 
@@ -299,7 +353,14 @@ function NoLimits._vi_fit_impl(
             convergence_window = 0,
             convergence_rtol = 0.0,
             convergence_atol = 0.0,
+            convergence_qtol = 0.0,
+            callback = nothing,
         )
+    )
+    q_window = max(conv_window, 4)
+    callback = _VIQRecorder(
+        Vector{Vector{Float64}}(), Ref(true), max_iter - q_window + 1, q_window,
+        get(method.turing_kwargs, :callback, nothing)
     )
     # Turing >=0.45: `vi(rng, model, family, max_iter)` takes the variational FAMILY as the
     # third argument — a function `(rng, ldf) -> q` (e.g. `q_meanfield_gaussian`). `vi` builds
@@ -326,23 +387,30 @@ function NoLimits._vi_fit_impl(
         @debug "theta_0_untransformed ignored because turing_kwargs provides q_init."
     end
 
+    # `Turing.vi` also forwards its keywords to the family; keep `callback` away from it.
+    q_family = let q_init = q_init
+        (r, ldf; callback = nothing, kw...) -> q_init(r, ldf; kw...)
+    end
     out = if algorithm === nothing
         Base.invokelatest(
-            Turing.vi, rng, model_raw, q_init, max_iter; adtype = adtype,
-            show_progress = show_progress, vi_kwargs...
+            Turing.vi, rng, model_raw, q_family, max_iter; adtype = adtype,
+            show_progress = show_progress, callback = callback, vi_kwargs...
         )
     else
         Base.invokelatest(
-            Turing.vi, rng, model_raw, q_init, max_iter; adtype = adtype,
-            algorithm = algorithm, show_progress = show_progress, vi_kwargs...
+            Turing.vi, rng, model_raw, q_family, max_iter; adtype = adtype,
+            algorithm = algorithm, show_progress = show_progress, callback = callback,
+            vi_kwargs...
         )
     end
     posterior, trace, state = _vi_unpack_output(out)
     n_iter = length(trace)
     elbos = _vi_info_elbos(trace)
     final_elbo = isempty(elbos) ? NaN : elbos[end]
+    q_pass, q_drift = _vi_q_stationary(callback.snaps, conv_qtol)
     converged = _vi_converged(
-        trace, max_iter; window = conv_window, rtol = conv_rtol, atol = conv_atol
+        trace, max_iter; window = conv_window, rtol = conv_rtol, atol = conv_atol,
+        q_pass = q_pass
     )
 
     varinfo = DynamicPPL.VarInfo(model)
@@ -365,6 +433,8 @@ function NoLimits._vi_fit_impl(
             convergence_window = conv_window,
             convergence_rtol = conv_rtol,
             convergence_atol = conv_atol,
+            convergence_qtol = conv_qtol,
+            q_drift = q_drift,
         )
     )
     result = VIResult(

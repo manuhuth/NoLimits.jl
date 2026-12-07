@@ -494,8 +494,9 @@ with `d + 1` components enters through its `d` additive-log-ratio coordinates (`
 `n_b` refer to them); `b_star` is still passed on the natural scale. For a θ-gradient of the
 marginal use [`laplace_marginal_gradient`](@ref) (the Laplace fit's analytic envelope +
 trace-estimator gradient); naive AD through the recomputed mode is not supported.
-A mode at the location of a `Distributions.Laplace` random effect, where its log density has
-a kink, gives a warning: the expansion does not hold there (see the Laplace documentation).
+At a mode at (or within 8.3 posterior SD of) the location of a `Distributions.Laplace` random
+effect, where its log density has a kink, the integral is split there into one half-line per
+side, as in the `Laplace` objective (see the Laplace documentation).
 For a model without random effects the population forms (here, in [`ghq_marginal`](@ref),
 [`laplace_marginal_gradient`](@ref) and `objective_and_gradient`) return the exact
 `log p(y | θ)`, the log-likelihood, and its gradient.
@@ -507,22 +508,19 @@ function laplace_marginal(
         max_tries::Int = 6, adaptive::Bool = false, scale_factor = 0.0
     )
     return _laplace_marginal_batch(
-        dm, θ, batch, b_star, true; const_cache, cache, curvature, jitter, max_tries,
+        dm, θ, batch, b_star; const_cache, cache, curvature, jitter, max_tries,
         adaptive, scale_factor
     )
 end
 
-# `kink_check`: warn for a mode at the kink of a Laplace random effect (the population
-# forms check all batches at once).
 function _laplace_marginal_batch(
-        dm::DataModel, θ::ComponentArray, batch::REBatchInfo, b_star, kink_check::Bool;
+        dm::DataModel, θ::ComponentArray, batch::REBatchInfo, b_star;
         const_cache::REConstantsCache, cache = nothing,
         curvature::AbstractCurvature = ExactHessianCurvature(), jitter = 1.0e-6,
         max_tries::Int = 6, adaptive::Bool = false, scale_factor = 0.0
     )
     _dev_check_b(:laplace_marginal, batch, b_star)
     c = _dev_ll_cache(dm, cache, curvature)
-    kink_check && _warn_re_kink("laplace_marginal", _re_kink_count(dm, (batch,), θ, (b_star,), c))
     batch, b_star = _dev_chart(dm, batch, b_star)
     r = _edge_possible(dm) ? _edge_obj_term(
             dm, batch, θ, b_star, const_cache, c, 1;
@@ -563,13 +561,12 @@ function laplace_marginal(
     )
     T = promote_type(Float64, eltype(θ))
     isempty(infos) && return convert(T, _dev_marginal_no_re(dm, θ_re, cache))::T
-    _warn_re_kink("laplace_marginal", _re_kink_count(dm, infos, θ_re, bstars, cache))
     total = zero(T)
     for bi in eachindex(infos)
         w = _batch_weight(dm, get_inds(infos[bi]))
         iszero(w) && continue
         lm = _laplace_marginal_batch(
-            dm, θ_re, infos[bi], bstars[bi], false; const_cache = cc,
+            dm, θ_re, infos[bi], bstars[bi]; const_cache = cc,
             cache = cache, curvature = curvature, jitter = jitter,
             max_tries = max_tries, adaptive = adaptive, scale_factor = scale_factor
         )
@@ -734,10 +731,6 @@ function _dev_laplace_population(
         inner = inner, hessian = hess, cache_opts = LaplaceCacheOptions(0.0),
         multistart = multistart, rng = rng, serialization = serialization, hmode = curvature
     )
-    _warn_re_kink(
-        "laplace_marginal_gradient",
-        _re_kink_count(dm, infos, θ_re, ebe.bstar_cache.b_star, cache)
-    )
     if !isfinite(obj)
         @warn "laplace_marginal_gradient: the Laplace expansion is invalid at b* (-H " *
             "degenerate or not factorizable; b* may not be a true mode). Returning -Inf."
@@ -773,8 +766,10 @@ there (in the transport reference space for bounded-support random effects). `le
 per-batch level `GHQuadrature(level = :auto)` starts from). The `ForwardDiff` gradient
 differentiates the mode and
 curvature as well, so it is the gradient of this value. Batches of weight 0 are skipped.
-A mode at the location of a `Distributions.Laplace` random effect, where its log density has
-a kink, gives a warning: the mode-centered rule does not hold there.
+A mode at (or within 8.3 posterior SD of) the location of a `Distributions.Laplace` random
+effect, where its log density has a kink, gets the rule split there into one half-line per
+side (see the GHQuadrature documentation); batches with more than 6 Laplace random-effect
+coordinates keep the unsplit rule, with a warning.
 """
 function ghq_marginal(
         dm::DataModel, θ::ComponentArray, batch::REBatchInfo;
@@ -835,7 +830,8 @@ end
 
 # EB modes for the kink check of the GHQ primitives (#595), solved as `_ghq_batch_ll` would
 # solve them and passed on to it, so the value is unchanged; `nothing` entries without a
-# Laplace random effect. Warns once for the batches with a mode at the kink.
+# Laplace random effect. Warns once for the batches with a mode at a kink that the rule does
+# not split.
 function _dev_ghq_kink_modes(dm::DataModel, infos, θ_re, cc, c, inner, kink_check::Bool)
     bs = Vector{Any}(nothing, length(infos))
     (kink_check && _re_kink_possible(dm)) || return bs
@@ -844,7 +840,7 @@ function _dev_ghq_kink_modes(dm::DataModel, infos, θ_re, cc, c, inner, kink_che
         (get_n_b(infos[bi]) == 0 || iszero(_batch_weight(dm, get_inds(infos[bi])))) && continue
         bs[bi] = _ghq_bstar_batch(dm, infos[bi], θf, cc, c; inner = inner)
     end
-    n = count(bi -> bs[bi] !== nothing && _re_kink_pinned(dm, infos[bi], θf, bs[bi], c), eachindex(infos))
+    n = count(bi -> bs[bi] !== nothing && _re_kink_unsplit(dm, infos[bi], θf, bs[bi], c), eachindex(infos))
     _warn_re_kink("ghq_marginal", n)
     return bs
 end
@@ -1766,7 +1762,7 @@ function _mcem_estep_init(dm::DataModel, θ::ComponentArray, method::MCEM, rng::
         cache1 = cache1, batch_infos = batch_infos, re_names = re_names, re_types = re_types,
         samples_by_batch = Vector{Matrix{Float64}}(undef, nb),
         weights_store = Vector{Union{Nothing, Vector{Float64}}}(nothing, nb),
-        ess_store = fill(NaN, nb), batches_buf = Int[],
+        ess_store = fill(NaN, nb), batches_buf = Int[], ramp_full = true,
     )
 end
 
@@ -1782,6 +1778,11 @@ call (reproduces the fit's prior-mean seeding); thread the returned `new_state` 
 next call so warm-start / IS-proposal adaptation / per-batch RNGs persist across iterations.
 `constants_re` is fixed by the first call; a later call may omit it, and a different one is an
 `ArgumentError`.
+
+With `MCEM_IS(ramp = true)` the number of draws per batch follows the fit's ramp, which
+depends on `state.iter` and the method's `maxiters`. `new_state.ramp_full` is `false` while that
+number is below `n_samples`; the fit does not stop on its convergence test in such an
+iteration, and a driver should not either. It is `true` for MCMC E-steps.
 
 Returns the per-batch posterior draws (feed directly to [`mcem_q_objective_and_gradient`](@ref))
 and the updated state. Draws are deterministic in the per-batch RNGs, so a fixed `rng` on the
@@ -1807,6 +1808,7 @@ function mcem_e_step(
     # Force a full refresh on iter 1 and on the MCMC-warmup -> IS switch (matches the fit).
     sched = st.prev_use_mcmc === use_mcmc ? method.update_schedule : :all
     updated = copy(_schedule_batches!(st.batches_buf, sched, nb, iter, rng))
+    ramp_full = true
 
     if use_mcmc
         mcmc_es = _mcmc_e_step(method.e_step)
@@ -1837,11 +1839,13 @@ function mcem_e_step(
         end
     else
         is_es = method.e_step
+        n_iter = is_es.ramp ? _mcem_is_ramp(iter, is_es.n_samples, method.em.maxiters) : is_es.n_samples
+        ramp_full = n_iter == is_es.n_samples
         for bi in updated
             info = batch_infos[bi]
             samps, log_ws, ess = _is_sample_batch(
                 dm_s, info, θ, st.const_cache, st.cache1, st.batch_rngs[bi],
-                st.re_names, st.re_types, is_es, st.proposal_blocks[bi]
+                st.re_names, st.re_types, is_es, st.proposal_blocks[bi]; n_samples = n_iter
             )
             st.samples_by_batch[bi] = samps
             st.weights_store[bi] = log_ws
@@ -1861,7 +1865,7 @@ function mcem_e_step(
             draws[bi] = RandomEffectPosteriorSample(S_bi, st.weights_store[bi], st.ess_store[bi], :importance)
         end
     end
-    new_state = merge(st, (iter = iter + 1, prev_use_mcmc = use_mcmc))
+    new_state = merge(st, (iter = iter + 1, prev_use_mcmc = use_mcmc, ramp_full = ramp_full))
     return draws, new_state
 end
 
@@ -1930,6 +1934,11 @@ function _saem_draws_to_chains(draws::AbstractVector{<:RandomEffectPosteriorSamp
         c > 0 && (S = S == 0 ? c : min(S, c))
     end
     S == 0 && error("saem_sufficient_statistics: draws contain no samples.")
+    any(d -> get_log_weights(d) !== nothing, draws) && throw(
+        ArgumentError(
+            "saem_sufficient_statistics: the draws carry importance weights, which the SAEM statistics do not use. Pass equally weighted draws: `sample_random_effect_draws(...; method = :mcmc)` or `mcem_e_step` with an `MCEM_MCMC` E-step."
+        )
+    )
     b_chains = Vector{Vector{Vector{Float64}}}(undef, nb)
     for bi in 1:nb
         m = get_draws(draws[bi])
@@ -1967,7 +1976,8 @@ end
     saem_sufficient_statistics(dm, θ, draws, idx; ...) -> stats
 
 Per-subject-additive SAEM sufficient statistics at natural-scale `θ` and FIXED posterior
-`draws` (`Vector{RandomEffectPosteriorSample}`, one per batch, e.g. from [`mcem_e_step`]).
+`draws` (`Vector{RandomEffectPosteriorSample}`, one per batch, e.g. from [`mcem_e_step`] with
+an `MCEM_MCMC` E-step).
 Reuses the fit's `_saem_builtin_collect_current_stats`, so the population form (all batches)
 is bit-identical to the SAEM fit's per-iteration current statistics and plugs straight into
 [`saem_closed_form_mstep`].
@@ -1988,7 +1998,9 @@ Federated aggregation: `outcome`/`hmm` fields are plain sums (add directly acros
 `re` moments are additive after de-normalizing (`Σx = mean*n`, `Σxx' = second*n`), summing,
 then re-dividing by the pooled `n`. The `idx` form returns batch `idx`'s contribution; summed
 this way over batches it equals the population form (the per-subject seam for DP / federation).
-Draws are treated as equally-weighted MCMC draws, matching the SAEM MH sampler.
+Draws must be equally weighted, as the SAEM MH sampler's are: draws with importance weights
+(`sample_random_effect_draws` with its default `method = :importance`, or `mcem_e_step` with
+`MCEM_IS`) raise an `ArgumentError`.
 Pass the fit's fixed-effect `constants` (as to [`saem_closed_form_mstep`]) so that a random
 effect whose mean is fixed by them gets its moments about that known mean, as in the fit.
 With batch weights ([`get_weights`](@ref)) every contribution is multiplied by its
@@ -2373,10 +2385,9 @@ function laplace_marginal(
         ctx.dm, symmetrize_psd_parameters(θ, get_fixed(get_model(ctx.dm))), ctx.constants_re,
         cache, ebe_options, rng; rescue = rescue
     )
-    _warn_re_kink("laplace_marginal", _re_kink_count(ctx.dm, ctx.batch_infos, θ, bstars, cache))
     return sum(
         _batch_weight(ctx.dm, get_inds(ctx.batch_infos[bi])) * _laplace_marginal_batch(
-                ctx.dm, θ, ctx.batch_infos[bi], bstars[bi], false;
+                ctx.dm, θ, ctx.batch_infos[bi], bstars[bi];
                 const_cache = ctx.const_cache, cache = cache,
                 curvature = curvature, kwargs...
             )

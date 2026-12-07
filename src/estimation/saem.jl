@@ -694,8 +694,9 @@ that `Laplace`/`FOCEI`/`GHQuadrature` maximize.
   identical for every value. No information is stored under `MiniBatch` or
   `anneal_to_fixed`.
   `get_notes(res).louis` also stores a batch-means estimate of the Monte Carlo error of
-  the Louis standard errors under `:posterior` (`se_mc`, `se_mc_rel`), and `compute_uq` warns when a relative
-  error exceeds 10 %; it is large for the SD of a random effect with few levels.
+  the Louis standard errors under `:posterior` (`se_mc`, `se_mc_rel`); when a relative error
+  exceeds 10 %, `compute_uq` warns and falls back to the marginal Hessian. The error is large
+  for the SD of a random effect with few levels.
 - `louis_draws::Int = 500`: E-step iterations of the `:posterior` phase.
 """
 struct SAEM{O, K, A, SO, L, U} <: FittingMethod

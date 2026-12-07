@@ -23,11 +23,71 @@
 # tolerance of the default inner solve (`NewtonInner(x_abstol = 1e-10)`).
 const _KINK_TOL = 1.0e-8
 
-struct _KinkSet
+struct _KinkSet{E}
     ys::Vector{Float64}    # observed values of the active observations
     sel::Vector{Int}       # their positions in `_focei_obs_dists_batch` order
-    c::Vector{Float64}     # their residuals at the mode
-    J::Matrix{Float64}     # ∂c/∂b at the mode (full row rank)
+    c::Vector{Float64}     # their residuals at the mode, then 0 for each edge row
+    J::Matrix{Float64}     # ∂c/∂b at the mode (full row rank), edge rows last
+    ecoords::E             # `nothing`, or the batch edges `(js, sg, act)` (laplace_edge.jl)
+    em::Vector{Int}        # entries of `ecoords` held on their edge: rows `_edge_row`
+end
+_KinkSet(ys, sel, c, J) = _KinkSet(ys, sel, c, J, nothing, Int[])
+
+# Constraint row of a held entry of `_edge_coords`: -sg (b_j - e) >= 0 inside the support
+# for an edge, b_j - μ for a Laplace random-effect kink (`sg` 0).
+_edge_row(s::Int) = s == 0 ? 1 : -s
+
+# The kink set `ks` with the active support edges `em` of `coords` stacked as constraint
+# rows (#597): the kink rows kept are linearly independent on the free coordinates (a row
+# in the span of the edge rows is implied by them). `nothing` when no kink row remains.
+function _kink_with_edges(ks::_KinkSet, coords, em::Vector{Int}, nb::Int)
+    isempty(em) && return ks
+    js, sg, _ = coords
+    free = setdiff(1:nb, js[em])
+    isempty(free) && return nothing
+    Jf = ks.J[:, free]
+    F = qr(Matrix(transpose(Jf)), ColumnNorm())
+    d = abs.(diag(F.R))
+    (isempty(d) || d[1] == 0) && return nothing
+    rank = count(>(1.0e-10 * d[1]), d)
+    keep = sort!(F.p[1:rank])
+    E = zeros(length(em), nb)
+    for (r, m) in enumerate(em)
+        E[r, js[m]] = _edge_row(sg[m])
+    end
+    return _KinkSet(
+        ks.ys[keep], ks.sel[keep], vcat(ks.c[keep], zeros(length(em))),
+        vcat(ks.J[keep, :], E), coords, em
+    )
+end
+
+# The constraints of `ks` at (θ, b): kink residuals, then the rows of the held entries.
+function _kink_constraints(
+        dm::DataModel, info::REBatchInfo, θ::ComponentArray, b,
+        const_cache::REConstantsCache, cache::_LLCache, ks::_KinkSet
+    )
+    r = _kink_residuals(dm, info, θ, b, const_cache, cache, ks.ys, ks.sel)
+    ks.ecoords === nothing && return r
+    js, sg, _ = ks.ecoords
+    e = _edge_values(dm, info, θ, cache, ks.ecoords)
+    return vcat(r, [_edge_row(sg[m]) * (b[js[m]] - e[m]) for m in ks.em])
+end
+
+# Slope of log f along the active edge coordinates on the kink manifold (#597): the edge
+# multipliers of the stacked system, g + Jᵀν on those coordinates. The one-sided slope
+# ForwardDiff returns there depends on the side of the kink.
+function _kink_edge_tilt(g::AbstractVector, ks::_KinkSet)
+    nk = length(ks.sel)
+    F = lu(ks.J * transpose(ks.J); check = false)
+    issuccess(F) || return g
+    ν = -(F \ (ks.J * g))
+    gt = g .+ transpose(ks.J[1:nk, :]) * ν[1:nk]
+    out = copy(g)
+    js = ks.ecoords[1]
+    for m in ks.em
+        out[js[m]] = gt[js[m]]
+    end
+    return out
 end
 
 # c_A(θ, b) = y_A - μ_A(θ, b) for the observations `sel`; NaN when the model fails.
@@ -110,11 +170,21 @@ function _kink_sensitivity(
         const_cache::REConstantsCache, cache::_LLCache, ks::_KinkSet
     )
     J = ks.J
+    nk = length(ks.sel)
     F = lu(J * transpose(J); check = false)
     issuccess(F) || return nothing
-    # u moves every active residual to c > 0; p is the step back onto the manifold
-    u = transpose(J) * (F \ Float64[sum(abs, view(J, k, :)) for k in axes(J, 1)])
+    # u moves every kink residual to c > 0 and keeps the edge rows (u = 0 on coordinates
+    # held on an edge); p is the step back onto the manifold
+    u = transpose(J) *
+        (F \ Float64[k <= nk ? sum(abs, view(J, k, :)) : 0.0 for k in axes(J, 1)])
     p = transpose(J) * (F \ ks.c)
+    # exactly 0 on held coordinates: a rounding step could leave the support
+    if ks.ecoords !== nothing
+        for m in ks.em
+            u[ks.ecoords[1][m]] = 0.0
+            p[ks.ecoords[1][m]] = 0.0
+        end
+    end
     t = _KINK_TOL / (2 * maximum(abs, u))
     s1 = _kink_branch_sensitivity(dm, info, θ, b .- p .+ t .* u, const_cache, cache, ks)
     s1 === nothing && return nothing
@@ -122,6 +192,7 @@ function _kink_sensitivity(
     s2 === nothing && return nothing
     return (
         grad_logf = 2 .* s1.grad_logf .- s2.grad_logf, dbdθ = 2 .* s1.dbdθ .- s2.dbdθ,
+        dtilt = 2 .* s1.dtilt .- s2.dtilt,
     )
 end
 
@@ -131,7 +202,7 @@ function _kink_branch_sensitivity(
         const_cache::REConstantsCache, cache::_LLCache, ks::_KinkSet
     )
     axs = getaxes(θ)
-    nθ, nb, m = length(θ), length(b), length(ks.sel)
+    nθ, nb, m = length(θ), length(b), size(ks.J, 1)
     T = promote_type(eltype(θ), eltype(b))
     x = Vector{T}(undef, nθ + nb)
     copyto!(x, 1, θ, 1, nθ)
@@ -139,7 +210,7 @@ function _kink_branch_sensitivity(
     θof = z -> ComponentArray(z[1:nθ], axs)
     bof = z -> z[(nθ + 1):end]
     logf = z -> _laplace_logf_batch(dm, info, θof(z), bof(z), const_cache, cache)
-    cfun = z -> _kink_residuals(dm, info, θof(z), bof(z), const_cache, cache, ks.ys, ks.sel)
+    cfun = z -> _kink_constraints(dm, info, θof(z), bof(z), const_cache, cache, ks)
     tag = _nl_tag(_TagOnePassX(), x)
     chunk = ForwardDiff.Chunk(x)
     g = ForwardDiff.gradient(
@@ -153,7 +224,8 @@ function _kink_branch_sensitivity(
     Cθ, J = Jc[:, 1:nθ], Jc[:, (nθ + 1):end]
     W = zeros(T, nb, nb)
     C = zeros(T, nb, nθ)
-    if m < nb
+    ne = length(ks.em)
+    if m < nb || ne > 0
         # free directions remain: second derivatives of the Lagrangian B + νᵀc
         Fν = lu(J * transpose(J); check = false)
         issuccess(Fν) || return nothing
@@ -161,7 +233,7 @@ function _kink_branch_sensitivity(
         gbfun = z -> begin
             θz, bz = θof(z), bof(z)
             lag = bw -> _laplace_logf_batch(dm, info, θz, bw, const_cache, cache) +
-                dot(ν, _kink_residuals(dm, info, θz, bw, const_cache, cache, ks.ys, ks.sel))
+                dot(ν, _kink_constraints(dm, info, θz, bw, const_cache, cache, ks))
             cfg = ForwardDiff.GradientConfig(
                 lag, bz, ForwardDiff.Chunk(bz), _nl_tag(_TagOnePassFb(), bz, θz)
             )
@@ -175,12 +247,16 @@ function _kink_branch_sensitivity(
         Wm = M[:, (nθ + 1):end]
         W = (Wm .+ transpose(Wm)) ./ 2
     end
-    # m == n_b: W and C only enter dν/dθ, so zeros give db*/dθ = -J⁻¹ C_θ
+    # m == n_b without edge rows: W and C only enter dν/dθ, so zeros give db*/dθ = -J⁻¹ C_θ
     FK = lu([W transpose(J); J zeros(T, m, m)]; check = false)
     issuccess(FK) || return nothing
-    dbdθ = -(FK \ [C; Cθ])[1:nb, :]
+    sol = -(FK \ [C; Cθ])
+    dbdθ = sol[1:nb, :]
     all(isfinite, dbdθ) || return nothing
-    return (grad_logf = gθ .+ transpose(dbdθ) * gb, dbdθ = dbdθ)
+    # d/dθ of the held-coordinate slope g_j + (Jᵀν)_j = -row λ (`_kink_edge_tilt`)
+    sg = ks.ecoords === nothing ? Int[] : ks.ecoords[2][ks.em]
+    dtilt = -_edge_row.(sg) .* sol[(nb + m - ne + 1):(nb + m), :]
+    return (grad_logf = gθ .+ transpose(dbdθ) * gb, dbdθ = dbdθ, dtilt = dtilt)
 end
 
 # `_laplace_lift_bstar` for a mode on the kinks `ks`: the value of b* with the partials
@@ -220,41 +296,70 @@ function _kink_detect!(
 end
 
 # Modes at the kink of a `Distributions.Laplace` random-effect distribution (#595). log f has
-# a slope jump of 2/scale there, which the Laplace and Gauss-Hermite expansions at the mode
-# ignore: their value grows like -log(scale) per such level as the scale goes to 0, and the
-# gradient drops the dependence of the mode on the location. Detected and reported only.
-# ponytail: detection only; the split integral (one half-line per side) is the follow-up.
+# a slope jump of 2/scale there. The Laplace and FOCEI value splits the integral at the kink
+# (laplace_edge.jl) and GHQuadrature splits its rule (`_ghq_kink_measure`) for batches with
+# at most `_GHQ_MAX_KINKS` Laplace random-effect coordinates; fits report such modes with a
+# note, and only an unsplit GHQ batch with a warning.
 const _RE_KINK_TOL = 1.0e-6
+# RE constructors without a kink, besides `_EDGE_FREE_RE_TYPES`. Any other name can return a
+# `Distributions.Laplace`, e.g. `ifelse` or a helper function; the distributions decide then.
+const _KINK_FREE_RE_TYPES = (
+    :Beta, :Chisq, :Dirichlet, :Exponential, :Gamma, :InverseGamma, :InverseGaussian,
+    :LogitNormal, :MvLogitNormal, :Rayleigh, :Uniform, :Weibull,
+)
 function _re_kink_possible(dm::DataModel)
     types = values(get_re_types(get_random(get_model(dm))))
-    return any(s -> s === :Laplace || s === :unknown, types)
+    return any(s -> !(s in _EDGE_FREE_RE_TYPES || s in _KINK_FREE_RE_TYPES), types)
 end
 
-function _re_kink_pinned(dm::DataModel, info::REBatchInfo, θ::ComponentArray, b, cache::_LLCache)
-    (get_n_b(info) == 0 || length(b) != get_n_b(info)) && return false
+# (held, total): Laplace random-effect coordinates of the batch with the mode at the
+# location, and all Laplace random-effect coordinates of the batch.
+function _re_kink_held(dm::DataModel, info::REBatchInfo, θ::ComponentArray, b, cache::_LLCache)
+    (get_n_b(info) == 0 || length(b) != get_n_b(info)) && return (0, 0)
     tctx = _safe_theta_ctx(dm, info, _laplace_floatize(θ), cache)
-    tctx === nothing && return false
-    hit = Ref(false)
+    tctx === nothing && return (0, 0)
+    held = Ref(0)
+    total = Ref(0)
     _edge_foreach_coord(dm, info, tctx.dists) do j, _, d
         if d isa Distributions.Laplace
+            total[] += 1
             μ = Distributions.location(d)
-            abs(Float64(_laplace_value(b[j])) - μ) <= _RE_KINK_TOL * max(1.0, abs(μ)) && (hit[] = true)
+            abs(Float64(_laplace_value(b[j])) - μ) <= _RE_KINK_TOL * max(1.0, abs(μ)) && (held[] += 1)
         end
         return nothing
     end
-    return hit[]
+    return (held[], total[])
 end
 
-# Number of batches with a mode at such a kink; 0 without a Laplace random effect.
-function _re_kink_count(dm::DataModel, infos, θ::ComponentArray, bstars, cache)
+# A mode at a kink in a batch the GHQ rule does not split.
+function _re_kink_unsplit(dm::DataModel, info::REBatchInfo, θ::ComponentArray, b, cache::_LLCache)
+    held, total = _re_kink_held(dm, info, θ, b, cache)
+    return held > 0 && total > _GHQ_MAX_KINKS
+end
+
+# Number of batches with a mode at such a kink (`unsplit`: only those the GHQ rule does not
+# split); 0 without a Laplace random effect.
+function _re_kink_count(dm::DataModel, infos, θ::ComponentArray, bstars, cache; unsplit::Bool = false)
     _re_kink_possible(dm) || return 0
     c = cache isa AbstractVector ? cache[1] : cache
-    return count(bi -> _re_kink_pinned(dm, infos[bi], θ, bstars[bi], c), eachindex(infos))
+    return count(eachindex(infos)) do bi
+        unsplit ? _re_kink_unsplit(dm, infos[bi], θ, bstars[bi], c) :
+            _re_kink_held(dm, infos[bi], θ, bstars[bi], c)[1] > 0
+    end
 end
 
-# Warns when `n` > 0 and returns whether it did.
+_re_kink_batches(n) = "$(n) batch$(n == 1 ? "" : "es")"
+
+# Warning for GHQ batches with a mode at a kink whose rule is not split; returns whether it warned.
 function _warn_re_kink(label::AbstractString, n::Integer; fit::Bool = false)
     n > 0 || return false
-    @warn "$(label): the empirical Bayes modes of $(n) batch$(n == 1 ? "" : "es") lie at the location of a `Distributions.Laplace` random-effect distribution, where its log density has a kink. The Laplace, FOCEI and Gauss-Hermite approximations assume a smooth log density at the mode and do not hold there: their value exceeds the marginal likelihood by an amount that grows without bound as the Laplace scale goes to 0, and their gradient is wrong. SAEM, MCEM and MCMC do not use these approximations.$(fit ? " The fit is marked as not converged." : "")"
+    @warn "$(label): the empirical Bayes modes of $(_re_kink_batches(n)) lie at the location of a `Distributions.Laplace` random-effect distribution, where its log density has a kink, and these batches have more than $(_GHQ_MAX_KINKS) Laplace random-effect coordinates, so the quadrature rule is not split at the kinks. The mode-centered rule does not hold there: its value exceeds the marginal likelihood by an amount that grows without bound as the Laplace scale goes to 0. Laplace and FOCEI split the integral at the kink; SAEM, MCEM and MCMC do not use these approximations.$(fit ? " The fit is marked as not converged." : "")"
     return true
+end
+
+# Note for fits with modes at a kink where the integral (or rule) was split.
+function _note_re_kink(label::AbstractString, n::Integer, what::AbstractString)
+    n > 0 || return nothing
+    @info "$(label): the empirical Bayes modes of $(_re_kink_batches(n)) lie at the location of a `Distributions.Laplace` random-effect distribution, where its log density has a kink. The $(what) is split there into one half-line per side."
+    return nothing
 end

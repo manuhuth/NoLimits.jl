@@ -373,51 +373,46 @@ function _formulas_rewrite_all(ex, fun_syms::Set{Symbol})
     end
 end
 
-# Built through `_outcome_dist` so a Dual probability is range-checked on its primal value.
+# Built through `_outcome_dist` so a Dual probability is range-checked on its primal value:
+# `X(...)`, `Distributions.X(...)`, `X.(...)` and `map`/`broadcast(X, ...)` (#593). Calls
+# with keyword arguments keep the user's `check_args`.
 const _PROB_CHECKED_DISTS = (:Bernoulli, :Binomial, :Geometric, :NegativeBinomial, :Categorical)
+
+_is_prob_ctor(f) = f isa Symbol ? f in _PROB_CHECKED_DISTS :
+    f isa Expr && f.head == :. && length(f.args) == 2 && f.args[2] isa QuoteNode &&
+    f.args[2].value in _PROB_CHECKED_DISTS
+_has_kw(args) = any(a -> a isa Expr && a.head in (:parameters, :kw), args)
+
+# One node, children already rewritten. `ref` maps a NoLimits name to its reference in the
+# generated code: the bare symbol in @formulas, a GlobalRef in @helpers bodies.
+function _prob_ctor_rewrite(ex::Expr, ref)
+    a = ex.args
+    if ex.head == :call && _is_prob_ctor(a[1]) && !_has_kw(a)
+        return Expr(:call, ref(:_outcome_dist), a...)
+    elseif ex.head == :. && length(a) == 2 && _is_prob_ctor(a[1]) && a[2] isa Expr &&
+            a[2].head == :tuple && !_has_kw(a[2].args)
+        return Expr(:., ref(:_outcome_dist), Expr(:tuple, a[1], a[2].args...))
+    elseif ex.head == :call && a[1] in (:map, :broadcast) && length(a) >= 2 && _is_prob_ctor(a[2])
+        return Expr(:call, a[1], Expr(:call, Expr(:curly, ref(:_OutcomeCtor), a[2])), a[3:end]...)
+    end
+    return ex
+end
+
+_rewrite_prob_ctors(ex, ref) = ex isa Expr ?
+    _prob_ctor_rewrite(Expr(ex.head, map(x -> _rewrite_prob_ctors(x, ref), ex.args)...), ref) : ex
 
 function _formulas_rewrite_calls(ex, helper_syms::Set{Symbol}, model_fun_syms::Set{Symbol})
     ex isa Expr || return ex
+    rw(arg) = _formulas_rewrite_calls(arg, helper_syms, model_fun_syms)
     if ex.head == :call
         f = ex.args[1]
         if f isa Symbol && f in helper_syms
-            return Expr(
-                :call, Expr(:., :helpers, QuoteNode(f)),
-                map(
-                    arg -> _formulas_rewrite_calls(arg, helper_syms, model_fun_syms),
-                    ex.args[2:end]
-                )...
-            )
+            return Expr(:call, Expr(:., :helpers, QuoteNode(f)), map(rw, ex.args[2:end])...)
         elseif f isa Symbol && f in model_fun_syms
-            return Expr(
-                :call, Expr(:., :model_funs, QuoteNode(f)),
-                map(
-                    arg -> _formulas_rewrite_calls(arg, helper_syms, model_fun_syms),
-                    ex.args[2:end]
-                )...
-            )
-        elseif f isa Symbol && f in _PROB_CHECKED_DISTS &&
-                !any(a -> a isa Expr && a.head in (:parameters, :kw), ex.args)
-            return Expr(
-                :call, :_outcome_dist, f,
-                map(
-                    arg -> _formulas_rewrite_calls(arg, helper_syms, model_fun_syms),
-                    ex.args[2:end]
-                )...
-            )
+            return Expr(:call, Expr(:., :model_funs, QuoteNode(f)), map(rw, ex.args[2:end])...)
         end
-        return Expr(
-            :call,
-            map(
-                arg -> _formulas_rewrite_calls(arg, helper_syms, model_fun_syms),
-                ex.args
-            )...
-        )
     end
-    return Expr(
-        ex.head,
-        map(arg -> _formulas_rewrite_calls(arg, helper_syms, model_fun_syms), ex.args)...
-    )
+    return _prob_ctor_rewrite(Expr(ex.head, map(rw, ex.args)...), identity)
 end
 
 function _parse_formulas(block::Expr)

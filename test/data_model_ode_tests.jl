@@ -317,17 +317,26 @@ end
         sim_m = simulate_data(dm_m; replace_missings = true, noise = false)
         @test sim_m.y[1:2] == [5.0, 5.0]
         @test sim_m.y[end] ≈ 5.0 * exp(-0.5 * 5.7) rtol = 1.0e-6
-        # Enzyme reverse mode is refused for parameter times on the numerical path, where its
-        # gradient is biased; the whole closed form has no interpolant (#568).
+        # Enzyme reverse mode with parameter times (#568): on the numerical path the solve
+        # also stops at them and reads u(tᵢ) + u'(tᵢ) (t - tᵢ) there; the whole closed form
+        # has no interpolant. Proxy for the opt-in Enzyme smoke test.
         ad_enz = NoLimits.Optimization.AutoEnzyme()
+        @test NoLimits._check_enzyme_param_times(dm_lag, (; adtype = ad_enz)) === nothing
         if cf === :off
-            @test_throws "x1(t - τ)" NoLimits._check_enzyme_param_times(dm_lag, (; adtype = ad_enz))
-            @test_throws "parameter-dependent time" fit_model(dm_lag, MLE(; adtype = ad_enz))
-            @test_throws "parameter-dependent time" fit_model(
-                Multistart(; n_draws_requested = 2, n_draws_used = 2), dm_lag, MLE(; adtype = ad_enz)
+            @test NoLimits._ll_ptime_merge([0.5, 1.0], [6.0, 0.7, 1.0 + 1.0e-12, 0.0, 0.2], (0.0, 5.0)) ==
+                [0.2, 0.5, 0.7, 1.0]
+            sol = solve(
+                ODEProblem((du, u, p, s) -> (du[1] = -0.5 * u[1]), [5.0], (0.0, 5.0)), Tsit5();
+                tstops = [1.7], abstol = 1.0e-10, reltol = 1.0e-10
             )
-        else
-            @test NoLimits._check_enzyme_param_times(dm_lag, (; adtype = ad_enz)) === nothing
+            w = NoLimits._TaylorSol(sol)
+            @test NoLimits._de_state_at(w, 1, 1.7) == sol.u[findfirst(==(1.7), sol.t)][1]
+            @test NoLimits._de_slope(sol, 1, 1.7) ≈ -2.5 * exp(-0.85) rtol = 1.0e-6
+            @test NoLimits._de_stop_index(sol.t, 1.7 + 1.0e-11) == findfirst(==(1.7), sol.t)
+            # no stop, or a dual time: an error instead of a biased gradient
+            @test_throws "no solver stop" NoLimits._de_state_at(w, 1, 1.69)
+            @test_throws "no solver stop" NoLimits._de_state_at(w, 1, ForwardDiff.Dual(1.7, 1.0))
+            @test !NoLimits._nl_enzyme_reverse()
         end
         r_m = get_residuals(dm_m; residuals = [:raw])
         @test r_m.fitted[r_m.time .<= 0.2] == [5.0, 5.0]

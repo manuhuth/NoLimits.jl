@@ -110,7 +110,8 @@ macro helpers(block)
     for def in defs
         siblings = sort!(collect(intersect!(_helper_free_syms(def), names)))
         binds = [:($s = $(_HelperFn)($self.$s, $self)) for s in siblings]
-        body = isempty(binds) ? def.body : Expr(:let, Expr(:block, binds...), def.body)
+        dbody = _rewrite_prob_ctors(def.body, s -> GlobalRef(@__MODULE__, s))
+        body = isempty(binds) ? dbody : Expr(:let, Expr(:block, binds...), dbody)
         push!(impls, Expr(:(=), def.name, Expr(:->, Expr(:tuple, self, def.args...), body)))
     end
     entries = [Expr(:(=), d.name, :($(_HelperFn)($self.$(d.name), $self))) for d in defs]

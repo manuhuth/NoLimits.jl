@@ -92,7 +92,7 @@ function posterior_hidden_states(hmm::DiscreteTimeDiscreteStatesHMM, y::Real)
     s = sum(p)
     dists = hmm.emission_dists
     pt = _hmm_probs_tuple(p, dists)
-    lw = map((pi, d) -> _hmm_log(pi / s) + logpdf(d, y), pt, dists)
+    lw = map((pi, d) -> _hmm_log(pi / s) + _outcome_logpdf(d, y), pt, dists)
     return _hmm_posterior_from_logs(lw, _hmm_logsumexp(lw), map(pi -> pi / s, pt))
 end
 
@@ -109,7 +109,7 @@ function Distributions.logpdf(hmm::DiscreteTimeDiscreteStatesHMM, y::Real)
     s = sum(p)
     dists = hmm.emission_dists
     pt = _hmm_probs_tuple(p, dists)
-    xs = map((pi, d) -> _hmm_log(pi / s) + logpdf(d, y), pt, dists)
+    xs = map((pi, d) -> _hmm_log(pi / s) + _outcome_logpdf(d, y), pt, dists)
     return _hmm_logsumexp(xs)
 end
 
@@ -121,7 +121,7 @@ function _hmm_logpdf_and_posterior(hmm::DiscreteTimeDiscreteStatesHMM, y::Real)
     s = sum(p)
     dists = hmm.emission_dists
     pt = _hmm_probs_tuple(p, dists)
-    lw = map((pi, d) -> _hmm_log(pi / s) + logpdf(d, y), pt, dists)
+    lw = map((pi, d) -> _hmm_log(pi / s) + _outcome_logpdf(d, y), pt, dists)
     lp = _hmm_logsumexp(lw)
     return lp, _hmm_posterior_from_logs(lw, lp, map(pi -> pi / s, pt))
 end

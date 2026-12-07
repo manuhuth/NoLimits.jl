@@ -182,6 +182,25 @@ const _GHQ_LAPL_MODEL = @Model begin
     end
 end
 
+# The same model with a constructor name that does not show the Laplace distribution.
+const _GHQ_LAPL_IFELSE_MODEL = @Model begin
+    @fixedEffects begin
+        a = RealNumber(1.0)
+        σ = RealNumber(0.2, scale = :log)
+        b = RealNumber(0.5, scale = :log)
+    end
+    @covariates begin
+        t = Covariate()
+        x = ConstantCovariateVector([:c]; constant_on = :ID)
+    end
+    @randomEffects begin
+        η = RandomEffect(ifelse(x.c > 0.5, Distributions.Laplace(0.0, b), Normal(0.0, b)); column = :ID)
+    end
+    @formulas begin
+        y ~ Normal(a + η, σ)
+    end
+end
+
 # (0,∞)-supported generic fallback (exp transport) — hits the generic branch.
 const _GHQ_INVG_MODEL = @Model begin
     @fixedEffects begin
@@ -413,9 +432,30 @@ for c in _GHQ_RE_FAMILY_CASES
     end
 end
 
-@testset "modes at the kink of a Laplace random effect are reported (#595)" begin
+# Exact log marginal of `_GHQ_LAPL_MODEL`: the Normal likelihood is Gaussian in η, so the
+# integral over each half-line of the Laplace prior is closed form.
+function _ghq_lapl_exact(dm, θ)
+    df = NoLimits.get_df(dm)
+    a, σ, b = θ.a, θ.σ, θ.b
+    total = zero(a + σ + b)
+    for g in groupby(df, :ID)
+        r = g.y .- a
+        n = length(r)
+        m = sum(r) / n
+        v = σ^2 / n
+        lk = -n * log(2π * σ^2) / 2 - (sum(abs2, r) - n * m^2) / (2σ^2) + log(2π * v) / 2
+        up = -m / b + v / (2b^2) + logcdf(Normal(), (m - v / b) / sqrt(v))
+        dn = m / b + v / (2b^2) + logcdf(Normal(), -(m + v / b) / sqrt(v))
+        mx = max(up, dn)
+        total += lk - log(2b) + mx + log(exp(up - mx) + exp(dn - mx))
+    end
+    return total
+end
+
+@testset "the integral is split at the kink of a Laplace random effect (#595)" begin
     # At scale 0.01 the prior slope 1/b = 100 holds the mode of every subject whose mean
-    # residual is below 1 at the location 0; at scale 5 no mode is held there.
+    # residual is below 1 at the location 0; at scale 5 no mode is held there. The
+    # likelihood is Gaussian in η, so the split Laplace value and rule are exact.
     spec = only(c.fit for c in _GHQ_RE_FAMILY_CASES if c.label == "Laplace")
     dm = _ghq_family_dm(_GHQ_LAPL_MODEL, spec)
     _, infos, _ = NoLimits.build_re_batch_infos(dm, NamedTuple())
@@ -426,24 +466,52 @@ end
     @test 0 < n <= length(infos)
     θw = ComponentArray(a = 1.0, σ = 0.2, b = 5.0)
     @test NoLimits._re_kink_count(dm, infos, θw, empirical_bayes(dm, θw), cache) == 0
-    @test_logs (:warn, Regex("laplace_marginal: the empirical Bayes modes of $n batch")) match_mode = :any laplace_marginal(dm, θs)
-    @test_logs (:warn, Regex("laplace_marginal_gradient: the empirical Bayes modes of $n batch")) match_mode = :any laplace_marginal_gradient(dm, θs)
-    # the check passes its modes on to the rule, so the value is unchanged
-    v = @test_logs (:warn, Regex("ghq_marginal: the empirical Bayes modes of $n batch")) match_mode = :any ghq_marginal(dm, θs; level = 3)
-    @test v === NoLimits._ghq_marginal_population(dm, θs, false; level = 3)
-    # fits started there warn and are not converged; so does the marginal likelihood
+    for θ in (θs, ComponentArray(a = 1.0, σ = 0.2, b = 0.3), θw)
+        x = collect(θ)
+        ex(v) = _ghq_lapl_exact(dm, ComponentArray(v, getaxes(θ)))
+        gx = ForwardDiff.gradient(ex, x)
+        @test (@test_logs min_level = Base.CoreLogging.Warn laplace_marginal(dm, θ)) ≈ ex(x) rtol = 1.0e-9
+        v1, g1 = laplace_marginal_gradient(dm, θ)
+        @test v1 ≈ ex(x) rtol = 1.0e-9
+        @test collect(g1) ≈ gx rtol = 1.0e-6
+        for m in (NoLimits.Laplace(), NoLimits.FOCEI())
+            v, g = NoLimits.objective_and_gradient(m, dm, θ)
+            @test v ≈ ex(x) rtol = 1.0e-9
+            @test collect(g) ≈ gx rtol = 1.0e-6
+        end
+        for level in (1, 3)
+            @test ghq_marginal(dm, θ; level = level) ≈ ex(x) rtol = 1.0e-8
+            _, gq = NoLimits.objective_and_gradient(NoLimits.GHQuadrature(level = level), dm, θ)
+            @test collect(gq) ≈ gx rtol = 1.0e-6
+        end
+    end
+    # Dual θ: the held modes follow the location, the others the implicit function
+    gu(v) = collect(NoLimits.objective_and_gradient(NoLimits.Laplace(), dm, ComponentArray(v, getaxes(θs)))[2])
+    @test ForwardDiff.jacobian(gu, collect(θs)) ≈
+        ForwardDiff.hessian(v -> _ghq_lapl_exact(dm, ComponentArray(v, getaxes(θs))), collect(θs)) rtol = 1.0e-5
+    # fits started there report the modes with a note, not a warning
+    warned(logs) = any(l -> l.level == Base.CoreLogging.Warn && occursin(kinked, string(l.message)), logs)
     for method in (
             NoLimits.GHQuadrature(level = 2; optim_kwargs = (maxiters = 2,)),
             NoLimits.Laplace(; optim_kwargs = (maxiters = 2,)),
         )
-        res = @test_logs (:warn, kinked) match_mode = :any fit_model(dm, method; theta_0_untransformed = θs)
-        @test !NoLimits.get_converged(res)
-        @test_logs (:warn, kinked) match_mode = :any get_marginal_likelihood(res; level = 2)
+        logs, res = Test.collect_test_logs(() -> fit_model(dm, method; theta_0_untransformed = θs))
+        @test any(l -> l.level == Base.CoreLogging.Info && occursin(kinked, string(l.message)), logs)
+        @test !warned(logs)
+        # held modes count as converged in the EBE gradient check
+        @test !any(l -> occursin("EBE gradient tolerance", string(l.message)), logs)
+        @test !warned(first(Test.collect_test_logs(() -> get_marginal_likelihood(res; level = 2))))
     end
-    # the level = :auto search checks once, not per level
-    res = fit_model(dm, NoLimits.Laplace(; optim_kwargs = (maxiters = 2,)); theta_0_untransformed = θs)
-    logs, _ = Test.collect_test_logs(() -> get_marginal_likelihood(res))
-    @test count(l -> occursin(kinked, string(l.message)), logs) == 1
+    # A Laplace random effect behind `ifelse` gives the values of the direct model.
+    df_c = insertcols(NoLimits.get_df(dm), :c => 1.0)
+    dm_c = DataModel(_GHQ_LAPL_IFELSE_MODEL, df_c; primary_id = :ID, time_col = :t)
+    @test NoLimits._re_kink_possible(dm_c) && NoLimits._edge_possible(dm_c)
+    for m in (NoLimits.Laplace(), NoLimits.FOCEI(), NoLimits.GHQuadrature(level = 3))
+        v, g = NoLimits.objective_and_gradient(m, dm, θs)
+        v_c, g_c = NoLimits.objective_and_gradient(m, dm_c, θs)
+        @test v_c ≈ v rtol = 1.0e-10
+        @test collect(g_c) ≈ collect(g) rtol = 1.0e-8
+    end
 end
 
 @testset "adaptive transport rule: nodes in place, typed batch value (#515, #520)" begin
@@ -462,8 +530,10 @@ end
     sg9, sg25 = NoLimits.get_sparse_grid(1, 9), NoLimits.get_sparse_grid(1, 25)
     kern(sg) = NoLimits.batch_loglik_ghq(dm, info, θ, mc, sg, cc, llc)
     kern(sg9), kern(sg25)
-    # per extra node (before: ~460 B)
-    @test (@allocated(kern(sg25)) - @allocated(kern(sg9))) / 16 <= 300
+    # per extra node (before: ~460 B); `@allocated` also counts other tasks, so take the
+    # minimum of a few calls
+    alloc(sg) = minimum(@allocated(kern(sg)) for _ in 1:5)
+    @test (alloc(sg25) - alloc(sg9)) / 16 <= 300
     @test (@inferred NoLimits._ghq_batch_ll(dm, info, θ, cc, llc, 3)) isa Float64
     # all random effects fixed (n_b == 0)
     _, infos0, cc0 = NoLimits._build_re_batch_infos(dm, (; η = Dict(1 => 1.0)))
@@ -745,10 +815,13 @@ end  # @testset "GHQuadrature progressive refinement"
 
     @testset "fallback MCIntegrator path works end-to-end" begin
         dm, res = _mc_test_dm(n_id = 8, n_obs = 4)
-        ll = get_loglikelihood_quadrature(
-            res; seed = 10, jitter = 1.0e-6,
-            fallback = MCIntegrator(n_samples = 2, mode = :prior)
+        fb = MCIntegrator(n_samples = 2, mode = :prior)
+        ll = get_loglikelihood_quadrature(res; seed = 10, fallback = fb)
+        # `jitter` is deprecated and has no effect (#594)
+        ll_j = @test_deprecated get_loglikelihood_quadrature(
+            res; seed = 10, jitter = 1.0, fallback = fb
         )
+        @test ll_j == ll
     end
 end  # @testset "get_loglikelihood_quadrature MC sampling"
 
@@ -1292,6 +1365,10 @@ end
     # level 9, 0.01 at 25); before the fix the error was > 10 nats at every level
     @test NoLimits.ghq_marginal(dm, θ; level = 9) ≈ brute atol = 0.1
     @test NoLimits.ghq_marginal(dm, θ; level = 25) ≈ brute atol = 2.0e-2
+    # The Exponential density is finite at 0: the fit holds these modes on the edge, where
+    # they count as converged, so it does not warn (#594).
+    res = @test_logs min_level = Base.CoreLogging.Warn fit_model(dm, GHQuadrature(level = 9))
+    @test count(==(nextfloat(0.0)), NoLimits.get_random_effects(res).η.η_1) >= 2
 end
 
 const _GHQ_GAMMA_DECAY_MODEL = @Model begin

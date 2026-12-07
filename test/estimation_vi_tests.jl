@@ -89,8 +89,39 @@ end
     @test !_TuringExt._vi_converged(shifted, 200)
     @test _TuringExt._vi_converged(shifted, 200; rtol = 1.0e-3)
 
+    # The location and scale of q get the half-window test in units of the q sds (#563).
+    @test !_TuringExt._vi_converged(flat, 200; q_pass = false)
+    @test _TuringExt._vi_converged(rising[1:50], 200; q_pass = false)   # stopped early
+    snap = _TuringExt._vi_q_snapshot(Base.pairs((q = MvNormal([1.0, 2.0], [4.0 0.0; 0.0 9.0]),)))
+    @test snap == [1.0, 2.0, 2.0, 3.0]
+    @test _TuringExt._vi_q_snapshot(Base.pairs((q = :no_mean_or_var,))) === nothing
+    still = [[1.0 + 0.01 * randn(rng), 2.0, 0.5 + 0.001 * randn(rng), 1.0] for _ in 1:20]
+    pass, drift = _TuringExt._vi_q_stationary(still, 0.05)
+    @test pass && drift < 0.05
+    shrinking = [[1.0, 2.0, 2.0 - 0.02 * i, 1.0] for i in 1:20]   # sd still shrinking
+    pass, drift = _TuringExt._vi_q_stationary(shrinking, 0.05)
+    @test !pass && drift > 0.05
+    @test first(_TuringExt._vi_q_stationary(shrinking, Inf))
+    @test first(_TuringExt._vi_q_stationary(Vector{Float64}[], 0.05))   # family without mean/var
+
+    # A user callback still runs; the fit records the q drift.
+    calls = Ref(0)
+    cb = (; kw...) -> (calls[] += 1; (seen = true,))
+    r = fit_model(
+        fx_nore_prior_dm(),
+        NoLimits.VI(; turing_kwargs = (max_iter = 40, progress = false, callback = cb));
+        rng = Random.Xoshiro(3)
+    )
+    @test calls[] == 40
+    @test all(e -> e.seen, NoLimits.get_vi_trace(NoLimits.get_result(r)))
+    notes = NoLimits.get_diagnostics(r).notes
+    @test notes.convergence_qtol == 0.05 && isfinite(notes.q_drift)
+    @test_throws ErrorException fit_model(
+        fx_nore_prior_dm(), NoLimits.VI(; turing_kwargs = (max_iter = 5, convergence_qtol = 0.0))
+    )
+
     @test_logs (:warn, r"did you mean max_iter") NoLimits.VI(turing_kwargs = (max_iters = 50,))
-    @test_logs NoLimits.VI(turing_kwargs = (max_iter = 50, convergence_rtol = 1.0e-3))
+    @test_logs NoLimits.VI(turing_kwargs = (max_iter = 50, convergence_rtol = 1.0e-3, convergence_qtol = 0.1))
 
     # q_init is a family function; a distribution is named as the cause, not ForwardDiff.
     q0 = NoLimits.get_variational_posterior(fx_vi())

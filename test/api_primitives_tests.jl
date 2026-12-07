@@ -882,6 +882,24 @@ end
             @test NoLimits.complete_data_loglikelihood(dmv, i, θv, ηi) ≈
                 NoLimits.conditional_loglikelihood(dmv, i, θv, ηi) + NoLimits.re_logprior(dmv, i, θv, ηi) rtol = 1.0e-12
         end
+        # #582: several levels per individual go through a per-individual template, so η
+        # has a concrete type, also for Dual b.
+        ηf = @inferred NoLimits.build_eta_individual(dmv, 1, infos_v[1], bv, cc_v, θv)
+        ηd = @inferred NoLimits.build_eta_individual(dmv, 1, infos_v[1], ForwardDiff.Dual.(bv, 1.0), cc_v, θv)
+        @test ForwardDiff.value.(collect(ηd)) == collect(ηf)
+        # Mixed level counts (individual 1 has two sites, individual 2 one), with and
+        # without a constant level.
+        dfm = DataFrame(ID = [1, 1, 2, 2], SITE = [:A, :B, :A, :A], t = [0.0, 1.0, 0.0, 1.0], y = [1.0, 1.1, 0.9, 1.0])
+        dmm = DataModel(fx_mg_model(), dfm; primary_id = :ID, time_col = :t)
+        θm = NoLimits.get_θ0_untransformed(NoLimits.get_fixed(fx_mg_model()))
+        for (cre, site1) in ((NamedTuple(), [3.0, 4.0]), ((; η_site = (; B = 0.5)), [3.0, 0.5]))
+            _, infos_m, cc_m = NoLimits.build_re_batch_infos(dmm, cre)
+            bm = collect(1.0:infos_m[1].n_b)
+            η1 = NoLimits.build_eta_individual(dmm, 1, infos_m[1], bm, cc_m, θm)
+            η2 = NoLimits.build_eta_individual(dmm, 2, infos_m[1], bm, cc_m, θm)
+            @test η1.η_id == 1.0 && collect(η1.η_site) == site1
+            @test η2.η_id == 2.0 && η2.η_site == 3.0
+        end
         df = fx_re_df()
         perm = [4, 1, 6, 2, 5, 3]
         dfp = permute_relabel_ids(df, perm)

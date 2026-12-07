@@ -69,8 +69,11 @@ Four backends are supported:
   An `MCEM`/`SAEM` fit that stores its Louis information (the default) uses
   that information instead, unless `re_approx`, `re_approx_method`, `constants` or
   `constants_re` is passed; the diagnostics then report `approximation_method = :louis`
-  and the estimated relative Monte Carlo error of each standard error (`louis_se_mc_rel`),
-  with a warning when one exceeds 10 %.
+  and the estimated relative Monte Carlo error of each standard error (`louis_se_mc_rel`).
+  When the stored information is not positive definite, is ill-conditioned, or one of these
+  relative errors exceeds 10 %, `compute_uq` warns and uses the marginal Hessian of the
+  `:auto` approximation instead (for a Monte Carlo error only when that Hessian is positive
+  definite at the estimate).
 - `re_approx_method`: a `Laplace` or `FOCEI` instance used for the RE approximation, or `nothing`.
 - `level::Real = 0.95`: nominal coverage level for the intervals.
 - `pseudo_inverse::Bool = false`: use the Moore-Penrose pseudo-inverse for singular

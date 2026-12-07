@@ -169,7 +169,7 @@ Monte Carlo approximation of the Q-function.
   - `Function` — user-supplied function with signature
     `(θ, batch_info, re_dists, rng, n_samples) -> (samples::Matrix, log_qs::Vector)`.
 - `adapt::Bool = true`: update Gaussian proposal blocks after each IS iteration.
-- `ramp::Bool = true`: grow the number of draws linearly from `max(20, n_samples ÷ 10)` at
+- `ramp::Bool = true`: grow the number of draws linearly from `min(n_samples, max(20, n_samples ÷ 10))` at
   the first iteration to `n_samples` at half of `maxiters` (full size afterwards), as in
   MCEM practice (Wei & Tanner 1990; Booth & Hobert 1999): early iterations far from the
   optimum need no precise E-step. The convergence test only stops at the full size.
@@ -337,8 +337,9 @@ marginal likelihood that `Laplace`/`FOCEI`/`GHQuadrature` maximize.
   Louis draws no random numbers from the fit's streams, so the estimates are bitwise
   identical for every value. No information is stored under `MiniBatch`.
   `get_notes(res).louis` also stores a batch-means estimate of the Monte Carlo error of
-  the Louis standard errors (`se_mc`, `se_mc_rel`), and `compute_uq` warns when a relative
-  error exceeds 10 %; it is large for the SD of a random effect with few levels.
+  the Louis standard errors (`se_mc`, `se_mc_rel`); when a relative error exceeds 10 %,
+  `compute_uq` warns and falls back to the marginal Hessian. The error is large for the SD
+  of a random effect with few levels.
 - `louis_draws::Int = 500`: draws per batch for `louis = :posterior`.
 """
 struct MCEM{O, K, A, ES, EO, EB, ER, L, U, US, RV, RC, RM} <: FittingMethod

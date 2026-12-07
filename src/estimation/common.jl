@@ -3571,8 +3571,9 @@ Laplace, FOCEI, VEM, SAEM, MCEM, GHQuadrature.
 - `rng`: random number generator for EBE multistart (if needed). Monte Carlo
   sampling (`mc_integrator`, `fallback`) uses one independent stream per batch, seeded
   from `rng`, so results do not depend on `serialization`.
-- `jitter`: has no effect. Nodes are placed only where `-H` is positive definite without
-  jitter; otherwise `fallback` applies.
+- `jitter`: deprecated and has no effect; it will be removed in the next breaking release.
+  Nodes are placed only where `-H` is positive definite without jitter; otherwise
+  `fallback` applies.
 - `mc_integrator::Union{Nothing, MCIntegrator}`: if not `nothing`, use Monte Carlo
   sampling for **all** batches instead of AGHQ. See [`MCIntegrator`](@ref).
 - `fallback::Union{Nothing, MCIntegrator}`: what to do when the Cholesky of `-H` fails
@@ -3592,11 +3593,16 @@ function get_loglikelihood_quadrature(
         ebe_options::Union{Nothing, EBEOptions} = nothing,
         seed::Int = 0,
         rng::AbstractRNG = Random.Xoshiro(seed),
-        jitter::Float64 = 1.0e-6,
+        jitter::Union{Nothing, Real} = nothing,
         mc_integrator::Union{Nothing, MCIntegrator} = nothing,
         fallback::Union{Nothing, MCIntegrator} = MCIntegrator()
     )
     constants_re = _as_namedtuple(constants_re)
+    jitter === nothing || Base.depwarn(
+        "`jitter` is deprecated, has no effect and will be removed in the next breaking release.",
+        :get_loglikelihood_quadrature
+    )
+    jitter = 1.0e-6
     ode_args, ode_kwargs = _fit_ode_settings(res, ode_args, ode_kwargs)
     max_level === nothing || max_level >= 1 ||
         throw(ArgumentError("max_level must be a positive integer or nothing; got $(max_level)."))
@@ -3607,7 +3613,7 @@ function get_loglikelihood_quadrature(
             seed, rng, jitter, mc_integrator, fallback,
         )
         mc_integrator === nothing ||
-            return get_loglikelihood_quadrature(dm, res; kw..., level = 3)
+            return _loglikelihood_quadrature_level(dm, res, 3; kw...)
         return _quadrature_auto_level(dm, res, kw; max_level)
     end
     return _loglikelihood_quadrature_level(
@@ -3681,7 +3687,8 @@ function _loglikelihood_quadrature_level(
         nothing
     end
     kink_check && bstars !== nothing && _warn_re_kink(
-        "get_loglikelihood_quadrature", _re_kink_count(dm, batch_infos, θu, bstars, ll_cache)
+        "get_loglikelihood_quadrature",
+        _re_kink_count(dm, batch_infos, θu, bstars, ll_cache; unsplit = true)
     )
 
     if mc_integrator === nothing
@@ -3742,10 +3749,11 @@ function _quadrature_batch_ll(
                 mc = _ghq_adaptive_measure(dm, info, θu_re, const_cache, ll_cache, prior_m, b_star)
                 mc === nothing ? prior_m : mc
             else
-                build_centered_re_measure(
-                    b_star, info, bi, θu_re, const_cache, dm, ll_cache;
-                    jitter = jitter
-                )
+                mk = _ghq_kink_measure(dm, info, θu_re, const_cache, ll_cache, b_star)
+                mk !== nothing ? mk : build_centered_re_measure(
+                        b_star, info, bi, θu_re, const_cache, dm, ll_cache;
+                        jitter = jitter
+                    )
             end
             if re_measure !== nothing
                 sgrid = level isa Int ? get_sparse_grid(get_n_b(info), level) :
@@ -3787,7 +3795,7 @@ function get_loglikelihood_quadrature(
         ebe_options::Union{Nothing, EBEOptions} = nothing,
         seed::Int = 0,
         rng::AbstractRNG = Random.Xoshiro(seed),
-        jitter::Float64 = 1.0e-6,
+        jitter::Union{Nothing, Real} = nothing,
         mc_integrator::Union{Nothing, MCIntegrator} = nothing,
         fallback::Union{Nothing, MCIntegrator} = MCIntegrator()
     )
@@ -4044,11 +4052,11 @@ function _cdll_terms(
         elseif eta isa NamedTuple
             return getproperty(getproperty(eta, rn), Symbol(string(levval)))
         elseif eta === :mean
-            dist = level_dist[ri][li]
-            return _re_value_in_support(
-                rn, dist,
-                _re_mean_or_zero(dist, get_dims(re_cache)[ri], get_is_scalar(re_cache)[ri])
-            )
+            # The value of `predict(re_mode = :population)`, Dual-typed under AD (#592).
+            dim = get_dims(re_cache)[ri]
+            m = _re_population_mean(rn, level_dist[ri][li], dim)
+            (get_is_scalar(re_cache)[ri] || dim == 1) || return collect(m)
+            return m isa AbstractVector ? first(m) : m
         else # :ebe
             return ebe_map[ri][Symbol(string(levval))]
         end
@@ -4105,8 +4113,10 @@ log-likelihood, not the random-effect prior.
 `eta` supplies the random-effect values to plug in:
 - a `NamedTuple` keyed by random-effect name, then by grouping-level id, e.g.
   `(; η = (; s1 = 0.2, s2 = -0.1))`;
-- `:mean` — the prior mean of each level's random-effect distribution (median/zero
-  fallback when the mean is undefined);
+- `:mean` — the prior mean of each level's random-effect distribution, the value
+  `predict(re_mode = :population)` uses. `LogitNormal` and `MvLogitNormal`, which have no
+  analytic mean, use a fixed Gauss-Hermite quadrature; other distributions without a
+  `mean` use a Monte Carlo estimate with a fixed seed;
 - `:ebe` — empirical-Bayes estimates. Taken from `res` when a fit result is given,
   otherwise computed at `θ` by maximizing each level's posterior mode; the EBE optimizer
   is set by `ebe_options::EBEOptions` (defaults to the `Laplace()` EBE settings).
@@ -4322,8 +4332,9 @@ function fit_model(
 end
 
 # Enzyme's reverse rule of the ODE solve drops the cotangent of the interpolation stages,
-# so a state read at a parameter-dependent time (`x(t - τ)`), which is no solver stop, gets
-# a biased gradient (#568). Only a whole closed-form solution has no interpolant.
+# so a state read at a parameter-dependent time (`x(t - τ)`) gets a biased gradient unless
+# the solve stops there (#568). The plain numerical path and a whole closed form handle it
+# (`_ll_ptime_prob`, `_de_param_read`); the crossing and partly closed-form solves do not.
 function _check_enzyme_param_times(dm::DataModel, method)
     ads = (
         hasproperty(method, :adtype) ? method.adtype : nothing,
@@ -4338,14 +4349,16 @@ function _check_enzyme_reverse_param_times(dm::DataModel, adtype)
     model = get_model(dm)
     calls = _param_time_calls(model)
     isempty(calls) && return nothing
-    isempty(get_formulas_crossings(get_formulas(model))) && _cf_is_whole(get_closed_form_plan(dm)) &&
+    plan = get_closed_form_plan(dm)
+    isempty(get_formulas_crossings(get_formulas(model))) && (_cf_is_whole(plan) || !is_cf_eligible(plan)) &&
         return nothing
     throw(
         ArgumentError(
             "adtype = AutoEnzyme() (reverse mode) gives biased gradients for formulas that read an " *
-                "ODE state at a parameter-dependent time on the numerical ODE path " *
-                "($(join(string.(calls), ", "))). Use AutoForwardDiff() (the default), or an ODE " *
-                "system whose whole solution has a closed form (`closed_form` in `set_solver_config`)."
+                "ODE state at a parameter-dependent time ($(join(string.(calls), ", "))) in models " *
+                "with crossing nodes or an ODE system solved partly in closed form. Use " *
+                "AutoForwardDiff() (the default), or `closed_form = :off` in `set_solver_config` " *
+                "for a model without crossing nodes."
         )
     )
 end
@@ -4628,6 +4641,10 @@ mutable struct _LLCache{H, M, S, A, O, K, P, V, SA, DT, EC, SL}
     # `false` when formulas read states at parameter-dependent times (`x(t - τ)`): the
     # time partials refer to inputs that dual compression drops
     dual_compress::Bool
+    # formulas read states at parameter-dependent times: Enzyme solves stop there (#568)
+    ptime_stops::Bool
+    # `_re_kink_possible(dm)`, read per batch: the RE types have no concrete type (#595)
+    re_kink::Bool
     # θ- and b-independent FOCEI data per cache slot: observed values per batch and the
     # ForwardDiff configs of its Gauss-Newton steps (`_focei_memo!`, focei.jl; #529)
     focei_memo::Dict{Any, Any}
@@ -4730,6 +4747,42 @@ function _ll_dense_tstops(dm::DataModel, idx::Int, ind::Individual, known)
         end
     end
     return sort!(unique!(ts))
+end
+
+# Enzyme reverse (#568): the problem with the parameter-dependent formula times of the
+# current parameters added to its stops, so `_de_param_read` reads them at saved points.
+# The times come from a primal solve, on which the formulas run with recording accessors.
+# Enzyme-inactive (NoLimitsEnzymeCoreExt): the stops are constants of the solve.
+function _ll_ptime_prob(dm::DataModel, idx::Int, θ, η_ind, cache::_LLCache, @nospecialize(prob), u0, p, events, compiled, eager::Bool)
+    reset = events === nothing ? nothing : _CrossingReset((), Base.RefValue{Bool}[], (), events)
+    sol = _ll_ode_solve_baked(cache, remake(prob; u0 = u0, p = p), reset; eager = eager)
+    reset === nothing || reset()
+    SciMLBase.successful_retcode(sol) || return prob
+    model = get_model(dm)
+    ind = get_individuals(dm)[idx]
+    ts = Float64[]
+    is_acc(a) = a isa DEStateAccessor || a isa DESignalAccessor
+    racc = map(a -> is_acc(a) ? _DETimeRecorder(a, ts) : a, get_de_accessors_builder(get_de(model))(sol, compiled))
+    vary, dyn = get_vary(get_series(ind)), get_dyn(get_series(ind))
+    for k in eachindex(vary.t)
+        try
+            calculate_formulas_obs(model, θ, η_ind, get_const_cov(ind), _vary_row(vary, dyn, vary.t, k), racc)
+        catch err
+            _is_numeric_error(err) || rethrow()
+        end
+    end
+    return remake(prob; tstops = _ll_ptime_merge(prob.kwargs[:tstops], ts, get_tspan(ind)))
+end
+
+# `stops` plus the times in the span that are not within `_de_stop_tol` of another stop.
+# ponytail: O(stops x times) scan, per individual
+function _ll_ptime_merge(stops, times, (t0, t1))
+    out = collect(Float64, stops)
+    for τ in sort(times)
+        (t0 < τ <= t1 && τ - t0 > _de_stop_tol(τ)) || continue
+        any(s -> abs(s - τ) <= _de_stop_tol(τ), out) || push!(out, τ)
+    end
+    return sort!(out)
 end
 
 # Time arguments of state/signal calls that are known per row without being a constant
@@ -5443,6 +5496,8 @@ function _ll_solve_de(
                 cache.prob_templates[idx] = prob
             end
         end
+        cache.ptime_stops && _nl_enzyme_reverse() &&
+            (prob = _ll_ptime_prob(dm, idx, θ, η_ind, cache, prob, u0_T, p_flat, events, compiled, eager))
         return _ll_solve_template(
             cache, prob, layout, u0_T, p_flat, events,
             get_de_accessors_builder(get_de(model)), compiled, k, eager
@@ -6066,6 +6121,14 @@ end
     return _xlogy(y, p) + _xlogy(n - y, 1 - p)
 end
 
+# `logpdf` at outcome sites outside `_accum_obs_val` (FOCE, HMM emissions); a saturated Dual
+# Binomial is scored as there (#593). Every other distribution is plain `logpdf`.
+@inline _outcome_logpdf(d, y) = logpdf(d, y)
+@inline function _outcome_logpdf(d::Binomial{<:ForwardDiff.Dual}, y)
+    v = _fast_logpdf(d, y)
+    return v === nothing ? logpdf(d, y) : v
+end
+
 # Formulas build Bernoulli, Binomial, Geometric, NegativeBinomial and Categorical through
 # here (`_PROB_CHECKED_DISTS`). Float64 arguments take the plain constructor; with Duals the
 # argument check runs on the primal values (same DomainError as Float64) and is skipped on
@@ -6079,6 +6142,9 @@ end
     D(map(_primal, args)...)
     return D(args...; check_args = false)
 end
+# The constructor as a function value, for `map(Bernoulli, p)` in @formulas and @helpers.
+struct _OutcomeCtor{D} end
+@inline (::_OutcomeCtor{D})(args...) where {D} = _outcome_dist(D, args...)
 @inline _any_dual() = false
 @inline _any_dual(a, rest...) = a isa ForwardDiff.Dual || a isa AbstractArray{<:ForwardDiff.Dual} || _any_dual(rest...)
 
@@ -6254,6 +6320,8 @@ function _build_ll_cache_single(
         get_closed_form_plan(dm),
         _de_static_layout(_dm_state_layout_vec(dm)),
         !_dm_time_offsets_dynamic(dm),
+        _has_param_time_queries(get_model(dm)),
+        _re_kink_possible(dm),
         Dict{Any, Any}(),
         false
     )
@@ -6535,17 +6603,16 @@ _re_mean(d::Truncated) = mean(_trunc_finite(d))
 _re_median(d) = median(d)
 _re_median(d::Truncated) = median(_trunc_finite(d))
 
-# Population plug-in `v` (prior mean, or the zero fallback when `mean` is undefined)
-# replaced by the Monte Carlo mean of `predict(re_mode = :population)` where the prior
-# has no density at `v` (LogitNormal, MvLogitNormal); other priors keep `v`. The Monte
-# Carlo draws are Float64 only, so a Dual prior (AD over θ) keeps `v` as before.
+# Plug-in `v` (prior mean, or the zero fallback when `mean` is undefined) replaced by the
+# population mean of `predict(re_mode = :population)` where the prior has no density at
+# `v` (LogitNormal, MvLogitNormal); other priors keep `v`.
 function _re_value_in_support(re::Symbol, dist, v)
     lp = try
         logpdf(dist, v)
     catch
         return v
     end
-    (lp isa Float64 && !isfinite(lp)) || return v
+    isfinite(_primal(lp)) && return v
     m = _re_population_mean(re, dist, length(v))
     return v isa AbstractVector ? collect(float.(m)) : float(first(m))
 end

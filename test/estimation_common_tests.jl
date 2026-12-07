@@ -1453,6 +1453,41 @@ end
     # A primal value outside the support is still rejected, as for Float64.
     @test_throws DomainError NoLimits._outcome_dist(Geometric, 1 - sat(ForwardDiff.Dual(40.0, 1.0)))
     @test_throws DomainError Geometric(1 - sat(40.0))
+
+    # Sites that call `logpdf` directly: FOCE and HMM emissions.
+    T = ForwardDiff.Dual{Nothing, Float64, 1}
+    binD(x) = NoLimits._outcome_dist(Binomial, 3, sat(x))
+    @test NoLimits._foce_sum_logpdf([binD(40.0)], [3], nothing, Float64) ≈ 0.0 atol = 1.0e-12
+    @test ForwardDiff.derivative(x -> NoLimits._foce_sum_logpdf([binD(x)], [3], nothing, typeof(x)), 40.0) ≈ 3ε rtol = 1.0e-8
+    # The saturated transition entry 1 - sat(x) is 0.0 with a negative partial.
+    hmm(x) = DiscreteTimeDiscreteStatesHMM(
+        [sat(x) 1 - sat(x); 0.5 0.5], (binD(x), Binomial(3, 0.5)), Categorical([0.5, 0.5])
+    )
+    @test ForwardDiff.value(logpdf(hmm(ForwardDiff.Dual(40.0, 1.0)), 3)) ≈ logpdf(hmm(40.0), 3) rtol = 1.0e-12
+    @test isfinite(ForwardDiff.derivative(x -> logpdf(hmm(x), 3), 40.0))
+    mvhmm(x) = MVDiscreteTimeDiscreteStatesHMM(
+        [sat(x) 1 - sat(x); 0.5 0.5], ((binD(x), Normal()), (Binomial(3, 0.5), Normal())),
+        Categorical([0.5, 0.5])
+    )
+    @test ForwardDiff.value(logpdf(mvhmm(ForwardDiff.Dual(40.0, 1.0)), [3, 0.0])) ≈ logpdf(mvhmm(40.0), [3, 0.0]) rtol = 1.0e-12
+    @test_throws DomainError NoLimits._hmm_check_transition_matrix([T(1.0) T(-1.0e-9); T(0.5) T(0.5)])
+
+    # Constructors the @formulas rewrite routes: qualified, broadcast, map; keywords stay.
+    rw(ex) = NoLimits._formulas_rewrite_calls(ex, Set{Symbol}(), Set{Symbol}())
+    @test rw(:(Bernoulli(p))) == :(_outcome_dist(Bernoulli, p))
+    @test rw(:(Distributions.Bernoulli(p))) == :(_outcome_dist(Distributions.Bernoulli, p))
+    @test rw(:(Bernoulli.(p))) == :(_outcome_dist.(Bernoulli, p))
+    @test rw(:(map(Binomial, n, p))) == :(map(_OutcomeCtor{Binomial}(), n, p))
+    @test rw(:(Bernoulli(p; check_args = false))) == :(Bernoulli(p; check_args = false))
+    # @helpers bodies get the same routing.
+    h = @helpers begin
+        mk(p) = Bernoulli(p)
+        mkv(p) = Bernoulli.(p)
+        mkm(p) = map(Binomial, [3], p)
+    end
+    @test ForwardDiff.derivative(x -> logpdf(h.mk(sat(x)), 1), 40.0) ≈ ε rtol = 1.0e-8
+    @test ForwardDiff.derivative(x -> logpdf(only(h.mkv([sat(x)])), 1), 40.0) ≈ ε rtol = 1.0e-8
+    @test only(h.mkm([sat(ForwardDiff.Dual(40.0, 1.0))])) isa Binomial
 end
 
 # A dispatch-visible ensemble type: `_ensemble_nthreads` is the one place the

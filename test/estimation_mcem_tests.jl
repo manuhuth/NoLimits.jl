@@ -822,6 +822,23 @@ end
     @test NoLimits.mcem_e_step(dm, θ0, method, s_p; constants_re = cre)[2].iter == 3
     @test NoLimits.mcem_e_step(dm, θ0, method, s_p)[2].iter == 3
 
+    # #591: under MCEM_IS(ramp = true) the draw count per call follows the sizes the fit
+    # records, and `ramp_full` turns true once the full size is reached
+    @test s_a.ramp_full
+    for ramp in (true, false)
+        m_is = NoLimits.MCEM(; e_step = NoLimits.MCEM_IS(; n_samples = 60, ramp = ramp), maxiters = 8, progress = false)
+        fit_S = fit_model(dm, m_is; rng = MersenneTwister(3)).result.notes.diagnostics.samples
+        st, prim_S, flags = nothing, Int[], Bool[]
+        for _ in 1:min(5, length(fit_S))
+            d, st = NoLimits.mcem_e_step(dm, θ0, m_is, st; rng = MersenneTwister(3))
+            push!(prim_S, size(NoLimits.get_draws(d[1]), 2))
+            push!(flags, st.ramp_full)
+        end
+        @test prim_S == fit_S[eachindex(prim_S)]
+        @test flags == (prim_S .== 60)
+        @test ramp ? prim_S[1] == 20 : all(==(60), prim_S)
+    end
+
     # Round trip: the federated protocol { E-step local -> M-step Q2 (LBFGS over the
     # summed grad) -> M-step Q1 -> repeat } reproduces fit_model(dm, MCEM()).
     tr = NoLimits.get_transform(fe)
@@ -921,6 +938,11 @@ end
         cfg.re_mean_params, cfg.re_family_map, llc, MersenneTwister(0)
     )
     @test pop.re.η.mean == ref.re.η.mean
+    # #591: draws with importance weights are rejected, not read as equally weighted
+    dr_is = NoLimits.sample_random_effect_draws(dm, θ; n_samples = 10, rng = MersenneTwister(2))
+    @test NoLimits.get_log_weights(dr_is[1]) !== nothing
+    @test_throws "importance weights" NoLimits.saem_sufficient_statistics(dm, θ, dr_is)
+    @test_throws "importance weights" NoLimits.saem_sufficient_statistics(dm, θ, dr_is, 1)
     @test pop.re.η.second == ref.re.η.second
     @test pop.outcome.y.s1 == ref.outcome.y.s1
 

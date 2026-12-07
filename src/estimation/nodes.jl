@@ -129,8 +129,11 @@ function _gh_logweight(x::Float64, n::Int)
     return -(log(s) + 2 * logscale)
 end
 
-# Prior mean at which FOCE freezes dispersion parameters. Distributions defines no `mean` for
-# LogitNormal; a fixed rule keeps it a smooth function of (μ, σ), identical for Dual inputs.
+# Population mean of a RE prior: FOCE's frozen dispersion point, the `eta = :mean` plug-in
+# and `predict(re_mode = :population)`. Distributions defines no `mean` for LogitNormal or
+# MvLogitNormal; a fixed Gauss-Hermite rule keeps it a smooth function of the parameters,
+# identical for Dual inputs. ponytail: 40 nodes, relative error 3e-8 at σ = 2, 1e-4 at
+# σ = 4, 4e-3 at σ = 8; use more nodes for large σ if such logit-scale spreads matter.
 const _LOGITNORMAL_MEAN_RULE = _gh_rule(40)
 
 _foce_re_mean(d) = _re_mean(d)
@@ -139,6 +142,27 @@ function _foce_re_mean(d::LogitNormal)
     μ, σ = Distributions.params(d)
     x, lw = _LOGITNORMAL_MEAN_RULE
     return sum(exp(lw[k]) * logistic(μ + σ * x[k]) for k in eachindex(x))
+end
+
+# Tensor rule over the d Gaussian coordinates. Its weights are positive, so the mean lies
+# inside the simplex. ponytail: n^d nodes with n from a 4000-node budget (5 to 40 per axis);
+# use a sparse grid if simplex REs with many components appear.
+function _foce_re_mean(d::Distributions.MvLogitNormal)
+    μ, Σ = Distributions.params(d)
+    L = cholesky(Σ).L
+    k = length(μ)
+    x, lw = _gh_rule(clamp(floor(Int, 4000^(1 / k)), 5, 40))
+    acc = zeros(promote_type(eltype(μ), eltype(L)), k + 1)
+    z = zeros(k)
+    for I in CartesianIndices(ntuple(_ -> length(x), k))
+        w = 0.0
+        for j in 1:k
+            z[j] = x[I[j]]
+            w += lw[I[j]]
+        end
+        acc .+= exp(w) .* _alr_inverse(μ .+ L * z)
+    end
+    return acc
 end
 
 # ---------------------------------------------------------------------------

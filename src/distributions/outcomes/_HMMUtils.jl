@@ -108,7 +108,7 @@ function _hmm_check_transition_matrix(M::AbstractMatrix, label = "transition_mat
             # DomainError: an infeasible trial point scores -Inf instead of aborting a fit
             isfinite(m) ||
                 throw(DomainError(m, "$(label)[$(i), $(j)] is $(m); transition probabilities must be finite."))
-            m >= 0 ||
+            _primal(m) >= 0 ||
                 throw(DomainError(m, "$(label)[$(i), $(j)] is $(m); transition probabilities must be nonnegative."))
             s += m
         end
@@ -129,7 +129,7 @@ function _hmm_check_generator_matrix(Q::AbstractMatrix, label = "transition_matr
             isfinite(q) || throw(
                 DomainError(q, "$(label)[$(i), $(j)] is $(q); generator entries must be finite.")
             )
-            i == j || q >= 0 ||
+            i == j || _primal(q) >= 0 ||
                 throw(DomainError(q, "$(label)[$(i), $(j)] is $(q); off-diagonal generator rates must be nonnegative."))
             s += q
             scale = max(scale, abs(q))

@@ -72,14 +72,34 @@ logcorrection(::GaussianRE, z::AbstractVector) = zero(eltype(z))
 Base.eltype(::GaussianRE{T}) where {T} = T
 
 # In-place transform for hot per-node loops (one fresh vector per quadrature node
-# otherwise). `mul!` for a triangular matrix is `lmul!(L, copyto!(out, z))` — the same
-# kernel `re.L * z` runs on its internal copy — and elementwise `+` is commutative, so
-# the result is bit-identical to `transform`. The generic fallback ignores the buffer.
+# otherwise). Equal to `transform` up to rounding (bitwise for n_b = 1, see
+# `_node_lmul!`). The generic fallback ignores the buffer.
 function transform!(out::AbstractVector, re::GaussianRE, z::AbstractVector)
-    mul!(out, re.L, z)
+    _node_lmul!(out, re.L, z)
     out .+= re.μ
     return out
 end
+
+# out = L z for a quadrature node z. A plain loop for Float64: BLAS `trmv!` heap-allocates
+# its scalar ccall arguments (96 B per node) unless that method was compiled with
+# optimization, which depends on the package images loaded (the test suite runs at -O0).
+function _node_lmul!(
+        out::Vector{Float64}, L::LowerTriangular{Float64, Matrix{Float64}},
+        z::AbstractVector{Float64}
+    )
+    A = parent(L)
+    n = length(out)
+    (length(z) == n && size(A, 1) == n) || throw(DimensionMismatch("node and factor sizes differ"))
+    @inbounds for i in 1:n
+        acc = A[i, 1] * z[1]
+        for j in 2:i
+            acc += A[i, j] * z[j]
+        end
+        out[i] = acc
+    end
+    return out
+end
+_node_lmul!(out::AbstractVector, L, z::AbstractVector) = mul!(out, L, z)
 transform!(out::AbstractVector, re::AbstractREMeasure, z::AbstractVector) = transform(
     re, z
 )
@@ -717,7 +737,7 @@ end
 Base.eltype(::CenteredREMeasure{T}) where {T} = T
 
 function transform!(out::AbstractVector, re::CenteredREMeasure, z::AbstractVector)
-    mul!(out, re.S, z)
+    _node_lmul!(out, re.S, z)
     out .+= re.b_star
     return out
 end
@@ -875,7 +895,7 @@ end
 # In place for the per-node kernel loop (#515): u = û + S x is formed once, into the node
 # buffer, and the correction reads it there.
 function transform!(out::AbstractVector, re::AdaptiveTransportRE, x::AbstractVector)
-    mul!(out, re.S, x)
+    _node_lmul!(out, re.S, x)
     out .+= re.û
     return transform(re.base, out)
 end
@@ -1033,6 +1053,135 @@ function build_adaptive_transport_measure(
         base, u, LowerTriangular(Matrix(cS.L)), -sum(log, diag(C.L)), n
     )
 end
+
+# ---------------------------------------------------------------------------
+# Rule split at the kink of a Laplace random effect (#595)
+# ---------------------------------------------------------------------------
+
+# log Φc(z) for a Float64 node z, stable in both tails.
+_logccdf_std(z::Float64) = z > 0 ? log(erfcx(z / sqrt(2)) / 2) - z^2 / 2 : log(erfc(z / sqrt(2)) / 2)
+
+# u >= 0 with Φc(A + u) = Φc(A) e^lz for A > 0, through log erfcx (no underflow as A grows):
+# h(u) = log erfcx((A+u)/√2) - log erfcx(A/√2) - A u - u²/2 - lz is concave and decreasing,
+# h' = -√(2/π)/erfcx((A+u)/√2), so Newton from 0 converges monotonically after one step.
+# Two final Newton steps in the type of A give the partials.
+function _tn_tail(A, lz::Float64)
+    Av = Float64(_laplace_value(A))
+    h(u, a) = _logerfcx((a + u) / sqrt(2)) - _logerfcx(a / sqrt(2)) - a * u - u^2 / 2 - lz
+    dh(u, a) = -sqrt(2 / π) / erfcx((a + u) / sqrt(2))
+    u = 0.0
+    for _ in 1:200
+        Δ = h(u, Av) / dh(u, Av)
+        u -= Δ
+        abs(Δ) <= 1.0e-15 * (1 + u) && break
+    end
+    ut = convert(typeof(A), max(u, 0.0))
+    for _ in 1:2
+        ut -= h(ut, A) / dh(ut, A)
+    end
+    return ut
+end
+
+# w ~ N(β, 1) truncated to [c, ∞) (`side` 1) or (-∞, c] (`side` -1) as the increasing image of
+# a standard normal node z (Φc(w - β) = Φc(c - β) Φc(z) for side 1), and log q(w), its density.
+function _tn_map(β, c, side::Int, z::Float64)
+    if side == -1
+        w, lq = _tn_map(-β, -c, 1, -z)
+        return (-w, lq)
+    end
+    A = c - β
+    if _laplace_value(A) > 0
+        u = _tn_tail(A, _logccdf_std(z))
+        return (c + u, -A * u - u^2 / 2 - log(2π) / 2 - _logerfcx(A / sqrt(2)) + log(2))
+    end
+    # Φc(A) >= 1/2: p = Φc(A) Φc(z), and 1 - p = Φ(A) + Φc(A) Φ(z) without cancellation
+    pA = erfc(A / sqrt(2)) / 2
+    p = pA * exp(_logccdf_std(z))
+    y = p <= 0.5 ? sqrt(2) * erfcinv(2 * p) :
+        -sqrt(2) * erfcinv(2 * (erfc(-A / sqrt(2)) / 2 + pA * exp(_logccdf_std(-z))))
+    return (β + y, -y^2 / 2 - log(2π) / 2 - log(pA))
+end
+
+"""
+    KinkSplitRE <: AbstractREMeasure
+
+One half-space piece of the rule split at the kinks of `Distributions.Laplace` random
+effects (#595): coordinates `π[1:K]` lie on the side `side[k]` of their location μ_k, which
+is at `a[k] = μ_k - x_k` from the center `x`. With S S' = (-H)⁻¹ (H at x) factorized in the
+order `π` (kink coordinates first) and b = x + S w, the expansion of log f on this piece is
+log f(x) + Σ_k β_k w_k - |w|²/2, with β = S' g of the branch slopes g. The nodes map z to w
+sequentially: w_k ~ N(β_k, 1) truncated to the side of the piece given w_1..w_{k-1}, the
+other coordinates w_k = z_k. The correction log p(b | θ) + log|det S| - log q(w) makes this
+an exact change of variables; for K = 1 the rule is exact for an integrand equal to the
+expansion. The pieces of a batch sum to its integral ([`_KinkSplitREs`](@ref)).
+"""
+struct KinkSplitRE{T <: Number, F} <: AbstractREMeasure
+    x::Vector{T}
+    S::Matrix{T}        # lower triangular, rows/columns in the order π
+    π::Vector{Int}
+    K::Int
+    a::Vector{T}
+    β::Vector{T}
+    side::Vector{Int}
+    log_det_S::T
+    re_prior_logf::F
+    n_b::Int
+end
+Base.eltype(::KinkSplitRE{T}) where {T} = T
+_transform_buffer_len(re::KinkSplitRE) = re.n_b
+
+# w(z) into `w`, and log q(w).
+function _kink_w!(w::AbstractVector, re::KinkSplitRE, z::AbstractVector)
+    S = re.S
+    lq = zero(eltype(w))
+    for k in 1:(re.K)
+        acc = re.a[k]
+        for l in 1:(k - 1)
+            acc -= S[k, l] * w[l]
+        end
+        wk, lqk = _tn_map(re.β[k], acc / S[k, k], re.side[k], Float64(z[k]))
+        w[k] = wk
+        lq += lqk
+    end
+    for k in (re.K + 1):(re.n_b)
+        w[k] = z[k]
+        lq += -z[k]^2 / 2 - log(2π) / 2
+    end
+    return lq
+end
+
+function _kink_b(re::KinkSplitRE, w::AbstractVector)
+    t = LowerTriangular(re.S) * w
+    b = copy(re.x)
+    for i in eachindex(re.π)
+        b[re.π[i]] += t[i]
+    end
+    return b
+end
+
+function transform!(out::AbstractVector, re::KinkSplitRE, z::AbstractVector)
+    _kink_w!(out, re, z)
+    return _kink_b(re, out)
+end
+transform(re::KinkSplitRE, z::AbstractVector) = transform!(similar(re.x), re, z)
+function logcorrection(re::KinkSplitRE, z::AbstractVector)
+    w = similar(re.x)
+    lq = _kink_w!(w, re, z)
+    return re.re_prior_logf(_kink_b(re, w)) + re.log_det_S - lq
+end
+_logcorrection_at(re::KinkSplitRE, z::AbstractVector, b, w) =
+    re.re_prior_logf(b) + re.log_det_S - _kink_w!(similar(re.x), re, z)
+
+"""
+    _KinkSplitREs <: AbstractREMeasure
+
+The 2^K pieces ([`KinkSplitRE`](@ref)) of a batch whose mode is within 8.3 posterior SD of
+the kinks of K `Distributions.Laplace` random effects; the batch integral is their sum.
+"""
+struct _KinkSplitREs{M <: KinkSplitRE} <: AbstractREMeasure
+    pieces::Vector{M}
+end
+Base.eltype(re::_KinkSplitREs) = eltype(first(re.pieces))
 
 # ---------------------------------------------------------------------------
 # Pre-validation: check all RE distributions are supported
