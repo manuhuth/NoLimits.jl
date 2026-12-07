@@ -28,40 +28,6 @@ function _mh_scalar_dm(
     return DataModel(fx_re_model(), df; primary_id = :ID, time_col = :t)
 end
 
-# One SAEM scale step maps η - E[η], its ω or Ω and the smoothed statistics by the same
-# factors (#613).
-function _check_scale_step(dm, target::Symbol, fam::Symbol)
-    ser = NoLimits.EnsembleSerial()
-    θ = copy(NoLimits.get_θ0_untransformed(NoLimits.get_fixed(NoLimits.get_model(dm))))
-    _, bis, cc = NoLimits.build_re_batch_infos(dm, NamedTuple())
-    llc = NoLimits.build_ll_cache(dm; serialization = ser)
-    terms(constants) = NoLimits._saem_scale_terms(dm, θ, (; η = target), (; η = fam), constants, (;))
-    @test only(terms((;))).target === target
-    @test isempty(terms(NamedTuple{(target,)}((1.0,))))
-    sc = NoLimits._saem_scale_init(dm, terms((;)), bis, [:η])
-    prior = [NoLimits._re_prior_mean_b(dm, bi, θ, cc, llc, [:η]) for bi in bis]
-    δ = [0.3 .* randn(Xoshiro(i), sc.K) for i in eachindex(bis)]
-    second = fam === :normal ? fill(0.2, 1, 1) : [0.2 0.05; 0.05 0.3]
-    stats = (; re = (; η = (; family = fam, mean = zeros(sc.K), second, n = length(bis), known_mean = true)))
-    function step(ridge)
-        bs = [[prior[i] .+ δ[i]] for i in eachindex(bis)]
-        out = NoLimits._saem_scale!(
-            sc, θ, stats, dm, dm, bis, [copy(only(b)) for b in bs], bs, [Any[nothing] for _ in bis],
-            NoLimits._init_saem_sample_store(1, 0.0, 1, bis), cc, llc, [:η], (;), 1, 1.0, ridge, ser
-        )
-        return bs, out..., (bs[1][1] .- prior[1]) ./ δ[1]
-    end
-    early, late = NoLimits._SAEM_SCALE_RIDGE
-    chains, θn, stats_n, α = step(late)
-    @test abs(log(step(early)[4][1])) > abs(log(α[1]))   # larger steps at the start of a fit
-    @test α[1] != 1 && all(0.6 .< α .< 1.7)
-    @test all(chains[i][1] .- prior[i] ≈ α .* δ[i] for i in eachindex(bis))
-    v = getproperty(θ, target)
-    @test getproperty(θn, target) ≈ (fam === :normal ? v * α[1] : v .* (α * α'))
-    @test stats_n.re.η.second ≈ second .* (α * α')
-    return nothing
-end
-
 # ---------------------------------------------------------------------------
 # AdaptiveNoLimitsMH — construction
 # ---------------------------------------------------------------------------
@@ -175,7 +141,7 @@ end
     )
     params = NoLimits.get_params(res; scale = :untransformed)
     @test abs(params.a - 1.0) < 1.5
-    _check_scale_step(dm, :Ω, :mvnormal)
+    fx_check_scale_step(dm, :Ω, :mvnormal)
 end
 
 @testset "AdaptiveNoLimitsMH MvLogNormal and MvLogitNormal RE (d=2)" begin
@@ -528,7 +494,7 @@ end
     res = fit_model(dm, SAEM(; progress = false, louis = false); rng = Xoshiro(1))
     @test NoLimits.get_params(res; scale = :untransformed).ω < 0.1
 
-    _check_scale_step(dm, :ω, :normal)
+    fx_check_scale_step(dm, :ω, :normal)
 end
 
 @testset "SAEM convergence check at the estimate (#614)" begin

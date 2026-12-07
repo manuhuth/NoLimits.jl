@@ -2021,7 +2021,7 @@ end
 # closed-form half, reusing the fit's `_saem_resolve_closed_form_config` /
 # `_saem_builtin_collect_current_stats` / `_saem_builtin_smooth_stats` /
 # `_saem_builtin_updates_from_smoothed_stats` verbatim so the routing and updates are
-# bit-identical to `fit_model(dm, SAEM())`.
+# bit-identical to those of `fit_model(dm, SAEM())`, up to its scale step (`_saem_scale!`).
 
 """
     saem_closed_form_eligibility(dm; constants=NamedTuple(), method=SAEM(), extra_objective=nothing) -> (closed_form, numerical)
@@ -2228,7 +2228,10 @@ current stats); thread the returned `new_smoothed_state` into the next call. `θ
 NamedTuple of natural-scale values for the closed-form-eligible parameters (keys in
 `constants` are dropped — user constants win, as in the fit). Reuses `_saem_builtin_smooth_stats`
 and `_saem_builtin_updates_from_smoothed_stats` verbatim; annealing/SA floors are the
-federated driver's responsibility (control them through `γ`).
+federated driver's responsibility (control them through `γ`). The fit then also rescales the
+random effects (see `builtin_stats` in [`SAEM`](@ref)); this step needs the draws of all batches
+and is not part of the developer API, so a loop over these primitives has the fixed points of the
+fit but not its iterates.
 """
 function saem_closed_form_mstep(
         dm::DataModel, aggregated_stats, smoothed_state,

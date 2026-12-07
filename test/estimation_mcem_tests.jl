@@ -1222,8 +1222,7 @@ end
     )
     @test [θ2.σ, θ2.ω] ≈ exp.(sol_mb.u) rtol = 1.0e-7
 
-    # An importance-sampling E-step weights its draws; the statistics do not, so the
-    # closed-form path switches itself off.
+    # With an importance-sampling E-step the fit keeps the numeric M-step.
     res_is = fit_model(
         fx_re_dm(),
         NoLimits.MCEM(;

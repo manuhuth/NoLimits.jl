@@ -354,6 +354,14 @@ end
         progress = false, sa_anneal_alpha = 0.0
     )
     S2 = [sum(E .^ 2) sum(E .* F); sum(E .* F) sum(F .^ 2)] ./ 2
+    # the developer API gives the same M-step without the scale step (#591, #613)
+    draws = map(NoLimits.build_re_batch_infos(dm, NamedTuple())[2]) do b
+        i = only(NoLimits.get_batch_individuals(b))
+        NoLimits.RandomEffectPosteriorSample([E[i]; F[i];;], nothing, nothing, :mcmc)
+    end
+    θ0 = NoLimits.get_θ0_untransformed(NoLimits.get_fixed(model))
+    upd, _ = NoLimits.saem_closed_form_mstep(dm, NoLimits.saem_sufficient_statistics(dm, θ0, draws), nothing, θ0, 1.0)
+    @test upd.Ω ≈ S2 rtol = 1.0e-6
     for re0 in ((η = DataFrame(ID = [:A, :B], η_1 = E, η_2 = F),), (η = DataFrame(ID = [:A, :B], η_2 = F, η_1 = E),))
         r = fit_model(dm, m1; re_0 = re0, store_eb_modes = false)
         Ω = NoLimits.get_params(r; scale = :untransformed).Ω
@@ -362,7 +370,8 @@ end
         # component in the outcome
         α = sqrt(Ω[1, 1] / S2[1, 1])
         @test 0.6 < α < 1.7
-        @test Matrix(Ω) ≈ S2 .* ([α, 1] * [α, 1]') rtol = 1.0e-6
+        @test Matrix(Ω) ≈ upd.Ω .* ([α, 1] * [α, 1]') rtol = 1.0e-6
+        @test NoLimits.get_params(r; scale = :untransformed).σ ≈ upd.σ rtol = 1.0e-10
     end
     @test_throws ErrorException fit_model(
         dm, m1; re_0 = (η = DataFrame(ID = [:A, :B], u = E, v = F),), store_eb_modes = false
@@ -569,7 +578,12 @@ end
             end
         end
         dm_ext = DataModel(ext, df; primary_id = :ID, time_col = :t)
-        @test NoLimits._saem_resolve_closed_form_config(dm_ext, opts).re_cov_params == target
+        cfg = NoLimits._saem_resolve_closed_form_config(dm_ext, opts)
+        @test cfg.re_cov_params == target
+        # the scale step (#613) squares its factors for variances and leaves the sds alone
+        θ0 = NoLimits.get_θ0_untransformed(NoLimits.get_fixed(ext))
+        @test length(NoLimits._saem_scale_terms(dm_ext, θ0, cfg.re_cov_params, cfg.re_family_map, (;), (;))) == length(target)
+        isempty(target) || fx_check_scale_step(dm_ext, :Ω, :mvnormal)
     end
 end
 

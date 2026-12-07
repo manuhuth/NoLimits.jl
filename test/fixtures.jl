@@ -21,6 +21,7 @@ using DataFrames
 using Distributions
 using LinearAlgebra
 using Random
+using Test
 # Import ONLY the symbols we need — a bare `using Turing` here would put
 # Turing's exports (e.g. `logprior`, ambiguous with NoLimits') into Main before
 # the unit-test files run, breaking their unqualified references.
@@ -954,4 +955,38 @@ function fx_weighted_stats_agree(dm; re::Tuple, outcome::Tuple = (), hmm::Tuple 
         keys(sw.re)
     ) && all(n -> additive(sw.outcome[n], sr.outcome[n], (:s1, :s2, :ss, :n)), keys(sw.outcome)) &&
         all(n -> additive(sw.hmm[n], sr.hmm[n], (:sum_w, :sum_wy)), keys(sw.hmm))
+end
+
+# One SAEM scale step maps η - E[η], its ω (an SD) or Ω (variances) and the smoothed statistics by the same
+# factors (#613).
+function fx_check_scale_step(dm, target::Symbol, fam::Symbol)
+    ser = NoLimits.EnsembleSerial()
+    θ = copy(NoLimits.get_θ0_untransformed(NoLimits.get_fixed(NoLimits.get_model(dm))))
+    _, bis, cc = NoLimits.build_re_batch_infos(dm, NamedTuple())
+    llc = NoLimits.build_ll_cache(dm; serialization = ser)
+    terms(constants) = NoLimits._saem_scale_terms(dm, θ, (; η = target), (; η = fam), constants, (;))
+    @test only(terms((;))).target === target
+    @test isempty(terms(NamedTuple{(target,)}((1.0,))))
+    sc = NoLimits._saem_scale_init(dm, terms((;)), bis, [:η])
+    prior = [NoLimits._re_prior_mean_b(dm, bi, θ, cc, llc, [:η]) for bi in bis]
+    δ = [0.3 .* randn(Random.Xoshiro(i), sc.K) for i in eachindex(bis)]
+    second = fam === :normal ? fill(0.2, 1, 1) : [0.2 0.05; 0.05 0.3]
+    stats = (; re = (; η = (; family = fam, mean = zeros(sc.K), second, n = length(bis), known_mean = true)))
+    function step(ridge)
+        bs = [[prior[i] .+ δ[i]] for i in eachindex(bis)]
+        out = NoLimits._saem_scale!(
+            sc, θ, stats, dm, dm, bis, [copy(only(b)) for b in bs], bs, [Any[nothing] for _ in bis],
+            NoLimits._init_saem_sample_store(1, 0.0, 1, bis), cc, llc, [:η], (;), 1, 1.0, ridge, ser
+        )
+        return bs, out..., (bs[1][1] .- prior[1]) ./ δ[1]
+    end
+    early, late = NoLimits._SAEM_SCALE_RIDGE
+    chains, θn, stats_n, α = step(late)
+    @test abs(log(step(early)[4][1])) > abs(log(α[1]))   # larger steps at the start of a fit
+    @test α[1] != 1 && all(0.6 .< α .< 1.7)
+    @test all(chains[i][1] .- prior[i] ≈ α .* δ[i] for i in eachindex(bis))
+    v = getproperty(θ, target)
+    @test getproperty(θn, target) ≈ (v isa Number ? v * α[1] : v isa AbstractVector ? v .* α .^ 2 : v .* (α * α'))
+    @test stats_n.re.η.second ≈ second .* (α * α')
+    return nothing
 end
