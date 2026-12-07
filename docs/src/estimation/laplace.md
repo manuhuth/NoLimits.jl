@@ -353,8 +353,11 @@ error above 0.1. Smaller errors are not reported but add up as well: a `Weibull`
 whose scale collapses is overestimated by up to 0.07 per level, most at a shape of 2. The
 objective, the estimates and the convergence flag are not changed by this check. After this
 warning, the objective, likelihood ratios and AIC should not be used, and the model should be
-refitted with [`GHQuadrature`](ghquadrature.md) at its default `level = :auto`, which refines
-the rule until the value is stable; low fixed levels are inaccurate there, too.
+refitted with [`GHQuadrature`](ghquadrature.md). With one random effect per batch, its default
+`level = :auto` refines the rule until the value changes by less than 0.01 or the limit on the
+refinements is reached. With several random effects per batch, `:auto` keeps its starting level
+(3 or 5), which is inaccurate there, like other low levels: pass an integer `level` and increase
+it until the objective is stable.
 [`get_marginal_likelihood`](@ref) gives the value at the `Laplace` or `FOCEI` estimate.
 
 If the constrained mode is not found, the standard formula is used for that level, a warning
