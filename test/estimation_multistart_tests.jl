@@ -619,10 +619,45 @@ end
     )
     res = fit_model(ms, dm, NoLimits.Laplace(; optim_kwargs = (maxiters = 2,)))
     @test res isa NoLimits.MultistartFitResult
+
+    # LogitNormal, MvLogitNormal and a one-dimensional MvNormal were screened at 0, so a
+    # parameter of their distribution did not enter the score.
+    Σ2 = [0.5 0.1; 0.1 0.4]
+    model_p = @Model model begin
+        @randomEffects begin
+            p = RandomEffect(LogitNormal(a, 0.8); column = :ID)
+            q = RandomEffect(MvLogitNormal([a, 0.2], [0.5 0.1; 0.1 0.4]); column = :ID)
+            r = RandomEffect(MvNormal([a], [0.3;;]); column = :ID)
+        end
+        @formulas begin
+            y ~ Normal(p + q[1] + r[1], σ)
+        end
+    end
+    dm_p = DataModel(model_p, df; primary_id = :ID, time_col = :t)
+    θ = NoLimits.get_θ0_untransformed(NoLimits.get_fixed(model_p))
+    cands = map((-2.0, 0.2, 2.0)) do a
+        θa = copy(θ)
+        θa.a = a
+        θa
+    end
+    popmean(d) = NoLimits._re_population_mean(:x, d, length(d))
+    for θa in cands, η in NoLimits._build_mean_eta(dm_p, θa)
+        @test η.p == popmean(LogitNormal(θa.a, 0.8))
+        @test collect(η.q) == popmean(MvLogitNormal([θa.a, 0.2], Σ2))
+        @test only(η.r) == θa.a
+    end
+    _, sc = NoLimits._multistart_screen(
+        dm_p, ComponentArray[cands...], 3, (), NamedTuple(), EnsembleSerial(), :prior_mean, 3; progress = false
+    )
+    @test allunique(sc)
 end
 
-@testset "Multistart mean eta: NPF RE (no analytic mean, fallback to 0)" begin
-    # NormalizingPlanarFlow has no analytic mean — _build_mean_eta must fall back to 0.0
+@testset "Multistart mean eta: NPF RE (Monte Carlo mean)" begin
+    # NormalizingPlanarFlow has no analytic mean: the value of predict(re_mode = :population)
+    dm = fx_npf_dm()
+    θ = NoLimits.get_θ0_untransformed(NoLimits.get_fixed(NoLimits.get_model(dm)))
+    η_pop = NoLimits._default_random_effects_from_dm(dm, NamedTuple(), θ)
+    @test map(only ∘ collect, NoLimits._build_mean_eta(dm, θ)) == map(only ∘ collect, η_pop)
     ms = NoLimits.Multistart(
         dists = (; a = Normal(0.0, 1.0)), n_draws_requested = 4, n_draws_used = 2
     )

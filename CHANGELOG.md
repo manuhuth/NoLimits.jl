@@ -470,6 +470,12 @@ This release changes the plotting API without deprecation paths:
   `penalty` and `extra_objective`, and with `likelihood_weights` it uses the modes of the
   weighted integrand. The returned run, the run scores and the kept candidates can change
   for these models; other models are unchanged.
+- `Multistart(screening = :prior_mean)` evaluates the candidates at the population mean that
+  `predict(re_mode = :population)` uses, as documented. Before, `LogitNormal`,
+  `MvLogitNormal`, normalizing-flow and one-dimensional `MvNormal` random effects were set
+  to 0, so parameters of their distribution did not affect the score. The start of the
+  `:ebe` solves changes in the same way. The kept candidates can change for these models;
+  random effects whose mean was already used are unchanged.
 - `Multistart(serialization = ...)` raises an `ArgumentError` for ensembles other than
   `EnsembleSerial()` and `EnsembleThreads()`, as `fit_model` does (#531); they used to
   run the starts serially without notice.
