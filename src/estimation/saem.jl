@@ -599,10 +599,10 @@ that `Laplace`/`FOCEI`/`GHQuadrature` maximize.
 - `rtol_Q = 1e-3`, `atol_Q = 1e-4`: same windowed drift test applied to the Q-function
   history; any non-finite Q in the window fails the check.
 - `consecutive_params::Int = 4`: consecutive iterations on which both the θ and the Q
-  drift tests must pass before the fit stops early. The fit then marks itself converged
-  and runs a terminal phase of up to `convergence_window` more iterations (fewer if
-  `maxiters` is reached) with step size `γ_j = 1/j`, where `j` starts at `⌈1/γ⌉` for the
-  `γ` of the iteration at which the tests passed, and returns the last iterate.
+  drift tests must pass before the fit stops early. The fit then runs a terminal phase
+  of up to `convergence_window` more iterations (fewer if `maxiters` is reached) with step
+  size `γ_j = 1/j`, where `j` starts at `⌈1/γ⌉` for the `γ` of the iteration at which the
+  tests passed, and returns the last iterate.
 - `convergence_window::Int = 50`: window length (≥ 4; compared halves have length
   `convergence_window ÷ 2`) for the drift tests. The window collects only
   post-stabilization iterates (after burn-in plus `t0` for `:robbins_monro`, after
@@ -705,6 +705,10 @@ that `Laplace`/`FOCEI`/`GHQuadrature` maximize.
     iterations no information is stored and `compute_uq` falls back to the marginal Hessian
     with a warning.
   - `false`: no Louis information; Wald UQ uses the marginal Hessian.
+  With `:posterior` the draws also decide on `converged`: their mean score and the
+  information give the distance of the estimate from the maximum of the likelihood in
+  standard errors (`get_notes(res).score_check`). A fit that ran to `maxiters` is converged
+  when this distance is small, and a fit that passed the drift tests is not when it is large.
   Louis draws no random numbers from the fit's streams, so the estimates are bitwise
   identical for every value. No information is stored under `MiniBatch` or
   `anneal_to_fixed`.
@@ -2599,6 +2603,49 @@ function _saem_scale!(
         stats = merge(stats, (; re = merge(stats.re, NamedTuple{(t.re,)}((st_new,)))))
     end
     return θn, stats
+end
+
+# ---------------------------------------------------------------------------
+# Convergence check at the estimate (#614)
+#
+# A window of iterates cannot separate slow drift from autocorrelated noise. The post-fit draws
+# of `louis = :posterior` are taken at the frozen estimate, so by Fisher's identity their mean
+# complete-data score is the score s of the observed-data log-likelihood there, and with the
+# Louis information A the Newton step A \ s estimates the remaining distance to the maximum.
+# ---------------------------------------------------------------------------
+
+# Largest distance (in standard errors) of a converged fit, the largest Monte Carlo error with
+# which the check decides alone, and the distance from which it overrules the window test.
+const _SAEM_SCORE_TOL = 0.75
+const _SAEM_SCORE_MC_TOL = 0.5
+const _SAEM_SCORE_REJECT = 0.5
+
+# Newton step and its Monte Carlo sd (batch means over the segments of the draws) per free
+# coordinate, both in standard errors. A coordinate held at a bound by its score is left out
+# (distance 0). `nothing` when the draws give no finite value.
+function _saem_score_distance(st, A, dm::DataModel, batch_infos, x::Vector{Float64}, lower, upper)
+    W = st.W
+    w = Float64[_batch_weight(dm, get_inds(info)) for info in batch_infos]
+    J = ForwardDiff.jacobian(y -> collect(st.map(y))[W.posF], x)
+    s = st.Δw * w
+    sseg = J' * reduce(hcat, [view(W.Δwseg, :, c, :) * w for c in 1:(W.K)])
+    (all(isfinite, s) && all(isfinite, sseg)) || return nothing
+    tol = 1.0e-8 .* max.(1.0, abs.(x))
+    ix = findall(@. !((x <= lower + tol && s < 0) || (x >= upper - tol && s > 0)))
+    distance, mc_sd = zeros(length(x)), zeros(length(x))
+    isempty(ix) && return (; distance, mc_sd)
+    V = inv(Symmetric((A[ix, ix] + A[ix, ix]') / 2))
+    se = sqrt.(diag(V))
+    distance[ix] .= abs.(V * s[ix]) ./ se
+    mc_sd[ix] .= vec(std(V * sseg[ix, :]; dims = 2)) ./ sqrt(W.K) ./ se
+    return (; distance, mc_sd)
+end
+
+# Final flag from the window test and the check (`nothing`: not available).
+function _saem_score_converged(window::Bool, sc)
+    sc === nothing && return window
+    maximum(sc.distance) <= _SAEM_SCORE_TOL && maximum(sc.mc_sd) <= _SAEM_SCORE_MC_TOL && return true
+    return window && maximum(sc.distance .- 2 .* sc.mc_sd) <= _SAEM_SCORE_REJECT
 end
 
 function _saem_re_family_map(dm::DataModel)
@@ -5640,6 +5687,19 @@ function _fit_model(
         _louis_finish(louis_st, dm, batch_infos, louis_coords; min_n = _LOUIS_MIN_ITERS, check = louis_check)
     end
 
+    # without penalty / extra_objective the Louis information is that of the fitted objective
+    score_check = method.saem.louis === :posterior && louis_check && louis_note.status === :ok ?
+        _saem_score_distance(
+            louis_st, louis_note.A, dm, batch_infos, Vector{Float64}(collect(θ_hat_t[louis_names])),
+            collect(fit_bounds.lb[louis_names]), collect(fit_bounds.ub[louis_names])
+        ) : nothing
+    window_converged = converged
+    converged = _saem_score_converged(window_converged, score_check)
+    if window_converged && !converged
+        d, k = findmax(score_check.distance)
+        @warn "SAEM: the iterates passed the stopping test, but the score at the estimate puts $(louis_coords[k]) about $(round(d; sigdigits = 2)) standard errors from the maximum of the likelihood. The fit is marked as not converged; raise maxiters or start from this estimate."
+    end
+
     closed_form_used = closed_form_builtin_used || closed_form_custom_used
     closed_form_sources = Symbol[]
     closed_form_builtin_used && push!(closed_form_sources, :builtin_stats)
@@ -5658,6 +5718,7 @@ function _fit_model(
         # stride of `diagnostics.θ_hist` (kept so reloaded fits can plot EM trajectories)
         diagnostics_every = method.saem.diagnostics_every,
         louis = louis_note,
+        score_check = score_check,
     )
     # A non-finite Q means the E-step's sample landed where the model cannot be evaluated.
     # Report it as-is: substituting an earlier finite Q would pair an objective from one

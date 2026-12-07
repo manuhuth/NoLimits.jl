@@ -531,6 +531,43 @@ end
     _check_scale_step(dm, :ω, :normal)
 end
 
+@testset "SAEM convergence check at the estimate (#614)" begin
+    dm = _mh_scalar_dm(MersenneTwister(5); n_id = 100, inner = 3)
+    Y = reshape(dm.df.y, 3, :)
+    ȳ = vec(mean(Y; dims = 1))
+    W = sum(abs2, Y .- ȳ')
+    nll(x) = (s2 = exp(2x[2]); v = exp(2x[3]) + s2 / 3; 0.5 * (200 * log(s2) + W / s2 + 100 * log(v) + sum(abs2, ȳ .- x[1]) / v))
+    FD = NoLimits.ForwardDiff
+    ml = [mean(ȳ), log(0.3), log(0.5)]
+    for _ in 1:20
+        ml -= FD.hessian(nll, ml) \ FD.gradient(nll, ml)
+    end
+    # γ = 0 keeps θ at its start value, where the check is compared with the exact Newton step
+    function check(x)
+        θ0 = copy(NoLimits.get_θ0_untransformed(NoLimits.get_fixed(NoLimits.get_model(dm))))
+        θ0.a, θ0.σ, θ0.ω = x[1], exp(x[2]), exp(x[3])
+        res = fit_model(
+            dm, SAEM(; maxiters = 5, sa_schedule = :custom, sa_schedule_fn = (i, _) -> 0.0, louis_draws = 4000, progress = false);
+            rng = Xoshiro(2), theta_0_untransformed = θ0
+        )
+        V = inv(FD.hessian(nll, x))
+        return res, abs.(V * FD.gradient(nll, x)) ./ sqrt.(diag(V))
+    end
+    res, _ = check(ml)
+    @test NoLimits.get_converged(res)
+    @test maximum(NoLimits.get_notes(res).score_check.distance) < 0.2
+    res, exact = check(ml .+ [0.0, 0.0, -0.3])
+    @test !NoLimits.get_converged(res)
+    @test NoLimits.get_notes(res).score_check.distance ≈ exact atol = 0.5
+    @test maximum(exact) > 2
+
+    f = NoLimits._saem_score_converged
+    sc(d, m) = (; distance = [0.1, d], mc_sd = [0.1, m])
+    @test f(true, nothing) && !f(false, nothing)
+    @test f(false, sc(0.7, 0.2)) && !f(false, sc(0.7, 0.6)) && !f(false, sc(0.8, 0.2))
+    @test f(true, sc(0.8, 0.2)) && !f(true, sc(1.0, 0.2)) && f(true, sc(1.5, 0.6))
+end
+
 @testset "SaemixMH Normal RE recovery" begin
     dm = _mh_scalar_dm(
         MersenneTwister(17); n_id = 30, inner = 4,

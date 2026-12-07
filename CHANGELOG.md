@@ -487,6 +487,17 @@ This release changes the plotting API without deprecation paths:
   individuals and residual SD 0.6). A start value that is smaller still (0.03) can fail, as
   can an SD on the numeric M-step, which the step does not cover. Seeded SAEM results change.
   A fit takes about 5 % longer at most, and up to 13 % for cheap models with `louis = false`.
+- `get_converged` of a SAEM fit with `louis = :posterior` (the default) is decided at the
+  returned estimate (#614). The score and the information from the Louis draws give the
+  distance to the maximum of the likelihood in standard errors, stored in
+  `get_notes(res).score_check`. Before, only the drift of the last iterates counted, which
+  slow drift could pass and correlated iterates could fail. Together with the rescaling above,
+  the share of test fits marked as converged although a parameter was more than one standard
+  error off falls from 12.5 % to 0.5 % (7600 fits, 42 settings), and fits with a multivariate
+  normal random effect are marked as converged in at least 90 % of the cases with the default
+  start value, instead of 1 to 12 %. A fit that passed the drift test but is rejected gives a
+  warning. Estimates do not change. With `louis = false` or `:online`, mini-batches,
+  `anneal_to_fixed`, a `penalty` or an `extra_objective` the flag is the drift test as before.
 - When the SAEM drift test passes, the fit runs a terminal phase of up to
   `convergence_window` more iterations with step size `γ_j = 1/j` (from `j = ⌈1/γ⌉`)
   before it returns (#530). Before, it returned the iterate at the current step size,

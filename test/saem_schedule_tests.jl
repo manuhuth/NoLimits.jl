@@ -255,7 +255,7 @@ end
     res = fit_model(
         dm,
         NoLimits.SAEM(;
-            louis_draws = 50, sampler = MH(),
+            louis = false, sampler = MH(),
             turing_kwargs = (n_samples = 2, n_adapt = 2, progress = false),
             maxiters = 30, convergence_window = 4, consecutive_params = 1,
             sa_schedule = :custom, sa_schedule_fn = (i, _) -> i <= 3 ? 1.0 : 1.0e-25,
