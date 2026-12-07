@@ -669,8 +669,8 @@ This release changes the plotting API without deprecation paths:
 
 - Wald UQ with the Louis information falls back to the marginal Hessian when the estimated
   relative Monte Carlo error of the Louis standard errors exceeds 10 % (#584); before, it
-  only warned. If that Hessian is not positive definite, the Louis information is kept,
-  with a warning. `louis = :online` is unchanged. The error estimate is itself noisy, so
+  only warned. If that Hessian is not positive definite or numerically singular, the Louis
+  information is kept, with a warning. `louis = :online` is unchanged. The error estimate is itself noisy, so
   some inaccurate standard errors are not detected.
 
 - `predict(re_mode = :population)` and `complete_data_loglikelihood(eta = :mean)` use a

@@ -375,6 +375,8 @@ function _finalize_wald_uqresult(
     Vt, vcov_diag = _project_psd_covariance(
         Vt_raw; fallbacks = _wald_fallback_methods(method_sym, weighted)
     )
+    # the bound test scales with the standard error, also for the coordinates in `affected`
+    se_bound = [sqrt(max(Vt[i, i], 0.0)) for i in axes(Vt, 1)]
     # Held at the estimate until they become NaN below: their spread has no meaning, and wide
     # draws would overflow and discard rows of the other coordinates.
     Vt[affected, :] .= 0
@@ -456,7 +458,7 @@ function _finalize_wald_uqresult(
     Vn_use = _cov_from_draws(all(Vn_rows) ? Vn_src : Vn_src[Vn_rows, :])
     Vn_use = _wald_closed_form_natural_vcov(Vn_use, est_t, Vt, active_kinds)
     at_boundary = _wald_support_boundary!(Vn_use, se_t, active_kinds, active_names)
-    at_bound = _wald_at_bound(fe, method, free_names, active_idx, active_names, est_t, se_t, fit_constants, fit_bounds)
+    at_bound = _wald_at_bound(fe, method, free_names, active_idx, active_names, est_t, se_bound, fit_constants, fit_bounds)
     # Fewer than two usable draws leaves the sampled moments undefined. The closed forms
     # above still fill the :identity and :log coordinates exactly; the rest would read as
     # zero uncertainty, which is a lack of samples, not certainty (#338).
@@ -1006,9 +1008,12 @@ function _compute_uq_wald_re(
     )
     H_active = 0.5 .* (H_active .+ H_active')
     if lou_mc !== nothing
-        # an indefinite marginal Hessian (estimate not at a maximum) gives no usable SEs
-        if !isposdef(Symmetric(H_active))
-            @warn "$(lou_mc.msg). The marginal Hessian is not positive definite at the estimate, so Wald UQ keeps the Louis information. Refit with a larger `louis_draws`." status = :monte_carlo_error
+        # An indefinite marginal Hessian would give NaN (#602), a singular one no inverse. Also a
+        # negative eigenvalue within noise keeps Louis: its SEs would be set by that noise.
+        H_status = _louis_check(H_active)
+        if H_status !== :ok
+            H_msg = H_status === :indefinite ? "not positive definite" : "numerically singular"
+            @warn "$(lou_mc.msg). The marginal Hessian is $(H_msg) at the estimate, so Wald UQ keeps the Louis information. Refit with a larger `louis_draws`." status = :monte_carlo_error
             return louis_result(lou_mc.A, lou_mc.mc_rel)
         end
         @warn "$(lou_mc.msg); Wald UQ uses the FOCEI/Laplace marginal Hessian instead. Refit with a larger `louis_draws` to use the Louis information." status = :monte_carlo_error

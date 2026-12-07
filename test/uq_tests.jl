@@ -1102,6 +1102,9 @@ end
     @test get_uq_diagnostics(u_fake).approximation_method == :louis
     @test maximum(get_uq_diagnostics(u_fake).louis_se_mc_rel) > NoLimits._LOUIS_MC_RTOL
     @test se(u_fake) ≈ sqrt.(diag(inv(A_fake)))
+    us_fake = compute_uq(r_fake; vcov = :sandwich, penalty = NamedTuple(), serialization = ser)
+    @test get_uq_diagnostics(us_fake).approximation_method == :louis
+    @test isempty(get_uq_diagnostics(us_fake).indefinite_parameters) && all(isfinite, se(us_fake))
 
     # An estimate with ω far below its optimum (#602): the fit stored no Louis information and
     # the marginal Hessian is indefinite. ω and the correlated σ get NaN, a stays finite, for
@@ -1132,6 +1135,19 @@ end
         @test occursin("NaN", sprint(show, MIME("text/plain"), s))
     end
     @test se(us[1])[1] ≈ sqrt((θ0.σ^2 / m + θ0.ω^2) / n) rtol = 1.0e-4
+    # The bound test uses the standard error of ω before it becomes NaN: the same point in other
+    # units, 1e-9 below the bound log(ω) = 0 of the fit's box.
+    θ10 = ComponentArray(a = 10 * θ0.a, σ = 10 * θ0.σ, ω = exp(-1.0e-9))
+    kw_b = merge(NoLimits.get_fit_kwargs(r0), (; fit_bounds = (; lb = Tf(θ10) .- 1, ub = ComponentArray(a = Inf, σ = Inf, ω = 0.0))))
+    r_b = NoLimits.FitResult(
+        NoLimits.get_method(r0), NoLimits.get_result(r0),
+        NoLimits.FitSummary(rp.objective, true, NoLimits.FitParameters(Tf(θ10), θ10), nothing),
+        NoLimits.get_diagnostics(r0), DataModel(model, transform(df, :y => (y -> 10 .* y) => :y); primary_id = :ID, time_col = :t),
+        NoLimits.get_fit_args(r0), kw_b
+    )
+    d_b = get_uq_diagnostics(compute_uq(r_b; penalty = NamedTuple(), serialization = ser))
+    @test d_b.indefinite_parameters == [:σ, :ω]
+    @test d_b.at_bound == [:ω]
 
     # louis = :online: a fit that never reaches the decreasing-step
     # phase stores no information, and compute_uq falls back with a warning.
