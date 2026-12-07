@@ -582,6 +582,73 @@ end
     @test !misses(2)
 end
 
+@testset "node map for Gamma, Weibull and Beta random effects (#617)" begin
+    # The map is a change of variables for any center and scale: the prior integrates to 1.
+    function total(d, û, A, T; level = 25)
+        e = NoLimits._power_edge(d)
+        base = NoLimits.CompositeRE{Float64}(
+            (z -> [T(z[1])], z -> [0.3 + 0.5 * z[1]]), (NoLimits._EdgeCorrection(e), nothing),
+            (1:1, 2:2), 2, true, false, (e, nothing)
+        )
+        C = cholesky(Symmetric(inv(A)))
+        m = NoLimits.AdaptiveTransportRE(base, û, C.L, logdet(C.L), 2)
+        # an integrand that levels off above its mode in the first coordinate
+        F = u -> -(A[1, 1] * min(u[1] - û[1], 0.5)^2 + A[2, 2] * (u[2] - û[2])^2) / 2
+        pm = NoLimits._power_edge_measure(m, F)
+        @test pm isa NoLimits.PowerEdgeRE
+        z = [0.8, -1.1]
+        h = 1.0e-5
+        U(z) = NoLimits._power_edge_point!(zeros(5), pm, z)[1:2]
+        J = hcat([(U(z .+ h .* v) .- U(z .- h .* v)) ./ 2h for v in ([1.0, 0.0], [0.0, 1.0])]...)
+        @test NoLimits.transform(pm, z) ≈ [T(U(z)[1]), 0.3 + 0.5 * U(z)[2]]
+        @test NoLimits._power_edge_point!(zeros(5), pm, z)[3] ≈ log(abs(det(J))) atol = 1.0e-6
+        g = NoLimits.get_sparse_grid(2, level, [1])
+        return sum(g.signs .* exp.(g.logweights .+ [NoLimits.logcorrection(pm, c) for c in eachcol(g.nodes)]))
+    end
+    for (d, T, û1) in (
+            (Gamma(0.5, 0.8), exp, log(0.4)), (Gamma(3.0, 0.8), exp, log(2.4)), (Exponential(0.7), exp, log(0.7)),
+            (Weibull(0.6, 0.8), exp, log(0.8)), (Weibull(2.0, 0.8), exp, log(0.8)),
+            (Beta(0.5, 2.0), s -> 1 / (1 + exp(-s)), log(0.25)),
+            (-0.6 * Gamma(1.3, 1.0) + 0.4, s -> 0.4 - exp(s), log(0.78)),
+            (-2.0 * Beta(0.5, 2.0) + 1.0, s -> -1.0 + 2 / (1 + exp(-s)), log(4.0)),
+        )
+        e = NoLimits._power_edge(d)
+        @test NoLimits._power_logpdf(e, 0.2) ≈ logpdf(d, T(0.2)) + log(abs(ForwardDiff.derivative(T, 0.2)))
+        κ = -ForwardDiff.derivative(s -> ForwardDiff.derivative(r -> NoLimits._power_logpdf(e, r), s), û1)
+        @test total(d, [û1, 0.0], [κ 0.1; 0.1 1.2], T) ≈ 1 atol = 1.0e-3
+    end
+
+    # two random effects per individual at the default level against the exact value
+    two = @Model _GHQ_GAMMA_DECAY_MODEL begin
+        @randomEffects begin
+            η = RandomEffect(Gamma(a, b); column = :ID)
+            u = RandomEffect(Normal(0.0, 0.4); column = :ID)
+        end
+        @formulas begin
+            y ~ Normal(η * t + u, σ)
+        end
+    end
+    ts = [0.5, 1.0, 1.5]
+    function exact(x, y; n = 8000)      # u in closed form, trapezoidal rule in log(η)
+        a, b, σ = x
+        S = σ^2 * Matrix(I, 3, 3) .+ 0.4^2
+        lo, hi = log(b) - 42 / a, log(b) + log(80.0)
+        v = map(range(lo, hi; length = n + 1)) do s
+            r = y .- exp(s) .* ts
+            a * (s - log(b)) - exp(s) / b - NoLimits.loggamma(a) - dot(r, S \ r) / 2 - logdet(S) / 2 - 1.5 * log(2π)
+        end
+        return maximum(v) + log(sum(exp.(v .- maximum(v))) * (hi - lo) / n)
+    end
+    for y in ([-0.2, 0.1, -0.5], [0.9, 1.3, 1.1]), a in (0.3, 1.0)
+        dm = DataModel(two, DataFrame(ID = "s1", t = ts, y = y); primary_id = :ID, time_col = :t)
+        @test [NoLimits._ghq_auto_level(dm, d) for d in 1:5] == [5, 7, 5, 4, 3]
+        x0 = [a, 0.5, 0.5]
+        f = x -> NoLimits.ghq_marginal(dm, ComponentArray(a = x[1], b = x[2], σ = x[3]); level = :auto)
+        @test f(x0) ≈ exact(x0, y) atol = 0.01      # error before: 0.07 to 0.45
+        @test ForwardDiff.gradient(f, x0) ≈ FiniteDifferences.grad(central_fdm(5, 1; max_range = 1.0e-3), f, x0)[1] rtol = 1.0e-5
+    end
+end
+
 @testset "GHQuadrature leaves the start: EB warm starts only from accepted iterates (#456)" begin
     # Warm starts from a far rejected trial made every backtracked trial near the start
     # fail Armijo; the fit returned the start values with retcode Failure.
@@ -612,11 +679,10 @@ end
         end
     end
     dm = DataModel(_GHQ_GAMMA_DECAY_MODEL, df; primary_id = :ID, time_col = :t)
-    # `:auto` refits at several levels; only the returned level reports.
-    res = @test_logs (:warn, r"only the returned empirical Bayes estimates are affected") min_level = Base.CoreLogging.Warn fit_model(
-        dm, GHQuadrature(); constants = (; a = 0.5)
+    # A vector of levels refits at each level; only the returned level reports.
+    @test_logs (:warn, r"only the returned empirical Bayes estimates are affected") min_level = Base.CoreLogging.Warn fit_model(
+        dm, GHQuadrature(level = [3, 5]); constants = (; a = 0.5)
     )
-    @test NoLimits.get_method(res).level > 5
 end
 
 # ── Mini-batching over RE batches (#281) ─────────────────────────────────────

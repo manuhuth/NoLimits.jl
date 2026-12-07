@@ -3786,8 +3786,7 @@ function _quadrature_batch_ll(
                     )
             end
             if re_measure !== nothing
-                sgrid = level isa Int ? get_sparse_grid(get_n_b(info), level) :
-                    _build_anisotropic_batch_grid(dm, info, level)
+                sgrid = _ghq_grid(re_measure, dm, info, level)
                 batch_loglik_ghq(
                     dm, info, θu_re, re_measure, sgrid, const_cache, ll_cache
                 )

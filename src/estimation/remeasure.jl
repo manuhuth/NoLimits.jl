@@ -149,7 +149,7 @@ concatenates the per-segment outputs:
 The type parameter `T` tracks the element type of the accumulator (may be a
 `ForwardDiff.Dual` when `θ` carries gradient tags).
 """
-struct CompositeRE{T <: Number, SF <: Tuple, CF <: Tuple, RG <: Tuple} <: AbstractREMeasure
+struct CompositeRE{T <: Number, SF <: Tuple, CF <: Tuple, RG <: Tuple, EG <: Tuple} <: AbstractREMeasure
     # Tuples (not Vector{Any}), so every segment map/correction has a concrete type and
     # `transform`/`logcorrection` compile to straight-line code.
     segment_fns::SF                   # f_k : ℝ^dk → ℝ^dk
@@ -160,14 +160,16 @@ struct CompositeRE{T <: Number, SF <: Tuple, CF <: Tuple, RG <: Tuple} <: Abstra
     unbounded::Bool                   # true iff every RE segment has support ℝ^dk, making
     # b-space mode-centered AGHQ valid; false for bounded-support segments, which must
     # keep the prior-centered rule
+    edges::EG                         # `_power_edge` of each segment, or nothing
 end
 
 function CompositeRE{T}(
         segment_fns::Tuple, correction_fns::Tuple, ranges::Tuple,
-        n_b::Int, has_correction::Bool, unbounded::Bool
+        n_b::Int, has_correction::Bool, unbounded::Bool,
+        edges::Tuple = map(_ -> nothing, ranges)
     ) where {T}
-    return CompositeRE{T, typeof(segment_fns), typeof(correction_fns), typeof(ranges)}(
-        segment_fns, correction_fns, ranges, n_b, has_correction, unbounded
+    return CompositeRE{T, typeof(segment_fns), typeof(correction_fns), typeof(ranges), typeof(edges)}(
+        segment_fns, correction_fns, ranges, n_b, has_correction, unbounded, edges
     )
 end
 
@@ -280,6 +282,7 @@ function build_re_measure_from_batch(
     all_ranges = UnitRange{Int}[]
     segment_fns = Any[]
     correction_fns = Any[]
+    edges = Any[]
     has_npf = false
     has_correction = false
     all_unbounded = true
@@ -297,6 +300,7 @@ function build_re_measure_from_batch(
             # b, so support ℝ is the only requirement (issue #286). Bounded-support
             # segments (LogNormal, Gamma, Beta, ...) keep the prior-centered rule.
             all_unbounded &= _re_unbounded(dist, info)
+            push!(edges, _power_edge(dist))
 
             if dist isa Distributions.Normal
                 μ_k = [Distributions.mean(dist)]
@@ -704,7 +708,7 @@ function build_re_measure_from_batch(
         mapreduce(eltype, promote_type, non_nothing_L; init = T)
     return CompositeRE{T}(
         Tuple(segment_fns), Tuple(correction_fns), Tuple(all_ranges), n_b,
-        has_correction, all_unbounded
+        has_correction, all_unbounded, Tuple(edges)
     )
 end
 

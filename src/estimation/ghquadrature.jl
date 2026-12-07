@@ -41,7 +41,11 @@ reported empirical-Bayes modes are the images on the simplex.  A batch with a bo
 standard-normal reference space of the transport map (for a flow, the input space of
 the flow): nodes centered at the mode of the integrand in that space
 (warm-started from the empirical-Bayes mode) and scaled by its curvature there; it needs
-a higher `level` for the same accuracy.  The prior-centered transport-map rule is used
+a higher `level` for the same accuracy.  For `Gamma`, `Exponential`, `Weibull` and `Beta`
+random effects and affine maps of them, the nodes are placed by an approximation of the
+integrand with the exact prior terms, and an integer `level` L gives their coordinates
+one-dimensional rules of up to `4L - 3` nodes (one such coordinate in the batch) or `2L - 1`
+nodes (several).  The prior-centered transport-map rule is used
 only when that mode or curvature is not available.
 For the mode-centered rule `level = 1` is a single-node rule whose value is the
 Laplace approximation; `Laplace()` computes it faster, so use `level ≥ 3` here.
@@ -49,9 +53,11 @@ Laplace approximation; `Laplace()` computes it faster, so use `level ≥ 3` here
 # Keyword Arguments
 - `level = :auto`: Smolyak accuracy level, error-controlled. The fit starts at 5 when some
   random effect has bounded support and every batch has at most 3 RE dimensions (the
-  transport-space rule for bounded REs needs the higher level), else 3; afterwards the
+  transport-space rule for bounded REs needs the higher level), else 3; with a `Gamma`,
+  `Exponential`, `Weibull` or `Beta` random effect it starts at 7 when the largest batch has 2
+  dimensions and at 4 when it has 4; afterwards the
   marginal log-likelihood at the estimate is recomputed with the next finer rule
-  (`2L + 1` nodes) and, while the two differ by more than 0.01 (whole data set), the fit is
+  (level `2L + 1`) and, while the two differ by more than 0.01 (whole data set), the fit is
   refined from the estimate at the finer level (at most 4 refinements; a warning is issued
   when the last refined rule still misses the tolerance). Refinement applies
   to models whose random-effect batches are scalar (one random effect per batch). May also be:
@@ -143,18 +149,24 @@ _update_schedule(m::GHQuadrature) = m.update_schedule
 # adaptive rule for bounded REs needs a higher level for the same accuracy (M05, two bounded
 # REs: per-batch error ~3e-2 at level 3 vs 1e-3..1e-2 at level 5, against a 60x60 tensor
 # rule; summed over 150 subjects that biased the estimates); Gaussian REs use the
-# mode-centered rule, which is accurate at level 3. Resolved once per fit.
+# mode-centered rule, which is accurate at level 3. Resolved once per fit. Batches of several
+# effects with a Gamma, Weibull or Beta one take the levels that keep the error of a batch
+# below 0.02 (#617): 7, 5, 4 for 2, 3, 4 dimensions.
 const _GHQ_UNBOUNDED_RE_TYPES = (:Normal, :MvNormal, :TDist, :NormalizingPlanarFlow)
 _ghq_has_bounded_re(dm::DataModel) =
     any(t -> !(t in _GHQ_UNBOUNDED_RE_TYPES), values(get_re_types(get_random(get_model(dm)))))
 # Per-batch resolution, for code paths that evaluate the objective outside `fit_model`
 # (developer API, grid checks): same rule with the batch's own dimension.
-_ghq_auto_level(dm::DataModel, info::REBatchInfo) =
-    _ghq_has_bounded_re(dm) && get_n_b(info) <= 3 ? 5 : 3
+_ghq_auto_level(dm::DataModel, info::REBatchInfo) = _ghq_auto_level(dm, get_n_b(info))
+function _ghq_auto_level(dm::DataModel, dim::Int)
+    _ghq_has_bounded_re(dm) || return 3
+    dim in (2, 4) && _has_power_edge(dm) && return dim == 2 ? 7 : 4
+    return dim <= 3 ? 5 : 3
+end
 function _ghq_resolve_auto_level(method::GHQuadrature, dm::DataModel, batch_infos)
     method.level === :auto || return method
     maxdim = maximum((get_n_b(info) for info in batch_infos); init = 0)
-    lvl = _ghq_has_bounded_re(dm) && maxdim <= 3 ? 5 : 3
+    lvl = _ghq_auto_level(dm, maxdim)
     return GHQuadrature(
         lvl, method.optimizer, method.optim_kwargs, method.adtype, method.inner,
         method.multistart, method.lb, method.ub, method.ignore_model_bounds,
@@ -276,13 +288,6 @@ function _ghq_batch_ll(
         return convert(T, _edge_lse(v .+ _kink_logweights(dm, info, θu_re, ll_cache, mix)))::T
     end
 
-    # Select grid: isotropic (Int) or anisotropic (NamedTuple)
-    sgrid = if level isa Int
-        get_sparse_grid(get_n_b(info), level)
-    else
-        _build_anisotropic_batch_grid(dm, info, level)
-    end
-
     # build_re_measure_from_batch may throw when distribution parameters hit numerical
     # limits (e.g. Beta with α→0 due to underflow, or a non-PD covariance). Treat these
     # as invalid parameter regions and return -Inf, as the Laplace path does.
@@ -298,6 +303,8 @@ function _ghq_batch_ll(
         _is_numeric_error(e) && return T(-Inf)
         rethrow(e)
     end
+    # isotropic (Int) or anisotropic (NamedTuple)
+    sgrid = _ghq_grid(re_measure, dm, info, level)
     return _ghq_measure_ll(
         dm, info, θu_re, re_measure, sgrid, const_cache, ll_cache, fallback
     )::T
@@ -396,12 +403,13 @@ function _ghq_adaptive_measure(
         mt = build_adaptive_transport_measure(
             prior_measure, dm, info, θ_val, const_cache, ll_cache; b_star = b
         )
-        (mt === nothing || !(eltype(θu_re) <: ForwardDiff.Dual)) && return mt
+        mt === nothing && return nothing
         θ_re = _symmetrize_psd_params(θu_re, get_fixed(get_model(dm)))
         F = u -> _transport_logintegrand(u, prior_measure, dm, info, θ_re, const_cache, ll_cache)
+        eltype(θu_re) <: ForwardDiff.Dual || return _power_edge_measure(mt, F)
         lifted = _ghq_lift_mode(F, mt.û, mt.S)
-        lifted === nothing && return mt
-        return AdaptiveTransportRE(prior_measure, lifted..., mt.n_b)
+        lifted === nothing && return _power_edge_measure(mt, F)
+        return _power_edge_measure(AdaptiveTransportRE(prior_measure, lifted..., mt.n_b), F)
     end
     prior_measure isa GaussianRE ||
         (prior_measure isa CompositeRE && prior_measure.unbounded) || return nothing

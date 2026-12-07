@@ -244,8 +244,17 @@ This release changes the plotting API without deprecation paths:
   a shape near, but not equal to, 1) and the empirical Bayes modes of some individuals lie so
   close to the edge that the estimated error of the approximation exceeds 0.1 for them (#609).
   The objective, the estimates and the convergence flag are unchanged.
-  With several random effects per batch the warning recommends `GHQuadrature` at a higher
-  level than the default, because `level = :auto` is not refined there (#617).
+- `GHQuadrature`, `ghq_marginal` and `get_marginal_likelihood` are accurate at low levels for
+  `Gamma`, `Exponential`, `Weibull` and `Beta` random effects and affine maps of them, also with
+  several random effects per batch (#617). The nodes of these random effects are now placed by
+  an approximation of the log integrand that contains the exact prior terms, and their
+  one-dimensional rules are finer. For models with such random effects `level = :auto` is 7
+  (before: 5) when the largest batch has 2 dimensions and 4 (before: 3) when it has 4. Before, the log marginal of one batch at the default level
+  was off by 0.06 to 0.47 for values near the support edge and the errors added up over the
+  batches: in a simulation of 40 individuals with a `Gamma` slope and a `Normal` intercept, the
+  objective of the default fit was 3.3 too large and the estimated shape was 1.16 (simulated:
+  0.5). It is now off by less than 0.001, with an estimate of 0.50. Objectives and estimates of models with such
+  random effects change; all other models are unaffected.
 - `GHQuadrature` fits models whose random effect has an estimated scale, such as
   `0.2 + b * Gamma(k, 1.0)` or `a + b * TDist(5.0)` (#620). Before, the gradient stopped with
   "unsupported support for distribution LocationScale".
