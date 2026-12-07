@@ -384,6 +384,39 @@ function _nl_check_model_fun_calls(exprs, fixed, scalar_syms = Set{Symbol}(_NL_T
     return nothing
 end
 
+# Constructors that read a vector as last argument as standard deviations.
+const _NL_SD_VECTOR_DISTS = (:MvNormal, :MvLogNormal, :MvLogitNormal, :DiagTDist, :mvtdist)
+
+# `param => constructor` for each call in `ex` whose last argument is a key of `diag_names`.
+function _nl_collect_sd_diagonals!(out::Dict{Symbol, Symbol}, ex, diag_names::Dict{Symbol, Symbol})
+    ex isa Expr || return out
+    ctor = _dist_type_symbol(ex)
+    if ctor in _NL_SD_VECTOR_DISTS && length(ex.args) > 1 && haskey(diag_names, ex.args[end])
+        get!(out, diag_names[ex.args[end]], ctor)
+    end
+    foreach(a -> _nl_collect_sd_diagonals!(out, a, diag_names), ex.args)
+    return out
+end
+
+# A `RealDiagonalMatrix` value is a vector in the model blocks, so `MvNormal(μ, Ω)` reads
+# variances as standard deviations (#502). Renaming lines (`S = Ω`) are followed. A value
+# passed through a helper is not: `Diagonal(Ω .^ 2)` builds the same distribution.
+function _nl_warn_sd_diagonals(fixed, re_exprs, formula_exprs, lines)
+    params = get_params(fixed)
+    diag_names = Dict{Symbol, Symbol}(n => n for n in keys(params) if getproperty(params, n) isa RealDiagonalMatrix)
+    isempty(diag_names) && return nothing
+    found = Dict{Symbol, Symbol}()
+    foreach(ex -> _nl_collect_sd_diagonals!(found, ex, diag_names), re_exprs)
+    for (name, rhs) in lines
+        haskey(diag_names, rhs) && (diag_names[name] = diag_names[rhs])
+    end
+    foreach(ex -> _nl_collect_sd_diagonals!(found, ex, diag_names), formula_exprs)
+    for (name, ctor) in sort!(collect(found))
+        @warn "The RealDiagonalMatrix parameter $(name) is passed to $(ctor) as a vector, so its entries are used as standard deviations, not as variances. Write Diagonal($(name)) if the entries are variances, or Diagonal($(name) .^ 2) to keep the present results."
+    end
+    return nothing
+end
+
 function _validate_model_symbols(
         formulas, random, covariates, fixed;
         fixed_names, re_names, prede_names, const_cov_names, varying_cov_names,
@@ -509,5 +542,8 @@ function _validate_model_symbols(
         isempty(bad_calls) ||
             error("RandomEffect `$(name)` calls undefined function(s) $(join(string.(bad_calls), ", ")): check for a typo or a missing package extension (e.g. `using Copulas`).")
     end
+    lines = Pair{Symbol, Any}[n => ex for (n, ex) in zip(ir.det_names, ir.det_exprs)]
+    prede === nothing || prepend!(lines, [l.args[1] => l.args[2] for l in get_prede_lines(prede)])
+    _nl_warn_sd_diagonals(fixed, values(re_dist_exprs), vcat(ir.det_exprs, ir.obs_exprs), lines)
     return nothing
 end

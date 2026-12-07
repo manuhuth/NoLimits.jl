@@ -731,6 +731,12 @@ This release changes the plotting API without deprecation paths:
 - `VEM` warns when an unrefined planar-flow fit ends at the iteration cap and names the
   remedies (#565). Results are unchanged.
 
+- `@Model` warns when a bare `RealDiagonalMatrix` parameter is the covariance argument of
+  `MvNormal`, `MvLogNormal` or `MvLogitNormal` (#502). The value is a vector in the model
+  blocks, so its entries are used as standard deviations. Write `Diagonal(Ω)` for variances,
+  or `Diagonal(Ω .^ 2)` to keep the present results. Existing models compute the same values
+  as before, and the docs now describe the value as a vector.
+
 - Enzyme reverse mode gives correct gradients for formulas that read an ODE state at a
   parameter-dependent time (`x(t - τ)`) on the numerical ODE path (#568). It is still
   refused for models with crossing nodes and for systems solved partly in closed form.
