@@ -189,9 +189,13 @@ end
 # ones, with nothing in the output to show it (issue #306).
 function _wald_meat_diag(B::Matrix{Float64}, H::AbstractMatrix, n_cluster::Int, weighted::Bool = false)
     n_active = size(B, 1)
-    meat_rank = rank(B)
-    meat_scale = opnorm(B)
-    degenerate = meat_rank < n_active || meat_scale <= 1.0e-8 * opnorm(H)
+    # In units of the curvature, so that a wide unit spread is not taken for a lost rank (#608).
+    # A coordinate whose meat is negligible against its curvature (an RE sd at zero) adds none.
+    d, Hs = _corr_scale(H)
+    Bs = B ./ (d .* d')
+    keep = diag(Bs) .> 1.0e-8
+    meat_rank = any(keep) ? rank(Bs[keep, keep]) : 0
+    degenerate = meat_rank < n_active || opnorm(Bs) <= 1.0e-8 * opnorm(Hs)
     degenerate &&
         @warn "Sandwich covariance is degenerate for this fit: the cluster-robust meat " *
         "has rank $(meat_rank) for $(n_active) parameter(s) over $(n_cluster) " *
@@ -304,8 +308,8 @@ function _wald_closed_form_natural_cov(
     end
     if !(m == size(Vn, 1) && all(exact))
         all(isfinite, Vc) || return Vn
-        λmin = eigmin(Symmetric(Vc))
-        λmin >= -1.0e-10 * max(maximum(abs, diag(Vc)), floatmin(Float64)) || return Vn
+        d = _cov_scale(Vc)
+        eigmin(Symmetric(Vc ./ (d .* d'))) >= -1.0e-10 || return Vn
     end
     return Vc
 end

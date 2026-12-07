@@ -1385,6 +1385,28 @@ end
     @test dp.vcov_min_eig_rel > -1.0e-8
     @test isapprox(Vp, [1.0 0.0; 0.0 0.0]; atol = 1.0e-18)
 
+    # #608: none of this depends on the units of the parameters
+    R = [1.0 0.6 -0.4; 0.6 1.0 0.3; -0.4 0.3 1.0]
+    u, w = [1.0, 2.0, -1.0], [0.3, 1.0, 1.0]
+    R2 = u * u' + w * w' - 1.0e-12 * I     # one eigenvalue of -1e-12
+    for s in (ones(3), [1.0e8, 1.0, 1.0e-2], [1.0e-9, 1.0e9, 1.0])
+        V = R .* (s .* s')
+        Vs, ds = @test_logs NoLimits._project_psd_covariance(V)
+        @test Vs == V && !ds.vcov_projected
+        @test ds.vcov_min_eig_raw ≈ eigmin(Symmetric(R))
+        D = NoLimits._sample_gaussian_draws(Xoshiro(1), zeros(3), V, 20000) ./ s'
+        @test D' * D ./ 20000 ≈ R rtol = 0.05
+        Vs, ds = @test_logs (:warn, r"shrunk toward zero") NoLimits._project_psd_covariance(R2 .* (s .* s'))
+        @test ds.vcov_n_eigs_clipped == 1
+        @test Vs ./ (s .* s') ≈ R2 rtol = 1.0e-11
+        H = R .* (s .* s')
+        @test_logs NoLimits._wald_meat_diag(H, H, 40)
+        # the meat of the third coordinate is 2e-11 of its curvature
+        c = [1.0, 1.0, sqrt(2.0e-11)]
+        mc = @test_logs (:warn, r"degenerate") NoLimits._wald_meat_diag(H .* (c .* c'), H, 40)
+        @test mc.meat_rank == 2
+    end
+
     # #306 finding 7: a collapsed sandwich meat must say so and be visible in the diags.
     md = @test_logs (:warn, r"degenerate") NoLimits._wald_meat_diag(
         zeros(3, 3), Matrix(1.0I, 3, 3), 1

@@ -71,6 +71,12 @@ This release changes the plotting API without deprecation paths:
   call names the parameters, the diagnostics list them as `indefinite_parameters`, and
   `summarize` and `plot_uq_distributions` report them. Results at a positive definite
   Hessian are unchanged.
+- Wald standard errors, draws and the check for a degenerate sandwich no longer depend on
+  the units of the parameters (#608). Before, when the standard errors of correlated
+  parameters differed by a factor of about 1e7 or more, the smaller ones could be wrong. A
+  positive definite covariance is now returned as computed, and a projection works on the
+  matrix scaled to unit diagonal. The eigenvalues in the diagnostics (`vcov_min_eig_raw`,
+  `vcov_min_eig_used`, `vcov_min_eig_rel`) refer to that scaled matrix.
 - `SAEM` with `anneal_to_fixed` on a random effect shared by several individuals (e.g. a
   site-level effect) no longer fails with a `BoundsError` in the final EBE pass (#540). The
   last E-step draws used as EBE multistart candidates are mapped onto the batches of that

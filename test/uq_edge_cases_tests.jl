@@ -239,6 +239,18 @@ end
     σ2 = get_params(res_mle; scale = :untransformed).σ^2
     @test V_mle ≈ cat(σ2 * inv(X'X), 1 / 12; dims = (1, 2)) rtol = 1.0e-3
 
+    # t in other units, so that β_1 and its standard error are 1e8 times as large (#608)
+    s = 1.0e8
+    df_s = copy(_UQE_FIXED_DF)
+    df_s.t ./= s
+    dm_s = DataModel(NoLimits.get_model(_UQE_FIXED_DM_P), df_s; primary_id = :ID, time_col = :t)
+    θs = copy(get_params(res_mle; scale = :untransformed))
+    θs.β[1] *= s
+    res_s = fit_model(dm_s, NoLimits.MLE(); constants = _UQE_FIXED_CONSTANTS, theta_0_untransformed = θs)
+    V_s = get_uq_vcov(compute_uq(res_s; method = :wald, n_draws = 8); scale = :transformed)
+    D = [s, 1.0, 1.0, 1.0]
+    @test V_s ./ (D .* D') ≈ V_mle rtol = 1.0e-4
+
     # Unknown option symbols error; options the resolved backend ignores warn (#486).
     @test_throws ErrorException compute_uq(res_mle; method = :profile, vcov = :foo)
     @test_throws ErrorException compute_uq(res_mle; re_approx = :foo)
