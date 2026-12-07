@@ -521,14 +521,13 @@ function _ghq_lapl_exact(y::AbstractVector, a, σ, b)
 end
 _ghq_lapl_exact(dm, θ) = sum(g -> _ghq_lapl_exact(g.y, θ.a, θ.σ, θ.b), groupby(NoLimits.get_df(dm), :ID))
 # the same for the mixture 0.7 Laplace(0, b) + 0.3 Normal(0, 1)
-function _ghq_lmix_exact(dm, θ)
-    return sum(groupby(NoLimits.get_df(dm), :ID)) do g
-        lk, m, v = _ghq_gauss_stats(g.y, θ.a, θ.σ)
-        l1 = log(0.7) + _ghq_lapl_exact(g.y, θ.a, θ.σ, θ.b)
-        l2 = log(0.3) + lk + logpdf(Normal(0.0, sqrt(1 + v)), m)
-        max(l1, l2) + log1p(exp(-abs(l1 - l2)))
-    end
+function _ghq_lmix_exact(y::AbstractVector, a, σ, b)
+    lk, m, v = _ghq_gauss_stats(y, a, σ)
+    l1 = log(0.7) + _ghq_lapl_exact(y, a, σ, b)
+    l2 = log(0.3) + lk + logpdf(Normal(0.0, sqrt(1 + v)), m)
+    return max(l1, l2) + log1p(exp(-abs(l1 - l2)))
 end
+_ghq_lmix_exact(dm, θ) = sum(g -> _ghq_lmix_exact(g.y, θ.a, θ.σ, θ.b), groupby(NoLimits.get_df(dm), :ID))
 
 _simpson(f, lo, hi, n) =
     (hi - lo) / (3n) * sum(i -> (i in (0, n) ? 1 : isodd(i) ? 4 : 2) * f(lo + i * (hi - lo) / n), 0:n)
@@ -542,7 +541,8 @@ _ghq_site_dm(ys, s) = DataModel(
 # Exact log marginal of one site: closed form in each η, Simpson's rule in u.
 function _ghq_site_exact(ys, s, (a, σ, b, o))
     d = s == 1.0 ? Distributions.Laplace(0.0, o) : Normal(0.0, o)
-    lf(u) = logpdf(d, u) + sum(y -> _ghq_lapl_exact(y, a + u, σ, b), ys)
+    li = s > 1.5 ? _ghq_lmix_exact : _ghq_lapl_exact
+    lf(u) = logpdf(d, u) + sum(y -> li(y, a + u, σ, b), ys)
     c = ForwardDiff.value(maximum(lf, -2.0:0.05:2.0))
     return c + log(_simpson_split(u -> exp(lf(u) - c), -4.0, 0.0, 4.0, 2000))
 end
@@ -782,6 +782,22 @@ end
     for θ in (ComponentArray(a = 5.0, σ = 0.2, b = 0.5, o = 0.01), ComponentArray(a = 1.0, σ = 0.2, b = 500.0, o = 0.5))
         @test_logs min_level = Base.CoreLogging.Warn laplace_marginal(dms, θ)
         @test_logs min_level = Base.CoreLogging.Warn ghq_marginal(dms, θ; level = 2)
+    end
+end
+
+@testset "a mixture with a Laplace component next to a Normal random effect (#607)" begin
+    # two coordinates in the batch, a Gaussian likelihood: each component is integrated exactly
+    θ = ComponentArray(a = 1.0, σ = 0.3, b = 0.05, o = 0.5)
+    for y in ([1.1, 0.8, 1.2], [2.1, 2.2, 2.2])   # η at its kink; η away from it
+        dm = _ghq_site_dm([y], 2.0)
+        ex(v) = _ghq_site_exact([y], 2.0, v)
+        gx = ForwardDiff.gradient(ex, collect(θ))
+        @test (@test_logs min_level = Base.CoreLogging.Warn laplace_marginal(dm, θ)) ≈ ex(collect(θ)) atol = 1.0e-6
+        for m in (NoLimits.Laplace(), NoLimits.FOCEI(), NoLimits.GHQuadrature(level = 3))
+            v, g = NoLimits.objective_and_gradient(m, dm, θ)
+            @test v ≈ ex(collect(θ)) atol = 1.0e-6
+            @test collect(g) ≈ gx rtol = 1.0e-6
+        end
     end
 end
 
