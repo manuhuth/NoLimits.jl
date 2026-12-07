@@ -603,8 +603,9 @@ marginal use [`laplace_marginal_gradient`](@ref) (the Laplace fit's analytic env
 trace-estimator gradient); naive AD through the recomputed mode is not supported.
 At a mode at (or within 8.3 posterior SD of) the location of a `Distributions.Laplace` random
 effect (also a truncated one), where its log density has a kink, the integral is split there
-into one piece per side, as in the `Laplace` objective (see the Laplace documentation). It is
-not split at the kink of a mixture distribution; a mode at or near one gives a warning.
+into one piece per side, as in the `Laplace` objective (see the Laplace documentation). A
+mixture distribution with such a component is integrated by component when the batch has one
+free level of it; otherwise a mode at or near its kink gives a warning.
 For a model without random effects the population forms (here, in [`ghq_marginal`](@ref),
 [`laplace_marginal_gradient`](@ref) and `objective_and_gradient`) return the exact
 `log p(y | θ)`, the log-likelihood, and its gradient.
@@ -644,10 +645,12 @@ function _laplace_marginal_batch(
     T = promote_type(Float64, eltype(θ), eltype(b_star))
     c = _dev_ll_cache(dm, cache, curvature)
     batch, b_star = _dev_chart(:laplace_marginal, dm, batch, b_star)
-    r = c.re_edge ? _edge_obj_term(
-            dm, batch, θ, b_star, const_cache, c, 1;
-            hessian = (; jitter, max_tries, growth = 10.0, adaptive, scale_factor),
-            hmode = curvature
+    hess = (; jitter, max_tries, growth = 10.0, adaptive, scale_factor)
+    mix = _kink_mixture(dm, batch, θ, const_cache, c)
+    r = mix !== nothing ? _kink_mixture_term(
+            dm, batch, θ, b_star, const_cache, c, mix; hessian = hess, hmode = curvature, grad = false
+        ) : c.re_edge ? _edge_obj_term(
+            dm, batch, θ, b_star, const_cache, c, 1; hessian = hess, hmode = curvature
         ) : nothing
     lf, ld = if r === nothing
         lf = _laplace_logf_batch(dm, batch, θ, b_star, const_cache, c)
@@ -761,9 +764,12 @@ function laplace_marginal_gradient(
     b_star = _dev_edge_mode(:laplace_marginal_gradient, dm, batch, θ, b_star, c)
     _dev_laplace_kink_warn(:laplace_marginal_gradient, dm, (batch,), θ, (b_star,), const_cache, c)
     batch, b_star = _dev_chart(:laplace_marginal_gradient, dm, batch, b_star)
-    res = c.re_edge ? _edge_grad_batch(
-            dm, batch, θ, b_star, const_cache, c, 1;
-            hessian = (; jitter, max_tries, growth, adaptive, scale_factor), hmode = curvature
+    hess = (; jitter, max_tries, growth, adaptive, scale_factor)
+    mix = _kink_mixture(dm, batch, θ, const_cache, c)
+    res = mix !== nothing ? _kink_mixture_term(
+            dm, batch, θ, b_star, const_cache, c, mix; hessian = hess, hmode = curvature, grad = true
+        ) : c.re_edge ? _edge_grad_batch(
+            dm, batch, θ, b_star, const_cache, c, 1; hessian = hess, hmode = curvature
         ) : nothing
     res === nothing && (
         res = _laplace_grad_batch(
@@ -903,9 +909,9 @@ differentiates the mode and
 curvature as well, so it is the gradient of this value. Batches of weight 0 are skipped.
 A mode at (or within 8.3 posterior SD of) the location of a `Distributions.Laplace` random
 effect (also a truncated one), where its log density has a kink, gets the rule split there
-into one piece per side (see the GHQuadrature documentation). Batches with more than 6 Laplace
-random-effect coordinates or with another bounded random effect, and the kinks of mixture
-distributions, keep the unsplit rule, with a warning for a mode at or near a kink.
+into one piece per side, and a mixture distribution with such a component is integrated by
+component. The GHQuadrature documentation lists the batches that keep the unsplit rule, with a
+warning for a mode at or near a kink.
 """
 function ghq_marginal(
         dm::DataModel, θ::ComponentArray, batch::REBatchInfo;

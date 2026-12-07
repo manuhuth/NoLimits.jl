@@ -398,10 +398,14 @@ expansion of each branch of the log density over its own half-line.
 - `truncated(Distributions.Laplace(μ, s), l, u)` with μ between `l` and `u` is treated in
   the same way: the pieces are `[l, μ]` and `[μ, u]`. A mode can be held at μ or on a
   truncation point, in which case the slope on that edge enters both pieces.
-- The density of a `MixtureModel` random effect with a `Distributions.Laplace` component has
-  the same kind of kink, but the integral is not split there. When a mode is at such a kink, or so close that the kink changes the value of the
-  batch by more than 0.01, the fit warns and is marked as not converged. `SAEM`, `MCEM` and
-  `MCMC` do not use this approximation.
+- A `MixtureModel` random effect with a `Distributions.Laplace` component, and a truncation or
+  affine map of it, is integrated by component: the marginal likelihood of the batch is the
+  weighted sum of those of its components, each expanded at its own mode. This needs one
+  level of the random effect in the batch that is not fixed by `constants_re`, and at most 64
+  combinations of components. In other batches the integral is not split: when a mode is at
+  such a kink, or so close that the kink changes the value of the batch by more than 0.01,
+  the fit warns and is marked as not converged. `SAEM`, `MCEM` and `MCMC` do not use this
+  approximation.
 
 ## Fixing Known Random-Effect Levels (`constants_re`)
 

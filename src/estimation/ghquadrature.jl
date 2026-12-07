@@ -262,6 +262,19 @@ function _ghq_batch_ll(
         return convert(T, total + T(const_ll))::T
     end
 
+    # mixtures with a kinked component: the sum over the components (laplace_kink.jl)
+    mix = _kink_mixture(dm, info, θu_re, const_cache, ll_cache)
+    if mix !== nothing
+        v = _kink_foreach_part(dm, info, θu_re, const_cache, ll_cache, b_star, mix) do dmc, ebe
+            _ghq_batch_ll(
+                dmc, info, θu_re, const_cache, ll_cache, level, ebe.bstar_cache.b_star[1];
+                fallback = fallback
+            )
+        end
+        any(==(-Inf), v) && return T(-Inf)
+        return convert(T, _edge_lse(v .+ _kink_logweights(dm, info, θu_re, ll_cache, mix)))::T
+    end
+
     # Select grid: isotropic (Int) or anisotropic (NamedTuple)
     sgrid = if level isa Int
         get_sparse_grid(get_n_b(info), level)

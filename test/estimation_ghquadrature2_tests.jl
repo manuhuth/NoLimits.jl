@@ -520,6 +520,16 @@ function _ghq_lapl_exact(y::AbstractVector, a, σ, b)
     return lk - log(2b) + mx + log(exp(up - mx) + exp(dn - mx))
 end
 _ghq_lapl_exact(dm, θ) = sum(g -> _ghq_lapl_exact(g.y, θ.a, θ.σ, θ.b), groupby(NoLimits.get_df(dm), :ID))
+# the same for the mixture 0.7 Laplace(0, b) + 0.3 Normal(0, 1)
+function _ghq_lmix_exact(dm, θ)
+    return sum(groupby(NoLimits.get_df(dm), :ID)) do g
+        lk, m, v = _ghq_gauss_stats(g.y, θ.a, θ.σ)
+        l1 = log(0.7) + _ghq_lapl_exact(g.y, θ.a, θ.σ, θ.b)
+        l2 = log(0.3) + lk + logpdf(Normal(0.0, sqrt(1 + v)), m)
+        max(l1, l2) + log1p(exp(-abs(l1 - l2)))
+    end
+end
+
 _simpson(f, lo, hi, n) =
     (hi - lo) / (3n) * sum(i -> (i in (0, n) ? 1 : isodd(i) ? 4 : 2) * f(lo + i * (hi - lo) / n), 0:n)
 _simpson_split(f, lo, μ, hi, n) = _simpson(f, lo, μ, n) + _simpson(f, μ, hi, n)
@@ -665,34 +675,80 @@ end
             0.001 * sum(t -> pdf(Normal(), t) * (1 - exp(-δ * (t - z))), ts) rtol = 1.0e-5
     end
 
+    # the components add up to the density, also after truncation and affine maps
+    for d in (
+            mix, nested, truncated(mix, -0.8, 1.5), truncated(mix; lower = 3.0), -1.5 * mix + 0.2,
+            -1.5 * truncated(mix, -0.8, 1.5) + 0.2, truncated(-1.5 * mix + 0.2, -0.5, 1.0),
+        )
+        @test NoLimits._kink_composite(d)
+        ps = NoLimits._kink_parts(d)
+        @test sum(p -> exp(p[1]), ps) ≈ 1
+        for x in filter(x -> insupport(d, x), [-1.9, -0.7, 0.05, 0.4, 0.9, 3.2])
+            @test log(sum(p -> exp(p[1]) * pdf(p[2], x), ps)) ≈ logpdf(d, x) rtol = 1.0e-10
+        end
+    end
+    @test !any(NoLimits._kink_composite, (L, truncated(L, -1.0, 2.0), MixtureModel([Normal(), Normal(1.0)])))
+
+    # A mixture with a Laplace component is integrated by component, which is exact for the
+    # Gaussian likelihood.
     spec = only(c.fit for c in _GHQ_RE_FAMILY_CASES if c.label == "Laplace")
-    base = NoLimits.get_df(_ghq_family_dm(_GHQ_LAPL_MODEL, spec))
+    dm3 = _ghq_ifelse_dm(NoLimits.get_df(_ghq_family_dm(_GHQ_LAPL_MODEL, spec)), 3.0)
+    fdm = central_fdm(5, 1; max_range = 1.0e-3)
+    for b in (1.0e-4, 0.05, 0.8)
+        θ = ComponentArray(a = 1.0, σ = 0.2, b = b)
+        ex(v) = _ghq_lmix_exact(dm3, ComponentArray(v, getaxes(θ)))
+        gx = ForwardDiff.gradient(ex, collect(θ))
+        @test (@test_logs min_level = Base.CoreLogging.Warn laplace_marginal(dm3, θ)) ≈ ex(collect(θ)) rtol = 1.0e-8
+        @test (@test_logs min_level = Base.CoreLogging.Warn ghq_marginal(dm3, θ)) ≈ ex(collect(θ)) rtol = 1.0e-8
+        @test collect(laplace_marginal_gradient(dm3, θ)[2]) ≈ gx rtol = 1.0e-6
+        for m in (NoLimits.Laplace(), NoLimits.FOCEI(), NoLimits.GHQuadrature(level = 1), NoLimits.GHQuadrature(level = 3))
+            v, g = @test_logs min_level = Base.CoreLogging.Warn NoLimits.objective_and_gradient(m, dm3, θ)
+            @test v ≈ ex(collect(θ)) rtol = 1.0e-8
+            @test collect(g) ≈ gx rtol = 1.0e-6
+            b == 0.05 || continue
+            obj(x) = NoLimits.objective_and_gradient(m, dm3, ComponentArray(x, getaxes(θ)))[1]
+            @test collect(g) ≈ FiniteDifferences.grad(fdm, obj, collect(θ))[1] rtol = 1.0e-5
+        end
+    end
     θs = ComponentArray(a = 1.0, σ = 0.2, b = 0.05)
+    gu(v) = collect(NoLimits.objective_and_gradient(NoLimits.Laplace(), dm3, ComponentArray(v, getaxes(θs)))[2])
+    @test ForwardDiff.jacobian(gu, collect(θs)) ≈
+        ForwardDiff.hessian(v -> _ghq_lmix_exact(dm3, ComponentArray(v, getaxes(θs))), collect(θs)) rtol = 1.0e-5
     unsplit = r"lie at or near the location of a `Distributions.Laplace` random-effect distribution"
-    methods = (
-        NoLimits.Laplace(; optim_kwargs = (maxiters = 2,)), NoLimits.FOCEI(; optim_kwargs = (maxiters = 2,)),
-        NoLimits.GHQuadrature(level = 3; optim_kwargs = (maxiters = 2,)),
-    )
-    dm3 = _ghq_ifelse_dm(base, 3.0)
+    for m in (NoLimits.Laplace(), NoLimits.GHQuadrature(level = 3))
+        logs, res = Test.collect_test_logs(() -> fit_model(dm3, m; theta_0_untransformed = θs, constants = (; b = 0.05)))
+        @test !any(l -> occursin(unsplit, string(l.message)), logs)
+        @test NoLimits.get_converged(res) === true
+        θ̂ = NoLimits.get_params(res; scale = :untransformed)
+        @test NoLimits.get_objective(res) ≈ -_ghq_lmix_exact(dm3, θ̂) rtol = 1.0e-7
+        @test all(abs.(ForwardDiff.gradient(v -> _ghq_lmix_exact(dm3, ComponentArray(a = v[1], σ = v[2], b = 0.05)), [θ̂.a, θ̂.σ])) .< 1.0e-3)
+        @test get_marginal_likelihood(res; level = 3) ≈ -NoLimits.get_objective(res) rtol = 1.0e-7
+    end
+
+    # several levels of the mixture in one batch are not integrated by component
+    dms = _ghq_site_dm([[1.02, 0.9, 1.1], [0.95, 1.05, 1.0]], 2.0)
+    θ2 = ComponentArray(a = 1.0, σ = 0.2, b = 0.05, o = 0.1)
     # one warning per call, also with the finite-difference Hessian
-    @test_logs (:warn, unsplit) min_level = Base.CoreLogging.Warn laplace_marginal(dm3, θs)
-    @test_logs (:warn, unsplit) min_level = Base.CoreLogging.Warn laplace_marginal_gradient(dm3, θs)
-    @test_logs (:warn, unsplit) min_level = Base.CoreLogging.Warn ghq_marginal(dm3, θs)
+    @test_logs (:warn, unsplit) min_level = Base.CoreLogging.Warn laplace_marginal(dms, θ2)
+    @test_logs (:warn, unsplit) min_level = Base.CoreLogging.Warn ghq_marginal(dms, θ2; level = 1)
     @test_logs (:warn, unsplit) min_level = Base.CoreLogging.Warn NoLimits.objective_and_gradient(
-        NoLimits.Laplace(), dm3, θs; hessian = true
+        NoLimits.Laplace(), dms, θ2; hessian = true
     )
-    for m in methods
-        @test_logs (:warn, unsplit) min_level = Base.CoreLogging.Warn NoLimits.objective_and_gradient(m, dm3, θs)
-        logs, res = Test.collect_test_logs(() -> fit_model(dm3, m; theta_0_untransformed = θs))
+    for m in (
+            NoLimits.Laplace(; optim_kwargs = (maxiters = 2,)), NoLimits.FOCEI(; optim_kwargs = (maxiters = 2,)),
+            NoLimits.GHQuadrature(level = 1; optim_kwargs = (maxiters = 2,)),
+        )
+        @test_logs (:warn, unsplit) min_level = Base.CoreLogging.Warn NoLimits.objective_and_gradient(m, dms, θ2)
+        logs, res = Test.collect_test_logs(() -> fit_model(dms, m; theta_0_untransformed = θ2, constants = (; σ = 0.2, b = 0.05, o = 0.1)))
         @test count(l -> occursin(unsplit, string(l.message)), logs) == 1
         # held modes count as converged in the EBE gradient check
         @test !any(l -> occursin("EBE gradient tolerance", string(l.message)), logs)
         @test NoLimits.get_converged(res) === false
     end
     # a kink far from every mode, or of a negligible slope drop, is not reported
-    for θ in (ComponentArray(a = 5.0, σ = 0.2, b = 0.5), ComponentArray(a = 1.0, σ = 0.2, b = 500.0))
-        @test_logs min_level = Base.CoreLogging.Warn laplace_marginal(dm3, θ)
-        @test_logs min_level = Base.CoreLogging.Warn ghq_marginal(dm3, θ)
+    for θ in (ComponentArray(a = 5.0, σ = 0.2, b = 0.5, o = 0.01), ComponentArray(a = 1.0, σ = 0.2, b = 500.0, o = 0.5))
+        @test_logs min_level = Base.CoreLogging.Warn laplace_marginal(dms, θ)
+        @test_logs min_level = Base.CoreLogging.Warn ghq_marginal(dms, θ; level = 2)
     end
 end
 

@@ -3671,6 +3671,11 @@ function _laplace_grad_term(
         pool; hessian::LaplaceHessianOptions, rng::AbstractRNG, hmode::_HessMode,
         use_cache::Bool
     )
+    # mixtures with a kinked component (laplace_kink.jl)
+    mix = _kink_mixture(dm, info, θ, const_cache, cache)
+    mix === nothing || return _kink_mixture_term(
+        dm, info, θ, b, const_cache, cache, mix; hessian = hessian, hmode = hmode, grad = true
+    )
     # one-sided term near a support edge of a bounded random effect (laplace_edge.jl)
     if ebe_cache.edge
         res = _edge_grad_batch(
@@ -3717,6 +3722,10 @@ function _laplace_obj_term(
         dm::DataModel, info::REBatchInfo, θ::ComponentArray, b,
         const_cache::REConstantsCache, cache::_LLCache, ebe_cache::_LaplaceCache, bi::Int,
         pool, ad_cache; hessian::LaplaceHessianOptions, hmode::_HessMode, use_cache::Bool
+    )
+    mix = _kink_mixture(dm, info, θ, const_cache, cache)
+    mix === nothing || return _kink_mixture_term(
+        dm, info, θ, b, const_cache, cache, mix; hessian = hessian, hmode = hmode, grad = false
     )
     # one-sided term near a support edge of a bounded random effect (laplace_edge.jl)
     if ebe_cache.edge

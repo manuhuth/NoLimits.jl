@@ -709,10 +709,11 @@ This release changes the plotting API without deprecation paths:
   `truncated` and `MixtureModel` random effects with a `Distributions.Laplace` component
   (#607). Before, values and gradients were wrong at such modes, and fits could report
   convergence at a wrong estimate. The integral over a truncated Laplace random effect is
-  now split at the kink, as for `Distributions.Laplace`, which changes objective values and
-  estimates of such models. It is not split for mixtures: a mode at or near their kink gives
-  a warning and the fit is marked as not converged. `GHQuadrature` does the same where the
-  rest of the log joint density is not concave at the kink.
+  now split at the kink, as for `Distributions.Laplace`, and mixtures (also truncated or
+  affine ones) are integrated by component, which changes objective values and estimates of
+  such models. A mode at or near the kink of a mixture with several levels in a batch still
+  gives a warning, and the fit is marked as not converged. `GHQuadrature` does the same where
+  the rest of the log joint density is not concave at the kink.
 
 - `GHQuadrature` splits its rule at the kink of a Laplace random effect also in a batch with
   another random effect of bounded support (`LogNormal`, `Beta`, ...). Next to a random effect
