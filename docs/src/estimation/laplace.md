@@ -339,8 +339,24 @@ The approximation applies to a shape parameter fixed at 1 (`Gamma(1, b)`, `Weibu
 `Beta(1, b)`). An estimated shape `k` should not start at exactly 1: the objective jumps there
 when a mode lies on the edge (`-Inf` for `k < 1`, and the standard formula, which tends to
 `-Inf` as `k` decreases to 1, for `k > 1`), so the derivative with respect to `k` does not
-exist and the fit stays at its starting values. Use [`GHQuadrature`](ghquadrature.md) for
-shapes near 1.
+exist and the fit stays at its starting values.
+
+The standard formula is also inaccurate for a shape near, but not equal to, 1 when the mode
+lies near the edge. Its error depends on the shape and on the distance of the mode from the
+edge in posterior standard deviations. It is below about 0.08 per level for a `Gamma` shape of
+2 or more, reaches 0.15 at a shape of 1.5, 0.5 at 1.1 and 1.4 at 1.01, and has either sign. The
+errors add up over the individuals and can move the estimates, since the optimizer can favour
+shapes where the marginal is overestimated. After a fit, `Laplace` and `FOCEI` estimate this
+error for every level from the exponent of the density at the edge and the curvature at the
+mode, and one warning names the random effects and the number of individuals with an estimated
+error above 0.1. Smaller errors are not reported but add up as well: a `Weibull` random effect
+whose scale collapses is overestimated by up to 0.07 per level, most at a shape of 2. The
+objective, the estimates and the convergence flag are not changed by this check. After this
+warning, the objective, likelihood ratios and AIC should not be used, and the model should be
+refitted with [`GHQuadrature`](ghquadrature.md) at its default `level = :auto`, which refines
+the rule until the value is stable; low fixed levels are inaccurate there, too.
+[`get_marginal_likelihood`](@ref) gives the value at the `Laplace` or `FOCEI` estimate.
+
 If the constrained mode is not found, the standard formula is used for that level, a warning
 names the random effect, and the fit is marked as not converged.
 If `P` is singular at the mode (for example two additive `Exponential` random effects, whose

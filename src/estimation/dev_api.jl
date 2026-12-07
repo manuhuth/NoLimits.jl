@@ -592,7 +592,11 @@ Laplace-approximate marginal log-likelihood
 support edge of a bounded univariate random effect gets the one-sided term of the `Laplace`
 objective (see the Laplace documentation); the population form solves modes that are pushed
 against an edge on the edge. A coordinate of `b_star` within rounding (`1e-12`) of an edge is
-taken as a mode on the edge, and a value outside the support raises an `ArgumentError`. A simplex-valued random effect (`MvLogitNormal`, `Dirichlet`)
+taken as a mode on the edge, and a value outside the support raises an `ArgumentError`. The value
+is inaccurate, without a warning, for a mode near an edge where the density is a power of the
+distance with exponent near 0 (`Gamma`, `Weibull` or `Beta` with a shape near, but not equal to,
+1); [`ghq_marginal`](@ref) converges there as `level` grows, but its default `level = 3` is inaccurate,
+too. A simplex-valued random effect (`MvLogitNormal`, `Dirichlet`)
 with `d + 1` components enters through its `d` additive-log-ratio coordinates (`f`, `H` and
 `n_b` refer to them); `b_star` is still passed on the natural scale. For a θ-gradient of the
 marginal use [`laplace_marginal_gradient`](@ref) (the Laplace fit's analytic envelope +

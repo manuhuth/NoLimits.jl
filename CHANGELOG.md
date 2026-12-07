@@ -239,6 +239,11 @@ This release changes the plotting API without deprecation paths:
   `Exponential(b)`, with the one-sided approximation (#601). Before, `Gamma`, `Erlang` and `Beta` used the standard
   formula there, which gave a wrong objective and biased estimates, and `Weibull` had a NaN
   outer gradient, so the fit returned its starting values.
+- `Laplace` and `FOCEI` fits warn when the density of a random effect behaves like a power of
+  the distance to its support edge with an exponent near 0 (`Gamma`, `Weibull` or `Beta` with
+  a shape near, but not equal to, 1) and the empirical Bayes modes of some individuals lie so
+  close to the edge that the estimated error of the approximation exceeds 0.1 for them (#609).
+  The objective, the estimates and the convergence flag are unchanged.
 - With `warm_starts = AcceptedWarmStarts(...)`, a mode that the multistart at an accepted
   iterate finds on the support edge of a bounded random effect is held just inside
   the edge, as in the inner solve (#525). Before, it was stored where the unconstrained

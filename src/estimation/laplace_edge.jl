@@ -1038,3 +1038,98 @@ function _edge_postfit(
     @warn "$(label): empirical Bayes modes are pushed against the support edge of the random effect(s) $(_edge_count_text(unhandled)) at the estimate, and the one-sided Laplace approximation could not be applied there (the log density is not finite at the edge, or the constrained mode was not found). The interior Laplace formula was used for these levels, which is biased at an edge. Use GHQuadrature or an unbounded reparameterisation (e.g. a Normal random effect on the log scale). The fit is marked as not converged."
     return true
 end
+
+# A density that behaves like |x - e|^κ, κ != 0, at a support edge e (Gamma, Weibull and Beta
+# with shape κ + 1) has no one-sided term: the interior formula is used, and its error grows
+# as κ goes to 0 (#609). A level is reported when the estimated error exceeds this many nats;
+# for κ >= 1 (shape 2 or more) the estimate stays below 0.082 at every distance.
+const _EDGE_POWER_TOL = 0.1
+
+# Log integrand in v = log(t), t = |x - e| / |b̂ - e|, relative to its value at the mode t = 1.
+struct _EdgePowerLogf
+    κ::Float64
+    c::Float64
+end
+(f::_EdgePowerLogf)(v) = (f.κ + 1) * v - f.κ * expm1(v) - f.c * expm1(v)^2 / 2
+
+# Laplace minus exact log integral over one coordinate with the power factor t^κ exact and the
+# rest of log f expanded to second order at the mode, z posterior SD from the edge (z2 = z²).
+function _edge_power_error(κ::Float64, z2::Float64)
+    f = _EdgePowerLogf(κ, max(z2 - κ, 0.0))
+    hi = 1.0
+    while f(hi) > -45 && hi < 100
+        hi += 1
+    end
+    pts = [-45 / (κ + 1), -5.0, 0.0, hi / 2, hi]
+    return log(2π / z2) / 2 - log(_edge_gk_integrate(f, pts, 1.0e-6))
+end
+
+# κ of the density of `d` at its edge e on side s, from two scales below the distance h of the
+# mode (but resolved in floating point next to e); NaN when the density is no power there.
+function _edge_exponent(d, e::Float64, s::Int, h::Float64)
+    κ(δ) = Float64(logpdf(d, e - 2 * s * δ) - logpdf(d, e - s * δ)) / log(2)
+    δ = max(1.0e-4 * h, 1.0e6 * eps(e))
+    κ1 = κ(δ)
+    return abs(κ1 - κ(δ / 10)) <= 0.01 ? κ1 : NaN
+end
+
+# Post-fit: individuals per RE with a level whose estimated error exceeds `_EDGE_POWER_TOL`.
+function _edge_power_report(
+        ebe_cache::_LaplaceCache, dm::DataModel, batch_infos, θu::ComponentArray,
+        const_cache, ll_cache, hmode::_HessMode
+    )
+    out = Dict{Symbol, Vector{Int}}()
+    (ebe_cache.edge && eltype(θu) <: AbstractFloat) || return out
+    llc = ll_cache isa AbstractVector ? ll_cache[1] : ll_cache
+    lc = get_laplace_cache(get_re_group_info(dm))
+    for (bi, info) in enumerate(batch_infos)
+        b = ebe_cache.bstar_cache.b_star[bi]
+        (get_n_b(info) == 0 || length(b) != get_n_b(info) || iszero(_batch_weight(dm, get_inds(info)))) && continue
+        tctx = _safe_theta_ctx(dm, info, θu, llc)
+        tctx === nothing && continue
+        hits = Tuple{Int, Symbol, Float64, Float64}[]   # coordinate, RE, κ, distance from the edge
+        _edge_foreach_coord(dm, info, tctx.dists) do j, re, d
+            for (e, s) in zip(_edge_support(d), (-1, 1))
+                h = s * (e - b[j])
+                (isfinite(e) && h > 0 && !_edge_density_finite(d, e)) || continue
+                κ = _edge_exponent(d, e, s, h)
+                -1 < κ < 1 && push!(hits, (j, re, κ, h))
+            end
+            return nothing
+        end
+        isempty(hits) && continue
+        P = try
+            _mode_negH(ebe_cache, bi, dm, info, θu, b, const_cache, llc, hmode, tctx)
+        catch err
+            _is_numeric_error(err) || rethrow(err)
+            continue
+        end
+        _edge_full_rank(-P) || continue
+        Σ = inv(cholesky(Symmetric(P)))
+        for (j, re, κ, h) in hits
+            z2 = h^2 / Σ[j, j]
+            (z2 <= _EDGE_FAR_Z^2 && abs(_edge_power_error(κ, z2)) > _EDGE_POWER_TOL) || continue
+            ri = findfirst(==(re), get_re_names(lc))
+            rinfo = get_re_info(info)[ri]
+            lti = get_re_map(rinfo).level_to_index
+            uses(i) = any(get_ind_level_ids(lc)[i][ri]) do id
+                lti[id] != 0 && first(get_ranges(rinfo)[lti[id]]) == j
+            end
+            union!(get!(out, re, Int[]), filter(uses, get_inds(info)))
+        end
+    end
+    return out
+end
+
+# Warns about the levels of `_edge_power_report`. `converged` is left to the optimizer: the
+# estimate is an optimum of the Laplace objective, which itself is inaccurate.
+function _warn_edge_power(
+        ebe_cache::_LaplaceCache, dm::DataModel, batch_infos, θu::ComponentArray,
+        const_cache, ll_cache, hmode::_HessMode, label::AbstractString
+    )
+    rep = _edge_power_report(ebe_cache, dm, batch_infos, θu, const_cache, ll_cache, hmode)
+    isempty(rep) && return nothing
+    txt = join(("$(re) ($(length(v)) individual$(length(v) == 1 ? "" : "s"))" for (re, v) in sort!(collect(rep); by = first)), ", ")
+    @warn "$(label): the distribution of the random effect(s) $(txt) has a density that behaves like a power of the distance to a support edge with an exponent near 0 at the estimate (a Gamma, Weibull or Beta shape parameter near, but not equal to, 1), and the empirical Bayes modes of these individuals lie near that edge. The $(label) approximation is inaccurate there: the objective, and likelihood ratios and AIC computed from it, can be wrong, and the estimates can be affected. Refit with GHQuadrature at its default level = :auto (low fixed levels are inaccurate there, too)."
+    return nothing
+end

@@ -4358,19 +4358,7 @@ function _warn_singular_modes(
             eb !== nothing && _edge_reached(b, eb) && continue
         end
         negH = try
-            st = _ba_get(ebe_cache, bi, info)
-            if st === nothing
-                -_laplace_hessian_b(dm, info, θu, b, const_cache, llc, nothing, bi; tctx = tctx)
-            else
-                curv = ExactHessianCurvature()
-                ctxs = _ba_theta_ctxs(st, curv, dm, θu, const_cache, llc, nothing, b; pctx = tctx)
-                Hs = _ba_grad_hess(st, curv, dm, θu, b, const_cache, llc, nothing, ctxs)[3]
-                M = zeros(nb, nb)
-                for k in eachindex(Hs)
-                    M[st.maps[k], st.maps[k]] .-= Hs[k]
-                end
-                M
-            end
+            _mode_negH(ebe_cache, bi, dm, info, θu, b, const_cache, llc, _ExactHess(), tctx)
         catch err
             _is_numeric_error(err) || rethrow(err)
             continue
@@ -4751,6 +4739,11 @@ function _fit_laplace_family(
         ebe_cache, dm, batch_infos, fitted.untransformed, const_cache, ll_cache,
         inner_opts.grad_tol, string(nameof(typeof(method)))
     ) || (converged = false)
+    # Modes near an edge where the density is a power with exponent near 0 (#609).
+    infeasible_fit || _warn_edge_power(
+        ebe_cache, dm, batch_infos, fitted.untransformed, const_cache, ll_cache, hmode,
+        string(nameof(typeof(method)))
+    )
     # Modes at a kink of a random-effect density (#595, #607): a note where the integral is
     # split, a warning where it is not.
     infeasible_fit || !_re_kink_postfit(

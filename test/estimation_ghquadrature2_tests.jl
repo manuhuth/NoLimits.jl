@@ -695,7 +695,8 @@ _simpson_split(f, lo, μ, hi, n) = _simpson(f, lo, μ, n) + _simpson(f, μ, hi, 
     for me in (NoLimits.Laplace(), NoLimits.GHQuadrature(level = 3))
         logs, res = Test.collect_test_logs(() -> fit_model(dm, me; theta_0_untransformed = θ, constants = (; b = 0.05)))
         @test any(l -> l.level == Base.CoreLogging.Info && occursin("lie at the location", string(l.message)), logs)
-        @test !any(l -> l.level == Base.CoreLogging.Warn && occursin("kink", string(l.message)), logs)
+        # no warning about the kink or about a power at the truncation points (#609)
+        @test !any(l -> l.level == Base.CoreLogging.Warn && occursin(r"kink|exponent near 0", string(l.message)), logs)
         @test NoLimits.get_converged(res) === true
         θ̂ = NoLimits.get_params(res; scale = :untransformed)
         @test NoLimits.get_objective(res) ≈ -exact(θ̂, 0.0, -0.5, 2.0) rtol = 1.0e-7

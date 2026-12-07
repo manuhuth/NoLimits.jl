@@ -423,6 +423,26 @@ function _ba_objective_batch(
     return (logf = logf, logdet = F === nothing ? Inf : F.logdet)
 end
 
+# Dense -H of the objective's curvature at the mode `b` (post-fit checks), summed from the
+# per-individual blocks on a structured batch.
+function _mode_negH(
+        ebe_cache::_LaplaceCache, bi::Int, dm::DataModel, info::REBatchInfo, θ::ComponentArray, b,
+        const_cache, cache, hmode::_HessMode, pctx
+    )
+    negH(sub, bk, i, ctx) = -_build_hess_b(
+        hmode, dm, sub, θ, bk, const_cache, cache, nothing, i; ctx = "postfit",
+        tctx = _objective_theta_ctx(dm, sub, θ, const_cache, cache, bk, hmode; tctx = ctx)
+    )
+    st = _ba_get(ebe_cache, bi, info)
+    st === nothing && return negH(info, b, bi, pctx)
+    M = zeros(length(b), length(b))
+    for k in eachindex(st.subs)
+        mk = st.maps[k]
+        @views M[mk, mk] .+= negH(st.subs[k], b[mk], 1, _ba_sub_ctx(st, pctx, k))
+    end
+    return M
+end
+
 # `_laplace_grad_batch` (one-pass trace-gradient branch) on a structured batch. Returns
 # `nothing` when a sub-batch has no one-pass derivatives; the caller then takes the dense
 # path. `kink`: the active kinks of the mode (`_kink_active_set`), or nothing.
