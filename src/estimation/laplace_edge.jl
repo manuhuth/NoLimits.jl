@@ -287,10 +287,13 @@ function _edge_logrect(a1, b1, β1, a2, b2, β2, ρ)
     # β't <= 0 on the box, so the 2-D integrand is at most exp(min(-t1²/2, β1 t1))
     βv = abs(_laplace_value(β1))
     T = βv > 0 ? min(sqrt(2 * _EDGE_RECT_K), _EDGE_RECT_K / βv) : sqrt(2 * _EDGE_RECT_K)
-    lo = _laplace_value(a1) > -T ? a1 : oftype(a1, -T)
-    hi = _laplace_value(b1) < T ? b1 : oftype(b1, T)
+    # counted from the point of [a1, b1] next to 0: the far piece of a kink excludes 0
+    lT, hT = min(_laplace_value(b1), 0.0) - T, max(_laplace_value(a1), 0.0) + T
+    lo = _laplace_value(a1) > lT ? a1 : oftype(a1, lT)
+    hi = _laplace_value(b1) < hT ? b1 : oftype(b1, hT)
     f0 = _EdgeRectOuter(β1 + ρ * β2, ρ, s, a2, b2, s * β2, 0.0)
-    f = _EdgeRectOuter(f0.γ, ρ, s, a2, b2, f0.β2s, _laplace_value(f0(zero(ρ))))
+    t0 = oftype(ρ, clamp(0.0, _laplace_value(lo), _laplace_value(hi)))
+    f = _EdgeRectOuter(f0.γ, ρ, s, a2, b2, f0.β2s, _laplace_value(f0(t0)))
     # split where the inner bounds cross the conditional mean (with and without tilt); the
     # inner term changes over a width s/|ρ| there, so grade the pieces geometrically around
     # these points (a sharp step next to a long piece is invisible to its nodes)

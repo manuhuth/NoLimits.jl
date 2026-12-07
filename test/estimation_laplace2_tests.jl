@@ -1895,6 +1895,13 @@ end
     ) ≈ 1.0e-6 - 6.0e-12 + 5.0e-17 rtol = 1.0e-11
     @test NoLimits._edge_logrect(0.0, Inf, -3.0, -0.7, 1.3, 0.0, 0.0) ≈
         NoLimits._edge_logint(0.0, Inf, -3.0) + NoLimits._edge_logint(-0.7, 1.3, 0.0) rtol = 1.0e-12
+    # a box away from 0 with a steep tilt: the far piece of a kink of a Laplace random effect
+    for β in (-20.0, -400.0)
+        @test NoLimits._edge_logrect(3.0, Inf, β, -0.7, 1.3, 0.0, 0.0) ≈
+            NoLimits._edge_logint(3.0, Inf, β) + NoLimits._edge_logint(-0.7, 1.3, 0.0) rtol = 1.0e-12
+        @test NoLimits._edge_logrect(-Inf, -3.0, -β, 0.0, Inf, -2.0, 0.6) ≈
+            NoLimits._edge_logrect(3.0, Inf, β, 0.0, Inf, -2.0, -0.6) rtol = 1.0e-12
+    end
     # ψ with two contributing coordinates (one active), a third far from its edge; and with
     # all three contributing, the sum of the one-dimensional terms
     P = [2.0 0.9 0.3; 0.9 1.5 -0.4; 0.3 -0.4 1.2]

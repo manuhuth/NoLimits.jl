@@ -668,6 +668,10 @@ This release changes the plotting API without deprecation paths:
   estimate. `GHQuadrature` also warns for a `Distributions.Laplace` random effect in a batch
   with a bounded-support random effect, whose rule is not split.
 
+- `Laplace` and `FOCEI` no longer lose batches with two `Distributions.Laplace` random
+  effects whose mode lies several posterior standard deviations from a steep kink: the
+  two-coordinate term raised a `DomainError` there, and the objective was `-Inf` (#607).
+
 - The convergence flag of `VI` also requires that the marginal means and standard
   deviations of the variational distribution are stationary over the last
   `convergence_window` iterations (#563), so some fits that were flagged converged no
