@@ -28,6 +28,40 @@ function _mh_scalar_dm(
     return DataModel(fx_re_model(), df; primary_id = :ID, time_col = :t)
 end
 
+# One SAEM scale step maps η - E[η], its ω or Ω and the smoothed statistics by the same
+# factors (#613).
+function _check_scale_step(dm, target::Symbol, fam::Symbol)
+    ser = NoLimits.EnsembleSerial()
+    θ = copy(NoLimits.get_θ0_untransformed(NoLimits.get_fixed(NoLimits.get_model(dm))))
+    _, bis, cc = NoLimits.build_re_batch_infos(dm, NamedTuple())
+    llc = NoLimits.build_ll_cache(dm; serialization = ser)
+    terms(constants) = NoLimits._saem_scale_terms(dm, θ, (; η = target), (; η = fam), constants, (;))
+    @test only(terms((;))).target === target
+    @test isempty(terms(NamedTuple{(target,)}((1.0,))))
+    sc = NoLimits._saem_scale_init(dm, terms((;)), bis, [:η])
+    prior = [NoLimits._re_prior_mean_b(dm, bi, θ, cc, llc, [:η]) for bi in bis]
+    δ = [0.3 .* randn(Xoshiro(i), sc.K) for i in eachindex(bis)]
+    second = fam === :normal ? fill(0.2, 1, 1) : [0.2 0.05; 0.05 0.3]
+    stats = (; re = (; η = (; family = fam, mean = zeros(sc.K), second, n = length(bis), known_mean = true)))
+    function step(ridge)
+        bs = [[prior[i] .+ δ[i]] for i in eachindex(bis)]
+        out = NoLimits._saem_scale!(
+            sc, θ, stats, dm, dm, bis, [copy(only(b)) for b in bs], bs, [Any[nothing] for _ in bis],
+            NoLimits._init_saem_sample_store(1, 0.0, 1, bis), cc, llc, [:η], (;), 1, 1.0, ridge, ser
+        )
+        return bs, out..., (bs[1][1] .- prior[1]) ./ δ[1]
+    end
+    early, late = NoLimits._SAEM_SCALE_RIDGE
+    chains, θn, stats_n, α = step(late)
+    @test abs(log(step(early)[4][1])) > abs(log(α[1]))   # larger steps at the start of a fit
+    @test α[1] != 1 && all(0.6 .< α .< 1.7)
+    @test all(chains[i][1] .- prior[i] ≈ α .* δ[i] for i in eachindex(bis))
+    v = getproperty(θ, target)
+    @test getproperty(θn, target) ≈ (fam === :normal ? v * α[1] : v .* (α * α'))
+    @test stats_n.re.η.second ≈ second .* (α * α')
+    return nothing
+end
+
 # ---------------------------------------------------------------------------
 # AdaptiveNoLimitsMH — construction
 # ---------------------------------------------------------------------------
@@ -141,6 +175,7 @@ end
     )
     params = NoLimits.get_params(res; scale = :untransformed)
     @test abs(params.a - 1.0) < 1.5
+    _check_scale_step(dm, :Ω, :mvnormal)
 end
 
 @testset "AdaptiveNoLimitsMH MvLogNormal and MvLogitNormal RE (d=2)" begin
@@ -463,16 +498,37 @@ end
     dm = DataModel(fx_re_model(), df; primary_id = :ID, time_col = :t)
     θ0 = copy(NoLimits.get_θ0_untransformed(NoLimits.get_fixed(NoLimits.get_model(dm))))
     θ0.a, θ0.ω, θ0.σ = 0.8, 0.6, 0.3
-    err = map(1:8) do s
-        res = fit_model(
-            dm, SAEM(; progress = false, louis = false);
-            rng = Xoshiro(s), theta_0_untransformed = θ0
-        )
-        log(NoLimits.get_params(res; scale = :untransformed).ω / ω̂) / 0.36
+    function rmse(ω0)
+        θ0.ω = ω0
+        err = map(1:8) do s
+            res = fit_model(
+                dm, SAEM(; progress = false, louis = false);
+                rng = Xoshiro(s), theta_0_untransformed = θ0
+            )
+            log(NoLimits.get_params(res; scale = :untransformed).ω / ω̂) / 0.36
+        end
+        return sqrt(mean(abs2, err))
     end
-    @test sqrt(mean(abs2, err)) < 1.2     # several SE with step size 1
+    @test rmse(0.6) < 1.2     # several SE with step size 1
+    @test rmse(0.1) < 1.2     # about 2 SE without the scale step
     # from 1000 draws per iteration on, the step is not limited
     @test NoLimits._saem_re_stats_gamma_cap.((50, 400, 1000, 5000)) == (0.3, 0.4, 1.0, 1.0)
+end
+
+@testset "SAEM scale step of the random effects (#613)" begin
+    # ML estimate ω = 0: the individual means vary less than σ̂²/2
+    n = 100
+    z = quantile.(Normal(), ((1:n) .- 0.5) ./ n)
+    m = 1 .+ 0.4 .* z ./ std(z; corrected = false)
+    df = DataFrame(
+        ID = repeat(1:n, inner = 2), t = repeat([0.0, 1.0], n),
+        y = vec([mi + s * 0.6 / sqrt(2) for s in (1, -1), mi in m])
+    )
+    dm = DataModel(fx_re_model(), df; primary_id = :ID, time_col = :t)
+    res = fit_model(dm, SAEM(; progress = false, louis = false); rng = Xoshiro(1))
+    @test NoLimits.get_params(res; scale = :untransformed).ω < 0.1
+
+    _check_scale_step(dm, :ω, :normal)
 end
 
 @testset "SaemixMH Normal RE recovery" begin
@@ -845,14 +901,15 @@ end
     end
     @test sort(reduce(vcat, b0s)) == collect(0.5:0.5:3.0)
 
-    # Through fit_model: with a still chain, the first M-step (γ = 1) sets ω² = mean(b0²).
+    # Through fit_model: with a still chain, the first M-step (γ = 1) sets ω² = mean(b0²), up
+    # to the scale step (#613).
     for method in (
             SAEM(louis_draws = 50, sampler = still, maxiters = 2, sa_burnin_iters = 0, progress = false),
             MCEM(sampler = still, maxiters = 1, progress = false),
         )
         res = fit_model(dm, method; re_0 = re0, rng = MersenneTwister(1))
         ω = NoLimits.get_params(res; scale = :untransformed).ω
-        method isa SAEM && @test ω ≈ sqrt(sum(abs2, 0.5:0.5:3.0) / 6) rtol = 1.0e-3
+        method isa SAEM && @test ω ≈ sqrt(sum(abs2, 0.5:0.5:3.0) / 6) rtol = 0.1
         method isa MCEM && @test ω > 1.0   # prior start ω = 0.4 would stay well below
     end
 

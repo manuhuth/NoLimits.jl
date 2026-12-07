@@ -260,6 +260,12 @@ When a fixed effect and a random effect enter the model only through their sum, 
 
 A pair `(a, η)` qualifies when `η` has a `Normal` or `MvNormal` distribution, `a` is a free scalar fixed effect that does not appear in any random-effect distribution, and in `@formulas`/`@preDifferentialEquation` both occur only as the two arguments of the same sum `a + η` (or `a + η[k]`), never in `@DifferentialEquation` or `@initialDE`. For a vector random effect, every component must be paired. `a` must either be on the identity scale and unbounded (additive shift), or on the log scale with lower bound 0 and appear as `a * exp(η)` (the shift is applied to `log a`).
 
+### Scale Step of the Random Effects
+
+EM and SAEM change a random-effect SD ω only slowly when it is much smaller than the residual error of an individual mean, because the draws of η then follow their prior, and they also approach an estimate ω = 0 slowly. After every M-step SAEM therefore multiplies the deviations `δ = η - E[η]` of the current draws and ω jointly by a factor α (parameter expansion, [lavielle2007parameter](@citet)). This leaves the prior density of `δ / ω` unchanged, so α is chosen from the outcome log-likelihood alone, with one damped scoring step in `log α` per random-effect component. The expected step is zero exactly where the EM update of ω is stationary, so the estimand is unchanged; only the iteration path changes.
+
+The step applies to `Normal`, `LogNormal`, `MvNormal` and `MvLogNormal` random effects whose SD or covariance is one free fixed effect with a closed-form update that occurs nowhere else in the model (for the log-normal families δ is taken on the log scale). It is not used with a `penalty`, an `extra_objective`, mini-batches, `anneal_to_fixed` or custom `suffstats`, or for a random effect with levels pinned by `constants_re`. It needs the derivative of the outcome log-likelihood with respect to η (ForwardDiff); when the model does not support that, SAEM warns and continues without the step.
+
 ### E-step Retry Inputs
 
 When `mstep_sa_on_params=true`, batches that produce a non-finite objective after an E-step update are automatically re-sampled before the M-step. This makes the mode safe to use with any sampler, including Turing-based samplers (`MH()`, `NUTS`) that can occasionally draw from low-density regions early in training.
@@ -323,25 +329,24 @@ Running multiple independent MCMC chains per batch and using the samples of ever
 - `auto_small_n_chains::Bool = true`: automatically increases `n_chains` for small datasets so that the total number of E-step samples (`n_batches × n_chains`) reaches `small_n_chain_target`. Useful when the dataset has few individuals and few batches.
 - `small_n_chain_target::Int = 50`: target total sample count used by `auto_small_n_chains`.
 
-Use more chains when a random-effect SD ω is weakly identified, that is, small compared with the residual error of an individual mean, above all when its start value is too small. With few draws per iteration (random-effect levels times chains) ω fluctuates strongly and leaves small values only slowly. The closed-form statistics of a random effect are therefore averaged with a step of at most `clamp(draws / 1000, 0.3, 1)`, also during the γ = 1 phase (see `builtin_stats`). In test fits of a random-intercept model with 200 individuals, two observations each, ω = 0.3 and residual SD 0.6 (four data sets, 200 seeds each), the root mean square error of log ω was 0.3 to 0.5 standard errors (SE) with the default settings, and 0.2 to 0.3 SE with `n_chains = 5` at four to five times the run time.
+With few draws per iteration (random-effect levels times chains) a weakly identified random-effect SD ω, that is, one that is small compared with the residual error of an individual mean, fluctuates strongly. The closed-form statistics of a random effect are therefore averaged with a step of at most `clamp(draws / 1000, 0.3, 1)`, also during the γ = 1 phase (see `builtin_stats`). In test fits of a random-intercept model with 200 individuals, two observations each, ω = 0.3 and residual SD 0.6 (eight data sets, 200 seeds each), the root mean square error of log ω was 0.2 to 0.3 standard errors (SE) with the default settings, and 0.2 to 0.4 SE with the start value ω = 0.1.
 
-In such models many fits reach `maxiters` with `converged = false`, although their error of log ω is similar (0.3 to 0.5 SE, against 0.2 to 0.4 SE in the converged fits): in this example 32 to 56 % converged with the default settings, depending on the data set, and 46 to 73 % with `n_chains = 5`. The averaging makes successive iterates similar, and the stopping test does not allow for that, because a wider tolerance would also accept slow drift. With `maxiters = 600`, 68 to 82 % converged, with about the same error of ω.
+In such models a part of the fits reaches `maxiters` with `converged = false`, although their error of log ω is similar: in this example 34 to 77 % converged, depending on the data set. The averaging makes successive iterates similar, and the stopping test does not allow for that, because a wider tolerance would also accept slow drift.
 
 The default settings can still return ω more than one SE too small, also with `converged = true`, in these cases:
 
-- The start value of ω is too small. With the start value 0.1 in the example above the error was 0.4 to 1.8 SE. Start ω at or above the expected value.
-- ω is on the numeric M-step (for example with `builtin_stats = :none`), where the step is not limited.
-- ω is very small and the data set has several hundred individuals or more, where the limit has little or no effect.
+- The start value of ω is far too small. With the start value 0.03 in the example above this happened in 0 to 23 % of the fits, depending on the data set, and in about 30 % with 50 instead of 200 individuals. Start ω at or above the expected value.
+- The [scale step](#Scale-Step-of-the-Random-Effects) does not apply, for example because ω is on the numeric M-step (`builtin_stats = :none`), where the step size is not limited either. Use more chains there, for example `n_chains = 5`.
 
-In these cases use more chains, for example `n_chains = 5`. A larger `maxiters` also lengthens the γ = 1 phase and does not reliably help. `auto_small_n_chains` does not cover them either, because it adds chains only below `small_n_chain_target` batches.
+A larger `maxiters` also lengthens the γ = 1 phase and does not reliably help. `auto_small_n_chains` adds chains only below `small_n_chain_target` batches.
 
-When the maximum likelihood estimate of ω is 0, SAEM approaches it slowly and returns a positive ω. In test fits with 200 individuals, two observations each and residual SD 0.6, the median was 0.13 with the default settings and 0.09 with `n_chains = 5`.
+When the maximum likelihood estimate of ω is 0, SAEM returns a small positive ω. In test fits with two observations per individual and residual SD 0.6 the median was 0.08 with 50 individuals, 0.06 with 200 and 0.02 with 800.
 
 ### SA Variance Annealing
 
 After each M-step, scalar variance and SD parameters for RE distributions can be clamped to a decaying lower floor. This prevents variance parameters from collapsing to near-zero too early in the run (when the E-step is still mixing poorly), while allowing them to reach their optimal value once the chain has warmed up.
 
-The floor starts at `alpha × initial_value` and decays to zero over `sa_anneal_iters` iterations, which by default matches the SA stabilization length `t0`.
+The floor starts at `alpha × initial_value` and decays to zero over `sa_anneal_iters` iterations, which by default matches the SA stabilization length `t0`. Since it is proportional to the start value, it does not help when the start value itself is too small.
 
 - `sa_anneal_targets::NamedTuple = NamedTuple()`: explicit mapping of fixed-effect name to `alpha` value, e.g., `(; τ = 0.9)`. When empty, targets are auto-detected from `re_cov_params` for the Gaussian RE families (Normal, LogNormal, and their multivariate diagonal-covariance forms MvNormal, MvLogNormal, MvLogitNormal). For multivariate covariances the floor is applied per diagonal entry; off-diagonal entries are not clamped. `alpha = 0` disables the floor.
 - `sa_anneal_schedule::Symbol = :exponential`: shape of the floor decay.

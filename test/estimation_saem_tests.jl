@@ -1127,7 +1127,7 @@ end
     )
     θ1 = NoLimits.get_params(r1; scale = :untransformed)
     @test θ1.μ == 0.2
-    @test θ1.ω ≈ sqrt(sum(abs2, E .- 0.2) / 3) rtol = 1.0e-6
+    @test θ1.ω ≈ sqrt(sum(abs2, E .- 0.2) / 3) rtol = 0.05     # up to the scale step (#613)
 end
 
 @testset "SAEM builtin_stats gaussian_re (multiple RE dists)" begin

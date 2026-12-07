@@ -342,7 +342,7 @@ end
     # known mean [0, 0]: Ω is the second moment about it, not the centered covariance (#421)
     @test auto_cfg.re_mean_offsets == (; η = true)
 
-    # One frozen SAEM step from re_0: Ω = second moment of the given η. Value columns are
+    # One SAEM M-step from frozen re_0: Ω = second moment of the given η. Value columns are
     # matched by name, and an all-closed-form fit stays Float64 (#421).
     dm = DataModel(model, df; primary_id = :ID, time_col = :t)
     E = [0.4, -0.2]
@@ -358,7 +358,11 @@ end
         r = fit_model(dm, m1; re_0 = re0, store_eb_modes = false)
         Ω = NoLimits.get_params(r; scale = :untransformed).Ω
         @test eltype(Ω) == Float64
-        @test Matrix(Ω) ≈ S2 rtol = 1.0e-6
+        # the scale step (#613) then multiplies the row and column of η[1], the only
+        # component in the outcome
+        α = sqrt(Ω[1, 1] / S2[1, 1])
+        @test 0.6 < α < 1.7
+        @test Matrix(Ω) ≈ S2 .* ([α, 1] * [α, 1]') rtol = 1.0e-6
     end
     @test_throws ErrorException fit_model(
         dm, m1; re_0 = (η = DataFrame(ID = [:A, :B], u = E, v = F),), store_eb_modes = false

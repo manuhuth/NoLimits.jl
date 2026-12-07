@@ -475,12 +475,18 @@ This release changes the plotting API without deprecation paths:
   identified SD could collapse: in test fits with 200 individuals the error of log ω falls
   from 0.5 to 1.4 standard errors to 0.3 to 0.5, at the same run time. Seeded SAEM results
   change for random effects with fewer than 1000 draws per iteration.
-  `saem_closed_form_mstep` applies the same limit. More fits end at `maxiters` with
-  `converged = false` (44 to 68 % instead of 34 to 60 % in these fits), because the averaging
-  correlates the iterates and the stopping test does not allow for that. An SD that starts
-  far too small, or that is on the numeric M-step, can still be underestimated; use
-  `n_chains = 5` there. An SD whose maximum likelihood estimate is 0 is approached more
-  slowly (median 0.13 instead of 0.08 in test fits with 200 individuals and residual SD 0.6).
+  `saem_closed_form_mstep` applies the same limit.
+- After each M-step SAEM rescales the deviations of the random effects from their mean
+  jointly with their SD or covariance, by a factor chosen from the outcome log-likelihood
+  (parameter expansion, Lavielle and Meza 2007; #613). It applies to normal and log-normal
+  random effects, scalar and multivariate, whose spread is one closed-form parameter. An SD
+  that starts too small now grows to its estimate: in test fits with 200 individuals, true SD
+  0.3 and start value 0.1 the error of log ω falls from 1.4 to 2.1 standard errors to 0.2,
+  and with the default start value from 0.3 to 0.4 to 0.2. An SD whose maximum likelihood
+  estimate is 0 is approached faster (median 0.06 instead of 0.13 in test fits with 200
+  individuals and residual SD 0.6). A start value that is smaller still (0.03) can fail, as
+  can an SD on the numeric M-step, which the step does not cover. Seeded SAEM results change.
+  A fit takes about 5 % longer at most, and up to 13 % for cheap models with `louis = false`.
 - When the SAEM drift test passes, the fit runs a terminal phase of up to
   `convergence_window` more iterations with step size `γ_j = 1/j` (from `j = ⌈1/γ⌉`)
   before it returns (#530). Before, it returned the iterate at the current step size,
