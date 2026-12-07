@@ -4110,7 +4110,7 @@ function _cdll_terms(
         for ri in eachindex(re_names), li in get_ind_level_ids(re_cache)[i][ri]
             (ri, li) in seen && continue
             push!(seen, (ri, li))
-            v += logpdf(level_dist[ri][li], getval(ri, li))
+            v += _re_value_logpdf(level_dist[ri][li], getval(ri, li))
         end
         # Batch weights as in `loglikelihood` (weight 0 is removal).
         w = _ind_weight(dm, i)

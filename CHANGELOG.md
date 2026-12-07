@@ -476,6 +476,10 @@ This release changes the plotting API without deprecation paths:
   to 0, so parameters of their distribution did not affect the score. The start of the
   `:ebe` solves changes in the same way. The kept candidates can change for these models;
   random effects whose mean was already used are unchanged.
+- `Multistart(screening = :ebe)` gives finite scores for a one-dimensional `MvNormal` random
+  effect, equal to those of the scalar `Normal` one; every candidate scored `-Inf` before.
+  `complete_data_loglikelihood(...; eta = :mean)` and the per-individual `re_logprior` with
+  a scalar value raised a `MethodError` for the same reason and now work.
 - `Multistart(serialization = ...)` raises an `ArgumentError` for ensembles other than
   `EnsembleSerial()` and `EnsembleThreads()`, as `fit_model` does (#531); they used to
   run the starts serially without notice.

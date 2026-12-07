@@ -101,13 +101,18 @@ function _hoist_re_float_literals(ex, lits::Vector{Any})
     return ex
 end
 
+# Density of one RE value. A one-dimensional multivariate RE is stored as a scalar in some
+# η layouts (prior means, predictions).
+@inline _re_value_logpdf(d, v) = logpdf(d, v)
+@inline _re_value_logpdf(d::MultivariateDistribution, v::Real) = logpdf(d, [v])
+
 struct _RELogpdf{names} end
 
 @generated function (::_RELogpdf{names})(dists, re_values) where {names}
     ex = :(0.0)
     for n in names
         ex = :(
-            $ex + logpdf(
+            $ex + _re_value_logpdf(
                 getproperty(dists, $(QuoteNode(n))), getproperty(re_values, $(QuoteNode(n)))
             )
         )

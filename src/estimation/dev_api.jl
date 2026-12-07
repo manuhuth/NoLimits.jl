@@ -239,10 +239,10 @@ function _re_logprior_levels(dists, η_ca, re_cache, idx::Int, ::Type{Tθ}) wher
         dist = getproperty(dists, re)
         v = getproperty(η_ca, re)
         if length(level_ids[ri]) == 1
-            lp += logpdf(dist, v)
+            lp += _re_value_logpdf(dist, v)
         else
             for vk in v
-                lp += logpdf(dist, vk)
+                lp += _re_value_logpdf(dist, vk)
             end
         end
     end
