@@ -585,6 +585,57 @@ end
         @test length(NoLimits._saem_scale_terms(dm_ext, θ0, cfg.re_cov_params, cfg.re_family_map, (;), (;))) == length(target)
         isempty(target) || fx_check_scale_step(dm_ext, :Ω, :mvnormal)
     end
+
+    # The scalar, matrix, exponential and mean targets need the same check: the update wrote a
+    # standard deviation into the variance v (#621). Entries: distribution, cov and mean target, kept.
+    for (dist, cov, mean, kept) in (
+            (:(Normal(m, v)), :v, :m, true),
+            (:(Normal(m, sqrt(v))), :v, nothing, false),
+            (:(Normal(0.0, v * x)), :v, nothing, false),
+            (:(Normal(exp(m), v)), :v, :m, false),
+            (:(Normal(m + x, v)), :v, :m, false),
+            (:(LogNormal(m, v)), :v, :m, true),
+            (:(LogNormal(m, sqrt(v))), :v, nothing, false),
+            (:(Exponential(v)), :v, nothing, true),
+            (:(Exponential(1 / v)), :v, nothing, false),
+            (:(MvNormal([m, 0.0], V)), :V, nothing, true),
+            (:(MvNormal([m, 0.0], Symmetric(V * V))), :V, nothing, false),
+            (:(MvNormal([0.0, 0.0], v * I(2))), :v, nothing, false),
+            (:(MvNormal([0.0, 0.0], Diagonal([v, v]))), (:v, :v), nothing, false),
+        )
+        ext = @eval @Model $model_dv begin
+            @covariates begin
+                x = ConstantCovariate(constant_on = :ID)
+            end
+            @fixedEffects begin
+                m = RealNumber(0.0)
+                v = RealNumber(1.0, scale = :log)
+                V = RealPSDMatrix([1.0 0.0; 0.0 1.0], scale = :cholesky)
+            end
+            @randomEffects begin
+                η = RandomEffect($dist; column = :ID)
+            end
+            @formulas begin
+                y ~ Normal(η[1] + Ω[1], σ)
+            end
+        end
+        dm_ext = DataModel(ext, df; primary_id = :ID, time_col = :t)
+        covs, means = (; η = cov), mean === nothing ? (;) : (; η = mean)
+        kw = (; builtin_stats = :closed_form, re_cov_params = covs, re_mean_params = means)
+        for (label, o) in (("SAEM", NoLimits.SAEM(; kw...).saem), ("MCEM", NoLimits._mcem_saem_opts(NoLimits.MCEM(; kw...))))
+            logs, cfg = Test.collect_test_logs() do
+                NoLimits._saem_resolve_closed_form_config(dm_ext, o; label = label)
+            end
+            @test any(l -> occursin(Regex("^$label: re_(cov|mean)_params.η = .* does not hold the"), l.message), logs) == !kept
+            @test cfg.re_cov_params == (kept ? covs : (;)) && cfg.re_mean_params == (kept ? means : (;))
+            θ0 = NoLimits.get_θ0_untransformed(NoLimits.get_fixed(ext))
+            kept || @test isempty(NoLimits._saem_scale_terms(dm_ext, θ0, cfg.re_cov_params, cfg.re_family_map, (;), (;)))
+        end
+        dist == :(Normal(m + x, v)) || continue
+        # :auto subtracts the detected offset x before the update, so both targets stay
+        cfg = NoLimits._saem_resolve_closed_form_config(dm_ext, NoLimits.SAEM(; kw..., builtin_stats = :auto).saem)
+        @test cfg.re_cov_params == covs && cfg.re_mean_params == means && haskey(cfg.re_mean_offsets, :η)
+    end
 end
 
 @testset "SAEM auto-detect: partial outcome mapping keeps only direct-symbol targets" begin

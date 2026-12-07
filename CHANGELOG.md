@@ -790,6 +790,15 @@ This release changes the plotting API without deprecation paths:
   `MvNormal(μ, Diagonal(ω .^ 2))` (#502). Such a parameter is estimated by the numeric M-step,
   with a warning. The automatic detection already did this for `MvNormal(μ, ω)`.
 
+- `SAEM` and `MCEM` apply the same check to every random-effect target named in
+  `re_cov_params` or `re_mean_params` (#621). Before, the closed-form update wrote a standard
+  deviation into the variance `v` of `Normal(μ, sqrt(v))` or `LogNormal(μ, sqrt(v))`, a
+  covariance into `V` of `MvNormal(μ, V * V)`, and a mean into `m` of `Normal(exp(m), ω)`, so
+  the estimates were wrong without a warning. `v` in `MvNormal(μ, v * I)` was updated from the
+  first component only, and `v` in `MvNormal(μ, Diagonal([v, v]))` from the last one, the
+  latter also with default settings. Results of models whose parameters hold what the update
+  writes do not change.
+
 - Enzyme reverse mode gives correct gradients for formulas that read an ODE state at a
   parameter-dependent time (`x(t - τ)`) on the numerical ODE path (#568). It is still
   refused for models with crossing nodes and for systems solved partly in closed form.

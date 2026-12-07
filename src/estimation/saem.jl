@@ -1869,28 +1869,44 @@ function _saem_mark_resid_used_elsewhere!(shared::Set{Symbol}, model, resid, sym
     return shared
 end
 
-# The closed-form update of a multivariate Gaussian family writes variances into vector and
-# scalar targets. `MvNormal(μ, v)` and `MvNormal(μ, Diagonal(v .^ 2))` read `v` as standard
-# deviations, so compare the target with the variances of the built distribution (#453, #502).
-function _saem_target_is_variance(dm::DataModel, re::Symbol, target, family::Symbol)
-    family in (:mvnormal, :mvlognormal, :mvlogitnormal) || return true
+# What the closed-form update writes into a target: standard deviations for the scalar
+# Gaussian families, variances for the multivariate ones (the covariance for a matrix), the
+# mean for an exponential. `location` selects the mean target.
+_saem_update_writes(family::Symbol, location::Bool) = location ? "mean" :
+    family in (:normal, :lognormal) ? "standard deviation" : family === :exponential ? "mean" : "variances"
+function _saem_update_writes(d, family::Symbol, location::Bool, matrix::Bool)
+    location && return _saem_re_location(d)
+    family in (:normal, :lognormal) && return Distributions.params(d)[2]
+    family === :exponential && return Distributions.mean(d)
+    g = family === :mvnormal ? d : d.normal
+    return matrix ? Distributions.cov(g) : Distributions.var(g)
+end
+
+# True when the target holds what the update writes. `MvNormal(μ, v)` reads `v` as standard
+# deviations, `Normal(μ, sqrt(v))` as a variance, so the target is compared with the
+# distributions built from it (#453, #502, #621).
+function _saem_target_matches_update(dm::DataModel, re::Symbol, target, family::Symbol; location::Bool = false)
+    family in (:normal, :lognormal, :mvnormal, :mvlognormal, :mvlogitnormal) ||
+        (family === :exponential && !location) || return true
+    syms = _saem_collect_target_symbols!(Symbol[], target)
+    allunique(syms) || return false
     model = get_model(dm)
-    θ = copy(get_θ0_untransformed(get_fixed(model)))
-    written = Float64[]
-    for s in _saem_collect_target_symbols!(Symbol[], target)
-        v = getproperty(θ, s)
-        v isa AbstractMatrix && return true
-        # at 1 a variance and a standard deviation agree
-        w = map(x -> isapprox(x, 1; rtol = 1.0e-3) ? 0.9 * x : x, v)
-        setproperty!(θ, s, w)
-        append!(written, w)
+    θ0 = get_θ0_untransformed(get_fixed(model))
+    builder = create_random_effect_distribution(get_random(model))
+    # two values away from the start: at 1 a variance and a standard deviation agree
+    return all((0.9, 0.8)) do c
+        θ = copy(θ0)
+        for s in syms
+            v = getproperty(θ0, s)
+            setproperty!(θ, s, location ? v .+ c : v .* c)
+        end
+        value = length(syms) == 1 ? getproperty(θ, syms[1]) : reduce(vcat, [getproperty(θ, s) for s in syms])
+        all(get_individuals(dm)) do ind
+            d = getproperty(builder(θ, get_const_cov(ind), get_model_funs(model), get_helper_funs(model)), re)
+            written = _saem_update_writes(d, family, location, value isa AbstractMatrix)
+            length(written) == length(value) && all(isapprox.(written, value; rtol = 1.0e-6, atol = 1.0e-12))
+        end
     end
-    dists = create_random_effect_distribution(get_random(model))(
-        θ, get_const_cov(get_individuals(dm)[1]), get_model_funs(model), get_helper_funs(model)
-    )
-    d = getproperty(dists, re)
-    vars = var(family === :mvnormal ? d : d.normal)
-    return length(written) <= length(vars) && isapprox(vars[eachindex(written)], written; rtol = 1.0e-6)
 end
 
 function _saem_autodetect_gaussian_re(dm::DataModel, fixed_names::Vector{Symbol})
@@ -1919,7 +1935,7 @@ function _saem_autodetect_gaussian_re(dm::DataModel, fixed_names::Vector{Symbol}
         )
         if mapping.cov !== nothing && centered &&
                 !_saem_target_is_shared(mapping.cov, shared) &&
-                _saem_target_is_variance(dm, re, mapping.cov, mapping.family)
+                _saem_target_matches_update(dm, re, mapping.cov, mapping.family)
             push!(cov_pairs, re => mapping.cov)
         end
         if mapping.mean !== nothing && !_saem_target_is_shared(mapping.mean, shared)
@@ -4450,10 +4466,19 @@ function _saem_resolve_closed_form_config(
     end
     if builtin_stats_mode == :closed_form
         family_map = _saem_re_family_map(dm)
-        for (re, target) in Base.pairs(saem.re_cov_params)
-            _saem_target_is_variance(dm, re, target, get(family_map, re, :unknown)) && continue
-            @warn "$(label): re_cov_params.$(re) = $(repr(target)) does not hold the variances of $(re)'s distribution ($(getproperty(get_re_dist_exprs(get_random(get_model(dm))), re))), which the closed-form update would write. It is estimated by the numeric M-step."
-            re_cov_params = Base.structdiff(re_cov_params, NamedTuple{(re,)}((nothing,)))
+        dists = get_re_dist_exprs(get_random(get_model(dm)))
+        drop(nt, re) = Base.structdiff(nt, NamedTuple{(re,)}((nothing,)))
+        mean_of(re) = _saem_parse_re_gaussian_mapping(getproperty(dists, re), Set(fixed_names)).mean
+        for (opt, map) in (("re_cov_params", saem.re_cov_params), ("re_mean_params", saem.re_mean_params)), (re, target) in Base.pairs(map)
+            location = opt == "re_mean_params"
+            # a detected `β + offset`: the offset is subtracted before the update
+            location && haskey(re_mean_offsets, re) && mean_of(re) === target && continue
+            family = get(family_map, re, :unknown)
+            _saem_target_matches_update(dm, re, target, family; location = location) && continue
+            @warn "$(label): $(opt).$(re) = $(repr(target)) does not hold the $(_saem_update_writes(family, location)) of $(re)'s distribution ($(getproperty(dists, re))), which the closed-form update would write. It is estimated by the numeric M-step."
+            location && (re_mean_params = drop(re_mean_params, re))
+            # without its mean target only a known mean can center the covariance
+            location && haskey(re_mean_offsets, re) || (re_cov_params = drop(re_cov_params, re))
         end
     end
     # A closed-form update ignores the penalty, so penalized names stay numeric (#421). An RE
