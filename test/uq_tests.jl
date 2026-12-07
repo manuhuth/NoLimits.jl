@@ -969,6 +969,23 @@ end
             end for i in act, j in act
     ]
     @test H_uq ≈ H_ref rtol = 2.0e-4
+
+    # Laplace curvature check of the Louis SEs (#584) on the coordinates with SEs (σ has none):
+    # an information 1.6 times too large gives q = 1 / 1.6 in every direction
+    A = Matrix(1.0I, n, n)
+    A[act, act] .= 1.6 .* H_ref
+    segs = cat((A .* (1 + 0.42 * (-1)^j) for j in 1:10)...; dims = 3)   # relative error 7 %
+    lmap = NoLimits._LouisThetaMap(getaxes(θt), θt, getaxes(θt), collect(propertynames(θt)), itr)
+    lou = NoLimits._louis_curvature(
+        NoLimits._louis_note(A, A, collect(propertynames(θt)), 500, :ok; A_segments = segs), _UQ_RE_DM, lmap, Float64.(x0);
+        constants_re = NamedTuple(), penalty = NamedTuple(), extra_objective = nothing,
+        ode_args = (), ode_kwargs = NamedTuple(), serialization = NoLimits.EnsembleSerial()
+    )
+    @test lou.curvature.k == 1:2 && size(lou.curvature.D) == (2, 2)
+    @test lou.curvature.q ≈ fill(1 / 1.6, 2) rtol = 0.02
+    # ODE models: solver tolerances of at most 1e-8, other models keep their options
+    @test NoLimits._louis_ode_kwargs(fx_ode_dm(), (; reltol = 1.0e-10)) == (; reltol = 1.0e-10, abstol = 1.0e-8)
+    @test NoLimits._louis_ode_kwargs(_UQ_RE_DM, NamedTuple()) == NamedTuple()
 end
 
 @testset "Louis information for SAEM/MCEM (#441)" begin
@@ -1091,13 +1108,13 @@ end
     A_fake = ForwardDiff.hessian(negll, x)
     segs = cat((A_fake .* (1 + 0.9 * (-1)^j) for j in 1:10)...; dims = 3)
     rp = NoLimits.get_result(r_pen)
-    lou_f = merge(NoLimits.get_notes(r_pen).louis, (; A = A_fake, A_segments = segs))
-    r_fake = NoLimits.FitResult(
+    with_louis(lou) = NoLimits.FitResult(
         NoLimits.get_method(r_pen),
-        NoLimits.MCEMResult(rp.solution, rp.objective, rp.iterations, rp.raw, merge(NoLimits.get_notes(r_pen), (; louis = lou_f)), rp.eb_modes),
+        NoLimits.MCEMResult(rp.solution, rp.objective, rp.iterations, rp.raw, merge(NoLimits.get_notes(r_pen), (; louis = lou)), rp.eb_modes),
         NoLimits.get_summary(r_pen), NoLimits.get_diagnostics(r_pen), NoLimits.get_data_model(r_pen),
         NoLimits.get_fit_args(r_pen), NoLimits.get_fit_kwargs(r_pen)
     )
+    r_fake = with_louis(merge(NoLimits.get_notes(r_pen).louis, (; A = A_fake, A_segments = segs)))
     u_fake = @test_logs (:warn, r"marginal Hessian is not positive definite at the estimate, so Wald UQ keeps the Louis information") match_mode = :any compute_uq(r_fake; penalty = NamedTuple(), serialization = ser)
     @test get_uq_diagnostics(u_fake).approximation_method == :louis
     @test maximum(get_uq_diagnostics(u_fake).louis_se_mc_rel) > NoLimits._LOUIS_MC_RTOL
@@ -1105,6 +1122,37 @@ end
     us_fake = compute_uq(r_fake; vcov = :sandwich, penalty = NamedTuple(), serialization = ser)
     @test get_uq_diagnostics(us_fake).approximation_method == :louis
     @test isempty(get_uq_diagnostics(us_fake).indefinite_parameters) && all(isfinite, se(us_fake))
+
+    # SEs 21 % too small with an estimated error of 7 %: the Laplace curvature computed in the
+    # fit rejects them; correct SEs with the same error estimate are kept (#584)
+    P_pen = Diagonal([2λ, 0.0, 0.0])
+    lou_pen = NoLimits.get_notes(r_pen).louis
+    lmap_pen = NoLimits._LouisThetaMap(getaxes(θt), Tf(get_params(r_pen; scale = :untransformed)), getaxes(θt), [:a, :σ, :ω], Ti)
+    for (f, meth) in ((1.6, :focei), (1.0, :louis))
+        lou_c = NoLimits._louis_curvature(
+            NoLimits._louis_note(
+                f .* H_pen .- P_pen, lou_pen.B, lou_pen.coords, 500, :ok;
+                A_segments = cat((f * (1 + 0.42 * (-1)^j) .* H_pen .- P_pen for j in 1:10)...; dims = 3)
+            ), dm, lmap_pen, x_pen;
+            constants_re = NamedTuple(), penalty = (; a = λ), extra_objective = nothing,
+            ode_args = (), ode_kwargs = NamedTuple(), serialization = ser
+        )
+        @test lou_c.curvature.k == 1:3
+        @test lou_c.curvature.q ≈ fill(1 / f, 3) rtol = 0.02
+        r_c = with_louis(lou_c)
+        u_c = if meth === :focei
+            @test_logs (:warn, r"differ from the curvature of the Laplace marginal likelihood by more than 15 %.*uses the FOCEI/Laplace marginal Hessian instead") match_mode = :any compute_uq(r_c; serialization = ser)
+        else
+            compute_uq(r_c; serialization = ser)
+        end
+        @test get_uq_diagnostics(u_c).approximation_method == meth
+        @test se(u_c) ≈ sqrt.(diag(inv(H_pen))) rtol = 1.0e-3
+        meth === :focei || continue
+        # not applied to another matrix than the checked one, nor to fits saved without it
+        @test get_uq_diagnostics(compute_uq(r_c; penalty = (; a = 2λ), serialization = ser)).approximation_method == :louis
+        r_old = with_louis(Base.structdiff(lou_c, (; curvature = nothing)))
+        @test get_uq_diagnostics(compute_uq(r_old; serialization = ser)).approximation_method == :louis
+    end
 
     # An estimate with ω far below its optimum (#602): the fit stored no Louis information and
     # the marginal Hessian is indefinite. ω and the correlated σ get NaN, a stays finite, for

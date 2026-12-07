@@ -709,8 +709,10 @@ that `Laplace`/`FOCEI`/`GHQuadrature` maximize.
   `anneal_to_fixed`.
   `get_notes(res).louis` also stores a batch-means estimate of the Monte Carlo error of
   the Louis standard errors under `:posterior` (`se_mc`, `se_mc_rel`); when a relative error
-  exceeds 10 %, `compute_uq` warns and falls back to the marginal Hessian. The error is large
-  for the SD of a random effect with few levels.
+  exceeds 10 %, `compute_uq` warns and falls back to the marginal Hessian. Standard errors
+  with an estimated error of 5 to 10 % are compared with the curvature of the Laplace
+  marginal likelihood (`curvature`); a difference above 15 % has the same effect. The error
+  is large for the SD of a random effect with few levels.
 - `louis_draws::Int = 500`: E-step iterations of the `:posterior` phase.
 """
 struct SAEM{O, K, A, SO, L, U} <: FittingMethod
@@ -5383,7 +5385,12 @@ function _fit_model(
             last_chain_params, effective_n_chains, serialization,
             method.saem.louis_draws, length(diag.Q_hist)
         )
-        _louis_finish(louis_st, dm, batch_infos, louis_coords; check = louis_check)
+        _louis_curvature(
+            _louis_finish(louis_st, dm, batch_infos, louis_coords; check = louis_check),
+            dm, louis_st.map, Vector{Float64}(collect(θ_hat_t[louis_names]));
+            constants_re = fixed_maps, penalty = penalty, extra_objective = extra_objective,
+            ode_args = ode_args, ode_kwargs = ode_kwargs, serialization = serialization
+        )
     else
         _louis_finish(louis_st, dm, batch_infos, louis_coords; min_n = _LOUIS_MIN_ITERS, check = louis_check)
     end

@@ -866,13 +866,7 @@ function _compute_uq_wald_re(
     if A !== nothing
         # deterministic terms of the Wald objective (no priors there)
         if use_penalty || extra_use !== nothing
-            A = A .+ ForwardDiff.hessian(
-                x -> begin
-                    θu = _θu_from_active(x)
-                    (use_penalty ? _penalty_value(θu, penalty_use) : zero(eltype(x))) +
-                        (extra_use === nothing ? zero(eltype(x)) : extra_use(θu))
-                end, xhat_active
-            )
+            A = A .+ _louis_offset(_θu_from_active, xhat_active, penalty_use, extra_use)
         end
         all(isfinite, A) ||
             error("Wald covariance unavailable: the stored Louis information is not finite.")
@@ -883,8 +877,8 @@ function _compute_uq_wald_re(
             A = nothing
         end
     end
-    # Louis information rejected only for its Monte Carlo error: used again below when the
-    # marginal Hessian is not positive definite (#584)
+    # Louis information rejected for its Monte Carlo error or by the curvature check: used again
+    # below when the marginal Hessian is not positive definite (#584)
     lou_mc = nothing
     if A !== nothing
         # Monte Carlo error of the SEs of the matrix inverted here (segments shifted by the same
@@ -898,6 +892,12 @@ function _compute_uq_wald_re(
             lst = join(["$(active_names[k]) $(round(100 * mc_rel[k]; digits = 1)) %" for k in big], ", ")
             lou_mc = (; A = A, mc_rel = mc_rel, msg = "Louis standard errors carry an estimated relative Monte Carlo error above $(round(Int, 100 * _LOUIS_MC_RTOL)) % ($lst)")
             A = nothing
+        elseif mc !== nothing
+            off = _louis_curvature_rejects(lou, mc.V)
+            if !isempty(off)
+                lou_mc = (; A = A, mc_rel = mc_rel, msg = "Louis standard errors differ from the curvature of the Laplace marginal likelihood by more than $(round(Int, 100 * _LOUIS_CURVATURE_TOL)) % ($(join(active_names[off], ", "))), which points to Monte Carlo error")
+                A = nothing
+            end
         end
     end
     function louis_result(A, mc_rel)

@@ -261,6 +261,14 @@ end
         fx_re_dm(), NoLimits.SAEM(; louis_draws = 50, maxiters = 40, progress = false);
         serialization = _SER, rng = Random.Xoshiro(0)
     )
+    # this fit needs no curvature check (#584): store one
+    r = NoLimits.get_result(res)
+    notes = merge(NoLimits.get_notes(res), (; louis = merge(NoLimits.get_notes(res).louis, (; curvature = (; k = [1], D = [1.0; 0.0; 0.0;;], q = [0.9])))))
+    res = NoLimits.FitResult(
+        NoLimits.get_method(res), NoLimits.SAEMResult(r.solution, r.objective, r.iterations, r.raw, notes, r.eb_modes),
+        NoLimits.get_summary(res), NoLimits.get_diagnostics(res), NoLimits.get_data_model(res),
+        NoLimits.get_fit_args(res), NoLimits.get_fit_kwargs(res)
+    )
     path = tempname() * ".jld2"
     save_fit(path, res)
     res2 = load_fit(path; dm = fx_re_dm())
@@ -270,6 +278,7 @@ end
     @test l2.B == l1.B
     @test l2.coords == l1.coords
     @test l2.A_segments == l1.A_segments && l2.se_mc_rel == l1.se_mc_rel
+    @test l2.curvature == l1.curvature
 end
 
 @testset "Serialization Pooled" begin

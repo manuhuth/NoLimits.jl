@@ -338,8 +338,10 @@ marginal likelihood that `Laplace`/`FOCEI`/`GHQuadrature` maximize.
   identical for every value. No information is stored under `MiniBatch`.
   `get_notes(res).louis` also stores a batch-means estimate of the Monte Carlo error of
   the Louis standard errors (`se_mc`, `se_mc_rel`); when a relative error exceeds 10 %,
-  `compute_uq` warns and falls back to the marginal Hessian. The error is large for the SD
-  of a random effect with few levels.
+  `compute_uq` warns and falls back to the marginal Hessian. Standard errors with an
+  estimated error of 5 to 10 % are compared with the curvature of the Laplace marginal
+  likelihood (`curvature`); a difference above 15 % has the same effect. The error is large
+  for the SD of a random effect with few levels.
 - `louis_draws::Int = 500`: draws per batch for `louis = :posterior`.
 """
 struct MCEM{O, K, A, ES, EO, EB, ER, L, U, US, RV, RC, RM} <: FittingMethod
@@ -2422,9 +2424,14 @@ function _fit_model(
             bi -> eachcol(smp_l[bi]), bi -> ws_l === nothing ? nothing : ws_l[bi],
             serialization
         )
-        _louis_finish(
+        louis_fin = _louis_finish(
             louis_st, dm, batch_infos, _flat_names_for_free(fe, free_names);
             check = isempty(keys(penalty)) && extra_objective === nothing
+        )
+        _louis_curvature(
+            louis_fin, dm, louis_st.map, Vector{Float64}(collect(θ_hat_t[free_names]));
+            constants_re = constants_re, penalty = penalty, extra_objective = extra_objective,
+            ode_args = ode_args, ode_kwargs = ode_kwargs, serialization = serialization
         )
     end
 

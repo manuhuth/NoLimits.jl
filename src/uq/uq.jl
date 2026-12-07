@@ -74,10 +74,11 @@ Four backends are supported:
   that information instead, unless `re_approx`, `re_approx_method`, `constants` or
   `constants_re` is passed; the diagnostics then report `approximation_method = :louis`
   and the estimated relative Monte Carlo error of each standard error (`louis_se_mc_rel`).
-  When the stored information is not positive definite, is ill-conditioned, or one of these
-  relative errors exceeds 10 %, `compute_uq` warns and uses the marginal Hessian of the
-  `:auto` approximation instead (for a Monte Carlo error only when that Hessian is positive
-  definite at the estimate).
+  When the stored information is not positive definite, is ill-conditioned, one of these
+  relative errors exceeds 10 %, or a standard error with an estimated error of 5 to 10 %
+  disagrees with the Laplace curvature stored by the fit by more than 15 %, `compute_uq`
+  warns and uses the marginal Hessian of the `:auto` approximation instead (in the last two
+  cases only when that Hessian is positive definite at the estimate).
 - `re_approx_method`: a `Laplace` or `FOCEI` instance used for the RE approximation, or `nothing`.
 - `level::Real = 0.95`: nominal coverage level for the intervals.
 - `pseudo_inverse::Bool = false`: use the Moore-Penrose pseudo-inverse for singular
