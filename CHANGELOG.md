@@ -298,8 +298,10 @@ This release changes the plotting API without deprecation paths:
     forms and in `empirical_bayes_covariance`.
 - Method-developer API (#591): the batch forms of `laplace_marginal` and
   `empirical_bayes_covariance`, `empirical_bayes`, the `FitContext` forms of
-  `laplace_marginal` and `ghq_marginal`, and the value of `mcem_q_objective_and_gradient`
-  infer concrete return types.
+  `laplace_marginal` and `ghq_marginal`, and the value of
+  `mcem_q_objective_and_gradient` infer concrete types. Its gradient infers as
+  `ComponentVector{Float64, Vector{Float64}}`; the axes depend on the run-time value of
+  `free_names` and are not inferred.
 - Method-developer API, simplex-valued random effects (`MvLogitNormal`, `Dirichlet`) with
   `d + 1` components (#509): the batch-level primitives refer to the `d`
   additive-log-ratio coordinates `u`, and the batch vector `b` is still passed on the

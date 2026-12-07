@@ -1757,68 +1757,48 @@ end
     return isfinite(q) ? q : oftype(q, -Inf)
 end
 
-# Free-subset reconstruction: differentiate only `free_names`, freezing the
+# Free-subset reconstruction: differentiate only the coordinates `free_idx`, freezing the
 # complement at the template — the M-step's per-part reparametrization.
-struct _MCEMFreeObjNatural{F, T, A, AF}
+struct _MCEMFreeObj{F, I, T, A}
     f::F
+    to_natural::I
     tmpl::T
     axs_full::A
-    free_names::Vector{Symbol}
-    axs_free::AF
+    free_idx::Vector{Int}
 end
-@inline function (o::_MCEMFreeObjNatural)(x)
-    θ_free = ComponentArray(x, o.axs_free)
-    θ_full = ComponentArray(eltype(x).(o.tmpl), o.axs_full)
-    for name in o.free_names
-        setproperty!(θ_full, name, getproperty(θ_free, name))
-    end
-    return o.f(θ_full)
-end
+@inline (o::_MCEMFreeObj)(x) =
+    o.f(o.to_natural(_merge_free_into_full(o.tmpl, o.free_idx, x, o.axs_full)))
 
-struct _MCEMFreeObjTransformed{F, I, T, A, AF}
-    f::F
-    inv_transform::I
-    tmpl::T
-    axs_full::A
-    free_names::Vector{Symbol}
-    axs_free::AF
-end
-@inline function (o::_MCEMFreeObjTransformed)(x)
-    θt_free = ComponentArray(x, o.axs_free)
-    θt_full = ComponentArray(eltype(x).(o.tmpl), o.axs_full)
-    for name in o.free_names
-        setproperty!(θt_full, name, getproperty(θt_free, name))
-    end
-    return o.f(o.inv_transform(θt_full))
+# Value and gradient over the coordinates `free_idx` of `θ_at` (θ at the working scale).
+function _mcem_free_sweep(f::F, to_natural::I, θ_at::ComponentArray, free_idx::Vector{Int}) where {F, I}
+    T = eltype(θ_at)
+    tmpl = collect(ComponentArrays.getdata(θ_at))
+    x0 = tmpl[free_idx]
+    g = _MCEMFreeObj(f, to_natural, tmpl, getaxes(θ_at), free_idx)
+    res = ForwardDiff.gradient!(_DiffResults.GradientResult(x0), g, x0)
+    return (_DiffResults.value(res)::T, _DiffResults.gradient(res)::Vector{T})
 end
 
 # Single DiffResults sweep of `qf(θ_u)` over the `free_names` subset (mirror of
 # `_dev_sweep`, but freezing the complement at `θ`). Returns (Q, gradient on free axes).
+# The names are run-time values, so they enter only the gradient's axes: the sweep itself
+# works on positions and infers.
 function _mcem_dev_sweep(qf, dm::DataModel, θ::ComponentArray, free_names::Vector{Symbol}, scale::Symbol)
     scale = _dev_check_scale(scale)
     fe = get_fixed(get_model(dm))
     θ_re = symmetrize_psd_parameters(θ, fe)
     T = eltype(θ_re)
-    if scale === :untransformed
-        tmpl = collect(ComponentArrays.getdata(θ_re))
-        axs_full = getaxes(θ_re)
-        θ_free = ComponentArray(NamedTuple{Tuple(free_names)}(Tuple(getproperty(θ_re, n) for n in free_names)))
-        isempty(free_names) && return (convert(T, qf(θ_re))::T, θ_free)
-        axs_free = getaxes(θ_free)
-        x0 = collect(ComponentArrays.getdata(θ_free))
-        g = _MCEMFreeObjNatural(qf, tmpl, axs_full, free_names, axs_free)
+    θ_at = scale === :untransformed ? θ_re : get_transform(fe)(θ_re)
+    pos = ComponentArray(collect(1:length(θ_at)), getaxes(θ_at))
+    free = ComponentArray(NamedTuple{Tuple(free_names)}(Tuple(getproperty(pos, n) for n in free_names)))
+    Q, grad = if isempty(free_names)
+        (convert(T, qf(θ_re))::T, T[])
     else
-        θt_full = get_transform(fe)(θ_re)
-        tmpl = collect(ComponentArrays.getdata(θt_full))
-        axs_full = getaxes(θt_full)
-        θt_free = ComponentArray(NamedTuple{Tuple(free_names)}(Tuple(getproperty(θt_full, n) for n in free_names)))
-        isempty(free_names) && return (convert(T, qf(θ_re))::T, θt_free)
-        axs_free = getaxes(θt_free)
-        x0 = collect(ComponentArrays.getdata(θt_free))
-        g = _MCEMFreeObjTransformed(qf, get_inverse_transform(fe), tmpl, axs_full, free_names, axs_free)
+        free_idx = ComponentArrays.getdata(free)::Vector{Int}
+        scale === :untransformed ? _mcem_free_sweep(qf, identity, θ_at, free_idx) :
+            _mcem_free_sweep(qf, get_inverse_transform(fe), θ_at, free_idx)
     end
-    res = ForwardDiff.gradient!(_DiffResults.GradientResult(x0), g, x0)
-    return (_DiffResults.value(res)::T, ComponentArray(_DiffResults.gradient(res)::Vector{T}, axs_free))
+    return (Q::T, ComponentArray(grad::Vector{T}, getaxes(free))::ComponentVector{T, Vector{T}})
 end
 
 """
