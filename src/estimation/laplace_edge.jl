@@ -18,7 +18,8 @@
 # jumps by 2/s there, which the Gaussian expansion ignores. Within 8.3 SD of the mode the
 # integral is split at μ into one half-line per side, each integrated under the expansion
 # of its own smooth branch (log f + |b_j - μ|/s ∓ (b_j - μ)/s) at the mode: the same tilted
-# half-line terms, combined by log-sum-exp. A mode held at μ (`act`) is set to μ exactly; it
+# half-line terms, combined by log-sum-exp. The pieces of a truncated Laplace with μ inside
+# its support end at the support edges (#607). A mode held at μ (`act`) is set to μ exactly; it
 # moves with μ in the gradient, as a mode held on an edge moves with the edge. Coordinate
 # entries: side `sg` -1/+1 for an edge, 0 for the kink location and 2 for 1/s.
 
@@ -72,12 +73,16 @@ function _edge_foreach_coord(f::F, dm::DataModel, info::REBatchInfo, dists) wher
     return nothing
 end
 
-# A mode on an edge is held one float inside the support: ForwardDiff orders Duals by value,
-# then partials, so at the exact edge a seed that points outward leaves the support.
-_edge_inside(e, s::Int) = s == -1 ? nextfloat(e) : prevfloat(e)
+# A mode on an edge is held just inside the support: ForwardDiff orders Duals by value, then
+# partials, so at the exact edge a seed that points outward leaves the support. One float,
+# but at least 1e-50: at an edge at 0 the partials of (k - 1) log(x), k = 1, divide by powers
+# of x (up to x⁴ in outer Hessians), which underflow at nextfloat(0.0) and give NaN (#601).
+const _EDGE_MIN_OFFSET = 1.0e-50
+_edge_inside(e, s::Int) =
+    s == -1 ? max(nextfloat(e), e + _EDGE_MIN_OFFSET) : min(prevfloat(e), e - _EDGE_MIN_OFFSET)
 
 # (lo, hi) support edges per coordinate of b, or `nothing` when no coordinate has one. With
-# `pin` the values a mode is held at (`_edge_inside`), only for edges of finite log density.
+# `pin` the values a mode is held at (`_edge_held`), only for edges of finite log density.
 function _edge_bounds(dm::DataModel, info::REBatchInfo, tctx; pin::Bool = false)
     tctx === nothing && return nothing
     nb = get_n_b(info)
@@ -86,8 +91,8 @@ function _edge_bounds(dm::DataModel, info::REBatchInfo, tctx; pin::Bool = false)
     _edge_foreach_coord(dm, info, tctx.dists) do j, _, d
         l, h = _edge_support(d)
         if pin
-            l = isfinite(l) && _edge_density_finite(d, l) ? _edge_inside(l, -1) : -Inf
-            h = isfinite(h) && _edge_density_finite(d, h) ? _edge_inside(h, 1) : Inf
+            l = isfinite(l) && _edge_density_finite(d, l) ? _edge_held(d, l, -1) : -Inf
+            h = isfinite(h) && _edge_density_finite(d, h) ? _edge_held(d, h, 1) : Inf
         end
         (isfinite(l) || isfinite(h)) || return nothing
         if isempty(lo)
@@ -114,25 +119,48 @@ function _edge_coords(dm::DataModel, info::REBatchInfo, θ::ComponentArray, b, c
     act = Bool[]
     _edge_foreach_coord(dm, info, tctx.dists) do j, _, d
         bj = Float64(_laplace_value(b[j]))
-        if d isa Distributions.Laplace
-            μ = Float64(_laplace_value(Distributions.location(d)))
-            held = abs(bj - μ) <= _RE_KINK_TOL * max(1.0, abs(μ))
+        l, h = _edge_support(d)
+        μ = _split_kink(d)
+        if μ !== nothing
             append!(js, (j, j))
             append!(sg, (0, 2))
-            append!(act, (held, false))
-            return nothing
+            # at most one held entry per coordinate: a mode on an edge is held there
+            append!(act, (_at_re_kink(bj, μ) && bj != _edge_inside(l, -1) && bj != _edge_inside(h, 1), false))
         end
-        l, h = _edge_support(d)
         for (e, s) in ((l, -1), (h, 1))
             (isfinite(e) && _edge_density_finite(d, e)) || continue
             push!(js, j)
             push!(sg, s)
-            push!(act, bj == _edge_inside(e, s))
+            push!(act, bj == _edge_held(d, e, s))
         end
         return nothing
     end
     return isempty(js) ? nothing : (js, sg, act)
 end
+
+# Location of the kink at which the integral over a coordinate with distribution d is split
+# (Float64), or nothing.
+_split_kink(d) = nothing
+_split_kink(d::Distributions.Laplace) = Float64(_laplace_value(Distributions.location(d)))
+function _split_kink(d::Truncated{<:Distributions.Laplace})
+    μ = _split_kink(d.untruncated)
+    return _kink_inside(μ, _edge_support(d)...) ? μ : nothing
+end
+# A kink inside the support (l, h) leaves room for the values held at it and at the edges; one
+# within two floats of an edge counts as lying on the edge.
+_kink_inside(μ, l, h) = _edge_inside(l, -1) < μ && _kink_up(μ) < _edge_inside(h, 1)
+
+# Value at which a mode on the edge e (side s) of d is held: one float inside, and for a kink
+# that counts as lying on the edge on the side of the kink that has the mass.
+_edge_held(d, e, s::Int) = _edge_inside(e, s)
+function _edge_held(d::Truncated{<:Distributions.Laplace}, e, s::Int)
+    v = _edge_inside(e, s)
+    μ = Float64(_laplace_value(Distributions.location(d.untruncated)))
+    s == -1 && return v == μ ? _kink_up(μ) : v
+    return μ <= v <= _kink_up(μ) ? prevfloat(μ) : v
+end
+_kink_laplace(d::Distributions.Laplace) = d
+_kink_laplace(d::Truncated) = d.untruncated
 
 # A held kink coordinate sits one ulp above the location μ: at x = μ exactly, nested
 # ForwardDiff passes take different sides of |x - μ| in the value and in its θ-partials, so
@@ -283,10 +311,13 @@ function _edge_logrect(a1, b1, β1, a2, b2, β2, ρ)
     # β't <= 0 on the box, so the 2-D integrand is at most exp(min(-t1²/2, β1 t1))
     βv = abs(_laplace_value(β1))
     T = βv > 0 ? min(sqrt(2 * _EDGE_RECT_K), _EDGE_RECT_K / βv) : sqrt(2 * _EDGE_RECT_K)
-    lo = _laplace_value(a1) > -T ? a1 : oftype(a1, -T)
-    hi = _laplace_value(b1) < T ? b1 : oftype(b1, T)
+    # counted from the point of [a1, b1] next to 0: the far piece of a kink excludes 0
+    lT, hT = min(_laplace_value(b1), 0.0) - T, max(_laplace_value(a1), 0.0) + T
+    lo = _laplace_value(a1) > lT ? a1 : oftype(a1, lT)
+    hi = _laplace_value(b1) < hT ? b1 : oftype(b1, hT)
     f0 = _EdgeRectOuter(β1 + ρ * β2, ρ, s, a2, b2, s * β2, 0.0)
-    f = _EdgeRectOuter(f0.γ, ρ, s, a2, b2, f0.β2s, _laplace_value(f0(zero(ρ))))
+    t0 = oftype(ρ, clamp(0.0, _laplace_value(lo), _laplace_value(hi)))
+    f = _EdgeRectOuter(f0.γ, ρ, s, a2, b2, f0.β2s, _laplace_value(f0(t0)))
     # split where the inner bounds cross the conditional mean (with and without tilt); the
     # inner term changes over a width s/|ρ| there, so grade the pieces geometrically around
     # these points (a sharp step next to a long piece is invisible to its nodes)
@@ -339,22 +370,26 @@ function _edge_corr_chol(g, C, b, e, coords, ::Type{T}) where {T}
     lo = fill(convert(T, -Inf), nc)
     hi = fill(convert(T, Inf), nc)
     β = zeros(T, nc)
-    pcs = Vector{Union{Nothing, NTuple{2, NTuple{4, T}}}}(nothing, nc)
+    pcs = Vector{Union{Nothing, Vector{NTuple{4, T}}}}(nothing, nc)
     for m in eachindex(js)
         sg[m] == 2 && continue
         i = findfirst(==(js[m]), cs)
         j = js[m]
-        if sg[m] == 0
-            pcs[i] = _edge_kink_pieces(g, b, e, coords, m, σ[i], T)
-            continue
-        end
+        sg[m] == 0 && continue
         t = (e[m] - b[j]) / σ[i]
         sg[m] == -1 ? (lo[i] = t) : (hi[i] = t)
-        act[m] && (β[i] = sg[m] * max(sg[m] * g[j], zero(T)) * σ[i])
+        act[m] || continue
+        # a kink next to the edge can hold the mode there against an inward slope
+        β[i] = _edge_kink_entry(coords, j) === nothing ? sg[m] * max(sg[m] * g[j], zero(T)) * σ[i] : g[j] * σ[i]
+    end
+    for m in eachindex(js)
+        sg[m] == 0 || continue
+        i = findfirst(==(js[m]), cs)
+        pcs[i] = _edge_kink_pieces(g, b, e, coords, m, σ[i], lo[i], hi[i], β[i], T)
     end
     pieces(i) = pcs[i] === nothing ? ((lo[i], hi[i], β[i], zero(T)),) : pcs[i]
     near = [
-        i for i in 1:nc if pcs[i] === nothing ? _edge_near(lo[i], hi[i]) :
+        i for i in 1:nc if _edge_near(lo[i], hi[i]) || pcs[i] !== nothing &&
             (act[_edge_kink_entry(coords, cs[i])] || abs(_laplace_value(pcs[i][1][1])) <= _EDGE_FAR_Z)
     ]
     if length(near) == 2
@@ -375,24 +410,34 @@ end
 
 _edge_kink_entry(coords, j) = findfirst(m -> coords[1][m] == j && coords[2][m] == 0, eachindex(coords[1]))
 
-# The two half-lines of a Laplace kink coordinate (entry `m`, location e[m] = μ, 1/s in the
+# The two pieces of a Laplace kink coordinate (entry `m`, location e[m] = μ, 1/s in the
 # entry `sg` 2 of the same coordinate), as (lo, hi, tilt, log offset) in units of σ: branch
-# ± of log f, -(b_j - μ)/s on the upper and +(b_j - μ)/s on the lower half-line, expanded at
-# the mode. Held mode (x = b_j - μ = 0, `_kink_up`): slopes g_s ∓ 1/s from the kink-free
-# slope g_s = g_j + 1/s. Otherwise the mode is a stationary point of its own branch (slope 0) and
-# the other branch lies 2|x|/s above it at the mode with slope ±2/s.
-function _edge_kink_pieces(g, b, e, coords, m, σ, ::Type{T}) where {T}
+# ± of log f, -(b_j - μ)/s above and +(b_j - μ)/s below μ, expanded at the mode. They end at
+# the support bounds `lo`, `hi` of a truncated Laplace, with the tilt `βe` of a mode held on
+# one of them added (±Inf and 0 otherwise). Held mode (x = b_j - μ = 0, `_kink_up`): slopes
+# g_s ∓ 1/s from the kink-free slope g_s = g_j + 1/s. Otherwise the mode is a stationary point
+# of its own branch (slope 0) and the other branch lies 2|x|/s above it at the mode with slope
+# ±2/s.
+function _edge_kink_pieces(g, b, e, coords, m, σ, lo, hi, βe, ::Type{T}) where {T}
     js, sg, act = coords
     j = js[m]
     r = e[findfirst(k -> js[k] == j && sg[k] == 2, eachindex(js))]
     x = b[j] - e[m]
     gs = act[m] ? g[j] + r : (x >= 0 ? r : -r)
     t = -x / σ
-    inf = convert(T, Inf)
-    up = (convert(T, t), inf, convert(T, (gs - r) * σ), convert(T, (abs(x) - x) * r))
-    dn = (-inf, convert(T, t), convert(T, (gs + r) * σ), convert(T, (abs(x) + x) * r))
-    return (up, dn)
+    up = (convert(T, t), hi, convert(T, (gs - r) * σ + βe), convert(T, (abs(x) - x) * r))
+    dn = (lo, convert(T, t), convert(T, (gs + r) * σ + βe), convert(T, (abs(x) + x) * r))
+    _kink_gap(lo, t) && return [(lo, up[2:4]...)]
+    _kink_gap(t, hi) && return [(dn[1], hi, dn[3:4]...)]
+    return [up, dn]
 end
+
+# A piece [a, b] between a kink and a support edge that is at most this long (posterior SD)
+# is joined to the other piece, whose branch differs from its own there by at most 2(b - a)
+# times the slope 1/s. Far from the mode its length can round to 0, where the partials of the
+# log integral are NaN.
+const _KINK_GAP = 1.0e-12
+_kink_gap(a, b) = _laplace_value(b) - _laplace_value(a) <= _KINK_GAP
 
 # No active coordinate and every edge farther than `_EDGE_FAR_Z` standard deviations: the
 # one-sided term is exactly zero.
@@ -465,7 +510,7 @@ function _edge_values(dm::DataModel, info::REBatchInfo, θ::ComponentArray, cach
         for m in eachindex(js)
             js[m] == j || continue
             out[m] = sg[m] == -1 ? minimum(d) : sg[m] == 1 ? maximum(d) :
-                sg[m] == 0 ? Distributions.location(d) : inv(scale(d))
+                sg[m] == 0 ? Distributions.location(_kink_laplace(d)) : inv(scale(_kink_laplace(d)))
         end
         return nothing
     end
@@ -670,14 +715,21 @@ end
 # interior solve, pushed toward one) start active and are set to the edge; a free coordinate that reaches
 # an edge becomes active, an active one whose slope points inward is released. Returns
 # (b, logf, g_norm) with g_norm the gradient norm over the free coordinates, or `nothing`
-# when the iteration fails.
-function _edge_pin(f::F, b0, g0, lo, hi, gtol::Float64; maxiters::Int = 50, gnorm = nothing) where {F}
+# when the iteration fails. `kinks` (`_edge_kinks`): a step across a kink stops there, and the
+# coordinate is held while the slopes on its two sides have opposite signs.
+function _edge_pin(
+        f::F, b0, g0, lo, hi, gtol::Float64; maxiters::Int = 50, gnorm = nothing, kinks = nothing
+    ) where {F}
     nb = length(b0)
     b = Float64[clamp(_laplace_value(b0[j]), lo[j], hi[j]) for j in 1:nb]
-    act = zeros(Int, nb)   # 2: fixed (lo == hi, a Laplace kink)
+    act = zeros(Int, nb)   # 2: fixed (lo == hi, a Laplace kink), 3: held at a kink of `kinks`
+    μ, drop = kinks === nothing ? (fill(NaN, nb), zeros(nb)) : kinks
     for j in 1:nb
         if lo[j] == hi[j]
             act[j] = 2
+        elseif _at_re_kink(b[j], μ[j]) && b[j] != lo[j] && b[j] != hi[j]
+            act[j] = 3
+            b[j] = μ[j]
         elseif b[j] == lo[j] || (g0 !== nothing && isfinite(lo[j]) && g0[j] < -gtol)
             act[j] = -1
             b[j] = lo[j]
@@ -686,7 +738,7 @@ function _edge_pin(f::F, b0, g0, lo, hi, gtol::Float64; maxiters::Int = 50, gnor
             b[j] = hi[j]
         end
     end
-    any(!=(0), act) || return nothing
+    (any(!=(0), act) || kinks !== nothing) || return nothing
     tight = min(gtol, 1.0e-8)
     rc = ForwardDiff.DiffResults.HessianResult(b)
     cfg = _logfb_hess_cfg(f, rc, b)
@@ -700,6 +752,10 @@ function _edge_pin(f::F, b0, g0, lo, hi, gtol::Float64; maxiters::Int = 50, gnor
         for j in 1:nb
             (act[j] == -1 && g[j] > 0) && (act[j] = 0)
             (act[j] == 1 && g[j] < 0) && (act[j] = 0)
+            if act[j] == 3 && !(-drop[j] <= g[j] <= 0)   # g: slope on the upper side
+                act[j] = 0
+                g[j] < 0 && (g[j] += drop[j]; b[j] = prevfloat(μ[j], 2))
+            end
         end
         free = findall(==(0), act)
         (isempty(free) || maximum(abs, view(g, free)) <= tight) && break
@@ -718,7 +774,9 @@ function _edge_pin(f::F, b0, g0, lo, hi, gtol::Float64; maxiters::Int = 50, gnor
             clamped = false
             for (i, j) in enumerate(free)
                 b_try[j] = clamp(b[j] + α * Δ[i], lo[j], hi[j])
-                clamped |= b_try[j] == lo[j] || b_try[j] == hi[j]
+                # a step can also end on the location itself, one float below μ
+                (b[j] < μ[j] <= nextfloat(b_try[j]) || b_try[j] < μ[j] < b[j]) && (b_try[j] = μ[j])
+                clamped |= b_try[j] == lo[j] || b_try[j] == hi[j] || b_try[j] == μ[j]
                 pred += g[j] * (b_try[j] - b[j])
             end
             b_try == b && break
@@ -734,6 +792,7 @@ function _edge_pin(f::F, b0, g0, lo, hi, gtol::Float64; maxiters::Int = 50, gnor
         for j in free
             b[j] == lo[j] && (act[j] = -1)
             b[j] == hi[j] && (act[j] = 1)
+            b[j] == μ[j] && (act[j] = 3)
         end
     end
     # the loop can end right after a step: test the returned point itself
@@ -742,6 +801,7 @@ function _edge_pin(f::F, b0, g0, lo, hi, gtol::Float64; maxiters::Int = 50, gnor
     (isfinite(fval) && all(isfinite, g)) || return nothing
     for j in 1:nb
         act[j] in (-1, 1) && (act[j] * g[j] >= 0 || return nothing)
+        act[j] == 3 && (-drop[j] <= g[j] <= 0 || return nothing)
     end
     free = findall(==(0), act)
     gn = maximum(abs, view(g, free); init = 0.0)
@@ -751,13 +811,40 @@ function _edge_pin(f::F, b0, g0, lo, hi, gtol::Float64; maxiters::Int = 50, gnor
     return (b = b, logf = fval, g_norm = gn)
 end
 
+# Split kinks of the batch per coordinate of b: locations (held values, `_kink_up`; NaN
+# without one) and slope drops, or `nothing`.
+function _edge_kinks(dm::DataModel, info::REBatchInfo, tctx)
+    μ = fill(NaN, get_n_b(info))
+    drop = zeros(length(μ))
+    _edge_foreach_coord(dm, info, tctx.dists) do j, _, d
+        m = _split_kink(d)
+        m === nothing && return nothing
+        μ[j] = _kink_up(m)
+        drop[j] = 2 / Float64(_laplace_value(scale(_kink_laplace(d))))
+        return nothing
+    end
+    return all(isnan, μ) ? nothing : (μ, drop)
+end
+
+# `_edge_pin` for a batch that can have kinks next to its edges: an edge on one coordinate
+# and a kink on another, or both on one (a truncated Laplace). Without a bounded kink
+# coordinate the smooth solve is tried first.
+function _edge_pin_kinks(f::F, b, g, lo, hi, gtol, kinks, gnorm) where {F}
+    bounded = kinks !== nothing && any(j -> !isnan(kinks[1][j]) && (isfinite(lo[j]) || isfinite(hi[j])), eachindex(lo))
+    if !bounded
+        r = _edge_pin(f, b, g, lo, hi, gtol; gnorm = gnorm)
+        (r !== nothing || kinks === nothing) && return r
+    end
+    return _edge_pin(f, b, g, lo, hi, gtol; gnorm = gnorm, kinks = kinks)
+end
+
 function _edge_store!(cache::_LaplaceCache, bi::Int, r)
     _laplace_store_bstar!(cache, bi, r.b)
     _laplace_store_mode_hess!(cache.hess_cache, bi, r.b, nothing, r.logf, nothing)
     return nothing
 end
 
-# A coordinate of b on its edge (or on the exact support edge, one float beyond), or within
+# A coordinate of b on its edge (or on the exact support edge, just beyond), or within
 # 1e-8 (relative) of it: an interior solve can stop there with the slope pointing out.
 function _edge_reached(b, bounds)
     lo, hi = bounds
@@ -780,9 +867,9 @@ function _edge_pin_warm!(
     (w !== nothing && length(w) == length(lo)) || return false
     _edge_reached(w, bounds) || return false
     f = _LaplaceLogfBatch(dm, info, θ_val, const_cache, ll_cache, tctx)
-    r = _edge_pin(
-        f, w, nothing, lo, hi, Float64(grad_tol);
-        gnorm = _EdgeKinkNorm(dm, info, θ_val, const_cache, ll_cache)
+    r = _edge_pin_kinks(
+        f, w, nothing, lo, hi, Float64(grad_tol), ll_cache.re_kink ? _edge_kinks(dm, info, tctx) : nothing,
+        _EdgeKinkNorm(dm, info, θ_val, const_cache, ll_cache)
     )
     r === nothing && return false
     _edge_store!(cache, bi, r)
@@ -802,9 +889,9 @@ function _edge_pin_solved(
     bc = Float64[clamp(_laplace_value(b[j]), lo[j], hi[j]) for j in eachindex(lo)]
     g = ForwardDiff.gradient(f, bc, _logfb_grad_cfg(f, bc), Val(false))
     all(isfinite, g) || return nothing
-    r = _edge_pin(
-        f, bc, g, lo, hi, Float64(grad_tol);
-        gnorm = _EdgeKinkNorm(dm, info, θ_val, const_cache, ll_cache)
+    r = _edge_pin_kinks(
+        f, bc, g, lo, hi, Float64(grad_tol), ll_cache.re_kink ? _edge_kinks(dm, info, tctx) : nothing,
+        _EdgeKinkNorm(dm, info, θ_val, const_cache, ll_cache)
     )
     r === nothing && return nothing
     r.logf >= logf_b - 1.0e-8 * (1 + abs(logf_b)) || return nothing
@@ -826,9 +913,9 @@ function _re_kink_snap(
     hi = bounds === nothing ? fill(Inf, nb) : copy(bounds[2])
     hit = false
     _edge_foreach_coord(dm, info, tctx.dists) do j, _, d
-        d isa Distributions.Laplace || return nothing
-        μ = Float64(_laplace_value(Distributions.location(d)))
-        if abs(Float64(_laplace_value(b[j])) - μ) <= _RE_KINK_TOL * max(1.0, abs(μ))
+        μ = _split_kink(d)
+        # a mode on a support edge next to the kink stays there
+        if μ !== nothing && _at_re_kink(b[j], μ) && _laplace_value(b[j]) != lo[j] && _laplace_value(b[j]) != hi[j]
             lo[j] = hi[j] = μ
             hit = true
         end
@@ -843,6 +930,26 @@ function _re_kink_snap(
     r === nothing && return nothing
     r.logf >= logf_b - 1.0e-8 * (1 + abs(logf_b)) || return nothing
     return r
+end
+
+# The two steps after an interior solve that ended at b: the constrained mode on a support
+# edge, then the mode at the kink of a Laplace random effect (#595). `nothing`: b stays.
+function _edge_kink_finish(
+        cache::_LaplaceCache, bi::Int, dm::DataModel, info::REBatchInfo, θ_val,
+        const_cache::REConstantsCache, ll_cache::_LLCache, tctx, bounds, b, logf_b, g_norm,
+        grad_tol
+    )
+    isfinite(logf_b) || return nothing
+    r = nothing
+    if bounds !== nothing && (g_norm > grad_tol || _edge_reached(b, bounds))
+        r = _edge_pin_solved(
+            cache, bi, dm, info, θ_val, const_cache, ll_cache, tctx, bounds, b, logf_b, grad_tol
+        )
+    end
+    ll_cache.re_kink || return r
+    bk, fk = r === nothing ? (b, logf_b) : (r.b, r.logf)
+    k = _re_kink_snap(dm, info, θ_val, const_cache, ll_cache, tctx, bounds, bk, fk, grad_tol)
+    return k === nothing ? r : k
 end
 
 # Gradient norm of a stored mode over the coordinates that are not held on an edge by an
@@ -904,7 +1011,7 @@ function _edge_report(
             for (e, s) in ((lo[j], -1), (hi[j], 1))
                 isfinite(e) || continue
                 out = s * g[j]
-                if _laplace_value(b[j]) == _edge_inside(e, s) && _edge_density_finite(d, e)
+                if _laplace_value(b[j]) == _edge_held(d, e, s) && _edge_density_finite(d, e)
                     out > 0 && (handled[re] = get(handled, re, 0) + 1)
                 elseif isfinite(out) && out > tol && _edge_close(b[j], e)
                     unhandled[re] = get(unhandled, re, 0) + 1
@@ -930,4 +1037,99 @@ function _edge_postfit(
     isempty(unhandled) && return false
     @warn "$(label): empirical Bayes modes are pushed against the support edge of the random effect(s) $(_edge_count_text(unhandled)) at the estimate, and the one-sided Laplace approximation could not be applied there (the log density is not finite at the edge, or the constrained mode was not found). The interior Laplace formula was used for these levels, which is biased at an edge. Use GHQuadrature or an unbounded reparameterisation (e.g. a Normal random effect on the log scale). The fit is marked as not converged."
     return true
+end
+
+# A density that behaves like |x - e|^κ, κ != 0, at a support edge e (Gamma, Weibull and Beta
+# with shape κ + 1) has no one-sided term: the interior formula is used, and its error grows
+# as κ goes to 0 (#609). A level is reported when the estimated error exceeds this many nats;
+# for κ >= 1 (shape 2 or more) the estimate stays below 0.082 at every distance.
+const _EDGE_POWER_TOL = 0.1
+
+# Log integrand in v = log(t), t = |x - e| / |b̂ - e|, relative to its value at the mode t = 1.
+struct _EdgePowerLogf
+    κ::Float64
+    c::Float64
+end
+(f::_EdgePowerLogf)(v) = (f.κ + 1) * v - f.κ * expm1(v) - f.c * expm1(v)^2 / 2
+
+# Laplace minus exact log integral over one coordinate with the power factor t^κ exact and the
+# rest of log f expanded to second order at the mode, z posterior SD from the edge (z2 = z²).
+function _edge_power_error(κ::Float64, z2::Float64)
+    f = _EdgePowerLogf(κ, max(z2 - κ, 0.0))
+    hi = 1.0
+    while f(hi) > -45 && hi < 100
+        hi += 1
+    end
+    pts = [-45 / (κ + 1), -5.0, 0.0, hi / 2, hi]
+    return log(2π / z2) / 2 - log(_edge_gk_integrate(f, pts, 1.0e-6))
+end
+
+# κ of the density of `d` at its edge e on side s, from two scales below the distance h of the
+# mode (but resolved in floating point next to e); NaN when the density is no power there.
+function _edge_exponent(d, e::Float64, s::Int, h::Float64)
+    κ(δ) = Float64(logpdf(d, e - 2 * s * δ) - logpdf(d, e - s * δ)) / log(2)
+    δ = max(1.0e-4 * h, 1.0e6 * eps(e))
+    κ1 = κ(δ)
+    return abs(κ1 - κ(δ / 10)) <= 0.01 ? κ1 : NaN
+end
+
+# Post-fit: individuals per RE with a level whose estimated error exceeds `_EDGE_POWER_TOL`.
+function _edge_power_report(
+        ebe_cache::_LaplaceCache, dm::DataModel, batch_infos, θu::ComponentArray,
+        const_cache, ll_cache, hmode::_HessMode
+    )
+    out = Dict{Symbol, Vector{Int}}()
+    (ebe_cache.edge && eltype(θu) <: AbstractFloat) || return out
+    llc = ll_cache isa AbstractVector ? ll_cache[1] : ll_cache
+    lc = get_laplace_cache(get_re_group_info(dm))
+    for (bi, info) in enumerate(batch_infos)
+        b = ebe_cache.bstar_cache.b_star[bi]
+        (get_n_b(info) == 0 || length(b) != get_n_b(info) || iszero(_batch_weight(dm, get_inds(info)))) && continue
+        tctx = _safe_theta_ctx(dm, info, θu, llc)
+        tctx === nothing && continue
+        hits = Tuple{Int, Symbol, Float64, Float64}[]   # coordinate, RE, κ, distance from the edge
+        _edge_foreach_coord(dm, info, tctx.dists) do j, re, d
+            for (e, s) in zip(_edge_support(d), (-1, 1))
+                h = s * (e - b[j])
+                (isfinite(e) && h > 0 && !_edge_density_finite(d, e)) || continue
+                κ = _edge_exponent(d, e, s, h)
+                -1 < κ < 1 && push!(hits, (j, re, κ, h))
+            end
+            return nothing
+        end
+        isempty(hits) && continue
+        P = try
+            _mode_negH(ebe_cache, bi, dm, info, θu, b, const_cache, llc, hmode, tctx)
+        catch err
+            _is_numeric_error(err) || rethrow(err)
+            continue
+        end
+        _edge_full_rank(-P) || continue
+        Σ = inv(cholesky(Symmetric(P)))
+        for (j, re, κ, h) in hits
+            z2 = h^2 / Σ[j, j]
+            (z2 <= _EDGE_FAR_Z^2 && abs(_edge_power_error(κ, z2)) > _EDGE_POWER_TOL) || continue
+            ri = findfirst(==(re), get_re_names(lc))
+            rinfo = get_re_info(info)[ri]
+            lti = get_re_map(rinfo).level_to_index
+            uses(i) = any(get_ind_level_ids(lc)[i][ri]) do id
+                lti[id] != 0 && first(get_ranges(rinfo)[lti[id]]) == j
+            end
+            union!(get!(out, re, Int[]), filter(uses, get_inds(info)))
+        end
+    end
+    return out
+end
+
+# Warns about the levels of `_edge_power_report`. `converged` is left to the optimizer: the
+# estimate is an optimum of the Laplace objective, which itself is inaccurate.
+function _warn_edge_power(
+        ebe_cache::_LaplaceCache, dm::DataModel, batch_infos, θu::ComponentArray,
+        const_cache, ll_cache, hmode::_HessMode, label::AbstractString
+    )
+    rep = _edge_power_report(ebe_cache, dm, batch_infos, θu, const_cache, ll_cache, hmode)
+    isempty(rep) && return nothing
+    txt = join(("$(re) ($(length(v)) individual$(length(v) == 1 ? "" : "s"))" for (re, v) in sort!(collect(rep); by = first)), ", ")
+    @warn "$(label): the distribution of the random effect(s) $(txt) has a density that behaves like a power of the distance to a support edge with an exponent near 0 at the estimate (a Gamma, Weibull or Beta shape parameter near, but not equal to, 1), and the empirical Bayes modes of these individuals lie near that edge. The $(label) approximation is inaccurate there: the objective, and likelihood ratios and AIC computed from it, can be wrong, and the estimates can be affected. Refit with GHQuadrature at its default level = :auto (low fixed levels are inaccurate there, too)."
+    return nothing
 end

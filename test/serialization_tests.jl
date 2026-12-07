@@ -96,6 +96,17 @@ end
     @test get_uq_estimates(u2) ≈ get_uq_estimates(u1)
     @test NoLimits.get_uq_vcov(u2) ≈ NoLimits.get_uq_vcov(u1)
     @test NoLimits.summarize(res2).method == :mle
+    # undefined standard errors (NaN, #602) survive a JLD2 round trip
+    Vn = [NaN NaN; NaN 1.0]
+    un = UQResult(
+        :wald, :mle, [:a, :b], nothing, [0.0, 0.0], [0.0, 0.0], nothing, nothing, Vn, Vn,
+        nothing, nothing, (; indefinite_parameters = [:a])
+    )
+    path_uq = tempname() * ".jld2"
+    jldsave(path_uq; uq = un)
+    ul = load(path_uq, "uq")
+    @test isequal(NoLimits.get_uq_vcov(ul), Vn)
+    @test get_uq_diagnostics(ul).indefinite_parameters == [:a]
     # Profile UQ refuses a restored fit and says why, instead of claiming MLE is unsupported.
     @test_throws r"ArgumentError: .*restored with load_fit" compute_uq(res2; method = :profile)
 

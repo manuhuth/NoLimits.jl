@@ -165,6 +165,7 @@ function plot_uq_distributions(
     interval_label = ints === nothing ? "" : _uq_interval_label(ints.level)
     panels = Vector{Any}(undef, pidx)
     kde_fallback_params = Symbol[]
+    undefined_params = Symbol[]
     for (k, j) in enumerate(idx)
         pname = string(names[j])
         df = _uq_df()
@@ -178,7 +179,15 @@ function plot_uq_distributions(
         xlims_param = nothing
         interval_ok(lo, hi) = show_interval && isfinite(lo) && isfinite(hi)
 
-        if backend == :profile
+        # No Wald distribution exists (NaN variance or draws, #602): the panel shows the
+        # estimate only, not the spike of a degenerate variance.
+        undefined = backend == :wald && (
+            closed_form_kinds[k] === :none ? all(isnan, @view(draws[:, j])) : isnan(vcov_t[j, j])
+        )
+
+        if undefined
+            push!(undefined_params, names[j])
+        elseif backend == :profile
             if ints !== nothing && interval_ok(ints.lower[j], ints.upper[j])
                 lo, hi = ints.lower[j], ints.upper[j]
                 _uq_push!(span_df, interval_label; lo = lo, hi = hi)
@@ -277,6 +286,8 @@ function plot_uq_distributions(
             legend = show_legend
         )
     end
+    isempty(undefined_params) ||
+        @warn "plot_uq_distributions: no Wald standard error exists for $(join(undefined_params, ", ")); only the estimate is drawn." parameters = undefined_params
     if plot_type == :density && !isempty(kde_fallback_params)
         @info "plot_uq_distributions used sampling + KDE because no closed-form density is available." backend = backend scale = scale parameters = kde_fallback_params
     end

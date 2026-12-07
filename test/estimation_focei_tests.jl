@@ -698,6 +698,10 @@ end
     x_ln = collect(θln)
     @test isfinite(cdll_ln(x_ln))
     @test NL._default_random_effects_from_dm(dm_ln, NamedTuple(), θln)[1].p == NL._foce_re_mean(LogitNormal(-0.5, 0.7))
+    # fit_cv uses that mean too; Pooled keeps its documented median (#603).
+    @test NL._cv_population_eta(dm_ln, θln, [:p], NamedTuple())[1].p == NL._foce_re_mean(LogitNormal(-0.5, 0.7))
+    @test NL._pooled_plugin_strategies(dm_ln, θln) == (:median,)
+    @test NL._compute_pooled_etas(dm_ln, θln, (:median,))[1].p ≈ 1 / (1 + exp(0.5))
     eta_ref = (; p = NamedTuple{(Symbol.(1:4)...,)}(ntuple(_ -> m_ref, 4)))
     @test cdll_ln(x_ln) ≈ NL.complete_data_loglikelihood(dm_ln, θln; eta = eta_ref) rtol = 1.0e-10
     gr_ln = ForwardDiff.DiffResults.GradientResult(x_ln)

@@ -163,6 +163,27 @@ end
     @test _first_axis(p).ylabel[] == "Wald KDE Density"
 end
 
+@testset "UQ distribution plotting without a Wald standard error (#602)" begin
+    draws = [randn(Random.Xoshiro(3), 100) fill(NaN, 100)]
+    ints = UQIntervals(0.95, [-2.0, NaN], [2.0, NaN])
+    for kinds in ([:identity, :log], [:cholesky, :cholesky]), plot_type in (:density, :histogram)
+        uq = make_uq(;
+            names = [:a, :b], est_t = [0.0, 0.5], ints_t = ints, vcov_t = [1.0 NaN; NaN NaN],
+            draws_t = draws, diagnostics = (; vcov = :hessian, coordinate_transforms = kinds)
+        )
+        for show_estimate in (true, false)
+            fig = @test_logs (:warn, r"no Wald standard error exists for b") match_mode = :any plot_uq_distributions(
+                uq; plot_type = plot_type, show_estimate = show_estimate
+            )
+            axs = [a for a in fig.content if a isa CairoMakie.Axis]
+            @test length(axs) == 2
+            # only the estimate line, no spike or density
+            @test length(axs[2].scene.plots) == show_estimate
+            @test length(axs[1].scene.plots) > show_estimate
+        end
+    end
+end
+
 @testset "UQ distribution plotting of profile intervals (no draws)" begin
     # Regression: profile UQ used to be unplottable ("does not store parameter draws").
     # It now shows the profile interval as a span and the estimate as a line.

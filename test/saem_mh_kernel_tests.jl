@@ -443,6 +443,11 @@ end
 end
 
 @testset "SaemixMH kernel 3 multivariate RE finite objective" begin
+    # The initial step of a one-dimensional vector RE is that of the scalar RE (it was 1).
+    zstd = NoLimits._saemixmh_zspace_std
+    @test zstd(MvNormal([0.3], [0.36;;]), :MvNormal) ≈ zstd(Normal(0.3, 0.6), :Normal) ≈ 0.6
+    @test zstd(MvLogNormal([0.3], [0.36;;]), :MvLogNormal) ≈ zstd(LogNormal(0.3, 0.6), :LogNormal)
+
     rng = MersenneTwister(23)
     n_id = 18
     ids = repeat(1:n_id, inner = 4)

@@ -2119,28 +2119,14 @@ function _laplace_compute_bstar_batch!(
         g0_norm = maximum(abs, g0)
         g_best_norm = isfinite(g0_norm) ? g0_norm : Inf
     end
-    # mode on a support edge of a bounded random effect (laplace_edge.jl)
-    pinned_here = false
-    if ebounds !== nothing && isfinite(best_f) &&
-            (g_best_norm > grad_tol || _edge_reached(b_best, ebounds))
-        pinned = _edge_pin_solved(
-            cache, bi, dm, info, θ_val, const_cache, ll_cache, tctx, ebounds, b_best,
-            best_f, grad_tol
-        )
-        if pinned !== nothing
-            b_best, best_f, g_best_norm, H_best = pinned.b, pinned.logf, pinned.g_norm, nothing
-            pinned_here = true
-        end
-    end
-    # mode at the kink of a Laplace random effect (laplace_edge.jl, #595), on every path
-    if isfinite(best_f) && ll_cache.re_kink
-        snapped = _re_kink_snap(
-            dm, info, θ_val, const_cache, ll_cache, tctx, ebounds, b_best, best_f, grad_tol
-        )
-        if snapped !== nothing
-            b_best, best_f, g_best_norm, H_best = snapped.b, snapped.logf, snapped.g_norm, nothing
-            pinned_here = true
-        end
+    # mode on a support edge or at a kink of a random effect (laplace_edge.jl)
+    pinned = _edge_kink_finish(
+        cache, bi, dm, info, θ_val, const_cache, ll_cache, tctx, ebounds, b_best, best_f,
+        g_best_norm, grad_tol
+    )
+    pinned_here = pinned !== nothing
+    if pinned !== nothing
+        b_best, best_f, g_best_norm, H_best = pinned.b, pinned.logf, pinned.g_norm, nothing
     end
     use_mcmc = mcmc_candidates !== nothing && size(mcmc_candidates, 2) > 0
     # The inner multistart fires on cold starts (no usable previous mode for this
@@ -2254,6 +2240,16 @@ function _laplace_compute_bstar_batch!(
                         g_try_norm = maximum(abs, g_try)
                     end
                     best_after_g_norm = isfinite(g_try_norm) ? g_try_norm : Inf
+                end
+            end
+            if best_after !== b_best
+                pinned = _edge_kink_finish(
+                    cache, bi, dm, info, θ_val, const_cache, ll_cache, tctx, ebounds,
+                    best_after, best_after_f, best_after_g_norm, grad_tol
+                )
+                if pinned !== nothing
+                    best_after, best_after_f = pinned.b, pinned.logf
+                    best_after_g_norm, best_after_H = pinned.g_norm, nothing
                 end
             end
             b_best = best_after
@@ -3267,6 +3263,7 @@ end
     1.0e-2
 
 @inline function _resolve_inner_options(inner::LaplaceInnerOptions, dm::DataModel)
+    _check_enzyme_reverse_param_times(dm, inner.adtype)
     gt = inner.grad_tol
     if gt isa Symbol
         gt === :auto || error("inner_grad_tol must be numeric or :auto.")
@@ -4361,19 +4358,7 @@ function _warn_singular_modes(
             eb !== nothing && _edge_reached(b, eb) && continue
         end
         negH = try
-            st = _ba_get(ebe_cache, bi, info)
-            if st === nothing
-                -_laplace_hessian_b(dm, info, θu, b, const_cache, llc, nothing, bi; tctx = tctx)
-            else
-                curv = ExactHessianCurvature()
-                ctxs = _ba_theta_ctxs(st, curv, dm, θu, const_cache, llc, nothing, b; pctx = tctx)
-                Hs = _ba_grad_hess(st, curv, dm, θu, b, const_cache, llc, nothing, ctxs)[3]
-                M = zeros(nb, nb)
-                for k in eachindex(Hs)
-                    M[st.maps[k], st.maps[k]] .-= Hs[k]
-                end
-                M
-            end
+            _mode_negH(ebe_cache, bi, dm, info, θu, b, const_cache, llc, _ExactHess(), tctx)
         catch err
             _is_numeric_error(err) || rethrow(err)
             continue
@@ -4754,12 +4739,17 @@ function _fit_laplace_family(
         ebe_cache, dm, batch_infos, fitted.untransformed, const_cache, ll_cache,
         inner_opts.grad_tol, string(nameof(typeof(method)))
     ) || (converged = false)
-    # Modes at the kink of a Laplace random effect, where the integral is split (#595).
-    infeasible_fit || _note_re_kink(
-        string(nameof(typeof(method))),
-        _re_kink_count(dm, batch_infos, fitted.untransformed, ebe_cache.bstar_cache.b_star, ll_cache),
-        "Laplace approximation"
+    # Modes near an edge where the density is a power with exponent near 0 (#609).
+    infeasible_fit || _warn_edge_power(
+        ebe_cache, dm, batch_infos, fitted.untransformed, const_cache, ll_cache, hmode,
+        string(nameof(typeof(method)))
     )
+    # Modes at a kink of a random-effect density (#595, #607): a note where the integral is
+    # split, a warning where it is not.
+    infeasible_fit || !_re_kink_postfit(
+        string(nameof(typeof(method))), dm, batch_infos, fitted.untransformed,
+        ebe_cache.bstar_cache.b_star, const_cache, ll_cache; ghq = false
+    ) || (converged = false)
     _warn_warm_cold_gap(
         warm_obj, final_obj, dm, string(nameof(typeof(method)));
         noise = n_batches * Float64(inner_opts.grad_tol)^2

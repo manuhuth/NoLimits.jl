@@ -509,34 +509,16 @@ function _cv_collect_obs(dm_test, θu, η_vec, ll_cache_test, loss, score_rows =
     return isempty(dfs) ? DataFrame() : vcat(dfs...)
 end
 
-# Prior-mean RE value for an unseen test individual, shaped to match `ref` (a
-# scalar or vector component of a reference η). Tries the distribution mean, then
-# the median, then zero — mirroring `_re_start_value`, so non-zero-mean RE priors
-# (Beta, Gumbel, LogNormal, …) are honored rather than collapsed to zero.
 # Vector-valued observations (multivariate outcomes) have no scalar `obs` column
 # entry; the loglikelihood/loss columns still carry their information.
 _cv_obs_float(y) = y isa Number ? Float64(y) : NaN
 
-function _re_prior_mean_or_zero(dist, ref)
-    v = try
-        _re_mean(dist)
-    catch
-        nothing
-    end
-    v === nothing && (
-        v = try
-            Distributions.median(dist)
-        catch
-            nothing
-        end
-    )
-    if ref isa AbstractVector
-        v === nothing && return zeros(Float64, length(ref))
-        return v isa AbstractVector ? collect(Float64.(v)) : fill(Float64(v), length(ref))
-    else
-        v === nothing && return 0.0
-        return v isa AbstractVector ? Float64(first(v)) : Float64(v)
-    end
+# RE value of an unseen level, shaped like `ref` (a scalar or vector component of a
+# reference η): the population value of `predict(re_mode = :population)` (#603).
+function _cv_prior_mean(re::Symbol, dist, ref)
+    v = _re_population_mean(re, dist, length(ref))
+    ref isa AbstractVector || return Float64(first(v))
+    return v isa AbstractVector ? collect(Float64, v) : fill(Float64(v), length(ref))
 end
 
 # An individual with several levels of a random effect carries one value per level.
@@ -563,7 +545,7 @@ function _cv_prior_mean_eta(
     nt = NamedTuple(
         (
             re => _cv_per_level(
-                    _re_prior_mean_or_zero(getproperty(dists, re), getproperty(ref_eta, re)),
+                    _cv_prior_mean(re, getproperty(dists, re), getproperty(ref_eta, re)),
                     length(getproperty(g, re))
                 )
                 for re in re_names
@@ -635,7 +617,7 @@ function _cv_population_eta(dm, θu, re_names, fixed_maps::NamedTuple)
         _cv_test_eta(
             ind, re_names, fixed_maps, (re, lvl) -> begin
                 d = getproperty(dists, re)
-                _re_prior_mean_or_zero(d, d isa UnivariateDistribution ? 0.0 : zeros(length(d)))
+                _cv_prior_mean(re, d, d isa UnivariateDistribution ? 0.0 : zeros(length(d)))
             end
         )
     end
@@ -1063,7 +1045,8 @@ performance on the held-out test set. All `kwargs` are forwarded to
   [`sample_random_effects`](@ref) (for Laplace-type fits the Gaussian approximation
   restricted to the support of bounded random effects).
 - `unseen_re_mode`: prediction strategy for individuals absent from training.
-  `:mean` plugs in the RE prior mean (zero for zero-mean priors); `:montecarlo`
+  `:mean` plugs in the RE prior mean (zero for zero-mean priors), the value of
+  `predict(re_mode = :population)`; `:montecarlo`
   integrates over `n_mc_samples` draws from the RE prior `p(b|θ̂)`.
 - `n_mc_samples`: number of MC draws when either mode is `:conditional` or
   `:montecarlo`.

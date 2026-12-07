@@ -429,44 +429,53 @@ function _build_ll_cache_uq(
     return build_ll_cache(dm; ode_args = ode_args, ode_kwargs = ode_kwargs, force_saveat = true)
 end
 
+# Scale of each coordinate of a covariance matrix: its standard deviation. A variance that is
+# not positive has no scale of its own and is judged against the largest one.
+function _cov_scale(V::AbstractMatrix)
+    vmax = maximum(abs, diag(V); init = 0.0)
+    return [sqrt(v > 0 ? v : vmax > 0 ? vmax : 1.0) for v in diag(V)]
+end
+
+# Works on the matrix scaled to unit diagonal, like the Hessian checks: in the original units
+# the rounding error of the largest variance swamps the small ones (#608). A positive
+# definite matrix is returned as it is.
 function _project_psd_covariance(
         cov_mat::Matrix{Float64};
         fallbacks::String = "method = :mcmc_refit"
     )
     size(cov_mat, 1) == size(cov_mat, 2) || error("Covariance matrix must be square.")
-    S = Symmetric(0.5 .* (cov_mat .+ cov_mat'))
-    eig = eigen(S)
+    V = 0.5 .* (cov_mat .+ cov_mat')
+    d = _cov_scale(V)
+    eig = eigen(Symmetric(V ./ (d .* d')))
     vals_raw = eig.values
-    vals = copy(vals_raw)
-    n_clipped = 0
-    @inbounds for i in eachindex(vals)
-        if vals[i] < 0.0
-            vals[i] = 0.0
-            n_clipped += 1
-        end
+    vals = isposdef(Symmetric(V)) ? vals_raw : max.(vals_raw, 0.0)
+    n_clipped = count(vals .!= vals_raw)
+    if n_clipped > 0
+        V = (eig.vectors * Diagonal(vals) * eig.vectors') .* (d .* d')
+        V = 0.5 .* (V .+ V')
     end
-    V = eig.vectors * Diagonal(vals) * eig.vectors'
-    V = Matrix{Float64}(0.5 .* (V .+ V'))
     min_raw = isempty(vals_raw) ? 0.0 : minimum(vals_raw)
     min_used = isempty(vals) ? 0.0 : minimum(vals)
     # Clipping shrinks the variance along that direction, so never do it silently (#173),
     # and say so louder when the negative is far beyond roundoff relative to the matrix
-    # scale: that is numerical error, not a rounding repair (#306).
+    # scale: that is numerical error, not a rounding repair (#306). An indefinite Hessian does
+    # not reach this point with negative eigenvalues (`_wald_bread_split`, #602).
     scale = isempty(vals_raw) ? 0.0 : maximum(abs, vals_raw)
     min_rel = scale > 0.0 ? min_raw / scale : 0.0
-    n_clipped > 0 &&
-        @warn "Wald covariance was projected to the nearest PSD matrix: $(n_clipped) " *
-        "negative eigenvalue(s) clipped to zero (most negative $(min_raw), " *
-        "$(abs(min_rel)) of the matrix scale). " *
-        (
-        min_rel < -1.0e-8 ?
-            "That is far beyond roundoff: the estimate is not at a local minimum, or the " *
-            "Hessian is (near-)singular, so this covariance is dominated by numerical " *
-            "error and its standard errors are not usable. " :
-            "Standard errors along those directions are shrunk toward zero and understate " *
-            "the true uncertainty. "
-    ) *
-        "Prefer $(fallbacks) for those parameters." maxlog = 3
+    if n_clipped > 0
+        msg = "Wald covariance was projected to the nearest PSD matrix: $(n_clipped) " *
+            "negative eigenvalue(s) clipped to zero (most negative $(min_raw) after scaling to " *
+            "unit diagonal, $(abs(min_rel)) of the largest). "
+        prefer = "Prefer $(fallbacks) for those parameters."
+        if min_rel < -1.0e-8
+            @warn msg * "That is far beyond roundoff: the Hessian is (near-)singular, so " *
+                "this covariance is dominated by numerical error and its standard errors " *
+                "are not usable. " * prefer
+        else
+            @warn msg * "Standard errors along those directions are shrunk toward zero and " *
+                "understate the true uncertainty. " * prefer maxlog = 3
+        end
+    end
     diag = (;
         vcov_projected = n_clipped > 0,
         vcov_min_eig_raw = min_raw,
@@ -486,10 +495,22 @@ function _sample_gaussian_draws(
     p = length(mean_vec)
     n_draws >= 1 || error("n_draws must be >= 1.")
     p == 0 && return zeros(Float64, n_draws, 0)
-    S = Symmetric(0.5 .* (cov_mat .+ cov_mat'))
-    eig = eigen(S)
-    vals = max.(eig.values, 0.0)
-    A = eig.vectors * Diagonal(sqrt.(vals))
+    S = 0.5 .* (cov_mat .+ cov_mat')
+    function factor(M)
+        eig = eigen(Symmetric(M))
+        return eig.vectors * Diagonal(sqrt.(max.(eig.values, 0.0)))
+    end
+    # Rounding decides the signs of the eigenvectors, and with them the seeded draws. Factoring
+    # the rebuilt matrix keeps the draws from before #608.
+    eig = eigen(Symmetric(S))
+    Sr = eig.vectors * Diagonal(max.(eig.values, 0.0)) * eig.vectors'
+    A = factor(0.5 .* (Sr .+ Sr'))
+    # This loses small variances to rounding when the units differ widely. Only then factor
+    # the matrix scaled to unit diagonal.
+    d = _cov_scale(S)
+    if any(>(1.0e-8), abs.(A * A' .- S) ./ (d .* d'))
+        A = d .* factor(S ./ (d .* d'))
+    end
     Z = randn(rng, p, n_draws)
     X = A * Z
     @inbounds for j in 1:p

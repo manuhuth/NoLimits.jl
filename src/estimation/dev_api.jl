@@ -239,10 +239,10 @@ function _re_logprior_levels(dists, η_ca, re_cache, idx::Int, ::Type{Tθ}) wher
         dist = getproperty(dists, re)
         v = getproperty(η_ca, re)
         if length(level_ids[ri]) == 1
-            lp += logpdf(dist, v)
+            lp += _re_value_logpdf(dist, v)
         else
             for vk in v
-                lp += logpdf(dist, vk)
+                lp += _re_value_logpdf(dist, vk)
             end
         end
     end
@@ -438,7 +438,7 @@ function _dev_chart(fname::Symbol, dm::DataModel, batch::REBatchInfo, b_star)
 end
 
 # A caller's mode: a coordinate on a support edge of finite RE density, up to rounding, moves
-# to the value the one-sided term expects (`_edge_inside`); outside the support it throws (#589).
+# to the value the one-sided term expects (`_edge_held`); outside the support it throws (#589).
 function _dev_edge_mode(fname::Symbol, dm::DataModel, batch::REBatchInfo, θ::ComponentArray, b, cache)
     (get_n_b(batch) > 0 && cache.re_support) || return b
     tctx = _safe_theta_ctx(dm, batch, _laplace_floatize(θ), cache)
@@ -454,7 +454,7 @@ function _dev_edge_mode(fname::Symbol, dm::DataModel, batch::REBatchInfo, θ::Co
                 ArgumentError("$(fname): the value $(v) of the random effect $(re) is outside the support $(sup) of its distribution."),
             )
             abs(v - e) <= tol && _edge_density_finite(d, e) &&
-                (bs[j] = (bs[j] - v) + _edge_inside(e, s))
+                (bs[j] = (bs[j] - v) + _edge_held(d, e, s))
         end
         return nothing
     end
@@ -505,7 +505,7 @@ Empirical-Bayes (posterior-mode) random effects at an arbitrary natural-scale `�
 population form returns the per-batch mode vectors `b*` in `build_re_batch_infos(dm, constants_re)`
 order; the per-individual form returns that subject's η as a `ComponentArray`. A mode on the
 support edge of a bounded random effect is returned one floating-point number inside the
-support, as the `Laplace` objective holds it. NOT
+support (`1e-50` inside for an edge at 0), as the `Laplace` objective holds it. NOT
 differentiable in `θ` (the inner mode solver floatizes `θ`); for a θ-gradient of the marginal
 use the Laplace fit's analytic gradient.
 """
@@ -592,14 +592,19 @@ Laplace-approximate marginal log-likelihood
 support edge of a bounded univariate random effect gets the one-sided term of the `Laplace`
 objective (see the Laplace documentation); the population form solves modes that are pushed
 against an edge on the edge. A coordinate of `b_star` within rounding (`1e-12`) of an edge is
-taken as a mode on the edge, and a value outside the support raises an `ArgumentError`. A simplex-valued random effect (`MvLogitNormal`, `Dirichlet`)
+taken as a mode on the edge, and a value outside the support raises an `ArgumentError`. The value
+is inaccurate, without a warning, for a mode near an edge where the density is a power of the
+distance with exponent near 0 (`Gamma`, `Weibull` or `Beta` with a shape near, but not equal to,
+1); [`ghq_marginal`](@ref) converges there as `level` grows, but its default `level = 3` is inaccurate,
+too. A simplex-valued random effect (`MvLogitNormal`, `Dirichlet`)
 with `d + 1` components enters through its `d` additive-log-ratio coordinates (`f`, `H` and
 `n_b` refer to them); `b_star` is still passed on the natural scale. For a θ-gradient of the
 marginal use [`laplace_marginal_gradient`](@ref) (the Laplace fit's analytic envelope +
 trace-estimator gradient); naive AD through the recomputed mode is not supported.
 At a mode at (or within 8.3 posterior SD of) the location of a `Distributions.Laplace` random
-effect, where its log density has a kink, the integral is split there into one half-line per
-side, as in the `Laplace` objective (see the Laplace documentation).
+effect (also a truncated one), where its log density has a kink, the integral is split there
+into one piece per side, as in the `Laplace` objective (see the Laplace documentation). It is
+not split at the kink of a mixture distribution; a mode at or near one gives a warning.
 For a model without random effects the population forms (here, in [`ghq_marginal`](@ref),
 [`laplace_marginal_gradient`](@ref) and `objective_and_gradient`) return the exact
 `log p(y | θ)`, the log-likelihood, and its gradient.
@@ -612,10 +617,22 @@ function laplace_marginal(
     )
     _dev_check_b(:laplace_marginal, batch, b_star)
     c = _dev_ll_cache(dm, cache, curvature)
+    b_star = _dev_edge_mode(:laplace_marginal, dm, batch, θ, b_star, c)
+    _dev_laplace_kink_warn(:laplace_marginal, dm, (batch,), θ, (b_star,), const_cache, c)
     return _laplace_marginal_batch(
-        dm, θ, batch, _dev_edge_mode(:laplace_marginal, dm, batch, θ, b_star, c);
+        dm, θ, batch, b_star;
         const_cache, cache = c, curvature, jitter, max_tries, adaptive, scale_factor
     )
+end
+
+# Warns once for the batches with a mode at or near a kink of the random-effect density that
+# the Laplace value does not split (#607).
+function _dev_laplace_kink_warn(fname, dm::DataModel, infos, θ::ComponentArray, bstars, cc, c)
+    (c isa AbstractVector ? c[1] : c).re_kink || return nothing
+    charts = [_chart_batch_info(dm, info) for info in infos]
+    bs = [_chart_from_natural(charts[bi], bstars[bi]) for bi in eachindex(charts)]
+    _warn_re_kink(string(fname), _re_kink_count(dm, charts, θ, bs, cc, c; ghq = false)[2]; ghq = false)
+    return nothing
 end
 
 function _laplace_marginal_batch(
@@ -675,6 +692,7 @@ end
 function _laplace_marginal_sum(dm::DataModel, infos, bstars, θ_re::ComponentArray, cc, cache; kwargs...)
     T = promote_type(Float64, eltype(θ_re))
     isempty(infos) && return convert(T, _dev_marginal_no_re(dm, θ_re, cache))::T
+    _dev_laplace_kink_warn(:laplace_marginal, dm, infos, θ_re, bstars, cc, cache)
     total = zero(T)
     for bi in eachindex(infos)
         w = _batch_weight(dm, get_inds(infos[bi]))
@@ -741,6 +759,7 @@ function laplace_marginal_gradient(
     scale = _dev_check_scale(scale)
     c = _dev_ll_cache(dm, cache, curvature)
     b_star = _dev_edge_mode(:laplace_marginal_gradient, dm, batch, θ, b_star, c)
+    _dev_laplace_kink_warn(:laplace_marginal_gradient, dm, (batch,), θ, (b_star,), const_cache, c)
     batch, b_star = _dev_chart(:laplace_marginal_gradient, dm, batch, b_star)
     res = c.re_edge ? _edge_grad_batch(
             dm, batch, θ, b_star, const_cache, c, 1;
@@ -800,7 +819,7 @@ function _dev_laplace_population(
         hutchinson_n::Int = 8, rng::AbstractRNG = _default_rng(),
         constants_re::Union{NamedTuple, AbstractDict} = NamedTuple(), ode_args::Tuple = (),
         ode_kwargs::Union{NamedTuple, AbstractDict} = NamedTuple(),
-        serialization::SciMLBase.EnsembleAlgorithm = EnsembleThreads()
+        serialization::SciMLBase.EnsembleAlgorithm = EnsembleThreads(), kink_check::Bool = true
     )
     dm, infos, cc, cache0, constants_re, serialization = _dev_laplace_setup(
         target, constants_re, ode_args, ode_kwargs, serialization
@@ -839,11 +858,12 @@ function _dev_laplace_population(
             dm, θ_re, constants_re, cache, ebe_opts, rng; rescue = rescue, ebe_cache = ebe
         )
     end
-    obj, grad, _ = _laplace_objective_and_grad(
+    obj, grad, bstars = _laplace_objective_and_grad(
         dm, infos, θ_re, cc, cache, ebe;
         inner = inner, hessian = hess, cache_opts = LaplaceCacheOptions(0.0),
         multistart = multistart, rng = rng, serialization = serialization, hmode = curvature
     )
+    kink_check && _dev_laplace_kink_warn(:laplace_marginal_gradient, dm, infos, θ_re, bstars, cc, cache)
     if !isfinite(obj)
         @warn "laplace_marginal_gradient: the Laplace expansion is invalid at b* (-H " *
             "degenerate or not factorizable; b* may not be a true mode). Returning -Inf."
@@ -882,9 +902,10 @@ per-batch level `GHQuadrature(level = :auto)` starts from). The `ForwardDiff` gr
 differentiates the mode and
 curvature as well, so it is the gradient of this value. Batches of weight 0 are skipped.
 A mode at (or within 8.3 posterior SD of) the location of a `Distributions.Laplace` random
-effect, where its log density has a kink, gets the rule split there into one half-line per
-side (see the GHQuadrature documentation); batches with more than 6 Laplace random-effect
-coordinates keep the unsplit rule, with a warning.
+effect (also a truncated one), where its log density has a kink, gets the rule split there
+into one piece per side (see the GHQuadrature documentation). Batches with more than 6 Laplace
+random-effect coordinates or with another bounded random effect, and the kinks of mixture
+distributions, keep the unsplit rule, with a warning for a mode at or near a kink.
 """
 function ghq_marginal(
         dm::DataModel, θ::ComponentArray, batch::REBatchInfo;
@@ -953,8 +974,8 @@ end
 
 # EB modes for the kink check of the GHQ primitives (#595), solved as `_ghq_batch_ll` would
 # solve them and passed on to it, so the value is unchanged; `nothing` entries without a
-# Laplace random effect. Warns once for the batches with a mode at a kink that the rule does
-# not split.
+# Laplace random effect. Warns once for the batches with a mode at or near a kink that the
+# rule does not split.
 function _dev_ghq_kink_modes(dm::DataModel, infos, θ_re, cc, c, inner, kink_check::Bool)
     bs = Vector{Any}(nothing, length(infos))
     (kink_check && c.re_kink) || return bs
@@ -963,8 +984,7 @@ function _dev_ghq_kink_modes(dm::DataModel, infos, θ_re, cc, c, inner, kink_che
         (get_n_b(infos[bi]) == 0 || iszero(_batch_weight(dm, get_inds(infos[bi])))) && continue
         bs[bi] = _ghq_bstar_batch(dm, infos[bi], θf, cc, c; inner = inner)
     end
-    n = count(bi -> bs[bi] !== nothing && _re_kink_unsplit(dm, infos[bi], θf, bs[bi], c), eachindex(infos))
-    _warn_re_kink("ghq_marginal", n)
+    _warn_re_kink("ghq_marginal", _re_kink_count(dm, infos, θf, bs, cc, c; ghq = true)[2]; ghq = true)
     return bs
 end
 
@@ -1425,13 +1445,15 @@ function _dev_laplace_og(
     value, grad = _dev_laplace_pair(target, θ_re, call_kwargs, include_penalty, penalty)
     scaled = _dev_gradient_scale(dm, θ_re, grad, scale)
     hessian || return (value, scaled)
-    # FD over the analytic gradient, in the coordinates of the requested scale.
+    # FD over the analytic gradient, in the coordinates of the requested scale. The call
+    # above has checked the modes for kinks.
+    fd_kwargs = merge(call_kwargs, (; kink_check = false))
     if scale === :untransformed
         axs = getaxes(θ_re)
         x0 = collect(ComponentArrays.getdata(θ_re))
         g_of_x = function (xv)
             θx = ComponentArray(xv, axs)
-            _, gx = _dev_laplace_pair(target, θx, call_kwargs, include_penalty, penalty)
+            _, gx = _dev_laplace_pair(target, θx, fd_kwargs, include_penalty, penalty)
             return collect(gx)
         end
     else
@@ -1441,7 +1463,7 @@ function _dev_laplace_og(
         it = get_inverse_transform(fe)
         g_of_x = function (xv)
             θx = symmetrize_psd_parameters(it(ComponentArray(xv, axs)), fe)
-            _, gx = _dev_laplace_pair(target, θx, call_kwargs, include_penalty, penalty)
+            _, gx = _dev_laplace_pair(target, θx, fd_kwargs, include_penalty, penalty)
             return collect(_dev_gradient_scale(dm, θx, gx, :transformed))
         end
     end

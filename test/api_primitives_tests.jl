@@ -1195,8 +1195,11 @@ end
         @test NoLimits.uq_family(APITestClosedFormEM()) == :wald_re
 
         dm = fx_re_dm()
+        # from the maximum likelihood estimate, a fixed point of the EM: Wald needs an optimum
+        res_lap = fit_model(dm, NoLimits.Laplace(); serialization = NoLimits.EnsembleSerial())
         res = fit_model(
             dm, APITestClosedFormEM(; n_iter = 5);
+            theta_0_untransformed = NoLimits.get_params(res_lap; scale = :untransformed),
             serialization = NoLimits.EnsembleSerial()
         )
         # first-class result that keeps its own method type
@@ -1209,7 +1212,11 @@ end
         @test isfinite(NoLimits.get_loglikelihood(dm, res))
         @test NoLimits.build_plot_cache(res) !== nothing
         # UQ works through the trait, without masquerading as a built-in method
-        @test compute_uq(res; method = :wald, pseudo_inverse = true) isa NoLimits.UQResult
+        uq = compute_uq(res; method = :wald, pseudo_inverse = true)
+        @test uq isa NoLimits.UQResult
+        # FOCEI (the default approximation) and Laplace are both exact for this linear model
+        @test NoLimits.get_uq_vcov(uq; scale = :transformed) ≈
+            NoLimits.get_uq_vcov(compute_uq(res_lap); scale = :transformed) rtol = 1.0e-2
 
         # a custom method without uq_family raises an informative error (not a wrong answer)
         res_ridge = fit_model(

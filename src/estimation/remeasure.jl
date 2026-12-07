@@ -195,6 +195,25 @@ Base.eltype(::CompositeRE{T}) where {T} = T
 # build_re_measure_from_batch: handles Normal, MvNormal, and NormalizingPlanarFlow
 # ---------------------------------------------------------------------------
 
+# Base-to-marginal transport Q(Φ(z)). Normal marginals use the exact affine form;
+# the generic cdf/quantile roundtrip clamps u away from 0/1 so far quadrature nodes
+# (where Φ(z) rounds to exactly 1.0) map to finite values instead of ±Inf.
+@inline _marginal_transport(m::Distributions.Normal, z) = m.μ + m.σ * z
+@inline function _marginal_transport(m, z)
+    u = Distributions.cdf(Distributions.Normal(), z)
+    u = clamp(u, floatmin(Float64), prevfloat(1.0))
+    return Distributions.quantile(m, u)
+end
+
+# The random effect `dist` with the level info `info` has support ℝ^d.
+function _re_unbounded(dist, info)
+    marg = _re_marginals(dist)
+    line(d) = Distributions.minimum(d) == -Inf && Distributions.maximum(d) == Inf
+    marg === nothing || return all(line, marg)
+    dist isa Distributions.ContinuousUnivariateDistribution && return line(dist)
+    return dist isa Distributions.MvNormal || (dist isa Distributions.MvLogitNormal && _is_chart(info))
+end
+
 """
     build_re_measure_from_batch(batch_info, θ, const_cache, dm, ll_cache) -> AbstractREMeasure
 
@@ -237,16 +256,6 @@ own logpdf implementation (works for all standard Distributions.jl types).
 **ForwardDiff compatibility:** All segment types support Dual θ. `MvNormal` has the
 same `PDMat` caveat as `_lower_chol_from_cov`.
 """
-# Base-to-marginal transport Q(Φ(z)). Normal marginals use the exact affine form;
-# the generic cdf/quantile roundtrip clamps u away from 0/1 so far quadrature nodes
-# (where Φ(z) rounds to exactly 1.0) map to finite values instead of ±Inf.
-@inline _marginal_transport(m::Distributions.Normal, z) = m.μ + m.σ * z
-@inline function _marginal_transport(m, z)
-    u = Distributions.cdf(Distributions.Normal(), z)
-    u = clamp(u, floatmin(Float64), prevfloat(1.0))
-    return Distributions.quantile(m, u)
-end
-
 function build_re_measure_from_batch(
         batch_info::REBatchInfo,
         θ::ComponentArray,
@@ -285,19 +294,7 @@ function build_re_measure_from_batch(
             # places nodes anywhere in ℝ^n_b and scores them with the prior logpdf at
             # b, so support ℝ is the only requirement (issue #286). Bounded-support
             # segments (LogNormal, Gamma, Beta, ...) keep the prior-centered rule.
-            seg_marg = _re_marginals(dist)
-            all_unbounded &= if seg_marg !== nothing
-                all(
-                    mi -> Distributions.minimum(mi) == -Inf &&
-                        Distributions.maximum(mi) == Inf,
-                    seg_marg
-                )
-            elseif dist isa Distributions.ContinuousUnivariateDistribution
-                Distributions.minimum(dist) == -Inf && Distributions.maximum(dist) == Inf
-            else
-                dist isa Distributions.MvNormal ||
-                    (dist isa Distributions.MvLogitNormal && _is_chart(info))
-            end
+            all_unbounded &= _re_unbounded(dist, info)
 
             if dist isa Distributions.Normal
                 μ_k = [Distributions.mean(dist)]
@@ -1119,15 +1116,58 @@ function _tn_map(β, c, side::Int, z::Float64)
     return (β + y, -y^2 / 2 - log(2π) / 2 - log(pA))
 end
 
+# The same for w ~ N(β, 1) truncated to [lo, hi], with q the normal density over its integral:
+# Φ(z) ∫_lo^hi q = ∫_lo^w q. For z <= 0 (else mirrored) w = lo + u with u from bracketed
+# Newton on the log of both sides (concave in u) and two final steps in the type of the
+# bounds; short u take the expansion of the integral at lo, which needs no difference of
+# nearly equal bounds.
+function _tn_map(β, lo, hi, z::Float64)
+    isinf(hi) && return isinf(lo) ? (β + z, oftype(β, -z^2 / 2 - log(2π) / 2)) : _tn_map(β, lo, 1, z)
+    isinf(lo) && return _tn_map(β, hi, -1, z)
+    if z > 0
+        w, lq = _tn_map(-β, -hi, -lo, -z)
+        return (-w, lq)
+    end
+    lq0(t, b) = b * t - t^2 / 2 - log(2π) / 2
+    lZ = _edge_logint(lo, hi, β)
+    lp = _logccdf_std(-z)
+    A = lo - β
+    u = exp(lp + lZ - lq0(lo, β))
+    if _laplace_value(u) * (1 + abs(_laplace_value(A))) <= 1.0e-6
+        w = lo + u * (1 + A * u / 2)
+        return (w, lq0(w, β) - lZ)
+    end
+    h(t, l, b, Z) = _edge_logint(l, t, b) - Z - lp
+    dh(t, l, b) = exp(lq0(t, b) - _edge_logint(l, t, b))
+    lv, βv, Zv = Float64(_laplace_value(lo)), Float64(_laplace_value(β)), Float64(_laplace_value(lZ))
+    u0, u1 = 0.0, Float64(_laplace_value(hi)) - lv
+    uv = min(u1, inv(max(_laplace_value(A), inv(u1)))) * exp(lp)
+    for _ in 1:200
+        hv = h(lv + uv, lv, βv, Zv)
+        hv > 0 ? (u1 = uv) : (u0 = uv)
+        un = uv - hv / dh(lv + uv, lv, βv)
+        u0 < un < u1 || (un = (u0 + u1) / 2)
+        done = abs(un - uv) <= 1.0e-15 * (abs(lv) + uv)
+        uv = un
+        done && break
+    end
+    w = lo + uv
+    for _ in 1:2
+        w -= h(w, lo, β, lZ) / dh(w, lo, β)
+    end
+    return (w, lq0(w, β) - lZ)
+end
+
 """
     KinkSplitRE <: AbstractREMeasure
 
-One half-space piece of the rule split at the kinks of `Distributions.Laplace` random
-effects (#595): coordinates `π[1:K]` lie on the side `side[k]` of their location μ_k, which
-is at `a[k] = μ_k - x_k` from the center `x`. With S S' = (-H)⁻¹ (H at x) factorized in the
+One piece of the rule split at the kinks of `Distributions.Laplace` random effects (#595),
+truncated ones included (#607): coordinate `π[k]`, k <= K, lies between `lo[k]` and `hi[k]`,
+counted from the center `x`: its location μ_k on one side, ±Inf or a support edge on the
+other. With S S' = (-H)⁻¹ (H at x) factorized in the
 order `π` (kink coordinates first) and b = x + S w, the expansion of log f on this piece is
 log f(x) + Σ_k β_k w_k - |w|²/2, with β = S' g of the branch slopes g. The nodes map z to w
-sequentially: w_k ~ N(β_k, 1) truncated to the side of the piece given w_1..w_{k-1}, the
+sequentially: w_k ~ N(β_k, 1) truncated to the interval of the piece given w_1..w_{k-1}, the
 other coordinates w_k = z_k. The correction log p(b | θ) + log|det S| - log q(w) makes this
 an exact change of variables; for K = 1 the rule is exact for an integrand equal to the
 expansion. The pieces of a batch sum to its integral ([`_KinkSplitREs`](@ref)).
@@ -1137,9 +1177,10 @@ struct KinkSplitRE{T <: Number, F} <: AbstractREMeasure
     S::Matrix{T}        # lower triangular, rows/columns in the order π
     π::Vector{Int}
     K::Int
-    a::Vector{T}
+    lo::Vector{T}
+    hi::Vector{T}
     β::Vector{T}
-    side::Vector{Int}
+    support::Vector{NTuple{2, Float64}}   # natural-scale range of b[π[k]]
     log_det_S::T
     re_prior_logf::F
     n_b::Int
@@ -1152,11 +1193,14 @@ function _kink_w!(w::AbstractVector, re::KinkSplitRE, z::AbstractVector)
     S = re.S
     lq = zero(eltype(w))
     for k in 1:(re.K)
-        acc = re.a[k]
+        lo, hi = re.lo[k], re.hi[k]
         for l in 1:(k - 1)
-            acc -= S[k, l] * w[l]
+            isinf(lo) || (lo -= S[k, l] * w[l])
+            isinf(hi) || (hi -= S[k, l] * w[l])
         end
-        wk, lqk = _tn_map(re.β[k], acc / S[k, k], re.side[k], Float64(z[k]))
+        isinf(lo) || (lo /= S[k, k])
+        isinf(hi) || (hi /= S[k, k])
+        wk, lqk = _tn_map(re.β[k], lo, hi, Float64(z[k]))
         w[k] = wk
         lq += lqk
     end
@@ -1172,6 +1216,11 @@ function _kink_b(re::KinkSplitRE, w::AbstractVector)
     b = copy(re.x)
     for i in eachindex(re.π)
         b[re.π[i]] += t[i]
+    end
+    for k in 1:(re.K)   # rounding must not leave the support
+        j = re.π[k]
+        v = _laplace_value(b[j])
+        b[j] += clamp(v, re.support[k]...) - v
     end
     return b
 end
@@ -1193,7 +1242,8 @@ _logcorrection_at(re::KinkSplitRE, z::AbstractVector, b, w) =
     _KinkSplitREs <: AbstractREMeasure
 
 The 2^K pieces ([`KinkSplitRE`](@ref)) of a batch whose mode is within 8.3 posterior SD of
-the kinks of K `Distributions.Laplace` random effects; the batch integral is their sum.
+the kinks of K `Distributions.Laplace` random effects; the batch integral is their sum. A
+truncated Laplace with its kink farther away has one piece, its support.
 """
 struct _KinkSplitREs{M <: KinkSplitRE} <: AbstractREMeasure
     pieces::Vector{M}

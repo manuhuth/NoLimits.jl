@@ -359,6 +359,8 @@ function _ghq_adaptive_measure(
         # Warm start from the EB mode as in the fit; a cold start at u = 0 can miss the mode.
         b = b_star === nothing ?
             _ghq_bstar_batch(dm, info, θ_val, const_cache, ll_cache; inner = inner) : b_star
+        mk = _ghq_kink_measure(dm, info, θu_re, const_cache, ll_cache, b; unbounded = false)
+        mk === nothing || return mk
         mt = build_adaptive_transport_measure(
             prior_measure, dm, info, θ_val, const_cache, ll_cache; b_star = b
         )
@@ -394,20 +396,28 @@ end
 # pieces for K kinks near the mode); larger ones keep the unsplit rule, with a warning.
 const _GHQ_MAX_KINKS = 6
 
-# The mode-centered rule split at the kinks of `Distributions.Laplace` random effects (#595):
-# for a batch whose mode `b_star` is held at the location μ of such a coordinate, or within
-# 8.3 posterior SD of it, one piece per side of each such kink ([`KinkSplitRE`](@ref)). A held
-# coordinate is set to μ; the slopes of the two branches at the center are g_s ∓ 1/s
-# (`_edge_kink_pieces`). Under ForwardDiff the center follows μ on held coordinates and the
-# restricted implicit-function derivative on the others (`_ghq_lift_center`); scale and
-# slopes are recomputed there, so the gradient is that of the rule's value. `nothing`: no
-# such coordinate, more than `_GHQ_MAX_KINKS` Laplace coordinates, or -H not definite.
+# The mode-centered rule split at the kinks of `Distributions.Laplace` random effects (#595),
+# truncated ones included (#607): for a batch whose mode `b_star` is held at the location μ of
+# such a coordinate, or within 8.3 posterior SD of it, one piece per side of each such kink
+# ([`KinkSplitRE`](@ref)). A held coordinate is set to μ; the slopes of the two branches at
+# the center are g_s ∓ 1/s (`_edge_kink_pieces`). A truncated Laplace always has its support
+# as outer bounds. Under ForwardDiff the center follows μ, or its support edge, on held
+# coordinates and the restricted implicit-function derivative on the others
+# (`_ghq_lift_center`); scale and slopes are recomputed there, so the gradient is that of the
+# rule's value. `unbounded`: every random effect of the batch has support ℝ. `nothing`: no
+# such coordinate, another random effect with bounded support, more than `_GHQ_MAX_KINKS`
+# Laplace coordinates, or -H not definite.
 function _ghq_kink_measure(
         dm::DataModel, info::REBatchInfo, θu_re::ComponentArray,
-        const_cache::REConstantsCache, ll_cache::_LLCache, b_star
+        const_cache::REConstantsCache, ll_cache::_LLCache, b_star; unbounded::Bool = true
     )
     ll_cache.re_kink || return nothing
     θf = _laplace_floatize(θu_re)
+    if !unbounded
+        b_star === nothing && return nothing
+        b_star = _ghq_box_mode(dm, info, θf, const_cache, ll_cache, b_star)
+        b_star === nothing && return nothing
+    end
     coords = _edge_coords(dm, info, θf, b_star, ll_cache)
     coords === nothing && return nothing
     js, sg, act = coords
@@ -421,16 +431,18 @@ function _ghq_kink_measure(
     C0 = cholesky(Symmetric(-H0); check = false)
     issuccess(C0) || return nothing
     Σ0 = inv(C0)
+    entry(m, s) = findfirst(k -> js[k] == js[m] && sg[k] == s, eachindex(js))
+    near(m) = act[m] || abs(b[js[m]] - ef[m]) <= _EDGE_FAR_Z * sqrt(Σ0[js[m], js[m]])
     ks = [
         m for m in eachindex(js) if sg[m] == 0 &&
-            (act[m] || abs(b[js[m]] - ef[m]) <= _EDGE_FAR_Z * sqrt(Σ0[js[m], js[m]]))
+            (near(m) || entry(m, -1) !== nothing || entry(m, 1) !== nothing)
     ]
     isempty(ks) && return nothing
     F = _LaplaceLogfBatch(dm, info, θu_re, const_cache, ll_cache)
     dual = eltype(θu_re) <: ForwardDiff.Dual
     e = dual ? _edge_values(dm, info, θu_re, ll_cache, coords) : ef
-    held = [m for m in ks if act[m]]
-    x = dual ? _ghq_lift_center(F, b, -H0, js[held], _kink_up.(e[held])) : b
+    held = [m for m in eachindex(js) if act[m]]
+    x = dual ? _ghq_lift_center(F, b, -H0, js[held], [e[m] + (b[js[m]] - ef[m]) for m in held]) : b
     H = dual ? ForwardDiff.hessian(F, x) : H0
     g = ForwardDiff.gradient(F, x)
     (all(v -> isfinite(_laplace_value(v)), H) && all(v -> isfinite(_laplace_value(v)), g)) ||
@@ -443,25 +455,66 @@ function _ghq_kink_measure(
     Σ = inv(C)
     Cp = cholesky(Symmetric(Σ[π, π]); check = false)
     issuccess(Cp) || return nothing
-    r = [e[findfirst(k -> js[k] == js[m] && sg[k] == 2, eachindex(js))] for m in ks]
-    xk = [x[js[m]] - e[m] for m in ks]
-    gs = [
-        act[m] ? g[js[m]] + r[i] : (_laplace_value(xk[i]) >= 0 ? r[i] : -r[i])
-            for (i, m) in enumerate(ks)
-    ]
     T = promote_type(eltype(x), eltype(H), eltype(e), eltype(g))
     S = convert(Matrix{T}, Matrix(Cp.L))
     xT = convert(Vector{T}, x)
-    a = convert(Vector{T}, -xk)
     ldS = convert(T, -sum(log, diag(C.L)))
     prior = _CenteredPriorLogf(dm, info, θu_re, ll_cache)
-    pieces = map(vec(collect(Iterators.product(ntuple(_ -> (1, -1), K)...)))) do sides
-        side = collect(Int, sides)
-        gσ = [gs[i] - side[i] * r[i] for i in 1:K]
-        β = convert(Vector{T}, transpose(S[1:K, 1:K]) * gσ)
-        KinkSplitRE(xT, S, π, K, a, β, side, ldS, prior, nb)
+    support = NTuple{2, Float64}[]
+    # per coordinate its pieces (lower bound, upper bound, slope of the branch at the center)
+    sides = map(ks) do m
+        j = js[m]
+        r = e[entry(m, 2)]
+        l, u = entry(m, -1), entry(m, 1)
+        lo, hi = (k === nothing ? convert(T, s) : convert(T, e[k] - x[j]) for (k, s) in ((l, -Inf), (u, Inf)))
+        push!(support, (l === nothing ? -Inf : _edge_inside(ef[l], -1), u === nothing ? Inf : _edge_inside(ef[u], 1)))
+        xk = x[j] - e[m]
+        up = _laplace_value(xk) >= 0
+        gs = act[m] ? g[j] + r : (up ? r : -r)
+        any(k -> k !== nothing && act[k], (l, u)) && (gs += g[j])   # on a support edge
+        near(m) || return [(lo, hi, convert(T, up ? gs - r : gs + r))]
+        σ = sqrt(Σ0[j, j])
+        _kink_gap(lo / σ, -xk / σ) && return [(lo, hi, convert(T, gs - r))]
+        _kink_gap(-xk / σ, hi / σ) && return [(lo, hi, convert(T, gs + r))]
+        return [(convert(T, -xk), hi, convert(T, gs - r)), (lo, convert(T, -xk), convert(T, gs + r))]
+    end
+    pieces = map(vec(collect(Iterators.product(sides...)))) do p
+        β = convert(Vector{T}, transpose(S[1:K, 1:K]) * T[s[3] for s in p])
+        KinkSplitRE(xT, S, π, K, T[s[1] for s in p], T[s[2] for s in p], β, support, ldS, prior, nb)
     end
     return _KinkSplitREs(pieces)
+end
+
+# The mode of a batch whose only random effects with bounded support are truncated Laplace
+# distributions with the kink inside (`nothing` for other batches). The inner solve of
+# GHQuadrature does not hold modes on a support edge, so this is done here from its result.
+function _ghq_box_mode(
+        dm::DataModel, info::REBatchInfo, θf::ComponentArray,
+        const_cache::REConstantsCache, ll_cache::_LLCache, b_star
+    )
+    tctx = _safe_theta_ctx(dm, info, θf, ll_cache)
+    tctx === nothing && return nothing
+    for (ri, re) in enumerate(get_re_names(get_laplace_cache(get_re_group_info(dm))))
+        rinfo = get_re_info(info)[ri]
+        for li in eachindex(get_levels(get_re_map(rinfo)))
+            d = getproperty(tctx.dists[ri][li], re)
+            _re_unbounded(d, rinfo) || (d isa Truncated && _split_kink(d) !== nothing) || return nothing
+        end
+    end
+    bounds = _edge_bounds(dm, info, tctx; pin = true)
+    bounds === nothing && return nothing
+    lo, hi = bounds
+    f = _LaplaceLogfBatch(dm, info, θf, const_cache, ll_cache, tctx)
+    b = Float64[clamp(_laplace_value(b_star[j]), lo[j], hi[j]) for j in eachindex(lo)]
+    tol = 1.0e-6
+    r = _re_kink_snap(dm, info, θf, const_cache, ll_cache, tctx, bounds, b, f(b), tol)
+    if r === nothing
+        g = ForwardDiff.gradient(f, b, _logfb_grad_cfg(f, b), Val(false))
+        all(isfinite, g) || return nothing
+        (maximum(abs, g) <= tol && !_edge_reached(b, bounds)) && return b
+        r = _edge_pin_kinks(f, b, g, lo, hi, tol, _edge_kinks(dm, info, tctx), nothing)
+    end
+    return r === nothing ? b : r.b
 end
 
 # The Float64 center x̂ lifted to the outer Duals of F (which closes over the Dual θ): the
@@ -904,13 +957,12 @@ function _fit_model_scalar(
         ebe_cache, dm, batch_infos, θ_hat_u, const_cache, ll_cache,
         inner_opts.grad_tol; label = string(nameof(typeof(method)))
     )
-    # Modes at the kink of a Laplace random effect (#595): a note where the rule is split, a
-    # warning where it is not.
-    let bs = ebe_cache.bstar_cache.b_star, label = string(nameof(typeof(method)))
-        nu = _re_kink_count(dm, batch_infos, θ_hat_u, bs, ll_cache; unsplit = true)
-        _note_re_kink(label, _re_kink_count(dm, batch_infos, θ_hat_u, bs, ll_cache) - nu, "quadrature rule")
-        _warn_re_kink(label, nu; fit = true) && (converged = false)
-    end
+    # Modes at a kink of a random-effect density (#595, #607): a note where the rule is split,
+    # a warning where it is not.
+    _re_kink_postfit(
+        string(nameof(typeof(method))), dm, batch_infos, θ_hat_u, ebe_cache.bstar_cache.b_star,
+        const_cache, ll_cache; ghq = true
+    ) && (converged = false)
 
     rule_check = _ghq_rule_check(
         dm, batch_infos, θ_hat_u, const_cache, ll_cache, method.level,

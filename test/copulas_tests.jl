@@ -226,6 +226,18 @@ import Turing   # MCMC/VI need the Turing extension loaded (#36)
         @test_throws ArgumentError lp(
             Copulas.SklarDist(Copulas.ClaytonCopula(2, 2.0), (Normal(), Poisson(2.0))), [0.1, 2]
         )
+        # A Dual Binomial margin whose probability rounds to 1 (#604).
+        sat(x) = 1 / (1 + exp(-x))
+        mix3(x) = NoLimits._outcome_dist(MixtureModel, [NoLimits._outcome_dist(Binomial, 3, sat(x)), Binomial(3, 0.4)], [0.7, 0.3])
+        for C in (
+                    Copulas.IndependentCopula(2), Copulas.ClaytonCopula(2, 2.0), Copulas.FrankCopula(2, 3.0),
+                    Copulas.FGMCopula(2, 0.5), Copulas.GaussianCopula([1.0 0.4; 0.4 1.0]),
+                ), m1 in (x -> NoLimits._outcome_dist(Binomial, 3, sat(x)), mix3)
+            fs = x -> lp(Copulas.SklarDist(C, (m1(x), Poisson(x / 20))), [3, 1])
+            vd = fs(ForwardDiff.Dual(40.0, 1.0))
+            @test ForwardDiff.value(vd) ≈ fs(40.0) rtol = 1.0e-10
+            @test ForwardDiff.partials(vd, 1) ≈ FiniteDifferences.central_fdm(5, 1)(fs, 40.0) rtol = 1.0e-6
+        end
         gsk(ρ, l1 = 2.0, l2 = 3.0) = Copulas.SklarDist(Copulas.GaussianCopula([1 ρ; ρ 1]), (Poisson(l1), Poisson(l2)))
         for ρ in (0.3, 0.9)
             @test sum(exp(lp(gsk(ρ), [a, b])) for a in 0:60, b in 0:60) ≈ 1 atol = 1.0e-8

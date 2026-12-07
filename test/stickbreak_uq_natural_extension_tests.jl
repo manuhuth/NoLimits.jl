@@ -335,7 +335,11 @@ using Random
             )
         )
         dm = DataModel(model, df; primary_id = :ID, time_col = :t)
-        res = fit_model(dm, NoLimits.MLE(; optim_kwargs = (maxiters = 2,)))
+        # The data identify only T[1, 1] - T[2, 1]; the extra term makes the Hessian positive
+        # definite at the optimum, so that the draws exist (#602).
+        res = fit_model(
+            dm, NoLimits.MLE(); extra_objective = θ -> 50 * sum(abs2, θ.T .- [0.8 0.2; 0.3 0.7])
+        )
 
         uq = compute_uq(res; n_draws = 30, rng = MersenneTwister(42))
 
@@ -400,7 +404,11 @@ using Random
             )
         )
         dm = DataModel(model, df; primary_id = :ID, time_col = :t)
-        res = fit_model(dm, NoLimits.MLE(; optim_kwargs = (maxiters = 2,)))
+        # As above: the data identify only a * (pi[1] - pi[3]).
+        res = fit_model(
+            dm, NoLimits.MLE();
+            extra_objective = θ -> 5 * log(θ.a)^2 + 50 * sum(abs2, θ.pi .- [0.3, 0.4, 0.3])
+        )
 
         uq = compute_uq(res; n_draws = 30, rng = MersenneTwister(99))
 

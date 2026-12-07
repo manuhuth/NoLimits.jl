@@ -492,39 +492,24 @@ function _multistart_initials(
     return all_starts
 end
 
-# Prior-mean plug-in value for one RE; 0/zeros fallback when `mean` is unavailable.
-function _re_mean_or_zero(dist, dim::Int, is_scalar::Bool)
-    if is_scalar || dim == 1
-        v = 0.0
-        try
-            v = Float64(_re_mean(dist))
-        catch
-        end
-        return v
-    else
-        v = zeros(dim)
-        try
-            m = _re_mean(dist)
-            if m isa AbstractVector && length(m) == dim
-                v = Float64.(m)
-            end
-        catch
-        end
-        return v
-    end
-end
-
-# Prior-mean plug-in η as a ComponentArray: each RE at `mean` (0/zeros fallback).
-# `nlev[ri]` is the number of levels this individual spans for RE `ri` — crossed
-# individuals need one entry per level, the same layout the likelihood path uses (#226).
-function _prior_mean_eta(dists, re_cache, nlev = nothing)
+# Prior-mean plug-in η of individual `i` as a ComponentArray: each RE at the population value
+# of `predict(re_mode = :population)`. `means` holds the values already computed at this θ,
+# one per RE and value of the constant covariates in its distribution: a flow needs a Monte
+# Carlo mean. Crossed individuals need one entry per level, the same layout the likelihood
+# path uses (#226).
+function _prior_mean_eta(dm::DataModel, dists, i::Int, means::Dict)
+    model = get_model(dm)
+    re_cache = get_laplace_cache(get_re_group_info(dm))
+    re_syms = get_re_syms(get_random(model))
+    const_names = get_covariates(model).constants
+    const_cov = get_const_cov(get_individuals(dm)[i])
     pairs = Pair{Symbol, Any}[]
     for (ri, re) in enumerate(get_re_names(re_cache))
         dim = get_dims(re_cache)[ri]
-        is_scalar = get_is_scalar(re_cache)[ri]
-        dist = getproperty(dists, re)
-        v = _re_mean_or_zero(dist, dim, is_scalar)
-        n = nlev === nothing ? 1 : nlev[ri]
+        ref = get_is_scalar(re_cache)[ri] || dim == 1 ? 0.0 : zeros(dim)
+        key = (re, [getproperty(const_cov, c) for c in intersect(getfield(re_syms, re), const_names)])
+        v = get!(() -> _cv_prior_mean(re, getproperty(dists, re), ref), means, key)
+        n = length(get_ind_level_ids(re_cache)[i][ri])
         rep = if n == 1
             v
         elseif v isa AbstractArray
@@ -537,9 +522,6 @@ function _prior_mean_eta(dists, re_cache, nlev = nothing)
     return ComponentArray(NamedTuple(pairs))
 end
 
-# Level counts per RE for individual `i` (all ones unless the design is crossed).
-_ind_nlev(re_cache, i) = map(length, get_ind_level_ids(re_cache)[i])
-
 function _build_mean_eta(dm::DataModel, θu::ComponentArray)
     re_cache = get_laplace_cache(get_re_group_info(dm))
     (re_cache === nothing || isempty(get_re_names(re_cache))) && return ComponentArray()
@@ -548,10 +530,11 @@ function _build_mean_eta(dm::DataModel, θu::ComponentArray)
     helpers = get_helper_funs(get_model(dm))
     n = length(get_individuals(dm))
     etas = Vector{ComponentArray}(undef, n)
+    means = Dict{Any, Any}()
     for i in 1:n
         const_cov = get_const_cov(get_individuals(dm)[i])
         dists = dists_builder(θu, const_cov, model_funs, helpers)
-        etas[i] = _prior_mean_eta(dists, re_cache, _ind_nlev(re_cache, i))
+        etas[i] = _prior_mean_eta(dm, dists, i, means)
     end
     return etas
 end
@@ -587,12 +570,13 @@ function _build_ebe_eta(dm::DataModel, θu::ComponentArray, ll_cache; maxiters::
     optimizer = OptimizationOptimJL.LBFGS(linesearch = LineSearches.BackTracking(maxstep = 1.0))
     n = length(get_individuals(dm))
     etas = Vector{ComponentArray}(undef, n)
+    means = Dict{Any, Any}()
     joint_score = 0.0
     for i in 1:n
         const_cov = get_const_cov(get_individuals(dm)[i])
         dists = dists_builder(θu, const_cov, model_funs, helpers)
         # Prior mean as the inner-optimization starting point.
-        η0_i = _prior_mean_eta(dists, re_cache, _ind_nlev(re_cache, i))
+        η0_i = _prior_mean_eta(dm, dists, i, means)
         axs = getaxes(η0_i)
         η0_flat = Vector(η0_i)
         # Weight 0 is removal: no EBE solve, no score term.
@@ -772,12 +756,15 @@ function _multistart_laplace_ll(dm::DataModel, res::FitResult)
         if get_likelihood_weights(dm) !== nothing || _multistart_has_edges(dm, θ_re, infos, cache)
             bstars = _multistart_laplace_modes(dm, θ_re, bstars, infos, constants_re, ll_cache)
         end
+        _dev_laplace_kink_warn("Multistart (ranking by the Laplace marginal)", dm, infos, θ_re, bstars, cc, cache)
         total = 0.0
         for bi in eachindex(infos)
             w = _batch_weight(dm, get_inds(infos[bi]))
             iszero(w) && continue
-            total += w * laplace_marginal(
-                dm, θ_re, infos[bi], bstars[bi]; const_cache = cc, cache = cache
+            total += w * _laplace_marginal_batch(
+                dm, θ_re, infos[bi],
+                _dev_edge_mode(:laplace_marginal, dm, infos[bi], θ_re, bstars[bi], cache);
+                const_cache = cc, cache = cache
             )
             isfinite(total) || break
         end

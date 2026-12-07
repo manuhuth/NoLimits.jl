@@ -63,6 +63,10 @@ Four backends are supported:
   `interval = :profile`) throw an `ArgumentError`. Valid options there are `method = :wald`
   with `vcov = :sandwich` (or `:auto`) and, for batch `weights` only, `method = :mcmc_refit`
   and `method = :chain` for MCMC/VI fits (MCMC rejects `likelihood_weights`).
+  When the Hessian at the estimate is not positive definite, the Wald standard errors,
+  intervals and draws of the parameters that load on its negative directions are `NaN`, for
+  both choices; a warning names them and the diagnostics list them as
+  `indefinite_parameters`.
 - `re_approx::Symbol = :auto`: random-effects approximation of the Wald Hessian for `MCEM`/`SAEM`
   (and custom `:wald_re`) fits: `:auto` selects `FOCEI`, or `Laplace` when an outcome
   distribution has no closed-form Fisher information; `:focei` or `:laplace` select one.

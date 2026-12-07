@@ -1,0 +1,636 @@
+using Test
+using NoLimits
+using LinearAlgebra
+using Distributions
+using DataFrames
+using ComponentArrays
+using OptimizationOptimJL
+using FiniteDifferences
+using ForwardDiff
+using Random
+using SciMLBase
+import Optimisers
+import Turing
+
+# The adaptive-quadrature measure must whiten the integrand: with -H = L*L', the scaling
+# matrix S has to satisfy S*S' = (-H)^{-1}, equivalently S'(-H)S = I. `inv(L)` is also
+# lower triangular and has the same determinant, so getting this wrong left the Laplace
+# term (level 1, single node at z=0) exact while every multi-node rule integrated a
+# sheared integrand -- AGHQ then failed to converge in the quadrature level.
+@testset "AGHQ measure whitens the integrand (S'(-H)S = I)" begin
+    model = @Model begin
+        @fixedEffects begin
+            tcl = RealNumber(log(0.05))
+            tv = RealNumber(log(1.0))
+            Ω = RealPSDMatrix([0.2 0.05; 0.05 0.15], scale = :cholesky)
+            σ = RealNumber(0.2, scale = :log)
+        end
+
+        @covariates begin
+            t = Covariate()
+        end
+
+        @randomEffects begin
+            η = RandomEffect(MvNormal(zeros(2), Ω); column = :ID)
+        end
+
+        @formulas begin
+            cp = exp(tcl + η[1]) / exp(tv + η[2])
+            y ~ Normal(cp, σ)
+        end
+    end
+
+    rng = Xoshiro(4)
+    df = DataFrame(
+        ID = repeat(1:10; inner = 4), t = repeat([0.5, 1.0, 2.0, 4.0], 10),
+        y = 0.05 .* exp.(0.3 .* randn(rng, 40))
+    )
+    dm = DataModel(model, df; primary_id = :ID, time_col = :t)
+    θ = get_θ0_untransformed(NoLimits.get_fixed(NoLimits.get_model(dm)))
+    θ_re = NoLimits.symmetrize_psd_parameters(θ, NoLimits.get_fixed(NoLimits.get_model(dm)))
+
+    _, infos, cc = NoLimits.build_re_batch_infos(dm, NamedTuple())
+    cache = NoLimits.build_likelihood_cache(dm; force_saveat = true)
+    bstars = NoLimits.empirical_bayes(dm, θ; rng = Xoshiro(2))
+
+    for bi in 1:3
+        rm = NoLimits.build_centered_re_measure(
+            bstars[bi], infos[bi], bi, θ_re, cc, dm, cache
+        )
+        @test rm !== nothing
+        H = NoLimits._laplace_hessian_b(
+            dm, infos[bi], θ_re,
+            Vector{Float64}(bstars[bi]), cc, cache, nothing, bi
+        )
+        A = rm.S' * (-H) * rm.S
+        @test isapprox(A, I(size(A, 1)); rtol = 1.0e-6, atol = 1.0e-6)
+        # the determinant was already right with the wrong factor, so assert the shape
+        @test isapprox(rm.S * rm.S', inv(-H); rtol = 1.0e-6, atol = 1.0e-8)
+    end
+end
+
+# Issue #98: the quadrature was centered on the RE prior, whose scale is far wider
+# than the batch posterior. The signed Smolyak weights then drift away from the
+# integral as the level rises and regularly flip the batch marginal negative,
+# which the caller turns into -Inf (objective Inf, singular Wald Hessian, no
+# recovery). The rule is now centered on the EB mode.
+@testset "GHQuadrature is adaptive (issue #98)" begin
+    ri_model = @Model begin
+        @fixedEffects begin
+            a = RealNumber(2.0)
+            b = RealNumber(-0.5)
+            σ = RealNumber(0.3, scale = :log)
+            Ω = RealPSDMatrix([0.4 0.15; 0.15 0.25], scale = :cholesky)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @randomEffects begin
+            η = RandomEffect(MvNormal(zeros(2), Ω); column = :ID)
+        end
+        @formulas begin
+            mu = (a + η[1]) + (b + η[2]) * t
+            y ~ Normal(mu, σ)
+        end
+    end
+
+    ts = collect(range(0.0, 2.0; length = 8))
+    function _ri_df(nid)
+        rng = Xoshiro(1)
+        Ω = [0.4 0.15; 0.15 0.25]
+        ID = String[]
+        T = Float64[]
+        Y = Float64[]
+        for i in 1:nid
+            e = rand(rng, MvNormal(zeros(2), Ω))
+            for tt in ts
+                push!(ID, "s$i")
+                push!(T, tt)
+                push!(Y, (2.0 + e[1]) + (-0.5 + e[2]) * tt + 0.3 * randn(rng))
+            end
+        end
+        return DataFrame(ID = ID, t = T, y = Y)
+    end
+
+    @testset "batch marginal matches the exact linear-Gaussian value" begin
+        dm = DataModel(ri_model, _ri_df(6); primary_id = :ID, time_col = :t)
+        fe = NoLimits.get_fixed(NoLimits.get_model(dm))
+        θ = NoLimits.get_θ0_untransformed(fe)
+        θ_re = NoLimits._symmetrize_psd_params(θ, fe)
+        _, infos, cc = NoLimits._build_re_batch_infos(dm, NamedTuple())
+        cache = NoLimits.build_ll_cache(dm; force_saveat = true)
+        cache = cache isa AbstractVector ? cache[1] : cache
+
+        # y_i ~ N(a .+ b .* t, σ²I + Z Ω Z') for this model, so the marginal is exact.
+        Z = hcat(ones(length(ts)), ts)
+        V = Symmetric(
+            0.3^2 * Matrix(I, length(ts), length(ts)) +
+                Z * [0.4 0.15; 0.15 0.25] * Z'
+        )
+        rows = NoLimits.get_row_groups(dm).obs_rows
+        for bi in 1:3
+            inds = NoLimits.get_inds(infos[bi])
+            @test length(inds) == 1
+            y = NoLimits.get_df(dm).y[rows[only(inds)]]
+            exact = logpdf(MvNormal(2.0 .- 0.5 .* ts, V), Vector{Float64}(y))
+            for level in (3, 5)
+                bll = NoLimits._ghq_batch_ll(dm, infos[bi], θ_re, cc, cache, level)
+                @test isfinite(bll)
+                @test isapprox(bll, exact; rtol = 1.0e-5)
+            end
+        end
+        # The prior-centered level-2 sum of batch 1 is negative: `fallback = false` (used by
+        # the post-fit rule check, #424) reports it instead of using the level-1 rule.
+        m1 = NoLimits.build_re_measure_from_batch(infos[1], θ_re, cc, dm, cache)
+        sg2 = NoLimits.get_sparse_grid(2, 2)
+        @test NoLimits.batch_loglik_ghq(dm, infos[1], θ_re, m1, sg2, cc, cache; fallback = false) == -Inf
+        @test NoLimits.batch_loglik_ghq(dm, infos[1], θ_re, m1, sg2, cc, cache) ≈
+            NoLimits.batch_loglik_ghq(dm, infos[1], θ_re, m1, NoLimits.get_sparse_grid(2, 1), cc, cache)
+        # the mode-centered rule of an MvNormal random effect does not allocate per node: only
+        # the per-node result vector may grow (#515; before: 168 B per node)
+        mc = NoLimits._ghq_adaptive_measure(dm, infos[1], θ_re, cc, cache, m1, nothing)
+        @test mc isa NoLimits.CenteredREMeasure
+        sl, sh = NoLimits.get_sparse_grid(2, 3), NoLimits.get_sparse_grid(2, 5)
+        kern(sg) = NoLimits.batch_loglik_ghq(dm, infos[1], θ_re, mc, sg, cc, cache)
+        kern(sl), kern(sh)
+        dn = size(sh.nodes, 2) - size(sl.nodes, 2)
+        @test @allocated(kern(sh)) - @allocated(kern(sl)) <= 16 * dn
+    end
+
+    @testset "fit recovers what Laplace recovers, with a finite objective" begin
+        dm = DataModel(ri_model, _ri_df(30); primary_id = :ID, time_col = :t)
+        θ0 = NoLimits.get_θ0_untransformed(NoLimits.get_fixed(ri_model))
+        θ0 = ComponentArray(copy(θ0), getaxes(θ0))
+        θ0.a = 1.0
+        θ0.b = 0.0
+        θ0.σ = 1.0
+        θ0.Ω = [1.0 0.0; 0.0 1.0]
+        kw = (; theta_0_untransformed = θ0, serialization = NoLimits.EnsembleSerial())
+        res_l = fit_model(dm, NoLimits.Laplace(); kw...)
+        res_g = fit_model(dm, NoLimits.GHQuadrature(level = 5); kw...)
+
+        @test isfinite(get_objective(res_g))
+        # qualified: MCMCChains also exports get_params, ambiguous when batched
+        p_l = NoLimits.get_params(res_l; scale = :untransformed)
+        p_g = NoLimits.get_params(res_g; scale = :untransformed)
+        # This model is linear-Gaussian, so Laplace is exact and adaptive
+        # quadrature must reproduce it at any level.
+        @test isapprox(p_g.σ, p_l.σ; rtol = 0.02)
+        @test isapprox(p_g.Ω, p_l.Ω; rtol = 0.15)
+        @test isapprox(get_objective(res_g), get_objective(res_l); rtol = 1.0e-4)
+    end
+end
+
+# Eight random effects per individual: the level-2 Smolyak rule puts weight -7 on the
+# mode. On a linear-Gaussian model the whitened integrand is constant, so adaptive GHQ
+# must still return the exact marginal at every level.
+@testset "AGHQ is exact for a linear-Gaussian model with 8 random effects" begin
+    model = @Model begin
+        @fixedEffects begin
+            a = RealNumber(1.0)
+            σ = RealNumber(0.3, scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @randomEffects begin
+            η = RandomEffect(MvNormal(zeros(8), Diagonal(fill(0.25, 8))); column = :ID)
+        end
+        @formulas begin
+            mu = a + η[1] + η[2] * t + η[3] * t^2 + η[4] * t^3 + η[5] * t^4 +
+                η[6] * t^5 + η[7] * t^6 + η[8] * t^7
+            y ~ Normal(mu, σ)
+        end
+    end
+    ts = collect(range(-1.0, 1.0; length = 12))
+    rng = Xoshiro(3)
+    df = DataFrame(ID = fill("s1", 12), t = ts, y = 1.0 .+ 0.6 .* randn(rng, 12))
+    dm = DataModel(model, df; primary_id = :ID, time_col = :t)
+    fe = NoLimits.get_fixed(NoLimits.get_model(dm))
+    θ = NoLimits._symmetrize_psd_params(NoLimits.get_θ0_untransformed(fe), fe)
+    _, infos, cc = NoLimits._build_re_batch_infos(dm, NamedTuple())
+    cache = NoLimits.build_ll_cache(dm; force_saveat = true)
+    cache = cache isa AbstractVector ? cache[1] : cache
+    Z = hcat([ts .^ k for k in 0:7]...)
+    exact = logpdf(MvNormal(ones(12), Symmetric(0.3^2 * I + 0.25 * Z * Z')), df.y)
+    for level in 1:3
+        @test isapprox(
+            NoLimits._ghq_batch_ll(dm, infos[1], θ, cc, cache, level), exact; atol = 1.0e-8
+        )
+    end
+    # Post-fit rule check (#424): an exact rule agrees with the finer one, no warning.
+    rc = @test_logs min_level = Base.CoreLogging.Warn NoLimits._ghq_rule_check(
+        dm, infos, θ, cc, cache, 1, Any[nothing]
+    )
+    @test rc.rule_check.finer_level == 3
+    @test rc.rule_check.loglikelihood ≈ exact atol = 1.0e-8
+    @test rc.rule_check.loglikelihood_finer ≈ exact atol = 1.0e-8
+    @test isempty(rc.rule_check.fallback_batches)
+    # The level-5 rule for 8 REs exceeds the node limit: the skipped check is reported (#594).
+    @test NoLimits._batch_grid_bound(dm, infos[1], 5) > NoLimits._GHQ_AUTO_MAX_NODES
+    rc3 = @test_logs (:warn, r"rule check was skipped") NoLimits._ghq_rule_check(
+        dm, infos, θ, cc, cache, 3, Any[nothing]
+    )
+    @test isnan(rc3.rule_check.loglikelihood_finer)
+end
+
+# Issue #151: on ill-conditioned batches the adaptive rule was rejected by the
+# *Laplace* admissibility test (λmin > 1e-8·λmax), which sent those batches back to
+# the prior-centered rule of #98; its signed sum turns negative, the batch marginal
+# becomes -Inf and the whole objective +Inf. That cliff amplified the 1e-16
+# reduction-order noise of a threaded/permuted run into an O(1) objective gap.
+@testset "GHQuadrature is order-invariant on ill-conditioned data (issue #151)" begin
+    ill_model = @Model begin
+        @fixedEffects begin
+            a = RealNumber(1.0)
+            b = RealNumber(0.0)
+            σ = RealNumber(0.5, scale = :log)
+            Ω = RealPSDMatrix([0.3 0.0; 0.0 0.3], scale = :cholesky)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @randomEffects begin
+            η = RandomEffect(MvNormal(zeros(2), Ω); column = :ID)
+        end
+        @formulas begin
+            mu = (a + η[1]) + (b + η[2]) * t
+            y ~ Normal(mu, σ)
+        end
+    end
+
+    # Mimics stress model M18: times over 1e-3..5e3, |y| over ~4 orders, 1-obs ids
+    # alongside one heavily observed id, Ω eigenvalues 0.25 vs 1e-6.
+    Ω_true = [0.25 2.0e-4; 2.0e-4 1.0e-6]
+    function _ill_df()
+        rng = Xoshiro(151)
+        L = cholesky(Symmetric(Ω_true)).L
+        rows = NamedTuple[]
+        function add!(id, n)
+            η = L * randn(rng, 2)
+            for _ in 1:n
+                t = 10.0^(rand(rng) * (log10(5000.0) + 3.0) - 3.0)
+                μ = (5.0 + η[1]) + (-0.002 + η[2]) * t
+                push!(rows, (; ID = id, t = t, y = μ + 0.3 * randn(rng)))
+            end
+        end
+        add!("id_01", 40)
+        for i in 2:9
+            add!("id_" * lpad(string(i), 2, '0'), 1)
+        end
+        for i in 10:24
+            add!("id_" * lpad(string(i), 2, '0'), 8)
+        end
+        df = DataFrame(rows)
+        return df[randperm(Xoshiro(3), nrow(df)), :]
+    end
+
+    df = _ill_df()
+    method = NoLimits.GHQuadrature(level = 3)
+
+    @testset "ill-conditioned but definite -H keeps the adaptive rule" begin
+        # One observation at a large time: -H = inv(Ω) + (1/σ²)[1 t; t t²] is positive
+        # definite but has condition number ≫ 1e8, which the Laplace test rejects.
+        df1 = DataFrame(ID = ["a"], t = [5000.0], y = [-5.0])
+        dm1 = DataModel(ill_model, df1; primary_id = :ID, time_col = :t)
+        θ0 = get_θ0_untransformed(NoLimits.get_fixed(NoLimits.get_model(dm1)))
+        θ = ComponentArray(copy(θ0), getaxes(θ0))
+        θ.σ = 0.3
+        θ.Ω = [4.0 0.0; 0.0 4.0]
+        θ_re = NoLimits.symmetrize_psd_parameters(
+            θ, NoLimits.get_fixed(NoLimits.get_model(dm1))
+        )
+        _, infos, cc = NoLimits.build_re_batch_infos(dm1, NamedTuple())
+        cache = NoLimits.build_likelihood_cache(dm1; force_saveat = true)
+        bstars = NoLimits.empirical_bayes(dm1, θ; rng = Xoshiro(2))
+        H = NoLimits._laplace_hessian_b(
+            dm1, infos[1], θ_re,
+            Vector{Float64}(bstars[1]), cc, cache, nothing, 1
+        )
+        # Admissible since #157 too: it factorizes without jitter. The old relative test
+        # (λmin > 1e-8·λmax) rejected it, which is what forced the fallback below.
+        @test NoLimits.negH_definite_without_jitter(H)
+        rm = NoLimits.build_centered_re_measure(
+            bstars[1], infos[1], 1, θ_re, cc, dm1, cache
+        )
+        @test rm !== nothing
+        @test isapprox(rm.S' * (-H) * rm.S, I(2); rtol = 1.0e-6, atol = 1.0e-6)
+        @test isfinite(NoLimits._ghq_batch_ll(dm1, infos[1], θ_re, cc, cache, 3, bstars[1]))
+    end
+
+    @testset "serial == threaded" begin
+        if Threads.nthreads() < 2
+            @info "skipped: needs Threads.nthreads() > 1"
+            @test true
+            return
+        end
+        dm_s = DataModel(
+            ill_model, df; primary_id = :ID, time_col = :t,
+            serialization = NoLimits.EnsembleSerial()
+        )
+        dm_t = DataModel(
+            ill_model, df; primary_id = :ID, time_col = :t,
+            serialization = NoLimits.EnsembleThreads()
+        )
+        o_s = get_objective(
+            fit_model(
+                dm_s, method; serialization = NoLimits.EnsembleSerial()
+            )
+        )
+        o_t = get_objective(
+            fit_model(
+                dm_t, method; serialization = NoLimits.EnsembleThreads()
+            )
+        )
+        @test isfinite(o_s)
+        @test isapprox(o_s, o_t; rtol = 1.0e-6)
+    end
+
+    @testset "permuting and relabelling individuals" begin
+        dm = DataModel(
+            ill_model, df; primary_id = :ID, time_col = :t,
+            serialization = NoLimits.EnsembleSerial()
+        )
+        ids = unique(df.ID)
+        perm = randperm(Xoshiro(7), length(ids))
+        relabel = Dict(
+            ids[i] => "z" * lpad(string(perm[i]), 3, '0')
+                for i in eachindex(ids)
+        )
+        df2 = copy(df)
+        df2.ID = [relabel[i] for i in df.ID]
+        df2 = df2[sortperm(df2.ID), :]
+        dm2 = DataModel(
+            ill_model, df2; primary_id = :ID, time_col = :t,
+            serialization = NoLimits.EnsembleSerial()
+        )
+        kw = (; serialization = NoLimits.EnsembleSerial())
+        res_a = fit_model(dm, method; kw...)
+        res_b = fit_model(dm2, method; kw...)
+        oa = get_objective(res_a)
+        ob = get_objective(res_b)
+        @test isfinite(oa)
+        @test abs(oa - ob) <= 1.0e-8 * max(abs(oa), 1.0)
+        # qualified: MCMCChains also exports get_params, ambiguous when batched
+        pa = NoLimits.get_params(res_a; scale = :untransformed)
+        pb = NoLimits.get_params(res_b; scale = :untransformed)
+        @test maximum(abs.(collect(pa) .- collect(pb))) <= 1.0e-6
+    end
+end
+
+# #176: adaptive centering is skipped when a crossed batch is not purely Gaussian, and the
+# prior-centered Smolyak rule's signed weights used to turn the batch marginal negative at
+# level >= 2 - reported as an Inf objective for the whole fit.
+@testset "mixed Gaussian/non-Gaussian crossed batch stays finite" begin
+    model = @Model begin
+        @fixedEffects begin
+            a = RealNumber(0.5)
+            σ = RealNumber(0.3, scale = :log)
+            ω_id = RealNumber(0.5, scale = :log)
+            α = RealNumber(2.0, scale = :log)
+            β = RealNumber(2.0, scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @randomEffects begin
+            η_id = RandomEffect(Normal(0.0, ω_id); column = :ID)
+            η_site = RandomEffect(Beta(α, β); column = :SITE)
+        end
+        @formulas begin
+            y ~ Normal(a + η_id + (η_site - 0.5), σ)
+        end
+    end
+    rng = Xoshiro(42)
+    df = DataFrame(
+        ID = repeat(1:6, inner = 2), SITE = repeat(1:6, inner = 2),
+        t = repeat([0.0, 1.0], 6), y = rand(rng, 12) .+ 0.5
+    )
+    dm = DataModel(model, df; primary_id = :ID, time_col = :t)
+    res = fit_model(
+        dm, GHQuadrature(level = 3, optim_kwargs = (maxiters = 5,));
+        rng = Xoshiro(42)
+    )
+    @test isfinite(get_objective(res))
+    rc = get_notes(res).rule_check
+    @test rc.level == 3 && rc.finer_level == 5
+    @test isfinite(rc.loglikelihood) && isfinite(rc.loglikelihood_finer)
+    @test rc.fallback_batches == Int[]
+    # 2-D non-Gaussian batch, unconverged rule: AD still matches FD of the objective (#424).
+    θ̂ = NoLimits.get_params(res; scale = :untransformed)
+    fv = v -> NoLimits.ghq_marginal(dm, ComponentArray(v, getaxes(θ̂)); level = 3)
+    v = collect(θ̂)
+    @test ForwardDiff.gradient(fv, v) ≈
+        FiniteDifferences.grad(central_fdm(5, 1), fv, v)[1] rtol = 1.0e-5 atol = 1.0e-7
+end
+
+@testset "Transports for one-sided shifted supports (#249 NL-05)" begin
+    # Pareto has support (θ, ∞) with θ ≠ 0, and GEV with ξ < 0 has support (-∞, μ - σ/ξ).
+    # Both used to pass prevalidation and then fail with "unsupported support".
+    m_par = @Model begin
+        @fixedEffects begin
+            a = RealNumber(0.5)
+            σ = RealNumber(0.3, scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @randomEffects begin
+            η = RandomEffect(Pareto(3.0, 3.0); column = :ID)
+        end
+        @formulas begin
+            y ~ Normal(a + η, σ)
+        end
+    end
+    m_gev = @Model begin
+        @fixedEffects begin
+            a = RealNumber(0.5)
+            σ = RealNumber(0.3, scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @randomEffects begin
+            η = RandomEffect(GeneralizedExtremeValue(0.0, 1.0, -0.5); column = :ID)
+        end
+        @formulas begin
+            y ~ Normal(a + η, σ)
+        end
+    end
+    rng = Xoshiro(4)
+    for (m, ηs) in (
+            (m_par, rand(rng, Pareto(3.0, 3.0), 6)),
+            (m_gev, rand(rng, GeneralizedExtremeValue(0.0, 1.0, -0.5), 6)),
+        )
+        df = DataFrame(
+            ID = repeat(1:6, inner = 3), t = repeat(0.0:2.0, 6),
+            y = 0.5 .+ repeat(ηs, inner = 3) .+ 0.3 .* randn(rng, 18)
+        )
+        dm = DataModel(m, df; primary_id = :ID, time_col = :t)
+        res = fit_model(dm, NoLimits.GHQuadrature(; level = 1, optim_kwargs = (maxiters = 2,)))
+        @test isfinite(NoLimits.get_objective(res))
+        @test NoLimits.get_objective(res) < 1.0e6
+    end
+end
+
+# ============================================================
+# Issue #286: ℝ-supported non-Gaussian REs must get the adaptive (mode-centered)
+# rule; on the prior-centered rule the estimate drifts *away* with the level.
+# ============================================================
+
+const _GHQ_GAMMA_DECAY_MODEL = @Model begin
+    @fixedEffects begin
+        a = RealNumber(2.0, scale = :log)
+        b = RealNumber(1.0, scale = :log)
+        σ = RealNumber(0.3, scale = :log)
+    end
+    @covariates begin
+        t = Covariate()
+    end
+    @randomEffects begin
+        η = RandomEffect(Gamma(a, b); column = :ID)
+    end
+    @formulas begin
+        y ~ Normal(η * exp(-0.3 * t), σ)
+    end
+end
+
+@testset "GHQuadrature leaves the start: EB warm starts only from accepted iterates (#456)" begin
+    # Warm starts from a far rejected trial made every backtracked trial near the start
+    # fail Armijo; the fit returned the start values with retcode Failure.
+    n = 20
+    df0 = DataFrame(ID = repeat(1:n, inner = 4), t = repeat([0.0, 1, 2, 4], n), y = 0.0)
+    dm0 = DataModel(_GHQ_GAMMA_DECAY_MODEL, df0; primary_id = :ID, time_col = :t)
+    sim = simulate_data(dm0; rng = MersenneTwister(5))
+    dm = DataModel(_GHQ_GAMMA_DECAY_MODEL, sim; primary_id = :ID, time_col = :t)
+    θ0 = ComponentArray(a = 2.0, b = 1.0, σ = 0.3)
+    r = fit_model(
+        dm, GHQuadrature(optim_kwargs = (; maxiters = 60)); theta_0_untransformed = θ0
+    )
+    p = NoLimits.get_params(r; scale = :untransformed)
+    @test maximum(abs, collect(p) .- collect(θ0)) > 1.0e-3
+    @test NoLimits.get_converged(r)
+end
+
+@testset "GHQuadrature edge modes of a bounded RE warn once, without self-advice (#594)" begin
+    # Gamma(0.5, b) prior and three subjects with negative data: EB modes on η = 0.
+    n = 12
+    rng = Xoshiro(2)
+    df = DataFrame(ID = repeat(1:n, inner = 4), t = repeat([0.0, 1, 2, 4], n), y = 0.0)
+    for i in 1:n
+        q = i <= 3 ? 0.0 : rand(rng, Gamma(0.5, 1.0))
+        for k in 1:4
+            r = 4(i - 1) + k
+            df.y[r] = (i <= 3 ? -0.5 : q * exp(-0.3 * df.t[r])) + 0.3 * randn(rng)
+        end
+    end
+    dm = DataModel(_GHQ_GAMMA_DECAY_MODEL, df; primary_id = :ID, time_col = :t)
+    # `:auto` refits at several levels; only the returned level reports.
+    res = @test_logs (:warn, r"only the returned empirical Bayes estimates are affected") min_level = Base.CoreLogging.Warn fit_model(
+        dm, GHQuadrature(); constants = (; a = 0.5)
+    )
+    @test NoLimits.get_method(res).level > 5
+end
+
+# ── Mini-batching over RE batches (#281) ─────────────────────────────────────
+
+struct _GHQMBRec
+    nb::Vector{Int}
+    it::Vector{Int}
+    rngs::Vector{Any}
+end
+function (r::_GHQMBRec)(nbatches::Int, iter::Int, rng)
+    push!(r.nb, nbatches)
+    push!(r.it, iter)
+    push!(r.rngs, rng)
+    return [1, 2]
+end
+
+@testset "GHQuadrature mini-batching (#281)" begin
+    dm = fx_re_dm()
+    ser = SciMLBase.EnsembleSerial()
+    lvl = 2
+
+    # `:all` reproduces the pre-#281 default path exactly.
+    r_def = fit_model(
+        dm, NoLimits.GHQuadrature(level = lvl, optim_kwargs = (; maxiters = 5));
+        serialization = ser
+    )
+    r_all = fit_model(
+        dm,
+        NoLimits.MiniBatch(
+            NoLimits.GHQuadrature(level = lvl, optim_kwargs = (; maxiters = 5));
+            schedule = :all
+        );
+        serialization = ser
+    )
+    @test NoLimits.get_objective(r_def) == NoLimits.get_objective(r_all)
+    @test NoLimits.get_params(r_def; scale = :transformed) ==
+        NoLimits.get_params(r_all; scale = :transformed)
+    # every batch selected + the same LBFGS reproduces the unwrapped fit
+    r_full = @test_logs (:warn, r"stochastic") match_mode = :any fit_model(
+        dm,
+        NoLimits.MiniBatch(
+            NoLimits.GHQuadrature(level = lvl, optim_kwargs = (; maxiters = 5));
+            schedule = 6, optimizer = NoLimits.GHQuadrature().optimizer
+        );
+        serialization = ser
+    )
+    @test NoLimits.get_objective(r_full) ≈ NoLimits.get_objective(r_def) rtol = 1.0e-8
+    @test NoLimits.get_params(r_full; scale = :transformed) ≈
+        NoLimits.get_params(r_def; scale = :transformed) rtol = 1.0e-6
+
+    # One schedule call per optimizer iteration, always with the fit rng.
+    rec = _GHQMBRec(Int[], Int[], Any[])
+    rng = MersenneTwister(1)
+    res_rec = fit_model(
+        dm,
+        NoLimits.MiniBatch(
+            NoLimits.GHQuadrature(level = lvl); schedule = rec, optimizer = Optimisers.Adam(0.05),
+            optim_kwargs = (; maxiters = 4)
+        );
+        rng = rng, serialization = ser
+    )
+    @test rec.it == collect(1:4)
+    @test all(==(6), rec.nb)
+    @test all(x -> x === rng, rec.rngs)
+    @test isfinite(NoLimits.get_objective(res_rec))
+
+    # Integer schedule: runs, finite objective, reproducible for a fixed rng.
+    mk() = fit_model(
+        dm,
+        NoLimits.MiniBatch(
+            NoLimits.GHQuadrature(level = lvl); schedule = 2, optimizer = Optimisers.Adam(0.05),
+            optim_kwargs = (; maxiters = 3)
+        );
+        rng = MersenneTwister(7), serialization = ser
+    )
+    res_a = mk()
+    @test isfinite(NoLimits.get_objective(res_a))
+    @test NoLimits.get_params(res_a; scale = :transformed) ==
+        NoLimits.get_params(mk(); scale = :transformed)
+
+    # The reported objective is the FULL-data one at the fitted parameters, with the
+    # penalty added exactly once (unscaled).
+    pen = (; a = 100.0)
+    res_pen = fit_model(
+        dm,
+        NoLimits.MiniBatch(
+            NoLimits.GHQuadrature(level = lvl); schedule = 2, optimizer = Optimisers.Adam(0.05),
+            optim_kwargs = (; maxiters = 3)
+        );
+        penalty = pen, rng = MersenneTwister(5), serialization = ser
+    )
+    θhat = NoLimits.get_params(res_pen; scale = :untransformed)
+    res_full = fit_model(
+        dm,
+        NoLimits.GHQuadrature(
+            level = lvl, optimizer = Optimisers.Adam(0.0),
+            optim_kwargs = (; maxiters = 1)
+        );
+        penalty = pen, theta_0_untransformed = θhat, serialization = ser
+    )
+    @test isapprox(
+        NoLimits.get_objective(res_pen), NoLimits.get_objective(res_full); rtol = 1.0e-8
+    )
+end

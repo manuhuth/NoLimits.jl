@@ -18,8 +18,9 @@ using Statistics
            precondition) <: FittingMethod
 
 Pooled estimation for models with random effects. Each individual's random effects are
-set to the **plug-in value of their RE distribution** (mean, falling back to median; a
-fixed-draw Monte-Carlo mean for normalizing flows), then the data log-likelihood alone is
+set to the **plug-in value of their RE distribution** (mean, falling back to median, which
+`LogitNormal` uses; a Gauss-Hermite mean for `MvLogitNormal`; a fixed-draw Monte-Carlo mean
+for normalizing flows), then the data log-likelihood alone is
 optimized over the free fixed effects. The plug-in is a function of the fixed effects and
 is recomputed at every objective evaluation, so parameters that shift the plug-in (e.g. a
 population mean inside the RE distribution) are estimated.
@@ -163,8 +164,9 @@ end
 #
 # Each RE gets one strategy, probed once at setup so the per-iteration path is
 # branch-stable and free of try/catch:
-#   :mean    closed-form mean(dist)             (Beta, Gamma, LogNormal, MvNormal, …)
-#   :median  closed-form median(dist)           (Cauchy, heavy-tailed t, …)
+#   :mean    closed-form mean(dist)             (Beta, Gamma, LogNormal, MvNormal, …);
+#            Gauss-Hermite mean for MvLogitNormal
+#   :median  closed-form median(dist)           (Cauchy, heavy-tailed t, LogitNormal, …)
 #   MC mean  fixed-base-draw reparameterized mean for normalizing flows
 #   :zero    fallback — plug-in is constant zero
 
@@ -213,6 +215,8 @@ function _pooled_plugin_strategies(
             :mean
         elseif _pooled_finite_or_nothing(() -> _re_median(dist)) !== nothing
             :median
+        elseif _pooled_finite_or_nothing(() -> _foce_re_mean(dist)) !== nothing
+            :mean  # quadrature mean (MvLogitNormal); LogitNormal has a median and keeps it
         else
             :zero
         end
@@ -237,7 +241,9 @@ function _pooled_eta_vector(dist, dim::Int, strategy, ::Type{T}) where {T}
     return Vector{T}(_pooled_eta_raw(dist, strategy))
 end
 
-_pooled_eta_raw(dist, strategy::Symbol) = strategy === :mean ? _re_mean(dist) : _re_median(dist)
+# `_foce_re_mean` is the value of `_re_population_mean` without its try/catch and Monte
+# Carlo fallback, so the plug-in stays a smooth function of θ (#603).
+_pooled_eta_raw(dist, strategy::Symbol) = strategy === :mean ? _foce_re_mean(dist) : _re_median(dist)
 
 function _pooled_eta_raw(dist, strategy::_PooledMCPlugin)
     zs = strategy.z
@@ -397,6 +403,15 @@ function _pooled_eta_layout(dm::DataModel)
     template = get_eta_template(lp_cache)
     dims = get_dims(lp_cache)
     nr = length(re_names)
+    # An RE distribution can only vary across individuals through CONSTANT covariates
+    # (validated at DataModel construction). When a RE's distribution expression references
+    # none, its plug-in value is individual-invariant and the first individual's value is
+    # reused: it can be expensive (NPF: one flow evaluation per stored draw; MvLogitNormal:
+    # a tensor quadrature).
+    model = get_model(dm)
+    re_syms = get_re_syms(get_random(model))
+    const_names = get_covariates(model).constants
+    reuse = [isempty(intersect(getfield(re_syms, re), const_names)) for re in re_names]
     # The pooled plug-in yields a SCALAR for every dim-1 RE, while the template
     # axes keep vector-valued dim-1 REs (e.g. a 1-input planar flow) as
     # 1-element vector components — formulas written against the scalar shape
@@ -405,7 +420,7 @@ function _pooled_eta_layout(dm::DataModel)
     template_compatible = template !== nothing &&
         all(ri -> (dims[ri] == 1) == get_is_scalar(lp_cache)[ri], eachindex(re_names))
     template_compatible &&
-        return _PooledEtaLayout(getaxes(template), length(template), ones(Int, nr), fill(false, nr))
+        return _PooledEtaLayout(getaxes(template), length(template), ones(Int, nr), reuse)
     # Crossed designs: an individual can span several levels of a grouping column, so
     # the η shape follows its level counts.
     level_ids = get_ind_level_ids(lp_cache)
@@ -421,15 +436,7 @@ function _pooled_eta_layout(dm::DataModel)
         return _PooledVaryingLayout(lays, [findall(==(nl), nlevs) for nl in pats])
     end
     # Heterogeneous shapes (e.g. a dim-1 NPF RE kept as a 1-vector in the template): axes
-    # from the plug-in shapes. An RE distribution can only vary across individuals through
-    # CONSTANT covariates (validated at DataModel construction). When a RE's distribution
-    # expression references none, its plug-in value is individual-invariant and the first
-    # individual's value is reused — `_pooled_eta_value` can be expensive (e.g. the NPF MC
-    # plug-in evaluates the flow once per stored draw).
-    model = get_model(dm)
-    re_syms = get_re_syms(get_random(model))
-    const_names = get_covariates(model).constants
-    reuse = [isempty(intersect(getfield(re_syms, re), const_names)) for re in re_names]
+    # from the plug-in shapes.
     axs, len = _pooled_shape_axes(re_names, dims, ones(Int, nr))
     return _PooledEtaLayout(axs, len, ones(Int, nr), reuse)
 end
@@ -1265,6 +1272,12 @@ function _fit_pooled(
         dm, θ_user_u;
         mc_draws = method.mc_draws, rng = rng
     )
+    for (re, strat) in zip(get_re_names(get_laplace_cache(get_re_group_info(dm))), strategies)
+        strat === :zero &&
+            @warn "Pooled: the distribution of random effect $(re) has neither a finite mean nor a " *
+            "finite median at the start values. The plug-in is constant zero; its distribution " *
+            "parameters cannot be estimated by Pooled()."
+    end
     strategies = _pooled_dual_safe_strategies(
         dm, θ_user_u, θ_user_t, inv_transform,
         strategies, method.mc_draws, rng

@@ -380,11 +380,13 @@ function _kink_detect!(
     return ks
 end
 
-# Modes at the kink of a `Distributions.Laplace` random-effect distribution (#595). log f has
-# a slope jump of 2/scale there. The Laplace and FOCEI value splits the integral at the kink
-# (laplace_edge.jl) and GHQuadrature splits its rule (`_ghq_kink_measure`) for batches with
-# at most `_GHQ_MAX_KINKS` Laplace random-effect coordinates; fits report such modes with a
-# note, and only an unsplit GHQ batch with a warning.
+# Kinks of random-effect distributions (#595, #607). The log density of
+# `Distributions.Laplace(μ, s)` has a slope drop of 2/s at μ; truncations, mixtures and affine
+# maps of it have kinks of the same kind. The Laplace and FOCEI value splits the integral at
+# the kink of a `Distributions.Laplace` (`_re_kink_splits`, laplace_edge.jl), and GHQuadrature
+# splits its rule (`_ghq_kink_measure`) in batches supported on the whole space with at most
+# `_GHQ_MAX_KINKS` such coordinates. Fits report modes held at a split kink with a note, and a
+# mode at or near a kink that is not split with a warning.
 const _RE_KINK_TOL = 1.0e-6
 # RE constructors without a kink, besides `_EDGE_FREE_RE_TYPES`. Any other name can return a
 # `Distributions.Laplace`, e.g. `ifelse` or a helper function; the distributions decide then.
@@ -397,54 +399,160 @@ function _re_kink_possible(dm::DataModel)
     return any(s -> !(s in _EDGE_FREE_RE_TYPES || s in _KINK_FREE_RE_TYPES), types)
 end
 
-# (held, total): Laplace random-effect coordinates of the batch with the mode at the
-# location, and all Laplace random-effect coordinates of the batch.
-function _re_kink_held(dm::DataModel, info::REBatchInfo, θ::ComponentArray, b, cache::_LLCache)
-    (get_n_b(info) == 0 || length(b) != get_n_b(info)) && return (0, 0)
+# Kinks of the log density of a univariate distribution (Float64 parameters) inside its
+# support: (location, slope drop) pairs.
+_re_kinks(::Any) = ()
+_re_kinks(d::Distributions.Laplace) =
+    ((Float64(Distributions.location(d)), 2 / Float64(Distributions.scale(d))),)
+_re_kinks(d::Truncated) = filter(k -> _kink_inside(k[1], _edge_support(d)...), _re_kinks(d.untruncated))
+_re_kinks(d::Distributions.AffineDistribution) =
+    map(k -> (Float64(d.μ + d.σ * k[1]), k[2] / abs(Float64(d.σ))), _re_kinks(d.ρ))
+# the slope of the mixture density drops by that of the component, w_k p_k(μ) times its own
+function _re_kinks(d::MixtureModel)
+    out = Tuple{Float64, Float64}[]
+    for (w, c) in zip(probs(d), components(d)), (μ, r) in _re_kinks(c)
+        w > 0 && push!(out, (μ, r * exp(log(w) + logpdf(c, μ) - logpdf(d, μ))))
+    end
+    return [(μ, sum(k[2] for k in out if k[1] == μ)) for μ in unique(first.(out))]
+end
+
+# The value splits the integral at the kink of this distribution (`_split_kink`).
+_re_kink_splits(d) = d isa Union{Distributions.Laplace, Truncated{<:Distributions.Laplace}}
+
+_at_re_kink(b, μ) = abs(Float64(_laplace_value(b)) - μ) <= _RE_KINK_TOL * max(1.0, abs(μ))
+
+# Univariate marginals of a random-effect distribution, for its kinks per coordinate.
+_kink_marginals(d::Distributions.UnivariateDistribution) = (d,)
+_kink_marginals(d::Distributions.Product) = d.v
+_kink_marginals(d::Distributions.ProductDistribution{1, 0}) = d.dists
+_kink_marginals(d) = something(_re_marginals(d), ())
+
+# Kinks of the random-effect density of a batch at θ: coordinate `j` of b, location `μ`,
+# slope `drop` and whether the Laplace value splits there.
+function _re_batch_kinks(dm::DataModel, info::REBatchInfo, θ::ComponentArray, cache::_LLCache)
+    out = @NamedTuple{j::Int, μ::Float64, drop::Float64, split::Bool}[]
+    get_n_b(info) == 0 && return out
     tctx = _safe_theta_ctx(dm, info, _laplace_floatize(θ), cache)
-    tctx === nothing && return (0, 0)
-    held = Ref(0)
-    total = Ref(0)
-    _edge_foreach_coord(dm, info, tctx.dists) do j, _, d
-        if d isa Distributions.Laplace
-            total[] += 1
-            μ = Distributions.location(d)
-            abs(Float64(_laplace_value(b[j])) - μ) <= _RE_KINK_TOL * max(1.0, abs(μ)) && (held[] += 1)
+    tctx === nothing && return out
+    for (ri, re) in enumerate(get_re_names(get_laplace_cache(get_re_group_info(dm))))
+        rinfo = get_re_info(info)[ri]
+        map = get_re_map(rinfo)
+        for (li, level_id) in enumerate(get_levels(map))
+            idx = map.level_to_index[level_id]
+            idx == 0 && continue
+            d = getproperty(tctx.dists[ri][li], re)
+            for (j, m) in zip(get_ranges(rinfo)[idx], _kink_marginals(d)), (μ, drop) in _re_kinks(m)
+                push!(out, (; j, μ, drop, split = get_is_scalar(rinfo) && _re_kink_splits(m)))
+            end
         end
-        return nothing
     end
-    return (held[], total[])
+    return out
 end
 
-# A mode at a kink in a batch the GHQ rule does not split.
-function _re_kink_unsplit(dm::DataModel, info::REBatchInfo, θ::ComponentArray, b, cache::_LLCache)
-    held, total = _re_kink_held(dm, info, θ, b, cache)
-    return held > 0 && total > _GHQ_MAX_KINKS
+# The mode b of the batch is held at a kink of the random-effect density.
+_re_kink_held(dm::DataModel, info::REBatchInfo, θ::ComponentArray, b, cache::_LLCache) =
+    length(b) == get_n_b(info) && any(k -> _at_re_kink(b[k.j], k.μ), _re_batch_kinks(dm, info, θ, cache))
+
+# A kink that is not split counts as near the mode when ignoring it changes the Laplace value
+# of the batch by more than this (nats).
+const _RE_KINK_NEAR = 0.01
+
+# That change for a mode z posterior SD from a kink with slope drop δ (per SD): the part of
+# the Gaussian expansion beyond the kink that the steeper branch does not have,
+# ∫_z^∞ φ(t) (1 - exp(-δ (t - z))) dt. Measured against quadrature split at the kink, it also
+# bounds the error the kink causes in the unsplit GHQ rules, which falls only like 1/level.
+_re_kink_excess(z, δ) = erfc(z / sqrt(2)) / 2 - exp(δ * z + _edge_logint(z, Inf, -δ))
+
+# The mode b of the batch lies at or near a kink that the Laplace value, or with `ghq` the
+# quadrature rule, does not split.
+function _re_kink_unsplit(
+        dm::DataModel, info::REBatchInfo, θ::ComponentArray, b,
+        const_cache::REConstantsCache, cache::_LLCache; ghq::Bool
+    )
+    length(b) == get_n_b(info) || return false
+    θf = _laplace_floatize(θ)
+    ks = _re_batch_kinks(dm, info, θf, cache)
+    isempty(ks) && return false
+    if ghq
+        m = build_re_measure_from_batch(info, θf, const_cache, dm, cache)
+        unbounded = m isa CompositeRE && m.unbounded
+        mk = _ghq_kink_measure(dm, info, θf, const_cache, cache, b; unbounded = unbounded)
+        mk === nothing || filter!(k -> !k.split, ks)
+    else
+        filter!(k -> !k.split, ks)
+    end
+    isempty(ks) && return false
+    any(k -> _at_re_kink(b[k.j], k.μ), ks) && return true
+    bf = Float64[_laplace_value(x) for x in b]
+    H = _laplace_hessian_b(dm, info, θf, bf, const_cache, cache, nothing, 1)
+    all(isfinite, H) || return false
+    C = cholesky(Symmetric(-H); check = false)
+    issuccess(C) || return false
+    Σ = inv(C)
+    return any(ks) do k
+        σ = sqrt(Σ[k.j, k.j])
+        _re_kink_excess(abs(bf[k.j] - k.μ) / σ, k.drop * σ) > _RE_KINK_NEAR
+    end
 end
 
-# Number of batches with a mode at such a kink (`unsplit`: only those the GHQ rule does not
-# split); 0 without a Laplace random effect.
-function _re_kink_count(dm::DataModel, infos, θ::ComponentArray, bstars, cache; unsplit::Bool = false)
-    _re_kink_possible(dm) || return 0
+# Numbers of batches (held, unsplit): with the mode at a kink that is split, and with the mode
+# at or near a kink that is not; (0, 0) without such a random effect.
+function _re_kink_count(
+        dm::DataModel, infos, θ::ComponentArray, bstars, const_cache::REConstantsCache, cache;
+        ghq::Bool
+    )
     c = cache isa AbstractVector ? cache[1] : cache
-    return count(eachindex(infos)) do bi
-        unsplit ? _re_kink_unsplit(dm, infos[bi], θ, bstars[bi], c) :
-            _re_kink_held(dm, infos[bi], θ, bstars[bi], c)[1] > 0
+    held, unsplit = 0, 0
+    c.re_kink || return (held, unsplit)
+    for (info, b) in zip(infos, bstars)
+        (b === nothing || iszero(_batch_weight(dm, get_inds(info)))) && continue
+        if _re_kink_unsplit(dm, info, θ, b, const_cache, c; ghq = ghq)
+            unsplit += 1
+        elseif _re_kink_held(dm, info, θ, b, c)
+            held += 1
+        end
     end
+    return (held, unsplit)
 end
 
 _re_kink_batches(n) = "$(n) batch$(n == 1 ? "" : "es")"
 
-# Warning for GHQ batches with a mode at a kink whose rule is not split; returns whether it warned.
-function _warn_re_kink(label::AbstractString, n::Integer; fit::Bool = false)
+# Warning for batches with a mode at or near a kink that is not split; returns whether it warned.
+function _warn_re_kink(label::AbstractString, n::Integer; ghq::Bool, fit::Bool = false)
     n > 0 || return false
-    @warn "$(label): the empirical Bayes modes of $(_re_kink_batches(n)) lie at the location of a `Distributions.Laplace` random-effect distribution, where its log density has a kink, and these batches have more than $(_GHQ_MAX_KINKS) Laplace random-effect coordinates, so the quadrature rule is not split at the kinks. The mode-centered rule does not hold there: its value exceeds the marginal likelihood by an amount that grows without bound as the Laplace scale goes to 0. Laplace and FOCEI split the integral at the kink; SAEM, MCEM and MCMC do not use these approximations.$(fit ? " The fit is marked as not converged." : "")"
+    what = ghq ? "quadrature rule" : "Laplace approximation"
+    why = ghq ? " (a mixture distribution, a batch with another random effect of bounded support, more than $(_GHQ_MAX_KINKS) Laplace random-effect coordinates, or a mode at which the rest of the log joint density is not concave)" :
+        " (a mixture distribution)"
+    @warn "$(label): the empirical Bayes modes of $(_re_kink_batches(n)) lie at or near the location of a `Distributions.Laplace` random-effect distribution or component, where the log density has a kink, and the $(what) is not split there$(why). The mode-centered $(what) does not hold at a kink: its value can exceed the marginal likelihood by an amount that grows without bound as the Laplace scale goes to 0. SAEM, MCEM and MCMC do not use this approximation.$(fit ? " The fit is marked as not converged." : "")"
     return true
 end
 
 # Note for fits with modes at a kink where the integral (or rule) was split.
 function _note_re_kink(label::AbstractString, n::Integer, what::AbstractString)
     n > 0 || return nothing
-    @info "$(label): the empirical Bayes modes of $(_re_kink_batches(n)) lie at the location of a `Distributions.Laplace` random-effect distribution, where its log density has a kink. The $(what) is split there into one half-line per side."
+    @info "$(label): the empirical Bayes modes of $(_re_kink_batches(n)) lie at the location of a `Distributions.Laplace` random-effect distribution, where its log density has a kink. The $(what) is split there into one piece per side."
     return nothing
+end
+
+# Post-fit report of both; returns whether the fit has to be marked not converged.
+function _re_kink_postfit(
+        label::AbstractString, dm::DataModel, infos, θ::ComponentArray, bstars, const_cache, cache;
+        ghq::Bool
+    )
+    held, unsplit = _re_kink_count(dm, infos, θ, bstars, const_cache, cache; ghq = ghq)
+    _note_re_kink(label, held, ghq ? "quadrature rule" : "Laplace approximation")
+    return _warn_re_kink(label, unsplit; ghq = ghq, fit = true)
+end
+
+# The gradient g of log f at a stored mode b without the coordinates held at a kink by slopes
+# of opposite sign on its two sides, for the post-fit EBE check.
+function _re_kink_project(g, dm::DataModel, info::REBatchInfo, θ::ComponentArray, b, cache::_LLCache)
+    cache.re_kink || return g
+    ks = filter(k -> _at_re_kink(b[k.j], k.μ), _re_batch_kinks(dm, info, θ, cache))
+    isempty(ks) && return g
+    gp = copy(g)
+    for k in ks
+        abs(gp[k.j]) <= k.drop * (1 + 1.0e-6) && (gp[k.j] = 0)
+    end
+    return gp
 end

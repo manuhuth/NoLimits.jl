@@ -2,6 +2,7 @@ using Test
 using NoLimits
 using DataFrames
 using Distributions
+using LinearAlgebra
 using ComponentArrays
 using ForwardDiff
 using Random
@@ -619,10 +620,45 @@ end
     )
     res = fit_model(ms, dm, NoLimits.Laplace(; optim_kwargs = (maxiters = 2,)))
     @test res isa NoLimits.MultistartFitResult
+
+    # LogitNormal, MvLogitNormal and a one-dimensional MvNormal were screened at 0, so a
+    # parameter of their distribution did not enter the score.
+    Σ2 = [0.5 0.1; 0.1 0.4]
+    model_p = @Model model begin
+        @randomEffects begin
+            p = RandomEffect(LogitNormal(a, 0.8); column = :ID)
+            q = RandomEffect(MvLogitNormal([a, 0.2], [0.5 0.1; 0.1 0.4]); column = :ID)
+            r = RandomEffect(MvNormal([a], [0.3;;]); column = :ID)
+        end
+        @formulas begin
+            y ~ Normal(p + q[1] + r[1], σ)
+        end
+    end
+    dm_p = DataModel(model_p, df; primary_id = :ID, time_col = :t)
+    θ = NoLimits.get_θ0_untransformed(NoLimits.get_fixed(model_p))
+    cands = map((-2.0, 0.2, 2.0)) do a
+        θa = copy(θ)
+        θa.a = a
+        θa
+    end
+    popmean(d) = NoLimits._re_population_mean(:x, d, length(d))
+    for θa in cands, η in NoLimits._build_mean_eta(dm_p, θa)
+        @test η.p == popmean(LogitNormal(θa.a, 0.8))
+        @test collect(η.q) == popmean(MvLogitNormal([θa.a, 0.2], Σ2))
+        @test only(η.r) == θa.a
+    end
+    _, sc = NoLimits._multistart_screen(
+        dm_p, ComponentArray[cands...], 3, (), NamedTuple(), EnsembleSerial(), :prior_mean, 3; progress = false
+    )
+    @test allunique(sc)
 end
 
-@testset "Multistart mean eta: NPF RE (no analytic mean, fallback to 0)" begin
-    # NormalizingPlanarFlow has no analytic mean — _build_mean_eta must fall back to 0.0
+@testset "Multistart mean eta: NPF RE (Monte Carlo mean)" begin
+    # NormalizingPlanarFlow has no analytic mean: the value of predict(re_mode = :population)
+    dm = fx_npf_dm()
+    θ = NoLimits.get_θ0_untransformed(NoLimits.get_fixed(NoLimits.get_model(dm)))
+    η_pop = NoLimits._default_random_effects_from_dm(dm, NamedTuple(), θ)
+    @test map(only ∘ collect, NoLimits._build_mean_eta(dm, θ)) == map(only ∘ collect, η_pop)
     ms = NoLimits.Multistart(
         dists = (; a = Normal(0.0, 1.0)), n_draws_requested = 4, n_draws_used = 2
     )
@@ -712,6 +748,48 @@ _ms_intr_hook(x) = _MS_INTR_ON[] && (_MS_INTR_CALLS[] += 1) == 1 ? throw(Interru
         score = NoLimits._build_ebe_eta(dm_re, θ_re, cache_re)[2]
         @test score ≈ NoLimits.laplace_marginal(dm_re, θ_re) rtol = 1.0e-6
     end
+
+    # A one-dimensional MvNormal RE gives the values of the scalar Normal RE. Its scalar
+    # prior-mean value had no logpdf method, so :ebe scored every candidate -Inf and
+    # complete_data_loglikelihood(eta = :mean) and re_logprior failed.
+    model_n = @Model begin
+        @covariates begin
+            t = Covariate()
+        end
+        @fixedEffects begin
+            a = RealNumber(0.2)
+            ω = RealNumber(0.5, scale = :log)
+            σ = RealNumber(0.3, scale = :log)
+        end
+        @randomEffects begin
+            η = RandomEffect(Normal(a, ω); column = :ID)
+        end
+        @formulas begin
+            y ~ Normal(η[1], σ)
+        end
+    end
+    model_m = @Model model_n begin
+        @randomEffects begin
+            η = RandomEffect(MvNormal([a], Diagonal([ω^2])); column = :ID)
+        end
+    end
+    dm_n, dm_m = (DataModel(m, fx_re_df(); primary_id = :ID, time_col = :t) for m in (model_n, model_m))
+    cands_n = NoLimits._multistart_initials(
+        dm_n, NoLimits.Multistart(dists = (; a = Normal(0.0, 1.0)), n_draws_requested = 5, n_draws_used = 5)
+    )
+    for s in (:ebe, :prior_mean)
+        sc_n, sc_m = map((dm_n, dm_m)) do d
+            NoLimits._multistart_screen(d, cands_n, 5, (), NamedTuple(), EnsembleSerial(), s, 30; progress = false)[2]
+        end
+        @test all(isfinite, sc_m)
+        @test sc_m ≈ sc_n rtol = 1.0e-10
+    end
+    θ_n = cands_n[2]
+    cdll(d, θ) = NoLimits.complete_data_loglikelihood(d, θ; eta = :mean)
+    @test cdll(dm_m, θ_n) ≈ cdll(dm_n, θ_n) rtol = 1.0e-12
+    ad_grad(d) = ForwardDiff.gradient(x -> cdll(d, ComponentArray(x, getaxes(θ_n))), collect(θ_n))
+    @test ad_grad(dm_m) ≈ ad_grad(dm_n) rtol = 1.0e-10
+    @test NoLimits.re_logprior(dm_m, 1, θ_n, (; η = 0.4)) ≈ NoLimits.re_logprior(dm_n, 1, θ_n, (; η = 0.4)) rtol = 1.0e-12
 
     # An interrupt in an EBE solve leaves the screen instead of scoring the candidate -Inf.
     model_i = @Model begin

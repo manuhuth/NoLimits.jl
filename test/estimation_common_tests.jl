@@ -5,6 +5,7 @@ using Distributions
 using ComponentArrays
 using Lux
 using ForwardDiff
+import FiniteDifferences
 using SciMLBase
 using Roots
 import Bijectors
@@ -1495,6 +1496,76 @@ end
     @test ForwardDiff.derivative(x -> logpdf(h.mk(sat(x)), 1), 40.0) ≈ ε rtol = 1.0e-8
     @test ForwardDiff.derivative(x -> logpdf(only(h.mkv([sat(x)])), 1), 40.0) ≈ ε rtol = 1.0e-8
     @test only(h.mkm([sat(ForwardDiff.Dual(40.0, 1.0))])) isa Binomial
+end
+
+@testset "Dual outcome containers score like Float64 (#604)" begin
+    sat(x) = 1 / (1 + exp(-x))
+    od = NoLimits._outcome_dist
+    score(d, y) = NoLimits._accum_obs_val(0.0, y, d, :y, 1)
+    bin(p) = od(Binomial, 3, p)
+    ber(p) = od(Bernoulli, p)
+    mix(c, w) = od(MixtureModel, c, w)
+    prod2(x) = product_distribution([bin(sat(x)), bin(sat(x - 1) / 2)])
+    mix2(x) = mix([bin(sat(x)), bin(sat(x) / 2)], [0.7, 0.3])
+    # every case has a component probability or weight that rounds to 0 or 1 at x = 40
+    cases = (
+        (prod2, [3, 1]),
+        (x -> product_distribution([bin(sat(x)), Poisson(1 + sat(x - 1))]), [3, 1]), # abstract component type
+        (x -> product_distribution(bin(sat(x)), Normal(x / 10, 1.0)), [3, 1.5]), # tuple of components
+        (mix2, 3),
+        (x -> mix([ber(1 - sat(x)), ber(sat(x) / 2)], [0.7, 0.3]), 1), # component at -Inf
+        (x -> mix([od(Geometric, sat(x)), od(Geometric, sat(x) / 2)], [0.7, 0.3]), 2),
+        (x -> mix([Binomial(3, 0.8), Binomial(3, 0.3)], [sat(x), 1 - sat(x)]), 2), # weight at 0
+        (x -> product_distribution([mix2(x), mix2(x - 1)]), [3, 2]),
+        (x -> mix([prod2(x), product_distribution([bin(0.5), bin(sat(x))])], [0.4, 0.6]), [3, 2]), # second product at -Inf
+        (x -> censored(bin(sat(x)); lower = 1), 3),
+        (x -> censored(mix2(x); lower = 1), 3),
+        (x -> 1 + bin(sat(x)), 4),
+        # inert truncation bounds have NaN partials in Distributions
+        (x -> mix([truncated(Normal(x / 10, x / 40), 0.0, Inf), Normal(x / 10, 1.0)], [0.7, 0.3]), 1.5),
+        (x -> truncated(mix([Normal(x / 10, 1.0), Normal(1.0, 2.0)], [sat(x), 1 - sat(x)]), 0.0, 9.0), 1.5),
+    )
+    fdm = FiniteDifferences.central_fdm(5, 1)
+    # log ∫ p(y | x) N(x; β, ω²) dx on a wide grid, whose far nodes saturate at both ends
+    z = range(-10.0, 10.0; length = 41)
+    function marginal(mk, y, v)
+        ls = map(zk -> (l = NoLimits._accum_obs_val(zero(eltype(v)), y, mk(v[1] + v[2] * zk), :y, 1); exp(l - zk^2 / 2)), z)
+        return log(sum(ls))
+    end
+    for (mk, y) in cases
+        d = mk(40.0)
+        @test NoLimits._fast_logpdf(d, y) === nothing # Float64 stays with `logpdf`
+        @test NoLimits._outcome_logpdf(d, y) === logpdf(d, y)
+        for f in (score, NoLimits._outcome_logpdf)
+            v = f(mk(ForwardDiff.Dual(40.0, 1.0)), y)
+            @test ForwardDiff.value(v) ≈ logpdf(d, y) atol = 1.0e-12
+            @test ForwardDiff.partials(v, 1) ≈ fdm(x -> f(mk(x), y), 40.0) atol = 1.0e-8
+            @test isfinite(ForwardDiff.derivative(x -> ForwardDiff.derivative(u -> f(mk(u), y), x), 40.0))
+        end
+    end
+    for (mk, y) in cases[1:12]
+        v0 = [2.0, 6.0]
+        f = v -> marginal(mk, y, v)
+        r = ForwardDiff.gradient!(ForwardDiff.DiffResults.GradientResult(v0), f, v0)
+        @test ForwardDiff.DiffResults.value(r) ≈ f(v0) rtol = 1.0e-12
+        @test ForwardDiff.DiffResults.gradient(r) ≈ FiniteDifferences.grad(fdm, f, v0)[1] rtol = 1.0e-7
+    end
+    # a weight of exactly 0 keeps its derivative p₂(y) / p₁(y) - 1
+    fw(w) = score(mix([Binomial(3, 0.8), Binomial(3, 0.3)], [1 - w, w]), 1)
+    @test ForwardDiff.derivative(fw, 0.0) ≈ pdf(Binomial(3, 0.3), 1) / pdf(Binomial(3, 0.8), 1) - 1
+    # impossible under every component, wrong length, partly observed: as for Float64
+    xd = ForwardDiff.Dual(40.0, 1.0)
+    @test score(mix([bin(sat(xd)), bin(sat(xd))], [0.4, 0.6]), 1) == -Inf
+    @test_throws DimensionMismatch score(prod2(xd), [3])
+    @test_throws "partially observed" score(prod2(xd), [3, missing])
+    @test_throws DomainError mix([Normal(), Normal()], [sat(xd), 0.5])
+    # multivariate HMM emission
+    hmm(x) = MVDiscreteTimeDiscreteStatesHMM(
+        [0.6 0.4; 0.5 0.5], (prod2(x), product_distribution([Binomial(3, 0.5), Binomial(3, 0.5)])), Categorical([0.5, 0.5])
+    )
+    @test ForwardDiff.value(logpdf(hmm(xd), [3, 1])) ≈ logpdf(hmm(40.0), [3, 1]) rtol = 1.0e-12
+    @test NoLimits._formulas_rewrite_calls(:(MixtureModel(c, w)), Set{Symbol}(), Set{Symbol}()) ==
+        :(_outcome_dist(MixtureModel, c, w))
 end
 
 # A dispatch-visible ensemble type: `_ensemble_nthreads` is the one place the

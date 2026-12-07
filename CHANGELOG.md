@@ -63,6 +63,20 @@ This release changes the plotting API without deprecation paths:
 
 ### Changes
 
+- Wald `compute_uq` at an estimate whose Hessian is not positive definite returns `NaN`
+  standard errors, covariances, intervals and draws for the parameters that load on the
+  negative directions, and finite values for the others (#602). Before, the negative
+  eigenvalues of the covariance were set to zero and these parameters got standard errors
+  close to zero; with `vcov = :sandwich` there was no warning either. A warning on every
+  call names the parameters, the diagnostics list them as `indefinite_parameters`, and
+  `summarize` and `plot_uq_distributions` report them. Results at a positive definite
+  Hessian are unchanged.
+- Wald standard errors, draws and the check for a degenerate sandwich no longer depend on
+  the units of the parameters (#608). Before, when the standard errors of correlated
+  parameters differed by a factor of about 1e7 or more, the smaller ones could be wrong. A
+  positive definite covariance is now returned as computed, and a projection works on the
+  matrix scaled to unit diagonal. The eigenvalues in the diagnostics (`vcov_min_eig_raw`,
+  `vcov_min_eig_used`, `vcov_min_eig_rel`) refer to that scaled matrix.
 - `SAEM` with `anneal_to_fixed` on a random effect shared by several individuals (e.g. a
   site-level effect) no longer fails with a `BoundsError` in the final EBE pass (#540). The
   last E-step draws used as EBE multistart candidates are mapped onto the batches of that
@@ -218,9 +232,20 @@ This release changes the plotting API without deprecation paths:
   `Uniform(-1, 1)` with data far outside) is now fitted with this approximation; the
   infeasible-fit result reported for that case since #247 (objective at the infeasibility
   wall, not converged, a note in the summary) no longer occurs there (#525). A stored
-  mode on an edge is the floating-point number next to the edge inside the support.
+  mode on an edge is the floating-point number next to the edge inside the support (`1e-50`
+  inside for an edge at 0).
+- `Laplace` and `FOCEI` treat a mode on the support edge 0 of a random effect with shape 1
+  (`Gamma(1, b)`, `Erlang(1, b)`, `Weibull(1, b)`, `Beta(1, b)`, also scaled) like one of
+  `Exponential(b)`, with the one-sided approximation (#601). Before, `Gamma`, `Erlang` and `Beta` used the standard
+  formula there, which gave a wrong objective and biased estimates, and `Weibull` had a NaN
+  outer gradient, so the fit returned its starting values.
+- `Laplace` and `FOCEI` fits warn when the density of a random effect behaves like a power of
+  the distance to its support edge with an exponent near 0 (`Gamma`, `Weibull` or `Beta` with
+  a shape near, but not equal to, 1) and the empirical Bayes modes of some individuals lie so
+  close to the edge that the estimated error of the approximation exceeds 0.1 for them (#609).
+  The objective, the estimates and the convergence flag are unchanged.
 - With `warm_starts = AcceptedWarmStarts(...)`, a mode that the multistart at an accepted
-  iterate finds on the support edge of a bounded random effect is held one float inside
+  iterate finds on the support edge of a bounded random effect is held just inside
   the edge, as in the inner solve (#525). Before, it was stored where the unconstrained
   local run stopped (e.g. exactly on the edge), so the one-sided approximation did not
   treat it as an edge mode and the EBE gradient warning fired.
@@ -464,6 +489,19 @@ This release changes the plotting API without deprecation paths:
   `penalty` and `extra_objective`, and with `likelihood_weights` it uses the modes of the
   weighted integrand. The returned run, the run scores and the kept candidates can change
   for these models; other models are unchanged.
+- `Multistart(screening = :prior_mean)` evaluates the candidates at the population mean that
+  `predict(re_mode = :population)` uses, as documented. Before, `LogitNormal`,
+  `MvLogitNormal`, normalizing-flow and one-dimensional `MvNormal` random effects were set
+  to 0, so parameters of their distribution did not affect the score. The start of the
+  `:ebe` solves changes in the same way. The kept candidates can change for these models;
+  random effects whose mean was already used are unchanged.
+- `Multistart(screening = :ebe)` gives finite scores for a one-dimensional `MvNormal` random
+  effect, equal to those of the scalar `Normal` one; every candidate scored `-Inf` before.
+  `complete_data_loglikelihood(...; eta = :mean)` and the per-individual `re_logprior` with
+  a scalar value raised a `MethodError` for the same reason and now work.
+- `SaemixMH` starts the random-walk step of a one-dimensional `MvNormal` or `MvLogNormal`
+  random effect at its prior standard deviation, as for `Normal` and `LogNormal`, instead of
+  at 1. Seeded `SAEM` and `MCEM` results of such models change within Monte Carlo error.
 - `Multistart(serialization = ...)` raises an `ArgumentError` for ensembles other than
   `EnsembleSerial()` and `EnsembleThreads()`, as `fit_model` does (#531); they used to
   run the starts serially without notice.
@@ -595,6 +633,19 @@ This release changes the plotting API without deprecation paths:
   eigenvalues, normal for rotations) and no longer depend on `n_draws` or the seed.
   Point estimates are unchanged.
 
+- `fit_cv` takes unseen random-effect levels at the population mean that
+  `predict(re_mode = :population)` uses (#603). Before, a `LogitNormal` random effect was
+  set to its median and an `MvLogitNormal` one to the zero vector, which is not on the
+  simplex, so cross-validation scores of such models change. `Pooled` and `PooledMap` use
+  the Gauss-Hermite mean for `MvLogitNormal` instead of the zero vector, so its parameters
+  can be estimated, and warn when a zero plug-in is chosen at the start. `Pooled` with a
+  scalar `LogitNormal` keeps the median, which the documentation now states.
+
+- `MCMC` with NUTS, HMC or another sampler that works in the unconstrained space raises an
+  `ArgumentError` for a `theta_0_untransformed` value on a bound of its prior support
+  (#605). It names the parameter, the value and the bound; before, Turing failed with
+  "failed to find valid initial parameters". `MH()` still accepts such a start.
+
 - `MCMC`, `VI` and `:mcmc_refit` restrict the rotation coefficients of a structured
   `RealLiePSDMatrix` to a bounded domain (#561). The matrix is periodic in them, so the
   sampled density in the free coordinates had no finite normalizing constant: NUTS ran
@@ -614,6 +665,28 @@ This release changes the plotting API without deprecation paths:
   convergence flag. `GHQuadrature` does not split batches with more than 6 such
   coordinates; with a held mode these still warn and are marked as not converged.
 
+- `Laplace`, `FOCEI` and `GHQuadrature` fits, their developer-API functions,
+  `get_marginal_likelihood` and the Laplace ranking of `Multistart` recognize the kinks of
+  `truncated` and `MixtureModel` random effects with a `Distributions.Laplace` component
+  (#607). Before, values and gradients were wrong at such modes, and fits could report
+  convergence at a wrong estimate. The integral over a truncated Laplace random effect is
+  now split at the kink, as for `Distributions.Laplace`, which changes objective values and
+  estimates of such models. It is not split for mixtures: a mode at or near their kink gives
+  a warning and the fit is marked as not converged. `GHQuadrature` does the same for a
+  Laplace random effect whose rule is not split: in a batch with another bounded-support
+  random effect, or where the rest of the log joint density is not concave at the kink.
+
+- `Laplace` and `FOCEI` no longer lose batches with two `Distributions.Laplace` random
+  effects whose mode lies several posterior standard deviations from a steep kink: the
+  two-coordinate term could raise a `DomainError` there, which fits score as `-Inf` (#607).
+
+- `Laplace` and `FOCEI` find the empirical Bayes mode of a batch in which one random effect
+  lies on an edge of its support and another at the location of its `Distributions.Laplace`
+  distribution (#607). Before, the constrained solve could fail there, with wrong objective
+  values and gradients (more than 2 nats for one individual in a test) and without a warning;
+  results of such models change. A mode found by the inner multistart is now also moved onto
+  a support edge or a kink next to it.
+
 - The convergence flag of `VI` also requires that the marginal means and standard
   deviations of the variational distribution are stationary over the last
   `convergence_window` iterations (#563), so some fits that were flagged converged no
@@ -623,8 +696,8 @@ This release changes the plotting API without deprecation paths:
 
 - Wald UQ with the Louis information falls back to the marginal Hessian when the estimated
   relative Monte Carlo error of the Louis standard errors exceeds 10 % (#584); before, it
-  only warned. If that Hessian is not positive definite, the Louis information is kept,
-  with a warning. `louis = :online` is unchanged. The error estimate is itself noisy, so
+  only warned. If that Hessian is not positive definite or numerically singular, the Louis
+  information is kept, with a warning. `louis = :online` is unchanged. The error estimate is itself noisy, so
   some inaccurate standard errors are not detected.
 
 - `predict(re_mode = :population)` and `complete_data_loglikelihood(eta = :mean)` use a
@@ -643,6 +716,17 @@ This release changes the plotting API without deprecation paths:
 - Enzyme reverse mode gives correct gradients for formulas that read an ODE state at a
   parameter-dependent time (`x(t - τ)`) on the numerical ODE path (#568). It is still
   refused for models with crossing nodes and for systems solved partly in closed form.
+
+- ForwardDiff gradients are correct when a probability inside a composed outcome rounds to 0
+  or 1 (#604): a `Binomial` in a `product_distribution`, `MixtureModel`, `censored` outcome,
+  copula margin or multivariate HMM emission was scored as impossible, and a mixture with an
+  impossible component or a weight of 0 gave a `NaN` gradient or a `DomainError`. Float64
+  values are unchanged.
+
+- The refusal of `AutoEnzyme` for parameter-dependent state times in models with crossing
+  nodes or a system solved partly in closed form also covers `mode = Enzyme.Forward`, which
+  the optimizers run in reverse (#606), and the backends of the EBE solves, of the samplers
+  and of `VI`.
 
 ## v0.3.0
 
