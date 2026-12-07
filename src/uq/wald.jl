@@ -709,8 +709,7 @@ function _compute_uq_wald_re(
     xhat_full = Float64.(collect(θ_hat_free_t))
     xhat_active = xhat_full[active_idx]
 
-    _, batch_infos, const_cache = _build_re_batch_infos(dm, constants_re_use)
-    approx_method isa GHQuadrature || (batch_infos = _chart_batch_infos(dm, batch_infos))
+    _, batch_infos, const_cache = _build_re_chart_batch_infos(dm, constants_re_use)
     ebe_cache = _init_laplace_eval_cache(length(batch_infos), Float64)
     cache_opts = LaplaceCacheOptions(0.0)
     use_penalty = !isempty(keys(penalty_use))

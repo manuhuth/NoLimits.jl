@@ -67,6 +67,16 @@ This release changes the plotting API without deprecation paths:
   site-level effect) no longer fails with a `BoundsError` in the final EBE pass (#540). The
   last E-step draws used as EBE multistart candidates are mapped onto the batches of that
   pass, which pins the annealed levels and so splits the SAEM batches.
+- `SAEM` `anneal_to_fixed` ends at the new keyword `anneal_iters` (default `maxiters ÷ 2`)
+  and keeps the final SD afterwards (#540). Before,
+  `:exponential` and `:linear` reached `anneal_min_sd` only at `maxiters`, and the annealed
+  prior moved Q until then, so an annealed fit never passed the drift stopping test. The
+  stopping test now uses only iterations after `anneal_iters`, and annealed fits stop early
+  with the default tolerances. Annealed estimates change. `:gamma` now decays from
+  `tg = min(t0, anneal_iters ÷ 2)` and ends at `sd0 * (anneal_iters - tg)^(-kappa)`
+  instead of `sd0 * (maxiters - t0)^(-kappa)`.
+- `MCEM` with the `MCEM_IS` E-step no longer warns that `lb`/`ub` are ignored for
+  closed-form parameters: that E-step disables the closed-form M-step, so the bounds apply.
 - `simulate_data` draws each individual from its own child rng seeded from `rng`
   (#497), so seeded output is the same for `EnsembleSerial()` and `EnsembleThreads()`
   and for any thread count. This changes seeded `simulate_data` output once, serial
@@ -80,6 +90,18 @@ This release changes the plotting API without deprecation paths:
   active kinks; before, the gradients of location parameters had relative errors of
   0.4 to 0.96, so gradient-based fits stopped at non-stationary points. Objective values
   are unchanged, as are models without such outcomes.
+- The post-fit check of the empirical Bayes modes (`Laplace`, `FOCEI`, `FOCE`,
+  `GHQuadrature`, the final EBEs of `SAEM` and `MCEM`) judges a mode on a kink of a
+  `Distributions.Laplace` outcome on its active kinks (#510). The gradient of the log-joint
+  is not zero there, so the warning "do not satisfy the EBE gradient tolerance" and the
+  final-EBE rescue multistart fired for correct modes; they now fire only for a mode that
+  is not stationary on its kinks. Coordinates held on a support edge are judged together
+  with the kinks, and the warning mentions the bounded support of a random effect only when
+  a failing mode lies near its support edge.
+- Batches of nested random effects whose modes lie on kinks of a `Distributions.Laplace`
+  outcome take the structured per-individual gradient path of `Laplace` and `FOCEI`
+  instead of the dense one (#510); on a two-level example the gradient is 3 to 24 times
+  faster. Values are unchanged.
 - `get_re_indices(dm, i::Int)` looks `i` up as a primary-id value first and as a
   position only otherwise, as `get_individual` does (#488).
 - `simulate_data` uses eager interpolants for lazy Vern solvers on dense solves with
@@ -197,6 +219,11 @@ This release changes the plotting API without deprecation paths:
   infeasible-fit result reported for that case since #247 (objective at the infeasibility
   wall, not converged, a note in the summary) no longer occurs there (#525). A stored
   mode on an edge is the floating-point number next to the edge inside the support.
+- With `warm_starts = AcceptedWarmStarts(...)`, a mode that the multistart at an accepted
+  iterate finds on the support edge of a bounded random effect is held one float inside
+  the edge, as in the inner solve (#525). Before, it was stored where the unconstrained
+  local run stopped (e.g. exactly on the edge), so the one-sided approximation did not
+  treat it as an edge mode and the EBE gradient warning fired.
 - `MAP` and `PooledMap` add the finite support of a univariate prior on a scalar
   parameter to the optimizer box (#525), so a posterior mode on the edge of the prior
   support is found without declared bounds. Every such fit now runs the box-constrained
@@ -220,9 +247,57 @@ This release changes the plotting API without deprecation paths:
   sum to 1 exactly; this also holds for `empirical_bayes` and for the final EB modes of
   SAEM and MCEM fits, whose objectives are unchanged. The final EB modes of SAEM and MCEM
   fits with a simplex random effect are now the modes in the additive-log-ratio
-  coordinates, mapped to the simplex, so their values change. For such a random
-  effect `empirical_bayes_covariance` returns the delta-method covariance on the natural
-  coordinates (rank `d`). Models without simplex random effects are not affected.
+  coordinates, mapped to the simplex, so their values change. Models without simplex
+  random effects are not affected.
+- `GHQuadrature` integrates an `MvLogitNormal` random effect with `d + 1` components over
+  its `d` additive-log-ratio coordinates, with the mode-centered rule used for `MvNormal`
+  random effects (#509). Before, the empirical-Bayes modes were solved in the `d + 1`
+  natural coordinates, where the density has no mode: the fit warned about the EBE
+  gradient tolerance and stored modes off the simplex. The stored EB modes of such fits
+  change: they are the modes in the additive-log-ratio coordinates, reported on the
+  natural scale (they sum to 1), as for `Laplace`. At a fixed `level` the quadrature rule
+  is the same, so objective values, `get_loglikelihood`, `ghq_marginal` and Wald/profile
+  results change only by rounding. A batch now has `d` instead of `d + 1` dimensions:
+  `level = :auto` therefore refines a fit with `d = 1` (its level, objective value and
+  estimates change), and the `rule_check` note is no longer computed for `d = 1`.
+- Method-developer API, random effects with a support edge of finite density (#589):
+  - `laplace_marginal(ctx, θ)` and the batch forms of `laplace_marginal`,
+    `laplace_marginal_gradient` and `objective_and_gradient(Laplace()/FOCEI(), ...)` apply
+    the one-sided term of #525 to a mode on the edge, or within `1e-12` of it. Before, they
+    did so only at the floating-point number next to the edge, so `laplace_marginal(ctx, θ)`
+    and the sum over the batches at the `empirical_bayes` modes were too high (0.4 to 2 nats
+    per individual with a mode on the edge).
+  - `empirical_bayes` returns modes on an edge as the `Laplace` objective holds them, at the
+    floating-point number next to the edge inside the support (a change of about `1e-16`).
+  - A mode outside the support of its random effect raises an `ArgumentError` in these batch
+    forms and in `empirical_bayes_covariance`.
+- Method-developer API (#591): the batch forms of `laplace_marginal` and
+  `empirical_bayes_covariance`, `empirical_bayes`, the `FitContext` forms of
+  `laplace_marginal` and `ghq_marginal`, and the value of `mcem_q_objective_and_gradient`
+  infer concrete return types.
+- Method-developer API, simplex-valued random effects (`MvLogitNormal`, `Dirichlet`) with
+  `d + 1` components (#509): the batch-level primitives refer to the `d`
+  additive-log-ratio coordinates `u`, and the batch vector `b` is still passed on the
+  natural scale. Output shapes change: `complete_data_loglikelihood_gradient` returns `d`
+  entries per simplex level instead of `d + 1`, and `complete_data_loglikelihood_hessian`
+  and `empirical_bayes_covariance` return `d` rows and columns per level, so
+  `empirical_bayes_covariance` is the inverse of the negative Hessian. The batch forms of
+  `complete_data_loglikelihood` and `re_logprior` return the densities in `u`, which
+  include the term `Σ_k log η_k` of the change of variables; their per-individual and
+  population forms are unchanged. The `:importance` proposal of
+  `sample_random_effect_draws` is Gaussian in `u`, with draws returned on the simplex;
+  before, its covariance was singular. A batch vector whose simplex part has a negative
+  entry or does not sum to 1 (tolerance `1e-6`) raises an `ArgumentError`; before, the
+  mode-based primitives evaluated it at its normalization or raised a `DomainError`.
+- `get_marginal_likelihood` (`get_loglikelihood_quadrature`) integrates an `MvLogitNormal`
+  random effect in the same `d` coordinates (#509). Values at a fixed `level` are unchanged
+  up to rounding; the node count is smaller, and `level = :auto` uses the level search of
+  scalar random effects for `d = 1`.
+- `ghq_marginal`, `objective_and_gradient(GHQuadrature(), ...)` and
+  `get_marginal_likelihood` report a random-effect distribution that the quadrature does not
+  support (discrete, `Dirichlet`, noncentral families) with the message of the
+  `GHQuadrature` fit instead of an internal error. Random effects whose levels are all fixed
+  through `constants_re` are not checked.
 
 - `get_loglikelihood` of a `GHQuadrature` fit, its Wald and profile intervals in
   `compute_uq`, and the method-developer `ghq_marginal` solve the empirical-Bayes modes
@@ -237,6 +312,17 @@ This release changes the plotting API without deprecation paths:
   without ODE once instead of twice and reuses its observed values and ForwardDiff
   configurations; the adaptive GHQ rule for bounded random effects forms its nodes in
   place. Values are unchanged.
+  The log-density of an `MvNormal` random effect or outcome with up to four dimensions
+  allocates nothing (#515). Before, the mode-centered GHQ rule of a two-dimensional
+  `MvNormal` random effect allocated 168 B per node. In three and four dimensions the
+  values can change in the last bit.
+  The mode-centered GHQ rule forms its nodes without BLAS calls (#515); values can change
+  by rounding.
+- Models in which an individual has several levels of a random effect (e.g. one per
+  occasion) evaluate the likelihood faster (#582): the random effects of a row are selected
+  with a layout that the `DataModel` stores. In the example of the issue a `SAEM` iteration
+  with the default sweeps takes 75 ms instead of 387 ms. Values, gradients and seeded fits
+  are unchanged.
 
 - The empirical-Bayes multistart of `Laplace`/`FOCEI` (and the draws of
   `AcceptedWarmStarts`) seeds each batch's random stream from the master `rng` (or `seed`)
@@ -252,6 +338,12 @@ This release changes the plotting API without deprecation paths:
   passes the parameter transform as a constant (#527). This includes VEM with
   `AutoEnzyme(function_annotation = Enzyme.Duplicated)` on models whose random-effect
   distributions depend on constant covariates.
+  The random-effect prior of a single-individual batch evaluated without a precomputed
+  parameter context also infers concrete types; Enzyme failed there with
+  `EnzymeNoTypeError` (#527). For batches of several individuals (nested or crossed random
+  effects) the prior reads each level's distribution without copying the distributions of
+  all random effects. Enzyme forward and reverse mode failed there with
+  `EnzymeNoTypeError`, and the prior is now faster under ForwardDiff.
 
 - `objective_and_gradient(Laplace()/FOCEI(), ...)` and `laplace_marginal_gradient` under an
   outer ForwardDiff pass (Jacobian of the analytic gradient) no longer throw
@@ -262,9 +354,12 @@ This release changes the plotting API without deprecation paths:
   elements returned uninitialised memory (about 0) on a cache hit.
 
 - Fits store the box their optimizer searched (`fit_bounds`, by name on the transformed
-  scale; MLE, MAP, Pooled, PooledMap, Laplace, FOCEI, GHQuadrature, VEM), and Wald and
-  profile UQ use it (#507). A Pooled plain-vector `lb`/`ub` with one entry per
-  fixed effect not fixed by `constants` (auto-frozen ones included) is mapped by name, and
+  scale; MLE, MAP, Pooled, PooledMap, Laplace, FOCEI, GHQuadrature, VEM, SAEM, MCEM), and
+  Wald and profile UQ use it (#507). For SAEM and MCEM, `lb`/`ub` enter the box only for
+  parameters of the numeric M-step; parameters with a closed-form update keep their
+  declared bounds, as in the fit (UQ applied `lb`/`ub` to them before). A Pooled
+  plain-vector `lb`/`ub` with one entry per fixed effect not fixed by `constants`
+  (auto-frozen ones included) is mapped by name, and
   UQ no longer replaces it by the declared bounds without notice. Where a stored fit has
   no `fit_bounds` and its plain-vector bound cannot be assigned to parameters,
   `compute_uq` raises an `ArgumentError`.
@@ -358,6 +453,17 @@ This release changes the plotting API without deprecation paths:
   log-determinant term (#531). Before, the score grew without bound as a random-effect
   scale went to 0, and the screen kept the worst candidates. The kept candidates and the
   logged screening range (now `best_screening_laplace_ll`) change.
+- The Laplace values by which `Multistart` ranks SAEM and MCEM runs and scores
+  `screening = :ebe` candidates are those of the `Laplace` objective (#550): modes on the
+  support edge of a bounded random effect get the one-sided term, the integral over a
+  `Distributions.Laplace` random effect is split at its location, simplex-valued random
+  effects (`MvLogitNormal`, `Dirichlet`) are integrated in their additive-log-ratio
+  coordinates, and `:ebe` scores individuals that share a random-effect level as one batch
+  instead of integrating the shared level once per individual. `:ebe` scores of models with
+  `LogitNormal` random effects, all `-Inf` before, are finite. The ranking also includes
+  `penalty` and `extra_objective`, and with `likelihood_weights` it uses the modes of the
+  weighted integrand. The returned run, the run scores and the kept candidates can change
+  for these models; other models are unchanged.
 - `Multistart(serialization = ...)` raises an `ArgumentError` for ensembles other than
   `EnsembleSerial()` and `EnsembleThreads()`, as `fit_model` does (#531); they used to
   run the starts serially without notice.

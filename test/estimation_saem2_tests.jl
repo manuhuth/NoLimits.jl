@@ -654,6 +654,12 @@ end
         )
     )
     @test 0.7 - 1.0e-6 <= NoLimits.get_params(res; scale = :untransformed).a <= 0.9 + 1.0e-6
+    # the fit stores its box: lb/ub for the numeric step, the declared bounds for the
+    # closed-form σ update, which ignores lb/ub (#507)
+    fb = NoLimits.get_fit_kwargs(res).fit_bounds
+    _, ub_decl = NoLimits.get_bounds_transformed(NoLimits.get_fixed(NoLimits.get_model(fx_tiny_re_dm())))
+    @test (fb.lb.a, fb.ub.a) == (0.7, 0.9)
+    @test fb.ub.σ == ub_decl.σ
 end
 
 @testset "SAEM builtin_mean glm (Bernoulli + Poisson)" begin

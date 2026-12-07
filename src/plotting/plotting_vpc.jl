@@ -225,7 +225,7 @@ _vpc_observed(y) = y isa Real && isfinite(y)
 function _simulate_obs(
         dm::DataModel,
         θ::ComponentArray,
-        η_vec::Vector{ComponentArray},
+        η_vec::AbstractVector{<:ComponentArray},
         obs_name::Symbol,
         rng::AbstractRNG,
         x_axis_feature,

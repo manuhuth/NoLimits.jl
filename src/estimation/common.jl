@@ -2109,8 +2109,18 @@ function _ebe_grad_norms(
             ebe_cache, bi, dm, info, θu, const_cache, ll_local, b
         )
         # a coordinate held on a support edge by an outward slope is at its mode (#525)
-        gn = ebe_cache.edge ? _edge_projected_norm(dm, info, θu, b, g, ll_local) :
-            maximum(abs, g)
+        coords = ebe_cache.edge ? _edge_coords(dm, info, θu, b, ll_local) : nothing
+        gn = _edge_projected_norm(g, coords)
+        # a mode on a kink of a Laplace outcome is judged on its active set, with the held
+        # edges as further constraints (#510)
+        if gn > 0
+            ks = coords === nothing ?
+                _kink_detect!(ebe_cache, bi, dm, info, θu, b, const_cache, ll_local) :
+                _edge_kink_set(dm, info, θu, b, const_cache, ll_local, bi, ebe_cache, coords)
+            kn = ks === nothing ? nothing :
+                _kink_stationarity_norm(dm, info, θu, b, const_cache, ll_local, ks)
+            kn === nothing || (gn = kn)
+        end
         norms[bi] = isfinite(gn) ? Float64(gn) : Inf
     end
     return norms
@@ -2133,13 +2143,20 @@ function _warn_ebe_grad_tol(
     all(iszero, norms) && return nothing
     if _ebe_grad_exceeds(norms, tol)
         bounded = _bounded_support_res(dm, θu)
-        res_list = join(string.(bounded), ", ")
         # GHQuadrature centers batches with bounded REs in the transport reference space
         ghq = label == "GHQuadrature" && !isempty(bounded)
         care = ghq ? "." : "; treat the marginal-likelihood approximation with care."
-        hint = isempty(bounded) ? "" : ghq ?
-            " Random effect(s) $(res_list) have bounded support: a mode on the support edge has a non-zero gradient there. GHQuadrature places the nodes of batches with these random effects in the transport reference space, where this mode is only a starting point, so for them only the returned empirical Bayes estimates are affected, not the marginal likelihood." :
-            " Random effect(s) $(res_list) have bounded support: a mode on the support edge has a non-zero gradient there; GHQuadrature or an unbounded reparameterisation (e.g. a Normal random effect on the log scale) avoids this."
+        # the support edge is named only when a failing mode lies near it
+        near = isempty(bounded) ? bounded :
+            _edge_near_res(ebe_cache, dm, batch_infos, θu, ll_cache, findall(>(100 * tol), norms))
+        hint = isempty(near) ? "" :
+            " Random effect(s) $(join(near, ", ")) have bounded support: a mode on the support edge has a non-zero gradient there"
+        if ghq
+            isempty(hint) || (hint *= ".")
+            hint *= " GHQuadrature places the nodes of batches with the bounded random effect(s) $(join(bounded, ", ")) in the transport reference space, where this mode is only a starting point, so for them only the returned empirical Bayes estimates are affected, not the marginal likelihood."
+        elseif !isempty(hint)
+            hint *= "; GHQuadrature or an unbounded reparameterisation (e.g. a Normal random effect on the log scale) avoids this."
+        end
         @warn "$(label): the returned empirical Bayes estimates do not satisfy the EBE gradient tolerance for all batches$(care)$(hint)" max_grad = maximum(norms) grad_tol = tol
     end
     return nothing
@@ -3413,7 +3430,7 @@ function get_loglikelihood(
             dm; ode_args = ode_args, ode_kwargs = ode_kwargs,
             serialization = serialization, force_saveat = true
         )
-        _, batch_infos, const_cache = _build_re_batch_infos(dm, constants_re)
+        _, batch_infos, const_cache = _build_re_chart_batch_infos(dm, constants_re)
         θu_re = _symmetrize_psd_params(θu, get_fixed(get_model(dm)))
         # `serialization` decides whether `build_ll_cache` returns one cache or one per
         # chunk; reduce in a fixed order so both give the same number.
@@ -3665,7 +3682,12 @@ function _loglikelihood_quadrature_level(
         )
     end
 
-    _, batch_infos, const_cache = _build_re_batch_infos(dm, constants_re)
+    # The quadrature runs in the chart layout of simplex REs, as the GHQuadrature fit (#509);
+    # stored modes and the Monte Carlo integrators use the natural one.
+    _, nat_infos, const_cache = _build_re_batch_infos(dm, constants_re)
+    batch_infos = mc_integrator === nothing ? _chart_batch_infos(dm, nat_infos) : nat_infos
+    mc_integrator === nothing &&
+        _ghq_validate_re_distributions(dm, "get_loglikelihood_quadrature", nat_infos)
     ll_cache = build_ll_cache(
         dm; ode_args = ode_args, ode_kwargs = ode_kwargs,
         serialization = serialization, force_saveat = true
@@ -3675,14 +3697,15 @@ function _loglikelihood_quadrature_level(
     # Not needed when mc_integrator is set (pure MC path skips EBE/Hessian entirely).
     bstars = if mc_integrator === nothing
         stored = hasproperty(get_result(res), :eb_modes) ?
-            _stored_eb_modes(dm, res, batch_infos, constants_re_in) : nothing
-        if stored !== nothing
+            _stored_eb_modes(dm, res, nat_infos, constants_re_in) : nothing
+        modes = if stored !== nothing
             stored
         else
             ebe = ebe_options === nothing ? _default_ebe_options() : ebe_options
             bstars_new, _ = _compute_bstars(dm, θu, constants_re, ll_cache, ebe, rng)
             bstars_new
         end
+        batch_infos === nat_infos ? modes : map(_chart_from_natural, batch_infos, modes)
     else
         nothing
     end
@@ -3705,14 +3728,14 @@ function _loglikelihood_quadrature_level(
         # Slot-indexed caches: `threadid()` indexing is unsafe under task migration.
         _greedy_foreach(length(batch_infos), length(ll_cache)) do bi, c
             parts[bi] = _quadrature_batch_ll(
-                dm, bi, batch_infos[bi], θu_re, const_cache, ll_cache[c], bstars,
+                dm, bi, batch_infos[bi], nat_infos[bi], θu_re, const_cache, ll_cache[c], bstars,
                 level, jitter, mc_integrator, fallback, batch_rngs[bi]
             )
         end
     else
         for bi in eachindex(batch_infos)
             parts[bi] = _quadrature_batch_ll(
-                dm, bi, batch_infos[bi], θu_re, const_cache, ll_cache, bstars,
+                dm, bi, batch_infos[bi], nat_infos[bi], θu_re, const_cache, ll_cache, bstars,
                 level, jitter, mc_integrator, fallback, batch_rngs[bi]
             )
         end
@@ -3722,7 +3745,7 @@ function _loglikelihood_quadrature_level(
 end
 
 function _quadrature_batch_ll(
-        dm, bi, info, θu_re, const_cache, ll_cache, bstars,
+        dm, bi, info, nat_info, θu_re, const_cache, ll_cache, bstars,
         level, jitter, mc_integrator, fallback, rng
     )
     iszero(_batch_weight(dm, get_inds(info))) && return 0.0
@@ -3766,7 +3789,7 @@ function _quadrature_batch_ll(
                     "(b* may not be a true mode or posterior is near-flat). " *
                     "Falling back to $(fallback.mode) MC sampling with $(fallback.n_samples) samples."
                 _batch_loglik_from_mc(
-                    dm, info, θu_re, const_cache, ll_cache, fallback, rng
+                    dm, nat_info, θu_re, const_cache, ll_cache, fallback, rng
                 )
             else
                 error(
@@ -3846,7 +3869,7 @@ function _quadrature_auto_level(dm::DataModel, res::FitResult, kw; tol = 1.0e-2,
         θu = _symmetrize_psd_params(get_params(res; scale = :untransformed), get_fixed(get_model(dm)))
         cre = _saem_anneal_constants_re(dm, θu, res.result.notes.anneal_to_fixed, cre)
     end
-    _, batch_infos, _ = _build_re_batch_infos(dm, cre)
+    _, batch_infos, _ = _build_re_chart_batch_infos(dm, cre)
     infos = [info for info in batch_infos if get_n_b(info) > 0]
     fit_lvl = get_result(res) isa GHQuadratureResult ? _ghq_fit_level(res) : :auto
     lvl = fit_lvl isa Integer ? Int(fit_lvl) :
@@ -4588,29 +4611,42 @@ function _row_re_index_fill!(row_map::Matrix{Int}, p::Int, blk, positions)
     return p + width
 end
 
-# Row-η axes and `row_map` of individual `idx`, built once per layout of `η_ind` and kept in
-# `cache.row_re`: the template comes from the boxing path above (#529).
+# Row-η axes and `row_map` of one individual for the layout `K` (axes type) of `η_ind`.
+struct _RowRELayout{K, AX}
+    axs::AX
+    row_map::Matrix{Int}
+end
+
+# Layout of individual `idx`, built once per layout of `η_ind` and kept in `cache.row_re`:
+# the template comes from the boxing path above (#529).
 function _row_re_layout(dm::DataModel, idx::Int, η_ind::ComponentArray, cache, n_rows::Int)
-    key = typeof(getaxes(η_ind))
+    K = typeof(getaxes(η_ind))
     ent = cache.row_re[idx]
-    ent !== nothing && ent[1] === key && return (ent[2], ent[3]::Matrix{Int})
+    ent isa _RowRELayout{K} && return ent
     tmpl = _row_re_template(dm, idx, 1, η_ind; obs_only = true)
     row_map = _row_re_index_map(dm, idx, η_ind, tmpl, n_rows)
-    cache.row_re[idx] = (key, tmpl.axs, row_map)
-    return (tmpl.axs, row_map)
+    ent = _RowRELayout{K, typeof(tmpl.axs)}(tmpl.axs, row_map)
+    cache.row_re[idx] = ent
+    return ent
 end
 
-# Row-η axes when every random effect of `η_ind` gives one scalar per row (the usual case),
-# known from the type alone. Callers compare the cached axes with it, so the row loop is
-# dispatched statically instead of copying `dm` into a dynamic call (#529).
-@generated function _row_re_scalar_axes(::Tuple{ComponentArrays.Axis{IA}}) where {IA}
-    names = keys(IA)
-    return :((ComponentArrays.Axis{$(NamedTuple{names}(Tuple(1:length(names))))}(),))
+# The cached layout when its row axes are those of the data model's row template (one value
+# per random effect), else `nothing`. The entry type is then known statically, so the lookup
+# is a type-tag check instead of dynamic calls on the `Any` cache slot, and the row loop is
+# dispatched statically (#529, #582).
+@inline function _row_re_static_layout(dm::DataModel, idx::Int, η_ind::ComponentArray, cache, n_rows::Int)
+    row_axs = getaxes(get_row_template(get_laplace_cache(get_re_group_info(dm))))
+    L = _RowRELayout{typeof(getaxes(η_ind)), typeof(row_axs)}
+    ent = cache.row_re[idx]
+    ent isa L && return ent
+    ent = _row_re_layout(dm, idx, η_ind, cache, n_rows)
+    return ent isa L ? ent : nothing
 end
-_row_re_scalar_axes(_) = nothing
 
-@inline function _row_re_gather(η_ind::ComponentArray, axs, row_map::Matrix{Int}, r::Int)
-    vals = Vector{eltype(η_ind)}(undef, size(row_map, 1))
+@inline function _row_re_gather(
+        η_ind::ComponentArray, axs, row_map::Matrix{Int}, r::Int,
+        vals = Vector{eltype(η_ind)}(undef, size(row_map, 1))
+    )
     @inbounds for k in axes(row_map, 1)
         vals[k] = η_ind[row_map[k, r]]
     end
@@ -4631,8 +4667,8 @@ mutable struct _LLCache{H, M, S, A, O, K, P, V, SA, DT, EC, SL}
     # with `saveat_cache`; built here, outside the differentiated solve
     dense_tstops::DT
     event_cbs::EC
-    # per-individual `(axes type of η_ind, row-η axes, row_map)` of the rowwise path
-    # (`_row_re_layout`), filled lazily like `prob_templates`
+    # per-individual `_RowRELayout` of the rowwise path (`_row_re_layout`), filled lazily
+    # like `prob_templates`
     row_re::Vector{Any}
     closed_form_plan::ClosedFormPlan
     # state layout as a type (`Val(layout)`) for vector-valued states, `nothing` otherwise:
@@ -4645,6 +4681,10 @@ mutable struct _LLCache{H, M, S, A, O, K, P, V, SA, DT, EC, SL}
     ptime_stops::Bool
     # `_re_kink_possible(dm)`, read per batch: the RE types have no concrete type (#595)
     re_kink::Bool
+    # likewise `_edge_possible(dm)`, and whether a mode can lie outside the support or on an
+    # edge of it (`_dev_edge_mode`, #589)
+    re_edge::Bool
+    re_support::Bool
     # θ- and b-independent FOCEI data per cache slot: observed values per batch and the
     # ForwardDiff configs of its Gauss-Newton steps (`_focei_memo!`, focei.jl; #529)
     focei_memo::Dict{Any, Any}
@@ -5827,23 +5867,25 @@ function _loglikelihood_individual_rowwise(
             _get_col(get_df(dm), get_time_col(dm))[obs_rows], length(obs_rows)
         )
     # Behind the barrier below the row-η axes are concrete, and each row's η is gathered
-    # by index from `row_map`.
-    axs, row_map = _row_re_layout(dm, idx, η_ind, cache, length(obs_rows))
-    sax = _row_re_scalar_axes(getaxes(η_ind))
+    # by index from `row_map`. `convert` pins the result to `T_el` (AD-safe, identity when
+    # already `T_el`), per branch so that it is static for the usual layout.
+    lay = _row_re_static_layout(dm, idx, η_ind, cache, length(obs_rows))
     sol_acc = sol_accessors === nothing ? NamedTuple() : sol_accessors
-    ll = if axs isa typeof(sax)
+    lay !== nothing && return convert(
+        T_el,
         _ll_rows_obs_rowwise(
-            dm, idx, θ, η_ind, cache, sol_accessors, model, model.formulas.obs,
-            sol_acc, const_cov, obs_series, vrows, sax, row_map, T_el
+            dm, idx, θ, η_ind, cache, sol_accessors, model.formulas.obs,
+            sol_acc, const_cov, obs_series, vrows, lay.axs, lay.row_map, T_el
         )
-    else
+    )::T_el
+    lay_any = _row_re_layout(dm, idx, η_ind, cache, length(obs_rows))
+    return convert(
+        T_el,
         _ll_rows_obs_rowwise(
-            dm, idx, θ, η_ind, cache, sol_accessors, model, model.formulas.obs,
-            sol_acc, const_cov, obs_series, vrows, axs, row_map, T_el
+            dm, idx, θ, η_ind, cache, sol_accessors, model.formulas.obs,
+            sol_acc, const_cov, obs_series, vrows, lay_any.axs, lay_any.row_map, T_el
         )
-    end
-    # `convert` pins the result to `T_el` (AD-safe, identity when already `T_el`).
-    return convert(T_el, ll)::T_el
+    )::T_el
 end
 
 # Row loop of `_loglikelihood_individual_rowwise` behind a function barrier: every
@@ -5851,14 +5893,16 @@ end
 # dispatch statically (as in `_ll_rows_obs`, with the per-row η). HMM-free fast path;
 # the first HMM-producing row hands the remainder to `_loglikelihood_rows_hmm`.
 function _ll_rows_obs_rowwise(
-        dm::DataModel, idx::Int, θ, η_ind, cache::_LLCache, sol_accessors, model::M,
-        obs_f::F, sol_acc::SA, const_cov::CC, obs_series::OS, vrows::Vector{V}, axs::AX,
+        dm::DataModel, idx::Int, θ, η_ind, cache::_LLCache, sol_accessors, obs_f::F,
+        sol_acc::SA, const_cov::CC, obs_series::OS, vrows::Vector{V}, axs::AX,
         row_map::Matrix{Int}, ::Type{T}
-    ) where {M, F, SA, CC, OS, V, AX, T}
+    ) where {F, SA, CC, OS, V, AX, T}
     ll = zero(T)
+    # One buffer for all rows: a row's η is consumed before the next one is gathered.
+    buf = Vector{eltype(η_ind)}(undef, size(row_map, 1))
     for i in eachindex(vrows)
-        η_row = _row_re_gather(η_ind, axs, row_map, i)
-        pre = calculate_prede(model, θ, η_row, const_cov)
+        η_row = _row_re_gather(η_ind, axs, row_map, i, buf)
+        pre = calculate_prede(get_model(dm), θ, η_row, const_cov)
         ctx = (;
             fixed_effects = θ, random_effects = η_row, prede = pre,
             helpers = cache.helpers, model_funs = cache.model_funs,
@@ -6166,8 +6210,8 @@ end
 
 @inline _fast_logpdf(::Any, ::Any) = nothing
 
-# `logpdf` with the same value, but for a dense MvNormal the whitening solve uses the
-# 3-argument `ldiv!`. Julia 1.12.7's `LowerTriangular \ x` (BLAS eltypes) runs the 2-argument
+# `logpdf` with the same value up to rounding, but for a dense MvNormal the whitening solve
+# reads the stored triangle (scalar substitution) or uses the 3-argument `ldiv!`. Julia 1.12.7's `LowerTriangular \ x` (BLAS eltypes) runs the 2-argument
 # `ldiv!`, which picks the triangle by value (`istriu`): at an exactly diagonal Cholesky factor
 # Enzyme reverse then drops the off-diagonal covariance gradient (#371).
 @inline _logpdf_ad(dist, x) = logpdf(dist, x)
@@ -6199,12 +6243,39 @@ function _trunc_finite(d::Truncated)
     return d
 end
 function _logpdf_ad(d::MvNormal{<:Real, <:Distributions.PDMats.PDMat}, x::AbstractVector{<:Real})
-    length(x) == length(d) ||
-        throw(DimensionMismatch("MvNormal of length $(length(d)) evaluated at a vector of length $(length(x))"))
-    r = x .- d.μ
-    L = Distributions.PDMats.chol_lower(cholesky(d.Σ))
+    n = length(d)
+    length(x) == n ||
+        throw(DimensionMismatch("MvNormal of length $(n) evaluated at a vector of length $(length(x))"))
+    C = cholesky(d.Σ)
+    # up to 4 dimensions the forward substitution runs in scalars on the stored factor: no
+    # heap vectors and no boxed `chol_lower` (its type depends on `C.uplo`) per call, which a
+    # GHQ rule pays once per node (#515)
+    q = n == 1 ? _mvn_whitened_sq(C, x, d.μ, Val(1)) :
+        n == 2 ? _mvn_whitened_sq(C, x, d.μ, Val(2)) :
+        n == 3 ? _mvn_whitened_sq(C, x, d.μ, Val(3)) :
+        n == 4 ? _mvn_whitened_sq(C, x, d.μ, Val(4)) : _mvn_whitened_sq(C, x, d.μ)
+    return Distributions.mvnormal_c0(d) - q / 2
+end
+function _mvn_whitened_sq(C::Cholesky, x, μ)
+    L = Distributions.PDMats.chol_lower(C)
+    r = x .- μ
     z = ldiv!(similar(r, promote_type(eltype(L), eltype(r))), L, r)
-    return Distributions.mvnormal_c0(d) - sum(abs2, z) / 2
+    return sum(abs2, z)
+end
+# ‖L \ (x - μ)‖² with L the lower Cholesky factor, unrolled in the order of the triangular
+# solve; L[i, j] is read from the stored triangle
+@generated function _mvn_whitened_sq(C::Cholesky, x, μ, ::Val{N}) where {N}
+    zs = [Symbol(:z, i) for i in 1:N]
+    ex = Expr(:block, :(F = C.factors), :(up = C.uplo === 'U'))
+    for i in 1:N
+        s = :(x[$i] - μ[$i])
+        for j in 1:(i - 1)
+            s = :($s - (up ? F[$j, $i] : F[$i, $j]) * $(zs[j]))
+        end
+        push!(ex.args, :($(zs[i]) = ($s) / F[$i, $i]))
+    end
+    push!(ex.args, N == 1 ? :(abs2($(zs[1]))) : :(+($((:(abs2($z)) for z in zs)...))))
+    return ex
 end
 
 # Function barrier: `dm.individuals` has abstract eltype, so `vary`/`dyn` are only
@@ -6322,6 +6393,8 @@ function _build_ll_cache_single(
         !_dm_time_offsets_dynamic(dm),
         _has_param_time_queries(get_model(dm)),
         _re_kink_possible(dm),
+        _edge_possible(dm),
+        _edge_possible(dm) || :LogNormal in values(get_re_types(get_random(get_model(dm)))),
         Dict{Any, Any}(),
         false
     )

@@ -712,6 +712,21 @@ end
     @test NoLimits.get_random_effects(load_fit(path; dm = dm2)).η_id == re.η_id
     @test NoLimits.get_random_effects(load_fit(path; model = fx_mg_model())).η_id == re.η_id
     rm(path)
+
+    # The annealing ends at `anneal_iters` and the stopping test uses only later
+    # iterations, so an annealed fit converges with the default tolerances (#540)
+    m_def = NoLimits.SAEM(; anneal_to_fixed = (:η_site,), progress = false)
+    @test m_def.saem.anneal_iters == m_def.saem.maxiters ÷ 2
+    @test NoLimits.get_converged(fit_model(dm, m_def))
+    for sched in (:exponential, :linear), it in (150, 151, 300)
+        @test NoLimits._saem_anneal_sd(0.8, 1.0e-5, it, 150, sched, 150, 0.65) ≈ 1.0e-5 rtol = 1.0e-12
+    end
+    # :gamma decays from min(t0, anneal_iters ÷ 2) = 75 and holds its final SD
+    @test NoLimits._saem_anneal_sd(0.8, 1.0e-5, 75, 150, :gamma, 150, 0.65) == 0.8
+    sd_g = NoLimits._saem_anneal_sd(0.8, 1.0e-5, 150, 150, :gamma, 150, 0.65)
+    @test sd_g ≈ 0.8 * 75^(-0.65)
+    @test NoLimits._saem_anneal_sd(0.8, 1.0e-5, 300, 150, :gamma, 150, 0.65) == sd_g
+    @test_throws ArgumentError NoLimits.SAEM(; anneal_iters = 400)
 end
 
 @testset "SAEM constants_re" begin

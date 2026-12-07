@@ -265,8 +265,7 @@ function _build_uq_obj_re(
     xhat_full = Float64.(collect(θ_hat_free_t))
 
     ll_cache = _build_ll_cache_uq(dm, ode_args_use, ode_kwargs_use, serialization_use)
-    _, batch_infos, const_cache = _build_re_batch_infos(dm, constants_re_use)
-    method isa GHQuadrature || (batch_infos = _chart_batch_infos(dm, batch_infos))
+    _, batch_infos, const_cache = _build_re_chart_batch_infos(dm, constants_re_use)
     ebe_cache = _init_laplace_eval_cache(length(batch_infos), Float64)
     cache_opts = LaplaceCacheOptions(0.0)
     use_penalty = !isempty(keys(penalty_use))

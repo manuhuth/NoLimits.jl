@@ -33,7 +33,10 @@ where `{(zᵣ, Wᵣ)}` are Smolyak–Gauss-Hermite quadrature nodes/weights at t
 requested `level`.  The rule is *adaptive*.  When every random effect of a batch has
 support ℝ (`Normal`, `MvNormal`, `TDist`, copulas with ℝ marginals), it solves for the
 empirical-Bayes mode of the batch, like `Laplace`, then centers and whitens the nodes
-there.  A batch with a bounded-support random effect (`LogNormal`, `Gamma`, `Beta`,
+there.  A simplex-valued `MvLogitNormal` random effect with `d + 1` components is handled
+the same way in its `d` additive-log-ratio coordinates `u_k = log(x_k / x_{d+1})`, in which
+its prior is `MvNormal`: mode, curvature and nodes live in `u` (as in `Laplace`), and the
+reported empirical-Bayes modes are the images on the simplex.  A batch with a bounded-support random effect (`LogNormal`, `Gamma`, `Beta`,
 `Weibull`, ...) or a `NormalizingPlanarFlow` random effect gets the rule adaptive in the
 standard-normal reference space of the transport map (for a flow, the input space of
 the flow): nodes centered at the mode of the integrand in that space
@@ -242,6 +245,8 @@ function _ghq_batch_ll(
     )
     level === :auto && (level = _ghq_auto_level(dm, info))
     T = eltype(θu_re)
+    # A stored (natural-scale) mode of a simplex RE on the chart layout of `info`.
+    b_star === nothing || (b_star = _chart_from_natural(info, b_star))
     if get_n_b(info) == 0
         # All RE are constant — no integration needed.
         total = zero(T)
@@ -661,7 +666,8 @@ function _fit_model_scalar(
     multistart_opts = _resolve_multistart_options(method.multistart, inner_opts)
 
     # ── Infrastructure ───────────────────────────────────────────────────────
-    pairing, batch_infos, const_cache = _build_re_batch_infos(dm, constants_re)
+    # Simplex REs are integrated in their ALR chart, as in the Laplace family (#509).
+    pairing, batch_infos, const_cache = _build_re_chart_batch_infos(dm, constants_re)
     method = _ghq_resolve_auto_level(method, dm, batch_infos)
 
     ll_cache = build_ll_cache(
@@ -925,10 +931,14 @@ function _fit_model_scalar(
         (retcode = sol.retcode,), NamedTuple()
     )
     raw = hasproperty(sol, :original) ? sol.original : sol
-    result = GHQuadratureResult(
-        sol, final_obj, niter, raw, rule_check,
-        ebe_cache.bstar_cache.b_star
+    # EB modes are stored on the natural scale (simplex REs are solved in the ALR chart).
+    eb_modes = ebe_cache.bstar_cache.b_star
+    any(info -> any(_is_chart, get_re_info(info)), batch_infos) && (
+        eb_modes = [
+            _natural_from_chart(batch_infos[bi], eb_modes[bi]) for bi in eachindex(batch_infos)
+        ]
     )
+    result = GHQuadratureResult(sol, final_obj, niter, raw, rule_check, eb_modes)
     return FitResult(
         method, result, summary, diagnostics,
         store_data_model ? dm : nothing, args,
@@ -1045,7 +1055,7 @@ function _ghq_fit_auto(
         theta_0_untransformed = nothing, kwargs...
     )
     constants_re = _normalize_constants_re(dm, get(kwargs, :constants_re, NamedTuple()))
-    _, infos, _ = _build_re_batch_infos(dm, constants_re)
+    _, infos, _ = _build_re_chart_batch_infos(dm, constants_re)
     m = _ghq_resolve_auto_level(method, dm, infos)
     res, logs = _ghq_held(
         () -> _fit_model_scalar(dm, m, args...; theta_0_untransformed = theta_0_untransformed, kwargs...)

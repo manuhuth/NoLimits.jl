@@ -54,6 +54,7 @@ struct SAEMOptions{
     anneal_to_fixed::AF
     anneal_schedule::Symbol
     anneal_min_sd::Float64
+    anneal_iters::Int
     mstep_sa_on_params::Bool
     sa_schedule::Symbol
     sa_burnin_iters::Int
@@ -390,20 +391,24 @@ function _saem_validate_anneal(anneal_to_fixed, anneal_schedule, dm, θ_const_u)
     return NamedTuple{Tuple(names)}(Tuple(sds))
 end
 
+# Prior SD of an annealed RE at `iter`. The schedule ends at `anneal_iters` and keeps its
+# final value afterwards (#540).
 function _saem_anneal_sd(
-        sd0::Float64, min_sd::Float64, iter::Int, maxiters::Int,
+        sd0::Float64, min_sd::Float64, iter::Int, anneal_iters::Int,
         schedule::Symbol, t0::Int, kappa::Float64
     )
+    iter = min(iter, anneal_iters)
     iter == 1 && return sd0
-    frac = (iter - 1) / max(1, maxiters - 1)
+    frac = (iter - 1) / max(1, anneal_iters - 1)
     result = if schedule === :exponential
         λ = log(sd0 / min_sd)
         sd0 * exp(-λ * frac)
     elseif schedule === :linear
         sd0 - (sd0 - min_sd) * frac
-    else  # :gamma
-        γ1 = _saem_gamma(1, t0, kappa)
-        γi = _saem_gamma(iter, t0, kappa)
+    else  # :gamma, decaying from min(t0, anneal_iters ÷ 2) so it shrinks inside the window
+        tg = min(t0, anneal_iters ÷ 2)
+        γ1 = _saem_gamma(1, tg, kappa)
+        γi = _saem_gamma(iter, tg, kappa)
         max(min_sd, sd0 * γi / γ1)
     end
     return clamp(result, min_sd, sd0)
@@ -508,7 +513,7 @@ end
            ebe_rescue_on_high_grad, ebe_rescue_multistart_n, ebe_rescue_multistart_k,
            ebe_rescue_max_rounds, ebe_rescue_grad_tol, ebe_rescue_multistart_sampling,
            lb, ub, auto_var_lb, var_lb_value, anneal_to_fixed, anneal_schedule,
-           anneal_min_sd, store_obsLL, obsLL_every, store_diagnostics,
+           anneal_min_sd, anneal_iters, store_obsLL, obsLL_every, store_diagnostics,
            diagnostics_every, precondition, ...) <: FittingMethod
 
 Stochastic Approximation Expectation-Maximization for random-effects models. SAEM
@@ -600,7 +605,8 @@ that `Laplace`/`FOCEI`/`GHQuadrature` maximize.
 - `convergence_window::Int = 50`: window length (≥ 4; compared halves have length
   `convergence_window ÷ 2`) for the drift tests. The window collects only
   post-stabilization iterates (after burn-in plus `t0` for `:robbins_monro`, after
-  phase 1 for `:two_phase`) outside any active SA-anneal clamp, so the earliest possible
+  phase 1 for `:two_phase`) outside any active SA-anneal clamp and, with `anneal_to_fixed`,
+  after `anneal_iters`, so the earliest possible
   stop is `2 * convergence_window + consecutive_params - 1` iterations after
   stabilization ends (the tests first pass after `convergence_window + consecutive_params - 1`,
   then the terminal phase runs).
@@ -636,10 +642,13 @@ that `Laplace`/`FOCEI`/`GHQuadrature` maximize.
 - `auto_var_lb::Bool = true`, `var_lb_value::Float64 = 1e-5`: lower bound on the natural
   scale for variance and SD parameters. The effective bound is
   `min(var_lb_value, anneal_min_sd)`, so raising the floor needs both values raised.
-- `anneal_to_fixed = ()`, `anneal_schedule = :exponential`, `anneal_min_sd = 1e-5`: shrink
-  the prior SD of the named random effects over the iterations. `:exponential` and
-  `:linear` end at `anneal_min_sd`; `:gamma` keeps the start SD for `iter ≤ t0` and then
-  decays as `sd0 * (iter - t0)^(-kappa)`, floored at `anneal_min_sd`.
+- `anneal_to_fixed = ()`, `anneal_schedule = :exponential`, `anneal_min_sd = 1e-5`,
+  `anneal_iters = nothing`: shrink the prior SD of the named random effects over iterations
+  `1:anneal_iters` and keep the final SD afterwards. `:exponential` and `:linear` end at
+  `anneal_min_sd`; `:gamma` keeps the start SD for `iter ≤ tg = min(t0, anneal_iters ÷ 2)`
+  and then decays as `sd0 * (iter - tg)^(-kappa)`, floored at `anneal_min_sd`, so it ends at
+  `sd0 * (anneal_iters - tg)^(-kappa)`. `anneal_iters = nothing` resolves to `maxiters ÷ 2`.
+  The drift stopping test uses only iterations after `anneal_iters`.
 - `store_obsLL::Bool = false`, `obsLL_every::Int = 1`: store the observed-data
   log-likelihood every `obsLL_every`-th iteration in the diagnostics. `obsLL_every` also
   sets how often the value is computed for `verbose` and the progress bar (one extra pass
@@ -758,6 +767,7 @@ function SAEM(;
         anneal_to_fixed = (),
         anneal_schedule = :exponential,
         anneal_min_sd = 1.0e-5,
+        anneal_iters::Union{Nothing, Integer} = nothing,
         mstep_sa_on_params::Bool = true,
         sa_schedule::Union{Symbol, AbstractString} = :robbins_monro,
         sa_burnin_iters::Int = 6,
@@ -877,6 +887,10 @@ function SAEM(;
         maxiters - sa_burnin_iters - t0 <= 1 &&
         @warn "SAEM: t0 = $t0 >= maxiters - sa_burnin_iters - 1 = $(maxiters - sa_burnin_iters - 1), so there is no decreasing-step phase and the estimate is a single γ = 1 iterate without stochastic-approximation averaging. Lower t0 or raise maxiters."
     resolved_sa_anneal_iters = isnothing(sa_anneal_iters) ? resolved_t0 : sa_anneal_iters
+    resolved_anneal_iters = isnothing(anneal_iters) ? max(1, maxiters ÷ 2) : Int(anneal_iters)
+    1 <= resolved_anneal_iters <= max(1, maxiters) || throw(
+        ArgumentError("SAEM: anneal_iters must be in 1:maxiters ($(maxiters)). Got: $(resolved_anneal_iters)")
+    )
     ebe_rescue = EBERescueOptions(
         ebe_rescue_on_high_grad, ebe_rescue_multistart_n, ebe_rescue_multistart_k,
         ebe_rescue_max_rounds, ebe_rescue_grad_tol, ebe_rescue_multistart_sampling
@@ -896,7 +910,7 @@ function SAEM(;
         ebe_multistart_n, ebe_multistart_k, ebe_multistart_max_rounds,
         ebe_multistart_sampling,
         ebe_rescue,
-        anneal_to_fixed, anneal_schedule, anneal_min_sd, mstep_sa_on_params,
+        anneal_to_fixed, anneal_schedule, anneal_min_sd, resolved_anneal_iters, mstep_sa_on_params,
         sa_schedule, sa_burnin_iters, sa_phase1_iters, sa_phase2_kappa, sa_schedule_fn,
         n_chains, auto_small_n_chains, small_n_chain_target,
         sa_anneal_targets, sa_anneal_schedule, resolved_sa_anneal_iters, sa_anneal_alpha,
@@ -2213,20 +2227,43 @@ function _em_user_bound_finite(b, a::Symbol)
     return has && any(isfinite, getproperty(b, a))
 end
 
-# Closed-form updates use only the declared bounds; say so when a user bound is ignored.
-function _em_warn_closed_form_bounds(cfg, lb, ub, label::AbstractString)
-    cfg.builtin_stats_mode === :closed_form || return nothing
+# Fixed effects updated by the built-in closed-form M-step.
+function _em_closed_form_targets(cfg)
     syms = Symbol[]
+    cfg.builtin_stats_mode === :closed_form || return syms
     _saem_collect_target_symbols!(syms, cfg.re_cov_params)
     _saem_collect_target_symbols!(syms, cfg.re_mean_params)
     _saem_collect_target_symbols!(syms, cfg.resid_var_param)
     for v in values(cfg.hmm_emission_params)
         hasproperty(v, :target) && _saem_collect_target_symbols!(syms, v.target)
     end
-    hit = unique!(filter(a -> _em_user_bound_finite(lb, a) || _em_user_bound_finite(ub, a), syms))
+    return unique!(syms)
+end
+
+# Closed-form updates use only the declared bounds; say so when a user bound is ignored.
+# `cf_targets`: the parameters the closed-form M-step actually updates.
+function _em_warn_closed_form_bounds(cf_targets, lb, ub, label::AbstractString)
+    hit = filter(a -> _em_user_bound_finite(lb, a) || _em_user_bound_finite(ub, a), cf_targets)
     isempty(hit) ||
         @warn "$(label): lb/ub do not apply to closed-form M-step updates; ignored for $(join(hit, ", ")). Use builtin_stats = :none to enforce them."
     return nothing
+end
+
+# SAEM/MCEM `fit_bounds` (see `_fit_bounds_by_name`, #507): the user lb/ub bound the
+# numeric M-step; closed-form targets and non-free parameters keep the declared bounds.
+function _em_fit_bounds(fe, free_names, cf_targets, lb, ub, label::AbstractString)
+    numeric = setdiff(free_names, cf_targets)
+    lower_t, upper_t = get_bounds_transformed(fe)
+    side = function (b, decl, opt)
+        out = ComponentArray(Float64.(collect(decl)), getaxes(decl))
+        b === nothing && return out
+        if b isa Number
+            v = Float64(b)
+            b = NamedTuple(n => (d = getproperty(out, n); d isa Number ? v : fill(v, length(d))) for n in numeric)
+        end
+        return _merge_named_bound(fe, b, out, numeric, opt, label)
+    end
+    return (; lb = side(lb, lower_t, "lb"), ub = side(ub, upper_t, "ub"))
 end
 
 # SAEM/MCEM user lb/ub: a full-length plain vector is named over the free coordinates once,
@@ -2820,15 +2857,15 @@ function _saem_collect_outcome_stats_individual(
             cols, vrows, nothing, nothing, rng, Tstats
         )
     end
-    axs, row_map = _row_re_layout(dm, idx, η_ind, cache, length(obs_rows))
-    sax = _row_re_scalar_axes(getaxes(η_ind))
-    axs isa typeof(sax) && return _saem_outcome_stats_rows(
+    lay = _row_re_static_layout(dm, idx, η_ind, cache, length(obs_rows))
+    lay !== nothing && return _saem_outcome_stats_rows(
         model, model.formulas.obs, θ, η_ind, cache, sol_acc, const_cov, obs_series,
-        cols, vrows, sax, row_map, rng, Tstats
+        cols, vrows, lay.axs, lay.row_map, rng, Tstats
     )
+    lay_any = _row_re_layout(dm, idx, η_ind, cache, length(obs_rows))
     return _saem_outcome_stats_rows(
         model, model.formulas.obs, θ, η_ind, cache, sol_acc, const_cov, obs_series,
-        cols, vrows, axs, row_map, rng, Tstats
+        cols, vrows, lay_any.axs, lay_any.row_map, rng, Tstats
     )
 end
 
@@ -4346,7 +4383,9 @@ function _fit_model(
         dm, base_free_names; penalty = penalty, extra_objective = extra_objective,
         lb = user_lb, ub = user_ub, constants_re = fixed_maps
     )
-    _em_warn_closed_form_bounds(_cf_cfg, user_lb, user_ub, "SAEM")
+    cf_targets = _em_closed_form_targets(_cf_cfg)
+    _em_warn_closed_form_bounds(cf_targets, user_lb, user_ub, "SAEM")
+    fit_bounds = _em_fit_bounds(fe, base_free_names, cf_targets, user_lb, user_ub, "SAEM")
     if !isempty(center_pairs)
         @info "SAEM: centering fixed effects on their additive random effects: " *
             join(["$(p.mode === :mul ? "log " : "")$(p.fe) ↔ $(p.k == 0 ? p.re : "$(p.re)[$(p.k)]")" for p in center_pairs], ", ")
@@ -4590,7 +4629,7 @@ function _fit_model(
                 Tuple(
                     _saem_anneal_sd(
                             getfield(anneal_initial_sds, n), method.saem.anneal_min_sd,
-                            iter, method.saem.maxiters, method.saem.anneal_schedule,
+                            iter, method.saem.anneal_iters, method.saem.anneal_schedule,
                             method.saem.t0, method.saem.kappa
                         )
                         for n in anneal_names
@@ -5176,7 +5215,9 @@ function _fit_model(
 
         # Stopping test: drift between half-window means of the post-stabilization
         # trajectory (MC-noise robust, unlike successive differences).
-        if _saem_past_stabilization_phase(iter, method.saem) && !anneal_was_active
+        # The anneal_to_fixed prior changes Q until `anneal_iters`, so those iterates stay out.
+        if _saem_past_stabilization_phase(iter, method.saem) && !anneal_was_active &&
+                !(do_anneal && iter <= method.saem.anneal_iters)
             push!(θ_window, collect(θ_full_vec))
             push!(Q_window, Q_new)
             if length(θ_window) > conv_window
@@ -5372,7 +5413,7 @@ function _fit_model(
     return FitResult(
         method, result, summary, diagnostics,
         store_data_model ? dm : nothing, args,
-        _with_data_fingerprint(fit_kwargs, dm, store_data_model)
+        _with_data_fingerprint(merge(fit_kwargs, (; fit_bounds = fit_bounds)), dm, store_data_model)
     )
 end
 

@@ -324,6 +324,18 @@ function _chart_dims(dm::DataModel)
     ]
 end
 
+# Whether the model has a simplex RE (allocation-free form of `_chart_dims(dm) != dims`).
+function _has_chart(dm::DataModel)
+    cache = dm.re_group_info.laplace_cache
+    cache === nothing && return false
+    types = get_re_types(dm.model.random.random)
+    for (ri, re) in enumerate(cache.re_names)
+        !cache.is_scalar[ri] && cache.dims[ri] >= 2 &&
+            getfield(types, re) in _SIMPLEX_RE_TYPES && return true
+    end
+    return false
+end
+
 # Chart layout of a natural-layout batch: same levels and order, simplex REs on `nat_dim - 1`
 # coordinates. Returns `info` itself when nothing changes.
 function _chart_batch_info(info::REBatchInfo, cdims::Vector{Int})
@@ -397,26 +409,6 @@ function _chart_from_natural(cinfo::REBatchInfo, b::AbstractVector)
         pos += ri.nat_dim
     end
     return u
-end
-
-# d(natural b)/d(chart u) at u, a `natural n_b × chart n_b` matrix.
-function _chart_jacobian(cinfo::REBatchInfo, u::AbstractVector)
-    J = zeros(eltype(u), _natural_n_b(cinfo), get_n_b(cinfo))
-    pos = 0
-    for ri in cinfo.re_info, r in ri.ranges
-        if _is_chart(ri)
-            x = _alr_inverse(view(u, r))
-            for (j, k) in enumerate(r), i in 1:ri.nat_dim
-                J[pos + i, k] = x[i] * ((i == j) - x[j])
-            end
-        else
-            for (j, k) in enumerate(r)
-                J[pos + j, k] = one(eltype(u))
-            end
-        end
-        pos += ri.nat_dim
-    end
-    return J
 end
 
 @inline function random_effect_value(info::RELevelInfo, level_id::Int, b)

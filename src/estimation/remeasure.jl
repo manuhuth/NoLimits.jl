@@ -208,6 +208,9 @@ Construct the batch-level RE measure for sparse-grid quadrature.
 
 *Support ℝ — identity transport T(z) = z:*
 - `Normal`/`MvNormal`: correction = 0 (GH weights absorb N(z;0,I) exactly).
+- `MvLogitNormal` on a chart-layout batch (`_chart_batch_infos`): the segment is the `d`
+  additive-log-ratio coordinates with the inner `MvNormal`, correction = 0. On a
+  natural-layout batch it is the softmax transport of the inner normal (`d + 1` slots).
 - `TDist(ν)`: correction = logpdf(TDist(ν),z) + z²/2 + log(2π)/2.
 - Any `ContinuousUnivariateDistribution` with ℝ support: same formula.
 
@@ -292,7 +295,8 @@ function build_re_measure_from_batch(
             elseif dist isa Distributions.ContinuousUnivariateDistribution
                 Distributions.minimum(dist) == -Inf && Distributions.maximum(dist) == Inf
             else
-                dist isa Distributions.MvNormal
+                dist isa Distributions.MvNormal ||
+                    (dist isa Distributions.MvLogitNormal && _is_chart(info))
             end
 
             if dist isa Distributions.Normal
@@ -328,7 +332,20 @@ function build_re_measure_from_batch(
                 end
                 push!(correction_fns, nothing)
 
+            elseif dist isa Distributions.MvLogitNormal && _is_chart(info)
+                # Chart layout (#509): the segment holds the d ALR coordinates, whose prior
+                # is the inner normal; `_build_eta_ind` maps them to the simplex.
+                μ_k = Vector(Distributions.mean(dist.normal))
+                L_k = _lower_chol_from_cov(dist.normal.Σ)
+                push!(μ_segs, μ_k)
+                push!(L_diags, L_k)
+                let μ = μ_k, L = L_k
+                    push!(segment_fns, z_k -> μ .+ L * z_k)
+                end
+                push!(correction_fns, nothing)
+
             elseif dist isa Distributions.MvLogitNormal
+                # Natural layout (VEM, samplers).
                 # MvLogitNormal: length(dist) = d+1 (simplex), inner normal has dim d.
                 # z ~ MvNormal(μ, Σ) (d-dim), η = softmax(vcat(μ+L*z, 0)) (d+1-dim simplex).
                 has_npf = true
@@ -1205,11 +1222,14 @@ const _AD_INCOMPATIBLE_RE_TYPES = (
 Throw an `ArgumentError` if any random effect uses a distribution whose `logpdf` is
 not ForwardDiff-compatible (see [`_AD_INCOMPATIBLE_RE_TYPES`](@ref)). Without this the
 failure surfaces deep in the AD path as an opaque `MethodError: no method matching
-Float64(::ForwardDiff.Dual{...})` (issue #247).
+Float64(::ForwardDiff.Dual{...})` (issue #247). `names`: the random effects to check.
 """
-function _validate_re_ad_compatible(dm::DataModel, method_label::AbstractString)
+function _validate_re_ad_compatible(
+        dm::DataModel, method_label::AbstractString,
+        names = keys(get_re_types(get_random(get_model(dm))))
+    )
     re_t = get_re_types(get_random(get_model(dm)))
-    bad = [n for (n, dtype) in Base.pairs(re_t) if dtype in _AD_INCOMPATIBLE_RE_TYPES]
+    bad = [n for (n, dtype) in Base.pairs(re_t) if n in names && dtype in _AD_INCOMPATIBLE_RE_TYPES]
     isempty(bad) && return nothing
     types_str = join([string(re_t[n]) for n in bad], ", ")
     throw(
@@ -1221,6 +1241,16 @@ function _validate_re_ad_compatible(dm::DataModel, method_label::AbstractString)
                 "distribution."
         )
     )
+end
+
+# Random effects with at least one level that is not fixed through `constants_re`.
+function _free_re_names(dm::DataModel, infos)
+    cache = get_laplace_cache(get_re_group_info(dm))
+    cache === nothing && return Symbol[]
+    return Symbol[
+        re for (ri, re) in enumerate(get_re_names(cache))
+            if any(info -> !isempty(get_ranges(get_re_info(info)[ri])), infos)
+    ]
 end
 
 const _DISCRETE_RE_TYPES = (
@@ -1245,7 +1275,7 @@ function _validate_re_continuous(dm::DataModel, method_label::AbstractString)
 end
 
 """
-    _ghq_validate_re_distributions(dm::DataModel, method_label = "GHQuadrature")
+    _ghq_validate_re_distributions(dm::DataModel, method_label = "GHQuadrature", infos = nothing)
 
 Throw an informative error if the model contains random effects whose
 distribution type cannot be handled by GHQuadrature (or VEM, which uses the same
@@ -1257,13 +1287,18 @@ or generic transport maps) plus `MvNormal`, `MvLogNormal`, `MvLogitNormal`, and
 types are rejected here.
 
 Called once at the start of `_fit_model(::GHQuadrature, ...)` and `_fit_model(::VEM, ...)`
-before any expensive computation.
+before any expensive computation, and by `ghq_marginal` and `get_loglikelihood_quadrature`
+with the batches `infos`: a random effect without a free level there is not integrated and
+not checked.
 """
-function _ghq_validate_re_distributions(dm::DataModel, method_label::AbstractString = "GHQuadrature")
+function _ghq_validate_re_distributions(
+        dm::DataModel, method_label::AbstractString = "GHQuadrature", infos = nothing
+    )
     re = get_random(get_model(dm))
     re_t = get_re_types(re)
     isempty(re_t) && return
-    _validate_re_ad_compatible(dm, method_label)
+    checked = infos === nothing ? collect(keys(re_t)) : _free_re_names(dm, infos)
+    _validate_re_ad_compatible(dm, method_label, checked)
 
     # Distributions known to be unsupported (discrete or multivariate non-Gaussian).
     # Continuous univariate distributions not in this list are handled by the
@@ -1271,7 +1306,7 @@ function _ghq_validate_re_distributions(dm::DataModel, method_label::AbstractStr
     explicitly_unsupported = (_DISCRETE_RE_TYPES..., :Dirichlet)
     bad = Symbol[]
     for (name, dtype) in Base.pairs(re_t)
-        if dtype in explicitly_unsupported
+        if name in checked && dtype in explicitly_unsupported
             push!(bad, name)
         end
     end

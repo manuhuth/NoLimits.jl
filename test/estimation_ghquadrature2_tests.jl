@@ -506,6 +506,11 @@ end
     df_c = insertcols(NoLimits.get_df(dm), :c => 1.0)
     dm_c = DataModel(_GHQ_LAPL_IFELSE_MODEL, df_c; primary_id = :ID, time_col = :t)
     @test NoLimits._re_kink_possible(dm_c) && NoLimits._edge_possible(dm_c)
+    # The `:ebe` screen of Multistart takes the batch score for both (#550).
+    @test !NoLimits._ebe_screen_per_individual(dm) && !NoLimits._ebe_screen_per_individual(dm_c)
+    screen(d) = NoLimits._ebe_screen_batch_score(d, θs, (), NamedTuple(), 30)
+    @test screen(dm) ≈ laplace_marginal(dm, θs) rtol = 1.0e-8
+    @test screen(dm_c) ≈ screen(dm) rtol = 1.0e-8
     for m in (NoLimits.Laplace(), NoLimits.FOCEI(), NoLimits.GHQuadrature(level = 3))
         v, g = NoLimits.objective_and_gradient(m, dm, θs)
         v_c, g_c = NoLimits.objective_and_gradient(m, dm_c, θs)
@@ -959,6 +964,15 @@ end
         @test NoLimits.batch_loglik_ghq(dm, infos[1], θ_re, m1, sg2, cc, cache; fallback = false) == -Inf
         @test NoLimits.batch_loglik_ghq(dm, infos[1], θ_re, m1, sg2, cc, cache) ≈
             NoLimits.batch_loglik_ghq(dm, infos[1], θ_re, m1, NoLimits.get_sparse_grid(2, 1), cc, cache)
+        # the mode-centered rule of an MvNormal random effect does not allocate per node: only
+        # the per-node result vector may grow (#515; before: 168 B per node)
+        mc = NoLimits._ghq_adaptive_measure(dm, infos[1], θ_re, cc, cache, m1, nothing)
+        @test mc isa NoLimits.CenteredREMeasure
+        sl, sh = NoLimits.get_sparse_grid(2, 3), NoLimits.get_sparse_grid(2, 5)
+        kern(sg) = NoLimits.batch_loglik_ghq(dm, infos[1], θ_re, mc, sg, cc, cache)
+        kern(sl), kern(sh)
+        dn = size(sh.nodes, 2) - size(sl.nodes, 2)
+        @test @allocated(kern(sh)) - @allocated(kern(sl)) <= 16 * dn
     end
 
     @testset "fit recovers what Laplace recovers, with a finite objective" begin

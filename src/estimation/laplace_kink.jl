@@ -32,6 +32,7 @@ struct _KinkSet{E}
     em::Vector{Int}        # entries of `ecoords` held on their edge: rows `_edge_row`
 end
 _KinkSet(ys, sel, c, J) = _KinkSet(ys, sel, c, J, nothing, Int[])
+_kink_isempty(ks::_KinkSet) = isempty(ks.sel) && isempty(ks.em)
 
 # Constraint row of a held entry of `_edge_coords`: -sg (b_j - e) >= 0 inside the support
 # for an edge, b_j - μ for a Laplace random-effect kink (`sg` 0).
@@ -161,20 +162,15 @@ function _kink_active_set(
     return (Int8(1), _KinkSet(yc[keep], cand[keep], r[keep], J[keep, :]))
 end
 
-# Derivatives at a mode pinned on the kinks `ks` (eltype-generic in θ and b, so an outer
-# ForwardDiff pass differentiates them): `grad_logf` = d log f(b*(θ), θ)/dθ and `dbdθ` =
-# db*/dθ. `nothing` when the system is singular or not finite; the caller then keeps the
-# smooth formula.
-function _kink_sensitivity(
-        dm::DataModel, info::REBatchInfo, θ::ComponentArray, b,
-        const_cache::REConstantsCache, cache::_LLCache, ks::_KinkSet
-    )
+# Steps off and back onto the manifold of `ks`: `(F, u, p, t)` with F the factor of J Jᵀ, u
+# a direction that moves every kink residual to c > 0 and keeps the edge rows (u = 0 on
+# coordinates held on an edge), p the step back onto the manifold and t the step length
+# along u. `nothing` when J Jᵀ is singular.
+function _kink_steps(ks::_KinkSet)
     J = ks.J
     nk = length(ks.sel)
     F = lu(J * transpose(J); check = false)
     issuccess(F) || return nothing
-    # u moves every kink residual to c > 0 and keeps the edge rows (u = 0 on coordinates
-    # held on an edge); p is the step back onto the manifold
     u = transpose(J) *
         (F \ Float64[k <= nk ? sum(abs, view(J, k, :)) : 0.0 for k in axes(J, 1)])
     p = transpose(J) * (F \ ks.c)
@@ -185,7 +181,20 @@ function _kink_sensitivity(
             p[ks.ecoords[1][m]] = 0.0
         end
     end
-    t = _KINK_TOL / (2 * maximum(abs, u))
+    return F, u, p, _KINK_TOL / (2 * maximum(abs, u))
+end
+
+# Derivatives at a mode pinned on the kinks `ks` (eltype-generic in θ and b, so an outer
+# ForwardDiff pass differentiates them): `grad_logf` = d log f(b*(θ), θ)/dθ and `dbdθ` =
+# db*/dθ. `nothing` when the system is singular or not finite; the caller then keeps the
+# smooth formula.
+function _kink_sensitivity(
+        dm::DataModel, info::REBatchInfo, θ::ComponentArray, b,
+        const_cache::REConstantsCache, cache::_LLCache, ks::_KinkSet
+    )
+    steps = _kink_steps(ks)
+    steps === nothing && return nothing
+    _, u, p, t = steps
     s1 = _kink_branch_sensitivity(dm, info, θ, b .- p .+ t .* u, const_cache, cache, ks)
     s1 === nothing && return nothing
     s2 = _kink_branch_sensitivity(dm, info, θ, b .- p .+ (2t) .* u, const_cache, cache, ks)
@@ -201,52 +210,93 @@ function _kink_branch_sensitivity(
         dm::DataModel, info::REBatchInfo, θ::ComponentArray, b,
         const_cache::REConstantsCache, cache::_LLCache, ks::_KinkSet
     )
-    axs = getaxes(θ)
     nθ, nb, m = length(θ), length(b), size(ks.J, 1)
     T = promote_type(eltype(θ), eltype(b))
-    x = Vector{T}(undef, nθ + nb)
-    copyto!(x, 1, θ, 1, nθ)
-    copyto!(x, nθ + 1, b, 1, nb)
-    θof = z -> ComponentArray(z[1:nθ], axs)
-    bof = z -> z[(nθ + 1):end]
-    logf = z -> _laplace_logf_batch(dm, info, θof(z), bof(z), const_cache, cache)
-    cfun = z -> _kink_constraints(dm, info, θof(z), bof(z), const_cache, cache, ks)
-    tag = _nl_tag(_TagOnePassX(), x)
-    chunk = ForwardDiff.Chunk(x)
-    g = ForwardDiff.gradient(
-        logf, x, ForwardDiff.GradientConfig(logf, x, chunk, tag), Val(false)
-    )
-    Jc = ForwardDiff.jacobian(
-        cfun, x, ForwardDiff.JacobianConfig(cfun, x, chunk, tag), Val(false)
-    )
+    g, Jc = _kink_first_order(dm, info, θ, b, const_cache, cache, ks)
     (all(isfinite, g) && all(isfinite, Jc)) || return nothing
     gθ, gb = g[1:nθ], g[(nθ + 1):end]
     Cθ, J = Jc[:, 1:nθ], Jc[:, (nθ + 1):end]
     W = zeros(T, nb, nb)
     C = zeros(T, nb, nθ)
-    ne = length(ks.em)
-    if m < nb || ne > 0
+    if m < nb || !isempty(ks.em)
         # free directions remain: second derivatives of the Lagrangian B + νᵀc
         Fν = lu(J * transpose(J); check = false)
         issuccess(Fν) || return nothing
         ν = Fν \ (-(J * gb))
-        gbfun = z -> begin
-            θz, bz = θof(z), bof(z)
-            lag = bw -> _laplace_logf_batch(dm, info, θz, bw, const_cache, cache) +
-                dot(ν, _kink_constraints(dm, info, θz, bw, const_cache, cache, ks))
-            cfg = ForwardDiff.GradientConfig(
-                lag, bz, ForwardDiff.Chunk(bz), _nl_tag(_TagOnePassFb(), bz, θz)
-            )
-            ForwardDiff.gradient(lag, bz, cfg, Val(false))
-        end
-        M = ForwardDiff.jacobian(
-            gbfun, x, ForwardDiff.JacobianConfig(gbfun, x, chunk, tag), Val(false)
-        )
+        M = _kink_second_order(dm, info, θ, b, const_cache, cache, ks, ν)
         all(isfinite, M) || return nothing
         C = M[:, 1:nθ]
         Wm = M[:, (nθ + 1):end]
         W = (Wm .+ transpose(Wm)) ./ 2
     end
+    return _kink_kkt(gθ, gb, Cθ, J, W, C, ks)
+end
+
+# x = (θ, b) and the maps back to θ and b.
+function _kink_x(θ::ComponentArray, b)
+    nθ, nb = length(θ), length(b)
+    x = Vector{promote_type(eltype(θ), eltype(b))}(undef, nθ + nb)
+    copyto!(x, 1, θ, 1, nθ)
+    copyto!(x, nθ + 1, b, 1, nb)
+    axs = getaxes(θ)
+    return x, z -> ComponentArray(z[1:nθ], axs), z -> z[(nθ + 1):end]
+end
+
+# ∇ₓ log f and ∂c/∂x of the batch at x = (θ, b) for the constraints of `ks` (none: 0 rows).
+function _kink_first_order(
+        dm::DataModel, info::REBatchInfo, θ::ComponentArray, b,
+        const_cache::REConstantsCache, cache::_LLCache, ks::_KinkSet
+    )
+    x, θof, bof = _kink_x(θ, b)
+    logf = z -> _laplace_logf_batch(dm, info, θof(z), bof(z), const_cache, cache)
+    tag = _nl_tag(_TagOnePassX(), x)
+    chunk = ForwardDiff.Chunk(x)
+    g = ForwardDiff.gradient(
+        logf, x, ForwardDiff.GradientConfig(logf, x, chunk, tag), Val(false)
+    )
+    _kink_isempty(ks) && return g, zeros(eltype(x), 0, length(x))
+    cfun = z -> _kink_constraints(dm, info, θof(z), bof(z), const_cache, cache, ks)
+    Jc = ForwardDiff.jacobian(
+        cfun, x, ForwardDiff.JacobianConfig(cfun, x, chunk, tag), Val(false)
+    )
+    return g, Jc
+end
+
+# ∂ₓ ∇_b (log f + νᵀc) of the batch at x = (θ, b): n_b × (n_θ + n_b).
+function _kink_second_order(
+        dm::DataModel, info::REBatchInfo, θ::ComponentArray, b,
+        const_cache::REConstantsCache, cache::_LLCache, ks::_KinkSet, ν
+    )
+    x, θof, bof = _kink_x(θ, b)
+    gbfun = z -> begin
+        θz, bz = θof(z), bof(z)
+        lag = bw -> _laplace_logf_batch(dm, info, θz, bw, const_cache, cache) +
+            _kink_lagrange_term(dm, info, θz, bw, const_cache, cache, ks, ν)
+        cfg = ForwardDiff.GradientConfig(
+            lag, bz, ForwardDiff.Chunk(bz), _nl_tag(_TagOnePassFb(), bz, θz)
+        )
+        ForwardDiff.gradient(lag, bz, cfg, Val(false))
+    end
+    tag = _nl_tag(_TagOnePassX(), x)
+    return ForwardDiff.jacobian(
+        gbfun, x, ForwardDiff.JacobianConfig(gbfun, x, ForwardDiff.Chunk(x), tag), Val(false)
+    )
+end
+
+# νᵀc_A(θ, b); zero without constraints.
+function _kink_lagrange_term(
+        dm::DataModel, info::REBatchInfo, θ::ComponentArray, b,
+        const_cache::REConstantsCache, cache::_LLCache, ks::_KinkSet, ν
+    )
+    _kink_isempty(ks) && return zero(promote_type(eltype(θ), eltype(b), eltype(ν)))
+    return dot(ν, _kink_constraints(dm, info, θ, b, const_cache, cache, ks))
+end
+
+# d log f/dθ, db*/dθ and the θ-derivative of the slope on the held coordinates of `ks` from
+# the KKT system of the branch quantities.
+function _kink_kkt(gθ, gb, Cθ, J, W, C, ks::_KinkSet)
+    nb, m, ne = length(gb), size(J, 1), length(ks.em)
+    T = promote_type(eltype(W), eltype(J))
     # m == n_b without edge rows: W and C only enter dν/dθ, so zeros give db*/dθ = -J⁻¹ C_θ
     FK = lu([W transpose(J); J zeros(T, m, m)]; check = false)
     issuccess(FK) || return nothing
@@ -269,6 +319,41 @@ function _kink_lift_bstar(
     s === nothing && return nothing
     dθ = [x - ForwardDiff.value(x) for x in θ]
     return bv .+ s.dbdθ * dθ
+end
+
+# Stationarity residual of a mode `b` on the kinks `ks` (Float64 θ), for the post-fit EBE
+# check: at the kinks ∇_b log f ≠ 0 by construction, and the mode is stationary when
+# g₊ + Jᵀν = 0 with 0 ≤ ν ≤ ω, where g₊ (g₋) is the gradient of the branch with every active
+# residual positive (negative) and Jᵀω = g₋ - g₊ (ω_k = 2 v_k / s_k). Returns
+# ‖g₊ + Jᵀ clamp(ν*, 0, ω)‖∞ with ν* the least-squares multipliers: zero exactly at a
+# stationary mode, at least the gradient component along the kink manifold otherwise. The
+# rows of coordinates held on a support edge take a multiplier ≥ 0 (outward slope), those of
+# a Laplace random-effect kink any multiplier. `nothing` when it cannot be evaluated.
+function _kink_stationarity_norm(
+        dm::DataModel, info::REBatchInfo, θ::ComponentArray, b,
+        const_cache::REConstantsCache, cache::_LLCache, ks::_KinkSet
+    )
+    J = ks.J
+    steps = _kink_steps(ks)
+    steps === nothing && return nothing
+    F, u, p, t = steps
+    bf = Float64[_laplace_value(x) for x in b]
+    f = _LaplaceLogfBatch(dm, info, _laplace_floatize(θ), const_cache, cache, nothing)
+    cfg = _logfb_grad_cfg(f, bf)
+    grad(x) = ForwardDiff.gradient(f, x, cfg, Val(false))
+    # branch gradient on the manifold, extrapolated from two points on one side
+    side(s) = 2 .* grad(bf .- p .+ (s * t) .* u) .- grad(bf .- p .+ (2s * t) .* u)
+    gp = side(1)
+    gm = side(-1)
+    (all(isfinite, gp) && all(isfinite, gm)) || return nothing
+    ν = -(F \ (J * gp))
+    ω = F \ (J * (gm .- gp))
+    νc = clamp.(ν, 0.0, max.(ω, 0.0))
+    nk = length(ks.sel)
+    for (r, m) in enumerate(ks.em)
+        νc[nk + r] = ks.ecoords[2][m] == 0 ? ν[nk + r] : max(ν[nk + r], 0.0)
+    end
+    return maximum(abs, gp .+ transpose(J) * νc)
 end
 
 # Per-batch memo (in the EBE cache) of whether a batch has a nonsmooth outcome, so batches

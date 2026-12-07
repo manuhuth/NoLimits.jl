@@ -890,8 +890,9 @@ end
     @test isempty(detect(dm, free; constants_re = (; η = Dict(:A => 0.0))))
     # closed-form targets ignore user bounds: warn
     cfg = NoLimits._saem_resolve_closed_form_config(dm, NoLimits.SAEM(; louis_draws = 50).saem)
-    @test_logs (:warn, r"lb/ub do not apply") NoLimits._em_warn_closed_form_bounds(cfg, (; ω = -1.0), nothing, "SAEM")
-    @test_logs NoLimits._em_warn_closed_form_bounds(cfg, (; a = -1.0), nothing, "SAEM")
+    targets = NoLimits._em_closed_form_targets(cfg)
+    @test_logs (:warn, r"lb/ub do not apply") NoLimits._em_warn_closed_form_bounds(targets, (; ω = -1.0), nothing, "SAEM")
+    @test_logs NoLimits._em_warn_closed_form_bounds(targets, (; a = -1.0), nothing, "SAEM")
     θt = NoLimits.get_θ0_transformed(NoLimits.get_fixed(model))
     lbv = NoLimits._em_named_bounds([-1.0, -Inf, -Inf, -Inf], θt, free, "SAEM")
     @test lbv.a == -1.0

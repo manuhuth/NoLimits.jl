@@ -70,6 +70,83 @@ Enzyme.API.strictAliasing!(false)
     @test isapprox(g_rev, g_fd; rtol = 1.0e-6, atol = 1.0e-10)
 end
 
+# Wraps a function so that code compiled under one strict-aliasing setting is not reused
+# under the other.
+struct _SmokeStrictTag{S, F}
+    f::F
+end
+_SmokeStrictTag{S}(f::F) where {S, F} = _SmokeStrictTag{S, F}(f)
+(w::_SmokeStrictTag)(x) = w.f(x)
+
+@testset "Enzyme smoke: RE prior without a θ-context (fwd + rev) (#527)" begin
+    # `_re_free_prior_logf(...; tctx = nothing)` on a single-individual (block-arrow
+    # sub-)batch; a local whose type changed inside the level loop
+    # (`own::Union{Nothing, ...}`) made reverse mode fail with EnzymeNoTypeError.
+    model = @Model begin
+        @fixedEffects begin
+            a = RealNumber(0.5)
+            σ = RealNumber(0.4, scale = :log)
+            ω = RealNumber(0.5, scale = :log)
+            τ = RealNumber(0.3, scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @randomEffects begin
+            η = RandomEffect(Normal(a, ω); column = :ID)
+            κ = RandomEffect(Normal(0.0, τ); column = :SITE)
+        end
+        @formulas begin
+            y ~ Normal(η + κ, σ)
+        end
+    end
+    df = DataFrame(
+        ID = repeat(1:4, inner = 3), SITE = repeat([1, 1, 2, 2], inner = 3),
+        t = repeat(0.0:2.0, 4), y = randn(Xoshiro(3), 12)
+    )
+    dm = DataModel(model, df; primary_id = :ID, time_col = :t)
+    _, infos, cc = NoLimits._build_re_batch_infos(dm, NamedTuple())
+    llc = NoLimits.build_ll_cache(dm)
+    θ = NoLimits.get_params(dm; scale = :untransformed)
+    info = infos[1]
+    sub = NoLimits._ba_sub_batch(dm, info, NoLimits.get_inds(info)[1], cc)[1]
+    b = collect(range(-0.3, 0.4; length = NoLimits.get_n_b(sub)))
+    f = let dm = dm, sub = sub, θ = θ, llc = llc
+        bv -> NoLimits._re_free_prior_logf(dm, sub, θ, bv, llc)
+    end
+    g_fd = ForwardDiff.gradient(f, b)
+    for mode in (Enzyme.Forward, Enzyme.Reverse)
+        g = collect(Enzyme.gradient(set_runtime_activity(mode), Const(f), copy(b))[1])
+        @test isapprox(g, g_fd; rtol = 1.0e-10, atol = 1.0e-12)
+    end
+    # multi-individual batch: the level distributions come from a table, without and with
+    # a built θ-context; reading them as `values(dists)` copied a NamedTuple Enzyme's type
+    # analysis could not follow. Each strict-aliasing setting gets its own function type,
+    # so neither reuses code compiled under the other.
+    bm = collect(range(-0.3, 0.4; length = NoLimits.get_n_b(info)))
+    tctx = NoLimits._build_theta_ctx(dm, info, θ, llc)
+    cases = (
+        bv -> NoLimits._re_free_prior_logf(dm, info, θ, bv, llc),
+        bv -> NoLimits._re_free_prior_logf(dm, info, θ, bv, llc; tctx = tctx),
+        bv -> NoLimits._laplace_logf_batch_impl(dm, info, θ, bv, cc, llc; tctx = tctx),
+    )
+    for strict in (false, true)
+        Enzyme.API.strictAliasing!(strict)
+        try
+            for fm in cases
+                g_fd = ForwardDiff.gradient(fm, bm)
+                fs = _SmokeStrictTag{strict}(fm)
+                for mode in (Enzyme.Forward, Enzyme.Reverse)
+                    g = collect(Enzyme.gradient(set_runtime_activity(mode), Const(fs), copy(bm))[1])
+                    @test isapprox(g, g_fd; rtol = 1.0e-10, atol = 1.0e-12)
+                end
+            end
+        finally
+            Enzyme.API.strictAliasing!(false)
+        end
+    end
+end
+
 @testset "Enzyme smoke: diagonal closed-form ODE marginal loglik (fwd + rev)" begin
     # First real-Enzyme validation of the ODE path: a diagonal linear ODE solved in
     # closed form has NO solver/adjoint, so Enzyme differentiates pure arithmetic and

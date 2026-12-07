@@ -251,6 +251,27 @@ const _LAPLACE_OUTCOME_MODEL2 = @Model begin
     end
 end
 
+# Nested random effects (site, individual): a site batch is block-arrow structured.
+const _LAPLACE_OUTCOME_MODEL3 = @Model begin
+    @fixedEffects begin
+        a = RealNumber(1.0)
+        β = RealNumber(-0.2)
+        s = RealNumber(0.4, scale = :log)
+        ωs = RealNumber(0.5, scale = :log)
+        ωi = RealNumber(0.6, scale = :log)
+    end
+    @covariates begin
+        t = Covariate()
+    end
+    @randomEffects begin
+        ηs = RandomEffect(Normal(0.0, ωs); column = :SITE)
+        ηi = RandomEffect(Normal(0.0, ωi); column = :ID)
+    end
+    @formulas begin
+        y ~ Distributions.Laplace(a + ηs + ηi + β * t, s)
+    end
+end
+
 @testset "Outer gradient with EB modes at a kink of a Laplace outcome (#510)" begin
     fdm = central_fdm(5, 1; max_range = 1.0e-4)
     # scalar random effect: every mode at a kink is fully pinned
@@ -270,6 +291,28 @@ end
         obj(x) = NoLimits.objective_and_gradient(m, dm, ComponentArray(x, getaxes(θ)))[1]
         @test collect(g) ≈ FiniteDifferences.grad(fdm, obj, collect(θ))[1] rtol = 1.0e-7
     end
+    # post-fit EBE check: a mode at a kink is judged on its active set, where the gradient
+    # of log f is not zero
+    inner = NoLimits._resolve_inner_options(NoLimits.FOCEI().inner, dm)
+    _, infos, cc = NoLimits._build_re_batch_infos(dm, NamedTuple())
+    llc = NoLimits.build_ll_cache(dm; force_saveat = true)
+    ebe = NoLimits._init_laplace_eval_cache(length(infos), Float64)
+    NoLimits._laplace_get_bstar!(
+        ebe, dm, infos, θ, cc, llc; optimizer = inner.optimizer, optim_kwargs = inner.kwargs,
+        adtype = inner.adtype, grad_tol = inner.grad_tol, serialization = NoLimits.EnsembleSerial()
+    )
+    bs = ebe.bstar_cache.b_star
+    @test count(i -> NoLimits._kink_active_set(dm, infos[i], θ, bs[i], cc, llc)[2] !== nothing, eachindex(infos)) >= 4
+    @test maximum(NoLimits._ebe_grad_norms(ebe, dm, infos, θ, cc, llc)) < 1.0e-6
+    @test_logs NoLimits._warn_ebe_grad_tol(ebe, dm, infos, θ, cc, llc, inner.grad_tol)
+    # the mode of individual 1 moved onto the kink of another of its observations
+    sel = findall(==(1), ids)
+    r = y[sel] .- (θ.b0 .- 0.2 .* ts[sel])
+    bs[1] = [r[argmax(abs.(r .- bs[1][1]))]]
+    @test NoLimits._ebe_grad_norms(ebe, dm, infos, θ, cc, llc)[1] > 1
+    @test_logs (:warn, r"EBE gradient tolerance") NoLimits._warn_ebe_grad_tol(
+        ebe, dm, infos, θ, cc, llc, inner.grad_tol
+    )
 
     # two random effects: active sets of size 1 (a free direction remains) and 2
     rng = Xoshiro(510)
@@ -324,6 +367,38 @@ end
         dmn, infos_n[1], NoLimits.get_params(dmn; scale = :untransformed),
         zeros(NoLimits.get_n_b(infos_n[1])), cc_n, NoLimits.build_ll_cache(dmn; force_saveat = true)
     ) == (Int8(0), nothing)
+
+    # structured (block-arrow) batches with active kinks: the per-individual path gives the
+    # gradient of the dense one
+    rng = Xoshiro(511)
+    nsite, nper, nobs = 2, 4, 4
+    ids = repeat(1:(nsite * nper), inner = nobs)
+    sites = (ids .- 1) .÷ nper .+ 1
+    ts = repeat(collect(0.0:(nobs - 1)), nsite * nper)
+    es, ei = 0.5 .* randn(rng, nsite), 0.6 .* randn(rng, nsite * nper)
+    y = [rand(rng, Distributions.Laplace(1.0 + es[sites[r]] + ei[ids[r]] - 0.2 * ts[r], 0.4)) for r in eachindex(ids)]
+    dm = DataModel(
+        _LAPLACE_OUTCOME_MODEL3, DataFrame(ID = ids, SITE = sites, t = ts, y = y);
+        primary_id = :ID, time_col = :t
+    )
+    θ = NoLimits.get_params(dm; scale = :untransformed)
+    inner = NoLimits._resolve_inner_options(NoLimits.FOCEI().inner, dm)
+    _, infos, cc = NoLimits._build_re_batch_infos(dm, NamedTuple())
+    llc = NoLimits.build_ll_cache(dm; force_saveat = true)
+    ebe = NoLimits._init_laplace_eval_cache(length(infos), Float64)
+    bs = NoLimits._laplace_get_bstar!(
+        ebe, dm, infos, θ, cc, llc; optimizer = inner.optimizer, optim_kwargs = inner.kwargs,
+        adtype = inner.adtype, grad_tol = inner.grad_tol, serialization = NoLimits.EnsembleSerial()
+    )
+    for bi in eachindex(infos), hm in (NoLimits._FOCEIHess(true), NoLimits._ExactHess())
+        st = NoLimits._ba_structure(dm, infos[bi], cc)
+        ks = NoLimits._kink_active_set(dm, infos[bi], θ, bs[bi], cc, llc)[2]
+        @test st !== nothing && ks !== nothing
+        rs = NoLimits._ba_grad_batch(st, dm, θ, bs[bi], cc, llc, nothing, bi; hmode = hm, kink = ks)
+        rd = NoLimits._laplace_grad_batch(dm, infos[bi], θ, bs[bi], cc, llc, nothing, bi; hmode = hm)
+        @test rs.logf ≈ rd.logf rtol = 1.0e-12
+        @test collect(rs.grad) ≈ collect(rd.grad) rtol = 1.0e-8
+    end
 end
 
 const _LAPLACE_OUTCOME_EDGE_MODEL = @Model begin
@@ -341,6 +416,20 @@ const _LAPLACE_OUTCOME_EDGE_MODEL = @Model begin
     @formulas begin
         y ~ Distributions.Laplace(μ + η, bL)
     end
+end
+
+# Modes of the fit's inner solve with the edge handling on: arguments of `_ebe_grad_norms`.
+function _edge_ebe_state(dm, θ)
+    inner = NoLimits._resolve_inner_options(NoLimits.Laplace().inner, dm)
+    _, infos, cc = NoLimits._build_re_batch_infos(dm, NamedTuple())
+    llc = NoLimits.build_ll_cache(dm; force_saveat = true)
+    ebe = NoLimits._init_laplace_eval_cache(length(infos), Float64)
+    NoLimits._laplace_get_bstar!(
+        ebe, dm, infos, θ, cc, llc; optimizer = inner.optimizer, optim_kwargs = inner.kwargs,
+        adtype = inner.adtype, grad_tol = inner.grad_tol,
+        serialization = NoLimits.EnsembleSerial(), edge = true
+    )
+    return (ebe, dm, infos, θ, cc, llc), inner.grad_tol
 end
 
 @testset "Outer gradient at kink modes near a support edge (#597)" begin
@@ -369,6 +458,21 @@ end
     _, g1 = NoLimits.laplace_marginal_gradient(dm, θ)
     lm(x) = NoLimits.laplace_marginal(dm, ComponentArray(x, getaxes(θ)))
     @test collect(g1) ≈ FiniteDifferences.grad(fdm, lm, x0)[1] rtol = 1.0e-6
+    # post-fit EBE check: a bounded random effect does not switch off the kink check (#510)
+    st, tol = _edge_ebe_state(dm, θ)
+    bs = st[1].bstar_cache.b_star
+    @test st[1].edge
+    @test maximum(NoLimits._ebe_grad_norms(st...)) < 1.0e-6
+    @test_logs NoLimits._warn_ebe_grad_tol(st..., tol)
+    # a mode on another kink, away from the edge: the warning does not name the edge
+    r = df.y[df.ID .== "p1"] .- θ.μ
+    bs[1] = [maximum(r)]
+    @test NoLimits._ebe_grad_norms(st...)[1] > 1
+    @test_logs (:warn, r"treat the marginal-likelihood approximation with care\.$") NoLimits._warn_ebe_grad_tol(st..., tol)
+    # a mode left at the edge where the slope points inward: the warning names the edge
+    bs[1] = [nextfloat(0.0)]
+    @test NoLimits._ebe_grad_norms(st...)[1] > 1
+    @test_logs (:warn, r"Random effect\(s\) η have bounded support") NoLimits._warn_ebe_grad_tol(st..., tol)
 end
 
 # A bounded intercept and a free slope: a mode can be held on the edge and on a kink at once.
@@ -405,7 +509,7 @@ end
     dm = DataModel(_LAPLACE_OUTCOME_EDGE_MODEL2, df; primary_id = :ID, time_col = :t)
     θ = ComponentArray(μ = 0.8, ω = 0.6, τ = 0.5, bL = 0.25)
     x0 = collect(θ)
-    bstars, infos, cc, _, cache = NoLimits._empirical_bayes_batches(dm, θ; edge = true)
+    bstars, infos, cc, _, cache = NoLimits._empirical_bayes_batches(dm, θ)
     llc = cache isa AbstractVector ? cache[1] : cache
     both = count(eachindex(infos)) do i
         co = NoLimits._edge_coords(dm, infos[i], θ, bstars[i], llc)
@@ -423,6 +527,19 @@ end
     end
     gu(x) = collect(NoLimits.objective_and_gradient(NoLimits.Laplace(), dm, ComponentArray(x, getaxes(θ)))[2])
     @test ForwardDiff.jacobian(gu, x0) ≈ FiniteDifferences.jacobian(fdm, gu, x0)[1] rtol = 1.0e-4
+    # post-fit EBE check on the held edges and the active kinks together (#510)
+    st, tol = _edge_ebe_state(dm, θ)
+    bs = st[1].bstar_cache.b_star
+    @test maximum(NoLimits._ebe_grad_norms(st...)) < 1.0e-5
+    k = findfirst(eachindex(infos)) do i
+        co = NoLimits._edge_coords(dm, infos[i], θ, bs[i], llc)
+        any(co[3]) && NoLimits._edge_kink_set(dm, infos[i], θ, bs[i], cc, llc, i, nothing, co) !== nothing
+    end
+    @test k !== nothing
+    # κ moved onto the kink of another observation, η still held on the edge
+    κs = [(y - θ.μ) / t for (y, t) in zip(df.y[df.ID .== "p$k"], df.t[df.ID .== "p$k"]) if t > 0]
+    bs[k] = [bs[k][1], κs[argmax(abs.(κs .- bs[k][2]))]]
+    @test NoLimits._ebe_grad_norms(st...)[k] > 1.0e-2
 end
 
 @testset "Hessian-based inner optimizer gets a SecondOrder adtype (#471, #587)" begin
@@ -1123,6 +1240,24 @@ end
     end
     v_u, _ = NoLimits.objective_and_gradient(NoLimits.Laplace(), dm_u, θ_u)
     @test isapprox(v_u, exact_u; rtol = 1.0e-8)
+    # the AcceptedWarmStarts multistart holds a mode it finds on an edge one float inside the
+    # support, as the inner solve does (#525)
+    inner_u = NoLimits._resolve_inner_options(NoLimits.Laplace().inner, dm_u)
+    _, infos_u, cc_u = NoLimits._build_re_batch_infos(dm_u, NamedTuple())
+    llc_u = NoLimits.build_ll_cache(dm_u; force_saveat = true)
+    ebe_u = NoLimits._init_laplace_eval_cache(length(infos_u), Float64)
+    NoLimits._laplace_get_bstar!(
+        ebe_u, dm_u, infos_u, θ_u, cc_u, llc_u; optimizer = inner_u.optimizer,
+        optim_kwargs = inner_u.kwargs, adtype = inner_u.adtype, grad_tol = inner_u.grad_tol,
+        edge = true, serialization = NoLimits.EnsembleSerial()
+    )
+    m0 = [b[1] for b in ebe_u.bstar_cache.b_star]
+    @test all(x -> x == prevfloat(1.0) || x == nextfloat(-1.0), m0)
+    foreach(b -> (b[1] = -b[1]), ebe_u.bstar_cache.b_star)   # stale modes on the other edge
+    @test NoLimits._laplace_accepted_multistart!(
+        ebe_u, dm_u, infos_u, θ_u, cc_u, llc_u, inner_u, AcceptedWarmStarts(; multistart_every = 1)
+    )
+    @test [b[1] for b in ebe_u.bstar_cache.b_star] == m0
     res_u = fit_model(dm_u, NoLimits.Laplace(; optim_kwargs = (maxiters = 3,)))
     @test NoLimits.get_objective(res_u) <= -exact_u + 1.0e-6
 end
@@ -1583,6 +1718,37 @@ end
         collect(NoLimits.objective_and_gradient(NoLimits.Laplace(), dm, ComponentArray(x, getaxes(θ0)))[2])
     end
     @test isapprox(Had, NoLimits.ForwardDiff.hessian(x -> reference(x...)[1], x0); rtol = 1.0e-6)
+    # The batch and FitContext covers apply the one-sided term at modes given on the edge up
+    # to rounding, as `empirical_bayes` returns them (#589)
+    ex0, ne0 = reference(θ0.a, θ0.λ, θ0.σ)
+    ctx = build_fit_context(dm)
+    modes = empirical_bayes(dm, θ0)
+    on_edge = [b[1] == nextfloat(0.0) for b in modes]
+    @test count(on_edge) == ne0
+    @test empirical_bayes(ctx, θ0) ≈ modes
+    @test [b[1] == nextfloat(0.0) for b in empirical_bayes(ctx, θ0)] == on_edge
+    @test laplace_marginal(ctx, θ0) ≈ laplace_marginal(dm, θ0) rtol = 1.0e-12
+    @test laplace_marginal(ctx, θ0) ≈ ex0 atol = 1.0e-6
+    infos, cc = get_batch_infos(ctx), ctx.const_cache
+    @test (@inferred laplace_marginal(dm, θ0, infos[1], modes[1]; const_cache = cc)) isa Float64   # #591
+    @test (@inferred Nothing empirical_bayes_covariance(dm, θ0, infos[1], modes[1]; const_cache = cc)) isa Matrix{Float64}
+    for e in (nextfloat(0.0), 0.0, 1.0e-17, -1.0e-17)
+        bs = [on_edge[i] ? [e] : modes[i] for i in eachindex(modes)]
+        @test sum(laplace_marginal(ctx, i, θ0, bs[i]) for i in eachindex(bs)) ≈ ex0 atol = 1.0e-6
+        for f in (
+                i -> laplace_marginal_gradient(dm, θ0, infos[i], bs[i]; const_cache = cc),
+                i -> NoLimits.objective_and_gradient(NoLimits.FOCEI(), dm, θ0, infos[i], bs[i]; const_cache = cc),
+            )
+            vg = map(f, eachindex(bs))
+            @test sum(first, vg) ≈ ex0 atol = 1.0e-6
+            @test sum(collect ∘ last, vg) ≈ ForwardDiff.gradient(x -> reference(x...)[1], collect(θ0)) rtol = 1.0e-5
+        end
+        i = findfirst(on_edge)
+        @test only(empirical_bayes_covariance(dm, θ0, infos[i], bs[i]; const_cache = cc)) ≈ θ0.σ^2 / nt rtol = 1.0e-5
+    end
+    for f in (laplace_marginal, laplace_marginal_gradient, empirical_bayes_covariance)
+        @test_throws r"random effect η is outside the support" f(dm, θ0, infos[1], [-1.0e-6]; const_cache = cc)
+    end
     # the interior formula sent λ to 0 with an unbounded objective
     res = @test_logs (:info, r"support edge of the random effect\(s\) η") match_mode = :any fit_model(
         dm, NoLimits.Laplace(); serialization = SciMLBase.EnsembleSerial()
@@ -1596,6 +1762,59 @@ end
         θs = collect(θ̂)
         θs[i] += s
         @test reference(θs...)[1] <= reference(θ̂.a, θ̂.λ, θ̂.σ)[1] + 1.0e-6
+    end
+
+    # an upper edge that depends on θ: Uniform(-w, w). ForwardDiff orders Duals by value, then
+    # partials, so a mode exactly on +w left the support under Dual θ (Laplace -Inf, FOCEI
+    # without the slope term). The integrand is Gaussian on [-w, w], so the one-sided value
+    # is the exact marginal up to the far edge's factor.
+    model_w = @Model begin
+        @fixedEffects begin
+            a = RealNumber(0.5)
+            w = RealNumber(0.8; scale = :log)
+            σ = RealNumber(0.4; scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @randomEffects begin
+            η = RandomEffect(Uniform(-w, w); column = :ID)
+        end
+        @formulas begin
+            y ~ Normal(a + η, σ)
+        end
+    end
+    rng_w = Xoshiro(77)
+    y_w = [0.5 + e + 0.4 * randn(rng_w) for e in repeat(1.3 .* randn(rng_w, N), inner = nt)]
+    dm_w = DataModel(model_w, DataFrame(ID = ids, t = df.t, y = y_w); primary_id = :ID, time_col = :t)
+    ys_w = [y_w[ids .== id] for id in unique(ids)]
+    # log(Φ(u) - Φ(l)) in the tails
+    lΦw(l, u) = l > 0 ? lΦw(-u, -l) :
+        logcdf(Normal(), u) + log1p(-exp(logcdf(Normal(), l) - logcdf(Normal(), u)))
+    exact_w(a, w, σ) = sum(ys_w) do yi
+        n = length(yi)
+        r = yi .- a
+        rb = sum(r) / n
+        s = σ / sqrt(n)
+        -n / 2 * log(2π * σ^2) - sum(abs2, r .- rb) / (2σ^2) - log(2w) + log(2π * s^2) / 2 +
+            lΦw((-w - rb) / s, (w - rb) / s)
+    end
+    θ_w = NoLimits.get_params(dm_w; scale = :untransformed)
+    x_w = collect(θ_w)
+    @test count(yi -> sum(yi .- θ_w.a) / nt > θ_w.w, ys_w) >= 2   # modes on the upper edge
+    # batch form with the modes exactly on ±w (#589)
+    ctx_w = build_fit_context(dm_w)
+    @test laplace_marginal(ctx_w, θ_w) ≈ exact_w(x_w...) atol = 1.0e-6
+    bs_w = [abs(b[1]) == prevfloat(θ_w.w) ? [sign(b[1]) * θ_w.w] : b for b in empirical_bayes(ctx_w, θ_w)]
+    @test any(b -> b[1] == θ_w.w, bs_w) && any(b -> b[1] == -θ_w.w, bs_w)
+    @test sum(laplace_marginal(ctx_w, i, θ_w, bs_w[i]) for i in eachindex(bs_w)) ≈ exact_w(x_w...) atol = 1.0e-6
+    for method in (NoLimits.Laplace(), NoLimits.FOCEI())
+        og_w(x) = NoLimits.objective_and_gradient(method, dm_w, ComponentArray(x, getaxes(θ_w)))
+        v, g = og_w(x_w)
+        @test isapprox(v, exact_w(x_w...); atol = 1.0e-6)
+        @test collect(g) ≈ ForwardDiff.gradient(x -> exact_w(x...), x_w) rtol = 1.0e-6
+        @test ForwardDiff.jacobian(x -> collect(og_w(x)[2]), x_w) ≈
+            ForwardDiff.hessian(x -> exact_w(x...), x_w) rtol = 1.0e-6
     end
 end
 
@@ -1817,8 +2036,60 @@ end
         @test NoLimits.objective_and_gradient(NoLimits.Laplace(), ctx, θ)[1] ≈ ref atol = 1.0e-6
         eb = empirical_bayes(dm, θ)
         @test all(b -> length(b) == 2 && all(>(0), b) && abs(sum(b) - 1) < 1.0e-12, eb)
+        # Dev API: value, gradient, Hessian and covariance of a batch refer to the chart.
         Σ = empirical_bayes_covariance(dm, θ, eb)
-        @test all(S -> size(S) == (2, 2) && S[1, 1] > 0 && maximum(abs, sum(S; dims = 2)) < 1.0e-12, Σ)
+        _, infos, cc = build_re_batch_infos(dm, NamedTuple())
+        for bi in eachindex(infos)
+            (t, y) = groups[only(get_batch_individuals(infos[bi]))]
+            g = z -> prior(θ, z) + loglik(logistic(z), t, y, θ.σ)
+            z = log(eb[bi][1] / eb[bi][2])
+            H = complete_data_loglikelihood_hessian(dm, infos[bi], θ, eb[bi]; const_cache = cc)
+            @test size(H) == (1, 1) && size(Σ[bi]) == (1, 1)
+            @test H[1, 1] ≈ d2(g, z) rtol = 1.0e-8
+            @test Σ[bi] ≈ inv(-H) rtol = 1.0e-8
+            @test tr(Σ[bi] * H) ≈ -1 rtol = 1.0e-8
+            x = [0.3, 0.7]
+            zx = log(x[1] / x[2])
+            @test complete_data_loglikelihood(dm, infos[bi], θ, x; const_cache = cc) ≈ g(zx) rtol = 1.0e-10
+            @test complete_data_loglikelihood(dm, infos[bi], θ, x; const_cache = cc) ≈
+                conditional_loglikelihood(dm, infos[bi], θ, x; const_cache = cc) +
+                re_logprior(dm, infos[bi], θ, x; const_cache = cc) rtol = 1.0e-10
+            gr = complete_data_loglikelihood_gradient(dm, infos[bi], θ, x; const_cache = cc)
+            @test length(gr) == 1
+            @test gr[1] ≈ FiniteDifferences.central_fdm(5, 1)(g, zx) rtol = 1.0e-7
+            @test abs(only(complete_data_loglikelihood_gradient(dm, infos[bi], θ, eb[bi]; const_cache = cc))) < 1.0e-6
+        end
+        # A batch vector off the simplex is rejected by every chart-routed primitive.
+        for x in ([0.36, 0.84], [-0.1, 1.1])
+            for f in (
+                    complete_data_loglikelihood, re_logprior, complete_data_loglikelihood_gradient,
+                    complete_data_loglikelihood_hessian,
+                )
+                @test_throws ArgumentError f(dm, infos[1], θ, x; const_cache = cc)
+            end
+            for f in (
+                    laplace_marginal, laplace_marginal_gradient, empirical_bayes_covariance,
+                    sample_random_effect_draws,
+                )
+                @test_throws ArgumentError f(dm, θ, infos[1], x; const_cache = cc)
+            end
+        end
+        @test_throws r"laplace_marginal: .* random effect η is not on the simplex" laplace_marginal(
+            dm, θ, infos[1], [0.36, 0.84]; const_cache = cc
+        )
+        # GHQuadrature does not support Dirichlet: every entry point names it.
+        if prior === prior_dir
+            msg = r"does not support discrete or unsupported multivariate"
+            @test_throws msg ghq_marginal(dm, θ)
+            @test_throws msg ghq_marginal(dm, θ, infos[1]; const_cache = cc)
+            @test_throws msg ghq_marginal(ctx, θ)
+            @test_throws msg NoLimits.objective_and_gradient(NoLimits.GHQuadrature(), dm, θ)
+            rd = fit_model(dm, NoLimits.Laplace(; optim_kwargs = (; maxiters = 2)); serialization = SciMLBase.EnsembleSerial())
+            @test_throws msg NoLimits.get_marginal_likelihood(rd; level = 3)
+            # levels fixed through `constants_re` are not integrated
+            pinned = (; η = NamedTuple(Symbol(id) => [0.4, 0.6] for id in unique(df.ID)))
+            @test isfinite(ghq_marginal(dm, θ; constants_re = pinned))
+        end
         for method in (NoLimits.Laplace(), NoLimits.FOCEI(), NoLimits.FOCEI(; interaction = false))
             obj(x) = NoLimits.objective_and_gradient(method, dm, ComponentArray(x, getaxes(θ)))[1]
             v, g = NoLimits.objective_and_gradient(method, dm, θ)
@@ -1858,4 +2129,53 @@ end
         ref2 .+= (pdf(Normal(), z1) * pdf(Normal(), z2) * 1.0e-4) .* (exp.([u; 0.0]) ./ sum(exp.([u; 0.0])))
     end
     @test NoLimits._foce_re_mean(MvLogitNormal(μ2, Σ2)) ≈ ref2 rtol = 1.0e-6
+
+    # GHQuadrature and the batch dev API use the same chart: level 1 is the chart Laplace
+    # value, a fine rule the exact marginal (1-D grid), and the fit stores modes on the simplex.
+    θ = NoLimits.get_params(dm_ln; scale = :untransformed)
+    gs = [z -> prior_ln(θ, z) + loglik(logistic(z), t, y, θ.σ) for (t, y) in groups]
+    h = 2.0e-3
+    exact(θx) = sum(
+        log(h * sum(z -> exp(prior_ln(θx, z) + loglik(logistic(z), t, y, θx.σ)), -15:h:15)) for (t, y) in groups
+    )
+    @test ghq_marginal(dm_ln, θ; level = 1) ≈ reference(prior_ln, θ) atol = 1.0e-6
+    @test ghq_marginal(dm_ln, θ; level = 15) ≈ exact(θ) atol = 1.0e-5
+    # the population, batch and context forms use the same (chart) layout
+    ctx_ln = build_fit_context(dm_ln)
+    for level in (3, :auto)
+        @test ghq_marginal(ctx_ln, θ; level) == ghq_marginal(dm_ln, θ; level)
+        @test ghq_marginal(ctx_ln, θ; level) ≈ sum(
+            ghq_marginal(ctx_ln, bi, θ; level) for bi in eachindex(get_batch_infos(ctx_ln))
+        ) rtol = 1.0e-12
+    end
+    @test NoLimits.objective_and_gradient(NoLimits.GHQuadrature(; level = 3), ctx_ln, θ)[1] ≈
+        ghq_marginal(dm_ln, θ; level = 3) rtol = 1.0e-12
+    res_g = @test_logs min_level = Base.CoreLogging.Warn fit_model(
+        dm_ln, NoLimits.GHQuadrature(; level = 15); serialization = SciMLBase.EnsembleSerial()
+    )
+    θg = NoLimits.get_params(res_g; scale = :untransformed)
+    @test -NoLimits.get_objective(res_g) ≈ exact(θg) atol = 1.0e-3
+    @test NoLimits.get_loglikelihood(res_g) ≈ -NoLimits.get_objective(res_g) atol = 1.0e-8
+    @test all(b -> length(b) == 2 && abs(sum(b) - 1) < 1.0e-12, res_g.result.eb_modes)
+    @test all(isapprox.(res_g.result.eb_modes, empirical_bayes(dm_ln, θg); atol = 1.0e-6))
+    # get_marginal_likelihood integrates in the chart, with the level search of a scalar batch
+    for level in (3, 9)
+        @test NoLimits.get_marginal_likelihood(res; level) ≈ ghq_marginal(dm_ln, θ̂; level) atol = 1.0e-8
+    end
+    ml = @test_logs (:info, r"level = 11 \(levels 5 and 11 agree") NoLimits.get_marginal_likelihood(res)
+    @test ml ≈ exact(θ̂) atol = 1.0e-3
+    @test isfinite(
+        NoLimits.get_marginal_likelihood(res; mc_integrator = NoLimits.MCIntegrator(; mode = :prior, n_samples = 50))
+    )
+
+    _, infos, cc = build_re_batch_infos(dm_ln, NamedTuple())
+    b1 = empirical_bayes(dm_ln, θ)[1]
+    z1 = log(b1[1] / b1[2])
+    g1 = gs[only(get_batch_individuals(infos[1]))]
+    s = sample_random_effect_draws(dm_ln, θ, infos[1], b1; n_samples = 50, const_cache = cc, rng = Xoshiro(1))
+    D = get_draws(s)
+    @test size(D) == (2, 50) && all(>(0), D) && maximum(abs, sum(D; dims = 1) .- 1) < 1.0e-12
+    zr = log.(D[1, :] ./ D[2, :])
+    @test get_log_weights(s) ≈ g1.(zr) .- logpdf.(Normal(z1, sqrt(-1 / d2(g1, z1))), zr) atol = 1.0e-6
+    @test get_ess(s) > 25
 end

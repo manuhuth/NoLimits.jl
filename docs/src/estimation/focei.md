@@ -84,8 +84,9 @@ The supported families are:
   outcomes.
   The empirical Bayes mode of such a model typically lies on a kink of the log-joint (an
   observation with zero residual). The analytic outer gradient of FOCEI, FOCE and Laplace then
-  uses the derivative of the mode along the active kinks, so it matches the objective. The
-  objective itself is not differentiable at parameter values where the set of active kinks
+  uses the derivative of the mode along the active kinks, so it matches the objective, and
+  the post-fit check of the empirical Bayes modes tests their stationarity on the active
+  kinks (the gradient of the log-joint is not zero there). The objective itself is not differentiable at parameter values where the set of active kinks
   changes, and a fit can stop at such a point.
 
 ## Basic Usage

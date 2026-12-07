@@ -593,22 +593,12 @@ _alr_center(d::Distributions.MvLogitNormal) = Distributions.mean(d.normal)
 _alr_center(d::Distributions.Dirichlet) = _alr_forward(d.alpha)
 _alr_center(d) = _alr_forward(_re_mean(d))
 
-function _logpdf_re_chart_static(ks::Tuple, ds::Tuple, re::Symbol, u, ::Type{T}) where {T}
-    if first(ks) === re
-        return convert(T, _logpdf_alr(first(ds), u))
-    end
-    return _logpdf_re_chart_static(Base.tail(ks), Base.tail(ds), re, u, T)
-end
-function _logpdf_re_chart_static(::Tuple{}, ::Tuple{}, re::Symbol, u, ::Type{T}) where {T}
-    throw(ArgumentError("Random effect $(re) not found in distributions NamedTuple."))
-end
-
 @inline function _re_chart_prior_lp(dists, re::Symbol, u, has_anneal::Bool, anneal_sds, ::Type{T}) where {T}
     if has_anneal && haskey(anneal_sds, re)
         dist = _saem_apply_anneal_dist(getproperty(dists, re), getfield(anneal_sds, re))
         return convert(T, _logpdf_alr(dist, u))
     end
-    return _logpdf_re_chart_static(keys(dists), values(dists), re, u, T)
+    return _re_static_lp(_logpdf_alr, dists, re, u, T)
 end
 
 @inline function _laplace_lhs_unit(n::Int, rng::AbstractRNG)
@@ -986,7 +976,7 @@ function _const_re_prior_logf(
                     )
                     convert(T, _logpdf_ad(dist, v))
                 else
-                    _logpdf_re_static(keys(dists), values(dists), re, v, T)
+                    _logpdf_re_static(dists, re, v, T)
                 end
                 # #480: a pinned level is conditioned on, so its prior density is not
                 # part of the objective (it is unbounded as the RE scale -> 0); only
@@ -1035,16 +1025,18 @@ end
 # dynamic call, which routes Enzyme through its runtime-activity rules — and those
 # have no forward-mode implementation for the BLAS/LAPACK kernels inside e.g.
 # MvNormal's logpdf (`trtrs`: "Runtime Activity not yet implemented for
-# Forward-Mode BLAS calls"). Recursive tuple peeling keeps every logpdf call
-# statically dispatched; recursion depth = number of REs (small).
-function _logpdf_re_static(ks::Tuple, ds::Tuple, re::Symbol, v, ::Type{T}) where {T}
-    if first(ks) === re
-        return convert(T, _logpdf_ad(first(ds), v))
+# Forward-Mode BLAS calls"). A chain of `getfield` with constant indices keeps every
+# logpdf call statically dispatched without copying the distributions into a tuple:
+# `values(dists)` of a NamedTuple loaded from a table was a copy Enzyme's type analysis
+# could not follow (EnzymeNoTypeError, #527).
+@inline _logpdf_re_static(dists::NamedTuple, re::Symbol, v, ::Type{T}) where {T} =
+    _re_static_lp(_logpdf_ad, dists, re, v, T)
+@generated function _re_static_lp(lpf::F, dists::NamedTuple{K}, re::Symbol, v, ::Type{T}) where {F, K, T}
+    ex = :(throw(ArgumentError(string("Random effect ", re, " not found in distributions NamedTuple."))))
+    for i in length(K):-1:1
+        ex = :(re === $(QuoteNode(K[i])) ? convert(T, lpf(getfield(dists, $i), v)) : $ex)
     end
-    return _logpdf_re_static(Base.tail(ks), Base.tail(ds), re, v, T)
-end
-function _logpdf_re_static(::Tuple{}, ::Tuple{}, re::Symbol, v, ::Type{T}) where {T}
-    throw(ArgumentError("Random effect $(re) not found in distributions NamedTuple."))
+    return Expr(:block, Expr(:meta, :inline), ex)
 end
 
 # θ-only work shared across the many b-evaluations of one batch at a fixed θ:
@@ -1098,8 +1090,10 @@ const _build_theta_ctx = build_batch_theta_context
 # calls the builder per level directly. Also `nothing` under dual θ: storing and reloading
 # nested-dual distributions blows up LLVM optimization of the prior (minutes per type).
 @inline _shared_re_dists(dm::DataModel, batch_info::REBatchInfo, θ_re, cache::_LLCache) =
-    (length(get_re_info(batch_info)) == 1 || eltype(θ_re) <: ForwardDiff.Dual) ? nothing :
-    _batch_re_dists(dm, batch_info, θ_re, cache)
+    _shared_re_dists_used(batch_info, θ_re) ? _batch_re_dists(dm, batch_info, θ_re, cache) :
+    nothing
+@inline _shared_re_dists_used(batch_info::REBatchInfo, θ_re) =
+    !(length(get_re_info(batch_info)) == 1 || eltype(θ_re) <: ForwardDiff.Dual)
 
 @inline function _level_re_dists(shared, dm::DataModel, rinfo, ri::Int, li::Int, θ_re, cache::_LLCache)
     shared === nothing || return shared[ri][li]
@@ -1207,40 +1201,73 @@ end
         dist = _saem_apply_anneal_dist(getproperty(dists, re), getfield(anneal_sds, re))
         return convert(T, _logpdf_ad(dist, v))
     end
-    return _logpdf_re_static(keys(dists), values(dists), re, v, T)
+    return _logpdf_re_static(dists, re, v, T)
 end
 
+# Builder output of each counted level of `_re_free_prior_logf`: per level from a table
+# (`nothing`: one builder call per level), or one output for a single-individual batch.
+struct _PriorLevelDists{S}
+    shared::S
+end
+struct _PriorOwnDists{O}
+    own::O
+end
+@inline _prior_level_dists(s::_PriorLevelDists, dm, info, ri, li, θ_re, cache) =
+    _level_re_dists(s.shared, dm, info, ri, li, θ_re, cache)
+@inline _prior_level_dists(s::_PriorOwnDists, dm, info, ri, li, θ_re, cache) = s.own
+
 # `own`: a single-individual batch's own builder output at θ_re, when already built.
+# The source of the distributions is chosen before the level loop, so no local changes type
+# inside it (a `Union{Nothing, ...}` there failed Enzyme's type analysis).
 function _re_free_prior_logf(
         dm::DataModel, batch_info::REBatchInfo, θ_re::ComponentArray,
         b, cache::_LLCache; anneal_sds::NamedTuple = NamedTuple(), tctx = nothing,
         own = nothing
+    )
+    # single-individual batch: a level whose representative is another individual is a
+    # shared level of a block-arrow sub-batch (block_arrow.jl), its prior counted there
+    inds = get_inds(batch_info)
+    single = length(inds) == 1 ? first(inds) : 0
+    if tctx !== nothing
+        src = _PriorLevelDists(tctx.dists)
+        return _re_free_prior_sum(dm, batch_info, θ_re, b, cache, anneal_sds, single, src)
+    elseif single != 0
+        # every counted level has that individual as representative, so one builder call
+        # serves them all; none when no level is counted
+        own === nothing && _prior_counts_rep(batch_info, single) &&
+            return _re_free_prior_sum(
+            dm, batch_info, θ_re, b, cache, anneal_sds, single,
+            _PriorOwnDists(_own_re_dists(dm, single, θ_re, cache))
+        )
+        return _re_free_prior_sum(dm, batch_info, θ_re, b, cache, anneal_sds, single, _PriorOwnDists(own))
+    elseif _shared_re_dists_used(batch_info, θ_re)
+        src = _PriorLevelDists(_batch_re_dists(dm, batch_info, θ_re, cache))
+        return _re_free_prior_sum(dm, batch_info, θ_re, b, cache, anneal_sds, single, src)
+    end
+    return _re_free_prior_sum(dm, batch_info, θ_re, b, cache, anneal_sds, single, _PriorLevelDists(nothing))
+end
+
+_prior_counts_rep(batch_info::REBatchInfo, single::Int) = any(
+    info -> any(li -> get_reps(info)[li] == single, eachindex(get_levels(get_re_map(info)))),
+    get_re_info(batch_info)
+)
+
+function _re_free_prior_sum(
+        dm::DataModel, batch_info::REBatchInfo, θ_re::ComponentArray, b, cache::_LLCache,
+        anneal_sds::NamedTuple, single::Int, src
     )
     T_ll = promote_type(eltype(θ_re), eltype(b))
     ll = zero(T_ll)
     re_cache = get_laplace_cache(get_re_group_info(dm))
     re_names = get_re_names(re_cache)
     has_anneal = !isempty(anneal_sds)
-    # single-individual batch: a level whose representative is another individual is a
-    # shared level of a block-arrow sub-batch (block_arrow.jl), its prior counted there
-    inds = get_inds(batch_info)
-    single = length(inds) == 1 ? first(inds) : 0
-    # every counted level of a single-individual batch has that individual as representative,
-    # so one lazy builder call serves them all
-    shared = tctx !== nothing ? tctx.dists :
-        single == 0 ? _shared_re_dists(dm, batch_info, θ_re, cache) : nothing
     for (ri, re) in enumerate(re_names)
         info = get_re_info(batch_info)[ri]
         isempty(get_levels(get_re_map(info))) && continue
         for (li, level_id) in enumerate(get_levels(get_re_map(info)))
             rep_idx = get_reps(info)[li]
             single == 0 || rep_idx == single || continue
-            if tctx === nothing && single != 0
-                own === nothing && (own = _own_re_dists(dm, single, θ_re, cache))
-                dists = own
-            else
-                dists = _level_re_dists(shared, dm, info, ri, li, θ_re, cache)
-            end
+            dists = _prior_level_dists(src, dm, info, ri, li, θ_re, cache)
             # Branch on scalar-ness here instead of taking `_re_value_from_b`'s
             # Union{Nothing, scalar, view}: each branch hands a concretely typed value to
             # logpdf, which Enzyme's type analysis needs (EnzymeNoTypeError on MvNormal REs).
@@ -3654,13 +3681,13 @@ function _laplace_grad_term(
         res === nothing || return res
     end
     st = _ba_get(ebe_cache, bi, info)
+    # a mode at a kink: active-set derivative (laplace_kink.jl)
     kink = _kink_detect!(ebe_cache, bi, dm, info, θ, b, const_cache, cache)
-    # a mode at a kink takes the dense path (active-set derivative, laplace_kink.jl)
-    if st !== nothing && kink === nothing && eltype(θ) === Float64 &&
+    if st !== nothing && eltype(θ) === Float64 &&
             hessian.use_trace_logdet_grad && !hessian.use_hutchinson
         res = _ba_grad_batch(
             st, dm, θ, b, const_cache, cache, pool, bi;
-            hmode = hmode, bstar_cache = ebe_cache.bstar_cache
+            hmode = hmode, bstar_cache = ebe_cache.bstar_cache, kink = kink
         )
         res === nothing || return res
     end
@@ -4170,6 +4197,7 @@ function _laplace_accepted_multistart_batch!(
             push!(starts, draws[m])
     end
     # 4. local runs from the taken draws, keep the best
+    ebounds = cache.edge ? _edge_bounds(dm, info, tctx; pin = true) : nothing
     best_b, best_f = b_warm, f_warm
     for b0 in @view starts[2:end]
         sol = try
@@ -4184,10 +4212,19 @@ function _laplace_accepted_multistart_batch!(
             nothing
         end
         sol === nothing && continue
-        f = logf(sol.u)
+        b_new = collect(Float64, sol.u)
+        f = logf(b_new)
+        # a run that ends at a support edge is held there, as in the inner solve (#525)
+        if ebounds !== nothing && isfinite(f)
+            pinned = _edge_pin_solved(
+                cache, bi, dm, info, θ_val, const_cache, ll_cache, tctx, ebounds, b_new, f,
+                inner.grad_tol
+            )
+            pinned === nothing || ((b_new, f) = (pinned.b, pinned.logf))
+        end
         # A rounding-level gain is the same mode, not a changed one (#426).
         if isfinite(f) && (!isfinite(best_f) || f > best_f + max(1.0e-8, 1.0e-10 * abs(best_f)))
-            best_b, best_f = collect(Float64, sol.u), f
+            best_b, best_f = b_new, f
         end
     end
     best_b === b_warm && return 0.0

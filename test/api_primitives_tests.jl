@@ -236,6 +236,18 @@ end
         @test (@inferred NoLimits._ghq_batch_ll(dm, batch, θ, cc, cache, 2)) isa Float64
         @test (@inferred NoLimits.ghq_marginal(dm, θ; level = 2)) isa Float64
         @test (@inferred NoLimits.laplace_marginal(dm, θ)) isa Float64
+        @test (@inferred NoLimits.laplace_marginal(dm, θ, batch, b; const_cache = cc, cache = cache)) isa Float64
+        @test (@inferred Nothing NoLimits.empirical_bayes_covariance(dm, θ, batch, b; const_cache = cc, cache = cache)) isa Matrix{Float64}
+        @test (@inferred NoLimits.empirical_bayes(dm, θ)) isa Vector{Vector{Float64}}
+        ctx = build_fit_context(dm)
+        @test (@inferred empirical_bayes(ctx, θ)) isa Vector{Vector{Float64}}
+        @test (@inferred laplace_marginal(ctx, θ)) === NoLimits.laplace_marginal(dm, θ)
+        @test (@inferred ghq_marginal(ctx, θ; level = 2)) === NoLimits.ghq_marginal(dm, θ; level = 2)
+        # the gradient's axes depend on `free_names`, so only the value and the data are concrete
+        dr = NoLimits.sample_random_effect_draws(dm, θ; n_samples = 5, rng = Random.MersenneTwister(4))
+        q_value(part) = NoLimits.mcem_q_objective_and_gradient(dm, θ, dr; part)[1]
+        @test (@inferred q_value(:q1)) isa Float64
+        @test (@inferred q_value(:q2)) isa Float64
         # ∇²_b: pure cover -> bit-identical, symmetric
         H = NoLimits.complete_data_loglikelihood_hessian(
             dm, batch, θ, b; const_cache = cc, cache = cache
@@ -900,6 +912,21 @@ end
             @test η1.η_id == 1.0 && collect(η1.η_site) == site1
             @test η2.η_id == 2.0 && η2.η_site == 3.0
         end
+        # A vector effect per site: the row layout is the data model's row template, so the
+        # row-wise likelihood is dispatched statically, also for Dual b.
+        dmw = DataModel(fx_mvn_model(), dfm; primary_id = :ID, time_col = :t)
+        θw = NoLimits.get_θ0_untransformed(NoLimits.get_fixed(fx_mvn_model()))
+        _, infos_w, cc_w = NoLimits.build_re_batch_infos(dmw, NamedTuple())
+        bw = collect(0.1:0.1:(0.1 * infos_w[1].n_b))
+        cache_w = NoLimits.build_ll_cache(dmw)
+        ll1(b) = NoLimits._loglikelihood_individual(
+            dmw, 1, θw, NoLimits.build_eta_individual(dmw, 1, infos_w[1], b, cc_w, θw), cache_w
+        )
+        ref(b) = sum(logpdf(Normal(θw.a + b[1] + b[k], θw.σ), y) for (k, y) in ((6, 1.0), (8, 1.1)))
+        @test ll1(bw) ≈ ref(bw) rtol = 1.0e-12
+        @test ForwardDiff.gradient(ll1, bw) ≈ ForwardDiff.gradient(ref, bw) rtol = 1.0e-12
+        ηw = NoLimits.build_eta_individual(dmw, 1, infos_w[1], bw, cc_w, θw)
+        @test NoLimits._row_re_static_layout(dmw, 1, ηw, cache_w, 2) === cache_w.row_re[1]
         df = fx_re_df()
         perm = [4, 1, 6, 2, 5, 3]
         dfp = permute_relabel_ids(df, perm)

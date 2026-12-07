@@ -31,6 +31,7 @@ When random effects follow non-Gaussian distributions, `GHQuadrature` applies a 
 | `Pareto`, any lower bound $a$ | Shifted exponential ($b = a + e^z$) | Log-correction is non-zero |
 | Support $(-\infty, b_{\max})$ | Mirrored exponential ($b = b_{\max} - e^z$) | Log-correction is non-zero |
 | `TDist` | Identity | Log-correction accounts for heavier tails |
+| `MvLogitNormal` ($d + 1$ components) | Softmax of the additive-log-ratio coordinates ($u = \mu + Lz \in \mathbb{R}^d$, $b = \operatorname{softmax}(u, 0)$) | Integrated over the $d$ coordinates $u$, whose prior is `MvNormal`; log-correction = 0 |
 | `NormalizingPlanarFlow` | Bijector flow | Jacobian cancels; log-correction = 0 for the default base `N(0, I)`, else $\log q_0(z) - \log \varphi(z)$ for the base $q_0$ |
 | Any `ContinuousUnivariateDistribution` | By support shape | Generic fallback; log-correction is non-zero |
 
@@ -45,6 +46,8 @@ A `Distributions.Laplace(μ, s)` random effect has a kink at its location μ. Wh
 On every objective evaluation, `GHQuadrature` first solves the empirical-Bayes (EB) mode of each batch with the inner optimizer (warm-started from the previous evaluation). How the nodes are then placed depends on the support of the batch's random effects.
 
 **Random effects supported on the whole real line: mode-centered AGHQ.** For batches whose random effects are all `Normal`/`MvNormal`, `TDist`, or a composite of marginals supported on the whole real line, the nodes are centered and whitened at the EB mode, as `Laplace` does. At level 1 this rule's value and gradient equal those of the Laplace approximation, except in batches whose rule is split at the kink of a `Distributions.Laplace` random effect (see above); use `level ≥ 3` for a more accurate marginal likelihood.
+
+**Simplex-valued random effects: mode-centered AGHQ in the additive-log-ratio coordinates.** A `MvLogitNormal` random effect with `d + 1` components is integrated over its `d` coordinates `u_k = log(η_k / η_{d+1})`, in which its prior is `MvNormal`. The EB mode is solved in `u`, and the nodes are centered and whitened there, exactly as for an `MvNormal` random effect and as [`Laplace`](laplace.md) does. The rule has `d` dimensions per level of the random effect. The empirical Bayes estimates returned by `get_random_effects` are the modes in `u`, reported on the natural scale (they sum to 1), the same convention as for `Laplace` fits. `level = :auto` starts at 5 for these models when every batch has at most 3 random-effect dimensions. `Dirichlet` random effects are not supported.
 
 **Bounded-support and normalizing-flow random effects: adaptive in the reference space.** For a batch with at least one bounded-support random effect (`LogNormal`, `Gamma`, `Beta`, `Weibull`, ...), centering in `b` would place nodes outside the support. The rule is instead made adaptive in the standard-normal reference variable `z` of the transport map: the mode of the integrand in `z` (found by a damped Newton search warm-started from the EB mode) becomes the center, and the curvature there the scale. The change of variables is exact, so only the node placement changes. A batch with a `NormalizingPlanarFlow` random effect uses the same rule, with the flow's input as the reference variable, because the flow density can be far from Gaussian in `b`. This rule needs a higher `level` than the mode-centered one for the same accuracy, which is why `level = :auto` starts at 5 for models with a bounded-support random effect when every batch has at most 3 random-effect dimensions.
 
@@ -65,7 +68,7 @@ Consider [`Laplace`](laplace.md) or [`MCEM`](mcem.md) / [`SAEM`](saem.md) if the
 
 - Requires a model with random effects.
 - Requires at least one free fixed effect.
-- Supports every continuous univariate RE distribution with an interval support, plus `MvNormal` and `NormalizingPlanarFlow`.
+- Supports every continuous univariate RE distribution with an interval support, plus `MvNormal`, `MvLogNormal`, `MvLogitNormal`, `NormalizingPlanarFlow` and multivariate distributions with known marginals (copulas).
 - Does not support discrete RE distributions, nor the Rmath-backed noncentral families (`NoncentralT`, `NoncentralF`, `NoncentralChisq`, `NoncentralBeta`, `StudentizedRange`), whose `logpdf` is not ForwardDiff-compatible.
 - Supports nonlinear models, including ODE-based models.
 

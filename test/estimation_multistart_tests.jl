@@ -3,6 +3,7 @@ using NoLimits
 using DataFrames
 using Distributions
 using ComponentArrays
+using ForwardDiff
 using Random
 using Turing
 using MCMCChains
@@ -739,6 +740,174 @@ _ms_intr_hook(x) = _MS_INTR_ON[] && (_MS_INTR_CALLS[] += 1) == 1 ? throw(Interru
     )
     _MS_INTR_ON[] = false
     @test _MS_INTR_CALLS[] == 1
+end
+
+# Ranking and :ebe screening use the value of the Laplace objective (#550).
+@testset "Multistart Laplace values: nested, edge, simplex, penalty, weights (#550)" begin
+    nat(r) = NoLimits.get_params(r; scale = :untransformed)
+    function ebe_scores(dm, dists, n; maxiters = 30)
+        cands = NoLimits._multistart_initials(
+            dm, NoLimits.Multistart(; dists, n_draws_requested = n, n_draws_used = n)
+        )
+        sel, sc = NoLimits._multistart_screen(
+            dm, cands, n, (), NamedTuple(), EnsembleSerial(), :ebe, maxiters; progress = false
+        )
+        return sel, sc
+    end
+    mcem = NoLimits.MCEM(; maxiters = 2, progress = false, louis = false)
+    saem = NoLimits.SAEM(; maxiters = 3, sa_burnin_iters = 0, q_store_max = 2, progress = false, louis = false)
+    ms(dists) = NoLimits.Multistart(; dists, n_draws_requested = 2, n_draws_used = 2, progress = false)
+
+    # nested design: exact marginal of the linear Gaussian model, one block per site
+    @test NoLimits._ebe_screen_per_individual(fx_re_dm())
+    @test !NoLimits._ebe_screen_per_individual(fx_mg_dm())
+    df = fx_mg_df()
+    function exact_mg(θ)
+        return sum(("A", "B")) do s
+            d = df[string.(df.SITE) .== s, :]
+            V = [1.0 + (i == j) + (k == l) * θ.σ^2 for (k, i) in enumerate(d.ID), (l, j) in enumerate(d.ID)]
+            logpdf(MvNormal(fill(θ.a, nrow(d)), V), d.y)
+        end
+    end
+    sel, sc = ebe_scores(fx_mg_dm(), (; a = Normal(1.0, 1.0), σ = LogNormal(-1.0, 1.0)), 5)
+    @test sc ≈ exact_mg.(sel) rtol = 1.0e-8
+    @test issorted(sc; rev = true)
+
+    # Modes on the edge of an Exponential RE, and a simplex-valued RE
+    model_b = @Model begin
+        @covariates begin
+            t = Covariate()
+        end
+        @fixedEffects begin
+            a = RealNumber(0.5)
+            s = RealNumber(0.5, scale = :log)
+            m = RealNumber(0.0)
+            σ = RealNumber(0.3, scale = :log)
+        end
+        @randomEffects begin
+            η = RandomEffect(Exponential(s); column = :ID)
+            p = RandomEffect(MvLogitNormal([m], fill(0.25, 1, 1)); column = :ID)
+        end
+        @formulas begin
+            y ~ Normal(a + η, σ)
+            z ~ Normal(p[1], σ)
+        end
+    end
+    df_b = DataFrame(
+        ID = repeat(1:6, inner = 3), t = repeat(0.0:2.0, 6),
+        y = repeat([0.1, 0.3, 0.6, 1.0, 1.4, 2.0], inner = 3) .+ repeat([-0.2, 0.0, 0.2], 6),
+        z = repeat([0.3, 0.7, 0.5, 0.4, 0.8, 0.6], inner = 3) .+ repeat([0.2, -0.2, 0.0], 6)
+    )
+    dm_b = DataModel(model_b, df_b; primary_id = :ID, time_col = :t)
+    # The two outcomes are independent: exponentially modified Gaussian times the Laplace
+    # value of the logit-scale model y = logistic(u), u ~ Normal(m, 0.5), by hand.
+    function ref_b(θ)
+        total = 0.0
+        for id in 1:6
+            y = df_b.y[df_b.ID .== id]
+            z = df_b.z[df_b.ID .== id]
+            x = sum(y) / 3 - θ.a
+            v = θ.σ^2 / 3
+            total += -log(2π * θ.σ^2) - log(3) / 2 - sum(abs2, y .- sum(y) / 3) / (2 * θ.σ^2) -
+                log(θ.s) + v / (2 * θ.s^2) - x / θ.s + logcdf(Normal(), (x - v / θ.s) / sqrt(v))
+            f(u) = logpdf(Normal(θ.m, 0.5), u) + sum(logpdf(Normal(1 / (1 + exp(-u)), θ.σ), zi) for zi in z)
+            d1(u) = ForwardDiff.derivative(f, u)
+            d2(u) = ForwardDiff.derivative(d1, u)
+            u = θ.m
+            for _ in 1:50
+                u -= d1(u) / d2(u)
+            end
+            total += f(u) + log(2π) / 2 - log(-d2(u)) / 2
+        end
+        return total
+    end
+    sel_b, sc_b = ebe_scores(dm_b, (; a = Normal(0.5, 0.2), m = Normal(0.0, 0.5)), 4)
+    @test sc_b ≈ ref_b.(sel_b) rtol = 1.0e-6
+    for method in (saem, mcem)
+        r = fit_model(ms((; a = Normal(0.5, 0.2))), dm_b, method)
+        runs = NoLimits.get_multistart_results(r)
+        @test any(x -> minimum(NoLimits.get_random_effects(dm_b, x).η[:, 2]) < 1.0e-6, runs)
+        @test -r.scores_ok ≈ ref_b.(nat.(runs)) rtol = 1.0e-6
+    end
+
+    # A Laplace RE has no support edge but a kink at its location, so it takes the batch
+    # score too, also when a helper function returns it. For a Normal outcome the split
+    # integral is the exact marginal (#595).
+    model_l = @Model begin
+        @helpers begin
+            lap(m, s) = Distributions.Laplace(m, s)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @fixedEffects begin
+            a = RealNumber(0.7)
+            s = RealNumber(0.4, scale = :log)
+            σ = RealNumber(0.5, scale = :log)
+        end
+        @randomEffects begin
+            η = RandomEffect(lap(a, s); column = :ID)
+        end
+        @formulas begin
+            y ~ Normal(η, σ)
+        end
+    end
+    df_l = DataFrame(
+        ID = repeat(1:6, inner = 3), t = repeat(0.0:2.0, 6),
+        y = repeat([0.0, 0.6, 0.7, 0.75, 1.1, 2.2], inner = 3) .+ repeat([-0.6, 0.0, 0.6], 6)
+    )
+    dm_l = DataModel(model_l, df_l; primary_id = :ID, time_col = :t)
+    function exact_l(θ)
+        return sum(1:6) do id
+            y = df_l.y[df_l.ID .== id]
+            x = sum(y) / 3 - θ.a
+            v = θ.σ^2 / 3
+            lo, hi = minmax((logcdf(Normal(), (c * x - v / θ.s) / sqrt(v)) - c * x / θ.s for c in (-1, 1))...)
+            -log(2π * θ.σ^2) - log(3) / 2 - sum(abs2, y .- sum(y) / 3) / (2 * θ.σ^2) -
+                log(2 * θ.s) + v / (2 * θ.s^2) + hi + log1p(exp(lo - hi))
+        end
+    end
+    @test !NoLimits._ebe_screen_per_individual(dm_l)
+    sel_l, sc_l = ebe_scores(dm_l, (; a = Normal(0.7, 0.3), s = LogNormal(-1.0, 0.5)), 6)
+    @test sc_l ≈ exact_l.(sel_l) rtol = 1.0e-6
+    for method in (saem, mcem)
+        r = fit_model(ms((; a = Normal(0.7, 0.3))), dm_l, method)
+        runs = NoLimits.get_multistart_results(r)
+        at_kink = [abs.(NoLimits.get_random_effects(dm_l, x).η[:, 2] .- nat(x).a) .< 1.0e-6 for x in runs]
+        @test any(any, at_kink) && !any(all, at_kink)
+        @test -r.scores_ok ≈ exact_l.(nat.(runs)) rtol = 1.0e-6
+    end
+
+    # penalty, extra_objective and likelihood_weights: exact marginal of fx_re_model
+    function exact_re(θ, v)
+        return sum(1:6) do id
+            y = fx_re_df().y[fx_re_df().ID .== id]
+            τ = θ.σ^2 / (3 * v[id])
+            v[id] * (-1.5 * log(2π * θ.σ^2) - sum(abs2, y .- sum(y) / 3) / (2 * θ.σ^2)) +
+                log(2π * τ) / 2 + logpdf(Normal(θ.a, sqrt(θ.ω^2 + τ)), sum(y) / 3)
+        end
+    end
+    extra(θ) = 7 * (θ.a - 1)^2
+    dfv = copy(fx_re_df())
+    v = [0.1, 1.0, 3.0, 0.1, 1.0, 3.0]
+    dfv.v = v[dfv.ID]
+    dmv = DataModel(fx_re_model(), dfv; primary_id = :ID, time_col = :t, likelihood_weights = :v)
+    for method in (saem, mcem)
+        r = fit_model(
+            ms((; a = Normal(0.0, 1.0))), fx_re_dm(), method;
+            penalty = (; a = 5.0), extra_objective = extra
+        )
+        θs = nat.(NoLimits.get_multistart_results(r))
+        @test r.scores_ok ≈ [-exact_re(θ, ones(6)) + 5 * θ.a^2 + extra(θ) for θ in θs] rtol = 1.0e-6
+        r = fit_model(ms((; a = Normal(0.0, 1.0))), dmv, method)
+        runs = NoLimits.get_multistart_results(r)
+        @test -r.scores_ok ≈ [exact_re(θ, v) for θ in nat.(runs)] rtol = 1.0e-6
+        # the stored modes stay those of the unweighted posterior (#434)
+        θ1 = nat(runs[1])
+        ȳ = [sum(dfv.y[dfv.ID .== id]) / 3 for id in 1:6]
+        @test NoLimits.get_random_effects(dmv, runs[1]).η[:, 2] ≈
+            (ȳ .- θ1.a) .* θ1.ω^2 ./ (θ1.ω^2 + θ1.σ^2 / 3) atol = 1.0e-4
+    end
 end
 
 # Post-processing used to throw a raw MethodError on a MultistartFitResult because only a

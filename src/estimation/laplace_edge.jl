@@ -846,9 +846,8 @@ function _re_kink_snap(
 end
 
 # Gradient norm of a stored mode over the coordinates that are not held on an edge by an
-# outward slope.
-function _edge_projected_norm(dm::DataModel, info::REBatchInfo, θ::ComponentArray, b, g, cache::_LLCache)
-    coords = _edge_coords(dm, info, θ, b, cache)
+# outward slope (`coords`: `_edge_coords` at the mode, or nothing).
+function _edge_projected_norm(g, coords)
     coords === nothing && return maximum(abs, g)
     js, sg, act = coords
     gn = zero(eltype(g))
@@ -857,6 +856,26 @@ function _edge_projected_norm(dm::DataModel, info::REBatchInfo, θ::ComponentArr
         held || (gn = max(gn, abs(g[j])))
     end
     return gn
+end
+
+# A mode value b near the support edge e, for the post-fit messages.
+_edge_close(b, e) = isfinite(e) && abs(b - e) <= 1.0e-3 * max(1.0, abs(e), abs(b))
+
+# REs with a stored mode near a finite support edge in the batches `bis`.
+function _edge_near_res(ebe_cache, dm::DataModel, batch_infos, θu::ComponentArray, ll_cache, bis)
+    ll_local = ll_cache isa AbstractVector ? ll_cache[1] : ll_cache
+    out = Symbol[]
+    for bi in bis
+        info = batch_infos[bi]
+        b = ebe_cache.bstar_cache.b_star[bi]
+        tctx = _safe_theta_ctx(dm, info, θu, ll_local)
+        (tctx === nothing || length(b) != get_n_b(info)) && continue
+        _edge_foreach_coord(dm, info, tctx.dists) do j, re, d
+            any(e -> _edge_close(b[j], e), _edge_support(d)) && !(re in out) && push!(out, re)
+            return nothing
+        end
+    end
+    return out
 end
 
 # Post-fit summary of edge modes at the estimate: REs and level counts with a mode on the
@@ -887,7 +906,7 @@ function _edge_report(
                 out = s * g[j]
                 if _laplace_value(b[j]) == _edge_inside(e, s) && _edge_density_finite(d, e)
                     out > 0 && (handled[re] = get(handled, re, 0) + 1)
-                elseif isfinite(out) && out > tol && abs(b[j] - e) <= 1.0e-3 * max(1.0, abs(e), abs(b[j]))
+                elseif isfinite(out) && out > tol && _edge_close(b[j], e)
                     unhandled[re] = get(unhandled, re, 0) + 1
                 end
             end

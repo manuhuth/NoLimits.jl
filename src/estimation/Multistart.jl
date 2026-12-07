@@ -45,26 +45,32 @@ fully optimized.
   `Multistart` object is reused. A `rng` passed to `fit_model` seeds the per-start fits.
 - `progress::Bool = true`: whether to display progress bars for the screening and fitting phases.
 - `screening::Symbol = :prior_mean`: objective used for pre-selecting starting points.
-  - `:prior_mean` — evaluates the observation log-likelihood with random effects fixed at
+  - `:prior_mean` - evaluates the observation log-likelihood with random effects fixed at
     their prior means under each candidate θ. Fast but ignores RE adaptability.
-  - `:ebe` — for each candidate θ, first computes per-individual Empirical Bayes Estimates
-    (EBEs) by maximizing the joint log-density (observation ll + RE prior), then scores the
-    Laplace approximation of the marginal log-likelihood at the EBEs: per individual the
-    joint log-density plus `n_b/2 · log(2π) - ½ log det(-H)`, with `H` the Hessian of the
-    joint log-density (one small Hessian per individual and candidate). More accurate but
-    slower. A candidate whose EBE solve fails or whose `-H` does not factor scores `-Inf`.
+  - `:ebe` - for each candidate θ, first computes the Empirical Bayes Estimates (EBEs) by
+    maximizing the joint log-density (observation ll + RE prior), then scores the Laplace
+    approximation of the marginal log-likelihood at the EBEs: per batch (individuals that
+    share random-effect levels; a single individual without shared levels) the joint
+    log-density plus `n_b/2 · log(2π) - ½ log det(-H)`, with `H` the Hessian of the joint
+    log-density (one Hessian per batch and candidate). Support edges of bounded random
+    effects and simplex-valued random effects are treated as in [`Laplace`](@ref). More
+    accurate but slower. A candidate whose EBE solve fails or whose `-H` does not factor
+    scores `-Inf`.
   Without random effects both screenings score the observation log-likelihood. Screening
   ignores `penalty`, `constants_re`, priors and `extra_objective`; `constants` are applied.
-- `ebe_maxiters::Int = 30`: maximum inner-optimization iterations per individual when
-  `screening = :ebe`. Lower values trade accuracy for speed.
+- `ebe_maxiters::Int = 30`: maximum iterations of each inner optimization (one per
+  individual or batch) when `screening = :ebe`. Lower values trade accuracy for speed.
 
 Runs are ranked by `get_objective`, lowest first; VI reports the final ELBO, which is
 negated for the ranking. SAEM and MCEM runs are ranked by the Laplace approximation of
-the marginal log-likelihood at each run's estimate (highest first), evaluated at the run's
-stored empirical Bayes modes: their objective is the final complete-data Q estimate, which
-is not comparable across estimates and favours runs with a collapsed random-effect scale.
-`get_objective` still returns Q. A run whose Laplace evaluation fails or is not finite is
-ranked last, with a warning.
+the marginal log-likelihood at each run's estimate minus `penalty` and `extra_objective`
+(highest first): their objective is the final complete-data Q estimate, which is not
+comparable across estimates and favours runs with a collapsed random-effect scale. The
+Laplace approximation uses the run's stored empirical Bayes modes; with
+`likelihood_weights`, or a random effect whose density is finite at a support edge, the
+modes of the Laplace objective are solved from them for the ranking only. `get_objective`
+still returns Q. A run whose Laplace evaluation fails or is not finite is ranked last, with
+a warning.
 """
 struct Multistart{D, S, R}
     dists::D
@@ -84,7 +90,7 @@ end
 Result from a [`Multistart`](@ref) run. Stores all successful and failed per-start
 results together with the index of the best successful start (lowest objective; for VI,
 whose objective is maximized, the highest; for SAEM and MCEM the highest Laplace
-marginal log-likelihood at the estimate).
+marginal log-likelihood at the estimate, minus `penalty` and `extra_objective`).
 
 Use the accessor functions to retrieve individual components:
 [`get_multistart_results`](@ref), [`get_multistart_errors`](@ref),
@@ -566,7 +572,8 @@ end
 
 # Compute per-individual EBEs by maximizing the joint log-density (obs ll + RE prior)
 # for each candidate θu.  Returns (etas, score) where score is the Laplace approximation
-# of the marginal log-likelihood at the EBEs (used as the screening score).
+# of the marginal log-likelihood at the EBEs (used as the screening score). Only valid under
+# `_ebe_screen_per_individual`.
 function _build_ebe_eta(dm::DataModel, θu::ComponentArray, ll_cache; maxiters::Int = 30)
     re_cache = get_laplace_cache(get_re_group_info(dm))
     (re_cache === nothing || isempty(get_re_names(re_cache))) &&
@@ -642,6 +649,37 @@ function _has_crossed_individuals(dm::DataModel)
     return any(ids -> any(x -> length(x) > 1, ids), get_ind_level_ids(re_cache))
 end
 
+# The per-individual score of `_build_ebe_eta` is the Laplace marginal only when no two
+# individuals share a level and no random effect is simplex-valued or can have a support
+# edge (`_edge_possible` covers both) (#550).
+_ebe_screen_per_individual(dm::DataModel) =
+    all(b -> length(b) == 1, get_batches(dm)) && !_edge_possible(dm)
+
+# `:ebe` score of every other design: the batch-level Laplace marginal, with the inner solve
+# of the `Laplace` fit capped at `maxiters`. Invalid candidates are expected here and score
+# -Inf, so the per-batch warnings are dropped.
+function _ebe_screen_batch_score(
+        dm::DataModel, θu::ComponentArray, ode_args::Tuple, ode_kwargs::NamedTuple, maxiters::Int
+    )
+    ebe = EBEOptions(;
+        optimizer = NewtonInner(; maxiters = maxiters, x_abstol = 1.0e-10),
+        optim_kwargs = (; maxiters = maxiters)
+    )
+    return try
+        with_logger(NullLogger()) do
+            Float64(
+                laplace_marginal(
+                    dm, θu; ebe_options = ebe, ode_args = ode_args, ode_kwargs = ode_kwargs,
+                    serialization = EnsembleSerial()
+                )
+            )
+        end
+    catch err
+        err isa InterruptException && rethrow()
+        -Inf
+    end
+end
+
 function _multistart_screen(
         dm::DataModel,
         candidates::Vector{ComponentArray},
@@ -669,6 +707,7 @@ function _multistart_screen(
         dm; ode_args = ode_args, ode_kwargs = ode_kwargs,
         serialization = cache_serialization, force_saveat = true
     )
+    per_individual = screening == :ebe && _ebe_screen_per_individual(dm)
     scores = Vector{Float64}(undef, length(candidates))
     screen_p = progress ?
         Progress(
@@ -676,7 +715,9 @@ function _multistart_screen(
         ) : nothing
     for (i, θu) in enumerate(candidates)
         if screening == :ebe
-            etas, joint_score = _build_ebe_eta(dm, θu, cache; maxiters = ebe_maxiters)
+            joint_score = per_individual ?
+                last(_build_ebe_eta(dm, θu, cache; maxiters = ebe_maxiters)) :
+                _ebe_screen_batch_score(dm, θu, ode_args, ode_kwargs, ebe_maxiters)
             scores[i] = isfinite(joint_score) ? -joint_score : Inf
         else
             η0 = _build_mean_eta(dm, θu)
@@ -699,24 +740,50 @@ _multistart_sign(::Union{SAEM, MCEM, VI}) = -1
 _multistart_rank_by_laplace(_) = false
 _multistart_rank_by_laplace(::Union{SAEM, MCEM}) = true
 
-# Laplace marginal log-likelihood at a SAEM/MCEM run's estimate, at its stored EB modes
-# (recomputed when the fit did not store them); `(value, nothing)` or `(NaN, error)`.
+# Some random-effect density is finite at a support edge at θ, so modes can lie on it.
+_multistart_has_edges(dm::DataModel, θ, infos, cache) = _edge_possible(dm) && any(infos) do info
+    _edge_bounds(dm, info, _safe_theta_ctx(dm, info, θ, cache); pin = true) !== nothing
+end
+
+# EB modes of the Laplace objective at a SAEM/MCEM estimate, solved from the stored modes
+# `bstars`. Those ignore `likelihood_weights` (#434) and are not held on support edges (#550).
+function _multistart_laplace_modes(dm::DataModel, θ, bstars, infos, constants_re, ll_cache)
+    ebe_cache = _init_laplace_eval_cache(length(infos), eltype(θ))
+    ebe_cache.edge = _edge_possible(dm)
+    cinfos = _chart_batch_infos(dm, infos)
+    for bi in eachindex(infos)
+        _laplace_store_bstar!(ebe_cache, bi, _chart_from_natural(cinfos[bi], bstars[bi]))
+    end
+    return first(
+        _compute_bstars(
+            dm, θ, constants_re, ll_cache, EBEOptions(), _default_rng(); ebe_cache = ebe_cache
+        )
+    )
+end
+
+# Ranking value of a SAEM/MCEM run: the Laplace marginal log-likelihood at its estimate minus
+# `penalty` and `extra_objective`, the negated objective of a Laplace fit;
+# `(value, nothing)` or `(NaN, error)`.
 function _multistart_laplace_ll(dm::DataModel, res::FitResult)
     return try
-        bstars, infos, θu, cc, ll_cache, _ = _resolve_bstars_for_re(dm, res, NamedTuple())
+        bstars, infos, θu, cc, ll_cache, constants_re = _resolve_bstars_for_re(dm, res, NamedTuple())
         θ_re = _symmetrize_psd_params(θu, get_fixed(get_model(dm)))
         cache = _dev_ll_cache(dm, ll_cache)
+        if get_likelihood_weights(dm) !== nothing || _multistart_has_edges(dm, θ_re, infos, cache)
+            bstars = _multistart_laplace_modes(dm, θ_re, bstars, infos, constants_re, ll_cache)
+        end
         total = 0.0
         for bi in eachindex(infos)
             w = _batch_weight(dm, get_inds(infos[bi]))
             iszero(w) && continue
-            logf = _laplace_logf_batch(dm, infos[bi], θ_re, bstars[bi], cc, cache)
-            logdet_negH, _, _ = _laplace_logdet_negH(
-                dm, infos[bi], θ_re, bstars[bi], cc, cache, nothing, 1
+            total += w * laplace_marginal(
+                dm, θ_re, infos[bi], bstars[bi]; const_cache = cc, cache = cache
             )
-            n_b = get_n_b(infos[bi])
-            total += w * (logf + (n_b / 2) * log(2π) - logdet_negH / 2)
+            isfinite(total) || break
         end
+        total -= _penalty_value(θu, _fit_kw(res, :penalty, NamedTuple()))
+        extra = _fit_kw(res, :extra_objective, nothing)
+        extra === nothing || (total -= extra(θu))
         (Float64(total), nothing)
     catch err
         err isa InterruptException && rethrow()
@@ -779,7 +846,8 @@ get_multistart_failed_starts(res::MultistartFitResult) = res.starts_err
 
 Return the index (into `get_multistart_results`) of the best run: the lowest objective
 value, the highest for VI, whose objective is maximized, and for SAEM and MCEM the
-highest Laplace marginal log-likelihood at the estimate (see [`Multistart`](@ref)).
+highest Laplace marginal log-likelihood at the estimate, minus `penalty` and
+`extra_objective` (see [`Multistart`](@ref)).
 """
 get_multistart_best_index(res::MultistartFitResult) = res.best_idx
 

@@ -370,6 +370,26 @@ end
     )
     res = fit_model(fx_re_dm(), method)
     @test NoLimits.get_params(res; scale = :untransformed).ω >= exp(2.0) - 1.0e-6
+    # the fit stores the box it searched, as the other methods do (#507)
+    fb = NoLimits.get_fit_kwargs(res).fit_bounds
+    @test (fb.lb.ω, fb.ub.ω, fb.lb.a, fb.ub.a) == (2.0, 3.0, -10.0, 10.0)
+
+    # lb/ub are reported as ignored only where the closed form runs; the IS E-step turns it
+    # off, so there every parameter is numeric and keeps lb/ub
+    function fit_cf_warnings(m)
+        logs, r = Test.collect_test_logs(() -> fit_model(fx_re_dm(), m))
+        n = count(l -> l.level == Base.CoreLogging.Warn && occursin("closed-form M-step", string(l.message)), logs)
+        return n, NoLimits.get_fit_kwargs(r).fit_bounds
+    end
+    bnd = (; lb = (; σ = -10.0), ub = (; σ = 10.0))
+    n_mh, fb_mh = fit_cf_warnings(
+        NoLimits.MCEM(; sampler = MH(), turing_kwargs = (n_samples = 2, n_adapt = 2, progress = false), maxiters = 1, progress = false, bnd...)
+    )
+    n_is, fb_is = fit_cf_warnings(
+        NoLimits.MCEM(; e_step = NoLimits.MCEM_IS(; n_samples = 4), maxiters = 1, progress = false, bnd...)
+    )
+    @test (n_mh, n_is) == (1, 0)
+    @test fb_mh.ub.σ == Inf && fb_is.ub.σ == 10.0
 end
 
 @testset "MCEM with ODE model" begin
