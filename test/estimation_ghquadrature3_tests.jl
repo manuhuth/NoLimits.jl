@@ -495,6 +495,48 @@ const _GHQ_GAMMA_DECAY_MODEL = @Model begin
     end
 end
 
+@testset "gradient with an estimated scale of a shifted random effect (#620)" begin
+    ts, y = [0.5, 1.0, 2.0], [1.9, 1.4, 1.1]
+    df = DataFrame(ID = "s1", t = ts, y = y)
+    θ0 = ComponentArray(a = 2.5, b = 0.6, σ = 0.3)
+    marginal(m) = (
+        dm = DataModel(m, df; primary_id = :ID, time_col = :t);
+        x -> NoLimits.ghq_marginal(dm, ComponentArray(x, getaxes(θ0)); level = 31)
+    )
+    # log ∫ p(x) p(y | η = c + b x) dx, trapezoidal rule in log(x) or asinh(x)
+    function exact(θ, d, c; n = 4000)
+        a, b, σ = θ
+        D = d(a)
+        line = D isa TDist
+        lo, hi = line ? (-9.0, 9.0) : (-16.0, 5.0)
+        v = map(range(lo, hi; length = n + 1)) do r
+            x = line ? sinh(r) : exp(r)
+            logpdf(D, x) + (line ? log(cosh(r)) : r) +
+                sum(logpdf.(Normal.((c + b * x) .* exp.(-0.3 .* ts), σ), y))
+        end
+        return maximum(v) + log(sum(exp.(v .- maximum(v))) * (hi - lo) / n)
+    end
+    shifted = @Model _GHQ_GAMMA_DECAY_MODEL begin
+        @randomEffects begin
+            η = RandomEffect(0.2 + b * Gamma(a, 1.0); column = :ID)
+        end
+    end
+    line = @Model _GHQ_GAMMA_DECAY_MODEL begin
+        @randomEffects begin
+            η = RandomEffect(1.5 + b * TDist(2 * a); column = :ID)
+        end
+    end
+    x0 = collect(θ0)
+    for (m, d, c) in ((shifted, a -> Gamma(a, 1.0), 0.2), (line, a -> TDist(2 * a), 1.5))
+        f = marginal(m)
+        g = ForwardDiff.gradient(f, x0)
+        @test f(x0) ≈ exact(x0, d, c) atol = 1.0e-5
+        @test g ≈ ForwardDiff.gradient(x -> exact(x, d, c), x0) rtol = 1.0e-4
+        @test g ≈ FiniteDifferences.grad(central_fdm(5, 1), f, x0)[1] rtol = 1.0e-6
+    end
+    @test NoLimits._re_unbounded(1.5 + ForwardDiff.Dual(0.6, 1.0) * TDist(5.0), nothing)
+end
+
 @testset "GHQuadrature leaves the start: EB warm starts only from accepted iterates (#456)" begin
     # Warm starts from a far rejected trial made every backtracked trial near the start
     # fail Armijo; the fit returned the start values with retcode Failure.

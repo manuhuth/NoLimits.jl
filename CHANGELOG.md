@@ -244,6 +244,11 @@ This release changes the plotting API without deprecation paths:
   a shape near, but not equal to, 1) and the empirical Bayes modes of some individuals lie so
   close to the edge that the estimated error of the approximation exceeds 0.1 for them (#609).
   The objective, the estimates and the convergence flag are unchanged.
+- `GHQuadrature` fits models whose random effect has an estimated scale, such as
+  `0.2 + b * Gamma(k, 1.0)` or `a + b * TDist(5.0)` (#620). Before, the gradient stopped with
+  "unsupported support for distribution LocationScale". Random effects that are bounded only
+  from above, such as `-Gamma(k, b)`, still raise this error, because the quadrature rule can
+  miss their mode (#619).
 - With `warm_starts = AcceptedWarmStarts(...)`, a mode that the multistart at an accepted
   iterate finds on the support edge of a bounded random effect is held just inside
   the edge, as in the inner solve (#525). Before, it was stored where the unconstrained

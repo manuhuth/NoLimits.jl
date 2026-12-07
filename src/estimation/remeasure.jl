@@ -208,9 +208,11 @@ end
 # The random effect `dist` with the level info `info` has support ℝ^d.
 function _re_unbounded(dist, info)
     marg = _re_marginals(dist)
-    line(d) = Distributions.minimum(d) == -Inf && Distributions.maximum(d) == Inf
-    marg === nothing || return all(line, marg)
-    dist isa Distributions.ContinuousUnivariateDistribution && return line(dist)
+    marg === nothing ||
+        return all(d -> Distributions.minimum(d) == -Inf && Distributions.maximum(d) == Inf, marg)
+    # by value: a Dual scale times Inf has NaN partials, which ForwardDiff's == compares
+    dist isa Distributions.ContinuousUnivariateDistribution &&
+        return _laplace_value(Distributions.minimum(dist)) == -Inf && _laplace_value(Distributions.maximum(dist)) == Inf
     return dist isa Distributions.MvNormal || (dist isa Distributions.MvLogitNormal && _is_chart(info))
 end
 
@@ -533,7 +535,9 @@ function build_re_measure_from_batch(
                 has_npf = true
                 has_correction = true
                 lo, hi = Distributions.minimum(dist), Distributions.maximum(dist)
-                if lo == -Inf && hi == Inf
+                # compared by value, see `_re_unbounded`
+                lo_v, hi_v = _laplace_value(lo), _laplace_value(hi)
+                if lo_v == -Inf && hi_v == Inf
                     # Identity transport
                     let d = dist
                         push!(segment_fns, z_k -> [z_k[1]])
@@ -547,7 +551,7 @@ function build_re_measure_from_batch(
                             end
                         )
                     end
-                elseif isfinite(lo) && hi == Inf
+                elseif isfinite(lo_v) && hi_v == Inf
                     # Shifted exp transport; a == 0 is the plain exp case.
                     let d = dist, a = lo
                         push!(segment_fns, z_k -> [a + exp(z_k[1])])
@@ -564,7 +568,9 @@ function build_re_measure_from_batch(
                         )
                     end
                 elseif lo == -Inf && isfinite(hi)
-                    # Mirrored shifted exp transport; same log-Jacobian z.
+                    # Mirrored shifted exp transport; same log-Jacobian z. Not compared by
+                    # value: the rule can miss the mode here (#619), so an estimated scale
+                    # stays an error.
                     let d = dist, b_hi = hi
                         push!(segment_fns, z_k -> [b_hi - exp(z_k[1])])
                         push!(
@@ -579,7 +585,7 @@ function build_re_measure_from_batch(
                             end
                         )
                     end
-                elseif isfinite(lo) && isfinite(hi)
+                elseif isfinite(lo_v) && isfinite(hi_v)
                     # Scaled logistic transport
                     let d = dist, a = lo, b_hi = hi
                         push!(
