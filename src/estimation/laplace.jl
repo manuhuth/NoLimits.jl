@@ -84,13 +84,17 @@ const _NLTag = Union{
 @inline ForwardDiff.:≺(a::Type{ForwardDiff.Tag{F1, V1}}, b::Type{ForwardDiff.Tag{F2, V2}}) where {F1 <: _NLTag, V1, F2 <: _NLTag, V2} =
     _nl_prec(a, b)
 
-@inline _logfb_tag(f::_LaplaceLogfBatch, b) = _nl_tag(_TagLogfB(), b, f.θ)
-@inline _logfb_grad_cfg(f::_LaplaceLogfBatch, b) =
+# f: `_LaplaceLogfBatch`, or another function of b that replaces it in the split quadrature rule
+@inline _logfb_ctx(f) = f.θ
+@inline _logfb_tag(f, b) = _nl_tag(_TagLogfB(), b, _logfb_ctx(f))
+@inline _logfb_grad_cfg(f, b) =
     ForwardDiff.GradientConfig(f, b, ForwardDiff.Chunk(b), _logfb_tag(f, b))
-@inline _logfb_hess_cfg(f::_LaplaceLogfBatch, b) =
+@inline _logfb_hess_cfg(f, b) =
     ForwardDiff.HessianConfig(f, b, ForwardDiff.Chunk(b), _logfb_tag(f, b))
-@inline _logfb_hess_cfg(f::_LaplaceLogfBatch, res, b) =
+@inline _logfb_hess_cfg(f, res, b) =
     ForwardDiff.HessianConfig(f, res, b, ForwardDiff.Chunk(b), _logfb_tag(f, b))
+_logfb_gradient(f, b) = ForwardDiff.gradient(f, b, _logfb_grad_cfg(f, b), Val(false))
+_logfb_hessian(f, b) = ForwardDiff.hessian(f, b, _logfb_hess_cfg(f, b), Val(false))
 
 struct _LaplaceLogfBatchParam{DM, INFO, CC, CA}
     dm::DM

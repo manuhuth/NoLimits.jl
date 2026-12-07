@@ -935,6 +935,17 @@ function _transport_logintegrand(
     return total
 end
 
+# `_transport_logintegrand` as a function of u.
+struct _TransportLogf{B, DM, INFO, TH, CC, CA}
+    base::B
+    dm::DM
+    info::INFO
+    θ::TH
+    const_cache::CC
+    cache::CA
+end
+(f::_TransportLogf)(u) = _transport_logintegrand(u, f.base, f.dm, f.info, f.θ, f.const_cache, f.cache)
+
 # Reference point u with transform(base, u) ≈ b, segment by segment: a warm start for the
 # u-space mode from the b-space EB mode. Univariate segments (all bounded transports are
 # monotone) use safeguarded Newton/bisection on [-40, 40]; multivariate segments Newton on
@@ -1245,10 +1256,42 @@ The 2^K pieces ([`KinkSplitRE`](@ref)) of a batch whose mode is within 8.3 poste
 the kinks of K `Distributions.Laplace` random effects; the batch integral is their sum. A
 truncated Laplace with its kink farther away has one piece, its support.
 """
-struct _KinkSplitREs{M <: KinkSplitRE} <: AbstractREMeasure
+struct _KinkSplitREs{M <: AbstractREMeasure} <: AbstractREMeasure
     pieces::Vector{M}
 end
 Base.eltype(re::_KinkSplitREs) = eltype(first(re.pieces))
+
+# One piece of the split rule in the reference space of a transport (`_ghq_kink_transport`):
+# `piece` places u, with `_TransportPriorLogf` as its prior term, and b = T(u).
+struct _KinkTransportRE{P <: KinkSplitRE, M <: CompositeRE} <: AbstractREMeasure
+    piece::P
+    base::M
+end
+Base.eltype(re::_KinkTransportRE) = promote_type(eltype(re.piece), eltype(re.base))
+_transform_buffer_len(re::_KinkTransportRE) = re.piece.n_b
+transform(re::_KinkTransportRE, z::AbstractVector) = transform(re.base, transform(re.piece, z))
+transform!(out::AbstractVector, re::_KinkTransportRE, z::AbstractVector) =
+    transform(re.base, transform!(out, re.piece, z))
+logcorrection(re::_KinkTransportRE, z::AbstractVector) = logcorrection(re.piece, z)
+
+# log of the random-effect density in u, e^{c(u)} φ(u).
+struct _TransportPriorLogf{M <: CompositeRE}
+    base::M
+end
+(f::_TransportPriorLogf)(u) = logcorrection(f.base, u) - sum(abs2, u) / 2 - length(u) * log(2π) / 2
+
+# `base` with the identity instead of the logistic map on the segments of truncated Laplace
+# random effects (`ds`: coordinate => distribution), whose kink and edges are split explicitly.
+function _kink_transport_base(base::CompositeRE{T}, ds::AbstractDict) where {T}
+    isempty(ds) && return base
+    own(r) = length(r) == 1 ? get(ds, first(r), nothing) : nothing
+    seg = map((f, r) -> own(r) === nothing ? f : (z -> [z[1]]), base.segment_fns, base.ranges)
+    cor = map(base.correction_fns, base.ranges) do c, r
+        d = own(r)
+        d === nothing ? c : (z -> _logpdf_ad(d, z[1]) + z[1]^2 / 2 + log(2π) / 2)
+    end
+    return CompositeRE{T}(seg, cor, base.ranges, base.n_b, true, false)
+end
 
 # ---------------------------------------------------------------------------
 # Pre-validation: check all RE distributions are supported

@@ -709,9 +709,13 @@ This release changes the plotting API without deprecation paths:
   convergence at a wrong estimate. The integral over a truncated Laplace random effect is
   now split at the kink, as for `Distributions.Laplace`, which changes objective values and
   estimates of such models. It is not split for mixtures: a mode at or near their kink gives
-  a warning and the fit is marked as not converged. `GHQuadrature` does the same for a
-  Laplace random effect whose rule is not split: in a batch with another bounded-support
-  random effect, or where the rest of the log joint density is not concave at the kink.
+  a warning and the fit is marked as not converged. `GHQuadrature` does the same where the
+  rest of the log joint density is not concave at the kink.
+
+- `GHQuadrature` splits its rule at the kink of a Laplace random effect also in a batch with
+  another random effect of bounded support (`LogNormal`, `Beta`, ...). Next to a random effect
+  whose density is positive on the edge of its support, such as `Gamma(1, θ)`, the split rule
+  can still be inaccurate, and the fit warns and is marked as not converged.
 
 - `Laplace` and `FOCEI` no longer lose batches with two `Distributions.Laplace` random
   effects whose mode lies several posterior standard deviations from a steep kink: the

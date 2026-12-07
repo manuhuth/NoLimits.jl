@@ -399,14 +399,10 @@ const _GHQ_MAX_KINKS = 6
 # The mode-centered rule split at the kinks of `Distributions.Laplace` random effects (#595),
 # truncated ones included (#607): for a batch whose mode `b_star` is held at the location μ of
 # such a coordinate, or within 8.3 posterior SD of it, one piece per side of each such kink
-# ([`KinkSplitRE`](@ref)). A held coordinate is set to μ; the slopes of the two branches at
-# the center are g_s ∓ 1/s (`_edge_kink_pieces`). A truncated Laplace always has its support
-# as outer bounds. Under ForwardDiff the center follows μ, or its support edge, on held
-# coordinates and the restricted implicit-function derivative on the others
-# (`_ghq_lift_center`); scale and slopes are recomputed there, so the gradient is that of the
-# rule's value. `unbounded`: every random effect of the batch has support ℝ. `nothing`: no
-# such coordinate, another random effect with bounded support, more than `_GHQ_MAX_KINKS`
-# Laplace coordinates, or -H not definite.
+# (`_ghq_kink_pieces`). `unbounded`: every random effect of the batch has support ℝ; with other
+# random effects of bounded support the rule is split in the reference space of their transport
+# (`_ghq_kink_transport`). `nothing`: no such coordinate, more than `_GHQ_MAX_KINKS` Laplace
+# coordinates, or -H not definite.
 function _ghq_kink_measure(
         dm::DataModel, info::REBatchInfo, θu_re::ComponentArray,
         const_cache::REConstantsCache, ll_cache::_LLCache, b_star; unbounded::Bool = true
@@ -415,18 +411,34 @@ function _ghq_kink_measure(
     θf = _laplace_floatize(θu_re)
     if !unbounded
         b_star === nothing && return nothing
-        b_star = _ghq_box_mode(dm, info, θf, const_cache, ll_cache, b_star)
-        b_star === nothing && return nothing
+        bb = _ghq_box_mode(dm, info, θf, const_cache, ll_cache, b_star)
+        bb === nothing && return _ghq_kink_transport(dm, info, θu_re, const_cache, ll_cache, b_star)
+        b_star = bb
     end
     coords = _edge_coords(dm, info, θf, b_star, ll_cache)
     coords === nothing && return nothing
-    js, sg, act = coords
-    nk = count(==(0), sg)
+    nk = count(==(0), coords[2])
     (nk == 0 || nk > _GHQ_MAX_KINKS) && return nothing
-    nb = get_n_b(info)
     ef = _edge_values(dm, info, θf, ll_cache, coords)
     b = Vector{Float64}(_edge_snap(Vector{Float64}(map(_laplace_value, b_star)), coords, ef))
     H0 = _laplace_hessian_b(dm, info, θf, b, const_cache, ll_cache, nothing, 1)
+    F = _LaplaceLogfBatch(dm, info, θu_re, const_cache, ll_cache)
+    e = eltype(θu_re) <: ForwardDiff.Dual ? _edge_values(dm, info, θu_re, ll_cache, coords) : ef
+    pieces = _ghq_kink_pieces(F, b, H0, coords, ef, e, _CenteredPriorLogf(dm, info, θu_re, ll_cache))
+    return pieces === nothing ? nothing : _KinkSplitREs(pieces)
+end
+
+# One piece per side of each kink within 8.3 posterior SD of the Float64 center b of F
+# ([`KinkSplitRE`](@ref)); H0: Hessian of F at b, `ef`/`e`: `_edge_values` at Float64 θ and at
+# the θ of F. The slopes of the two branches at the center are g_s ∓ 1/s (`_edge_kink_pieces`).
+# A truncated Laplace always has its support as outer bounds. Under ForwardDiff the center
+# follows μ, or its support edge, on held coordinates and the restricted implicit-function
+# derivative on the others (`_ghq_lift_center`); scale and slopes are recomputed there, so the
+# gradient is that of the rule's value. `prior`: the part of F that is not the likelihood.
+function _ghq_kink_pieces(F, b::Vector{Float64}, H0::AbstractMatrix, coords, ef, e, prior)
+    js, sg, act = coords
+    nb = length(b)
+    dual = eltype(e) <: ForwardDiff.Dual
     all(isfinite, H0) || return nothing
     C0 = cholesky(Symmetric(-H0); check = false)
     issuccess(C0) || return nothing
@@ -438,9 +450,6 @@ function _ghq_kink_measure(
             (near(m) || entry(m, -1) !== nothing || entry(m, 1) !== nothing)
     ]
     isempty(ks) && return nothing
-    F = _LaplaceLogfBatch(dm, info, θu_re, const_cache, ll_cache)
-    dual = eltype(θu_re) <: ForwardDiff.Dual
-    e = dual ? _edge_values(dm, info, θu_re, ll_cache, coords) : ef
     held = [m for m in eachindex(js) if act[m]]
     x = dual ? _ghq_lift_center(F, b, -H0, js[held], [e[m] + (b[js[m]] - ef[m]) for m in held]) : b
     H = dual ? ForwardDiff.hessian(F, x) : H0
@@ -459,7 +468,6 @@ function _ghq_kink_measure(
     S = convert(Matrix{T}, Matrix(Cp.L))
     xT = convert(Vector{T}, x)
     ldS = convert(T, -sum(log, diag(C.L)))
-    prior = _CenteredPriorLogf(dm, info, θu_re, ll_cache)
     support = NTuple{2, Float64}[]
     # per coordinate its pieces (lower bound, upper bound, slope of the branch at the center)
     sides = map(ks) do m
@@ -482,7 +490,7 @@ function _ghq_kink_measure(
         β = convert(Vector{T}, transpose(S[1:K, 1:K]) * T[s[3] for s in p])
         KinkSplitRE(xT, S, π, K, T[s[1] for s in p], T[s[2] for s in p], β, support, ldS, prior, nb)
     end
-    return _KinkSplitREs(pieces)
+    return pieces
 end
 
 # The mode of a batch whose only random effects with bounded support are truncated Laplace
@@ -523,7 +531,7 @@ end
 # implicit-function derivative of the mode with the coordinates `idx` held at `v`. Nested
 # Duals (outer Hessians) take a second step.
 function _ghq_lift_center(F, x̂::AbstractVector, P0::AbstractMatrix, idx::Vector{Int}, v::AbstractVector)
-    g0 = ForwardDiff.gradient(F, Vector{Float64}(x̂))
+    g0 = _logfb_gradient(F, Vector{Float64}(x̂))
     T = promote_type(eltype(g0), eltype(v))
     x = convert(Vector{T}, x̂)
     for (k, j) in enumerate(idx)
@@ -534,7 +542,7 @@ function _ghq_lift_center(F, x̂::AbstractVector, P0::AbstractMatrix, idx::Vecto
     cf = cholesky(Symmetric(P0[free, free]); check = false)
     issuccess(cf) || return x
     for it in 1:(T <: ForwardDiff.Dual{<:Any, <:ForwardDiff.Dual} ? 2 : 1)
-        g = (it == 1 && isempty(idx)) ? g0 : ForwardDiff.gradient(F, x)
+        g = (it == 1 && isempty(idx)) ? g0 : _logfb_gradient(F, x)
         x[free] .+= cf \ g[free]
     end
     return x

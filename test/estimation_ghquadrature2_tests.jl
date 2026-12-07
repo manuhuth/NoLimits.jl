@@ -476,25 +476,26 @@ for c in _GHQ_RE_FAMILY_CASES
     end
 end
 
-# Exact log marginal of `_GHQ_LAPL_MODEL`: the Normal likelihood is Gaussian in η, so the
-# integral over each half-line of the Laplace prior is closed form.
-function _ghq_lapl_exact(dm, θ)
-    df = NoLimits.get_df(dm)
-    a, σ, b = θ.a, θ.σ, θ.b
-    total = zero(a + σ + b)
-    for g in groupby(df, :ID)
-        r = g.y .- a
-        n = length(r)
-        m = sum(r) / n
-        v = σ^2 / n
-        lk = -n * log(2π * σ^2) / 2 - (sum(abs2, r) - n * m^2) / (2σ^2) + log(2π * v) / 2
-        up = -m / b + v / (2b^2) + logcdf(Normal(), (m - v / b) / sqrt(v))
-        dn = m / b + v / (2b^2) + logcdf(Normal(), -(m + v / b) / sqrt(v))
-        mx = max(up, dn)
-        total += lk - log(2b) + mx + log(exp(up - mx) + exp(dn - mx))
-    end
-    return total
+# Exact log marginal of one subject of `_GHQ_LAPL_MODEL`: the Normal likelihood is
+# exp(lk) N(m; η, v), so the integral over each half-line of the Laplace prior is closed form.
+function _ghq_gauss_stats(y, a, σ)
+    n = length(y)
+    m = sum(y) / n - a
+    v = σ^2 / n
+    lk = -n * log(2π * σ^2) / 2 - sum(x -> (x - a - m)^2, y) / (2σ^2) + log(2π * v) / 2
+    return lk, m, v
 end
+function _ghq_lapl_exact(y::AbstractVector, a, σ, b)
+    lk, m, v = _ghq_gauss_stats(y, a, σ)
+    up = -m / b + v / (2b^2) + logcdf(Normal(), (m - v / b) / sqrt(v))
+    dn = m / b + v / (2b^2) + logcdf(Normal(), -(m + v / b) / sqrt(v))
+    mx = max(up, dn)
+    return lk - log(2b) + mx + log(exp(up - mx) + exp(dn - mx))
+end
+_ghq_lapl_exact(dm, θ) = sum(g -> _ghq_lapl_exact(g.y, θ.a, θ.σ, θ.b), groupby(NoLimits.get_df(dm), :ID))
+_simpson(f, lo, hi, n) =
+    (hi - lo) / (3n) * sum(i -> (i in (0, n) ? 1 : isodd(i) ? 4 : 2) * f(lo + i * (hi - lo) / n), 0:n)
+_simpson_split(f, lo, μ, hi, n) = _simpson(f, lo, μ, n) + _simpson(f, μ, hi, n)
 
 @testset "the integral is split at the kink of a Laplace random effect (#595)" begin
     # At scale 0.01 the prior slope 1/b = 100 holds the mode of every subject whose mean
@@ -618,10 +619,6 @@ end
         @test_logs min_level = Base.CoreLogging.Warn ghq_marginal(dm3, θ)
     end
 end
-
-_simpson(f, lo, hi, n) =
-    (hi - lo) / (3n) * sum(i -> (i in (0, n) ? 1 : isodd(i) ? 4 : 2) * f(lo + i * (hi - lo) / n), 0:n)
-_simpson_split(f, lo, μ, hi, n) = _simpson(f, lo, μ, n) + _simpson(f, μ, hi, n)
 
 @testset "the integral is split at the kink of a truncated Laplace random effect (#607)" begin
     # nodes of the two-sided truncated normal: ∫_lo^w q = Φ(z) ∫_lo^hi q, w inside, finite partials
@@ -751,10 +748,28 @@ end
             @test collect(g) ≈ gx rtol = 1.0e-4
         end
     end
-    # a LogNormal random effect in the batch: Laplace splits, the transport rule does not
-    dm = dm2([1.9, 2.1, 2.0], 1.0)
-    @test_logs min_level = Base.CoreLogging.Warn laplace_marginal(dm, θ)
-    @test_logs (:warn, r"quadrature rule is not split") min_level = Base.CoreLogging.Warn ghq_marginal(dm, θ)
+    # a LogNormal random effect in the batch: the rule is split in its transport space
+    let y = [1.9, 2.1, 2.0], dm = dm2([1.9, 2.1, 2.0], 1.0), gh = NoLimits.GHQuadrature(level = 9)
+        function exactl((a, σ, b))
+            f(η, z) = exp(sum(i -> -(y[i] - a - exp(z) - η * i)^2 / (2σ^2), 1:3) - abs(η) / b - z^2 / 0.18)
+            I = _simpson(z -> _simpson_split(η -> f(η, z), -0.4, 0.0, 0.9, 400), -1.8, 1.8, 240)
+            L = Distributions.Laplace(0.0, b)
+            return log(I) - 3 * log(σ) - 2 * log(2π) - log(2b) - log(0.3) - log(cdf(L, 0.9) - cdf(L, -0.4))
+        end
+        @test_logs min_level = Base.CoreLogging.Warn laplace_marginal(dm, θ)
+        for b in (0.01, 0.1)
+            θb = ComponentArray(a = 1.0, σ = 0.5, b = b)
+            v, g = @test_logs min_level = Base.CoreLogging.Warn NoLimits.objective_and_gradient(gh, dm, θb)
+            @test v ≈ exactl(θb) atol = 1.0e-3
+            @test collect(g) ≈ FiniteDifferences.grad(fdm, exactl, collect(θb))[1] rtol = 5.0e-3
+            obj(x) = NoLimits.objective_and_gradient(gh, dm, ComponentArray(x, getaxes(θb)))[1]
+            @test collect(g) ≈ FiniteDifferences.grad(central_fdm(5, 1; max_range = 1.0e-3), obj, collect(θb))[1] rtol = 1.0e-5
+        end
+        res = @test_logs min_level = Base.CoreLogging.Error fit_model(dm, gh; constants = (; σ = 0.5, b = 0.1))
+        @test isfinite(NoLimits.get_objective(res))
+    end
+    # next to a Gamma(1, θ) the split rule is less accurate, and the warning stays
+    @test_logs (:warn, r"not accurate enough") min_level = Base.CoreLogging.Warn ghq_marginal(dm2([0.6, 0.7, 0.5], -1.0), θ)
 end
 
 @testset "adaptive transport rule: nodes in place, typed batch value (#515, #520)" begin

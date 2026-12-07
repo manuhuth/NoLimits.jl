@@ -477,7 +477,9 @@ function _re_kink_unsplit(
         m = build_re_measure_from_batch(info, θf, const_cache, dm, cache)
         unbounded = m isa CompositeRE && m.unbounded
         mk = _ghq_kink_measure(dm, info, θf, const_cache, cache, b; unbounded = unbounded)
-        mk === nothing || filter!(k -> !k.split, ks)
+        # next to a density that is positive on its support edge, such as Gamma(1, θ), the split
+        # rule can still be off by 0.1 or more
+        (mk === nothing || _kink_edge_partner(mk, dm, info, θf, b, cache)) || filter!(k -> !k.split, ks)
     else
         filter!(k -> !k.split, ks)
     end
@@ -493,6 +495,13 @@ function _re_kink_unsplit(
         σ = sqrt(Σ[k.j, k.j])
         _re_kink_excess(abs(bf[k.j] - k.μ) / σ, k.drop * σ) > _RE_KINK_NEAR
     end
+end
+
+function _kink_edge_partner(mk, dm, info, θ, b, cache)
+    first(mk.pieces) isa _KinkTransportRE || return false
+    js, sg, _ = _edge_coords(dm, info, θ, b, cache)
+    kinked = js[sg .== 0]
+    return any(m -> abs(sg[m]) == 1 && !(js[m] in kinked), eachindex(js))
 end
 
 # Numbers of batches (held, unsplit): with the mode at a kink that is split, and with the mode
@@ -521,9 +530,10 @@ _re_kink_batches(n) = "$(n) batch$(n == 1 ? "" : "es")"
 function _warn_re_kink(label::AbstractString, n::Integer; ghq::Bool, fit::Bool = false)
     n > 0 || return false
     what = ghq ? "quadrature rule" : "Laplace approximation"
-    why = ghq ? " (a mixture distribution, a batch with another random effect of bounded support, more than $(_GHQ_MAX_KINKS) Laplace random-effect coordinates, or a mode at which the rest of the log joint density is not concave)" :
-        " (a mixture distribution)"
-    @warn "$(label): the empirical Bayes modes of $(_re_kink_batches(n)) lie at or near the location of a `Distributions.Laplace` random-effect distribution or component, where the log density has a kink, and the $(what) is not split there$(why). The mode-centered $(what) does not hold at a kink: its value can exceed the marginal likelihood by an amount that grows without bound as the Laplace scale goes to 0. SAEM, MCEM and MCMC do not use this approximation.$(fit ? " The fit is marked as not converged." : "")"
+    mix = "a mixture distribution"
+    why = ghq ? "$(mix), more than $(_GHQ_MAX_KINKS) Laplace random-effect coordinates, or a mode at which the rest of the log joint density is not concave" : mix
+    edge = ghq ? ", or it is split but not accurate enough (next to a random effect whose density is positive on the edge of its support)" : ""
+    @warn "$(label): the empirical Bayes modes of $(_re_kink_batches(n)) lie at or near the location of a `Distributions.Laplace` random-effect distribution or component, where the log density has a kink, and the $(what) is not split there ($(why))$(edge). A mode-centered $(what) that is not split does not hold at a kink: its value can exceed the marginal likelihood by an amount that grows without bound as the Laplace scale goes to 0. SAEM, MCEM and MCMC do not use this approximation.$(fit ? " The fit is marked as not converged." : "")"
     return true
 end
 
@@ -555,4 +565,62 @@ function _re_kink_project(g, dm::DataModel, info::REBatchInfo, θ::ComponentArra
         abs(gp[k.j]) <= k.drop * (1 + 1.0e-6) && (gp[k.j] = 0)
     end
     return gp
+end
+
+# The split rule of `_ghq_kink_measure` for a batch that also has other random effects with
+# bounded support (LogNormal, Gamma, ...): the kinks are split in the reference space of the
+# transport (`AdaptiveTransportRE`), which leaves the Laplace coordinates unchanged. `nothing`:
+# no kink to split, no mode found or -H not definite there.
+function _ghq_kink_transport(
+        dm::DataModel, info::REBatchInfo, θu_re::ComponentArray,
+        const_cache::REConstantsCache, ll_cache::_LLCache, b_star
+    )
+    θf = _laplace_floatize(θu_re)
+    tctx = _safe_theta_ctx(dm, info, θf, ll_cache)
+    tctx === nothing && return nothing
+    kinks = _edge_kinks(dm, info, tctx)
+    (kinks === nothing || count(!isnan, kinks[1]) > _GHQ_MAX_KINKS) && return nothing
+    iskink = map(!isnan, kinks[1])
+    function integrand(θ)
+        θ_re = _symmetrize_psd_params(θ, get_fixed(get_model(dm)))
+        ds = Dict{Int, Any}()
+        _edge_foreach_coord(dm, info, _batch_re_dists(dm, info, θ_re, ll_cache)) do j, _, d
+            (iskink[j] && d isa Truncated) && (ds[j] = d)
+            return nothing
+        end
+        base = _kink_transport_base(build_re_measure_from_batch(info, θ, const_cache, dm, ll_cache), ds)
+        return base, _TransportLogf(base, dm, info, θ_re, const_cache, ll_cache)
+    end
+    base0, F0 = integrand(θf)
+    nb = get_n_b(info)
+    lo, hi = fill(-Inf, nb), fill(Inf, nb)
+    bounds = _edge_bounds(dm, info, tctx; pin = true)
+    if bounds !== nothing
+        lo[iskink] .= bounds[1][iskink]
+        hi[iskink] .= bounds[2][iskink]
+    end
+    # started from the mode b_star and, as in `build_adaptive_transport_measure`, from the prior
+    # center: the preimage of a mode on a support edge lies on a flat region
+    b = Float64[_laplace_value(x) for x in b_star]
+    best = nothing
+    for u0 in (_transport_inverse(base0, b), zeros(nb))
+        u0 === nothing && continue
+        u0[iskink] .= b[iskink]
+        isfinite(F0(u0)) || continue
+        r = _edge_pin(F0, u0, nothing, lo, hi, 1.0e-6; kinks = kinks)
+        r === nothing || (best !== nothing && best.logf >= r.logf) || (best = r)
+    end
+    best === nothing && return nothing
+    js, sg, act = _edge_coords(dm, info, θf, best.b, ll_cache)
+    own = findall(j -> iskink[j], js)
+    coords = (js[own], sg[own], act[own])
+    ef = _edge_values(dm, info, θf, ll_cache, coords)
+    u = Vector{Float64}(_edge_snap(best.b, coords, ef))
+    dual = eltype(θu_re) <: ForwardDiff.Dual
+    base, F = dual ? integrand(θu_re) : (base0, F0)
+    e = dual ? _edge_values(dm, info, θu_re, ll_cache, coords) : ef
+    pieces = _ghq_kink_pieces(
+        F, u, _logfb_hessian(F0, u), coords, ef, e, _TransportPriorLogf(base)
+    )
+    return pieces === nothing ? nothing : _KinkSplitREs([_KinkTransportRE(p, base) for p in pieces])
 end
