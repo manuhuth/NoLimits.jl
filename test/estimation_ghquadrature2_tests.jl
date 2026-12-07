@@ -228,9 +228,15 @@ const _GHQ_LAPL2_MODEL = @Model begin
         x = ConstantCovariateVector([:c]; constant_on = :ID)
     end
     @randomEffects begin
-        η = RandomEffect(truncated(Distributions.Laplace(0.0, b), -0.4, 0.9); column = :ID)
+        η = RandomEffect(
+            ifelse(x.c < -0.5, Distributions.Laplace(0.0, b), truncated(Distributions.Laplace(0.0, b), -0.4, 0.9));
+            column = :ID
+        )
         κ = RandomEffect(
-            ifelse(x.c > 0.5, LogNormal(0.0, 0.3), truncated(Distributions.Laplace(0.0, b), -1.0, 2.0));
+            ifelse(
+                x.c > 0.5, LogNormal(0.0, 0.3),
+                ifelse(x.c < -0.5, Gamma(1, 3b), truncated(Distributions.Laplace(0.0, b), -1.0, 2.0))
+            );
             column = :ID
         )
     end
@@ -647,8 +653,12 @@ _simpson_split(f, lo, μ, hi, n) = _simpson(f, lo, μ, n) + _simpson(f, μ, hi, 
     θ = ComponentArray(a = 1.0, σ = 0.2, b = 0.05)
     fdm = central_fdm(5, 1; max_range = 1.0e-3)
     states = Set{Int}()
-    # kink inside, next to either truncation point, and modes on the truncation points
-    for (m, lo, hi) in ((0.0, -0.5, 2.0), (0.02, 0.02 - 1.0e-7, 0.6), (0.02, -0.2, 0.02 + 1.0e-12), (0.0, -0.05, 0.04))
+    # kink inside, next to either truncation point (also one at 0, where the piece between
+    # them has length 0 after rounding), and modes on the truncation points
+    for (m, lo, hi) in (
+            (0.0, -0.5, 2.0), (0.02, 0.02 - 1.0e-7, 0.6), (0.02, -0.2, 0.02 + 1.0e-12), (0.0, -0.05, 0.04),
+            (1.0e-30, 0.0, 2.0),
+        )
         dm = _ghq_ifelse_dm(base, 2.0; m, lo, hi)
         ex(v) = exact(v, m, lo, hi)
         gx = FiniteDifferences.grad(fdm, ex, collect(θ))[1]
@@ -724,6 +734,21 @@ end
         # two kinks in one batch: the rule is not exact but converges
         err(l) = abs(ghq_marginal(dm, θ; level = l) - exact2(θ))
         @test err(15) < 0.02 && err(15) < err(3)
+    end
+    # a Laplace next to a Gamma(1, θ) on its edge; the slope below the kink is 0, so the
+    # constrained solve steps exactly onto the location
+    let y = [0.6, 0.7, 0.5], dm = dm2([0.6, 0.7, 0.5], -1.0)
+        function exactg((a, σ, b))
+            f(η, κ) = exp(sum(i -> -(y[i] - a - κ - η * i)^2 / (2σ^2), 1:3) - abs(η) / b - κ / 3b)
+            I = _simpson(κ -> _simpson_split(η -> f(η, κ), -2.0, 0.0, 2.0, 800), 0.0, 4.0, 800)
+            return log(I) - 3 * log(σ) - 1.5 * log(2π) - log(2b) - log(3b)
+        end
+        gx = FiniteDifferences.grad(fdm, exactg, collect(θ))[1]
+        for me in (NoLimits.Laplace(), NoLimits.FOCEI())
+            v, g = NoLimits.objective_and_gradient(me, dm, θ)
+            @test v ≈ exactg(θ) rtol = 1.0e-5
+            @test collect(g) ≈ gx rtol = 1.0e-4
+        end
     end
     # a LogNormal random effect in the batch: Laplace splits, the transport rule does not
     dm = dm2([1.9, 2.1, 2.0], 1.0)

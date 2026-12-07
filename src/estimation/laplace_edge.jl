@@ -370,7 +370,7 @@ function _edge_corr_chol(g, C, b, e, coords, ::Type{T}) where {T}
     lo = fill(convert(T, -Inf), nc)
     hi = fill(convert(T, Inf), nc)
     β = zeros(T, nc)
-    pcs = Vector{Union{Nothing, NTuple{2, NTuple{4, T}}}}(nothing, nc)
+    pcs = Vector{Union{Nothing, Vector{NTuple{4, T}}}}(nothing, nc)
     for m in eachindex(js)
         sg[m] == 2 && continue
         i = findfirst(==(js[m]), cs)
@@ -427,8 +427,17 @@ function _edge_kink_pieces(g, b, e, coords, m, σ, lo, hi, βe, ::Type{T}) where
     t = -x / σ
     up = (convert(T, t), hi, convert(T, (gs - r) * σ + βe), convert(T, (abs(x) - x) * r))
     dn = (lo, convert(T, t), convert(T, (gs + r) * σ + βe), convert(T, (abs(x) + x) * r))
-    return (up, dn)
+    _kink_gap(lo, t) && return [(lo, up[2:4]...)]
+    _kink_gap(t, hi) && return [(dn[1], hi, dn[3:4]...)]
+    return [up, dn]
 end
+
+# A piece [a, b] between a kink and a support edge that is at most this long (posterior SD)
+# is joined to the other piece, whose branch differs from its own there by at most 2(b - a)
+# times the slope 1/s. Far from the mode its length can round to 0, where the partials of the
+# log integral are NaN.
+const _KINK_GAP = 1.0e-12
+_kink_gap(a, b) = _laplace_value(b) - _laplace_value(a) <= _KINK_GAP
 
 # No active coordinate and every edge farther than `_EDGE_FAR_Z` standard deviations: the
 # one-sided term is exactly zero.
@@ -765,7 +774,8 @@ function _edge_pin(
             clamped = false
             for (i, j) in enumerate(free)
                 b_try[j] = clamp(b[j] + α * Δ[i], lo[j], hi[j])
-                (b[j] < μ[j] < b_try[j] || b_try[j] < μ[j] < b[j]) && (b_try[j] = μ[j])
+                # a step can also end on the location itself, one float below μ
+                (b[j] < μ[j] <= nextfloat(b_try[j]) || b_try[j] < μ[j] < b[j]) && (b_try[j] = μ[j])
                 clamped |= b_try[j] == lo[j] || b_try[j] == hi[j] || b_try[j] == μ[j]
                 pred += g[j] * (b_try[j] - b[j])
             end
@@ -920,6 +930,26 @@ function _re_kink_snap(
     r === nothing && return nothing
     r.logf >= logf_b - 1.0e-8 * (1 + abs(logf_b)) || return nothing
     return r
+end
+
+# The two steps after an interior solve that ended at b: the constrained mode on a support
+# edge, then the mode at the kink of a Laplace random effect (#595). `nothing`: b stays.
+function _edge_kink_finish(
+        cache::_LaplaceCache, bi::Int, dm::DataModel, info::REBatchInfo, θ_val,
+        const_cache::REConstantsCache, ll_cache::_LLCache, tctx, bounds, b, logf_b, g_norm,
+        grad_tol
+    )
+    isfinite(logf_b) || return nothing
+    r = nothing
+    if bounds !== nothing && (g_norm > grad_tol || _edge_reached(b, bounds))
+        r = _edge_pin_solved(
+            cache, bi, dm, info, θ_val, const_cache, ll_cache, tctx, bounds, b, logf_b, grad_tol
+        )
+    end
+    ll_cache.re_kink || return r
+    bk, fk = r === nothing ? (b, logf_b) : (r.b, r.logf)
+    k = _re_kink_snap(dm, info, θ_val, const_cache, ll_cache, tctx, bounds, bk, fk, grad_tol)
+    return k === nothing ? r : k
 end
 
 # Gradient norm of a stored mode over the coordinates that are not held on an edge by an

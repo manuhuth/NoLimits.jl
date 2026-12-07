@@ -2119,28 +2119,14 @@ function _laplace_compute_bstar_batch!(
         g0_norm = maximum(abs, g0)
         g_best_norm = isfinite(g0_norm) ? g0_norm : Inf
     end
-    # mode on a support edge of a bounded random effect (laplace_edge.jl)
-    pinned_here = false
-    if ebounds !== nothing && isfinite(best_f) &&
-            (g_best_norm > grad_tol || _edge_reached(b_best, ebounds))
-        pinned = _edge_pin_solved(
-            cache, bi, dm, info, θ_val, const_cache, ll_cache, tctx, ebounds, b_best,
-            best_f, grad_tol
-        )
-        if pinned !== nothing
-            b_best, best_f, g_best_norm, H_best = pinned.b, pinned.logf, pinned.g_norm, nothing
-            pinned_here = true
-        end
-    end
-    # mode at the kink of a Laplace random effect (laplace_edge.jl, #595), on every path
-    if isfinite(best_f) && ll_cache.re_kink
-        snapped = _re_kink_snap(
-            dm, info, θ_val, const_cache, ll_cache, tctx, ebounds, b_best, best_f, grad_tol
-        )
-        if snapped !== nothing
-            b_best, best_f, g_best_norm, H_best = snapped.b, snapped.logf, snapped.g_norm, nothing
-            pinned_here = true
-        end
+    # mode on a support edge or at a kink of a random effect (laplace_edge.jl)
+    pinned = _edge_kink_finish(
+        cache, bi, dm, info, θ_val, const_cache, ll_cache, tctx, ebounds, b_best, best_f,
+        g_best_norm, grad_tol
+    )
+    pinned_here = pinned !== nothing
+    if pinned !== nothing
+        b_best, best_f, g_best_norm, H_best = pinned.b, pinned.logf, pinned.g_norm, nothing
     end
     use_mcmc = mcmc_candidates !== nothing && size(mcmc_candidates, 2) > 0
     # The inner multistart fires on cold starts (no usable previous mode for this
@@ -2254,6 +2240,16 @@ function _laplace_compute_bstar_batch!(
                         g_try_norm = maximum(abs, g_try)
                     end
                     best_after_g_norm = isfinite(g_try_norm) ? g_try_norm : Inf
+                end
+            end
+            if best_after !== b_best
+                pinned = _edge_kink_finish(
+                    cache, bi, dm, info, θ_val, const_cache, ll_cache, tctx, ebounds,
+                    best_after, best_after_f, best_after_g_norm, grad_tol
+                )
+                if pinned !== nothing
+                    best_after, best_after_f = pinned.b, pinned.logf
+                    best_after_g_norm, best_after_H = pinned.g_norm, nothing
                 end
             end
             b_best = best_after

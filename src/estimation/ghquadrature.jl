@@ -473,6 +473,9 @@ function _ghq_kink_measure(
         gs = act[m] ? g[j] + r : (up ? r : -r)
         any(k -> k !== nothing && act[k], (l, u)) && (gs += g[j])   # on a support edge
         near(m) || return [(lo, hi, convert(T, up ? gs - r : gs + r))]
+        σ = sqrt(Σ0[j, j])
+        _kink_gap(lo / σ, -xk / σ) && return [(lo, hi, convert(T, gs - r))]
+        _kink_gap(-xk / σ, hi / σ) && return [(lo, hi, convert(T, gs + r))]
         return [(convert(T, -xk), hi, convert(T, gs - r)), (lo, convert(T, -xk), convert(T, gs + r))]
     end
     pieces = map(vec(collect(Iterators.product(sides...)))) do p
