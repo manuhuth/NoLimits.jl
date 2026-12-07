@@ -195,6 +195,25 @@ Base.eltype(::CompositeRE{T}) where {T} = T
 # build_re_measure_from_batch: handles Normal, MvNormal, and NormalizingPlanarFlow
 # ---------------------------------------------------------------------------
 
+# Base-to-marginal transport Q(Φ(z)). Normal marginals use the exact affine form;
+# the generic cdf/quantile roundtrip clamps u away from 0/1 so far quadrature nodes
+# (where Φ(z) rounds to exactly 1.0) map to finite values instead of ±Inf.
+@inline _marginal_transport(m::Distributions.Normal, z) = m.μ + m.σ * z
+@inline function _marginal_transport(m, z)
+    u = Distributions.cdf(Distributions.Normal(), z)
+    u = clamp(u, floatmin(Float64), prevfloat(1.0))
+    return Distributions.quantile(m, u)
+end
+
+# The random effect `dist` with the level info `info` has support ℝ^d.
+function _re_unbounded(dist, info)
+    marg = _re_marginals(dist)
+    line(d) = Distributions.minimum(d) == -Inf && Distributions.maximum(d) == Inf
+    marg === nothing || return all(line, marg)
+    dist isa Distributions.ContinuousUnivariateDistribution && return line(dist)
+    return dist isa Distributions.MvNormal || (dist isa Distributions.MvLogitNormal && _is_chart(info))
+end
+
 """
     build_re_measure_from_batch(batch_info, θ, const_cache, dm, ll_cache) -> AbstractREMeasure
 
@@ -237,25 +256,6 @@ own logpdf implementation (works for all standard Distributions.jl types).
 **ForwardDiff compatibility:** All segment types support Dual θ. `MvNormal` has the
 same `PDMat` caveat as `_lower_chol_from_cov`.
 """
-# Base-to-marginal transport Q(Φ(z)). Normal marginals use the exact affine form;
-# the generic cdf/quantile roundtrip clamps u away from 0/1 so far quadrature nodes
-# (where Φ(z) rounds to exactly 1.0) map to finite values instead of ±Inf.
-@inline _marginal_transport(m::Distributions.Normal, z) = m.μ + m.σ * z
-@inline function _marginal_transport(m, z)
-    u = Distributions.cdf(Distributions.Normal(), z)
-    u = clamp(u, floatmin(Float64), prevfloat(1.0))
-    return Distributions.quantile(m, u)
-end
-
-# The random effect `dist` with the level info `info` has support ℝ^d.
-function _re_unbounded(dist, info)
-    marg = _re_marginals(dist)
-    line(d) = Distributions.minimum(d) == -Inf && Distributions.maximum(d) == Inf
-    marg === nothing || return all(line, marg)
-    dist isa Distributions.ContinuousUnivariateDistribution && return line(dist)
-    return dist isa Distributions.MvNormal || (dist isa Distributions.MvLogitNormal && _is_chart(info))
-end
-
 function build_re_measure_from_batch(
         batch_info::REBatchInfo,
         θ::ComponentArray,
