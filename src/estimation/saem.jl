@@ -582,7 +582,10 @@ that `Laplace`/`FOCEI`/`GHQuadrature` maximize.
 - `sa_schedule_fn = nothing`: for `:custom`, a callable `(iter, opts) -> γ ∈ [0, 1]`.
 - `n_chains::Int = 1`: MCMC chains per batch and iteration; the draws of all chains enter
   the statistics. `auto_small_n_chains::Bool = true` raises `n_chains` so that
-  `n_batches * n_chains` reaches `small_n_chain_target::Int = 50`.
+  `n_batches * n_chains` reaches `small_n_chain_target::Int = 50`. Use more chains, for
+  example 5, when a random-effect SD is weakly identified and its start value may be too
+  small. A larger `maxiters` lets more fits converge, but such an SD is not reliably more
+  accurate.
 - `sa_anneal_targets = NamedTuple()`, `sa_anneal_schedule = :exponential`,
   `sa_anneal_iters = nothing` (resolves to `t0`, so `t0 = 0` gives no floor), `sa_anneal_alpha::Float64 = 0.95`: decaying
   lower floor on RE variance parameters, starting at `alpha` times the initial value. Empty
@@ -625,6 +628,8 @@ that `Laplace`/`FOCEI`/`GHQuadrature` maximize.
   an SA step of at most 0.1, also while γ = 1: resetting a full covariance to the moments of
   one draw per subject drove its correlation to the rank-1 boundary. A full covariance on the
   numeric M-step (`builtin_stats = :none`) has no such averaging; use `n_chains > 1` there.
+  For all other REs the step is at most `clamp(n / 1000, 0.3, 1)`, with `n` the number of RE
+  levels times chains, so that a weakly identified SD does not collapse.
 - `builtin_mean = :none`: `:glm` adds a numerical generalized-linear sub-step for the
   outcome fixed effects that are not residual, RE-covariance or RE-mean targets. `:none`
   leaves them to the closed-form or numeric M-step.
@@ -3136,6 +3141,10 @@ end
 # subject; that noise fed back through the posterior draws and drove the correlation to the
 # rank-1 boundary, which is absorbing (#441). A ~10-iteration memory removes it at no cost.
 const _SAEM_MVN_STATS_GAMMA_CAP = 0.1
+# The same feedback acts on a single ω: at γ = 1 and few draws `n` (levels × chains), log ω is a
+# noisy recursion with downward drift of order γ / n, which small values leave only slowly (#613).
+_saem_re_stats_gamma_cap(n::Real) = clamp(n / 1000, 0.3, 1.0)
+
 function _saem_builtin_smooth_re_stats(prev_re::NamedTuple, curr_re::NamedTuple, γ0::Real)
     keys_order = Symbol[collect(keys(prev_re))...]
     for re in keys(curr_re)
@@ -3147,7 +3156,8 @@ function _saem_builtin_smooth_re_stats(prev_re::NamedTuple, curr_re::NamedTuple,
             p = getfield(prev_re, re)
             c = getfield(curr_re, re)
             fam = hasproperty(c, :family) ? c.family : :normal
-            γ = fam === :mvnormal ? min(γ0, _SAEM_MVN_STATS_GAMMA_CAP) : γ0
+            cap = fam === :mvnormal ? _SAEM_MVN_STATS_GAMMA_CAP : _saem_re_stats_gamma_cap(c.n)
+            γ = min(γ0, cap)
             push!(
                 pairs,
                 re => (

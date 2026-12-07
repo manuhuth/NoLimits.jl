@@ -445,7 +445,16 @@ end
         fx_re_model(), DataFrame(ID = [1, 1, 1, 1], t = 1.0:4.0, y = [0.3, 0.9, 1.4, 0.7]);
         primary_id = :ID, time_col = :t
     )
-    r = fit_model(dm, NoLimits.SAEM(; maxiters = 60, progress = false, louis_draws = 30); rng = Xoshiro(5))
+    θ0 = copy(NoLimits.get_θ0_untransformed(NoLimits.get_fixed(NoLimits.get_model(dm))))
+    θ0.ω = 0.01
+    # about half of the seeds give an indefinite matrix: take the first one
+    fits = (
+        fit_model(
+                dm, NoLimits.SAEM(; maxiters = 60, progress = false, louis_draws = 30);
+                rng = Xoshiro(s), theta_0_untransformed = θ0
+            ) for s in 1:20
+    )
+    r = first(Iterators.filter(f -> NoLimits.get_notes(f).louis.status !== :ok, fits))
     @test NoLimits.get_notes(r).louis.status in (:indefinite, :ill_conditioned)
     @test_logs (:warn, r"Louis information unavailable") match_mode = :any compute_uq(r; method = :wald)
 end

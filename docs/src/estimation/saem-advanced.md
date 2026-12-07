@@ -23,8 +23,8 @@ res = fit_model(dm, SAEM(sampler=Turing.MH()))
 A lightweight Turing-free MH sampler that directly operates on the flat random-effects vector. Implements the first three kernels of the saemix R package:
 
 - **Kernel 1** (`n_kern1` steps): independent proposal from the current RE prior `p(η|θ)`. Acceptance uses only the likelihood ratio. Efficient when the posterior is close to the prior.
-- **Kernel 2** (`n_kern2` steps): per-level coordinate-wise random walk in the natural parameter space. Uses the full log-joint ratio and saemix's `domega2[:, 1]` adaptation rule.
-- **Kernel 3** (`n_kern3` steps): block random walk using the same iteration-dependent block-size schedule as saemix. Uses the full log-joint ratio and saemix's `domega2[:, nrs2]` adaptation rule.
+- **Kernel 2** (`n_kern2` steps): per-level coordinate-wise random walk in the natural parameter space. Uses the full log-joint ratio and saemix's `domega2[:, 1]` adaptation rule, per level and with a decreasing gain (see `stepsize_rw`).
+- **Kernel 3** (`n_kern3` steps): block random walk using the same iteration-dependent block-size schedule as saemix. Uses the full log-joint ratio and saemix's `domega2[:, nrs2]` adaptation rule, adapted as in kernel 2.
 
 Because `SaemixMH` bypasses Turing entirely it avoids interpreter and compilation overhead, making it significantly faster per iteration for large models.
 
@@ -41,7 +41,7 @@ Constructor keywords:
 - `n_kern2::Int = 2`: coordinate random-walk steps per E-step call.
 - `n_kern3::Int = 2`: block random-walk steps per E-step call, matching saemix default.
 - `proba_mcmc::Float64 = 0.4`: saemix acceptance-rate target.
-- `stepsize_rw::Float64 = 0.4`: saemix multiplicative adaptation step size.
+- `stepsize_rw::Float64 = 0.4`: initial gain of saemix's multiplicative adaptation of the proposal scales; `0` turns the adaptation off. saemix keeps one scale per random effect, adapted with a constant gain to the acceptance rate over all subjects. `SaemixMH` adapts the scales of every level separately, where a constant gain would bias the draws, so the gain decreases: it is `stepsize_rw * min(1, 20 / j)^0.7` at the `j`-th adaptation of a scale. The count continues across E-steps and starts anew when a chain is restarted (`warm_start = false`).
 - `rw_init::Float64 = 0.5`: saemix initial random-walk scale multiplier.
 - `cold_start_sweeps::Int = 50`: burn-in sweeps run and discarded each time an existing chain is replaced by a new one started from a prior draw, which happens at every E-step after the first with `warm_start = false`.
 

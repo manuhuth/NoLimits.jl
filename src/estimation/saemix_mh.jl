@@ -25,11 +25,12 @@ Implements the first three MCMC kernels used by the saemix R package:
 - **Kernel 2** (`n_kern2` steps): per-level coordinate-wise random-walk in the
   bijected (z) proposal space, with a log-Jacobian acceptance correction.
   Acceptance uses the full log-joint ratio. Proposal scales follow saemix's
-  `domega2[:, 1]` adaptation rule.
+  `domega2[:, 1]` adaptation rule, per level and with a decreasing gain (see `stepsize_rw`).
 
 - **Kernel 3** (`n_kern3` steps): block random-walk kernel with the same
   iteration-dependent block-size schedule as saemix. Proposal scales follow
-  saemix's `domega2[:, nrs2]` adaptation rule for the active block size.
+  saemix's `domega2[:, nrs2]` adaptation rule for the active block size, adapted as in
+  kernel 2.
 
 Like `AdaptiveNoLimitsMH()` and unlike Turing samplers (`MH()`, `NUTS()`), `SaemixMH` does
 **not** go through Turing.jl.  It operates directly on the flat b-vector using `_loglikelihood_individual`,
@@ -43,7 +44,12 @@ eliminating interpreter and compilation overhead.
   With all three counts 0 the chains never move (a warning is emitted), so SAEM/MCEM
   estimates stay at the initial random effects.
 - `proba_mcmc::Float64 = 0.4`: saemix acceptance-rate target.
-- `stepsize_rw::Float64 = 0.4`: saemix multiplicative adaptation step size.
+- `stepsize_rw::Float64 = 0.4`: initial gain of saemix's multiplicative adaptation of the
+  proposal scales; `0` turns the adaptation off. saemix keeps one scale per random effect,
+  adapted with a constant gain to the acceptance rate over all subjects. Here every level
+  adapts its own scales, where a constant gain would bias the draws, so the gain decreases:
+  it is `stepsize_rw * min(1, 20 / j)^0.7` at the `j`-th adaptation of a scale. The count
+  continues across E-steps and starts anew when a chain is restarted (`warm_start = false`).
 - `rw_init::Float64 = 0.5`: saemix initial RW scale multiplier.
 - `cold_start_sweeps::Int = 50`: burn-in sweeps run, and discarded, each time an existing
   chain is replaced by a new one started from a prior draw. This happens with
@@ -132,6 +138,7 @@ mutable struct _SaemixMHState
     level_plp::Vector{Float64}         # prior log-pdf per free level
     levels::Vector{_SaemixMHLevel}  # pre-built level metadata
     domega2::Vector{Matrix{Float64}} # per-level saemix RW scales, indexed by (dim, block_size)
+    n_adapt::Vector{Matrix{Int}}    # number of adaptations of each domega2 entry
     ll_scratch::Vector{Float64}     # per-proposal lls for multi-individual levels
     n_accept::Int
     n_total::Int
@@ -389,7 +396,7 @@ function _saemixmh_init_state(
     max_group = isempty(levels) ? 0 : maximum(length(lv.group_pos) for lv in levels)
     return _SaemixMHState(
         b, similar(b), indiv_ll, level_plp, levels,
-        domega2, Vector{Float64}(undef, max_group), 0, 0
+        domega2, [zeros(Int, size(m)) for m in domega2], Vector{Float64}(undef, max_group), 0, 0
     )
 end
 
@@ -487,6 +494,19 @@ function _saemixmh_kern1!(
             end
         end
     end
+    return
+end
+
+# saemix's update of one RW scale of level k, with a gain that decreases in the number of
+# adaptations of that scale. A constant gain makes the step depend on the recent path of the
+# same chain, which biases the draws (#612).
+function _saemixmh_adapt!(
+        state::_SaemixMHState, k::Int, coord::Int, col::Int, accept_rate, proba_mcmc, stepsize_rw
+    )
+    j = state.n_adapt[k][coord, col] += 1
+    gain = stepsize_rw * min(1.0, 20 / j)^0.7
+    scale = state.domega2[k][coord, col] * (1.0 + gain * (accept_rate - proba_mcmc))
+    state.domega2[k][coord, col] = max(scale, 1.0e-8)
     return
 end
 
@@ -589,8 +609,7 @@ function _saemixmh_kern2!(
         for d in 1:(lv.dim)
             nt2[d] == 0 && continue
             accept_rate = nbc2[d] / nt2[d]
-            domega2_k[d, 1] *= (1.0 + stepsize_rw * (accept_rate - proba_mcmc))
-            domega2_k[d, 1] = max(domega2_k[d, 1], 1.0e-8)
+            _saemixmh_adapt!(state, k, d, 1, accept_rate, proba_mcmc, stepsize_rw)
         end
     end
     return
@@ -711,8 +730,7 @@ function _saemixmh_kern3!(
         for coord in 1:d
             nt2[coord] == 0 && continue
             accept_rate = nbc2[coord] / nt2[coord]
-            domega2_k[coord, nrs2] *= (1.0 + stepsize_rw * (accept_rate - proba_mcmc))
-            domega2_k[coord, nrs2] = max(domega2_k[coord, nrs2], 1.0e-8)
+            _saemixmh_adapt!(state, k, coord, nrs2, accept_rate, proba_mcmc, stepsize_rw)
         end
     end
     return
