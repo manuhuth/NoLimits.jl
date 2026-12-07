@@ -683,7 +683,9 @@ This release changes the plotting API without deprecation paths:
 - `Laplace` and `FOCEI` find the empirical Bayes mode of a batch in which one random effect
   lies on an edge of its support and another at the location of its `Distributions.Laplace`
   distribution (#607). Before, the constrained solve could fail there, with wrong objective
-  values and gradients; results of such models change.
+  values and gradients (more than 2 nats for one individual in a test) and without a warning;
+  results of such models change. A mode found by the inner multistart is now also moved onto
+  a support edge or a kink next to it.
 
 - The convergence flag of `VI` also requires that the marginal means and standard
   deviations of the variational distribution are stationary over the last

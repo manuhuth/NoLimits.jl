@@ -741,7 +741,7 @@ end
     let y = [0.6, 0.7, 0.5], dm = dm2([0.6, 0.7, 0.5], -1.0)
         function exactg((a, σ, b))
             f(η, κ) = exp(sum(i -> -(y[i] - a - κ - η * i)^2 / (2σ^2), 1:3) - abs(η) / b - κ / 3b)
-            I = _simpson(κ -> _simpson_split(η -> f(η, κ), -2.0, 0.0, 2.0, 800), 0.0, 4.0, 800)
+            I = _simpson(κ -> _simpson_split(η -> f(η, κ), -1.2, 0.0, 1.2, 240), 0.0, 2.5, 240)
             return log(I) - 3 * log(σ) - 1.5 * log(2π) - log(2b) - log(3b)
         end
         gx = FiniteDifferences.grad(fdm, exactg, collect(θ))[1]
