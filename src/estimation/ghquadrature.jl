@@ -409,21 +409,6 @@ end
 # near the mode).
 const _GHQ_MAX_KINKS = 6
 
-# The mode of a batch with two or more Laplace coordinates, from the solve that holds
-# coordinates at their kinks: the interior solve can stop at a point where all are held and
-# the slope in one of them is too large for that. b_star itself when it is not improved.
-function _ghq_kink_mode(dm::DataModel, info::REBatchInfo, θf::ComponentArray, const_cache, ll_cache, b_star)
-    tctx = _safe_theta_ctx(dm, info, θf, ll_cache)
-    (tctx === nothing || length(b_star) != get_n_b(info)) && return b_star
-    kinks = _edge_kinks(dm, info, tctx)
-    (kinks === nothing || count(!isnan, kinks[1]) < 2) && return b_star
-    f = _LaplaceLogfBatch(dm, info, θf, const_cache, ll_cache, tctx)
-    b = Float64[_laplace_value(x) for x in b_star]
-    inf = fill(Inf, length(b))
-    r = _edge_pin(f, b, nothing, -inf, inf, 1.0e-6; kinks = kinks)
-    return (r === nothing || r.logf < f(b)) ? b_star : r.b
-end
-
 # The mode-centered rule split at the kinks of `Distributions.Laplace` random effects (#595),
 # truncated ones included (#607): for a batch whose mode `b_star` is held at the location μ of
 # such a coordinate, or within 8.3 posterior SD of it, one piece per side of each such kink
@@ -442,8 +427,6 @@ function _ghq_kink_measure(
         bb = _ghq_box_mode(dm, info, θf, const_cache, ll_cache, b_star)
         bb === nothing && return _ghq_kink_transport(dm, info, θu_re, const_cache, ll_cache, b_star)
         b_star = bb
-    else
-        b_star = _ghq_kink_mode(dm, info, θf, const_cache, ll_cache, b_star)
     end
     coords = _edge_coords(dm, info, θf, b_star, ll_cache)
     coords === nothing && return nothing

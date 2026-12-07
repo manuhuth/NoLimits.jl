@@ -704,6 +704,14 @@ This release changes the plotting API without deprecation paths:
   in sites). Batches with more than 6 coupled coordinates near their kinks are not split;
   with a held mode these warn and are marked as not converged.
 
+- The inner solve of `Laplace`, `FOCEI` and `GHQuadrature` releases a Laplace random effect
+  from its kink when the slopes on both sides have the same sign (#618). With individuals
+  nested in a site it could stop at a point that is not the mode, which gave wrong empirical
+  Bayes estimates and marginal likelihoods without a warning. `Laplace` and `FOCEI` now warn,
+  and mark the fit as not converged, when three or more correlated coordinates lie so close to
+  their kinks that the approximation is inaccurate. With Laplace random effects on two nested
+  levels the objective is still `-Inf`; the warning now names them and the reason.
+
 - `Laplace`, `FOCEI` and `GHQuadrature` fits, their developer-API functions,
   `get_marginal_likelihood` and the Laplace ranking of `Multistart` recognize the kinks of
   `truncated` and `MixtureModel` random effects with a `Distributions.Laplace` component

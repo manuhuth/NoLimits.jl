@@ -469,15 +469,23 @@ function _edge_full_rank(H::AbstractMatrix)
     return all(j -> C.U[j, j]^2 > tol, axes(P, 1))
 end
 
+# -H singular up to rounding, and not indefinite.
+function _edge_singular(H::AbstractMatrix)
+    P = -_scalar_value.(H)
+    all(isfinite, P) || return false
+    λ = eigvals(Symmetric(P))
+    return abs(first(λ)) <= 16 * length(λ) * eps(Float64) * last(λ)
+end
+
 function _edge_warn_singular(dm::DataModel, info::REBatchInfo, θ::ComponentArray, cache::_LLCache)
     tctx = _safe_theta_ctx(dm, info, _laplace_floatize(θ), cache)
     names = Symbol[]
     tctx === nothing || _edge_foreach_coord(dm, info, tctx.dists) do _, re, d
         l, h = _edge_support(d)
-        (isfinite(l) || isfinite(h)) && !(re in names) && push!(names, re)
+        (isfinite(l) || isfinite(h) || _split_kink(d) !== nothing) && !(re in names) && push!(names, re)
         return nothing
     end
-    @warn "Laplace/FOCEI: the curvature -H of the random effect(s) $(join(names, ", ")) is singular at the empirical Bayes mode (for example additive random effects with a log density linear on the support, such as Exponential), so the one-sided Laplace approximation at the support edge is undefined. The objective is -Inf there. Use GHQuadrature or an unbounded reparameterisation (e.g. a Normal random effect on the log scale)." maxlog = 1
+    @warn "Laplace/FOCEI: the curvature -H of the random effect(s) $(join(names, ", ")) is singular at the empirical Bayes mode (for example additive random effects with a log density linear on the support, such as Exponential, or linear on each side of a kink, such as `Distributions.Laplace`), so the Laplace approximation is undefined. The objective is -Inf there. Use GHQuadrature or a random effect with curvature (e.g. a Normal random effect, on the log scale for a positive one)." maxlog = 1
     return nothing
 end
 
@@ -537,7 +545,10 @@ function _edge_obj_term(
         hmode = hmode, tctx = tctx, hess_cache = hess_cache, use_cache = use_cache
     )
     # infeasible, not `nothing`: the block-arrow path factorizes the same matrix separately
-    logdet == Inf && return (logf = -infT, logdet = infT)
+    if logdet == Inf
+        _edge_singular(H) && _edge_warn_singular(dm, info, θ, cache)
+        return (logf = -infT, logdet = infT)
+    end
     C = cholesky(Symmetric(-H); check = false)
     C.info == 0 || return nothing
     if !_edge_full_rank(H)
@@ -898,37 +909,35 @@ function _edge_pin_solved(
     return r
 end
 
-# After the interior solve: a mode within `_RE_KINK_TOL` of the location of a Laplace random
-# effect is held there exactly and the other coordinates are re-solved (`_edge_pin` with
-# lo = hi = μ; edges of `bounds` as there). `nothing` when no coordinate is that close, the
-# solve fails or the result is worse.
+# After an interior solve that ended within `_RE_KINK_TOL` of the location of a Laplace random
+# effect, or missed the gradient tolerance (it can stall where a step crosses a kink): the mode
+# of the active-set solve from there, which releases a coordinate when the slopes on both sides
+# of its kink have one sign (`_edge_pin` with `kinks`; edges of `bounds` as there). `nothing`
+# without such a random effect, when the solve fails or the result is worse.
 function _re_kink_snap(
         dm::DataModel, info::REBatchInfo, θ_val, const_cache::REConstantsCache,
-        ll_cache::_LLCache, tctx, bounds, b, logf_b, grad_tol
+        ll_cache::_LLCache, tctx, bounds, b, logf_b, grad_tol, g_norm = 0.0
     )
     tctx === nothing && return nothing
     nb = length(b)
     nb == get_n_b(info) || return nothing
-    lo = bounds === nothing ? fill(-Inf, nb) : copy(bounds[1])
-    hi = bounds === nothing ? fill(Inf, nb) : copy(bounds[2])
-    hit = false
-    _edge_foreach_coord(dm, info, tctx.dists) do j, _, d
-        μ = _split_kink(d)
-        # a mode on a support edge next to the kink stays there
-        if μ !== nothing && _at_re_kink(b[j], μ) && _laplace_value(b[j]) != lo[j] && _laplace_value(b[j]) != hi[j]
-            lo[j] = hi[j] = μ
-            hit = true
-        end
-        return nothing
-    end
-    hit || return nothing
+    kinks = _edge_kinks(dm, info, tctx)
+    kinks === nothing && return nothing
+    lo = bounds === nothing ? fill(-Inf, nb) : bounds[1]
+    hi = bounds === nothing ? fill(Inf, nb) : bounds[2]
+    # a mode on a support edge next to the kink stays there
+    hit(j) = _at_re_kink(b[j], kinks[1][j]) && _laplace_value(b[j]) != lo[j] && _laplace_value(b[j]) != hi[j]
+    (g_norm > grad_tol || any(hit, 1:nb)) || return nothing
     f = _LaplaceLogfBatch(dm, info, θ_val, const_cache, ll_cache, tctx)
     r = _edge_pin(
-        f, b, nothing, lo, hi, Float64(grad_tol);
-        gnorm = _EdgeKinkNorm(dm, info, θ_val, const_cache, ll_cache)
+        f, b, nothing, lo, hi, Float64(grad_tol); maxiters = max(50, 2 * nb),
+        gnorm = _EdgeKinkNorm(dm, info, θ_val, const_cache, ll_cache), kinks = kinks
     )
     r === nothing && return nothing
     r.logf >= logf_b - 1.0e-8 * (1 + abs(logf_b)) || return nothing
+    for j in 1:nb   # stored at the location itself
+        r.b[j] == kinks[1][j] && (r.b[j] = prevfloat(r.b[j]))
+    end
     return r
 end
 
@@ -947,19 +956,20 @@ function _edge_kink_finish(
         )
     end
     ll_cache.re_kink || return r
-    bk, fk = r === nothing ? (b, logf_b) : (r.b, r.logf)
-    k = _re_kink_snap(dm, info, θ_val, const_cache, ll_cache, tctx, bounds, bk, fk, grad_tol)
+    bk, fk, gk = r === nothing ? (b, logf_b, g_norm) : (r.b, r.logf, r.g_norm)
+    k = _re_kink_snap(dm, info, θ_val, const_cache, ll_cache, tctx, bounds, bk, fk, grad_tol, gk)
     return k === nothing ? r : k
 end
 
 # Gradient norm of a stored mode over the coordinates that are not held on an edge by an
-# outward slope (`coords`: `_edge_coords` at the mode, or nothing).
+# outward slope (`coords`: `_edge_coords` at the mode, or nothing). `_re_kink_project` has set
+# the slope of a coordinate held at a kink to 0.
 function _edge_projected_norm(g, coords)
     coords === nothing && return maximum(abs, g)
     js, sg, act = coords
     gn = zero(eltype(g))
     for j in eachindex(g)
-        held = any(m -> js[m] == j && act[m] && (sg[m] == 0 || sg[m] * g[j] > 0), eachindex(js))
+        held = any(m -> js[m] == j && act[m] && sg[m] * g[j] > 0, eachindex(js))
         held || (gn = max(gn, abs(g[j])))
     end
     return gn

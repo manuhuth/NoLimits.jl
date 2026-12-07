@@ -389,10 +389,19 @@ expansion of each branch of the log density over its own half-line.
 - The value is the exact marginal, for any scale, when the rest of the log joint density is
   quadratic in the random effects and at most two coordinates of the batch contribute. It is
   continuous when a mode moves onto or off the kink.
-- The inner solve holds a coordinate at μ when its mode is within `1e-6` (relative to
-  `max(1, |μ|)`) of μ and this does not lower the log joint density. In the outer gradient,
-  a held coordinate moves with μ; the other coordinates move by the implicit function
-  theorem restricted to them.
+- The value is not accurate for three or more correlated contributing coordinates, for
+  example the individuals nested in a site: the sum of one-dimensional terms was between 0.1
+  and 11 too low per site in tests with 3 to 12 individuals. The sum of the differences
+  between the exact two-dimensional terms of all pairs of coordinates and their
+  one-dimensional terms serves as an error estimate. When it exceeds 0.01, the fit warns and is
+  marked as not converged. [`GHQuadrature`](ghquadrature.md) takes the correlation into
+  account.
+- With Laplace random effects on two nested levels `P` is singular, because their log
+  densities have no curvature. The objective is `-Inf` and a warning names the random
+  effects.
+- The inner solve holds a coordinate at μ while the slopes on the two sides of μ have
+  opposite signs, and releases it otherwise. In the outer gradient, a held coordinate moves
+  with μ; the other coordinates move by the implicit function theorem restricted to them.
 - After a fit with modes held at the kink, an `@info` message gives the number of batches
   concerned; the fit is not marked as not converged for this reason.
 - `truncated(Distributions.Laplace(μ, s), l, u)` with μ between `l` and `u` is treated in

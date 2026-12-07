@@ -4224,14 +4224,12 @@ function _laplace_accepted_multistart_batch!(
         sol === nothing && continue
         b_new = collect(Float64, sol.u)
         f = logf(b_new)
-        # a run that ends at a support edge is held there, as in the inner solve (#525)
-        if ebounds !== nothing && isfinite(f)
-            pinned = _edge_pin_solved(
-                cache, bi, dm, info, θ_val, const_cache, ll_cache, tctx, ebounds, b_new, f,
-                inner.grad_tol
-            )
-            pinned === nothing || ((b_new, f) = (pinned.b, pinned.logf))
-        end
+        # a run that ends at a support edge or a kink is held there, as in the inner solve (#525)
+        pinned = _edge_kink_finish(
+            cache, bi, dm, info, θ_val, const_cache, ll_cache, tctx, ebounds, b_new, f, Inf,
+            inner.grad_tol
+        )
+        pinned === nothing || ((b_new, f) = (pinned.b, pinned.logf))
         # A rounding-level gain is the same mode, not a changed one (#426).
         if isfinite(f) && (!isfinite(best_f) || f > best_f + max(1.0e-8, 1.0e-10 * abs(best_f)))
             best_b, best_f = b_new, f

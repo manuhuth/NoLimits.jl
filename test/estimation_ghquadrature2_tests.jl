@@ -650,6 +650,39 @@ end
     end
 end
 
+@testset "Laplace with nested Laplace random effects (#618)" begin
+    # log p(y, b) is concave: the mode is the point where the slope of the likelihood in η_i is
+    # within ±1/b for η_i = 0 and sign(η_i)/b otherwise, and the slope in u is 0
+    ys = [[2.1, 2.2, 2.2], [1.1, 1.1, 1.5], [1.6, 1.0, 0.9], [0.6, 0.9, 0.7], [0.4, 0.8, 0.4], [1.1, 1.4, 0.7]]
+    θ = ComponentArray(a = 1.0, σ = 0.3, b = 0.05, o = 0.5)
+    dm = _ghq_site_dm(ys, 0.0)
+    e = [empirical_bayes(dm, θ, i) for i in eachindex(ys)]
+    sl = [sum(y .- θ.a .- r.u .- r.η) / θ.σ^2 for (y, r) in zip(ys, e)]
+    @test count(r -> r.η == 0, e) == 5   # individual 1 was held at 0, too (slope 34 > 1/b)
+    @test all(r.η == 0 ? abs(x) <= 1 / θ.b : isapprox(x, sign(r.η) / θ.b; atol = 1.0e-6) for (x, r) in zip(sl, e))
+    @test sum(sl) ≈ e[1].u / θ.o^2 atol = 1.0e-6
+    # the check of stored modes rejects a kink coordinate whose slope does not hold it
+    @test NoLimits._edge_projected_norm([12.0, 0.0], ([1, 2], [0, 0], [true, true])) == 12.0
+
+    # exact for one or two coordinates near their kinks; the sum of one-dimensional terms for
+    # more of them warns
+    ex(n) = v -> _ghq_site_exact(ys[1:n], 0.0, v)
+    for n in (1, 2)
+        d = _ghq_site_dm(ys[1:n], 0.0)
+        @test (@test_logs min_level = Base.CoreLogging.Warn laplace_marginal(d, θ)) ≈ ex(n)(collect(θ)) atol = 1.0e-6
+        for m in (NoLimits.Laplace(), NoLimits.FOCEI())
+            v, g = NoLimits.objective_and_gradient(m, d, θ)
+            @test v ≈ ex(n)(collect(θ)) atol = 1.0e-6
+            @test collect(g) ≈ ForwardDiff.gradient(ex(n), collect(θ)) rtol = 1.0e-6
+        end
+    end
+    v = @test_logs (:warn, r"three or more correlated") min_level = Base.CoreLogging.Warn laplace_marginal(dm, θ)
+    @test -5 < v - ex(6)(collect(θ)) < -1   # +22 at the wrong mode
+    @test ghq_marginal(dm, θ; level = 3) ≈ ex(6)(collect(θ)) atol = 0.03
+    # Laplace effects on both levels: -H is singular, the message names them
+    @test (@test_logs (:warn, r"effect\(s\) u, η is singular") match_mode = :any laplace_marginal(_ghq_site_dm(ys[1:2], 1.0), θ)) == -Inf
+end
+
 @testset "kinks of truncated and mixture random effects (#607)" begin
     L = Distributions.Laplace(0.2, 0.3)
     mix = MixtureModel([L, Normal(0.0, 1.0), Distributions.Laplace(1.0, 0.5)], [0.5, 0.2, 0.3])

@@ -464,7 +464,7 @@ const _RE_KINK_NEAR = 0.01
 _re_kink_excess(z, δ) = erfc(z / sqrt(2)) / 2 - exp(δ * z + _edge_logint(z, Inf, -δ))
 
 # The mode b of the batch lies at or near a kink that the Laplace value, or with `ghq` the
-# quadrature rule, does not split.
+# quadrature rule, does not split or not accurately enough.
 function _re_kink_unsplit(
         dm::DataModel, info::REBatchInfo, θ::ComponentArray, b,
         const_cache::REConstantsCache, cache::_LLCache; ghq::Bool
@@ -487,6 +487,7 @@ function _re_kink_unsplit(
         # rule can still be off by 0.1 or more
         (mk === nothing || _kink_edge_partner(mk, dm, info, θf, b, cache)) || filter!(k -> !k.split, ks)
     else
+        _kink_sum_error(dm, info, θf, b, const_cache, cache) > _RE_KINK_NEAR && return true
         filter!(k -> !k.split, ks)
     end
     isempty(ks) && return false
@@ -501,6 +502,32 @@ function _re_kink_unsplit(
         σ = sqrt(Σ[k.j, k.j])
         _re_kink_excess(abs(bf[k.j] - k.μ) / σ, k.drop * σ) > _RE_KINK_NEAR
     end
+end
+
+# Error estimate for the sum of one-dimensional terms that `_edge_corr_chol` takes for three or
+# more contributing coordinates: the sum over their pairs of |exact two-dimensional term - sum of
+# the two one-dimensional ones|. Zero for uncorrelated coordinates and for one or two.
+function _kink_sum_error(
+        dm::DataModel, info::REBatchInfo, θ::ComponentArray, b,
+        const_cache::REConstantsCache, cache::_LLCache
+    )
+    coords = _edge_coords(dm, info, θ, b, cache)
+    (coords === nothing || length(unique(coords[1])) < 3) && return 0.0
+    e = _edge_values(dm, info, θ, cache, coords)
+    bs = _edge_snap(Float64[_laplace_value(x) for x in b], coords, e)
+    H = _laplace_hessian_b(dm, info, θ, bs, const_cache, cache, nothing, 1)
+    _edge_full_rank(H) || return 0.0   # -Inf, reported by `_edge_warn_singular`
+    C = cholesky(Symmetric(-H))
+    g = _logfb_gradient(_LaplaceLogfBatch(dm, info, θ, const_cache, cache), bs)
+    function term(js...)
+        s = findall(in(js), coords[1])
+        return _edge_corr_chol(g, C, bs, e[s], map(v -> v[s], coords), Float64)
+    end
+    js = unique(coords[1])
+    t = Dict(j => term(j) for j in js)
+    filter!(j -> t[j] != 0, js)   # exactly 0 beyond 8.3 SD
+    length(js) < 3 && return 0.0
+    return sum(abs(term(i, k) - t[i] - t[k]) for (n, i) in enumerate(js) for k in js[(n + 1):end])
 end
 
 function _kink_edge_partner(mk, dm, info, θ, b, cache)
@@ -538,7 +565,10 @@ function _warn_re_kink(label::AbstractString, n::Integer; ghq::Bool, fit::Bool =
     what = ghq ? "quadrature rule" : "Laplace approximation"
     mix = "a mixture distribution with several levels, or a level fixed by `constants_re`, in the batch"
     why = ghq ? "$(mix), more than $(_GHQ_MAX_KINKS) coupled Laplace random-effect coordinates, or a mode at which the rest of the log joint density is not concave" : mix
-    edge = ghq ? ", or it is split but not accurate enough (next to a random effect whose density is positive on the edge of its support)" : ""
+    edge = ", or it is split but not accurate enough ($(
+        ghq ? "next to a random effect whose density is positive on the edge of its support" :
+            "three or more correlated random-effect coordinates near a kink or a support edge, e.g. individuals nested in a site, for which one-dimensional terms are added up; GHQuadrature takes their correlation into account"
+    ))"
     @warn "$(label): the empirical Bayes modes of $(_re_kink_batches(n)) lie at or near the location of a `Distributions.Laplace` random-effect distribution or component, where the log density has a kink, and the $(what) is not split there ($(why))$(edge). A mode-centered $(what) that is not split does not hold at a kink: its value can exceed the marginal likelihood by an amount that grows without bound as the Laplace scale goes to 0. SAEM, MCEM and MCMC do not use this approximation.$(fit ? " The fit is marked as not converged." : "")"
     return true
 end

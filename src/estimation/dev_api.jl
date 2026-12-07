@@ -605,7 +605,9 @@ At a mode at (or within 8.3 posterior SD of) the location of a `Distributions.La
 effect (also a truncated one), where its log density has a kink, the integral is split there
 into one piece per side, as in the `Laplace` objective (see the Laplace documentation). A
 mixture distribution with such a component is integrated by component when the batch has one
-free level of it; otherwise a mode at or near its kink gives a warning.
+free level of it; otherwise a mode at or near its kink gives a warning. Three or more correlated
+coordinates near their kinks (individuals nested in a site) give a warning, too, because the
+value is inaccurate there.
 For a model without random effects the population forms (here, in [`ghq_marginal`](@ref),
 [`laplace_marginal_gradient`](@ref) and `objective_and_gradient`) return the exact
 `log p(y | θ)`, the log-likelihood, and its gradient.
