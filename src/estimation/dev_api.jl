@@ -438,7 +438,7 @@ function _dev_chart(fname::Symbol, dm::DataModel, batch::REBatchInfo, b_star)
 end
 
 # A caller's mode: a coordinate on a support edge of finite RE density, up to rounding, moves
-# to the value the one-sided term expects (`_edge_inside`); outside the support it throws (#589).
+# to the value the one-sided term expects (`_edge_held`); outside the support it throws (#589).
 function _dev_edge_mode(fname::Symbol, dm::DataModel, batch::REBatchInfo, θ::ComponentArray, b, cache)
     (get_n_b(batch) > 0 && cache.re_support) || return b
     tctx = _safe_theta_ctx(dm, batch, _laplace_floatize(θ), cache)
@@ -454,7 +454,7 @@ function _dev_edge_mode(fname::Symbol, dm::DataModel, batch::REBatchInfo, θ::Co
                 ArgumentError("$(fname): the value $(v) of the random effect $(re) is outside the support $(sup) of its distribution."),
             )
             abs(v - e) <= tol && _edge_density_finite(d, e) &&
-                (bs[j] = (bs[j] - v) + _edge_inside(e, s))
+                (bs[j] = (bs[j] - v) + _edge_held(d, e, s))
         end
         return nothing
     end
@@ -598,9 +598,9 @@ with `d + 1` components enters through its `d` additive-log-ratio coordinates (`
 marginal use [`laplace_marginal_gradient`](@ref) (the Laplace fit's analytic envelope +
 trace-estimator gradient); naive AD through the recomputed mode is not supported.
 At a mode at (or within 8.3 posterior SD of) the location of a `Distributions.Laplace` random
-effect, where its log density has a kink, the integral is split there into one half-line per
-side, as in the `Laplace` objective (see the Laplace documentation). It is not split at the
-kink of a truncated or mixture distribution; a mode at or near one gives a warning.
+effect (also a truncated one), where its log density has a kink, the integral is split there
+into one piece per side, as in the `Laplace` objective (see the Laplace documentation). It is
+not split at the kink of a mixture distribution; a mode at or near one gives a warning.
 For a model without random effects the population forms (here, in [`ghq_marginal`](@ref),
 [`laplace_marginal_gradient`](@ref) and `objective_and_gradient`) return the exact
 `log p(y | θ)`, the log-likelihood, and its gradient.
@@ -898,9 +898,9 @@ per-batch level `GHQuadrature(level = :auto)` starts from). The `ForwardDiff` gr
 differentiates the mode and
 curvature as well, so it is the gradient of this value. Batches of weight 0 are skipped.
 A mode at (or within 8.3 posterior SD of) the location of a `Distributions.Laplace` random
-effect, where its log density has a kink, gets the rule split there into one half-line per
-side (see the GHQuadrature documentation). Batches with more than 6 Laplace random-effect
-coordinates or with a bounded random effect, and the kinks of truncated and mixture
+effect (also a truncated one), where its log density has a kink, gets the rule split there
+into one piece per side (see the GHQuadrature documentation). Batches with more than 6 Laplace
+random-effect coordinates or with another bounded random effect, and the kinks of mixture
 distributions, keep the unsplit rule, with a warning for a mode at or near a kink.
 """
 function ghq_marginal(

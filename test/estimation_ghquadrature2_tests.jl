@@ -183,7 +183,8 @@ const _GHQ_LAPL_MODEL = @Model begin
 end
 
 # The same model with a constructor name that does not show the distribution: x.c = 0 Normal,
-# 1 Laplace, 2 truncated Laplace, 3 mixture with a Laplace component.
+# 1 Laplace, 2 truncated Laplace, 3 mixture with a Laplace component. The location x.m * a and
+# the truncation points x.lo * a, x.hi * a move with a.
 const _GHQ_LAPL_IFELSE_MODEL = @Model begin
     @fixedEffects begin
         a = RealNumber(1.0)
@@ -192,21 +193,49 @@ const _GHQ_LAPL_IFELSE_MODEL = @Model begin
     end
     @covariates begin
         t = Covariate()
-        x = ConstantCovariateVector([:c]; constant_on = :ID)
+        x = ConstantCovariateVector([:c, :m, :lo, :hi]; constant_on = :ID)
     end
     @randomEffects begin
         η = RandomEffect(
             ifelse(
-                x.c > 2.5, MixtureModel([Distributions.Laplace(0.0, b), Normal(0.0, 1.0)], [0.7, 0.3]),
+                x.c > 2.5, MixtureModel([Distributions.Laplace(x.m * a, b), Normal(0.0, 1.0)], [0.7, 0.3]),
                 ifelse(
-                    x.c > 1.5, truncated(Distributions.Laplace(0.0, b), -0.5, 2.0),
-                    ifelse(x.c > 0.5, Distributions.Laplace(0.0, b), Normal(0.0, b))
+                    x.c > 1.5, truncated(Distributions.Laplace(x.m * a, b), x.lo * a, x.hi * a),
+                    ifelse(x.c > 0.5, Distributions.Laplace(x.m * a, b), Normal(0.0, b))
                 )
             ); column = :ID
         )
     end
     @formulas begin
         y ~ Normal(a + η, σ)
+    end
+end
+_ghq_ifelse_dm(df, c; m = 0.0, lo = -0.5, hi = 2.0) = DataModel(
+    _GHQ_LAPL_IFELSE_MODEL, insertcols(df, :c => c, :m => m, :lo => lo, :hi => hi);
+    primary_id = :ID, time_col = :t
+)
+
+# Two random effects: a truncated Laplace slope with a truncated Laplace (x.c = 0) or a
+# LogNormal (x.c = 1) intercept.
+const _GHQ_LAPL2_MODEL = @Model begin
+    @fixedEffects begin
+        a = RealNumber(1.0)
+        σ = RealNumber(0.5, scale = :log)
+        b = RealNumber(0.1, scale = :log)
+    end
+    @covariates begin
+        t = Covariate()
+        x = ConstantCovariateVector([:c]; constant_on = :ID)
+    end
+    @randomEffects begin
+        η = RandomEffect(truncated(Distributions.Laplace(0.0, b), -0.4, 0.9); column = :ID)
+        κ = RandomEffect(
+            ifelse(x.c > 0.5, LogNormal(0.0, 0.3), truncated(Distributions.Laplace(0.0, b), -1.0, 2.0));
+            column = :ID
+        )
+    end
+    @formulas begin
+        y ~ Normal(a + κ + η * t, σ)
     end
 end
 
@@ -513,8 +542,7 @@ end
         @test !warned(first(Test.collect_test_logs(() -> get_marginal_likelihood(res; level = 2))))
     end
     # A Laplace random effect behind `ifelse` gives the values of the direct model.
-    df_c = insertcols(NoLimits.get_df(dm), :c => 1.0)
-    dm_c = DataModel(_GHQ_LAPL_IFELSE_MODEL, df_c; primary_id = :ID, time_col = :t)
+    dm_c = _ghq_ifelse_dm(NoLimits.get_df(dm), 1.0)
     @test NoLimits._re_kink_possible(dm_c) && NoLimits._edge_possible(dm_c)
     # The `:ebe` screen of Multistart takes the batch score for both (#550).
     @test !NoLimits._ebe_screen_per_individual(dm) && !NoLimits._ebe_screen_per_individual(dm_c)
@@ -562,30 +590,145 @@ end
         NoLimits.Laplace(; optim_kwargs = (maxiters = 2,)), NoLimits.FOCEI(; optim_kwargs = (maxiters = 2,)),
         NoLimits.GHQuadrature(level = 3; optim_kwargs = (maxiters = 2,)),
     )
-    for c in (2.0, 3.0)
-        dm = DataModel(_GHQ_LAPL_IFELSE_MODEL, insertcols(base, :c => c); primary_id = :ID, time_col = :t)
-        # one warning per call, also with the finite-difference Hessian
-        @test_logs (:warn, unsplit) min_level = Base.CoreLogging.Warn laplace_marginal(dm, θs)
-        @test_logs (:warn, unsplit) min_level = Base.CoreLogging.Warn laplace_marginal_gradient(dm, θs)
-        @test_logs (:warn, unsplit) min_level = Base.CoreLogging.Warn ghq_marginal(dm, θs)
-        @test_logs (:warn, unsplit) min_level = Base.CoreLogging.Warn NoLimits.objective_and_gradient(
-            NoLimits.Laplace(), dm, θs; hessian = true
-        )
-        for m in methods
-            @test_logs (:warn, unsplit) min_level = Base.CoreLogging.Warn NoLimits.objective_and_gradient(m, dm, θs)
-            logs, res = Test.collect_test_logs(() -> fit_model(dm, m; theta_0_untransformed = θs))
-            @test count(l -> occursin(unsplit, string(l.message)), logs) == 1
-            # held modes count as converged in the EBE gradient check
-            @test !any(l -> occursin("EBE gradient tolerance", string(l.message)), logs)
-            @test NoLimits.get_converged(res) === false
-        end
+    dm3 = _ghq_ifelse_dm(base, 3.0)
+    # one warning per call, also with the finite-difference Hessian
+    @test_logs (:warn, unsplit) min_level = Base.CoreLogging.Warn laplace_marginal(dm3, θs)
+    @test_logs (:warn, unsplit) min_level = Base.CoreLogging.Warn laplace_marginal_gradient(dm3, θs)
+    @test_logs (:warn, unsplit) min_level = Base.CoreLogging.Warn ghq_marginal(dm3, θs)
+    @test_logs (:warn, unsplit) min_level = Base.CoreLogging.Warn NoLimits.objective_and_gradient(
+        NoLimits.Laplace(), dm3, θs; hessian = true
+    )
+    for m in methods
+        @test_logs (:warn, unsplit) min_level = Base.CoreLogging.Warn NoLimits.objective_and_gradient(m, dm3, θs)
+        logs, res = Test.collect_test_logs(() -> fit_model(dm3, m; theta_0_untransformed = θs))
+        @test count(l -> occursin(unsplit, string(l.message)), logs) == 1
+        # held modes count as converged in the EBE gradient check
+        @test !any(l -> occursin("EBE gradient tolerance", string(l.message)), logs)
+        @test NoLimits.get_converged(res) === false
     end
     # a kink far from every mode, or of a negligible slope drop, is not reported
-    dm3 = DataModel(_GHQ_LAPL_IFELSE_MODEL, insertcols(base, :c => 3.0); primary_id = :ID, time_col = :t)
-    for θ in (ComponentArray(a = -5.0, σ = 0.2, b = 0.5), ComponentArray(a = 1.0, σ = 0.2, b = 500.0))
+    for θ in (ComponentArray(a = 5.0, σ = 0.2, b = 0.5), ComponentArray(a = 1.0, σ = 0.2, b = 500.0))
         @test_logs min_level = Base.CoreLogging.Warn laplace_marginal(dm3, θ)
         @test_logs min_level = Base.CoreLogging.Warn ghq_marginal(dm3, θ)
     end
+end
+
+_simpson(f, lo, hi, n) =
+    (hi - lo) / (3n) * sum(i -> (i in (0, n) ? 1 : isodd(i) ? 4 : 2) * f(lo + i * (hi - lo) / n), 0:n)
+_simpson_split(f, lo, μ, hi, n) = _simpson(f, lo, μ, n) + _simpson(f, μ, hi, n)
+
+@testset "the integral is split at the kink of a truncated Laplace random effect (#607)" begin
+    # nodes of the two-sided truncated normal: ∫_lo^w q = Φ(z) ∫_lo^hi q, w inside, finite partials
+    for (β, lo, hi) in ((0.0, -1.0, 2.0), (-30.0, 0.0, 1.5), (40.0, -3.0, 0.1), (2.0, 1.0, 1.0 + 1.0e-9)), z in (-9.0, -1.0, 0.0, 2.5, 9.0)
+        w, lq = NoLimits._tn_map(β, lo, hi, z)
+        @test lo <= w <= hi
+        lZ = NoLimits._edge_logint(lo, hi, β)
+        @test lq ≈ β * w - w^2 / 2 - log(2π) / 2 - lZ rtol = 1.0e-10 atol = 1.0e-10
+        hi - lo > 0.1 && abs(z) < 5 &&
+            @test NoLimits._edge_logint(lo, w, β) - lZ ≈ logcdf(Normal(), z) rtol = 1.0e-9 atol = 1.0e-11
+        fz(v) = collect(NoLimits._tn_map(v[1], v[2], v[3], z))
+        J = ForwardDiff.jacobian(fz, [β, lo, hi])
+        @test all(isfinite, J)
+        hi - lo > 0.1 && abs(z) < 5 &&
+            @test J ≈ FiniteDifferences.jacobian(central_fdm(5, 1; max_range = 1.0e-3), fz, [β, lo, hi])[1] rtol = 1.0e-6
+    end
+    spec = only(c.fit for c in _GHQ_RE_FAMILY_CASES if c.label == "Laplace")
+    base = NoLimits.get_df(_ghq_family_dm(_GHQ_LAPL_MODEL, spec))
+    function exact(v, m0, lo0, hi0)
+        a, σ, b = v
+        m, lo, hi = m0 * a, lo0 * a, hi0 * a
+        d = truncated(Distributions.Laplace(m, b), lo, hi)
+        return sum(groupby(base, :ID)) do g
+            f(η) = exp(sum(y -> logpdf(Normal(a + η, σ), y), g.y) - abs(η - m) / b)
+            log(_simpson_split(f, lo, m, hi, 4000)) - log(2b) - log(cdf(d.untruncated, hi) - cdf(d.untruncated, lo))
+        end
+    end
+    methods = (NoLimits.Laplace(), NoLimits.FOCEI(), NoLimits.GHQuadrature(level = 1), NoLimits.GHQuadrature(level = 4))
+    θ = ComponentArray(a = 1.0, σ = 0.2, b = 0.05)
+    fdm = central_fdm(5, 1; max_range = 1.0e-3)
+    states = Set{Int}()
+    # kink inside, next to either truncation point, and modes on the truncation points
+    for (m, lo, hi) in ((0.0, -0.5, 2.0), (0.02, 0.02 - 1.0e-7, 0.6), (0.02, -0.2, 0.02 + 1.0e-12), (0.0, -0.05, 0.04))
+        dm = _ghq_ifelse_dm(base, 2.0; m, lo, hi)
+        ex(v) = exact(v, m, lo, hi)
+        gx = FiniteDifferences.grad(fdm, ex, collect(θ))[1]
+        for me in methods
+            v, g = @test_logs min_level = Base.CoreLogging.Warn NoLimits.objective_and_gradient(me, dm, θ)
+            @test v ≈ ex(θ) rtol = 1.0e-7
+            @test collect(g) ≈ gx rtol = 1.0e-6
+        end
+        _, infos, _ = NoLimits.build_re_batch_infos(dm, NamedTuple())
+        cache = NoLimits.build_likelihood_cache(dm)
+        for (info, b) in zip(infos, empirical_bayes(dm, θ))
+            _, sg, act = NoLimits._edge_coords(dm, info, θ, b, cache)
+            union!(states, sg[act])
+        end
+    end
+    @test states == Set((-1, 0, 1))
+    # truncation points on the kink up to rounding: no kink inside, the mode held on the edge
+    μ = 0.1
+    for (lo, hi) in ((μ, 2.0), (prevfloat(μ), 2.0), (-0.5, μ), (-0.5, nextfloat(μ)), (-0.5, nextfloat(μ, 2)))
+        d = truncated(Distributions.Laplace(μ, 0.05), lo, hi)
+        @test NoLimits._split_kink(d) === nothing && isempty(NoLimits._re_kinks(d))
+        @test NoLimits._edge_held(d, lo, -1) > lo && NoLimits._edge_held(d, hi, 1) < hi
+        dm = _ghq_ifelse_dm(base, 2.0; m = μ, lo, hi)
+        for me in methods[1:2]
+            v, g = @test_logs min_level = Base.CoreLogging.Warn NoLimits.objective_and_gradient(me, dm, θ)
+            @test v ≈ exact(θ, μ, lo, hi) rtol = 1.0e-7
+            # the exact marginal has the same limit with the truncation point on the kink
+            lo1, hi1 = lo > 0 ? μ : lo, hi < 1 ? μ : hi
+            @test collect(g) ≈ FiniteDifferences.grad(fdm, w -> exact(w, μ, lo1, hi1), collect(θ))[1] rtol = 1.0e-6
+        end
+    end
+    # fits with held modes: a note, no warning, and the maximum of the exact marginal
+    dm = _ghq_ifelse_dm(base, 2.0)
+    for me in (NoLimits.Laplace(), NoLimits.GHQuadrature(level = 3))
+        logs, res = Test.collect_test_logs(() -> fit_model(dm, me; theta_0_untransformed = θ, constants = (; b = 0.05)))
+        @test any(l -> l.level == Base.CoreLogging.Info && occursin("lie at the location", string(l.message)), logs)
+        @test !any(l -> l.level == Base.CoreLogging.Warn && occursin("kink", string(l.message)), logs)
+        @test NoLimits.get_converged(res) === true
+        θ̂ = NoLimits.get_params(res; scale = :untransformed)
+        @test NoLimits.get_objective(res) ≈ -exact(θ̂, 0.0, -0.5, 2.0) rtol = 1.0e-7
+        @test all(abs.(FiniteDifferences.grad(fdm, v -> exact([v; 0.05], 0.0, -0.5, 2.0), [θ̂.a, θ̂.σ])[1]) .< 1.0e-3)
+        @test get_marginal_likelihood(res; level = 3) ≈ -NoLimits.get_objective(res) rtol = 1.0e-7
+    end
+end
+
+@testset "truncated Laplace random effects next to a second one (#607)" begin
+    dm2(y, c) = DataModel(
+        _GHQ_LAPL2_MODEL, DataFrame(ID = "s1", t = [1.0, 2.0, 3.0], y = y, c = c); primary_id = :ID, time_col = :t
+    )
+    θ = ComponentArray(a = 1.0, σ = 0.5, b = 0.1)
+    fdm = central_fdm(3, 1; max_range = 1.0e-3)
+    # η on a truncation point with κ held at its kink; before the kink-aware constrained solve
+    # the mode was not found
+    for (y, e) in (([-0.2, -0.4, -0.9], -0.4), ([3.0, 3.5, 4.0], 0.9))
+        dm = dm2(y, 0.0)
+        function exact2((a, σ, b))
+            L = Distributions.Laplace(0.0, b)
+            f(η, κ) = exp(
+                sum(i -> logpdf(Normal(a + κ + η * i, σ), y[i]), 1:3) - logpdf(Normal(0.0, 0.5), 0.0) * 3 - (abs(η) + abs(κ)) / b + 10
+            )
+            I = _simpson_split(κ -> _simpson_split(η -> f(η, κ), -0.4, 0.0, 0.9, 160), -1.0, 0.0, 2.0, 240)
+            return log(I) - 10 + 3 * logpdf(Normal(0.0, 0.5), 0.0) - 2 * log(2b) -
+                log(cdf(L, 0.9) - cdf(L, -0.4)) - log(cdf(L, 2.0) - cdf(L, -1.0))
+        end
+        bη, bκ = only(empirical_bayes(dm, θ))
+        @test bη ≈ e && abs(bκ) < 1.0e-12
+        gx = FiniteDifferences.grad(fdm, exact2, collect(θ))[1]
+        for me in (NoLimits.Laplace(), NoLimits.FOCEI())
+            v, g = @test_logs min_level = Base.CoreLogging.Warn NoLimits.objective_and_gradient(me, dm, θ)
+            @test v ≈ exact2(θ) rtol = 1.0e-5
+            @test collect(g) ≈ gx rtol = 1.0e-4
+        end
+        # two kinks in one batch: the rule is not exact but converges
+        err(l) = abs(ghq_marginal(dm, θ; level = l) - exact2(θ))
+        @test err(15) < 0.02 && err(15) < err(3)
+    end
+    # a LogNormal random effect in the batch: Laplace splits, the transport rule does not
+    dm = dm2([1.9, 2.1, 2.0], 1.0)
+    @test_logs min_level = Base.CoreLogging.Warn laplace_marginal(dm, θ)
+    @test_logs (:warn, r"quadrature rule is not split") min_level = Base.CoreLogging.Warn ghq_marginal(dm, θ)
 end
 
 @testset "adaptive transport rule: nodes in place, typed batch value (#515, #520)" begin

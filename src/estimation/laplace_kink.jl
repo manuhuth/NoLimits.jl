@@ -404,7 +404,7 @@ end
 _re_kinks(::Any) = ()
 _re_kinks(d::Distributions.Laplace) =
     ((Float64(Distributions.location(d)), 2 / Float64(Distributions.scale(d))),)
-_re_kinks(d::Truncated) = filter(k -> minimum(d) < k[1] < maximum(d), _re_kinks(d.untruncated))
+_re_kinks(d::Truncated) = filter(k -> _kink_inside(k[1], _edge_support(d)...), _re_kinks(d.untruncated))
 _re_kinks(d::Distributions.AffineDistribution) =
     map(k -> (Float64(d.μ + d.σ * k[1]), k[2] / abs(Float64(d.σ))), _re_kinks(d.ρ))
 # the slope of the mixture density drops by that of the component, w_k p_k(μ) times its own
@@ -416,8 +416,8 @@ function _re_kinks(d::MixtureModel)
     return [(μ, sum(k[2] for k in out if k[1] == μ)) for μ in unique(first.(out))]
 end
 
-# The value splits the integral at the kink of this distribution.
-_re_kink_splits(d) = d isa Distributions.Laplace
+# The value splits the integral at the kink of this distribution (`_split_kink`).
+_re_kink_splits(d) = d isa Union{Distributions.Laplace, Truncated{<:Distributions.Laplace}}
 
 _at_re_kink(b, μ) = abs(Float64(_laplace_value(b)) - μ) <= _RE_KINK_TOL * max(1.0, abs(μ))
 
@@ -473,7 +473,14 @@ function _re_kink_unsplit(
     θf = _laplace_floatize(θ)
     ks = _re_batch_kinks(dm, info, θf, cache)
     isempty(ks) && return false
-    (!ghq || _ghq_kinks_split(dm, info, θf, const_cache, cache, ks)) && filter!(k -> !k.split, ks)
+    if ghq
+        m = build_re_measure_from_batch(info, θf, const_cache, dm, cache)
+        unbounded = m isa CompositeRE && m.unbounded
+        mk = _ghq_kink_measure(dm, info, θf, const_cache, cache, b; unbounded = unbounded)
+        mk === nothing || filter!(k -> !k.split, ks)
+    else
+        filter!(k -> !k.split, ks)
+    end
     isempty(ks) && return false
     any(k -> _at_re_kink(b[k.j], k.μ), ks) && return true
     bf = Float64[_laplace_value(x) for x in b]
@@ -514,8 +521,8 @@ _re_kink_batches(n) = "$(n) batch$(n == 1 ? "" : "es")"
 function _warn_re_kink(label::AbstractString, n::Integer; ghq::Bool, fit::Bool = false)
     n > 0 || return false
     what = ghq ? "quadrature rule" : "Laplace approximation"
-    why = ghq ? " (a truncated or mixture distribution, a batch with a random effect of bounded support, or more than $(_GHQ_MAX_KINKS) Laplace random-effect coordinates)" :
-        " (a truncated or mixture distribution)"
+    why = ghq ? " (a mixture distribution, a batch with another random effect of bounded support, more than $(_GHQ_MAX_KINKS) Laplace random-effect coordinates, or a mode at which the rest of the log joint density is not concave)" :
+        " (a mixture distribution)"
     @warn "$(label): the empirical Bayes modes of $(_re_kink_batches(n)) lie at or near the location of a `Distributions.Laplace` random-effect distribution or component, where the log density has a kink, and the $(what) is not split there$(why). The mode-centered $(what) does not hold at a kink: its value can exceed the marginal likelihood by an amount that grows without bound as the Laplace scale goes to 0. SAEM, MCEM and MCMC do not use this approximation.$(fit ? " The fit is marked as not converged." : "")"
     return true
 end
@@ -523,7 +530,7 @@ end
 # Note for fits with modes at a kink where the integral (or rule) was split.
 function _note_re_kink(label::AbstractString, n::Integer, what::AbstractString)
     n > 0 || return nothing
-    @info "$(label): the empirical Bayes modes of $(_re_kink_batches(n)) lie at the location of a `Distributions.Laplace` random-effect distribution, where its log density has a kink. The $(what) is split there into one half-line per side."
+    @info "$(label): the empirical Bayes modes of $(_re_kink_batches(n)) lie at the location of a `Distributions.Laplace` random-effect distribution, where its log density has a kink. The $(what) is split there into one piece per side."
     return nothing
 end
 

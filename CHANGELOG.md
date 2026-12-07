@@ -663,14 +663,22 @@ This release changes the plotting API without deprecation paths:
 - `Laplace`, `FOCEI` and `GHQuadrature` fits, their developer-API functions,
   `get_marginal_likelihood` and the Laplace ranking of `Multistart` recognize the kinks of
   `truncated` and `MixtureModel` random effects with a `Distributions.Laplace` component
-  (#607). The integral is not split there, so a mode at or near such a kink gives a warning
-  and the fit is marked as not converged; before, fits could report convergence at a wrong
-  estimate. `GHQuadrature` also warns for a `Distributions.Laplace` random effect in a batch
-  with a bounded-support random effect, whose rule is not split.
+  (#607). Before, values and gradients were wrong at such modes, and fits could report
+  convergence at a wrong estimate. The integral over a truncated Laplace random effect is
+  now split at the kink, as for `Distributions.Laplace`, which changes objective values and
+  estimates of such models. It is not split for mixtures: a mode at or near their kink gives
+  a warning and the fit is marked as not converged. `GHQuadrature` does the same for a
+  Laplace random effect whose rule is not split: in a batch with another bounded-support
+  random effect, or where the rest of the log joint density is not concave at the kink.
 
 - `Laplace` and `FOCEI` no longer lose batches with two `Distributions.Laplace` random
   effects whose mode lies several posterior standard deviations from a steep kink: the
-  two-coordinate term raised a `DomainError` there, and the objective was `-Inf` (#607).
+  two-coordinate term could raise a `DomainError` there, which fits score as `-Inf` (#607).
+
+- `Laplace` and `FOCEI` find the empirical Bayes mode of a batch in which one random effect
+  lies on an edge of its support and another at the location of its `Distributions.Laplace`
+  distribution (#607). Before, the constrained solve could fail there, with wrong objective
+  values and gradients; results of such models change.
 
 - The convergence flag of `VI` also requires that the marginal means and standard
   deviations of the variational distribution are stationary over the last
