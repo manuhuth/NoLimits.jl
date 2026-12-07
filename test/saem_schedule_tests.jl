@@ -295,13 +295,14 @@ end
     γs = [NoLimits._saem_gamma_schedule(i, rm_opts) for i in 1:n]
     @test all(iszero, γs[1:k]) && iszero(γs[n]) && all(>(0), γs[(k + 1):(n - 1)])
 
-    # The schedule records the iteration, and extra_objective (evaluated only inside the
-    # numeric M-step objective) counts its calls per iteration.
+    # The schedule records the iteration, and extra_objective counts its calls per iteration.
+    # Without Louis it is evaluated only inside the numeric M-step objective; the check of the
+    # Louis standard errors after the fit uses its Hessian (#584).
     cur = Ref(0)
     calls = zeros(Int, n)
     eo = θu -> (calls[cur[]] += 1; zero(eltype(θu)))
     saem(m) = NoLimits.SAEM(;
-        louis_draws = 50,
+        louis = false,
         sampler = MH(),
         turing_kwargs = (n_samples = 2, n_adapt = 2, progress = false),
         maxiters = m, sa_schedule = :custom,
