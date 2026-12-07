@@ -1909,6 +1909,71 @@ function _saem_target_matches_update(dm::DataModel, re::Symbol, target, family::
     end
 end
 
+# Positions of an outcome target's symbols in the parameters of `d`, as the update writes them.
+function _saem_outcome_target_pos(d, target)
+    d isa LogNormal && return [s => i for (i, s) in enumerate(_saem_lognormal_targets(target)) if s !== nothing]
+    names = d isa Normal ? (:σ, :sigma, :scale) : d isa Exponential ? (:θ, :scale, :theta) :
+        d isa Bernoulli ? (:p,) : (:λ, :lambda)
+    s = target isa NamedTuple ? _saem_named_target_value(target, names) : target
+    return [s => (d isa Normal ? 2 : 1) for s in _saem_collect_target_symbols!(Symbol[], s)]
+end
+
+# Splits the outcome targets into those that hold what the closed-form update writes and the
+# columns where they do not (#621), such as `Normal(μ, sqrt(s))` or an `s` that is also used
+# elsewhere. Compares the outcome distributions of all rows, at the prior mean of the random
+# effects, for two values of each target. A single Symbol applies to the columns that use it.
+function _saem_check_outcome_targets(dm::DataModel, resid_var_param)
+    model = get_model(dm)
+    θ0 = get_θ0_untransformed(get_fixed(model))
+    targets = _saem_outcome_targets(get_obs_cols(dm), resid_var_param)
+    syms_of(t) = _saem_collect_target_symbols!(Symbol[], t)
+    syms = filter!(s -> hasproperty(θ0, s), unique!(syms_of(targets)))
+    isempty(syms) && return resid_var_param, Symbol[]
+    supported = Union{Normal, LogNormal, Exponential, Bernoulli, Poisson}
+    base(d) = d isa Distributions.Censored ? d.uncensored : d
+    wrong, used = Set{Symbol}(), Set{Symbol}()      # symbols, columns
+    for s in syms
+        (getproperty(θ0, s) isa Number && !any(x -> s in x, values(get_re_syms(get_random(model))))) || push!(wrong, s)
+    end
+    fixed_maps = _normalize_constants_re(dm, NamedTuple())
+    const_cache = _build_constants_cache(dm, fixed_maps)
+    cache = build_ll_cache(dm; force_saveat = true)
+    cache isa Vector && (cache = cache[1])
+    re_names = get_re_names(get_random(model))
+    for info in _build_re_batch_infos(dm, fixed_maps)[2]
+        b = _re_prior_mean_b(dm, info, θ0, const_cache, cache, re_names)
+        for i in get_inds(info), s in syms
+            s in wrong && continue
+            η = _build_eta_ind(dm, i, info, b, const_cache, θ0)
+            rows(θ) = obs_distributions(dm, i, θ, η; cache, hmm_filter = false)
+            ref = rows(θ0)
+            for c in (0.9, 0.8)      # at 1 a variance and a standard deviation agree
+                θ = copy(θ0)
+                setproperty!(θ, s, c * getproperty(θ0, s))
+                for (r, r0) in zip(rows(θ), ref), col in keys(r)
+                    d, d0 = base(r[col]), base(r0[col])
+                    d isa supported || continue
+                    p, p0 = Distributions.params(d), Distributions.params(d0)
+                    p == p0 && continue
+                    push!(used, col)
+                    pos = haskey(targets, col) ? _saem_outcome_target_pos(d, targets[col]) : Pair{Symbol, Int}[]
+                    want = ntuple(k -> (s => k) in pos ? getproperty(θ, s) : p0[k], length(p))
+                    all(isapprox.(p, want; rtol = 1.0e-6, atol = 1.0e-12)) || push!(wrong, s)
+                end
+            end
+        end
+    end
+    bad = [c for (c, t) in Base.pairs(targets) if any(in(wrong), syms_of(t)) || (resid_var_param isa NamedTuple && !(c in used))]
+    keep = [c for c in keys(targets) if c in used && !(c in bad)]
+    length(keep) == length(targets) && return resid_var_param, bad
+    return NamedTuple(c => targets[c] for c in keep), bad
+end
+
+# Detected outcome targets: bare parameters of the outcome distribution that occur nowhere else.
+_saem_sound_outcome_targets(dm::DataModel, fixed_names) = _saem_drop_shared_resid_targets(
+    _saem_autodetect_resid_var_param(dm, Set(fixed_names)), _saem_shared_closed_form_targets(dm, fixed_names)
+)
+
 function _saem_autodetect_gaussian_re(dm::DataModel, fixed_names::Vector{Symbol})
     re_model = get_random(get_model(dm))
     re_names = get_re_names(re_model)
@@ -3746,11 +3811,15 @@ function _saem_builtin_updates_from_smoothed_stats(
                 _saem_outcome_update_from_stat!(updates, θ, resid_var_param, agg, :all)
             end
         elseif resid_var_param isa NamedTuple
-            for col in keys(resid_var_param)
-                haskey(stats.outcome, col) || continue
-                target = getfield(resid_var_param, col)
-                st = getfield(stats.outcome, col)
-                _saem_outcome_update_from_stat!(updates, θ, target, st, col)
+            # columns with the same target are pooled; families that cannot be stay numeric
+            cols = filter(c -> haskey(stats.outcome, c), collect(keys(resid_var_param)))
+            targets = unique(resid_var_param[c] for c in cols)
+            syms_of(t) = _saem_collect_target_symbols!(Symbol[], t)
+            for target in targets
+                count(t -> !isdisjoint(syms_of(t), syms_of(target)), targets) == 1 || continue
+                same = filter(c -> resid_var_param[c] == target, cols)
+                st = reduce((a, b) -> a === nothing ? a : _saem_merge_outcome_stats(a, b), (stats.outcome[c] for c in same))
+                st === nothing || _saem_outcome_update_from_stat!(updates, θ, target, st, first(same))
             end
         end
     end
@@ -4479,6 +4548,25 @@ function _saem_resolve_closed_form_config(
             location && (re_mean_params = drop(re_mean_params, re))
             # without its mean target only a known mean can center the covariance
             location && haskey(re_mean_offsets, re) || (re_cov_params = drop(re_cov_params, re))
+        end
+    end
+    if builtin_stats_mode == :closed_form && _saem_sound_outcome_targets(dm, fixed_names) != resid_var_param
+        rv = resid_var_param
+        resid_var_param, bad = _saem_check_outcome_targets(dm, rv)
+        isempty(bad) ||
+            @warn "$(label): resid_var_param = $(repr(rv)) does not hold what the closed-form update would write for $(join(bad, ", ")) (the standard deviation of a Normal or log-normal outcome, else the parameter of its distribution), or is also used elsewhere. It is estimated by the numeric M-step."
+    end
+    # The covariance update needs the draws centered on the model's mean. The mean of the draws
+    # is only right for a common free mean; else each level's own prior mean is subtracted (#621).
+    if builtin_stats_mode == :closed_form
+        dists = get_re_dist_exprs(get_random(get_model(dm)))
+        shared = _saem_shared_closed_form_targets(dm, fixed_names)
+        for re in keys(re_cov_params)
+            (haskey(re_mean_params, re) || haskey(re_mean_offsets, re)) && continue
+            m = _saem_parse_re_gaussian_mapping(getproperty(dists, re), Set(fixed_names))
+            (m === nothing || m.family === :exponential) && continue
+            free_common = m.mean !== nothing && !m.mean_offset && !_saem_target_is_shared(m.mean, union(shared, keys(constants)))
+            free_common || (re_mean_offsets = merge(re_mean_offsets, NamedTuple{(re,)}((true,))))
         end
     end
     # A closed-form update ignores the penalty, so penalized names stay numeric (#421). An RE

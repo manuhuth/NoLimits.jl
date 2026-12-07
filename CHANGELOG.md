@@ -798,6 +798,17 @@ This release changes the plotting API without deprecation paths:
   first component only, and `v` in `MvNormal(μ, Diagonal([v, v]))` from the last one, the
   latter also with default settings. Results of models whose parameters hold what the update
   writes do not change.
+- `SAEM` and `MCEM` also check the outcome parameter of the closed-form M-step,
+  `resid_var_param` and its default `:σ` (#621). With `builtin_stats = :closed_form` the update
+  wrote a standard deviation into a variance such as `σ` in `y ~ Normal(μ, sqrt(σ))`. Such a
+  parameter is now estimated by the numeric M-step, with a warning. Outcomes that share one
+  parameter update it from their pooled statistics; before, the last outcome overwrote the
+  others.
+- With `builtin_stats = :closed_form` and only `re_cov_params`, the spread of a random effect is
+  computed about the mean of each level (#621). Before, the variation of a covariate-dependent
+  mean was added to it, and the estimated variance was up to three times too large in test
+  fits with a scalar random effect. Seeded results also change slightly where that mean is a
+  known constant.
 
 - Enzyme reverse mode gives correct gradients for formulas that read an ODE state at a
   parameter-dependent time (`x(t - τ)`) on the numerical ODE path (#568). It is still
