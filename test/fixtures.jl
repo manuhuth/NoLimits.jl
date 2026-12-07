@@ -964,8 +964,9 @@ function fx_check_scale_step(dm, target::Symbol, fam::Symbol)
     θ = copy(NoLimits.get_θ0_untransformed(NoLimits.get_fixed(NoLimits.get_model(dm))))
     _, bis, cc = NoLimits.build_re_batch_infos(dm, NamedTuple())
     llc = NoLimits.build_ll_cache(dm; serialization = ser)
-    terms(constants) = NoLimits._saem_scale_terms(dm, θ, (; η = target), (; η = fam), constants, (;))
-    @test only(terms((;))).target === target
+    free = NoLimits.get_names(NoLimits.get_fixed(NoLimits.get_model(dm)))
+    terms(constants) = NoLimits._saem_scale_terms(dm, θ, (; η = fam), setdiff(free, keys(constants)))
+    @test all(t -> t.target === target, terms((;))) && !isempty(terms((;)))
     @test isempty(terms(NamedTuple{(target,)}((1.0,))))
     sc = NoLimits._saem_scale_init(dm, terms((;)), bis, [:η])
     prior = [NoLimits._re_prior_mean_b(dm, bi, θ, cc, llc, [:η]) for bi in bis]

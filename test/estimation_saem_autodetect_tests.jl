@@ -580,9 +580,6 @@ end
         dm_ext = DataModel(ext, df; primary_id = :ID, time_col = :t)
         cfg = NoLimits._saem_resolve_closed_form_config(dm_ext, opts)
         @test cfg.re_cov_params == target
-        # the scale step (#613) squares its factors for variances and leaves the sds alone
-        θ0 = NoLimits.get_θ0_untransformed(NoLimits.get_fixed(ext))
-        @test length(NoLimits._saem_scale_terms(dm_ext, θ0, cfg.re_cov_params, cfg.re_family_map, (;), (;))) == length(target)
         isempty(target) || fx_check_scale_step(dm_ext, :Ω, :mvnormal)
     end
 
@@ -628,8 +625,6 @@ end
             end
             @test any(l -> occursin(Regex("^$label: re_(cov|mean)_params.η = .* does not hold the"), l.message), logs) == !kept
             @test cfg.re_cov_params == (kept ? covs : (;)) && cfg.re_mean_params == (kept ? means : (;))
-            θ0 = NoLimits.get_θ0_untransformed(NoLimits.get_fixed(ext))
-            kept || @test isempty(NoLimits._saem_scale_terms(dm_ext, θ0, cfg.re_cov_params, cfg.re_family_map, (;), (;)))
         end
         dist == :(Normal(m + x, v)) || continue
         # :auto subtracts the detected offset x before the update, so both targets stay
