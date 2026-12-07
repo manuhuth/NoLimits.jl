@@ -450,6 +450,31 @@ end
     @test 1.5 < state.domega2[1][1, 1] / (0.01 / sqrt(2)) < 4.5
 end
 
+@testset "SAEM with one chain recovers a weakly identified ω (#613)" begin
+    # Two observations per individual at m ± σ̂/√2, with individual means m of variance
+    # ω̂² + σ̂²/2: the ML estimates are a = 1, ω̂ = 0.3, σ̂ = 0.6, and SE(log ω) = 0.36.
+    n, ω̂, σ̂ = 50, 0.3, 0.6
+    z = quantile.(Normal(), ((1:n) .- 0.5) ./ n)
+    m = 1 .+ sqrt(ω̂^2 + σ̂^2 / 2) .* z ./ std(z; corrected = false)
+    df = DataFrame(
+        ID = repeat(1:n, inner = 2), t = repeat([0.0, 1.0], n),
+        y = vec([mi + s * σ̂ / sqrt(2) for s in (1, -1), mi in m])
+    )
+    dm = DataModel(fx_re_model(), df; primary_id = :ID, time_col = :t)
+    θ0 = copy(NoLimits.get_θ0_untransformed(NoLimits.get_fixed(NoLimits.get_model(dm))))
+    θ0.a, θ0.ω, θ0.σ = 0.8, 0.6, 0.3
+    err = map(1:8) do s
+        res = fit_model(
+            dm, SAEM(; progress = false, louis = false);
+            rng = Xoshiro(s), theta_0_untransformed = θ0
+        )
+        log(NoLimits.get_params(res; scale = :untransformed).ω / ω̂) / 0.36
+    end
+    @test sqrt(mean(abs2, err)) < 1.2     # several SE with step size 1
+    # from 1000 draws per iteration on, the step is not limited
+    @test NoLimits._saem_re_stats_gamma_cap.((50, 400, 1000, 5000)) == (0.3, 0.4, 1.0, 1.0)
+end
+
 @testset "SaemixMH Normal RE recovery" begin
     dm = _mh_scalar_dm(
         MersenneTwister(17); n_id = 30, inner = 4,

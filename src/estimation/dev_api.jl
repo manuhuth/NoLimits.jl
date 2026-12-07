@@ -2198,7 +2198,8 @@ end
 One coordinator-side SAEM closed-form M-step, bit-identical to the SAEM fit's closed-form
 update. Stochastic-approximation-smooths `aggregated_stats` (the summed per-site population
 sufficient statistics from [`saem_sufficient_statistics`]) against the carried
-`smoothed_state` with step size `γ`, then closed-form updates the eligible parameters.
+`smoothed_state` with step size `γ` (limited for the random-effect statistics as in the fit, see
+`builtin_stats` in [`SAEM`](@ref)), then closed-form updates the eligible parameters.
 
 Pass `smoothed_state === nothing` on the first iteration (the SA state initializes to the
 current stats); thread the returned `new_smoothed_state` into the next call. `θ_updates` is a
