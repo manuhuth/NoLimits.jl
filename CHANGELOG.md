@@ -737,6 +737,11 @@ This release changes the plotting API without deprecation paths:
   or `Diagonal(Ω .^ 2)` to keep the present results. Existing models compute the same values
   as before, and the docs now describe the value as a vector.
 
+- `SAEM` and `MCEM` no longer write variances into a parameter that the model reads as
+  standard deviations when an explicit `re_cov_params` names it, as in `MvNormal(μ, ω)` or
+  `MvNormal(μ, Diagonal(ω .^ 2))` (#502). Such a parameter is estimated by the numeric M-step,
+  with a warning. The automatic detection already did this for `MvNormal(μ, ω)`.
+
 - Enzyme reverse mode gives correct gradients for formulas that read an ODE state at a
   parameter-dependent time (`x(t - τ)`) on the numerical ODE path (#568). It is still
   refused for models with crossing nodes and for systems solved partly in closed form.

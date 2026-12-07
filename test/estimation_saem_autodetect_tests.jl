@@ -525,7 +525,8 @@ end
     @test NoLimits._saem_parse_re_gaussian_mapping(:(Normal(x, τ)), Set([:τ])).mean_offset
 
     # MvNormal(μ, v) with a vector v reads v as sds: no closed-form variance update.
-    model_dv = @Model begin
+    # The bare RealDiagonalMatrix gives one build warning (#502).
+    model_dv = @test_logs (:warn, r"RealDiagonalMatrix parameter Ω .* MvNormal .*standard deviations.*Diagonal\(Ω\).*Diagonal\(Ω \.\^ 2\)") @Model begin
         @covariates begin
             t = Covariate()
         end
@@ -542,6 +543,26 @@ end
     end
     cfg_dv = _auto_cfg(model_dv, df)
     @test cfg_dv.re_cov_params == NamedTuple()
+
+    # An explicit re_cov_params wrote variances into the sd slot (#502).
+    dm_dv = DataModel(model_dv, df; primary_id = :ID, time_col = :t)
+    opts = NoLimits.SAEM(; builtin_stats = :closed_form, re_cov_params = (; η = :Ω)).saem
+    cfg = @test_logs (:warn, r"re_cov_params.η = :Ω does not hold the variances") match_mode = :any NoLimits._saem_resolve_closed_form_config(dm_dv, opts)
+    @test cfg.re_cov_params == NamedTuple()
+
+    # Both explicit spellings build without a warning; the start value 1 is ambiguous.
+    for (dist, target) in ((:(Diagonal(Ω)), (; η = :Ω)), (:(Diagonal(Ω .^ 2)), NamedTuple()))
+        ext = @test_logs @eval @Model $model_dv begin
+            @fixedEffects begin
+                Ω = RealDiagonalMatrix([1.0, 1.0])
+            end
+            @randomEffects begin
+                η = RandomEffect(MvNormal([0.0, 0.0], $dist); column = :ID)
+            end
+        end
+        dm_ext = DataModel(ext, df; primary_id = :ID, time_col = :t)
+        @test NoLimits._saem_resolve_closed_form_config(dm_ext, opts).re_cov_params == target
+    end
 end
 
 @testset "SAEM auto-detect: partial outcome mapping keeps only direct-symbol targets" begin

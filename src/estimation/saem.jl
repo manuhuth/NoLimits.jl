@@ -1862,6 +1862,30 @@ function _saem_mark_resid_used_elsewhere!(shared::Set{Symbol}, model, resid, sym
     return shared
 end
 
+# The closed-form update of a multivariate Gaussian family writes variances into vector and
+# scalar targets. `MvNormal(μ, v)` and `MvNormal(μ, Diagonal(v .^ 2))` read `v` as standard
+# deviations, so compare the target with the variances of the built distribution (#453, #502).
+function _saem_target_is_variance(dm::DataModel, re::Symbol, target, family::Symbol)
+    family in (:mvnormal, :mvlognormal, :mvlogitnormal) || return true
+    model = get_model(dm)
+    θ = copy(get_θ0_untransformed(get_fixed(model)))
+    written = Float64[]
+    for s in _saem_collect_target_symbols!(Symbol[], target)
+        v = getproperty(θ, s)
+        v isa AbstractMatrix && return true
+        # at 1 a variance and a standard deviation agree
+        w = map(x -> isapprox(x, 1; rtol = 1.0e-3) ? 0.9 * x : x, v)
+        setproperty!(θ, s, w)
+        append!(written, w)
+    end
+    dists = create_random_effect_distribution(get_random(model))(
+        θ, get_const_cov(get_individuals(dm)[1]), get_model_funs(model), get_helper_funs(model)
+    )
+    d = getproperty(dists, re)
+    vars = var(family === :mvnormal ? d : d.normal)
+    return length(written) <= length(vars) && isapprox(vars[eachindex(written)], written; rtol = 1.0e-6)
+end
+
 function _saem_autodetect_gaussian_re(dm::DataModel, fixed_names::Vector{Symbol})
     re_model = get_random(get_model(dm))
     re_names = get_re_names(re_model)
@@ -1869,7 +1893,6 @@ function _saem_autodetect_gaussian_re(dm::DataModel, fixed_names::Vector{Symbol}
     fixed_set = Set(fixed_names)
     re_dists = get_re_dist_exprs(re_model)
     shared = _saem_shared_closed_form_targets(dm, fixed_names)
-    θ0 = get_θ0_untransformed(get_fixed(get_model(dm)))
 
     cov_pairs = Pair{Symbol, Any}[]
     mean_pairs = Pair{Symbol, Any}[]
@@ -1882,18 +1905,14 @@ function _saem_autodetect_gaussian_re(dm::DataModel, fixed_names::Vector{Symbol}
         push!(family_pairs, re => mapping.family)
         # The covariance update is the second moment about the mean, so it needs a mean that
         # is mapped or known; a covariate-dependent mean such as μ + γ * w is neither.
-        dist_expr = getproperty(re_dists, re)
         # A shared mean moves in the numeric M-step, so the draws' own mean is not the model's.
         centered = mapping.family === :exponential || (
             mapping.mean !== nothing ? !_saem_target_is_shared(mapping.mean, shared) :
                 mapping.mean_offset
         )
-        # MvNormal(μ, v) with a vector or scalar v reads v as standard deviations, not variances.
-        vec_scale = mapping.family in (:mvnormal, :mvlognormal, :mvlogitnormal) &&
-            dist_expr.args[3] isa Symbol && hasproperty(θ0, dist_expr.args[3]) &&
-            getproperty(θ0, dist_expr.args[3]) isa Union{AbstractVector, Real}
-        if mapping.cov !== nothing && centered && !vec_scale &&
-                !_saem_target_is_shared(mapping.cov, shared)
+        if mapping.cov !== nothing && centered &&
+                !_saem_target_is_shared(mapping.cov, shared) &&
+                _saem_target_is_variance(dm, re, mapping.cov, mapping.family)
             push!(cov_pairs, re => mapping.cov)
         end
         if mapping.mean !== nothing && !_saem_target_is_shared(mapping.mean, shared)
@@ -4147,6 +4166,14 @@ function _saem_resolve_closed_form_config(
     end
     if isempty(keys(hmm_emission_params))
         hmm_emission_params = _saem_autodetect_hmm_emission_params(dm, Set(fixed_names))
+    end
+    if builtin_stats_mode == :closed_form
+        family_map = _saem_re_family_map(dm)
+        for (re, target) in Base.pairs(saem.re_cov_params)
+            _saem_target_is_variance(dm, re, target, get(family_map, re, :unknown)) && continue
+            @warn "$(label): re_cov_params.$(re) = $(repr(target)) does not hold the variances of $(re)'s distribution ($(getproperty(get_re_dist_exprs(get_random(get_model(dm))), re))), which the closed-form update would write. It is estimated by the numeric M-step."
+            re_cov_params = Base.structdiff(re_cov_params, NamedTuple{(re,)}((nothing,)))
+        end
     end
     # A closed-form update ignores the penalty, so penalized names stay numeric (#421). An RE
     # loses both its mean and covariance update: the covariance is centered on the mean.

@@ -448,7 +448,7 @@ With `builtin_stats=:auto`, SAEM inspects the model structure and identifies the
 - The random-effect distribution is `MvNormal([tka, tcl, tv], Diagonal([omega1, omega2, omega3]))`. The mean parameters (`tka`, `tcl`, `tv`) admit closed-form Gaussian mean updates, and the diagonal covariance parameters (`omega1`, `omega2`, `omega3`) admit closed-form variance updates.
 - The observation model is `Normal(center(t) / v, sigma_eps)`, so `sigma_eps` admits a closed-form Normal scale update.
 
-For `MvNormal` diagonal targets, the built-in update operates on the diagonal covariance entries (variances) for the mapped parameters.
+For `MvNormal` diagonal targets, the built-in update operates on the diagonal covariance entries (variances) for the mapped parameters. A vector or scalar parameter that holds standard deviations instead, as in `MvNormal(μ, ω)` or `MvNormal(μ, Diagonal(ω .^ 2))`, is estimated by the numeric M-step, also when it is named in `re_cov_params` (with a warning).
 
 ## Custom Sufficient Statistics and Closed-Form M-step
 
