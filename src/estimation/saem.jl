@@ -2818,16 +2818,16 @@ end
 
 # Batch and likelihood weights scale an individual's sufficient statistics and its count: the batch
 # weight times the individual's conditional-likelihood weight (RE statistics carry only the
-# batch weight).
-function _saem_weight_outcome_stat(st, dm::DataModel, i::Int)
-    _no_weights(dm) && return st
-    w = _ind_wv(dm, i)
+# batch weight). `wd` is the draw weight, `nothing` for equally weighted draws.
+function _saem_weight_outcome_stat(st, dm::DataModel, i::Int, wd)
+    wd === nothing && _no_weights(dm) && return st
+    w = _saem_times_draw_weight(_ind_wv(dm, i), wd)
     return (family = st.family, s1 = w * st.s1, s2 = w * st.s2, ss = w * st.ss, n = w * st.n)
 end
 
-function _saem_weight_hmm_stat(st, dm::DataModel, i::Int)
-    _no_weights(dm) && return st
-    w = _ind_wv(dm, i)
+function _saem_weight_hmm_stat(st, dm::DataModel, i::Int, wd)
+    wd === nothing && _no_weights(dm) && return st
+    w = _saem_times_draw_weight(_ind_wv(dm, i), wd)
     return (family = st.family, target = st.target, sum_w = w .* st.sum_w, sum_wy = w .* st.sum_wy)
 end
 
@@ -2956,6 +2956,13 @@ end
 @inline _saem_n_chains_at(n_chains::Int, ::Int) = n_chains
 @inline _saem_n_chains_at(n_chains::AbstractVector{<:Integer}, bi::Int) = Int(n_chains[bi])
 
+# Weight of draw `c` of batch `bi` in the sufficient statistics; `nothing` when all draws
+# count once.
+@inline _saem_draw_weight(::Nothing, ::Int, ::Int) = nothing
+@inline _saem_draw_weight(draw_weights::AbstractVector, bi::Int, c::Int) = draw_weights[bi][c]
+@inline _saem_times_draw_weight(w, ::Nothing) = w
+@inline _saem_times_draw_weight(w, wd::Real) = w * wd
+
 # Per-level offsets `c_i` of a random-effect mean `β + c_i`, read off the level's own prior
 # distribution as `c_i = μ_i - β`. Random-effect distributions see only constant covariates,
 # so `c_i` is genuinely level-constant. `mean_sym === nothing` is the known-mean case, where
@@ -2982,6 +2989,8 @@ _saem_re_location(d::Distributions.MvLogitNormal) = Distributions.mean(d.normal)
 # is a separate E-step draw: second moments must include the across-chain dispersion,
 # so the chains' η are never averaged before the moments are formed (doing so deflates
 # RE variance estimates by the within-posterior variance and collapses them to zero).
+# `draw_weights[bi][c]` weights the draws (importance sampling); a draw of weight zero is not
+# evaluated, since it can lie outside the support.
 function _saem_builtin_collect_current_stats(
         dm::DataModel,
         batch_infos::Vector{REBatchInfo},
@@ -2996,7 +3005,8 @@ function _saem_builtin_collect_current_stats(
         re_family_map::NamedTuple,
         ll_cache::_LLCache,
         rng::AbstractRNG;
-        re_mean_offsets::NamedTuple = NamedTuple()
+        re_mean_offsets::NamedTuple = NamedTuple(),
+        draw_weights::Union{Nothing, AbstractVector{<:AbstractVector}} = nothing
     )
     Tθ = promote_type(eltype(θ), Float64)
     cache = get_laplace_cache(get_re_group_info(dm))
@@ -3023,7 +3033,9 @@ function _saem_builtin_collect_current_stats(
         wsum = 0.0
         for (bi, info) in enumerate(batch_infos), c in 1:_saem_n_chains_at(n_chains, bi)
             b = b_chains[bi][c]
-            wb = _batch_weight(dm, get_inds(info))
+            wb = _saem_times_draw_weight(
+                _batch_weight(dm, get_inds(info)), _saem_draw_weight(draw_weights, bi, c)
+            )
             iszero(wb) && continue
             rei = get_re_info(info)[ri]
             for (li, lvl_id) in enumerate(get_levels(get_re_map(rei)))
@@ -3067,8 +3079,8 @@ function _saem_builtin_collect_current_stats(
             re_pairs,
             re => (
                 family = family, mean = mean_x, second = second_x,
-                # Summed weight under batch weights, so `mean * n` stays additive.
-                n = get_weights(dm) === nothing ? nvals : wsum,
+                # Summed weight under batch or draw weights, so `mean * n` stays additive.
+                n = get_weights(dm) === nothing && draw_weights === nothing ? nvals : wsum,
                 known_mean = known_mean,
             )
         )
@@ -3082,6 +3094,8 @@ function _saem_builtin_collect_current_stats(
         all_supported = true
         for (bi, info) in enumerate(batch_infos), c in 1:_saem_n_chains_at(n_chains, bi)
             iszero(_batch_weight(dm, get_inds(info))) && continue
+            wd = _saem_draw_weight(draw_weights, bi, c)
+            wd !== nothing && iszero(wd) && continue
             b = b_chains[bi][c]
             for i in get_inds(info)
                 η_ind = _build_eta_ind(dm, i, info, b, const_cache, θ)
@@ -3094,7 +3108,7 @@ function _saem_builtin_collect_current_stats(
                 end
                 for (col, st0) in pairs(stats_i)
                     st0.n == 0 && continue
-                    st = _saem_weight_outcome_stat(st0, dm, i)
+                    st = _saem_weight_outcome_stat(st0, dm, i, wd)
                     prev = get(obs_acc, col, nothing)
                     if prev === nothing
                         obs_acc[col] = st
@@ -3120,6 +3134,8 @@ function _saem_builtin_collect_current_stats(
         all_supported = true
         for (bi, info) in enumerate(batch_infos), c in 1:_saem_n_chains_at(n_chains, bi)
             iszero(_batch_weight(dm, get_inds(info))) && continue
+            wd = _saem_draw_weight(draw_weights, bi, c)
+            wd !== nothing && iszero(wd) && continue
             b = b_chains[bi][c]
             for i in get_inds(info)
                 η_ind = _build_eta_ind(dm, i, info, b, const_cache, θ)
@@ -3131,7 +3147,7 @@ function _saem_builtin_collect_current_stats(
                     break
                 end
                 for (col, st0) in pairs(stats_i)
-                    st = _saem_weight_hmm_stat(st0, dm, i)
+                    st = _saem_weight_hmm_stat(st0, dm, i, wd)
                     prev = get(hmm_acc, col, nothing)
                     if prev === nothing
                         hmm_acc[col] = st

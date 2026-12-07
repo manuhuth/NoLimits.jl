@@ -2061,7 +2061,8 @@ end
 
 # draws (Matrix{Float64} per batch, n_b × S) -> the b_chains[bi][c] / n_chains shape the
 # fit's `_saem_builtin_collect_current_stats` expects. A shared sample schedule gives every
-# batch the same S; guard against a short batch just in case.
+# batch the same S; guard against a short batch just in case. The third value is `nothing`
+# for unweighted draws; weighted draws are handled by `_saem_weighted_chains`.
 function _saem_draws_to_chains(draws::AbstractVector{<:RandomEffectPosteriorSample})
     nb = length(draws)
     S = 0
@@ -2070,11 +2071,7 @@ function _saem_draws_to_chains(draws::AbstractVector{<:RandomEffectPosteriorSamp
         c > 0 && (S = S == 0 ? c : min(S, c))
     end
     S == 0 && error("saem_sufficient_statistics: draws contain no samples.")
-    any(d -> get_log_weights(d) !== nothing, draws) && throw(
-        ArgumentError(
-            "saem_sufficient_statistics: the draws carry importance weights, which the SAEM statistics do not use. Pass equally weighted draws: `sample_random_effect_draws(...; method = :mcmc)` or `mcem_e_step` with an `MCEM_MCMC` E-step."
-        )
-    )
+    any(d -> get_log_weights(d) !== nothing, draws) && return _saem_weighted_chains(draws, S)
     b_chains = Vector{Vector{Vector{Float64}}}(undef, nb)
     for bi in 1:nb
         m = get_draws(draws[bi])
@@ -2083,7 +2080,37 @@ function _saem_draws_to_chains(draws::AbstractVector{<:RandomEffectPosteriorSamp
             push!(b_chains[bi], Float64[])
         end
     end
-    return b_chains, S
+    return b_chains, fill(S, nb), nothing
+end
+
+# Weighted draws keep every draw of every batch, as in `mcem_q_objective_and_gradient`. The
+# weights of a batch sum to `S`, so equal weights are exactly 1 and all batches count alike.
+function _saem_weighted_chains(draws::AbstractVector{<:RandomEffectPosteriorSample}, S::Int)
+    b_chains = Vector{Vector{Vector{Float64}}}(undef, length(draws))
+    draw_weights = Vector{Vector{Float64}}(undef, length(draws))
+    for (bi, d) in enumerate(draws)
+        m, lw = get_draws(d), get_log_weights(d)
+        n = size(m, 2)
+        if n == 0 && size(m, 1) == 0   # every level pinned by `constants_re`
+            b_chains[bi] = [Float64[] for _ in 1:S]
+            draw_weights[bi] = ones(S)
+            continue
+        end
+        n == 0 && throw(ArgumentError("saem_sufficient_statistics: batch $(bi) has no draws (its E-step failed)."))
+        b_chains[bi] = [Float64.(@view m[:, c]) for c in 1:n]
+        if lw === nothing
+            draw_weights[bi] = fill(S / n, n)
+            continue
+        end
+        length(lw) == n ||
+            throw(DimensionMismatch("saem_sufficient_statistics: batch $(bi) has $(n) draws but $(length(lw)) log-weights."))
+        # the importance sampler reports a batch without any draw of positive density as ESS 0
+        (isfinite(maximum(lw)) && get_ess(d) != 0) ||
+            throw(ArgumentError("saem_sufficient_statistics: batch $(bi) has no draw with a finite log-weight (the importance-sampling E-step failed)."))
+        w = exp.(lw .- maximum(lw))
+        draw_weights[bi] = w .* (S / sum(w))
+    end
+    return b_chains, length.(b_chains), draw_weights
 end
 
 function _saem_stats_setup(dm::DataModel, draws, constants_re, cache)
@@ -2096,14 +2123,14 @@ function _saem_stats_setup(dm::DataModel, draws, constants_re, cache)
     return batch_infos, const_cache, llc
 end
 
-function _saem_stats_collect(dm::DataModel, batch_infos, b_chains, n_chains, θ, const_cache, llc, method::SAEM, rng, constants)
+function _saem_stats_collect(dm::DataModel, batch_infos, b_chains, n_chains, draw_weights, θ, const_cache, llc, method::SAEM, rng, constants)
     cfg = _saem_resolve_closed_form_config(dm, method.saem; constants = _as_namedtuple(constants))
     θ_re = symmetrize_psd_parameters(θ, get_fixed(get_model(dm)))
     return _saem_builtin_collect_current_stats(
         dm, batch_infos, b_chains, n_chains, θ_re, const_cache,
         cfg.resid_var_param, cfg.hmm_emission_params,
         cfg.re_cov_params, cfg.re_mean_params, cfg.re_family_map, llc, rng;
-        re_mean_offsets = cfg.re_mean_offsets
+        re_mean_offsets = cfg.re_mean_offsets, draw_weights = draw_weights
     )
 end
 
@@ -2112,11 +2139,11 @@ end
     saem_sufficient_statistics(dm, θ, draws, idx; ...) -> stats
 
 Per-subject-additive SAEM sufficient statistics at natural-scale `θ` and FIXED posterior
-`draws` (`Vector{RandomEffectPosteriorSample}`, one per batch, e.g. from [`mcem_e_step`] with
-an `MCEM_MCMC` E-step).
-Reuses the fit's `_saem_builtin_collect_current_stats`, so the population form (all batches)
-is bit-identical to the SAEM fit's per-iteration current statistics and plugs straight into
-[`saem_closed_form_mstep`].
+`draws` (`Vector{RandomEffectPosteriorSample}`, one per batch, e.g. from [`mcem_e_step`] or
+[`sample_random_effect_draws`](@ref)).
+Reuses the fit's `_saem_builtin_collect_current_stats`, so for unweighted draws the population
+form (all batches) is bit-identical to the SAEM fit's per-iteration current statistics. The
+result plugs straight into [`saem_closed_form_mstep`].
 
 `stats` is a NamedTuple `(re, outcome, hmm)`:
 - `re[name] = (family, mean, second, n, known_mean)`: RE moments, `mean = Σx/n`,
@@ -2134,9 +2161,16 @@ Federated aggregation: `outcome`/`hmm` fields are plain sums (add directly acros
 `re` moments are additive after de-normalizing (`Σx = mean*n`, `Σxx' = second*n`), summing,
 then re-dividing by the pooled `n`. The `idx` form returns batch `idx`'s contribution; summed
 this way over batches it equals the population form (the per-subject seam for DP / federation).
-Draws must be equally weighted, as the SAEM MH sampler's are: draws with importance weights
-(`sample_random_effect_draws` with its default `method = :importance`, or `mcem_e_step` with
-`MCEM_IS`) raise an `ArgumentError`.
+
+Draws with importance weights (`sample_random_effect_draws` with its default
+`method = :importance`, or `mcem_e_step` with `MCEM_IS`) enter every statistic with their
+self-normalized weights, as in [`mcem_q_objective_and_gradient`](@ref). The weights of a batch
+are scaled to sum to its number of draws (to the smallest number over the batches if these
+differ), so equal weights give the statistics of unweighted draws, and `n` is the summed
+weight, not an effective sample size. The sites of a federated fit must therefore use the same
+number of draws per batch, as for unweighted draws. A batch without draws of positive weight
+raises an `ArgumentError`.
+
 Pass the fit's fixed-effect `constants` (as to [`saem_closed_form_mstep`]) so that a random
 effect whose mean is fixed by them gets its moments about that known mean, as in the fit.
 With batch weights ([`get_weights`](@ref)) every contribution is multiplied by its
@@ -2151,8 +2185,8 @@ function saem_sufficient_statistics(
         rng::AbstractRNG = Random.default_rng()
     )
     batch_infos, const_cache, llc = _saem_stats_setup(dm, draws, constants_re, cache)
-    b_chains, n_chains = _saem_draws_to_chains(draws)
-    return _saem_stats_collect(dm, batch_infos, b_chains, n_chains, θ, const_cache, llc, method, rng, constants)
+    b_chains, n_chains, dw = _saem_draws_to_chains(draws)
+    return _saem_stats_collect(dm, batch_infos, b_chains, n_chains, dw, θ, const_cache, llc, method, rng, constants)
 end
 
 function saem_sufficient_statistics(
@@ -2165,10 +2199,10 @@ function saem_sufficient_statistics(
     )
     batch_infos, const_cache, llc = _saem_stats_setup(dm, draws, constants_re, cache)
     idx = _dev_check_index(:saem_sufficient_statistics, "batch", idx, length(batch_infos))
-    b_chains, n_chains = _saem_draws_to_chains(draws)
+    b_chains, n_chains, dw = _saem_draws_to_chains(draws)
     return _saem_stats_collect(
-        dm, batch_infos[idx:idx], b_chains[idx:idx], n_chains, θ, const_cache, llc, method, rng,
-        constants
+        dm, batch_infos[idx:idx], b_chains[idx:idx], n_chains[idx:idx],
+        dw === nothing ? nothing : dw[idx:idx], θ, const_cache, llc, method, rng, constants
     )
 end
 

@@ -727,8 +727,8 @@ This release changes the plotting API without deprecation paths:
   depends on the fixed effects; before, the mean was silently replaced by 0.
 
 - Developer API (#591): `mcem_e_step` applies the `MCEM_IS` sample-size ramp of the fit and
-  returns `new_state.ramp_full`; `saem_sufficient_statistics` throws an `ArgumentError`
-  for draws with importance weights instead of treating them as equally weighted.
+  returns `new_state.ramp_full`; `saem_sufficient_statistics` uses the importance weights of
+  the draws instead of treating them as equally weighted.
 
 - `VEM` warns when an unrefined planar-flow fit ends at the iteration cap and names the
   remedies (#565). Results are unchanged.

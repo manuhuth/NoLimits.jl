@@ -958,13 +958,65 @@ end
         cfg.re_mean_params, cfg.re_family_map, llc, MersenneTwister(0)
     )
     @test pop.re.η.mean == ref.re.η.mean
-    # #591: draws with importance weights are rejected, not read as equally weighted
-    dr_is = NoLimits.sample_random_effect_draws(dm, θ; n_samples = 10, rng = MersenneTwister(2))
-    @test NoLimits.get_log_weights(dr_is[1]) !== nothing
-    @test_throws "importance weights" NoLimits.saem_sufficient_statistics(dm, θ, dr_is)
-    @test_throws "importance weights" NoLimits.saem_sufficient_statistics(dm, θ, dr_is, 1)
     @test pop.re.η.second == ref.re.η.second
     @test pop.outcome.y.s1 == ref.outcome.y.s1
+
+    # #591: importance weights. Equal weights give the unweighted statistics exactly.
+    RPS = NoLimits.RandomEffectPosteriorSample
+    eqw = [RPS(NoLimits.get_draws(d), fill(-log(n_chains), n_chains), Float64(n_chains), :importance) for d in draws]
+    @test NoLimits.saem_sufficient_statistics(dm, θ, eqw) == pop
+    @test NoLimits.saem_sufficient_statistics(dm, θ, eqw, 2) == per[2]
+    @test fx_weighted_stats_agree(dm; re = (:η,), outcome = (:y,))
+    # Exact posterior N(m_i, v) of the Gaussian model: a grid weighted by the joint density.
+    # Batch 1 has a finer grid, so the draw counts differ.
+    ys = [NoLimits.get_obs(NoLimits.get_series(NoLimits.get_individuals(dm)[only(NoLimits.get_batch_individuals(b))])).y for b in bis]
+    v = 1 / (1 / θ.ω^2 + length(ys[1]) / θ.σ^2)
+    ms = [v * sum(y .- θ.a) / θ.σ^2 for y in ys]
+    grid = map(eachindex(bis)) do bi
+        m = reshape(collect(range(-2.0, 3.0; length = bi == 1 ? 801 : 401)), 1, :)
+        lw = [NoLimits.complete_data_loglikelihood(dm, bis[bi], θ, b; const_cache = cc, cache = llc) for b in eachcol(m)]
+        return RPS(m, lw, nothing, :importance)
+    end
+    sg = NoLimits.saem_sufficient_statistics(dm, θ, grid)
+    ss_exact = sum(sum(abs2, y .- θ.a .- m) + length(y) * v for (y, m) in zip(ys, ms))
+    @test sg.re.η.mean[1] ≈ sum(ms) / nb rtol = 1.0e-9
+    @test sg.re.η.second[1, 1] ≈ sum(abs2, ms) / nb + v rtol = 1.0e-9
+    @test sg.re.η.n ≈ 401 * nb
+    @test sg.outcome.y.s1 ≈ 401 * ss_exact rtol = 1.0e-9
+    @test sg.outcome.y.n ≈ 401 * sum(length, ys)
+    sg_per = [NoLimits.saem_sufficient_statistics(dm, θ, grid, i) for i in 1:nb]
+    @test sum(p.re.η.mean .* p.re.η.n for p in sg_per) ./ sg.re.η.n ≈ sg.re.η.mean
+    @test sum(p.outcome.y.s1 for p in sg_per) ≈ sg.outcome.y.s1
+    s_eq = NoLimits.saem_sufficient_statistics(dm, θ, [RPS(NoLimits.get_draws(d), nothing, nothing, :mcmc) for d in grid])
+    @test abs(s_eq.re.η.mean[1] - sum(ms) / nb) > 0.1
+    # the closed-form update maximizes the weighted Q of the same draws
+    upd_g, _ = NoLimits.saem_closed_form_mstep(dm, sg, nothing, θ, 1.0)
+    θg = ComponentArray(merge(NamedTuple(θ), (; σ = upd_g.σ, ω = upd_g.ω)))
+    for (prt, nm) in ((:q1, :σ), (:q2, :ω))
+        g = NoLimits.mcem_q_objective_and_gradient(dm, θg, grid; part = prt, free_names = [nm])[2]
+        @test abs(g[nm]) < 1.0e-8
+    end
+    # draws of an MCEM_IS E-step with a proposal far from the posterior
+    m_is = NoLimits.MCEM(; e_step = NoLimits.MCEM_IS(; n_samples = 4000, proposal = :prior, ramp = false))
+    dr_is, _ = NoLimits.mcem_e_step(dm, θ, m_is, nothing; rng = MersenneTwister(2))
+    s_is = NoLimits.saem_sufficient_statistics(dm, θ, dr_is)
+    @test s_is.re.η.mean[1] ≈ sum(ms) / nb atol = 0.01
+    @test s_is.outcome.y.s1 / 4000 ≈ ss_exact rtol = 0.05
+    # a batch without any usable draw is an error
+    for bad in (RPS([0.1 0.2], [-Inf, -Inf], nothing, :importance), RPS([0.1 0.2], log.([0.5, 0.5]), 0.0, :importance), RPS(zeros(1, 0), Float64[], 0.0, :importance))
+        @test_throws ArgumentError NoLimits.saem_sufficient_statistics(dm, θ, [bad; grid[2:end]])
+    end
+    # all levels of one batch pinned: its outcome statistics still count once per draw
+    cre = (; η = Dict(1 => 0.05))
+    bis_p = NoLimits.build_re_batch_infos(dm, cre)[2]
+    for m0 in (RPS(zeros(0, 0), nothing, nothing, :mcmc), RPS(zeros(0, 30), zeros(30), 30.0, :importance))
+        gp = [NoLimits.get_batch_re_dim(b) == 0 ? m0 : RPS(NoLimits.get_draws(grid[2]), NoLimits.get_log_weights(grid[2]), nothing, :importance) for b in bis_p]
+        sp = NoLimits.saem_sufficient_statistics(dm, θ, gp; constants_re = cre)
+        n_p = minimum(size(NoLimits.get_draws(d), 2) for d in gp if size(NoLimits.get_draws(d), 2) > 0)
+        @test sp.outcome.y.n ≈ n_p * sum(length, ys)
+        @test sp.re.η.n ≈ n_p * (nb - 1)
+        @test sp.re.η.mean[1] ≈ ms[2] rtol = 1.0e-9
+    end
 
     # Closed-form M-step is bit-identical to the fit's inline smooth+update internals.
     θ_re = NoLimits.symmetrize_psd_parameters(θ, fe)

@@ -449,6 +449,10 @@ end
     @test cfg_lit.re_cov_params == (; η = :Ω)
     # known mean [0, 0]: Ω is the second moment of the ALR coordinates about it
     @test cfg_lit.re_mean_offsets == (; η = true)
+    # importance-weighted draws (#591)
+    for m in (model_ln, model_lit)
+        @test fx_weighted_stats_agree(DataModel(m, df; primary_id = :ID, time_col = :t); re = (:η,), outcome = (:y,))
+    end
 end
 
 @testset "SAEM auto-detect: supported RE still detected when another RE family is unsupported" begin

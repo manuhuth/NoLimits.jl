@@ -926,3 +926,32 @@ function _recursive_hmm_loglikelihood(dists, ys)
     end
     return ll
 end
+
+# #591: integer draw weights in `saem_sufficient_statistics` act as replicated draws, up to the
+# common factor (weights sum to the number of draws). The draw of weight zero is NaN and must
+# not be evaluated. Returns whether exactly the named statistics exist and all agree.
+function fx_weighted_stats_agree(dm; re::Tuple, outcome::Tuple = (), hmm::Tuple = ())
+    θ = NoLimits.get_θ0_untransformed(NoLimits.get_fixed(NoLimits.get_model(dm)))
+    ks = [0, 1, 5, 2, 9, 1]
+    es = NoLimits.MCEM_IS(; n_samples = length(ks), proposal = :prior, ramp = false)
+    raw, _ = NoLimits.mcem_e_step(dm, θ, NoLimits.MCEM(; e_step = es), nothing; rng = Random.Xoshiro(8))
+    weighted, replicated = map(1:2) do form
+        map(enumerate(raw)) do (bi, d)
+            m, k = copy(NoLimits.get_draws(d)), circshift(ks, bi)
+            m[:, findfirst(iszero, k)] .= NaN
+            return form == 1 ? NoLimits.RandomEffectPosteriorSample(m, log.(k) .- 700.0, nothing, :importance) :
+                NoLimits.RandomEffectPosteriorSample(
+                    m[:, reduce(vcat, fill.(eachindex(k), k))], nothing, nothing, :mcmc
+                )
+        end
+    end
+    sw, sr = (NoLimits.saem_sufficient_statistics(dm, θ, d) for d in (weighted, replicated))
+    c = length(ks) / sum(ks)
+    additive(a, b, fields) = all(f -> isapprox(a[f], c .* b[f]; rtol = 1.0e-12), fields)
+    return all(s -> (keys(s.re), keys(s.outcome), keys(s.hmm)) == (re, outcome, hmm), (sw, sr)) &&
+        all(
+        n -> sw.re[n].mean ≈ sr.re[n].mean && sw.re[n].second ≈ sr.re[n].second && additive(sw.re[n], sr.re[n], (:n,)),
+        keys(sw.re)
+    ) && all(n -> additive(sw.outcome[n], sr.outcome[n], (:s1, :s2, :ss, :n)), keys(sw.outcome)) &&
+        all(n -> additive(sw.hmm[n], sr.hmm[n], (:sum_w, :sum_wy)), keys(sw.hmm))
+end
