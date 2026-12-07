@@ -607,7 +607,9 @@ end  # @testset "GHQuadrature nodes.jl"
         @test kern(sg25) ≈ NoLimits.batch_loglik_ghq(dm, info, θ, re_m, sg25, const_cache, ll_cache) atol = 1.0e-6
         kern(sg9)
         # 16 extra nodes: only the per-node result vector may grow
-        @test @allocated(kern(sg25)) - @allocated(kern(sg9)) <= 512
+        # `@allocated` also counts other tasks, so take the minimum of a few calls
+        alloc(sg) = minimum(@allocated(kern(sg)) for _ in 1:5)
+        @test alloc(sg25) - alloc(sg9) <= 512
     end
 
     @testset "_ghq_validate_re_distributions: Normal passes" begin
