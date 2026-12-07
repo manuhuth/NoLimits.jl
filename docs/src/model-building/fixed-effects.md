@@ -127,7 +127,9 @@ MvNormal(mu, Diagonal(Omega .^ 2))   # entries are standard deviations
 ```
 
 !!! warning "Bare `MvNormal(mu, Omega)` uses standard deviations"
-    Without `Diagonal`, `MvNormal`, `MvLogNormal` and `MvLogitNormal` receive a vector and use its entries as standard deviations. `@Model` warns when such a parameter is passed bare in `@randomEffects` or `@formulas`, also after a line that only renames it (`S = Omega`). A value passed through a helper function or a longer expression is not checked.
+    Without `Diagonal`, `MvNormal`, `MvLogNormal` and `MvLogitNormal` receive a vector and use its entries as standard deviations. `@Model` warns when such a parameter is passed bare in `@randomEffects` or `@formulas`, also after a line that only renames it (`S = Omega`). A value passed through a helper function or a longer expression is not checked. In `@formulas`, the bare form of `MvLogNormal(mu, Omega)` has no matching method and fails.
+
+    `Diagonal(Omega .^ 2)` defines the same model as the bare form. `SAEM` and `MCEM` use the numeric M-step for this random effect's mean as well, so their estimates agree with those of the bare form only up to Monte Carlo error.
 
 ## Example: Learned Function Approximators
 
