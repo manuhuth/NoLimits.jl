@@ -448,6 +448,10 @@ function _louis_curvature(
             )
             h = 0.1
             f0 = obj(xa)
+            # the Laplace value is no reference at a kink that it does not split accurately (#618)
+            _re_kink_count(
+                dm, infos, θu_of(xa), ebe_cache.bstar_cache.b_star, const_cache, ll_cache; ghq = false
+            )[2] > 0 && return note
             q = map(eachcol(D)) do d
                 d2 = (obj(xa .+ h .* d) - 2 * f0 + obj(xa .- h .* d)) / h^2
                 d2 + dot(d, A .- A0, d)

@@ -679,6 +679,25 @@ end
     v = @test_logs (:warn, r"three or more correlated") min_level = Base.CoreLogging.Warn laplace_marginal(dm, θ)
     @test -5 < v - ex(6)(collect(θ)) < -1   # +22 at the wrong mode
     @test ghq_marginal(dm, θ; level = 3) ≈ ex(6)(collect(θ)) atol = 0.03
+    # the curvature check of the Louis SEs (#584) uses the Laplace value only where it is accurate
+    function curvature(n)
+        fe = NoLimits.get_fixed(_GHQ_LAPL_SITE_MODEL)
+        θt = NoLimits.get_transform(fe)(θ)
+        A = Matrix(100.0I, 4, 4)
+        note = NoLimits._louis_note(
+            A, A, collect(propertynames(θt)), 500, :ok;
+            A_segments = cat((A .* (1 + 0.42 * (-1)^j) for j in 1:10)...; dims = 3)
+        )
+        θmap = NoLimits._LouisThetaMap(getaxes(θt), θt, getaxes(θt), collect(propertynames(θt)), NoLimits.get_inverse_transform(fe))
+        return NoLimits._louis_curvature(
+            note, _ghq_site_dm(ys[1:n], 0.0), θmap, collect(θt); constants_re = NamedTuple(), penalty = NamedTuple(),
+            extra_objective = nothing, ode_args = (), ode_kwargs = NamedTuple(), serialization = NoLimits.EnsembleSerial()
+        ).curvature
+    end
+    f2(x) = -ex(2)([x[1]; exp.(x[2:4])])
+    xt = [θ.a; log.(collect(θ)[2:4])]
+    @test curvature(2).q ≈ [(f2(xt + d) - 2 * f2(xt) + f2(xt - d)) / 0.01 for d in eachcol(Matrix(0.01I, 4, 4))] rtol = 1.0e-2
+    @test curvature(6) === nothing
     # Laplace effects on both levels: -H is singular, the message names them
     @test (@test_logs (:warn, r"effect\(s\) u, η is singular") match_mode = :any laplace_marginal(_ghq_site_dm(ys[1:2], 1.0), θ)) == -Inf
 end
