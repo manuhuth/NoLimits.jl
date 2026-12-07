@@ -1140,6 +1140,11 @@ function _warn_edge_power(
     rep = _edge_power_report(ebe_cache, dm, batch_infos, θu, const_cache, ll_cache, hmode)
     isempty(rep) && return nothing
     txt = join(("$(re) ($(length(v)) individual$(length(v) == 1 ? "" : "s"))" for (re, v) in sort!(collect(rep); by = first)), ", ")
-    @warn "$(label): the distribution of the random effect(s) $(txt) has a density that behaves like a power of the distance to a support edge with an exponent near 0 at the estimate (a Gamma, Weibull or Beta shape parameter near, but not equal to, 1), and the empirical Bayes modes of these individuals lie near that edge. The $(label) approximation is inaccurate there: the objective, and likelihood ratios and AIC computed from it, can be wrong, and the estimates can be affected. Refit with GHQuadrature at its default level = :auto (low fixed levels are inaccurate there, too)."
+    @warn "$(label): the distribution of the random effect(s) $(txt) has a density that behaves like a power of the distance to a support edge with an exponent near 0 at the estimate (a Gamma, Weibull or Beta shape parameter near, but not equal to, 1), and the empirical Bayes modes of these individuals lie near that edge. The $(label) approximation is inaccurate there: the objective, and likelihood ratios and AIC computed from it, can be wrong, and the estimates can be affected. $(_edge_power_advice(batch_infos))"
     return nothing
 end
+
+# `:auto` is refined only when every batch has one random effect (`_ghq_fit_auto`, #617).
+_edge_power_advice(batch_infos) = maximum(get_n_b, batch_infos; init = 0) > 1 ?
+    "Refit with GHQuadrature at a higher level than the default and raise it until the objective is stable. The level can be an integer or a NamedTuple with one level per random effect; the number of nodes grows quickly with the number of random effects per batch. The default level = :auto is not refined when a batch has several random effects, as here, and is inaccurate." :
+    "Refit with GHQuadrature at its default level = :auto (low fixed levels are inaccurate there, too)."

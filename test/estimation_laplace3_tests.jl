@@ -232,7 +232,25 @@ using SciMLBase
         @test (n > 0) == (k < 2)
         @test length(w) == (k < 2)
         isempty(w) || @test occursin("η ($(n) individual", only(w).message)
+        isempty(w) || @test occursin("GHQuadrature at its default level = :auto", only(w).message)
     end
+    # several random effects per batch: `:auto` is not refined there, so it is not recommended (#617)
+    model_ku = @Model model_k begin
+        @randomEffects begin
+            u = RandomEffect(Normal(0.0, 0.2); column = :ID)
+        end
+        @formulas begin
+            y ~ Normal(a + η + u, σ)
+        end
+    end
+    logs, _ = Test.collect_test_logs() do
+        fit_model(
+            DataModel(model_ku, df; primary_id = :ID, time_col = :t), NoLimits.Laplace();
+            constants = (; a = 0.5, λ = 0.6, k = 1.2), serialization = SciMLBase.EnsembleSerial()
+        )
+    end
+    w = only(filter(l -> occursin("exponent near 0", l.message), logs)).message
+    @test occursin("at a higher level than the default", w) && !occursin("at its default level", w)
     # upper edge, shifted and scaled densities; LogNormal is no power at 0
     @test NoLimits._edge_exponent(Beta(3.0, 1.1), 1.0, 1, 1.0e-9) ≈ 0.1 atol = 1.0e-3
     @test NoLimits._edge_exponent(5 + 2 * Weibull(0.9, 0.5), 5.0, -1, 0.01) ≈ -0.1 atol = 1.0e-3

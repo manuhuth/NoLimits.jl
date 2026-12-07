@@ -244,6 +244,8 @@ This release changes the plotting API without deprecation paths:
   a shape near, but not equal to, 1) and the empirical Bayes modes of some individuals lie so
   close to the edge that the estimated error of the approximation exceeds 0.1 for them (#609).
   The objective, the estimates and the convergence flag are unchanged.
+  With several random effects per batch the warning recommends `GHQuadrature` at a higher
+  level than the default, because `level = :auto` is not refined there (#617).
 - `GHQuadrature` fits models whose random effect has an estimated scale, such as
   `0.2 + b * Gamma(k, 1.0)` or `a + b * TDist(5.0)` (#620). Before, the gradient stopped with
   "unsupported support for distribution LocationScale". Random effects that are bounded only
