@@ -480,6 +480,9 @@ This release changes the plotting API without deprecation paths:
   effect, equal to those of the scalar `Normal` one; every candidate scored `-Inf` before.
   `complete_data_loglikelihood(...; eta = :mean)` and the per-individual `re_logprior` with
   a scalar value raised a `MethodError` for the same reason and now work.
+- `SaemixMH` starts the random-walk step of a one-dimensional `MvNormal` or `MvLogNormal`
+  random effect at its prior standard deviation, as for `Normal` and `LogNormal`, instead of
+  at 1. Seeded `SAEM` and `MCEM` results of such models change within Monte Carlo error.
 - `Multistart(serialization = ...)` raises an `ArgumentError` for ensembles other than
   `EnsembleSerial()` and `EnsembleThreads()`, as `fit_model` does (#531); they used to
   run the starts serially without notice.

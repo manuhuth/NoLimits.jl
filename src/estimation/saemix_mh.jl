@@ -272,7 +272,7 @@ function _saemixmh_build_levels(
     return levels
 end
 
-# Return the standard deviation in the bijected (z) space for a scalar RE level.
+# Return the standard deviation in the bijected (z) space for a one-dimensional RE level.
 # Used to initialize domega2 in the correct units — the bijection is what kernels
 # 2 and 3 now propose in, so the initial step size should live in that space.
 function _saemixmh_zspace_std(dist, re_type::Symbol)::Float64
@@ -304,9 +304,10 @@ function _saemixmh_zspace_std(dist, re_type::Symbol)::Float64
         end
         return 1.0
     else
-        # Normal and identity fallback: proposal is in natural space
+        # Normal and identity fallback: proposal is in natural space (MvLogNormal: that of its
+        # inner normal). `only`: a one-dimensional multivariate dist has a 1-vector variance.
         v = try
-            Float64(var(dist))
+            Float64(only(var(re_type == :MvLogNormal ? dist.normal : dist)))
         catch
             NaN
         end
