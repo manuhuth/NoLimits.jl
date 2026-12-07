@@ -2022,7 +2022,7 @@ Partition the FREE (non-`constants`) fixed-effect names into the SAEM hybrid M-s
 routes: `closed_form` (RE covariance/mean parameters, the residual σ, and supported HMM
 emission parameters — resolved exactly as `fit_model(dm, SAEM())` does) and `numerical`
 (everything else, e.g. structural/mean parameters entering the observation model, optimized
-via [`mcem_q_objective_and_gradient`]). The federated driver routes each parameter accordingly.
+via [`mcem_q_objective_and_gradient`](@ref)). The federated driver routes each parameter accordingly.
 
 Pass the same `extra_objective` as to `fit_model`. With an extra term the M-step is no longer
 separable, the fit disables all closed-form updates, and every free parameter is reported as
@@ -2139,11 +2139,11 @@ end
     saem_sufficient_statistics(dm, θ, draws, idx; ...) -> stats
 
 Per-subject-additive SAEM sufficient statistics at natural-scale `θ` and FIXED posterior
-`draws` (`Vector{RandomEffectPosteriorSample}`, one per batch, e.g. from [`mcem_e_step`] or
+`draws` (`Vector{RandomEffectPosteriorSample}`, one per batch, e.g. from [`mcem_e_step`](@ref) or
 [`sample_random_effect_draws`](@ref)).
 Reuses the fit's `_saem_builtin_collect_current_stats`, so for unweighted draws the population
 form (all batches) is bit-identical to the SAEM fit's per-iteration current statistics. The
-result plugs straight into [`saem_closed_form_mstep`].
+result plugs straight into [`saem_closed_form_mstep`](@ref).
 
 `stats` is a NamedTuple `(re, outcome, hmm)`:
 - `re[name] = (family, mean, second, n, known_mean)`: RE moments, `mean = Σx/n`,
@@ -2171,7 +2171,7 @@ weight, not an effective sample size. The sites of a federated fit must therefor
 number of draws per batch, as for unweighted draws. A batch without draws of positive weight
 raises an `ArgumentError`.
 
-Pass the fit's fixed-effect `constants` (as to [`saem_closed_form_mstep`]) so that a random
+Pass the fit's fixed-effect `constants` (as to [`saem_closed_form_mstep`](@ref)) so that a random
 effect whose mean is fixed by them gets its moments about that known mean, as in the fit.
 With batch weights ([`get_weights`](@ref)) every contribution is multiplied by its
 batch weight and `n` is the summed weight, so the aggregation rule above is unchanged.
@@ -2211,7 +2211,7 @@ end
 
 One coordinator-side SAEM closed-form M-step, bit-identical to the SAEM fit's closed-form
 update. Stochastic-approximation-smooths `aggregated_stats` (the summed per-site population
-sufficient statistics from [`saem_sufficient_statistics`]) against the carried
+sufficient statistics from [`saem_sufficient_statistics`](@ref)) against the carried
 `smoothed_state` with step size `γ` (limited for the random-effect statistics as in the fit, see
 `builtin_stats` in [`SAEM`](@ref)), then closed-form updates the eligible parameters.
 
