@@ -95,9 +95,21 @@ const _UQ_RE_DM = DataModel(
     primary_id = :ID, time_col = :t
 )
 # One Laplace fit shared by the Wald and sandwich testsets.
-const _UQ_RE_RES_LAP = fit_model(
-    _UQ_RE_DM, NoLimits.Laplace(; optim_kwargs = (maxiters = 2,))
-)
+const _UQ_RE_RES_LAP = fit_model(_UQ_RE_DM, NoLimits.Laplace())
+
+# Wald covariance from the exact negative log-likelihood `nll(x, y)` of one subject.
+function _uq_exact_vcov(nll, ys, x, vcov)
+    Hi = inv(ForwardDiff.hessian(q -> sum(nll(q, y) for y in ys), x))
+    vcov === :hessian && return Hi
+    G = reduce(hcat, (ForwardDiff.gradient(q -> nll(q, y), x) for y in ys))
+    return Hi * G * G' * Hi
+end
+# `_UQ_RE_RES_LAP` in (a, log ω) with σ at its estimate; Laplace is exact for this model.
+function _uq_re_exact_vcov(vcov)
+    θ = get_params(_UQ_RE_RES_LAP; scale = :untransformed)
+    nll(q, y) = -logpdf(MvNormal(fill(q[1], 2), Symmetric(θ.σ^2 * I(2) + exp(2 * q[2]) * ones(2, 2))), y)
+    return _uq_exact_vcov(nll, ([0.2, 0.25], [0.1, 0.15], [0.3, 0.35]), [θ.a, log(θ.ω)], vcov)
+end
 
 # Single-se no-RE model (profile MLE + mcmc_refit error path).
 const _UQ_SE1_MODEL = @Model begin
@@ -300,6 +312,7 @@ end
     @test get_uq_source_method(uq) == :laplace
     @test get_uq_parameter_names(uq) == [:a, :ω]
     @test size(get_uq_vcov(uq)) == (2, 2)
+    @test get_uq_vcov(uq; scale = :transformed) ≈ _uq_re_exact_vcov(:hessian) rtol = 1.0e-3
     @test size(get_uq_draws(uq)) == (30, 2)
     d = get_uq_diagnostics(uq)
     @test haskey(d, :hessian_reduced)
@@ -874,7 +887,7 @@ end
         y = [0.2, 0.25, 0.1, 0.15, 0.3, 0.35, 0.18, 0.22]
     )
     dm = DataModel(model, df; primary_id = :ID, time_col = :t)
-    res = fit_model(dm, NoLimits.MLE(; optim_kwargs = (maxiters = 2,)))
+    res = fit_model(dm, NoLimits.MLE())
 
     uq = compute_uq(
         res; method = :wald, vcov = :sandwich, n_draws = 30, rng = Random.Xoshiro(12)
@@ -882,6 +895,10 @@ end
     @test get_uq_backend(uq) == :wald
     @test get_uq_source_method(uq) == :mle
     @test size(get_uq_vcov(uq)) == (2, 2)
+    @test get_uq_vcov(uq; scale = :transformed) ≈ _uq_exact_vcov(
+        (q, y) -> -sum(logpdf.(Normal(q[1], exp(q[2])), y)), [df.y[df.ID .== i] for i in 1:4],
+        collect(get_params(res; scale = :transformed)), :sandwich
+    ) rtol = 1.0e-3
     d = get_uq_diagnostics(uq)
     @test d.vcov == :sandwich
 end
@@ -894,6 +911,7 @@ end
     @test get_uq_backend(uq) == :wald
     @test get_uq_source_method(uq) == :laplace
     @test size(get_uq_vcov(uq)) == (2, 2)
+    @test get_uq_vcov(uq; scale = :transformed) ≈ _uq_re_exact_vcov(:sandwich) rtol = 1.0e-3
     d = get_uq_diagnostics(uq)
     @test d.vcov == :sandwich
 end
@@ -1117,11 +1135,15 @@ end
 
     # louis = :online: a fit that never reaches the decreasing-step
     # phase stores no information, and compute_uq falls back with a warning.
-    r_short = fit(NoLimits.SAEM(; progress = false, louis = :online, maxiters = 5))
+    r_loop = fit(NoLimits.SAEM(; progress = false, louis = :online))
+    r_short = fit(
+        NoLimits.SAEM(; progress = false, louis = :online, maxiters = 5);
+        theta_0_untransformed = get_params(r_loop; scale = :untransformed)
+    )
     @test NoLimits.get_notes(r_short).louis.status == :too_few_iterations
     u_short = @test_logs (:warn, r"Louis information unavailable") match_mode = :any compute_uq(r_short; serialization = ser)
     @test get_uq_diagnostics(u_short).approximation_method == :focei
-    r_loop = fit(NoLimits.SAEM(; progress = false, louis = :online))
+    @test se(u_short) ≈ se_exact(r_short) rtol = 1.0e-3
     @test NoLimits.get_notes(r_loop).louis.n >= NoLimits._LOUIS_MIN_ITERS
     @test NoLimits.get_notes(r_loop).louis.se_mc_rel === nothing   # :online is not segmented
     @test all(isapprox.(se(compute_uq(r_loop; serialization = ser)), se_exact(r_loop); rtol = 0.25))

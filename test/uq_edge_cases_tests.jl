@@ -229,13 +229,15 @@ const _UQE_FLOW_MAP_CONSTANTS = (ψ = _UQE_FLOW_MAP_θ0.ψ,)
 end
 
 @testset "UQ edge: MLE/MAP/profile/mcmc_refit with vector FE + NN/SoftTree/Spline" begin
-    res_mle = fit_model(
-        _UQE_FIXED_DM_P, NoLimits.MLE(; optim_kwargs = (maxiters = 2,));
-        constants = _UQE_FIXED_CONSTANTS
-    )
+    res_mle = fit_model(_UQE_FIXED_DM_P, NoLimits.MLE(); constants = _UQE_FIXED_CONSTANTS)
     uq_mle = compute_uq(res_mle; method = :wald, n_draws = 8, rng = Random.Xoshiro(201))
     @test get_uq_source_method(uq_mle) == :mle
     @test get_uq_parameter_names(uq_mle) == [:β_1, :β_2, :a, :σ]
+    V_mle = get_uq_vcov(uq_mle; scale = :transformed)
+    # linear regression with an offset: σ² inv(X'X), and 1 / (2n) for log σ
+    X = [_UQE_FIXED_DF.t _UQE_FIXED_DF.z ones(6)]
+    σ2 = get_params(res_mle; scale = :untransformed).σ^2
+    @test V_mle ≈ cat(σ2 * inv(X'X), 1 / 12; dims = (1, 2)) rtol = 1.0e-3
 
     # Unknown option symbols error; options the resolved backend ignores warn (#486).
     @test_throws ErrorException compute_uq(res_mle; method = :profile, vcov = :foo)
@@ -267,18 +269,12 @@ end
 
     # A fit without a stored DataModel takes one through `dm` (#473).
     res_nd = fit_model(
-        _UQE_FIXED_DM_P, NoLimits.MLE(; optim_kwargs = (maxiters = 2,));
+        _UQE_FIXED_DM_P, NoLimits.MLE();
         constants = _UQE_FIXED_CONSTANTS, store_data_model = false
     )
     @test NoLimits.get_data_model(res_nd) === nothing
     uq_nd = compute_uq(res_nd; dm = _UQE_FIXED_DM_P, n_draws = 8, rng = Random.Xoshiro(201))
-    # two iterations: the Hessian is indefinite and the standard errors are NaN (#602)
-    @test get_uq_vcov(uq_nd; scale = :transformed) ≈ get_uq_vcov(uq_mle; scale = :transformed) nans = true
-    # a penalty makes it positive definite, so that finite covariances are compared
-    pen = (; penalty = (; a = 1.0e3, β = 1.0e3), n_draws = 8)
-    V_pen = get_uq_vcov(compute_uq(res_mle; pen...); scale = :transformed)
-    @test all(isfinite, V_pen)
-    @test get_uq_vcov(compute_uq(res_nd; dm = _UQE_FIXED_DM_P, pen...); scale = :transformed) ≈ V_pen
+    @test get_uq_vcov(uq_nd; scale = :transformed) ≈ V_mle
 
     # A loaded MLE fit keeps its MLE objective in identifiability_report (#491).
     path = tempname() * ".jld2"
@@ -308,20 +304,18 @@ end
     @test get_uq_parameter_names(uq) == [:β_1, :β_2, :a, :σ]
 end
 
+# Also the start of the short MCEM/SAEM fits below, whose Wald Hessian is then positive definite.
+const _UQE_BLOCKS_RES_LAP = fit_model(
+    _UQE_RE_BLOCKS_DM, NoLimits.Laplace(; multistart_n = 1, multistart_k = 1);
+    constants = _UQE_BLOCKS_CONSTANTS
+)
+const _UQE_BLOCKS_START = get_params(_UQE_BLOCKS_RES_LAP; scale = :untransformed)
+
 @testset "UQ edge: Laplace with multivariate + planar-flow REs, vector FE, NN/SoftTree/Spline" begin
     # Single-start EBE solve: assertions here are structural; the multistart>1
     # path is covered by "Laplace multistart options" in estimation_laplace_tests.jl.
-    res_laplace = fit_model(
-        _UQE_RE_BLOCKS_DM,
-        NoLimits.Laplace(;
-            optim_kwargs = (maxiters = 2,),
-            inner_kwargs = (maxiters = 2,),
-            multistart_n = 1, multistart_k = 1
-        );
-        constants = _UQE_BLOCKS_CONSTANTS
-    )
     uq_laplace = compute_uq(
-        res_laplace;
+        _UQE_BLOCKS_RES_LAP;
         method = :wald,
         pseudo_inverse = true,
         n_draws = 8,
@@ -330,6 +324,7 @@ end
     )
     @test get_uq_source_method(uq_laplace) == :laplace
     @test get_uq_parameter_names(uq_laplace) == [:β_1, :β_2, :a, :σ]
+    @test all(isfinite, get_uq_vcov(uq_laplace))
 end
 
 @testset "UQ edge: MCEM/SAEM with multivariate + planar-flow REs, vector FE, NN/SoftTree/Spline" begin
@@ -337,11 +332,12 @@ end
         _UQE_RE_BLOCKS_DM,
         NoLimits.MCEM(;
             maxiters = 2,
-            sample_schedule = 2,
-            turing_kwargs = (n_samples = 2, n_adapt = 2, progress = false),
+            sample_schedule = 100,
+            turing_kwargs = (n_adapt = 20, progress = false),
             optim_kwargs = (maxiters = 2,)
         );
-        constants = _UQE_BLOCKS_CONSTANTS
+        constants = _UQE_BLOCKS_CONSTANTS, theta_0_untransformed = _UQE_BLOCKS_START,
+        rng = Random.Xoshiro(1)
     )
     uq_mcem = compute_uq(
         res_mcem;
@@ -351,6 +347,7 @@ end
     @test get_uq_source_method(uq_mcem) == :mcem
     @test get_uq_parameter_names(uq_mcem) == [:β_1, :β_2, :a, :σ]
     @test get_uq_diagnostics(uq_mcem).approximation_method == :laplace
+    @test all(isfinite, get_uq_vcov(uq_mcem))
 
     res_saem = fit_model(
         _UQE_RE_BLOCKS_DM,
@@ -360,7 +357,8 @@ end
             turing_kwargs = (n_adapt = 2, progress = false),
             optim_kwargs = (maxiters = 2,)
         );
-        constants = _UQE_BLOCKS_CONSTANTS
+        constants = _UQE_BLOCKS_CONSTANTS, theta_0_untransformed = _UQE_BLOCKS_START,
+        rng = Random.Xoshiro(1)
     )
     uq_saem = compute_uq(
         res_saem;
@@ -370,4 +368,5 @@ end
     @test get_uq_source_method(uq_saem) == :saem
     @test get_uq_parameter_names(uq_saem) == [:β_1, :β_2, :a, :σ]
     @test get_uq_diagnostics(uq_saem).approximation_method == :laplace
+    @test all(isfinite, get_uq_vcov(uq_saem))
 end
