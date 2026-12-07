@@ -582,7 +582,8 @@ that `Laplace`/`FOCEI`/`GHQuadrature` maximize.
 - `sa_schedule_fn = nothing`: for `:custom`, a callable `(iter, opts) -> γ ∈ [0, 1]`.
 - `n_chains::Int = 1`: MCMC chains per batch and iteration; the draws of all chains enter
   the statistics. `auto_small_n_chains::Bool = true` raises `n_chains` so that
-  `n_batches * n_chains` reaches `small_n_chain_target::Int = 50`.
+  `n_batches * n_chains` reaches `small_n_chain_target::Int = 50`. Use more chains, for
+  example 5, when a random-effect SD is weakly identified; a larger `maxiters` does not help.
 - `sa_anneal_targets = NamedTuple()`, `sa_anneal_schedule = :exponential`,
   `sa_anneal_iters = nothing` (resolves to `t0`, so `t0 = 0` gives no floor), `sa_anneal_alpha::Float64 = 0.95`: decaying
   lower floor on RE variance parameters, starting at `alpha` times the initial value. Empty
