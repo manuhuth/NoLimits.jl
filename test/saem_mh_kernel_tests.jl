@@ -529,6 +529,10 @@ end
         θ = NoLimits.get_θ0_untransformed(NoLimits.get_fixed(model))
         terms = NoLimits._saem_scale_terms(d, θ, NoLimits._saem_re_family_map(d), NoLimits.get_names(NoLimits.get_fixed(model)))
         @test sort([(x.target, x.comps, x.power) for x in terms]; by = x -> x[2]) == want
+        # 2: a free spread without a step, 1: one factor for several components of a batch
+        _, bis, _ = NoLimits.build_re_batch_infos(d, NamedTuple())
+        level = NoLimits._saem_spread_level(d, θ, NoLimits.get_names(NoLimits.get_fixed(model)), NoLimits._saem_scale_init(d, terms, bis, [:η]), ())
+        @test level == (isempty(want) && dist.args[1] !== :Exponential ? 2 : any(w -> length(w[2]) > 1 && w[1] !== :Ω, want) ? 1 : 0)
         isempty(terms) && continue
         # θ(u) multiplies the covariance by exp.(u) on both sides and keeps the location
         u = [0.3, -0.2][1:last(terms[end].u)]
@@ -654,6 +658,18 @@ end
     @test θn.A * ch[3][1][1] ≈ θA.A * exp(0.3) && θn.A > θA.A
     @test st.re.η.mean ≈ mom(ch).mean && st.re.η.second ≈ mom(ch).second
 
+    # No parameter scales this SD, so ω can stay at a low start value; such a fit must not count as converged
+    nostep = @Model fx_re_model() begin
+        @randomEffects begin
+            η = RandomEffect(Normal(0.0, sqrt(ω^2 + 1.0e-4)); column = :ID)
+        end
+    end
+    dmn = DataModel(nostep, df; primary_id = :ID, time_col = :t)
+    @test !any(1:8) do s
+        res = fit_model(dmn, SAEM(; progress = false); rng = Xoshiro(s), theta_0_untransformed = start(dmn; a = 0.8, ω = 0.03, σ = 0.4), store_eb_modes = false)
+        NoLimits.get_converged(res) && NoLimits.get_params(res; scale = :untransformed).ω < 0.15
+    end
+
     # κ is annealed to the fixed slope b = 0.5; its mean moves with its draws
     an = @Model begin
         @covariates begin
@@ -736,6 +752,9 @@ end
     @test f(true, nothing) && !f(false, nothing)
     @test f(false, sc(0.7, 0.2)) && !f(false, sc(0.7, 0.6)) && !f(false, sc(0.8, 0.2))
     @test f(true, sc(0.8, 0.2)) && !f(true, sc(1.0, 0.2)) && f(true, sc(1.5, 0.6))
+    # a random-effect spread that the scale step does not cover (#613)
+    @test !f(true, nothing, 1) && !f(true, nothing, 2) && f(true, sc(1.5, 0.6), 1)
+    @test f(false, sc(0.4, 0.2), 2) && !f(true, sc(0.4, 0.3), 2) && !f(true, sc(0.6, 0.2), 2)
 end
 
 @testset "SaemixMH Normal RE recovery" begin

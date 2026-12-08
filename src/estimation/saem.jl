@@ -709,6 +709,7 @@ that `Laplace`/`FOCEI`/`GHQuadrature` maximize.
   information give the distance of the estimate from the maximum of the likelihood in
   standard errors (`get_notes(res).score_check`). A fit that ran to `maxiters` is converged
   when this distance is small, and a fit that passed the drift tests is not when it is large.
+  The limits are stricter for a random-effect spread without a scale step.
   Louis draws no random numbers from the fit's streams, so the estimates are bitwise
   identical for every value. No information is stored under `MiniBatch` or
   `anneal_to_fixed`.
@@ -2533,9 +2534,9 @@ _saem_scaled(x, m, a, islog) = islog ? exp(m + a * (log(x) - m)) : m + a * (x - 
 _saem_moved(x, m, u, islog, shift) = iszero(shift) ? _saem_scaled(x, m, exp(u), islog) : x + shift * u
 
 # Location and covariance of a random effect on the scale its δ is taken on.
-_saem_re_moments(d::Union{Normal, LogNormal}) = [Distributions.params(d)[1]], fill(abs2(Distributions.params(d)[2]), 1, 1)
+_saem_re_moments(d::Union{Normal, LogNormal, Distributions.LogitNormal}) = [Distributions.params(d)[1]], fill(abs2(Distributions.params(d)[2]), 1, 1)
 _saem_re_moments(d) = collect(Distributions.mean(d)), Matrix(Distributions.cov(d))
-_saem_re_moments(d::Distributions.MvLogNormal) = _saem_re_moments(d.normal)
+_saem_re_moments(d::Union{Distributions.MvLogNormal, Distributions.MvLogitNormal}) = _saem_re_moments(d.normal)
 
 # How the change θ -> θn(c), c = 0.9 and 0.8, scales the random effect: (; comps, power) when it
 # multiplies the SDs of `comps` by c^power in all individuals and changes nothing else.
@@ -2890,6 +2891,33 @@ _em_offset(penalty, extra) = θu -> _penalty_value(θu, penalty) + (extra === no
 const _SAEM_SCORE_TOL = 0.75
 const _SAEM_SCORE_MC_TOL = 0.5
 const _SAEM_SCORE_REJECT = 0.5
+# Largest Monte Carlo error where a random-effect spread has no scale step (#613).
+const _SAEM_SCORE_MC_STRICT = 0.25
+
+# How far the scale step covers the free spreads of the normal-type random effects: 0, all; 1, all,
+# but some without the grid search; 2, not all. A spread that is not covered can stay far below
+# its estimate, where the stopping test passes and the information is indefinite.
+function _saem_spread_level(dm::DataModel, θ, free_names, sc, annealed)
+    model = get_model(dm)
+    builder = create_random_effect_distribution(get_random(model))
+    θn = copy(θ)
+    for s in free_names
+        setproperty!(θn, s, map(x -> iszero(x) ? oftype(x, 0.1) : 0.9x, getproperty(θ, s)))
+    end
+    for cc in unique(get_const_cov(ind) for ind in get_individuals(dm))
+        d0, d1 = (builder(x, cc, get_model_funs(model), get_helper_funs(model)) for x in (θ, θn))
+        for re in setdiff(keys(d0), annealed)
+            d = getproperty(d0, re)
+            d isa Union{Normal, LogNormal, Distributions.LogitNormal, Distributions.AbstractMvNormal, Distributions.MvLogNormal, Distributions.MvLogitNormal} || continue
+            v0, v1 = diag(_saem_re_moments(d)[2]), diag(_saem_re_moments(getproperty(d1, re))[2])
+            for k in eachindex(v0)
+                isapprox(v0[k], v1[k]; rtol = 1.0e-8) && continue
+                sc !== nothing && any(t -> t.re === re && k in t.comps, sc.terms) || return 2
+            end
+        end
+    end
+    return sc !== nothing && any(w -> !allunique(w.iu), sc.work) ? 1 : 0
+end
 
 # Newton step and its Monte Carlo sd (batch means over the segments of the draws) per free
 # coordinate, both in standard errors. A coordinate held at a bound by its score is left out
@@ -2918,9 +2946,11 @@ function _saem_score_distance(st, A, dm::DataModel, batch_infos, x::Vector{Float
     return (; distance, mc_sd)
 end
 
-# Final flag from the window test and the check (`nothing`: not available).
-function _saem_score_converged(window::Bool, sc)
-    sc === nothing && return window
+# Final flag from the window test and the check (`nothing`: not available). `level`: see
+# `_saem_spread_level`, 0 when no check was attempted.
+function _saem_score_converged(window::Bool, sc, level::Int = 0)
+    sc === nothing && return window && level == 0
+    level == 2 && return maximum(sc.distance) <= _SAEM_SCORE_REJECT && maximum(sc.mc_sd) <= _SAEM_SCORE_MC_STRICT
     maximum(sc.distance) <= _SAEM_SCORE_TOL && maximum(sc.mc_sd) <= _SAEM_SCORE_MC_TOL && return true
     return window && maximum(sc.distance .- 2 .* sc.mc_sd) <= _SAEM_SCORE_REJECT
 end
@@ -6022,8 +6052,12 @@ function _fit_model(
             offset = louis_check ? nothing : _em_offset(penalty, extra_objective) ∘ louis_st.map
         ) : nothing
     window_converged = converged
-    converged = _saem_score_converged(window_converged, score_check)
-    if window_converged && !converged
+    spread_level = method.saem.louis === :posterior && louis_st !== nothing ?
+        _saem_spread_level(dm, θ_hat_u, louis_names, scale_st, keys(anneal_initial_sds)) : 0
+    converged = _saem_score_converged(window_converged, score_check, spread_level)
+    if window_converged && !converged && (score_check === nothing || spread_level == 2)
+        @warn "SAEM: the iterates passed the stopping test, but this does not show convergence here: the spread of a random effect $(spread_level == 2 ? "has no scale step" : "is shared by several levels or components of a batch"), and the score and information at the estimate do not confirm a maximum. The fit is marked as not converged; compare with a larger start value of the spread, more chains or another estimator."
+    elseif window_converged && !converged
         d, k = findmax(score_check.distance)
         @warn "SAEM: the iterates passed the stopping test, but the score at the estimate puts $(louis_coords[k]) about $(round(d; sigdigits = 2)) standard errors from the maximum of the likelihood. The fit is marked as not converged; raise maxiters or start from this estimate."
     end
