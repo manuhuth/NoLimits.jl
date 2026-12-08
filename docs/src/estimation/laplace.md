@@ -405,6 +405,9 @@ fitted, because the derivatives of its normalizing constant are not available; a
   random effect in the mean, the value can be wrong by more than 1 per level, as with the
   standard formula. [`GHQuadrature`](ghquadrature.md) at its default `level = :auto` can be used
   as a check for batches with one random effect.
+  Such a value can also jump as the parameters change, where one expansion point disappears or the
+  search finds another one. This was seen mostly for `Normal((η - 2)^2, σ)` and exponential decay
+  in the random effect; for the first, single values were far too low.
 - Which batches are treated depends on the distributions in the model, not on the parameter
   values. The standard formula is kept for a batch that also has an outcome or random effect with
   a kink (`Distributions.Laplace`) or a random effect of a type with another support edge. There
