@@ -11,7 +11,8 @@
 #     log f(b̂) + q/2 log 2π - 1/2 logdet P + u_j²/2 + log Φ(z_j - u_j).
 # In general the term is the log Gaussian probability of the support box (both edges of a
 # coordinate together, #596) under the tilted expansion; exact for up to two coordinates
-# within 8.3 SD of an edge, the sum of the one-dimensional terms beyond. Edges farther than
+# within 8.3 SD of an edge. More of them are integrated along their nested structure
+# (laplace_nest.jl), or, without one, as a sum of one-dimensional terms. Edges farther than
 # 8.3 SD contribute exactly 0 in Float64, and such batches take the interior code path.
 #
 # A `Distributions.Laplace(μ, s)` random effect has a kink of log f at μ (#595): the slope
@@ -104,6 +105,40 @@ function _edge_bounds(dm::DataModel, info::REBatchInfo, tctx; pin::Bool = false)
         return nothing
     end
     return isempty(lo) ? nothing : (lo, hi)
+end
+
+# At an edge of infinite density (a Gamma, Weibull or Beta shape below 1) the joint density has
+# its supremum, and a local mode can exist besides it. `_edge_bounds(pin = true)` at a point b,
+# with such an edge where the solve ran into it (within 1e-6 of the scale of the distribution).
+_edge_density_infinite(d, e) = isfinite(e) && logpdf(d, e) == Inf
+_edge_hold_distance(d, e) = 1.0e-6 * abs(quantile(d, 0.5) - e)
+function _edge_hold_bounds(dm::DataModel, info::REBatchInfo, tctx, bounds, b)
+    tctx === nothing && return bounds
+    nb = get_n_b(info)
+    bounds = bounds === nothing ? bounds : copy.(bounds)
+    _edge_foreach_coord(dm, info, tctx.dists) do j, _, d
+        for (e, s) in zip(_edge_support(d), (-1, 1))
+            _edge_density_infinite(d, e) || continue
+            abs(b[j] - e) <= _edge_hold_distance(d, e) || continue
+            bounds === nothing && (bounds = (fill(-Inf, nb), fill(Inf, nb)))
+            bounds[s == -1 ? 1 : 2][j] = _edge_held(d, e, s)
+        end
+        return nothing
+    end
+    return bounds
+end
+
+# g without the slopes of the coordinates held there.
+function _edge_hold_project(g, dm::DataModel, info::REBatchInfo, θ::ComponentArray, b, cache::_LLCache)
+    tctx = _safe_theta_ctx(dm, info, θ, cache)
+    tctx === nothing && return g
+    g = copy(g)
+    _edge_foreach_coord(dm, info, tctx.dists) do j, _, d
+        any(((e, s),) -> _edge_density_infinite(d, e) && b[j] == _edge_held(d, e, s), zip(_edge_support(d), (-1, 1))) &&
+            (g[j] = 0)
+        return nothing
+    end
+    return g
 end
 
 # Edges that enter the one-sided term at the mode b: coordinate `js[m]`, side `sg[m]` (-1
@@ -485,7 +520,7 @@ function _edge_warn_singular(dm::DataModel, info::REBatchInfo, θ::ComponentArra
         (isfinite(l) || isfinite(h) || _split_kink(d) !== nothing) && !(re in names) && push!(names, re)
         return nothing
     end
-    @warn "Laplace/FOCEI: the curvature -H of the random effect(s) $(join(names, ", ")) is singular at the empirical Bayes mode (for example additive random effects with a log density linear on the support, such as Exponential, or linear on each side of a kink, such as `Distributions.Laplace`), so the Laplace approximation is undefined. The objective is -Inf there. Use GHQuadrature or a random effect with curvature (e.g. a Normal random effect, on the log scale for a positive one)." maxlog = 1
+    @warn "Laplace/FOCEI: the curvature -H of the random effect(s) $(join(names, ", ")) is singular at the empirical Bayes mode (for example crossed random effects with a log density linear on the support, such as Exponential, or linear on each side of a kink, such as `Distributions.Laplace`), so the Laplace approximation is undefined. The objective is -Inf there. Use GHQuadrature or a random effect with curvature (e.g. a Normal random effect, on the log scale for a positive one)." maxlog = 1
     return nothing
 end
 
@@ -544,6 +579,9 @@ function _edge_obj_term(
         adaptive = hessian.adaptive, scale_factor = hessian.scale_factor,
         hmode = hmode, tctx = tctx, hess_cache = hess_cache, use_cache = use_cache
     )
+    # three or more coupled coordinates, or -H singular (laplace_nest.jl)
+    nested = _nest_obj_term(dm, info, θ, b, const_cache, cache, bi, logdet, H, coords; tctx = tctx, ebe = ebe)
+    nested === nothing || return nested
     # infeasible, not `nothing`: the block-arrow path factorizes the same matrix separately
     if logdet == Inf
         _edge_singular(H) && _edge_warn_singular(dm, info, θ, cache)
@@ -638,6 +676,8 @@ function _edge_grad_batch(
         hess_cache = hess_cache, use_cache = use_cache, coords = coords, kink = kink
     )
     val === nothing && return nothing
+    haskey(val, :nest) &&
+        return _nest_grad_term(dm, info, θ, b, const_cache, cache, bi, coords, val; hmode = hmode, bstar_cache = bstar_cache)
     kink === missing &&
         (kink = _edge_kink_set(dm, info, θ, b, const_cache, cache, bi, ebe, coords))
     nb = length(b)
@@ -770,12 +810,26 @@ function _edge_pin(
         end
         free = findall(==(0), act)
         (isempty(free) || maximum(abs, view(g, free)) <= tight) && break
-        chol, _ = _laplace_cholesky_negH(
-            H[free, free]; jitter = 1.0e-6, max_tries = 8, growth = 10.0,
-            adaptive = true, scale_factor = 1.0e-6
-        )
-        (chol === nothing || chol.info != 0) && break
-        Δ = chol \ g[free]
+        Δ = Float64[]
+        while true
+            chol, _ = _laplace_cholesky_negH(
+                H[free, free]; jitter = 1.0e-6, max_tries = 8, growth = 10.0,
+                adaptive = true, scale_factor = 1.0e-6
+            )
+            (chol === nothing || chol.info != 0) && break
+            Δ = chol \ g[free]
+            # a coordinate just released that the joint step moves back across its kink or
+            # edge stays there in this step: no step length would increase f
+            back = [g[j] * d < 0 && (b[j] in (lo[j], hi[j], μ[j]) || b[j] == prevfloat(μ[j], 2)) for (j, d) in zip(free, Δ)]
+            any(back) || break
+            for j in free[back]
+                b[j] == prevfloat(μ[j], 2) && (b[j] = μ[j])
+                act[j] = b[j] == μ[j] ? 3 : b[j] == lo[j] ? -1 : 1
+            end
+            free = free[.!back]
+            Δ = Float64[]
+        end
+        isempty(Δ) && break
         α = 1.0
         moved = false
         clamped = false
@@ -792,7 +846,8 @@ function _edge_pin(
             end
             b_try == b && break
             f_try = f(b_try)
-            if isfinite(f_try) && pred > 0 && f_try >= fval + 1.0e-4 * pred
+            # the last Newton steps change f by less than its rounding error
+            if isfinite(f_try) && pred > 0 && f_try >= fval + 1.0e-4 * pred - 1.0e-13 * (1 + abs(fval))
                 b, b_try = b_try, b
                 moved = true
                 break
@@ -829,7 +884,11 @@ function _edge_kinks(dm::DataModel, info::REBatchInfo, tctx)
     drop = zeros(length(μ))
     _edge_foreach_coord(dm, info, tctx.dists) do j, _, d
         m = _split_kink(d)
-        m === nothing && return nothing
+        if m === nothing   # a mixture with one kink
+            ks = _re_kinks(d)
+            length(ks) == 1 && ((μ[j], drop[j]) = (_kink_up(ks[1][1]), ks[1][2]))
+            return nothing
+        end
         μ[j] = _kink_up(m)
         drop[j] = 2 / Float64(_laplace_value(scale(_kink_laplace(d))))
         return nothing
@@ -1014,7 +1073,7 @@ function _edge_report(
         length(b) == get_n_b(info) || continue
         tctx = _safe_theta_ctx(dm, info, θu, ll_local)
         bounds = _edge_bounds(dm, info, tctx)
-        bounds === nothing && continue
+        (bounds === nothing || _power_batch(dm, info, θu, const_cache, ll_local, tctx) !== nothing) && continue
         lo, hi = bounds
         g, _ = _laplace_gradb_cached!(ebe_cache, bi, dm, info, θu, const_cache, ll_local, b)
         _edge_foreach_coord(dm, info, tctx.dists) do j, re, d
@@ -1083,6 +1142,15 @@ function _edge_exponent(d, e::Float64, s::Int, h::Float64)
     return abs(κ1 - κ(δ / 10)) <= 0.01 ? κ1 : NaN
 end
 
+# Where the batch is expanded: at its mode, or at the mode with Normal densities in place of the
+# mixtures when the levels of all mixtures are integrated (`_nest_mix_term`).
+function _edge_power_point(ebe_cache, bi, dm, info, θu, const_cache, cache, b, tctx)
+    mix = _kink_mixture(dm, info, θu, const_cache, cache)
+    (mix === nothing || length(_kink_combos(mix)) > 1) && return ebe_cache, bi, dm, const_cache, b, tctx
+    dmc, ebe, cc = only(_kink_foreach_part(tuple, dm, info, θu, const_cache, cache, b, mix))
+    return ebe, 1, dmc, cc, ebe.bstar_cache.b_star[1], _safe_theta_ctx(dmc, info, θu, cache)
+end
+
 # Post-fit: individuals per RE with a level whose estimated error exceeds `_EDGE_POWER_TOL`.
 function _edge_power_report(
         ebe_cache::_LaplaceCache, dm::DataModel, batch_infos, θu::ComponentArray,
@@ -1093,9 +1161,11 @@ function _edge_power_report(
     llc = ll_cache isa AbstractVector ? ll_cache[1] : ll_cache
     lc = get_laplace_cache(get_re_group_info(dm))
     for (bi, info) in enumerate(batch_infos)
-        b = ebe_cache.bstar_cache.b_star[bi]
-        (get_n_b(info) == 0 || length(b) != get_n_b(info) || iszero(_batch_weight(dm, get_inds(info)))) && continue
-        tctx = _safe_theta_ctx(dm, info, θu, llc)
+        b0 = ebe_cache.bstar_cache.b_star[bi]
+        (get_n_b(info) == 0 || length(b0) != get_n_b(info) || iszero(_batch_weight(dm, get_inds(info)))) && continue
+        tctx0 = _safe_theta_ctx(dm, info, θu, llc)
+        (tctx0 === nothing || _power_batch(dm, info, θu, const_cache, llc, tctx0) !== nothing) && continue
+        ebe, i, dmx, cc, b, tctx = _edge_power_point(ebe_cache, bi, dm, info, θu, const_cache, llc, b0, tctx0)
         tctx === nothing && continue
         hits = Tuple{Int, Symbol, Float64, Float64}[]   # coordinate, RE, κ, distance from the edge
         _edge_foreach_coord(dm, info, tctx.dists) do j, re, d
@@ -1109,7 +1179,7 @@ function _edge_power_report(
         end
         isempty(hits) && continue
         P = try
-            _mode_negH(ebe_cache, bi, dm, info, θu, b, const_cache, llc, hmode, tctx)
+            _mode_negH(ebe, i, dmx, info, θu, b, cc, llc, hmode, tctx)
         catch err
             _is_numeric_error(err) || rethrow(err)
             continue
@@ -1140,11 +1210,6 @@ function _warn_edge_power(
     rep = _edge_power_report(ebe_cache, dm, batch_infos, θu, const_cache, ll_cache, hmode)
     isempty(rep) && return nothing
     txt = join(("$(re) ($(length(v)) individual$(length(v) == 1 ? "" : "s"))" for (re, v) in sort!(collect(rep); by = first)), ", ")
-    @warn "$(label): the distribution of the random effect(s) $(txt) has a density that behaves like a power of the distance to a support edge with an exponent near 0 at the estimate (a Gamma, Weibull or Beta shape parameter near, but not equal to, 1), and the empirical Bayes modes of these individuals lie near that edge. The $(label) approximation is inaccurate there: the objective, and likelihood ratios and AIC computed from it, can be wrong, and the estimates can be affected. $(_edge_power_advice(batch_infos))"
+    @warn "$(label): the distribution of the random effect(s) $(txt) has a density that behaves like a power of the distance to a support edge with an exponent near 0 at the estimate (a Gamma, Weibull or Beta shape parameter near, but not equal to, 1), and the empirical Bayes modes of these individuals lie near that edge. The $(label) approximation is inaccurate there: the objective, and likelihood ratios and AIC computed from it, can be wrong, and the estimates can be affected. Refit with GHQuadrature at its default level = :auto."
     return nothing
 end
-
-# `:auto` is refined only when every batch has one random effect (`_ghq_fit_auto`, #617).
-_edge_power_advice(batch_infos) = maximum(get_n_b, batch_infos; init = 0) > 1 ?
-    "Refit with GHQuadrature at a higher level than the default and raise it until the objective is stable. The level can be an integer or a NamedTuple with one level per random effect; the number of nodes grows quickly with the number of random effects per batch. The default level = :auto is not refined when a batch has several random effects, as here, and is inaccurate." :
-    "Refit with GHQuadrature at its default level = :auto (low fixed levels are inaccurate there, too)."

@@ -580,9 +580,6 @@ end
         dm_ext = DataModel(ext, df; primary_id = :ID, time_col = :t)
         cfg = NoLimits._saem_resolve_closed_form_config(dm_ext, opts)
         @test cfg.re_cov_params == target
-        # the scale step (#613) squares its factors for variances and leaves the sds alone
-        θ0 = NoLimits.get_θ0_untransformed(NoLimits.get_fixed(ext))
-        @test length(NoLimits._saem_scale_terms(dm_ext, θ0, cfg.re_cov_params, cfg.re_family_map, (;), (;))) == length(target)
         isempty(target) || fx_check_scale_step(dm_ext, :Ω, :mvnormal)
     end
 
@@ -628,14 +625,98 @@ end
             end
             @test any(l -> occursin(Regex("^$label: re_(cov|mean)_params.η = .* does not hold the"), l.message), logs) == !kept
             @test cfg.re_cov_params == (kept ? covs : (;)) && cfg.re_mean_params == (kept ? means : (;))
-            θ0 = NoLimits.get_θ0_untransformed(NoLimits.get_fixed(ext))
-            kept || @test isempty(NoLimits._saem_scale_terms(dm_ext, θ0, cfg.re_cov_params, cfg.re_family_map, (;), (;)))
         end
         dist == :(Normal(m + x, v)) || continue
         # :auto subtracts the detected offset x before the update, so both targets stay
         cfg = NoLimits._saem_resolve_closed_form_config(dm_ext, NoLimits.SAEM(; kw..., builtin_stats = :auto).saem)
         @test cfg.re_cov_params == covs && cfg.re_mean_params == means && haskey(cfg.re_mean_offsets, :η)
     end
+
+    # Without a mean target the covariance is centered on each level's mean, unless that is a
+    # common free parameter (#621). Entries: distribution, centered on the level means.
+    cf = NoLimits.SAEM(; builtin_stats = :closed_form, re_cov_params = (; η = :v)).saem
+    for (dist, centered) in (
+            (:(Normal(m, v)), false), (:(Normal(0.0, v)), true), (:(Normal(x, v)), true),
+            (:(Normal(m + x, v)), true), (:(Normal(m * x, v)), true), (:(LogNormal(m * x, v)), true),
+        )
+        ext = @eval @Model $model_dv begin
+            @covariates begin
+                x = ConstantCovariate(constant_on = :ID)
+            end
+            @fixedEffects begin
+                m = RealNumber(0.5)
+                v = RealNumber(1.0, scale = :log)
+            end
+            @randomEffects begin
+                η = RandomEffect($dist; column = :ID)
+            end
+            @formulas begin
+                y ~ Normal(η + Ω[1], σ)
+            end
+        end
+        dm_ext = DataModel(ext, df; primary_id = :ID, time_col = :t)
+        cfg = NoLimits._saem_resolve_closed_form_config(dm_ext, cf)
+        @test cfg.re_cov_params == (; η = :v) && haskey(cfg.re_mean_offsets, :η) == centered
+        # a mean fixed by `constants` is known
+        cfg = NoLimits._saem_resolve_closed_form_config(dm_ext, cf; constants = (; m = 0.5))
+        @test haskey(cfg.re_mean_offsets, :η)
+    end
+
+    # Outcome targets: a parameter that is not what the update writes, or that is used elsewhere,
+    # is left to the numeric M-step (#621). `late` differs from 1 only in the last individual.
+    df2 = DataFrame(ID = repeat(1:3, inner = 2), t = repeat([0.0, 1.0], 3), late = repeat([1.0, 1.0, 2.0], inner = 2), y = 0.1:0.1:0.6, z = 0.6:-0.1:0.1)
+    for (dy, dz, target, kept) in (
+            (:(Normal(a + η, s)), :(Normal(a, s)), :s, :s),
+            (:(Normal(a + η, 1.0 * s)), :(Normal(a, s)), :s, :s),
+            (:(Normal(a + η, sqrt(s))), :(Normal(a, sqrt(s))), :s, (;)),
+            (:(Normal(a + η, sqrt(σ))), :(Normal(a, sqrt(σ))), :σ, (;)),
+            (:(Normal(a + η, s * late)), :(Normal(a, s)), :s, (;)),
+            (:(Normal(a + η + s, s)), :(Normal(a, s)), :s, (;)),
+            (:(Normal(a + η, s)), :(Normal(a, 0.5)), :s, (; y = :s)),
+            (:(Normal(a + η, s)), :(Normal(a, sqrt(σ))), (; y = :s, z = :σ), (; y = :s)),
+            (:(Normal(a + η, s)), :(Normal(a, s)), (; y = :s), (;)),
+            (:(censored(Normal(a + η, sqrt(s)), 0.0, Inf)), :(Normal(a, σ)), (; y = :s, z = :σ), (; z = :σ)),
+            (:(LogNormal(a + η, s)), :(Exponential(1 / σ)), (; y = :s, z = :σ), (; y = :s)),
+            (:(Normal(a + η, s)), :(Normal(a, ω)), (; y = :s, z = :ω), (; y = :s)),
+        )
+        ext = @eval @Model begin
+            @covariates begin
+                t = Covariate()
+                late = ConstantCovariate(constant_on = :ID)
+            end
+            @fixedEffects begin
+                a = RealNumber(0.1)
+                ω = RealNumber(0.5, scale = :log)
+                s = RealNumber(1.0, scale = :log)
+                σ = RealNumber(0.3, scale = :log)
+            end
+            @randomEffects begin
+                η = RandomEffect(Normal(0.0, ω); column = :ID)
+            end
+            @formulas begin
+                y ~ $dy
+                z ~ $dz
+            end
+        end
+        dm_ext = DataModel(ext, df2; primary_id = :ID, time_col = :t)
+        kw = (; builtin_stats = :closed_form, re_cov_params = (; η = :ω), (target === :σ ? (;) : (; resid_var_param = target))...)
+        for (label, o) in (("SAEM", NoLimits.SAEM(; kw...).saem), ("MCEM", NoLimits._mcem_saem_opts(NoLimits.MCEM(; kw...))))
+            logs, cfg = Test.collect_test_logs() do
+                NoLimits._saem_resolve_closed_form_config(dm_ext, o; label = label)
+            end
+            @test cfg.resid_var_param == kept
+            warned = any(l -> startswith(l.message, "$label: resid_var_param = "), logs)
+            @test warned == !(kept == target || dz == :(Normal(a, 0.5)))
+        end
+    end
+
+    # two of three outcomes share s: their statistics are pooled, not overwritten
+    st(s1) = (; family = :normal, s1, s2 = 0.0, ss = 0.0, n = 4)
+    stats = (; outcome = (; y1 = st(4.0), y2 = st(36.0), y3 = st(16.0)), re = (;), hmm = (;))
+    upd = NoLimits._saem_builtin_updates_from_smoothed_stats(
+        dm_dv, ComponentArray(s = 1.0, σ = 1.0), stats, (; y1 = :s, y2 = :s, y3 = :σ), (;), (;), (;)
+    )
+    @test upd.s ≈ sqrt(5) && upd.σ ≈ 2
 end
 
 @testset "SAEM auto-detect: partial outcome mapping keeps only direct-symbol targets" begin

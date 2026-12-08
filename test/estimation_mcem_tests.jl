@@ -1389,7 +1389,7 @@ end
         @test θm.a ≈ θ.a + δ
         @test S[1][1, 3] ≈ vals[1] - δ
         bch = [[[v]] for v in vals]
-        θs = NoLimits._saem_center!(
+        θs, _ = NoLimits._saem_center!(
             cp, copy(θ), d, bis, [[v] for v in vals], bch, [Any[nothing] for _ in bis],
             NoLimits._init_saem_sample_store(1, 0.0, 1, bis), cc, llc, re_names, 1, 0.25
         )

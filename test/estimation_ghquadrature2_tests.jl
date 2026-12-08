@@ -640,13 +640,13 @@ end
         dm = _ghq_site_dm(ys[1:n], s)
         θ = ComponentArray(a = 1.0, σ = 0.3, b = b, o = 0.5)
         ex(v) = _ghq_site_exact(ys[1:n], s, v)
-        @test (@test_logs min_level = Base.CoreLogging.Warn ghq_marginal(dm, θ; level = 3)) ≈ ex(collect(θ)) atol = 0.03
+        @test (@test_logs min_level = Base.CoreLogging.Warn ghq_marginal(dm, θ; level = 3)) ≈ ex(collect(θ)) atol = 1.0e-6
         (b == 0.05 && n == 8) || continue
         gh = NoLimits.GHQuadrature(level = 3)
         v, g = @test_logs min_level = Base.CoreLogging.Warn NoLimits.objective_and_gradient(gh, dm, θ)
         obj(x) = NoLimits.objective_and_gradient(gh, dm, ComponentArray(x, getaxes(θ)))[1]
         @test collect(g) ≈ FiniteDifferences.grad(fdm, obj, collect(θ))[1] rtol = 1.0e-5
-        @test collect(g) ≈ ForwardDiff.gradient(ex, collect(θ)) rtol = 0.02
+        @test collect(g) ≈ ForwardDiff.gradient(ex, collect(θ)) rtol = 1.0e-5
     end
 end
 
@@ -663,22 +663,54 @@ end
     @test sum(sl) ≈ e[1].u / θ.o^2 atol = 1.0e-6
     # the check of stored modes rejects a kink coordinate whose slope does not hold it
     @test NoLimits._edge_projected_norm([12.0, 0.0], ([1, 2], [0, 0], [true, true])) == 12.0
+    # warm starts next to the mode, all individuals at their kinks: the last Newton steps change
+    # f by less than its rounding error, and the solve was given up at its start
+    setup(d) = (NoLimits.build_re_batch_infos(d, NamedTuple())[2][1], NoLimits.build_re_batch_infos(d, NamedTuple())[3], NoLimits.build_likelihood_cache(d))
+    info, cc, c = setup(dm)
+    f = NoLimits._LaplaceLogfBatch(dm, info, θ, cc, c)
+    bm = empirical_bayes(dm, θ)[1]
+    ks = ([NaN; fill(nextfloat(0.0), 6)], [0.0; fill(2 / θ.b, 6)])
+    held = findall(x -> abs(x) < 1.0e-6, bm)
+    for k in 1:40
+        b = copy(bm)
+        b[1] += 10.0^(-6 - k / 13)
+        b[held] .= 0.0
+        r = NoLimits._edge_pin(f, b, nothing, fill(-Inf, 7), fill(Inf, 7), 1.0e-8; kinks = ks)
+        @test r !== nothing && abs(NoLimits._logfb_gradient(f, r.b)[1]) < 1.0e-7
+    end
 
-    # exact for one or two coordinates near their kinks; the sum of one-dimensional terms for
-    # more of them warns
-    ex(n) = v -> _ghq_site_exact(ys[1:n], 0.0, v)
-    for n in (1, 2)
-        d = _ghq_site_dm(ys[1:n], 0.0)
-        @test (@test_logs min_level = Base.CoreLogging.Warn laplace_marginal(d, θ)) ≈ ex(n)(collect(θ)) atol = 1.0e-6
-        for m in (NoLimits.Laplace(), NoLimits.FOCEI())
-            v, g = NoLimits.objective_and_gradient(m, d, θ)
-            @test v ≈ ex(n)(collect(θ)) atol = 1.0e-6
-            @test collect(g) ≈ ForwardDiff.gradient(ex(n), collect(θ)) rtol = 1.0e-6
+    # exact for any number of individuals, also with a Laplace site effect (s = 1), where -H is
+    # singular (the value was -Inf), and with a mixture per individual (s = 2, #607)
+    for (s, n) in ((0.0, 1), (0.0, 2), (0.0, 6), (1.0, 2), (1.0, 6), (2.0, 6))
+        d = _ghq_site_dm(ys[1:n], s)
+        exs(v) = _ghq_site_exact(ys[1:n], s, v)
+        gx = ForwardDiff.gradient(exs, collect(θ))
+        @test (@test_logs min_level = Base.CoreLogging.Warn laplace_marginal(d, θ)) ≈ exs(collect(θ)) atol = 1.0e-6
+        for m in (NoLimits.Laplace(), NoLimits.FOCEI(), NoLimits.GHQuadrature(level = 1), NoLimits.GHQuadrature(level = 3))
+            v, g = @test_logs min_level = Base.CoreLogging.Warn NoLimits.objective_and_gradient(m, d, θ)
+            @test v ≈ exs(collect(θ)) atol = 1.0e-6
+            @test collect(g) ≈ gx rtol = 1.0e-6
         end
     end
-    v = @test_logs (:warn, r"three or more correlated") min_level = Base.CoreLogging.Warn laplace_marginal(dm, θ)
-    @test -5 < v - ex(6)(collect(θ)) < -1   # +22 at the wrong mode
-    @test ghq_marginal(dm, θ; level = 3) ≈ ex(6)(collect(θ)) atol = 0.03
+    # equal scales on both levels: the mode is not unique, the curvature of the free coordinates
+    # is singular, and the Dual pass of GHQuadrature must not move along the flat direction
+    dt = _ghq_site_dm([[-0.1, 0.1, 0.0], [2.2, 1.9, 2.1], [1.3, 1.1, 1.2]], 1.0)
+    θt = ComponentArray(a = 1.0, σ = 0.3, b = 0.3, o = 0.3)
+    info, cc, c = setup(dt)
+    z = empirical_bayes(dt, θt)[1]
+    b = [0.05; z[1] .+ z[2:4] .- 0.05]   # a mode with all coordinates off their kinks
+    co = NoLimits._edge_coords(dt, info, θt, b, c)
+    Hb = NoLimits._logfb_hessian(NoLimits._LaplaceLogfBatch(dt, info, θt, cc, c), b)
+    Hb -= 1.0e-15 * maximum(abs, Hb) * I   # rounding that lets the Cholesky factorization succeed
+    ev(t) = NoLimits._edge_values(dt, info, t, c, co)
+    function moved(t)
+        x = NoLimits._ghq_kink_center(NoLimits._LaplaceLogfBatch(dt, info, t, cc, c), b, Hb, co, ev(θt), ev(t))[1]
+        @test maximum(abs, ForwardDiff.value.(x) - b) < 1.0e-7
+        return sum(x)
+    end
+    cfg = ForwardDiff.GradientConfig(moved, θt, ForwardDiff.Chunk(θt), NoLimits._nl_tag(NoLimits._TagLogfTheta(), θt))
+    @test maximum(abs, ForwardDiff.gradient(moved, θt, cfg, Val(false))) < 10   # 5e13 along the flat direction
+    ex(n) = v -> _ghq_site_exact(ys[1:n], 0.0, v)
     # the curvature check of the Louis SEs (#584) uses the Laplace value only where it is accurate
     function curvature(n)
         fe = NoLimits.get_fixed(_GHQ_LAPL_SITE_MODEL)
@@ -694,12 +726,85 @@ end
             extra_objective = nothing, ode_args = (), ode_kwargs = NamedTuple(), serialization = NoLimits.EnsembleSerial()
         ).curvature
     end
-    f2(x) = -ex(2)([x[1]; exp.(x[2:4])])
     xt = [θ.a; log.(collect(θ)[2:4])]
-    @test curvature(2).q ≈ [(f2(xt + d) - 2 * f2(xt) + f2(xt - d)) / 0.01 for d in eachcol(Matrix(0.01I, 4, 4))] rtol = 1.0e-2
-    @test curvature(6) === nothing
-    # Laplace effects on both levels: -H is singular, the message names them
-    @test (@test_logs (:warn, r"effect\(s\) u, η is singular") match_mode = :any laplace_marginal(_ghq_site_dm(ys[1:2], 1.0), θ)) == -Inf
+    for n in (2, 6)
+        fn(x) = -ex(n)([x[1]; exp.(x[2:4])])
+        @test curvature(n).q ≈ [(fn(xt + d) - 2 * fn(xt) + fn(xt - d)) / 0.01 for d in eachcol(Matrix(0.01I, 4, 4))] rtol = 1.0e-2
+    end
+end
+
+@testset "crossed Laplace random effects (#595, #618)" begin
+    crossed(nr, nc, s) = DataModel(
+        _GHQ_LAPL_SITE_MODEL,
+        reduce(
+            vcat, [
+                DataFrame(
+                        SITE = "A$r", ID = "i$i", CELL = "A$(r)i$i", t = [1.0, 2.0],
+                        y = 1.0 + 0.3 * sin(2.0r) + 0.2 * cos(3.0i) .+ [0.1, -0.15], s = s
+                    ) for r in 1:nr for i in 1:nc
+            ]
+        ); primary_id = :CELL, time_col = :t
+    )
+    θ = ComponentArray(a = 1.0, σ = 0.3, b = 0.05, o = 0.2)
+    # every effect is coupled with several others: Laplace adds up one-dimensional terms, or has
+    # a singular -H, and warns
+    @test_logs (:warn, r"three or more correlated") min_level = Base.CoreLogging.Warn laplace_marginal(crossed(3, 4, 0.0), θ)
+    dm = crossed(3, 4, 1.0)
+    @test (@test_logs (:warn, r"effect\(s\) u, η is singular") match_mode = :any laplace_marginal(dm, θ)) == -Inf
+    # reference: closed form in each η, a product rule in the three site effects
+    df = NoLimits.get_df(dm)
+    ȳ = [sum(df.y[df.CELL .== "A$(r)i$i"]) / 2 for r in 1:3, i in 1:4]
+    P = 2 / θ.σ^2
+    function lcol(d)   # ∫ ∏_r exp(-P (d_r - c)²/2) Laplace(c; 0, b) dc
+        v, m = 1 / (3P), sum(d) / 3
+        br(s) = s * m / θ.b + v / (2 * θ.b^2) + logcdf(Normal(), -(s * m + v / θ.b) / sqrt(v))
+        return log(2π * v) / 2 - P * (sum(abs2, d) - 3 * m^2) / 2 - log(2 * θ.b) + log(exp(br(1)) + exp(br(-1)))
+    end
+    h = 0.035
+    us = -1.4:h:1.4
+    w = [h / 3 * (k in (1, length(us)) ? 1 : iseven(k) ? 4 : 2) for k in eachindex(us)]   # 0 is a panel end
+    I = sum(Iterators.product(eachindex(us), eachindex(us), eachindex(us))) do k
+        u = [us[q] for q in k]
+        prod(w[q] for q in k) * exp(sum(i -> lcol(ȳ[:, i] .- θ.a .- u), 1:4) - sum(abs, u) / θ.o - 3 * log(2 * θ.o))
+    end
+    ex = log(I) - 12 * log(2π * θ.σ^2) - 12 * (0.1^2 + 0.15^2 - (0.1 - 0.15)^2 / 2) / (2 * θ.σ^2)
+    @test (@test_logs min_level = Base.CoreLogging.Warn ghq_marginal(dm, θ; level = 3)) ≈ ex atol = 2.0e-3
+    # more than 6 coupling coordinates: the sequential rule, checked by comparing two levels
+    dm7 = crossed(7, 7, 1.0)
+    small = ComponentArray(a = 1.0, σ = 0.3, b = 0.01, o = 0.01)
+    v2 = @test_logs min_level = Base.CoreLogging.Warn ghq_marginal(dm7, small; level = 2)
+    @test ghq_marginal(dm7, small; level = 3) ≈ v2 atol = 0.01
+    @test_logs (:warn, r"many coupled coordinates") match_mode = :any min_level = Base.CoreLogging.Warn ghq_marginal(
+        dm7, ComponentArray(a = 1.0, σ = 0.3, b = 1.0, o = 0.5); level = 2
+    )
+end
+
+@testset "Gamma site effect next to several levels of a mixture (#607)" begin
+    # no split rule exists for this batch: the value is approximate and a warning says so
+    model = @Model begin
+        @fixedEffects begin
+            a = RealNumber(1.0)
+            σ = RealNumber(0.3, scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @randomEffects begin
+            u = RandomEffect(Gamma(1.2, 0.5); column = :SITE)
+            η = RandomEffect(MixtureModel([Distributions.Laplace(0.0, 0.3), Normal(0.0, 1.0)], [0.7, 0.3]); column = :ID)
+        end
+        @formulas begin
+            y ~ Normal(a + u + η, σ)
+        end
+    end
+    ys = ([2.0, 2.1, 1.9], [1.5, 1.6, 1.2], [2.5, 2.2, 2.6])
+    df = reduce(vcat, [DataFrame(SITE = "A", ID = "i$i", t = 1.0:3.0, y = y) for (i, y) in enumerate(ys)])
+    dm = DataModel(model, df; primary_id = :ID, time_col = :t)
+    θ = NoLimits.get_params(dm; scale = :untransformed)
+    v = @test_logs (:warn, r"the quadrature rule is not split there") match_mode = :any ghq_marginal(dm, θ; level = 5)
+    @test isfinite(v)
+    # Laplace expands at the mode with Normal densities in place of the mixtures, near u = 0
+    @test_logs (:warn, r"behaves like a power") match_mode = :any fit_model(dm, NoLimits.Laplace(); constants = (; σ = 0.3))
 end
 
 @testset "kinks of truncated and mixture random effects (#607)" begin
@@ -777,26 +882,38 @@ end
         @test get_marginal_likelihood(res; level = 3) ≈ -NoLimits.get_objective(res) rtol = 1.0e-7
     end
 
-    # several levels of the mixture in one batch are not integrated by component
+    # several levels of the mixture in one batch
     dms = _ghq_site_dm([[1.02, 0.9, 1.1], [0.95, 1.05, 1.0]], 2.0)
     θ2 = ComponentArray(a = 1.0, σ = 0.2, b = 0.05, o = 0.1)
-    # one warning per call, also with the finite-difference Hessian
-    @test_logs (:warn, unsplit) min_level = Base.CoreLogging.Warn laplace_marginal(dms, θ2)
-    @test_logs (:warn, unsplit) min_level = Base.CoreLogging.Warn ghq_marginal(dms, θ2; level = 1)
-    @test_logs (:warn, unsplit) min_level = Base.CoreLogging.Warn NoLimits.objective_and_gradient(
-        NoLimits.Laplace(), dms, θ2; hessian = true
-    )
-    for m in (
-            NoLimits.Laplace(; optim_kwargs = (maxiters = 2,)), NoLimits.FOCEI(; optim_kwargs = (maxiters = 2,)),
-            NoLimits.GHQuadrature(level = 1; optim_kwargs = (maxiters = 2,)),
-        )
-        @test_logs (:warn, unsplit) min_level = Base.CoreLogging.Warn NoLimits.objective_and_gradient(m, dms, θ2)
+    ex2(v) = _ghq_site_exact([[1.02, 0.9, 1.1], [0.95, 1.05, 1.0]], 2.0, v)
+    H = @test_logs min_level = Base.CoreLogging.Warn NoLimits.objective_and_gradient(NoLimits.Laplace(), dms, θ2; hessian = true)
+    @test H[3] ≈ ForwardDiff.hessian(ex2, collect(θ2)) rtol = 1.0e-4
+    for m in (NoLimits.Laplace(), NoLimits.FOCEI(), NoLimits.GHQuadrature(level = 1))
         logs, res = Test.collect_test_logs(() -> fit_model(dms, m; theta_0_untransformed = θ2, constants = (; σ = 0.2, b = 0.05, o = 0.1)))
-        @test count(l -> occursin(unsplit, string(l.message)), logs) == 1
-        # held modes count as converged in the EBE gradient check
-        @test !any(l -> occursin("EBE gradient tolerance", string(l.message)), logs)
-        @test NoLimits.get_converged(res) === false
+        @test !any(l -> l.level >= Base.CoreLogging.Warn, logs)
+        @test NoLimits.get_converged(res) === true
+        θ̂ = NoLimits.get_params(res; scale = :untransformed)
+        @test NoLimits.get_objective(res) ≈ -ex2(collect(θ̂)) atol = 1.0e-6
+        @test abs(ForwardDiff.derivative(a -> ex2([a, 0.2, 0.05, 0.1]), θ̂.a)) < 1.0e-3
     end
+    # levels fixed by `constants_re` next to eight free ones (256 combinations of components)
+    y9 = [1.0 .+ 0.1 * i .+ [0.02, -0.1, 0.1] for i in -4:4]
+    fixed = (; η = (; i1 = 0.1))
+    function ex9(a, σ, b, o)
+        li(u) = sum(x -> logpdf(Normal(a + u + 0.1, σ), x), y9[1]) + sum(y -> _ghq_lmix_exact(y, a + u, σ, b), y9[2:end])
+        c = maximum(u -> li(u) + logpdf(Normal(0.0, o), u), -2.0:0.05:2.0)
+        return c + log(_simpson(u -> exp(li(u) + logpdf(Normal(0.0, o), u) - c), -4.0, 4.0, 4000))
+    end
+    dm9 = _ghq_site_dm(y9, 2.0)
+    θ9 = ComponentArray(a = 1.0, σ = 0.2, b = 0.05, o = 0.5)
+    @test (@test_logs min_level = Base.CoreLogging.Warn laplace_marginal(dm9, θ9; constants_re = fixed)) ≈ ex9(θ9...) atol = 1.0e-6
+    @test (@test_logs min_level = Base.CoreLogging.Warn ghq_marginal(dm9, θ9; level = 2, constants_re = fixed)) ≈ ex9(θ9...) atol = 1.0e-6
+    # modes at the kinks of the mixtures, whose log density is convex next to them: they meet the
+    # EBE tolerance and do not count as split modes, since only the rest is expanded
+    θf = ComponentArray(a = 0.9, σ = 0.3, b = 0.2, o = 0.5)
+    logs, res = Test.collect_test_logs(() -> fit_model(dm9, NoLimits.Laplace(); theta_0_untransformed = θf, constants = (; σ = 0.3, b = 0.2, o = 0.5)))
+    @test !any(l -> l.level >= Base.CoreLogging.Warn, logs)
+    @test NoLimits.get_converged(res) === true
     # a kink far from every mode, or of a negligible slope drop, is not reported
     for θ in (ComponentArray(a = 5.0, σ = 0.2, b = 0.5, o = 0.01), ComponentArray(a = 1.0, σ = 0.2, b = 500.0, o = 0.5))
         @test_logs min_level = Base.CoreLogging.Warn laplace_marginal(dms, θ)
@@ -929,9 +1046,7 @@ end
             @test v ≈ exact2(θ) rtol = 1.0e-5
             @test collect(g) ≈ gx rtol = 1.0e-4
         end
-        # two kinks in one batch: the rule is not exact but converges
-        err(l) = abs(ghq_marginal(dm, θ; level = l) - exact2(θ))
-        @test err(15) < 0.02 && err(15) < err(3)
+        @test all(l -> isapprox(ghq_marginal(dm, θ; level = l), exact2(θ); rtol = 1.0e-5), (1, 3))
     end
     # a Laplace next to a Gamma(1, θ) on its edge; the slope below the kink is 0, so the
     # constrained solve steps exactly onto the location
@@ -942,8 +1057,8 @@ end
             return log(I) - 3 * log(σ) - 1.5 * log(2π) - log(2b) - log(3b)
         end
         gx = FiniteDifferences.grad(fdm, exactg, collect(θ))[1]
-        for me in (NoLimits.Laplace(), NoLimits.FOCEI())
-            v, g = NoLimits.objective_and_gradient(me, dm, θ)
+        for me in (NoLimits.Laplace(), NoLimits.FOCEI(), NoLimits.GHQuadrature(level = 1), NoLimits.GHQuadrature(level = 3))
+            v, g = @test_logs min_level = Base.CoreLogging.Warn NoLimits.objective_and_gradient(me, dm, θ)
             @test v ≈ exactg(θ) rtol = 1.0e-5
             @test collect(g) ≈ gx rtol = 1.0e-4
         end
@@ -968,8 +1083,6 @@ end
         res = @test_logs min_level = Base.CoreLogging.Error fit_model(dm, gh; constants = (; σ = 0.5, b = 0.1))
         @test isfinite(NoLimits.get_objective(res))
     end
-    # next to a Gamma(1, θ) the split rule is less accurate, and the warning stays
-    @test_logs (:warn, r"not accurate enough") min_level = Base.CoreLogging.Warn ghq_marginal(dm2([0.6, 0.7, 0.5], -1.0), θ)
 end
 
 @testset "adaptive transport rule: nodes in place, typed batch value (#515, #520)" begin

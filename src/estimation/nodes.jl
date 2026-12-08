@@ -201,7 +201,7 @@ end
 # ---------------------------------------------------------------------------
 
 """
-    build_sparse_grid(dim::Int, level::Int) -> GHQuadratureNodes{Float64}
+    build_sparse_grid(dim::Int, level::Int, fine = Int[]) -> GHQuadratureNodes{Float64}
 
 Build the Smolyak sparse-grid quadrature rule in `dim` dimensions at accuracy
 `level` using Gauss-Hermite 1D rules (probabilist's convention).
@@ -209,21 +209,28 @@ Build the Smolyak sparse-grid quadrature rule in `dim` dimensions at accuracy
 The rule approximates:
     ∫ f(z) N(z; 0, I_dim) dz ≈ Σ_r signs[r] * exp(logweights[r]) * f(nodes[:,r])
 
+The 1D rule with index `k` has `k` nodes. In the coordinates `fine` it has `4k - 3` nodes
+(one such coordinate) or `2k - 1` nodes (several).
+
 Duplicate nodes (which arise from the Smolyak tensor-product construction) are
 merged by summing their signed weights. Near-zero combined weights (|w| < eps)
 are discarded.
 """
-function build_sparse_grid(dim_::Integer, level_::Integer)
+function build_sparse_grid(dim_::Integer, level_::Integer, fine::AbstractVector{Int} = Int[])
     _check_ghq_dim_level(dim_, level_)
     dim = Int(dim_)
     level = Int(level_)
 
     q_max = dim + level - 1
 
-    # Precompute 1D GH rules for orders 1..level
-    rules_nodes = Vector{Vector{Float64}}(undef, level)
-    rules_lw = Vector{Vector{Float64}}(undef, level)
-    for k in 1:level
+    step = length(fine) == 1 ? 4 : 2
+    order(d, k) = d in fine ? step * (k - 1) + 1 : k
+
+    # Precompute 1D GH rules for all orders in use
+    max_order = isempty(fine) ? level : step * (level - 1) + 1
+    rules_nodes = Vector{Vector{Float64}}(undef, max_order)
+    rules_lw = Vector{Vector{Float64}}(undef, max_order)
+    for k in 1:max_order
         rules_nodes[k], rules_lw[k] = _gh_rule(k)
     end
 
@@ -242,10 +249,10 @@ function build_sparse_grid(dim_::Integer, level_::Integer)
         log_abs_c = log(abs(coeff))
 
         # Number of points in this tensor product
-        n_pts = prod(length(rules_nodes[αi]) for αi in α)
+        ns = [order(d, α[d]) for d in 1:dim]
+        n_pts = prod(ns)
 
         # Iterate over tensor-product indices via mixed-radix counting
-        ns = [length(rules_nodes[αi]) for αi in α]
         for flat_idx in 0:(n_pts - 1)
             # Decompose flat_idx into per-dimension indices
             node_val = Vector{Float64}(undef, dim)
@@ -255,8 +262,8 @@ function build_sparse_grid(dim_::Integer, level_::Integer)
             for d in 1:dim
                 ki = rem % ns[d] + 1
                 rem = rem ÷ ns[d]
-                nd = rules_nodes[α[d]][ki]
-                lw_d = rules_lw[α[d]][ki]
+                nd = rules_nodes[ns[d]][ki]
+                lw_d = rules_lw[ns[d]][ki]
                 node_val[d] = nd
                 lw_sum += lw_d
                 # weights are always positive (GH weights > 0), sign unaffected
@@ -324,6 +331,7 @@ end
 # ---------------------------------------------------------------------------
 
 const _SPARSEGRID_CACHE = _SharedCache{Tuple{Int, Int}, GHQuadratureNodes{Float64}}()
+const _FINEGRID_CACHE = _SharedCache{Tuple{Int, Int, Vector{Int}}, GHQuadratureNodes{Float64}}()
 
 """
     get_sparse_grid(dim::Int, level::Int) -> GHQuadratureNodes{Float64}
@@ -337,6 +345,8 @@ function get_sparse_grid(dim::Integer, level::Integer)
     key = (Int(dim), Int(level))
     return _cache_get!(() -> build_sparse_grid(key...), _SPARSEGRID_CACHE, key)
 end
+get_sparse_grid(dim::Int, level::Int, fine::Vector{Int}) =
+    _cache_get!(() -> build_sparse_grid(dim, level, fine), _FINEGRID_CACHE, (dim, level, fine))
 
 """
     ghq_points_bound(dim::Int, level::Int) -> Float64

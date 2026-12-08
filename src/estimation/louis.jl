@@ -71,7 +71,8 @@ end
 # the unweighted observation part, nothing without likelihood_weights. With K > 0 segments
 # the draws of each batch are also split into K contiguous segments whose moments give K
 # replicate informations Aseg (batch means for the Monte Carlo error, see _louis_se_mc).
-struct _LouisWork{FR, RR, RC, FO, OR, OC, FU, GC}
+# The Hessian of the observation part is evaluated at every thin-th draw and kept in between.
+struct _LouisWork{FR, RR, RC, FO, OR, OC, OG, FU, GC}
     posF::Vector{Int}
     loc_re::Vector{Int}
     loc_obs::Vector{Int}
@@ -81,6 +82,8 @@ struct _LouisWork{FR, RR, RC, FO, OR, OC, FU, GC}
     fo::FO
     ores::OR
     ocfg::OC
+    ogcfg::OG
+    thin::Base.RefValue{Int}
     fu::FU
     gcfg::GC
     gbuf::Vector{Vector{Float64}}
@@ -142,6 +145,7 @@ function _louis_work(
     fo = has_obs ? [mk(_mcem_obs_logf_batch, dm, bi, loc_obs) for bi in nbi] : nothing
     ores = has_obs ? [ForwardDiff.DiffResults.HessianResult(zo) for _ in 1:nb] : nothing
     ocfg = has_obs ? [ForwardDiff.HessianConfig(fo[bi], ores[bi], zo) for bi in 1:nb] : nothing
+    ogcfg = has_obs ? [ForwardDiff.GradientConfig(fo[bi], zo) for bi in 1:nb] : nothing
     weighted = get_likelihood_weights(dm) !== nothing && has_obs
     fu = weighted ? [mk(_mcem_obs_logf_batch, _sampling_dm(dm), bi, loc_obs) for bi in nbi] : nothing
     gcfg = weighted ? [ForwardDiff.GradientConfig(fu[bi], zo) for bi in 1:nb] : nothing
@@ -151,7 +155,7 @@ function _louis_work(
     # ponytail: K x the per-batch moment storage; reduce per thread chunk if memory matters
     Δwseg = zeros(q, K, nb)
     return _LouisWork(
-        posF, loc_re, loc_obs, fr, rres, rcfg, fo, ores, ocfg, fu, gcfg,
+        posF, loc_re, loc_obs, fr, rres, rcfg, fo, ores, ocfg, ogcfg, Ref(1), fu, gcfg,
         [zeros(length(loc_obs)) for _ in 1:nb], gw, weighted ? [zeros(q) for _ in 1:nb] : gw,
         [zeros(q, q) for _ in 1:nb], Δwn, weighted ? zeros(q, nb) : Δwn, zeros(q, q, nb),
         Δw, weighted ? zeros(p, nb) : Δw, fill(true, nb),
@@ -214,7 +218,8 @@ function _louis_batch!(W::_LouisWork, bi::Int, u::Vector{Float64}, draws, ws, ca
             _louis_add!(g, H, W.loc_re, r)
         end
         if W.fo !== nothing
-            ro = ForwardDiff.hessian!(W.ores[bi], W.fo[bi], zo, W.ocfg[bi])
+            ro = rem(s - 1, W.thin[]) == 0 ? ForwardDiff.hessian!(W.ores[bi], W.fo[bi], zo, W.ocfg[bi]) :
+                ForwardDiff.gradient!(W.ores[bi], W.fo[bi], zo, W.ogcfg[bi])
             isfinite(ForwardDiff.DiffResults.value(ro)) || return false
             if weighted
                 gu .= g
@@ -499,6 +504,14 @@ function _louis_init(
         Δu = W.Δu === W.Δw ? Δw : zeros(p, nb), n = Ref(0), nfail = Ref(0),
         Aseg = segments > 0 ? zeros(p, p, segments) : nothing,
     )
+end
+
+# Back to the state of _louis_init, so that the next average does not depend on earlier ones.
+function _louis_reset!(st; thin::Int = 1)
+    st.W.thin[] = thin
+    foreach(a -> a === nothing || fill!(a, 0.0), (st.S, st.Δw, st.Δu, st.Aseg))
+    st.n[] = st.nfail[] = 0
+    return st
 end
 
 # Equal-weight running mean over the E-steps passed in (Polyak averaging, see SAEM docs).

@@ -592,11 +592,10 @@ Laplace-approximate marginal log-likelihood
 support edge of a bounded univariate random effect gets the one-sided term of the `Laplace`
 objective (see the Laplace documentation); the population form solves modes that are pushed
 against an edge on the edge. A coordinate of `b_star` within rounding (`1e-12`) of an edge is
-taken as a mode on the edge, and a value outside the support raises an `ArgumentError`. The value
-is inaccurate, without a warning, for a mode near an edge where the density is a power of the
-distance with exponent near 0 (`Gamma`, `Weibull` or `Beta` with a shape near, but not equal to,
-1); [`ghq_marginal`](@ref) converges there as `level` grows, but its default `level = 3` is inaccurate,
-too. A simplex-valued random effect (`MvLogitNormal`, `Dirichlet`)
+taken as a mode on the edge, and a value outside the support raises an `ArgumentError`. In a batch
+with a `Gamma`, `Weibull` or `Beta` random effect the density of the random effect is kept exact and
+only the rest is expanded, at the mean of the approximating density (see the Laplace
+documentation); `b_star` is then only a starting value. A simplex-valued random effect (`MvLogitNormal`, `Dirichlet`)
 with `d + 1` components enters through its `d` additive-log-ratio coordinates (`f`, `H` and
 `n_b` refer to them); `b_star` is still passed on the natural scale. For a θ-gradient of the
 marginal use [`laplace_marginal_gradient`](@ref) (the Laplace fit's analytic envelope +
@@ -604,10 +603,9 @@ trace-estimator gradient); naive AD through the recomputed mode is not supported
 At a mode at (or within 8.3 posterior SD of) the location of a `Distributions.Laplace` random
 effect (also a truncated one), where its log density has a kink, the integral is split there
 into one piece per side, as in the `Laplace` objective (see the Laplace documentation). A
-mixture distribution with such a component is integrated by component when the batch has one
-free level of it; otherwise a mode at or near its kink gives a warning. Three or more correlated
-coordinates near their kinks (individuals nested in a site) give a warning, too, because the
-value is inaccurate there.
+mixture distribution with such a component is integrated by component. Several coupled
+coordinates (individuals nested in a site) are integrated along their nested structure. Without
+one, e.g. for crossed random effects, a mode at or near a kink gives a warning.
 For a model without random effects the population forms (here, in [`ghq_marginal`](@ref),
 [`laplace_marginal_gradient`](@ref) and `objective_and_gradient`) return the exact
 `log p(y | θ)`, the log-likelihood, and its gradient.
@@ -649,11 +647,11 @@ function _laplace_marginal_batch(
     batch, b_star = _dev_chart(:laplace_marginal, dm, batch, b_star)
     hess = (; jitter, max_tries, growth = 10.0, adaptive, scale_factor)
     mix = _kink_mixture(dm, batch, θ, const_cache, c)
-    r = mix !== nothing ? _kink_mixture_term(
+    r = mix === nothing ? _power_term(dm, batch, θ, b_star, const_cache, c, 1; hmode = curvature, grad = false) : _kink_mixture_term(
             dm, batch, θ, b_star, const_cache, c, mix; hessian = hess, hmode = curvature, grad = false
-        ) : c.re_edge ? _edge_obj_term(
-            dm, batch, θ, b_star, const_cache, c, 1; hessian = hess, hmode = curvature
-        ) : nothing
+        )
+    (r === nothing && c.re_edge) &&
+        (r = _edge_obj_term(dm, batch, θ, b_star, const_cache, c, 1; hessian = hess, hmode = curvature))
     lf, ld = if r === nothing
         lf = _laplace_logf_batch(dm, batch, θ, b_star, const_cache, c)
         ld, _, _ = _laplace_logdet_negH(
@@ -768,11 +766,11 @@ function laplace_marginal_gradient(
     batch, b_star = _dev_chart(:laplace_marginal_gradient, dm, batch, b_star)
     hess = (; jitter, max_tries, growth, adaptive, scale_factor)
     mix = _kink_mixture(dm, batch, θ, const_cache, c)
-    res = mix !== nothing ? _kink_mixture_term(
+    res = mix === nothing ? _power_term(dm, batch, θ, b_star, const_cache, c, 1; hmode = curvature, grad = true) : _kink_mixture_term(
             dm, batch, θ, b_star, const_cache, c, mix; hessian = hess, hmode = curvature, grad = true
-        ) : c.re_edge ? _edge_grad_batch(
-            dm, batch, θ, b_star, const_cache, c, 1; hessian = hess, hmode = curvature
-        ) : nothing
+        )
+    (res === nothing && c.re_edge) &&
+        (res = _edge_grad_batch(dm, batch, θ, b_star, const_cache, c, 1; hessian = hess, hmode = curvature))
     res === nothing && (
         res = _laplace_grad_batch(
             dm, batch, θ, b_star, const_cache, c, nothing, 1;
@@ -934,7 +932,10 @@ function _ghq_marginal_batch(
     c = _dev_ll_cache(dm, cache)
     inner = _ghq_inner_kwargs(GHQuadrature(), dm)
     b = _dev_ghq_kink_modes(dm, (batch,), θ_re, const_cache, c, inner, kink_check)[1]
-    return convert(T, _ghq_batch_ll(dm, batch, θ_re, const_cache, c, level, b; inner = inner))::T
+    n_prior = kink_check ? Ref(0) : nothing
+    v = _ghq_batch_ll(dm, batch, θ_re, const_cache, c, level, b; inner = inner, n_prior = n_prior)
+    n_prior === nothing || _ghq_warn_prior_rule("ghq_marginal", n_prior[])
+    return convert(T, v)::T
 end
 
 function ghq_marginal(
@@ -972,11 +973,13 @@ function _ghq_marginal_sum(dm::DataModel, infos, θ_re::ComponentArray, cc, c, l
     total = zero(T)
     inner = _ghq_inner_kwargs(GHQuadrature(), dm)
     bs = _dev_ghq_kink_modes(dm, infos, θ_re, cc, c, inner, kink_check)
+    n_prior = kink_check ? Ref(0) : nothing
     for bi in eachindex(infos)
         w = _batch_weight(dm, get_inds(infos[bi]))
         iszero(w) && continue
-        total += convert(T, w * _ghq_batch_ll(dm, infos[bi], θ_re, cc, c, level, bs[bi]; inner = inner))::T
+        total += convert(T, w * _ghq_batch_ll(dm, infos[bi], θ_re, cc, c, level, bs[bi]; inner = inner, n_prior = n_prior))::T
     end
+    n_prior === nothing || _ghq_warn_prior_rule("ghq_marginal", n_prior[])
     return total
 end
 

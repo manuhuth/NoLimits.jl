@@ -296,8 +296,8 @@ end
     @test all(iszero, γs[1:k]) && iszero(γs[n]) && all(>(0), γs[(k + 1):(n - 1)])
 
     # The schedule records the iteration, and extra_objective counts its calls per iteration.
-    # Without Louis it is evaluated only inside the numeric M-step objective; the check of the
-    # Louis standard errors after the fit uses its Hessian (#584).
+    # Without Louis it is evaluated in the numeric M-step objective, and after the last iteration
+    # by the score check at the estimate (#614).
     cur = Ref(0)
     calls = zeros(Int, n)
     eo = θu -> (calls[cur[]] += 1; zero(eltype(θu)))
@@ -314,13 +314,13 @@ end
     # Burn-in only: θ stays at θ0 and the M-step objective is never evaluated.
     res_k = fit_model(dm, saem(k); rng = MersenneTwister(7), extra_objective = eo)
     @test collect(get_params(res_k; scale = :transformed)) == collect(θ0_t)
-    @test all(iszero, calls[1:k])
+    @test all(iszero, calls[1:(k - 1)])
 
     # Full run: the M-step runs exactly in the γ > 0 iterations, and the final γ = 0
     # iteration returns θ of iteration n - 1 (same seed, one iteration shorter).
     fill!(calls, 0)
     res_n = fit_model(dm, saem(n); rng = MersenneTwister(7), extra_objective = eo)
-    @test all(iszero, calls[1:k]) && iszero(calls[n])
+    @test all(iszero, calls[1:k])
     @test all(>(0), calls[(k + 1):(n - 1)])
     res_n1 = fit_model(dm, saem(n - 1); rng = MersenneTwister(7), extra_objective = eo)
     @test collect(get_params(res_n; scale = :transformed)) ==

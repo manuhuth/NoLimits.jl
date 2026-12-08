@@ -187,75 +187,6 @@ using SciMLBase
         @test collect(g) ≈ FiniteDifferences.grad(central_fdm(5, 1), obj_b, collect(θ0))[1] rtol = 1.0e-5
     end
 
-    # a shape near 1 (#609): the estimated error of a level is the error against quadrature
-    # (the Gamma integrand is a power times a Gaussian), and the fit warns once
-    model_k = @Model model begin
-        @fixedEffects begin
-            k = RealNumber(1.5; scale = :log)
-        end
-        @randomEffects begin
-            η = RandomEffect(Gamma(k, λ); column = :ID)
-        end
-    end
-    dm_k = DataModel(model_k, df; primary_id = :ID, time_col = :t)
-    _, infos_k, cc_k = NoLimits.build_re_batch_infos(dm_k, NamedTuple())
-    # Laplace minus exact per individual, against the estimate
-    function errors_k(θ)
-        d = Gamma(θ.k, θ.λ)
-        return map(infos_k, empirical_bayes(dm_k, θ)) do info, b
-            yi = df.y[df.ID .== NoLimits._individual_id(dm_k, only(NoLimits.get_inds(info)))]
-            # midpoint rule in u = x^k, which removes the factor x^(k - 1)
-            h = 8.0^θ.k / 200_000
-            ex = log(
-                h * sum(1:200_000) do i
-                    x = ((i - 0.5) * h)^(1 / θ.k)
-                    pdf(d, x) * x^(1 - θ.k) / θ.k * prod(pdf.(Normal(θ.a + x, θ.σ), yi))
-                end
-            )
-            err = laplace_marginal(dm_k, θ, info, b; const_cache = cc_k) - ex
-            V = only(empirical_bayes_covariance(dm_k, θ, info, b; const_cache = cc_k))
-            @test NoLimits._edge_exponent(d, 0.0, -1, b[1]) ≈ θ.k - 1 atol = 1.0e-3
-            @test NoLimits._edge_power_error(θ.k - 1, b[1]^2 / V) ≈ err atol = 0.02
-            err
-        end
-    end
-    θk = NoLimits.get_params(dm_k; scale = :untransformed)
-    θk.k = 1.01
-    @test maximum(errors_k(θk)) > 0.1 && minimum(errors_k(θk)) < -0.5
-    for k in (1.2, 3.0), method in (NoLimits.Laplace(), NoLimits.FOCEI())
-        logs, res_k = Test.collect_test_logs() do
-            fit_model(dm_k, method; constants = (; a = 0.5, λ = 0.6, k), serialization = SciMLBase.EnsembleSerial())
-        end
-        @test NoLimits.get_converged(res_k)
-        n = count(e -> abs(e) > 0.1, errors_k(NoLimits.get_params(res_k; scale = :untransformed)))
-        w = filter(l -> occursin("exponent near 0", l.message), logs)
-        @test (n > 0) == (k < 2)
-        @test length(w) == (k < 2)
-        isempty(w) || @test occursin("η ($(n) individual", only(w).message)
-        isempty(w) || @test occursin("GHQuadrature at its default level = :auto", only(w).message)
-    end
-    # several random effects per batch: `:auto` is not refined there, so it is not recommended (#617)
-    model_ku = @Model model_k begin
-        @randomEffects begin
-            u = RandomEffect(Normal(0.0, 0.2); column = :ID)
-        end
-        @formulas begin
-            y ~ Normal(a + η + u, σ)
-        end
-    end
-    logs, _ = Test.collect_test_logs() do
-        fit_model(
-            DataModel(model_ku, df; primary_id = :ID, time_col = :t), NoLimits.Laplace();
-            constants = (; a = 0.5, λ = 0.6, k = 1.2), serialization = SciMLBase.EnsembleSerial()
-        )
-    end
-    w = only(filter(l -> occursin("exponent near 0", l.message), logs)).message
-    @test occursin("at a higher level than the default", w) && !occursin("at its default level", w)
-    # upper edge, shifted and scaled densities; LogNormal is no power at 0
-    @test NoLimits._edge_exponent(Beta(3.0, 1.1), 1.0, 1, 1.0e-9) ≈ 0.1 atol = 1.0e-3
-    @test NoLimits._edge_exponent(5 + 2 * Weibull(0.9, 0.5), 5.0, -1, 0.01) ≈ -0.1 atol = 1.0e-3
-    @test isnan(NoLimits._edge_exponent(LogNormal(0.0, 1.0), 0.0, -1, 0.3))
-
     # an upper edge that depends on θ: Uniform(-w, w). ForwardDiff orders Duals by value, then
     # partials, so a mode exactly on +w left the support under Dual θ (Laplace -Inf, FOCEI
     # without the slope term). The integrand is Gaussian on [-w, w], so the one-sided value
@@ -419,9 +350,10 @@ end
     @test isapprox(Had, Hfd; rtol = 1.0e-5, atol = 1.0e-5)
 end
 
-@testset "singular curvature of additive edge random effects is infeasible (#598)" begin
+@testset "singular curvature of additive edge random effects (#598, #618)" begin
     # log f depends on η1 + η2 only and the Exponential log densities are linear: -H is
-    # exactly singular, and the one-sided formula is undefined
+    # exactly singular, and the value was -Inf. Reference: the density of η1 + η2 is
+    # (exp(-x/s1) - exp(-x/s2)) / (s1 - s2)
     model = @Model begin
         @fixedEffects begin
             μ = RealNumber(0.7)
@@ -448,13 +380,20 @@ end
     end
     dm = DataModel(model, df; primary_id = :ID, time_col = :t)
     θ(σ) = ComponentArray(μ = 0.7, s1 = 0.5, s2 = 0.3, σ = σ)
-    @test_logs (:warn, r"singular at the empirical Bayes mode") match_mode = :any NoLimits.objective_and_gradient(
-        NoLimits.Laplace(), dm, θ(0.31); serialization = SciMLBase.EnsembleSerial()
-    )
+    function exact((μ, s1, s2, σ))
+        half(y, s) = (m = sum(y) / 2 - μ - σ^2 / 2s; -m / s - σ^2 / 4s^2 + logcdf(Normal(), m * sqrt(2) / σ))
+        return sum(groupby(df, :ID)) do g
+            z = g.y
+            # exp(-x/s) times the likelihood is a Gaussian in x with the shifted mean m
+            lk = -log(2π * σ^2) - sum(abs2, z .- sum(z) / 2) / 2σ^2 + log(π * σ^2) / 2
+            lk - log(s1 - s2) + log(exp(half(z, s1)) - exp(half(z, s2)))
+        end
+    end
     for σ in (0.31, 0.34, 0.35, 0.38), m in (NoLimits.Laplace(), NoLimits.FOCEI()),
             ser in (SciMLBase.EnsembleSerial(), SciMLBase.EnsembleThreads())
         v, g = NoLimits.objective_and_gradient(m, dm, θ(σ); serialization = ser)
-        @test v == -Inf
+        @test v ≈ exact(θ(σ)) atol = 1.0e-6
+        @test collect(g) ≈ FiniteDifferences.grad(central_fdm(5, 1), exact, collect(θ(σ)))[1] rtol = 1.0e-5
     end
 end
 

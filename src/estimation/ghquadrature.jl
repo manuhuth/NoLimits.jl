@@ -41,7 +41,11 @@ reported empirical-Bayes modes are the images on the simplex.  A batch with a bo
 standard-normal reference space of the transport map (for a flow, the input space of
 the flow): nodes centered at the mode of the integrand in that space
 (warm-started from the empirical-Bayes mode) and scaled by its curvature there; it needs
-a higher `level` for the same accuracy.  The prior-centered transport-map rule is used
+a higher `level` for the same accuracy.  For `Gamma`, `Exponential`, `Weibull` and `Beta`
+random effects and affine maps of them, the nodes are placed by an approximation of the
+integrand with the exact prior terms, and an integer `level` L gives their coordinates
+one-dimensional rules of up to `4L - 3` nodes (one such coordinate in the batch) or `2L - 1`
+nodes (several).  The prior-centered transport-map rule is used
 only when that mode or curvature is not available.
 For the mode-centered rule `level = 1` is a single-node rule whose value is the
 Laplace approximation; `Laplace()` computes it faster, so use `level ≥ 3` here.
@@ -49,9 +53,11 @@ Laplace approximation; `Laplace()` computes it faster, so use `level ≥ 3` here
 # Keyword Arguments
 - `level = :auto`: Smolyak accuracy level, error-controlled. The fit starts at 5 when some
   random effect has bounded support and every batch has at most 3 RE dimensions (the
-  transport-space rule for bounded REs needs the higher level), else 3; afterwards the
+  transport-space rule for bounded REs needs the higher level), else 3; with a `Gamma`,
+  `Exponential`, `Weibull` or `Beta` random effect it starts at 7 when the largest batch has 2
+  dimensions and at 4 when it has 4; afterwards the
   marginal log-likelihood at the estimate is recomputed with the next finer rule
-  (`2L + 1` nodes) and, while the two differ by more than 0.01 (whole data set), the fit is
+  (level `2L + 1`) and, while the two differ by more than 0.01 (whole data set), the fit is
   refined from the estimate at the finer level (at most 4 refinements; a warning is issued
   when the last refined rule still misses the tolerance). Refinement applies
   to models whose random-effect batches are scalar (one random effect per batch). May also be:
@@ -143,18 +149,24 @@ _update_schedule(m::GHQuadrature) = m.update_schedule
 # adaptive rule for bounded REs needs a higher level for the same accuracy (M05, two bounded
 # REs: per-batch error ~3e-2 at level 3 vs 1e-3..1e-2 at level 5, against a 60x60 tensor
 # rule; summed over 150 subjects that biased the estimates); Gaussian REs use the
-# mode-centered rule, which is accurate at level 3. Resolved once per fit.
+# mode-centered rule, which is accurate at level 3. Resolved once per fit. Batches of several
+# effects with a Gamma, Weibull or Beta one take the levels that keep the error of a batch
+# below 0.02 (#617): 7, 5, 4 for 2, 3, 4 dimensions.
 const _GHQ_UNBOUNDED_RE_TYPES = (:Normal, :MvNormal, :TDist, :NormalizingPlanarFlow)
 _ghq_has_bounded_re(dm::DataModel) =
     any(t -> !(t in _GHQ_UNBOUNDED_RE_TYPES), values(get_re_types(get_random(get_model(dm)))))
 # Per-batch resolution, for code paths that evaluate the objective outside `fit_model`
 # (developer API, grid checks): same rule with the batch's own dimension.
-_ghq_auto_level(dm::DataModel, info::REBatchInfo) =
-    _ghq_has_bounded_re(dm) && get_n_b(info) <= 3 ? 5 : 3
+_ghq_auto_level(dm::DataModel, info::REBatchInfo) = _ghq_auto_level(dm, get_n_b(info))
+function _ghq_auto_level(dm::DataModel, dim::Int)
+    _ghq_has_bounded_re(dm) || return 3
+    dim in (2, 4) && _has_power_edge(dm) && return dim == 2 ? 7 : 4
+    return dim <= 3 ? 5 : 3
+end
 function _ghq_resolve_auto_level(method::GHQuadrature, dm::DataModel, batch_infos)
     method.level === :auto || return method
     maxdim = maximum((get_n_b(info) for info in batch_infos); init = 0)
-    lvl = _ghq_has_bounded_re(dm) && maxdim <= 3 ? 5 : 3
+    lvl = _ghq_auto_level(dm, maxdim)
     return GHQuadrature(
         lvl, method.optimizer, method.optim_kwargs, method.adtype, method.inner,
         method.multistart, method.lb, method.ub, method.ignore_model_bounds,
@@ -241,7 +253,8 @@ function _ghq_batch_ll(
         level,   # Int, NamedTuple or :auto
         b_star = nothing,
         H_star = nothing;   # exact ∇²_b log f at b_star (Float64 θ), when known
-        fallback::Bool = true, inner::NamedTuple = NamedTuple()
+        fallback::Bool = true, inner::NamedTuple = NamedTuple(),
+        n_prior::Union{Nothing, Base.RefValue{Int}} = nothing   # counts batches whose rule misses the mode
     )
     level === :auto && (level = _ghq_auto_level(dm, info))
     T = eltype(θu_re)
@@ -265,21 +278,16 @@ function _ghq_batch_ll(
     # mixtures with a kinked component: the sum over the components (laplace_kink.jl)
     mix = _kink_mixture(dm, info, θu_re, const_cache, ll_cache)
     if mix !== nothing
-        v = _kink_foreach_part(dm, info, θu_re, const_cache, ll_cache, b_star, mix) do dmc, ebe
-            _ghq_batch_ll(
-                dmc, info, θu_re, const_cache, ll_cache, level, ebe.bstar_cache.b_star[1];
-                fallback = fallback
-            )
+        _kink_const_ok(dm, info, θu_re, const_cache, ll_cache) || return T(-Inf)
+        v = _kink_foreach_part(dm, info, θu_re, const_cache, ll_cache, b_star, mix) do dmc, ebe, cc
+            bc = ebe.bstar_cache.b_star[1]
+            _kink_leaves(mix) ? _ghq_mix_ll(dm, dmc, info, θu_re, cc, ll_cache, level, bc, mix, fallback) :
+                _ghq_batch_ll(dmc, info, θu_re, cc, ll_cache, level, bc; fallback = fallback, n_prior = n_prior)
         end
-        any(==(-Inf), v) && return T(-Inf)
-        return convert(T, _edge_lse(v .+ _kink_logweights(dm, info, θu_re, ll_cache, mix)))::T
-    end
-
-    # Select grid: isotropic (Int) or anisotropic (NamedTuple)
-    sgrid = if level isa Int
-        get_sparse_grid(get_n_b(info), level)
-    else
-        _build_anisotropic_batch_grid(dm, info, level)
+        if !any(isnothing, v)
+            any(==(-Inf), v) && return T(-Inf)
+            return convert(T, _edge_lse(v .+ _kink_logweights(dm, info, θu_re, ll_cache, mix)))::T
+        end
     end
 
     # build_re_measure_from_batch may throw when distribution parameters hit numerical
@@ -290,15 +298,140 @@ function _ghq_batch_ll(
         mc = _ghq_adaptive_measure(
             dm, info, θu_re, const_cache, ll_cache, m, b_star, H_star; inner = inner
         )
+        mc === nothing && n_prior !== nothing &&
+            _ghq_misses_mode(dm, info, θu_re, const_cache, ll_cache, b_star, inner) && (n_prior[] += 1)
         mc === nothing ? m : mc
     catch e
         _is_numeric_error(e) && return T(-Inf)
         rethrow(e)
     end
+    # isotropic (Int) or anisotropic (NamedTuple)
+    sgrid = _ghq_grid(re_measure, dm, info, level)
     return _ghq_measure_ll(
         dm, info, θu_re, re_measure, sgrid, const_cache, ll_cache, fallback
     )::T
 end
+
+# One combination of components of a batch with mixtures that have several levels (#607): the
+# conditional rule with a leaf per level. `dmc` has Normal distributions in their place, with the
+# mode b. `nothing`: there is no such rule.
+function _ghq_mix_ll(dm, dmc, info, θ, const_cache, ll_cache, level, b, mix, fallback)
+    r = _ghq_mix_measure(dm, dmc, info, θ, const_cache, ll_cache, b, mix)
+    r === nothing && return nothing
+    v = _ghq_tree_ll(dm, dmc, info, θ, first(r.pieces), const_cache, ll_cache, level, mix)
+    v === nothing || return v + _const_re_prior_logf(dmc, info, θ, const_cache, ll_cache)
+    return _ghq_measure_ll(dmc, info, θ, r, _ghq_grid(r, dm, info, level), const_cache, ll_cache, fallback)
+end
+function _ghq_mix_measure(dm, dmc, info, θ, const_cache, ll_cache, b_star, mix)
+    length(b_star) == get_n_b(info) || return nothing
+    θf = _laplace_floatize(θ)
+    b = Float64[_scalar_value(x) for x in b_star]
+    tctx = _safe_theta_ctx(dmc, info, θf, ll_cache)
+    tctx === nothing && return nothing
+    if any(
+            !_re_unbounded(getproperty(d, re), rinfo) for (ds, re, rinfo) in
+                zip(tctx.dists, get_re_names(get_laplace_cache(get_re_group_info(dm))), get_re_info(info)) for d in ds
+        )
+        b = _ghq_box_mode(dmc, info, θf, const_cache, ll_cache, b)
+        b === nothing && return nothing
+    end
+    coords = something(_edge_coords(dmc, info, θf, b, ll_cache), (Int[], Int[], Bool[]))
+    ef = _edge_values(dmc, info, θf, ll_cache, coords)
+    b = Vector{Float64}(_edge_snap(b, coords, ef))
+    H0 = _laplace_hessian_b(dmc, info, θf, b, const_cache, ll_cache, nothing, 1)
+    F = _LaplaceLogfBatch(dmc, info, θ, const_cache, ll_cache)
+    dual = eltype(θ) <: ForwardDiff.Dual
+    lvf = _nest_mix_leaves(dm, info, θf, ll_cache, mix)
+    lv = dual ? _nest_mix_leaves(dm, info, θ, ll_cache, mix) : lvf
+    e = dual ? _edge_values(dmc, info, θ, ll_cache, coords) : ef
+    prior = _NestMixPrior(_CenteredPriorLogf(dmc, info, θ, ll_cache), lv)
+    leaves(v) = v === ef ? lvf : lv
+    pieces = _ghq_kink_rule(F, b, H0, coords, ef, e, prior; leaves = leaves)
+    return pieces === nothing ? nothing : _KinkSplitREs(pieces)
+end
+
+# The batch value by one-dimensional rules along the tree of the nested integral: given the
+# coordinates above it, the likelihood of the individuals of a leaf is integrated on its own, per
+# piece of its density. A sparse grid over all leaves converges slowly next to a narrow mixture
+# component. `nothing` unless all coordinates are in the tree, with scalar random effects, and
+# every individual depends on one path of it only.
+_ghq_tree_ll(dm, dmc, info, θ, re, const_cache, ll_cache, level, mix) = nothing
+function _ghq_tree_ll(dm, dmc, info, θ, re::KinkNestRE{T}, const_cache, ll_cache, level, mix) where {T}
+    isempty(re.N) || return nothing
+    rc = get_laplace_cache(get_re_group_info(dm))
+    θ_re = _symmetrize_psd_params(θ, get_fixed(get_model(dm)))
+    pri, rules = Vector{Any}(nothing, length(re.R)), Vector{Any}(undef, length(re.R))
+    _edge_foreach_coord(dmc, info, _batch_re_dists(dmc, info, θ_re, ll_cache)) do j, name, d
+        k = findfirst(==(j), re.R)
+        pri[k] = d
+        rules[k] = get_sparse_grid(1, level isa Int ? level : get(level, name, 1))
+        return nothing
+    end
+    any(isnothing, pri) && return nothing
+    for (j, _, _) in _nest_mix_leaves(dm, info, θ, ll_cache, mix)
+        pri[findfirst(==(j), re.R)] = nothing   # the pieces hold the whole density
+    end
+    # the individuals at the deepest coordinate they depend on
+    paths = Dict{Int, Vector{Int}}()
+    walk(nd) = (paths[nd.v] = vcat(nd.anc, nd.v); foreach(walk, nd.kids))
+    foreach(walk, re.nodes)
+    own, rest = [Int[] for _ in re.R], Int[]
+    for i in get_inds(info)
+        ks = Int[]
+        for (ri, rinfo) in enumerate(get_re_info(info)), id in get_ind_level_ids(rc)[i][ri]
+            const_cache.is_const[ri][id] && continue
+            append!(ks, findfirst(==(j), re.R) for j in get_ranges(rinfo)[get_level_to_index(get_re_map(rinfo))[id]])
+        end
+        isempty(ks) && (push!(rest, i); continue)
+        v = argmax(k -> length(paths[k]), ks)
+        issubset(ks, paths[v]) || return nothing
+        push!(own[v], i)
+    end
+    b, ts = Vector{T}(re.o), zeros(T, length(re.R))
+    b[re.R] = re.o
+    function cond(is)
+        out = zero(T)
+        for i in is
+            out += _loglikelihood_individual(dmc, i, θ_re, _build_eta_ind(dmc, i, info, b, const_cache, θ_re), ll_cache)
+        end
+        return isnan(out) ? convert(T, -Inf) : out
+    end
+    function place!(v, t)
+        ts[v] = t
+        return b[re.R[v]] = _kink_inside(re.o[v] + t, re.support[v])
+    end
+    function value(nd)
+        v, G, terms = nd.v, _nest_slope(re.p, nd, ts), T[]
+        z, lw = rules[v].nodes, rules[v].logweights
+        if isempty(nd.kids)
+            for pc in re.p.pcs[v], k in eachindex(lw)
+                t, lq = _nest_map([pc], G, re.p.Q[v, v], z[1, k])
+                x = place!(v, t)
+                lp = pri[v] === nothing ? pc[5] + pc[3] * t - pc[4] * t^2 / 2 : _logpdf_ad(pri[v], x)
+                push!(terms, lw[k] - lq + lp + cond(own[v]))
+            end
+        else
+            c = _nest_cdf(re.p, nd, ts, G)
+            c === nothing && return convert(T, NaN)
+            for k in eachindex(lw)
+                t, lq = _nest_quantile(c, z[1, k])
+                x = place!(v, t)
+                lp = pri[v] === nothing ? _nest_logdensity(re.p.pcs[v], t) : _logpdf_ad(pri[v], x)
+                push!(terms, lw[k] - lq + lp + cond(own[v]) + sum(value, nd.kids))
+            end
+        end
+        return _edge_lse(terms)
+    end
+    out = cond(rest) + sum(value, re.nodes)
+    return isnan(out) ? nothing : out
+end
+
+# log p(b | θ) with the mixtures `leaves` in place of their Normal distributions.
+struct _NestMixPrior{P, L}
+    prior::P
+    leaves::L
+end
+(f::_NestMixPrior)(b) = f.prior(b) + sum(_logpdf_ad(d, b[j]) - logpdf(s, b[j]) for (j, d, s) in f.leaves)
 
 # Function barrier (#515): the measure is one of several types (prior-centered or adaptive),
 # so everything after its construction runs here with all types known.
@@ -314,6 +447,22 @@ function _ghq_measure_ll(
     const_ll = _const_re_prior_logf(dm, info, θu_re, const_cache, ll_cache)
     (!isfinite(ghq_ll) || !isfinite(const_ll)) && return T(-Inf)
     return convert(T, ghq_ll + T(const_ll))::T
+end
+
+# For a batch that keeps the prior-centered rule: its mode is more than one reference SD from
+# the center of the rule, or has no preimage under the transport (#619).
+function _ghq_misses_mode(dm, info, θu_re, const_cache, ll_cache, b_star, inner)
+    θ = _laplace_floatize(θu_re)
+    b = b_star === nothing ? _ghq_bstar_batch(dm, info, θ, const_cache, ll_cache; inner = inner) : b_star
+    b === nothing && return true
+    m = build_re_measure_from_batch(info, θ, const_cache, dm, ll_cache)
+    u = m isa CompositeRE ? _transport_inverse(m, b) : m.L \ (b .- m.μ)
+    return u === nothing || any(x -> !(abs(x) <= 1), u)
+end
+
+function _ghq_warn_prior_rule(label::String, n::Int)
+    n > 0 && @warn "$(label): the quadrature rule of $(n) batch(es) could not be centered at the mode of the integrand and has its nodes around the prior, away from the mode. The marginal likelihood can be far off there. Use Laplace or SAEM/MCEM to check the result."
+    return nothing
 end
 
 # Empirical-Bayes mode of one batch, standalone (own single-slot EBE cache, cold start),
@@ -377,12 +526,13 @@ function _ghq_adaptive_measure(
         mt = build_adaptive_transport_measure(
             prior_measure, dm, info, θ_val, const_cache, ll_cache; b_star = b
         )
-        (mt === nothing || !(eltype(θu_re) <: ForwardDiff.Dual)) && return mt
+        mt === nothing && return nothing
         θ_re = _symmetrize_psd_params(θu_re, get_fixed(get_model(dm)))
         F = u -> _transport_logintegrand(u, prior_measure, dm, info, θ_re, const_cache, ll_cache)
+        eltype(θu_re) <: ForwardDiff.Dual || return _power_edge_measure(mt, F)
         lifted = _ghq_lift_mode(F, mt.û, mt.S)
-        lifted === nothing && return mt
-        return AdaptiveTransportRE(prior_measure, lifted..., mt.n_b)
+        lifted === nothing && return _power_edge_measure(mt, F)
+        return _power_edge_measure(AdaptiveTransportRE(prior_measure, lifted..., mt.n_b), F)
     end
     prior_measure isa GaussianRE ||
         (prior_measure isa CompositeRE && prior_measure.unbounded) || return nothing
@@ -465,6 +615,10 @@ function _ghq_kink_pieces(
             (near(m) || entry(m, -1) !== nothing || entry(m, 1) !== nothing)
     ]
     isempty(ks) && !centered && return nothing
+    # a coordinate with a support edge but no kink has one piece, its support
+    for m in eachindex(js)
+        abs(sg[m]) == 1 && entry(m, 0) === nothing && !any(k -> js[k] == js[m], ks) && push!(ks, m)
+    end
     xHg = _ghq_kink_center(F, b, H0, coords, ef, e)
     xHg === nothing && return nothing
     x, H, g = xHg
@@ -484,10 +638,11 @@ function _ghq_kink_pieces(
     # per coordinate its pieces (lower bound, upper bound, slope of the branch at the center)
     sides = map(ks) do m
         j = js[m]
-        r = e[entry(m, 2)]
         l, u = entry(m, -1), entry(m, 1)
         lo, hi = (k === nothing ? convert(T, s) : convert(T, e[k] - x[j]) for (k, s) in ((l, -Inf), (u, Inf)))
         push!(support, (l === nothing ? -Inf : _edge_inside(ef[l], -1), u === nothing ? Inf : _edge_inside(ef[u], 1)))
+        sg[m] == 0 || return [(lo, hi, any(k -> k !== nothing && act[k], (l, u)) ? convert(T, g[j]) : zero(T))]
+        r = e[entry(m, 2)]
         xk = x[j] - e[m]
         up = _laplace_value(xk) >= 0
         gs = act[m] ? g[j] + r : (up ? r : -r)
@@ -511,7 +666,7 @@ function _ghq_kink_center(F, b, H0, coords, ef, e)
     js, _, act = coords
     dual = eltype(e) <: ForwardDiff.Dual
     held = [m for m in eachindex(js) if act[m]]
-    x = dual ? _ghq_lift_center(F, b, -H0, js[held], [e[m] + (b[js[m]] - ef[m]) for m in held]) : b
+    x = dual ? _nest_center(F, b, -H0, js[held], [e[m] + (b[js[m]] - ef[m]) for m in held]) : b
     H = dual ? _logfb_hessian(F, x) : H0
     g = _logfb_gradient(F, x)
     (all(v -> isfinite(_laplace_value(v)), H) && all(v -> isfinite(_laplace_value(v)), g)) ||
@@ -519,8 +674,16 @@ function _ghq_kink_center(F, b, H0, coords, ef, e)
     return x, H, g
 end
 
-# The mode of a batch whose only random effects with bounded support are truncated Laplace
-# distributions with the kink inside (`nothing` for other batches). The inner solve of
+# The density is finite and positive at every finite support edge (truncated, Exponential,
+# Uniform, Gamma with shape 1): next to a kink such a coordinate takes its support as the range
+# of its nodes.
+function _ghq_box_dist(d)
+    d isa Distributions.ContinuousUnivariateDistribution || return false
+    return all(e -> isinf(e) || _edge_density_finite(d, e), _edge_support(d))
+end
+
+# The mode of a batch whose random effects with bounded support are all of this kind
+# (`nothing` for other batches and without a kink). The inner solve of
 # GHQuadrature does not hold modes on a support edge, so this is done here from its result.
 function _ghq_box_mode(
         dm::DataModel, info::REBatchInfo, θf::ComponentArray,
@@ -532,11 +695,11 @@ function _ghq_box_mode(
         rinfo = get_re_info(info)[ri]
         for li in eachindex(get_levels(get_re_map(rinfo)))
             d = getproperty(tctx.dists[ri][li], re)
-            _re_unbounded(d, rinfo) || (d isa Truncated && _split_kink(d) !== nothing) || return nothing
+            _re_unbounded(d, rinfo) || (get_is_scalar(rinfo) && _ghq_box_dist(d)) || return nothing
         end
     end
     bounds = _edge_bounds(dm, info, tctx; pin = true)
-    bounds === nothing && return nothing
+    (bounds === nothing || _edge_kinks(dm, info, tctx) === nothing) && return nothing
     lo, hi = bounds
     f = _LaplaceLogfBatch(dm, info, θf, const_cache, ll_cache, tctx)
     b = Float64[clamp(_laplace_value(b_star[j]), lo[j], hi[j]) for j in eachindex(lo)]
@@ -997,6 +1160,16 @@ function _fit_model_scalar(
         string(nameof(typeof(method))), dm, batch_infos, θ_hat_u, ebe_cache.bstar_cache.b_star,
         const_cache, ll_cache; ghq = true
     ) && (converged = false)
+
+    n_prior = Ref(0)
+    let c = ll_cache isa AbstractVector ? ll_cache[1] : ll_cache,
+            θ_re = _symmetrize_psd_params(θ_hat_u, get_fixed(get_model(dm)))
+        for (bi, info) in enumerate(batch_infos)
+            iszero(_batch_weight(dm, get_inds(info))) && continue
+            _ghq_batch_ll(dm, info, θ_re, const_cache, c, 1, ebe_cache.bstar_cache.b_star[bi]; n_prior = n_prior)
+        end
+    end
+    _ghq_warn_prior_rule(string(nameof(typeof(method))), n_prior[])
 
     rule_check = _ghq_rule_check(
         dm, batch_infos, θ_hat_u, const_cache, ll_cache, method.level,

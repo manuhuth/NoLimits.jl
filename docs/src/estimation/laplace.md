@@ -23,7 +23,9 @@ The Laplace approximation is a widely used technique for integrating out random 
 
 - Random effects with bounded support (for example `Exponential`, `Uniform`, or a
   `truncated` distribution) are handled by a one-sided approximation when an EB mode lies on
-  or near the support edge; see [Modes on the Support Edge](#Modes-on-the-Support-Edge).
+  or near the support edge; see [Modes on the Support Edge](#Modes-on-the-Support-Edge). For
+  `Gamma`, `Weibull` and `Beta` random effects the density is kept exact; see
+  [Power Densities at a Support Edge](#Power-Densities-at-a-Support-Edge).
 
 If the model has no random effects, `Laplace` will raise an error. Use a fixed-effects method such as [`MLE`](mle.md) or [`MAP`](mle.md#MAP-Estimation) instead.
 
@@ -290,9 +292,10 @@ level. `Laplace` and `FOCEI` therefore integrate the expansion over the support 
 edge only (one-sided Laplace approximation).
 
 - It applies to every coordinate of a batch whose random-effect distribution has a finite
-  support edge with a finite, positive density there. Distributions whose density vanishes
-  or diverges at the edge (`LogNormal`, `Gamma` with shape other than 1) and multivariate
-  distributions are not treated.
+  support edge with a finite, positive density there. `LogNormal` and other densities that
+  vanish faster than any power at the edge need no such term, and multivariate distributions
+  are not treated. Batches with a `Gamma`, `Weibull` or `Beta` random effect use
+  [another expansion](#Power-Densities-at-a-Support-Edge).
 - The inner problem is solved as a constrained maximisation. A coordinate is *active* when
   its mode is on the edge and the slope of the log joint density points out of the
   support; the other coordinates of the batch satisfy the usual stationarity condition. An
@@ -314,14 +317,12 @@ edge only (one-sided Laplace approximation).
   coordinates use their correlation under `P⁻¹` (a bivariate Gaussian box probability,
   computed as a one-dimensional adaptive Gauss-Kronrod integral of the closed-form
   conditional term, to about `1e-13` for moderate correlation and `1e-11` as `|ρ|`
-  approaches 1). For three or more contributing coordinates
-  the sum of the one-dimensional terms is used, which is exact when these coordinates are
-  uncorrelated under `P⁻¹`; for correlated coordinates [`GHQuadrature`](ghquadrature.md)
-  gives the exact marginal.
+  approaches 1). Three or more contributing coordinates are integrated along their nested
+  structure, see [Several Coupled Coordinates](#Several-Coupled-Coordinates).
 - The objective is continuous when a mode moves onto or off the edge, and continuously
-  differentiable when the third derivatives of the log joint density vanish there. It jumps
-  by the error of the sum rule where the number of contributing coordinates of a batch
-  changes between two and three. An edge `z ≥ 3` posterior standard deviations from the
+  differentiable when the third derivatives of the log joint density vanish there. In batches
+  without a nested structure it jumps by the error of the sum rule described below where the
+  number of contributing coordinates changes between two and three. An edge `z ≥ 3` posterior standard deviations from the
   mode changes the term by at most `1.4e-3`, and by exactly zero in double precision for
   `z > 8.3`: modes farther than that from every edge, and all models without such random
   effects, keep the value of the standard formula bit for bit.
@@ -330,47 +331,95 @@ edge only (one-sided Laplace approximation).
 
 After a fit with modes on the edge at the estimate, an `@info` message names the random
 effects and the number of levels concerned; the fit is not marked as not converged for this
-reason, and the EBE gradient diagnostic ignores the slope of active coordinates. If the
-log density diverges at the edge (`Gamma` or `Beta` with a shape parameter below 1), the
-approximation is not applied there: a level whose mode is pushed against such an edge makes
-the objective infeasible (`-Inf`). When this happens at every parameter value the optimizer
-visits, the fit returns the starting values with a warning and is marked as not converged.
-The approximation applies to a shape parameter fixed at 1 (`Gamma(1, b)`, `Weibull(1, b)`,
-`Beta(1, b)`). An estimated shape `k` should not start at exactly 1: the objective jumps there
-when a mode lies on the edge (`-Inf` for `k < 1`, and the standard formula, which tends to
-`-Inf` as `k` decreases to 1, for `k > 1`), so the derivative with respect to `k` does not
-exist and the fit stays at its starting values.
-
-The standard formula is also inaccurate for a shape near, but not equal to, 1 when the mode
-lies near the edge. Its error depends on the shape and on the distance of the mode from the
-edge in posterior standard deviations. It is below about 0.08 per level for a `Gamma` shape of
-2 or more, reaches 0.15 at a shape of 1.5, 0.5 at 1.1 and 1.4 at 1.01, and has either sign. The
-errors add up over the individuals and can move the estimates, since the optimizer can favour
-shapes where the marginal is overestimated. After a fit, `Laplace` and `FOCEI` estimate this
-error for every level from the exponent of the density at the edge and the curvature at the
-mode, and one warning names the random effects and the number of individuals with an estimated
-error above 0.1. Smaller errors are not reported but add up as well: a `Weibull` random effect
-whose scale collapses is overestimated by up to 0.07 per level, most at a shape of 2. The
-objective, the estimates and the convergence flag are not changed by this check. After this
-warning, the objective, likelihood ratios and AIC should not be used, and the model should be
-refitted with [`GHQuadrature`](ghquadrature.md). With one random effect per batch, its default
-`level = :auto` refines the rule until the value changes by less than 0.01 or the limit on the
-refinements is reached. With several random effects per batch, `:auto` keeps its starting level
-(3 or 5), which is inaccurate there, like other low levels: pass an integer `level` and increase
-it until the objective is stable.
-[`get_marginal_likelihood`](@ref) gives the value at the `Laplace` or `FOCEI` estimate.
+reason, and the EBE gradient diagnostic ignores the slope of active coordinates.
 
 If the constrained mode is not found, the standard formula is used for that level, a warning
 names the random effect, and the fit is marked as not converged.
-If `P` is singular at the mode (for example two additive `Exponential` random effects, whose
-log densities are linear on the support), the formula above is undefined, the objective is
-`-Inf` there and a warning names the random effects. [`GHQuadrature`](ghquadrature.md) and an unbounded
-reparameterisation (for example a `Normal` random effect on the log scale) do not rely on
-this approximation.
+`P` can be singular at the mode, for example with two additive `Exponential` random effects,
+whose log densities are linear on the support. The formula above is undefined there, and the
+integral along the nested structure is used instead.
+
+### Several Coupled Coordinates
+
+Three or more contributing coordinates in a batch are usually the effects of individuals
+nested in a site. Given the site effect they are independent, so the integral of the expansion
+is a one-dimensional integral over the site effect of a product of one-dimensional integrals
+in closed form. `Laplace` and `FOCEI` compute it by adaptive quadrature, without further
+evaluations of the model. The log densities of the contributing coordinates enter exactly and
+only the rest of the log joint density is expanded, so `P` may be singular.
+
+The structure is read from the zeros of `P`: coordinates that couple the others are integrated
+numerically, at most two inside one another. This covers two nested levels with one or two
+random effects on the upper level. Other batches, for example with crossed random effects that
+couple more coordinates, use the sum of the one-dimensional terms, which is exact for
+coordinates that are uncorrelated under `P⁻¹`, and give `-Inf` with a warning that names the
+random effects when `P` is singular. [`GHQuadrature`](ghquadrature.md) takes their correlation
+into account.
 
 A batch can have active edge coordinates and, at the same time, a mode on a kink of a
 piecewise-linear outcome such as `Distributions.Laplace` (see [FOCEI](focei.md)). The outer
 gradient then holds the active coordinates on their edges and the kinks active together.
+
+## Power Densities at a Support Edge
+
+The density of a `Gamma`, `Erlang`, `Chisq`, `Chi`, `Weibull`, `Rayleigh` or `Beta` random effect
+is a power of the distance to its support edge. Near the edge no Gaussian describes it: for a
+shape below 1 the joint density has no maximum, and for a shape slightly above 1 the curvature at
+the mode says little about the integral. For batches with such a random effect (also shifted,
+scaled or truncated) `Laplace` and `FOCEI` therefore expand only the rest of the integrand and
+keep these densities exact. A truncated `Gamma` or `Beta` whose parameters are estimated cannot be
+fitted, because the derivatives of its normalizing constant are not available; a truncated
+`Weibull` can.
+
+- Let `S` be the coordinates with such a density `p_j`, and `ℓ(b)` the log likelihood of the data
+  plus the log densities of the other random effects. The batch contribution is the logarithm of
+  `∫ Π_S p_j(b_j) exp(ℓ(m) + g'(b - m) - ½ (b - m)'P(b - m)) db` with the gradient `g` of `ℓ` at
+  `m` and its curvature `P` (the negative Hessian for `Laplace`, the FOCEI curvature for
+  `FOCEI`).
+- The expansion point `m` is the mean of the approximating density, `m = E[b]`. Without
+  coordinates in `S` this is the EB mode. It moves smoothly through a shape of 1. For very small
+  shapes it can fail to exist: with `Laplace`, a `Poisson` outcome with nonzero counts and a shape
+  below about 0.15, the value can be far too low or `-Inf`, with a warning. `FOCEI` gave finite
+  values in these cases.
+- With one coordinate in `S` the integral is computed to about `1e-10` by a one-dimensional rule
+  that needs no model evaluations; the other random effects are integrated in closed form.
+  Several coordinates in `S` are combined by expectation propagation: each density is replaced
+  in turn by the Gaussian factor that matches mean and variance of its one-dimensional marginal.
+  This is exact when `P` does not couple them, for example for individuals without shared random
+  effects. `Exponential` and `Uniform` coordinates of such a batch are treated in the same way.
+- The value is the exact marginal, for every shape and scale, when the outcome is Gaussian with
+  a mean linear in the random effects and at most one coordinate of the batch is in `S`. When
+  the scale of the random effect goes to 0, the value tends to that of the model without it.
+- For other outcomes the error is that of the second-order expansion of `ℓ`. In tests with one
+  random effect and Poisson, Bernoulli, exponential-decay and saturating models, the mean error
+  per level of `Laplace` for shapes from 3 to 20 was at most 0.011 in every model (up to 0.06 with
+  the standard formula). It grows for smaller shapes, where the random effect can be far from its
+  mean: for shapes from 0.7 to 2, 95 % of the errors in every model were below 0.1, and for a shape
+  of 0.3 errors of about 1 occurred (`Weibull`). The errors of `FOCEI` are larger for Poisson and
+  nonlinear Gaussian outcomes, up to 0.055 on average for shapes from 3 to 20.
+- With a nonlinear outcome the curvature of `ℓ` along a coordinate in `S` can be negative, mostly
+  for `Laplace`, and the parabola can then outgrow the tail of `p_j`. On an unbounded support it is
+  replaced by a function with the same value, slope and curvature at `m` whose curvature part
+  stays below the tail. The replacement is continuous in the parameters.
+- When the integrand has several separate peaks, for example with a periodic function of the
+  random effect in the mean, the value can be wrong by more than 1 per level, as with the
+  standard formula. [`GHQuadrature`](ghquadrature.md) at its default `level = :auto` can be used
+  as a check for batches with one random effect.
+  Such a value can also jump as the parameters change, where one expansion point disappears or the
+  search finds another one. This was seen mostly for `Normal((η - 2)^2, σ)` and exponential decay
+  in the random effect; for the first, single values were far too low.
+- Which batches are treated depends on the distributions in the model, not on the parameter
+  values. The standard formula is kept for a batch that also has an outcome or random effect with
+  a kink (`Distributions.Laplace`) or a random effect of a type with another support edge. There
+  the value is inaccurate for a shape near 1 and `-Inf` for a mode pushed against an edge of
+  infinite density. After such a fit, one warning names the random effects whose estimated error
+  exceeds 0.1 for some individuals.
+
+The empirical Bayes estimates of these random effects (`get_random_effects`, `empirical_bayes`) are
+modes of the joint density, as for all other models, not the expansion points `m`. For a shape
+below 1 the joint density is infinite at the edge. The estimate is then the local mode away from
+the edge when the solver finds one; otherwise it is held next to the edge, like an active
+coordinate above.
 
 ## Modes at the Kink of a Laplace Random Effect
 
@@ -389,19 +438,24 @@ expansion of each branch of the log density over its own half-line.
   higher there, with slope `±2/s`. The pieces enter the one-sided term of
   [Modes on the Support Edge](#Modes-on-the-Support-Edge) in place of the support box, with
   the same rules for one, two and more contributing coordinates.
-- The value is the exact marginal, for any scale, when the rest of the log joint density is
-  quadratic in the random effects and at most two coordinates of the batch contribute. It is
-  continuous when a mode moves onto or off the kink.
-- The value is not accurate for three or more correlated contributing coordinates, for
-  example the individuals nested in a site: the sum of one-dimensional terms was between 0.1
-  and 11 too low per site in tests with 3 to 12 individuals. The sum of the differences
-  between the exact two-dimensional terms of all pairs of coordinates and their
-  one-dimensional terms serves as an error estimate. When it exceeds 0.01, the fit warns and is
-  marked as not converged. [`GHQuadrature`](ghquadrature.md) takes the correlation into
-  account.
-- With Laplace random effects on two nested levels `P` is singular, because their log
-  densities have no curvature. The objective is `-Inf` and a warning names the random
-  effects.
+- The value is the exact marginal, for any scale and any number of individuals nested in a
+  site, when the rest of the log joint density is quadratic in the random effects. This
+  includes Laplace random effects on both levels. The value is continuous when a mode moves
+  onto or off the kink, up to about 2e-6.
+- For other outcomes the error of the expansion remains. With Poisson outcomes and 1 to 12
+  individuals per site it was up to 0.5 per site in tests, and up to about seven times the
+  error of the same model with `Normal` individual effects. No warning is given for it.
+  [`GHQuadrature`](ghquadrature.md) evaluates the model at its nodes and is more accurate
+  there.
+- For such outcomes the slope of the objective can jump where a mode reaches or leaves a kink.
+  An optimum can lie on such a point, and the fit is then marked as not converged. With Laplace
+  effects on both levels the mode is not unique at isolated parameter values (for example equal
+  scales), and the gradient exactly there can differ from the slopes on both sides.
+- In batches with three or more correlated contributing coordinates and no nested structure
+  (see [Several Coupled Coordinates](#Several-Coupled-Coordinates)) the value is not accurate.
+  The sum of the differences between the exact two-dimensional terms of all pairs of
+  coordinates and their one-dimensional terms serves as an error estimate. When it exceeds
+  0.01, the fit warns and is marked as not converged.
 - The inner solve holds a coordinate at μ while the slopes on the two sides of μ have
   opposite signs, and releases it otherwise. In the outer gradient, a held coordinate moves
   with μ; the other coordinates move by the implicit function theorem restricted to them.
@@ -411,10 +465,12 @@ expansion of each branch of the log density over its own half-line.
   the same way: the pieces are `[l, μ]` and `[μ, u]`. A mode can be held at μ or on a
   truncation point, in which case the slope on that edge enters both pieces.
 - A `MixtureModel` random effect with a `Distributions.Laplace` component, and a truncation or
-  affine map of it, is integrated by component: the marginal likelihood of the batch is the
-  weighted sum of those of its components, each expanded at its own mode. This needs one
-  level of the random effect in the batch that is not fixed by `constants_re`, and at most 64
-  combinations of components. In other batches the integral is not split: when a mode is at
+  affine map of it, is integrated by component: with one level of the random effect in the
+  batch, the marginal likelihood is the weighted sum of those of its components, each expanded
+  at its own mode. With several levels, for example one per individual in a site, the
+  integral is taken along the nested structure, where each level contributes the sum over its
+  components. Levels fixed by `constants_re` are allowed. In batches without such a structure
+  the integral is not split: when a mode is at
   such a kink, or so close that the kink changes the value of the batch by more than 0.01,
   the fit warns and is marked as not converged. `SAEM`, `MCEM` and `MCMC` do not use this
   approximation.

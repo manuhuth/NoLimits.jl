@@ -908,6 +908,20 @@ end
     e31 = Dict(3 => -0.346, 4 => 0.0503, 5 => -0.0432, 6 => -0.0329)
     v = @test_logs (:warn, r"budget of 10 000 nodes per batch at level 6.*between levels 5 and 6, is 0.0103 nats") search(e31, 6, 3)
     @test v == -50.0 + e31[6]
+    # levels 7 and 9 are within 0.01, but the even levels have errors of the opposite sign:
+    # stopping at 9 would leave an error of 0.025
+    e2012 = Dict(
+        3 => -0.5559, 4 => 0.2699, 5 => -0.1459, 6 => 0.0207, 7 => 0.0195, 8 => -0.0325, 9 => 0.0251,
+        10 => -0.0156, 11 => 0.0066, 12 => -0.0011, 13 => -0.0019, 14 => 0.0028, 15 => -0.0026
+    )
+    v = @test_logs (:info, r"level = 13 \(levels 11 and 13 agree.*so do levels 12 and 13") search(e2012, 15, 3)
+    @test v == -50.0 + e2012[13]
+    @test_logs (:warn, r"max_level = 9 .*between levels 8 and 9, is 0.0576 nats") search(e2012, 15, 3; max_level = 9)
+    # scalar: for a pair cut short by `max_level` (7 and 8), levels 3 and 8 must agree as well
+    es = Dict(3 => -0.2, 7 => -0.0186, 8 => -0.0143)
+    @test_logs (:warn, r"max_level = 8 .*between levels 3 and 8, is 0.186 nats") NoLimits._quadrature_auto_search(
+        l -> -50.0 + es[l], l -> true, 3, 8, true, 1.0e-2
+    )
     eB = Dict(5 => -0.531, 6 => -0.263, 7 => -0.173, 8 => -0.166, 9 => -0.0837, 10 => -0.0867)
     @test_logs (:warn, r"budget of 10 000 nodes per batch at level 10") search(eB, 10, 5)
     # a single L to L + 1 step at rounding level stops (the budget allows no L + 2)
