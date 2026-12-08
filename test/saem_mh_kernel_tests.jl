@@ -610,6 +610,12 @@ end
         @test sqrt(mean(abs2, err)) < 1
     end
 
+    # Custom statistics with an extra objective set ω alone: no scale step, also while γ = 1
+    fixω(s, dm) = (θ = ms(s, dm); θ.ω = 0.2; θ)
+    M = SAEM(; progress = false, maxiters = 10, t0 = 10, louis = false, builtin_stats = :none, suffstats = ss, mstep_closed_form = fixω)
+    res = fit_model(dm, M; rng = Xoshiro(1), theta_0_untransformed = θ0, extra_objective = extra, store_eb_modes = false)
+    @test NoLimits.get_params(res; scale = :untransformed).ω ≈ 0.2
+
     # 50 levels added with η pinned at 0 and y = 1 ± σ̂ keep a = 1 and σ̂² = 0.36, ω̂ = 0.3
     dfp = vcat(df, DataFrame(ID = repeat(101:150, inner = 2), t = repeat([0.0, 1.0], 50), y = repeat(1 .+ [1, -1] .* σ̂, 50)))
     dmp = DataModel(fx_re_model(), dfp; primary_id = :ID, time_col = :t)
