@@ -277,7 +277,7 @@ using SciMLBase
             y ~ Normal(a + η + u, σ)
         end
     end
-    df_s = transform(df, :ID => (x -> repeat(["s$i" for i in 1:(N ÷ 3)], inner = 3nt)) => :SITE)
+    df_s = DataFrames.transform(df, :ID => (x -> repeat(["s$i" for i in 1:(N ÷ 3)], inner = 3nt)) => :SITE)
     dm_s = DataModel(model_site, df_s; primary_id = :ID, time_col = :t)
     θs = θk(0.5, 0.6, 0.4, 0.8)
     us = range(-4.0, 4.0; length = 81)
