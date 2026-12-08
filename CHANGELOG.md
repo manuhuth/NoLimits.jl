@@ -506,14 +506,25 @@ This release changes the plotting API without deprecation paths:
 - After each M-step SAEM rescales the deviations of the random effects from their mean
   jointly with their SD or covariance, by a factor chosen from the outcome log-likelihood
   (parameter expansion, Lavielle and Meza 2007; #613). It applies to normal and log-normal
-  random effects, scalar and multivariate, whose spread is one closed-form parameter. An SD
-  that starts too small now grows to its estimate: in test fits with 200 individuals, true SD
-  0.3 and start value 0.1 the error of log ω falls from 1.4 to 2.1 standard errors to 0.2,
-  and with the default start value from 0.3 to 0.4 to 0.2. An SD whose maximum likelihood
-  estimate is 0 is approached faster (median 0.06 instead of 0.13 in test fits with 200
-  individuals and residual SD 0.6). A start value that is smaller still (0.03) can fail, as
-  can an SD on the numeric M-step, which the step does not cover. Seeded SAEM results change.
-  A fit takes about 5 % longer at most, and up to 13 % for cheap models with `louis = false`.
+  random effects, scalar and multivariate, whose spread has its own free parameter, with the
+  closed-form and the numeric M-step, a `penalty`, an `extra_objective`, custom `suffstats`
+  (not together with an `extra_objective`), pinned levels and mini-batches. An SD that starts
+  too small now grows to its estimate: in test fits with 200 individuals, true SD 0.3 and
+  start value 0.1 the error of log ω falls from 1.4 to 2.1 standard errors to 0.2, and with
+  the default start value from 0.3 to 0.4 to 0.2. If the SD is so small that the draws carry no information on it (start value 0.03),
+  larger values are compared on a grid, with the random effect integrated out. An SD whose
+  maximum likelihood estimate is 0 is approached faster (median 0.06 instead of 0.13 in test
+  fits with 200 individuals and residual SD 0.6). Seeded SAEM results change. A fit takes
+  about 5 % longer at most, and up to 13 % for cheap models with `louis = false`. With the
+  numeric M-step, a `penalty`, an `extra_objective`, custom `suffstats`, pinned levels,
+  `anneal_to_fixed` or mini-batches it takes 6 to 21 % longer.
+- With `anneal_to_fixed` SAEM moves the mean of the annealed random effect jointly with its
+  draws (#613). Before, the mean stopped moving when the annealed SD became small, and was
+  0.5 to 5 standard errors off in test fits; now 0.2.
+- SAEM centers a fixed effect `a` and a `LogNormal` random effect that enter as `a * η`, as
+  MCEM does (#613). Before, SAEM moved slowly along this ridge: in test fits (four data sets)
+  4 to 44 % converged and 8.5 % were marked as converged with an error above one standard
+  error; now 99 % converge and none of these is. Seeded results of such models change.
 - `get_converged` of a SAEM fit is decided at the returned estimate (#614). The score and the
   information from the Louis draws, or with `louis = false` and `:online` from a short sample
   of 50 E-steps that is not stored, give the
@@ -528,6 +539,11 @@ This release changes the plotting API without deprecation paths:
   With mini-batches or `anneal_to_fixed`, and with `louis = false` or `:online` also when the
   information from the short sample is too inaccurate or the model has more than 30 free
   coordinates, the flag is the drift test as before.
+  Where the rescaling above does not cover the spread of a normal-type random effect, for
+  example one SD for two random effects, the limits are stricter and the drift test is not
+  sufficient (#613). With `louis = false` or `:online` a check from `louis_draws` E-steps
+  decides there when the short one does not pass, so such a fit takes about as long as one
+  with the default `louis = :posterior`.
 - The same check from 50 E-steps also runs during a SAEM fit, 25 and 50 iterations after the
   stabilization phase by default, and starts the terminal averaging phase when it passes
   (#614). Before, fits with correlated iterates used almost all of `maxiters`. In the example

@@ -722,7 +722,8 @@ that `Laplace`/`FOCEI`/`GHQuadrature` maximize.
   with an estimated error of 5 to 10 % are compared with the curvature of the Laplace
   marginal likelihood (`curvature`); a difference above 15 % has the same effect. The error
   is large for the SD of a random effect with few levels.
-- `louis_draws::Int = 500`: E-step iterations of the `:posterior` phase.
+- `louis_draws::Int = 500`: E-step iterations of the `:posterior` phase, and of the convergence check
+  with `louis = false` or `:online` when the spread of a random effect has no full scale step.
 """
 struct SAEM{O, K, A, SO, L, U} <: FittingMethod
     optimizer::O
