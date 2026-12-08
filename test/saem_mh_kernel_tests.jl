@@ -729,23 +729,26 @@ end
         ml -= FD.hessian(nll, ml) \ FD.gradient(nll, ml)
     end
     # γ = 0 keeps θ at its start value, where the check is compared with the exact Newton step
-    function check(x)
-        θ0 = copy(NoLimits.get_θ0_untransformed(NoLimits.get_fixed(NoLimits.get_model(dm))))
+    θ0 = copy(NoLimits.get_θ0_untransformed(NoLimits.get_fixed(NoLimits.get_model(dm))))
+    function check(x; kwargs...)
         θ0.a, θ0.σ, θ0.ω = x[1], exp(x[2]), exp(x[3])
         res = fit_model(
-            dm, SAEM(; maxiters = 5, sa_schedule = :custom, sa_schedule_fn = (i, _) -> 0.0, louis_draws = 4000, progress = false);
+            dm, SAEM(; maxiters = 5, sa_schedule = :custom, sa_schedule_fn = (i, _) -> 0.0, progress = false, kwargs...);
             rng = Xoshiro(2), theta_0_untransformed = θ0
         )
         V = inv(FD.hessian(nll, x))
         return res, abs.(V * FD.gradient(nll, x)) ./ sqrt.(diag(V))
     end
-    res, _ = check(ml)
-    @test NoLimits.get_converged(res)
-    @test maximum(NoLimits.get_notes(res).score_check.distance) < 0.2
-    res, exact = check(ml .+ [0.0, 0.0, -0.3])
-    @test !NoLimits.get_converged(res)
-    @test NoLimits.get_notes(res).score_check.distance ≈ exact atol = 0.5
-    @test maximum(exact) > 2
+    # without the Louis phase a sample of 50 E-steps gives the same check
+    for (kw, tol) in (((; louis_draws = 4000), 0.2), ((; louis = false), 0.6), ((; louis = :online), 0.6))
+        res, _ = check(ml; kw...)
+        @test NoLimits.get_converged(res)
+        @test maximum(NoLimits.get_notes(res).score_check.distance) < tol
+        res, exact = check(ml .+ [0.0, 0.0, -0.3]; kw...)
+        @test !NoLimits.get_converged(res)
+        @test NoLimits.get_notes(res).score_check.distance ≈ exact atol = 0.8
+        @test maximum(exact) > 2
+    end
 
     f = NoLimits._saem_score_converged
     sc(d, m) = (; distance = [0.1, d], mc_sd = [0.1, m])
@@ -755,6 +758,36 @@ end
     # a random-effect spread that the scale step does not cover (#613)
     @test !f(true, nothing, 1) && !f(true, nothing, 2) && f(true, sc(1.5, 0.6), 1)
     @test f(false, sc(0.4, 0.2), 2) && !f(true, sc(0.4, 0.3), 2) && !f(true, sc(0.6, 0.2), 2)
+
+    # The check also ends the fit. The drift test cannot pass here (consecutive_params), and
+    # zero tolerances switch both off. The start is far off, so the first check fails.
+    θ0.a, θ0.σ, θ0.ω = 2.5, 0.3, 1.5
+    tk = (n_samples = 5, n_adapt = 0, progress = false)
+    for (sampler, ser) in (
+            (SaemixMH(), EnsembleSerial()), (SaemixMH(), EnsembleThreads()),
+            (AdaptiveNoLimitsMH(), EnsembleSerial()), (MH(), EnsembleSerial()),
+        )
+        fit(; kw...) = fit_model(
+            dm, SAEM(;
+                sampler, turing_kwargs = sampler isa MH ? tk : NamedTuple(), maxiters = 200, sa_burnin_iters = 0,
+                t0 = 2, convergence_window = 8, consecutive_params = 1000, store_diagnostics = true,
+                progress = false, louis_draws = 50, kw...
+            ); rng = Xoshiro(3), theta_0_untransformed = θ0, serialization = ser
+        )
+        res = fit(; louis = false)
+        dg = NoLimits.get_notes(res).diagnostics
+        stop = findfirst(==(:terminal), dg.schedule_phase) - 1
+        @test stop > 2 + 4                       # a check before this one has failed
+        @test NoLimits.get_iterations(res) == stop + 8
+        j0 = ceil(Int, 1 / dg.gamma[stop])       # terminal phase as after the drift test (#530)
+        @test dg.gamma[(stop + 1):end] == 1 ./ (j0:(j0 + 7))
+        @test NoLimits.get_converged(res)
+        # the checks leave the fit alone until one ends it, and do not depend on `louis`
+        full = fit(; louis = false, atol_theta = 0.0, rtol_theta = 0.0)
+        @test NoLimits.get_iterations(full) == 200
+        @test NoLimits.get_notes(full).diagnostics.θ_hist[1:stop] == dg.θ_hist[1:stop]
+        @test NoLimits.get_params(fit(); scale = :untransformed) == NoLimits.get_params(res; scale = :untransformed)
+    end
 end
 
 @testset "SaemixMH Normal RE recovery" begin

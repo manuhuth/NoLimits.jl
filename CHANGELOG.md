@@ -494,8 +494,9 @@ This release changes the plotting API without deprecation paths:
   individuals and residual SD 0.6). A start value that is smaller still (0.03) can fail, as
   can an SD on the numeric M-step, which the step does not cover. Seeded SAEM results change.
   A fit takes about 5 % longer at most, and up to 13 % for cheap models with `louis = false`.
-- `get_converged` of a SAEM fit with `louis = :posterior` (the default) is decided at the
-  returned estimate (#614). The score and the information from the Louis draws give the
+- `get_converged` of a SAEM fit is decided at the returned estimate (#614). The score and the
+  information from the Louis draws, or with `louis = false` and `:online` from a short sample
+  of 50 E-steps that is not stored, give the
   distance to the maximum of the likelihood in standard errors, stored in
   `get_notes(res).score_check`. Before, only the drift of the last iterates counted, which
   slow drift could pass and correlated iterates could fail. Together with the rescaling above,
@@ -503,8 +504,20 @@ This release changes the plotting API without deprecation paths:
   error off falls from 12.5 % to 0.5 % (7600 fits, 42 settings), and fits with a multivariate
   normal random effect are marked as converged in at least 90 % of the cases with the default
   start value, instead of 1 to 12 %. A fit that passed the drift test but is rejected gives a
-  warning. Estimates do not change. With `louis = false` or `:online`, mini-batches,
-  `anneal_to_fixed`, a `penalty` or an `extra_objective` the flag is the drift test as before.
+  warning. A `penalty` and an `extra_objective` are part of the score and the information.
+  With mini-batches or `anneal_to_fixed`, and with `louis = false` or `:online` also when the
+  information from the short sample is too inaccurate or the model has more than 30 free
+  coordinates, the flag is the drift test as before.
+- The same check from 50 E-steps also runs during a SAEM fit, 25 and 50 iterations after the
+  stabilization phase by default, and starts the terminal averaging phase when it passes
+  (#614). Before, fits with correlated iterates used almost all of `maxiters`. In the example
+  of the issue 58 of 60 fits with `louis = false` are marked as converged instead of 2, after
+  240 instead of 299 iterations on average. In 8060 test fits (45 settings) the number of
+  fits marked as converged with an error above one standard error did not change. Seeded SAEM
+  results change for fits that now stop earlier; other fits are unchanged. Fits that do not
+  stop earlier take 3 to 7 % longer in test models with 3 free coordinates, and 10 to 30 %
+  with 30 and `louis = false`. `atol_theta = rtol_theta = 0` still disables
+  early stopping.
 - When the SAEM drift test passes, the fit runs a terminal phase of up to
   `convergence_window` more iterations with step size `γ_j = 1/j` (from `j = ⌈1/γ⌉`)
   before it returns (#530). Before, it returned the iterate at the current step size,

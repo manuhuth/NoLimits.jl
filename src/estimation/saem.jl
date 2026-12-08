@@ -599,18 +599,20 @@ that `Laplace`/`FOCEI`/`GHQuadrature` maximize.
 - `rtol_Q = 1e-3`, `atol_Q = 1e-4`: same windowed drift test applied to the Q-function
   history; any non-finite Q in the window fails the check.
 - `consecutive_params::Int = 4`: consecutive iterations on which both the θ and the Q
-  drift tests must pass before the fit stops early. The fit then runs a terminal phase
+  drift tests must pass before the fit stops early. A fit also stops early when a check of
+  the likelihood score at the mean of the last `convergence_window ÷ 2` iterates puts them
+  close to the maximum; it runs after 1, 2, 4, ... times that many iterations past
+  stabilization (iterations 181 and 206 by default). In both cases it then runs a terminal phase
   of up to `convergence_window` more iterations (fewer if `maxiters` is reached) with step
   size `γ_j = 1/j`, where `j` starts at `⌈1/γ⌉` for the `γ` of the iteration at which the
   tests passed, and returns the last iterate.
 - `convergence_window::Int = 50`: window length (≥ 4; compared halves have length
-  `convergence_window ÷ 2`) for the drift tests. The window collects only
+  `convergence_window ÷ 2`) for the drift tests and the check. The window collects only
   post-stabilization iterates (after burn-in plus `t0` for `:robbins_monro`, after
   phase 1 for `:two_phase`) outside any active SA-anneal clamp and, with `anneal_to_fixed`,
-  after `anneal_iters`, so the earliest possible
-  stop is `2 * convergence_window + consecutive_params - 1` iterations after
-  stabilization ends (the tests first pass after `convergence_window + consecutive_params - 1`,
-  then the terminal phase runs).
+  after `anneal_iters`. The check can first pass `convergence_window ÷ 2` iterations after
+  stabilization ends and the drift tests after `convergence_window + consecutive_params - 1`;
+  the terminal phase follows (the earliest stop is at iteration 231 by default).
 - `suffstats`: custom sufficient statistics function, or `nothing` to use the built-in. It
   receives the `DataModel` and must apply `get_weights(dm)` itself; it cannot be combined
   with `likelihood_weights` (nor can `q_from_stats` or `mstep_closed_form`). With
@@ -708,7 +710,8 @@ that `Laplace`/`FOCEI`/`GHQuadrature` maximize.
   With `:posterior` the draws also decide on `converged`: their mean score and the
   information give the distance of the estimate from the maximum of the likelihood in
   standard errors (`get_notes(res).score_check`). A fit that ran to `maxiters` is converged
-  when this distance is small, and a fit that passed the drift tests is not when it is large.
+  when this distance is small, and a fit that stopped early is not when it is large. With
+  `:online` and `false` a sample of 50 E-steps, which is not stored, serves the same purpose.
   The limits are stricter for a random-effect spread without a scale step.
   Louis draws no random numbers from the fit's streams, so the estimates are bitwise
   identical for every value. No information is stored under `MiniBatch` or
@@ -2877,10 +2880,11 @@ end
 # ---------------------------------------------------------------------------
 # Convergence check at the estimate (#614)
 #
-# A window of iterates cannot separate slow drift from autocorrelated noise. The post-fit draws
-# of `louis = :posterior` are taken at the frozen estimate, so by Fisher's identity their mean
-# complete-data score is the score s of the observed-data log-likelihood there, and with the
-# Louis information A the Newton step A \ s estimates the remaining distance to the maximum.
+# A window of iterates cannot separate slow drift from autocorrelated noise. The draws of the
+# check (after the fit those of `louis = :posterior`) are taken at a frozen θ, so by Fisher's
+# identity their mean complete-data score is the score s of the observed-data log-likelihood
+# there, and with the Louis information A the Newton step A \ s estimates the remaining
+# distance to the maximum.
 # ---------------------------------------------------------------------------
 
 # penalty + extra_objective as a function of the natural-scale θ
@@ -2902,7 +2906,8 @@ function _saem_spread_level(dm::DataModel, θ, free_names, sc, annealed)
     builder = create_random_effect_distribution(get_random(model))
     θn = copy(θ)
     for s in free_names
-        setproperty!(θn, s, map(x -> iszero(x) ? oftype(x, 0.1) : 0.9x, getproperty(θ, s)))
+        v = getproperty(θ, s)   # a scaled covariance matrix stays positive definite
+        setproperty!(θn, s, v isa AbstractMatrix ? 0.9 * v : map(x -> iszero(x) ? oftype(x, 1.0e-3) : 0.9x, v))
     end
     for cc in unique(get_const_cov(ind) for ind in get_individuals(dm))
         d0, d1 = (builder(x, cc, get_model_funs(model), get_helper_funs(model)) for x in (θ, θn))
@@ -2921,7 +2926,8 @@ end
 
 # Newton step and its Monte Carlo sd (batch means over the segments of the draws) per free
 # coordinate, both in standard errors. A coordinate held at a bound by its score is left out
-# (distance 0). `nothing` when the draws give no finite value.
+# (distance 0). `target` is the estimated maximum, `se` the standard errors (Inf if left out).
+# `nothing` when the draws give no finite value.
 # `offset(x)`: penalty + extra_objective, whose gradient and Hessian belong to the fitted objective.
 function _saem_score_distance(st, A, dm::DataModel, batch_infos, x::Vector{Float64}, lower, upper; offset = nothing)
     W = st.W
@@ -2937,22 +2943,69 @@ function _saem_score_distance(st, A, dm::DataModel, batch_infos, x::Vector{Float
     (all(isfinite, s) && all(isfinite, sseg)) || return nothing
     tol = 1.0e-8 .* max.(1.0, abs.(x))
     ix = findall(@. !((x <= lower + tol && s < 0) || (x >= upper - tol && s > 0)))
-    distance, mc_sd = zeros(length(x)), zeros(length(x))
-    isempty(ix) && return (; distance, mc_sd)
-    V = inv(Symmetric((A[ix, ix] + A[ix, ix]') / 2))
-    se = sqrt.(diag(V))
-    distance[ix] .= abs.(V * s[ix]) ./ se
-    mc_sd[ix] .= vec(std(V * sseg[ix, :]; dims = 2)) ./ sqrt(W.K) ./ se
-    return (; distance, mc_sd)
+    mc_sd, target, se = zeros(length(x)), copy(x), fill(Inf, length(x))
+    if !isempty(ix)
+        V = inv(Symmetric((A[ix, ix] + A[ix, ix]') / 2))
+        se[ix] .= sqrt.(diag(V))
+        target[ix] .+= V * s[ix]
+        mc_sd[ix] .= vec(std(V * sseg[ix, :]; dims = 2)) ./ sqrt(W.K) ./ se[ix]
+    end
+    return _saem_score_at((; mc_sd, target, se), x)
 end
 
-# Final flag from the window test and the check (`nothing`: not available). `level`: see
-# `_saem_spread_level`, 0 when no check was attempted.
+# The result of a check for an estimate x near the point of the check.
+_saem_score_at(sc, x) = (; distance = abs.(sc.target .- x) ./ sc.se, sc.mc_sd, sc.target, sc.se)
+
+# A check that shows convergence alone; `level`: see `_saem_spread_level`.
+_saem_score_passed(sc, level::Int = 0) = sc !== nothing &&
+    maximum(sc.distance) <= (level == 2 ? _SAEM_SCORE_REJECT : _SAEM_SCORE_TOL) &&
+    maximum(sc.mc_sd) <= (level == 2 ? _SAEM_SCORE_MC_STRICT : _SAEM_SCORE_MC_TOL)
+
+# Final flag from the window test and the check (`nothing`: not available). `level` is 0 when no
+# check was attempted.
 function _saem_score_converged(window::Bool, sc, level::Int = 0)
     sc === nothing && return window && level == 0
-    level == 2 && return maximum(sc.distance) <= _SAEM_SCORE_REJECT && maximum(sc.mc_sd) <= _SAEM_SCORE_MC_STRICT
-    maximum(sc.distance) <= _SAEM_SCORE_TOL && maximum(sc.mc_sd) <= _SAEM_SCORE_MC_TOL && return true
+    _saem_score_passed(sc, level) && return true
+    level == 2 && return false
     return window && maximum(sc.distance .- 2 .* sc.mc_sd) <= _SAEM_SCORE_REJECT
+end
+
+# E-steps of the short check (during the fit, and at the end without `louis = :posterior`) and
+# the stride of its outcome Hessians.
+const _SAEM_SCORE_DRAWS = 50
+const _SAEM_SCORE_THIN = 5
+# No short check with more free coordinates: each would cost more than 10 % of a cheap fit.
+const _SAEM_SCORE_MAX_COORDS = 30
+
+# The short check at any θ (transformed scale), on copies of the chains and random-number
+# streams, so the fit itself is unchanged. `nothing` when the information is not positive
+# definite or not accurate enough for compute_uq; a failed check must not lose the fit.
+# `draws`: a check from that many E-steps instead, used like the one of `louis = :posterior`.
+function _saem_score_check(
+        st, θt::ComponentArray, names, inv_transform, lower, upper, dm::DataModel, dm_s::DataModel,
+        batch_infos, const_cache, sampler, tkwargs, batch_rngs, re_names, last_chain_params,
+        nc::Int, serialization, iter::Int; offset = nothing, draws::Int = 0
+    )
+    return try
+        with_logger(NullLogger()) do
+            draws > 0 ? _louis_reset!(st) : _louis_reset!(st; thin = _SAEM_SCORE_THIN)
+            x = Vector{Float64}(collect(θt[names]))
+            _saem_louis_postfit!(
+                st, dm, dm_s, batch_infos, inv_transform(θt), x, const_cache, sampler, tkwargs,
+                batch_rngs, re_names, true, last_chain_params, nc, serialization, draws > 0 ? draws : _SAEM_SCORE_DRAWS, iter
+            )
+            st.n[] == 0 && return nothing
+            A = _louis_matrices(st.S, st.Δw, st.Δu, dm, batch_infos)[1]
+            Ap = offset === nothing ? A : A + ForwardDiff.hessian(offset, x)
+            all(isfinite, Ap) && _louis_check(Ap) === :ok || return nothing
+            mc = draws > 0 ? nothing : _louis_se_mc(Ap, st.Aseg)
+            draws > 0 || (mc !== nothing && maximum(mc.se_mc_rel) <= _LOUIS_MC_RTOL) || return nothing
+            _saem_score_distance(st, A, dm, batch_infos, x, collect(lower[names]), collect(upper[names]); offset = offset)
+        end
+    catch e
+        e isa InterruptException && rethrow()
+        nothing
+    end
 end
 
 function _saem_re_family_map(dm::DataModel)
@@ -5253,6 +5306,7 @@ function _fit_model(
             method.saem.maxiters <= method.saem.sa_burnin_iters
         @warn "SAEM: maxiters = $(method.saem.maxiters) <= sa_burnin_iters = $(method.saem.sa_burnin_iters), so every iteration is burn-in (γ = 0) and skips the M-step. θ is returned at its start value, up to the variance-floor and sa_anneal clamps. Lower sa_burnin_iters or raise maxiters."
     end
+    louis_check = isempty(keys(penalty)) && extra_objective === nothing
     louis_status = method.saem.louis === :off ? :off :
         method.saem.update_schedule !== :all ? :minibatch :
         do_anneal ? :anneal_to_fixed : :ok
@@ -5263,6 +5317,24 @@ function _fit_model(
             ode_args = ode_args, ode_kwargs = ode_kwargs, serialization = serialization,
             segments = method.saem.louis === :posterior ? _LOUIS_MC_SEGMENTS : 0
         ) : nothing
+    # The check at the estimate does not depend on `louis`, so neither does the stop of the fit.
+    score_x0 = Vector{Float64}(collect(θt_full_init[louis_names]))
+    score_short = 0 < length(score_x0) <= _SAEM_SCORE_MAX_COORDS
+    score_st = method.saem.update_schedule !== :all || do_anneal ? nothing :
+        method.saem.louis === :posterior ? louis_st : !score_short ? nothing : _louis_init(
+            dm, batch_infos,
+            _LouisThetaMap(axs_free, θ_const_t, axs_full, louis_names, inv_transform),
+            const_cache, score_x0; ode_args = ode_args, ode_kwargs = ode_kwargs,
+            serialization = serialization, segments = _LOUIS_MC_SEGMENTS
+        )
+    score_offset = louis_check || score_st === nothing ? nothing : _em_offset(penalty, extra_objective) ∘ score_st.map
+    # atol == rtol == 0 disables early stopping
+    score_on = score_short && score_st !== nothing && max(method.saem.atol_theta, method.saem.rtol_theta) > 0 &&
+        max(method.saem.atol_Q, method.saem.rtol_Q) > 0
+    score_usable = true    # false once a short check gave no usable information
+    score_stop = nothing   # the short check that ended the fit
+    score_half = score_next = conv_window ÷ 2
+    n_window = 0
     scale_st = _saem_scale_init(
         dm, _saem_scale_terms(dm, θ0_u, re_family_map, louis_names; anneal_sds = anneal_initial_sds), batch_infos, re_names;
         offset = isempty(keys(penalty)) && extra_objective === nothing ? nothing : _em_offset(penalty, extra_objective)
@@ -5270,6 +5342,12 @@ function _fit_model(
     scale_st = _saem_scale_probe(
         scale_st, dm, dm_s, batch_infos, θ0_u, [[copy(b)] for b in b_current], const_cache, ll_cache
     )
+    spread_level = score_st === nothing ? 0 :
+        _saem_spread_level(dm, θ0_u, louis_names, scale_st, keys(anneal_initial_sds))
+    # Without the scale step at γ < 1 a spread moves slowly, and the terminal phase is too short.
+    scale_first = method.saem.suffstats !== nothing && extra_objective !== nothing
+    score_st !== nothing && scale_first && (spread_level = max(spread_level, 1))
+    score_on &= spread_level < 2 && !scale_first
     # Step sizes of a numeric update: the spreads get the limit of the closed-form statistics, and
     # a smaller one with a mini-batch (`frac` of the batches), whose draws stay longer.
     function scale_gain(θt, γ, frac)
@@ -5925,6 +6003,7 @@ function _fit_model(
                 !(do_anneal && iter <= method.saem.anneal_iters)
             push!(θ_window, collect(θ_full_vec))
             push!(Q_window, Q_new)
+            n_window += 1
             if length(θ_window) > conv_window
                 popfirst!(θ_window)
                 popfirst!(Q_window)
@@ -6000,10 +6079,29 @@ function _fit_model(
             terminal_left -= 1
             terminal_left == 0 && break
             terminal_j += 1
-        elseif param_streak >= method.saem.consecutive_params &&
-                q_streak >= method.saem.consecutive_params
+            continue
+        end
+        passed = param_streak >= method.saem.consecutive_params &&
+            q_streak >= method.saem.consecutive_params
+        # Iterates can be too correlated for the drift test: after 1, 2, 4, ... half windows the
+        # short check at the mean of the last half window can end the fit as well.
+        if !passed && score_on && n_window == score_next
+            score_next *= 2
+            if γ > 0 && !mstep_skipped && iter + conv_window < method.saem.maxiters
+                θ_mean = ComponentArray(sum(@view θ_window[(end - score_half + 1):end]) ./ score_half, axs_full)
+                sc = _saem_score_check(
+                    score_st, θ_mean, louis_names, inv_transform, fit_bounds.lb, fit_bounds.ub, dm, dm_s,
+                    batch_infos, const_cache, method.saem.sampler, tkwargs, batch_rngs, re_names,
+                    last_chain_params, effective_n_chains, serialization, iter; offset = score_offset
+                )
+                score_on = score_usable = sc !== nothing
+                passed = _saem_score_passed(sc, spread_level)
+                passed && (score_stop = sc)
+            end
+        end
+        if passed
             converged = true
-            # The test can pass while γ is still large (0.5-0.75 by default), where the
+            # A test can pass while γ is still large (0.5-0.75 by default), where the
             # iterate carries about twice the Monte Carlo error of the full schedule: finish
             # with γ_j = 1/j (j from ⌈1/γ⌉, so the step does not grow) for up to
             # `convergence_window` iterations.
@@ -6024,10 +6122,10 @@ function _fit_model(
     θ_hat_u = inv_transform(θ_hat_t)
 
     louis_coords = _flat_names_for_free(fe, louis_names)
-    louis_check = isempty(keys(penalty)) && extra_objective === nothing
     louis_note = if louis_st === nothing
         _louis_note(louis_status)
     elseif method.saem.louis === :posterior
+        _louis_reset!(louis_st)   # used by the checks during the fit
         _saem_louis_postfit!(
             louis_st, dm, dm_s, batch_infos, θ_hat_u,
             Vector{Float64}(collect(θ_hat_t[louis_names])), const_cache,
@@ -6045,18 +6143,31 @@ function _fit_model(
         _louis_finish(louis_st, dm, batch_infos, louis_coords; min_n = _LOUIS_MIN_ITERS, check = louis_check)
     end
 
-    score_check = method.saem.louis === :posterior && louis_note.status === :ok ?
-        _saem_score_distance(
-            louis_st, louis_note.A, dm, batch_infos, Vector{Float64}(collect(θ_hat_t[louis_names])),
-            collect(fit_bounds.lb[louis_names]), collect(fit_bounds.ub[louis_names]);
-            offset = louis_check ? nothing : _em_offset(penalty, extra_objective) ∘ louis_st.map
-        ) : nothing
+    score_check = if score_st === nothing
+        nothing
+    elseif method.saem.louis === :posterior
+        louis_note.status !== :ok ? nothing : _saem_score_distance(
+                louis_st, louis_note.A, dm, batch_infos, Vector{Float64}(collect(θ_hat_t[louis_names])),
+                collect(fit_bounds.lb[louis_names]), collect(fit_bounds.ub[louis_names]);
+                offset = score_offset
+            )
+    else
+        # the short check that ended the fit also gives the distance of the final estimate
+        args = (
+            score_st, θ_hat_t, louis_names, inv_transform, fit_bounds.lb, fit_bounds.ub, dm, dm_s,
+            batch_infos, const_cache, method.saem.sampler, tkwargs, batch_rngs, re_names,
+            last_chain_params, effective_n_chains, serialization, length(diag.Q_hist),
+        )
+        sc = score_stop !== nothing ? _saem_score_at(score_stop, Vector{Float64}(collect(θ_hat_t[louis_names]))) :
+            score_usable ? _saem_score_check(args...; offset = score_offset) : nothing
+        # the drift tests are not sufficient there, so a check that is accurate enough decides
+        spread_level == 0 || _saem_score_passed(sc, spread_level) ? sc :
+            _saem_score_check(args...; offset = score_offset, draws = method.saem.louis_draws)
+    end
     window_converged = converged
-    spread_level = method.saem.louis === :posterior && louis_st !== nothing ?
-        _saem_spread_level(dm, θ_hat_u, louis_names, scale_st, keys(anneal_initial_sds)) : 0
     converged = _saem_score_converged(window_converged, score_check, spread_level)
     if window_converged && !converged && (score_check === nothing || spread_level == 2)
-        @warn "SAEM: the iterates passed the stopping test, but this does not show convergence here: the spread of a random effect $(spread_level == 2 ? "has no scale step" : "is shared by several levels or components of a batch"), and the score and information at the estimate do not confirm a maximum. The fit is marked as not converged; compare with a larger start value of the spread, more chains or another estimator."
+        @warn "SAEM: the iterates passed the stopping test, but this does not show convergence here: the spread of a random effect $(spread_level == 2 ? "has no scale step" : "is only partly covered by the scale step"), and the score and information at the estimate do not confirm a maximum. The fit is marked as not converged; compare with a larger start value of the spread, more chains or another estimator."
     elseif window_converged && !converged
         d, k = findmax(score_check.distance)
         @warn "SAEM: the iterates passed the stopping test, but the score at the estimate puts $(louis_coords[k]) about $(round(d; sigdigits = 2)) standard errors from the maximum of the likelihood. The fit is marked as not converged; raise maxiters or start from this estimate."
@@ -6080,7 +6191,8 @@ function _fit_model(
         # stride of `diagnostics.θ_hist` (kept so reloaded fits can plot EM trajectories)
         diagnostics_every = method.saem.diagnostics_every,
         louis = louis_note,
-        score_check = score_check,
+        score_check = score_check === nothing ? nothing :
+            (; coords = louis_coords, score_check.distance, score_check.mc_sd),
     )
     # A non-finite Q means the E-step's sample landed where the model cannot be evaluated.
     # Report it as-is: substituting an earlier finite Q would pair an objective from one

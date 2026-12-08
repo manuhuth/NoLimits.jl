@@ -602,31 +602,8 @@ end
 @testset "SAEM windowed drift test triggers early stop" begin
     # Inf tolerances make every post-window-fill check pass, so the stop point is
     # deterministic: stabilization (t0=5) + window fill (10) + consecutive (2) - 1.
+    # The score check does not run, as maxiters leaves no room for a full terminal phase.
     res = fit_model(
-        _SAEM_DM_S,
-        NoLimits.SAEM(;
-            louis_draws = 50,
-            sampler = MH(),
-            turing_kwargs = (n_samples = 2, n_adapt = 2, progress = false),
-            sa_burnin_iters = 0, t0 = 5, maxiters = 100, mcmc_steps = 1,
-            q_store_max = 2, convergence_window = 10, consecutive_params = 2,
-            atol_theta = Inf, rtol_theta = Inf, atol_Q = Inf, rtol_Q = Inf
-        )
-    )
-    @test NoLimits.get_converged(res)
-    diag = NoLimits.get_notes(res).diagnostics
-    @test isnan(diag.drift_θ[1])  # window not yet full
-    @test isfinite(diag.drift_θ[end])
-    @test isfinite(diag.drift_Q[end])
-    # The test passes at iteration 16; a terminal phase of `convergence_window` iterations
-    # with γ_j = 1/j, j from ⌈1/γ⌉, follows before the fit returns (#530).
-    @test res.result.iterations == 26
-    @test diag.schedule_phase[16] !== :terminal
-    @test all(==(:terminal), diag.schedule_phase[17:26])
-    j0 = ceil(Int, 1 / diag.gamma[16])
-    @test diag.gamma[17:26] == 1 ./ (j0:(j0 + 9))
-    # maxiters cuts the terminal phase short; the fit is still converged.
-    res20 = fit_model(
         _SAEM_DM_S,
         NoLimits.SAEM(;
             louis_draws = 50,
@@ -637,9 +614,18 @@ end
             atol_theta = Inf, rtol_theta = Inf, atol_Q = Inf, rtol_Q = Inf
         )
     )
-    @test NoLimits.get_converged(res20)
-    @test res20.result.iterations == 20
-    @test count(==(:terminal), NoLimits.get_notes(res20).diagnostics.schedule_phase) == 4
+    @test NoLimits.get_converged(res)
+    diag = NoLimits.get_notes(res).diagnostics
+    @test isnan(diag.drift_θ[1])  # window not yet full
+    @test isfinite(diag.drift_θ[end])
+    @test isfinite(diag.drift_Q[end])
+    # The test passes at iteration 16; a terminal phase with γ_j = 1/j, j from ⌈1/γ⌉, follows
+    # (#530), which maxiters cuts short (full length: saem_mh_kernel_tests.jl, #614).
+    @test res.result.iterations == 20
+    @test diag.schedule_phase[16] !== :terminal
+    @test all(==(:terminal), diag.schedule_phase[17:20])
+    j0 = ceil(Int, 1 / diag.gamma[16])
+    @test diag.gamma[17:20] == 1 ./ (j0:(j0 + 3))
 end
 
 @testset "SAEM no early stop before drift window fills" begin
@@ -654,7 +640,9 @@ end
             atol_theta = Inf, rtol_theta = Inf, atol_Q = Inf, rtol_Q = Inf
         )
     )
-    @test !NoLimits.get_converged(res)
+    diag = NoLimits.get_notes(res).diagnostics
+    @test all(isnan, diag.drift_θ)
+    @test !(:terminal in diag.schedule_phase)
     @test res.result.iterations == 6
 end
 
