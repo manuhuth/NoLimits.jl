@@ -3559,8 +3559,8 @@ The integration measure for AGHQ is
 
     b = b* + S * z,  z ~ N(0, I)
 
-where **b*** is the empirical-Bayes mode and **S = chol(-H)^{-1}** is derived from
-the Hessian H of log p(b | y, θ) at b*. The log-correction
+where **b*** is the empirical-Bayes mode and **S** is the lower Cholesky factor of
+(-H)⁻¹ (S S' = (-H)⁻¹), with H the Hessian of log p(b | y, θ) at b*. The log-correction
 
     logcorrection(z) = log p(b* + Sz | θ) + log|det(S)| + ½‖z‖² + ½d·log(2π)
 

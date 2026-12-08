@@ -45,7 +45,7 @@ end
 
 Estimation works with `Laplace`, `GHQuadrature`, `Pooled`, `MCMC` and the other random-effects methods. Three internals are worth knowing about, because they are what makes the marginals matter more than the copula itself:
 
-- `GHQuadrature` transports its quadrature nodes through the marginal quantile functions, and `MCMC` samples in a product-of-marginals base space. Both read the marginals out of the `SklarDist` through the `NoLimits._re_marginals` hook that the `Copulas` extension provides.
+- `GHQuadrature` centers its quadrature nodes at the empirical Bayes mode when all marginals are supported on the whole real line; otherwise it transports them through the marginal quantile functions and centers them at the mode in that reference space. `MCMC` samples in a product-of-marginals base space. Both read the marginals out of the `SklarDist` through the `NoLimits._re_marginals` hook that the `Copulas` extension provides.
 - `Pooled` plugs the random effect in at its mean. A copula never shifts its marginals, so the marginal means are the exact plug-in value; `get_notes(res).plugin.D` reports `:mean` rather than a Monte Carlo fallback.
 - `get_random_effects` returns one column per dimension, here `D_1` and `D_2`.
 

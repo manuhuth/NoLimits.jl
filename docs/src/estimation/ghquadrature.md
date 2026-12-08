@@ -4,7 +4,7 @@ Gauss-Hermite Quadrature (`GHQuadrature`) is a deterministic numerical integrati
 
 $$\log L(\theta) = \sum_\text{batch} \log \int p(y_\text{batch} \mid b, \theta)\, p(b \mid \theta)\, db$$
 
-but instead of approximating the integrand by a Gaussian, it evaluates it at a set of carefully chosen quadrature nodes and sums the weighted values. More nodes at higher accuracy levels lead to a more faithful approximation of the true marginal likelihood.
+but instead of approximating the integrand by a Gaussian, it evaluates it at quadrature nodes centered and scaled at the empirical-Bayes mode of each batch and sums the weighted values. More nodes at higher accuracy levels lead to a more faithful approximation of the true marginal likelihood.
 
 ## What It Is
 
@@ -14,9 +14,11 @@ $$\log L(\theta) \approx \text{signed-logsumexp}_r \bigl[\log |w_r| + \textstyle
 
 where $\{(z_r, w_r)\}$ are the Smolyak-GH nodes and weights, $b_r = T(z_r)$ is the node in natural parameter space via a transport map $T$, and $\log c$ is a log-correction factor that accounts for the change of measure.
 
+The rule is adaptive. For random effects supported on the whole real line, $b_r = b^* + S z_r$, where $b^*$ is the empirical-Bayes mode of the batch and $S$ is the lower Cholesky factor of $(-H)^{-1}$, with $H$ the Hessian of $\log p(y, b \mid \theta)$ in $b$ at $b^*$ (prior included). The correction is then $\log c = \log p(b_r \mid \theta) + \log|\det S| + \tfrac{1}{2}\|z_r\|^2 + \tfrac{d}{2}\log 2\pi$. If $-H$ is not positive definite, the batch uses the prior-centered rule of the transport maps below. Bounded-support random effects are centered in the reference variable of their transport map; see [Adaptive and Prior-Centered Rules](#Adaptive-and-Prior-Centered-Rules).
+
 The **Smolyak construction** controls the curse of dimensionality: rather than forming the full tensor product of one-dimensional GH rules (which grows exponentially in the number of random effects), Smolyak grids include only a judiciously chosen subset of tensor-product points. This keeps the number of nodes manageable even for moderately high-dimensional random-effects vectors while preserving the accuracy of the approximation.
 
-The `level` parameter controls the trade-off between accuracy and cost. At level 1, a single node is used per dimension; each additional level adds more nodes at the cost of more likelihood evaluations.
+The `level` parameter controls the trade-off between accuracy and cost. Level 1 is a single node at the center of the rule; under the mode-centered rule its value is the Laplace approximation. Each additional level adds more nodes at the cost of more likelihood evaluations.
 
 ### Transport Maps for Non-Gaussian Random Effects
 
@@ -36,6 +38,8 @@ When random effects follow non-Gaussian distributions, `GHQuadrature` applies a 
 | Any `ContinuousUnivariateDistribution` | By support shape | Generic fallback; log-correction is non-zero |
 
 Every interval support is covered, with either bound finite or infinite.
+
+The table gives the prior-centered form of each map, with $z$ the standard-normal nodes. The adaptive rules below center and scale the nodes at a mode instead, in $b$ for random effects supported on the whole real line and in the reference variable of the map otherwise, and the log-correction changes accordingly.
 
 Discrete distributions (`Poisson`, `Bernoulli`, etc.) are not supported and raise an error at validation time. Continuous univariate distributions whose `logpdf` calls the Rmath C library (`NoncentralT`, `NoncentralF`, `NoncentralChisq`, `NoncentralBeta`, `StudentizedRange`) are also rejected: that `logpdf` is not ForwardDiff-compatible, so no gradient-based marginal estimator (`GHQuadrature`, `Laplace`, `FOCEI`) can use them. For a `Distributions.Laplace` outcome the `GHQuadrature` fit objective scales its rule by the exact Hessian, while [`get_marginal_likelihood`](@ref) scales it by the Fisher information, so the two values can differ.
 
@@ -74,7 +78,7 @@ In all cases the outer gradient is the exact gradient of the GHQuadrature object
 - You want to **cross-check Laplace results**. At the same optimum, a consistent GHQuadrature estimate (especially at level ≥ 2) provides evidence that the Laplace approximation is adequate.
 - You are fitting models with **non-Gaussian random effects** and want a quadrature-based alternative to Laplace without the approximation error of a Gaussian envelope.
 
-Consider [`Laplace`](laplace.md) or [`MCEM`](mcem.md) / [`SAEM`](saem.md) if the posterior is far from the prior (common with very informative data) or if the model is high-dimensional in random effects.
+Consider [`Laplace`](laplace.md) or [`MCEM`](mcem.md) / [`SAEM`](saem.md) if the model is high-dimensional in random effects, or if the conditional distribution of the random effects is far from Gaussian around the mode, where the signed Smolyak sum can be inaccurate (see [Numerical Stability](#Numerical-Stability)).
 
 ## Applicability
 
@@ -207,7 +211,7 @@ Practical guidance:
 - Levels 1-3 are numerically stable for most NLME models with moderate data.
 - If instability appears at level 2, try `level = [1, 2]` (progressive refinement) to reach a better starting region first.
 - If instability persists, fall back to `Laplace`, which avoids this issue by design.
-- For heavily non-Gaussian posteriors or very informative data, `MCEM` or `SAEM` may be more appropriate.
+- For heavily non-Gaussian posteriors, `MCEM` or `SAEM` may be more appropriate.
 
 ## Serialization
 

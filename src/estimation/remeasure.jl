@@ -158,8 +158,8 @@ struct CompositeRE{T <: Number, SF <: Tuple, CF <: Tuple, RG <: Tuple, EG <: Tup
     n_b::Int
     has_correction::Bool              # fast-path flag: false if all corrections are nothing
     unbounded::Bool                   # true iff every RE segment has support ℝ^dk, making
-    # b-space mode-centered AGHQ valid; false for bounded-support segments, which must
-    # keep the prior-centered rule
+    # b-space mode-centered AGHQ valid; false for bounded-support segments, which are
+    # centered in the transport reference space instead (`AdaptiveTransportRE`)
     edges::EG                         # `_power_edge` of each segment, or nothing
 end
 
@@ -298,7 +298,8 @@ function build_re_measure_from_batch(
             # ℝ-supported segments allow b-space mode-centered AGHQ: CenteredREMeasure
             # places nodes anywhere in ℝ^n_b and scores them with the prior logpdf at
             # b, so support ℝ is the only requirement (issue #286). Bounded-support
-            # segments (LogNormal, Gamma, Beta, ...) keep the prior-centered rule.
+            # segments (LogNormal, Gamma, Beta, ...) are centered in the transport
+            # reference space instead (`AdaptiveTransportRE`).
             all_unbounded &= _re_unbounded(dist, info)
             push!(edges, _power_edge(dist))
 
@@ -727,7 +728,8 @@ Adaptive Gauss-Hermite Quadrature (AGHQ) measure for a batch of random effects.
 
 Unlike `GaussianRE` (which centers nodes at the prior mean μ), this measure
 centers nodes at the empirical-Bayes mode **b***, scaled by
-**S = chol(-H)^{-1}** where H is the Hessian of log p(b | y, θ) at b*.
+**S**, the lower Cholesky factor of (-H)⁻¹ (S S' = (-H)⁻¹), where H is the Hessian of
+log p(b | y, θ) at b*.
 
 The change-of-variables correction is
 
@@ -736,7 +738,7 @@ The change-of-variables correction is
 which accounts for the RE prior density, the Jacobian of the mapping, and
 the division by the N(0,I) quadrature measure.
 
-For a Gaussian prior this reduces to `logcorrection = 0` as expected.
+It is zero only when b* and S S' equal the prior mean and covariance.
 """
 struct CenteredREMeasure{T <: Number, LT <: LowerTriangular{T, Matrix{T}}, F} <:
     AbstractREMeasure
