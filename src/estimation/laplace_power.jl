@@ -389,8 +389,9 @@ function _power_integrate(p::_PowerCoord{Float64}, m::Float64, r::Float64, τ::F
             s2 += e * u^2
             (i == old.n0 + 1 || i == length(ts)) && (ends += e * (1 + u^2 / f.h^2))
         end
-        # both tails are still outside the range of the rule
-        isfinite(s2) && ends < 1.0e-13 * s0 && _power_agree(z0, z1, z2, s0, s1, s2) &&
+        # both tails are still outside the range of the rule, and its scale M is near enough for
+        # `_power_moments`, which drops terms below M - 200
+        isfinite(s2) && s0 > 1.0e-60 && ends < 1.0e-13 * s0 && _power_agree(z0, z1, z2, s0, s1, s2) &&
             return old, SVector(log(s0) + M, s1 / s0, s2 / s0 - (s1 / s0)^2)
     end
     rule = _power_rule(f)

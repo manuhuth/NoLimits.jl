@@ -275,6 +275,14 @@ using SciMLBase
     ex_2 = log(step(x2) * sum(x -> pdf(Weibull(1.9, 1.01), x) * pdf(Normal((x - 2)^2, 0.5), 9.01), x2))
     @test NoLimits.objective_and_gradient(NoLimits.Laplace(), dm_2, θk(1.0, 1.01, 0.5, 1.9))[1] ≈ ex_2 atol = 0.05
 
+    # a rule reused from an iterate of a very different scale: the derivatives were NaN
+    pc = NoLimits._power_coord(Weibull(0.3, 1.2))
+    rule, mom = NoLimits._power_integrate(pc, 39.0, 0.04, 8.8e4, nothing)
+    stale = NoLimits._PowerRule(rule.ts, rule.ws, rule.M + 450, rule.n0)
+    rule2, mom2 = NoLimits._power_integrate(pc, 39.0, 0.04, 8.8e4, stale)
+    @test rule.n0 > 0 && mom2 ≈ mom
+    @test NoLimits._power_moments_jac(pc, 39.0, 0.04, 8.8e4, rule2) ≈ NoLimits._power_moments_jac(pc, 39.0, 0.04, 8.8e4, rule)
+
     # a truncation whose lower bound is the support edge, where Distributions' normalizer has NaN partials
     model_tr = @Model model_k begin
         @randomEffects begin
