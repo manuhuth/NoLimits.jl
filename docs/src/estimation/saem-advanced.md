@@ -448,7 +448,7 @@ With `builtin_stats=:auto`, SAEM inspects the model structure and identifies the
 - The random-effect distribution is `MvNormal([tka, tcl, tv], Diagonal([omega1, omega2, omega3]))`. The mean parameters (`tka`, `tcl`, `tv`) admit closed-form Gaussian mean updates, and the diagonal covariance parameters (`omega1`, `omega2`, `omega3`) admit closed-form variance updates.
 - The observation model is `Normal(center(t) / v, sigma_eps)`, so `sigma_eps` admits a closed-form Normal scale update.
 
-For `MvNormal` diagonal targets, the built-in update operates on the diagonal covariance entries (variances) for the mapped parameters.
+The built-in update writes standard deviations for `Normal` and `LogNormal`, variances for the diagonal targets of the multivariate families, the covariance for a matrix target, and the mean for `Exponential` and for `re_mean_params`. A parameter with another meaning is estimated by the numeric M-step, also when it is named in `re_cov_params` or `re_mean_params` (with a warning). Examples are a variance in `Normal(μ, sqrt(v))`, standard deviations in `MvNormal(μ, ω)` or `MvNormal(μ, Diagonal(ω .^ 2))`, one variance for several components in `MvNormal(μ, v * I)` or `MvNormal(μ, Diagonal([v, v]))`, and a transformed mean in `Normal(exp(m), ω)`. `resid_var_param` is not checked in this way: the parameter it names must be the standard deviation of a `Normal` or `LogNormal` outcome, the mean of an `Exponential` or `Poisson` outcome, or the probability of a `Bernoulli` outcome. With `builtin_stats=:closed_form` and no mean target, `re_cov_params` also requires a random-effect mean that is the same for all levels.
 
 ## Custom Sufficient Statistics and Closed-Form M-step
 

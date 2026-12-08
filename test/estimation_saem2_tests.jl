@@ -312,6 +312,7 @@ end
     @test auto_cfg.re_cov_params == (; η_ln = :ση, η_exp = :θη)
     @test auto_cfg.re_mean_params == (; η_ln = :μη)
     @test auto_cfg.resid_var_param == (; y_ln = (; μ = :μy, σ = :σy), y_exp = :θy)
+    @test fx_weighted_stats_agree(dm; re = (:η_ln, :η_exp), outcome = (:y_ln, :y_exp))   # importance-weighted draws (#591)
 
     res = fit_model(
         dm,
@@ -361,6 +362,7 @@ end
     )
     @test auto_cfg !== nothing
     @test auto_cfg.resid_var_param == (; yb = :p, yp = :λ)
+    @test fx_weighted_stats_agree(dm; re = (:η,), outcome = (:yb, :yp))   # importance-weighted draws (#591)
 
     # outcomes of different distribution types: the per-row column loop must stay
     # statically dispatched (runtime column Symbols boxed every row)
@@ -375,6 +377,7 @@ end
 
 @testset "SAEM builtin_stats classifies HMM closed-form eligibility" begin
     dm_partial = _SAEM_HMM2_DM
+    @test fx_weighted_stats_agree(dm_partial; re = (:eta_hmm, :eta_initial), hmm = (:y,))   # importance-weighted draws (#591)
     auto_cfg = NoLimits._saem_autodetect_gaussian_re(
         dm_partial, NoLimits.get_names(_SAEM_HMM2_MODEL.fixed.fixed)
     )

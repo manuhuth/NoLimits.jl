@@ -338,8 +338,10 @@ marginal likelihood that `Laplace`/`FOCEI`/`GHQuadrature` maximize.
   identical for every value. No information is stored under `MiniBatch`.
   `get_notes(res).louis` also stores a batch-means estimate of the Monte Carlo error of
   the Louis standard errors (`se_mc`, `se_mc_rel`); when a relative error exceeds 10 %,
-  `compute_uq` warns and falls back to the marginal Hessian. The error is large for the SD
-  of a random effect with few levels.
+  `compute_uq` warns and falls back to the marginal Hessian. Standard errors with an
+  estimated error of 5 to 10 % are compared with the curvature of the Laplace marginal
+  likelihood (`curvature`); a difference above 15 % has the same effect. The error is large
+  for the SD of a random effect with few levels.
 - `louis_draws::Int = 500`: draws per batch for `louis = :posterior`.
 """
 struct MCEM{O, K, A, ES, EO, EB, ER, L, U, US, RV, RC, RM} <: FittingMethod
@@ -2068,11 +2070,14 @@ function _fit_model(
                 [view(s0, :, c) for c in axes(s0, 2)]
             end
             n_draws = [length(ch) for ch in b_chains]
+            # A partial E-step can leave different draw counts; Q averages within each batch.
+            n_max = maximum(n_draws)
+            draw_weights = all(==(n_max), n_draws) ? nothing : [fill(n_max / n, n) for n in n_draws]
             θ_cf = ComponentArray(θu_curr, getaxes(θu_curr))
             stats_cf = _saem_builtin_collect_current_stats(
                 dm, batch_infos, b_chains, n_draws, θ_cf, const_cache,
                 cf_resid, cf_hmm, cf_cov, cf_mean, _cf_cfg.re_family_map,
-                cache_cf, rng; re_mean_offsets = _cf_cfg.re_mean_offsets
+                cache_cf, rng; re_mean_offsets = _cf_cfg.re_mean_offsets, draw_weights = draw_weights
             )
             updates = _saem_builtin_updates_from_smoothed_stats(
                 dm, θ_cf, stats_cf, cf_resid, cf_hmm, cf_cov, cf_mean
@@ -2419,9 +2424,14 @@ function _fit_model(
             bi -> eachcol(smp_l[bi]), bi -> ws_l === nothing ? nothing : ws_l[bi],
             serialization
         )
-        _louis_finish(
+        louis_fin = _louis_finish(
             louis_st, dm, batch_infos, _flat_names_for_free(fe, free_names);
             check = isempty(keys(penalty)) && extra_objective === nothing
+        )
+        _louis_curvature(
+            louis_fin, dm, louis_st.map, Vector{Float64}(collect(θ_hat_t[free_names]));
+            constants_re = constants_re, penalty = penalty, extra_objective = extra_objective,
+            ode_args = ode_args, ode_kwargs = ode_kwargs, serialization = serialization
         )
     end
 

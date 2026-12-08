@@ -603,8 +603,11 @@ marginal use [`laplace_marginal_gradient`](@ref) (the Laplace fit's analytic env
 trace-estimator gradient); naive AD through the recomputed mode is not supported.
 At a mode at (or within 8.3 posterior SD of) the location of a `Distributions.Laplace` random
 effect (also a truncated one), where its log density has a kink, the integral is split there
-into one piece per side, as in the `Laplace` objective (see the Laplace documentation). It is
-not split at the kink of a mixture distribution; a mode at or near one gives a warning.
+into one piece per side, as in the `Laplace` objective (see the Laplace documentation). A
+mixture distribution with such a component is integrated by component when the batch has one
+free level of it; otherwise a mode at or near its kink gives a warning. Three or more correlated
+coordinates near their kinks (individuals nested in a site) give a warning, too, because the
+value is inaccurate there.
 For a model without random effects the population forms (here, in [`ghq_marginal`](@ref),
 [`laplace_marginal_gradient`](@ref) and `objective_and_gradient`) return the exact
 `log p(y | θ)`, the log-likelihood, and its gradient.
@@ -644,10 +647,12 @@ function _laplace_marginal_batch(
     T = promote_type(Float64, eltype(θ), eltype(b_star))
     c = _dev_ll_cache(dm, cache, curvature)
     batch, b_star = _dev_chart(:laplace_marginal, dm, batch, b_star)
-    r = c.re_edge ? _edge_obj_term(
-            dm, batch, θ, b_star, const_cache, c, 1;
-            hessian = (; jitter, max_tries, growth = 10.0, adaptive, scale_factor),
-            hmode = curvature
+    hess = (; jitter, max_tries, growth = 10.0, adaptive, scale_factor)
+    mix = _kink_mixture(dm, batch, θ, const_cache, c)
+    r = mix !== nothing ? _kink_mixture_term(
+            dm, batch, θ, b_star, const_cache, c, mix; hessian = hess, hmode = curvature, grad = false
+        ) : c.re_edge ? _edge_obj_term(
+            dm, batch, θ, b_star, const_cache, c, 1; hessian = hess, hmode = curvature
         ) : nothing
     lf, ld = if r === nothing
         lf = _laplace_logf_batch(dm, batch, θ, b_star, const_cache, c)
@@ -761,9 +766,12 @@ function laplace_marginal_gradient(
     b_star = _dev_edge_mode(:laplace_marginal_gradient, dm, batch, θ, b_star, c)
     _dev_laplace_kink_warn(:laplace_marginal_gradient, dm, (batch,), θ, (b_star,), const_cache, c)
     batch, b_star = _dev_chart(:laplace_marginal_gradient, dm, batch, b_star)
-    res = c.re_edge ? _edge_grad_batch(
-            dm, batch, θ, b_star, const_cache, c, 1;
-            hessian = (; jitter, max_tries, growth, adaptive, scale_factor), hmode = curvature
+    hess = (; jitter, max_tries, growth, adaptive, scale_factor)
+    mix = _kink_mixture(dm, batch, θ, const_cache, c)
+    res = mix !== nothing ? _kink_mixture_term(
+            dm, batch, θ, b_star, const_cache, c, mix; hessian = hess, hmode = curvature, grad = true
+        ) : c.re_edge ? _edge_grad_batch(
+            dm, batch, θ, b_star, const_cache, c, 1; hessian = hess, hmode = curvature
         ) : nothing
     res === nothing && (
         res = _laplace_grad_batch(
@@ -903,9 +911,9 @@ differentiates the mode and
 curvature as well, so it is the gradient of this value. Batches of weight 0 are skipped.
 A mode at (or within 8.3 posterior SD of) the location of a `Distributions.Laplace` random
 effect (also a truncated one), where its log density has a kink, gets the rule split there
-into one piece per side (see the GHQuadrature documentation). Batches with more than 6 Laplace
-random-effect coordinates or with another bounded random effect, and the kinks of mixture
-distributions, keep the unsplit rule, with a warning for a mode at or near a kink.
+into one piece per side, and a mixture distribution with such a component is integrated by
+component. The GHQuadrature documentation lists the batches that keep the unsplit rule, with a
+warning for a mode at or near a kink.
 """
 function ghq_marginal(
         dm::DataModel, θ::ComponentArray, batch::REBatchInfo;
@@ -1757,68 +1765,48 @@ end
     return isfinite(q) ? q : oftype(q, -Inf)
 end
 
-# Free-subset reconstruction: differentiate only `free_names`, freezing the
+# Free-subset reconstruction: differentiate only the coordinates `free_idx`, freezing the
 # complement at the template — the M-step's per-part reparametrization.
-struct _MCEMFreeObjNatural{F, T, A, AF}
+struct _MCEMFreeObj{F, I, T, A}
     f::F
+    to_natural::I
     tmpl::T
     axs_full::A
-    free_names::Vector{Symbol}
-    axs_free::AF
+    free_idx::Vector{Int}
 end
-@inline function (o::_MCEMFreeObjNatural)(x)
-    θ_free = ComponentArray(x, o.axs_free)
-    θ_full = ComponentArray(eltype(x).(o.tmpl), o.axs_full)
-    for name in o.free_names
-        setproperty!(θ_full, name, getproperty(θ_free, name))
-    end
-    return o.f(θ_full)
-end
+@inline (o::_MCEMFreeObj)(x) =
+    o.f(o.to_natural(_merge_free_into_full(o.tmpl, o.free_idx, x, o.axs_full)))
 
-struct _MCEMFreeObjTransformed{F, I, T, A, AF}
-    f::F
-    inv_transform::I
-    tmpl::T
-    axs_full::A
-    free_names::Vector{Symbol}
-    axs_free::AF
-end
-@inline function (o::_MCEMFreeObjTransformed)(x)
-    θt_free = ComponentArray(x, o.axs_free)
-    θt_full = ComponentArray(eltype(x).(o.tmpl), o.axs_full)
-    for name in o.free_names
-        setproperty!(θt_full, name, getproperty(θt_free, name))
-    end
-    return o.f(o.inv_transform(θt_full))
+# Value and gradient over the coordinates `free_idx` of `θ_at` (θ at the working scale).
+function _mcem_free_sweep(f::F, to_natural::I, θ_at::ComponentArray, free_idx::Vector{Int}) where {F, I}
+    T = eltype(θ_at)
+    tmpl = collect(ComponentArrays.getdata(θ_at))
+    x0 = tmpl[free_idx]
+    g = _MCEMFreeObj(f, to_natural, tmpl, getaxes(θ_at), free_idx)
+    res = ForwardDiff.gradient!(_DiffResults.GradientResult(x0), g, x0)
+    return (_DiffResults.value(res)::T, _DiffResults.gradient(res)::Vector{T})
 end
 
 # Single DiffResults sweep of `qf(θ_u)` over the `free_names` subset (mirror of
 # `_dev_sweep`, but freezing the complement at `θ`). Returns (Q, gradient on free axes).
+# The names are run-time values, so they enter only the gradient's axes: the sweep itself
+# works on positions and infers.
 function _mcem_dev_sweep(qf, dm::DataModel, θ::ComponentArray, free_names::Vector{Symbol}, scale::Symbol)
     scale = _dev_check_scale(scale)
     fe = get_fixed(get_model(dm))
     θ_re = symmetrize_psd_parameters(θ, fe)
     T = eltype(θ_re)
-    if scale === :untransformed
-        tmpl = collect(ComponentArrays.getdata(θ_re))
-        axs_full = getaxes(θ_re)
-        θ_free = ComponentArray(NamedTuple{Tuple(free_names)}(Tuple(getproperty(θ_re, n) for n in free_names)))
-        isempty(free_names) && return (convert(T, qf(θ_re))::T, θ_free)
-        axs_free = getaxes(θ_free)
-        x0 = collect(ComponentArrays.getdata(θ_free))
-        g = _MCEMFreeObjNatural(qf, tmpl, axs_full, free_names, axs_free)
+    θ_at = scale === :untransformed ? θ_re : get_transform(fe)(θ_re)
+    pos = ComponentArray(collect(1:length(θ_at)), getaxes(θ_at))
+    free = ComponentArray(NamedTuple{Tuple(free_names)}(Tuple(getproperty(pos, n) for n in free_names)))
+    Q, grad = if isempty(free_names)
+        (convert(T, qf(θ_re))::T, T[])
     else
-        θt_full = get_transform(fe)(θ_re)
-        tmpl = collect(ComponentArrays.getdata(θt_full))
-        axs_full = getaxes(θt_full)
-        θt_free = ComponentArray(NamedTuple{Tuple(free_names)}(Tuple(getproperty(θt_full, n) for n in free_names)))
-        isempty(free_names) && return (convert(T, qf(θ_re))::T, θt_free)
-        axs_free = getaxes(θt_free)
-        x0 = collect(ComponentArrays.getdata(θt_free))
-        g = _MCEMFreeObjTransformed(qf, get_inverse_transform(fe), tmpl, axs_full, free_names, axs_free)
+        free_idx = ComponentArrays.getdata(free)::Vector{Int}
+        scale === :untransformed ? _mcem_free_sweep(qf, identity, θ_at, free_idx) :
+            _mcem_free_sweep(qf, get_inverse_transform(fe), θ_at, free_idx)
     end
-    res = ForwardDiff.gradient!(_DiffResults.GradientResult(x0), g, x0)
-    return (_DiffResults.value(res)::T, ComponentArray(_DiffResults.gradient(res)::Vector{T}, axs_free))
+    return (Q::T, ComponentArray(grad::Vector{T}, getaxes(free))::ComponentVector{T, Vector{T}})
 end
 
 """
@@ -2033,7 +2021,7 @@ end
 # closed-form half, reusing the fit's `_saem_resolve_closed_form_config` /
 # `_saem_builtin_collect_current_stats` / `_saem_builtin_smooth_stats` /
 # `_saem_builtin_updates_from_smoothed_stats` verbatim so the routing and updates are
-# bit-identical to `fit_model(dm, SAEM())`.
+# bit-identical to those of `fit_model(dm, SAEM())`, up to its scale step (`_saem_scale!`).
 
 """
     saem_closed_form_eligibility(dm; constants=NamedTuple(), method=SAEM(), extra_objective=nothing) -> (closed_form, numerical)
@@ -2042,7 +2030,7 @@ Partition the FREE (non-`constants`) fixed-effect names into the SAEM hybrid M-s
 routes: `closed_form` (RE covariance/mean parameters, the residual σ, and supported HMM
 emission parameters — resolved exactly as `fit_model(dm, SAEM())` does) and `numerical`
 (everything else, e.g. structural/mean parameters entering the observation model, optimized
-via [`mcem_q_objective_and_gradient`]). The federated driver routes each parameter accordingly.
+via [`mcem_q_objective_and_gradient`](@ref)). The federated driver routes each parameter accordingly.
 
 Pass the same `extra_objective` as to `fit_model`. With an extra term the M-step is no longer
 separable, the fit disables all closed-form updates, and every free parameter is reported as
@@ -2081,7 +2069,8 @@ end
 
 # draws (Matrix{Float64} per batch, n_b × S) -> the b_chains[bi][c] / n_chains shape the
 # fit's `_saem_builtin_collect_current_stats` expects. A shared sample schedule gives every
-# batch the same S; guard against a short batch just in case.
+# batch the same S; guard against a short batch just in case. The third value is `nothing`
+# for unweighted draws; weighted draws are handled by `_saem_weighted_chains`.
 function _saem_draws_to_chains(draws::AbstractVector{<:RandomEffectPosteriorSample})
     nb = length(draws)
     S = 0
@@ -2090,11 +2079,7 @@ function _saem_draws_to_chains(draws::AbstractVector{<:RandomEffectPosteriorSamp
         c > 0 && (S = S == 0 ? c : min(S, c))
     end
     S == 0 && error("saem_sufficient_statistics: draws contain no samples.")
-    any(d -> get_log_weights(d) !== nothing, draws) && throw(
-        ArgumentError(
-            "saem_sufficient_statistics: the draws carry importance weights, which the SAEM statistics do not use. Pass equally weighted draws: `sample_random_effect_draws(...; method = :mcmc)` or `mcem_e_step` with an `MCEM_MCMC` E-step."
-        )
-    )
+    any(d -> get_log_weights(d) !== nothing, draws) && return _saem_weighted_chains(draws, S)
     b_chains = Vector{Vector{Vector{Float64}}}(undef, nb)
     for bi in 1:nb
         m = get_draws(draws[bi])
@@ -2103,7 +2088,37 @@ function _saem_draws_to_chains(draws::AbstractVector{<:RandomEffectPosteriorSamp
             push!(b_chains[bi], Float64[])
         end
     end
-    return b_chains, S
+    return b_chains, fill(S, nb), nothing
+end
+
+# Weighted draws keep every draw of every batch, as in `mcem_q_objective_and_gradient`. The
+# weights of a batch sum to `S`, so equal weights are exactly 1 and all batches count alike.
+function _saem_weighted_chains(draws::AbstractVector{<:RandomEffectPosteriorSample}, S::Int)
+    b_chains = Vector{Vector{Vector{Float64}}}(undef, length(draws))
+    draw_weights = Vector{Vector{Float64}}(undef, length(draws))
+    for (bi, d) in enumerate(draws)
+        m, lw = get_draws(d), get_log_weights(d)
+        n = size(m, 2)
+        if n == 0 && size(m, 1) == 0   # every level pinned by `constants_re`
+            b_chains[bi] = [Float64[] for _ in 1:S]
+            draw_weights[bi] = ones(S)
+            continue
+        end
+        n == 0 && throw(ArgumentError("saem_sufficient_statistics: batch $(bi) has no draws (its E-step failed)."))
+        b_chains[bi] = [Float64.(@view m[:, c]) for c in 1:n]
+        if lw === nothing
+            draw_weights[bi] = fill(S / n, n)
+            continue
+        end
+        length(lw) == n ||
+            throw(DimensionMismatch("saem_sufficient_statistics: batch $(bi) has $(n) draws but $(length(lw)) log-weights."))
+        # the importance sampler reports a batch without any draw of positive density as ESS 0
+        (isfinite(maximum(lw)) && get_ess(d) != 0) ||
+            throw(ArgumentError("saem_sufficient_statistics: batch $(bi) has no draw with a finite log-weight (the importance-sampling E-step failed)."))
+        w = exp.(lw .- maximum(lw))
+        draw_weights[bi] = w .* (S / sum(w))
+    end
+    return b_chains, length.(b_chains), draw_weights
 end
 
 function _saem_stats_setup(dm::DataModel, draws, constants_re, cache)
@@ -2116,14 +2131,14 @@ function _saem_stats_setup(dm::DataModel, draws, constants_re, cache)
     return batch_infos, const_cache, llc
 end
 
-function _saem_stats_collect(dm::DataModel, batch_infos, b_chains, n_chains, θ, const_cache, llc, method::SAEM, rng, constants)
+function _saem_stats_collect(dm::DataModel, batch_infos, b_chains, n_chains, draw_weights, θ, const_cache, llc, method::SAEM, rng, constants)
     cfg = _saem_resolve_closed_form_config(dm, method.saem; constants = _as_namedtuple(constants))
     θ_re = symmetrize_psd_parameters(θ, get_fixed(get_model(dm)))
     return _saem_builtin_collect_current_stats(
         dm, batch_infos, b_chains, n_chains, θ_re, const_cache,
         cfg.resid_var_param, cfg.hmm_emission_params,
         cfg.re_cov_params, cfg.re_mean_params, cfg.re_family_map, llc, rng;
-        re_mean_offsets = cfg.re_mean_offsets
+        re_mean_offsets = cfg.re_mean_offsets, draw_weights = draw_weights
     )
 end
 
@@ -2132,11 +2147,11 @@ end
     saem_sufficient_statistics(dm, θ, draws, idx; ...) -> stats
 
 Per-subject-additive SAEM sufficient statistics at natural-scale `θ` and FIXED posterior
-`draws` (`Vector{RandomEffectPosteriorSample}`, one per batch, e.g. from [`mcem_e_step`] with
-an `MCEM_MCMC` E-step).
-Reuses the fit's `_saem_builtin_collect_current_stats`, so the population form (all batches)
-is bit-identical to the SAEM fit's per-iteration current statistics and plugs straight into
-[`saem_closed_form_mstep`].
+`draws` (`Vector{RandomEffectPosteriorSample}`, one per batch, e.g. from [`mcem_e_step`](@ref) or
+[`sample_random_effect_draws`](@ref)).
+Reuses the fit's `_saem_builtin_collect_current_stats`, so for unweighted draws the population
+form (all batches) is bit-identical to the SAEM fit's per-iteration current statistics. The
+result plugs straight into [`saem_closed_form_mstep`](@ref).
 
 `stats` is a NamedTuple `(re, outcome, hmm)`:
 - `re[name] = (family, mean, second, n, known_mean)`: RE moments, `mean = Σx/n`,
@@ -2154,10 +2169,17 @@ Federated aggregation: `outcome`/`hmm` fields are plain sums (add directly acros
 `re` moments are additive after de-normalizing (`Σx = mean*n`, `Σxx' = second*n`), summing,
 then re-dividing by the pooled `n`. The `idx` form returns batch `idx`'s contribution; summed
 this way over batches it equals the population form (the per-subject seam for DP / federation).
-Draws must be equally weighted, as the SAEM MH sampler's are: draws with importance weights
-(`sample_random_effect_draws` with its default `method = :importance`, or `mcem_e_step` with
-`MCEM_IS`) raise an `ArgumentError`.
-Pass the fit's fixed-effect `constants` (as to [`saem_closed_form_mstep`]) so that a random
+
+Draws with importance weights (`sample_random_effect_draws` with its default
+`method = :importance`, or `mcem_e_step` with `MCEM_IS`) enter every statistic with their
+self-normalized weights, as in [`mcem_q_objective_and_gradient`](@ref). The weights of a batch
+are scaled to sum to its number of draws (to the smallest number over the batches if these
+differ), so equal weights give the statistics of unweighted draws, and `n` is the summed
+weight, not an effective sample size. The sites of a federated fit must therefore use the same
+number of draws per batch, as for unweighted draws. A batch without draws of positive weight
+raises an `ArgumentError`.
+
+Pass the fit's fixed-effect `constants` (as to [`saem_closed_form_mstep`](@ref)) so that a random
 effect whose mean is fixed by them gets its moments about that known mean, as in the fit.
 With batch weights ([`get_weights`](@ref)) every contribution is multiplied by its
 batch weight and `n` is the summed weight, so the aggregation rule above is unchanged.
@@ -2171,8 +2193,8 @@ function saem_sufficient_statistics(
         rng::AbstractRNG = Random.default_rng()
     )
     batch_infos, const_cache, llc = _saem_stats_setup(dm, draws, constants_re, cache)
-    b_chains, n_chains = _saem_draws_to_chains(draws)
-    return _saem_stats_collect(dm, batch_infos, b_chains, n_chains, θ, const_cache, llc, method, rng, constants)
+    b_chains, n_chains, dw = _saem_draws_to_chains(draws)
+    return _saem_stats_collect(dm, batch_infos, b_chains, n_chains, dw, θ, const_cache, llc, method, rng, constants)
 end
 
 function saem_sufficient_statistics(
@@ -2185,10 +2207,10 @@ function saem_sufficient_statistics(
     )
     batch_infos, const_cache, llc = _saem_stats_setup(dm, draws, constants_re, cache)
     idx = _dev_check_index(:saem_sufficient_statistics, "batch", idx, length(batch_infos))
-    b_chains, n_chains = _saem_draws_to_chains(draws)
+    b_chains, n_chains, dw = _saem_draws_to_chains(draws)
     return _saem_stats_collect(
-        dm, batch_infos[idx:idx], b_chains[idx:idx], n_chains, θ, const_cache, llc, method, rng,
-        constants
+        dm, batch_infos[idx:idx], b_chains[idx:idx], n_chains[idx:idx],
+        dw === nothing ? nothing : dw[idx:idx], θ, const_cache, llc, method, rng, constants
     )
 end
 
@@ -2197,7 +2219,7 @@ end
 
 One coordinator-side SAEM closed-form M-step, bit-identical to the SAEM fit's closed-form
 update. Stochastic-approximation-smooths `aggregated_stats` (the summed per-site population
-sufficient statistics from [`saem_sufficient_statistics`]) against the carried
+sufficient statistics from [`saem_sufficient_statistics`](@ref)) against the carried
 `smoothed_state` with step size `γ` (limited for the random-effect statistics as in the fit, see
 `builtin_stats` in [`SAEM`](@ref)), then closed-form updates the eligible parameters.
 
@@ -2206,7 +2228,10 @@ current stats); thread the returned `new_smoothed_state` into the next call. `θ
 NamedTuple of natural-scale values for the closed-form-eligible parameters (keys in
 `constants` are dropped — user constants win, as in the fit). Reuses `_saem_builtin_smooth_stats`
 and `_saem_builtin_updates_from_smoothed_stats` verbatim; annealing/SA floors are the
-federated driver's responsibility (control them through `γ`).
+federated driver's responsibility (control them through `γ`). The fit then also rescales the
+random effects (see `builtin_stats` in [`SAEM`](@ref)); this step needs the draws of all batches
+and is not part of the developer API, so a loop over these primitives has the fixed points of the
+fit but not its iterates.
 """
 function saem_closed_form_mstep(
         dm::DataModel, aggregated_stats, smoothed_state,

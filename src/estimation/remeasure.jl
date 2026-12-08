@@ -208,9 +208,11 @@ end
 # The random effect `dist` with the level info `info` has support ℝ^d.
 function _re_unbounded(dist, info)
     marg = _re_marginals(dist)
-    line(d) = Distributions.minimum(d) == -Inf && Distributions.maximum(d) == Inf
-    marg === nothing || return all(line, marg)
-    dist isa Distributions.ContinuousUnivariateDistribution && return line(dist)
+    marg === nothing ||
+        return all(d -> Distributions.minimum(d) == -Inf && Distributions.maximum(d) == Inf, marg)
+    # by value: a Dual scale times Inf has NaN partials, which ForwardDiff's == compares
+    dist isa Distributions.ContinuousUnivariateDistribution &&
+        return _laplace_value(Distributions.minimum(dist)) == -Inf && _laplace_value(Distributions.maximum(dist)) == Inf
     return dist isa Distributions.MvNormal || (dist isa Distributions.MvLogitNormal && _is_chart(info))
 end
 
@@ -533,7 +535,9 @@ function build_re_measure_from_batch(
                 has_npf = true
                 has_correction = true
                 lo, hi = Distributions.minimum(dist), Distributions.maximum(dist)
-                if lo == -Inf && hi == Inf
+                # compared by value, see `_re_unbounded`
+                lo_v, hi_v = _laplace_value(lo), _laplace_value(hi)
+                if lo_v == -Inf && hi_v == Inf
                     # Identity transport
                     let d = dist
                         push!(segment_fns, z_k -> [z_k[1]])
@@ -547,7 +551,7 @@ function build_re_measure_from_batch(
                             end
                         )
                     end
-                elseif isfinite(lo) && hi == Inf
+                elseif isfinite(lo_v) && hi_v == Inf
                     # Shifted exp transport; a == 0 is the plain exp case.
                     let d = dist, a = lo
                         push!(segment_fns, z_k -> [a + exp(z_k[1])])
@@ -564,7 +568,9 @@ function build_re_measure_from_batch(
                         )
                     end
                 elseif lo == -Inf && isfinite(hi)
-                    # Mirrored shifted exp transport; same log-Jacobian z.
+                    # Mirrored shifted exp transport; same log-Jacobian z. Not compared by
+                    # value: the rule can miss the mode here (#619), so an estimated scale
+                    # stays an error.
                     let d = dist, b_hi = hi
                         push!(segment_fns, z_k -> [b_hi - exp(z_k[1])])
                         push!(
@@ -579,7 +585,7 @@ function build_re_measure_from_batch(
                             end
                         )
                     end
-                elseif isfinite(lo) && isfinite(hi)
+                elseif isfinite(lo_v) && isfinite(hi_v)
                     # Scaled logistic transport
                     let d = dist, a = lo, b_hi = hi
                         push!(
@@ -935,6 +941,17 @@ function _transport_logintegrand(
     return total
 end
 
+# `_transport_logintegrand` as a function of u.
+struct _TransportLogf{B, DM, INFO, TH, CC, CA}
+    base::B
+    dm::DM
+    info::INFO
+    θ::TH
+    const_cache::CC
+    cache::CA
+end
+(f::_TransportLogf)(u) = _transport_logintegrand(u, f.base, f.dm, f.info, f.θ, f.const_cache, f.cache)
+
 # Reference point u with transform(base, u) ≈ b, segment by segment: a warm start for the
 # u-space mode from the b-space EB mode. Univariate segments (all bounded transports are
 # monotone) use safeguarded Newton/bisection on [-40, 40]; multivariate segments Newton on
@@ -1079,19 +1096,19 @@ _logccdf_std(z::Float64) = z > 0 ? log(erfcx(z / sqrt(2)) / 2) - z^2 / 2 : log(e
 # h(u) = log erfcx((A+u)/√2) - log erfcx(A/√2) - A u - u²/2 - lz is concave and decreasing,
 # h' = -√(2/π)/erfcx((A+u)/√2), so Newton from 0 converges monotonically after one step.
 # Two final Newton steps in the type of A give the partials.
-function _tn_tail(A, lz::Float64)
-    Av = Float64(_laplace_value(A))
-    h(u, a) = _logerfcx((a + u) / sqrt(2)) - _logerfcx(a / sqrt(2)) - a * u - u^2 / 2 - lz
+function _tn_tail(A, lz::Real)
+    Av, lv = Float64(_laplace_value(A)), Float64(_laplace_value(lz))
+    h(u, a, l) = _logerfcx((a + u) / sqrt(2)) - _logerfcx(a / sqrt(2)) - a * u - u^2 / 2 - l
     dh(u, a) = -sqrt(2 / π) / erfcx((a + u) / sqrt(2))
     u = 0.0
     for _ in 1:200
-        Δ = h(u, Av) / dh(u, Av)
+        Δ = h(u, Av, lv) / dh(u, Av)
         u -= Δ
         abs(Δ) <= 1.0e-15 * (1 + u) && break
     end
-    ut = convert(typeof(A), max(u, 0.0))
+    ut = convert(promote_type(typeof(A), typeof(lz)), max(u, 0.0))
     for _ in 1:2
-        ut -= h(ut, A) / dh(ut, A)
+        ut -= h(ut, A, lz) / dh(ut, A)
     end
     return ut
 end
@@ -1245,10 +1262,150 @@ The 2^K pieces ([`KinkSplitRE`](@ref)) of a batch whose mode is within 8.3 poste
 the kinks of K `Distributions.Laplace` random effects; the batch integral is their sum. A
 truncated Laplace with its kink farther away has one piece, its support.
 """
-struct _KinkSplitREs{M <: KinkSplitRE} <: AbstractREMeasure
+struct _KinkSplitREs{M <: AbstractREMeasure} <: AbstractREMeasure
     pieces::Vector{M}
 end
 Base.eltype(re::_KinkSplitREs) = eltype(first(re.pieces))
+
+# τ >= 0 with ∫_τ^∞ q = e^lz ∫_0^∞ q for q = N(β, 1), lz <= 0.
+function _tn_upper(β, lz)
+    _laplace_value(β) < 0 && return _tn_tail(-β, lz)
+    pA = erfc(-β / sqrt(2)) / 2
+    p = pA * exp(lz)
+    return β + (
+        _laplace_value(p) <= 0.5 ? sqrt(2) * erfcinv(2 * p) :
+            -sqrt(2) * erfcinv(2 * (erfc(β / sqrt(2)) / 2 - pA * expm1(lz)))
+    )
+end
+
+# log ∫ φ(τ) exp(β τ) dτ over both sides of a kink at 0, with slope βu above and βl below it.
+_kink_logmass(βu, βl) =
+    _edge_lse((_edge_logint(zero(βu), oftype(βu, Inf), βu), _edge_logint(oftype(βl, -Inf), zero(βl), βl)))
+
+# The normal node z mapped to the density proportional to φ(τ) exp(β τ) with these slopes:
+# τ and its log density.
+function _kink_map(βu, βl, z::Float64)
+    lu = _edge_logint(zero(βu), oftype(βu, Inf), βu)
+    ll = _edge_logint(oftype(βl, -Inf), zero(βl), βl)
+    lt = _edge_lse((lu, ll))
+    below = _logccdf_std(-z) < _laplace_value(ll - lt)
+    τ = below ? -_tn_upper(-βl, _logccdf_std(-z) + lt - ll) : _tn_upper(βu, _logccdf_std(z) + lt - lu)
+    return τ, (below ? βl : βu) * τ - τ^2 / 2 - log(2π) / 2 - lt
+end
+
+"""
+    KinkCondRE <: AbstractREMeasure
+
+One piece of the conditional rule for batches with two or more Laplace random effects (#595).
+The coordinates `L` are Laplace random effects that are conditionally independent given the
+others, `C`: for the second-order expansion of the log joint density at x, each has a
+one-dimensional conditional density with a kink at `μ`, so its node is mapped through both
+sides of the kink (`_kink_map`) and needs no piece of its own. `piece` places the coordinates
+`C` by their marginal density under the same expansion (`_KinkMarginal`), split at their own
+kinks. This is an exact change of variables, like [`KinkSplitRE`](@ref).
+"""
+struct KinkCondRE{T <: Number, P <: KinkSplitRE, M, F} <: AbstractREMeasure
+    piece::P
+    marginal::M
+    ldS::T
+    re_prior_logf::F
+    n_b::Int
+end
+Base.eltype(::KinkCondRE{T}) where {T} = T
+_transform_buffer_len(re::KinkCondRE) = re.n_b + 1   # the last entry holds log|det S| - log q
+
+# The log density of the coordinates C (up to a constant) after integrating the coordinates L
+# out of the expansion: gC' a - a' PCC a / 2 + Σ_i log ∫ (...) dτ_i at a = c - xC, with slope
+# G_i = gL_i - PLC[i, :]' a of the smooth part at the kink of i, posterior SD s_i given C, and
+# the Laplace densities with location μC and inverse scale rC (0: none) of C itself.
+struct _KinkMarginal{T <: Number}
+    C::Vector{Int}
+    L::Vector{Int}
+    xC::Vector{T}
+    gC::Vector{T}
+    PCC::Matrix{T}
+    PLC::Matrix{T}
+    gL::Vector{T}
+    μ::Vector{T}
+    r::Vector{T}
+    s::Vector{T}
+    μC::Vector{T}
+    rC::Vector{T}
+end
+_kink_slope(m::_KinkMarginal, i, a) =
+    m.gL[i] - sum(m.PLC[i, k] * a[k] for k in eachindex(a); init = zero(eltype(m.gL)))
+_logfb_ctx(m::_KinkMarginal) = m.xC
+function (m::_KinkMarginal)(c)
+    a = c .- m.xC
+    out = dot(m.gC, a) - dot(a, m.PCC * a) / 2
+    for k in eachindex(c)
+        iszero(m.rC[k]) || (out -= m.rC[k] * abs(c[k] - m.μC[k]))
+    end
+    for i in eachindex(m.L)
+        G = _kink_slope(m, i, a)
+        out += _kink_logmass(m.s[i] * (G - m.r[i]), m.s[i] * (G + m.r[i]))
+    end
+    return out
+end
+
+function transform!(out::AbstractVector, re::KinkCondRE, z::AbstractVector)
+    m, p = re.marginal, re.piece
+    b = similar(out, re.n_b)
+    corr = re.ldS
+    w = similar(out, length(m.C))
+    if !isempty(m.C)
+        corr -= _kink_w!(w, p, z[m.C[p.π]])
+        w = _kink_b(p, w)
+        b[m.C] .= w
+        w .-= m.xC
+    end
+    for i in eachindex(m.L)
+        G = _kink_slope(m, i, w)
+        τ, lq = _kink_map(m.s[i] * (G - m.r[i]), m.s[i] * (G + m.r[i]), Float64(z[m.L[i]]))
+        b[m.L[i]] = m.μ[i] + m.s[i] * τ
+        corr -= lq
+    end
+    out[end] = corr
+    return b
+end
+transform(re::KinkCondRE, z::AbstractVector) = transform!(Vector{eltype(re)}(undef, re.n_b + 1), re, z)
+_logcorrection_at(re::KinkCondRE, z::AbstractVector, b, out) = re.re_prior_logf(b) + out[end]
+function logcorrection(re::KinkCondRE, z::AbstractVector)
+    out = Vector{eltype(re)}(undef, re.n_b + 1)
+    return _logcorrection_at(re, z, transform!(out, re, z), out)
+end
+
+# One piece of the split rule in the reference space of a transport (`_ghq_kink_transport`):
+# `piece` places u, with `_TransportPriorLogf` as its prior term, and b = T(u).
+struct _KinkTransportRE{P <: AbstractREMeasure, M <: CompositeRE} <: AbstractREMeasure
+    piece::P
+    base::M
+end
+Base.eltype(re::_KinkTransportRE) = promote_type(eltype(re.piece), eltype(re.base))
+_transform_buffer_len(re::_KinkTransportRE) = _transform_buffer_len(re.piece)
+transform(re::_KinkTransportRE, z::AbstractVector) = transform(re.base, transform(re.piece, z))
+transform!(out::AbstractVector, re::_KinkTransportRE, z::AbstractVector) =
+    transform(re.base, transform!(out, re.piece, z))
+logcorrection(re::_KinkTransportRE, z::AbstractVector) = logcorrection(re.piece, z)
+
+# log of the random-effect density in u, e^{c(u)} φ(u).
+struct _TransportPriorLogf{M <: CompositeRE}
+    base::M
+end
+(f::_TransportPriorLogf)(u) = logcorrection(f.base, u) - sum(abs2, u) / 2 - length(u) * log(2π) / 2
+
+# `base` with the identity instead of the logistic map on the segments of truncated Laplace
+# random effects (`ds`: coordinate => distribution), whose kink and edges are split explicitly.
+function _kink_transport_base(base::CompositeRE{T}, ds::AbstractDict) where {T}
+    isempty(ds) && return base
+    own(r) = length(r) == 1 ? get(ds, first(r), nothing) : nothing
+    seg = map((f, r) -> own(r) === nothing ? f : (z -> [z[1]]), base.segment_fns, base.ranges)
+    cor = map(base.correction_fns, base.ranges) do c, r
+        d = own(r)
+        d === nothing ? c : (z -> _logpdf_ad(d, z[1]) + z[1]^2 / 2 + log(2π) / 2)
+    end
+    return CompositeRE{T}(seg, cor, base.ranges, base.n_b, true, false)
+end
 
 # ---------------------------------------------------------------------------
 # Pre-validation: check all RE distributions are supported

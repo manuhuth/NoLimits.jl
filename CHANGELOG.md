@@ -244,6 +244,13 @@ This release changes the plotting API without deprecation paths:
   a shape near, but not equal to, 1) and the empirical Bayes modes of some individuals lie so
   close to the edge that the estimated error of the approximation exceeds 0.1 for them (#609).
   The objective, the estimates and the convergence flag are unchanged.
+  With several random effects per batch the warning recommends `GHQuadrature` at a higher
+  level than the default, because `level = :auto` is not refined there (#617).
+- `GHQuadrature` fits models whose random effect has an estimated scale, such as
+  `0.2 + b * Gamma(k, 1.0)` or `a + b * TDist(5.0)` (#620). Before, the gradient stopped with
+  "unsupported support for distribution LocationScale". Random effects that are bounded only
+  from above, such as `-Gamma(k, b)`, still raise this error, because the quadrature rule can
+  miss their mode (#619).
 - With `warm_starts = AcceptedWarmStarts(...)`, a mode that the multistart at an accepted
   iterate finds on the support edge of a bounded random effect is held just inside
   the edge, as in the inner solve (#525). Before, it was stored where the unconstrained
@@ -298,8 +305,10 @@ This release changes the plotting API without deprecation paths:
     forms and in `empirical_bayes_covariance`.
 - Method-developer API (#591): the batch forms of `laplace_marginal` and
   `empirical_bayes_covariance`, `empirical_bayes`, the `FitContext` forms of
-  `laplace_marginal` and `ghq_marginal`, and the value of `mcem_q_objective_and_gradient`
-  infer concrete return types.
+  `laplace_marginal` and `ghq_marginal`, and the value of
+  `mcem_q_objective_and_gradient` infer concrete types. Its gradient infers as
+  `ComponentVector{Float64, Vector{Float64}}`; the axes depend on the run-time value of
+  `free_names` and are not inferred.
 - Method-developer API, simplex-valued random effects (`MvLogitNormal`, `Dirichlet`) with
   `d + 1` components (#509): the batch-level primitives refer to the `d`
   additive-log-ratio coordinates `u`, and the batch vector `b` is still passed on the
@@ -473,12 +482,29 @@ This release changes the plotting API without deprecation paths:
   identified SD could collapse: in test fits with 200 individuals the error of log ω falls
   from 0.5 to 1.4 standard errors to 0.3 to 0.5, at the same run time. Seeded SAEM results
   change for random effects with fewer than 1000 draws per iteration.
-  `saem_closed_form_mstep` applies the same limit. More fits end at `maxiters` with
-  `converged = false` (44 to 68 % instead of 34 to 60 % in these fits), because the averaging
-  correlates the iterates and the stopping test does not allow for that. An SD that starts
-  far too small, or that is on the numeric M-step, can still be underestimated; use
-  `n_chains = 5` there. An SD whose maximum likelihood estimate is 0 is approached more
-  slowly (median 0.13 instead of 0.08 in test fits with 200 individuals and residual SD 0.6).
+  `saem_closed_form_mstep` applies the same limit.
+- After each M-step SAEM rescales the deviations of the random effects from their mean
+  jointly with their SD or covariance, by a factor chosen from the outcome log-likelihood
+  (parameter expansion, Lavielle and Meza 2007; #613). It applies to normal and log-normal
+  random effects, scalar and multivariate, whose spread is one closed-form parameter. An SD
+  that starts too small now grows to its estimate: in test fits with 200 individuals, true SD
+  0.3 and start value 0.1 the error of log ω falls from 1.4 to 2.1 standard errors to 0.2,
+  and with the default start value from 0.3 to 0.4 to 0.2. An SD whose maximum likelihood
+  estimate is 0 is approached faster (median 0.06 instead of 0.13 in test fits with 200
+  individuals and residual SD 0.6). A start value that is smaller still (0.03) can fail, as
+  can an SD on the numeric M-step, which the step does not cover. Seeded SAEM results change.
+  A fit takes about 5 % longer at most, and up to 13 % for cheap models with `louis = false`.
+- `get_converged` of a SAEM fit with `louis = :posterior` (the default) is decided at the
+  returned estimate (#614). The score and the information from the Louis draws give the
+  distance to the maximum of the likelihood in standard errors, stored in
+  `get_notes(res).score_check`. Before, only the drift of the last iterates counted, which
+  slow drift could pass and correlated iterates could fail. Together with the rescaling above,
+  the share of test fits marked as converged although a parameter was more than one standard
+  error off falls from 12.5 % to 0.5 % (7600 fits, 42 settings), and fits with a multivariate
+  normal random effect are marked as converged in at least 90 % of the cases with the default
+  start value, instead of 1 to 12 %. A fit that passed the drift test but is rejected gives a
+  warning. Estimates do not change. With `louis = false` or `:online`, mini-batches,
+  `anneal_to_fixed`, a `penalty` or an `extra_objective` the flag is the drift test as before.
 - When the SAEM drift test passes, the fit runs a terminal phase of up to
   `convergence_window` more iterations with step size `γ_j = 1/j` (from `j = ⌈1/γ⌉`)
   before it returns (#530). Before, it returned the iterate at the current step size,
@@ -680,19 +706,34 @@ This release changes the plotting API without deprecation paths:
   Gaussian expansion at a mode held there overstated the marginal likelihood without bound
   as the scale goes to 0. Objective values, gradients and estimates of models with such
   random effects change. Fits with held modes log an info message and keep their
-  convergence flag. `GHQuadrature` does not split batches with more than 6 such
-  coordinates; with a held mode these still warn and are marked as not converged.
+  convergence flag. In batches with several such coordinates, `GHQuadrature` uses their
+  conditional independence given the other random effects (for example individuals nested
+  in sites). Batches with more than 6 coupled coordinates near their kinks are not split;
+  with a held mode these warn and are marked as not converged.
+
+- The inner solve of `Laplace`, `FOCEI` and `GHQuadrature` releases a Laplace random effect
+  from its kink when the slopes on both sides have the same sign (#618). With individuals
+  nested in a site it could stop at a point that is not the mode, which gave wrong empirical
+  Bayes estimates and marginal likelihoods without a warning. `Laplace` and `FOCEI` now warn,
+  and mark the fit as not converged, when three or more correlated coordinates lie so close to
+  their kinks that the approximation is inaccurate. With Laplace random effects on two nested
+  levels the objective is still `-Inf`; the warning now names them and the reason.
 
 - `Laplace`, `FOCEI` and `GHQuadrature` fits, their developer-API functions,
   `get_marginal_likelihood` and the Laplace ranking of `Multistart` recognize the kinks of
   `truncated` and `MixtureModel` random effects with a `Distributions.Laplace` component
   (#607). Before, values and gradients were wrong at such modes, and fits could report
   convergence at a wrong estimate. The integral over a truncated Laplace random effect is
-  now split at the kink, as for `Distributions.Laplace`, which changes objective values and
-  estimates of such models. It is not split for mixtures: a mode at or near their kink gives
-  a warning and the fit is marked as not converged. `GHQuadrature` does the same for a
-  Laplace random effect whose rule is not split: in a batch with another bounded-support
-  random effect, or where the rest of the log joint density is not concave at the kink.
+  now split at the kink, as for `Distributions.Laplace`, and mixtures (also truncated or
+  affine ones) are integrated by component, which changes objective values and estimates of
+  such models. A mode at or near the kink of a mixture with several levels in a batch still
+  gives a warning, and the fit is marked as not converged. `GHQuadrature` does the same where
+  the rest of the log joint density is not concave at the kink.
+
+- `GHQuadrature` splits its rule at the kink of a Laplace random effect also in a batch with
+  another random effect of bounded support (`LogNormal`, `Beta`, ...). Next to a random effect
+  whose density is positive on the edge of its support, such as `Gamma(1, θ)`, the split rule
+  can still be inaccurate, and the fit warns and is marked as not converged.
 
 - `Laplace` and `FOCEI` no longer lose batches with two `Distributions.Laplace` random
   effects whose mode lies several posterior standard deviations from a steep kink: the
@@ -715,8 +756,11 @@ This release changes the plotting API without deprecation paths:
 - Wald UQ with the Louis information falls back to the marginal Hessian when the estimated
   relative Monte Carlo error of the Louis standard errors exceeds 10 % (#584); before, it
   only warned. If that Hessian is not positive definite or numerically singular, the Louis
-  information is kept, with a warning. `louis = :online` is unchanged. The error estimate is itself noisy, so
-  some inaccurate standard errors are not detected.
+  information is kept, with a warning. `louis = :online` is unchanged. The error estimate
+  comes from the same draws and can be too small, so `SAEM` and `MCEM` fits also compare
+  standard errors with an estimated error of 5 to 10 % with the curvature of the Laplace
+  marginal likelihood; `compute_uq` falls back in the same way when they differ by more than
+  15 %. Estimates are unchanged. A few inaccurate standard errors can still go undetected.
 
 - `predict(re_mode = :population)` and `complete_data_loglikelihood(eta = :mean)` use a
   fixed Gauss-Hermite quadrature for the mean of `LogitNormal` and `MvLogitNormal` random
@@ -725,11 +769,35 @@ This release changes the plotting API without deprecation paths:
   depends on the fixed effects; before, the mean was silently replaced by 0.
 
 - Developer API (#591): `mcem_e_step` applies the `MCEM_IS` sample-size ramp of the fit and
-  returns `new_state.ramp_full`; `saem_sufficient_statistics` throws an `ArgumentError`
-  for draws with importance weights instead of treating them as equally weighted.
+  returns `new_state.ramp_full`; `saem_sufficient_statistics` uses the importance weights of
+  the draws instead of treating them as equally weighted.
+
+- `MiniBatch(MCEM(...))` with a `sample_schedule` that changes the number of draws: the
+  closed-form M-step averages the draws within each batch, as the Q-function does. Before,
+  batches with more draws had a larger weight.
 
 - `VEM` warns when an unrefined planar-flow fit ends at the iteration cap and names the
   remedies (#565). Results are unchanged.
+
+- `@Model` warns when a bare `RealDiagonalMatrix` parameter is the covariance argument of
+  `MvNormal`, `MvLogNormal` or `MvLogitNormal` (#502). The value is a vector in the model
+  blocks, so its entries are used as standard deviations. Write `Diagonal(Ω)` for variances,
+  or `Diagonal(Ω .^ 2)` to keep the present results. Existing models compute the same values
+  as before, and the docs now describe the value as a vector.
+
+- `SAEM` and `MCEM` no longer write variances into a parameter that the model reads as
+  standard deviations when an explicit `re_cov_params` names it, as in `MvNormal(μ, ω)` or
+  `MvNormal(μ, Diagonal(ω .^ 2))` (#502). Such a parameter is estimated by the numeric M-step,
+  with a warning. The automatic detection already did this for `MvNormal(μ, ω)`.
+
+- `SAEM` and `MCEM` apply the same check to every random-effect target named in
+  `re_cov_params` or `re_mean_params` (#621). Before, the closed-form update wrote a standard
+  deviation into the variance `v` of `Normal(μ, sqrt(v))` or `LogNormal(μ, sqrt(v))`, a
+  covariance into `V` of `MvNormal(μ, V * V)`, and a mean into `m` of `Normal(exp(m), ω)`, so
+  the estimates were wrong without a warning. `v` in `MvNormal(μ, v * I)` was updated from the
+  first component only, and `v` in `MvNormal(μ, Diagonal([v, v]))` from the last one, the
+  latter also with default settings. Results of models whose parameters hold what the update
+  writes do not change.
 
 - Enzyme reverse mode gives correct gradients for formulas that read an ODE state at a
   parameter-dependent time (`x(t - τ)`) on the numerical ODE path (#568). It is still

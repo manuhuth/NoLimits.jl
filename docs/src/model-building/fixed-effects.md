@@ -37,7 +37,7 @@ NoLimits provides parameter types for scalars, vectors, structured matrices, and
 | `RealVector` | Vector parameter with per-element scale | `Vector{<:Real}` |
 | `RealPSDMatrix` | Symmetric positive semi-definite matrix | square `Matrix` |
 | `RealLiePSDMatrix` | Symmetric positive-definite matrix with eigenvalue bounds and optional block structure | square `Matrix` |
-| `RealDiagonalMatrix` | Diagonal matrix | diagonal entries `Vector` |
+| `RealDiagonalMatrix` | Diagonal matrix | `Vector` of the diagonal entries; wrap it as `Diagonal(D)` to use it as a matrix |
 | `ProbabilityVector` | Probability simplex of length k≥2 | `Vector` summing to 1 |
 | `DiscreteTransitionMatrix` | n×n row-stochastic matrix (n≥2) | row-stochastic `Matrix` |
 | `ContinuousTransitionMatrix` | n×n rate matrix / Q-matrix (n≥2) | rate `Matrix` |
@@ -109,7 +109,7 @@ For `RealVector`, scales can be mixed per element by passing a vector of scales,
 - **`RealLiePSDMatrix` without bounds or blocks is not recommended for a full matrix.** It costs more per gradient than Cholesky and conditions worse as the dimension grows, because a full rotation's coefficients are not uniquely identified.
 - **Use `RealLiePSDMatrix` with eigenvalue bounds when the covariance drives an ODE.** When random effects enter ODE initial conditions or rates, an unconstrained Cholesky/matrix-log start can produce an ill-conditioned Σ that makes the solver fail at the first optimization step. Bounding the spectrum with `eigenvalue_lower`/`eigenvalue_upper` keeps every candidate matrix well-conditioned. This is the parameterization's primary motivation (Stapor, 2020).
 - **Use `blocks` for known block structure.** When some random effects are known not to correlate, `blocks` enforces the zeros exactly and removes the cross-block parameters from the optimizer, which reduces the parameter count and speeds up convergence versus fitting a full matrix.
-- **Use `RealDiagonalMatrix` for a diagonal covariance.** It is simpler and cheaper than any full parameterization.
+- **Use `RealDiagonalMatrix` for a diagonal covariance.** It is simpler and cheaper than any full parameterization. Its value in the model blocks is the vector of diagonal entries, so wrap it in `Diagonal` (see below).
 
 ```julia
 # Full covariance driving an ODE: bound the eigenvalues for solver robustness.
@@ -118,6 +118,18 @@ Omega = RealLiePSDMatrix(Matrix(I, 3, 3), eigenvalue_lower=1e-3, eigenvalue_uppe
 # Block-diagonal covariance: random effects 1-2 correlate, 3 is independent.
 Omega_block = RealLiePSDMatrix(Matrix(I, 3, 3), blocks=[1, 1, 2])
 ```
+
+A `RealDiagonalMatrix` parameter `Omega = RealDiagonalMatrix([0.04, 0.25])` can enter a multivariate distribution in two explicit ways:
+
+```julia
+MvNormal(mu, Diagonal(Omega))        # entries are variances
+MvNormal(mu, Diagonal(Omega .^ 2))   # entries are standard deviations
+```
+
+!!! warning "Bare `MvNormal(mu, Omega)` uses standard deviations"
+    Without `Diagonal`, `MvNormal`, `MvLogNormal` and `MvLogitNormal` receive a vector and use its entries as standard deviations. `@Model` warns when such a parameter is passed bare in `@randomEffects` or `@formulas`, also after a line that only renames it (`S = Omega`). A value passed through a helper function or a longer expression is not checked. In `@formulas`, the bare form of `MvLogNormal(mu, Omega)` has no matching method and fails.
+
+    `Diagonal(Omega .^ 2)` defines the same model as the bare form. `SAEM` and `MCEM` use the numeric M-step for this random effect's mean as well, so their estimates agree with those of the bare form only up to Monte Carlo error.
 
 ## Example: Learned Function Approximators
 

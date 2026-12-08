@@ -280,6 +280,27 @@ end
     θrt_diag = get_inverse_transform(fe_diag)(θt_diag)
     @test isapprox(θrt_diag.D, [1.0, 2.0, 3.0]; rtol = 1.0e-6, atol = 1.0e-8)
     @test !get_params(fe_diag).D.calculate_se
+
+    # Bare use as the covariance of a multivariate distribution (#502).
+    sd_warn(re_exprs, formula_exprs = [], lines = []) =
+        NoLimits._nl_warn_sd_diagonals(fe_diag, re_exprs, formula_exprs, lines)
+    hit = (:warn, r"RealDiagonalMatrix parameter D ")
+    for ex in (
+            :(MvNormal(μ, D)), :(MvNormal(D)), :(MvLogNormal(μ, D)), :(MvLogitNormal(μ, D)),
+            :(Distributions.MvNormal(μ, D)), :(HMM(P, (MvNormal(a, D), MvNormal(b, D)))),
+        )
+        @test_logs hit sd_warn([ex])
+        @test_logs hit sd_warn([], [ex])
+    end
+    # one warning per parameter, and renaming lines are followed
+    @test_logs hit sd_warn([:(MvNormal(μ, D))], [:(MvNormal(μ, D))])
+    @test_logs hit sd_warn([], [:(MvNormal(μ, S2))], [:S => :D, :S2 => :S])
+    for ex in (
+            :(MvNormal(μ, Diagonal(D))), :(MvNormal(μ, Diagonal(D .^ 2))), :(MvNormal(D, Ω)),
+            :(MvNormal(μ, D[1])), :(Normal(D[1], D[2])), :(MvNormal(μ, Ω)),
+        )
+        @test_logs sd_warn([ex], [ex], [:S => :(Diagonal(D))])
+    end
 end
 
 @testset "FixedEffects edge coverage" begin

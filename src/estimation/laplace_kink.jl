@@ -384,8 +384,8 @@ end
 # `Distributions.Laplace(μ, s)` has a slope drop of 2/s at μ; truncations, mixtures and affine
 # maps of it have kinks of the same kind. The Laplace and FOCEI value splits the integral at
 # the kink of a `Distributions.Laplace` (`_re_kink_splits`, laplace_edge.jl), and GHQuadrature
-# splits its rule (`_ghq_kink_measure`) in batches supported on the whole space with at most
-# `_GHQ_MAX_KINKS` such coordinates. Fits report modes held at a split kink with a note, and a
+# splits its rule (`_ghq_kink_measure`). Mixtures are integrated by component
+# (`_kink_mixture`). Fits report modes held at a split kink with a note, and a
 # mode at or near a kink that is not split with a warning.
 const _RE_KINK_TOL = 1.0e-6
 # RE constructors without a kink, besides `_EDGE_FREE_RE_TYPES`. Any other name can return a
@@ -464,7 +464,7 @@ const _RE_KINK_NEAR = 0.01
 _re_kink_excess(z, δ) = erfc(z / sqrt(2)) / 2 - exp(δ * z + _edge_logint(z, Inf, -δ))
 
 # The mode b of the batch lies at or near a kink that the Laplace value, or with `ghq` the
-# quadrature rule, does not split.
+# quadrature rule, does not split or not accurately enough.
 function _re_kink_unsplit(
         dm::DataModel, info::REBatchInfo, θ::ComponentArray, b,
         const_cache::REConstantsCache, cache::_LLCache; ghq::Bool
@@ -473,12 +473,21 @@ function _re_kink_unsplit(
     θf = _laplace_floatize(θ)
     ks = _re_batch_kinks(dm, info, θf, cache)
     isempty(ks) && return false
+    mix = _kink_mixture(dm, info, θf, const_cache, cache)
+    mix === nothing || return any(
+        _kink_foreach_part(dm, info, θf, const_cache, cache, b, mix) do dmc, ebe
+            _re_kink_unsplit(dmc, info, θf, ebe.bstar_cache.b_star[1], const_cache, cache; ghq = ghq)
+        end
+    )
     if ghq
         m = build_re_measure_from_batch(info, θf, const_cache, dm, cache)
         unbounded = m isa CompositeRE && m.unbounded
         mk = _ghq_kink_measure(dm, info, θf, const_cache, cache, b; unbounded = unbounded)
-        mk === nothing || filter!(k -> !k.split, ks)
+        # next to a density that is positive on its support edge, such as Gamma(1, θ), the split
+        # rule can still be off by 0.1 or more
+        (mk === nothing || _kink_edge_partner(mk, dm, info, θf, b, cache)) || filter!(k -> !k.split, ks)
     else
+        _kink_sum_error(dm, info, θf, b, const_cache, cache) > _RE_KINK_NEAR && return true
         filter!(k -> !k.split, ks)
     end
     isempty(ks) && return false
@@ -493,6 +502,39 @@ function _re_kink_unsplit(
         σ = sqrt(Σ[k.j, k.j])
         _re_kink_excess(abs(bf[k.j] - k.μ) / σ, k.drop * σ) > _RE_KINK_NEAR
     end
+end
+
+# Error estimate for the sum of one-dimensional terms that `_edge_corr_chol` takes for three or
+# more contributing coordinates: the sum over their pairs of |exact two-dimensional term - sum of
+# the two one-dimensional ones|. Zero for uncorrelated coordinates and for one or two.
+function _kink_sum_error(
+        dm::DataModel, info::REBatchInfo, θ::ComponentArray, b,
+        const_cache::REConstantsCache, cache::_LLCache
+    )
+    coords = _edge_coords(dm, info, θ, b, cache)
+    (coords === nothing || length(unique(coords[1])) < 3) && return 0.0
+    e = _edge_values(dm, info, θ, cache, coords)
+    bs = _edge_snap(Float64[_laplace_value(x) for x in b], coords, e)
+    H = _laplace_hessian_b(dm, info, θ, bs, const_cache, cache, nothing, 1)
+    _edge_full_rank(H) || return 0.0   # -Inf, reported by `_edge_warn_singular`
+    C = cholesky(Symmetric(-H))
+    g = _logfb_gradient(_LaplaceLogfBatch(dm, info, θ, const_cache, cache), bs)
+    function term(js...)
+        s = findall(in(js), coords[1])
+        return _edge_corr_chol(g, C, bs, e[s], map(v -> v[s], coords), Float64)
+    end
+    js = unique(coords[1])
+    t = Dict(j => term(j) for j in js)
+    filter!(j -> t[j] != 0, js)   # exactly 0 beyond 8.3 SD
+    length(js) < 3 && return 0.0
+    return sum(abs(term(i, k) - t[i] - t[k]) for (n, i) in enumerate(js) for k in js[(n + 1):end])
+end
+
+function _kink_edge_partner(mk, dm, info, θ, b, cache)
+    first(mk.pieces) isa _KinkTransportRE || return false
+    js, sg, _ = _edge_coords(dm, info, θ, b, cache)
+    kinked = js[sg .== 0]
+    return any(m -> abs(sg[m]) == 1 && !(js[m] in kinked), eachindex(js))
 end
 
 # Numbers of batches (held, unsplit): with the mode at a kink that is split, and with the mode
@@ -521,9 +563,13 @@ _re_kink_batches(n) = "$(n) batch$(n == 1 ? "" : "es")"
 function _warn_re_kink(label::AbstractString, n::Integer; ghq::Bool, fit::Bool = false)
     n > 0 || return false
     what = ghq ? "quadrature rule" : "Laplace approximation"
-    why = ghq ? " (a mixture distribution, a batch with another random effect of bounded support, more than $(_GHQ_MAX_KINKS) Laplace random-effect coordinates, or a mode at which the rest of the log joint density is not concave)" :
-        " (a mixture distribution)"
-    @warn "$(label): the empirical Bayes modes of $(_re_kink_batches(n)) lie at or near the location of a `Distributions.Laplace` random-effect distribution or component, where the log density has a kink, and the $(what) is not split there$(why). The mode-centered $(what) does not hold at a kink: its value can exceed the marginal likelihood by an amount that grows without bound as the Laplace scale goes to 0. SAEM, MCEM and MCMC do not use this approximation.$(fit ? " The fit is marked as not converged." : "")"
+    mix = "a mixture distribution with several levels, or a level fixed by `constants_re`, in the batch"
+    why = ghq ? "$(mix), more than $(_GHQ_MAX_KINKS) coupled Laplace random-effect coordinates, or a mode at which the rest of the log joint density is not concave" : mix
+    edge = ", or it is split but not accurate enough ($(
+        ghq ? "next to a random effect whose density is positive on the edge of its support" :
+            "three or more correlated random-effect coordinates near a kink or a support edge, e.g. individuals nested in a site, for which one-dimensional terms are added up; GHQuadrature takes their correlation into account"
+    ))"
+    @warn "$(label): the empirical Bayes modes of $(_re_kink_batches(n)) lie at or near the location of a `Distributions.Laplace` random-effect distribution or component, where the log density has a kink, and the $(what) is not split there ($(why))$(edge). A mode-centered $(what) that is not split does not hold at a kink: its value can exceed the marginal likelihood by an amount that grows without bound as the Laplace scale goes to 0. SAEM, MCEM and MCMC do not use this approximation.$(fit ? " The fit is marked as not converged." : "")"
     return true
 end
 
@@ -555,4 +601,299 @@ function _re_kink_project(g, dm::DataModel, info::REBatchInfo, θ::ComponentArra
         abs(gp[k.j]) <= k.drop * (1 + 1.0e-6) && (gp[k.j] = 0)
     end
     return gp
+end
+
+# The split rule of `_ghq_kink_measure` for a batch that also has other random effects with
+# bounded support (LogNormal, Gamma, ...): the kinks are split in the reference space of the
+# transport (`AdaptiveTransportRE`), which leaves the Laplace coordinates unchanged. `nothing`:
+# no kink to split, no mode found or -H not definite there.
+function _ghq_kink_transport(
+        dm::DataModel, info::REBatchInfo, θu_re::ComponentArray,
+        const_cache::REConstantsCache, ll_cache::_LLCache, b_star
+    )
+    θf = _laplace_floatize(θu_re)
+    tctx = _safe_theta_ctx(dm, info, θf, ll_cache)
+    tctx === nothing && return nothing
+    kinks = _edge_kinks(dm, info, tctx)
+    kinks === nothing && return nothing
+    iskink = map(!isnan, kinks[1])
+    function integrand(θ)
+        θ_re = _symmetrize_psd_params(θ, get_fixed(get_model(dm)))
+        ds = Dict{Int, Any}()
+        _edge_foreach_coord(dm, info, _batch_re_dists(dm, info, θ_re, ll_cache)) do j, _, d
+            (iskink[j] && d isa Truncated) && (ds[j] = d)
+            return nothing
+        end
+        base = _kink_transport_base(build_re_measure_from_batch(info, θ, const_cache, dm, ll_cache), ds)
+        return base, _TransportLogf(base, dm, info, θ_re, const_cache, ll_cache)
+    end
+    base0, F0 = integrand(θf)
+    nb = get_n_b(info)
+    lo, hi = fill(-Inf, nb), fill(Inf, nb)
+    bounds = _edge_bounds(dm, info, tctx; pin = true)
+    if bounds !== nothing
+        lo[iskink] .= bounds[1][iskink]
+        hi[iskink] .= bounds[2][iskink]
+    end
+    # started from the mode b_star and, as in `build_adaptive_transport_measure`, from the prior
+    # center: the preimage of a mode on a support edge lies on a flat region
+    b = Float64[_laplace_value(x) for x in b_star]
+    best = nothing
+    for u0 in (_transport_inverse(base0, b), zeros(nb))
+        u0 === nothing && continue
+        u0[iskink] .= b[iskink]
+        isfinite(F0(u0)) || continue
+        r = _edge_pin(F0, u0, nothing, lo, hi, 1.0e-6; kinks = kinks)
+        r === nothing || (best !== nothing && best.logf >= r.logf) || (best = r)
+    end
+    best === nothing && return nothing
+    js, sg, act = _edge_coords(dm, info, θf, best.b, ll_cache)
+    own = findall(j -> iskink[j], js)
+    coords = (js[own], sg[own], act[own])
+    ef = _edge_values(dm, info, θf, ll_cache, coords)
+    u = Vector{Float64}(_edge_snap(best.b, coords, ef))
+    dual = eltype(θu_re) <: ForwardDiff.Dual
+    base, F = dual ? integrand(θu_re) : (base0, F0)
+    e = dual ? _edge_values(dm, info, θu_re, ll_cache, coords) : ef
+    pieces = _ghq_kink_rule(F, u, _logfb_hessian(F0, u), coords, ef, e, _TransportPriorLogf(base))
+    return pieces === nothing ? nothing : _KinkSplitREs([_KinkTransportRE(p, base) for p in pieces])
+end
+
+# Laplace coordinates `kj` to condition on so that the others are conditionally independent,
+# from the zero pattern of the Hessian H: those coupled to most others first.
+function _kink_separator(H::AbstractMatrix, kj::Vector{Int})
+    rest = copy(kj)
+    while true
+        deg = [count(i -> i != j && !iszero(H[i, j]), rest) for j in rest]
+        all(iszero, deg) && return setdiff(kj, rest)
+        deleteat!(rest, argmax(deg))
+    end
+    return
+end
+
+# The split rule of a batch. With two or more Laplace coordinates the conditional rule comes
+# first: it needs fewer pieces and is more accurate than the joint split.
+function _ghq_kink_rule(F, b, H0, coords, ef, e, prior)
+    pieces = count(==(0), coords[2]) > 1 ? _ghq_kink_cond(F, b, H0, coords, ef, e, prior) : nothing
+    return pieces === nothing ? _ghq_kink_pieces(F, b, H0, coords, ef, e, prior) : pieces
+end
+
+# The conditional rule (arguments as `_ghq_kink_pieces`): only a set of at most
+# `_GHQ_MAX_KINKS` Laplace coordinates that separates the others, e.g. the site effect of
+# individuals nested in sites, is split jointly ([`KinkCondRE`](@ref)). H0 can be singular, as
+# for a Laplace site effect next to Laplace individual effects. `nothing`: the set is larger,
+# a Laplace distribution is truncated, or the others have no curvature.
+function _ghq_kink_cond(F, b::Vector{Float64}, H0::AbstractMatrix, coords, ef, e, prior)
+    js, sg, _ = coords
+    all(in((0, 2)), sg) || return nothing
+    all(isfinite, H0) || return nothing
+    at(j, s) = findfirst(m -> js[m] == j && sg[m] == s, eachindex(js))
+    kj = js[findall(==(0), sg)]
+    sep = _kink_separator(H0, kj)
+    length(sep) > _GHQ_MAX_KINKS && return nothing
+    L = setdiff(kj, sep)
+    all(j -> H0[j, j] < 0, L) || return nothing
+    C = setdiff(eachindex(b), L)
+    xHg = _ghq_kink_center(F, b, H0, coords, ef, e)
+    xHg === nothing && return nothing
+    function marginal(x, H, g, e)
+        T = promote_type(eltype(x), eltype(H), eltype(g), eltype(e))
+        gs = T.(g)   # slope without the Laplace densities (a copy)
+        for j in kj
+            gs[j] += x[j] >= e[at(j, 0)] ? e[at(j, 2)] : -e[at(j, 2)]
+        end
+        μ, r = T[e[at(j, 0)] for j in L], T[e[at(j, 2)] for j in L]
+        κ = μ .- x[L]
+        return _KinkMarginal{T}(
+            C, L, x[C], gs[C] .+ H[C, L] * κ, -H[C, C], -H[L, C],
+            gs[L] .+ diag(H)[L] .* κ, μ, r, T[inv(sqrt(-H[j, j])) for j in L],
+            T[j in sep ? e[at(j, 0)] : x[j] for j in C], T[j in sep ? e[at(j, 2)] : 0 for j in C]
+        )
+    end
+    m = marginal(xHg..., e)
+    T = eltype(m.xC)
+    ldS = sum(log, m.s; init = zero(T))
+    if isempty(C)
+        pieces = [KinkSplitRE(T[], zeros(T, 0, 0), Int[], 0, T[], T[], T[], NTuple{2, Float64}[], zero(T), nothing, 0)]
+    else
+        vals(v) = map(x -> Float64(_laplace_value(x)), v)
+        m0 = marginal(b, H0, vals(xHg[3]), ef)
+        pos = findall(in(sep), C)
+        at_kink = fill(NaN, length(C))
+        at_kink[pos] .= _kink_up.(m0.μC[pos])
+        unb = fill(Inf, length(C))
+        c = _edge_pin(m0, b[C], nothing, -unb, unb, 1.0e-6; kinks = (at_kink, 2 .* m0.rC))
+        c === nothing && return nothing
+        cc = (repeat(pos, 2), repeat([0, 2]; inner = length(pos)), vcat(c.b[pos] .== at_kink[pos], falses(length(pos))))
+        pieces = _ghq_kink_pieces(
+            m, c.b, _logfb_hessian(m0, c.b), cc, vcat(m0.μC[pos], m0.rC[pos]),
+            vcat(m.μC[pos], m.rC[pos]), nothing; centered = true
+        )
+        pieces === nothing && return nothing
+    end
+    return [KinkCondRE(p, m, ldS + p.log_det_S, prior, length(b)) for p in pieces]
+end
+
+# Mixtures with a `Distributions.Laplace` component, truncations and affine maps of them (#607).
+# The marginal likelihood of a batch is the sum over the mixture components c of
+# w_c ∫ p(y | b) p_c(b) db, and each p_c is a Laplace, truncated Laplace or smooth density.
+# Every term is computed like a batch with that random-effect distribution, with its own mode,
+# so a kink is split and the modes of the mixture density do not share one expansion.
+
+# (log weight, distribution) of the components of a univariate distribution.
+_kink_parts(d) = Any[(0.0, d)]
+_kink_parts(d::MixtureModel) = Any[
+    (log(w) + lw, c) for (w, m) in zip(probs(d), components(d)) if _laplace_value(w) > 0 for (lw, c) in _kink_parts(m)
+]
+_kink_parts(d::Distributions.AffineDistribution) =
+    Any[(lw, _kink_affine(c, d.μ, d.σ)) for (lw, c) in _kink_parts(d.ρ)]
+function _kink_parts(d::Truncated)
+    ps = _kink_parts(d.untruncated)
+    cs = map(p -> truncated(p[2], d.lower, d.upper), ps)
+    length(ps) == 1 && return Any[(0.0, only(cs))]
+    lw = map((p, c) -> p[1] + _trunc_logmass(c), ps, cs)
+    return Any[(l - _edge_lse(lw), c) for (l, c) in zip(lw, cs) if _laplace_value(l) > -Inf]
+end
+function _trunc_logmass(d::Truncated)
+    lo, hi = _trunc_inert(d)
+    return lo && hi ? 0.0 : lo ? logcdf(d.untruncated, d.upper) : hi ? logccdf(d.untruncated, d.lower) : d.logtp
+end
+_trunc_logmass(::Any) = 0.0
+
+_kink_affine(d, μ, σ) = μ + σ * d   # a Laplace stays a `Laplace`
+function _kink_affine(d::Truncated, μ, σ)
+    at(x) = x === nothing ? nothing : μ + σ * x
+    l, u = σ > 0 ? (at(d.lower), at(d.upper)) : (at(d.upper), at(d.lower))
+    return truncated(_kink_affine(d.untruncated, μ, σ), l, u)
+end
+
+# d has a Laplace component that only `_kink_parts` separates.
+_kink_composite(::Any) = false
+_kink_composite(d::Union{MixtureModel, Distributions.AffineDistribution, Truncated}) =
+    !_re_kink_splits(d) && any(p -> _re_kink_splits(p[2]), _kink_parts(d))
+
+const _KINK_MAX_PARTS = 64
+
+# The random effects of a batch that are integrated by component, as (index, level, name,
+# number of components), or `nothing`. The distribution builder does not know the level, so
+# these have one free level and no level fixed by `constants_re` in the batch.
+function _kink_mixture(dm::DataModel, info::REBatchInfo, θ::ComponentArray, const_cache::REConstantsCache, cache::_LLCache)
+    (cache.re_kink && get_n_b(info) > 0) || return nothing
+    tctx = _safe_theta_ctx(dm, info, _laplace_floatize(θ), cache)
+    tctx === nothing && return nothing
+    lc = get_laplace_cache(get_re_group_info(dm))
+    out = Tuple{Int, Symbol, Int}[]
+    for (ri, re) in enumerate(get_re_names(lc))
+        (get_is_scalar(get_re_info(info)[ri]) && length(tctx.dists[ri]) == 1) || continue
+        d = getproperty(only(tctx.dists[ri]), re)
+        _kink_composite(d) || continue
+        any(i -> any(id -> const_cache.is_const[ri][id], lc.ind_level_ids[i][ri]), get_inds(info)) && continue
+        push!(out, (ri, re, length(_kink_parts(d))))
+    end
+    (isempty(out) || prod(last, out) > _KINK_MAX_PARTS) && return nothing
+    return out
+end
+
+# All combinations of components, and their log weights at θ.
+_kink_combos(mix) = vec(collect(Iterators.product((1:m[3] for m in mix)...)))
+function _kink_logweights(dm::DataModel, info::REBatchInfo, θ::ComponentArray, cache::_LLCache, mix)
+    dists = _batch_re_dists(dm, info, _symmetrize_psd_params(θ, get_fixed(get_model(dm))), cache)
+    lw = [first.(_kink_parts(getproperty(only(dists[ri]), re))) for (ri, re, _) in mix]
+    return eltype(θ)[sum(lw[k][c[k]] for k in eachindex(c)) for c in _kink_combos(mix)]
+end
+
+# Distribution builder that returns component `part[k]` of the random effect `names[k]`.
+struct _KinkPartBuilder{B, N}
+    f::B
+    names::NTuple{N, Symbol}
+    part::NTuple{N, Int}
+end
+function (b::_KinkPartBuilder)(args...)
+    d = b.f(args...)
+    return merge(d, NamedTuple{b.names}(map((n, k) -> _kink_parts(getproperty(d, n))[k][2], b.names, b.part)))
+end
+
+function _kink_part_dm(dm::DataModel, mix, part)
+    m = get_model(dm)
+    re = get_random(m)
+    f = _KinkPartBuilder(create_random_effect_distribution(re), Tuple(x[2] for x in mix), part)
+    random = RandomBundle(RandomEffects(re.meta, RandomEffectsBuilders(f, re.builders.logpdf)))
+    p = getfield(dm, :payload)
+    return DataModel(
+        _DataModelPayload(
+            Model(m.fixed, random, m.covariates, m.de, m.helpers, m.formulas, m.source),
+            p.pairing, p.config, p.row_groups, p.re_group_info, p.id_hashes
+        ), dm.df, dm.individuals, dm.id_index, dm.weights, dm.likelihood_weights,
+        dm.closed_form_plan, dm.state_layout
+    )
+end
+
+# Eval cache with the mode of one component, solved from the better of the prior center and b.
+function _kink_part_mode(dm::DataModel, info::REBatchInfo, θ::ComponentArray, const_cache, cache, b)
+    ebe = _init_laplace_eval_cache(1, Float64)
+    ebe.edge = true
+    (b === nothing || length(b) != get_n_b(info)) ||
+        _laplace_store_bstar!(ebe, 1, Float64[_laplace_value(x) for x in b])
+    _laplace_compute_bstar_batch!(
+        ebe, 1, dm, info, _laplace_floatize(θ), const_cache, cache; edge = true,
+        _ghq_inner_kwargs(GHQuadrature(), dm)...
+    )
+    return ebe
+end
+
+# f(dm of the component, its eval cache) for every combination of components.
+function _kink_foreach_part(f::F, dm, info, θ, const_cache, cache, b, mix) where {F}
+    return map(_kink_combos(mix)) do part
+        dmc = _kink_part_dm(dm, mix, part)
+        f(dmc, _kink_part_mode(dmc, info, θ, const_cache, cache, b))
+    end
+end
+
+_kink_hess_options(h::LaplaceHessianOptions) = h
+_kink_hess_options(h) = LaplaceHessianOptions(
+    Float64(h.jitter), h.max_tries, 10.0, h.adaptive, Float64(h.scale_factor), true, false, 8
+)
+
+# v with the partials of an outer ForwardDiff pass over θ taken from its gradient g: the value
+# terms are evaluated at a mode that is constant for that pass.
+_kink_value_partials(v, g, θ) = v
+_kink_value_partials(v::ForwardDiff.Dual, g, θ::ComponentArray{<:ForwardDiff.Dual}) =
+    isfinite(v) ? ForwardDiff.value(v) + dot(g, θ .- ForwardDiff.value.(θ)) : v
+
+# The Laplace or FOCEI term of the batch, as `_laplace_obj_term` (`grad`: `_laplace_grad_term`).
+# A component without a valid expansion makes the batch infeasible. The value is returned in
+# `logf`, so `logdet` cancels the constant the callers add.
+function _kink_mixture_term(
+        dm::DataModel, info::REBatchInfo, θ::ComponentArray, b, const_cache, cache, mix;
+        hessian, hmode, grad::Bool
+    )
+    hess = _kink_hess_options(hessian)
+    c0 = get_n_b(info) * log(2π) / 2
+    rs = _kink_foreach_part(dm, info, θ, const_cache, cache, b, mix) do dmc, ebe
+        bc = ebe.bstar_cache.b_star[1]
+        r = grad ? _laplace_grad_term(
+                dmc, info, θ, bc, const_cache, cache, ebe, 1, nothing;
+                hessian = hess, rng = _default_rng(), hmode = hmode, use_cache = false
+            ) : _laplace_obj_term(
+                dmc, info, θ, bc, const_cache, cache, ebe, 1, nothing, nothing;
+                hessian = hess, hmode = hmode, use_cache = false
+            )
+        v = r.logf + c0 - r.logdet / 2
+        grad ? (v = _kink_value_partials(v, r.grad, θ), g = collect(r.grad)) : (v = v, g = nothing)
+    end
+    infT = convert(eltype(θ), Inf)
+    if !all(r -> isfinite(r.v), rs)
+        bad = (logf = -infT, logdet = infT)
+        return grad ? merge(bad, (; grad = ComponentArray(zeros(length(θ)), getaxes(θ)))) : bad
+    end
+    v = _kink_logweights(dm, info, θ, cache, mix) .+ [r.v for r in rs]
+    V = _edge_lse(v)
+    out = (logf = V - c0, logdet = zero(infT))
+    grad || return out
+    lw(t) = _kink_logweights(dm, info, t, cache, mix)
+    cfg = ForwardDiff.JacobianConfig(lw, θ, ForwardDiff.Chunk(θ), _nl_tag(_TagLogfTheta(), θ))
+    J = ForwardDiff.jacobian(lw, θ, cfg, Val(false))
+    p = exp.(v .- V)
+    g = transpose(J) * p .+ sum(p[k] .* rs[k].g for k in eachindex(p))
+    return merge(out, (; grad = ComponentArray(g, getaxes(θ))))
 end

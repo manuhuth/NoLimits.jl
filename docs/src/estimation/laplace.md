@@ -353,8 +353,11 @@ error above 0.1. Smaller errors are not reported but add up as well: a `Weibull`
 whose scale collapses is overestimated by up to 0.07 per level, most at a shape of 2. The
 objective, the estimates and the convergence flag are not changed by this check. After this
 warning, the objective, likelihood ratios and AIC should not be used, and the model should be
-refitted with [`GHQuadrature`](ghquadrature.md) at its default `level = :auto`, which refines
-the rule until the value is stable; low fixed levels are inaccurate there, too.
+refitted with [`GHQuadrature`](ghquadrature.md). With one random effect per batch, its default
+`level = :auto` refines the rule until the value changes by less than 0.01 or the limit on the
+refinements is reached. With several random effects per batch, `:auto` keeps its starting level
+(3 or 5), which is inaccurate there, like other low levels: pass an integer `level` and increase
+it until the objective is stable.
 [`get_marginal_likelihood`](@ref) gives the value at the `Laplace` or `FOCEI` estimate.
 
 If the constrained mode is not found, the standard formula is used for that level, a warning
@@ -389,19 +392,32 @@ expansion of each branch of the log density over its own half-line.
 - The value is the exact marginal, for any scale, when the rest of the log joint density is
   quadratic in the random effects and at most two coordinates of the batch contribute. It is
   continuous when a mode moves onto or off the kink.
-- The inner solve holds a coordinate at μ when its mode is within `1e-6` (relative to
-  `max(1, |μ|)`) of μ and this does not lower the log joint density. In the outer gradient,
-  a held coordinate moves with μ; the other coordinates move by the implicit function
-  theorem restricted to them.
+- The value is not accurate for three or more correlated contributing coordinates, for
+  example the individuals nested in a site: the sum of one-dimensional terms was between 0.1
+  and 11 too low per site in tests with 3 to 12 individuals. The sum of the differences
+  between the exact two-dimensional terms of all pairs of coordinates and their
+  one-dimensional terms serves as an error estimate. When it exceeds 0.01, the fit warns and is
+  marked as not converged. [`GHQuadrature`](ghquadrature.md) takes the correlation into
+  account.
+- With Laplace random effects on two nested levels `P` is singular, because their log
+  densities have no curvature. The objective is `-Inf` and a warning names the random
+  effects.
+- The inner solve holds a coordinate at μ while the slopes on the two sides of μ have
+  opposite signs, and releases it otherwise. In the outer gradient, a held coordinate moves
+  with μ; the other coordinates move by the implicit function theorem restricted to them.
 - After a fit with modes held at the kink, an `@info` message gives the number of batches
   concerned; the fit is not marked as not converged for this reason.
 - `truncated(Distributions.Laplace(μ, s), l, u)` with μ between `l` and `u` is treated in
   the same way: the pieces are `[l, μ]` and `[μ, u]`. A mode can be held at μ or on a
   truncation point, in which case the slope on that edge enters both pieces.
-- The density of a `MixtureModel` random effect with a `Distributions.Laplace` component has
-  the same kind of kink, but the integral is not split there. When a mode is at such a kink, or so close that the kink changes the value of the
-  batch by more than 0.01, the fit warns and is marked as not converged. `SAEM`, `MCEM` and
-  `MCMC` do not use this approximation.
+- A `MixtureModel` random effect with a `Distributions.Laplace` component, and a truncation or
+  affine map of it, is integrated by component: the marginal likelihood of the batch is the
+  weighted sum of those of its components, each expanded at its own mode. This needs one
+  level of the random effect in the batch that is not fixed by `constants_re`, and at most 64
+  combinations of components. In other batches the integral is not split: when a mode is at
+  such a kink, or so close that the kink changes the value of the batch by more than 0.01,
+  the fit warns and is marked as not converged. `SAEM`, `MCEM` and `MCMC` do not use this
+  approximation.
 
 ## Fixing Known Random-Effect Levels (`constants_re`)
 

@@ -550,6 +550,12 @@ end
 A diagonal positive-definite matrix parameter block, stored as a vector of the
 diagonal entries. Useful for diagonal covariance matrices.
 
+In the model blocks the value is the **vector** of diagonal entries, not a matrix. Wrap it
+where a covariance matrix is expected: `MvNormal(μ, Diagonal(Ω))`. The bare form
+`MvNormal(μ, Ω)` uses the entries as standard deviations, and `@Model` warns about it;
+`MvNormal(μ, Diagonal(Ω .^ 2))` is the explicit spelling of that model. The warning does
+not cover a value that reaches the distribution through a helper function or an expression.
+
 All diagonal entries must be strictly positive. They are stored and optimized on the
 log scale.
 

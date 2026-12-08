@@ -3752,6 +3752,10 @@ function _quadrature_batch_ll(
         level, jitter, mc_integrator, fallback, rng
     )
     iszero(_batch_weight(dm, get_inds(info))) && return 0.0
+    if mc_integrator === nothing && _kink_mixture(dm, info, θu_re, const_cache, ll_cache) !== nothing
+        return _batch_weight(dm, get_inds(info)) *
+            _ghq_batch_ll(dm, info, θu_re, const_cache, ll_cache, level, bstars[bi])
+    end
     if get_n_b(info) == 0
         s = 0.0
         empty_b = Float64[]

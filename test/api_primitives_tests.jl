@@ -245,9 +245,12 @@ end
         @test (@inferred ghq_marginal(ctx, θ; level = 2)) === NoLimits.ghq_marginal(dm, θ; level = 2)
         # the gradient's axes depend on `free_names`, so only the value and the data are concrete
         dr = NoLimits.sample_random_effect_draws(dm, θ; n_samples = 5, rng = Random.MersenneTwister(4))
-        q_value(part) = NoLimits.mcem_q_objective_and_gradient(dm, θ, dr; part)[1]
-        @test (@inferred q_value(:q1)) isa Float64
-        @test (@inferred q_value(:q2)) isa Float64
+        q_data(args...; kw...) = (r = NoLimits.mcem_q_objective_and_gradient(dm, θ, args...; kw...); (r[1], getfield(r[2], :data)))
+        for part in (:q1, :q2), scale in (:transformed, :untransformed), d in (dr, convert(Vector{NoLimits.RandomEffectPosteriorSample}, dr))
+            @test (@inferred q_data(d; part, scale)) isa Tuple{Float64, Vector{Float64}}
+            @test (@inferred q_data(d, 1; part, scale, free_names = [:ω])) isa Tuple{Float64, Vector{Float64}}
+        end
+        @test isempty((@inferred q_data(dr; free_names = Symbol[]))[2])
         # ∇²_b: pure cover -> bit-identical, symmetric
         H = NoLimits.complete_data_loglikelihood_hessian(
             dm, batch, θ, b; const_cache = cc, cache = cache

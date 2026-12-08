@@ -141,6 +141,7 @@ end
     )
     params = NoLimits.get_params(res; scale = :untransformed)
     @test abs(params.a - 1.0) < 1.5
+    fx_check_scale_step(dm, :Ω, :mvnormal)
 end
 
 @testset "AdaptiveNoLimitsMH MvLogNormal and MvLogitNormal RE (d=2)" begin
@@ -463,16 +464,74 @@ end
     dm = DataModel(fx_re_model(), df; primary_id = :ID, time_col = :t)
     θ0 = copy(NoLimits.get_θ0_untransformed(NoLimits.get_fixed(NoLimits.get_model(dm))))
     θ0.a, θ0.ω, θ0.σ = 0.8, 0.6, 0.3
-    err = map(1:8) do s
-        res = fit_model(
-            dm, SAEM(; progress = false, louis = false);
-            rng = Xoshiro(s), theta_0_untransformed = θ0
-        )
-        log(NoLimits.get_params(res; scale = :untransformed).ω / ω̂) / 0.36
+    function rmse(ω0)
+        θ0.ω = ω0
+        err = map(1:8) do s
+            res = fit_model(
+                dm, SAEM(; progress = false, louis = false);
+                rng = Xoshiro(s), theta_0_untransformed = θ0
+            )
+            log(NoLimits.get_params(res; scale = :untransformed).ω / ω̂) / 0.36
+        end
+        return sqrt(mean(abs2, err))
     end
-    @test sqrt(mean(abs2, err)) < 1.2     # several SE with step size 1
+    @test rmse(0.6) < 1.2     # several SE with step size 1
+    @test rmse(0.1) < 1.2     # about 2 SE without the scale step
     # from 1000 draws per iteration on, the step is not limited
     @test NoLimits._saem_re_stats_gamma_cap.((50, 400, 1000, 5000)) == (0.3, 0.4, 1.0, 1.0)
+end
+
+@testset "SAEM scale step of the random effects (#613)" begin
+    # ML estimate ω = 0: the individual means vary less than σ̂²/2
+    n = 100
+    z = quantile.(Normal(), ((1:n) .- 0.5) ./ n)
+    m = 1 .+ 0.4 .* z ./ std(z; corrected = false)
+    df = DataFrame(
+        ID = repeat(1:n, inner = 2), t = repeat([0.0, 1.0], n),
+        y = vec([mi + s * 0.6 / sqrt(2) for s in (1, -1), mi in m])
+    )
+    dm = DataModel(fx_re_model(), df; primary_id = :ID, time_col = :t)
+    res = fit_model(dm, SAEM(; progress = false, louis = false); rng = Xoshiro(1))
+    @test NoLimits.get_params(res; scale = :untransformed).ω < 0.1
+
+    fx_check_scale_step(dm, :ω, :normal)
+end
+
+@testset "SAEM convergence check at the estimate (#614)" begin
+    dm = _mh_scalar_dm(MersenneTwister(5); n_id = 100, inner = 3)
+    Y = reshape(dm.df.y, 3, :)
+    ȳ = vec(mean(Y; dims = 1))
+    W = sum(abs2, Y .- ȳ')
+    nll(x) = (s2 = exp(2x[2]); v = exp(2x[3]) + s2 / 3; 0.5 * (200 * log(s2) + W / s2 + 100 * log(v) + sum(abs2, ȳ .- x[1]) / v))
+    FD = NoLimits.ForwardDiff
+    ml = [mean(ȳ), log(0.3), log(0.5)]
+    for _ in 1:20
+        ml -= FD.hessian(nll, ml) \ FD.gradient(nll, ml)
+    end
+    # γ = 0 keeps θ at its start value, where the check is compared with the exact Newton step
+    function check(x)
+        θ0 = copy(NoLimits.get_θ0_untransformed(NoLimits.get_fixed(NoLimits.get_model(dm))))
+        θ0.a, θ0.σ, θ0.ω = x[1], exp(x[2]), exp(x[3])
+        res = fit_model(
+            dm, SAEM(; maxiters = 5, sa_schedule = :custom, sa_schedule_fn = (i, _) -> 0.0, louis_draws = 4000, progress = false);
+            rng = Xoshiro(2), theta_0_untransformed = θ0
+        )
+        V = inv(FD.hessian(nll, x))
+        return res, abs.(V * FD.gradient(nll, x)) ./ sqrt.(diag(V))
+    end
+    res, _ = check(ml)
+    @test NoLimits.get_converged(res)
+    @test maximum(NoLimits.get_notes(res).score_check.distance) < 0.2
+    res, exact = check(ml .+ [0.0, 0.0, -0.3])
+    @test !NoLimits.get_converged(res)
+    @test NoLimits.get_notes(res).score_check.distance ≈ exact atol = 0.5
+    @test maximum(exact) > 2
+
+    f = NoLimits._saem_score_converged
+    sc(d, m) = (; distance = [0.1, d], mc_sd = [0.1, m])
+    @test f(true, nothing) && !f(false, nothing)
+    @test f(false, sc(0.7, 0.2)) && !f(false, sc(0.7, 0.6)) && !f(false, sc(0.8, 0.2))
+    @test f(true, sc(0.8, 0.2)) && !f(true, sc(1.0, 0.2)) && f(true, sc(1.5, 0.6))
 end
 
 @testset "SaemixMH Normal RE recovery" begin
@@ -845,14 +904,15 @@ end
     end
     @test sort(reduce(vcat, b0s)) == collect(0.5:0.5:3.0)
 
-    # Through fit_model: with a still chain, the first M-step (γ = 1) sets ω² = mean(b0²).
+    # Through fit_model: with a still chain, the first M-step (γ = 1) sets ω² = mean(b0²), up
+    # to the scale step (#613).
     for method in (
             SAEM(louis_draws = 50, sampler = still, maxiters = 2, sa_burnin_iters = 0, progress = false),
             MCEM(sampler = still, maxiters = 1, progress = false),
         )
         res = fit_model(dm, method; re_0 = re0, rng = MersenneTwister(1))
         ω = NoLimits.get_params(res; scale = :untransformed).ω
-        method isa SAEM && @test ω ≈ sqrt(sum(abs2, 0.5:0.5:3.0) / 6) rtol = 1.0e-3
+        method isa SAEM && @test ω ≈ sqrt(sum(abs2, 0.5:0.5:3.0) / 6) rtol = 0.1
         method isa MCEM && @test ω > 1.0   # prior start ω = 0.4 would stay well below
     end
 

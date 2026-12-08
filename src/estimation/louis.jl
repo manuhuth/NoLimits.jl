@@ -344,17 +344,19 @@ function _louis_mode(label::AbstractString, louis, louis_draws::Int)
 end
 
 # A_segments: the K replicate informations of the batch means; se_mc / se_mc_rel: Monte
-# Carlo sd of the SEs sqrt(diag(A⁻¹)) and its ratio to them (nothing when not estimated).
+# Carlo sd of the SEs sqrt(diag(A⁻¹)) and its ratio to them (nothing when not estimated);
+# curvature: see _louis_curvature (nothing when not computed).
 function _louis_note(A, B, coords, n, status::Symbol; A_segments = nothing)
     mc = _louis_se_mc(A, A_segments)
     return (;
         A = A, B = B, coords = coords, n = n, status = status, A_segments = A_segments,
         se_mc = mc === nothing ? nothing : mc.se_mc, se_mc_rel = mc === nothing ? nothing : mc.se_mc_rel,
+        curvature = nothing,
     )
 end
 _louis_note(status::Symbol) = (;
     A = nothing, B = nothing, coords = nothing, n = 0, status = status,
-    A_segments = nothing, se_mc = nothing, se_mc_rel = nothing,
+    A_segments = nothing, se_mc = nothing, se_mc_rel = nothing, curvature = nothing,
 )
 
 # Monte Carlo error of the SEs sqrt(diag(V)), V = A⁻¹, by batch means: the draws of every
@@ -371,14 +373,106 @@ function _louis_se_mc(A, Aseg)
     z = [dot(view(V, :, k), view(Aseg, :, :, j), view(V, :, k)) for j in 1:K, k in axes(V, 2)]
     all(isfinite, z) || return nothing
     sdV = vec(std(z; dims = 1)) ./ sqrt(K)
-    return (; se_mc = sdV ./ (2 .* sqrt.(diag(V))), se_mc_rel = sdV ./ (2 .* diag(V)))
+    return (; V = V, se_mc = sdV ./ (2 .* sqrt.(diag(V))), se_mc_rel = sdV ./ (2 .* diag(V)))
 end
 
 # Segments of the batch means for the Monte Carlo error (one replicate information each).
 const _LOUIS_MC_SEGMENTS = 10
 
-# compute_uq warns above this relative Monte Carlo error of a Louis SE.
+# Above this relative Monte Carlo error of a Louis SE, compute_uq falls back to the marginal
+# Hessian, or keeps the Louis information with a warning when that is not positive definite.
 const _LOUIS_MC_RTOL = 0.1
+
+# The error estimate uses the same draws as the SEs: draws that miss the tails make both too
+# small (#584). SEs with an estimated error above _LOUIS_CHECK_RTOL are therefore compared
+# with the Laplace curvature; compute_uq rejects a relative difference above
+# _LOUIS_CURVATURE_TOL.
+const _LOUIS_CHECK_RTOL = 0.05
+const _LOUIS_CURVATURE_TOL = 0.15
+
+# Hessian of penalty + extra_objective in x, which compute_uq adds to the Louis information.
+_louis_offset(θu_of, x, penalty, extra) = ForwardDiff.hessian(x) do z
+    θu = θu_of(z)
+    (isempty(keys(penalty)) ? zero(eltype(z)) : _penalty_value(θu, penalty)) +
+        (extra === nothing ? zero(eltype(z)) : extra(θu))
+end
+
+# Unit-SE directions d_k = V e_k / sqrt(V_kk) of the coordinates ks.
+_louis_directions(V, ks) = V[:, ks] ./ sqrt.(diag(V)[ks])'
+
+# Solver tolerances of the second difference: at the default ones the solver error of the
+# objective is as large as the difference itself.
+function _louis_ode_kwargs(dm::DataModel, ode_kwargs)
+    model = get_model(dm)
+    model.de.de === nothing && return ode_kwargs
+    kw = merge(model.de.solver.kwargs, ode_kwargs)
+    tol(k) = haskey(kw, k) ? min.(kw[k], 1.0e-8) : 1.0e-8
+    return merge(ode_kwargs, (; abstol = tol(:abstol), reltol = tol(:reltol)))
+end
+
+# Adds curvature = (; k, D, q) to the note of a fit whose SEs pass _LOUIS_MC_RTOL: for each
+# coordinate k above _LOUIS_CHECK_RTOL, q = d_kᵀ H d_k with H the Laplace marginal Hessian, from
+# a second difference along d_k. q = 1 when Louis and Laplace agree along d_k. Coordinates and
+# matrix are those that compute_uq inverts.
+function _louis_curvature(
+        note, dm::DataModel, θmap::_LouisThetaMap, x::Vector{Float64};
+        constants_re, penalty, extra_objective, ode_args, ode_kwargs, serialization
+    )
+    (note.status === :ok && note.A_segments !== nothing && !_has_likelihood_weights(dm)) || return note
+    act = findall(_active_mask_for_free(get_fixed(get_model(dm)), θmap.free_names))
+    isempty(act) && return note
+    function θu_of(xa)
+        xf = eltype(xa).(x)
+        xf[act] .= xa
+        return θmap(xf)
+    end
+    # a failed check must not lose the fit
+    return try
+        with_logger(NullLogger()) do
+            A0, xa = note.A[act, act], x[act]
+            A = isempty(keys(penalty)) && extra_objective === nothing ? A0 :
+                A0 .+ _louis_offset(θu_of, xa, penalty, extra_objective)
+            mc = _louis_se_mc(A, note.A_segments[act, act, :] .+ (A .- A0))
+            (mc === nothing || maximum(mc.se_mc_rel) > _LOUIS_MC_RTOL) && return note
+            ks = findall(>(_LOUIS_CHECK_RTOL), mc.se_mc_rel)
+            isempty(ks) && return note
+            D = _louis_directions(mc.V, ks)
+            _, infos, const_cache = _build_re_chart_batch_infos(dm, constants_re)
+            ll_cache = _build_ll_cache_uq(dm, ode_args, _louis_ode_kwargs(dm, ode_kwargs), serialization)
+            ebe_cache = _init_laplace_eval_cache(length(infos), Float64)
+            lap = Laplace()
+            obj(z) = _laplace_objective_only(
+                dm, infos, θu_of(z), const_cache, ll_cache, ebe_cache;
+                inner = lap.inner, hessian = lap.hessian, cache_opts = LaplaceCacheOptions(0.0),
+                multistart = lap.multistart, rng = Random.Xoshiro(0), serialization = serialization
+            )
+            h = 0.1
+            f0 = obj(xa)
+            # the Laplace value is no reference at a kink that it does not split accurately (#618)
+            _re_kink_count(
+                dm, infos, θu_of(xa), ebe_cache.bstar_cache.b_star, const_cache, ll_cache; ghq = false
+            )[2] > 0 && return note
+            q = map(eachcol(D)) do d
+                d2 = (obj(xa .+ h .* d) - 2 * f0 + obj(xa .- h .* d)) / h^2
+                d2 + dot(d, A .- A0, d)
+            end
+            merge(note, (; curvature = (; k = ks, D = D, q = q)))
+        end
+    catch e
+        e isa InterruptException && rethrow()
+        note
+    end
+end
+
+# Coordinates whose Louis SE the stored Laplace curvature contradicts. Skipped when V is not the
+# matrix the fit checked (another penalty in compute_uq) and for fits saved without it.
+function _louis_curvature_rejects(lou, V)
+    cur = hasproperty(lou, :curvature) ? lou.curvature : nothing
+    (cur === nothing || size(cur.D, 1) != size(V, 1)) && return Int[]
+    isapprox(_louis_directions(V, cur.k), cur.D; rtol = 1.0e-6) || return Int[]
+    tol = _LOUIS_CURVATURE_TOL
+    return [k for (k, q) in zip(cur.k, cur.q) if isfinite(q) && !((1 - tol)^2 <= q <= (1 + tol)^2)]
+end
 
 # Fewest averaged SAEM iterations for the Louis information; below it compute_uq falls
 # back to the FOCEI/Laplace marginal Hessian.

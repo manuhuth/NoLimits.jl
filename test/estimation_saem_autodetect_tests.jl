@@ -342,7 +342,7 @@ end
     # known mean [0, 0]: Ω is the second moment about it, not the centered covariance (#421)
     @test auto_cfg.re_mean_offsets == (; η = true)
 
-    # One frozen SAEM step from re_0: Ω = second moment of the given η. Value columns are
+    # One SAEM M-step from frozen re_0: Ω = second moment of the given η. Value columns are
     # matched by name, and an all-closed-form fit stays Float64 (#421).
     dm = DataModel(model, df; primary_id = :ID, time_col = :t)
     E = [0.4, -0.2]
@@ -354,11 +354,24 @@ end
         progress = false, sa_anneal_alpha = 0.0
     )
     S2 = [sum(E .^ 2) sum(E .* F); sum(E .* F) sum(F .^ 2)] ./ 2
+    # the developer API gives the same M-step without the scale step (#591, #613)
+    draws = map(NoLimits.build_re_batch_infos(dm, NamedTuple())[2]) do b
+        i = only(NoLimits.get_batch_individuals(b))
+        NoLimits.RandomEffectPosteriorSample([E[i]; F[i];;], nothing, nothing, :mcmc)
+    end
+    θ0 = NoLimits.get_θ0_untransformed(NoLimits.get_fixed(model))
+    upd, _ = NoLimits.saem_closed_form_mstep(dm, NoLimits.saem_sufficient_statistics(dm, θ0, draws), nothing, θ0, 1.0)
+    @test upd.Ω ≈ S2 rtol = 1.0e-6
     for re0 in ((η = DataFrame(ID = [:A, :B], η_1 = E, η_2 = F),), (η = DataFrame(ID = [:A, :B], η_2 = F, η_1 = E),))
         r = fit_model(dm, m1; re_0 = re0, store_eb_modes = false)
         Ω = NoLimits.get_params(r; scale = :untransformed).Ω
         @test eltype(Ω) == Float64
-        @test Matrix(Ω) ≈ S2 rtol = 1.0e-6
+        # the scale step (#613) then multiplies the row and column of η[1], the only
+        # component in the outcome
+        α = sqrt(Ω[1, 1] / S2[1, 1])
+        @test 0.6 < α < 1.7
+        @test Matrix(Ω) ≈ upd.Ω .* ([α, 1] * [α, 1]') rtol = 1.0e-6
+        @test NoLimits.get_params(r; scale = :untransformed).σ ≈ upd.σ rtol = 1.0e-10
     end
     @test_throws ErrorException fit_model(
         dm, m1; re_0 = (η = DataFrame(ID = [:A, :B], u = E, v = F),), store_eb_modes = false
@@ -449,6 +462,10 @@ end
     @test cfg_lit.re_cov_params == (; η = :Ω)
     # known mean [0, 0]: Ω is the second moment of the ALR coordinates about it
     @test cfg_lit.re_mean_offsets == (; η = true)
+    # importance-weighted draws (#591)
+    for m in (model_ln, model_lit)
+        @test fx_weighted_stats_agree(DataModel(m, df; primary_id = :ID, time_col = :t); re = (:η,), outcome = (:y,))
+    end
 end
 
 @testset "SAEM auto-detect: supported RE still detected when another RE family is unsupported" begin
@@ -525,7 +542,8 @@ end
     @test NoLimits._saem_parse_re_gaussian_mapping(:(Normal(x, τ)), Set([:τ])).mean_offset
 
     # MvNormal(μ, v) with a vector v reads v as sds: no closed-form variance update.
-    model_dv = @Model begin
+    # The bare RealDiagonalMatrix gives one build warning (#502).
+    model_dv = @test_logs (:warn, r"RealDiagonalMatrix parameter Ω .* MvNormal .*standard deviations.*Diagonal\(Ω\).*Diagonal\(Ω \.\^ 2\)") @Model begin
         @covariates begin
             t = Covariate()
         end
@@ -542,6 +560,82 @@ end
     end
     cfg_dv = _auto_cfg(model_dv, df)
     @test cfg_dv.re_cov_params == NamedTuple()
+
+    # An explicit re_cov_params wrote variances into the sd slot (#502).
+    dm_dv = DataModel(model_dv, df; primary_id = :ID, time_col = :t)
+    opts = NoLimits.SAEM(; builtin_stats = :closed_form, re_cov_params = (; η = :Ω)).saem
+    cfg = @test_logs (:warn, r"re_cov_params.η = :Ω does not hold the variances") match_mode = :any NoLimits._saem_resolve_closed_form_config(dm_dv, opts)
+    @test cfg.re_cov_params == NamedTuple()
+
+    # Both explicit spellings build without a warning; the start value 1 is ambiguous.
+    for (dist, target) in ((:(Diagonal(Ω)), (; η = :Ω)), (:(Diagonal(Ω .^ 2)), NamedTuple()))
+        ext = @test_logs @eval @Model $model_dv begin
+            @fixedEffects begin
+                Ω = RealDiagonalMatrix([1.0, 1.0])
+            end
+            @randomEffects begin
+                η = RandomEffect(MvNormal([0.0, 0.0], $dist); column = :ID)
+            end
+        end
+        dm_ext = DataModel(ext, df; primary_id = :ID, time_col = :t)
+        cfg = NoLimits._saem_resolve_closed_form_config(dm_ext, opts)
+        @test cfg.re_cov_params == target
+        # the scale step (#613) squares its factors for variances and leaves the sds alone
+        θ0 = NoLimits.get_θ0_untransformed(NoLimits.get_fixed(ext))
+        @test length(NoLimits._saem_scale_terms(dm_ext, θ0, cfg.re_cov_params, cfg.re_family_map, (;), (;))) == length(target)
+        isempty(target) || fx_check_scale_step(dm_ext, :Ω, :mvnormal)
+    end
+
+    # The scalar, matrix, exponential and mean targets need the same check: the update wrote a
+    # standard deviation into the variance v (#621). Entries: distribution, cov and mean target, kept.
+    for (dist, cov, mean, kept) in (
+            (:(Normal(m, v)), :v, :m, true),
+            (:(Normal(m, sqrt(v))), :v, nothing, false),
+            (:(Normal(0.0, v * x)), :v, nothing, false),
+            (:(Normal(exp(m), v)), :v, :m, false),
+            (:(Normal(m + x, v)), :v, :m, false),
+            (:(LogNormal(m, v)), :v, :m, true),
+            (:(LogNormal(m, sqrt(v))), :v, nothing, false),
+            (:(Exponential(v)), :v, nothing, true),
+            (:(Exponential(1 / v)), :v, nothing, false),
+            (:(MvNormal([m, 0.0], V)), :V, nothing, true),
+            (:(MvNormal([m, 0.0], Symmetric(V * V))), :V, nothing, false),
+            (:(MvNormal([0.0, 0.0], v * I(2))), :v, nothing, false),
+            (:(MvNormal([0.0, 0.0], Diagonal([v, v]))), (:v, :v), nothing, false),
+        )
+        ext = @eval @Model $model_dv begin
+            @covariates begin
+                x = ConstantCovariate(constant_on = :ID)
+            end
+            @fixedEffects begin
+                m = RealNumber(0.0)
+                v = RealNumber(1.0, scale = :log)
+                V = RealPSDMatrix([1.0 0.0; 0.0 1.0], scale = :cholesky)
+            end
+            @randomEffects begin
+                η = RandomEffect($dist; column = :ID)
+            end
+            @formulas begin
+                y ~ Normal(η[1] + Ω[1], σ)
+            end
+        end
+        dm_ext = DataModel(ext, df; primary_id = :ID, time_col = :t)
+        covs, means = (; η = cov), mean === nothing ? (;) : (; η = mean)
+        kw = (; builtin_stats = :closed_form, re_cov_params = covs, re_mean_params = means)
+        for (label, o) in (("SAEM", NoLimits.SAEM(; kw...).saem), ("MCEM", NoLimits._mcem_saem_opts(NoLimits.MCEM(; kw...))))
+            logs, cfg = Test.collect_test_logs() do
+                NoLimits._saem_resolve_closed_form_config(dm_ext, o; label = label)
+            end
+            @test any(l -> occursin(Regex("^$label: re_(cov|mean)_params.η = .* does not hold the"), l.message), logs) == !kept
+            @test cfg.re_cov_params == (kept ? covs : (;)) && cfg.re_mean_params == (kept ? means : (;))
+            θ0 = NoLimits.get_θ0_untransformed(NoLimits.get_fixed(ext))
+            kept || @test isempty(NoLimits._saem_scale_terms(dm_ext, θ0, cfg.re_cov_params, cfg.re_family_map, (;), (;)))
+        end
+        dist == :(Normal(m + x, v)) || continue
+        # :auto subtracts the detected offset x before the update, so both targets stay
+        cfg = NoLimits._saem_resolve_closed_form_config(dm_ext, NoLimits.SAEM(; kw..., builtin_stats = :auto).saem)
+        @test cfg.re_cov_params == covs && cfg.re_mean_params == means && haskey(cfg.re_mean_offsets, :η)
+    end
 end
 
 @testset "SAEM auto-detect: partial outcome mapping keeps only direct-symbol targets" begin

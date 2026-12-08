@@ -84,13 +84,17 @@ const _NLTag = Union{
 @inline ForwardDiff.:≺(a::Type{ForwardDiff.Tag{F1, V1}}, b::Type{ForwardDiff.Tag{F2, V2}}) where {F1 <: _NLTag, V1, F2 <: _NLTag, V2} =
     _nl_prec(a, b)
 
-@inline _logfb_tag(f::_LaplaceLogfBatch, b) = _nl_tag(_TagLogfB(), b, f.θ)
-@inline _logfb_grad_cfg(f::_LaplaceLogfBatch, b) =
+# f: `_LaplaceLogfBatch`, or another function of b that replaces it in the split quadrature rule
+@inline _logfb_ctx(f) = f.θ
+@inline _logfb_tag(f, b) = _nl_tag(_TagLogfB(), b, _logfb_ctx(f))
+@inline _logfb_grad_cfg(f, b) =
     ForwardDiff.GradientConfig(f, b, ForwardDiff.Chunk(b), _logfb_tag(f, b))
-@inline _logfb_hess_cfg(f::_LaplaceLogfBatch, b) =
+@inline _logfb_hess_cfg(f, b) =
     ForwardDiff.HessianConfig(f, b, ForwardDiff.Chunk(b), _logfb_tag(f, b))
-@inline _logfb_hess_cfg(f::_LaplaceLogfBatch, res, b) =
+@inline _logfb_hess_cfg(f, res, b) =
     ForwardDiff.HessianConfig(f, res, b, ForwardDiff.Chunk(b), _logfb_tag(f, b))
+_logfb_gradient(f, b) = ForwardDiff.gradient(f, b, _logfb_grad_cfg(f, b), Val(false))
+_logfb_hessian(f, b) = ForwardDiff.hessian(f, b, _logfb_hess_cfg(f, b), Val(false))
 
 struct _LaplaceLogfBatchParam{DM, INFO, CC, CA}
     dm::DM
@@ -3667,6 +3671,11 @@ function _laplace_grad_term(
         pool; hessian::LaplaceHessianOptions, rng::AbstractRNG, hmode::_HessMode,
         use_cache::Bool
     )
+    # mixtures with a kinked component (laplace_kink.jl)
+    mix = _kink_mixture(dm, info, θ, const_cache, cache)
+    mix === nothing || return _kink_mixture_term(
+        dm, info, θ, b, const_cache, cache, mix; hessian = hessian, hmode = hmode, grad = true
+    )
     # one-sided term near a support edge of a bounded random effect (laplace_edge.jl)
     if ebe_cache.edge
         res = _edge_grad_batch(
@@ -3713,6 +3722,10 @@ function _laplace_obj_term(
         dm::DataModel, info::REBatchInfo, θ::ComponentArray, b,
         const_cache::REConstantsCache, cache::_LLCache, ebe_cache::_LaplaceCache, bi::Int,
         pool, ad_cache; hessian::LaplaceHessianOptions, hmode::_HessMode, use_cache::Bool
+    )
+    mix = _kink_mixture(dm, info, θ, const_cache, cache)
+    mix === nothing || return _kink_mixture_term(
+        dm, info, θ, b, const_cache, cache, mix; hessian = hessian, hmode = hmode, grad = false
     )
     # one-sided term near a support edge of a bounded random effect (laplace_edge.jl)
     if ebe_cache.edge
@@ -4211,14 +4224,12 @@ function _laplace_accepted_multistart_batch!(
         sol === nothing && continue
         b_new = collect(Float64, sol.u)
         f = logf(b_new)
-        # a run that ends at a support edge is held there, as in the inner solve (#525)
-        if ebounds !== nothing && isfinite(f)
-            pinned = _edge_pin_solved(
-                cache, bi, dm, info, θ_val, const_cache, ll_cache, tctx, ebounds, b_new, f,
-                inner.grad_tol
-            )
-            pinned === nothing || ((b_new, f) = (pinned.b, pinned.logf))
-        end
+        # a run that ends at a support edge or a kink is held there, as in the inner solve (#525)
+        pinned = _edge_kink_finish(
+            cache, bi, dm, info, θ_val, const_cache, ll_cache, tctx, ebounds, b_new, f, Inf,
+            inner.grad_tol
+        )
+        pinned === nothing || ((b_new, f) = (pinned.b, pinned.logf))
         # A rounding-level gain is the same mode, not a changed one (#426).
         if isfinite(f) && (!isfinite(best_f) || f > best_f + max(1.0e-8, 1.0e-10 * abs(best_f)))
             best_b, best_f = b_new, f

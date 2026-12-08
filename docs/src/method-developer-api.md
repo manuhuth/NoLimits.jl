@@ -34,8 +34,8 @@ number of values in `resolve_fitted_parameters`, and draws or modes whose batch 
 per-batch row count does not match `build_re_batch_infos(dm, constants_re)` raise a
 `DimensionMismatch`; an individual or batch index outside the data, an unknown `scale`, a
 `level` that is not a positive integer or a NamedTuple of them, `n_samples < 1`, a
-`constants_re` passed to `mcem_e_step` that differs from the one of its state, and draws with
-importance weights passed to `saem_sufficient_statistics` raise an `ArgumentError`; an unknown constant name in `free_parameter_layout` raises an error naming it.
+`constants_re` passed to `mcem_e_step` that differs from the one of its state, and draws without
+any positive importance weight passed to `saem_sufficient_statistics` raise an `ArgumentError`; an unknown constant name in `free_parameter_layout` raises an error naming it.
 The internal kernels the fits use are not checked.
 
 ## The primitives
@@ -46,6 +46,7 @@ The internal kernels the fits use are not checked.
 | Forward map | `solve_individual`, `obs_distributions`, `hmm_filter_step!` |
 | Densities | `conditional_loglikelihood`, `complete_data_loglikelihood`, `re_logprior`, `complete_data_loglikelihood_gradient`, `complete_data_loglikelihood_hessian` |
 | Posterior / empirical Bayes | `empirical_bayes`, `empirical_bayes_covariance`, `sample_random_effect_draws` |
+| MCEM and SAEM steps | `mcem_e_step`, `mcem_q_partition`, `mcem_q_objective_and_gradient`, `saem_closed_form_eligibility`, `saem_sufficient_statistics`, `saem_closed_form_mstep` |
 | Marginals | `laplace_marginal`, `laplace_marginal_gradient`, `ghq_marginal` |
 | Curvature seam | `AbstractCurvature`, `ExactHessianCurvature`, `FisherInformationCurvature`, `inner_curvature` |
 | Fitting drivers | `fit_method`, `fit_fixed_effects`, `fit_laplace_family` |
@@ -360,6 +361,20 @@ NoLimits.get_draws
 NoLimits.get_log_weights
 NoLimits.get_ess
 EBEOptions
+```
+
+### MCEM and SAEM steps
+
+One E-step and the parts of the M-step of the `MCEM` and `SAEM` fits. The Q-function and the
+sufficient statistics add over the batches, so several sites can compute them separately.
+
+```@docs
+mcem_e_step
+mcem_q_partition
+mcem_q_objective_and_gradient
+saem_closed_form_eligibility
+saem_sufficient_statistics
+saem_closed_form_mstep
 ```
 
 ### Curvature seam
