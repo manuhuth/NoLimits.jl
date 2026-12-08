@@ -5335,8 +5335,12 @@ function _fit_model(
     score_stop = nothing   # the short check that ended the fit
     score_half = score_next = conv_window ÷ 2
     n_window = 0
+    # With an extra_objective (no Q2 M-step) the spreads come from the user's averaged statistics,
+    # which cannot be rescaled.
+    scale_terms = method.saem.suffstats !== nothing && extra_objective !== nothing ? _SAEMScaleTerm[] :
+        _saem_scale_terms(dm, θ0_u, re_family_map, louis_names; anneal_sds = anneal_initial_sds)
     scale_st = _saem_scale_init(
-        dm, _saem_scale_terms(dm, θ0_u, re_family_map, louis_names; anneal_sds = anneal_initial_sds), batch_infos, re_names;
+        dm, scale_terms, batch_infos, re_names;
         offset = isempty(keys(penalty)) && extra_objective === nothing ? nothing : _em_offset(penalty, extra_objective)
     )
     scale_st = _saem_scale_probe(
@@ -5344,10 +5348,8 @@ function _fit_model(
     )
     spread_level = score_st === nothing ? 0 :
         _saem_spread_level(dm, θ0_u, louis_names, scale_st, keys(anneal_initial_sds))
-    # Without the scale step at γ < 1 a spread moves slowly, and the terminal phase is too short.
-    scale_first = method.saem.suffstats !== nothing && extra_objective !== nothing
-    score_st !== nothing && scale_first && (spread_level = max(spread_level, 1))
-    score_on &= spread_level < 2 && !scale_first
+    # Without the scale step a spread moves slowly, and the terminal phase is too short.
+    score_on &= spread_level < 2
     # Step sizes of a numeric update: the spreads get the limit of the closed-form statistics, and
     # a smaller one with a mini-batch (`frac` of the batches), whose draws stay longer.
     function scale_gain(θt, γ, frac)
@@ -5919,10 +5921,7 @@ function _fit_model(
         end
 
         # Scale step of the random effects (post M-step)
-        # The spreads come from user statistics only with an extra_objective (no Q2 M-step). Those
-        # cannot be rescaled; at γ = 1 they are replaced anyway.
-        scale_now = scale_st !== nothing && γ > 0 && !mstep_skipped &&
-            (method.saem.suffstats === nothing || extra_objective === nothing || γ == 1)
+        scale_now = scale_st !== nothing && γ > 0 && !mstep_skipped
         if scale_now
             θu_new, builtin_stats_state = _saem_scale!(
                 scale_st, θu_new, builtin_stats_state, dm, dm_s, batch_infos, b_current, b_chains,
