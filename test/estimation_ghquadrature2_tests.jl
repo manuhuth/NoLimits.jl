@@ -663,6 +663,21 @@ end
     @test sum(sl) ≈ e[1].u / θ.o^2 atol = 1.0e-6
     # the check of stored modes rejects a kink coordinate whose slope does not hold it
     @test NoLimits._edge_projected_norm([12.0, 0.0], ([1, 2], [0, 0], [true, true])) == 12.0
+    # warm starts next to the mode, all individuals at their kinks: the last Newton steps change
+    # f by less than its rounding error, and the solve was given up at its start
+    setup(d) = (NoLimits.build_re_batch_infos(d, NamedTuple())[2][1], NoLimits.build_re_batch_infos(d, NamedTuple())[3], NoLimits.build_likelihood_cache(d))
+    info, cc, c = setup(dm)
+    f = NoLimits._LaplaceLogfBatch(dm, info, θ, cc, c)
+    bm = empirical_bayes(dm, θ)[1]
+    ks = ([NaN; fill(nextfloat(0.0), 6)], [0.0; fill(2 / θ.b, 6)])
+    held = findall(x -> abs(x) < 1.0e-6, bm)
+    for k in 1:40
+        b = copy(bm)
+        b[1] += 10.0^(-6 - k / 13)
+        b[held] .= 0.0
+        r = NoLimits._edge_pin(f, b, nothing, fill(-Inf, 7), fill(Inf, 7), 1.0e-8; kinks = ks)
+        @test r !== nothing && abs(NoLimits._logfb_gradient(f, r.b)[1]) < 1.0e-7
+    end
 
     # exact for one or two coordinates near their kinks; the sum of one-dimensional terms for
     # more of them warns

@@ -752,6 +752,11 @@ This release changes the plotting API without deprecation paths:
   their kinks that the approximation is inaccurate. With Laplace random effects on two nested
   levels the objective is still `-Inf`; the warning now names them and the reason.
 
+- The constrained inner solve no longer stops at its starting point when the last Newton steps
+  change the log joint density by less than its rounding error. Warm-started solves with Laplace
+  or bounded random effects could return a point that is not the mode, so fits could end early
+  and without convergence.
+
 - `Laplace`, `FOCEI` and `GHQuadrature` fits, their developer-API functions,
   `get_marginal_likelihood` and the Laplace ranking of `Multistart` recognize the kinks of
   `truncated` and `MixtureModel` random effects with a `Distributions.Laplace` component

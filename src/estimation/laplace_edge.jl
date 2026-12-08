@@ -804,12 +804,26 @@ function _edge_pin(
         end
         free = findall(==(0), act)
         (isempty(free) || maximum(abs, view(g, free)) <= tight) && break
-        chol, _ = _laplace_cholesky_negH(
-            H[free, free]; jitter = 1.0e-6, max_tries = 8, growth = 10.0,
-            adaptive = true, scale_factor = 1.0e-6
-        )
-        (chol === nothing || chol.info != 0) && break
-        Δ = chol \ g[free]
+        Δ = Float64[]
+        while true
+            chol, _ = _laplace_cholesky_negH(
+                H[free, free]; jitter = 1.0e-6, max_tries = 8, growth = 10.0,
+                adaptive = true, scale_factor = 1.0e-6
+            )
+            (chol === nothing || chol.info != 0) && break
+            Δ = chol \ g[free]
+            # a coordinate just released that the joint step moves back across its kink or
+            # edge stays there in this step: no step length would increase f
+            back = [g[j] * d < 0 && (b[j] in (lo[j], hi[j], μ[j]) || b[j] == prevfloat(μ[j], 2)) for (j, d) in zip(free, Δ)]
+            any(back) || break
+            for j in free[back]
+                b[j] == prevfloat(μ[j], 2) && (b[j] = μ[j])
+                act[j] = b[j] == μ[j] ? 3 : b[j] == lo[j] ? -1 : 1
+            end
+            free = free[.!back]
+            Δ = Float64[]
+        end
+        isempty(Δ) && break
         α = 1.0
         moved = false
         clamped = false
@@ -826,7 +840,8 @@ function _edge_pin(
             end
             b_try == b && break
             f_try = f(b_try)
-            if isfinite(f_try) && pred > 0 && f_try >= fval + 1.0e-4 * pred
+            # the last Newton steps change f by less than its rounding error
+            if isfinite(f_try) && pred > 0 && f_try >= fval + 1.0e-4 * pred - 1.0e-13 * (1 + abs(fval))
                 b, b_try = b_try, b
                 moved = true
                 break
