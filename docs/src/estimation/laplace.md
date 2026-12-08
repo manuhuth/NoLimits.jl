@@ -367,7 +367,9 @@ is a power of the distance to its support edge. Near the edge no Gaussian descri
 shape below 1 the joint density has no maximum, and for a shape slightly above 1 the curvature at
 the mode says little about the integral. For batches with such a random effect (also shifted,
 scaled or truncated) `Laplace` and `FOCEI` therefore expand only the rest of the integrand and
-keep these densities exact.
+keep these densities exact. A truncated `Gamma` or `Beta` whose parameters are estimated cannot be
+fitted, because the derivatives of its normalizing constant are not available; a truncated
+`Weibull` can.
 
 - Let `S` be the coordinates with such a density `p_j`, and `ℓ(b)` the log likelihood of the data
   plus the log densities of the other random effects. The batch contribution is the logarithm of
