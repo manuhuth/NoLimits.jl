@@ -1014,7 +1014,7 @@ function _edge_report(
         length(b) == get_n_b(info) || continue
         tctx = _safe_theta_ctx(dm, info, θu, ll_local)
         bounds = _edge_bounds(dm, info, tctx)
-        bounds === nothing && continue
+        (bounds === nothing || _power_batch(dm, info, θu, const_cache, ll_local, tctx) !== nothing) && continue
         lo, hi = bounds
         g, _ = _laplace_gradb_cached!(ebe_cache, bi, dm, info, θu, const_cache, ll_local, b)
         _edge_foreach_coord(dm, info, tctx.dists) do j, re, d
@@ -1096,7 +1096,7 @@ function _edge_power_report(
         b = ebe_cache.bstar_cache.b_star[bi]
         (get_n_b(info) == 0 || length(b) != get_n_b(info) || iszero(_batch_weight(dm, get_inds(info)))) && continue
         tctx = _safe_theta_ctx(dm, info, θu, llc)
-        tctx === nothing && continue
+        (tctx === nothing || _power_batch(dm, info, θu, const_cache, llc, tctx) !== nothing) && continue
         hits = Tuple{Int, Symbol, Float64, Float64}[]   # coordinate, RE, κ, distance from the edge
         _edge_foreach_coord(dm, info, tctx.dists) do j, re, d
             for (e, s) in zip(_edge_support(d), (-1, 1))

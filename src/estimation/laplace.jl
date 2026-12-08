@@ -373,11 +373,15 @@ mutable struct _LaplaceCache{T, B, G, A, H}
     nonsmooth::Any
     # modes are solved with the support-edge treatment of laplace_edge.jl (Laplace/FOCEI)
     edge::Bool
+    # curvature for which `b_star` holds the expansion points of laplace_power.jl, or nothing
+    # (modes), and the last solve per batch (`missing`: failed)
+    power_mode::Any
+    power::Vector{Any}
     # explicit inner ctor: the auto outer ctor leaves T unbound for θ_cache=nothing (Aqua, 1.10)
     function _LaplaceCache{T, B, G, A, H}(θ_cache, bstar_cache, grad_cache, ad_cache, hess_cache) where {T, B, G, A, H}
         return new{T, B, G, A, H}(
             θ_cache, bstar_cache, grad_cache, ad_cache, hess_cache, nothing, nothing, nothing, false,
-            nothing, false
+            nothing, false, nothing, Any[nothing for _ in bstar_cache.b_star]
         )
     end
 end
@@ -1977,7 +1981,8 @@ function _laplace_compute_bstar_batch!(
         mcmc_candidates::Union{Nothing, AbstractMatrix} = nothing,
         pool = nothing,
         edge::Bool = false,
-        warm_saddle_check::Symbol = :none
+        warm_saddle_check::Symbol = :none,
+        power = nothing
     )
     nb = get_n_b(info)
     st = _ba_get(cache, bi, info)
@@ -2000,6 +2005,10 @@ function _laplace_compute_bstar_batch!(
             rethrow(err)
         end
     end
+    # density with a power at a support edge: expansion point instead of the mode (#609)
+    power !== nothing && _power_solve!(
+        cache, bi, dm, info, θ_val, const_cache, ll_cache, st, pool, tctx, power, rng, multistart.k
+    ) && return nothing
     # block-arrow batch: per-individual values (on `pool`), whatever `batch_threading`
     ctxs = st === nothing ? nothing : [_ba_sub_ctx(st, tctx, k) for k in eachindex(st.subs)]
     logf(b) = st === nothing ?
@@ -2464,9 +2473,17 @@ function _laplace_get_bstar_impl!(
         mcmc_candidates_by_batch::Union{Nothing, Vector} = nothing,
         active_batches::Union{Nothing, AbstractSet{Int}} = nothing,
         edge::Bool = cache.edge,
-        warm_saddle_check::Symbol = :none
+        warm_saddle_check::Symbol = :none,
+        power = nothing
     )
     θ_vec = θ
+    # modes are cached in place of expansion points, or the other way round
+    if cache.power_mode !== power
+        cache.power_mode = power
+        cache.θ_cache = nothing
+        fill!(cache.power, nothing)
+        foreach(empty!, cache.bstar_cache.pred_θ)
+    end
     # modes cached without the edge treatment are solved again
     if edge && !cache.edge
         cache.edge = true
@@ -2523,7 +2540,8 @@ function _laplace_get_bstar_impl!(
                 mcmc_candidates = mcmc_candidates_by_batch === nothing ? nothing :
                     mcmc_candidates_by_batch[bi],
                 edge = edge,
-                warm_saddle_check = warm_saddle_check
+                warm_saddle_check = warm_saddle_check,
+                power = power
             )
             n_ind = _progress_n_inds(info)
             new_count = Threads.atomic_add!(ind_counter, n_ind) + n_ind
@@ -2546,7 +2564,8 @@ function _laplace_get_bstar_impl!(
                 mcmc_candidates = mcmc_candidates_by_batch === nothing ? nothing :
                     mcmc_candidates_by_batch[bi],
                 edge = edge,
-                warm_saddle_check = warm_saddle_check
+                warm_saddle_check = warm_saddle_check,
+                power = power
             )
             ind_done += _progress_n_inds(info)
             ProgressMeter.update!(p, ind_done)
@@ -3678,6 +3697,10 @@ function _laplace_grad_term(
     )
     # one-sided term near a support edge of a bounded random effect (laplace_edge.jl)
     if ebe_cache.edge
+        res = _power_term(
+            dm, info, θ, b, const_cache, cache, bi; hmode = hmode, grad = true, ebe = ebe_cache, pool = pool
+        )
+        res === nothing || return res
         res = _edge_grad_batch(
             dm, info, θ, b, const_cache, cache, bi;
             hessian = hessian, hmode = hmode, bstar_cache = ebe_cache.bstar_cache,
@@ -3729,6 +3752,10 @@ function _laplace_obj_term(
     )
     # one-sided term near a support edge of a bounded random effect (laplace_edge.jl)
     if ebe_cache.edge
+        r = _power_term(
+            dm, info, θ, b, const_cache, cache, bi; hmode = hmode, grad = false, ebe = ebe_cache, pool = pool
+        )
+        r === nothing || return r
         r = _edge_obj_term(
             dm, info, θ, b, const_cache, cache, bi; hessian = hessian, hmode = hmode,
             hess_cache = ebe_cache.hess_cache, use_cache = use_cache, ad_cache = ad_cache,
@@ -3828,7 +3855,8 @@ function _laplace_objective_and_grad_impl(
         serialization = serialization,
         active_batches = active,
         edge = _edge_possible(dm),
-        warm_saddle_check = _warm_saddle_mode(hmode)
+        warm_saddle_check = _warm_saddle_mode(hmode),
+        power = _edge_possible(dm) ? hmode : nothing
     )
     # b* (and the log-determinant cache keyed by it) belong to this θ
     use_cache = ebe_cache.θ_cache !== nothing && length(ebe_cache.θ_cache) == length(θ) &&
@@ -3949,7 +3977,8 @@ function _laplace_objective_only_impl(
         serialization = serialization,
         active_batches = active,
         edge = _edge_possible(dm),
-        warm_saddle_check = _warm_saddle_mode(hmode)
+        warm_saddle_check = _warm_saddle_mode(hmode),
+        power = _edge_possible(dm) ? hmode : nothing
     )
     infT = convert(eltype(θ), Inf)
     use_cache = false
@@ -4173,7 +4202,8 @@ function _laplace_accepted_multistart_batch!(
         ws::AcceptedWarmStarts; from_default::Bool = false, pool = nothing
     )
     nb = get_n_b(info)
-    nb == 0 && return 0.0
+    # laplace_power.jl: the expansion point is no mode
+    (nb == 0 || cache.power[bi] !== nothing) && return 0.0
     st = _ba_get(cache, bi, info)
     tctx = _safe_theta_ctx(dm, info, θ_val, ll_cache)
     margs = try
@@ -4364,6 +4394,7 @@ function _warn_singular_modes(
         b = ebe_cache.bstar_cache.b_star[bi]
         (nb == 0 || length(b) != nb || iszero(_batch_weight(dm, get_inds(info)))) && continue
         tctx = _safe_theta_ctx(dm, info, θu, llc)
+        _power_batch(dm, info, θu, const_cache, llc, tctx) === nothing || continue
         if edge   # modes on a support edge are `_edge_postfit`'s
             eb = _edge_bounds(dm, info, tctx; pin = true)
             eb !== nothing && _edge_reached(b, eb) && continue
@@ -4737,6 +4768,16 @@ function _fit_laplace_family(
     # No feasible point was ever reached, so `sol.objective` is the infeasibility wall
     # and not a fit; the flat wall otherwise lets the optimizer report success (#247).
     infeasible_fit = wall_ref[] === nothing
+    # laplace_power.jl expands at a mean; the empirical Bayes estimates are modes.
+    if any(!isnothing, ebe_cache.power)
+        fill!(ebe_cache.bstar_cache.has_bstar, false)
+        _laplace_get_bstar!(
+            ebe_cache, dm, batch_infos, fitted.untransformed, const_cache, ll_cache;
+            optimizer = inner_opts.optimizer, optim_kwargs = inner_opts.kwargs, adtype = inner_opts.adtype,
+            grad_tol = inner_opts.grad_tol, multistart = multistart_opts, rng = rng,
+            serialization = serialization, edge = true
+        )
+    end
     # Post-hoc EBE diagnostic (#311): the whole approximation rests on these modes.
     infeasible_fit || _warn_ebe_grad_tol(
         ebe_cache, dm, batch_infos, fitted.untransformed, const_cache, ll_cache,

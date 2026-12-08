@@ -23,7 +23,9 @@ The Laplace approximation is a widely used technique for integrating out random 
 
 - Random effects with bounded support (for example `Exponential`, `Uniform`, or a
   `truncated` distribution) are handled by a one-sided approximation when an EB mode lies on
-  or near the support edge; see [Modes on the Support Edge](#Modes-on-the-Support-Edge).
+  or near the support edge; see [Modes on the Support Edge](#Modes-on-the-Support-Edge). For
+  `Gamma`, `Weibull` and `Beta` random effects the density is kept exact; see
+  [Power Densities at a Support Edge](#Power-Densities-at-a-Support-Edge).
 
 If the model has no random effects, `Laplace` will raise an error. Use a fixed-effects method such as [`MLE`](mle.md) or [`MAP`](mle.md#MAP-Estimation) instead.
 
@@ -290,9 +292,10 @@ level. `Laplace` and `FOCEI` therefore integrate the expansion over the support 
 edge only (one-sided Laplace approximation).
 
 - It applies to every coordinate of a batch whose random-effect distribution has a finite
-  support edge with a finite, positive density there. Distributions whose density vanishes
-  or diverges at the edge (`LogNormal`, `Gamma` with shape other than 1) and multivariate
-  distributions are not treated.
+  support edge with a finite, positive density there. `LogNormal` and other densities that
+  vanish faster than any power at the edge need no such term, and multivariate distributions
+  are not treated. Batches with a `Gamma`, `Weibull` or `Beta` random effect use
+  [another expansion](#Power-Densities-at-a-Support-Edge).
 - The inner problem is solved as a constrained maximisation. A coordinate is *active* when
   its mode is on the edge and the slope of the log joint density points out of the
   support; the other coordinates of the batch satisfy the usual stationarity condition. An
@@ -330,32 +333,7 @@ edge only (one-sided Laplace approximation).
 
 After a fit with modes on the edge at the estimate, an `@info` message names the random
 effects and the number of levels concerned; the fit is not marked as not converged for this
-reason, and the EBE gradient diagnostic ignores the slope of active coordinates. If the
-log density diverges at the edge (`Gamma` or `Beta` with a shape parameter below 1), the
-approximation is not applied there: a level whose mode is pushed against such an edge makes
-the objective infeasible (`-Inf`). When this happens at every parameter value the optimizer
-visits, the fit returns the starting values with a warning and is marked as not converged.
-The approximation applies to a shape parameter fixed at 1 (`Gamma(1, b)`, `Weibull(1, b)`,
-`Beta(1, b)`). An estimated shape `k` should not start at exactly 1: the objective jumps there
-when a mode lies on the edge (`-Inf` for `k < 1`, and the standard formula, which tends to
-`-Inf` as `k` decreases to 1, for `k > 1`), so the derivative with respect to `k` does not
-exist and the fit stays at its starting values.
-
-The standard formula is also inaccurate for a shape near, but not equal to, 1 when the mode
-lies near the edge. Its error depends on the shape and on the distance of the mode from the
-edge in posterior standard deviations. It is below about 0.08 per level for a `Gamma` shape of
-2 or more, reaches 0.15 at a shape of 1.5, 0.5 at 1.1 and 1.4 at 1.01, and has either sign. The
-errors add up over the individuals and can move the estimates, since the optimizer can favour
-shapes where the marginal is overestimated. After a fit, `Laplace` and `FOCEI` estimate this
-error for every level from the exponent of the density at the edge and the curvature at the
-mode, and one warning names the random effects and the number of individuals with an estimated
-error above 0.1. Smaller errors are not reported but add up as well: a `Weibull` random effect
-whose scale collapses is overestimated by up to 0.07 per level, most at a shape of 2. The
-objective, the estimates and the convergence flag are not changed by this check. After this
-warning, the objective, likelihood ratios and AIC should not be used, and the model should be
-refitted with [`GHQuadrature`](ghquadrature.md) at its default `level = :auto`, whose nodes are
-placed for such densities.
-[`get_marginal_likelihood`](@ref) gives the value at the `Laplace` or `FOCEI` estimate.
+reason, and the EBE gradient diagnostic ignores the slope of active coordinates.
 
 If the constrained mode is not found, the standard formula is used for that level, a warning
 names the random effect, and the fit is marked as not converged.
@@ -368,6 +346,53 @@ this approximation.
 A batch can have active edge coordinates and, at the same time, a mode on a kink of a
 piecewise-linear outcome such as `Distributions.Laplace` (see [FOCEI](focei.md)). The outer
 gradient then holds the active coordinates on their edges and the kinks active together.
+
+## Power Densities at a Support Edge
+
+The density of a `Gamma`, `Erlang`, `Chisq`, `Chi`, `Weibull`, `Rayleigh` or `Beta` random effect
+is a power of the distance to its support edge. Near the edge no Gaussian describes it: for a
+shape below 1 the joint density has no maximum, and for a shape slightly above 1 the curvature at
+the mode says little about the integral. For batches with such a random effect (also shifted,
+scaled or truncated) `Laplace` and `FOCEI` therefore expand only the rest of the integrand and
+keep these densities exact.
+
+- Let `S` be the coordinates with such a density `p_j`, and `ℓ(b)` the log likelihood of the data
+  plus the log densities of the other random effects. The batch contribution is the logarithm of
+  `∫ Π_S p_j(b_j) exp(ℓ(m) + g'(b - m) - ½ (b - m)'P(b - m)) db` with the gradient `g` of `ℓ` at
+  `m` and its curvature `P` (the negative Hessian for `Laplace`, the FOCEI curvature for
+  `FOCEI`).
+- The expansion point `m` is the mean of the approximating density, `m = E[b]`. Without
+  coordinates in `S` this is the EB mode. It exists for every shape and moves smoothly through a
+  shape of 1.
+- With one coordinate in `S` the integral is computed to about `1e-10` by a one-dimensional rule
+  that needs no model evaluations; the other random effects are integrated in closed form.
+  Several coordinates in `S` are combined by expectation propagation: each density is replaced
+  in turn by the Gaussian factor that matches mean and variance of its one-dimensional marginal.
+  This is exact when `P` does not couple them, for example for individuals without shared random
+  effects. `Exponential` and `Uniform` coordinates of such a batch are treated in the same way.
+- The value is the exact marginal, for every shape and scale, when the outcome is Gaussian with
+  a mean linear in the random effects and at most one coordinate of the batch is in `S`. When
+  the scale of the random effect goes to 0, the value tends to that of the model without it.
+- For other outcomes the error is that of the second-order expansion of `ℓ`. In tests with one
+  random effect and Poisson, Bernoulli, exponential-decay and saturating models, the mean error
+  per level of `Laplace` for shapes from 3 to 20 was at most 0.011 in every model (up to 0.06 with
+  the standard formula). It grows for smaller shapes, where the random effect can be far from its
+  mean: for shapes from 0.7 to 2, 95 % of the errors in every model were below 0.1, and for a shape
+  of 0.3 errors of about 1 occurred (`Weibull`). The errors of `FOCEI` are larger for Poisson and
+  nonlinear Gaussian outcomes, up to 0.055 on average for shapes from 3 to 20.
+- When the integrand has several separate peaks, for example with a periodic function of the
+  random effect in the mean, the value can be wrong by more than 1 per level, as with the
+  standard formula. [`GHQuadrature`](ghquadrature.md) at its default `level = :auto` can be used
+  as a check for batches with one random effect.
+- Which batches are treated depends on the distributions in the model, not on the parameter
+  values. The standard formula is kept for a batch that also has an outcome or random effect with
+  a kink (`Distributions.Laplace`) or a random effect of a type with another support edge. There
+  the value is inaccurate for a shape near 1 and `-Inf` for a mode pushed against an edge of
+  infinite density. After such a fit, one warning names the random effects whose estimated error
+  exceeds 0.1 for some individuals.
+
+The empirical Bayes estimates of these random effects (`get_random_effects`, `empirical_bayes`) are
+modes of the joint density, as for all other models, not the expansion points `m`.
 
 ## Modes at the Kink of a Laplace Random Effect
 

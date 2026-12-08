@@ -72,7 +72,8 @@ The supported families are:
 - EB modes on or near the support edge of a bounded univariate random effect (for example
   `Exponential` or a `truncated` distribution) use the one-sided approximation described
   under [Modes on the Support Edge](laplace.md#Modes-on-the-Support-Edge), with the FOCEI
-  curvature in place of the exact Hessian.
+  curvature in place of the exact Hessian. `Gamma`, `Weibull` and `Beta` random effects are treated as
+  described under [Power Densities at a Support Edge](laplace.md#Power-Densities-at-a-Support-Edge).
 - Simplex-valued random effects (`MvLogitNormal`, `Dirichlet`) are integrated in their
   additive-log-ratio coordinates, as in [Laplace](laplace.md). With `interaction = false` the
   dispersion parameters are evaluated at the centre of these coordinates (the mean of the

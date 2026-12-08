@@ -2148,10 +2148,17 @@ function _warn_ebe_grad_tol(
         bounded = _bounded_support_res(dm, θu)
         # GHQuadrature centers batches with bounded REs in the transport reference space
         ghq = label == "GHQuadrature" && !isempty(bounded)
-        care = ghq ? "." : "; treat the marginal-likelihood approximation with care."
+        bad = findall(>(100 * tol), norms)
+        # laplace_power.jl does not expand at the mode
+        llc = ll_cache isa AbstractVector ? ll_cache[1] : ll_cache
+        power = label in ("Laplace", "FOCEI") && all(bad) do bi
+            tctx = _safe_theta_ctx(dm, batch_infos[bi], θu, llc)
+            _power_batch(dm, batch_infos[bi], θu, const_cache, llc, tctx) !== nothing
+        end
+        care = ghq ? "." : power ? "; the marginal likelihood of these batches does not depend on them." : "; treat the marginal-likelihood approximation with care."
         # the support edge is named only when a failing mode lies near it
-        near = isempty(bounded) ? bounded :
-            _edge_near_res(ebe_cache, dm, batch_infos, θu, ll_cache, findall(>(100 * tol), norms))
+        near = isempty(bounded) || power ? Symbol[] :
+            _edge_near_res(ebe_cache, dm, batch_infos, θu, ll_cache, bad)
         hint = isempty(near) ? "" :
             " Random effect(s) $(join(near, ", ")) have bounded support: a mode on the support edge has a non-zero gradient there"
         if ghq

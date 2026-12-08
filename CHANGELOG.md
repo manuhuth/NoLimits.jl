@@ -234,16 +234,18 @@ This release changes the plotting API without deprecation paths:
   wall, not converged, a note in the summary) no longer occurs there (#525). A stored
   mode on an edge is the floating-point number next to the edge inside the support (`1e-50`
   inside for an edge at 0).
-- `Laplace` and `FOCEI` treat a mode on the support edge 0 of a random effect with shape 1
-  (`Gamma(1, b)`, `Erlang(1, b)`, `Weibull(1, b)`, `Beta(1, b)`, also scaled) like one of
-  `Exponential(b)`, with the one-sided approximation (#601). Before, `Gamma`, `Erlang` and `Beta` used the standard
-  formula there, which gave a wrong objective and biased estimates, and `Weibull` had a NaN
-  outer gradient, so the fit returned its starting values.
-- `Laplace` and `FOCEI` fits warn when the density of a random effect behaves like a power of
-  the distance to its support edge with an exponent near 0 (`Gamma`, `Weibull` or `Beta` with
-  a shape near, but not equal to, 1) and the empirical Bayes modes of some individuals lie so
-  close to the edge that the estimated error of the approximation exceeds 0.1 for them (#609).
-  The objective, the estimates and the convergence flag are unchanged.
+- `Laplace` and `FOCEI` keep the density of a `Gamma`, `Erlang`, `Chisq`, `Chi`, `Weibull`,
+  `Rayleigh` or `Beta` random effect (also shifted, scaled or truncated) exact and expand only the
+  rest of the integrand, at the mean of the approximating density (#609, #601). The value is the
+  exact marginal for a Gaussian outcome that is linear in one such effect, for every shape. Before,
+  the objective was `-Inf` for a shape below 1 with a mode at the edge, jumped at shape 1, was wrong by
+  1.3 per level at a shape of 1.01 and by more closer to 1, and favoured a collapsing `Weibull` scale
+  by up to 0.07 per level. Objectives and estimates of all models with such random effects change,
+  also for shapes far from 1. For other outcomes an approximation error remains, which grows for
+  shapes below 2 (about 1 per level in the worst tested cases with a monotone mean, at a shape of 0.3).
+  Batches that also have a `Distributions.Laplace` outcome or random effect, or a random effect with
+  another support edge such as a truncated `Normal`, keep the standard formula and warn when its
+  estimated error exceeds 0.1 for an individual.
 - `GHQuadrature`, `ghq_marginal` and `get_marginal_likelihood` are accurate at low levels for
   `Gamma`, `Exponential`, `Weibull` and `Beta` random effects and affine maps of them, also with
   several random effects per batch (#617). The nodes of these random effects are now placed by
