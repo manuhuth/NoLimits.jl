@@ -921,6 +921,91 @@ function _power_solve!(
     return true
 end
 
+# x after a step Δ of t, and the first two derivatives dx/dt, d²x/dt².
+function _power_step(p::_PowerCoord, x, Δ)
+    h = x - p.c[4]
+    p.beta || return p.c[4] + h * exp(Δ)
+    z = h / p.c[5]
+    return p.c[4] + p.c[5] * z * exp(Δ) / (1 + z * expm1(Δ))
+end
+function _power_dx(p::_PowerCoord, x)
+    h = x - p.c[4]
+    p.beta || return h, h
+    z = h / p.c[5]
+    return h * (1 - z), h * (1 - z) * (1 - 2z)
+end
+
+# Empirical Bayes mode of a treated batch with an edge of infinite density: Newton's method in t
+# from the mode of the density of t stops at the local mode next to it or runs into the edge,
+# where the coordinate is held. Returns false when it does not apply or fails.
+function _power_joint_mode!(
+        ebe::_LaplaceCache, bi::Int, dm::DataModel, info::REBatchInfo, θ::ComponentArray, const_cache,
+        cache::_LLCache, st, pool, tctx, grad_tol
+    )
+    coords = _power_batch(dm, info, θ, const_cache, cache, tctx)
+    (coords === nothing || !all(c -> _power_valid(c[2]), coords)) && return false
+    edges = Tuple{Int, Float64, Float64, Float64}[]   # coordinate, edge, held value, distance
+    _edge_foreach_coord(dm, info, tctx.dists) do j, _, d
+        for (e, s) in zip(_edge_support(d), (-1, 1))
+            _edge_density_infinite(d, e) &&
+                push!(edges, (j, e, _edge_held(d, e, s), _edge_hold_distance(d, e)))
+        end
+        return nothing
+    end
+    isempty(edges) && return false
+    b0 = collect(Float64, _laplace_default_b0(dm, info, θ, const_cache, cache; tctx = tctx))
+    ev = _power_eval(
+        ExactHessianCurvature(), dm, info, θ, const_cache, cache, ebe.ad_cache, bi, st, pool, tctx, b0
+    )
+    b = _power_mode(ev, coords, b0)
+    b === nothing && return false
+    nb = length(b)
+    free = trues(nb)
+    for _ in 1:200
+        for (j, e, v, dist) in edges
+            free[j] && abs(b[j] - e) <= dist && (b[j] = v; free[j] = false)
+        end
+        r = ev(b)
+        r === nothing && return false
+        if maximum(j -> free[j] ? abs(r.g[j]) : 0.0, 1:nb) <= grad_tol
+            _laplace_store_bstar!(ebe, bi, b)
+            ebe.hess_cache === nothing || (ebe.hess_cache.last_valid[bi] = false)
+            return true
+        end
+        D = ones(nb)
+        H = copy(r.H)
+        for (j, p) in coords
+            D[j], d2 = _power_dx(p, b[j])
+            H[j, j] += r.g[j] * d2 / D[j]^2
+        end
+        F = findall(free)
+        g = D[F] .* r.g[F]
+        C, _ = _laplace_cholesky_negH(
+            (D .* H .* D')[F, F]; jitter = 1.0e-6, max_tries = 30, growth = 10.0, adaptive = true,
+            scale_factor = 1.0e-6
+        )
+        issuccess(C) || return false
+        Δ = zeros(nb)
+        Δ[F] .= C \ g
+        slope = dot(g, Δ[F])
+        α = min(1.0, 3 / maximum(c -> abs(Δ[c[1]]), coords))
+        while true
+            bn = b .+ α .* Δ
+            for (j, p) in coords
+                free[j] ? (bn[j] = _power_step(p, b[j], α * Δ[j])) : (bn[j] = b[j])
+            end
+            rn = ev(bn)
+            if rn !== nothing && rn.logf >= r.logf + 1.0e-4 * α * slope - 1.0e-12 * abs(r.logf)
+                b = bn
+                break
+            end
+            α /= 2
+            α > 1.0e-10 || return false
+        end
+    end
+    return false
+end
+
 # Batch term of the objective (`grad`: and gradient) of a treated batch, as (logf, logdet[, grad])
 # with logdet = 0; `nothing` for any other batch. `b`: the fixed point of the inner solve, or a
 # start for it when `ebe` holds none (method-developer API).

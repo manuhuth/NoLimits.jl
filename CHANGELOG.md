@@ -246,6 +246,9 @@ This release changes the plotting API without deprecation paths:
   Batches that also have a `Distributions.Laplace` outcome or random effect, or a random effect with
   another support edge such as a truncated `Normal`, keep the standard formula and warn when its
   estimated error exceeds 0.1 for an individual.
+- The empirical Bayes estimate of a random effect whose density is infinite at its support edge
+  (`Gamma`, `Weibull` or `Beta` with a shape below 1) is held next to the edge when the mode solve runs
+  into it, and counts as converged. `GHQuadrature` no longer warns about such modes (#594).
 - `GHQuadrature`, `ghq_marginal` and `get_marginal_likelihood` are accurate at low levels for
   `Gamma`, `Exponential`, `Weibull` and `Beta` random effects and affine maps of them, also with
   several random effects per batch (#617). The nodes of these random effects are now placed by

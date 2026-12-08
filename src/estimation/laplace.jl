@@ -2015,6 +2015,11 @@ function _laplace_compute_bstar_batch!(
         _laplace_logf_batch(dm, info, θ_val, b, const_cache, ll_cache; tctx = tctx) :
         _ba_logf(st, dm, θ_val, b, const_cache, ll_cache, pool, ctxs)
     ebounds = edge ? _edge_bounds(dm, info, tctx; pin = true) : nothing
+    # the empirical Bayes estimates (not the objective) are also held at edges of infinite density
+    hold(b) = edge && power === nothing ? _edge_hold_bounds(dm, info, tctx, ebounds, b) : ebounds
+    edge && power === nothing && ebounds === nothing && _power_joint_mode!(
+        cache, bi, dm, info, θ_val, const_cache, ll_cache, st, pool, tctx, grad_tol
+    ) && return nothing
     ebounds !== nothing && _edge_pin_warm!(
         cache, bi, dm, info, θ_val, const_cache, ll_cache, tctx, ebounds, grad_tol
     ) && return nothing
@@ -2134,7 +2139,7 @@ function _laplace_compute_bstar_batch!(
     end
     # mode on a support edge or at a kink of a random effect (laplace_edge.jl)
     pinned = _edge_kink_finish(
-        cache, bi, dm, info, θ_val, const_cache, ll_cache, tctx, ebounds, b_best, best_f,
+        cache, bi, dm, info, θ_val, const_cache, ll_cache, tctx, hold(b_best), b_best, best_f,
         g_best_norm, grad_tol
     )
     pinned_here = pinned !== nothing
@@ -2257,7 +2262,7 @@ function _laplace_compute_bstar_batch!(
             end
             if best_after !== b_best
                 pinned = _edge_kink_finish(
-                    cache, bi, dm, info, θ_val, const_cache, ll_cache, tctx, ebounds,
+                    cache, bi, dm, info, θ_val, const_cache, ll_cache, tctx, hold(best_after),
                     best_after, best_after_f, best_after_g_norm, grad_tol
                 )
                 if pinned !== nothing

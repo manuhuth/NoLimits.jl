@@ -2113,6 +2113,7 @@ function _ebe_grad_norms(
         # random-effect density (#607), is at its mode
         coords = ebe_cache.edge ? _edge_coords(dm, info, θu, b, ll_local) : nothing
         ebe_cache.edge && (g = _re_kink_project(g, dm, info, θu, b, ll_local))
+        ebe_cache.edge && (g = _edge_hold_project(g, dm, info, θu, b, ll_local))
         gn = _edge_projected_norm(g, coords)
         # a mode on a kink of a Laplace outcome is judged on its active set, with the held
         # edges as further constraints (#510)

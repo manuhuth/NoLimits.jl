@@ -106,6 +106,40 @@ function _edge_bounds(dm::DataModel, info::REBatchInfo, tctx; pin::Bool = false)
     return isempty(lo) ? nothing : (lo, hi)
 end
 
+# At an edge of infinite density (a Gamma, Weibull or Beta shape below 1) the joint density has
+# its supremum, and a local mode can exist besides it. `_edge_bounds(pin = true)` at a point b,
+# with such an edge where the solve ran into it (within 1e-6 of the scale of the distribution).
+_edge_density_infinite(d, e) = isfinite(e) && logpdf(d, e) == Inf
+_edge_hold_distance(d, e) = 1.0e-6 * abs(quantile(d, 0.5) - e)
+function _edge_hold_bounds(dm::DataModel, info::REBatchInfo, tctx, bounds, b)
+    tctx === nothing && return bounds
+    nb = get_n_b(info)
+    bounds = bounds === nothing ? bounds : copy.(bounds)
+    _edge_foreach_coord(dm, info, tctx.dists) do j, _, d
+        for (e, s) in zip(_edge_support(d), (-1, 1))
+            _edge_density_infinite(d, e) || continue
+            abs(b[j] - e) <= _edge_hold_distance(d, e) || continue
+            bounds === nothing && (bounds = (fill(-Inf, nb), fill(Inf, nb)))
+            bounds[s == -1 ? 1 : 2][j] = _edge_held(d, e, s)
+        end
+        return nothing
+    end
+    return bounds
+end
+
+# g without the slopes of the coordinates held there.
+function _edge_hold_project(g, dm::DataModel, info::REBatchInfo, θ::ComponentArray, b, cache::_LLCache)
+    tctx = _safe_theta_ctx(dm, info, θ, cache)
+    tctx === nothing && return g
+    g = copy(g)
+    _edge_foreach_coord(dm, info, tctx.dists) do j, _, d
+        any(((e, s),) -> _edge_density_infinite(d, e) && b[j] == _edge_held(d, e, s), zip(_edge_support(d), (-1, 1))) &&
+            (g[j] = 0)
+        return nothing
+    end
+    return g
+end
+
 # Edges that enter the one-sided term at the mode b: coordinate `js[m]`, side `sg[m]` (-1
 # lower, +1 upper edge) and whether the mode is held on the edge (`act[m]`, as `_edge_pin`
 # leaves it). A Laplace kink gives the entries `sg` 0 (held when b_j is within

@@ -392,7 +392,10 @@ keep these densities exact.
   exceeds 0.1 for some individuals.
 
 The empirical Bayes estimates of these random effects (`get_random_effects`, `empirical_bayes`) are
-modes of the joint density, as for all other models, not the expansion points `m`.
+modes of the joint density, as for all other models, not the expansion points `m`. For a shape
+below 1 the joint density is infinite at the edge. The estimate is then the local mode away from
+the edge when the solver finds one; otherwise it is held next to the edge, like an active
+coordinate above.
 
 ## Modes at the Kink of a Laplace Random Effect
 
