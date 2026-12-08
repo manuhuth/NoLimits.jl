@@ -388,8 +388,9 @@ fitted, because the derivatives of its normalizing constant are not available; a
   This is exact when `P` does not couple them, for example for individuals without shared random
   effects. `Exponential` and `Uniform` coordinates of such a batch are treated in the same way.
 - The value is the exact marginal, for every shape and scale, when the outcome is Gaussian with
-  a mean linear in the random effects and at most one coordinate of the batch is in `S`. When
-  the scale of the random effect goes to 0, the value tends to that of the model without it.
+  a mean linear in the random effects, at most one coordinate of the batch is in `S`, and the
+  other random effects of the batch are Gaussian (`Normal`, `MvNormal`). When the scale of the
+  random effect in `S` goes to 0, the value tends to that of the model without it.
 - For other outcomes the error is that of the second-order expansion of `ℓ`. In tests with one
   random effect and Poisson, Bernoulli, exponential-decay and saturating models, the mean error
   per level of `Laplace` for shapes from 3 to 20 was at most 0.011 in every model (up to 0.06 with
@@ -398,10 +399,10 @@ fitted, because the derivatives of its normalizing constant are not available; a
   of 0.3 errors of about 1 occurred (`Weibull`). The errors of `FOCEI` are larger for Poisson and
   nonlinear Gaussian outcomes, up to 0.055 on average for shapes from 3 to 20.
 - An `InverseGamma` random effect in such a batch is not in `S`: its log density is part of `ℓ` and
-  is expanded to second order, so the value is not exact for linear Gaussian outcomes either. In
-  tests with six models the mean error per batch was between 0.16 and 0.95, mostly with too low
-  values, and the errors add up over the batches. No warning is given for it. Compare with
-  [`GHQuadrature`](ghquadrature.md), raising `level` until the objective is stable.
+  is expanded to second order. In tests with six models the mean error per batch was between 0.16
+  and 0.95, mostly with too low values, and the errors add up over the batches. No warning is
+  given for it. Compare with [`GHQuadrature`](ghquadrature.md), raising `level` until the
+  objective is stable.
 - With a nonlinear outcome the curvature of `ℓ` along a coordinate in `S` can be negative, mostly
   for `Laplace`, and the parabola can then outgrow the tail of `p_j`. On an unbounded support it is
   replaced by a function with the same value, slope and curvature at `m` whose curvature part
