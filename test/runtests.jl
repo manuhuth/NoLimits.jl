@@ -86,7 +86,7 @@ const TEST_GROUPS = [
         "plot_hmm_tests.jl",
     ],
     ["plot_random_effects_tests.jl"],
-    # ── G9-G11: estimation API + samplers + cv ───────────────────────────────
+    # ── G9-G11: estimation API + samplers + cv + Laplace part 4 (shapes) ─────
     [
         "estimation_common_tests.jl",
         "complete_data_loglikelihood_tests.jl",
@@ -102,6 +102,7 @@ const TEST_GROUPS = [
     [
         "estimation_mcmc_tests.jl",
         "estimation_mcmc_re_tests.jl",
+        "estimation_laplace4_tests.jl",
     ],
     # ── G12-G14: Laplace family; API primitives ──────────────────────────────
     # CI runs the Julia 1.10 job on groups 2, 8, 9 and 14: keep api_primitives in one.

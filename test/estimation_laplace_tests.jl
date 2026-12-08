@@ -18,8 +18,8 @@ using OrdinaryDiffEq
 using ForwardDiff
 import Optimisers
 
-# Consolidated Laplace tests, part 1 of 3 (estimation_laplace2_tests.jl and
-# estimation_laplace3_tests.jl; split for CI shard balance, the parts run in different shards).
+# Consolidated Laplace tests, part 1 of 4 (estimation_laplace2_tests.jl to
+# estimation_laplace4_tests.jl; split for CI shard balance, the parts run in different shards).
 # Standard structures
 # reuse the shared fixtures (fit/model built once); bespoke @Models are kept only
 # where a test specifically exercises that structure or an error path.
