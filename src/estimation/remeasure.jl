@@ -805,8 +805,9 @@ and scaling by the inverse Cholesky of the negative log-posterior Hessian at b*.
 
 Returns `nothing` if `-H` does not factor without jitter, i.e. if it is indefinite
 (`b_star` is not a mode). Ill-conditioning alone is fine — `S` only places the nodes.
-The caller is responsible for handling `nothing`, for example by falling back to a
-sampling-based marginal likelihood estimator.
+The caller handles `nothing`: the `GHQuadrature` objective (via `_ghq_adaptive_measure`)
+keeps the prior-centered rule for that batch; `get_loglikelihood_quadrature` uses its
+`fallback` Monte Carlo integrator, or throws when none is given.
 
 `θ_prior` supplies the parameters used inside the prior term of the correction. It
 defaults to `θu` and only differs on the AD path, where `θu` is the Float64 value
