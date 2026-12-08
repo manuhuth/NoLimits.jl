@@ -248,6 +248,33 @@ using SciMLBase
     end
     @test all(isfinite, NoLimits.objective_and_gradient(NoLimits.Laplace(), dm_wk, θk(1.0, 1.0e-6, 0.6, 216.0))[2])
 
+    # a data term of negative curvature that the tail of the density cannot bear: finite, smooth
+    model_nc = @Model model_wk begin
+        @formulas begin
+            y ~ Normal(a * exp(-η * t), σ)
+        end
+    end
+    tn, yn = [0.5, 1.0, 2.0, 4.0], [0.754, 0.676, 0.305, 0.266]
+    dm_nc = DataModel(model_nc, DataFrame(ID = 1, t = tn, y = yn); primary_id = :ID, time_col = :t)
+    θn = θk(1.0, 2.27, 0.15, 10.9)
+    og_n(x) = NoLimits.objective_and_gradient(NoLimits.Laplace(), dm_nc, ComponentArray(x, getaxes(θn)))
+    v_n, g_n = og_n(collect(θn))
+    xn = range(1.0e-3, 4.0; length = 4001)
+    ex_n = log(step(xn) * sum(x -> pdf(Weibull(θn.k, θn.λ), x) * prod(pdf.(Normal.(exp.(-x .* tn), θn.σ), yn)), xn))
+    @test v_n ≈ ex_n atol = 0.05
+    @test collect(g_n) ≈ FiniteDifferences.grad(central_fdm(5, 1), x -> og_n(x)[1], collect(θn))[1] rtol = 1.0e-6
+
+    # two solutions: the one beyond the 0.95 quantile of the prior carries the integral
+    model_2 = @Model model_wk begin
+        @formulas begin
+            y ~ Normal(a * (η - 2)^2, σ)
+        end
+    end
+    dm_2 = DataModel(model_2, DataFrame(ID = 1, t = 1.0, y = 9.01); primary_id = :ID, time_col = :t)
+    x2 = range(1.0e-3, 9.0; length = 9001)
+    ex_2 = log(step(x2) * sum(x -> pdf(Weibull(1.9, 1.01), x) * pdf(Normal((x - 2)^2, 0.5), 9.01), x2))
+    @test NoLimits.objective_and_gradient(NoLimits.Laplace(), dm_2, θk(1.0, 1.01, 0.5, 1.9))[1] ≈ ex_2 atol = 0.05
+
     # a truncation whose lower bound is the support edge, where Distributions' normalizer has NaN partials
     model_tr = @Model model_k begin
         @randomEffects begin

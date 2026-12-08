@@ -123,14 +123,18 @@ _log1pexp(t) = t > 0 ? t + log1p(exp(-t)) : log1p(exp(t))
 # finite integral against an exponential tail: there the parabola is replaced by a function of
 # the same value, slope and curvature at m that grows like the tail, u ↦ z^κ (`mode` 1, and 2
 # where also the slope term would win over the tail). Both agree with the parabola at τ = 0.
+# The density bears this for -τ h² < κ² z(m)^κ (upper tail) and < a κ (towards the edge); from 0.9
+# of these on, the rest `E` of the curvature goes to the bounded 1 - exp(-s²/2), s = t - t(m).
 struct _PowerIntegrand{T}
     p::_PowerCoord{T}
     tm::T
     h::T    # m - loc
     R::T    # r h (beta: r σ)
     Q::T    # τ h² (beta: τ σ²)
+    E::T
     mode::Int
 end
+_power_limits(c, tm) = (c[2]^2 * exp(c[2] * tm), c[1] * c[2])
 function _PowerIntegrand(p::_PowerCoord, m, r, τ)
     c = p.c
     h = m - c[4]
@@ -138,9 +142,24 @@ function _PowerIntegrand(p::_PowerCoord, m, r, τ)
     R, Q = r * s, τ * s^2
     mode = (p.beta || τ >= 0 || isfinite(c[7])) ? 0 : (c[2] < 1 && R > 0) ? 2 : 1
     T = promote_type(eltype(c), typeof(R), typeof(Q))
-    return _PowerIntegrand{T}(
-        _PowerCoord{T}(p.beta, SVector{7, T}(c)), _power_t(p.beta, h / c[5]), h, R, Q, mode
-    )
+    tm = _power_t(p.beta, h / c[5])
+    Q, E = convert(T, Q), zero(T)
+    if mode > 0
+        for lim in _power_limits(c, tm)
+            x = -Q / lim - 0.9
+            x > 0 || continue
+            e = lim * (x + 0.05 * expm1(-x / 0.05))   # zero with zero slope at x = 0
+            Q += e
+            E += e
+        end
+    end
+    return _PowerIntegrand{T}(_PowerCoord{T}(p.beta, SVector{7, T}(c)), tm, h, R, Q, E, mode)
+end
+# curvature beyond the limits of the density
+function _power_over(p::_PowerCoord, m, τ)
+    (p.beta || τ >= 0 || isfinite(p.c[7])) && return false
+    h = m - p.c[4]
+    return -τ * h^2 >= minimum(_power_limits(p.c, _power_t(false, h / p.c[5])))
 end
 # (log integrand, u) at t
 @inline function (f::_PowerIntegrand)(t)
@@ -159,6 +178,7 @@ end
         B = (f.R - f.Q) / κ
         (f.R - B) * s + B * expm1(κ * s) / κ
     end
+    iszero(f.E) || (tilt -= f.E * expm1(-s^2 / 2))
     return C + a * t - exp(κ * t) + tilt, f.h * v
 end
 
@@ -404,9 +424,10 @@ end
 # mean μ = E[b] - m of the approximating density and the batch value minus ℓ(m). One pass is
 # exact when P does not couple the coordinates S. `nothing`: P + Λ not positive definite;
 # `diverged` names a coordinate whose one-dimensional integral does not converge. `rules` holds
-# the rules of the coordinates, reused between calls.
+# the rules of the coordinates, reused between calls. `strict`: curvature beyond the limits of a
+# density counts as diverged.
 _power_rules(n) = Vector{Union{Nothing, _PowerRule}}(nothing, n)
-function _power_ep(coords, m, g::Vector{T}, P::Matrix{T}, rules = _power_rules(length(coords))) where {T}
+function _power_ep(coords, m, g::Vector{T}, P::Matrix{T}, rules = _power_rules(length(coords)); strict::Bool = false) where {T}
     n, q = length(coords), length(m)
     λ = T[(h = m[j] - p.c[4]; p.c[1] / h^2 + max(-P[j, j], zero(T))) for (j, p) in coords]
     ν = T[-g[j] for (j, _) in coords]
@@ -456,6 +477,7 @@ function _power_ep(coords, m, g::Vector{T}, P::Matrix{T}, rules = _power_rules(l
         it >= needed && break
         for (i, (j, p)) in enumerate(coords)
             r, τ = cav[i]
+            strict && _power_over(p, m[j], τ) && return (; diverged = j)
             x = _power_integrate(p, m[j], r, τ, rules[i])
             x === nothing && return (; diverged = j)
             rules[i], mom[i] = x
@@ -603,7 +625,7 @@ struct _PowerState
     coords::Vector{Tuple{Int, _PowerCoord{Float64}}}
 end
 function _power_fixed_point(
-        ev::E, coords, b::Vector{Float64}; last = nothing, damp::Float64 = 1.0, maxit::Int = 60
+        ev::E, coords, b::Vector{Float64}; last = nothing, damp::Float64 = 1.0, maxit::Int = 60, strict::Bool = false
     ) where {E}
     _power_all_inside(coords, b) || return nothing
     q = length(b)
@@ -617,7 +639,7 @@ function _power_fixed_point(
         ep = nothing
         if r !== nothing
             ℓ, g, P = _power_strip(coords, b, r.logf, r.g, r.H)
-            ep = _power_ep(coords, b, g, P, rules)
+            ep = _power_ep(coords, b, g, P, rules; strict)
         end
         if ep === nothing   # outside the region where the expansion is integrable: step back
             (isempty(step) || maximum(abs, step) < 1.0e-12) && return nothing
@@ -627,8 +649,11 @@ function _power_fixed_point(
         end
         if ep.diverged > 0   # infinite mean: the fixed point lies further out
             i = findfirst(c -> c[1] == ep.diverged, coords)
+            p = coords[i][2]
+            # so far out that the expansion is rounding error
+            p.beta || p.c[2] * _power_t(false, (b[ep.diverged] - p.c[4]) / p.c[5]) < 20 || return nothing
             step = zeros(q)
-            step[ep.diverged] = b[ep.diverged] - coords[i][2].c[4]
+            step[ep.diverged] = b[ep.diverged] - p.c[4]
             b = b .+ step
             μ0 = zeros(0)
             _power_all_inside(coords, b) || return nothing
@@ -855,6 +880,46 @@ function _power_batch(dm::DataModel, info::REBatchInfo, θf::ComponentArray, con
     return coords
 end
 
+# Fixed point of a batch with one coordinate by a sign change of E[b] - m, searched in t from b
+# and closed by the Illinois rule: for maps on which `_power_fixed_point` is too slow.
+function _power_bracket(ev::E, coords, b::Vector{Float64}) where {E}
+    p = coords[1][2]
+    rules = _power_rules(1)
+    at(t) = [_power_step(p, b[1], t)]
+    function res(t)
+        x = at(t)
+        _power_all_inside(coords, x) || return NaN
+        r = ev(x)
+        r === nothing && return NaN
+        _, g, P = _power_strip(coords, x, r.logf, r.g, r.H)
+        ep = _power_ep(coords, x, g, P, rules)
+        ep === nothing && return NaN
+        return ep.diverged > 0 ? 1.0 : ep.μ[1] / (x[1] - p.c[4])
+    end
+    t0, f0 = 0.0, res(0.0)
+    t1, f1 = t0, f0
+    d = 0.5
+    for _ in 1:100
+        isnan(f0) && return nothing
+        t1 = t0 + copysign(d, f0)
+        f1 = res(t1)
+        isnan(f1) && (d /= 4; continue)
+        f0 * f1 <= 0 && break
+        t0, f0 = t1, f1
+        d *= 1.5
+    end
+    f0 * f1 <= 0 || return nothing
+    for _ in 1:200
+        (abs(f1) <= 1.0e-13 || abs(t1 - t0) <= 1.0e-15) && break
+        t = t1 - f1 * (t1 - t0) / (f1 - f0)
+        f = res(t)
+        isnan(f) && return nothing
+        f * f1 < 0 ? ((t0, f0) = (t1, f1)) : (f0 /= 2)
+        t1, f1 = t, f
+    end
+    return _power_fixed_point(ev, coords, at(t1))
+end
+
 # Fixed point of one batch at a Float64 θ from the warm start `b_warm` (or nothing). Else, and
 # with `cold`, the one of largest value among several starts: the prior means, and the
 # coordinates S at common quantiles; prior draws when all of them fail.
@@ -878,20 +943,23 @@ function _power_solve(
         end
         push!(starts, b)
     end
-    for k in 1:2
+    # first only solutions within the limits of the densities: a start beyond them moves outwards,
+    # where the main peak can lie
+    for (k, strict) in ((1, true), (2, true), (1, false))
+        k == 2 && n <= 0 && continue
         seen = Vector{Float64}[]
-        for b in starts
+        draws = k == 1 ? starts : _laplace_sample_b0s(dm, info, θ, const_cache, cache, rng, n, :lhs; tctx = tctx)
+        for b in draws
             bm = _power_mode(ev, coords, b)
             (bm === nothing || any(x -> isapprox(x, bm; rtol = 1.0e-2), seen)) && continue
             push!(seen, bm)
-            s = _power_fixed_point(ev, coords, bm)
-            s === nothing && (s = _power_fixed_point(ev, coords, bm; damp = 0.3, maxit = 300))
+            s = _power_fixed_point(ev, coords, bm; strict)
+            s === nothing && (s = _power_fixed_point(ev, coords, bm; damp = 0.3, maxit = 300, strict))
             s === nothing || (best !== nothing && s.V <= best.V) || (best = s)
         end
-        (best === nothing && k == 1 && n > 0) || break
-        starts = _laplace_sample_b0s(dm, info, θ, const_cache, cache, rng, n, :lhs; tctx = tctx)
+        best === nothing || break
     end
-    return best
+    return best === nothing && length(b0) == 1 ? _power_bracket(ev, coords, b0) : best
 end
 
 # The inner solve of a treated batch: stores the fixed point in place of the mode. Returns false

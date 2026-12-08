@@ -377,8 +377,10 @@ fitted, because the derivatives of its normalizing constant are not available; a
   `m` and its curvature `P` (the negative Hessian for `Laplace`, the FOCEI curvature for
   `FOCEI`).
 - The expansion point `m` is the mean of the approximating density, `m = E[b]`. Without
-  coordinates in `S` this is the EB mode. It exists for every shape and moves smoothly through a
-  shape of 1.
+  coordinates in `S` this is the EB mode. It moves smoothly through a shape of 1. For very small
+  shapes it can fail to exist: with `Laplace`, a `Poisson` outcome with nonzero counts and a shape
+  below about 0.15, the value can be far too low or `-Inf`, with a warning. `FOCEI` gave finite
+  values in these cases.
 - With one coordinate in `S` the integral is computed to about `1e-10` by a one-dimensional rule
   that needs no model evaluations; the other random effects are integrated in closed form.
   Several coordinates in `S` are combined by expectation propagation: each density is replaced
@@ -395,6 +397,10 @@ fitted, because the derivatives of its normalizing constant are not available; a
   mean: for shapes from 0.7 to 2, 95 % of the errors in every model were below 0.1, and for a shape
   of 0.3 errors of about 1 occurred (`Weibull`). The errors of `FOCEI` are larger for Poisson and
   nonlinear Gaussian outcomes, up to 0.055 on average for shapes from 3 to 20.
+- With a nonlinear outcome the curvature of `ℓ` along a coordinate in `S` can be negative, mostly
+  for `Laplace`, and the parabola can then outgrow the tail of `p_j`. On an unbounded support it is
+  replaced by a function with the same value, slope and curvature at `m` whose curvature part
+  stays below the tail. The replacement is continuous in the parameters.
 - When the integrand has several separate peaks, for example with a periodic function of the
   random effect in the mean, the value can be wrong by more than 1 per level, as with the
   standard formula. [`GHQuadrature`](ghquadrature.md) at its default `level = :auto` can be used
