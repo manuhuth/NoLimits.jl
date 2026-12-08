@@ -790,7 +790,7 @@ end
             t = Covariate()
         end
         @randomEffects begin
-            u = RandomEffect(Gamma(2.0, 0.5); column = :SITE)
+            u = RandomEffect(Gamma(1.2, 0.5); column = :SITE)
             η = RandomEffect(MixtureModel([Distributions.Laplace(0.0, 0.3), Normal(0.0, 1.0)], [0.7, 0.3]); column = :ID)
         end
         @formulas begin
@@ -803,6 +803,8 @@ end
     θ = NoLimits.get_params(dm; scale = :untransformed)
     v = @test_logs (:warn, r"the quadrature rule is not split there") match_mode = :any ghq_marginal(dm, θ; level = 5)
     @test isfinite(v)
+    # Laplace expands at the mode with Normal densities in place of the mixtures, near u = 0
+    @test_logs (:warn, r"behaves like a power") match_mode = :any fit_model(dm, NoLimits.Laplace(); constants = (; σ = 0.3))
 end
 
 @testset "kinks of truncated and mixture random effects (#607)" begin

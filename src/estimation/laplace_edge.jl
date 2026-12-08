@@ -1142,6 +1142,15 @@ function _edge_exponent(d, e::Float64, s::Int, h::Float64)
     return abs(κ1 - κ(δ / 10)) <= 0.01 ? κ1 : NaN
 end
 
+# Where the batch is expanded: at its mode, or at the mode with Normal densities in place of the
+# mixtures when the levels of all mixtures are integrated (`_nest_mix_term`).
+function _edge_power_point(ebe_cache, bi, dm, info, θu, const_cache, cache, b, tctx)
+    mix = _kink_mixture(dm, info, θu, const_cache, cache)
+    (mix === nothing || length(_kink_combos(mix)) > 1) && return ebe_cache, bi, dm, const_cache, b, tctx
+    dmc, ebe, cc = only(_kink_foreach_part(tuple, dm, info, θu, const_cache, cache, b, mix))
+    return ebe, 1, dmc, cc, ebe.bstar_cache.b_star[1], _safe_theta_ctx(dmc, info, θu, cache)
+end
+
 # Post-fit: individuals per RE with a level whose estimated error exceeds `_EDGE_POWER_TOL`.
 function _edge_power_report(
         ebe_cache::_LaplaceCache, dm::DataModel, batch_infos, θu::ComponentArray,
@@ -1152,10 +1161,12 @@ function _edge_power_report(
     llc = ll_cache isa AbstractVector ? ll_cache[1] : ll_cache
     lc = get_laplace_cache(get_re_group_info(dm))
     for (bi, info) in enumerate(batch_infos)
-        b = ebe_cache.bstar_cache.b_star[bi]
-        (get_n_b(info) == 0 || length(b) != get_n_b(info) || iszero(_batch_weight(dm, get_inds(info)))) && continue
-        tctx = _safe_theta_ctx(dm, info, θu, llc)
-        (tctx === nothing || _power_batch(dm, info, θu, const_cache, llc, tctx) !== nothing) && continue
+        b0 = ebe_cache.bstar_cache.b_star[bi]
+        (get_n_b(info) == 0 || length(b0) != get_n_b(info) || iszero(_batch_weight(dm, get_inds(info)))) && continue
+        tctx0 = _safe_theta_ctx(dm, info, θu, llc)
+        (tctx0 === nothing || _power_batch(dm, info, θu, const_cache, llc, tctx0) !== nothing) && continue
+        ebe, i, dmx, cc, b, tctx = _edge_power_point(ebe_cache, bi, dm, info, θu, const_cache, llc, b0, tctx0)
+        tctx === nothing && continue
         hits = Tuple{Int, Symbol, Float64, Float64}[]   # coordinate, RE, κ, distance from the edge
         _edge_foreach_coord(dm, info, tctx.dists) do j, re, d
             for (e, s) in zip(_edge_support(d), (-1, 1))
@@ -1168,7 +1179,7 @@ function _edge_power_report(
         end
         isempty(hits) && continue
         P = try
-            _mode_negH(ebe_cache, bi, dm, info, θu, b, const_cache, llc, hmode, tctx)
+            _mode_negH(ebe, i, dmx, info, θu, b, cc, llc, hmode, tctx)
         catch err
             _is_numeric_error(err) || rethrow(err)
             continue
