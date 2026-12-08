@@ -3582,14 +3582,18 @@ Laplace, FOCEI, VEM, SAEM, MCEM, GHQuadrature.
   and returns the finer value once the two agree within 0.01 nats. With
   multi-dimensional batches, whose quadrature error alternates between odd and even
   levels, it compares level L with L + 2 and stops once that change is at most 0.01 nats
-  and smaller than the change from L - 2 to L. A change below 1e-9 relative counts as 0
-  and stops either search, also on a single L to L + 1 step when L + 2 exceeds the node
-  budget or `max_level`. The level used is reported with `@info`. The refinement stops at
-  `max_level` or at 10 000 nodes per batch; when the test is not met by then, a warning
-  with the last change between levels is issued and the last value is returned.
+  and smaller than the change from L - 2 to L, and levels L + 1 and L + 2 agree within
+  0.01 nats as well. This is a test on changes between levels, not an error bound. A
+  change below 1e-9 relative counts as 0 and stops either search, also on a single L to
+  L + 1 step when L + 2 exceeds the node budget or `max_level`. The level used is reported
+  with `@info`. The refinement stops at `max_level` or at 10 000 nodes per batch; when the
+  test is not met by then, a warning with the last change between levels is issued and
+  the last value is returned.
   An integer or a `NamedTuple` fixes the level as in `GHQuadrature`.
 - `max_level::Union{Nothing, Integer} = nothing`: highest level `level = :auto` refines to.
   `nothing` means 255 with scalar random effects and 15 with multi-dimensional batches.
+  If it cuts the scalar step from L to 2L + 1 short, the value at `max_level` must also
+  agree with the one at level `(max_level - 1) ÷ 2`.
 - `constants_re`: fixes specific RE levels on the natural scale.
 - `ode_args`, `ode_kwargs`: forwarded to the ODE solver (default: the fit's).
 - `serialization`: `EnsembleThreads()` (default) parallelizes over batches;
@@ -3855,7 +3859,7 @@ end
 #   return the finer value once the two agree within `tol` nats;
 # - multi-dimensional batches: the Smolyak error alternates between odd and even levels, so
 #   compare L with L + 2 and stop once that change is at most `tol` and smaller than the
-#   previous one (L - 2 to L).
+#   previous one (L - 2 to L), and level L + 1 agrees with L + 2 within `tol` as well.
 # A change below 1e-9 relative counts as 0 (rounding) and stops either search, also on a
 # single L to L + 1 step when L + 2 exceeds the node budget or `max_level`. The refinement
 # stops at `max_level` (default 255 scalar, 15 multi-dimensional) or at the node budget;
@@ -3914,13 +3918,22 @@ function _quadrature_auto_search(ll, fits, lvl::Int, max_level::Int, scalar::Boo
         cur = ll(nxt)
         step = _quadrature_auto_step(cur, prev)
         same = scalar || nxt == lvl + 2
-        if _quadrature_auto_done(scalar, step, same ? step_prev : NaN, tol)
-            why = scalar || step == 0 ? "levels $(lvl) and $(nxt) agree within $(tol)" :
-                "levels $(lvl) and $(nxt) agree within $(tol), closer than levels $(lvl - 2) and $(lvl)"
-            @info "get_loglikelihood_quadrature: level = $(nxt) ($(why))."
-            return cur
-        end
         seen = (lvl, nxt, step)
+        if _quadrature_auto_done(scalar, step, same ? step_prev : NaN, tol)
+            # Second pair: the errors of the two parities can have opposite signs, each changing
+            # slowly; for scalar batches only when `max_level` cuts the step to 2L + 1 short.
+            other = scalar ? max(1, (nxt - 1) ÷ 2) : nxt - 1
+            checked = step != 0 && other != lvl
+            gap = checked ? _quadrature_auto_step(cur, ll(other)) : 0.0
+            if gap <= tol
+                why = "levels $(lvl) and $(nxt) agree within $(tol)" *
+                    (scalar || step == 0 ? "" : ", closer than levels $(lvl - 2) and $(lvl)") *
+                    (checked ? ", and so do levels $(other) and $(nxt)" : "")
+                @info "get_loglikelihood_quadrature: level = $(nxt) ($(why))."
+                return cur
+            end
+            seen = (other, nxt, gap)
+        end
         prev, lvl, step_prev = cur, nxt, step
     end
     est = seen === nothing ? "no refinement step was made" :

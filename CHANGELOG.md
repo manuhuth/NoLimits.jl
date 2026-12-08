@@ -638,15 +638,15 @@ This release changes the plotting API without deprecation paths:
   `@preDifferentialEquation` case failed only at evaluation.
 
 - `get_marginal_likelihood` / `get_loglikelihood_quadrature` with the default
-  `level = :auto` use a new stopping rule (#533). With scalar random effects they compare
+  `level = :auto` use a new stopping rule (#533, #595). With scalar random effects they compare
   level L with 2L + 1, as the `GHQuadrature(level = :auto)` fit does; with
-  multi-dimensional batches they raise the level by one and stop once the changes
-  decrease and the remaining error extrapolated from the last two changes is at most
-  0.01 nats; otherwise they warn. The old test (two neighbouring levels within 0.01)
+  multi-dimensional batches they compare level L with L + 2 and stop once that change is
+  at most 0.01 nats and smaller than the previous one, and levels L + 1 and L + 2 agree
+  within 0.01 nats as well; otherwise they warn. The old test (two neighbouring levels within 0.01)
   stopped on algebraically converging rules up to 0.4 nats from the converged value.
   The refinement stops at the new keyword `max_level` (default 255 with scalar random
   effects, 15 with multi-dimensional batches) or at 10 000 nodes per batch, and then
-  warns with the remaining error extrapolated from the last two changes.
+  warns with the last change between levels.
   Returned values and the number of quadrature evaluations of default calls change.
 
 - Formula times that `DataModel` can compute from the data (`x(t - 0.5)`, and times
