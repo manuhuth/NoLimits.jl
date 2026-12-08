@@ -11,7 +11,8 @@
 #     log f(b̂) + q/2 log 2π - 1/2 logdet P + u_j²/2 + log Φ(z_j - u_j).
 # In general the term is the log Gaussian probability of the support box (both edges of a
 # coordinate together, #596) under the tilted expansion; exact for up to two coordinates
-# within 8.3 SD of an edge, the sum of the one-dimensional terms beyond. Edges farther than
+# within 8.3 SD of an edge. More of them are integrated along their nested structure
+# (laplace_nest.jl), or, without one, as a sum of one-dimensional terms. Edges farther than
 # 8.3 SD contribute exactly 0 in Float64, and such batches take the interior code path.
 #
 # A `Distributions.Laplace(μ, s)` random effect has a kink of log f at μ (#595): the slope
@@ -519,7 +520,7 @@ function _edge_warn_singular(dm::DataModel, info::REBatchInfo, θ::ComponentArra
         (isfinite(l) || isfinite(h) || _split_kink(d) !== nothing) && !(re in names) && push!(names, re)
         return nothing
     end
-    @warn "Laplace/FOCEI: the curvature -H of the random effect(s) $(join(names, ", ")) is singular at the empirical Bayes mode (for example additive random effects with a log density linear on the support, such as Exponential, or linear on each side of a kink, such as `Distributions.Laplace`), so the Laplace approximation is undefined. The objective is -Inf there. Use GHQuadrature or a random effect with curvature (e.g. a Normal random effect, on the log scale for a positive one)." maxlog = 1
+    @warn "Laplace/FOCEI: the curvature -H of the random effect(s) $(join(names, ", ")) is singular at the empirical Bayes mode (for example crossed random effects with a log density linear on the support, such as Exponential, or linear on each side of a kink, such as `Distributions.Laplace`), so the Laplace approximation is undefined. The objective is -Inf there. Use GHQuadrature or a random effect with curvature (e.g. a Normal random effect, on the log scale for a positive one)." maxlog = 1
     return nothing
 end
 
@@ -578,6 +579,9 @@ function _edge_obj_term(
         adaptive = hessian.adaptive, scale_factor = hessian.scale_factor,
         hmode = hmode, tctx = tctx, hess_cache = hess_cache, use_cache = use_cache
     )
+    # three or more coupled coordinates, or -H singular (laplace_nest.jl)
+    nested = _nest_obj_term(dm, info, θ, b, const_cache, cache, bi, logdet, H, coords; tctx = tctx, ebe = ebe)
+    nested === nothing || return nested
     # infeasible, not `nothing`: the block-arrow path factorizes the same matrix separately
     if logdet == Inf
         _edge_singular(H) && _edge_warn_singular(dm, info, θ, cache)
@@ -672,6 +676,8 @@ function _edge_grad_batch(
         hess_cache = hess_cache, use_cache = use_cache, coords = coords, kink = kink
     )
     val === nothing && return nothing
+    haskey(val, :nest) &&
+        return _nest_grad_term(dm, info, θ, b, const_cache, cache, bi, coords, val; hmode = hmode, bstar_cache = bstar_cache)
     kink === missing &&
         (kink = _edge_kink_set(dm, info, θ, b, const_cache, cache, bi, ebe, coords))
     nb = length(b)
@@ -878,7 +884,11 @@ function _edge_kinks(dm::DataModel, info::REBatchInfo, tctx)
     drop = zeros(length(μ))
     _edge_foreach_coord(dm, info, tctx.dists) do j, _, d
         m = _split_kink(d)
-        m === nothing && return nothing
+        if m === nothing   # a mixture with one kink
+            ks = _re_kinks(d)
+            length(ks) == 1 && ((μ[j], drop[j]) = (_kink_up(ks[1][1]), ks[1][2]))
+            return nothing
+        end
         μ[j] = _kink_up(m)
         drop[j] = 2 / Float64(_laplace_value(scale(_kink_laplace(d))))
         return nothing

@@ -739,18 +739,24 @@ This release changes the plotting API without deprecation paths:
   Gaussian expansion at a mode held there overstated the marginal likelihood without bound
   as the scale goes to 0. Objective values, gradients and estimates of models with such
   random effects change. Fits with held modes log an info message and keep their
-  convergence flag. In batches with several such coordinates, `GHQuadrature` uses their
-  conditional independence given the other random effects (for example individuals nested
-  in sites). Batches with more than 6 coupled coordinates near their kinks are not split;
-  with a held mode these warn and are marked as not converged.
+  convergence flag. In batches with several such coordinates, for example individuals nested
+  in sites, the nodes of `GHQuadrature` follow the conditional densities of the coordinates,
+  and the rule is exact at every level when the rest of the log joint density is quadratic.
+  Crossed Laplace random effects are covered by an approximate rule; a fit warns and is marked
+  as not converged when its values at levels 2 and 3 differ by more than 0.05.
 
 - The inner solve of `Laplace`, `FOCEI` and `GHQuadrature` releases a Laplace random effect
   from its kink when the slopes on both sides have the same sign (#618). With individuals
   nested in a site it could stop at a point that is not the mode, which gave wrong empirical
-  Bayes estimates and marginal likelihoods without a warning. `Laplace` and `FOCEI` now warn,
-  and mark the fit as not converged, when three or more correlated coordinates lie so close to
-  their kinks that the approximation is inaccurate. With Laplace random effects on two nested
-  levels the objective is still `-Inf`; the warning now names them and the reason.
+  Bayes estimates and marginal likelihoods without a warning.
+
+- `Laplace` and `FOCEI` integrate the expansion of batches with three or more coupled random
+  effects near a kink or a support edge along their nested structure, for example individuals
+  in a site (#618). The sum of one-dimensional terms used before was up to 11 too low per site.
+  Laplace random effects on both levels, and additive random effects such as two `Exponential`
+  ones, no longer give an objective of `-Inf`. Objective values, gradients and estimates of such
+  models change. For batches without this structure, for example with crossed random effects,
+  the sum or `-Inf` remains, with a warning.
 
 - The constrained inner solve no longer stops at its starting point when the last Newton steps
   change the log joint density by less than its rounding error. Warm-started solves with Laplace
@@ -764,14 +770,14 @@ This release changes the plotting API without deprecation paths:
   convergence at a wrong estimate. The integral over a truncated Laplace random effect is
   now split at the kink, as for `Distributions.Laplace`, and mixtures (also truncated or
   affine ones) are integrated by component, which changes objective values and estimates of
-  such models. A mode at or near the kink of a mixture with several levels in a batch still
-  gives a warning, and the fit is marked as not converged. `GHQuadrature` does the same where
-  the rest of the log joint density is not concave at the kink.
+  such models. This includes several levels of a mixture in a batch with a nested structure and
+  levels fixed by `constants_re`. Without such a structure, a mode at or near the kink of a
+  mixture still gives a warning, and the fit is marked as not converged. `GHQuadrature` does the
+  same where the rest of the log joint density is not concave at the kink.
 
 - `GHQuadrature` splits its rule at the kink of a Laplace random effect also in a batch with
-  another random effect of bounded support (`LogNormal`, `Beta`, ...). Next to a random effect
-  whose density is positive on the edge of its support, such as `Gamma(1, θ)`, the split rule
-  can still be inaccurate, and the fit warns and is marked as not converged.
+  another random effect of bounded support (`LogNormal`, `Beta`, ...), and next to one whose
+  density is positive on the edge of its support, such as `Gamma(1, θ)`.
 
 - `Laplace` and `FOCEI` no longer lose batches with two `Distributions.Laplace` random
   effects whose mode lies several posterior standard deviations from a steep kink: the

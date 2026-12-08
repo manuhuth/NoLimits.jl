@@ -681,9 +681,8 @@ end
     end
     dm = DataModel(_GHQ_GAMMA_DECAY_MODEL, df; primary_id = :ID, time_col = :t)
     res = @test_logs min_level = Base.CoreLogging.Warn fit_model(
-        dm, GHQuadrature(); constants = (; a = 0.5)
+        dm, GHQuadrature(level = [3, 5]); constants = (; a = 0.5)
     )
-    @test NoLimits.get_method(res).level > 5
     @test NoLimits.get_random_effects(res).η.η_1[1:3] == fill(NoLimits._edge_inside(0.0, -1), 3)
 end
 

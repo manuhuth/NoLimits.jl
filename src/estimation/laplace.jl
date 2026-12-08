@@ -3697,9 +3697,10 @@ function _laplace_grad_term(
     )
     # mixtures with a kinked component (laplace_kink.jl)
     mix = _kink_mixture(dm, info, θ, const_cache, cache)
-    mix === nothing || return _kink_mixture_term(
-        dm, info, θ, b, const_cache, cache, mix; hessian = hessian, hmode = hmode, grad = true
-    )
+    r = mix === nothing ? nothing : _kink_mixture_term(
+            dm, info, θ, b, const_cache, cache, mix; hessian = hessian, hmode = hmode, grad = true
+        )
+    r === nothing || return r
     # one-sided term near a support edge of a bounded random effect (laplace_edge.jl)
     if ebe_cache.edge
         res = _power_term(
@@ -3752,9 +3753,10 @@ function _laplace_obj_term(
         pool, ad_cache; hessian::LaplaceHessianOptions, hmode::_HessMode, use_cache::Bool
     )
     mix = _kink_mixture(dm, info, θ, const_cache, cache)
-    mix === nothing || return _kink_mixture_term(
-        dm, info, θ, b, const_cache, cache, mix; hessian = hessian, hmode = hmode, grad = false
-    )
+    r = mix === nothing ? nothing : _kink_mixture_term(
+            dm, info, θ, b, const_cache, cache, mix; hessian = hessian, hmode = hmode, grad = false
+        )
+    r === nothing || return r
     # one-sided term near a support edge of a bounded random effect (laplace_edge.jl)
     if ebe_cache.edge
         r = _power_term(
@@ -4383,6 +4385,16 @@ end
 # exceeds the prior's own by 4.6 nats in that direction alone.
 const _SINGULAR_MODE_TOL = 1.0e-4
 
+function _mode_singular(dm::DataModel, info::REBatchInfo, θu, b, negH, const_cache, llc, edge::Bool)
+    P = ForwardDiff.hessian(x -> -_re_prior_logf_batch(dm, info, θu, x, const_cache, llc), b)
+    (all(isfinite, negH) && all(isfinite, P)) || return false
+    ok(N) = cholesky(Symmetric(negH[N, N] .- _SINGULAR_MODE_TOL .* P[N, N]); check = false).info == 0
+    ok(eachindex(b)) && return false
+    # coordinates of a nested integral may have no curvature (laplace_nest.jl)
+    R = edge ? _nest_coords(dm, info, θu, b, -negH, const_cache, llc) : nothing
+    return R === nothing || !ok(setdiff(eachindex(b), R))
+end
+
 # Post-fit (#586): the Laplace objective is +Inf on every surface where an EB mode splits
 # (-H singular there), so the optimizer can end on one. Tests -H - τP ≻ 0 per batch at the
 # cold modes; P need not be definite (then the test is close to -H ≻ 0). Returns true when
@@ -4410,9 +4422,17 @@ function _warn_singular_modes(
             _is_numeric_error(err) || rethrow(err)
             continue
         end
-        P = ForwardDiff.hessian(x -> -_re_prior_logf_batch(dm, info, θu, x, const_cache, llc), b)
-        (all(isfinite, negH) && all(isfinite, P)) || continue
-        cholesky(Symmetric(negH .- _SINGULAR_MODE_TOL .* P); check = false).info == 0 && continue
+        _mode_singular(dm, info, θu, b, negH, const_cache, llc, edge) || continue
+        # of a mixture with a kinked component only the parts are expanded (laplace_kink.jl)
+        mix = _kink_mixture(dm, info, θu, const_cache, llc)
+        if mix !== nothing
+            bad = _kink_foreach_part(dm, info, θu, const_cache, llc, b, mix) do dmc, ebe, cc
+                bc = ebe.bstar_cache.b_star[1]
+                H = _laplace_hessian_b(dmc, info, θu, bc, cc, llc, nothing, 1)
+                _mode_singular(dmc, info, θu, bc, -H, cc, llc, edge)
+            end
+            any(bad) || continue
+        end
         append!(ids, string.(_individual_id.(Ref(dm), get_inds(info))))
     end
     isempty(ids) && return false

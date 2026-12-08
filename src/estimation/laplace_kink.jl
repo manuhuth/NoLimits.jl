@@ -474,15 +474,20 @@ function _re_kink_unsplit(
     ks = _re_batch_kinks(dm, info, θf, cache)
     isempty(ks) && return false
     mix = _kink_mixture(dm, info, θf, const_cache, cache)
-    mix === nothing || return any(
-        _kink_foreach_part(dm, info, θf, const_cache, cache, b, mix) do dmc, ebe
-            _re_kink_unsplit(dmc, info, θf, ebe.bstar_cache.b_star[1], const_cache, cache; ghq = ghq)
+    if mix !== nothing
+        bad = _kink_foreach_part(dm, info, θf, const_cache, cache, b, mix) do dmc, ebe, cc
+            bc = ebe.bstar_cache.b_star[1]
+            _kink_leaves(mix) ? !_nest_mix_covered(dm, dmc, info, θf, bc, cc, cache, mix; ghq = ghq) :
+                _re_kink_unsplit(dmc, info, θf, bc, cc, cache; ghq = ghq)
         end
-    )
+        any(bad) || return false
+        _kink_leaves(mix) || return true
+    end
     if ghq
         m = build_re_measure_from_batch(info, θf, const_cache, dm, cache)
         unbounded = m isa CompositeRE && m.unbounded
         mk = _ghq_kink_measure(dm, info, θf, const_cache, cache, b; unbounded = unbounded)
+        mk === nothing || _kink_rule_error(mk, dm, info, θf, const_cache, cache) <= _KINK_RULE_TOL || return true
         # next to a density that is positive on its support edge, such as Gamma(1, θ), the split
         # rule can still be off by 0.1 or more
         (mk === nothing || _kink_edge_partner(mk, dm, info, θf, b, cache)) || filter!(k -> !k.split, ks)
@@ -516,6 +521,7 @@ function _kink_sum_error(
     e = _edge_values(dm, info, θ, cache, coords)
     bs = _edge_snap(Float64[_laplace_value(x) for x in b], coords, e)
     H = _laplace_hessian_b(dm, info, θ, bs, const_cache, cache, nothing, 1)
+    _nest_coords(dm, info, θ, bs, H, const_cache, cache) === nothing || return 0.0   # no sum is taken
     _edge_full_rank(H) || return 0.0   # -Inf, reported by `_edge_warn_singular`
     C = cholesky(Symmetric(-H))
     g = _logfb_gradient(_LaplaceLogfBatch(dm, info, θ, const_cache, cache), bs)
@@ -528,6 +534,17 @@ function _kink_sum_error(
     filter!(j -> t[j] != 0, js)   # exactly 0 beyond 8.3 SD
     length(js) < 3 && return 0.0
     return sum(abs(term(i, k) - t[i] - t[k]) for (n, i) in enumerate(js) for k in js[(n + 1):end])
+end
+
+# Error estimate for the conditional and the sequential rule, whose nodes only approximate the
+# expansion: the difference between levels 2 and 3. Zero for the other rules.
+const _KINK_RULE_TOL = 0.05
+function _kink_rule_error(mk, dm::DataModel, info::REBatchInfo, θ::ComponentArray, const_cache, cache)
+    p = first(mk.pieces)
+    (p isa _KinkTransportRE ? p.piece : p) isa Union{KinkCondRE, KinkSeqRE} || return 0.0
+    v(l) = _ghq_measure_ll(dm, info, θ, mk, get_sparse_grid(get_n_b(info), l), const_cache, cache, false)
+    d = abs(v(3) - v(2))
+    return isnan(d) ? Inf : d
 end
 
 function _kink_edge_partner(mk, dm, info, θ, b, cache)
@@ -563,11 +580,11 @@ _re_kink_batches(n) = "$(n) batch$(n == 1 ? "" : "es")"
 function _warn_re_kink(label::AbstractString, n::Integer; ghq::Bool, fit::Bool = false)
     n > 0 || return false
     what = ghq ? "quadrature rule" : "Laplace approximation"
-    mix = "a mixture distribution with several levels, or a level fixed by `constants_re`, in the batch"
-    why = ghq ? "$(mix), more than $(_GHQ_MAX_KINKS) coupled Laplace random-effect coordinates, or a mode at which the rest of the log joint density is not concave" : mix
+    mix = "a mixture distribution with several levels in a batch without a nested structure, e.g. with crossed random effects"
+    why = ghq ? "a mode at which the rest of the log joint density is not concave" : mix
     edge = ", or it is split but not accurate enough ($(
-        ghq ? "next to a random effect whose density is positive on the edge of its support" :
-            "three or more correlated random-effect coordinates near a kink or a support edge, e.g. individuals nested in a site, for which one-dimensional terms are added up; GHQuadrature takes their correlation into account"
+        ghq ? "many coupled coordinates without a nested structure, e.g. crossed random effects, or next to a random effect whose density is positive on the edge of its support; a higher level reduces the error" :
+            "three or more correlated random-effect coordinates near a kink or a support edge without a nested structure, e.g. crossed random effects, for which one-dimensional terms are added up; GHQuadrature takes their correlation into account"
     ))"
     @warn "$(label): the empirical Bayes modes of $(_re_kink_batches(n)) lie at or near the location of a `Distributions.Laplace` random-effect distribution or component, where the log density has a kink, and the $(what) is not split there ($(why))$(edge). A mode-centered $(what) that is not split does not hold at a kink: its value can exceed the marginal likelihood by an amount that grows without bound as the Laplace scale goes to 0. SAEM, MCEM and MCMC do not use this approximation.$(fit ? " The fit is marked as not converged." : "")"
     return true
@@ -647,7 +664,9 @@ function _ghq_kink_transport(
         r === nothing || (best !== nothing && best.logf >= r.logf) || (best = r)
     end
     best === nothing && return nothing
-    js, sg, act = _edge_coords(dm, info, θf, best.b, ll_cache)
+    found = _edge_coords(dm, info, θf, best.b, ll_cache)
+    found === nothing && return nothing   # e.g. a mixture with several levels
+    js, sg, act = found
     own = findall(j -> iskink[j], js)
     coords = (js[own], sg[own], act[own])
     ef = _edge_values(dm, info, θf, ll_cache, coords)
@@ -671,67 +690,220 @@ function _kink_separator(H::AbstractMatrix, kj::Vector{Int})
     return
 end
 
-# The split rule of a batch. With two or more Laplace coordinates the conditional rule comes
-# first: it needs fewer pieces and is more accurate than the joint split.
-function _ghq_kink_rule(F, b, H0, coords, ef, e, prior)
-    pieces = count(==(0), coords[2]) > 1 ? _ghq_kink_cond(F, b, H0, coords, ef, e, prior) : nothing
-    return pieces === nothing ? _ghq_kink_pieces(F, b, H0, coords, ef, e, prior) : pieces
+# The split rule of a batch: one coordinate with a kink is split into its two sides. With more
+# coordinates with a kink, a support edge or a mixture distribution (`leaves`, see
+# `_ghq_kink_cond`) the nodes follow the nested integral of the expansion; without such a
+# structure (e.g. crossed random effects) the conditional rule, then the sequential rule.
+function _ghq_kink_rule(F, b, H0, coords, ef, e, prior; leaves = _ -> ())
+    J = union(coords[1], Int[l[1] for l in leaves(ef)])
+    if length(J) > 1 || !isempty(leaves(ef))
+        for rule in (_ghq_kink_nest, _ghq_kink_cond, _ghq_kink_seq)
+            pieces = rule(F, b, H0, coords, ef, e, prior; leaves = leaves)
+            pieces === nothing || return pieces
+        end
+        isempty(leaves(ef)) || return nothing
+    end
+    return _ghq_kink_pieces(F, b, H0, coords, ef, e, prior)
 end
 
-# The conditional rule (arguments as `_ghq_kink_pieces`): only a set of at most
-# `_GHQ_MAX_KINKS` Laplace coordinates that separates the others, e.g. the site effect of
-# individuals nested in sites, is split jointly ([`KinkCondRE`](@ref)). H0 can be singular, as
-# for a Laplace site effect next to Laplace individual effects. `nothing`: the set is larger,
-# a Laplace distribution is truncated, or the others have no curvature.
-function _ghq_kink_cond(F, b::Vector{Float64}, H0::AbstractMatrix, coords, ef, e, prior)
-    js, sg, _ = coords
-    all(in((0, 2)), sg) || return nothing
-    all(isfinite, H0) || return nothing
-    at(j, s) = findfirst(m -> js[m] == j && sg[m] == s, eachindex(js))
-    kj = js[findall(==(0), sg)]
-    sep = _kink_separator(H0, kj)
-    length(sep) > _GHQ_MAX_KINKS && return nothing
-    L = setdiff(kj, sep)
-    all(j -> H0[j, j] < 0, L) || return nothing
-    C = setdiff(eachindex(b), L)
+# The rule along the nested integral of the expansion ([`KinkNestRE`](@ref)), or `nothing`.
+function _ghq_kink_nest(F, b::Vector{Float64}, H0::AbstractMatrix, coords, ef, e, prior; leaves = _ -> ())
+    st = _nest_structure(H0, union(coords[1], Int[l[1] for l in leaves(ef)]))
+    st === nothing && return nothing
     xHg = _ghq_kink_center(F, b, H0, coords, ef, e)
     xHg === nothing && return nothing
+    x, H, g = xHg
+    r = _nest_problem(zero(eltype(x)), g, H, x, e, coords, st, leaves(e))
+    r === nothing && return nothing
+    p, o = r
+    isfinite(_nest_integral(p.prim === nothing ? p : p.prim, st.nodes)) || return nothing
+    T = eltype(p.h)
+    R, N = st.R, setdiff(eachindex(b), st.R)
+    js = union(coords[1], Int[l[1] for l in leaves(ef)])
+    sup = _kink_coord_support(js, coords, ef, leaves(ef))
+    support = NTuple{2, Float64}[(k = findfirst(==(j), js); k === nothing ? (-Inf, Inf) : sup[k]) for j in R]
+    xN, B, U, ldU = T[], zeros(T, 0, length(R)), zeros(T, 0, 0), zero(T)
+    if !isempty(N)
+        C = cholesky(Symmetric(Matrix{T}(-H[N, N])); check = false)
+        issuccess(C) || return nothing
+        B = C \ Matrix{T}(H[N, R])
+        xN = Vector{T}(x[N] + C \ Vector{T}(g[N]) + B * (o - x[R]))
+        U = Matrix{T}(inv(C.U))
+        ldU = -logdet(C) / 2
+    end
+    return [
+        KinkNestRE(
+            p, st.nodes, R, N, o, support, xN, B, U, ldU, prior,
+            Dict{Tuple{Int, Vector{Float64}}, Any}(), Dict{Tuple{Int, Vector{Float64}}, NTuple{2, T}}()
+        ),
+    ]
+end
+
+# Coordinates with a kink, a support edge or a mixture distribution (`mixed`): the pieces of
+# their log density around an origin, and slope and Hessian (gs, Hs) of the expansion (x, H, g)
+# without these densities.
+function _kink_coord_pieces(x, H, g, e, coords, lv, ::Type{T}) where {T}
+    js, sg, _ = coords
+    gs, Hs = T.(g), T.(H)   # copies
+    kj = Int[]
+    pcs, o = Vector{_NestPiece{T}}[], T[]
+    for j in unique(js)
+        p, oj = _nest_kink_pieces(j, x, coords, e, T)
+        push!(kj, j)
+        push!(pcs, p)
+        push!(o, oj)
+        m = findfirst(m -> js[m] == j && sg[m] == 2, eachindex(js))
+        m === nothing || (gs[j] += _laplace_value(x[j] - oj) >= 0 ? e[m] : -e[m])
+    end
+    for (j, d, s) in lv
+        oj = convert(T, _nest_origin(d))
+        p = _nest_mix_pieces(d, oj, T)
+        p === nothing && return nothing
+        push!(kj, j)
+        push!(pcs, p)
+        push!(o, oj)
+        gs[j] += (x[j] - s.μ) / s.σ^2
+        Hs[j, j] += inv(s.σ^2)
+    end
+    return (; kj, pcs, o, gs, Hs)
+end
+
+# Range of each coordinate of `kj` (`_kink_coord_pieces`), inside its support edges.
+function _kink_coord_support(kj, coords, ef, lv)
+    js, sg, _ = coords
+    return map(kj) do j
+        k = findfirst(l -> l[1] == j, lv)
+        l, u = k === nothing ? (-Inf, Inf) : _edge_support(lv[k][2])
+        for m in eachindex(js)
+            js[m] == j && sg[m] == -1 && (l = ef[m])
+            js[m] == j && sg[m] == 1 && (u = ef[m])
+        end
+        (isfinite(l) ? _edge_inside(l, -1) : l, isfinite(u) ? _edge_inside(u, 1) : u)
+    end
+end
+
+# The conditional rule (arguments as `_ghq_kink_pieces`): only a set of coordinates with at most
+# `_GHQ_MAX_KINKS` kinks that separates the others is split jointly ([`KinkCondRE`](@ref)). H0 can be singular, as
+# for a Laplace site effect next to Laplace individual effects. `leaves(e)`: coordinates with a
+# mixture distribution (`_nest_mix_leaves`) at the θ of e, for which F has a Normal distribution.
+# `nothing`: the set has more kinks or contains a mixture, or the others have no curvature.
+function _ghq_kink_cond(F, b::Vector{Float64}, H0::AbstractMatrix, coords, ef, e, prior; leaves = _ -> ())
+    js, sg, act = coords
+    all(isfinite, H0) || return nothing
+    at(j, s) = findfirst(m -> js[m] == j && sg[m] == s, eachindex(js))
+    mixed = Int[l[1] for l in leaves(ef)]
+    # a coordinate with a support edge only separates rather than one with a kink
+    kj = vcat(sort(unique(js); by = j -> at(j, 0) !== nothing), mixed)
+    sep = _kink_separator(H0, kj)
+    (count(j -> at(j, 0) !== nothing, sep) > _GHQ_MAX_KINKS || any(in(mixed), sep)) && return nothing
+    L = setdiff(kj, sep)
+    C = setdiff(eachindex(b), L)
+    all(j -> H0[j, j] <= 0, L) || return nothing
+    xHg = _ghq_kink_center(F, b, H0, coords, ef, e)
+    xHg === nothing && return nothing
+    support = _kink_coord_support(L, coords, ef, leaves(ef))
     function marginal(x, H, g, e)
         T = promote_type(eltype(x), eltype(H), eltype(g), eltype(e))
-        gs = T.(g)   # slope without the Laplace densities (a copy)
-        for j in kj
-            gs[j] += x[j] >= e[at(j, 0)] ? e[at(j, 2)] : -e[at(j, 2)]
+        k = _kink_coord_pieces(x, H, g, e, coords, leaves(e), T)
+        k === nothing && return nothing
+        (; gs, Hs) = k
+        iL = Int[findfirst(==(j), k.kj) for j in L]
+        μ = k.o[iL]
+        pcs = map(zip(iL, L)) do (i, j)
+            # an untruncated Laplace distribution has its own map
+            at(j, 0) !== nothing && at(j, -1) === nothing && at(j, 1) === nothing ? _NestPiece{T}[] : k.pcs[i]
         end
-        μ, r = T[e[at(j, 0)] for j in L], T[e[at(j, 2)] for j in L]
+        r = T[
+            at(j, 2) !== nothing ? e[at(j, 2)] : isempty(p) ? zero(T) : maximum(q -> abs(gs[j] + q[3]), p)
+                for (j, p) in zip(L, pcs)
+        ]
         κ = μ .- x[L]
+        # an individual without data has no curvature: the Laplace density alone bounds it
+        s = T[inv(sqrt(max(-Hs[j, j], 1.0e-12 * r[i]^2))) for (i, j) in enumerate(L)]
         return _KinkMarginal{T}(
-            C, L, x[C], gs[C] .+ H[C, L] * κ, -H[C, C], -H[L, C],
-            gs[L] .+ diag(H)[L] .* κ, μ, r, T[inv(sqrt(-H[j, j])) for j in L],
-            T[j in sep ? e[at(j, 0)] : x[j] for j in C], T[j in sep ? e[at(j, 2)] : 0 for j in C]
+            C, L, x[C], gs[C] .+ Hs[C, L] * κ, -Hs[C, C], -Hs[L, C],
+            gs[L] .+ diag(Hs)[L] .* κ, μ, r, s,
+            T[at(j, 0) === nothing ? x[j] : e[at(j, 0)] for j in C],
+            T[at(j, 2) === nothing ? 0 : e[at(j, 2)] for j in C], pcs, support
         )
     end
     m = marginal(xHg..., e)
+    (m === nothing || !all(s -> isfinite(_laplace_value(s)), m.s)) && return nothing
     T = eltype(m.xC)
     ldS = sum(log, m.s; init = zero(T))
     if isempty(C)
         pieces = [KinkSplitRE(T[], zeros(T, 0, 0), Int[], 0, T[], T[], T[], NTuple{2, Float64}[], zero(T), nothing, 0)]
     else
-        vals(v) = map(x -> Float64(_laplace_value(x)), v)
+        vals(v) = map(x -> Float64(_scalar_value(x)), v)
         m0 = marginal(b, H0, vals(xHg[3]), ef)
-        pos = findall(in(sep), C)
-        at_kink = fill(NaN, length(C))
-        at_kink[pos] .= _kink_up.(m0.μC[pos])
-        unb = fill(Inf, length(C))
-        c = _edge_pin(m0, b[C], nothing, -unb, unb, 1.0e-6; kinks = (at_kink, 2 .* m0.rC))
+        lo, hi, at_kink = fill(-Inf, length(C)), fill(Inf, length(C)), fill(NaN, length(C))
+        own = findall(in(C), js)
+        for k in own
+            c = findfirst(==(js[k]), C)
+            sg[k] == 0 && (at_kink[c] = _kink_up(ef[k]))
+            sg[k] == -1 && (lo[c] = _edge_inside(ef[k], -1))
+            sg[k] == 1 && (hi[c] = _edge_inside(ef[k], 1))
+        end
+        c = _edge_pin(m0, b[C], nothing, lo, hi, 1.0e-6; kinks = (at_kink, 2 .* m0.rC))
         c === nothing && return nothing
-        cc = (repeat(pos, 2), repeat([0, 2]; inner = length(pos)), vcat(c.b[pos] .== at_kink[pos], falses(length(pos))))
+        hold(k, i) = sg[k] == 2 ? false : c.b[i] == (sg[k] == 0 ? at_kink : sg[k] == -1 ? lo : hi)[i]
+        pos = Int[findfirst(==(js[k]), C) for k in own]
         pieces = _ghq_kink_pieces(
-            m, c.b, _logfb_hessian(m0, c.b), cc, vcat(m0.μC[pos], m0.rC[pos]),
-            vcat(m.μC[pos], m.rC[pos]), nothing; centered = true
+            m, c.b, _logfb_hessian(m0, c.b), (pos, sg[own], Bool[hold(k, i) for (k, i) in zip(own, pos)]),
+            ef[own], e[own], nothing; centered = true
         )
         pieces === nothing && return nothing
     end
     return [KinkCondRE(p, m, ldS + p.log_det_S, prior, length(b)) for p in pieces]
+end
+
+# Order of the coordinates for the sequential rule: the one coupled to most of the remaining
+# ones first, e.g. a site effect, so that the last ones are independent given the others.
+function _kink_order(H::AbstractMatrix)
+    rest, out = collect(axes(H, 1)), Int[]
+    while true
+        deg = [count(i -> i != j && !iszero(H[i, j]), rest) for j in rest]
+        all(iszero, deg) && return append!(out, rest)
+        push!(out, popat!(rest, argmax(deg)))
+    end
+    return
+end
+
+# The sequential rule ([`KinkSeqRE`](@ref), arguments as `_ghq_kink_cond`) for batches without a
+# small separating set, e.g. crossed random effects: one piece for any number of kinks.
+function _ghq_kink_seq(F, b::Vector{Float64}, H0::AbstractMatrix, coords, ef, e, prior; leaves = _ -> ())
+    all(isfinite, H0) || return nothing
+    xHg = _ghq_kink_center(F, b, H0, coords, ef, e)
+    xHg === nothing && return nothing
+    x, H, g = xHg
+    T = promote_type(eltype(x), eltype(H), eltype(g), eltype(e))
+    k = _kink_coord_pieces(x, H, g, e, coords, leaves(e), T)
+    k === nothing && return nothing
+    order = _kink_order(H0)
+    n = length(order)
+    own = [findfirst(==(j), k.kj) for j in order]
+    o = T[i === nothing ? x[j] : k.o[i] for (i, j) in zip(own, order)]
+    pcs = [i === nothing ? _NestPiece{T}[] : k.pcs[i] for i in own]
+    sup = _kink_coord_support(k.kj, coords, ef, leaves(ef))
+    support = NTuple{2, Float64}[i === nothing ? (-Inf, Inf) : sup[i] for i in own]
+    Q = -k.Hs[order, order]
+    h = k.gs[order] + Q * (x[order] - o)
+    sites = _kink_sites(h, Q, pcs)
+    sites === nothing && return nothing
+    P, G, B = zeros(T, n), zeros(T, n), zeros(T, n, n)
+    for i in 1:n   # the later coordinates are integrated out with their Gaussian sites
+        l = (i + 1):n
+        C = cholesky(Symmetric(Q[l, l] + Diagonal(sites.τ[l])); check = false)
+        issuccess(C) || return nothing
+        W = C \ Q[l, i]
+        P[i] = Q[i, i] - dot(Q[i, l], W)
+        G[i] = h[i] - dot(W, h[l] + sites.ν[l])
+        for a in 1:(i - 1)
+            B[i, a] = Q[i, a] - dot(W, Q[l, a])
+        end
+        (isempty(pcs[i]) && !(_laplace_value(P[i]) > 0)) && return nothing
+    end
+    return [KinkSeqRE(order, o, pcs, support, P, G, B, prior)]
 end
 
 # Mixtures with a `Distributions.Laplace` component, truncations and affine maps of them (#607).
@@ -774,35 +946,39 @@ _kink_composite(d::Union{MixtureModel, Distributions.AffineDistribution, Truncat
 
 const _KINK_MAX_PARTS = 64
 
-# The random effects of a batch that are integrated by component, as (index, level, name,
-# number of components), or `nothing`. The distribution builder does not know the level, so
-# these have one free level and no level fixed by `constants_re` in the batch.
+# The random effects of a batch with such a distribution as (index, name, number of components),
+# or `nothing`. One with several free levels in the batch has the number 0: the product over the
+# components of all levels is not formed, its levels are leaves of a nested integral
+# (laplace_nest.jl), and so are all of them beyond `_KINK_MAX_PARTS` combinations.
 function _kink_mixture(dm::DataModel, info::REBatchInfo, θ::ComponentArray, const_cache::REConstantsCache, cache::_LLCache)
     (cache.re_kink && get_n_b(info) > 0) || return nothing
     tctx = _safe_theta_ctx(dm, info, _laplace_floatize(θ), cache)
     tctx === nothing && return nothing
-    lc = get_laplace_cache(get_re_group_info(dm))
     out = Tuple{Int, Symbol, Int}[]
-    for (ri, re) in enumerate(get_re_names(lc))
-        (get_is_scalar(get_re_info(info)[ri]) && length(tctx.dists[ri]) == 1) || continue
-        d = getproperty(only(tctx.dists[ri]), re)
-        _kink_composite(d) || continue
-        any(i -> any(id -> const_cache.is_const[ri][id], lc.ind_level_ids[i][ri]), get_inds(info)) && continue
-        push!(out, (ri, re, length(_kink_parts(d))))
+    for (ri, re) in enumerate(get_re_names(get_laplace_cache(get_re_group_info(dm))))
+        get_is_scalar(get_re_info(info)[ri]) || continue
+        ds = [getproperty(d, re) for d in tctx.dists[ri]]
+        any(_kink_composite, ds) || continue
+        push!(out, (ri, re, length(ds) == 1 ? length(_kink_parts(only(ds))) : 0))
     end
-    (isempty(out) || prod(last, out) > _KINK_MAX_PARTS) && return nothing
+    isempty(out) && return nothing
+    prod(m -> max(m[3], 1), out) > _KINK_MAX_PARTS && (out = [(ri, re, 0) for (ri, re, _) in out])
     return out
 end
+_kink_leaves(mix) = any(m -> m[3] == 0, mix)
 
-# All combinations of components, and their log weights at θ.
-_kink_combos(mix) = vec(collect(Iterators.product((1:m[3] for m in mix)...)))
+# All combinations of components (0: not separated), and their log weights at θ.
+_kink_combos(mix) = vec(collect(Iterators.product((m[3] == 0 ? (0:0) : (1:m[3]) for m in mix)...)))
 function _kink_logweights(dm::DataModel, info::REBatchInfo, θ::ComponentArray, cache::_LLCache, mix)
     dists = _batch_re_dists(dm, info, _symmetrize_psd_params(θ, get_fixed(get_model(dm))), cache)
-    lw = [first.(_kink_parts(getproperty(only(dists[ri]), re))) for (ri, re, _) in mix]
-    return eltype(θ)[sum(lw[k][c[k]] for k in eachindex(c)) for c in _kink_combos(mix)]
+    lw = [n == 0 ? nothing : first.(_kink_parts(getproperty(only(dists[ri]), re))) for (ri, re, n) in mix]
+    return eltype(θ)[
+        sum((lw[k][c[k]] for k in eachindex(c) if c[k] > 0); init = zero(eltype(θ))) for c in _kink_combos(mix)
+    ]
 end
 
-# Distribution builder that returns component `part[k]` of the random effect `names[k]`.
+# Distribution builder that returns component `part[k]` of the random effect `names[k]`, or a
+# Normal distribution in its place for `part[k]` 0 (`_nest_surrogate`).
 struct _KinkPartBuilder{B, N}
     f::B
     names::NTuple{N, Symbol}
@@ -810,7 +986,12 @@ struct _KinkPartBuilder{B, N}
 end
 function (b::_KinkPartBuilder)(args...)
     d = b.f(args...)
-    return merge(d, NamedTuple{b.names}(map((n, k) -> _kink_parts(getproperty(d, n))[k][2], b.names, b.part)))
+    return merge(d, NamedTuple{b.names}(map((n, k) -> _kink_part(getproperty(d, n), k), b.names, b.part)))
+end
+function _kink_part(d, k::Int)
+    k == 0 && return _kink_composite(d) ? _nest_surrogate(d) : d
+    ps = _kink_parts(d)   # a level fixed by `constants_re` can have another distribution
+    return k <= length(ps) ? ps[k][2] : d
 end
 
 function _kink_part_dm(dm::DataModel, mix, part)
@@ -841,13 +1022,21 @@ function _kink_part_mode(dm::DataModel, info::REBatchInfo, θ::ComponentArray, c
     return ebe
 end
 
-# f(dm of the component, its eval cache) for every combination of components.
+# f(dm of the component, its eval cache, its constants cache) for every combination of
+# components. A level fixed by `constants_re` is only checked for its support (#480), which is
+# that of the mixture: `_kink_const_ok` does this, and the components skip it (no owner).
 function _kink_foreach_part(f::F, dm, info, θ, const_cache, cache, b, mix) where {F}
+    cc = REConstantsCache(
+        const_cache.is_const, const_cache.scalar_vals, const_cache.vector_vals, map(zero, const_cache.owner)
+    )
     return map(_kink_combos(mix)) do part
         dmc = _kink_part_dm(dm, mix, part)
-        f(dmc, _kink_part_mode(dmc, info, θ, const_cache, cache, b))
+        f(dmc, _kink_part_mode(dmc, info, θ, cc, cache, b), cc)
     end
 end
+_kink_const_ok(dm, info, θ, const_cache, cache) = isfinite(
+    _const_re_prior_logf(dm, info, _symmetrize_psd_params(_laplace_floatize(θ), get_fixed(get_model(dm))), const_cache, cache)
+)
 
 _kink_hess_options(h::LaplaceHessianOptions) = h
 _kink_hess_options(h) = LaplaceHessianOptions(
@@ -862,30 +1051,34 @@ _kink_value_partials(v::ForwardDiff.Dual, g, θ::ComponentArray{<:ForwardDiff.Du
 
 # The Laplace or FOCEI term of the batch, as `_laplace_obj_term` (`grad`: `_laplace_grad_term`).
 # A component without a valid expansion makes the batch infeasible. The value is returned in
-# `logf`, so `logdet` cancels the constant the callers add.
+# `logf`, so `logdet` cancels the constant the callers add. `nothing`: the levels of a mixture
+# cannot be separated (`_nest_mix_term`).
 function _kink_mixture_term(
         dm::DataModel, info::REBatchInfo, θ::ComponentArray, b, const_cache, cache, mix;
         hessian, hmode, grad::Bool
     )
     hess = _kink_hess_options(hessian)
     c0 = get_n_b(info) * log(2π) / 2
-    rs = _kink_foreach_part(dm, info, θ, const_cache, cache, b, mix) do dmc, ebe
+    infT = convert(eltype(θ), Inf)
+    bad = (logf = -infT, logdet = infT)
+    grad && (bad = merge(bad, (; grad = ComponentArray(zeros(length(θ)), getaxes(θ)))))
+    _kink_const_ok(dm, info, θ, const_cache, cache) || return bad
+    rs = _kink_foreach_part(dm, info, θ, const_cache, cache, b, mix) do dmc, ebe, cc
         bc = ebe.bstar_cache.b_star[1]
-        r = grad ? _laplace_grad_term(
-                dmc, info, θ, bc, const_cache, cache, ebe, 1, nothing;
+        r = _kink_leaves(mix) ? _nest_mix_term(dm, dmc, info, θ, bc, cc, cache, mix; hmode = hmode, grad = grad) :
+            grad ? _laplace_grad_term(
+                dmc, info, θ, bc, cc, cache, ebe, 1, nothing;
                 hessian = hess, rng = _default_rng(), hmode = hmode, use_cache = false
             ) : _laplace_obj_term(
-                dmc, info, θ, bc, const_cache, cache, ebe, 1, nothing, nothing;
+                dmc, info, θ, bc, cc, cache, ebe, 1, nothing, nothing;
                 hessian = hess, hmode = hmode, use_cache = false
             )
+        r === nothing && return nothing
         v = r.logf + c0 - r.logdet / 2
         grad ? (v = _kink_value_partials(v, r.grad, θ), g = collect(r.grad)) : (v = v, g = nothing)
     end
-    infT = convert(eltype(θ), Inf)
-    if !all(r -> isfinite(r.v), rs)
-        bad = (logf = -infT, logdet = infT)
-        return grad ? merge(bad, (; grad = ComponentArray(zeros(length(θ)), getaxes(θ)))) : bad
-    end
+    any(isnothing, rs) && return nothing
+    all(r -> isfinite(r.v), rs) || return bad
     v = _kink_logweights(dm, info, θ, cache, mix) .+ [r.v for r in rs]
     V = _edge_lse(v)
     out = (logf = V - c0, logdet = zero(infT))

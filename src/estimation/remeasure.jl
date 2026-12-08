@@ -1321,7 +1321,9 @@ _transform_buffer_len(re::KinkCondRE) = re.n_b + 1   # the last entry holds log|
 # The log density of the coordinates C (up to a constant) after integrating the coordinates L
 # out of the expansion: gC' a - a' PCC a / 2 + Σ_i log ∫ (...) dτ_i at a = c - xC, with slope
 # G_i = gL_i - PLC[i, :]' a of the smooth part at the kink of i, posterior SD s_i given C, and
-# the Laplace densities with location μC and inverse scale rC (0: none) of C itself.
+# the Laplace densities with location μC and inverse scale rC (0: none) of C itself. `pcs[i]`:
+# the pieces of the log density of i around μ_i for a truncated or mixture distribution
+# (laplace_nest.jl), empty for a Laplace distribution with inverse scale r_i.
 struct _KinkMarginal{T <: Number}
     C::Vector{Int}
     L::Vector{Int}
@@ -1335,6 +1337,8 @@ struct _KinkMarginal{T <: Number}
     s::Vector{T}
     μC::Vector{T}
     rC::Vector{T}
+    pcs::Vector{Vector{_NestPiece{T}}}
+    support::Vector{NTuple{2, Float64}}   # range of b[L[i]]
 end
 _kink_slope(m::_KinkMarginal, i, a) =
     m.gL[i] - sum(m.PLC[i, k] * a[k] for k in eachindex(a); init = zero(eltype(m.gL)))
@@ -1347,10 +1351,23 @@ function (m::_KinkMarginal)(c)
     end
     for i in eachindex(m.L)
         G = _kink_slope(m, i, a)
-        out += _kink_logmass(m.s[i] * (G - m.r[i]), m.s[i] * (G + m.r[i]))
+        out += isempty(m.pcs[i]) ? _kink_logmass(m.s[i] * (G - m.r[i]), m.s[i] * (G + m.r[i])) :
+            _nest_leaf(m.pcs[i], G, inv(m.s[i]^2)) - log(m.s[i]) - log(2π) / 2
     end
     return out
 end
+# The node z on the conditional density of leaf i with slope G: the offset from μ_i and its log
+# density in units of s_i.
+function _kink_leaf_map(m::_KinkMarginal, i, G, z::Float64)
+    if isempty(m.pcs[i])
+        τ, lq = _kink_map(m.s[i] * (G - m.r[i]), m.s[i] * (G + m.r[i]), z)
+        return m.s[i] * τ, lq
+    end
+    t, lq = _nest_map(m.pcs[i], G, inv(m.s[i]^2), z)
+    return t, lq + log(m.s[i])
+end
+# b with its value moved into the range r: rounding must not leave the support.
+_kink_inside(b, r::NTuple{2, Float64}) = (v = _laplace_value(b); r[1] <= v <= r[2] ? b : b + (clamp(v, r...) - v))
 
 function transform!(out::AbstractVector, re::KinkCondRE, z::AbstractVector)
     m, p = re.marginal, re.piece
@@ -1365,8 +1382,8 @@ function transform!(out::AbstractVector, re::KinkCondRE, z::AbstractVector)
     end
     for i in eachindex(m.L)
         G = _kink_slope(m, i, w)
-        τ, lq = _kink_map(m.s[i] * (G - m.r[i]), m.s[i] * (G + m.r[i]), Float64(z[m.L[i]]))
-        b[m.L[i]] = m.μ[i] + m.s[i] * τ
+        t, lq = _kink_leaf_map(m, i, G, Float64(z[m.L[i]]))
+        b[m.L[i]] = _kink_inside(m.μ[i] + t, m.support[i])
         corr -= lq
     end
     out[end] = corr
@@ -1376,6 +1393,125 @@ transform(re::KinkCondRE, z::AbstractVector) = transform!(Vector{eltype(re)}(und
 _logcorrection_at(re::KinkCondRE, z::AbstractVector, b, out) = re.re_prior_logf(b) + out[end]
 function logcorrection(re::KinkCondRE, z::AbstractVector)
     out = Vector{eltype(re)}(undef, re.n_b + 1)
+    return _logcorrection_at(re, z, transform!(out, re, z), out)
+end
+
+"""
+    KinkSeqRE <: AbstractREMeasure
+
+Rule for batches in which more kinks are coupled than can be split jointly (#595), e.g. crossed
+Laplace random effects. The coordinates `order` are placed one after the other: t = b - o of
+coordinate i has the density proportional to exp(G_i t - P_i t²/2 + pieces_i(t)) with slope
+G_i = G[i] - Σ_{a<i} B[i, a] t_a. This is the conditional density given the earlier coordinates
+under the second-order expansion of the log joint density, with a Gaussian in place of the kinked
+densities of the later ones (`_kink_sites`). Its own kink and edges stay exact, and the
+correction makes the rule an exact change of variables.
+"""
+struct KinkSeqRE{T <: Number, F} <: AbstractREMeasure
+    order::Vector{Int}
+    o::Vector{T}
+    pcs::Vector{Vector{_NestPiece{T}}}
+    support::Vector{NTuple{2, Float64}}
+    P::Vector{T}
+    G::Vector{T}
+    B::Matrix{T}
+    re_prior_logf::F
+end
+Base.eltype(::KinkSeqRE{T}) where {T} = T
+_transform_buffer_len(re::KinkSeqRE) = length(re.order) + 1   # the last entry holds -log q
+function transform!(out::AbstractVector, re::KinkSeqRE, z::AbstractVector)
+    n = length(re.order)
+    b, lq = similar(out, n), zero(eltype(out))
+    for i in 1:n
+        G = re.G[i]
+        for a in 1:(i - 1)
+            G -= re.B[i, a] * out[a]
+        end
+        zi = Float64(z[re.order[i]])
+        if isempty(re.pcs[i])
+            out[i] = G / re.P[i] + zi / sqrt(re.P[i])
+            lq += (log(re.P[i]) - log(2π) - zi^2) / 2
+        else
+            t, l = _nest_map(re.pcs[i], G, re.P[i], zi)
+            out[i] = t
+            lq += l
+        end
+        b[re.order[i]] = _kink_inside(re.o[i] + out[i], re.support[i])
+    end
+    out[end] = -lq
+    return b
+end
+transform(re::KinkSeqRE, z::AbstractVector) = transform!(Vector{eltype(re)}(undef, length(re.order) + 1), re, z)
+_logcorrection_at(re::KinkSeqRE, z::AbstractVector, b, out) = re.re_prior_logf(b) + out[end]
+function logcorrection(re::KinkSeqRE, z::AbstractVector)
+    out = Vector{eltype(re)}(undef, length(re.order) + 1)
+    return _logcorrection_at(re, z, transform!(out, re, z), out)
+end
+
+"""
+    KinkNestRE <: AbstractREMeasure
+
+Rule for batches with several coupled kinks or support edges whose second-order expansion is a
+nested integral (laplace_nest.jl), e.g. individuals nested in sites (#595, #607, #618). Each node
+is mapped through the conditional distribution functions of the expansion with its exact kinked
+densities: the coordinates `R` along the tree `nodes`, then the Gaussian ones `N` given them. The
+correction is the log ratio of the joint density to the expansion, constant if the outcome is
+Gaussian with a linear mean. `cdfs` and `memo` keep values that several nodes share.
+"""
+struct KinkNestRE{T <: Number, P <: _NestProblem{T}, F} <: AbstractREMeasure
+    p::P
+    nodes::Vector{_NestNode}
+    R::Vector{Int}
+    N::Vector{Int}
+    o::Vector{T}
+    support::Vector{NTuple{2, Float64}}
+    xN::Vector{T}   # mean of N at t = 0
+    B::Matrix{T}    # and its slope in t
+    U::Matrix{T}    # b_N = mean + U z_N
+    ldU::T
+    re_prior_logf::F
+    cdfs::Dict{Tuple{Int, Vector{Float64}}, Any}
+    memo::Dict{Tuple{Int, Vector{Float64}}, NTuple{2, T}}
+end
+Base.eltype(::KinkNestRE{T}) where {T} = T
+_transform_buffer_len(re::KinkNestRE) = length(re.R) + length(re.N) + 1   # the last entry holds -log q
+function _kink_nest_place!(ts, re::KinkNestRE{T}, nd::_NestNode, z) where {T}
+    v = nd.v
+    za = Float64[z[re.R[a]] for a in nd.anc]
+    t, lq = get!(re.memo, (v, push!(copy(za), z[re.R[v]]))) do
+        G = _nest_slope(re.p, nd, ts)
+        isempty(nd.kids) && return _nest_map(re.p.pcs[v], G, re.p.Q[v, v], Float64(z[re.R[v]]))
+        c = get!(() -> _nest_cdf(re.p, nd, ts, G), re.cdfs, (v, za))
+        c === nothing && return (zero(T), convert(T, NaN))
+        return _nest_quantile(c, Float64(z[re.R[v]]))
+    end
+    ts[v] = t
+    for k in nd.kids
+        lq += _kink_nest_place!(ts, re, k, z)
+    end
+    return lq
+end
+function transform!(out::AbstractVector, re::KinkNestRE{T}, z::AbstractVector) where {T}
+    ts, b = zeros(T, length(re.R)), similar(out, length(out) - 1)
+    lq = -re.ldU - length(re.N) * log(2π) / 2
+    for nd in re.nodes
+        lq += _kink_nest_place!(ts, re, nd, z)
+    end
+    for (k, j) in enumerate(re.R)
+        b[j] = _kink_inside(re.o[k] + ts[k], re.support[k])
+    end
+    if !isempty(re.N)
+        zN = z[re.N]
+        b[re.N] = re.xN + re.B * ts + re.U * zN
+        lq -= sum(abs2, zN) / 2
+    end
+    out[end] = -lq
+    return b
+end
+transform(re::KinkNestRE, z::AbstractVector) = transform!(Vector{eltype(re)}(undef, _transform_buffer_len(re)), re, z)
+_logcorrection_at(re::KinkNestRE, z::AbstractVector, b, out) = re.re_prior_logf(b) + out[end]
+function logcorrection(re::KinkNestRE, z::AbstractVector)
+    out = Vector{eltype(re)}(undef, _transform_buffer_len(re))
     return _logcorrection_at(re, z, transform!(out, re, z), out)
 end
 

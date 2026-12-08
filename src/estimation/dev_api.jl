@@ -603,10 +603,9 @@ trace-estimator gradient); naive AD through the recomputed mode is not supported
 At a mode at (or within 8.3 posterior SD of) the location of a `Distributions.Laplace` random
 effect (also a truncated one), where its log density has a kink, the integral is split there
 into one piece per side, as in the `Laplace` objective (see the Laplace documentation). A
-mixture distribution with such a component is integrated by component when the batch has one
-free level of it; otherwise a mode at or near its kink gives a warning. Three or more correlated
-coordinates near their kinks (individuals nested in a site) give a warning, too, because the
-value is inaccurate there.
+mixture distribution with such a component is integrated by component. Several coupled
+coordinates (individuals nested in a site) are integrated along their nested structure. Without
+one, e.g. for crossed random effects, a mode at or near a kink gives a warning.
 For a model without random effects the population forms (here, in [`ghq_marginal`](@ref),
 [`laplace_marginal_gradient`](@ref) and `objective_and_gradient`) return the exact
 `log p(y | θ)`, the log-likelihood, and its gradient.
@@ -648,12 +647,11 @@ function _laplace_marginal_batch(
     batch, b_star = _dev_chart(:laplace_marginal, dm, batch, b_star)
     hess = (; jitter, max_tries, growth = 10.0, adaptive, scale_factor)
     mix = _kink_mixture(dm, batch, θ, const_cache, c)
-    r = mix !== nothing ? _kink_mixture_term(
+    r = mix === nothing ? _power_term(dm, batch, θ, b_star, const_cache, c, 1; hmode = curvature, grad = false) : _kink_mixture_term(
             dm, batch, θ, b_star, const_cache, c, mix; hessian = hess, hmode = curvature, grad = false
-        ) : _power_term(dm, batch, θ, b_star, const_cache, c, 1; hmode = curvature, grad = false)
-    r === nothing && c.re_edge && (
-        r = _edge_obj_term(dm, batch, θ, b_star, const_cache, c, 1; hessian = hess, hmode = curvature)
-    )
+        )
+    (r === nothing && c.re_edge) &&
+        (r = _edge_obj_term(dm, batch, θ, b_star, const_cache, c, 1; hessian = hess, hmode = curvature))
     lf, ld = if r === nothing
         lf = _laplace_logf_batch(dm, batch, θ, b_star, const_cache, c)
         ld, _, _ = _laplace_logdet_negH(
@@ -768,12 +766,11 @@ function laplace_marginal_gradient(
     batch, b_star = _dev_chart(:laplace_marginal_gradient, dm, batch, b_star)
     hess = (; jitter, max_tries, growth, adaptive, scale_factor)
     mix = _kink_mixture(dm, batch, θ, const_cache, c)
-    res = mix !== nothing ? _kink_mixture_term(
+    res = mix === nothing ? _power_term(dm, batch, θ, b_star, const_cache, c, 1; hmode = curvature, grad = true) : _kink_mixture_term(
             dm, batch, θ, b_star, const_cache, c, mix; hessian = hess, hmode = curvature, grad = true
-        ) : _power_term(dm, batch, θ, b_star, const_cache, c, 1; hmode = curvature, grad = true)
-    res === nothing && c.re_edge && (
-        res = _edge_grad_batch(dm, batch, θ, b_star, const_cache, c, 1; hessian = hess, hmode = curvature)
-    )
+        )
+    (res === nothing && c.re_edge) &&
+        (res = _edge_grad_batch(dm, batch, θ, b_star, const_cache, c, 1; hessian = hess, hmode = curvature))
     res === nothing && (
         res = _laplace_grad_batch(
             dm, batch, θ, b_star, const_cache, c, nothing, 1;

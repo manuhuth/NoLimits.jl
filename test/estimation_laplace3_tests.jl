@@ -487,9 +487,10 @@ end
     @test isapprox(Had, Hfd; rtol = 1.0e-5, atol = 1.0e-5)
 end
 
-@testset "singular curvature of additive edge random effects is infeasible (#598)" begin
+@testset "singular curvature of additive edge random effects (#598, #618)" begin
     # log f depends on η1 + η2 only and the Exponential log densities are linear: -H is
-    # exactly singular, and the one-sided formula is undefined
+    # exactly singular, and the value was -Inf. Reference: the density of η1 + η2 is
+    # (exp(-x/s1) - exp(-x/s2)) / (s1 - s2)
     model = @Model begin
         @fixedEffects begin
             μ = RealNumber(0.7)
@@ -516,13 +517,20 @@ end
     end
     dm = DataModel(model, df; primary_id = :ID, time_col = :t)
     θ(σ) = ComponentArray(μ = 0.7, s1 = 0.5, s2 = 0.3, σ = σ)
-    @test_logs (:warn, r"singular at the empirical Bayes mode") match_mode = :any NoLimits.objective_and_gradient(
-        NoLimits.Laplace(), dm, θ(0.31); serialization = SciMLBase.EnsembleSerial()
-    )
+    function exact((μ, s1, s2, σ))
+        half(y, s) = (m = sum(y) / 2 - μ - σ^2 / 2s; -m / s - σ^2 / 4s^2 + logcdf(Normal(), m * sqrt(2) / σ))
+        return sum(groupby(df, :ID)) do g
+            z = g.y
+            # exp(-x/s) times the likelihood is a Gaussian in x with the shifted mean m
+            lk = -log(2π * σ^2) - sum(abs2, z .- sum(z) / 2) / 2σ^2 + log(π * σ^2) / 2
+            lk - log(s1 - s2) + log(exp(half(z, s1)) - exp(half(z, s2)))
+        end
+    end
     for σ in (0.31, 0.34, 0.35, 0.38), m in (NoLimits.Laplace(), NoLimits.FOCEI()),
             ser in (SciMLBase.EnsembleSerial(), SciMLBase.EnsembleThreads())
         v, g = NoLimits.objective_and_gradient(m, dm, θ(σ); serialization = ser)
-        @test v == -Inf
+        @test v ≈ exact(θ(σ)) atol = 1.0e-6
+        @test collect(g) ≈ FiniteDifferences.grad(central_fdm(5, 1), exact, collect(θ(σ)))[1] rtol = 1.0e-5
     end
 end
 
