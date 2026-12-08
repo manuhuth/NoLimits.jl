@@ -397,6 +397,11 @@ fitted, because the derivatives of its normalizing constant are not available; a
   mean: for shapes from 0.7 to 2, 95 % of the errors in every model were below 0.1, and for a shape
   of 0.3 errors of about 1 occurred (`Weibull`). The errors of `FOCEI` are larger for Poisson and
   nonlinear Gaussian outcomes, up to 0.055 on average for shapes from 3 to 20.
+- An `InverseGamma` random effect in such a batch is not in `S`: its log density is part of `ℓ` and
+  is expanded to second order, so the value is not exact for linear Gaussian outcomes either. In
+  tests with six models the mean error per batch was between 0.16 and 0.95, mostly with too low
+  values, and the errors add up over the batches. No warning is given for it. Compare with
+  [`GHQuadrature`](ghquadrature.md), raising `level` until the objective is stable.
 - With a nonlinear outcome the curvature of `ℓ` along a coordinate in `S` can be negative, mostly
   for `Laplace`, and the parabola can then outgrow the tail of `p_j`. On an unbounded support it is
   replaced by a function with the same value, slope and curvature at `m` whose curvature part
