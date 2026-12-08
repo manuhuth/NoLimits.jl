@@ -600,19 +600,20 @@ that `Laplace`/`FOCEI`/`GHQuadrature` maximize.
   history; any non-finite Q in the window fails the check.
 - `consecutive_params::Int = 4`: consecutive iterations on which both the θ and the Q
   drift tests must pass before the fit stops early. A fit also stops early when a check of
-  the likelihood score at the mean of the last `convergence_window ÷ 2` iterates puts them
-  close to the maximum; it runs after 1, 2, 4, ... times that many iterations past
-  stabilization (iterations 181 and 206 by default). In both cases it then runs a terminal phase
-  of up to `convergence_window` more iterations (fewer if `maxiters` is reached) with step
-  size `γ_j = 1/j`, where `j` starts at `⌈1/γ⌉` for the `γ` of the iteration at which the
-  tests passed, and returns the last iterate.
+  the likelihood score at the mean of the last `h = convergence_window ÷ 2` iterates puts them
+  close to the maximum, and with them the mean of the iterates `3h` iterations earlier; it runs
+  at the end of stabilization and `h`, `2h`, `4h`, ... iterations later (iterations 157, 181
+  and 206 by default). A terminal phase follows, up to `convergence_window` more iterations after
+  the drift tests and `convergence_window + h` after the check (fewer if `maxiters` is reached),
+  with step size `γ_j = 1/j`, where `j` starts at `⌈1/γ⌉` for the `γ` of the iteration at which
+  the tests passed. The fit returns the last iterate.
 - `convergence_window::Int = 50`: window length (≥ 4; compared halves have length
   `convergence_window ÷ 2`) for the drift tests and the check. The window collects only
   post-stabilization iterates (after burn-in plus `t0` for `:robbins_monro`, after
   phase 1 for `:two_phase`) outside any active SA-anneal clamp and, with `anneal_to_fixed`,
-  after `anneal_iters`. The check can first pass `convergence_window ÷ 2` iterations after
-  stabilization ends and the drift tests after `convergence_window + consecutive_params - 1`;
-  the terminal phase follows (the earliest stop is at iteration 231 by default).
+  after `anneal_iters`. The check can first pass in the first such iteration and the drift
+  tests after `convergence_window + consecutive_params - 1`; the terminal phase follows (the
+  earliest stop is at iteration 232 by default).
 - `suffstats`: custom sufficient statistics function, or `nothing` to use the built-in. It
   receives the `DataModel` and must apply `get_weights(dm)` itself; it cannot be combined
   with `likelihood_weights` (nor can `q_from_stats` or `mstep_closed_form`). With
@@ -2975,6 +2976,8 @@ end
 # the stride of its outcome Hessians.
 const _SAEM_SCORE_DRAWS = 50
 const _SAEM_SCORE_THIN = 5
+# Largest distance, three half windows earlier, for a check that ends the fit.
+const _SAEM_SCORE_PAST_TOL = 1.5
 # No short check with more free coordinates: each would cost more than 10 % of a cheap fit.
 const _SAEM_SCORE_MAX_COORDS = 30
 
@@ -5334,8 +5337,11 @@ function _fit_model(
         max(method.saem.atol_Q, method.saem.rtol_Q) > 0
     score_usable = true    # false once a short check gave no usable information
     score_stop = nothing   # the short check that ended the fit
-    score_half = score_next = conv_window ÷ 2
+    score_half = conv_window ÷ 2
+    score_next = 1
+    score_terminal = conv_window + score_half
     n_window = 0
+    θ_past = Vector{T0}[]   # the last four half windows, also from the stabilization phase
     # With an extra_objective (no Q2 M-step) the spreads come from the user's averaged statistics,
     # which cannot be rescaled.
     scale_terms = method.saem.suffstats !== nothing && extra_objective !== nothing ? _SAEMScaleTerm[] :
@@ -5996,6 +6002,11 @@ function _fit_model(
         dQ_abs = abs(Q_new - Q_prev)
         dQ_rel = dQ_abs / max(T0(1.0), abs(Q_prev))
 
+        if score_on && !mstep_skipped
+            push!(θ_past, collect(θ_full_vec))
+            length(θ_past) > 4 * score_half && popfirst!(θ_past)
+        end
+
         # Stopping test: drift between half-window means of the post-stabilization
         # trajectory (MC-noise robust, unlike successive differences).
         # The anneal_to_fixed prior changes Q until `anneal_iters`, so those iterates stay out.
@@ -6083,19 +6094,24 @@ function _fit_model(
         end
         passed = param_streak >= method.saem.consecutive_params &&
             q_streak >= method.saem.consecutive_params
-        # Iterates can be too correlated for the drift test: after 1, 2, 4, ... half windows the
-        # short check at the mean of the last half window can end the fit as well.
+        # Iterates can be too correlated for the drift test: at the end of the stabilization phase
+        # and after 1, 2, 4, ... half windows the short check can end the fit as well.
         if !passed && score_on && n_window == score_next
-            score_next *= 2
-            if γ > 0 && !mstep_skipped && iter + conv_window < method.saem.maxiters
-                θ_mean = ComponentArray(sum(@view θ_window[(end - score_half + 1):end]) ./ score_half, axs_full)
+            score_next = max(score_half, 2 * score_next)
+            if γ > 0 && !mstep_skipped && iter + score_terminal < method.saem.maxiters &&
+                    length(θ_past) == 4 * score_half
+                half_mean(w) = ComponentArray(sum(w) ./ score_half, axs_full)
                 sc = _saem_score_check(
-                    score_st, θ_mean, louis_names, inv_transform, fit_bounds.lb, fit_bounds.ub, dm, dm_s,
+                    score_st, half_mean(last(θ_past, score_half)), louis_names, inv_transform, fit_bounds.lb, fit_bounds.ub, dm, dm_s,
                     batch_infos, const_cache, method.saem.sampler, tkwargs, batch_rngs, re_names,
                     last_chain_params, effective_n_chains, serialization, iter; offset = score_offset
                 )
                 score_on = score_usable = sc !== nothing
-                passed = _saem_score_passed(sc, spread_level)
+                # A fit that was far from this maximum three half windows before moves slowly, and
+                # the terminal phase would freeze it on the way.
+                x_past = Vector{Float64}(collect(half_mean(first(θ_past, score_half))[louis_names]))
+                passed = _saem_score_passed(sc, spread_level) &&
+                    maximum(_saem_score_at(sc, x_past).distance) <= _SAEM_SCORE_PAST_TOL
                 passed && (score_stop = sc)
             end
         end
@@ -6108,7 +6124,7 @@ function _fit_model(
             # γ = 0 or 1/γ beyond Int: θ is frozen, no terminal phase
             1 / γ < 2.0^62 || break
             terminal_j = ceil(Int, 1 / γ)
-            terminal_left = conv_window
+            terminal_left = score_stop === nothing ? conv_window : score_terminal
         end
     end
     ProgressMeter.finish!(progress)

@@ -766,7 +766,8 @@ end
     @test f(false, sc(0.4, 0.2), 2) && !f(true, sc(0.4, 0.3), 2) && !f(true, sc(0.6, 0.2), 2)
 
     # The check also ends the fit. The drift test cannot pass here (consecutive_params), and
-    # zero tolerances switch both off. The start is far off, so the first check fails.
+    # zero tolerances switch both off. Checks run in iterations 18, 34, 66 and 130. The start is
+    # far off, so in iteration 18 the mean of iterations 3 to 6 does not allow a stop yet.
     θ0.a, θ0.σ, θ0.ω = 2.5, 0.3, 1.5
     tk = (n_samples = 5, n_adapt = 0, progress = false)
     for (sampler, ser) in (
@@ -783,10 +784,10 @@ end
         res = fit(; louis = false)
         dg = NoLimits.get_notes(res).diagnostics
         stop = findfirst(==(:terminal), dg.schedule_phase) - 1
-        @test stop > 2 + 4                       # a check before this one has failed
-        @test NoLimits.get_iterations(res) == stop + 8
+        @test stop in (34, 66, 130)
+        @test NoLimits.get_iterations(res) == stop + 8 + 4
         j0 = ceil(Int, 1 / dg.gamma[stop])       # terminal phase as after the drift test (#530)
-        @test dg.gamma[(stop + 1):end] == 1 ./ (j0:(j0 + 7))
+        @test dg.gamma[(stop + 1):end] == 1 ./ (j0:(j0 + 11))
         @test NoLimits.get_converged(res)
         # the checks leave the fit alone until one ends it, and do not depend on `louis`
         full = fit(; louis = false, atol_theta = 0.0, rtol_theta = 0.0)

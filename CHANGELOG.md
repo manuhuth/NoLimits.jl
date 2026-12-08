@@ -544,16 +544,19 @@ This release changes the plotting API without deprecation paths:
   sufficient (#613). With `louis = false` or `:online` a check from `louis_draws` E-steps
   decides there when the short one does not pass, so such a fit takes about as long as one
   with the default `louis = :posterior`.
-- The same check from 50 E-steps also runs during a SAEM fit, 25 and 50 iterations after the
-  stabilization phase by default, and starts the terminal averaging phase when it passes
-  (#614). Before, fits with correlated iterates used almost all of `maxiters`. In the example
-  of the issue 58 of 60 fits with `louis = false` are marked as converged instead of 2, after
-  240 instead of 299 iterations on average. In 8060 test fits (45 settings) the number of
-  fits marked as converged with an error above one standard error did not change. Seeded SAEM
-  results change for fits that now stop earlier; other fits are unchanged. Fits that do not
-  stop earlier take 3 to 7 % longer in test models with 3 free coordinates, and 10 to 30 %
-  with 30 and `louis = false`. `atol_theta = rtol_theta = 0` still disables
-  early stopping.
+- The same check from 50 E-steps also runs during a SAEM fit, by default in iterations 157,
+  181 and 206, the first one at the end of the stabilization phase (#614). When it passes, a
+  terminal averaging phase of `1.5 * convergence_window` iterations starts. The iterates of 76
+  to 100 iterations before must also be close to the estimated maximum, so that a fit which
+  still moves slowly is not stopped. Before, fits with correlated iterates used almost all of
+  `maxiters`. In the example of the issue all 60 fits with `louis = false` are marked as
+  converged instead of 2, after 244 instead of 299 iterations on average. In 61320 test fits
+  (158 settings) the number marked as converged with an error above one standard error is not
+  higher than without this check (5 and 23). Seeded SAEM results change for fits that now stop
+  earlier; other fits are unchanged. With `louis = false`, fits that stop late or not at all
+  take 3 to 15 % longer in test models with 40 to 200 individuals, up to 27 % with 2000
+  individuals, and about 10 % or more with 30 free coordinates.
+  `atol_theta = rtol_theta = 0` still disables early stopping.
 - When the SAEM drift test passes, the fit runs a terminal phase of up to
   `convergence_window` more iterations with step size `γ_j = 1/j` (from `j = ⌈1/γ⌉`)
   before it returns (#530). Before, it returned the iterate at the current step size,
