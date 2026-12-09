@@ -35,7 +35,8 @@ Implements the first three MCMC kernels used by the saemix R package:
 Random effects that belong to the same individuals (for example several scalar random effects
 grouped by the same column) form one vector, as the individual parameters of a subject in
 saemix: kernel 1 also proposes all of them at once from their priors, and the blocks of
-kernel 3 run across them. Kernel 2 moves one coordinate at a time.
+kernel 3 run across them. Kernel 2 moves one coordinate at a time. Simplex-valued random
+effects (`Dirichlet`, `MvLogitNormal`) are not part of such a vector.
 
 Like `AdaptiveNoLimitsMH()` and unlike Turing samplers (`MH()`, `NUTS()`), `SaemixMH` does
 **not** go through Turing.jl.  It operates directly on the flat b-vector using `_loglikelihood_individual`,
@@ -388,6 +389,8 @@ function _saemixmh_build_blocks(levels::Vector{_SaemixMHLevel}, domega2)
     groups = Dict{Vector{Int}, Vector{Int}}()
     order = Vector{Int}[]
     for (k, lv) in enumerate(levels)
+        # one entry cannot move alone on a simplex: these levels keep their own kernels
+        lv.re_type in (:MvLogitNormal, :Dirichlet) && continue
         g = get!(groups, lv.group_pos) do
             push!(order, Int[])
             last(order)
