@@ -382,7 +382,7 @@ This notebook focuses on fixed-effects HMMs for clarity, but the same NoLimits b
 - multivariate emissions
 - etc.
 
-Below is an example with covariate-dependent transition rates on the log scale and logistic-parametrized emissions. Random effects also require a marginal-likelihood estimator - [Laplace](../estimation/laplace.md), [SAEM](../estimation/saem.md), or [MCEM](../estimation/mcem.md).
+Below is an example of an observed-state continuous-time model with covariate-dependent transition rates on the log scale and subject-level random effects on these rates. Random effects also require a marginal-likelihood estimator - [Laplace](../estimation/laplace.md), [SAEM](../estimation/saem.md), or [MCEM](../estimation/mcem.md).
 ```julia
 model_custom = @Model begin
     @covariates begin
@@ -400,8 +400,6 @@ model_custom = @Model begin
         sigma_q1_2 = RealNumber(0.05; scale=:log)
         sigma_q2_3 = RealNumber(0.05; scale=:log)
 
-        e2_2 = RealNumber(0.5; scale=:identity)
-
         pi0 = ProbabilityVector([0.50, 0.30, 0.20])
     end
 
@@ -415,15 +413,6 @@ model_custom = @Model begin
             -(exp(q1_2 + q1_2_l1 * x_level_1 + eta1_2))  exp(q1_2 + q1_2_l1 * x_level_1 + eta1_2)  0.0;
             0.0  -(exp(q2_3 + q2_3_l1 * x_level_1 + eta2_3))  exp(q2_3 + q2_3_l1 * x_level_1 + eta2_3);
             0.0 0.0 0.0;
-        ]
-        
-        w2_2 = logistic(e2_2)
-        w2_3 = 1 - w2_2
-
-        E = [
-            1.0  0.0  0.0;
-            0.0  w2_2 w2_3;
-            0.0  0.0  1.0;
         ]
 
         y ~ ContinuousTimeObservedStatesMarkovModel(
@@ -447,11 +436,6 @@ id_to_x = Dict(id => rand(Random.Xoshiro(1301 + Int(id)), Bernoulli(0.5)) for id
 
 df_custom = select(df_ct, [:ID, :t, :dt, :y])
 df_custom.x_level_1 = [id_to_x[id] for id in df_custom.ID]
-
-# Define logistic helper if not already available in this session.
-if !isdefined(Main, :logistic)
-    logistic(x) = inv(1 + exp(-x))
-end
 ```
 
 ```julia

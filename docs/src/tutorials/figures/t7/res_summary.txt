@@ -4,25 +4,26 @@ Overview
   method                                   : laplace
   inference                                : frequentist
   scale                                    : natural
-  objective                                : 779.3857
-  iterations                               : 14
+  objective                                : 745.3179
+  converged                                : true
+  iterations                               : 9
   free parameters shown (reported / total) : 3 / 3
 
 Parameter estimates
   parameter      Estimate
   -----------------------
-  mu1              0.8603
-  mu2             -0.5136
-  s                0.4223
+  mu1              0.8429
+  mu2             -0.4989
+  s                0.4052
 
 Outcome data coverage
-  outcome       n_obs   n_missing
-  -------------------------------
-  y               720           0
-  TOTAL           720           0
+  outcome       n_obs   n_missing          unit
+  ---------------------------------------------
+  y               720           0           row
+  TOTAL           720           0              
 
 Empirical Bayes random effects summary (across RE levels)
   random effect  component       n          mean            sd           q25        median           q75
   --------------------------------------------------------------------------------------------------
-  D              D_1           120        0.8929        0.8184        0.4373        1.0055        1.3519
-  D              D_2           120       -0.4660        0.5864       -0.8426       -0.4235       -0.0713
+  D              D_1           120        0.8304        0.8615        0.2754        0.9566        1.3791
+  D              D_2           120       -0.5099        0.5560       -0.9103       -0.4449       -0.1349

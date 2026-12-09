@@ -244,6 +244,9 @@ Overview
   outcomes                   : 1
   covariates (declared)      : 2
   random effects             : 4
+ODE states
+  states            : depot, center
+  flat elements (2) : depot, center
 
 Covariate classes
   varying  : 1
@@ -261,7 +264,7 @@ Random-effect distribution types
 
 Individual design diagnostics
   individuals with one observation              : 0
-  global observed time range                    : 0.0 to 24.65
+  global observed time range                    : 0.0000 to 24.6500
   unique observed time points                   : 78
   duplicate (ID, time) observation rows         : 0
   monotonic-time violations (observation order) : 0
@@ -269,22 +272,25 @@ Individual design diagnostics
 Observations per individual
   metric       n          mean            sd           min           q25        median           q75           max
   ----------------------------------------------------------------------------------------------------------------
-  count       12          11.0           0.0          11.0          11.0          11.0          11.0          11.0
+  count       12       11.0000        0.0000       11.0000       11.0000       11.0000       11.0000       11.0000
 
 Time span per individual
   metric       n          mean            sd           min           q25        median           q75           max
   ----------------------------------------------------------------------------------------------------------------
-  span        12       24.1992        0.2439          23.7         24.11        24.195        24.355         24.65
+  span        12       24.1992        0.2439       23.7000       24.1100       24.1950       24.3550       24.6500
 
 Median sampling interval per individual
   metric          n          mean            sd           min           q25        median           q75           max
   -------------------------------------------------------------------------------------------------------------------
-  median_dt      12        1.5092        0.0277         1.445        1.4975        1.5075        1.5312          1.55
+  median_dt      12        1.5092        0.0277        1.4450        1.4975        1.5075        1.5312        1.5500
 
 Outcome descriptive statistics (observation rows)
   Variable       n          mean            sd           min           q25        median           q75           max
   ------------------------------------------------------------------------------------------------------------------
-  y            132        4.9605        2.8564           0.0        2.8775         5.275          7.14          11.4
+  y            132        4.9605        2.8564        0.0000        2.8775        5.2750        7.1400       11.4000
+
+Outcome coverage (observation rows)
+  y : observed 132, missing 0, unit row
 
 Declared covariates
   name  kind               columns
@@ -292,19 +298,19 @@ Declared covariates
   t     Covariate          t
   d     ConstantCovariate  d
 
-Covariate descriptive statistics (observation rows)
+Covariate descriptive statistics (observation rows; constant covariates per individual)
   Variable       n          mean            sd           min           q25        median           q75           max
   ------------------------------------------------------------------------------------------------------------------
-  t.t          132        5.8946        6.8997           0.0         0.595          3.53           9.0         24.65
-  d.d          132      315.4398       14.3601        267.84       319.365        319.84       319.994        320.65
+  t.t          132        5.8946        6.8997        0.0000        0.5950        3.5300        9.0000       24.6500
+  d.d           12      315.4398       14.3601      267.8400      319.3650      319.8400      319.9940      320.6500
 
 Per-random-effect summary
   random effect  group  dist        levels  rows/level min        median           max
   ----------------------------------------------------------------------------------
-  etaA1          ID     MvNormal        12            11.0          11.0          11.0
-  etaA2          ID     MvNormal        12            11.0          11.0          11.0
-  etaC1          ID     MvNormal        12            11.0          11.0          11.0
-  etaC2          ID     MvNormal        12            11.0          11.0          11.0
+  etaA1          ID     MvNormal        12         11.0000       11.0000       11.0000
+  etaA2          ID     MvNormal        12         11.0000       11.0000       11.0000
+  etaC1          ID     MvNormal        12         11.0000       11.0000       11.0000
+  etaC2          ID     MvNormal        12         11.0000       11.0000       11.0000
 ```
 
 ## Step 4: Fit and Inspect Core Result Summary
@@ -327,7 +333,7 @@ res_saem = fit_model(
 
 <!- injected:t4-obj ->
 ```text
-(objective = -644.2180056833639, n_params = 41)
+(objective = -787.3122350276342, n_params = 41)
 ```
 
 `summarize` gives parameter estimates and convergence diagnostics:
@@ -345,64 +351,65 @@ Overview
   method                                   : saem
   inference                                : frequentist
   scale                                    : natural
-  objective                                : -644.218
+  objective                                : -787.3122
+  converged                                : false
   iterations                               : 300
   free parameters shown (reported / total) : 1 / 41
 
 Parameter estimates
   parameter      Estimate
   -----------------------
-  sigma            0.8007
+  sigma            0.6421
 
 Outcome data coverage
-  outcome       n_obs   n_missing
-  -------------------------------
-  y               132           0
-  TOTAL           132           0
+  outcome       n_obs   n_missing          unit
+  ---------------------------------------------
+  y               132           0           row
+  TOTAL           132           0              
 
 Empirical Bayes random effects summary (across RE levels)
   random effect  component       n          mean            sd           q25        median           q75
   --------------------------------------------------------------------------------------------------
-  etaA1          etaA1_1        12       -6.2121        0.0165       -6.2156       -6.2091       -6.2049
-  etaA1          etaA1_2        12        0.2045        0.0013        0.2043        0.2049        0.2051
-  etaA1          etaA1_3        12        -6.082        0.0262       -6.0894       -6.0776       -6.0663
-  etaA1          etaA1_4        12        0.0953        0.1622       -0.0429        0.1076         0.239
-  etaA1          etaA1_5        12       -0.3611        0.0247       -0.3848       -0.3602       -0.3529
-  etaA1          etaA1_6        12        0.7108        0.2609        0.4858        0.7068        0.9321
-  etaA1          etaA1_7        12        -3.056        0.0829       -3.1323       -3.0567        -3.032
-  etaA1          etaA1_8        12       -2.8938        0.1035       -2.9838        -2.899       -2.8348
-  etaA1          etaA1_9        12       -3.5826        0.1173        -3.692       -3.5821       -3.5474
-  etaA1          etaA1_10       12      -10.9092        0.0645      -10.9618       -10.916      -10.8406
-  etaA2          etaA2_1        12        3.4375     0.0003838        3.4376        3.4376        3.4376
-  etaA2          etaA2_2        12        3.6043     0.0009664        3.6042        3.6042        3.6042
-  etaA2          etaA2_3        12       -0.3261      0.000696       -0.3258       -0.3258       -0.3258
-  etaA2          etaA2_4        12       -0.2836     0.0005731       -0.2836       -0.2836       -0.2836
-  etaA2          etaA2_5        12        -0.755     0.0002719       -0.7549       -0.7549       -0.7549
-  etaA2          etaA2_6        12         0.531     0.0008075        0.5312        0.5312        0.5312
-  etaA2          etaA2_7        12       -6.2415        0.0058       -6.2418       -6.2399       -6.2389
-  etaA2          etaA2_8        12       -2.1397     0.0004757       -2.1398       -2.1398       -2.1398
-  etaA2          etaA2_9        12        -0.972     0.0007101       -0.9723       -0.9723       -0.9723
-  etaA2          etaA2_10       12        -0.636     0.0004774       -0.6361       -0.6361       -0.6361
-  etaC1          etaC1_1        12        0.8958         0.204        0.7581        0.8743        0.9995
-  etaC1          etaC1_2        12       -2.8836     0.0002293       -2.8837       -2.8837       -2.8837
-  etaC1          etaC1_3        12        3.6256        0.0571        3.6013        3.6433        3.6607
-  etaC1          etaC1_4        12       -7.8773        0.1271       -7.9085        -7.839       -7.7995
-  etaC1          etaC1_5        12       -3.4996     0.0007315       -3.4995       -3.4995       -3.4995
-  etaC1          etaC1_6        12       -4.8953        0.0377       -4.9055       -4.8822       -4.8729
-  etaC1          etaC1_7        12        0.7981     0.0004352        0.7983        0.7983        0.7983
-  etaC1          etaC1_8        12       -1.1394        0.2443       -1.1813       -1.1073       -0.9892
-  etaC1          etaC1_9        12       18.5752        0.0914       18.5446        18.546        18.552
-  etaC1          etaC1_10       12       -4.0926        0.0215       -4.0956       -4.0854       -4.0807
-  etaC2          etaC2_1        12       -8.4274        0.0375       -8.4311       -8.4163       -8.4044
-  etaC2          etaC2_2        12       -0.6066        0.0139       -0.6051       -0.6029       -0.5983
-  etaC2          etaC2_3        12       -7.3788        0.0287       -7.3918       -7.3738       -7.3596
-  etaC2          etaC2_4        12        1.2257        0.2273        1.0901         1.309        1.3944
-  etaC2          etaC2_5        12        0.8212        0.1806        0.7094        0.7895        0.8212
-  etaC2          etaC2_6        12        1.3779        0.2182        1.2705        1.4558         1.527
-  etaC2          etaC2_7        12       -2.9319        0.4714       -3.2837        -2.962        -2.875
-  etaC2          etaC2_8        12       -3.7047         0.096       -3.7676       -3.7057       -3.6357
-  etaC2          etaC2_9        12       -4.0089        0.1493       -4.1276       -3.9947       -3.9501
-  etaC2          etaC2_10       12      -12.3303         0.044      -12.3495      -12.3173         -12.3
+  etaA1          etaA1_1        12        5.9889        0.1674        5.9069        5.9507        5.9998
+  etaA1          etaA1_2        12        3.5275        0.0573        3.5085        3.5200        3.5496
+  etaA1          etaA1_3        12        0.3226        0.0119        0.3221        0.3227        0.3234
+  etaA1          etaA1_4        12       -0.4410        0.2401       -0.6461       -0.4359       -0.2686
+  etaA1          etaA1_5        12        0.6719        0.1099        0.5861        0.6783        0.7450
+  etaA1          etaA1_6        12       -0.0834        0.0504       -0.0742       -0.0721       -0.0660
+  etaA1          etaA1_7        12       -8.5575        0.1093       -8.6287       -8.5822       -8.4994
+  etaA1          etaA1_8        12       -1.5210        0.2095       -1.6129       -1.5731       -1.5502
+  etaA1          etaA1_9        12       -2.8874        0.0378       -2.9180       -2.8933       -2.8686
+  etaA1          etaA1_10       12       -1.3573        0.2826       -1.4792       -1.4301       -1.4039
+  etaA2          etaA2_1        12       -0.3004        0.0050       -0.3019       -0.3019       -0.3019
+  etaA2          etaA2_2        12       -0.1213        0.0096       -0.1184       -0.1184       -0.1184
+  etaA2          etaA2_3        12        0.1372        0.0300        0.1463        0.1463        0.1463
+  etaA2          etaA2_4        12       -0.4413        0.0139       -0.4454       -0.4454       -0.4454
+  etaA2          etaA2_5        12        0.4034        0.0027        0.4042        0.4042        0.4042
+  etaA2          etaA2_6        12        0.8182        0.0027        0.8190        0.8190        0.8190
+  etaA2          etaA2_7        12       -1.2760        0.0050       -1.2775       -1.2775       -1.2775
+  etaA2          etaA2_8        12       -1.4880        0.0798       -1.5375       -1.4857       -1.4415
+  etaA2          etaA2_9        12       -1.5571        0.0166       -1.5621       -1.5621       -1.5621
+  etaA2          etaA2_10       12       -1.4142        0.0333       -1.4242       -1.4242       -1.4242
+  etaC1          etaC1_1        12        1.9373        0.1159        1.8499        1.9722        2.0361
+  etaC1          etaC1_2        12       -0.8696        0.2091       -0.9724       -0.8298       -0.7468
+  etaC1          etaC1_3        12       -0.1559        0.0208       -0.1730       -0.1451       -0.1417
+  etaC1          etaC1_4        12       -2.8515        0.0658       -2.8972       -2.8339       -2.7930
+  etaC1          etaC1_5        12        7.3130        0.2505        7.1374        7.2857        7.4035
+  etaC1          etaC1_6        12       -0.4076        0.0132       -0.4170       -0.4010       -0.3986
+  etaC1          etaC1_7        12        0.0798        0.2109        0.0278        0.1314        0.2235
+  etaC1          etaC1_8        12       -0.9508        0.0239       -0.9659       -0.9440       -0.9300
+  etaC1          etaC1_9        12       14.3385        0.2878       14.2237       14.2277       14.2886
+  etaC1          etaC1_10       12       -1.6793        0.0558       -1.7305       -1.6595       -1.6300
+  etaC2          etaC2_1        12       -2.8852        0.0147       -2.8920       -2.8899       -2.8843
+  etaC2          etaC2_2        12        1.4758        0.0029        1.4750        1.4758        1.4776
+  etaC2          etaC2_3        12        4.1944        0.0243        4.1913        4.1981        4.2076
+  etaC2          etaC2_4        12       -0.9039        0.0567       -0.9606       -0.9237       -0.8510
+  etaC2          etaC2_5        12        0.3314        0.0141        0.3197        0.3359        0.3427
+  etaC2          etaC2_6        12        0.3611        0.1080        0.2718        0.4037        0.4521
+  etaC2          etaC2_7        12       -4.1842        0.0135       -4.1952       -4.1907       -4.1686
+  etaC2          etaC2_8        12       -8.7054        0.0527       -8.7392       -8.7157       -8.6787
+  etaC2          etaC2_9        12       -1.4513        0.0101       -1.4597       -1.4556       -1.4444
+  etaC2          etaC2_10       12       -2.3087        0.0220       -2.3268       -2.3174       -2.2893
 ```
 
 

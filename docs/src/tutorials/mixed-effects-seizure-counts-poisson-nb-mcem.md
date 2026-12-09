@@ -8,6 +8,7 @@ Count outcomes - seizures, infections, adverse events - are non-negative integer
 - Specify Poisson and Negative Binomial mixed-effects models with a log-link and random intercept.
 - Fit both with MCEM.
 - Diagnose with fit and observation-distribution plots, and quantify uncertainty with Wald intervals.
+- Compare the two models by their marginal log-likelihoods.
 
 ## Step 1: Data Setup
 
@@ -181,7 +182,6 @@ dm_poisson = DataModel(model_poisson, df; primary_id=:Subject, time_col=:period_
 mcem_method = NoLimits.MCEM(;
     maxiters=4,
     sample_schedule=i -> min(20 + 10 * (i - 1), 60),
-    turing_kwargs=(n_samples=20, n_adapt=10, progress=false),
     optim_kwargs=(maxiters=80,),
     progress=false,
 )
@@ -218,7 +218,7 @@ Random-effect distribution types
 
 Individual design diagnostics
   individuals with one observation              : 0
-  global observed time range                    : 1.0 to 4.0
+  global observed time range                    : 1.0000 to 4.0000
   unique observed time points                   : 4
   duplicate (ID, time) observation rows         : 0
   monotonic-time violations (observation order) : 0
@@ -226,22 +226,25 @@ Individual design diagnostics
 Observations per individual
   metric       n          mean            sd           min           q25        median           q75           max
   ----------------------------------------------------------------------------------------------------------------
-  count       59           4.0           0.0           4.0           4.0           4.0           4.0           4.0
+  count       59        4.0000        0.0000        4.0000        4.0000        4.0000        4.0000        4.0000
 
 Time span per individual
   metric       n          mean            sd           min           q25        median           q75           max
   ----------------------------------------------------------------------------------------------------------------
-  span        59           3.0           0.0           3.0           3.0           3.0           3.0           3.0
+  span        59        3.0000        0.0000        3.0000        3.0000        3.0000        3.0000        3.0000
 
 Median sampling interval per individual
   metric          n          mean            sd           min           q25        median           q75           max
   -------------------------------------------------------------------------------------------------------------------
-  median_dt      59           1.0           0.0           1.0           1.0           1.0           1.0           1.0
+  median_dt      59        1.0000        0.0000        1.0000        1.0000        1.0000        1.0000        1.0000
 
 Outcome descriptive statistics (observation rows)
   Variable       n          mean            sd           min           q25        median           q75           max
   ------------------------------------------------------------------------------------------------------------------
-  seizures     236        8.2627       12.3302           0.0          2.75           4.0           9.0         102.0
+  seizures     236        8.2627       12.3302        0.0000        2.7500        4.0000        9.0000      102.0000
+
+Outcome coverage (observation rows)
+  seizures : observed 236, missing 0, unit row
 
 Declared covariates
   name      kind             columns
@@ -249,20 +252,20 @@ Declared covariates
   period_f  Covariate        period_f
   x         CovariateVector  base_log, age_log, trt_active, period_centered, trt_period_centered
 
-Covariate descriptive statistics (observation rows)
+Covariate descriptive statistics (observation rows; constant covariates per individual)
   Variable                    n          mean            sd           min           q25        median           q75           max
   -------------------------------------------------------------------------------------------------------------------------------
-  period_f.period_f         236           2.5         1.118           1.0          1.75           2.5          3.25           4.0
+  period_f.period_f         236        2.5000        1.1180        1.0000        1.7500        2.5000        3.2500        4.0000
   x.base_log                236        3.2071        0.7117        1.9459        2.5649        3.1355        3.7377        5.0239
   x.age_log                 236        3.3561        0.2141        2.9444        3.1781        3.3673        3.4965        3.7612
-  x.trt_active              236        0.5254        0.4994           0.0           0.0           1.0           1.0           1.0
-  x.period_centered         236           1.5         1.118           0.0          0.75           1.5          2.25           3.0
-  x.trt_period_centered     236        0.7881        1.1036           0.0           0.0           0.0           2.0           3.0
+  x.trt_active              236        0.5254        0.4994        0.0000        0.0000        1.0000        1.0000        1.0000
+  x.period_centered         236        1.5000        1.1180        0.0000        0.7500        1.5000        2.2500        3.0000
+  x.trt_period_centered     236        0.7881        1.1036        0.0000        0.0000        0.0000        2.0000        3.0000
 
 Per-random-effect summary
   random effect  group    dist      levels  rows/level min        median           max
   ----------------------------------------------------------------------------------
-  eta            Subject  Normal        59             4.0           4.0           4.0
+  eta            Subject  Normal        59          4.0000        4.0000        4.0000
 ```
 
 ### Fit, Summarize, Plot, and UQ (Poisson)
@@ -288,31 +291,32 @@ Overview
   method                                   : mcem
   inference                                : frequentist
   scale                                    : natural
-  objective                                : -676.3986
+  objective                                : -666.2616
+  converged                                : false
   iterations                               : 4
   free parameters shown (reported / total) : 7 / 7
 
 Parameter estimates
   parameter      Estimate
   -----------------------
-  beta0           -0.0769
-  beta_1           0.5199
-  beta_2          -0.0385
-  beta_3          -0.2307
+  beta0            0.0241
+  beta_1           0.5956
+  beta_2          -0.0323
+  beta_3          -0.2317
   beta_4          -0.0428
   beta_5          -0.0315
-  omega            0.7901
+  omega            0.6402
 
 Outcome data coverage
-  outcome        n_obs   n_missing
-  --------------------------------
-  seizures         236           0
-  TOTAL            236           0
+  outcome        n_obs   n_missing          unit
+  ----------------------------------------------
+  seizures         236           0           row
+  TOTAL            236           0              
 
 Empirical Bayes random effects summary (across RE levels)
   random effect       n          mean            sd           q25        median           q75
   ---------------------------------------------------------------------------
-  eta                59        0.3579        0.6502        0.0455        0.2804        0.6631
+  eta                59        0.0398        0.5737       -0.2531       -0.0027        0.2490
 ```
 
 Fitted values vs observed data for the first two subjects, plus the predicted distribution at selected points - especially informative for counts, where distribution shape matters, not just the mean.
@@ -373,19 +377,19 @@ Overview
   inference                                : frequentist
   scale                                    : natural
   objective                                : -
-  interval level                           : 0.95
+  interval level                           : 0.9500
   free parameters shown (reported / total) : 7 / 7
 
 Parameter uncertainty summary
   parameter      Estimate    Std. Error      CI Lower      CI Upper
-  ---------------------------------------------------
-  beta0           -0.0769        0.2511       -0.5655        0.3351
-  beta_1           0.5199         0.404       -0.2619        1.1926
-  beta_2          -0.0385        0.3491       -0.6245        0.6125
-  beta_3          -0.2307        0.2097       -0.6067         0.189
-  beta_4          -0.0428        0.0284       -0.1046        0.0077
-  beta_5          -0.0315        0.0379       -0.1057        0.0322
-  omega            0.7901        0.4303        0.3728        1.9309
+  -----------------------------------------------------------------
+  beta0            0.0241        1.7878       -3.4800        3.5282
+  beta_1           0.5956        0.1896        0.2240        0.9671
+  beta_2          -0.0323        0.4448       -0.9040        0.8395
+  beta_3          -0.2317        0.1896       -0.6033        0.1399
+  beta_4          -0.0428        0.0289       -0.0994        0.0138
+  beta_5          -0.0315        0.0406       -0.1111        0.0481
+  omega            0.6402        0.1088        0.4619        0.8872
 ```
 
 Combine estimates and uncertainty into one table for reporting:
@@ -403,31 +407,31 @@ Overview
   source_method                            : mcem
   inference                                : frequentist
   scale                                    : natural
-  objective                                : -676.3986
-  interval level                           : 0.95
+  objective                                : -666.2616
+  interval level                           : 0.9500
   free parameters shown (reported / total) : 7 / 7
 
 Parameter uncertainty summary
   parameter      Estimate    Std. Error      CI Lower      CI Upper
-  ---------------------------------------------------
-  beta0           -0.0769        0.2511       -0.5655        0.3351
-  beta_1           0.5199         0.404       -0.2619        1.1926
-  beta_2          -0.0385        0.3491       -0.6245        0.6125
-  beta_3          -0.2307        0.2097       -0.6067         0.189
-  beta_4          -0.0428        0.0284       -0.1046        0.0077
-  beta_5          -0.0315        0.0379       -0.1057        0.0322
-  omega            0.7901        0.4303        0.3728        1.9309
+  -----------------------------------------------------------------
+  beta0            0.0241        1.7878       -3.4800        3.5282
+  beta_1           0.5956        0.1896        0.2240        0.9671
+  beta_2          -0.0323        0.4448       -0.9040        0.8395
+  beta_3          -0.2317        0.1896       -0.6033        0.1399
+  beta_4          -0.0428        0.0289       -0.0994        0.0138
+  beta_5          -0.0315        0.0406       -0.1111        0.0481
+  omega            0.6402        0.1088        0.4619        0.8872
 
 Outcome data coverage
-  outcome        n_obs   n_missing
-  --------------------------------
-  seizures         236           0
-  TOTAL            236           0
+  outcome        n_obs   n_missing          unit
+  ----------------------------------------------
+  seizures         236           0           row
+  TOTAL            236           0              
 
 Empirical Bayes random effects summary (across RE levels)
   random effect       n          mean            sd           q25        median           q75
   ---------------------------------------------------------------------------
-  eta                59        0.3579        0.6502        0.0455        0.2804        0.6631
+  eta                59        0.0398        0.5737       -0.2531       -0.0027        0.2490
 ```
 
 Visualize the Wald sampling distributions of the parameters:
@@ -570,32 +574,33 @@ Overview
   method                                   : mcem
   inference                                : frequentist
   scale                                    : natural
-  objective                                : -645.9053
+  objective                                : -631.5837
+  converged                                : false
   iterations                               : 4
   free parameters shown (reported / total) : 8 / 8
 
 Parameter estimates
   parameter      Estimate
   -----------------------
-  beta0           -1.1335
-  beta_1           0.6983
-  beta_2            0.143
-  beta_3          -0.2572
-  beta_4          -0.0464
-  beta_5          -0.0181
-  omega            0.6876
-  log_r            2.0511
+  beta0           -1.2161
+  beta_1           0.8047
+  beta_2           0.1475
+  beta_3          -0.2758
+  beta_4          -0.0449
+  beta_5          -0.0159
+  omega            0.5519
+  log_r            2.0960
 
 Outcome data coverage
-  outcome        n_obs   n_missing
-  --------------------------------
-  seizures         236           0
-  TOTAL            236           0
+  outcome        n_obs   n_missing          unit
+  ----------------------------------------------
+  seizures         236           0           row
+  TOTAL            236           0              
 
 Empirical Bayes random effects summary (across RE levels)
   random effect       n          mean            sd           q25        median           q75
   ---------------------------------------------------------------------------
-  eta                59        0.2344        0.5379       -0.0228        0.2442          0.43
+  eta                59        0.0194        0.4579       -0.2093        0.0017        0.2307
 ```
 
 The same diagnostics as before; comparing with the Poisson shows whether the Negative Binomial's wider intervals better capture the observed variability.
@@ -656,32 +661,32 @@ Overview
   source_method                            : mcem
   inference                                : frequentist
   scale                                    : natural
-  objective                                : -645.9053
-  interval level                           : 0.95
+  objective                                : -631.5837
+  interval level                           : 0.9500
   free parameters shown (reported / total) : 8 / 8
 
 Parameter uncertainty summary
   parameter      Estimate    Std. Error      CI Lower      CI Upper
-  ---------------------------------------------------
-  beta0           -1.1335        1.8818       -4.5512        3.0523
-  beta_1           0.6983        0.2004        0.2894        1.0615
-  beta_2            0.143         0.487       -0.8916        1.0095
-  beta_3          -0.2572        0.2114       -0.6218        0.1798
-  beta_4          -0.0464        0.0451       -0.1395        0.0356
-  beta_5          -0.0181        0.0613       -0.1276        0.0905
-  omega            0.6876        0.1361        0.4668        0.9454
-  log_r            2.0511        0.2112        1.6316        2.3858
+  -----------------------------------------------------------------
+  beta0           -1.2161        1.4921       -4.1406        1.7084
+  beta_1           0.8047        0.1310        0.5479        1.0614
+  beta_2           0.1475        0.3958       -0.6283        0.9234
+  beta_3          -0.2758        0.1910       -0.6502        0.0985
+  beta_4          -0.0449        0.0455       -0.1341        0.0443
+  beta_5          -0.0159        0.0650       -0.1433        0.1116
+  omega            0.5519        0.0802        0.4169        0.7304
+  log_r            2.0960        0.2408        1.6242        2.5679
 
 Outcome data coverage
-  outcome        n_obs   n_missing
-  --------------------------------
-  seizures         236           0
-  TOTAL            236           0
+  outcome        n_obs   n_missing          unit
+  ----------------------------------------------
+  seizures         236           0           row
+  TOTAL            236           0              
 
 Empirical Bayes random effects summary (across RE levels)
   random effect       n          mean            sd           q25        median           q75
   ---------------------------------------------------------------------------
-  eta                59        0.2344        0.5379       -0.0228        0.2442          0.43
+  eta                59        0.0194        0.4579       -0.2093        0.0017        0.2307
 ```
 
 These distributions now include `log_r`, whose magnitude quantifies the overdispersion absent from the Poisson.
@@ -693,23 +698,27 @@ plot_uq_distributions(uq_nb)
 <!- injected:t5-puqnb ->
 ![Wald approximate parameter distributions for the Negative Binomial model, including the dispersion parameter.](figures/t5/p_uq_nb.png)
 
-## Step 4: Comparing Poisson and Negative Binomial Objectives
+## Step 4: Comparing Poisson and Negative Binomial by Marginal Likelihood
 
-Comparing the two objectives (the final Monte Carlo estimates of each fit's Q-function, the expected complete-data log-likelihood that MCEM maximizes, not marginal log-likelihoods) needs care: `Q` values of different fits are not directly comparable, and the Poisson is a limiting case of the Negative Binomial (`r → ∞`), not a strict parameter restriction, so a standard likelihood-ratio test does not apply. Formal selection would use information criteria (AIC, BIC) or cross-validation.
+The objective reported by an MCEM fit is the final Monte Carlo estimate of the Q-function that MCEM maximizes, not a marginal log-likelihood, so the objectives of two fits are not comparable. `get_marginal_likelihood` integrates the random intercept out by adaptive Gauss-Hermite quadrature at the fitted parameters and gives the marginal log-likelihood of each model on the same data:
 
 ```julia
+ll_poisson = get_marginal_likelihood(res_poisson)
+ll_nb = get_marginal_likelihood(res_nb)
+
 (
-    poisson_objective = NoLimits.get_objective(res_poisson),
-    nb_objective = NoLimits.get_objective(res_nb),
+    poisson_loglik = ll_poisson,
+    nb_loglik = ll_nb,
+    difference = ll_nb - ll_poisson,
 )
 ```
 
 <!- injected:t5-obj ->
 ```text
-(poisson_objective = -676.3985855275587, nb_objective = -645.9052503662361)
+(poisson_loglik = -675.3141408188691, nb_loglik = -628.8748056868508, difference = 46.4393351320183)
 ```
 
-The two objectives come from different likelihood families - a useful heuristic, but definitive selection needs the formal tools above.
+Both values are marginal log-likelihoods at the parameters returned by the short MCEM runs above (`maxiters = 4`, reported as not converged), so they are lower bounds for the maximized values. The Negative Binomial model has one free parameter more than the Poisson model (`log_r`), and its marginal log-likelihood is higher by about 46. The difference is far larger than the one log-likelihood unit that an additional parameter costs under AIC, which supports the overdispersed model; a formal comparison would first run both fits to convergence. The Poisson model is a limiting case of the Negative Binomial ($r \to \infty$) rather than a parameter restriction at an interior point, so the standard likelihood-ratio test with a $\chi^2_1$ reference distribution does not apply; cross-validation (see [Cross-Validation](../estimation/cv.md)) is an alternative check.
 
 ## Where to go next
 

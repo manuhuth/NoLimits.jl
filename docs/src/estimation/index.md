@@ -154,7 +154,6 @@ laplace_method = NoLimits.Laplace(; optim_kwargs=(maxiters=80,))
 mcem_method = NoLimits.MCEM(;
     maxiters=8,
     sample_schedule=20,
-    turing_kwargs=(n_samples=20, n_adapt=5, progress=false),
 )
 saem_method = NoLimits.SAEM(;
     maxiters=20,

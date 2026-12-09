@@ -5,24 +5,24 @@ Overview
   source_method                            : closedformem
   inference                                : frequentist
   scale                                    : natural
-  objective                                : 163.0049
+  objective                                : 156.7340
   interval level                           : 0.9500
   free parameters shown (reported / total) : 3 / 3
 
 Parameter uncertainty summary
   parameter      Estimate    Std. Error      CI Lower      CI Upper
-  ---------------------------------------------------
-  a                1.0729        0.1080        0.8576        1.2812
-  σ                0.5046        0.0299        0.4523        0.5687
-  ω                0.5351        0.0798        0.4001        0.7119
+  -----------------------------------------------------------------
+  a                1.0477        0.0964        0.8588        1.2366
+  σ                0.4920        0.0285        0.4394        0.5510
+  ω                0.4881        0.0751        0.3629        0.6566
 
 Outcome data coverage
-  outcome       n_obs   n_missing
-  -------------------------------
-  y               180           0
-  TOTAL           180           0
+  outcome       n_obs   n_missing          unit
+  ---------------------------------------------
+  y               180           0           row
+  TOTAL           180           0              
 
 Empirical Bayes random effects summary (across RE levels)
   random effect       n          mean            sd           q25        median           q75
   ---------------------------------------------------------------------------
-  b                  30        0.0010        0.4993       -0.3620       -0.0156        0.3483
+  b                  30        0.0004        0.4514       -0.2516       -0.0018        0.2610

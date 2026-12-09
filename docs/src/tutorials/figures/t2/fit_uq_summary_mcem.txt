@@ -5,30 +5,30 @@ Overview
   source_method                            : mcem
   inference                                : frequentist
   scale                                    : natural
-  objective                                : -145.5518
+  objective                                : -145.0945
   interval level                           : 0.9500
   free parameters shown (reported / total) : 7 / 7
 
 Parameter uncertainty summary
   parameter      Estimate    Std. Error      CI Lower      CI Upper
-  ---------------------------------------------------
-  tka              0.4488        0.1966        0.0683        0.8228
-  tcl              1.0094        0.0918        0.8316        1.1903
-  tv               3.4532        0.0487        3.3496        3.5517
-  omega1           0.3954        0.2166        0.1694        0.9821
-  omega2           0.0710        0.0418        0.0297        0.1883
-  omega3           0.0186        0.0137        0.0064        0.0560
-  sigma_eps        0.6979        0.0490        0.6117        0.7955
+  -----------------------------------------------------------------
+  tka              0.4605        0.1904        0.0874        0.8336
+  tcl              1.0114        0.0842        0.8463        1.1764
+  tv               3.4557        0.0461        3.3653        3.5461
+  omega1           0.3937        0.2169        0.1575        0.9839
+  omega2           0.0702        0.0425        0.0263        0.1874
+  omega3           0.0183        0.0140        0.0058        0.0580
+  sigma_eps        0.6965        0.0500        0.6054        0.8014
 
 Outcome data coverage
-  outcome       n_obs   n_missing
-  -------------------------------
-  y1              132          12
-  TOTAL           132          12
+  outcome       n_obs   n_missing          unit
+  ---------------------------------------------
+  y1              132           0           row
+  TOTAL           132           0              
 
 Empirical Bayes random effects summary (across RE levels)
   random effect  component       n          mean            sd           q25        median           q75
   --------------------------------------------------------------------------------------------------
-  eta            eta_1          12        0.0004        0.5947       -0.4116       -0.0932        0.2528
-  eta            eta_2          12        0.0070        0.2436       -0.1296        0.0406        0.1559
-  eta            eta_3          12       -0.0025        0.1169       -0.0980        0.0073        0.0676
+  eta            eta_1          12       -0.0097        0.5947       -0.4218       -0.1035        0.2425
+  eta            eta_2          12        0.0047        0.2435       -0.1321        0.0384        0.1533
+  eta            eta_3          12       -0.0043        0.1168       -0.1000        0.0054        0.0661

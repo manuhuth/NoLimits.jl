@@ -172,14 +172,13 @@ Helper functions
 
 ## Step 3: Build `DataModel` and Configure `Laplace`
 
-After building the `DataModel`, we configure Laplace, which integrates out the random effects with a second-order expansion around each subject's empirical-Bayes mode (see [Laplace](../estimation/laplace.md)). `inner_kwargs` is passed to the per-subject random-effects optimization (with the default inner optimizer `NewtonInner`, only to its LBFGS fallback) and `optim_kwargs` to the outer fixed-effects optimization; multistart is off here for speed.
+After building the `DataModel`, we configure Laplace, which integrates out the random effects with a second-order expansion around each subject's empirical-Bayes mode (see [Laplace](../estimation/laplace.md)). `optim_kwargs` is passed to the outer fixed-effects optimization; the per-subject random-effects modes are found by the default inner optimizer `NewtonInner`. Multistart is off here for speed.
 
 ```julia
 dm = DataModel(model, df; primary_id=:ID, time_col=:Time)
 
 laplace_method = NoLimits.Laplace(;
     optim_kwargs=(maxiters=400,),
-    inner_kwargs=(maxiters=150,),
     multistart_n=0,
     multistart_k=0,
 )

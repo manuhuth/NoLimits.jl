@@ -176,7 +176,6 @@ laplace_method = NoLimits.Laplace(; multistart_n=0, multistart_k=0, optim_kwargs
 mcem_method = NoLimits.MCEM(;
     maxiters=20,
     sample_schedule=i -> min(60 + 20 * (i - 1), 220),
-    turing_kwargs=(n_samples=60, n_adapt=20, progress=false),
     optim_kwargs=(maxiters=200,),
     progress=false,
 )
@@ -228,7 +227,7 @@ Random-effect distribution types
 
 Individual design diagnostics
   individuals with one observation              : 0
-  global observed time range                    : 118.0 to 1582.0
+  global observed time range                    : 118.0000 to 1582.0000
   unique observed time points                   : 7
   duplicate (ID, time) observation rows         : 0
   monotonic-time violations (observation order) : 0
@@ -236,37 +235,40 @@ Individual design diagnostics
 Observations per individual
   metric       n          mean            sd           min           q25        median           q75           max
   ----------------------------------------------------------------------------------------------------------------
-  count        5           7.0           0.0           7.0           7.0           7.0           7.0           7.0
+  count        5        7.0000        0.0000        7.0000        7.0000        7.0000        7.0000        7.0000
 
 Time span per individual
   metric       n          mean            sd           min           q25        median           q75           max
   ----------------------------------------------------------------------------------------------------------------
-  span         5        1464.0           0.0        1464.0        1464.0        1464.0        1464.0        1464.0
+  span         5     1464.0000        0.0000     1464.0000     1464.0000     1464.0000     1464.0000     1464.0000
 
 Median sampling interval per individual
   metric          n          mean            sd           min           q25        median           q75           max
   -------------------------------------------------------------------------------------------------------------------
-  median_dt       5         218.5           0.0         218.5         218.5         218.5         218.5         218.5
+  median_dt       5      218.5000        0.0000      218.5000      218.5000      218.5000      218.5000      218.5000
 
 Outcome descriptive statistics (observation rows)
   Variable            n          mean            sd           min           q25        median           q75           max
   -----------------------------------------------------------------------------------------------------------------------
-  circumference      35      115.8571        56.661          30.0          65.5         115.0         161.5         214.0
+  circumference      35      115.8571       56.6610       30.0000       65.5000      115.0000      161.5000      214.0000
+
+Outcome coverage (observation rows)
+  circumference : observed 35, missing 0, unit row
 
 Declared covariates
   name  kind       columns
   -------------------------------------
   age   Covariate  age
 
-Covariate descriptive statistics (observation rows)
+Covariate descriptive statistics (observation rows; constant covariates per individual)
   Variable       n          mean            sd           min           q25        median           q75           max
   ------------------------------------------------------------------------------------------------------------------
-  age.age       35      922.1429       484.787         118.0         484.0        1004.0        1372.0        1582.0
+  age.age       35      922.1429      484.7870      118.0000      484.0000     1004.0000     1372.0000     1582.0000
 
 Per-random-effect summary
   random effect  group  dist         levels  rows/level min        median           max
   -----------------------------------------------------------------------------------
-  vmax_i         Tree   LogNormal         5             7.0           7.0           7.0
+  vmax_i         Tree   LogNormal         5          7.0000        7.0000        7.0000
 ```
 
 ## Step 4: Fit All Methods
@@ -301,8 +303,9 @@ Overview
   method                                   : laplace
   inference                                : frequentist
   scale                                    : natural
-  objective                                : 140.191
-  iterations                               : 40
+  objective                                : 140.1909
+  converged                                : true
+  iterations                               : 88
   free parameters shown (reported / total) : 5 / 5
 
 Parameter estimates
@@ -310,20 +313,20 @@ Parameter estimates
   -----------------------
   phi1            31.2235
   log_vmax         5.0347
-  phi3           639.7141
+  phi3           639.7143
   omega            0.1669
   sigma            0.1126
 
 Outcome data coverage
-  outcome             n_obs   n_missing
-  -------------------------------------
-  circumference          35           0
-  TOTAL                  35           0
+  outcome             n_obs   n_missing          unit
+  ---------------------------------------------------
+  circumference          35           0           row
+  TOTAL                  35           0              
 
 Empirical Bayes random effects summary (across RE levels)
   random effect       n          mean            sd           q25        median           q75
   ---------------------------------------------------------------------------
-  vmax_i              5      155.3009       24.9109      134.1697      147.4651      182.2564
+  vmax_i              5      155.3010       24.9109      134.1697      147.4651      182.2564
 ```
 
 ## Step 5: Compare Objective Values (Laplace, MCEM, SAEM)
@@ -342,7 +345,7 @@ objectives
 
 <!- injected:t1-obj ->
 ```text
-(laplace = 140.19104904494876, mcem = -157.26026347250098, saem = -154.8177352877204)
+(laplace = 140.1909057380775, mcem = -157.18969217858785, saem = -157.25413931476766)
 ```
 
 The values differ by construction:
@@ -371,14 +374,14 @@ ParameterComparison
 ===================================================
   parameter   Laplace      MCEM      SAEM      MCMC
 ---------------------------------------------------
-  phi1        31.2235    31.232   31.1846   31.2431
-  log_vmax     5.0347    5.0352     5.035    5.0339
-  phi3       639.7141   639.912  639.2453  639.8539
-  omega        0.1669    0.1671    0.1615    0.1719
-  sigma        0.1126    0.1125    0.1054     0.118
+  phi1        31.2235   31.2325   31.2187   31.2502
+  log_vmax     5.0347    5.0390    5.0344    5.0325
+  phi3       639.7143  640.6619  639.5655  639.4835
+  omega        0.1669    0.1649    0.1692    0.1787
+  sigma        0.1126    0.1124    0.1124    0.1189
 ```
 
-The agreement is striking: all four recover the same initial size (`phi1 ≈ 31`), log-asymptote (`log_vmax ≈ 5.04`, i.e. ~155), midpoint (`phi3 ≈ 640`), and variability (`omega ≈ 0.16`, `sigma ≈ 0.11`), with differences well within Monte Carlo noise. When estimates line up this cleanly, the conclusions are not an artifact of the algorithm.
+The agreement is striking: all four recover the same initial size (`phi1 ≈ 31`), log-asymptote (`log_vmax ≈ 5.04`, i.e. ~155), midpoint (`phi3 ≈ 640`), and variability (`omega ≈ 0.17`, `sigma ≈ 0.11`), with differences well within Monte Carlo noise. When estimates line up this cleanly, the conclusions are not an artifact of the algorithm.
 
 As an alternative to the `labels` keyword, you can pass `label => fit` pairs directly:
 
@@ -470,7 +473,7 @@ p_fit_saem
 <!- injected:t1-pfitsaem ->
 ![SAEM (default settings) fitted trajectories for the first two trees.](figures/t1/p_fit_saem.png)
 
-With default settings and sensible starts, SAEM is visually indistinguishable from the others, tracking the saturating curve cleanly. This is the payoff of the starting-value discussion in Step 3: once the sampler begins in a sensible region, the out-of-the-box configuration recovers the population parameters (`phi3 ≈ 639`, `log_vmax ≈ 5.04`, `omega ≈ 0.16`) to within stochastic noise.
+With default settings and sensible starts, SAEM is visually indistinguishable from the others, tracking the saturating curve cleanly. This is the payoff of the starting-value discussion in Step 3: once the sampler begins in a sensible region, the out-of-the-box configuration recovers the population parameters (`phi3 ≈ 640`, `log_vmax ≈ 5.03`, `omega ≈ 0.17`) to within stochastic noise.
 
 MCMC fit plot (with posterior credible bands):
 
@@ -631,29 +634,29 @@ Overview
   source_method                            : laplace
   inference                                : frequentist
   scale                                    : natural
-  objective                                : 140.191
-  interval level                           : 0.95
+  objective                                : 140.1909
+  interval level                           : 0.9500
   free parameters shown (reported / total) : 5 / 5
 
 Parameter uncertainty summary
   parameter      Estimate    Std. Error      CI Lower      CI Upper
-  ---------------------------------------------------
-  phi1            31.2235        1.6549       27.8177       34.4233
-  log_vmax         5.0347        0.0794        4.8845        5.1866
-  phi3           639.7141       15.7902      608.8016      669.4465
-  omega            0.1669        0.0588        0.0841        0.3032
-  sigma            0.1126        0.0149        0.0847        0.1418
+  -----------------------------------------------------------------
+  phi1            31.2235        1.6624       27.9653       34.4817
+  log_vmax         5.0347        0.0789        4.8801        5.1894
+  phi3           639.7143       15.1726      609.9766      669.4520
+  omega            0.1669        0.0631        0.0848        0.3284
+  sigma            0.1126        0.0147        0.0875        0.1451
 
 Outcome data coverage
-  outcome             n_obs   n_missing
-  -------------------------------------
-  circumference          35           0
-  TOTAL                  35           0
+  outcome             n_obs   n_missing          unit
+  ---------------------------------------------------
+  circumference          35           0           row
+  TOTAL                  35           0              
 
 Empirical Bayes random effects summary (across RE levels)
   random effect       n          mean            sd           q25        median           q75
   ---------------------------------------------------------------------------
-  vmax_i              5      155.3009       24.9109      134.1697      147.4651      182.2564
+  vmax_i              5      155.3010       24.9109      134.1697      147.4651      182.2564
 ```
 
 Laplace UQ distribution:

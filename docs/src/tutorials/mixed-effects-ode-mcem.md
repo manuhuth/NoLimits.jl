@@ -272,6 +272,9 @@ Overview
   outcomes                   : 1
   covariates (declared)      : 1
   random effects             : 1
+ODE states
+  states            : depot, center
+  flat elements (2) : depot, center
 
 Covariate classes
   varying  : 1
@@ -286,7 +289,7 @@ Random-effect distribution types
 
 Individual design diagnostics
   individuals with one observation              : 0
-  global observed time range                    : 0.0 to 24.65
+  global observed time range                    : 0.0000 to 24.6500
   unique observed time points                   : 78
   duplicate (ID, time) observation rows         : 0
   monotonic-time violations (observation order) : 0
@@ -294,48 +297,50 @@ Individual design diagnostics
 Observations per individual
   metric       n          mean            sd           min           q25        median           q75           max
   ----------------------------------------------------------------------------------------------------------------
-  count       12          11.0           0.0          11.0          11.0          11.0          11.0          11.0
+  count       12       11.0000        0.0000       11.0000       11.0000       11.0000       11.0000       11.0000
 
 Time span per individual
   metric       n          mean            sd           min           q25        median           q75           max
   ----------------------------------------------------------------------------------------------------------------
-  span        12       24.1992        0.2439          23.7         24.11        24.195        24.355         24.65
+  span        12       24.1992        0.2439       23.7000       24.1100       24.1950       24.3550       24.6500
 
 Median sampling interval per individual
   metric          n          mean            sd           min           q25        median           q75           max
   -------------------------------------------------------------------------------------------------------------------
-  median_dt      12        1.5092        0.0277         1.445        1.4975        1.5075        1.5312          1.55
+  median_dt      12        1.5092        0.0277        1.4450        1.4975        1.5075        1.5312        1.5500
 
 Outcome descriptive statistics (observation rows)
   Variable       n          mean            sd           min           q25        median           q75           max
   ------------------------------------------------------------------------------------------------------------------
-  y1           132        4.9605        2.8564           0.0        2.8775         5.275          7.14          11.4
+  y1           132        4.9605        2.8564        0.0000        2.8775        5.2750        7.1400       11.4000
+
+Outcome coverage (observation rows)
+  y1 : observed 132, missing 0, unit row
 
 Declared covariates
   name  kind       columns
   -------------------------------------
   t     Covariate  t
 
-Covariate descriptive statistics (observation rows)
+Covariate descriptive statistics (observation rows; constant covariates per individual)
   Variable       n          mean            sd           min           q25        median           q75           max
   ------------------------------------------------------------------------------------------------------------------
-  t.t          132        5.8946        6.8997           0.0         0.595          3.53           9.0         24.65
+  t.t          132        5.8946        6.8997        0.0000        0.5950        3.5300        9.0000       24.6500
 
 Per-random-effect summary
   random effect  group  dist        levels  rows/level min        median           max
   ----------------------------------------------------------------------------------
-  eta            id     MvNormal        12            11.0          11.0          11.0
+  eta            id     MvNormal        12         11.0000       11.0000       11.0000
 ```
 
 ## Step 4: Configure MCEM
 
-MCEM alternates an E-step (sample random effects from their conditional posterior) with an M-step (maximize the expected complete-data log-likelihood); growing the E-step sample count across iterations sharpens the approximation as it converges (see [MCEM](../estimation/mcem.md)). The settings below keep runtime short - production runs would raise `maxiters` and the `sample_schedule` ceiling (the per-E-step sample count; it overrides the `n_samples` in `turing_kwargs`). Here `sample_schedule` grows from 60 by 20 per iteration up to 260, and `EnsembleThreads()` solves the ODE across individuals in parallel.
+MCEM alternates an E-step (sample random effects from their conditional posterior) with an M-step (maximize the expected complete-data log-likelihood); growing the E-step sample count across iterations sharpens the approximation as it converges (see [MCEM](../estimation/mcem.md)). The settings below keep runtime short - production runs would raise `maxiters` and the `sample_schedule` ceiling (the number of draws per E-step from the default `SaemixMH` sampler). Here `sample_schedule` grows from 60 by 20 per iteration up to 260, and `EnsembleThreads()` solves the ODE across individuals in parallel.
 
 ```julia
 mcem_method = NoLimits.MCEM(;
     maxiters=12,
     sample_schedule=i -> min(60 + 20 * (i - 1), 260),
-    turing_kwargs=(n_samples=60, n_adapt=20, progress=false),
     optim_kwargs=(maxiters=220,),
     progress=false,
 )
@@ -364,7 +369,7 @@ fit_summary
 
 <!- injected:t2-obj ->
 ```text
-(objective = -145.18060999648057,)
+(objective = -145.09445415750466,)
 ```
 
 ### FitResult Summary
@@ -384,33 +389,34 @@ Overview
   method                                   : mcem
   inference                                : frequentist
   scale                                    : natural
-  objective                                : -145.1806
+  objective                                : -145.0945
+  converged                                : false
   iterations                               : 12
   free parameters shown (reported / total) : 7 / 7
 
 Parameter estimates
   parameter      Estimate
   -----------------------
-  tka              0.4527
-  tcl              1.0076
-  tv               3.4566
-  omega1           0.4089
-  omega2           0.0708
-  omega3            0.019
-  sigma_eps        0.6943
+  tka              0.4605
+  tcl              1.0114
+  tv               3.4557
+  omega1           0.3937
+  omega2           0.0702
+  omega3           0.0183
+  sigma_eps        0.6965
 
 Outcome data coverage
-  outcome       n_obs   n_missing
-  -------------------------------
-  y1              132          12
-  TOTAL           132          12
+  outcome       n_obs   n_missing          unit
+  ---------------------------------------------
+  y1              132           0           row
+  TOTAL           132           0              
 
 Empirical Bayes random effects summary (across RE levels)
   random effect  component       n          mean            sd           q25        median           q75
   --------------------------------------------------------------------------------------------------
-  eta            eta_1          12       -0.0011        0.5975       -0.4122       -0.0957        0.2514
-  eta            eta_2          12        0.0078        0.2431       -0.1275         0.041        0.1565
-  eta            eta_3          12       -0.0048        0.1182       -0.1011        0.0051        0.0658
+  eta            eta_1          12       -0.0097        0.5947       -0.4218       -0.1035        0.2425
+  eta            eta_2          12        0.0047        0.2435       -0.1321        0.0384        0.1533
+  eta            eta_3          12       -0.0043        0.1168       -0.1000        0.0054        0.0661
 ```
 
 On the natural scale, the population log-parameters (`tka`, `tcl`, `tv`) exponentiate to typical-individual values, and `sigma_eps` is the residual noise.
@@ -427,7 +433,7 @@ params = NoLimits.get_params(res_mcem; scale=:untransformed)
 
 <!- injected:t2-params ->
 ```text
-(tka = 0.452678124367957, tcl = 1.0076137236747467, tv = 3.456574166252174, sigma_eps = 0.694302232373099)
+(tka = 0.460510639973699, tcl = 1.0113811109312467, tv = 3.4556890246696135, sigma_eps = 0.6965464437846057)
 ```
 
 ## Step 6: Visualize Fitted Trajectories
@@ -517,33 +523,33 @@ Overview
   source_method                            : mcem
   inference                                : frequentist
   scale                                    : natural
-  objective                                : -145.1806
-  interval level                           : 0.95
+  objective                                : -145.0945
+  interval level                           : 0.9500
   free parameters shown (reported / total) : 7 / 7
 
 Parameter uncertainty summary
   parameter      Estimate    Std. Error      CI Lower      CI Upper
-  ---------------------------------------------------
-  tka              0.4527        0.2018        0.0776        0.8783
-  tcl              1.0076        0.0922        0.8316         1.188
-  tv               3.4566        0.0489        3.3578        3.5499
-  omega1           0.4089         0.224        0.1818        1.0375
-  omega2           0.0708         0.042        0.0287        0.1952
-  omega3            0.019        0.0137        0.0069        0.0559
-  sigma_eps        0.6943        0.0485        0.6099        0.7916
+  -----------------------------------------------------------------
+  tka              0.4605        0.1904        0.0874        0.8336
+  tcl              1.0114        0.0842        0.8463        1.1764
+  tv               3.4557        0.0461        3.3653        3.5461
+  omega1           0.3937        0.2169        0.1575        0.9839
+  omega2           0.0702        0.0425        0.0263        0.1874
+  omega3           0.0183        0.0140        0.0058        0.0580
+  sigma_eps        0.6965        0.0500        0.6054        0.8014
 
 Outcome data coverage
-  outcome       n_obs   n_missing
-  -------------------------------
-  y1              132          12
-  TOTAL           132          12
+  outcome       n_obs   n_missing          unit
+  ---------------------------------------------
+  y1              132           0           row
+  TOTAL           132           0              
 
 Empirical Bayes random effects summary (across RE levels)
   random effect  component       n          mean            sd           q25        median           q75
   --------------------------------------------------------------------------------------------------
-  eta            eta_1          12       -0.0011        0.5975       -0.4122       -0.0957        0.2514
-  eta            eta_2          12        0.0078        0.2431       -0.1275         0.041        0.1565
-  eta            eta_3          12       -0.0048        0.1182       -0.1011        0.0051        0.0658
+  eta            eta_1          12       -0.0097        0.5947       -0.4218       -0.1035        0.2425
+  eta            eta_2          12        0.0047        0.2435       -0.1321        0.0384        0.1533
+  eta            eta_3          12       -0.0043        0.1168       -0.1000        0.0054        0.0661
 ```
 
 ## Practical Guidance
