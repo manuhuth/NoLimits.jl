@@ -1,16 +1,19 @@
 name: CI
 
-# Not on push to main: strict branch protection means a PR's run already
-# tested the merged tree. Before a release, start CI on main by hand.
+# Runs on push to main so main keeps a warm depot cache: PR refs fall back to
+# it, and a cold-cache shard (~48 min precompile) can exceed the job timeout.
 # Drafts run no tests; marking a PR ready for review starts CI.
 on:
+  push:
+    branches: [main]
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch:
 
+# Main runs are not cancelled: a cancelled run saves no cache.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # Pkgimages embed native code for the machine that precompiled them, and the
 # runner fleet mixes CPU generations - without a pinned multi-target, a depot
@@ -35,9 +38,9 @@ jobs:
     name: test shard ${{ matrix.group }}
     runs-on: ubuntu-latest
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
-    # Slowest shard on a green run is ~15 min; GitHub's 360-minute default let a
+    # Slowest shard (22,27) takes ~36 min warm; GitHub's 360-minute default let a
     # hung shard burn 6 h and block the PR before reporting anything. A cold-cache
-    # run (after dependency changes) spends ~48 min precompiling.
+    # run spends ~48 min precompiling, which the main-push cache avoids.
     timeout-minutes: 90
     strategy:
       fail-fast: false
