@@ -26,6 +26,8 @@ A lightweight Turing-free MH sampler that directly operates on the flat random-e
 - **Kernel 2** (`n_kern2` steps): per-level coordinate-wise random walk in the bijected (unconstrained) proposal space, with a log-Jacobian correction in the acceptance ratio. Uses the full log-joint ratio and saemix's `domega2[:, 1]` adaptation rule, per level and with a decreasing gain (see `stepsize_rw`).
 - **Kernel 3** (`n_kern3` steps): block random walk using the same iteration-dependent block-size schedule as saemix. Uses the full log-joint ratio and saemix's `domega2[:, nrs2]` adaptation rule, adapted as in kernel 2.
 
+Random effects that belong to the same individuals (for example several scalar random effects grouped by the same column) form one vector, as the individual parameters of a subject in saemix: kernel 1 also proposes all of them at once from their priors, and the blocks of kernel 3 run across them. Simplex-valued random effects (`Dirichlet`, `MvLogitNormal`) are not part of such a vector.
+
 Because `SaemixMH` bypasses Turing entirely it avoids interpreter and compilation overhead, making it significantly faster per iteration for large models.
 
 ```julia

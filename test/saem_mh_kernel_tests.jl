@@ -721,6 +721,19 @@ end
     end
     h = 1.0e-5
     @test w.g ≈ [(lik([h, 0]) - lik([-h, 0])) / 2h, (lik([0, h]) - lik([0, -h])) / 2h] rtol = 1.0e-6
+
+    # η and κ of an individual form one block of SaemixMH (#637). Kernel 1 and kernel 3 alone
+    # each sample the exact Gaussian posterior, correlation -0.57 included.
+    θb = start(dma; ω = 0.5, σ = 0.2)
+    ra = dfa[dfa.ID .== only(NoLimits.get_batch_individuals(bis[1])), :]
+    X = [ones(nrow(ra)) ra.t]
+    P = Diagonal([1 / θb.ω^2, 1 / 0.3^2]) + X' * X / θb.σ^2
+    for sampler in (SaemixMH(n_kern2 = 0, n_kern3 = 0), SaemixMH(n_kern1 = 0, n_kern2 = 0))
+        s, st, _ = NoLimits._mcem_sample_batch(dma, bis[1], θb, cc, llc, sampler, (n_samples = 100_000,), Xoshiro(1), [:η, :κ], true, nothing)
+        @test [blk.levels for blk in st.blocks] == [[1, 2]] && all(st.in_block)
+        @test vec(mean(s; dims = 2)) ≈ P \ ([θb.a / θb.ω^2, θb.b / 0.3^2] + X' * ra.y / θb.σ^2) atol = 0.01
+        @test cov(s') ≈ inv(P) rtol = 0.08
+    end
 end
 
 @testset "SAEM convergence check at the estimate (#614)" begin
