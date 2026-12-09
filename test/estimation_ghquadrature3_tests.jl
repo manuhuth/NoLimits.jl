@@ -627,6 +627,9 @@ end
     d1, d2 = NoLimits._EdgeDeviance{Float64}(e1, û[1], P1), NoLimits._EdgeDeviance{Float64}(e2, û[2], a2)
     ψ = NoLimits._deviance_turns(d2)
     @test length(ψ) == 2
+    # the closed form against the extrema of ψ = D'/y' at λ = 0 on a dense grid
+    ψs = [NoLimits._deviance(d2, 0.0, δ)[2] / NoLimits._edge_shift(d2, δ)[2] for δ in -20.0:1.0e-4:20.0]
+    @test [ψs[i] for i in 2:(length(ψs) - 1) if (ψs[i] - ψs[i - 1]) * (ψs[i + 1] - ψs[i]) < 0] ≈ ψ rtol = 1.0e-6
     λ = -sum(ψ) / 2
     # brute force: D' changes sign three times
     dD = [NoLimits._deviance(d2, λ, δ)[2] for δ in -60.0:0.01:60.0]

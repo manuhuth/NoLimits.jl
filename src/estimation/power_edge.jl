@@ -178,12 +178,14 @@ end
 # D' = y' (ψ + λ) with ψ = D'/y' at λ = 0, and y' > 0: D has one minimum, and the node map
 # is one-to-one, iff ψ crosses -λ once (#631). ψ rises from -∞ to ∞; returns its values at its interior
 # extrema in order, none when it is increasing: always for Gamma and Beta, and for Weibull
-# shapes ≥ 1 without saturation.
+# shapes ≥ 1 without saturation (both proved in Lean, #631).
 function _deviance_turns(d::_EdgeDeviance{Float64})
     (d.two || (iszero(d.ν) && (iszero(d.w) || d.k >= 1))) && return Float64[]
+    iszero(d.ν) && return _weibull_turns(d)
     ψ(δ) = _deviance(d, zero(δ), δ)[2] / _edge_shift(d, δ)[2]
     dψ(δ) = ForwardDiff.derivative(ψ, δ)
-    # ponytail: extrema closer than the scan step are missed; their range of λ is tiny
+    # Saturated Weibull (ν > 0) has no closed form: a scan of ψ' over |δ| <= L. It misses a pair
+    # of extrema closer together than the step 2L/160, and extrema beyond L.
     L = 40 / max(1, d.k)
     δs = range(-L, L; length = 161)
     turns = Float64[]
@@ -198,6 +200,30 @@ function _deviance_turns(d::_EdgeDeviance{Float64})
         push!(turns, ψ((a + b) / 2))
     end
     return turns
+end
+
+# Weibull, shape k < 1, ν = 0. In q = exp(δ), ψ = c (w q^(k-1) - k/q + k - w) + ρ (q - 1) and
+# q² dψ/dq = g(q) = ρ q² - A q^k + c k, A = c w (1 - k). g is smallest at q* with
+# 2ρ q* = A k q*^(k-1); ψ is increasing if g(q*) > 0, else its extrema are the roots of g.
+function _weibull_turns(d::_EdgeDeviance{Float64})
+    c, k, w, ρ = d.c, d.k, d.w, d.ρ
+    A = c * w * (1 - k)
+    g(q) = ρ * q^2 - A * q^k + c * k
+    ψ(q) = c * (w * q^(k - 1) - k / q + k - w) + ρ * (q - 1)
+    qs = (A * k / (2ρ))^(1 / (2 - k))
+    g(qs) > 0 && return Float64[]
+    # g > 0 at the bracket ends: A q^k <= c k / 2 below, ρ q² >= A q^k above
+    lo = max((c * k / (2A))^(1 / k), floatmin(Float64))
+    hi = max(qs, (A / ρ)^(1 / (2 - k)))
+    function root(a, b)     # bisection in log q
+        for _ in 1:200
+            m = sqrt(a * b)
+            (m == a || m == b) && break
+            (g(m) > 0) == (g(a) > 0) ? (a = m) : (b = m)
+        end
+        return sqrt(a * b)
+    end
+    return [ψ(root(lo, qs)), ψ(root(qs, hi))]
 end
 
 # Does ψ (`_deviance_turns`) cross -λ once?
