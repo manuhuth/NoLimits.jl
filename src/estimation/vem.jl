@@ -99,6 +99,12 @@ effects: no inner mode finding or Hessian per objective evaluation, unlike Lapla
 - `n_samples = :auto`: draws per batch in the sample-average ELBO (fixed per fit). `:auto`
   uses max(16, 4 n_b) for an n_b-dimensional batch: 16 draws biased the 13-dimensional
   network-weight random effects of a test model (objective -59.5 vs -93.4 with 64 draws).
+  Draws are used for batches with more than 3 random effects and with `expectation = :mc`;
+  the estimates then carry their Monte Carlo error and change with the seed of the `rng`.
+  The estimates of a fit with 4 random effects had -2 log-likelihoods (by quadrature) of
+  233.1, 237.2 and 234.9 for three seeds with the default 16 draws, and of 233.14 to 233.17
+  with `n_samples = 64` at 2 to 10 times the fit time. Pass a larger integer (`VEM(; n_samples = 64)`) when fits from
+  several seeds differ.
   An integer must exceed n_b for the dense family and flows, and be at least 2 for the
   diagonal family, in every batch that uses draws; otherwise the sample-average ELBO is
   unbounded and `fit_model` raises an `ArgumentError`.
@@ -151,7 +157,8 @@ effects: no inner mode finding or Hessian per objective evaluation, unlike Lapla
   below 10% of its start value, the refinement is also restarted once from the estimate with
   it set back to the start value, and a converged restart with a lower objective is kept: a
   variance that collapsed in the joint fit can be a local optimum of the marginal
-  likelihood. Without refinement VEM warns in the first case (with `n_is > 0`).
+  likelihood. The restart is abandoned as soon as these standard deviations are below 10% of
+  their start values again. Without refinement VEM warns in the first case (with `n_is > 0`).
 - `ebe_*`: options of the final empirical-Bayes modes (as for `MCEM`).
 
 The `penalty` and `extra_objective` keywords of [`fit_model`](@ref) act as for `Laplace`:
@@ -1605,10 +1612,18 @@ function _fit_model(
         okw = method.optim_kwargs
         rtol = Float64(get(okw, :reltol, 1.0e-8))
         sd_min = [1.0e-6 * getproperty(θu0, n) for n in sd_names]  # floor of the restart below
-        function refine_from(xs)
-            local rsol = Optimization.solve(remake(rprob; u0 = xs), ropt; okw...)
+        # stop(x) = true abandons the run (optimizers with callbacks; the others run to the end)
+        function refine_from(xs; stop = nothing)
+            local kw = okw
+            local halted = Ref(false)
+            if stop !== nothing && SciMLBase.allowscallback(ropt)
+                local ucb = get(okw, :callback, Returns(false))
+                kw = merge(okw, (; callback = (st, l) -> ucb(st, l) || (halted[] = stop(st.u))))
+            end
+            local rsol = Optimization.solve(remake(rprob; u0 = xs), ropt; kw...)
             local its = _sol_iterations(rsol)
             local x = Vector{Float64}(rsol.u)
+            halted[] && return x, Inf, false, its, rsol.retcode
             local nmax = p <= 50 ? min(50, get(okw, :maxiters, 1000) - its) : 0
             local ok = rsol.retcode == SciMLBase.ReturnCode.Success
             local fx, nit
@@ -1658,15 +1673,17 @@ function _fit_model(
             # effect shrink together), and a refinement started there stays: the probe above
             # does not leave once the other parameters have adapted (sd 0.008 from a start of
             # 0.3, objective 398.32 vs 366.34). Restart once from θ̂ with every sd below 10% of
-            # its start back at the start value.
-            θr = θu_of(xr)
-            xs = copy(xr)
-            for name in sd_names
-                j = getproperty(idx_free, name)
-                getproperty(θr, name) < 0.1 * getproperty(θu0, name) && (xs[j] = x0[j])
-            end
-            if xs != xr
-                xe, fθe, oke, itse, rce = refine_from(xs)
+            # its start back at the start value. The restart is abandoned once all of them are
+            # below 10% again: it is then on its way back to θ̂.
+            collapsed = z -> (θz = θu_of(z); n -> getproperty(θz, n) < 0.1 * getproperty(θu0, n))
+            reset = filter(collapsed(xr), sd_names)
+            if !isempty(reset)
+                xs = copy(xr)
+                for name in reset
+                    j = getproperty(idx_free, name)
+                    xs[j] = x0[j]
+                end
+                xe, fθe, oke, itse, rce = refine_from(xs; stop = z -> all(collapsed(z), reset))
                 refine_iters += itse
                 # The rule evaluates the RE density at b = μ + sd x. Below sd ≈ eps |μ| these
                 # nodes round to μ and it overstates the likelihood (by 1.29 nats per batch at

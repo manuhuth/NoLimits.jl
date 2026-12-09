@@ -718,15 +718,18 @@ end
             DV ~ Normal(f, sigma)
         end
     end
-    rng = Xoshiro(8)
-    df = DataFrame(ID = String[], t = Float64[], DV = Float64[])
-    for i in 1:12
-        asym, xmid, scal = exp(5.637 + 0.0484 * randn(rng)), -1.357 + 0.05 * randn(rng), exp(2.404 + 0.2515 * randn(rng))
-        for t in (-1.0, -0.7479, -0.463, -0.1643, -0.0027, 0.2466, 0.5562, 0.7781, 0.9945)
-            push!(df, (string(i), t, round(asym / (1 + exp((xmid - t) / scal)) + 0.666 * randn(rng); digits = 1)))
+    fit_sim = seed -> begin
+        rng = Xoshiro(seed)
+        df = DataFrame(ID = String[], t = Float64[], DV = Float64[])
+        for i in 1:12
+            asym, xmid, scal = exp(5.637 + 0.0484 * randn(rng)), -1.357 + 0.05 * randn(rng), exp(2.404 + 0.2515 * randn(rng))
+            for t in (-1.0, -0.7479, -0.463, -0.1643, -0.0027, 0.2466, 0.5562, 0.7781, 0.9945)
+                push!(df, (string(i), t, round(asym / (1 + exp((xmid - t) / scal)) + 0.666 * randn(rng); digits = 1)))
+            end
         end
+        fit_model(DataModel(model, df; primary_id = :ID, time_col = :t), NoLimits.VEM(); rng = Xoshiro(1))
     end
-    r = fit_model(DataModel(model, df; primary_id = :ID, time_col = :t), NoLimits.VEM(); rng = Xoshiro(1))
+    r = fit_sim(8)
     θ = NoLimits.get_params(r; scale = :untransformed)
     # the joint fit ends at omega_scal ≈ 0.005 and the first refinement stays there (objective
     # 174.95); the restart with that sd back at its start reaches 163.05
@@ -736,6 +739,12 @@ end
     # rule's rounding range below it as a decrease
     @test θ.omega_asym < 1.0e-3
     @test get_converged(r)
+    # other data: the restart goes back to the collapsed omega_scal and is abandoned there
+    # (28 refinement iterations, 56 when it runs to the end, 17 without it)
+    r1 = fit_sim(1)
+    @test NoLimits.get_params(r1; scale = :untransformed).omega_scal < 0.03
+    @test 17 < get_result(r1).notes.refine_iterations < 42
+    @test get_objective(r1) ≈ 181.4521 atol = 1.0e-3
 end
 
 @testset "VEM: Normal RE sd from a tiny start does not collapse (#430)" begin
