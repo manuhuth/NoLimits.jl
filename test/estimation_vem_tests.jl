@@ -1042,8 +1042,11 @@ _vem_lp_bytes(d, v) = (NoLimits._logpdf_ad(d, v); @allocated NoLimits._logpdf_ad
     v = [0.3, -0.2]
     @test lj(v) ≈ ref(v) rtol = 1.0e-12
     @test ForwardDiff.gradient(lj, v) ≈ ForwardDiff.gradient(ref, v) rtol = 1.0e-10
-    @test NoLimits._vem_draw([1.0, 2.0], [1.0 0.0; 0.5 2.0], [0.3, -0.4], :dense) ≈ [1.3, 1.35]
-    @test NoLimits._vem_draw([1.0, 2.0], [1.0 0.0; 0.0 2.0], [0.3, -0.4], :diagonal) ≈ [1.3, 1.2]
+    @test NoLimits._vem_loops(dm)
+    for fam in (:dense, :diagonal), L in ([1.0 0.0; 0.5 2.0], [1.0 0.0; 0.0 2.0])
+        @test NoLimits._vem_draw_loop([1.0, 2.0], L, [0.3, -0.4], fam) ≈
+            NoLimits._vem_draw([1.0, 2.0], L, [0.3, -0.4], fam)
+    end
 end
 
 # Counts RE-distribution builder runs: `_vem_tap` sits in one of two RE expressions.

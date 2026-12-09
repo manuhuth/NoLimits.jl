@@ -342,9 +342,20 @@ function _vem_scale(κ::AbstractVector, n::Int, family::Symbol)
     return L
 end
 
-# u-space draw j of a batch: μ + L ξ_j (diagonal: μ + s .* ξ_j); a plain loop, as in
-# `_vem_gauss_logjoint`
+# u-space draw j of a batch: μ + L ξ_j (diagonal: μ + s .* ξ_j)
 @inline function _vem_draw(μ, L, ξj, family::Symbol)
+    return family === :dense ? μ .+ L * ξj : μ .+ diag(L) .* ξj
+end
+
+# Models without a differential equation take the loop forms of the node evaluation
+# (`_vem_gauss_logjoint`, `_vem_draw_loop`). With an ODE the solves dominate and the
+# numerical path, whose result can depend on rounding, stays as it was (#643).
+_vem_loops(dm::DataModel) = get_de(get_model(dm)) === nothing
+@inline _vem_draw(μ, L, ξj, family::Symbol, dm::DataModel) =
+    _vem_loops(dm) ? _vem_draw_loop(μ, L, ξj, family) : _vem_draw(μ, L, ξj, family)
+
+# `_vem_draw` as a plain loop (BLAS gemv costs more than a closed-form likelihood)
+@inline function _vem_draw_loop(μ, L, ξj, family::Symbol)
     u = Vector{promote_type(eltype(μ), eltype(L), eltype(ξj))}(undef, length(μ))
     for i in eachindex(u)
         if family === :dense
@@ -449,7 +460,7 @@ end
 function _vem_logjoint(v, base, dm::DataModel, info::REBatchInfo, θ_re, const_cache, ll_cache::_LLCache)
     T = promote_type(eltype(v), eltype(base), eltype(θ_re))
     try
-        (base isa GaussianRE && base.L isa LowerTriangular) &&
+        (base isa GaussianRE && base.L isa LowerTriangular && _vem_loops(dm)) &&
             return _vem_gauss_logjoint(v, base, dm, info, θ_re, const_cache, ll_cache, T)
         if base isa GaussianRE
             L = base.L
@@ -530,7 +541,7 @@ function _vem_batch_elbo_nodes(
     nG = _vem_nkappa(n, family)
     for j in 1:M
         if dr.K == 0
-            u = _vem_draw(μ, L, view(ξ, :, j), family)
+            u = _vem_draw(μ, L, view(ξ, :, j), family, dm)
             v = _vem_logjoint(u, base, dm, info, θ_re, const_cache, ll_cache)
         else
             z, ld = _vem_flow(κ, nG, view(ξ, :, j), n, dr.K)
@@ -646,7 +657,7 @@ function _vem_draw_grads!(
     f = u -> _vem_logjoint(u, base, dm, info, θ_re, const_cache, ll_cache)
     for j in axes(ξ, 2)
         ξj = view(ξ, :, j)
-        u = _vem_draw(μ, L, ξj, family)
+        u = _vem_draw(μ, L, ξj, family, dm)
         gu = ForwardDiff.gradient(f, u)
         gμ .+= w[j] .* gu
         gL .+= w[j] .* (gu * ξj')
@@ -722,7 +733,7 @@ function _vem_refine_nodes_logjoint!(
         info::REBatchInfo, const_cache, ll_cache::_LLCache
     )
     for k in eachindex(v)
-        u = _vem_draw(μ, L, view(x, :, k), :dense)
+        u = _vem_draw(μ, L, view(x, :, k), :dense, dm)
         v[k] = _vem_logjoint(u, base, dm, info, θ_re, const_cache, ll_cache) + lw[k]
     end
     return v
