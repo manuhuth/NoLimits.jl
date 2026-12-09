@@ -32,7 +32,7 @@ struct _LouisPartLogf{F, D, C, L, AX}
     u::Vector{Float64}
     pos::Vector{Int}
     axs::AX
-    shifts::Vector{Tuple{Vector{Int}, Int, Bool}}
+    shifts::Vector{Tuple{Vector{Int}, Int, Bool, Vector{Float64}}}
 end
 function (f::_LouisPartLogf)(z)
     uu = eltype(z).(f.u)
@@ -48,37 +48,67 @@ function (f::_LouisPartLogf)(z)
     return f.fun(f.dm, f.info, ComponentArray(uu, f.axs), bb, f.const_cache, f.cache[])
 end
 
+# The RE prior part with one more coordinate t_m per shifted pair, which moves level k of the
+# pair by v_k s'(a) t_m: ∂/∂t_m at t = 0 is Σ_k v_k ∂log p(φ_k - s(a))/∂a as a function of θ.
+struct _LouisLevelWeighted{P}
+    f::P
+end
+function (g::_LouisLevelWeighted)(zt)
+    f = g.f
+    np = length(f.pos)
+    uu = eltype(zt).(f.u)
+    uu[f.pos] .= view(zt, 1:np)
+    bb = eltype(zt).(f.b)
+    for (m, (bidx, upos, mul, lw)) in enumerate(f.shifts)
+        a = uu[upos]
+        bb[bidx] .-= (mul ? log(a) : a) .+ lw .* (mul ? zt[np + m] / a : zt[np + m])
+    end
+    return f.fun(f.dm, f.info, ComponentArray(uu, f.axs), bb, f.const_cache, f.cache[])
+end
+
 # Additive fixed-effect/RE pairs (the SAEM centering pairs, #421: a + η, or a * exp(η) with
 # a on the log scale) enter the model only through a + η. Louis' integrand is then formed in
 # the latent φ = η + s(a) (Jacobian 1, same information): a moves from the observation term,
 # where the complete-data information is large and nearly cancels against the score variance,
 # into the RE prior, so the Monte Carlo error of the estimate drops sharply.
+# With likelihood weights (#627) the weighted score keeps its value in φ only when the row of a
+# uses the level-weighted prior Σ_k v_k log p(φ_k - s(a)): E[Σ_i v_i ∂log p(y_i | η)/∂η_k] =
+# -v_k E[∂log p(η_k)/∂η_k] when the individuals on level k share the weight v_k (see the
+# centering section in saem.jl). The rows of the other parameters keep the unweighted prior,
+# so the differentiated field is not a gradient. An RE with a mixed level is not shifted.
 function _louis_shift_pairs(dm::DataModel, names::Vector{Symbol})
-    pairs = _saem_detect_centering_pairs(dm, names)
+    pairs = _saem_detect_centering_pairs(dm, names; skip_res = _cs_mixed_weight_res(dm))
     return [p for p in pairs if p.mode in (:add, :mul)]
 end
 
-function _louis_batch_shifts(info::REBatchInfo, re_names, pairs, upos_of)
-    get_n_b(info) == 0 && return Tuple{Vector{Int}, Int, Bool}[]
-    return Tuple{Vector{Int}, Int, Bool}[
-        (_cs_batch_indices(info, re_names, p.re, p.k), upos_of[p.fe], p.mode === :mul) for p in pairs
+function _louis_batch_shifts(dm::DataModel, info::REBatchInfo, re_names, pairs, upos_of)
+    get_n_b(info) == 0 && return Tuple{Vector{Int}, Int, Bool, Vector{Float64}}[]
+    return Tuple{Vector{Int}, Int, Bool, Vector{Float64}}[
+        (
+                _cs_batch_indices(info, re_names, p.re, p.k), upos_of[p.fe], p.mode === :mul,
+                _cs_level_weights(dm, info, re_names, p.re),
+            ) for p in pairs
     ]
 end
 
 # Per-batch functors, ForwardDiff configs and buffers (one set per batch, so configs are
 # built once and threads never share one). Natural free coordinates F (length q); the RE
 # part uses loc_re ⊂ 1:q, the observation part loc_obs ⊂ 1:q (each nothing when empty). fu is
-# the unweighted observation part, nothing without likelihood_weights. With K > 0 segments
+# the unweighted observation part, nothing without likelihood_weights; frv is the RE part with
+# the level-weighted rows, nothing when every shifted level has weight 1. With K > 0 segments
 # the draws of each batch are also split into K contiguous segments whose moments give K
 # replicate informations Aseg (batch means for the Monte Carlo error, see _louis_se_mc).
 # The Hessian of the observation part is evaluated at every thin-th draw and kept in between.
-struct _LouisWork{FR, RR, RC, FO, OR, OC, OG, FU, GC}
+struct _LouisWork{FR, RR, RC, FV, VR, VC, FO, OR, OC, OG, FU, GC}
     posF::Vector{Int}
     loc_re::Vector{Int}
     loc_obs::Vector{Int}
     fr::FR
     rres::RR
     rcfg::RC
+    frv::FV
+    vres::VR
+    vcfg::VC
     fo::FO
     ores::OR
     ocfg::OC
@@ -129,7 +159,7 @@ function _louis_work(
     loc_re, loc_obs = loc([n for n in names if n in re_syms || n in shifted]), loc(p1)
     upos_of = Dict{Symbol, Int}(p.fe => only(_louis_positions(θu, [p.fe])) for p in pairs)
     re_names = get_re_names(get_random(model))
-    shifts = [_louis_batch_shifts(info, re_names, pairs, upos_of) for info in batch_infos]
+    shifts = [_louis_batch_shifts(dm, info, re_names, pairs, upos_of) for info in batch_infos]
     q = length(posF)
     mk(fun, d, bi, l) = _LouisPartLogf(
         fun, d, batch_infos[bi], const_cache, Ref(c1), zeros(get_n_b(batch_infos[bi])),
@@ -141,6 +171,11 @@ function _louis_work(
     fr = has_re ? [mk(_re_logpdf_batch, dm, bi, loc_re) for bi in nbi] : nothing
     rres = has_re ? [ForwardDiff.DiffResults.HessianResult(zr) for _ in 1:nb] : nothing
     rcfg = has_re ? [ForwardDiff.HessianConfig(fr[bi], rres[bi], zr) for bi in 1:nb] : nothing
+    has_v = has_re && any(sh -> any(!=(1.0), sh[4]), Iterators.flatten(shifts))
+    zv = has_v ? [zeros(length(zr) + length(shifts[bi])) for bi in 1:nb] : nothing
+    frv = has_v ? [_LouisLevelWeighted(fr[bi]) for bi in 1:nb] : nothing
+    vres = has_v ? [ForwardDiff.DiffResults.HessianResult(zv[bi]) for bi in 1:nb] : nothing
+    vcfg = has_v ? [ForwardDiff.HessianConfig(frv[bi], vres[bi], zv[bi]) for bi in 1:nb] : nothing
     has_obs = !isempty(loc_obs)
     fo = has_obs ? [mk(_mcem_obs_logf_batch, dm, bi, loc_obs) for bi in nbi] : nothing
     ores = has_obs ? [ForwardDiff.DiffResults.HessianResult(zo) for _ in 1:nb] : nothing
@@ -155,7 +190,7 @@ function _louis_work(
     # ponytail: K x the per-batch moment storage; reduce per thread chunk if memory matters
     Δwseg = zeros(q, K, nb)
     return _LouisWork(
-        posF, loc_re, loc_obs, fr, rres, rcfg, fo, ores, ocfg, ogcfg, Ref(1), fu, gcfg,
+        posF, loc_re, loc_obs, fr, rres, rcfg, frv, vres, vcfg, fo, ores, ocfg, ogcfg, Ref(1), fu, gcfg,
         [zeros(length(loc_obs)) for _ in 1:nb], gw, weighted ? [zeros(q) for _ in 1:nb] : gw,
         [zeros(q, q) for _ in 1:nb], Δwn, weighted ? zeros(q, nb) : Δwn, zeros(q, q, nb),
         Δw, weighted ? zeros(p, nb) : Δw, fill(true, nb),
@@ -188,6 +223,11 @@ function _louis_batch!(W::_LouisWork, bi::Int, u::Vector{Float64}, draws, ws, ca
         copyto!(f.u, u)
     end
     zr, zo = u[W.posF[W.loc_re]], u[W.posF[W.loc_obs]]
+    lvl = W.frv !== nothing
+    nr = length(zr)
+    # level-weighted rows: [zr; t = 0] and the position of each shifted fixed effect in zr
+    zv = lvl ? vcat(zr, zeros(length(W.fr[bi].shifts))) : zr
+    arow = lvl ? Int[findfirst(==(sh[2]), view(W.posF, W.loc_re)) for sh in W.fr[bi].shifts] : Int[]
     Δw = view(W.Δwn, :, bi)
     Δu = view(W.Δun, :, bi)
     S = view(W.Sbn, :, :, bi)
@@ -213,7 +253,8 @@ function _louis_batch!(W::_LouisWork, bi::Int, u::Vector{Float64}, draws, ws, ca
             end
         end
         if W.fr !== nothing
-            r = ForwardDiff.hessian!(W.rres[bi], W.fr[bi], zr, W.rcfg[bi])
+            r = lvl ? ForwardDiff.hessian!(W.vres[bi], W.frv[bi], zv, W.vcfg[bi]) :
+                ForwardDiff.hessian!(W.rres[bi], W.fr[bi], zr, W.rcfg[bi])
             isfinite(ForwardDiff.DiffResults.value(r)) || return false
             _louis_add!(g, H, W.loc_re, r)
         end
@@ -229,6 +270,17 @@ function _louis_batch!(W::_LouisWork, bi::Int, u::Vector{Float64}, draws, ws, ca
                 end
             end
             _louis_add!(g, H, W.loc_obs, ro)
+        end
+        if lvl
+            # rows of the shifted fixed effects: level-weighted prior in place of the plain one
+            gp, Hp = ForwardDiff.DiffResults.gradient(W.vres[bi]), ForwardDiff.DiffResults.hessian(W.vres[bi])
+            @inbounds for (m, c) in enumerate(arow)
+                i = W.loc_re[c]
+                g[i] += gp[nr + m] - gp[c]
+                for (e, j) in enumerate(W.loc_re)
+                    H[i, j] += Hp[nr + m, e] - Hp[c, e]
+                end
+            end
         end
         (all(isfinite, g) && all(isfinite, H) && all(isfinite, gu)) || return false
         w = ws === nothing ? 1.0 / n : Float64(ws[s])
@@ -338,13 +390,13 @@ function _louis_matrices(S::AbstractMatrix, Δw::AbstractMatrix, Δu::AbstractMa
     return A, B
 end
 
-# louis keyword -> :posterior, :online or :off.
+# louis keyword -> :deferred, :posterior, :online or :off.
 function _louis_mode(label::AbstractString, louis, louis_draws::Int)
     louis === false && return :off
-    (louis isa Symbol && louis in (:posterior, :online)) ||
-        throw(ArgumentError("$label: louis must be :posterior, :online or false. Got: $(repr(louis))"))
-    louis === :posterior && louis_draws < 1 &&
-        throw(ArgumentError("$label: louis_draws must be ≥ 1 for louis = :posterior. Got: $louis_draws"))
+    (louis isa Symbol && louis in (:deferred, :posterior, :online)) ||
+        throw(ArgumentError("$label: louis must be :deferred, :posterior, :online or false. Got: $(repr(louis))"))
+    louis in (:deferred, :posterior) && louis_draws < 1 &&
+        throw(ArgumentError("$label: louis_draws must be ≥ 1 for louis = :$louis. Got: $louis_draws"))
     return louis
 end
 
@@ -648,8 +700,72 @@ function _mcem_louis_draws(
     return smp, ws
 end
 
-# Stored Louis information of an SAEM/MCEM fit, or `nothing` for the marginal-Hessian path:
-# an explicit re_approx / re_approx_method or changed constants select that path.
+# louis = :deferred (#642): the :posterior phase of a finished fit, run at the first Wald
+# compute_uq that uses it. The state holds copies of the fit's final chains and per-batch
+# streams, so the result is bitwise that of :posterior; `note` caches it.
+mutable struct _LouisDeferred{S}
+    const state::S
+    note::Any
+    const lock::ReentrantLock
+end
+_LouisDeferred(state) = _LouisDeferred(state, nothing, ReentrantLock())
+
+_louis_deferred_draws!(m::SAEM, st, s, dm, batch_infos, const_cache, θu, x) = _saem_louis_postfit!(
+    st, dm, _sampling_dm(dm), batch_infos, θu, x, const_cache, m.saem.sampler, s.tkwargs,
+    s.batch_rngs, get_re_names(get_random(get_model(dm))), true, s.chains, s.nc, s.serialization,
+    m.saem.louis_draws, s.iter
+)
+
+function _louis_deferred_draws!(m::MCEM, st, s, dm, batch_infos, const_cache, θu, x)
+    smp, ws = _mcem_louis_draws(
+        _sampling_dm(dm), batch_infos, θu, const_cache, st.cache isa Vector ? st.cache[1] : st.cache,
+        m.e_step, s.use_mcmc, s.batch_rngs, get_re_names(get_random(get_model(dm))), s.re_types,
+        s.chains, s.proposal_blocks, m.louis_draws, s.iter
+    )
+    return _louis_average!(
+        st, dm, batch_infos, x, bi -> eachcol(smp[bi]), bi -> ws === nothing ? nothing : ws[bi], s.serialization
+    )
+end
+
+function _louis_deferred_run(res, s)
+    dm = get_data_model(res)
+    const_cache = _build_constants_cache(dm, s.constants_re)
+    _, batch_infos, _ = _build_re_batch_infos(dm, s.constants_re)
+    x = Vector{Float64}(collect(get_params(res; scale = :transformed)[s.names]))
+    st = _louis_init(
+        dm, batch_infos, s.map, const_cache, x; ode_args = s.ode_args, ode_kwargs = s.ode_kwargs,
+        serialization = s.serialization, segments = _LOUIS_MC_SEGMENTS
+    )
+    _louis_deferred_draws!(get_method(res), st, s, dm, batch_infos, const_cache, get_params(res; scale = :untransformed), x)
+    note = _louis_finish(st, dm, batch_infos, _flat_names_for_free(get_fixed(get_model(dm)), s.names); check = s.check)
+    return _louis_curvature(
+        note, dm, st.map, x; constants_re = s.constants_re, penalty = s.penalty,
+        extra_objective = s.extra_objective, ode_args = s.ode_args, ode_kwargs = s.ode_kwargs,
+        serialization = s.serialization
+    )
+end
+
+# The Louis note of a deferred fit, or `nothing` (with a warning) when it cannot be computed.
+function _louis_resolve_deferred(res, notes)
+    d = get(notes, :louis_deferred, nothing)
+    if d === nothing
+        @warn "The Louis information of this fit was deferred to compute_uq and not kept; Wald UQ uses the FOCEI/Laplace marginal Hessian instead. Refit to use it." status = :deferred
+        return nothing
+    end
+    fp = _fit_kw(res, :data_fingerprint, nothing)
+    if fp !== nothing && fp != _data_fingerprint(get_data_model(res))
+        @warn "The Louis information of this fit needs the fitted data, and the DataModel passed to compute_uq differs from it; Wald UQ uses the FOCEI/Laplace marginal Hessian instead." status = :deferred
+        return nothing
+    end
+    return lock(d.lock) do
+        d.note === nothing && (d.note = _louis_deferred_run(res, d.state))
+        d.note
+    end
+end
+
+# Stored (or, for louis = :deferred, computed) Louis information of an SAEM/MCEM fit, or
+# `nothing` for the marginal-Hessian path: an explicit re_approx / re_approx_method or changed
+# constants select that path.
 function _louis_for_uq(res, source_method, re_approx, re_approx_method, constants, constants_re, coords)
     source_method isa Union{SAEM, MCEM} || return nothing
     notes = get_notes(res)
@@ -657,6 +773,10 @@ function _louis_for_uq(res, source_method, re_approx, re_approx_method, constant
     lou = notes.louis
     (re_approx === :auto && re_approx_method === nothing) || return nothing
     (constants === nothing && constants_re === nothing) || return nothing
+    if lou.status === :deferred
+        lou = _louis_resolve_deferred(res, notes)
+        lou === nothing && return nothing
+    end
     if lou.status !== :ok
         # the marginal Hessian is that of the declared model (#579)
         anneal_note = lou.status === :anneal_to_fixed ?

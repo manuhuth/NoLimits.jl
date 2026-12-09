@@ -1028,14 +1028,53 @@ function _liepsd_forward_blocks(
         for (loc, d) in enumerate(dims)
             λ[d] = log(vals[loc])
         end
-        Alog = real.(log(U))
-        As = (Alog .- Alog') ./ 2
+        As = _liepsd_gauge_log(U, _liepsd_clusters(dims, layout))
         nb = length(dims)
         for a in 1:nb, c in (a + 1):nb
             α[pair_index[(dims[a], dims[c])]] = As[a, c]
         end
     end
     return vcat(λ, α)
+end
+
+# One group of equal pinned eigenvalues and at most one other dimension k in a block of m:
+# Σ depends on ±U[:, k] only, a point of a sphere.
+_liepsd_sphere_chart(clusters, m::Int) = length(clusters) == 1 && length(clusters[1]) >= m - 1
+
+# Antisymmetric A with exp(A) = U up to the rotations that leave Σ unchanged. The columns
+# of a group of equal pinned eigenvalues are defined up to a rotation among themselves;
+# it is chosen so that the group's block of A is zero, the coefficients dropped from the
+# layout (#630). Without groups this is the plain matrix logarithm.
+function _liepsd_gauge_log(U::AbstractMatrix{<:Real}, clusters::Vector{Vector{Int}})
+    skewlog(V) = (X = real.(log(V)); (X .- X') ./ 2)
+    isempty(clusters) && return skewlog(U)
+    m = size(U, 1)
+    if _liepsd_sphere_chart(clusters, m)
+        # rotation in the plane of e_k and u = ±U[:, k], by the angle between them
+        C = clusters[1]
+        A = zeros(float(eltype(U)), m, m)
+        length(C) == m && return A
+        k = only(setdiff(1:m, C))
+        u = U[k, k] < 0 ? -U[:, k] : U[:, k]
+        s = norm(u[C])
+        s > 0 || return A
+        A[C, k] .= atan(s, u[k]) .* u[C] ./ s
+        A[k, C] .= .-A[C, k]
+        return A
+    end
+    # General case: rotate within the groups until their blocks of log(U) vanish, as in
+    # the Stiefel-logarithm iteration of Zimmermann (2017). Locally convergent.
+    A = skewlog(U)
+    for _ in 1:1000
+        H = zero(A)
+        for C in clusters
+            H[C, C] .= A[C, C]
+        end
+        norm(H) <= 1.0e-12 && return A .- H
+        U = U * exp(-H)
+        A = skewlog(U)
+    end
+    error("RealLiePSDMatrix: the forward transform of a block with equal fixed eigenvalues did not converge.")
 end
 
 # Eigenpair order for a block with pinned eigenvalues: eigen sorts ascending, so each
@@ -1098,6 +1137,39 @@ function _liepsd_signed_permutation(order::Vector{Int})
     return U
 end
 
+# Pinned log-eigenvalues of one block that agree to rounding get one value: `eigen`
+# returns a repeated eigenvalue with rounding differences.
+function _liepsd_snap_equal!(vals::Vector{Float64}, dims::Vector{Int}, blocks::Vector{Int})
+    for a in eachindex(vals), b in (a + 1):length(vals)
+        blocks[dims[a]] == blocks[dims[b]] || continue
+        abs(vals[a] - vals[b]) <= sqrt(eps(Float64)) && (vals[b] = vals[a])
+    end
+    return vals
+end
+
+# Whether dimensions i and j are both pinned, at the same log-eigenvalue.
+function _liepsd_equal_pins(fixed_idx::Vector{Int}, fixed_val::Vector{Float64}, i::Int, j::Int)
+    a = findfirst(==(i), fixed_idx)
+    b = findfirst(==(j), fixed_idx)
+    return a !== nothing && b !== nothing && fixed_val[a] == fixed_val[b]
+end
+
+# Local positions in `dims` (one block) of each group of two or more equal pinned
+# eigenvalues. Rotations within a group leave Σ unchanged (#630).
+function _liepsd_clusters(dims::Vector{Int}, layout)
+    out = Vector{Int}[]
+    layout === nothing && return out
+    for (loc, d) in enumerate(dims)
+        any(C -> loc in C, out) && continue
+        C = [
+            l for l in loc:length(dims) if
+                _liepsd_equal_pins(layout.fixed_idx, layout.fixed_val, d, dims[l])
+        ]
+        length(C) >= 2 && push!(out, C)
+    end
+    return out
+end
+
 # Build the structured layout from an initial matrix, block labels and fixed-eigenvalue
 # dimension indices. Returns `nothing` for the unstructured full case (single block, no
 # fixed eigenvalues), which keeps the plain `liepsd_forward`/`liepsd_inverse` fast path.
@@ -1122,9 +1194,11 @@ function _build_lie_layout(
         push!(fixed_val, p_full[i])
         push!(fixed_set, i)
     end
-    # Cross-block rotation coefficients (positions n+1:L) pinned at 0.
+    _liepsd_snap_equal!(fixed_val, fixed_idx, blocks)
+    # Rotation coefficients (positions n+1:L) pinned at 0: the cross-block ones, and those
+    # between equal pinned eigenvalues of one block, which leave Σ unchanged (#630).
     for (k, (i, j)) in enumerate(pairs)
-        if blocks[i] != blocks[j]
+        if blocks[i] != blocks[j] || _liepsd_equal_pins(fixed_idx, fixed_val, i, j)
             pos = n + k
             push!(fixed_idx, pos)
             push!(fixed_val, 0.0)
@@ -1166,6 +1240,15 @@ _sum_block(block) = sum(_block_scalars(block))
 
 # vech: lower-triangular entries, column-major (n(n+1)/2 of them).
 _vech_lower(M::AbstractMatrix) = [M[i, j] for j in axes(M, 2) for i in j:size(M, 1)]
+
+# ½ log det(JᵀJ), J = ∂vech Σ/∂z: the volume element of the structured set in vech coordinates.
+function _liepsd_log_volume(z::AbstractVector, layout::LiePSDLayout)
+    isempty(z) && return zero(float(eltype(z)))
+    J = ForwardDiff.jacobian(t -> _vech_lower(_liepsd_inverse_layout(t, layout)), z)
+    C = cholesky(Symmetric(J' * J); check = false)
+    issuccess(C) || return convert(eltype(J), -Inf)
+    return logdet(C) / 2
+end
 
 # Dispatch one TransformSpec's block to its correction. Scalar scales use closed
 # forms; structured scales differentiate their minimal (square) inverse map.
@@ -1302,8 +1385,9 @@ end
 # natural coords are exp.(block), Jacobian Diagonal(exp.(block)) -> correction = sum(block).
 _logabsdetjac_lograterows(block) = _sum_block(block)
 
-# Pick d vech indices so the minimal-natural map z(dim d) -> selected vech is square.
-function _liepsd_minimal_sel(n::Int, d::Int, layout, invmap, z)
+# The vech indices of the within-block entries: the minimal natural coordinates of a block
+# without fixed eigenvalues (d of them), for which z -> selected vech is square.
+function _liepsd_minimal_sel(n::Int, d::Int, layout)
     layout === nothing && return collect(1:d)
     within = Int[]
     k = 1
@@ -1311,19 +1395,13 @@ function _liepsd_minimal_sel(n::Int, d::Int, layout, invmap, z)
         layout.blocks[i] == layout.blocks[j] && push!(within, k)
         k += 1
     end
-    length(within) == d && return within
-    # General case (fixed eigenvalues): the submanifold is not axis-aligned, so pick d
-    # independent vech rows via column-pivoted QR on the value-Jacobian. The selection
-    # is a piecewise-constant integer set, so floatize (no derivative flows through it).
-    zf = Float64.(_scalar_value.(z))
-    Jfull = ForwardDiff.jacobian(t -> _vech_lower(invmap(t)), zf)
-    F = qr(Matrix(transpose(Jfull)), ColumnNorm())
-    return sort(F.p[1:d])
+    return within
 end
 
-# :lie block. `spec.lie` carries the optional layout. Map z -> selected-vech(Sigma) is made
-# square by choosing d minimal-natural coords (all vech unstructured/block-diagonal;
-# a QR-pivoted subset for fixed eigenvalues). Differentiated with ForwardDiff.
+# :lie block. `spec.lie` carries the optional layout. Unstructured and block-diagonal: the
+# square map z -> within-block vech(Sigma), differentiated with ForwardDiff. With fixed
+# eigenvalues the matrices form a curved set of dimension d in vech space, and the term is
+# its volume element, as in the restricted MCMC prior (#633).
 function _logabsdetjac_liepsd(spec::TransformSpec, block)
     layout = spec.lie
     z = collect(block)
@@ -1331,7 +1409,8 @@ function _logabsdetjac_liepsd(spec::TransformSpec, block)
         (t -> _liepsd_inverse_layout(t, layout))
     n = layout === nothing ? _lie_dim(length(z)) : layout.n
     d = length(z)
-    sel = _liepsd_minimal_sel(n, d, layout, invmap, z)
+    sel = _liepsd_minimal_sel(n, d, layout)
+    length(sel) == d || return _liepsd_log_volume(z, layout)
     f = t -> _vech_lower(invmap(t))[sel]
     J = ForwardDiff.jacobian(f, z)
     size(J, 1) == size(J, 2) ||

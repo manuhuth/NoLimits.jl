@@ -128,6 +128,25 @@ end
     usage_fx = get_re_covariate_usage(fx_recov_dm())
     @test usage_fx.η == [:Age]
     @test get_re_covariate_usage(fx_recov_laplace()) == usage_fx
+
+    # The three random effects of an individual form one block of SaemixMH (#637). Kernel 3
+    # alone, with blocks of three and of two entries, samples the exact Gaussian posterior.
+    θ = copy(NL.get_θ0_untransformed(NL.get_fixed(model)))
+    θ.a, θ.b = -30.0, 0.0
+    _, bis, cc = NL.build_re_batch_infos(dm, NamedTuple())
+    rn = NL.get_re_names(NL.get_laplace_cache(NL.get_re_group_info(dm)))
+    ra = df[df.ID .== unique(df.ID)[only(NL.get_batch_individuals(bis[1]))], :]
+    P = [4.0 * (i == j) + nrow(ra) / θ.σ^2 for i in 1:3, j in 1:3]
+    μ = P \ (4.0 .* (rn .== :ηt) .* ra.age2[1] .+ sum(ra.y .- θ.a) / θ.σ^2)
+    for it in 1:2
+        s, st, _ = NL._mcem_sample_batch(
+            dm, bis[1], θ, cc, NL.build_ll_cache(dm), SaemixMH(n_kern1 = 0, n_kern2 = 0),
+            (n_samples = 100_000,), Xoshiro(it), rn, true, nothing; outer_iter = it
+        )
+        @test [blk.levels for blk in st.blocks] == [[1, 2, 3]]
+        @test vec(mean(s; dims = 2)) ≈ μ atol = 0.04   # Monte Carlo SD about 0.01
+        @test cov(s') ≈ inv(P) rtol = 0.08
+    end
 end
 
 @testset "Shrinkage covers non-primary RE levels (#291)" begin

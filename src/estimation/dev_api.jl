@@ -606,6 +606,12 @@ into one piece per side, as in the `Laplace` objective (see the Laplace document
 mixture distribution with such a component is integrated by component. Several coupled
 coordinates (individuals nested in a site) are integrated along their nested structure. Without
 one, e.g. for crossed random effects, a mode at or near a kink gives a warning.
+In a batch with a `Distributions.Laplace` outcome `H` is the Fisher-information curvature
+`FisherInformationCurvature(true)` where every outcome family of the batch has a closed-form
+Fisher information, also when `curvature = ExactHessianCurvature()` is passed: the exact
+Hessian at a mode on a kink of that outcome (an observation with zero residual) is one-sided.
+[`laplace_marginal_gradient`](@ref) does the same; [`empirical_bayes_covariance`](@ref) and
+[`complete_data_loglikelihood_hessian`](@ref) return the curvature that is asked for.
 For a model without random effects the population forms (here, in [`ghq_marginal`](@ref),
 [`laplace_marginal_gradient`](@ref) and `objective_and_gradient`) return the exact
 `log p(y | θ)`, the log-likelihood, and its gradient.
@@ -645,19 +651,20 @@ function _laplace_marginal_batch(
     T = promote_type(Float64, eltype(θ), eltype(b_star))
     c = _dev_ll_cache(dm, cache, curvature)
     batch, b_star = _dev_chart(:laplace_marginal, dm, batch, b_star)
+    h = _batch_hmode(curvature, dm, batch, θ, b_star, const_cache, c)
     hess = (; jitter, max_tries, growth = 10.0, adaptive, scale_factor)
     mix = _kink_mixture(dm, batch, θ, const_cache, c)
-    r = mix === nothing ? _power_term(dm, batch, θ, b_star, const_cache, c, 1; hmode = curvature, grad = false) : _kink_mixture_term(
-            dm, batch, θ, b_star, const_cache, c, mix; hessian = hess, hmode = curvature, grad = false
+    r = mix === nothing ? _power_term(dm, batch, θ, b_star, const_cache, c, 1; hmode = h, grad = false) : _kink_mixture_term(
+            dm, batch, θ, b_star, const_cache, c, mix; hessian = hess, hmode = h, grad = false
         )
     (r === nothing && c.re_edge) &&
-        (r = _edge_obj_term(dm, batch, θ, b_star, const_cache, c, 1; hessian = hess, hmode = curvature))
+        (r = _edge_obj_term(dm, batch, θ, b_star, const_cache, c, 1; hessian = hess, hmode = h))
     lf, ld = if r === nothing
         lf = _laplace_logf_batch(dm, batch, θ, b_star, const_cache, c)
         ld, _, _ = _laplace_logdet_negH(
             dm, batch, θ, b_star, const_cache, c, nothing, 1;
             jitter = jitter, max_tries = max_tries, adaptive = adaptive,
-            scale_factor = scale_factor, hmode = curvature
+            scale_factor = scale_factor, hmode = h
         )
         (lf, ld)
     else
@@ -764,20 +771,21 @@ function laplace_marginal_gradient(
     b_star = _dev_edge_mode(:laplace_marginal_gradient, dm, batch, θ, b_star, c)
     _dev_laplace_kink_warn(:laplace_marginal_gradient, dm, (batch,), θ, (b_star,), const_cache, c)
     batch, b_star = _dev_chart(:laplace_marginal_gradient, dm, batch, b_star)
+    h = _batch_hmode(curvature, dm, batch, θ, b_star, const_cache, c)
     hess = (; jitter, max_tries, growth, adaptive, scale_factor)
     mix = _kink_mixture(dm, batch, θ, const_cache, c)
-    res = mix === nothing ? _power_term(dm, batch, θ, b_star, const_cache, c, 1; hmode = curvature, grad = true) : _kink_mixture_term(
-            dm, batch, θ, b_star, const_cache, c, mix; hessian = hess, hmode = curvature, grad = true
+    res = mix === nothing ? _power_term(dm, batch, θ, b_star, const_cache, c, 1; hmode = h, grad = true) : _kink_mixture_term(
+            dm, batch, θ, b_star, const_cache, c, mix; hessian = hess, hmode = h, grad = true
         )
     (res === nothing && c.re_edge) &&
-        (res = _edge_grad_batch(dm, batch, θ, b_star, const_cache, c, 1; hessian = hess, hmode = curvature))
+        (res = _edge_grad_batch(dm, batch, θ, b_star, const_cache, c, 1; hessian = hess, hmode = h))
     res === nothing && (
         res = _laplace_grad_batch(
             dm, batch, θ, b_star, const_cache, c, nothing, 1;
             jitter = jitter, max_tries = max_tries, growth = growth, adaptive = adaptive,
             scale_factor = scale_factor, use_trace_logdet_grad = use_trace_logdet_grad,
             use_hutchinson = use_hutchinson, hutchinson_n = hutchinson_n, rng = rng,
-            hmode = curvature
+            hmode = h
         )
     )
     if isinf(res.logdet)
@@ -2355,9 +2363,10 @@ scales (`:identity`/`:log`/`:logit`/`Logit(a, b)`/`:elementwise`) use their clos
 matrix/simplex scales (`:cholesky`/`:expm`/`:stickbreak`/`:stickbreakrows`/`:lograterows`/`:lie`)
 differentiate their minimal square inverse map. ForwardDiff-safe, including nested AD.
 
-For `:lie` with fixed eigenvalues the correction is chart-dependent (the fixed-eigenvalue
-submanifold is not axis-aligned); it is self-consistent for use as a change-of-variables term
-in a single optimization, but is not a chart-invariant number.
+For `:lie` with fixed eigenvalues the matrices form a curved set of dimension `d` (the number
+of free coordinates `z`) and no square map exists. The term is then the volume element of that
+set, `log(det(J' * J)) / 2` with `J` the Jacobian of the lower triangle of the matrix with
+respect to `z`, as in the restricted prior of `MCMC`. It is `-Inf` where `J` loses rank.
 """
 function logabsdetjac(it::InverseTransform, θt::ComponentArray)
     v = ComponentArrays.getdata(θt)

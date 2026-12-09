@@ -651,6 +651,17 @@ end
         dm_p, ComponentArray[cands...], 3, (), NamedTuple(), EnsembleSerial(), :prior_mean, 3; progress = false
     )
     @test allunique(sc)
+
+    # q lives on a simplex, where one entry cannot move alone: it stays out of the SaemixMH
+    # block that η, p and r of an individual form (#637).
+    _, bis, cc = NoLimits.build_re_batch_infos(dm_p, NamedTuple())
+    rn = NoLimits.get_re_names(NoLimits.get_laplace_cache(NoLimits.get_re_group_info(dm_p)))
+    st = NoLimits._mcem_sample_batch(
+        dm_p, bis[1], θ, cc, NoLimits.build_ll_cache(dm_p), SaemixMH(), (n_samples = 1,),
+        Xoshiro(1), rn, true, nothing
+    )[2]
+    @test [rn[st.levels[k].ri] for k in only(st.blocks).levels] == [:η, :p, :r]
+    @test st.in_block == (rn .!= :q)
 end
 
 @testset "Multistart mean eta: NPF RE (Monte Carlo mean)" begin

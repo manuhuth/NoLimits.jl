@@ -67,7 +67,8 @@ The supported families are:
 ## Applicability
 
 - Requires a model with random effects.
-- Requires at least one free fixed effect.
+- With every fixed effect in `constants`, `fit_model` evaluates the objective at those values
+  without optimizing; [`evaluate_objective`](@ref) returns that value directly.
 - The outcome distribution must be one of the supported families above.
 - EB modes on or near the support edge of a bounded univariate random effect (for example
   `Exponential` or a `truncated` distribution) use the one-sided approximation described
@@ -79,10 +80,11 @@ The supported families are:
   dispersion parameters are evaluated at the centre of these coordinates (the mean of the
   inner normal for `MvLogitNormal`, the log-ratios of the prior mean for `Dirichlet`).
 - For a `Distributions.Laplace` outcome, whose log-density is piecewise linear in the location,
-  FOCEI is preferable to [Laplace](laplace.md): its Fisher-information curvature stays positive
-  where the exact data Hessian is 0. [`get_marginal_likelihood`](@ref) uses the same curvature
-  to scale its quadrature rule for such outcomes and needs a higher `level` than for smooth
-  outcomes.
+  [Laplace](laplace.md) uses the Fisher-information curvature of FOCEI as well, so both methods
+  have the same objective: the exact data Hessian is 0 for a prediction that is linear in the
+  random effects and one-sided at a kink. [`get_marginal_likelihood`](@ref) and
+  [GHQuadrature](ghquadrature.md) use the same curvature to scale their quadrature rule for such
+  outcomes and need a higher `level` than for smooth outcomes.
   The empirical Bayes mode of such a model typically lies on a kink of the log-joint (an
   observation with zero residual). The analytic outer gradient of FOCEI, FOCE and Laplace then
   uses the derivative of the mode along the active kinks, so it matches the objective, and

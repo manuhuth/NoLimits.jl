@@ -5,18 +5,24 @@ The Laplace approximation is a widely used technique for integrating out random 
 ## Applicability
 
 - Requires a model with random effects.
-- Requires at least one free fixed effect.
+- With every fixed effect in `constants`, `fit_model` evaluates the objective at those values
+  without optimizing; [`evaluate_objective`](@ref) returns that value directly.
 - Supports nonlinear models, including ODE-based models.
 - Simplex-valued random effects (`MvLogitNormal`, `Dirichlet`) with `d + 1` components are
   integrated in their `d` additive-log-ratio coordinates `u_k = log(η_k / η_{d+1})`; the prior
   density in `u` includes the Jacobian of the change of variables. Empirical Bayes estimates
   are the modes in these coordinates, reported on the natural scale (they sum to 1).
-- Outcomes whose log-density is piecewise linear in the location, such as
-  `Distributions.Laplace`, are not supported: their data Hessian is 0 almost everywhere, so the
-  Laplace objective can grow without bound in the random-effect scale. `fit_model` warns for such
-  models; use [FOCEI](focei.md), [SAEM](saem.md) or [MCEM](mcem.md) instead.
-  [`get_marginal_likelihood`](@ref) scales its quadrature rule by the Fisher-information
-  curvature for these outcomes, and needs a higher `level` than for smooth outcomes.
+- For a `Distributions.Laplace` outcome, whose log-density is piecewise linear in the location,
+  the curvature of a batch is the Fisher information, as in [FOCEI](focei.md) with
+  `interaction = true`, so `Laplace` and `FOCEI` have the same objective for such a model. The
+  exact Hessian is not used there: its data term is 0 for a prediction that is linear in the
+  random effects, and at an empirical Bayes mode on a kink (an observation with zero residual)
+  it is one-sided, on a side set by rounding. A batch that also has an outcome family without
+  closed-form Fisher information keeps the exact Hessian, and `fit_model` warns; use
+  [SAEM](saem.md) or [MCEM](mcem.md) for such a model.
+  [`get_marginal_likelihood`](@ref) and [GHQuadrature](ghquadrature.md) scale their quadrature
+  rule by the Fisher-information curvature for these outcomes, and need a higher `level` than
+  for smooth outcomes.
 - A `Distributions.Laplace` random effect has a kink at its location, and empirical Bayes
   modes often sit exactly there. `Laplace` and `FOCEI` then split the integral at the kink;
   see [Modes at the Kink of a Laplace Random Effect](#Modes-at-the-Kink-of-a-Laplace-Random-Effect).
@@ -238,15 +244,15 @@ This section explains the behavior of the options whose effect is not obvious fr
 - `theta_tol` is deprecated and will be removed in the next breaking release. It is the tolerance within which objective, gradient and mode values computed at a nearby θ are reused. A positive value makes the fit unable to resolve θ below the tolerance, so it ends at a less accurate estimate; part of the comparison is on natural-scale θ, so the effect depends on the units of the data. The default `0.0` reuses values only for identical θ.
 - `lb`, `ub` are interpreted on transformed parameters and applied only to free fixed effects; bounds for parameters held constant via `constants` are ignored. `ignore_model_bounds=true` additionally disables the model-declared parameter bounds.
 - `nan_recovery` controls what happens when the outer fixed-effect gradient contains `NaN`. This can occur when a parameter is pushed to an extreme value during optimization (e.g., a log-scale parameter so large that the corresponding natural-scale value overflows), making certain Jacobian chain-rule products numerically undefined (`0 * Inf = NaN`).
-  - `:backtrack` (default) - treats a `NaN` gradient as a non-finite objective, forcing the line search to backtrack out of the offending region so optimization can continue.
+  - `:backtrack` (default) - reports the point as infeasible, with a zero gradient. A line search that evaluates the gradient steps back from it; the default line search evaluates the objective only, so the optimizer stops at such a point and the fit is marked as not converged.
+  - `:fd` - replaces the gradient at that point by central differences of the objective on the transformed scale (two objective evaluations per free parameter, each with its inner EB solves), so the optimizer continues.
   - `:nan` - lets the `NaN` propagate to the optimizer as-is. BFGS will emit a warning and stop, which is an honest failure signal (as opposed to false convergence from a zero gradient); useful for debugging.
-  - `:fd` - falls back to a full central-difference gradient computed on the transformed scale. Each perturbed point re-runs the inner EB optimization, so this is more expensive but allows the optimizer to recover and continue past transient NaN regions.
 
   ```julia
-  # Default: NaN gradient forces a backtracking step
+  # Default: a point with a NaN gradient is treated as infeasible
   res = fit_model(dm, NoLimits.Laplace())
 
-  # FD fallback: keeps optimization alive through transient NaN gradients
+  # Central differences where the analytic gradient is NaN
   res = fit_model(dm, NoLimits.Laplace(; nan_recovery=:fd))
   ```
 

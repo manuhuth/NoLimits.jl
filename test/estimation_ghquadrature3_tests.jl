@@ -603,6 +603,7 @@ end
         @test NoLimits.transform(pm, z) ≈ [T(U(z)[1]), 0.3 + 0.5 * U(z)[2]]
         @test NoLimits._power_edge_point!(zeros(5), pm, z)[3] ≈ log(abs(det(J))) atol = 1.0e-6
         g = NoLimits.get_sparse_grid(2, level, [1])
+        @test NoLimits._power_edge_checked(pm, g) === pm    # one minimum at every node (#631)
         return sum(g.signs .* exp.(g.logweights .+ [NoLimits.logcorrection(pm, c) for c in eachcol(g.nodes)]))
     end
     for (d, T, û1) in (
@@ -617,6 +618,36 @@ end
         κ = -ForwardDiff.derivative(s -> ForwardDiff.derivative(r -> NoLimits._power_logpdf(e, r), s), û1)
         @test total(d, [û1, 0.0], [κ 0.1; 0.1 1.2], T) ≈ 1 atol = 1.0e-3
     end
+
+    # Two Weibull random effects at small shapes (#631): D of the second coordinate has two
+    # minima for the shift λ at a node of the grid, so the batch takes the affine map. The
+    # coupling a12 is chosen so that λ lies between the two values ψ takes at its extrema.
+    e1, e2 = NoLimits._power_edge(Weibull(0.66, 0.34)), NoLimits._power_edge(Weibull(0.39, 0.67))
+    û, P1, a2 = [-1.0, -0.57], 0.3, 0.1
+    d1, d2 = NoLimits._EdgeDeviance{Float64}(e1, û[1], P1), NoLimits._EdgeDeviance{Float64}(e2, û[2], a2)
+    ψ = NoLimits._deviance_turns(d2)
+    @test length(ψ) == 2
+    # the closed form against the extrema of ψ = D'/y' at λ = 0 on a dense grid
+    ψs = [NoLimits._deviance(d2, 0.0, δ)[2] / NoLimits._edge_shift(d2, δ)[2] for δ in -20.0:1.0e-4:20.0]
+    @test [ψs[i] for i in 2:(length(ψs) - 1) if (ψs[i] - ψs[i - 1]) * (ψs[i + 1] - ψs[i]) < 0] ≈ ψ rtol = 1.0e-6
+    λ = -sum(ψ) / 2
+    # brute force: D' changes sign three times
+    dD = [NoLimits._deviance(d2, λ, δ)[2] for δ in -60.0:0.01:60.0]
+    @test count(i -> (dD[i] > 0) != (dD[i + 1] > 0), 1:(length(dD) - 1)) == 3
+    @test !NoLimits._single_minimum(ψ, λ) && NoLimits._single_minimum(ψ, 0.0)
+    g = NoLimits.get_sparse_grid(2, 7, [1, 2])
+    a12 = λ / NoLimits._edge_node(d1, 0.0, minimum(g.nodes[1, :]))[3]
+    A = [P1 + a12^2 / a2 a12; a12 a2]
+    base = NoLimits.CompositeRE{Float64}(
+        (z -> [exp(z[1])], z -> [exp(z[1])]), (NoLimits._EdgeCorrection(e1), NoLimits._EdgeCorrection(e2)),
+        (1:1, 2:2), 2, true, false, (e1, e2)
+    )
+    C = cholesky(Symmetric(inv(A)))
+    m = NoLimits.AdaptiveTransportRE(base, û, C.L, logdet(C.L), 2)
+    pm = NoLimits._power_edge_measure(m, u -> -1.0e6 * sum(abs2, u .- û))   # ν = 0
+    @test pm.P ≈ [P1, a2] && pm.C[2, 1] ≈ a12 && all(d -> iszero(d.ν), pm.dev)
+    @test NoLimits._power_edge_checked(pm, g) === m
+    @test NoLimits._power_edge_checked(pm, NoLimits.get_sparse_grid(2, 1, [1, 2])) === pm   # node 0 only
 
     # two random effects per individual at the default level against the exact value
     two = @Model _GHQ_GAMMA_DECAY_MODEL begin

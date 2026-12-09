@@ -513,13 +513,24 @@ function _ba_grad_batch(
         grad = ksens.grad_logf .- 0.5 .* (gld_θ .+ vec(gld_b' * ksens.dbdθ))
         return (logf = logf, logdet = F.logdet, grad = ComponentArray(grad, axs))
     end
-    # db*/dθ needs the exact Hessian (see `_laplace_grad_batch`)
+    # db*/dθ needs the exact Hessian (see `_laplace_grad_batch`); at a saddle of log f its
+    # dense LU (`_laplace_saddle_lu`)
     Fb = F
+    lu_x = nothing
     if !(hmode isa ExactHessianCurvature)
         Fx = _ba_factor(st, [d.Hex for d in ds])
-        Fx === nothing || (Fb = Fx)
+        if Fx === nothing
+            Hx = zeros(nb, nb)
+            for k in 1:n
+                m = st.maps[k]
+                @views Hx[m, m] .+= ds[k].Hex
+            end
+            lu_x = _laplace_saddle_lu(Hx)
+        else
+            Fb = Fx
+        end
     end
-    dbdθ = _ba_solve(st, Fb, Gθ)
+    dbdθ = lu_x === nothing ? _ba_solve(st, Fb, Gθ) : lu_x \ Gθ
     _laplace_store_predictor!(bstar_cache, bi, θ, b, dbdθ)
     corr = vec(gld_b' * dbdθ)
     grad = grad_logf .- 0.5 .* (gld_θ .+ corr)

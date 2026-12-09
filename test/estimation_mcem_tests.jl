@@ -93,7 +93,7 @@ const _MCEM_OFFSET_DM = DataModel(
     method = NoLimits.MCEM()
     @test method.e_step isa NoLimits.MCEM_MCMC
     @test method.e_step.sampler isa SaemixMH
-    @test method.louis === :posterior   # #485: fresh draws at θ̂, as SAEM
+    @test method.louis === :deferred   # #485 draws at θ̂, taken by compute_uq (#642)
     @test method.ebe.multistart_n == 50
     @test method.ebe.multistart_k == 1
     @test method.ebe.sampling == :lhs
@@ -1370,11 +1370,15 @@ end
     end
 
     # The a + η centering shift maximizes the weighted RE prior: δ is the batch-weighted
-    # mean of η (weight 0 removes the individual); SAEM shifts by γ δ.
+    # mean of η (weight 0 removes the individual); SAEM shifts by γ δ. A level also carries the
+    # likelihood weight of its individuals (#626).
     dfz = copy(df)
     dfz.wz = [id == 2 ? 0.0 : 1.0 for id in dfz.ID]
     re_names = NoLimits.get_re_names(NoLimits.get_random(model))
-    for (d, wv) in ((dmw, [2.0, 1, 1, 1, 1, 1]), (mk(dfz; weights = :wz), [1.0, 0, 1, 1, 1, 1]))
+    for (d, wv) in (
+            (dmw, [2.0, 1, 1, 1, 1, 1]), (mk(dfz; weights = :wz), [1.0, 0, 1, 1, 1, 1]),
+            (mk(df; weights = :w, likelihood_weights = :wr), [2.0, 1, 1, 1, 1, 1] .* wr),
+        )
         cp = NoLimits._saem_detect_centering_pairs(d, [:a, :σ, :ω])
         @test only(cp).fe === :a
         _, bis, cc = NoLimits.build_re_batch_infos(d, NamedTuple())

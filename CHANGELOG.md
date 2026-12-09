@@ -63,6 +63,34 @@ This release changes the plotting API without deprecation paths:
 
 ### Changes
 
+- Default behaviour: `SAEM` and `MCEM` default to the new `louis = :deferred` (#642). The
+  post-fit Louis phase (`louis_draws` E-steps or draws, about half of the warm fit time on
+  small ODE problems) now runs at the first `compute_uq(res; method = :wald)` that uses it,
+  from copies of the fit's final chains and random-number streams, so the information and
+  the Wald results are bitwise those of `louis = :posterior`; the result is cached in the
+  fit. Estimates are unchanged. Differences from the old default `:posterior`, which stays
+  available: `get_notes(res).louis.status` is `:deferred` after the fit; SAEM decides
+  `converged` (and `get_notes(res).score_check`) with the 50-E-step check that
+  `louis = false` uses, so `get_converged` can differ from the old default for the same seed;
+  a fit made with `store_data_model = false` needs `compute_uq(res; dm)` with the fitted
+  data; `save_fit` drops the deferred state. `MCEM(louis = :online)` stays eager.
+- `RealLiePSDMatrix` with `fix_eigenvalues`: when two or more fixed eigenvalues of one block
+  are equal (log-eigenvalues within `sqrt(eps())`, which are then set to one value), the
+  rotation coefficients between these dimensions are no longer free parameters (#630).
+  Rotations between them leave the matrix unchanged, so the Jacobian of the map from the
+  free coordinates to the matrix was rank-deficient: optimizers had a flat direction, and
+  the `MCMC` log prior was `-Inf` or decided by rounding. Such a block has one free
+  coordinate fewer per pair of equal fixed eigenvalues, which changes the length of its
+  transformed vector and bounds, its chain columns `name[1]`, ..., `name[d]` and its UQ
+  slots; an identity start with two fixed eigenvalues is such a case. Blocks without equal
+  fixed eigenvalues are unchanged. `MCMC`, `VI` and `:mcmc_refit` raise an error for a block
+  that holds equal fixed eigenvalues together with two or more other dimensions, or several
+  groups of equal fixed eigenvalues.
+- `logabsdetjac` for a `RealLiePSDMatrix` with fixed eigenvalues returns the volume element
+  `log(det(J'J)) / 2` of the structured set, the term of the restricted `MCMC` prior
+  (#633). Before, it returned the log determinant of a square sub-Jacobian on a QR-pivoted
+  subset of the matrix entries, which differs from it by a parameter-dependent amount. Other
+  blocks are unchanged.
 - Wald `compute_uq` at an estimate whose Hessian is not positive definite returns `NaN`
   standard errors, covariances, intervals and draws for the parameters that load on the
   negative directions, and finite values for the others (#602). Before, the negative
@@ -116,6 +144,29 @@ This release changes the plotting API without deprecation paths:
   outcome take the structured per-individual gradient path of `Laplace` and `FOCEI`
   instead of the dense one (#510); on a two-level example the gradient is 3 to 24 times
   faster. Values are unchanged.
+- `Laplace` uses the Fisher-information curvature of `FOCEI` in a batch with a
+  `Distributions.Laplace` outcome (#628). The exact Hessian at an empirical Bayes mode on a
+  kink of such an outcome (an observation with zero residual) is one-sided, on the side
+  given by the sign of a residual of about 1e-15, so the objective moved by up to 0.75
+  between parameter values 1e-6 apart and was `-Inf` on one side for some models.
+  `Laplace()` now has the objective and gradient of `FOCEI()` for these models, also where
+  the prediction is linear in the random effects, so their `Laplace` objective values and
+  estimates change, and the warning of #468 is no longer given for them.
+  `laplace_marginal`, `laplace_marginal_gradient` and `objective_and_gradient` with
+  `Laplace()` do the same, also when `curvature = ExactHessianCurvature()` is passed. A
+  batch that also has an outcome family without closed-form Fisher information keeps the
+  exact Hessian, and `fit_model` warns.
+- `GHQuadrature` scales the rule of a batch with a `Distributions.Laplace` outcome by the
+  same Fisher-information curvature (#665), in the value and in the gradient, which carries
+  the derivative of a mode held on a kink. The rule was scaled by the exact Hessian, which
+  is one-sided at such a mode, so the objective moved by up to 0.70 at level 3 between
+  parameter values 1e-6 apart. `GHQuadrature` objective values and estimates of these
+  models change, as do `ghq_marginal` and `objective_and_gradient` with `GHQuadrature`, and
+  the warning of #468 is no longer given for them. A batch that also has an outcome family
+  without closed-form Fisher information, or a bounded-support random effect, keeps the
+  exact Hessian, and `fit_model` warns; in a batch of the first kind the gradient now
+  carries the derivative of a mode held on a kink as well, and `get_marginal_likelihood`
+  takes the exact Hessian, where it raised an error.
 - `get_re_indices(dm, i::Int)` looks `i` up as a primary-id value first and as a
   position only otherwise, as `get_individual` does (#488).
 - `simulate_data` uses eager interpolants for lazy Vern solvers on dense solves with
@@ -894,6 +945,40 @@ This release changes the plotting API without deprecation paths:
   nodes or a system solved partly in closed form also covers `mode = Enzyme.Forward`, which
   the optimizers run in reverse (#606), and the backends of the EBE solves, of the samplers
   and of `VI`.
+
+- `Laplace`, `FOCEI` and FOCE fits (#639, #640, #646):
+  - `a^b` with a non-literal exponent in `@formulas` and `@helpers` no longer gives a
+    `NaN` gradient when the base is zero with zero derivatives, for example a state at a
+    zero initial value under an estimated exponent. ForwardDiff's rule for two dual numbers
+    gives `0 * Inf` there in nested derivatives; the `Laplace` gradient uses third-order
+    ones, so exponents below 3 were affected, and the default optimizer stopped at such a
+    point. Powers in `@DifferentialEquation` and `.^` are not covered.
+  - `Laplace(; nan_recovery = :fd)`: the differences are one-sided next to an infeasible
+    point.
+  - `FOCEI` and FOCE restart the outer optimizer from the estimate, at most 3 times, when
+    the empirical Bayes modes solved afresh there give a lower objective than the modes the
+    optimizer tracked; a restart that ends at a higher objective is discarded. Fits without
+    such a gap are unchanged. Not with `warm_starts` or mini-batching.
+  - `get_converged` no longer reports `false` only because the line search of the outer
+    Optim.jl optimizer found no further step: such a fit counts as converged when the
+    gradient is finite and the objective does not decrease by more than the post-fit
+    tolerance along any coordinate or along the negative gradient. The criterion is stated
+    in the `Laplace` docstring. A stop at `maxiters` or on a non-finite gradient is still
+    not convergence.
+- `VEM`: when a scalar random-effect standard deviation ends below 10% of its start value,
+  the refinement is restarted once from the estimate with that standard deviation back at
+  its start value, and a converged restart with a lower objective is kept (#638). A variance
+  that collapsed in the joint fit could leave the refinement at a local optimum (objective
+  398.32 instead of 366.34 in a logistic growth fit). Such fits run one more refinement,
+  which is abandoned as soon as these standard deviations are below 10% of their start
+  values again.
+- Refined `VEM` fits with a collapsed random-effect standard deviation are no longer marked
+  as not converged with the warning "the objective still decreases by ..." (#638). The
+  post-fit check followed the standard deviation to values where the nodes of the
+  quadrature rule round to the mean and the rule overstates the likelihood.
+- The `VEM` docstring states when a fit depends on the seed (#644): with at most 3 random
+  effects per batch and default options the estimates and the objective are the same for
+  every `rng`.
 
 ## v0.3.0
 

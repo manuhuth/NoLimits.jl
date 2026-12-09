@@ -260,7 +260,7 @@ method = NoLimits.MCEM(;
     re_mean_params=NamedTuple(),
 
     # Observed information for Wald UQ (Louis' identity)
-    louis=:posterior,
+    louis=:deferred,
     louis_draws=500,
 )
 ```
@@ -421,10 +421,11 @@ re_df   = get_random_effects(res)
 
 ## Observed Information
 
-With `louis = :posterior` (the default) or `louis = :online` the fit stores the observed Fisher information of the free fixed effects, estimated with Louis' identity [louis1982finding](@cite), and `compute_uq(res; method = :wald)` uses it in place of the FOCEI or Laplace marginal Hessian. The information is formed per batch, `I = Σ_b (-E_b[∇²ℓ_b] - Var_b[∇ℓ_b])`, with the same weighted sandwich as for [SAEM](saem.md) when `likelihood_weights` are set.
+With `louis = :deferred` (the default), `:posterior` or `:online` the fit provides the observed Fisher information of the free fixed effects, estimated with Louis' identity [louis1982finding](@cite), and `compute_uq(res; method = :wald)` uses it in place of the FOCEI or Laplace marginal Hessian. The information is formed per batch, `I = Σ_b (-E_b[∇²ℓ_b] - Var_b[∇ℓ_b])`, with the same weighted sandwich as for [SAEM](saem.md) when `likelihood_weights` are set.
 
 - `:online` uses the draws of the final E-step. They target the posterior at the previous iterate, so self-normalized importance weights move them to the estimate; `MCEM_IS` draws keep their importance weights in both the mean and the covariance. With the default 25 draws per batch the information is noisy when the random effects are strongly shrunk (in a linear Gaussian test model the standard error of the intercept varied by up to about 30% between seeds).
-- `:posterior` (the default) draws `louis_draws` (500 by default) fresh samples per batch at the estimate, continuing copies of the final chains in one call of the E-step sampler per batch, with forked per-batch random-number generators.
+- `:posterior` draws `louis_draws` (500 by default) fresh samples per batch at the estimate, continuing copies of the final chains in one call of the E-step sampler per batch, with forked per-batch random-number generators.
+- `:deferred` (the default) takes the draws of `:posterior` at the first `compute_uq(res; method = :wald)` that uses the information instead of in the fit, from copies of the fit's final chains (or proposals) and random-number generators, so the information is bitwise that of `:posterior`. The result is cached in the fit; until then `get_notes(res).louis.status` is `:deferred`. A fit with `store_data_model = false` needs `compute_uq(res; dm)` with the fitted data, and `save_fit` does not keep the deferred state.
 - `false` stores nothing; Wald UQ uses the marginal Hessian.
 
 The estimate subtracts the posterior variance of the score from the complete-data information. When the random effects are strongly shrunk, the two are close and the difference carries relative Monte Carlo error; increase `louis_draws` if repeated fits give visibly different standard errors. The typical case is the standard deviation of a random effect with few levels, for example a site effect with 6 levels in a nested design, where the standard error can be off by 20 to 50 % at the default 500 draws.

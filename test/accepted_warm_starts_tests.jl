@@ -3,6 +3,8 @@ using NoLimits
 using DataFrames
 using Distributions
 using ComponentArrays
+using FiniteDifferences
+using ForwardDiff
 using Optimization
 using OptimizationOptimJL
 using Random
@@ -320,6 +322,28 @@ end
             @test !NoLimits._warn_warm_cold_gap(10.0, 10.0 + 1.0e-6, dm_n, "FOCEI")
             @test !NoLimits._warn_warm_cold_gap(NaN, 10.0, dm_n, "FOCEI")
             @test (@test_logs (:warn, r"modes the optimizer tracked") NoLimits._warn_warm_cold_gap(14.0, 10.0, dm_n, "FOCEI"))
+            # restart rule (#640): only where the fresh modes give the lower objective
+            @test NoLimits._stale_modes(14.0, 10.0, dm_n)
+            @test !NoLimits._stale_modes(10.0, 14.0, dm_n)
+            @test !NoLimits._stale_modes(10.0 + 1.0e-6, 10.0, dm_n)
+            @test !NoLimits._stale_modes(NaN, 10.0, dm_n)
+            # Restart rounds with stubs: solve k ends at the cold objective objs[k].
+            function rounds(objs, stale)
+                calls = Symbol[]
+                r = NoLimits._stale_mode_rounds(
+                    (sol, niter) -> (; sol, niter, final_obj = objs[sol]),
+                    r -> (push!(calls, :restart); (r.sol + 1, r.niter + 10)),
+                    r -> stale[r.sol],
+                    (r, niter) -> (push!(calls, :restore); merge(r, (; niter))),
+                    1, 10
+                )
+                return r.sol, r.niter, calls
+            end
+            @test rounds([5.0], [false]) == (1, 10, Symbol[])
+            @test rounds([5.0, 4.0, 3.0], [true, true, false]) == (3, 30, [:restart, :restart])
+            # a restart that does not end lower: the round it began from, with its iterations
+            @test rounds([5.0, 4.0, 4.0], [true, true, true]) == (2, 30, [:restart, :restart, :restore])
+            @test rounds([5.0, 4.0, 3.0, 2.0, 1.0], fill(true, 5)) == (4, 40, fill(:restart, 3))
 
             # singular-surface check: at c = σ²/(2 Σ y) individual 3 (Σ y = 5) has -H = 0
             # at η = 0, where its mode splits; at c = 0.005 every -H is positive. Dense batches
@@ -339,6 +363,45 @@ end
                     @test !(@test_logs chk())
                 end
             end
+        end
+
+        @testset "FOCEI gradient at a saddle of log f (#632)" begin
+            # Site A with individual 1 at η = 0 (stationary by symmetry, a saddle) and the
+            # others at a mode. The exact Hessian is indefinite there and differs from the
+            # Fisher information on the other coordinates. Reference: finite differences
+            # along the stationary branch, which Newton root-finding follows.
+            _, binfos, cc = NoLimits._build_re_batch_infos(dm_n, NamedTuple())
+            llc = build_ll_cache(dm_n; force_saveat = true)
+            info = binfos[1]
+            curv = NoLimits.FisherInformationCurvature(true)
+            logf(θ, b) = NoLimits._laplace_logf_batch(dm_n, info, θ, b, cc, llc)
+            function branch(θ, b)
+                for _ in 1:50
+                    Δ = ForwardDiff.hessian(x -> logf(θ, x), b) \ ForwardDiff.gradient(x -> logf(θ, x), b)
+                    b = b .- Δ
+                    maximum(abs, Δ) < 1.0e-13 && break
+                end
+                return b
+            end
+            bs = branch(θn, [0.0, 1.1, -1.1, 0.2])
+            @test abs(bs[1]) < 1.0e-12 && all(>(0.5), abs.(bs[2:3]))
+            @test !NoLimits.negH_definite_without_jitter(ForwardDiff.hessian(x -> logf(θn, x), bs))
+            dense(θ, b) = NoLimits._laplace_grad_batch(dm_n, info, θ, b, cc, llc, nothing, 1; hmode = curv)
+            on_branch(x) = (θ = ComponentArray(x, getaxes(θn)); dense(θ, branch(θ, bs)))
+            val(x) = (r = on_branch(x); r.logf - 0.5 * r.logdet)
+            g_fd = FiniteDifferences.grad(central_fdm(5, 1), val, collect(θn))[1]
+            @test collect(dense(θn, bs).grad) ≈ g_fd rtol = 1.0e-6
+            st = NoLimits._ba_structure(dm_n, info, cc)
+            g_ba = NoLimits._ba_grad_batch(st, dm_n, θn, bs, cc, llc, nothing, 1; hmode = curv).grad
+            @test collect(g_ba) ≈ g_fd rtol = 1.0e-6
+            # ForwardDiff over the gradient: the saddle gets its db*/dθ partials
+            J = ForwardDiff.jacobian(x -> collect(dense(ComponentArray(x, getaxes(θn)), bs).grad), collect(θn))
+            J_fd = FiniteDifferences.jacobian(central_fdm(5, 1), x -> collect(on_branch(x).grad), collect(θn))[1]
+            @test J ≈ J_fd rtol = 1.0e-5
+            # singular or non-finite exact Hessian: no factorization (previous fallback)
+            @test NoLimits._laplace_saddle_lu([1.0 0.0; 0.0 -2.0]) !== nothing
+            @test NoLimits._laplace_saddle_lu([1.0 0.0; 0.0 0.0]) === nothing
+            @test NoLimits._laplace_saddle_lu([1.0 NaN; NaN -2.0]) === nothing
         end
     end
 

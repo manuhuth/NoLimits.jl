@@ -1,5 +1,6 @@
 export FOCEI
 export FOCE
+export evaluate_objective
 
 using Optimization
 using OptimizationOptimJL
@@ -844,7 +845,10 @@ function _focei_dists_jacobian(
     # (one model evaluation, #529). An adaptive ODE solve under duals takes the partials into
     # its error norm, so there its primal is not the Float64 solution: a separate pass.
     ode = get_de(get_model(dm)) !== nothing
-    dists_b = ode ? _focei_obs_dists_batch(dm, batch_info, θ_re, b, const_cache, cache) : nothing
+    dists_b = ode ? _foce_b_dists(
+            _foce_memo(tctx, dm, batch_info, θ_re, const_cache), dm, batch_info, θ_re, b,
+            const_cache, cache
+        ) : nothing
     ode && isempty(dists_b) && return (dists_b, nothing)
     Φ = _FOCEIPhi(dm, batch_info, θ_re, const_cache, cache)
     cfg = _focei_cfg!(() -> _phi_jac_cfg(Φ, b), cache, :phi_jac, Φ, b)
@@ -876,6 +880,34 @@ function _focei_dists_jacobian(
     return (dists, J)
 end
 
+# The FOCE memo of `tctx` for (dm, batch, constants), or nothing: only for a context built
+# from this Float64 θ (under a dual θ the distributions at m(θ) carry its partials).
+function _foce_memo(tctx, dm::DataModel, batch_info::REBatchInfo, θ_re, const_cache::REConstantsCache)
+    (tctx === nothing || tctx.θ_re !== θ_re || eltype(θ_re) !== Float64) && return nothing
+    memo = tctx.foce
+    k = memo.key
+    if !(k isa Tuple && k[1] === dm && k[2] === batch_info && k[3] === const_cache)
+        memo.key = (dm, batch_info, const_cache)
+        memo.mean_dists = nothing
+        memo.b_dists = nothing
+    end
+    return memo
+end
+
+# `_focei_obs_dists_batch` at a Float64 b, kept in the memo for the next call at the same b.
+function _foce_b_dists(
+        memo, dm::DataModel, batch_info::REBatchInfo, θ_re, b, const_cache::REConstantsCache,
+        cache::_LLCache
+    )
+    (memo === nothing || !(b isa Vector{Float64})) &&
+        return _focei_obs_dists_batch(dm, batch_info, θ_re, b, const_cache, cache)
+    memo.b_dists !== nothing && memo.b == b && return memo.b_dists
+    dists = _focei_obs_dists_batch(dm, batch_info, θ_re, b, const_cache, cache)
+    memo.b = copy(b)
+    memo.b_dists = dists
+    return dists
+end
+
 # FOCE outcome distributions: location parameters from `dists_b` (at b), dispersion
 # parameters from the distributions at the random-effects prior mean m(θ). `nothing` when
 # the model fails to evaluate at m(θ).
@@ -884,11 +916,16 @@ function _foce_mixed_dists(
         cache::_LLCache, tctx, own = nothing, shared_means = nothing
     )
     any(d -> !isempty(_focei_dispersion_indices(d)), dists_b) || return dists_b
-    m_b = _focei_prior_mean_b(
-        dm, batch_info, θ_re, const_cache, cache; tctx = _focei_ctx_for(tctx, θ_re),
-        own = own, shared_means = shared_means
-    )
-    dists_m = _focei_obs_dists_batch(dm, batch_info, θ_re, m_b, const_cache, cache)
+    memo = _foce_memo(tctx, dm, batch_info, θ_re, const_cache)
+    dists_m = memo === nothing ? nothing : memo.mean_dists
+    if dists_m === nothing
+        m_b = _focei_prior_mean_b(
+            dm, batch_info, θ_re, const_cache, cache; tctx = _focei_ctx_for(tctx, θ_re),
+            own = own, shared_means = shared_means
+        )
+        dists_m = _focei_obs_dists_batch(dm, batch_info, θ_re, m_b, const_cache, cache)
+        memo === nothing || (memo.mean_dists = dists_m)
+    end
     length(dists_m) == length(dists_b) || return nothing
     return _focei_narrow(Any[_foce_mix(d, m) for (d, m) in zip(dists_b, dists_m)])
 end
@@ -909,7 +946,10 @@ function _foce_data_logf(
     ) where {T}
     ys = _focei_obs_values_batch(dm, batch_info, cache)
     isempty(ys) && return zero(T)
-    dists_b = _focei_obs_dists_batch(dm, batch_info, θ_re, b, const_cache, cache)
+    dists_b = _foce_b_dists(
+        _foce_memo(tctx, dm, batch_info, θ_re, const_cache), dm, batch_info, θ_re, b,
+        const_cache, cache
+    )
     length(dists_b) == length(ys) || return T(-Inf)
     dists = _foce_mixed_dists(dists_b, dm, batch_info, θ_re, const_cache, cache, tctx)
     dists === nothing && return T(-Inf)
@@ -1211,6 +1251,11 @@ which needs first-order AD only and falls back to LBFGS where it stalls. Pass
 `inner_optimizer = LBFGS(linesearch = LineSearches.BackTracking(maxstep = 1.0))` for the
 previous default; give any user-supplied Optim.jl inner optimizer such a bounded first step.
 As in `Laplace`, `adtype` is accepted but not used: the outer gradient is analytic.
+The convergence flag is defined in [`Laplace`](@ref). If the empirical Bayes modes solved
+afresh at the estimate give a lower objective than the modes the optimizer tracked, the estimate
+is not an optimum of the reported objective; the optimizer is then restarted from the estimate
+with the fresh modes, at most 3 times, and a restart that ends at a higher objective is
+discarded (not with `warm_starts` or mini-batching).
 `theta_tol` is deprecated, to be removed in the next breaking release; see [`Laplace`](@ref).
 """
 struct FOCEI{O, K, A, IO, HO, CO, MS, L, U, US, WS} <: FittingMethod
@@ -1443,8 +1488,6 @@ function _fit_model(
     for name in keys(constants)
         name in fixed_set || error("Unknown constant parameter $(name).")
     end
-    all(name in keys(constants) for name in fixed_names) &&
-        error("FOCEI requires at least one free fixed effect. Remove constants or add a fixed/random effect.")
 
     # Shared driver (laplace.jl): FOCEI is Laplace with the Gauss-Newton /
     # Fisher-information inner Hessian, a hard NaN-backtrack policy, and the
@@ -1464,4 +1507,39 @@ function _fit_model(
         rng = rng, theta_0_untransformed = theta_0_untransformed,
         store_data_model = store_data_model, extra_objective = extra_objective
     )
+end
+
+"""
+    evaluate_objective(dm::DataModel, method::Union{Laplace, FOCEI}; theta, kwargs...) -> Real
+
+Objective of `method` at the fixed-effect values `theta`, including the inner empirical-Bayes
+solve, without optimizing. The value is on the scale of [`get_objective`](@ref) (the negative
+approximate marginal log-likelihood, plus `extra_objective` when given), so it
+equals `get_objective(fit_model(dm, method; kwargs...))` at that fit's estimate.
+
+`theta` is on the natural scale: a `ComponentArray` (e.g. `get_params(res; scale = :untransformed)`),
+a `FitParameters`, or a `NamedTuple`/`Dict` as for `theta_0_untransformed`, where fixed effects
+it does not name keep their declared values. The remaining keywords (`constants_re`,
+`extra_objective`, `ode_args`, `ode_kwargs`, `serialization`, `rng`) are those of
+[`fit_model`](@ref). Supported for `Laplace`, `FOCEI` and `FOCE`.
+
+The same evaluation runs when `fit_model` is called with every fixed effect in `constants`; it
+returns a `FitResult` with the empirical Bayes estimates, `get_converged` `missing` and zero
+iterations.
+"""
+function evaluate_objective(dm::DataModel, method::Union{Laplace, FOCEI}; theta, kwargs...)
+    haskey(kwargs, :constants) &&
+        error("evaluate_objective: pass all fixed-effect values through `theta`, not `constants`.")
+    theta isa FitParameters && (theta = theta.untransformed)
+    theta = _as_namedtuple(theta)
+    theta isa Union{NamedTuple, ComponentArray} ||
+        error("evaluate_objective: `theta` must be a ComponentArray, FitParameters, NamedTuple or Dict of natural-scale fixed effects; got $(typeof(theta)).")
+    names = get_names(get_fixed(get_model(dm)))
+    absent = theta isa ComponentArray ? [n for n in names if !hasproperty(theta, n)] : Symbol[]
+    isempty(absent) || error("evaluate_objective: `theta` is missing fixed effect(s) $(join(absent, ", ")).")
+    _validate_theta_override(dm, theta, "theta")
+    θ = _coerce_theta_0(dm, theta)
+    constants = NamedTuple{Tuple(names)}(Tuple(copy(getproperty(θ, n)) for n in names))
+    res = fit_model(dm, method; constants = constants, store_data_model = false, kwargs...)
+    return get_objective(res)
 end

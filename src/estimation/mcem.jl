@@ -319,30 +319,39 @@ marginal likelihood that `Laplace`/`FOCEI`/`GHQuadrature` maximize.
   `false` to optimize the transformed vector directly, which reproduces pre-0.2 results
   bit-for-bit. Note that with preconditioning on, the optimizer object behind
   [`get_raw`](@ref) works in `z`; [`get_params`](@ref) always returns the usual scales.
-- `louis = :posterior`: observed Fisher information for Wald UQ, estimated with Louis' identity
-  (Louis 1982) from posterior draws of the random effects and stored in the fit result.
-  `compute_uq(res; method = :wald)` then uses it in place of the FOCEI/Laplace marginal
+- `louis = :deferred`: observed Fisher information for Wald UQ, estimated with Louis' identity
+  (Louis 1982) from posterior draws of the random effects.
+  `compute_uq(res; method = :wald)` uses it in place of the FOCEI/Laplace marginal
   Hessian (diagnostic `approximation_method = :louis`); an explicit `re_approx`,
   `re_approx_method`, `constants` or `constants_re` in `compute_uq` selects the marginal
   Hessian again. Values:
+  - `:deferred` (default): the draws of `:posterior` are taken at the first such
+    `compute_uq` call instead of in the fit, from copies of the fit's final chains (or
+    proposals) and random-number streams, so the information is bitwise that of
+    `:posterior`; the result is cached in the fit. Until then `get_notes(res).louis.status`
+    is `:deferred`. A fit with `store_data_model = false` needs `compute_uq(res; dm)` with
+    the fitted data (other data: marginal Hessian, with a warning). `save_fit` does not keep
+    the deferred state.
   - `:online`: the draws of the final E-step. They target the posterior at the
     previous iterate, and self-normalized importance weights move them to the estimate
     (`MCEM_IS` draws keep their importance weights in both the mean and the covariance).
     With the default 25 draws per batch the information is noisy when the random effects
     are strongly shrunk.
-  - `:posterior` (default): `louis_draws` fresh draws per batch at the estimate, continuing copies of
+  - `:posterior`: `louis_draws` fresh draws per batch at the estimate, continuing copies of
     the final chains in one call of the E-step sampler per batch, with forked per-batch
     random-number generators.
   - `false`: no Louis information; Wald UQ uses the marginal Hessian.
   Louis draws no random numbers from the fit's streams, so the estimates are bitwise
-  identical for every value. No information is stored under `MiniBatch`.
+  identical for every value. No information is stored under `MiniBatch`. A fit restored with
+  `load_fit` keeps `get_notes(res).louis`, but Wald UQ of a restored MCEM fit needs a refit
+  (`load_fit` does not keep the method options).
   `get_notes(res).louis` also stores a batch-means estimate of the Monte Carlo error of
   the Louis standard errors (`se_mc`, `se_mc_rel`); when a relative error exceeds 10 %,
   `compute_uq` warns and falls back to the marginal Hessian. Standard errors with an
   estimated error of 5 to 10 % are compared with the curvature of the Laplace marginal
   likelihood (`curvature`); a difference above 15 % has the same effect. The error is large
   for the SD of a random effect with few levels.
-- `louis_draws::Int = 500`: draws per batch for `louis = :posterior`.
+- `louis_draws::Int = 500`: draws per batch for `louis = :posterior` and `:deferred`.
 """
 struct MCEM{O, K, A, ES, EO, EB, ER, L, U, US, RV, RC, RM} <: FittingMethod
     optimizer::O
@@ -409,7 +418,7 @@ function MCEM(;
         resid_var_param = :σ,
         re_cov_params = NamedTuple(),
         re_mean_params = NamedTuple(),
-        louis::Union{Bool, Symbol} = :posterior,
+        louis::Union{Bool, Symbol} = :deferred,
         louis_draws::Int = _LOUIS_DRAWS
     )
     louis = _louis_mode("MCEM", louis, louis_draws)
@@ -876,14 +885,17 @@ function _mcem_center!(
             nS = size(S, 2)
             w = weights_by_batch === nothing || !isassigned(weights_by_batch, bi) ?
                 fill(wb / nS, nS) : wb .* weights_by_batch[bi] ./ sum(weights_by_batch[bi])
-            for m in 1:nS, i in idx[bi]
+            # each level carries its likelihood weight (see the centering section in saem.jl)
+            lw = _cs_level_weights(dm, batch_infos[bi], re_names, p.re)
+            for m in 1:nS, (j, i) in enumerate(idx[bi])
+                wl = w[m] * lw[j]
                 if lnm
                     (S[i, m] > 0 && isfinite(prior_locs[bi][i])) || continue
-                    s += w[m] * (log(S[i, m]) - prior_locs[bi][i])
+                    s += wl * (log(S[i, m]) - prior_locs[bi][i])
                 else
-                    s += w[m] * (S[i, m] - prior_means[bi][i])
+                    s += wl * (S[i, m] - prior_means[bi][i])
                 end
-                wsum += w[m]
+                wsum += wl
             end
         end
         wsum > 0 || continue
@@ -1677,7 +1689,7 @@ function _fit_model(
         extra_objective = extra_objective,
     )
     # the E-step draws (and IS weights) target the unweighted conditional posterior;
-    # likelihood weights act on the M-step only
+    # likelihood weights act on the M-step and the centering shift
     dm_s = _sampling_dm(dm)
     re_names = get_re_names(get_random(get_model(dm)))
     isempty(re_names) &&
@@ -1861,7 +1873,7 @@ function _fit_model(
     center_pairs = _saem_detect_centering_pairs(
         dm, free_names; lognormal = true, penalty = penalty,
         extra_objective = extra_objective, lb = user_lb, ub = user_ub,
-        constants_re = constants_re
+        constants_re = constants_re, skip_res = _cs_mixed_weight_res(dm)
     )
     # the IS E-step disables the closed form (cf_on = false): no parameter ignores lb/ub then
     cf_targets = cf_on ? _em_closed_form_targets(_cf_cfg) : Symbol[]
@@ -2395,8 +2407,22 @@ function _fit_model(
     louis_status = method.louis === :off ? :off :
         method.update_schedule !== :all ? :minibatch :
         θu_draws === nothing ? :too_few_iterations : :ok
+    louis_deferred = nothing
     louis_note = if louis_status !== :ok
         _louis_note(louis_status)
+    elseif method.louis === :deferred
+        louis_deferred = _LouisDeferred(
+            (;
+                map = _LouisThetaMap(axs_free, θ_const_t, axs_full, free_names, inv_transform),
+                names = copy(free_names), batch_rngs = deepcopy(batch_rngs), chains = deepcopy(last_params),
+                proposal_blocks = deepcopy(proposal_blocks), use_mcmc = prev_use_mcmc === true,
+                re_types = re_types, iter = length(diag.Q_hist) + 1, constants_re = constants_re,
+                penalty = penalty, extra_objective = extra_objective, ode_args = ode_args,
+                ode_kwargs = ode_kwargs, serialization = serialization,
+                check = isempty(keys(penalty)) && extra_objective === nothing,
+            )
+        )
+        _louis_note(:deferred)
     else
         louis_st = _louis_init(
             dm, batch_infos,
@@ -2449,6 +2475,7 @@ function _fit_model(
         # stride of `diagnostics.θ_hist` (kept so reloaded fits can plot EM trajectories)
         diagnostics_every = method.diagnostics_every,
         louis = louis_note,
+        louis_deferred = louis_deferred,
     )
 
     result = MCEMResult(nothing, Q_prev, length(diag.Q_hist), nothing, notes, eb_modes)

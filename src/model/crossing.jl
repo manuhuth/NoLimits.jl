@@ -109,8 +109,8 @@ end
 # ForwardDiff, exact: after bisecting on the primal to the root `troot`, the
 # implicit-function-theorem Newton step `t1 = troot - g/ġ` (g = state−level,
 # ġ = d(state)/dt) carries the exact first-order sensitivity dt*/dθ = −(∂g/∂θ)/(∂g/∂t),
-# and a second step at the dual time t1 makes the second-order sensitivities (nested
-# duals of the Laplace/FOCEI gradients) exact as well (`_crossing_newton2`).
+# and further steps at the dual time make the higher-order sensitivities (nested duals of
+# the Laplace/FOCEI gradients and Wald Hessians) exact as well (`_crossing_newton2`).
 struct _CrossingCondition{C}
     idx::Int                       # ODE state index
     c::C                           # crossing level (Real or ForwardDiff.Dual)
@@ -297,15 +297,18 @@ function _crossing_time_from_sol(sol, idx::Int, c, tmax)
 end
 
 # Crossing time with exact dual sensitivities from the primal root `troot` of x(t) = c:
-# two Newton steps on the step interpolant, the second at the dual time t1. One step gives
-# exact first derivatives only; its second derivatives miss −g_tt g_θ² / g_t³, which the
-# Laplace/FOCEI gradients need (nested duals). Two steps make them exact.
+# Newton steps on the step interpolant, from the second on at the dual time. Each step doubles
+# the order to which the derivatives are exact: one step gives first derivatives only, two
+# give up to third order (Laplace/FOCEI gradients, nested duals), three up to seventh, used
+# from four nested dual layers on (GHQuadrature Wald Hessian, #634).
 function _crossing_newton2(x, xdot, troot, c)
     g = x(troot) - c                                        # dual residual at the primal root
     gdot = xdot(troot)
     abs(ForwardDiff.value(gdot)) > 0 || return oftype(g, troot)
     t1 = troot - g / gdot
-    return t1 - (x(t1) - c) / xdot(t1)
+    t2 = t1 - (x(t1) - c) / xdot(t1)
+    _newton_lifts(typeof(t2)) >= 4 || return t2
+    return t2 - (x(t2) - c) / xdot(t2)
 end
 
 # AMICI-style rootvalue: 0 if the state crossed level `c` at `tcross <= h`, else

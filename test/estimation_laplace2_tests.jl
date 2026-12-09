@@ -211,9 +211,33 @@ end
         _LAPLACE_OUTCOME_MODEL, DataFrame(ID = ids, t = ts, y = y);
         primary_id = :ID, time_col = :t
     )
-    @test_logs (:warn, r"Distributions.Laplace") match_mode = :any fit_model(
-        dm, NoLimits.Laplace(; optim_kwargs = (maxiters = 1,))
-    )
+    # #628: Laplace takes the Fisher-information curvature for this outcome, so the warning of
+    # #468 (exact Hessian, "can grow without bound") no longer applies to it
+    logs, _ = Test.collect_test_logs(min_level = Base.CoreLogging.Warn) do
+        fit_model(dm, NoLimits.Laplace(; optim_kwargs = (maxiters = 1,)))
+    end
+    @test !any(l -> occursin("Distributions.Laplace", string(l.message)), logs)
+    # value and gradient are those of FOCEI, in the fit objective and in the primitives
+    θ0 = NoLimits.get_params(dm; scale = :untransformed)
+    vF, gF = NoLimits.objective_and_gradient(NoLimits.FOCEI(), dm, θ0)
+    vL, gL = NoLimits.objective_and_gradient(NoLimits.Laplace(), dm, θ0)
+    vG, gG = NoLimits.laplace_marginal_gradient(dm, θ0)
+    @test vL ≈ vF rtol = 1.0e-10
+    @test vG ≈ vF rtol = 1.0e-10
+    @test NoLimits.laplace_marginal(dm, θ0) ≈ vF rtol = 1.0e-10
+    @test collect(gL) ≈ collect(gF) rtol = 1.0e-8
+    @test collect(gG) ≈ collect(gF) rtol = 1.0e-8
+    bs, infos, cc, _, _ = NoLimits._empirical_bayes_batches(dm, θ0)
+    rb = [NoLimits.laplace_marginal_gradient(dm, θ0, infos[i], bs[i]; const_cache = cc) for i in eachindex(infos)]
+    @test sum(first, rb) ≈ vF rtol = 1.0e-8
+    @test collect(sum(last, rb)) ≈ collect(gF) rtol = 1.0e-6
+    # the log-determinant gradient without the trace form, on the same curvature
+    _, gT = NoLimits.objective_and_gradient(NoLimits.Laplace(; use_trace_logdet_grad = false), dm, θ0)
+    @test collect(gT) ≈ collect(gF) rtol = 1.0e-8
+    # the exact Hessian is kept next to an outcome family without closed-form Fisher information
+    @test NoLimits._nonsmooth_class([Normal(), Distributions.Laplace()]) == 1
+    @test NoLimits._nonsmooth_class([Weibull(), Distributions.Laplace()]) == 2
+    @test NoLimits._nonsmooth_class([Normal(), Weibull()]) == 0
     frozen = (; optimizer = Optimisers.Adam(0.0), optim_kwargs = (; maxiters = 1))
     res = fit_model(dm, NoLimits.FOCEI(; frozen...))
     θ = NoLimits.get_params(res; scale = :untransformed)
@@ -228,6 +252,103 @@ end
         m + log(sum(exp.(lv .- m)) * step(grid))
     end
     @test get_marginal_likelihood(res; level = 9) ≈ brute atol = 0.5
+end
+
+# A prediction that is nonlinear in η, and a second outcome whose family has no closed-form
+# Fisher information.
+const _LAPLACE_OUTCOME_MODEL4 = @Model begin
+    @fixedEffects begin
+        a = RealNumber(1.0)
+        s = RealNumber(0.3, scale = :log)
+        ω = RealNumber(0.4, scale = :log)
+        k = RealNumber(2.0, scale = :log)
+    end
+    @covariates begin
+        t = Covariate()
+    end
+    @randomEffects begin
+        η = RandomEffect(Normal(0.0, ω); column = :ID)
+    end
+    @formulas begin
+        y ~ Distributions.Laplace(a * exp(η) * t, s)
+        z ~ Weibull(k, a * exp(η))
+    end
+end
+
+@testset "Laplace curvature at a kink of a Distributions.Laplace outcome (#628)" begin
+    rng = Xoshiro(628)
+    df = DataFrame(ID = String[], t = Float64[], y = Float64[], z = Union{Missing, Float64}[])
+    for i in 1:8
+        e = 0.4 * randn(rng)
+        for t in (1.0, 2.0, 3.0)
+            push!(df, ("i$i", t, exp(e) * t + rand(rng, Distributions.Laplace(0.0, 0.3)), missing))
+        end
+    end
+    dm = DataModel(_LAPLACE_OUTCOME_MODEL4, df; primary_id = :ID, time_col = :t)
+    θ = ComponentArray(a = 1.0, s = 0.3, ω = 0.4, k = 2.0)
+    obj(m, x) = NoLimits.objective_and_gradient(m, dm, ComponentArray(x, getaxes(θ)))[1]
+    x0 = collect(θ)
+    # every mode is on a kink. The exact Hessian there is one-sided, on the side that the sign
+    # of a residual of about 1e-15 picks: the value moved by up to 0.75 between these points
+    v = [obj(NoLimits.Laplace(), x0 .+ [i * 1.0e-6, 0.0, 0.0, 0.0]) for i in 0:20]
+    @test maximum(abs, diff(v)) < 1.0e-4
+    # the two inner solves end within about 1e-9 of the same kink
+    @test v[1] ≈ obj(NoLimits.FOCEI(), x0) rtol = 1.0e-8
+    # wide fixed step, as in the edge-and-kink testset (#597): the inner solve leaves noise of
+    # about 1e-8 in the value
+    fdm = central_fdm(5, 1; adapt = 0, factor = 1.0e8, max_range = 1.0e-3)
+    _, g = NoLimits.objective_and_gradient(NoLimits.Laplace(), dm, θ)
+    @test collect(g)[1:3] ≈ FiniteDifferences.grad(fdm, x -> obj(NoLimits.Laplace(), x), x0)[1][1:3] rtol = 1.0e-4
+    # z observed: no Fisher information for the batch, so the exact Hessian stays, with a warning
+    dfz = copy(df)
+    dfz.z = [rand(rng, Weibull(2.0, 1.0)) for _ in 1:nrow(df)]
+    dmz = DataModel(_LAPLACE_OUTCOME_MODEL4, dfz; primary_id = :ID, time_col = :t)
+    bs, infos, cc, _, cache = NoLimits._empirical_bayes_batches(dmz, θ)
+    llc = cache isa AbstractVector ? cache[1] : cache
+    exact = NoLimits._ExactHess()
+    @test all(i -> NoLimits._batch_hmode(exact, dmz, infos[i], θ, bs[i], cc, llc) === exact, eachindex(infos))
+    @test_logs (:warn, r"no closed-form Fisher information") NoLimits._warn_nonsmooth_fallback(
+        dmz, infos, θ, cc, llc, "Laplace"
+    )
+    bs, infos, cc, _, cache = NoLimits._empirical_bayes_batches(dm, θ)
+    llc = cache isa AbstractVector ? cache[1] : cache
+    @test all(i -> NoLimits._batch_hmode(exact, dm, infos[i], θ, bs[i], cc, llc) === NoLimits._FOCEIHess(true), eachindex(infos))
+    @test_logs NoLimits._warn_nonsmooth_fallback(dm, infos, θ, cc, llc, "Laplace")
+
+    # #665: GHQuadrature scales the rule of such a batch by the same curvature. With the exact
+    # Hessian the value moved by up to 0.70 between these points
+    gq(x) = NoLimits.ghq_marginal(dm, ComponentArray(x, getaxes(θ)); level = 3)
+    v = [gq(x0 .+ [i * 1.0e-6, 0.0, 0.0, 0.0]) for i in 0:20]
+    @test maximum(abs, diff(v)) < 1.0e-4
+    vq, gQ = NoLimits.objective_and_gradient(NoLimits.GHQuadrature(level = 3), dm, θ)
+    @test vq ≈ v[1] rtol = 1.0e-10
+    # the gradient is that of the value: the modes carry the partials of a mode held on its
+    # kinks, and the scale is the Fisher curvature at the dual θ
+    gA = ForwardDiff.gradient(gq, x0)
+    @test collect(gQ) ≈ gA rtol = 1.0e-8
+    for h in (1.0e-4, 1.0e-5, 1.0e-6)
+        gF = [(gq(x0 .+ h .* (1:4 .== j)) - gq(x0 .- h .* (1:4 .== j))) / 2h for j in 1:3]
+        @test gA[1:3] ≈ gF rtol = 1.0e-4
+    end
+    # second derivatives (the Wald Hessian of a GHQuadrature fit differentiates through the rule)
+    gg(x) = ForwardDiff.gradient(gq, x)[1:3]
+    HF = hcat([(gg(x0 .+ 1.0e-4 .* (1:4 .== j)) .- gg(x0 .- 1.0e-4 .* (1:4 .== j))) ./ 2.0e-4 for j in 1:3]...)
+    @test ForwardDiff.hessian(gq, x0)[1:3, 1:3] ≈ HF rtol = 1.0e-4
+    # no warning for these batches; the mixed batch keeps the exact Hessian, with the warning
+    @test_logs NoLimits._ghq_warn_nonsmooth(dm, infos, θ, cc, llc)
+    bz, infz, ccz, _, cache = NoLimits._empirical_bayes_batches(dmz, θ)
+    lz = cache isa AbstractVector ? cache[1] : cache
+    @test_logs (:warn, r"GHQuadrature: .* no closed-form Fisher information") NoLimits._ghq_warn_nonsmooth(
+        dmz, infz, θ, ccz, lz
+    )
+    # level 1 is the Laplace approximation, value and gradient, in both kinds of batch (the
+    # same modes on both sides: the side of the exact Hessian at a kink is set by rounding)
+    for (d, b, inf, c, l) in ((dm, bs, infos, cc, llc), (dmz, bz, infz, ccz, lz))
+        q1(x) = sum(i -> NoLimits._ghq_batch_ll(d, inf[i], ComponentArray(x, getaxes(θ)), c, l, 1, b[i]), eachindex(inf))
+        rb = [NoLimits.laplace_marginal_gradient(d, θ, inf[i], b[i]; const_cache = c) for i in eachindex(inf)]
+        @test q1(x0) ≈ sum(first, rb) rtol = 1.0e-10
+        @test ForwardDiff.gradient(q1, x0) ≈ collect(sum(last, rb)) rtol = 1.0e-6
+    end
 end
 
 # Two random effects: the mode of an individual lies on one or two kinks.
@@ -458,6 +579,11 @@ end
     _, g1 = NoLimits.laplace_marginal_gradient(dm, θ)
     lm(x) = NoLimits.laplace_marginal(dm, ComponentArray(x, getaxes(θ)))
     @test collect(g1) ≈ FiniteDifferences.grad(fdm, lm, x0)[1] rtol = 1.0e-6
+    # GHQuadrature scales such a batch in the reference space by the exact Hessian (#665)
+    _, infos, cc = NoLimits._build_re_batch_infos(dm, NamedTuple())
+    @test_logs (:warn, r"bounded-support random effect") NoLimits._ghq_warn_nonsmooth(
+        dm, infos, θ, cc, NoLimits.build_ll_cache(dm; force_saveat = true)
+    )
     # post-fit EBE check: a bounded random effect does not switch off the kink check (#510)
     st, tol = _edge_ebe_state(dm, θ)
     bs = st[1].bstar_cache.b_star

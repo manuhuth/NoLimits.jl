@@ -105,6 +105,20 @@ end
     re = NL.get_random_effects(rf)
     @test re isa NamedTuple && re.η isa DataFrame
     @test NL.get_converged(rf) isa Bool
+
+    # #645: the FOCEI objective at fixed θ equals the fit's objective at its estimate
+    mf = NL.FOCEI(; multistart_n = 1, multistart_k = 1, optim_kwargs = (maxiters = 3,))
+    θ̂ = NL.get_params(rf; scale = :untransformed)
+    @test evaluate_objective(fx_re_dm(), mf; theta = θ̂, serialization = NL.EnsembleSerial()) ≈
+        NL.get_objective(rf) rtol = 1.0e-8
+    r0 = fit_model(
+        fx_re_dm(), mf; constants = (; a = θ̂.a, σ = θ̂.σ, ω = θ̂.ω),
+        serialization = NL.EnsembleSerial()
+    )
+    @test NL.get_objective(r0) ≈ NL.get_objective(rf) rtol = 1.0e-8
+    @test ismissing(NL.get_converged(r0))
+    @test NL.get_random_effects(r0).η isa DataFrame
+    @test isfinite(evaluate_objective(fx_re_dm(), NL.FOCE(); theta = θ̂, serialization = NL.EnsembleSerial()))
 end
 
 @testset "FOCEI Wald UQ matches Laplace (linear-Gaussian)" begin
@@ -412,6 +426,13 @@ end
         g_fd = FiniteDifferences.grad(central_fdm(5, 1), marg, collect(θ))[1]
         @test collect(g) ≈ g_fd rtol = 1.0e-5
     end
+    # The GHQuadrature Wald Hessian differentiates the crossing time to fourth order (#634),
+    # here in k and lev against finite differences of the gradient.
+    x0 = collect(θ)
+    ghq(x) = NL.ghq_marginal(dm, ComponentArray(vcat(x, x0[3:end]), getaxes(θ)); level = 3)
+    H = ForwardDiff.hessian(ghq, x0[1:2])
+    H_fd = FiniteDifferences.jacobian(central_fdm(5, 1), x -> ForwardDiff.gradient(ghq, x), x0[1:2])[1]
+    @test H ≈ H_fd rtol = 1.0e-7
 end
 
 @testset "FOCEI rejects unsupported (HMM) outcome distributions" begin
@@ -590,6 +611,17 @@ end
     @test NL._focei_obs_values_batch(dm, info, llc) === ys
     @test ys == NL._focei_obs_values_batch(dm, info)
     @test any(k -> k isa Tuple && first(k) === :phi_jac, keys(llc.focei_memo))
+
+    # #641: FOCE evaluates the model at the prior mean once per θ-context, same values
+    llf = NL._with_foce(llc, true)
+    tctx = NL._build_theta_ctx(dm, info, θu, llf)
+    lf(bb, tc) = NL._laplace_logf_batch(dm, info, θu, bb, const_cache, llf; tctx = tc)
+    lf_ref = [lf([0.3], nothing), lf([-0.2], nothing)]
+    _FOCEI_N_F64[] = 0
+    @test [lf([0.3], tctx), lf([-0.2], tctx)] == lf_ref
+    @test _FOCEI_N_F64[] == 9   # 3 rows at each b and, once, at the prior mean
+    foce_step(tc) = NL._focei_grad_negH_batch(dm, info, θu, [-0.2], const_cache, llf; interaction = false, tctx = tc)
+    @test foce_step(tctx) == foce_step(nothing)
 end
 
 @testset "FOCEI closed-form scores match AD of logpdf" begin
