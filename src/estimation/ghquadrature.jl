@@ -313,7 +313,7 @@ function _ghq_batch_ll(
         rethrow(e)
     end
     # isotropic (Int) or anisotropic (NamedTuple)
-    sgrid = _ghq_grid(re_measure, dm, info, level)
+    re_measure, sgrid = _ghq_checked_rule(re_measure, dm, info, level)
     return _ghq_measure_ll(
         dm, info, θu_re, re_measure, sgrid, const_cache, ll_cache, fallback
     )::T

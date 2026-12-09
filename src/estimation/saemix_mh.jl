@@ -314,7 +314,8 @@ function _saemixmh_zspace_std(dist, re_type::Symbol)::Float64
         # z = log(η), log(Exp(θ)) has variance π²/6 regardless of θ
         return Float64(π) / sqrt(6.0)
     elseif re_type == :Beta
-        # z = logit(η), delta-method: Var[logit(η)] ≈ (α+β+1)/(α*β)
+        # z = logit(η) = log X - log Y with X ~ Gamma(α), Y ~ Gamma(β) independent:
+        # Var[logit(η)] = trigamma(α) + trigamma(β) exactly
         α = try
             Float64(dist.α)
         catch
@@ -326,7 +327,7 @@ function _saemixmh_zspace_std(dist, re_type::Symbol)::Float64
             NaN
         end
         if isfinite(α) && isfinite(β) && α > 0 && β > 0
-            return sqrt((α + β + 1.0) / (α * β))
+            return sqrt(SpecialFunctions.trigamma(α) + SpecialFunctions.trigamma(β))
         end
         return 1.0
     else
