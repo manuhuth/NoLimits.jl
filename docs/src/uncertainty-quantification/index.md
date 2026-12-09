@@ -14,8 +14,8 @@ uq = compute_uq(res)  # method=:auto
 
 When `method=:auto` is used, the backend is selected automatically based on the source fit:
 
-- If `res` comes from `MCMC` or `VI`, the backend is `:chain`.
 - If `interval=:profile` is explicitly requested, the backend is `:profile`.
+- Otherwise, if `res` comes from `MCMC` or `VI`, the backend is `:chain`.
 - Otherwise, the backend defaults to `:wald`.
 
 ## Backends
@@ -50,7 +50,7 @@ Key options:
 - `hessian_backend`: `:auto`, `:forwarddiff`, or `:fd_gradient`. `:forwarddiff` is available only for `MLE`, `MAP`, `Pooled`, `PooledMap` and `GHQuadrature` fits; the Laplace/FOCEI Hessians use finite differences of the exact marginal gradient
 - finite-difference controls: `fd_abs_step`, `fd_rel_step`, `fd_max_tries`
 
-For `MCEM` and `SAEM` source fits, the Wald backend also accepts random-effects approximation controls via `re_approx` and `re_approx_method`; the default approximation is `FOCEI` (`Laplace` for outcomes without a closed-form Fisher information).
+For `MCEM` and `SAEM` source fits, the Wald backend also accepts random-effects approximation controls via `re_approx` and `re_approx_method`. By default such a fit uses the Louis information it stored (see [Wald](wald.md)); otherwise the default approximation is `FOCEI` (`Laplace` for outcomes without a closed-form Fisher information).
 
 ### Chain (`method=:chain`)
 
@@ -192,7 +192,7 @@ For mixed-effects fits, `constants_re` can be passed to hold selected random-eff
 
 ## Practical Notes
 
-- `compute_uq` requires access to the original `DataModel`. This is available when the fit was run with `store_data_model=true` (the default).
+- `compute_uq` requires access to the original `DataModel`. This is available when the fit was run with `store_data_model=true` (the default); for a fit made with `store_data_model=false`, pass it as `dm`.
 - The `level` argument must satisfy `0 < level < 1`.
 - Methods that rely on random draws (`:wald`, `:chain`, `:mcmc_refit`) default to `rng = Xoshiro(42)` and are reproducible across calls; pass another `rng` for different draws.
 

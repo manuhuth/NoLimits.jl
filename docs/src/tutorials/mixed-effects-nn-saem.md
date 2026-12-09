@@ -10,7 +10,7 @@ Often we know a dynamical system's structure - compartments and transfer pathway
 - Diagnose the fitted trajectories and observation distributions.
 
 !!! note "Packages this tutorial needs"
-    Besides NoLimits, the code below loads SimpleChains (the neural-network backend), CairoMakie (plotting) and CSV (reading the dataset). All three are [optional dependencies](../installation.md#Optional-Dependencies), so install them first: `using Pkg; Pkg.add(["SimpleChains", "CairoMakie", "CSV"])`.
+    Besides NoLimits, the code below loads SimpleChains (the neural-network backend), CairoMakie and AlgebraOfGraphics (plotting), CSV (reading the dataset) and Turing. All are [optional dependencies](../installation.md#Optional-Dependencies), so install them first: `using Pkg; Pkg.add(["SimpleChains", "CairoMakie", "AlgebraOfGraphics", "CSV", "Turing"])`.
 
 ## Step 1: Data Setup
 
@@ -234,7 +234,7 @@ Helper functions
 
 ## Step 3: Build the `DataModel` and Configure SAEM
 
-After building the `DataModel`, we fit with default SAEM (`NoLimits.SAEM()`): an adaptive-Metropolis E-step samples the random effects, a stochastic-approximation (Robbins-Monro) M-step updates the population parameters (see [SAEM](../estimation/saem.md)). No tuning is needed despite the high random-effect dimension - four network-weight vectors per subject.
+After building the `DataModel`, we fit with default SAEM (`NoLimits.SAEM()`): a Metropolis-Hastings E-step (the saemix-style `SaemixMH` sampler) samples the random effects, a stochastic-approximation (Robbins-Monro) M-step updates the population parameters (see [SAEM](../estimation/saem.md)). No tuning is needed despite the high random-effect dimension - four network-weight vectors per subject.
 
 ```julia
 dm = DataModel(model, df; primary_id=:ID, time_col=:t)

@@ -129,7 +129,7 @@ using OptimizationOptimJL
 using LineSearches
 
 method = NoLimits.Pooled(;
-    optimizer=OptimizationOptimJL.LBFGS(linesearch=LineSearches.BackTracking()),
+    optimizer=OptimizationOptimJL.LBFGS(linesearch=LineSearches.BackTracking(maxstep=1.0)),
     optim_kwargs=NamedTuple(),
     adtype=Optimization.AutoForwardDiff(),
     force_free=Symbol[],        # parameters to exempt from auto-freezing

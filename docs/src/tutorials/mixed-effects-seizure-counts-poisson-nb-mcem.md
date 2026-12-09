@@ -695,7 +695,7 @@ plot_uq_distributions(uq_nb)
 
 ## Step 4: Comparing Poisson and Negative Binomial Objectives
 
-Comparing the two objectives (negative log-likelihoods) needs care: the Poisson is a limiting case of the Negative Binomial (`r → ∞`), not a strict parameter restriction, so a standard likelihood-ratio test does not apply. Still, a substantially lower Negative Binomial objective points to overdispersion the Poisson cannot capture; formal selection would use information criteria (AIC, BIC) or cross-validation.
+Comparing the two objectives (the final Monte Carlo estimates of each fit's Q-function, the expected complete-data log-likelihood that MCEM maximizes, not marginal log-likelihoods) needs care: `Q` values of different fits are not directly comparable, and the Poisson is a limiting case of the Negative Binomial (`r → ∞`), not a strict parameter restriction, so a standard likelihood-ratio test does not apply. Formal selection would use information criteria (AIC, BIC) or cross-validation.
 
 ```julia
 (

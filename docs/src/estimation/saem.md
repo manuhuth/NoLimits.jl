@@ -364,7 +364,7 @@ The floor starts at `alpha × initial_value` and decays to zero over `sa_anneal_
   - `:linear`: `floor = alpha × init × (1 - frac)`.
 - `sa_anneal_iters = nothing`: number of iterations over which the floor is active. Defaults to `nothing`, which resolves to `t0` (the SA stabilization length), so `t0 = 0` gives no floor; pass `sa_anneal_iters` to keep a floor without a stabilization phase. Must be at least `1`.
 - `sa_anneal_alpha::Float64 = 0.95`: fraction of the initial parameter value used as the starting floor (auto-detection mode only; explicit `sa_anneal_targets` carry their own alpha per entry).
-- `sa_anneal_fn`: reserved for future use (not active).
+- `sa_anneal_fn`: reserved for future use (not active); any value other than `nothing` raises an error.
 
 SA variance annealing is distinct from `anneal_to_fixed`. The latter collapses an RE entirely into a fixed effect by shrinking its prior SD to zero; SA variance annealing only prevents its estimated variance from hitting zero prematurely during optimization.
 
@@ -482,7 +482,7 @@ After convergence, SAEM computes empirical Bayes modal estimates of the random e
   - Controls the shape of the SD decay curve. Supported values:
     - `:exponential` (default) - exponential decay from the initial SD to `anneal_min_sd`.
     - `:linear` - linear interpolation from the initial SD to `anneal_min_sd`.
-    - `:gamma` - keeps the initial SD `sd0` for `iter ≤ t0` and then decays as `sd0 * (iter - t0)^(-kappa)`, using the same `t0` and `kappa` as the main schedule and floored at `anneal_min_sd`. It ends at `sd0 * (maxiters - t0)^(-kappa)` (about 4% of `sd0` with the defaults), not at `anneal_min_sd`.
+    - `:gamma` - keeps the initial SD `sd0` for `iter ≤ tg = min(t0, anneal_iters ÷ 2)` and then decays as `sd0 * (iter - tg)^(-kappa)`, using the same `t0` and `kappa` as the main schedule and floored at `anneal_min_sd`. It ends at `sd0 * (anneal_iters - tg)^(-kappa)` (about 6% of `sd0` with the defaults), not at `anneal_min_sd`.
 - `anneal_min_sd`
   - Target SD reached at the final iteration by `:exponential` and `:linear`; lower floor for `:gamma`. It also caps the variance lower bound `var_lb_value` (see [Variance Lower Bound](#variance-lower-bound)).
   - Default: `1e-5`.

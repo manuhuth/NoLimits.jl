@@ -79,6 +79,12 @@ get_model_funs
 get_helper_funs
 get_solver_config
 get_source
+get_fixed
+get_random
+get_de
+get_prede
+get_initial
+get_formulas
 ```
 
 ## Model Component Structs

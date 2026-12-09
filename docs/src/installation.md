@@ -36,8 +36,8 @@ section below only when something tells you a package is missing.
 
 ## Optional Dependencies
 
-Model building, every estimation method, simulation and cross-validation work with the base
-install. A number of features depend on packages that are large, slow to load, or needed by
+Model building, every estimation method except `MCMC` and `VI`, simulation and
+cross-validation work with the base install. A number of features depend on packages that are large, slow to load, or needed by
 only some users, so they are not installed by default. Each is implemented as a
 [package extension](https://pkgdocs.julialang.org/v1/creating-packages/#Conditional-loading-of-code-in-packages-(Extensions)):
 add the package and `using` it alongside NoLimits, and the feature becomes available.

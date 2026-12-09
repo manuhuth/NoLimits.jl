@@ -147,7 +147,7 @@ Notes:
 - `adtype` is not used: the outer gradient is analytic, and a second-order outer optimizer differences that gradient.
 - `inner_kwargs` and `inner_adtype` apply to Optimization.jl inner optimizers and to the LBFGS fallback of `NewtonInner`; `NewtonInner` itself uses its own `maxiters`, `g_abstol` and `x_abstol`.
 
-Mini-batching (a random subset of random-effect batches per optimizer iteration) is a wrapper around the method: `fit_model(dm, MiniBatch(Laplace(); schedule = 8))`. See [Mini-batching](minibatch.md).
+Mini-batching (a random subset of random-effect batches per optimizer iteration) is a wrapper around the method: `fit_model(dm, MiniBatch(NoLimits.Laplace(); schedule = 8))`. See [Mini-batching](minibatch.md).
 
 See the [`Laplace`](@ref) entry in the API reference for the full signature.
 
@@ -168,7 +168,7 @@ The constructor keywords fall into several logical groups, summarized in the tab
 
 ### Inner vs Outer Optimizer Choices (Optimization.jl Interface)
 
-`Laplace` uses a two-level (nested) optimization scheme. Both levels dispatch through the [Optimization.jl](https://docs.sciml.ai/Optimization/stable/) interface:
+`Laplace` uses a two-level (nested) optimization scheme. The outer level dispatches through the [Optimization.jl](https://docs.sciml.ai/Optimization/stable/) interface; the inner level does so for Optimization.jl inner optimizers and for the LBFGS fallback of the default `NewtonInner`:
 
 - **Outer layer**: optimizes the fixed effects (`theta`) to maximize the Laplace-approximated marginal log-likelihood.
 - **Inner layer**: for each outer iteration, finds the EB mode (`b*`) for each batch of random effects.

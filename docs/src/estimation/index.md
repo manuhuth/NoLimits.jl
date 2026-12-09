@@ -77,7 +77,7 @@ Several keyword arguments are shared across methods (though not all apply to eve
 - `rng`: random-number generator. The default is a fresh `Xoshiro(42)` per call, so stochastic estimators (`SAEM`, `MCEM`, `MCMC`, `VI`, `Multistart`, mini-batch schedules) give the same result on every run, independent of `Random.seed!`. Pass another `rng` for different draws.
 - `theta_0_untransformed`: custom starting values on the natural (untransformed) scale.
 - `store_data_model`: stores the `DataModel` inside the `FitResult` for use by downstream accessors (default `true`).
-- `store_eb_modes`: for `MCEM`/`SAEM`, controls whether empirical Bayes modes are stored during fitting.
+- `store_eb_modes`: for `MCEM`/`SAEM`/`VEM`, controls whether empirical Bayes modes are stored during fitting.
 
 **Prior requirements by method:**
 

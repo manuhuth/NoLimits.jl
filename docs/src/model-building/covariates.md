@@ -38,7 +38,7 @@ Note the following macro-level conventions:
 
 ## Supported Interpolation Types
 
-Dynamic covariates construct interpolating functions from observed time-value pairs using [DataInterpolations.jl](https://docs.sciml.ai/DataInterpolations/stable/). The supported interpolation methods are `ConstantInterpolation`, `SmoothedConstantInterpolation`, `LinearInterpolation`, `QuadraticInterpolation`, `LagrangeInterpolation`, `QuadraticSpline`, `CubicSpline`, and `AkimaInterpolation` (see the [Covariate Types](../api/model-building.md#Covariate-Types) section of the API reference for the per-method minimum-observation requirements).
+Dynamic covariates construct interpolating functions from observed time-value pairs using [DataInterpolations.jl](https://docs.sciml.ai/DataInterpolations/stable/). The supported interpolation methods are `ConstantInterpolation`, `SmoothedConstantInterpolation`, `LinearInterpolation`, `QuadraticInterpolation`, `LagrangeInterpolation`, `QuadraticSpline`, `CubicSpline`, and `AkimaInterpolation` (see [Dynamic Covariates and Interpolation](../data-model-construction.md#Dynamic-Covariates-and-Interpolation) for the per-method minimum-observation requirements).
 
 When no interpolation is specified, `DynamicCovariate` defaults to `LinearInterpolation`. To use a non-default method, ensure that `DataInterpolations` is loaded in the model-definition environment (e.g., `using DataInterpolations`).
 

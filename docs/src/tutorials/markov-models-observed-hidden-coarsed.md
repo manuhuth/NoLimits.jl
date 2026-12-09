@@ -182,7 +182,7 @@ uq_par = uq = NoLimits.compute_uq(
 NoLimits.summarize(uq_par)
 ```
 
-**Note:** Parameters are named by `@fixedEffects` from the parametrization and name. The stick-breaking transform applies to each row of the transition matrix, fitting the first two entries per row directly; the third is determined by the row-sum-to-one constraint.
+**Note:** Parameters are named by `@fixedEffects` from the parametrization and name. The logistic stick-breaking transform applies to each row of the transition matrix, so each row has two free coordinates on the transformed scale; the third entry is determined by the row-sum-to-one constraint.
 
 ## Step 2: Fit a Continuous-Time HMM in NoLimits
 
@@ -294,7 +294,7 @@ NoLimits.summarize(res_coarsed)
 
 For continuous-time models, NoLimits offers different state-propagation modes for the transition step between observations:
 
-- `:expv`: general-purpose propagation based on matrix exponential logic. Works for any generator matrix (cyclic or acyclic). When the largest exit rate times `Δt` is at most 200, `exp(Qᵀ·Δt) p0` is computed by uniformization, a series of nonnegative terms, so every state probability is accurate relative to its own size. When the largest exit rate times `Δt` exceeds 200, the stationary distribution is used for ergodic generators, and otherwise the dense `exp(Q·Δt)` is computed by scaling and squaring, so the cost of one step grows only logarithmically with the rates. On this path non-finite rates throw a `DomainError`, which the estimators treat as an infeasible point.
+- `:expv`: general-purpose propagation based on matrix exponential logic. Works for any generator matrix (cyclic or acyclic). When the largest exit rate times `Δt` is at most 200, `exp(Qᵀ·Δt) p0` is computed by uniformization, a series of nonnegative terms, so every state probability is accurate relative to its own size. When the largest exit rate times `Δt` exceeds 200, the stationary distribution is used for ergodic generators whose spectral gap times `Δt` also exceeds 200, and otherwise the dense `exp(Q·Δt)` is computed by scaling and squaring, so the cost of one step grows only logarithmically with the rates. On this path non-finite rates throw a `DomainError`, which the estimators treat as an infeasible point.
 - `:pathsum`: path-sum propagation specialized for **acyclic** transition graphs (DAG structure).
 
 
@@ -471,6 +471,6 @@ NoLimits.summarize(res_custom)
 
 ## Where to go next
 
-- [Neural Differential Equations (SAEM)](mixed-effects-nn-saem.md) - the next tutorial.
+- [Vector-Valued ODE States (Laplace)](vector-valued-states.md) - the next tutorial.
 - [All tutorials](index.md) - the full list, tagged by outcome, model, and estimator.
 - [Troubleshooting](../troubleshooting.md) - when a fit fails or does not converge.

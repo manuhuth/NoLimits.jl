@@ -21,6 +21,10 @@ get_individual
 get_batches
 get_batch_ids
 get_primary_id
+get_time_col
+get_obs_cols
+get_evid_col
+get_t0
 get_weights
 get_likelihood_weights
 get_df

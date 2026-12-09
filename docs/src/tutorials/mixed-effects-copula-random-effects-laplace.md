@@ -6,7 +6,7 @@ This tutorial takes the shortest honest route to trusting that machinery: declar
 
 ## Learning Goals
 
-- Declare a copula random effect and know why `Copulas.` must be spelled out inside `@randomEffects`.
+- Declare a copula random effect and know how `Copulas` names are resolved inside `@randomEffects`.
 - Simulate from a model at known truth with `simulate_data_model`.
 - Recover the fixed effects with `Laplace` and read the empirical-Bayes estimates for the dependence you put in.
 - Quantify uncertainty with Wald intervals and check they cover the truth.
@@ -63,8 +63,8 @@ end
 NoLimits.summarize(truth_model)
 ```
 
-!!! note "Qualify `Copulas` names inside `@randomEffects`"
-    The random-effect distribution builder is compiled into a generated-function module that does not see the `using Copulas` in your script, so `Copulas.SklarDist` and `Copulas.ClaytonCopula` must be written out in full. A bare `SklarDist(...)` builds the model without complaint and then fails with `UndefVarError` when you construct the `DataModel`. `@formulas` resolves against your own scope and needs no such prefix.
+!!! note "`Copulas` names inside `@randomEffects`"
+    The random-effect distribution builder resolves names in the module where `@Model` is expanded, so with `using Copulas` executed before the model definition both the qualified names `Copulas.SklarDist` and `Copulas.ClaytonCopula` used here and the bare names `SklarDist` and `ClaytonCopula` work. `@formulas` resolves against your own scope and needs no such prefix.
 
 <!- injected:t7-model ->
 ```text
@@ -364,7 +364,7 @@ plot_uq_distributions(uq; scale=:natural, plot_type=:density, show_legend=false)
 
 - **Marginals are estimated, dependence is declared.** `mu1` and `mu2` are the marginal locations and are estimated here; the Clayton parameter is held at 3.0. It can be estimated as well - declare it as a fixed effect on the log scale and pass it into `ClaytonCopula` - but dependence parameters are informed only through the joint shape of the random effects, so they need many subjects with informative per-subject data before they sharpen up.
 - **What NoLimits reads out of a copula.** `GHQuadrature` transports its quadrature nodes through the marginal quantile functions and `MCMC` samples in a product-of-marginals base space, both through the `NoLimits._re_marginals` hook the `Copulas` extension provides. `Pooled` plugs the random effect in at its marginal means, which a copula never shifts, so `get_notes(res).plugin.D` reports `:mean`.
-- **Recovery is a test, not a formality.** Simulating at known values and fitting back is the cheapest way to catch a mis-specified declaration; a `column` typo or an unqualified `SklarDist` shows up here rather than in a real analysis.
+- **Recovery is a test, not a formality.** Simulating at known values and fitting back is the cheapest way to catch a mis-specified declaration; a `column` typo or a copula name the builder cannot see shows up here rather than in a real analysis.
 - **Reusable template.** Swap `ClaytonCopula` for any other copula, or the Normal marginals for skewed or bounded ones, and nothing else in the workflow changes. See [Copula Distributions](../model-building/copulas.md) for copulas as outcome distributions.
 
 ## Where to go next

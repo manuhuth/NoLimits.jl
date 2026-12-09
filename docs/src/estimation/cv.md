@@ -52,6 +52,8 @@ res_cv = fit_cv(cv, NoLimits.Laplace())
 All keyword arguments accepted by [`fit_model`](@ref) are forwarded to the per-fold fits. CV-specific options are passed as additional keywords:
 
 ```julia
+using SciMLBase: EnsembleSerial
+
 res_cv = fit_cv(cv, NoLimits.Laplace();
     seen_re_mode   = :ebe,       # or :conditional
     unseen_re_mode = :mean,      # or :montecarlo

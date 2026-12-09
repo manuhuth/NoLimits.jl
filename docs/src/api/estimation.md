@@ -72,7 +72,10 @@ get_notes
 get_chain
 get_observed
 get_sampler
+get_n_samples
+get_closed_form_mstep_used
 get_random_effects
+get_random_effect_distribution
 get_re_covariate_usage
 get_loglikelihood
 ```
@@ -126,6 +129,7 @@ get_marginal_likelihood
 get_loglikelihood_quadrature
 compute_shrinkage
 compare_parameters
+ParameterComparison
 MCIntegrator
 get_laplace_random_effects
 ```

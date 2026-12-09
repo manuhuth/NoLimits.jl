@@ -128,7 +128,7 @@ res = fit_model(dm, NoLimits.GHQuadrature())
 ```julia
 NoLimits.GHQuadrature(;
     level = :auto,
-    optimizer = OptimizationOptimJL.LBFGS(linesearch=LineSearches.BackTracking(maxstep=1.0)),
+    optimizer = OptimizationOptimJL.LBFGS(m=20, linesearch=LineSearches.BackTracking(maxstep=1.0)),
     optim_kwargs = nothing,   # reltol = 1e-12 for an Optim.jl optimizer
     adtype = Optimization.AutoForwardDiff(),
     inner_optimizer = NoLimits.NewtonInner(x_abstol=1e-10),   # EB modes

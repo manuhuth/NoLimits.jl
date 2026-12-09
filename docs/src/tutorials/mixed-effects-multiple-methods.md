@@ -347,14 +347,14 @@ objectives
 
 The values differ by construction:
 
-- **Laplace** reports the minimized Laplace-approximated marginal likelihood (lower is better).
-- **MCEM** and **SAEM** report the EM auxiliary quantity `Q`, a log-likelihood lower bound (higher is better).
+- **Laplace** reports the minimized negative Laplace-approximated marginal log-likelihood (lower is better).
+- **MCEM** and **SAEM** report the final estimate of the EM auxiliary quantity `Q`, the expected complete-data log-likelihood that the M-step maximizes.
 
-So raw values are not comparable across method families, though within one family they are - e.g. across starting points or model variants.
+So raw values are not comparable across method families. Laplace values are comparable within the family, e.g. across starting points or model variants; the `Q` values of MCEM and SAEM are not comparable across estimates.
 
 ## Step 6: Compare Parameter Estimates Side by Side
 
-Parameter estimates *are* comparable across methods, and `compare_parameters` lines them up by name on a common scale (`:natural` by default); parameters absent from a model show as `-`. For Laplace/MCEM/SAEM the value is the point estimate at the optimum; for MCMC it is the posterior median (per component, post-warmup), which aligns directly with those point estimates.
+Parameter estimates *are* comparable across methods, and `compare_parameters` lines them up by name on a common scale (`:natural` by default); parameters absent from a model show as `-`. For Laplace/MCEM/SAEM the value is the point estimate at the optimum; for MCMC it is the posterior mean (per component, post-warmup), which aligns directly with those point estimates.
 
 ```julia
 param_comparison = compare_parameters(

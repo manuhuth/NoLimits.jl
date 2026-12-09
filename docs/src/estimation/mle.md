@@ -59,7 +59,7 @@ using OptimizationOptimJL
 using LineSearches
 
 method = NoLimits.MLE(;
-    optimizer=OptimizationOptimJL.LBFGS(linesearch=LineSearches.BackTracking()),
+    optimizer=OptimizationOptimJL.LBFGS(m=20, linesearch=LineSearches.BackTracking(maxstep=1.0)),
     optim_kwargs=NamedTuple(),
     adtype=Optimization.AutoForwardDiff(),
     lb=nothing,

@@ -1,6 +1,6 @@
 # ODE Model with Dosing (MCEM)
 
-Many longitudinal systems follow ODE dynamics driven by discrete input events - a bolus injection, a nutrient pulse, a stimulus onset. This tutorial builds a two-compartment ODE model (`depot` → `center` → elimination) for the Theophylline concentration-time data, with subject-level random effects on the transfer rate `ka`, elimination rate `cl`, and volume `v`, and fits it with Monte Carlo Expectation-Maximization (MCEM) - well suited to models where random effects enter nonlinearly. The same workflow applies to any compartmental system with discrete inputs, from tracer kinetics to bioprocess engineering.
+Many longitudinal systems follow ODE dynamics driven by discrete input events - a bolus injection, a nutrient pulse, a stimulus onset. This tutorial builds a two-compartment ODE model (`depot` → `center` → elimination) for the Theophylline concentration-time data, with subject-level random effects on the transfer rate `ka`, clearance `cl` (elimination rate `cl / v`), and volume `v`, and fits it with Monte Carlo Expectation-Maximization (MCEM) - well suited to models where random effects enter nonlinearly. The same workflow applies to any compartmental system with discrete inputs, from tracer kinetics to bioprocess engineering.
 
 ## What You Will Learn
 
@@ -93,7 +93,7 @@ first(df, 12)
 
 ## Step 2: Define the ODE Mixed-Effects Model
 
-Each subject has three positive parameters - transfer rate `ka`, elimination rate `cl`, volume `v` - written as exponentials of a population fixed effect plus a subject deviation:
+Each subject has three positive parameters - transfer rate `ka`, clearance `cl` (elimination rate `cl / v`), volume `v` - written as exponentials of a population fixed effect plus a subject deviation:
 
 - `ka = exp(tka + eta[1])`
 - `cl = exp(tcl + eta[2])`
@@ -329,7 +329,7 @@ Per-random-effect summary
 
 ## Step 4: Configure MCEM
 
-MCEM alternates an E-step (sample random effects from their conditional posterior) with an M-step (maximize the expected complete-data log-likelihood); growing the E-step sample count across iterations sharpens the approximation as it converges (see [MCEM](../estimation/mcem.md)). The settings below keep runtime short - production runs would raise `maxiters`, the `sample_schedule` ceiling, and the per-E-step sample count. Here `sample_schedule` grows from 60 by 20 per iteration up to 260, and `EnsembleThreads()` solves the ODE across individuals in parallel.
+MCEM alternates an E-step (sample random effects from their conditional posterior) with an M-step (maximize the expected complete-data log-likelihood); growing the E-step sample count across iterations sharpens the approximation as it converges (see [MCEM](../estimation/mcem.md)). The settings below keep runtime short - production runs would raise `maxiters` and the `sample_schedule` ceiling (the per-E-step sample count; it overrides the `n_samples` in `turing_kwargs`). Here `sample_schedule` grows from 60 by 20 per iteration up to 260, and `EnsembleThreads()` solves the ODE across individuals in parallel.
 
 ```julia
 mcem_method = NoLimits.MCEM(;
@@ -345,7 +345,7 @@ serialization = SciMLBase.EnsembleThreads()
 
 ## Step 5: Fit the Model and Inspect Core Outputs
 
-Running the fit performs the full MCEM loop. The final objective is the marginal log-likelihood approximation at convergence - useful for monitoring, but model adequacy is best judged by the predictive diagnostics below.
+Running the fit performs the full MCEM loop. The final objective is the Monte Carlo estimate of the Q-function (the expected complete-data log-likelihood) at the last iteration, not the marginal log-likelihood - useful for monitoring, but model adequacy is best judged by the predictive diagnostics below.
 
 ```julia
 res_mcem = fit_model(
@@ -470,7 +470,7 @@ p_obs_mcem
 
 ## Step 8: Quantify Parameter Uncertainty
 
-Wald intervals come from the curvature of the log-likelihood at the optimum (see [Wald UQ](../uncertainty-quantification/wald.md)); for MCEM the curvature needs an auxiliary random-effects integration, here via `re_approx=:laplace`. The densities below show the estimation precision on the natural scale.
+Wald intervals come from the curvature of the log-likelihood at the optimum (see [Wald UQ](../uncertainty-quantification/wald.md)); for MCEM the default uses the Louis information stored by the fit, while passing `re_approx=:laplace`, as here, uses the curvature of the Laplace-approximated marginal log-likelihood instead. The densities below show the estimation precision on the natural scale.
 
 ```julia
 uq_mcem = compute_uq(

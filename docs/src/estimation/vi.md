@@ -177,7 +177,7 @@ posterior = get_variational_posterior(res_ms)
 objective = get_objective(res_ms)   # final ELBO of the best run
 ```
 
-The screening phase evaluates the marginal log-likelihood at η = 0 for each candidate before running any VI optimization. The best run is selected by the final ELBO value (`get_objective`). See the [Multistart](multistart.md) page for full details on the two-phase workflow and logging.
+The screening phase evaluates the observation log-likelihood of each candidate (VI models have no random effects) before running any VI optimization. The best run is selected by the final ELBO value (`get_objective`). See the [Multistart](multistart.md) page for full details on the two-phase workflow and logging.
 
 ## Practical Notes
 

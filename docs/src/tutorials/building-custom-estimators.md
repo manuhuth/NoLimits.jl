@@ -577,7 +577,9 @@ Empirical Bayes random effects summary (across RE levels)
 ```
 
 Wald intervals come straight from `compute_uq`; the `uq_family` trait routes it to the
-random-effects Laplace covariance evaluated at the estimate.
+random-effects marginal-likelihood Hessian evaluated at the estimate (by default the FOCEI
+approximation, or Laplace when an outcome distribution has no closed-form Fisher information;
+`re_approx` selects one).
 
 ```julia
 uq = compute_uq(res; method=:wald, pseudo_inverse=true)

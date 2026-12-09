@@ -201,7 +201,7 @@ An infusion whose stop time (`t + AMT / RATE`) falls after the end of an individ
 
 ## Dynamic Covariates and Interpolation
 
-When using `DynamicCovariate` or `DynamicCovariateVector`, the `DataInterpolations` package must be loaded in the user environment:
+`DynamicCovariate` and `DynamicCovariateVector` default to `LinearInterpolation`. To name an interpolation type explicitly, the `DataInterpolations` package must be loaded in the user environment:
 
 ```julia
 using DataInterpolations

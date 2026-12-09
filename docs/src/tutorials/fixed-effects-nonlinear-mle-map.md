@@ -152,7 +152,7 @@ Helper functions
 
 ## Step 3: Build the DataModel and Configure Estimation
 
-A `DataModel` validates the data against the model and prepares the internal structures for estimation. We also configure the two estimators (500 iterations each).
+A `DataModel` validates the data against the model and prepares the internal structures for estimation. We also configure the two estimators (at most 500 iterations each).
 
 ```julia
 dm = DataModel(model, df; primary_id=:Tree, time_col=:age)
@@ -258,7 +258,7 @@ res_map = fit_model(dm, map_method; serialization=serialization, rng=Random.Xosh
 
 These objectives are negative log-likelihood (MLE) and negative log-posterior (MAP); the extra prior terms make the MAP value not directly comparable to MLE's.
 
-The fit summary reports convergence, the final objective, and standard errors for every parameter with `calculate_se=true`:
+The fit summary reports convergence, the final objective, and the estimate of every parameter with `calculate_se=true`; standard errors come from `compute_uq`:
 
 ```julia
 fit_summary_mle = NoLimits.summarize(res_mle)

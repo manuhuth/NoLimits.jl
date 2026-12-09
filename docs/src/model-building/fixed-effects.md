@@ -248,7 +248,7 @@ model = @Model begin
     end
 
     @formulas begin
-        y ~ Normal(log1p(eta^2), sigma)
+        y ~ Normal(log1p(eta[1]^2), sigma)
     end
 end
 
@@ -269,7 +269,7 @@ model_t = @Model begin
     end
 
     @formulas begin
-        y ~ Normal(log1p(eta^2), sigma)
+        y ~ Normal(log1p(eta[1]^2), sigma)
     end
 end
 ```
