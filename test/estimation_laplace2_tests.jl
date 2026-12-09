@@ -336,10 +336,19 @@ end
     @test ForwardDiff.hessian(gq, x0)[1:3, 1:3] ≈ HF rtol = 1.0e-4
     # no warning for these batches; the mixed batch keeps the exact Hessian, with the warning
     @test_logs NoLimits._ghq_warn_nonsmooth(dm, infos, θ, cc, llc)
-    _, infos_z, cc_z = NoLimits._build_re_batch_infos(dmz, NamedTuple())
+    bz, infz, ccz, _, cache = NoLimits._empirical_bayes_batches(dmz, θ)
+    lz = cache isa AbstractVector ? cache[1] : cache
     @test_logs (:warn, r"GHQuadrature: .* no closed-form Fisher information") NoLimits._ghq_warn_nonsmooth(
-        dmz, infos_z, θ, cc_z, NoLimits.build_ll_cache(dmz; force_saveat = true)
+        dmz, infz, θ, ccz, lz
     )
+    # level 1 is the Laplace approximation, value and gradient, in both kinds of batch (the
+    # same modes on both sides: the side of the exact Hessian at a kink is set by rounding)
+    for (d, b, inf, c, l) in ((dm, bs, infos, cc, llc), (dmz, bz, infz, ccz, lz))
+        q1(x) = sum(i -> NoLimits._ghq_batch_ll(d, inf[i], ComponentArray(x, getaxes(θ)), c, l, 1, b[i]), eachindex(inf))
+        rb = [NoLimits.laplace_marginal_gradient(d, θ, inf[i], b[i]; const_cache = c) for i in eachindex(inf)]
+        @test q1(x0) ≈ sum(first, rb) rtol = 1.0e-10
+        @test ForwardDiff.gradient(q1, x0) ≈ collect(sum(last, rb)) rtol = 1.0e-6
+    end
 end
 
 # Two random effects: the mode of an individual lies on one or two kinks.

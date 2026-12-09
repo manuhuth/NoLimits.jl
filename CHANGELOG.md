@@ -136,8 +136,9 @@ This release changes the plotting API without deprecation paths:
   models change, as do `ghq_marginal` and `objective_and_gradient` with `GHQuadrature`, and
   the warning of #468 is no longer given for them. A batch that also has an outcome family
   without closed-form Fisher information, or a bounded-support random effect, keeps the
-  exact Hessian, and `fit_model` warns. `get_marginal_likelihood` takes the exact Hessian
-  for a batch of the first kind, where it raised an error.
+  exact Hessian, and `fit_model` warns; in a batch of the first kind the gradient now
+  carries the derivative of a mode held on a kink as well, and `get_marginal_likelihood`
+  takes the exact Hessian, where it raised an error.
 - `get_re_indices(dm, i::Int)` looks `i` up as a primary-id value first and as a
   position only otherwise, as `get_individual` does (#488).
 - `simulate_data` uses eager interpolants for lazy Vern solvers on dense solves with

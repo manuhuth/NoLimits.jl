@@ -831,7 +831,7 @@ function build_centered_re_measure(
     T = Float64
     # A nonsmooth outcome has a data Hessian of 0 almost everywhere, one-sided at a mode on a
     # kink: scale by the FOCEI (Fisher-information) curvature where the batch has one
-    # (#468, #665; the GHQ fit lifts the same scale, `_ghq_lift_fisher`).
+    # (#468, #665; the GHQ fit lifts the same scale, `_ghq_lift_nonsmooth`).
     # `H_star`: the exact Hessian at b_star (same θu) when the caller already has it.
     H = if _nonsmooth_class(dm, batch_info, θu, b_star, const_cache, ll_cache) == 1
         -Matrix{Float64}(

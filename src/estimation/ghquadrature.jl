@@ -550,10 +550,11 @@ function _ghq_adaptive_measure(
         θ_prior = θu_re, H_star = b_star === nothing ? nothing : H_star
     )
     (mc === nothing || !(eltype(θu_re) <: ForwardDiff.Dual)) && return mc
-    lifted = if _nonsmooth_class(dm, info, θ_val, mc.b_star, const_cache, ll_cache) == 1
-        _ghq_lift_fisher(dm, info, θu_re, mc.b_star, const_cache, ll_cache)
-    else
+    cls = _nonsmooth_class(dm, info, θ_val, mc.b_star, const_cache, ll_cache)
+    lifted = if cls == 0
         _ghq_lift_mode(_LaplaceLogfBatch(dm, info, θu_re, const_cache, ll_cache), mc.b_star, mc.S)
+    else
+        _ghq_lift_nonsmooth(dm, info, θu_re, mc.b_star, const_cache, ll_cache, cls == 1)
     end
     lifted === nothing && return mc
     return CenteredREMeasure(lifted..., mc.re_prior_logf, mc.n_b)
@@ -776,25 +777,27 @@ function _ghq_lifted_rule(x::AbstractVector, negH::AbstractMatrix)
     return convert.(eltype(negH), x), cS.L, -sum(log, diag(L.L))
 end
 
-# `_ghq_lift_mode` for a batch whose rule is scaled by the Fisher-information curvature
-# (#665, `build_centered_re_measure`): that curvature at the lifted mode and the Dual θ. A
-# mode on a kink of the outcome density is not stationary; its partials are those of the
-# mode held on the kinks (`_kink_sensitivity`).
-function _ghq_lift_fisher(
+# `_ghq_lift_mode` for a batch with a nonsmooth outcome (#665). A mode on a kink of the
+# outcome density is not stationary; its partials are those of the mode held on the kinks
+# (`_kink_sensitivity`). The scale is that of `build_centered_re_measure` at the lifted mode
+# and the Dual θ: the Fisher-information curvature (`fisher`), else the exact Hessian.
+function _ghq_lift_nonsmooth(
         dm::DataModel, info::REBatchInfo, θ::ComponentArray, x̂::AbstractVector,
-        const_cache::REConstantsCache, cache::_LLCache
+        const_cache::REConstantsCache, cache::_LLCache, fisher::Bool
     )
+    F = _LaplaceLogfBatch(dm, info, θ, const_cache, cache)
     ks = _kink_active_set(dm, info, θ, x̂, const_cache, cache)[2]
     x = if ks === nothing
         H = _laplace_hessian_b(dm, info, _laplace_floatize(θ), x̂, const_cache, cache, nothing, 1)
         C = cholesky(Symmetric(-H); check = false)
         issuccess(C) || return nothing
-        _ghq_lift_point(_LaplaceLogfBatch(dm, info, θ, const_cache, cache), x̂, inv(C.U))
+        _ghq_lift_point(F, x̂, inv(C.U))
     else
         _ghq_kink_center(dm, info, θ, x̂, const_cache, cache, ks)
     end
     x === nothing && return nothing
-    negH = _focei_negH_batch(dm, info, θ, x, const_cache, cache; interaction = true)
+    negH = fisher ? _focei_negH_batch(dm, info, θ, x, const_cache, cache; interaction = true) :
+        -ForwardDiff.hessian(F, x)
     return _ghq_lifted_rule(x, negH)
 end
 
