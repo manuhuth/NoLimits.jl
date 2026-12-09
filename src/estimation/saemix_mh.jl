@@ -32,6 +32,11 @@ Implements the first three MCMC kernels used by the saemix R package:
   saemix's `domega2[:, nrs2]` adaptation rule for the active block size, adapted as in
   kernel 2.
 
+Random effects that belong to the same individuals (for example several scalar random effects
+grouped by the same column) form one vector, as the individual parameters of a subject in
+saemix: kernel 1 also proposes all of them at once from their priors, and the blocks of
+kernel 3 run across them. Kernel 2 moves one coordinate at a time.
+
 Like `AdaptiveNoLimitsMH()` and unlike Turing samplers (`MH()`, `NUTS()`), `SaemixMH` does
 **not** go through Turing.jl.  It operates directly on the flat b-vector using `_loglikelihood_individual`,
 eliminating interpreter and compilation overhead.
@@ -131,6 +136,17 @@ end
 # State (preserved across SAEM iterations)
 # ---------------------------------------------------------------------------
 
+# Levels carried by the same individuals: the η vector of a subject in saemix. Moves of one
+# level at a time cannot follow a ridge of the conditional density that runs across several
+# random effects, so kernels 1 and 3 also move the block as a whole (#637).
+struct _SaemixMHBlock
+    levels::Vector{Int}               # indices into `levels`
+    coords::Vector{Tuple{Int, Int}}   # (level, coordinate) of each entry
+    domega2::Matrix{Float64}          # RW scales, indexed by (entry, block size)
+    n_adapt::Matrix{Int}
+    plp::Vector{Float64}              # prior log-pdf per level at the proposal
+end
+
 mutable struct _SaemixMHState
     b::Vector{Float64}         # current flat b (all free RE levels)
     b_prop::Vector{Float64}         # preallocated proposal buffer (same length as b)
@@ -140,6 +156,8 @@ mutable struct _SaemixMHState
     domega2::Vector{Matrix{Float64}} # per-level saemix RW scales, indexed by (dim, block_size)
     n_adapt::Vector{Matrix{Int}}    # number of adaptations of each domega2 entry
     ll_scratch::Vector{Float64}     # per-proposal lls for multi-individual levels
+    blocks::Vector{_SaemixMHBlock}  # levels moved jointly (two or more per block)
+    in_block::Vector{Bool}          # per level: member of a block
     n_accept::Int
     n_total::Int
 end
@@ -366,6 +384,23 @@ function _saemixmh_init_domega2(
     return domega2
 end
 
+function _saemixmh_build_blocks(levels::Vector{_SaemixMHLevel}, domega2)
+    groups = Dict{Vector{Int}, Vector{Int}}()
+    order = Vector{Int}[]
+    for (k, lv) in enumerate(levels)
+        g = get!(groups, lv.group_pos) do
+            push!(order, Int[])
+            last(order)
+        end
+        push!(g, k)
+    end
+    return map(filter(g -> length(g) > 1, order)) do g
+        coords = [(k, d) for k in g for d in 1:(levels[k].dim)]
+        scales = repeat([domega2[k][d, 1] for (k, d) in coords], 1, length(coords))
+        _SaemixMHBlock(g, coords, scales, zeros(Int, size(scales)), zeros(length(g)))
+    end
+end
+
 function _saemixmh_init_state(
         dm::DataModel,
         batch_info::REBatchInfo,
@@ -394,9 +429,13 @@ function _saemixmh_init_state(
     # Scratch for multi-individual levels: sized to the largest level group so the
     # accept/reject step never allocates (was one Vector per proposal per step).
     max_group = isempty(levels) ? 0 : maximum(length(lv.group_pos) for lv in levels)
+    blocks = _saemixmh_build_blocks(levels, domega2)
+    in_block = falses(length(levels))
+    foreach(blk -> in_block[blk.levels] .= true, blocks)
     return _SaemixMHState(
         b, similar(b), indiv_ll, level_plp, levels,
-        domega2, [zeros(Int, size(m)) for m in domega2], Vector{Float64}(undef, max_group), 0, 0
+        domega2, [zeros(Int, size(m)) for m in domega2], Vector{Float64}(undef, max_group),
+        blocks, in_block, 0, 0
     )
 end
 
@@ -503,10 +542,15 @@ end
 function _saemixmh_adapt!(
         state::_SaemixMHState, k::Int, coord::Int, col::Int, accept_rate, proba_mcmc, stepsize_rw
     )
-    j = state.n_adapt[k][coord, col] += 1
+    return _saemixmh_adapt!(state.domega2[k], state.n_adapt[k], coord, col, accept_rate, proba_mcmc, stepsize_rw)
+end
+function _saemixmh_adapt!(
+        domega2::Matrix{Float64}, n_adapt::Matrix{Int}, coord::Int, col::Int, accept_rate, proba_mcmc, stepsize_rw
+    )
+    j = n_adapt[coord, col] += 1
     gain = stepsize_rw * min(1.0, 20 / j)^0.7
-    scale = state.domega2[k][coord, col] * (1.0 + gain * (accept_rate - proba_mcmc))
-    state.domega2[k][coord, col] = max(scale, 1.0e-8)
+    scale = domega2[coord, col] * (1.0 + gain * (accept_rate - proba_mcmc))
+    domega2[coord, col] = max(scale, 1.0e-8)
     return
 end
 
@@ -645,6 +689,7 @@ function _saemixmh_kern3!(
     indiv_ll = state.indiv_ll
 
     for (k, lv) in enumerate(state.levels)
+        state.in_block[k] && continue   # moved by _saemixmh_kern3_block!
         d = lv.dim
         nrs2 = _saemixmh_nrs2(d, outer_iter)
         nbc2 = zeros(Int, d)
@@ -736,6 +781,142 @@ function _saemixmh_kern3!(
     return
 end
 
+# ---------------------------------------------------------------------------
+# Kernels 1 and 3 over a block of levels (see _SaemixMHBlock)
+# ---------------------------------------------------------------------------
+
+# Priors of the levels of a block (annealed where `anneal_sds` says so).
+function _saemixmh_block_dists(
+        state::_SaemixMHState, blk::_SaemixMHBlock, dm::DataModel, θ_re::ComponentArray,
+        cache::_LLCache, re_names::Vector{Symbol}, anneal_sds::NamedTuple
+    )
+    dists_builder = create_random_effect_distribution(get_random(get_model(dm)))
+    return map(blk.levels) do k
+        lv = state.levels[k]
+        re = re_names[lv.ri]
+        const_cov = get_const_cov(get_individuals(dm)[lv.rep_ind])
+        dist = getproperty(dists_builder(θ_re, const_cov, cache.model_funs, cache.helpers), re)
+        haskey(anneal_sds, re) ? _saem_apply_anneal_dist(dist, getfield(anneal_sds, re)) : dist
+    end
+end
+
+# Accept or reject `state.b_prop`, which differs from `state.b` in levels of `blk` only. `Δ`
+# holds every term of the log acceptance ratio but the outcome log-likelihoods; `blk.plp` the
+# prior log-pdfs of the proposal.
+function _saemixmh_block_accept!(
+        state::_SaemixMHState, blk::_SaemixMHBlock, dm::DataModel, batch_info::REBatchInfo,
+        θ_re::ComponentArray, const_cache::REConstantsCache, cache::_LLCache, rng::AbstractRNG,
+        Δ::Float64
+    )
+    group_pos = state.levels[first(blk.levels)].group_pos
+    new_ll = state.ll_scratch
+    for (gi, pos) in enumerate(group_pos)
+        i = get_inds(batch_info)[pos]
+        η_ind = _build_eta_ind(dm, i, batch_info, state.b_prop, const_cache, θ_re)
+        new_ll[gi] = _loglikelihood_individual(dm, i, θ_re, η_ind, cache)
+        Δ += new_ll[gi] - state.indiv_ll[pos]
+    end
+    state.n_total += 1
+    log(rand(rng)) < Δ || return false
+    copyto!(state.b, state.b_prop)
+    for (j, k) in enumerate(blk.levels)
+        state.level_plp[k] = blk.plp[j]
+    end
+    for (gi, pos) in enumerate(group_pos)
+        state.indiv_ll[pos] = new_ll[gi]
+    end
+    state.n_accept += 1
+    return true
+end
+
+# Kernel 1 for a block: all its levels are proposed from their priors at once.
+function _saemixmh_kern1_block!(
+        state::_SaemixMHState, dm::DataModel, batch_info::REBatchInfo, θ_re::ComponentArray,
+        const_cache::REConstantsCache, cache::_LLCache, rng::AbstractRNG,
+        re_names::Vector{Symbol}, n_steps::Int, anneal_sds::NamedTuple
+    )
+    n_steps == 0 && return
+    b_prop = state.b_prop
+    for blk in state.blocks
+        dists = _saemixmh_block_dists(state, blk, dm, θ_re, cache, re_names, anneal_sds)
+        for _ in 1:n_steps
+            copyto!(b_prop, state.b)
+            for (j, k) in enumerate(blk.levels)
+                lv = state.levels[k]
+                eta_star = rand(rng, dists[j])
+                if eta_star isa AbstractVector
+                    b_prop[lv.range] .= eta_star
+                else
+                    b_prop[first(lv.range)] = eta_star
+                end
+                blk.plp[j] = logpdf(dists[j], eta_star)
+            end
+            # the proposal is the prior, so only the likelihood ratio remains
+            _saemixmh_block_accept!(state, blk, dm, batch_info, θ_re, const_cache, cache, rng, 0.0)
+        end
+    end
+    return
+end
+
+# Kernel 3 for a block: saemix's block random walk over all entries of its levels.
+function _saemixmh_kern3_block!(
+        state::_SaemixMHState, dm::DataModel, batch_info::REBatchInfo, θ_re::ComponentArray,
+        const_cache::REConstantsCache, cache::_LLCache, rng::AbstractRNG,
+        re_names::Vector{Symbol}, n_steps::Int, outer_iter::Int, proba_mcmc::Float64,
+        stepsize_rw::Float64, anneal_sds::NamedTuple
+    )
+    n_steps == 0 && return
+    b = state.b
+    b_prop = state.b_prop
+    for blk in state.blocks
+        D = length(blk.coords)
+        nrs2 = _saemixmh_nrs2(D, outer_iter)
+        dists = _saemixmh_block_dists(state, blk, dm, θ_re, cache, re_names, anneal_sds)
+        nbc2 = zeros(Int, D)
+        nt2 = zeros(Int, D)
+        VK = vcat(collect(1:D), collect(1:D))
+        for _ in 1:n_steps
+            if nrs2 < D
+                vk = vcat(0, randperm(rng, D - 1)[1:(nrs2 - 1)])
+                nb_iter2 = D
+            else
+                vk = collect(0:(D - 1))
+                nb_iter2 = 1
+            end
+            for k2 in 1:nb_iter2
+                vk2 = VK[k2 .+ vk]
+                copyto!(b_prop, b)
+                Δ = 0.0
+                for c in vk2
+                    k, d = blk.coords[c]
+                    lv = state.levels[k]
+                    z_curr = _amh_bij_forward(lv.re_type, b[lv.range[d]])
+                    z_prop = z_curr + blk.domega2[c, nrs2] * randn(rng)
+                    b_prop[lv.range[d]] = _amh_bij_inverse(lv.re_type, z_prop)
+                    Δ += _amh_bij_log_jac(lv.re_type, z_prop, z_curr)
+                    nt2[c] += 1
+                end
+                for (j, k) in enumerate(blk.levels)
+                    lv = state.levels[k]
+                    blk.plp[j] = lv.is_scalar ? logpdf(dists[j], b_prop[first(lv.range)]) :
+                        logpdf(dists[j], view(b_prop, lv.range))
+                    Δ += blk.plp[j] - state.level_plp[k]
+                end
+                if _saemixmh_block_accept!(state, blk, dm, batch_info, θ_re, const_cache, cache, rng, Δ)
+                    for c in vk2
+                        nbc2[c] += 1
+                    end
+                end
+            end
+        end
+        for c in 1:D
+            nt2[c] == 0 && continue
+            _saemixmh_adapt!(blk.domega2, blk.n_adapt, c, nrs2, nbc2[c] / nt2[c], proba_mcmc, stepsize_rw)
+        end
+    end
+    return
+end
+
 # One sweep: kernels 1, 2 and 3 in turn.
 function _saemixmh_sweep!(
         state, dm::DataModel, info::REBatchInfo, θ_re, const_cache::REConstantsCache,
@@ -746,12 +927,21 @@ function _saemixmh_sweep!(
         state, dm, info, θ_re, const_cache, cache, rng, re_names,
         sampler.n_kern1, anneal_sds
     )
+    _saemixmh_kern1_block!(
+        state, dm, info, θ_re, const_cache, cache, rng, re_names,
+        sampler.n_kern1, anneal_sds
+    )
     _saemixmh_kern2!(
         state, dm, info, θ_re, const_cache, cache, rng, re_names,
         sampler.n_kern2, sampler.proba_mcmc, sampler.stepsize_rw,
         anneal_sds
     )
     _saemixmh_kern3!(
+        state, dm, info, θ_re, const_cache, cache, rng, re_names,
+        sampler.n_kern3, outer_iter, sampler.proba_mcmc,
+        sampler.stepsize_rw, anneal_sds
+    )
+    _saemixmh_kern3_block!(
         state, dm, info, θ_re, const_cache, cache, rng, re_names,
         sampler.n_kern3, outer_iter, sampler.proba_mcmc,
         sampler.stepsize_rw, anneal_sds
