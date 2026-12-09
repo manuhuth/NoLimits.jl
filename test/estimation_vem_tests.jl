@@ -189,6 +189,12 @@ end
     @test collect(get_params(r1; scale = :transformed)) == collect(get_params(r2; scale = :transformed))
     @test get_objective(r1) === get_objective(r2)
     @test collect(get_params(r3; scale = :transformed)) != collect(get_params(r1; scale = :transformed))
+    # at most 3 random effects per batch: the defaults use quadrature nodes and no draws, so
+    # the estimates and the objective are the same for every seed (#644)
+    q1 = fit_model(dm, NoLimits.VEM(); rng = Xoshiro(7))
+    q2 = fit_model(dm, NoLimits.VEM(); rng = Xoshiro(8))
+    @test collect(get_params(q1; scale = :transformed)) == collect(get_params(q2; scale = :transformed))
+    @test get_objective(q1) === get_objective(q2)
 end
 
 @testset "VEM: planar-flow variational family" begin
@@ -683,6 +689,53 @@ end
     @test collect(get_params(rw; scale = :untransformed)) ≈
         collect(get_params(rd; scale = :untransformed)) rtol = 1.0e-2
     @test get_objective(rw) ≈ get_objective(rd) atol = 1.0e-3
+end
+
+@testset "VEM: refinement leaves an RE sd that collapsed in the joint fit (#638)" begin
+    model = @Model begin
+        @fixedEffects begin
+            tasym = RealNumber(log(200.0))
+            txmid = RealNumber(-4.0)
+            tscal = RealNumber(log(3.7))
+            omega_asym = RealNumber(0.2; scale = :log)
+            omega_xmid = RealNumber(1.0; scale = :log)
+            omega_scal = RealNumber(0.3; scale = :log)
+            sigma = RealNumber(1.0; scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @randomEffects begin
+            eta_asym = RandomEffect(Normal(tasym, omega_asym); column = :ID)
+            eta_xmid = RandomEffect(Normal(txmid, omega_xmid); column = :ID)
+            eta_scal = RandomEffect(Normal(tscal, omega_scal); column = :ID)
+        end
+        @formulas begin
+            asym = exp(eta_asym)
+            xmid = eta_xmid
+            scal = exp(eta_scal)
+            f = asym / (1 + exp((xmid - t) / scal))
+            DV ~ Normal(f, sigma)
+        end
+    end
+    rng = Xoshiro(8)
+    df = DataFrame(ID = String[], t = Float64[], DV = Float64[])
+    for i in 1:12
+        asym, xmid, scal = exp(5.637 + 0.0484 * randn(rng)), -1.357 + 0.05 * randn(rng), exp(2.404 + 0.2515 * randn(rng))
+        for t in (-1.0, -0.7479, -0.463, -0.1643, -0.0027, 0.2466, 0.5562, 0.7781, 0.9945)
+            push!(df, (string(i), t, round(asym / (1 + exp((xmid - t) / scal)) + 0.666 * randn(rng); digits = 1)))
+        end
+    end
+    r = fit_model(DataModel(model, df; primary_id = :ID, time_col = :t), NoLimits.VEM(); rng = Xoshiro(1))
+    θ = NoLimits.get_params(r; scale = :untransformed)
+    # the joint fit ends at omega_scal ≈ 0.005 and the first refinement stays there (objective
+    # 174.95); the restart with that sd back at its start reaches 163.05
+    @test get_objective(r) < 164.0
+    @test θ.omega_scal > 0.1
+    # omega_asym ≈ 3e-5 is a collapsed sd at the optimum: the descent check must not read the
+    # rule's rounding range below it as a decrease
+    @test θ.omega_asym < 1.0e-3
+    @test get_converged(r)
 end
 
 @testset "VEM: Normal RE sd from a tiny start does not collapse (#430)" begin
