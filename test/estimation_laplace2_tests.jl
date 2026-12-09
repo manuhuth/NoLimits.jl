@@ -953,6 +953,29 @@ end
         @test_throws ErrorException NewtonInner(curvature = :fisher)
     end
 
+    @testset "a step at the noise floor of log f ends the solve (#641)" begin
+        # A gradient error of 1e-6 that jumps with b, as from an adaptive ODE solve: the
+        # gradient test (1e-8) cannot pass and no step gains a visible amount of log f.
+        calls = Ref(0)
+        f = b -> begin
+            calls[] += 1
+            δ = 1.0e-6 * sin(1.0e9 * NoLimits._primal(b[1]))
+            -0.5 * (3 * (b[1] - 0.4)^2 + (b[2] + 0.2)^2) + δ * (b[1] - 0.4)
+        end
+        b0 = [0.39, -0.19]
+        rc = ForwardDiff.DiffResults.HessianResult(b0)
+        cfg = ForwardDiff.HessianConfig(f, rc, b0)
+        sol = NoLimits._newton_exact_loop(f, copy(b0), rc, cfg, NewtonInner(x_abstol = 1.0e-10), nothing)
+        @test sol.converged
+        @test sol.u ≈ [0.4, -0.2] atol = 1.0e-5
+        @test sol.g_norm < 1.0e-5
+        @test calls[] <= 4
+        # an indefinite Hessian (jittered step) is not the noise floor
+        @test !NoLimits._newton_flat_step(1.0, 1.0, 1.0e-3, 1.0e-8, 1.0e-6)
+        @test NoLimits._newton_flat_step(1.0, 1.0, 1.0e-3, 1.0e-8, 0.0)
+        @test !NoLimits._newton_flat_step(1.0 + 1.0e-6, 1.0, 1.0e-3, 1.0e-8, 0.0)
+    end
+
     @testset "trust-region globalization" begin
         llc = NoLimits.build_ll_cache(dm; force_saveat = true)
         _, binfos, ccache = NoLimits._build_re_batch_infos(dm, NamedTuple())

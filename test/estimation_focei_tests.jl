@@ -590,6 +590,22 @@ end
     @test NL._focei_obs_values_batch(dm, info, llc) === ys
     @test ys == NL._focei_obs_values_batch(dm, info)
     @test any(k -> k isa Tuple && first(k) === :phi_jac, keys(llc.focei_memo))
+
+    # #641: FOCE evaluates the model at the prior mean once per θ-context, same values
+    llf = NL._with_foce(llc, true)
+    tctx = NL._build_theta_ctx(dm, info, θu, llf)
+    lf(bb, tc) = NL._laplace_logf_batch(dm, info, θu, bb, const_cache, llf; tctx = tc)
+    ref = [lf([0.3], nothing), lf([-0.2], nothing)]
+    _FOCEI_N_F64[] = 0
+    @test [lf([0.3], tctx), lf([-0.2], tctx)] == ref
+    @test _FOCEI_N_F64[] == 9   # 3 rows at each b and, once, at the prior mean
+    foce_step(tc) = NL._focei_grad_negH_batch(dm, info, θu, [-0.2], const_cache, llf; interaction = false, tctx = tc)
+    @test foce_step(tctx) == foce_step(nothing)
+    # a context of another θ does not serve the memo
+    θ2 = copy(θu)
+    θ2.a += 0.5
+    @test NL._laplace_logf_batch(dm, info, θ2, [0.3], const_cache, llf; tctx = tctx) ==
+        NL._laplace_logf_batch(dm, info, θ2, [0.3], const_cache, llf)
 end
 
 @testset "FOCEI closed-form scores match AD of logpdf" begin

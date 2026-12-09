@@ -844,7 +844,10 @@ function _focei_dists_jacobian(
     # (one model evaluation, #529). An adaptive ODE solve under duals takes the partials into
     # its error norm, so there its primal is not the Float64 solution: a separate pass.
     ode = get_de(get_model(dm)) !== nothing
-    dists_b = ode ? _focei_obs_dists_batch(dm, batch_info, θ_re, b, const_cache, cache) : nothing
+    dists_b = ode ? _foce_b_dists(
+            _foce_memo(tctx, dm, batch_info, θ_re, const_cache), dm, batch_info, θ_re, b,
+            const_cache, cache
+        ) : nothing
     ode && isempty(dists_b) && return (dists_b, nothing)
     Φ = _FOCEIPhi(dm, batch_info, θ_re, const_cache, cache)
     cfg = _focei_cfg!(() -> _phi_jac_cfg(Φ, b), cache, :phi_jac, Φ, b)
@@ -876,6 +879,34 @@ function _focei_dists_jacobian(
     return (dists, J)
 end
 
+# The FOCE memo of `tctx` for (dm, batch, constants), or nothing: only for a context built
+# from this Float64 θ (under a dual θ the distributions at m(θ) carry its partials).
+function _foce_memo(tctx, dm::DataModel, batch_info::REBatchInfo, θ_re, const_cache::REConstantsCache)
+    (tctx === nothing || tctx.θ_re !== θ_re || eltype(θ_re) !== Float64) && return nothing
+    memo = tctx.foce
+    k = memo.key
+    if !(k isa Tuple && k[1] === dm && k[2] === batch_info && k[3] === const_cache)
+        memo.key = (dm, batch_info, const_cache)
+        memo.mean_dists = nothing
+        memo.b_dists = nothing
+    end
+    return memo
+end
+
+# `_focei_obs_dists_batch` at a Float64 b, kept in the memo for the next call at the same b.
+function _foce_b_dists(
+        memo, dm::DataModel, batch_info::REBatchInfo, θ_re, b, const_cache::REConstantsCache,
+        cache::_LLCache
+    )
+    (memo === nothing || !(b isa Vector{Float64})) &&
+        return _focei_obs_dists_batch(dm, batch_info, θ_re, b, const_cache, cache)
+    memo.b_dists !== nothing && memo.b == b && return memo.b_dists
+    dists = _focei_obs_dists_batch(dm, batch_info, θ_re, b, const_cache, cache)
+    memo.b = copy(b)
+    memo.b_dists = dists
+    return dists
+end
+
 # FOCE outcome distributions: location parameters from `dists_b` (at b), dispersion
 # parameters from the distributions at the random-effects prior mean m(θ). `nothing` when
 # the model fails to evaluate at m(θ).
@@ -884,11 +915,16 @@ function _foce_mixed_dists(
         cache::_LLCache, tctx, own = nothing, shared_means = nothing
     )
     any(d -> !isempty(_focei_dispersion_indices(d)), dists_b) || return dists_b
-    m_b = _focei_prior_mean_b(
-        dm, batch_info, θ_re, const_cache, cache; tctx = _focei_ctx_for(tctx, θ_re),
-        own = own, shared_means = shared_means
-    )
-    dists_m = _focei_obs_dists_batch(dm, batch_info, θ_re, m_b, const_cache, cache)
+    memo = _foce_memo(tctx, dm, batch_info, θ_re, const_cache)
+    dists_m = memo === nothing ? nothing : memo.mean_dists
+    if dists_m === nothing
+        m_b = _focei_prior_mean_b(
+            dm, batch_info, θ_re, const_cache, cache; tctx = _focei_ctx_for(tctx, θ_re),
+            own = own, shared_means = shared_means
+        )
+        dists_m = _focei_obs_dists_batch(dm, batch_info, θ_re, m_b, const_cache, cache)
+        memo === nothing || (memo.mean_dists = dists_m)
+    end
     length(dists_m) == length(dists_b) || return nothing
     return _focei_narrow(Any[_foce_mix(d, m) for (d, m) in zip(dists_b, dists_m)])
 end
@@ -909,7 +945,10 @@ function _foce_data_logf(
     ) where {T}
     ys = _focei_obs_values_batch(dm, batch_info, cache)
     isempty(ys) && return zero(T)
-    dists_b = _focei_obs_dists_batch(dm, batch_info, θ_re, b, const_cache, cache)
+    dists_b = _foce_b_dists(
+        _foce_memo(tctx, dm, batch_info, θ_re, const_cache), dm, batch_info, θ_re, b,
+        const_cache, cache
+    )
     length(dists_b) == length(ys) || return T(-Inf)
     dists = _foce_mixed_dists(dists_b, dm, batch_info, θ_re, const_cache, cache, tctx)
     dists === nothing && return T(-Inf)

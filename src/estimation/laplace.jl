@@ -1047,6 +1047,17 @@ end
     return Expr(:block, Expr(:meta, :inline), ex)
 end
 
+# FOCE at a Float64 θ (#641): the outcome distributions at the prior mean m(θ), which no b
+# changes, and those at the last Float64 b evaluated (the accepted trial of a Newton step
+# is the point of its next Jacobian pass). `key`: the (dm, batch, constants) they belong to.
+mutable struct _FOCEMemo
+    key::Any
+    mean_dists::Any   # nothing: not evaluated
+    b::Vector{Float64}
+    b_dists::Any      # nothing: not evaluated
+end
+_FOCEMemo() = _FOCEMemo(nothing, nothing, Float64[], nothing)
+
 # θ-only work shared across the many b-evaluations of one batch at a fixed θ:
 # the symmetrized parameter vector and the per-(RE, free-level) distribution
 # NamedTuples (full builder outputs, so `_logpdf_re_static` keeps its static
@@ -1061,7 +1072,9 @@ struct BatchThetaContext{TH, D, L}
     θ_re::TH
     dists::D          # Vector (per RE) of Vector (per free level) of builder NamedTuples
     prior_hess::L     # nothing, or cached Λ (all-Gaussian REs only)
+    foce::_FOCEMemo   # FOCE outcome distributions that stay valid at this θ (focei.jl)
 end
+BatchThetaContext(θ_re, dists, prior_hess) = BatchThetaContext(θ_re, dists, prior_hess, _FOCEMemo())
 const _LaplaceThetaCtx = BatchThetaContext
 
 function build_batch_theta_context(
@@ -1132,7 +1145,7 @@ function _ctx_with_prior_hess(
     lp = _FOCEIPriorLogf(dm, batch_info, tctx.θ_re, const_cache, cache, tctx)
     cfg = _focei_cfg!(() -> _prior_hess_cfg(lp, b), cache, :prior_hess, lp, b)
     Λ = -ForwardDiff.hessian(lp, b, cfg, Val(false))
-    return _LaplaceThetaCtx(tctx.θ_re, tctx.dists, Λ)
+    return _LaplaceThetaCtx(tctx.θ_re, tctx.dists, Λ, tctx.foce)
 end
 
 # Exception-safe variant of `_build_theta_ctx`: a degenerate θ falls back to
@@ -1526,6 +1539,17 @@ struct _NewtonSol{U, H}
 end
 _NewtonSol(u, logf, g_norm, converged) = _NewtonSol(u, logf, g_norm, converged, nothing)
 
+# Resolution of log f in the Newton line search: a change below it is not told from the
+# noise of the model evaluation (an adaptive ODE solve; rounding otherwise).
+@inline _newton_ftol(fval) = 1.0e-8 * (1 + abs(fval))
+
+# A Newton step in a concave region (-H factorized without jitter, `jit == 0`) that changes
+# log f by at most `ftol` and fails the sufficient-decrease test: the solve is at the
+# noise floor of log f (#641). A shorter step gains less, so halving it only spends model
+# evaluations until `x_abstol` or `alpha_min` ends the solve at the same point.
+@inline _newton_flat_step(f_try, fval, αslope, ftol, jit) = iszero(jit) && isfinite(f_try) &&
+    abs(f_try - fval) <= ftol && f_try < fval + 1.0e-4 * αslope
+
 # Damped Newton ascent on b ↦ logf(b) at fixed (Float64) θ. Direction
 # Δ = (-H + λI)⁻¹ g via the adaptive-jitter Cholesky (λ escalation doubles as
 # Levenberg-style globalization away from the mode), Armijo backtracking on
@@ -1589,7 +1613,7 @@ function _newton_inner_loop(
                 ctx = "newton_inner", tctx = tctx
             )
         )
-        chol, _ = _laplace_cholesky_negH(
+        chol, jit = _laplace_cholesky_negH(
             H; jitter = 1.0e-6, max_tries = 8, growth = 10.0,
             adaptive = true, scale_factor = 1.0e-6
         )
@@ -1601,11 +1625,14 @@ function _newton_inner_loop(
         α = 1.0
         accepted = false
         Δmax = maximum(abs, Δ)
+        ftol = _newton_ftol(fval)
         while α >= newton.alpha_min
             # step below the tolerance: b is at the mode up to x_abstol
             α * Δmax <= newton.x_abstol && return _NewtonSol(b, Float64(fval), gn, true, H)
             @. b_try = b + α * Δ
             f_try = f(b_try)
+            _newton_flat_step(f_try, fval, α * slope, ftol, jit) &&
+                return _NewtonSol(b, Float64(fval), gn, true, H)
             if isfinite(f_try) && f_try >= fval + 1.0e-4 * α * slope
                 b, b_try = b_try, b
                 fval = f_try
@@ -1676,7 +1703,7 @@ function _newton_exact_loop(
         gn = maximum(abs, g)
         isfinite(gn) || return _NewtonSol(b, fval, Inf, false)
         gn <= newton.g_abstol && return _NewtonSol(b, fval, gn, true, copy(H))
-        chol, _ = _laplace_cholesky_negH(
+        chol, jit = _laplace_cholesky_negH(
             H; jitter = 1.0e-6, max_tries = 8, growth = 10.0,
             adaptive = true, scale_factor = 1.0e-6
         )
@@ -1687,6 +1714,11 @@ function _newton_exact_loop(
         α = 1.0
         accepted = false
         Δmax = maximum(abs, Δ)
+        ftol = _newton_ftol(fval)
+        # `fval` is the primal of a nested-dual pass. An adaptive ODE solve steps
+        # differently under duals, so halved steps (plain evaluations) are compared with a
+        # plain evaluation at b.
+        f_ref = fval
         while α >= newton.alpha_min
             # step below the tolerance: b is at the mode up to x_abstol
             α * Δmax <= newton.x_abstol && return _NewtonSol(b, fval, gn, true, copy(H))
@@ -1697,28 +1729,37 @@ function _newton_exact_loop(
             else
                 f_try = f(b_try)
             end
-            # A full step that lands where the gradient test passes is the mode even when
-            # the sufficient-decrease test fails by solver noise in log f (else the step
-            # would be halved down to x_abstol, one model solve per halving).
-            if α == 1.0 && isfinite(f_try) &&
-                    f_try >= fval - 1.0e-8 * (1 + abs(fval)) &&
-                    maximum(abs, ForwardDiff.DiffResults.gradient(rt)) <= newton.g_abstol
-                return _NewtonSol(
-                    b_try, f_try, maximum(abs, ForwardDiff.DiffResults.gradient(rt)), true,
-                    copy(ForwardDiff.DiffResults.hessian(rt))
-                )
+            if α == 1.0 && isfinite(f_try) && f_try >= fval - ftol
+                gn_try = maximum(abs, ForwardDiff.DiffResults.gradient(rt))
+                # A full step that lands where the gradient test passes is the mode even
+                # when the sufficient-decrease test fails by solver noise in log f.
+                # Noise floor (#641): log f unchanged within `ftol` in a concave region.
+                # The end with the smaller gradient is the mode when the gradient did not
+                # fall or the sufficient-decrease test fails; else the step is taken.
+                flat = iszero(jit) && f_try <= fval + ftol
+                flat && gn_try >= gn && gn_try > newton.g_abstol &&
+                    return _NewtonSol(b, fval, gn, true, copy(H))
+                if gn_try <= newton.g_abstol || (flat && f_try < fval + 1.0e-4 * slope)
+                    return _NewtonSol(
+                        b_try, f_try, gn_try, true, copy(ForwardDiff.DiffResults.hessian(rt))
+                    )
+                end
             end
-            if isfinite(f_try) && f_try >= fval + 1.0e-4 * α * slope
+            α < 1.0 && _newton_flat_step(f_try, f_ref, α * slope, ftol, jit) &&
+                return _NewtonSol(b, fval, gn, true, copy(H))
+            if isfinite(f_try) && f_try >= f_ref + 1.0e-4 * α * slope
                 b, b_try = b_try, b
                 if α == 1.0
                     rc, rt = rt, rc
+                    fval = f_try
                 else
                     rc = ForwardDiff.hessian!(rc, f, b, cfg, Val(false))
+                    fval = Float64(ForwardDiff.DiffResults.value(rc))
                 end
-                fval = f_try
                 accepted = true
                 break
             end
+            α == 1.0 && (f_ref = f(b))
             α /= 2
         end
         accepted || return _NewtonSol(b, fval, gn, false)
