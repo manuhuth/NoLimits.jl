@@ -350,9 +350,13 @@ end
 Compile a block of fixed-effect parameter declarations into a [`FixedEffects`](@ref) struct.
 
 Each statement must be an assignment `name = constructor(...)` where the right-hand side
-is one of the parameter block constructors: [`RealNumber`](@ref), [`RealVector`](@ref),
-[`RealPSDMatrix`](@ref), [`RealDiagonalMatrix`](@ref), [`NNParameters`](@ref),
+is a parameter block constructor: [`RealNumber`](@ref), [`RealVector`](@ref),
+[`RealPSDMatrix`](@ref), [`RealLiePSDMatrix`](@ref), [`RealDiagonalMatrix`](@ref),
+[`ProbabilityVector`](@ref), [`DiscreteTransitionMatrix`](@ref),
+[`ContinuousTransitionMatrix`](@ref), [`NNParameters`](@ref), [`FFNNParameters`](@ref),
 [`SoftTreeParameters`](@ref), [`SplineParameters`](@ref), or [`NPFParameter`](@ref).
+The macro also accepts any other call whose function name starts with an uppercase letter
+(for example a user-defined parameter block type).
 
 The LHS symbol becomes the parameter name and is automatically injected as the `name`
 keyword argument into each constructor.

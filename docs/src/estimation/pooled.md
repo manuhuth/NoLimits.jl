@@ -129,7 +129,7 @@ using OptimizationOptimJL
 using LineSearches
 
 method = NoLimits.Pooled(;
-    optimizer=OptimizationOptimJL.LBFGS(linesearch=LineSearches.BackTracking()),
+    optimizer=OptimizationOptimJL.LBFGS(linesearch=LineSearches.BackTracking(maxstep=1.0)),
     optim_kwargs=NamedTuple(),
     adtype=Optimization.AutoForwardDiff(),
     force_free=Symbol[],        # parameters to exempt from auto-freezing
@@ -140,6 +140,7 @@ method = NoLimits.Pooled(;
     lb=nothing,
     ub=nothing,
     ignore_model_bounds=false,
+    precondition=true,          # optimize a scaled offset from the start
 )
 ```
 
@@ -152,6 +153,7 @@ method = NoLimits.Pooled(;
 | `n_probes` | `3` | Number of probe points (start + jittered) for the transformed-scale sensitivity analysis. |
 | `mc_draws` | `256` | Fixed base draws for the Monte-Carlo plug-in mean of normalizing-flow random effects. |
 | `lb`, `ub`, `ignore_model_bounds` | `nothing`, `nothing`, `false` | Optional transformed-scale bounds for free fixed effects; `ignore_model_bounds` disables model-declared bounds. |
+| `precondition` | `true` | Optimize the scaled offset `z` with `θ_transformed = θ0 + s .* z` instead of the transformed vector; `s` is 1 for log/logit coordinates and `max(abs(θ0), 1)` for `:identity` coordinates. `false` optimizes the transformed vector directly. |
 
 ## MAP Regularization: `PooledMap`
 
@@ -212,6 +214,14 @@ failing pre-fit warns and falls back to the unmodified start.
 
 Wald confidence intervals for the free (non-frozen) parameters are available through
 [`compute_uq`](@ref); see [Uncertainty Quantification](../uncertainty-quantification/index.md).
+
+With the default `vcov = :hessian` the covariance is the inverse Hessian of the plug-in
+objective, which treats all observations as independent given the fixed effects. It does not
+account for the variation between individuals, so these intervals are generally not valid
+for the population parameters and are typically too narrow. `vcov = :sandwich` uses the
+scores of the individuals and accounts for the correlation of the observations within an
+individual. Both refer to the plug-in estimator, which for a model that is nonlinear in the
+random effects is in general a biased estimator of the population parameters.
 
 ## Where to go next
 

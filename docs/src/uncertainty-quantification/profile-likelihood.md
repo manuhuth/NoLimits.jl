@@ -74,7 +74,7 @@ The profile backend accepts the same fit-context overrides available in other UQ
 - `serialization`
 - `rng`
 
-When not provided, stored values from the original fit are reused.
+When not provided, stored values from the original fit are reused, except `rng`, which defaults to `Xoshiro(42)`.
 
 ## Parameter Inclusion Rules
 

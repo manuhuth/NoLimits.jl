@@ -9,6 +9,9 @@ Overview
   outcomes                   : 1
   covariates (declared)      : 2
   random effects             : 4
+ODE states
+  states            : depot, center
+  flat elements (2) : depot, center
 
 Covariate classes
   varying  : 1
@@ -51,17 +54,20 @@ Outcome descriptive statistics (observation rows)
   ------------------------------------------------------------------------------------------------------------------
   y            132        4.9605        2.8564        0.0000        2.8775        5.2750        7.1400       11.4000
 
+Outcome coverage (observation rows)
+  y : observed 132, missing 0, unit row
+
 Declared covariates
   name  kind               columns
   ---------------------------------------------
   t     Covariate          t
   d     ConstantCovariate  d
 
-Covariate descriptive statistics (observation rows)
+Covariate descriptive statistics (observation rows; constant covariates per individual)
   Variable       n          mean            sd           min           q25        median           q75           max
   ------------------------------------------------------------------------------------------------------------------
   t.t          132        5.8946        6.8997        0.0000        0.5950        3.5300        9.0000       24.6500
-  d.d          132      315.4398       14.3601      267.8400      319.3650      319.8400      319.9940      320.6500
+  d.d           12      315.4398       14.3601      267.8400      319.3650      319.8400      319.9940      320.6500
 
 Per-random-effect summary
   random effect  group  dist        levels  rows/level min        median           max

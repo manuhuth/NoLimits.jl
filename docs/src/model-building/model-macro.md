@@ -164,7 +164,9 @@ declaration:
 
 - An entry whose name matches one already in the base block **replaces** it, keeping its
   original position.
-- A new name is **appended** to the end of the block.
+- A new name is **appended** to the end of the block. In `@formulas` and
+  `@preDifferentialEquation`, a new name that a replacing assignment written after it in
+  the override uses is instead placed just before the first such entry.
 - Assigning a name to `nothing` (e.g. `sigma_k = nothing`) **removes** it from the block.
 
 A block you do not mention at all is inherited verbatim. The merged result is rebuilt
@@ -201,7 +203,7 @@ model_gauss = @Model begin
 end
 ```
 
-the flow variant changes only three blocks - `@covariates`, `@fixedEffects` keeps all
+the flow variant changes only three blocks - `@fixedEffects` keeps all
 parameters except `sigma_k` (removed) and adds `psi`, `eta_k` becomes a flow while `eta_L`
 is inherited, and the `length` formula switches `eta_k` to `eta_k[1]`:
 

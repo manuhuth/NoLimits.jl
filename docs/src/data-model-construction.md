@@ -123,7 +123,7 @@ dm = DataModel(model, df; primary_id=:ID, time_col=:t)
 For models where external inputs (e.g., doses, stimuli, or resets) modify the ODE state during integration, use the `evid_col` argument to activate event parsing. The supported event types are:
 
 - `EVID = 0`: observation row (the default for ordinary measurement rows; the likelihood and the validation of varying covariates operate on these, see the validation rules below).
-- `EVID = 1`: input event (instantaneous bolus if `RATE = 0`, or constant-rate infusion if `RATE > 0`).
+- `EVID = 1`: input event (instantaneous bolus if `RATE = 0`, or constant-rate infusion if `RATE ≠ 0`). An infusion lasts `AMT / RATE`, so `RATE` must have the sign of `AMT`: a negative `RATE` with a negative `AMT` is a constant-rate removal. `RATE ≠ 0` with `AMT = 0` is rejected.
 - `EVID = 2`: reset event (sets the specified compartment to the `AMT` value). This differs from NONMEM, where `EVID = 2` is an "other-type" record without a state change and resets are `EVID = 3`/`4`; recode such rows before use. `EVID = 3`, `EVID = 4` and NONMEM's modelled rate or duration (`RATE = -1`/`-2`) are not supported.
 
 ```julia
@@ -185,7 +185,7 @@ dm = DataModel(
 
 The `CMT` column can contain either integer indices or state names (`String`/`Symbol`), but the format must be consistent within the DataFrame.
 
-With vector-valued states (see [Vector-Valued States](model-building/differential-equation.md#Vector-Valued-States)) a compartment is one element of a state and must be given by name: a scalar state by its name (`"depot"`), an element of a vector state by `"x[k]"` (`"transit[1]"`). Integer `CMT` values are rejected for such models, because the position of a compartment in the flat state vector depends on the lengths of the vector states; names keep a dataset valid when a length changes. Naming a whole vector state (`"transit"`) is also an error, since it does not identify one compartment. Models with only scalar states accept integer `CMT` as before. Boluses (`RATE = 0`), infusions (`RATE > 0`) and resets (`EVID = 2`) all use this addressing; `summarize(dm)` lists the compartment names.
+With vector-valued states (see [Vector-Valued States](model-building/differential-equation.md#Vector-Valued-States)) a compartment is one element of a state and must be given by name: a scalar state by its name (`"depot"`), an element of a vector state by `"x[k]"` (`"transit[1]"`). Integer `CMT` values are rejected for such models, because the position of a compartment in the flat state vector depends on the lengths of the vector states; names keep a dataset valid when a length changes. Naming a whole vector state (`"transit"`) is also an error, since it does not identify one compartment. Models with only scalar states accept integer `CMT` as before. Boluses (`RATE = 0`), infusions (`RATE ≠ 0`) and resets (`EVID = 2`) all use this addressing; `summarize(dm)` lists the compartment names.
 
 ### Event Timing Conventions
 
@@ -201,7 +201,7 @@ An infusion whose stop time (`t + AMT / RATE`) falls after the end of an individ
 
 ## Dynamic Covariates and Interpolation
 
-When using `DynamicCovariate` or `DynamicCovariateVector`, the `DataInterpolations` package must be loaded in the user environment:
+`DynamicCovariate` and `DynamicCovariateVector` default to `LinearInterpolation`. To name an interpolation type explicitly, the `DataInterpolations` package must be loaded in the user environment:
 
 ```julia
 using DataInterpolations
@@ -267,7 +267,7 @@ ensures coarsed-state likelihoods are used only when explicitly requested.
 \sum_b w_b \, \ln p(y_b \mid \theta),
 ```
 
-where `b` runs over the batches of individuals that share random-effect levels (for independent individuals a batch is one individual). The column must be constant within each individual, finite and nonnegative, with at least one positive value, and equal for all individuals in a batch. Weights are not normalized. An integer weight `k` gives the same objective as `k` copies of the individual. `get_weights(dm)` returns the per-individual weights, or `nothing` without a weight column.
+where `b` runs over the batches of individuals that share random-effect levels (for independent individuals a batch is one individual). The column must be constant within each individual, finite and nonnegative, with at least one positive value, and equal for all individuals in a batch. Weights are not normalized. An integer weight `k` gives the same objective, and therefore the same estimates, as `k` copies of the individual. The sandwich covariance of `compute_uq` (see below) does not share this property: a batch of weight `k` enters its meat once with factor `k²`, whereas `k` copies enter it `k` times with factor 1. If all weights equal `k`, the sandwich standard errors equal those of the unweighted fit (`vcov = :sandwich`) and are larger by the factor `sqrt(k)` than those of a fit to `k` copies of the data. `get_weights(dm)` returns the per-individual weights, or `nothing` without a weight column.
 
 How the methods use the weights:
 

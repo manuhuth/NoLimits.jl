@@ -142,8 +142,8 @@ Function names and return types are unchanged; the following changes can affect
 existing code:
 
 - `AlgebraOfGraphics` must be loaded next to a Makie backend
-  (`using CairoMakie, AlgebraOfGraphics`), otherwise the `plot_*` functions are not
-  defined.
+  (`using CairoMakie, AlgebraOfGraphics`), otherwise the `plot_*` functions have no
+  methods.
 - Each figure has one legend below the panels instead of one `axislegend` per panel.
 - Shared axes are linked and inner tick labels and axis labels are hidden.
 - Panel titles of faceted figures are `Makie.Label`s in `fig.content`, not `ax.title`.

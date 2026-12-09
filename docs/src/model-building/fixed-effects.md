@@ -22,10 +22,10 @@ The following rules are enforced at macro-expansion time:
 - The block must use `begin ... end` syntax.
 - Only assignment statements are permitted.
 - The left-hand side of each assignment must be a single symbol.
-- The right-hand side must be one of the supported parameter constructor calls listed below.
+- The right-hand side must be a call whose function name starts with an uppercase letter, possibly module-qualified (`NoLimits.RealNumber(...)`). The macro checks only this, so that user-defined parameter-block types are accepted; the built-in constructors are listed below.
 - An empty block is valid and produces an empty fixed-effects object.
 
-For standard-error eligibility, `RealNumber`, `RealVector`, `ProbabilityVector`, `DiscreteTransitionMatrix`, and `ContinuousTransitionMatrix` default to `calculate_se=true`. `RealPSDMatrix`, `RealLiePSDMatrix`, `RealDiagonalMatrix`, and the learned-function blocks (`NNParameters`, `SoftTreeParameters`, `SplineParameters`, `NPFParameter`) default to `calculate_se=false`.
+For standard-error eligibility, `RealNumber`, `RealVector`, `ProbabilityVector`, `DiscreteTransitionMatrix`, and `ContinuousTransitionMatrix` default to `calculate_se=true`. `RealPSDMatrix`, `RealLiePSDMatrix`, `RealDiagonalMatrix`, and the learned-function blocks (`NNParameters`, `FFNNParameters`, `SoftTreeParameters`, `SplineParameters`, `NPFParameter`) default to `calculate_se=false`.
 
 ## Supported Parameter Types
 
@@ -127,7 +127,7 @@ MvNormal(mu, Diagonal(Omega .^ 2))   # entries are standard deviations
 ```
 
 !!! warning "Bare `MvNormal(mu, Omega)` uses standard deviations"
-    Without `Diagonal`, `MvNormal`, `MvLogNormal` and `MvLogitNormal` receive a vector and use its entries as standard deviations. `@Model` warns when such a parameter is passed bare in `@randomEffects` or `@formulas`, also after a line that only renames it (`S = Omega`). A value passed through a helper function or a longer expression is not checked. In `@formulas`, the bare form of `MvLogNormal(mu, Omega)` has no matching method and fails.
+    Without `Diagonal`, `MvNormal`, `MvLogNormal`, `MvLogitNormal`, `DiagTDist` and `mvtdist` receive a vector and use its entries as standard deviations. `@Model` warns when such a parameter is passed bare in `@randomEffects` or `@formulas`, also after a line that only renames it (`S = Omega`). A value passed through a helper function or a longer expression is not checked. In `@formulas`, the bare form of `MvLogNormal(mu, Omega)` has no matching method and fails.
 
     `Diagonal(Omega .^ 2)` defines the same model as the bare form. `SAEM` and `MCEM` use the numeric M-step for this random effect's mean as well, so their estimates agree with those of the bare form only up to Monte Carlo error.
 
@@ -248,7 +248,7 @@ model = @Model begin
     end
 
     @formulas begin
-        y ~ Normal(log1p(eta^2), sigma)
+        y ~ Normal(log1p(eta[1]^2), sigma)
     end
 end
 
@@ -269,7 +269,7 @@ model_t = @Model begin
     end
 
     @formulas begin
-        y ~ Normal(log1p(eta^2), sigma)
+        y ~ Normal(log1p(eta[1]^2), sigma)
     end
 end
 ```

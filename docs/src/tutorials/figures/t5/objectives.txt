@@ -1,1 +1,1 @@
-(poisson_objective = -676.3985855275587, nb_objective = -645.9052503662361)
+(poisson_loglik = -675.3141408188691, nb_loglik = -628.8748056868508, difference = 46.4393351320183)

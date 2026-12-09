@@ -5,25 +5,25 @@ Overview
   source_method                            : laplace
   inference                                : frequentist
   scale                                    : natural
-  objective                                : 325.1568
+  objective                                : 311.7043
   interval level                           : 0.9500
   free parameters shown (reported / total) : 4 / 4
 
 Parameter uncertainty summary
   parameter      Estimate    Std. Error      CI Lower      CI Upper
-  ---------------------------------------------------
-  beta0           11.8074        0.1198       11.5851       12.0462
-  beta1            0.3480        0.0035        0.3405        0.3550
-  omega            0.8146        0.0920        0.6575        1.0156
-  sigma            0.4212        0.0251        0.3730        0.4720
+  -----------------------------------------------------------------
+  beta0           11.8811        0.1238       11.6385       12.1238
+  beta1            0.3513        0.0031        0.3452        0.3575
+  omega            0.8582        0.0920        0.6968        1.0570
+  sigma            0.3866        0.0248        0.3411        0.4383
 
 Outcome data coverage
-  outcome       n_obs   n_missing
-  -------------------------------
-  y               360           0
-  TOTAL           360           0
+  outcome       n_obs   n_missing          unit
+  ---------------------------------------------
+  y               360           0           row
+  TOTAL           360           0              
 
 Empirical Bayes random effects summary (across RE levels)
   random effect       n          mean            sd           q25        median           q75
   ---------------------------------------------------------------------------
-  eta                60       -0.0003        0.7392       -0.4437        0.1058        0.4299
+  eta                60       -0.0002        0.7916       -0.6220        0.1004        0.4255

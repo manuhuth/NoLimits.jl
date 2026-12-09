@@ -4,29 +4,30 @@ Overview
   method                                   : mcem
   inference                                : frequentist
   scale                                    : natural
-  objective                                : -645.9053
+  objective                                : -631.5837
+  converged                                : false
   iterations                               : 4
   free parameters shown (reported / total) : 8 / 8
 
 Parameter estimates
   parameter      Estimate
   -----------------------
-  beta0           -1.1335
-  beta_1           0.6983
-  beta_2           0.1430
-  beta_3          -0.2572
-  beta_4          -0.0464
-  beta_5          -0.0181
-  omega            0.6876
-  log_r            2.0511
+  beta0           -1.2161
+  beta_1           0.8047
+  beta_2           0.1475
+  beta_3          -0.2758
+  beta_4          -0.0449
+  beta_5          -0.0159
+  omega            0.5519
+  log_r            2.0960
 
 Outcome data coverage
-  outcome        n_obs   n_missing
-  --------------------------------
-  seizures         236           0
-  TOTAL            236           0
+  outcome        n_obs   n_missing          unit
+  ----------------------------------------------
+  seizures         236           0           row
+  TOTAL            236           0              
 
 Empirical Bayes random effects summary (across RE levels)
   random effect       n          mean            sd           q25        median           q75
   ---------------------------------------------------------------------------
-  eta                59        0.2344        0.5379       -0.0228        0.2442        0.4300
+  eta                59        0.0194        0.4579       -0.2093        0.0017        0.2307

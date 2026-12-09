@@ -17,7 +17,7 @@ is new functionality; it maps vocabulary you have onto the pages that document i
 | `$ESTIMATION` | the method object passed to `fit_model` | [Estimation](estimation/index.md) |
 | `$COVARIANCE` | `compute_uq(res; method=:wald)` | [Wald](uncertainty-quantification/wald.md) |
 
-Two differences worth knowing before you start:
+Three differences worth knowing before you start:
 
 - **`OMEGA` and `SIGMA` are not separate blocks.** Between-subject spread is a fixed effect like
   any other, so it can carry a prior, a bound, or a covariate dependence:
@@ -35,7 +35,7 @@ NoLimits reads event tables with NONMEM-like columns. Set `evid_col` on `DataMod
 `AMT`, `RATE`, and `CMT` columns are parsed as events:
 
 - `EVID = 0` - observation row.
-- `EVID = 1` - input event: instantaneous bolus when `RATE = 0`, constant-rate infusion when `RATE > 0`.
+- `EVID = 1` - input event: instantaneous bolus when `RATE = 0`, constant-rate infusion when `RATE ≠ 0` (with the sign of `AMT`).
 - `EVID = 2` - reset event: sets the named compartment to `AMT`.
 
 The event codes are not NONMEM's in every case. In NONMEM, `EVID = 2` is an "other-type"

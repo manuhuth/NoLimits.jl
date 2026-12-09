@@ -48,13 +48,16 @@ Outcome descriptive statistics (observation rows)
   ------------------------------------------------------------------------------------------------------------------
   seizures     236        8.2627       12.3302        0.0000        2.7500        4.0000        9.0000      102.0000
 
+Outcome coverage (observation rows)
+  seizures : observed 236, missing 0, unit row
+
 Declared covariates
   name      kind             columns
   -----------------------------------------------
   period_f  Covariate        period_f
   x         CovariateVector  base_log, age_log, trt_active, period_centered, trt_period_centered
 
-Covariate descriptive statistics (observation rows)
+Covariate descriptive statistics (observation rows; constant covariates per individual)
   Variable                    n          mean            sd           min           q25        median           q75           max
   -------------------------------------------------------------------------------------------------------------------------------
   period_f.period_f         236        2.5000        1.1180        1.0000        1.7500        2.5000        3.2500        4.0000

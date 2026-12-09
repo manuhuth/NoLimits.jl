@@ -4,19 +4,23 @@ Overview
   method                                   : vi
   inference                                : bayesian
   scale                                    : natural
-  objective                                : 0.2621
+  objective                                : -0.7176
+  converged                                : true
   iterations                               : not tracked
   free parameters shown (reported / total) : 3 / 3
 
 Parameter estimates
   parameter      Estimate
   -----------------------
-  a               -0.0065
-  b                0.3162
-  sigma            0.1672
+  a               -0.0059
+  b                0.3164
+  sigma            0.1741
 
 Outcome data coverage
-  outcome       n_obs   n_missing
-  -------------------------------
-  y                 8           0
-  TOTAL             8           0
+  outcome       n_obs   n_missing          unit
+  ---------------------------------------------
+  y                 8           0           row
+  TOTAL             8           0              
+
+Notes
+  note 1 : Log-likelihood unavailable: get_loglikelihood is not defined for sampling-based fits (MCMC/VI): they return a posterior, not a point estimate with a maximized likelihood. Evaluate loglikelihood(dm, θ, η) at chosen parameter values instead.

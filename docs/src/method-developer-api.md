@@ -53,7 +53,7 @@ The internal kernels the fits use are not checked.
 | Value + gradient | `objective_and_gradient` |
 | Transforms | `ForwardTransform`, `InverseTransform`, `apply_inv_jacobian_T`, `logabsdetjac` |
 
-Full signatures are in the [API reference](api.md). The identity `complete_data_loglikelihood ==
+Full signatures are in the [Reference](#Reference) section below. The identity `complete_data_loglikelihood ==
 conditional_loglikelihood + re_logprior` holds at batch scale. `empirical_bayes` returns the
 posterior modes alone (no Hessian is computed), and `empirical_bayes_covariance` adds the
 curvature covariance `Σ = (−H)⁻¹` at those modes - together the Laplace approximation
@@ -84,7 +84,8 @@ log-likelihood, with MAP's log-priors included. Penalties are opt-in
 `hessian = true` adds the symmetric Hessian as a `Matrix` in the gradient's flat coordinate
 order: central finite differences over the analytic gradient for `Laplace`/`FOCEI` (2p gradient
 evaluations, roughly five to six digits), a second-order ForwardDiff sweep elsewhere. Marginal
-methods also have per-batch forms (`objective_and_gradient(method, dm, θ, batch, b_star; …)`)
+methods also have per-batch forms (`objective_and_gradient(method, dm, θ, batch, b_star; …)` for
+`Laplace`/`FOCEI`, `objective_and_gradient(method, dm, θ, batch; …)` for `GHQuadrature`)
 and `MLE` a per-individual form, whose value and gradient pairs sum to the population pair -
 the property federated aggregation and per-subject clipping rely on. These pairs are
 unweighted: with `DataModel(...; weights)`, multiply each by its batch (individual) weight
@@ -315,6 +316,9 @@ Docstrings for the primitives described above.
 ### Contracts and transforms
 
 ```@docs
+ForwardTransform
+InverseTransform
+apply_inv_jacobian_T
 symmetrize_psd_parameters
 logabsdetjac
 ```

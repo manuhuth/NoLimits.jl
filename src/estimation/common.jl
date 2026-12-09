@@ -1980,7 +1980,7 @@ estimate. The single-argument form uses the `DataModel` stored on `res`.
 
 # Keyword Arguments
 - `constants_re::NamedTuple = NamedTuple()`: random-effect levels held fixed during fitting.
-- `flatten::Bool = true`: split vector-valued random effects into one row per component.
+- `flatten::Bool = true`: split vector-valued random effects into one column per component.
 - `include_constants::Bool = true`: include levels fixed via `constants_re` in the output.
 """
 function get_laplace_random_effects(
