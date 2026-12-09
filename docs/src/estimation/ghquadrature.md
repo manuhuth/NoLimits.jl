@@ -144,6 +144,7 @@ NoLimits.GHQuadrature(;
     ub = nothing,
     ignore_model_bounds = false,
     precondition = true,
+    laplace_start = true,
 )
 ```
 
@@ -179,6 +180,7 @@ res = fit_model(dm, NoLimits.GHQuadrature(level=[1, 2]))
 | Outer optimization | `optimizer`, `optim_kwargs`, `adtype` | Optimization over fixed effects. |
 | Inner EB | `inner_optimizer`, `inner_kwargs`, `inner_adtype`, `inner_grad_tol`, `multistart_*` | Inner optimizer for the EB modes. It runs on every objective evaluation (the modes center the adaptive rule, or warm-start the reference-space mode search for bounded-support random effects) and cold-started at the optimum for `get_random_effects`, `get_loglikelihood` and the Wald and profile intervals of `compute_uq`. |
 | Bounds | `lb`, `ub`, `ignore_model_bounds` | Box bounds on transformed fixed-effect parameters. |
+| Start | `laplace_start` | First fit `Laplace` with the same optimizer, inner options, bounds, constants, penalty and start, and start the quadrature fit from its estimate (default `true`). If the Laplace fit fails or ends at a non-finite objective, the given start is used. `get_notes(res).laplace_start` holds `used`, `laplace_objective` and `laplace_iterations`. With `Multistart` each start has its own Laplace fit; with `level = :auto` or a vector `level` it runs once, before the first level. Skipped for `level = 1` and with mini-batching. |
 
 The default outer optimizer is `OptimizationOptimJL.LBFGS(m = 20, linesearch = LineSearches.BackTracking(maxstep = 1.0))`. The default inner optimizer is [`NewtonInner(x_abstol = 1e-10)`](@ref NewtonInner), as for `Laplace`; see the [Laplace](laplace.md) page for the inner options.
 

@@ -22,7 +22,8 @@ using Logging: Logging
                  inner_grad_tol, multistart_options, multistart_n, multistart_k,
                  multistart_grad_tol, multistart_max_rounds, multistart_sampling,
                  lb, ub, ignore_model_bounds, precondition, scale_fallback,
-                 jitter, max_tries, jitter_growth, adaptive_jitter, jitter_scale) <: FittingMethod
+                 jitter, max_tries, jitter_growth, adaptive_jitter, jitter_scale,
+                 laplace_start) <: FittingMethod
 
 Sparse-grid (Smolyak) quadrature for NLME marginal likelihood estimation.
 
@@ -126,6 +127,15 @@ Laplace approximation; `Laplace()` computes it faster, so use `level ≥ 3` here
 - `jitter = 1e-6`, `max_tries = 6`, `jitter_growth = 10.0`, `adaptive_jitter = true`,
   `jitter_scale = 1e-6`: the diagonal jitter of `scale_fallback = :jitter` and
   `:gauss_newton`, with the meaning they have in [`Laplace`](@ref). Unused with `:prior`.
+- `laplace_start = true`: first fit [`Laplace`](@ref) (same optimizer, inner options, bounds,
+  constants, penalty and start) and start the quadrature fit from its estimate. If the
+  Laplace fit fails or ends at a non-finite objective, the quadrature fit starts from the
+  given start instead. `get_notes(res).laplace_start` holds `used` (whether the Laplace
+  estimate was the start), `laplace_objective` and `laplace_iterations` (`NaN` and `missing`
+  when the Laplace fit failed). Its warnings are not shown. With [`Multistart`](@ref) each
+  start has its own Laplace fit; with `level = :auto` or a vector `level` it runs once,
+  before the first level. Skipped for `level = 1` (the Laplace approximation itself) and with
+  mini-batching.
 """
 struct GHQuadrature{LV, O, K, A, IO, MS, L, U, US, RB} <: FittingMethod
     level::LV   # Int (isotropic) or NamedTuple (anisotropic per-RE-group)
@@ -139,7 +149,7 @@ struct GHQuadrature{LV, O, K, A, IO, MS, L, U, US, RB} <: FittingMethod
     ignore_model_bounds::Bool
     precondition::Bool
     update_schedule::US
-    robust::RB   # NamedTuple: scale_fallback, hess (jitter options)
+    robust::RB   # NamedTuple: scale_fallback, hess (jitter options), laplace_start
 end
 
 # `level` is an Int, a Vector{Int} (level continuation), or a NamedTuple of per-RE levels.
@@ -218,7 +228,8 @@ function GHQuadrature(;
         max_tries = 6,
         jitter_growth = 10.0,
         adaptive_jitter = true,
-        jitter_scale = 1.0e-6
+        jitter_scale = 1.0e-6,
+        laplace_start::Bool = true
     )
     scale_fallback = _as_symbol(scale_fallback)
     scale_fallback in (:prior, :jitter, :gauss_newton) || throw(
@@ -245,7 +256,7 @@ function GHQuadrature(;
         (optim_kwargs = _outer_default_optim_kwargs(optimizer, NamedTuple()))
     return GHQuadrature(
         level, optimizer, _optim_kwargs_nt("GHQuadrature", optim_kwargs), _normalize_adtype(adtype), inner, ms, lb, ub,
-        ignore_model_bounds, precondition, :all, (; scale_fallback, hess)
+        ignore_model_bounds, precondition, :all, (; scale_fallback, hess, laplace_start)
     )
 end
 
@@ -1563,6 +1574,54 @@ function _fit_model(
             "GHQuadrature does not support adtype = AutoEnzyme(): its node placement is " *
                 "differentiated with ForwardDiff. Use AutoForwardDiff() (the default) or AutoFiniteDiff()."
         )
+    )
+    θ0, lnote = _ghq_laplace_start(dm, method, args, theta_0_untransformed, kwargs)
+    res = _ghq_fit_levels(dm, method, args...; theta_0_untransformed = θ0, kwargs...)
+    isempty(lnote) && return res
+    r = res.result
+    result = GHQuadratureResult(r.solution, r.objective, r.iterations, r.raw, merge(r.notes, lnote), r.eb_modes)
+    return _with_fields(res, (; result))
+end
+
+# `laplace_start`: the Laplace estimate as the start of the quadrature fit, and its note.
+function _ghq_laplace_start(dm::DataModel, method::GHQuadrature, args, θ0, kwargs)
+    level = method.level
+    (
+        method.robust.laplace_start && method.update_schedule === :all &&
+            (level === :auto || !all(==(1), level))
+    ) || return θ0, NamedTuple()
+    lap = Laplace(;
+        optimizer = method.optimizer, optim_kwargs = method.optim_kwargs, adtype = method.adtype,
+        inner_options = method.inner, multistart_options = method.multistart,
+        hessian_options = method.robust.hess, lb = method.lb, ub = method.ub,
+        ignore_model_bounds = method.ignore_model_bounds, precondition = method.precondition
+    )
+    # its warnings are dropped: the stage only supplies a start
+    quiet = _GHQHeldLogs(Logging.current_logger(), Any[], ReentrantLock())
+    lres = try
+        Logging.with_logger(quiet) do
+            _fit_model(dm, lap, args...; (; kwargs..., store_data_model = false, theta_0_untransformed = θ0)...)
+        end
+    catch e
+        e isa InterruptException && rethrow()
+        nothing
+    end
+    obj = lres === nothing ? NaN : Float64(get_objective(lres))
+    θL = lres === nothing ? nothing : get_params(lres; scale = :untransformed)
+    used = isfinite(obj) && all(isfinite, θL)
+    note = (;
+        laplace_start = (;
+            used, laplace_objective = obj,
+            laplace_iterations = lres === nothing ? missing : get_iterations(lres),
+        ),
+    )
+    return used ? θL : θ0, note
+end
+
+function _ghq_fit_levels(
+        dm::DataModel, method::GHQuadrature, args...;
+        theta_0_untransformed::Union{Nothing, ComponentArray} = nothing,
+        kwargs...
     )
     level = method.level
     level === :auto && return _ghq_fit_auto(
