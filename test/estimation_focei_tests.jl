@@ -412,6 +412,13 @@ end
         g_fd = FiniteDifferences.grad(central_fdm(5, 1), marg, collect(θ))[1]
         @test collect(g) ≈ g_fd rtol = 1.0e-5
     end
+    # The GHQuadrature Wald Hessian differentiates the crossing time to fourth order (#634),
+    # here in k and lev against finite differences of the gradient.
+    x0 = collect(θ)
+    ghq(x) = NL.ghq_marginal(dm, ComponentArray(vcat(x, x0[3:end]), getaxes(θ)); level = 3)
+    H = ForwardDiff.hessian(ghq, x0[1:2])
+    H_fd = FiniteDifferences.jacobian(central_fdm(5, 1), x -> ForwardDiff.gradient(ghq, x), x0[1:2])[1]
+    @test H ≈ H_fd rtol = 1.0e-7
 end
 
 @testset "FOCEI rejects unsupported (HMM) outcome distributions" begin
