@@ -949,7 +949,7 @@ function _nonsmooth_class(dm::DataModel, info::REBatchInfo, θ, b, const_cache, 
         err isa InterruptException && rethrow(err)
         nothing
     end
-    (dists === nothing || isempty(dists)) && return Int8(0)
+    dists === nothing && return Int8(0)   # the model did not evaluate here: asked again
     return cache.focei_memo[key] = _nonsmooth_class(dists)
 end
 
