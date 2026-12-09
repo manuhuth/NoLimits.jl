@@ -61,6 +61,14 @@ end
 # `make_idx`, whose IdDict lookups (`jl_eqtable_get`) have no Enzyme forward-mode
 # rule. The 2-arg constructors keep the legacy dynamic path for ad-hoc transforms
 # (e.g. restricted transforms in plotting/UQ).
+"""
+    ForwardTransform
+
+Map from natural-scale to transformed-scale (unconstrained) fixed effects, applied per
+parameter according to its `scale`. Called as `ft(θ)` on a natural-scale `ComponentArray`;
+returns a new `ComponentArray` on the transformed scale. Obtain it from a `FixedEffects` with
+`get_transform`; `InverseTransform` is its inverse.
+"""
 struct ForwardTransform{A}
     names::Vector{Symbol}
     specs::Vector{TransformSpec}
@@ -69,6 +77,14 @@ struct ForwardTransform{A}
 end
 ForwardTransform(names, specs) = ForwardTransform(names, specs, nothing, -1)
 
+"""
+    InverseTransform
+
+Map from transformed-scale to natural-scale fixed effects, the inverse of
+`ForwardTransform`. Called as `it(θt)` on a transformed-scale `ComponentArray`;
+returns a new `ComponentArray` on the natural scale. Obtain it from a `FixedEffects` with
+`get_inverse_transform`.
+"""
 struct InverseTransform{A}
     names::Vector{Symbol}
     specs::Vector{TransformSpec}
@@ -1323,6 +1339,15 @@ function _logabsdetjac_liepsd(spec::TransformSpec, block)
     return logabsdet(J)[1]
 end
 
+"""
+    apply_inv_jacobian_T(it::InverseTransform, θt::ComponentArray, grad_u::ComponentArray)
+        -> ComponentArray
+
+Chain rule from the natural to the transformed scale: return `J(θt)ᵀ grad_u`, where `J` is
+the Jacobian of `it` at the transformed-scale point `θt` and `grad_u` is a gradient with
+respect to the natural-scale parameters `it(θt)`. The result is the gradient with respect
+to `θt` and has the axes of `θt`.
+"""
 function apply_inv_jacobian_T(
         it::InverseTransform, θt::ComponentArray, grad_u::ComponentArray
     )

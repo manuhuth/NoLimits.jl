@@ -109,27 +109,28 @@ Overview
   method                                   : myem
   inference                                : frequentist
   scale                                    : natural
-  objective                                : 163.0051
+  objective                                : 156.7341
+  converged                                : true
   iterations                               : 25
   free parameters shown (reported / total) : 3 / 3
 
 Parameter estimates
   parameter      Estimate
   -----------------------
-  a                1.0718
-  σ                0.5046
-  ω                0.5351
+  a                1.0472
+  σ                0.4920
+  ω                0.4881
 
 Outcome data coverage
-  outcome       n_obs   n_missing
-  -------------------------------
-  y               180           0
-  TOTAL           180           0
+  outcome       n_obs   n_missing          unit
+  ---------------------------------------------
+  y               180           0           row
+  TOTAL           180           0              
 
 Empirical Bayes random effects summary (across RE levels)
   random effect       n          mean            sd           q25        median           q75
   ---------------------------------------------------------------------------
-  b                  30        0.0020        0.4993       -0.3610       -0.0145        0.3493
+  b                  30        0.0008        0.4514       -0.2511       -0.0014        0.2614
 ```
 
 What each piece does:
@@ -240,7 +241,7 @@ NamedTuple(θ_mcem)
 ```
 
 ```text
-(a = 1.0292461861307223, σ = 0.5188422506428074, ω = 0.5323302070226873)
+(a = 1.0352223629430466, σ = 0.5151884427742031, ω = 0.44579364964766016)
 ```
 
 ### Check Against the Built-in Fitter
@@ -252,7 +253,7 @@ get_params(res_mcem; scale=:untransformed)
 ```
 
 ```text
-ComponentVector{Float64}(a = 1.0714777759110046, σ = 0.50458546245996, ω = 0.5359827297425421)
+ComponentVector{Float64}(a = 1.0481604470735653, σ = 0.49054694627081474, ω = 0.49051814522473836)
 ```
 
 ### Convergence
@@ -394,7 +395,7 @@ end
 ```
 
 ```text
-(σ = 0.3829952239980635, ω = 0.5022677891478675)
+(σ = 0.39781558492057567, ω = 0.5469994365117031)
 ```
 
 ### Check Against Laplace
@@ -409,7 +410,7 @@ p = get_params(res_lap; scale=:untransformed)
 ```
 
 ```text
-(σ = 0.39119644390127634, ω = 0.5052622384835134)
+(σ = 0.39477715105664934, ω = 0.5472117862723633)
 ```
 
 ### The Recovered Effect Function
@@ -442,8 +443,10 @@ fig2
 The Part 1 linear model is also linear in its random effect with Gaussian noise, so
 `closed_form_em` applies to `dm` directly. Both estimators target the same Q-function: the
 Monte-Carlo EM approximates it by sampling the posterior (a noisy path), while the closed-form EM
-evaluates it exactly (a smooth, deterministic path). Run from the same off-truth start, they land
-on the same estimate, which the built-in MCEM confirms.
+evaluates it exactly (a smooth, deterministic path). Run from the same off-truth start, the
+closed-form EM reaches the `σ` of the built-in MCEM (0.491), and the Metropolis-Hastings EM ends
+near it (0.515 after 20 iterations). For `a` and `ω` the three estimates differ by up to 0.13 and
+0.07, which is of the order of their Wald standard errors (0.10 and 0.08, Part 5).
 
 ```julia
 θ_cf_lin, hist_cf_lin = closed_form_em(dm; θ_start=θ_start, n_iter=25)
@@ -452,7 +455,7 @@ on the same estimate, which the built-in MCEM confirms.
 ```
 
 ```text
-(mh_mcem = (a = 1.0292461861307223, σ = 0.5188422506428074, ω = 0.5323302070226873), closed_form = (a = 0.9131841937538951, σ = 0.5039160288038839, ω = 0.5672973299638003), builtin_mcem = (a = 1.0714777759110046, σ = 0.50458546245996, ω = 0.5359827297425421))
+(mh_mcem = (a = 1.0352223629430466, σ = 0.5151884427742031, ω = 0.44579364964766016), closed_form = (a = 0.917269283766196, σ = 0.49134037455867896, ω = 0.5132001255213938), builtin_mcem = (a = 1.0481604470735653, σ = 0.49054694627081474, ω = 0.49051814522473836))
 ```
 
 ```julia
@@ -467,7 +470,7 @@ axislegend(ax3)
 fig3
 ```
 
-![The two hand-written EMs on the same model: the closed-form E-step gives a deterministic, smooth path, while the Metropolis-Hastings E-step jitters around it; both converge to the built-in MCEM estimate (dashed).](figures/md1/p_compare.png)
+![The two hand-written EMs on the same model: the closed-form E-step gives a deterministic, smooth path, while the Metropolis-Hastings E-step jitters slightly above it; the closed-form path reaches the built-in MCEM estimate (dashed).](figures/md1/p_compare.png)
 
 ## Part 5: Embedding, Fine-Grained
 
@@ -553,31 +556,34 @@ Overview
   method                                   : closedformem
   inference                                : frequentist
   scale                                    : natural
-  objective                                : 163.0049
+  objective                                : 156.7340
+  converged                                : not tracked
   iterations                               : 30
   free parameters shown (reported / total) : 3 / 3
 
 Parameter estimates
   parameter      Estimate
   -----------------------
-  a                1.0729
-  σ                0.5046
-  ω                0.5351
+  a                1.0477
+  σ                0.4920
+  ω                0.4881
 
 Outcome data coverage
-  outcome       n_obs   n_missing
-  -------------------------------
-  y               180           0
-  TOTAL           180           0
+  outcome       n_obs   n_missing          unit
+  ---------------------------------------------
+  y               180           0           row
+  TOTAL           180           0              
 
 Empirical Bayes random effects summary (across RE levels)
   random effect       n          mean            sd           q25        median           q75
   ---------------------------------------------------------------------------
-  b                  30        0.0010        0.4993       -0.3620       -0.0156        0.3483
+  b                  30        0.0004        0.4514       -0.2516       -0.0018        0.2610
 ```
 
 Wald intervals come straight from `compute_uq`; the `uq_family` trait routes it to the
-random-effects Laplace covariance evaluated at the estimate.
+random-effects marginal-likelihood Hessian evaluated at the estimate (by default the FOCEI
+approximation, or Laplace when an outcome distribution has no closed-form Fisher information;
+`re_approx` selects one).
 
 ```julia
 uq = compute_uq(res; method=:wald, pseudo_inverse=true)
@@ -592,27 +598,27 @@ Overview
   source_method                            : closedformem
   inference                                : frequentist
   scale                                    : natural
-  objective                                : 163.0049
+  objective                                : 156.7340
   interval level                           : 0.9500
   free parameters shown (reported / total) : 3 / 3
 
 Parameter uncertainty summary
   parameter      Estimate    Std. Error      CI Lower      CI Upper
-  ---------------------------------------------------
-  a                1.0729        0.1080        0.8576        1.2812
-  σ                0.5046        0.0299        0.4523        0.5687
-  ω                0.5351        0.0798        0.4001        0.7119
+  -----------------------------------------------------------------
+  a                1.0477        0.0964        0.8588        1.2366
+  σ                0.4920        0.0285        0.4394        0.5510
+  ω                0.4881        0.0751        0.3629        0.6566
 
 Outcome data coverage
-  outcome       n_obs   n_missing
-  -------------------------------
-  y               180           0
-  TOTAL           180           0
+  outcome       n_obs   n_missing          unit
+  ---------------------------------------------
+  y               180           0           row
+  TOTAL           180           0              
 
 Empirical Bayes random effects summary (across RE levels)
   random effect       n          mean            sd           q25        median           q75
   ---------------------------------------------------------------------------
-  b                  30        0.0010        0.4993       -0.3620       -0.0156        0.3483
+  b                  30        0.0004        0.4514       -0.2516       -0.0018        0.2610
 ```
 
 Predictions plot exactly as for a built-in fit.
@@ -636,7 +642,7 @@ p_embed
   `empirical_bayes_covariance` give an exact, sampling-free E-step whenever that posterior is
   Gaussian. On a shared linear-Gaussian model the two agree, the closed-form path being
   deterministic and the Monte-Carlo one noisy.
-- Both hand-written EMs recover the built-in estimates from a deliberately wrong start, and their
+- Both hand-written EMs move from a deliberately wrong start to estimates close to the built-in ones, and their
   parameters are ordinary natural-scale `ComponentArray`s.
 - `build_fit_result` turns an estimate into the same `FitResult` the built-in fitters return, so
   a custom method inherits every accessor, plot, and transform; `kind=:frequentist_re` selects the

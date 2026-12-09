@@ -144,7 +144,8 @@ With `DataModel(...; likelihood_weights = :v)` each individual's conditional log
 - `family = :dense`: full lower-triangular scale; `:diagonal` gives a mean-field family,
   which cannot represent posterior correlations between random effects.
 - `expectation = :auto`, `n_samples = :auto`: quadrature for batches with at most three
-  random effects, otherwise `n_samples` fixed draws (`:auto` uses max(16, 4 n_b)). With
+  random effects, otherwise `n_samples` fixed draws (`:auto` uses max(16, 4 n_b), and
+  max(64, 8 n_b) for a `PlanarFlowFamily`). With
   fewer draws than n_b + 1 (dense family and `PlanarFlowFamily`) or a single draw (diagonal
   family) the sample-average ELBO has no maximum, and `fit_model` raises an `ArgumentError`.
   A `PlanarFlowFamily` always uses Monte Carlo draws; `expectation = :quadrature` is rejected
@@ -223,8 +224,10 @@ Stochastic VEM (a random subset of batches per optimizer iteration) is a wrapper
 
 ## Downstream Analysis
 
-- Wald uncertainty quantification (`compute_uq(res; method = :wald)`) uses the Laplace
-  approximation of the marginal likelihood at the VEM estimate, as for SAEM and MCEM.
+- Wald uncertainty quantification (`compute_uq(res; method = :wald)`) uses the marginal
+  Hessian of the FOCEI approximation at the VEM estimate (of the Laplace approximation when
+  FOCEI does not support the outcome distributions), as SAEM and MCEM do without Louis
+  information.
 - [`sample_random_effects`](@ref) and the `:conditional` mode of [`fit_cv`](@ref) draw
   from the fitted variational distribution of each batch, ``b = m_i + L_i \xi`` with
   ``\xi \sim N(0, I)`` (through the prior transport for non-Gaussian random effects). For a

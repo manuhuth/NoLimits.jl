@@ -7,7 +7,7 @@ In NoLimits.jl, Wald UQ is accessed via `compute_uq(...; method=:wald)`. It cons
 For visualization of Wald-based densities, closed-form curves are used when available:
 
 - **Transformed scale:** Normal distribution (closed form).
-- **Natural scale:** Normal for identity-scale coordinates; LogNormal for log-scale coordinates.
+- **Natural scale:** Normal for identity-scale coordinates; LogNormal for log-scale coordinates; LogitNormal (rescaled to the bounds) for logit-scale coordinates.
 - **Other cases:** draw-based kernel density estimation (KDE) is used as a fallback.
 
 ## Applicability
@@ -127,7 +127,7 @@ The value `n_draws=800` used in examples above represents a practical middle gro
 
 For density visualization via `plot_uq_distributions`, the distinction between closed-form and draw-based densities becomes relevant:
 
-- Identity-scale and log-scale coordinates use closed-form Normal or LogNormal density curves, independent of `n_draws`.
+- Identity-, log- and logit-scale coordinates use closed-form Normal, LogNormal or LogitNormal density curves, independent of `n_draws`.
 - Coordinates requiring nontrivial inverse transforms (e.g., PSD matrix elements parameterized via `:cholesky` or `:expm`) rely on draw-based KDE, making the draw count important for plot quality.
 
 ## Parameter Inclusion Rules
@@ -166,7 +166,7 @@ In this example, `a` is also excluded because it is fixed by `constants`, leavin
 - `serialization`
 - `rng`
 
-When these are omitted, the values stored from the original fit are used.
+When these are omitted, the values stored from the original fit are used, except `rng`, which defaults to `Xoshiro(42)`.
 
 ## Returned Quantities
 

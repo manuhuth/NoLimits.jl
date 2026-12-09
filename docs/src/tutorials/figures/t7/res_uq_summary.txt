@@ -5,25 +5,25 @@ Overview
   source_method                            : laplace
   inference                                : frequentist
   scale                                    : natural
-  objective                                : 779.3857
+  objective                                : 745.3179
   interval level                           : 0.9500
   free parameters shown (reported / total) : 3 / 3
 
 Parameter uncertainty summary
   parameter      Estimate    Std. Error      CI Lower      CI Upper
-  ---------------------------------------------------
-  mu1              0.8603        0.0841        0.6919        1.0266
-  mu2             -0.5136        0.0547       -0.6132       -0.4096
-  s                0.4223        0.0134        0.3964        0.4500
+  -----------------------------------------------------------------
+  mu1              0.8429        0.0807        0.6848        1.0011
+  mu2             -0.4989        0.0517       -0.6002       -0.3976
+  s                0.4052        0.0126        0.3813        0.4306
 
 Outcome data coverage
-  outcome       n_obs   n_missing
-  -------------------------------
-  y               720           0
-  TOTAL           720           0
+  outcome       n_obs   n_missing          unit
+  ---------------------------------------------
+  y               720           0           row
+  TOTAL           720           0              
 
 Empirical Bayes random effects summary (across RE levels)
   random effect  component       n          mean            sd           q25        median           q75
   --------------------------------------------------------------------------------------------------
-  D              D_1           120        0.8929        0.8184        0.4373        1.0055        1.3519
-  D              D_2           120       -0.4660        0.5864       -0.8426       -0.4235       -0.0713
+  D              D_1           120        0.8304        0.8615        0.2754        0.9566        1.3791
+  D              D_2           120       -0.5099        0.5560       -0.9103       -0.4449       -0.1349
