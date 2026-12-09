@@ -920,10 +920,13 @@ _kink_parts(d::MixtureModel) = Any[
 _kink_parts(d::Distributions.AffineDistribution) =
     Any[(lw, _kink_affine(c, d.μ, d.σ)) for (lw, c) in _kink_parts(d.ρ)]
 function _kink_parts(d::Truncated)
-    ps = _kink_parts(d.untruncated)
+    lo, hi = something(d.lower, -Inf), something(d.upper, Inf)
+    # a component outside the bounds has no mass there, and `truncated` throws for it
+    ps = filter(p -> maximum(p[2]) >= lo && minimum(p[2]) <= hi, _kink_parts(d.untruncated))
     cs = map(p -> truncated(p[2], d.lower, d.upper), ps)
     length(ps) == 1 && return Any[(0.0, only(cs))]
-    lw = map((p, c) -> p[1] + _trunc_logmass(c), ps, cs)
+    # mass between the bounds under each component, which is normalized on its own bounds (#629)
+    lw = map((p, c) -> p[1] + _trunc_logmass(c) - _trunc_logmass(p[2]), ps, cs)
     return Any[(l - _edge_lse(lw), c) for (l, c) in zip(lw, cs) if _laplace_value(l) > -Inf]
 end
 function _trunc_logmass(d::Truncated)
