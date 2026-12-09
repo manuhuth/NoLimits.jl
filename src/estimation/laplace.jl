@@ -4095,8 +4095,6 @@ function _fit_model(
     for name in keys(constants)
         name in fixed_set || error("Unknown constant parameter $(name).")
     end
-    all(name in keys(constants) for name in fixed_names) &&
-        error("Laplace requires at least one free fixed effect. Remove constants or specify a fixed effect or random effect.")
 
     return _fit_laplace_family(
         dm, method, _ExactHess(), args, fit_kwargs,
@@ -4497,6 +4495,10 @@ function _fit_laplace_family(
         theta_0_untransformed === nothing ? get_θ0_untransformed(fe) : theta_0_untransformed,
         const_cache, ll_cache, "Laplace"
     )
+    isempty(free_names) && return _laplace_family_evaluate(
+        dm, method, hmode, args, fit_kwargs, batch_infos, const_cache, ll_cache,
+        inner_opts, multistart_opts; extra_objective, rng, serialization, store_data_model
+    )
     Tθ = eltype(layout.θ0_free_t)
     ebe_cache = _init_laplace_eval_cache(n_batches, Tθ)
     ebe_cache.batch_threading = _batch_threading(method)
@@ -4880,6 +4882,49 @@ function _fit_laplace_family(
         method, result, summary, diagnostics,
         store_data_model ? dm : nothing, args,
         _with_data_fingerprint(merge(fit_kwargs, (; fit_bounds = fit_bounds)), dm, store_data_model)
+    )
+end
+
+# Every fixed effect in `constants` (#645): the fit's objective at those values (cold inner
+# modes, `extra_objective` included; fit_model drops penalties on constants), no optimizer.
+function _laplace_family_evaluate(
+        dm::DataModel, method, hmode::_HessMode, args, fit_kwargs, batch_infos,
+        const_cache, ll_cache, inner_opts, multistart_opts;
+        extra_objective, rng::AbstractRNG,
+        serialization::SciMLBase.EnsembleAlgorithm, store_data_model::Bool
+    )
+    θ0 = copy(get_θ0_untransformed(get_fixed(get_model(dm))))
+    θu = symmetrize_psd_parameters(dm, apply_constants!(θ0, fit_kwargs.constants))
+    label = string(nameof(typeof(method)))
+    ebe_cache = _init_laplace_eval_cache(length(batch_infos), Float64)
+    ebe_cache.batch_threading = _batch_threading(method)
+    obj = _laplace_objective_only(
+        dm, batch_infos, θu, const_cache, ll_cache, ebe_cache;
+        inner = inner_opts, hessian = method.hessian, cache_opts = method.cache,
+        multistart = multistart_opts, rng = rng, serialization = serialization, hmode = hmode
+    )
+    extra_objective === nothing || (obj += extra_objective(θu))
+    # laplace_power.jl expands at a mean; the empirical Bayes estimates are modes.
+    if any(!isnothing, ebe_cache.power)
+        fill!(ebe_cache.bstar_cache.has_bstar, false)
+        _laplace_get_bstar!(
+            ebe_cache, dm, batch_infos, θu, const_cache, ll_cache;
+            optimizer = inner_opts.optimizer, optim_kwargs = inner_opts.kwargs, adtype = inner_opts.adtype,
+            grad_tol = inner_opts.grad_tol, multistart = multistart_opts, rng = rng,
+            serialization = serialization, edge = true
+        )
+    end
+    isfinite(obj) ? _warn_ebe_grad_tol(
+            ebe_cache, dm, batch_infos, θu, const_cache, ll_cache, inner_opts.grad_tol; label = label
+        ) : _warn_nonfinite_fit(dm, θu, label)
+    eb_modes = [
+        _natural_from_chart(batch_infos[bi], ebe_cache.bstar_cache.b_star[bi])
+            for bi in eachindex(batch_infos)
+    ]
+    return build_fit_result(
+        dm, method, θu; kind = :frequentist_re, objective = obj, iterations = 0,
+        eb_modes = eb_modes, optimizer = method.optimizer,
+        store_data_model = store_data_model, fit_args = args, fit_kwargs = fit_kwargs
     )
 end
 

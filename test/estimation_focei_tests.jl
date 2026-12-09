@@ -105,6 +105,20 @@ end
     re = NL.get_random_effects(rf)
     @test re isa NamedTuple && re.η isa DataFrame
     @test NL.get_converged(rf) isa Bool
+
+    # #645: the FOCEI objective at fixed θ equals the fit's objective at its estimate
+    mf = NL.FOCEI(; multistart_n = 1, multistart_k = 1, optim_kwargs = (maxiters = 3,))
+    θ̂ = NL.get_params(rf; scale = :untransformed)
+    @test evaluate_objective(fx_re_dm(), mf; theta = θ̂, serialization = NL.EnsembleSerial()) ≈
+        NL.get_objective(rf) rtol = 1.0e-8
+    r0 = fit_model(
+        fx_re_dm(), mf; constants = (; a = θ̂.a, σ = θ̂.σ, ω = θ̂.ω),
+        serialization = NL.EnsembleSerial()
+    )
+    @test NL.get_objective(r0) ≈ NL.get_objective(rf) rtol = 1.0e-8
+    @test ismissing(NL.get_converged(r0))
+    @test NL.get_random_effects(r0).η isa DataFrame
+    @test isfinite(evaluate_objective(fx_re_dm(), NL.FOCE(); theta = θ̂, serialization = NL.EnsembleSerial()))
 end
 
 @testset "FOCEI Wald UQ matches Laplace (linear-Gaussian)" begin

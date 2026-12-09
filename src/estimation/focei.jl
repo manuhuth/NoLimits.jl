@@ -1,5 +1,6 @@
 export FOCEI
 export FOCE
+export evaluate_objective
 
 using Optimization
 using OptimizationOptimJL
@@ -1443,8 +1444,6 @@ function _fit_model(
     for name in keys(constants)
         name in fixed_set || error("Unknown constant parameter $(name).")
     end
-    all(name in keys(constants) for name in fixed_names) &&
-        error("FOCEI requires at least one free fixed effect. Remove constants or add a fixed/random effect.")
 
     # Shared driver (laplace.jl): FOCEI is Laplace with the Gauss-Newton /
     # Fisher-information inner Hessian, a hard NaN-backtrack policy, and the
@@ -1464,4 +1463,39 @@ function _fit_model(
         rng = rng, theta_0_untransformed = theta_0_untransformed,
         store_data_model = store_data_model, extra_objective = extra_objective
     )
+end
+
+"""
+    evaluate_objective(dm::DataModel, method::Union{Laplace, FOCEI}; theta, kwargs...) -> Real
+
+Objective of `method` at the fixed-effect values `theta`, including the inner empirical-Bayes
+solve, without optimizing. The value is on the scale of [`get_objective`](@ref) (the negative
+approximate marginal log-likelihood, plus `extra_objective` when given), so it
+equals `get_objective(fit_model(dm, method; kwargs...))` at that fit's estimate.
+
+`theta` is on the natural scale: a `ComponentArray` (e.g. `get_params(res; scale = :untransformed)`),
+a `FitParameters`, or a `NamedTuple`/`Dict` as for `theta_0_untransformed`, where fixed effects
+it does not name keep their declared values. The remaining keywords (`constants_re`,
+`extra_objective`, `ode_args`, `ode_kwargs`, `serialization`, `rng`) are those of
+[`fit_model`](@ref). Supported for `Laplace`, `FOCEI` and `FOCE`.
+
+The same evaluation runs when `fit_model` is called with every fixed effect in `constants`; it
+returns a `FitResult` with the empirical Bayes estimates, `get_converged` `missing` and zero
+iterations.
+"""
+function evaluate_objective(dm::DataModel, method::Union{Laplace, FOCEI}; theta, kwargs...)
+    haskey(kwargs, :constants) &&
+        error("evaluate_objective: pass all fixed-effect values through `theta`, not `constants`.")
+    theta isa FitParameters && (theta = theta.untransformed)
+    theta = _as_namedtuple(theta)
+    theta isa Union{NamedTuple, ComponentArray} ||
+        error("evaluate_objective: `theta` must be a ComponentArray, FitParameters, NamedTuple or Dict of natural-scale fixed effects; got $(typeof(theta)).")
+    names = get_names(get_fixed(get_model(dm)))
+    absent = theta isa ComponentArray ? [n for n in names if !hasproperty(theta, n)] : Symbol[]
+    isempty(absent) || error("evaluate_objective: `theta` is missing fixed effect(s) $(join(absent, ", ")).")
+    _validate_theta_override(dm, theta, "theta")
+    θ = _coerce_theta_0(dm, theta)
+    constants = NamedTuple{Tuple(names)}(Tuple(copy(getproperty(θ, n)) for n in names))
+    res = fit_model(dm, method; constants = constants, store_data_model = false, kwargs...)
+    return get_objective(res)
 end

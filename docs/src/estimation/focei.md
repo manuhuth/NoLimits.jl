@@ -67,7 +67,8 @@ The supported families are:
 ## Applicability
 
 - Requires a model with random effects.
-- Requires at least one free fixed effect.
+- With every fixed effect in `constants`, `fit_model` evaluates the objective at those values
+  without optimizing; [`evaluate_objective`](@ref) returns that value directly.
 - The outcome distribution must be one of the supported families above.
 - EB modes on or near the support edge of a bounded univariate random effect (for example
   `Exponential` or a `truncated` distribution) use the one-sided approximation described
