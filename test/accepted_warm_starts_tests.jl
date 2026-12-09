@@ -320,6 +320,11 @@ end
             @test !NoLimits._warn_warm_cold_gap(10.0, 10.0 + 1.0e-6, dm_n, "FOCEI")
             @test !NoLimits._warn_warm_cold_gap(NaN, 10.0, dm_n, "FOCEI")
             @test (@test_logs (:warn, r"modes the optimizer tracked") NoLimits._warn_warm_cold_gap(14.0, 10.0, dm_n, "FOCEI"))
+            # restart rule (#640): only where the fresh modes give the lower objective
+            @test NoLimits._stale_modes(14.0, 10.0, dm_n)
+            @test !NoLimits._stale_modes(10.0, 14.0, dm_n)
+            @test !NoLimits._stale_modes(10.0 + 1.0e-6, 10.0, dm_n)
+            @test !NoLimits._stale_modes(NaN, 10.0, dm_n)
 
             # singular-surface check: at c = σ²/(2 Σ y) individual 3 (Σ y = 5) has -H = 0
             # at η = 0, where its mode splits; at c = 0.005 every -H is positive. Dense batches

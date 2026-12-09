@@ -3333,6 +3333,28 @@ The outer optimizer maximizes the Laplace-approximated marginal likelihood over 
 fixed effects, while the inner optimizer computes per-individual MAP estimates of the
 random effects.
 
+# Convergence flag
+[`get_converged`](@ref) is `true` for a `Laplace` or [`FOCEI`](@ref) fit when both hold:
+
+1. The outer optimizer stopped by one of its own convergence tests, or (Optim.jl optimizers)
+   because its line search found no step that decreases the objective, also after a reset to
+   the steepest-descent direction. A stop at `maxiters`, at a time or evaluation limit, or on
+   a non-finite gradient is not convergence.
+2. The post-fit checks at the estimate pass. The gradient is finite. With `f` the objective
+   (the negative log-likelihood), no decrease of more than `1e-3 + 1e-8 |f|` is found along
+   any coordinate of the optimizer scale (steps `1e-4` to `1e7`; skipped for more than 50
+   free parameters) and, after a failed line search, along the negative gradient (largest
+   coordinate step `1e-6` to `1`); with likelihood weights of mean below 1, `1e-3` is
+   multiplied by that mean. The objective with the empirical Bayes modes solved afresh at the
+   estimate agrees with the one the optimizer tracked, and no mode lies on a point where it
+   splits, on a kink or on a support edge that the approximation does not handle. A check
+   that fails is named in a warning.
+
+The objective is computed through inner mode solves (and ODE solves), so it is determined
+only up to their tolerances. Near an optimum a line search can therefore fail before a
+gradient or objective tolerance of the optimizer is met; such a stop counts as convergence
+only when the checks of item 2 find no further decrease.
+
 # Keyword Arguments
 - `optimizer`: outer Optimization.jl optimizer. Defaults to
   `OptimizationOptimJL.LBFGS(m = 20, linesearch = LineSearches.BackTracking(maxstep = 1.0))`, which uses
@@ -3412,9 +3434,13 @@ random effects.
   are reused. A positive value makes the fit unable to resolve θ below it, so it ends at a
   less accurate estimate. Part of the comparison is on natural-scale θ, so the effect depends
   on the units of the data. `0.0` is exact.
-- `nan_recovery::Symbol = :backtrack`: handling of a non-finite outer gradient. `:backtrack`
-  reports a non-finite objective so the line search backtracks, `:fd` falls back to a
-  finite-difference gradient, and `:nan` passes the NaN gradient to the optimizer.
+- `nan_recovery::Symbol = :fd`: handling of a NaN in the outer gradient at a point where the
+  objective is finite (for example `0 * Inf` in a higher-order derivative of `x^γ` at
+  `x = 0`). `:fd` replaces the gradient at that point by central differences of the objective
+  (two objective evaluations per free parameter). `:backtrack` reports the point as infeasible
+  with a zero gradient; an optimizer whose line search evaluates the objective only (the
+  default) then stops there and the fit is marked as not converged. `:nan` passes the NaN
+  gradient to the optimizer.
 - `warm_starts = nothing`: inner-mode warm-start strategy. `nothing` warm-starts from the
   modes of the last evaluated θ. [`AcceptedWarmStarts`](@ref) warm-starts from the modes of
   the last accepted outer iterate, optionally with a periodic prior-LHS inner multistart.
@@ -3455,7 +3481,7 @@ struct Laplace{O, K, A, IO, HO, CO, MS, L, U, US, WS} <: FittingMethod
     ub::U
     ignore_model_bounds::Bool
     precondition::Bool
-    nan_recovery::Symbol   # :backtrack (default; NaN grad → non-finite objective), :fd (finite-difference gradient fallback), or :nan (propagate NaN to the optimizer)
+    nan_recovery::Symbol   # :fd (default; finite-difference gradient fallback), :backtrack (NaN grad → infeasible point), or :nan (propagate NaN to the optimizer)
     update_schedule::US
     warm_starts::WS
     batch_threading::Bool
@@ -3565,7 +3591,7 @@ function Laplace(;
         ub = nothing,
         ignore_model_bounds = false,
         precondition = true,
-        nan_recovery = :backtrack,
+        nan_recovery = :fd,
         warm_starts::Union{Nothing, AcceptedWarmStarts} = nothing,
         batch_threading::Bool = false
     )
@@ -4370,9 +4396,18 @@ end
 # stationary point that stopped being the mode (#586). Tolerance of the descent probe plus
 # `noise` for modes solved only to the inner tolerance (measured: ODE models, inner_grad_tol
 # 1e-2, differ by ~5e-6 per batch; the caller allows n_batches * inner_grad_tol^2).
+_warm_cold_tol(cold, dm::DataModel, noise) = 1.0e-3 * _weight_scale(dm) + 1.0e-8 * abs(cold) + noise
+
+# The fresh modes give a lower objective than the tracked ones: the optimizer was held at
+# stationary points that are no longer the modes, and θ̂ need not be stationary for the
+# reported objective (#640). A restart from θ̂ with the fresh modes continues the descent.
+const _STALE_MODE_RESTARTS = 3
+_stale_modes(warm, cold, dm::DataModel; noise = 0.0) =
+    isfinite(warm) && isfinite(cold) && warm - cold > _warm_cold_tol(cold, dm, noise)
+
 function _warn_warm_cold_gap(warm, cold, dm::DataModel, label::AbstractString; noise = 0.0)
     (isfinite(warm) && isfinite(cold)) || return false
-    abs(warm - cold) <= 1.0e-3 * _weight_scale(dm) + 1.0e-8 * abs(cold) + noise && return false
+    abs(warm - cold) <= _warm_cold_tol(cold, dm, noise) && return false
     @warn "$(label): the objective at the estimate is $(cold) with the empirical Bayes modes solved afresh there, but $(warm) with the modes the optimizer tracked during the fit. The optimizer therefore followed modes that are not the reported ones (for example a stationary point that stopped being the mode), and the estimate need not be an optimum of the reported objective. The fit is marked as not converged; refit from the estimate or from other starting values."
     return true
 end
@@ -4604,13 +4639,16 @@ function _fit_laplace_family(
                     θp[i] += ε
                     θm = copy(θt_free)
                     θm[i] -= ε
+                    # one-sided next to an infeasible point (`obj_only` returns the wall there)
                     fp = obj_only(_z_from_θt(θp), nothing)
+                    okp = fp < _infeasible(T)
                     fm = obj_only(_z_from_θt(θm), nothing)
-                    grad_free[i] = (isfinite(fp) && isfinite(fm)) ? (fp - fm) / (2ε) :
-                        zero(T)
+                    okm = fm < _infeasible(T)
+                    grad_free[i] = okp && okm ? (fp - fm) / (2ε) : okp ? (fp - obj) / ε :
+                        okm ? (obj - fm) / ε : zero(T)
                 end
             elseif nan_recovery !== :nan
-                # :backtrack (default) — treat NaN gradient as non-finite objective to force backtracking
+                # :backtrack: report the point as infeasible, with a zero gradient
                 return (infT, ComponentArray(zeros(T, length(θt_free)), axs_free))
             end
             # :nan — no recovery; the NaN gradient is passed to the optimizer unchanged
@@ -4744,14 +4782,15 @@ function _fit_laplace_family(
             )
         )
     end
-    sol = try
-        Optimization.solve(prob, opt_use; solve_kwargs...)
+    solve_from(p) = try
+        Optimization.solve(p, opt_use; solve_kwargs...)
     catch err
         e = _nl_unwrap_exception(err)   # threaded batches wrap it in a TaskFailedException
         _is_forwarddiff_dual_methoderror(e) || rethrow(err)
         # #465: the analytic outer gradient is ForwardDiff-based whatever `adtype` is.
         throw(_not_forwarddiff_error(method, e))
     end
+    sol = solve_from(prob)
 
     # Final full-data evaluation at θ̂ (#322). The optimizer's last evaluation need not be
     # at `sol.u` (Optim keeps the state of a rejected line-search trial), and a
@@ -4763,32 +4802,59 @@ function _fit_laplace_family(
     # the fused AD objective (Optimisers.jl rules), which never evaluate it in Float64 and
     # would otherwise look like an infeasible fit.
     mb_ref[] = nothing
-    fitted = resolve_fitted_parameters(layout, _θt_from_z(sol.u))
-    niter = hasproperty(sol, :stats) && hasproperty(sol.stats, :iterations) ?
-        sol.stats.iterations : missing
-    # Runs before the cold re-solve below, which discards the probe's warm EB state.
+    _iters(s) = hasproperty(s, :stats) && hasproperty(s.stats, :iterations) ?
+        s.stats.iterations : missing
+    niter = _iters(sol)
     obj_z(z) = obj_only(z, nothing)
     function grad_z(z)
         o, gr = obj_grad(z, nothing)
         # `obj_grad` reports a NaN gradient (:backtrack) as Inf where `obj_only` is finite.
         return isfinite(o) ? s_pc .* gr : fill(NaN, length(gr))
     end
-    converged = sol.retcode == SciMLBase.ReturnCode.Success
-    # the objective the optimizer saw at θ̂, before the probes below move the warm state
-    warm_obj = mb === nothing && wall_ref[] !== nothing ? obj_only(sol.u, nothing) : NaN
-    wall_ref[] === nothing || (
-        converged = _postfit_converged(
-            converged, string(nameof(typeof(method))), dm, opt_use; niter = niter,
-            f = mb === nothing ? obj_z : nothing, g = grad_z, z = sol.u,
-            lb = use_bounds ? lb_z : nothing, ub = use_bounds ? ub_z : nothing,
-            θt_start = θ0_free_t, θt_hat = fitted.transformed
-        )
-    )
-    _foce_of(hmode) && wall_ref[] !== nothing && _warn_foce_flat(grad_z, z0, sol.u, θ0_free_t)
-    invalidate!()
-    fill!(ebe_cache.bstar_cache.has_bstar, false)
-    ebe_cache.warm = nothing   # AcceptedWarmStarts: the final solve is cold too
-    final_obj = obj_only(sol.u, nothing)
+    gap_noise = n_batches * Float64(inner_opts.grad_tol)^2
+    kept = nothing   # the round a restart began from; it stands if the restart ends higher
+    local fitted, converged, warm_obj, final_obj, held
+    for restart in 0:_STALE_MODE_RESTARTS
+        fitted = resolve_fitted_parameters(layout, _θt_from_z(sol.u))
+        # the objective the optimizer saw at θ̂, before the probes below move the warm state
+        warm_obj = mb === nothing && wall_ref[] !== nothing ? obj_only(sol.u, nothing) : NaN
+        # Runs before the cold re-solve below, which discards the probe's warm EB state.
+        held = _HeldLogs()   # a round that a restart replaces does not warn
+        converged = let sol = sol, fitted = fitted, niter = niter
+            Logging.with_logger(held) do
+                c = sol.retcode == SciMLBase.ReturnCode.Success
+                wall_ref[] === nothing || (
+                    c = _postfit_converged(
+                        c, string(nameof(typeof(method))), dm, opt_use; niter = niter,
+                        f = mb === nothing ? obj_z : nothing, g = grad_z, z = sol.u,
+                        lb = use_bounds ? lb_z : nothing, ub = use_bounds ? ub_z : nothing,
+                        θt_start = θ0_free_t, θt_hat = fitted.transformed, stalled = _ls_stalled(sol)
+                    )
+                )
+                _foce_of(hmode) && wall_ref[] !== nothing && _warn_foce_flat(grad_z, z0, sol.u, θ0_free_t)
+                c
+            end
+        end
+        invalidate!()
+        fill!(ebe_cache.bstar_cache.has_bstar, false)
+        ebe_cache.warm = nothing   # AcceptedWarmStarts: the final solve is cold too
+        final_obj = obj_only(sol.u, nothing)
+        if kept !== nothing && !(final_obj < kept.final_obj)
+            (; sol, fitted, converged, warm_obj, final_obj, held) = kept
+            invalidate!()
+            fill!(ebe_cache.bstar_cache.has_bstar, false)
+            obj_only(sol.u, nothing)   # the modes at the kept estimate again
+            break
+        end
+        # FOCEI/FOCE only: the exact-Hessian objective falls without bound towards singular
+        # modes, so a lower value there is no evidence of a better fit.
+        restart < _STALE_MODE_RESTARTS && ws === nothing && !(hmode isa _ExactHess) &&
+            _stale_modes(warm_obj, final_obj, dm; noise = gap_noise) || break
+        kept = (; sol, fitted, converged, warm_obj, final_obj, held)
+        sol = solve_from(SciMLBase.remake(prob; u0 = sol.u))
+        niter += _iters(sol)
+    end
+    _release_logs(held)
 
     # No feasible point was ever reached, so `sol.objective` is the infeasibility wall
     # and not a fit; the flat wall otherwise lets the optimizer report success (#247).
@@ -4828,8 +4894,7 @@ function _fit_laplace_family(
         ebe_cache.bstar_cache.b_star, const_cache, ll_cache; ghq = false
     ) || (converged = false)
     _warn_warm_cold_gap(
-        warm_obj, final_obj, dm, string(nameof(typeof(method)));
-        noise = n_batches * Float64(inner_opts.grad_tol)^2
+        warm_obj, final_obj, dm, string(nameof(typeof(method))); noise = gap_noise
     ) && (converged = false)
     # FOCEI/FOCE: the Fisher curvature has no singular surface
     hmode isa _ExactHess && !infeasible_fit && isfinite(final_obj) && _warn_singular_modes(

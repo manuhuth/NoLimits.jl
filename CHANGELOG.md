@@ -888,6 +888,24 @@ This release changes the plotting API without deprecation paths:
   the optimizers run in reverse (#606), and the backends of the EBE solves, of the samplers
   and of `VI`.
 
+- `Laplace`, `FOCEI` and FOCE fits (#639, #640, #646):
+  - `Laplace(; nan_recovery)` defaults to `:fd` (was `:backtrack`). Where the objective is
+    finite and its analytic gradient is `NaN` (for example `0 * Inf` in a third derivative
+    of `x^γ` at `x = 0` with `γ < 3`), the gradient is taken by central differences, at two
+    objective evaluations per free parameter for each such point. With `:backtrack` the
+    default optimizer received a zero gradient there and stopped. The differences are
+    one-sided next to an infeasible point.
+  - `FOCEI` and FOCE restart the outer optimizer from the estimate, at most 3 times, when
+    the empirical Bayes modes solved afresh there give a lower objective than the modes the
+    optimizer tracked; a restart that ends at a higher objective is discarded. Fits without
+    such a gap are unchanged. Not with `warm_starts` or mini-batching.
+  - `get_converged` no longer reports `false` only because the line search of the outer
+    Optim.jl optimizer found no further step: such a fit counts as converged when the
+    gradient is finite and the objective does not decrease by more than the post-fit
+    tolerance along any coordinate or along the negative gradient. The criterion is stated
+    in the `Laplace` docstring. A stop at `maxiters` or on a non-finite gradient is still
+    not convergence.
+
 ## v0.3.0
 
 ### Breaking
