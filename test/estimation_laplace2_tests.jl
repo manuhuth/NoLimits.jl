@@ -285,7 +285,8 @@ end
     # of a residual of about 1e-15 picks: the value moved by up to 0.75 between these points
     v = [obj(NoLimits.Laplace(), x0 .+ [i * 1.0e-6, 0.0, 0.0, 0.0]) for i in 0:20]
     @test maximum(abs, diff(v)) < 1.0e-4
-    @test v[1] ≈ obj(NoLimits.FOCEI(), x0) rtol = 1.0e-10
+    # the two inner solves end within about 1e-9 of the same kink
+    @test v[1] ≈ obj(NoLimits.FOCEI(), x0) rtol = 1.0e-8
     # wide fixed step, as in the edge-and-kink testset (#597): the inner solve leaves noise of
     # about 1e-8 in the value
     fdm = central_fdm(5, 1; adapt = 0, factor = 1.0e8, max_range = 1.0e-3)
