@@ -718,7 +718,7 @@ end
             DV ~ Normal(f, sigma)
         end
     end
-    fit_sim = seed -> begin
+    fit_sim = (seed, method = NoLimits.VEM()) -> begin
         rng = Xoshiro(seed)
         df = DataFrame(ID = String[], t = Float64[], DV = Float64[])
         for i in 1:12
@@ -727,7 +727,7 @@ end
                 push!(df, (string(i), t, round(asym / (1 + exp((xmid - t) / scal)) + 0.666 * randn(rng); digits = 1)))
             end
         end
-        fit_model(DataModel(model, df; primary_id = :ID, time_col = :t), NoLimits.VEM(); rng = Xoshiro(1))
+        fit_model(DataModel(model, df; primary_id = :ID, time_col = :t), method; rng = Xoshiro(1))
     end
     r = fit_sim(8)
     θ = NoLimits.get_params(r; scale = :untransformed)
@@ -739,12 +739,18 @@ end
     # rule's rounding range below it as a decrease
     @test θ.omega_asym < 1.0e-3
     @test get_converged(r)
-    # other data: the restart goes back to the collapsed omega_scal and is abandoned there
-    # (28 refinement iterations, 56 when it runs to the end, 17 without it)
-    r1 = fit_sim(1)
+    # other data: the restart goes back to the collapsed omega_scal and is abandoned at the
+    # first iterate below 10% of the start (run to the end it has 28 more iterations). The
+    # iterates come from a callback in optim_kwargs, which still runs.
+    sds = Float64[]
+    cb = (st, l) -> (length(st.u) == 7 && push!(sds, exp(st.u[6])); false)
+    r1 = fit_sim(1, NoLimits.VEM(; optim_kwargs = merge(NoLimits.VEM().optim_kwargs, (; callback = cb))))
     @test NoLimits.get_params(r1; scale = :untransformed).omega_scal < 0.03
-    @test 17 < get_result(r1).notes.refine_iterations < 42
     @test get_objective(r1) ≈ 181.4521 atol = 1.0e-3
+    i0 = findlast(≈(0.3), sds)
+    @test i0 !== nothing
+    @test count(<(0.03), sds[i0:end]) == 1
+    @test sds[end] < 0.03
 end
 
 @testset "VEM: Normal RE sd from a tiny start does not collapse (#430)" begin
