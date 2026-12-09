@@ -872,11 +872,8 @@ end
     # ── AutoEnzyme is refused with a clear error, not an internal Enzyme failure ──
     @testset "AutoEnzyme adtype is refused at fit time" begin
         m = GHQuadrature(level = 1)
-        # positional constructor: the keyword one needs Enzyme loaded to normalize the adtype
-        m_enz = GHQuadrature(
-            m.level, m.optimizer, m.optim_kwargs, NoLimits.Optimization.AutoEnzyme(), m.inner,
-            m.multistart, m.lb, m.ub, m.ignore_model_bounds, m.precondition, m.update_schedule
-        )
+        # field copy: the keyword constructor needs Enzyme loaded to normalize the adtype
+        m_enz = NoLimits._with_fields(m, (; adtype = NoLimits.Optimization.AutoEnzyme()))
         @test_throws "does not support adtype = AutoEnzyme()" fit_model(dm, m_enz)
     end
 

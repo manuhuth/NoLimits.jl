@@ -3456,7 +3456,8 @@ function get_loglikelihood(
             iszero(w) && return
             lvl = level === :auto ? _ghq_auto_level(dm, batch_infos[bi]) : level
             parts[bi] = w * _ghq_batch_ll(
-                dm, batch_infos[bi], θu_re, const_cache, caches[c], lvl; inner = inner
+                dm, batch_infos[bi], θu_re, const_cache, caches[c], lvl; inner = inner,
+                scale = _ghq_scale_kwargs(get_method(res))
             )
         end
         any(==(-Inf), parts) && return -Inf
