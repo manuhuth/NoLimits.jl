@@ -11,10 +11,14 @@ The Laplace approximation is a widely used technique for integrating out random 
   integrated in their `d` additive-log-ratio coordinates `u_k = log(η_k / η_{d+1})`; the prior
   density in `u` includes the Jacobian of the change of variables. Empirical Bayes estimates
   are the modes in these coordinates, reported on the natural scale (they sum to 1).
-- Outcomes whose log-density is piecewise linear in the location, such as
-  `Distributions.Laplace`, are not supported: their data Hessian is 0 almost everywhere, so the
-  Laplace objective can grow without bound in the random-effect scale. `fit_model` warns for such
-  models; use [FOCEI](focei.md), [SAEM](saem.md) or [MCEM](mcem.md) instead.
+- For a `Distributions.Laplace` outcome, whose log-density is piecewise linear in the location,
+  the curvature of a batch is the Fisher information, as in [FOCEI](focei.md) with
+  `interaction = true`, so `Laplace` and `FOCEI` have the same objective for such a model. The
+  exact Hessian is not used there: its data term is 0 for a prediction that is linear in the
+  random effects, and at an empirical Bayes mode on a kink (an observation with zero residual)
+  it is one-sided, on a side set by rounding. A batch that also has an outcome family without
+  closed-form Fisher information keeps the exact Hessian, and `fit_model` warns; use
+  [SAEM](saem.md) or [MCEM](mcem.md) for such a model.
   [`get_marginal_likelihood`](@ref) scales its quadrature rule by the Fisher-information
   curvature for these outcomes, and needs a higher `level` than for smooth outcomes.
 - A `Distributions.Laplace` random effect has a kink at its location, and empirical Bayes
