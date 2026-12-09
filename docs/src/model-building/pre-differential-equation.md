@@ -137,7 +137,7 @@ end
 The following functions provide programmatic access to preDE internals:
 
 - `get_prede_names(prede)` - returns the declared preDE variable names.
-- `get_prede_syms(prede)` - returns the parsed symbol dependencies for each variable.
+- `get_prede_syms(prede)` - returns the symbols the preDE expressions depend on, as one vector for the whole block.
 - `get_prede_builder(prede)` - returns the evaluation function that computes preDE values from model inputs.
 
 ## Data-Model Constraint for Random Effects in preDE

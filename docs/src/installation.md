@@ -36,8 +36,8 @@ section below only when something tells you a package is missing.
 
 ## Optional Dependencies
 
-Model building, every estimation method, simulation and cross-validation work with the base
-install. A number of features depend on packages that are large, slow to load, or needed by
+Model building, every estimation method except `MCMC` and `VI`, simulation and
+cross-validation work with the base install. A number of features depend on packages that are large, slow to load, or needed by
 only some users, so they are not installed by default. Each is implemented as a
 [package extension](https://pkgdocs.julialang.org/v1/creating-packages/#Conditional-loading-of-code-in-packages-(Extensions)):
 add the package and `using` it alongside NoLimits, and the feature becomes available.
@@ -52,7 +52,7 @@ add the package and `using` it alongside NoLimits, and the feature becomes avail
 | LaTeX rendering of model equations (`show_equations(model; latex = true)`) | `Latexify` |
 | Bundled example datasets (`load_warfarin_from_monolix`) | `CSV` |
 | Copula-based random effects (`Copulas.SklarDist` in `@randomEffects`) | `Copulas` |
-| Reverse-mode differentiation through an ODE (`adtype = AutoEnzyme()`) | `SciMLSensitivity` |
+| Differentiation with Enzyme (`adtype = AutoEnzyme()`) | `Enzyme`; for a model with an ODE also `SciMLSensitivity` |
 
 For example, to fit a model and plot the result:
 

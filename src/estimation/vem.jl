@@ -154,9 +154,11 @@ effects: no inner mode finding or Hessian per objective evaluation, unlike Lapla
 The `penalty` and `extra_objective` keywords of [`fit_model`](@ref) act as for `Laplace`:
 both are functions of the natural-scale fixed effects, added (with ForwardDiff gradients
 for every `adtype`, as Laplace does) to the negative ELBO, to the `refine` objective and to
-the reported objective (`get_result(res).notes.elbo` stays the plain ELBO). Likelihood
-weights of the `DataModel` multiply the ELBO term of each random-effect batch, and its
-marginal-likelihood term in `refine` and in the reported objective. Random-effect levels
+the reported objective (`get_result(res).notes.elbo` stays the plain ELBO). The `weights`
+of the `DataModel` multiply the ELBO term of each random-effect batch, and its
+marginal-likelihood term in `refine` and in the reported objective; its
+`likelihood_weights` scale the conditional log-likelihood of each individual inside these
+terms. Random-effect levels
 fixed through `constants_re` are conditioned on, as for `Laplace`: they contribute the
 conditional likelihood of their observations, their prior density is not added (only
 whether the fixed value lies in the support of the random-effect distribution is checked),

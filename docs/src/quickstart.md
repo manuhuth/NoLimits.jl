@@ -151,7 +151,7 @@ random-effects plots.
 
 - [Model Building](model-building/index.md) - the full `@Model` specification language.
 - [Estimation](estimation/index.md) - every estimation method and the unified interface.
-- [Tutorials](tutorials/index.md) - thirteen end-to-end worked analyses,
+- [Tutorials](tutorials/index.md) - fourteen end-to-end worked analyses,
   including ODE-based models, neural-network components, count outcomes, and censoring.
 - [NLME Methodology](nlme-methodology.md) - the mathematical framework behind the methods.
 - [Troubleshooting](troubleshooting.md) - what to do when a fit fails or looks wrong.

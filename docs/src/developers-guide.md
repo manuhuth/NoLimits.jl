@@ -31,7 +31,8 @@ src/
 ├── data_model/          # DataModel construction, validation, batching, events
 ├── data_simulation/     # simulate_data / simulate_data_model
 ├── estimation/          # MLE, MAP, MCMC, VI, Laplace, FOCEI, GHQuadrature,
-│                        #   MCEM, SAEM, Pooled, Multistart, cross-validation, UQ
+│                        #   MCEM, SAEM, Pooled, Multistart, cross-validation
+├── uq/                  # Uncertainty quantification (Wald, profile, chain, MCMC refit)
 ├── plotting/            # Fits, VPC, residual and random-effect diagnostics
 ├── distributions/       # Custom outcome (HMM/Markov) and RE (flow) distributions
 ├── soft_trees/          # Soft decision trees
@@ -77,7 +78,8 @@ A few conventions are load-bearing and enforced throughout the codebase:
   (`julia -e 'using Runic; Runic.main(ARGS)' -- --inplace src test docs ext`), since the `Format`
   CI job fails on any diff.
 - **Static quality (Aqua.jl).** `test/aqua_tests.jl` runs `Aqua.test_all(NoLimits)` with no
-  ignore lists, so contributions must keep method ambiguities at zero, avoid type piracy, and
+  ignore lists (the ambiguity and persistent-task checks run separately, in
+  `test/aqua_ambiguities_tests.jl` and `test/aqua_persistent_tasks_tests.jl`), so contributions must keep method ambiguities at zero, avoid type piracy, and
   give every dependency a `[compat]` entry. It runs as part of the test suite.
 
 See the source of an existing estimation method (for example `src/estimation/laplace.jl`)

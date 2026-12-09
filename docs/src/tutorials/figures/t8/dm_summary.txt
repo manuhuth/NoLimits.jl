@@ -46,14 +46,17 @@ Median sampling interval per individual
 Outcome descriptive statistics (observation rows)
   Variable       n          mean            sd           min           q25        median           q75           max
   ------------------------------------------------------------------------------------------------------------------
-  y            360        5.3667        3.4196        0.0000        2.0000        4.0000        8.0000       13.0000
+  y            360        5.3694        3.4584        1.0000        2.0000        4.0000        8.0000       14.0000
+
+Outcome coverage (observation rows)
+  y : observed 360, missing 0, unit row
 
 Declared covariates
   name  kind       columns
   -------------------------------------
   t     Covariate  t
 
-Covariate descriptive statistics (observation rows)
+Covariate descriptive statistics (observation rows; constant covariates per individual)
   Variable       n          mean            sd           min           q25        median           q75           max
   ------------------------------------------------------------------------------------------------------------------
   t.t          360        2.5000        1.7078        0.0000        1.0000        2.5000        4.0000        5.0000

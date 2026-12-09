@@ -152,7 +152,7 @@ Helper functions
 
 ## Step 3: Build the DataModel and Configure Estimation
 
-A `DataModel` validates the data against the model and prepares the internal structures for estimation. We also configure the two estimators (500 iterations each).
+A `DataModel` validates the data against the model and prepares the internal structures for estimation. We also configure the two estimators (at most 500 iterations each).
 
 ```julia
 dm = DataModel(model, df; primary_id=:Tree, time_col=:age)
@@ -201,7 +201,7 @@ Random-effect distribution types
 
 Individual design diagnostics
   individuals with one observation              : 0
-  global observed time range                    : 118.0 to 1582.0
+  global observed time range                    : 118.0000 to 1582.0000
   unique observed time points                   : 7
   duplicate (ID, time) observation rows         : 0
   monotonic-time violations (observation order) : 0
@@ -209,32 +209,35 @@ Individual design diagnostics
 Observations per individual
   metric       n          mean            sd           min           q25        median           q75           max
   ----------------------------------------------------------------------------------------------------------------
-  count        5           7.0           0.0           7.0           7.0           7.0           7.0           7.0
+  count        5        7.0000        0.0000        7.0000        7.0000        7.0000        7.0000        7.0000
 
 Time span per individual
   metric       n          mean            sd           min           q25        median           q75           max
   ----------------------------------------------------------------------------------------------------------------
-  span         5        1464.0           0.0        1464.0        1464.0        1464.0        1464.0        1464.0
+  span         5     1464.0000        0.0000     1464.0000     1464.0000     1464.0000     1464.0000     1464.0000
 
 Median sampling interval per individual
   metric          n          mean            sd           min           q25        median           q75           max
   -------------------------------------------------------------------------------------------------------------------
-  median_dt       5         218.5           0.0         218.5         218.5         218.5         218.5         218.5
+  median_dt       5      218.5000        0.0000      218.5000      218.5000      218.5000      218.5000      218.5000
 
 Outcome descriptive statistics (observation rows)
   Variable            n          mean            sd           min           q25        median           q75           max
   -----------------------------------------------------------------------------------------------------------------------
-  circumference      35      115.8571        56.661          30.0          65.5         115.0         161.5         214.0
+  circumference      35      115.8571       56.6610       30.0000       65.5000      115.0000      161.5000      214.0000
+
+Outcome coverage (observation rows)
+  circumference : observed 35, missing 0, unit row
 
 Declared covariates
   name  kind       columns
   -------------------------------------
   age   Covariate  age
 
-Covariate descriptive statistics (observation rows)
+Covariate descriptive statistics (observation rows; constant covariates per individual)
   Variable       n          mean            sd           min           q25        median           q75           max
   ------------------------------------------------------------------------------------------------------------------
-  age.age       35      922.1429       484.787         118.0         484.0        1004.0        1372.0        1582.0
+  age.age       35      922.1429      484.7870      118.0000      484.0000     1004.0000     1372.0000     1582.0000
 ```
 
 ## Step 4: Fit with MLE and MAP
@@ -253,12 +256,12 @@ res_map = fit_model(dm, map_method; serialization=serialization, rng=Random.Xosh
 
 <!- injected:fe1-obj ->
 ```text
-(objective_mle = 158.39871272191726, objective_map = 168.53669404545343)
+(objective_mle = 158.39871272191724, objective_map = 168.53669404545346)
 ```
 
 These objectives are negative log-likelihood (MLE) and negative log-posterior (MAP); the extra prior terms make the MAP value not directly comparable to MLE's.
 
-The fit summary reports convergence, the final objective, and standard errors for every parameter with `calculate_se=true`:
+The fit summary reports convergence, the final objective, and the estimate of every parameter with `calculate_se=true`; standard errors come from `compute_uq`:
 
 ```julia
 fit_summary_mle = NoLimits.summarize(res_mle)
@@ -276,7 +279,8 @@ Overview
   inference                                : frequentist
   scale                                    : natural
   objective                                : 158.3987
-  iterations                               : 65
+  converged                                : true
+  iterations                               : 102
   free parameters shown (reported / total) : 4 / 4
 
 Parameter estimates
@@ -285,12 +289,12 @@ Parameter estimates
   a              192.6876
   k                0.0028
   t0             728.7564
-  σ                22.348
+  σ               22.3480
 
 Outcome data coverage
-  outcome             n_obs   n_missing
-  -------------------------------------
-  circumference          35           0
+  outcome             n_obs   n_missing          unit
+  ---------------------------------------------------
+  circumference          35           0           row
   TOTAL                  35           0
 ```
 
@@ -310,7 +314,7 @@ Extract the estimates on the natural (untransformed) scale and compare them side
 
 <!- injected:fe1-params ->
 ```text
-(mle = (a = 192.68759193577552, k = 0.002828584934064404, t0 = 728.7563832627657, σ = 22.34804785876128), map = (a = 191.8757304534822, k = 0.0028588792012859006, t0 = 724.0263172113838, σ = 22.184112443700283))
+(mle = (a = 192.68759189826906, k = 0.0028285849351257523, t0 = 728.7563831203108, σ = 22.348047851254528), map = (a = 191.87573046250733, k = 0.002858879200967548, t0 = 724.0263172571188, σ = 22.184112442620258))
 ```
 
 With only 35 observations the priors pull the MAP estimates noticeably, most so for weakly-constrained parameters like the asymptote `a` (few trees have neared their maximum size): MLE leaves it at the pure likelihood optimum, MAP shrinks it toward the prior mean. The gap closes as data accumulate, so a large MLE–MAP discrepancy flags a parameter the data alone cannot pin down.

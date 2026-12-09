@@ -1,6 +1,6 @@
 # Left-Censored Nonlinear Model (Laplace)
 
-In many biomedical assays, measurements below the lower limit of quantification (LLOQ) are *left-censored*: the value is known only to lie below a threshold. HIV viral load is the canonical case - assays report "undetectable" below ~50 copies/mL (≈1.7 on the log10 scale), and 30–40% of measurements can be censored in well-treated patients. Dropping these rows or substituting the limit biases estimates; the principled fix is a *censored likelihood*, where uncensored points contribute their density and censored points the cumulative probability of falling below the limit. This tutorial fits a bi-exponential decay model (fast then slow viral decline) to the `virload50` dataset (50 patients), with `LogNormal` random effects making it nonlinear in the random effects, using NoLimits' `censored(...)` syntax and the Laplace approximation.
+In many biomedical assays, measurements below the lower limit of quantification (LLOQ) are *left-censored*: the value is known only to lie below a threshold. HIV viral load is the canonical case - assays report "undetectable" below ~50 copies/mL (≈1.7 on the log10 scale), and 30 to 40% of measurements can be censored in well-treated patients. Dropping these rows or substituting the limit biases estimates; the principled fix is a *censored likelihood*, where uncensored points contribute their density and censored points the cumulative probability of falling below the limit. This tutorial fits a bi-exponential decay model (fast then slow viral decline) to the `virload50` dataset (50 patients), with `LogNormal` random effects making it nonlinear in the random effects, using `censored(...)` from `Distributions.jl` and the Laplace approximation.
 
 If your outcome is a discrete observed-state Markov model with ambiguous/set-valued state
 labels, use `coarsed(...)` instead of `censored(...)`. See the formulas documentation:
@@ -172,14 +172,13 @@ Helper functions
 
 ## Step 3: Build `DataModel` and Configure `Laplace`
 
-After building the `DataModel`, we configure Laplace, which integrates out the random effects with a second-order expansion around each subject's empirical-Bayes mode (see [Laplace](../estimation/laplace.md)). `inner_kwargs` controls the per-subject random-effects optimization and `optim_kwargs` the outer fixed-effects optimization; multistart is off here for speed.
+After building the `DataModel`, we configure Laplace, which integrates out the random effects with a second-order expansion around each subject's empirical-Bayes mode (see [Laplace](../estimation/laplace.md)). `optim_kwargs` is passed to the outer fixed-effects optimization; the per-subject random-effects modes are found by the default inner optimizer `NewtonInner`. Multistart is off here for speed.
 
 ```julia
 dm = DataModel(model, df; primary_id=:ID, time_col=:Time)
 
 laplace_method = NoLimits.Laplace(;
     optim_kwargs=(maxiters=400,),
-    inner_kwargs=(maxiters=150,),
     multistart_n=0,
     multistart_k=0,
 )

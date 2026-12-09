@@ -10,7 +10,7 @@ Often we know a dynamical system's structure - compartments and transfer pathway
 - Diagnose the fitted trajectories and observation distributions.
 
 !!! note "Packages this tutorial needs"
-    Besides NoLimits, the code below loads SimpleChains (the neural-network backend), CairoMakie (plotting) and CSV (reading the dataset). All three are [optional dependencies](../installation.md#Optional-Dependencies), so install them first: `using Pkg; Pkg.add(["SimpleChains", "CairoMakie", "CSV"])`.
+    Besides NoLimits, the code below loads SimpleChains (the neural-network backend), CairoMakie and AlgebraOfGraphics (plotting), CSV (reading the dataset) and Turing. All are [optional dependencies](../installation.md#Optional-Dependencies), so install them first: `using Pkg; Pkg.add(["SimpleChains", "CairoMakie", "AlgebraOfGraphics", "CSV", "Turing"])`.
 
 ## Step 1: Data Setup
 
@@ -234,7 +234,7 @@ Helper functions
 
 ## Step 3: Build the `DataModel` and Configure SAEM
 
-After building the `DataModel`, we fit with default SAEM (`NoLimits.SAEM()`): an adaptive-Metropolis E-step samples the random effects, a stochastic-approximation (Robbins-Monro) M-step updates the population parameters (see [SAEM](../estimation/saem.md)). No tuning is needed despite the high random-effect dimension - four network-weight vectors per subject.
+After building the `DataModel`, we fit with default SAEM (`NoLimits.SAEM()`): a Metropolis-Hastings E-step (the saemix-style `SaemixMH` sampler) samples the random effects, a stochastic-approximation (Robbins-Monro) M-step updates the population parameters (see [SAEM](../estimation/saem.md)). No tuning is needed despite the high random-effect dimension - four network-weight vectors per subject.
 
 ```julia
 dm = DataModel(model, df; primary_id=:ID, time_col=:t)
@@ -266,6 +266,9 @@ Overview
   outcomes                   : 1
   covariates (declared)      : 2
   random effects             : 4
+ODE states
+  states            : depot, center
+  flat elements (2) : depot, center
 
 Covariate classes
   varying  : 1
@@ -283,7 +286,7 @@ Random-effect distribution types
 
 Individual design diagnostics
   individuals with one observation              : 0
-  global observed time range                    : 0.0 to 24.65
+  global observed time range                    : 0.0000 to 24.6500
   unique observed time points                   : 78
   duplicate (ID, time) observation rows         : 0
   monotonic-time violations (observation order) : 0
@@ -291,22 +294,25 @@ Individual design diagnostics
 Observations per individual
   metric       n          mean            sd           min           q25        median           q75           max
   ----------------------------------------------------------------------------------------------------------------
-  count       12          11.0           0.0          11.0          11.0          11.0          11.0          11.0
+  count       12       11.0000        0.0000       11.0000       11.0000       11.0000       11.0000       11.0000
 
 Time span per individual
   metric       n          mean            sd           min           q25        median           q75           max
   ----------------------------------------------------------------------------------------------------------------
-  span        12       24.1992        0.2439          23.7         24.11        24.195        24.355         24.65
+  span        12       24.1992        0.2439       23.7000       24.1100       24.1950       24.3550       24.6500
 
 Median sampling interval per individual
   metric          n          mean            sd           min           q25        median           q75           max
   -------------------------------------------------------------------------------------------------------------------
-  median_dt      12        1.5092        0.0277         1.445        1.4975        1.5075        1.5312          1.55
+  median_dt      12        1.5092        0.0277        1.4450        1.4975        1.5075        1.5312        1.5500
 
 Outcome descriptive statistics (observation rows)
   Variable       n          mean            sd           min           q25        median           q75           max
   ------------------------------------------------------------------------------------------------------------------
-  y            132        4.9605        2.8564           0.0        2.8775         5.275          7.14          11.4
+  y            132        4.9605        2.8564        0.0000        2.8775        5.2750        7.1400       11.4000
+
+Outcome coverage (observation rows)
+  y : observed 132, missing 0, unit row
 
 Declared covariates
   name  kind               columns
@@ -314,19 +320,19 @@ Declared covariates
   t     Covariate          t
   d     ConstantCovariate  d
 
-Covariate descriptive statistics (observation rows)
+Covariate descriptive statistics (observation rows; constant covariates per individual)
   Variable       n          mean            sd           min           q25        median           q75           max
   ------------------------------------------------------------------------------------------------------------------
-  t.t          132        5.8946        6.8997           0.0         0.595          3.53           9.0         24.65
-  d.d          132      315.4398       14.3601        267.84       319.365        319.84       319.994        320.65
+  t.t          132        5.8946        6.8997        0.0000        0.5950        3.5300        9.0000       24.6500
+  d.d           12      315.4398       14.3601      267.8400      319.3650      319.8400      319.9940      320.6500
 
 Per-random-effect summary
   random effect  group  dist        levels  rows/level min        median           max
   ----------------------------------------------------------------------------------
-  etaA1          ID     MvNormal        12            11.0          11.0          11.0
-  etaA2          ID     MvNormal        12            11.0          11.0          11.0
-  etaC1          ID     MvNormal        12            11.0          11.0          11.0
-  etaC2          ID     MvNormal        12            11.0          11.0          11.0
+  etaA1          ID     MvNormal        12         11.0000       11.0000       11.0000
+  etaA2          ID     MvNormal        12         11.0000       11.0000       11.0000
+  etaC1          ID     MvNormal        12         11.0000       11.0000       11.0000
+  etaC2          ID     MvNormal        12         11.0000       11.0000       11.0000
 ```
 
 ## Step 4: Fit the Model and Inspect Results
@@ -349,7 +355,7 @@ res_saem = fit_model(
 
 <!- injected:t3-obj ->
 ```text
-(objective = -565.6734432525224, n_params = 29)
+(objective = -567.0219962819452, n_params = 29)
 ```
 
 `summarize` gives parameter estimates and convergence diagnostics:
@@ -367,52 +373,53 @@ Overview
   method                                   : saem
   inference                                : frequentist
   scale                                    : natural
-  objective                                : -565.6734
+  objective                                : -567.0220
+  converged                                : false
   iterations                               : 300
   free parameters shown (reported / total) : 1 / 29
 
 Parameter estimates
   parameter      Estimate
   -----------------------
-  sigma            1.2516
+  sigma            0.5611
 
 Outcome data coverage
-  outcome       n_obs   n_missing
-  -------------------------------
-  y               132           0
-  TOTAL           132           0
+  outcome       n_obs   n_missing          unit
+  ---------------------------------------------
+  y               132           0           row
+  TOTAL           132           0              
 
 Empirical Bayes random effects summary (across RE levels)
   random effect  component       n          mean            sd           q25        median           q75
   --------------------------------------------------------------------------------------------------
-  etaA1          etaA1_1        12       -3.2608         0.007       -3.2633       -3.2619        -3.259
-  etaA1          etaA1_2        12       -7.4295        0.0533       -7.4406       -7.4075       -7.4048
-  etaA1          etaA1_3        12       -0.3189        0.1671       -0.4456       -0.3247       -0.2511
-  etaA1          etaA1_4        12        1.7397        0.1548        1.6893        1.7748        1.8298
-  etaA1          etaA1_5        12        1.0381        0.0855        0.9877         1.037        1.0692
-  etaA1          etaA1_6        12        4.1726        0.2456        3.9889        4.1181        4.2466
-  etaA1          etaA1_7        12       -7.1985        0.2266       -7.3706       -7.2566        -7.106
-  etaA2          etaA2_1        12       -1.6694         0.025       -1.6635       -1.6615       -1.6615
-  etaA2          etaA2_2        12         2.149        0.0055        2.1491        2.1491        2.1492
-  etaA2          etaA2_3        12        1.5924         0.008        1.5908        1.5908        1.5916
-  etaA2          etaA2_4        12        2.2571          0.01         2.258         2.258        2.2618
-  etaA2          etaA2_5        12        2.7403         0.027        2.7463        2.7464        2.7469
-  etaA2          etaA2_6        12       -3.4498        0.0113       -3.4529       -3.4518       -3.4517
-  etaA2          etaA2_7        12        -2.902        0.0092       -2.9052       -2.9052       -2.9051
-  etaC1          etaC1_1        12        1.3359        0.2004         1.158        1.3366        1.4721
-  etaC1          etaC1_2        12        4.1416        0.0723        4.1114        4.1179        4.1545
-  etaC1          etaC1_3        12      -10.7082        0.0431      -10.7333      -10.7161       -10.689
-  etaC1          etaC1_4        12       -6.4091        0.0378       -6.4234       -6.4197       -6.4073
-  etaC1          etaC1_5        12        9.8789          0.12         9.826        9.8426        9.9084
-  etaC1          etaC1_6        12        4.3265        0.1072        4.2866        4.3572        4.3921
-  etaC1          etaC1_7        12        4.9443         0.118        4.9058        4.9601        5.0143
-  etaC2          etaC2_1        12       -2.5971        0.0053       -2.5966       -2.5954       -2.5954
-  etaC2          etaC2_2        12        7.5833        0.0395        7.5659        7.5693         7.581
-  etaC2          etaC2_3        12       -3.0693        0.0068        -3.072       -3.0707       -3.0684
-  etaC2          etaC2_4        12       -1.5788        0.1091       -1.6396       -1.6206       -1.5935
-  etaC2          etaC2_5        12        4.6203        0.0656        4.5629        4.6077        4.6731
-  etaC2          etaC2_6        12       -3.8042        0.0522       -3.8469       -3.8027       -3.7733
-  etaC2          etaC2_7        12       -3.7944        0.0685        -3.848       -3.7863       -3.7352
+  etaA1          etaA1_1        12       -3.8980        0.0174       -3.9065       -3.9034       -3.8950
+  etaA1          etaA1_2        12        0.6557        0.0640        0.6615        0.6790        0.6808
+  etaA1          etaA1_3        12       -0.6538        0.0458       -0.6930       -0.6472       -0.6222
+  etaA1          etaA1_4        12        0.2604        0.0223        0.2531        0.2592        0.2809
+  etaA1          etaA1_5        12        4.5324        0.0308        4.5146        4.5376        4.5529
+  etaA1          etaA1_6        12       -0.7326        0.0338       -0.7392       -0.7242       -0.7173
+  etaA1          etaA1_7        12       -4.6937        0.0319       -4.7169       -4.6949       -4.6755
+  etaA2          etaA2_1        12       -1.7874        0.0073       -1.7869       -1.7844       -1.7843
+  etaA2          etaA2_2        12       -0.9548        0.0153       -0.9505       -0.9493       -0.9492
+  etaA2          etaA2_3        12       -0.0038        0.0069       -0.0048       -0.0011       -0.0008
+  etaA2          etaA2_4        12       -0.1145        0.0073       -0.1156       -0.1143       -0.1140
+  etaA2          etaA2_5        12        1.8563        0.0072        1.8517        1.8589        1.8617
+  etaA2          etaA2_6        12        0.4176        0.0131        0.4106        0.4157        0.4178
+  etaA2          etaA2_7        12       -2.1901        0.0171       -2.1996       -2.1941       -2.1899
+  etaC1          etaC1_1        12        0.6727        0.1372        0.5810        0.6650        0.7468
+  etaC1          etaC1_2        12        2.7225        0.1393        2.7096        2.7552        2.8262
+  etaC1          etaC1_3        12       -5.6995        0.1718       -5.7241       -5.6775       -5.5979
+  etaC1          etaC1_4        12       -3.2092        0.0950       -3.2733       -3.1852       -3.1251
+  etaC1          etaC1_5        12        7.7135        0.2484        7.5803        7.6517        7.7090
+  etaC1          etaC1_6        12        3.1907        0.0995        3.1368        3.2058        3.2364
+  etaC1          etaC1_7        12        3.9076        0.0945        3.8457        3.9098        3.9744
+  etaC2          etaC2_1        12       -5.1578        0.1951       -5.1774       -5.0951       -5.0716
+  etaC2          etaC2_2        12       -1.1950        0.0228       -1.2042       -1.2020       -1.1865
+  etaC2          etaC2_3        12        0.9108        0.1672        0.8019        0.9304        1.0400
+  etaC2          etaC2_4        12       -0.8051        0.0623       -0.8554       -0.7941       -0.7723
+  etaC2          etaC2_5        12        3.6550        0.3644        3.5263        3.5719        3.5864
+  etaC2          etaC2_6        12        0.5364        0.1351        0.5051        0.5649        0.6014
+  etaC2          etaC2_7        12       -5.5215        0.3224       -5.6909       -5.5699       -5.4967
 ```
 
 ## Step 5: Visualize Fitted Trajectories

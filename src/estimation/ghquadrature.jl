@@ -52,8 +52,10 @@ Laplace approximation; `Laplace()` computes it faster, so use `level ≥ 3` here
 
 # Keyword Arguments
 - `level = :auto`: Smolyak accuracy level, error-controlled. The fit starts at 5 when some
-  random effect has bounded support and every batch has at most 3 RE dimensions (the
-  transport-space rule for bounded REs needs the higher level), else 3; with a `Gamma`,
+  random effect has a distribution other than `Normal`, `MvNormal`, `TDist` or
+  `NormalizingPlanarFlow` (bounded support such as `LogNormal` or `Beta`, but also, for
+  example, `Cauchy` or `Logistic`) and every batch has at most 3 RE dimensions (the
+  transport-space rule for such REs needs the higher level), else 3; with a `Gamma`,
   `Exponential`, `Weibull` or `Beta` random effect it starts at 7 when the largest batch has 2
   dimensions and at 4 when it has 4; afterwards the
   marginal log-likelihood at the estimate is recomputed with the next finer rule
@@ -65,6 +67,9 @@ Laplace approximation; `Laplace()` computes it faster, so use `level ≥ 3` here
   - `NamedTuple` (anisotropic): per-RE-group level, e.g.
     `level = (η_id = 3, η_site = 2)`.  RE groups not mentioned default to
     level 1.  The batch grid is the tensor product of per-group Smolyak grids.
+  - `Vector{Int}` (progressive): fit at each level in turn, each fit started from the
+    estimate of the previous one; the result is the fit at the last level, e.g.
+    `level = [1, 3, 5]`.
   The Smolyak weights are signed and the weight at the mode grows with the
   number of random effects `d` (−(d−1) at level 2, e.g. −7 for d = 8). A batch
   whose integrand is far from Gaussian can therefore get a negative signed sum;

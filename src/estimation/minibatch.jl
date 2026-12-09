@@ -252,7 +252,7 @@ the wrapped method's `FitResult`: `get_method` returns the wrapped method with i
 internal schedule set.
 
 ```julia
-fit_model(dm, MiniBatch(Laplace(); schedule = 8); rng = Xoshiro(1))
+fit_model(dm, MiniBatch(NoLimits.Laplace(); schedule = 8); rng = Xoshiro(1))
 fit_model(dm, MiniBatch(SAEM(); schedule = 20, em_variant = :scaled))
 ```
 """

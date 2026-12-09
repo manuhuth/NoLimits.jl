@@ -22,9 +22,9 @@ state dynamics.
 - `transition_matrix::AbstractMatrix{<:Real}`: row-stochastic transition matrix of shape
   `(n_states, n_states)`. Entry `[i, j]` is `P(State_t = j | State_{t-1} = i)`.
 - `emission_dists::Tuple`: tuple of `n_states` emission distributions, one per state.
-- `initial_dist::Distributions.Categorical`: prior over hidden states at the current time
-  step. Propagated one step via `transition_matrix` before computing the emission
-  likelihood.
+- `initial_dist::Distributions.Categorical`: distribution of the hidden state at the
+  previous time step. It is propagated one step via `transition_matrix` to give the state
+  distribution at the current step before the emission likelihood is computed.
 """
 struct DiscreteTimeDiscreteStatesHMM{
         M <: AbstractMatrix{<:Real}, E <: Tuple, D <: Distributions.Categorical,

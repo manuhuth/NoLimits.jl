@@ -98,7 +98,7 @@ When `n_samples` and `n_adapt` are not explicitly provided in `turing_kwargs`, N
 | `MH` | `2500` | `0` |
 | Other | `1000` | `0` |
 
-`NUTS` and `HMCDA` adapt their step size; static `HMC` and `MH` do not. `n_adapt` applies to `NUTS` only: NoLimits passes it to `Turing.sample` as `nadapts`, so the default of `500` also replaces the adaptation count of a sampler built as `NUTS(n_adapts, δ)`. To keep that count, set `n_adapt` (or `nadapts`) in `turing_kwargs`. `HMCDA` adapts for its own `n_adapts`, or for `nadapts` if given; `n_adapt` has no effect on it, and setting it with `HMCDA` raises a warning. With `NUTS`, `n_samples = 1` requires `n_adapt >= 1`.
+`NUTS` and `HMCDA` adapt their step size; static `HMC` and `MH` do not. `n_adapt` applies to `NUTS` only: NoLimits passes it to `Turing.sample` as `nadapts`, so the default of `500` also replaces the adaptation count of a sampler built as `NUTS(n_adapts, δ)`. To keep that count, set `n_adapt` (or `nadapts`) in `turing_kwargs`. `HMCDA` adapts for its own `n_adapts`, or for `nadapts` if given; `n_adapt` has no effect on it, and setting it with `HMCDA` raises a warning. With `NUTS`, `n_samples = 1` requires `n_adapt >= 1`; static `HMC` requires `n_samples >= 2`.
 
 Turing discards the adaptation iterations by default. If they are kept (`discard_adapt = false`, or `discard_initial` smaller than the adaptation count), NoLimits records how many rows of each returned chain were drawn during adaptation, after `thinning`, and posterior means, chain-based UQ and summaries skip those rows.
 
@@ -107,7 +107,7 @@ Turing discards the adaptation iterations by default. If they are kept (`discard
 `MCMC` interfaces directly with [Turing.jl](https://turinglang.org/). The interaction between NoLimits and Turing is as follows:
 
 - `sampler` is passed directly to `Turing.sample`. For `NUTS`, the adaptation count comes from `n_adapt` (see above), not from the sampler.
-- `turing_kwargs` are forwarded to `Turing.sample` after removing `n_samples` and `n_adapt`, which NoLimits handles explicitly. A key within two edits of `n_samples`, `n_adapt`, `n_chains` or `progress` (for example `n_sample`) raises a warning, since `Turing.sample` ignores unknown keywords.
+- `turing_kwargs` are forwarded to `Turing.sample` after removing `n_samples`, `n_adapt`, `n_chains`, `nchains` and `parallel`, which NoLimits handles explicitly. A key within two edits of `n_samples`, `n_adapt`, `n_chains` or `progress` (for example `n_sample`) raises a warning, since `Turing.sample` ignores unknown keywords.
 - `n_chains` (alias `nchains`) runs several chains through Turing's multi-chain `sample` method, with `parallel` as the ensemble algorithm (default `MCMCSerial()`, or `MCMCThreads()`/`MCMCDistributed()`). The chain then has one slice per chain, and posterior means, chain-based UQ and summaries pool all chains. A `theta_0_untransformed` start is used for every chain.
 - If `progress` is not set in `turing_kwargs`, NoLimits uses the value from `MCMC(progress=...)`.
 - If `verbose` is not set in `turing_kwargs`, the default is `false`.
@@ -293,16 +293,23 @@ prior.
 The matrix ``\Sigma(z)`` is periodic in the rotation coefficients (a 2x2 block is unchanged when
 its coefficient moves by ``\pi``), so on all of ``\mathbb{R}^d`` this density has no finite
 normalizing constant. The rotation of each block is therefore restricted to a bounded domain
-on which every matrix in ``S`` has the same finite number of preimages: the coefficient of a
+on which every matrix in ``S`` has the same finite number of preimages when the fixed
+eigenvalues within each block are distinct: the coefficient of a
 2x2 block lies in the interval of length ``\pi`` centered at its value in ``z_0`` (the free
 coordinates of the block's initial value), and the antisymmetric generator of a block of 3 or
 more dimensions has spectral norm at most ``\pi``. On this domain the target is proper, and
 the matrices ``\Sigma(z)`` of the draws follow the restricted prior (times the likelihood).
 
+If two fixed eigenvalues in one block are equal, rotations within their common eigenspace
+leave ``\Sigma(z)`` unchanged. Then ``J(z)`` does not have full rank, ``\det(J^\top J) = 0``,
+and the computed volume term is ``-\infty`` or a value determined by rounding errors. Such
+blocks are not rejected; use distinct fixed eigenvalues within a block with `MCMC`, `VI` and
+`:mcmc_refit`.
+
 Turing draws the log-eigenvalues from ``N(z_{0,k}, 1)`` and a 2x2 rotation coefficient from the
 uniform distribution on its interval (sampled through a logit link, so it never leaves the
 interval), and adds the difference between ``\log \pi`` and this density to the log density, so
-the target is exact. The default `MH()` sampler, which proposes from the prior, therefore proposes
+the target is exact. `MH()` with its default proposal, which proposes from the prior, therefore proposes
 ``z`` from these distributions. The domain of a larger block is enforced by a log density of
 ``-\infty`` outside it; `VI` does not support such blocks and raises an error. A
 `theta_0_untransformed` start is mapped to ``z``, with a 2x2 rotation coefficient moved by a
