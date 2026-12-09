@@ -1066,6 +1066,17 @@ end
     return Expr(:block, Expr(:meta, :inline), ex)
 end
 
+# FOCE at a Float64 θ (#641): the outcome distributions at the prior mean m(θ), which no b
+# changes, and those at the last Float64 b evaluated (the accepted trial of a Newton step
+# is the point of its next Jacobian pass). `key`: the (dm, batch, constants) they belong to.
+mutable struct _FOCEMemo
+    key::Any
+    mean_dists::Any   # nothing: not evaluated
+    b::Vector{Float64}
+    b_dists::Any      # nothing: not evaluated
+end
+_FOCEMemo() = _FOCEMemo(nothing, nothing, Float64[], nothing)
+
 # θ-only work shared across the many b-evaluations of one batch at a fixed θ:
 # the symmetrized parameter vector and the per-(RE, free-level) distribution
 # NamedTuples (full builder outputs, so `_logpdf_re_static` keeps its static
@@ -1080,7 +1091,9 @@ struct BatchThetaContext{TH, D, L}
     θ_re::TH
     dists::D          # Vector (per RE) of Vector (per free level) of builder NamedTuples
     prior_hess::L     # nothing, or cached Λ (all-Gaussian REs only)
+    foce::_FOCEMemo   # FOCE outcome distributions that stay valid at this θ (focei.jl)
 end
+BatchThetaContext(θ_re, dists, prior_hess) = BatchThetaContext(θ_re, dists, prior_hess, _FOCEMemo())
 const _LaplaceThetaCtx = BatchThetaContext
 
 function build_batch_theta_context(
@@ -1151,7 +1164,7 @@ function _ctx_with_prior_hess(
     lp = _FOCEIPriorLogf(dm, batch_info, tctx.θ_re, const_cache, cache, tctx)
     cfg = _focei_cfg!(() -> _prior_hess_cfg(lp, b), cache, :prior_hess, lp, b)
     Λ = -ForwardDiff.hessian(lp, b, cfg, Val(false))
-    return _LaplaceThetaCtx(tctx.θ_re, tctx.dists, Λ)
+    return _LaplaceThetaCtx(tctx.θ_re, tctx.dists, Λ, tctx.foce)
 end
 
 # Exception-safe variant of `_build_theta_ctx`: a degenerate θ falls back to
