@@ -876,14 +876,17 @@ function _mcem_center!(
             nS = size(S, 2)
             w = weights_by_batch === nothing || !isassigned(weights_by_batch, bi) ?
                 fill(wb / nS, nS) : wb .* weights_by_batch[bi] ./ sum(weights_by_batch[bi])
-            for m in 1:nS, i in idx[bi]
+            # each level carries its likelihood weight (see the centering section in saem.jl)
+            lw = _cs_level_weights(dm, batch_infos[bi], re_names, p.re)
+            for m in 1:nS, (j, i) in enumerate(idx[bi])
+                wl = w[m] * lw[j]
                 if lnm
                     (S[i, m] > 0 && isfinite(prior_locs[bi][i])) || continue
-                    s += w[m] * (log(S[i, m]) - prior_locs[bi][i])
+                    s += wl * (log(S[i, m]) - prior_locs[bi][i])
                 else
-                    s += w[m] * (S[i, m] - prior_means[bi][i])
+                    s += wl * (S[i, m] - prior_means[bi][i])
                 end
-                wsum += w[m]
+                wsum += wl
             end
         end
         wsum > 0 || continue
@@ -1861,7 +1864,7 @@ function _fit_model(
     center_pairs = _saem_detect_centering_pairs(
         dm, free_names; lognormal = true, penalty = penalty,
         extra_objective = extra_objective, lb = user_lb, ub = user_ub,
-        constants_re = constants_re
+        constants_re = constants_re, skip_res = _cs_mixed_weight_res(dm)
     )
     # the IS E-step disables the closed form (cf_on = false): no parameter ignores lb/ub then
     cf_targets = cf_on ? _em_closed_form_targets(_cf_cfg) : Symbol[]

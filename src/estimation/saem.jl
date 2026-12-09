@@ -2168,6 +2168,12 @@ end
 # and chains of (η - prior mean) maximizes the Gaussian RE prior along the shift (for a
 # vector RE only when every component is centered, then it is the exact joint optimum for
 # any Ω), and the applied shift is γ·δ. Same estimand; only the path changes.
+#
+# Likelihood weights (#626): the M-step in a solves Σ_i v_i E[∂log p(y_i | a + η)/∂a] = 0 under
+# the unweighted posterior. When all individuals on level k share one weight v_k, the level's
+# term equals v_k E[η_k - μ_k] / ω² (posterior stationarity in η_k), so δ weights level k by
+# v_k and vanishes exactly at the solution; the unweighted mean does not. A random effect with
+# a level on which the weights differ has no such form in the draws and is not paired.
 
 _cs_is_term(ex, re::Symbol, k::Int) =
     k == 0 ? ex === re : (
@@ -2242,7 +2248,7 @@ end
 function _saem_detect_centering_pairs(
         dm::DataModel, free_names::Vector{Symbol}; lognormal::Bool = false,
         penalty::NamedTuple = NamedTuple(), extra_objective = nothing,
-        lb = nothing, ub = nothing, constants_re::NamedTuple = NamedTuple()
+        lb = nothing, ub = nothing, constants_re::NamedTuple = NamedTuple(), skip_res = ()
     )
     # The shift after each M-step would undo a penalty, extra objective or user bound (#421).
     # A pinned level of the RE would not be shifted, so a + η would change for it.
@@ -2252,7 +2258,7 @@ function _saem_detect_centering_pairs(
     fe = get_fixed(model)
     lines = Any[]
     append!(lines, get_formulas_ir(get_formulas(model)).lines)
-    excluded = Set{Symbol}()
+    excluded = Set{Symbol}(skip_res)
     de = model.de
     if de !== nothing
         de.prede !== nothing && append!(lines, de.prede.meta.lines)
@@ -2401,6 +2407,26 @@ function _cs_batch_indices(info::REBatchInfo, re_names, re::Symbol, k::Int)
     return [k == 0 ? first(r) : r[k] for r in get_ranges(meta)]
 end
 
+# Random effects with a level whose individuals differ in their likelihood weight.
+function _cs_mixed_weight_res(dm::DataModel)
+    v = get_likelihood_weights(dm)
+    rc = get_laplace_cache(get_re_group_info(dm))
+    (v === nothing || rc === nothing) && return Symbol[]
+    ids = get_ind_level_ids(rc)
+    function mixed(ri)
+        seen = Dict{Int, Float64}()
+        return any(get!(seen, id, v[i]) != v[i] for i in eachindex(v) for id in ids[i][ri])
+    end
+    return Symbol[re for (ri, re) in enumerate(get_re_names(rc)) if mixed(ri)]
+end
+
+# Likelihood weight of every level of `re` in one batch, in the order of `_cs_batch_indices`
+# (1 without likelihood weights; the levels of a paired RE carry one weight each).
+function _cs_level_weights(dm::DataModel, info::REBatchInfo, re_names, re::Symbol)
+    ri = findfirst(==(re), re_names)
+    return Float64[_ind_lik_weight(dm, i) for i in get_reps(get_re_info(info)[ri])]
+end
+
 # Replace entry ix[j] of every stored and chain RE value of batch `bi` by f(value, j).
 function _saem_map_b!(
         f::F, ix, bi::Int, info, b_current, b_chains, last_chain_params, sample_store, re_names
@@ -2454,12 +2480,14 @@ function _saem_center!(
         means = lnm ? [_re_lognormal_loc_b(dm, info, θu, cache, re_names) for info in batch_infos] : prior_means
         idx = [_cs_batch_indices(info, re_names, p.re, p.k) for info in batch_infos]
         for bi in eachindex(batch_infos)
-            # the RE prior term of each batch carries its likelihood weight
+            # the RE prior term of each batch carries its batch weight, each level its v
             wb = _batch_weight(dm, get_inds(batch_infos[bi]))
             iszero(wb) && continue
-            for c in 1:n_chains, i in idx[bi]
-                s += wb * ((lnm ? log(b_chains[bi][c][i]) : b_chains[bi][c][i]) - means[bi][i])
-                n += wb
+            lw = _cs_level_weights(dm, batch_infos[bi], re_names, p.re)
+            for c in 1:n_chains, (j, i) in enumerate(idx[bi])
+                wl = wb * lw[j]
+                s += wl * ((lnm ? log(b_chains[bi][c][i]) : b_chains[bi][c][i]) - means[bi][i])
+                n += wl
             end
         end
         n == 0 && continue
@@ -5095,7 +5123,7 @@ function _fit_model(
     user_ub = _em_named_bounds(method.ub, θ0_t, base_free_names, "SAEM")
     center_pairs = _saem_detect_centering_pairs(
         dm, base_free_names; lognormal = true, penalty = penalty, extra_objective = extra_objective,
-        lb = user_lb, ub = user_ub, constants_re = fixed_maps
+        lb = user_lb, ub = user_ub, constants_re = fixed_maps, skip_res = _cs_mixed_weight_res(dm)
     )
     cf_targets = _em_closed_form_targets(_cf_cfg)
     _em_warn_closed_form_bounds(cf_targets, user_lb, user_ub, "SAEM")
