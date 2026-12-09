@@ -1942,14 +1942,18 @@ end
         return s
     end
     a_w = -wscore_a(0.0) / (wscore_a(1.0) - wscore_a(0.0))
-    # (MCEM returns its last iterate: 400 draws per E-step keep its Monte Carlo sd near 0.01)
-    for mfit in (NoLimits.SAEM(; progress = false, louis = false), NoLimits.MCEM(; progress = false, louis = false, sample_schedule = 400))
-        @testset "centering with likelihood_weights: $(nameof(typeof(mfit)))" begin
-            rc_ = fit_model(
-                dmr, mfit; serialization = ser, rng = Random.Xoshiro(4), store_eb_modes = false,
-                constants = (; ω_e = θ.ω_e, ω_s = θ.ω_s, σ = θ.σ)
-            )
-            @test NoLimits.get_params(rc_; scale = :untransformed).a ≈ a_w atol = 0.05
+    # Mean over 20 seeds: one fit has a Monte Carlo sd of 0.03 (SAEM) and 0.02 (MCEM with
+    # 400 draws per E-step; 0.1 with the default 25).
+    for (M, kw) in ((NoLimits.SAEM, (;)), (NoLimits.MCEM, (; sample_schedule = 400)))
+        @testset "centering with likelihood_weights: $(nameof(M))" begin
+            a_fit = map(1:20) do seed
+                rc_ = fit_model(
+                    dmr, M(; progress = false, louis = false, kw...); serialization = ser, rng = Random.Xoshiro(seed),
+                    store_eb_modes = false, constants = (; ω_e = θ.ω_e, ω_s = θ.ω_s, σ = θ.σ)
+                )
+                NoLimits.get_params(rc_; scale = :untransformed).a
+            end
+            @test sum(a_fit) / 20 ≈ a_w atol = 0.03
         end
     end
     # Louis information (#441) at fixed θ and fixed draws vs per-draw ForwardDiff oracles:
