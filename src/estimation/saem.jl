@@ -687,13 +687,20 @@ that `Laplace`/`FOCEI`/`GHQuadrature` maximize.
   that iteration (existing behavior). Has no effect when `mstep_sa_on_params=false`.
 - `retry_mcmc_steps::Int = 1`: number of MCMC steps per retry attempt. Kept small
   (default 1) since the goal is merely to escape the bad RE value, not to fully mix.
-- `louis = :posterior`: observed Fisher information for Wald UQ, estimated with Louis'
-  identity (Louis 1982) from posterior draws of the random effects and stored in the fit
-  result. `compute_uq(res; method = :wald)` then uses it in place of the FOCEI/Laplace
-  marginal Hessian (diagnostic `approximation_method = :louis`); an explicit `re_approx`,
+- `louis = :deferred`: observed Fisher information for Wald UQ, estimated with Louis'
+  identity (Louis 1982) from posterior draws of the random effects.
+  `compute_uq(res; method = :wald)` uses it in place of the FOCEI/Laplace marginal Hessian
+  (diagnostic `approximation_method = :louis`); an explicit `re_approx`,
   `re_approx_method`, `constants` or `constants_re` in `compute_uq` selects the marginal
   Hessian again. Values:
-  - `:posterior` (default): a post-fit phase of `louis_draws` iterations, the stochastic
+  - `:deferred` (default): the `:posterior` phase below runs at the first such
+    `compute_uq` call instead of in the fit, from copies of the fit's final chains and
+    random-number streams, so it gives bitwise the information of `:posterior`; the result is
+    cached in the fit. Until then `get_notes(res).louis.status` is `:deferred`. A fit with
+    `store_data_model = false` needs `compute_uq(res; dm)` with the fitted data (other data:
+    marginal Hessian, with a warning). `save_fit` does not keep the deferred state, and
+    `converged` is decided as with `louis = false`.
+  - `:posterior`: a post-fit phase of `louis_draws` iterations, the stochastic
     approximation of the information of Kuhn and Lavielle (2005). θ is frozen at the
     estimate, copies of the last chains continue with forked per-batch random-number
     generators (no new burn-in), and the Louis integrand of every iteration enters an
@@ -714,19 +721,22 @@ that `Laplace`/`FOCEI`/`GHQuadrature` maximize.
   information give the distance of the estimate from the maximum of the likelihood in
   standard errors (`get_notes(res).score_check`). A fit that ran to `maxiters` is converged
   when this distance is small, and a fit that stopped early is not when it is large. With
-  `:online` and `false` a sample of 50 E-steps, which is not stored, serves the same purpose.
+  `:deferred`, `:online` and `false` a sample of 50 E-steps, which is not stored, serves the
+  same purpose.
   The limits are stricter for a random-effect spread without a scale step.
   Louis draws no random numbers from the fit's streams, so the estimates are bitwise
   identical for every value. No information is stored under `MiniBatch` or
-  `anneal_to_fixed`.
+  `anneal_to_fixed`. A fit restored with `load_fit` keeps `get_notes(res).louis`, but Wald
+  UQ of a restored SAEM fit needs a refit (`load_fit` does not keep the method options).
   `get_notes(res).louis` also stores a batch-means estimate of the Monte Carlo error of
   the Louis standard errors under `:posterior` (`se_mc`, `se_mc_rel`); when a relative error
   exceeds 10 %, `compute_uq` warns and falls back to the marginal Hessian. Standard errors
   with an estimated error of 5 to 10 % are compared with the curvature of the Laplace
   marginal likelihood (`curvature`); a difference above 15 % has the same effect. The error
   is large for the SD of a random effect with few levels.
-- `louis_draws::Int = 500`: E-step iterations of the `:posterior` phase, and of the convergence check
-  with `louis = false` or `:online` when the spread of a random effect has no full scale step.
+- `louis_draws::Int = 500`: E-step iterations of the `:posterior` (and `:deferred`) phase, and of
+  the convergence check with `louis = :deferred`, `false` or `:online` when the spread of a random
+  effect has no full scale step.
 """
 struct SAEM{O, K, A, SO, L, U} <: FittingMethod
     optimizer::O
@@ -811,7 +821,7 @@ function SAEM(;
         store_diagnostics::Bool = false,
         diagnostics_every::Int = 1,
         precondition::Bool = true,
-        louis::Union{Bool, Symbol} = :posterior,
+        louis::Union{Bool, Symbol} = :deferred,
         louis_draws::Int = _LOUIS_DRAWS
     )
     q_store_epsilon = Float64(q_store_epsilon)
@@ -5344,10 +5354,9 @@ function _fit_model(
     louis_status = method.saem.louis === :off ? :off :
         method.saem.update_schedule !== :all ? :minibatch :
         do_anneal ? :anneal_to_fixed : :ok
-    louis_st = louis_status === :ok ? _louis_init(
-            dm, batch_infos,
-            _LouisThetaMap(axs_free, θ_const_t, axs_full, louis_names, inv_transform),
-            const_cache, Vector{Float64}(collect(θt_full_init[louis_names]));
+    louis_map = _LouisThetaMap(axs_free, θ_const_t, axs_full, louis_names, inv_transform)
+    louis_st = louis_status === :ok && method.saem.louis !== :deferred ? _louis_init(
+            dm, batch_infos, louis_map, const_cache, Vector{Float64}(collect(θt_full_init[louis_names]));
             ode_args = ode_args, ode_kwargs = ode_kwargs, serialization = serialization,
             segments = method.saem.louis === :posterior ? _LOUIS_MC_SEGMENTS : 0
         ) : nothing
@@ -5356,9 +5365,7 @@ function _fit_model(
     score_short = 0 < length(score_x0) <= _SAEM_SCORE_MAX_COORDS
     score_st = method.saem.update_schedule !== :all || do_anneal ? nothing :
         method.saem.louis === :posterior ? louis_st : !score_short ? nothing : _louis_init(
-            dm, batch_infos,
-            _LouisThetaMap(axs_free, θ_const_t, axs_full, louis_names, inv_transform),
-            const_cache, score_x0; ode_args = ode_args, ode_kwargs = ode_kwargs,
+            dm, batch_infos, louis_map, const_cache, score_x0; ode_args = ode_args, ode_kwargs = ode_kwargs,
             serialization = serialization, segments = _LOUIS_MC_SEGMENTS
         )
     score_offset = louis_check || score_st === nothing ? nothing : _em_offset(penalty, extra_objective) ∘ score_st.map
@@ -6168,7 +6175,18 @@ function _fit_model(
     θ_hat_u = inv_transform(θ_hat_t)
 
     louis_coords = _flat_names_for_free(fe, louis_names)
-    louis_note = if louis_st === nothing
+    louis_deferred = nothing
+    louis_note = if louis_status === :ok && method.saem.louis === :deferred
+        louis_deferred = _LouisDeferred(
+            (;
+                map = louis_map, names = copy(louis_names), batch_rngs = deepcopy(batch_rngs),
+                chains = deepcopy(last_chain_params), nc = effective_n_chains, iter = length(diag.Q_hist),
+                tkwargs = tkwargs, constants_re = fixed_maps, penalty = penalty, extra_objective = extra_objective,
+                ode_args = ode_args, ode_kwargs = ode_kwargs, serialization = serialization, check = louis_check,
+            )
+        )
+        _louis_note(:deferred)
+    elseif louis_st === nothing
         _louis_note(louis_status)
     elseif method.saem.louis === :posterior
         _louis_reset!(louis_st)   # used by the checks during the fit
@@ -6237,6 +6255,7 @@ function _fit_model(
         # stride of `diagnostics.θ_hist` (kept so reloaded fits can plot EM trajectories)
         diagnostics_every = method.saem.diagnostics_every,
         louis = louis_note,
+        louis_deferred = louis_deferred,
         score_check = score_check === nothing ? nothing :
             (; coords = louis_coords, score_check.distance, score_check.mc_sd),
     )

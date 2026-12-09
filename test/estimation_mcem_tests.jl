@@ -93,7 +93,7 @@ const _MCEM_OFFSET_DM = DataModel(
     method = NoLimits.MCEM()
     @test method.e_step isa NoLimits.MCEM_MCMC
     @test method.e_step.sampler isa SaemixMH
-    @test method.louis === :posterior   # #485: fresh draws at θ̂, as SAEM
+    @test method.louis === :deferred   # #485 draws at θ̂, taken by compute_uq (#642)
     @test method.ebe.multistart_n == 50
     @test method.ebe.multistart_k == 1
     @test method.ebe.sampling == :lhs

@@ -450,7 +450,7 @@ end
     # about half of the seeds give an indefinite matrix: take the first one
     fits = (
         fit_model(
-                dm, NoLimits.SAEM(; maxiters = 60, progress = false, louis_draws = 30);
+                dm, NoLimits.SAEM(; maxiters = 60, progress = false, louis = :posterior, louis_draws = 30);
                 rng = Xoshiro(s), theta_0_untransformed = θ0
             ) for s in 1:20
     )

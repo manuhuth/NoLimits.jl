@@ -63,6 +63,17 @@ This release changes the plotting API without deprecation paths:
 
 ### Changes
 
+- Default behaviour: `SAEM` and `MCEM` default to the new `louis = :deferred` (#642). The
+  post-fit Louis phase (`louis_draws` E-steps or draws, about half of the warm fit time on
+  small ODE problems) now runs at the first `compute_uq(res; method = :wald)` that uses it,
+  from copies of the fit's final chains and random-number streams, so the information and
+  the Wald results are bitwise those of `louis = :posterior`; the result is cached in the
+  fit. Estimates are unchanged. Differences from the old default `:posterior`, which stays
+  available: `get_notes(res).louis.status` is `:deferred` after the fit; SAEM decides
+  `converged` (and `get_notes(res).score_check`) with the 50-E-step check that
+  `louis = false` uses, so `get_converged` can differ from the old default for the same seed;
+  a fit made with `store_data_model = false` needs `compute_uq(res; dm)` with the fitted
+  data; `save_fit` drops the deferred state. `MCEM(louis = :online)` stays eager.
 - `RealLiePSDMatrix` with `fix_eigenvalues`: when two or more fixed eigenvalues of one block
   are equal (log-eigenvalues within `sqrt(eps())`, which are then set to one value), the
   rotation coefficients between these dimensions are no longer free parameters (#630).

@@ -390,13 +390,13 @@ function _louis_matrices(S::AbstractMatrix, Δw::AbstractMatrix, Δu::AbstractMa
     return A, B
 end
 
-# louis keyword -> :posterior, :online or :off.
+# louis keyword -> :deferred, :posterior, :online or :off.
 function _louis_mode(label::AbstractString, louis, louis_draws::Int)
     louis === false && return :off
-    (louis isa Symbol && louis in (:posterior, :online)) ||
-        throw(ArgumentError("$label: louis must be :posterior, :online or false. Got: $(repr(louis))"))
-    louis === :posterior && louis_draws < 1 &&
-        throw(ArgumentError("$label: louis_draws must be ≥ 1 for louis = :posterior. Got: $louis_draws"))
+    (louis isa Symbol && louis in (:deferred, :posterior, :online)) ||
+        throw(ArgumentError("$label: louis must be :deferred, :posterior, :online or false. Got: $(repr(louis))"))
+    louis in (:deferred, :posterior) && louis_draws < 1 &&
+        throw(ArgumentError("$label: louis_draws must be ≥ 1 for louis = :$louis. Got: $louis_draws"))
     return louis
 end
 
@@ -700,8 +700,72 @@ function _mcem_louis_draws(
     return smp, ws
 end
 
-# Stored Louis information of an SAEM/MCEM fit, or `nothing` for the marginal-Hessian path:
-# an explicit re_approx / re_approx_method or changed constants select that path.
+# louis = :deferred (#642): the :posterior phase of a finished fit, run at the first Wald
+# compute_uq that uses it. The state holds copies of the fit's final chains and per-batch
+# streams, so the result is bitwise that of :posterior; `note` caches it.
+mutable struct _LouisDeferred{S}
+    const state::S
+    note::Any
+    const lock::ReentrantLock
+end
+_LouisDeferred(state) = _LouisDeferred(state, nothing, ReentrantLock())
+
+_louis_deferred_draws!(m::SAEM, st, s, dm, batch_infos, const_cache, θu, x) = _saem_louis_postfit!(
+    st, dm, _sampling_dm(dm), batch_infos, θu, x, const_cache, m.saem.sampler, s.tkwargs,
+    s.batch_rngs, get_re_names(get_random(get_model(dm))), true, s.chains, s.nc, s.serialization,
+    m.saem.louis_draws, s.iter
+)
+
+function _louis_deferred_draws!(m::MCEM, st, s, dm, batch_infos, const_cache, θu, x)
+    smp, ws = _mcem_louis_draws(
+        _sampling_dm(dm), batch_infos, θu, const_cache, st.cache isa Vector ? st.cache[1] : st.cache,
+        m.e_step, s.use_mcmc, s.batch_rngs, get_re_names(get_random(get_model(dm))), s.re_types,
+        s.chains, s.proposal_blocks, m.louis_draws, s.iter
+    )
+    return _louis_average!(
+        st, dm, batch_infos, x, bi -> eachcol(smp[bi]), bi -> ws === nothing ? nothing : ws[bi], s.serialization
+    )
+end
+
+function _louis_deferred_run(res, s)
+    dm = get_data_model(res)
+    const_cache = _build_constants_cache(dm, s.constants_re)
+    _, batch_infos, _ = _build_re_batch_infos(dm, s.constants_re)
+    x = Vector{Float64}(collect(get_params(res; scale = :transformed)[s.names]))
+    st = _louis_init(
+        dm, batch_infos, s.map, const_cache, x; ode_args = s.ode_args, ode_kwargs = s.ode_kwargs,
+        serialization = s.serialization, segments = _LOUIS_MC_SEGMENTS
+    )
+    _louis_deferred_draws!(get_method(res), st, s, dm, batch_infos, const_cache, get_params(res; scale = :untransformed), x)
+    note = _louis_finish(st, dm, batch_infos, _flat_names_for_free(get_fixed(get_model(dm)), s.names); check = s.check)
+    return _louis_curvature(
+        note, dm, st.map, x; constants_re = s.constants_re, penalty = s.penalty,
+        extra_objective = s.extra_objective, ode_args = s.ode_args, ode_kwargs = s.ode_kwargs,
+        serialization = s.serialization
+    )
+end
+
+# The Louis note of a deferred fit, or `nothing` (with a warning) when it cannot be computed.
+function _louis_resolve_deferred(res, notes)
+    d = get(notes, :louis_deferred, nothing)
+    if d === nothing
+        @warn "The Louis information of this fit was deferred to compute_uq and not kept; Wald UQ uses the FOCEI/Laplace marginal Hessian instead. Refit to use it." status = :deferred
+        return nothing
+    end
+    fp = _fit_kw(res, :data_fingerprint, nothing)
+    if fp !== nothing && fp != _data_fingerprint(get_data_model(res))
+        @warn "The Louis information of this fit needs the fitted data, and the DataModel passed to compute_uq differs from it; Wald UQ uses the FOCEI/Laplace marginal Hessian instead." status = :deferred
+        return nothing
+    end
+    return lock(d.lock) do
+        d.note === nothing && (d.note = _louis_deferred_run(res, d.state))
+        d.note
+    end
+end
+
+# Stored (or, for louis = :deferred, computed) Louis information of an SAEM/MCEM fit, or
+# `nothing` for the marginal-Hessian path: an explicit re_approx / re_approx_method or changed
+# constants select that path.
 function _louis_for_uq(res, source_method, re_approx, re_approx_method, constants, constants_re, coords)
     source_method isa Union{SAEM, MCEM} || return nothing
     notes = get_notes(res)
@@ -709,6 +773,10 @@ function _louis_for_uq(res, source_method, re_approx, re_approx_method, constant
     lou = notes.louis
     (re_approx === :auto && re_approx_method === nothing) || return nothing
     (constants === nothing && constants_re === nothing) || return nothing
+    if lou.status === :deferred
+        lou = _louis_resolve_deferred(res, notes)
+        lou === nothing && return nothing
+    end
     if lou.status !== :ok
         # the marginal Hessian is that of the declared model (#579)
         anneal_note = lou.status === :anneal_to_fixed ?

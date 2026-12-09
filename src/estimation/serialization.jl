@@ -296,15 +296,19 @@ function _strip_method_result(r::FrequentistREResult)
     )
 end
 
+# The louis = :deferred state (chains, samplers, closures) is not saved (#642).
+_strip_louis_deferred(notes) = notes isa NamedTuple && haskey(notes, :louis_deferred) ?
+    merge(notes, (; louis_deferred = nothing)) : notes
+
 function _strip_method_result(r::MCEMResult)
     return SavedMCEMResult(
-        _strip_solution(r.solution), r.objective, r.iterations, r.notes, get_eb_modes(r)
+        _strip_solution(r.solution), r.objective, r.iterations, _strip_louis_deferred(r.notes), get_eb_modes(r)
     )
 end
 
 function _strip_method_result(r::SAEMResult)
     return SavedSAEMResult(
-        _strip_solution(r.solution), r.objective, r.iterations, r.notes, get_eb_modes(r)
+        _strip_solution(r.solution), r.objective, r.iterations, _strip_louis_deferred(r.notes), get_eb_modes(r)
     )
 end
 
@@ -338,8 +342,10 @@ function _strip_fit_result(res::FitResult; include_data::Bool = false)
     # Strip optimizer from diagnostics (it may hold Optim.jl internal state)
     diag = FitDiagnostics(
         get_diagnostics(res).timing, nothing,
-        get_diagnostics(res).convergence, get_diagnostics(res).notes
+        get_diagnostics(res).convergence, _strip_louis_deferred(get_diagnostics(res).notes)
     )
+    s = get_summary(res)
+    summary = FitSummary(s.objective, s.converged, s.params, _strip_louis_deferred(s.notes))
     fkw = _strip_fit_kwargs(get_fit_kwargs(res))
     dm = get_data_model(res)
     # A file without the data still recognises the fitted data on load (stored EB modes).
@@ -351,7 +357,7 @@ function _strip_fit_result(res::FitResult; include_data::Bool = false)
         _SERIALIZATION_FORMAT_VERSION,
         _strip_fitting_method(get_method(res)),
         _strip_method_result(get_result(res)),
-        get_summary(res),
+        summary,
         diag,
         fkw,
         df,
@@ -623,6 +629,8 @@ Non-serializable fields are stripped automatically:
 - VI `state` (`get_vi_state` returns `nothing` after loading)
 - `rng` from `fit_kwargs` (consumers fall back to the fixed default `Xoshiro(42)` on load)
 - `extra_objective` (warns on save and blocks computations that need the original term)
+- the state of an SAEM/MCEM fit with `louis = :deferred` (its Louis information is not
+  computed; Wald UQ of a restored SAEM/MCEM fit needs a refit anyway)
 - Diagnostic `optimizer` field
 
 # Keyword Arguments
