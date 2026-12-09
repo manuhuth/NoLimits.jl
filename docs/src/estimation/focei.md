@@ -82,9 +82,9 @@ The supported families are:
 - For a `Distributions.Laplace` outcome, whose log-density is piecewise linear in the location,
   [Laplace](laplace.md) uses the Fisher-information curvature of FOCEI as well, so both methods
   have the same objective: the exact data Hessian is 0 for a prediction that is linear in the
-  random effects and one-sided at a kink. [`get_marginal_likelihood`](@ref) uses the same curvature
-  to scale its quadrature rule for such outcomes and needs a higher `level` than for smooth
-  outcomes.
+  random effects and one-sided at a kink. [`get_marginal_likelihood`](@ref) and
+  [GHQuadrature](ghquadrature.md) use the same curvature to scale their quadrature rule for such
+  outcomes and need a higher `level` than for smooth outcomes.
   The empirical Bayes mode of such a model typically lies on a kink of the log-joint (an
   observation with zero residual). The analytic outer gradient of FOCEI, FOCE and Laplace then
   uses the derivative of the mode along the active kinks, so it matches the objective, and

@@ -799,7 +799,8 @@ end
     build_centered_re_measure(b_star, batch_info, bi, θu, const_cache, dm, ll_cache; jitter, max_tries)
 
 Build a `CenteredREMeasure` for AGHQ, centering the quadrature nodes at `b_star`
-and scaling by the inverse Cholesky of the negative log-posterior Hessian at b*.
+and scaling by the inverse Cholesky of the negative log-posterior Hessian at b* (of the
+Fisher-information curvature in a batch with a nonsmooth outcome, `_nonsmooth_class` 1).
 
 Returns `nothing` if `-H` does not factor without jitter, i.e. if it is indefinite
 (`b_star` is not a mode). Ill-conditioning alone is fine — `S` only places the nodes.
@@ -822,26 +823,24 @@ function build_centered_re_measure(
         jitter::Float64 = 1.0e-6,
         max_tries::Int = 6,
         θ_prior::ComponentArray = θu,
-        H_star::Union{Nothing, AbstractMatrix} = nothing,
-        fisher_nonsmooth::Bool = true
+        H_star::Union{Nothing, AbstractMatrix} = nothing
     )
     # Always work in Float64: SAEM stores eb_modes as Float32, and the Hessian
     # computation promotes to Float64 regardless, so T must be Float64.
     b_star = Vector{Float64}(b_star)
     T = Float64
+    # A nonsmooth outcome has a data Hessian of 0 almost everywhere, one-sided at a mode on a
+    # kink: scale by the FOCEI (Fisher-information) curvature where the batch has one
+    # (#468, #665; the GHQ fit lifts the same scale, `_ghq_lift_nonsmooth`).
     # `H_star`: the exact Hessian at b_star (same θu) when the caller already has it.
-    # A nonsmooth outcome has a data Hessian of 0 almost everywhere: scale by the FOCEI
-    # (Fisher-information) curvature instead (#468). Off in the GHQ fit, whose outer
-    # gradient lifts the exact-Hessian scale (`_ghq_lift_mode`).
-    H = if H_star !== nothing && size(H_star) == (length(b_star), length(b_star))
-        Matrix{Float64}(H_star)
-    elseif fisher_nonsmooth &&
-            _batch_has_nonsmooth_outcome(dm, batch_info, θu, b_star, const_cache, ll_cache)
+    H = if _nonsmooth_class(dm, batch_info, θu, b_star, const_cache, ll_cache) == 1
         -Matrix{Float64}(
             _focei_negH_batch(
                 dm, batch_info, θu, b_star, const_cache, ll_cache; interaction = true
             )
         )
+    elseif H_star !== nothing && size(H_star) == (length(b_star), length(b_star))
+        Matrix{Float64}(H_star)
     else
         _laplace_hessian_b(dm, batch_info, θu, b_star, const_cache, ll_cache, nothing, bi)
     end

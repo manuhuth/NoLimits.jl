@@ -20,8 +20,9 @@ The Laplace approximation is a widely used technique for integrating out random 
   it is one-sided, on a side set by rounding. A batch that also has an outcome family without
   closed-form Fisher information keeps the exact Hessian, and `fit_model` warns; use
   [SAEM](saem.md) or [MCEM](mcem.md) for such a model.
-  [`get_marginal_likelihood`](@ref) scales its quadrature rule by the Fisher-information
-  curvature for these outcomes, and needs a higher `level` than for smooth outcomes.
+  [`get_marginal_likelihood`](@ref) and [GHQuadrature](ghquadrature.md) scale their quadrature
+  rule by the Fisher-information curvature for these outcomes, and need a higher `level` than
+  for smooth outcomes.
 - A `Distributions.Laplace` random effect has a kink at its location, and empirical Bayes
   modes often sit exactly there. `Laplace` and `FOCEI` then split the integral at the kink;
   see [Modes at the Kink of a Laplace Random Effect](#Modes-at-the-Kink-of-a-Laplace-Random-Effect).

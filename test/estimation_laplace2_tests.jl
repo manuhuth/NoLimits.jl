@@ -314,6 +314,41 @@ end
     llc = cache isa AbstractVector ? cache[1] : cache
     @test all(i -> NoLimits._batch_hmode(exact, dm, infos[i], θ, bs[i], cc, llc) === NoLimits._FOCEIHess(true), eachindex(infos))
     @test_logs NoLimits._warn_nonsmooth_fallback(dm, infos, θ, cc, llc, "Laplace")
+
+    # #665: GHQuadrature scales the rule of such a batch by the same curvature. With the exact
+    # Hessian the value moved by up to 0.70 between these points
+    gq(x) = NoLimits.ghq_marginal(dm, ComponentArray(x, getaxes(θ)); level = 3)
+    v = [gq(x0 .+ [i * 1.0e-6, 0.0, 0.0, 0.0]) for i in 0:20]
+    @test maximum(abs, diff(v)) < 1.0e-4
+    vq, gQ = NoLimits.objective_and_gradient(NoLimits.GHQuadrature(level = 3), dm, θ)
+    @test vq ≈ v[1] rtol = 1.0e-10
+    # the gradient is that of the value: the modes carry the partials of a mode held on its
+    # kinks, and the scale is the Fisher curvature at the dual θ
+    gA = ForwardDiff.gradient(gq, x0)
+    @test collect(gQ) ≈ gA rtol = 1.0e-8
+    for h in (1.0e-4, 1.0e-5, 1.0e-6)
+        gF = [(gq(x0 .+ h .* (1:4 .== j)) - gq(x0 .- h .* (1:4 .== j))) / 2h for j in 1:3]
+        @test gA[1:3] ≈ gF rtol = 1.0e-4
+    end
+    # second derivatives (the Wald Hessian of a GHQuadrature fit differentiates through the rule)
+    gg(x) = ForwardDiff.gradient(gq, x)[1:3]
+    HF = hcat([(gg(x0 .+ 1.0e-4 .* (1:4 .== j)) .- gg(x0 .- 1.0e-4 .* (1:4 .== j))) ./ 2.0e-4 for j in 1:3]...)
+    @test ForwardDiff.hessian(gq, x0)[1:3, 1:3] ≈ HF rtol = 1.0e-4
+    # no warning for these batches; the mixed batch keeps the exact Hessian, with the warning
+    @test_logs NoLimits._ghq_warn_nonsmooth(dm, infos, θ, cc, llc)
+    bz, infz, ccz, _, cache = NoLimits._empirical_bayes_batches(dmz, θ)
+    lz = cache isa AbstractVector ? cache[1] : cache
+    @test_logs (:warn, r"GHQuadrature: .* no closed-form Fisher information") NoLimits._ghq_warn_nonsmooth(
+        dmz, infz, θ, ccz, lz
+    )
+    # level 1 is the Laplace approximation, value and gradient, in both kinds of batch (the
+    # same modes on both sides: the side of the exact Hessian at a kink is set by rounding)
+    for (d, b, inf, c, l) in ((dm, bs, infos, cc, llc), (dmz, bz, infz, ccz, lz))
+        q1(x) = sum(i -> NoLimits._ghq_batch_ll(d, inf[i], ComponentArray(x, getaxes(θ)), c, l, 1, b[i]), eachindex(inf))
+        rb = [NoLimits.laplace_marginal_gradient(d, θ, inf[i], b[i]; const_cache = c) for i in eachindex(inf)]
+        @test q1(x0) ≈ sum(first, rb) rtol = 1.0e-10
+        @test ForwardDiff.gradient(q1, x0) ≈ collect(sum(last, rb)) rtol = 1.0e-6
+    end
 end
 
 # Two random effects: the mode of an individual lies on one or two kinks.
@@ -544,6 +579,11 @@ end
     _, g1 = NoLimits.laplace_marginal_gradient(dm, θ)
     lm(x) = NoLimits.laplace_marginal(dm, ComponentArray(x, getaxes(θ)))
     @test collect(g1) ≈ FiniteDifferences.grad(fdm, lm, x0)[1] rtol = 1.0e-6
+    # GHQuadrature scales such a batch in the reference space by the exact Hessian (#665)
+    _, infos, cc = NoLimits._build_re_batch_infos(dm, NamedTuple())
+    @test_logs (:warn, r"bounded-support random effect") NoLimits._ghq_warn_nonsmooth(
+        dm, infos, θ, cc, NoLimits.build_ll_cache(dm; force_saveat = true)
+    )
     # post-fit EBE check: a bounded random effect does not switch off the kink check (#510)
     st, tol = _edge_ebe_state(dm, θ)
     bs = st[1].bstar_cache.b_star

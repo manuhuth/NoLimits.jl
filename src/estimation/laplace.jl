@@ -919,16 +919,6 @@ end
 # in the RE scale and an exact-Hessian AGHQ rule is badly scaled (#468).
 _is_nonsmooth_outcome(d) = d isa Distributions.Laplace
 
-function _batch_has_nonsmooth_outcome(dm::DataModel, info::REBatchInfo, θu, b, const_cache, cache)
-    θ_re = _symmetrize_psd_params(θu, get_fixed(get_model(dm)))
-    dists = try
-        _focei_obs_dists_batch(dm, info, θ_re, b, const_cache, cache)
-    catch
-        return false
-    end
-    return any(_is_nonsmooth_outcome, dists)
-end
-
 # Outcome families of a batch (#628): 0 without a nonsmooth outcome, 1 with one and a
 # closed-form Fisher information for every family, 2 with one next to a family without.
 function _nonsmooth_class(dists)
@@ -951,19 +941,6 @@ function _nonsmooth_class(dm::DataModel, info::REBatchInfo, θ, b, const_cache, 
     end
     dists === nothing && return Int8(0)   # the model did not evaluate here: asked again
     return cache.focei_memo[key] = _nonsmooth_class(dists)
-end
-
-# Warns (once per fit) when the first random-effects batch has a nonsmooth outcome.
-function _warn_nonsmooth_outcome(dm::DataModel, batch_infos, θu, const_cache, ll_cache, label)
-    c = ll_cache isa AbstractVector ? first(ll_cache) : ll_cache
-    i = findfirst(info -> get_n_b(info) > 0, batch_infos)
-    i === nothing && return nothing
-    info = batch_infos[i]
-    _batch_has_nonsmooth_outcome(dm, info, θu, zeros(get_n_b(info)), const_cache, c) || return nothing
-    @warn "$label: an outcome is Distributions.Laplace, whose log-density is piecewise linear in " *
-        "its location. Its data Hessian is 0 almost everywhere, so the $label objective can " *
-        "grow without bound in the random-effect scale. Use FOCEI, SAEM or MCEM for this model."
-    return nothing
 end
 
 # Warns (once per fit) when a batch keeps the exact Hessian next to a nonsmooth outcome
