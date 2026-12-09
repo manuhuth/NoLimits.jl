@@ -99,6 +99,12 @@ effects: no inner mode finding or Hessian per objective evaluation, unlike Lapla
 - `n_samples = :auto`: draws per batch in the sample-average ELBO (fixed per fit). `:auto`
   uses max(16, 4 n_b) for an n_b-dimensional batch: 16 draws biased the 13-dimensional
   network-weight random effects of a test model (objective -59.5 vs -93.4 with 64 draws).
+  Draws are used for batches with more than 3 random effects and with `expectation = :mc`;
+  the estimates then carry their Monte Carlo error and change with the seed of the `rng`.
+  The estimates of a fit with 4 random effects had -2 log-likelihoods (by quadrature) of
+  233.1, 237.2 and 234.9 for three seeds with the default 16 draws, and of 233.14 to 233.17
+  with `n_samples = 64` at 2 to 10 times the fit time. Pass a larger integer (`VEM(; n_samples = 64)`) when fits from
+  several seeds differ.
   An integer must exceed n_b for the dense family and flows, and be at least 2 for the
   diagonal family, in every batch that uses draws; otherwise the sample-average ELBO is
   unbounded and `fit_model` raises an `ArgumentError`.
@@ -147,8 +153,12 @@ effects: no inner mode finding or Hessian per objective evaluation, unlike Lapla
   deviation of a Normal/LogNormal random effect lowers the objective (10x steps), the
   refinement restarts from there: the gradient in log scale vanishes near zero variance, so
   a fit from a tiny start could otherwise stop at a collapsed variance (the restart has its
-  own `maxiters`; scalar standard deviations only). Without refinement VEM warns in that
-  case (with `n_is > 0`).
+  own `maxiters`; scalar standard deviations only). When such a standard deviation ends
+  below 10% of its start value, the refinement is also restarted once from the estimate with
+  it set back to the start value, and a converged restart with a lower objective is kept: a
+  variance that collapsed in the joint fit can be a local optimum of the marginal
+  likelihood. The restart is abandoned as soon as these standard deviations are below 10% of
+  their start values again. Without refinement VEM warns in the first case (with `n_is > 0`).
 - `ebe_*`: options of the final empirical-Bayes modes (as for `MCEM`).
 
 The `penalty` and `extra_objective` keywords of [`fit_model`](@ref) act as for `Laplace`:
@@ -172,9 +182,28 @@ exceed log p(y | θ).
 For mini-batching (stochastic VEM) wrap the method in [`MiniBatch`](@ref); the penalty and
 `extra_objective` are then added once per iteration, not scaled by the number of batches.
 
-Randomness (the fixed Monte Carlo draws, multivariate-t refinement nodes, importance-sampling
-draws, start repair and EBE multistart) comes only from the `rng` keyword of
-[`fit_model`](@ref), as for `SAEM` and `MCEM`: the same seeded `rng` gives identical fits.
+Randomness comes only from the `rng` keyword of [`fit_model`](@ref), as for `SAEM` and
+`MCEM`: the same seeded `rng` gives identical fits. Whether another seed changes the fit
+depends on the parts that draw from it:
+
+- Batches with at most 3 random effects (`expectation = :auto` or `:quadrature`, Gaussian
+  family): the ELBO, the `refine` step and the reported objective use fixed quadrature nodes
+  and the fit starts from the model's initial values (or `theta_0_untransformed`), so the
+  estimates and the objective are the same for every seed.
+- Batches with more than 3 random effects, `expectation = :mc` or a
+  [`PlanarFlowFamily`](@ref): the ELBO uses `n_samples` Monte Carlo draws (a flow also draws
+  its initial layers unless it has its own `seed`), a `refine` step on more than 3 random
+  effects uses multivariate-t nodes, and the reported objective of such batches is an
+  importance-sampling estimate. The estimates and the objective depend on the seed.
+- [`MiniBatch`](@ref) draws its batch subsets from the `rng`.
+- For every model the `rng` also serves the start repair (only when the start has no finite
+  log-likelihood) and the multistart of the final empirical-Bayes modes; these do not change
+  the fixed-effect estimates of a fit from a valid start.
+
+Seeds therefore replicate the Monte Carlo error of the draws where draws are used; they do
+not vary the start values. For fits from several starts wrap the method in
+[`Multistart`](@ref) or pass `theta_0_untransformed`.
+
 The `serialization` keyword of `fit_model` (default `EnsembleThreads()`) runs the per-batch
 work on threads, for every `adtype`; threaded and serial (`EnsembleSerial()`) fits are
 bitwise equal.
@@ -1638,10 +1667,19 @@ function _fit_model(
         # first line search (M19: fr = Inf at α = 1 along -g). Within the remaining maxiters.
         okw = method.optim_kwargs
         rtol = Float64(get(okw, :reltol, 1.0e-8))
-        function refine_from(xs)
-            local rsol = Optimization.solve(remake(rprob; u0 = xs), ropt; okw...)
+        sd_min = [1.0e-6 * getproperty(θu0, n) for n in sd_names]  # floor of the restart below
+        # stop(x) = true abandons the run (optimizers with callbacks; the others run to the end)
+        function refine_from(xs; stop = nothing)
+            local kw = okw
+            local halted = Ref(false)
+            if stop !== nothing && SciMLBase.allowscallback(ropt)
+                local ucb = get(okw, :callback, Returns(false))
+                kw = merge(okw, (; callback = (st, l) -> ucb(st, l) || (halted[] = stop(st.u))))
+            end
+            local rsol = Optimization.solve(remake(rprob; u0 = xs), ropt; kw...)
             local its = _sol_iterations(rsol)
             local x = Vector{Float64}(rsol.u)
+            halted[] && return x, Inf, false, its, rsol.retcode
             local nmax = p <= 50 ? min(50, get(okw, :maxiters, 1000) - its) : 0
             local ok = rsol.retcode == SciMLBase.ReturnCode.Success
             local fx, nit
@@ -1685,6 +1723,37 @@ function _fit_model(
                 refine_iters += itse
                 if isfinite(fθe) && fθe < fθ - tol
                     xr, fθ, newton_ok, refine_retcode = xe, fθe, oke, rce
+                end
+            end
+            # #638: the joint fit can end with an RE variance collapsed (q and the prior of that
+            # effect shrink together), and a refinement started there stays: the probe above
+            # does not leave once the other parameters have adapted (sd 0.008 from a start of
+            # 0.3, objective 398.32 vs 366.34). Restart once from θ̂ with every sd below 10% of
+            # its start back at the start value. The restart is abandoned once all of them are
+            # below 10% again: it is then on its way back to θ̂.
+            collapsed = z -> (θz = θu_of(z); n -> getproperty(θz, n) < 0.1 * getproperty(θu0, n))
+            reset = filter(collapsed(xr), sd_names)
+            if !isempty(reset)
+                xs = copy(xr)
+                for name in reset
+                    j = getproperty(idx_free, name)
+                    xs[j] = x0[j]
+                end
+                xe, fθe, oke, itse, rce = refine_from(xs; stop = z -> all(collapsed(z), reset))
+                refine_iters += itse
+                # The rule evaluates the RE density at b = μ + sd x. Below sd ≈ eps |μ| these
+                # nodes round to μ and it overstates the likelihood (by 1.29 nats per batch at
+                # sd 1e-46), so the restart is compared at sds of at least sd_min.
+                θe = θu_of(xe)
+                for (name, lo) in zip(sd_names, sd_min)
+                    getproperty(θe, name) < lo || continue
+                    setproperty!(θe, name, lo)
+                    xe[getproperty(idx_free, name)] = getproperty(transform(θe), name)
+                    fθe = fr(xe)
+                end
+                # only a converged restart replaces the converged fit (a ridge gave 0.17 less)
+                if oke && isfinite(fθe) && fθe < fθ - tol
+                    xr, fθ, refine_retcode = xe, fθe, rce
                 end
             end
         end
@@ -1825,8 +1894,15 @@ function _fit_model(
     # post-fit check on the stage that produced θ̂
     grad_of(fg) = z -> (G = zeros(length(z)); fg(G, z); G)
     converged = if refined
+        # the descent check does not follow an sd below sd_min: the overstated likelihood there
+        # read as "the objective still decreases" at every collapsed sd (#638)
+        sd_lo = [min(getproperty(θ_hat_u, n), lo) for (n, lo) in zip(sd_names, sd_min)]
+        f_chk = z -> begin
+            θz = θu_of(z)
+            any(getproperty(θz, n) < lo for (n, lo) in zip(sd_names, sd_lo)) ? Inf : fr(z)
+        end
         _postfit_converged(
-            converged, string(nameof(typeof(method))), dm, ropt; niter = niter + refine_iters, f = fr,
+            converged, string(nameof(typeof(method))), dm, ropt; niter = niter + refine_iters, f = f_chk,
             g = grad_of((G, z) -> fgr!(nothing, G, z)), z = xθ_hat,
             lb = rbounds ? lb : nothing, ub = rbounds ? ub : nothing
         )

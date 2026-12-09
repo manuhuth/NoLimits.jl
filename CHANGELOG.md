@@ -965,6 +965,20 @@ This release changes the plotting API without deprecation paths:
     tolerance along any coordinate or along the negative gradient. The criterion is stated
     in the `Laplace` docstring. A stop at `maxiters` or on a non-finite gradient is still
     not convergence.
+- `VEM`: when a scalar random-effect standard deviation ends below 10% of its start value,
+  the refinement is restarted once from the estimate with that standard deviation back at
+  its start value, and a converged restart with a lower objective is kept (#638). A variance
+  that collapsed in the joint fit could leave the refinement at a local optimum (objective
+  398.32 instead of 366.34 in a logistic growth fit). Such fits run one more refinement,
+  which is abandoned as soon as these standard deviations are below 10% of their start
+  values again.
+- Refined `VEM` fits with a collapsed random-effect standard deviation are no longer marked
+  as not converged with the warning "the objective still decreases by ..." (#638). The
+  post-fit check followed the standard deviation to values where the nodes of the
+  quadrature rule round to the mean and the rule overstates the likelihood.
+- The `VEM` docstring states when a fit depends on the seed (#644): with at most 3 random
+  effects per batch and default options the estimates and the objective are the same for
+  every `rng`.
 
 ## v0.3.0
 
