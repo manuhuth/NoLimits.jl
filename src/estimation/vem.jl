@@ -176,6 +176,7 @@ For mini-batching (stochastic VEM) wrap the method in [`MiniBatch`](@ref); the p
 Randomness comes only from the `rng` keyword of [`fit_model`](@ref), as for `SAEM` and
 `MCEM`: the same seeded `rng` gives identical fits. Whether another seed changes the fit
 depends on the parts that draw from it:
+
 - Batches with at most 3 random effects (`expectation = :auto` or `:quadrature`, Gaussian
   family): the ELBO, the `refine` step and the reported objective use fixed quadrature nodes
   and the fit starts from the model's initial values (or `theta_0_untransformed`), so the
@@ -189,9 +190,11 @@ depends on the parts that draw from it:
 - For every model the `rng` also serves the start repair (only when the start has no finite
   log-likelihood) and the multistart of the final empirical-Bayes modes; these do not change
   the fixed-effect estimates of a fit from a valid start.
+
 Seeds therefore replicate the Monte Carlo error of the draws where draws are used; they do
 not vary the start values. For fits from several starts wrap the method in
 [`Multistart`](@ref) or pass `theta_0_untransformed`.
+
 The `serialization` keyword of `fit_model` (default `EnsembleThreads()`) runs the per-batch
 work on threads, for every `adtype`; threaded and serial (`EnsembleSerial()`) fits are
 bitwise equal.
