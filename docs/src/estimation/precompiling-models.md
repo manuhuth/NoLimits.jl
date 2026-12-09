@@ -92,8 +92,9 @@ res = MyModels.fit(dm)
   `@randomEffects` distribution changes the generated code and triggers recompilation
   of that model. That includes literals, for example `Normal(0.0, 1.0)` to
   `Normal(0.0, 0.7)`.
-- Not cached: the Turing-based estimators `MCMC`, `MCEM`, and `VI` build a model
-  definition per call and are compiled once per session.
+- Not cached: `MCMC`, `VI`, and `MCEM`/`SAEM` with a Turing sampler define their
+  Turing model with `eval` at run time, so it is compiled once per session. The default
+  `SaemixMH` sampler of `MCEM` and `SAEM` needs no Turing.
 
 Measured on Julia 1.12 for the small ODE model above with `Laplace`:
 

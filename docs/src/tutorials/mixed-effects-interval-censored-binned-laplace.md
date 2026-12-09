@@ -138,16 +138,16 @@ first(get_df(dm), 8)
 ```text
 8×4 DataFrame
  Row │ ID     t        y        eta
-     │ Int64  Float64  Float64  Any
+     │ Int64  Float64  Float64  Float64
 ─────┼────────────────────────────────────
-   1 │     1      0.0     12.0  -0.498712
-   2 │     1      1.0      7.0  -0.498712
-   3 │     1      2.0      5.0  -0.498712
+   1 │     1      0.0     11.0  -0.498712
+   2 │     1      1.0      8.0  -0.498712
+   3 │     1      2.0      6.0  -0.498712
    4 │     1      3.0      4.0  -0.498712
    5 │     1      4.0      2.0  -0.498712
-   6 │     1      5.0      1.0  -0.498712
+   6 │     1      5.0      2.0  -0.498712
    7 │     2      0.0     10.0  -1.2562
-   8 │     2      1.0      7.0  -1.2562
+   8 │     2      1.0      6.0  -1.2562
 ```
 
 The simulated frame keeps the drawn random effects in an `eta` column, and every `y` is a whole number - the bin the true value fell into.
@@ -206,14 +206,17 @@ Median sampling interval per individual
 Outcome descriptive statistics (observation rows)
   Variable       n          mean            sd           min           q25        median           q75           max
   ------------------------------------------------------------------------------------------------------------------
-  y            360        5.3667        3.4196        0.0000        2.0000        4.0000        8.0000       13.0000
+  y            360        5.3694        3.4584        1.0000        2.0000        4.0000        8.0000       14.0000
+
+Outcome coverage (observation rows)
+  y : observed 360, missing 0, unit row
 
 Declared covariates
   name  kind       columns
   -------------------------------------
   t     Covariate  t
 
-Covariate descriptive statistics (observation rows)
+Covariate descriptive statistics (observation rows; constant covariates per individual)
   Variable       n          mean            sd           min           q25        median           q75           max
   ------------------------------------------------------------------------------------------------------------------
   t.t          360        2.5000        1.7078        0.0000        1.0000        2.5000        4.0000        5.0000
@@ -249,28 +252,29 @@ Overview
   method                                   : laplace
   inference                                : frequentist
   scale                                    : natural
-  objective                                : 325.1568
-  iterations                               : 15
+  objective                                : 311.7043
+  converged                                : true
+  iterations                               : 21
   free parameters shown (reported / total) : 4 / 4
 
 Parameter estimates
   parameter      Estimate
   -----------------------
-  beta0           11.8074
-  beta1            0.3480
-  omega            0.8146
-  sigma            0.4212
+  beta0           11.8811
+  beta1            0.3513
+  omega            0.8582
+  sigma            0.3866
 
 Outcome data coverage
-  outcome       n_obs   n_missing
-  -------------------------------
-  y               360           0
-  TOTAL           360           0
+  outcome       n_obs   n_missing          unit
+  ---------------------------------------------
+  y               360           0           row
+  TOTAL           360           0              
 
 Empirical Bayes random effects summary (across RE levels)
   random effect       n          mean            sd           q25        median           q75
   ---------------------------------------------------------------------------
-  eta                60       -0.0003        0.7392       -0.4437        0.1058        0.4299
+  eta                60       -0.0002        0.7916       -0.6220        0.1004        0.4255
 ```
 
 ## Step 3: What the Naive Normal Model Costs
@@ -325,10 +329,10 @@ DataFrame(parameter=["beta0", "beta1", "omega", "sigma"],
  Row │ parameter  truth    interval_censored  naive_normal
      │ String     Float64  Float64            Float64
 ─────┼─────────────────────────────────────────────────────
-   1 │ beta0        12.0             11.8074       11.3639
-   2 │ beta1         0.35             0.348         0.38
-   3 │ omega         0.8              0.8146        0.8336
-   4 │ sigma         0.4              0.4212        0.5226
+   1 │ beta0        12.0             11.8811       11.4369
+   2 │ beta1         0.35             0.3513        0.3834
+   3 │ omega         0.8              0.8582        0.872
+   4 │ sigma         0.4              0.3866        0.5037
 ```
 
 The interval-censored fit recovers all four parameters. The naive fit absorbs the binning into the residual: rounding to unit width adds a variance of $w^2/12$, so its `sigma` lands near $\sqrt{0.4^2 + 1/12} \approx 0.493$ rather than at 0.4, and the distortion leaks into `beta0` and `beta1` as well. The wider the bins relative to the true noise, the larger the gap.
@@ -393,28 +397,28 @@ Overview
   source_method                            : laplace
   inference                                : frequentist
   scale                                    : natural
-  objective                                : 325.1568
+  objective                                : 311.7043
   interval level                           : 0.9500
   free parameters shown (reported / total) : 4 / 4
 
 Parameter uncertainty summary
   parameter      Estimate    Std. Error      CI Lower      CI Upper
-  ---------------------------------------------------
-  beta0           11.8074        0.1198       11.5851       12.0462
-  beta1            0.3480        0.0035        0.3405        0.3550
-  omega            0.8146        0.0920        0.6575        1.0156
-  sigma            0.4212        0.0251        0.3730        0.4720
+  -----------------------------------------------------------------
+  beta0           11.8811        0.1238       11.6385       12.1238
+  beta1            0.3513        0.0031        0.3452        0.3575
+  omega            0.8582        0.0920        0.6968        1.0570
+  sigma            0.3866        0.0248        0.3411        0.4383
 
 Outcome data coverage
-  outcome       n_obs   n_missing
-  -------------------------------
-  y               360           0
-  TOTAL           360           0
+  outcome       n_obs   n_missing          unit
+  ---------------------------------------------
+  y               360           0           row
+  TOTAL           360           0              
 
 Empirical Bayes random effects summary (across RE levels)
   random effect       n          mean            sd           q25        median           q75
   ---------------------------------------------------------------------------
-  eta                60       -0.0003        0.7392       -0.4437        0.1058        0.4299
+  eta                60       -0.0002        0.7916       -0.6220        0.1004        0.4255
 ```
 
 ```julia
@@ -430,7 +434,7 @@ All four 95% intervals cover the simulation truth.
 
 - **Binning is censoring.** Any measurement reported on a coarse grid is interval-censored, whether or not it is described that way. If the grid is coarse relative to the measurement noise, the naive likelihood inflates `sigma` by roughly $w^2/12$ in variance and drags the structural parameters with it.
 - **No integration code is needed.** `interval_censored` is an ordinary `Distribution`; NoLimits calls `logpdf` on it like any other outcome. The same holds for any third-party distribution - see [`@formulas`](../model-building/formulas.md).
-- **Method availability.** `MLE`, `MAP`, `MCMC`, `Laplace`, `GHQuadrature`, `SAEM`, `MCEM`, `Pooled` and `PooledMap` all work. `FOCEI` rejects the outcome by design, and `VI` can diverge on any likelihood that is `-Inf` over part of the parameter space.
+- **Method availability.** For this random-effects model, `Laplace`, `GHQuadrature`, `SAEM`, `MCEM` and `Pooled` accept the interval-censored outcome. `FOCEI` rejects the outcome. `MLE`, `MAP` and `VI` apply only to models without random effects and reject this model. `MCMC` and `PooledMap` require priors on the free fixed effects, which this model does not declare.
 - **Reusable template.** Swap the bin width for the grid your data are reported on, or move to a per-observation interval, and the rest of the workflow is unchanged.
 
 ## Where to go next

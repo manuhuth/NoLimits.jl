@@ -14,7 +14,7 @@ illustrative.
   (`D(x[1]) ~ ...`, `D(x[2:end]) ~ ...`).
 - Dose into a compartment by name (`CMT = "depot"`, or an element such as `"transit[1]"`).
 - Change the number of compartments or the latent dimension by changing one constant.
-- Write a latent neural ODE with one line, `D(x) ~ s * NN(x ./ 100.0, z_nn)`.
+- Write a latent neural ODE with one line, `D(x) ~ s .* NN(x, z_nn) .- kel .* x`.
 
 ## Part 1: Transit Compartments
 

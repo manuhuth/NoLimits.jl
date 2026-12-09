@@ -202,7 +202,7 @@ The remaining accessors (`get_re_types`, `get_re_syms`, `get_re_dist_exprs`, `cr
 
 - The `column` keyword defines the hierarchical level at which each random effect varies. This grouping structure is used during data-model construction, batching, and estimation.
 - When a model includes multiple grouping columns, any constant covariate used within a random-effect distribution must declare `constant_on` for the corresponding grouping column to ensure consistency.
-- Grouping columns must be present in the data and may not have unique values per observation (which would render the random effects unidentifiable).
+- Grouping columns must be present in the data. If a grouping column has a unique value for every observation, `DataModel` warns, because such random effects are weakly identified.
 
 ## Row-Varying Group Membership Within an Individual
 

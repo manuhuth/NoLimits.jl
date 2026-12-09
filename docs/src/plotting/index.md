@@ -9,7 +9,7 @@ This page contains executable examples that render directly during the documenta
     AlgebraOfGraphics are available. Install them once with
     `using Pkg; Pkg.add(["CairoMakie", "AlgebraOfGraphics"])`, then write
     `using CairoMakie, AlgebraOfGraphics` alongside `using NoLimits`. Without them the plotting
-    functions are not defined and calling one reports which packages have to be loaded. See
+    functions have no methods and calling one reports which packages have to be loaded. See
     [Optional Dependencies](../installation.md#Optional-Dependencies).
 
 All plotting functions save their figure directly with `save_path = "path/to/plot.png"`.

@@ -132,7 +132,7 @@ function _compute_uq_chain(
 
     dm = get_data_model(res)
     dm === nothing &&
-        error("This fit result does not store a DataModel; pass store_data_model=true when fitting.")
+        error("This fit result does not store a DataModel; pass store_data_model=true when fitting, or pass the DataModel to compute_uq via its `dm` keyword.")
 
     constants_use = _resolve_fit_kw(res, constants, :constants, NamedTuple())
     fe = get_fixed(get_model(dm))

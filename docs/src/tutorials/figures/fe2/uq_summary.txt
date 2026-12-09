@@ -5,19 +5,19 @@ Overview
   source_method                            : vi
   inference                                : bayesian
   scale                                    : natural
-  objective                                : 0.2621
+  objective                                : -0.7176
   interval level                           : 0.9500
   free parameters shown (reported / total) : 3 / 3
 
 Parameter uncertainty summary
   parameter      Estimate     CrI Lower     CrI Upper
-  -------------------------------------
-  a               -0.0092       -0.1121        0.0932
-  b                0.3130        0.1727        0.4620
-  sigma            0.1736        0.1156        0.2685
+  ---------------------------------------------------
+  a               -0.0111       -0.1132        0.0904
+  b                0.3120        0.1713        0.4615
+  sigma            0.1741        0.1160        0.2691
 
 Outcome data coverage
-  outcome       n_obs   n_missing
-  -------------------------------
-  y                 8           0
+  outcome       n_obs   n_missing          unit
+  ---------------------------------------------
+  y                 8           0           row
   TOTAL             8           0

@@ -354,9 +354,9 @@ discrete, `Continuous` otherwise (including mixed emissions).
 
 State propagation is performed via the matrix exponential `exp(Q·Δt)` where `Q` is the
 rate matrix (`transition_matrix`), evaluated by uniformization (a sum of nonnegative
-terms). When the largest exit rate times `Δt` exceeds 200, the
-stationary distribution is used for ergodic `Q`, and otherwise `exp(Q·Δt)` is formed by
-scaling and squaring, so extreme rates stay cheap. On the matrix-exponential path,
+terms). When the largest exit rate times `Δt` exceeds 200, the stationary distribution is
+used if `Q` is ergodic and its spectral gap times `Δt` also exceeds 200; otherwise
+`exp(Q·Δt)` is formed by scaling and squaring, so extreme rates stay cheap. On the matrix-exponential path,
 non-finite rates throw a `DomainError`.
 Implements the `Distributions.jl` interface.
 

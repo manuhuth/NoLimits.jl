@@ -48,12 +48,15 @@ Outcome descriptive statistics (observation rows)
   -----------------------------------------------------------------------------------------------------------------------
   circumference      35      115.8571       56.6610       30.0000       65.5000      115.0000      161.5000      214.0000
 
+Outcome coverage (observation rows)
+  circumference : observed 35, missing 0, unit row
+
 Declared covariates
   name  kind       columns
   -------------------------------------
   age   Covariate  age
 
-Covariate descriptive statistics (observation rows)
+Covariate descriptive statistics (observation rows; constant covariates per individual)
   Variable       n          mean            sd           min           q25        median           q75           max
   ------------------------------------------------------------------------------------------------------------------
   age.age       35      922.1429      484.7870      118.0000      484.0000     1004.0000     1372.0000     1582.0000
