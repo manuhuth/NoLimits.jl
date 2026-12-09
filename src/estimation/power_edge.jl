@@ -175,6 +175,42 @@ function _deviance_point(d::_EdgeDeviance{T}, λ::T, z::Float64) where {T}
     return δ, log(z / _deviance(d, λ, δ)[2])
 end
 
+# D' = y' (ψ + λ) with ψ = D'/y' at λ = 0, and y' > 0: D has one minimum, and the node map
+# is one-to-one, iff ψ crosses -λ once (#631). ψ rises from -∞ to ∞; returns its values at its interior
+# extrema in order, none when it is increasing: always for Gamma and Beta, and for Weibull
+# shapes ≥ 1 without saturation.
+function _deviance_turns(d::_EdgeDeviance{Float64})
+    (d.two || (iszero(d.ν) && (iszero(d.w) || d.k >= 1))) && return Float64[]
+    ψ(δ) = _deviance(d, zero(δ), δ)[2] / _edge_shift(d, δ)[2]
+    dψ(δ) = ForwardDiff.derivative(ψ, δ)
+    # ponytail: extrema closer than the scan step are missed; their range of λ is tiny
+    L = 40 / max(1, d.k)
+    δs = range(-L, L; length = 161)
+    turns = Float64[]
+    for i in 1:(length(δs) - 1)
+        a, b = δs[i], δs[i + 1]
+        sa = dψ(a) > 0
+        sa == (dψ(b) > 0) && continue
+        for _ in 1:40
+            m = (a + b) / 2
+            (dψ(m) > 0) == sa ? (a = m) : (b = m)
+        end
+        push!(turns, ψ((a + b) / 2))
+    end
+    return turns
+end
+
+# Does ψ (`_deviance_turns`) cross -λ once?
+function _single_minimum(turns, λ)
+    n, below = 0, true      # ψ + λ < 0 at -∞
+    for v in turns
+        b = v + λ < 0
+        n += b != below
+        below = b
+    end
+    return n + below <= 1   # ψ + λ > 0 at ∞
+end
+
 """
     PowerEdgeRE <: AbstractREMeasure
 
@@ -188,7 +224,7 @@ ones before it: the shift is linear in x, and the precisions `P` and couplings `
 the curvature at the mode û. The correction contains the exact Jacobian, so only the node
 placement changes.
 """
-struct PowerEdgeRE{M <: AbstractREMeasure, T <: Real} <: AbstractREMeasure
+struct PowerEdgeRE{M <: AbstractREMeasure, T <: Real, A <: AbstractREMeasure} <: AbstractREMeasure
     base::M
     û::Vector{T}
     order::Vector{Int}
@@ -197,6 +233,7 @@ struct PowerEdgeRE{M <: AbstractREMeasure, T <: Real} <: AbstractREMeasure
     C::Matrix{T}
     n_b::Int
     memo::Dict{Float64, NTuple{3, T}}   # (δ, log dδ/dz, y) of the first coordinate by z
+    plain::A    # the affine map, for grids where this one is not one-to-one
 end
 Base.eltype(::PowerEdgeRE{M, T}) where {M, T} = T
 
@@ -231,7 +268,38 @@ function _power_edge_measure(m::AdaptiveTransportRE{<:CompositeRE}, F)
         ν = _edge_saturation(T, es[i], F, m.û, js[i], A[i, i])
         _EdgeDeviance{T}(es[i], convert(T, m.û[js[i]]), P[i], ν)
     end
-    return PowerEdgeRE(_edge_corrections(m.base), convert(Vector{T}, m.û), order, dev, P, C, m.n_b, Dict{Float64, NTuple{3, T}}())
+    return PowerEdgeRE(_edge_corrections(m.base), convert(Vector{T}, m.û), order, dev, P, C, m.n_b, Dict{Float64, NTuple{3, T}}(), m)
+end
+
+# The rule `m` and its grid for `level`, or the affine map and its grid when `m` is not
+# one-to-one on that grid (#631).
+function _ghq_checked_rule(m, dm, info, level)
+    grid = _ghq_grid(m, dm, info, level)
+    c = _power_edge_checked(m, grid)
+    return c === m ? (m, grid) : (c, _ghq_grid(c, dm, info, level))
+end
+
+# `re`, or its affine map when D of a Weibull coordinate has several minima at a node of
+# `grid`: the map of that coordinate is then not one-to-one.
+_power_edge_checked(m, grid) = m
+function _power_edge_checked(re::PowerEdgeRE, grid)
+    devs = map(_deviance_floatize, re.dev)
+    turns = map(_deviance_turns, devs)
+    J = findlast(!isempty, turns)
+    J === nothing && return re
+    C = map(_laplace_value, re.C)
+    y = zeros(J)
+    for z in eachcol(grid.nodes)
+        for j in 1:J
+            λ = 0.0
+            for i in 1:(j - 1)
+                λ += C[j, i] * y[i]
+            end
+            _single_minimum(turns[j], λ) || return re.plain
+            y[j] = _edge_node(devs[j], λ, Float64(z[re.order[j]]))[3]
+        end
+    end
+    return re
 end
 
 function _edge_node(d::_EdgeDeviance, λ, z::Float64)

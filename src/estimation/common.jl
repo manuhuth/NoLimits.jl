@@ -3798,7 +3798,7 @@ function _quadrature_batch_ll(
                     )
             end
             if re_measure !== nothing
-                sgrid = _ghq_grid(re_measure, dm, info, level)
+                re_measure, sgrid = _ghq_checked_rule(re_measure, dm, info, level)
                 batch_loglik_ghq(
                     dm, info, θu_re, re_measure, sgrid, const_cache, ll_cache
                 )

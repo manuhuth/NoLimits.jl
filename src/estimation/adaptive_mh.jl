@@ -409,7 +409,7 @@ function _amh_init_cov(
         init_scale::Float64, eps_reg::Float64
     )
     α, β = dist.α, dist.β
-    σ²_logit = (α + β + 1.0) / (α * β)   # delta-method: Var[logit(η)]
+    σ²_logit = SpecialFunctions.trigamma(α) + SpecialFunctions.trigamma(β)   # Var[logit(η)], exact
     v = 2.38^2 * init_scale * σ²_logit + eps_reg
     C = Matrix{Float64}(undef, 1, 1)
     C[1, 1] = v
