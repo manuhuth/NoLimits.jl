@@ -39,9 +39,9 @@ Expressions inside `@formulas` can reference symbols drawn from several model na
 - Helper functions (`@helpers`)
 - Model functions from learned parameter blocks (e.g., neural networks, soft trees)
 
-If a symbol name is shared across more than one namespace among fixed effects, random effects, preDE outputs, and covariates, the macro raises an ambiguity error to prevent silent resolution conflicts.
+If a symbol name is shared across more than one namespace among fixed effects, random effects, preDE outputs, constant and varying covariates, helpers, model functions, ODE states and signals, and the deterministic and outcome names of `@formulas`, the macro raises an ambiguity error to prevent silent resolution conflicts.
 
-`NormalizingPlanarFlow(ψ)` is also accepted as an outcome distribution, with `ψ` an `NPFParameter` fixed effect. The flow is multivariate, so the observation column holds vectors, `[y]` cells even for a one-dimensional flow, and no `η[1]`-style indexing is needed. See [Flows as Outcome Distributions](random-effects.md#flows-as-outcome-distributions).
+`NormalizingPlanarFlow(ψ)` is also accepted as an outcome distribution, with `ψ` an `NPFParameter` fixed effect. The flow is multivariate, so the observation column holds vectors, `[y]` cells even for a one-dimensional flow, and no `η[1]`-style indexing is needed. See [Flows as Outcome Distributions](random-effects.md#Flows-as-Outcome-Distributions).
 
 ```julia
 @formulas begin

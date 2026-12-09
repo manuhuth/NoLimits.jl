@@ -26,8 +26,9 @@ improvements, and code.
    ```
 5. If your change affects user-facing behavior, update the relevant documentation page (and
    docstrings, which are rendered into the [API Reference](api.md)).
-6. Open a pull request describing the change and the motivation. Continuous integration runs
-   the test suite and builds the documentation on every pull request.
+6. Open a pull request describing the change and the motivation. Continuous integration builds
+   the documentation on every pull request and runs the test suite on every pull request
+   that is not a draft (marking a draft ready for review starts it).
 
 For larger features or design changes, opening an issue to discuss the approach first is
 encouraged.

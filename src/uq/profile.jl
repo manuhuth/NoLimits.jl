@@ -353,11 +353,11 @@ function _compute_uq_profile(
     )
     _require_ext(
         :NoLimitsLikelihoodProfilerExt, (:LikelihoodProfiler, :OptimizationNLopt),
-        "uq(...; method = :profile)"
+        "compute_uq(...; method = :profile)"
     )
     dm = get_data_model(res)
     dm === nothing &&
-        error("This fit result does not store a DataModel; pass store_data_model=true when fitting.")
+        error("This fit result does not store a DataModel; pass store_data_model=true when fitting, or pass the DataModel to compute_uq via its `dm` keyword.")
     method = get_method(res)
     if !(
             method isa MLE || method isa MAP || method isa Laplace ||

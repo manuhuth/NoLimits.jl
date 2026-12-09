@@ -4,24 +4,25 @@ Overview
   method                                   : closedformem
   inference                                : frequentist
   scale                                    : natural
-  objective                                : 163.0049
+  objective                                : 156.7340
+  converged                                : not tracked
   iterations                               : 30
   free parameters shown (reported / total) : 3 / 3
 
 Parameter estimates
   parameter      Estimate
   -----------------------
-  a                1.0729
-  σ                0.5046
-  ω                0.5351
+  a                1.0477
+  σ                0.4920
+  ω                0.4881
 
 Outcome data coverage
-  outcome       n_obs   n_missing
-  -------------------------------
-  y               180           0
-  TOTAL           180           0
+  outcome       n_obs   n_missing          unit
+  ---------------------------------------------
+  y               180           0           row
+  TOTAL           180           0              
 
 Empirical Bayes random effects summary (across RE levels)
   random effect       n          mean            sd           q25        median           q75
   ---------------------------------------------------------------------------
-  b                  30        0.0010        0.4993       -0.3620       -0.0156        0.3483
+  b                  30        0.0004        0.4514       -0.2516       -0.0018        0.2610

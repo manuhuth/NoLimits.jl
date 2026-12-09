@@ -150,7 +150,7 @@ function _compute_uq_mcmc_refit(
     )
     dm = get_data_model(res)
     dm === nothing &&
-        error("This fit result does not store a DataModel; pass store_data_model=true when fitting.")
+        error("This fit result does not store a DataModel; pass store_data_model=true when fitting, or pass the DataModel to compute_uq via its `dm` keyword.")
     src_method = get_method(res)
     src_method isa MCMC &&
         error("mcmc_refit is intended for non-MCMC fits. Use method=:chain for MCMC results.")

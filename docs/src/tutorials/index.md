@@ -17,7 +17,7 @@ it fits one model with four estimators and shows what each one gives you.
 | [Left-Censored Outcomes](mixed-effects-left-censored-virload50-laplace.md) | continuous, censored below a limit | closed-form nonlinear | `Laplace` |
 | [Interval-Censored Outcomes](mixed-effects-interval-censored-binned-laplace.md) | binned into intervals | closed-form nonlinear | `Laplace` |
 | [Copula Random Effects](mixed-effects-copula-random-effects-laplace.md) | continuous | non-Gaussian dependence between random effects | `Laplace` |
-| [Hidden & Observed Markov Models](markov-models-observed-hidden-coarsed.md) | discrete states | observed-state and hidden Markov | `Laplace` |
+| [Hidden & Observed Markov Models](markov-models-observed-hidden-coarsed.md) | discrete states | observed-state and hidden Markov | `MLE`, `SAEM` |
 | [Vector-Valued ODE States](vector-valued-states.md) | continuous | transit-compartment chain with dosing; latent neural ODE | `Laplace` |
 
 ## Machine-learning components

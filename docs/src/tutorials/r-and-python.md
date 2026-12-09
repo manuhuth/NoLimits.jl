@@ -11,7 +11,7 @@ how Julia concepts map onto native R and Python ones. All code blocks on this pa
 shown for reference and are not executed when the documentation is built, because they
 require an R or Python session.
 
-The wrappers target NoLimits 0.2.5 and newer. From that version on, calls look like
+The wrappers require NoLimits 0.3.0 or newer. With these versions, calls look like
 ordinary R and Python: where Julia expects a Symbol you pass a plain string, and where it
 expects a NamedTuple you pass a Python dict or a named R `list()`. No special constructors
 are needed in normal code.
@@ -47,7 +47,7 @@ remotes::install_github("manuhuth/NoLimitsR")
 NoLimitsR::install_nolimits()
 ```
 
-`install_nolimits()` adds NoLimits.jl and CairoMakie to a shared Julia environment named
+`install_nolimits()` adds NoLimits.jl, CairoMakie and AlgebraOfGraphics to a shared Julia environment named
 `NoLimitsR`. It downloads and precompiles the Julia packages, which takes several minutes
 on the first run. Optional integrations go through the same call:
 
@@ -63,10 +63,11 @@ Julia boots lazily on the first `nolimits()` call, not at `library()` time.
 pip install git+https://github.com/manuhuth/NoLimitsPy.git
 ```
 
-Julia itself and the NoLimits.jl packages are resolved automatically on first import by
+Julia itself and the NoLimits.jl packages are resolved automatically on first use by
 [juliapkg](https://github.com/JuliaPy/pyjuliapkg), so no separate Julia installation step
-is needed. The first import downloads Julia if necessary and precompiles NoLimits.jl,
-which takes several minutes; later imports are fast. Install `pandas` as well, since
+is needed. Importing `NoLimitsPy` does not start Julia; the first NoLimits call downloads
+Julia if necessary and precompiles NoLimits.jl, which takes several minutes; later sessions
+start fast. Install `pandas` as well, since
 `NoLimitsPy.collect` returns a pandas `DataFrame`.
 
 Optional Julia integrations are installed from Python:
@@ -268,7 +269,7 @@ session or run the loop in a subprocess if memory matters.
 | Table result | `nl_collect(x)` | `nl.collect(x)` |
 | `print(x)` | `nl_string(x)` | `str(x)` |
 | Arbitrary Julia code | `nl_eval(code)` | `nl.seval(code)` |
-| Saving a fit | `nl$save_fit(res, "fit.jld2")` | `nl.save_fit(res, "fit.jld2")` |
+| Saving a fit | `nl$save_fit("fit.jld2", res)` | `nl.save_fit("fit.jld2", res)` |
 | Loading a fit | `nl$load_fit("fit.jld2")` | `nl.load_fit("fit.jld2")` |
 
 ## Environment management
@@ -323,7 +324,8 @@ process and switches immediately, which discards all existing Julia objects.
   `.RData`, and `saveRDS()` store the reference rather than the data, so the object
   reappears and then fails on first use. In Python, `pickle.dump` appears to succeed and
   then fails when loaded in a new process. Persist fits with `save_fit` and `load_fit`
-  after installing JLD2. A reloaded fit needs its model string re-evaluated, because
+  after installing JLD2 and loading it in the session (`nl_eval("using JLD2")` in R,
+  `nl.seval("using JLD2")` in Python). A reloaded fit needs its model string re-evaluated, because
   models themselves are not serializable.
 - **For a readable record**, save the text of `nl_string(x)` in R or `str(x)` in Python;
   that is Julia's own printout of the object.

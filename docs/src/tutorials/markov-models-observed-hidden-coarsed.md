@@ -182,7 +182,7 @@ uq_par = uq = NoLimits.compute_uq(
 NoLimits.summarize(uq_par)
 ```
 
-**Note:** Parameters are named by `@fixedEffects` from the parametrization and name. The stick-breaking transform applies to each row of the transition matrix, fitting the first two entries per row directly; the third is determined by the row-sum-to-one constraint.
+**Note:** Parameters are named by `@fixedEffects` from the parametrization and name. The logistic stick-breaking transform applies to each row of the transition matrix, so each row has two free coordinates on the transformed scale; the third entry is determined by the row-sum-to-one constraint.
 
 ## Step 2: Fit a Continuous-Time HMM in NoLimits
 
@@ -294,7 +294,7 @@ NoLimits.summarize(res_coarsed)
 
 For continuous-time models, NoLimits offers different state-propagation modes for the transition step between observations:
 
-- `:expv`: general-purpose propagation based on matrix exponential logic. Works for any generator matrix (cyclic or acyclic). When the largest exit rate times `Δt` is at most 200, `exp(Qᵀ·Δt) p0` is computed by uniformization, a series of nonnegative terms, so every state probability is accurate relative to its own size. When the largest exit rate times `Δt` exceeds 200, the stationary distribution is used for ergodic generators, and otherwise the dense `exp(Q·Δt)` is computed by scaling and squaring, so the cost of one step grows only logarithmically with the rates. On this path non-finite rates throw a `DomainError`, which the estimators treat as an infeasible point.
+- `:expv`: general-purpose propagation based on matrix exponential logic. Works for any generator matrix (cyclic or acyclic). When the largest exit rate times `Δt` is at most 200, `exp(Qᵀ·Δt) p0` is computed by uniformization, a series of nonnegative terms, so every state probability is accurate relative to its own size. When the largest exit rate times `Δt` exceeds 200, the stationary distribution is used for ergodic generators whose spectral gap times `Δt` also exceeds 200, and otherwise the dense `exp(Q·Δt)` is computed by scaling and squaring, so the cost of one step grows only logarithmically with the rates. On this path non-finite rates throw a `DomainError`, which the estimators treat as an infeasible point.
 - `:pathsum`: path-sum propagation specialized for **acyclic** transition graphs (DAG structure).
 
 
@@ -382,7 +382,7 @@ This notebook focuses on fixed-effects HMMs for clarity, but the same NoLimits b
 - multivariate emissions
 - etc.
 
-Below is an example with covariate-dependent transition rates on the log scale and logistic-parametrized emissions. Random effects also require a marginal-likelihood estimator - [Laplace](../estimation/laplace.md), [SAEM](../estimation/saem.md), or [MCEM](../estimation/mcem.md).
+Below is an example of an observed-state continuous-time model with covariate-dependent transition rates on the log scale and subject-level random effects on these rates. Random effects also require a marginal-likelihood estimator - [Laplace](../estimation/laplace.md), [SAEM](../estimation/saem.md), or [MCEM](../estimation/mcem.md).
 ```julia
 model_custom = @Model begin
     @covariates begin
@@ -400,8 +400,6 @@ model_custom = @Model begin
         sigma_q1_2 = RealNumber(0.05; scale=:log)
         sigma_q2_3 = RealNumber(0.05; scale=:log)
 
-        e2_2 = RealNumber(0.5; scale=:identity)
-
         pi0 = ProbabilityVector([0.50, 0.30, 0.20])
     end
 
@@ -415,15 +413,6 @@ model_custom = @Model begin
             -(exp(q1_2 + q1_2_l1 * x_level_1 + eta1_2))  exp(q1_2 + q1_2_l1 * x_level_1 + eta1_2)  0.0;
             0.0  -(exp(q2_3 + q2_3_l1 * x_level_1 + eta2_3))  exp(q2_3 + q2_3_l1 * x_level_1 + eta2_3);
             0.0 0.0 0.0;
-        ]
-        
-        w2_2 = logistic(e2_2)
-        w2_3 = 1 - w2_2
-
-        E = [
-            1.0  0.0  0.0;
-            0.0  w2_2 w2_3;
-            0.0  0.0  1.0;
         ]
 
         y ~ ContinuousTimeObservedStatesMarkovModel(
@@ -447,11 +436,6 @@ id_to_x = Dict(id => rand(Random.Xoshiro(1301 + Int(id)), Bernoulli(0.5)) for id
 
 df_custom = select(df_ct, [:ID, :t, :dt, :y])
 df_custom.x_level_1 = [id_to_x[id] for id in df_custom.ID]
-
-# Define logistic helper if not already available in this session.
-if !isdefined(Main, :logistic)
-    logistic(x) = inv(1 + exp(-x))
-end
 ```
 
 ```julia
@@ -471,6 +455,6 @@ NoLimits.summarize(res_custom)
 
 ## Where to go next
 
-- [Neural Differential Equations (SAEM)](mixed-effects-nn-saem.md) - the next tutorial.
+- [Vector-Valued ODE States (Laplace)](vector-valued-states.md) - the next tutorial.
 - [All tutorials](index.md) - the full list, tagged by outcome, model, and estimator.
 - [Troubleshooting](../troubleshooting.md) - when a fit fails or does not converge.
