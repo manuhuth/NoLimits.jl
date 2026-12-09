@@ -116,6 +116,18 @@ This release changes the plotting API without deprecation paths:
   outcome take the structured per-individual gradient path of `Laplace` and `FOCEI`
   instead of the dense one (#510); on a two-level example the gradient is 3 to 24 times
   faster. Values are unchanged.
+- `Laplace` uses the Fisher-information curvature of `FOCEI` in a batch with a
+  `Distributions.Laplace` outcome (#628). The exact Hessian at an empirical Bayes mode on a
+  kink of such an outcome (an observation with zero residual) is one-sided, on the side
+  given by the sign of a residual of about 1e-15, so the objective moved by up to 0.75
+  between parameter values 1e-6 apart and was `-Inf` on one side for some models.
+  `Laplace()` now has the objective and gradient of `FOCEI()` for these models, also where
+  the prediction is linear in the random effects, so their `Laplace` objective values and
+  estimates change, and the warning of #468 is no longer given for them.
+  `laplace_marginal`, `laplace_marginal_gradient` and `objective_and_gradient` with
+  `Laplace()` do the same, also when `curvature = ExactHessianCurvature()` is passed. A
+  batch that also has an outcome family without closed-form Fisher information keeps the
+  exact Hessian, and `fit_model` warns. `GHQuadrature` is unchanged.
 - `get_re_indices(dm, i::Int)` looks `i` up as a primary-id value first and as a
   position only otherwise, as `get_individual` does (#488).
 - `simulate_data` uses eager interpolants for lazy Vern solvers on dense solves with

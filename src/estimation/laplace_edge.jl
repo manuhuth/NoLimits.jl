@@ -1179,7 +1179,7 @@ function _edge_power_report(
         end
         isempty(hits) && continue
         P = try
-            _mode_negH(ebe, i, dmx, info, θu, b, cc, llc, hmode, tctx)
+            _mode_negH(ebe, i, dmx, info, θu, b, cc, llc, _batch_hmode(hmode, dmx, info, θu, b, cc, llc), tctx)
         catch err
             _is_numeric_error(err) || rethrow(err)
             continue

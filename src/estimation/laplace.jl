@@ -929,6 +929,30 @@ function _batch_has_nonsmooth_outcome(dm::DataModel, info::REBatchInfo, θu, b, 
     return any(_is_nonsmooth_outcome, dists)
 end
 
+# Outcome families of a batch (#628): 0 without a nonsmooth outcome, 1 with one and a
+# closed-form Fisher information for every family, 2 with one next to a family without.
+function _nonsmooth_class(dists)
+    any(_is_nonsmooth_outcome, dists) || return Int8(0)
+    return all(_focei_is_supported, dists) ? Int8(1) : Int8(2)
+end
+
+# A property of the model, so it is kept in the cache slot once the model evaluated.
+function _nonsmooth_class(dm::DataModel, info::REBatchInfo, θ, b, const_cache, cache::_LLCache)
+    key = (:nonsmooth_class, get_inds(info))
+    v = get(cache.focei_memo, key, nothing)
+    v === nothing || return v::Int8
+    θ_re = _symmetrize_psd_params(_laplace_floatize(θ), get_fixed(get_model(dm)))
+    dists = try
+        bf = Float64[_laplace_value(x) for x in b]
+        _focei_obs_dists_or_nothing(dm, info, θ_re, bf, const_cache, cache)
+    catch err
+        err isa InterruptException && rethrow(err)
+        nothing
+    end
+    dists === nothing && return Int8(0)   # the model did not evaluate here: asked again
+    return cache.focei_memo[key] = _nonsmooth_class(dists)
+end
+
 # Warns (once per fit) when the first random-effects batch has a nonsmooth outcome.
 function _warn_nonsmooth_outcome(dm::DataModel, batch_infos, θu, const_cache, ll_cache, label)
     c = ll_cache isa AbstractVector ? first(ll_cache) : ll_cache
@@ -939,6 +963,24 @@ function _warn_nonsmooth_outcome(dm::DataModel, batch_infos, θu, const_cache, l
     @warn "$label: an outcome is Distributions.Laplace, whose log-density is piecewise linear in " *
         "its location. Its data Hessian is 0 almost everywhere, so the $label objective can " *
         "grow without bound in the random-effect scale. Use FOCEI, SAEM or MCEM for this model."
+    return nothing
+end
+
+# Warns (once per fit) when a batch keeps the exact Hessian next to a nonsmooth outcome
+# (`_batch_hmode`).
+function _warn_nonsmooth_fallback(dm::DataModel, batch_infos, θu, const_cache, ll_cache, label)
+    c = ll_cache isa AbstractVector ? first(ll_cache) : ll_cache
+    any(batch_infos) do info
+        get_n_b(info) > 0 &&
+            _nonsmooth_class(dm, info, θu, zeros(get_n_b(info)), const_cache, c) == 2
+    end || return nothing
+    @warn "$label: an outcome is Distributions.Laplace, in a batch with an outcome family that " *
+        "has no closed-form Fisher information. $label uses the Fisher-information curvature " *
+        "for a Distributions.Laplace outcome; it is not available here, so the exact Hessian is " *
+        "kept. At an empirical Bayes mode on a kink of the log-density (an observation with " *
+        "zero residual) that Hessian is one-sided, so the objective can jump between " *
+        "neighbouring parameter values and can grow without bound in the random-effect scale. " *
+        "Use SAEM or MCEM for this model."
     return nothing
 end
 
@@ -2658,7 +2700,9 @@ const _HessMode = AbstractCurvature
     ExactHessianCurvature() <: AbstractCurvature
 
 Curvature that uses the full second-order automatic-differentiation Hessian `H = ∇²_b log f` -
-the exact Laplace approximation, and the default curvature.
+the exact Laplace approximation, and the default curvature. In a batch with a
+`Distributions.Laplace` outcome the `Laplace` objective and the Laplace primitives use
+`FisherInformationCurvature(true)` instead (see the Laplace documentation).
 """
 struct ExactHessianCurvature <: AbstractCurvature end
 const _ExactHess = ExactHessianCurvature
@@ -3705,6 +3749,15 @@ function _laplace_thread_caches(dm::DataModel, ll_cache, nthreads::Int, ebe::_La
     return caches
 end
 
+# Curvature of one batch term (#628). The exact Hessian of a `Distributions.Laplace` outcome at
+# a mode on a kink is one-sided, on the side that rounding picks, so such a batch takes the
+# Fisher information (FOCEI) where every outcome family has one.
+_batch_hmode(hmode::_HessMode, dm, info, θ, b, const_cache, cache) = hmode
+function _batch_hmode(hmode::_ExactHess, dm, info, θ, b, const_cache, cache)
+    fisher = get_n_b(info) > 0 && _nonsmooth_class(dm, info, θ, b, const_cache, cache) == 1
+    return fisher ? _FOCEIHess(true) : hmode
+end
+
 # One batch term of the objective and gradient: the block-arrow path (block_arrow.jl) for a
 # structured batch at a Float64 θ with the one-pass trace gradient, the dense one otherwise.
 function _laplace_grad_term(
@@ -3713,21 +3766,22 @@ function _laplace_grad_term(
         pool; hessian::LaplaceHessianOptions, rng::AbstractRNG, hmode::_HessMode,
         use_cache::Bool
     )
+    h = _batch_hmode(hmode, dm, info, θ, b, const_cache, cache)
     # mixtures with a kinked component (laplace_kink.jl)
     mix = _kink_mixture(dm, info, θ, const_cache, cache)
     r = mix === nothing ? nothing : _kink_mixture_term(
-            dm, info, θ, b, const_cache, cache, mix; hessian = hessian, hmode = hmode, grad = true
+            dm, info, θ, b, const_cache, cache, mix; hessian = hessian, hmode = h, grad = true
         )
     r === nothing || return r
     # one-sided term near a support edge of a bounded random effect (laplace_edge.jl)
     if ebe_cache.edge
         res = _power_term(
-            dm, info, θ, b, const_cache, cache, bi; hmode = hmode, grad = true, ebe = ebe_cache, pool = pool
+            dm, info, θ, b, const_cache, cache, bi; hmode = h, grad = true, ebe = ebe_cache, pool = pool
         )
         res === nothing || return res
         res = _edge_grad_batch(
             dm, info, θ, b, const_cache, cache, bi;
-            hessian = hessian, hmode = hmode, bstar_cache = ebe_cache.bstar_cache,
+            hessian = hessian, hmode = h, bstar_cache = ebe_cache.bstar_cache,
             hess_cache = ebe_cache.hess_cache, use_cache = use_cache && eltype(θ) === Float64,
             ebe = ebe_cache
         )
@@ -3740,7 +3794,7 @@ function _laplace_grad_term(
             hessian.use_trace_logdet_grad && !hessian.use_hutchinson
         res = _ba_grad_batch(
             st, dm, θ, b, const_cache, cache, pool, bi;
-            hmode = hmode, bstar_cache = ebe_cache.bstar_cache, kink = kink
+            hmode = h, bstar_cache = ebe_cache.bstar_cache, kink = kink
         )
         res === nothing || return res
     end
@@ -3755,7 +3809,7 @@ function _laplace_grad_term(
         use_hutchinson = hessian.use_hutchinson,
         hutchinson_n = hessian.hutchinson_n,
         rng = rng,
-        hmode = hmode,
+        hmode = h,
         hess_cache = ebe_cache.hess_cache,
         use_cache = use_cache,
         bstar_cache = ebe_cache.bstar_cache,
@@ -3770,19 +3824,20 @@ function _laplace_obj_term(
         const_cache::REConstantsCache, cache::_LLCache, ebe_cache::_LaplaceCache, bi::Int,
         pool, ad_cache; hessian::LaplaceHessianOptions, hmode::_HessMode, use_cache::Bool
     )
+    h = _batch_hmode(hmode, dm, info, θ, b, const_cache, cache)
     mix = _kink_mixture(dm, info, θ, const_cache, cache)
     r = mix === nothing ? nothing : _kink_mixture_term(
-            dm, info, θ, b, const_cache, cache, mix; hessian = hessian, hmode = hmode, grad = false
+            dm, info, θ, b, const_cache, cache, mix; hessian = hessian, hmode = h, grad = false
         )
     r === nothing || return r
     # one-sided term near a support edge of a bounded random effect (laplace_edge.jl)
     if ebe_cache.edge
         r = _power_term(
-            dm, info, θ, b, const_cache, cache, bi; hmode = hmode, grad = false, ebe = ebe_cache, pool = pool
+            dm, info, θ, b, const_cache, cache, bi; hmode = h, grad = false, ebe = ebe_cache, pool = pool
         )
         r === nothing || return r
         r = _edge_obj_term(
-            dm, info, θ, b, const_cache, cache, bi; hessian = hessian, hmode = hmode,
+            dm, info, θ, b, const_cache, cache, bi; hessian = hessian, hmode = h,
             hess_cache = ebe_cache.hess_cache, use_cache = use_cache, ad_cache = ad_cache,
             ebe = ebe_cache
         )
@@ -3790,9 +3845,9 @@ function _laplace_obj_term(
     end
     st = _ba_get(ebe_cache, bi, info)
     if st !== nothing && eltype(θ) === Float64
-        return _ba_objective_batch(st, dm, θ, b, const_cache, cache, pool, hmode)
+        return _ba_objective_batch(st, dm, θ, b, const_cache, cache, pool, h)
     end
-    tctx = _objective_theta_ctx(dm, info, θ, const_cache, cache, b, hmode)
+    tctx = _objective_theta_ctx(dm, info, θ, const_cache, cache, b, h)
     logf = _laplace_cached_logf(ebe_cache.hess_cache, bi, b, use_cache)
     isnan(logf) &&
         (logf = _laplace_logf_batch(dm, info, θ, b, const_cache, cache; tctx = tctx))
@@ -3806,7 +3861,7 @@ function _laplace_obj_term(
         scale_factor = hessian.scale_factor,
         hess_cache = ebe_cache.hess_cache,
         use_cache = use_cache,
-        hmode = hmode,
+        hmode = h,
         tctx = tctx
     )
     return (logf = logf, logdet = logdet)
@@ -4428,6 +4483,8 @@ function _warn_singular_modes(
         (nb == 0 || length(b) != nb || iszero(_batch_weight(dm, get_inds(info)))) && continue
         tctx = _safe_theta_ctx(dm, info, θu, llc)
         _power_batch(dm, info, θu, const_cache, llc, tctx) === nothing || continue
+        # the Fisher curvature has no singular surface
+        _batch_hmode(_ExactHess(), dm, info, θu, b, const_cache, llc) isa _ExactHess || continue
         if edge   # modes on a support edge are `_edge_postfit`'s
             eb = _edge_bounds(dm, info, tctx; pin = true)
             eb !== nothing && _edge_reached(b, eb) && continue
@@ -4490,7 +4547,7 @@ function _fit_laplace_family(
         ), _foce_of(hmode)
     )
     n_batches = length(batch_infos)
-    method isa Laplace && _warn_nonsmooth_outcome(
+    method isa Laplace && _warn_nonsmooth_fallback(
         dm, batch_infos,
         theta_0_untransformed === nothing ? get_θ0_untransformed(fe) : theta_0_untransformed,
         const_cache, ll_cache, "Laplace"
