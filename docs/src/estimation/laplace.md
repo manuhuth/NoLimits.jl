@@ -5,7 +5,8 @@ The Laplace approximation is a widely used technique for integrating out random 
 ## Applicability
 
 - Requires a model with random effects.
-- Requires at least one free fixed effect.
+- With every fixed effect in `constants`, `fit_model` evaluates the objective at those values
+  without optimizing; [`evaluate_objective`](@ref) returns that value directly.
 - Supports nonlinear models, including ODE-based models.
 - Simplex-valued random effects (`MvLogitNormal`, `Dirichlet`) with `d + 1` components are
   integrated in their `d` additive-log-ratio coordinates `u_k = log(η_k / η_{d+1})`; the prior

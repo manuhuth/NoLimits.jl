@@ -22,6 +22,7 @@ FitParameters
 
 ```@docs
 fit_model
+evaluate_objective
 ```
 
 ## Methods

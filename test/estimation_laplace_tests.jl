@@ -82,6 +82,28 @@ end
     res = fx_laplace()
     @test res.result.eb_modes !== nothing
     @test length(res.result.eb_modes) == length(get_batches(fx_re_dm()))
+
+    # #645: the objective at fixed θ, also via fit_model with every fixed effect constant
+    m = NoLimits.Laplace(; optim_kwargs = (maxiters = 3,))
+    θ̂ = NoLimits.get_params(res; scale = :untransformed)
+    @test evaluate_objective(fx_re_dm(), m; theta = θ̂, serialization = _SER) ≈
+        NoLimits.get_objective(res) rtol = 1.0e-8
+    r0 = fit_model(
+        fx_re_dm(), m; constants = (; a = θ̂.a, σ = θ̂.σ, ω = θ̂.ω), serialization = _SER
+    )
+    @test NoLimits.get_objective(r0) ≈ NoLimits.get_objective(res) rtol = 1.0e-8
+    @test ismissing(NoLimits.get_converged(r0)) && NoLimits.get_iterations(r0) == 0
+    @test collect(NoLimits.get_params(r0; scale = :untransformed)) == collect(θ̂)
+    @test r0.result.eb_modes ≈ res.result.eb_modes rtol = 1.0e-6
+    @test isfinite(NoLimits.get_loglikelihood(r0))
+    # a NamedTuple theta keeps the declared values of the fixed effects it omits
+    @test evaluate_objective(fx_re_dm(), m; theta = (; a = 0.5), serialization = _SER) ≈
+        evaluate_objective(
+        fx_re_dm(), m; theta = (; a = 0.5, σ = 0.3, ω = 0.4), serialization = _SER
+    )
+    @test_throws ErrorException evaluate_objective(
+        fx_re_dm(), m; theta = θ̂, constants = (; a = 0.1)
+    )
 end
 
 # Issue #311: the post-hoc EBE gradient check must stay silent on a healthy fit.
