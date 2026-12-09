@@ -342,9 +342,22 @@ function _vem_scale(κ::AbstractVector, n::Int, family::Symbol)
     return L
 end
 
-# u-space draw j of a batch: μ + L ξ_j (diagonal: μ + s .* ξ_j)
+# u-space draw j of a batch: μ + L ξ_j (diagonal: μ + s .* ξ_j); a plain loop, as in
+# `_vem_gauss_logjoint`
 @inline function _vem_draw(μ, L, ξj, family::Symbol)
-    return family === :dense ? μ .+ L * ξj : μ .+ diag(L) .* ξj
+    u = Vector{promote_type(eltype(μ), eltype(L), eltype(ξj))}(undef, length(μ))
+    for i in eachindex(u)
+        if family === :dense
+            acc = zero(eltype(u))
+            for j in eachindex(ξj)
+                acc += L[i, j] * ξj[j]
+            end
+            u[i] = μ[i] + acc
+        else
+            u[i] = μ[i] + L[i, i] * ξj[i]
+        end
+    end
+    return u
 end
 
 # Expectation rule of one batch under q: nodes ξ (n, R) in the base space and weights w
@@ -436,6 +449,8 @@ end
 function _vem_logjoint(v, base, dm::DataModel, info::REBatchInfo, θ_re, const_cache, ll_cache::_LLCache)
     T = promote_type(eltype(v), eltype(base), eltype(θ_re))
     try
+        (base isa GaussianRE && base.L isa LowerTriangular) &&
+            return _vem_gauss_logjoint(v, base, dm, info, θ_re, const_cache, ll_cache, T)
         if base isa GaussianRE
             L = base.L
             u = L \ (v .- base.μ)
@@ -447,6 +462,34 @@ function _vem_logjoint(v, base, dm::DataModel, info::REBatchInfo, θ_re, const_c
         _is_numeric_error(err) || rethrow()
         return convert(T, -Inf)
     end
+end
+
+# `_vem_logjoint` of a Gaussian batch (b = μ + L u, L lower triangular) at b = v, without the
+# round trip b = μ + L (L \ (v - μ)). Plain loops: BLAS calls, temporaries and the generic
+# triangular solve on these tiny factors cost more than a closed-form likelihood (#643).
+function _vem_gauss_logjoint(
+        v, base::GaussianRE, dm::DataModel, info::REBatchInfo, θ_re, const_cache,
+        ll_cache::_LLCache, ::Type{T}
+    ) where {T}
+    L, μ = base.L, base.μ
+    n = length(v)
+    u = Vector{promote_type(eltype(v), eltype(base))}(undef, n)
+    logdet = zero(eltype(base))
+    for i in 1:n
+        acc = v[i] - μ[i]
+        for j in 1:(i - 1)
+            acc -= L[i, j] * u[j]
+        end
+        u[i] = acc / L[i, i]
+        logdet += log(abs(L[i, i]))
+    end
+    total = zero(eltype(u)) - sum(abs2, u) / 2
+    for i in get_inds(info)
+        lli = _loglikelihood_individual(dm, i, θ_re, _build_eta_ind(dm, i, info, v, const_cache, θ_re), ll_cache)
+        isfinite(lli) || return convert(T, -Inf)
+        total += lli
+    end
+    return convert(T, total) - logdet
 end
 
 # RE measure of a batch, `nothing` at a numerically degenerate θ
@@ -679,7 +722,7 @@ function _vem_refine_nodes_logjoint!(
         info::REBatchInfo, const_cache, ll_cache::_LLCache
     )
     for k in eachindex(v)
-        u = μ .+ L * view(x, :, k)
+        u = _vem_draw(μ, L, view(x, :, k), :dense)
         v[k] = _vem_logjoint(u, base, dm, info, θ_re, const_cache, ll_cache) + lw[k]
     end
     return v

@@ -1032,6 +1032,18 @@ _vem_lp_bytes(d, v) = (NoLimits._logpdf_ad(d, v); @allocated NoLimits._logpdf_ad
     end
     x, lw = NoLimits._vem_refine_nodes(2, 0, 5.0, Xoshiro(1))
     @test isfinite(@inferred NoLimits._vem_refine_batch_ll(θu, κ0[1:2], Matrix(1.0I, 2, 2), x, lw, dm, infos[1], cc, lc))
+    # loop form of the Gaussian log-joint and of the draws = the transport round trip (#643)
+    base = NoLimits.build_re_measure_from_batch(infos[1], θu, cc, dm, lc)
+    @test base.L isa LowerTriangular
+    θre = NoLimits._symmetrize_psd_params(θu, NoLimits.get_fixed(NoLimits.get_model(dm)))
+    lj(v) = NoLimits._vem_logjoint(v, base, dm, infos[1], θre, cc, lc)
+    ref(v) = NoLimits._transport_logintegrand(base.L \ (v .- base.μ), base, dm, infos[1], θre, cc, lc) -
+        sum(z -> log(abs(z)), diag(base.L))
+    v = [0.3, -0.2]
+    @test lj(v) ≈ ref(v) rtol = 1.0e-12
+    @test ForwardDiff.gradient(lj, v) ≈ ForwardDiff.gradient(ref, v) rtol = 1.0e-10
+    @test NoLimits._vem_draw([1.0, 2.0], [1.0 0.0; 0.5 2.0], [0.3, -0.4], :dense) ≈ [1.3, 1.35]
+    @test NoLimits._vem_draw([1.0, 2.0], [1.0 0.0; 0.0 2.0], [0.3, -0.4], :diagonal) ≈ [1.3, 1.2]
 end
 
 # Counts RE-distribution builder runs: `_vem_tap` sits in one of two RE expressions.
