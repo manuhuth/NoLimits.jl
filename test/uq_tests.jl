@@ -1027,6 +1027,37 @@ end
     A, _ = NoLimits._louis_matrices(st.S, st.Δw, st.Δu, dm, bis)
     H = ForwardDiff.hessian(negll, x)
     @test maximum(abs.(A .- H) ./ sqrt.(diag(H) * diag(H)')) < 0.02
+    # likelihood_weights (#627): the E-step draws are the same, and A is minus the Jacobian of
+    # the closed-form weighted score Σ_i (v_i E[∂log p(y_i | η_i)] + E[∂log p(η_i)]) with
+    # η_i ~ N(m_i, v) a posteriori. a stays in the shifted latent, with the prior of level i
+    # weighted by v_i in its row. B is the sum of the outer products of the individual scores.
+    vw = [isodd(i) ? 3.0 : 0.5 for i in 1:n]
+    dfw = copy(df)
+    dfw.v = vw[ids]
+    dmw = DataModel(model, dfw; primary_id = :ID, time_col = :t, likelihood_weights = :v)
+    # scores of the individuals in (a, log σ, log ω)
+    function wscores(z)
+        θu = Ti(ComponentArray(z, getaxes(θt)))
+        pv = 1 / (m / θu.σ^2 + 1 / θu.ω^2)
+        return map(1:n) do i
+            mi = pv * sum(ys[i] .- θu.a) / θu.σ^2
+            r = ys[i] .- θu.a .- mi
+            [vw[i] * sum(r) / θu.σ^2, vw[i] * (-m + (sum(abs2, r) + m * pv) / θu.σ^2), -1 + (mi^2 + pv) / θu.ω^2]
+        end
+    end
+    Aw_exact = -ForwardDiff.jacobian(z -> sum(wscores(z)), x)
+    _, bisw, ccw = NoLimits.build_re_batch_infos(dmw, NamedTuple())
+    draws_of = Dict(only(NoLimits.get_batch_individuals(b)) => draws[bi] for (bi, b) in enumerate(bis))
+    drw(bi) = eachcol(draws_of[only(NoLimits.get_batch_individuals(bisw[bi]))])
+    @test NoLimits._louis_shift_pairs(dmw, [:a, :σ, :ω]) == [(fe = :a, re = :η, k = 0, mode = :add)]
+    stw = NoLimits._louis_init(dmw, bisw, lmap, ccw, x; ode_args = (), ode_kwargs = NamedTuple(), serialization = ser)
+    NoLimits._louis_average!(stw, dmw, bisw, x, drw, _ -> nothing, ser)
+    Aw, Bw = NoLimits._louis_matrices(stw.S, stw.Δw, stw.Δu, dmw, bisw)
+    @test maximum(abs.(Aw .- Aw_exact) ./ sqrt.(diag(Aw_exact) * diag(Aw_exact)')) < 0.03
+    @test Aw_exact[1, 1] ≈ sum(vw) / (θ.σ^2 / m + θ.ω^2)
+    @test abs(Aw[1, 1] - H[1, 1]) > 0.5 * H[1, 1]    # not the unweighted information
+    Bw_exact = sum(s * s' for s in wscores(x))
+    @test maximum(abs.(Bw .- Bw_exact) ./ sqrt.(diag(Bw_exact) * diag(Bw_exact)')) < 0.03
     # a in other units (A -> D A D): the condition test does not depend on units (#584)
     D = Diagonal([1.0e7, 1.0, 1.0])
     st_u = merge(st, (; S = D * st.S * D, Δw = D * st.Δw, Δu = D * st.Δu))
