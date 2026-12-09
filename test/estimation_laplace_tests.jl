@@ -101,9 +101,11 @@ end
         evaluate_objective(
         fx_re_dm(), m; theta = (; a = 0.5, σ = 0.3, ω = 0.4), serialization = _SER
     )
-    @test_throws ErrorException evaluate_objective(
+    @test_throws "not `constants`" evaluate_objective(
         fx_re_dm(), m; theta = θ̂, constants = (; a = 0.1)
     )
+    @test_throws "Unknown parameter(s) b in theta." evaluate_objective(fx_re_dm(), m; theta = (; b = 1.0))
+    @test_throws "missing fixed effect(s) σ, ω" evaluate_objective(fx_re_dm(), m; theta = ComponentArray(a = 1.0))
 end
 
 # Issue #311: the post-hoc EBE gradient check must stay silent on a healthy fit.
