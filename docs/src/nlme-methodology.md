@@ -209,7 +209,10 @@ instead maintains a Robbins-Monro stochastic approximation of $Q$
 Q^{(t)}(\theta) = (1 - \gamma_t)\, Q^{(t-1)}(\theta) + \gamma_t\, \frac{1}{M_t}\sum_{m=1}^{M_t} \sum_{i=1}^{N} \log p_{y,\eta}\!\left(y_i, \eta_i^{(t,m)} \mid x_i, \theta\right),
 ```
 
-with step sizes satisfying $\sum_t \gamma_t = \infty$ and $\sum_t \gamma_t^2 < \infty$.
+where the classical convergence results assume step sizes with $\sum_t \gamma_t = \infty$ and
+$\sum_t \gamma_t^2 < \infty$. NoLimits runs a finite number of iterations: the default
+`:robbins_monro` schedule keeps $\gamma_t = 1$ during a stabilization phase and then decreases
+$\gamma_t$ to 0 at the last iteration (see [SAEM](estimation/saem.md)).
 SAEM is particularly effective when each likelihood evaluation is expensive, as with ODE
 models.
 
@@ -263,10 +266,12 @@ scale.
 
 Model adequacy is assessed with visual predictive checks [bergstrand2011prediction](@cite),
 residual diagnostics (including PIT and quantile residuals), and random-effects diagnostics.
-Competing models are compared with information criteria such as AIC [akaike1974new](@cite)
-and BIC [schwarz1978estimating](@cite), and with cross-validation; bootstrap procedures
-[davison1997bootstrap](@cite) provide an alternative route to uncertainty. These tools are
-described in [Plotting](plotting/index.md) and [Cross-Validation](estimation/cv.md).
+Competing models can be compared by their marginal log-likelihoods
+(`get_marginal_likelihood`), from which information criteria such as AIC
+[akaike1974new](@cite) and BIC [schwarz1978estimating](@cite) are computed by hand, and by
+cross-validation. NoLimits has no functions for AIC, BIC or the bootstrap. The diagnostic
+plots are described in [Plotting](plotting/index.md) and cross-validation in
+[Cross-Validation](estimation/cv.md).
 
 ## Multi-Outcome and Hidden-State Extensions
 

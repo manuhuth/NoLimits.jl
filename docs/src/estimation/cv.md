@@ -103,6 +103,8 @@ fit_cv
 get_fold_results
 get_obs_scores
 get_spec
+get_mean_obs_loglikelihood
+get_n_scored_obs
 ```
 
 ## Example: Fixed-Effects MLE

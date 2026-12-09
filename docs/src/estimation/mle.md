@@ -65,6 +65,7 @@ method = NoLimits.MLE(;
     lb=nothing,
     ub=nothing,
     ignore_model_bounds=false,
+    precondition=true,
 )
 ```
 
@@ -74,6 +75,7 @@ method = NoLimits.MLE(;
 | --- | --- | --- |
 | Optimization | `optimizer`, `optim_kwargs`, `adtype` | Controls fixed-effect objective optimization via [Optimization.jl](https://docs.sciml.ai/Optimization/stable/). |
 | Bounds | `lb`, `ub`, `ignore_model_bounds` | Optional transformed-scale bounds for free fixed effects; `ignore_model_bounds` disables model-declared bounds. |
+| Preconditioning | `precondition` | With `true` (default) the optimizer works on the scaled offset `z` with `θ_transformed = θ0 + s .* z`, where `s` is 1 for log/logit coordinates and `max(abs(θ0), 1)` for `:identity` coordinates; `false` optimizes the transformed vector directly. |
 
 With finite bounds (declared in the model or passed as `lb`/`ub`), Optimization.jl wraps an Optim.jl optimizer such as `LBFGS` in `Optim.Fminbox`. The `maxiters`, `reltol` and `abstol` entries of `optim_kwargs` then act on the outer barrier rounds of Fminbox, not on the inner iterations: `maxiters = 2` allows two barrier rounds of many inner iterations, and a looser `reltol` does not stop the fit earlier. The same holds for `Laplace`, `FOCEI`, `GHQuadrature` and `Pooled`.
 
@@ -107,6 +109,7 @@ The following keyword arguments are accepted by `fit_model(dm, NoLimits.MLE(...)
 
 - `constants` - named tuple of fixed-effect values to hold constant during optimization.
 - `penalty` - named tuple of per-parameter penalty weights (L2, on the natural scale).
+- `extra_objective` - function `θu -> Real` of the natural-scale parameters, added as a cost to the negative log-likelihood (default `nothing`).
 - `ode_args`, `ode_kwargs` - extra positional arguments (passed after the algorithm, as in `solve(prob, alg, ode_args...)`) and keyword arguments forwarded to the ODE solver. The solver itself is chosen with `set_solver_config`. A model solved fully in closed form (linear ODE fast path) ignores both.
 - `serialization` - ensemble algorithm controlling parallelism (e.g., `EnsembleThreads()`).
 - `rng` - random number generator, used where stochastic initialization is needed.

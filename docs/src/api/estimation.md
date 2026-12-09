@@ -134,6 +134,14 @@ MCIntegrator
 get_laplace_random_effects
 ```
 
+## Population-Moment Objective Terms
+
+```@docs
+population_moment_term
+ensemble_moments
+fixed_re_normals
+```
+
 ## Serialization
 
 ```@docs

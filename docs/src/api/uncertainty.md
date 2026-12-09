@@ -23,6 +23,12 @@ get_uq_draws
 get_uq_diagnostics
 ```
 
+## Prediction
+
+```@docs
+NoLimits.predict
+```
+
 ## Data Simulation
 
 ```@docs

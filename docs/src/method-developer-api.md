@@ -316,6 +316,9 @@ Docstrings for the primitives described above.
 ### Contracts and transforms
 
 ```@docs
+ForwardTransform
+InverseTransform
+apply_inv_jacobian_T
 symmetrize_psd_parameters
 logabsdetjac
 ```

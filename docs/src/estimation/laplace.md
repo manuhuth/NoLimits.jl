@@ -102,6 +102,8 @@ The `Laplace` constructor exposes options that control the outer fixed-effects o
 | `ignore_model_bounds` | `false` | disable model-declared bounds |
 | `precondition` | `true` | precondition the outer problem |
 | `nan_recovery` | `:backtrack` | what to do when the outer gradient is `NaN` |
+| `warm_starts` | `nothing` | inner-mode warm starts: `nothing` starts from the modes of the last evaluated θ, [`AcceptedWarmStarts`](@ref) from those of the last accepted outer iterate |
+| `batch_threading` | `false` | thread over the individuals inside one random-effects batch (nested random effects) |
 
 The example below overrides many of them at once purely to show the syntax; it is not a recommended configuration.
 

@@ -61,6 +61,9 @@ The proposal space is adjusted per distribution family:
 | --- | --- | --- |
 | `Normal` | η ∈ ℝ | identity |
 | `MvNormal` | η ∈ ℝ^d | identity |
+| `MvLogNormal` | z = log.(η) | log / exp (component-wise) |
+| `MvLogitNormal` | z = alr(η) ∈ ℝ^d | additive log-ratio / softmax |
+| `Dirichlet` | z = alr(η) ∈ ℝ^d | additive log-ratio / softmax |
 | `LogNormal` | z = log(η) | log / exp |
 | `Exponential` | z = log(η) | log / exp |
 | `Beta` | z = logit(η) | logit / sigmoid |

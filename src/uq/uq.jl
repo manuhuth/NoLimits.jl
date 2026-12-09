@@ -6,12 +6,15 @@ using Random
     uq_family(method::FittingMethod) -> Symbol
 
 Routing trait telling `compute_uq` which Wald backend a fitting method uses: `:wald_no_re`
-(fixed-effects Hessian) or `:wald_re` (random-effects Laplace-marginal Hessian); `:none`
+(fixed-effects Hessian) or `:wald_re` (random-effects marginal Hessian); `:none`
 (the default) means no built-in Wald UQ. A custom method embedded through `fit_method` opts
 into Wald intervals by defining, for example,
-`NoLimits.uq_family(::MyMethod) = :wald_re`. A `:wald_re` method's covariance is built from
-the Laplace marginal at the estimate (override the approximation with the `re_approx_method`
-keyword of `compute_uq`). This lets a custom estimator keep its own method type and still
+`NoLimits.uq_family(::MyMethod) = :wald_re`. For a `:wald_re` method other than `Laplace`,
+`FOCEI` and `GHQuadrature`, the covariance is built from a FOCEI or Laplace marginal at the
+estimate: with the default `re_approx = :auto` of `compute_uq`, FOCEI unless an outcome
+distribution needs Laplace (override with `re_approx` or `re_approx_method`). An
+`MCEM`/`SAEM` fit that stores its Louis information uses that instead (see `compute_uq`).
+This lets a custom estimator keep its own method type and still
 inherit uncertainty quantification.
 """
 uq_family(::FittingMethod) = :none
@@ -300,7 +303,7 @@ function compute_uq(
         else
             error(
                 "Wald UQ is not available for a $(typeof(src_method)) fit. Built-in support: " *
-                    "MLE, MAP, Pooled, PooledMap, Laplace, FOCEI, MCEM, SAEM, GHQuadrature. A custom " *
+                    "MLE, MAP, Pooled, PooledMap, Laplace, FOCEI, MCEM, SAEM, GHQuadrature, VEM. A custom " *
                     "method can opt in via NoLimits.uq_family(::YourMethod) = :wald_no_re or :wald_re."
             )
         end

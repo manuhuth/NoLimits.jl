@@ -1,6 +1,6 @@
 module NoLimitsLikelihoodProfilerExt
 
-# Profile-likelihood intervals (`uq(res; method = :profile)`). LikelihoodProfiler drives
+# Profile-likelihood intervals (`compute_uq(res; method = :profile)`). LikelihoodProfiler drives
 # the scan and NLopt supplies the local optimizer named by `profile_local_alg`, so both
 # packages are triggers for this extension.
 

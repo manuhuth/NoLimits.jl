@@ -35,6 +35,24 @@ get_re_indices
 get_closed_form_plan
 ```
 
+## Individual Accessors
+
+```@docs
+get_series
+get_const_cov
+get_callbacks
+get_tspan
+get_saveat
+get_obs
+get_vary
+```
+
+## Example Datasets
+
+```@docs
+load_warfarin_from_monolix
+```
+
 ## Summaries
 
 ```@docs
