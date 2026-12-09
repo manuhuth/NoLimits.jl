@@ -832,10 +832,17 @@ end
             0.001 * sum(t -> pdf(Normal(), t) * (1 - exp(-δ * (t - z))), ts) rtol = 1.0e-5
     end
 
-    # the components add up to the density, also after truncation and affine maps
+    # the components add up to the density, also after truncation and affine maps, with
+    # truncated components (#629) and with a component outside the bounds
+    tmix = MixtureModel(
+        [truncated(Distributions.Laplace(0.0, 1.0), -1.0, 1.0), Normal(0.0, 1.0), truncated(L; lower = 0.15)], [0.5, 0.2, 0.3]
+    )
     for d in (
             mix, nested, truncated(mix, -0.8, 1.5), truncated(mix; lower = 3.0), -1.5 * mix + 0.2,
             -1.5 * truncated(mix, -0.8, 1.5) + 0.2, truncated(-1.5 * mix + 0.2, -0.5, 1.0),
+            truncated(tmix, -0.5, 2.0), truncated(tmix; upper = 0.6), -1.5 * truncated(tmix, -0.5, 2.0) + 0.2,
+            truncated(MixtureModel([truncated(tmix, -0.9, 1.8), Normal()], [0.5, 0.5]), -0.8, 1.5),
+            truncated(MixtureModel([truncated(L, 1.0, 2.0), mix], [0.5, 0.5]), -1.0, 0.5),
         )
         @test NoLimits._kink_composite(d)
         ps = NoLimits._kink_parts(d)
@@ -845,6 +852,10 @@ end
         end
     end
     @test !any(NoLimits._kink_composite, (L, truncated(L, -1.0, 2.0), MixtureModel([Normal(), Normal(1.0)])))
+    # the weights are the masses of the components between the bounds, by the midpoint rule
+    # over the components (#629)
+    m = [w * sum(x -> pdf(c, x), -0.4995:0.001:2.0) for (w, c) in zip(probs(tmix), components(tmix))]
+    @test [exp(p[1]) for p in NoLimits._kink_parts(truncated(tmix, -0.5, 2.0))] ≈ m ./ sum(m) rtol = 1.0e-5
 
     # A mixture with a Laplace component is integrated by component, which is exact for the
     # Gaussian likelihood.
