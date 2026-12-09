@@ -465,6 +465,15 @@ end
         Σ = NoLimits._liepsd_inverse_layout(z, lay6)
         @test count(v -> abs(v - 1.0) < 1.0e-10, eigvals(Symmetric(Σ))) == 2
         @test NoLimits._liepsd_forward_layout(Σ, lay6) ≈ z atol = 1.0e-8
+        # sphere chart: Σ = I + (exp(λ₃) - 1) u uᵀ, u = (sin(r) v / r, cos(r)), v = z[2:3],
+        # r = |v|; the second preimage in the domain r ≤ π is -(π - r) v / r
+        r = norm(z[2:3])
+        u = [sin(r) / r .* z[2:3]; cos(r)]
+        @test Σ ≈ I + (exp(z[1]) - 1) .* (u * u') atol = 1.0e-12
+        z2 = [z[1]; -(π - r) / r .* z[2:3]]
+        @test NoLimits._liepsd_inverse_layout(z2, lay6) ≈ Σ atol = 1.0e-10
+        @test NoLimits._liepsd_in_domain(z2, lay6)
+        @test !NoLimits._liepsd_in_domain([z[1]; (π + 1.0e-6) / r .* z[2:3]], lay6)
         # the log prior is finite and continuous (before: -Inf or decided by rounding)
         lp = NoLimits._structured_lie_logprior(p6, z)
         @test isfinite(lp)

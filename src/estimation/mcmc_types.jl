@@ -339,7 +339,9 @@ function _liepsd_in_domain(z::AbstractVector, layout::LiePSDLayout)
 end
 
 # With a group of equal pinned eigenvalues (#630) the spectral-norm domain covers the
-# structured set uniformly when the block is a sphere chart; other cases are not established.
+# structured set twice, uniformly, when the block is a sphere chart. For a group with two
+# or more other dimensions a Monte Carlo check on 4x4 and 5x5 blocks found a varying
+# number of preimages (PR #648); several groups are not established.
 function _check_liepsd_rotation_domain(layout::LiePSDLayout, name::Symbol)
     for b in unique(layout.blocks)
         dims = findall(==(b), layout.blocks)
@@ -348,9 +350,9 @@ function _check_liepsd_rotation_domain(layout::LiePSDLayout, name::Symbol)
         error(
             "MCMC, VI and mcmc_refit do not support the RealLiePSDMatrix $(name): a block " *
                 "holds equal fixed eigenvalues together with two or more other dimensions, or " *
-                "several groups of equal fixed eigenvalues, and the rotation domain of the " *
-                "restricted prior is not established for this case. Fix these eigenvalues at " *
-                "distinct values, or split the block with `blocks`."
+                "several groups of equal fixed eigenvalues. The rotation domain of the " *
+                "restricted prior is not known to cover these matrices uniformly. Fix these " *
+                "eigenvalues at distinct values, or split the block with `blocks`."
         )
     end
     return nothing
