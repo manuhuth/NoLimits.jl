@@ -617,8 +617,9 @@ that `Laplace`/`FOCEI`/`GHQuadrature` maximize.
 - `suffstats`: custom sufficient statistics function, or `nothing` to use the built-in. It
   receives the `DataModel` and must apply `get_weights(dm)` itself; it cannot be combined
   with `likelihood_weights` (nor can `q_from_stats` or `mstep_closed_form`). With
-  `likelihood_weights` the E-step stays unweighted and the weights enter the M-step only
-  (a weighted complete-data EM); see the data-model documentation.
+  `likelihood_weights` the E-step stays unweighted and the weights enter the M-step, the
+  centering shift and the Louis information (a weighted complete-data EM); see the
+  data-model documentation.
 - `q_from_stats`: custom Q-function from sufficient statistics, or `nothing`.
 - `mstep_closed_form`: custom closed-form M-step function, or `nothing`.
 - `builtin_stats = :auto`: closed-form M-step from built-in sufficient statistics.

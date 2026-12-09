@@ -1680,7 +1680,7 @@ function _fit_model(
         extra_objective = extra_objective,
     )
     # the E-step draws (and IS weights) target the unweighted conditional posterior;
-    # likelihood weights act on the M-step only
+    # likelihood weights act on the M-step and the centering shift
     dm_s = _sampling_dm(dm)
     re_names = get_re_names(get_random(get_model(dm)))
     isempty(re_names) &&
