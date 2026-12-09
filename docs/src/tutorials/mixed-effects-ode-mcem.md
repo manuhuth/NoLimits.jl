@@ -476,7 +476,7 @@ p_obs_mcem
 
 ## Step 8: Quantify Parameter Uncertainty
 
-Wald intervals come from the curvature of the log-likelihood at the optimum (see [Wald UQ](../uncertainty-quantification/wald.md)); for MCEM the default uses the Louis information stored by the fit, while passing `re_approx=:laplace`, as here, uses the curvature of the Laplace-approximated marginal log-likelihood instead. The densities below show the estimation precision on the natural scale.
+Wald intervals come from the curvature of the log-likelihood at the optimum (see [Wald UQ](../uncertainty-quantification/wald.md)); for MCEM the default uses the fit's Louis information, while passing `re_approx=:laplace`, as here, uses the curvature of the Laplace-approximated marginal log-likelihood instead. The densities below show the estimation precision on the natural scale.
 
 ```julia
 uq_mcem = compute_uq(

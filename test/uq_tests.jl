@@ -1092,16 +1092,49 @@ end
     # Fits with default settings: Louis SEs vs exact-marginal Wald SEs at the same estimate.
     se_exact(r) = sqrt.(diag(inv(ForwardDiff.hessian(negll, collect(Tf(get_params(r; scale = :untransformed)))))))
     se(u) = sqrt.(diag(get_uq_vcov(u; scale = :transformed)))
-    fit(meth; kw...) = fit_model(dm, meth; rng = Random.Xoshiro(2), serialization = ser, kw...)
-    for (on, off) in (
-            (NoLimits.SAEM(; progress = false), NoLimits.SAEM(; progress = false, louis = false)),
-            (NoLimits.MCEM(; progress = false, louis = :posterior), NoLimits.MCEM(; progress = false, louis = false)),
+    fit(meth; rng = Random.Xoshiro(2), serialization = ser, kw...) = fit_model(dm, meth; rng = rng, serialization = serialization, kw...)
+    for (on, off, deferred) in (
+            (NoLimits.SAEM(; progress = false, louis = :posterior), NoLimits.SAEM(; progress = false, louis = false), NoLimits.SAEM(; progress = false)),
+            (NoLimits.MCEM(; progress = false, louis = :posterior), NoLimits.MCEM(; progress = false, louis = false), NoLimits.MCEM(; progress = false)),
         )
-        r1, r0 = fit(on), fit(off)
+        rng1, rng0, rngd = Random.Xoshiro(2), Random.Xoshiro(2), Random.Xoshiro(2)
+        r1, r0 = fit(on; rng = rng1), fit(off; rng = rng0)
         # Louis consumes no RNG of the fit
         @test get_params(r1; scale = :untransformed) == get_params(r0; scale = :untransformed)
         @test NoLimits.get_eb_modes(NoLimits.get_result(r1)) == NoLimits.get_eb_modes(NoLimits.get_result(r0))
+        @test rng1 == rng0
         u1 = compute_uq(r1; serialization = ser)
+        # louis = :deferred (the default, #642), fitted with threads: compute_uq gives the
+        # information and the Wald result of :posterior bitwise, and caches it
+        @test (deferred isa NoLimits.SAEM ? deferred.saem : deferred).louis === :deferred
+        r_d = fit(deferred; rng = rngd, serialization = NoLimits.EnsembleThreads())
+        @test rngd == rng1
+        @test get_params(r_d; scale = :untransformed) == get_params(r1; scale = :untransformed)
+        @test NoLimits.get_notes(r_d).louis.status === :deferred
+        u_d = compute_uq(r_d; serialization = ser)
+        @test get_uq_vcov(u_d) == get_uq_vcov(u1)
+        @test get_uq_draws(u_d) == get_uq_draws(u1)
+        note_d = NoLimits.get_notes(r_d).louis_deferred.note
+        @test isequal(note_d, NoLimits.get_notes(r1).louis)
+        compute_uq(r_d; serialization = ser)
+        @test NoLimits.get_notes(r_d).louis_deferred.note === note_d
+        if on isa NoLimits.SAEM
+            # converged is decided as with louis = false
+            @test NoLimits.get_converged(r_d) == NoLimits.get_converged(r0)
+            @test isequal(NoLimits.get_notes(r_d).score_check, NoLimits.get_notes(r0).score_check)
+            # store_data_model = false: the fitted data via compute_uq(res; dm), other data fall back
+            r_nd = fit(deferred; store_data_model = false)
+            @test get_uq_vcov(compute_uq(r_nd; dm = dm, serialization = ser)) == get_uq_vcov(u1)
+            dm2 = DataModel(model, transform(df, :y => (y -> y .+ 0.1) => :y); primary_id = :ID, time_col = :t)
+            r_nd2 = fit(deferred; store_data_model = false)
+            u_nd2 = @test_logs (:warn, r"differs from it; Wald UQ uses the FOCEI/Laplace marginal Hessian") match_mode = :any compute_uq(r_nd2; dm = dm2, serialization = ser)
+            @test get_uq_diagnostics(u_nd2).approximation_method == :focei
+            # a user sampler is used for the deferred draws as for :posterior
+            kw = (; progress = false, sampler = NoLimits.AdaptiveNoLimitsMH(), mcmc_steps = 5, louis_draws = 50)
+            r_s1, r_s2 = fit(NoLimits.SAEM(; kw..., louis = :posterior)), fit(NoLimits.SAEM(; kw...))
+            compute_uq(r_s2; serialization = ser)
+            @test isequal(NoLimits.get_notes(r_s2).louis_deferred.note, NoLimits.get_notes(r_s1).louis)
+        end
         @test get_uq_diagnostics(u1).approximation_method == :louis
         lou1 = NoLimits.get_notes(r1).louis
         @test size(lou1.A_segments) == (3, 3, 10)
@@ -1117,7 +1150,7 @@ end
     # Penalty: the marginal information alone is indefinite at this estimate; the tests apply
     # to it plus the penalty Hessian, the matrix compute_uq inverts (#584).
     λ = 100.0
-    r_pen = fit(NoLimits.MCEM(; progress = false); penalty = (; a = λ))
+    r_pen = fit(NoLimits.MCEM(; progress = false, louis = :posterior); penalty = (; a = λ))
     x_pen = collect(Tf(get_params(r_pen; scale = :untransformed)))
     @test !isposdef(Symmetric(ForwardDiff.hessian(negll, x_pen)))
     u_pen = compute_uq(r_pen; serialization = ser)
@@ -1248,13 +1281,13 @@ end
     ηw = 0.2 .* randn(rng_w, n)
     dfw = DataFrame(ID = repeat(1:n, inner = 2), t = repeat(0.0:1.0, n), y = [1.0 + ηw[i] + 0.5 * randn(rng_w) for i in repeat(1:n, inner = 2)])
     dm_w = DataModel(model, dfw; primary_id = :ID, time_col = :t)
-    r_few = fit_model(dm_w, NoLimits.MCEM(; progress = false, louis_draws = 50); rng = Random.Xoshiro(2), serialization = ser)
+    r_few = fit_model(dm_w, NoLimits.MCEM(; progress = false, louis = :posterior, louis_draws = 50); rng = Random.Xoshiro(2), serialization = ser)
     @test maximum(NoLimits.get_notes(r_few).louis.se_mc_rel) > NoLimits._LOUIS_MC_RTOL
     u_few = @test_logs (:warn, r"relative Monte Carlo error above 10 %.*uses the FOCEI/Laplace marginal Hessian instead") match_mode = :any compute_uq(r_few; serialization = ser)
     @test get_uq_diagnostics(u_few).approximation_method == :focei
     # no free parameter in the RE distribution (ω fixed): the RE part of the kernel is empty
     r_fixω = fit_model(
-        dm, NoLimits.MCEM(; progress = false); constants = (; ω = 0.7),
+        dm, NoLimits.MCEM(; progress = false, louis = :posterior); constants = (; ω = 0.7),
         rng = Random.Xoshiro(2), serialization = ser
     )
     @test NoLimits.get_notes(r_fixω).louis.status == :ok

@@ -256,9 +256,23 @@ end
 # ── Pooled ────────────────────────────────────────────────────────────────────
 
 @testset "Serialization SAEM keeps the Louis information (#441)" begin
+    # louis = :deferred (the default, #642): the state is not saved, the note says :deferred
+    res_d = fit_model(
+        fx_re_dm(), NoLimits.SAEM(; louis_draws = 50, maxiters = 40, progress = false);
+        serialization = _SER, rng = Random.Xoshiro(0)
+    )
+    @test NoLimits.get_notes(res_d).louis_deferred !== nothing
+    path_d = tempname() * ".jld2"
+    save_fit(path_d, res_d)
+    res_d2 = load_fit(path_d; dm = fx_re_dm())
+    @test NoLimits.get_notes(res_d2).louis.status === :deferred
+    @test NoLimits.get_notes(res_d2).louis_deferred === nothing
+    @test NoLimits.get_summary(res_d2).notes.louis_deferred === nothing
+    # a restored SAEM fit keeps the notes, but Wald UQ needs the original method (refit)
+    @test_throws ArgumentError compute_uq(res_d2; method = :wald)
     # a converged fit: at fx_saem's 2-iteration θ the Louis information is indefinite (#485)
     res = fit_model(
-        fx_re_dm(), NoLimits.SAEM(; louis_draws = 50, maxiters = 40, progress = false);
+        fx_re_dm(), NoLimits.SAEM(; louis = :posterior, louis_draws = 50, maxiters = 40, progress = false);
         serialization = _SER, rng = Random.Xoshiro(0)
     )
     # this fit needs no curvature check (#584): store one

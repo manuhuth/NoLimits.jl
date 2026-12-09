@@ -50,7 +50,7 @@ Key options:
 - `hessian_backend`: `:auto`, `:forwarddiff`, or `:fd_gradient`. `:forwarddiff` is available only for `MLE`, `MAP`, `Pooled`, `PooledMap` and `GHQuadrature` fits; the Laplace/FOCEI Hessians use finite differences of the exact marginal gradient
 - finite-difference controls: `fd_abs_step`, `fd_rel_step`, `fd_max_tries`
 
-For `MCEM` and `SAEM` source fits, the Wald backend also accepts random-effects approximation controls via `re_approx` and `re_approx_method`. By default such a fit uses the Louis information it stored (see [Wald](wald.md)); otherwise the default approximation is `FOCEI` (`Laplace` for outcomes without a closed-form Fisher information).
+For `MCEM` and `SAEM` source fits, the Wald backend also accepts random-effects approximation controls via `re_approx` and `re_approx_method`. By default such a fit uses its Louis information (see [Wald](wald.md)); otherwise the default approximation is `FOCEI` (`Laplace` for outcomes without a closed-form Fisher information).
 
 ### Chain (`method=:chain`)
 

@@ -600,7 +600,7 @@ end
             (ω -> 0.0, (;), (; theta_0_untransformed = start(dm; a = 0.8, ω = 0.002, σ = 0.4))),
         )
         x, se = ml(pen)
-        M = opts === :minibatch ? NoLimits.MiniBatch(SAEM(; progress = false); schedule = 50) : SAEM(; progress = false, opts...)
+        M = opts === :minibatch ? NoLimits.MiniBatch(SAEM(; progress = false); schedule = 50) : SAEM(; progress = false, louis = :posterior, opts...)
         err = map(1:4) do s
             res = fit_model(dm, M; rng = Xoshiro(s), store_eb_modes = false, merge((; theta_0_untransformed = θ0), kw)...)
             # the check at the estimate also covers a penalty and an extra objective
