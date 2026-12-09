@@ -595,9 +595,9 @@ end
     llf = NL._with_foce(llc, true)
     tctx = NL._build_theta_ctx(dm, info, θu, llf)
     lf(bb, tc) = NL._laplace_logf_batch(dm, info, θu, bb, const_cache, llf; tctx = tc)
-    ref = [lf([0.3], nothing), lf([-0.2], nothing)]
+    lf_ref = [lf([0.3], nothing), lf([-0.2], nothing)]
     _FOCEI_N_F64[] = 0
-    @test [lf([0.3], tctx), lf([-0.2], tctx)] == ref
+    @test [lf([0.3], tctx), lf([-0.2], tctx)] == lf_ref
     @test _FOCEI_N_F64[] == 9   # 3 rows at each b and, once, at the prior mean
     foce_step(tc) = NL._focei_grad_negH_batch(dm, info, θu, [-0.2], const_cache, llf; interaction = false, tctx = tc)
     @test foce_step(tctx) == foce_step(nothing)

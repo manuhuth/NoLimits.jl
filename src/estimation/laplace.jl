@@ -1539,24 +1539,6 @@ struct _NewtonSol{U, H}
 end
 _NewtonSol(u, logf, g_norm, converged) = _NewtonSol(u, logf, g_norm, converged, nothing)
 
-# Resolution of log f in the Newton line search: a change below it is not told from the
-# noise of an adaptive ODE solve.
-@inline _newton_ftol(fval) = 1.0e-8 * (1 + abs(fval))
-
-# Gradient norm up to which a point can be the noise floor of log f: the `:auto` inner
-# tolerance of a model with an ODE; 0 (never) without one, where log f has no solver noise.
-@inline _newton_floor_gtol(dm::DataModel) = get_de(get_model(dm)) === nothing ? 0.0 :
-    _default_inner_grad_tol(dm)
-
-# Noise floor of log f (#641): the gradient is within `gtol`, -H factorized without jitter
-# (concave region), and the Newton step predicts a gain of at most `ftol` (slope / 2),
-# changes log f by at most `ftol` and fails the sufficient-decrease test. A shorter step
-# gains less, so halving it only spends model evaluations until `x_abstol` or `alpha_min`
-# ends the solve at the same point.
-@inline _newton_at_floor(gn, gtol, jit, slope, ftol) = gn <= gtol && iszero(jit) && slope <= 2 * ftol
-@inline _newton_flat_step(f_try, fval, αslope, ftol) = isfinite(f_try) &&
-    abs(f_try - fval) <= ftol && f_try < fval + 1.0e-4 * αslope
-
 # Damped Newton ascent on b ↦ logf(b) at fixed (Float64) θ. Direction
 # Δ = (-H + λI)⁻¹ g via the adaptive-jitter Cholesky (λ escalation doubles as
 # Levenberg-style globalization away from the mode), Armijo backtracking on
@@ -1580,10 +1562,7 @@ function _newton_inner_solve(
     tctx === nothing && (tctx = _safe_theta_ctx(dm, batch_info, θ_val, cache))
     f = _LaplaceLogfBatch(dm, batch_info, θ_val, const_cache, cache, tctx)
     newton.curvature isa ExactHessianCurvature &&
-        return _newton_exact_solve(
-        f, b0, newton; f0_min = f0_min, ad_cache = ad_cache, bi = bi,
-        floor_gtol = _newton_floor_gtol(dm)
-    )
+        return _newton_exact_solve(f, b0, newton; f0_min = f0_min, ad_cache = ad_cache, bi = bi)
     tctx = _newton_curvature_ctx(newton.curvature, tctx, dm, batch_info, const_cache, cache, b0)
     b = copy(b0)
     fval = f(b)
@@ -1623,7 +1602,7 @@ function _newton_inner_loop(
                 ctx = "newton_inner", tctx = tctx
             )
         )
-        chol, jit = _laplace_cholesky_negH(
+        chol, _ = _laplace_cholesky_negH(
             H; jitter = 1.0e-6, max_tries = 8, growth = 10.0,
             adaptive = true, scale_factor = 1.0e-6
         )
@@ -1635,15 +1614,11 @@ function _newton_inner_loop(
         α = 1.0
         accepted = false
         Δmax = maximum(abs, Δ)
-        ftol = _newton_ftol(fval)
-        at_floor = _newton_at_floor(gn, _newton_floor_gtol(dm), jit, slope, ftol)
         while α >= newton.alpha_min
             # step below the tolerance: b is at the mode up to x_abstol
             α * Δmax <= newton.x_abstol && return _NewtonSol(b, Float64(fval), gn, true, H)
             @. b_try = b + α * Δ
             f_try = f(b_try)
-            at_floor && _newton_flat_step(f_try, fval, α * slope, ftol) &&
-                return _NewtonSol(b, Float64(fval), gn, true, H)
             if isfinite(f_try) && f_try >= fval + 1.0e-4 * α * slope
                 b, b_try = b_try, b
                 fval = f_try
@@ -1669,15 +1644,13 @@ end
 # start against an alternative with the first pass of the solve itself.
 function _newton_exact_solve(
         f, b0::Vector{Float64}, newton::NewtonInner; f0_min::Union{Nothing, Float64} = nothing,
-        ad_cache::Union{Nothing, LaplaceADCache} = nothing, bi::Int = 0, floor_gtol::Float64 = 0.0
+        ad_cache::Union{Nothing, LaplaceADCache} = nothing, bi::Int = 0
     )
     b = copy(b0)
     rc = ForwardDiff.DiffResults.HessianResult(b)
     # ForwardDiff picks the chunk, hence the type of `cfg`, from length(b) at runtime: run
     # the loop behind a function barrier so every hessian! call in it dispatches statically.
-    return _newton_exact_loop(
-        f, b, rc, _newton_exact_cfg!(ad_cache, bi, f, rc, b), newton, f0_min, floor_gtol
-    )
+    return _newton_exact_loop(f, b, rc, _newton_exact_cfg!(ad_cache, bi, f, rc, b), newton, f0_min)
 end
 
 # The exact-Newton HessianConfig (sized for a DiffResults buffer) of batch `bi`, cached in
@@ -1701,9 +1674,8 @@ _newton_exact_cfg!(::Nothing, bi::Int, f, rc, b) = _logfb_hess_cfg(f, rc, b)
 
 function _newton_exact_loop(
         f::FF, b::Vector{Float64}, rc, cfg::ForwardDiff.HessianConfig, newton::NewtonInner,
-        f0_min::Union{Nothing, Float64}, floor_gtol::Float64 = 0.0
+        f0_min::Union{Nothing, Float64}
     ) where {FF}
-    noisy = floor_gtol > 0   # log f carries ODE solver noise
     b_try = similar(b)
     rt = ForwardDiff.DiffResults.HessianResult(b)
     rc = ForwardDiff.hessian!(rc, f, b, cfg, Val(false))
@@ -1717,7 +1689,7 @@ function _newton_exact_loop(
         gn = maximum(abs, g)
         isfinite(gn) || return _NewtonSol(b, fval, Inf, false)
         gn <= newton.g_abstol && return _NewtonSol(b, fval, gn, true, copy(H))
-        chol, jit = _laplace_cholesky_negH(
+        chol, _ = _laplace_cholesky_negH(
             H; jitter = 1.0e-6, max_tries = 8, growth = 10.0,
             adaptive = true, scale_factor = 1.0e-6
         )
@@ -1728,12 +1700,6 @@ function _newton_exact_loop(
         α = 1.0
         accepted = false
         Δmax = maximum(abs, Δ)
-        ftol = _newton_ftol(fval)
-        at_floor = _newton_at_floor(gn, floor_gtol, jit, slope, ftol)
-        # `fval` is the primal of a nested-dual pass. An adaptive ODE solve steps
-        # differently under duals, so there halved steps (plain evaluations) are compared
-        # with a plain evaluation at b.
-        f_ref = fval
         while α >= newton.alpha_min
             # step below the tolerance: b is at the mode up to x_abstol
             α * Δmax <= newton.x_abstol && return _NewtonSol(b, fval, gn, true, copy(H))
@@ -1744,37 +1710,28 @@ function _newton_exact_loop(
             else
                 f_try = f(b_try)
             end
-            if α == 1.0 && isfinite(f_try) && f_try >= fval - ftol
-                gn_try = maximum(abs, ForwardDiff.DiffResults.gradient(rt))
-                # A full step that lands where the gradient test passes is the mode even
-                # when the sufficient-decrease test fails by solver noise in log f.
-                # At the noise floor (#641) with log f unchanged within `ftol`, the end
-                # with the smaller gradient is the mode when the gradient did not fall or
-                # the sufficient-decrease test fails; else the step is taken.
-                flat = at_floor && f_try <= fval + ftol
-                flat && gn_try >= gn && gn_try > newton.g_abstol &&
-                    return _NewtonSol(b, fval, gn, true, copy(H))
-                if gn_try <= newton.g_abstol || (flat && f_try < fval + 1.0e-4 * slope)
-                    return _NewtonSol(
-                        b_try, f_try, gn_try, true, copy(ForwardDiff.DiffResults.hessian(rt))
-                    )
-                end
+            # A full step that lands where the gradient test passes is the mode even when
+            # the sufficient-decrease test fails by solver noise in log f (else the step
+            # would be halved down to x_abstol, one model solve per halving).
+            if α == 1.0 && isfinite(f_try) &&
+                    f_try >= fval - 1.0e-8 * (1 + abs(fval)) &&
+                    maximum(abs, ForwardDiff.DiffResults.gradient(rt)) <= newton.g_abstol
+                return _NewtonSol(
+                    b_try, f_try, maximum(abs, ForwardDiff.DiffResults.gradient(rt)), true,
+                    copy(ForwardDiff.DiffResults.hessian(rt))
+                )
             end
-            α < 1.0 && at_floor && _newton_flat_step(f_try, f_ref, α * slope, ftol) &&
-                return _NewtonSol(b, fval, gn, true, copy(H))
-            if isfinite(f_try) && f_try >= f_ref + 1.0e-4 * α * slope
+            if isfinite(f_try) && f_try >= fval + 1.0e-4 * α * slope
                 b, b_try = b_try, b
                 if α == 1.0
                     rc, rt = rt, rc
-                    fval = f_try
                 else
                     rc = ForwardDiff.hessian!(rc, f, b, cfg, Val(false))
-                    fval = noisy ? Float64(ForwardDiff.DiffResults.value(rc)) : f_try
                 end
+                fval = f_try
                 accepted = true
                 break
             end
-            noisy && α == 1.0 && (f_ref = f(b))
             α /= 2
         end
         accepted || return _NewtonSol(b, fval, gn, false)
