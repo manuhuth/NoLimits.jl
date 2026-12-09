@@ -570,7 +570,7 @@ function _ghq_adaptive_measure(
         θ_re = _symmetrize_psd_params(θu_re, get_fixed(get_model(dm)))
         F = u -> _transport_logintegrand(u, prior_measure, dm, info, θ_re, const_cache, ll_cache)
         eltype(θu_re) <: ForwardDiff.Dual || return _power_edge_measure(mt, F)
-        lifted = _ghq_lift_mode(F, mt.û, mt.S)
+        lifted = _ghq_lift_mode(F, mt.û, mt.S, ll_cache.re_kink)
         lifted === nothing && return _power_edge_measure(mt, F)
         return _power_edge_measure(AdaptiveTransportRE(prior_measure, lifted..., mt.n_b), F)
     end
@@ -593,7 +593,8 @@ function _ghq_adaptive_measure(
     (mc === nothing || !(eltype(θu_re) <: ForwardDiff.Dual)) && return mc
     cls = _nonsmooth_class(dm, info, θ_val, mc.b_star, const_cache, ll_cache)
     lifted = if cls == 0
-        _ghq_lift_mode(_LaplaceLogfBatch(dm, info, θu_re, const_cache, ll_cache), mc.b_star, mc.S)
+        F = _LaplaceLogfBatch(dm, info, θu_re, const_cache, ll_cache)
+        _ghq_lift_mode(F, mc.b_star, mc.S, ll_cache.re_kink)
     else
         _ghq_lift_nonsmooth(dm, info, θu_re, mc.b_star, const_cache, ll_cache, cls == 1)
     end
@@ -841,44 +842,40 @@ function _ghq_fallback_scale(F, x, dm, info, θ, const_cache, ll_cache, prior, s
     return (cP.L, sum(log, diag(cP.L)))
 end
 
-# Lift the Float64 center b of F (closing over the Dual θ) to the Duals by a Newton step with
-# the exact, possibly indefinite, Hessian: dx/dθ = (-H)^{-1} ∂θ∇F, as `_ghq_lift_mode` does with
-# S0 S0' = (-H)^{-1}. A point that is not stationary, or a singular H, keeps the center fixed.
+# Float64 point b of F (closing over the Dual θ) lifted to the Duals as the solution x(θ) of
+# ∇F(x, θ) = ∇F(b, θ₀), by Newton steps with P = (-H)⁻¹ at b: x keeps the value b, so the Dual
+# rule is the Float64 one, and has the implicit-function partials P ∂θ∇F also when b is not
+# stationary (a loose inner tolerance). Nested Duals (outer Hessians) take a second step.
+# `strict`: a point that is not stationary keeps the center fixed. Used with Laplace random
+# effects or a nonsmooth outcome, whose kinks can pin the mode, and with an indefinite H, where
+# b is no maximizer.
+function _ghq_lift_point(F, b::Vector{Float64}, P::AbstractMatrix, strict::Bool)
+    g = ForwardDiff.gradient(F, b)
+    r = map(_laplace_value, g)
+    strict && maximum(abs, P * r; init = 0.0) > 1.0e-6 && return b
+    x = b .+ P * (g .- r)
+    eltype(x) <: ForwardDiff.Dual{<:Any, <:ForwardDiff.Dual} &&
+        (x = x .+ P * (ForwardDiff.gradient(F, x) .- r))
+    return x
+end
+
+# `_ghq_lift_point` (strict) with the exact, possibly indefinite, Hessian at b; a singular H
+# keeps the center fixed.
 function _ghq_lift_stationary(F, b::Vector{Float64})
     H = map(_laplace_value, ForwardDiff.hessian(F, b))
     f = lu(-H; check = false)
     issuccess(f) || return b
-    P = inv(f)
-    δ = P * ForwardDiff.gradient(F, b)
-    maximum(d -> abs(_laplace_value(d)), δ; init = 0.0) <= 1.0e-6 || return b
-    x = b .+ δ
-    eltype(x) <: ForwardDiff.Dual{<:Any, <:ForwardDiff.Dual} &&
-        (x = x .+ P * ForwardDiff.gradient(F, x))
-    return x
+    return _ghq_lift_point(F, b, inv(f), true)
 end
 
-# Mode x̂ (Float64) of F, which closes over the Dual θ, lifted to the Duals by a Newton
-# step with the Float64 S0 S0' = (-H)⁻¹: its partials are dx̂/dθ = (-H)⁻¹ ∂θ∇F, the
-# implicit-function sensitivity Laplace uses (`dbdθ`). A second step makes nested Duals
-# (outer Hessians) exact to second order. The Hessian at the lifted mode then carries
-# ∂θH + ∂ₓH·dx̂/dθ. Returns (x, S, log|det S|) with S S' = (-H)⁻¹, or `nothing` (then
+# Mode x̂ (Float64) of F, which closes over the Dual θ, lifted to the Duals by
+# `_ghq_lift_point` with P = S0 S0' = (-H)⁻¹: its partials are dx̂/dθ = (-H)⁻¹ ∂θ∇F, the
+# implicit-function sensitivity Laplace uses (`dbdθ`). The Hessian at the lifted mode then
+# carries ∂θH + ∂ₓH·dx̂/dθ. Returns (x, S, log|det S|) with S S' = (-H)⁻¹, or `nothing` (then
 # the caller keeps the Float64 center and scale).
-function _ghq_lift_mode(F, x̂::AbstractVector, S0::AbstractMatrix)
-    x = _ghq_lift_point(F, x̂, S0)
+function _ghq_lift_mode(F, x̂::AbstractVector, S0::AbstractMatrix, strict::Bool)
+    x = _ghq_lift_point(F, Vector{Float64}(x̂), S0 * S0', strict)
     return _ghq_lifted_rule(x, -ForwardDiff.hessian(F, x))
-end
-
-function _ghq_lift_point(F, x̂::AbstractVector, S0::AbstractMatrix)
-    x = Vector{Float64}(x̂)
-    δ = S0' * ForwardDiff.gradient(F, x)
-    # Not stationary: a kink of log f pins the mode (a Laplace RE at its location takes the
-    # split rule and `_ghq_lift_center` instead, `_ghq_kink_measure`).
-    if maximum(d -> abs(_laplace_value(d)), δ; init = 0.0) <= 1.0e-6
-        x = x .+ S0 * δ
-        eltype(x) <: ForwardDiff.Dual{<:Any, <:ForwardDiff.Dual} &&
-            (x = x .+ S0 * (S0' * ForwardDiff.gradient(F, x)))
-    end
-    return x
 end
 
 # (x, S, log|det S|) with S S' = negH⁻¹, or `nothing`.
@@ -906,7 +903,7 @@ function _ghq_lift_nonsmooth(
         H = _laplace_hessian_b(dm, info, _laplace_floatize(θ), x̂, const_cache, cache, nothing, 1)
         C = cholesky(Symmetric(-H); check = false)
         issuccess(C) || return nothing
-        _ghq_lift_point(F, x̂, inv(C.U))
+        _ghq_lift_point(F, Vector{Float64}(x̂), inv(C), true)
     else
         _ghq_kink_center(dm, info, θ, x̂, const_cache, cache, ks)
     end

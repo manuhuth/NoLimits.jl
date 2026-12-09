@@ -782,6 +782,36 @@ end
         end
     end
 
+    # ── A center off the mode (loose inner solve) still carries db*/dθ ────────
+    @testset "ForwardDiff gradient with a non-stationary center" begin
+        rng = Xoshiro(2)
+        bt = 0.84 .* randn(rng, 8)
+        dfp = DataFrame(ID = repeat(1:8, inner = 4), t = repeat(0.0:3.0, 8))
+        dfp.y = [rand(rng, Poisson(exp(0.5 + bt[i]))) for i in dfp.ID]
+        dmp = DataModel(fx_pois_model(), dfp; primary_id = :ID, time_col = :t)
+        fe = dmp.model.fixed.fixed
+        θt0 = NoLimits.get_transform(fe)(NoLimits.get_θ0_untransformed(fe))
+        _, infos, cc = NoLimits._build_re_batch_infos(dmp, NamedTuple())
+        llc = NoLimits.build_ll_cache(dmp; force_saveat = true)
+        θre(v) = NoLimits._symmetrize_psd_params(
+            NoLimits.get_inverse_transform(fe)(ComponentArray(v, getaxes(θt0))), fe
+        )
+        v0 = collect(θt0)
+        tight = [NoLimits._ghq_bstar_batch(dmp, info, θre(v0), cc, llc) for info in infos]
+        loose = [b .+ 1.0e-3 for b in tight]   # the mode of a loose inner solve
+        obj(v, bs) = -sum(
+            NoLimits._ghq_batch_ll(dmp, info, θre(v), cc, llc, 2, bs[k]) for (k, info) in enumerate(infos)
+        )
+        g_tight = ForwardDiff.gradient(v -> obj(v, tight), v0)
+        g_loose = ForwardDiff.gradient(v -> obj(v, loose), v0)
+        # the center was held fixed before: 0.57 off
+        @test maximum(abs, g_loose - g_tight) < 1.0e-2
+        # the Dual rule keeps the Float64 center
+        f = v -> obj(v, loose)
+        T = typeof(ForwardDiff.Tag(f, Float64))
+        @test ForwardDiff.value(f(ForwardDiff.Dual{T}.(v0, (1.0, 0.0)))) == f(v0)
+    end
+
     # ── Alternative outer optimizers ─────────────────────────────────────────
     @testset "BFGS outer optimizer" begin
         res = fit_model(
