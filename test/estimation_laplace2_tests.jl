@@ -231,6 +231,9 @@ end
     rb = [NoLimits.laplace_marginal_gradient(dm, θ0, infos[i], bs[i]; const_cache = cc) for i in eachindex(infos)]
     @test sum(first, rb) ≈ vF rtol = 1.0e-8
     @test collect(sum(last, rb)) ≈ collect(gF) rtol = 1.0e-6
+    # the log-determinant gradient without the trace form, on the same curvature
+    _, gT = NoLimits.objective_and_gradient(NoLimits.Laplace(; use_trace_logdet_grad = false), dm, θ0)
+    @test collect(gT) ≈ collect(gF) rtol = 1.0e-8
     # the exact Hessian is kept next to an outcome family without closed-form Fisher information
     @test NoLimits._nonsmooth_class([Normal(), Distributions.Laplace()]) == 1
     @test NoLimits._nonsmooth_class([Weibull(), Distributions.Laplace()]) == 2
