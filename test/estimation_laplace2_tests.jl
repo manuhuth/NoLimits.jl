@@ -965,15 +965,27 @@ end
         b0 = [0.39, -0.19]
         rc = ForwardDiff.DiffResults.HessianResult(b0)
         cfg = ForwardDiff.HessianConfig(f, rc, b0)
-        sol = NoLimits._newton_exact_loop(f, copy(b0), rc, cfg, NewtonInner(x_abstol = 1.0e-10), nothing)
+        newton = NewtonInner(x_abstol = 1.0e-10)
+        sol = NoLimits._newton_exact_loop(f, copy(b0), rc, cfg, newton, nothing, 1.0e-2)
+        n_floor = calls[]
         @test sol.converged
         @test sol.u ≈ [0.4, -0.2] atol = 1.0e-5
         @test sol.g_norm < 1.0e-5
-        @test calls[] <= 4
-        # an indefinite Hessian (jittered step) is not the noise floor
-        @test !NoLimits._newton_flat_step(1.0, 1.0, 1.0e-3, 1.0e-8, 1.0e-6)
-        @test NoLimits._newton_flat_step(1.0, 1.0, 1.0e-3, 1.0e-8, 0.0)
-        @test !NoLimits._newton_flat_step(1.0 + 1.0e-6, 1.0, 1.0e-3, 1.0e-8, 0.0)
+        # without the floor (models without an ODE) the step is halved as before
+        calls[] = 0
+        sol_plain = NoLimits._newton_exact_loop(f, copy(b0), rc, cfg, newton, nothing)
+        @test n_floor < calls[]
+        @test sol_plain.u ≈ sol.u atol = 1.0e-5
+        # a large gradient, an indefinite Hessian (jittered step) or a step predicting a
+        # visible gain is not at the noise floor
+        @test NoLimits._newton_at_floor(1.0e-3, 1.0e-2, 0.0, 1.0e-9, 1.0e-8)
+        @test !NoLimits._newton_at_floor(0.5, 1.0e-2, 0.0, 1.0e-9, 1.0e-8)
+        @test !NoLimits._newton_at_floor(1.0e-3, 1.0e-2, 1.0e-6, 1.0e-9, 1.0e-8)
+        @test !NoLimits._newton_at_floor(1.0e-3, 1.0e-2, 0.0, 1.0e-3, 1.0e-8)
+        @test !NoLimits._newton_at_floor(1.0e-3, 0.0, 0.0, 1.0e-9, 1.0e-8)
+        @test NoLimits._newton_floor_gtol(dm) == 0.0
+        @test NoLimits._newton_flat_step(1.0, 1.0, 1.0e-9, 1.0e-8)
+        @test !NoLimits._newton_flat_step(1.0 + 1.0e-6, 1.0, 1.0e-9, 1.0e-8)
     end
 
     @testset "trust-region globalization" begin
