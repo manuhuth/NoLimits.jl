@@ -1222,8 +1222,9 @@ Within an overridden block, entries are merged **by name** (the left-hand side o
 declaration):
 
 - an entry whose name matches one in the base block **replaces** it (in place),
-- a new name is **appended**, or, if a replacing entry written after it in the override
-  uses it, placed just before the first such entry, and
+- a new name is **appended**; in `@formulas` and `@preDifferentialEquation` blocks it is
+  instead placed just before the first replacing `=` entry written after it in the override
+  that uses it, if there is one, and
 - assigning a name to `nothing` (e.g. `sigma_k = nothing`) **removes** it.
 
 The merged model is rebuilt through the full single-argument `@Model` pipeline, so all

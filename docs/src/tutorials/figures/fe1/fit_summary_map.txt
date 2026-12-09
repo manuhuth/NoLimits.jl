@@ -5,7 +5,8 @@ Overview
   inference                                : frequentist
   scale                                    : natural
   objective                                : 168.5367
-  iterations                               : 81
+  converged                                : true
+  iterations                               : 77
   free parameters shown (reported / total) : 4 / 4
 
 Parameter estimates
@@ -17,7 +18,7 @@ Parameter estimates
   σ               22.1841
 
 Outcome data coverage
-  outcome             n_obs   n_missing
-  -------------------------------------
-  circumference          35           0
+  outcome             n_obs   n_missing          unit
+  ---------------------------------------------------
+  circumference          35           0           row
   TOTAL                  35           0

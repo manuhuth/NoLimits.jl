@@ -79,22 +79,26 @@ Overview
   method                                   : vi
   inference                                : bayesian
   scale                                    : natural
-  objective                                : -0.7632
+  objective                                : -0.7176
+  converged                                : true
   iterations                               : not tracked
   free parameters shown (reported / total) : 3 / 3
 
 Parameter estimates
   parameter      Estimate
   -----------------------
-  a               -0.0085
-  b                0.3152
-  sigma            0.1681
+  a               -0.0059
+  b                0.3164
+  sigma            0.1741
 
 Outcome data coverage
-  outcome       n_obs   n_missing
-  -------------------------------
-  y                 8           0
-  TOTAL             8           0
+  outcome       n_obs   n_missing          unit
+  ---------------------------------------------
+  y                 8           0           row
+  TOTAL             8           0              
+
+Notes
+  note 1 : Log-likelihood unavailable: get_loglikelihood is not defined for sampling-based fits (MCMC/VI): they return a posterior, not a point estimate with a maximized likelihood. Evaluate loglikelihood(dm, θ, η) at chosen parameter values instead.
 ```
 
 ## Step 5: Sample Posterior Draws from the Variational Posterior
@@ -139,21 +143,21 @@ Overview
   source_method                            : vi
   inference                                : bayesian
   scale                                    : natural
-  objective                                : -0.7632
-  interval level                           : 0.95
+  objective                                : -0.7176
+  interval level                           : 0.9500
   free parameters shown (reported / total) : 3 / 3
 
 Parameter uncertainty summary
   parameter      Estimate     CrI Lower     CrI Upper
-  -------------------------------------
-  a               -0.0112       -0.1137        0.0907
-  b                 0.312        0.1709        0.4618
-  sigma            0.1746        0.1164        0.2696
+  ---------------------------------------------------
+  a               -0.0111       -0.1132        0.0904
+  b                0.3120        0.1713        0.4615
+  sigma            0.1741        0.1160        0.2691
 
 Outcome data coverage
-  outcome       n_obs   n_missing
-  -------------------------------
-  y                 8           0
+  outcome       n_obs   n_missing          unit
+  ---------------------------------------------
+  y                 8           0           row
   TOTAL             8           0
 ```
 

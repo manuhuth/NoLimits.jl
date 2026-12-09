@@ -2,7 +2,7 @@
 # tutorials. Each tutorial function mirrors the corresponding markdown EXACTLY so
 # that the embedded assets match the code a reader would run.
 #
-# Usage (CairoMakie comes from the docs env, NoLimits and the rest from the package
+# Usage (CairoMakie and AlgebraOfGraphics come from the docs env, NoLimits and the rest from the package
 # env, stacked via JULIA_LOAD_PATH):
 #   JULIA_LOAD_PATH="@:docs:@stdlib" julia --project=. docs/scripts/make_tutorial_assets.jl            # all
 #   JULIA_LOAD_PATH="@:docs:@stdlib" julia --project=. docs/scripts/make_tutorial_assets.jl t1 t2 t8   # selected
@@ -23,6 +23,7 @@ using SciMLBase
 using SimpleChains
 using Turing
 using CairoMakie
+using AlgebraOfGraphics
 using Optimization
 using OptimizationOptimJL
 using LineSearches
@@ -107,7 +108,6 @@ function tutorial1()
     mcem_method = NoLimits.MCEM(;
         maxiters = 20,
         sample_schedule = i -> min(60 + 20 * (i - 1), 220),
-        turing_kwargs = (n_samples = 60, n_adapt = 20, progress = false),
         optim_kwargs = (maxiters = 200,),
         progress = false
     )
@@ -328,7 +328,6 @@ function tutorial2()
     mcem_method = NoLimits.MCEM(;
         maxiters = 12,
         sample_schedule = i -> min(60 + 20 * (i - 1), 260),
-        turing_kwargs = (n_samples = 60, n_adapt = 20, progress = false),
         optim_kwargs = (maxiters = 220,),
         progress = false
     )
@@ -641,7 +640,6 @@ function tutorial5()
     mcem_method = NoLimits.MCEM(;
         maxiters = 4,
         sample_schedule = i -> min(20 + 10 * (i - 1), 60),
-        turing_kwargs = (n_samples = 20, n_adapt = 10, progress = false),
         optim_kwargs = (maxiters = 80,),
         progress = false
     )
@@ -729,12 +727,15 @@ function tutorial5()
     txt(slug, "res_uq_nb_summary", NoLimits.summarize(res_nb, uq_nb))
     plot_uq_distributions(uq_nb; save_path = fig(slug, "p_uq_nb"))
 
+    ll_poisson = get_marginal_likelihood(res_poisson)
+    ll_nb = get_marginal_likelihood(res_nb)
     txt(
         slug,
         "objectives",
         (
-            poisson_objective = NoLimits.get_objective(res_poisson),
-            nb_objective = NoLimits.get_objective(res_nb),
+            poisson_loglik = ll_poisson,
+            nb_loglik = ll_nb,
+            difference = ll_nb - ll_poisson,
         )
     )
     return nothing
@@ -796,7 +797,7 @@ function tutorial6()
     dm = DataModel(model, df; primary_id = :ID, time_col = :Time)
     laplace_method = NoLimits.Laplace(;
         optim_kwargs = (maxiters = 400,),
-        inner_kwargs = (maxiters = 150,), multistart_n = 0, multistart_k = 0
+        multistart_n = 0, multistart_k = 0
     )
     serialization = SciMLBase.EnsembleThreads()
     txt(slug, "dm_summary", NoLimits.summarize(dm))

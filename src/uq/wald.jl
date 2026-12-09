@@ -586,7 +586,7 @@ function _compute_uq_wald_no_re(
     )
     dm = get_data_model(res)
     dm === nothing &&
-        error("This fit result does not store a DataModel; pass store_data_model=true when fitting.")
+        error("This fit result does not store a DataModel; pass store_data_model=true when fitting, or pass the DataModel to compute_uq via its `dm` keyword.")
     method = get_method(res)
     is_pooled = method isa Pooled || method isa PooledMap
     (method isa MLE || method isa MAP || is_pooled || uq_family(method) == :wald_no_re) ||
@@ -781,7 +781,7 @@ function _compute_uq_wald_re(
     )
     dm = get_data_model(res)
     dm === nothing &&
-        error("This fit result does not store a DataModel; pass store_data_model=true when fitting.")
+        error("This fit result does not store a DataModel; pass store_data_model=true when fitting, or pass the DataModel to compute_uq via its `dm` keyword.")
     source_method = get_method(res)
 
     constants_use = _resolve_fit_kw(res, constants, :constants, NamedTuple())

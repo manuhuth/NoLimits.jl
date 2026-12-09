@@ -45,7 +45,7 @@ end
 ### Requirements
 
 - The source fit must originate from `NoLimits.MCMC` or `NoLimits.VI`.
-- The fit must include a stored `DataModel` (`store_data_model=true`).
+- The fit must include a stored `DataModel` (`store_data_model=true`), or the `DataModel` must be passed as `dm`.
 
 ### Key Controls
 

@@ -21,6 +21,10 @@ get_individual
 get_batches
 get_batch_ids
 get_primary_id
+get_time_col
+get_obs_cols
+get_evid_col
+get_t0
 get_weights
 get_likelihood_weights
 get_df
@@ -29,6 +33,24 @@ get_row_groups
 get_re_group_info
 get_re_indices
 get_closed_form_plan
+```
+
+## Individual Accessors
+
+```@docs
+get_series
+get_const_cov
+get_callbacks
+get_tspan
+get_saveat
+get_obs
+get_vary
+```
+
+## Example Datasets
+
+```@docs
+load_warfarin_from_monolix
 ```
 
 ## Summaries

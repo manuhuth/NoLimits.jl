@@ -5,26 +5,26 @@ Overview
   source_method                            : mcmc
   inference                                : bayesian
   scale                                    : natural
-  objective                                : -
+  objective                                : 165.1244
   interval level                           : 0.9500
   free parameters shown (reported / total) : 5 / 5
 
 Parameter uncertainty summary
   parameter      Estimate     CrI Lower     CrI Upper
-  -------------------------------------
-  phi1            31.1675       28.0572       34.6622
-  log_vmax         5.0377        4.9086        5.1810
-  phi3           640.3730      610.4249      673.6824
-  omega            0.1776        0.1037        0.2919
-  sigma            0.1195        0.0964        0.1490
+  ---------------------------------------------------
+  phi1            31.1468       28.1350       34.9211
+  log_vmax         5.0370        4.8695        5.1814
+  phi3           640.5260      610.0852      671.8656
+  omega            0.1793        0.1108        0.2919
+  sigma            0.1188        0.0938        0.1482
 
 Outcome data coverage
-  outcome             n_obs   n_missing
-  -------------------------------------
-  circumference          35           0
-  TOTAL                  35           0
+  outcome             n_obs   n_missing          unit
+  ---------------------------------------------------
+  circumference          35           0           row
+  TOTAL                  35           0              
 
 Posterior random effects summary (chain medians across draws)
   random effect       n          mean            sd           q25        median           q75
   ---------------------------------------------------------------------------
-  vmax_i              5      155.8414       24.9047      134.7549      147.8491      183.2821
+  vmax_i              5      155.2746       24.8877      134.0603      147.2592      182.1548

@@ -4,26 +4,27 @@ Overview
   method                                   : laplace
   inference                                : frequentist
   scale                                    : natural
-  objective                                : 140.2340
-  iterations                               : 0
+  objective                                : 140.1909
+  converged                                : true
+  iterations                               : 88
   free parameters shown (reported / total) : 5 / 5
 
 Parameter estimates
   parameter      Estimate
   -----------------------
-  phi1            31.0562
-  log_vmax         5.0334
-  phi3           638.5867
-  omega            0.1528
-  sigma            0.1142
+  phi1            31.2235
+  log_vmax         5.0347
+  phi3           639.7143
+  omega            0.1669
+  sigma            0.1126
 
 Outcome data coverage
-  outcome             n_obs   n_missing
-  -------------------------------------
-  circumference          35           0
-  TOTAL                  35           0
+  outcome             n_obs   n_missing          unit
+  ---------------------------------------------------
+  circumference          35           0           row
+  TOTAL                  35           0              
 
 Empirical Bayes random effects summary (across RE levels)
   random effect       n          mean            sd           q25        median           q75
   ---------------------------------------------------------------------------
-  vmax_i              5      155.1275       24.4096      134.4405      147.4572      181.5508
+  vmax_i              5      155.3010       24.9109      134.1697      147.4651      182.2564

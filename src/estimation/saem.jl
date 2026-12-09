@@ -702,8 +702,9 @@ that `Laplace`/`FOCEI`/`GHQuadrature` maximize.
     step of each kept), so a Turing sampler is set up once per batch and chain. This
     resembles nlmixr2's `covMethod = "sa"` without claiming identical numerics. The phase is decoupled from the cooling schedule: averaging with
     the step sizes γ_k of the parameter updates would leave an effective sample size of
-    about 2 to 16 iterations under the default schedule, too few for the score
-    cross-products.
+    about 16 iterations at `maxiters = 300` under the default schedule, and about 76 or 51
+    at the earliest early stop by the score check (iteration 232) or the drift tests
+    (iteration 259), too few for the score cross-products.
   - `:online`: equal-weight averaging over the decreasing-step iterations of the fit itself,
     at no extra cost (resembles nlmixr2's `covMethod = "fim"`). With fewer than 20 such
     iterations no information is stored and `compute_uq` falls back to the marginal Hessian

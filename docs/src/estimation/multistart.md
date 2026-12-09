@@ -73,6 +73,7 @@ At the start of each `fit_model` call, a summary is logged:
 │   candidates = 20
 │   selected = 5
 │   varying = "a, σ"
+│   screening = :prior_mean
 │   best_screening_ll = -12.4
 └   worst_screening_ll = -18.7
 ```
@@ -80,7 +81,8 @@ At the start of each `fit_model` call, a summary is logged:
 - `candidates` - total starting points generated (= `n_draws_requested`, after any automatic adjustment).
 - `selected` - candidates forwarded to full optimization (= `n_draws_used`).
 - `varying` - names of parameters whose values differ across starts (those with a prior or an entry in `dists`).
-- `best_screening_ll` / `worst_screening_ll` - log-likelihood range of the selected candidates with the random effects at their prior means. With `screening = :ebe` the keys are `best_screening_laplace_ll` / `worst_screening_laplace_ll`, the range of the Laplace scores. Omitted when screening is skipped (`candidates == selected`) or when all candidates produce non-finite likelihoods.
+- `best_screening_ll` / `worst_screening_ll` - log-likelihood range of the selected candidates with the random effects at their prior means. With `screening = :ebe` the keys are `best_screening_laplace_ll` / `worst_screening_laplace_ll`, the range of the Laplace scores. Omitted when screening is skipped (`candidates == selected`); when all candidates produce non-finite likelihoods, only the best key is logged, with the value `"all -Inf"`.
+- `screening` - the screening criterion (`:prior_mean` or `:ebe`), logged when screening runs.
 
 ### Screening and Method Direction
 
@@ -255,6 +257,7 @@ The logged output will look similar to:
 │   candidates = 20
 │   selected = 5
 │   varying = "a"
+│   screening = :prior_mean
 │   best_screening_ll = -2.1
 └   worst_screening_ll = -8.4
 ```

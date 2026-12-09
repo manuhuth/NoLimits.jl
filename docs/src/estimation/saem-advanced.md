@@ -23,7 +23,7 @@ res = fit_model(dm, SAEM(sampler=Turing.MH()))
 A lightweight Turing-free MH sampler that directly operates on the flat random-effects vector. Implements the first three kernels of the saemix R package:
 
 - **Kernel 1** (`n_kern1` steps): independent proposal from the current RE prior `p(η|θ)`. Acceptance uses only the likelihood ratio. Efficient when the posterior is close to the prior.
-- **Kernel 2** (`n_kern2` steps): per-level coordinate-wise random walk in the natural parameter space. Uses the full log-joint ratio and saemix's `domega2[:, 1]` adaptation rule, per level and with a decreasing gain (see `stepsize_rw`).
+- **Kernel 2** (`n_kern2` steps): per-level coordinate-wise random walk in the bijected (unconstrained) proposal space, with a log-Jacobian correction in the acceptance ratio. Uses the full log-joint ratio and saemix's `domega2[:, 1]` adaptation rule, per level and with a decreasing gain (see `stepsize_rw`).
 - **Kernel 3** (`n_kern3` steps): block random walk using the same iteration-dependent block-size schedule as saemix. Uses the full log-joint ratio and saemix's `domega2[:, nrs2]` adaptation rule, adapted as in kernel 2.
 
 Because `SaemixMH` bypasses Turing entirely it avoids interpreter and compilation overhead, making it significantly faster per iteration for large models.
@@ -61,6 +61,9 @@ The proposal space is adjusted per distribution family:
 | --- | --- | --- |
 | `Normal` | η ∈ ℝ | identity |
 | `MvNormal` | η ∈ ℝ^d | identity |
+| `MvLogNormal` | z = log.(η) | log / exp (component-wise) |
+| `MvLogitNormal` | z = alr(η) ∈ ℝ^d | additive log-ratio / softmax |
+| `Dirichlet` | z = alr(η) ∈ ℝ^d | additive log-ratio / softmax |
 | `LogNormal` | z = log(η) | log / exp |
 | `Exponential` | z = log(η) | log / exp |
 | `Beta` | z = logit(η) | logit / sigmoid |
@@ -147,7 +150,7 @@ The three built-in schedules all start from the initial SD (`sd0`) and end at it
 An annealed fit with the `:exponential` or `:linear` schedule represents the collapsed model, in which each annealed random effect is replaced by its mean: its EB modes, `sample_random_effects` and `get_marginal_likelihood` refer to that model. Two limitations follow, and for final estimates and their uncertainty quantification the collapsed model should be refitted, with each annealed random effect replaced by a fixed effect for its mean.
 
 - The draws of an annealed random effect stay close to its current mean once the annealed prior SD falls below the posterior SD of the effect, so the mean cannot be updated from them. If the mean is a free fixed effect that occurs nowhere else, SAEM therefore moves it jointly with the draws (see [Scale Step of the Random Effects](saem.md#Scale-Step-of-the-Random-Effects)). In test fits with an annealed slope (six data sets, 3000 fits) its root mean square error was 0.20 to 0.24 standard errors. Other parameters of the mean, for example the coefficient of a covariate, keep the error they had when the SD collapsed.
-- No Louis information is stored, and `compute_uq(res; method = :wald)` falls back to the marginal Hessian of the declared model, in which the annealed random effects keep their declared prior, with a warning (no warning is given with `louis = false` or `MiniBatch`, where no Louis information is computed in any case). The standard error of an annealed mean is then that of the declared model, several times larger than that of the collapsed model in the examples. The profile and MCMC-refit backends also use the declared model.
+- No Louis information is stored, and `compute_uq(res; method = :wald)` falls back to the marginal Hessian of the declared model, in which the annealed random effects keep their declared prior, with a warning (no warning is given with `louis = false`, and under `MiniBatch`, where no Louis information is computed in any case, the warning does not mention the annealing). The standard error of an annealed mean is then that of the declared model, several times larger than that of the collapsed model in the examples. The profile and MCMC-refit backends also use the declared model.
 
 ### Interaction with Built-in Statistics
 
@@ -233,13 +236,13 @@ SAEM provides two closed-form pathways that can substantially accelerate converg
 
 Built-in blockwise closed-form updates are available for:
 
-- Random-effect distribution parameters in `Normal`, `MvNormal`, `LogNormal`, and `Exponential` blocks (through `re_mean_params` and `re_cov_params`).
+- Random-effect distribution parameters in `Normal`, `MvNormal`, `LogNormal`, `MvLogNormal`, `MvLogitNormal`, and `Exponential` blocks (through `re_mean_params` and `re_cov_params`).
 - Structured scalar `Normal`/`LogNormal` means of the form `β + offset`, where `β` is a fixed effect and the offset carries none (for example the allometric `CL_mean + 0.75 * log(wt / 70)`). The per-level offset is subtracted before the moments are formed, so `β` is updated in closed form and the covariance update centers on the structured mean. A mean with two free fixed effects in it (`μ0 + β * x`) is not eligible and stays numeric.
 - Observation distribution parameters in `Normal`, `LogNormal`, `Exponential`, `Bernoulli`, and `Poisson` blocks (through `resid_var_param`, including named outcome-specific mappings).
 
 These updates are compatible with arbitrarily nonlinear model structure, including ODE-based dynamics and function-approximator components, provided that the updated parameters appear in the supported distribution blocks.
 
-For HMM outcomes (`DiscreteTimeDiscreteStatesHMM`, `ContinuousTimeDiscreteStatesHMM`, and multivariate variants), built-in closed-form updates are currently limited to eligible random-effect distribution blocks. Transition/emission parameter blocks are marked ineligible in built-in mode because latent-state sufficient statistics are not constructed by this pathway.
+For HMM outcomes (`DiscreteTimeDiscreteStatesHMM`, `ContinuousTimeDiscreteStatesHMM`, and multivariate variants), built-in closed-form updates are limited to eligible random-effect distribution blocks and, for discrete-time HMMs (`DiscreteTimeDiscreteStatesHMM`, `MVDiscreteTimeDiscreteStatesHMM`) with `Bernoulli` emissions whose probability is a fixed effect, to the emission probabilities, which are updated from the smoothed latent-state probabilities. Transition parameter blocks and all other emission blocks are marked ineligible in built-in mode.
 
 ### Example 1: Neural-Network-Based Nonlinear ODE Model with Closed-Form RE-Mean and Outcome-Scale Blocks
 

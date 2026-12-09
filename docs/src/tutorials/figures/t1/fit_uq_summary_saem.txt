@@ -5,26 +5,26 @@ Overview
   source_method                            : saem
   inference                                : frequentist
   scale                                    : natural
-  objective                                : -154.8177
+  objective                                : -157.2541
   interval level                           : 0.9500
   free parameters shown (reported / total) : 5 / 5
 
 Parameter uncertainty summary
   parameter      Estimate    Std. Error      CI Lower      CI Upper
-  ---------------------------------------------------
-  phi1            31.1846        1.5120       28.2717       34.1481
-  log_vmax         5.0350        0.0757        4.8852        5.1787
-  phi3           639.2453       13.9464      611.5278      667.4985
-  omega            0.1615        0.0608        0.0822        0.3038
-  sigma            0.1054        0.0127        0.0860        0.1311
+  -----------------------------------------------------------------
+  phi1            31.2187        1.6584       27.9682       34.4692
+  log_vmax         5.0344        0.0799        4.8778        5.1909
+  phi3           639.5655       15.1376      609.8964      669.2347
+  omega            0.1692        0.0646        0.0854        0.3350
+  sigma            0.1124        0.0147        0.0873        0.1447
 
 Outcome data coverage
-  outcome             n_obs   n_missing
-  -------------------------------------
-  circumference          35           0
-  TOTAL                  35           0
+  outcome             n_obs   n_missing          unit
+  ---------------------------------------------------
+  circumference          35           0           row
+  TOTAL                  35           0              
 
 Empirical Bayes random effects summary (across RE levels)
   random effect       n          mean            sd           q25        median           q75
   ---------------------------------------------------------------------------
-  vmax_i              5      155.3211       25.0445      134.0798      147.4289      182.4259
+  vmax_i              5      155.2890       24.9730      134.1054      147.4282      182.3129

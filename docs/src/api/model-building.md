@@ -79,6 +79,13 @@ get_model_funs
 get_helper_funs
 get_solver_config
 get_source
+get_fixed
+get_random
+get_de
+get_prede
+get_initial
+get_formulas
+NoLimits.get_covariates
 ```
 
 ## Model Component Structs
@@ -88,6 +95,7 @@ automatically by the block macros and stored inside `Model`.
 
 ```@docs
 FixedEffects
+NoLimits.logprior
 Covariates
 finalize_covariates
 RandomEffects
@@ -97,6 +105,18 @@ InitialDE
 get_initialde_builder
 Formulas
 get_formulas_builders
+```
+
+## Parameter Transforms
+
+```@docs
+liepsd_forward
+liepsd_inverse
+stickbreak_forward
+stickbreak_inverse
+lograterows_forward
+lograterows_inverse
+rowsoftmax
 ```
 
 ## Model Display

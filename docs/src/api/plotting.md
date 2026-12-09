@@ -16,6 +16,7 @@ build_plot_cache
 plot_data
 plot_fits
 plot_fits_comparison
+combine_plots
 ```
 
 ## Visual Predictive Checks

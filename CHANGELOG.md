@@ -794,6 +794,13 @@ This release changes the plotting API without deprecation paths:
   mixture still gives a warning, and the fit is marked as not converged. `GHQuadrature` does the
   same where the rest of the log joint density is not concave at the kink.
 
+- `Laplace`, `FOCEI` and `GHQuadrature` use the correct component weights for a truncated
+  `MixtureModel` random effect with a `Distributions.Laplace` component whose components are
+  themselves truncated (#629). Before, the weight of such a component was multiplied by the mass
+  of its own truncation interval, so the log density of the random effect was wrong (by 0.23 in a
+  test) without a warning; objective values and estimates of such models change. A component
+  that lies outside the outer truncation bounds is dropped; before, it raised an error.
+
 - `GHQuadrature` splits its rule at the kink of a Laplace random effect also in a batch with
   another random effect of bounded support (`LogNormal`, `Beta`, ...), and next to one whose
   density is positive on the edge of its support, such as `Gamma(1, θ)`.
