@@ -397,13 +397,17 @@ Passing `blocks` therefore enforces a block-diagonal covariance *without constra
 optimization*: the cross-block coefficients are removed from the optimizer entirely. Fixed
 eigenvalues (`fix_eigenvalues`) are likewise dropped from the optimizer and pinned at their
 initial values. The transformed (optimizer) vector then contains only the free
-`(λ, α)` entries.
+`(λ, α)` entries. Rotations between dimensions of one block whose fixed eigenvalues are
+equal (log-eigenvalues within `sqrt(eps())`, which are then set to one value) leave the
+matrix unchanged, so the coefficients `αₘ` of these pairs are dropped as well.
 
 `MCMC`, `VI` and `mcmc_refit` sample a structured block on these free coordinates (chain
 columns `name[1]`, ..., `name[d]`), with `prior` restricted to the structured matrices: the
 prior density on the structured set, normalised with respect to its surface measure. With
-`blocks` this is `prior` conditioned on zero cross-block entries, not its marginal. See the
-MCMC documentation page.
+`blocks` this is `prior` conditioned on zero cross-block entries, not its marginal. They
+raise an error for a block that holds equal fixed eigenvalues together with two or more
+other dimensions, or several groups of equal fixed eigenvalues. See the MCMC documentation
+page.
 
 # Arguments
 - `value::AbstractMatrix{<:Real}`: initial symmetric positive-definite matrix. When

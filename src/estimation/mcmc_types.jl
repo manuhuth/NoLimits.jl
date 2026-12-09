@@ -308,14 +308,6 @@ struct _StructuredLiePrior{D, B}
     name::Symbol
 end
 
-# ½ log det(JᵀJ): the volume element of the structured set in vech coordinates.
-function _liepsd_log_volume(z::AbstractVector, layout::LiePSDLayout)
-    J = ForwardDiff.jacobian(t -> _vech_lower(_liepsd_inverse_layout(t, layout)), z)
-    C = cholesky(Symmetric(J' * J); check = false)
-    issuccess(C) || return convert(eltype(J), -Inf)
-    return logdet(C) / 2
-end
-
 # Block size of each free coordinate's block for rotation coordinates, 0 for eigenvalues.
 function _liepsd_rotation_block_sizes(layout::LiePSDLayout)
     pairs = _lie_pairs(layout.n)
@@ -346,6 +338,24 @@ function _liepsd_in_domain(z::AbstractVector, layout::LiePSDLayout)
     return true
 end
 
+# With a group of equal pinned eigenvalues (#630) the spectral-norm domain covers the
+# structured set uniformly when the block is a sphere chart; other cases are not established.
+function _check_liepsd_rotation_domain(layout::LiePSDLayout, name::Symbol)
+    for b in unique(layout.blocks)
+        dims = findall(==(b), layout.blocks)
+        clusters = _liepsd_clusters(dims, layout)
+        (isempty(clusters) || _liepsd_sphere_chart(clusters, length(dims))) && continue
+        error(
+            "MCMC, VI and mcmc_refit do not support the RealLiePSDMatrix $(name): a block " *
+                "holds equal fixed eigenvalues together with two or more other dimensions, or " *
+                "several groups of equal fixed eigenvalues, and the rotation domain of the " *
+                "restricted prior is not established for this case. Fix these eigenvalues at " *
+                "distinct values, or split the block with `blocks`."
+        )
+    end
+    return nothing
+end
+
 function _structured_lie_base(layout::LiePSDLayout, z0::AbstractVector)
     sizes = _liepsd_rotation_block_sizes(layout)
     return product_distribution(
@@ -374,6 +384,7 @@ function _turing_priors(fe::FixedEffects, free_names)
         pr = _turing_prior(getfield(priors, n), n)
         spec = spec_map[n]
         (spec.kind === :lie && spec.lie !== nothing && pr isa MatrixDistribution) || return pr
+        _check_liepsd_rotation_domain(spec.lie, n)
         z0 = collect(Float64, getproperty(θ0_t, n))
         return _StructuredLiePrior(pr, spec.lie, _structured_lie_base(spec.lie, z0), n)
     end

@@ -63,6 +63,23 @@ This release changes the plotting API without deprecation paths:
 
 ### Changes
 
+- `RealLiePSDMatrix` with `fix_eigenvalues`: when two or more fixed eigenvalues of one block
+  are equal (log-eigenvalues within `sqrt(eps())`, which are then set to one value), the
+  rotation coefficients between these dimensions are no longer free parameters (#630).
+  Rotations between them leave the matrix unchanged, so the Jacobian of the map from the
+  free coordinates to the matrix was rank-deficient: optimizers had a flat direction, and
+  the `MCMC` log prior was `-Inf` or decided by rounding. Such a block has one free
+  coordinate fewer per pair of equal fixed eigenvalues, which changes the length of its
+  transformed vector and bounds, its chain columns `name[1]`, ..., `name[d]` and its UQ
+  slots; an identity start with two fixed eigenvalues is such a case. Blocks without equal
+  fixed eigenvalues are unchanged. `MCMC`, `VI` and `:mcmc_refit` raise an error for a block
+  that holds equal fixed eigenvalues together with two or more other dimensions, or several
+  groups of equal fixed eigenvalues.
+- `logabsdetjac` for a `RealLiePSDMatrix` with fixed eigenvalues returns the volume element
+  `log(det(J'J)) / 2` of the structured set, the term of the restricted `MCMC` prior
+  (#633). Before, it returned the log determinant of a square sub-Jacobian on a QR-pivoted
+  subset of the matrix entries, which differs from it by a parameter-dependent amount. Other
+  blocks are unchanged.
 - Wald `compute_uq` at an estimate whose Hessian is not positive definite returns `NaN`
   standard errors, covariances, intervals and draws for the parameters that load on the
   negative directions, and finite values for the others (#602). Before, the negative

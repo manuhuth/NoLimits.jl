@@ -204,6 +204,25 @@ _spec_for(it, name) = it.specs[findfirst(s -> s.name == name, it.specs)]
         @test _block_logabsdetjac(spec, blk) ≈ fd_ref(gmin, blk) atol = 1.0e-6
         @test all(isfinite, ForwardDiff.gradient(z -> _block_logabsdetjac(spec, z), blk))
     end
+
+    # Fixed eigenvalues: no square map, the term is the volume element ½ log det(JᵀJ) of
+    # the restricted MCMC prior (#633); Ωe has two equal fixed eigenvalues (#630).
+    @testset "lie (fixed eigenvalues)" begin
+        fe = @fixedEffects begin
+            Ω = RealLiePSDMatrix([3.0 0.4 0.2; 0.4 2.0 0.1; 0.2 0.1 1.0]; fix_eigenvalues = [3])
+            Ωe = RealLiePSDMatrix(Matrix(Diagonal([1.0, 1.0, 2.0])); fix_eigenvalues = [1, 2])
+        end
+        it, θt = _it_theta(fe)
+        for name in (:Ω, :Ωe)
+            spec = _spec_for(it, name)
+            blk = collect(getproperty(θt, name)) .+ 0.1
+            J = FiniteDifferences.jacobian(fdm, z -> vechL(NoLimits._liepsd_inverse_layout(z, spec.lie)), blk)[1]
+            @test size(J, 2) == length(blk) < size(J, 1)
+            @test _block_logabsdetjac(spec, blk) ≈ logdet(J' * J) / 2 atol = 1.0e-6
+            @test _block_logabsdetjac(spec, blk) == NoLimits._liepsd_log_volume(blk, spec.lie)
+            @test all(isfinite, ForwardDiff.hessian(z -> _block_logabsdetjac(spec, z), blk))
+        end
+    end
 end
 
 @testset "logabsdetjac Logit(a, b)" begin

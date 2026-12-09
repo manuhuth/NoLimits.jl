@@ -272,6 +272,11 @@ sample such a block on its ``d`` free coordinates ``z`` (the free log-eigenvalue
 within-block rotation coefficients for the index pairs ``(i, j)``, ``i < j``, in lexicographic
 order), the same coordinates the optimizers use, so every draw lies in ``S``.
 
+When two or more fixed eigenvalues of one block are equal, rotations between their dimensions
+leave ``\Sigma`` unchanged, and the rotation coefficients of these pairs are not among the free
+coordinates. `MCMC`, `VI` and `:mcmc_refit` support this case when the block has at most one
+other dimension, and raise an error otherwise.
+
 The matrix prior ``p`` of the block (for example `InverseWishart`, a density with respect to
 Lebesgue measure on the ``n(n+1)/2`` distinct entries) is restricted to ``S``: the prior is ``p``
 on ``S``, normalized with respect to the ``d``-dimensional surface measure of ``S``. In the free
