@@ -1370,11 +1370,15 @@ end
     end
 
     # The a + η centering shift maximizes the weighted RE prior: δ is the batch-weighted
-    # mean of η (weight 0 removes the individual); SAEM shifts by γ δ.
+    # mean of η (weight 0 removes the individual); SAEM shifts by γ δ. A level also carries the
+    # likelihood weight of its individuals (#626).
     dfz = copy(df)
     dfz.wz = [id == 2 ? 0.0 : 1.0 for id in dfz.ID]
     re_names = NoLimits.get_re_names(NoLimits.get_random(model))
-    for (d, wv) in ((dmw, [2.0, 1, 1, 1, 1, 1]), (mk(dfz; weights = :wz), [1.0, 0, 1, 1, 1, 1]))
+    for (d, wv) in (
+            (dmw, [2.0, 1, 1, 1, 1, 1]), (mk(dfz; weights = :wz), [1.0, 0, 1, 1, 1, 1]),
+            (mk(df; weights = :w, likelihood_weights = :wr), [2.0, 1, 1, 1, 1, 1] .* wr),
+        )
         cp = NoLimits._saem_detect_centering_pairs(d, [:a, :σ, :ω])
         @test only(cp).fe === :a
         _, bis, cc = NoLimits.build_re_batch_infos(d, NamedTuple())
