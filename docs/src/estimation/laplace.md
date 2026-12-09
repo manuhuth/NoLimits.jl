@@ -244,15 +244,15 @@ This section explains the behavior of the options whose effect is not obvious fr
 - `theta_tol` is deprecated and will be removed in the next breaking release. It is the tolerance within which objective, gradient and mode values computed at a nearby θ are reused. A positive value makes the fit unable to resolve θ below the tolerance, so it ends at a less accurate estimate; part of the comparison is on natural-scale θ, so the effect depends on the units of the data. The default `0.0` reuses values only for identical θ.
 - `lb`, `ub` are interpreted on transformed parameters and applied only to free fixed effects; bounds for parameters held constant via `constants` are ignored. `ignore_model_bounds=true` additionally disables the model-declared parameter bounds.
 - `nan_recovery` controls what happens when the outer fixed-effect gradient contains `NaN`. This can occur when a parameter is pushed to an extreme value during optimization (e.g., a log-scale parameter so large that the corresponding natural-scale value overflows), making certain Jacobian chain-rule products numerically undefined (`0 * Inf = NaN`).
-  - `:backtrack` (default) - treats a `NaN` gradient as a non-finite objective, forcing the line search to backtrack out of the offending region so optimization can continue.
+  - `:backtrack` (default) - reports the point as infeasible, with a zero gradient. A line search that evaluates the gradient steps back from it; the default line search evaluates the objective only, so the optimizer stops at such a point and the fit is marked as not converged.
+  - `:fd` - replaces the gradient at that point by central differences of the objective on the transformed scale (two objective evaluations per free parameter, each with its inner EB solves), so the optimizer continues.
   - `:nan` - lets the `NaN` propagate to the optimizer as-is. BFGS will emit a warning and stop, which is an honest failure signal (as opposed to false convergence from a zero gradient); useful for debugging.
-  - `:fd` - falls back to a full central-difference gradient computed on the transformed scale. Each perturbed point re-runs the inner EB optimization, so this is more expensive but allows the optimizer to recover and continue past transient NaN regions.
 
   ```julia
-  # Default: NaN gradient forces a backtracking step
+  # Default: a point with a NaN gradient is treated as infeasible
   res = fit_model(dm, NoLimits.Laplace())
 
-  # FD fallback: keeps optimization alive through transient NaN gradients
+  # Central differences where the analytic gradient is NaN
   res = fit_model(dm, NoLimits.Laplace(; nan_recovery=:fd))
   ```
 

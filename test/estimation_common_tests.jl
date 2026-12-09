@@ -1856,6 +1856,29 @@ end
     @test NL._postfit_converged(true, "MLE", dm, lbfgs; niter = 0, f = f, g = g, z = [1.0e6, 0.0]) === true
     @test (@test_logs (:warn, r"zero iterations") NL._postfit_converged(true, "MLE", dm, lbfgs; niter = 0, f = f, g = z -> [NaN, 0.0], z = [1.0e6, 0.0])) === false
     @test (@test_logs (:warn, r"zero iterations") NL._postfit_converged(true, "MLE", dm, lbfgs; niter = 0, f = f, g = g, z = [1.0e6, 1.0])) === false
+    # A failed line search (#646) is decided by the probes: converged at a minimum, not where
+    # the objective still decreases or the gradient is NaN. Other failed retcodes stand.
+    @test NL._ls_stalled((; original = (; stopped_by = (; ls_failed = true))))
+    @test !NL._ls_stalled((; original = (; stopped_by = (; ls_failed = false, iterations = true))))
+    @test !NL._ls_stalled((; u = [0.0]))
+    @test NL._postfit_converged(false, "Laplace", dm, lbfgs; niter = 5, f = f, g = g, z = [1.0e6, 0.0], stalled = true) === true
+    @test NL._postfit_converged(false, "Laplace", dm, lbfgs; niter = 5, f = f, g = g, z = [0.2, 0.0], stalled = true) === false
+    @test NL._postfit_converged(false, "Laplace", dm, lbfgs; niter = 5, f = f, g = z -> [NaN, 0.0], z = [1.0e6, 0.0], stalled = true) === false
+    @test NL._postfit_converged(false, "Laplace", dm, lbfgs; niter = 5, f = f, g = g, z = [1.0e6, 0.0]) === false
+    @test NL._postfit_converged(false, "Laplace", dm, OptimizationOptimJL.NelderMead(); niter = 5, f = f, g = g, z = [1.0e6, 0.0], stalled = true) === false
+    # held log records reach the current logger only on release
+    @test_logs (:warn, "held") begin
+        held = NL._HeldLogs()
+        NL.Logging.with_logger(() -> @warn("held"), held)
+        @test length(held.records) == 1
+        NL._release_logs(held)
+    end
+    # Narrow valley: no coordinate step decreases the objective, the gradient direction does.
+    fv(z) = 1.0e6 * (z[1] - z[2])^2 - 0.01 * (z[1] + z[2])
+    gv(z) = [2.0e6 * (z[1] - z[2]) - 0.01, -2.0e6 * (z[1] - z[2]) - 0.01]
+    @test NL._postfit_descent_problem(fv, gv, [0.0, 0.0], nothing, nothing) === nothing
+    @test NL._postfit_descent_problem(fv, gv, [0.0, 0.0], nothing, nothing; along_gradient = true) isa String
+    @test NL._postfit_converged(false, "Laplace", dm, lbfgs; niter = 5, f = fv, g = gv, z = [0.0, 0.0], stalled = true) === false
 
     # An RE scale started near 0 stays there (pooled stationary point).
     r_ok = fit_model(dm, NL.Laplace(); theta_0_untransformed = ComponentArray(a = 0.2, σ = 0.3, ω = 0.1))
@@ -1987,6 +2010,101 @@ end
     θu = NoLimits.get_params(r; scale = :untransformed)
     @test NoLimits._bounded_support_res(dm, θu) == [:z]
     @test (@test_logs (:warn, r"Random effect\(s\) z have bounded support") NoLimits._warn_nonfinite_fit(dm, θu, "Laplace")) === nothing
+end
+
+@testset "NaN outer gradient at a finite objective: nan_recovery (#639)" begin
+    # For a < 1 the last term is 0 with a NaN derivative (sqrt at a zero with zero partials),
+    # as 0 * Inf in a higher-order derivative gives in real models.
+    model = @Model begin
+        @fixedEffects begin
+            a = RealNumber(0.5)
+            ω = RealNumber(0.5; scale = :log)
+            σ = RealNumber(0.5; scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @randomEffects begin
+            η = RandomEffect(Normal(0.0, ω); column = :ID)
+        end
+        @formulas begin
+            y ~ Normal(a + η + 1.0e-300 * sqrt(max(a - 1.0, 0.0)), σ)
+        end
+    end
+    rng = MersenneTwister(5)
+    n = 12
+    df = DataFrame(ID = repeat(1:n, inner = 4), t = repeat(1.0:4.0, n))
+    df.y = 2.0 .+ 0.4 .* randn(rng, n)[df.ID] .+ 0.3 .* randn(rng, nrow(df))
+    dm = DataModel(model, df; primary_id = :ID, time_col = :t)
+    θ0 = NoLimits.get_params(dm; scale = :untransformed)
+    @test any(isnan, NoLimits.objective_and_gradient(NoLimits.Laplace(), dm, θ0)[2])
+    r = fit_model(dm, NoLimits.Laplace(; nan_recovery = :fd))
+    @test NoLimits.get_iterations(r) > 0
+    @test NoLimits.get_converged(r)
+    @test NoLimits.get_params(r; scale = :untransformed).a ≈ 2.0 atol = 0.4
+    # :backtrack (the default) reports a zero gradient there: the fit ends at its start
+    @test NoLimits.Laplace().nan_recovery === :backtrack
+    r_bt = @test_logs (:warn, r"zero iterations") match_mode = :any fit_model(dm, NoLimits.Laplace())
+    @test NoLimits.get_converged(r_bt) === false
+    @test NoLimits.get_params(r_bt; scale = :untransformed).a == 0.5
+end
+
+@testset "state^parameter at a zero state: finite Laplace gradient (#639)" begin
+    @test NoLimits._prob_ctor_rewrite(:(x^g), identity) == :(_pow(x, g))
+    @test NoLimits._prob_ctor_rewrite(:(x^2), identity) == :(x^2)
+    # Nested Duals, base zero in every entry: 0 * Inf in ForwardDiff's rule for two Duals.
+    d(v, p) = ForwardDiff.Dual{:a}(ForwardDiff.Dual{:b}(v, p), ForwardDiff.Dual{:b}(0.0, 0.0))
+    ent(z::Real) = [z]
+    ent(z::ForwardDiff.Dual) = vcat(ent(ForwardDiff.value(z)), (ent(p) for p in ForwardDiff.partials(z))...)
+    x, y = d(0.0, 0.0), d(1.5, 1.0)
+    @test all(iszero, ent(NoLimits._pow(x, y))) && NoLimits._pow(x, y) isa typeof(x^y)
+    @test ent(NoLimits._pow(d(1.3, 1.0), y)) == ent(d(1.3, 1.0)^y)
+    @test NoLimits._pow(2.0, 3) == 8.0
+    # C(0) = 0 does not depend on the parameters; the exponent exp(0.5) is below 3.
+    model = @Model begin
+        @fixedEffects begin
+            tk = RealNumber(-1.0)
+            tg = RealNumber(0.5)
+            ω = RealNumber(0.3; scale = :log)
+            σ = RealNumber(0.2; scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @randomEffects begin
+            η = RandomEffect(Normal(0.0, ω); column = :ID)
+        end
+        @preDifferentialEquation begin
+            k = exp(tk + η)
+            g = exp(tg)
+        end
+        @DifferentialEquation begin
+            D(C) ~ k - k * C
+        end
+        @initialDE begin
+            C = 0.0
+        end
+        @formulas begin
+            y ~ Normal(C(t)^g, σ)
+        end
+    end
+    rng = MersenneTwister(3)
+    n, ts = 8, [0.0, 0.5, 1.0, 2.0, 4.0]
+    df = DataFrame(ID = repeat(1:n, inner = length(ts)), t = repeat(ts, n))
+    k = exp.(-1.0 .+ 0.3 .* randn(rng, n))
+    df.y = (1 .- exp.(-k[df.ID] .* df.t)) .^ exp(0.5) .+ 0.1 .* randn(rng, nrow(df))
+    dm = DataModel(model, df; primary_id = :ID, time_col = :t)
+    θ = NoLimits.get_params(dm; scale = :untransformed)
+    og(θ) = NoLimits.objective_and_gradient(NoLimits.Laplace(), dm, θ; rng = MersenneTwister(1))
+    g = og(θ)[2]
+    @test all(isfinite, g)
+    fd = map(eachindex(θ)) do i
+        θp, θm = copy(θ), copy(θ)
+        θp[i] += 1.0e-5
+        θm[i] -= 1.0e-5
+        (og(θp)[1] - og(θm)[1]) / 2.0e-5
+    end
+    @test collect(g) ≈ fd rtol = 1.0e-5
 end
 
 # NewtonInner stops on x_abstol with gradients near 1e-7; that must not warn (#471).

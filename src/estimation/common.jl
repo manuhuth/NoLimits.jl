@@ -45,6 +45,7 @@ using SpecialFunctions
 using DataFrames
 using Random
 using SciMLBase
+using Logging: Logging
 
 """
     FittingMethod
@@ -556,7 +557,8 @@ get_objective(res::FitResult) = res.summary.objective
     get_converged(res::FitResult) -> Bool or Missing
 
 Return the convergence flag. `true` indicates successful convergence, `false` indicates
-failure, and `missing` is returned for methods that do not track convergence (e.g. MCMC)
+failure (the criterion of `Laplace` and `FOCEI` is stated in the [`Laplace`](@ref)
+docstring), and `missing` is returned for methods that do not track convergence (e.g. MCMC)
 and for a custom estimator that did not report one to [`build_fit_result`](@ref).
 """
 get_converged(res::FitResult) = res.summary.converged
@@ -5069,15 +5071,18 @@ end
 function _postfit_converged(
         converged, label::AbstractString, dm::DataModel, optimizer;
         niter = missing, f = nothing, g = nothing, z = nothing, lb = nothing, ub = nothing,
-        θt_start = nothing, θt_hat = nothing
+        θt_start = nothing, θt_hat = nothing, stalled::Bool = false
     )
     # Derivative-free and Optimisers.jl rules do not stop on a small gradient.
     gradient_based = SciMLBase.requiresgradient(optimizer) &&
         !(optimizer isa Optimisers.AbstractRule)
     zero_iter = gradient_based && niter isa Integer && niter == 0 &&
         !_postfit_stationary(g, z; scale = _weight_scale(dm))
+    # A failed line search (`stalled`, #646) at a noise-limited objective is the usual stop at
+    # an optimum: the probes below decide. Any other failed retcode stands.
+    stalled = stalled && converged === false && gradient_based && f !== nothing && !zero_iter
     # A failed retcode can still return the start values silently (GHQuadrature, NaN gradient).
-    if converged !== true
+    if converged !== true && !stalled
         zero_iter && @warn "$(label): the optimizer made zero iterations and stopped without success, so the returned parameters are the start values (a NaN gradient at the start has this effect). Check the objective gradient at the start."
         return converged
     end
@@ -5086,18 +5091,39 @@ function _postfit_converged(
     ws = _weight_scale(dm)
     problems = String[]
     if zero_iter
-        push!(problems, "the optimizer made zero iterations, so the returned parameters are the start values (a NaN gradient at the start, e.g. from a truncated random-effect distribution, has this effect; Laplace/FOCEI accept `nan_recovery = :fd`)")
+        push!(problems, "the optimizer made zero iterations, so the returned parameters are the start values (a NaN gradient at the start, e.g. from a truncated random-effect distribution, has this effect)")
     elseif (gradient_based || fminbox_dfo) && f !== nothing
         msg = with_logger(NullLogger()) do
-            _postfit_descent_problem(f, g, z, lb, ub; scale = ws)
+            _postfit_descent_problem(f, g, z, lb, ub; scale = ws, along_gradient = stalled)
         end
         msg === nothing || push!(problems, msg)
     end
     θt_hat === nothing || append!(problems, _postfit_param_problems(dm, θt_start, θt_hat))
-    isempty(problems) && return converged
+    isempty(problems) && return true
+    stalled && return false   # no success was reported: nothing to correct
     @warn "$(label): the optimizer reported success, but $(join(problems, "; ")). The fit is marked as not converged."
     return false
 end
+
+# Optim.jl stopped because its line search found no acceptable step, also after the reset to
+# the steepest-descent direction (not at an iteration, time or evaluation limit).
+function _ls_stalled(sol)
+    o = hasproperty(sol, :original) ? sol.original : nothing
+    return hasproperty(o, :stopped_by) && get(o.stopped_by, :ls_failed, false) === true
+end
+
+# Holds the log records meant for `parent` until it is known whether the fit round that made
+# them is kept.
+struct _HeldLogs{L <: Logging.AbstractLogger} <: Logging.AbstractLogger
+    parent::L
+    records::Vector{Any}
+end
+_HeldLogs() = _HeldLogs(Logging.current_logger(), Any[])
+Logging.min_enabled_level(h::_HeldLogs) = Logging.min_enabled_level(h.parent)
+Logging.shouldlog(h::_HeldLogs, args...) = Logging.shouldlog(h.parent, args...)
+Logging.catch_exceptions(h::_HeldLogs) = Logging.catch_exceptions(h.parent)
+Logging.handle_message(h::_HeldLogs, args...; kwargs...) = (push!(h.records, (args, kwargs)); nothing)
+_release_logs(h::_HeldLogs) = foreach(((a, kw),) -> Logging.handle_message(h.parent, a...; kw...), h.records)
 
 # Zero iterations from a stationary start is a converged fit; without a gradient it is unknown.
 function _postfit_stationary(g, z; scale = 1.0)
@@ -5130,24 +5156,38 @@ function _warn_small_weights(dm::DataModel)
     return nothing
 end
 
-function _postfit_descent_problem(f, g, z, lb, ub; scale = 1.0)
+function _postfit_descent_problem(f, g, z, lb, ub; scale = 1.0, along_gradient::Bool = false)
     # ponytail: >= 2 objective evaluations per coordinate; skipped for large models (NN,
     # soft-tree, spline) where that cost matters. A directional probe would scale better.
-    length(z) > 50 && return nothing
+    length(z) > 50 && !along_gradient && return nothing
     f0 = f(z)
-    isfinite(f0) || return nothing
+    isfinite(f0) || return along_gradient ? "the objective at the returned point is not finite" : nothing
     gz = try
         g(z)
     catch
         nothing
     end
     gz !== nothing && any(isnan, gz) &&
-        return "the gradient at the returned point is NaN (Laplace/FOCEI accept `nan_recovery = :fd`)"
+        return "the gradient at the returned point is NaN (Laplace accepts `nan_recovery = :fd`)"
     tol = 1.0e-3 * scale + 1.0e-8 * abs(f0)
     fsafe(x) = try
         f(x)
     catch
         Inf
+    end
+    # After a failed line search: the direction it tried last, the negative gradient, with
+    # the largest coordinate moved by 1e-6 ... 1.
+    if along_gradient
+        (gz !== nothing && all(isfinite, gz)) ||
+            return "the gradient at the returned point is not finite"
+        gmax = maximum(abs, gz; init = 0.0)
+        for step in (gmax > 0 ? 10.0 .^ (-6:0) : ())
+            zt = z .- (step / gmax) .* gz
+            lb === nothing || (zt = clamp.(zt, lb, ub))
+            ft = fsafe(zt)
+            ft < f0 - tol && return _postfit_descent_msg(f0 - ft)
+        end
+        length(z) > 50 && return nothing
     end
     # Coordinate-wise, without trusting the gradient: a location parameter left far from
     # the data scale has a tiny gradient but a large decrease up to steps of ~1e6.
@@ -6297,6 +6337,15 @@ end
 end
 @inline _outcome_dist(D::Type{MixtureModel}, c::Vector{<:Distribution}, w::AbstractVector{<:ForwardDiff.Dual}) =
     D(c, _outcome_dist(Categorical, w))
+# `a^b` with a non-literal exponent in @formulas and @helpers (#639). ForwardDiff's rule for
+# two Duals has no zero-partials shortcut, so nested Duals give 0 * Inf = NaN for a base that
+# is zero in every entry (a state at a zero initial value). Its `Dual^Real` rule treats such
+# a base as a constant; so does this, and 0^y = 0 for y > 0.
+@inline _pow(x, y) = x^y
+@inline function _pow(x::ForwardDiff.Dual, y::ForwardDiff.Dual)
+    r = x^y
+    return _all_zero(x) && _primal(y) > 0 ? zero(r) : r
+end
 # The constructor as a function value, for `map(Bernoulli, p)` in @formulas and @helpers.
 struct _OutcomeCtor{D} end
 @inline (::_OutcomeCtor{D})(args...) where {D} = _outcome_dist(D, args...)

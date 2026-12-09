@@ -322,6 +322,28 @@ end
             @test !NoLimits._warn_warm_cold_gap(10.0, 10.0 + 1.0e-6, dm_n, "FOCEI")
             @test !NoLimits._warn_warm_cold_gap(NaN, 10.0, dm_n, "FOCEI")
             @test (@test_logs (:warn, r"modes the optimizer tracked") NoLimits._warn_warm_cold_gap(14.0, 10.0, dm_n, "FOCEI"))
+            # restart rule (#640): only where the fresh modes give the lower objective
+            @test NoLimits._stale_modes(14.0, 10.0, dm_n)
+            @test !NoLimits._stale_modes(10.0, 14.0, dm_n)
+            @test !NoLimits._stale_modes(10.0 + 1.0e-6, 10.0, dm_n)
+            @test !NoLimits._stale_modes(NaN, 10.0, dm_n)
+            # Restart rounds with stubs: solve k ends at the cold objective objs[k].
+            function rounds(objs, stale)
+                calls = Symbol[]
+                r = NoLimits._stale_mode_rounds(
+                    (sol, niter) -> (; sol, niter, final_obj = objs[sol]),
+                    r -> (push!(calls, :restart); (r.sol + 1, r.niter + 10)),
+                    r -> stale[r.sol],
+                    (r, niter) -> (push!(calls, :restore); merge(r, (; niter))),
+                    1, 10
+                )
+                return r.sol, r.niter, calls
+            end
+            @test rounds([5.0], [false]) == (1, 10, Symbol[])
+            @test rounds([5.0, 4.0, 3.0], [true, true, false]) == (3, 30, [:restart, :restart])
+            # a restart that does not end lower: the round it began from, with its iterations
+            @test rounds([5.0, 4.0, 4.0], [true, true, true]) == (2, 30, [:restart, :restart, :restore])
+            @test rounds([5.0, 4.0, 3.0, 2.0, 1.0], fill(true, 5)) == (4, 40, fill(:restart, 3))
 
             # singular-surface check: at c = σ²/(2 Σ y) individual 3 (Σ y = 5) has -H = 0
             # at η = 0, where its mode splits; at c = 0.005 every -H is positive. Dense batches

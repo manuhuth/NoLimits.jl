@@ -918,6 +918,26 @@ This release changes the plotting API without deprecation paths:
   the optimizers run in reverse (#606), and the backends of the EBE solves, of the samplers
   and of `VI`.
 
+- `Laplace`, `FOCEI` and FOCE fits (#639, #640, #646):
+  - `a^b` with a non-literal exponent in `@formulas` and `@helpers` no longer gives a
+    `NaN` gradient when the base is zero with zero derivatives, for example a state at a
+    zero initial value under an estimated exponent. ForwardDiff's rule for two dual numbers
+    gives `0 * Inf` there in nested derivatives; the `Laplace` gradient uses third-order
+    ones, so exponents below 3 were affected, and the default optimizer stopped at such a
+    point. Powers in `@DifferentialEquation` and `.^` are not covered.
+  - `Laplace(; nan_recovery = :fd)`: the differences are one-sided next to an infeasible
+    point.
+  - `FOCEI` and FOCE restart the outer optimizer from the estimate, at most 3 times, when
+    the empirical Bayes modes solved afresh there give a lower objective than the modes the
+    optimizer tracked; a restart that ends at a higher objective is discarded. Fits without
+    such a gap are unchanged. Not with `warm_starts` or mini-batching.
+  - `get_converged` no longer reports `false` only because the line search of the outer
+    Optim.jl optimizer found no further step: such a fit counts as converged when the
+    gradient is finite and the objective does not decrease by more than the post-fit
+    tolerance along any coordinate or along the negative gradient. The criterion is stated
+    in the `Laplace` docstring. A stop at `maxiters` or on a non-finite gradient is still
+    not convergence.
+
 ## v0.3.0
 
 ### Breaking

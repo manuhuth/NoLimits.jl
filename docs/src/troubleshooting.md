@@ -5,7 +5,8 @@ symptom first, so you can scan for yours.
 
 ## `get_converged(res)` is `false`
 
-`get_converged` reports what the optimizer said about its own stopping criterion. It is not a
+`get_converged` reports how the optimizer stopped, corrected by checks at the returned point
+(for `Laplace` and `FOCEI` the criterion is in the [`Laplace`](@ref) docstring). It is not a
 statement about the quality of the fit: a fit can stop at `maxiters` with perfectly usable
 estimates, and a fit can report success at a poor local optimum. Treat it as one signal among
 several, never as a gate.
@@ -58,12 +59,13 @@ non-positive prediction, or an ODE solve that failed. Fixes:
 - Constrain the parameter with `scale = :log` (or model bounds) instead of letting the optimizer
   step into the invalid region.
 - Guard the formula itself, for example with a softplus on a quantity that must stay positive.
-- `Laplace` takes `nan_recovery = :backtrack` (the default), which retries a shorter step
-  instead of aborting (`FOCEI` always backtracks and does not take the option):
-
-  ```julia
-  res = fit_model(dm, NoLimits.Laplace(; nan_recovery = :backtrack))
-  ```
+- Where the objective is finite and only its gradient is `NaN`, such a point is treated as
+  infeasible and the default optimizer stops there. `Laplace(; nan_recovery = :fd)` uses a
+  finite-difference gradient at that point instead (`FOCEI` does not take the option). A
+  frequent source is a nested derivative that multiplies an infinite factor by a zero
+  derivative. `a^b` in `@formulas` and `@helpers` is protected against this for a base
+  that is zero with zero derivatives; for other functions, ForwardDiff's `nansafe_mode`
+  preference removes this class of `NaN`.
 
 ## Laplace or FOCEI reports a non-positive-definite Hessian
 
