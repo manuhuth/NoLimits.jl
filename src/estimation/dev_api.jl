@@ -2363,9 +2363,10 @@ scales (`:identity`/`:log`/`:logit`/`Logit(a, b)`/`:elementwise`) use their clos
 matrix/simplex scales (`:cholesky`/`:expm`/`:stickbreak`/`:stickbreakrows`/`:lograterows`/`:lie`)
 differentiate their minimal square inverse map. ForwardDiff-safe, including nested AD.
 
-For `:lie` with fixed eigenvalues the correction is chart-dependent (the fixed-eigenvalue
-submanifold is not axis-aligned); it is self-consistent for use as a change-of-variables term
-in a single optimization, but is not a chart-invariant number.
+For `:lie` with fixed eigenvalues the matrices form a curved set of dimension `d` (the number
+of free coordinates `z`) and no square map exists. The term is then the volume element of that
+set, `log(det(J' * J)) / 2` with `J` the Jacobian of the lower triangle of the matrix with
+respect to `z`, as in the restricted prior of `MCMC`. It is `-Inf` where `J` loses rank.
 """
 function logabsdetjac(it::InverseTransform, θt::ComponentArray)
     v = ComponentArrays.getdata(θt)

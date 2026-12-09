@@ -441,6 +441,90 @@ end
     p5 = exp(get_transforms(fe5).forward.specs[1].lie.fixed_val[1])
     nat5 = ComponentArray(Ω = Matrix(Diagonal([1.2, 0.7, 2.5, p5])))
     @test isapprox(Matrix(get_inverse_transform(fe5)(get_transform(fe5)(nat5)).Ω), nat5.Ω; atol = 1.0e-10)
+
+    # Equal fixed eigenvalues in one block (#630): rotations between their dimensions leave
+    # Σ unchanged, so these coefficients are dropped and the Jacobian has full rank.
+    fe6 = @fixedEffects begin
+        Ω = RealLiePSDMatrix(
+            Matrix(Diagonal([1.0, 1.0, 2.0])); fix_eigenvalues = [1, 2],
+            prior = InverseWishart(6.0, Matrix(4.0I, 3, 3))
+        )
+    end
+    lay6 = get_transforms(fe6).forward.specs[1].lie
+    @test lay6.free_idx == [3, 5, 6]                 # λ₃, α₁₃, α₂₃; α₁₂ dropped
+    @test get_θ0_transformed(fe6).Ω == [log(2.0), 0.0, 0.0]
+    @test length(NoLimits.get_bounds_transformed(fe6)[1].Ω) == 3
+    @test NoLimits._liepsd_rotation_block_sizes(lay6) == [0, 3, 3]
+    p6 = NoLimits._turing_priors(fe6, [:Ω]).Ω
+    vech_jac(z, lay) = ForwardDiff.jacobian(t -> NoLimits._vech_lower(NoLimits._liepsd_inverse_layout(t, lay)), z)
+    rng6 = MersenneTwister(630)
+    for _ in 1:20
+        z = [log(2.0) + 0.5 * randn(rng6); 0.7 .* randn(rng6, 2)]
+        z[2:3] .*= min(1.0, 1.5 / norm(z[2:3]))      # rotation angle below π/2
+        @test rank(vech_jac(z, lay6)) == 3
+        Σ = NoLimits._liepsd_inverse_layout(z, lay6)
+        @test count(v -> abs(v - 1.0) < 1.0e-10, eigvals(Symmetric(Σ))) == 2
+        @test NoLimits._liepsd_forward_layout(Σ, lay6) ≈ z atol = 1.0e-8
+        # sphere chart: Σ = I + (exp(λ₃) - 1) u uᵀ, u = (sin(r) v / r, cos(r)), v = z[2:3],
+        # r = |v|; the second preimage in the domain r ≤ π is -(π - r) v / r
+        r = norm(z[2:3])
+        u = [sin(r) / r .* z[2:3]; cos(r)]
+        @test Σ ≈ I + (exp(z[1]) - 1) .* (u * u') atol = 1.0e-12
+        z2 = [z[1]; -(π - r) / r .* z[2:3]]
+        @test NoLimits._liepsd_inverse_layout(z2, lay6) ≈ Σ atol = 1.0e-10
+        @test NoLimits._liepsd_in_domain(z2, lay6)
+        @test !NoLimits._liepsd_in_domain([z[1]; (π + 1.0e-6) / r .* z[2:3]], lay6)
+        # the log prior is finite and continuous (before: -Inf or decided by rounding)
+        lp = NoLimits._structured_lie_logprior(p6, z)
+        @test isfinite(lp)
+        @test NoLimits._structured_lie_logprior(p6, z .+ 1.0e-7) ≈ lp atol = 1.0e-4
+    end
+    z6 = collect(get_θ0_transformed(fe6).Ω)
+    @test all(isfinite, ForwardDiff.gradient(x -> NoLimits._structured_lie_logprior(p6, x), z6))
+    # a matrix outside the structured set is mapped into it, and stays there
+    z6p = NoLimits._liepsd_forward_layout([1.3 0.2 0.1; 0.2 0.9 0.3; 0.1 0.3 2.2], lay6)
+    Σ6p = NoLimits._liepsd_inverse_layout(z6p, lay6)
+    @test count(v -> abs(v - 1.0) < 1.0e-10, eigvals(Symmetric(Σ6p))) == 2
+    @test NoLimits._liepsd_forward_layout(Σ6p, lay6) ≈ z6p atol = 1.0e-8
+
+    # a repeated eigenvalue of a non-diagonal start differs by rounding: same layout
+    Q7 = exp([0.0 0.3 -0.2; -0.3 0.0 0.5; 0.2 -0.5 0.0])
+    S7 = Matrix(Symmetric(Q7 * Diagonal([1.0, 1.0, 2.0]) * Q7'))
+    lay7 = NoLimits._build_lie_layout(S7, [1, 1, 1], [1, 2])
+    @test lay7.free_idx == [3, 5, 6] && lay7.fixed_val[1] == lay7.fixed_val[2]
+    @test NoLimits._liepsd_inverse_layout(NoLimits._liepsd_forward_layout(S7, lay7), lay7) ≈ S7 atol = 1.0e-10
+    # distinct fixed eigenvalues, or equal ones in different blocks: layout as before
+    lay8 = NoLimits._build_lie_layout(Matrix(Diagonal([1.0, 1.0 + 1.0e-6, 2.0])), [1, 1, 1], [1, 2])
+    @test lay8.free_idx == [3, 4, 5, 6] && lay8.fixed_val == [0.0, log(1.0 + 1.0e-6)]
+    @test NoLimits._build_lie_layout(Matrix(Diagonal([1.0, 1.0, 2.0])), [1, 2, 2], [1, 2]).free_idx == [3, 6]
+    # all eigenvalues of a block fixed and equal: no free coordinate
+    lay9 = NoLimits._build_lie_layout(Matrix(1.0I, 2, 2), [1, 1], [1, 2])
+    @test isempty(lay9.free_idx)
+    @test NoLimits._liepsd_inverse_layout(NoLimits._liepsd_forward_layout([1.2 0.3; 0.3 0.8], lay9), lay9) ≈ I
+
+    # Two or more other dimensions in the block: full rank and round trip as well, but the
+    # rotation domain of the restricted prior is not established, so MCMC/VI reject it.
+    fe10 = @fixedEffects begin
+        Ω = RealLiePSDMatrix(
+            Matrix(Diagonal([1.0, 1.0, 2.0, 3.0])); fix_eigenvalues = [1, 2],
+            prior = InverseWishart(7.0, Matrix(4.0I, 4, 4))
+        )
+    end
+    lay10 = get_transforms(fe10).forward.specs[1].lie
+    @test length(lay10.free_idx) == 7                # 2 λ + 5 α (α₁₂ dropped)
+    for _ in 1:10
+        z = collect(get_θ0_transformed(fe10).Ω) .+ 0.5 .* randn(rng6, 7)
+        @test rank(vech_jac(z, lay10)) == 7
+        Σ = NoLimits._liepsd_inverse_layout(z, lay10)
+        @test NoLimits._liepsd_inverse_layout(NoLimits._liepsd_forward_layout(Σ, lay10), lay10) ≈ Σ atol = 1.0e-9
+    end
+    err10 = try
+        NoLimits._turing_priors(fe10, [:Ω])
+        nothing
+    catch e
+        e
+    end
+    @test err10 isa ErrorException && occursin("equal fixed eigenvalues", sprint(showerror, err10))
 end
 
 # ---------------------------------------------------------------------------
