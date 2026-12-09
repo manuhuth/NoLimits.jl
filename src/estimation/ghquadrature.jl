@@ -33,7 +33,9 @@ where `{(zᵣ, Wᵣ)}` are Smolyak–Gauss-Hermite quadrature nodes/weights at t
 requested `level`.  The rule is *adaptive*.  When every random effect of a batch has
 support ℝ (`Normal`, `MvNormal`, `TDist`, copulas with ℝ marginals), it solves for the
 empirical-Bayes mode of the batch, like `Laplace`, then centers and whitens the nodes
-there.  A simplex-valued `MvLogitNormal` random effect with `d + 1` components is handled
+there (by the Fisher-information curvature of `FOCEI` in a batch with a
+`Distributions.Laplace` outcome, where the exact Hessian is one-sided at a mode on a kink of
+the log-density).  A simplex-valued `MvLogitNormal` random effect with `d + 1` components is handled
 the same way in its `d` additive-log-ratio coordinates `u_k = log(x_k / x_{d+1})`, in which
 its prior is `MvNormal`: mode, curvature and nodes live in `u` (as in `Laplace`), and the
 reported empirical-Bayes modes are the images on the simplex.  A batch with a bounded-support random effect (`LogNormal`, `Gamma`, `Beta`,
@@ -545,12 +547,14 @@ function _ghq_adaptive_measure(
     mk === nothing || return mk
     mc = build_centered_re_measure(
         b, info, 1, θ_val, const_cache, dm, ll_cache;
-        θ_prior = θu_re, H_star = b_star === nothing ? nothing : H_star,
-        fisher_nonsmooth = false
+        θ_prior = θu_re, H_star = b_star === nothing ? nothing : H_star
     )
     (mc === nothing || !(eltype(θu_re) <: ForwardDiff.Dual)) && return mc
-    F = _LaplaceLogfBatch(dm, info, θu_re, const_cache, ll_cache)
-    lifted = _ghq_lift_mode(F, mc.b_star, mc.S)
+    lifted = if _nonsmooth_class(dm, info, θ_val, mc.b_star, const_cache, ll_cache) == 1
+        _ghq_lift_fisher(dm, info, θu_re, mc.b_star, const_cache, ll_cache)
+    else
+        _ghq_lift_mode(_LaplaceLogfBatch(dm, info, θu_re, const_cache, ll_cache), mc.b_star, mc.S)
+    end
     lifted === nothing && return mc
     return CenteredREMeasure(lifted..., mc.re_prior_logf, mc.n_b)
 end
@@ -744,6 +748,11 @@ end
 # ∂θH + ∂ₓH·dx̂/dθ. Returns (x, S, log|det S|) with S S' = (-H)⁻¹, or `nothing` (then
 # the caller keeps the Float64 center and scale).
 function _ghq_lift_mode(F, x̂::AbstractVector, S0::AbstractMatrix)
+    x = _ghq_lift_point(F, x̂, S0)
+    return _ghq_lifted_rule(x, -ForwardDiff.hessian(F, x))
+end
+
+function _ghq_lift_point(F, x̂::AbstractVector, S0::AbstractMatrix)
     x = Vector{Float64}(x̂)
     δ = S0' * ForwardDiff.gradient(F, x)
     # Not stationary: a kink of log f pins the mode (a Laplace RE at its location takes the
@@ -753,14 +762,78 @@ function _ghq_lift_mode(F, x̂::AbstractVector, S0::AbstractMatrix)
         eltype(x) <: ForwardDiff.Dual{<:Any, <:ForwardDiff.Dual} &&
             (x = x .+ S0 * (S0' * ForwardDiff.gradient(F, x)))
     end
-    H = ForwardDiff.hessian(F, x)
-    all(h -> isfinite(_laplace_value(h)), H) || return nothing
-    L = cholesky(Symmetric(-H); check = false)
+    return x
+end
+
+# (x, S, log|det S|) with S S' = negH⁻¹, or `nothing`.
+function _ghq_lifted_rule(x::AbstractVector, negH::AbstractMatrix)
+    all(h -> isfinite(_laplace_value(h)), negH) || return nothing
+    L = cholesky(Symmetric(negH); check = false)
     issuccess(L) || return nothing
     Linv = inv(L.L)
     cS = cholesky(Symmetric(Linv' * Linv); check = false)
     issuccess(cS) || return nothing
-    return convert.(eltype(H), x), cS.L, -sum(log, diag(L.L))
+    return convert.(eltype(negH), x), cS.L, -sum(log, diag(L.L))
+end
+
+# `_ghq_lift_mode` for a batch whose rule is scaled by the Fisher-information curvature
+# (#665, `build_centered_re_measure`): that curvature at the lifted mode and the Dual θ. A
+# mode on a kink of the outcome density is not stationary; its partials are those of the
+# mode held on the kinks (`_kink_sensitivity`).
+function _ghq_lift_fisher(
+        dm::DataModel, info::REBatchInfo, θ::ComponentArray, x̂::AbstractVector,
+        const_cache::REConstantsCache, cache::_LLCache
+    )
+    ks = _kink_active_set(dm, info, θ, x̂, const_cache, cache)[2]
+    x = if ks === nothing
+        H = _laplace_hessian_b(dm, info, _laplace_floatize(θ), x̂, const_cache, cache, nothing, 1)
+        C = cholesky(Symmetric(-H); check = false)
+        issuccess(C) || return nothing
+        _ghq_lift_point(_LaplaceLogfBatch(dm, info, θ, const_cache, cache), x̂, inv(C.U))
+    else
+        _ghq_kink_center(dm, info, θ, x̂, const_cache, cache, ks)
+    end
+    x === nothing && return nothing
+    negH = _focei_negH_batch(dm, info, θ, x, const_cache, cache; interaction = true)
+    return _ghq_lifted_rule(x, negH)
+end
+
+# Mode x̂ on the kinks `ks` with its θ-partials, one Dual level at a time: the sensitivity
+# of the level below multiplies the partials of this one, so nested Duals stay exact.
+_ghq_kink_center(dm, info, θ, x̂, const_cache, cache, ks) = x̂
+function _ghq_kink_center(
+        dm::DataModel, info::REBatchInfo, θ::ComponentArray{<:ForwardDiff.Dual}, x̂,
+        const_cache::REConstantsCache, cache::_LLCache, ks::_KinkSet
+    )
+    θd = ComponentArrays.getdata(θ)
+    θv = ComponentArray(map(ForwardDiff.value, θd), getaxes(θ))
+    xv = _ghq_kink_center(dm, info, θv, x̂, const_cache, cache, ks)
+    xv === nothing && return nothing
+    s = _kink_sensitivity(dm, info, θv, xv, const_cache, cache, ks)
+    s === nothing && return nothing
+    return xv .+ s.dbdθ * (θd .- ComponentArrays.getdata(θv))
+end
+
+# Warns (once per fit) about the batches with a `Distributions.Laplace` outcome whose rule
+# keeps the exact-Hessian scale (#665): those of `_warn_nonsmooth_fallback`, and those with a
+# bounded-support random effect, whose rule is scaled in the reference space.
+function _ghq_warn_nonsmooth(dm::DataModel, batch_infos, θu, const_cache, ll_cache)
+    _warn_nonsmooth_fallback(dm, batch_infos, θu, const_cache, ll_cache, "GHQuadrature")
+    c = ll_cache isa AbstractVector ? first(ll_cache) : ll_cache
+    θ_re = _symmetrize_psd_params(θu, get_fixed(get_model(dm)))
+    any(batch_infos) do info
+        get_n_b(info) > 0 || return false
+        m = build_re_measure_from_batch(info, θ_re, const_cache, dm, c)
+        (m isa CompositeRE && !m.unbounded) || return false
+        b0 = _laplace_default_b0(dm, info, θ_re, const_cache, c)
+        return _nonsmooth_class(dm, info, θ_re, b0, const_cache, c) == 1
+    end || return nothing
+    @warn "GHQuadrature: an outcome is Distributions.Laplace, in a batch with a bounded-support " *
+        "random effect. The rule of such a batch is scaled by the exact Hessian in the " *
+        "reference space of the random effects. At a mode on a kink of the log-density (an " *
+        "observation with zero residual) that Hessian is one-sided, so the objective can jump " *
+        "between neighbouring parameter values. Use SAEM or MCEM for this model."
+    return nothing
 end
 
 """
@@ -925,10 +998,10 @@ function _fit_model_scalar(
         serialization = serialization, force_saveat = true
     )
 
-    _warn_nonsmooth_outcome(
+    _ghq_warn_nonsmooth(
         dm, batch_infos,
         theta_0_untransformed === nothing ? get_θ0_untransformed(fe) : theta_0_untransformed,
-        const_cache, ll_cache, "GHQuadrature"
+        const_cache, ll_cache
     )
 
     # Pre-populate sparse-grid cache for all unique free-RE dimensions.
