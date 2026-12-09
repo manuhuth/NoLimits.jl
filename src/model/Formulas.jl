@@ -387,7 +387,9 @@ _has_kw(args) = any(a -> a isa Expr && a.head in (:parameters, :kw), args)
 # generated code: the bare symbol in @formulas, a GlobalRef in @helpers bodies.
 function _prob_ctor_rewrite(ex::Expr, ref)
     a = ex.args
-    if ex.head == :call && _is_prob_ctor(a[1]) && !_has_kw(a)
+    if ex.head == :call && a[1] === :^ && length(a) == 3 && !(a[3] isa Number)
+        return Expr(:call, ref(:_pow), a[2], a[3])   # a literal exponent keeps `literal_pow`
+    elseif ex.head == :call && _is_prob_ctor(a[1]) && !_has_kw(a)
         return Expr(:call, ref(:_outcome_dist), a...)
     elseif ex.head == :. && length(a) == 2 && _is_prob_ctor(a[1]) && a[2] isa Expr &&
             a[2].head == :tuple && !_has_kw(a[2].args)

@@ -59,9 +59,13 @@ non-positive prediction, or an ODE solve that failed. Fixes:
 - Constrain the parameter with `scale = :log` (or model bounds) instead of letting the optimizer
   step into the invalid region.
 - Guard the formula itself, for example with a softplus on a quantity that must stay positive.
-- Where the objective is finite and only its gradient is `NaN`, `Laplace` uses a
-  finite-difference gradient (`nan_recovery = :fd`, the default). `FOCEI` does not take the
-  option and treats such a point as infeasible.
+- Where the objective is finite and only its gradient is `NaN`, such a point is treated as
+  infeasible and the default optimizer stops there. `Laplace(; nan_recovery = :fd)` uses a
+  finite-difference gradient at that point instead (`FOCEI` does not take the option). A
+  frequent source is a nested derivative that multiplies an infinite factor by a zero
+  derivative. `a^b` in `@formulas` and `@helpers` is protected against this for a base
+  that is zero with zero derivatives; for other functions, ForwardDiff's `nansafe_mode`
+  preference removes this class of `NaN`.
 
 ## Laplace or FOCEI reports a non-positive-definite Hessian
 

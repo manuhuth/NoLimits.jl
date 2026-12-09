@@ -101,7 +101,7 @@ The `Laplace` constructor exposes options that control the outer fixed-effects o
 | `lb` / `ub` | `nothing` | bounds on transformed fixed effects |
 | `ignore_model_bounds` | `false` | disable model-declared bounds |
 | `precondition` | `true` | precondition the outer problem |
-| `nan_recovery` | `:fd` | what to do when the outer gradient is `NaN` |
+| `nan_recovery` | `:backtrack` | what to do when the outer gradient is `NaN` |
 
 The example below overrides many of them at once purely to show the syntax; it is not a recommended configuration.
 
@@ -134,7 +134,7 @@ laplace_method = NoLimits.Laplace(;
     lb=nothing,
     ub=nothing,
     ignore_model_bounds=false,
-    nan_recovery=:fd,
+    nan_recovery=:backtrack,
 )
 ```
 
@@ -236,16 +236,16 @@ This section explains the behavior of the options whose effect is not obvious fr
 - `theta_tol` is deprecated and will be removed in the next breaking release. It is the tolerance within which objective, gradient and mode values computed at a nearby θ are reused. A positive value makes the fit unable to resolve θ below the tolerance, so it ends at a less accurate estimate; part of the comparison is on natural-scale θ, so the effect depends on the units of the data. The default `0.0` reuses values only for identical θ.
 - `lb`, `ub` are interpreted on transformed parameters and applied only to free fixed effects; bounds for parameters held constant via `constants` are ignored. `ignore_model_bounds=true` additionally disables the model-declared parameter bounds.
 - `nan_recovery` controls what happens when the outer fixed-effect gradient contains `NaN`. This can occur when a parameter is pushed to an extreme value during optimization (e.g., a log-scale parameter so large that the corresponding natural-scale value overflows), making certain Jacobian chain-rule products numerically undefined (`0 * Inf = NaN`).
-  - `:fd` (default) - replaces the gradient at that point by central differences of the objective on the transformed scale (two objective evaluations per free parameter, each with its inner EB solves), so the optimizer continues.
-  - `:backtrack` - reports the point as infeasible, with a zero gradient. A line search that evaluates the gradient steps back from it; the default line search evaluates the objective only, so the optimizer stops at such a point and the fit is marked as not converged.
+  - `:backtrack` (default) - reports the point as infeasible, with a zero gradient. A line search that evaluates the gradient steps back from it; the default line search evaluates the objective only, so the optimizer stops at such a point and the fit is marked as not converged.
+  - `:fd` - replaces the gradient at that point by central differences of the objective on the transformed scale (two objective evaluations per free parameter, each with its inner EB solves), so the optimizer continues.
   - `:nan` - lets the `NaN` propagate to the optimizer as-is. BFGS will emit a warning and stop, which is an honest failure signal (as opposed to false convergence from a zero gradient); useful for debugging.
 
   ```julia
-  # Default: central differences where the analytic gradient is NaN
+  # Default: a point with a NaN gradient is treated as infeasible
   res = fit_model(dm, NoLimits.Laplace())
 
-  # Treat such a point as infeasible
-  res = fit_model(dm, NoLimits.Laplace(; nan_recovery=:backtrack))
+  # Central differences where the analytic gradient is NaN
+  res = fit_model(dm, NoLimits.Laplace(; nan_recovery=:fd))
   ```
 
 ### Advanced Option Containers

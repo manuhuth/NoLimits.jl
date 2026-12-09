@@ -889,12 +889,14 @@ This release changes the plotting API without deprecation paths:
   and of `VI`.
 
 - `Laplace`, `FOCEI` and FOCE fits (#639, #640, #646):
-  - `Laplace(; nan_recovery)` defaults to `:fd` (was `:backtrack`). Where the objective is
-    finite and its analytic gradient is `NaN` (for example `0 * Inf` in a third derivative
-    of `x^γ` at `x = 0` with `γ < 3`), the gradient is taken by central differences, at two
-    objective evaluations per free parameter for each such point. With `:backtrack` the
-    default optimizer received a zero gradient there and stopped. The differences are
-    one-sided next to an infeasible point.
+  - `a^b` with a non-literal exponent in `@formulas` and `@helpers` no longer gives a
+    `NaN` gradient when the base is zero with zero derivatives, for example a state at a
+    zero initial value under an estimated exponent. ForwardDiff's rule for two dual numbers
+    gives `0 * Inf` there in nested derivatives; the `Laplace` gradient uses third-order
+    ones, so exponents below 3 were affected, and the default optimizer stopped at such a
+    point. Powers in `@DifferentialEquation` and `.^` are not covered.
+  - `Laplace(; nan_recovery = :fd)`: the differences are one-sided next to an infeasible
+    point.
   - `FOCEI` and FOCE restart the outer optimizer from the estimate, at most 3 times, when
     the empirical Bayes modes solved afresh there give a lower objective than the modes the
     optimizer tracked; a restart that ends at a higher objective is discarded. Fits without

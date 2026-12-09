@@ -6337,6 +6337,15 @@ end
 end
 @inline _outcome_dist(D::Type{MixtureModel}, c::Vector{<:Distribution}, w::AbstractVector{<:ForwardDiff.Dual}) =
     D(c, _outcome_dist(Categorical, w))
+# `a^b` with a non-literal exponent in @formulas and @helpers (#639). ForwardDiff's rule for
+# two Duals has no zero-partials shortcut, so nested Duals give 0 * Inf = NaN for a base that
+# is zero in every entry (a state at a zero initial value). Its `Dual^Real` rule treats such
+# a base as a constant; so does this, and 0^y = 0 for y > 0.
+@inline _pow(x, y) = x^y
+@inline function _pow(x::ForwardDiff.Dual, y::ForwardDiff.Dual)
+    r = x^y
+    return _all_zero(x) && _primal(y) > 0 ? zero(r) : r
+end
 # The constructor as a function value, for `map(Bernoulli, p)` in @formulas and @helpers.
 struct _OutcomeCtor{D} end
 @inline (::_OutcomeCtor{D})(args...) where {D} = _outcome_dist(D, args...)
