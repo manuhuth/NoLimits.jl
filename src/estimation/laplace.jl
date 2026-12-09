@@ -3130,6 +3130,9 @@ function _laplace_grad_batch(
                 growth = growth, adaptive = adaptive, scale_factor = scale_factor
             )
             (c === nothing || c.info != 0) || (chol_b = c)
+        elseif H_ex !== nothing
+            c = _laplace_saddle_lu(H_ex)
+            c === nothing || (chol_b = c)
         end
     end
     dbdθ = chol_b \ Gθ
@@ -3137,6 +3140,18 @@ function _laplace_grad_batch(
     corr = vec(grad_logdet_b' * dbdθ)
     grad = grad_logf .- 0.5 .* (grad_logdet_θ .+ corr)
     return (logf = logf, logdet = logdet, grad = ComponentArray(grad, axs))
+end
+
+# LU of -H, H the exact Hessian of log f at a stationary point where it is not negative
+# definite (a saddle: FOCEI/FOCE inner solves can stop at one, their curvature is positive
+# definite there). db*/dθ = (-H)⁻¹ ∂∇_b log f/∂θ needs H invertible only (#632), so no jitter.
+# `nothing`: H singular up to rounding or not finite.
+function _laplace_saddle_lu(H::AbstractMatrix)
+    all(isfinite, H) || return nothing
+    F = lu(-H; check = false)
+    issuccess(F) || return nothing
+    tol = 16 * size(H, 1) * eps(Float64) * maximum(abs ∘ _scalar_value, H)
+    return all(j -> abs(_scalar_value(F.factors[j, j])) > tol, axes(H, 1)) ? F : nothing
 end
 
 # An outer ForwardDiff pass over the gradient (Dual θ) sees the mode b*, solved in Float64,
@@ -3157,11 +3172,14 @@ function _laplace_lift_bstar(
         lifted === nothing || return lifted
     end
     H = _laplace_hessian_b(dm, info, _laplace_floatize(θ), bv, const_cache, cache, nothing, 1)
-    negH_definite_without_jitter(H) || return b
-    chol, _ = _laplace_cholesky_negH(
-        H; jitter = jitter, max_tries = max_tries, growth = growth, adaptive = adaptive,
-        scale_factor = scale_factor
-    )
+    chol = if negH_definite_without_jitter(H)
+        _laplace_cholesky_negH(
+            H; jitter = jitter, max_tries = max_tries, growth = growth, adaptive = adaptive,
+            scale_factor = scale_factor
+        )[1]
+    else
+        _laplace_saddle_lu(H)
+    end
     (chol === nothing || chol.info != 0) && return b
     f = _LaplaceLogfBatch(dm, info, θ, const_cache, cache)
     Δ = chol \ ForwardDiff.gradient(f, bv, _logfb_grad_cfg(f, bv), Val(false))
