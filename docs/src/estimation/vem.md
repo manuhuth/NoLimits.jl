@@ -10,7 +10,7 @@ replaces the marginal likelihood of a mixed-effects model by the evidence lower 
 
 with one Gaussian variational distribution ``q(\eta; \kappa_i)`` per random-effect batch.
 The fixed effects ``\theta`` and all variational parameters ``\kappa`` are optimized
-jointly. The expectation uses a fixed rule per fit: a sparse Gauss-Hermite rule for batches
+jointly. The expectation uses a fixed rule per fit: a Gauss-Hermite rule with positive weights for batches
 with at most three random effects, otherwise a fixed set of standard-normal draws. The
 objective is therefore deterministic and admits quasi-Newton steps and line searches.
 
@@ -186,6 +186,10 @@ With `DataModel(...; likelihood_weights = :v)` each individual's conditional log
   `get_result(res).notes.elbo` is the ELBO of the joint fit (its fixed effects and fitted
   q, also after a refinement). With Monte Carlo draws it is the sample average over the
   fixed draws the fit optimized, biased upward, so it can exceed ``\log p(y \mid \theta)``.
+  A fit whose joint ELBO is not finite, or (when all batches use the quadrature rule)
+  exceeds the quadrature log marginal likelihood at the same fixed effects by more than
+  max(1, 0.1%), is reported with a warning and `converged = false`, also after a converged
+  refinement.
 - `ebe_*`: options of the empirical Bayes modes computed after the fit.
 
 ## Results and Reproducibility

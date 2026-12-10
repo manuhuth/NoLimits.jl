@@ -672,6 +672,19 @@ This release changes the plotting API without deprecation paths:
 - `VEM(; family = PlanarFlowFamily(K), expectation = :quadrature)` raises an
   `ArgumentError` pointing to `:auto`/`:mc`: on fixed quadrature nodes the flow ELBO is
   unbounded and was reported far above log p(y | θ) (#533).
+- `VEM` computes the ELBO of batches with 2 or 3 random effects with a tensor
+  Gauss-Hermite rule (5 and 4 nodes per dimension, 25 and 64 nodes) instead of a Smolyak
+  rule of level 5 and 4 (53 and 69 nodes). The Smolyak rule has negative weights: the joint
+  fit moved such a node to where the log joint density falls steeply (exponential terms in
+  the model), so the ELBO rose without limit (6.9e164 against a log marginal likelihood
+  of -10408 for a growth model with 3 random effects), the refinement started from that
+  point and the fit was reported as converged. In addition, a fit whose joint ELBO is not
+  finite, or exceeds the quadrature log marginal likelihood at the same fixed effects by
+  more than max(1, 0.1%), warns and returns `converged = false`, also after a converged
+  refinement; the comparison is made when all batches use the quadrature rule.
+  `notes.n_nodes` changes, and for models that are not linear Gaussian `notes.elbo` and
+  the estimates of fits without refinement change within the accuracy of the rules
+  (#664).
 
 - The method-developer primitives check their arguments once per call (#533): a batch
   random-effect vector `b` whose length differs from `get_batch_re_dim(batch)` raises a

@@ -57,6 +57,7 @@ end
     @test abs(get_objective(rv) - get_objective(rl)) < 1.0
     @test get_converged(rv)
     @test get_result(rv).notes.elbo isa Real
+    @test get_result(rv).notes.elbo <= -get_objective(rv) + 1.0e-6   # lower bound (#664)
     # notes.elbo is the joint fit's ELBO, also after an accepted refinement (#430)
     @test get_result(rv).notes.elbo ==
         get_result(fit_model(dm, NoLimits.VEM(; refine = false); rng = Xoshiro(3))).notes.elbo
@@ -133,6 +134,16 @@ end
     @test NoLimits._vem_check_n_samples(NoLimits.VEM(; family = :diagonal, expectation = :mc, n_samples = 2), [2]) === nothing
     @test NoLimits._vem_check_n_samples(NoLimits.VEM(; n_samples = 1), [2, 3]) === nothing   # quadrature
     @test_throws ArgumentError NoLimits._vem_check_n_samples(NoLimits.VEM(; n_samples = 4), [4])   # :auto -> MC for n_b > 3
+    # #664: the ELBO rule of 1-3 random effects has positive weights (over the signed weights
+    # of a Smolyak rule the ELBO had no upper bound), and an ELBO above the marginal
+    # likelihood or a non-finite one is not accepted
+    for n in 1:3
+        w = NoLimits._vem_draws(n, NoLimits.VEM(), Xoshiro(1), zeros(NoLimits._vem_nkappa(n, :dense)), :dense).w
+        @test all(>(0), w) && sum(w) ≈ 1
+    end
+    @test NoLimits._vem_elbo_plausible(10407.0, 10407.56)
+    @test !NoLimits._vem_elbo_plausible(-6.946e164, 10407.56)
+    @test !NoLimits._vem_elbo_plausible(NaN, nothing)
     # a partial start with constants names the missing parameter, not a FieldError (#465)
     err = try
         fit_model(
