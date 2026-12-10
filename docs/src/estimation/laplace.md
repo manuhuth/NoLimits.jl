@@ -515,6 +515,7 @@ theta_u = get_params(res; scale=:untransformed)
 theta_t = get_params(res; scale=:transformed)
 obj = get_objective(res)
 ok = get_converged(res)
+why = get_notes(res).not_converged   # reasons for ok == false, one string each; empty when ok
 
 re_df = get_random_effects(res)
 re_df_laplace = get_laplace_random_effects(res; flatten=true, include_constants=true)

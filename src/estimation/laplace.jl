@@ -4912,12 +4912,13 @@ function _fit_laplace_family(
         return obj_only(z, nothing)
     end
     function evaluate(sol, niter)
-        local fitted, warm_obj, held, converged   # not the variables of the enclosing function
+        local fitted, warm_obj, held, converged, reasons   # not the variables of the enclosing function
         fitted = resolve_fitted_parameters(layout, _θt_from_z(sol.u))
         # the objective the optimizer saw at θ̂, before the probes below move the warm state
         warm_obj = mb === nothing && wall_ref[] !== nothing ? obj_only(sol.u, nothing) : NaN
         # Runs before the cold re-solve below, which discards the probe's warm EB state.
         held = _HeldLogs()   # a round that a restart replaces does not warn
+        reasons = String[]   # why `converged` is false (#646), kept with the round
         converged = Logging.with_logger(held) do
             c = sol.retcode == SciMLBase.ReturnCode.Success
             wall_ref[] === nothing || (
@@ -4925,13 +4926,18 @@ function _fit_laplace_family(
                     c, string(nameof(typeof(method))), dm, opt_use; niter = niter,
                     f = mb === nothing ? obj_z : nothing, g = grad_z, z = sol.u,
                     lb = use_bounds ? lb_z : nothing, ub = use_bounds ? ub_z : nothing,
-                    θt_start = θ0_free_t, θt_hat = fitted.transformed, stalled = _ls_stalled(sol)
+                    θt_start = θ0_free_t, θt_hat = fitted.transformed, stalled = _ls_stalled(sol),
+                    reasons = reasons
                 )
             )
             _foce_of(hmode) && wall_ref[] !== nothing && _warn_foce_flat(grad_z, z0, sol.u, θ0_free_t)
             c
         end
-        return (; sol, niter, fitted, converged, warm_obj, held, final_obj = cold_obj!(sol.u))
+        converged || sol.retcode == SciMLBase.ReturnCode.Success || pushfirst!(
+            reasons, "optimizer return code $(sol.retcode)" *
+                (_ls_stalled(sol) ? " (the line search found no step)" : "")
+        )
+        return (; sol, niter, fitted, converged, warm_obj, held, reasons, final_obj = cold_obj!(sol.u))
     end
     # FOCEI/FOCE only: the exact-Hessian objective falls without bound towards singular
     # modes, so a lower value there is no evidence of a better fit.
@@ -4943,13 +4949,16 @@ function _fit_laplace_family(
     end
     # the modes at the kept estimate again, and the objective at them
     restore(r, niter) = merge(r, (; niter, final_obj = cold_obj!(r.sol.u)))
-    (; sol, niter, fitted, converged, warm_obj, final_obj, held) =
+    (; sol, niter, fitted, converged, warm_obj, final_obj, held, reasons) =
         _stale_mode_rounds(evaluate, resolve, stale, restore, sol, niter)
     _release_logs(held)
+    unconverged(r) = (push!(reasons, r); converged = false)
 
     # No feasible point was ever reached, so `sol.objective` is the infeasibility wall
     # and not a fit; the flat wall otherwise lets the optimizer report success (#247).
     infeasible_fit = wall_ref[] === nothing
+    infeasible_fit && push!(reasons, "the objective was infeasible at every parameter tried")
+    infeasible_fit || isfinite(final_obj) || push!(reasons, "the objective is not finite at the estimate")
     # laplace_power.jl expands at a mean; the empirical Bayes estimates are modes.
     if any(!isnothing, ebe_cache.power)
         fill!(ebe_cache.bstar_cache.has_bstar, false)
@@ -4972,7 +4981,7 @@ function _fit_laplace_family(
     infeasible_fit || !_edge_postfit(
         ebe_cache, dm, batch_infos, fitted.untransformed, const_cache, ll_cache,
         inner_opts.grad_tol, string(nameof(typeof(method)))
-    ) || (converged = false)
+    ) || unconverged("an empirical Bayes mode lies on a support edge where the one-sided approximation does not apply")
     # Modes near an edge where the density is a power with exponent near 0 (#609).
     infeasible_fit || _warn_edge_power(
         ebe_cache, dm, batch_infos, fitted.untransformed, const_cache, ll_cache, hmode,
@@ -4983,15 +4992,15 @@ function _fit_laplace_family(
     infeasible_fit || !_re_kink_postfit(
         string(nameof(typeof(method))), dm, batch_infos, fitted.untransformed,
         ebe_cache.bstar_cache.b_star, const_cache, ll_cache; ghq = false
-    ) || (converged = false)
+    ) || unconverged("an empirical Bayes mode lies at a kink of a random-effect density")
     _warn_warm_cold_gap(
         warm_obj, final_obj, dm, string(nameof(typeof(method))); noise = gap_noise
-    ) && (converged = false)
+    ) && unconverged("the objective differs between the empirical Bayes modes tracked during the fit and those solved afresh at the estimate")
     # FOCEI/FOCE: the Fisher curvature has no singular surface
     hmode isa _ExactHess && !infeasible_fit && isfinite(final_obj) && _warn_singular_modes(
         ebe_cache, dm, batch_infos, fitted.untransformed, const_cache, ll_cache,
         string(nameof(typeof(method)))
-    ) && (converged = false)
+    ) && unconverged("an empirical Bayes mode is near a point where it splits (-H close to singular)")
     summary = FitSummary(
         final_obj,
         !infeasible_fit && converged,
@@ -5013,7 +5022,7 @@ function _fit_laplace_family(
             _natural_from_chart(batch_infos[bi], eb_modes[bi]) for bi in eachindex(batch_infos)
         ]
     )
-    result = FrequentistREResult(sol, final_obj, niter, raw, NamedTuple(), eb_modes)
+    result = FrequentistREResult(sol, final_obj, niter, raw, (; not_converged = reasons), eb_modes)
     return FitResult(
         method, result, summary, diagnostics,
         store_data_model ? dm : nothing, args,

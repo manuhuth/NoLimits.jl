@@ -988,6 +988,12 @@ This release changes the plotting API without deprecation paths:
   the objective was reported as infinite: the Laplace fit of the left-censored viral-load
   tutorial stayed at its starting values with objective `1e10`. Steps where the negative
   Hessian is positive definite are unchanged. Block-arrow batches keep the diagonal shift.
+- `Laplace`, `FOCEI` and FOCE fits store why `get_converged` is `false` (#646):
+  `get_notes(res).not_converged` is a vector of strings, one per reason (optimizer return
+  code, post-fit descent probe, parameter checks, empirical Bayes modes on a support edge
+  or at a kink, the tracked/fresh mode gap, modes that split, a non-finite or infeasible
+  objective), and is empty for a converged fit. `get_notes` of these fits returned an
+  empty `NamedTuple` before. Estimates, flags and warnings are unchanged.
 
 ## v0.3.0
 
