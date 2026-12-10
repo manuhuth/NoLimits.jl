@@ -90,6 +90,12 @@ This release changes the plotting API without deprecation paths:
   unchanged. The value shown and stored in `obsLL_hist` is now evaluated at the state of
   the first chain; it differs from the value before in iterations in which the scale or
   centering step moved the random effects.
+- Default change: `SAEM` runs up to `maxiters = 600` iterations instead of 300 (#637).
+  `t0` and `anneal_iters` stay `maxiters ÷ 2`, so the stabilization phase has 300
+  iterations instead of 150. The convergence check runs in iterations 307, 331, 356, 406
+  and 506 (before 157, 181 and 206), and the earliest early stop is at iteration 382
+  (before 232). A fit that does not stop early takes about twice as long. Seeded `SAEM`
+  results change; `SAEM(maxiters = 300)` gives the schedule from before.
 - `RealLiePSDMatrix` with `fix_eigenvalues`: when two or more fixed eigenvalues of one block
   are equal (log-eigenvalues within `sqrt(eps())`, which are then set to one value), the
   rotation coefficients between these dimensions are no longer free parameters (#630).

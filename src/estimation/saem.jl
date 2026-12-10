@@ -568,11 +568,11 @@ that `Laplace`/`FOCEI`/`GHQuadrature` maximize.
   pruning would reduce the active count below this floor, the most-recent snapshots are
   kept unconditionally regardless of their weight.
 - `t0`: burn-in iterations before stochastic approximation averaging begins. Defaults to
-  `maxiters ÷ 2` (150 with the default `maxiters=300`). An explicit `t0` that leaves no
+  `maxiters ÷ 2` (300 with the default `maxiters=600`). An explicit `t0` that leaves no
   decreasing-step phase (`t0 >= maxiters - sa_burnin_iters - 1` under `:robbins_monro`)
   gives a warning.
 - `kappa::Float64 = 0.65`: step-size decay exponent for the Robbins-Monro schedule.
-- `maxiters::Int = 300`: maximum number of SAEM iterations.
+- `maxiters::Int = 600`: maximum number of SAEM iterations.
 - `sa_schedule = :robbins_monro`: step-size schedule, `:robbins_monro`, `:two_phase` or
   `:custom`. `sa_burnin_iters::Int = 6` iterations with γ = 0 (no SA update, no M-step) come
   first in every built-in schedule.
@@ -602,8 +602,8 @@ that `Laplace`/`FOCEI`/`GHQuadrature` maximize.
   drift tests must pass before the fit stops early. A fit also stops early when a check of
   the likelihood score at the mean of the last `h = convergence_window ÷ 2` iterates puts them
   close to the maximum, and with them the mean of the iterates `3h` iterations earlier; it runs
-  at the end of stabilization and `h`, `2h`, `4h`, ... iterations later (iterations 157, 181
-  and 206 by default). A terminal phase follows, up to `convergence_window` more iterations after
+  at the end of stabilization and `h`, `2h`, `4h`, ... iterations later (iterations 307, 331,
+  356, 406 and 506 by default). A terminal phase follows, up to `convergence_window` more iterations after
   the drift tests and `convergence_window + h` after the check (fewer if `maxiters` is reached),
   with step size `γ_j = 1/j`, where `j` starts at `⌈1/γ⌉` for the `γ` of the iteration at which
   the tests passed. The fit returns the last iterate.
@@ -613,7 +613,7 @@ that `Laplace`/`FOCEI`/`GHQuadrature` maximize.
   phase 1 for `:two_phase`) outside any active SA-anneal clamp and, with `anneal_to_fixed`,
   after `anneal_iters`. The check can first pass in the first such iteration and the drift
   tests after `convergence_window + consecutive_params - 1`; the terminal phase follows (the
-  earliest stop is at iteration 232 by default).
+  earliest stop is at iteration 382 by default).
 - `suffstats`: custom sufficient statistics function, or `nothing` to use the built-in. It
   receives the `DataModel` and must apply `get_weights(dm)` itself; it cannot be combined
   with `likelihood_weights` (nor can `q_from_stats` or `mstep_closed_form`). With
@@ -709,9 +709,9 @@ that `Laplace`/`FOCEI`/`GHQuadrature` maximize.
     step of each kept), so a Turing sampler is set up once per batch and chain. This
     resembles nlmixr2's `covMethod = "sa"` without claiming identical numerics. The phase is decoupled from the cooling schedule: averaging with
     the step sizes γ_k of the parameter updates would leave an effective sample size of
-    about 16 iterations at `maxiters = 300` under the default schedule, and about 76 or 51
-    at the earliest early stop by the score check (iteration 232) or the drift tests
-    (iteration 259), too few for the score cross-products.
+    about 22 iterations at `maxiters = 600` under the default schedule, and about 76 or 51
+    at the earliest early stop by the score check (iteration 382) or the drift tests
+    (iteration 409), too few for the score cross-products.
   - `:online`: equal-weight averaging over the decreasing-step iterations of the fit itself,
     at no extra cost (resembles nlmixr2's `covMethod = "fim"`). With fewer than 20 such
     iterations no information is stored and `compute_uq` falls back to the marginal Hessian
@@ -761,7 +761,7 @@ function SAEM(;
         q_store_max::Int = 50,
         q_store_epsilon::Real = 1.0e-10,
         q_store_min::Int = 0,
-        maxiters = 300,
+        maxiters = 600,
         t0 = nothing,
         kappa = 0.65,
         rtol_theta = 1.0e-3,
@@ -6226,7 +6226,7 @@ function _fit_model(
         end
         if passed
             converged = true
-            # A test can pass while γ is still large (0.5-0.75 by default), where the
+            # A test can pass while γ is still large (0.5-0.9 by default), where the
             # iterate carries about twice the Monte Carlo error of the full schedule: finish
             # with γ_j = 1/j (j from ⌈1/γ⌉, so the step does not grow) for up to
             # `convergence_window` iterations.
