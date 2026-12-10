@@ -4,7 +4,7 @@ Overview
   method                                   : mcmc
   inference                                : bayesian
   scale                                    : natural
-  objective                                : 165.1244
+  objective                                : 165.2343
   converged                                : not tracked
   iterations                               : not tracked
   free parameters shown (reported / total) : 5 / 5
@@ -12,11 +12,11 @@ Overview
 Parameter estimates
   parameter      Estimate
   -----------------------
-  phi1            31.2502
-  log_vmax         5.0325
-  phi3           639.4835
-  omega            0.1787
-  sigma            0.1189
+  phi1            31.2078
+  log_vmax         5.0319
+  phi3           639.4406
+  omega            0.1788
+  sigma            0.1185
 
 Outcome data coverage
   outcome             n_obs   n_missing          unit
@@ -27,7 +27,7 @@ Outcome data coverage
 Posterior random effects summary (chain medians across draws)
   random effect       n          mean            sd           q25        median           q75
   ---------------------------------------------------------------------------
-  vmax_i              5      155.2746       24.8877      134.0603      147.2592      182.1548
+  vmax_i              5      155.6806       24.7507      134.7549      148.0010      182.6731
 
 Notes
   note 1 : Log-likelihood unavailable: get_loglikelihood is not defined for sampling-based fits (MCMC/VI): they return a posterior, not a point estimate with a maximized likelihood. Evaluate loglikelihood(dm, θ, η) at chosen parameter values instead.

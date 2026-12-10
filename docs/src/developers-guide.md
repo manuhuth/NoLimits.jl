@@ -131,12 +131,15 @@ julia --project=docs docs/make.jl
 julia --project=docs -e 'using LiveServer; LiveServer.serve(dir="docs/build/1")'
 ```
 
-Tutorials are **precomputed offline** rather than executed during the build: the scripts in
-`docs/scripts/` (notably `precompute_tutorials.jl`) run the expensive fits once and inject
-their text output and figures into the tutorial pages via `<!-- injected:... -->` markers and
-the `docs/src/tutorials/figures/` directory. This keeps the Documenter build fast and
-deterministic. When changing a tutorial's code, re-run the relevant precompute script so the
-injected outputs stay in sync. New entries in the bibliography go in `docs/src/references.bib`
+Tutorials are **precomputed offline** rather than executed during the build:
+`docs/scripts/make_tutorial_assets.jl` runs the code of each tutorial once and writes its
+printed outputs as `.txt` files and its figures as `.png` files to
+`docs/src/tutorials/figures/<key>/` (the quickstart's to `docs/src/figures/qs/`). The pages reference the figures directly; the text
+outputs are copied into the output blocks of the pages by hand. This keeps the Documenter
+build fast and deterministic. When changing a tutorial's code, change the matching function
+in the script as well, re-run it for that tutorial
+(`julia --project=docs docs/scripts/make_tutorial_assets.jl t6`; the keys are listed in
+`TUTORIALS` at the end of the script) and copy the new outputs into the page. New entries in the bibliography go in `docs/src/references.bib`
 and are cited inline with the `[key](@cite)` syntax.
 
 ## Release Process

@@ -155,7 +155,10 @@ effects: no inner mode finding or Hessian per objective evaluation, unlike Lapla
   `g_abstol` / `reltol` test decides the refinement's convergence. Its line search starts
   from a step of at most 30 (largest coordinate change on the transformed scale, the step
   cap of the default optimizer) and tries at most 12 step sizes; when none of them decreases
-  the objective, the finish stops and the refinement counts as not converged. When a larger
+  the objective, the finish stops (`get_notes(res).refine_stalled`) and, with a gradient-based
+  optimizer other than an Optimisers.jl rule, the post-fit check
+  (the objective does not decrease along any coordinate or the negative gradient) decides
+  convergence. When a larger
   standard deviation of a Normal/LogNormal random effect lowers the objective (10x steps), the
   refinement restarts from there: the gradient in log scale vanishes near zero variance, so
   a fit from a tiny start could otherwise stop at a collapsed variance (the restart has its
@@ -960,23 +963,23 @@ end
 # gradients each, took 33 of 50 s of the fit). Converged when |g|∞ ≤ gtol on the free
 # coordinates, or when the predicted or the achieved decrease of a Newton step is at most
 # rtol max(|f|, 1).
-# Returns (f(x), converged, iterations).
+# Returns (f(x), converged, iterations, stalled); stalled: no step size decreased f.
 function _vem_newton_finish!(
         f, grad!, x::Vector{Float64}, lb, ub, nmax::Int, gtol::Float64, rtol::Float64
     )
     p = length(x)
     fx = f(x)
-    isfinite(fx) || return fx, false, 0
+    isfinite(fx) || return fx, false, 0, false
     g, gp = zeros(p), zeros(p)
     # curvature of the last step: free set, eigen decomposition, clipped eigenvalues
     E, λ, free_E = nothing, Float64[], Int[]
     gmax_prev, keep = Inf, false
     for it in 1:nmax
         grad!(g, x)
-        all(isfinite, g) || return fx, false, it - 1
+        all(isfinite, g) || return fx, false, it - 1, false
         free = findall(j -> !((x[j] <= lb[j] && g[j] > 0) || (x[j] >= ub[j] && g[j] < 0)), 1:p)
         gmax = maximum(j -> abs(g[j]), free; init = 0.0)
-        gmax <= gtol && return fx, true, it - 1
+        gmax <= gtol && return fx, true, it - 1, false
         reused = keep && free == free_E && gmax <= gmax_prev / 4
         if !reused
             H = zeros(length(free), length(free))
@@ -987,10 +990,10 @@ function _vem_newton_finish!(
                 grad!(gp, xj)
                 @views H[:, c] .= (gp[free] .- g[free]) ./ h
             end
-            all(isfinite, H) || return fx, false, it - 1
+            all(isfinite, H) || return fx, false, it - 1, false
             E = eigen(Symmetric((H .+ H') ./ 2))
             λmax = maximum(abs, E.values)
-            λmax > 0 || return fx, false, it - 1
+            λmax > 0 || return fx, false, it - 1, false
             λ = max.(E.values, 1.0e-8 * λmax)
             free_E = free
         end
@@ -1010,21 +1013,22 @@ function _vem_newton_finish!(
             isfinite(fn) && fn <= fx - 1.0e-4 * α * pred && break
             # converged: backtracking along a step of predicted decrease ≤ tol only costs
             # evaluations (M19: near-singular curvature)
-            pred / 2 <= tol && return fx, true, it - 1
+            pred / 2 <= tol && return fx, true, it - 1, false
             α /= 2
         end
         if !(isfinite(fn) && fn <= fx - 1.0e-4 * α * pred)
             # a kept curvature failed: retry from x with a new one
             reused && (keep = false; gmax_prev = Inf; continue)
-            return fx, pred / 2 <= tol, it - 1
+            # line search failed: stalled, the post-fit probes decide convergence (#638)
+            return fx, pred / 2 <= tol, it - 1, pred / 2 > tol
         end
         keep = α == 1.0
         df = fx - fn
         x .= xn
         fx = fn
-        (pred / 2 <= tol || df <= tol) && return fx, true, it
+        (pred / 2 <= tol || df <= tol) && return fx, true, it, false
     end
-    return fx, false, nmax
+    return fx, false, nmax, false
 end
 
 function _vem_kappa_from(m::AbstractVector, Σ::AbstractMatrix, n::Int, family::Symbol)
@@ -1613,6 +1617,7 @@ function _fit_model(
     θ_hat_u = θu_of(xθ_hat)
     refine_iters = 0
     refine_ok = true
+    refine_stalled = false   # the Newton finish ended on a failed line search
     refine_retcode = nothing
     refined = false
     nll_joint = nothing   # refinement objective at the joint fit's θ
@@ -1712,12 +1717,13 @@ function _fit_model(
             local rsol = Optimization.solve(remake(rprob; u0 = xs), ropt; kw...)
             local its = _sol_iterations(rsol)
             local x = Vector{Float64}(rsol.u)
-            halted[] && return x, Inf, false, its, rsol.retcode
+            halted[] && return x, Inf, false, its, rsol.retcode, false
             local nmax = p <= 50 ? min(50, get(okw, :maxiters, 1000) - its) : 0
             local ok = rsol.retcode == SciMLBase.ReturnCode.Success
             local fx, nit
+            local stalled = false
             if nmax > 0
-                fx, ok, nit = _vem_newton_finish!(
+                fx, ok, nit, stalled = _vem_newton_finish!(
                     fr, (G, z) -> fgr!(nothing, G, z), x, lb, ub, nmax,
                     Float64(get(okw, :g_abstol, 1.0e-5)), rtol
                 )
@@ -1725,9 +1731,9 @@ function _fit_model(
             else
                 fx = fr(x)
             end
-            return x, fx, ok, its, rsol.retcode
+            return x, fx, ok, its, rsol.retcode, stalled
         end
-        xr, fθ, newton_ok, refine_iters, refine_retcode = refine_from(xθ0)
+        xr, fθ, newton_ok, refine_iters, refine_retcode, newton_stalled = refine_from(xθ0)
         # #430: the gradient in log sd vanishes as an RE sd goes to 0, so a fit from a tiny
         # start could end there although the marginal likelihood still decreases with the
         # variance (sd 5e-5, objective 70.27 vs 58.43). Probe 10x larger sds and restart
@@ -1752,10 +1758,10 @@ function _fit_model(
                 end
             end
             if xb !== xr
-                xe, fθe, oke, itse, rce = refine_from(xb)
+                xe, fθe, oke, itse, rce, ste = refine_from(xb)
                 refine_iters += itse
                 if isfinite(fθe) && fθe < fθ - tol
-                    xr, fθ, newton_ok, refine_retcode = xe, fθe, oke, rce
+                    xr, fθ, newton_ok, refine_retcode, newton_stalled = xe, fθe, oke, rce, ste
                 end
             end
             # #638: the joint fit can end with an RE variance collapsed (q and the prior of that
@@ -1795,6 +1801,7 @@ function _fit_model(
             xθ_hat = xr
             θ_hat_u = θu_of(xθ_hat)
             refine_ok = newton_ok
+            refine_stalled = newton_stalled
             refined = true
         end
     end
@@ -1902,10 +1909,10 @@ function _fit_model(
                 nb[keep[k]] == 1 &&
                     (qs[k] = (qs[k][1], qs[k][2], _vem_refine_nodes(1, 0, method.is_df, rng; nodes = rule_nodes[1])))
             end
-            xr2, fθ2, ok2, its2, rc2 = refine_from(xθ_hat)
+            xr2, fθ2, ok2, its2, rc2, st2 = refine_from(xθ_hat)
             refine_iters += its2
             if isfinite(fθ2)
-                xθ_hat, refine_ok, refine_retcode = xr2, ok2, rc2
+                xθ_hat, refine_ok, refine_retcode, refine_stalled = xr2, ok2, rc2, st2
                 θ_hat_u = θu_of(xθ_hat)
             end
         end
@@ -1931,7 +1938,8 @@ function _fit_model(
     quad_only = all(k -> nb[keep[k]] <= 3 && _vem_expectation_mode(method, nb[keep[k]]) === :quadrature, all_k)
     nll_ref = !quad_only ? nothing : do_refine ? nll_joint :
         is_rngs === nothing ? marg_nll(θ_hat_u, xθ_hat, false, nothing) : objective
-    if !_vem_elbo_plausible(obj_elbo, nll_ref)
+    elbo_ok = _vem_elbo_plausible(obj_elbo, nll_ref)
+    if !elbo_ok
         converged = false
         @warn "VEM: the joint fit ended at an objective (-ELBO) of $(obj_elbo)" * (nll_ref === nothing ? "" : ", against a marginal objective of $(nll_ref) at the same fixed effects") * ". The ELBO is a lower bound of the log marginal likelihood and must be finite, so the joint fit is not valid and the fit is marked as not converged. Try other start values or a different optimizer."
     end
@@ -1948,7 +1956,9 @@ function _fit_model(
         _postfit_converged(
             converged, string(nameof(typeof(method))), dm, ropt; niter = niter + refine_iters, f = f_chk,
             g = grad_of((G, z) -> fgr!(nothing, G, z)), z = xθ_hat,
-            lb = rbounds ? lb : nothing, ub = rbounds ? ub : nothing
+            lb = rbounds ? lb : nothing, ub = rbounds ? ub : nothing,
+            # a stalled finish is no failure by itself; a non-finite or invalid fit stays one
+            stalled = refine_stalled && isfinite(objective) && elbo_ok
         )
     else
         _postfit_converged(
@@ -2005,7 +2015,7 @@ function _fit_model(
         _compute_bstars(dm, θ_hat_u, constants_re, ll_caches, method.ebe, rng)[1] : nothing
     notes = (
         elbo = elbo, objective_kind = method.n_is > 0 ? :importance_sampling : :neg_elbo,
-        refine_iterations = refine_iters, family = family, n_nodes = [length(ξ.w) for ξ in ξs], variational_params = q_params,
+        refine_iterations = refine_iters, refine_stalled = refine_stalled, family = family, n_nodes = [length(ξ.w) for ξ in ξs], variational_params = q_params,
         variational_batches = keep, rule_check = rule_check,
     )
     raw = hasproperty(sol, :original) ? sol.original : sol

@@ -5,7 +5,8 @@ Overview
   inference                                : frequentist
   scale                                    : natural
   objective                                : -0.1041
-  iterations                               : 24
+  converged                                : true
+  iterations                               : 30
   free parameters shown (reported / total) : 4 / 4
 
 Parameter estimates

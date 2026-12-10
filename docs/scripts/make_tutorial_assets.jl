@@ -2,10 +2,9 @@
 # tutorials. Each tutorial function mirrors the corresponding markdown EXACTLY so
 # that the embedded assets match the code a reader would run.
 #
-# Usage (CairoMakie and AlgebraOfGraphics come from the docs env, NoLimits and the rest from the package
-# env, stacked via JULIA_LOAD_PATH):
-#   JULIA_LOAD_PATH="@:docs:@stdlib" julia --project=. docs/scripts/make_tutorial_assets.jl            # all
-#   JULIA_LOAD_PATH="@:docs:@stdlib" julia --project=. docs/scripts/make_tutorial_assets.jl t1 t2 t8   # selected
+# Usage from the repository root, in the docs environment:
+#   julia --project=docs docs/scripts/make_tutorial_assets.jl            # all
+#   julia --project=docs docs/scripts/make_tutorial_assets.jl t1 t2 t8   # selected
 #
 # Assets are written to docs/src/tutorials/figures/<slug>/.
 

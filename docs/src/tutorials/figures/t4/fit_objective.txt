@@ -1,1 +1,1 @@
-(objective = -787.3122350276342, n_params = 41)
+(objective = -773.5286792878054, n_params = 41)

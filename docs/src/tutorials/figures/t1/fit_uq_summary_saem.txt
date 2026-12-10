@@ -5,18 +5,18 @@ Overview
   source_method                            : saem
   inference                                : frequentist
   scale                                    : natural
-  objective                                : -157.2541
+  objective                                : -157.1466
   interval level                           : 0.9500
   free parameters shown (reported / total) : 5 / 5
 
 Parameter uncertainty summary
   parameter      Estimate    Std. Error      CI Lower      CI Upper
   -----------------------------------------------------------------
-  phi1            31.2187        1.6584       27.9682       34.4692
-  log_vmax         5.0344        0.0799        4.8778        5.1909
-  phi3           639.5655       15.1376      609.8964      669.2347
-  omega            0.1692        0.0646        0.0854        0.3350
-  sigma            0.1124        0.0147        0.0873        0.1447
+  phi1            31.2165        1.6659       27.9515       34.4816
+  log_vmax         5.0336        0.0793        4.8781        5.1891
+  phi3           639.4051       15.2054      609.6031      669.2071
+  omega            0.1679        0.0638        0.0850        0.3316
+  sigma            0.1129        0.0148        0.0876        0.1455
 
 Outcome data coverage
   outcome             n_obs   n_missing          unit
@@ -27,4 +27,4 @@ Outcome data coverage
 Empirical Bayes random effects summary (across RE levels)
   random effect       n          mean            sd           q25        median           q75
   ---------------------------------------------------------------------------
-  vmax_i              5      155.2890       24.9730      134.1054      147.4282      182.3129
+  vmax_i              5      155.2493       24.9151      134.1167      147.4079      182.2115

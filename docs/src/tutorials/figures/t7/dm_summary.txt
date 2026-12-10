@@ -46,7 +46,7 @@ Median sampling interval per individual
 Outcome descriptive statistics (observation rows)
   Variable       n          mean            sd           min           q25        median           q75           max
   ------------------------------------------------------------------------------------------------------------------
-  y            720       -0.4404        2.5771      -11.3821       -1.6518        0.1467        1.2184        7.2964
+  y            720       -0.2853        2.5895      -12.1861       -1.5643        0.2119        1.3733        6.9662
 
 Outcome coverage (observation rows)
   y : observed 720, missing 0, unit row

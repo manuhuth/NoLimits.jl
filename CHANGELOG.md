@@ -1102,12 +1102,30 @@ This release changes the plotting API without deprecation paths:
   objective carries the noise of a numerical ODE solution, the finite-difference curvature
   can give a step of several hundred along which the objective does not decrease at any
   length. Such line searches ran 35 to 40 objective evaluations, the first ones at
-  parameter values where the ODE solver is slow. The finish now stops there, and the
-  refinement counts as not converged, as it did when the line search failed. Smoke runs
+  parameter values where the ODE solver is slow. The finish now stops there and is
+  treated like a failed line search (see the entry on stalled finishes below). Smoke runs
   (seed 1, warm): 53.4 to 25.4 s and 96.4 to 79.1 s on two ODE models with unchanged
   estimates. This is a behaviour change without an option: a finish whose Newton step
   exceeds 30 or needs more than 12 step sizes ends earlier. In the smoke runs the accepted
   steps were at most 5.4 long and took at most 6 step sizes.
+- A `VEM` refinement whose damped Newton finish ends on a failed line search is no longer
+  marked as not converged for that reason alone (#638). Such a finish is recorded as stalled
+  (`get_notes(res).refine_stalled`), and with a gradient-based optimizer other than an
+  Optimisers.jl rule the post-fit check decides convergence: the fit is
+  converged when the objective does not decrease by more than the post-fit tolerance along
+  any coordinate or along the negative gradient. With the noise of a numerical ODE solution
+  the finish cannot meet its own tolerance, so these fits were reported as not converged at
+  an optimum. Behaviour change without an option: estimates and objectives are unchanged,
+  only `get_converged` of such fits can change from `false` to `true`. Fits with a
+  non-finite objective or an invalid joint fit stay not converged.
+
+### Documentation
+
+- The tutorial outputs are regenerated with the current package, and the docs
+  environment now contains every package that `docs/scripts/make_tutorial_assets.jl`
+  loads, so the command in its header works (#651). The SAEM example in the estimation
+  overview no longer passes `turing_kwargs`, which its default sampler `SaemixMH`
+  ignores.
 
 ### Bug fixes
 
