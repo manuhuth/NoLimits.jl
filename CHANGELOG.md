@@ -84,6 +84,12 @@ This release changes the plotting API without deprecation paths:
   An iteration with a draw at `g = 0` adds no statistic (the first such iteration uses the
   numeric M-step). Seeded `SAEM` and `MCEM` results of such models change within Monte
   Carlo error.
+- `SAEM` with the `SaemixMH` sampler: the likelihood pass for the progress value
+  (`progress`, `verbose` or `store_obsLL`) also provides the start of the next E-step for
+  the first chain, which saves one likelihood pass per iteration (#642). Estimates are
+  unchanged. The value shown and stored in `obsLL_hist` is now evaluated at the state of
+  the first chain; it differs from the value before in iterations in which the scale or
+  centering step moved the random effects.
 - `RealLiePSDMatrix` with `fix_eigenvalues`: when two or more fixed eigenvalues of one block
   are equal (log-eigenvalues within `sqrt(eps())`, which are then set to one value), the
   rotation coefficients between these dimensions are no longer free parameters (#630).

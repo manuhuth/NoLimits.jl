@@ -4446,6 +4446,8 @@ end
 
 # Observation log-likelihood E[log p(y|η,θ)] averaged over the ring buffer.
 # Used for progress display only — cheaper than recomputing Q (no RE prior term).
+# With `chain_states` the pass also syncs the SaemixMH state of chain 1 to θ on `dm_s`, so
+# the E-step at this θ starts without a pass of its own (#642).
 function _saem_obsLL(
         dm::DataModel,
         batch_infos::Vector{REBatchInfo},
@@ -4453,17 +4455,28 @@ function _saem_obsLL(
         const_cache::REConstantsCache,
         ll_cache,
         b_current::AbstractVector;
-        serialization::SciMLBase.EnsembleAlgorithm = EnsembleThreads()
+        serialization::SciMLBase.EnsembleAlgorithm = EnsembleThreads(),
+        chain_states = nothing,
+        dm_s::DataModel = chain_states === nothing ? dm : _sampling_dm(dm)
     )
     θ_re = _symmetrize_psd_params(θ, get_fixed(get_model(dm)))
+    θ_key = chain_states === nothing ? Float64[] :
+        copyto!(Vector{Float64}(undef, length(θ_re)), θ_re)
     parts = zeros(Float64, length(batch_infos))
     _saem_foreach_batch(dm, ll_cache, length(batch_infos), serialization) do bi, cache
         info = batch_infos[bi]
         b = b_current[bi]
+        st = chain_states === nothing ? nothing : chain_states[bi][1]
+        st isa _SaemixMHState &&
+            _saemixmh_sync_ll!(st, dm_s, info, θ_re, const_cache, cache, θ_key)
         acc = 0.0
-        for i in get_inds(info)
-            η_ind = _build_eta_ind(dm, i, info, b, const_cache, θ_re)
-            lli = _loglikelihood_individual(dm, i, θ_re, η_ind, cache)
+        for (pos, i) in enumerate(get_inds(info))
+            lli = if st isa _SaemixMHState
+                _lik_weight(dm.likelihood_weights, i, st.indiv_ll[pos])
+            else
+                η_ind = _build_eta_ind(dm, i, info, b, const_cache, θ_re)
+                _loglikelihood_individual(dm, i, θ_re, η_ind, cache)
+            end
             isfinite(lli) || continue
             acc += _ind_weight(dm, i) * lli
         end
@@ -5453,6 +5466,9 @@ function _fit_model(
         return collect(out)
     end
     mstep_curv = _SAEMMStepCurvature()
+    # The pass for the progress value also provides the start of the next E-step (chain 1).
+    sync_ll = method.saem.sampler isa SaemixMH && method.saem.warm_start &&
+        method.saem.update_schedule === :all
     for iter in 1:(method.saem.maxiters)
         γ = terminal_j > 0 ? 1.0 / terminal_j : _saem_gamma_schedule(iter, method.saem)
         sched_phase = terminal_j > 0 ? :terminal : _saem_schedule_phase(iter, method.saem)
@@ -6144,10 +6160,20 @@ function _fit_model(
             iter % method.saem.obsLL_every == 0
         need_obsLL = store_obsLL_now || display_obsLL_now
         if need_obsLL
+            θu_obs = θu_new
+            if sync_ll
+                # the θ of the next E-step (θu_new up to the rounding of the transform)
+                θt_next = ComponentArray(T0.(θ_const_t), axs_full)
+                for name in base_free_names
+                    setproperty!(θt_next, name, getproperty(θ_prev_new, name))
+                end
+                θu_obs = inv_transform(θt_next)
+            end
             obsLL_display = T0(
                 _saem_obsLL(
-                    dm, batch_infos, θu_new, const_cache, ll_cache, b_current;
-                    serialization = serialization
+                    dm, batch_infos, θu_obs, const_cache, ll_cache, b_current;
+                    serialization = serialization, dm_s = dm_s,
+                    chain_states = sync_ll ? last_chain_params : nothing
                 )
             )
         end

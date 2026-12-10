@@ -161,6 +161,11 @@ mutable struct _SaemixMHState
     in_block::Vector{Bool}          # per level: member of a block
     n_accept::Int
     n_total::Int
+    # (θ, b, data model) of the last `_saemixmh_sync_ll!`: the next E-step takes `indiv_ll`
+    # as it is when it starts there (#642)
+    ll_θ::Vector{Float64}
+    ll_b::Vector{Float64}
+    ll_dm::UInt
 end
 
 # True when a sampler chain state certifies that its current sample has a finite
@@ -439,8 +444,29 @@ function _saemixmh_init_state(
     return _SaemixMHState(
         b, similar(b), indiv_ll, level_plp, levels,
         domega2, [zeros(Int, size(m)) for m in domega2], Vector{Float64}(undef, max_group),
-        blocks, in_block, 0, 0
+        blocks, in_block, 0, 0, Float64[], Float64[], UInt(0)
     )
+end
+
+# Syncs `indiv_ll` to θ outside an E-step. `θ_key` holds the values of `θ_re` and may be
+# shared by the states of one pass.
+function _saemixmh_sync_ll!(
+        state::_SaemixMHState, dm::DataModel, batch_info::REBatchInfo, θ_re::ComponentArray,
+        const_cache::REConstantsCache, cache::_LLCache, θ_key::Vector{Float64}
+    )
+    _saemixmh_init_indiv_ll!(state.indiv_ll, dm, batch_info, θ_re, const_cache, cache, state.b)
+    state.ll_θ = θ_key
+    state.ll_b = copyto!(resize!(state.ll_b, length(state.b)), state.b)
+    state.ll_dm = objectid(dm)
+    return state
+end
+function _saemixmh_ll_synced(state::_SaemixMHState, dm::DataModel, θ_re)
+    (state.ll_dm == objectid(dm) && state.ll_b == state.b && length(state.ll_θ) == length(θ_re)) ||
+        return false
+    @inbounds for i in eachindex(state.ll_θ)
+        state.ll_θ[i] == θ_re[i] || return false
+    end
+    return true
 end
 
 # ---------------------------------------------------------------------------
@@ -994,9 +1020,11 @@ function _mcem_sample_batch(
         )
     end
 
-    # Re-sync indiv_ll and level_plp when θ has changed (e.g. M-step update).
-    # We check by recomputing — cheap compared to MCMC itself.
-    _saemixmh_init_indiv_ll!(state.indiv_ll, dm, info, θ_re, const_cache, cache, state.b)
+    # Re-sync indiv_ll and level_plp when θ has changed (e.g. M-step update), unless the
+    # caller already synced indiv_ll to this θ and b.
+    _saemixmh_ll_synced(state, dm, θ_re) ||
+        _saemixmh_init_indiv_ll!(state.indiv_ll, dm, info, θ_re, const_cache, cache, state.b)
+    state.ll_dm = UInt(0)   # a sync holds for one E-step
     _saemixmh_level_plp!(
         state.level_plp, state.levels, dm, θ_re, const_cache, cache,
         state.b; anneal_sds = anneal_sds
