@@ -108,13 +108,13 @@ first(df, 6)
 6×7 DataFrame
  Row │ ID     t        EVID   AMT      RATE     CMT     y
      │ Int64  Float64  Int64  Float64  Float64  String  Float64?
-─────┼──────────────────────────────────────────────────────────────────
+─────┼─────────────────────────────────────────────────────────────────
    1 │     1      0.0      1    100.0      0.0  depot   missing
-   2 │     1      0.5      0      0.0      0.0  depot        -0.303299
-   3 │     1      1.0      0      0.0      0.0  depot         0.0659873
-   4 │     1      2.0      0      0.0      0.0  depot         1.44196
-   5 │     1      3.0      0      0.0      0.0  depot         4.15758
-   6 │     1      4.0      0      0.0      0.0  depot         5.49227
+   2 │     1      0.5      0      0.0      0.0  depot        -0.275302
+   3 │     1      1.0      0      0.0      0.0  depot        -0.034484
+   4 │     1      2.0      0      0.0      0.0  depot         1.80407
+   5 │     1      3.0      0      0.0      0.0  depot         3.82706
+   6 │     1      4.0      0      0.0      0.0  depot         5.36582
 ```
 
 `summarize` lists the states and the compartment names available for `CMT` (excerpt):
@@ -140,7 +140,7 @@ NoLimits.get_params(res; scale = :untransformed)
 
 <!- injected:vs1-transit-params ->
 ```text
-ComponentVector{Float64}(ktr = 1.8056881538706897, ke = 0.19418178539688755, V = 10.139912052849871, ω = 0.3383084011460152, σ = 0.3069612949436432)
+ComponentVector{Float64}(ktr = 1.7145686315452464, ke = 0.2179667632643408, V = 9.453162677403544, ω = 0.32034762781855713, σ = 0.2535832760994878)
 ```
 
 ```julia
@@ -163,9 +163,9 @@ transit compartments to the same data. The table lists the final objective of ea
  Row │ NTR    objective
      │ Int64  Float64
 ─────┼──────────────────
-   1 │     2    60.2331
-   2 │     4    35.8924
-   3 │     8    44.9667
+   1 │     2    50.5898
+   2 │     4    23.5591
+   3 │     8    47.9198
 ```
 
 ## Part 2: A Latent Neural ODE
@@ -271,7 +271,7 @@ res_nn = fit_model(dm_nn, NoLimits.Laplace(; optim_kwargs = (maxiters = 300,)); 
 
 <!- injected:vs1-nn-obj ->
 ```text
-(objective = 20.96513733989882,)
+(objective = 21.241301954177,)
 ```
 
 ```julia

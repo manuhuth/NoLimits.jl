@@ -256,7 +256,7 @@ res_map = fit_model(dm, map_method; serialization=serialization, rng=Random.Xosh
 
 <!- injected:fe1-obj ->
 ```text
-(objective_mle = 158.39871272191724, objective_map = 168.53669404545346)
+(objective_mle = 158.3987127219172, objective_map = 168.53669404545346)
 ```
 
 These objectives are negative log-likelihood (MLE) and negative log-posterior (MAP); the extra prior terms make the MAP value not directly comparable to MLE's.
@@ -280,7 +280,7 @@ Overview
   scale                                    : natural
   objective                                : 158.3987
   converged                                : true
-  iterations                               : 102
+  iterations                               : 105
   free parameters shown (reported / total) : 4 / 4
 
 Parameter estimates
@@ -314,7 +314,7 @@ Extract the estimates on the natural (untransformed) scale and compare them side
 
 <!- injected:fe1-params ->
 ```text
-(mle = (a = 192.68759189826906, k = 0.0028285849351257523, t0 = 728.7563831203108, σ = 22.348047851254528), map = (a = 191.87573046250733, k = 0.002858879200967548, t0 = 724.0263172571188, σ = 22.184112442620258))
+(mle = (a = 192.68759194194428, k = 0.002828584933884252, t0 = 728.7563832989624, σ = 22.34804785915839), map = (a = 191.87573027506764, k = 0.002858879200736281, t0 = 724.026316923581, σ = 22.184112340583116))
 ```
 
 With only 35 observations the priors pull the MAP estimates noticeably, most so for weakly-constrained parameters like the asymptote `a` (few trees have neared their maximum size): MLE leaves it at the pure likelihood optimum, MAP shrinks it toward the prior mean. The gap closes as data accumulate, so a large MLE–MAP discrepancy flags a parameter the data alone cannot pin down.

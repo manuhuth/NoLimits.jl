@@ -5,16 +5,16 @@ Overview
   source_method                            : laplace
   inference                                : frequentist
   scale                                    : natural
-  objective                                : 745.3179
+  objective                                : 744.6566
   interval level                           : 0.9500
   free parameters shown (reported / total) : 3 / 3
 
 Parameter uncertainty summary
   parameter      Estimate    Std. Error      CI Lower      CI Upper
   -----------------------------------------------------------------
-  mu1              0.8429        0.0807        0.6848        1.0011
-  mu2             -0.4989        0.0517       -0.6002       -0.3976
-  s                0.4052        0.0126        0.3813        0.4306
+  mu1              0.8520        0.0785        0.6983        1.0058
+  mu2             -0.4933        0.0503       -0.5918       -0.3948
+  s                0.3976        0.0124        0.3740        0.4227
 
 Outcome data coverage
   outcome       n_obs   n_missing          unit
@@ -25,5 +25,5 @@ Outcome data coverage
 Empirical Bayes random effects summary (across RE levels)
   random effect  component       n          mean            sd           q25        median           q75
   --------------------------------------------------------------------------------------------------
-  D              D_1           120        0.8304        0.8615        0.2754        0.9566        1.3791
-  D              D_2           120       -0.5099        0.5560       -0.9103       -0.4449       -0.1349
+  D              D_1           120        0.8671        0.8345        0.3772        0.8883        1.3652
+  D              D_2           120       -0.4624        0.5887       -0.8202       -0.4306       -0.0648

@@ -6,7 +6,7 @@ Overview
   scale                                    : natural
   objective                                : 311.7043
   converged                                : true
-  iterations                               : 21
+  iterations                               : 19
   free parameters shown (reported / total) : 4 / 4
 
 Parameter estimates

@@ -1,1 +1,1 @@
-(objective_mle = 158.39871272191724, objective_map = 168.53669404545346)
+(objective_mle = 158.3987127219172, objective_map = 168.53669404545346)

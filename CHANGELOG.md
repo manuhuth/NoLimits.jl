@@ -1114,6 +1114,14 @@ This release changes the plotting API without deprecation paths:
   only `get_converged` of such fits can change from `false` to `true`. Fits with a
   non-finite objective or an invalid joint fit stay not converged.
 
+### Documentation
+
+- The tutorial outputs are regenerated with the current package, and the docs
+  environment now contains every package that `docs/scripts/make_tutorial_assets.jl`
+  loads, so the command in its header works (#651). The SAEM example in the estimation
+  overview no longer passes `turing_kwargs`, which its default sampler `SaemixMH`
+  ignores.
+
 ## v0.3.0
 
 ### Breaking

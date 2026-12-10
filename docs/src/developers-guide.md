@@ -134,7 +134,7 @@ julia --project=docs -e 'using LiveServer; LiveServer.serve(dir="docs/build/1")'
 Tutorials are **precomputed offline** rather than executed during the build:
 `docs/scripts/make_tutorial_assets.jl` runs the code of each tutorial once and writes its
 printed outputs as `.txt` files and its figures as `.png` files to
-`docs/src/tutorials/figures/<key>/`. The pages reference the figures directly; the text
+`docs/src/tutorials/figures/<key>/` (the quickstart's to `docs/src/figures/qs/`). The pages reference the figures directly; the text
 outputs are copied into the output blocks of the pages by hand. This keeps the Documenter
 build fast and deterministic. When changing a tutorial's code, change the matching function
 in the script as well, re-run it for that tutorial
