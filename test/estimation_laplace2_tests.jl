@@ -349,6 +349,19 @@ end
         @test q1(x0) ≈ sum(first, rb) rtol = 1.0e-10
         @test ForwardDiff.gradient(q1, x0) ≈ collect(sum(last, rb)) rtol = 1.0e-6
     end
+
+    # #670: both estimates are where the mode of one individual moves onto or off a zero
+    # residual, so the gradient of the objective jumps there in `a` (not in `s` and `ω`). Wald
+    # names it with either Hessian backend; their standard errors of `a` differ by a factor of 8
+    for (m, hbs) in ((NoLimits.Laplace(), (:auto,)), (NoLimits.GHQuadrature(level = 3), (:forwarddiff, :fd_gradient)))
+        res = fit_model(dm, m; constants = (; k = 2.0))
+        for hb in hbs
+            uq = @test_logs (:warn, r"gradient of the objective jumps at the estimate in parameter\(s\) a,") match_mode = :any NoLimits.compute_uq(
+                res; hessian_backend = hb
+            )
+            @test NoLimits.get_uq_diagnostics(uq).at_kink == [:a]
+        end
+    end
 end
 
 # Two random effects: the mode of an individual lies on one or two kinks.
