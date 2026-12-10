@@ -344,6 +344,13 @@ end
             # a restart that does not end lower: the round it began from, with its iterations
             @test rounds([5.0, 4.0, 4.0], [true, true, true]) == (2, 30, [:restart, :restart, :restore])
             @test rounds([5.0, 4.0, 3.0, 2.0, 1.0], fill(true, 5)) == (4, 40, fill(:restart, 3))
+            # #646: a tracked mode with the higher log f replaces the cold one as the start
+            bs = [[0.4], [0.1], [0.3], Float64[]]
+            trk = [[-1.2], [0.2], nothing, Float64[]]
+            lfs(bi, b) = bi == 1 ? (b[1] < 0 ? -1.0 : -6.9) : -abs(b[1])
+            @test NoLimits._keep_better_modes!(bs, trk, lfs, lc -> 1.0e-3)
+            @test bs == [[-1.2], [0.1], [0.3], Float64[]]
+            @test !NoLimits._keep_better_modes!(bs, trk, lfs, lc -> 1.0e-3)
             # Laplace (#639): a lower restart with a mode that splits is dropped as well
             @test rounds([5.0, 4.0, 3.0], [true, true, false], r -> r.sol != 3) ==
                 (2, 30, [:restart, :restart, :restore])

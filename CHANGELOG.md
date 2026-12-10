@@ -1004,6 +1004,13 @@ This release changes the plotting API without deprecation paths:
   change without an option: such fits ended before with the warning about tracked modes
   and `converged = false`; fits without a gap are unchanged. Not with `warm_starts` or
   mini-batching.
+- `Laplace`, `FOCEI` and FOCE: the post-fit solve of the empirical Bayes modes from the
+  default start can end at a local mode of an individual's log-joint. Where the mode the
+  optimizer tracked has the higher log-joint at the estimate, the solve is repeated from
+  that mode (#646). Behaviour change without an option: the fixed-effect estimates are the
+  same, the empirical Bayes modes of the affected individuals and the reported objective
+  change (the objective is lower), and the fit is no longer flagged when this was the only
+  source of the tracked/fresh gap.
 - FOCE (`FOCEI(interaction = false)`) is faster (#641): the outcome distributions with the
   dispersion parameters at the random-effects prior mean were collected in a boxed vector
   and narrowed again on every evaluation of the log-joint. They are now built by a typed map

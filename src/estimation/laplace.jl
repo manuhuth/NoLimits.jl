@@ -4484,6 +4484,22 @@ const _STALE_MODE_RESTARTS = 3
 _stale_modes(warm, cold, dm::DataModel; noise = 0.0) =
     isfinite(warm) && isfinite(cold) && warm - cold > _warm_cold_tol(cold, dm, noise)
 
+# The cold solve can end at a local mode of log f (#646). A batch whose tracked mode has the
+# higher log f, by more than `tol(log f)`, gets it back as the start of the next solve.
+# `tracked[bi] === nothing`: no tracked mode. Returns whether any batch did.
+function _keep_better_modes!(b_star, tracked, logf, tol)
+    kept = false
+    for bi in eachindex(b_star)
+        bt = tracked[bi]
+        (bt === nothing || isempty(bt) || length(bt) != length(b_star[bi])) && continue
+        lc, lt = logf(bi, b_star[bi]), logf(bi, bt)
+        (isfinite(lc) && isfinite(lt) && lt - lc > tol(lc)) || continue
+        copyto!(b_star[bi], bt)
+        kept = true
+    end
+    return kept
+end
+
 # The outer solve in rounds: while the tracked modes are stale, solve again from the cold
 # ones; a restart that does not end lower, or is not `usable`, is dropped for the round it
 # began from.
@@ -4912,10 +4928,24 @@ function _fit_laplace_family(
     end
     gap_noise = n_batches * Float64(inner_opts.grad_tol)^2
     function cold_obj!(z)
+        bsc = ebe_cache.bstar_cache
+        tracked = [bsc.has_bstar[bi] ? copy(bsc.b_star[bi]) : nothing for bi in eachindex(bsc.b_star)]
         invalidate!()
-        fill!(ebe_cache.bstar_cache.has_bstar, false)
+        fill!(bsc.has_bstar, false)
         ebe_cache.warm = nothing   # AcceptedWarmStarts: the final solve is cold too
-        return obj_only(z, nothing)
+        o = obj_only(z, nothing)
+        (isfinite(o) && all(isnothing, ebe_cache.power)) || return o
+        # The mode is the maximizer of log f: where the cold solve ended below the mode the
+        # optimizer tracked, solve again from that one (#646).
+        θu = resolve_fitted_parameters(layout, _θt_from_z(z)).untransformed
+        llc = ll_cache isa AbstractVector ? first(ll_cache) : ll_cache
+        lf(bi, b) = _laplace_logf_batch(dm, batch_infos[bi], θu, b, const_cache, llc)
+        if _keep_better_modes!(bsc.b_star, tracked, lf, lc -> _warm_cold_tol(lc, dm, 0.0))
+            foreach(empty!, bsc.pred_θ)   # start from these modes, not from an extrapolated one
+            invalidate!()
+            o = obj_only(z, nothing)
+        end
+        return o
     end
     function evaluate(sol, niter)
         local fitted, warm_obj, held, converged, reasons   # not the variables of the enclosing function
