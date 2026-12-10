@@ -1472,8 +1472,10 @@ end
 
 Inner-EBE optimizer for [`Laplace`](@ref), [`FOCEI`](@ref) and [`GHQuadrature`](@ref)
 (and the `ebe_optimizer` options): a damped Newton ascent on the batch log-joint, built
-on the same AD gradient/Hessian and adaptive-jitter Cholesky machinery the
-Laplace approximation already uses.
+on the same AD gradient/Hessian the Laplace approximation already uses. Where `-H` is
+not positive definite the step takes the absolute eigenvalues of `-H` in the coordinates
+scaled by its diagonal, so it does not depend on the units of the random effects
+(block-arrow batches: a diagonal shift of `-H`).
 
 It is the default inner optimizer of `Laplace` and `GHQuadrature`
 (`NewtonInner(x_abstol = 1e-10)`); FOCEI defaults to its Gauss-Newton variant
@@ -1558,9 +1560,24 @@ struct _NewtonSol{U, H}
 end
 _NewtonSol(u, logf, g_norm, converged) = _NewtonSol(u, logf, g_norm, converged, nothing)
 
+# Newton direction Δ = M⁻¹ g, M = -H when that is positive definite. Otherwise the
+# eigenvalues of -H are replaced by their absolute values in the coordinates scaled by
+# |diag(-H)|, so the step does not depend on the units of the random effects: a shift λI in
+# raw coordinates leaves no step along a direction of small curvature (#650).
+function _newton_direction(H::AbstractMatrix, g::AbstractVector)
+    Hneg = Symmetric(-H)
+    chol = cholesky(Hneg, check = false)
+    chol.info == 0 && return chol \ g
+    all(isfinite, Hneg) || return nothing
+    d = [(a = abs(Hneg[i, i]); a > 0 ? inv(sqrt(a)) : one(a)) for i in axes(Hneg, 1)]
+    E = eigen(Symmetric(d .* Hneg .* d'))
+    λ = abs.(E.values)
+    λ .= max.(λ, 1.0e-6 * max(maximum(λ), floatmin(eltype(λ))))
+    return d .* (E.vectors * ((E.vectors' * (d .* g)) ./ λ))
+end
+
 # Damped Newton ascent on b ↦ logf(b) at fixed (Float64) θ. Direction
-# Δ = (-H + λI)⁻¹ g via the adaptive-jitter Cholesky (λ escalation doubles as
-# Levenberg-style globalization away from the mode), Armijo backtracking on
+# Δ from `_newton_direction`, Armijo backtracking on
 # logf. Returns a `_NewtonSol`; `converged=false` signals the caller to fall
 # back to the default quasi-Newton path.
 function _newton_inner_solve(
@@ -1621,13 +1638,8 @@ function _newton_inner_loop(
                 ctx = "newton_inner", tctx = tctx
             )
         )
-        chol, _ = _laplace_cholesky_negH(
-            H; jitter = 1.0e-6, max_tries = 8, growth = 10.0,
-            adaptive = true, scale_factor = 1.0e-6
-        )
-        (chol === nothing || chol.info != 0) &&
-            return _NewtonSol(b, Float64(fval), gn, false)
-        Δ = chol \ g
+        Δ = _newton_direction(H, g)
+        Δ === nothing && return _NewtonSol(b, Float64(fval), gn, false)
         slope = dot(g, Δ)
         (isfinite(slope) && slope > 0) || return _NewtonSol(b, Float64(fval), gn, false)
         α = 1.0
@@ -1708,12 +1720,8 @@ function _newton_exact_loop(
         gn = maximum(abs, g)
         isfinite(gn) || return _NewtonSol(b, fval, Inf, false)
         gn <= newton.g_abstol && return _NewtonSol(b, fval, gn, true, copy(H))
-        chol, _ = _laplace_cholesky_negH(
-            H; jitter = 1.0e-6, max_tries = 8, growth = 10.0,
-            adaptive = true, scale_factor = 1.0e-6
-        )
-        (chol === nothing || chol.info != 0) && return _NewtonSol(b, fval, gn, false)
-        Δ = chol \ g
+        Δ = _newton_direction(H, g)
+        Δ === nothing && return _NewtonSol(b, fval, gn, false)
         slope = dot(g, Δ)
         (isfinite(slope) && slope > 0) || return _NewtonSol(b, fval, gn, false)
         α = 1.0

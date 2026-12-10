@@ -979,6 +979,15 @@ This release changes the plotting API without deprecation paths:
 - The `VEM` docstring states when a fit depends on the seed (#644): with at most 3 random
   effects per batch and default options the estimates and the objective are the same for
   every `rng`.
+- `NewtonInner` (the default inner solver of `Laplace`, `FOCEI` and `GHQuadrature`): where
+  the negative Hessian of the log-joint is not positive definite, the Newton step now takes
+  its absolute eigenvalues in the coordinates scaled by its diagonal, instead of a multiple
+  of the identity added in raw coordinates (#650). With random effects of very different
+  magnitudes (for example `LogNormal` effects near 2e4 and 5e-3) the shifted step did not
+  move along the directions of small curvature, the solve stopped away from the mode, and
+  the objective was reported as infinite: the Laplace fit of the left-censored viral-load
+  tutorial stayed at its starting values with objective `1e10`. Steps where the negative
+  Hessian is positive definite are unchanged. Block-arrow batches keep the diagonal shift.
 
 ## v0.3.0
 

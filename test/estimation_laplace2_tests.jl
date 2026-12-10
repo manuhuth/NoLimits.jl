@@ -1056,6 +1056,24 @@ end
         end
     end
 
+    # #650: -H indefinite at the start, random effects of scales 1e4 and 1e-2
+    @testset "indefinite start with badly scaled random effects" begin
+        t = collect(0.0:5.0)
+        y = log10(5000.0) .- 0.02 .* t ./ log(10)
+        f = b -> (b[1] > 0 && b[2] > 0) ?
+            logpdf(LogNormal(9.9, 0.4), b[1]) + logpdf(LogNormal(-4.0, 0.4), b[2]) +
+            sum(logpdf.(Normal.(log10(b[1]) .- b[2] .* t ./ log(10), 0.25), y)) : oftype(b[1], -Inf)
+        b0 = [exp(9.98), exp(-3.92)]
+        @test !isposdef(-ForwardDiff.hessian(f, b0))
+        rc = ForwardDiff.DiffResults.HessianResult(b0)
+        sol = NoLimits._newton_exact_loop(
+            f, copy(b0), rc, ForwardDiff.HessianConfig(f, rc, b0), NewtonInner(x_abstol = 1.0e-10), nothing
+        )
+        @test sol.converged
+        @test maximum(abs, ForwardDiff.gradient(f, sol.u) .* sol.u) <= 1.0e-6
+        @test isposdef(-ForwardDiff.hessian(f, sol.u))
+    end
+
     @testset "Gauss-Newton curvature: one-pass gradient and mode" begin
         llc = NoLimits.build_ll_cache(dm; force_saveat = true)
         _, binfos, ccache = NoLimits._build_re_batch_infos(dm, NamedTuple())
