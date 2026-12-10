@@ -1474,8 +1474,8 @@ Inner-EBE optimizer for [`Laplace`](@ref), [`FOCEI`](@ref) and [`GHQuadrature`](
 (and the `ebe_optimizer` options): a damped Newton ascent on the batch log-joint, built
 on the same AD gradient/Hessian the Laplace approximation already uses. Where `-H` is
 not positive definite the step takes the absolute eigenvalues of `-H` in the coordinates
-scaled by its diagonal, so it does not depend on the units of the random effects
-(block-arrow batches: a diagonal shift of `-H`).
+scaled by its diagonal, so it does not depend on the units of the random effects, and is
+at most one unit long in those coordinates (block-arrow batches: a diagonal shift of `-H`).
 
 It is the default inner optimizer of `Laplace` and `GHQuadrature`
 (`NewtonInner(x_abstol = 1e-10)`); FOCEI defaults to its Gauss-Newton variant
@@ -1563,7 +1563,9 @@ _NewtonSol(u, logf, g_norm, converged) = _NewtonSol(u, logf, g_norm, converged, 
 # Newton direction Δ = M⁻¹ g, M = -H when that is positive definite. Otherwise the
 # eigenvalues of -H are replaced by their absolute values in the coordinates scaled by
 # |diag(-H)|, so the step does not depend on the units of the random effects: a shift λI in
-# raw coordinates leaves no step along a direction of small curvature (#650).
+# raw coordinates leaves no step along a direction of small curvature (#650). The step is
+# at most one unit long in the scaled coordinates: a longer one along a direction of small
+# or negative curvature can land on another stationary point (#678).
 function _newton_direction(H::AbstractMatrix, g::AbstractVector)
     Hneg = Symmetric(-H)
     chol = cholesky(Hneg, check = false)
@@ -1573,7 +1575,10 @@ function _newton_direction(H::AbstractMatrix, g::AbstractVector)
     E = eigen(Symmetric(d .* Hneg .* d'))
     λ = abs.(E.values)
     λ .= max.(λ, 1.0e-6 * max(maximum(λ), floatmin(eltype(λ))))
-    return d .* (E.vectors * ((E.vectors' * (d .* g)) ./ λ))
+    z = E.vectors * ((E.vectors' * (d .* g)) ./ λ)
+    nz = norm(z)
+    nz > 1 && (z ./= nz)
+    return d .* z
 end
 
 # Damped Newton ascent on b ↦ logf(b) at fixed (Float64) θ. Direction

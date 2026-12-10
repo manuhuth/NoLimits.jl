@@ -172,7 +172,7 @@ end
             draws_t = draws, diagnostics = (; vcov = :hessian, coordinate_transforms = kinds)
         )
         for show_estimate in (true, false)
-            fig = @test_logs (:warn, r"no Wald standard error exists for b") match_mode = :any plot_uq_distributions(
+            fig = @test_logs (:warn, r"no finite Wald distribution exists for b") match_mode = :any plot_uq_distributions(
                 uq; plot_type = plot_type, show_estimate = show_estimate
             )
             axs = [a for a in fig.content if a isa CairoMakie.Axis]
@@ -181,6 +181,20 @@ end
             @test length(axs[2].scene.plots) == show_estimate
             @test length(axs[1].scene.plots) > show_estimate
         end
+    end
+    # A finite variance too large for a finite plotting range, Inf variance and partly
+    # Inf draws are also undrawable, not an error.
+    @test NoLimits._wald_density_xy(:lognormal, 0.0, 1.0e6) === nothing
+    draws_inf = [randn(Random.Xoshiro(4), 100) [fill(Inf, 50); randn(Random.Xoshiro(5), 50)]]
+    for kinds in ([:identity, :log], [:cholesky, :cholesky]), v in (1.0e6, Inf)
+        uq = make_uq(;
+            names = [:a, :b], est_t = [0.0, 0.5], ints_t = ints, vcov_t = [1.0 0.0; 0.0 v],
+            draws_t = draws_inf, diagnostics = (; vcov = :hessian, coordinate_transforms = kinds)
+        )
+        fig = @test_logs (:warn, r"no finite Wald distribution exists for b") match_mode = :any plot_uq_distributions(uq)
+        axs = [a for a in fig.content if a isa CairoMakie.Axis]
+        @test length(axs[2].scene.plots) == 1
+        @test length(axs[1].scene.plots) > 1
     end
 end
 

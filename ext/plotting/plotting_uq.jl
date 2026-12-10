@@ -179,10 +179,14 @@ function plot_uq_distributions(
         xlims_param = nothing
         interval_ok(lo, hi) = show_interval && isfinite(lo) && isfinite(hi)
 
-        # No Wald distribution exists (NaN variance or draws, #602): the panel shows the
-        # estimate only, not the spike of a degenerate variance.
+        # No drawable Wald distribution (NaN, Inf or overflowing variance or draws, #602):
+        # the panel shows the estimate only. A near-zero variance still draws a spike.
+        kind = closed_form_kinds[k]
+        xy = kind === :none ? nothing : _wald_density_xy(kind, est_t[j], vcov_t[j, j])
         undefined = backend == :wald && (
-            closed_form_kinds[k] === :none ? all(isnan, @view(draws[:, j])) : isnan(vcov_t[j, j])
+            kind === :none ?
+                (plot_type == :histogram ? !any(isfinite, @view(draws[:, j])) : !all(isfinite, @view(draws[:, j]))) :
+                xy === nothing && !(vcov_t[j, j] <= eps(Float64))
         )
 
         if undefined
@@ -209,10 +213,8 @@ function plot_uq_distributions(
             bar_width = h.width
             _uq_push_xy!(bar_df, curve_label, h.centers, h.heights)
         else
-            kind = closed_form_kinds[k]
             if kind == :normal || kind == :lognormal || kind == :logitnormal || kind isa Logit
                 curve_label = "Approx. Density"
-                xy = _wald_density_xy(kind, est_t[j], vcov_t[j, j])
                 if xy !== nothing && ints !== nothing && interval_ok(ints.lower[j], ints.upper[j])
                     lo, hi = ints.lower[j], ints.upper[j]
                     _uq_interval_band!(band_df, interval_label, xy[1], xy[2], lo, hi)
@@ -287,7 +289,7 @@ function plot_uq_distributions(
         )
     end
     isempty(undefined_params) ||
-        @warn "plot_uq_distributions: no Wald standard error exists for $(join(undefined_params, ", ")); only the estimate is drawn." parameters = undefined_params
+        @warn "plot_uq_distributions: no finite Wald distribution exists for $(join(undefined_params, ", ")) (non-finite standard error, variance or draws); only the estimate is drawn." parameters = undefined_params
     if plot_type == :density && !isempty(kde_fallback_params)
         @info "plot_uq_distributions used sampling + KDE because no closed-form density is available." backend = backend scale = scale parameters = kde_fallback_params
     end

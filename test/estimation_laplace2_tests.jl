@@ -1085,6 +1085,12 @@ end
         @test sol.converged
         @test maximum(abs, ForwardDiff.gradient(f, sol.u) .* sol.u) <= 1.0e-6
         @test isposdef(-ForwardDiff.hessian(f, sol.u))
+        # #678: near-zero eigenvalue of the scaled -H; the step stays at most one scaled unit
+        Hs = -[1.0 1.001; 1.001 1.0]
+        gs = [1.0, -1.0]
+        Δs = NoLimits._newton_direction(Hs, gs)
+        @test dot(gs, Δs) > 0
+        @test norm(sqrt.(abs.(diag(-Hs))) .* Δs) <= 1 + 1.0e-12
     end
 
     @testset "Gauss-Newton curvature: one-pass gradient and mode" begin

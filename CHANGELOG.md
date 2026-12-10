@@ -1044,6 +1044,11 @@ This release changes the plotting API without deprecation paths:
   the objective was reported as infinite: the Laplace fit of the left-censored viral-load
   tutorial stayed at its starting values with objective `1e10`. Steps where the negative
   Hessian is positive definite are unchanged. Block-arrow batches keep the diagonal shift.
+  The step is at most one unit long in the scaled coordinates (#678): a longer step along a
+  direction of small or negative curvature could land on another, lower stationary point of
+  the log-joint, so the modes tracked during the fit and those solved afresh at the estimate
+  differed and default `Laplace` fits of small closed-form growth models ended far from the
+  optimum, not converged.
 - `Laplace`, `FOCEI` and FOCE fits store why `get_converged` is `false` (#646):
   `get_notes(res).not_converged` is a vector of strings, one per reason (optimizer return
   code, post-fit descent probe, parameter checks, empirical Bayes modes on a support edge
@@ -1121,6 +1126,14 @@ This release changes the plotting API without deprecation paths:
   loads, so the command in its header works (#651). The SAEM example in the estimation
   overview no longer passes `turing_kwargs`, which its default sampler `SaemixMH`
   ignores.
+
+### Bug fixes
+
+- `plot_uq_distributions` no longer throws ("start and stop must be finite") when a Wald
+  variance is finite but too large for a finite plotting range, for example a log-scale
+  parameter of a fit whose Hessian is nearly singular. Such a parameter, one with an Inf
+  variance, and a KDE panel whose draws are partly non-finite now show the estimate only
+  and are named in a warning, as parameters without a Wald standard error already were.
 
 ## v0.3.0
 
