@@ -827,13 +827,14 @@ end
     # ── laplace_start: the quadrature fit starts from the Laplace estimate ─────
     @testset "laplace_start" begin
         @test !haskey(get_notes(res_l1), :laplace_start)   # level 1 is Laplace
-        n = get_notes(res_l2).laplace_start
-        @test n.used && isfinite(n.laplace_objective) && n.laplace_iterations >= 0
-        m0 = GHQuadrature(level = 2, laplace_start = false)
-        m1 = GHQuadrature(level = 2)
+        @test !haskey(get_notes(res_l2), :laplace_start)   # opt-in
+        m0 = GHQuadrature(level = 2)
+        m1 = GHQuadrature(level = 2, laplace_start = true)
         θL, _ = NoLimits._ghq_laplace_start(dm, m1, (), nothing, NamedTuple())
         r0 = fit_model(dm, m0; theta_0_untransformed = θL)
         r1 = fit_model(dm, m1)
+        n = get_notes(r1).laplace_start
+        @test n.used && isfinite(n.laplace_objective) && n.laplace_iterations >= 0
         @test !haskey(get_notes(r0), :laplace_start)
         # the same fit as the old path started at the Laplace estimate
         @test get_objective(r1) ≈ get_objective(r0) rtol = 1.0e-10
@@ -841,7 +842,7 @@ end
         # a Laplace stage that throws (here the callback, at its first call) is skipped
         calls = Ref(0)
         cb = (state, args...) -> (calls[] += 1; calls[] == 1 && error("first call"); false)
-        n2 = get_notes(fit_model(dm, GHQuadrature(level = 2, optim_kwargs = (; callback = cb, maxiters = 2)))).laplace_start
+        n2 = get_notes(fit_model(dm, GHQuadrature(level = 2, laplace_start = true, optim_kwargs = (; callback = cb, maxiters = 2)))).laplace_start
         @test !n2.used && isnan(n2.laplace_objective) && n2.laplace_iterations === missing
     end
 

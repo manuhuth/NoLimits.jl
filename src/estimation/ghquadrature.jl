@@ -131,7 +131,7 @@ Laplace approximation; `Laplace()` computes it faster, so use `level ≥ 3` here
 - `jitter = 1e-6`, `max_tries = 6`, `jitter_growth = 10.0`, `adaptive_jitter = true`,
   `jitter_scale = 1e-6`: the diagonal jitter of `scale_fallback = :jitter` and
   `:gauss_newton`, with the meaning they have in [`Laplace`](@ref). Unused with `:prior`.
-- `laplace_start = true`: first fit [`Laplace`](@ref) (same optimizer, inner options, bounds,
+- `laplace_start = false`: if `true`, first fit [`Laplace`](@ref) (same optimizer, inner options, bounds,
   constants, penalty and start) and start the quadrature fit from its estimate. If the
   Laplace fit fails or ends at a non-finite objective, the quadrature fit starts from the
   given start instead. `get_notes(res).laplace_start` holds `used` (whether the Laplace
@@ -139,7 +139,10 @@ Laplace approximation; `Laplace()` computes it faster, so use `level ≥ 3` here
   when the Laplace fit failed). Its warnings are not shown. With [`Multistart`](@ref) each
   start has its own Laplace fit; with `level = :auto` or a vector `level` it runs once,
   before the first level. Skipped for `level = 1` (the Laplace approximation itself) and with
-  mini-batching.
+  mini-batching. It can help ODE models whose quadrature fit does not reach the
+  optimum from the given start. When the Laplace estimate is close to the quadrature optimum,
+  the quadrature optimizer may stop after one or two iterations and report that it did not
+  converge.
 """
 struct GHQuadrature{LV, O, K, A, IO, MS, L, U, US, RB} <: FittingMethod
     level::LV   # Int (isotropic) or NamedTuple (anisotropic per-RE-group)
@@ -262,7 +265,7 @@ function GHQuadrature(;
         jitter_growth = 10.0,
         adaptive_jitter = true,
         jitter_scale = 1.0e-6,
-        laplace_start::Bool = true
+        laplace_start::Bool = false
     )
     scale_fallback = _as_symbol(scale_fallback)
     scale_fallback in (:prior, :jitter, :gauss_newton) || throw(

@@ -146,7 +146,7 @@ NoLimits.GHQuadrature(;
     precondition = true,
     scale_fallback = :prior,
     jitter = 1e-6, max_tries = 6, jitter_growth = 10.0, adaptive_jitter = true, jitter_scale = 1e-6,
-    laplace_start = true,
+    laplace_start = false,
 )
 ```
 
@@ -183,7 +183,7 @@ res = fit_model(dm, NoLimits.GHQuadrature(level=[1, 2]))
 | Inner EB | `inner_optimizer`, `inner_kwargs`, `inner_adtype`, `inner_grad_tol`, `multistart_*` | Inner optimizer for the EB modes. It runs on every objective evaluation (the modes center the adaptive rule, or warm-start the reference-space mode search for bounded-support random effects) and cold-started at the optimum for `get_random_effects`, `get_loglikelihood` and the Wald and profile intervals of `compute_uq`. |
 | Bounds | `lb`, `ub`, `ignore_model_bounds` | Box bounds on transformed fixed-effect parameters. |
 | Node scale | `scale_fallback`, `jitter`, `max_tries`, `jitter_growth`, `adaptive_jitter`, `jitter_scale` | Node scale of a batch whose `-H` at the EB mode is not positive definite (random effects with support on the whole real line). `:prior` (default) uses the prior-centered rule for that batch. `:jitter` keeps the nodes at the mode and scales them by `(-H + jI)^{-1}`, with the jitter `j` from the jitter keywords, which have the meaning they have in [`Laplace`](laplace.md). `:gauss_newton` scales them by the Gauss-Newton curvature plus the prior precision, the curvature `FOCEI` uses, with the same jitter if that is not definite either. If no jittered matrix factorizes, both use the prior covariance (Gaussian random effects only) and otherwise the prior-centered rule. The change of variables `b = b* + S z` is exact for every invertible `S`, so only the accuracy of the rule changes; the level-1 value of such a batch is no longer the Laplace approximation. |
-| Start | `laplace_start` | First fit `Laplace` with the same optimizer, inner options, bounds, constants, penalty and start, and start the quadrature fit from its estimate (default `true`). If the Laplace fit fails or ends at a non-finite objective, the given start is used. `get_notes(res).laplace_start` holds `used`, `laplace_objective` and `laplace_iterations`. With `Multistart` each start has its own Laplace fit; with `level = :auto` or a vector `level` it runs once, before the first level. Skipped for `level = 1` and with mini-batching. |
+| Start | `laplace_start` | First fit `Laplace` with the same optimizer, inner options, bounds, constants, penalty and start, and start the quadrature fit from its estimate (default `false`). If the Laplace fit fails or ends at a non-finite objective, the given start is used. `get_notes(res).laplace_start` holds `used`, `laplace_objective` and `laplace_iterations`. With `Multistart` each start has its own Laplace fit; with `level = :auto` or a vector `level` it runs once, before the first level. Skipped for `level = 1` and with mini-batching. It can help ODE models whose quadrature fit does not reach the optimum from the given start. When the Laplace estimate is close to the quadrature optimum, the quadrature optimizer may stop after one or two iterations and report that it did not converge. |
 
 The default outer optimizer is `OptimizationOptimJL.LBFGS(m = 20, linesearch = LineSearches.BackTracking(maxstep = 1.0))`. The default inner optimizer is [`NewtonInner(x_abstol = 1e-10)`](@ref NewtonInner), as for `Laplace`; see the [Laplace](laplace.md) page for the inner options.
 
