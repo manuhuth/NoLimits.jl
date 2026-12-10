@@ -2176,10 +2176,13 @@ end
 # a + η: shifting a → a + δ, η → η - δ for every level leaves it unchanged. Plain SAEM
 # then crawls along this ridge (the M-step moves a given η, the E-step moves η given a);
 # on a linear random intercept-slope model it needs thousands of iterations. After each
-# M-step we move toward the best point on the ridge: δ = batch-weighted mean over levels
-# and chains of (η - prior mean) maximizes the Gaussian RE prior along the shift (for a
-# vector RE only when every component is centered, then it is the exact joint optimum for
-# any Ω), and the applied shift is γ·δ. Same estimand; only the path changes.
+# M-step we move toward the best point on the ridge: δ maximizes the Gaussian RE prior along
+# the shift, Σ_k w_k P_k (η_k - μ_k - δ) = 0 over levels and chains with P_k the prior
+# precision of level k (for a vector RE only when every component is centered, then it is the
+# exact joint optimum), and the applied shift is γ·δ. Same estimand; only the path changes.
+# With one scale for all levels δ is the batch-weighted mean of η - μ. A scale that differs
+# between levels (Normal(0, ω * x.c)) needs the precisions: the score in a is
+# Σ_k w_k P_k E[η_k - μ_k], and the plain mean does not vanish at its root (#660).
 #
 # Likelihood weights (#626): the M-step in a solves Σ_i v_i E[∂log p(y_i | a + η)/∂a] = 0 under
 # the unweighted posterior. When all individuals on level k share one weight v_k, the level's
@@ -2469,6 +2472,50 @@ function _saem_map_b!(
     return nothing
 end
 
+# The pairs of each random effect (all components of a vector RE).
+_cs_groups(pairs) = [filter(p -> p.re === re, pairs) for re in unique(p.re for p in pairs)]
+
+# Shifts of the fixed effects paired with one random effect (see the section comment): γ times
+# the solution δ of Σ w c_k P_k (e_k - δ) = 0 over draws and levels, with e_k = η_k - μ_k (log η_k
+# for a log-normal), P_k the prior precision of level k and c_k its likelihood weight. Empty when
+# there is nothing to average. `draws(bi)` iterates the draws of a batch, `ws(bi)` gives their
+# weights (nothing: no draws).
+function _cs_shift(ps, dm::DataModel, batch_infos, θu, cache, re_names, γ, draws::F, ws::G) where {F, G}
+    re, lnm, d = first(ps).re, first(ps).mode === :lnmul, length(ps)
+    ri = findfirst(==(re), re_names)
+    moms = [
+        get_n_b(info) == 0 ? Tuple{Vector{Float64}, Matrix{Float64}}[] :
+            map(_saem_re_moments, getproperty(_re_dists_for_info(dm, info, θu, cache), re))
+            for info in batch_infos
+    ]
+    # one covariance for all levels: the plain mean, in the arithmetic used before #660
+    plain = allequal(m[2] for mb in moms for m in mb)
+    N, D, n = zeros(d), zeros(d, d), 0.0
+    for (bi, info) in enumerate(batch_infos)
+        (get_n_b(info) == 0 || iszero(_batch_weight(dm, get_inds(info)))) && continue
+        w = ws(bi)
+        w === nothing && continue
+        ix = [[p.k == 0 ? first(r) : r[p.k] for p in ps] for r in get_ranges(get_re_info(info)[ri])]
+        c = _cs_level_weights(dm, info, re_names, re)
+        P = plain ? nothing : [inv(Symmetric(m[2])) for m in moms[bi]]
+        for (m, b) in enumerate(draws(bi)), li in eachindex(ix)
+            x, loc = view(b, ix[li]), moms[bi][li][1]
+            lnm && !(x[1] > 0 && isfinite(loc[1])) && continue
+            e = (lnm ? log.(x) : x) .- loc
+            wl = w[m] * c[li]
+            if plain
+                N .+= wl .* e
+                n += wl
+            else
+                N .+= wl .* (P[li] * e)
+                D .+= wl .* P[li]
+            end
+        end
+    end
+    plain && return n == 0 ? Float64[] : γ .* N ./ n
+    return all(iszero, D) ? Float64[] : D \ (γ .* N)
+end
+
 """
     _saem_center!(pairs, θu, b_current, b_chains, last_chain_params, sample_store, ...)
 
@@ -2481,30 +2528,13 @@ function _saem_center!(
         sample_store, const_cache, cache, re_names, n_chains::Int, γ::Real = 1, stats = nothing
     )
     θn = copy(θu)
-    prior_means = [
-        get_n_b(info) == 0 ? Float64[] :
-            _re_prior_mean_b(dm, info, θu, const_cache, cache, re_names)
-            for info in batch_infos
-    ]
-    for p in pairs
-        s, n = 0.0, 0.0
+    # the RE prior term of each batch carries its batch weight
+    ws(bi) = fill(_batch_weight(dm, get_inds(batch_infos[bi])), n_chains)
+    draws(bi) = view(b_chains[bi], 1:n_chains)
+    # SA step γ: an undamped shift would carry one iteration's Monte Carlo noise into `fe`
+    for ps in _cs_groups(pairs), (p, δ) in zip(ps, _cs_shift(ps, dm, batch_infos, θu, cache, re_names, γ, draws, ws))
         lnm = p.mode === :lnmul      # the shift acts on log η
-        means = lnm ? [_re_lognormal_loc_b(dm, info, θu, cache, re_names) for info in batch_infos] : prior_means
         idx = [_cs_batch_indices(info, re_names, p.re, p.k) for info in batch_infos]
-        for bi in eachindex(batch_infos)
-            # the RE prior term of each batch carries its batch weight, each level its v
-            wb = _batch_weight(dm, get_inds(batch_infos[bi]))
-            iszero(wb) && continue
-            lw = _cs_level_weights(dm, batch_infos[bi], re_names, p.re)
-            for c in 1:n_chains, (j, i) in enumerate(idx[bi])
-                wl = wb * lw[j]
-                s += wl * ((lnm ? log(b_chains[bi][c][i]) : b_chains[bi][c][i]) - means[bi][i])
-                n += wl
-            end
-        end
-        n == 0 && continue
-        # SA step: an undamped shift would carry one iteration's Monte Carlo noise into `fe`
-        δ = γ * s / n
         (isfinite(δ) && δ != 0) || continue
         # :add -> a + δ ; :mul (log-scale a) -> log a + δ
         setproperty!(
