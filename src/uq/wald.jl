@@ -374,7 +374,7 @@ function _wald_at_kink(grad, x0::Vector{Float64}, active_names, fallbacks; abs_s
         all(isfinite, d) && abs(d[2]) > max(0.3 * abs(d[1]), 1.0e-6) && push!(out, active_names[j])
     end
     isempty(out) ||
-        @warn "Wald UQ: the gradient of the objective jumps at the estimate in parameter(s) $(join(out, ", ")), so the estimate is on a kink of the objective (a model with a Distributions.Laplace outcome). The objective has no Hessian there: the standard errors of these parameters depend on `hessian_backend` and on the finite-difference step and are not valid, and those of correlated parameters are affected. Use $(fallbacks) for these parameters." parameters = out
+        @warn "Wald UQ: the gradient of the objective jumps at the estimate in parameter(s) $(join(out, ", ")), so the estimate is on a kink of the objective (a model with a Distributions.Laplace outcome). The objective has no Hessian there: the standard errors of these parameters depend on how the Hessian is computed (`hessian_backend`, finite-difference step) and are not valid, and those of correlated parameters are affected. Use $(fallbacks) for these parameters." parameters = out
     return out
 end
 
@@ -1041,7 +1041,7 @@ function _compute_uq_wald_re(
     c_ns = ll_cache isa AbstractVector ? first(ll_cache) : ll_cache
     θu_hat = _θu_from_active(xhat_active)
     at_kink = any(batch_infos) do info
-        get_n_b(info) > 0 &&
+            get_n_b(info) > 0 &&
             _nonsmooth_class(dm, info, θu_hat, zeros(get_n_b(info)), const_cache, c_ns) != 0
     end ? _wald_at_kink(
             grad_active === nothing ? (x -> ForwardDiff.gradient(obj_active, x)) : grad_active,
