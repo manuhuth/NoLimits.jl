@@ -216,10 +216,26 @@ vd.mean[1]          # q mean of the first individual
 vd.coordinates[1]   # [(re = :η, level = 1, component = 1), (re = :η, level = 1, component = 2)]
 ```
 
-All randomness (Monte Carlo draws, refinement nodes, importance-sampling draws, start
-repair and EBE multistart) comes from the `rng` keyword of `fit_model`, as for
-[SAEM](saem.md) and [MCEM](mcem.md). The default is a fresh `Xoshiro(42)` per call, so
-fits are reproducible by default; pass another seeded generator for different draws.
+All randomness comes from the `rng` keyword of `fit_model`, as for [SAEM](saem.md) and
+[MCEM](mcem.md). The default is a fresh `Xoshiro(42)` per call, so fits are reproducible by
+default. Whether another seed changes the fit depends on the parts that draw from it:
+
+- Batches with at most three random effects (default `expectation`, Gaussian family): the
+  ELBO, the refinement and the reported objective use fixed quadrature nodes, and the fit
+  starts from the model's initial values (or `theta_0_untransformed`). The estimates and the
+  objective are the same for every seed.
+- Batches with more than three random effects, `expectation = :mc` or a `PlanarFlowFamily`:
+  the ELBO uses `n_samples` Monte Carlo draws, a refinement of such batches uses
+  multivariate-t nodes, and their reported objective is an importance-sampling estimate.
+  The estimates and the objective depend on the seed.
+- [`MiniBatch`](minibatch.md) draws its batch subsets from the `rng`.
+- The start repair (only when the start has no finite log-likelihood) and the multistart of
+  the empirical Bayes modes also draw from the `rng`; they do not change the fixed-effect
+  estimates of a fit from a valid start.
+
+Seeds therefore replicate the Monte Carlo error of the draws where draws are used; they do
+not vary the start values. For fits from several starts wrap the method in
+[`Multistart`](multistart.md) or pass `theta_0_untransformed`.
 
 The `serialization` keyword of `fit_model` (default `EnsembleThreads()`) parallelizes the
 per-batch work (ELBO and gradient, initialization, refinement, importance sampling and

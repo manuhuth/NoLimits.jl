@@ -997,6 +997,9 @@ This release changes the plotting API without deprecation paths:
   rule of level 4, whose weights are signed, so the ELBO had no upper bound there. Before,
   the fit ran on that rule. `expectation = :auto` (the default) is unchanged: it uses Monte
   Carlo draws for these batches.
+- The VEM documentation page states when a fit depends on the seed, as the docstring does
+  (#644): fits with at most 3 random effects per batch are the same for every `rng`; for
+  fits from several starts it points to `Multistart`.
 
 ## v0.3.0
 
