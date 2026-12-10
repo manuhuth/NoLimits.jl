@@ -1,6 +1,6 @@
 # Left-Censored Nonlinear Model (Laplace)
 
-In many biomedical assays, measurements below the lower limit of quantification (LLOQ) are *left-censored*: the value is known only to lie below a threshold. HIV viral load is the canonical case - assays report "undetectable" below ~50 copies/mL (≈1.7 on the log10 scale), and 30 to 40% of measurements can be censored in well-treated patients. Dropping these rows or substituting the limit biases estimates; the principled fix is a *censored likelihood*, where uncensored points contribute their density and censored points the cumulative probability of falling below the limit. This tutorial fits a bi-exponential decay model (fast then slow viral decline) to the `virload50` dataset (50 patients), with `LogNormal` random effects making it nonlinear in the random effects, using `censored(...)` from `Distributions.jl` and the Laplace approximation.
+In many biomedical assays, measurements below the lower limit of quantification (LLOQ) are *left-censored*: the value is known only to lie below a threshold. HIV viral load is the canonical case - assays report "undetectable" below ~50 copies/mL (≈1.7 on the log10 scale), and 30 to 40% of measurements can be censored in well-treated patients. Dropping these rows or substituting the limit biases estimates; the principled fix is a *censored likelihood*, where uncensored points contribute their density and censored points the cumulative probability of falling below the limit. This tutorial fits a bi-exponential decay model (fast then slow viral decline) to the `virload50` dataset (50 patients), with a random effect on the log amplitude of the fast phase that enters the mean nonlinearly, using `censored(...)` from `Distributions.jl` and the Laplace approximation.
 
 If your outcome is a discrete observed-state Markov model with ambiguous/set-valued state
 labels, use `coarsed(...)` instead of `censored(...)`. See the formulas documentation:
@@ -9,7 +9,7 @@ labels, use `coarsed(...)` instead of `censored(...)`. See the formulas document
 ## Learning Goals
 
 - Flag left-censored observations and pin them at the detection limit.
-- Specify `LogNormal` random effects driving a bi-exponential mean.
+- Specify a log-scale random effect driving a bi-exponential mean.
 - Encode left-censoring with `censored(Normal(mu, sigma), lower=1.7, upper=Inf)`.
 - Estimate with Laplace, and diagnose with fits, observation distributions, and Wald intervals.
 
@@ -56,11 +56,11 @@ sort!(df, [:ID, :Time])
 The bi-exponential decay captures two phases of viral dynamics - rapid initial clearance, then slower decline. For subject $i$ at time $t$:
 
 ```math
-V_i(t) = A_i e^{-k_{1,i} t} + B_i e^{-k_{2,i} t},
+V_i(t) = A_i e^{-k_1 t} + B e^{-k_2 t},
 \qquad \mu_{it} = \log_{10}(V_i(t)).
 ```
 
-Each subject parameter ($A_i$, $B_i$, $k_{1,i}$, $k_{2,i}$) is `LogNormal`, keeping amplitudes and rates positive; the fixed effects (`beta_A`, `beta_B`, `beta_k1`, `beta_k2`) are population log-medians and the `omega` parameters set the between-subject spread.
+Only the amplitude of the fast phase varies between subjects: $\log A_i$ is `Normal` with mean `beta_A` and standard deviation `omega_A`, and $A_i = \exp(\log A_i)$. The amplitude $B$ and the rates $k_1$ and $k_2$ are fixed effects, written as $B = \exp(\beta_B)$, $k_1 = \exp(\beta_{k1})$ and $k_2 = \exp(\beta_{k2})$; the exponentials keep amplitudes and rates positive.
 
 `censored(Normal(mu, sigma), lower=1.7, upper=Inf)` does the rest: above 1.7 an observation contributes the Normal density, and at the pinned value 1.7 it contributes the cumulative probability $\Phi\bigl((1.7 - \mu) / \sigma\bigr)$ that the true value lies below the limit. This is statistically exact, unlike imputation or deletion (see [formulas](../model-building/formulas.md)).
 
@@ -77,22 +77,16 @@ model = @Model begin
         beta_k2 = RealNumber(-5.3, calculate_se=true)
 
         omega_A = RealNumber(0.40, scale=:log, calculate_se=true)
-        omega_B = RealNumber(0.40, scale=:log, calculate_se=true)
-        omega_k1 = RealNumber(0.40, scale=:log, calculate_se=true)
-        omega_k2 = RealNumber(0.40, scale=:log, calculate_se=true)
 
         sigma = RealNumber(0.25, scale=:log, calculate_se=true)
     end
 
     @randomEffects begin
-        A_i = RandomEffect(LogNormal(beta_A, omega_A); column=:ID)
-        B_i = RandomEffect(LogNormal(beta_B, omega_B); column=:ID)
-        k1_i = RandomEffect(LogNormal(beta_k1, omega_k1); column=:ID)
-        k2_i = RandomEffect(LogNormal(beta_k2, omega_k2); column=:ID)
+        logA_i = RandomEffect(Normal(beta_A, omega_A); column=:ID)
     end
 
     @formulas begin
-        V_i = A_i * exp(-k1_i * Time) + B_i * exp(-k2_i * Time)
+        V_i = exp(logA_i) * exp(-exp(beta_k1) * Time) + exp(beta_B) * exp(-exp(beta_k2) * Time)
         mu = log10(V_i)
 
         Log_VL ~ censored(Normal(mu, sigma), lower=1.7, upper=Inf)
@@ -108,9 +102,9 @@ ModelSummary
 ════════════════════════════════════════════════════════════════════════════════════════════════
 Overview
   model type                          : non-ODE
-  fixed-effect blocks                 : 9
-  fixed-effect scalar values          : 9
-  random effects                      : 4
+  fixed-effect blocks                 : 6
+  fixed-effect scalar values          : 6
+  random effects                      : 1
   random-effect grouping columns      : 1
   covariates (declared)               : 1
   formulas (deterministic / outcomes) : 2 / 1
@@ -131,25 +125,19 @@ Covariate classes
   dynamic  : 0
 
 Fixed-effects declarations
-  name      type        size  se  prior      scale     bounds                              details
-  -------------------------------------------------------------------------------------------------------------
-  beta_A    RealNumber     1  yes  Priorless  identity  finite lower 0/1, finite upper 0/1  -
-  beta_B    RealNumber     1  yes  Priorless  identity  finite lower 0/1, finite upper 0/1  -
-  beta_k1   RealNumber     1  yes  Priorless  identity  finite lower 0/1, finite upper 0/1  -
-  beta_k2   RealNumber     1  yes  Priorless  identity  finite lower 0/1, finite upper 0/1  -
-  omega_A   RealNumber     1  yes  Priorless  log       finite lower 1/1, finite upper 0/1  -
-  omega_B   RealNumber     1  yes  Priorless  log       finite lower 1/1, finite upper 0/1  -
-  omega_k1  RealNumber     1  yes  Priorless  log       finite lower 1/1, finite upper 0/1  -
-  omega_k2  RealNumber     1  yes  Priorless  log       finite lower 1/1, finite upper 0/1  -
-  sigma     RealNumber     1  yes  Priorless  log       finite lower 1/1, finite upper 0/1  -
+  name     type        size  se  prior      scale     bounds                              details
+  ------------------------------------------------------------------------------------------------------------
+  beta_A   RealNumber     1  yes  Priorless  identity  finite lower 0/1, finite upper 0/1  -
+  beta_B   RealNumber     1  yes  Priorless  identity  finite lower 0/1, finite upper 0/1  -
+  beta_k1  RealNumber     1  yes  Priorless  identity  finite lower 0/1, finite upper 0/1  -
+  beta_k2  RealNumber     1  yes  Priorless  identity  finite lower 0/1, finite upper 0/1  -
+  omega_A  RealNumber     1  yes  Priorless  log       finite lower 1/1, finite upper 0/1  -
+  sigma    RealNumber     1  yes  Priorless  log       finite lower 1/1, finite upper 0/1  -
 
 Random-effects declarations
-  name  group  dist     
-  ------------------------
-  A_i   ID     LogNormal
-  B_i   ID     LogNormal
-  k1_i  ID     LogNormal
-  k2_i  ID     LogNormal
+  name    group  dist  
+  -----------------------
+  logA_i  ID     Normal
 
 Covariate declarations
   name  kind       columns                   constant_on           interpolation
@@ -197,10 +185,10 @@ Overview
   event-aware                : false
   individuals                : 50
   rows (total / obs / event) : 300 / 300 / 0
-  fixed effects (top-level)  : 9
+  fixed effects (top-level)  : 6
   outcomes                   : 1
   covariates (declared)      : 1
-  random effects             : 4
+  random effects             : 1
 
 Covariate classes
   varying  : 1
@@ -211,14 +199,11 @@ Outcome distribution types
   Log_VL => censored
 
 Random-effect distribution types
-  A_i  => LogNormal
-  B_i  => LogNormal
-  k1_i => LogNormal
-  k2_i => LogNormal
+  logA_i => Normal
 
 Individual design diagnostics
   individuals with one observation              : 0
-  global observed time range                    : 0.0 to 168.0
+  global observed time range                    : 0.0000 to 168.0000
   unique observed time points                   : 6
   duplicate (ID, time) observation rows         : 0
   monotonic-time violations (observation order) : 0
@@ -226,40 +211,40 @@ Individual design diagnostics
 Observations per individual
   metric       n          mean            sd           min           q25        median           q75           max
   ----------------------------------------------------------------------------------------------------------------
-  count       50           6.0           0.0           6.0           6.0           6.0           6.0           6.0
+  count       50        6.0000        0.0000        6.0000        6.0000        6.0000        6.0000        6.0000
 
 Time span per individual
   metric       n          mean            sd           min           q25        median           q75           max
   ----------------------------------------------------------------------------------------------------------------
-  span        50         168.0           0.0         168.0         168.0         168.0         168.0         168.0
+  span        50      168.0000        0.0000      168.0000      168.0000      168.0000      168.0000      168.0000
 
 Median sampling interval per individual
   metric          n          mean            sd           min           q25        median           q75           max
   -------------------------------------------------------------------------------------------------------------------
-  median_dt      50          28.0           0.0          28.0          28.0          28.0          28.0          28.0
+  median_dt      50       28.0000        0.0000       28.0000       28.0000       28.0000       28.0000       28.0000
 
 Outcome descriptive statistics (observation rows)
   Variable       n          mean            sd           min           q25        median           q75           max
   ------------------------------------------------------------------------------------------------------------------
-  Log_VL       300         2.378        1.0243           1.7           1.7         1.885        2.6525          6.28
+  Log_VL       300        2.3780        1.0243        1.7000        1.7000        1.8850        2.6525        6.2800
+
+Outcome coverage (observation rows)
+  Log_VL : observed 300, missing 0, unit row
 
 Declared covariates
   name  kind       columns
   -------------------------------------
   Time  Covariate  Time
 
-Covariate descriptive statistics (observation rows)
+Covariate descriptive statistics (observation rows; constant covariates per individual)
   Variable        n          mean            sd           min           q25        median           q75           max
   -------------------------------------------------------------------------------------------------------------------
-  Time.Time     300       74.6667       55.2167           0.0          28.0          70.0         112.0         168.0
+  Time.Time     300       74.6667       55.2167        0.0000       28.0000       70.0000      112.0000      168.0000
 
 Per-random-effect summary
-  random effect  group  dist         levels  rows/level min        median           max
-  -----------------------------------------------------------------------------------
-  A_i            ID     LogNormal        50             6.0           6.0           6.0
-  B_i            ID     LogNormal        50             6.0           6.0           6.0
-  k1_i           ID     LogNormal        50             6.0           6.0           6.0
-  k2_i           ID     LogNormal        50             6.0           6.0           6.0
+  random effect  group  dist      levels  rows/level min        median           max
+  --------------------------------------------------------------------------------
+  logA_i         ID     Normal        50          6.0000        6.0000        6.0000
 ```
 
 ## Step 4: Fit and Inspect Core Summary
@@ -285,36 +270,31 @@ Overview
   method                                   : laplace
   inference                                : frequentist
   scale                                    : natural
-  objective                                : 261.9148
-  iterations                               : 49
-  free parameters shown (reported / total) : 9 / 9
+  objective                                : 203.7202
+  converged                                : true
+  iterations                               : 30
+  free parameters shown (reported / total) : 6 / 6
 
 Parameter estimates
   parameter      Estimate
   -----------------------
-  beta_A           8.9221
-  beta_B          -6.6133
-  beta_k1         -2.5989
-  beta_k2          -5.934
-  omega_A        5.928e-8
-  omega_B          0.0057
-  omega_k1         0.3952
-  omega_k2         0.0458
-  sigma            0.6915
+  beta_A           9.8184
+  beta_B           4.8200
+  beta_k1         -1.8495
+  beta_k2         -4.3923
+  omega_A          1.9008
+  sigma            0.4111
 
 Outcome data coverage
-  outcome       n_obs   n_missing
-  -------------------------------
-  Log_VL          300           0
-  TOTAL           300           0
+  outcome       n_obs   n_missing          unit
+  ---------------------------------------------
+  Log_VL          300           0           row
+  TOTAL           300           0              
 
 Empirical Bayes random effects summary (across RE levels)
   random effect       n          mean            sd           q25        median           q75
   ---------------------------------------------------------------------------
-  A_i                50     7496.0306     1.171e-10     7496.0306     7496.0306     7496.0306
-  B_i                50        0.0013     9.694e-13        0.0013        0.0013        0.0013
-  k1_i               50        0.0793        0.0283        0.0541        0.0721        0.1071
-  k2_i               50        0.0026     3.523e-11        0.0026        0.0026        0.0026
+  logA_i             50        9.8739        1.7325        8.7566       10.0837       10.8918
 ```
 
 ## Step 5: Fitted Trajectories (First 2 Individuals)
@@ -381,21 +361,18 @@ Overview
   inference                                : frequentist
   scale                                    : natural
   objective                                : -
-  interval level                           : 0.95
-  free parameters shown (reported / total) : 9 / 9
+  interval level                           : 0.9500
+  free parameters shown (reported / total) : 6 / 6
 
 Parameter uncertainty summary
   parameter      Estimate    Std. Error      CI Lower      CI Upper
-  ---------------------------------------------------
-  beta_A           8.9221        0.0047        8.9132        8.9316
-  beta_B          -6.6133        0.0391       -6.6868       -6.5402
-  beta_k1         -2.5989        0.0755       -2.7422       -2.4495
-  beta_k2          -5.934        0.0228       -5.9783       -5.8889
-  omega_A        5.928e-8      3.234e-5     9.395e-11       3.66e-5
-  omega_B          0.0057        0.0013        0.0037        0.0088
-  omega_k1         0.3952        0.0707         0.282        0.5554
-  omega_k2         0.0458     0.0006977        0.0444        0.0472
-  sigma            0.6915        0.0077        0.6754        0.7063
+  -----------------------------------------------------------------
+  beta_A           9.8184        0.3049        9.2209       10.4159
+  beta_B           4.8200        0.2478        4.3344        5.3056
+  beta_k1         -1.8495        0.0741       -1.9947       -1.7043
+  beta_k2         -4.3923        0.1977       -4.7798       -4.0048
+  omega_A          1.9008        0.2359        1.4944        2.4176
+  sigma            0.4111        0.0295        0.3574        0.4728
 ```
 
 Passing both the fit and the UQ object to `summarize` gives a consolidated estimate-plus-uncertainty table:
@@ -413,36 +390,30 @@ Overview
   source_method                            : laplace
   inference                                : frequentist
   scale                                    : natural
-  objective                                : 261.9148
-  interval level                           : 0.95
-  free parameters shown (reported / total) : 9 / 9
+  objective                                : 203.7202
+  interval level                           : 0.9500
+  free parameters shown (reported / total) : 6 / 6
 
 Parameter uncertainty summary
   parameter      Estimate    Std. Error      CI Lower      CI Upper
-  ---------------------------------------------------
-  beta_A           8.9221        0.0047        8.9132        8.9316
-  beta_B          -6.6133        0.0391       -6.6868       -6.5402
-  beta_k1         -2.5989        0.0755       -2.7422       -2.4495
-  beta_k2          -5.934        0.0228       -5.9783       -5.8889
-  omega_A        5.928e-8      3.234e-5     9.395e-11       3.66e-5
-  omega_B          0.0057        0.0013        0.0037        0.0088
-  omega_k1         0.3952        0.0707         0.282        0.5554
-  omega_k2         0.0458     0.0006977        0.0444        0.0472
-  sigma            0.6915        0.0077        0.6754        0.7063
+  -----------------------------------------------------------------
+  beta_A           9.8184        0.3049        9.2209       10.4159
+  beta_B           4.8200        0.2478        4.3344        5.3056
+  beta_k1         -1.8495        0.0741       -1.9947       -1.7043
+  beta_k2         -4.3923        0.1977       -4.7798       -4.0048
+  omega_A          1.9008        0.2359        1.4944        2.4176
+  sigma            0.4111        0.0295        0.3574        0.4728
 
 Outcome data coverage
-  outcome       n_obs   n_missing
-  -------------------------------
-  Log_VL          300           0
-  TOTAL           300           0
+  outcome       n_obs   n_missing          unit
+  ---------------------------------------------
+  Log_VL          300           0           row
+  TOTAL           300           0              
 
 Empirical Bayes random effects summary (across RE levels)
   random effect       n          mean            sd           q25        median           q75
   ---------------------------------------------------------------------------
-  A_i                50     7496.0306     1.171e-10     7496.0306     7496.0306     7496.0306
-  B_i                50        0.0013     9.694e-13        0.0013        0.0013        0.0013
-  k1_i               50        0.0793        0.0283        0.0541        0.0721        0.1071
-  k2_i               50        0.0026     3.523e-11        0.0026        0.0026        0.0026
+  logA_i             50        9.8739        1.7325        8.7566       10.0837       10.8918
 ```
 
 On the natural scale, the log-scale parameters (`omega`, `sigma`) are back-transformed before plotting, so the densities are on the interpretable scale:
@@ -456,9 +427,9 @@ plot_uq_distributions(uq; scale=:natural, plot_type=:density, show_legend=false)
 
 ## Interpretation Notes
 
-- **Why Laplace.** The `LogNormal` parameters sit inside a bi-exponential trajectory, so the model is nonlinear in the random effects - the case the Laplace approximation is built for.
+- **Why Laplace.** The random effect enters the bi-exponential trajectory through $\exp(\log A_i)$, so the model is nonlinear in the random effects - the case the Laplace approximation is built for.
 - **Why the censored likelihood matters.** Censored rows contribute the cumulative probability of falling below 1.7, not a density at the pinned value - essential for unbiased estimation under detection limits.
-- **The slow phase is only weakly identified here.** With so many censored observations, the data say little about the slow exponential, so its amplitude collapses toward zero and the fast phase dominates. This is the data speaking: the observable dynamics are a single decline to the limit. Longer follow-up or a higher limit would identify both phases.
+- **One random effect.** Between-subject variation is placed on the amplitude of the fast phase only; in fits with random effects also on $B$, $k_1$ and $k_2$, the estimated standard deviations of those effects were close to zero. The estimate of `omega_A` is 1.90 with standard error 0.24. The rates are $k_1 = \exp(-1.85) \approx 0.157$ and $k_2 = \exp(-4.39) \approx 0.0124$ per time unit, so the slow phase decays about 13 times more slowly than the fast phase.
 - **Reusable template.** The same `censored(...)` syntax generalizes to higher censoring fractions and other patterns. For observations binned into intervals rather than pinned at a limit, see the [interval-censored outcomes tutorial](mixed-effects-interval-censored-binned-laplace.md).
 
 ## Where to go next
