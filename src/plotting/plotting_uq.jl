@@ -84,7 +84,9 @@ function _wald_density_xy(kind::Symbol, μ::Float64, v::Float64; npts::Int = 300
     σ <= sqrt(eps(Float64)) && return nothing
     if kind == :normal
         dist = Normal(μ, σ)
-        x = collect(range(μ - 4σ, μ + 4σ; length = npts))
+        lo, hi = μ - 4σ, μ + 4σ
+        (isfinite(lo) && isfinite(hi)) || return nothing
+        x = collect(range(lo, hi; length = npts))
         y = pdf.(dist, x)
         return (x, y)
     elseif kind == :lognormal
@@ -95,6 +97,8 @@ function _wald_density_xy(kind::Symbol, μ::Float64, v::Float64; npts::Int = 300
             lo = max(0.0, exp(μ - 4σ))
             hi = exp(μ + 4σ)
         end
+        # A variance too large for a finite plotting range has no drawable density.
+        (isfinite(lo) && isfinite(hi) && hi > lo) || return nothing
         x = collect(range(lo, hi; length = npts))
         y = pdf.(dist, x)
         return (x, y)
@@ -106,6 +110,7 @@ function _wald_density_xy(kind::Symbol, μ::Float64, v::Float64; npts::Int = 300
             lo = max(0.0, logit_inverse(μ - 4σ))
             hi = min(1.0, logit_inverse(μ + 4σ))
         end
+        (isfinite(lo) && isfinite(hi) && hi > lo) || return nothing
         x = collect(range(lo, hi; length = npts))
         y = pdf.(dist, x)
         return (x, y)

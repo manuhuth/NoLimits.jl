@@ -1104,6 +1104,14 @@ This release changes the plotting API without deprecation paths:
   exceeds 30 or needs more than 12 step sizes ends earlier. In the smoke runs the accepted
   steps were at most 5.4 long and took at most 6 step sizes.
 
+### Bug fixes
+
+- `plot_uq_distributions` no longer throws ("start and stop must be finite") when a Wald
+  variance is finite but too large for a finite plotting range, for example a log-scale
+  parameter of a fit whose Hessian is nearly singular. Such a parameter, one with an Inf
+  variance, and a KDE panel whose draws are partly non-finite now show the estimate only
+  and are named in a warning, as parameters without a Wald standard error already were.
+
 ## v0.3.0
 
 ### Breaking
