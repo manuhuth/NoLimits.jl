@@ -1004,6 +1004,11 @@ This release changes the plotting API without deprecation paths:
   change without an option: such fits ended before with the warning about tracked modes
   and `converged = false`; fits without a gap are unchanged. Not with `warm_starts` or
   mini-batching.
+- FOCE (`FOCEI(interaction = false)`) is faster (#641): the outcome distributions with the
+  dispersion parameters at the random-effects prior mean were collected in a boxed vector
+  and narrowed again on every evaluation of the log-joint. They are now built by a typed map
+  when the model has one outcome family, and `FOCEI` and FOCE skip the scan for further
+  outcome types in that case. Estimates and objectives are unchanged.
 
 ## v0.3.0
 

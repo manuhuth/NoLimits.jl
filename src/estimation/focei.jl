@@ -431,6 +431,9 @@ const _FOCEI_MAX_UNION = 4
 # `UnivariateDistribution`) and one dynamic dispatch per observation and call.
 function _focei_narrow(out::Vector{Any})
     isempty(out) && return map(identity, out)
+    # one outcome family (the usual model): no scan for further types (#641)
+    t1 = typeof(first(out))
+    all(x -> typeof(x) === t1, out) && return Vector{t1}(out)
     types = Any[]
     for x in out
         t = typeof(x)
@@ -870,6 +873,12 @@ function _focei_dists_jacobian(
         dists_b, dm, batch_info, θ_re, const_cache, cache, tctx, own, shared_means
     )
     dists === nothing && return nothing
+    _foce_zero_dispersion_rows!(J, dists_b)
+    return (dists, J)
+end
+
+# Behind a function barrier: `dists_b` is typed only at runtime (#641).
+function _foce_zero_dispersion_rows!(J::Matrix, dists_b::Vector)
     offset = 0
     for d in dists_b
         for k in _focei_dispersion_indices(d)
@@ -877,7 +886,7 @@ function _focei_dists_jacobian(
         end
         offset += _focei_paramcount(d)
     end
-    return (dists, J)
+    return J
 end
 
 # The FOCE memo of `tctx` for (dm, batch, constants), or nothing: only for a context built
@@ -927,6 +936,13 @@ function _foce_mixed_dists(
         memo === nothing || (memo.mean_dists = dists_m)
     end
     length(dists_m) == length(dists_b) || return nothing
+    return _foce_mix_all(dists_b, dists_m)
+end
+
+# One outcome family in both vectors: a typed map instead of a boxed vector that is
+# narrowed again (#641, about 40 % of a FOCE fit without an ODE).
+function _foce_mix_all(dists_b::Vector{D}, dists_m::Vector{M}) where {D, M}
+    isconcretetype(D) && isconcretetype(M) && return map(_foce_mix, dists_b, dists_m)
     return _focei_narrow(Any[_foce_mix(d, m) for (d, m) in zip(dists_b, dists_m)])
 end
 
