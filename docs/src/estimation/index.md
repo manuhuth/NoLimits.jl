@@ -158,7 +158,6 @@ mcem_method = NoLimits.MCEM(;
 saem_method = NoLimits.SAEM(;
     maxiters=20,
     mcmc_steps=8,
-    turing_kwargs=(n_adapt=8, progress=false),
 )
 mcmc_method = NoLimits.MCMC(; turing_kwargs=(n_samples=300, n_adapt=100, progress=false))
 

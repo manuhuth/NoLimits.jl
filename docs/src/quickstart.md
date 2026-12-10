@@ -84,7 +84,7 @@ get_random_effects(res)                 # empirical Bayes estimates per subject
 ```
 
 ```
-ComponentVector{Float64}(A0 = 10.287307571175845, k = 0.4906846606420441, omega = 0.16169743770538822, sigma = 0.11738571003728736)
+ComponentVector{Float64}(A0 = 10.287307756042688, k = 0.4906846604812469, omega = 0.16169743760245608, sigma = 0.1173857070442786)
 ```
 
 `NoLimits.summarize(res)` collects all of it into one table:
@@ -101,7 +101,8 @@ Overview
   inference                                : frequentist
   scale                                    : natural
   objective                                : -0.1041
-  iterations                               : 24
+  converged                                : true
+  iterations                               : 30
   free parameters shown (reported / total) : 4 / 4
 
 Parameter estimates

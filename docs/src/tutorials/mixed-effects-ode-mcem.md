@@ -369,7 +369,7 @@ fit_summary
 
 <!- injected:t2-obj ->
 ```text
-(objective = -145.09445415750466,)
+(objective = -145.09445415750474,)
 ```
 
 ### FitResult Summary
@@ -433,7 +433,7 @@ params = NoLimits.get_params(res_mcem; scale=:untransformed)
 
 <!- injected:t2-params ->
 ```text
-(tka = 0.460510639973699, tcl = 1.0113811109312467, tv = 3.4556890246696135, sigma_eps = 0.6965464437846057)
+(tka = 0.4605106399735238, tcl = 1.0113811109313595, tv = 3.455689024669551, sigma_eps = 0.6965464437845948)
 ```
 
 ## Step 6: Visualize Fitted Trajectories

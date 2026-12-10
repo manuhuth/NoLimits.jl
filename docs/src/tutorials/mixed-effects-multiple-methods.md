@@ -345,7 +345,7 @@ objectives
 
 <!- injected:t1-obj ->
 ```text
-(laplace = 140.1909057380775, mcem = -157.18969217858785, saem = -157.25413931476766)
+(laplace = 140.19090573807753, mcem = -157.18969217858782, saem = -157.14664482951272)
 ```
 
 The values differ by construction:
@@ -374,11 +374,11 @@ ParameterComparison
 ===================================================
   parameter   Laplace      MCEM      SAEM      MCMC
 ---------------------------------------------------
-  phi1        31.2235   31.2325   31.2187   31.2502
-  log_vmax     5.0347    5.0390    5.0344    5.0325
-  phi3       639.7143  640.6619  639.5655  639.4835
-  omega        0.1669    0.1649    0.1692    0.1787
-  sigma        0.1126    0.1124    0.1124    0.1189
+  phi1        31.2235   31.2325   31.2165   31.2078
+  log_vmax     5.0347    5.0390    5.0336    5.0319
+  phi3       639.7143  640.6619  639.4051  639.4406
+  omega        0.1669    0.1649    0.1679    0.1788
+  sigma        0.1126    0.1124    0.1129    0.1185
 ```
 
 The agreement is striking: all four recover the same initial size (`phi1 ≈ 31`), log-asymptote (`log_vmax ≈ 5.04`, i.e. ~155), midpoint (`phi3 ≈ 640`), and variability (`omega ≈ 0.17`, `sigma ≈ 0.11`), with differences well within Monte Carlo noise. When estimates line up this cleanly, the conclusions are not an artifact of the algorithm.

@@ -715,7 +715,7 @@ ll_nb = get_marginal_likelihood(res_nb)
 
 <!- injected:t5-obj ->
 ```text
-(poisson_loglik = -675.3141408188691, nb_loglik = -628.8748056868508, difference = 46.4393351320183)
+(poisson_loglik = -675.3141408188691, nb_loglik = -628.8748057360543, difference = 46.43933508281475)
 ```
 
 Both values are marginal log-likelihoods at the parameters returned by the short MCEM runs above (`maxiters = 4`, reported as not converged), so they are lower bounds for the maximized values. The Negative Binomial model has one free parameter more than the Poisson model (`log_r`), and its marginal log-likelihood is higher by about 46. The difference is far larger than the one log-likelihood unit that an additional parameter costs under AIC, which supports the overdispersed model; a formal comparison would first run both fits to convergence. The Poisson model is a limiting case of the Negative Binomial ($r \to \infty$) rather than a parameter restriction at an interior point, so the standard likelihood-ratio test with a $\chi^2_1$ reference distribution does not apply; cross-validation (see [Cross-Validation](../estimation/cv.md)) is an alternative check.

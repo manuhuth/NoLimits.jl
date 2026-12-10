@@ -144,17 +144,17 @@ first(get_df(dm), 8)
 <!- injected:t7-df ->
 ```text
 8×5 DataFrame
- Row │ ID     t        y        D_1      D_2
-     │ Int64  Float64  Float64  Float64  Float64
-─────┼───────────────────────────────────────────────
-   1 │     1      0.0  2.2166   1.84627  -0.00685042
-   2 │     1      1.0  1.70703  1.84627  -0.00685042
-   3 │     1      2.0  1.7515   1.84627  -0.00685042
-   4 │     1      3.0  1.82382  1.84627  -0.00685042
-   5 │     1      4.0  1.946    1.84627  -0.00685042
-   6 │     1      5.0  2.4661   1.84627  -0.00685042
-   7 │     2      0.0  2.77292  2.50905   0.162362
-   8 │     2      1.0  2.31283  2.50905   0.162362
+ Row │ ID     t        y           D_1        D_2
+     │ Int64  Float64  Float64     Float64    Float64
+─────┼──────────────────────────────────────────────────
+   1 │     1      0.0   0.0439225  -0.214162  -1.26234
+   2 │     1      1.0  -1.7361     -0.214162  -1.26234
+   3 │     1      2.0  -2.58303    -0.214162  -1.26234
+   4 │     1      3.0  -4.38667    -0.214162  -1.26234
+   5 │     1      4.0  -5.2918     -0.214162  -1.26234
+   6 │     1      5.0  -6.54972    -0.214162  -1.26234
+   7 │     2      0.0   1.31955     1.7395     0.133814
+   8 │     2      1.0   1.80781     1.7395     0.133814
 ```
 
 The drawn random effects are kept as `D_1` and `D_2` columns, one value per subject - the truth we are about to try to recover.
@@ -213,7 +213,7 @@ Median sampling interval per individual
 Outcome descriptive statistics (observation rows)
   Variable       n          mean            sd           min           q25        median           q75           max
   ------------------------------------------------------------------------------------------------------------------
-  y            720       -0.4404        2.5771      -11.3821       -1.6518        0.1467        1.2184        7.2964
+  y            720       -0.2853        2.5895      -12.1861       -1.5643        0.2119        1.3733        6.9662
 
 Outcome coverage (observation rows)
   y : observed 720, missing 0, unit row
@@ -259,17 +259,17 @@ Overview
   method                                   : laplace
   inference                                : frequentist
   scale                                    : natural
-  objective                                : 745.3179
+  objective                                : 744.6566
   converged                                : true
-  iterations                               : 9
+  iterations                               : 8
   free parameters shown (reported / total) : 3 / 3
 
 Parameter estimates
   parameter      Estimate
   -----------------------
-  mu1              0.8429
-  mu2             -0.4989
-  s                0.4052
+  mu1              0.8520
+  mu2             -0.4933
+  s                0.3976
 
 Outcome data coverage
   outcome       n_obs   n_missing          unit
@@ -280,11 +280,11 @@ Outcome data coverage
 Empirical Bayes random effects summary (across RE levels)
   random effect  component       n          mean            sd           q25        median           q75
   --------------------------------------------------------------------------------------------------
-  D              D_1           120        0.8304        0.8615        0.2754        0.9566        1.3791
-  D              D_2           120       -0.5099        0.5560       -0.9103       -0.4449       -0.1349
+  D              D_1           120        0.8671        0.8345        0.3772        0.8883        1.3652
+  D              D_2           120       -0.4624        0.5887       -0.8202       -0.4306       -0.0648
 ```
 
-The three fixed effects come back close to the values they were simulated at: `mu1` 0.843 against 0.8, `mu2` -0.499 against -0.5, and `s` 0.405 against 0.4.
+The three fixed effects come back close to the values they were simulated at: `mu1` 0.852 against 0.8, `mu2` -0.493 against -0.5, and `s` 0.398 against 0.4.
 
 ## Step 4: The Dependence in the Empirical-Bayes Estimates
 
@@ -331,16 +331,16 @@ Overview
   source_method                            : laplace
   inference                                : frequentist
   scale                                    : natural
-  objective                                : 745.3179
+  objective                                : 744.6566
   interval level                           : 0.9500
   free parameters shown (reported / total) : 3 / 3
 
 Parameter uncertainty summary
   parameter      Estimate    Std. Error      CI Lower      CI Upper
   -----------------------------------------------------------------
-  mu1              0.8429        0.0807        0.6848        1.0011
-  mu2             -0.4989        0.0517       -0.6002       -0.3976
-  s                0.4052        0.0126        0.3813        0.4306
+  mu1              0.8520        0.0785        0.6983        1.0058
+  mu2             -0.4933        0.0503       -0.5918       -0.3948
+  s                0.3976        0.0124        0.3740        0.4227
 
 Outcome data coverage
   outcome       n_obs   n_missing          unit
@@ -351,8 +351,8 @@ Outcome data coverage
 Empirical Bayes random effects summary (across RE levels)
   random effect  component       n          mean            sd           q25        median           q75
   --------------------------------------------------------------------------------------------------
-  D              D_1           120        0.8304        0.8615        0.2754        0.9566        1.3791
-  D              D_2           120       -0.5099        0.5560       -0.9103       -0.4449       -0.1349
+  D              D_1           120        0.8671        0.8345        0.3772        0.8883        1.3652
+  D              D_2           120       -0.4624        0.5887       -0.8202       -0.4306       -0.0648
 ```
 
 Every 95% interval covers the simulation truth.

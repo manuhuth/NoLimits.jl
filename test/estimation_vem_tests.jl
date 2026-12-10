@@ -925,6 +925,7 @@ end
         θ = get_params(res; scale = :untransformed)
         @test abs(get_objective(res) + ll_ex(θ.λ, θ.σ)) < 0.02
         @test get_notes(res).rule_check.nodes[1] > 21
+        meth.refine === :off && @test !get_notes(res).refine_stalled
     end
 
     @testset "saturated success probability scores like Float64 under ForwardDiff (#593)" begin
@@ -950,9 +951,13 @@ end
     fq = x -> (nf[] += 1; far[] = max(far[], maximum(abs, x .- 1)); (x[1]^2 + 1.0e6 * x[2]^2) / 2)
     lo, hi = fill(-Inf, 2), fill(Inf, 2)
     x = [1.0, 1.0]
-    fx, ok, _ = NoLimits._vem_newton_finish!(fq, (G, z) -> (G .= .-[z[1], 1.0e6 * z[2]]), x, lo, hi, 50, 1.0e-5, 1.0e-8)
+    fx, ok, _, stalled = NoLimits._vem_newton_finish!(fq, (G, z) -> (G .= .-[z[1], 1.0e6 * z[2]]), x, lo, hi, 50, 1.0e-5, 1.0e-8)
+    # a failed line search is reported as stalled, the post-fit probes decide (#638)
+    @test stalled
     @test !ok && nf[] == 13 && far[] <= 30.001 && x == [1.0, 1.0] && fx == fq(x)
-    fx, ok, _ = NoLimits._vem_newton_finish!(fq, (G, z) -> (G .= [z[1], 1.0e6 * z[2]]), x, lo, hi, 50, 1.0e-5, 1.0e-8)
+    @test !NoLimits._vem_newton_finish!(fq, (G, z) -> (G .= .-[z[1], 1.0e6 * z[2]]), x, lo, hi, 0, 1.0e-5, 1.0e-8)[4]
+    fx, ok, _, stalled = NoLimits._vem_newton_finish!(fq, (G, z) -> (G .= [z[1], 1.0e6 * z[2]]), x, lo, hi, 50, 1.0e-5, 1.0e-8)
+    @test !stalled
     @test ok && fx < 1.0e-8 && maximum(abs, x) < 1.0e-4
 end
 
