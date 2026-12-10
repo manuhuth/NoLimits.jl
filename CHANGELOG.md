@@ -1097,8 +1097,8 @@ This release changes the plotting API without deprecation paths:
   objective carries the noise of a numerical ODE solution, the finite-difference curvature
   can give a step of several hundred along which the objective does not decrease at any
   length. Such line searches ran 35 to 40 objective evaluations, the first ones at
-  parameter values where the ODE solver is slow. The finish now stops there, and the
-  refinement counts as not converged, as it did when the line search failed. Smoke runs
+  parameter values where the ODE solver is slow. The finish now stops there and is
+  treated like a failed line search (see the entry on stalled finishes below). Smoke runs
   (seed 1, warm): 53.4 to 25.4 s and 96.4 to 79.1 s on two ODE models with unchanged
   estimates. This is a behaviour change without an option: a finish whose Newton step
   exceeds 30 or needs more than 12 step sizes ends earlier. In the smoke runs the accepted
