@@ -1472,8 +1472,10 @@ end
 
 Inner-EBE optimizer for [`Laplace`](@ref), [`FOCEI`](@ref) and [`GHQuadrature`](@ref)
 (and the `ebe_optimizer` options): a damped Newton ascent on the batch log-joint, built
-on the same AD gradient/Hessian and adaptive-jitter Cholesky machinery the
-Laplace approximation already uses.
+on the same AD gradient/Hessian the Laplace approximation already uses. Where `-H` is
+not positive definite the step takes the absolute eigenvalues of `-H` in the coordinates
+scaled by its diagonal, so it does not depend on the units of the random effects
+(block-arrow batches: a diagonal shift of `-H`).
 
 It is the default inner optimizer of `Laplace` and `GHQuadrature`
 (`NewtonInner(x_abstol = 1e-10)`); FOCEI defaults to its Gauss-Newton variant
@@ -1558,9 +1560,24 @@ struct _NewtonSol{U, H}
 end
 _NewtonSol(u, logf, g_norm, converged) = _NewtonSol(u, logf, g_norm, converged, nothing)
 
+# Newton direction Δ = M⁻¹ g, M = -H when that is positive definite. Otherwise the
+# eigenvalues of -H are replaced by their absolute values in the coordinates scaled by
+# |diag(-H)|, so the step does not depend on the units of the random effects: a shift λI in
+# raw coordinates leaves no step along a direction of small curvature (#650).
+function _newton_direction(H::AbstractMatrix, g::AbstractVector)
+    Hneg = Symmetric(-H)
+    chol = cholesky(Hneg, check = false)
+    chol.info == 0 && return chol \ g
+    all(isfinite, Hneg) || return nothing
+    d = [(a = abs(Hneg[i, i]); a > 0 ? inv(sqrt(a)) : one(a)) for i in axes(Hneg, 1)]
+    E = eigen(Symmetric(d .* Hneg .* d'))
+    λ = abs.(E.values)
+    λ .= max.(λ, 1.0e-6 * max(maximum(λ), floatmin(eltype(λ))))
+    return d .* (E.vectors * ((E.vectors' * (d .* g)) ./ λ))
+end
+
 # Damped Newton ascent on b ↦ logf(b) at fixed (Float64) θ. Direction
-# Δ = (-H + λI)⁻¹ g via the adaptive-jitter Cholesky (λ escalation doubles as
-# Levenberg-style globalization away from the mode), Armijo backtracking on
+# Δ from `_newton_direction`, Armijo backtracking on
 # logf. Returns a `_NewtonSol`; `converged=false` signals the caller to fall
 # back to the default quasi-Newton path.
 function _newton_inner_solve(
@@ -1621,13 +1638,8 @@ function _newton_inner_loop(
                 ctx = "newton_inner", tctx = tctx
             )
         )
-        chol, _ = _laplace_cholesky_negH(
-            H; jitter = 1.0e-6, max_tries = 8, growth = 10.0,
-            adaptive = true, scale_factor = 1.0e-6
-        )
-        (chol === nothing || chol.info != 0) &&
-            return _NewtonSol(b, Float64(fval), gn, false)
-        Δ = chol \ g
+        Δ = _newton_direction(H, g)
+        Δ === nothing && return _NewtonSol(b, Float64(fval), gn, false)
         slope = dot(g, Δ)
         (isfinite(slope) && slope > 0) || return _NewtonSol(b, Float64(fval), gn, false)
         α = 1.0
@@ -1708,12 +1720,8 @@ function _newton_exact_loop(
         gn = maximum(abs, g)
         isfinite(gn) || return _NewtonSol(b, fval, Inf, false)
         gn <= newton.g_abstol && return _NewtonSol(b, fval, gn, true, copy(H))
-        chol, _ = _laplace_cholesky_negH(
-            H; jitter = 1.0e-6, max_tries = 8, growth = 10.0,
-            adaptive = true, scale_factor = 1.0e-6
-        )
-        (chol === nothing || chol.info != 0) && return _NewtonSol(b, fval, gn, false)
-        Δ = chol \ g
+        Δ = _newton_direction(H, g)
+        Δ === nothing && return _NewtonSol(b, fval, gn, false)
         slope = dot(g, Δ)
         (isfinite(slope) && slope > 0) || return _NewtonSol(b, fval, gn, false)
         α = 1.0
@@ -3407,6 +3415,11 @@ only up to their tolerances. Near an optimum a line search can therefore fail be
 gradient or objective tolerance of the optimizer is met; such a stop counts as convergence
 only when the checks of item 2 find no further decrease.
 
+If the empirical Bayes modes solved afresh at the estimate give a lower objective than the
+modes the optimizer tracked, the optimizer is restarted from the estimate with the fresh
+modes, at most 3 times. A restart is discarded when it ends at a higher objective or at an
+estimate with a mode near a point where it splits (not with `warm_starts` or mini-batching).
+
 The flag does not assess identifiability. Where the objective is flat along a combination of
 parameters (for example two parameters that enter only through their product), an estimate
 far out in that direction can be flagged as converged; [`compute_uq`](@ref) then reports a
@@ -4471,14 +4484,31 @@ const _STALE_MODE_RESTARTS = 3
 _stale_modes(warm, cold, dm::DataModel; noise = 0.0) =
     isfinite(warm) && isfinite(cold) && warm - cold > _warm_cold_tol(cold, dm, noise)
 
+# The cold solve can end at a local mode of log f (#646). A batch whose tracked mode has the
+# higher log f, by more than `tol(log f)`, gets it back as the start of the next solve.
+# `tracked[bi] === nothing`: no tracked mode. Returns whether any batch did.
+function _keep_better_modes!(b_star, tracked, logf, tol)
+    kept = false
+    for bi in eachindex(b_star)
+        bt = tracked[bi]
+        (bt === nothing || isempty(bt) || length(bt) != length(b_star[bi])) && continue
+        lc, lt = logf(bi, b_star[bi]), logf(bi, bt)
+        (isfinite(lc) && isfinite(lt) && lt - lc > tol(lc)) || continue
+        copyto!(b_star[bi], bt)
+        kept = true
+    end
+    return kept
+end
+
 # The outer solve in rounds: while the tracked modes are stale, solve again from the cold
-# ones; a restart that does not end lower is dropped for the round it began from.
-function _stale_mode_rounds(evaluate, resolve, stale, restore, sol, niter)
+# ones; a restart that does not end lower, or is not `usable`, is dropped for the round it
+# began from.
+function _stale_mode_rounds(evaluate, resolve, stale, restore, sol, niter, usable = _ -> true)
     r = evaluate(sol, niter)
     for _ in 1:_STALE_MODE_RESTARTS
         stale(r) || break
         new = evaluate(resolve(r)...)
-        new.final_obj < r.final_obj || return restore(r, new.niter)
+        (new.final_obj < r.final_obj && usable(new)) || return restore(r, new.niter)
         r = new
     end
     return r
@@ -4898,18 +4928,33 @@ function _fit_laplace_family(
     end
     gap_noise = n_batches * Float64(inner_opts.grad_tol)^2
     function cold_obj!(z)
+        bsc = ebe_cache.bstar_cache
+        tracked = [bsc.has_bstar[bi] ? copy(bsc.b_star[bi]) : nothing for bi in eachindex(bsc.b_star)]
         invalidate!()
-        fill!(ebe_cache.bstar_cache.has_bstar, false)
+        fill!(bsc.has_bstar, false)
         ebe_cache.warm = nothing   # AcceptedWarmStarts: the final solve is cold too
-        return obj_only(z, nothing)
+        o = obj_only(z, nothing)
+        (isfinite(o) && all(isnothing, ebe_cache.power)) || return o
+        # The mode is the maximizer of log f: where the cold solve ended below the mode the
+        # optimizer tracked, solve again from that one (#646).
+        θu = resolve_fitted_parameters(layout, _θt_from_z(z)).untransformed
+        llc = ll_cache isa AbstractVector ? first(ll_cache) : ll_cache
+        lf(bi, b) = _laplace_logf_batch(dm, batch_infos[bi], θu, b, const_cache, llc)
+        if _keep_better_modes!(bsc.b_star, tracked, lf, lc -> _warm_cold_tol(lc, dm, 0.0))
+            foreach(empty!, bsc.pred_θ)   # start from these modes, not from an extrapolated one
+            invalidate!()
+            o = obj_only(z, nothing)
+        end
+        return o
     end
     function evaluate(sol, niter)
-        local fitted, warm_obj, held, converged   # not the variables of the enclosing function
+        local fitted, warm_obj, held, converged, reasons   # not the variables of the enclosing function
         fitted = resolve_fitted_parameters(layout, _θt_from_z(sol.u))
         # the objective the optimizer saw at θ̂, before the probes below move the warm state
         warm_obj = mb === nothing && wall_ref[] !== nothing ? obj_only(sol.u, nothing) : NaN
         # Runs before the cold re-solve below, which discards the probe's warm EB state.
         held = _HeldLogs()   # a round that a restart replaces does not warn
+        reasons = String[]   # why `converged` is false (#646), kept with the round
         converged = Logging.with_logger(held) do
             c = sol.retcode == SciMLBase.ReturnCode.Success
             wall_ref[] === nothing || (
@@ -4917,31 +4962,48 @@ function _fit_laplace_family(
                     c, string(nameof(typeof(method))), dm, opt_use; niter = niter,
                     f = mb === nothing ? obj_z : nothing, g = grad_z, z = sol.u,
                     lb = use_bounds ? lb_z : nothing, ub = use_bounds ? ub_z : nothing,
-                    θt_start = θ0_free_t, θt_hat = fitted.transformed, stalled = _ls_stalled(sol)
+                    θt_start = θ0_free_t, θt_hat = fitted.transformed, stalled = _ls_stalled(sol),
+                    reasons = reasons
                 )
             )
             _foce_of(hmode) && wall_ref[] !== nothing && _warn_foce_flat(grad_z, z0, sol.u, θ0_free_t)
             c
         end
-        return (; sol, niter, fitted, converged, warm_obj, held, final_obj = cold_obj!(sol.u))
+        converged || sol.retcode == SciMLBase.ReturnCode.Success || pushfirst!(
+            reasons, "optimizer return code $(sol.retcode)" *
+                (_ls_stalled(sol) ? " (the line search found no step)" : "")
+        )
+        return (; sol, niter, fitted, converged, warm_obj, held, reasons, final_obj = cold_obj!(sol.u))
     end
-    # FOCEI/FOCE only: the exact-Hessian objective falls without bound towards singular
-    # modes, so a lower value there is no evidence of a better fit.
-    stale(r) = ws === nothing && !(hmode isa _ExactHess) &&
-        _stale_modes(r.warm_obj, r.final_obj, dm; noise = gap_noise)
+    stale(r) = ws === nothing && _stale_modes(r.warm_obj, r.final_obj, dm; noise = gap_noise)
+    # Laplace (#639): the exact-Hessian objective falls without bound towards modes that
+    # split, so a lower value is kept only where no mode of the round is near such a point
+    # (the modes in `ebe_cache` are those of the round just evaluated).
+    function usable(r)
+        hmode isa _ExactHess || return true
+        singular = with_logger(NullLogger()) do
+            _warn_singular_modes(
+                ebe_cache, dm, batch_infos, r.fitted.untransformed, const_cache, ll_cache, ""
+            )
+        end
+        return !singular
+    end
     function resolve(r)
         local s = solve_from(SciMLBase.remake(prob; u0 = r.sol.u))
         return s, r.niter + _iters(s)
     end
     # the modes at the kept estimate again, and the objective at them
     restore(r, niter) = merge(r, (; niter, final_obj = cold_obj!(r.sol.u)))
-    (; sol, niter, fitted, converged, warm_obj, final_obj, held) =
-        _stale_mode_rounds(evaluate, resolve, stale, restore, sol, niter)
+    (; sol, niter, fitted, converged, warm_obj, final_obj, held, reasons) =
+        _stale_mode_rounds(evaluate, resolve, stale, restore, sol, niter, usable)
     _release_logs(held)
+    unconverged(r) = (push!(reasons, r); converged = false)
 
     # No feasible point was ever reached, so `sol.objective` is the infeasibility wall
     # and not a fit; the flat wall otherwise lets the optimizer report success (#247).
     infeasible_fit = wall_ref[] === nothing
+    infeasible_fit && push!(reasons, "the objective was infeasible at every parameter tried")
+    infeasible_fit || isfinite(final_obj) || push!(reasons, "the objective is not finite at the estimate")
     # laplace_power.jl expands at a mean; the empirical Bayes estimates are modes.
     if any(!isnothing, ebe_cache.power)
         fill!(ebe_cache.bstar_cache.has_bstar, false)
@@ -4964,7 +5026,7 @@ function _fit_laplace_family(
     infeasible_fit || !_edge_postfit(
         ebe_cache, dm, batch_infos, fitted.untransformed, const_cache, ll_cache,
         inner_opts.grad_tol, string(nameof(typeof(method)))
-    ) || (converged = false)
+    ) || unconverged("an empirical Bayes mode lies on a support edge where the one-sided approximation does not apply")
     # Modes near an edge where the density is a power with exponent near 0 (#609).
     infeasible_fit || _warn_edge_power(
         ebe_cache, dm, batch_infos, fitted.untransformed, const_cache, ll_cache, hmode,
@@ -4975,15 +5037,15 @@ function _fit_laplace_family(
     infeasible_fit || !_re_kink_postfit(
         string(nameof(typeof(method))), dm, batch_infos, fitted.untransformed,
         ebe_cache.bstar_cache.b_star, const_cache, ll_cache; ghq = false
-    ) || (converged = false)
+    ) || unconverged("an empirical Bayes mode lies at a kink of a random-effect density")
     _warn_warm_cold_gap(
         warm_obj, final_obj, dm, string(nameof(typeof(method))); noise = gap_noise
-    ) && (converged = false)
+    ) && unconverged("the objective differs between the empirical Bayes modes tracked during the fit and those solved afresh at the estimate")
     # FOCEI/FOCE: the Fisher curvature has no singular surface
     hmode isa _ExactHess && !infeasible_fit && isfinite(final_obj) && _warn_singular_modes(
         ebe_cache, dm, batch_infos, fitted.untransformed, const_cache, ll_cache,
         string(nameof(typeof(method)))
-    ) && (converged = false)
+    ) && unconverged("an empirical Bayes mode is near a point where it splits (-H close to singular)")
     summary = FitSummary(
         final_obj,
         !infeasible_fit && converged,
@@ -5005,7 +5067,7 @@ function _fit_laplace_family(
             _natural_from_chart(batch_infos[bi], eb_modes[bi]) for bi in eachindex(batch_infos)
         ]
     )
-    result = FrequentistREResult(sol, final_obj, niter, raw, NamedTuple(), eb_modes)
+    result = FrequentistREResult(sol, final_obj, niter, raw, (; not_converged = reasons), eb_modes)
     return FitResult(
         method, result, summary, diagnostics,
         store_data_model ? dm : nothing, args,

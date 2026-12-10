@@ -1018,6 +1018,43 @@ This release changes the plotting API without deprecation paths:
 - The `VEM` docstring states when a fit depends on the seed (#644): with at most 3 random
   effects per batch and default options the estimates and the objective are the same for
   every `rng`.
+- `NewtonInner` (the default inner solver of `Laplace`, `FOCEI` and `GHQuadrature`): where
+  the negative Hessian of the log-joint is not positive definite, the Newton step now takes
+  its absolute eigenvalues in the coordinates scaled by its diagonal, instead of a multiple
+  of the identity added in raw coordinates (#650). With random effects of very different
+  magnitudes (for example `LogNormal` effects near 2e4 and 5e-3) the shifted step did not
+  move along the directions of small curvature, the solve stopped away from the mode, and
+  the objective was reported as infinite: the Laplace fit of the left-censored viral-load
+  tutorial stayed at its starting values with objective `1e10`. Steps where the negative
+  Hessian is positive definite are unchanged. Block-arrow batches keep the diagonal shift.
+- `Laplace`, `FOCEI` and FOCE fits store why `get_converged` is `false` (#646):
+  `get_notes(res).not_converged` is a vector of strings, one per reason (optimizer return
+  code, post-fit descent probe, parameter checks, empirical Bayes modes on a support edge
+  or at a kink, the tracked/fresh mode gap, modes that split, a non-finite or infeasible
+  objective), and is empty for a converged fit. `get_notes` of these fits returned an
+  empty `NamedTuple` before. Estimates, flags and warnings are unchanged.
+- `Laplace` restarts the outer optimizer from the estimate, at most 3 times, when the
+  empirical Bayes modes solved afresh there give a lower objective than the modes the
+  optimizer tracked, as `FOCEI` and FOCE already do (#639, #646). This includes fits whose
+  batches with `Distributions.Laplace` outcomes use the Fisher-information curvature. A
+  restart is discarded when it ends at a higher objective or at an estimate where an
+  empirical Bayes mode is near a point where it splits (the post-fit test for such modes),
+  since the Laplace objective decreases without bound towards such points. Behaviour
+  change without an option: such fits ended before with the warning about tracked modes
+  and `converged = false`; fits without a gap are unchanged. Not with `warm_starts` or
+  mini-batching.
+- `Laplace`, `FOCEI` and FOCE: the post-fit solve of the empirical Bayes modes from the
+  default start can end at a local mode of an individual's log-joint. Where the mode the
+  optimizer tracked has the higher log-joint at the estimate, the solve is repeated from
+  that mode (#646). Behaviour change without an option: the fixed-effect estimates are the
+  same, the empirical Bayes modes of the affected individuals and the reported objective
+  change (the objective is lower), and the fit is no longer flagged when this was the only
+  source of the tracked/fresh gap.
+- FOCE (`FOCEI(interaction = false)`) is faster (#641): the outcome distributions with the
+  dispersion parameters at the random-effects prior mean were collected in a boxed vector
+  and narrowed again on every evaluation of the log-joint. They are now built by a typed map
+  when the model has one outcome family, and `FOCEI` and FOCE skip the scan for further
+  outcome types in that case. Estimates and objectives are unchanged.
 
 ## v0.3.0
 

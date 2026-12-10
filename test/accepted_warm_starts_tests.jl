@@ -328,14 +328,14 @@ end
             @test !NoLimits._stale_modes(10.0 + 1.0e-6, 10.0, dm_n)
             @test !NoLimits._stale_modes(NaN, 10.0, dm_n)
             # Restart rounds with stubs: solve k ends at the cold objective objs[k].
-            function rounds(objs, stale)
+            function rounds(objs, stale, usable = _ -> true)
                 calls = Symbol[]
                 r = NoLimits._stale_mode_rounds(
                     (sol, niter) -> (; sol, niter, final_obj = objs[sol]),
                     r -> (push!(calls, :restart); (r.sol + 1, r.niter + 10)),
                     r -> stale[r.sol],
                     (r, niter) -> (push!(calls, :restore); merge(r, (; niter))),
-                    1, 10
+                    1, 10, usable
                 )
                 return r.sol, r.niter, calls
             end
@@ -344,6 +344,16 @@ end
             # a restart that does not end lower: the round it began from, with its iterations
             @test rounds([5.0, 4.0, 4.0], [true, true, true]) == (2, 30, [:restart, :restart, :restore])
             @test rounds([5.0, 4.0, 3.0, 2.0, 1.0], fill(true, 5)) == (4, 40, fill(:restart, 3))
+            # #646: a tracked mode with the higher log f replaces the cold one as the start
+            bs = [[0.4], [0.1], [0.3], Float64[]]
+            trk = [[-1.2], [0.2], nothing, Float64[]]
+            lfs(bi, b) = bi == 1 ? (b[1] < 0 ? -1.0 : -6.9) : -abs(b[1])
+            @test NoLimits._keep_better_modes!(bs, trk, lfs, lc -> 1.0e-3)
+            @test bs == [[-1.2], [0.1], [0.3], Float64[]]
+            @test !NoLimits._keep_better_modes!(bs, trk, lfs, lc -> 1.0e-3)
+            # Laplace (#639): a lower restart with a mode that splits is dropped as well
+            @test rounds([5.0, 4.0, 3.0], [true, true, false], r -> r.sol != 3) ==
+                (2, 30, [:restart, :restart, :restore])
 
             # singular-surface check: at c = σ²/(2 Σ y) individual 3 (Σ y = 5) has -H = 0
             # at η = 0, where its mode splits; at c = 0.005 every -H is positive. Dense batches

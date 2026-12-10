@@ -1841,7 +1841,12 @@ end
     dml = DataModel(model, dfl; primary_id = :ID, time_col = :t, likelihood_weights = :lw)
     @test NL._weight_scale(dml) ≈ 1.0e-12
     @test_logs (:warn, r"weights are below 1e-6") NL._warn_small_weights(dml)
-    @test NL.get_converged(fit_model(dml, NL.Laplace())) === false
+    res_lw = fit_model(dml, NL.Laplace())
+    @test NL.get_converged(res_lw) === false
+    # the reason is stored with the fit (#646)
+    @test !isempty(NL.get_notes(res_lw).not_converged)
+    res_ok = fit_model(dm, NL.Laplace())
+    @test isempty(NL.get_notes(res_ok).not_converged) == NL.get_converged(res_ok)
 
     # Zero iterations (e.g. a NaN gradient at the start) is not convergence for a
     # gradient-based optimizer; derivative-free optimizers and unconverged fits are untouched.
@@ -1863,6 +1868,9 @@ end
     @test !NL._ls_stalled((; u = [0.0]))
     @test NL._postfit_converged(false, "Laplace", dm, lbfgs; niter = 5, f = f, g = g, z = [1.0e6, 0.0], stalled = true) === true
     @test NL._postfit_converged(false, "Laplace", dm, lbfgs; niter = 5, f = f, g = g, z = [0.2, 0.0], stalled = true) === false
+    why = String[]
+    @test NL._postfit_converged(false, "Laplace", dm, lbfgs; niter = 5, f = f, g = g, z = [0.2, 0.0], stalled = true, reasons = why) === false
+    @test only(why) isa String
     @test NL._postfit_converged(false, "Laplace", dm, lbfgs; niter = 5, f = f, g = z -> [NaN, 0.0], z = [1.0e6, 0.0], stalled = true) === false
     @test NL._postfit_converged(false, "Laplace", dm, lbfgs; niter = 5, f = f, g = g, z = [1.0e6, 0.0]) === false
     @test NL._postfit_converged(false, "Laplace", dm, OptimizationOptimJL.NelderMead(); niter = 5, f = f, g = g, z = [1.0e6, 0.0], stalled = true) === false
