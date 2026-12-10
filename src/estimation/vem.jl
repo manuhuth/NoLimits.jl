@@ -111,8 +111,9 @@ effects: no inner mode finding or Hessian per objective evaluation, unlike Lapla
 - `expectation = :auto`: how E_q is computed. `:quadrature` uses a Gauss-Hermite rule in
   the base space (7 nodes for scalar random effects, a tensor rule with 5 / 4 nodes per
   dimension for 2 / 3 dimensions; all weights are positive), deterministic and far more
-  accurate than a few draws for small batches. With more than 3 random effects an explicit
-  `:quadrature` uses a Smolyak rule of level 4, whose weights are signed;
+  accurate than a few draws for small batches. An explicit `:quadrature` is rejected with
+  an `ArgumentError` at fit time when a batch has more than 3 random effects: the sparse
+  rule for such a batch has signed weights, over which the ELBO has no upper bound.
   `:mc` uses `n_samples` fixed draws (the paper's sample-average approximation). `:auto`
   picks quadrature for batches with ≤ 3 random effects. A `PlanarFlowFamily` always uses
   draws: `:quadrature` is rejected for it, since on fixed nodes the flow ELBO
@@ -452,6 +453,13 @@ _vem_expectation_mode(method, n::Int) = method.expectation === :auto ?
 # The sample average over M fixed draws has no maximum when the scale of q can grow while
 # the draws stay fixed: M <= n_b for a dense scale or a flow, M = 1 for a diagonal scale (#533).
 function _vem_check_n_samples(method, nb::AbstractVector{Int})
+    # no positive-weight rule beyond 3 REs: over the signed weights of a Smolyak rule the
+    # ELBO is unbounded (#664)
+    (method.expectation === :quadrature && maximum(nb; init = 0) > 3) && throw(
+        ArgumentError(
+            "VEM: expectation = :quadrature is not valid for a batch with $(maximum(nb)) random effects: beyond 3 random effects the quadrature rule has signed weights and the ELBO is unbounded. Use expectation = :auto or :mc (Monte Carlo draws)."
+        )
+    )
     method.n_samples isa Int || return nothing
     M = method.n_samples
     for n in sort!(unique(nb))
@@ -478,10 +486,11 @@ function _vem_draws(
     logdetS0 = sum(log(abs(S0[k, k])) for k in 1:n)
     K = method.flow
     if _vem_expectation_mode(method, n) === :quadrature
-        # 1-3 REs: tensor rule. A Smolyak rule has negative weights, and q can move such a node
-        # to where the log joint falls without limit, which raises the ELBO without limit (#664).
+        # 1-3 REs (more are rejected): tensor rule. A Smolyak rule has negative weights, and q
+        # can move such a node to where the log joint falls without limit, which raises the
+        # ELBO without limit (#664).
         m = n == 1 ? 7 : n == 2 ? 5 : 4
-        g = n <= 3 ? get_anisotropic_grid(fill(1, n), fill(m, n)) : get_sparse_grid(n, m)
+        g = get_anisotropic_grid(fill(1, n), fill(m, n))
         return _VEMDraws(
             Matrix{Float64}(g.nodes), Float64.(g.signs) .* exp.(g.logweights),
             m0, S0, logdetS0, center, K

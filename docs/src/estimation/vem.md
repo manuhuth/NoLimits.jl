@@ -148,6 +148,9 @@ With `DataModel(...; likelihood_weights = :v)` each individual's conditional log
   max(64, 8 n_b) for a `PlanarFlowFamily`). With
   fewer draws than n_b + 1 (dense family and `PlanarFlowFamily`) or a single draw (diagonal
   family) the sample-average ELBO has no maximum, and `fit_model` raises an `ArgumentError`.
+  An explicit `expectation = :quadrature` is rejected in the same way when a batch has more
+  than three random effects (the sparse rule for such a batch has signed weights, over which
+  the ELBO has no upper bound).
   A `PlanarFlowFamily` always uses Monte Carlo draws; `expectation = :quadrature` is rejected
   for it. Each planar layer scales the density by at most a factor 11 (wᵀû ≤ 10), which
   keeps the sample-average ELBO of the flow family bounded. The bound does not give a

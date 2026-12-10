@@ -992,6 +992,11 @@ This release changes the plotting API without deprecation paths:
 - The `VEM` docstring states when a fit depends on the seed (#644): with at most 3 random
   effects per batch and default options the estimates and the objective are the same for
   every `rng`.
+- `VEM(; expectation = :quadrature)` raises an `ArgumentError` at fit time when a batch has
+  more than 3 random effects, pointing to `:auto`/`:mc` (#664). Such a batch used a Smolyak
+  rule of level 4, whose weights are signed, so the ELBO had no upper bound there. Before,
+  the fit ran on that rule. `expectation = :auto` (the default) is unchanged: it uses Monte
+  Carlo draws for these batches.
 
 ## v0.3.0
 

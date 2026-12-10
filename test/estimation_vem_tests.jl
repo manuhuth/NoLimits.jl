@@ -134,6 +134,9 @@ end
     @test NoLimits._vem_check_n_samples(NoLimits.VEM(; family = :diagonal, expectation = :mc, n_samples = 2), [2]) === nothing
     @test NoLimits._vem_check_n_samples(NoLimits.VEM(; n_samples = 1), [2, 3]) === nothing   # quadrature
     @test_throws ArgumentError NoLimits._vem_check_n_samples(NoLimits.VEM(; n_samples = 4), [4])   # :auto -> MC for n_b > 3
+    # explicit quadrature beyond 3 REs would need signed (Smolyak) weights: rejected (#664)
+    @test_throws "expectation = :quadrature is not valid for a batch with 4 random effects" NoLimits._vem_check_n_samples(NoLimits.VEM(; expectation = :quadrature), [2, 4])
+    @test NoLimits._vem_check_n_samples(NoLimits.VEM(; expectation = :quadrature), [1, 3]) === nothing
     # #664: the ELBO rule of 1-3 random effects has positive weights (over the signed weights
     # of a Smolyak rule the ELBO had no upper bound), and an ELBO above the marginal
     # likelihood or a non-finite one is not accepted
