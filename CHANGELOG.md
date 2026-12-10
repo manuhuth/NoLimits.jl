@@ -711,6 +711,19 @@ This release changes the plotting API without deprecation paths:
 - `VEM(; family = PlanarFlowFamily(K), expectation = :quadrature)` raises an
   `ArgumentError` pointing to `:auto`/`:mc`: on fixed quadrature nodes the flow ELBO is
   unbounded and was reported far above log p(y | θ) (#533).
+- `VEM` computes the ELBO of batches with 2 or 3 random effects with a tensor
+  Gauss-Hermite rule (5 and 4 nodes per dimension, 25 and 64 nodes) instead of a Smolyak
+  rule of level 5 and 4 (53 and 69 nodes). The Smolyak rule has negative weights: the joint
+  fit moved such a node to where the log joint density falls steeply (exponential terms in
+  the model), so the ELBO rose without limit (6.9e164 against a log marginal likelihood
+  of -10408 for a growth model with 3 random effects), the refinement started from that
+  point and the fit was reported as converged. In addition, a fit whose joint ELBO is not
+  finite, or exceeds the quadrature log marginal likelihood at the same fixed effects by
+  more than max(1, 0.1%), warns and returns `converged = false`, also after a converged
+  refinement; the comparison is made when all batches use the quadrature rule.
+  `notes.n_nodes` changes, and for models that are not linear Gaussian `notes.elbo` and
+  the estimates of fits without refinement change within the accuracy of the rules
+  (#664).
 
 - The method-developer primitives check their arguments once per call (#533): a batch
   random-effect vector `b` whose length differs from `get_batch_re_dim(batch)` raises a
@@ -1066,6 +1079,26 @@ This release changes the plotting API without deprecation paths:
   The check compares the change of the gradient across the estimate at the
   finite-difference step and at a tenth of it (four gradient evaluations per parameter)
   and runs only for these models.
+- `VEM(; expectation = :quadrature)` raises an `ArgumentError` at fit time when a batch has
+  more than 3 random effects, pointing to `:auto`/`:mc` (#664). Such a batch used a Smolyak
+  rule of level 4, whose weights are signed, so the ELBO had no upper bound there. Before,
+  the fit ran on that rule. `expectation = :auto` (the default) is unchanged: it uses Monte
+  Carlo draws for these batches.
+- The VEM documentation page states when a fit depends on the seed, as the docstring does
+  (#644): fits with at most 3 random effects per batch are the same for every `rng`; for
+  fits from several starts it points to `Multistart`.
+- The damped Newton finish of the `VEM` refinement starts its line search from a step of at
+  most 30 (largest coordinate change on the transformed scale, the step cap of the default
+  optimizer's line search) and tries at most 12 step sizes instead of 40 (#643). When the
+  objective carries the noise of a numerical ODE solution, the finite-difference curvature
+  can give a step of several hundred along which the objective does not decrease at any
+  length. Such line searches ran 35 to 40 objective evaluations, the first ones at
+  parameter values where the ODE solver is slow. The finish now stops there, and the
+  refinement counts as not converged, as it did when the line search failed. Smoke runs
+  (seed 1, warm): 53.4 to 25.4 s and 96.4 to 79.1 s on two ODE models with unchanged
+  estimates. This is a behaviour change without an option: a finish whose Newton step
+  exceeds 30 or needs more than 12 step sizes ends earlier. In the smoke runs the accepted
+  steps were at most 5.4 long and took at most 6 step sizes.
 
 ## v0.3.0
 

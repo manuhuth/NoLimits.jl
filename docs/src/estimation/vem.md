@@ -10,7 +10,7 @@ replaces the marginal likelihood of a mixed-effects model by the evidence lower 
 
 with one Gaussian variational distribution ``q(\eta; \kappa_i)`` per random-effect batch.
 The fixed effects ``\theta`` and all variational parameters ``\kappa`` are optimized
-jointly. The expectation uses a fixed rule per fit: a sparse Gauss-Hermite rule for batches
+jointly. The expectation uses a fixed rule per fit: a Gauss-Hermite rule with positive weights for batches
 with at most three random effects, otherwise a fixed set of standard-normal draws. The
 objective is therefore deterministic and admits quasi-Newton steps and line searches.
 
@@ -148,6 +148,9 @@ With `DataModel(...; likelihood_weights = :v)` each individual's conditional log
   max(64, 8 n_b) for a `PlanarFlowFamily`). With
   fewer draws than n_b + 1 (dense family and `PlanarFlowFamily`) or a single draw (diagonal
   family) the sample-average ELBO has no maximum, and `fit_model` raises an `ArgumentError`.
+  An explicit `expectation = :quadrature` is rejected in the same way when a batch has more
+  than three random effects (the sparse rule for such a batch has signed weights, over which
+  the ELBO has no upper bound).
   A `PlanarFlowFamily` always uses Monte Carlo draws; `expectation = :quadrature` is rejected
   for it. Each planar layer scales the density by at most a factor 11 (wᵀû ≤ 10), which
   keeps the sample-average ELBO of the flow family bounded. The bound does not give a
@@ -186,6 +189,10 @@ With `DataModel(...; likelihood_weights = :v)` each individual's conditional log
   `get_result(res).notes.elbo` is the ELBO of the joint fit (its fixed effects and fitted
   q, also after a refinement). With Monte Carlo draws it is the sample average over the
   fixed draws the fit optimized, biased upward, so it can exceed ``\log p(y \mid \theta)``.
+  A fit whose joint ELBO is not finite, or (when all batches use the quadrature rule)
+  exceeds the quadrature log marginal likelihood at the same fixed effects by more than
+  max(1, 0.1%), is reported with a warning and `converged = false`, also after a converged
+  refinement.
 - `ebe_*`: options of the empirical Bayes modes computed after the fit.
 
 ## Results and Reproducibility
@@ -209,10 +216,26 @@ vd.mean[1]          # q mean of the first individual
 vd.coordinates[1]   # [(re = :η, level = 1, component = 1), (re = :η, level = 1, component = 2)]
 ```
 
-All randomness (Monte Carlo draws, refinement nodes, importance-sampling draws, start
-repair and EBE multistart) comes from the `rng` keyword of `fit_model`, as for
-[SAEM](saem.md) and [MCEM](mcem.md). The default is a fresh `Xoshiro(42)` per call, so
-fits are reproducible by default; pass another seeded generator for different draws.
+All randomness comes from the `rng` keyword of `fit_model`, as for [SAEM](saem.md) and
+[MCEM](mcem.md). The default is a fresh `Xoshiro(42)` per call, so fits are reproducible by
+default. Whether another seed changes the fit depends on the parts that draw from it:
+
+- Batches with at most three random effects (default `expectation`, Gaussian family): the
+  ELBO, the refinement and the reported objective use fixed quadrature nodes, and the fit
+  starts from the model's initial values (or `theta_0_untransformed`). The estimates and the
+  objective are the same for every seed.
+- Batches with more than three random effects, `expectation = :mc` or a `PlanarFlowFamily`:
+  the ELBO uses `n_samples` Monte Carlo draws, a refinement of such batches uses
+  multivariate-t nodes, and their reported objective is an importance-sampling estimate.
+  The estimates and the objective depend on the seed.
+- [`MiniBatch`](minibatch.md) draws its batch subsets from the `rng`.
+- The start repair (only when the start has no finite log-likelihood) and the multistart of
+  the empirical Bayes modes also draw from the `rng`; they do not change the fixed-effect
+  estimates of a fit from a valid start.
+
+Seeds therefore replicate the Monte Carlo error of the draws where draws are used; they do
+not vary the start values. For fits from several starts wrap the method in
+[`Multistart`](multistart.md) or pass `theta_0_untransformed`.
 
 The `serialization` keyword of `fit_model` (default `EnsembleThreads()`) parallelizes the
 per-batch work (ELBO and gradient, initialization, refinement, importance sampling and
