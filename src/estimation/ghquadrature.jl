@@ -55,13 +55,17 @@ For the mode-centered rule `level = 1` is a single-node rule whose value is the
 Laplace approximation; `Laplace()` computes it faster, so use `level ≥ 3` here.
 
 # Keyword Arguments
-- `level = :auto`: Smolyak accuracy level, error-controlled. The fit starts at 5 when some
+- `level = :auto`: error-controlled. Each random-effect coordinate gets the `L`-point
+  Gauss-Hermite rule (the one-dimensional rule of Smolyak level `L`), with `L = 5` when some
   random effect has a distribution other than `Normal`, `MvNormal`, `TDist` or
   `NormalizingPlanarFlow` (bounded support such as `LogNormal` or `Beta`, but also, for
   example, `Cauchy` or `Logistic`) and every batch has at most 3 RE dimensions (the
-  transport-space rule for such REs needs the higher level), else 3; with a `Gamma`,
-  `Exponential`, `Weibull` or `Beta` random effect it starts at 7 when the largest batch has 2
-  dimensions and at 4 when it has 4; afterwards the
+  transport-space rule for such REs needs the higher level), else `L = 3`; with a `Gamma`,
+  `Exponential`, `Weibull` or `Beta` random effect `L = 7` when the largest batch has 2
+  dimensions and `L = 4` when it has 4. A batch of `d ≥ 2` random effects uses the full tensor
+  grid of these rules when it has at most 2000 nodes (`L^d`; the coordinates of `Gamma`,
+  `Exponential`, `Weibull` and `Beta` random effects take their finer rules, see below), and
+  the Smolyak grid of level `L` otherwise. When every batch is scalar, the
   marginal log-likelihood at the estimate is recomputed with the next finer rule
   (level `2L + 1`) and, while the two differ by more than 0.01 (whole data set), the fit is
   refined from the estimate at the finer level (at most 4 refinements; a warning is issued
@@ -81,7 +85,7 @@ Laplace approximation; `Laplace()` computes it faster, so use `level ≥ 3` here
   sum can be inaccurate as well, and the error need not decrease monotonically in the
   level. For batches with two or more random effects the fit therefore compares, at
   the estimate, the marginal log-likelihood under `level` with the next finer rule
-  (`level + 2`) and warns when they differ by more than 0.5; the values and the
+  (`level + 2`, for `:auto` the rules of `L + 2`) and warns when they differ by more than 0.5; the values and the
   batches that fell back to level 1 are stored in `get_notes(res).rule_check`. When the
   finer rule needs more than 2000 nodes per batch, the check is skipped with a warning.
   The ForwardDiff outer gradient differentiates the mode and curvature that place the
@@ -200,7 +204,36 @@ end
 function _ghq_resolve_auto_level(method::GHQuadrature, dm::DataModel, batch_infos)
     method.level === :auto || return method
     maxdim = maximum((get_n_b(info) for info in batch_infos); init = 0)
-    return _with_fields(method, (; level = _ghq_auto_level(dm, maxdim)))
+    L = _ghq_auto_level(dm, maxdim)
+    return _with_fields(method, (; level = maxdim >= 2 ? _GHQTensorLevel(L) : L))
+end
+_ghq_auto_batch_level(dm::DataModel, info::REBatchInfo) =
+    (L = _ghq_auto_level(dm, info); get_n_b(info) >= 2 ? _GHQTensorLevel(L) : L)
+
+# `level = :auto` with batches of several random effects: per coordinate the 1-D rule of the
+# Smolyak level L (L nodes, more on the coordinates with finer rules, `build_sparse_grid`), as
+# the full tensor grid where it has at most `_GHQ_AUTO_MAX_NODES` nodes, else the Smolyak grid
+# of level L. In one dimension the two agree.
+struct _GHQTensorLevel
+    level::Int
+end
+Base.show(io::IO, l::_GHQTensorLevel) = print(io, l.level, " (tensor)")
+
+# Node counts per coordinate of the tensor grid of `_GHQTensorLevel(L)`.
+_ghq_tensor_counts(m, n::Int, L::Int) = fill(L, n)
+function _ghq_tensor_counts(m::PowerEdgeRE, n::Int, L::Int)
+    fine = m.order[1:length(m.dev)]
+    step = length(fine) == 1 ? 4 : 2
+    return [k in fine ? step * (L - 1) + 1 : L for k in 1:n]
+end
+function _ghq_tensor_grid(m, n::Int, L::Int)
+    c = _ghq_tensor_counts(m, n, L)
+    prod(Float64, c) <= _GHQ_AUTO_MAX_NODES || return nothing
+    return get_anisotropic_grid(ones(Int, n), c)
+end
+function _ghq_grid(m::AbstractREMeasure, dm, info, level::_GHQTensorLevel)
+    g = _ghq_tensor_grid(m, get_n_b(info), level.level)
+    return g === nothing ? _ghq_grid(m, dm, info, level.level) : g
 end
 
 function GHQuadrature(;
@@ -301,7 +334,7 @@ function _ghq_batch_ll(
         n_prior::Union{Nothing, Base.RefValue{Int}} = nothing,   # counts batches whose rule misses the mode
         scale::NamedTuple = NamedTuple()   # `_ghq_scale_kwargs` of the method
     )
-    level === :auto && (level = _ghq_auto_level(dm, info))
+    level === :auto && (level = _ghq_auto_batch_level(dm, info))
     T = eltype(θu_re)
     # A stored (natural-scale) mode of a simplex RE on the chart layout of `info`.
     b_star === nothing || (b_star = _chart_from_natural(info, b_star))
@@ -409,7 +442,9 @@ function _ghq_tree_ll(dm, dmc, info, θ, re::KinkNestRE{T}, const_cache, ll_cach
     _edge_foreach_coord(dmc, info, _batch_re_dists(dmc, info, θ_re, ll_cache)) do j, name, d
         k = findfirst(==(j), re.R)
         pri[k] = d
-        rules[k] = get_sparse_grid(1, level isa Int ? level : get(level, name, 1))
+        rules[k] = get_sparse_grid(
+            1, level isa Int ? level : level isa _GHQTensorLevel ? level.level : get(level, name, 1)
+        )
         return nothing
     end
     any(isnothing, pri) && return nothing
@@ -1005,9 +1040,13 @@ end
 
 # Pre-build all grids needed for this fit so concurrent use is thread-safe.
 function _prepopulate_ghq_cache(dm::DataModel, batch_infos, level)
-    if level === :auto
+    if level === :auto || level isa _GHQTensorLevel
         for info in batch_infos
-            get_n_b(info) > 0 && get_sparse_grid(get_n_b(info), _ghq_auto_level(dm, info))
+            n = get_n_b(info)
+            n > 0 || continue
+            lv = level === :auto ? _ghq_auto_batch_level(dm, info) : level
+            lv isa Int && (get_sparse_grid(n, lv); continue)
+            _ghq_tensor_grid(nothing, n, lv.level) === nothing && get_sparse_grid(n, lv.level)
         end
         return nothing
     end
@@ -1025,7 +1064,11 @@ end
 
 # Node-count upper bound for a batch grid, without building it.
 function _batch_grid_bound(dm::DataModel, info::REBatchInfo, level)
-    level === :auto && (level = _ghq_auto_level(dm, info))
+    level === :auto && (level = _ghq_auto_batch_level(dm, info))
+    if level isa _GHQTensorLevel
+        t = Float64(level.level)^get_n_b(info)
+        return t <= _GHQ_AUTO_MAX_NODES ? t : ghq_points_bound(get_n_b(info), level.level)
+    end
     level isa Int && return ghq_points_bound(get_n_b(info), level)
     dims, levels = _anisotropic_dims_levels(dm, info, level)
     return prod(ghq_points_bound(d, l) for (d, l) in zip(dims, levels); init = 1.0)
@@ -1422,12 +1465,13 @@ const _GHQ_RULE_CHECK_TOL = 0.5
 const _GHQ_AUTO_MAX_REFINE = 4
 const _GHQ_AUTO_MAX_NODES = 2_000
 _ghq_next_level(level::Int, maxdim::Int) = maxdim <= 1 ? 2level + 1 : level + 2
+_ghq_next_level(level::_GHQTensorLevel, maxdim::Int) = _GHQTensorLevel(level.level + 2)
 
 # Post-fit accuracy check for multi-RE batches (#424), which `:auto` does not refine: the
 # marginal at θ̂ under the fitted rule and the next finer one, and the batches whose signed
 # sum fell back to the level-1 rule. Stored in the result notes; warns when they disagree.
 function _ghq_rule_check(dm, batch_infos, θu, const_cache, ll_cache, level, bstars, scale = NamedTuple())
-    level isa Int || return NamedTuple()
+    level isa Union{Int, _GHQTensorLevel} || return NamedTuple()
     maxdim = maximum(get_n_b, batch_infos; init = 0)
     maxdim >= 2 || return NamedTuple()
     L2 = _ghq_next_level(level, maxdim)

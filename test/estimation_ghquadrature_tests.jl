@@ -878,6 +878,33 @@ end
         params = NoLimits.get_params(res; scale = :untransformed)
     end
 
+    # ── level = :auto: the tensor grid of the L-point rules while it has ≤ 2000 nodes ──
+    @testset ":auto uses the tensor grid when it is small" begin
+        # in one dimension the Smolyak level L is the L-point rule
+        for L in 1:7
+            @test NoLimits.get_sparse_grid(1, L).nodes == NoLimits.get_anisotropic_grid([1], [L]).nodes
+        end
+        @test size(NoLimits._ghq_tensor_grid(nothing, 2, 3).nodes, 2) == 9
+        @test size(NoLimits._ghq_tensor_grid(nothing, 6, 3).nodes, 2) == 729
+        @test NoLimits._ghq_tensor_grid(nothing, 7, 3) === nothing   # 2187 nodes: Smolyak
+        # crossed ID and SITE, one ID per site: batches of two scalar random effects
+        dfm = DataFrame(
+            ID = [1, 1, 2, 2, 3, 3], SITE = [:A, :A, :B, :B, :C, :C],
+            t = [0.0, 1.0, 0.0, 1.0, 0.0, 1.0], y = [1.0, 1.1, 0.9, 1.0, 1.2, 1.1]
+        )
+        dmm = DataModel(fx_mg_model(), dfm; primary_id = :ID, time_col = :t)
+        _, infos, _ = NoLimits._build_re_batch_infos(dmm, NamedTuple())
+        m = NoLimits._ghq_resolve_auto_level(GHQuadrature(), dmm, infos)
+        @test m.level == NoLimits._GHQTensorLevel(3)
+        @test all(NoLimits._batch_grid_bound(dmm, info, m.level) == 9 for info in infos)
+        @test NoLimits._ghq_resolve_auto_level(GHQuadrature(), dm, NoLimits._build_re_batch_infos(dm, NamedTuple())[2]).level === 3
+        # the same fit as the explicit per-RE levels, whose grid is the same tensor grid here
+        ra = fit_model(dmm, GHQuadrature(optim_kwargs = (; maxiters = 3)))
+        rn = fit_model(dmm, GHQuadrature(level = (η_id = 3, η_site = 3), optim_kwargs = (; maxiters = 3)))
+        @test get_objective(ra) == get_objective(rn)
+        @test NoLimits.get_params(ra; scale = :untransformed) == NoLimits.get_params(rn; scale = :untransformed)
+    end
+
     # ── level = :auto refines until successive rules agree to 1e-2 nats (#456) ──
     @testset ":auto level reaches the fine-rule estimate" begin
         rng = Xoshiro(2)

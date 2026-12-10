@@ -3454,7 +3454,7 @@ function get_loglikelihood(
         _greedy_foreach(length(batch_infos), length(caches)) do bi, c
             w = _batch_weight(dm, get_inds(batch_infos[bi]))
             iszero(w) && return
-            lvl = level === :auto ? _ghq_auto_level(dm, batch_infos[bi]) : level
+            lvl = level === :auto ? _ghq_auto_batch_level(dm, batch_infos[bi]) : level
             parts[bi] = w * _ghq_batch_ll(
                 dm, batch_infos[bi], θu_re, const_cache, caches[c], lvl; inner = inner,
                 scale = _ghq_scale_kwargs(get_method(res))
@@ -3580,8 +3580,9 @@ Laplace, FOCEI, VEM, SAEM, MCEM, GHQuadrature.
 
 # Keyword Arguments
 - `level`: Smolyak accuracy level. The default `:auto` starts at the level of a
-  `GHQuadrature` fit (otherwise at the `GHQuadrature(level = :auto)` base level, 3, or 5
-  for bounded random effects of dimension up to 3) and refines it. With scalar random
+  `GHQuadrature` fit (otherwise at the `GHQuadrature(level = :auto)` base level `L`: 3, or
+  5, 7 or 4 for bounded random effects, see [`GHQuadrature`](@ref)) and refines it. It
+  uses Smolyak grids, also after a `level = :auto` fit whose batches used tensor grids. With scalar random
   effects it compares level L with 2L + 1, as the `GHQuadrature(level = :auto)` fit does,
   and returns the finer value once the two agree within 0.01 nats. With
   multi-dimensional batches, whose quadrature error alternates between odd and even
@@ -3894,6 +3895,7 @@ function _quadrature_auto_level(dm::DataModel, res::FitResult, kw; tol = 1.0e-2,
     _, batch_infos, _ = _build_re_chart_batch_infos(dm, cre)
     infos = [info for info in batch_infos if get_n_b(info) > 0]
     fit_lvl = get_result(res) isa GHQuadratureResult ? _ghq_fit_level(res) : :auto
+    fit_lvl isa _GHQTensorLevel && (fit_lvl = fit_lvl.level)
     lvl = fit_lvl isa Integer ? Int(fit_lvl) :
         maximum((_ghq_auto_level(dm, info) for info in infos); init = 3)
     scalar = maximum(get_n_b, infos; init = 0) <= 1

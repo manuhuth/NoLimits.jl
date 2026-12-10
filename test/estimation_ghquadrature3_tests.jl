@@ -751,6 +751,9 @@ end
     for y in ([-0.2, 0.1, -0.5], [0.9, 1.3, 1.1]), a in (0.3, 1.0)
         dm = DataModel(two, DataFrame(ID = "s1", t = ts, y = y); primary_id = :ID, time_col = :t)
         @test [NoLimits._ghq_auto_level(dm, d) for d in 1:5] == [5, 7, 5, 4, 3]
+        # :auto: the tensor grid of the 7-point rule, the 25-point rule on the Gamma coordinate
+        @test NoLimits._ghq_auto_batch_level(dm, only(NoLimits._build_re_batch_infos(dm, NamedTuple())[2])) ==
+            NoLimits._GHQTensorLevel(7)
         x0 = [a, 0.5, 0.5]
         f = x -> NoLimits.ghq_marginal(dm, ComponentArray(a = x[1], b = x[2], σ = x[3]); level = :auto)
         @test f(x0) ≈ exact(x0, y) atol = 0.01      # error before: 0.07 to 0.45
