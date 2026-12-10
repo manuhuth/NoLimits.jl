@@ -1044,6 +1044,11 @@ This release changes the plotting API without deprecation paths:
   the objective was reported as infinite: the Laplace fit of the left-censored viral-load
   tutorial stayed at its starting values with objective `1e10`. Steps where the negative
   Hessian is positive definite are unchanged. Block-arrow batches keep the diagonal shift.
+  The step is at most one unit long in the scaled coordinates (#678): a longer step along a
+  direction of small or negative curvature could land on another, lower stationary point of
+  the log-joint, so the modes tracked during the fit and those solved afresh at the estimate
+  differed and default `Laplace` fits of small closed-form growth models ended far from the
+  optimum, not converged.
 - `Laplace`, `FOCEI` and FOCE fits store why `get_converged` is `false` (#646):
   `get_notes(res).not_converged` is a vector of strings, one per reason (optimizer return
   code, post-fit descent probe, parameter checks, empirical Bayes modes on a support edge
