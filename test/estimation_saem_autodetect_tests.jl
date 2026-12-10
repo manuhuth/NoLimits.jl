@@ -708,7 +708,19 @@ end
             warned = any(l -> startswith(l.message, "$label: resid_var_param = "), logs)
             @test warned == !(kept == target || dz == :(Normal(a, 0.5)))
         end
+        # Detected sd `s * late` (#642): a closed-form target only while no parameter of the
+        # numeric M-step (here `a`) enters the outcome side; z's bare `s` is dropped with it.
+        if dy == :(Normal(a + η, s * late))
+            prop = (; σ = :s, prop = true)
+            @test NoLimits._saem_parse_outcome_builtin_target(dy, Set([:s])) == prop
+            kept_prop(c) = NoLimits._saem_drop_prop_targets(dm_ext, (; y = prop), (; η = :ω), (;), (;), c)
+            @test kept_prop((;)) == (;) && kept_prop((; a = 0.1)) == (; y = prop)
+            @test NoLimits._saem_resolve_closed_form_config(dm_ext, NoLimits.SAEM().saem).resid_var_param == (;)
+        end
     end
+    # its statistic is ((y - μ) / g)² with g = sd / s; none at g = 0
+    @test NoLimits._saem_push_outcome_stat(nothing, Normal(2.0, 0.6), 2.5, Float64, 0.3).s1 ≈ 0.0625
+    @test NoLimits._saem_push_outcome_stat(nothing, Normal(0.0, 0.0), 2.5, Float64, 0.3) === nothing
 
     # two of three outcomes share s: their statistics are pooled, not overwritten
     st(s1) = (; family = :normal, s1, s2 = 0.0, ss = 0.0, n = 4)

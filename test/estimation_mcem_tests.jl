@@ -1530,6 +1530,15 @@ end
     o(s) = NoLimits._saem_obsLL(dm, bis, θ, cc, llc[s], b_cur; serialization = s)
     @test o(thr) === o(ser)
     @test o(ser) ≈ NoLimits.loglikelihood(dm, θ, NoLimits._eta_from_eb(dm, bis, b_cur, cc, θ)) rtol = 1.0e-12
+    # With SaemixMH chain states the pass syncs their per-individual log-likelihoods, and an
+    # E-step at this θ and b starts from them (#642).
+    rn = NoLimits.get_re_names(NoLimits.get_random(NoLimits.get_model(dm)))
+    c1 = llc[ser] isa Vector ? llc[ser][1] : llc[ser]
+    sts = [[NoLimits._saemixmh_init_state(dm, bis[bi], θ, cc, c1, MersenneTwister(bi), rn, 0.5; b0 = b_cur[bi])] for bi in 1:nb]
+    @test NoLimits._saem_obsLL(dm, bis, θ, cc, llc[ser], b_cur; serialization = ser, chain_states = sts, dm_s = dm) === o(ser)
+    @test NoLimits._saemixmh_ll_synced(sts[1][1], dm, θ)
+    sts[1][1].b[1] += 0.1
+    @test !NoLimits._saemixmh_ll_synced(sts[1][1], dm, θ)
     bb(s, upd) = NoLimits._saem_bad_batches(
         dm, bis, upd, θ, bad_chains, nc, cc, llc[s]; serialization = s
     )

@@ -74,6 +74,28 @@ This release changes the plotting API without deprecation paths:
   `louis = false` uses, so `get_converged` can differ from the old default for the same seed;
   a fit made with `store_data_model = false` needs `compute_uq(res; dm)` with the fitted
   data; `save_fit` drops the deferred state. `MCEM(louis = :online)` stays eager.
+- The closed-form M-step of `SAEM` and `MCEM` (also through the `saem_*` and `mcem_*`
+  primitives) now covers the residual SD of a Normal outcome with a proportional standard
+  deviation, `Normal(f, σ * g)` such as `Normal(f, σ * f)`: σ² is the mean of
+  `(y - f)² / g²` over the draws, as in saemix (#642). It applies to an autodetected `σ`
+  that occurs nowhere else, and only while no parameter of the numeric M-step enters
+  `@formulas` or the differential-equation blocks; a model with an RE-distribution mean for
+  every structural parameter then needs no numeric M-step and no derivative of the model.
+  An iteration with a draw at `g = 0` adds no statistic (the first such iteration uses the
+  numeric M-step). Seeded `SAEM` and `MCEM` results of such models change within Monte
+  Carlo error.
+- `SAEM` with the `SaemixMH` sampler: the likelihood pass for the progress value
+  (`progress`, `verbose` or `store_obsLL`) also provides the start of the next E-step for
+  the first chain, which saves one likelihood pass per iteration (#642). Estimates are
+  unchanged. The value shown and stored in `obsLL_hist` is now evaluated at the state of
+  the first chain; it differs from the value before in iterations in which the scale or
+  centering step moved the random effects.
+- Default change: `SAEM` runs up to `maxiters = 600` iterations instead of 300 (#637).
+  `t0` and `anneal_iters` stay `maxiters ÷ 2`, so the stabilization phase has 300
+  iterations instead of 150. The convergence check runs in iterations 307, 331, 356, 406
+  and 506 (before 157, 181 and 206), and the earliest early stop is at iteration 382
+  (before 232). A fit that does not stop early takes about twice as long. Seeded `SAEM`
+  results change; `SAEM(maxiters = 300)` gives the schedule from before.
 - `RealLiePSDMatrix` with `fix_eigenvalues`: when two or more fixed eigenvalues of one block
   are equal (log-eigenvalues within `sqrt(eps())`, which are then set to one value), the
   rotation coefficients between these dimensions are no longer free parameters (#630).

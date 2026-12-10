@@ -723,7 +723,7 @@ end
     sd_g = NoLimits._saem_anneal_sd(0.8, 1.0e-5, 150, 150, :gamma, 150, 0.65)
     @test sd_g ≈ 0.8 * 75^(-0.65)
     @test NoLimits._saem_anneal_sd(0.8, 1.0e-5, 300, 150, :gamma, 150, 0.65) == sd_g
-    @test_throws ArgumentError NoLimits.SAEM(; anneal_iters = 400)
+    @test_throws ArgumentError NoLimits.SAEM(; anneal_iters = 700)
 end
 
 @testset "SAEM constants_re" begin

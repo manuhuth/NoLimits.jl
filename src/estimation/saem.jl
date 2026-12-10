@@ -568,11 +568,11 @@ that `Laplace`/`FOCEI`/`GHQuadrature` maximize.
   pruning would reduce the active count below this floor, the most-recent snapshots are
   kept unconditionally regardless of their weight.
 - `t0`: burn-in iterations before stochastic approximation averaging begins. Defaults to
-  `maxiters ÷ 2` (150 with the default `maxiters=300`). An explicit `t0` that leaves no
+  `maxiters ÷ 2` (300 with the default `maxiters=600`). An explicit `t0` that leaves no
   decreasing-step phase (`t0 >= maxiters - sa_burnin_iters - 1` under `:robbins_monro`)
   gives a warning.
 - `kappa::Float64 = 0.65`: step-size decay exponent for the Robbins-Monro schedule.
-- `maxiters::Int = 300`: maximum number of SAEM iterations.
+- `maxiters::Int = 600`: maximum number of SAEM iterations.
 - `sa_schedule = :robbins_monro`: step-size schedule, `:robbins_monro`, `:two_phase` or
   `:custom`. `sa_burnin_iters::Int = 6` iterations with γ = 0 (no SA update, no M-step) come
   first in every built-in schedule.
@@ -602,8 +602,8 @@ that `Laplace`/`FOCEI`/`GHQuadrature` maximize.
   drift tests must pass before the fit stops early. A fit also stops early when a check of
   the likelihood score at the mean of the last `h = convergence_window ÷ 2` iterates puts them
   close to the maximum, and with them the mean of the iterates `3h` iterations earlier; it runs
-  at the end of stabilization and `h`, `2h`, `4h`, ... iterations later (iterations 157, 181
-  and 206 by default). A terminal phase follows, up to `convergence_window` more iterations after
+  at the end of stabilization and `h`, `2h`, `4h`, ... iterations later (iterations 307, 331,
+  356, 406 and 506 by default). A terminal phase follows, up to `convergence_window` more iterations after
   the drift tests and `convergence_window + h` after the check (fewer if `maxiters` is reached),
   with step size `γ_j = 1/j`, where `j` starts at `⌈1/γ⌉` for the `γ` of the iteration at which
   the tests passed. The fit returns the last iterate.
@@ -613,7 +613,7 @@ that `Laplace`/`FOCEI`/`GHQuadrature` maximize.
   phase 1 for `:two_phase`) outside any active SA-anneal clamp and, with `anneal_to_fixed`,
   after `anneal_iters`. The check can first pass in the first such iteration and the drift
   tests after `convergence_window + consecutive_params - 1`; the terminal phase follows (the
-  earliest stop is at iteration 232 by default).
+  earliest stop is at iteration 382 by default).
 - `suffstats`: custom sufficient statistics function, or `nothing` to use the built-in. It
   receives the `DataModel` and must apply `get_weights(dm)` itself; it cannot be combined
   with `likelihood_weights` (nor can `q_from_stats` or `mstep_closed_form`). With
@@ -709,9 +709,9 @@ that `Laplace`/`FOCEI`/`GHQuadrature` maximize.
     step of each kept), so a Turing sampler is set up once per batch and chain. This
     resembles nlmixr2's `covMethod = "sa"` without claiming identical numerics. The phase is decoupled from the cooling schedule: averaging with
     the step sizes γ_k of the parameter updates would leave an effective sample size of
-    about 16 iterations at `maxiters = 300` under the default schedule, and about 76 or 51
-    at the earliest early stop by the score check (iteration 232) or the drift tests
-    (iteration 259), too few for the score cross-products.
+    about 22 iterations at `maxiters = 600` under the default schedule, and about 76 or 51
+    at the earliest early stop by the score check (iteration 382) or the drift tests
+    (iteration 409), too few for the score cross-products.
   - `:online`: equal-weight averaging over the decreasing-step iterations of the fit itself,
     at no extra cost (resembles nlmixr2's `covMethod = "fim"`). With fewer than 20 such
     iterations no information is stored and `compute_uq` falls back to the marginal Hessian
@@ -761,7 +761,7 @@ function SAEM(;
         q_store_max::Int = 50,
         q_store_epsilon::Real = 1.0e-10,
         q_store_min::Int = 0,
-        maxiters = 300,
+        maxiters = 600,
         t0 = nothing,
         kappa = 0.65,
         rtol_theta = 1.0e-3,
@@ -1231,7 +1231,8 @@ function _saem_build_var_lb_target_set(
         hasproperty(θ0_u, resid_var_param) &&
             (resid_var_param in targets || push!(targets, resid_var_param))
     elseif resid_var_param isa NamedTuple
-        for sym in values(resid_var_param)
+        for t in values(resid_var_param)
+            sym = _saem_is_prop_target(t) ? t.σ : t
             sym isa Symbol || continue
             hasproperty(θ0_u, sym) && (sym in targets || push!(targets, sym))
         end
@@ -1722,7 +1723,13 @@ function _saem_parse_outcome_builtin_target(dist_expr, fixed_set::Set{Symbol})
     if cname == :Normal
         length(dist_expr.args) == 3 || return nothing
         σarg = dist_expr.args[3]
-        return (σarg isa Symbol && σarg in fixed_set) ? σarg : nothing
+        σarg isa Symbol && return σarg in fixed_set ? σarg : nothing
+        # sd `σ * g` (proportional error): one bare fixed effect among the factors
+        if σarg isa Expr && σarg.head === :call && σarg.args[1] === :*
+            s = filter(a -> a isa Symbol && a in fixed_set, σarg.args[2:end])
+            length(s) == 1 && return (; σ = s[1], prop = true)
+        end
+        return nothing
     elseif cname == :LogNormal
         length(dist_expr.args) == 3 || return nothing
         μarg = dist_expr.args[2]
@@ -1757,6 +1764,33 @@ function _saem_parse_outcome_builtin_target(dist_expr, fixed_set::Set{Symbol})
     end
     return nothing
 end
+
+# Target of a Normal outcome with sd `σ * g`: the update is σ² = mean((y - μ)² / g²), as for the
+# proportional error model in saemix. The statistic is free of θ only while no parameter of the
+# numeric M-step enters the outcome side, so otherwise (or when another target shares σ) the
+# target is dropped and σ stays numeric.
+_saem_is_prop_target(t) = t isa NamedTuple && get(t, :prop, false) === true
+function _saem_drop_prop_targets(
+        dm::DataModel, resid_var_param, re_cov_params::NamedTuple, re_mean_params::NamedTuple,
+        hmm_emission_params::NamedTuple, constants::NamedTuple
+    )
+    (resid_var_param isa NamedTuple && any(_saem_is_prop_target, values(resid_var_param))) ||
+        return resid_var_param
+    free = [n for n in get_names(get_fixed(get_model(dm))) if !haskey(constants, n)]
+    numeric = _saem_numeric_mstep_names(
+        re_cov_params, re_mean_params, resid_var_param, hmm_emission_params, false, free
+    )
+    exact = isdisjoint(numeric, _compute_obs_fe_syms(get_model(dm)))
+    targets = collect(values(resid_var_param))
+    syms_of(t) = _saem_collect_target_symbols!(Symbol[], t)
+    alone(t) = all(u -> u == t || isdisjoint(syms_of(u), syms_of(t)), targets)
+    # a dropped σ is used elsewhere for every other target that holds it
+    dropped = reduce(vcat, [syms_of(t) for t in targets if _saem_is_prop_target(t) && !(exact && alone(t))]; init = Symbol[])
+    return NamedTuple(k => t for (k, t) in Base.pairs(resid_var_param) if isdisjoint(syms_of(t), dropped))
+end
+# Per target column: the current σ of a proportional target, else `nothing`.
+_saem_prop_scales(::Val{K}, targets::NamedTuple, θ, ::Type{T}) where {K, T} =
+    map(t -> _saem_is_prop_target(t) ? T(getproperty(θ, t.σ)) : nothing, NamedTuple{K}(targets))
 
 function _saem_autodetect_resid_var_param(dm::DataModel, fixed_set::Set{Symbol})
     ir = get_formulas_ir(get_formulas(get_model(dm)))
@@ -1975,7 +2009,8 @@ function _saem_check_outcome_targets(dm::DataModel, resid_var_param)
                     p == p0 && continue
                     push!(used, col)
                     pos = haskey(targets, col) ? _saem_outcome_target_pos(d, targets[col]) : Pair{Symbol, Int}[]
-                    want = ntuple(k -> (s => k) in pos ? getproperty(θ, s) : p0[k], length(p))
+                    prop = haskey(targets, col) && _saem_is_prop_target(targets[col])
+                    want = ntuple(k -> (s => k) in pos ? (prop ? c * p0[k] : getproperty(θ, s)) : p0[k], length(p))
                     all(isapprox.(p, want; rtol = 1.0e-6, atol = 1.0e-12)) || push!(wrong, s)
                 end
             end
@@ -3470,7 +3505,8 @@ function _saem_collect_hmm_stats_individual(
     return (NamedTuple(pairs), true)
 end
 
-function _saem_push_outcome_stat(prev, dist, y, T::Type)
+# `sc`: the current σ of a proportional target (sd `σ * g`), else `nothing`.
+function _saem_push_outcome_stat(prev, dist, y, T::Type, sc = nothing)
     ismissing(y) && return prev
     family = _saem_outcome_family(dist)
     family == :unsupported && return nothing
@@ -3479,6 +3515,11 @@ function _saem_push_outcome_stat(prev, dist, y, T::Type)
 
     if family == :normal
         resid = yy - T(dist.μ)
+        if sc !== nothing
+            # (y - μ) / g with g = sd / σ; a draw with g = 0 gives no statistic in this iteration
+            resid *= sc / T(dist.σ)
+            isfinite(resid) || return nothing
+        end
         s1 = resid * resid
         s2 = zero(T)
         ss = s1
@@ -3578,22 +3619,23 @@ function _saem_collect_outcome_stats_individual(
     η_ind isa NamedTuple && (η_ind = ComponentArray(η_ind))
     sol_acc = sol_accessors === nothing ? NamedTuple() : sol_accessors
     cols = _saem_target_cols(obs_series, obs_targets)
+    scales = _saem_prop_scales(cols, obs_targets, θ, Tstats)
     # One entry per target column; `n = 0` marks a column without observed rows.
     if isempty(obs_rows) || !_needs_rowwise_random_effects(dm, idx; obs_only = true)
         return _saem_outcome_stats_rows(
             model, model.formulas.obs, θ, η_ind, cache, sol_acc, const_cov, obs_series,
-            cols, vrows, nothing, nothing, rng, Tstats
+            cols, vrows, nothing, nothing, rng, Tstats, scales
         )
     end
     lay = _row_re_static_layout(dm, idx, η_ind, cache, length(obs_rows))
     lay !== nothing && return _saem_outcome_stats_rows(
         model, model.formulas.obs, θ, η_ind, cache, sol_acc, const_cov, obs_series,
-        cols, vrows, lay.axs, lay.row_map, rng, Tstats
+        cols, vrows, lay.axs, lay.row_map, rng, Tstats, scales
     )
     lay_any = _row_re_layout(dm, idx, η_ind, cache, length(obs_rows))
     return _saem_outcome_stats_rows(
         model, model.formulas.obs, θ, η_ind, cache, sol_acc, const_cov, obs_series,
-        cols, vrows, lay_any.axs, lay_any.row_map, rng, Tstats
+        cols, vrows, lay_any.axs, lay_any.row_map, rng, Tstats, scales
     )
 end
 
@@ -3609,9 +3651,10 @@ end
 function _saem_outcome_stats_rows(
         model::M, obs_f::F, θ, η_ind, cache::_LLCache, sol_acc::SA, const_cov::CC,
         obs_series::NamedTuple, ::Val{K}, vrows::Vector{V}, axs::AX, row_map::RM,
-        rng::AbstractRNG, ::Type{T}
-    ) where {M, F, SA, CC, K, V, AX, RM, T}
-    ys = NamedTuple{K}(obs_series)
+        rng::AbstractRNG, ::Type{T}, scales::SC
+    ) where {M, F, SA, CC, K, V, AX, RM, T, SC}
+    # (values, scale) per column: a map over four NamedTuples is not unrolled
+    ys = map(tuple, NamedTuple{K}(obs_series), scales)
     empty_stat = (family = :none, s1 = zero(T), s2 = zero(T), ss = zero(T), n = 0)
     acc = NamedTuple{K}(ntuple(_ -> empty_stat, length(K)))
     ctx0 = if row_map === nothing
@@ -3636,7 +3679,7 @@ function _saem_outcome_stats_rows(
         end
         obs = obs_f(ctx, sol_acc, const_cov, vrows[i])
         res = map(
-            (st, d, y) -> _saem_outcome_stat_push(st, d, y[i], rng, T),
+            (st, d, y) -> _saem_outcome_stat_push(st, d, y[1][i], rng, T, y[2]),
             acc, NamedTuple{K}(obs), ys
         )
         all(last, values(res)) || return (acc, false)
@@ -3646,11 +3689,11 @@ function _saem_outcome_stats_rows(
 end
 
 # One row of one target column; `(stat, false)` when the column cannot be pooled.
-@inline function _saem_outcome_stat_push(st, dist, y, rng, ::Type{T}) where {T}
+@inline function _saem_outcome_stat_push(st, dist, y, rng, ::Type{T}, sc) where {T}
     _saem_outcome_family(dist) == :unsupported && return (st, true)
     ismissing(y) && return (st, true)
     y_use, dist_base = _impute_censored_y(dist, y, rng)
-    nxt = _saem_push_outcome_stat(st.n == 0 ? nothing : st, dist_base, y_use, T)
+    nxt = _saem_push_outcome_stat(st.n == 0 ? nothing : st, dist_base, y_use, T, sc)
     nxt === nothing && return (st, false)
     return (nxt::_SAEMOutcomeStat{T}, true)
 end
@@ -4438,6 +4481,8 @@ end
 
 # Observation log-likelihood E[log p(y|η,θ)] averaged over the ring buffer.
 # Used for progress display only — cheaper than recomputing Q (no RE prior term).
+# With `chain_states` the pass also syncs the SaemixMH state of chain 1 to θ on `dm_s`, so
+# the E-step at this θ starts without a pass of its own (#642).
 function _saem_obsLL(
         dm::DataModel,
         batch_infos::Vector{REBatchInfo},
@@ -4445,17 +4490,28 @@ function _saem_obsLL(
         const_cache::REConstantsCache,
         ll_cache,
         b_current::AbstractVector;
-        serialization::SciMLBase.EnsembleAlgorithm = EnsembleThreads()
+        serialization::SciMLBase.EnsembleAlgorithm = EnsembleThreads(),
+        chain_states = nothing,
+        dm_s::DataModel = chain_states === nothing ? dm : _sampling_dm(dm)
     )
     θ_re = _symmetrize_psd_params(θ, get_fixed(get_model(dm)))
+    θ_key = chain_states === nothing ? Float64[] :
+        copyto!(Vector{Float64}(undef, length(θ_re)), θ_re)
     parts = zeros(Float64, length(batch_infos))
     _saem_foreach_batch(dm, ll_cache, length(batch_infos), serialization) do bi, cache
         info = batch_infos[bi]
         b = b_current[bi]
+        st = chain_states === nothing ? nothing : chain_states[bi][1]
+        st isa _SaemixMHState &&
+            _saemixmh_sync_ll!(st, dm_s, info, θ_re, const_cache, cache, θ_key)
         acc = 0.0
-        for i in get_inds(info)
-            η_ind = _build_eta_ind(dm, i, info, b, const_cache, θ_re)
-            lli = _loglikelihood_individual(dm, i, θ_re, η_ind, cache)
+        for (pos, i) in enumerate(get_inds(info))
+            lli = if st isa _SaemixMHState
+                _lik_weight(dm.likelihood_weights, i, st.indiv_ll[pos])
+            else
+                η_ind = _build_eta_ind(dm, i, info, b, const_cache, θ_re)
+                _loglikelihood_individual(dm, i, θ_re, η_ind, cache)
+            end
             isfinite(lli) || continue
             acc += _ind_weight(dm, i) * lli
         end
@@ -4972,6 +5028,9 @@ function _saem_resolve_closed_form_config(
         re_mean_offsets = NamedTuple(offset_pairs)
         re_cov_params = NamedTuple([k => v for (k, v) in Base.pairs(re_cov_params) if !(k in drop_cov)])
     end
+    resid_var_param = _saem_drop_prop_targets(
+        dm, resid_var_param, re_cov_params, re_mean_params, hmm_emission_params, constants
+    )
     builtin_cf_elig = _saem_builtin_closed_form_eligibility(
         dm, re_cov_params, re_mean_params,
         resid_var_param, hmm_emission_params
@@ -5442,6 +5501,9 @@ function _fit_model(
         return collect(out)
     end
     mstep_curv = _SAEMMStepCurvature()
+    # The pass for the progress value also provides the start of the next E-step (chain 1).
+    sync_ll = method.saem.sampler isa SaemixMH && method.saem.warm_start &&
+        method.saem.update_schedule === :all
     for iter in 1:(method.saem.maxiters)
         γ = terminal_j > 0 ? 1.0 / terminal_j : _saem_gamma_schedule(iter, method.saem)
         sched_phase = terminal_j > 0 ? :terminal : _saem_schedule_phase(iter, method.saem)
@@ -6133,10 +6195,20 @@ function _fit_model(
             iter % method.saem.obsLL_every == 0
         need_obsLL = store_obsLL_now || display_obsLL_now
         if need_obsLL
+            θu_obs = θu_new
+            if sync_ll
+                # the θ of the next E-step (θu_new up to the rounding of the transform)
+                θt_next = ComponentArray(T0.(θ_const_t), axs_full)
+                for name in base_free_names
+                    setproperty!(θt_next, name, getproperty(θ_prev_new, name))
+                end
+                θu_obs = inv_transform(θt_next)
+            end
             obsLL_display = T0(
                 _saem_obsLL(
-                    dm, batch_infos, θu_new, const_cache, ll_cache, b_current;
-                    serialization = serialization
+                    dm, batch_infos, θu_obs, const_cache, ll_cache, b_current;
+                    serialization = serialization, dm_s = dm_s,
+                    chain_states = sync_ll ? last_chain_params : nothing
                 )
             )
         end
@@ -6189,7 +6261,7 @@ function _fit_model(
         end
         if passed
             converged = true
-            # A test can pass while γ is still large (0.5-0.75 by default), where the
+            # A test can pass while γ is still large (0.5-0.9 by default), where the
             # iterate carries about twice the Monte Carlo error of the full schedule: finish
             # with γ_j = 1/j (j from ⌈1/γ⌉, so the step does not grow) for up to
             # `convergence_window` iterations.
