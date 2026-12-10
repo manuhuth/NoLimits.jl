@@ -74,6 +74,16 @@ This release changes the plotting API without deprecation paths:
   `louis = false` uses, so `get_converged` can differ from the old default for the same seed;
   a fit made with `store_data_model = false` needs `compute_uq(res; dm)` with the fitted
   data; `save_fit` drops the deferred state. `MCEM(louis = :online)` stays eager.
+- The closed-form M-step of `SAEM` and `MCEM` (also through the `saem_*` and `mcem_*`
+  primitives) now covers the residual SD of a Normal outcome with a proportional standard
+  deviation, `Normal(f, σ * g)` such as `Normal(f, σ * f)`: σ² is the mean of
+  `(y - f)² / g²` over the draws, as in saemix (#642). It applies to an autodetected `σ`
+  that occurs nowhere else, and only while no parameter of the numeric M-step enters
+  `@formulas` or the differential-equation blocks; a model with an RE-distribution mean for
+  every structural parameter then needs no numeric M-step and no derivative of the model.
+  An iteration with a draw at `g = 0` adds no statistic (the first such iteration uses the
+  numeric M-step). Seeded `SAEM` and `MCEM` results of such models change within Monte
+  Carlo error.
 - `RealLiePSDMatrix` with `fix_eigenvalues`: when two or more fixed eigenvalues of one block
   are equal (log-eigenvalues within `sqrt(eps())`, which are then set to one value), the
   rotation coefficients between these dimensions are no longer free parameters (#630).

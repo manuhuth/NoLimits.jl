@@ -1231,7 +1231,8 @@ function _saem_build_var_lb_target_set(
         hasproperty(θ0_u, resid_var_param) &&
             (resid_var_param in targets || push!(targets, resid_var_param))
     elseif resid_var_param isa NamedTuple
-        for sym in values(resid_var_param)
+        for t in values(resid_var_param)
+            sym = _saem_is_prop_target(t) ? t.σ : t
             sym isa Symbol || continue
             hasproperty(θ0_u, sym) && (sym in targets || push!(targets, sym))
         end
@@ -1722,7 +1723,13 @@ function _saem_parse_outcome_builtin_target(dist_expr, fixed_set::Set{Symbol})
     if cname == :Normal
         length(dist_expr.args) == 3 || return nothing
         σarg = dist_expr.args[3]
-        return (σarg isa Symbol && σarg in fixed_set) ? σarg : nothing
+        σarg isa Symbol && return σarg in fixed_set ? σarg : nothing
+        # sd `σ * g` (proportional error): one bare fixed effect among the factors
+        if σarg isa Expr && σarg.head === :call && σarg.args[1] === :*
+            s = filter(a -> a isa Symbol && a in fixed_set, σarg.args[2:end])
+            length(s) == 1 && return (; σ = s[1], prop = true)
+        end
+        return nothing
     elseif cname == :LogNormal
         length(dist_expr.args) == 3 || return nothing
         μarg = dist_expr.args[2]
@@ -1757,6 +1764,33 @@ function _saem_parse_outcome_builtin_target(dist_expr, fixed_set::Set{Symbol})
     end
     return nothing
 end
+
+# Target of a Normal outcome with sd `σ * g`: the update is σ² = mean((y - μ)² / g²), as for the
+# proportional error model in saemix. The statistic is free of θ only while no parameter of the
+# numeric M-step enters the outcome side, so otherwise (or when another target shares σ) the
+# target is dropped and σ stays numeric.
+_saem_is_prop_target(t) = t isa NamedTuple && get(t, :prop, false) === true
+function _saem_drop_prop_targets(
+        dm::DataModel, resid_var_param, re_cov_params::NamedTuple, re_mean_params::NamedTuple,
+        hmm_emission_params::NamedTuple, constants::NamedTuple
+    )
+    (resid_var_param isa NamedTuple && any(_saem_is_prop_target, values(resid_var_param))) ||
+        return resid_var_param
+    free = [n for n in get_names(get_fixed(get_model(dm))) if !haskey(constants, n)]
+    numeric = _saem_numeric_mstep_names(
+        re_cov_params, re_mean_params, resid_var_param, hmm_emission_params, false, free
+    )
+    exact = isdisjoint(numeric, _compute_obs_fe_syms(get_model(dm)))
+    targets = collect(values(resid_var_param))
+    syms_of(t) = _saem_collect_target_symbols!(Symbol[], t)
+    alone(t) = all(u -> u == t || isdisjoint(syms_of(u), syms_of(t)), targets)
+    # a dropped σ is used elsewhere for every other target that holds it
+    dropped = reduce(vcat, [syms_of(t) for t in targets if _saem_is_prop_target(t) && !(exact && alone(t))]; init = Symbol[])
+    return NamedTuple(k => t for (k, t) in Base.pairs(resid_var_param) if isdisjoint(syms_of(t), dropped))
+end
+# Per target column: the current σ of a proportional target, else `nothing`.
+_saem_prop_scales(::Val{K}, targets::NamedTuple, θ, ::Type{T}) where {K, T} =
+    map(t -> _saem_is_prop_target(t) ? T(getproperty(θ, t.σ)) : nothing, NamedTuple{K}(targets))
 
 function _saem_autodetect_resid_var_param(dm::DataModel, fixed_set::Set{Symbol})
     ir = get_formulas_ir(get_formulas(get_model(dm)))
@@ -1975,7 +2009,8 @@ function _saem_check_outcome_targets(dm::DataModel, resid_var_param)
                     p == p0 && continue
                     push!(used, col)
                     pos = haskey(targets, col) ? _saem_outcome_target_pos(d, targets[col]) : Pair{Symbol, Int}[]
-                    want = ntuple(k -> (s => k) in pos ? getproperty(θ, s) : p0[k], length(p))
+                    prop = haskey(targets, col) && _saem_is_prop_target(targets[col])
+                    want = ntuple(k -> (s => k) in pos ? (prop ? c * p0[k] : getproperty(θ, s)) : p0[k], length(p))
                     all(isapprox.(p, want; rtol = 1.0e-6, atol = 1.0e-12)) || push!(wrong, s)
                 end
             end
@@ -3435,7 +3470,8 @@ function _saem_collect_hmm_stats_individual(
     return (NamedTuple(pairs), true)
 end
 
-function _saem_push_outcome_stat(prev, dist, y, T::Type)
+# `sc`: the current σ of a proportional target (sd `σ * g`), else `nothing`.
+function _saem_push_outcome_stat(prev, dist, y, T::Type, sc = nothing)
     ismissing(y) && return prev
     family = _saem_outcome_family(dist)
     family == :unsupported && return nothing
@@ -3444,6 +3480,11 @@ function _saem_push_outcome_stat(prev, dist, y, T::Type)
 
     if family == :normal
         resid = yy - T(dist.μ)
+        if sc !== nothing
+            # (y - μ) / g with g = sd / σ; a draw with g = 0 gives no statistic in this iteration
+            resid *= sc / T(dist.σ)
+            isfinite(resid) || return nothing
+        end
         s1 = resid * resid
         s2 = zero(T)
         ss = s1
@@ -3543,22 +3584,23 @@ function _saem_collect_outcome_stats_individual(
     η_ind isa NamedTuple && (η_ind = ComponentArray(η_ind))
     sol_acc = sol_accessors === nothing ? NamedTuple() : sol_accessors
     cols = _saem_target_cols(obs_series, obs_targets)
+    scales = _saem_prop_scales(cols, obs_targets, θ, Tstats)
     # One entry per target column; `n = 0` marks a column without observed rows.
     if isempty(obs_rows) || !_needs_rowwise_random_effects(dm, idx; obs_only = true)
         return _saem_outcome_stats_rows(
             model, model.formulas.obs, θ, η_ind, cache, sol_acc, const_cov, obs_series,
-            cols, vrows, nothing, nothing, rng, Tstats
+            cols, vrows, nothing, nothing, rng, Tstats, scales
         )
     end
     lay = _row_re_static_layout(dm, idx, η_ind, cache, length(obs_rows))
     lay !== nothing && return _saem_outcome_stats_rows(
         model, model.formulas.obs, θ, η_ind, cache, sol_acc, const_cov, obs_series,
-        cols, vrows, lay.axs, lay.row_map, rng, Tstats
+        cols, vrows, lay.axs, lay.row_map, rng, Tstats, scales
     )
     lay_any = _row_re_layout(dm, idx, η_ind, cache, length(obs_rows))
     return _saem_outcome_stats_rows(
         model, model.formulas.obs, θ, η_ind, cache, sol_acc, const_cov, obs_series,
-        cols, vrows, lay_any.axs, lay_any.row_map, rng, Tstats
+        cols, vrows, lay_any.axs, lay_any.row_map, rng, Tstats, scales
     )
 end
 
@@ -3574,9 +3616,10 @@ end
 function _saem_outcome_stats_rows(
         model::M, obs_f::F, θ, η_ind, cache::_LLCache, sol_acc::SA, const_cov::CC,
         obs_series::NamedTuple, ::Val{K}, vrows::Vector{V}, axs::AX, row_map::RM,
-        rng::AbstractRNG, ::Type{T}
-    ) where {M, F, SA, CC, K, V, AX, RM, T}
-    ys = NamedTuple{K}(obs_series)
+        rng::AbstractRNG, ::Type{T}, scales::SC
+    ) where {M, F, SA, CC, K, V, AX, RM, T, SC}
+    # (values, scale) per column: a map over four NamedTuples is not unrolled
+    ys = map(tuple, NamedTuple{K}(obs_series), scales)
     empty_stat = (family = :none, s1 = zero(T), s2 = zero(T), ss = zero(T), n = 0)
     acc = NamedTuple{K}(ntuple(_ -> empty_stat, length(K)))
     ctx0 = if row_map === nothing
@@ -3601,7 +3644,7 @@ function _saem_outcome_stats_rows(
         end
         obs = obs_f(ctx, sol_acc, const_cov, vrows[i])
         res = map(
-            (st, d, y) -> _saem_outcome_stat_push(st, d, y[i], rng, T),
+            (st, d, y) -> _saem_outcome_stat_push(st, d, y[1][i], rng, T, y[2]),
             acc, NamedTuple{K}(obs), ys
         )
         all(last, values(res)) || return (acc, false)
@@ -3611,11 +3654,11 @@ function _saem_outcome_stats_rows(
 end
 
 # One row of one target column; `(stat, false)` when the column cannot be pooled.
-@inline function _saem_outcome_stat_push(st, dist, y, rng, ::Type{T}) where {T}
+@inline function _saem_outcome_stat_push(st, dist, y, rng, ::Type{T}, sc) where {T}
     _saem_outcome_family(dist) == :unsupported && return (st, true)
     ismissing(y) && return (st, true)
     y_use, dist_base = _impute_censored_y(dist, y, rng)
-    nxt = _saem_push_outcome_stat(st.n == 0 ? nothing : st, dist_base, y_use, T)
+    nxt = _saem_push_outcome_stat(st.n == 0 ? nothing : st, dist_base, y_use, T, sc)
     nxt === nothing && return (st, false)
     return (nxt::_SAEMOutcomeStat{T}, true)
 end
@@ -4937,6 +4980,9 @@ function _saem_resolve_closed_form_config(
         re_mean_offsets = NamedTuple(offset_pairs)
         re_cov_params = NamedTuple([k => v for (k, v) in Base.pairs(re_cov_params) if !(k in drop_cov)])
     end
+    resid_var_param = _saem_drop_prop_targets(
+        dm, resid_var_param, re_cov_params, re_mean_params, hmm_emission_params, constants
+    )
     builtin_cf_elig = _saem_builtin_closed_form_eligibility(
         dm, re_cov_params, re_mean_params,
         resid_var_param, hmm_emission_params
