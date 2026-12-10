@@ -1055,6 +1055,17 @@ This release changes the plotting API without deprecation paths:
   and narrowed again on every evaluation of the log-joint. They are now built by a typed map
   when the model has one outcome family, and `FOCEI` and FOCE skip the scan for further
   outcome types in that case. Estimates and objectives are unchanged.
+- `compute_uq(res; method = :wald)` checks the `Laplace`, `FOCEI` or `GHQuadrature`
+  objective of a model with a `Distributions.Laplace` outcome for a kink at the estimate
+  (#670). Such an estimate can lie where the empirical Bayes mode of an individual moves
+  onto or off a zero residual. The gradient of the objective jumps there and no Hessian
+  exists, so the standard error depended on `hessian_backend` without notice (0.155 with
+  `:forwarddiff` and 0.021 with `:fd_gradient` for a location parameter of a
+  `GHQuadrature` fit). The coordinates in which the gradient jumps are now named in a
+  warning and listed in the diagnostics as `at_kink`; the reported values are unchanged.
+  The check compares the change of the gradient across the estimate at the
+  finite-difference step and at a tenth of it (four gradient evaluations per parameter)
+  and runs only for these models.
 
 ## v0.3.0
 

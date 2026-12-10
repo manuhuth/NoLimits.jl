@@ -360,6 +360,24 @@ function _wald_at_bound(
     return out
 end
 
+# Coordinates where the gradient of the objective jumps at `x0` (#670): the change of g_j
+# across `x0` along coordinate j does not shrink with the step. Warns and returns their names.
+function _wald_at_kink(grad, x0::Vector{Float64}, active_names, fallbacks; abs_step::Real, rel_step::Real)
+    out = Symbol[]
+    for j in eachindex(x0)
+        h = max(float(abs_step), float(rel_step) * abs(x0[j]))
+        d = map((h, h / 10)) do s
+            e = s .* (eachindex(x0) .== j)
+            grad(x0 .+ e)[j] - grad(x0 .- e)[j]
+        end
+        # a smooth gradient gives d[2] = d[1] / 10; 1e-6 is above the noise of the inner solves
+        all(isfinite, d) && abs(d[2]) > max(0.3 * abs(d[1]), 1.0e-6) && push!(out, active_names[j])
+    end
+    isempty(out) ||
+        @warn "Wald UQ: the gradient of the objective jumps at the estimate in parameter(s) $(join(out, ", ")), so the estimate is on a kink of the objective (a model with a Distributions.Laplace outcome). The objective has no Hessian there: the standard errors of these parameters depend on how the Hessian is computed (`hessian_backend`, finite-difference step) and are not valid, and those of correlated parameters are affected. Use $(fallbacks) for these parameters." parameters = out
+    return out
+end
+
 # Shared Wald finalize tail: project the raw covariance to PSD, draw from the Gaussian
 # approximation, map draws back to the natural scale, extend any stickbreak coordinates,
 # and assemble the UQResult. `extra_diag` carries method-specific diagnostics (e.g.
@@ -1019,6 +1037,19 @@ function _compute_uq_wald_re(
         @warn "$(lou_mc.msg); Wald UQ uses the FOCEI/Laplace marginal Hessian instead. Refit with a larger `louis_draws` to use the Louis information." status = :monte_carlo_error
     end
 
+    # #670: only a Distributions.Laplace outcome is checked for a kink at the estimate
+    c_ns = ll_cache isa AbstractVector ? first(ll_cache) : ll_cache
+    θu_hat = _θu_from_active(xhat_active)
+    at_kink = any(batch_infos) do info
+            get_n_b(info) > 0 &&
+            _nonsmooth_class(dm, info, θu_hat, zeros(get_n_b(info)), const_cache, c_ns) != 0
+    end ? _wald_at_kink(
+            grad_active === nothing ? (x -> ForwardDiff.gradient(obj_active, x)) : grad_active,
+            xhat_active, active_names,
+            _wald_fallback_methods(_method_symbol(source_method), _has_likelihood_weights(dm));
+            abs_step = fd_abs_step, rel_step = fd_rel_step
+        ) : Symbol[]
+
     bread, neg = _wald_bread_split(
         H_active, pseudo_inverse, active_names, _wald_unit_free(fe, free_names)[active_idx]
     )
@@ -1081,7 +1112,7 @@ function _compute_uq_wald_re(
         fe, θ_hat_t, θ_hat_u, free_names, active_idx,
         active_names, active_kinds, _θu_from_active, Vt_raw, backend_used, vcov,
         pseudo_inverse, n_draws, level, rng, _method_symbol(source_method),
-        merge((; approximation_method = _method_symbol(approx_method)), meat_diag),
+        merge((; approximation_method = _method_symbol(approx_method), at_kink = at_kink), meat_diag),
         _has_likelihood_weights(dm); method = source_method,
         fit_constants = _fit_kw(res, :constants, NamedTuple()),
         fit_bounds = _fit_kw(res, :fit_bounds, nothing), affected = affected, neg = neg
