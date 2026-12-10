@@ -2263,7 +2263,8 @@ end
 function _saem_detect_centering_pairs(
         dm::DataModel, free_names::Vector{Symbol}; lognormal::Bool = false,
         penalty::NamedTuple = NamedTuple(), extra_objective = nothing,
-        lb = nothing, ub = nothing, constants_re::NamedTuple = NamedTuple(), skip_res = ()
+        lb = nothing, ub = nothing, constants_re::NamedTuple = NamedTuple(), skip_res = (),
+        last_res = ()
     )
     # The shift after each M-step would undo a penalty, extra objective or user bound (#421).
     # A pinned level of the RE would not be shifted, so a + η would change for it.
@@ -2274,6 +2275,10 @@ function _saem_detect_centering_pairs(
     lines = Any[]
     append!(lines, get_formulas_ir(get_formulas(model)).lines)
     excluded = Set{Symbol}(skip_res)
+    # random effects in `last_res` are paired only with what the others leave
+    re_order = let n = get_re_names(get_random(model))
+        vcat(filter(!in(last_res), n), filter(in(last_res), n))
+    end
     de = model.de
     if de !== nothing
         de.prede !== nothing && append!(lines, de.prede.meta.lines)
@@ -2306,7 +2311,7 @@ function _saem_detect_centering_pairs(
         end
     end
     pairs = NamedTuple{(:fe, :re, :k, :mode), Tuple{Symbol, Symbol, Int, Symbol}}[]
-    for re in get_re_names(get_random(model))
+    for re in re_order
         fam = hasproperty(family, re) ? getproperty(family, re) : :unsupported
         fam in (:normal, :mvnormal) || continue
         (re in excluded || pinned(re)) && continue
@@ -2339,7 +2344,7 @@ function _saem_detect_centering_pairs(
     lognormal || return pairs
     # Scale centering for a scalar log-normal RE entering only as a factor `fe * η`
     # (opt-in, MCEM): the shift is applied to log η, so `fe` may be on any scale.
-    for re in get_re_names(get_random(model))
+    for re in re_order
         fam = hasproperty(family, re) ? getproperty(family, re) : :unsupported
         fam === :lognormal || continue
         (re in excluded || pinned(re)) && continue

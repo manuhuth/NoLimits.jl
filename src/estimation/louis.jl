@@ -75,10 +75,109 @@ end
 # uses the level-weighted prior Σ_k v_k log p(φ_k - s(a)): E[Σ_i v_i ∂log p(y_i | η)/∂η_k] =
 # -v_k E[∂log p(η_k)/∂η_k] when the individuals on level k share the weight v_k (see the
 # centering section in saem.jl). The rows of the other parameters keep the unweighted prior,
-# so the differentiated field is not a gradient. An RE with a mixed level is not shifted.
+# so the differentiated field is not a gradient.
+# Weights that differ on a level (#661): with the level constants c_k in place of v_k, the row
+# of a also takes Σ_i (v_i - c_k) ∂log p(y_i | η)/∂a at η = φ - s(a), and its Jacobian at fixed
+# φ (_LouisRemainder). An RE without such a level is shifted first. SAEM and MCEM do not center
+# on an RE with such a level; the form in φ does not need that.
 function _louis_shift_pairs(dm::DataModel, names::Vector{Symbol})
-    pairs = _saem_detect_centering_pairs(dm, names; skip_res = _cs_mixed_weight_res(dm))
+    pairs = _saem_detect_centering_pairs(dm, names; last_res = _cs_mixed_weight_res(dm))
     return [p for p in pairs if p.mode in (:add, :mul)]
+end
+
+# The observation part under the remainder weights of one shifted pair, with one more coordinate
+# t that moves the fixed effect in the model only: ∂/∂t at t = 0 is Σ_i (v_i - c) ∂log p(y_i | η)/∂a
+# at fixed η, as a function of θ at fixed φ.
+struct _LouisRemainder{P}
+    f::P
+    upos::Int
+end
+function (g::_LouisRemainder)(zt)
+    f = g.f
+    np = length(f.pos)
+    uu = eltype(zt).(f.u)
+    uu[f.pos] .= view(zt, 1:np)
+    bb = eltype(zt).(f.b)
+    for (bidx, upos, mul) in f.shifts
+        bb[bidx] .-= mul ? log(uu[upos]) : uu[upos]
+    end
+    uu[g.upos] += zt[np + 1]
+    return f.fun(f.dm, f.info, ComponentArray(uu, f.axs), bb, f.const_cache, f.cache[])
+end
+
+# Constants c of every level of `re` in one batch (order of `_cs_batch_indices`) and the
+# remainders v_i - c of its individuals (order of `get_inds`). Where the individuals of a level
+# share one weight, c is that weight and the remainders are exactly 0. Otherwise c is the mean
+# of the weights, weighted by the number of observations (any constant gives the same
+# expectation; with this one the row of a depends on the draws as with equal weights in the
+# linear Gaussian model with one error variance).
+function _louis_level_constants(dm::DataModel, info::REBatchInfo, re_names, re::Symbol)
+    meta = get_re_info(info)[findfirst(==(re), re_names)]
+    inds, nl = get_inds(info), length(get_ranges(meta))
+    v = get_likelihood_weights(dm)
+    v === nothing && return ones(nl), zeros(length(inds))
+    rc = get_laplace_cache(get_re_group_info(dm))
+    ids, ri = get_ind_level_ids(rc), findfirst(==(re), get_re_names(rc))
+    l2i = get_level_to_index(get_re_map(meta))
+    # levels of individual i in this batch (a pinned level has none)
+    levels(i) = [l for l in (get(l2i, id, 0) for id in ids[i][ri]) if l != 0]
+    nobs = get_obs_rows(get_row_groups(dm))
+    cmin, cmax, sv, sn = fill(Inf, nl), zeros(nl), zeros(nl), zeros(nl)
+    for i in inds, l in levels(i)
+        cmin[l], cmax[l] = min(cmin[l], v[i]), max(cmax[l], v[i])
+        sv[l] += length(nobs[i]) * v[i]
+        sn[l] += length(nobs[i])
+    end
+    c = [cmin[l] < cmax[l] && sn[l] > 0 ? sv[l] / sn[l] : cmax[l] for l in 1:nl]
+    # an individual takes one constant: on levels that differ in c, the largest of the batch for all
+    all(i -> allequal(c[l] for l in levels(i)), inds) || fill!(c, maximum(c))
+    return c, Float64[(ls = levels(i); isempty(ls) ? 0.0 : v[i] - c[first(ls)]) for i in inds]
+end
+
+# The DataModel with the remainders of `re` as likelihood weights, nothing when all are 0.
+function _louis_remainder_dm(dm::DataModel, batch_infos, re_names, re::Symbol)
+    v = get_likelihood_weights(dm)
+    v === nothing && return nothing
+    u = zeros(length(v))
+    for info in batch_infos
+        get_n_b(info) == 0 || (u[get_inds(info)] .= _louis_level_constants(dm, info, re_names, re)[2])
+    end
+    any(!iszero, u) || return nothing
+    return DataModel(
+        getfield(dm, :payload), dm.df, dm.individuals, dm.id_index, dm.weights,
+        _LikWeights(_lik_weights_col(dm), u), dm.closed_form_plan, dm.state_layout
+    )
+end
+
+# Remainder parts of one batch: functor, row of its fixed effect, buffers and configs.
+function _louis_remainders(mk, dms, pairs, upos_of, posF, loc_obs, info::REBatchInfo, bi::Int)
+    out = NamedTuple[]
+    for (m, p) in enumerate(pairs)
+        d = dms[m]
+        (d === nothing || !any(!iszero, view(get_likelihood_weights(d), get_inds(info)))) && continue
+        f = _LouisRemainder(mk(_mcem_obs_logf_batch, d, bi, loc_obs), upos_of[p.fe])
+        z = zeros(length(loc_obs) + 1)
+        res = ForwardDiff.DiffResults.HessianResult(z)
+        push!(
+            out, (;
+                f, z, res, row = findfirst(==(upos_of[p.fe]), posF),
+                hcfg = ForwardDiff.HessianConfig(f, res, z), gcfg = ForwardDiff.GradientConfig(f, z),
+            )
+        )
+    end
+    return out
+end
+
+# Adds the remainder part c to the row of its fixed effect in g and H; the Hessian follows
+# the thinning of the observation part.
+function _louis_add_remainder!(g, H, c, loc_obs, hess::Bool)
+    r = hess ? ForwardDiff.hessian!(c.res, c.f, c.z, c.hcfg) : ForwardDiff.gradient!(c.res, c.f, c.z, c.gcfg)
+    gp, Hp = ForwardDiff.DiffResults.gradient(r), ForwardDiff.DiffResults.hessian(r)
+    g[c.row] += gp[end]
+    @inbounds for (e, j) in enumerate(loc_obs)
+        H[c.row, j] += Hp[end, e]
+    end
+    return nothing
 end
 
 function _louis_batch_shifts(dm::DataModel, info::REBatchInfo, re_names, pairs, upos_of)
@@ -86,7 +185,7 @@ function _louis_batch_shifts(dm::DataModel, info::REBatchInfo, re_names, pairs, 
     return Tuple{Vector{Int}, Int, Bool, Vector{Float64}}[
         (
                 _cs_batch_indices(info, re_names, p.re, p.k), upos_of[p.fe], p.mode === :mul,
-                _cs_level_weights(dm, info, re_names, p.re),
+                _louis_level_constants(dm, info, re_names, p.re)[1],
             ) for p in pairs
     ]
 end
@@ -95,11 +194,12 @@ end
 # built once and threads never share one). Natural free coordinates F (length q); the RE
 # part uses loc_re ⊂ 1:q, the observation part loc_obs ⊂ 1:q (each nothing when empty). fu is
 # the unweighted observation part, nothing without likelihood_weights; frv is the RE part with
-# the level-weighted rows, nothing when every shifted level has weight 1. With K > 0 segments
+# the level-weighted rows, nothing when every shifted level has weight 1; fc holds the remainder
+# parts of each batch (_louis_remainders). With K > 0 segments
 # the draws of each batch are also split into K contiguous segments whose moments give K
 # replicate informations Aseg (batch means for the Monte Carlo error, see _louis_se_mc).
 # The Hessian of the observation part is evaluated at every thin-th draw and kept in between.
-struct _LouisWork{FR, RR, RC, FV, VR, VC, FO, OR, OC, OG, FU, GC}
+struct _LouisWork{FR, RR, RC, FV, VR, VC, FO, OR, OC, OG, FU, GC, FC}
     posF::Vector{Int}
     loc_re::Vector{Int}
     loc_obs::Vector{Int}
@@ -132,6 +232,7 @@ struct _LouisWork{FR, RR, RC, FV, VR, VC, FO, OR, OC, OG, FU, GC}
     Δuseg::Array{Float64, 3}
     Wseg::Matrix{Float64}
     Aseg::Array{Float64, 3}
+    fc::FC
 end
 
 # natural flat positions of the given fixed effects
@@ -184,6 +285,8 @@ function _louis_work(
     weighted = get_likelihood_weights(dm) !== nothing && has_obs
     fu = weighted ? [mk(_mcem_obs_logf_batch, _sampling_dm(dm), bi, loc_obs) for bi in nbi] : nothing
     gcfg = weighted ? [ForwardDiff.GradientConfig(fu[bi], zo) for bi in 1:nb] : nothing
+    dms = [has_obs ? _louis_remainder_dm(dm, batch_infos, re_names, p.re) : nothing for p in pairs]
+    fc = [_louis_remainders(mk, dms, pairs, upos_of, posF, loc_obs, batch_infos[bi], bi) for bi in nbi]
     gw = [zeros(q) for _ in 1:nb]
     Δwn, Δw = zeros(q, nb), zeros(p, nb)
     K = segments
@@ -194,7 +297,7 @@ function _louis_work(
         [zeros(length(loc_obs)) for _ in 1:nb], gw, weighted ? [zeros(q) for _ in 1:nb] : gw,
         [zeros(q, q) for _ in 1:nb], Δwn, weighted ? zeros(q, nb) : Δwn, zeros(q, q, nb),
         Δw, weighted ? zeros(p, nb) : Δw, fill(true, nb),
-        K, zeros(q, q, K, nb), Δwseg, weighted ? zeros(q, K, nb) : Δwseg, zeros(K, nb), zeros(p, p, K)
+        K, zeros(q, q, K, nb), Δwseg, weighted ? zeros(q, K, nb) : Δwseg, zeros(K, nb), zeros(p, p, K), fc
     )
 end
 
@@ -216,13 +319,16 @@ function _louis_batch!(W::_LouisWork, bi::Int, u::Vector{Float64}, draws, ws, ca
     weighted = W.fu !== nothing
     parts = tuple(
         (W.fr === nothing ? () : (W.fr[bi],))..., (W.fo === nothing ? () : (W.fo[bi],))...,
-        (weighted ? (W.fu[bi],) : ())...
+        (weighted ? (W.fu[bi],) : ())..., (c.f.f for c in W.fc[bi])...
     )
     for f in parts
         f.cache[] = cache
         copyto!(f.u, u)
     end
     zr, zo = u[W.posF[W.loc_re]], u[W.posF[W.loc_obs]]
+    for c in W.fc[bi]
+        c.z .= vcat(zo, 0.0)
+    end
     lvl = W.frv !== nothing
     nr = length(zr)
     # level-weighted rows: [zr; t = 0] and the position of each shifted fixed effect in zr
@@ -270,6 +376,9 @@ function _louis_batch!(W::_LouisWork, bi::Int, u::Vector{Float64}, draws, ws, ca
                 end
             end
             _louis_add!(g, H, W.loc_obs, ro)
+            for c in W.fc[bi]
+                _louis_add_remainder!(g, H, c, W.loc_obs, rem(s - 1, W.thin[]) == 0)
+            end
         end
         if lvl
             # rows of the shifted fixed effects: level-weighted prior in place of the plain one
