@@ -74,6 +74,28 @@ This release changes the plotting API without deprecation paths:
   `louis = false` uses, so `get_converged` can differ from the old default for the same seed;
   a fit made with `store_data_model = false` needs `compute_uq(res; dm)` with the fitted
   data; `save_fit` drops the deferred state. `MCEM(louis = :online)` stays eager.
+- The closed-form M-step of `SAEM` and `MCEM` (also through the `saem_*` and `mcem_*`
+  primitives) now covers the residual SD of a Normal outcome with a proportional standard
+  deviation, `Normal(f, σ * g)` such as `Normal(f, σ * f)`: σ² is the mean of
+  `(y - f)² / g²` over the draws, as in saemix (#642). It applies to an autodetected `σ`
+  that occurs nowhere else, and only while no parameter of the numeric M-step enters
+  `@formulas` or the differential-equation blocks; a model with an RE-distribution mean for
+  every structural parameter then needs no numeric M-step and no derivative of the model.
+  An iteration with a draw at `g = 0` adds no statistic (the first such iteration uses the
+  numeric M-step). Seeded `SAEM` and `MCEM` results of such models change within Monte
+  Carlo error.
+- `SAEM` with the `SaemixMH` sampler: the likelihood pass for the progress value
+  (`progress`, `verbose` or `store_obsLL`) also provides the start of the next E-step for
+  the first chain, which saves one likelihood pass per iteration (#642). Estimates are
+  unchanged. The value shown and stored in `obsLL_hist` is now evaluated at the state of
+  the first chain; it differs from the value before in iterations in which the scale or
+  centering step moved the random effects.
+- Default change: `SAEM` runs up to `maxiters = 600` iterations instead of 300 (#637).
+  `t0` and `anneal_iters` stay `maxiters ÷ 2`, so the stabilization phase has 300
+  iterations instead of 150. The convergence check runs in iterations 307, 331, 356, 406
+  and 506 (before 157, 181 and 206), and the earliest early stop is at iteration 382
+  (before 232). A fit that does not stop early takes about twice as long. Seeded `SAEM`
+  results change; `SAEM(maxiters = 300)` gives the schedule from before.
 - `RealLiePSDMatrix` with `fix_eigenvalues`: when two or more fixed eigenvalues of one block
   are equal (log-eigenvalues within `sqrt(eps())`, which are then set to one value), the
   rotation coefficients between these dimensions are no longer free parameters (#630).
@@ -576,6 +598,27 @@ This release changes the plotting API without deprecation paths:
   MCEM does (#613). Before, SAEM moved slowly along this ridge: in test fits (four data sets)
   4 to 44 % converged and 8.5 % were marked as converged with an error above one standard
   error; now 99 % converge and none of these is. Seeded results of such models change.
+- SAEM and MCEM: the centering shift of a fixed effect on its additive random effect (`a + η`,
+  `a * exp(η)`, `a * η` with a log-normal `η`) weights every level of the random effect by its
+  prior precision (#660). Before, it was the plain mean of `η - μ` over the levels, which is
+  zero at the maximum likelihood estimate only when all levels share one scale. With a scale
+  that differs between levels, for example `Normal(0.0, ω * x.c)`, the fits converged to
+  another value: in the example of the issue to 0.97, the plain mean of the subject means,
+  where the estimate is 0.08. For a vector random effect whose covariance differs between
+  levels the shift is solved jointly over its components. Models whose random effect has one
+  covariance for all levels give the same results as before.
+- SAEM: the scale and centering steps of the random effects moved the draws of the first chain
+  twice, because the current random effects of a batch are the same vector as that chain. Every
+  chain is now moved once. Seeded SAEM results of models with an active scale or centering step
+  change within Monte Carlo error.
+- Louis information with `likelihood_weights` that differ between the individuals on one level
+  of a random effect (#661): a fixed effect that can only be paired with such a random effect
+  is now differentiated in the shifted latent as well. Its row takes a constant per level and,
+  for the remaining part of the weights, the derivative of the conditional log-likelihood in
+  the fixed effect (one more Hessian of the observation part per draw). Before, the unshifted
+  form was used for it, which has the same expectation. A random effect on whose levels the
+  weights agree is still paired first. SAEM and MCEM still do not center a fixed effect on a
+  random effect with such a level.
 - `get_converged` of a SAEM fit is decided at the returned estimate (#614). The score and the
   information from the Louis draws, or with `louis = false` and `:online` from a short sample
   of 50 E-steps that is not stored, give the
@@ -672,6 +715,19 @@ This release changes the plotting API without deprecation paths:
 - `VEM(; family = PlanarFlowFamily(K), expectation = :quadrature)` raises an
   `ArgumentError` pointing to `:auto`/`:mc`: on fixed quadrature nodes the flow ELBO is
   unbounded and was reported far above log p(y | θ) (#533).
+- `VEM` computes the ELBO of batches with 2 or 3 random effects with a tensor
+  Gauss-Hermite rule (5 and 4 nodes per dimension, 25 and 64 nodes) instead of a Smolyak
+  rule of level 5 and 4 (53 and 69 nodes). The Smolyak rule has negative weights: the joint
+  fit moved such a node to where the log joint density falls steeply (exponential terms in
+  the model), so the ELBO rose without limit (6.9e164 against a log marginal likelihood
+  of -10408 for a growth model with 3 random effects), the refinement started from that
+  point and the fit was reported as converged. In addition, a fit whose joint ELBO is not
+  finite, or exceeds the quadrature log marginal likelihood at the same fixed effects by
+  more than max(1, 0.1%), warns and returns `converged = false`, also after a converged
+  refinement; the comparison is made when all batches use the quadrature rule.
+  `notes.n_nodes` changes, and for models that are not linear Gaussian `notes.elbo` and
+  the estimates of fits without refinement change within the accuracy of the rules
+  (#664).
 
 - The method-developer primitives check their arguments once per call (#533): a batch
   random-effect vector `b` whose length differs from `get_batch_re_dim(batch)` raises a
@@ -979,6 +1035,74 @@ This release changes the plotting API without deprecation paths:
 - The `VEM` docstring states when a fit depends on the seed (#644): with at most 3 random
   effects per batch and default options the estimates and the objective are the same for
   every `rng`.
+- `NewtonInner` (the default inner solver of `Laplace`, `FOCEI` and `GHQuadrature`): where
+  the negative Hessian of the log-joint is not positive definite, the Newton step now takes
+  its absolute eigenvalues in the coordinates scaled by its diagonal, instead of a multiple
+  of the identity added in raw coordinates (#650). With random effects of very different
+  magnitudes (for example `LogNormal` effects near 2e4 and 5e-3) the shifted step did not
+  move along the directions of small curvature, the solve stopped away from the mode, and
+  the objective was reported as infinite: the Laplace fit of the left-censored viral-load
+  tutorial stayed at its starting values with objective `1e10`. Steps where the negative
+  Hessian is positive definite are unchanged. Block-arrow batches keep the diagonal shift.
+- `Laplace`, `FOCEI` and FOCE fits store why `get_converged` is `false` (#646):
+  `get_notes(res).not_converged` is a vector of strings, one per reason (optimizer return
+  code, post-fit descent probe, parameter checks, empirical Bayes modes on a support edge
+  or at a kink, the tracked/fresh mode gap, modes that split, a non-finite or infeasible
+  objective), and is empty for a converged fit. `get_notes` of these fits returned an
+  empty `NamedTuple` before. Estimates, flags and warnings are unchanged.
+- `Laplace` restarts the outer optimizer from the estimate, at most 3 times, when the
+  empirical Bayes modes solved afresh there give a lower objective than the modes the
+  optimizer tracked, as `FOCEI` and FOCE already do (#639, #646). This includes fits whose
+  batches with `Distributions.Laplace` outcomes use the Fisher-information curvature. A
+  restart is discarded when it ends at a higher objective or at an estimate where an
+  empirical Bayes mode is near a point where it splits (the post-fit test for such modes),
+  since the Laplace objective decreases without bound towards such points. Behaviour
+  change without an option: such fits ended before with the warning about tracked modes
+  and `converged = false`; fits without a gap are unchanged. Not with `warm_starts` or
+  mini-batching.
+- `Laplace`, `FOCEI` and FOCE: the post-fit solve of the empirical Bayes modes from the
+  default start can end at a local mode of an individual's log-joint. Where the mode the
+  optimizer tracked has the higher log-joint at the estimate, the solve is repeated from
+  that mode (#646). Behaviour change without an option: the fixed-effect estimates are the
+  same, the empirical Bayes modes of the affected individuals and the reported objective
+  change (the objective is lower), and the fit is no longer flagged when this was the only
+  source of the tracked/fresh gap.
+- FOCE (`FOCEI(interaction = false)`) is faster (#641): the outcome distributions with the
+  dispersion parameters at the random-effects prior mean were collected in a boxed vector
+  and narrowed again on every evaluation of the log-joint. They are now built by a typed map
+  when the model has one outcome family, and `FOCEI` and FOCE skip the scan for further
+  outcome types in that case. Estimates and objectives are unchanged.
+- `compute_uq(res; method = :wald)` checks the `Laplace`, `FOCEI` or `GHQuadrature`
+  objective of a model with a `Distributions.Laplace` outcome for a kink at the estimate
+  (#670). Such an estimate can lie where the empirical Bayes mode of an individual moves
+  onto or off a zero residual. The gradient of the objective jumps there and no Hessian
+  exists, so the standard error depended on `hessian_backend` without notice (0.155 with
+  `:forwarddiff` and 0.021 with `:fd_gradient` for a location parameter of a
+  `GHQuadrature` fit). The coordinates in which the gradient jumps are now named in a
+  warning and listed in the diagnostics as `at_kink`; the reported values are unchanged.
+  The check compares the change of the gradient across the estimate at the
+  finite-difference step and at a tenth of it (four gradient evaluations per parameter)
+  and runs only for these models.
+- `VEM(; expectation = :quadrature)` raises an `ArgumentError` at fit time when a batch has
+  more than 3 random effects, pointing to `:auto`/`:mc` (#664). Such a batch used a Smolyak
+  rule of level 4, whose weights are signed, so the ELBO had no upper bound there. Before,
+  the fit ran on that rule. `expectation = :auto` (the default) is unchanged: it uses Monte
+  Carlo draws for these batches.
+- The VEM documentation page states when a fit depends on the seed, as the docstring does
+  (#644): fits with at most 3 random effects per batch are the same for every `rng`; for
+  fits from several starts it points to `Multistart`.
+- The damped Newton finish of the `VEM` refinement starts its line search from a step of at
+  most 30 (largest coordinate change on the transformed scale, the step cap of the default
+  optimizer's line search) and tries at most 12 step sizes instead of 40 (#643). When the
+  objective carries the noise of a numerical ODE solution, the finite-difference curvature
+  can give a step of several hundred along which the objective does not decrease at any
+  length. Such line searches ran 35 to 40 objective evaluations, the first ones at
+  parameter values where the ODE solver is slow. The finish now stops there, and the
+  refinement counts as not converged, as it did when the line search failed. Smoke runs
+  (seed 1, warm): 53.4 to 25.4 s and 96.4 to 79.1 s on two ODE models with unchanged
+  estimates. This is a behaviour change without an option: a finish whose Newton step
+  exceeds 30 or needs more than 12 step sizes ends earlier. In the smoke runs the accepted
+  steps were at most 5.4 long and took at most 6 step sizes.
 
 ## v0.3.0
 

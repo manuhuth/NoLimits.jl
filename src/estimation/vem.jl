@@ -108,9 +108,12 @@ effects: no inner mode finding or Hessian per objective evaluation, unlike Lapla
   An integer must exceed n_b for the dense family and flows, and be at least 2 for the
   diagonal family, in every batch that uses draws; otherwise the sample-average ELBO is
   unbounded and `fit_model` raises an `ArgumentError`.
-- `expectation = :auto`: how E_q is computed. `:quadrature` uses a Smolyak Gauss-Hermite
-  rule in the base space (7 nodes for scalar random effects, level 5 / 4 for 2 / 3
-  dimensions), deterministic and far more accurate than a few draws for small batches;
+- `expectation = :auto`: how E_q is computed. `:quadrature` uses a Gauss-Hermite rule in
+  the base space (7 nodes for scalar random effects, a tensor rule with 5 / 4 nodes per
+  dimension for 2 / 3 dimensions; all weights are positive), deterministic and far more
+  accurate than a few draws for small batches. An explicit `:quadrature` is rejected with
+  an `ArgumentError` at fit time when a batch has more than 3 random effects: the sparse
+  rule for such a batch has signed weights, over which the ELBO has no upper bound.
   `:mc` uses `n_samples` fixed draws (the paper's sample-average approximation). `:auto`
   picks quadrature for batches with ≤ 3 random effects. A `PlanarFlowFamily` always uses
   draws: `:quadrature` is rejected for it, since on fixed nodes the flow ELBO
@@ -148,9 +151,12 @@ effects: no inner mode finding or Hessian per objective evaluation, unlike Lapla
   iteration costs one forward-mode pass over the fixed effects; network models skip it).
   The refinement uses the same `optimizer`, `optim_kwargs` and bounds as the joint fit,
   followed by a damped Newton finish (at most 50 fixed-effect coordinates; Hessian by
-  central differences of the gradient) within the remaining `maxiters`, whose
-  `g_abstol` / `reltol` test decides the refinement's convergence. When a larger standard
-  deviation of a Normal/LogNormal random effect lowers the objective (10x steps), the
+  forward differences of the gradient) within the remaining `maxiters`, whose
+  `g_abstol` / `reltol` test decides the refinement's convergence. Its line search starts
+  from a step of at most 30 (largest coordinate change on the transformed scale, the step
+  cap of the default optimizer) and tries at most 12 step sizes; when none of them decreases
+  the objective, the finish stops and the refinement counts as not converged. When a larger
+  standard deviation of a Normal/LogNormal random effect lowers the objective (10x steps), the
   refinement restarts from there: the gradient in log scale vanishes near zero variance, so
   a fit from a tiny start could otherwise stop at a collapsed variance (the restart has its
   own `maxiters`; scalar standard deviations only). When such a standard deviation ends
@@ -177,7 +183,10 @@ and a batch without free levels (no q) contributes its log-likelihood at the fix
 `get_result(res).notes.elbo` is the ELBO of the joint fit at its fixed effects and fitted q,
 also when `refine` moved ``\\hat\\theta``. With Monte Carlo draws (`expectation = :mc`, flows)
 it is the sample average over the fixed draws the fit optimized, biased upward, so it can
-exceed log p(y | θ).
+exceed log p(y | θ). A fit whose joint ELBO is not finite is reported with a warning and
+`converged = false`, also after a converged `refine` step. The same holds when all batches
+use the quadrature rule and the ELBO exceeds the quadrature log marginal likelihood at the
+same fixed effects by more than max(1, 0.1%).
 
 For mini-batching (stochastic VEM) wrap the method in [`MiniBatch`](@ref); the penalty and
 `extra_objective` are then added once per iteration, not scaled by the number of batches.
@@ -403,7 +412,8 @@ _vem_loops(dm::DataModel) = get_de(get_model(dm)) === nothing
 end
 
 # Expectation rule of one batch under q: nodes ξ (n, R) in the base space and weights w
-# (R): Monte Carlo (w = 1/M) or a Smolyak Gauss-Hermite rule (signed weights summing to 1).
+# (R): Monte Carlo (w = 1/M) or a Gauss-Hermite rule (1-3 REs: tensor rule, positive weights
+# summing to 1).
 struct _VEMDraws
     ξ::Matrix{Float64}
     w::Vector{Float64}
@@ -446,6 +456,13 @@ _vem_expectation_mode(method, n::Int) = method.expectation === :auto ?
 # The sample average over M fixed draws has no maximum when the scale of q can grow while
 # the draws stay fixed: M <= n_b for a dense scale or a flow, M = 1 for a diagonal scale (#533).
 function _vem_check_n_samples(method, nb::AbstractVector{Int})
+    # no positive-weight rule beyond 3 REs: over the signed weights of a Smolyak rule the
+    # ELBO is unbounded (#664)
+    (method.expectation === :quadrature && maximum(nb; init = 0) > 3) && throw(
+        ArgumentError(
+            "VEM: expectation = :quadrature is not valid for a batch with $(maximum(nb)) random effects: beyond 3 random effects the quadrature rule has signed weights and the ELBO is unbounded. Use expectation = :auto or :mc (Monte Carlo draws)."
+        )
+    )
     method.n_samples isa Int || return nothing
     M = method.n_samples
     for n in sort!(unique(nb))
@@ -472,7 +489,11 @@ function _vem_draws(
     logdetS0 = sum(log(abs(S0[k, k])) for k in 1:n)
     K = method.flow
     if _vem_expectation_mode(method, n) === :quadrature
-        g = get_sparse_grid(n, n == 1 ? 7 : n == 2 ? 5 : 4)
+        # 1-3 REs (more are rejected): tensor rule. A Smolyak rule has negative weights, and q
+        # can move such a node to where the log joint falls without limit, which raises the
+        # ELBO without limit (#664).
+        m = n == 1 ? 7 : n == 2 ? 5 : 4
+        g = get_anisotropic_grid(fill(1, n), fill(m, n))
         return _VEMDraws(
             Matrix{Float64}(g.nodes), Float64.(g.signs) .* exp.(g.logweights),
             m0, S0, logdetS0, center, K
@@ -718,6 +739,12 @@ end
 # the draws; split needs ⌈p/12⌉ passes plus per-draw u-gradients worth ⌈n_b/12⌉ passes.
 _vem_split_cheaper(p::Int, v::Int, n_b::Int) = cld(p + v, 12) > cld(p, 12) + cld(n_b, 12)
 
+# Jensen: the ELBO cannot exceed the log marginal likelihood at the same θ. `obj` is the joint
+# objective (-ELBO) and `nll` the quadrature marginal objective there (`nothing`: not
+# compared); the slack covers the errors of the two rules (#664).
+_vem_elbo_plausible(obj::Real, nll) = isfinite(obj) &&
+    (nll === nothing || !isfinite(nll) || obj >= nll - max(1.0, 1.0e-3 * abs(nll)))
+
 # IS-refinement nodes of one batch: base-space nodes x (n, K) and log weights such that
 # Starting Gauss-Hermite nodes per dimension of batches with 1, 2, 3 random effects.
 const _VEM_NODES = (21, 9, 7)
@@ -926,12 +953,13 @@ end
 
 # Damped Newton finish of the refinement from x (in place) within [lb, ub]: curvature by
 # forward differences of the gradient `grad!(G, x)`, eigenvalues clipped at 1e-8 of the
-# largest, Armijo backtracking, coordinates at a bound with the gradient pointing outward
-# held fixed. The curvature is kept while full steps reduce |g|∞ at least fourfold, and
-# renewed when a kept one fails its line search (a new one costs p gradients; M14: 5 steps
-# with central differences, 2p gradients each, took 33 of 50 s of the fit). Converged when
-# |g|∞ ≤ gtol on the free coordinates, or when the predicted or the achieved decrease of a
-# Newton step is at most rtol max(|f|, 1).
+# largest, Armijo backtracking over at most 12 step sizes from a first step of at most 30 in
+# |.|∞, coordinates at a bound with the gradient pointing outward held fixed. The curvature
+# is kept while full steps reduce |g|∞ at least fourfold, and renewed when a kept one fails
+# its line search (a new one costs p gradients; M14: 5 steps with central differences, 2p
+# gradients each, took 33 of 50 s of the fit). Converged when |g|∞ ≤ gtol on the free
+# coordinates, or when the predicted or the achieved decrease of a Newton step is at most
+# rtol max(|f|, 1).
 # Returns (f(x), converged, iterations).
 function _vem_newton_finish!(
         f, grad!, x::Vector{Float64}, lb, ub, nmax::Int, gtol::Float64, rtol::Float64
@@ -970,8 +998,12 @@ function _vem_newton_finish!(
         Δ = -(E.vectors * ((E.vectors' * g[free]) ./ λ))
         pred = -dot(g[free], Δ)
         tol = rtol * max(abs(fx), 1.0)
-        α, xn, fn = 1.0, x, Inf
-        for _ in 1:40
+        # First step at most 30 in |.|∞ (the step cap of the default optimizer's line search),
+        # then at most 12 step sizes. With the noise of a numerical ODE solution the clipped
+        # curvature gave steps of |Δ|∞ ≈ 300 along which no step size decreased the objective:
+        # 35 to 40 evaluations, the first ones at parameters where the solver is slow (#643).
+        α, xn, fn = min(1.0, 30.0 / maximum(abs, Δ; init = 0.0)), x, Inf
+        for _ in 1:12
             xn = copy(x)
             xn[free] .= clamp.(x[free] .+ α .* Δ, lb[free], ub[free])
             fn = f(xn)
@@ -1583,6 +1615,7 @@ function _fit_model(
     refine_ok = true
     refine_retcode = nothing
     refined = false
+    nll_joint = nothing   # refinement objective at the joint fit's θ
     # a full-data pass per iteration: off by default under MiniBatch
     do_refine = method.refine === :on || (
         method.refine === :auto && mb === nothing && p <= 50 &&
@@ -1757,7 +1790,8 @@ function _fit_model(
                 end
             end
         end
-        if isfinite(fθ) && fθ <= fr(xθ0)
+        nll_joint = fr(xθ0)
+        if isfinite(fθ) && fθ <= nll_joint
             xθ_hat = xr
             θ_hat_u = θu_of(xθ_hat)
             refine_ok = newton_ok
@@ -1891,6 +1925,16 @@ function _fit_model(
     # stops at MaxIters on an ELBO plateau in 10/10 starts although the refinement converged)
     converged = (refined ? refine_ok : sol.retcode == SciMLBase.ReturnCode.Success) &&
         isfinite(objective)
+    # #664: a joint fit whose ELBO is not finite or exceeds the marginal likelihood at the same θ
+    # is not valid, also when the refinement converged from there. Compared only where both are
+    # deterministic quadrature values (a Monte Carlo ELBO is biased upward).
+    quad_only = all(k -> nb[keep[k]] <= 3 && _vem_expectation_mode(method, nb[keep[k]]) === :quadrature, all_k)
+    nll_ref = !quad_only ? nothing : do_refine ? nll_joint :
+        is_rngs === nothing ? marg_nll(θ_hat_u, xθ_hat, false, nothing) : objective
+    if !_vem_elbo_plausible(obj_elbo, nll_ref)
+        converged = false
+        @warn "VEM: the joint fit ended at an objective (-ELBO) of $(obj_elbo)" * (nll_ref === nothing ? "" : ", against a marginal objective of $(nll_ref) at the same fixed effects") * ". The ELBO is a lower bound of the log marginal likelihood and must be finite, so the joint fit is not valid and the fit is marked as not converged. Try other start values or a different optimizer."
+    end
     # post-fit check on the stage that produced θ̂
     grad_of(fg) = z -> (G = zeros(length(z)); fg(G, z); G)
     converged = if refined

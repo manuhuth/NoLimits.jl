@@ -735,7 +735,8 @@ get_raw(res::FitResult) = get_raw(get_result(res))
 
 Return the method-specific notes attached to the result. Depending on the method this is
 `nothing`, a `String`, or a `NamedTuple` (for example `GHQuadrature` stores its
-`rule_check`, and `VEM`, `SAEM`, `MCEM` and `Pooled` store diagnostics there).
+`rule_check`, `Laplace` and `FOCEI` store the reasons for `converged = false` in
+`not_converged`, and `VEM`, `SAEM`, `MCEM` and `Pooled` store diagnostics there).
 Errors for methods that keep no notes.
 """
 get_notes(res::FitResult) = get_notes(get_result(res))
@@ -5071,8 +5072,10 @@ end
 function _postfit_converged(
         converged, label::AbstractString, dm::DataModel, optimizer;
         niter = missing, f = nothing, g = nothing, z = nothing, lb = nothing, ub = nothing,
-        θt_start = nothing, θt_hat = nothing, stalled::Bool = false
+        θt_start = nothing, θt_hat = nothing, stalled::Bool = false, reasons = nothing
     )
+    # `reasons`: a vector that receives why the returned flag is false (#646)
+    note(r) = reasons === nothing || push!(reasons, r)
     # Derivative-free and Optimisers.jl rules do not stop on a small gradient.
     gradient_based = SciMLBase.requiresgradient(optimizer) &&
         !(optimizer isa Optimisers.AbstractRule)
@@ -5084,6 +5087,7 @@ function _postfit_converged(
     # A failed retcode can still return the start values silently (GHQuadrature, NaN gradient).
     if converged !== true && !stalled
         zero_iter && @warn "$(label): the optimizer made zero iterations and stopped without success, so the returned parameters are the start values (a NaN gradient at the start has this effect). Check the objective gradient at the start."
+        zero_iter && note("the optimizer made zero iterations")
         return converged
     end
     # Fminbox stops a derivative-free optimizer after few barrier rounds (#492).
@@ -5100,6 +5104,7 @@ function _postfit_converged(
     end
     θt_hat === nothing || append!(problems, _postfit_param_problems(dm, θt_start, θt_hat))
     isempty(problems) && return true
+    foreach(note, problems)
     stalled && return false   # no success was reported: nothing to correct
     @warn "$(label): the optimizer reported success, but $(join(problems, "; ")). The fit is marked as not converged."
     return false

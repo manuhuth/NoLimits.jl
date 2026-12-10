@@ -57,6 +57,7 @@ end
     @test abs(get_objective(rv) - get_objective(rl)) < 1.0
     @test get_converged(rv)
     @test get_result(rv).notes.elbo isa Real
+    @test get_result(rv).notes.elbo <= -get_objective(rv) + 1.0e-6   # lower bound (#664)
     # notes.elbo is the joint fit's ELBO, also after an accepted refinement (#430)
     @test get_result(rv).notes.elbo ==
         get_result(fit_model(dm, NoLimits.VEM(; refine = false); rng = Xoshiro(3))).notes.elbo
@@ -133,6 +134,19 @@ end
     @test NoLimits._vem_check_n_samples(NoLimits.VEM(; family = :diagonal, expectation = :mc, n_samples = 2), [2]) === nothing
     @test NoLimits._vem_check_n_samples(NoLimits.VEM(; n_samples = 1), [2, 3]) === nothing   # quadrature
     @test_throws ArgumentError NoLimits._vem_check_n_samples(NoLimits.VEM(; n_samples = 4), [4])   # :auto -> MC for n_b > 3
+    # explicit quadrature beyond 3 REs would need signed (Smolyak) weights: rejected (#664)
+    @test_throws "expectation = :quadrature is not valid for a batch with 4 random effects" NoLimits._vem_check_n_samples(NoLimits.VEM(; expectation = :quadrature), [2, 4])
+    @test NoLimits._vem_check_n_samples(NoLimits.VEM(; expectation = :quadrature), [1, 3]) === nothing
+    # #664: the ELBO rule of 1-3 random effects has positive weights (over the signed weights
+    # of a Smolyak rule the ELBO had no upper bound), and an ELBO above the marginal
+    # likelihood or a non-finite one is not accepted
+    for n in 1:3
+        w = NoLimits._vem_draws(n, NoLimits.VEM(), Xoshiro(1), zeros(NoLimits._vem_nkappa(n, :dense)), :dense).w
+        @test all(>(0), w) && sum(w) ≈ 1
+    end
+    @test NoLimits._vem_elbo_plausible(10407.0, 10407.56)
+    @test !NoLimits._vem_elbo_plausible(-6.946e164, 10407.56)
+    @test !NoLimits._vem_elbo_plausible(NaN, nothing)
     # a partial start with constants names the missing parameter, not a FieldError (#465)
     err = try
         fit_model(
@@ -927,6 +941,19 @@ end
         g_fd = FiniteDifferences.grad(FiniteDifferences.central_fdm(5, 1), f, x)[1]
         @test isapprox(ForwardDiff.DiffResults.gradient(dr), g_fd; rtol = 1.0e-5)
     end
+
+    # #643: the Newton finish starts from a step of at most 30 and leaves after 12 step sizes
+    # when the objective does not follow its gradient (here the gradient has the wrong sign,
+    # as noise of an ODE solution can give along a Newton step; the clipped curvature gives
+    # |Δ|∞ = 1e8); a smooth ill-conditioned problem still converges
+    nf, far = Ref(0), Ref(0.0)
+    fq = x -> (nf[] += 1; far[] = max(far[], maximum(abs, x .- 1)); (x[1]^2 + 1.0e6 * x[2]^2) / 2)
+    lo, hi = fill(-Inf, 2), fill(Inf, 2)
+    x = [1.0, 1.0]
+    fx, ok, _ = NoLimits._vem_newton_finish!(fq, (G, z) -> (G .= .-[z[1], 1.0e6 * z[2]]), x, lo, hi, 50, 1.0e-5, 1.0e-8)
+    @test !ok && nf[] == 13 && far[] <= 30.001 && x == [1.0, 1.0] && fx == fq(x)
+    fx, ok, _ = NoLimits._vem_newton_finish!(fq, (G, z) -> (G .= [z[1], 1.0e6 * z[2]]), x, lo, hi, 50, 1.0e-5, 1.0e-8)
+    @test ok && fx < 1.0e-8 && maximum(abs, x) < 1.0e-4
 end
 
 @testset "VEM: threaded fit equals serial bitwise" begin

@@ -622,6 +622,15 @@ end
     @test _FOCEI_N_F64[] == 9   # 3 rows at each b and, once, at the prior mean
     foce_step(tc) = NL._focei_grad_negH_batch(dm, info, θu, [-0.2], const_cache, llf; interaction = false, tctx = tc)
     @test foce_step(tctx) == foce_step(nothing)
+    # #641: the FOCE distributions (location at b, dispersion at the prior mean) are mixed by
+    # a typed map; same values and type as the boxed path
+    dists_m = [Normal(d.μ, 2 * d.σ) for d in dists]
+    mixed = NL._foce_mix_all(dists, dists_m)
+    @test mixed isa Vector{Normal{Float64}}
+    @test mixed == NL._focei_narrow(Any[NL._foce_mix(d, m) for (d, m) in zip(dists, dists_m)])
+    @test NL._foce_mix_all(Any[dists...], Any[dists_m...]) == mixed
+    @test NL._focei_narrow(Any[dists...]) isa Vector{Normal{Float64}}
+    @test NL._focei_narrow(Any[Normal(0.0, 1.0), Poisson(2.0)]) isa Vector{Union{Normal{Float64}, Poisson{Float64}}}
 end
 
 @testset "FOCEI closed-form scores match AD of logpdf" begin

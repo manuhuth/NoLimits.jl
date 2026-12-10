@@ -852,54 +852,26 @@ end
 
 # MCEM counterpart of `_saem_center!` (see the centering section in saem.jl): after the
 # M-step shift a += δ and every stored sample / proposal mean / warm start of the paired RE
-# term by -δ, δ = (IS-)weighted mean over samples and levels of (η - prior mean). The
-# likelihood is unchanged; the RE prior term improves. The IS proposal is N(μ_run, C) per
+# term by -δ, δ = (IS-)weighted, precision-weighted mean over samples and levels of
+# (η - prior mean), see `_cs_shift`. The likelihood is unchanged; the RE prior term improves. The IS proposal is N(μ_run, C) per
 # level in the bijected space, which is the identity for the Normal/MvNormal REs paired here.
 function _mcem_center!(
         pairs, θu, dm::DataModel, batch_infos, samples_by_batch, weights_by_batch,
         proposal_blocks, last_params, const_cache, cache, re_names
     )
     θn = copy(θu)
-    prior_means = [
-        get_n_b(info) == 0 ? Float64[] :
-            _re_prior_mean_b(dm, info, θu, const_cache, cache, re_names)
-            for info in batch_infos
-    ]
-    # log-location of log-normal levels (`:lnmul` pairs: the shift acts on log η)
-    prior_locs = any(p -> p.mode === :lnmul, pairs) ?
-        [
-            get_n_b(info) == 0 ? Float64[] : _re_lognormal_loc_b(dm, info, θu, cache, re_names)
-            for info in batch_infos
-        ] : nothing
-    for p in pairs
+    # (IS-)weights of the draws; the RE prior term of each batch carries its batch weight
+    function ws(bi)
+        isassigned(samples_by_batch, bi) || return nothing
+        wb, nS = _batch_weight(dm, get_inds(batch_infos[bi])), size(samples_by_batch[bi], 2)
+        return weights_by_batch === nothing || !isassigned(weights_by_batch, bi) ?
+            fill(wb / nS, nS) : wb .* weights_by_batch[bi] ./ sum(weights_by_batch[bi])
+    end
+    draws(bi) = eachcol(samples_by_batch[bi])
+    for ps in _cs_groups(pairs), (p, δ) in zip(ps, _cs_shift(ps, dm, batch_infos, θu, cache, re_names, 1, draws, ws))
         ri = findfirst(==(p.re), re_names)
         lnm = p.mode === :lnmul
-        s, wsum = 0.0, 0.0
         idx = [_cs_batch_indices(info, re_names, p.re, p.k) for info in batch_infos]
-        for bi in eachindex(batch_infos)
-            isassigned(samples_by_batch, bi) || continue
-            # the RE prior term of each batch carries its likelihood weight
-            wb = _batch_weight(dm, get_inds(batch_infos[bi]))
-            iszero(wb) && continue
-            S = samples_by_batch[bi]
-            nS = size(S, 2)
-            w = weights_by_batch === nothing || !isassigned(weights_by_batch, bi) ?
-                fill(wb / nS, nS) : wb .* weights_by_batch[bi] ./ sum(weights_by_batch[bi])
-            # each level carries its likelihood weight (see the centering section in saem.jl)
-            lw = _cs_level_weights(dm, batch_infos[bi], re_names, p.re)
-            for m in 1:nS, (j, i) in enumerate(idx[bi])
-                wl = w[m] * lw[j]
-                if lnm
-                    (S[i, m] > 0 && isfinite(prior_locs[bi][i])) || continue
-                    s += wl * (log(S[i, m]) - prior_locs[bi][i])
-                else
-                    s += wl * (S[i, m] - prior_means[bi][i])
-                end
-                wsum += wl
-            end
-        end
-        wsum > 0 || continue
-        δ = s / wsum
         (isfinite(δ) && δ != 0) || continue
         setproperty!(
             θn, p.fe, (p.mode === :mul || lnm) ? getproperty(θn, p.fe) * exp(δ) :
@@ -947,24 +919,6 @@ function _mcem_center!(
         end
     end
     return θn
-end
-
-# Flat-b vector of each log-normal level's log-location μ (NaN elsewhere).
-function _re_lognormal_loc_b(dm::DataModel, info::REBatchInfo, θ, cache, re_names)
-    loc = fill(NaN, get_n_b(info))
-    dists_by_re = _re_dists_for_info(dm, info, θ, cache)
-    for (ri, re) in enumerate(re_names)
-        meta = get_re_info(info)[ri]
-        levels = get_levels(get_re_map(meta))
-        (isempty(levels) || !get_is_scalar(meta)) && continue
-        dists = getproperty(dists_by_re, re)
-        for (li, _) in enumerate(levels)
-            d = dists[li]
-            d isa Distributions.LogNormal || continue
-            loc[first(get_ranges(meta)[li])] = Float64(Distributions.params(d)[1])
-        end
-    end
-    return loc
 end
 
 # Guard for the native samplers' own initial draw. An unchecked prior draw with a
