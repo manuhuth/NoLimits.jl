@@ -3415,6 +3415,11 @@ only up to their tolerances. Near an optimum a line search can therefore fail be
 gradient or objective tolerance of the optimizer is met; such a stop counts as convergence
 only when the checks of item 2 find no further decrease.
 
+If the empirical Bayes modes solved afresh at the estimate give a lower objective than the
+modes the optimizer tracked, the optimizer is restarted from the estimate with the fresh
+modes, at most 3 times. A restart is discarded when it ends at a higher objective or at an
+estimate with a mode near a point where it splits (not with `warm_starts` or mini-batching).
+
 The flag does not assess identifiability. Where the objective is flat along a combination of
 parameters (for example two parameters that enter only through their product), an estimate
 far out in that direction can be flagged as converged; [`compute_uq`](@ref) then reports a
@@ -4480,13 +4485,14 @@ _stale_modes(warm, cold, dm::DataModel; noise = 0.0) =
     isfinite(warm) && isfinite(cold) && warm - cold > _warm_cold_tol(cold, dm, noise)
 
 # The outer solve in rounds: while the tracked modes are stale, solve again from the cold
-# ones; a restart that does not end lower is dropped for the round it began from.
-function _stale_mode_rounds(evaluate, resolve, stale, restore, sol, niter)
+# ones; a restart that does not end lower, or is not `usable`, is dropped for the round it
+# began from.
+function _stale_mode_rounds(evaluate, resolve, stale, restore, sol, niter, usable = _ -> true)
     r = evaluate(sol, niter)
     for _ in 1:_STALE_MODE_RESTARTS
         stale(r) || break
         new = evaluate(resolve(r)...)
-        new.final_obj < r.final_obj || return restore(r, new.niter)
+        (new.final_obj < r.final_obj && usable(new)) || return restore(r, new.niter)
         r = new
     end
     return r
@@ -4939,10 +4945,19 @@ function _fit_laplace_family(
         )
         return (; sol, niter, fitted, converged, warm_obj, held, reasons, final_obj = cold_obj!(sol.u))
     end
-    # FOCEI/FOCE only: the exact-Hessian objective falls without bound towards singular
-    # modes, so a lower value there is no evidence of a better fit.
-    stale(r) = ws === nothing && !(hmode isa _ExactHess) &&
-        _stale_modes(r.warm_obj, r.final_obj, dm; noise = gap_noise)
+    stale(r) = ws === nothing && _stale_modes(r.warm_obj, r.final_obj, dm; noise = gap_noise)
+    # Laplace (#639): the exact-Hessian objective falls without bound towards modes that
+    # split, so a lower value is kept only where no mode of the round is near such a point
+    # (the modes in `ebe_cache` are those of the round just evaluated).
+    function usable(r)
+        hmode isa _ExactHess || return true
+        singular = with_logger(NullLogger()) do
+            _warn_singular_modes(
+                ebe_cache, dm, batch_infos, r.fitted.untransformed, const_cache, ll_cache, ""
+            )
+        end
+        return !singular
+    end
     function resolve(r)
         local s = solve_from(SciMLBase.remake(prob; u0 = r.sol.u))
         return s, r.niter + _iters(s)
@@ -4950,7 +4965,7 @@ function _fit_laplace_family(
     # the modes at the kept estimate again, and the objective at them
     restore(r, niter) = merge(r, (; niter, final_obj = cold_obj!(r.sol.u)))
     (; sol, niter, fitted, converged, warm_obj, final_obj, held, reasons) =
-        _stale_mode_rounds(evaluate, resolve, stale, restore, sol, niter)
+        _stale_mode_rounds(evaluate, resolve, stale, restore, sol, niter, usable)
     _release_logs(held)
     unconverged(r) = (push!(reasons, r); converged = false)
 

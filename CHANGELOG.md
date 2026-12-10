@@ -994,6 +994,16 @@ This release changes the plotting API without deprecation paths:
   or at a kink, the tracked/fresh mode gap, modes that split, a non-finite or infeasible
   objective), and is empty for a converged fit. `get_notes` of these fits returned an
   empty `NamedTuple` before. Estimates, flags and warnings are unchanged.
+- `Laplace` restarts the outer optimizer from the estimate, at most 3 times, when the
+  empirical Bayes modes solved afresh there give a lower objective than the modes the
+  optimizer tracked, as `FOCEI` and FOCE already do (#639, #646). This includes fits whose
+  batches with `Distributions.Laplace` outcomes use the Fisher-information curvature. A
+  restart is discarded when it ends at a higher objective or at an estimate where an
+  empirical Bayes mode is near a point where it splits (the post-fit test for such modes),
+  since the Laplace objective decreases without bound towards such points. Behaviour
+  change without an option: such fits ended before with the warning about tracked modes
+  and `converged = false`; fits without a gap are unchanged. Not with `warm_starts` or
+  mini-batching.
 
 ## v0.3.0
 
