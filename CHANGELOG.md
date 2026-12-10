@@ -590,9 +590,9 @@ This release changes the plotting API without deprecation paths:
   is now differentiated in the shifted latent as well. Its row takes a constant per level and,
   for the remaining part of the weights, the derivative of the conditional log-likelihood in
   the fixed effect (one more Hessian of the observation part per draw). Before, the unshifted
-  form was used for it, which has the same expectation and a larger Monte Carlo error. A random
-  effect on whose levels the weights agree is still paired first. SAEM and MCEM still do not
-  center a fixed effect on a random effect with such a level.
+  form was used for it, which has the same expectation. A random effect on whose levels the
+  weights agree is still paired first. SAEM and MCEM still do not center a fixed effect on a
+  random effect with such a level.
 - `get_converged` of a SAEM fit is decided at the returned estimate (#614). The score and the
   information from the Louis draws, or with `louis = false` and `:online` from a short sample
   of 50 E-steps that is not stored, give the
