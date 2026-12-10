@@ -105,7 +105,7 @@ res = fit_model(dm, MiniBatch(MCEM(); schedule = 30, em_variant = :scaled); rng 
 ### Choice of the Default
 
 The default `em_variant = :incremental` was chosen from a screening comparison (5 seeds per
-configuration, default `SAEM()` and `MCEM(maxiters = 60)`, a quarter of the batches per
+configuration, `SAEM(maxiters = 300)` and `MCEM(maxiters = 60)`, a quarter of the batches per
 iteration, 4 threads) on four simulated models: a linear Gaussian model with a correlated
 random intercept and slope (120 individuals x 8 observations), an exponential decay with
 log-normal amplitude and rate (100 x 6), a Poisson model with a random intercept (150 x 5),
