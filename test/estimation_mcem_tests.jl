@@ -1400,6 +1400,43 @@ end
         @test θs.a ≈ θ.a + 0.25 * δ
         @test bch[1][1][1] ≈ vals[1] - 0.25 * δ
     end
+
+    # #660: a scale that differs between levels. The shift weights the levels by their prior
+    # precision (the plain mean does not vanish at the root of the score in a); with ω and σ
+    # fixed, SAEM and MCEM reach the closed-form estimate of a.
+    mh = @Model fx_re_model() begin
+        @covariates begin
+            t = Covariate()
+            c = ConstantCovariate(constant_on = :ID)
+        end
+        @randomEffects begin
+            η = RandomEffect(Normal(0.0, ω * c); column = :ID)
+        end
+    end
+    nh, mo, rngh = 40, 3, Xoshiro(1)
+    idh = repeat(1:nh, inner = mo)
+    ch = [i <= 20 ? 1.0 : 4.0 for i in 1:nh]
+    base = [i <= 20 ? 0.0 : 2.0 for i in 1:nh] .+ 0.3 .* randn(rngh, nh)
+    dfh = DataFrame(ID = idh, t = repeat(collect(1.0:mo), nh), c = ch[idh], y = base[idh] .+ 0.5 .* randn(rngh, nh * mo))
+    dmh = DataModel(mh, dfh; primary_id = :ID, time_col = :t)
+    _, bish, cch = NoLimits.build_re_batch_infos(dmh, NamedTuple())
+    idsh = [only(NoLimits.get_batch_individuals(b)) for b in bish]
+    θmh = NoLimits._mcem_center!(
+        NoLimits._saem_detect_centering_pairs(dmh, [:a]), copy(θ), dmh, bish, [fill(0.1 * i, 1, 2) for i in idsh],
+        nothing, nothing, Any[nothing for _ in bish], cch, NoLimits.build_ll_cache(dmh; serialization = ser), re_names
+    )
+    @test θmh.a ≈ θ.a + sum(0.1 .* idsh ./ ch[idsh] .^ 2) / sum(1 ./ ch[idsh] .^ 2)
+    ybar = [sum(dfh.y[dfh.ID .== i]) / mo for i in 1:nh]
+    ph = 1 ./ (0.25 / mo .+ 0.25 .* ch .^ 2)
+    a_ml = sum(ph .* ybar) / sum(ph)
+    @test abs(sum(ybar) / nh - a_ml) > 0.5      # the plain mean converged to the mean of ybar
+    for M in (NoLimits.SAEM, NoLimits.MCEM)
+        r = fit_model(
+            dmh, M(; progress = false, louis = false); constants = (; ω = 0.5, σ = 0.5), serialization = ser,
+            rng = Xoshiro(1), store_eb_modes = false
+        )
+        @test NoLimits.get_params(r; scale = :untransformed).a ≈ a_ml atol = 0.05
+    end
 end
 
 @testset "SAEM/MCEM M-step objectives: EnsembleThreads == EnsembleSerial" begin

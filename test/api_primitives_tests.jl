@@ -1958,6 +1958,8 @@ end
     end
     # Louis information (#441) at fixed θ and fixed draws vs per-draw ForwardDiff oracles:
     # A = Σ_b (-E[∇²ℓ_w] - Cov(∇ℓ_w, ∇ℓ_u)), B = Σ_b E[∇ℓ_w]E[∇ℓ_w]ᵀ.
+    # the draws of the dm0 batch that holds the first individual of batch bi
+    dr0(bis, bi) = NoLimits.get_draws(draws0[batch_of(bis0, first(NoLimits.get_batch_individuals(bis[bi])))])
     function louis_AB(d; segments = 0)
         fe = NoLimits.get_fixed(model)
         θt = NoLimits.get_transform(fe)(θ)
@@ -1965,12 +1967,15 @@ end
         lmap = NoLimits._LouisThetaMap(getaxes(θt), θt, getaxes(θt), collect(propertynames(θt)), NoLimits.get_inverse_transform(fe))
         x = collect(θt)
         st = NoLimits._louis_init(d, bis, lmap, cc, x; ode_args = (), ode_kwargs = NamedTuple(), serialization = ser, segments = segments)
-        NoLimits._louis_average!(st, d, bis, x, bi -> eachcol(NoLimits.get_draws(draws0[bi])), _ -> nothing, ser)
+        NoLimits._louis_average!(st, d, bis, x, bi -> eachcol(dr0(bis, bi)), _ -> nothing, ser)
         return (NoLimits._louis_matrices(st.S, st.Δw, st.Δu, d, bis)..., st.Aseg)
     end
     # The pair (a, η) is differentiated in the latent φ = η + a (Jacobian 1). The row of a is
     # written out: φ removes a from the observation term, and the weighted score in a is the
     # derivative of the paired RE's prior Σ_k v_k log N(φ_k - a; 0, ω) with level weights v_k (#627).
+    # Weights that differ on the level (#661): v_k is their mean c (equal numbers of observations),
+    # and the row of a also takes Σ_i (v_i - c) ∂ℓ_i/∂a at fixed η, here from the complete-data
+    # log-likelihoods (a is not in the prior).
     function louis_oracle(d, re, ω)
         fe = NoLimits.get_fixed(model)
         θt = NoLimits.get_transform(fe)(θ)
@@ -1978,13 +1983,15 @@ end
         _, bis, cc = NoLimits.build_re_batch_infos(d, NamedTuple())
         ds, x, p = NoLimits._sampling_dm(d), collect(θt), length(θt)
         vi = something(NoLimits.get_likelihood_weights(d), ones(4))
+        e1 = [i == 1 for i in 1:p]
         re_names = NoLimits.get_re_names(NoLimits.get_random(model))
         A, B = zeros(p, p), zeros(p, p)
         for (bi, info) in enumerate(bis)
             inds = NoLimits.get_batch_individuals(info)
             ix = NoLimits._cs_batch_indices(info, re_names, re, 0)
             # η_e: one level per batch; η_s: one level per individual
-            lv = re === :η_e ? [vi[first(inds)]] : vi[inds]
+            mixed = re === :η_e && !allequal(vi[inds])
+            lv = re === :η_e ? [mixed ? sum(vi[inds]) / length(inds) : vi[first(inds)]] : vi[inds]
             sh = [(ix, :a, false)]
             shift(θn, fe, mul) = mul ? log(getproperty(θn, fe)) : getproperty(θn, fe)
             function eta(φ, θn)
@@ -1994,7 +2001,7 @@ end
                 end
                 return v
             end
-            D = NoLimits.get_draws(draws0[bi])
+            D = dr0(bis, bi)
             Φ = copy(D)
             for (ix, fe, mul) in sh
                 Φ[ix, :] .+= shift(θ, fe, mul)
@@ -2002,8 +2009,19 @@ end
             lw(φ) = x -> complete_data_loglikelihood(d, info, θu(x), eta(φ, θu(x)); const_cache = cc)
             lu(φ) = x -> complete_data_loglikelihood(ds, info, θu(x), eta(φ, θu(x)); const_cache = cc)
             pv(φ) = x -> sum(lv[k] * logpdf(Normal(0.0, getproperty(θu(x), ω)), φ[ix[k]] - θu(x).a) for k in eachindex(ix))
+            rem_a(φ) = function (x)
+                θn = θu(x)
+                η = eta(φ, θn)
+                return ForwardDiff.derivative(0.0) do t
+                    θp = ComponentArray(collect(θn) .+ t .* e1, getaxes(θn))
+                    complete_data_loglikelihood(d, info, θp, η; const_cache = cc) -
+                        lv[1] * complete_data_loglikelihood(ds, info, θp, η; const_cache = cc)
+                end
+            end
             # a is the first coordinate
-            sw(φ) = x -> vcat(ForwardDiff.gradient(pv(φ), x)[1], ForwardDiff.gradient(lw(φ), x)[2:end])
+            sw(φ) = x -> vcat(
+                ForwardDiff.gradient(pv(φ), x)[1] + (mixed ? rem_a(φ)(x) : 0.0), ForwardDiff.gradient(lw(φ), x)[2:end]
+            )
             gw = [sw(Φ[:, s])(x) for s in axes(Φ, 2)]
             gu = [ForwardDiff.gradient(lu(Φ[:, s]), x) for s in axes(Φ, 2)]
             Hw = [ForwardDiff.jacobian(sw(Φ[:, s]), x) for s in axes(Φ, 2)]
@@ -2019,7 +2037,15 @@ end
     shifted_re(d) = only(NoLimits._louis_shift_pairs(d, [:a, :ω_e, :ω_s, :σ])).re
     @test NoLimits._cs_mixed_weight_res(dmr) == [:η_e]
     @test isempty(NoLimits._cs_mixed_weight_res(dme)) && isempty(NoLimits._cs_mixed_weight_res(dm0))
-    for (d, re, ω) in ((dm0, :η_e, :ω_e), (dme, :η_e, :ω_e), (dmr, :η_s, :ω_s))
+    # #661: subject s1 under two IDs with different weights, so the weights differ on a level of
+    # both random effects. Louis shifts a on η_e, with a constant c per level (the mean weight)
+    # and the observation scores under the remainders v_i - c; SAEM and MCEM do not center a.
+    dfm = vcat(df, dup)
+    dfm.vr[dfm.ID .== 5] .= 2.0
+    dmm = mk(dfm; likelihood_weights = :vr)
+    @test NoLimits._cs_mixed_weight_res(dmm) == [:η_e, :η_s]
+    @test isempty(NoLimits._saem_detect_centering_pairs(dmm, [:a]; skip_res = [:η_e, :η_s]))
+    for (d, re, ω) in ((dm0, :η_e, :ω_e), (dme, :η_e, :ω_e), (dmr, :η_s, :ω_s), (dmm, :η_e, :ω_e))
         @test shifted_re(d) == re
         (A, B), (A0, B0) = louis_AB(d), louis_oracle(d, re, ω)
         @test A ≈ A0 rtol = 1.0e-10

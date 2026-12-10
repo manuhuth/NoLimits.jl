@@ -576,6 +576,23 @@ This release changes the plotting API without deprecation paths:
   MCEM does (#613). Before, SAEM moved slowly along this ridge: in test fits (four data sets)
   4 to 44 % converged and 8.5 % were marked as converged with an error above one standard
   error; now 99 % converge and none of these is. Seeded results of such models change.
+- SAEM and MCEM: the centering shift of a fixed effect on its additive random effect (`a + η`,
+  `a * exp(η)`, `a * η` with a log-normal `η`) weights every level of the random effect by its
+  prior precision (#660). Before, it was the plain mean of `η - μ` over the levels, which is
+  zero at the maximum likelihood estimate only when all levels share one scale. With a scale
+  that differs between levels, for example `Normal(0.0, ω * x.c)`, the fits converged to
+  another value: in the example of the issue to 0.97, the plain mean of the subject means,
+  where the estimate is 0.08. For a vector random effect whose covariance differs between
+  levels the shift is solved jointly over its components. Models whose random effect has one
+  covariance for all levels give the same results as before.
+- Louis information with `likelihood_weights` that differ between the individuals on one level
+  of a random effect (#661): a fixed effect that can only be paired with such a random effect
+  is now differentiated in the shifted latent as well. Its row takes a constant per level and,
+  for the remaining part of the weights, the derivative of the conditional log-likelihood in
+  the fixed effect (one more Hessian of the observation part per draw). Before, the unshifted
+  form was used for it, which has the same expectation. A random effect on whose levels the
+  weights agree is still paired first. SAEM and MCEM still do not center a fixed effect on a
+  random effect with such a level.
 - `get_converged` of a SAEM fit is decided at the returned estimate (#614). The score and the
   information from the Louis draws, or with `louis = false` and `:online` from a short sample
   of 50 E-steps that is not stored, give the
