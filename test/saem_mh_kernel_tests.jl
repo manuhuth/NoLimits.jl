@@ -663,6 +663,10 @@ end
     )
     @test θn.A * ch[3][1][1] ≈ θA.A * exp(0.3) && θn.A > θA.A
     @test st.re.η.mean ≈ mom(ch).mean && st.re.η.second ≈ mom(ch).second
+    # b_current aliases chain 1 after sampling: every chain moves once
+    bc = [[1.0], [1.0]]
+    NoLimits._saem_map_b!((x, _) -> x - 1, [1], 1, bis[1], [bc[1]], [bc], [Any[nothing, nothing]], (; snaps = ()), [:η])
+    @test bc[1] == bc[2] == [0.0]
 
     # No parameter scales this SD, so ω can stay at a low start value; such a fit must not count as converged
     nostep = @Model fx_re_model() begin

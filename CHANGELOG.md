@@ -607,6 +607,10 @@ This release changes the plotting API without deprecation paths:
   where the estimate is 0.08. For a vector random effect whose covariance differs between
   levels the shift is solved jointly over its components. Models whose random effect has one
   covariance for all levels give the same results as before.
+- SAEM: the scale and centering steps of the random effects moved the draws of the first chain
+  twice, because the current random effects of a batch are the same vector as that chain. Every
+  chain is now moved once. Seeded SAEM results of models with an active scale or centering step
+  change within Monte Carlo error.
 - Louis information with `likelihood_weights` that differ between the individuals on one level
   of a random effect (#661): a fixed effect that can only be paired with such a random effect
   is now differentiated in the shifted latent as well. Its row takes a constant per level and,

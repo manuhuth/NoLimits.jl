@@ -2493,7 +2493,9 @@ function _saem_map_b!(
         end
         return v
     end
-    map_b!(b_current[bi])
+    cur = b_current[bi]
+    # after sampling b_current[bi] is chain 1 itself; move it once
+    any(b -> b === cur, b_chains[bi]) || map_b!(cur)
     foreach(map_b!, b_chains[bi])
     for snap in sample_store.snaps
         length(snap) >= bi && length(snap[bi]) >= maximum(ix) && map_b!(snap[bi])
