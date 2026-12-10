@@ -1000,6 +1000,18 @@ This release changes the plotting API without deprecation paths:
 - The VEM documentation page states when a fit depends on the seed, as the docstring does
   (#644): fits with at most 3 random effects per batch are the same for every `rng`; for
   fits from several starts it points to `Multistart`.
+- The damped Newton finish of the `VEM` refinement starts its line search from a step of at
+  most 30 (largest coordinate change on the transformed scale, the step cap of the default
+  optimizer's line search) and tries at most 12 step sizes instead of 40 (#643). When the
+  objective carries the noise of a numerical ODE solution, the finite-difference curvature
+  can give a step of several hundred along which the objective does not decrease at any
+  length. Such line searches ran 35 to 40 objective evaluations, the first ones at
+  parameter values where the ODE solver is slow. The finish now stops there, and the
+  refinement counts as not converged, as it did when the line search failed. Smoke runs
+  (seed 1, warm): 53.4 to 25.4 s and 96.4 to 79.1 s on two ODE models with unchanged
+  estimates. This is a behaviour change without an option: a finish whose Newton step
+  exceeds 30 or needs more than 12 step sizes ends earlier. In the smoke runs the accepted
+  steps were at most 5.4 long and took at most 6 step sizes.
 
 ## v0.3.0
 

@@ -151,9 +151,12 @@ effects: no inner mode finding or Hessian per objective evaluation, unlike Lapla
   iteration costs one forward-mode pass over the fixed effects; network models skip it).
   The refinement uses the same `optimizer`, `optim_kwargs` and bounds as the joint fit,
   followed by a damped Newton finish (at most 50 fixed-effect coordinates; Hessian by
-  central differences of the gradient) within the remaining `maxiters`, whose
-  `g_abstol` / `reltol` test decides the refinement's convergence. When a larger standard
-  deviation of a Normal/LogNormal random effect lowers the objective (10x steps), the
+  forward differences of the gradient) within the remaining `maxiters`, whose
+  `g_abstol` / `reltol` test decides the refinement's convergence. Its line search starts
+  from a step of at most 30 (largest coordinate change on the transformed scale, the step
+  cap of the default optimizer) and tries at most 12 step sizes; when none of them decreases
+  the objective, the finish stops and the refinement counts as not converged. When a larger
+  standard deviation of a Normal/LogNormal random effect lowers the objective (10x steps), the
   refinement restarts from there: the gradient in log scale vanishes near zero variance, so
   a fit from a tiny start could otherwise stop at a collapsed variance (the restart has its
   own `maxiters`; scalar standard deviations only). When such a standard deviation ends
@@ -950,12 +953,13 @@ end
 
 # Damped Newton finish of the refinement from x (in place) within [lb, ub]: curvature by
 # forward differences of the gradient `grad!(G, x)`, eigenvalues clipped at 1e-8 of the
-# largest, Armijo backtracking, coordinates at a bound with the gradient pointing outward
-# held fixed. The curvature is kept while full steps reduce |g|∞ at least fourfold, and
-# renewed when a kept one fails its line search (a new one costs p gradients; M14: 5 steps
-# with central differences, 2p gradients each, took 33 of 50 s of the fit). Converged when
-# |g|∞ ≤ gtol on the free coordinates, or when the predicted or the achieved decrease of a
-# Newton step is at most rtol max(|f|, 1).
+# largest, Armijo backtracking over at most 12 step sizes from a first step of at most 30 in
+# |.|∞, coordinates at a bound with the gradient pointing outward held fixed. The curvature
+# is kept while full steps reduce |g|∞ at least fourfold, and renewed when a kept one fails
+# its line search (a new one costs p gradients; M14: 5 steps with central differences, 2p
+# gradients each, took 33 of 50 s of the fit). Converged when |g|∞ ≤ gtol on the free
+# coordinates, or when the predicted or the achieved decrease of a Newton step is at most
+# rtol max(|f|, 1).
 # Returns (f(x), converged, iterations).
 function _vem_newton_finish!(
         f, grad!, x::Vector{Float64}, lb, ub, nmax::Int, gtol::Float64, rtol::Float64
@@ -994,8 +998,12 @@ function _vem_newton_finish!(
         Δ = -(E.vectors * ((E.vectors' * g[free]) ./ λ))
         pred = -dot(g[free], Δ)
         tol = rtol * max(abs(fx), 1.0)
-        α, xn, fn = 1.0, x, Inf
-        for _ in 1:40
+        # First step at most 30 in |.|∞ (the step cap of the default optimizer's line search),
+        # then at most 12 step sizes. With the noise of a numerical ODE solution the clipped
+        # curvature gave steps of |Δ|∞ ≈ 300 along which no step size decreased the objective:
+        # 35 to 40 evaluations, the first ones at parameters where the solver is slow (#643).
+        α, xn, fn = min(1.0, 30.0 / maximum(abs, Δ; init = 0.0)), x, Inf
+        for _ in 1:12
             xn = copy(x)
             xn[free] .= clamp.(x[free] .+ α .* Δ, lb[free], ub[free])
             fn = f(xn)

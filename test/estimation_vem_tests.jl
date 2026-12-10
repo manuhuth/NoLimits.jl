@@ -941,6 +941,19 @@ end
         g_fd = FiniteDifferences.grad(FiniteDifferences.central_fdm(5, 1), f, x)[1]
         @test isapprox(ForwardDiff.DiffResults.gradient(dr), g_fd; rtol = 1.0e-5)
     end
+
+    # #643: the Newton finish starts from a step of at most 30 and leaves after 12 step sizes
+    # when the objective does not follow its gradient (here the gradient has the wrong sign,
+    # as noise of an ODE solution can give along a Newton step; the clipped curvature gives
+    # |Δ|∞ = 1e8); a smooth ill-conditioned problem still converges
+    nf, far = Ref(0), Ref(0.0)
+    fq = x -> (nf[] += 1; far[] = max(far[], maximum(abs, x .- 1)); (x[1]^2 + 1.0e6 * x[2]^2) / 2)
+    lo, hi = fill(-Inf, 2), fill(Inf, 2)
+    x = [1.0, 1.0]
+    fx, ok, _ = NoLimits._vem_newton_finish!(fq, (G, z) -> (G .= .-[z[1], 1.0e6 * z[2]]), x, lo, hi, 50, 1.0e-5, 1.0e-8)
+    @test !ok && nf[] == 13 && far[] <= 30.001 && x == [1.0, 1.0] && fx == fq(x)
+    fx, ok, _ = NoLimits._vem_newton_finish!(fq, (G, z) -> (G .= [z[1], 1.0e6 * z[2]]), x, lo, hi, 50, 1.0e-5, 1.0e-8)
+    @test ok && fx < 1.0e-8 && maximum(abs, x) < 1.0e-4
 end
 
 @testset "VEM: threaded fit equals serial bitwise" begin
