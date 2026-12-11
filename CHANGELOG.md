@@ -1197,6 +1197,13 @@ This release changes the plotting API without deprecation paths:
 
 ### Bug fixes
 
+- The post-fit check of the empirical Bayes modes (the "EBE gradient tolerance" warning of
+  `Laplace`, `FOCEI`, FOCE and `GHQuadrature`, and the final EBE rescue of `SAEM`/`MCEM`)
+  divides each gradient coordinate by `sqrt(-H_jj)` where that exceeds 1, with `H` the
+  Hessian of log f cached at the mode (#682). A random-effect scale that collapses towards 0
+  has a precision near 1e17, so roundoff in the mode left a raw gradient near 10 and a false
+  warning. Coordinates with curvature at most 1 are judged as before, and the inner solve is
+  unchanged.
 - `plot_uq_distributions` no longer throws ("start and stop must be finite") when a Wald
   variance is finite but too large for a finite plotting range, for example a log-scale
   parameter of a fit whose Hessian is nearly singular. Such a parameter, one with an Inf

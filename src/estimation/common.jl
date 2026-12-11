@@ -2117,7 +2117,7 @@ function _ebe_grad_norms(
         coords = ebe_cache.edge ? _edge_coords(dm, info, θu, b, ll_local) : nothing
         ebe_cache.edge && (g = _re_kink_project(g, dm, info, θu, b, ll_local))
         ebe_cache.edge && (g = _edge_hold_project(g, dm, info, θu, b, ll_local))
-        gn = _edge_projected_norm(g, coords)
+        gn = _edge_projected_norm(_ebe_grad_scaled(g, _ebe_mode_hess(ebe_cache, bi, b)), coords)
         # a mode on a kink of a Laplace outcome is judged on its active set, with the held
         # edges as further constraints (#510)
         if gn > 0
@@ -2131,6 +2131,20 @@ function _ebe_grad_norms(
         norms[bi] = isfinite(gn) ? Float64(gn) : Inf
     end
     return norms
+end
+
+# ∂log f/∂b_j over max(1, sqrt(-H_jj)), H the Hessian of log f at the mode (#682): a collapsed
+# random-effect scale has precision ~1e17, and its raw gradient is roundoff times that.
+function _ebe_grad_scaled(g, H)
+    (H isa AbstractMatrix{Float64} && size(H) == (length(g), length(g))) || return g
+    return [g[j] / (isfinite(H[j, j]) && H[j, j] < -1 ? sqrt(-H[j, j]) : 1.0) for j in eachindex(g)]
+end
+
+# The Hessian the inner solve or the log-determinant cached at exactly b, else nothing.
+function _ebe_mode_hess(ebe_cache, bi, b)
+    hc = ebe_cache.hess_cache
+    (hc === nothing || !hc.last_valid[bi]) && return nothing
+    return hc.last_b[bi] == b ? hc.last_H[bi] : nothing
 end
 
 # Warn (never error) when the modes a fit returns miss the EBE gradient tolerance. Skipped
