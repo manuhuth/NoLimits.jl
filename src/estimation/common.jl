@@ -3539,7 +3539,7 @@ Empirical-Bayes mode-finder settings for `empirical_bayes`, `empirical_bayes_cov
 `grad_tol = :auto` resolves to `1e-4`, or `1e-2` for models with a differential equation.
 
 These are not the inner settings of `Laplace()` or `FOCEI()`, whose default inner optimizer
-is `NewtonInner(x_abstol = 1e-10)` (FOCEI with Fisher-information curvature), which stops at
+is `NewtonInner(x_abstol = 1e-8)` (FOCEI with Fisher-information curvature), which stops at
 its own gradient tolerance `g_abstol = 1e-8`. Modes from `EBEOptions()` can therefore differ
 slightly from the modes of a fit.
 """

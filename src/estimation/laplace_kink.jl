@@ -19,8 +19,8 @@
 # at two points shifted off the manifold to the same side (c_A > 0, by less than the
 # detection tolerance) and extrapolated linearly to the manifold.
 
-# Distance in b below which the mode counts as lying on a kink: 100 times the step
-# tolerance of the default inner solve (`NewtonInner(x_abstol = 1e-10)`).
+# Distance in b below which the mode counts as lying on a kink (100 times the step tolerance
+# 1e-10 that the default inner solve had before #683; the default is now 1e-8).
 const _KINK_TOL = 1.0e-8
 
 struct _KinkSet{E}

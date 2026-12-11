@@ -1478,7 +1478,7 @@ scaled by its diagonal, so it does not depend on the units of the random effects
 at most one unit long in those coordinates (block-arrow batches: a diagonal shift of `-H`).
 
 It is the default inner optimizer of `Laplace` and `GHQuadrature`
-(`NewtonInner(x_abstol = 1e-10)`); FOCEI defaults to its Gauss-Newton variant
+(`NewtonInner(x_abstol = 1e-8)`); FOCEI defaults to its Gauss-Newton variant
 (`curvature = FisherInformationCurvature(true)`). A stalled solve falls back to LBFGS
 (see `alpha_min` below), as does a solve that reaches `maxiters` unconverged. Pass `inner_optimizer = OptimizationOptimJL.LBFGS(linesearch =
 LineSearches.BackTracking(maxstep = 1.0))` for the previous default; a different optimizer
@@ -3643,7 +3643,7 @@ function Laplace(;
         hessian_options = nothing,
         cache_options = nothing,
         multistart_options = nothing,
-        inner_optimizer = NewtonInner(x_abstol = 1.0e-10),
+        inner_optimizer = NewtonInner(x_abstol = 1.0e-8),
         inner_kwargs = NamedTuple(),
         inner_adtype = Optimization.AutoForwardDiff(),
         inner_grad_tol = :auto,

@@ -63,6 +63,14 @@ This release changes the plotting API without deprecation paths:
 
 ### Changes
 
+- Default behaviour: the inner solve of `Laplace`, `FOCEI`, FOCE and `GHQuadrature` now stops
+  on a step of `1e-8` instead of `1e-10` (`NewtonInner(x_abstol = 1e-8)`, #683). With
+  `1e-10` most solves stopped only after repeated step halving at the noise floor of log f,
+  and some fell back to LBFGS. In smoke runs a Laplace fit of a transit-compartment model and
+  a FOCEI fit of a three-compartment model took about half the time, with the -2LL changed by
+  at most 0.002. Pass `inner_optimizer = NewtonInner(x_abstol = 1e-10)` (FOCEI:
+  `NewtonInner(curvature = FisherInformationCurvature(true), x_abstol = 1e-10)`) for the
+  previous default.
 - Closed-form linear ODEs (#675): a two-state system in the `:linear` (matrix-exponential)
   mode, and a forced `:bateman` segment, now advance by scalar formulas instead of a matrix
   exponential. With `closed_form = :all`, the ForwardDiff gradient of a two-compartment
