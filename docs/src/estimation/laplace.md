@@ -85,7 +85,7 @@ The `Laplace` constructor exposes options that control the outer fixed-effects o
 | `optimizer` | `LBFGS(m = 20, linesearch = BackTracking(maxstep = 1.0))` | outer optimizer over fixed effects |
 | `optim_kwargs` | `(; maxiters = 1000)`, plus `reltol = 1e-12` for an Optim.jl optimizer | outer optimizer settings |
 | `adtype` | `AutoForwardDiff()` | unused (the outer gradient is analytic) |
-| `inner_optimizer` | `NewtonInner(x_abstol = 1e-10)` | optimizer for the per-batch EB modes |
+| `inner_optimizer` | `NewtonInner(x_abstol = 1e-8)` | optimizer for the per-batch EB modes |
 | `inner_kwargs` | `NamedTuple()` | settings for the LBFGS inner path (opt-in or Newton fallback) |
 | `inner_adtype` | `AutoForwardDiff()` | AD backend for the inner problem |
 | `inner_grad_tol` | `:auto` | inner gradient tolerance (`1e-8` non-ODE, `1e-2` ODE) |
@@ -123,7 +123,7 @@ laplace_method = NoLimits.Laplace(;
     optimizer=NLopt.LN_BOBYQA(),
     optim_kwargs=(; maxiters=1000),
     adtype=Optimization.AutoForwardDiff(),
-    inner_optimizer=NoLimits.NewtonInner(x_abstol=1e-10),
+    inner_optimizer=NoLimits.NewtonInner(x_abstol=1e-8),
     inner_kwargs=NamedTuple(),
     inner_adtype=Optimization.AutoForwardDiff(),
     inner_grad_tol=:auto,
@@ -191,14 +191,14 @@ Practical implications:
   - If using BlackBoxOptim (`OptimizationBBO.*`), finite bounds are required.
 - Inner optimizer (`inner_optimizer`, `inner_kwargs`, `inner_adtype`, `inner_grad_tol`)
   - Runs repeatedly across batches and across outer iterations.
-  - Defaults to [`NewtonInner(x_abstol = 1e-10)`](@ref NewtonInner), a damped Newton ascent on the batch log-joint with the exact AD Hessian. Its convergence is set by its own `g_abstol` and `x_abstol`. A stalled Newton solve, or a batch with more than `max_dim = 32` random-effect dimensions, continues on the LBFGS path from the best point found.
+  - Defaults to [`NewtonInner(x_abstol = 1e-8)`](@ref NewtonInner), a damped Newton ascent on the batch log-joint with the exact AD Hessian. Its convergence is set by its own `g_abstol` and `x_abstol`. A stalled Newton solve, or a batch with more than `max_dim = 32` random-effect dimensions, continues on the LBFGS path from the best point found.
   - Nested random effects (e.g. subject-level inside experiment-level random effects) put every individual sharing a level into one batch. Such a batch is solved through its block-arrow structure: derivatives are taken per individual and the Newton step and log-determinant go through the Schur complement on the shared random effects, so `max_dim` bounds the random effects of one individual and the shared ones. `batch_threading = true` additionally threads over the individuals of such a batch (with `serialization = EnsembleThreads()`); without it, batches are the unit of threading and one large batch runs on one thread.
   - `OptimizationOptimJL.LBFGS(linesearch=LineSearches.BackTracking(maxstep=1.0))` (the previous default) is opt-in via `inner_optimizer`; `inner_kwargs` are passed to the `solve` call of this LBFGS path. `inner_grad_tol` does not change the stopping rule of either path; it is the default of `multistart_grad_tol` (an EB mode with a larger gradient norm triggers the EB multistart) and the threshold of the post-fit EB gradient warning.
   - Tighter inner tolerances can improve objective/gradient quality but increase runtime.
 
 Repository-verified behavior:
 
-- Default outer optimizer is `OptimizationOptimJL.LBFGS(m = 20, linesearch = LineSearches.BackTracking(maxstep = 1.0))`; the default inner optimizer is `NewtonInner(x_abstol = 1e-10)`. The outer problem is preconditioned by default (`precondition=true`), so the optimizer works in a scaled offset that starts at zero; see the [`Laplace`](@ref) API entry.
+- Default outer optimizer is `OptimizationOptimJL.LBFGS(m = 20, linesearch = LineSearches.BackTracking(maxstep = 1.0))`; the default inner optimizer is `NewtonInner(x_abstol = 1e-8)`. The outer problem is preconditioned by default (`precondition=true`), so the optimizer works in a scaled offset that starts at zero; see the [`Laplace`](@ref) API entry.
 - Outer BlackBoxOptim is supported with finite bounds (`lb`, `ub`); without bounds, an error is raised.
 
 Examples:
