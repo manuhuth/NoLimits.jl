@@ -334,12 +334,85 @@ function _cf_matexp(
     return out
 end
 
+# cosh(√z) and sinh(√z)/√z as entire functions of z (cos/sinc for z < 0). Keeping the
+# argument squared keeps derivatives finite at repeated eigenvalues (z = 0).
+@inline function _cf_coshsq(z)
+    abs(z) < 1.0e-6 && return @evalpoly(z, 1.0, 0.5, inv(24.0), inv(720.0))
+    return z > 0 ? cosh(sqrt(z)) : cos(sqrt(-z))
+end
+@inline function _cf_sinhcsq(z)
+    abs(z) < 1.0e-6 && return @evalpoly(z, 1.0, inv(6.0), inv(120.0), inv(5040.0))
+    return z > 0 ? sinh(sqrt(z)) / sqrt(z) : sin(sqrt(-z)) / sqrt(-z)
+end
+
+# Two-state `x' = A x + b` over `Δ` by scalar formulas (#675). With m = tr(A)/2 and
+# N = A - mI, N² = disc·I, so by Sylvester's formula exp(AΔ) = c0·I + c1·N and
+# Φ = ∫₀^Δ exp(As) ds = g0·I + g1·N; each coefficient takes a stable branch.
+function _cf_expv2(A, b, x0, Δ)
+    h = (A[1, 1] - A[2, 2]) / 2
+    m = (A[1, 1] + A[2, 2]) / 2
+    disc = h * h + A[1, 2] * A[2, 1]
+    z = disc * Δ^2
+    if z > 400  # large dΔ: per-eigenvalue form avoids exp(mΔ)·cosh overflow
+        d = sqrt(disc)
+        c0 = (exp((m + d) * Δ) + exp((m - d) * Δ)) / 2
+        c1 = _cf_expdd(m + d, m - d, Δ)
+    else
+        em = exp(m * Δ)
+        c0 = em * _cf_coshsq(z)
+        c1 = em * Δ * _cf_sinhcsq(z)
+    end
+    x1 = c0 * x0[1] + c1 * (h * x0[1] + A[1, 2] * x0[2])
+    x2 = c0 * x0[2] + c1 * (A[2, 1] * x0[1] - h * x0[2])
+    (iszero(b[1]) && iszero(b[2])) && return [x1, x2]
+    mΔ = m * Δ
+    if abs(_primal(mΔ)) + sqrt(abs(_primal(z))) <= 0.5
+        # Both scaled eigenvalues within 0.5: φ1 series; power sums and divided
+        # differences of the eigenvalues via the real recurrence in s = tr, P = det.
+        s = 2 * mΔ
+        P = mΔ^2 - z
+        pk_2, pk_1 = 2 * one(s), s
+        hk_2, hk_1 = one(s), s
+        g0s = pk_2 + pk_1 / 2
+        g1s = hk_2 / 2 + hk_1 / 6
+        fk = 2.0
+        for k in 2:15
+            fk *= k + 1
+            pk = s * pk_1 - P * pk_2
+            hk = s * hk_1 - P * hk_2
+            g0s += pk / fk
+            g1s += hk / (fk * (k + 2))
+            pk_2, pk_1 = pk_1, pk
+            hk_2, hk_1 = hk_1, hk
+        end
+        g0 = Δ * g0s / 2
+        g1 = Δ^2 * g1s
+    elseif z > 1.0e-4
+        # Real distinct eigenvalues: φ1(a) and φ1[a, b] = (exp[a, b] - φ1(b)) / a with
+        # the larger |a| (≥ 0.5 here) as divisor.
+        d = sqrt(disc)
+        a, bb = abs(_primal(m + d)) >= abs(_primal(m - d)) ? (m + d, m - d) : (m - d, m + d)
+        φa = _phi_expm1(a * Δ)
+        φb = _phi_expm1(bb * Δ)
+        g0 = Δ * (φa + φb) / 2
+        g1 = Δ * (c1 / Δ - φb) / a
+    else
+        # det(A)·Δ² ≥ 1/8 here, so solve A·Φ = exp(AΔ) - I for the two coefficients.
+        g1 = (m * c1 - (c0 - 1)) / (m^2 - disc)
+        g0 = c1 - m * g1
+    end
+    x1 += g0 * b[1] + g1 * (h * b[1] + A[1, 2] * b[2])
+    x2 += g0 * b[2] + g1 * (A[2, 1] * b[1] - h * b[2])
+    return [x1, x2]
+end
+
 # Propagate a linear system `x' = A x + b` over `Δ` from `x0` via the augmented
 # matrix exponential `exp([A b; 0 0]·Δ)·[x0; 1]` (the last row keeps the appended
-# 1 fixed). Handles general/triangular `A`, repeated eigenvalues, and singular `A`
+# 1 fixed); two states take the scalar `_cf_expv2`. Handles general/triangular `A`, repeated eigenvalues, and singular `A`
 # with no `A⁻¹`. ForwardDiff-safe (single Dual level: `A`, `b`, `x0` carry Duals).
 function _cf_expv(A, b, x0, Δ)
     n = length(x0)
+    n == 2 && return _cf_expv2(A, b, x0, Δ)
     v = vcat(x0, one(eltype(x0)))
     return (_cf_matexp(_cf_augmented(A, b) .* Δ) * v)[1:n]
 end

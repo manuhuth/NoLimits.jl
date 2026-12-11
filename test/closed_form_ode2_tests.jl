@@ -501,6 +501,22 @@ end
         @test_throws DomainError g()
     end
 
+    # Two-state scalar kernel (#675) against the augmented-matrix exponential, through
+    # every branch: confluent, near-singular, complex, stiff, forced and unforced.
+    expv_ref(A, b, x0, Δ) = (NoLimits._cf_matexp(NoLimits._cf_augmented(A, b) .* Δ) * vcat(x0, one(eltype(x0))))[1:2]
+    for A in (
+                [-0.565 0.075; 0.19 -0.075], [-0.5 0.0; 0.5 -0.5], [-0.2 0.1; 0.2 -0.1],
+                [-0.3 -0.8; 0.9 -0.2], [-50.0 0.01; 49.0 -0.02],
+            ),
+            Δ in (1.0e-3, 0.7, 5.0, 300.0), b in ([0.0, 0.0], [0.4, -0.2])
+        x0 = [2.0, 0.5]
+        @test NoLimits._cf_expv(A, b, x0, Δ) ≈ expv_ref(A, b, x0, Δ) rtol = 1.0e-10
+        g(p) = sum(NoLimits._cf_expv(A .* p[1], b .* p[2], x0, Δ * p[3]) .* [0.7, -1.3])
+        gr(p) = sum(expv_ref(A .* p[1], b .* p[2], x0, Δ * p[3]) .* [0.7, -1.3])
+        @test ForwardDiff.gradient(g, ones(3)) ≈ ForwardDiff.gradient(gr, ones(3)) rtol = 1.0e-8 atol = 1.0e-12
+        @test ForwardDiff.hessian(g, ones(3)) ≈ ForwardDiff.hessian(gr, ones(3)) rtol = 1.0e-7 atol = 1.0e-10
+    end
+
     # Laplace fit (nested Duals in the inner Hessian) and Wald UQ on that fit.
     df = _cf_twocmt_re_df()
     dm_all = DataModel(_cf_twocmt_re_model(:all), df; primary_id = :ID, time_col = :t)

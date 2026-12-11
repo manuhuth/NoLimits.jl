@@ -63,6 +63,12 @@ This release changes the plotting API without deprecation paths:
 
 ### Changes
 
+- Closed-form linear ODEs (#675): a two-state system in the `:linear` (matrix-exponential)
+  mode, and a forced `:bateman` segment, now advance by scalar formulas instead of a matrix
+  exponential. With `closed_form = :all`, the ForwardDiff gradient of a two-compartment
+  model was slower than the numerical ODE solution and is now faster than it; the value
+  pass is also faster. Results agree with the previous closed form to rounding error. Systems with three or more states still use the matrix exponential, and
+  `closed_form = :auto` is unchanged.
 - Default behaviour: `SAEM` and `MCEM` default to the new `louis = :deferred` (#642). The
   post-fit Louis phase (`louis_draws` E-steps or draws, about half of the warm fit time on
   small ODE problems) now runs at the first `compute_uq(res; method = :wald)` that uses it,
