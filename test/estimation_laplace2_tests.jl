@@ -1045,7 +1045,7 @@ function _newton_test_dm()
     return DataModel(model, DataFrame(rows); primary_id = :ID, time_col = :t)
 end
 
-@testset "NewtonInner inner solver (opt-in)" begin
+@testset "NewtonInner inner solver" begin
     dm = _newton_test_dm()
 
     @testset "inner solve agrees with the default optimizer" begin

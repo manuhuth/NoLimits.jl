@@ -1173,6 +1173,15 @@ This release changes the plotting API without deprecation paths:
   of the fast phase; the other amplitude and both rates are fixed effects (#650). The
   fit with random effects on all four parameters did not reach a minimum with a positive
   definite Hessian.
+- Seizure-counts tutorial: the log baseline count and log age are centered, and MCEM runs
+  up to 200 iterations with up to 200 samples and `louis_draws = 5000` (#687). The Wald
+  intervals of both models now use the Louis information; before, it was rejected for both
+  fits and the intervals came from the Laplace Hessian.
+- Neural-ODE and soft-tree SAEM tutorials: `SAEM(; maxiters = 1200)` instead of the default
+  cap of 600 iterations, at which neither fit had converged (#688). Both fits still reach
+  the cap without the stopping rule firing, and the pages say so.
+- The VEM page states that the optimum of the Gaussian evidence lower bound can depend on
+  the start values and shows a `Multistart` fit (#681).
 
 ### Bug fixes
 

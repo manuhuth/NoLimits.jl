@@ -245,6 +245,28 @@ bitwise equal to a serial one with the same `rng`, for every `adtype`.
 
 Stochastic VEM (a random subset of batches per optimizer iteration) is a wrapper around the method: `fit_model(dm, MiniBatch(VEM(); schedule = 50))`. See [Mini-batching](minibatch.md).
 
+## Start Values
+
+The optimum of the Gaussian evidence lower bound that VEM reaches can depend on the start
+values of the fixed effects. On four benchmark problems, VEM fits from a single start ended
+at points whose -2 log-likelihood was 1.4 to 14.2 above the best value found for the same
+problem. Fit VEM from several starts with [`Multistart`](multistart.md), with sampling
+distributions in `dists` for the parameters whose start values are uncertain. A parameter
+without an entry in `dists` is drawn from its prior, if it has one, and otherwise keeps its
+initial value. For the model of [Basic Usage](#Basic-Usage):
+
+```julia
+ms = NoLimits.Multistart(;
+    dists = (; a = Normal(0.0, 1.0), b = Normal(0.0, 1.0)),
+    n_draws_requested = 20,
+    n_draws_used = 5,
+)
+res_ms = fit_model(ms, dm, NoLimits.VEM(); rng = Random.Xoshiro(1))
+```
+
+`get_multistart_best(res_ms)` returns the run with the lowest objective; accessors called on
+`res_ms` use that run.
+
 ## Downstream Analysis
 
 - Wald uncertainty quantification (`compute_uq(res; method = :wald)`) uses the marginal

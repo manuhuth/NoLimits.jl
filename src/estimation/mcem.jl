@@ -71,8 +71,9 @@ MCMC-based E-step for [`MCEM`](@ref). Accepts the native samplers
   scope alongside the NoLimits exports of the same names, and every unqualified use then
   fails with an ambiguity error. To restore the pre-0.2.3 default, pass
   `MCEM_MCMC(sampler = Turing.NUTS(0.75), sample_schedule = 250)`.
-- `turing_kwargs::NamedTuple`: forwarded to `Turing.sample`; ignored by the native samplers.
-  Its `n_samples` is overridden by `sample_schedule` and is read only when
+- `turing_kwargs::NamedTuple`: forwarded to `Turing.sample`. The native samplers `SaemixMH`
+  and `AdaptiveNoLimitsMH` read only its `n_samples`, the number of sweeps or steps per
+  E-step. Its `n_samples` is overridden by `sample_schedule` and is read only when
   `sample_schedule = nothing`.
 - `sample_schedule`: samples per E-step — `Int`, `Vector{Int}`, `Function(iter)->Int`, or
   `nothing` (use `turing_kwargs.n_samples`, default 100). Defaults to `100`.

@@ -4,21 +4,21 @@ Overview
   method                                   : mcem
   inference                                : frequentist
   scale                                    : natural
-  objective                                : -666.2616
-  converged                                : false
-  iterations                               : 4
+  objective                                : -653.2988
+  converged                                : true
+  iterations                               : 168
   free parameters shown (reported / total) : 7 / 7
 
 Parameter estimates
   parameter      Estimate
   -----------------------
-  beta0            0.0241
-  beta_1           0.5956
-  beta_2          -0.0323
-  beta_3          -0.2317
+  beta0            1.8534
+  beta_1           1.1028
+  beta_2           0.3524
+  beta_3          -0.2604
   beta_4          -0.0428
   beta_5          -0.0315
-  omega            0.6402
+  omega            0.5115
 
 Outcome data coverage
   outcome        n_obs   n_missing          unit
@@ -29,4 +29,4 @@ Outcome data coverage
 Empirical Bayes random effects summary (across RE levels)
   random effect       n          mean            sd           q25        median           q75
   ---------------------------------------------------------------------------
-  eta                59        0.0398        0.5737       -0.2531       -0.0027        0.2490
+  eta                59        0.0161        0.4590       -0.2188       -0.0101        0.2064
