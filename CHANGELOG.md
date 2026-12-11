@@ -1192,6 +1192,10 @@ This release changes the plotting API without deprecation paths:
 
 ### Documentation
 
+- The differential-equation page has a section on solver tolerances for estimation (#693):
+  NoLimits sets no ODE tolerances, a loose `reltol` (even `1e-6`) can change the objective of
+  stiff or sensitive individuals at the Laplace level, `reltol = 1e-8` is recommended for
+  estimation, and a linear two-state system can be solved exactly in closed form.
 - The tutorial outputs are regenerated with the current package, and the docs
   environment now contains every package that `docs/scripts/make_tutorial_assets.jl`
   loads, so the command in its header works (#651). The SAEM example in the estimation

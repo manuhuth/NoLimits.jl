@@ -288,6 +288,28 @@ such as `x[2:end]` are views, not copies. Calls that build new vectors (`vcat`, 
 with more than 8 elements, functions returning vectors such as a neural network) still
 allocate. In `@formulas`, `x(t)` at an observation time is a view into the solution.
 
+## Solver Tolerances for Estimation
+
+NoLimits sets no ODE tolerances of its own: without `kwargs` in [`set_solver_config`](@ref), the
+solver defaults apply (for OrdinaryDiffEq `reltol = 1e-3`, `abstol = 1e-6`). Every evaluation of
+the objective solves the ODE for each individual, so the solver error enters the objective. For
+stiff or sensitive individuals, even `reltol = 1e-6` can change the contribution of an
+individual to the objective at the level of the Laplace approximation; `Laplace` and
+`GHQuadrature` fits can then end at different optima, and the starts of a multistart fit can
+disagree. For estimation with ODE models, `reltol = 1e-8` is recommended, set on the model or
+per fit (`ode_kwargs` overrides the model setting):
+
+```julia
+model = set_solver_config(model; kwargs = (; abstol = 1.0e-8, reltol = 1.0e-8))
+res = fit_model(dm, Laplace(); ode_kwargs = (; reltol = 1.0e-8))
+```
+
+A looser tolerance can still be used while exploring a model (see
+[Troubleshooting](../troubleshooting.md)). A linear system with two states can be solved exactly
+in closed form instead: `closed_form = :auto` already does this for a one-compartment oral model
+(depot to central), and `set_solver_config(model; closed_form = :all)` for any other linear
+two-state system (see [`ClosedFormPlan`](@ref)).
+
 ## DE Accessors for States and Signals
 
 After ODE integration, accessor functions provide callable trajectories for each state and derived signal. These are the same accessors that formula evaluation uses internally when outcomes reference `x1(t)` or `s(t)`.
