@@ -774,19 +774,13 @@ function tutorial6()
             beta_k1 = RealNumber(-1.9, calculate_se = true)
             beta_k2 = RealNumber(-5.3, calculate_se = true)
             omega_A = RealNumber(0.4, scale = :log, calculate_se = true)
-            omega_B = RealNumber(0.4, scale = :log, calculate_se = true)
-            omega_k1 = RealNumber(0.4, scale = :log, calculate_se = true)
-            omega_k2 = RealNumber(0.4, scale = :log, calculate_se = true)
             sigma = RealNumber(0.25, scale = :log, calculate_se = true)
         end
         @randomEffects begin
-            A_i = RandomEffect(LogNormal(beta_A, omega_A); column = :ID)
-            B_i = RandomEffect(LogNormal(beta_B, omega_B); column = :ID)
-            k1_i = RandomEffect(LogNormal(beta_k1, omega_k1); column = :ID)
-            k2_i = RandomEffect(LogNormal(beta_k2, omega_k2); column = :ID)
+            logA_i = RandomEffect(Normal(beta_A, omega_A); column = :ID)
         end
         @formulas begin
-            V_i = A_i * exp(-k1_i * Time) + B_i * exp(-k2_i * Time)
+            V_i = exp(logA_i) * exp(-exp(beta_k1) * Time) + exp(beta_B) * exp(-exp(beta_k2) * Time)
             mu = log10(V_i)
             Log_VL ~ censored(Normal(mu, sigma), lower = 1.7, upper = Inf)
         end

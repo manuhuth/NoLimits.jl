@@ -5,10 +5,10 @@ Overview
   event-aware                : false
   individuals                : 50
   rows (total / obs / event) : 300 / 300 / 0
-  fixed effects (top-level)  : 9
+  fixed effects (top-level)  : 6
   outcomes                   : 1
   covariates (declared)      : 1
-  random effects             : 4
+  random effects             : 1
 
 Covariate classes
   varying  : 1
@@ -19,10 +19,7 @@ Outcome distribution types
   Log_VL => censored
 
 Random-effect distribution types
-  A_i  => LogNormal
-  B_i  => LogNormal
-  k1_i => LogNormal
-  k2_i => LogNormal
+  logA_i => Normal
 
 Individual design diagnostics
   individuals with one observation              : 0
@@ -51,20 +48,20 @@ Outcome descriptive statistics (observation rows)
   ------------------------------------------------------------------------------------------------------------------
   Log_VL       300        2.3780        1.0243        1.7000        1.7000        1.8850        2.6525        6.2800
 
+Outcome coverage (observation rows)
+  Log_VL : observed 300, missing 0, unit row
+
 Declared covariates
   name  kind       columns
   -------------------------------------
   Time  Covariate  Time
 
-Covariate descriptive statistics (observation rows)
+Covariate descriptive statistics (observation rows; constant covariates per individual)
   Variable        n          mean            sd           min           q25        median           q75           max
   -------------------------------------------------------------------------------------------------------------------
   Time.Time     300       74.6667       55.2167        0.0000       28.0000       70.0000      112.0000      168.0000
 
 Per-random-effect summary
-  random effect  group  dist         levels  rows/level min        median           max
-  -----------------------------------------------------------------------------------
-  A_i            ID     LogNormal        50          6.0000        6.0000        6.0000
-  B_i            ID     LogNormal        50          6.0000        6.0000        6.0000
-  k1_i           ID     LogNormal        50          6.0000        6.0000        6.0000
-  k2_i           ID     LogNormal        50          6.0000        6.0000        6.0000
+  random effect  group  dist      levels  rows/level min        median           max
+  --------------------------------------------------------------------------------
+  logA_i         ID     Normal        50          6.0000        6.0000        6.0000

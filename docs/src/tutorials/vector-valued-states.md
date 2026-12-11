@@ -140,7 +140,7 @@ NoLimits.get_params(res; scale = :untransformed)
 
 <!- injected:vs1-transit-params ->
 ```text
-ComponentVector{Float64}(ktr = 1.7145686315452464, ke = 0.2179667632643408, V = 9.453162677403544, ω = 0.32034762781855713, σ = 0.2535832760994878)
+ComponentVector{Float64}(ktr = 1.7122369792936605, ke = 0.21795265955312332, V = 9.453464465229724, ω = 0.3205182082997142, σ = 0.2534812804874075)
 ```
 
 ```julia
@@ -164,7 +164,7 @@ transit compartments to the same data. The table lists the final objective of ea
      │ Int64  Float64
 ─────┼──────────────────
    1 │     2    50.5898
-   2 │     4    23.5591
+   2 │     4    23.5592
    3 │     8    47.9198
 ```
 
@@ -271,7 +271,7 @@ res_nn = fit_model(dm_nn, NoLimits.Laplace(; optim_kwargs = (maxiters = 300,)); 
 
 <!- injected:vs1-nn-obj ->
 ```text
-(objective = 21.241301954177,)
+(objective = 21.184553554846225,)
 ```
 
 ```julia

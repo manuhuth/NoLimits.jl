@@ -1126,6 +1126,10 @@ This release changes the plotting API without deprecation paths:
   loads, so the command in its header works (#651). The SAEM example in the estimation
   overview no longer passes `turing_kwargs`, which its default sampler `SaemixMH`
   ignores.
+- The left-censored viral-load tutorial now has one random effect, on the log amplitude
+  of the fast phase; the other amplitude and both rates are fixed effects (#650). The
+  fit with random effects on all four parameters did not reach a minimum with a positive
+  definite Hessian.
 
 ### Bug fixes
 

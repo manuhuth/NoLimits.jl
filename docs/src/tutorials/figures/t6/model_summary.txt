@@ -2,9 +2,9 @@ ModelSummary
 ════════════════════════════════════════════════════════════════════════════════════════════════
 Overview
   model type                          : non-ODE
-  fixed-effect blocks                 : 9
-  fixed-effect scalar values          : 9
-  random effects                      : 4
+  fixed-effect blocks                 : 6
+  fixed-effect scalar values          : 6
+  random effects                      : 1
   random-effect grouping columns      : 1
   covariates (declared)               : 1
   formulas (deterministic / outcomes) : 2 / 1
@@ -25,25 +25,19 @@ Covariate classes
   dynamic  : 0
 
 Fixed-effects declarations
-  name      type        size  se  prior      scale     bounds                              details
-  -------------------------------------------------------------------------------------------------------------
-  beta_A    RealNumber     1  yes  Priorless  identity  finite lower 0/1, finite upper 0/1  -
-  beta_B    RealNumber     1  yes  Priorless  identity  finite lower 0/1, finite upper 0/1  -
-  beta_k1   RealNumber     1  yes  Priorless  identity  finite lower 0/1, finite upper 0/1  -
-  beta_k2   RealNumber     1  yes  Priorless  identity  finite lower 0/1, finite upper 0/1  -
-  omega_A   RealNumber     1  yes  Priorless  log       finite lower 1/1, finite upper 0/1  -
-  omega_B   RealNumber     1  yes  Priorless  log       finite lower 1/1, finite upper 0/1  -
-  omega_k1  RealNumber     1  yes  Priorless  log       finite lower 1/1, finite upper 0/1  -
-  omega_k2  RealNumber     1  yes  Priorless  log       finite lower 1/1, finite upper 0/1  -
-  sigma     RealNumber     1  yes  Priorless  log       finite lower 1/1, finite upper 0/1  -
+  name     type        size  se  prior      scale     bounds                              details
+  ------------------------------------------------------------------------------------------------------------
+  beta_A   RealNumber     1  yes  Priorless  identity  finite lower 0/1, finite upper 0/1  -
+  beta_B   RealNumber     1  yes  Priorless  identity  finite lower 0/1, finite upper 0/1  -
+  beta_k1  RealNumber     1  yes  Priorless  identity  finite lower 0/1, finite upper 0/1  -
+  beta_k2  RealNumber     1  yes  Priorless  identity  finite lower 0/1, finite upper 0/1  -
+  omega_A  RealNumber     1  yes  Priorless  log       finite lower 1/1, finite upper 0/1  -
+  sigma    RealNumber     1  yes  Priorless  log       finite lower 1/1, finite upper 0/1  -
 
 Random-effects declarations
-  name  group  dist     
-  ------------------------
-  A_i   ID     LogNormal
-  B_i   ID     LogNormal
-  k1_i  ID     LogNormal
-  k2_i  ID     LogNormal
+  name    group  dist  
+  -----------------------
+  logA_i  ID     Normal
 
 Covariate declarations
   name  kind       columns                   constant_on           interpolation
