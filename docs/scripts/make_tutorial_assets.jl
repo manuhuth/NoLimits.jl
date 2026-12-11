@@ -589,7 +589,9 @@ function tutorial5()
         sort!(df, [:Subject, :Period])
         df.trt_active = ifelse.(df.Trt .== "progabide", 1.0, 0.0)
         df.base_log = log1p.(float.(df.Base))
+        df.base_log .-= mean(df.base_log)
         df.age_log = log1p.(float.(df.Age))
+        df.age_log .-= mean(df.age_log)
         df.period_f = float.(df.Period)
         df.period_centered = df.period_f .- 1.0
         df.trt_period_centered = df.trt_active .* df.period_centered
@@ -637,9 +639,10 @@ function tutorial5()
     dm_poisson = DataModel(model_poisson, df; primary_id = :Subject, time_col = :period_f)
 
     mcem_method = NoLimits.MCEM(;
-        maxiters = 4,
-        sample_schedule = i -> min(20 + 10 * (i - 1), 60),
+        maxiters = 200,
+        sample_schedule = i -> min(20 + 10 * (i - 1), 200),
         optim_kwargs = (maxiters = 80,),
+        louis_draws = 5000,
         progress = false
     )
     serialization = SciMLBase.EnsembleThreads()

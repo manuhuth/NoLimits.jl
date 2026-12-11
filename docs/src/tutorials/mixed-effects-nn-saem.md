@@ -51,7 +51,6 @@ df = build_theoph_non_event_df(theoph_df)
 first(df, 10)
 ```
 
-<!- injected:t3-dfhead ->
 ```text
 10×4 DataFrame
  Row │ ID     t        y        d
@@ -167,7 +166,6 @@ model_summary = NoLimits.summarize(model)
 model_summary
 ```
 
-<!- injected:t3-model ->
 ```text
 ModelSummary
 ════════════════════════════════════════════════════════════════════════════════════════════════
@@ -253,7 +251,6 @@ dm_summary = NoLimits.summarize(dm)
 dm_summary
 ```
 
-<!- injected:t3-dm ->
 ```text
 DataModelSummary
 ════════════════════════════════════════════════════════════════════════════════════════════════
@@ -353,7 +350,6 @@ res_saem = fit_model(
 )
 ```
 
-<!- injected:t3-obj ->
 ```text
 (objective = -546.0329187674024, n_params = 29)
 ```
@@ -365,7 +361,6 @@ fit_summary_saem = NoLimits.summarize(res_saem)
 fit_summary_saem
 ```
 
-<!- injected:t3-fit ->
 ```text
 FitResultSummary
 ════════════════════════════════════════════════════════════════════════════════════════════════
@@ -422,6 +417,8 @@ Empirical Bayes random effects summary (across RE levels)
   etaC2          etaC2_7        12       -5.9130        0.2480       -6.0690       -5.9235       -5.8854
 ```
 
+The fit stops at the default cap of 600 iterations with `converged = false`, that is, the windowed stopping rule has not fired; a run with 1200 iterations did not converge either.
+
 ## Step 5: Visualize Fitted Trajectories
 
 Overlaying predictions on the data for the first two subjects shows the neural ODE tracking the two-compartment rise-and-decay, with subject variation from the random effects.
@@ -439,7 +436,6 @@ p_fit_saem = plot_fits(
 p_fit_saem
 ```
 
-<!- injected:t3-pfit ->
 ![Fitted trajectories for the first two subjects (SAEM, default settings).](figures/t3/p_fit_saem.png)
 
 ## Step 6: Inspect the Observation Distribution
@@ -457,7 +453,6 @@ p_obs_saem = plot_observation_distributions(
 p_obs_saem
 ```
 
-<!- injected:t3-pobs ->
 ![Predicted observation distribution at the first observation of the first subject.](figures/t3/p_obs_saem.png)
 
 ## Interpretation Notes

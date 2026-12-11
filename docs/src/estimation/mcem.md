@@ -33,7 +33,7 @@ NoLimits.MCEM_MCMC(;
   `using Turing`, which collides with the NoLimits exports `Laplace`, `MAP`, `MLE`,
   `loglikelihood`, `logprior` and `predict`). Before v0.2.3 this defaulted to `NUTS(0.75)`
   with `sample_schedule = 250`.
-- `turing_kwargs` - forwarded to Turing; the key `n_adapt` is interpreted explicitly. The key `n_samples` is overridden by `sample_schedule` and is read only when `sample_schedule = nothing`. Ignored by the native samplers.
+- `turing_kwargs` - forwarded to Turing; the key `n_adapt` is interpreted explicitly. The key `n_samples` is overridden by `sample_schedule` and is read only when `sample_schedule = nothing`. The native samplers read only `n_samples`, the number of sweeps or steps per E-step.
 - `sample_schedule` - number of MCMC samples per iteration; accepts an integer, a vector (iteration-indexed), a function `iter -> n_samples`, or `nothing` (use `turing_kwargs.n_samples`, default 100).
 - `warm_start` - when `true`, reuses previous latent-state values as chain initialization. When `false`, every E-step after the first starts a new chain from a prior draw; with `SaemixMH` the new chain first runs `cold_start_sweeps` (default 50) burn-in sweeps that are discarded, so each E-step costs that many sweeps more.
 - `thin` - keep every `thin`-th draw for the M-step, but never fewer than 25 draws: the effective interval is `max(1, min(thin, S ÷ 25))` for `S` draws per iteration. With the default 100 samples, 25 draws are kept.

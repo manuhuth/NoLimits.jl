@@ -5,20 +5,20 @@ Overview
   source_method                            : mcem
   inference                                : frequentist
   scale                                    : natural
-  objective                                : -666.2616
+  objective                                : -653.2988
   interval level                           : 0.9500
   free parameters shown (reported / total) : 7 / 7
 
 Parameter uncertainty summary
   parameter      Estimate    Std. Error      CI Lower      CI Upper
   -----------------------------------------------------------------
-  beta0            0.0241        1.7878       -3.4800        3.5282
-  beta_1           0.5956        0.1896        0.2240        0.9671
-  beta_2          -0.0323        0.4448       -0.9040        0.8395
-  beta_3          -0.2317        0.1896       -0.6033        0.1399
-  beta_4          -0.0428        0.0289       -0.0994        0.0138
-  beta_5          -0.0315        0.0406       -0.1111        0.0481
-  omega            0.6402        0.1088        0.4619        0.8872
+  beta0            1.8534        0.1152        1.6276        2.0793
+  beta_1           1.1028        0.0948        0.9170        1.2886
+  beta_2           0.3524        0.3548       -0.3429        1.0478
+  beta_3          -0.2604        0.1629       -0.5797        0.0590
+  beta_4          -0.0428        0.0288       -0.0993        0.0137
+  beta_5          -0.0315        0.0406       -0.1110        0.0480
+  omega            0.5115        0.0597        0.4079        0.6414
 
 Outcome data coverage
   outcome        n_obs   n_missing          unit
@@ -29,4 +29,4 @@ Outcome data coverage
 Empirical Bayes random effects summary (across RE levels)
   random effect       n          mean            sd           q25        median           q75
   ---------------------------------------------------------------------------
-  eta                59        0.0398        0.5737       -0.2531       -0.0027        0.2490
+  eta                59        0.0161        0.4590       -0.2188       -0.0101        0.2064

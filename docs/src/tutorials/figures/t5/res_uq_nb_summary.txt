@@ -5,21 +5,21 @@ Overview
   source_method                            : mcem
   inference                                : frequentist
   scale                                    : natural
-  objective                                : -631.5837
+  objective                                : -628.9825
   interval level                           : 0.9500
   free parameters shown (reported / total) : 8 / 8
 
 Parameter uncertainty summary
   parameter      Estimate    Std. Error      CI Lower      CI Upper
   -----------------------------------------------------------------
-  beta0           -1.2161        1.4921       -4.1406        1.7084
-  beta_1           0.8047        0.1310        0.5479        1.0614
-  beta_2           0.1475        0.3958       -0.6283        0.9234
-  beta_3          -0.2758        0.1910       -0.6502        0.0985
-  beta_4          -0.0449        0.0455       -0.1341        0.0443
-  beta_5          -0.0159        0.0650       -0.1433        0.1116
-  omega            0.5519        0.0802        0.4169        0.7304
-  log_r            2.0960        0.2408        1.6242        2.5679
+  beta0            1.8785        0.1272        1.6292        2.1278
+  beta_1           1.0703        0.1068        0.8611        1.2796
+  beta_2           0.4267        0.3615       -0.2818        1.1352
+  beta_3          -0.2925        0.1793       -0.6439        0.0589
+  beta_4          -0.0465        0.0469       -0.1384        0.0453
+  beta_5          -0.0160        0.0669       -0.1472        0.1151
+  omega            0.4841        0.0656        0.3724        0.6292
+  log_r            1.9891        0.2336        1.5313        2.4469
 
 Outcome data coverage
   outcome        n_obs   n_missing          unit
@@ -30,4 +30,4 @@ Outcome data coverage
 Empirical Bayes random effects summary (across RE levels)
   random effect       n          mean            sd           q25        median           q75
   ---------------------------------------------------------------------------
-  eta                59        0.0194        0.4579       -0.2093        0.0017        0.2307
+  eta                59        0.0063        0.4020       -0.1958       -0.0052        0.1625

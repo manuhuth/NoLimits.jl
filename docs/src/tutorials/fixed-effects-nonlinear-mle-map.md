@@ -32,7 +32,6 @@ df = load_orange()
 first(df, 8)
 ```
 
-<!- injected:fe1-dfhead ->
 ```text
 8×4 DataFrame
  Row │ rownames  Tree   age    circumference
@@ -92,7 +91,6 @@ model_summary = NoLimits.summarize(model)
 model_summary
 ```
 
-<!- injected:fe1-model ->
 ```text
 ModelSummary
 ════════════════════════════════════════════════════════════════════════════════════════════════
@@ -174,7 +172,6 @@ dm_summary = NoLimits.summarize(dm)
 dm_summary
 ```
 
-<!- injected:fe1-dm ->
 ```text
 DataModelSummary
 ════════════════════════════════════════════════════════════════════════════════════════════════
@@ -254,7 +251,6 @@ res_map = fit_model(dm, map_method; serialization=serialization, rng=Random.Xosh
 )
 ```
 
-<!- injected:fe1-obj ->
 ```text
 (objective_mle = 158.3987127219172, objective_map = 168.53669404545346)
 ```
@@ -270,7 +266,6 @@ fit_summary_map = NoLimits.summarize(res_map)
 fit_summary_mle
 ```
 
-<!- injected:fe1-fitmle ->
 ```text
 FitResultSummary
 ════════════════════════════════════════════════════════════════════════════════════════════════
@@ -312,7 +307,6 @@ Extract the estimates on the natural (untransformed) scale and compare them side
 )
 ```
 
-<!- injected:fe1-params ->
 ```text
 (mle = (a = 192.68759194194428, k = 0.002828584933884252, t0 = 728.7563832989624, σ = 22.34804785915839), map = (a = 191.87573027506764, k = 0.002858879200736281, t0 = 724.026316923581, σ = 22.184112340583116))
 ```
@@ -351,7 +345,6 @@ MLE fit plot:
 p_fit_mle
 ```
 
-<!- injected:fe1-pfitmle ->
 ![Fitted population logistic trajectories under MLE for the first two trees.](figures/fe1/p_fit_mle.png)
 
 With no random effects, every tree shares the same population curve, so deviations mix measurement noise with uncaptured between-tree variability. Systematic patterns - one tree consistently above the curve, another below - signal that random effects are needed (see the [mixed-effects tutorials](mixed-effects-multiple-methods.md)).
@@ -362,7 +355,6 @@ MAP fit plot:
 p_fit_map
 ```
 
-<!- injected:fe1-pfitmap ->
 ![Fitted population logistic trajectories under MAP for the first two trees.](figures/fe1/p_fit_map.png)
 
 How far the MAP trajectories shift from the MLE ones is a quick visual read on prior influence.
@@ -393,7 +385,6 @@ MLE observation-distribution plot:
 p_obs_mle
 ```
 
-<!- injected:fe1-pobsmle ->
 ![Predicted observation distribution at the first observation of the first tree (MLE).](figures/fe1/p_obs_mle.png)
 
 MAP observation-distribution plot:
@@ -402,7 +393,6 @@ MAP observation-distribution plot:
 p_obs_map
 ```
 
-<!- injected:fe1-pobsmap ->
 ![Predicted observation distribution at the first observation of the first tree (MAP).](figures/fe1/p_obs_map.png)
 
 A value far in the tail points to misspecification - a residual distribution that is too narrow, or a structural model that systematically over- or under-predicts.

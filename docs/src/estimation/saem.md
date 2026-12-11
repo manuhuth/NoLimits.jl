@@ -226,7 +226,7 @@ These arguments configure the MCMC sampling of random effects at each SAEM itera
   - Sampler used for the random-effect E-step.
   - Default: `SaemixMH()`. See [Samplers](#samplers) for all available options.
 - `turing_kwargs`
-  - Additional keyword arguments passed to Turing sampling calls (ignored for `SaemixMH` and `AdaptiveNoLimitsMH`). `n_samples` is set by `mcmc_steps`, so a value given here is overridden.
+  - Additional keyword arguments passed to Turing sampling calls. `SaemixMH` and `AdaptiveNoLimitsMH` read only `n_samples`, the number of sweeps or steps per E-step. `n_samples` is set by `mcmc_steps`, so a value given here is overridden.
 - `mcmc_steps`
   - Number of MCMC samples drawn per iteration.
   - Default: `nothing`. For `SaemixMH` (the default sampler) this resolves at fit time to `max(1, cld(n_b, 3))` sweeps, where `n_b` is the number of random-effect dimensions of the largest batch (one sweep per three dimensions, so batches with at most three dimensions use one sweep). For any other sampler it resolves to `80`.
@@ -337,7 +337,7 @@ Running multiple independent MCMC chains per batch and using the samples of ever
 - `auto_small_n_chains::Bool = true`: automatically increases `n_chains` for small datasets so that the total number of E-step samples (`n_batches × n_chains`) reaches `small_n_chain_target`. Useful when the dataset has few individuals and few batches.
 - `small_n_chain_target::Int = 50`: target total sample count used by `auto_small_n_chains`.
 
-With few draws per iteration (random-effect levels times chains) a weakly identified random-effect SD ω, that is, one that is small compared with the residual error of an individual mean, fluctuates strongly. The closed-form statistics of a random effect are therefore averaged with a step of at most `clamp(draws / 1000, 0.3, 1)`, also during the γ = 1 phase (see `builtin_stats`). In test fits of a random-intercept model with 200 individuals, two observations each, ω = 0.3 and residual SD 0.6 (eight data sets, 200 seeds each), the root mean square error of log ω was 0.2 to 0.3 standard errors (SE) with the default settings, and 0.2 to 0.4 SE with the start value ω = 0.1.
+With few draws per iteration (random-effect levels times chains) a weakly identified random-effect SD ω, that is, one that is small compared with the residual error of an individual mean, fluctuates strongly. The closed-form statistics of a random effect are therefore averaged with a step of at most `clamp(draws / 1000, 0.3, 1)`, also during the γ = 1 phase (see `builtin_stats`). In test fits of a random-intercept model with 200 individuals, two observations each, ω = 0.3 and residual SD 0.6 (eight data sets, 200 seeds each, `SAEM(maxiters = 300)`, the default before #637), the root mean square error of log ω was 0.2 to 0.3 standard errors (SE) with the default settings, and 0.2 to 0.4 SE with the start value ω = 0.1.
 
 The averaging makes successive iterates similar, which the drift tests do not allow for. In five of the eight data sets the score check ended most fits, after 240 to 260 iterations on average (see [Convergence and Early Stopping](#Convergence-and-Early-Stopping)). Where ω is identified too weakly for the short check during the fit, most fits run to `maxiters`. Whether a fit has converged is decided by the check at the estimate: in this example 66 to 100 % of the fits were marked as converged, depending on the data set, and 42 to 99 % with `louis = false`.
 

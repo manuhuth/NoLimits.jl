@@ -196,6 +196,12 @@ end
             )
         end
         @test !any(l -> occursin("EBE gradient tolerance", string(l.message)), logs)
+        # #674: the default fit keeps the accepted modes for the post-fit check; the reported
+        # objective is the cold objective at the estimate where the two agree
+        res = fit_model(dm, NoLimits.Laplace(; optim_kwargs = (; maxiters = 20)); serialization = SciMLBase.EnsembleSerial())
+        θ̂ = NoLimits.get_params(res; scale = :untransformed)
+        ev = fit_model(dm, NoLimits.Laplace(); constants = NamedTuple(θ̂), serialization = SciMLBase.EnsembleSerial())
+        @test NoLimits.get_objective(res) ≈ NoLimits.get_objective(ev) rtol = 1.0e-8
     end
 
     @testset "inner solve escapes a stationary saddle at the prior mean (F07)" begin

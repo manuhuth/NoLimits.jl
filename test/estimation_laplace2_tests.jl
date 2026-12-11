@@ -1005,11 +1005,11 @@ end
 end
 
 # ── NewtonInner inner optimizer (folded from estimation_newton_inner) ────────
-# NewtonInner is an OPT-IN inner-EBE optimizer: the default (LBFGS via
-# Optimization.jl) is unchanged. These tests check that (1) the option produces
-# the same fits as the default within inner-solver tolerance, (2) the
-# `max_dim` fallback reproduces the default path exactly, and (3) the inner
-# solutions themselves agree at matching gradient tolerances.
+# NewtonInner is the default inner-EBE optimizer of Laplace and FOCEI. These tests
+# check that (1) NewtonInner() gives the fits of the default within inner-solver
+# tolerance, (2) the `max_dim` fallback gives the objective of the default, and (3)
+# its inner solutions agree with those of LBFGS, the default of
+# `_laplace_solve_batch!`, at matching gradient tolerances.
 
 function _newton_test_dm()
     model = @Model begin
@@ -1045,7 +1045,7 @@ function _newton_test_dm()
     return DataModel(model, DataFrame(rows); primary_id = :ID, time_col = :t)
 end
 
-@testset "NewtonInner inner solver (opt-in)" begin
+@testset "NewtonInner inner solver" begin
     dm = _newton_test_dm()
 
     @testset "inner solve agrees with the default optimizer" begin

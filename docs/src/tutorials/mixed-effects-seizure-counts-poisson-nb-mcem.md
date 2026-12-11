@@ -12,7 +12,7 @@ Count outcomes - seizures, infections, adverse events - are non-negative integer
 
 ## Step 1: Data Setup
 
-We load the MASS `epil` dataset (one row per subject-period) and derive the analysis variables: a binary treatment indicator, log baseline count and age (to stabilize the predictor scale), a centered period, and a treatment-by-period interaction.
+We load the MASS `epil` dataset (one row per subject-period) and derive the analysis variables: a binary treatment indicator, log baseline count and log age (to stabilize the predictor scale), a centered period, and a treatment-by-period interaction. Both log covariates are centered at their means. Uncentered, they are nearly collinear with the intercept, and the Monte Carlo estimate of the information matrix used for the Wald intervals below is then too imprecise to be used. After centering, `beta0` is the log seizure rate in the first period of a placebo patient with mean log baseline count, mean log age and random effect 0.
 
 ```julia
 using NoLimits
@@ -42,7 +42,9 @@ function build_epilepsy_long_df(tbl::DataFrame)
     sort!(df, [:Subject, :Period])
     df.trt_active = ifelse.(df.Trt .== "progabide", 1.0, 0.0)
     df.base_log = log1p.(float.(df.Base))
+    df.base_log .-= mean(df.base_log)
     df.age_log = log1p.(float.(df.Age))
+    df.age_log .-= mean(df.age_log)
     df.period_f = float.(df.Period)
     df.period_centered = df.period_f .- 1.0
     df.trt_period_centered = df.trt_active .* df.period_centered
@@ -55,22 +57,21 @@ df = build_epilepsy_long_df(epil_df)
 first(df, 10)
 ```
 
-<!- injected:t5-dfhead ->
 ```text
 10×12 DataFrame
- Row │ Subject  Period  Trt       Base   Age    seizures  trt_active  base_log  age_log  period_f  period_centered  trt_period_centered
-     │ Int64    Int64   String15  Int64  Int64  Int64     Float64     Float64   Float64  Float64   Float64          Float64
-─────┼──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
-   1 │       1       1  placebo      11     31         5         0.0   2.48491  3.46574       1.0              0.0                  0.0
-   2 │       1       2  placebo      11     31         3         0.0   2.48491  3.46574       2.0              1.0                  0.0
-   3 │       1       3  placebo      11     31         3         0.0   2.48491  3.46574       3.0              2.0                  0.0
-   4 │       1       4  placebo      11     31         3         0.0   2.48491  3.46574       4.0              3.0                  0.0
-   5 │       2       1  placebo      11     30         3         0.0   2.48491  3.43399       1.0              0.0                  0.0
-   6 │       2       2  placebo      11     30         5         0.0   2.48491  3.43399       2.0              1.0                  0.0
-   7 │       2       3  placebo      11     30         3         0.0   2.48491  3.43399       3.0              2.0                  0.0
-   8 │       2       4  placebo      11     30         3         0.0   2.48491  3.43399       4.0              3.0                  0.0
-   9 │       3       1  placebo       6     25         2         0.0   1.94591  3.2581        1.0              0.0                  0.0
-  10 │       3       2  placebo       6     25         4         0.0   1.94591  3.2581        2.0              1.0                  0.0
+ Row │ Subject  Period  Trt       Base   Age    seizures  trt_active  base_log   age_log     period_f  period_centered  trt_period_centered
+     │ Int64    Int64   String15  Int64  Int64  Int64     Float64     Float64    Float64     Float64   Float64          Float64
+─────┼──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+   1 │       1       1  placebo      11     31         5         0.0  -0.722183   0.109592        1.0              0.0                  0.0
+   2 │       1       2  placebo      11     31         3         0.0  -0.722183   0.109592        2.0              1.0                  0.0
+   3 │       1       3  placebo      11     31         3         0.0  -0.722183   0.109592        3.0              2.0                  0.0
+   4 │       1       4  placebo      11     31         3         0.0  -0.722183   0.109592        4.0              3.0                  0.0
+   5 │       2       1  placebo      11     30         3         0.0  -0.722183   0.0778433       1.0              0.0                  0.0
+   6 │       2       2  placebo      11     30         5         0.0  -0.722183   0.0778433       2.0              1.0                  0.0
+   7 │       2       3  placebo      11     30         3         0.0  -0.722183   0.0778433       3.0              2.0                  0.0
+   8 │       2       4  placebo      11     30         3         0.0  -0.722183   0.0778433       4.0              3.0                  0.0
+   9 │       3       1  placebo       6     25         2         0.0  -1.26118   -0.0980474       1.0              0.0                  0.0
+  10 │       3       2  placebo       6     25         4         0.0  -1.26118   -0.0980474       2.0              1.0                  0.0
 ```
 
 ## Step 2: Poisson Mixed-Effects Model
@@ -112,7 +113,6 @@ end
 NoLimits.summarize(model_poisson)
 ```
 
-<!- injected:t5-modelp ->
 ```text
 ModelSummary
 ════════════════════════════════════════════════════════════════════════════════════════════════
@@ -174,15 +174,16 @@ Helper functions
 
 ### Build `DataModel` and Configure `MCEM`
 
-The `DataModel` validates the data and groups observations by subject. MCEM's `sample_schedule` grows the E-step sample count across iterations (see [MCEM](../estimation/mcem.md)); the compact settings here keep runtime short - production runs would use more iterations and larger samples.
+The `DataModel` validates the data and groups observations by subject. MCEM's `sample_schedule` grows the E-step sample count across iterations, here up to 200 samples (see [MCEM](../estimation/mcem.md)). The fit stops at its convergence test or after `maxiters = 200` iterations. `louis_draws = 5000` sets the number of random-effect draws per subject for the Louis information that the Wald intervals use; with the default of 500 draws, `compute_uq` did not use the Louis information of the Poisson fit.
 
 ```julia
 dm_poisson = DataModel(model_poisson, df; primary_id=:Subject, time_col=:period_f)
 
 mcem_method = NoLimits.MCEM(;
-    maxiters=4,
-    sample_schedule=i -> min(20 + 10 * (i - 1), 60),
+    maxiters=200,
+    sample_schedule=i -> min(20 + 10 * (i - 1), 200),
     optim_kwargs=(maxiters=80,),
+    louis_draws=5000,
     progress=false,
 )
 
@@ -191,7 +192,6 @@ serialization = SciMLBase.EnsembleThreads()
 NoLimits.summarize(dm_poisson)
 ```
 
-<!- injected:t5-dmp ->
 ```text
 DataModelSummary
 ════════════════════════════════════════════════════════════════════════════════════════════════
@@ -256,8 +256,8 @@ Covariate descriptive statistics (observation rows; constant covariates per indi
   Variable                    n          mean            sd           min           q25        median           q75           max
   -------------------------------------------------------------------------------------------------------------------------------
   period_f.period_f         236        2.5000        1.1180        1.0000        1.7500        2.5000        3.2500        4.0000
-  x.base_log                236        3.2071        0.7117        1.9459        2.5649        3.1355        3.7377        5.0239
-  x.age_log                 236        3.3561        0.2141        2.9444        3.1781        3.3673        3.4965        3.7612
+  x.base_log                236     1.524e-16        0.7117       -1.2612       -0.6421       -0.0716        0.5306        1.8168
+  x.age_log                 236     -2.71e-16        0.2141       -0.4117       -0.1781        0.0112        0.1404        0.4051
   x.trt_active              236        0.5254        0.4994        0.0000        0.0000        1.0000        1.0000        1.0000
   x.period_centered         236        1.5000        1.1180        0.0000        0.7500        1.5000        2.2500        3.0000
   x.trt_period_centered     236        0.7881        1.1036        0.0000        0.0000        0.0000        2.0000        3.0000
@@ -283,7 +283,6 @@ res_poisson = fit_model(
 NoLimits.summarize(res_poisson)
 ```
 
-<!- injected:t5-resp ->
 ```text
 FitResultSummary
 ════════════════════════════════════════════════════════════════════════════════════════════════
@@ -291,21 +290,21 @@ Overview
   method                                   : mcem
   inference                                : frequentist
   scale                                    : natural
-  objective                                : -666.2616
-  converged                                : false
-  iterations                               : 4
+  objective                                : -653.2988
+  converged                                : true
+  iterations                               : 168
   free parameters shown (reported / total) : 7 / 7
 
 Parameter estimates
   parameter      Estimate
   -----------------------
-  beta0            0.0241
-  beta_1           0.5956
-  beta_2          -0.0323
-  beta_3          -0.2317
+  beta0            1.8534
+  beta_1           1.1028
+  beta_2           0.3524
+  beta_3          -0.2604
   beta_4          -0.0428
   beta_5          -0.0315
-  omega            0.6402
+  omega            0.5115
 
 Outcome data coverage
   outcome        n_obs   n_missing          unit
@@ -316,7 +315,7 @@ Outcome data coverage
 Empirical Bayes random effects summary (across RE levels)
   random effect       n          mean            sd           q25        median           q75
   ---------------------------------------------------------------------------
-  eta                59        0.0398        0.5737       -0.2531       -0.0027        0.2490
+  eta                59        0.0161        0.4590       -0.2188       -0.0101        0.2064
 ```
 
 Fitted values vs observed data for the first two subjects, plus the predicted distribution at selected points - especially informative for counts, where distribution shape matters, not just the mean.
@@ -341,7 +340,6 @@ p_obs_poisson = plot_observation_distributions(
 p_fit_poisson
 ```
 
-<!- injected:t5-pfitp ->
 ![Fitted Poisson seizure-rate trajectories for the first two subjects.](figures/t5/p_fit_poisson.png)
 
 The observation-distribution plot shows the predicted probability mass at individual time points.
@@ -350,10 +348,9 @@ The observation-distribution plot shows the predicted probability mass at indivi
 p_obs_poisson
 ```
 
-<!- injected:t5-pobsp ->
 ![Predicted Poisson probability mass at the first two observations of the first subject.](figures/t5/p_obs_poisson.png)
 
-Wald intervals use the log-likelihood curvature at the optimum to give standard errors and 95% CIs without extra fits (see [Wald UQ](../uncertainty-quantification/wald.md)).
+Wald intervals use the log-likelihood curvature at the optimum to give standard errors and 95% CIs without extra fits (see [Wald UQ](../uncertainty-quantification/wald.md)). For an MCEM fit the curvature is the observed information from Louis' identity, estimated from draws of the random effects.
 
 ```julia
 uq_poisson = compute_uq(
@@ -367,7 +364,6 @@ uq_poisson = compute_uq(
 NoLimits.summarize(uq_poisson)
 ```
 
-<!- injected:t5-uqp ->
 ```text
 UQResultSummary
 ════════════════════════════════════════════════════════════════════════════════════════════════
@@ -383,13 +379,13 @@ Overview
 Parameter uncertainty summary
   parameter      Estimate    Std. Error      CI Lower      CI Upper
   -----------------------------------------------------------------
-  beta0            0.0241        1.7878       -3.4800        3.5282
-  beta_1           0.5956        0.1896        0.2240        0.9671
-  beta_2          -0.0323        0.4448       -0.9040        0.8395
-  beta_3          -0.2317        0.1896       -0.6033        0.1399
-  beta_4          -0.0428        0.0289       -0.0994        0.0138
-  beta_5          -0.0315        0.0406       -0.1111        0.0481
-  omega            0.6402        0.1088        0.4619        0.8872
+  beta0            1.8534        0.1152        1.6276        2.0793
+  beta_1           1.1028        0.0948        0.9170        1.2886
+  beta_2           0.3524        0.3548       -0.3429        1.0478
+  beta_3          -0.2604        0.1629       -0.5797        0.0590
+  beta_4          -0.0428        0.0288       -0.0993        0.0137
+  beta_5          -0.0315        0.0406       -0.1110        0.0480
+  omega            0.5115        0.0597        0.4079        0.6414
 ```
 
 Combine estimates and uncertainty into one table for reporting:
@@ -398,7 +394,6 @@ Combine estimates and uncertainty into one table for reporting:
 NoLimits.summarize(res_poisson, uq_poisson)
 ```
 
-<!- injected:t5-resuqp ->
 ```text
 UQResultSummary
 ════════════════════════════════════════════════════════════════════════════════════════════════
@@ -407,20 +402,20 @@ Overview
   source_method                            : mcem
   inference                                : frequentist
   scale                                    : natural
-  objective                                : -666.2616
+  objective                                : -653.2988
   interval level                           : 0.9500
   free parameters shown (reported / total) : 7 / 7
 
 Parameter uncertainty summary
   parameter      Estimate    Std. Error      CI Lower      CI Upper
   -----------------------------------------------------------------
-  beta0            0.0241        1.7878       -3.4800        3.5282
-  beta_1           0.5956        0.1896        0.2240        0.9671
-  beta_2          -0.0323        0.4448       -0.9040        0.8395
-  beta_3          -0.2317        0.1896       -0.6033        0.1399
-  beta_4          -0.0428        0.0289       -0.0994        0.0138
-  beta_5          -0.0315        0.0406       -0.1111        0.0481
-  omega            0.6402        0.1088        0.4619        0.8872
+  beta0            1.8534        0.1152        1.6276        2.0793
+  beta_1           1.1028        0.0948        0.9170        1.2886
+  beta_2           0.3524        0.3548       -0.3429        1.0478
+  beta_3          -0.2604        0.1629       -0.5797        0.0590
+  beta_4          -0.0428        0.0288       -0.0993        0.0137
+  beta_5          -0.0315        0.0406       -0.1110        0.0480
+  omega            0.5115        0.0597        0.4079        0.6414
 
 Outcome data coverage
   outcome        n_obs   n_missing          unit
@@ -431,7 +426,7 @@ Outcome data coverage
 Empirical Bayes random effects summary (across RE levels)
   random effect       n          mean            sd           q25        median           q75
   ---------------------------------------------------------------------------
-  eta                59        0.0398        0.5737       -0.2531       -0.0027        0.2490
+  eta                59        0.0161        0.4590       -0.2188       -0.0101        0.2064
 ```
 
 Visualize the Wald sampling distributions of the parameters:
@@ -440,7 +435,6 @@ Visualize the Wald sampling distributions of the parameters:
 plot_uq_distributions(uq_poisson)
 ```
 
-<!- injected:t5-puqp ->
 ![Wald approximate parameter distributions for the Poisson model.](figures/t5/p_uq_poisson.png)
 
 ## Step 3: Negative Binomial Mixed-Effects Model
@@ -487,7 +481,6 @@ end
 NoLimits.summarize(model_nb)
 ```
 
-<!- injected:t5-modelnb ->
 ```text
 ModelSummary
 ════════════════════════════════════════════════════════════════════════════════════════════════
@@ -566,7 +559,6 @@ NoLimits.summarize(dm_nb)
 NoLimits.summarize(res_nb)
 ```
 
-<!- injected:t5-resnb ->
 ```text
 FitResultSummary
 ════════════════════════════════════════════════════════════════════════════════════════════════
@@ -574,22 +566,22 @@ Overview
   method                                   : mcem
   inference                                : frequentist
   scale                                    : natural
-  objective                                : -631.5837
+  objective                                : -628.9825
   converged                                : false
-  iterations                               : 4
+  iterations                               : 200
   free parameters shown (reported / total) : 8 / 8
 
 Parameter estimates
   parameter      Estimate
   -----------------------
-  beta0           -1.2161
-  beta_1           0.8047
-  beta_2           0.1475
-  beta_3          -0.2758
-  beta_4          -0.0449
-  beta_5          -0.0159
-  omega            0.5519
-  log_r            2.0960
+  beta0            1.8785
+  beta_1           1.0703
+  beta_2           0.4267
+  beta_3          -0.2925
+  beta_4          -0.0465
+  beta_5          -0.0160
+  omega            0.4841
+  log_r            1.9891
 
 Outcome data coverage
   outcome        n_obs   n_missing          unit
@@ -600,7 +592,7 @@ Outcome data coverage
 Empirical Bayes random effects summary (across RE levels)
   random effect       n          mean            sd           q25        median           q75
   ---------------------------------------------------------------------------
-  eta                59        0.0194        0.4579       -0.2093        0.0017        0.2307
+  eta                59        0.0063        0.4020       -0.1958       -0.0052        0.1625
 ```
 
 The same diagnostics as before; comparing with the Poisson shows whether the Negative Binomial's wider intervals better capture the observed variability.
@@ -625,7 +617,6 @@ p_obs_nb = plot_observation_distributions(
 p_fit_nb
 ```
 
-<!- injected:t5-pfitnb ->
 ![Fitted Negative Binomial seizure-rate trajectories for the first two subjects.](figures/t5/p_fit_nb.png)
 
 Compare the predicted probability mass with the Poisson version - the Negative Binomial should give more weight to extreme counts.
@@ -634,7 +625,6 @@ Compare the predicted probability mass with the Poisson version - the Negative B
 p_obs_nb
 ```
 
-<!- injected:t5-pobsnb ->
 ![Predicted Negative Binomial probability mass at the first two observations of the first subject.](figures/t5/p_obs_nb.png)
 
 Wald uncertainty for the Negative Binomial, with standalone and combined tables:
@@ -652,7 +642,6 @@ NoLimits.summarize(uq_nb)
 NoLimits.summarize(res_nb, uq_nb)
 ```
 
-<!- injected:t5-resuqnb ->
 ```text
 UQResultSummary
 ════════════════════════════════════════════════════════════════════════════════════════════════
@@ -661,21 +650,21 @@ Overview
   source_method                            : mcem
   inference                                : frequentist
   scale                                    : natural
-  objective                                : -631.5837
+  objective                                : -628.9825
   interval level                           : 0.9500
   free parameters shown (reported / total) : 8 / 8
 
 Parameter uncertainty summary
   parameter      Estimate    Std. Error      CI Lower      CI Upper
   -----------------------------------------------------------------
-  beta0           -1.2161        1.4921       -4.1406        1.7084
-  beta_1           0.8047        0.1310        0.5479        1.0614
-  beta_2           0.1475        0.3958       -0.6283        0.9234
-  beta_3          -0.2758        0.1910       -0.6502        0.0985
-  beta_4          -0.0449        0.0455       -0.1341        0.0443
-  beta_5          -0.0159        0.0650       -0.1433        0.1116
-  omega            0.5519        0.0802        0.4169        0.7304
-  log_r            2.0960        0.2408        1.6242        2.5679
+  beta0            1.8785        0.1272        1.6292        2.1278
+  beta_1           1.0703        0.1068        0.8611        1.2796
+  beta_2           0.4267        0.3615       -0.2818        1.1352
+  beta_3          -0.2925        0.1793       -0.6439        0.0589
+  beta_4          -0.0465        0.0469       -0.1384        0.0453
+  beta_5          -0.0160        0.0669       -0.1472        0.1151
+  omega            0.4841        0.0656        0.3724        0.6292
+  log_r            1.9891        0.2336        1.5313        2.4469
 
 Outcome data coverage
   outcome        n_obs   n_missing          unit
@@ -686,7 +675,7 @@ Outcome data coverage
 Empirical Bayes random effects summary (across RE levels)
   random effect       n          mean            sd           q25        median           q75
   ---------------------------------------------------------------------------
-  eta                59        0.0194        0.4579       -0.2093        0.0017        0.2307
+  eta                59        0.0063        0.4020       -0.1958       -0.0052        0.1625
 ```
 
 These distributions now include `log_r`, whose magnitude quantifies the overdispersion absent from the Poisson.
@@ -695,7 +684,6 @@ These distributions now include `log_r`, whose magnitude quantifies the overdisp
 plot_uq_distributions(uq_nb)
 ```
 
-<!- injected:t5-puqnb ->
 ![Wald approximate parameter distributions for the Negative Binomial model, including the dispersion parameter.](figures/t5/p_uq_nb.png)
 
 ## Step 4: Comparing Poisson and Negative Binomial by Marginal Likelihood
@@ -713,12 +701,11 @@ ll_nb = get_marginal_likelihood(res_nb)
 )
 ```
 
-<!- injected:t5-obj ->
 ```text
-(poisson_loglik = -675.3141408188691, nb_loglik = -628.8748057360543, difference = 46.43933508281475)
+(poisson_loglik = -666.3329703789848, nb_loglik = -625.5442641900744, difference = 40.788706188910396)
 ```
 
-Both values are marginal log-likelihoods at the parameters returned by the short MCEM runs above (`maxiters = 4`, reported as not converged), so they are lower bounds for the maximized values. The Negative Binomial model has one free parameter more than the Poisson model (`log_r`), and its marginal log-likelihood is higher by about 46. The difference is far larger than the one log-likelihood unit that an additional parameter costs under AIC, which supports the overdispersed model; a formal comparison would first run both fits to convergence. The Poisson model is a limiting case of the Negative Binomial ($r \to \infty$) rather than a parameter restriction at an interior point, so the standard likelihood-ratio test with a $\chi^2_1$ reference distribution does not apply; cross-validation (see [Cross-Validation](../estimation/cv.md)) is an alternative check.
+Both values are marginal log-likelihoods at the parameters returned by the MCEM fits above, so they are lower bounds for the maximized values. The Poisson fit stopped at its convergence test after 168 iterations; the Negative Binomial fit reached the limit of 200 iterations and is reported as not converged. The Negative Binomial model has one free parameter more than the Poisson model (`log_r`), and its marginal log-likelihood is higher by about 41. The difference is far larger than the one log-likelihood unit that an additional parameter costs under AIC, which supports the overdispersed model; a formal comparison would first run the Negative Binomial fit to convergence. The Poisson model is a limiting case of the Negative Binomial ($r \to \infty$) rather than a parameter restriction at an interior point, so the standard likelihood-ratio test with a $\chi^2_1$ reference distribution does not apply; cross-validation (see [Cross-Validation](../estimation/cv.md)) is an alternative check.
 
 ## Where to go next
 

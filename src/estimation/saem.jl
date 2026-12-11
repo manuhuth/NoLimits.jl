@@ -538,10 +538,10 @@ that `Laplace`/`FOCEI`/`GHQuadrature` maximize.
 - `sampler`: Sampler for the E-step. Defaults to `SaemixMH()` (saemix-style 3-kernel MH,
   no Turing overhead). Pass `AdaptiveNoLimitsMH()` (native as well) or a Turing.jl sampler
   such as `MH()` or `NUTS()` (needs `import Turing`).
-- `turing_kwargs::NamedTuple = NamedTuple()`: keyword arguments for `Turing.sample` (only
-  used by Turing samplers; ignored by `SaemixMH` and `AdaptiveNoLimitsMH`). Its `n_samples`
-  is set from `mcmc_steps` (default 80 for samplers other than `SaemixMH`); a value given
-  here is ignored.
+- `turing_kwargs::NamedTuple = NamedTuple()`: keyword arguments for `Turing.sample`. The
+  native samplers `SaemixMH` and `AdaptiveNoLimitsMH` read only its `n_samples`, the number
+  of sweeps or steps per E-step. `n_samples` is set from `mcmc_steps` (default 80 for
+  samplers other than `SaemixMH`); a value given here is ignored.
 - Mini-batching (E-step on a subset of batches per iteration): wrap the method in
   [`MiniBatch`](@ref).
 - `warm_start::Bool = true`: initialize the sampler from the previous iteration's modes. With `false` every

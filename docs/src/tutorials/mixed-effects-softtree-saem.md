@@ -47,7 +47,6 @@ df = build_theoph_non_event_df(theoph_df)
 first(df, 10)
 ```
 
-<!- injected:t4-dfhead ->
 ```text
 10×4 DataFrame
  Row │ ID     t        y        d
@@ -145,7 +144,6 @@ model_summary = NoLimits.summarize(model)
 model_summary
 ```
 
-<!- injected:t4-model ->
 ```text
 ModelSummary
 ════════════════════════════════════════════════════════════════════════════════════════════════
@@ -231,7 +229,6 @@ dm_summary = NoLimits.summarize(dm)
 dm_summary
 ```
 
-<!- injected:t4-dm ->
 ```text
 DataModelSummary
 ════════════════════════════════════════════════════════════════════════════════════════════════
@@ -331,7 +328,6 @@ res_saem = fit_model(
 )
 ```
 
-<!- injected:t4-obj ->
 ```text
 (objective = -773.5286792878054, n_params = 41)
 ```
@@ -343,7 +339,6 @@ fit_summary_saem = NoLimits.summarize(res_saem)
 fit_summary_saem
 ```
 
-<!- injected:t4-fit ->
 ```text
 FitResultSummary
 ════════════════════════════════════════════════════════════════════════════════════════════════
@@ -412,6 +407,8 @@ Empirical Bayes random effects summary (across RE levels)
   etaC2          etaC2_10       12       -1.8108        0.0116       -1.8154       -1.8141       -1.8127
 ```
 
+The fit stops at the default cap of 600 iterations with `converged = false`, that is, the windowed stopping rule has not fired.
+
 
 ## Step 5: Fitted Trajectories (First 2 Individuals)
 
@@ -430,7 +427,6 @@ p_fit_saem = plot_fits(
 p_fit_saem
 ```
 
-<!- injected:t4-pfit ->
 ![Fitted trajectories for the first two subjects (SAEM, default settings).](figures/t4/p_fit_saem.png)
 
 ## Step 6: Observation Distribution Diagnostic
@@ -448,7 +444,6 @@ p_obs_saem = plot_observation_distributions(
 p_obs_saem
 ```
 
-<!- injected:t4-pobs ->
 ![Predicted observation distribution at the first observation of the first subject.](figures/t4/p_obs_saem.png)
 
 ## Interpretation Notes
