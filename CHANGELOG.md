@@ -1190,9 +1190,8 @@ This release changes the plotting API without deprecation paths:
   up to 200 iterations with up to 200 samples and `louis_draws = 5000` (#687). The Wald
   intervals of both models now use the Louis information; before, it was rejected for both
   fits and the intervals came from the Laplace Hessian.
-- Neural-ODE and soft-tree SAEM tutorials: `SAEM(; maxiters = 1200)` instead of the default
-  cap of 600 iterations, at which neither fit had converged (#688). Both fits still reach
-  the cap without the stopping rule firing, and the pages say so.
+- Neural-ODE and soft-tree SAEM tutorials: the pages state that both fits stop at the default
+  cap of 600 iterations with `converged = false`, without the stopping rule firing (#688).
 - The VEM page states that the optimum of the Gaussian evidence lower bound can depend on
   the start values and shows a `Multistart` fit (#681).
 

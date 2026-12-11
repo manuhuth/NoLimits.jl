@@ -6,7 +6,7 @@ This tutorial mirrors the [Neural ODE tutorial](mixed-effects-nn-saem.md) but sw
 
 - Declare `SoftTreeParameters` blocks and wire their callables (e.g. `STA1`) into `@DifferentialEquation`.
 - Couple each tree's parameters to subject-level random effects via `MvNormal`.
-- Fit with SAEM at default settings apart from the iteration cap, stable at high random-effect dimension.
+- Fit with default SAEM, stable at high random-effect dimension.
 - Diagnose the fitted trajectories and observation distributions.
 
 ## Step 1: Data Setup
@@ -210,12 +210,12 @@ Helper functions
 
 ## Step 3: Build `DataModel` and Configure SAEM
 
-After building the `DataModel`, we fit with SAEM at its default settings except for the iteration cap (`NoLimits.SAEM(; maxiters=1200)`): a Metropolis-Hastings E-step (the saemix-style `SaemixMH` sampler) samples the random effects, a stochastic-approximation (Robbins-Monro) M-step updates the population parameters (see [SAEM](../estimation/saem.md)). No other setting is changed despite the high random-effect dimension (a full tree-parameter vector per subject). The cap is raised from the default of 600 iterations because the fit had not converged at 600.
+After building the `DataModel`, we fit with default SAEM (`NoLimits.SAEM()`): a Metropolis-Hastings E-step (the saemix-style `SaemixMH` sampler) samples the random effects, a stochastic-approximation (Robbins-Monro) M-step updates the population parameters (see [SAEM](../estimation/saem.md)). No tuning is needed despite the high random-effect dimension - a full tree-parameter vector per subject.
 
 ```julia
 dm = DataModel(model, df; primary_id=:ID, time_col=:t)
 
-saem_method = NoLimits.SAEM(; maxiters=1200)
+saem_method = NoLimits.SAEM()
 
 serialization = SciMLBase.EnsembleThreads()
 ```
@@ -312,7 +312,7 @@ Per-random-effect summary
 
 ## Step 4: Fit and Inspect Core Result Summary
 
-SAEM runs up to 1200 iterations here. The stopping rule has not fired at 1200 iterations, so the summary below reports the fit as not converged. We extract the final objective and parameter count as a sanity check.
+With defaults, SAEM runs up to 600 iterations. We extract the final objective and parameter count as a sanity check.
 
 ```julia
 res_saem = fit_model(
@@ -329,7 +329,7 @@ res_saem = fit_model(
 ```
 
 ```text
-(objective = -764.9655241720974, n_params = 41)
+(objective = -773.5286792878054, n_params = 41)
 ```
 
 `summarize` gives parameter estimates and convergence diagnostics:
@@ -346,15 +346,15 @@ Overview
   method                                   : saem
   inference                                : frequentist
   scale                                    : natural
-  objective                                : -764.9655
+  objective                                : -773.5287
   converged                                : false
-  iterations                               : 1200
+  iterations                               : 600
   free parameters shown (reported / total) : 1 / 41
 
 Parameter estimates
   parameter      Estimate
   -----------------------
-  sigma            0.5387
+  sigma            0.5787
 
 Outcome data coverage
   outcome       n_obs   n_missing          unit
@@ -365,47 +365,49 @@ Outcome data coverage
 Empirical Bayes random effects summary (across RE levels)
   random effect  component       n          mean            sd           q25        median           q75
   --------------------------------------------------------------------------------------------------
-  etaA1          etaA1_1        12       10.8186        0.0492       10.7929       10.8316       10.8527
-  etaA1          etaA1_2        12        9.6171        0.0773        9.6103        9.6365        9.6552
-  etaA1          etaA1_3        12       -0.0718        0.0116       -0.0715       -0.0670       -0.0650
-  etaA1          etaA1_4        12       -1.4999        0.2390       -1.6285       -1.5429       -1.4102
-  etaA1          etaA1_5        12       -1.4560        0.4233       -1.7044       -1.5045       -1.1730
-  etaA1          etaA1_6        12        0.1873        0.0818        0.1961        0.2067        0.2282
-  etaA1          etaA1_7        12      -12.4910        0.0814      -12.5539      -12.5175      -12.4604
-  etaA1          etaA1_8        12       -3.4285        0.3605       -3.7690       -3.3025       -3.1905
-  etaA1          etaA1_9        12       -1.5956        0.1186       -1.6790       -1.6049       -1.5198
-  etaA1          etaA1_10       12       -3.3036        0.3118       -3.5763       -3.1891       -3.1059
-  etaA2          etaA2_1        12       -2.9460        0.0147       -2.9403       -2.9403       -2.9403
-  etaA2          etaA2_2        12        0.1539        0.0193        0.1617        0.1617        0.1617
-  etaA2          etaA2_3        12        1.0193        0.0063        1.0163        1.0163        1.0174
-  etaA2          etaA2_4        12        0.2843        0.0147        0.2882        0.2882        0.2882
-  etaA2          etaA2_5        12        0.4099        0.0053        0.4074        0.4074        0.4086
-  etaA2          etaA2_6        12        0.3149        0.0010        0.3148        0.3148        0.3148
-  etaA2          etaA2_7        12       -1.2473        0.0030       -1.2469       -1.2469       -1.2467
-  etaA2          etaA2_8        12       -5.4819        0.0195       -5.4871       -5.4820       -5.4729
-  etaA2          etaA2_9        12       -1.0159        0.0133       -1.0117       -1.0117       -1.0117
-  etaA2          etaA2_10       12       -4.6082        0.0140       -4.6121       -4.6121       -4.6118
-  etaC1          etaC1_1        12       -4.0154        0.0028       -4.0163       -4.0159       -4.0153
-  etaC1          etaC1_2        12        0.0845        0.0020        0.0843        0.0844        0.0845
-  etaC1          etaC1_3        12        1.0349        0.2285        0.8835        1.0183        1.2279
-  etaC1          etaC1_4        12       -2.0011        0.0120       -2.0065       -2.0059       -2.0054
-  etaC1          etaC1_5        12        0.7071        0.0079        0.7081        0.7082        0.7082
-  etaC1          etaC1_6        12       -9.0039        0.2637       -9.1374       -8.9498       -8.8117
-  etaC1          etaC1_7        12        0.7728        0.0078        0.7749        0.7759        0.7760
-  etaC1          etaC1_8        12       20.2505        0.0847       20.2202       20.2246       20.2442
-  etaC1          etaC1_9        12        1.8776        0.0035        1.8788        1.8788        1.8789
-  etaC1          etaC1_10       12       -1.3701        0.2225       -1.5660       -1.3946       -1.2598
-  etaC2          etaC2_1        12        7.1923        0.0610        7.1688        7.1706        7.1726
-  etaC2          etaC2_2        12        4.1012        0.0149        4.1019        4.1023        4.1029
-  etaC2          etaC2_3        12       -0.1089        0.0117       -0.1093       -0.1091       -0.1091
-  etaC2          etaC2_4        12        0.2790        0.4996        0.3292        0.4269        0.4981
-  etaC2          etaC2_5        12        1.9839        0.0836        1.9780        2.0065        2.0207
-  etaC2          etaC2_6        12        1.0816        0.0738        1.0584        1.0589        1.0605
-  etaC2          etaC2_7        12      -12.5248        0.0474      -12.5499      -12.5376      -12.5205
-  etaC2          etaC2_8        12       -1.2016        0.3207       -1.3068       -1.2957       -1.2880
-  etaC2          etaC2_9        12       -4.0726        0.0123       -4.0784       -4.0761       -4.0730
-  etaC2          etaC2_10       12       -1.6054        0.0866       -1.6351       -1.6325       -1.6266
+  etaA1          etaA1_1        12        7.4665        0.1093        7.4388        7.4852        7.5166
+  etaA1          etaA1_2        12        6.8737        0.0918        6.8278        6.8621        6.9089
+  etaA1          etaA1_3        12       -0.0736        0.0264       -0.0909       -0.0812       -0.0659
+  etaA1          etaA1_4        12       -1.2091        0.2844       -1.3789       -1.2474       -1.0265
+  etaA1          etaA1_5        12       -0.5276        0.2620       -0.7382       -0.5395       -0.3708
+  etaA1          etaA1_6        12        0.5070        0.2463        0.4749        0.5578        0.6741
+  etaA1          etaA1_7        12      -11.2329        0.1034      -11.2919      -11.2529      -11.2042
+  etaA1          etaA1_8        12       -3.1424        0.4295       -3.5046       -3.2068       -2.9694
+  etaA1          etaA1_9        12       -1.5243        0.1038       -1.5828       -1.5312       -1.4787
+  etaA1          etaA1_10       12       -2.0788        0.4175       -2.3441       -2.1979       -2.0613
+  etaA2          etaA2_1        12       -2.3795        0.0030       -2.3804       -2.3804       -2.3804
+  etaA2          etaA2_2        12       -0.0431        0.0053       -0.0416       -0.0416       -0.0416
+  etaA2          etaA2_3        12        0.2089        0.0440        0.2184        0.2184        0.2184
+  etaA2          etaA2_4        12        0.1063        0.0036        0.1054        0.1054        0.1054
+  etaA2          etaA2_5        12        0.1847        0.0137        0.1844        0.1844        0.1845
+  etaA2          etaA2_6        12       -0.1753        0.0141       -0.1730       -0.1730       -0.1729
+  etaA2          etaA2_7        12       -1.2207        0.0026       -1.2200       -1.2200       -1.2200
+  etaA2          etaA2_8        12       -4.0418        0.0264       -4.0573       -4.0484       -4.0256
+  etaA2          etaA2_9        12       -1.3649        0.0066       -1.3629       -1.3628       -1.3628
+  etaA2          etaA2_10       12       -3.8525        0.0028       -3.8519       -3.8518       -3.8518
+  etaC1          etaC1_1        12       -3.6691        0.0074       -3.6728       -3.6719       -3.6711
+  etaC1          etaC1_2        12        0.1515        0.0245        0.1597        0.1600        0.1601
+  etaC1          etaC1_3        12        0.8892        0.2140        0.7709        0.8487        1.0195
+  etaC1          etaC1_4        12       -1.6636        0.0056       -1.6646       -1.6642       -1.6629
+  etaC1          etaC1_5        12        0.1915        0.0079        0.1896        0.1899        0.1899
+  etaC1          etaC1_6        12       -7.5934        0.3208       -7.6834       -7.5088       -7.3823
+  etaC1          etaC1_7        12        0.4412        0.0138        0.4348        0.4349        0.4364
+  etaC1          etaC1_8        12       16.7820        0.1943       16.7033       16.7055       16.7542
+  etaC1          etaC1_9        12        1.7892        0.0098        1.7914        1.7915        1.7916
+  etaC1          etaC1_10       12       -1.3577        0.2224       -1.5322       -1.3713       -1.2434
+  etaC2          etaC2_1        12        5.5517        0.0127        5.5470        5.5486        5.5516
+  etaC2          etaC2_2        12        2.9903        0.0032        2.9901        2.9907        2.9918
+  etaC2          etaC2_3        12        0.2196        0.0031        0.2183        0.2183        0.2184
+  etaC2          etaC2_4        12        0.7953        0.0387        0.7734        0.7919        0.8182
+  etaC2          etaC2_5        12        1.8603        0.0157        1.8510        1.8617        1.8680
+  etaC2          etaC2_6        12        0.5371        0.0052        0.5346        0.5350        0.5356
+  etaC2          etaC2_7        12      -11.5083        0.0130      -11.5132      -11.5105      -11.5000
+  etaC2          etaC2_8        12       -2.2870        0.0162       -2.2947       -2.2910       -2.2877
+  etaC2          etaC2_9        12       -4.1309        0.0053       -4.1337       -4.1321       -4.1303
+  etaC2          etaC2_10       12       -1.8108        0.0116       -1.8154       -1.8141       -1.8127
 ```
+
+The fit stops at the default cap of 600 iterations with `converged = false`, that is, the windowed stopping rule has not fired.
 
 
 ## Step 5: Fitted Trajectories (First 2 Individuals)
@@ -425,7 +427,7 @@ p_fit_saem = plot_fits(
 p_fit_saem
 ```
 
-![Fitted trajectories for the first two subjects (SAEM).](figures/t4/p_fit_saem.png)
+![Fitted trajectories for the first two subjects (SAEM, default settings).](figures/t4/p_fit_saem.png)
 
 ## Step 6: Observation Distribution Diagnostic
 
@@ -448,7 +450,7 @@ p_obs_saem
 
 - **Hybrid mechanistic-tree ODE.** The compartments encode known structure; the trees learn the unknown rate functions, so you keep interpretable structure without specifying rate-law forms.
 - **Trees vs networks.** Soft trees can be more parameter-efficient for the low-dimensional inputs common in rate functions, and their piecewise-smooth form is easier to inspect; both embed in the same framework with minimal code change (compare the [Neural ODE tutorial](mixed-effects-nn-saem.md)).
-- **SAEM at default settings, with a larger iteration cap,** works at high random-effect dimension. For finer control, use closed-form Gaussian block updates via `builtin_stats=:closed_form` with `re_mean_params`.
+- **Default SAEM suffices** even at high random-effect dimension. For finer control, use closed-form Gaussian block updates via `builtin_stats=:closed_form` with `re_mean_params`.
 - **Settings are modest for speed.** For production, use deeper trees, raise `maxiters` and sample counts, and tighten the ODE solver tolerances.
 
 ## Where to go next

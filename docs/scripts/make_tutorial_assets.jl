@@ -441,7 +441,7 @@ function tutorial3()
     dm = DataModel(model, df; primary_id = :ID, time_col = :t)
     txt(slug, "dm_summary", NoLimits.summarize(dm))
 
-    saem_method = NoLimits.SAEM(; maxiters = 1200)
+    saem_method = NoLimits.SAEM()
     serialization = SciMLBase.EnsembleThreads()
 
     res_saem = fit_model(
@@ -547,7 +547,7 @@ function tutorial4()
     dm = DataModel(model, df; primary_id = :ID, time_col = :t)
     txt(slug, "dm_summary", NoLimits.summarize(dm))
 
-    saem_method = NoLimits.SAEM(; maxiters = 1200)
+    saem_method = NoLimits.SAEM()
     serialization = SciMLBase.EnsembleThreads()
 
     res_saem = fit_model(
