@@ -91,6 +91,12 @@ This release changes the plotting API without deprecation paths:
   `warm_starts` or mini-batching are unchanged, as are fits where the fresh modes are already
   the better ones.
 
+- Default behaviour: `SAEM(auto_small_n_chains)` defaults to `nothing` (Refs #684), which
+  keeps the automatic chain increase for few individuals except for models with a
+  numerically integrated ODE (not wholly closed form), which now run `n_chains` chains. On an
+  indirect-response ODE model with 40 individuals (test fits, three seeds) this halved the
+  fit time; the -2 log-likelihood was 0.4 to 0.8 higher. `true` restores the previous
+  behaviour; models without an ODE or with a closed-form ODE are unchanged.
 - Default behaviour: `SAEM` and `MCEM` default to the new `louis = :deferred` (#642). The
   post-fit Louis phase (`louis_draws` E-steps or draws, about half of the warm fit time on
   small ODE problems) now runs at the first `compute_uq(res; method = :wald)` that uses it,

@@ -592,7 +592,7 @@ end
 @testset "Multi-chain: SAEMOptions n_chains defaults" begin
     opts = NoLimits.SAEM(; louis_draws = 50).saem
     @test opts.n_chains == 1
-    @test opts.auto_small_n_chains == true
+    @test opts.auto_small_n_chains === nothing
     @test opts.small_n_chain_target == 50
 end
 
@@ -667,6 +667,12 @@ end
     conv = NoLimits.get_diagnostics(res).convergence
     # 3 batches, target=50 → ceil(50/3) = 17
     @test all(n == 17 for n in conv.n_chains_used)
+    # Default `nothing`: on, except for a numerically integrated ODE (#684).
+    @test NoLimits._saem_resolve_auto_chains(nothing, dm)
+    @test NoLimits._saem_resolve_auto_chains(nothing, fx_ode_dm())
+    dm_num = DataModel(set_solver_config(fx_ode_model(); closed_form = :off), fx_ode_df(); primary_id = :ID, time_col = :t)
+    @test !NoLimits._saem_resolve_auto_chains(nothing, dm_num)
+    @test NoLimits._saem_resolve_auto_chains(true, dm_num)
 end
 
 @testset "Multi-chain: auto_small_n_chains no inflation when n_batches >= target" begin

@@ -62,7 +62,7 @@ struct SAEMOptions{
     sa_phase2_kappa::Float64
     sa_schedule_fn::SF
     n_chains::Int
-    auto_small_n_chains::Bool
+    auto_small_n_chains::Union{Nothing, Bool}
     small_n_chain_target::Int
     sa_anneal_targets::AT
     sa_anneal_schedule::Symbol
@@ -581,8 +581,10 @@ that `Laplace`/`FOCEI`/`GHQuadrature` maximize.
   be negative.
 - `sa_schedule_fn = nothing`: for `:custom`, a callable `(iter, opts) -> γ ∈ [0, 1]`.
 - `n_chains::Int = 1`: MCMC chains per batch and iteration; the draws of all chains enter
-  the statistics. `auto_small_n_chains::Bool = true` raises `n_chains` so that
-  `n_batches * n_chains` reaches `small_n_chain_target::Int = 50`. Use more chains, for
+  the statistics. `auto_small_n_chains = true` raises `n_chains` so that
+  `n_batches * n_chains` reaches `small_n_chain_target::Int = 50`. The default `nothing`
+  means `true`, except for models with a numerically integrated ODE (the extra chains
+  double the E-step solves without a measured gain there), where it means `false`. Use more chains, for
   example 5, when a random-effect SD on the numeric M-step is weakly identified.
 - `sa_anneal_targets = NamedTuple()`, `sa_anneal_schedule = :exponential`,
   `sa_anneal_iters = nothing` (resolves to `t0`, so `t0 = 0` gives no floor), `sa_anneal_alpha::Float64 = 0.95`: decaying
@@ -805,7 +807,7 @@ function SAEM(;
         sa_phase2_kappa::Real = -1.0,
         sa_schedule_fn = nothing,
         n_chains::Int = 1,
-        auto_small_n_chains::Bool = true,
+        auto_small_n_chains::Union{Nothing, Bool} = nothing,
         small_n_chain_target::Int = 50,
         sa_anneal_targets::Union{NamedTuple, AbstractDict} = NamedTuple(),
         sa_anneal_schedule::Union{Symbol, AbstractString} = :exponential,
@@ -1097,6 +1099,13 @@ function _saem_past_stabilization_phase(iter::Int, opts::SAEMOptions)
     else  # :two_phase
         return iter > opts.sa_burnin_iters + opts.sa_phase1_iters
     end
+end
+
+# `nothing`: no automatic chain increase when the model integrates an ODE numerically (#684).
+_saem_resolve_auto_chains(auto::Bool, ::DataModel) = auto
+function _saem_resolve_auto_chains(::Nothing, dm::DataModel)
+    get_model(dm).de.de === nothing && return true
+    return _cf_is_whole(get_closed_form_plan(dm))
 end
 
 function _saem_effective_chains(n_chains::Int, auto::Bool, target::Int, n_batches::Int)
@@ -5291,7 +5300,7 @@ function _fit_model(
 
     effective_n_chains = _saem_effective_chains(
         method.saem.n_chains,
-        method.saem.auto_small_n_chains,
+        _saem_resolve_auto_chains(method.saem.auto_small_n_chains, dm),
         method.saem.small_n_chain_target,
         length(batch_infos)
     )
