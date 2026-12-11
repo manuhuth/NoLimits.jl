@@ -171,6 +171,13 @@ With `DataModel(...; likelihood_weights = :v)` each individual's conditional log
   restarts from there, since the gradient in log scale vanishes near zero variance and a fit
   from a tiny start could stop at a collapsed variance (scalar standard deviations only).
   Without a refinement, and with `n_is > 0`, VEM warns in that case.
+- `refine_tol = 5e-4`: the L-BFGS stage of the refinement hands over to its Newton finish
+  as soon as one iteration lowers the objective (the negative marginal log-likelihood) by
+  less than `refine_tol`, which is 1e-3 in -2 log-likelihood. This is a normal stop, not
+  `get_notes(res).refine_stalled`; the Newton finish decides convergence as before. On ODE
+  models the last L-BFGS iterations took up to 10 s each and gained less than 1e-4. The
+  restarts for a collapsed standard deviation run without this stop. `refine_tol = 0` keeps
+  the previous rule.
 - `n_is = 1000`, `is_df = 5.0`: importance-sampling draws and t degrees of freedom of the
   reported objective, an estimate of ``-\log p(y \mid \hat\theta)``, for batches with more
   than three random effects. Batches with one to three random effects use adaptive

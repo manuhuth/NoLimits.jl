@@ -71,6 +71,14 @@ This release changes the plotting API without deprecation paths:
   at most 0.002. Pass `inner_optimizer = NewtonInner(x_abstol = 1e-10)` (FOCEI:
   `NewtonInner(curvature = FisherInformationCurvature(true), x_abstol = 1e-10)`) for the
   previous default.
+- `VEM` gains `refine_tol = 5e-4` (Refs #685): the L-BFGS stage of the refinement hands over
+  to the Newton finish as soon as one iteration lowers the objective, the negative marginal
+  log-likelihood, by less than `refine_tol` (1e-3 in -2 log-likelihood). This is a normal
+  stop, not `refine_stalled`; the Newton finish decides convergence as before, and the
+  restarts for a collapsed random-effect standard deviation run without the stop. In smoke
+  runs (seed 1, 4 threads) on two ODE models it removed the last two L-BFGS iterations; the
+  warm fit time went from 81 s to 69 s and from 141 s to 126 s, with -2 log-likelihoods
+  within 0.002 of the previous default. `refine_tol = 0` restores the previous rule.
 - Closed-form linear ODEs (#675): a two-state system in the `:linear` (matrix-exponential)
   mode, and a forced `:bateman` segment, now advance by scalar formulas instead of a matrix
   exponential. With `closed_form = :all`, the ForwardDiff gradient of a two-compartment
