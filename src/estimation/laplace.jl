@@ -4661,6 +4661,21 @@ function _fit_laplace_family(
         false
     )
 
+    # #674: the modes of the lowest objective evaluated, kept with its θ, so the post-fit
+    # check can start from the modes the optimizer accepted (not with warm starts or mini-batches).
+    recording = Ref(ws === nothing && mb === nothing)
+    best_obj = Ref(Inf)
+    best_θ = Ref(Float64[])
+    best_modes = Ref{Any}(nothing)
+    function record_best!(θt_free, obj)
+        (recording[] && obj isa Float64 && obj < best_obj[]) || return nothing
+        bsc = ebe_cache.bstar_cache
+        best_obj[] = obj
+        best_θ[] = Vector{Float64}(θt_free)
+        best_modes[] = [bsc.has_bstar[bi] ? copy(bsc.b_star[bi]) : nothing for bi in eachindex(bsc.b_star)]
+        return nothing
+    end
+
     # Infeasible points are reported as a large FINITE value, not `Inf`. A line search cannot
     # interpolate through a non-finite function value - `BackTracking(order = 3)` fits a cubic
     # through its trial values - so it abandons the search instead of shrinking the step, and the
@@ -4705,6 +4720,7 @@ function _fit_laplace_family(
         has_extra && (obj += extra_objective(θu))
         obj isa T0 && isfinite(obj) && (wall_ref[] = obj)
         _laplace_obj_cache_set_obj!(obj_cache, θt_free, obj)
+        record_best!(θt_free, obj)
         return obj
     end
 
@@ -4751,6 +4767,7 @@ function _fit_laplace_family(
         for name in free_names
             setproperty!(grad_free, name, getproperty(grad_t_ca, name))
         end
+        any(isnan, grad_free) || record_best!(θt_free, obj)   # :fd below moves the modes
         if any(isnan, grad_free)
             if nan_recovery === :fd
                 for i in eachindex(grad_free)
@@ -4932,7 +4949,7 @@ function _fit_laplace_family(
         return isfinite(o) ? s_pc .* gr : fill(NaN, length(gr))
     end
     gap_noise = n_batches * Float64(inner_opts.grad_tol)^2
-    function cold_obj!(z)
+    function cold_obj!(z, accepted = nothing)
         bsc = ebe_cache.bstar_cache
         tracked = [bsc.has_bstar[bi] ? copy(bsc.b_star[bi]) : nothing for bi in eachindex(bsc.b_star)]
         invalidate!()
@@ -4945,7 +4962,9 @@ function _fit_laplace_family(
         θu = resolve_fitted_parameters(layout, _θt_from_z(z)).untransformed
         llc = ll_cache isa AbstractVector ? first(ll_cache) : ll_cache
         lf(bi, b) = _laplace_logf_batch(dm, batch_infos[bi], θu, b, const_cache, llc)
-        if _keep_better_modes!(bsc.b_star, tracked, lf, lc -> _warm_cold_tol(lc, dm, 0.0))
+        tol(lc) = _warm_cold_tol(lc, dm, 0.0)
+        kept = accepted !== nothing && _keep_better_modes!(bsc.b_star, accepted, lf, tol)
+        if _keep_better_modes!(bsc.b_star, tracked, lf, tol) || kept
             foreach(empty!, bsc.pred_θ)   # start from these modes, not from an extrapolated one
             invalidate!()
             o = obj_only(z, nothing)
@@ -4953,7 +4972,9 @@ function _fit_laplace_family(
         return o
     end
     function evaluate(sol, niter)
-        local fitted, warm_obj, held, converged, reasons   # not the variables of the enclosing function
+        local fitted, warm_obj, held, converged, reasons, accepted   # not the variables of the enclosing function
+        recording[] = false   # the probes below are not iterates
+        accepted = best_θ[] == Vector{Float64}(_θt_from_z(sol.u)) ? best_modes[] : nothing
         fitted = resolve_fitted_parameters(layout, _θt_from_z(sol.u))
         # the objective the optimizer saw at θ̂, before the probes below move the warm state
         warm_obj = mb === nothing && wall_ref[] !== nothing ? obj_only(sol.u, nothing) : NaN
@@ -4978,7 +4999,7 @@ function _fit_laplace_family(
             reasons, "optimizer return code $(sol.retcode)" *
                 (_ls_stalled(sol) ? " (the line search found no step)" : "")
         )
-        return (; sol, niter, fitted, converged, warm_obj, held, reasons, final_obj = cold_obj!(sol.u))
+        return (; sol, niter, fitted, converged, warm_obj, held, reasons, accepted, final_obj = cold_obj!(sol.u, accepted))
     end
     stale(r) = ws === nothing && _stale_modes(r.warm_obj, r.final_obj, dm; noise = gap_noise)
     # Laplace (#639): the exact-Hessian objective falls without bound towards modes that
@@ -4994,11 +5015,13 @@ function _fit_laplace_family(
         return !singular
     end
     function resolve(r)
+        recording[] = true
+        best_obj[] = Inf
         local s = solve_from(SciMLBase.remake(prob; u0 = r.sol.u))
         return s, r.niter + _iters(s)
     end
     # the modes at the kept estimate again, and the objective at them
-    restore(r, niter) = merge(r, (; niter, final_obj = cold_obj!(r.sol.u)))
+    restore(r, niter) = merge(r, (; niter, final_obj = cold_obj!(r.sol.u, r.accepted)))
     (; sol, niter, fitted, converged, warm_obj, final_obj, held, reasons) =
         _stale_mode_rounds(evaluate, resolve, stale, restore, sol, niter, usable)
     _release_logs(held)

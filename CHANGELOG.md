@@ -69,6 +69,13 @@ This release changes the plotting API without deprecation paths:
   model was slower than the numerical ODE solution and is now faster than it; the value
   pass is also faster. Results agree with the previous closed form to rounding error. Systems with three or more states still use the matrix exponential, and
   `closed_form = :auto` is unchanged.
+- `Laplace`, `FOCEI` and FOCE fits keep the empirical Bayes modes of the lowest objective the
+  optimizer evaluated, together with its parameters (#674). Where these belong to the returned
+  estimate, the post-fit check compares them with the freshly solved modes and, per individual,
+  starts the final solve from the mode with the higher log-joint density. Fits with
+  `warm_starts` or mini-batching are unchanged, as are fits where the fresh modes are already
+  the better ones.
+
 - Default behaviour: `SAEM` and `MCEM` default to the new `louis = :deferred` (#642). The
   post-fit Louis phase (`louis_draws` E-steps or draws, about half of the warm fit time on
   small ODE problems) now runs at the first `compute_uq(res; method = :wald)` that uses it,
