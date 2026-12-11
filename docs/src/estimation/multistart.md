@@ -21,6 +21,7 @@ where `ms` is a `NoLimits.Multistart(...)` object and `method` is any fitting me
 - `Laplace`
 - `MCEM`
 - `SAEM`
+- `VEM`
 - `VI` (see note below)
 - `MCMC` (supported, but usually not recommended as a primary restart strategy)
 
