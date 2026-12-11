@@ -135,8 +135,7 @@ end
     @test cf_plan(coupled).mode === :bateman
 
     # bidirectional 2-cmt (central ↔ peripheral) → genuinely :linear (not
-    # triangular). Eligible under :all, but :auto keeps it numerical (the dense
-    # matrix-exp path is exact but not faster than the numerical solve here).
+    # triangular). Two states use the scalar kernel, so :auto takes it too (#675).
     function twocmt(cf)
         set_solver_config(
             (
@@ -168,7 +167,18 @@ end
     end
     @test cf_plan(twocmt(:all)).mode === :linear
     @test cf_plan(twocmt(:all)).eligible
-    @test !cf_plan(twocmt(:auto)).eligible   # :auto keeps general-linear numerical
+    @test cf_plan(twocmt(:auto)).mode === :linear
+    # :auto gate: three-state :linear and partial (split) plans stay numerical
+    CFP = NoLimits.ClosedFormPlan
+    @test NoLimits._cf_auto_eligible(CFP(:linear, true, 2, [1, 2]))
+    @test !NoLimits._cf_auto_eligible(CFP(:linear, true, 3, [1, 2, 3]))
+    @test !NoLimits._cf_auto_eligible(CFP(:linear, true, 3, [1, 2]))
+    @test !NoLimits._cf_auto_eligible(CFP(:diagonal, true, 2, [1]))
+    # two-state linear with a dynamic covariate as forcing or coefficient → no closed form
+    for rhs1 in (:(-(k10 + k12) * x1 + k21 * x2 + w(t)), :(-(k10 * w(t) + k12) * x1 + k21 * x2))
+        lines = [:(D(x1) ~ $rhs1), :(D(x2) ~ k12 * x1 - k21 * x2)]
+        @test !NoLimits._cf_plan([:x1, :x2], lines, Symbol[]).eligible
+    end
 
     # nonlinear in state
     @test ineligible(

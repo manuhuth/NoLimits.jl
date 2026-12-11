@@ -67,8 +67,15 @@ This release changes the plotting API without deprecation paths:
   mode, and a forced `:bateman` segment, now advance by scalar formulas instead of a matrix
   exponential. With `closed_form = :all`, the ForwardDiff gradient of a two-compartment
   model was slower than the numerical ODE solution and is now faster than it; the value
-  pass is also faster. Results agree with the previous closed form to rounding error. Systems with three or more states still use the matrix exponential, and
-  `closed_form = :auto` is unchanged.
+  pass is also faster. Results agree with the previous closed form to rounding error. Systems with three or more states still use the matrix exponential.
+- Default change: `closed_form = :auto` (the default) now also solves a whole two-state
+  constant-coefficient linear system in closed form, such as a two-compartment IV model
+  (Refs #675). Before, only diagonal systems and the two-state Bateman (one-compartment
+  oral) case took the closed form, and other linear systems were integrated numerically.
+  In smoke runs the ForwardDiff gradient of such models is 3 to 5 times faster. These
+  models now ignore `alg`, `fallback_alg`, the solver `kwargs` and `ode_kwargs`; use
+  `closed_form = :off` for the numerical solve. Linear systems with three or more states
+  stay on the numerical path under `:auto`.
 - `Laplace`, `FOCEI` and FOCE fits keep the empirical Bayes modes of the lowest objective the
   optimizer evaluated, together with its parameters (#674). Where these belong to the returned
   estimate, the post-fit check compares them with the freshly solved modes and, per individual,

@@ -25,8 +25,8 @@ with constant forcing, so numerical integration can be replaced by a closed form
 `mode` records the family: `:diagonal` (decoupled — per-state scalar closed form),
 `:bateman` (two-state sequential, e.g. 1-cmt oral — scalar Bateman form), `:linear`
 (general/triangular constant `A` — dense matrix exponential), or `:none` when
-ineligible. `n` is the number of states. `:diagonal`/`:bateman` are scalar-fast;
-`:linear` is exact but, for small dense systems, not necessarily faster than numerical.
+ineligible. `n` is the number of states. `:diagonal`, `:bateman` and two-state `:linear`
+use scalar formulas; `:linear` with three or more states uses the matrix exponential.
 """
 struct ClosedFormPlan
     mode::Symbol
@@ -44,6 +44,11 @@ const _NO_CLOSED_FORM = ClosedFormPlan(:none, false, 0, Int[])
 
 # Whole system solved in closed form (as opposed to a decoupled linear subset).
 _cf_is_whole(p::ClosedFormPlan) = p.eligible && length(p.cf_states) == p.n
+
+# `closed_form = :auto` keeps only whole systems with a scalar kernel: diagonal, Bateman,
+# and two-state `:linear` (`_cf_expv2`); larger matrix-exp systems stay numerical (#675).
+_cf_auto_eligible(p::ClosedFormPlan) =
+    _cf_is_whole(p) && (p.mode === :diagonal || p.mode === :bateman || (p.mode === :linear && p.n == 2))
 
 struct _NotClosedForm <: Exception end
 
@@ -305,10 +310,8 @@ end
 # the block-2×2 Padé Fréchet derivative (`_expm_frechet`); a `Dual` specialization
 # is needed because `exp(::Matrix{Dual})` has no method. Nested Duals (Laplace/FOCEI
 # inner Hessians, Wald UQ) route through the Dual-generic Padé `_matexp`, which
-# propagates derivatives at any nesting depth. (Used only on the opt-in `:linear`/
-# hybrid path — for a small dense system the numerical solver is hard to beat on the
-# gradient, so `:auto` does not route general-linear systems here; see
-# `get_closed_form_plan`.)
+# propagates derivatives at any nesting depth. Used for `:linear` with three or more
+# states, which `:auto` keeps numerical (see `_cf_auto_eligible`).
 _cf_matexp(M::AbstractMatrix{<:AbstractFloat}) = (_matexp_checked_norm(M); exp(M))
 _cf_matexp(M::AbstractMatrix{<:Real}) = _matexp(M)
 function _cf_matexp(
@@ -473,7 +476,7 @@ function _cf_propagate!(out, mode::Symbol, A, b, x0, Δ)
         @inbounds out[u] = xu
         @inbounds out[d] = xd
     else
-        out .= _cf_expv(A, b, x0, Δ)  # :linear (opt-in / forced upstream): matrix-exp
+        out .= _cf_expv(A, b, x0, Δ)  # :linear or forced :bateman
     end
     return out
 end

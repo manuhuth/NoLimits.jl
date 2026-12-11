@@ -248,7 +248,17 @@ Rules:
   (fixed effects, random effects, covariates, preDE variables) take precedence over a
   global of the same name.
 - Closed-form solutions (`closed_form` in `set_solver_config`) are used only for systems
-  of scalar states; a model with a vector state is always solved numerically.
+  of scalar states; a model with a vector state is always solved numerically. With the
+  default `closed_form = :auto`, a system whose right-hand sides are linear in the states
+  with constant coefficients and constant forcing is solved in closed form when it is
+  diagonal or has two states (for example one-compartment oral or two-compartment IV
+  models); doses, infusions and resets are applied between closed-form segments. Linear
+  systems with three or more states, time-varying coefficients or forcing (such as a
+  dynamic covariate) and models with crossing nodes are solved numerically;
+  `closed_form = :all` also solves linear systems with three or more states and the
+  linear part of a linear/nonlinear split in closed form, and `closed_form = :off`
+  always solves numerically. A closed-form solve ignores `alg`, `fallback_alg`,
+  `kwargs` and `ode_kwargs`.
 
 A transit-compartment chain with a fixed number of compartments:
 
