@@ -32,7 +32,7 @@ jobs:
   # as concurrent batch subprocesses (NL_BATCH_PARALLEL, 4 vCPUs, ~1 core per
   # batch), so a job's wall time is max(group), not the sum. Pairs put a heavy
   # group with a light one; sized from measured per-file times so no group
-  # exceeds ~7 min of content. 12 jobs + 2 threaded stays under the 20-runner
+  # exceeds ~7 min of content. 14 jobs + 1 threaded stays under the 20-runner
   # concurrency cap with room for Format/Documenter.
   shard:
     name: test shard ${{ matrix.group }}

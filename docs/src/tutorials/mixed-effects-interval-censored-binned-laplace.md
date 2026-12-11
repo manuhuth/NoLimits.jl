@@ -60,7 +60,6 @@ end
 NoLimits.summarize(model)
 ```
 
-<!- injected:t8-model ->
 ```text
 ModelSummary
 ════════════════════════════════════════════════════════════════════════════════════════════════
@@ -134,7 +133,6 @@ dm = simulate_data_model(dm_truth; rng=Random.Xoshiro(20))
 first(get_df(dm), 8)
 ```
 
-<!- injected:t8-df ->
 ```text
 8×4 DataFrame
  Row │ ID     t        y        eta
@@ -156,7 +154,6 @@ The simulated frame keeps the drawn random effects in an `eta` column, and every
 NoLimits.summarize(dm)
 ```
 
-<!- injected:t8-dm ->
 ```text
 DataModelSummary
 ════════════════════════════════════════════════════════════════════════════════════════════════
@@ -244,7 +241,6 @@ res = fit_model(
 NoLimits.summarize(res)
 ```
 
-<!- injected:t8-res ->
 ```text
 FitResultSummary
 ════════════════════════════════════════════════════════════════════════════════════════════════
@@ -323,7 +319,6 @@ DataFrame(parameter=["beta0", "beta1", "omega", "sigma"],
                                p_naive.omega, p_naive.sigma]; digits=4))
 ```
 
-<!- injected:t8-comparison ->
 ```text
 4×4 DataFrame
  Row │ parameter  truth    interval_censored  naive_normal
@@ -353,7 +348,6 @@ p_fit = plot_fits(
 p_fit
 ```
 
-<!- injected:t8-pfit ->
 ![Fitted median trajectories for the first two subjects under the interval-censored likelihood.](figures/t8/p_fit.png)
 
 The fitted line steps because the median of a binned distribution is itself a bin. The same limitation shows up in `get_residuals`, where `res_raw` and `res_pearson` are `missing` while `pit`, `res_quantile` and `logscore` - which need only `cdf` and `logpdf` - are computed as usual.
@@ -371,7 +365,6 @@ p_obs = plot_observation_distributions(
 p_obs
 ```
 
-<!- injected:t8-pobs ->
 ![Predicted binned observation distributions at the first two observations of the first subject.](figures/t8/p_obs.png)
 
 ## Step 5: Wald Uncertainty Quantification
@@ -388,7 +381,6 @@ uq = compute_uq(
 NoLimits.summarize(res, uq)
 ```
 
-<!- injected:t8-uq ->
 ```text
 UQResultSummary
 ════════════════════════════════════════════════════════════════════════════════════════════════
@@ -425,7 +417,6 @@ Empirical Bayes random effects summary (across RE levels)
 plot_uq_distributions(uq; scale=:natural, plot_type=:density, show_legend=false)
 ```
 
-<!- injected:t8-puq ->
 ![Wald approximate parameter distributions on the natural scale.](figures/t8/p_uq.png)
 
 All four 95% intervals cover the simulation truth.

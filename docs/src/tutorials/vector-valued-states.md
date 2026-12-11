@@ -103,7 +103,6 @@ df.y = simulate_data(DataModel(model, df; dm_kw...); rng = Random.Xoshiro(1)).y
 first(df, 6)
 ```
 
-<!- injected:vs1-transit-df ->
 ```text
 6×7 DataFrame
  Row │ ID     t        EVID   AMT      RATE     CMT     y
@@ -124,7 +123,6 @@ dm = DataModel(model, df; dm_kw...)
 summarize(dm)
 ```
 
-<!- injected:vs1-transit-states ->
 ```text
 ODE states
   states            : depot, transit[1:4], central
@@ -138,7 +136,6 @@ res = fit_model(dm, NoLimits.Laplace(; optim_kwargs = (maxiters = 50,)); rng = R
 NoLimits.get_params(res; scale = :untransformed)
 ```
 
-<!- injected:vs1-transit-params ->
 ```text
 ComponentVector{Float64}(ktr = 1.7122369792936605, ke = 0.21795265955312332, V = 9.453464465229724, ω = 0.3205182082997142, σ = 0.2534812804874075)
 ```
@@ -147,7 +144,6 @@ ComponentVector{Float64}(ktr = 1.7122369792936605, ke = 0.21795265955312332, V =
 plot_fits(res; ncols = 4, shared_x_axis = true, shared_y_axis = true)
 ```
 
-<!- injected:vs1-transit-pfit ->
 ![Fitted concentration-time profiles of the transit model with four transit compartments (Laplace, 50 iterations).](figures/vs1/p_fit_transit.png)
 
 ### Changing the number of compartments
@@ -157,7 +153,6 @@ The chain length is set only by the constant. Running the same code with
 transit compartments to the same data. The table lists the final objective of each fit
 (50 Laplace iterations; the data were simulated with `NTR = 4`).
 
-<!- injected:vs1-transit-objectives ->
 ```text
 3×2 DataFrame
  Row │ NTR    objective
@@ -191,7 +186,6 @@ end
 first(df_nn, 6)
 ```
 
-<!- injected:vs1-nn-df ->
 ```text
 6×3 DataFrame
  Row │ ID     t        y
@@ -269,7 +263,6 @@ res_nn = fit_model(dm_nn, NoLimits.Laplace(; optim_kwargs = (maxiters = 300,)); 
 (objective = NoLimits.get_objective(res_nn),)
 ```
 
-<!- injected:vs1-nn-obj ->
 ```text
 (objective = 21.184553554846225,)
 ```
@@ -278,7 +271,6 @@ res_nn = fit_model(dm_nn, NoLimits.Laplace(; optim_kwargs = (maxiters = 300,)); 
 plot_fits(res_nn; ncols = 4, shared_x_axis = true, shared_y_axis = true)
 ```
 
-<!- injected:vs1-nn-pfit ->
 ![Fitted profiles of the latent neural ODE with a two-dimensional state (Laplace, 300 iterations).](figures/vs1/p_fit_nn.png)
 
 ## Notes

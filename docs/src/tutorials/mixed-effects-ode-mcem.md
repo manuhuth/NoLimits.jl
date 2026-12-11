@@ -71,7 +71,6 @@ df = build_theoph_event_df(theoph_df)
 first(df, 12)
 ```
 
-<!- injected:t2-dfhead ->
 ```text
 12×7 DataFrame
  Row │ id     t        AMT      EVID   CMT      RATE     y1
@@ -169,7 +168,6 @@ model_summary = NoLimits.summarize(model)
 model_summary
 ```
 
-<!- injected:t2-model ->
 ```text
 ModelSummary
 ════════════════════════════════════════════════════════════════════════════════════════════════
@@ -259,7 +257,6 @@ dm_summary = NoLimits.summarize(dm)
 dm_summary
 ```
 
-<!- injected:t2-dm ->
 ```text
 DataModelSummary
 ════════════════════════════════════════════════════════════════════════════════════════════════
@@ -367,7 +364,6 @@ fit_summary = (
 fit_summary
 ```
 
-<!- injected:t2-obj ->
 ```text
 (objective = -145.09445415750474,)
 ```
@@ -381,7 +377,6 @@ fit_result_summary = NoLimits.summarize(res_mcem)
 fit_result_summary
 ```
 
-<!- injected:t2-fitres ->
 ```text
 FitResultSummary
 ════════════════════════════════════════════════════════════════════════════════════════════════
@@ -431,7 +426,6 @@ params = NoLimits.get_params(res_mcem; scale=:untransformed)
 )
 ```
 
-<!- injected:t2-params ->
 ```text
 (tka = 0.4605106399735238, tcl = 1.0113811109313595, tv = 3.455689024669551, sigma_eps = 0.6965464437845948)
 ```
@@ -453,7 +447,6 @@ p_fit_mcem = plot_fits(
 p_fit_mcem
 ```
 
-<!- injected:t2-pfit ->
 ![Fitted two-compartment trajectories for the first two individuals (MCEM).](figures/t2/p_fit_mcem.png)
 
 ## Step 7: Assess the Observation Distribution
@@ -471,7 +464,6 @@ p_obs_mcem = plot_observation_distributions(
 p_obs_mcem
 ```
 
-<!- injected:t2-pobs ->
 ![Predicted observation distribution at the first observation of the first individual (MCEM).](figures/t2/p_obs_mcem.png)
 
 ## Step 8: Quantify Parameter Uncertainty
@@ -500,7 +492,6 @@ p_uq_mcem = plot_uq_distributions(
 p_uq_mcem
 ```
 
-<!- injected:t2-puq ->
 ![Wald approximate parameter distributions on the natural scale (MCEM).](figures/t2/p_uq_mcem.png)
 
 ### UQ Summaries
@@ -514,7 +505,6 @@ fit_uq_summary_mcem = NoLimits.summarize(res_mcem, uq_mcem)
 fit_uq_summary_mcem
 ```
 
-<!- injected:t2-fituq ->
 ```text
 UQResultSummary
 ════════════════════════════════════════════════════════════════════════════════════════════════

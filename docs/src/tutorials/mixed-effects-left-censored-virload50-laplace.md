@@ -46,7 +46,6 @@ sort!(df, [:ID, :Time])
 )
 ```
 
-<!- injected:t6-data ->
 ```text
 (n_rows = 300, n_subjects = 50, n_censored = 131)
 ```
@@ -96,7 +95,6 @@ end
 NoLimits.summarize(model)
 ```
 
-<!- injected:t6-model ->
 ```text
 ModelSummary
 ════════════════════════════════════════════════════════════════════════════════════════════════
@@ -176,7 +174,6 @@ serialization = SciMLBase.EnsembleThreads()
 NoLimits.summarize(dm)
 ```
 
-<!- injected:t6-dm ->
 ```text
 DataModelSummary
 ════════════════════════════════════════════════════════════════════════════════════════════════
@@ -262,7 +259,6 @@ res = fit_model(
 NoLimits.summarize(res)
 ```
 
-<!- injected:t6-res ->
 ```text
 FitResultSummary
 ════════════════════════════════════════════════════════════════════════════════════════════════
@@ -314,7 +310,6 @@ p_fit = plot_fits(
 p_fit
 ```
 
-<!- injected:t6-pfit ->
 ![Fitted bi-exponential viral-load trajectories for the first two subjects (Laplace).](figures/t6/p_fit.png)
 
 ## Step 6: Observation Distribution Diagnostic (First Individual)
@@ -332,7 +327,6 @@ p_obs = plot_observation_distributions(
 p_obs
 ```
 
-<!- injected:t6-pobs ->
 ![Predicted observation distributions at the first two observations of the first subject, including the left-censored region.](figures/t6/p_obs.png)
 
 ## Step 7: Wald Uncertainty Quantification
@@ -351,7 +345,6 @@ uq = compute_uq(
 NoLimits.summarize(uq)
 ```
 
-<!- injected:t6-uq ->
 ```text
 UQResultSummary
 ════════════════════════════════════════════════════════════════════════════════════════════════
@@ -381,7 +374,6 @@ Passing both the fit and the UQ object to `summarize` gives a consolidated estim
 NoLimits.summarize(res, uq)
 ```
 
-<!- injected:t6-resuq ->
 ```text
 UQResultSummary
 ════════════════════════════════════════════════════════════════════════════════════════════════
@@ -422,7 +414,6 @@ On the natural scale, the log-scale parameters (`omega`, `sigma`) are back-trans
 plot_uq_distributions(uq; scale=:natural, plot_type=:density, show_legend=false)
 ```
 
-<!- injected:t6-puq ->
 ![Wald approximate parameter distributions on the natural scale.](figures/t6/p_uq.png)
 
 ## Interpretation Notes

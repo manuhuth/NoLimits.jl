@@ -55,7 +55,6 @@ df = build_epilepsy_long_df(epil_df)
 first(df, 10)
 ```
 
-<!- injected:t5-dfhead ->
 ```text
 10×12 DataFrame
  Row │ Subject  Period  Trt       Base   Age    seizures  trt_active  base_log  age_log  period_f  period_centered  trt_period_centered
@@ -112,7 +111,6 @@ end
 NoLimits.summarize(model_poisson)
 ```
 
-<!- injected:t5-modelp ->
 ```text
 ModelSummary
 ════════════════════════════════════════════════════════════════════════════════════════════════
@@ -191,7 +189,6 @@ serialization = SciMLBase.EnsembleThreads()
 NoLimits.summarize(dm_poisson)
 ```
 
-<!- injected:t5-dmp ->
 ```text
 DataModelSummary
 ════════════════════════════════════════════════════════════════════════════════════════════════
@@ -283,7 +280,6 @@ res_poisson = fit_model(
 NoLimits.summarize(res_poisson)
 ```
 
-<!- injected:t5-resp ->
 ```text
 FitResultSummary
 ════════════════════════════════════════════════════════════════════════════════════════════════
@@ -341,7 +337,6 @@ p_obs_poisson = plot_observation_distributions(
 p_fit_poisson
 ```
 
-<!- injected:t5-pfitp ->
 ![Fitted Poisson seizure-rate trajectories for the first two subjects.](figures/t5/p_fit_poisson.png)
 
 The observation-distribution plot shows the predicted probability mass at individual time points.
@@ -350,7 +345,6 @@ The observation-distribution plot shows the predicted probability mass at indivi
 p_obs_poisson
 ```
 
-<!- injected:t5-pobsp ->
 ![Predicted Poisson probability mass at the first two observations of the first subject.](figures/t5/p_obs_poisson.png)
 
 Wald intervals use the log-likelihood curvature at the optimum to give standard errors and 95% CIs without extra fits (see [Wald UQ](../uncertainty-quantification/wald.md)).
@@ -367,7 +361,6 @@ uq_poisson = compute_uq(
 NoLimits.summarize(uq_poisson)
 ```
 
-<!- injected:t5-uqp ->
 ```text
 UQResultSummary
 ════════════════════════════════════════════════════════════════════════════════════════════════
@@ -398,7 +391,6 @@ Combine estimates and uncertainty into one table for reporting:
 NoLimits.summarize(res_poisson, uq_poisson)
 ```
 
-<!- injected:t5-resuqp ->
 ```text
 UQResultSummary
 ════════════════════════════════════════════════════════════════════════════════════════════════
@@ -440,7 +432,6 @@ Visualize the Wald sampling distributions of the parameters:
 plot_uq_distributions(uq_poisson)
 ```
 
-<!- injected:t5-puqp ->
 ![Wald approximate parameter distributions for the Poisson model.](figures/t5/p_uq_poisson.png)
 
 ## Step 3: Negative Binomial Mixed-Effects Model
@@ -487,7 +478,6 @@ end
 NoLimits.summarize(model_nb)
 ```
 
-<!- injected:t5-modelnb ->
 ```text
 ModelSummary
 ════════════════════════════════════════════════════════════════════════════════════════════════
@@ -566,7 +556,6 @@ NoLimits.summarize(dm_nb)
 NoLimits.summarize(res_nb)
 ```
 
-<!- injected:t5-resnb ->
 ```text
 FitResultSummary
 ════════════════════════════════════════════════════════════════════════════════════════════════
@@ -625,7 +614,6 @@ p_obs_nb = plot_observation_distributions(
 p_fit_nb
 ```
 
-<!- injected:t5-pfitnb ->
 ![Fitted Negative Binomial seizure-rate trajectories for the first two subjects.](figures/t5/p_fit_nb.png)
 
 Compare the predicted probability mass with the Poisson version - the Negative Binomial should give more weight to extreme counts.
@@ -634,7 +622,6 @@ Compare the predicted probability mass with the Poisson version - the Negative B
 p_obs_nb
 ```
 
-<!- injected:t5-pobsnb ->
 ![Predicted Negative Binomial probability mass at the first two observations of the first subject.](figures/t5/p_obs_nb.png)
 
 Wald uncertainty for the Negative Binomial, with standalone and combined tables:
@@ -652,7 +639,6 @@ NoLimits.summarize(uq_nb)
 NoLimits.summarize(res_nb, uq_nb)
 ```
 
-<!- injected:t5-resuqnb ->
 ```text
 UQResultSummary
 ════════════════════════════════════════════════════════════════════════════════════════════════
@@ -695,7 +681,6 @@ These distributions now include `log_r`, whose magnitude quantifies the overdisp
 plot_uq_distributions(uq_nb)
 ```
 
-<!- injected:t5-puqnb ->
 ![Wald approximate parameter distributions for the Negative Binomial model, including the dispersion parameter.](figures/t5/p_uq_nb.png)
 
 ## Step 4: Comparing Poisson and Negative Binomial by Marginal Likelihood
@@ -713,7 +698,6 @@ ll_nb = get_marginal_likelihood(res_nb)
 )
 ```
 
-<!- injected:t5-obj ->
 ```text
 (poisson_loglik = -675.3141408188691, nb_loglik = -628.8748057360543, difference = 46.43933508281475)
 ```

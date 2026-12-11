@@ -66,7 +66,6 @@ NoLimits.summarize(truth_model)
 !!! note "`Copulas` names inside `@randomEffects`"
     The random-effect distribution builder resolves names in the module where `@Model` is expanded, so with `using Copulas` executed before the model definition both the qualified names `Copulas.SklarDist` and `Copulas.ClaytonCopula` used here and the bare names `SklarDist` and `ClaytonCopula` work. `@formulas` resolves against your own scope and needs no such prefix.
 
-<!- injected:t7-model ->
 ```text
 ModelSummary
 ════════════════════════════════════════════════════════════════════════════════════════════════
@@ -141,7 +140,6 @@ dm = simulate_data_model(dm_truth; rng=Random.Xoshiro(20))
 first(get_df(dm), 8)
 ```
 
-<!- injected:t7-df ->
 ```text
 8×5 DataFrame
  Row │ ID     t        y           D_1        D_2
@@ -163,7 +161,6 @@ The drawn random effects are kept as `D_1` and `D_2` columns, one value per subj
 NoLimits.summarize(dm)
 ```
 
-<!- injected:t7-dm ->
 ```text
 DataModelSummary
 ════════════════════════════════════════════════════════════════════════════════════════════════
@@ -251,7 +248,6 @@ res = fit_model(
 NoLimits.summarize(res)
 ```
 
-<!- injected:t7-res ->
 ```text
 FitResultSummary
 ════════════════════════════════════════════════════════════════════════════════════════════════
@@ -296,7 +292,6 @@ p_pair = plot_random_effect_pairplot(res)
 p_pair
 ```
 
-<!- injected:t7-ppair ->
 ![Pairplot of the empirical-Bayes estimates of the two random-effect components, showing Clayton lower-tail dependence.](figures/t7/p_pair.png)
 
 ```julia
@@ -305,7 +300,6 @@ p_fit = plot_fits(res; observable=:y, individuals_idx=[1, 2], ncols=2)
 p_fit
 ```
 
-<!- injected:t7-pfit ->
 ![Fitted subject trajectories for the first two subjects.](figures/t7/p_fit.png)
 
 ## Step 5: Wald Uncertainty Quantification
@@ -322,7 +316,6 @@ uq = compute_uq(
 NoLimits.summarize(res, uq)
 ```
 
-<!- injected:t7-uq ->
 ```text
 UQResultSummary
 ════════════════════════════════════════════════════════════════════════════════════════════════
@@ -361,7 +354,6 @@ Every 95% interval covers the simulation truth.
 plot_uq_distributions(uq; scale=:natural, plot_type=:density, show_legend=false)
 ```
 
-<!- injected:t7-puq ->
 ![Wald approximate parameter distributions on the natural scale.](figures/t7/p_uq.png)
 
 ## Interpretation Notes

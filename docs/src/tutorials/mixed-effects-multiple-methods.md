@@ -33,7 +33,6 @@ df = load_orange()
 first(df, 8)
 ```
 
-<!- injected:t1-dfhead ->
 ```text
 8×4 DataFrame
  Row │ rownames  Tree   age    circumference
@@ -94,7 +93,6 @@ model_summary = NoLimits.summarize(model)
 model_summary
 ```
 
-<!- injected:t1-model ->
 ```text
 ModelSummary
 ════════════════════════════════════════════════════════════════════════════════════════════════
@@ -200,7 +198,6 @@ dm_summary = NoLimits.summarize(dm)
 dm_summary
 ```
 
-<!- injected:t1-dm ->
 ```text
 DataModelSummary
 ════════════════════════════════════════════════════════════════════════════════════════════════
@@ -295,7 +292,6 @@ fit_summary_mcmc = NoLimits.summarize(res_mcmc)
 fit_summary_laplace
 ```
 
-<!- injected:t1-fitlap ->
 ```text
 FitResultSummary
 ════════════════════════════════════════════════════════════════════════════════════════════════
@@ -343,7 +339,6 @@ objectives = (
 objectives
 ```
 
-<!- injected:t1-obj ->
 ```text
 (laplace = 140.19090573807753, mcem = -157.18969217858782, saem = -157.14664482951272)
 ```
@@ -368,7 +363,6 @@ param_comparison = compare_parameters(
 param_comparison
 ```
 
-<!- injected:t1-paramcompare ->
 ```text
 ParameterComparison
 ===================================================
@@ -452,7 +446,6 @@ Laplace fit plot:
 p_fit_laplace
 ```
 
-<!- injected:t1-pfitlap ->
 ![Laplace fitted trajectories for the first two trees.](figures/t1/p_fit_laplace.png)
 
 MCEM fit plot:
@@ -461,7 +454,6 @@ MCEM fit plot:
 p_fit_mcem
 ```
 
-<!- injected:t1-pfitmcem ->
 ![MCEM fitted trajectories for the first two trees.](figures/t1/p_fit_mcem.png)
 
 SAEM fit plot:
@@ -470,7 +462,6 @@ SAEM fit plot:
 p_fit_saem
 ```
 
-<!- injected:t1-pfitsaem ->
 ![SAEM (default settings) fitted trajectories for the first two trees.](figures/t1/p_fit_saem.png)
 
 With default settings and sensible starts, SAEM is visually indistinguishable from the others, tracking the saturating curve cleanly. This is the payoff of the starting-value discussion in Step 3: once the sampler begins in a sensible region, the out-of-the-box configuration recovers the population parameters (`phi3 ≈ 640`, `log_vmax ≈ 5.03`, `omega ≈ 0.17`) to within stochastic noise.
@@ -481,7 +472,6 @@ MCMC fit plot (with posterior credible bands):
 p_fit_mcmc
 ```
 
-<!- injected:t1-pfitmcmc ->
 ![MCMC fitted trajectories with posterior credible bands for the first two trees.](figures/t1/p_fit_mcmc.png)
 
 ## Step 8: Observation Distribution Diagnostics (First Individual)
@@ -528,7 +518,6 @@ Laplace observation distribution:
 p_obs_laplace
 ```
 
-<!- injected:t1-pobslap ->
 ![Laplace predicted observation distribution at the first observation of the first tree.](figures/t1/p_obs_laplace.png)
 
 MCEM observation distribution:
@@ -537,7 +526,6 @@ MCEM observation distribution:
 p_obs_mcem
 ```
 
-<!- injected:t1-pobsmcem ->
 ![MCEM predicted observation distribution at the first observation of the first tree.](figures/t1/p_obs_mcem.png)
 
 SAEM observation distribution:
@@ -546,7 +534,6 @@ SAEM observation distribution:
 p_obs_saem
 ```
 
-<!- injected:t1-pobssaem ->
 ![SAEM predicted observation distribution at the first observation of the first tree.](figures/t1/p_obs_saem.png)
 
 MCMC observation distribution:
@@ -555,7 +542,6 @@ MCMC observation distribution:
 p_obs_mcmc
 ```
 
-<!- injected:t1-pobsmcmc ->
 ![MCMC predicted observation distribution at the first observation of the first tree.](figures/t1/p_obs_mcmc.png)
 
 ## Step 9: Uncertainty Quantification Across Methods
@@ -625,7 +611,6 @@ fit_uq_summary_mcmc = NoLimits.summarize(res_mcmc, uq_mcmc)
 fit_uq_summary_laplace
 ```
 
-<!- injected:t1-fituqlap ->
 ```text
 UQResultSummary
 ════════════════════════════════════════════════════════════════════════════════════════════════
@@ -665,7 +650,6 @@ Laplace UQ distribution:
 p_uq_laplace
 ```
 
-<!- injected:t1-puqlap ->
 ![Laplace Wald approximate parameter distributions on the natural scale.](figures/t1/p_uq_laplace.png)
 
 MCEM UQ distribution:
@@ -674,7 +658,6 @@ MCEM UQ distribution:
 p_uq_mcem
 ```
 
-<!- injected:t1-puqmcem ->
 ![MCEM Wald approximate parameter distributions on the natural scale.](figures/t1/p_uq_mcem.png)
 
 SAEM UQ distribution:
@@ -683,7 +666,6 @@ SAEM UQ distribution:
 p_uq_saem
 ```
 
-<!- injected:t1-puqsaem ->
 ![SAEM Wald approximate parameter distributions on the natural scale.](figures/t1/p_uq_saem.png)
 
 MCMC UQ distribution:
@@ -692,7 +674,6 @@ MCMC UQ distribution:
 p_uq_mcmc
 ```
 
-<!- injected:t1-puqmcmc ->
 ![MCMC posterior parameter distributions on the natural scale.](figures/t1/p_uq_mcmc.png)
 
 ## Interpretation and Practical Guidance

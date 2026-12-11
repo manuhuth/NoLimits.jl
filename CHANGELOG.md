@@ -1118,14 +1118,57 @@ This release changes the plotting API without deprecation paths:
   an optimum. Behaviour change without an option: estimates and objectives are unchanged,
   only `get_converged` of such fits can change from `false` to `true`. Fits with a
   non-finite objective or an invalid joint fit stay not converged.
+- `evaluate_objective(dm, method; theta)` (new export) returns the `Laplace`, `FOCEI` or
+  FOCE objective at given fixed-effect values (#645). `fit_model` with every fixed effect
+  in `constants` now evaluates the objective there (cold empirical Bayes solve,
+  `extra_objective` included) and returns a `FitResult` with the empirical Bayes
+  estimates, `get_converged == missing` and `get_iterations == 0`, instead of raising an
+  error.
+- `FOCEI` and FOCE: when the inner solve stops at a saddle of the log-joint in the random
+  effects (`-H` indefinite but invertible), the mode derivative in the outer gradient now
+  uses an un-jittered LU factorization of the exact Hessian instead of the Fisher factor,
+  which gave a wrong gradient (#632). This applies to dense and block-arrow batches and to
+  the Dual-θ lift of the mode, so the ForwardDiff Wald Hessian includes the mode term. A
+  singular or non-finite exact Hessian keeps the previous fallback; objective values are
+  unchanged.
+- `SaemixMH` (the default E-step sampler of `SAEM` and `MCEM`): random effects carried by
+  the same individuals form a block. Kernel 1 also proposes the block jointly from its
+  priors, and kernel 3 runs its random walk over all coordinates of the block, as in
+  saemix (#637). Before, both kernels acted on one random effect at a time, and models
+  with several scalar random effects per individual ended at estimates with inflated
+  variances. Models with one random effect per grouping are unchanged; simplex-valued
+  random effects (`Dirichlet`, `MvLogitNormal`) keep their own kernels. Seeded `SAEM` and
+  `MCEM` results of the other models change.
+- `SAEM` and `MCEM` with `likelihood_weights`: the centering step of an `a + η` pair and
+  the Louis information in the shifted random effect weight each level by the likelihood
+  weight of its individuals (#626, #627). Before, both ignored the weights. A random
+  effect with a level whose individuals have different weights is not paired. Unweighted
+  fits and fits with all weights 1 are unchanged.
+- FOCE (`FOCEI(interaction = false)`) evaluates the model at the random-effects prior mean
+  once per batch and parameter value instead of at every evaluation of the log-joint, and
+  reuses the model evaluation at the point a Gauss-Newton line search accepted (#641).
+  Estimates and objectives are unchanged.
+- `GHQuadrature` with a `Weibull` random effect on the power-edge map: when the deviance
+  of a coordinate has several minima at a grid node, so that the node map is not
+  one-to-one, the batch uses the affine map and its grid (#631). Weibull shapes below 1
+  without saturation are checked in closed form.
+- Crossing times take a third Newton step when the time carries four or more nested Dual
+  layers, as in the `GHQuadrature` Wald Hessian, so their fourth derivatives are exact
+  (#634).
+- `SaemixMH` and `AdaptiveNoLimitsMH` set the initial step scale of a `Beta` random effect
+  from the exact variance of its logit, `trigamma(a) + trigamma(b)` (#635).
+- `VEM` is faster for models without a differential equation: the log-joint at each
+  quadrature node and the draws use plain loops instead of BLAS calls and temporaries
+  (#643). Results of these models change at floating-point level (rounding order); ODE
+  models follow the previous path bitwise.
 
 ### Documentation
 
 - The tutorial outputs are regenerated with the current package, and the docs
   environment now contains every package that `docs/scripts/make_tutorial_assets.jl`
   loads, so the command in its header works (#651). The SAEM example in the estimation
-  overview no longer passes `turing_kwargs`, which its default sampler `SaemixMH`
-  ignores.
+  overview no longer passes `turing_kwargs`, which has no effect with its default
+  sampler `SaemixMH`.
 - The left-censored viral-load tutorial now has one random effect, on the log amplitude
   of the fast phase; the other amplitude and both rates are fixed effects (#650). The
   fit with random effects on all four parameters did not reach a minimum with a positive
