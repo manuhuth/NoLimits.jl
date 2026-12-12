@@ -6071,6 +6071,15 @@ end
 # posteriors must not throw; the caller's isfinite guard catches a NaN logpdf. The
 # continuous-time families propagate the hidden state once for both the likelihood and
 # the posterior (bit-identical to separate calls).
+@noinline function _hmm_row_eval(dist::DiscreteTimeDiscreteStatesHMM, init_p, prior, y)
+    # Same ops as the generic method without rebuilding (and re-validating) the HMM.
+    v = prior === nothing ? init_p : prior
+    p = _hmm_propagate_dt(dist.transition_matrix, v)
+    s = sum(p)
+    y === missing && return p ./ s
+    return _hmm_dt_logpdf_and_posterior(p, s, dist.emission_dists, y)
+end
+
 @noinline function _hmm_row_eval(dist, init_p, prior, y)
     dist_use = _hmm_with_prior(_hmm_pin_initial_probs(dist, init_p), prior)
     y === missing && return probabilities_hidden_states(dist_use)
@@ -6114,12 +6123,102 @@ end
     return ex
 end
 
+# ForwardDiff path for an individual whose only HMM-family outcome is a univariate
+# DiscreteTimeDiscreteStatesHMM: collect each row's transition matrix and emission
+# logpdfs, then run the filter with its hand-written reverse pass
+# (`_hmm_dt_filter_adjoint`). Returns `nothing` when the rows do not fit that shape,
+# and the caller falls back to the generic Dual filter.
+# ponytail: one HMM column only; several HMM columns take the generic path.
+const _HMM_DT_ADJOINT = Ref(true)
+
+function _single_dt_hmm_col(obs, obs_series::NamedTuple{C}) where {C}
+    found = nothing
+    for col in C
+        d = getproperty(obs, col)
+        _is_hmm_dist(d) || continue
+        (found === nothing && d isa DiscreteTimeDiscreteStatesHMM) || return nothing
+        found = col
+    end
+    return found === nothing ? nothing : Val(found)
+end
+
+@generated function _accum_other_cols(ll::T, obs, obs_series::NamedTuple{C}, i, ::Val{skip}) where {T, C, skip}
+    ex = Expr(:block)
+    for col in C
+        col === skip && continue
+        q = QuoteNode(col)
+        push!(
+            ex.args, quote
+                ll = _accum_obs_val(ll, getfield(obs_series, $q)[i], getproperty(obs, $q), $q, i)
+                isfinite(ll) || return $T(-Inf)
+            end
+        )
+    end
+    push!(ex.args, :(return ll))
+    return ex
+end
+
+function _hmm_emission_logpdfs(dists, y, ::Type{T}) where {T}
+    return try
+        T[convert(T, _outcome_logpdf(d, y)) for d in dists]
+    catch err
+        (err isa DomainError || err isa ArgumentError) && return nothing
+        rethrow(err)
+    end
+end
+
+function _ll_rows_hmm_adjoint(
+        obs_f::F, ctx::C, sol_acc::SA, const_cov::CC, obs_series::OS,
+        vrows::Vector{V}, i_start::Int, ::Type{T}
+    ) where {F, C, SA, CC, OS, V, T}
+    obs1 = obs_f(ctx, sol_acc, const_cov, vrows[i_start])
+    col = _single_dt_hmm_col(obs1, obs_series)
+    col === nothing && return nothing
+    return _ll_rows_hmm_adjoint_col(
+        obs_f, ctx, sol_acc, const_cov, obs_series, vrows, i_start, col,
+        getproperty(obs1, typeof(col).parameters[1]), T
+    )
+end
+
+function _ll_rows_hmm_adjoint_col(
+        obs_f::F, ctx::C, sol_acc::SA, const_cov::CC, obs_series::OS,
+        vrows::Vector{V}, i_start::Int, ::Val{col}, d1::D, ::Type{T}
+    ) where {F, C, SA, CC, OS, V, col, D, T}
+    M = typeof(d1.transition_matrix)
+    n = length(vrows) - i_start + 1
+    Ps = Vector{M}(undef, n)
+    Es = Vector{Vector{T}}(undef, n)
+    observed = Vector{Bool}(undef, n)
+    ys = getfield(obs_series, col)
+    ll = zero(T)
+    for (t, i) in enumerate(i_start:length(vrows))
+        obs = obs_f(ctx, sol_acc, const_cov, vrows[i])
+        ll = _accum_other_cols(ll, obs, obs_series, i, Val(col))
+        isfinite(ll) || return T(-Inf)
+        d = getproperty(obs, col)
+        (d isa DiscreteTimeDiscreteStatesHMM && d.transition_matrix isa M) || return nothing
+        Ps[t] = d.transition_matrix
+        y = ys[i]
+        observed[t] = y !== missing
+        if observed[t]
+            e = _hmm_emission_logpdfs(d.emission_dists, y, T)
+            e === nothing && return T(-Inf)
+            Es[t] = e
+        end
+    end
+    return ll + _hmm_dt_filter_adjoint(d1.initial_dist.p, Ps, Es, observed, T)
+end
+
 # HMM row loop from row `i_start` on, behind a function barrier with the hoisted row
 # context of `_ll_rows_obs` (all arguments concrete).
 function _ll_rows_hmm(
         obs_f::F, ctx::C, sol_acc::SA, const_cov::CC, obs_series::OS,
         vrows::Vector{V}, i_start::Int, ::Type{T}
     ) where {F, C, SA, CC, OS, V, T}
+    if T <: ForwardDiff.Dual && _HMM_DT_ADJOINT[]
+        r = _ll_rows_hmm_adjoint(obs_f, ctx, sol_acc, const_cov, obs_series, vrows, i_start, T)
+        r === nothing || return r
+    end
     fs = _hmm_filter_state(length(obs_series), T)
     ll = zero(T)
     for i in i_start:length(vrows)

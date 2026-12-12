@@ -1454,21 +1454,59 @@ function _saem_parse_hmm_emission_target_expr(
 
     family = nothing
     target = nothing
-    for c in calls
+    for (pos, c) in enumerate(calls)
         cname = _saem_call_name(c)
-        cname == :Bernoulli || return nothing
-        length(c.args) == 2 || return nothing
+        fam = get(_SAEM_HMM_CF_FAMILIES, cname, nothing)
+        fam === nothing && return nothing
+        length(c.args) == (fam === :normal ? 3 : 2) || return nothing
+        _saem_hmm_state_index_ok(c.args[2], pos, length(calls)) || return nothing
         t = _saem_resolve_to_fixed_symbol(c.args[2], assign_map, fixed_set)
+        if t === nothing && fam === :normal
+            # μ[k] + offset with an offset free of fixed effects (random effects, data):
+            # the update uses y - offset, read off the evaluated emission at stats time.
+            t = _saem_hmm_additive_target(c.args[2], pos, length(calls), assign_map, fixed_set)
+        end
         t === nothing && return nothing
+        if fam === :normal
+            # σ: a fixed effect (scalar shared by all states, or indexed per state) is
+            # updated too; anything else stays with the numeric M-step.
+            sd = _saem_hmm_state_index_ok(c.args[3], pos, length(calls)) ?
+                _saem_resolve_to_fixed_symbol(c.args[3], assign_map, fixed_set) : nothing
+            t = sd === nothing ? t : (t, sd)
+        end
         if family === nothing
-            family = :bernoulli
+            family = fam
             target = t
         else
-            family == :bernoulli || return nothing
-            target == t || return nothing
+            (family == fam && target == t) || return nothing
         end
     end
-    return (family = :bernoulli, target = target)
+    return (family = family, target = target)
+end
+
+function _saem_hmm_additive_target(ex, pos, n, assign_map, fixed_set)
+    ex isa Expr && ex.head == :call && _saem_call_name(ex) === :+ || return nothing
+    target = nothing
+    for a in ex.args[2:end]
+        if a isa Expr && a.head == :ref && _saem_hmm_state_index_ok(a, pos, n) &&
+                (t = _saem_resolve_to_fixed_symbol(a, assign_map, fixed_set)) !== nothing
+            target === nothing || return nothing
+            target = t
+        elseif !isdisjoint(_saem_expr_syms!(Set{Symbol}(), a, assign_map), fixed_set)
+            return nothing
+        end
+    end
+    return target
+end
+
+const _SAEM_HMM_CF_FAMILIES = Dict(:Bernoulli => :bernoulli, :Poisson => :poisson, :Normal => :normal)
+
+# A state's emission argument `x[i]` with a literal index must use index `pos` (state
+# order); symbolic indices (comprehension/ntuple variables) and plain symbols pass.
+function _saem_hmm_state_index_ok(ex, pos::Int, n::Int)
+    ex isa Expr && ex.head == :ref && length(ex.args) == 2 || return true
+    i = ex.args[2]
+    return i isa Integer ? (n == 1 || i == pos) : true
 end
 
 function _saem_autodetect_hmm_emission_params(dm::DataModel, fixed_set::Set{Symbol})
@@ -1484,6 +1522,10 @@ function _saem_autodetect_hmm_emission_params(dm::DataModel, fixed_set::Set{Symb
         em_expr = ex.args[3]
         parsed = _saem_parse_hmm_emission_target_expr(em_expr, assign_map, fixed_set)
         parsed === nothing && continue
+        all(
+            s -> _saem_hmm_symbol_exclusive(dm, ir, assign_map, s, obs, 3),
+            _saem_collect_target_symbols!(Symbol[], parsed.target)
+        ) || continue
         hmm_type = _saem_is_discrete_hmm_call_name(cname) ? :discrete_time :
             :continuous_time
         push!(
@@ -1491,7 +1533,74 @@ function _saem_autodetect_hmm_emission_params(dm::DataModel, fixed_set::Set{Symb
             obs => (family = parsed.family, target = parsed.target, hmm_type = hmm_type)
         )
     end
+    _saem_autodetect_hmm_transition_params!(pairs, dm, ir, assign_map, fixed_set)
     return NamedTuple(pairs)
+end
+
+# Baum–Welch transition update P_ij = Σ_t ξ_t(i, j) / Σ_t γ_{t-1}(i): eligible when the
+# transition argument of a discrete-time HMM is a `DiscreteTransitionMatrix` fixed effect
+# used nowhere else (its own rows are then the only thing the HMM term depends on).
+# Keyed `<obs>__transition`, with the outcome column in `obs`.
+function _saem_autodetect_hmm_transition_params!(pairs, dm, ir, assign_map, fixed_set)
+    fe = get_fixed(get_model(dm))
+    blocks = get_params(fe)
+    for (obs, ex) in zip(ir.obs_names, ir.obs_exprs)
+        _saem_is_discrete_hmm_call_name(_saem_call_name(ex)) || continue
+        length(ex.args) >= 4 || continue
+        P = _saem_resolve_plain_fixed_symbol(ex.args[2], assign_map, fixed_set)
+        P === nothing && continue
+        hasproperty(blocks, P) && getproperty(blocks, P) isa DiscreteTransitionMatrix || continue
+        _saem_hmm_symbol_exclusive(dm, ir, assign_map, P, obs, 2) || continue
+        push!(
+            pairs, Symbol(obs, :__transition) =>
+                (family = :transition, target = P, hmm_type = :discrete_time, obs = obs)
+        )
+    end
+    return pairs
+end
+
+# Like `_saem_resolve_to_fixed_symbol`, but through value-preserving wrappers only
+# (a transposed or reshaped matrix would map the counts onto the wrong entries).
+function _saem_resolve_plain_fixed_symbol(ex, assign_map, fixed_set; seen = Set{Symbol}())
+    if ex isa Symbol
+        ex in fixed_set && return ex
+        (haskey(assign_map, ex) && !(ex in seen)) || return nothing
+        push!(seen, ex)
+        return _saem_resolve_plain_fixed_symbol(assign_map[ex], assign_map, fixed_set; seen)
+    end
+    ex isa Expr && ex.head == :call && length(ex.args) == 2 &&
+        _saem_call_name(ex) in (:collect, :copy, :identity) || return nothing
+    return _saem_resolve_plain_fixed_symbol(ex.args[2], assign_map, fixed_set; seen)
+end
+
+function _saem_expr_syms!(out::Set{Symbol}, ex, assign_map, seen = Set{Symbol}())
+    if ex isa Symbol
+        push!(out, ex)
+        if haskey(assign_map, ex) && !(ex in seen)
+            push!(seen, ex)
+            _saem_expr_syms!(out, assign_map[ex], assign_map, seen)
+        end
+    elseif ex isa Expr
+        for a in ex.args
+            _saem_expr_syms!(out, a, assign_map, seen)
+        end
+    end
+    return out
+end
+
+# `s` appears in argument `argpos` of outcome `obs` only: not in its other arguments, other
+# outcomes, or random-effect distributions.
+function _saem_hmm_symbol_exclusive(dm, ir, assign_map, s::Symbol, obs::Symbol, argpos::Int)
+    for (o, ex) in zip(ir.obs_names, ir.obs_exprs)
+        args = o === obs ? (ex isa Expr ? [a for (k, a) in enumerate(ex.args) if k != 1 && k != argpos] : Any[]) : Any[ex]
+        for a in args
+            s in _saem_expr_syms!(Set{Symbol}(), a, assign_map) && return false
+        end
+    end
+    for (_, syms) in Base.pairs(get_re_syms(get_random(get_model(dm))))
+        s in syms && return false
+    end
+    return true
 end
 
 function _saem_hmm_has_direct_transition_target(dm::DataModel, fixed_set::Set{Symbol})
@@ -1513,7 +1622,8 @@ end
     hasproperty(info, :family) || return false
     hasproperty(info, :target) || return false
     hasproperty(info, :hmm_type) || return false
-    return info.family == :bernoulli && info.hmm_type == :discrete_time
+    info.hmm_type == :discrete_time || return false
+    return info.family in (:bernoulli, :poisson, :normal, :transition)
 end
 
 # `true` when `ex` mentions any fixed effect. Used to certify that a random-effect mean
@@ -3415,12 +3525,164 @@ end
 
 @inline function _saem_merge_hmm_stats(a, b)
     (a.family == b.family && a.target == b.target) || return nothing
-    return (
-        family = a.family,
-        target = a.target,
-        sum_w = a.sum_w + b.sum_w,
-        sum_wy = a.sum_wy + b.sum_wy,
-    )
+    return _saem_hmm_stat_map2(+, a, b)
+end
+
+# HMM statistics are (family, target, <numeric arrays>...); these apply `f` to the arrays.
+@inline _saem_hmm_stat_fields(st) = filter(k -> k !== :family && k !== :target, keys(st))
+function _saem_hmm_stat_map(f, st)
+    ks = _saem_hmm_stat_fields(st)
+    return merge(st, NamedTuple{ks}(map(k -> f(getfield(st, k)), ks)))
+end
+function _saem_hmm_stat_map2(f, a, b)
+    ks = _saem_hmm_stat_fields(a)
+    return merge(a, NamedTuple{ks}(map(k -> f(getfield(a, k), getfield(b, k)), ks)))
+end
+@inline _saem_hmm_info_obs(info, col::Symbol) = hasproperty(info, :obs) ? info.obs : col
+
+# Exact forward–backward over the hidden states of one individual (discrete time):
+# smoothed state probabilities γ (K × n) and the summed two-slice marginals Σ_t ξ_t (K × K),
+# including the step from the pinned initial distribution into row 1. Emission densities
+# are shifted by their per-row maximum (cancels in γ and ξ), so they cannot underflow.
+# Entry from the untyped per-column row stores: narrow both vectors (one concrete HMM type
+# per column, usually the very same hoisted object) behind a function barrier.
+_saem_hmm_forward_backward(dists::Vector{Any}, ys::Vector{Any}, T::Type) =
+    _saem_hmm_forward_backward(identity.(dists), identity.(ys), T)
+
+function _saem_hmm_forward_backward(dists::Vector, ys::Vector, ::Type{T}) where {T}
+    n = length(dists)
+    (n == 0 || n != length(ys)) && return (nothing, nothing, false)
+    d1 = dists[1]
+    d1 isa DiscreteTimeDiscreteStatesHMM || return (nothing, nothing, false)
+    K = d1.n_states
+    α = zeros(T, K, n + 1)
+    b = ones(T, K, n)
+    α[:, 1] .= T.(d1.initial_dist.p)
+    lb = Vector{T}(undef, K)
+    for t in 1:n
+        d = dists[t]
+        d isa DiscreteTimeDiscreteStatesHMM || return (nothing, nothing, false)
+        y = ys[t]
+        if !ismissing(y)
+            for k in 1:K
+                lb[k] = T(logpdf(d.emission_dists[k], y))
+            end
+            m = maximum(lb)
+            isfinite(m) || return (nothing, nothing, false)
+            b[:, t] .= exp.(lb .- m)
+        end
+        P = d.transition_matrix
+        for j in 1:K
+            acc = zero(T)
+            for i in 1:K
+                acc += T(P[i, j]) * α[i, t]
+            end
+            α[j, t + 1] = acc * b[j, t]
+        end
+        c = sum(view(α, :, t + 1))
+        (isfinite(c) && c > zero(T)) || return (nothing, nothing, false)
+        α[:, t + 1] ./= c
+    end
+    β = ones(T, K)
+    βn = similar(β)
+    γ = zeros(T, K, n)
+    ξ = zeros(T, K, K)
+    ξt = zeros(T, K, K)
+    for t in n:-1:1
+        g = view(α, :, t + 1) .* β
+        γ[:, t] .= g ./ sum(g)
+        P = dists[t].transition_matrix
+        for j in 1:K, i in 1:K
+            ξt[i, j] = α[i, t] * T(P[i, j]) * b[j, t] * β[j]
+        end
+        s = sum(ξt)
+        (isfinite(s) && s > zero(T)) || return (nothing, nothing, false)
+        ξ .+= ξt ./ s
+        for i in 1:K
+            acc = zero(T)
+            for j in 1:K
+                acc += T(P[i, j]) * b[j, t] * β[j]
+            end
+            βn[i] = acc
+        end
+        β .= βn ./ sum(βn)
+    end
+    return (γ, ξ, true)
+end
+
+# Baum–Welch statistics of one individual for a Poisson/Normal emission or a transition target.
+function _saem_hmm_bw_stats_from_sequence(dists::Vector, ys::Vector, info, T::Type, θ, fb)
+    γ, ξ, ok = fb
+    ok || return (nothing, false)
+    info.family === :transition && return ((family = :transition, target = info.target, sum_xi = ξ), true)
+    K = size(γ, 1)
+    dists isa Vector{Any} && return _saem_hmm_bw_stats_from_sequence(identity.(dists), identity.(ys), info, T, θ, fb)
+    fam_ok = info.family === :poisson ? (d -> d isa Poisson) : (d -> d isa Normal)
+    sum_w = zeros(T, K, 1)
+    sum_wy = zeros(T, K, 1)
+    sum_wyy = zeros(T, K, 1)
+    # Normal: residual about the state mean without its target, y - (μ_k - target[k]);
+    # zero offset when the mean is the target itself.
+    μ_sym = info.target isa Tuple ? info.target[1] : info.target
+    μθ = info.family === :normal ? getproperty(θ, μ_sym) : nothing
+    for t in eachindex(ys)
+        ems = dists[t].emission_dists
+        all(fam_ok, ems) || return (nothing, false)
+        y = ys[t]
+        ismissing(y) && continue
+        yy = T(y)
+        isfinite(yy) || return (nothing, false)
+        for k in 1:K
+            r = μθ === nothing ? yy : yy - (T(ems[k].μ) - T(μθ isa Number ? μθ : μθ[k]))
+            w = γ[k, t]
+            sum_w[k, 1] += w
+            sum_wy[k, 1] += w * r
+            sum_wyy[k, 1] += w * r * r
+        end
+    end
+    return ((family = info.family, target = info.target, sum_w = sum_w, sum_wy = sum_wy, sum_wyy = sum_wyy), true)
+end
+
+# Value shaped like the current parameter (scalar, vector or matrix).
+function _saem_shape_like(cur, v)
+    cur isa Number && return v[1]
+    cur isa AbstractMatrix && return reshape(v, size(cur))
+    return vec(v)
+end
+
+function _saem_hmm_bw_updates!(updates, θ, st, col)
+    ϵ = eps(Float64)
+    if st.family === :transition
+        P = getproperty(θ, st.target)
+        n = st.sum_xi
+        P_hat = similar(n)
+        for i in axes(n, 1)
+            r = sum(view(n, i, :))
+            if r > ϵ
+                P_hat[i, :] .= max.(view(n, i, :) ./ r, ϵ)
+                P_hat[i, :] ./= sum(view(P_hat, i, :))
+            else
+                P_hat[i, :] .= view(P, i, :)    # state never visited: keep its row
+            end
+        end
+        push!(updates, st.target => P_hat)
+        return updates
+    end
+    w = max.(vec(st.sum_w), ϵ)
+    m = vec(st.sum_wy) ./ w
+    if st.family === :poisson
+        push!(updates, st.target => _saem_shape_like(getproperty(θ, st.target), max.(m, ϵ)))
+        return updates
+    end
+    μ_sym, σ_sym = st.target isa Tuple ? st.target : (st.target, nothing)
+    push!(updates, μ_sym => _saem_shape_like(getproperty(θ, μ_sym), m))
+    σ_sym === nothing && return updates
+    # Σ_t γ (y - μ_k)² per state, from the first and second weighted moments.
+    ss = max.(vec(st.sum_wyy) .- 2 .* m .* vec(st.sum_wy) .+ m .^ 2 .* vec(st.sum_w), 0.0)
+    σ_cur = getproperty(θ, σ_sym)
+    σ_new = σ_cur isa Number ? [sqrt(sum(ss) / sum(w))] : sqrt.(ss ./ w)
+    push!(updates, σ_sym => _saem_shape_like(σ_cur, max.(σ_new, sqrt(ϵ))))
+    return updates
 end
 
 # Shared DE-solve context for the two per-individual SAEM stats collectors.
@@ -3495,21 +3757,31 @@ function _saem_collect_hmm_stats_individual(
             calculate_formulas_obs(model, θ, η_row, const_cov, vary) :
             calculate_formulas_obs(model, θ, η_row, const_cov, vary, sol_accessors)
         for col in emi_cols
-            dist = getproperty(obs, col)
+            ocol = _saem_hmm_info_obs(getfield(hmm_emission_params, col), col)
+            dist = getproperty(obs, ocol)
             _saem_is_hmm_distribution(dist) || return (NamedTuple(), false)
             getfield(seq_dist, col)[i] = dist
-            getfield(seq_y, col)[i] = getfield(obs_series, col)[i]
+            getfield(seq_y, col)[i] = getfield(obs_series, ocol)[i]
         end
     end
 
     Tstats = promote_type(eltype(θ), Float64)
     pairs = Pair{Symbol, Any}[]
+    fb_memo = Dict{Symbol, Any}()   # one forward–backward per outcome column
     for col in emi_cols
         info = getfield(hmm_emission_params, col)
         _saem_hmm_emission_mapping_supported(info) || return (NamedTuple(), false)
-        st, ok = _saem_hmm_bernoulli_stats_from_sequence(
-            getfield(seq_dist, col), getfield(seq_y, col), info.target, Tstats
-        )
+        st, ok = info.family === :bernoulli ?
+            _saem_hmm_bernoulli_stats_from_sequence(
+                getfield(seq_dist, col), getfield(seq_y, col), info.target, Tstats
+            ) :
+            _saem_hmm_bw_stats_from_sequence(
+                getfield(seq_dist, col), getfield(seq_y, col), info, Tstats, θ,
+                get!(
+                    () -> _saem_hmm_forward_backward(getfield(seq_dist, col), getfield(seq_y, col), Tstats),
+                    fb_memo, _saem_hmm_info_obs(info, col)
+                )
+            )
         ok || return (NamedTuple(), false)
         push!(pairs, col => st)
     end
@@ -3584,7 +3856,7 @@ end
 function _saem_weight_hmm_stat(st, dm::DataModel, i::Int, wd)
     wd === nothing && _no_weights(dm) && return st
     w = _saem_times_draw_weight(_ind_wv(dm, i), wd)
-    return (family = st.family, target = st.target, sum_w = w .* st.sum_w, sum_wy = w .* st.sum_wy)
+    return _saem_hmm_stat_map(x -> w .* x, st)
 end
 
 @inline function _saem_merge_outcome_stats(a, b)
@@ -4018,15 +4290,7 @@ function _saem_builtin_smooth_hmm_stats(prev_hmm::NamedTuple, curr_hmm::NamedTup
             p = getfield(prev_hmm, col)
             c = getfield(curr_hmm, col)
             if p.family == c.family && p.target == c.target
-                push!(
-                    pairs,
-                    col => (
-                        family = c.family,
-                        target = c.target,
-                        sum_w = _saem_blend(p.sum_w, c.sum_w, γ),
-                        sum_wy = _saem_blend(p.sum_wy, c.sum_wy, γ),
-                    )
-                )
+                push!(pairs, col => _saem_hmm_stat_map2((a, b) -> _saem_blend(a, b, γ), p, c))
             else
                 push!(pairs, col => c)
             end
@@ -4240,6 +4504,10 @@ function _saem_builtin_updates_from_smoothed_stats(
         for col in keys(hmm_emission_params)
             haskey(stats.hmm, col) || continue
             st = getfield(stats.hmm, col)
+            if st.family in (:poisson, :normal, :transition)
+                _saem_hmm_bw_updates!(updates, θ, st, col)
+                continue
+            end
             st.family == :hmm_bernoulli || continue
             target = st.target
             sum_w = st.sum_w

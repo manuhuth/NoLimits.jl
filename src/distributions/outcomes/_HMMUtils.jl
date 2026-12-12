@@ -1,4 +1,5 @@
 using Distributions
+import ForwardDiff
 
 # Accepts tuples as well as vectors: the per-row HMM logpdf paths fuse their
 # per-state terms into tuples (no intermediate vectors); index-order max scan
@@ -44,6 +45,7 @@ end
 @inline _hmm_probs_tuple(p::AbstractVector, ::NTuple{N, Any}) where {N} = ntuple(
     i -> @inbounds(p[i]), Val(N)
 )
+@inline _hmm_probs_tuple(p::AbstractVector, ::AbstractVector) = p
 
 # Combined per-row HMM accessor: returns (logpdf(d, y), posterior_hidden_states(d, y)).
 # The forward-filter loop in `_loglikelihood_individual` (and cv) needs BOTH every
@@ -64,6 +66,11 @@ end
 # Dispatch-only, so the outer constructors stay type-stable.
 @inline _hmm_support(::Distribution{<:Any, S}) where {S} = S
 @inline _hmm_support(dists::Tuple) = _hmm_merge_support(map(_hmm_support, dists)...)
+# Emission containers: a tuple (small K, fully unrolled) or a vector (any K; tuples
+# beyond ~32 elements defeat inference and compile for minutes).
+const _HMMEmissions = Union{Tuple, AbstractVector{<:Distribution}}
+@inline _hmm_support(::AbstractVector{<:Distribution{<:Any, S}}) where {S} = S
+@inline _hmm_support(dists::AbstractVector) = _hmm_merge_support(map(_hmm_support, dists)...)
 @inline _hmm_merge_support(S::Type{<:ValueSupport}) = S
 @inline _hmm_merge_support(::Type{Discrete}, ::Type{Discrete}) = Discrete
 @inline _hmm_merge_support(::Type{<:ValueSupport}, ::Type{<:ValueSupport}) = Continuous
@@ -190,4 +197,134 @@ function _hmm_mixture_quantile(hmm, p::Real)
         abs(ub - lb) < 1.0e-10 && break
     end
     return (lb + ub) / 2
+end
+
+
+# ---------------------------------------------------------------------------------------
+# Discrete-time forward filter with a hand-written reverse pass for ForwardDiff.
+#
+# Pushing Duals with N partials through the filter costs O(T·K²·N) per individual. The
+# filter below runs on the primal values (which may themselves be inner Duals, so nested
+# AD still works), then propagates adjoints backwards through exactly the same ops and
+# contracts them with the input partials once: O(T·K² + T·K·N + n_P·K²·N), where n_P is
+# the number of distinct transition-matrix objects (1 when the matrix is hoisted out of
+# the row loop). Same primal ops as `_hmm_row_eval`, so values are bit-identical.
+#
+# Inputs: v0 initial probabilities; Ps[t] transition matrix of row t; Es[t] per-state
+# emission logpdfs of row t (ignored when !observed[t]). Recursion per row:
+#   u = Pᵀv, s = Σu, q = u/s; observed: lw = log q + e, L = lse(lw), v' = exp(lw - L), ll += L
+#   missing: v' = q.
+@inline _adj_val(x::ForwardDiff.Dual{Tg}, ::Type{ForwardDiff.Dual{Tg, V, N}}) where {Tg, V, N} =
+    ForwardDiff.value(x)
+@inline _adj_val(x, ::Type{ForwardDiff.Dual{Tg, V, N}}) where {Tg, V, N} = convert(V, x)
+
+@inline function _adj_acc(acc, w, x::ForwardDiff.Dual{Tg}, ::Type{ForwardDiff.Dual{Tg, V, N}}) where {Tg, V, N}
+    return acc + w * ForwardDiff.partials(x)
+end
+@inline _adj_acc(acc, w, x, ::Type) = acc
+
+function _hmm_dt_filter_adjoint(
+        v0::AbstractVector, Ps::AbstractVector, Es::AbstractVector,
+        observed::AbstractVector{Bool}, ::Type{T}
+    ) where {Tg, V, N, T <: ForwardDiff.Dual{Tg, V, N}}
+    n = length(Ps)
+    K = length(v0)
+    vs = Matrix{V}(undef, K, n + 1)     # filtered probabilities, column t+1 after row t
+    qs = Matrix{V}(undef, K, n)
+    ss = Vector{V}(undef, n)
+    @inbounds for i in 1:K
+        vs[i, 1] = _adj_val(v0[i], T)
+    end
+    ll = zero(V)
+    u = Vector{V}(undef, K)
+    lw = Vector{V}(undef, K)
+    @inbounds for t in 1:n
+        P = Ps[t]
+        for j in 1:K
+            acc = zero(V)
+            for i in 1:K
+                acc += _adj_val(P[i, j], T) * vs[i, t]
+            end
+            u[j] = acc
+        end
+        s = sum(u)
+        ss[t] = s
+        for j in 1:K
+            qs[j, t] = u[j] / s
+        end
+        if observed[t]
+            e = Es[t]
+            for k in 1:K
+                lw[k] = _hmm_log(qs[k, t]) + _adj_val(e[k], T)
+            end
+            L = _hmm_logsumexp(lw)
+            isfinite(L) || return T(-Inf)
+            ll += L
+            for k in 1:K
+                vs[k, t + 1] = lw[k] - L > -700.0 ? exp(lw[k] - L) : zero(V)
+            end
+        else
+            for k in 1:K
+                vs[k, t + 1] = qs[k, t]
+            end
+        end
+    end
+    # Reverse pass. Pbar accumulates over consecutive rows sharing one matrix object and
+    # is contracted with that matrix's partials when the object changes.
+    acc = zero(ForwardDiff.Partials{N, V})
+    vbar = zeros(V, K)
+    qbar = Vector{V}(undef, K)
+    ubar = Vector{V}(undef, K)
+    Pbar = zeros(V, K, K)
+    @inbounds for t in n:-1:1
+        if observed[t]
+            c = zero(V)
+            for m in 1:K
+                c += vbar[m] * vs[m, t + 1]
+            end
+            e = Es[t]
+            for k in 1:K
+                w = vs[k, t + 1]
+                lwbar = w * (one(V) + vbar[k] - c)
+                acc = _adj_acc(acc, lwbar, e[k], T)
+                qbar[k] = iszero(qs[k, t]) ? zero(V) : lwbar / qs[k, t]
+            end
+        else
+            for k in 1:K
+                qbar[k] = vbar[k]
+            end
+        end
+        d = zero(V)
+        for m in 1:K
+            d += qbar[m] * qs[m, t]
+        end
+        for j in 1:K
+            ubar[j] = (qbar[j] - d) / ss[t]
+        end
+        P = Ps[t]
+        for j in 1:K, i in 1:K
+            Pbar[i, j] += vs[i, t] * ubar[j]
+        end
+        for i in 1:K
+            a = zero(V)
+            for j in 1:K
+                a += _adj_val(P[i, j], T) * ubar[j]
+            end
+            vbar[i] = a
+        end
+        if t == 1 || Ps[t - 1] !== P
+            if eltype(P) <: T
+                for j in 1:K, i in 1:K
+                    acc = _adj_acc(acc, Pbar[i, j], P[i, j], T)
+                end
+            end
+            fill!(Pbar, zero(V))
+        end
+    end
+    if eltype(v0) <: T
+        @inbounds for i in 1:K
+            acc = _adj_acc(acc, vbar[i], v0[i], T)
+        end
+    end
+    return T(ll, acc)
 end

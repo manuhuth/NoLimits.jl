@@ -542,6 +542,41 @@ function _formulas_check_det_order(ir::FormulasIR, known_names)
     return nothing
 end
 
+# Every symbol (including those quoted in property access) in an expression.
+function _hoist_collect!(s::Set{Symbol}, ex)
+    ex isa Symbol && return push!(s, ex)
+    ex isa QuoteNode && return _hoist_collect!(s, ex.value)
+    ex isa Expr && foreach(a -> _hoist_collect!(s, a), ex.args)
+    return s
+end
+
+# Name of a plain `name = getproperty(...)` / `name = collect(...)` bind, else nothing.
+_hoist_bind_name(b) =
+    b isa Expr && b.head == :(=) && b.args[1] isa Symbol && b.args[1] != :t ? b.args[1] : nothing
+
+# Indices of deterministic nodes that do not change between the rows of an individual:
+# they reference no time symbol, varying/dynamic covariate, DE state/signal accessor,
+# random-number call, or non-hoisted node (transitively, since det order is topological).
+function _formulas_hoistable(det_names, det_exprs, obs_exprs, blocked::Set{Symbol})
+    hoisted = Int[]
+    nonh = Set{Symbol}()
+    for i in eachindex(det_names)
+        s = _hoist_collect!(Set{Symbol}(), det_exprs[i])
+        if isdisjoint(s, blocked) && isdisjoint(s, nonh)
+            push!(hoisted, i)
+        else
+            push!(nonh, det_names[i])
+        end
+    end
+    # observation nodes: the distribution RHS is built once and shared by all rows
+    hoisted_obs = Int[]
+    for j in eachindex(obs_exprs)
+        s = _hoist_collect!(Set{Symbol}(), obs_exprs[j])
+        isdisjoint(s, blocked) && isdisjoint(s, nonh) && push!(hoisted_obs, j)
+    end
+    return hoisted, hoisted_obs
+end
+
 function _formulas_build_formulas_expr(
         ir::FormulasIR,
         fixed_names::Vector{Symbol},
@@ -555,7 +590,8 @@ function _formulas_build_formulas_expr(
         signal_names::Vector{Symbol},
         index_sym::Symbol,
         collect_fixed_names::Vector{Symbol} = Symbol[];
-        dynamic_cov_names::Vector{Symbol} = Symbol[]
+        dynamic_cov_names::Vector{Symbol} = Symbol[],
+        hoist::Bool = true
     )
     _formulas_check_det_order(
         ir,
@@ -741,7 +777,64 @@ function _formulas_build_formulas_expr(
         )
     end
 
-    det_assigns = [:($(ir.det_names[i]) = $(det_exprs[i])) for i in eachindex(ir.det_names)]
+    # Row-invariant deterministic nodes are evaluated once per individual in
+    # `calculate_prede` (stored as `prede.__hoisted`); the fallback branch recomputes them
+    # for contexts whose prede carries no hoisted values.
+    blocked = Set{Symbol}(
+        vcat(
+            varying_cov_names, dynamic_cov_names, state_names, signal_names,
+            [
+                index_sym, :t, :ξ, :sol_accessors, :varying_covariates, :rand, :randn,
+                :randexp, :rand!, :randn!, :shuffle, :shuffle!, :sample,
+            ]
+        )
+    )
+    hoisted_idx, hoisted_obs_idx = hoist ?
+        _formulas_hoistable(ir.det_names, det_exprs, obs_exprs, blocked) : (Int[], Int[])
+    hoisted_names = vcat(ir.det_names[hoisted_idx], ir.obs_names[hoisted_obs_idx])
+    hoisted_exprs = vcat(det_exprs[hoisted_idx], obs_exprs[hoisted_obs_idx])
+    hoist_expr = nothing
+    if isempty(hoisted_names)
+        det_assigns = [:($(ir.det_names[i]) = $(det_exprs[i])) for i in eachindex(ir.det_names)]
+    else
+        hoisted_assigns = [:($(n) = $(ex)) for (n, ex) in zip(hoisted_names, hoisted_exprs)]
+        hoist_used = Set{Symbol}()
+        foreach(ex -> _hoist_collect!(hoist_used, ex), hoisted_exprs)
+        rest_idx = setdiff(eachindex(ir.det_names), hoisted_idx)
+        rest_used = Set{Symbol}()
+        foreach(i -> _hoist_collect!(rest_used, det_exprs[i]), rest_idx)
+        rest_obs_idx = setdiff(eachindex(obs_exprs), hoisted_obs_idx)
+        foreach(j -> _hoist_collect!(rest_used, obs_exprs[j]), rest_obs_idx)
+        hbinds = [b for b in binds if _hoist_bind_name(b) in hoist_used]
+        # binds only the hoisted nodes use (e.g. `collect(P)`) leave the per-row function
+        binds = [
+            b for b in binds
+                if (n = _hoist_bind_name(b)) === nothing || !(n in hoist_used) || n in rest_used
+        ]
+        hoist_bind = [
+            :($(n) = getproperty(_h, $(QuoteNode(n)))) for n in hoisted_names
+        ]
+        hoist_stmt = :(
+            if haskey(prede, :__hoisted)
+                _h = getproperty(prede, :__hoisted)
+                $(hoist_bind...)
+            else
+                $(hbinds...)
+                $(hoisted_assigns...)
+            end
+        )
+        det_assigns = Any[hoist_stmt]
+        append!(det_assigns, [:($(ir.det_names[i]) = $(det_exprs[i])) for i in rest_idx])
+        # hoisted observation nodes are read back by name
+        obs_exprs = Any[j in hoisted_obs_idx ? ir.obs_names[j] : obs_exprs[j] for j in eachindex(obs_exprs)]
+        hoist_expr = :(
+            function (fixed_effects, random_effects, prede, constant_covariates_i, model_funs, helpers)
+                $(hbinds...)
+                $(hoisted_assigns...)
+                return $(Expr(:call, Expr(:curly, :NamedTuple, Expr(:tuple, QuoteNode.(hoisted_names)...)), Expr(:tuple, hoisted_names...)))
+            end
+        )
+    end
     all_vals = vcat([:($(name)) for name in ir.det_names], obs_exprs)
 
     all_nt = Expr(
@@ -785,7 +878,7 @@ function _formulas_build_formulas_expr(
         end
     )
 
-    return (all_expr, obs_expr, required_states, required_signals)
+    return (all_expr, obs_expr, required_states, required_signals, hoist_expr, hoisted_names)
 end
 
 # Rewrite call heads and dot-path bases that the @Model caller's module defines but
@@ -911,9 +1004,10 @@ function get_formulas_builders(
         state_names::Vector{Symbol} = Symbol[],
         signal_names::Vector{Symbol} = Symbol[],
         index_sym::Symbol = :t,
-        context_module::Module = @__MODULE__
+        context_module::Module = @__MODULE__,
+        hoist::Bool = true
     )
-    (form_all_expr, form_obs_expr, req_states, req_signals) = _formulas_build_formulas_expr(
+    (form_all_expr, form_obs_expr, req_states, req_signals, hoist_expr, hoisted_names) = _formulas_build_formulas_expr(
         f.ir,
         fixed_names, random_names, prede_names,
         const_cov_names, varying_cov_names,
@@ -921,7 +1015,7 @@ function get_formulas_builders(
         state_names, signal_names,
         index_sym,
         collect_fixed_names;
-        dynamic_cov_names
+        dynamic_cov_names, hoist
     )
 
     # Globals only the @Model call site defines (e.g. Copulas.SklarDist) are
@@ -932,7 +1026,15 @@ function get_formulas_builders(
     form_all_rgf = RuntimeGeneratedFunction(@__MODULE__, @__MODULE__, form_all_expr)
     form_obs_rgf = RuntimeGeneratedFunction(@__MODULE__, @__MODULE__, form_obs_expr)
 
-    return (form_all_rgf, form_obs_rgf, req_states, req_signals)
+    hoist_rgf = if hoist_expr === nothing
+        nothing
+    else
+        RuntimeGeneratedFunction(
+            @__MODULE__, @__MODULE__,
+            _rewrite_filtered_generators(_qualify_context_globals(hoist_expr, context_module))
+        )
+    end
+    return (form_all_rgf, form_obs_rgf, req_states, req_signals, hoist_rgf, hoisted_names)
 end
 
 """

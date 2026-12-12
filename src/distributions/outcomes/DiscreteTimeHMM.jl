@@ -27,7 +27,7 @@ state dynamics.
   distribution at the current step before the emission likelihood is computed.
 """
 struct DiscreteTimeDiscreteStatesHMM{
-        M <: AbstractMatrix{<:Real}, E <: Tuple, D <: Distributions.Categorical,
+        M <: AbstractMatrix{<:Real}, E <: _HMMEmissions, D <: Distributions.Categorical,
         S <: ValueSupport,
     } <:
     Distribution{Univariate, S}
@@ -42,7 +42,7 @@ end
 function DiscreteTimeDiscreteStatesHMM(
         n_states::Int,
         transition_matrix::AbstractMatrix{<:Real},
-        emission_dists::Tuple,
+        emission_dists::_HMMEmissions,
         initial_dist::Distributions.Categorical
     )
     return DiscreteTimeDiscreteStatesHMM{
@@ -53,7 +53,7 @@ end
 
 function DiscreteTimeDiscreteStatesHMM(
         transition_matrix::AbstractMatrix{<:Real},
-        emission_dists::Tuple,
+        emission_dists::_HMMEmissions,
         initial_dist::Distributions.Categorical
     )
     n_states = _hmm_check_state_dims(
@@ -118,8 +118,10 @@ end
 # equal calling `logpdf`/`posterior_hidden_states` above.
 function _hmm_logpdf_and_posterior(hmm::DiscreteTimeDiscreteStatesHMM, y::Real)
     p = _hmm_propagate_dt(hmm.transition_matrix, hmm.initial_dist.p)
-    s = sum(p)
-    dists = hmm.emission_dists
+    return _hmm_dt_logpdf_and_posterior(p, sum(p), hmm.emission_dists, y)
+end
+
+function _hmm_dt_logpdf_and_posterior(p, s, dists, y)
     pt = _hmm_probs_tuple(p, dists)
     lw = map((pi, d) -> _hmm_log(pi / s) + _outcome_logpdf(d, y), pt, dists)
     lp = _hmm_logsumexp(lw)

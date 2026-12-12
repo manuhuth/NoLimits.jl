@@ -3,6 +3,7 @@ using NoLimits
 using ComponentArrays
 using Distributions
 import DataFrames
+using ForwardDiff
 
 struct FakeSol end
 
@@ -638,4 +639,102 @@ end
             end
         )
     )
+end
+
+@testset "Formulas hoist row-invariant nodes" begin
+    # `+ 0.0 * z` makes the reference nodes row-dependent without changing their values
+    model = @Model begin
+        @covariates begin
+            t = Covariate()
+            z = Covariate()
+        end
+        @fixedEffects begin
+            pa = RealNumber(0.3)
+            pb = RealNumber(-0.2)
+        end
+        @formulas begin
+            p1 = 1 / (1 + exp(-pa))
+            p2 = 1 / (1 + exp(-pb))
+            P = [1 - p1 p1; p2 1 - p2]
+            q = p1 + z
+            y ~ DiscreteTimeDiscreteStatesHMM(
+                P, (Categorical([0.9, 0.1]), Categorical([0.2, 0.8])), Categorical([0.5, 0.5])
+            )
+            w ~ Normal(q, 1.0)
+        end
+    end
+    model_ref = @Model begin
+        @covariates begin
+            t = Covariate()
+            z = Covariate()
+        end
+        @fixedEffects begin
+            pa = RealNumber(0.3)
+            pb = RealNumber(-0.2)
+        end
+        @formulas begin
+            p1 = 1 / (1 + exp(-pa)) + 0.0 * z
+            p2 = 1 / (1 + exp(-pb)) + 0.0 * z
+            P = [1 - p1 p1; p2 1 - p2]
+            q = p1 + z
+            y ~ DiscreteTimeDiscreteStatesHMM(
+                P, (Categorical([0.9, 0.1]), Categorical([0.2, 0.8])), Categorical([0.5, 0.5])
+            )
+            w ~ Normal(q, 1.0)
+        end
+    end
+    @test model.formulas.hoisted_names == [:p1, :p2, :P, :y]
+    @test isempty(model_ref.formulas.hoisted_names)
+
+    θ = get_θ0_untransformed(model.fixed.fixed)
+    pre = NoLimits.calculate_prede(model, θ, ComponentArray(), NamedTuple())
+    @test keys(pre.__hoisted) == (:p1, :p2, :P, :y)
+    # the hoisted outcome distribution is one shared object (identity) on every row
+    o1 = model.formulas.obs(
+        (; fixed_effects = θ, random_effects = ComponentArray(), prede = pre, helpers = NamedTuple(), model_funs = NamedTuple()),
+        NamedTuple(), NamedTuple(), (t = 0.0, z = 0.1)
+    )
+    o2 = model.formulas.obs(
+        (; fixed_effects = θ, random_effects = ComponentArray(), prede = pre, helpers = NamedTuple(), model_funs = NamedTuple()),
+        NamedTuple(), NamedTuple(), (t = 1.0, z = 0.7)
+    )
+    @test o1.y === o2.y === pre.__hoisted.y
+    @test keys(o1) == (:y, :w)
+    @test o1.w !== o2.w
+    @test isempty(keys(NoLimits.calculate_prede(model_ref, θ, ComponentArray(), NamedTuple())))
+
+    # hoisted values equal the per-row evaluation (also with a context without hoisted values)
+    ctx = (;
+        fixed_effects = θ, random_effects = ComponentArray(), prede = pre,
+        helpers = NamedTuple(), model_funs = NamedTuple(),
+    )
+    ctx0 = merge(ctx, (; prede = NamedTuple()))
+    vary = (t = 1.0, z = 0.5)
+    a_h = model.formulas.all(ctx, NamedTuple(), NamedTuple(), vary)
+    a_0 = model.formulas.all(ctx0, NamedTuple(), NamedTuple(), vary)
+    a_r = model_ref.formulas.all(ctx0, NamedTuple(), NamedTuple(), vary)
+    @test a_h.P == a_0.P == a_r.P
+    @test a_h.q == a_0.q == a_r.q
+    @test keys(a_h) == keys(a_0) == keys(a_r) == (:p1, :p2, :P, :q, :y, :w)
+    @test a_h.y.transition_matrix == a_r.y.transition_matrix
+    @test a_h.w == a_r.w
+
+    df = DataFrames.DataFrame(
+        ID = [1, 1, 1, 2, 2],
+        t = [0.0, 1.0, 2.0, 0.0, 1.0],
+        z = [0.1, 0.4, -0.3, 0.2, 0.9],
+        y = Union{Missing, Int}[2, missing, 1, 1, 2],
+        w = [0.3, 0.1, 0.5, -0.2, 1.0],
+    )
+    dm = DataModel(model, df; primary_id = :ID, time_col = :t)
+    dm_ref = DataModel(model_ref, df; primary_id = :ID, time_col = :t)
+    ll = NoLimits.loglikelihood(dm, θ, ComponentArray())
+    @test isfinite(ll)
+    @test ll == NoLimits.loglikelihood(dm_ref, θ, ComponentArray())
+
+    θ0 = collect(θ)
+    f(m) = x -> NoLimits.loglikelihood(m, ComponentArray(x, getaxes(θ)), ComponentArray())
+    g = ForwardDiff.gradient(f(dm), θ0)
+    @test all(isfinite, g)
+    @test isapprox(g, ForwardDiff.gradient(f(dm_ref), θ0); rtol = 1.0e-12)
 end

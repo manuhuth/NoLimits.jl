@@ -219,16 +219,19 @@ end
 """
     FormulasBundle{F, A, O}
 
-Internal wrapper grouping the compiled [`Formulas`](@ref) struct with its two
+Internal wrapper grouping the compiled [`Formulas`](@ref) struct (and its optional
+once-per-individual `hoist` function for row-invariant nodes) with its two
 runtime-generated evaluation functions (`all` and `obs`) and the lists of DE states
 and signals that the formulas require.
 """
-struct FormulasBundle{F, A, O}
+struct FormulasBundle{F, A, O, H}
     formulas::F
     all::A
     obs::O
     required_states::Vector{Symbol}
     required_signals::Vector{Symbol}
+    hoist::H
+    hoisted_names::Vector{Symbol}
 end
 
 """
@@ -635,7 +638,14 @@ function calculate_prede(
     builder = _get_prede_builder_or_default(m)
     model_funs = get_model_funs(m)
     helpers = get_helper_funs(m)
-    return builder(θ, η, const_covariates_i, model_funs, helpers)
+    pre = builder(θ, η, const_covariates_i, model_funs, helpers)
+    return _prede_with_hoisted(m.formulas.hoist, pre, θ, η, const_covariates_i, model_funs, helpers)
+end
+
+# Row-invariant @formulas nodes ride along as `pre.__hoisted` (see `_formulas_hoistable`).
+_prede_with_hoisted(::Nothing, pre, θ, η, cc, model_funs, helpers) = pre
+@inline function _prede_with_hoisted(hoist, pre, θ, η, cc, model_funs, helpers)
+    return merge(pre, (; __hoisted = hoist(θ, η, pre, cc, model_funs, helpers)))
 end
 
 """
@@ -902,6 +912,8 @@ macro Model(block)
     form_obs_var = gensym(:form_obs)
     req_states_var = gensym(:req_states)
     req_signals_var = gensym(:req_signals)
+    hoist_var = gensym(:hoist)
+    hoisted_names_var = gensym(:hoisted_names)
     formulas_bundle_var = gensym(:formulas_bundle)
     source_var = gensym(:source)
 
@@ -1007,7 +1019,7 @@ macro Model(block)
 
         local (
             $(form_all_var), $(form_obs_var), $(req_states_var),
-            $(req_signals_var),
+            $(req_signals_var), $(hoist_var), $(hoisted_names_var),
         ) = get_formulas_builders(
             $(formulas_var);
             fixed_names = $(fixed_names_var),
@@ -1026,7 +1038,7 @@ macro Model(block)
 
         local $(formulas_bundle_var) = FormulasBundle(
             $(formulas_var), $(form_all_var), $(form_obs_var),
-            $(req_states_var), $(req_signals_var)
+            $(req_states_var), $(req_signals_var), $(hoist_var), $(hoisted_names_var)
         )
         local $(source_var) = (
             helpers = $(QuoteNode(helpers_expr)),

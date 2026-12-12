@@ -381,7 +381,7 @@ Implements the `Distributions.jl` interface.
 """
 struct ContinuousTimeDiscreteStatesHMM{
         M <: AbstractMatrix{<:Real},
-        E <: Tuple,
+        E <: _HMMEmissions,
         D <: Distributions.Categorical,
         T <: Real,
         S <: ValueSupport,
@@ -399,7 +399,7 @@ end
 function ContinuousTimeDiscreteStatesHMM(
         n_states::Int,
         transition_matrix::AbstractMatrix{<:Real},
-        emission_dists::Tuple,
+        emission_dists::_HMMEmissions,
         initial_dist::Distributions.Categorical,
         Δt::Real,
         propagation_mode::Symbol
@@ -412,7 +412,7 @@ end
 
 function ContinuousTimeDiscreteStatesHMM(
         transition_matrix::AbstractMatrix{<:Real},
-        emission_dists::Tuple,
+        emission_dists::_HMMEmissions,
         initial_dist::Distributions.Categorical,
         Δt::Real;
         propagation_mode::Symbol = :auto
