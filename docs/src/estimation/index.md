@@ -35,7 +35,7 @@ underneath gives the trade-offs behind each answer.
 1. **Does the model have random effects?** No: `MLE`, `MAP`, `VI`, or `MCMC`. Yes: continue - `MCMC` handles both cases, the others below do not.
 2. **Do you want a posterior or a point estimate?** A posterior: `MCMC`. A point estimate: continue.
 3. **Is the model strongly nonlinear in the random effects?** No, or only mildly: `Laplace`
-   (or `FOCEI`). Yes: `SAEM`, `MCEM`, or `GHQuadrature`, which do not linearize around the mode.
+   (or `FOCEI`). Yes: `SAEM`, `MCEM`, or `GHQuadrature`, which do not rely on a second-order expansion at the mode (`GHQuadrature` centers its nodes at the mode and adds nodes around it).
 4. **Is the model expensive to evaluate (ODE solves, neural components)?** Then warm-start
    whatever you picked with [`pooled_init`](pooled.md) and keep the number of random effects
    small; `GHQuadrature` cost grows quickly with the number of random effects.
@@ -44,7 +44,7 @@ underneath gives the trade-offs behind each answer.
 | --- | --- | --- | --- | --- | --- |
 | [`Laplace`](laplace.md) | required | not used | second-order approximation at the empirical Bayes mode | low | point estimates, EB modes, Wald UQ |
 | [`FOCEI`](focei.md) | required | not used | same approximation with Fisher-information curvature | low | as `Laplace`, cheaper per iteration |
-| [`GHQuadrature`](ghquadrature.md) | required | not used | numerical quadrature; accuracy set by the number of nodes | medium, grows fast with the number of random effects | point estimates with controllable integration error |
+| [`GHQuadrature`](ghquadrature.md) | required | not used | adaptive sparse-grid Gauss-Hermite quadrature, nodes centered at the empirical Bayes mode; accuracy set by the number of nodes | medium, grows fast with the number of random effects | point estimates with controllable integration error |
 | [`SAEM`](saem.md) | required | not used | Monte Carlo with stochastic approximation | medium | point estimates, sampled random effects |
 | [`MCEM`](mcem.md) | required | not used | Monte Carlo, no curvature assumption | high | point estimates, sampled random effects |
 | [`VEM`](vem.md) | required | not used | Gaussian variational lower bound, optionally refined by importance sampling | low to medium, scales to many parameters | point estimates, variational posteriors of the random effects |
