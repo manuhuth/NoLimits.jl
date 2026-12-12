@@ -241,6 +241,60 @@ function _rewrite_filtered_generators(ex::Expr)
     return Expr(ex.head, args...)
 end
 
+# RuntimeGeneratedFunctions compile a comprehension body to an opaque closure whose result
+# is inferred as Any, so every call on the resulting vector dispatches at run time. A
+# one-clause comprehension over a literal range (a:b or a:s:b) is lowered to a loop
+# instead; the element type is the first value's, widened like collect does. An empty
+# range gives Any[] (collect would infer the element type).
+_nl_is_range_expr(ex) = ex isa Expr && ex.head == :call && ex.args[1] == :(:) && length(ex.args) in (3, 4)
+
+_lower_range_comprehensions(ex) = ex
+function _lower_range_comprehensions(ex::Expr)
+    ex.head == :quote && return ex
+    args = map(_lower_range_comprehensions, ex.args)
+    if ex.head == :comprehension && length(args) == 1
+        g = args[1]
+        if g isa Expr && g.head == :generator && length(g.args) == 2 &&
+                g.args[2] isa Expr && g.args[2].head == :(=) && g.args[2].args[1] isa Symbol &&
+                _nl_is_range_expr(g.args[2].args[2])
+            body, var, iter = g.args[1], g.args[2].args[1], g.args[2].args[2]
+            it, out, i, v = gensym(:it), gensym(:out), gensym(:i), gensym(:v)
+            widen = GlobalRef(@__MODULE__, :_nl_widen_setindex)
+            return quote
+                let $it = $iter
+                    if Base.isempty($it)
+                        Any[]
+                    else
+                        local $out
+                        $i = 0
+                        for $var in $it
+                            $i += 1
+                            $v = $body
+                            if $i == 1
+                                $out = Base.Vector{Base.typeof($v)}(undef, Base.length($it))
+                                $out[1] = $v
+                            elseif $v isa Base.eltype($out)
+                                $out[$i] = $v
+                            else
+                                $out = $widen($out, $i, $v)
+                            end
+                        end
+                        $out
+                    end
+                end
+            end
+        end
+    end
+    return Expr(ex.head, args...)
+end
+
+function _nl_widen_setindex(out::Vector, i::Int, v)
+    new = Vector{Base.promote_typejoin(eltype(out), typeof(v))}(undef, length(out))
+    copyto!(new, 1, out, 1, i - 1)
+    new[i] = v
+    return new
+end
+
 # `x -> body`, or for a tuple target `it -> let x = it[1], y = it[2]; body end`: the opaque
 # closures RuntimeGeneratedFunctions builds lose destructuring arguments.
 function _nl_iteration_lambda(lhs, body)

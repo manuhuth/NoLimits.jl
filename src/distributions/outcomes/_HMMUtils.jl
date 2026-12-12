@@ -108,14 +108,15 @@ const _HMM_GENERATOR_ROW_RTOL = 1.0e-8
 
 function _hmm_check_transition_matrix(M::AbstractMatrix, label = "transition_matrix")
     n = size(M, 1)
+    # checks run on primal values: Dual partials would multiply their cost
     @inbounds for i in 1:n
-        s = zero(eltype(M))
+        s = zero(_primal(zero(eltype(M))))
         for j in 1:n
-            m = M[i, j]
+            m = _primal(M[i, j])
             # DomainError: an infeasible trial point scores -Inf instead of aborting a fit
             isfinite(m) ||
                 throw(DomainError(m, "$(label)[$(i), $(j)] is $(m); transition probabilities must be finite."))
-            _primal(m) >= 0 ||
+            m >= 0 ||
                 throw(DomainError(m, "$(label)[$(i), $(j)] is $(m); transition probabilities must be nonnegative."))
             s += m
         end
@@ -125,18 +126,30 @@ function _hmm_check_transition_matrix(M::AbstractMatrix, label = "transition_mat
     return nothing
 end
 
+# Formulas rebuild an HMM on every row around the same (hoisted) matrix object, so the
+# last validated object is remembered and not checked again.
+# ponytail: one-entry identity memo per check; per-task memos if threads keep evicting.
+const _HMM_LAST_TRANSITION = Ref{Any}(nothing)
+const _HMM_LAST_GENERATOR = Ref{Any}(nothing)
+@inline function _hmm_check_once(check::F, last::Base.RefValue{Any}, M) where {F}
+    last[] === M && return nothing
+    check(M)
+    last[] = M
+    return nothing
+end
+
 function _hmm_check_generator_matrix(Q::AbstractMatrix, label = "transition_matrix")
     n = size(Q, 1)
     @inbounds for i in 1:n
-        s = zero(eltype(Q))
-        scale = zero(eltype(Q))
+        s = zero(_primal(zero(eltype(Q))))
+        scale = s
         for j in 1:n
-            q = Q[i, j]
+            q = _primal(Q[i, j])
             # non-finite rates come from overflowing parameters: a numeric (infeasible) point
             isfinite(q) || throw(
                 DomainError(q, "$(label)[$(i), $(j)] is $(q); generator entries must be finite.")
             )
-            i == j || _primal(q) >= 0 ||
+            i == j || q >= 0 ||
                 throw(DomainError(q, "$(label)[$(i), $(j)] is $(q); off-diagonal generator rates must be nonnegative."))
             s += q
             scale = max(scale, abs(q))

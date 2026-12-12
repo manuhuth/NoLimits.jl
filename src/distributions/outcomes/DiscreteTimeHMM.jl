@@ -60,7 +60,7 @@ function DiscreteTimeDiscreteStatesHMM(
     n_states = _hmm_check_state_dims(
         transition_matrix, length(emission_dists), length(initial_dist.p)
     )
-    _hmm_check_transition_matrix(transition_matrix)
+    _hmm_check_once(_hmm_check_transition_matrix, _HMM_LAST_TRANSITION, transition_matrix)
     return DiscreteTimeDiscreteStatesHMM(
         n_states, transition_matrix, emission_dists, initial_dist
     )

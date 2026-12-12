@@ -795,3 +795,14 @@ end
     @test isfinite(ll)
     @test ll == NoLimits.loglikelihood(dm_ref, θ, ComponentArray())
 end
+
+@testset "range comprehensions are lowered to typed loops" begin
+    low(ex) = Core.eval(@__MODULE__, NoLimits._lower_range_comprehensions(ex))
+    v = low(:([2.0k for k in 1:3]))
+    @test v == [2.0, 4.0, 6.0] && v isa Vector{Float64}
+    w = low(:([k == 2 ? 1.5 : k for k in 1:3]))
+    @test w == [1, 1.5, 3] && eltype(w) == eltype([k == 2 ? 1.5 : k for k in 1:3])
+    @test low(:([[i + j for j in 1:2] for i in 0:2:2])) == [[1, 2], [3, 4]]
+    @test low(:([k for k in 1:0])) == Any[]
+    @test low(:([k for k in [5, 6]])) == [5, 6]   # not a literal range: left as written
+end

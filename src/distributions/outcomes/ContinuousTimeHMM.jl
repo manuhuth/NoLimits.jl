@@ -426,7 +426,7 @@ function ContinuousTimeDiscreteStatesHMM(
         error("Δt must be finite for a continuous-time Markov model; got $(Δt). Check the time column for NaN or Inf values.")
     Δt >= 0 ||
         error("Δt must be nonnegative for a continuous-time Markov model; got $(Δt). Check that observation times are sorted within each individual.")
-    _hmm_check_generator_matrix(transition_matrix)
+    _hmm_check_once(_hmm_check_generator_matrix, _HMM_LAST_GENERATOR, transition_matrix)
     return ContinuousTimeDiscreteStatesHMM(
         n_states, transition_matrix, emission_dists, initial_dist, Δt, propagation_mode
     )
