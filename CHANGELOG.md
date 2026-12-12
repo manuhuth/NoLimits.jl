@@ -68,13 +68,21 @@ This release changes the plotting API without deprecation paths:
     of emission distributions besides a tuple; a vector keeps compilation short for many
     states.
   - ForwardDiff gradients and Hessians of the HMM likelihood use a hand-written reverse
-    pass of the forward filter for univariate HMM outcomes. Its value-level work is
+    pass of the forward filter for univariate and multivariate HMM outcomes (one HMM
+    outcome per model). Its value-level work is
     shared across ForwardDiff chunks, and emissions that are equal on every row are
     differentiated in their own parameters. Results equal the previous ones up to
     rounding.
   - `@formulas` nodes and subexpressions that do not depend on the row (fixed effects,
     random effects, constant covariates) are evaluated once per individual instead of on
     every row.
+  - Transition and generator matrices are validated on their values, once per matrix
+    object, instead of on every row with all derivative parts.
+  - Comprehensions over a literal range in `@formulas` (`[f(k) for k in 1:K]`) compile to
+    a typed loop; before, their result was untyped and every use of it was dispatched at
+    run time. An empty range now gives `Any[]`.
+  - `pooled_init` accepts an `SAEM` instance as pre-fit. For HMM outcomes the closed-form
+    SAEM is fast, and `Laplace` started from it converges in far fewer iterations.
   - SAEM detects closed-form Baum–Welch M-steps for `DiscreteTransitionMatrix`
     transition matrices and for Normal (mean, also with an additive random-effect offset,
     and SD) and Poisson emission parameters of discrete-time HMM outcomes.

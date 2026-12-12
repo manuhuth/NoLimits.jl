@@ -6134,13 +6134,16 @@ end
 # ponytail: one HMM column only; several HMM columns take the generic path.
 const _HMM_DT_ADJOINT = Ref(true)
 
+const _AdjDTHMM = Union{DiscreteTimeDiscreteStatesHMM, MVDiscreteTimeDiscreteStatesHMM}
+const _AdjCTHMM = Union{ContinuousTimeDiscreteStatesHMM, MVContinuousTimeDiscreteStatesHMM}
+const _MVHMM = Union{MVDiscreteTimeDiscreteStatesHMM, MVContinuousTimeDiscreteStatesHMM}
+
 function _single_dt_hmm_col(obs, obs_series::NamedTuple{C}) where {C}
     found = nothing
     for col in C
         d = getproperty(obs, col)
         _is_hmm_dist(d) || continue
-        (found === nothing && (d isa DiscreteTimeDiscreteStatesHMM || d isa ContinuousTimeDiscreteStatesHMM)) ||
-            return nothing
+        (found === nothing && d isa Union{_AdjDTHMM, _AdjCTHMM}) || return nothing
         found = col
     end
     return found === nothing ? nothing : Val(found)
@@ -6178,7 +6181,7 @@ end
 function _ll_rows_hmm_adjoint_col(
         obs_f::F, ctx::C, sol_acc::SA, const_cov::CC, obs_series::OS,
         vrows::Vector{V}, i_start::Int, ::Val{col}, d1::D, ::Type{T}
-    ) where {F, C, SA, CC, OS, V, col, D <: ContinuousTimeDiscreteStatesHMM, T}
+    ) where {F, C, SA, CC, OS, V, col, D <: _AdjCTHMM, T}
     # Shared generator object and data-valued Δt (the hoisted case); otherwise generic.
     d1.Δt isa ForwardDiff.Dual && return nothing
     Q = d1.transition_matrix
@@ -6197,7 +6200,7 @@ function _ll_rows_hmm_adjoint_col(
         isfinite(ll) || return T(-Inf)
         d = getproperty(obs, col)
         (
-            d isa ContinuousTimeDiscreteStatesHMM && d.transition_matrix === Q &&
+            d isa _AdjCTHMM && d.transition_matrix === Q &&
                 d.Δt isa Real && !(d.Δt isa ForwardDiff.Dual) &&
                 d.propagation_mode === d1.propagation_mode && d.emission_dists isa typeof(ems1)
         ) || return nothing
@@ -6206,7 +6209,7 @@ function _ll_rows_hmm_adjoint_col(
         Ems[t] = d.emission_dists
         observed[t] = ys[i] !== missing
     end
-    em = _hmm_collect_emissions(Ems, ems1, observed, ys, rows, K, T)
+    em = _hmm_collect_emissions(Ems, ems1, observed, ys, rows, K, T, d1)
     em === nothing && return T(-Inf)
     Ev, Ed, shared = em
     res = try
@@ -6257,14 +6260,14 @@ function _ll_rows_hmm_adjoint_col(
         isfinite(ll) || return T(-Inf)
         d = getproperty(obs, col)
         (
-            d isa DiscreteTimeDiscreteStatesHMM && d.transition_matrix isa M &&
+            d isa _AdjDTHMM && d.transition_matrix isa M &&
                 d.emission_dists isa typeof(ems1)
         ) || return nothing
         Ps[t] = d.transition_matrix
         Ems[t] = d.emission_dists
         observed[t] = ys[i] !== missing
     end
-    em = _hmm_collect_emissions(Ems, ems1, observed, ys, rows, K, T)
+    em = _hmm_collect_emissions(Ems, ems1, observed, ys, rows, K, T, d1)
     em === nothing && return T(-Inf)
     Ev, Ed, shared = em
     group, reps = _hmm_adj_groups(Ps)
@@ -6272,10 +6275,16 @@ function _ll_rows_hmm_adjoint_col(
     return ll + _hmm_dt_assemble(res, d1, Ps, reps, ems1, shared, Ed, ys, rows, observed, T)
 end
 
+# Multivariate HMMs: per-state emission log-density over the components of a row.
+_hmm_state_obs(::Any, y) = y
+_hmm_state_obs(d1::_MVHMM, y) = (_mv_check_obs_length(d1, y); _mv_prepare_row(y))
+_hmm_state_logpdf(::Any, d, y) = _outcome_logpdf(d, y)
+_hmm_state_logpdf(::_MVHMM, d, row) = _mv_emission_logpdf(d, row)
+
 # Emission logpdf values (K × n). When every row carries the same emission object
 # (hoisted) the partials are later contracted in parameter space (shared = true);
 # otherwise the Dual logpdfs are kept in Ed.
-function _hmm_collect_emissions(Ems::Vector, ems1, observed, ys, rows, K::Int, ::Type{T}) where {T}
+function _hmm_collect_emissions(Ems::Vector, ems1, observed, ys, rows, K::Int, ::Type{T}, d1) where {T}
     n = length(rows)
     stripped = map(d -> _hmm_em_strip(d, T), ems1)
     shared = all(!isnothing, stripped) && all(e -> e === ems1, Ems)
@@ -6285,12 +6294,12 @@ function _hmm_collect_emissions(Ems::Vector, ems1, observed, ys, rows, K::Int, :
     try
         for (t, i) in enumerate(rows)
             observed[t] || continue
-            y = ys[i]
+            y = _hmm_state_obs(d1, ys[i])
             for k in 1:K
                 if shared
                     Ev[k, t] = convert(Vt, _outcome_logpdf(stripped[k], y))
                 else
-                    e = convert(T, _outcome_logpdf(Ems[t][k], y))
+                    e = convert(T, _hmm_state_logpdf(d1, Ems[t][k], y))
                     Ed[k, t] = e
                     Ev[k, t] = ForwardDiff.value(e)
                 end
