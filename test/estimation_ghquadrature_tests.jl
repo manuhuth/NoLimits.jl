@@ -782,6 +782,36 @@ end
         end
     end
 
+    # ── A center off the mode (loose inner solve) still carries db*/dθ ────────
+    @testset "ForwardDiff gradient with a non-stationary center" begin
+        rng = Xoshiro(2)
+        bt = 0.84 .* randn(rng, 8)
+        dfp = DataFrame(ID = repeat(1:8, inner = 4), t = repeat(0.0:3.0, 8))
+        dfp.y = [rand(rng, Poisson(exp(0.5 + bt[i]))) for i in dfp.ID]
+        dmp = DataModel(fx_pois_model(), dfp; primary_id = :ID, time_col = :t)
+        fe = dmp.model.fixed.fixed
+        θt0 = NoLimits.get_transform(fe)(NoLimits.get_θ0_untransformed(fe))
+        _, infos, cc = NoLimits._build_re_batch_infos(dmp, NamedTuple())
+        llc = NoLimits.build_ll_cache(dmp; force_saveat = true)
+        θre(v) = NoLimits._symmetrize_psd_params(
+            NoLimits.get_inverse_transform(fe)(ComponentArray(v, getaxes(θt0))), fe
+        )
+        v0 = collect(θt0)
+        tight = [NoLimits._ghq_bstar_batch(dmp, info, θre(v0), cc, llc) for info in infos]
+        loose = [b .+ 1.0e-3 for b in tight]   # the mode of a loose inner solve
+        obj(v, bs) = -sum(
+            NoLimits._ghq_batch_ll(dmp, info, θre(v), cc, llc, 2, bs[k]) for (k, info) in enumerate(infos)
+        )
+        g_tight = ForwardDiff.gradient(v -> obj(v, tight), v0)
+        g_loose = ForwardDiff.gradient(v -> obj(v, loose), v0)
+        # the center was held fixed before: 0.57 off
+        @test maximum(abs, g_loose - g_tight) < 1.0e-2
+        # the Dual rule keeps the Float64 center
+        f = v -> obj(v, loose)
+        T = typeof(ForwardDiff.Tag(f, Float64))
+        @test ForwardDiff.value(f(ForwardDiff.Dual{T}.(v0, (1.0, 0.0)))) == f(v0)
+    end
+
     # ── Alternative outer optimizers ─────────────────────────────────────────
     @testset "BFGS outer optimizer" begin
         res = fit_model(
@@ -792,6 +822,28 @@ end
                 optim_kwargs = (maxiters = 2,)
             )
         )
+    end
+
+    # ── laplace_start: the quadrature fit starts from the Laplace estimate ─────
+    @testset "laplace_start" begin
+        @test !haskey(get_notes(res_l1), :laplace_start)   # level 1 is Laplace
+        @test !haskey(get_notes(res_l2), :laplace_start)   # opt-in
+        m0 = GHQuadrature(level = 2)
+        m1 = GHQuadrature(level = 2, laplace_start = true)
+        θL, _ = NoLimits._ghq_laplace_start(dm, m1, (), nothing, NamedTuple())
+        r0 = fit_model(dm, m0; theta_0_untransformed = θL)
+        r1 = fit_model(dm, m1)
+        n = get_notes(r1).laplace_start
+        @test n.used && isfinite(n.laplace_objective) && n.laplace_iterations >= 0
+        @test !haskey(get_notes(r0), :laplace_start)
+        # the same fit as the old path started at the Laplace estimate
+        @test get_objective(r1) ≈ get_objective(r0) rtol = 1.0e-10
+        @test get_objective(r1) <= get_objective(fit_model(dm, m0)) + 1.0e-6
+        # a Laplace stage that throws (here the callback, at its first call) is skipped
+        calls = Ref(0)
+        cb = (state, args...) -> (calls[] += 1; calls[] == 1 && error("first call"); false)
+        n2 = get_notes(fit_model(dm, GHQuadrature(level = 2, laplace_start = true, optim_kwargs = (; callback = cb, maxiters = 2)))).laplace_start
+        @test !n2.used && isnan(n2.laplace_objective) && n2.laplace_iterations === missing
     end
 
     @testset "NelderMead outer optimizer" begin
@@ -825,6 +877,33 @@ end
             constants = (a = 1.0,)
         )
         params = NoLimits.get_params(res; scale = :untransformed)
+    end
+
+    # ── level = :auto: the tensor grid of the L-point rules while it has ≤ 2000 nodes ──
+    @testset ":auto uses the tensor grid when it is small" begin
+        # in one dimension the Smolyak level L is the L-point rule
+        for L in 1:7
+            @test NoLimits.get_sparse_grid(1, L).nodes == NoLimits.get_anisotropic_grid([1], [L]).nodes
+        end
+        @test size(NoLimits._ghq_tensor_grid(nothing, 2, 3).nodes, 2) == 9
+        @test size(NoLimits._ghq_tensor_grid(nothing, 6, 3).nodes, 2) == 729
+        @test NoLimits._ghq_tensor_grid(nothing, 7, 3) === nothing   # 2187 nodes: Smolyak
+        # crossed ID and SITE, one ID per site: batches of two scalar random effects
+        dfm = DataFrame(
+            ID = [1, 1, 2, 2, 3, 3], SITE = [:A, :A, :B, :B, :C, :C],
+            t = [0.0, 1.0, 0.0, 1.0, 0.0, 1.0], y = [1.0, 1.1, 0.9, 1.0, 1.2, 1.1]
+        )
+        dmm = DataModel(fx_mg_model(), dfm; primary_id = :ID, time_col = :t)
+        _, infos, _ = NoLimits._build_re_batch_infos(dmm, NamedTuple())
+        m = NoLimits._ghq_resolve_auto_level(GHQuadrature(), dmm, infos)
+        @test m.level == NoLimits._GHQTensorLevel(3)
+        @test all(NoLimits._batch_grid_bound(dmm, info, m.level) == 9 for info in infos)
+        @test NoLimits._ghq_resolve_auto_level(GHQuadrature(), dm, NoLimits._build_re_batch_infos(dm, NamedTuple())[2]).level === 3
+        # the same fit as the explicit per-RE levels, whose grid is the same tensor grid here
+        ra = fit_model(dmm, GHQuadrature(optim_kwargs = (; maxiters = 3)))
+        rn = fit_model(dmm, GHQuadrature(level = (η_id = 3, η_site = 3), optim_kwargs = (; maxiters = 3)))
+        @test get_objective(ra) == get_objective(rn)
+        @test NoLimits.get_params(ra; scale = :untransformed) == NoLimits.get_params(rn; scale = :untransformed)
     end
 
     # ── level = :auto refines until successive rules agree to 1e-2 nats (#456) ──
@@ -872,11 +951,8 @@ end
     # ── AutoEnzyme is refused with a clear error, not an internal Enzyme failure ──
     @testset "AutoEnzyme adtype is refused at fit time" begin
         m = GHQuadrature(level = 1)
-        # positional constructor: the keyword one needs Enzyme loaded to normalize the adtype
-        m_enz = GHQuadrature(
-            m.level, m.optimizer, m.optim_kwargs, NoLimits.Optimization.AutoEnzyme(), m.inner,
-            m.multistart, m.lb, m.ub, m.ignore_model_bounds, m.precondition, m.update_schedule
-        )
+        # field copy: the keyword constructor needs Enzyme loaded to normalize the adtype
+        m_enz = NoLimits._with_fields(m, (; adtype = NoLimits.Optimization.AutoEnzyme()))
         @test_throws "does not support adtype = AutoEnzyme()" fit_model(dm, m_enz)
     end
 

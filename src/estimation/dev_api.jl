@@ -959,7 +959,8 @@ end
 function _ghq_marginal_population(
         dm::DataModel, θ::ComponentArray, kink_check::Bool;
         level = 3, constants_re::Union{NamedTuple, AbstractDict} = NamedTuple(),
-        ode_args::Tuple = (), ode_kwargs::Union{NamedTuple, AbstractDict} = NamedTuple()
+        ode_args::Tuple = (), ode_kwargs::Union{NamedTuple, AbstractDict} = NamedTuple(),
+        scale::NamedTuple = NamedTuple()
     )
     level = _dev_ghq_level(level)
     constants_re = _as_namedtuple(constants_re)
@@ -970,11 +971,14 @@ function _ghq_marginal_population(
         serialization = EnsembleSerial(), force_saveat = true
     )
     _, infos, cc = _build_re_chart_batch_infos(dm, constants_re)
-    return _ghq_marginal_sum(dm, infos, θ_re, cc, c, level, kink_check)
+    return _ghq_marginal_sum(dm, infos, θ_re, cc, c, level, kink_check; scale = scale)
 end
 
 # Σ_b w_b log p(y_b | θ) over the chart-layout batches `infos`, for the dm and ctx forms.
-function _ghq_marginal_sum(dm::DataModel, infos, θ_re::ComponentArray, cc, c, level, kink_check::Bool)
+function _ghq_marginal_sum(
+        dm::DataModel, infos, θ_re::ComponentArray, cc, c, level, kink_check::Bool;
+        scale::NamedTuple = NamedTuple()
+    )
     T = promote_type(Float64, eltype(θ_re))
     isempty(infos) && return convert(T, _dev_marginal_no_re(dm, θ_re, c))::T
     _ghq_validate_re_distributions(dm, "ghq_marginal", infos)
@@ -985,7 +989,7 @@ function _ghq_marginal_sum(dm::DataModel, infos, θ_re::ComponentArray, cc, c, l
     for bi in eachindex(infos)
         w = _batch_weight(dm, get_inds(infos[bi]))
         iszero(w) && continue
-        total += convert(T, w * _ghq_batch_ll(dm, infos[bi], θ_re, cc, c, level, bs[bi]; inner = inner, n_prior = n_prior))::T
+        total += convert(T, w * _ghq_batch_ll(dm, infos[bi], θ_re, cc, c, level, bs[bi]; inner = inner, n_prior = n_prior, scale = scale))::T
     end
     n_prior === nothing || _ghq_warn_prior_rule("ghq_marginal", n_prior[])
     return total

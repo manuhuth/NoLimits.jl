@@ -286,7 +286,7 @@ function _build_uq_obj_re(
                     dm, info,
                     _symmetrize_psd_params(θu, fe),
                     const_cache, ll_cache_local, method.level;
-                    inner = _ghq_inner_kwargs(method, dm)
+                    inner = _ghq_inner_kwargs(method, dm), scale = _ghq_scale_kwargs(method)
                 )
                 bll == -Inf && return Inf
                 total += _batch_weight(dm, get_inds(info)) * bll
