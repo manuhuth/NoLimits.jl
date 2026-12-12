@@ -1245,6 +1245,10 @@ This release changes the plotting API without deprecation paths:
   cap of 600 iterations with `converged = false`, without the stopping rule firing (#688).
 - The VEM page states that the optimum of the Gaussian evidence lower bound can depend on
   the start values and shows a `Multistart` fit (#681).
+- The GHQuadrature page states that for a `Distributions.Laplace` outcome in a batch with a
+  bounded-support random effect the objective is not continuous in the fixed effects and
+  converges only slowly in the level, so `Laplace`, `SAEM` or `MCEM` should be used (#669).
+  The start-of-fit warning for these batches says the same.
 
 ### Bug fixes
 

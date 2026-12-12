@@ -89,7 +89,8 @@ Laplace approximation; `Laplace()` computes it faster, so use `level ≥ 3` here
   batches that fell back to level 1 are stored in `get_notes(res).rule_check`. When the
   finer rule needs more than 2000 nodes per batch, the check is skipped with a warning.
   The ForwardDiff outer gradient differentiates the mode and curvature that place the
-  nodes (implicit function theorem), so it is the exact gradient of this objective.
+  nodes (implicit function theorem), so it is the exact gradient of this objective
+  wherever the objective is differentiable.
 - `optimizer`: outer Optimization.jl-compatible optimizer.  Defaults to LBFGS
   with backtracking line search. For mini-batching wrap the method in
   [`MiniBatch`](@ref).
@@ -996,7 +997,8 @@ function _ghq_warn_nonsmooth(dm::DataModel, batch_infos, θu, const_cache, ll_ca
         "random effect. The rule of such a batch is scaled by the exact Hessian in the " *
         "reference space of the random effects. At a mode on a kink of the log-density (an " *
         "observation with zero residual) that Hessian is one-sided, so the objective can jump " *
-        "between neighbouring parameter values. Use SAEM or MCEM for this model."
+        "between neighbouring parameter values, and its value converges only slowly as the " *
+        "level rises. Use Laplace, SAEM or MCEM for this model."
     return nothing
 end
 
