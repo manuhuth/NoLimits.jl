@@ -3659,7 +3659,8 @@ function _saem_hmm_bw_updates!(updates, θ, st, col)
         for i in axes(n, 1)
             r = sum(view(n, i, :))
             if r > ϵ
-                P_hat[i, :] .= max.(view(n, i, :) ./ r, ϵ)
+                # 1e-8, not eps: stick-breaking needs entries its ±20 logit can represent
+                P_hat[i, :] .= max.(view(n, i, :) ./ r, 1.0e-8)
                 P_hat[i, :] ./= sum(view(P_hat, i, :))
             else
                 P_hat[i, :] .= view(P, i, :)    # state never visited: keep its row
