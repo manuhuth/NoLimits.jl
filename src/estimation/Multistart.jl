@@ -646,7 +646,7 @@ function _ebe_screen_batch_score(
         dm::DataModel, θu::ComponentArray, ode_args::Tuple, ode_kwargs::NamedTuple, maxiters::Int
     )
     ebe = EBEOptions(;
-        optimizer = NewtonInner(; maxiters = maxiters, x_abstol = 1.0e-10),
+        optimizer = NewtonInner(; maxiters = maxiters, x_abstol = 1.0e-8),
         optim_kwargs = (; maxiters = maxiters)
     )
     return try

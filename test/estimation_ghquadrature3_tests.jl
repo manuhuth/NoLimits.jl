@@ -378,6 +378,84 @@ end
     end
 end
 
+# `scale_fallback`: with y ≫ a, log f of y ~ Normal(a exp(η), σ) is convex in η near 0, so -H
+# there is not definite. The fallback scales must be differentiated as built.
+const _GHQ_EXP_MODEL = @Model begin
+    @fixedEffects begin
+        a = RealNumber(1.0)
+        σ = RealNumber(0.1, scale = :log)
+        ω = RealNumber(1.0, scale = :log)
+    end
+    @covariates begin
+        t = Covariate()
+    end
+    @randomEffects begin
+        η = RandomEffect(Normal(0.0, ω); column = :ID)
+    end
+    @formulas begin
+        y ~ Normal(a * exp(η), σ)
+    end
+end
+
+@testset "GHQuadrature scale_fallback when -H is not definite" begin
+    dm = DataModel(
+        _GHQ_EXP_MODEL, DataFrame(ID = [1, 1], t = [1.0, 2.0], y = [10.0, 9.0]);
+        primary_id = :ID, time_col = :t
+    )
+    fe = NoLimits.get_fixed(NoLimits.get_model(dm))
+    _, infos, cc = NoLimits._build_re_batch_infos(dm, NamedTuple())
+    info = infos[1]
+    cache = NoLimits.build_ll_cache(dm; force_saveat = true)
+    θ0 = NoLimits.get_θ0_untransformed(fe)
+    θt0 = NoLimits.get_transform(fe)(θ0)
+    itr = NoLimits.get_inverse_transform(fe)
+    θu_of(x) = NoLimits._symmetrize_psd_params(itr(ComponentArray(x, getaxes(θt0))), fe)
+    x0 = collect(θt0)
+    b = [0.5]
+    F = NoLimits._LaplaceLogfBatch(dm, info, θ0, cc, cache)
+    @test only(ForwardDiff.hessian(F, b)) > 0
+    sc(; kw...) = NoLimits._ghq_scale_kwargs(GHQuadrature(; kw...))
+    @test sc() == NamedTuple()
+    @test_throws ArgumentError GHQuadrature(scale_fallback = :bogus)
+    val(x, s) = NoLimits._ghq_batch_ll(dm, info, θu_of(x), cc, cache, 3, b; scale = s)
+    # `:prior` is the prior-centered rule; `:jitter` with the default ladder reaches no definite
+    # matrix and scales by the prior covariance at b instead, which is a different rule.
+    @test val(x0, sc(scale_fallback = :prior)) == val(x0, NamedTuple())
+    @test isfinite(val(x0, sc(scale_fallback = :jitter)))
+    @test val(x0, sc(scale_fallback = :jitter)) != val(x0, NamedTuple())
+    cases = (
+        sc(scale_fallback = :jitter),                       # prior covariance
+        sc(scale_fallback = :jitter, jitter = 1.0),         # fixed jitter
+        sc(scale_fallback = :jitter, jitter_scale = 2.0),   # adaptive jitter, depends on θ
+        sc(scale_fallback = :gauss_newton),
+    )
+    for s in cases
+        g = ForwardDiff.gradient(x -> val(x, s), x0)
+        gfd = FiniteDifferences.grad(central_fdm(5, 1), x -> val(x, s), x0)[1]
+        @test isapprox(g, gfd; rtol = 1.0e-6)
+    end
+    Hs = ForwardDiff.hessian(x -> val(x, cases[4]), x0)
+    @test isapprox(Hs, Hs'; rtol = 1.0e-6, atol = 1.0e-8)
+
+    # At the mode -H is definite, so the fallback construction gives the default rule, and
+    # its lift of the mode (dx/dθ = (-H)⁻¹ ∂θ∇F) the default gradient.
+    function at_mode(x, kind)
+        θu = θu_of(x)
+        bs = NoLimits._ghq_bstar_batch(dm, info, NoLimits._laplace_floatize(θu), cc, cache)
+        prior = NoLimits.build_re_measure_from_batch(info, θu, cc, dm, cache)
+        m = NoLimits._ghq_fallback_measure(dm, info, θu, cc, cache, prior, bs, sc(scale_fallback = kind))
+        return NoLimits._ghq_measure_ll(dm, info, θu, m, NoLimits._ghq_grid(m, dm, info, 3), cc, cache, true)
+    end
+    vdef(x) = NoLimits._ghq_batch_ll(dm, info, θu_of(x), cc, cache, 3)
+    @test at_mode(x0, :jitter) ≈ vdef(x0) rtol = 1.0e-10
+    @test isapprox(
+        ForwardDiff.gradient(x -> at_mode(x, :jitter), x0), ForwardDiff.gradient(vdef, x0);
+        rtol = 1.0e-6
+    )
+    g = ForwardDiff.gradient(x -> at_mode(x, :gauss_newton), x0)
+    @test isapprox(g, FiniteDifferences.grad(central_fdm(5, 1), x -> at_mode(x, :gauss_newton), x0)[1]; rtol = 1.0e-6)
+end
+
 # #176: adaptive centering is skipped when a crossed batch is not purely Gaussian, and the
 # prior-centered Smolyak rule's signed weights used to turn the batch marginal negative at
 # level >= 2 - reported as an Inf objective for the whole fit.
@@ -673,6 +751,9 @@ end
     for y in ([-0.2, 0.1, -0.5], [0.9, 1.3, 1.1]), a in (0.3, 1.0)
         dm = DataModel(two, DataFrame(ID = "s1", t = ts, y = y); primary_id = :ID, time_col = :t)
         @test [NoLimits._ghq_auto_level(dm, d) for d in 1:5] == [5, 7, 5, 4, 3]
+        # :auto: the tensor grid of the 7-point rule, the 25-point rule on the Gamma coordinate
+        @test NoLimits._ghq_auto_batch_level(dm, only(NoLimits._build_re_batch_infos(dm, NamedTuple())[2])) ==
+            NoLimits._GHQTensorLevel(7)
         x0 = [a, 0.5, 0.5]
         f = x -> NoLimits.ghq_marginal(dm, ComponentArray(a = x[1], b = x[2], σ = x[3]); level = :auto)
         @test f(x0) ≈ exact(x0, y) atol = 0.01      # error before: 0.07 to 0.45

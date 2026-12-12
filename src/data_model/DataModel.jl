@@ -2394,13 +2394,8 @@ function get_closed_form_plan(dm::DataModel)
         # Closed forms are scalar-per-state; a vector-valued state (layout probed from
         # @initialDE) always takes the numerical path.
         p = _dm_has_vector_states(dm) ? _NO_CLOSED_FORM : _detect_closed_form(model)
-        # Fast scalar closed forms (measurably faster than numerical): whole-system
-        # diagonal, and the two-state sequential Bateman case (1-cmt oral).
-        fast = _cf_is_whole(p) && (p.mode === :diagonal || p.mode === :bateman)
         if mode === :auto
-            # Default: only the scalar-fast cases. General-linear/hybrid closed form is
-            # exact but (for small dense systems) not faster on the gradient — opt-in.
-            fast ? p : _NO_CLOSED_FORM
+            _cf_auto_eligible(p) ? p : _NO_CLOSED_FORM
         elseif mode === :all
             p            # opt-in: also general-linear and linear/nonlinear splits
         elseif mode === :diagonal
@@ -2414,8 +2409,8 @@ function get_closed_form_plan(dm::DataModel)
                 error(
                     "closed_form=:diagonal requires the whole ODE system to be diagonal, " *
                     "constant-coefficient linear with constant forcing, but this " *
-                    "@DifferentialEquation is not. Use closed_form=:auto (also covers the " *
-                    "Bateman 1-cmt-oral case), :all, or :off."
+                    "@DifferentialEquation is not. Use closed_form=:auto (also covers " *
+                    "whole two-state linear systems), :all, or :off."
                 )
         else
             error("closed_form must be :auto, :off, :all, or :diagonal; got $(repr(mode)).")

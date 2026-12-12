@@ -1478,7 +1478,7 @@ scaled by its diagonal, so it does not depend on the units of the random effects
 at most one unit long in those coordinates (block-arrow batches: a diagonal shift of `-H`).
 
 It is the default inner optimizer of `Laplace` and `GHQuadrature`
-(`NewtonInner(x_abstol = 1e-10)`); FOCEI defaults to its Gauss-Newton variant
+(`NewtonInner(x_abstol = 1e-8)`); FOCEI defaults to its Gauss-Newton variant
 (`curvature = FisherInformationCurvature(true)`). A stalled solve falls back to LBFGS
 (see `alpha_min` below), as does a solve that reaches `maxiters` unconverged. Pass `inner_optimizer = OptimizationOptimJL.LBFGS(linesearch =
 LineSearches.BackTracking(maxstep = 1.0))` for the previous default; a different optimizer
@@ -3643,7 +3643,7 @@ function Laplace(;
         hessian_options = nothing,
         cache_options = nothing,
         multistart_options = nothing,
-        inner_optimizer = NewtonInner(x_abstol = 1.0e-10),
+        inner_optimizer = NewtonInner(x_abstol = 1.0e-8),
         inner_kwargs = NamedTuple(),
         inner_adtype = Optimization.AutoForwardDiff(),
         inner_grad_tol = :auto,
@@ -4949,7 +4949,7 @@ function _fit_laplace_family(
         return isfinite(o) ? s_pc .* gr : fill(NaN, length(gr))
     end
     gap_noise = n_batches * Float64(inner_opts.grad_tol)^2
-    function cold_obj!(z, accepted = nothing)
+    function cold_obj!(z, accepted = nothing, warm = NaN)
         bsc = ebe_cache.bstar_cache
         tracked = [bsc.has_bstar[bi] ? copy(bsc.b_star[bi]) : nothing for bi in eachindex(bsc.b_star)]
         invalidate!()
@@ -4969,7 +4969,26 @@ function _fit_laplace_family(
             invalidate!()
             o = obj_only(z, nothing)
         end
-        return o
+        # #674: the fresh modes give a higher objective than the optimizer accepted; re-solve
+        # from the accepted iterate's modes and keep that objective where it is lower.
+        (accepted !== nothing && isfinite(warm) && isfinite(o) && o - warm > _warm_cold_tol(o, dm, gap_noise)) || return o
+        fresh, fresh_has = [copy(b) for b in bsc.b_star], copy(bsc.has_bstar)
+        for bi in eachindex(accepted)
+            bt = accepted[bi]
+            (bt === nothing || length(bt) != length(bsc.b_star[bi])) && continue
+            copyto!(bsc.b_star[bi], bt)
+        end
+        foreach(empty!, bsc.pred_θ)
+        invalidate!()
+        oa = obj_only(z, nothing)
+        isfinite(oa) && oa < o && !_ebe_grad_exceeds(
+            _ebe_grad_norms(ebe_cache, dm, batch_infos, θu, const_cache, ll_cache), inner_opts.grad_tol
+        ) && return oa
+        foreach(copyto!, bsc.b_star, fresh)
+        copyto!(bsc.has_bstar, fresh_has)
+        foreach(empty!, bsc.pred_θ)
+        invalidate!()
+        return obj_only(z, nothing)
     end
     function evaluate(sol, niter)
         local fitted, warm_obj, held, converged, reasons, accepted   # not the variables of the enclosing function
@@ -4999,7 +5018,7 @@ function _fit_laplace_family(
             reasons, "optimizer return code $(sol.retcode)" *
                 (_ls_stalled(sol) ? " (the line search found no step)" : "")
         )
-        return (; sol, niter, fitted, converged, warm_obj, held, reasons, accepted, final_obj = cold_obj!(sol.u, accepted))
+        return (; sol, niter, fitted, converged, warm_obj, held, reasons, accepted, final_obj = cold_obj!(sol.u, accepted, warm_obj))
     end
     stale(r) = ws === nothing && _stale_modes(r.warm_obj, r.final_obj, dm; noise = gap_noise)
     # Laplace (#639): the exact-Hessian objective falls without bound towards modes that
@@ -5021,7 +5040,7 @@ function _fit_laplace_family(
         return s, r.niter + _iters(s)
     end
     # the modes at the kept estimate again, and the objective at them
-    restore(r, niter) = merge(r, (; niter, final_obj = cold_obj!(r.sol.u, r.accepted)))
+    restore(r, niter) = merge(r, (; niter, final_obj = cold_obj!(r.sol.u, r.accepted, r.warm_obj)))
     (; sol, niter, fitted, converged, warm_obj, final_obj, held, reasons) =
         _stale_mode_rounds(evaluate, resolve, stale, restore, sol, niter, usable)
     _release_logs(held)

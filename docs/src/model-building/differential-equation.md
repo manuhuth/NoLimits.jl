@@ -248,7 +248,17 @@ Rules:
   (fixed effects, random effects, covariates, preDE variables) take precedence over a
   global of the same name.
 - Closed-form solutions (`closed_form` in `set_solver_config`) are used only for systems
-  of scalar states; a model with a vector state is always solved numerically.
+  of scalar states; a model with a vector state is always solved numerically. With the
+  default `closed_form = :auto`, a system whose right-hand sides are linear in the states
+  with constant coefficients and constant forcing is solved in closed form when it is
+  diagonal or has two states (for example one-compartment oral or two-compartment IV
+  models); doses, infusions and resets are applied between closed-form segments. Linear
+  systems with three or more states, time-varying coefficients or forcing (such as a
+  dynamic covariate) and models with crossing nodes are solved numerically;
+  `closed_form = :all` also solves linear systems with three or more states and the
+  linear part of a linear/nonlinear split in closed form, and `closed_form = :off`
+  always solves numerically. A closed-form solve ignores `alg`, `fallback_alg`,
+  `kwargs` and `ode_kwargs`.
 
 A transit-compartment chain with a fixed number of compartments:
 
@@ -277,6 +287,28 @@ written into the derivative in place, fused, without temporary vectors; slices o
 such as `x[2:end]` are views, not copies. Calls that build new vectors (`vcat`, `[...]`
 with more than 8 elements, functions returning vectors such as a neural network) still
 allocate. In `@formulas`, `x(t)` at an observation time is a view into the solution.
+
+## Solver Tolerances for Estimation
+
+NoLimits sets no ODE tolerances of its own: without `kwargs` in [`set_solver_config`](@ref), the
+solver defaults apply (for OrdinaryDiffEq `reltol = 1e-3`, `abstol = 1e-6`). Every evaluation of
+the objective solves the ODE for each individual, so the solver error enters the objective. For
+stiff or sensitive individuals, even `reltol = 1e-6` can change the contribution of an
+individual to the objective at the level of the Laplace approximation; `Laplace` and
+`GHQuadrature` fits can then end at different optima, and the starts of a multistart fit can
+disagree. For estimation with ODE models, `reltol = 1e-8` is recommended, set on the model or
+per fit (`ode_kwargs` overrides the model setting):
+
+```julia
+model = set_solver_config(model; kwargs = (; abstol = 1.0e-8, reltol = 1.0e-8))
+res = fit_model(dm, Laplace(); ode_kwargs = (; reltol = 1.0e-8))
+```
+
+A looser tolerance can still be used while exploring a model (see
+[Troubleshooting](../troubleshooting.md)). A linear system with two states can be solved exactly
+in closed form instead: `closed_form = :auto` already does this for a one-compartment oral model
+(depot to central), and `set_solver_config(model; closed_form = :all)` for any other linear
+two-state system (see [`ClosedFormPlan`](@ref)).
 
 ## DE Accessors for States and Signals
 

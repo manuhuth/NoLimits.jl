@@ -2117,7 +2117,7 @@ function _ebe_grad_norms(
         coords = ebe_cache.edge ? _edge_coords(dm, info, θu, b, ll_local) : nothing
         ebe_cache.edge && (g = _re_kink_project(g, dm, info, θu, b, ll_local))
         ebe_cache.edge && (g = _edge_hold_project(g, dm, info, θu, b, ll_local))
-        gn = _edge_projected_norm(g, coords)
+        gn = _edge_projected_norm(_ebe_grad_scaled(g, _ebe_mode_hess(ebe_cache, bi, b)), coords)
         # a mode on a kink of a Laplace outcome is judged on its active set, with the held
         # edges as further constraints (#510)
         if gn > 0
@@ -2131,6 +2131,20 @@ function _ebe_grad_norms(
         norms[bi] = isfinite(gn) ? Float64(gn) : Inf
     end
     return norms
+end
+
+# ∂log f/∂b_j over max(1, sqrt(-H_jj)), H the Hessian of log f at the mode (#682): a collapsed
+# random-effect scale has precision ~1e17, and its raw gradient is roundoff times that.
+function _ebe_grad_scaled(g, H)
+    (H isa AbstractMatrix{Float64} && size(H) == (length(g), length(g))) || return g
+    return [g[j] / (isfinite(H[j, j]) && H[j, j] < -1 ? sqrt(-H[j, j]) : 1.0) for j in eachindex(g)]
+end
+
+# The Hessian the inner solve or the log-determinant cached at exactly b, else nothing.
+function _ebe_mode_hess(ebe_cache, bi, b)
+    hc = ebe_cache.hess_cache
+    (hc === nothing || !hc.last_valid[bi]) && return nothing
+    return hc.last_b[bi] == b ? hc.last_H[bi] : nothing
 end
 
 # Warn (never error) when the modes a fit returns miss the EBE gradient tolerance. Skipped
@@ -3454,9 +3468,10 @@ function get_loglikelihood(
         _greedy_foreach(length(batch_infos), length(caches)) do bi, c
             w = _batch_weight(dm, get_inds(batch_infos[bi]))
             iszero(w) && return
-            lvl = level === :auto ? _ghq_auto_level(dm, batch_infos[bi]) : level
+            lvl = level === :auto ? _ghq_auto_batch_level(dm, batch_infos[bi]) : level
             parts[bi] = w * _ghq_batch_ll(
-                dm, batch_infos[bi], θu_re, const_cache, caches[c], lvl; inner = inner
+                dm, batch_infos[bi], θu_re, const_cache, caches[c], lvl; inner = inner,
+                scale = _ghq_scale_kwargs(get_method(res))
             )
         end
         any(==(-Inf), parts) && return -Inf
@@ -3525,7 +3540,7 @@ Empirical-Bayes mode-finder settings for `empirical_bayes`, `empirical_bayes_cov
 `grad_tol = :auto` resolves to `1e-4`, or `1e-2` for models with a differential equation.
 
 These are not the inner settings of `Laplace()` or `FOCEI()`, whose default inner optimizer
-is `NewtonInner(x_abstol = 1e-10)` (FOCEI with Fisher-information curvature), which stops at
+is `NewtonInner(x_abstol = 1e-8)` (FOCEI with Fisher-information curvature), which stops at
 its own gradient tolerance `g_abstol = 1e-8`. Modes from `EBEOptions()` can therefore differ
 slightly from the modes of a fit.
 """
@@ -3562,8 +3577,8 @@ The integration measure for AGHQ is
 
     b = b* + S * z,  z ~ N(0, I)
 
-where **b*** is the empirical-Bayes mode and **S = chol(-H)^{-1}** is derived from
-the Hessian H of log p(b | y, θ) at b*. The log-correction
+where **b*** is the empirical-Bayes mode and **S** is the lower Cholesky factor of
+(-H)⁻¹ (S S' = (-H)⁻¹), with H the Hessian of log p(b | y, θ) at b*. The log-correction
 
     logcorrection(z) = log p(b* + Sz | θ) + log|det(S)| + ½‖z‖² + ½d·log(2π)
 
@@ -3579,8 +3594,9 @@ Laplace, FOCEI, VEM, SAEM, MCEM, GHQuadrature.
 
 # Keyword Arguments
 - `level`: Smolyak accuracy level. The default `:auto` starts at the level of a
-  `GHQuadrature` fit (otherwise at the `GHQuadrature(level = :auto)` base level, 3, or 5
-  for bounded random effects of dimension up to 3) and refines it. With scalar random
+  `GHQuadrature` fit (otherwise at the `GHQuadrature(level = :auto)` base level `L`: 3, or
+  5, 7 or 4 for bounded random effects, see [`GHQuadrature`](@ref)) and refines it. It
+  uses Smolyak grids, also after a `level = :auto` fit whose batches used tensor grids. With scalar random
   effects it compares level L with 2L + 1, as the `GHQuadrature(level = :auto)` fit does,
   and returns the finer value once the two agree within 0.01 nats. With
   multi-dimensional batches, whose quadrature error alternates between odd and even
@@ -3893,6 +3909,7 @@ function _quadrature_auto_level(dm::DataModel, res::FitResult, kw; tol = 1.0e-2,
     _, batch_infos, _ = _build_re_chart_batch_infos(dm, cre)
     infos = [info for info in batch_infos if get_n_b(info) > 0]
     fit_lvl = get_result(res) isa GHQuadratureResult ? _ghq_fit_level(res) : :auto
+    fit_lvl isa _GHQTensorLevel && (fit_lvl = fit_lvl.level)
     lvl = fit_lvl isa Integer ? Int(fit_lvl) :
         maximum((_ghq_auto_level(dm, info) for info in infos); init = 3)
     scalar = maximum(get_n_b, infos; init = 0) <= 1

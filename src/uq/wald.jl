@@ -777,6 +777,13 @@ function _compute_uq_wald_no_re(
     )
 end
 
+# #683: fits stop the inner Newton solve at a step of 1e-8; differencing gradients would divide
+# that mode error by the FD step, so the Hessian's gradients solve to 1e-12.
+_wald_tight_inner(io::LaplaceInnerOptions) = io.optimizer isa NewtonInner && io.optimizer.x_abstol > 1.0e-12 ?
+    LaplaceInnerOptions(_with_x_abstol(io.optimizer, 1.0e-12), io.kwargs, io.adtype, io.grad_tol) : io
+_with_x_abstol(n::NewtonInner, x::Float64) =
+    NewtonInner(n.max_dim, n.maxiters, n.g_abstol, n.alpha_min, n.curvature, x, n.globalization)
+
 function _compute_uq_wald_re(
         res::FitResult;
         level::Float64,
@@ -953,7 +960,8 @@ function _compute_uq_wald_re(
                     dm, info,
                     _symmetrize_psd_params(θu, fe),
                     const_cache, ll_cache_local, approx_method.level;
-                    inner = _ghq_inner_kwargs(approx_method, dm)
+                    inner = _ghq_inner_kwargs(approx_method, dm),
+                    scale = _ghq_scale_kwargs(approx_method)
                 )
                 bll == -Inf && return Inf
                 total += _batch_weight(dm, get_inds(info)) * bll
@@ -981,11 +989,12 @@ function _compute_uq_wald_re(
     # Laplace/FOCEI: the objective re-solves the modes b* in Float64, so AD through it is
     # only the partial derivative at fixed b*; the Hessian differences the analytic
     # gradient (with the implicit db*/dθ term) instead.
+    inner_fd = approx_method isa GHQuadrature ? nothing : _wald_tight_inner(approx_method.inner)
     grad_active = approx_method isa GHQuadrature ? nothing : function (x_active)
             θu = _θu_from_active(x_active)
             obj, g, _ = _laplace_objective_and_grad(
                 dm, batch_infos, θu, const_cache, ll_cache, ebe_cache;
-                inner = approx_method.inner,
+                inner = inner_fd,
                 hessian = approx_method.hessian,
                 cache_opts = cache_opts,
                 multistart = approx_method.multistart,
@@ -1073,7 +1082,8 @@ function _compute_uq_wald_re(
                         dm, info_single[1],
                         _symmetrize_psd_params(θu, fe),
                         const_cache, ll_cache_local, approx_method.level;
-                        inner = _ghq_inner_kwargs(approx_method, dm)
+                        inner = _ghq_inner_kwargs(approx_method, dm),
+                        scale = _ghq_scale_kwargs(approx_method)
                     )
                     # The Laplace branch below is already weighted per batch.
                     bll == -Inf ? Inf : -_batch_weight(dm, get_inds(info)) * bll

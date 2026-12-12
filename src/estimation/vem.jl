@@ -56,7 +56,7 @@ end
     VEM(; optimizer = nothing, optim_kwargs = nothing, adtype = AutoForwardDiff(), lb = nothing,
         ub = nothing, ignore_model_bounds = false, n_samples = :auto, expectation = :auto,
         family = :dense, init = :laplace, n_is = 1000, is_df = 5.0, refine = :auto,
-        refine_nodes = 64, ebe_optimizer, ebe_optim_kwargs, ebe_adtype, ebe_grad_tol,
+        refine_nodes = 64, refine_tol = 5e-4, ebe_optimizer, ebe_optim_kwargs, ebe_adtype, ebe_grad_tol,
         ebe_multistart_n, ebe_multistart_k, ebe_multistart_max_rounds, ebe_multistart_sampling)
 
 Variational Expectation Maximization (Tarek & Afonso 2026). Maximizes the evidence lower
@@ -168,6 +168,14 @@ effects: no inner mode finding or Hessian per objective evaluation, unlike Lapla
   variance that collapsed in the joint fit can be a local optimum of the marginal
   likelihood. The restart is abandoned as soon as these standard deviations are below 10% of
   their start values again. Without refinement VEM warns in the first case (with `n_is > 0`).
+- `refine_tol = 5e-4`: with an Optim.jl optimizer and at most 50 fixed-effect coordinates,
+  the optimizer stage of the refinement hands over to the Newton finish as soon as one
+  iteration lowers its objective (the negative marginal log-likelihood) by less than
+  `refine_tol`, i.e. 1e-3 in -2 log-likelihood. This is a normal stop, not
+  `refine_stalled`; the Newton finish decides convergence as before. On ODE models the last
+  optimizer iterations took up to 10 s each and gained less than 1e-4 (#685). The restarts
+  for a collapsed standard deviation run without this stop (their path crosses plateaus).
+  `refine_tol = 0` keeps the previous rule.
 - `ebe_*`: options of the final empirical-Bayes modes (as for `MCEM`).
 
 The `penalty` and `extra_objective` keywords of [`fit_model`](@ref) act as for `Laplace`:
@@ -245,6 +253,7 @@ struct VEM{O, K, A, L, U, EB, US} <: FittingMethod
     is_df::Float64
     refine::Symbol
     refine_nodes::Int
+    refine_tol::Float64
     ebe::EB
     update_schedule::US
 end
@@ -266,6 +275,7 @@ function VEM(;
         is_df::Real = 5.0,
         refine = :auto,
         refine_nodes::Int = 64,
+        refine_tol::Real = 5.0e-4,
         ebe_optimizer = OptimizationOptimJL.LBFGS(linesearch = LineSearches.BackTracking(maxstep = 1.0)),
         ebe_optim_kwargs = NamedTuple(),
         ebe_adtype = Optimization.AutoForwardDiff(),
@@ -299,6 +309,7 @@ function VEM(;
     n_is >= 0 || error("VEM: n_is must be ≥ 0. Got: $n_is")
     is_df > 0 || error("VEM: is_df must be > 0. Got: $is_df")
     refine_nodes >= 1 || error("VEM: refine_nodes must be ≥ 1. Got: $refine_nodes")
+    refine_tol >= 0 || error("VEM: refine_tol must be ≥ 0. Got: $refine_tol")
     # memory 20; BackTracking step capped at 30 in the preconditioned coordinates (|.|∞): the
     # outer default's maxstep = 1 shortens early steps of the joint problem, while an
     # uncapped first step sent a CT-Markov fit (M14) to rates whose likelihood evaluation
@@ -320,7 +331,7 @@ function VEM(;
         n_samples, expectation, family, flow, flow_seed, init, n_is, Float64(is_df),
         refine === :auto ? :auto : refine === true ? :on : refine === false ? :off :
             error("VEM: refine must be :auto, true or false. Got: $refine"),
-        refine_nodes, ebe, :all
+        refine_nodes, Float64(refine_tol), ebe, :all
     )
 end
 
@@ -1707,19 +1718,36 @@ function _fit_model(
         rtol = Float64(get(okw, :reltol, 1.0e-8))
         sd_min = [1.0e-6 * getproperty(θu0, n) for n in sd_names]  # floor of the restart below
         # stop(x) = true abandons the run (optimizers with callbacks; the others run to the end)
-        function refine_from(xs; stop = nothing)
+        function refine_from(xs; stop = nothing, gain = true)
             local kw = okw
             local halted = Ref(false)
-            if stop !== nothing && SciMLBase.allowscallback(ropt)
+            # #685: an Optim.jl stage hands over to the Newton finish once a step gains less
+            # than refine_tol (on ODE models the late steps cost most and gained ~1e-4).
+            # Not in the sd restarts: their path crosses plateaus (a 2e-5 step before 11.7).
+            local gain_stop = gain && ropt isa Optim.AbstractOptimizer && p <= 50
+            local small_gain, fprev = Ref(false), Ref(Inf)
+            if (stop !== nothing || gain_stop) && SciMLBase.allowscallback(ropt)
                 local ucb = get(okw, :callback, Returns(false))
-                kw = merge(okw, (; callback = (st, l) -> ucb(st, l) || (halted[] = stop(st.u))))
+                kw = merge(
+                    okw, (;
+                        callback = (st, l) -> begin
+                            ucb(st, l) && return true
+                            stop !== nothing && stop(st.u) && return (halted[] = true)
+                            gain_stop || return false
+                            small_gain[] = fprev[] - l < method.refine_tol
+                            fprev[] = l
+                            return small_gain[]
+                        end,
+                    )
+                )
             end
             local rsol = Optimization.solve(remake(rprob; u0 = xs), ropt; kw...)
             local its = _sol_iterations(rsol)
             local x = Vector{Float64}(rsol.u)
             halted[] && return x, Inf, false, its, rsol.retcode, false
             local nmax = p <= 50 ? min(50, get(okw, :maxiters, 1000) - its) : 0
-            local ok = rsol.retcode == SciMLBase.ReturnCode.Success
+            local rc = small_gain[] ? SciMLBase.ReturnCode.Success : rsol.retcode
+            local ok = rc == SciMLBase.ReturnCode.Success
             local fx, nit
             local stalled = false
             if nmax > 0
@@ -1731,7 +1759,7 @@ function _fit_model(
             else
                 fx = fr(x)
             end
-            return x, fx, ok, its, rsol.retcode, stalled
+            return x, fx, ok, its, rc, stalled
         end
         xr, fθ, newton_ok, refine_iters, refine_retcode, newton_stalled = refine_from(xθ0)
         # #430: the gradient in log sd vanishes as an RE sd goes to 0, so a fit from a tiny
@@ -1758,7 +1786,7 @@ function _fit_model(
                 end
             end
             if xb !== xr
-                xe, fθe, oke, itse, rce, ste = refine_from(xb)
+                xe, fθe, oke, itse, rce, ste = refine_from(xb; gain = false)
                 refine_iters += itse
                 if isfinite(fθe) && fθe < fθ - tol
                     xr, fθ, newton_ok, refine_retcode, newton_stalled = xe, fθe, oke, rce, ste
@@ -1778,7 +1806,7 @@ function _fit_model(
                     j = getproperty(idx_free, name)
                     xs[j] = x0[j]
                 end
-                xe, fθe, oke, itse, rce = refine_from(xs; stop = z -> all(collapsed(z), reset))
+                xe, fθe, oke, itse, rce = refine_from(xs; stop = z -> all(collapsed(z), reset), gain = false)
                 refine_iters += itse
                 # The rule evaluates the RE density at b = μ + sd x. Below sd ≈ eps |μ| these
                 # nodes round to μ and it overstates the likelihood (by 1.29 nats per batch at

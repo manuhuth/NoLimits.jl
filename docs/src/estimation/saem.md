@@ -98,7 +98,7 @@ method = NoLimits.SAEM(;
 
     # Multi-chain E-step
     n_chains=1,
-    auto_small_n_chains=true,
+    auto_small_n_chains=nothing,
     small_n_chain_target=50,
 
     # SA variance annealing
@@ -334,7 +334,7 @@ where `k2 = iter - sa_burnin_iters - sa_phase1_iters`.
 Running multiple independent MCMC chains per batch and using the samples of every chain in the sufficient statistics (the chains are not averaged, which would shrink the RE variances) reduces variance in the E-step at the cost of proportionally more likelihood evaluations.
 
 - `n_chains::Int = 1`: number of MCMC chains run per batch per iteration.
-- `auto_small_n_chains::Bool = true`: automatically increases `n_chains` for small datasets so that the total number of E-step samples (`n_batches × n_chains`) reaches `small_n_chain_target`. Useful when the dataset has few individuals and few batches.
+- `auto_small_n_chains::Union{Nothing, Bool} = nothing`: `true` increases `n_chains` for small datasets so that the total number of E-step samples (`n_batches × n_chains`) reaches `small_n_chain_target`. Useful when the dataset has few individuals and few batches. The default `nothing` means `true`, except for models whose ODE is integrated numerically (not wholly in closed form), where it means `false`: there the extra chains multiply the ODE solves of the E-step. In a test fit of an indirect-response ODE model with 40 individuals (three seeds) the fit time roughly halved and the -2 log-likelihood was 0.4 to 0.8 higher. Set `true` or `false` to override.
 - `small_n_chain_target::Int = 50`: target total sample count used by `auto_small_n_chains`.
 
 With few draws per iteration (random-effect levels times chains) a weakly identified random-effect SD ω, that is, one that is small compared with the residual error of an individual mean, fluctuates strongly. The closed-form statistics of a random effect are therefore averaged with a step of at most `clamp(draws / 1000, 0.3, 1)`, also during the γ = 1 phase (see `builtin_stats`). In test fits of a random-intercept model with 200 individuals, two observations each, ω = 0.3 and residual SD 0.6 (eight data sets, 200 seeds each, `SAEM(maxiters = 300)`, the default before #637), the root mean square error of log ω was 0.2 to 0.3 standard errors (SE) with the default settings, and 0.2 to 0.4 SE with the start value ω = 0.1.
@@ -348,7 +348,7 @@ In further test fits (six data sets, one of them with 50 individuals, four obser
 - The [scale step](#Scale-Step-of-the-Random-Effects) does not apply, for example because one parameter sets the SD of two random effects or also occurs in `@formulas`, or with custom `suffstats` together with an `extra_objective`. Such a fit is marked as converged only under stricter limits (see [Convergence and Early Stopping](#Convergence-and-Early-Stopping)), but the estimate is not corrected: in test fits of two such models with 200 individuals and the default start value, 32 to 78 % were marked as converged, depending on the data set, and 5 to 24 % had a parameter more than one SE off, none of them marked as converged. Use a random-effect distribution whose SD has its own parameter, more chains, for example `n_chains = 5`, or another estimator.
 - The start value of ω is far too small and the grid search described there is not available. Start ω at or above the expected value.
 
-A larger `maxiters` also lengthens the γ = 1 phase and does not reliably help. `auto_small_n_chains` adds chains only below `small_n_chain_target` batches.
+A larger `maxiters` also lengthens the γ = 1 phase and does not reliably help. `auto_small_n_chains` adds chains only below `small_n_chain_target` batches, and by default not for numerically integrated ODE models.
 
 When the maximum likelihood estimate of ω is 0, SAEM returns a small positive ω. In test fits with two observations per individual and residual SD 0.6 the median was 0.08 with 50 individuals, 0.06 with 200 and 0.02 with 800.
 

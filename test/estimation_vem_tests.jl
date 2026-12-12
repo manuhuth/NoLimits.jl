@@ -222,6 +222,8 @@ end
     @test_throws ArgumentError NoLimits._vem_check_n_samples(NoLimits.VEM(; family = PlanarFlowFamily(1; base = :diagonal), n_samples = 2), [2])
     @test NoLimits.VEM(; family = PlanarFlowFamily(2)).optim_kwargs.reltol == 1.0e-12
     @test NoLimits.VEM().optim_kwargs.reltol == 1.0e-8
+    @test NoLimits.VEM().refine_tol == 5.0e-4
+    @test_throws ErrorException NoLimits.VEM(; refine_tol = -1.0)
     # identity at the init (û = 0) and exact log-Jacobian of the layer stack
     n, K = 3, 2
     rng = Xoshiro(4)

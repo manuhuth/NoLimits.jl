@@ -1262,7 +1262,7 @@ ignores `inner_adtype`, see [`Laplace`](@ref)); the only
 addition is `interaction::Bool=true`. The `optimizer` default is LBFGS with backtracking
 (for mini-batching wrap the method in [`MiniBatch`](@ref)). The `inner_optimizer` default
 differs from Laplace: a Gauss-Newton [`NewtonInner`](@ref) with the same Fisher-information
-curvature (`NewtonInner(curvature = FisherInformationCurvature(true), x_abstol = 1e-10)`),
+curvature (`NewtonInner(curvature = FisherInformationCurvature(true), x_abstol = 1e-8)`),
 which needs first-order AD only and falls back to LBFGS where it stalls. Pass
 `inner_optimizer = LBFGS(linesearch = LineSearches.BackTracking(maxstep = 1.0))` for the
 previous default; give any user-supplied Optim.jl inner optimizer such a bounded first step.
@@ -1303,7 +1303,7 @@ function FOCEI(;
         hessian_options = nothing,
         cache_options = nothing,
         multistart_options = nothing,
-        inner_optimizer = NewtonInner(curvature = FisherInformationCurvature(true), x_abstol = 1.0e-10),
+        inner_optimizer = NewtonInner(curvature = FisherInformationCurvature(true), x_abstol = 1.0e-8),
         inner_kwargs = NamedTuple(),
         inner_adtype = Optimization.AutoForwardDiff(),
         inner_grad_tol = :auto,

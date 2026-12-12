@@ -2119,4 +2119,9 @@ end
 @testset "EBE gradient warning threshold" begin
     @test !NoLimits._ebe_grad_exceeds([2.6e-7, 0.0], 1.0e-8)
     @test NoLimits._ebe_grad_exceeds([0.0, 1.0e-5], 1.0e-8)
+    # gradients are judged in posterior standard deviations where the precision exceeds 1 (#682)
+    H = [-1.0e17 0.0; 0.0 -0.25]
+    @test !NoLimits._ebe_grad_exceeds(abs.(NoLimits._ebe_grad_scaled([10.0, 0.0], H)), 1.0e-8)
+    @test NoLimits._ebe_grad_exceeds(abs.(NoLimits._ebe_grad_scaled([0.0, 1.0e-5], H)), 1.0e-8)
+    @test NoLimits._ebe_grad_scaled([10.0, 0.0], nothing) == [10.0, 0.0]
 end

@@ -161,7 +161,7 @@ As with `Laplace`, the **outer** fixed-effects optimizer defaults to
 `OptimizationOptimJL.LBFGS(m = 20, linesearch = LineSearches.BackTracking(maxstep = 1.0))`, and the outer
 problem is preconditioned by default (`precondition=true`). The inner EB optimization defaults
 to the Gauss-Newton variant of [`NewtonInner`](@ref),
-`NewtonInner(curvature = FisherInformationCurvature(true), x_abstol = 1e-10)`, which uses the
+`NewtonInner(curvature = FisherInformationCurvature(true), x_abstol = 1e-8)`, which uses the
 same Fisher-information curvature as the FOCEI approximation and needs first-order AD only. A
 stalled Newton solve continues on the LBFGS path; LBFGS as the inner optimizer is opt-in via
 `inner_optimizer`. If you switch the outer optimizer to NLopt, note that NLopt interprets

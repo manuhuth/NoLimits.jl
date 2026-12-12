@@ -21,7 +21,9 @@ using Logging: Logging
                  inner_options, inner_optimizer, inner_kwargs, inner_adtype,
                  inner_grad_tol, multistart_options, multistart_n, multistart_k,
                  multistart_grad_tol, multistart_max_rounds, multistart_sampling,
-                 lb, ub, ignore_model_bounds, precondition) <: FittingMethod
+                 lb, ub, ignore_model_bounds, precondition, scale_fallback,
+                 jitter, max_tries, jitter_growth, adaptive_jitter, jitter_scale,
+                 laplace_start) <: FittingMethod
 
 Sparse-grid (Smolyak) quadrature for NLME marginal likelihood estimation.
 
@@ -53,13 +55,17 @@ For the mode-centered rule `level = 1` is a single-node rule whose value is the
 Laplace approximation; `Laplace()` computes it faster, so use `level ≥ 3` here.
 
 # Keyword Arguments
-- `level = :auto`: Smolyak accuracy level, error-controlled. The fit starts at 5 when some
+- `level = :auto`: error-controlled. Each random-effect coordinate gets the `L`-point
+  Gauss-Hermite rule (the one-dimensional rule of Smolyak level `L`), with `L = 5` when some
   random effect has a distribution other than `Normal`, `MvNormal`, `TDist` or
   `NormalizingPlanarFlow` (bounded support such as `LogNormal` or `Beta`, but also, for
   example, `Cauchy` or `Logistic`) and every batch has at most 3 RE dimensions (the
-  transport-space rule for such REs needs the higher level), else 3; with a `Gamma`,
-  `Exponential`, `Weibull` or `Beta` random effect it starts at 7 when the largest batch has 2
-  dimensions and at 4 when it has 4; afterwards the
+  transport-space rule for such REs needs the higher level), else `L = 3`; with a `Gamma`,
+  `Exponential`, `Weibull` or `Beta` random effect `L = 7` when the largest batch has 2
+  dimensions and `L = 4` when it has 4. A batch of `d ≥ 2` random effects uses the full tensor
+  grid of these rules when it has at most 2000 nodes (`L^d`; the coordinates of `Gamma`,
+  `Exponential`, `Weibull` and `Beta` random effects take their finer rules, see below), and
+  the Smolyak grid of level `L` otherwise. When every batch is scalar, the
   marginal log-likelihood at the estimate is recomputed with the next finer rule
   (level `2L + 1`) and, while the two differ by more than 0.01 (whole data set), the fit is
   refined from the estimate at the finer level (at most 4 refinements; a warning is issued
@@ -79,7 +85,7 @@ Laplace approximation; `Laplace()` computes it faster, so use `level ≥ 3` here
   sum can be inaccurate as well, and the error need not decrease monotonically in the
   level. For batches with two or more random effects the fit therefore compares, at
   the estimate, the marginal log-likelihood under `level` with the next finer rule
-  (`level + 2`) and warns when they differ by more than 0.5; the values and the
+  (`level + 2`, for `:auto` the rules of `L + 2`) and warns when they differ by more than 0.5; the values and the
   batches that fell back to level 1 are stored in `get_notes(res).rule_check`. When the
   finer rule needs more than 2000 nodes per batch, the check is skipped with a warning.
   The ForwardDiff outer gradient differentiates the mode and curvature that place the
@@ -110,8 +116,35 @@ Laplace approximation; `Laplace()` computes it faster, so use `level ≥ 3` here
   `false` to optimize the transformed vector directly, which reproduces pre-0.2 results
   bit-for-bit. Note that with preconditioning on, the optimizer object behind
   [`get_raw`](@ref) works in `z`; [`get_params`](@ref) always returns the usual scales.
+- `scale_fallback = :prior`: node scale of a batch whose `-H` at the empirical-Bayes mode is
+  not positive definite (all random effects with support ℝ). `:prior` uses the
+  prior-centered rule for that batch. `:jitter` keeps the nodes at the mode and scales them
+  by `(-H + jI)^{-1}`, with `j` from the jitter keywords below (as in [`Laplace`](@ref)).
+  `:gauss_newton` scales them by the Gauss-Newton (Fisher-information) curvature plus the
+  prior precision, the curvature `FOCEI` uses, with the same jitter if that is not
+  definite either. If no jittered matrix factorizes, both use the prior covariance
+  (Gaussian random effects only) and otherwise the prior-centered rule. The change of
+  variables `b = b* + S z` is exact for every invertible `S` (the correction contains
+  `log|det S|` of the `S` used), so the rule still approximates the same integral; only
+  its accuracy changes, and the level-1 value of such a batch is no longer the Laplace
+  approximation. The outer gradient differentiates the scale as built.
+- `jitter = 1e-6`, `max_tries = 6`, `jitter_growth = 10.0`, `adaptive_jitter = true`,
+  `jitter_scale = 1e-6`: the diagonal jitter of `scale_fallback = :jitter` and
+  `:gauss_newton`, with the meaning they have in [`Laplace`](@ref). Unused with `:prior`.
+- `laplace_start = false`: if `true`, first fit [`Laplace`](@ref) (same optimizer, inner options, bounds,
+  constants, penalty and start) and start the quadrature fit from its estimate. If the
+  Laplace fit fails or ends at a non-finite objective, the quadrature fit starts from the
+  given start instead. `get_notes(res).laplace_start` holds `used` (whether the Laplace
+  estimate was the start), `laplace_objective` and `laplace_iterations` (`NaN` and `missing`
+  when the Laplace fit failed). Its warnings are not shown. With [`Multistart`](@ref) each
+  start has its own Laplace fit; with `level = :auto` or a vector `level` it runs once,
+  before the first level. Skipped for `level = 1` (the Laplace approximation itself) and with
+  mini-batching. It can help ODE models whose quadrature fit does not reach the
+  optimum from the given start. When the Laplace estimate is close to the quadrature optimum,
+  the quadrature optimizer may stop after one or two iterations and report that it did not
+  converge.
 """
-struct GHQuadrature{LV, O, K, A, IO, MS, L, U, US} <: FittingMethod
+struct GHQuadrature{LV, O, K, A, IO, MS, L, U, US, RB} <: FittingMethod
     level::LV   # Int (isotropic) or NamedTuple (anisotropic per-RE-group)
     optimizer::O
     optim_kwargs::K
@@ -123,6 +156,7 @@ struct GHQuadrature{LV, O, K, A, IO, MS, L, U, US} <: FittingMethod
     ignore_model_bounds::Bool
     precondition::Bool
     update_schedule::US
+    robust::RB   # NamedTuple: scale_fallback, hess (jitter options), laplace_start
 end
 
 # `level` is an Int, a Vector{Int} (level continuation), or a NamedTuple of per-RE levels.
@@ -173,12 +207,36 @@ end
 function _ghq_resolve_auto_level(method::GHQuadrature, dm::DataModel, batch_infos)
     method.level === :auto || return method
     maxdim = maximum((get_n_b(info) for info in batch_infos); init = 0)
-    lvl = _ghq_auto_level(dm, maxdim)
-    return GHQuadrature(
-        lvl, method.optimizer, method.optim_kwargs, method.adtype, method.inner,
-        method.multistart, method.lb, method.ub, method.ignore_model_bounds,
-        method.precondition, method.update_schedule
-    )
+    L = _ghq_auto_level(dm, maxdim)
+    return _with_fields(method, (; level = maxdim >= 2 ? _GHQTensorLevel(L) : L))
+end
+_ghq_auto_batch_level(dm::DataModel, info::REBatchInfo) =
+    (L = _ghq_auto_level(dm, info); get_n_b(info) >= 2 ? _GHQTensorLevel(L) : L)
+
+# `level = :auto` with batches of several random effects: per coordinate the 1-D rule of the
+# Smolyak level L (L nodes, more on the coordinates with finer rules, `build_sparse_grid`), as
+# the full tensor grid where it has at most `_GHQ_AUTO_MAX_NODES` nodes, else the Smolyak grid
+# of level L. In one dimension the two agree.
+struct _GHQTensorLevel
+    level::Int
+end
+Base.show(io::IO, l::_GHQTensorLevel) = print(io, l.level, " (tensor)")
+
+# Node counts per coordinate of the tensor grid of `_GHQTensorLevel(L)`.
+_ghq_tensor_counts(m, n::Int, L::Int) = fill(L, n)
+function _ghq_tensor_counts(m::PowerEdgeRE, n::Int, L::Int)
+    fine = m.order[1:length(m.dev)]
+    step = length(fine) == 1 ? 4 : 2
+    return [k in fine ? step * (L - 1) + 1 : L for k in 1:n]
+end
+function _ghq_tensor_grid(m, n::Int, L::Int)
+    c = _ghq_tensor_counts(m, n, L)
+    prod(Float64, c) <= _GHQ_AUTO_MAX_NODES || return nothing
+    return get_anisotropic_grid(ones(Int, n), c)
+end
+function _ghq_grid(m::AbstractREMeasure, dm, info, level::_GHQTensorLevel)
+    g = _ghq_tensor_grid(m, get_n_b(info), level.level)
+    return g === nothing ? _ghq_grid(m, dm, info, level.level) : g
 end
 
 function GHQuadrature(;
@@ -187,7 +245,7 @@ function GHQuadrature(;
         optim_kwargs = nothing,
         adtype = Optimization.AutoForwardDiff(),
         inner_options = nothing,
-        inner_optimizer = NewtonInner(x_abstol = 1.0e-10),
+        inner_optimizer = NewtonInner(x_abstol = 1.0e-8),
         inner_kwargs = NamedTuple(),
         inner_adtype = Optimization.AutoForwardDiff(),
         inner_grad_tol = :auto,
@@ -200,8 +258,23 @@ function GHQuadrature(;
         lb = nothing,
         ub = nothing,
         ignore_model_bounds = false,
-        precondition = true
+        precondition = true,
+        scale_fallback = :prior,
+        jitter = 1.0e-6,
+        max_tries = 6,
+        jitter_growth = 10.0,
+        adaptive_jitter = true,
+        jitter_scale = 1.0e-6,
+        laplace_start::Bool = false
     )
+    scale_fallback = _as_symbol(scale_fallback)
+    scale_fallback in (:prior, :jitter, :gauss_newton) || throw(
+        ArgumentError("GHQuadrature: scale_fallback must be :prior, :jitter or :gauss_newton; got $(repr(scale_fallback)).")
+    )
+    hess = _laplace_hessian_options(
+        jitter, max_tries, jitter_growth, adaptive_jitter, jitter_scale, true, false, 8
+    )
+    _validate_laplace_hessian_options(hess, "GHQuadrature")
     optimizer = _resolve_outer_optimizer(optimizer)
     level = _check_ghq_level(_as_namedtuple(level))
     inner = inner_options === nothing ?
@@ -219,7 +292,7 @@ function GHQuadrature(;
         (optim_kwargs = _outer_default_optim_kwargs(optimizer, NamedTuple()))
     return GHQuadrature(
         level, optimizer, _optim_kwargs_nt("GHQuadrature", optim_kwargs), _normalize_adtype(adtype), inner, ms, lb, ub,
-        ignore_model_bounds, precondition, :all
+        ignore_model_bounds, precondition, :all, (; scale_fallback, hess, laplace_start)
     )
 end
 
@@ -261,9 +334,10 @@ function _ghq_batch_ll(
         b_star = nothing,
         H_star = nothing;   # exact ∇²_b log f at b_star (Float64 θ), when known
         fallback::Bool = true, inner::NamedTuple = NamedTuple(),
-        n_prior::Union{Nothing, Base.RefValue{Int}} = nothing   # counts batches whose rule misses the mode
+        n_prior::Union{Nothing, Base.RefValue{Int}} = nothing,   # counts batches whose rule misses the mode
+        scale::NamedTuple = NamedTuple()   # `_ghq_scale_kwargs` of the method
     )
-    level === :auto && (level = _ghq_auto_level(dm, info))
+    level === :auto && (level = _ghq_auto_batch_level(dm, info))
     T = eltype(θu_re)
     # A stored (natural-scale) mode of a simplex RE on the chart layout of `info`.
     b_star === nothing || (b_star = _chart_from_natural(info, b_star))
@@ -289,7 +363,7 @@ function _ghq_batch_ll(
         v = _kink_foreach_part(dm, info, θu_re, const_cache, ll_cache, b_star, mix) do dmc, ebe, cc
             bc = ebe.bstar_cache.b_star[1]
             _kink_leaves(mix) ? _ghq_mix_ll(dm, dmc, info, θu_re, cc, ll_cache, level, bc, mix, fallback) :
-                _ghq_batch_ll(dmc, info, θu_re, cc, ll_cache, level, bc; fallback = fallback, n_prior = n_prior)
+                _ghq_batch_ll(dmc, info, θu_re, cc, ll_cache, level, bc; fallback = fallback, n_prior = n_prior, scale = scale)
         end
         if !any(isnothing, v)
             any(==(-Inf), v) && return T(-Inf)
@@ -303,7 +377,7 @@ function _ghq_batch_ll(
     re_measure = try
         m = build_re_measure_from_batch(info, θu_re, const_cache, dm, ll_cache)
         mc = _ghq_adaptive_measure(
-            dm, info, θu_re, const_cache, ll_cache, m, b_star, H_star; inner = inner
+            dm, info, θu_re, const_cache, ll_cache, m, b_star, H_star; inner = inner, scale = scale
         )
         mc === nothing && n_prior !== nothing &&
             _ghq_misses_mode(dm, info, θu_re, const_cache, ll_cache, b_star, inner) && (n_prior[] += 1)
@@ -371,7 +445,9 @@ function _ghq_tree_ll(dm, dmc, info, θ, re::KinkNestRE{T}, const_cache, ll_cach
     _edge_foreach_coord(dmc, info, _batch_re_dists(dmc, info, θ_re, ll_cache)) do j, name, d
         k = findfirst(==(j), re.R)
         pri[k] = d
-        rules[k] = get_sparse_grid(1, level isa Int ? level : get(level, name, 1))
+        rules[k] = get_sparse_grid(
+            1, level isa Int ? level : level isa _GHQTensorLevel ? level.level : get(level, name, 1)
+        )
         return nothing
     end
     any(isnothing, pri) && return nothing
@@ -497,6 +573,12 @@ end
 # A fit loaded from disk keeps no method options: the defaults of `_laplace_compute_bstar_batch!`.
 _ghq_inner_kwargs(::Any, ::DataModel) = NamedTuple()
 
+# `scale_fallback` of a GHQuadrature fit for `_ghq_batch_ll`; empty for `:prior` (the default
+# rule) and for a fit without method options.
+_ghq_scale_kwargs(method::GHQuadrature) = method.robust.scale_fallback === :prior ? NamedTuple() :
+    (; fallback = method.robust.scale_fallback, hess = method.robust.hess)
+_ghq_scale_kwargs(::Any) = NamedTuple()
+
 """
     _ghq_adaptive_measure(dm, info, θu_re, const_cache, ll_cache, prior_measure, b_star)
 
@@ -519,7 +601,7 @@ function _ghq_adaptive_measure(
         dm::DataModel, info::REBatchInfo,
         θu_re::ComponentArray, const_cache::REConstantsCache, ll_cache::_LLCache,
         prior_measure::AbstractREMeasure, b_star, H_star = nothing;
-        inner::NamedTuple = NamedTuple()
+        inner::NamedTuple = NamedTuple(), scale::NamedTuple = NamedTuple()
     )
     # The center and scale are found at Float64 θ; under ForwardDiff they are then lifted
     # to the outer Duals (`_ghq_lift_mode`), so the gradient is that of the rule's value.
@@ -537,7 +619,7 @@ function _ghq_adaptive_measure(
         θ_re = _symmetrize_psd_params(θu_re, get_fixed(get_model(dm)))
         F = u -> _transport_logintegrand(u, prior_measure, dm, info, θ_re, const_cache, ll_cache)
         eltype(θu_re) <: ForwardDiff.Dual || return _power_edge_measure(mt, F)
-        lifted = _ghq_lift_mode(F, mt.û, mt.S)
+        lifted = _ghq_lift_mode(F, mt.û, mt.S, ll_cache.re_kink)
         lifted === nothing && return _power_edge_measure(mt, F)
         return _power_edge_measure(AdaptiveTransportRE(prior_measure, lifted..., mt.n_b), F)
     end
@@ -554,10 +636,14 @@ function _ghq_adaptive_measure(
         b, info, 1, θ_val, const_cache, dm, ll_cache;
         θ_prior = θu_re, H_star = b_star === nothing ? nothing : H_star
     )
+    mc === nothing && !isempty(scale) && return _ghq_fallback_measure(
+        dm, info, θu_re, const_cache, ll_cache, prior_measure, b, scale
+    )
     (mc === nothing || !(eltype(θu_re) <: ForwardDiff.Dual)) && return mc
     cls = _nonsmooth_class(dm, info, θ_val, mc.b_star, const_cache, ll_cache)
     lifted = if cls == 0
-        _ghq_lift_mode(_LaplaceLogfBatch(dm, info, θu_re, const_cache, ll_cache), mc.b_star, mc.S)
+        F = _LaplaceLogfBatch(dm, info, θu_re, const_cache, ll_cache)
+        _ghq_lift_mode(F, mc.b_star, mc.S, ll_cache.re_kink)
     else
         _ghq_lift_nonsmooth(dm, info, θu_re, mc.b_star, const_cache, ll_cache, cls == 1)
     end
@@ -747,28 +833,98 @@ function _ghq_lift_center(F, x̂::AbstractVector, P0::AbstractMatrix, idx::Vecto
     return x
 end
 
-# Mode x̂ (Float64) of F, which closes over the Dual θ, lifted to the Duals by a Newton
-# step with the Float64 S0 S0' = (-H)⁻¹: its partials are dx̂/dθ = (-H)⁻¹ ∂θ∇F, the
-# implicit-function sensitivity Laplace uses (`dbdθ`). A second step makes nested Duals
-# (outer Hessians) exact to second order. The Hessian at the lifted mode then carries
-# ∂θH + ∂ₓH·dx̂/dθ. Returns (x, S, log|det S|) with S S' = (-H)⁻¹, or `nothing` (then
-# the caller keeps the Float64 center and scale).
-function _ghq_lift_mode(F, x̂::AbstractVector, S0::AbstractMatrix)
-    x = _ghq_lift_point(F, x̂, S0)
-    return _ghq_lifted_rule(x, -ForwardDiff.hessian(F, x))
+# Mode-centered measure for `scale_fallback` when -H at the mode b is not positive definite.
+# Any invertible S gives the same integral (b = b* + S z with log|det S| of that S in the
+# correction; AghqLean `integral_whitened`), so only the accuracy of the rule changes. The
+# scale is built in Float64 and again under the outer Duals with the same construction
+# (`_ghq_fallback_scale`), so the gradient is that of the evaluated rule; the jitter, adaptive
+# or not, is recomputed from the Dual matrix. `nothing`: no such scale.
+function _ghq_fallback_measure(
+        dm::DataModel, info::REBatchInfo, θu_re::ComponentArray, const_cache, ll_cache::_LLCache,
+        prior::AbstractREMeasure, b, scale::NamedTuple
+    )
+    b = Vector{Float64}(map(_laplace_value, b))
+    θ_val = _laplace_floatize(θu_re)
+    F = _LaplaceLogfBatch(dm, info, θ_val, const_cache, ll_cache)
+    sc = _ghq_fallback_scale(F, b, dm, info, θ_val, const_cache, ll_cache, prior, scale)
+    sc === nothing && return nothing
+    prior_logf = _CenteredPriorLogf(dm, info, θu_re, ll_cache)
+    if eltype(θu_re) <: ForwardDiff.Dual
+        Fd = _LaplaceLogfBatch(dm, info, θu_re, const_cache, ll_cache)
+        x = _ghq_lift_stationary(Fd, b)
+        scd = _ghq_fallback_scale(Fd, x, dm, info, θu_re, const_cache, ll_cache, prior, scale)
+        if scd !== nothing
+            T = promote_type(eltype(x), eltype(scd[1]))
+            return CenteredREMeasure(
+                convert(Vector{T}, x), LowerTriangular(convert(Matrix{T}, scd[1])),
+                convert(T, scd[2]), prior_logf, get_n_b(info)
+            )
+        end
+    end
+    return CenteredREMeasure(b, sc..., prior_logf, get_n_b(info))
 end
 
-function _ghq_lift_point(F, x̂::AbstractVector, S0::AbstractMatrix)
-    x = Vector{Float64}(x̂)
-    δ = S0' * ForwardDiff.gradient(F, x)
-    # Not stationary: a kink of log f pins the mode (a Laplace RE at its location takes the
-    # split rule and `_ghq_lift_center` instead, `_ghq_kink_measure`).
-    if maximum(d -> abs(_laplace_value(d)), δ; init = 0.0) <= 1.0e-6
-        x = x .+ S0 * δ
-        eltype(x) <: ForwardDiff.Dual{<:Any, <:ForwardDiff.Dual} &&
-            (x = x .+ S0 * (S0' * ForwardDiff.gradient(F, x)))
+# (S, log|det S|) at x for `scale.fallback`, generic in the element type: (-M + jI)^{-1} = S S'
+# with M the Hessian of F (`:jitter`) or minus the Gauss-Newton curvature with the prior
+# precision (`:gauss_newton`), j = 0 when -M is definite, else the jitter ladder of
+# `_laplace_cholesky_negH`; failing that S S' = the prior covariance of a `GaussianRE` prior.
+function _ghq_fallback_scale(F, x, dm, info, θ, const_cache, ll_cache, prior, scale)
+    h = scale.hess
+    negM = scale.fallback === :gauss_newton ?
+        _focei_negH_batch(dm, info, θ, x, const_cache, ll_cache; interaction = true) :
+        -ForwardDiff.hessian(F, x)
+    if all(v -> isfinite(_laplace_value(v)), negM)
+        chol, _ = _laplace_cholesky_negH(
+            -negM; jitter = h.jitter, max_tries = h.max_tries, growth = h.growth,
+            adaptive = h.adaptive, scale_factor = h.scale_factor
+        )
+        if issuccess(chol)
+            Linv = inv(chol.L)
+            cS = cholesky(Symmetric(Linv' * Linv); check = false)
+            issuccess(cS) && return (cS.L, -sum(log, diag(chol.L)))
+        end
     end
+    prior isa GaussianRE || return nothing
+    Lp = eltype(θ) <: ForwardDiff.Dual ? Matrix(prior.L) : map(_laplace_value, Matrix(prior.L))
+    cP = cholesky(Symmetric(Lp * Lp'); check = false)
+    issuccess(cP) || return nothing
+    return (cP.L, sum(log, diag(cP.L)))
+end
+
+# Float64 point b of F (closing over the Dual θ) lifted to the Duals as the solution x(θ) of
+# ∇F(x, θ) = ∇F(b, θ₀), by Newton steps with P = (-H)⁻¹ at b: x keeps the value b, so the Dual
+# rule is the Float64 one, and has the implicit-function partials P ∂θ∇F also when b is not
+# stationary (a loose inner tolerance). Nested Duals (outer Hessians) take a second step.
+# `strict`: a point that is not stationary keeps the center fixed. Used with Laplace random
+# effects or a nonsmooth outcome, whose kinks can pin the mode, and with an indefinite H, where
+# b is no maximizer.
+function _ghq_lift_point(F, b::Vector{Float64}, P::AbstractMatrix, strict::Bool)
+    g = ForwardDiff.gradient(F, b)
+    r = map(_laplace_value, g)
+    strict && maximum(abs, P * r; init = 0.0) > 1.0e-6 && return b
+    x = b .+ P * (g .- r)
+    eltype(x) <: ForwardDiff.Dual{<:Any, <:ForwardDiff.Dual} &&
+        (x = x .+ P * (ForwardDiff.gradient(F, x) .- r))
     return x
+end
+
+# `_ghq_lift_point` (strict) with the exact, possibly indefinite, Hessian at b; a singular H
+# keeps the center fixed.
+function _ghq_lift_stationary(F, b::Vector{Float64})
+    H = map(_laplace_value, ForwardDiff.hessian(F, b))
+    f = lu(-H; check = false)
+    issuccess(f) || return b
+    return _ghq_lift_point(F, b, inv(f), true)
+end
+
+# Mode x̂ (Float64) of F, which closes over the Dual θ, lifted to the Duals by
+# `_ghq_lift_point` with P = S0 S0' = (-H)⁻¹: its partials are dx̂/dθ = (-H)⁻¹ ∂θ∇F, the
+# implicit-function sensitivity Laplace uses (`dbdθ`). The Hessian at the lifted mode then
+# carries ∂θH + ∂ₓH·dx̂/dθ. Returns (x, S, log|det S|) with S S' = (-H)⁻¹, or `nothing` (then
+# the caller keeps the Float64 center and scale).
+function _ghq_lift_mode(F, x̂::AbstractVector, S0::AbstractMatrix, strict::Bool)
+    x = _ghq_lift_point(F, Vector{Float64}(x̂), S0 * S0', strict)
+    return _ghq_lifted_rule(x, -ForwardDiff.hessian(F, x))
 end
 
 # (x, S, log|det S|) with S S' = negH⁻¹, or `nothing`.
@@ -796,7 +952,7 @@ function _ghq_lift_nonsmooth(
         H = _laplace_hessian_b(dm, info, _laplace_floatize(θ), x̂, const_cache, cache, nothing, 1)
         C = cholesky(Symmetric(-H); check = false)
         issuccess(C) || return nothing
-        _ghq_lift_point(F, x̂, inv(C.U))
+        _ghq_lift_point(F, Vector{Float64}(x̂), inv(C), true)
     else
         _ghq_kink_center(dm, info, θ, x̂, const_cache, cache, ks)
     end
@@ -887,9 +1043,13 @@ end
 
 # Pre-build all grids needed for this fit so concurrent use is thread-safe.
 function _prepopulate_ghq_cache(dm::DataModel, batch_infos, level)
-    if level === :auto
+    if level === :auto || level isa _GHQTensorLevel
         for info in batch_infos
-            get_n_b(info) > 0 && get_sparse_grid(get_n_b(info), _ghq_auto_level(dm, info))
+            n = get_n_b(info)
+            n > 0 || continue
+            lv = level === :auto ? _ghq_auto_batch_level(dm, info) : level
+            lv isa Int && (get_sparse_grid(n, lv); continue)
+            _ghq_tensor_grid(nothing, n, lv.level) === nothing && get_sparse_grid(n, lv.level)
         end
         return nothing
     end
@@ -907,7 +1067,11 @@ end
 
 # Node-count upper bound for a batch grid, without building it.
 function _batch_grid_bound(dm::DataModel, info::REBatchInfo, level)
-    level === :auto && (level = _ghq_auto_level(dm, info))
+    level === :auto && (level = _ghq_auto_batch_level(dm, info))
+    if level isa _GHQTensorLevel
+        t = Float64(level.level)^get_n_b(info)
+        return t <= _GHQ_AUTO_MAX_NODES ? t : ghq_points_bound(get_n_b(info), level.level)
+    end
     level isa Int && return ghq_points_bound(get_n_b(info), level)
     dims, levels = _anisotropic_dims_levels(dm, info, level)
     return prod(ghq_points_bound(d, l) for (d, l) in zip(dims, levels); init = 1.0)
@@ -1032,6 +1196,7 @@ function _fit_model_scalar(
     θ_const_t_vec = layout.θ_const_t_vec
 
     # The optimizer works on the preconditioned offset z; everything below stays on θt.
+    scale_kw = _ghq_scale_kwargs(method)
     θ0_pc, s_pc, _θt_from_z, _z_from_θt = _precondition_maps(
         get_model(dm), free_names, θ0_free_t, axs_free, _precondition_on(method)
     )
@@ -1092,7 +1257,7 @@ function _fit_model_scalar(
                 bll = _ghq_batch_ll(
                     dm, batch_infos[bi], θu_re, const_cache,
                     ll_cache[c], method.level, bstars[bi],
-                    _laplace_mode_hess(ebe_cache.hess_cache, bi, bstars[bi])
+                    _laplace_mode_hess(ebe_cache.hess_cache, bi, bstars[bi]); scale = scale_kw
                 )
                 if bll == -Inf
                     Threads.atomic_or!(bad, true)
@@ -1114,7 +1279,7 @@ function _fit_model_scalar(
                 bll = _ghq_batch_ll(
                     dm, info, θu_re, const_cache, ll_cache,
                     method.level, bstars[bi],
-                    _laplace_mode_hess(ebe_cache.hess_cache, bi, bstars[bi])
+                    _laplace_mode_hess(ebe_cache.hess_cache, bi, bstars[bi]); scale = scale_kw
                 )
                 bll == -Inf && return infT
                 results[bi] = _batch_weight(dm, get_inds(info)) * convert(T, bll)
@@ -1247,14 +1412,14 @@ function _fit_model_scalar(
             θ_re = _symmetrize_psd_params(θ_hat_u, get_fixed(get_model(dm)))
         for (bi, info) in enumerate(batch_infos)
             iszero(_batch_weight(dm, get_inds(info))) && continue
-            _ghq_batch_ll(dm, info, θ_re, const_cache, c, 1, ebe_cache.bstar_cache.b_star[bi]; n_prior = n_prior)
+            _ghq_batch_ll(dm, info, θ_re, const_cache, c, 1, ebe_cache.bstar_cache.b_star[bi]; n_prior = n_prior, scale = scale_kw)
         end
     end
     _ghq_warn_prior_rule(string(nameof(typeof(method))), n_prior[])
 
     rule_check = _ghq_rule_check(
         dm, batch_infos, θ_hat_u, const_cache, ll_cache, method.level,
-        ebe_cache.bstar_cache.b_star
+        ebe_cache.bstar_cache.b_star, scale_kw
     )
 
     # ── Build result ─────────────────────────────────────────────────────────
@@ -1303,12 +1468,13 @@ const _GHQ_RULE_CHECK_TOL = 0.5
 const _GHQ_AUTO_MAX_REFINE = 4
 const _GHQ_AUTO_MAX_NODES = 2_000
 _ghq_next_level(level::Int, maxdim::Int) = maxdim <= 1 ? 2level + 1 : level + 2
+_ghq_next_level(level::_GHQTensorLevel, maxdim::Int) = _GHQTensorLevel(level.level + 2)
 
 # Post-fit accuracy check for multi-RE batches (#424), which `:auto` does not refine: the
 # marginal at θ̂ under the fitted rule and the next finer one, and the batches whose signed
 # sum fell back to the level-1 rule. Stored in the result notes; warns when they disagree.
-function _ghq_rule_check(dm, batch_infos, θu, const_cache, ll_cache, level, bstars)
-    level isa Int || return NamedTuple()
+function _ghq_rule_check(dm, batch_infos, θu, const_cache, ll_cache, level, bstars, scale = NamedTuple())
+    level isa Union{Int, _GHQTensorLevel} || return NamedTuple()
     maxdim = maximum(get_n_b, batch_infos; init = 0)
     maxdim >= 2 || return NamedTuple()
     L2 = _ghq_next_level(level, maxdim)
@@ -1331,13 +1497,13 @@ function _ghq_rule_check(dm, batch_infos, θu, const_cache, ll_cache, level, bst
         w = _batch_weight(dm, get_inds(info))
         (get_n_b(info) == 0 || iszero(w)) && continue
         b = bstars[bi]
-        v = _ghq_batch_ll(dm, info, θ_re, const_cache, c, level, b; fallback = false)
+        v = _ghq_batch_ll(dm, info, θ_re, const_cache, c, level, b; fallback = false, scale = scale)
         if !isfinite(v)
-            v = _ghq_batch_ll(dm, info, θ_re, const_cache, c, 1, b)
+            v = _ghq_batch_ll(dm, info, θ_re, const_cache, c, 1, b; scale = scale)
             isfinite(v) && push!(fallback_batches, bi)
         end
         ll += w * v
-        finer && (ll2 += w * _ghq_batch_ll(dm, info, θ_re, const_cache, c, L2, b))
+        finer && (ll2 += w * _ghq_batch_ll(dm, info, θ_re, const_cache, c, L2, b; scale = scale))
     end
     isempty(fallback_batches) || @warn "GHQuadrature: at the estimate the level-$level sum " *
         "of RE batch(es) $fallback_batches is not positive and uses the level-1 rule; the " *
@@ -1407,7 +1573,10 @@ function _ghq_fit_auto(
     # (objectives at different levels) and the fit cost rose 4x without better estimates.
     maxdim = maximum((get_n_b(info) for info in infos); init = 0)
     maxdim == 1 || (_ghq_replay(logs); return res)
-    ode = (ode_args = get(kwargs, :ode_args, ()), ode_kwargs = get(kwargs, :ode_kwargs, NamedTuple()))
+    ode = (
+        ode_args = get(kwargs, :ode_args, ()), ode_kwargs = get(kwargs, :ode_kwargs, NamedTuple()),
+        scale = _ghq_scale_kwargs(method),
+    )
     # one comparison more than refinements, so the last refined rule is checked as well
     for k in 0:_GHQ_AUTO_MAX_REFINE
         L, L2 = m.level, _ghq_next_level(m.level, maxdim)
@@ -1426,11 +1595,7 @@ function _ghq_fit_auto(
                 "explicitly for a more accurate fit."
             break
         end
-        m = GHQuadrature(
-            L2, method.optimizer, method.optim_kwargs, method.adtype, method.inner,
-            method.multistart, method.lb, method.ub, method.ignore_model_bounds,
-            method.precondition, method.update_schedule
-        )
+        m = _with_fields(method, (; level = L2))
         res, logs = _ghq_held(
             () -> _fit_model_scalar(dm, m, args...; theta_0_untransformed = θ̂, kwargs...)
         )
@@ -1457,6 +1622,54 @@ function _fit_model(
                 "differentiated with ForwardDiff. Use AutoForwardDiff() (the default) or AutoFiniteDiff()."
         )
     )
+    θ0, lnote = _ghq_laplace_start(dm, method, args, theta_0_untransformed, kwargs)
+    res = _ghq_fit_levels(dm, method, args...; theta_0_untransformed = θ0, kwargs...)
+    isempty(lnote) && return res
+    r = res.result
+    result = GHQuadratureResult(r.solution, r.objective, r.iterations, r.raw, merge(r.notes, lnote), r.eb_modes)
+    return _with_fields(res, (; result))
+end
+
+# `laplace_start`: the Laplace estimate as the start of the quadrature fit, and its note.
+function _ghq_laplace_start(dm::DataModel, method::GHQuadrature, args, θ0, kwargs)
+    level = method.level
+    (
+        method.robust.laplace_start && method.update_schedule === :all &&
+            (level === :auto || !all(==(1), level))
+    ) || return θ0, NamedTuple()
+    lap = Laplace(;
+        optimizer = method.optimizer, optim_kwargs = method.optim_kwargs, adtype = method.adtype,
+        inner_options = method.inner, multistart_options = method.multistart,
+        hessian_options = method.robust.hess, lb = method.lb, ub = method.ub,
+        ignore_model_bounds = method.ignore_model_bounds, precondition = method.precondition
+    )
+    # its warnings are dropped: the stage only supplies a start
+    quiet = _GHQHeldLogs(Logging.current_logger(), Any[], ReentrantLock())
+    lres = try
+        Logging.with_logger(quiet) do
+            _fit_model(dm, lap, args...; (; kwargs..., store_data_model = false, theta_0_untransformed = θ0)...)
+        end
+    catch e
+        e isa InterruptException && rethrow()
+        nothing
+    end
+    obj = lres === nothing ? NaN : Float64(get_objective(lres))
+    θL = lres === nothing ? nothing : get_params(lres; scale = :untransformed)
+    used = isfinite(obj) && all(isfinite, θL)
+    note = (;
+        laplace_start = (;
+            used, laplace_objective = obj,
+            laplace_iterations = lres === nothing ? missing : get_iterations(lres),
+        ),
+    )
+    return used ? θL : θ0, note
+end
+
+function _ghq_fit_levels(
+        dm::DataModel, method::GHQuadrature, args...;
+        theta_0_untransformed::Union{Nothing, ComponentArray} = nothing,
+        kwargs...
+    )
     level = method.level
     level === :auto && return _ghq_fit_auto(
         dm, method, args...; theta_0_untransformed = theta_0_untransformed, kwargs...
@@ -1473,12 +1686,7 @@ function _fit_model(
     θ0 = theta_0_untransformed
     local res, logs
     for lv in level
-        inner = GHQuadrature(
-            lv,
-            method.optimizer, method.optim_kwargs, method.adtype,
-            method.inner, method.multistart, method.lb, method.ub,
-            method.ignore_model_bounds, method.precondition, method.update_schedule
-        )
+        inner = _with_fields(method, (; level = lv))
         res, logs = _ghq_held(
             () -> _fit_model_scalar(dm, inner, args...; theta_0_untransformed = θ0, kwargs...)
         )

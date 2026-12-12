@@ -553,6 +553,34 @@ end
     ) !== nothing
 end
 
+@testset "closed-form two-state :linear under :auto with events (#675)" begin
+    # Bolus, infusion and reset on the default (:auto) closed form, against a tight
+    # numerical solve at fixed parameters and η.
+    df = DataFrame(
+        ID = fill(1, 8), t = [0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 4.0],
+        EVID = [1, 0, 1, 0, 2, 0, 0, 0], AMT = [1.0, 0, 2.0, 0, 0.3, 0, 0, 0],
+        RATE = [0.0, 0, 4.0, 0, 0, 0, 0, 0], CMT = [1, 1, 1, 1, 2, 1, 1, 1],
+        y = [missing, 1.6, missing, 1.9, missing, 1.2, 1.0, 0.6]
+    )
+    kw = (; primary_id = :ID, time_col = :t, evid_col = :EVID, amt_col = :AMT, rate_col = :RATE, cmt_col = :CMT)
+    m_auto = set_solver_config(_cf_twocmt_re_model(:auto); saveat_mode = :saveat)
+    m_off = set_solver_config(
+        _cf_twocmt_re_model(:off); saveat_mode = :saveat, closed_form = :off,
+        kwargs = (; abstol = 1.0e-12, reltol = 1.0e-12)
+    )
+    dm_auto = DataModel(m_auto, df; kw...)
+    dm_off = DataModel(m_off, df; kw...)
+    @test get_closed_form_plan(dm_auto).mode === :linear
+    @test !get_closed_form_plan(dm_off).eligible
+    θ = NoLimits.get_params(dm_auto; scale = :untransformed)
+    lls = map((dm_auto, dm_off)) do dm
+        _, b, cc = NoLimits.build_re_batch_infos(dm, NamedTuple())
+        complete_data_loglikelihood(dm, b[1], θ, [0.2]; const_cache = cc)
+    end
+    @test isfinite(lls[1])
+    @test lls[1] ≈ lls[2] rtol = 1.0e-8
+end
+
 @testset "closed-form and numerical simulate agree" begin
     # Exercises the simulation consumer (and, transitively, the shared solve helper
     # on a dense/off-grid path). Same RNG → identical noise draws, so simulated

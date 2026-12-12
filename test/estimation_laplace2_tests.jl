@@ -1114,6 +1114,10 @@ end
         end
         @test_throws ErrorException NewtonInner(x_abstol = -1.0)
         @test_throws ErrorException NewtonInner(curvature = :fisher)
+        # default step tolerance of the estimators' inner solves (#683)
+        @test NoLimits.Laplace().inner.optimizer.x_abstol == 1.0e-8
+        @test NoLimits.FOCEI().inner.optimizer.x_abstol == 1.0e-8
+        @test NoLimits.GHQuadrature().inner.optimizer.x_abstol == 1.0e-8
     end
 
     @testset "trust-region globalization" begin

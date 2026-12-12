@@ -85,7 +85,7 @@ The `Laplace` constructor exposes options that control the outer fixed-effects o
 | `optimizer` | `LBFGS(m = 20, linesearch = BackTracking(maxstep = 1.0))` | outer optimizer over fixed effects |
 | `optim_kwargs` | `(; maxiters = 1000)`, plus `reltol = 1e-12` for an Optim.jl optimizer | outer optimizer settings |
 | `adtype` | `AutoForwardDiff()` | unused (the outer gradient is analytic) |
-| `inner_optimizer` | `NewtonInner(x_abstol = 1e-10)` | optimizer for the per-batch EB modes |
+| `inner_optimizer` | `NewtonInner(x_abstol = 1e-8)` | optimizer for the per-batch EB modes |
 | `inner_kwargs` | `NamedTuple()` | settings for the LBFGS inner path (opt-in or Newton fallback) |
 | `inner_adtype` | `AutoForwardDiff()` | AD backend for the inner problem |
 | `inner_grad_tol` | `:auto` | inner gradient tolerance (`1e-8` non-ODE, `1e-2` ODE) |
@@ -123,7 +123,7 @@ laplace_method = NoLimits.Laplace(;
     optimizer=NLopt.LN_BOBYQA(),
     optim_kwargs=(; maxiters=1000),
     adtype=Optimization.AutoForwardDiff(),
-    inner_optimizer=NoLimits.NewtonInner(x_abstol=1e-10),
+    inner_optimizer=NoLimits.NewtonInner(x_abstol=1e-8),
     inner_kwargs=NamedTuple(),
     inner_adtype=Optimization.AutoForwardDiff(),
     inner_grad_tol=:auto,
@@ -191,14 +191,14 @@ Practical implications:
   - If using BlackBoxOptim (`OptimizationBBO.*`), finite bounds are required.
 - Inner optimizer (`inner_optimizer`, `inner_kwargs`, `inner_adtype`, `inner_grad_tol`)
   - Runs repeatedly across batches and across outer iterations.
-  - Defaults to [`NewtonInner(x_abstol = 1e-10)`](@ref NewtonInner), a damped Newton ascent on the batch log-joint with the exact AD Hessian. Its convergence is set by its own `g_abstol` and `x_abstol`. A stalled Newton solve, or a batch with more than `max_dim = 32` random-effect dimensions, continues on the LBFGS path from the best point found.
+  - Defaults to [`NewtonInner(x_abstol = 1e-8)`](@ref NewtonInner), a damped Newton ascent on the batch log-joint with the exact AD Hessian. Its convergence is set by its own `g_abstol` and `x_abstol`. A stalled Newton solve, or a batch with more than `max_dim = 32` random-effect dimensions, continues on the LBFGS path from the best point found.
   - Nested random effects (e.g. subject-level inside experiment-level random effects) put every individual sharing a level into one batch. Such a batch is solved through its block-arrow structure: derivatives are taken per individual and the Newton step and log-determinant go through the Schur complement on the shared random effects, so `max_dim` bounds the random effects of one individual and the shared ones. `batch_threading = true` additionally threads over the individuals of such a batch (with `serialization = EnsembleThreads()`); without it, batches are the unit of threading and one large batch runs on one thread.
   - `OptimizationOptimJL.LBFGS(linesearch=LineSearches.BackTracking(maxstep=1.0))` (the previous default) is opt-in via `inner_optimizer`; `inner_kwargs` are passed to the `solve` call of this LBFGS path. `inner_grad_tol` does not change the stopping rule of either path; it is the default of `multistart_grad_tol` (an EB mode with a larger gradient norm triggers the EB multistart) and the threshold of the post-fit EB gradient warning.
   - Tighter inner tolerances can improve objective/gradient quality but increase runtime.
 
 Repository-verified behavior:
 
-- Default outer optimizer is `OptimizationOptimJL.LBFGS(m = 20, linesearch = LineSearches.BackTracking(maxstep = 1.0))`; the default inner optimizer is `NewtonInner(x_abstol = 1e-10)`. The outer problem is preconditioned by default (`precondition=true`), so the optimizer works in a scaled offset that starts at zero; see the [`Laplace`](@ref) API entry.
+- Default outer optimizer is `OptimizationOptimJL.LBFGS(m = 20, linesearch = LineSearches.BackTracking(maxstep = 1.0))`; the default inner optimizer is `NewtonInner(x_abstol = 1e-8)`. The outer problem is preconditioned by default (`precondition=true`), so the optimizer works in a scaled offset that starts at zero; see the [`Laplace`](@ref) API entry.
 - Outer BlackBoxOptim is supported with finite bounds (`lb`, `ub`); without bounds, an error is raised.
 
 Examples:
@@ -396,8 +396,9 @@ fitted, because the derivatives of its normalizing constant are not available; a
   This is exact when `P` does not couple them, for example for individuals without shared random
   effects. `Exponential` and `Uniform` coordinates of such a batch are treated in the same way.
 - The value is the exact marginal, for every shape and scale, when the outcome is Gaussian with
-  a mean linear in the random effects and at most one coordinate of the batch is in `S`. When
-  the scale of the random effect goes to 0, the value tends to that of the model without it.
+  a mean linear in the random effects, at most one coordinate of the batch is in `S`, and the
+  other random effects of the batch are Gaussian (`Normal`, `MvNormal`). When the scale of the
+  random effect in `S` goes to 0, the value tends to that of the model without it.
 - For other outcomes the error is that of the second-order expansion of `ℓ`. In tests with one
   random effect and Poisson, Bernoulli, exponential-decay and saturating models, the mean error
   per level of `Laplace` for shapes from 3 to 20 was at most 0.011 in every model (up to 0.06 with
@@ -405,6 +406,11 @@ fitted, because the derivatives of its normalizing constant are not available; a
   mean: for shapes from 0.7 to 2, 95 % of the errors in every model were below 0.1, and for a shape
   of 0.3 errors of about 1 occurred (`Weibull`). The errors of `FOCEI` are larger for Poisson and
   nonlinear Gaussian outcomes, up to 0.055 on average for shapes from 3 to 20.
+- An `InverseGamma` random effect in such a batch is not in `S`: its log density is part of `ℓ` and
+  is expanded to second order. In tests with six models the mean error per batch was between 0.16
+  and 0.95, mostly with too low values, and the errors add up over the batches. No warning is
+  given for it. Compare with [`GHQuadrature`](ghquadrature.md), raising `level` until the
+  objective is stable.
 - With a nonlinear outcome the curvature of `ℓ` along a coordinate in `S` can be negative, mostly
   for `Laplace`, and the parabola can then outgrow the tail of `p_j`. On an unbounded support it is
   replaced by a function with the same value, slope and curvature at `m` whose curvature part

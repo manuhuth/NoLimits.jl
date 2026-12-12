@@ -63,19 +63,57 @@ This release changes the plotting API without deprecation paths:
 
 ### Changes
 
+- Default behaviour: the inner solve of `Laplace`, `FOCEI`, FOCE and `GHQuadrature` now stops
+  on a step of `1e-8` instead of `1e-10` (`NewtonInner(x_abstol = 1e-8)`, #683). With
+  `1e-10` most solves stopped only after repeated step halving at the noise floor of log f,
+  and some fell back to LBFGS. In smoke runs a Laplace fit of a transit-compartment model and
+  a FOCEI fit of a three-compartment model took about half the time, with the -2LL changed by
+  at most 0.002. Pass `inner_optimizer = NewtonInner(x_abstol = 1e-10)` (FOCEI:
+  `NewtonInner(curvature = FisherInformationCurvature(true), x_abstol = 1e-10)`) for the
+  previous default. The finite-difference Wald Hessian of `Laplace`/`FOCEI` solves its inner
+  problems with `x_abstol = 1e-12` (unless the fit set a tighter value), as the mode error of
+  a step-stopped solve would be divided by the difference step.
+- `VEM` gains `refine_tol = 5e-4` (Refs #685): the L-BFGS stage of the refinement hands over
+  to the Newton finish as soon as one iteration lowers the objective, the negative marginal
+  log-likelihood, by less than `refine_tol` (1e-3 in -2 log-likelihood). This is a normal
+  stop, not `refine_stalled`; the Newton finish decides convergence as before, and the
+  restarts for a collapsed random-effect standard deviation run without the stop. In smoke
+  runs (seed 1, 4 threads) on two ODE models it removed the last two L-BFGS iterations; the
+  warm fit time went from 81 s to 69 s and from 141 s to 126 s, with -2 log-likelihoods
+  within 0.002 of the previous default. `refine_tol = 0` restores the previous rule.
 - Closed-form linear ODEs (#675): a two-state system in the `:linear` (matrix-exponential)
   mode, and a forced `:bateman` segment, now advance by scalar formulas instead of a matrix
   exponential. With `closed_form = :all`, the ForwardDiff gradient of a two-compartment
   model was slower than the numerical ODE solution and is now faster than it; the value
-  pass is also faster. Results agree with the previous closed form to rounding error. Systems with three or more states still use the matrix exponential, and
-  `closed_form = :auto` is unchanged.
+  pass is also faster. Results agree with the previous closed form to rounding error. Systems with three or more states still use the matrix exponential.
+- Default change: `closed_form = :auto` (the default) now also solves a whole two-state
+  constant-coefficient linear system in closed form, such as a two-compartment IV model
+  (Refs #675). Before, only diagonal systems and the two-state Bateman (one-compartment
+  oral) case took the closed form, and other linear systems were integrated numerically.
+  In smoke runs the ForwardDiff gradient of such models is 3 to 5 times faster. These
+  models now ignore `alg`, `fallback_alg`, the solver `kwargs` and `ode_kwargs`; use
+  `closed_form = :off` for the numerical solve. Linear systems with three or more states
+  stay on the numerical path under `:auto`.
 - `Laplace`, `FOCEI` and FOCE fits keep the empirical Bayes modes of the lowest objective the
   optimizer evaluated, together with its parameters (#674). Where these belong to the returned
   estimate, the post-fit check compares them with the freshly solved modes and, per individual,
   starts the final solve from the mode with the higher log-joint density. Fits with
   `warm_starts` or mini-batching are unchanged, as are fits where the fresh modes are already
   the better ones.
+- `Laplace`, `FOCEI` and FOCE: where the freshly solved modes give a higher objective at the
+  estimate than the one the optimizer accepted, the inner problems are solved again from the
+  accepted iterate's modes, and that objective is reported if it is finite, lower and its modes
+  meet the EBE gradient tolerance (Refs #674). The returned empirical Bayes estimates are those
+  modes, and the post-fit checks run on them. In smoke runs (Laplace, seed 1) this removed the
+  gap of 3.1 to 9.0 on three PK models; all three stay not converged because a mode is near a
+  point where it splits. Fits without such a gap are unchanged.
 
+- Default behaviour: `SAEM(auto_small_n_chains)` defaults to `nothing` (Refs #684), which
+  keeps the automatic chain increase for few individuals except for models with a
+  numerically integrated ODE (not wholly closed form), which now run `n_chains` chains. On an
+  indirect-response ODE model with 40 individuals (test fits, three seeds) this halved the
+  fit time; the -2 log-likelihood was 0.4 to 0.8 higher. `true` restores the previous
+  behaviour; models without an ODE or with a closed-form ODE are unchanged.
 - Default behaviour: `SAEM` and `MCEM` default to the new `louis = :deferred` (#642). The
   post-fit Louis phase (`louis_draws` E-steps or draws, about half of the warm fit time on
   small ODE problems) now runs at the first `compute_uq(res; method = :wald)` that uses it,
@@ -202,6 +240,15 @@ This release changes the plotting API without deprecation paths:
   exact Hessian, and `fit_model` warns; in a batch of the first kind the gradient now
   carries the derivative of a mode held on a kink as well, and `get_marginal_likelihood`
   takes the exact Hessian, where it raised an error.
+- `GHQuadrature` (#692): a batch whose empirical-Bayes mode is not stationary is lifted to
+  the outer Duals, so the gradient carries the derivative of the mode. `level = :auto` uses
+  the full tensor grid of the one-dimensional rules for a batch of several random effects
+  when it has at most 2000 nodes, and the Smolyak grid otherwise. New keywords:
+  `scale_fallback = :prior` (default; `:jitter` and `:gauss_newton` scale the nodes of a
+  batch whose `-H` at the mode is not positive definite) and `laplace_start = false`
+  (`true` starts the quadrature fit from a `Laplace` fit, noted in
+  `get_notes(res).laplace_start`). Fits with `level = :auto` and several random effects per
+  batch change their objective value and estimate.
 - `get_re_indices(dm, i::Int)` looks `i` up as a primary-id value first and as a
   position only otherwise, as `get_individual` does (#488).
 - `simulate_data` uses eager interpolants for lazy Vern solvers on dense solves with
@@ -1177,6 +1224,10 @@ This release changes the plotting API without deprecation paths:
 
 ### Documentation
 
+- The differential-equation page has a section on solver tolerances for estimation (#693):
+  NoLimits sets no ODE tolerances, a loose `reltol` (even `1e-6`) can change the objective of
+  stiff or sensitive individuals at the Laplace level, `reltol = 1e-8` is recommended for
+  estimation, and a linear two-state system can be solved exactly in closed form.
 - The tutorial outputs are regenerated with the current package, and the docs
   environment now contains every package that `docs/scripts/make_tutorial_assets.jl`
   loads, so the command in its header works (#651). The SAEM example in the estimation
@@ -1197,6 +1248,13 @@ This release changes the plotting API without deprecation paths:
 
 ### Bug fixes
 
+- The post-fit check of the empirical Bayes modes (the "EBE gradient tolerance" warning of
+  `Laplace`, `FOCEI`, FOCE and `GHQuadrature`, and the final EBE rescue of `SAEM`/`MCEM`)
+  divides each gradient coordinate by `sqrt(-H_jj)` where that exceeds 1, with `H` the
+  Hessian of log f cached at the mode (#682). A random-effect scale that collapses towards 0
+  has a precision near 1e17, so roundoff in the mode left a raw gradient near 10 and a false
+  warning. Coordinates with curvature at most 1 are judged as before, and the inner solve is
+  unchanged.
 - `plot_uq_distributions` no longer throws ("start and stop must be finite") when a Wald
   variance is finite but too large for a finite plotting range, for example a log-scale
   parameter of a fit whose Hessian is nearly singular. Such a parameter, one with an Inf
