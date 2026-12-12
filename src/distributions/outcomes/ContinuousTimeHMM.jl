@@ -364,7 +364,8 @@ Implements the `Distributions.jl` interface.
 - `transition_matrix::AbstractMatrix{<:Real}`: rate matrix (generator) of shape
   `(n_states, n_states)`. Off-diagonal entries must be non-negative; each row must sum
   to zero within `1e-8` times its largest absolute entry.
-- `emission_dists::Tuple`: tuple of `n_states` emission distributions.
+- `emission_dists`: tuple or vector of `n_states` emission distributions (a vector
+  compiles faster for many states).
 - `initial_dist::Distributions.Categorical`: prior over hidden states at the previous
   observation time.
 - `Δt::Real`: time elapsed since the previous observation.
@@ -524,3 +525,110 @@ function Distributions.params(hmm::ContinuousTimeDiscreteStatesHMM)
 end
 
 Base.length(hmm::ContinuousTimeDiscreteStatesHMM) = 1
+
+
+# Continuous-time version of the cached adjoint: row t propagates with the existing
+# primal routine, q = exp(QᵀΔt_t) v. Reverse pass: v̄ = E ū with E = exp(QΔt) (cached
+# per Δt), Ē_Δt += v ūᵀ, and once per distinct Δt: Q̄ += Δt · L(Δt Qᵀ, Ē_Δt), with L the
+# Fréchet derivative of exp (block-matrix formula). Value-level results are cached
+# across ForwardDiff chunks like the discrete-time ones.
+function _hmm_ct_adjoint_values(
+        v0::AbstractVector, Q::AbstractMatrix, Δts::Vector{Float64}, mode::Symbol,
+        Ev::AbstractMatrix, observed::AbstractVector{Bool}, ::Type{T}
+    ) where {Tg, V, N, T <: ForwardDiff.Dual{Tg, V, N}}
+    n = length(Δts)
+    K = length(v0)
+    key = V[]
+    sizehint!(key, K + K * K + n + K * count(observed))
+    for i in 1:K
+        push!(key, _adj_val(v0[i], T))
+    end
+    for j in 1:K, i in 1:K
+        push!(key, _adj_val(Q[i, j], T))
+    end
+    append!(key, Δts)
+    for t in 1:n
+        observed[t] || continue
+        for k in 1:K
+            push!(key, Ev[k, t])
+        end
+    end
+    run() = _hmm_ct_filter_values(key, n, K, mode, observed, V)
+    (_HMM_ADJ_CACHE_ON[] && V <: AbstractFloat) || return run()
+    shape = vcat(-K, n, hash(mode) % Int, Int.(observed))
+    h, res = _hmm_adj_lookup(key, shape)
+    res === nothing || return res
+    return _hmm_adj_store!(h, key, shape, run())
+end
+
+function _hmm_ct_filter_values(x::Vector{V}, n::Int, K::Int, mode::Symbol, observed, ::Type{V}) where {V}
+    Qp = reshape(x[(K + 1):(K + K * K)], K, K)
+    Δts = Float64[_ct_hmm_primal(x[K + K * K + t]) for t in 1:n]
+    eoff = Vector{Int}(undef, n)
+    o = K + K * K + n
+    for t in 1:n
+        eoff[t] = o
+        observed[t] && (o += K)
+    end
+    vs = Matrix{V}(undef, K, n + 1)
+    qs = Matrix{V}(undef, K, n)
+    vs[:, 1] .= view(x, 1:K)
+    ll = zero(V)
+    lw = Vector{V}(undef, K)
+    Ebar = zeros(V, K, n)
+    @inbounds for t in 1:n
+        qs[:, t] .= _ct_hmm_probabilities_hidden_states(Qp, view(vs, :, t), Δts[t]; mode = mode)
+        if observed[t]
+            for k in 1:K
+                lw[k] = _hmm_log(qs[k, t]) + x[eoff[t] + k]
+            end
+            L = _hmm_logsumexp(lw)
+            isfinite(L) || return (convert(V, -Inf), zeros(V, K), zeros(V, K, K), Ebar)
+            ll += L
+            for k in 1:K
+                vs[k, t + 1] = lw[k] - L > -700.0 ? exp(lw[k] - L) : zero(V)
+            end
+        else
+            vs[:, t + 1] .= view(qs, :, t)
+        end
+    end
+    expm = Dict{Float64, Matrix{V}}()
+    Ebars = Dict{Float64, Matrix{V}}()
+    vbar = zeros(V, K)
+    ubar = Vector{V}(undef, K)
+    @inbounds for t in n:-1:1
+        if observed[t]
+            c = zero(V)
+            for m in 1:K
+                c += vbar[m] * vs[m, t + 1]
+            end
+            for k in 1:K
+                lwbar = vs[k, t + 1] * (one(V) + vbar[k] - c)
+                Ebar[k, t] = lwbar
+                ubar[k] = iszero(qs[k, t]) ? zero(V) : lwbar / qs[k, t]
+            end
+        else
+            ubar .= vbar
+        end
+        Δt = Δts[t]
+        E = get!(() -> _matexp_pade(Qp .* Δt), expm, Δt)
+        Eb = get!(() -> zeros(V, K, K), Ebars, Δt)
+        for j in 1:K, i in 1:K
+            Eb[i, j] += vs[i, t] * ubar[j]
+        end
+        for i in 1:K
+            a = zero(V)
+            for j in 1:K
+                a += E[i, j] * ubar[j]
+            end
+            vbar[i] = a
+        end
+    end
+    Qbar = zeros(V, K, K)
+    for (Δt, Eb) in Ebars
+        At = permutedims(Qp) .* Δt
+        M = [At Eb; zeros(V, K, K) At]
+        Qbar .+= Δt .* view(_matexp_pade(M), 1:K, (K + 1):(2K))
+    end
+    return (ll, vbar, Qbar, Ebar)
+end

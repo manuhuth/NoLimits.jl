@@ -63,6 +63,22 @@ This release changes the plotting API without deprecation paths:
 
 ### Changes
 
+- Hidden Markov models are faster and scale to more states and parameters:
+  - `DiscreteTimeDiscreteStatesHMM` and `ContinuousTimeDiscreteStatesHMM` accept a vector
+    of emission distributions besides a tuple; a vector keeps compilation short for many
+    states.
+  - ForwardDiff gradients and Hessians of the HMM likelihood use a hand-written reverse
+    pass of the forward filter for univariate HMM outcomes. Its value-level work is
+    shared across ForwardDiff chunks, and emissions that are equal on every row are
+    differentiated in their own parameters. Results equal the previous ones up to
+    rounding.
+  - `@formulas` nodes and subexpressions that do not depend on the row (fixed effects,
+    random effects, constant covariates) are evaluated once per individual instead of on
+    every row.
+  - SAEM detects closed-form Baum–Welch M-steps for `DiscreteTransitionMatrix`
+    transition matrices and for Normal (mean, also with an additive random-effect offset,
+    and SD) and Poisson emission parameters of discrete-time HMM outcomes.
+
 - Default behaviour: the inner solve of `Laplace`, `FOCEI`, FOCE and `GHQuadrature` now stops
   on a step of `1e-8` instead of `1e-10` (`NewtonInner(x_abstol = 1e-8)`, #683). With
   `1e-10` most solves stopped only after repeated step halving at the noise floor of log f,

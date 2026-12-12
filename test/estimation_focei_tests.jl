@@ -572,7 +572,8 @@ end
             η = RandomEffect(Normal(0.0, 1.0); column = :ID)
         end
         @formulas begin
-            y ~ Normal(_focei_count_eval(a + η), σ)
+            # `0 * t` keeps the call per row (row-invariant calls are hoisted)
+            y ~ Normal(_focei_count_eval(a + η + 0 * t), σ)
         end
     end
     df = DataFrame(

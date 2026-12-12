@@ -223,27 +223,181 @@ end
 end
 @inline _adj_acc(acc, w, x, ::Type) = acc
 
-function _hmm_dt_filter_adjoint(
-        v0::AbstractVector, Ps::AbstractVector, Es::AbstractVector,
-        observed::AbstractVector{Bool}, ::Type{T}
+# Exact-match cache of the value-level filter results across ForwardDiff chunk passes:
+# every chunk re-runs the likelihood with identical values (only the seeded partials
+# differ), so the K²-per-row forward/backward work is done once and later chunks only
+# contract. Keys compare values bit-for-bit, recursively through nested Duals.
+# ponytail: one global table under a lock, emptied when full (the factor 3 roughly
+# covers the stored adjoints); per-thread tables if the lock shows up in profiles.
+const _HMM_ADJ_CACHE = Dict{UInt, Any}()
+const _HMM_ADJ_LOCK = ReentrantLock()
+# Bound on the cached keys' total bytes; the table is emptied when it would be exceeded.
+const _HMM_ADJ_CACHE_MAXBYTES = 256 * 2^20
+const _HMM_ADJ_CACHE_BYTES = Ref(0)
+const _HMM_ADJ_CACHE_ON = Ref(true)
+
+@inline _vhash(x::ForwardDiff.Dual, h::UInt) = foldl((hh, p) -> _vhash(p, hh), ForwardDiff.partials(x).values; init = _vhash(ForwardDiff.value(x), h))
+@inline _vhash(x::Real, h::UInt) = hash(x, h)
+@inline _vsame(a::ForwardDiff.Dual, b::ForwardDiff.Dual) = _vsame(ForwardDiff.value(a), ForwardDiff.value(b)) &&
+    all(map(_vsame, ForwardDiff.partials(a).values, ForwardDiff.partials(b).values))
+@inline _vsame(a::Real, b::Real) = isequal(a, b)
+@inline _vsame(a, b) = false
+
+function _hmm_adj_hash(key::Vector, shape::Vector{Int})
+    h = hash(shape)
+    for x in key
+        h = _vhash(x, h)
+    end
+    return h
+end
+
+function _hmm_adj_lookup(key::Vector, shape::Vector{Int})
+    h = _hmm_adj_hash(key, shape)
+    hit = lock(_HMM_ADJ_LOCK) do
+        get(_HMM_ADJ_CACHE, h, nothing)
+    end
+    hit !== nothing && hit[1] == shape && length(hit[2]) == length(key) &&
+        all(i -> _vsame(hit[2][i], key[i]), eachindex(key)) && return (h, hit[3])
+    return (h, nothing)
+end
+
+function _hmm_adj_store!(h::UInt, key, shape, res)
+    nb = 3 * sizeof(key)
+    nb > _HMM_ADJ_CACHE_MAXBYTES ÷ 8 && return res
+    lock(_HMM_ADJ_LOCK) do
+        if _HMM_ADJ_CACHE_BYTES[] + nb > _HMM_ADJ_CACHE_MAXBYTES
+            empty!(_HMM_ADJ_CACHE)
+            _HMM_ADJ_CACHE_BYTES[] = 0
+        end
+        _HMM_ADJ_CACHE[h] = (shape, key, res)
+        _HMM_ADJ_CACHE_BYTES[] += nb
+    end
+    return res
+end
+
+# Distinct transition-matrix objects over consecutive rows: group[t] indexes `reps`.
+function _hmm_adj_groups(Ps::AbstractVector)
+    group = Vector{Int}(undef, length(Ps))
+    reps = Int[]
+    for t in eachindex(Ps)
+        if t == 1 || Ps[t] !== Ps[t - 1]
+            push!(reps, t)
+        end
+        group[t] = length(reps)
+    end
+    return group, reps
+end
+
+# Cached value-level results for one individual: (ll, v̄0, P̄ per group, ē as K × n).
+# Ev holds the emission logpdf values (columns of unobserved rows are ignored).
+function _hmm_dt_adjoint_values(
+        v0::AbstractVector, Ps::AbstractVector, Ev::AbstractMatrix, observed::AbstractVector{Bool},
+        group, reps, ::Type{T}
     ) where {Tg, V, N, T <: ForwardDiff.Dual{Tg, V, N}}
     n = length(Ps)
     K = length(v0)
-    vs = Matrix{V}(undef, K, n + 1)     # filtered probabilities, column t+1 after row t
+    key = V[]
+    sizehint!(key, K + K * K * length(reps) + K * count(observed))
+    for i in 1:K
+        push!(key, _adj_val(v0[i], T))
+    end
+    for r in reps, j in 1:K, i in 1:K
+        push!(key, _adj_val(Ps[r][i, j], T))
+    end
+    for t in 1:n
+        observed[t] || continue
+        for k in 1:K
+            push!(key, Ev[k, t])
+        end
+    end
+    # Nested Duals (Laplace Hessians) never repeat across chunks: no caching there.
+    (_HMM_ADJ_CACHE_ON[] && V <: AbstractFloat) || return _hmm_dt_filter_values(key, group, reps, observed, K, V)
+    shape = vcat(K, n, group, Int.(observed))
+    h, res = _hmm_adj_lookup(key, shape)
+    res === nothing || return res
+    return _hmm_adj_store!(h, key, shape, _hmm_dt_filter_values(key, group, reps, observed, K, V))
+end
+
+# Partials of v0 and of the transition matrices, contracted with their adjoints.
+function _hmm_dt_contract_vP(
+        acc, vbar0, Pbars, v0, Ps, reps, ::Type{T}
+    ) where {Tg, V, N, T <: ForwardDiff.Dual{Tg, V, N}}
+    K = length(v0)
+    if eltype(v0) <: T
+        @inbounds for i in 1:K
+            acc = _adj_acc(acc, vbar0[i], v0[i], T)
+        end
+    end
+    if eltype(eltype(Ps)) <: T
+        @inbounds for (g, r) in enumerate(reps), j in 1:K, i in 1:K
+            acc = _adj_acc(acc, Pbars[g][i, j], Ps[r][i, j], T)
+        end
+    end
+    return acc
+end
+
+# Emission rebuilt on the value level, for families whose constructor takes exactly
+# `params(d)` (wrappers such as truncated or censored ones do not); else nothing.
+const _HMMStripFamilies = Union{
+    Normal, LogNormal, Poisson, Bernoulli, Exponential, Gamma, Beta, NegativeBinomial, Weibull,
+}
+function _hmm_em_strip(d::_HMMStripFamilies, ::Type{T}) where {T}
+    ps = Distributions.params(d)
+    all(p -> p isa Union{AbstractFloat, ForwardDiff.Dual}, ps) || return nothing
+    return Base.typename(typeof(d)).wrapper(map(p -> _adj_val(p, T), ps)...)
+end
+_hmm_em_strip(::Any, ::Type) = nothing
+
+struct _HMMEmTag end
+
+# Σ_t ē[k, t] ∂logpdf(d_k, y_t)/∂θ for an emission shared by all rows: differentiate with
+# respect to its m distribution parameters (m-partial Duals) and chain to θ once.
+function _hmm_em_contract(acc, d, ys, rows, ebar_k, ::Type{T}) where {Tg, V, N, T <: ForwardDiff.Dual{Tg, V, N}}
+    ps = Distributions.params(d)
+    m = length(ps)
+    TE = typeof(ForwardDiff.Tag(_HMMEmTag(), V))
+    dd = Base.typename(typeof(d)).wrapper(
+        ntuple(i -> ForwardDiff.Dual{TE}(_adj_val(ps[i], T), ntuple(j -> V(i == j), m)), m)...
+    )
+    G = ntuple(_ -> zero(V), m)
+    for (t, i) in enumerate(rows)
+        w = ebar_k[t]
+        iszero(w) && continue
+        lp = _outcome_logpdf(dd, ys[i])
+        G = G .+ w .* ForwardDiff.partials(lp).values
+    end
+    for i in 1:m
+        acc = _adj_acc(acc, G[i], ps[i], T)
+    end
+    return acc
+end
+
+# Value-level filter and reverse pass on the flattened inputs `x` = [v0; P per group; e of
+# the observed rows]. Returns (ll, v̄0, P̄ per group, ē as K × n).
+function _hmm_dt_filter_values(x::Vector{V}, group, reps, observed, K::Int, ::Type{V}) where {V}
+    n = length(group)
+    Pv(g, i, j) = x[K + (g - 1) * K * K + (j - 1) * K + i]
+    eoff = Vector{Int}(undef, n)
+    o = K + K * K * length(reps)
+    for t in 1:n
+        eoff[t] = o
+        observed[t] && (o += K)
+    end
+    vs = Matrix{V}(undef, K, n + 1)
     qs = Matrix{V}(undef, K, n)
     ss = Vector{V}(undef, n)
-    @inbounds for i in 1:K
-        vs[i, 1] = _adj_val(v0[i], T)
-    end
+    vs[:, 1] .= view(x, 1:K)
     ll = zero(V)
     u = Vector{V}(undef, K)
     lw = Vector{V}(undef, K)
+    Ebar = zeros(V, K, n)
+    Pbars = [zeros(V, K, K) for _ in reps]
     @inbounds for t in 1:n
-        P = Ps[t]
+        g = group[t]
         for j in 1:K
             acc = zero(V)
             for i in 1:K
-                acc += _adj_val(P[i, j], T) * vs[i, t]
+                acc += Pv(g, i, j) * vs[i, t]
             end
             u[j] = acc
         end
@@ -253,12 +407,11 @@ function _hmm_dt_filter_adjoint(
             qs[j, t] = u[j] / s
         end
         if observed[t]
-            e = Es[t]
             for k in 1:K
-                lw[k] = _hmm_log(qs[k, t]) + _adj_val(e[k], T)
+                lw[k] = _hmm_log(qs[k, t]) + x[eoff[t] + k]
             end
             L = _hmm_logsumexp(lw)
-            isfinite(L) || return T(-Inf)
+            isfinite(L) || return (convert(V, -Inf), zeros(V, K), Pbars, Ebar)
             ll += L
             for k in 1:K
                 vs[k, t + 1] = lw[k] - L > -700.0 ? exp(lw[k] - L) : zero(V)
@@ -269,24 +422,18 @@ function _hmm_dt_filter_adjoint(
             end
         end
     end
-    # Reverse pass. Pbar accumulates over consecutive rows sharing one matrix object and
-    # is contracted with that matrix's partials when the object changes.
-    acc = zero(ForwardDiff.Partials{N, V})
     vbar = zeros(V, K)
     qbar = Vector{V}(undef, K)
     ubar = Vector{V}(undef, K)
-    Pbar = zeros(V, K, K)
     @inbounds for t in n:-1:1
         if observed[t]
             c = zero(V)
             for m in 1:K
                 c += vbar[m] * vs[m, t + 1]
             end
-            e = Es[t]
             for k in 1:K
-                w = vs[k, t + 1]
-                lwbar = w * (one(V) + vbar[k] - c)
-                acc = _adj_acc(acc, lwbar, e[k], T)
+                lwbar = vs[k, t + 1] * (one(V) + vbar[k] - c)
+                Ebar[k, t] = lwbar
                 qbar[k] = iszero(qs[k, t]) ? zero(V) : lwbar / qs[k, t]
             end
         else
@@ -301,30 +448,18 @@ function _hmm_dt_filter_adjoint(
         for j in 1:K
             ubar[j] = (qbar[j] - d) / ss[t]
         end
-        P = Ps[t]
+        g = group[t]
+        Pb = Pbars[g]
         for j in 1:K, i in 1:K
-            Pbar[i, j] += vs[i, t] * ubar[j]
+            Pb[i, j] += vs[i, t] * ubar[j]
         end
         for i in 1:K
             a = zero(V)
             for j in 1:K
-                a += _adj_val(P[i, j], T) * ubar[j]
+                a += Pv(g, i, j) * ubar[j]
             end
             vbar[i] = a
         end
-        if t == 1 || Ps[t - 1] !== P
-            if eltype(P) <: T
-                for j in 1:K, i in 1:K
-                    acc = _adj_acc(acc, Pbar[i, j], P[i, j], T)
-                end
-            end
-            fill!(Pbar, zero(V))
-        end
     end
-    if eltype(v0) <: T
-        @inbounds for i in 1:K
-            acc = _adj_acc(acc, vbar[i], v0[i], T)
-        end
-    end
-    return T(ll, acc)
+    return (ll, vbar, Pbars, Ebar)
 end
