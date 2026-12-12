@@ -903,6 +903,10 @@ end
         ra = fit_model(dmm, GHQuadrature(optim_kwargs = (; maxiters = 3)))
         rn = fit_model(dmm, GHQuadrature(level = (η_id = 3, η_site = 3), optim_kwargs = (; maxiters = 3)))
         @test get_objective(ra) == get_objective(rn)
+        # get_loglikelihood_quadrature's :auto takes the same tensor grids (#695). The posterior
+        # is Gaussian, so each rule is exact up to the inner-solve error of the modes.
+        ll = @test_logs (:info, r"level = \d+ \(tensor\)") match_mode = :any get_loglikelihood_quadrature(dmm, ra)
+        @test ll ≈ -get_objective(ra) atol = 1.0e-6
         @test NoLimits.get_params(ra; scale = :untransformed) == NoLimits.get_params(rn; scale = :untransformed)
     end
 

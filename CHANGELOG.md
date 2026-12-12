@@ -1245,9 +1245,21 @@ This release changes the plotting API without deprecation paths:
   cap of 600 iterations with `converged = false`, without the stopping rule firing (#688).
 - The VEM page states that the optimum of the Gaussian evidence lower bound can depend on
   the start values and shows a `Multistart` fit (#681).
+- The GHQuadrature page states that for a `Distributions.Laplace` outcome in a batch with a
+  bounded-support random effect the objective is not continuous in the fixed effects and
+  converges only slowly in the level, so `Laplace`, `SAEM` or `MCEM` should be used (#669).
+  The start-of-fit warning for these batches says the same.
 
 ### Bug fixes
 
+- `get_loglikelihood_quadrature` with `level = :auto` uses the grids of
+  `GHQuadrature(level = :auto)` (#695): a batch of several random effects takes the full
+  tensor grid while it has at most 2000 nodes, also in the refinement, so after a
+  `level = :auto` fit the reported value uses the rule of the fit. It searched Smolyak grids
+  before. The `@info` line marks a tensor level as `(tensor)`.
+- The internal `build_centered_re_measure` no longer accepts `jitter` and `max_tries` (#696).
+  They had no effect: it returns `nothing` whenever `-H` is not positive definite, and
+  `GHQuadrature(scale_fallback = :jitter)` handles such batches.
 - The post-fit check of the empirical Bayes modes (the "EBE gradient tolerance" warning of
   `Laplace`, `FOCEI`, FOCE and `GHQuadrature`, and the final EBE rescue of `SAEM`/`MCEM`)
   divides each gradient coordinate by `sqrt(-H_jj)` where that exceeds 1, with `H` the
