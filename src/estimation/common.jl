@@ -4342,7 +4342,9 @@ Fit a model to data using the specified estimation method.
   fit; a coordinate outside the main fit's bounds is clamped strictly inside them
   (relative margin 1e-8) with a warning. Inside [`Multistart`](@ref) the pre-fit runs
   once per start. Requires a model with random effects; not available when `method`
-  itself is `Pooled`/`PooledMap`.
+  itself is `Pooled`/`PooledMap`. An [`SAEM`](@ref) instance is accepted too: its fit,
+  random effects included, becomes the starting point. For HMM outcomes with closed-form
+  Baum–Welch updates this is fast and lets `Laplace` converge in far fewer iterations.
 - `fit_options_pooled_init::NamedTuple = NamedTuple()`: extra keyword arguments for the
   pooled pre-fit (same keywords as `fit_model`, e.g. `constants`, `penalty`,
   `serialization`). By default the pre-fit inherits `constants`, `penalty`,

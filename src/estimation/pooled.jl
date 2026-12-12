@@ -1597,10 +1597,10 @@ function _pooled_init_theta(
         error("pooled_init requires a model with random effects.")
     pooled_method = if pooled_init === true
         _default_pooled_init_method(dm, method, get(kwargs_nt, :constants, NamedTuple()))
-    elseif pooled_init isa Pooled || pooled_init isa PooledMap
+    elseif pooled_init isa Pooled || pooled_init isa PooledMap || pooled_init isa SAEM
         pooled_init
     else
-        error("pooled_init must be false, true, or a Pooled/PooledMap instance.")
+        error("pooled_init must be false, true, or a Pooled/PooledMap/SAEM instance.")
     end
     base = (;
         constants = get(kwargs_nt, :constants, NamedTuple()),
@@ -1617,6 +1617,8 @@ function _pooled_init_theta(
         _freeze_on_data_only = true,
     )
     haskey(kwargs_nt, :rng) && (base = merge(base, (rng = kwargs_nt.rng,)))
+    # an SAEM pre-fit estimates the random-effect parameters itself: nothing to freeze
+    pooled_method isa SAEM && (base = Base.structdiff(base, NamedTuple{(:_freeze_on_data_only,)}))
     pooled_kwargs = merge(base, fit_options)
     res = try
         _fit_model(dm, pooled_method; pooled_kwargs...)

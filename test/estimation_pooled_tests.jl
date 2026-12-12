@@ -812,6 +812,14 @@ end
     )
     @test θi3.b == 0.1
 
+    # an SAEM pre-fit is accepted and estimates ω itself (not frozen)
+    θs = NoLimits._pooled_init_theta(
+        dm, NoLimits.Laplace(), NoLimits.SAEM(; maxiters = 30, progress = false), NamedTuple(),
+        (; serialization = NoLimits.EnsembleSerial(), rng = Xoshiro(1))
+    )
+    @test θs.μ ≈ 1.2 atol = 0.2
+    @test θs.ω != 0.5
+
     # ω held at its true value: see the note on the assertion below.
     _POOLED_WARM_CST = (; ω = 0.5)
 
