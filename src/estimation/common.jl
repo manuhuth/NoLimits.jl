@@ -3814,8 +3814,7 @@ function _quadrature_batch_ll(
             else
                 mk = _ghq_kink_measure(dm, info, θu_re, const_cache, ll_cache, b_star)
                 mk !== nothing ? mk : build_centered_re_measure(
-                        b_star, info, bi, θu_re, const_cache, dm, ll_cache;
-                        jitter = jitter
+                        b_star, info, bi, θu_re, const_cache, dm, ll_cache
                     )
             end
             if re_measure !== nothing

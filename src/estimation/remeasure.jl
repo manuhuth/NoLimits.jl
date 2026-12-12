@@ -798,14 +798,15 @@ end
     _re_free_prior_logf(f.dm, f.info, f.θ_re, b, f.cache; tctx = f.tctx, own = f.own)
 
 """
-    build_centered_re_measure(b_star, batch_info, bi, θu, const_cache, dm, ll_cache; jitter, max_tries)
+    build_centered_re_measure(b_star, batch_info, bi, θu, const_cache, dm, ll_cache; θ_prior, H_star)
 
 Build a `CenteredREMeasure` for AGHQ, centering the quadrature nodes at `b_star`
 and scaling by the inverse Cholesky of the negative log-posterior Hessian at b* (of the
 Fisher-information curvature in a batch with a nonsmooth outcome, `_nonsmooth_class` 1).
 
-Returns `nothing` if `-H` does not factor without jitter, i.e. if it is indefinite
-(`b_star` is not a mode). Ill-conditioning alone is fine — `S` only places the nodes.
+Returns `nothing` if `-H` is not positive definite (`b_star` is not a mode); no jitter is
+added here, `GHQuadrature(scale_fallback = :jitter)` scales such a batch instead.
+Ill-conditioning alone is fine — `S` only places the nodes.
 The caller handles `nothing`: the `GHQuadrature` objective (via `_ghq_adaptive_measure`)
 keeps the prior-centered rule for that batch; `get_loglikelihood_quadrature` uses its
 `fallback` Monte Carlo integrator, or throws when none is given.
@@ -823,8 +824,6 @@ function build_centered_re_measure(
         const_cache,
         dm::DataModel,
         ll_cache::_LLCache;
-        jitter::Float64 = 1.0e-6,
-        max_tries::Int = 6,
         θ_prior::ComponentArray = θu,
         H_star::Union{Nothing, AbstractMatrix} = nothing
     )
@@ -854,8 +853,8 @@ function build_centered_re_measure(
     # merely ill-conditioned -H sent well-behaved batches back to the prior-centered rule
     # of issue #98, whose signed sum turns negative, which makes the objective jump to
     # +Inf for those θ (issue #151).
-    chol, used_jitter = _laplace_cholesky_negH(H; jitter = jitter, max_tries = max_tries)
-    (chol === nothing || chol.info != 0 || !iszero(used_jitter)) && return nothing
+    chol = cholesky(Symmetric(-H); check = false)
+    issuccess(chol) || return nothing
     L = chol.L  # lower triangular, L*L' = -H
     # The struct's invariant is S*S' = (-H)^{-1}, which is what whitens the integrand
     # (S'(-H)S = I). That is the lower Cholesky factor of the INVERSE, not inv(L):

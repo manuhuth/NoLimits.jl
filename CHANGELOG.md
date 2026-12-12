@@ -1253,6 +1253,9 @@ This release changes the plotting API without deprecation paths:
   tensor grid while it has at most 2000 nodes, also in the refinement, so after a
   `level = :auto` fit the reported value uses the rule of the fit. It searched Smolyak grids
   before. The `@info` line marks a tensor level as `(tensor)`.
+- The internal `build_centered_re_measure` no longer accepts `jitter` and `max_tries` (#696).
+  They had no effect: it returns `nothing` whenever `-H` is not positive definite, and
+  `GHQuadrature(scale_fallback = :jitter)` handles such batches.
 - The post-fit check of the empirical Bayes modes (the "EBE gradient tolerance" warning of
   `Laplace`, `FOCEI`, FOCE and `GHQuadrature`, and the final EBE rescue of `SAEM`/`MCEM`)
   divides each gradient coordinate by `sqrt(-H_jj)` where that exceeds 1, with `H` the
