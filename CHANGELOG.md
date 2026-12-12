@@ -70,7 +70,9 @@ This release changes the plotting API without deprecation paths:
   a FOCEI fit of a three-compartment model took about half the time, with the -2LL changed by
   at most 0.002. Pass `inner_optimizer = NewtonInner(x_abstol = 1e-10)` (FOCEI:
   `NewtonInner(curvature = FisherInformationCurvature(true), x_abstol = 1e-10)`) for the
-  previous default.
+  previous default. The finite-difference Wald Hessian of `Laplace`/`FOCEI` solves its inner
+  problems with `x_abstol = 1e-12` (unless the fit set a tighter value), as the mode error of
+  a step-stopped solve would be divided by the difference step.
 - `VEM` gains `refine_tol = 5e-4` (Refs #685): the L-BFGS stage of the refinement hands over
   to the Newton finish as soon as one iteration lowers the objective, the negative marginal
   log-likelihood, by less than `refine_tol` (1e-3 in -2 log-likelihood). This is a normal
