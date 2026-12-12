@@ -238,6 +238,15 @@ This release changes the plotting API without deprecation paths:
   exact Hessian, and `fit_model` warns; in a batch of the first kind the gradient now
   carries the derivative of a mode held on a kink as well, and `get_marginal_likelihood`
   takes the exact Hessian, where it raised an error.
+- `GHQuadrature` (#692): a batch whose empirical-Bayes mode is not stationary is lifted to
+  the outer Duals, so the gradient carries the derivative of the mode. `level = :auto` uses
+  the full tensor grid of the one-dimensional rules for a batch of several random effects
+  when it has at most 2000 nodes, and the Smolyak grid otherwise. New keywords:
+  `scale_fallback = :prior` (default; `:jitter` and `:gauss_newton` scale the nodes of a
+  batch whose `-H` at the mode is not positive definite) and `laplace_start = false`
+  (`true` starts the quadrature fit from a `Laplace` fit, noted in
+  `get_notes(res).laplace_start`). Fits with `level = :auto` and several random effects per
+  batch change their objective value and estimate.
 - `get_re_indices(dm, i::Int)` looks `i` up as a primary-id value first and as a
   position only otherwise, as `get_individual` does (#488).
 - `simulate_data` uses eager interpolants for lazy Vern solvers on dense solves with
