@@ -163,7 +163,7 @@ end
 # Returns the normalized level: any `Integer` (Int8, UInt, ...) becomes `Int`, so the
 # `level isa Int` dispatch below cannot mistake an isotropic level for an anisotropic one.
 function _check_ghq_level(level)
-    level === :auto && return :auto
+    (level === :auto || level isa _GHQTensorLevel) && return level
     bad(l) = !(l isa Integer) || l < 1
     if level isa NamedTuple
         isempty(level) && throw(ArgumentError("GHQuadrature: anisotropic `level` must not be empty."))

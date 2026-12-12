@@ -1248,6 +1248,11 @@ This release changes the plotting API without deprecation paths:
 
 ### Bug fixes
 
+- `get_loglikelihood_quadrature` with `level = :auto` uses the grids of
+  `GHQuadrature(level = :auto)` (#695): a batch of several random effects takes the full
+  tensor grid while it has at most 2000 nodes, also in the refinement, so after a
+  `level = :auto` fit the reported value uses the rule of the fit. It searched Smolyak grids
+  before. The `@info` line marks a tensor level as `(tensor)`.
 - The post-fit check of the empirical Bayes modes (the "EBE gradient tolerance" warning of
   `Laplace`, `FOCEI`, FOCE and `GHQuadrature`, and the final EBE rescue of `SAEM`/`MCEM`)
   divides each gradient coordinate by `sqrt(-H_jj)` where that exceeds 1, with `H` the

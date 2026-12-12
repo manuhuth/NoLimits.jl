@@ -3595,8 +3595,10 @@ Laplace, FOCEI, VEM, SAEM, MCEM, GHQuadrature.
 # Keyword Arguments
 - `level`: Smolyak accuracy level. The default `:auto` starts at the level of a
   `GHQuadrature` fit (otherwise at the `GHQuadrature(level = :auto)` base level `L`: 3, or
-  5, 7 or 4 for bounded random effects, see [`GHQuadrature`](@ref)) and refines it. It
-  uses Smolyak grids, also after a `level = :auto` fit whose batches used tensor grids. With scalar random
+  5, 7 or 4 for bounded random effects, see [`GHQuadrature`](@ref)) and refines it. Its
+  grids are those of `GHQuadrature(level = :auto)`: a batch of several random effects uses
+  the full tensor grid while it has at most 2000 nodes, else the Smolyak grid; after a
+  `GHQuadrature` fit with an integer or `NamedTuple` level, Smolyak grids. With scalar random
   effects it compares level L with 2L + 1, as the `GHQuadrature(level = :auto)` fit does,
   and returns the finer value once the two agree within 0.01 nats. With
   multi-dimensional batches, whose quadrature error alternates between odd and even
@@ -3909,21 +3911,25 @@ function _quadrature_auto_level(dm::DataModel, res::FitResult, kw; tol = 1.0e-2,
     _, batch_infos, _ = _build_re_chart_batch_infos(dm, cre)
     infos = [info for info in batch_infos if get_n_b(info) > 0]
     fit_lvl = get_result(res) isa GHQuadratureResult ? _ghq_fit_level(res) : :auto
+    # the grid choice of `GHQuadrature(level = :auto)`: tensor grids within the node budget (#695)
+    tensor = fit_lvl isa _GHQTensorLevel ||
+        (fit_lvl === :auto && any(info -> _ghq_auto_batch_level(dm, info) isa _GHQTensorLevel, infos))
+    rule(l) = tensor ? _GHQTensorLevel(l) : l
     fit_lvl isa _GHQTensorLevel && (fit_lvl = fit_lvl.level)
     lvl = fit_lvl isa Integer ? Int(fit_lvl) :
         maximum((_ghq_auto_level(dm, info) for info in infos); init = 3)
     scalar = maximum(get_n_b, infos; init = 0) <= 1
     max_level === nothing &&
         (max_level = scalar ? _QUAD_AUTO_MAX_LEVEL_SCALAR : _QUAD_AUTO_MAX_LEVEL_MULTI)
-    ll(l) = _loglikelihood_quadrature_level(dm, res, l; kw..., rng = copy(kw.rng), kink_check = l == lvl)
+    ll(l) = _loglikelihood_quadrature_level(dm, res, rule(l); kw..., rng = copy(kw.rng), kink_check = l == lvl)
     # same node budget at which _check_batch_grid_sizes starts warning
-    fits(l) = all(info -> _batch_grid_bound(dm, info, l) <= 10_000, infos)
-    return _quadrature_auto_search(ll, fits, lvl, max_level, scalar, tol)
+    fits(l) = all(info -> _batch_grid_bound(dm, info, rule(l)) <= 10_000, infos)
+    return _quadrature_auto_search(ll, fits, lvl, max_level, scalar, tol; rule)
 end
 
 # The level search of `_quadrature_auto_level` on a value function `ll(level)` and a budget
 # test `fits(level)`.
-function _quadrature_auto_search(ll, fits, lvl::Int, max_level::Int, scalar::Bool, tol)
+function _quadrature_auto_search(ll, fits, lvl::Int, max_level::Int, scalar::Bool, tol; rule = identity)
     prev = ll(lvl)
     step_prev = NaN
     seen = nothing
@@ -3949,7 +3955,7 @@ function _quadrature_auto_search(ll, fits, lvl::Int, max_level::Int, scalar::Boo
                 why = "levels $(lvl) and $(nxt) agree within $(tol)" *
                     (scalar || step == 0 ? "" : ", closer than levels $(lvl - 2) and $(lvl)") *
                     (checked ? ", and so do levels $(other) and $(nxt)" : "")
-                @info "get_loglikelihood_quadrature: level = $(nxt) ($(why))."
+                @info "get_loglikelihood_quadrature: level = $(rule(nxt)) ($(why))."
                 return cur
             end
             seen = (other, nxt, gap)
