@@ -310,6 +310,54 @@ function _ct_hmm_uniformization(Q::AbstractMatrix, p0::AbstractVector, Δt::Real
     return p
 end
 
+# exp(QΔt) (row = start state) by uniformization on the whole matrix with BLAS products; the
+# stopping rule of `_ct_hmm_uniformization` applied to the smallest positive entry.
+function _ct_hmm_uniformization_matrix(Q::Matrix{Float64}, Δt::Float64, kmin::Int)
+    n = size(Q, 1)
+    q = maximum(i -> -Q[i, i], 1:n)
+    q > 0 || (q = Δt > 0 ? inv(Δt) : 1.0)
+    x = q * Δt
+    P = Q ./ q
+    for i in 1:n
+        P[i, i] += 1
+    end
+    V = Matrix{Float64}(I, n, n)
+    W = similar(V)
+    w = exp(-x)
+    E = w .* V
+    k = 0
+    while true
+        k += 1
+        mul!(W, V, P)
+        V, W = W, V
+        w *= x / k
+        E .+= w .* V
+        (k >= kmin && k + 2 > x) || continue
+        tail = w * x / (k + 1) / (1 - x / (k + 2))
+        tail * (k + 1)^2 > eps(Float64) * minimum(e -> e > 0 ? e : Inf, E) || break
+    end
+    return E
+end
+
+# Propagators for the forward filters: a Δt that repeats at least K/2 times (Float64, in the
+# uniformization regime) gets exp(QΔt) once; the steps then cost one mat-vec each.
+# ponytail: K/2 is a rough break-even from a benchmark (1.7–2.8× at T = 50, K = 10–50).
+function _ct_hmm_step_propagators(Q::AbstractMatrix, Δts::Vector{Float64}, mode::Symbol, kmin::Int)
+    props = Dict{Float64, Matrix{Float64}}()
+    (Q isa Matrix{Float64} && mode === :expv && !_nl_within_enzyme(nothing) && all(isfinite, Q)) || return props
+    K = size(Q, 1)
+    max_exit = maximum(i -> -Q[i, i], 1:K)
+    counts = Dict{Float64, Int}()
+    for Δt in Δts
+        counts[Δt] = get(counts, Δt, 0) + 1
+    end
+    for (Δt, c) in counts
+        (c >= max(2, K ÷ 2) && max_exit * Δt <= _CT_HMM_EQUIL_THRESHOLD) || continue
+        props[Δt] = _ct_hmm_uniformization_matrix(Q, Δt, kmin)
+    end
+    return props
+end
+
 # `expv` takes a number of Taylor substeps proportional to ‖QΔt‖, so extreme rates made a
 # single propagation run for minutes (#371). Past the equilibrium threshold (and when the
 # stationary shortcut does not apply) use Padé scaling and squaring of exp(QᵀΔt), whose
@@ -613,8 +661,14 @@ function _hmm_ct_filter_values(x::Vector{V}, n::Int, K::Int, mode::Symbol, obser
     lw = Vector{V}(undef, K)
     Ebar = zeros(V, K, n)
     mode, kmin = _ct_hmm_resolve_mode(Qp, mode)
+    props = _ct_hmm_step_propagators(Qp, Δts, mode, kmin)
     @inbounds for t in 1:n
-        qs[:, t] .= _ct_hmm_probabilities_hidden_states(Qp, view(vs, :, t), Δts[t]; mode = mode, kmin = kmin)
+        E = get(props, Δts[t], nothing)
+        if E === nothing
+            qs[:, t] .= _ct_hmm_probabilities_hidden_states(Qp, view(vs, :, t), Δts[t]; mode = mode, kmin = kmin)
+        else
+            mul!(view(qs, :, t), transpose(E), view(vs, :, t))
+        end
         if observed[t]
             for k in 1:K
                 lw[k] = _hmm_log(qs[k, t]) + x[eoff[t] + k]
@@ -680,8 +734,10 @@ function _hmm_ct_forward_ll(
     lw = similar(v)
     ll = 0.0
     mode, kmin = _ct_hmm_resolve_mode(Q, mode)
+    props = _ct_hmm_step_propagators(Q, Δts, mode, kmin)
     for t in eachindex(Δts)
-        u = _ct_hmm_probabilities_hidden_states(Q, v, Δts[t]; mode = mode, kmin = kmin)
+        E = get(props, Δts[t], nothing)
+        u = E === nothing ? _ct_hmm_probabilities_hidden_states(Q, v, Δts[t]; mode = mode, kmin = kmin) : transpose(E) * v
         _hmm_forward_step!(v, u, lw, Ev, t, observed[t]) || return -Inf
         ll += observed[t] ? lw[1] : 0.0
     end

@@ -656,4 +656,21 @@ end
         @test ForwardDiff.gradient(fb, r0) ≈ ForwardDiff.gradient(fa, r0) rtol = 1.0e-10
         @test ForwardDiff.hessian(fb, r0) ≈ ForwardDiff.hessian(fa, r0) rtol = 1.0e-8
     end
+    # propagator for repeated Δt: rows of exp(QΔt) equal the vector uniformization entrywise
+    for Δt in (1.0e-3, 1.0)
+        E = NoLimits._ct_hmm_uniformization_matrix(ring(r0), Δt, kd)
+        for i in 1:8
+            ei = zeros(8)
+            ei[i] = 1.0
+            @test E[i, :] ≈ NoLimits._ct_hmm_uniformization(ring(r0), ei, Δt) rtol = 1.0e-12
+        end
+    end
+    Ev = [sin(k + t) for k in 1:8, t in 1:40]
+    obs = trues(40)
+    obs[7] = false
+    v0 = fill(1 / 8, 8)
+    ll_cached = NoLimits._hmm_ct_forward_ll(v0, ring(r0), fill(0.5, 40), :auto, Ev, obs)
+    ll_steps = NoLimits._hmm_ct_forward_ll(v0, ring(r0), [0.5 + 1.0e-14 * t for t in 1:40], :auto, Ev, obs)
+    @test !isempty(NoLimits._ct_hmm_step_propagators(ring(r0), fill(0.5, 40), :expv, kd))
+    @test ll_cached ≈ ll_steps rtol = 1.0e-11
 end

@@ -85,7 +85,9 @@ This release changes the plotting API without deprecation paths:
     instead of at least one per state, with a vectorized inner loop. Values are equal up to
     rounding. Laplace's inner η-Hessian uses the generic Dual filter for continuous-time
     HMMs whose generator does not depend on the random effects (the hand-written gradient
-    made it several times slower there).
+    made it several times slower there). When a Δt repeats within an individual (regular
+    sampling), the forward filter builds the transition matrix exp(QΔt) once and applies it
+    at each step (1.6–4× faster filter for K = 5–50).
   - Transition and generator matrices are validated on their values, once per matrix
     object, instead of on every row with all derivative parts.
   - Comprehensions over a literal range in `@formulas` (`[f(k) for k in 1:K]`) compile to
