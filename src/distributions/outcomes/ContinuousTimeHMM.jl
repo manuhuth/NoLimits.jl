@@ -632,3 +632,20 @@ function _hmm_ct_filter_values(x::Vector{V}, n::Int, K::Int, mode::Symbol, obser
     end
     return (ll, vbar, Qbar, Ebar)
 end
+
+# Forward filter only (Float64 log-likelihood) for a shared generator and per-row Δt.
+function _hmm_ct_forward_ll(
+        v0::AbstractVector, Q::AbstractMatrix, Δts::Vector{Float64}, mode::Symbol,
+        Ev::AbstractMatrix, observed::AbstractVector{Bool}
+    )
+    K = length(v0)
+    v = Vector{Float64}(v0)
+    lw = similar(v)
+    ll = 0.0
+    for t in eachindex(Δts)
+        u = _ct_hmm_probabilities_hidden_states(Q, v, Δts[t]; mode = mode)
+        _hmm_forward_step!(v, u, lw, Ev, t, observed[t]) || return -Inf
+        ll += observed[t] ? lw[1] : 0.0
+    end
+    return ll
+end

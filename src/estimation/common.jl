@@ -6212,6 +6212,7 @@ function _ll_rows_hmm_adjoint_col(
     em = _hmm_collect_emissions(Ems, ems1, observed, ys, rows, K, T, d1)
     em === nothing && return T(-Inf)
     Ev, Ed, shared = em
+    T <: ForwardDiff.Dual || return ll + _hmm_ct_forward_ll(d1.initial_dist.p, Q, Δts, d1.propagation_mode, Ev, observed)
     res = try
         _hmm_ct_adjoint_values(d1.initial_dist.p, Q, Δts, d1.propagation_mode, Ev, observed, T)
     catch err
@@ -6270,6 +6271,7 @@ function _ll_rows_hmm_adjoint_col(
     em = _hmm_collect_emissions(Ems, ems1, observed, ys, rows, K, T, d1)
     em === nothing && return T(-Inf)
     Ev, Ed, shared = em
+    T <: ForwardDiff.Dual || return ll + _hmm_dt_forward_ll(d1.initial_dist.p, Ps, Ev, observed)
     group, reps = _hmm_adj_groups(Ps)
     res = _hmm_dt_adjoint_values(d1.initial_dist.p, Ps, Ev, observed, group, reps, T)
     return ll + _hmm_dt_assemble(res, d1, Ps, reps, ems1, shared, Ed, ys, rows, observed, T)
@@ -6286,11 +6288,11 @@ _hmm_state_logpdf(::_MVHMM, d, row) = _mv_emission_logpdf(d, row)
 # otherwise the Dual logpdfs are kept in Ed.
 function _hmm_collect_emissions(Ems::Vector, ems1, observed, ys, rows, K::Int, ::Type{T}, d1) where {T}
     n = length(rows)
-    stripped = map(d -> _hmm_em_strip(d, T), ems1)
-    shared = all(!isnothing, stripped) && all(e -> e === ems1, Ems)
+    stripped = T <: ForwardDiff.Dual ? map(d -> _hmm_em_strip(d, T), ems1) : nothing
+    shared = stripped !== nothing && all(!isnothing, stripped) && all(e -> e === ems1, Ems)
     Vt = ForwardDiff.valtype(T)
     Ev = Matrix{Vt}(undef, K, n)
-    Ed = shared ? Matrix{T}(undef, 0, 0) : Matrix{T}(undef, K, n)
+    Ed = (shared || !(T <: ForwardDiff.Dual)) ? Matrix{T}(undef, 0, 0) : Matrix{T}(undef, K, n)
     try
         for (t, i) in enumerate(rows)
             observed[t] || continue
@@ -6300,7 +6302,7 @@ function _hmm_collect_emissions(Ems::Vector, ems1, observed, ys, rows, K::Int, :
                     Ev[k, t] = convert(Vt, _outcome_logpdf(stripped[k], y))
                 else
                     e = convert(T, _hmm_state_logpdf(d1, Ems[t][k], y))
-                    Ed[k, t] = e
+                    isempty(Ed) || (Ed[k, t] = e)
                     Ev[k, t] = ForwardDiff.value(e)
                 end
             end
@@ -6338,7 +6340,8 @@ function _ll_rows_hmm(
         obs_f::F, ctx::C, sol_acc::SA, const_cov::CC, obs_series::OS,
         vrows::Vector{V}, i_start::Int, ::Type{T}
     ) where {F, C, SA, CC, OS, V, T}
-    if T <: ForwardDiff.Dual && _HMM_DT_ADJOINT[]
+    # Float64 too: one forward loop over collected rows instead of per-row HMM objects.
+    if (T <: ForwardDiff.Dual || T === Float64) && _HMM_DT_ADJOINT[]
         r = _ll_rows_hmm_adjoint(obs_f, ctx, sol_acc, const_cov, obs_series, vrows, i_start, T)
         r === nothing || return r
     end

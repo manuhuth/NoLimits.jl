@@ -301,6 +301,53 @@ function _hmm_adj_groups(Ps::AbstractVector)
     return group, reps
 end
 
+# Forward filter only (Float64 log-likelihood), on collected rows: Ps[t] propagates into
+# row t, Ev[:, t] are the emission log-densities of the observed rows.
+function _hmm_dt_forward_ll(v0::AbstractVector, Ps::AbstractVector, Ev::AbstractMatrix, observed::AbstractVector{Bool})
+    K = length(v0)
+    v = Vector{Float64}(v0)
+    u = similar(v)
+    lw = similar(v)
+    ll = 0.0
+    @inbounds for t in eachindex(Ps)
+        P = Ps[t]
+        for j in 1:K
+            a = 0.0
+            for i in 1:K
+                a += P[i, j] * v[i]
+            end
+            u[j] = a
+        end
+        _hmm_forward_step!(v, u, lw, Ev, t, observed[t]) || return -Inf
+        ll += observed[t] ? lw[1] : 0.0
+    end
+    return ll
+end
+
+# Shared update of the filtered state from the propagated (unnormalized) u. For an
+# observed row the row's log-likelihood is left in lw[1]. Returns false on a
+# non-finite likelihood.
+@inline function _hmm_forward_step!(v, u, lw, Ev, t, obs::Bool)
+    K = length(v)
+    s = sum(u)
+    if obs
+        @inbounds for k in 1:K
+            lw[k] = _hmm_log(u[k] / s) + Ev[k, t]
+        end
+        L = _hmm_logsumexp(lw)
+        isfinite(L) || return false
+        @inbounds for k in 1:K
+            v[k] = lw[k] - L > -700.0 ? exp(lw[k] - L) : 0.0
+        end
+        lw[1] = L
+    else
+        @inbounds for k in 1:K
+            v[k] = u[k] / s
+        end
+    end
+    return true
+end
+
 # Cached value-level results for one individual: (ll, v̄0, P̄ per group, ē as K × n).
 # Ev holds the emission logpdf values (columns of unobserved rows are ignored).
 function _hmm_dt_adjoint_values(
