@@ -100,13 +100,9 @@ This release changes the plotting API without deprecation paths:
   starts the final solve from the mode with the higher log-joint density. Fits with
   `warm_starts` or mini-batching are unchanged, as are fits where the fresh modes are already
   the better ones.
-- `Laplace`, `FOCEI` and FOCE: where the freshly solved modes give a higher objective at the
-  estimate than the one the optimizer accepted, the inner problems are solved again from the
-  accepted iterate's modes, and that objective is reported if it is finite, lower and its modes
-  meet the EBE gradient tolerance (Refs #674). The returned empirical Bayes estimates are those
-  modes, and the post-fit checks run on them. In smoke runs (Laplace, seed 1) this removed the
-  gap of 3.1 to 9.0 on three PK models; all three stay not converged because a mode is near a
-  point where it splits. Fits without such a gap are unchanged.
+- `Laplace`, `FOCEI` and FOCE: a gap between the objective at the tracked and at the freshly
+  solved modes is reported with the freshly solved modes and marks the fit as not converged
+  (Refs #674).
 
 - Default behaviour: `SAEM(auto_small_n_chains)` defaults to `nothing` (Refs #684), which
   keeps the automatic chain increase for few individuals except for models with a
