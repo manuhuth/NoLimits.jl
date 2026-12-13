@@ -63,6 +63,10 @@ This release changes the plotting API without deprecation paths:
 
 ### Changes
 
+- New estimator `HMMEM` for models with an HMM outcome and random effects: an SAEM
+  phase (MCMC over the random effects, closed-form Baum–Welch M-step where possible),
+  then MCEM from the SAEM estimate. It reuses the SAEM and MCEM drivers; the result is
+  the MCEM fit.
 - Hidden Markov models are faster and scale to more states and parameters:
   - `DiscreteTimeDiscreteStatesHMM` and `ContinuousTimeDiscreteStatesHMM` accept a vector
     of emission distributions besides a tuple; a vector keeps compilation short for many
