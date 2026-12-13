@@ -793,7 +793,8 @@ end
     dm_ref = DataModel(model_ref, df; primary_id = :ID, time_col = :t)
     ll = NoLimits.loglikelihood(dm, θ, ComponentArray())
     @test isfinite(ll)
-    @test ll == NoLimits.loglikelihood(dm_ref, θ, ComponentArray())
+    # different filter paths (shared vs per-row generator): equal up to rounding
+    @test ll ≈ NoLimits.loglikelihood(dm_ref, θ, ComponentArray()) rtol = 1.0e-12
 end
 
 @testset "range comprehensions are lowered to typed loops" begin
