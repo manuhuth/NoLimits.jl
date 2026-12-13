@@ -635,4 +635,25 @@ end
         @test all(>(0), b)
         @test b ≈ a rtol = 1.0e-12
     end
+    # sparse cycle (bidirectional ring, reach depth 4): tiny entries and derivatives
+    ring(r) = (
+        Q = zeros(eltype(r), 8, 8); for i in 1:8
+            Q[i, mod1(i + 1, 8)] = r[1]; Q[i, mod1(i - 1, 8)] = r[2]; Q[i, i] = -(r[1] + r[2])
+        end; Q
+    )
+    r0 = [0.7, 0.3]
+    md, kd = NoLimits._ct_hmm_resolve_mode(ring(r0), :auto)
+    @test (md, kd) == (:expv, 4)
+    e1 = [1.0; zeros(7)]
+    for Δt in (1.0e-3, 1.0)
+        a = NoLimits._ct_hmm_uniformization(ring(r0), e1, Δt)
+        b = NoLimits._ct_hmm_uniformization(ring(r0), e1, Δt; kmin = kd)
+        @test all(>(0), b)
+        @test b ≈ a rtol = 1.0e-12
+        w = collect(1.0:8.0)
+        fa(r) = log(sum(NoLimits._ct_hmm_uniformization(ring(r), e1, Δt) .* w))
+        fb(r) = log(sum(NoLimits._ct_hmm_uniformization(ring(r), e1, Δt; kmin = kd) .* w))
+        @test ForwardDiff.gradient(fb, r0) ≈ ForwardDiff.gradient(fa, r0) rtol = 1.0e-10
+        @test ForwardDiff.hessian(fb, r0) ≈ ForwardDiff.hessian(fa, r0) rtol = 1.0e-8
+    end
 end

@@ -6185,6 +6185,8 @@ function _ll_rows_hmm_adjoint_col(
     # Shared generator object and data-valued Δt (the hoisted case); otherwise generic.
     d1.Δt isa ForwardDiff.Dual && return nothing
     Q = d1.transition_matrix
+    # Without partials of this Dual level in Q (Laplace's η-Hessian) the generic Dual filter is cheaper.
+    T <: ForwardDiff.Dual && !(eltype(Q) <: ForwardDiff.Dual{ForwardDiff.tagtype(T)}) && return nothing
     K = d1.n_states
     n = length(vrows) - i_start + 1
     Δts = Vector{Float64}(undef, n)
