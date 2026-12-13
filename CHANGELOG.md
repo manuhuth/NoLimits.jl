@@ -97,7 +97,7 @@ This release changes the plotting API without deprecation paths:
     SAEM is fast, and `Laplace` started from it converges in far fewer iterations.
   - SAEM detects closed-form Baum–Welch M-steps for `DiscreteTransitionMatrix`
     transition matrices and for Normal (mean, also with an additive random-effect offset,
-    and SD) and Poisson emission parameters of discrete-time HMM outcomes.
+    and SD), Poisson and Bernoulli emission parameters of discrete-time HMM outcomes.
 
 - Default behaviour: the inner solve of `Laplace`, `FOCEI`, FOCE and `GHQuadrature` now stops
   on a step of `1e-8` instead of `1e-10` (`NewtonInner(x_abstol = 1e-8)`, #683). With
