@@ -49,6 +49,41 @@ function _ct_hmm_topological_order(adj::Vector{Vector{Int}})
     return (k == n + 1) ? order : nothing
 end
 
+# Filters decide once per generator: :auto on a cyclic graph always falls through to :expv,
+# and the uniformization stopping rule may start at the graph's reach depth.
+function _ct_hmm_resolve_mode(Q, mode::Symbol)
+    adj = _ct_hmm_adjacency(Q; atol = 0.0)
+    cyclic = mode === :auto && _ct_hmm_topological_order(adj) === nothing
+    return (cyclic ? :expv : mode), _ct_hmm_reach_depth(adj)
+end
+
+# Longest shortest path of the transition graph (BFS from every state). After that many
+# uniformization terms every state reachable from the start already has positive mass.
+function _ct_hmm_reach_depth(adj::Vector{Vector{Int}})
+    n = length(adj)
+    d = 1
+    dist = Vector{Int}(undef, n)
+    queue = Vector{Int}(undef, n)
+    for s in 1:n
+        fill!(dist, -1)
+        dist[s] = 0
+        queue[1] = s
+        h, tl = 1, 1
+        while h <= tl
+            v = queue[h]
+            h += 1
+            for u in adj[v]
+                dist[u] < 0 || continue
+                dist[u] = dist[v] + 1
+                d = max(d, dist[u])
+                tl += 1
+                queue[tl] = u
+            end
+        end
+    end
+    return d
+end
+
 function _ct_hmm_probabilities_pathsum_dag(
         transition_matrix::AbstractMatrix{<:Real},
         initial_p::AbstractVector{<:Real},
@@ -232,7 +267,7 @@ end
 # entry is nonnegative and accurate relative to itself. The truncated Taylor series of
 # `expv` is accurate relative to the norm of the vector only and returned negative or zero
 # values for entries far below it (#556). q and the stopping rule use primal values.
-function _ct_hmm_uniformization(Q::AbstractMatrix, p0::AbstractVector, Δt::Real)
+function _ct_hmm_uniformization(Q::AbstractMatrix, p0::AbstractVector, Δt::Real; kmin::Int = size(Q, 1))
     n = size(Q, 1)
     δt = float(_ct_hmm_primal(Δt))
     q = float(maximum(i -> -_ct_hmm_primal(Q[i, i]), 1:n))
@@ -264,10 +299,10 @@ function _ct_hmm_uniformization(Q::AbstractMatrix, p0::AbstractVector, Δt::Real
         for j in 1:n
             p[j] += w * v[j]
         end
-        # Every reachable state is positive after n - 1 terms. Stop when the remaining
+        # Every reachable state is positive after kmin terms. Stop when the remaining
         # Poisson mass, times (k + 1)² for first and second derivatives, is below eps times
         # the smallest positive entry (an absolute bound would lose the small entries).
-        (k >= n && k + 2 > x) || continue
+        (k >= kmin && k + 2 > x) || continue
         tail = _ct_hmm_primal(w) * x / (k + 1) / (1 - x / (k + 2))
         pmin = minimum(pj -> (pv = _ct_hmm_primal(pj); pv > 0 ? pv : Inf), p)
         tail * (k + 1)^2 > eps(Float64) * pmin || break   # also stops on NaN
@@ -280,12 +315,12 @@ end
 # stationary shortcut does not apply) use Padé scaling and squaring of exp(QᵀΔt), whose
 # cost grows with log2‖QΔt‖. Below the threshold uniformization is used, except under
 # Enzyme, which keeps the Padé path of #539 (uniformization is untested there).
-function _ct_hmm_expv(Q::AbstractMatrix, p0::AbstractVector, Δt::Real, max_exit_dt::Real)
+function _ct_hmm_expv(Q::AbstractMatrix, p0::AbstractVector, Δt::Real, max_exit_dt::Real; kmin::Int = size(Q, 1))
     (isfinite(max_exit_dt) && all(x -> isfinite(_ct_hmm_primal(x)), Q)) || throw(
         DomainError(max_exit_dt, "CT-HMM propagation needs finite rates × Δt.")
     )
     (max_exit_dt > _CT_HMM_EQUIL_THRESHOLD || _nl_within_enzyme(nothing)) ||
-        return _ct_hmm_uniformization(Q, p0, Δt)
+        return _ct_hmm_uniformization(Q, p0, Δt; kmin = kmin)
     n = size(Q, 1)
     E = _matexp_pade([Q[j, i] * Δt for i in 1:n, j in 1:n])   # exp(QᵀΔt), no BLAS
     p = zeros(promote_type(eltype(E), eltype(p0)), n)
@@ -301,7 +336,8 @@ function _ct_hmm_probabilities_hidden_states(
         initial_p::AbstractVector{<:Real},
         Δt::Real;
         mode::Symbol = :auto,
-        atol::Real = 0.0
+        atol::Real = 0.0,
+        kmin::Int = size(transition_matrix, 1)
     )
     _ct_hmm_validate_mode(mode)
 
@@ -314,7 +350,7 @@ function _ct_hmm_probabilities_hidden_states(
         max_exit_dt = max_exit * _ct_hmm_primal(Δt)
         π = _ct_hmm_equilibrium(transition_matrix, Δt, max_exit_dt)
         π !== nothing && return π
-        return _ct_hmm_expv(transition_matrix, initial_p, Δt, max_exit_dt)
+        return _ct_hmm_expv(transition_matrix, initial_p, Δt, max_exit_dt; kmin = kmin)
     end
 
     if mode == :pathsum || mode == :auto
@@ -339,7 +375,7 @@ function _ct_hmm_probabilities_hidden_states(
     π = _ct_hmm_equilibrium(transition_matrix, Δt, max_exit_dt)
     π !== nothing && return π
 
-    return _ct_hmm_expv(transition_matrix, initial_p, Δt, max_exit_dt)
+    return _ct_hmm_expv(transition_matrix, initial_p, Δt, max_exit_dt; kmin = kmin)
 end
 
 """
@@ -576,8 +612,9 @@ function _hmm_ct_filter_values(x::Vector{V}, n::Int, K::Int, mode::Symbol, obser
     ll = zero(V)
     lw = Vector{V}(undef, K)
     Ebar = zeros(V, K, n)
+    mode, kmin = _ct_hmm_resolve_mode(Qp, mode)
     @inbounds for t in 1:n
-        qs[:, t] .= _ct_hmm_probabilities_hidden_states(Qp, view(vs, :, t), Δts[t]; mode = mode)
+        qs[:, t] .= _ct_hmm_probabilities_hidden_states(Qp, view(vs, :, t), Δts[t]; mode = mode, kmin = kmin)
         if observed[t]
             for k in 1:K
                 lw[k] = _hmm_log(qs[k, t]) + x[eoff[t] + k]
@@ -642,8 +679,9 @@ function _hmm_ct_forward_ll(
     v = Vector{Float64}(v0)
     lw = similar(v)
     ll = 0.0
+    mode, kmin = _ct_hmm_resolve_mode(Q, mode)
     for t in eachindex(Δts)
-        u = _ct_hmm_probabilities_hidden_states(Q, v, Δts[t]; mode = mode)
+        u = _ct_hmm_probabilities_hidden_states(Q, v, Δts[t]; mode = mode, kmin = kmin)
         _hmm_forward_step!(v, u, lw, Ev, t, observed[t]) || return -Inf
         ll += observed[t] ? lw[1] : 0.0
     end

@@ -620,3 +620,19 @@ end
         end
     end
 end
+
+@testset "CT-HMM filter: mode and uniformization start decided once per generator" begin
+    chain = [-1.0 1.0 0.0 0.0; 0.0 -1.0 1.0 0.0; 0.0 0.0 -1.0 1.0; 0.0 0.0 0.0 0.0]
+    @test NoLimits._ct_hmm_resolve_mode(chain, :auto) == (:auto, 3)
+    dense = [-1.0 0.4 0.6; 0.2 -0.5 0.3; 0.7 0.1 -0.8]
+    @test NoLimits._ct_hmm_resolve_mode(dense, :auto) == (:expv, 1)
+    @test NoLimits._ct_hmm_resolve_mode(dense, :pathsum) == (:pathsum, 1)
+    # starting the stopping rule at the reach depth keeps tiny entries accurate (#556)
+    p0 = [1.0, 0.0, 0.0]
+    for Δt in (1.0e-6, 0.3, 4.0)
+        a = NoLimits._ct_hmm_uniformization(dense, p0, Δt)
+        b = NoLimits._ct_hmm_uniformization(dense, p0, Δt; kmin = 1)
+        @test all(>(0), b)
+        @test b ≈ a rtol = 1.0e-12
+    end
+end

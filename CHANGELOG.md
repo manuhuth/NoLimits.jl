@@ -80,6 +80,9 @@ This release changes the plotting API without deprecation paths:
   - `@formulas` nodes and subexpressions that do not depend on the row (fixed effects,
     random effects, constant covariates) are evaluated once per individual instead of on
     every row.
+  - The continuous-time forward filter checks the generator's graph once per individual
+    instead of on every row; uniformization stops after as many terms as the graph needs
+    instead of at least one per state. Values are unchanged.
   - Transition and generator matrices are validated on their values, once per matrix
     object, instead of on every row with all derivative parts.
   - Comprehensions over a literal range in `@formulas` (`[f(k) for k in 1:K]`) compile to
