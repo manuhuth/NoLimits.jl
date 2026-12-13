@@ -289,7 +289,7 @@ function _ct_hmm_uniformization(Q::AbstractMatrix, p0::AbstractVector, Δt::Real
         k += 1
         for j in 1:n
             s = zero(T)
-            for i in 1:n
+            @simd for i in 1:n
                 s += P[i, j] * v[i]
             end
             vnext[j] = s
