@@ -309,7 +309,7 @@ button (from [`CITATION.cff`](CITATION.cff)) provides APA and BibTeX exports:
 ## Development and AI assistance
 
 NoLimits.jl was developed with substantial assistance from large language models, primarily
-Anthropic's Claude (via Claude Code), for code generation, refactoring, test authoring, and
+Anthropic's Claude (via Claude Code) and OpenAI's Codex, for code generation, refactoring, test authoring, and
 documentation. All contributions were reviewed, tested, and are understood by the maintainers,
 who take full responsibility for the package - disclosed per the Julia General Registry's
 guidance on AI-assisted packages.
