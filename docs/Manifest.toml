@@ -2,7 +2,7 @@
 
 julia_version = "1.12.6"
 manifest_format = "2.0"
-project_hash = "46532022de982cdc0e031a9c79054a7a61536af9"
+project_hash = "fd2a6e4f6c7c475e93405905b529ea1d32e16d73"
 
 [[deps.ADTypes]]
 deps = ["PrecompileTools"]
@@ -2594,7 +2594,7 @@ version = "1.3.0"
 deps = ["Bijectors", "ComponentArrays", "DataFrames", "DataInterpolations", "DiffEqBase", "DiffEqCallbacks", "Distributions", "Downloads", "ForwardDiff", "FunctionChains", "Functors", "KernelDensity", "LineSearches", "LinearAlgebra", "Logging", "MCMCChains", "Optimisers", "Optimization", "OptimizationOptimJL", "OptimizationOptimisers", "OrdinaryDiffEq", "PrecompileTools", "ProgressMeter", "Random", "Roots", "RuntimeGeneratedFunctions", "SciMLBase", "SciMLStructures", "SpecialFunctions", "StaticArrays", "Statistics", "StatsFuns", "Symbolics"]
 path = ".."
 uuid = "1d491b74-35a5-408f-ae19-cf8524c3769d"
-version = "0.3.0"
+version = "0.4.0"
 
     [deps.NoLimits.extensions]
     NoLimitsCSVExt = "CSV"
