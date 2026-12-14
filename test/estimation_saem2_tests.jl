@@ -435,6 +435,180 @@ end
     @test all(isapprox.(sum(P_hat; dims = 2), 1.0; atol = 1.0e-10))
 end
 
+@testset "SAEM closed form: continuous-time generator" begin
+    # Smoothed state probabilities, expected jump counts (off-diagonal) and dwell times
+    # (diagonal) against state enumeration and the block-exponential integrals.
+    Q = [-0.9 0.5 0.4; 0.2 -0.5 0.3; 0.6 0.1 -0.7]
+    π0 = [0.5, 0.3, 0.2]
+    em = (Normal(0.0, 0.7), Normal(1.5, 0.7), Normal(3.0, 0.7))
+    Δ = [0.4, 1.3, 0.4, 2.0]
+    ys = Any[0.2, missing, 2.9, 1.4]
+    K, n = 3, 4
+    ds = Any[ContinuousTimeDiscreteStatesHMM(Q, em, Categorical(π0), d) for d in Δ]
+    γ, S, ok = NoLimits._saem_hmm_forward_backward(ds, ys, Float64)
+    @test ok
+    P = [exp(Q * d) for d in Δ]
+    b(t, k) = ismissing(ys[t]) ? 1.0 : pdf(em[k], ys[t])
+    γb = zeros(K, n)
+    ξb = [zeros(K, K) for _ in 1:n]
+    Z = 0.0
+    for s in Iterators.product(ntuple(_ -> 1:K, n + 1)...)
+        w = π0[s[1]] * prod(P[t][s[t], s[t + 1]] * b(t, s[t + 1]) for t in 1:n)
+        Z += w
+        for t in 1:n
+            γb[s[t + 1], t] += w
+            ξb[t][s[t], s[t + 1]] += w
+        end
+    end
+    Sb = zeros(K, K)
+    for i in 1:K, j in 1:K, t in 1:n
+        E = zeros(K, K)
+        E[i, j] = 1
+        I = exp([Q E; zeros(K, K) Q] * Δ[t])[1:K, (K + 1):(2K)]    # ∫ P(s)[·, i] P(Δ - s)[j, ·] ds
+        Sb[i, j] += (i == j ? 1.0 : Q[i, j]) * sum(ξb[t] ./ Z ./ P[t] .* I)
+    end
+    obs = .!ismissing.(ys)
+    @test isapprox(γ[:, obs], γb[:, obs] ./ Z; atol = 1.0e-12)
+    @test isapprox(S, Sb; atol = 1.0e-12)
+    @test tr(S) ≈ sum(Δ)
+    # rows with different generators have no common statistic
+    ds2 = Any[ds[1], ContinuousTimeDiscreteStatesHMM(2 .* Q, em, Categorical(π0), 1.0)]
+    γ2, S2, ok2 = NoLimits._saem_hmm_forward_backward(ds2, Any[0.2, 0.1], Float64)
+    @test ok2 && S2 === nothing
+    Pa, Pb = exp(Q * Δ[1]), exp(2 .* Q)
+    w2 = [π0[a] * Pa[a, i] * pdf(em[i], 0.2) * Pb[i, j] * pdf(em[j], 0.1) for a in 1:K, i in 1:K, j in 1:K]
+    @test isapprox(γ2, [vec(sum(w2; dims = (1, 3))) vec(sum(w2; dims = (1, 2)))] ./ sum(w2); atol = 1.0e-12)
+
+    model = @Model begin
+        @covariates begin
+            t = Covariate()
+            dt = Covariate()
+        end
+        @fixedEffects begin
+            Q = ContinuousTransitionMatrix([-0.2 0.2; 0.2 -0.2])
+            μ = RealVector([0.5, 2.5])
+            σ = RealNumber(0.8; scale = :log)
+            ω = RealNumber(0.5; scale = :log)
+        end
+        @randomEffects begin
+            η = RandomEffect(Normal(0.0, ω); column = :ID)
+        end
+        @formulas begin
+            y ~ ContinuousTimeDiscreteStatesHMM(Q, (Normal(μ[1] + η, σ), Normal(μ[2] + η, σ)), Categorical([0.5, 0.5]), dt)
+        end
+    end
+    rng = Random.Xoshiro(3)
+    Qt = [-0.5 0.5; 0.3 -0.3]
+    Pt = exp(Qt * 1.0)
+    N, T = 40, 30
+    y = Float64[]
+    for _ in 1:N
+        η = 0.3 * randn(rng)
+        s = rand(rng, 1:2)
+        for _ in 1:T
+            s = rand(rng) < Pt[s, 1] ? 1 : 2
+            push!(y, (s == 1 ? 0.0 : 3.0) + η + 0.5 * randn(rng))
+        end
+    end
+    df = DataFrame(ID = repeat(1:N, inner = T), t = repeat(1.0:T, N), dt = 1.0, y = y)
+    dm = DataModel(model, df; primary_id = :ID, time_col = :t)
+    cfg = NoLimits._saem_autodetect_gaussian_re(dm, NoLimits.get_names(model.fixed.fixed))
+    @test cfg.hmm_emission_params.y__transition == (family = :generator, target = :Q, hmm_type = :continuous_time, obs = :y)
+    @test cfg.hmm_emission_closed_form == :eligible
+    @test fx_weighted_stats_agree(dm; re = (:η,), hmm = (:y, :y__transition))
+    res = fit_model(
+        dm, NoLimits.SAEM(; maxiters = 150, progress = false, builtin_stats = :auto);
+        rng = Random.Xoshiro(1), store_eb_modes = false
+    )
+    @test NoLimits.get_notes(res).closed_form_mstep_mode == :closed_form_only
+    Q_hat = NoLimits.get_params(res; scale = :untransformed).Q
+    @test all(abs.(sum(Q_hat; dims = 2)) .< 1.0e-10)
+    @test isapprox(Q_hat, Qt; atol = 0.15)
+end
+
+@testset "SAEM closed form: log-linear generator rates" begin
+    # Newton M-step: one coordinate per rate gives rate = Σ N / Σ exposure; a shared slope
+    # gives the Poisson-regression score equations.
+    θ = ComponentArray(a = 0.3, b = -0.2, r = 0.7)
+    coords = [(:a, 1, false), (:b, 1, false), (:r, 1, true)]
+    upd(Z, num, den) = NamedTuple(
+        NoLimits._saem_hmm_lograte_updates!(
+            Pair{Symbol, Any}[], θ, (family = :lograte, target = (:a, :b, :r), num = num, den = den),
+            (coords = coords, Z = Z, target = (:a, :b, :r))
+        )
+    )
+    u1 = upd([1.0 0 0; 0 1 0; 0 0 1], [3.0, 5.0, 2.0], [4.0, 2.0, 8.0])
+    @test u1.a ≈ log(3 / 4) && u1.b ≈ log(5 / 2) && u1.r ≈ 2 / 8
+    Z = [1.0 0.5 0; 1 -1 0; 1 2 0; 0 0 1]
+    num, den = [3.0, 5.0, 2.0, 4.0], [4.0, 2.0, 8.0, 1.0]
+    u2 = upd(Z, num, den)
+    @test maximum(abs, Z' * (num .- den .* exp.(Z * [u2.a, u2.b, log(u2.r)]))) < 1.0e-8
+    u3 = upd(Z, num, [4.0, 2.0, 8.0, 0.0])      # a row never visited keeps its coordinate
+    @test u3.r == 0.7
+
+    mk(slope) = @eval @Model begin
+        @covariates begin
+            t = Covariate()
+            dt = Covariate()
+            x = ConstantCovariate(constant_on = :ID)
+        end
+        @fixedEffects begin
+            a12 = RealNumber(-1.0)
+            b12 = RealNumber(0.1)
+            r21 = RealNumber(0.2; scale = :log)
+            μ = RealVector([0.5, 2.5])
+            σ = RealNumber(0.8; scale = :log)
+            ω = RealNumber(0.5; scale = :log)
+        end
+        @randomEffects begin
+            η = RandomEffect(Normal(0.0, ω); column = :ID)
+        end
+        @formulas begin
+            q12 = exp($slope)
+            Q = [-q12 q12; r21 -r21]
+            y ~ ContinuousTimeDiscreteStatesHMM(Q, (Normal(μ[1], σ), Normal(μ[2], σ)), Categorical([0.5, 0.5]), dt)
+        end
+    end
+    rng = Random.Xoshiro(3)
+    N, T = 80, 30
+    y, xs = Float64[], Float64[]
+    for _ in 1:N
+        x, η = randn(rng), 0.4 * randn(rng)
+        q12 = exp(-0.7 + 0.5 * x + η)
+        Pt = exp([-q12 q12; 0.3 -0.3])
+        s = rand(rng, 1:2)
+        for _ in 1:T
+            s = rand(rng) < Pt[s, 1] ? 1 : 2
+            push!(y, (s == 1 ? 0.0 : 3.0) + 0.5 * randn(rng))
+            push!(xs, x)
+        end
+    end
+    df = DataFrame(ID = repeat(1:N, inner = T), t = repeat(1.0:T, N), dt = 1.0, x = xs, y = y)
+    cfg_of(m) = NoLimits._saem_autodetect_gaussian_re(DataModel(m, df; primary_id = :ID, time_col = :t), NoLimits.get_names(m.fixed.fixed))
+    # a slope that depends on the random effect is not log-linear in the fixed effects
+    @test !haskey(cfg_of(mk(:(a12 * (1 + η) + b12 * x))).hmm_emission_params, :y__transition)
+    model = mk(:(a12 + b12 * x + η))
+    dm = DataModel(model, df; primary_id = :ID, time_col = :t)
+    info = cfg_of(model).hmm_emission_params.y__transition
+    @test info.family == :lograte && info.target == (:a12, :b12, :r21)
+    @test size(info.Z) == (N + 1, 3)      # one slope row per individual, one for r21
+    @test fx_weighted_stats_agree(dm; re = (:η,), hmm = (:y, :y__transition))
+    res = fit_model(
+        dm, NoLimits.SAEM(; maxiters = 200, progress = false, builtin_stats = :auto);
+        rng = Random.Xoshiro(1), store_eb_modes = false
+    )
+    @test NoLimits.get_notes(res).closed_form_mstep_mode == :closed_form_only
+    p = NoLimits.get_params(res; scale = :untransformed)
+    @test isapprox(p.a12, -0.7; atol = 0.25) && isapprox(p.b12, 0.5; atol = 0.2) && isapprox(p.r21, 0.3; atol = 0.1)
+    # a constant among the coordinates leaves the generator to the numeric M-step
+    res_c = fit_model(
+        dm, NoLimits.SAEM(; maxiters = 8, sa_burnin_iters = 2, progress = false, builtin_stats = :auto);
+        rng = Random.Xoshiro(1), store_eb_modes = false, constants = (; b12 = 0.5)
+    )
+    @test NoLimits.get_params(res_c; scale = :untransformed).b12 == 0.5
+    @test NoLimits.get_notes(res_c).closed_form_mstep_mode != :closed_form_only
+end
+
 @testset "SAEM builtin_stats classifies HMM closed-form eligibility" begin
     dm_partial = _SAEM_HMM2_DM
     @test fx_weighted_stats_agree(dm_partial; re = (:eta_hmm, :eta_initial), hmm = (:y,))   # importance-weighted draws (#591)

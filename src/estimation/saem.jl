@@ -1527,13 +1527,14 @@ function _saem_autodetect_hmm_emission_params(dm::DataModel, fixed_set::Set{Symb
             _saem_collect_target_symbols!(Symbol[], parsed.target)
         ) || continue
         hmm_type = _saem_is_discrete_hmm_call_name(cname) ? :discrete_time :
-            :continuous_time
+            cname === :ContinuousTimeDiscreteStatesHMM ? :continuous_time : :continuous_time_mv
         push!(
             pairs,
             obs => (family = parsed.family, target = parsed.target, hmm_type = hmm_type)
         )
     end
     _saem_autodetect_hmm_transition_params!(pairs, dm, ir, assign_map, fixed_set)
+    _saem_autodetect_hmm_rate_params!(pairs, dm, ir, assign_map, fixed_set)
     return NamedTuple(pairs)
 end
 
@@ -1541,19 +1542,26 @@ end
 # transition argument of a discrete-time HMM is a `DiscreteTransitionMatrix` fixed effect
 # used nowhere else (its own rows are then the only thing the HMM term depends on).
 # Keyed `<obs>__transition`, with the outcome column in `obs`.
+# Continuous time, under the same conditions on a `ContinuousTransitionMatrix`:
+# q_ij = E[jumps i → j] / E[time in i] (family `:generator`).
 function _saem_autodetect_hmm_transition_params!(pairs, dm, ir, assign_map, fixed_set)
     fe = get_fixed(get_model(dm))
     blocks = get_params(fe)
     for (obs, ex) in zip(ir.obs_names, ir.obs_exprs)
-        _saem_is_discrete_hmm_call_name(_saem_call_name(ex)) || continue
+        cname = _saem_call_name(ex)
+        ct = cname === :ContinuousTimeDiscreteStatesHMM
+        (ct || _saem_is_discrete_hmm_call_name(cname)) || continue
         length(ex.args) >= 4 || continue
         P = _saem_resolve_plain_fixed_symbol(ex.args[2], assign_map, fixed_set)
         P === nothing && continue
-        hasproperty(blocks, P) && getproperty(blocks, P) isa DiscreteTransitionMatrix || continue
+        hasproperty(blocks, P) || continue
+        getproperty(blocks, P) isa (ct ? ContinuousTransitionMatrix : DiscreteTransitionMatrix) || continue
         _saem_hmm_symbol_exclusive(dm, ir, assign_map, P, obs, 2) || continue
         push!(
-            pairs, Symbol(obs, :__transition) =>
-                (family = :transition, target = P, hmm_type = :discrete_time, obs = obs)
+            pairs, Symbol(obs, :__transition) => (
+                family = ct ? :generator : :transition, target = P,
+                hmm_type = ct ? :continuous_time : :discrete_time, obs = obs,
+            )
         )
     end
     return pairs
@@ -1622,8 +1630,9 @@ end
     hasproperty(info, :family) || return false
     hasproperty(info, :target) || return false
     hasproperty(info, :hmm_type) || return false
-    info.hmm_type == :discrete_time || return false
-    return info.family in (:bernoulli, :poisson, :normal, :transition)
+    info.hmm_type == :discrete_time &&
+        return info.family in (:bernoulli, :poisson, :normal, :transition)
+    return info.hmm_type == :continuous_time && info.family in (:poisson, :normal, :generator, :lograte)
 end
 
 # `true` when `ex` mentions any fixed effect. Used to certify that a random-effect mean
@@ -3553,7 +3562,12 @@ function _saem_hmm_forward_backward(dists::Vector, ys::Vector, ::Type{T}) where 
     n = length(dists)
     (n == 0 || n != length(ys)) && return (nothing, nothing, false)
     d1 = dists[1]
-    d1 isa DiscreteTimeDiscreteStatesHMM || return (nothing, nothing, false)
+    if d1 isa ContinuousTimeDiscreteStatesHMM
+        fb = _saem_hmm_ct_forward_backward(dists, ys, T)
+        fb === nothing || return fb     # `nothing`: the generator differs between rows, γ below
+    end
+    Ps = map(_saem_hmm_step_matrix, dists)
+    any(isnothing, Ps) && return (nothing, nothing, false)
     K = d1.n_states
     α = zeros(T, K, n + 1)
     b = ones(T, K, n)
@@ -3561,7 +3575,6 @@ function _saem_hmm_forward_backward(dists::Vector, ys::Vector, ::Type{T}) where 
     lb = Vector{T}(undef, K)
     for t in 1:n
         d = dists[t]
-        d isa DiscreteTimeDiscreteStatesHMM || return (nothing, nothing, false)
         y = ys[t]
         if !ismissing(y)
             for k in 1:K
@@ -3571,7 +3584,7 @@ function _saem_hmm_forward_backward(dists::Vector, ys::Vector, ::Type{T}) where 
             isfinite(m) || return (nothing, nothing, false)
             b[:, t] .= exp.(lb .- m)
         end
-        P = d.transition_matrix
+        P = Ps[t]
         for j in 1:K
             acc = zero(T)
             for i in 1:K
@@ -3591,7 +3604,7 @@ function _saem_hmm_forward_backward(dists::Vector, ys::Vector, ::Type{T}) where 
     for t in n:-1:1
         g = view(α, :, t + 1) .* β
         γ[:, t] .= g ./ sum(g)
-        P = dists[t].transition_matrix
+        P = Ps[t]
         for j in 1:K, i in 1:K
             ξt[i, j] = α[i, t] * T(P[i, j]) * b[j, t] * β[j]
         end
@@ -3607,7 +3620,275 @@ function _saem_hmm_forward_backward(dists::Vector, ys::Vector, ::Type{T}) where 
         end
         β .= βn ./ sum(βn)
     end
-    return (γ, ξ, true)
+    return (γ, d1 isa ContinuousTimeDiscreteStatesHMM ? nothing : ξ, true)
+end
+
+# One-step transition matrix of a row for the forward–backward recursion.
+_saem_hmm_step_matrix(d::DiscreteTimeDiscreteStatesHMM) = d.transition_matrix
+_saem_hmm_step_matrix(d::ContinuousTimeDiscreteStatesHMM) = exp(Matrix{Float64}(d.transition_matrix) .* d.Δt)
+_saem_hmm_step_matrix(::Any) = nothing
+
+# Continuous time, one generator Q for all rows of the individual (`nothing` otherwise). The
+# reverse pass of the filter gives G = ∂ log L / ∂Q (every entry of Q taken as free) and
+# ∂ log L / ∂ log b_t(k) = γ_t(k). G_ii is the expected time in state i and q_ij G_ij the
+# expected number of jumps i → j given the data, i.e. the endpoint-conditioned integrals
+# ∫ exp(Qs)[a, i] exp(Q(Δ - s))[j, b] ds weighted by ξ_t(a, b) / exp(QΔ)[a, b]. Both are
+# returned in one matrix (diagonal: times).
+function _saem_hmm_ct_forward_backward(dists::Vector, ys::Vector, ::Type{T}) where {T}
+    n = length(dists)
+    d1 = dists[1]
+    K = d1.n_states
+    Q = d1.transition_matrix
+    x = T[]
+    sizehint!(x, K + K * K + n + K * n)
+    append!(x, d1.initial_dist.p)
+    append!(x, Q)
+    observed = Vector{Bool}(undef, n)
+    for t in 1:n
+        d = dists[t]
+        d isa ContinuousTimeDiscreteStatesHMM || return nothing
+        (d.transition_matrix === Q || d.transition_matrix == Q) || return nothing
+        push!(x, d.Δt)
+        observed[t] = !ismissing(ys[t])
+    end
+    for t in 1:n
+        observed[t] || continue
+        for k in 1:K
+            push!(x, logpdf(dists[t].emission_dists[k], ys[t]))
+        end
+    end
+    ll, _, G, γ = _hmm_ct_filter_values(x, n, K, d1.propagation_mode, observed, T)
+    isfinite(ll) || return (nothing, nothing, false)
+    S = Matrix{T}(undef, K, K)
+    for j in 1:K, i in 1:K
+        S[i, j] = i == j ? G[i, i] : x[K + (j - 1) * K + i] * G[i, j]
+    end
+    return (γ, S, true)
+end
+
+
+# ---- Log-linear generator rates ----------------------------------------------------------
+# A generator whose log rates are linear in fixed effects, log q_jk = z_jk' u + offset_jk, with
+# the offset free of fixed effects (random effects, covariates, constants). Given the expected
+# jump counts N_jk and dwell times R_j the M-step for u is a Poisson regression with counts N
+# and exposures exp(offset) R: concave, solved exactly by Newton steps without any filter
+# call, and in closed form (rate = Σ N / Σ exp(offset) R) when every rate has its own coordinate.
+# Coordinates: the value of an identity-scale RealNumber / RealVector entry, the log of a
+# :log-scale one and of an off-diagonal ContinuousTransitionMatrix entry.
+function _saem_rate_coords(blocks, syms)
+    coords = Tuple{Symbol, Int, Bool}[]     # symbol, linear index, log coordinate
+    free(p) = all(==(-Inf), p.lower) && all(==(Inf), p.upper)
+    for s in syms
+        p = getproperty(blocks, s)
+        if p isa ContinuousTransitionMatrix
+            K = size(p.value, 1)
+            for j in 1:K, i in 1:K
+                i == j || push!(coords, (s, (j - 1) * K + i, true))
+            end
+        elseif p isa RealNumber && p.scale === :identity && free(p)
+            push!(coords, (s, 1, false))
+        elseif p isa RealNumber && p.scale === :log && p.upper == Inf && p.lower <= 0
+            push!(coords, (s, 1, true))
+        elseif p isa RealVector && all(==(:identity), p.scale) && free(p)
+            append!(coords, [(s, i, false) for i in eachindex(p.value)])
+        else
+            return nothing
+        end
+    end
+    return coords
+end
+
+function _saem_rate_get(θ, c::Tuple{Symbol, Int, Bool})
+    v = getproperty(θ, c[1])
+    x = v isa Number ? v : v[c[2]]
+    return c[3] ? log(x) : x
+end
+
+# `θ` with the coordinates set to `u` and generator diagonals recomputed.
+function _saem_rate_set(θ, coords, u)
+    θn = copy(θ)
+    for (c, x) in zip(coords, u)
+        v = getproperty(θn, c[1])
+        val = c[3] ? exp(x) : x
+        v isa Number ? setproperty!(θn, c[1], val) : (v[c[2]] = val)
+    end
+    for s in unique!(first.(coords))
+        Q = getproperty(θn, s)
+        Q isa AbstractMatrix || continue
+        for i in axes(Q, 1)
+            Q[i, i] = zero(eltype(Q))
+            Q[i, i] = -sum(view(Q, i, :))
+        end
+    end
+    return θn
+end
+
+# Numeric probe of the design: for every individual the log rates must move linearly, with
+# slopes `Z` that depend neither on the coordinates nor on the random effects, and the
+# generator must be the same on all its rows. Returns the distinct slope rows `Z` and per
+# individual the row of every generator entry (0: no coordinate), or `nothing`.
+function _saem_rate_design(dm::DataModel, obs::Symbol, coords)
+    model = get_model(dm)
+    θ0 = get_θ0_untransformed(get_fixed(model))
+    fixed_maps = _normalize_constants_re(dm, NamedTuple())
+    const_cache = _build_constants_cache(dm, fixed_maps)
+    cache = build_ll_cache(dm; force_saveat = true)
+    cache isa Vector && (cache = cache[1])
+    re_names = get_re_names(get_random(model))
+    nc = length(coords)
+    u0 = Float64[_saem_rate_get(θ0, c) for c in coords]
+    δ1 = [0.2 + 0.6 * (k / (nc + 1)) + 0.013 * sin(k) for k in 1:nc]      # distinct steps
+    δ2 = [-0.7 + 0.4 * (k / (nc + 1)) + 0.017 * cos(k) for k in 1:nc]
+    θ1, θ2 = _saem_rate_set(θ0, coords, u0 .+ δ1), _saem_rate_set(θ0, coords, u0 .+ δ2)
+    tol = 1.0e-8
+    rowid = Dict{Vector{Float64}, Int}()
+    pat = Vector{Matrix{Int}}(undef, length(get_individuals(dm)))
+    function logq(i, info, b, θ)      # log generator of individual i, `nothing` when unusable
+        # any failure at a probe point (a rate driven negative, a random effect off its
+        # support) only means "not log-linear": the detection must not stop a fit
+        rows = try
+            obs_distributions(dm, i, θ, _build_eta_ind(dm, i, info, b, const_cache, θ0); cache, hmm_filter = false)
+        catch
+            return nothing
+        end
+        isempty(rows) && return nothing
+        d1 = getproperty(rows[1], obs)
+        d1 isa ContinuousTimeDiscreteStatesHMM || return nothing
+        Q = d1.transition_matrix
+        all(r -> getproperty(r, obs).transition_matrix == Q, rows) || return nothing
+        K = size(Q, 1)
+        any(Q[j, k] < 0 for j in 1:K, k in 1:K if j != k) && return nothing
+        return [j == k ? 0.0 : log(Float64(Q[j, k])) for j in 1:K, k in 1:K]
+    end
+    for info in _build_re_batch_infos(dm, fixed_maps)[2]
+        b0 = _re_prior_mean_b(dm, info, θ0, const_cache, cache, re_names)
+        b1 = b0 .+ 0.37
+        for i in get_inds(info)
+            L0 = logq(i, info, b0, θ0)
+            D1 = logq(i, info, b0, θ1)
+            D2 = logq(i, info, b0, θ2)
+            Lb, Db = logq(i, info, b1, θ0), logq(i, info, b1, θ1)
+            any(isnothing, (L0, D1, D2, Lb, Db)) && return nothing
+            K = size(L0, 1)
+            D1 .-= L0
+            D2 .-= L0
+            Db .-= Lb
+            Zi = zeros(K, K, nc)
+            onehot = true
+            for k in 1:K, j in 1:K
+                (j == k || L0[j, k] == -Inf) && continue
+                isfinite(D1[j, k]) || return nothing
+                abs(D1[j, k]) <= tol && continue
+                c = findfirst(x -> abs(D1[j, k] - x) <= tol, δ1)
+                c === nothing ? (onehot = false) : (Zi[j, k, c] = 1.0)
+            end
+            if !onehot
+                nc <= 32 || return nothing
+                for c in 1:nc
+                    e = zeros(nc)
+                    e[c] = 0.5
+                    Dc = logq(i, info, b0, _saem_rate_set(θ0, coords, u0 .+ e))
+                    Dc === nothing && return nothing
+                    Zi[:, :, c] .= (Dc .- L0) ./ 0.5
+                end
+            end
+            P = zeros(Int, K, K)
+            for k in 1:K, j in 1:K
+                j == k && continue
+                if L0[j, k] == -Inf     # structural zero: stays zero, no coordinate
+                    (isnan(D1[j, k]) && isnan(D2[j, k]) && Lb[j, k] == -Inf) || return nothing
+                    continue
+                end
+                z = Zi[j, k, :]
+                all(isfinite, z) || return nothing
+                for (D, δ) in ((D1, δ1), (D2, δ2), (Db, δ1))
+                    abs(D[j, k] - sum(z .* δ)) <= tol || return nothing
+                end
+                z .= round.(z; digits = 7)
+                all(iszero, z) && continue
+                P[j, k] = get!(rowid, z, length(rowid) + 1)
+            end
+            pat[i] = P
+        end
+    end
+    isempty(rowid) && return nothing
+    Z = zeros(length(rowid), nc)
+    for (z, r) in rowid
+        Z[r, :] .= z
+    end
+    return (Z = Z, pat = pat)
+end
+
+function _saem_autodetect_hmm_rate_params!(pairs, dm, ir, assign_map, fixed_set)
+    blocks = get_params(get_fixed(get_model(dm)))
+    for (obs, ex) in zip(ir.obs_names, ir.obs_exprs)
+        _saem_call_name(ex) === :ContinuousTimeDiscreteStatesHMM || continue
+        length(ex.args) >= 4 || continue
+        key = Symbol(obs, :__transition)
+        any(p -> first(p) === key, pairs) && continue      # plain generator
+        syms = sort!([s for s in _saem_expr_syms!(Set{Symbol}(), ex.args[2], assign_map) if s in fixed_set])
+        isempty(syms) && continue
+        all(s -> _saem_hmm_symbol_exclusive(dm, ir, assign_map, s, obs, 2), syms) || continue
+        coords = _saem_rate_coords(blocks, syms)
+        coords === nothing && continue
+        design = _saem_rate_design(dm, obs, coords)
+        design === nothing && continue
+        push!(
+            pairs, key => (
+                family = :lograte, target = Tuple(syms), hmm_type = :continuous_time, obs = obs,
+                coords = coords, Z = design.Z, pat = design.pat,
+            )
+        )
+    end
+    return pairs
+end
+
+# Counts and exposures per design row; the exposure exp(offset) R is free of the coordinates.
+function _saem_hmm_lograte_stats(dists::Vector, info, idx::Int, ::Type{T}, θ, fb) where {T}
+    _, S, ok = fb
+    (ok && S !== nothing) || return (nothing, false)
+    Q = dists[1].transition_matrix
+    P = info.pat[idx]
+    lin = info.Z * T[_saem_rate_get(θ, c) for c in info.coords]
+    num = zeros(T, length(lin))
+    den = zeros(T, length(lin))
+    for j in axes(S, 2), i in axes(S, 1)
+        p = P[i, j]
+        p == 0 && continue
+        num[p] += S[i, j]
+        den[p] += S[i, i] * T(Q[i, j]) * exp(-lin[p])
+    end
+    return ((family = :lograte, target = info.target, num = num, den = den), true)
+end
+
+# Maximizer of Σ_p num_p z_p'u - den_p exp(z_p'u) by damped Newton steps from the current u.
+function _saem_hmm_lograte_updates!(updates, θ, st, info)
+    keep = findall(>(eps(Float64)), st.den)      # rows never visited say nothing
+    isempty(keep) && return updates
+    Z = info.Z[keep, :]
+    den = Float64.(st.den[keep])
+    num = max.(Float64.(st.num[keep]), 1.0e-10 .* den)      # floor: the log rate stays finite
+    u = Float64[_saem_rate_get(θ, c) for c in info.coords]
+    f(v) = (l = Z * v; sum(num .* l .- den .* exp.(l)))
+    for _ in 1:200
+        μ = den .* exp.(Z * u)
+        g = Z' * (num .- μ)
+        maximum(abs, g) <= 1.0e-10 * max(1.0, sum(num)) && break
+        H = Z' * (μ .* Z)
+        # ridge: a coordinate that no visited row informs keeps its value
+        step = (H + (1.0e-12 * max(tr(H), floatmin(Float64))) * I) \ g
+        t, f0 = 1.0, f(u)
+        while t > 1.0e-10 && !(f(u .+ t .* step) >= f0)
+            t /= 2
+        end
+        u .+= t .* step
+    end
+    θn = _saem_rate_set(θ, info.coords, u)
+    for s in info.target
+        v = getproperty(θn, s)
+        push!(updates, s => (v isa Number ? v : copy(v)))
+    end
+    return updates
 end
 
 # Baum–Welch statistics of one individual for a Poisson/Normal emission or a transition target.
@@ -3615,6 +3896,8 @@ function _saem_hmm_bw_stats_from_sequence(dists::Vector, ys::Vector, info, T::Ty
     γ, ξ, ok = fb
     ok || return (nothing, false)
     info.family === :transition && return ((family = :transition, target = info.target, sum_xi = ξ), true)
+    info.family === :generator &&
+        return ξ === nothing ? (nothing, false) : ((family = :generator, target = info.target, sum_nr = ξ), true)
     K = size(γ, 1)
     dists isa Vector{Any} && return _saem_hmm_bw_stats_from_sequence(identity.(dists), identity.(ys), info, T, θ, fb)
     fam_ok = info.family === :poisson ? (d -> d isa Poisson) : (d -> d isa Normal)
@@ -3667,6 +3950,22 @@ function _saem_hmm_bw_updates!(updates, θ, st, col)
             end
         end
         push!(updates, st.target => P_hat)
+        return updates
+    end
+    if st.family === :generator
+        Q = getproperty(θ, st.target)
+        S = st.sum_nr
+        Q_hat = similar(S)
+        for i in axes(S, 1)
+            r = S[i, i]
+            for j in axes(S, 2)
+                # floor: the log rate stays finite; a state never visited keeps its row
+                Q_hat[i, j] = r > ϵ ? max(S[i, j] / r, 1.0e-10) : Q[i, j]
+            end
+            Q_hat[i, i] = zero(eltype(S))
+            Q_hat[i, i] = -sum(view(Q_hat, i, :))
+        end
+        push!(updates, st.target => Q_hat)
         return updates
     end
     w = max.(vec(st.sum_w), ϵ)
@@ -3775,6 +4074,13 @@ function _saem_collect_hmm_stats_individual(
         st, ok = info.family === :bernoulli ?
             _saem_hmm_bernoulli_stats_from_sequence(
                 getfield(seq_dist, col), getfield(seq_y, col), info.target, Tstats
+            ) : info.family === :lograte ?
+            _saem_hmm_lograte_stats(
+                getfield(seq_dist, col), info, idx, Tstats, θ,
+                get!(
+                    () -> _saem_hmm_forward_backward(getfield(seq_dist, col), getfield(seq_y, col), Tstats),
+                    fb_memo, _saem_hmm_info_obs(info, col)
+                )
             ) :
             _saem_hmm_bw_stats_from_sequence(
                 getfield(seq_dist, col), getfield(seq_y, col), info, Tstats, θ,
@@ -4505,8 +4811,12 @@ function _saem_builtin_updates_from_smoothed_stats(
         for col in keys(hmm_emission_params)
             haskey(stats.hmm, col) || continue
             st = getfield(stats.hmm, col)
-            if st.family in (:poisson, :normal, :transition)
+            if st.family in (:poisson, :normal, :transition, :generator)
                 _saem_hmm_bw_updates!(updates, θ, st, col)
+                continue
+            end
+            if st.family === :lograte
+                _saem_hmm_lograte_updates!(updates, θ, st, getfield(hmm_emission_params, col))
                 continue
             end
             st.family == :hmm_bernoulli || continue
@@ -5310,6 +5620,11 @@ function _saem_resolve_closed_form_config(
     end
     resid_var_param = _saem_drop_prop_targets(
         dm, resid_var_param, re_cov_params, re_mean_params, hmm_emission_params, constants
+    )
+    # rate coordinates are updated jointly: with one of them constant the generator stays numeric
+    hmm_emission_params = NamedTuple(
+        k => v for (k, v) in Base.pairs(hmm_emission_params) if
+            !(v.family === :lograte && any(s -> haskey(constants, s), v.target))
     )
     builtin_cf_elig = _saem_builtin_closed_form_eligibility(
         dm, re_cov_params, re_mean_params,
