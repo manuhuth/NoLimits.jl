@@ -4342,7 +4342,9 @@ Fit a model to data using the specified estimation method.
   fit; a coordinate outside the main fit's bounds is clamped strictly inside them
   (relative margin 1e-8) with a warning. Inside [`Multistart`](@ref) the pre-fit runs
   once per start. Requires a model with random effects; not available when `method`
-  itself is `Pooled`/`PooledMap`.
+  itself is `Pooled`/`PooledMap`. An [`SAEM`](@ref) instance is accepted too: its fit,
+  random effects included, becomes the starting point. For HMM outcomes with closed-form
+  Baum–Welch updates this is fast and lets `Laplace` converge in far fewer iterations.
 - `fit_options_pooled_init::NamedTuple = NamedTuple()`: extra keyword arguments for the
   pooled pre-fit (same keywords as `fit_model`, e.g. `constants`, `penalty`,
   `serialization`). By default the pre-fit inherits `constants`, `penalty`,
@@ -6071,6 +6073,15 @@ end
 # posteriors must not throw; the caller's isfinite guard catches a NaN logpdf. The
 # continuous-time families propagate the hidden state once for both the likelihood and
 # the posterior (bit-identical to separate calls).
+@noinline function _hmm_row_eval(dist::DiscreteTimeDiscreteStatesHMM, init_p, prior, y)
+    # Same ops as the generic method without rebuilding (and re-validating) the HMM.
+    v = prior === nothing ? init_p : prior
+    p = _hmm_propagate_dt(dist.transition_matrix, v)
+    s = sum(p)
+    y === missing && return p ./ s
+    return _hmm_dt_logpdf_and_posterior(p, s, dist.emission_dists, y)
+end
+
 @noinline function _hmm_row_eval(dist, init_p, prior, y)
     dist_use = _hmm_with_prior(_hmm_pin_initial_probs(dist, init_p), prior)
     y === missing && return probabilities_hidden_states(dist_use)
@@ -6114,12 +6125,228 @@ end
     return ex
 end
 
+# ForwardDiff path for an individual whose only HMM-family outcome is a univariate
+# discrete- or continuous-time HMM: collect each row's transition matrix and emission
+# logpdf values, run the filter and its hand-written reverse pass on the values
+# (`_hmm_dt_adjoint_values` / `_hmm_ct_adjoint_values`, cached across chunks), then
+# contract the adjoints with the input partials. Returns `nothing` when the rows do not
+# fit that shape, and the caller falls back to the generic Dual filter.
+# ponytail: one HMM column only; several HMM columns take the generic path.
+const _HMM_DT_ADJOINT = Ref(true)
+
+const _AdjDTHMM = Union{DiscreteTimeDiscreteStatesHMM, MVDiscreteTimeDiscreteStatesHMM}
+const _AdjCTHMM = Union{ContinuousTimeDiscreteStatesHMM, MVContinuousTimeDiscreteStatesHMM}
+const _MVHMM = Union{MVDiscreteTimeDiscreteStatesHMM, MVContinuousTimeDiscreteStatesHMM}
+
+function _single_dt_hmm_col(obs, obs_series::NamedTuple{C}) where {C}
+    found = nothing
+    for col in C
+        d = getproperty(obs, col)
+        _is_hmm_dist(d) || continue
+        (found === nothing && d isa Union{_AdjDTHMM, _AdjCTHMM}) || return nothing
+        found = col
+    end
+    return found === nothing ? nothing : Val(found)
+end
+
+@generated function _accum_other_cols(ll::T, obs, obs_series::NamedTuple{C}, i, ::Val{skip}) where {T, C, skip}
+    ex = Expr(:block)
+    for col in C
+        col === skip && continue
+        q = QuoteNode(col)
+        push!(
+            ex.args, quote
+                ll = _accum_obs_val(ll, getfield(obs_series, $q)[i], getproperty(obs, $q), $q, i)
+                isfinite(ll) || return $T(-Inf)
+            end
+        )
+    end
+    push!(ex.args, :(return ll))
+    return ex
+end
+
+function _ll_rows_hmm_adjoint(
+        obs_f::F, ctx::C, sol_acc::SA, const_cov::CC, obs_series::OS,
+        vrows::Vector{V}, i_start::Int, ::Type{T}
+    ) where {F, C, SA, CC, OS, V, T}
+    obs1 = obs_f(ctx, sol_acc, const_cov, vrows[i_start])
+    col = _single_dt_hmm_col(obs1, obs_series)
+    col === nothing && return nothing
+    return _ll_rows_hmm_adjoint_col(
+        obs_f, ctx, sol_acc, const_cov, obs_series, vrows, i_start, col,
+        getproperty(obs1, typeof(col).parameters[1]), T
+    )
+end
+
+function _ll_rows_hmm_adjoint_col(
+        obs_f::F, ctx::C, sol_acc::SA, const_cov::CC, obs_series::OS,
+        vrows::Vector{V}, i_start::Int, ::Val{col}, d1::D, ::Type{T}
+    ) where {F, C, SA, CC, OS, V, col, D <: _AdjCTHMM, T}
+    # Shared generator object and data-valued Δt (the hoisted case); otherwise generic.
+    d1.Δt isa ForwardDiff.Dual && return nothing
+    Q = d1.transition_matrix
+    # Without partials of this Dual level in Q (Laplace's η-Hessian) the generic Dual filter is cheaper.
+    T <: ForwardDiff.Dual && !(eltype(Q) <: ForwardDiff.Dual{ForwardDiff.tagtype(T)}) && return nothing
+    K = d1.n_states
+    n = length(vrows) - i_start + 1
+    Δts = Vector{Float64}(undef, n)
+    observed = Vector{Bool}(undef, n)
+    ys = getfield(obs_series, col)
+    rows = i_start:length(vrows)
+    ems1 = d1.emission_dists
+    Ems = Vector{typeof(ems1)}(undef, n)
+    ll = zero(T)
+    for (t, i) in enumerate(rows)
+        obs = obs_f(ctx, sol_acc, const_cov, vrows[i])
+        ll = _accum_other_cols(ll, obs, obs_series, i, Val(col))
+        isfinite(ll) || return T(-Inf)
+        d = getproperty(obs, col)
+        (
+            d isa _AdjCTHMM && d.transition_matrix === Q &&
+                d.Δt isa Real && !(d.Δt isa ForwardDiff.Dual) &&
+                d.propagation_mode === d1.propagation_mode && d.emission_dists isa typeof(ems1)
+        ) || return nothing
+        Δts[t] = Float64(d.Δt)
+        (isfinite(Δts[t]) && Δts[t] >= 0) || return nothing
+        Ems[t] = d.emission_dists
+        observed[t] = ys[i] !== missing
+    end
+    em = _hmm_collect_emissions(Ems, ems1, observed, ys, rows, K, T, d1)
+    em === nothing && return T(-Inf)
+    Ev, Ed, shared = em
+    T <: ForwardDiff.Dual || return ll + _hmm_ct_forward_ll(d1.initial_dist.p, Q, Δts, d1.propagation_mode, Ev, observed)
+    res = try
+        _hmm_ct_adjoint_values(d1.initial_dist.p, Q, Δts, d1.propagation_mode, Ev, observed, T)
+    catch err
+        (err isa DomainError || err isa ArgumentError) && return T(-Inf)
+        rethrow(err)
+    end
+    return ll + _hmm_ct_assemble(res, d1, Q, ems1, shared, Ed, ys, rows, observed, T)
+end
+
+function _hmm_ct_assemble(res, d1, Q, ems1, shared, Ed, ys, rows, observed, ::Type{T}) where {T}
+    llv, vbar0, Qbar, Ebar = res
+    isfinite(llv) || return T(-Inf)
+    acc = zero(ForwardDiff.Partials{ForwardDiff.npartials(T), ForwardDiff.valtype(T)})
+    acc = _hmm_dt_contract_vP(acc, vbar0, [Qbar], d1.initial_dist.p, [Q], 1:1, T)
+    obs_idx = findall(observed)
+    obs_rows = rows[obs_idx]
+    for k in eachindex(ems1)
+        if shared
+            acc = _hmm_em_contract(acc, ems1[k], ys, obs_rows, view(Ebar, k, obs_idx), T)
+        else
+            for t in obs_idx
+                acc = _adj_acc(acc, Ebar[k, t], Ed[k, t], T)
+            end
+        end
+    end
+    return T(llv, acc)
+end
+
+function _ll_rows_hmm_adjoint_col(
+        obs_f::F, ctx::C, sol_acc::SA, const_cov::CC, obs_series::OS,
+        vrows::Vector{V}, i_start::Int, ::Val{col}, d1::D, ::Type{T}
+    ) where {F, C, SA, CC, OS, V, col, D, T}
+    M = typeof(d1.transition_matrix)
+    K = d1.n_states
+    n = length(vrows) - i_start + 1
+    Ps = Vector{M}(undef, n)
+    observed = Vector{Bool}(undef, n)
+    ys = getfield(obs_series, col)
+    rows = i_start:length(vrows)
+    ems1 = d1.emission_dists
+    Ems = Vector{typeof(ems1)}(undef, n)
+    ll = zero(T)
+    for (t, i) in enumerate(rows)
+        obs = obs_f(ctx, sol_acc, const_cov, vrows[i])
+        ll = _accum_other_cols(ll, obs, obs_series, i, Val(col))
+        isfinite(ll) || return T(-Inf)
+        d = getproperty(obs, col)
+        (
+            d isa _AdjDTHMM && d.transition_matrix isa M &&
+                d.emission_dists isa typeof(ems1)
+        ) || return nothing
+        Ps[t] = d.transition_matrix
+        Ems[t] = d.emission_dists
+        observed[t] = ys[i] !== missing
+    end
+    em = _hmm_collect_emissions(Ems, ems1, observed, ys, rows, K, T, d1)
+    em === nothing && return T(-Inf)
+    Ev, Ed, shared = em
+    T <: ForwardDiff.Dual || return ll + _hmm_dt_forward_ll(d1.initial_dist.p, Ps, Ev, observed)
+    group, reps = _hmm_adj_groups(Ps)
+    res = _hmm_dt_adjoint_values(d1.initial_dist.p, Ps, Ev, observed, group, reps, T)
+    return ll + _hmm_dt_assemble(res, d1, Ps, reps, ems1, shared, Ed, ys, rows, observed, T)
+end
+
+# Multivariate HMMs: per-state emission log-density over the components of a row.
+_hmm_state_obs(::Any, y) = y
+_hmm_state_obs(d1::_MVHMM, y) = (_mv_check_obs_length(d1, y); _mv_prepare_row(y))
+_hmm_state_logpdf(::Any, d, y) = _outcome_logpdf(d, y)
+_hmm_state_logpdf(::_MVHMM, d, row) = _mv_emission_logpdf(d, row)
+
+# Emission logpdf values (K × n). When every row carries the same emission object
+# (hoisted) the partials are later contracted in parameter space (shared = true);
+# otherwise the Dual logpdfs are kept in Ed.
+function _hmm_collect_emissions(Ems::Vector, ems1, observed, ys, rows, K::Int, ::Type{T}, d1) where {T}
+    n = length(rows)
+    stripped = T <: ForwardDiff.Dual ? map(d -> _hmm_em_strip(d, T), ems1) : nothing
+    shared = stripped !== nothing && all(!isnothing, stripped) && all(e -> e === ems1, Ems)
+    Vt = ForwardDiff.valtype(T)
+    Ev = Matrix{Vt}(undef, K, n)
+    Ed = (shared || !(T <: ForwardDiff.Dual)) ? Matrix{T}(undef, 0, 0) : Matrix{T}(undef, K, n)
+    try
+        for (t, i) in enumerate(rows)
+            observed[t] || continue
+            y = _hmm_state_obs(d1, ys[i])
+            for k in 1:K
+                if shared
+                    Ev[k, t] = convert(Vt, _outcome_logpdf(stripped[k], y))
+                else
+                    e = convert(T, _hmm_state_logpdf(d1, Ems[t][k], y))
+                    isempty(Ed) || (Ed[k, t] = e)
+                    Ev[k, t] = ForwardDiff.value(e)
+                end
+            end
+        end
+    catch err
+        (err isa DomainError || err isa ArgumentError) || rethrow(err)
+        return nothing
+    end
+    return Ev, Ed, shared
+end
+
+# Function barrier (the cached result is untyped).
+function _hmm_dt_assemble(res, d1, Ps, reps, ems1, shared, Ed, ys, rows, observed, ::Type{T}) where {T}
+    llv, vbar0, Pbars, Ebar = res
+    isfinite(llv) || return T(-Inf)
+    acc = zero(ForwardDiff.Partials{ForwardDiff.npartials(T), ForwardDiff.valtype(T)})
+    acc = _hmm_dt_contract_vP(acc, vbar0, Pbars, d1.initial_dist.p, Ps, reps, T)
+    obs_idx = findall(observed)
+    obs_rows = rows[obs_idx]
+    for k in eachindex(ems1)
+        if shared
+            acc = _hmm_em_contract(acc, ems1[k], ys, obs_rows, view(Ebar, k, obs_idx), T)
+        else
+            for t in obs_idx
+                acc = _adj_acc(acc, Ebar[k, t], Ed[k, t], T)
+            end
+        end
+    end
+    return T(llv, acc)
+end
+
 # HMM row loop from row `i_start` on, behind a function barrier with the hoisted row
 # context of `_ll_rows_obs` (all arguments concrete).
 function _ll_rows_hmm(
         obs_f::F, ctx::C, sol_acc::SA, const_cov::CC, obs_series::OS,
         vrows::Vector{V}, i_start::Int, ::Type{T}
     ) where {F, C, SA, CC, OS, V, T}
+    # Float64 too: one forward loop over collected rows instead of per-row HMM objects.
+    if (T <: ForwardDiff.Dual || T === Float64) && _HMM_DT_ADJOINT[]
+        r = _ll_rows_hmm_adjoint(obs_f, ctx, sol_acc, const_cov, obs_series, vrows, i_start, T)
+        r === nothing || return r
+    end
     fs = _hmm_filter_state(length(obs_series), T)
     ll = zero(T)
     for i in i_start:length(vrows)

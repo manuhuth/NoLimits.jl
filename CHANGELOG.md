@@ -63,6 +63,42 @@ This release changes the plotting API without deprecation paths:
 
 ### Changes
 
+- New estimator `HMMEM` for models with an HMM outcome and random effects: an SAEM
+  phase (MCMC over the random effects, closed-form Baum–Welch M-step where possible),
+  then MCEM from the SAEM estimate. It reuses the SAEM and MCEM drivers; the result is
+  the MCEM fit.
+- Hidden Markov models are faster and scale to more states and parameters:
+  - `DiscreteTimeDiscreteStatesHMM` and `ContinuousTimeDiscreteStatesHMM` accept a vector
+    of emission distributions besides a tuple; a vector keeps compilation short for many
+    states.
+  - ForwardDiff gradients and Hessians of the HMM likelihood use a hand-written reverse
+    pass of the forward filter for univariate and multivariate HMM outcomes (one HMM
+    outcome per model). Its value-level work is
+    shared across ForwardDiff chunks, and emissions that are equal on every row are
+    differentiated in their own parameters. Results equal the previous ones up to
+    rounding.
+  - `@formulas` nodes and subexpressions that do not depend on the row (fixed effects,
+    random effects, constant covariates) are evaluated once per individual instead of on
+    every row.
+  - The continuous-time forward filter checks the generator's graph once per individual
+    instead of on every row; uniformization stops after as many terms as the graph needs
+    instead of at least one per state, with a vectorized inner loop. Values are equal up to
+    rounding. Laplace's inner η-Hessian uses the generic Dual filter for continuous-time
+    HMMs whose generator does not depend on the random effects (the hand-written gradient
+    made it several times slower there). When a Δt repeats within an individual (regular
+    sampling), the forward filter builds the transition matrix exp(QΔt) once and applies it
+    at each step (1.6–4× faster filter for K = 5–50).
+  - Transition and generator matrices are validated on their values, once per matrix
+    object, instead of on every row with all derivative parts.
+  - Comprehensions over a literal range in `@formulas` (`[f(k) for k in 1:K]`) compile to
+    a typed loop; before, their result was untyped and every use of it was dispatched at
+    run time. An empty range now gives `Any[]`.
+  - `pooled_init` accepts an `SAEM` instance as pre-fit. For HMM outcomes the closed-form
+    SAEM is fast, and `Laplace` started from it converges in far fewer iterations.
+  - SAEM detects closed-form Baum–Welch M-steps for `DiscreteTransitionMatrix`
+    transition matrices and for Normal (mean, also with an additive random-effect offset,
+    and SD), Poisson and Bernoulli emission parameters of discrete-time HMM outcomes.
+
 - Default behaviour: the inner solve of `Laplace`, `FOCEI`, FOCE and `GHQuadrature` now stops
   on a step of `1e-8` instead of `1e-10` (`NewtonInner(x_abstol = 1e-8)`, #683). With
   `1e-10` most solves stopped only after repeated step halving at the noise floor of log f,

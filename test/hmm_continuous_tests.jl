@@ -550,3 +550,127 @@ end
     res_vi = fit_model(dm, NoLimits.VI(; turing_kwargs = (max_iter = 10, progress = false)))
     @test res_vi isa FitResult
 end
+
+@testset "CT HMM adjoint filter: shared and per-row emissions, cache on/off" begin
+    m_shared = @Model begin
+        @fixedEffects begin
+            Q = ContinuousTransitionMatrix([-0.5 0.3 0.2; 0.2 -0.4 0.2; 0.1 0.3 -0.4])
+            μ = RealVector([-1.0, 0.5, 2.5])
+            σ = RealNumber(0.6, scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+            dt = Covariate()
+        end
+        @formulas begin
+            Qm = collect(Q)
+            em = [Normal(μ[1], σ), Normal(μ[2], σ), Normal(μ[3], σ)]
+            y ~ ContinuousTimeDiscreteStatesHMM(Qm, em, Categorical([0.5, 0.3, 0.2]), dt)
+        end
+    end
+    m_row = @Model begin
+        @fixedEffects begin
+            Q = ContinuousTransitionMatrix([-0.5 0.3 0.2; 0.2 -0.4 0.2; 0.1 0.3 -0.4])
+            μ = RealVector([-1.0, 0.5, 2.5])
+            σ = RealNumber(0.6, scale = :log)
+            ω = RealNumber(0.4, scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+            dt = Covariate()
+        end
+        @randomEffects begin
+            η = RandomEffect(Normal(0.0, ω); column = :ID)
+        end
+        @formulas begin
+            Qm = collect(Q)
+            # dt-dependent scale: emissions differ per row (no shared-emission shortcut)
+            em = [Normal(μ[1] + η, σ * dt), Normal(μ[2] + η, σ * dt), Normal(μ[3] + η, σ * dt)]
+            y ~ ContinuousTimeDiscreteStatesHMM(Qm, em, Categorical([0.5, 0.3, 0.2]), dt)
+        end
+    end
+    rng = MersenneTwister(3)
+    n = 12
+    df = DataFrame(
+        ID = repeat(1:3, inner = n),
+        t = repeat(cumsum(fill(0.7, n)), 3),
+        dt = repeat([0.5, 0.5, 1.0, 1.0, 2.0, 0.5, 0.5, 1.0, 1.0, 2.0, 0.5, 0.5], 3),
+        y = Union{Missing, Float64}[randn(rng) * 1.5 for _ in 1:(3n)],
+    )
+    df.y[5] = missing
+    for (m, η) in ((m_shared, ComponentArray()), (m_row, [ComponentArray(η = e) for e in (0.2, -0.1, 0.3)]))
+        dm = DataModel(m, df; primary_id = :ID, time_col = :t)
+        θ = get_θ0_untransformed(dm.model.fixed.fixed)
+        f = x -> NoLimits.loglikelihood(dm, x, η)
+        res = try
+            map(((true, true), (true, false), (false, false))) do (adj, cache)
+                NoLimits._HMM_DT_ADJOINT[] = adj
+                NoLimits._HMM_ADJ_CACHE_ON[] = cache
+                (f(θ), ForwardDiff.gradient(f, θ), ForwardDiff.gradient(f, θ))
+            end
+        finally
+            NoLimits._HMM_DT_ADJOINT[] = true
+            NoLimits._HMM_ADJ_CACHE_ON[] = true
+        end
+        @test all(isfinite, res[3][2])
+        for r in res[1:2]
+            @test r[1] ≈ res[3][1] rtol = 1.0e-12
+            @test r[2] ≈ res[3][2] rtol = 1.0e-10
+            @test r[3] == r[2]
+        end
+    end
+end
+
+@testset "CT-HMM filter: mode and uniformization start decided once per generator" begin
+    chain = [-1.0 1.0 0.0 0.0; 0.0 -1.0 1.0 0.0; 0.0 0.0 -1.0 1.0; 0.0 0.0 0.0 0.0]
+    @test NoLimits._ct_hmm_resolve_mode(chain, :auto) == (:auto, 3)
+    dense = [-1.0 0.4 0.6; 0.2 -0.5 0.3; 0.7 0.1 -0.8]
+    @test NoLimits._ct_hmm_resolve_mode(dense, :auto) == (:expv, 1)
+    @test NoLimits._ct_hmm_resolve_mode(dense, :pathsum) == (:pathsum, 1)
+    # starting the stopping rule at the reach depth keeps tiny entries accurate (#556)
+    p0 = [1.0, 0.0, 0.0]
+    for Δt in (1.0e-6, 0.3, 4.0)
+        a = NoLimits._ct_hmm_uniformization(dense, p0, Δt)
+        b = NoLimits._ct_hmm_uniformization(dense, p0, Δt; kmin = 1)
+        @test all(>(0), b)
+        @test b ≈ a rtol = 1.0e-12
+    end
+    # sparse cycle (bidirectional ring, reach depth 4): tiny entries and derivatives
+    ring(r) = (
+        Q = zeros(eltype(r), 8, 8); for i in 1:8
+            Q[i, mod1(i + 1, 8)] = r[1]; Q[i, mod1(i - 1, 8)] = r[2]; Q[i, i] = -(r[1] + r[2])
+        end; Q
+    )
+    r0 = [0.7, 0.3]
+    md, kd = NoLimits._ct_hmm_resolve_mode(ring(r0), :auto)
+    @test (md, kd) == (:expv, 4)
+    e1 = [1.0; zeros(7)]
+    for Δt in (1.0e-3, 1.0)
+        a = NoLimits._ct_hmm_uniformization(ring(r0), e1, Δt)
+        b = NoLimits._ct_hmm_uniformization(ring(r0), e1, Δt; kmin = kd)
+        @test all(>(0), b)
+        @test b ≈ a rtol = 1.0e-12
+        w = collect(1.0:8.0)
+        fa(r) = log(sum(NoLimits._ct_hmm_uniformization(ring(r), e1, Δt) .* w))
+        fb(r) = log(sum(NoLimits._ct_hmm_uniformization(ring(r), e1, Δt; kmin = kd) .* w))
+        @test ForwardDiff.gradient(fb, r0) ≈ ForwardDiff.gradient(fa, r0) rtol = 1.0e-10
+        @test ForwardDiff.hessian(fb, r0) ≈ ForwardDiff.hessian(fa, r0) rtol = 1.0e-8
+    end
+    # propagator for repeated Δt: rows of exp(QΔt) equal the vector uniformization entrywise
+    for Δt in (1.0e-3, 1.0)
+        E = NoLimits._ct_hmm_uniformization_matrix(ring(r0), Δt, kd)
+        for i in 1:8
+            ei = zeros(8)
+            ei[i] = 1.0
+            @test E[i, :] ≈ NoLimits._ct_hmm_uniformization(ring(r0), ei, Δt) rtol = 1.0e-12
+        end
+    end
+    Ev = [sin(k + t) for k in 1:8, t in 1:40]
+    obs = trues(40)
+    obs[7] = false
+    v0 = fill(1 / 8, 8)
+    ll_cached = NoLimits._hmm_ct_forward_ll(v0, ring(r0), fill(0.5, 40), :auto, Ev, obs)
+    ll_steps = NoLimits._hmm_ct_forward_ll(v0, ring(r0), [0.5 + 1.0e-14 * t for t in 1:40], :auto, Ev, obs)
+    @test !isempty(NoLimits._ct_hmm_step_propagators(ring(r0), fill(0.5, 40), :expv, kd))
+    @test ll_cached ≈ ll_steps rtol = 1.0e-11
+end

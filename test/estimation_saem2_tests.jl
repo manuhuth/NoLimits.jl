@@ -375,6 +375,66 @@ end
     @test _saem2_ll_alloc(dm, 1, θ, η, cache) == 0
 end
 
+@testset "SAEM Baum–Welch closed form: transitions and Normal emissions" begin
+    model = @Model begin
+        @covariates begin
+            t = Covariate()
+        end
+        @fixedEffects begin
+            P = DiscreteTransitionMatrix([0.8 0.2; 0.3 0.7])
+            μ = RealVector([0.0, 2.0])
+            σ = RealNumber(0.5; scale = :log)
+            ω = RealNumber(0.3; scale = :log)
+        end
+        @randomEffects begin
+            η = RandomEffect(Normal(0.0, ω); column = :ID)
+        end
+        @formulas begin
+            y ~ DiscreteTimeDiscreteStatesHMM(P, (Normal(μ[1] + η, σ), Normal(μ[2] + η, σ)), Categorical([0.5, 0.5]))
+        end
+    end
+    df = DataFrame(ID = repeat(1:3, inner = 4), t = repeat(0.0:3.0, 3), y = [0.1, 2.1, 1.9, 0.2, -0.1, 0.0, 2.2, 2.0, 1.8, 0.3, 0.1, 2.4])
+    dm = DataModel(model, df; primary_id = :ID, time_col = :t)
+    cfg = NoLimits._saem_autodetect_gaussian_re(dm, NoLimits.get_names(model.fixed.fixed))
+    @test cfg.hmm_emission_params.y.family == :normal
+    @test cfg.hmm_emission_params.y.target == (:μ, :σ)
+    @test cfg.hmm_emission_params.y__transition.target == :P
+
+    # Forward–backward marginals against brute-force enumeration of the state paths.
+    Pm = [0.8 0.2; 0.3 0.7]
+    π0 = [0.6, 0.4]
+    em = (Normal(0.0, 0.5), Normal(2.0, 0.5))
+    ys = Any[0.1, missing, 1.9]
+    d = DiscreteTimeDiscreteStatesHMM(Pm, em, Categorical(π0))
+    γ, ξ, ok = NoLimits._saem_hmm_forward_backward(Any[d, d, d], ys, Float64)
+    @test ok
+    γb = zeros(2, 3)
+    ξb = zeros(2, 2)
+    Z = 0.0
+    for s0 in 1:2, s1 in 1:2, s2 in 1:2, s3 in 1:2
+        s = (s1, s2, s3)
+        w = π0[s0] * Pm[s0, s1] * Pm[s1, s2] * Pm[s2, s3] * pdf(em[s1], 0.1) * pdf(em[s3], 1.9)
+        Z += w
+        for t in 1:3
+            γb[s[t], t] += w
+        end
+        ξb[s0, s1] += w
+        ξb[s1, s2] += w
+        ξb[s2, s3] += w
+    end
+    @test isapprox(γ, γb ./ Z; atol = 1.0e-12)
+    @test isapprox(ξ, ξb ./ Z; atol = 1.0e-12)
+
+    res = fit_model(
+        dm,
+        NoLimits.SAEM(; maxiters = 8, sa_burnin_iters = 2, progress = false, builtin_stats = :auto);
+        rng = Random.Xoshiro(1), store_eb_modes = false
+    )
+    @test NoLimits.get_notes(res).closed_form_mstep_mode == :closed_form_only
+    P_hat = NoLimits.get_params(res; scale = :untransformed).P
+    @test all(isapprox.(sum(P_hat; dims = 2), 1.0; atol = 1.0e-10))
+end
+
 @testset "SAEM builtin_stats classifies HMM closed-form eligibility" begin
     dm_partial = _SAEM_HMM2_DM
     @test fx_weighted_stats_agree(dm_partial; re = (:eta_hmm, :eta_initial), hmm = (:y,))   # importance-weighted draws (#591)

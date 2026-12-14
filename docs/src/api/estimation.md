@@ -40,6 +40,7 @@ MCEM
 MCEM_MCMC
 MCEM_IS
 SAEM
+HMMEM
 SaemixMH
 AdaptiveNoLimitsMH
 MCMC
