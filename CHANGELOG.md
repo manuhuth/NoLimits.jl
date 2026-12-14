@@ -1,5 +1,26 @@
 # Changelog
 
+## Unreleased
+
+### Changes
+
+- `SAEM` and `MCEM` update the generator of a `ContinuousTimeDiscreteStatesHMM` without
+  the numeric optimizer, from the expected numbers of jumps and the expected times in each
+  state, both exact given the random effects:
+  - a `ContinuousTransitionMatrix` passed directly and used nowhere else: rate i → j =
+    expected jumps i → j divided by the expected time in i;
+  - a generator built in `@formulas` with log rates linear in fixed effects, for example
+    `exp(a + b * x + η)` or a `ContinuousTransitionMatrix` scaled by `exp(η)`: random
+    effects and covariates enter as known offsets or regressors, and the fixed effects are
+    updated by a Poisson regression on these statistics (closed form when every rate has
+    its own parameter, a few Newton steps otherwise; no likelihood evaluation). The structure
+    is detected numerically at the start of the fit; the generator must be constant within
+    an individual and none of its fixed effects may be used elsewhere, bounded, penalized
+    or a constant.
+  Normal and Poisson emission parameters of continuous-time HMMs are updated in closed form
+  as in discrete time. Compared with the numeric M-step the fits reach a higher marginal
+  likelihood and need more iterations.
+
 ## v0.4.0
 
 ### Breaking
