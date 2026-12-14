@@ -3,6 +3,7 @@ using NoLimits
 using ComponentArrays
 using Distributions
 import DataFrames
+using ForwardDiff
 
 struct FakeSol end
 
@@ -638,4 +639,171 @@ end
             end
         )
     )
+end
+
+@testset "Formulas hoist row-invariant nodes" begin
+    # `+ 0.0 * z` makes the reference nodes row-dependent without changing their values
+    model = @Model begin
+        @covariates begin
+            t = Covariate()
+            z = Covariate()
+        end
+        @fixedEffects begin
+            pa = RealNumber(0.3)
+            pb = RealNumber(-0.2)
+        end
+        @formulas begin
+            p1 = 1 / (1 + exp(-pa))
+            p2 = 1 / (1 + exp(-pb))
+            P = [1 - p1 p1; p2 1 - p2]
+            q = p1 + z
+            y ~ DiscreteTimeDiscreteStatesHMM(
+                P, (Categorical([0.9, 0.1]), Categorical([0.2, 0.8])), Categorical([0.5, 0.5])
+            )
+            w ~ Normal(q, 1.0)
+        end
+    end
+    model_ref = @Model begin
+        @covariates begin
+            t = Covariate()
+            z = Covariate()
+        end
+        @fixedEffects begin
+            pa = RealNumber(0.3)
+            pb = RealNumber(-0.2)
+        end
+        @formulas begin
+            p1 = 1 / (1 + exp(-pa)) + 0.0 * z
+            p2 = 1 / (1 + exp(-pb)) + 0.0 * z
+            P = [1 - p1 p1; p2 1 - p2]
+            q = p1 + z
+            y ~ DiscreteTimeDiscreteStatesHMM(
+                P, (Categorical([0.9, 0.1]), Categorical([0.2, 0.8])), Categorical([0.5, 0.5])
+            )
+            w ~ Normal(q, 1.0)
+        end
+    end
+    @test model.formulas.hoisted_names == [:p1, :p2, :P, :y]
+    @test isempty(model_ref.formulas.hoisted_names)
+
+    θ = get_θ0_untransformed(model.fixed.fixed)
+    pre = NoLimits.calculate_prede(model, θ, ComponentArray(), NamedTuple())
+    @test keys(pre.__hoisted) == (:p1, :p2, :P, :y)
+    # the hoisted outcome distribution is one shared object (identity) on every row
+    o1 = model.formulas.obs(
+        (; fixed_effects = θ, random_effects = ComponentArray(), prede = pre, helpers = NamedTuple(), model_funs = NamedTuple()),
+        NamedTuple(), NamedTuple(), (t = 0.0, z = 0.1)
+    )
+    o2 = model.formulas.obs(
+        (; fixed_effects = θ, random_effects = ComponentArray(), prede = pre, helpers = NamedTuple(), model_funs = NamedTuple()),
+        NamedTuple(), NamedTuple(), (t = 1.0, z = 0.7)
+    )
+    @test o1.y === o2.y === pre.__hoisted.y
+    @test keys(o1) == (:y, :w)
+    @test o1.w !== o2.w
+    @test !(:P in keys(NoLimits.calculate_prede(model_ref, θ, ComponentArray(), NamedTuple()).__hoisted))
+
+    # hoisted values equal the per-row evaluation (also with a context without hoisted values)
+    ctx = (;
+        fixed_effects = θ, random_effects = ComponentArray(), prede = pre,
+        helpers = NamedTuple(), model_funs = NamedTuple(),
+    )
+    ctx0 = merge(ctx, (; prede = NamedTuple()))
+    vary = (t = 1.0, z = 0.5)
+    a_h = model.formulas.all(ctx, NamedTuple(), NamedTuple(), vary)
+    a_0 = model.formulas.all(ctx0, NamedTuple(), NamedTuple(), vary)
+    a_r = model_ref.formulas.all(ctx0, NamedTuple(), NamedTuple(), vary)
+    @test a_h.P == a_0.P == a_r.P
+    @test a_h.q == a_0.q == a_r.q
+    @test keys(a_h) == keys(a_0) == keys(a_r) == (:p1, :p2, :P, :q, :y, :w)
+    @test a_h.y.transition_matrix == a_r.y.transition_matrix
+    @test a_h.w == a_r.w
+
+    df = DataFrames.DataFrame(
+        ID = [1, 1, 1, 2, 2],
+        t = [0.0, 1.0, 2.0, 0.0, 1.0],
+        z = [0.1, 0.4, -0.3, 0.2, 0.9],
+        y = Union{Missing, Int}[2, missing, 1, 1, 2],
+        w = [0.3, 0.1, 0.5, -0.2, 1.0],
+    )
+    dm = DataModel(model, df; primary_id = :ID, time_col = :t)
+    dm_ref = DataModel(model_ref, df; primary_id = :ID, time_col = :t)
+    ll = NoLimits.loglikelihood(dm, θ, ComponentArray())
+    @test isfinite(ll)
+    @test ll == NoLimits.loglikelihood(dm_ref, θ, ComponentArray())
+
+    θ0 = collect(θ)
+    f(m) = x -> NoLimits.loglikelihood(m, ComponentArray(x, getaxes(θ)), ComponentArray())
+    g = ForwardDiff.gradient(f(dm), θ0)
+    @test all(isfinite, g)
+    @test isapprox(g, ForwardDiff.gradient(f(dm_ref), θ0); rtol = 1.0e-12)
+end
+
+@testset "Formulas hoist row-invariant subexpressions" begin
+    # `+ 0.0 * dt` makes the rates row-dependent, so nothing is lifted in the reference
+    mk(extra) = @eval @Model begin
+        @covariates begin
+            t = Covariate()
+            dt = Covariate()
+        end
+        @fixedEffects begin
+            ra = RealNumber(0.3)
+            rb = RealNumber(0.5)
+        end
+        @formulas begin
+            l1 = exp(ra) + $extra
+            l2 = exp(rb)
+            Q = [-l1 l1; l2 -l2]
+            y ~ ContinuousTimeDiscreteStatesHMM(
+                collect(Q),
+                ntuple(k -> Bernoulli(0.2 + 0.5 * (k - 1) * l2 / (1 + l2)), Val(2)),
+                Categorical([0.6, 0.4]),
+                dt
+            )
+        end
+    end
+    model = mk(0.0)
+    model_ref = mk(:(0.0 * dt))
+    @test model.formulas.hoisted_names == [:l1, :l2, :Q]
+    @test model_ref.formulas.hoisted_names == [:l2]
+
+    θ = get_θ0_untransformed(model.fixed.fixed)
+    pre = NoLimits.calculate_prede(model, θ, ComponentArray(), NamedTuple())
+    @test length(keys(pre.__hoisted)) > 3   # lifted subexpressions ride along
+    ctx = (;
+        fixed_effects = θ, random_effects = ComponentArray(), prede = pre,
+        helpers = NamedTuple(), model_funs = NamedTuple(),
+    )
+    o1 = model.formulas.obs(ctx, NamedTuple(), NamedTuple(), (t = 0.0, dt = 0.5))
+    o2 = model.formulas.obs(ctx, NamedTuple(), NamedTuple(), (t = 1.0, dt = 1.5))
+    @test keys(o1) == (:y,)
+    @test keys(model.formulas.all(ctx, NamedTuple(), NamedTuple(), (t = 0.0, dt = 0.5))) == (:l1, :l2, :Q, :y)
+    @test o1.y.transition_matrix === o2.y.transition_matrix
+    @test o1.y.emission_dists === o2.y.emission_dists
+    @test o1.y.initial_dist === o2.y.initial_dist
+    @test o1.y.Δt == 0.5 && o2.y.Δt == 1.5
+
+    df = DataFrames.DataFrame(
+        ID = [1, 1, 1, 2, 2],
+        t = [0.0, 1.0, 2.0, 0.0, 1.0],
+        dt = [1.0, 0.5, 1.5, 1.0, 2.0],
+        y = [0, 1, 1, 0, 1],
+    )
+    dm = DataModel(model, df; primary_id = :ID, time_col = :t)
+    dm_ref = DataModel(model_ref, df; primary_id = :ID, time_col = :t)
+    ll = NoLimits.loglikelihood(dm, θ, ComponentArray())
+    @test isfinite(ll)
+    # different filter paths (shared vs per-row generator): equal up to rounding
+    @test ll ≈ NoLimits.loglikelihood(dm_ref, θ, ComponentArray()) rtol = 1.0e-12
+end
+
+@testset "range comprehensions are lowered to typed loops" begin
+    low(ex) = Core.eval(@__MODULE__, NoLimits._lower_range_comprehensions(ex))
+    v = low(:([2.0k for k in 1:3]))
+    @test v == [2.0, 4.0, 6.0] && v isa Vector{Float64}
+    w = low(:([k == 2 ? 1.5 : k for k in 1:3]))
+    @test w == [1, 1.5, 3] && eltype(w) == eltype([k == 2 ? 1.5 : k for k in 1:3])
+    @test low(:([[i + j for j in 1:2] for i in 0:2:2])) == [[1, 2], [3, 4]]
+    @test low(:([k for k in 1:0])) == Any[]
+    @test low(:([k for k in [5, 6]])) == [5, 6]   # not a literal range: left as written
 end

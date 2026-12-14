@@ -49,6 +49,41 @@ function _ct_hmm_topological_order(adj::Vector{Vector{Int}})
     return (k == n + 1) ? order : nothing
 end
 
+# Filters decide once per generator: :auto on a cyclic graph always falls through to :expv,
+# and the uniformization stopping rule may start at the graph's reach depth.
+function _ct_hmm_resolve_mode(Q, mode::Symbol)
+    adj = _ct_hmm_adjacency(Q; atol = 0.0)
+    cyclic = mode === :auto && _ct_hmm_topological_order(adj) === nothing
+    return (cyclic ? :expv : mode), _ct_hmm_reach_depth(adj)
+end
+
+# Longest shortest path of the transition graph (BFS from every state). After that many
+# uniformization terms every state reachable from the start already has positive mass.
+function _ct_hmm_reach_depth(adj::Vector{Vector{Int}})
+    n = length(adj)
+    d = 1
+    dist = Vector{Int}(undef, n)
+    queue = Vector{Int}(undef, n)
+    for s in 1:n
+        fill!(dist, -1)
+        dist[s] = 0
+        queue[1] = s
+        h, tl = 1, 1
+        while h <= tl
+            v = queue[h]
+            h += 1
+            for u in adj[v]
+                dist[u] < 0 || continue
+                dist[u] = dist[v] + 1
+                d = max(d, dist[u])
+                tl += 1
+                queue[tl] = u
+            end
+        end
+    end
+    return d
+end
+
 function _ct_hmm_probabilities_pathsum_dag(
         transition_matrix::AbstractMatrix{<:Real},
         initial_p::AbstractVector{<:Real},
@@ -232,7 +267,7 @@ end
 # entry is nonnegative and accurate relative to itself. The truncated Taylor series of
 # `expv` is accurate relative to the norm of the vector only and returned negative or zero
 # values for entries far below it (#556). q and the stopping rule use primal values.
-function _ct_hmm_uniformization(Q::AbstractMatrix, p0::AbstractVector, Δt::Real)
+function _ct_hmm_uniformization(Q::AbstractMatrix, p0::AbstractVector, Δt::Real; kmin::Int = size(Q, 1))
     n = size(Q, 1)
     δt = float(_ct_hmm_primal(Δt))
     q = float(maximum(i -> -_ct_hmm_primal(Q[i, i]), 1:n))
@@ -254,7 +289,7 @@ function _ct_hmm_uniformization(Q::AbstractMatrix, p0::AbstractVector, Δt::Real
         k += 1
         for j in 1:n
             s = zero(T)
-            for i in 1:n
+            @simd for i in 1:n
                 s += P[i, j] * v[i]
             end
             vnext[j] = s
@@ -264,10 +299,10 @@ function _ct_hmm_uniformization(Q::AbstractMatrix, p0::AbstractVector, Δt::Real
         for j in 1:n
             p[j] += w * v[j]
         end
-        # Every reachable state is positive after n - 1 terms. Stop when the remaining
+        # Every reachable state is positive after kmin terms. Stop when the remaining
         # Poisson mass, times (k + 1)² for first and second derivatives, is below eps times
         # the smallest positive entry (an absolute bound would lose the small entries).
-        (k >= n && k + 2 > x) || continue
+        (k >= kmin && k + 2 > x) || continue
         tail = _ct_hmm_primal(w) * x / (k + 1) / (1 - x / (k + 2))
         pmin = minimum(pj -> (pv = _ct_hmm_primal(pj); pv > 0 ? pv : Inf), p)
         tail * (k + 1)^2 > eps(Float64) * pmin || break   # also stops on NaN
@@ -275,17 +310,65 @@ function _ct_hmm_uniformization(Q::AbstractMatrix, p0::AbstractVector, Δt::Real
     return p
 end
 
+# exp(QΔt) (row = start state) by uniformization on the whole matrix with BLAS products; the
+# stopping rule of `_ct_hmm_uniformization` applied to the smallest positive entry.
+function _ct_hmm_uniformization_matrix(Q::Matrix{Float64}, Δt::Float64, kmin::Int)
+    n = size(Q, 1)
+    q = maximum(i -> -Q[i, i], 1:n)
+    q > 0 || (q = Δt > 0 ? inv(Δt) : 1.0)
+    x = q * Δt
+    P = Q ./ q
+    for i in 1:n
+        P[i, i] += 1
+    end
+    V = Matrix{Float64}(I, n, n)
+    W = similar(V)
+    w = exp(-x)
+    E = w .* V
+    k = 0
+    while true
+        k += 1
+        mul!(W, V, P)
+        V, W = W, V
+        w *= x / k
+        E .+= w .* V
+        (k >= kmin && k + 2 > x) || continue
+        tail = w * x / (k + 1) / (1 - x / (k + 2))
+        tail * (k + 1)^2 > eps(Float64) * minimum(e -> e > 0 ? e : Inf, E) || break
+    end
+    return E
+end
+
+# Propagators for the forward filters: a Δt that repeats at least K/2 times (Float64, in the
+# uniformization regime) gets exp(QΔt) once; the steps then cost one mat-vec each.
+# ponytail: K/2 is a rough break-even from a benchmark (1.7–2.8× at T = 50, K = 10–50).
+function _ct_hmm_step_propagators(Q::AbstractMatrix, Δts::Vector{Float64}, mode::Symbol, kmin::Int)
+    props = Dict{Float64, Matrix{Float64}}()
+    (Q isa Matrix{Float64} && mode === :expv && !_nl_within_enzyme(nothing) && all(isfinite, Q)) || return props
+    K = size(Q, 1)
+    max_exit = maximum(i -> -Q[i, i], 1:K)
+    counts = Dict{Float64, Int}()
+    for Δt in Δts
+        counts[Δt] = get(counts, Δt, 0) + 1
+    end
+    for (Δt, c) in counts
+        (c >= max(2, K ÷ 2) && max_exit * Δt <= _CT_HMM_EQUIL_THRESHOLD) || continue
+        props[Δt] = _ct_hmm_uniformization_matrix(Q, Δt, kmin)
+    end
+    return props
+end
+
 # `expv` takes a number of Taylor substeps proportional to ‖QΔt‖, so extreme rates made a
 # single propagation run for minutes (#371). Past the equilibrium threshold (and when the
 # stationary shortcut does not apply) use Padé scaling and squaring of exp(QᵀΔt), whose
 # cost grows with log2‖QΔt‖. Below the threshold uniformization is used, except under
 # Enzyme, which keeps the Padé path of #539 (uniformization is untested there).
-function _ct_hmm_expv(Q::AbstractMatrix, p0::AbstractVector, Δt::Real, max_exit_dt::Real)
+function _ct_hmm_expv(Q::AbstractMatrix, p0::AbstractVector, Δt::Real, max_exit_dt::Real; kmin::Int = size(Q, 1))
     (isfinite(max_exit_dt) && all(x -> isfinite(_ct_hmm_primal(x)), Q)) || throw(
         DomainError(max_exit_dt, "CT-HMM propagation needs finite rates × Δt.")
     )
     (max_exit_dt > _CT_HMM_EQUIL_THRESHOLD || _nl_within_enzyme(nothing)) ||
-        return _ct_hmm_uniformization(Q, p0, Δt)
+        return _ct_hmm_uniformization(Q, p0, Δt; kmin = kmin)
     n = size(Q, 1)
     E = _matexp_pade([Q[j, i] * Δt for i in 1:n, j in 1:n])   # exp(QᵀΔt), no BLAS
     p = zeros(promote_type(eltype(E), eltype(p0)), n)
@@ -301,7 +384,8 @@ function _ct_hmm_probabilities_hidden_states(
         initial_p::AbstractVector{<:Real},
         Δt::Real;
         mode::Symbol = :auto,
-        atol::Real = 0.0
+        atol::Real = 0.0,
+        kmin::Int = size(transition_matrix, 1)
     )
     _ct_hmm_validate_mode(mode)
 
@@ -314,7 +398,7 @@ function _ct_hmm_probabilities_hidden_states(
         max_exit_dt = max_exit * _ct_hmm_primal(Δt)
         π = _ct_hmm_equilibrium(transition_matrix, Δt, max_exit_dt)
         π !== nothing && return π
-        return _ct_hmm_expv(transition_matrix, initial_p, Δt, max_exit_dt)
+        return _ct_hmm_expv(transition_matrix, initial_p, Δt, max_exit_dt; kmin = kmin)
     end
 
     if mode == :pathsum || mode == :auto
@@ -339,7 +423,7 @@ function _ct_hmm_probabilities_hidden_states(
     π = _ct_hmm_equilibrium(transition_matrix, Δt, max_exit_dt)
     π !== nothing && return π
 
-    return _ct_hmm_expv(transition_matrix, initial_p, Δt, max_exit_dt)
+    return _ct_hmm_expv(transition_matrix, initial_p, Δt, max_exit_dt; kmin = kmin)
 end
 
 """
@@ -364,7 +448,8 @@ Implements the `Distributions.jl` interface.
 - `transition_matrix::AbstractMatrix{<:Real}`: rate matrix (generator) of shape
   `(n_states, n_states)`. Off-diagonal entries must be non-negative; each row must sum
   to zero within `1e-8` times its largest absolute entry.
-- `emission_dists::Tuple`: tuple of `n_states` emission distributions.
+- `emission_dists`: tuple or vector of `n_states` emission distributions (a vector
+  compiles faster for many states).
 - `initial_dist::Distributions.Categorical`: prior over hidden states at the previous
   observation time.
 - `Δt::Real`: time elapsed since the previous observation.
@@ -381,7 +466,7 @@ Implements the `Distributions.jl` interface.
 """
 struct ContinuousTimeDiscreteStatesHMM{
         M <: AbstractMatrix{<:Real},
-        E <: Tuple,
+        E <: _HMMEmissions,
         D <: Distributions.Categorical,
         T <: Real,
         S <: ValueSupport,
@@ -399,7 +484,7 @@ end
 function ContinuousTimeDiscreteStatesHMM(
         n_states::Int,
         transition_matrix::AbstractMatrix{<:Real},
-        emission_dists::Tuple,
+        emission_dists::_HMMEmissions,
         initial_dist::Distributions.Categorical,
         Δt::Real,
         propagation_mode::Symbol
@@ -412,7 +497,7 @@ end
 
 function ContinuousTimeDiscreteStatesHMM(
         transition_matrix::AbstractMatrix{<:Real},
-        emission_dists::Tuple,
+        emission_dists::_HMMEmissions,
         initial_dist::Distributions.Categorical,
         Δt::Real;
         propagation_mode::Symbol = :auto
@@ -425,7 +510,7 @@ function ContinuousTimeDiscreteStatesHMM(
         error("Δt must be finite for a continuous-time Markov model; got $(Δt). Check the time column for NaN or Inf values.")
     Δt >= 0 ||
         error("Δt must be nonnegative for a continuous-time Markov model; got $(Δt). Check that observation times are sorted within each individual.")
-    _hmm_check_generator_matrix(transition_matrix)
+    _hmm_check_once(_hmm_check_generator_matrix, _HMM_LAST_GENERATOR, transition_matrix)
     return ContinuousTimeDiscreteStatesHMM(
         n_states, transition_matrix, emission_dists, initial_dist, Δt, propagation_mode
     )
@@ -524,3 +609,137 @@ function Distributions.params(hmm::ContinuousTimeDiscreteStatesHMM)
 end
 
 Base.length(hmm::ContinuousTimeDiscreteStatesHMM) = 1
+
+
+# Continuous-time version of the cached adjoint: row t propagates with the existing
+# primal routine, q = exp(QᵀΔt_t) v. Reverse pass: v̄ = E ū with E = exp(QΔt) (cached
+# per Δt), Ē_Δt += v ūᵀ, and once per distinct Δt: Q̄ += Δt · L(Δt Qᵀ, Ē_Δt), with L the
+# Fréchet derivative of exp (block-matrix formula). Value-level results are cached
+# across ForwardDiff chunks like the discrete-time ones.
+function _hmm_ct_adjoint_values(
+        v0::AbstractVector, Q::AbstractMatrix, Δts::Vector{Float64}, mode::Symbol,
+        Ev::AbstractMatrix, observed::AbstractVector{Bool}, ::Type{T}
+    ) where {Tg, V, N, T <: ForwardDiff.Dual{Tg, V, N}}
+    n = length(Δts)
+    K = length(v0)
+    key = V[]
+    sizehint!(key, K + K * K + n + K * count(observed))
+    for i in 1:K
+        push!(key, _adj_val(v0[i], T))
+    end
+    for j in 1:K, i in 1:K
+        push!(key, _adj_val(Q[i, j], T))
+    end
+    append!(key, Δts)
+    for t in 1:n
+        observed[t] || continue
+        for k in 1:K
+            push!(key, Ev[k, t])
+        end
+    end
+    run() = _hmm_ct_filter_values(key, n, K, mode, observed, V)
+    (_HMM_ADJ_CACHE_ON[] && V <: AbstractFloat) || return run()
+    shape = vcat(-K, n, hash(mode) % Int, Int.(observed))
+    h, res = _hmm_adj_lookup(key, shape)
+    res === nothing || return res
+    return _hmm_adj_store!(h, key, shape, run())
+end
+
+function _hmm_ct_filter_values(x::Vector{V}, n::Int, K::Int, mode::Symbol, observed, ::Type{V}) where {V}
+    Qp = reshape(x[(K + 1):(K + K * K)], K, K)
+    Δts = Float64[_ct_hmm_primal(x[K + K * K + t]) for t in 1:n]
+    eoff = Vector{Int}(undef, n)
+    o = K + K * K + n
+    for t in 1:n
+        eoff[t] = o
+        observed[t] && (o += K)
+    end
+    vs = Matrix{V}(undef, K, n + 1)
+    qs = Matrix{V}(undef, K, n)
+    vs[:, 1] .= view(x, 1:K)
+    ll = zero(V)
+    lw = Vector{V}(undef, K)
+    Ebar = zeros(V, K, n)
+    mode, kmin = _ct_hmm_resolve_mode(Qp, mode)
+    props = _ct_hmm_step_propagators(Qp, Δts, mode, kmin)
+    @inbounds for t in 1:n
+        E = get(props, Δts[t], nothing)
+        if E === nothing
+            qs[:, t] .= _ct_hmm_probabilities_hidden_states(Qp, view(vs, :, t), Δts[t]; mode = mode, kmin = kmin)
+        else
+            mul!(view(qs, :, t), transpose(E), view(vs, :, t))
+        end
+        if observed[t]
+            for k in 1:K
+                lw[k] = _hmm_log(qs[k, t]) + x[eoff[t] + k]
+            end
+            L = _hmm_logsumexp(lw)
+            isfinite(L) || return (convert(V, -Inf), zeros(V, K), zeros(V, K, K), Ebar)
+            ll += L
+            for k in 1:K
+                vs[k, t + 1] = lw[k] - L > -700.0 ? exp(lw[k] - L) : zero(V)
+            end
+        else
+            vs[:, t + 1] .= view(qs, :, t)
+        end
+    end
+    expm = Dict{Float64, Matrix{V}}()
+    Ebars = Dict{Float64, Matrix{V}}()
+    vbar = zeros(V, K)
+    ubar = Vector{V}(undef, K)
+    @inbounds for t in n:-1:1
+        if observed[t]
+            c = zero(V)
+            for m in 1:K
+                c += vbar[m] * vs[m, t + 1]
+            end
+            for k in 1:K
+                lwbar = vs[k, t + 1] * (one(V) + vbar[k] - c)
+                Ebar[k, t] = lwbar
+                ubar[k] = iszero(qs[k, t]) ? zero(V) : lwbar / qs[k, t]
+            end
+        else
+            ubar .= vbar
+        end
+        Δt = Δts[t]
+        E = get!(() -> _matexp_pade(Qp .* Δt), expm, Δt)
+        Eb = get!(() -> zeros(V, K, K), Ebars, Δt)
+        for j in 1:K, i in 1:K
+            Eb[i, j] += vs[i, t] * ubar[j]
+        end
+        for i in 1:K
+            a = zero(V)
+            for j in 1:K
+                a += E[i, j] * ubar[j]
+            end
+            vbar[i] = a
+        end
+    end
+    Qbar = zeros(V, K, K)
+    for (Δt, Eb) in Ebars
+        At = permutedims(Qp) .* Δt
+        M = [At Eb; zeros(V, K, K) At]
+        Qbar .+= Δt .* view(_matexp_pade(M), 1:K, (K + 1):(2K))
+    end
+    return (ll, vbar, Qbar, Ebar)
+end
+
+# Forward filter only (Float64 log-likelihood) for a shared generator and per-row Δt.
+function _hmm_ct_forward_ll(
+        v0::AbstractVector, Q::AbstractMatrix, Δts::Vector{Float64}, mode::Symbol,
+        Ev::AbstractMatrix, observed::AbstractVector{Bool}
+    )
+    K = length(v0)
+    v = Vector{Float64}(v0)
+    lw = similar(v)
+    ll = 0.0
+    mode, kmin = _ct_hmm_resolve_mode(Q, mode)
+    props = _ct_hmm_step_propagators(Q, Δts, mode, kmin)
+    for t in eachindex(Δts)
+        E = get(props, Δts[t], nothing)
+        u = E === nothing ? _ct_hmm_probabilities_hidden_states(Q, v, Δts[t]; mode = mode, kmin = kmin) : transpose(E) * v
+        _hmm_forward_step!(v, u, lw, Ev, t, observed[t]) || return -Inf
+        ll += observed[t] ? lw[1] : 0.0
+    end
+    return ll
+end

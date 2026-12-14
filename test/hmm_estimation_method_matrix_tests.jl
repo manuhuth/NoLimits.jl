@@ -117,6 +117,13 @@ const _HMM_RE_SMOKE_METHODS = Dict(
         sampler = MH(), turing_kwargs = (n_samples = 2, n_adapt = 2, progress = false),
         mcmc_steps = 1, q_store_max = 2, maxiters = 2,
         progress = false, builtin_stats = :auto
+    ),
+    :HMMEM => () -> NoLimits.HMMEM(;
+        saem = NoLimits.SAEM(;
+            sampler = MH(), turing_kwargs = (n_samples = 2, n_adapt = 2, progress = false),
+            mcmc_steps = 1, q_store_max = 2, maxiters = 2, progress = false
+        ),
+        mcem = NoLimits.MCEM(; maxiters = 2, progress = false)
     )
 )
 
@@ -129,8 +136,8 @@ const _HMM_RE_SMOKE_METHODS = Dict(
 # families, and vector observations (mv-continuous) through the Laplace
 # inner-opt and SAEM generic-suffstats paths.
 const _HMM_RE_SMOKE_CELLS = [
-    ("scalar discrete", _re_hmm_scalar_discrete_dm, (:Laplace, :MCMC, :SAEM)),
-    ("mv continuous", _re_hmm_mv_continuous_dm, (:Laplace, :SAEM)),
+    ("scalar discrete", _re_hmm_scalar_discrete_dm, (:Laplace, :MCMC, :SAEM, :HMMEM)),
+    ("mv continuous", _re_hmm_mv_continuous_dm, (:Laplace, :SAEM, :HMMEM)),
 ]
 
 for (model_name, dm_builder, methods) in _HMM_RE_SMOKE_CELLS
@@ -144,4 +151,57 @@ for (model_name, dm_builder, methods) in _HMM_RE_SMOKE_CELLS
             end
         end
     end
+end
+
+@testset "HMMEM: SAEM phase, then MCEM from its estimate" begin
+    model = @Model begin
+        @covariates begin
+            t = Covariate()
+        end
+        @fixedEffects begin
+            P = DiscreteTransitionMatrix([0.9 0.1; 0.2 0.8])
+            μ = RealVector([0.0, 2.0])
+            σ = RealNumber(0.5, scale = :log)
+            ω = RealNumber(0.5, scale = :log)
+        end
+        @randomEffects begin
+            η = RandomEffect(Normal(0.0, ω); column = :ID)
+        end
+        @formulas begin
+            y ~ DiscreteTimeDiscreteStatesHMM(collect(P), (Normal(μ[1] + η, σ), Normal(μ[2] + η, σ)), Categorical([0.5, 0.5]))
+        end
+    end
+    df = DataFrame(ID = repeat(1:12, inner = 15), t = repeat(Float64.(1:15), 12), y = zeros(180))
+    dm0 = DataModel(model, df; primary_id = :ID, time_col = :t)
+    dm = DataModel(model, simulate_data(dm0; rng = Random.Xoshiro(1)); primary_id = :ID, time_col = :t)
+    saem = NoLimits.SAEM(; maxiters = 60, progress = false)
+    res_s = fit_model(dm, saem; rng = Random.Xoshiro(2))
+    res = fit_model(dm, NoLimits.HMMEM(; saem = saem, mcem = NoLimits.MCEM(; maxiters = 30, progress = false)); rng = Random.Xoshiro(2))
+    @test res isa FitResult
+    θ = NoLimits.get_params(res; scale = :untransformed)
+    @test all(isfinite, θ)
+    # same SAEM phase (same rng), so the MCEM phase must not lose marginal likelihood
+    # beyond Monte Carlo noise
+    @test NoLimits.get_loglikelihood_quadrature(res) >= NoLimits.get_loglikelihood_quadrature(res_s) - 1.0
+    # constants hold in both phases
+    res_c = fit_model(dm, NoLimits.HMMEM(; saem = NoLimits.SAEM(; maxiters = 10, progress = false), mcem = NoLimits.MCEM(; maxiters = 3, progress = false)); constants = (; σ = 0.5), rng = Random.Xoshiro(3))
+    @test NoLimits.get_params(res_c; scale = :untransformed).σ == 0.5
+
+    plain = @Model begin
+        @covariates begin
+            t = Covariate()
+        end
+        @fixedEffects begin
+            a = RealNumber(0.0)
+            ω = RealNumber(0.5, scale = :log)
+        end
+        @randomEffects begin
+            η = RandomEffect(Normal(a, ω); column = :ID)
+        end
+        @formulas begin
+            y ~ Normal(η, 1.0)
+        end
+    end
+    dmp = DataModel(plain, DataFrame(ID = [1, 1, 2, 2], t = [0.0, 1.0, 0.0, 1.0], y = [0.1, 0.2, -0.3, 0.0]); primary_id = :ID, time_col = :t)
+    @test_throws ErrorException fit_model(dmp, NoLimits.HMMEM())
 end

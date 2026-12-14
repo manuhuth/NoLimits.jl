@@ -811,3 +811,83 @@ if get(ENV, "NOLIMITS_TEST_ENZYME", "false") == "true" && VERSION >= v"1.12.5" &
         end
     end
 end
+
+@testset "MV HMM adjoint filter: DT and CT, partial missing" begin
+    m_dt = @Model begin
+        @covariates begin
+            t = Covariate()
+            dt = Covariate()
+        end
+        @fixedEffects begin
+            P = DiscreteTransitionMatrix([0.8 0.15 0.05; 0.1 0.8 0.1; 0.05 0.15 0.8])
+            μ1 = RealVector([0.0, 1.5, 3.5])
+            μ2 = RealVector([-1.0, 0.5, 2.0])
+            σ = RealNumber(0.6, scale = :log)
+            ω = RealNumber(0.3, scale = :log)
+        end
+        @randomEffects begin
+            η = RandomEffect(Normal(0.0, ω); column = :ID)
+        end
+        @formulas begin
+            Pm = collect(P)
+            em = (
+                MvNormal([μ1[1] + η, μ2[1]], σ^2 * [1.0 0.3; 0.3 1.0]),
+                MvNormal([μ1[2] + η, μ2[2]], σ^2 * [1.0 0.3; 0.3 1.0]),
+                MvNormal([μ1[3] + η, μ2[3]], σ^2 * [1.0 0.3; 0.3 1.0]),
+            )
+            y ~ MVDiscreteTimeDiscreteStatesHMM(Pm, em, Categorical([0.5, 0.3, 0.2]))
+        end
+    end
+    m_ct = @Model begin
+        @covariates begin
+            t = Covariate()
+            dt = Covariate()
+        end
+        @fixedEffects begin
+            Q = ContinuousTransitionMatrix([-0.5 0.3 0.2; 0.2 -0.4 0.2; 0.1 0.3 -0.4])
+            μ1 = RealVector([0.0, 1.5, 3.5])
+            μ2 = RealVector([-1.0, 0.5, 2.0])
+            σ = RealNumber(0.6, scale = :log)
+            ω = RealNumber(0.3, scale = :log)
+        end
+        @randomEffects begin
+            η = RandomEffect(Normal(0.0, ω); column = :ID)
+        end
+        @formulas begin
+            Qm = collect(Q)
+            em = (
+                (Normal(μ1[1] + η, σ), Normal(μ2[1], σ)),
+                (Normal(μ1[2] + η, σ), Normal(μ2[2], σ)),
+                (Normal(μ1[3] + η, σ), Normal(μ2[3], σ)),
+            )
+            y ~ MVContinuousTimeDiscreteStatesHMM(Qm, em, Categorical([0.5, 0.3, 0.2]), dt)
+        end
+    end
+    rng = MersenneTwister(5)
+    n = 10
+    ys = Any[[randn(rng) * 1.5, randn(rng)] for _ in 1:(3n)]
+    ys[4] = [missing, 0.3]
+    ys[13] = missing
+    ys[22] = [1.1, missing]
+    df = DataFrame(
+        ID = repeat(1:3, inner = n), t = repeat(cumsum(fill(0.7, n)), 3),
+        dt = repeat([0.5, 1.0, 2.0, 0.5, 1.0, 0.7, 0.5, 1.0, 2.0, 0.3], 3), y = ys,
+    )
+    η = [ComponentArray(η = e) for e in (0.2, -0.1, 0.3)]
+    for m in (m_dt, m_ct)
+        dm = DataModel(m, df; primary_id = :ID, time_col = :t)
+        θ = get_θ0_untransformed(dm.model.fixed.fixed)
+        f = x -> NoLimits.loglikelihood(dm, x, η)
+        res = try
+            map((true, false)) do adj
+                NoLimits._HMM_DT_ADJOINT[] = adj
+                (f(θ), ForwardDiff.gradient(f, θ))
+            end
+        finally
+            NoLimits._HMM_DT_ADJOINT[] = true
+        end
+        @test all(isfinite, res[2][2])
+        @test res[1][1] ≈ res[2][1] rtol = 1.0e-12
+        @test res[1][2] ≈ res[2][2] rtol = 1.0e-10
+    end
+end

@@ -168,6 +168,50 @@ end
     @test length(g) == length(θ0)
 end
 
+@testset "Discrete-time HMM adjoint filter, vector emissions" begin
+    model = @Model begin
+        @covariates begin
+            t = Covariate()
+        end
+        @fixedEffects begin
+            P = DiscreteTransitionMatrix([0.8 0.1 0.1; 0.2 0.7 0.1; 0.1 0.2 0.7])
+            μ = RealVector([0.0, 1.5, 3.0])
+            σ = RealNumber(0.6; scale = :log)
+            ω = RealNumber(0.4; scale = :log)
+        end
+        @randomEffects begin
+            η = RandomEffect(Normal(0.0, ω); column = :ID)
+        end
+        @formulas begin
+            y ~ DiscreteTimeDiscreteStatesHMM(P, [Normal(μ[k] + η, σ) for k in 1:3], Categorical([0.5, 0.3, 0.2]))
+        end
+    end
+    df = DataFrame(
+        ID = repeat(1:2, inner = 6), t = repeat(0.0:5.0, 2),
+        y = Union{Missing, Float64}[0.1, 1.4, missing, 3.2, 2.9, 0.2, 1.6, missing, 1.2, 3.1, 0.3, 0.0]
+    )
+    dm = DataModel(model, df; primary_id = :ID, time_col = :t)
+    θ0 = get_θ0_untransformed(dm.model.fixed.fixed)
+    η = [ComponentArray(η = 0.2), ComponentArray(η = -0.3)]
+    f = x -> NoLimits.loglikelihood(dm, x, η)
+    fη = e -> NoLimits.loglikelihood(dm, θ0, [ComponentArray(η = e[1]), η[2]])
+    vals = map((false, true)) do flag
+        NoLimits._HMM_DT_ADJOINT[] = flag
+        (f(θ0), ForwardDiff.gradient(f, θ0), ForwardDiff.hessian(fη, [0.2]))
+    end
+    NoLimits._HMM_DT_ADJOINT[] = true
+    @test vals[1][1] == vals[2][1]
+    @test isapprox(vals[1][2], vals[2][2]; rtol = 1.0e-12)
+    @test isapprox(vals[1][3], vals[2][3]; rtol = 1.0e-10)
+
+    # Vector emissions beyond the tuple size where inference gives up.
+    K = 40
+    hmm = DiscreteTimeDiscreteStatesHMM(
+        Matrix{Float64}(I, K, K), [Normal(k, 1.0) for k in 1:K], Categorical(fill(1 / K, K))
+    )
+    @test logpdf(hmm, 3.0) ≈ log(mean(pdf(Normal(k, 1.0), 3.0) for k in 1:K))
+end
+
 @testset "Discrete-time HMM MLE/MAP/MCMC/VI" begin
     model = @Model begin
         @covariates begin
