@@ -954,7 +954,7 @@ function fx_weighted_stats_agree(dm; re::Tuple, outcome::Tuple = (), hmm::Tuple 
         n -> sw.re[n].mean ≈ sr.re[n].mean && sw.re[n].second ≈ sr.re[n].second && additive(sw.re[n], sr.re[n], (:n,)),
         keys(sw.re)
     ) && all(n -> additive(sw.outcome[n], sr.outcome[n], (:s1, :s2, :ss, :n)), keys(sw.outcome)) &&
-        all(n -> additive(sw.hmm[n], sr.hmm[n], (:sum_w, :sum_wy)), keys(sw.hmm))
+        all(n -> additive(sw.hmm[n], sr.hmm[n], filter(k -> !(k in (:family, :target)), keys(sw.hmm[n]))), keys(sw.hmm))
 end
 
 # One SAEM scale step maps η - E[η], its ω (an SD) or Ω (variances) and the smoothed statistics by the same
