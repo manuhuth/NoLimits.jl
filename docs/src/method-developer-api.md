@@ -46,7 +46,7 @@ The internal kernels the fits use are not checked.
 | Forward map | `solve_individual`, `obs_distributions`, `hmm_filter_step!` |
 | Densities | `conditional_loglikelihood`, `complete_data_loglikelihood`, `re_logprior`, `complete_data_loglikelihood_gradient`, `complete_data_loglikelihood_hessian` |
 | Posterior / empirical Bayes | `empirical_bayes`, `empirical_bayes_covariance`, `sample_random_effect_draws` |
-| MCEM and SAEM steps | `mcem_e_step`, `mcem_q_partition`, `mcem_q_objective_and_gradient`, `saem_closed_form_eligibility`, `saem_sufficient_statistics`, `saem_closed_form_mstep` |
+| MCEM and SAEM steps | `mcem_e_step`, `mcem_q_partition`, `mcem_q_objective_and_gradient`, `saem_closed_form_eligibility`, `saem_sufficient_statistics`, `saem_closed_form_mstep`, `em_centering_pairs`, `em_centering_sums`, `em_centering_step`, `em_center!` |
 | Marginals | `laplace_marginal`, `laplace_marginal_gradient`, `ghq_marginal` |
 | Curvature seam | `AbstractCurvature`, `ExactHessianCurvature`, `FisherInformationCurvature`, `inner_curvature` |
 | Fitting drivers | `fit_method`, `fit_fixed_effects`, `fit_laplace_family` |
@@ -371,6 +371,9 @@ EBEOptions
 
 One E-step and the parts of the M-step of the `MCEM` and `SAEM` fits. The Q-function and the
 sufficient statistics add over the batches, so several sites can compute them separately.
+The centering step of both fits (a paired fixed effect moved along its `a + η` ridge after
+each M-step) is split the same way: sites compute additive sums, the coordinator solves for
+the shifts, and sites apply them to their draws and E-step state.
 
 ```@docs
 mcem_e_step
@@ -379,6 +382,10 @@ mcem_q_objective_and_gradient
 saem_closed_form_eligibility
 saem_sufficient_statistics
 saem_closed_form_mstep
+em_centering_pairs
+em_centering_sums
+em_centering_step
+em_center!
 ```
 
 ### Curvature seam

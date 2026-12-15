@@ -20,6 +20,12 @@
   Normal and Poisson emission parameters of continuous-time HMMs are updated in closed form
   as in discrete time. Compared with the numeric M-step the fits reach a higher marginal
   likelihood and need more iterations.
+- Developer API: the centering step of the `SAEM` and `MCEM` fits (a fixed effect paired
+  with an additive random effect moved along the `a + η` ridge after each M-step) is exposed
+  for federated fits. `em_centering_pairs` returns the pairs the fits detect,
+  `em_centering_sums` the additive per-site sums at given draws, `em_centering_step` the
+  shifts and the shifted parameters on the coordinator, and `em_center!` applies the shifts
+  to the draws and the `mcem_e_step` state of a site. The pooled fits are unchanged.
 
 ## v0.4.0
 

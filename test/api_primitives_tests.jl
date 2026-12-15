@@ -1898,6 +1898,84 @@ end
     isr, _ = NoLimits.mcem_e_step(dmr, θ, mis, nothing; rng = Random.Xoshiro(3))
     @test all(NoLimits.get_draws(a) == NoLimits.get_draws(b) for (a, b) in zip(is0, isr))
     @test all(NoLimits.get_log_weights(a) == NoLimits.get_log_weights(b) for (a, b) in zip(is0, isr))
+    @testset "centering primitives equal the fits' centering step" begin
+        # η_e has levels with different weights in dmr, so `a` is paired with η_s there
+        @test NoLimits.em_centering_pairs(dm0) == [(fe = :a, re = :η_e, k = 0, mode = :add)]
+        pr = NoLimits.em_centering_pairs(dmr; method = NoLimits.MCEM())
+        @test pr == NoLimits.em_centering_pairs(dmr) == [(fe = :a, re = :η_s, k = 0, mode = :add)]
+        @test isempty(NoLimits.em_centering_pairs(dmr; constants = (; a = 1.0)))
+        _, str = NoLimits.mcem_e_step(dmr, θ, mc, nothing; rng = Random.Xoshiro(1))
+        dr, st = deepcopy(NoLimits.mcem_e_step(dmr, θ, mc, str; rng = Random.Xoshiro(4)))
+        θ1 = ComponentArray(merge(NamedTuple(θ), (; ω_s = 0.45)))   # the post-M-step θ
+        sums = NoLimits.em_centering_sums(dmr, θ1, dr, pr)
+        # sites: one DataModel per experiment, and the per-batch form
+        _, bisr, _ = NoLimits.build_re_batch_infos(dmr, NamedTuple())
+        site(e) = NoLimits.em_centering_sums(mk(df[df.EXP .== e, :]; likelihood_weights = :vr), θ1, [dr[batch_of(bisr, e == "A" ? 1 : 3)]], pr)
+        for s in (site("A"), site("B")), (a, b) in ((s.η_s.N, sums.η_s.N), (s.η_s.D, sums.η_s.D))
+            @test !(a ≈ b)
+        end
+        @test site("A").η_s.N .+ site("B").η_s.N ≈ sums.η_s.N rtol = 1.0e-10
+        @test site("A").η_s.D .+ site("B").η_s.D ≈ sums.η_s.D rtol = 1.0e-10
+        @test sum(NoLimits.em_centering_sums(dmr, θ1, dr, pr, i).η_s.N for i in eachindex(dr)) ≈ sums.η_s.N rtol = 1.0e-10
+        @test_throws ArgumentError NoLimits.em_centering_sums(dmr, θ1, dr, pr, 0)
+        # MCEM: `_mcem_center!` on copies of the same E-step state
+        smp, lp = deepcopy(st.samples_by_batch), deepcopy(st.last_params)
+        θm = NoLimits._mcem_center!(pr, θ1, dmr, st.batch_infos, smp, nothing, st.proposal_blocks, lp, st.const_cache, st.cache1, st.re_names)
+        step = NoLimits.em_centering_step(pr, θ1, sums)
+        @test step.shifts.a != 0
+        @test step.θ.a ≈ θm.a rtol = 1.0e-10
+        @test step.θ.ω_s == θm.ω_s
+        NoLimits.em_center!(dr, st, pr, step.shifts)
+        bv(x) = x isa NoLimits._AdaptiveMHState ? x.b_current : x isa NoLimits._SaemixMHState ? x.b :
+            x isa NamedTuple ? collect(Float64, values(x)) : x
+        for bi in eachindex(dr)
+            @test NoLimits.get_draws(dr[bi]) ≈ smp[bi] rtol = 1.0e-10   # shifted once
+            @test st.samples_by_batch[bi] ≈ smp[bi] rtol = 1.0e-10
+            @test bv(st.last_params[bi]) ≈ bv(lp[bi]) rtol = 1.0e-10
+        end
+        # γ = 1 reaches the optimum along the ridge: the recomputed shift vanishes
+        @test abs(NoLimits.em_centering_step(pr, step.θ, NoLimits.em_centering_sums(dmr, step.θ, dr, pr)).shifts.a) < 1.0e-10
+        # importance sampling: weighted draws and the proposal means
+        p0 = NoLimits.em_centering_pairs(dm0)
+        _, ist = NoLimits.mcem_e_step(dm0, θ, mis, nothing; rng = Random.Xoshiro(3))
+        idr, ist = deepcopy(NoLimits.mcem_e_step(dm0, θ, mis, ist; rng = Random.Xoshiro(5)))
+        smp, lp, blk = deepcopy(ist.samples_by_batch), deepcopy(ist.last_params), deepcopy(ist.proposal_blocks)
+        blk0 = deepcopy(blk)
+        wts = [exp.(NoLimits.get_log_weights(d)) for d in idr]
+        θm = NoLimits._mcem_center!(p0, θ1, dm0, ist.batch_infos, smp, wts, blk, lp, ist.const_cache, ist.cache1, ist.re_names)
+        step = NoLimits.em_centering_step(p0, θ1, NoLimits.em_centering_sums(dm0, θ1, idr, p0))
+        @test step.shifts.a != 0
+        @test step.θ.a ≈ θm.a rtol = 1.0e-10
+        NoLimits.em_center!(idr, ist, p0, step.shifts)
+        for bi in eachindex(idr)
+            @test ist.samples_by_batch[bi] ≈ smp[bi] rtol = 1.0e-10
+            @test all(b1.μ_run ≈ b2.μ_run for (b1, b2) in zip(ist.proposal_blocks[bi], blk[bi]))
+            @test !all(b1.μ_run ≈ b0.μ_run for (b1, b0) in zip(ist.proposal_blocks[bi], blk0[bi]))
+            @test bv(ist.last_params[bi]) ≈ bv(lp[bi]) rtol = 1.0e-10
+        end
+        # SAEM: `_saem_center!` with the draws as chains, SA step γ, and a log-normal (:lnmul)
+        # pair that also moves the smoothed closed-form statistics
+        _, sst = NoLimits.mcem_e_step(dmr, θ, mc, nothing; rng = Random.Xoshiro(1))
+        sdr, sst = deepcopy(NoLimits.mcem_e_step(dmr, θ, mc, sst; rng = Random.Xoshiro(4)))
+        S = size(NoLimits.get_draws(sdr[1]), 2)
+        stats0 = NoLimits.saem_closed_form_mstep(dmr, NoLimits.saem_sufficient_statistics(dmr, θ, sdr), nothing, θ, 1.0).new_smoothed_state
+        for ps in (pr, [(fe = :a, re = :η_s, k = 0, mode = :lnmul)])
+            d2 = deepcopy(sdr)
+            chains = [[collect(c) for c in eachcol(NoLimits.get_draws(d))] for d in d2]
+            θs, ss = NoLimits._saem_center!(
+                ps, θ1, dmr, sst.batch_infos, [c[1] for c in chains], chains, [fill(nothing, S) for _ in chains],
+                (; snaps = Any[]), sst.const_cache, sst.cache1, sst.re_names, S, 0.7, stats0
+            )
+            stp = NoLimits.em_centering_step(ps, θ1, NoLimits.em_centering_sums(dmr, θ1, d2, ps); γ = 0.7, smoothed_state = stats0)
+            @test stp.shifts.a != 0
+            @test stp.θ.a ≈ θs.a rtol = 1.0e-10
+            @test stp.smoothed_state.re.η_s.mean ≈ ss.re.η_s.mean rtol = 1.0e-10
+            @test stp.smoothed_state.re.η_s.second ≈ ss.re.η_s.second rtol = 1.0e-10
+            @test (stp.smoothed_state.re.η_s.mean == stats0.re.η_s.mean) == (ps === pr)
+            NoLimits.em_center!(d2, deepcopy(sst), ps, stp.shifts)
+            @test all(reduce(hcat, chains[bi]) ≈ NoLimits.get_draws(d2[bi]) for bi in eachindex(d2))
+        end
+    end
     # closed form: σ² = Σ v_i SS_i / Σ v_i n_i, ω from the RE statistics without v
     sv, sd = NoLimits.saem_sufficient_statistics(dmv, θ, draws0), NoLimits.saem_sufficient_statistics(dmd, θ, draws0)
     @test sv.outcome.y.s1 ≈ sd.outcome.y.s1 rtol = 1.0e-12
