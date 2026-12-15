@@ -50,6 +50,8 @@ export fit_method, fit_fixed_effects, fit_laplace_family, objective_and_gradient
 export mcem_q_partition, mcem_q_objective_and_gradient, mcem_e_step
 # SAEM closed-form M-step primitives (federation)
 export saem_closed_form_eligibility, saem_sufficient_statistics, saem_closed_form_mstep
+# SAEM/MCEM centering step primitives (federation)
+export em_centering_pairs, em_centering_sums, em_centering_step, em_center!
 
 # Resolve a single-thread evaluation cache for the per-item primitives.
 @inline _dev_ll_cache(::DataModel, cache::LikelihoodCache) = cache
@@ -2036,7 +2038,9 @@ end
 # closed-form half, reusing the fit's `_saem_resolve_closed_form_config` /
 # `_saem_builtin_collect_current_stats` / `_saem_builtin_smooth_stats` /
 # `_saem_builtin_updates_from_smoothed_stats` verbatim so the routing and updates are
-# bit-identical to those of `fit_model(dm, SAEM())`, up to its scale step (`_saem_scale!`).
+# bit-identical to those of `fit_model(dm, SAEM())`, up to its scale step (`_saem_scale!`) and
+# its centering step (exposed as `em_centering_pairs` / `em_centering_sums` /
+# `em_centering_step` / `em_center!` below).
 
 """
     saem_closed_form_eligibility(dm; constants=NamedTuple(), method=SAEM(), extra_objective=nothing) -> (closed_form, numerical)
@@ -2246,7 +2250,8 @@ and `_saem_builtin_updates_from_smoothed_stats` verbatim; annealing/SA floors ar
 federated driver's responsibility (control them through `γ`). The fit then also rescales the
 random effects (see `builtin_stats` in [`SAEM`](@ref)); this step needs the draws of all batches
 and is not part of the developer API, so a loop over these primitives has the fixed points of the
-fit but not its iterates.
+fit but not its iterates. The centering step of the fit is available through
+[`em_centering_sums`](@ref) and [`em_centering_step`](@ref).
 """
 function saem_closed_form_mstep(
         dm::DataModel, aggregated_stats, smoothed_state,
@@ -2267,6 +2272,218 @@ function saem_closed_form_mstep(
             (updates = Base.structdiff(updates, NamedTuple{(k,)}((nothing,))))
     end
     return (θ_updates = updates, new_smoothed_state = new_state)
+end
+
+# ── EM centering primitives (federation) ─────────────────────────────────────
+# After each M-step the SAEM/MCEM fits move every paired fixed effect along its a + η ridge
+# (centering section in saem.jl, `_saem_center!` / `_mcem_center!`). These primitives split
+# that step into additive site sums, a coordinator solve and a site-side shift of the draws.
+
+"""
+    em_centering_pairs(dm; method=SAEM(), constants=NamedTuple(), constants_re=NamedTuple(), penalty=NamedTuple(), extra_objective=nothing) -> Vector{NamedTuple}
+
+The `(fe, re, k, mode)` pairs that `fit_model(dm, method)` centers after each M-step, detected
+with the arguments of the SAEM and MCEM fits (the two detect identically): `fe` is a free fixed
+effect, `re` the random effect it is paired with (`k = 0` for a scalar one, else the component),
+and `mode` is `:add` (`fe + η`), `:mul` (`fe * exp(η)`, log-scale `fe`) or `:lnmul` (`fe * η`
+with a log-normal `η`). Pass the fit's `constants`, `constants_re`, `penalty`, `extra_objective`
+and `method` (its `lb`/`ub` disable centering of a bounded `fe`). A random effect with a level
+whose individuals have different `likelihood_weights` is not paired; this depends on the data
+of each site, so every site of a federated fit should detect the same pairs.
+
+The pairs feed [`em_centering_sums`](@ref), [`em_centering_step`](@ref) and [`em_center!`](@ref).
+"""
+function em_centering_pairs(
+        dm::DataModel; method::Union{SAEM, MCEM} = SAEM(),
+        constants::Union{NamedTuple, AbstractDict} = NamedTuple(),
+        constants_re::Union{NamedTuple, AbstractDict} = NamedTuple(),
+        penalty::Union{NamedTuple, AbstractDict} = NamedTuple(), extra_objective = nothing
+    )
+    constants = _as_namedtuple(constants)
+    fe = get_fixed(get_model(dm))
+    free = [n for n in get_names(fe) if !(n in keys(constants))]
+    θt = get_transform(fe)(get_θ0_untransformed(fe))
+    label = method isa SAEM ? "SAEM" : "MCEM"
+    return _saem_detect_centering_pairs(
+        dm, free; lognormal = true, penalty = _as_namedtuple(penalty), extra_objective = extra_objective,
+        lb = _em_named_bounds(method.lb, θt, free, label), ub = _em_named_bounds(method.ub, θt, free, label),
+        constants_re = _normalize_constants_re(dm, _as_namedtuple(constants_re)),
+        skip_res = _cs_mixed_weight_res(dm)
+    )
+end
+
+# Precision-weighted sums of `_cs_shift` (its general branch) over the batches `bis`.
+function _em_centering_sums(dm::DataModel, θ::ComponentArray, draws, pairs, constants_re, cache, bis)
+    _, batch_infos, _ = build_re_batch_infos(dm, constants_re)
+    _dev_check_draws(:em_centering_sums, batch_infos, draws)
+    llc = _dev_ll_cache(dm, cache === nothing ? build_ll_cache(dm; serialization = EnsembleSerial(), force_saveat = true) : cache)
+    re_names = get_re_names(get_random(get_model(dm)))
+    out = Pair{Symbol, NamedTuple{(:N, :D), Tuple{Vector{Float64}, Matrix{Float64}}}}[]
+    for ps in _cs_groups(pairs)
+        re, lnm, d = first(ps).re, first(ps).mode === :lnmul, length(ps)
+        ri = findfirst(==(re), re_names)
+        N, D = zeros(d), zeros(d, d)
+        for bi in bis
+            info = batch_infos[bi]
+            wb = _batch_weight(dm, get_inds(info))
+            (get_n_b(info) == 0 || iszero(wb)) && continue
+            m, lw = get_draws(draws[bi]), get_log_weights(draws[bi])
+            nS = size(m, 2)
+            nS == 0 && continue
+            # draw weights of `_mcem_center!`: wb / nS, or wb times the self-normalized IS weights
+            w = lw === nothing ? fill(wb / nS, nS) : (ew = exp.(lw .- maximum(lw)); wb .* ew ./ sum(ew))
+            moms = map(_saem_re_moments, getproperty(_re_dists_for_info(dm, info, θ, llc), re))
+            ix = [[p.k == 0 ? first(r) : r[p.k] for p in ps] for r in get_ranges(get_re_info(info)[ri])]
+            c = _cs_level_weights(dm, info, re_names, re)
+            P = [inv(Symmetric(mo[2])) for mo in moms]
+            for (s, b) in enumerate(eachcol(m)), li in eachindex(ix)
+                x, loc = view(b, ix[li]), moms[li][1]
+                lnm && !(x[1] > 0 && isfinite(loc[1])) && continue
+                e = (lnm ? log.(x) : x) .- loc
+                wl = w[s] * c[li]
+                N .+= wl .* (P[li] * e)
+                D .+= wl .* P[li]
+            end
+        end
+        push!(out, re => (N = N, D = D))
+    end
+    return NamedTuple(out)
+end
+
+"""
+    em_centering_sums(dm, θ, draws, pairs; constants_re=NamedTuple(), cache=nothing) -> NamedTuple
+    em_centering_sums(dm, θ, draws, pairs, idx; ...) -> NamedTuple
+
+Site side of the centering step: additive sums for the [`em_centering_pairs`](@ref) `pairs`,
+at natural-scale `θ` (the parameters after the M-step) and the `draws` of the preceding E-step
+(from [`mcem_e_step`](@ref), one `RandomEffectPosteriorSample` per batch). Returns one entry per
+paired random effect, `(; re = (N = Vector{Float64}, D = Matrix{Float64}))`, one row/column per
+paired component (in the order of `pairs`):
+
+    N = Σ w c_k P_k e_k,   D = Σ w c_k P_k
+
+over batches, draws and levels `k`, with `e_k = η_k - μ_k` (`log η_k - μ_k` for `:lnmul`), `P_k`
+the prior precision of level `k` at `θ`, `c_k` its likelihood weight and `w` the draw weight:
+batch weight over the number of draws, or batch weight times the self-normalized importance
+weight. Sums of several sites add up to the sums of the pooled data; pass the sum to
+[`em_centering_step`](@ref). The `idx` form returns the contribution of batch `idx`.
+"""
+function em_centering_sums(
+        dm::DataModel, θ::ComponentArray, draws::AbstractVector{<:RandomEffectPosteriorSample}, pairs;
+        constants_re::Union{NamedTuple, AbstractDict} = NamedTuple(), cache = nothing
+    )
+    return _em_centering_sums(dm, θ, draws, pairs, constants_re, cache, eachindex(draws))
+end
+
+function em_centering_sums(
+        dm::DataModel, θ::ComponentArray, draws::AbstractVector{<:RandomEffectPosteriorSample}, pairs, idx::Integer;
+        constants_re::Union{NamedTuple, AbstractDict} = NamedTuple(), cache = nothing
+    )
+    idx = _dev_check_index(:em_centering_sums, "batch", idx, length(draws))
+    return _em_centering_sums(dm, θ, draws, pairs, constants_re, cache, idx:idx)
+end
+
+"""
+    em_centering_step(pairs, θ, sums; γ=1, smoothed_state=nothing) -> (θ, shifts, smoothed_state)
+
+Coordinator side of the centering step, the update of `_saem_center!` / `_mcem_center!`. `sums`
+are the summed [`em_centering_sums`](@ref) of all sites; per random effect the shift of its pairs
+is `δ = D \\ (γ N)` (none when `D` is zero). `γ` is the SA step size for SAEM and 1 for MCEM.
+Returns the natural-scale `θ` with `fe + δ` (`:add`) or `fe * exp(δ)` (`:mul`, `:lnmul`), the
+`shifts` as a NamedTuple `fe => δ` (0 for a pair that is not shifted), to be sent to the sites
+for [`em_center!`](@ref), and the smoothed SAEM closed-form statistics (`new_smoothed_state` of
+[`saem_closed_form_mstep`](@ref), or `nothing`) with the moments of each `:lnmul` random effect
+moved by `-δ`, as in the fit.
+
+The SAEM fit skips the centering step while `γ = 0`, while it anneals (`anneal_to_fixed`) and
+when the M-step was skipped; a federated driver should do the same.
+"""
+function em_centering_step(pairs, θ::ComponentArray, sums; γ::Real = 1, smoothed_state = nothing)
+    θn = copy(θ)
+    stats = smoothed_state
+    shifts = Pair{Symbol, Float64}[p.fe => 0.0 for p in pairs]
+    for ps in _cs_groups(pairs)
+        s = getproperty(sums, first(ps).re)
+        δs = all(iszero, s.D) ? Float64[] : s.D \ (γ .* s.N)
+        for (p, δ) in zip(ps, δs)
+            (isfinite(δ) && δ != 0) || continue
+            lnm = p.mode === :lnmul
+            setproperty!(
+                θn, p.fe, p.mode === :mul || lnm ? getproperty(θn, p.fe) * exp(δ) :
+                    getproperty(θn, p.fe) + δ
+            )
+            if lnm && stats !== nothing && haskey(stats.re, p.re)
+                st = getfield(stats.re, p.re)
+                st = merge(st, (; mean = st.mean .- δ, second = st.second .- 2δ .* st.mean .+ δ^2))
+                stats = merge(stats, (; re = merge(stats.re, NamedTuple{(p.re,)}((st,)))))
+            end
+            shifts[findfirst(q -> first(q) === p.fe, shifts)] = p.fe => δ
+        end
+    end
+    return (θ = θn, shifts = NamedTuple(shifts), smoothed_state = stats)
+end
+
+"""
+    em_center!(draws, state, pairs, shifts) -> (draws, state)
+
+Site side: apply the [`em_centering_step`](@ref) `shifts` to the paired random effects, as the
+fit does after each M-step: `η - δ` (`η e^{-δ}` for `:lnmul`) in every draw of `draws` and, in
+the [`mcem_e_step`](@ref) `state`, in the stored samples, the importance-sampling proposal means
+and the warm starts of the samplers, so the next `mcem_e_step(dm, θ, method, state)` continues
+from the centered state. `draws` and `state` must come from the same `mcem_e_step` call; draws
+that share their matrix with the state are shifted once. Both are changed in place.
+"""
+function em_center!(
+        draws::AbstractVector{<:RandomEffectPosteriorSample}, state::NamedTuple, pairs, shifts
+    )
+    batch_infos, re_names = state.batch_infos, state.re_names
+    _dev_check_draws(:em_center!, batch_infos, draws)
+    samples, last_params, blocks = state.samples_by_batch, state.last_params, state.proposal_blocks
+    for p in pairs
+        δ = Float64(getproperty(shifts, p.fe))
+        (isfinite(δ) && δ != 0) || continue
+        lnm = p.mode === :lnmul
+        shift(x) = lnm ? x * exp(-δ) : x - δ
+        ri = findfirst(==(p.re), re_names)
+        kk = p.k == 0 ? 1 : p.k
+        for (bi, info) in enumerate(batch_infos)
+            idx = _cs_batch_indices(info, re_names, p.re, p.k)
+            isempty(idx) && continue
+            m = get_draws(draws[bi])
+            for i in idx
+                m[i, :] .= shift.(view(m, i, :))
+            end
+            if isassigned(samples, bi) && samples[bi] !== m
+                for i in idx
+                    samples[bi][i, :] .= shift.(view(samples[bi], i, :))
+                end
+            end
+            # proposal blocks live in the bijected space (log η for log-normal REs)
+            if blocks !== nothing && ri !== nothing
+                blk = blocks[bi][ri]
+                length(blk.μ_run) >= kk && (blk.μ_run[kk] -= δ)
+            end
+            st = last_params[bi]
+            if st isa _AdaptiveMHState
+                for i in idx
+                    st.b_current[i] = shift(st.b_current[i])
+                end
+            elseif st isa _SaemixMHState
+                for i in idx
+                    st.b[i] = shift(st.b[i])
+                end
+            elseif st isa AbstractVector
+                v = copy(st)
+                for i in idx
+                    v[i] = shift(v[i])
+                end
+                last_params[bi] = v
+            elseif st isa NamedTuple && isassigned(samples, bi)
+                last_params[bi] = _b_to_last_params(samples[bi][:, end], info, re_names)
+            end
+        end
+    end
+    return draws, state
 end
 
 # ── Objective factory: shared fit setup/teardown ─────────────────────────────
