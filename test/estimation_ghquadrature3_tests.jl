@@ -157,6 +157,43 @@ end
         @test @allocated(kern(sh)) - @allocated(kern(sl)) <= 16 * dn
     end
 
+    # dev-API centering primitives with a vector random effect (both components paired,
+    # correlated Ω: matrix D and a coupled solve), reusing this model
+    @testset "EM centering primitives: vector random effect" begin
+        df = _ri_df(6)
+        dm = DataModel(ri_model, df; primary_id = :ID, time_col = :t)
+        θ = NoLimits.get_θ0_untransformed(NoLimits.get_fixed(ri_model))
+        pr = NoLimits.em_centering_pairs(dm)
+        @test pr == [(fe = :a, re = :η, k = 1, mode = :add), (fe = :b, re = :η, k = 2, mode = :add)]
+        mc = NoLimits.MCEM(; maxiters = 2, progress = false)
+        dr, st = deepcopy(NoLimits.mcem_e_step(dm, θ, mc, nothing; rng = Xoshiro(2)))
+        sums = NoLimits.em_centering_sums(dm, θ, dr, pr)
+        @test size(sums.η.D) == (2, 2) && sums.η.D[1, 2] != 0
+        # two sites (s1-s3, s4-s6) add up to the pooled sums
+        _, bis, _ = NoLimits.build_re_batch_infos(dm, NamedTuple())
+        site(ids) = NoLimits.em_centering_sums(
+            DataModel(ri_model, df[in(["s$i" for i in ids]).(df.ID), :]; primary_id = :ID, time_col = :t), θ,
+            [dr[findfirst(b -> NoLimits.get_batch_individuals(b) == [i], bis)] for i in ids], pr
+        )
+        sa, sb = site(1:3), site(4:6)
+        @test sa.η.N .+ sb.η.N ≈ sums.η.N rtol = 1.0e-10
+        @test sa.η.D .+ sb.η.D ≈ sums.η.D rtol = 1.0e-10
+        # one step equals `_mcem_center!` on copies of the same state
+        smp, lp = deepcopy(st.samples_by_batch), deepcopy(st.last_params)
+        θm = NoLimits._mcem_center!(pr, θ, dm, st.batch_infos, smp, nothing, st.proposal_blocks, lp, st.const_cache, st.cache1, st.re_names)
+        step = NoLimits.em_centering_step(pr, θ, sums)
+        @test step.shifts.a != 0 && step.shifts.b != 0
+        @test [step.shifts.a, step.shifts.b] ≈ sums.η.D \ sums.η.N rtol = 1.0e-12
+        @test [step.θ.a, step.θ.b] ≈ [θm.a, θm.b] rtol = 1.0e-10
+        NoLimits.em_center!(dr, st, pr, step.shifts)
+        for bi in eachindex(dr)
+            @test NoLimits.get_draws(dr[bi]) ≈ smp[bi] rtol = 1.0e-10
+        end
+        # γ = 1 reaches the optimum along the ridge
+        δ0 = NoLimits.em_centering_step(pr, step.θ, NoLimits.em_centering_sums(dm, step.θ, dr, pr)).shifts
+        @test abs(δ0.a) < 1.0e-10 && abs(δ0.b) < 1.0e-10
+    end
+
     @testset "fit recovers what Laplace recovers, with a finite objective" begin
         dm = DataModel(ri_model, _ri_df(30); primary_id = :ID, time_col = :t)
         θ0 = NoLimits.get_θ0_untransformed(NoLimits.get_fixed(ri_model))

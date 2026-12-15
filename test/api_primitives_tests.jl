@@ -1926,7 +1926,8 @@ end
         @test step.θ.a ≈ θm.a rtol = 1.0e-10
         @test step.θ.ω_s == θm.ω_s
         NoLimits.em_center!(dr, st, pr, step.shifts)
-        bv(x) = x isa NoLimits._AdaptiveMHState ? x.b_current : x isa NoLimits._SaemixMHState ? x.b : x
+        bv(x) = x isa NoLimits._AdaptiveMHState ? x.b_current : x isa NoLimits._SaemixMHState ? x.b :
+            x isa NamedTuple ? collect(Float64, values(x)) : x
         for bi in eachindex(dr)
             @test NoLimits.get_draws(dr[bi]) ≈ smp[bi] rtol = 1.0e-10   # shifted once
             @test st.samples_by_batch[bi] ≈ smp[bi] rtol = 1.0e-10
@@ -1939,14 +1940,18 @@ end
         _, ist = NoLimits.mcem_e_step(dm0, θ, mis, nothing; rng = Random.Xoshiro(3))
         idr, ist = deepcopy(NoLimits.mcem_e_step(dm0, θ, mis, ist; rng = Random.Xoshiro(5)))
         smp, lp, blk = deepcopy(ist.samples_by_batch), deepcopy(ist.last_params), deepcopy(ist.proposal_blocks)
+        blk0 = deepcopy(blk)
         wts = [exp.(NoLimits.get_log_weights(d)) for d in idr]
         θm = NoLimits._mcem_center!(p0, θ1, dm0, ist.batch_infos, smp, wts, blk, lp, ist.const_cache, ist.cache1, ist.re_names)
         step = NoLimits.em_centering_step(p0, θ1, NoLimits.em_centering_sums(dm0, θ1, idr, p0))
+        @test step.shifts.a != 0
         @test step.θ.a ≈ θm.a rtol = 1.0e-10
         NoLimits.em_center!(idr, ist, p0, step.shifts)
         for bi in eachindex(idr)
             @test ist.samples_by_batch[bi] ≈ smp[bi] rtol = 1.0e-10
             @test all(b1.μ_run ≈ b2.μ_run for (b1, b2) in zip(ist.proposal_blocks[bi], blk[bi]))
+            @test !all(b1.μ_run ≈ b0.μ_run for (b1, b0) in zip(ist.proposal_blocks[bi], blk0[bi]))
+            @test bv(ist.last_params[bi]) ≈ bv(lp[bi]) rtol = 1.0e-10
         end
         # SAEM: `_saem_center!` with the draws as chains, SA step γ, and a log-normal (:lnmul)
         # pair that also moves the smoothed closed-form statistics

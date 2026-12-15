@@ -2393,7 +2393,9 @@ Returns the natural-scale `θ` with `fe + δ` (`:add`) or `fe * exp(δ)` (`:mul`
 `shifts` as a NamedTuple `fe => δ` (0 for a pair that is not shifted), to be sent to the sites
 for [`em_center!`](@ref), and the smoothed SAEM closed-form statistics (`new_smoothed_state` of
 [`saem_closed_form_mstep`](@ref), or `nothing`) with the moments of each `:lnmul` random effect
-moved by `-δ`, as in the fit.
+moved by `-δ`, as in the fit. Keying `shifts` by `fe` is unambiguous: every fixed effect occurs in
+at most one pair, since the detector of [`em_centering_pairs`](@ref) skips a fixed effect that
+is already paired (also across the components of a vector random effect).
 
 The SAEM fit skips the centering step while `γ = 0`, while it anneals (`anneal_to_fixed`) and
 when the M-step was skipped; a federated driver should do the same.
