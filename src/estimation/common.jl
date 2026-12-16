@@ -951,6 +951,22 @@ function merge_free_parameters(
 end
 const _merge_free_into_full = merge_free_parameters
 
+# `merge_free_parameters` of `θ0_pc .+ s_pc .* z` (`_precondition_maps`) without the separate
+# copy of the free vector: one fewer dual copy of θ per ForwardDiff chunk pass (#716).
+function _merge_free_into_full(
+        θ_const_t_vec::Vector, free_idx::Vector{Int}, θ0_pc, s_pc, z, axs_full
+    )
+    T = promote_type(eltype(θ0_pc), eltype(s_pc), eltype(z))
+    full = Vector{T}(undef, length(θ_const_t_vec))
+    @inbounds for i in eachindex(full)
+        full[i] = θ_const_t_vec[i]
+    end
+    @inbounds for k in eachindex(free_idx)
+        full[free_idx[k]] = θ0_pc[k] + s_pc[k] * z[k]
+    end
+    return ComponentArray(full, axs_full)
+end
+
 # Every key in `constants` must name a declared fixed effect.
 function _validate_constant_names(fixed_set, constants::NamedTuple)
     for name in keys(constants)
@@ -4361,6 +4377,7 @@ function fit_model(
         store_data_model::Bool = true,
         pooled_init = false,
         fit_options_pooled_init::Union{NamedTuple, AbstractDict} = NamedTuple(),
+        _ad_hint::Bool = true,   # false for the per-start fits of `Multistart`
         kwargs...
     )
     _reset_numeric_warnings!()
@@ -4389,6 +4406,7 @@ function fit_model(
     _check_fit_kwargs(dm, method, args, kwargs)
     _check_enzyme_param_times(dm, _base_method(method))
     _check_enzyme_simplechains(dm, _base_method(method))
+    _ad_hint && _hint_reverse_mode(dm, method, get(kwargs, :constants, NamedTuple()))
     _check_serialization(get(kwargs, :serialization, EnsembleThreads()))
     _warn_small_weights(dm)
     _warn_degenerate_soft_trees(dm, get(kwargs, :theta_0_untransformed, nothing))
@@ -4455,6 +4473,31 @@ function _check_enzyme_param_times(dm::DataModel, method)
         _check_enzyme_reverse_param_times(dm, prop(prop(x, :sampler), :adtype); any_mode = false)
     end
     method isa VI && _check_enzyme_reverse_param_times(dm, get(method.turing_kwargs, :adtype, nothing); any_mode = false)
+    return nothing
+end
+
+# Forward-mode gradient cost grows with the square of the free-parameter count. Above this
+# count a fit with the default adtype names the reverse-mode option once (#716). A `Ref` so
+# tests can lower it.
+const _REVERSE_MODE_HINT_THRESHOLD = Ref(1000)
+
+# "Default" means an `AutoForwardDiff()` adtype: the methods store only the value, so an
+# explicitly passed `AutoForwardDiff()` cannot be told apart and also gets the message.
+function _hint_reverse_mode(dm::DataModel, method, constants)
+    m = _base_method(method)
+    m isa Union{MLE, MAP, Pooled, PooledMap, VEM, MCEM, Laplace, FOCEI, SAEM, GHQuadrature} || return nothing
+    m.adtype isa Optimization.AutoForwardDiff || return nothing
+    θt = get_θ0_transformed(get_fixed(get_model(dm)))
+    cn = keys(_as_namedtuple(constants))
+    n = length(θt) - sum((length(getproperty(θt, k)) for k in cn if hasproperty(θt, k)); init = 0)
+    n > _REVERSE_MODE_HINT_THRESHOLD[] || return nothing
+    name = nameof(typeof(m))
+    head = "$(name) fit with $(n) free parameters uses forward-mode AD (adtype = AutoForwardDiff(), the default), whose gradient cost grows with the square of the parameter count."
+    if m isa Union{MLE, MAP, Pooled, PooledMap, VEM, MCEM}
+        @info head * " Reverse mode is usually much faster here: load Enzyme (`using Enzyme`) and pass `adtype = Optimization.AutoEnzyme()` to $(name)."
+    else
+        @info head * " $(name) has no reverse-mode option; MLE, MAP, Pooled, PooledMap, VEM and MCEM accept `adtype = Optimization.AutoEnzyme()`."
+    end
     return nothing
 end
 

@@ -1305,8 +1305,11 @@ end
 end
 
 # Single ForwardDiff/DiffResults sweep of a natural-scale objective `f(θ::ComponentArray)`:
-# value and gradient (and the Hessian when asked) come out of the one sweep.
-function _dev_sweep(f, dm::DataModel, θ::ComponentArray, scale::Symbol, hessian::Bool)
+# value and gradient (and the Hessian when asked) come out of the one sweep. Another
+# `adtype` (MLE/MAP) takes the gradient through DifferentiationInterface, as the fit does.
+function _dev_sweep(
+        f, dm::DataModel, θ::ComponentArray, scale::Symbol, hessian::Bool; adtype = nothing
+    )
     _dev_check_scale(scale)
     fe = get_fixed(get_model(dm))
     θ_re = symmetrize_psd_parameters(θ, fe)
@@ -1328,6 +1331,13 @@ function _dev_sweep(f, dm::DataModel, θ::ComponentArray, scale::Symbol, hessian
             ComponentArray(_DiffResults.gradient(res), axs),
             (H .+ H') ./ 2,
         )
+    end
+    if !(adtype === nothing || adtype isa Optimization.AutoForwardDiff)
+        _require_enzyme_backend(adtype)
+        DI = Optimization.OptimizationBase.DifferentiationInterface
+        # `Duplicated`: the objective captures mutable likelihood caches.
+        v, gr = DI.value_and_gradient(g, _normalize_adtype(adtype; duplicated = true), x0)
+        return (v, ComponentArray(gr, axs))
     end
     res = ForwardDiff.gradient!(_DiffResults.GradientResult(x0), g, x0)
     return (_DiffResults.value(res), ComponentArray(_DiffResults.gradient(res), axs))
@@ -1389,7 +1399,10 @@ Shipped dispatches, and the finer-grained forms:
     the whole data set.
   - `MLE`, `MAP`: sweeps `loglikelihood` (plus `logprior` for `MAP`). `MLE` also has the
     per-individual form `objective_and_gradient(MLE(), dm, θ, idx)`. Like `fit_model`, these
-    require a model WITHOUT random effects; use `Laplace`, `SAEM` or `MCMC` otherwise.
+    require a model WITHOUT random effects; use `Laplace`, `SAEM` or `MCMC` otherwise. The
+    gradient uses the method's `adtype` (for example `MLE(; adtype = AutoEnzyme())` with Enzyme
+    loaded, evaluated serially as in the fit); `hessian = true` is always ForwardDiff. The other
+    families differentiate with ForwardDiff whatever their `adtype`.
 
 Per-batch and per-individual pairs are unweighted: with `DataModel(...; weights)`, multiply
 each by its batch (individual) weight before summing to obtain the population pair.
@@ -1664,6 +1677,7 @@ function objective_and_gradient(
     )
     scale = _dev_check_scale(scale)
     _require_no_random_effects(dm)
+    serialization = _ad_serialization(method.adtype, serialization)
     fe = get_fixed(get_model(dm))
     c = cache === nothing ?
         build_likelihood_cache(
@@ -1674,7 +1688,7 @@ function objective_and_gradient(
         dm, c, serialization, _as_namedtuple(penalty), include_penalty,
         method isa MAP ? fe : nothing
     )
-    return _dev_sweep(f, dm, θ, scale, hessian)
+    return _dev_sweep(f, dm, θ, scale, hessian; adtype = method.adtype)
 end
 
 struct _DevIndividualObjective{D, K}
@@ -1688,13 +1702,13 @@ end
 end
 
 function objective_and_gradient(
-        ::MLE, dm::DataModel, θ::ComponentArray, idx::Integer;
+        method::MLE, dm::DataModel, θ::ComponentArray, idx::Integer;
         scale::Union{Symbol, AbstractString} = :untransformed, hessian::Bool = false, cache = nothing
     )
     scale = _dev_check_scale(scale)
     _require_no_random_effects(dm)
     f = _DevIndividualObjective(dm, Int(idx), _dev_ll_cache(dm, cache))
-    return _dev_sweep(f, dm, θ, scale, hessian)
+    return _dev_sweep(f, dm, θ, scale, hessian; adtype = method.adtype)
 end
 
 # ── MCEM M-step Q primitives ──────────────────────────────────────────────────
@@ -2860,17 +2874,17 @@ function objective_and_gradient(
         ctx.dm, ctx.cache, EnsembleSerial(), _as_namedtuple(penalty), include_penalty,
         method isa MAP ? get_fixed(get_model(ctx.dm)) : nothing
     )
-    return _dev_sweep(f, ctx.dm, θ, scale, hessian)
+    return _dev_sweep(f, ctx.dm, θ, scale, hessian; adtype = method.adtype)
 end
 
 function objective_and_gradient(
-        ::MLE, ctx::FitContext, θ::ComponentArray, idx::Integer;
+        method::MLE, ctx::FitContext, θ::ComponentArray, idx::Integer;
         scale::Union{Symbol, AbstractString} = :untransformed, hessian::Bool = false
     )
     scale = _dev_check_scale(scale)
     _require_no_random_effects(ctx.dm)
     f = _DevIndividualObjective(ctx.dm, Int(idx), ctx.cache)
-    return _dev_sweep(f, ctx.dm, θ, scale, hessian)
+    return _dev_sweep(f, ctx.dm, θ, scale, hessian; adtype = method.adtype)
 end
 
 function objective_and_gradient(

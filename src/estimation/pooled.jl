@@ -1489,10 +1489,9 @@ function _pooled_solve(
         get_model(dm), free_names, θ0_free_t, axs, _precondition_on(method)
     )
     function obj(z, p)
-        v_free = ComponentArrays.getdata(_θt_from_z(z))
-        T = eltype(v_free)
+        θt_full = _merge_free_into_full(θ_const_t_vec, free_idx, θ0_pc, s_pc, z, axs_full)
+        T = eltype(θt_full)
         infT = convert(T, Inf)
-        θt_full = _merge_free_into_full(θ_const_t_vec, free_idx, v_free, axs_full)
         θu = inv_transform(θt_full)
         add = add_term(θu)
         isinf(add) && return infT
