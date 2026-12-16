@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+### Breaking
+
+- `RealLiePSDMatrix` (`:lie` scale): the eigenvalue coordinates of the transformed vector
+  are now `μ = log(eigenvalue) / 2`, the logs of the square roots of the eigenvalues
+  (`Σ = exp(A) diag(exp(2μ)) exp(A)ᵀ`), instead of the log-eigenvalues. This scales them
+  like the log-diagonal of a Cholesky factor and reduced optimizer iterations in
+  benchmarks. Transformed-scale values of Lie blocks change (eigenvalue slots are halved):
+  transformed-scale `lb`/`ub`, transformed-scale UQ output, and transformed-scale MCMC and
+  VI draws of structured Lie blocks. Fits saved with earlier versions store both scales;
+  their transformed values and structured-Lie chains use the old coordinates. Natural-scale
+  values, eigenvalue bounds, `fix_eigenvalues`, the `log_eigenvalues` keyword of the direct
+  constructor (still the log of the eigenvalue) and natural-scale results are unaffected.
+
 ### Changes
 
 - `SAEM` and `MCEM` update the generator of a `ContinuousTimeDiscreteStatesHMM` without
@@ -52,6 +65,14 @@
   cells (#712), and the FOCEI page describes `MvNormal` outcome support (#718).
 - Two tutorials fit networks on text and on images inside the mean of a random effect with
   `VEM` and Enzyme reverse mode.
+
+### Bug fixes
+
+- `RealLiePSDMatrix`: for a non-diagonal start value the eigenpairs are ordered by
+  dimension (eigenvalue `i` belongs to the eigenvector closest to axis `i`) instead of
+  ascending, so `eigenvalue_lower`/`eigenvalue_upper` and `fix_eigenvalues` refer to the
+  dimension as documented, and the start rotation is close to the identity. The matrix is
+  unchanged. A start value with an eigenvalue outside its bounds is now an error.
 
 ## v0.4.0
 

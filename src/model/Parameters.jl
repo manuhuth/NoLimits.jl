@@ -378,16 +378,23 @@ end
 
 A symmetric positive-definite matrix parameter block using the Lie-algebraic
 parameterization of Stapor (2020, PhD thesis, §5.3). The matrix is described by its
-eigendecomposition `Σ = U * diag(exp λ) * Uᵀ` with `U = exp(A)` and `A = Σₘ αₘ Aₘ`
-antisymmetric. The free parameters are the `n` log-eigenvalues `λ` (optimized on ℝ, so
-eigenvalues stay strictly positive) and the `nA = n*(n-1)/2` rotation coefficients `α`
-(one per index pair `(i, j)`, `i < j`).
+eigendecomposition `Σ = U * diag(exp(2μ)) * Uᵀ` with `U = exp(A)` and `A = Σₘ αₘ Aₘ`
+antisymmetric. The free parameters are the `n` eigenvalue coordinates
+`μ = log(eigenvalue) / 2`, the logs of the square roots of the eigenvalues (optimized on
+ℝ, so eigenvalues stay strictly positive), and the `nA = n*(n-1)/2` rotation coefficients
+`α` (one per index pair `(i, j)`, `i < j`).
 
 Unlike [`RealPSDMatrix`](@ref) (`:cholesky`/`:expm`), the eigenvalues are exposed
 directly, so box bounds on the spectrum are supported through
 `eigenvalue_lower`/`eigenvalue_upper`. Constraining the eigenvalues keeps the matrix
 well-conditioned at optimization start points, which reduces ODE-integration failure
-when the matrix parameterizes a random-effect covariance.
+when the matrix parameterizes a random-effect covariance. The eigenpairs of the start
+value are ordered so that eigenvalue `i` belongs to dimension `i` (the eigenvector closest
+to the `i`-th coordinate axis), which is what the per-dimension bounds and
+`fix_eigenvalues` refer to. Optimizer convergence is slower when eigenvalues are nearly
+equal, because the rotation coefficients then have little effect on the matrix, so
+`RealPSDMatrix(...; scale = :cholesky)` is preferable when eigenvalue bounds or block
+structure are not needed.
 
 ## Structured covariances (block-diagonal / fixed eigenvalues)
 
@@ -397,8 +404,8 @@ Passing `blocks` therefore enforces a block-diagonal covariance *without constra
 optimization*: the cross-block coefficients are removed from the optimizer entirely. Fixed
 eigenvalues (`fix_eigenvalues`) are likewise dropped from the optimizer and pinned at their
 initial values. The transformed (optimizer) vector then contains only the free
-`(λ, α)` entries. Rotations between dimensions of one block whose fixed eigenvalues are
-equal (log-eigenvalues within `sqrt(eps())`, which are then set to one value) leave the
+`(μ, α)` entries. Rotations between dimensions of one block whose fixed eigenvalues are
+equal (to a relative difference of about `sqrt(eps())`, which are then set to one value) leave the
 matrix unchanged, so the coefficients `αₘ` of these pairs are dropped as well.
 
 `MCMC`, `VI` and `mcmc_refit` sample a structured block on these free coordinates (chain
@@ -415,14 +422,16 @@ page.
 
 # Keyword Arguments
 - `log_eigenvalues::AbstractVector{<:Real}`, `angles::AbstractVector{<:Real}`:
-  alternative to `value` — build the matrix directly from the `n` log-eigenvalues and
+  alternative to `value`: build the matrix directly from the `n` logs of the eigenvalues
+  (natural log of the eigenvalue, not the transformed coordinate `μ`) and
   the `n*(n-1)/2` rotation coefficients. Cross-block angles are zeroed if `blocks` is set.
 - `blocks::Union{Nothing, AbstractVector{<:Integer}} = nothing`: length-`n` block membership
   labels. Dimensions sharing a label form one covariance block; cross-block correlations are
   fixed to zero. `nothing` (or a single label) means a full covariance.
 - `fix_eigenvalues = Int[]`: dimension indices `1:n` whose eigenvalue is held fixed at its
-  initial value (block-order, ascending within each block; for a block that is diagonal in
-  `value`, the diagonal entry of that dimension). Removed from the optimizer.
+  initial value (the eigenvalue whose eigenvector is closest to that dimension's axis; for a
+  block that is diagonal in `value`, the diagonal entry of that dimension). Removed from the
+  optimizer.
 - `eigenvalue_lower`, `eigenvalue_upper`: box bounds on the eigenvalues (a scalar, broadcast
   to all `n`, or a length-`n` vector), indexed by dimension. `eigenvalue_lower` defaults to
   `0.0` (unbounded below) and `eigenvalue_upper` to `Inf` (unbounded above).
@@ -538,7 +547,8 @@ function RealLiePSDMatrix(;
             blk[i] != blk[j] && (ang[k] = 0.0)
         end
     end
-    t = vcat(Float64.(collect(log_eigenvalues)), ang)
+    # the transformed eigenvalue slot is log(eigenvalue) / _LIE_EIG_RATE
+    t = vcat(Float64.(collect(log_eigenvalues)) ./ _LIE_EIG_RATE, ang)
     value = liepsd_inverse(t)
     return RealLiePSDMatrix(
         value; name = name, scale = :lie, prior = prior,

@@ -28,9 +28,9 @@ export apply_inv_jacobian_T
 
 # Layout for a structured (block-diagonal and/or fixed-eigenvalue) Lie PSD matrix.
 # `free_idx`/`fixed_idx` partition the positions `1:L` of the full parameter vector
-# `[λ (n); α (nA)]` (L = n(n+1)/2); the transformed (optimizer) vector holds the free
+# `[μ (n); α (nA)]` (L = n(n+1)/2, μ = log(eigenvalue) / 2); the transformed (optimizer) vector holds the free
 # entries in `free_idx` order, while `fixed_idx` entries are pinned to `fixed_val`
-# (log-eigenvalues for fixed eigenvalues, `0` for cross-block rotation coefficients).
+# (eigenvalue slots μ for fixed eigenvalues, `0` for cross-block rotation coefficients).
 struct LiePSDLayout
     n::Int
     blocks::Vector{Int}
@@ -520,6 +520,7 @@ end
 
 @inline function _scalar_inverse(kind::Symbol, x::Real)
     kind === :log && return exp(x)
+    kind === :lie_eigen && return _lie_eig_inverse(x)
     kind === :logit && return logit_inverse(x)
     return x
 end
@@ -806,13 +807,20 @@ end
 
 # ── Lie-algebraic PSD parameterization (Stapor 2020, §5.3) ────────────────────
 # A symmetric positive-definite matrix is written via its eigendecomposition
-#   Σ = U · diag(exp λ) · Uᵀ,   U = exp(A),   A = Σₘ αₘ Aₘ  (antisymmetric),
-# so the transformed vector is [λ (n) ; α (nA)] with nA = n(n-1)/2 (total n(n+1)/2).
-# The log-eigenvalues λ live on ℝ (eigenvalues stay positive) and can be box-bounded;
+#   Σ = U · diag(exp 2μ) · Uᵀ,   U = exp(A),   A = Σₘ αₘ Aₘ  (antisymmetric),
+# so the transformed vector is [μ (n) ; α (nA)] with nA = n(n-1)/2 (total n(n+1)/2).
+# μ = log(eigenvalue) / 2, the log of the square roots of the eigenvalues (same scaling
+# as the log-diagonal of a Cholesky factor); μ lives on ℝ and can be box-bounded;
 # the rotation coefficients α are unbounded. `exp(A)` for antisymmetric A is a general
 # (non-symmetric) matrix exponential with no eigengap issue (unlike the symmetric `:expm`
 # scale); its single- and nested-Dual derivatives are built from the Padé Fréchet block
 # below (`_expm_frechet`, routed through the Dual-generic `_matexp`).
+
+# Eigenvalue slot convention of the :lie scale: slot μ ↔ eigenvalue exp(2μ). The only
+# place the factor lives.
+const _LIE_EIG_RATE = 2
+_lie_eig_inverse(μ) = exp(_LIE_EIG_RATE * μ)
+_lie_eig_forward(v) = log(v) / _LIE_EIG_RATE
 
 # Recover n from the packed length L = n(n+1)/2.
 function _lie_dim(L::Int)
@@ -851,8 +859,9 @@ end
 """
     liepsd_inverse(t::AbstractVector{<:Real}) -> Matrix
 
-Map the packed vector `t = [λ (n); α (n(n-1)/2)]` to the symmetric positive-definite
-matrix `Σ = exp(A) · diag(exp λ) · exp(A)ᵀ`, `A` antisymmetric built from `α`.
+Map the packed vector `t = [μ (n); α (n(n-1)/2)]` to the symmetric positive-definite
+matrix `Σ = exp(A) · diag(exp(2μ)) · exp(A)ᵀ`, `A` antisymmetric built from `α`. The
+eigenvalue slots `μ` are the logs of the square roots of the eigenvalues.
 """
 function liepsd_inverse(t::AbstractVector{<:Real})
     L = length(t)
@@ -861,7 +870,7 @@ function liepsd_inverse(t::AbstractVector{<:Real})
     α = @view t[(n + 1):L]
     A = _lie_antisym(α, n)
     U = exp(A)
-    Σ = U * Diagonal(exp.(λ)) * U'
+    Σ = U * Diagonal(_lie_eig_inverse.(λ)) * U'
     # Wrap in `Symmetric` before densifying to guarantee an exactly Hermitian matrix
     # (value and ForwardDiff partials) for the stricter `cholesky` inside MvNormal/PDMats.
     return Matrix(Symmetric(Σ))
@@ -889,7 +898,7 @@ function liepsd_inverse(
     αv = tv[(n + 1):L]
     Av = _lie_antisym(αv, n)
     Uv = exp(Av)                                   # value (LAPACK — no AD here)
-    Dv = Diagonal(exp.(λv))
+    Dv = Diagonal(_lie_eig_inverse.(λv))
     Σv = Matrix(Symmetric(Uv * Dv * Uv'))
     dΣs = ntuple(N) do k
         p = ForwardDiff.partials.(t, k)            # length-L seed direction
@@ -897,7 +906,7 @@ function liepsd_inverse(
         dα = @view p[(n + 1):L]
         dAk = _lie_antisym(dα, n)
         _, dUk = _expm_frechet(Av, dAk)            # ∂exp(A)[dA]
-        dDk = Diagonal(exp.(λv) .* dλ)
+        dDk = Diagonal(_LIE_EIG_RATE .* Dv.diag .* dλ)
         dΣ = dUk * Dv * Uv' + Uv * dDk * Uv' + Uv * Dv * dUk'
         Matrix(Symmetric(dΣ))
     end
@@ -925,14 +934,14 @@ function liepsd_inverse(
     αv = @view tv[(n + 1):L]
     Av = _lie_antisym(αv, n)
     Uv = _matexp(Av)
-    Dv = Diagonal(exp.(λv))
+    Dv = Diagonal(_lie_eig_inverse.(λv))
     dΣs = ntuple(N) do k
         p = ForwardDiff.partials.(t, k)
         dλ = @view p[1:n]
         dα = @view p[(n + 1):L]
         dAk = _lie_antisym(dα, n)
         _, dUk = _expm_frechet(Av, dAk)
-        dDk = Diagonal(exp.(λv) .* dλ)
+        dDk = Diagonal(_LIE_EIG_RATE .* Dv.diag .* dλ)
         dΣ = dUk * Dv * Uv' + Uv * dDk * Uv' + Uv * Dv * dUk'
         Matrix(Symmetric(dΣ))
     end
@@ -946,8 +955,9 @@ end
 """
     liepsd_forward(Σ::AbstractMatrix{<:Real}) -> Vector
 
-Inverse of [`liepsd_inverse`](@ref): recover `[λ; α]` from a symmetric positive-definite
-`Σ` via its eigendecomposition. Runs at model construction on `Float64`.
+Inverse of [`liepsd_inverse`](@ref): recover `[μ; α]` from a symmetric positive-definite
+`Σ` via its eigendecomposition, `μ = log(eigenvalue) / 2`. Eigenpair `i` is the one whose
+eigenvector is closest to dimension `i`. Runs at model construction on `Float64`.
 """
 function liepsd_forward(Σ::AbstractMatrix{<:Real})
     n = size(Σ, 1)
@@ -955,24 +965,49 @@ function liepsd_forward(Σ::AbstractMatrix{<:Real})
     nA = n * (n - 1) ÷ 2
     # Diagonal fast path: the eigenvector rotation is the identity, so α = 0.
     if isdiag(Σsym)
-        λ = [log(Σsym[i, i]) for i in 1:n]
+        λ = [_lie_eig_forward(Σsym[i, i]) for i in 1:n]
         return vcat(λ, zeros(nA))
     end
     F = eigen(Σsym)
-    Λ = F.values
-    U = Matrix(F.vectors)
-    # Ensure U ∈ SO(n) (det +1): a sign flip of one eigenvector leaves Σ unchanged.
-    if det(U) < 0
-        U[:, 1] .= .-U[:, 1]
-    end
-    λ = log.(Λ)
+    Λ, U = _liepsd_near_identity(F.values, Matrix(F.vectors))
+    λ = _lie_eig_forward.(Λ)
     Alog = real.(log(U))
     As = (Alog .- Alog') ./ 2
     α = [As[i, j] for i in 1:n for j in (i + 1):n]
     return vcat(λ, α)
 end
 
-# Block-aware forward: recover the full `[λ; α]` vector for a block-diagonal `Σ` by
+# Reorder and sign the eigenpairs so that U ∈ SO(n) is near the identity: eigenpair i
+# belongs to dimension i. Any choice leaves Σ unchanged; the greedy matching on |U[i, j]|
+# is a heuristic for the rotation nearest the identity (ties: first in column-major order).
+function _liepsd_near_identity(vals::AbstractVector, U::AbstractMatrix)
+    m = size(U, 1)
+    p = zeros(Int, m)
+    free_row = trues(m)
+    free_col = trues(m)
+    for _ in 1:m
+        best, bi, bj = -1.0, 0, 0
+        for j in 1:m, i in 1:m
+            (free_row[i] && free_col[j] && abs(U[i, j]) > best) || continue
+            best, bi, bj = abs(U[i, j]), i, j
+        end
+        p[bi] = bj
+        free_row[bi] = false
+        free_col[bj] = false
+    end
+    vals = vals[p]
+    U = U[:, p]
+    for k in 1:m
+        U[k, k] < 0 && (U[:, k] .= .-U[:, k])
+    end
+    if det(U) < 0
+        k = argmin(abs.(diag(U)))
+        U[:, k] .= .-U[:, k]
+    end
+    return vals, U
+end
+
+# Block-aware forward: recover the full `[μ; α]` vector for a block-diagonal `Σ` by
 # eigendecomposing each block separately. Global `eigen` would mix eigenvectors across
 # blocks and yield nonzero cross-block angles; the block-wise route guarantees the
 # cross-block coefficients are exactly zero (so `Σ` stays block-diagonal under `liepsd_inverse`).
@@ -989,7 +1024,7 @@ function _liepsd_forward_blocks(
     for b in unique(blocks)
         dims = findall(==(b), blocks)
         if length(dims) == 1
-            λ[dims[1]] = log(Σsym[dims[1], dims[1]])
+            λ[dims[1]] = _lie_eig_forward(Σsym[dims[1], dims[1]])
             continue
         end
         sub = Matrix(Symmetric(Σsym[dims, dims]))
@@ -998,7 +1033,7 @@ function _liepsd_forward_blocks(
             order = _liepsd_fixed_order(vals, dims, layout)
             if order === nothing || order == 1:length(order) || _liepsd_pins_in_place(vals, dims, layout)
                 for (loc, d) in enumerate(dims)
-                    λ[d] = log(vals[loc])
+                    λ[d] = _lie_eig_forward(vals[loc])
                 end
                 continue
             end
@@ -1011,7 +1046,7 @@ function _liepsd_forward_blocks(
             U = Matrix(F.vectors)
             order = _liepsd_fixed_order(vals, dims, layout)
             if order === nothing
-                det(U) < 0 && (U[:, 1] .= .-U[:, 1])
+                vals, U = _liepsd_near_identity(vals, U)
             else
                 vals = vals[order]
                 U = U[:, order]
@@ -1026,7 +1061,7 @@ function _liepsd_forward_blocks(
             end
         end
         for (loc, d) in enumerate(dims)
-            λ[d] = log(vals[loc])
+            λ[d] = _lie_eig_forward(vals[loc])
         end
         As = _liepsd_gauge_log(U, _liepsd_clusters(dims, layout))
         nb = length(dims)
@@ -1091,7 +1126,7 @@ function _liepsd_fixed_order(vals::AbstractVector, dims::Vector{Int}, layout)
     used = falses(length(vals))
     for (loc, d) in enumerate(dims)
         haskey(fixed, d) || continue
-        k = argmin([used[j] ? Inf : abs(log(vals[j]) - fixed[d]) for j in eachindex(vals)])
+        k = argmin([used[j] ? Inf : abs(_lie_eig_forward(vals[j]) - fixed[d]) for j in eachindex(vals)])
         order[loc] = k
         used[k] = true
     end
@@ -1108,8 +1143,8 @@ function _liepsd_pins_in_place(vals::AbstractVector, dims::Vector{Int}, layout)
     for k in eachindex(layout.fixed_idx)
         loc = findfirst(==(layout.fixed_idx[k]), dims)
         loc === nothing && continue
-        dist = abs(log(vals[loc]) - layout.fixed_val[k])
-        any(j -> abs(log(vals[j]) - layout.fixed_val[k]) < dist, eachindex(vals)) && return false
+        dist = abs(_lie_eig_forward(vals[loc]) - layout.fixed_val[k])
+        any(j -> abs(_lie_eig_forward(vals[j]) - layout.fixed_val[k]) < dist, eachindex(vals)) && return false
     end
     return true
 end
@@ -1137,7 +1172,7 @@ function _liepsd_signed_permutation(order::Vector{Int})
     return U
 end
 
-# Pinned log-eigenvalues of one block that agree to rounding get one value: `eigen`
+# Pinned eigenvalue slots of one block that agree to rounding get one value: `eigen`
 # returns a repeated eigenvalue with rounding differences.
 function _liepsd_snap_equal!(vals::Vector{Float64}, dims::Vector{Int}, blocks::Vector{Int})
     for a in eachindex(vals), b in (a + 1):length(vals)
@@ -1147,7 +1182,7 @@ function _liepsd_snap_equal!(vals::Vector{Float64}, dims::Vector{Int}, blocks::V
     return vals
 end
 
-# Whether dimensions i and j are both pinned, at the same log-eigenvalue.
+# Whether dimensions i and j are both pinned, at the same eigenvalue.
 function _liepsd_equal_pins(fixed_idx::Vector{Int}, fixed_val::Vector{Float64}, i::Int, j::Int)
     a = findfirst(==(i), fixed_idx)
     b = findfirst(==(j), fixed_idx)
@@ -1188,7 +1223,7 @@ function _build_lie_layout(
     fixed_set = Set{Int}()
     fixed_idx = Int[]
     fixed_val = Float64[]
-    # Fixed eigenvalues (positions 1:n) pinned at their initial log-eigenvalue.
+    # Fixed eigenvalues (positions 1:n) pinned at their initial slot value.
     for i in fixed_eigenvalues
         push!(fixed_idx, i)
         push!(fixed_val, p_full[i])
@@ -1210,7 +1245,7 @@ function _build_lie_layout(
     return LiePSDLayout(n, blocks, free_idx, fixed_idx[order], fixed_val[order])
 end
 
-# Scatter the free transformed vector into the full `[λ; α]` layout (fixed entries pinned)
+# Scatter the free transformed vector into the full `[μ; α]` layout (fixed entries pinned)
 # and map to `Σ`. ForwardDiff-transparent: the element type follows `t`, so the pinned
 # Float64 values are promoted to `Dual` (with zero partials) on the AD path.
 function _liepsd_inverse_layout(t::AbstractVector, layout::LiePSDLayout)
@@ -1225,7 +1260,7 @@ function _liepsd_inverse_layout(t::AbstractVector, layout::LiePSDLayout)
     return liepsd_inverse(p)
 end
 
-# Forward for the structured case: recover the full block-wise `[λ; α]` and keep the free
+# Forward for the structured case: recover the full block-wise `[μ; α]` and keep the free
 # entries in `free_idx` order.
 function _liepsd_forward_layout(Σ::AbstractMatrix{<:Real}, layout::LiePSDLayout)
     p_full = _liepsd_forward_blocks(Σ, layout.blocks, layout)

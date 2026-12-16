@@ -72,6 +72,7 @@ end
         k = coord_transforms[j]
         k == :identity && return :normal
         k == :log && return :lognormal
+        k == :lie_eigen && return :lie_lognormal
         k == :logit && return :logitnormal
         k isa Logit && return k
     end
@@ -80,6 +81,9 @@ end
 
 function _wald_density_xy(kind::Symbol, μ::Float64, v::Float64; npts::Int = 300)
     (isfinite(μ) && isfinite(v)) || return nothing
+    # Lie eigenvalue slot: exp(a·Y), Y ~ N(μ, v), is LogNormal(a·μ, a·σ)
+    kind == :lie_lognormal &&
+        return _wald_density_xy(:lognormal, _LIE_EIG_RATE * μ, _LIE_EIG_RATE^2 * v; npts = npts)
     σ = sqrt(max(v, 0.0))
     σ <= sqrt(eps(Float64)) && return nothing
     if kind == :normal

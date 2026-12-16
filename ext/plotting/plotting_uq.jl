@@ -213,7 +213,7 @@ function plot_uq_distributions(
             bar_width = h.width
             _uq_push_xy!(bar_df, curve_label, h.centers, h.heights)
         else
-            if kind == :normal || kind == :lognormal || kind == :logitnormal || kind isa Logit
+            if kind in (:normal, :lognormal, :lie_lognormal, :logitnormal) || kind isa Logit
                 curve_label = "Approx. Density"
                 if xy !== nothing && ints !== nothing && interval_ok(ints.lower[j], ints.upper[j])
                     lo, hi = ints.lower[j], ints.upper[j]

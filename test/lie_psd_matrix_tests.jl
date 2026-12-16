@@ -98,7 +98,7 @@ end
         Σ = [2.0 0.0; 0.0 3.0]
         t = liepsd_forward(Σ)
         @test t[3] == 0.0                       # single angle is zero
-        @test isapprox(t[1:2], log.([2.0, 3.0]); atol = 1.0e-14)
+        @test isapprox(t[1:2], log.([2.0, 3.0]) ./ 2; atol = 1.0e-14)
         @test isapprox(liepsd_inverse(t), Σ; atol = 1.0e-14)
     end
 
@@ -106,9 +106,9 @@ end
         Σ = [3.25 -1.3; -1.3 1.75]
         t = liepsd_forward(Σ)
         @test isapprox(liepsd_inverse(t), Σ; atol = 1.0e-12)
-        # Eigenvalues are ≈ 1 and 4 (thesis Fig. 5.6 rounds them), so λ ≈ log([1, 4]).
-        @test isapprox(sort(exp.(t[1:2])), sort(eigen(Symmetric(Σ)).values); atol = 1.0e-10)
-        @test isapprox(sort(exp.(t[1:2])), [1.0, 4.0]; atol = 1.0e-2)
+        # Eigenvalues are ≈ 1 and 4 (thesis Fig. 5.6 rounds them), so μ ≈ log([1, 4]) / 2.
+        @test isapprox(sort(exp.(2 .* t[1:2])), sort(eigen(Symmetric(Σ)).values); atol = 1.0e-10)
+        @test isapprox(sort(exp.(2 .* t[1:2])), [1.0, 4.0]; atol = 1.0e-2)
     end
 
     @testset "random SPD, n = 2..5 (non-diagonal, det-fix branch)" begin
@@ -122,6 +122,126 @@ end
             end
         end
     end
+end
+
+@testset "RealLiePSDMatrix forward eigenpair order by dimension" begin
+    rng = Xoshiro(42)
+    for n in 2:5, _ in 1:3
+        Σ = _rand_spd(n, rng)
+        t = liepsd_forward(Σ)
+        @test isapprox(liepsd_inverse(t), Σ; rtol = 1.0e-10)
+        α = t[(n + 1):end]
+        @test det(exp(NoLimits._lie_antisym(α, n))) ≈ 1.0
+        g = ForwardDiff.gradient(x -> sum(abs2, liepsd_inverse(x)), t)
+        @test all(isfinite, g)
+    end
+
+    Σ2 = [1.0 0.01; 0.01 0.1]
+    t = liepsd_forward(Σ2)
+    # exact eigenvalues ≈ 1.00011 and 0.09989, by dimension (eigen sorts ascending)
+    @test isapprox(t[1:2], log.(reverse(eigvals(Symmetric(Σ2)))) ./ 2; atol = 1.0e-12)
+    @test isapprox(t[1], log(1.0) / 2; atol = 1.0e-3)
+    @test isapprox(t[2], log(0.1) / 2; atol = 1.0e-3)
+    @test abs(t[3]) < 0.05
+
+    d3 = [0.5, 2.0, 0.1]
+    Σ3 = Matrix(Diagonal(d3)) + [0.0 0.01 0.005; 0.01 0.0 0.008; 0.005 0.008 0.0]
+    t3 = liepsd_forward(Σ3)
+    @test isapprox(t3[1:3], log.(d3) ./ 2; atol = 1.0e-2)
+    @test norm(t3[4:6]) < 0.1
+
+    # continuity with the diagonal fast path
+    D = Matrix(Diagonal([0.5, 2.0, 0.1, 1.3]))
+    P = randn(rng, 4, 4)
+    @test isapprox(liepsd_forward(D + 1.0e-9 * (P + P')), liepsd_forward(D); atol = 1.0e-6)
+
+    # block layout: non-diagonal first block, cross-block entries stay exactly zero
+    Σb = [2.0 0.5 0.0; 0.5 1.0 0.0; 0.0 0.0 3.0]
+    tb = NoLimits._liepsd_forward_blocks(Σb, [1, 1, 2])
+    @test tb[1] > tb[2]                       # eigenvalue near 2 stays at dimension 1
+    Σbr = liepsd_inverse(tb)
+    @test Σbr[1, 3] == 0.0 && Σbr[2, 3] == 0.0
+    @test isapprox(Σbr, Σb; rtol = 1.0e-10)
+
+    # per-dimension bounds refer to the start's dimension order
+    fe = @fixedEffects begin
+        Ω = RealLiePSDMatrix([1.0 0.01; 0.01 0.1]; eigenvalue_lower = [0.5, 0.01])
+    end
+    θ0t = get_θ0_transformed(fe)
+    lo, up = get_bounds_transformed(fe)
+    @test all(collect(θ0t[:Ω]) .>= collect(lo[:Ω]))
+    @test all(collect(θ0t[:Ω]) .<= collect(up[:Ω]))
+    @test_throws ErrorException @fixedEffects begin
+        Ω = RealLiePSDMatrix([1.0 0.01; 0.01 0.1]; eigenvalue_lower = [0.01, 0.5])
+    end
+
+    # eigenvalue slots are μ = log(eigenvalue) / 2: exp.(2μ) are the eigenvalues
+    for n in 2:5
+        Σ = _rand_spd(n, rng)
+        t = liepsd_forward(Σ)
+        @test sort(exp.(2 .* t[1:n])) ≈ eigvals(Symmetric(Σ)) rtol = 1.0e-10
+        @test liepsd_inverse(t) ≈ Σ rtol = 1.0e-10
+        J = ForwardDiff.jacobian(x -> vec(liepsd_inverse(x)), t)
+        h = 1.0e-5
+        Jfd = reduce(
+            hcat, [
+                (
+                        vec(liepsd_inverse(t .+ h .* ((1:length(t)) .== k))) .-
+                        vec(liepsd_inverse(t .- h .* ((1:length(t)) .== k)))
+                    ) ./ (2h)
+                    for k in eachindex(t)
+            ]
+        )
+        @test J ≈ Jfd rtol = 1.0e-6
+        H = ForwardDiff.hessian(x -> sum(abs2, liepsd_inverse(x)), t)
+        @test all(isfinite, H)
+        @test H ≈ H' rtol = 1.0e-10
+    end
+
+    # transformed bounds: log(bound) / 2
+    feb = @fixedEffects begin
+        Ω = RealLiePSDMatrix(Matrix(0.5I, 2, 2); eigenvalue_lower = 0.04, eigenvalue_upper = 25.0)
+    end
+    lob, upb = get_bounds_transformed(feb)
+    @test collect(lob[:Ω])[1:2] ≈ fill(log(0.2), 2)
+    @test collect(upb[:Ω])[1:2] ≈ fill(log(5.0), 2)
+
+    # the direct constructor takes natural log-eigenvalues
+    pd = RealLiePSDMatrix(; log_eigenvalues = log.([4.0, 0.25]), angles = [0.0])
+    @test pd.value ≈ Matrix(Diagonal([4.0, 0.25])) atol = 1.0e-14
+
+    # a pinned eigenvalue keeps its natural value under any free parameters
+    fep = @fixedEffects begin
+        Ω = RealLiePSDMatrix([2.0 0.3; 0.3 1.0]; fix_eigenvalues = [1])
+    end
+    λpin = maximum(eigvals(Symmetric([2.0 0.3; 0.3 1.0])))   # eigenvector nearest axis 1
+    θp = get_θ0_transformed(fep)
+    itp = get_inverse_transform(fep)
+    for _ in 1:5
+        tp = copy(θp)
+        tp.Ω .= θp.Ω .+ 0.7 .* randn(rng, length(θp.Ω))
+        @test minimum(abs.(eigvals(Symmetric(Matrix(itp(tp).Ω))) .- λpin)) < 1.0e-10
+    end
+
+    # structured layout: the natural UQ coordinate of a free eigenvalue slot is the eigenvalue
+    fes = @fixedEffects begin
+        Ω = RealLiePSDMatrix(
+            [2.0 0.5 0.0; 0.5 1.0 0.0; 0.0 0.0 3.0]; blocks = [1, 1, 2], calculate_se = true
+        )
+    end
+    θst = get_θ0_transformed(fes)
+    θsu = get_θ0_untransformed(fes)
+    lays = get_transforms(fes).forward.specs[1].lie
+    nat = NoLimits._natural_coords_from_free(fes, θsu, collect(θst.Ω), [:Ω])
+    ev = eigvals(Symmetric([2.0 0.5; 0.5 1.0]))
+    @test nat[1:3] ≈ [ev[2], ev[1], 3.0] rtol = 1.0e-10
+    @test nat[4] == θst.Ω[4]
+    kinds = NoLimits._natural_kinds_for_free(fes, [:Ω])
+    @test kinds == [:lie_eigen, :lie_eigen, :lie_eigen, :identity]
+    @test NoLimits._scalar_inverse(:lie_eigen, θst.Ω[3]) ≈ 3.0
+    @test NoLimits._coords_for_param(Matrix(θsu.Ω), get_transforms(fes).forward.specs[1]; natural = true)[1:3] ≈
+        [ev[2], ev[1], 3.0] rtol = 1.0e-10
+    @test lays.free_idx == [1, 2, 3, 4]
 end
 
 # ---------------------------------------------------------------------------
@@ -211,8 +331,8 @@ end
 
     # Transformed bounds: eigenvalue box on the λ block, unbounded α.
     lo, up = get_bounds_transformed(fe)
-    @test isapprox(collect(lo[:Ω]), [log(1.0e-3), log(1.0e-3), -Inf]; atol = 1.0e-12)
-    @test isapprox(collect(up[:Ω]), [log(1.0e3), log(1.0e3), Inf]; atol = 1.0e-12)
+    @test isapprox(collect(lo[:Ω]), [log(1.0e-3) / 2, log(1.0e-3) / 2, -Inf]; atol = 1.0e-12)
+    @test isapprox(collect(up[:Ω]), [log(1.0e3) / 2, log(1.0e3) / 2, Inf]; atol = 1.0e-12)
 
     # SE mask covers all n(n+1)/2 transformed entries.
     @test count(get_se_mask(fe)) == 3
@@ -391,7 +511,7 @@ end
     spec = get_transforms(fe).forward.specs[1]
     @test length(θ0t.Ω) == 2                         # 3 full − 1 fixed eigenvalue
     @test spec.lie.fixed_idx == [1]
-    @test isapprox(spec.lie.fixed_val, [log(2.0)]; atol = 1.0e-12)
+    @test isapprox(spec.lie.fixed_val, [log(2.0) / 2]; atol = 1.0e-12)
 
     it = get_inverse_transform(fe)
     tp = copy(θ0t)
@@ -427,7 +547,7 @@ end
     fe4 = @fixedEffects begin
         Ω = RealLiePSDMatrix([3.0 0.4 0.2; 0.4 2.0 0.1; 0.2 0.1 1.0]; fix_eigenvalues = [3])
     end
-    p4 = exp(get_transforms(fe4).forward.specs[1].lie.fixed_val[1])
+    p4 = exp(2 * get_transforms(fe4).forward.specs[1].lie.fixed_val[1])
     for v in ([p4, 1.5, 0.8], [1.5, p4, 0.8], [0.8, 1.5, p4], [p4, 0.8, p4])
         nat4 = ComponentArray(Ω = Matrix(Diagonal(v)))
         @test isapprox(Matrix(get_inverse_transform(fe4)(get_transform(fe4)(nat4)).Ω), nat4.Ω; atol = 1.0e-10)
@@ -438,7 +558,7 @@ end
             blocks = [1, 1, 2, 2], fix_eigenvalues = [3]
         )
     end
-    p5 = exp(get_transforms(fe5).forward.specs[1].lie.fixed_val[1])
+    p5 = exp(2 * get_transforms(fe5).forward.specs[1].lie.fixed_val[1])
     nat5 = ComponentArray(Ω = Matrix(Diagonal([1.2, 0.7, 2.5, p5])))
     @test isapprox(Matrix(get_inverse_transform(fe5)(get_transform(fe5)(nat5)).Ω), nat5.Ω; atol = 1.0e-10)
 
@@ -452,24 +572,24 @@ end
     end
     lay6 = get_transforms(fe6).forward.specs[1].lie
     @test lay6.free_idx == [3, 5, 6]                 # λ₃, α₁₃, α₂₃; α₁₂ dropped
-    @test get_θ0_transformed(fe6).Ω == [log(2.0), 0.0, 0.0]
+    @test get_θ0_transformed(fe6).Ω == [log(2.0) / 2, 0.0, 0.0]
     @test length(NoLimits.get_bounds_transformed(fe6)[1].Ω) == 3
     @test NoLimits._liepsd_rotation_block_sizes(lay6) == [0, 3, 3]
     p6 = NoLimits._turing_priors(fe6, [:Ω]).Ω
     vech_jac(z, lay) = ForwardDiff.jacobian(t -> NoLimits._vech_lower(NoLimits._liepsd_inverse_layout(t, lay)), z)
     rng6 = MersenneTwister(630)
     for _ in 1:20
-        z = [log(2.0) + 0.5 * randn(rng6); 0.7 .* randn(rng6, 2)]
+        z = [log(2.0) / 2 + 0.5 * randn(rng6); 0.7 .* randn(rng6, 2)]
         z[2:3] .*= min(1.0, 1.5 / norm(z[2:3]))      # rotation angle below π/2
         @test rank(vech_jac(z, lay6)) == 3
         Σ = NoLimits._liepsd_inverse_layout(z, lay6)
         @test count(v -> abs(v - 1.0) < 1.0e-10, eigvals(Symmetric(Σ))) == 2
         @test NoLimits._liepsd_forward_layout(Σ, lay6) ≈ z atol = 1.0e-8
-        # sphere chart: Σ = I + (exp(λ₃) - 1) u uᵀ, u = (sin(r) v / r, cos(r)), v = z[2:3],
+        # sphere chart: Σ = I + (exp(2μ₃) - 1) u uᵀ, u = (sin(r) v / r, cos(r)), v = z[2:3],
         # r = |v|; the second preimage in the domain r ≤ π is -(π - r) v / r
         r = norm(z[2:3])
         u = [sin(r) / r .* z[2:3]; cos(r)]
-        @test Σ ≈ I + (exp(z[1]) - 1) .* (u * u') atol = 1.0e-12
+        @test Σ ≈ I + (exp(2 * z[1]) - 1) .* (u * u') atol = 1.0e-12
         z2 = [z[1]; -(π - r) / r .* z[2:3]]
         @test NoLimits._liepsd_inverse_layout(z2, lay6) ≈ Σ atol = 1.0e-10
         @test NoLimits._liepsd_in_domain(z2, lay6)
@@ -495,7 +615,7 @@ end
     @test NoLimits._liepsd_inverse_layout(NoLimits._liepsd_forward_layout(S7, lay7), lay7) ≈ S7 atol = 1.0e-10
     # distinct fixed eigenvalues, or equal ones in different blocks: layout as before
     lay8 = NoLimits._build_lie_layout(Matrix(Diagonal([1.0, 1.0 + 1.0e-6, 2.0])), [1, 1, 1], [1, 2])
-    @test lay8.free_idx == [3, 4, 5, 6] && lay8.fixed_val == [0.0, log(1.0 + 1.0e-6)]
+    @test lay8.free_idx == [3, 4, 5, 6] && lay8.fixed_val == [0.0, log(1.0 + 1.0e-6) / 2]
     @test NoLimits._build_lie_layout(Matrix(Diagonal([1.0, 1.0, 2.0])), [1, 2, 2], [1, 2]).free_idx == [3, 6]
     # all eigenvalues of a block fixed and equal: no free coordinate
     lay9 = NoLimits._build_lie_layout(Matrix(1.0I, 2, 2), [1, 1], [1, 2])
@@ -615,7 +735,7 @@ end
     @test minimum(eigen(Symmetric(Ω_est)).values) > 0
 
     # The chain holds the free coordinates Ω[1..4] (#532). Chain UQ reports eigenvalues
-    # exp(z) for the log-eigenvalue slots and the rotation coefficient as sampled.
+    # exp(2z) for the eigenvalue slots and the rotation coefficient as sampled.
     using MCMCChains
     nms = vcat([:a, :σ], [Symbol("Ω[$k]") for k in 1:4])
     z = 0.2 .* randn(MersenneTwister(4), 20, 4)
@@ -626,7 +746,7 @@ end
     uq = compute_uq(res_c; method = :chain)
     pn = NoLimits.get_uq_parameter_names(uq; scale = :natural)
     dr = NoLimits.get_uq_draws(uq; scale = :natural)
-    @test sort(dr[:, findfirst(==(:Ω_1), pn)]) == sort(exp.(z[:, 1]))
+    @test sort(dr[:, findfirst(==(:Ω_1), pn)]) == sort(exp.(2 .* z[:, 1]))
     @test sort(dr[:, findfirst(==(:Ω_4), pn)]) == sort(z[:, 4])
     # get_params is the mean of the matrices Σ(z_i), not Σ at the mean of z (#561).
     θc = NoLimits.get_params(res_c; scale = :untransformed)

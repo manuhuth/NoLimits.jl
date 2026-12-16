@@ -71,7 +71,7 @@ end
 # Accepted spellings of one coordinate key. MCMCChains prints matrix indices as
 # "Ω[1, 1]" while the package's flat-name convention writes "Ω[1,1]"; the single
 # naming authority is this variant list, used by every chain/posterior lookup.
-# Per chain key of `_chain_keys_for_free`: `:eigen` / `:angle` for the free log-eigenvalue
+# Per chain key of `_chain_keys_for_free`: `:eigen` / `:angle` for the free eigenvalue
 # and rotation slots of a structured RealLiePSDMatrix, which is sampled on these free
 # coordinates (#532); `:none` for every other coordinate.
 function _structured_lie_slots(fe::FixedEffects, free_names::Vector{Symbol})
@@ -91,12 +91,12 @@ function _structured_lie_slots(fe::FixedEffects, free_names::Vector{Symbol})
 end
 
 # Map the sampled free coordinates of structured Lie slots to their natural coordinates
-# (eigenvalue = exp(log-eigenvalue); rotation coefficients unchanged), in place. Returns
+# (eigenvalue = `_lie_eig_inverse` of the slot; rotation coefficients unchanged), in place. Returns
 # the draws before the map, which are the transformed-scale values of these slots.
 function _structured_lie_natural!(draws::AbstractMatrix, slots::AbstractVector{Symbol})
     raw = copy(draws)
     for j in eachindex(slots)
-        slots[j] === :eigen && (@views draws[:, j] .= exp.(draws[:, j]))
+        slots[j] === :eigen && (@views draws[:, j] .= _lie_eig_inverse.(draws[:, j]))
     end
     return raw
 end
