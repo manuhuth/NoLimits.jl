@@ -75,6 +75,23 @@ end
     @test length(out) == 1
     @test isapprox(out[1], direct[1]; rtol = 1.0e-10)
     @test mf.NN1(x, p)[1] isa Real          # `NN1(...)[1]` is a scalar usable in formulas
+
+    # Inputs of the right eltype are not copied, a Float64 input is not promoted for Dual
+    # weights, and outputs are bitwise those of the promoted call (#710).
+    wide = SimpleChain(static(64), TurboDense(tanh, 4), TurboDense(identity, 1))
+    few = @fixedEffects begin
+        ζ = NNParameters(wide; function_name = :NNW, seed = 1)
+    end
+    nnw = get_model_funs(few).NNW
+    θv = get_θ0_untransformed(few).ζ               # a view, as inside a model
+    xw = collect(range(-1.0, 1.0; length = 64))
+    @test nnw(xw, θv) == wide(xw, collect(θv))
+    D = ForwardDiff.Dual{Nothing, Float64, 2}
+    θd = [D(v, ForwardDiff.Partials((1.0, v))) for v in θv]
+    @test nnw(xw, θd) == wide(D.(xw), θd)
+    allocs(f, x, θ) = (f(x, θ); @allocated f(x, θ))
+    @test allocs(nnw, xw, θv) <= 512            # a copy of θ alone is over 2 kB
+    @test allocs(nnw, xw, θd) <= 512
 end
 
 @testset "SimpleChains ForwardDiff correctness" begin
@@ -124,6 +141,11 @@ end
     dm_mle = DataModel(model_mle, df; primary_id = :ID, time_col = :t)
     res_mle = fit_model(dm_mle, NoLimits.MLE(optim_kwargs = (; iterations = 10)))
     @test isfinite(NoLimits.get_objective(res_mle))
+    # AutoEnzyme cannot differentiate SimpleChains' kernels: refused at fit_model entry (#710).
+    mle_enz = NoLimits._with_fields(
+        NoLimits.MLE(), (; adtype = NoLimits.Optimization.AutoEnzyme())
+    )
+    @test_throws "cannot differentiate the SimpleChains network(s) ζ" fit_model(dm_mle, mle_enz)
 
     # NN + random effect -> Laplace (exercises the Empirical-Bayes ForwardDiff path).
     chain_lap = SimpleChain(static(1), TurboDense(tanh, 4), TurboDense(identity, 1))

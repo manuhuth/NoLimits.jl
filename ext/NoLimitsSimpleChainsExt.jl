@@ -9,7 +9,9 @@ using Random: Xoshiro
 import ForwardDiff
 import StaticArrays
 import NoLimits: NNParameters, _nn_model_fun, _to_type, _value_type, _check_nn_prior,
-    Priorless, _check_param_length
+    Priorless, _check_param_length, _is_simplechain
+
+_is_simplechain(::SimpleChain) = true
 
 function NNParameters(
         chain::SimpleChain; name::Symbol = :unnamed,
@@ -30,9 +32,10 @@ end
 
 # SimpleChains backend (NNParameters built from a `SimpleChains.SimpleChain`): parameters are
 # natively a flat vector, so the forward pass is `chain(x, θ)` directly — no Lux states and no
-# ComponentArray-axes rebuild. `_to_type` materialises the input and the ComponentArray view of θ
-# into dense `Vector{TT}` (what SimpleChains expects), promoting so both share an eltype. This
-# path is NOT Enzyme-differentiable (LoopVectorization `@turbo`) — use a Lux chain for AutoEnzyme.
+# ComponentArray-axes rebuild. Contiguous arrays of the right eltype are passed as they are; only
+# other inputs are converted (`_sc_dense`). A Float64 input is never promoted: SimpleChains
+# takes it with Dual weights (#710). This path is NOT Enzyme-differentiable (LoopVectorization
+# `@turbo`), so `fit_model` rejects AutoEnzyme for it; use a Lux chain or FFNNParameters there.
 # Output is indexable exactly like the Lux `Vector` output (`NN1(x, θ)[1]`). The backend is chosen
 # by branching on `p.chain isa SimpleChain` (resolved at compile time for each concrete `p`),
 # because parametric dispatch on the NNParameters chain type does not reliably out-specialise the
@@ -52,6 +55,10 @@ end
 #    `_sc_apply`, a plain matmul over the same flat parameter vector, which has no ceiling.
 _sc_value(y::StaticArrays.SArray) = y
 _sc_value(y) = copy(y)
+
+_sc_dense(::Type{T}, x) where {T} =
+    x isa Union{DenseArray{T}, Base.FastContiguousSubArray{T}} ? x : _to_type(T, x)
+_sc_input(::Type{T}, x) where {T} = _sc_dense(eltype(x) === Float64 ? Float64 : T, x)
 
 const SC_MAX_DUAL_DEPTH = 3
 
@@ -128,7 +135,7 @@ function _simplechain_model_fun(chain, name::Symbol, fname::Symbol)
             plan === nothing && _sc_deep_ad_unsupported(name, chain)
             return _sc_apply(x, θ, plan)
         end
-        return _sc_value(chain(_to_type(TT, x), _to_type(TT, θ)))
+        return _sc_value(chain(_sc_input(TT, x), _sc_dense(TT, θ)))
     end
 end
 function _nn_model_fun(chain::SimpleChain, p::NNParameters, ::Type{T}) where {T}

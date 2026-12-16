@@ -4388,6 +4388,7 @@ function fit_model(
         error("re_0 is supported only by SAEM and MCEM; got $(nameof(typeof(method))).")
     _check_fit_kwargs(dm, method, args, kwargs)
     _check_enzyme_param_times(dm, _base_method(method))
+    _check_enzyme_simplechains(dm, _base_method(method))
     _check_serialization(get(kwargs, :serialization, EnsembleThreads()))
     _warn_small_weights(dm)
     _warn_degenerate_soft_trees(dm, get(kwargs, :theta_0_untransformed, nothing))
@@ -4410,6 +4411,27 @@ function fit_model(
             throw(_not_forwarddiff_error(method, unwrapped))
         unwrapped === e ? rethrow() : throw(unwrapped)
     end
+end
+
+# SimpleChains' `@turbo` kernels are not Enzyme-differentiable (#710); fail here instead of
+# with an Enzyme compiler error.
+function _check_enzyme_simplechains(dm::DataModel, method)
+    prop(x, n) = hasproperty(x, n) ? getproperty(x, n) : nothing
+    adtypes = (
+        prop(method, :adtype), prop(prop(method, :inner), :adtype), prop(prop(method, :ebe), :adtype),
+        prop(prop(method, :saem), :ebe_adtype), prop(prop(method, :sampler), :adtype),
+    )
+    any(ad -> ad isa Optimization.AutoEnzyme, adtypes) || return nothing
+    params = get_params(get_model(dm).fixed.fixed)
+    names = [n for n in keys(params) if (p = getfield(params, n); p isa NNParameters && _is_simplechain(p.chain))]
+    isempty(names) && return nothing
+    throw(
+        ArgumentError(
+            "adtype = AutoEnzyme() cannot differentiate the SimpleChains network(s) " *
+                "$(join(string.(names), ", ")). Build them with FFNNParameters or a Lux.Chain, " *
+                "or use AutoForwardDiff() (the default)."
+        )
+    )
 end
 
 # Enzyme's reverse rule of the ODE solve drops the cotangent of the interpolation stages,
