@@ -1,0 +1,1 @@
+(rmse_fitted = 0.047, rmse_new = 0.046, cor_new = 0.984)

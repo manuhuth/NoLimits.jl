@@ -50,6 +50,8 @@
   images) as network inputs and on reverse-mode AD for large networks (#707, #716). The
   SimpleChains tip is corrected (#710), the `CovariateVector` docs point to vector-valued
   cells (#712), and the FOCEI page describes `MvNormal` outcome support (#718).
+- Two tutorials fit networks on text and on images inside the mean of a random effect with
+  `VEM` and Enzyme reverse mode.
 
 ## v0.4.0
 

@@ -1,0 +1,1 @@
+(seconds = 188.0, iterations = 1000, converged = false)

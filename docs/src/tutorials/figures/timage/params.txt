@@ -1,0 +1,7 @@
+3×3 DataFrame
+ Row │ parameter  truth    estimate
+     │ String     Float64  Float64
+─────┼──────────────────────────────
+   1 │ A             10.0    10.007
+   2 │ ω              0.1     0.102
+   3 │ σ              0.3     0.298

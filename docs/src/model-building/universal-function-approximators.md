@@ -212,7 +212,7 @@ end
 
 ## Images, embeddings and token sequences as network inputs
 
-A `Covariate` or `ConstantCovariate` cell may hold an array instead of a number, for example a precomputed embedding vector, a sequence of token ids or an image. The covariate symbol then holds the array, and `NN(x, ζ)` passes it to the network unchanged. The examples below use one array per individual in a `ConstantCovariate` column; a `Covariate` column holds one array per row in the same way.
+A `Covariate` or `ConstantCovariate` cell may hold an array instead of a number, for example a precomputed embedding vector, a sequence of token ids or an image. The covariate symbol then holds the array, and `NN(x, ζ)` passes it to the network unchanged. The examples below use one array per individual in a `ConstantCovariate` column; a `Covariate` column holds one array per row in the same way. Two tutorials fit such models end to end: [Text as Network Input](../tutorials/mixed-effects-text-embeddings-vem.md) (token ids and sentence embeddings) and [Images as Network Input](../tutorials/mixed-effects-image-cnn-vem.md) (a convolutional network).
 
 ### Embedding vectors
 

@@ -112,6 +112,8 @@ makedocs(;
             "Machine-learning components" => [
                 "Neural Differential Equations (SAEM)" => "tutorials/mixed-effects-nn-saem.md",
                 "Soft-Tree Differential Equations (SAEM)" => "tutorials/mixed-effects-softtree-saem.md",
+                "Text as Network Input (VEM)" => "tutorials/mixed-effects-text-embeddings-vem.md",
+                "Images as Network Input (VEM)" => "tutorials/mixed-effects-image-cnn-vem.md",
             ],
             "Fixed effects" => [
                 "MLE & MAP" => "tutorials/fixed-effects-nonlinear-mle-map.md",
