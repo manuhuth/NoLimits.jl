@@ -4828,6 +4828,8 @@ mutable struct _LLCache{H, M, S, A, O, K, P, V, SA, DT, EC, SL}
     # θ- and b-independent FOCEI data per cache slot: observed values per batch and the
     # ForwardDiff configs of its Gauss-Newton steps (`_focei_memo!`, focei.jl; #529)
     focei_memo::Dict{Any, Any}
+    # per (row-batched call, individual): stacked evaluation verified (`_rowbatch_verify`, #406)
+    rowbatch_ok::Matrix{Bool}
     # FOCE log-joint (#457): the Laplace-family log f takes each outcome's dispersion at the
     # random-effects prior mean (`_foce_data_logf`, focei.jl); set by `_with_foce`
     foce::Bool
@@ -5938,6 +5940,7 @@ function _ll_individual_rows(
             _get_col(get_df(dm), get_time_col(dm))[obs_rows],
             length(obs_rows)
         )
+    rb = _rowbatch_values(model.formulas.rowbatch, θ, const_cov, cache, vrows, idx)
     sol_acc = sol_accessors === nothing ? NamedTuple() : sol_accessors
     T_el = promote_type(eltype(θ), eltype(η_ind))
     # Where the per-row `obs` is not inferred (e.g. accessors of a crossing model),
@@ -5951,10 +5954,74 @@ function _ll_individual_rows(
         _ll_rows_obs(
             dm, idx, θ, η_ind, cache, sol_accessors,
             model.formulas.obs, ctx, sol_acc, const_cov, obs_series,
-            vrows, get_obs_cols(dm), T_el
+            vrows, get_obs_cols(dm), T_el, rb
         )
     )::T_el
 end
+
+# Row-batched model-function calls of @formulas (`_FormulasRowBatch`, #406): every call
+# site evaluated for all rows of individual `idx` at once, as a NamedTuple of per-row
+# results, or `nothing` when the model has none.
+_rowbatch_values(::Nothing, θ, const_cov, cache, vrows, idx) = nothing
+function _rowbatch_values(rb::_FormulasRowBatch, θ, const_cov, cache, vrows, idx)
+    mf, h = cache.model_funs, cache.helpers
+    xr = map(_RowBatchX(rb.rowx, θ, const_cov, mf, h), vrows)
+    ok = cache.rowbatch_ok
+    return _rowbatch_sites(rb.static(θ, const_cov, mf, h), xr, view(ok, :, idx))
+end
+
+struct _RowBatchX{F, TH, C, M, H}
+    f::F
+    θ::TH
+    cc::C
+    mf::M
+    h::H
+end
+@inline (r::_RowBatchX)(vr) = r.f(r.θ, r.cc, vr, r.mf, r.h)
+
+@inline _rowbatch_col(xr, ::Val{k}) where {k} = [getfield(r, k) for r in xr]
+
+@generated function _rowbatch_sites(st::NamedTuple{K}, xr, ok) where {K}
+    vals = [
+        :(_model_fun_batch(getfield(st, $(QuoteNode(k)))[1], _rowbatch_col(xr, Val($(QuoteNode(k)))), getfield(st, $(QuoteNode(k)))[2], ok[$j]))
+            for (j, k) in enumerate(K)
+    ]
+    return :(NamedTuple{$K}(($(vals...),)))
+end
+
+# Verdicts per (call site, individual) at the initial fixed effects, computed once per
+# likelihood cache outside any AD pass, so serial and threaded runs batch the same calls.
+# `_ROWBATCH[] = false` turns stacking off (the per-sample path, for tests).
+const _ROWBATCH = Ref(true)
+function _rowbatch_verify(dm::DataModel, vary_cache)
+    model = get_model(dm)
+    rb = model.formulas.rowbatch
+    n = length(get_individuals(dm))
+    rb === nothing && return Matrix{Bool}(undef, 0, n)
+    _ROWBATCH[] || return fill(false, length(rb.static(get_θ0_untransformed(get_fixed(model)), get_const_cov(get_individuals(dm)[1]), get_model_funs(model), get_helper_funs(model))), n)
+    θ0 = get_θ0_untransformed(get_fixed(model))
+    mf, h = get_model_funs(model), get_helper_funs(model)
+    ok = fill(false, length(fieldnames(typeof(rb.static(θ0, get_const_cov(get_individuals(dm)[1]), mf, h)))), n)
+    for i in 1:n
+        vrows = vary_cache[i]
+        length(vrows) < 2 && continue
+        try
+            cc = get_const_cov(get_individuals(dm)[i])
+            st = rb.static(θ0, cc, mf, h)
+            xr = map(_RowBatchX(rb.rowx, θ0, cc, mf, h), vrows)
+            for (j, k) in enumerate(keys(st))
+                ok[j, i] = _model_fun_stack_ok(st[k][1], [getfield(r, k) for r in xr], st[k][2])
+            end
+        catch
+            # the per-row path reports the error, if it is not specific to stacking
+            ok[:, i] .= false
+        end
+    end
+    return ok
+end
+
+@inline _row_ctx(ctx, ::Nothing, i) = ctx
+@inline _row_ctx(ctx, rb::NamedTuple, i) = merge(ctx, (; __rowbatch = map(v -> @inbounds(v[i]), rb)))
 
 # Per-column observation accumulation shared by the non-HMM row loops. Fetches y
 # for `col`, skips missing (ll unchanged), evaluates the logpdf via the
@@ -6012,11 +6079,11 @@ end
 function _ll_rows_obs(
         dm::DataModel, idx::Int, θ, η_ind, cache::_LLCache, sol_accessors,
         obs_f::F, ctx::C, sol_acc::SA, const_cov::CC, obs_series::OS,
-        vrows::Vector{V}, obs_cols, ::Type{T}
+        vrows::Vector{V}, obs_cols, ::Type{T}, rb = nothing
     ) where {F, C, SA, CC, OS, V, T}
     ll = zero(T)
     for i in eachindex(vrows)
-        obs = obs_f(ctx, sol_acc, const_cov, vrows[i])
+        obs = obs_f(_row_ctx(ctx, rb, i), sol_acc, const_cov, vrows[i])
         if _row_has_hmm_dist(obs, obs_series)
             ll_hmm = _ll_rows_hmm(obs_f, ctx, sol_acc, const_cov, obs_series, vrows, i, T)
             isfinite(ll_hmm) || return T(-Inf)
@@ -6836,7 +6903,7 @@ function build_likelihood_cache(
     return [
         k == 1 ? c1 : _build_ll_cache_single(
                 dm; ode_args = ode_args, ode_kwargs = ode_kwargs,
-                force_saveat = force_saveat, vary_cache = shared
+                force_saveat = force_saveat, vary_cache = shared, rowbatch_ok = c1.rowbatch_ok
             ) for k in 1:nthreads
     ]
 end
@@ -6847,7 +6914,8 @@ function _build_ll_cache_single(
         ode_args::Tuple = (),
         ode_kwargs::NamedTuple = NamedTuple(),
         force_saveat::Bool = false,
-        vary_cache = nothing
+        vary_cache = nothing,
+        rowbatch_ok = nothing
     )
     solver_cfg = get_solver_config(get_model(dm))
     alg = _resolve_ode_alg(solver_cfg.alg)
@@ -6857,6 +6925,7 @@ function _build_ll_cache_single(
         fill!(prob_templates, nothing)
     end
     vary_cache = vary_cache === nothing ? _build_vary_cache(dm) : vary_cache
+    rowbatch_ok === nothing && (rowbatch_ok = _rowbatch_verify(dm, vary_cache))
     saveat_cache = _build_fit_saveat_cache(dm, force_saveat)
     dense_tstops = nothing
     if prob_templates !== nothing && saveat_cache === nothing
@@ -6885,6 +6954,7 @@ function _build_ll_cache_single(
         _edge_possible(dm),
         _edge_possible(dm) || :LogNormal in values(get_re_types(get_random(get_model(dm)))),
         Dict{Any, Any}(),
+        rowbatch_ok,
         false
     )
 end

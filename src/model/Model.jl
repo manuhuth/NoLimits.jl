@@ -224,7 +224,7 @@ once-per-individual `hoist` function for row-invariant nodes) with its two
 runtime-generated evaluation functions (`all` and `obs`) and the lists of DE states
 and signals that the formulas require.
 """
-struct FormulasBundle{F, A, O, H}
+struct FormulasBundle{F, A, O, H, RB}
     formulas::F
     all::A
     obs::O
@@ -232,6 +232,8 @@ struct FormulasBundle{F, A, O, H}
     required_signals::Vector{Symbol}
     hoist::H
     hoisted_names::Vector{Symbol}
+    # row-batched model-function calls (`_FormulasRowBatch`, #406) or `nothing`
+    rowbatch::RB
 end
 
 """
@@ -914,6 +916,7 @@ macro Model(block)
     req_signals_var = gensym(:req_signals)
     hoist_var = gensym(:hoist)
     hoisted_names_var = gensym(:hoisted_names)
+    rowbatch_var = gensym(:rowbatch)
     formulas_bundle_var = gensym(:formulas_bundle)
     source_var = gensym(:source)
 
@@ -1019,7 +1022,7 @@ macro Model(block)
 
         local (
             $(form_all_var), $(form_obs_var), $(req_states_var),
-            $(req_signals_var), $(hoist_var), $(hoisted_names_var),
+            $(req_signals_var), $(hoist_var), $(hoisted_names_var), $(rowbatch_var),
         ) = get_formulas_builders(
             $(formulas_var);
             fixed_names = $(fixed_names_var),
@@ -1038,7 +1041,8 @@ macro Model(block)
 
         local $(formulas_bundle_var) = FormulasBundle(
             $(formulas_var), $(form_all_var), $(form_obs_var),
-            $(req_states_var), $(req_signals_var), $(hoist_var), $(hoisted_names_var)
+            $(req_states_var), $(req_signals_var), $(hoist_var), $(hoisted_names_var),
+            $(rowbatch_var)
         )
         local $(source_var) = (
             helpers = $(QuoteNode(helpers_expr)),

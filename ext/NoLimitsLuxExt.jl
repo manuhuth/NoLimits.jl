@@ -11,6 +11,7 @@ using Optimisers
 using Random: Xoshiro
 import NoLimits: NNParameters, _nn_model_fun, _nn_axes_template, _to_type, _value_type,
     _check_nn_prior, Priorless, _check_param_length, _nl_within_enzyme
+import NoLimits: _model_fun_stacked
 
 function NNParameters(
         chain::Lux.Chain; name::Symbol = :unnamed, function_name::Symbol,
@@ -136,6 +137,27 @@ function _nn_model_fun(chain::Lux.Chain, p::NNParameters, ::Type{T}) where {T}
         chain, st, ps_axes, plan, p.name, p.function_name, length(p.value)
     )
 end
+
+# Stacked form of `_model_fun_batch` (#406): samples without a batch dimension (vectors,
+# token-id vectors for an Embedding, conv inputs of rank N - 1) of equal size go through
+# the chain in one call, stacked in a trailing batch dimension; each output slice is shaped
+# as the per-sample call returns it.
+function _model_fun_stacked(f::_LuxModelFun, xs::AbstractVector, θ)
+    isempty(xs) && return nothing
+    l = _nn_first_layer(f.chain)
+    x1 = first(xs)
+    _nn_stackable(x1, l) || return nothing
+    all(x -> typeof(x) == typeof(x1) && size(x) == size(x1), xs) || return nothing
+    y = f(stack(xs), θ)
+    y isa AbstractArray && ndims(y) >= 1 && size(y, ndims(y)) == length(xs) || return nothing
+    return [_nn_unstack(x1, y, i, l) for i in eachindex(xs)]
+end
+_nn_stackable(x, l) = false
+_nn_stackable(x::AbstractVector{<:Number}, l) = l !== nothing
+_nn_stackable(x::AbstractArray{<:Number}, l::Lux.Conv) = ndims(x) == length(l.kernel_size) + 1
+_nn_stackable(x::AbstractVector{<:Number}, l::Lux.Conv) = ndims(x) == length(l.kernel_size) + 1
+_nn_unstack(x, y, i, l) = _nn_output(x, y[ntuple(_ -> Colon(), ndims(y) - 1)..., i:i], l)
+_nn_unstack(::AbstractVector{<:Integer}, y, i, ::Lux.Embedding) = y[ntuple(_ -> Colon(), ndims(y) - 1)..., i]
 
 function (f::_LuxModelFun)(x, θ)
     _check_param_length("NN", f.name, f.fname, θ, f.n_par)
