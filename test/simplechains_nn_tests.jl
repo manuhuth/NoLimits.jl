@@ -466,6 +466,9 @@ end
         ForwardDiff.gradient(v -> mf.FF([0.2, 0.5], v)[1], p),
         ForwardDiff.gradient(v -> mf.SC([0.2, 0.5], v)[1], p); rtol = 1.0e-10
     )
+    # A covariate symbol may hold a vector cell, so `NN(emb, ζ)` passes the static check (#707).
+    calls = Any[:(SC(emb, ζ_sc)[1]), :(FF(emb, ζ_ff)[1])]
+    @test NoLimits._nl_check_model_fun_calls(calls, fe, NoLimits._nl_scalar_syms(fe)) === nothing
 end
 
 @testset "FFNNParameters end-to-end Laplace fit" begin

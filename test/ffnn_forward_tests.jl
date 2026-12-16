@@ -3,6 +3,8 @@ using NoLimits
 using ForwardDiff
 using LinearAlgebra
 using Random
+using DataFrames
+using Distributions
 
 # The FFNN forward pass (`net(x, θ)`) evaluates the layers with scalar loops over the flat
 # parameter vector. These tests compare it with the allocating reference pass
@@ -138,7 +140,37 @@ struct _FFNNForwardSoftsign end
         θ = collect(NoLimits.get_θ0_untransformed(fe).z)
         x = collect(range(-0.7, 0.8; length = 9))
         _ffnnfw_check(net, x, θ)
+        @test_throws "takes one input vector of length 9" net(reshape(x, 3, 3), θ)
+        @test_throws ArgumentError net(0.1, θ)
     end
+end
+
+@testset "FFNN with a vector-valued covariate cell (#707)" begin
+    model = @Model begin
+        @fixedEffects begin
+            σ = RealNumber(0.5; scale = :log)
+            ζ = FFNNParameters((3, 4, 1); function_name = :NN)
+        end
+        @covariates begin
+            t = Covariate()
+            emb = ConstantCovariate(; constant_on = :ID)
+        end
+        @formulas begin
+            y ~ Normal(NN(emb, ζ)[1], σ)
+        end
+    end
+    cells = [[0.1, -0.2, 0.3], [0.4, 0.0, -0.5]]
+    df = DataFrame(ID = [1, 1, 2, 2], t = [1.0, 2.0, 1.0, 2.0], y = [0.1, 0.2, -0.1, 0.0], emb = cells[[1, 1, 2, 2]])
+    dm = DataModel(model, df; primary_id = :ID, time_col = :t)
+    θ = get_params(dm; scale = :untransformed)
+    net = get_model_funs(model.fixed.fixed).NN
+    σ = θ.σ
+    want = sum(logpdf(Normal(net(cells[i], collect(θ.ζ))[1], σ), y) for (i, y) in zip([1, 1, 2, 2], df.y))
+    @test NoLimits.loglikelihood(dm, θ, NoLimits.ComponentArray()) ≈ want
+    df.emb = [[0.1, 0.2] for _ in 1:4]
+    @test_throws "holds cells of length 2" DataModel(model, df; primary_id = :ID, time_col = :t)
+    df.emb = fill(0.1, 4)
+    @test_throws "holds scalars" DataModel(model, df; primary_id = :ID, time_col = :t)
 end
 
 # --- Allocations (issue #390) -------------------------------------------------------

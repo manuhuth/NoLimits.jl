@@ -573,6 +573,42 @@ function _validate_schema(model, df, config::DataModelConfig)
             error("Missing observation columns $(missing_cols) required by @formulas. Add them to the data.")
     end
     _validate_covariates_missing(model, df, config)
+    _validate_model_fun_cov_inputs(model, df)
+    return nothing
+end
+
+# `NN(x, ζ)` with a covariate `x`: the static check cannot see the cell shape, so the
+# cells are checked against the network's input length here (#707).
+function _validate_model_fun_cov_inputs(model, df)
+    params = get_params(model.fixed.fixed)
+    by_fun = Dict{Symbol, Any}()
+    for name in keys(params)
+        p = getproperty(params, name)
+        hasproperty(p, :function_name) && (by_fun[p.function_name] = p)
+    end
+    isempty(by_fun) && return nothing
+    covs = model.covariates.covariates.params
+    ir = get_formulas_ir(model.formulas.formulas)
+    exprs = Any[ir.det_exprs..., ir.obs_exprs..., values(get_re_dist_exprs(model.random.random))...]
+    model.de.de === nothing || append!(exprs, get_de_lines(model.de.de))
+    model.de.prede === nothing || append!(exprs, get_prede_lines(model.de.prede))
+    calls = Tuple{Symbol, Any, Union{Nothing, Int}}[]
+    foreach(ex -> _nl_collect_fun_calls!(calls, ex, Set(keys(by_fun))), exprs)
+    for (fun, arg, _) in calls
+        (arg isa Symbol && hasproperty(covs, arg)) || continue
+        c = getproperty(covs, arg)
+        (c isa Covariate || c isa ConstantCovariate) || continue
+        p = by_fun[fun]
+        want = _nl_fun_in_dim(p)
+        (want === nothing || p isa SplineParameters) && continue
+        for v in _get_col(df, c.column)
+            ismissing(v) && continue
+            v isa Number &&
+                error("$(fun) (parameter $(p.name)) expects a length-$(want) input vector; covariate `$(arg)` holds scalars. Write $(fun)([$(want == 1 ? string(arg) : "a, b, ...")], $(p.name)).")
+            v isa AbstractVector && length(v) != want &&
+                error("$(fun) (parameter $(p.name)) expects a length-$(want) input vector; covariate `$(arg)` holds cells of length $(length(v)).")
+        end
+    end
     return nothing
 end
 

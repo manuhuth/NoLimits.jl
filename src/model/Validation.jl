@@ -291,6 +291,8 @@ function _nl_fun_in_dim(p::NNParameters)
     layers = p.chain.layers
     isempty(layers) && return nothing
     l = first(layers)
+    # Embedding's `in_dims` is the vocabulary size, not an input length.
+    nameof(typeof(l)) === :Embedding && return nothing
     return hasproperty(l, :in_dims) ? l.in_dims : nothing
 end
 
@@ -335,15 +337,13 @@ function _nl_fun_arg_len(arg, scalar_syms)
     return nothing
 end
 
-# Names known to hold a scalar: time, `RealNumber` fixed effects, scalar covariates.
-function _nl_scalar_syms(fixed, covariates)
+# Names known to hold a scalar: time and `RealNumber` fixed effects. `Covariate` cells may
+# be arrays; DataModel checks them against the data (#707).
+function _nl_scalar_syms(fixed)
     out = Set{Symbol}(_NL_TIME_SYMBOLS)
     params = get_params(fixed)
     for n in keys(params)
         getproperty(params, n) isa RealNumber && push!(out, n)
-    end
-    for (n, c) in Base.pairs(covariates.params)
-        (c isa Covariate || c isa ConstantCovariate) && push!(out, n)
     end
     return out
 end
@@ -488,7 +488,7 @@ function _validate_model_symbols(
     fun_exprs = Any[ir.det_exprs..., ir.obs_exprs..., values(get_re_dist_exprs(random))...]
     de === nothing || append!(fun_exprs, get_de_lines(de))
     prede === nothing || append!(fun_exprs, get_prede_lines(prede))
-    scalar_syms = _nl_scalar_syms(fixed, covariates)
+    scalar_syms = _nl_scalar_syms(fixed)
     # A state with a scalar initial value (`x1 = 1.0`) is a scalar in @DifferentialEquation.
     if initial !== nothing
         for (n, e) in zip(initial.ir.names, initial.ir.exprs)
