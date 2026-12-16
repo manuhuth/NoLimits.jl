@@ -291,22 +291,27 @@ function _state_emission_marginals(emission)
     if emission isa Tuple
         return collect(emission)
     elseif emission isa Distribution{Multivariate}
+        m = _product_marginals(emission)
+        m === nothing || return m
         emission isa MvNormal ||
             error("Emission distributions must be MvNormal when joint.")
-        μ = emission.μ
-        Σ = Matrix(emission.Σ)
-        marginals = Vector{Distribution}(undef, length(μ))
-        for i in 1:length(μ)
-            marginals[i] = Normal(μ[i], sqrt(max(Σ[i, i], zero(Σ[i, i]))))
-        end
-        return marginals
+        return _mvnormal_marginals(emission)
     else
         error("Unsupported emission element type: $(typeof(emission)).")
     end
 end
 
+# `var` reads only the covariance diagonal, so no dense d x d matrix is built (#711).
+_mvnormal_marginals(d) = [Normal(μ, sqrt(max(v, zero(v)))) for (μ, v) in zip(mean(d), var(d))]
+
 _emission_marginals_or_nothing(e) =
-    (e isa Tuple || e isa MvNormal) ? _state_emission_marginals(e) : nothing
+    (e isa Tuple || e isa MvNormal) ? _state_emission_marginals(e) : _product_marginals(e)
+
+# Components of a `product_distribution` of univariate distributions.
+_product_marginals(e) = nothing
+_product_marginals(e::Distributions.Product) = collect(e.v)
+_product_marginals(e::Distributions.ProductDistribution{1}) =
+    all(d -> d isa UnivariateDistribution, e.dists) ? collect(e.dists) : nothing
 
 # Scalar component marginals of a (possibly multivariate) observation distribution.
 # MV HMMs mix each state's component marginal by the prior hidden-state probabilities.

@@ -104,6 +104,9 @@ function _descriptive_stats(values)
     )
 end
 
+# Vector outcomes with more components get one pooled row instead of one per component.
+const _OUTCOME_COMPONENT_ROWS_MAX = 10
+
 # One stats row per outcome, or per component for a vector-valued outcome (whose entries
 # `_descriptive_stats` would otherwise drop, reporting n = 0). `n_observed`/`n_missing`
 # always count observation ROWS, and `unit` says how to read the statistics (#237).
@@ -114,6 +117,14 @@ function _outcome_stat_rows(name::Symbol, vals)
     if !isempty(present) && all(v -> v isa AbstractVector, present)
         k = length(first(present))
         if all(v -> length(v) == k, present)
+            k > _OUTCOME_COMPONENT_ROWS_MAX && return NamedTuple[
+                (;
+                    name = Symbol(name, "[1:", k, "]"),
+                    stats = _descriptive_stats(Iterators.flatten(present)),
+                    n_observed = n_observed, n_missing = n_missing,
+                    unit = :pooled_components,
+                ),
+            ]
             return NamedTuple[
                 (;
                         name = Symbol(name, "[", j, "]"),

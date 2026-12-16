@@ -4,6 +4,7 @@ using CairoMakie
 import AlgebraOfGraphics  # the plotting extension needs Makie AND AlgebraOfGraphics
 using DataFrames
 using Distributions
+using LinearAlgebra
 using Random
 import Turing   # MCMC/VI need the Turing extension loaded (#36)
 
@@ -865,6 +866,42 @@ end
         [5.0, 0.5], [:logscore], mean, true, 0, rng
     )
     @test mv.logscore == Inf
+end
+
+@testset "vector outcome marginals avoid dense covariances (#711)" begin
+    rng = Random.default_rng()
+    rl = [:quantile, :pit, :raw, :pearson, :logscore]
+    k = 4
+    μ = [0.1, -0.2, 0.3, 0.0]
+    y = [0.5, -1.0, 0.2, 1.5]
+    A = [1.0 0.2 0.0 0.0; 0.2 2.0 0.1 0.0; 0.0 0.1 0.5 0.0; 0.0 0.0 0.0 1.5]
+    for d in (
+            MvNormal(μ, 0.3 * I), MvNormal(μ, Diagonal([0.2, 1.0, 3.0, 0.5])),
+            MvNormal(μ, A),
+        )
+        Σ = Matrix(cov(d))
+        dense = [Normal(μ[i], sqrt(Σ[i, i])) for i in 1:k]
+        r = NoLimits._compute_residual_metrics(d, y, rl, mean, false, 0, rng)
+        @test r.pit == [cdf(dense[i], y[i]) for i in 1:k]
+        @test r.res_pearson == (y .- μ) ./ sqrt.(diag(Σ))
+        @test r.res_raw == y .- μ
+    end
+
+    # O(d) per observation: far below one dense k x k matrix (k^2 * 8 bytes).
+    kb = 200
+    d = MvNormal(zeros(kb), 0.3 * I)
+    yb = randn(rng, kb)
+    f() = NoLimits._compute_residual_metrics(d, yb, rl, mean, true, 0, rng)
+    f()
+    @test (@allocated f()) < kb^2 * 8 ÷ 2
+
+    # product_distribution outcomes expose their components as marginals.
+    pd = product_distribution([Gamma(2.0, 1.0), Beta(2.0, 3.0)])
+    r = NoLimits._compute_residual_metrics(pd, [1.5, 0.4], rl, mean, false, 0, rng)
+    @test r.pit ≈ [cdf(Gamma(2.0, 1.0), 1.5), cdf(Beta(2.0, 3.0), 0.4)]
+    @test r.res_quantile ≈ quantile.(Normal(), r.pit)
+    @test NoLimits._dist_marginals(product_distribution(Gamma(2.0, 1.0), Normal())) ==
+        [Gamma(2.0, 1.0), Normal()]
 end
 
 # AlgebraOfGraphics port (#383): residual figures are facet grids with the shared layout

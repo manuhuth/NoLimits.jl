@@ -122,7 +122,7 @@ function _mv_marginals(dist)
     m = _dist_marginals(dist)
     m === nothing || return collect(m)
     dist isa Distributions.AbstractMvNormal || return nothing
-    return [Normal(μ, sqrt(v)) for (μ, v) in zip(mean(dist), diag(cov(dist)))]
+    return _mvnormal_marginals(dist)
 end
 
 function _metric_summary(vals::AbstractVector, qlo::Float64, qhi::Float64)
@@ -207,7 +207,7 @@ function _mv_fitted(dist, fitted_stat)
 end
 
 # Per-component variances: `var`/`cov` diagonal, else the marginal variances.
-function _mv_variances(dist, marg)
+function _mv_variances(dist)
     v = try
         var(dist)
     catch
@@ -220,6 +220,7 @@ function _mv_variances(dist, marg)
         nothing
     end
     c isa AbstractMatrix && return Float64[Float64(x) for x in diag(c)]
+    marg = _mv_marginals(dist)
     marg === nothing && return nothing
     return Float64[Float64(var(m)) for m in marg]
 end
@@ -279,7 +280,7 @@ function _compute_mv_residual_metrics(
 
     res_pearson = missing
     if (:pearson in req) && μ isa AbstractVector
-        v = _mv_variances(dist, _mv_marginals(dist))
+        v = _mv_variances(dist)
         if v !== nothing && length(v) == length(y) && all(x -> x > 0 && isfinite(x), v)
             res_pearson = (y .- μ) ./ sqrt.(v)
         end
