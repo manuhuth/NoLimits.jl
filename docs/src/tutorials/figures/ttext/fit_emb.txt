@@ -1,0 +1,1 @@
+(first_fit_s = 40.6, second_fit_s = 2.3, k = 0.3995, ω = 0.0978, σ = 0.0495, cor_fitted_subjects = 0.979, cor_new_texts = 0.974)

@@ -41,9 +41,15 @@ Reach for `NNParameters` with a Lux `Chain` or a SimpleChains `SimpleChain` when
 !!! tip "Lux vs. SimpleChains backend for `NNParameters`"
     `NNParameters` accepts either a Lux `Chain` or a SimpleChains `SimpleChain`. The call
     convention and output are identical, so the two are drop-in interchangeable.
-    `SimpleChain` is purpose-built for small CPU networks and gives noticeably faster,
-    lower-allocation forward passes and gradients, and it works with every ForwardDiff-based
-    estimator (MLE, MAP, Laplace, FOCEI, SAEM, MCEM, …). Fits that differentiate the network
+    `SimpleChain` is written for small CPU networks. In one measurement on a 768-32-1 chain
+    its forward pass took about 2 µs without allocation with `Float64` weights, against about
+    5 µs for `FFNNParameters` and 40 to 85 µs for Lux, and about 43 µs with `Dual` weights,
+    against about 50 µs and 85 to 100 µs. It works with every ForwardDiff-based estimator
+    (MLE, MAP, Laplace, FOCEI, SAEM, MCEM, …), but not with `adtype = AutoEnzyme()`:
+    `fit_model` rejects such a fit before it starts, so use `FFNNParameters` or a Lux
+    `Chain` for reverse mode (see
+    [Automatic differentiation for large networks](#Automatic-differentiation-for-large-networks)).
+    Fits that differentiate the network
     more deeply than SimpleChains' own nested-`Dual` support reaches - a Laplace or FOCEI
     marginal gradient under an implicit ODE solver, or a Wald standard error on top of one -
     evaluate it through an equivalent plain-Julia pass instead. That covers `TurboDense` and
@@ -203,6 +209,100 @@ model = @Model begin
     end
 end
 ```
+
+## Images, embeddings and token sequences as network inputs
+
+A `Covariate` or `ConstantCovariate` cell may hold an array instead of a number, for example a precomputed embedding vector, a sequence of token ids or an image. The covariate symbol then holds the array, and `NN(x, ζ)` passes it to the network unchanged. The examples below use one array per individual in a `ConstantCovariate` column; a `Covariate` column holds one array per row in the same way. Two tutorials fit such models end to end: [Text as Network Input](../tutorials/mixed-effects-text-embeddings-vem.md) (token ids and sentence embeddings) and [Images as Network Input](../tutorials/mixed-effects-image-cnn-vem.md) (a convolutional network).
+
+### Embedding vectors
+
+```julia
+using NoLimits, Distributions, DataFrames, Lux
+
+model = @Model begin
+    @fixedEffects begin
+        σ = RealNumber(0.5; scale=:log)
+        ζ = FFNNParameters((16, 8, 1); function_name=:NN)
+    end
+    @covariates begin
+        t = Covariate()
+        emb = ConstantCovariate(; constant_on=:ID)
+    end
+    @formulas begin
+        y ~ Normal(NN(emb, ζ)[1], σ)
+    end
+end
+
+ids = repeat(1:4; inner=3)
+embs = [randn(16) for _ in 1:4]   # one length-16 vector per individual
+df = DataFrame(ID=ids, t=repeat([1.0, 2.0, 3.0], 4), y=randn(12), emb=embs[ids])
+dm = DataModel(model, df; primary_id=:ID, time_col=:t)
+res = fit_model(dm, MLE())
+```
+
+A Lux chain whose first layer is `Dense` is used the same way:
+
+```julia
+ζ = NNParameters(Chain(Dense(16 => 8, tanh), Dense(8 => 1)); function_name=:NN)
+```
+
+`DataModel` checks the cells against the input length of the network: a cell of another length, or a scalar cell, raises an error that names the covariate and the expected length.
+
+### Token sequences
+
+A cell of type `Vector{Int}` holds token ids for a Lux `Embedding` layer:
+
+```julia
+ζ = NNParameters(
+    Chain(Embedding(100 => 8), WrappedFunction(x -> sum(x; dims=2)), Dense(8 => 1));
+    function_name=:NN,
+)
+# in @covariates:  tokens = ConstantCovariate(; constant_on=:ID)
+# in @formulas:    y ~ Normal(NN(tokens, ζ)[1], σ)
+# data column:     tokens = [rand(1:100, L) for each row], L may differ between individuals
+```
+
+The ids reach `Embedding` as integers only when it is the first layer of the chain. A cell of `L` tokens gives a `(d, L)` matrix after the embedding (here `d = 8`); the `WrappedFunction` sums over the tokens, so the sequences may have different lengths. The output of the chain is then a `1×1` matrix, which `[1]` indexes.
+
+### Images
+
+A cell of size `(W, H, C)` (width, height, channels) is the input of a chain whose first layer is a `Conv`:
+
+```julia
+ζ = NNParameters(
+    Chain(Conv((3, 3), 1 => 4, tanh), FlattenLayer(), Dense(144 => 1));
+    function_name=:NN,
+)
+# in @covariates:  img = ConstantCovariate(; constant_on=:ID)
+# in @formulas:    y ~ Normal(NN(img, ζ)[1], σ)
+# data column:     img = [rand(8, 8, 1) for each row]
+```
+
+The trailing batch dimension is added automatically, and a cell of size `(W, H, C, 1)` is accepted as well. A cell of any other rank raises a `DimensionMismatch` that names the expected layout when the network is evaluated.
+
+### Arrays and `FFNNParameters`
+
+`FFNNParameters` takes one input vector. A matrix or another array raises an `ArgumentError`; flatten the cell in the call instead, for example `NN(vec(img), ζ)` with `FFNNParameters((64, 4, 1); ...)` for an `8×8` image.
+
+## Automatic differentiation for large networks
+
+Every estimator differentiates with ForwardDiff by default (`adtype = AutoForwardDiff()`). Forward mode suits networks of up to a few hundred weights; its gradient cost grows with the square of the number of free parameters, and for larger networks reverse mode is faster. With the default `adtype` and more than 1000 free parameters, `fit_model` prints one `@info` message that names the reverse-mode option.
+
+Reverse mode uses Enzyme, a weak dependency that is activated with `using Enzyme`. `MLE`, `MAP`, `Pooled`, `PooledMap`, `VEM` (Gaussian random effects only) and `MCEM` (for the M-step) accept `adtype = AutoEnzyme(...)`.
+
+```julia
+using Enzyme
+
+AE = NoLimits.Optimization.AutoEnzyme(;
+    mode=Enzyme.set_runtime_activity(Enzyme.Reverse),
+    function_annotation=Enzyme.Duplicated,
+)
+res = fit_model(dm, MLE(; adtype=AE))
+```
+
+The other marginal estimators have no reverse-mode option: `Laplace` and `FOCEI` compute the outer gradient analytically and do not use `adtype`, `SAEM` accepts `AutoEnzyme()` only when every parameter has a closed-form M-step update (so nothing is differentiated), and `GHQuadrature` rejects it. SimpleChains networks cannot be differentiated by Enzyme (see the tip above).
+
+The first fit with Enzyme compiles for several minutes: 50 to 530 s per estimator and network architecture were measured, and a changed layer width compiles again. For `MLE` and `MAP`, `objective_and_gradient(MLE(; adtype=AE), dm, θ)` computes the gradient with the method's `adtype` as the fit does; with `hessian=true` it uses ForwardDiff.
 
 ## Practical Notes
 

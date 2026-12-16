@@ -1171,10 +1171,6 @@ function _vem_check_optimizer(opt)
     )
 end
 
-# OptimizationOptimJL allocates a dense n×n Hessian for unbounded Optim solves unless the
-# OptimizationFunction has a prototype; n ≈ N·2d + p here. Hessian-free rules never touch it.
-_vem_hess_prototype(opt) = SciMLBase.requireshessian(opt) ? nothing : Matrix{Float64}(undef, 0, 0)
-
 # Hessian for optimizers that require one (Newton, NewtonTrustRegion): central differences of
 # the analytic gradient `grad!(G, x)`, as Laplace does. The AD default would differentiate
 # the value objective with nested duals, which the Float64 per-batch buffers do not accept.
@@ -1612,7 +1608,7 @@ function _fit_model(
         grad = _ErasedGradient((G, y, _) -> (fgy!(nothing, G, y); nothing)),
         fg = _ErasedValueGradient((G, y, _) -> fgy!(0.0, G, y)),
         hess = _vem_fd_hess(opt_use, (G, y) -> fgy!(nothing, G, y)),
-        hess_prototype = _vem_hess_prototype(opt_use)
+        hess_prototype = _hess_prototype(opt_use)
     )
     prob = use_bounds_y ? OptimizationProblem(optf, y0; lb = lb_y, ub = ub_y) :
         OptimizationProblem(optf, y0)
@@ -1706,7 +1702,7 @@ function _fit_model(
             grad = _ErasedGradient((G, xθ, _) -> (fgr!(nothing, G, xθ); nothing)),
             fg = _ErasedValueGradient((G, xθ, _) -> fgr!(0.0, G, xθ)),
             hess = _vem_fd_hess(ropt, (G, xθ) -> fgr!(nothing, G, xθ)),
-            hess_prototype = _vem_hess_prototype(ropt)
+            hess_prototype = _hess_prototype(ropt)
         )
         rprob = rbounds ? OptimizationProblem(rf, xθ0; lb = lb, ub = ub) :
             OptimizationProblem(rf, xθ0)

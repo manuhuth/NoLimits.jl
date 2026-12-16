@@ -77,7 +77,8 @@ order of [`outcome_parameters`](@ref)`(d)` and in the native parameterization of
 Distributions.jl. Defined for the families for which
 [`has_expected_information`](@ref) is `true` (`Normal`, `LogNormal`, `Laplace`, `Cauchy`,
 `Exponential`, `Poisson`, `Bernoulli`, `Binomial`, `Geometric`, `Gamma`, `Beta`,
-`MvNormal`); other distributions throw an error. `FOCEI`, `FOCE` and
+`MvNormal`); other distributions throw an error. For an `MvNormal` with isotropic or
+diagonal covariance it is a `Diagonal` matrix. `FOCEI`, `FOCE` and
 [`FisherInformationCurvature`](@ref) use it.
 """
 const expected_information = _focei_expected_information
@@ -87,8 +88,10 @@ const expected_information = _focei_expected_information
 
 Parameters of the outcome distribution `d` as a flat vector, in the order used by
 [`expected_information`](@ref): for example `[μ, σ]` for `Normal`, `[p]` for `Bernoulli`,
-`[α, θ]` (shape, scale) for `Gamma`, and the mean followed by the column-major upper
-triangle of the covariance for `MvNormal`. Throws an error for unsupported distributions.
+`[α, θ]` (shape, scale) for `Gamma`, and for `MvNormal` the mean followed by the
+column-major upper triangle of the covariance, or by the common variance (isotropic
+covariance, e.g. `MvNormal(μ, σ)`) or the variances (diagonal covariance). Throws an error
+for unsupported distributions.
 """
 const outcome_parameters = _focei_params
 
@@ -97,7 +100,8 @@ const outcome_parameters = _focei_params
 
 Indices into [`outcome_parameters`](@ref)`(d)` of the dispersion parameters that `FOCE`
 (`FOCEI(interaction = false)`) evaluates at the random-effect prior mean: `σ` of `Normal`,
-`LogNormal` and `Cauchy`, the scale of `Laplace`, and the covariance block of `MvNormal`.
+`LogNormal` and `Cauchy`, the scale of `Laplace`, and the covariance (or variance) block of
+`MvNormal`.
 Empty for all other distributions.
 """
 const dispersion_indices = _focei_dispersion_indices
@@ -106,7 +110,8 @@ const dispersion_indices = _focei_dispersion_indices
     has_expected_information(d::Distribution) -> Bool
 
 `true` if [`expected_information`](@ref) has a closed form for `d`, i.e. if `d` can be an
-outcome of a `FOCEI` fit.
+outcome of a `FOCEI` fit. `false` for an `MvNormal` with a dense covariance of dimension
+above 32, whose information grows like k⁴.
 """
 const has_expected_information = _focei_is_supported
 
@@ -223,7 +228,6 @@ end
 # MvNormal(μ, Σ): mean block Σ⁻¹, covariance block ½·tr(Σ⁻¹ Eₐ Σ⁻¹ E_b) in vech(Σ)
 # coordinates, zero cross block.  The vech ordering matches `_vech` (column-major upper
 # triangle).
-_focei_is_supported(::MvNormal) = true
 function _focei_params(d::MvNormal)
     # `cov` already materialises a dense matrix and `_vech` only reads it — a
     # converting `Matrix(...)` copy here doubled the allocation per observation.
@@ -281,6 +285,40 @@ function _focei_expected_information(d::MvNormal)
     end
     return F
 end
+
+# Isotropic (`ScalMat`, Σ = v·I) and diagonal (`PDiagMat`, Σ = diag(s)) covariances: the
+# parameters are the k means and the variance(s), with diagonal information 1/v and
+# k/(2v²), or 1/sᵢ and 1/(2sᵢ²) (#718). The dense (μ, vech Σ) path pulled back through
+# Σ = v·I or diag(s) gives the same Jᵀ ℐ J and Jᵀ s (Lean: FoceiMvnormal.focei_iso_eq and
+# focei_diag_eq), at O(k) instead of O(k⁴) per observation.
+const _ScalMvNormal = MvNormal{<:Real, <:Distributions.PDMats.ScalMat}
+const _DiagMvNormal = MvNormal{<:Real, <:Distributions.PDMats.PDiagMat}
+_focei_params(d::_ScalMvNormal) = vcat(d.μ, d.Σ.value)
+_focei_params(d::_DiagMvNormal) = vcat(d.μ, d.Σ.diag)
+_focei_paramcount(d::_ScalMvNormal) = length(d) + 1
+_focei_paramcount(d::_DiagMvNormal) = 2 * length(d)
+_focei_dispersion_indices(d::_ScalMvNormal) = [length(d) + 1]
+_focei_dispersion_indices(d::_DiagMvNormal) = collect((length(d) + 1):(2 * length(d)))
+_focei_expected_information(d::Union{_ScalMvNormal, _DiagMvNormal}) =
+    Diagonal(_focei_diag_information(d))
+
+# Dense covariance: ℐ has (k + k(k+1)/2)² entries per observation, about k⁴/4 (313,600 at
+# k = 32, 22 GiB allocated per gradient in #718's reproducer), so larger k are refused.
+const _FOCEI_DENSE_MVN_MAX_DIM = 32
+_focei_dense_too_large(d) = false
+_focei_dense_too_large(d::MvNormal) = length(d) > _FOCEI_DENSE_MVN_MAX_DIM
+_focei_dense_too_large(::Union{_ScalMvNormal, _DiagMvNormal}) = false
+function _focei_dense_mvn_error(d)
+    k = length(d)
+    return ArgumentError(
+        "FOCEI: an MvNormal outcome of dimension $k with a dense covariance has " *
+            "$(k + k * (k + 1) ÷ 2) parameters per observation and an expected information " *
+            "that grows like k^4; FOCEI allows dense covariances up to dimension " *
+            "$(_FOCEI_DENSE_MVN_MAX_DIM). Use Laplace, or an isotropic `MvNormal(μ, σ)` or " *
+            "diagonal `MvNormal(μ, Diagonal(s))` covariance, which FOCEI handles at any dimension."
+    )
+end
+_focei_is_supported(d::MvNormal) = !_focei_dense_too_large(d)
 
 # -------------------------------------------------------------------------------------
 # 2. Per-observation distribution collection (mirrors `_loglikelihood_individual`,
@@ -401,6 +439,12 @@ _focei_push_params!(out, d::Poisson) = push!(out, d.λ)
 _focei_push_params!(out, d::Union{Bernoulli, Binomial, Geometric}) = push!(out, d.p)
 _focei_push_params!(out, d::Gamma) = push!(out, d.α, d.θ)
 _focei_push_params!(out, d::Beta) = push!(out, d.α, d.β)
+function _focei_push_params!(out, d::MvNormal)
+    _focei_dense_too_large(d) && throw(_focei_dense_mvn_error(d))
+    return append!(out, _focei_params(d))
+end
+_focei_push_params!(out, d::_ScalMvNormal) = push!(append!(out, d.μ), d.Σ.value)
+_focei_push_params!(out, d::_DiagMvNormal) = append!(append!(out, d.μ), d.Σ.diag)
 
 function _focei_rows_push!(
         out::Vector, obs_f::F, ctx::C, sol_acc::SA, const_cov::CC,
@@ -687,8 +731,8 @@ end
 # -------------------------------------------------------------------------------------
 
 # Diagonal Fisher information for the families where ℐ(φ) is diagonal — all the
-# registered scalar families except Gamma and Beta (and the matrix-valued
-# MvNormal). For these the data term Σⱼ Jⱼᵀ ℐⱼ Jⱼ collapses to Jᵀ(w .* J) with
+# registered scalar families except Gamma and Beta, and MvNormal with an isotropic or
+# diagonal covariance (not a dense one). For these the data term Σⱼ Jⱼᵀ ℐⱼ Jⱼ collapses to Jᵀ(w .* J) with
 # one weight per stacked parameter row: a single broadcast + GEMM instead of
 # per-observation slices and matrix temporaries.
 _focei_diag_information(d::Normal) = (iv = inv(d.σ * d.σ); (iv, 2iv))
@@ -700,6 +744,17 @@ _focei_diag_information(d::Poisson) = (inv(d.λ),)
 _focei_diag_information(d::Bernoulli) = (inv(d.p * (one(d.p) - d.p)),)
 _focei_diag_information(d::Binomial) = (d.n * inv(d.p * (one(d.p) - d.p)),)
 _focei_diag_information(d::Geometric) = (inv(d.p * d.p * (one(d.p) - d.p)),)
+function _focei_diag_information(d::_ScalMvNormal)
+    iv = inv(d.Σ.value)
+    k = length(d)
+    w = fill(iv, k + 1)
+    w[k + 1] = k * iv * iv / 2
+    return w
+end
+function _focei_diag_information(d::_DiagMvNormal)
+    is = inv.(d.Σ.diag)
+    return vcat(is, is .* is ./ 2)
+end
 _focei_diag_information(::Any) = nothing
 
 # Per-observation likelihood weights in `_focei_obs_values_batch` order (the individual's
@@ -755,7 +810,7 @@ function _focei_data_term(J, dists::Vector, T::Type, vobs = nothing)
     if diag_ok && offset == size(J, 1)
         return transpose(J) * _focei_wmul.(w, J)
     end
-    # Non-diagonal fallback (Gamma/Beta/MvNormal):
+    # Non-diagonal fallback (Gamma/Beta/dense MvNormal):
     # accumulate Σⱼ Jⱼᵀ ℐⱼ Jⱼ into one preallocated buffer via 5-arg mul! over views —
     # no per-observation slice copies, no `push!`-and-`sum` of matrix temporaries.
     # The per-observation work lives in `_focei_data_term_obs!` so that mixed-family
@@ -1038,6 +1093,17 @@ function _focei_score(d::MvNormal, y)
         s[a] = i == j ? G : 2G
     end
     return s
+end
+# Isotropic: ∂/∂μ = r/v, ∂/∂v = Σᵢ (rᵢ²/v² - 1/v)/2; diagonal: rᵢ/sᵢ and (rᵢ²/sᵢ² - 1/sᵢ)/2.
+function _focei_score(d::_ScalMvNormal, y)
+    iv = inv(d.Σ.value)
+    z = (y .- d.μ) .* iv
+    return vcat(z, (sum(abs2, z) - length(d) * iv) / 2)
+end
+function _focei_score(d::_DiagMvNormal, y)
+    is = inv.(d.Σ.diag)
+    z = (y .- d.μ) .* is
+    return vcat(z, (z .* z .- is) ./ 2)
 end
 
 # Observed values in the order of `_focei_obs_dists_batch`: individual, observation row,
@@ -1381,6 +1447,7 @@ function _focei_validate_distributions(
         dm::DataModel; ode_args::Tuple, ode_kwargs::NamedTuple, foce::Bool = false
     )
     d = _focei_unsupported_dist(dm; ode_args = ode_args, ode_kwargs = ode_kwargs)
+    d isa MvNormal && throw(_focei_dense_mvn_error(d))
     d === nothing ||
         error(
         "FOCEI does not support outcome distribution $(typeof(d)). " *

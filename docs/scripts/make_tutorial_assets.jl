@@ -7,6 +7,9 @@
 #   julia --project=docs docs/scripts/make_tutorial_assets.jl t1 t2 t8   # selected
 #
 # Assets are written to docs/src/tutorials/figures/<slug>/.
+#
+# `ttext` and `timage` need Enzyme, which is not in docs/Project.toml and not in the default
+# run: use a copy of the docs environment with Enzyme added, and start Julia with 4 threads.
 
 using NoLimits
 using CSV
@@ -28,6 +31,13 @@ using OptimizationOptimJL
 using LineSearches
 using Lux
 using ComponentArrays
+using Statistics
+# Enzyme from another environment on the load path may not load with the docs Manifest.
+try
+    @eval using Enzyme
+catch err
+    @info "Enzyme not loaded; the tutorials ttext and timage are unavailable." err
+end
 
 const DOCS_ROOT = normpath(joinpath(@__DIR__, ".."))
 const TUT_DIR = joinpath(DOCS_ROOT, "src", "tutorials")
@@ -1702,11 +1712,306 @@ function vs_nn_model(nstate::Int = 2)
     return Core.eval(mod, VS_NN_MODEL)
 end
 
+# ----------------------------------------------------------------------------- #
+# Text as network input (VEM + Enzyme)
+# ----------------------------------------------------------------------------- #
+_require_enzyme() = isdefined(@__MODULE__, :Enzyme) ||
+    error("This tutorial needs Enzyme on the load path (it is not in docs/Project.toml).")
+
+function tutorial_text()
+    _require_enzyme()
+    slug = "ttext"
+
+    rng = Xoshiro(2026)
+    V, D, N = 50, 32, 200
+    times = [0.25, 0.5, 1.0, 2.0, 4.0]
+    E = randn(rng, D, V) ./ sqrt(D)
+    β = randn(rng, D)
+    w = E' * β
+    ω_true, k_true, σ_true = 0.1, 0.4, 0.05
+
+    texts = [rand(rng, 1:V, rand(rng, 4:12)) for _ in 1:N]
+    μ_true = [mean(w[s]) for s in texts]
+    η_true = μ_true .+ ω_true .* randn(rng, N)
+
+    ids = string.("s", lpad.(1:N, 3, "0"))
+    df = DataFrame(ID = repeat(ids, inner = length(times)), t = repeat(times, N))
+    df.tok = repeat(texts, inner = length(times))
+    df.y = [exp(η_true[i] - k_true * t) + σ_true * randn(rng) for (i, t) in zip(repeat(1:N, inner = length(times)), df.t)]
+    txt(slug, "df_head", first(df, 6))
+
+    d = 4
+    chain_tok = Chain(Embedding(V => d), WrappedFunction(x -> mean(x; dims = 2)), Dense(d => 1))
+
+    model_tok = @Model begin
+        @fixedEffects begin
+            k = RealNumber(0.5; scale = :log)
+            ω = RealNumber(0.3; scale = :log)
+            σ = RealNumber(0.2; scale = :log)
+            ζ = NNParameters(chain_tok; function_name = :NN, seed = 1)
+        end
+        @covariates begin
+            t = Covariate()
+            tok = ConstantCovariate(; constant_on = :ID)
+        end
+        @randomEffects begin
+            η = RandomEffect(Normal(NN(tok, ζ)[1], ω); column = :ID)
+        end
+        @formulas begin
+            y ~ Normal(exp(η - k * t), σ)
+        end
+    end
+
+    dm_tok = DataModel(model_tok, df; primary_id = :ID, time_col = :t)
+    θ0 = get_params(dm_tok; scale = :untransformed)
+    txt(slug, "start", (length(θ0.ζ), complete_data_loglikelihood(dm_tok, θ0; eta = :mean)))
+
+    ad = NoLimits.Optimization.AutoEnzyme(;
+        mode = Enzyme.set_runtime_activity(Enzyme.Reverse),
+        function_annotation = Enzyme.Duplicated,
+    )
+    vem = NoLimits.VEM(; adtype = ad)
+
+    t_first = @elapsed res_tok = fit_model(dm_tok, vem; rng = Xoshiro(1), serialization = NoLimits.EnsembleSerial())
+    t_second = @elapsed fit_model(dm_tok, vem; rng = Xoshiro(1), serialization = NoLimits.EnsembleSerial())
+    txt(
+        slug, "fit_tok",
+        (
+            first_fit_s = round(t_first; digits = 1), second_fit_s = round(t_second; digits = 1),
+            iterations = get_iterations(res_tok),
+        )
+    )
+
+    θ_tok = get_params(res_tok; scale = :untransformed)
+    txt(
+        slug, "params_tok",
+        DataFrame(
+            parameter = ["k", "ω", "σ"], truth = [k_true, ω_true, σ_true],
+            estimate = round.([θ_tok.k, θ_tok.ω, θ_tok.σ]; digits = 4)
+        )
+    )
+
+    NN_tok = get_model_funs(model_tok).NN
+    μ_tok = [NN_tok(s, θ_tok.ζ)[1] for s in texts]
+
+    rng_new = Xoshiro(7)
+    texts_new = [rand(rng_new, 1:V, rand(rng_new, 4:12)) for _ in 1:500]
+    μ_new = [mean(w[s]) for s in texts_new]
+    μ_tok_new = [NN_tok(s, θ_tok.ζ)[1] for s in texts_new]
+    txt(
+        slug, "cor_tok",
+        (
+            cor_fitted_subjects = round(cor(μ_tok, μ_true); digits = 3),
+            cor_new_texts = round(cor(μ_tok_new, μ_new); digits = 3),
+        )
+    )
+
+    emb = [vec(mean(E[:, s]; dims = 2)) .+ 0.01 .* randn(rng, D) for s in texts]
+    df.emb = repeat(emb, inner = length(times))
+
+    model_emb = @Model begin
+        @fixedEffects begin
+            k = RealNumber(0.5; scale = :log)
+            ω = RealNumber(0.3; scale = :log)
+            σ = RealNumber(0.2; scale = :log)
+            ζ = FFNNParameters((D, 1); function_name = :NN, seed = 1)
+        end
+        @covariates begin
+            t = Covariate()
+            emb = ConstantCovariate(; constant_on = :ID)
+        end
+        @randomEffects begin
+            η = RandomEffect(Normal(NN(emb, ζ)[1], ω); column = :ID)
+        end
+        @formulas begin
+            y ~ Normal(exp(η - k * t), σ)
+        end
+    end
+
+    dm_emb = DataModel(model_emb, df; primary_id = :ID, time_col = :t)
+    txt(slug, "n_emb", length(get_params(dm_emb; scale = :untransformed).ζ))
+
+    t_first_emb = @elapsed res_emb = fit_model(dm_emb, vem; rng = Xoshiro(1), serialization = NoLimits.EnsembleSerial())
+    t_second_emb = @elapsed fit_model(dm_emb, vem; rng = Xoshiro(1), serialization = NoLimits.EnsembleSerial())
+    θ_emb = get_params(res_emb; scale = :untransformed)
+    NN_emb = get_model_funs(model_emb).NN
+    μ_emb = [NN_emb(e, θ_emb.ζ)[1] for e in emb]
+    emb_new = [vec(mean(E[:, s]; dims = 2)) .+ 0.01 .* randn(rng_new, D) for s in texts_new]
+    μ_emb_new = [NN_emb(e, θ_emb.ζ)[1] for e in emb_new]
+    txt(
+        slug, "fit_emb",
+        (
+            first_fit_s = round(t_first_emb; digits = 1), second_fit_s = round(t_second_emb; digits = 1),
+            k = round(θ_emb.k; digits = 4), ω = round(θ_emb.ω; digits = 4), σ = round(θ_emb.σ; digits = 4),
+            cor_fitted_subjects = round(cor(μ_emb, μ_true); digits = 3),
+            cor_new_texts = round(cor(μ_emb_new, μ_new); digits = 3),
+        )
+    )
+
+    # `fig` is shadowed below, so figure paths are built with `slug_dir`.
+    fig = Figure(size = (800, 450))
+    for (j, (μ̂, title)) in enumerate(((μ_tok, "Token ids, Embedding"), (μ_emb, "Sentence embeddings, linear head")))
+        ax = CairoMakie.Axis(fig[1, j]; title, xlabel = "true μᵢ", ylabel = j == 1 ? "network output NN(textᵢ)" : "")
+        lines!(ax, collect(extrema(μ_true)), collect(extrema(μ_true)); color = :grey60)
+        scatter!(ax, μ_true, μ̂; markersize = 6, color = (:steelblue, 0.7))
+    end
+    save(joinpath(slug_dir(slug), "p_recovery.png"), fig; px_per_unit = 1)
+
+    fig_fits = plot_fits(res_tok; individuals_idx = 1:4, ncols = 4)
+    resize!(fig_fits, 800, 300)
+    save(joinpath(slug_dir(slug), "p_fits.png"), fig_fits; px_per_unit = 1)
+    return nothing
+end
+
+# ----------------------------------------------------------------------------- #
+# Images as network input (VEM + Enzyme)
+# ----------------------------------------------------------------------------- #
+function tutorial_image()
+    _require_enzyme()
+    slug = "timage"
+
+    rng = Xoshiro(2026)
+    N, W = 150, 16
+    times = [0.5, 1.0, 2.0, 4.0, 8.0, 16.0]
+
+    function blob_image(rng, r)
+        cx, cy = 8.5 + randn(rng), 8.5 + randn(rng)
+        img = [exp(-((i - cx)^2 + (j - cy)^2) / (2r^2)) for i in 1:W, j in 1:W]
+        return reshape(img .+ 0.05 .* randn(rng, W, W), W, W, 1)
+    end
+
+    radius = rand(rng, Uniform(1.0, 3.0), N)
+    images = [blob_image(rng, r) for r in radius]
+    mu_true = -2.6 .+ 0.5 .* radius
+    eta_true = mu_true .+ 0.1 .* randn(rng, N)
+    A_true, ω_true, σ_true = 10.0, 0.1, 0.3
+
+    idx = repeat(1:N, inner = length(times))
+    df = DataFrame(
+        ID = string.("S", lpad.(idx, 3, "0")),
+        t = repeat(times, N),
+        img = images[idx],
+    )
+    df.y = A_true .* (1 .- exp.(-exp.(eta_true[idx]) .* df.t)) .+ σ_true .* randn(rng, nrow(df))
+    txt(slug, "df_head", first(df[:, [:ID, :t, :y]], 6))
+
+    # `fig` is shadowed below, so figure paths are built with `slug_dir`.
+    fig = Figure(size = (800, 260))
+    for (k, i) in enumerate(sortperm(radius)[round.(Int, range(1, N; length = 5))])
+        ax = CairoMakie.Axis(fig[1, k]; aspect = DataAspect(), title = "r = $(round(radius[i]; digits = 2))")
+        hidedecorations!(ax)
+        heatmap!(ax, images[i][:, :, 1]; colormap = :grays)
+    end
+    save(joinpath(slug_dir(slug), "p_images.png"), fig; px_per_unit = 1)
+
+    chain = Chain(
+        Lux.Conv((3, 3), 1 => 4, tanh),
+        MeanPool((7, 7)),
+        FlattenLayer(),
+        Dense(2 * 2 * 4 => 1),
+    )
+
+    model = @Model begin
+        @fixedEffects begin
+            A = RealNumber(8.0; scale = :log)
+            ω = RealNumber(0.3; scale = :log)
+            σ = RealNumber(1.0; scale = :log)
+            ζ = NNParameters(chain; function_name = :NN, seed = 1, calculate_se = false)
+        end
+        @covariates begin
+            t = Covariate()
+            img = ConstantCovariate(; constant_on = :ID)
+        end
+        @randomEffects begin
+            η = RandomEffect(Normal(NN(img, ζ)[1], ω); column = :ID)
+        end
+        @formulas begin
+            y ~ Normal(A * (1 - exp(-exp(η) * t)), σ)
+        end
+    end
+
+    dm = DataModel(model, df; primary_id = :ID, time_col = :t)
+    θ0 = get_params(dm; scale = :untransformed)
+    txt(slug, "start", (n_params = length(θ0), loglik_start = complete_data_loglikelihood(dm, θ0; eta = :mean)))
+
+    adtype = AutoEnzyme(;
+        mode = Enzyme.set_runtime_activity(Enzyme.Reverse),
+        function_annotation = Enzyme.Duplicated,
+    )
+    t_fit = @elapsed res = fit_model(dm, NoLimits.VEM(; adtype = adtype); rng = Xoshiro(1))
+    txt(slug, "fit", (seconds = round(t_fit; digits = 1), iterations = get_iterations(res), converged = get_converged(res)))
+
+    θ̂ = get_params(res; scale = :untransformed)
+    txt(
+        slug, "params",
+        DataFrame(
+            parameter = ["A", "ω", "σ"],
+            truth = [A_true, ω_true, σ_true],
+            estimate = round.([θ̂.A, θ̂.ω, θ̂.σ]; digits = 3),
+        )
+    )
+
+    NNfit = get_model_funs(model).NN
+    mu_hat = [NNfit(x, θ̂.ζ)[1] for x in images]
+
+    rng_new = Xoshiro(7)
+    r_new = rand(rng_new, Uniform(1.0, 3.0), 50)
+    img_new = [blob_image(rng_new, r) for r in r_new]
+    mu_new_true = -2.6 .+ 0.5 .* r_new
+    mu_new = [NNfit(x, θ̂.ζ)[1] for x in img_new]
+
+    rmse(a, b) = sqrt(sum(abs2, a .- b) / length(a))
+    txt(
+        slug, "network",
+        (
+            rmse_fitted = round(rmse(mu_hat, mu_true); digits = 3),
+            rmse_new = round(rmse(mu_new, mu_new_true); digits = 3),
+            cor_new = round(cor(mu_new, mu_new_true); digits = 3),
+        )
+    )
+
+    fig = Figure(size = (800, 500))
+    ax = CairoMakie.Axis(fig[1, 1]; xlabel = "true image-dependent mean of η", ylabel = "network output NN(img, ζ̂)")
+    scatter!(ax, mu_true, mu_hat; label = "fitted subjects", color = (:steelblue, 0.7))
+    scatter!(ax, mu_new_true, mu_new; label = "new images", color = (:darkorange, 0.8), marker = :utriangle)
+    ablines!(ax, 0, 1; color = :grey40, linestyle = :dash)
+    axislegend(ax; position = :lt)
+    save(joinpath(slug_dir(slug), "p_network.png"), fig; px_per_unit = 1)
+
+    p = plot_fits(res; observable = :y, individuals_idx = [1, 2, 3, 4], ncols = 4)
+    resize!(p, 800, 300)
+    save(joinpath(slug_dir(slug), "p_fits.png"), p; px_per_unit = 1)
+
+    # Practical notes: the same fit again (compiled), then a longer fit.
+    t_refit = @elapsed fit_model(dm, NoLimits.VEM(; adtype = adtype); rng = Xoshiro(1))
+    txt(slug, "timing", (first_fit = round(t_fit; digits = 1), second_fit = round(t_refit; digits = 1)))
+
+    res_long = fit_model(
+        dm, NoLimits.VEM(;
+            adtype = adtype,
+            optim_kwargs = (; maxiters = 3000, g_abstol = 1.0e-5, reltol = 1.0e-8, allow_f_increases = false)
+        );
+        rng = Xoshiro(1)
+    )
+    θl = get_params(res_long; scale = :untransformed)
+    mu_new_long = [NNfit(x, θl.ζ)[1] for x in img_new]
+    txt(
+        slug, "long",
+        (
+            iterations = get_iterations(res_long), converged = get_converged(res_long),
+            A = round(θl.A; digits = 3), ω = round(θl.ω; digits = 3), σ = round(θl.σ; digits = 3),
+            rmse_new = round(rmse(mu_new_long, mu_new_true); digits = 3),
+        )
+    )
+    return nothing
+end
+
 const TUTORIALS = Dict(
     "t1" => tutorial1, "t2" => tutorial2, "t3" => tutorial3, "t4" => tutorial4,
     "t5" => tutorial5, "t6" => tutorial6, "t7" => tutorial7,
     "t8" => tutorial_intcens, "fe1" => tutorial8, "fe2" => tutorial9,
-    "md1" => tutorial_md1, "qs" => quickstart, "vs1" => tutorial_vs
+    "md1" => tutorial_md1, "qs" => quickstart, "vs1" => tutorial_vs,
+    "ttext" => tutorial_text, "timage" => tutorial_image
 )
 
 function main()

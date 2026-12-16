@@ -1,0 +1,1 @@
+(cor_fitted_subjects = 0.983, cor_new_texts = 0.977)

@@ -4,6 +4,7 @@ using DataFrames
 using Distributions
 using LinearAlgebra
 using Lux
+using ForwardDiff
 
 @testset "FixedEffects macro" begin
     # Full-scale example to validate parsing, names, transforms, and model_funs.
@@ -355,6 +356,10 @@ end
     nn_vals = NoLimits.get_params(fe).nn.value
     y_nn = get_model_funs(fe).NNX([0.1, 0.2], nn_vals)
     @test length(y_nn) == 1
+    # Integer features into a Dense first layer are still converted to one float column.
+    @test get_model_funs(fe).NNX([1, 2], nn_vals) ≈ get_model_funs(fe).NNX([1.0, 2.0], nn_vals)
+    # A covariate symbol may hold a vector cell (#707).
+    @test NoLimits._nl_check_model_fun_calls(Any[:(NNX(emb, nn)[1])], fe, NoLimits._nl_scalar_syms(fe)) === nothing
 
     # SoftTree model fun should run with parameter vector.
     st_vals = NoLimits.get_params(fe).st.value
@@ -369,6 +374,34 @@ end
     se_names = Set(get_se_names(fe))
     @test :a in se_names
     @test :b ∉ se_names
+end
+
+@testset "Lux NN inputs: token ids and conv images (#707)" begin
+    emb_chain = Chain(Embedding(10 => 3), WrappedFunction(x -> sum(x; dims = 2)), Dense(3 => 1))
+    conv_chain = Chain(Conv((2, 2), 2 => 1, tanh), FlattenLayer(), Dense(4 => 1))
+    fe = @fixedEffects begin
+        e = NNParameters(emb_chain; function_name = :NNE)
+        c = NNParameters(conv_chain; function_name = :NNC)
+    end
+    mf = get_model_funs(fe)
+    pe = collect(NoLimits.get_params(fe).e.value)
+    pc = collect(NoLimits.get_params(fe).c.value)
+
+    # Embedding asserts integer input, so these calls only run if the ids arrive unconverted.
+    tok = [3, 1, 7, 7]
+    W = reshape(pe[1:30], 3, 10)
+    want = pe[31:33]' * vec(sum(W[:, tok]; dims = 2)) + pe[34]
+    @test mf.NNE(tok, pe)[1] ≈ want
+    @test ForwardDiff.gradient(v -> mf.NNE(tok, v)[1], pe)[31:33] ≈ vec(sum(W[:, tok]; dims = 2))
+    @test mf.NNE(reshape(tok, 4, 1), pe)[1] ≈ want
+    @test NoLimits._nl_fun_in_dim(NoLimits.get_params(fe).e) === nothing
+
+    # A (W, H, C) cell gets the batch dimension; (W, H, C, 1) keeps working.
+    img = reshape(collect(range(-1.0, 1.0; length = 18)), 3, 3, 2)
+    y4 = mf.NNC(reshape(img, 3, 3, 2, 1), pc)
+    @test mf.NNC(img, pc) ≈ y4
+    @test ForwardDiff.gradient(v -> mf.NNC(img, v)[1], pc) ≈ ForwardDiff.gradient(v -> mf.NNC(reshape(img, 3, 3, 2, 1), v)[1], pc)
+    @test_throws "(W, H, C)" mf.NNC(img[:, :, 1], pc)
 end
 
 @testset "FixedEffects logprior" begin

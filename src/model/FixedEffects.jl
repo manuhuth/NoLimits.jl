@@ -686,6 +686,9 @@ function _nn_model_fun(chain, p::NNParameters, ::Type{T}) where {T}
     return error("NN parameter $(p.name): no forward pass is defined for a chain of type $(typeof(chain)). A `Lux.Chain` needs `using Lux` and a `SimpleChains.SimpleChain` needs `using SimpleChains`; both are optional dependencies of NoLimits.")
 end
 
+# NoLimitsSimpleChainsExt returns `true` for a `SimpleChain`.
+_is_simplechain(chain) = false
+
 # SoftTree parameters are rebuilt positionally from the flat vector
 # (`softtree_params_from_flat`) instead of via the Optimisers.Restructure closure —
 # same Enzyme rationale as for NNParameters above. Layout equality with the

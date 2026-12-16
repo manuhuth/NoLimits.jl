@@ -1,6 +1,6 @@
 # Tutorials
 
-Fourteen end-to-end analyses, each one runnable from a clean Julia session. Every tutorial
+Sixteen end-to-end analyses, each one runnable from a clean Julia session. Every tutorial
 states the data, the model, and the estimator up front, then walks through fitting,
 diagnostics, and plots.
 
@@ -26,6 +26,8 @@ it fits one model with four estimators and shows what each one gives you.
 | --- | --- | --- |
 | [Neural Differential Equations](mixed-effects-nn-saem.md) | neural network inside the ODE right-hand side | `SAEM` |
 | [Soft-Tree Differential Equations](mixed-effects-softtree-saem.md) | soft decision tree inside the ODE right-hand side | `SAEM` |
+| [Text as Network Input](mixed-effects-text-embeddings-vem.md) | embedding layer on token ids, linear head on sentence embeddings, in the mean of a random effect | `VEM` with Enzyme |
+| [Images as Network Input](mixed-effects-image-cnn-vem.md) | convolutional network on one image per subject, in the mean of a random effect | `VEM` with Enzyme |
 
 ## Fixed-effects models
 

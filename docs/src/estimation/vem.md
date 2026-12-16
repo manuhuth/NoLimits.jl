@@ -108,6 +108,8 @@ ad = NoLimits.Optimization.AutoEnzyme(;
 res = fit_model(dm, NoLimits.VEM(; adtype = ad); rng = Random.Xoshiro(1))
 ```
 
+Which estimators offer reverse mode, and the compile time of a first Enzyme fit, are described in [Automatic differentiation for large networks](../model-building/universal-function-approximators.md#Automatic-differentiation-for-large-networks).
+
 ## Penalties and Weights
 
 The `penalty` and `extra_objective` keywords of [`fit_model`](@ref) work as for

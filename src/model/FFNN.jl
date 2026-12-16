@@ -202,6 +202,10 @@ function (net::FFNN)(x::AbstractVector, θ::AbstractVector)
     return _ffnn_last(net, T, θ, y, offset, s[n_layers - 1], s[n_layers], s[n_layers + 1])
 end
 
+# No batched call: a matrix or a scalar used to be a raw MethodError (#707).
+(net::FFNN)(x, ::AbstractVector) =
+    throw(ArgumentError("FFNN takes one input vector of length $(net.sizes[1]); got $(summary(x)). Pass a vector, e.g. NN([x], ζ) for a scalar or NN(vec(x), ζ) for an array."))
+
 # Plain floating-point evaluations of wide networks go through BLAS: from a hidden width
 # of 16 a BLAS matrix-vector product plus a separate (vectorizable) activation loop is as
 # fast as or faster than the fused scalar loop (one thread, 2026-11 measurements: width 32

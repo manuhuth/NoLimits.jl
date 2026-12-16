@@ -42,6 +42,18 @@ end
     res = fx_mle()                        # shared no-RE MLE fit
     @test res isa FitResult
     @test NoLimits.get_params(res; scale = :untransformed) isa ComponentArray
+    # #714: a 0×0 Hessian prototype keeps LBFGS from allocating two dense n×n matrices.
+    # The allocation bound runs on a bare problem: ForwardDiff's own cost is also O(n²).
+    @test size(res.result.solution.cache.f.hess_prototype) == (0, 0)
+    let n = 2000
+        optf = OptimizationFunction(
+            (z, p) -> sum(abs2, z); grad = (G, z, p) -> (G .= 2 .* z; nothing),
+            hess_prototype = NoLimits._hess_prototype(OptimizationOptimJL.LBFGS())
+        )
+        prob = OptimizationProblem(optf, fill(0.5, n))
+        Optimization.solve(prob, OptimizationOptimJL.LBFGS(); maxiters = 1)
+        @test @allocated(Optimization.solve(prob, OptimizationOptimJL.LBFGS(); maxiters = 1)) < n^2 * 8
+    end
 
     # #310: a finite but overflowing observation makes the objective constant, so the fit
     # returns the starting values; it must say so and name the individual.
@@ -1043,4 +1055,47 @@ end
     )
     @test res isa FitResult
     @test isfinite(get_objective(res))
+end
+
+@testset "Fused preconditioning merge matches the two-step merge (#716)" begin
+    θc = ComponentArray(a = 0.3, b = [0.1, -0.2, 0.5], σ = log(0.4))
+    axs, cvec, idx = getaxes(θc), collect(θc), [1, 2, 4, 5]
+    z = [0.123, -0.7, 1.0e-3, 3.3]
+    zd = NoLimits.ForwardDiff.Dual{Nothing}.(z, Ref(NoLimits.ForwardDiff.Partials((1.0, 0.5))))
+    for (θ0, s) in (([0.3, 0.1, 0.5, -0.9], [1.0, 2.5, 1.0, 1.0]), (zeros(4), ones(4))), zz in (z, zd)
+        two_step = NoLimits._merge_free_into_full(cvec, idx, θ0 .+ s .* zz, axs)
+        fused = NoLimits._merge_free_into_full(cvec, idx, θ0, s, zz, axs)
+        @test isequal(getdata(fused), getdata(two_step))
+        @test getaxes(fused) == axs
+    end
+end
+
+@testset "Reverse-mode hint above the parameter threshold (#716)" begin
+    dm = fx_nore_dm()
+    quick = (; optim_kwargs = (maxiters = 1,))
+    nhint(f) = count(
+        l -> occursin("forward-mode AD", string(l.message)),
+        first(Test.collect_test_logs(f; min_level = Base.CoreLogging.Info))
+    )
+    @test nhint(() -> fit_model(dm, NoLimits.MLE(; quick...))) == 0
+    thr = NoLimits._REVERSE_MODE_HINT_THRESHOLD[]
+    try
+        NoLimits._REVERSE_MODE_HINT_THRESHOLD[] = 0
+        @test_logs (:info, r"MLE fit with \d+ free parameters uses forward-mode AD.*AutoEnzyme") match_mode = :any fit_model(
+            dm, NoLimits.MLE(; quick...)
+        )
+        @test nhint(() -> fit_model(dm, NoLimits.MLE(; quick...))) == 1
+        @test nhint(() -> fit_model(dm, NoLimits.MLE(; adtype = Optimization.AutoFiniteDiff(), quick...))) == 0
+        ms = NoLimits.Multistart(dists = (; a = Normal(1.0, 0.2)), n_draws_requested = 3, n_draws_used = 3)
+        @test nhint(() -> fit_model(ms, dm, NoLimits.MLE(; quick...))) == 1
+        @test_logs (:info, r"Laplace has no reverse-mode option") NoLimits._hint_reverse_mode(
+            dm, NoLimits.Laplace(), NamedTuple()
+        )
+        # constants are not free parameters
+        n = length(NoLimits.get_θ0_transformed(NoLimits.get_fixed(NoLimits.get_model(dm))))
+        NoLimits._REVERSE_MODE_HINT_THRESHOLD[] = n - 1
+        @test_logs NoLimits._hint_reverse_mode(dm, NoLimits.MLE(), (; a = 1.0))
+    finally
+        NoLimits._REVERSE_MODE_HINT_THRESHOLD[] = thr
+    end
 end

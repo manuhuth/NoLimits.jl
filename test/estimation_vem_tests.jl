@@ -74,7 +74,7 @@ end
     # #408: the precompile workload runs without error and its outer-solve types match the
     # fit sites under default settings, so drift in defaults cannot silently void it.
     @test NoLimits._precompile_workload(; strict = true) === nothing
-    function pc_sol_types(m; hess_prototype = nothing)
+    function pc_sol_types(m; hess_prototype = NoLimits._hess_prototype(m.optimizer))
         optf = NoLimits._pc_erased_optf(m.adtype; hess_prototype)
         z0 = [1.0, -1.0]
         probs = (
@@ -95,9 +95,9 @@ end
     mv = NoLimits.VEM()
     @test size(get_result(rv).solution.cache.f.hess_prototype) == (0, 0)
     @test typeof(get_result(rv).solution) in
-        pc_sol_types(mv; hess_prototype = NoLimits._vem_hess_prototype(mv.optimizer))
-    @test !(typeof(get_result(rv).solution) in pc_sol_types(mv))
-    @test NoLimits._vem_hess_prototype(OptimizationOptimJL.Newton()) === nothing
+        pc_sol_types(mv; hess_prototype = NoLimits._hess_prototype(mv.optimizer))
+    @test !(typeof(get_result(rv).solution) in pc_sol_types(mv; hess_prototype = nothing))
+    @test NoLimits._hess_prototype(OptimizationOptimJL.Newton()) === nothing
     # SAEM/MCEM M-step: same erased OptimizationFunction, and the default optimizer takes
     # the preconditioned branch of `_saem_mstep_optimizer`.
     curv = NoLimits._SAEMMStepCurvature(
@@ -105,8 +105,9 @@ end
     )
     for M in (NoLimits.SAEM, NoLimits.MCEM)
         m = M()
-        @test typeof(NoLimits._saem_mstep_optf((z, p) -> 0.0, m.adtype, 2)) ==
-            typeof(NoLimits._pc_erased_optf(m.adtype))
+        hp = NoLimits._hess_prototype(m.optimizer)
+        @test typeof(NoLimits._saem_mstep_optf((z, p) -> 0.0, m.adtype, 2; hess_prototype = hp)) ==
+            typeof(NoLimits._pc_erased_optf(m.adtype; hess_prototype = hp))
         @test typeof(NoLimits._saem_mstep_optimizer(m.optimizer, curv, [1.0, 1.0])) !=
             typeof(m.optimizer)
     end

@@ -603,7 +603,10 @@ function _build_ebe_eta(dm::DataModel, θu::ComponentArray, ll_cache; maxiters::
         end
         try
             prob = OptimizationProblem(
-                OptimizationFunction(neg_logf, Optimization.AutoForwardDiff()),
+                OptimizationFunction(
+                    neg_logf, Optimization.AutoForwardDiff();
+                    hess_prototype = _hess_prototype(optimizer)
+                ),
                 η0_flat
             )
             sol = solve(prob, optimizer; maxiters = maxiters)
@@ -871,6 +874,7 @@ function fit_model(ms::Multistart, dm::DataModel, method::FittingMethod, args...
     )
     _check_enzyme_param_times(dm, _base_method(method))
     constants = get(kw_nt, :constants, NamedTuple())
+    _hint_reverse_mode(dm, method, constants)
     ms_rng = something(ms.rng, _default_rng())
     all_starts = _multistart_initials(dm, ms, ms_rng; constants = constants)
     n_req = length(all_starts)
@@ -936,7 +940,7 @@ function fit_model(ms::Multistart, dm::DataModel, method::FittingMethod, args...
         try
             local_kwargs = merge(kw_nt, (rng = rngs[i],))
             results[i] = fit_model(
-                dm, method, args...; theta_0_untransformed = starts[i], local_kwargs...
+                dm, method, args...; theta_0_untransformed = starts[i], _ad_hint = false, local_kwargs...
             )
             by_laplace && (laplace_lls[i] = _multistart_laplace_ll(dm, results[i]))
         catch err

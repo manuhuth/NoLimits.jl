@@ -1961,11 +1961,12 @@ function _laplace_solve_batch!(
     if SciMLBase.requireshessian(optimizer_use) && !(adtype isa DI.SecondOrder)
         adtype = DI.SecondOrder(adtype, adtype)
     end
+    hp = _hess_prototype(optimizer_use)
     opt_entry = ad_cache.optf[bi]
-    if opt_entry === nothing || opt_entry[1] != typeof(adtype)
+    if opt_entry === nothing || opt_entry[1] != (typeof(adtype), typeof(hp))
         f = _LaplaceLogfBatchParam(dm, batch_info, const_cache, cache)
-        optf = OptimizationFunction(f, adtype)
-        opt_entry = (typeof(adtype), optf)
+        optf = OptimizationFunction(f, adtype; hess_prototype = hp)
+        opt_entry = ((typeof(adtype), typeof(hp)), optf)
         ad_cache.optf[bi] = opt_entry
     end
     optf = opt_entry[2]
@@ -4826,7 +4827,8 @@ function _fit_laplace_family(
                 # `obj_only` so the line search backtracks instead of giving up.
                 return isfinite(obj) ? obj : _infeasible(typeof(obj))
             end
-        )
+        ),
+        hess_prototype = _hess_prototype(method.optimizer)
     )
     lb, ub, use_bounds, θ0_init = _resolve_optim_bounds(
         fe, free_names, θ0_free_t, method.optimizer, method.lb, method.ub, constants;

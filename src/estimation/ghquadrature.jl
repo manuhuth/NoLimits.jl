@@ -1293,7 +1293,7 @@ function _fit_model_scalar(
     end
 
     # ── Bounds ───────────────────────────────────────────────────────────────
-    optf = OptimizationFunction(obj, method.adtype)
+    optf = OptimizationFunction(obj, method.adtype; hess_prototype = _hess_prototype(method.optimizer))
     lb, ub, use_bounds, θ0_init = _resolve_optim_bounds(
         fe, free_names, θ0_free_t, method.optimizer, method.lb, method.ub, constants;
         ignore_model_bounds = method.ignore_model_bounds, method_label = "GHQuadrature"

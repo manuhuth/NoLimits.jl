@@ -88,11 +88,24 @@ _nn_take(::Type{T}, θ, i::Int) where {T} = convert(T, θ[i])
 _nn_take(::Type{T}, θ, plan::NamedTuple) where {T} = map(l -> _nn_take(T, θ, l), plan)
 
 # Vector inputs go in as one column: Lux's reshape(x, :, 1) would alias them, and BatchNorm
-# needs a batch dimension.
-_nn_input(::Type{T}, x::AbstractVector) where {T} = copyto!(Matrix{T}(undef, length(x), 1), x)
-_nn_input(::Type{T}, x) where {T} = _to_type(T, x)
-_nn_output(::AbstractVector, y::AbstractMatrix) = y[:, 1]
-_nn_output(x, y) = y
+# needs a batch dimension. `l` is the first layer: token ids reach an Embedding
+# unconverted, and a conv input without the trailing batch dimension gets it (#707).
+_nn_input(::Type{T}, x::AbstractVector, l) where {T} = copyto!(Matrix{T}(undef, length(x), 1), x)
+_nn_input(::Type{T}, x, l) where {T} = _to_type(T, x)
+_nn_input(::Type, x::AbstractArray{<:Integer}, ::Lux.Embedding) = x
+_nn_input(::Type, x::AbstractVector{<:Integer}, ::Lux.Embedding) = x
+_nn_input(::Type{T}, x::AbstractArray, l::Lux.Conv) where {T} = _nn_conv_input(T, x, l)
+_nn_input(::Type{T}, x::AbstractVector, l::Lux.Conv) where {T} = _nn_conv_input(T, x, l)
+function _nn_conv_input(::Type{T}, x, l) where {T}
+    N = length(l.kernel_size) + 2
+    ndims(x) == N && return _to_type(T, x)
+    ndims(x) == N - 1 && return reshape(_to_type(T, x), size(x)..., 1)
+    throw(DimensionMismatch("The first Conv layer takes an input of rank $(N - 1) (spatial dimensions..., channels), e.g. (W, H, C) for a 2-D convolution, or of rank $(N) with a trailing batch dimension of 1; got size $(size(x))."))
+end
+_nn_first_layer(chain::Lux.Chain) = isempty(chain.layers) ? nothing : first(chain.layers)
+_nn_output(::AbstractVector, y::AbstractMatrix, l) = y[:, 1]
+_nn_output(::AbstractVector{<:Integer}, y::AbstractMatrix, ::Lux.Embedding) = y
+_nn_output(x, y, l) = y
 
 struct _LuxModelFun{T, C, S, A, P}
     chain::C
@@ -120,7 +133,8 @@ end
 
 function _lux_forward(f::_LuxModelFun{T}, x, θ, ::Type{T}) where {T}
     ps = _nn_take(T, _nn_flat(θ), f.plan)
-    return _nn_output(x, first(Lux.apply(f.chain, _nn_input(T, x), ps, f.st)))
+    l = _nn_first_layer(f.chain)
+    return _nn_output(x, first(Lux.apply(f.chain, _nn_input(T, x, l), ps, f.st)), l)
 end
 
 # Mixed element types (Float64 weights with dual inputs, e.g. the inner random-effect
@@ -129,7 +143,8 @@ end
 # call per observation row) was ~64% of the network time of a Lux latent-variable model
 # (hard suite N03). Only the (small) input is converted.
 function _lux_forward(f::_LuxModelFun, x, θ, ::Type{TT}) where {TT}
-    return _nn_output(x, first(Lux.apply(f.chain, _nn_input(TT, x), ComponentArray(θ, f.axes), f.st)))
+    l = _nn_first_layer(f.chain)
+    return _nn_output(x, first(Lux.apply(f.chain, _nn_input(TT, x, l), ComponentArray(θ, f.axes), f.st)), l)
 end
 
 end

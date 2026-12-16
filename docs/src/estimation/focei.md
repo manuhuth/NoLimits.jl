@@ -59,6 +59,11 @@ The supported families are:
 `Normal`, `LogNormal`, `Laplace`, `Cauchy`, `Exponential`, `Poisson`, `Bernoulli`,
 `Binomial`, `Geometric`, `Gamma`, `Beta`, and `MvNormal`.
 
+An `MvNormal` outcome with isotropic (`MvNormal(μ, σ)`) or diagonal (`MvNormal(μ, Diagonal(s))`)
+covariance costs O(k) per observation of dimension k. For a dense covariance the expected
+information grows like k⁴; it is accepted up to dimension 32, and above that `fit_model` raises
+an error that points to Laplace.
+
 !!! warning "Unsupported outcome models"
     Hidden Markov / Markov outcome models and any distribution without a registered Fisher
     information are **not** supported by FOCEI. Use the [Laplace](laplace.md) approximation

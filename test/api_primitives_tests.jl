@@ -850,6 +850,16 @@ end
                 serialization = ser, scale = :transformed
             )
             @test maximum(abs, gmc) < 1.0e-4
+
+            # #716: MLE/MAP differentiate with the method's `adtype` (finite differences here)
+            for (mm, d, θx) in ((NoLimits.MLE, dmn, θn), (NoLimits.MAP, dmp, θp))
+                vd, gd = og(mm(), d, θx; serialization = ser)
+                vf, gf = og(mm(; adtype = Optimization.AutoFiniteDiff()), d, θx; serialization = ser)
+                @test vf == vd
+                @test getaxes(gf) == getaxes(gd)
+                @test collect(gf) ≈ collect(gd) rtol = 1.0e-5
+                @test collect(gf) != collect(gd)
+            end
         end
 
         # sampling-based methods have no deterministic θ-objective, and the scale is checked

@@ -38,7 +38,8 @@ The duplicate count `n_duplicate_id_time_obs` counts, per outcome, the observati
 (ID, time) repeats an earlier observation of the same outcome, as the duplicate-time
 warning of `DataModel` does; long-format rows of different outcomes at one time are not
 duplicates. The random-effect levels (`n_levels`, `rows_per_level`) are the levels the
-DataModel's individuals use.
+DataModel's individuals use. A vector-valued outcome gets one statistics row per component,
+or a single pooled row over all components when it has more than 10.
 """
 struct DataModelSummary
     model_type::Symbol
@@ -104,6 +105,9 @@ function _descriptive_stats(values)
     )
 end
 
+# Vector outcomes with more components get one pooled row instead of one per component.
+const _OUTCOME_COMPONENT_ROWS_MAX = 10
+
 # One stats row per outcome, or per component for a vector-valued outcome (whose entries
 # `_descriptive_stats` would otherwise drop, reporting n = 0). `n_observed`/`n_missing`
 # always count observation ROWS, and `unit` says how to read the statistics (#237).
@@ -114,6 +118,14 @@ function _outcome_stat_rows(name::Symbol, vals)
     if !isempty(present) && all(v -> v isa AbstractVector, present)
         k = length(first(present))
         if all(v -> length(v) == k, present)
+            k > _OUTCOME_COMPONENT_ROWS_MAX && return NamedTuple[
+                (;
+                    name = Symbol(name, "[1:", k, "]"),
+                    stats = _descriptive_stats(Iterators.flatten(present)),
+                    n_observed = n_observed, n_missing = n_missing,
+                    unit = :pooled_components,
+                ),
+            ]
             return NamedTuple[
                 (;
                         name = Symbol(name, "[", j, "]"),

@@ -35,6 +35,7 @@ Note the following macro-level conventions:
 - For scalar constructors (`Covariate`, `ConstantCovariate`, `DynamicCovariate`), the left-hand side name determines the DataFrame column that will be read. Passing an explicit column name to these constructors is not supported.
 - For vector constructors, the column names are specified in the first positional argument.
 - `Covariate` and `CovariateVector` accept no keyword arguments.
+- A long vector such as an embedding can be stored as one vector per cell of a single `Covariate` or `ConstantCovariate` column instead of one column per entry of a `CovariateVector` or `ConstantCovariateVector`; see [Images, embeddings and token sequences as network inputs](universal-function-approximators.md#Images,-embeddings-and-token-sequences-as-network-inputs).
 
 ## Supported Interpolation Types
 

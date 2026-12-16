@@ -636,9 +636,10 @@ the fixed-effects `ComponentArray`.
 
 # Arguments
 - `chain`: the neural-network architecture, either a `Lux.Chain` or a
-  `SimpleChains.SimpleChain`. The `SimpleChain` backend gives much lower allocation and
-  faster forward passes for small CPU MLPs, and works with every ForwardDiff-based fitting
-  method (MLE/MAP/Laplace/FOCEI/SAEM/MCEM/…). SimpleChains' own nested-`Dual` support stops
+  `SimpleChains.SimpleChain`. The `SimpleChain` backend is written for small CPU MLPs; its
+  `Float64` forward pass does not allocate. It works with every ForwardDiff-based fitting
+  method (MLE/MAP/Laplace/FOCEI/SAEM/MCEM/…), but not with `adtype = AutoEnzyme()`, which
+  `fit_model` rejects for a `SimpleChain`. SimpleChains' own nested-`Dual` support stops
   short of the depth a Laplace or FOCEI marginal gradient reaches under an implicit ODE
   solver, so deeper element types are evaluated through an equivalent plain-Julia pass over
   the same flat parameters; that covers `TurboDense` and `Activation` chains, and any other

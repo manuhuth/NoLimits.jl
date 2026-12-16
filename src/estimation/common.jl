@@ -204,6 +204,10 @@ end
 
 export StandardOptimizationResult
 
+# OptimizationOptimJL allocates two dense n×n Hessians for unbounded Optim solves unless the
+# OptimizationFunction has a prototype (#714). Optimizers that need no Hessian never touch it.
+_hess_prototype(opt) = SciMLBase.requireshessian(opt) ? nothing : Matrix{Float64}(undef, 0, 0)
+
 # Multistart counts are validated in the inner constructors so every construction path
 # (public kwargs, SAEM, MCEM, ...) is covered rather than only the documented one.
 function _check_ebe_multistart(what::String, n, k, max_rounds)
@@ -946,6 +950,22 @@ function merge_free_parameters(
     return ComponentArray(full, axs_full)
 end
 const _merge_free_into_full = merge_free_parameters
+
+# `merge_free_parameters` of `θ0_pc .+ s_pc .* z` (`_precondition_maps`) without the separate
+# copy of the free vector: one fewer dual copy of θ per ForwardDiff chunk pass (#716).
+function _merge_free_into_full(
+        θ_const_t_vec::Vector, free_idx::Vector{Int}, θ0_pc, s_pc, z, axs_full
+    )
+    T = promote_type(eltype(θ0_pc), eltype(s_pc), eltype(z))
+    full = Vector{T}(undef, length(θ_const_t_vec))
+    @inbounds for i in eachindex(full)
+        full[i] = θ_const_t_vec[i]
+    end
+    @inbounds for k in eachindex(free_idx)
+        full[free_idx[k]] = θ0_pc[k] + s_pc[k] * z[k]
+    end
+    return ComponentArray(full, axs_full)
+end
 
 # Every key in `constants` must name a declared fixed effect.
 function _validate_constant_names(fixed_set, constants::NamedTuple)
@@ -4357,6 +4377,7 @@ function fit_model(
         store_data_model::Bool = true,
         pooled_init = false,
         fit_options_pooled_init::Union{NamedTuple, AbstractDict} = NamedTuple(),
+        _ad_hint::Bool = true,   # false for the per-start fits of `Multistart`
         kwargs...
     )
     _reset_numeric_warnings!()
@@ -4384,6 +4405,8 @@ function fit_model(
         error("re_0 is supported only by SAEM and MCEM; got $(nameof(typeof(method))).")
     _check_fit_kwargs(dm, method, args, kwargs)
     _check_enzyme_param_times(dm, _base_method(method))
+    _check_enzyme_simplechains(dm, _base_method(method))
+    _ad_hint && _hint_reverse_mode(dm, method, get(kwargs, :constants, NamedTuple()))
     _check_serialization(get(kwargs, :serialization, EnsembleThreads()))
     _warn_small_weights(dm)
     _warn_degenerate_soft_trees(dm, get(kwargs, :theta_0_untransformed, nothing))
@@ -4408,6 +4431,27 @@ function fit_model(
     end
 end
 
+# SimpleChains' `@turbo` kernels are not Enzyme-differentiable (#710); fail here instead of
+# with an Enzyme compiler error.
+function _check_enzyme_simplechains(dm::DataModel, method)
+    prop(x, n) = hasproperty(x, n) ? getproperty(x, n) : nothing
+    adtypes = (
+        prop(method, :adtype), prop(prop(method, :inner), :adtype), prop(prop(method, :ebe), :adtype),
+        prop(prop(method, :saem), :ebe_adtype), prop(prop(method, :sampler), :adtype),
+    )
+    any(ad -> ad isa Optimization.AutoEnzyme, adtypes) || return nothing
+    params = get_params(get_model(dm).fixed.fixed)
+    names = [n for n in keys(params) if (p = getfield(params, n); p isa NNParameters && _is_simplechain(p.chain))]
+    isempty(names) && return nothing
+    throw(
+        ArgumentError(
+            "adtype = AutoEnzyme() cannot differentiate the SimpleChains network(s) " *
+                "$(join(string.(names), ", ")). Build them with FFNNParameters or a Lux.Chain, " *
+                "or use AutoForwardDiff() (the default)."
+        )
+    )
+end
+
 # Enzyme's reverse rule of the ODE solve drops the cotangent of the interpolation stages,
 # so a state read at a parameter-dependent time (`x(t - τ)`) gets a biased gradient unless
 # the solve stops there (#568). The plain numerical path and a whole closed form handle it
@@ -4429,6 +4473,31 @@ function _check_enzyme_param_times(dm::DataModel, method)
         _check_enzyme_reverse_param_times(dm, prop(prop(x, :sampler), :adtype); any_mode = false)
     end
     method isa VI && _check_enzyme_reverse_param_times(dm, get(method.turing_kwargs, :adtype, nothing); any_mode = false)
+    return nothing
+end
+
+# Forward-mode gradient cost grows with the square of the free-parameter count. Above this
+# count a fit with the default adtype names the reverse-mode option once (#716). A `Ref` so
+# tests can lower it.
+const _REVERSE_MODE_HINT_THRESHOLD = Ref(1000)
+
+# "Default" means an `AutoForwardDiff()` adtype: the methods store only the value, so an
+# explicitly passed `AutoForwardDiff()` cannot be told apart and also gets the message.
+function _hint_reverse_mode(dm::DataModel, method, constants)
+    m = _base_method(method)
+    m isa Union{MLE, MAP, Pooled, PooledMap, VEM, MCEM, Laplace, FOCEI, SAEM, GHQuadrature} || return nothing
+    m.adtype isa Optimization.AutoForwardDiff || return nothing
+    θt = get_θ0_transformed(get_fixed(get_model(dm)))
+    cn = keys(_as_namedtuple(constants))
+    n = length(θt) - sum((length(getproperty(θt, k)) for k in cn if hasproperty(θt, k)); init = 0)
+    n > _REVERSE_MODE_HINT_THRESHOLD[] || return nothing
+    name = nameof(typeof(m))
+    head = "$(name) fit with $(n) free parameters uses forward-mode AD (adtype = AutoForwardDiff(), the default), whose gradient cost grows with the square of the parameter count."
+    if m isa Union{MLE, MAP, Pooled, PooledMap, VEM, MCEM}
+        @info head * " Reverse mode is usually much faster here: load Enzyme (`using Enzyme`) and pass `adtype = Optimization.AutoEnzyme()` to $(name)."
+    else
+        @info head * " $(name) has no reverse-mode option; MLE, MAP, Pooled, PooledMap, VEM and MCEM accept `adtype = Optimization.AutoEnzyme()`."
+    end
     return nothing
 end
 
@@ -4517,7 +4586,7 @@ end
 # forces dynamic dispatch at each `calculate_formulas_obs` call site (and breaks
 # Enzyme reverse mode). Going through the NamedTuple structure keeps row types concrete.
 @inline _vary_value_at(v::AbstractVector, idx::Int) = v[idx]
-@inline _vary_value_at(v::NamedTuple, idx::Int) = _covariate_vector(map(x -> x[idx], v))
+@inline _vary_value_at(v::NamedTuple, idx::Int) = _covariate_vector_at(v, idx)
 
 @inline function _vary_row(vary::NamedTuple, dyn::NamedTuple, t_obs, idx::Int)
     t_val = hasproperty(vary, :t) ? vary.t[idx] : t_obs[idx]
@@ -6758,11 +6827,17 @@ function build_likelihood_cache(
     nthreads <= 1 && return _build_ll_cache_single(
         dm; ode_args = ode_args, ode_kwargs = ode_kwargs, force_saveat = force_saveat
     )
+    c1 = _build_ll_cache_single(
+        dm; ode_args = ode_args, ode_kwargs = ode_kwargs, force_saveat = force_saveat
+    )
+    # Covariate rows are read-only; only dynamic-covariate interpolants need a copy per thread (#712).
+    no_dyn = all(ind -> isempty(get_dyn(get_series(ind))), get_individuals(dm))
+    shared = no_dyn ? c1.vary_cache : nothing
     return [
-        _build_ll_cache_single(
+        k == 1 ? c1 : _build_ll_cache_single(
                 dm; ode_args = ode_args, ode_kwargs = ode_kwargs,
-                force_saveat = force_saveat
-            ) for _ in 1:nthreads
+                force_saveat = force_saveat, vary_cache = shared
+            ) for k in 1:nthreads
     ]
 end
 const build_ll_cache = build_likelihood_cache
@@ -6771,7 +6846,8 @@ function _build_ll_cache_single(
         dm::DataModel;
         ode_args::Tuple = (),
         ode_kwargs::NamedTuple = NamedTuple(),
-        force_saveat::Bool = false
+        force_saveat::Bool = false,
+        vary_cache = nothing
     )
     solver_cfg = get_solver_config(get_model(dm))
     alg = _resolve_ode_alg(solver_cfg.alg)
@@ -6780,7 +6856,7 @@ function _build_ll_cache_single(
     if prob_templates !== nothing
         fill!(prob_templates, nothing)
     end
-    vary_cache = _build_vary_cache(dm)
+    vary_cache = vary_cache === nothing ? _build_vary_cache(dm) : vary_cache
     saveat_cache = _build_fit_saveat_cache(dm, force_saveat)
     dense_tstops = nothing
     if prob_templates !== nothing && saveat_cache === nothing

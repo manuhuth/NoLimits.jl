@@ -307,7 +307,7 @@ end
 # The numeric M-step's OptimizationFunction: the value-and-gradient form above for
 # ForwardDiff with a single-chunk gradient (n <= 12, ForwardDiff's default chunk limit),
 # else the plain objective differentiated by `adtype`.
-function _saem_mstep_optf(obj::F, adtype, n::Int) where {F}
+function _saem_mstep_optf(obj::F, adtype, n::Int; hess_prototype = nothing) where {F}
     if adtype isa Optimization.AutoForwardDiff && 1 <= n <= 12
         fgc = _SAEMFGCache(n)
         # Erased wrappers (#408): `obj` captures the DataModel. The dual pass inside
@@ -315,10 +315,11 @@ function _saem_mstep_optf(obj::F, adtype, n::Int) where {F}
         return OptimizationFunction(
             _ErasedObjective((z, p) -> _saem_fg_value(fgc, obj, z, p)), adtype;
             grad = _ErasedGradient((G, z, p) -> (_saem_fg_grad!(fgc, obj, G, z, p); nothing)),
-            fg = _ErasedValueGradient((G, z, p) -> _saem_fg_grad!(fgc, obj, G, z, p))
+            fg = _ErasedValueGradient((G, z, p) -> _saem_fg_grad!(fgc, obj, G, z, p)),
+            hess_prototype
         )
     end
-    return _mstep_plain_optf(obj, adtype)
+    return _mstep_plain_optf(obj, adtype; hess_prototype)
 end
 
 # Float64 return asserted for backends that differentiate the Float64 primal call (Enzyme
@@ -329,10 +330,11 @@ end
 (o::_MStepTypedObjective)(z::AbstractVector{Float64}, p) = o.f(z, p)::Float64
 (o::_MStepTypedObjective)(z, p) = o.f(z, p)
 
-_mstep_plain_optf(obj, adtype::Optimization.AutoForwardDiff) = OptimizationFunction(obj, adtype)
-function _mstep_plain_optf(obj, adtype)
+_mstep_plain_optf(obj, adtype::Optimization.AutoForwardDiff; hess_prototype = nothing) =
+    OptimizationFunction(obj, adtype; hess_prototype)
+function _mstep_plain_optf(obj, adtype; hess_prototype = nothing)
     _require_enzyme_backend(adtype)
-    return OptimizationFunction(_MStepTypedObjective(obj), adtype)
+    return OptimizationFunction(_MStepTypedObjective(obj), adtype; hess_prototype)
 end
 
 # The M-step objectives cache their last Float64 value. Only safe where a Float64 call is
@@ -5451,7 +5453,7 @@ function _saem_builtin_mean_updates(
         return obj
     end
 
-    optf = OptimizationFunction(obj_only, adtype)
+    optf = OptimizationFunction(obj_only, adtype; hess_prototype = _hess_prototype(optimizer))
     lb, ub, use_bounds, θ0_init = _resolve_optim_bounds(
         get_fixed(get_model(dm)), mean_names, collect(θt_mean), optimizer,
         user_lb, user_ub, NamedTuple(); allow_bbo = false, method_label = "SAEM"
@@ -6410,7 +6412,9 @@ function _fit_model(
                         fe, q2_free_now, collect(θt_q2), method.optimizer, user_lb,
                         user_ub, NamedTuple(); allow_bbo = false, method_label = "SAEM"
                     )
-                    optf_q2 = _mstep_plain_optf(obj_q2, method.adtype)
+                    optf_q2 = _mstep_plain_optf(
+                        obj_q2, method.adtype; hess_prototype = _hess_prototype(method.optimizer)
+                    )
                     z0_q2 = _z_from_q2(θ0_q2)
                     prob_q2 = use_bounds_q2 ?
                         OptimizationProblem(
@@ -6554,7 +6558,10 @@ function _fit_model(
                     return obj
                 end
 
-                optf = _saem_mstep_optf(obj_only, method.adtype, length(θt_free))
+                optf = _saem_mstep_optf(
+                    obj_only, method.adtype, length(θt_free);
+                    hess_prototype = _hess_prototype(method.optimizer)
+                )
                 lb, ub, use_bounds, θ0_init = _resolve_optim_bounds(
                     fe, free_names_iter, collect(θt_free), method.optimizer,
                     user_lb, user_ub, constants; method_label = "SAEM"

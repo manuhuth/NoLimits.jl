@@ -1,0 +1,1 @@
+(first_fit = 188.0, second_fit = 59.7)

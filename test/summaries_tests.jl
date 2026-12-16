@@ -261,6 +261,18 @@ end
     @test occursin("Per-random-effect summary", txt)
 end
 
+@testset "DataModelSummary pools long vector outcomes into one row (#711)" begin
+    small = NoLimits._outcome_stat_rows(:y, [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]])
+    @test [r.name for r in small] == [Symbol("y[1]"), Symbol("y[2]"), Symbol("y[3]")]
+    @test all(r -> r.unit == :component, small)
+    big = NoLimits._outcome_stat_rows(:img, [collect(1.0:20.0), collect(21.0:40.0), missing])
+    @test length(big) == 1
+    r = only(big)
+    @test r.name == Symbol("img[1:20]") && r.unit == :pooled_components
+    @test r.n_observed == 2 && r.n_missing == 1
+    @test r.stats.n == 40 && r.stats.mean == 20.5 && r.stats.max == 40.0
+end
+
 @testset "DataModelSummary counts levels and duplicates as the DataModel does (#536)" begin
     model = @Model begin
         @fixedEffects begin

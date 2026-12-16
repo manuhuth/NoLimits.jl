@@ -343,16 +343,20 @@ end
 # Multivariate outcomes/covariates store a container per cell, so the scan recurses;
 # a nested NaN otherwise only surfaces as an `Inf` objective mid-fit (#249).
 _nonfinite(x) = x isa Real ? !isfinite(x) : x isa AbstractArray ? any(_nonfinite, x) : false
+# Array cells shared between rows are scanned once (#713).
+_nonfinite_once(x, seen) = x isa AbstractArray ? (x in seen ? false : (push!(seen, x); _nonfinite(x))) : _nonfinite(x)
 
 function _check_finite(col, name::Symbol)
-    bad = findfirst(_nonfinite, col)
+    seen = Base.IdSet{Any}()
+    bad = findfirst(x -> _nonfinite_once(x, seen), col)
     bad === nothing && return nothing
     error("Column $(name) contains the non-finite value $(col[bad]) in row $(bad). Remove or replace non-finite values before constructing DataModel.")
 end
 
 # Same check restricted to `rows`, reporting the row number of the frame.
 function _check_finite(col, name::Symbol, rows::AbstractVector{<:Integer})
-    bad = findfirst(r -> _nonfinite(col[r]), rows)
+    seen = Base.IdSet{Any}()
+    bad = findfirst(r -> _nonfinite_once(col[r], seen), rows)
     bad === nothing && return nothing
     r = rows[bad]
     error("Column $(name) contains the non-finite value $(col[r]) in row $(r). Remove or replace non-finite values before constructing DataModel.")
@@ -569,6 +573,42 @@ function _validate_schema(model, df, config::DataModelConfig)
             error("Missing observation columns $(missing_cols) required by @formulas. Add them to the data.")
     end
     _validate_covariates_missing(model, df, config)
+    _validate_model_fun_cov_inputs(model, df)
+    return nothing
+end
+
+# `NN(x, ζ)` with a covariate `x`: the static check cannot see the cell shape, so the
+# cells are checked against the network's input length here (#707).
+function _validate_model_fun_cov_inputs(model, df)
+    params = get_params(model.fixed.fixed)
+    by_fun = Dict{Symbol, Any}()
+    for name in keys(params)
+        p = getproperty(params, name)
+        hasproperty(p, :function_name) && (by_fun[p.function_name] = p)
+    end
+    isempty(by_fun) && return nothing
+    covs = model.covariates.covariates.params
+    ir = get_formulas_ir(model.formulas.formulas)
+    exprs = Any[ir.det_exprs..., ir.obs_exprs..., values(get_re_dist_exprs(model.random.random))...]
+    model.de.de === nothing || append!(exprs, get_de_lines(model.de.de))
+    model.de.prede === nothing || append!(exprs, get_prede_lines(model.de.prede))
+    calls = Tuple{Symbol, Any, Union{Nothing, Int}}[]
+    foreach(ex -> _nl_collect_fun_calls!(calls, ex, Set(keys(by_fun))), exprs)
+    for (fun, arg, _) in calls
+        (arg isa Symbol && hasproperty(covs, arg)) || continue
+        c = getproperty(covs, arg)
+        (c isa Covariate || c isa ConstantCovariate) || continue
+        p = by_fun[fun]
+        want = _nl_fun_in_dim(p)
+        (want === nothing || p isa SplineParameters) && continue
+        for v in _get_col(df, c.column)
+            ismissing(v) && continue
+            v isa Number &&
+                error("$(fun) (parameter $(p.name)) expects a length-$(want) input vector; covariate `$(arg)` holds scalars. Write $(fun)([$(want == 1 ? string(arg) : "a, b, ...")], $(p.name)).")
+            v isa AbstractVector && length(v) != want &&
+                error("$(fun) (parameter $(p.name)) expects a length-$(want) input vector; covariate `$(arg)` holds cells of length $(length(v)).")
+        end
+    end
     return nothing
 end
 
@@ -796,7 +836,7 @@ function _check_constant_within_group(
             ref = get(refs, g, 0)
             if ref == 0
                 refs[g] = i
-            elseif !same(col[i], col[ref])
+            elseif !(col[i] === col[ref] || same(col[i], col[ref]))
                 msgs = get!(bad, g, String[])
                 any(startswith(m, "$(c):") for m in msgs) ||
                     push!(msgs, "$(c): $(repr(col[ref])) (row $(ref)) vs $(repr(col[i])) (row $(i))")
@@ -1152,12 +1192,34 @@ end
 # field access still works and vector arithmetic is undefined for them anyway. The branch
 # is decided at compile time from the NamedTuple type, so the hot per-row path stays
 # type-stable.
-@generated function _covariate_vector(nt::NamedTuple)
-    fts = fieldtypes(nt.parameters[2])
+@generated function _covariate_vector(nt::NamedTuple{names, types}) where {names, types}
+    fts = fieldtypes(types)
     if !isempty(fts) && all(ft -> ft <: Real, fts)
-        return :(ComponentArray(nt))
+        # Axis fixed at compile time: `ComponentArray(nt)` rebuilds it per call (#712).
+        T = promote_type(fts...)
+        ax = Axis{NamedTuple{names}(ntuple(identity, length(names)))}()
+        return :(ComponentArray(collect($T, Tuple(nt)), $ax))
     else
         return :(nt)
+    end
+end
+
+# Row `idx` of a covariate vector stored as columns. Same-eltype columns fill the vector
+# directly, skipping the per-row NamedTuple that is slow for wide vectors (#712).
+_covariate_vector_at(cols::NamedTuple, idx::Int) = _covariate_vector(map(x -> x[idx], cols))
+# Not inlined: inlined, the runtime `getfield` boxes `cols` once per column.
+@generated function _covariate_vector_at(
+        cols::NamedTuple{names, <:Tuple{AbstractVector{T}, Vararg{AbstractVector{T}}}}, idx::Int
+    ) where {names, T <: Real}
+    N = length(names)
+    ax = Axis{NamedTuple{names}(ntuple(identity, N))}()
+    return quote
+        $(Expr(:meta, :noinline))
+        out = Vector{$T}(undef, $N)
+        for i in 1:$N
+            out[i] = getfield(cols, i)[idx]
+        end
+        ComponentArray(out, $ax)
     end
 end
 

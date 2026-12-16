@@ -26,6 +26,32 @@
   `em_centering_sums` the additive per-site sums at given draws, `em_centering_step` the
   shifts and the shifted parameters on the coordinator, and `em_center!` applies the shifts
   to the draws and the `mcem_e_step` state of a site. The pooled fits are unchanged.
+- Network inputs (#707): a `Covariate` or `ConstantCovariate` cell may hold an array that is
+  passed to a network as `NN(x, ζ)`; `DataModel` checks vector cells against the network's
+  input length. Integer token ids reach a Lux `Embedding` first layer unconverted, a Lux
+  `Conv` first layer gets a missing trailing batch dimension added (other ranks raise a
+  `DimensionMismatch` naming the layout), and `FFNNParameters` called with a matrix raises an
+  `ArgumentError` pointing to `vec`.
+- `fit_model` raises an `ArgumentError` for `adtype = AutoEnzyme()` with a SimpleChains
+  network, and SimpleChains calls no longer copy their input and weights (#710).
+- Vector outcomes (#711): `get_residuals` gives component residuals for a
+  `product_distribution` of univariate distributions, and `summarize(dm)` pools a vector
+  outcome with more than 10 components into one row.
+- `FOCEI` handles isotropic and diagonal `MvNormal` outcomes in O(k) per observation and
+  raises an error naming Laplace for a dense-covariance `MvNormal` above dimension 32 (#718).
+- A wide row-varying `CovariateVector` no longer builds a NamedTuple per row (#712).
+- With the default `adtype` and more than 1000 free parameters, `fit_model` prints one
+  `@info` naming the reverse-mode option; `objective_and_gradient` for `MLE` and `MAP` uses
+  the method's `adtype` (#716).
+
+### Documentation
+
+- The function-approximator page has sections on arrays (embeddings, token sequences,
+  images) as network inputs and on reverse-mode AD for large networks (#707, #716). The
+  SimpleChains tip is corrected (#710), the `CovariateVector` docs point to vector-valued
+  cells (#712), and the FOCEI page describes `MvNormal` outcome support (#718).
+- Two tutorials fit networks on text and on images inside the mean of a random effect with
+  `VEM` and Enzyme reverse mode.
 
 ## v0.4.0
 

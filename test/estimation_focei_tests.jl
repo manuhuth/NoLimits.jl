@@ -667,6 +667,124 @@ end
         @test collect(s) ≈ ad_score(d, y) rtol = 1.0e-10
     end
     @test NoLimits._focei_score(NegativeBinomial(3, 0.4), 2) === nothing
+    # isotropic (μ, v) and diagonal (μ, s) MvNormal coordinates (#718)
+    y3 = [0.9, -1.1, 0.4]
+    for (d, rebuild) in (
+            (MvNormal([0.2, -0.4, 1.0], 1.3), v -> MvNormal(v[1:3], v[4] * I)),
+            (MvNormal([0.2, -0.4, 1.0], Diagonal([2.0, 1.5, 0.8])), v -> MvNormal(v[1:3], Diagonal(v[4:6]))),
+        )
+        @test NoLimits._focei_score(d, y3) ≈
+            ForwardDiff.gradient(v -> logpdf(rebuild(v), y3), NoLimits._focei_params(d)) rtol = 1.0e-10
+    end
+end
+
+@testset "FOCEI isotropic and diagonal MvNormal equal the dense path (#718)" begin
+    # Pullback of the dense information and score through Σ = v·I and Σ = diag(s) (Lean:
+    # FoceiMvnormal.focei_iso_eq, focei_diag_eq): Eᵀ ℐ_dense E = ℐ_red, Eᵀ s_dense = s_red.
+    k = 3
+    μ = [0.2, -0.4, 1.0]
+    y = [0.9, -1.1, 0.4]
+    vech_diag = [j * (j + 1) ÷ 2 for j in 1:k]   # position of (j, j) in vech
+    nd = k + k * (k + 1) ÷ 2
+    for (d, ncov) in ((MvNormal(μ, 1.3), 1), (MvNormal(μ, Diagonal([2.0, 1.5, 0.8])), k))
+        E = zeros(nd, k + ncov)
+        for i in 1:k
+            E[i, i] = 1
+            E[k + vech_diag[i], k + (ncov == 1 ? 1 : i)] = 1
+        end
+        dd = MvNormal(μ, Matrix(cov(d)))
+        Ired = NL._focei_expected_information(d)
+        @test Ired isa Diagonal
+        @test E' * NL._focei_expected_information(dd) * E ≈ Ired rtol = 1.0e-12
+        @test E' * NL._focei_score(dd, y) ≈ NL._focei_score(d, y) rtol = 1.0e-12
+        @test NL._focei_paramcount(d) == length(NL._focei_params(d)) == k + ncov
+        @test NL._focei_dispersion_indices(d) == collect((k + 1):(k + ncov))
+        @test NL._focei_stack_params([d], Float64) == NL._focei_params(d)
+    end
+    # a dense covariance above the dimension limit is refused with a message naming Laplace
+    big = MvNormal(zeros(33), Matrix(1.0I, 33, 33))
+    @test !NL._focei_is_supported(big)
+    @test_throws r"Use Laplace" NL._focei_push_params!(Float64[], big)
+    @test NL._focei_is_supported(MvNormal(zeros(784), 0.5))
+    @test length(NL._focei_diag_information(MvNormal(zeros(784), 0.5))) == 785
+    # a product of Normals is a diagonal MvNormal and takes the same path
+    @test product_distribution(Normal.(μ, [1.2, 0.7, 0.9])) isa NL._DiagMvNormal
+
+    # Objective and gradient: isotropic + diagonal outcomes against the same model with
+    # dense covariances, k = 3, both variances depending on η.
+    model_s = @Model begin
+        @fixedEffects begin
+            a = RealNumber(0.4)
+            c = RealNumber(-0.3)
+            ω = RealNumber(0.6; scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @randomEffects begin
+            η = RandomEffect(Normal(0.0, ω); column = :ID)
+        end
+        @formulas begin
+            y1 ~ MvNormal([a + η, a - η, 2a + 0.5η], exp(c + 0.8η))
+            y2 ~ MvNormal([a * t + η, a, -η], LinearAlgebra.Diagonal([exp(2c + η), exp(2c), 1.5]))
+        end
+    end
+    model_d = @Model begin
+        @fixedEffects begin
+            a = RealNumber(0.4)
+            c = RealNumber(-0.3)
+            ω = RealNumber(0.6; scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @randomEffects begin
+            η = RandomEffect(Normal(0.0, ω); column = :ID)
+        end
+        @formulas begin
+            y1 ~ MvNormal([a + η, a - η, 2a + 0.5η], Matrix(exp(c + 0.8η)^2 * LinearAlgebra.I(3)))
+            y2 ~ MvNormal([a * t + η, a, -η], Matrix(LinearAlgebra.Diagonal([exp(2c + η), exp(2c), 1.5])))
+        end
+    end
+    rng = Xoshiro(718)
+    df = DataFrame(
+        ID = repeat(1:4, inner = 2), t = repeat([0.0, 1.0], 4),
+        y1 = [randn(rng, 3) for _ in 1:8], y2 = [randn(rng, 3) for _ in 1:8],
+        v = repeat([1.0, 0.5, 2.0, 1.5], inner = 2)
+    )
+    og = NL.objective_and_gradient
+    for lw in (nothing, :v)
+        kw = lw === nothing ? (;) : (; likelihood_weights = lw)
+        dm_s = DataModel(model_s, df; primary_id = :ID, time_col = :t, kw...)
+        dm_d = DataModel(model_d, df; primary_id = :ID, time_col = :t, kw...)
+        θ = NL.get_params(dm_s; scale = :untransformed)
+        θu = NL.get_θ0_untransformed(dm_s.model.fixed.fixed)
+        # the FOCEI kernel [score; curvature] at a fixed b and its θ- and b-Jacobians (dual
+        # paths through the variance information) agree to rounding
+        ker = map((dm_s, dm_d)) do dm
+            _, infos, cc = NL._build_re_batch_infos(dm, NamedTuple())
+            cache = NL.build_ll_cache(dm; force_saveat = true)
+            function F(x, b)
+                g, H = NL._focei_grad_negH_batch(
+                    dm, infos[2], ComponentArray(x, getaxes(θu)), b, cc, cache; interaction = true
+                )
+                return vcat(g, vec(H))
+            end
+            x0 = collect(θu)
+            (F(x0, [0.3]), ForwardDiff.jacobian(x -> F(x, [0.3]), x0), ForwardDiff.jacobian(b -> F(x0, b), [0.3]))
+        end
+        for i in 1:3
+            @test ker[1][i] ≈ ker[2][i] rtol = 1.0e-12
+        end
+        # the inner mode to 1e-12, so the outer gradients compare at 1e-8
+        tight = NL.NewtonInner(curvature = NL.FisherInformationCurvature(true), x_abstol = 1.0e-12, g_abstol = 1.0e-12)
+        for M in (NL.FOCEI(inner_optimizer = tight), NL.FOCE())
+            vs, gs = og(M, dm_s, θ)
+            vd, gd = og(M, dm_d, θ)
+            @test vs ≈ vd rtol = 1.0e-8
+            @test collect(gs) ≈ collect(gd) rtol = 1.0e-8
+        end
+    end
 end
 
 @testset "FOCEI data term skips infinite information on b-independent rows (F06)" begin

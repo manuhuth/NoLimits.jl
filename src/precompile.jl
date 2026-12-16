@@ -61,7 +61,7 @@ function _precompile_workload(; strict::Bool = false)
     for M in (Laplace, FOCEI)
         _pc_try(strict) do
             m = M()
-            optf = _pc_erased_optf(m.adtype)
+            optf = _pc_erased_optf(m.adtype; hess_prototype = _hess_prototype(m.optimizer))
             _pc_outer_solve(optf, m.optimizer, m.optim_kwargs, false, false)
             _pc_outer_solve(optf, m.optimizer, m.optim_kwargs, true, false)
         end
@@ -70,7 +70,7 @@ function _precompile_workload(; strict::Bool = false)
     # `remake`d refinement solve.
     _pc_try(strict) do
         m = VEM()
-        optf = _pc_erased_optf(m.adtype; hess_prototype = _vem_hess_prototype(m.optimizer))
+        optf = _pc_erased_optf(m.adtype; hess_prototype = _hess_prototype(m.optimizer))
         _pc_outer_solve(optf, m.optimizer, m.optim_kwargs, false, true)
         _pc_outer_solve(optf, m.optimizer, m.optim_kwargs, true, true)
     end
@@ -79,7 +79,7 @@ function _precompile_workload(; strict::Bool = false)
     for M in (SAEM, MCEM)
         _pc_try(strict) do
             m = M()
-            optf = _pc_erased_optf(m.adtype)
+            optf = _pc_erased_optf(m.adtype; hess_prototype = _hess_prototype(m.optimizer))
             _pc_outer_solve(optf, m.optimizer, m.optim_kwargs, false, false)
             _pc_outer_solve(optf, m.optimizer, m.optim_kwargs, true, false)
             curv = _SAEMMStepCurvature(
