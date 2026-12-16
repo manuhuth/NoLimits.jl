@@ -4543,7 +4543,7 @@ end
 # forces dynamic dispatch at each `calculate_formulas_obs` call site (and breaks
 # Enzyme reverse mode). Going through the NamedTuple structure keeps row types concrete.
 @inline _vary_value_at(v::AbstractVector, idx::Int) = v[idx]
-@inline _vary_value_at(v::NamedTuple, idx::Int) = _covariate_vector(map(x -> x[idx], v))
+@inline _vary_value_at(v::NamedTuple, idx::Int) = _covariate_vector_at(v, idx)
 
 @inline function _vary_row(vary::NamedTuple, dyn::NamedTuple, t_obs, idx::Int)
     t_val = hasproperty(vary, :t) ? vary.t[idx] : t_obs[idx]
@@ -6784,11 +6784,17 @@ function build_likelihood_cache(
     nthreads <= 1 && return _build_ll_cache_single(
         dm; ode_args = ode_args, ode_kwargs = ode_kwargs, force_saveat = force_saveat
     )
+    c1 = _build_ll_cache_single(
+        dm; ode_args = ode_args, ode_kwargs = ode_kwargs, force_saveat = force_saveat
+    )
+    # Covariate rows are read-only; only dynamic-covariate interpolants need a copy per thread (#712).
+    no_dyn = all(ind -> isempty(get_dyn(get_series(ind))), get_individuals(dm))
+    shared = no_dyn ? c1.vary_cache : nothing
     return [
-        _build_ll_cache_single(
+        k == 1 ? c1 : _build_ll_cache_single(
                 dm; ode_args = ode_args, ode_kwargs = ode_kwargs,
-                force_saveat = force_saveat
-            ) for _ in 1:nthreads
+                force_saveat = force_saveat, vary_cache = shared
+            ) for k in 1:nthreads
     ]
 end
 const build_ll_cache = build_likelihood_cache
@@ -6797,7 +6803,8 @@ function _build_ll_cache_single(
         dm::DataModel;
         ode_args::Tuple = (),
         ode_kwargs::NamedTuple = NamedTuple(),
-        force_saveat::Bool = false
+        force_saveat::Bool = false,
+        vary_cache = nothing
     )
     solver_cfg = get_solver_config(get_model(dm))
     alg = _resolve_ode_alg(solver_cfg.alg)
@@ -6806,7 +6813,7 @@ function _build_ll_cache_single(
     if prob_templates !== nothing
         fill!(prob_templates, nothing)
     end
-    vary_cache = _build_vary_cache(dm)
+    vary_cache = vary_cache === nothing ? _build_vary_cache(dm) : vary_cache
     saveat_cache = _build_fit_saveat_cache(dm, force_saveat)
     dense_tstops = nothing
     if prob_templates !== nothing && saveat_cache === nothing

@@ -1192,12 +1192,34 @@ end
 # field access still works and vector arithmetic is undefined for them anyway. The branch
 # is decided at compile time from the NamedTuple type, so the hot per-row path stays
 # type-stable.
-@generated function _covariate_vector(nt::NamedTuple)
-    fts = fieldtypes(nt.parameters[2])
+@generated function _covariate_vector(nt::NamedTuple{names, types}) where {names, types}
+    fts = fieldtypes(types)
     if !isempty(fts) && all(ft -> ft <: Real, fts)
-        return :(ComponentArray(nt))
+        # Axis fixed at compile time: `ComponentArray(nt)` rebuilds it per call (#712).
+        T = promote_type(fts...)
+        ax = Axis{NamedTuple{names}(ntuple(identity, length(names)))}()
+        return :(ComponentArray(collect($T, Tuple(nt)), $ax))
     else
         return :(nt)
+    end
+end
+
+# Row `idx` of a covariate vector stored as columns. Same-eltype columns fill the vector
+# directly, skipping the per-row NamedTuple that is slow for wide vectors (#712).
+_covariate_vector_at(cols::NamedTuple, idx::Int) = _covariate_vector(map(x -> x[idx], cols))
+# Not inlined: inlined, the runtime `getfield` boxes `cols` once per column.
+@generated function _covariate_vector_at(
+        cols::NamedTuple{names, <:Tuple{AbstractVector{T}, Vararg{AbstractVector{T}}}}, idx::Int
+    ) where {names, T <: Real}
+    N = length(names)
+    ax = Axis{NamedTuple{names}(ntuple(identity, N))}()
+    return quote
+        $(Expr(:meta, :noinline))
+        out = Vector{$T}(undef, $N)
+        for i in 1:$N
+            out[i] = getfield(cols, i)[idx]
+        end
+        ComponentArray(out, $ax)
     end
 end
 

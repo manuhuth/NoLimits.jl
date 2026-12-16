@@ -4,6 +4,8 @@ using DataInterpolations
 using ComponentArrays
 using Distributions
 using ForwardDiff
+using DataFrames
+using Random
 
 @testset "Covariates macro" begin
     # Basic macro expansion builds names, groups, and interpolations.
@@ -212,4 +214,52 @@ end
     g = ForwardDiff.gradient(obj, p0)
     @test g[1:2] ≈ [30.0, 70.0]
     @test g[3:4] ≈ [2.0, 5.0]
+end
+
+@testset "Wide CovariateVector rows (#712)" begin
+    P = 200
+    cols = [Symbol("e", j) for j in 1:P]
+    rng = MersenneTwister(712)
+    n, r = 10, 4
+    df = DataFrame(ID = repeat(1:n, inner = r), t = repeat(1.0:r, n), y = randn(rng, n * r))
+    for c in cols
+        df[!, c] = randn(rng, n * r)
+    end
+    # Row values keep the ComponentArray type and field access of the old construction.
+    nt_cols = NamedTuple{Tuple(cols)}(Tuple(df[!, c] for c in cols))
+    row = NoLimits._vary_value_at(nt_cols, 3)
+    ref = ComponentArray(map(x -> x[3], nt_cols))
+    @test typeof(row) === typeof(ref) && row == ref && row.e7 == df.e7[3]
+    mixed = NoLimits._vary_value_at((a = [1, 2], b = [0.5, 1.5]), 2)
+    @test typeof(mixed) === typeof(ComponentArray((a = 2, b = 1.5))) && collect(mixed) == [2.0, 1.5]
+
+    model = @eval @Model begin
+        @fixedEffects begin
+            a = RealNumber(0.1)
+            σ = RealNumber(1.0; scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+            e = CovariateVector($cols)
+        end
+        @formulas begin
+            y ~ Normal(a * sum(collect(values(e))) + 0.01 * e.e1, σ)
+        end
+    end
+    dm = DataModel(model, df; primary_id = :ID, time_col = :t)
+    θ = NoLimits.get_params(dm; scale = :untransformed)
+    # Same likelihood as the vector-valued (per-row vector) formulation.
+    M = Matrix(df[!, cols])
+    ll_ref = sum(logpdf(Normal(0.1 * sum(M[k, :]) + 0.01 * M[k, 1], 1.0), df.y[k]) for k in 1:(n * r))
+    for S in (NoLimits.EnsembleSerial(), NoLimits.EnsembleThreads())
+        f() = NoLimits.loglikelihood(dm, θ, ComponentArray(); serialization = S)
+        @test f() ≈ ll_ref
+        f()
+        # Row materialisation is one P-vector per row (40 x 1.6 KiB); was ~50 KiB per row.
+        @test @allocated(f()) < 1_000_000
+    end
+    g = ForwardDiff.gradient(
+        x -> NoLimits.loglikelihood(dm, x, ComponentArray(); serialization = NoLimits.EnsembleSerial()), θ
+    )
+    @test all(isfinite, g)
 end
