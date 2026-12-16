@@ -1511,7 +1511,7 @@ function _pooled_solve(
     end
 
     _require_enzyme_backend(method.adtype)
-    optf = OptimizationFunction(obj, method.adtype)
+    optf = OptimizationFunction(obj, method.adtype; hess_prototype = _hess_prototype(method.optimizer))
     lb, ub, use_bounds, θ0_init = _resolve_optim_bounds(
         fe, free_names, θ0_free_t, method.optimizer, lb, ub, merged_constants;
         ignore_model_bounds = method.ignore_model_bounds, emit_info = info_bounds,

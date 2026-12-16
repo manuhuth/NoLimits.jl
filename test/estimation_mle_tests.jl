@@ -42,6 +42,18 @@ end
     res = fx_mle()                        # shared no-RE MLE fit
     @test res isa FitResult
     @test NoLimits.get_params(res; scale = :untransformed) isa ComponentArray
+    # #714: a 0×0 Hessian prototype keeps LBFGS from allocating two dense n×n matrices.
+    # The allocation bound runs on a bare problem: ForwardDiff's own cost is also O(n²).
+    @test size(res.result.solution.cache.f.hess_prototype) == (0, 0)
+    let n = 2000
+        optf = OptimizationFunction(
+            (z, p) -> sum(abs2, z); grad = (G, z, p) -> (G .= 2 .* z; nothing),
+            hess_prototype = NoLimits._hess_prototype(OptimizationOptimJL.LBFGS())
+        )
+        prob = OptimizationProblem(optf, fill(0.5, n))
+        Optimization.solve(prob, OptimizationOptimJL.LBFGS(); maxiters = 1)
+        @test @allocated(Optimization.solve(prob, OptimizationOptimJL.LBFGS(); maxiters = 1)) < n^2 * 8
+    end
 
     # #310: a finite but overflowing observation makes the objective constant, so the fit
     # returns the starting values; it must say so and name the individual.

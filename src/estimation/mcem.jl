@@ -2103,7 +2103,9 @@ function _fit_model(
                     fe, q2_free_now, collect(θt_q2), method.optimizer, user_lb,
                     user_ub, NamedTuple(); allow_bbo = false, method_label = "MCEM"
                 )
-                optf_q2 = _mstep_plain_optf(obj_q2, method.adtype)
+                optf_q2 = _mstep_plain_optf(
+                    obj_q2, method.adtype; hess_prototype = _hess_prototype(method.optimizer)
+                )
                 z0_q2 = _z_from_q2(θ0_q2)
                 prob_q2 = use_bounds_q2 ?
                     OptimizationProblem(
@@ -2209,7 +2211,10 @@ function _fit_model(
             # Value-and-gradient objective and carried BFGS preconditioner, shared with SAEM
             # (see `_SAEMMStepCurvature` / `_saem_mstep_optf` in saem.jl): one dual pass per
             # trial point, and each M-step's LBFGS starts from the curvature of the last ones.
-            optf = _saem_mstep_optf(obj_only, method.adtype, length(θt_free_iter))   # coordinates, not names
+            optf = _saem_mstep_optf(
+                obj_only, method.adtype, length(θt_free_iter);   # coordinates, not names
+                hess_prototype = _hess_prototype(method.optimizer)
+            )
             lb, ub, use_bounds, θ0_init = _resolve_optim_bounds(
                 fe, free_names_q1, collect(θt_free_iter), method.optimizer, user_lb,
                 user_ub, constants; method_label = "MCEM"

@@ -204,6 +204,10 @@ end
 
 export StandardOptimizationResult
 
+# OptimizationOptimJL allocates two dense n×n Hessians for unbounded Optim solves unless the
+# OptimizationFunction has a prototype (#714). Optimizers that need no Hessian never touch it.
+_hess_prototype(opt) = SciMLBase.requireshessian(opt) ? nothing : Matrix{Float64}(undef, 0, 0)
+
 # Multistart counts are validated in the inner constructors so every construction path
 # (public kwargs, SAEM, MCEM, ...) is covered rather than only the documented one.
 function _check_ebe_multistart(what::String, n, k, max_rounds)

@@ -603,7 +603,10 @@ function _build_ebe_eta(dm::DataModel, θu::ComponentArray, ll_cache; maxiters::
         end
         try
             prob = OptimizationProblem(
-                OptimizationFunction(neg_logf, Optimization.AutoForwardDiff()),
+                OptimizationFunction(
+                    neg_logf, Optimization.AutoForwardDiff();
+                    hess_prototype = _hess_prototype(optimizer)
+                ),
                 η0_flat
             )
             sol = solve(prob, optimizer; maxiters = maxiters)
