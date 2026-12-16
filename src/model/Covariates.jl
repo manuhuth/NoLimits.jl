@@ -80,7 +80,8 @@ end
 Inside model blocks the value supports both named-field access (`x.Age`, `x.BMI`) and
 numeric-vector operations in column order (`x' * β`, `dot(x, β)`, `sum(x)`, `x[1]`). The
 vector behavior requires every column to be numeric; mixed/categorical vectors keep
-field access only.
+field access only. A long vector such as an embedding can instead be stored as one
+vector per cell of a single [`ConstantCovariate`](@ref) column.
 
 # Keyword Arguments
 - `constant_on`: a `Symbol` or vector of `Symbol`s naming the grouping column(s).
@@ -103,7 +104,8 @@ end
 Inside model blocks the per-row value supports both named-field access (`z.z1`, `z.z2`)
 and numeric-vector operations in column order (`z' * β`, `dot(z, β)`, `sum(z)`, `z[1]`).
 The vector behavior requires every column to be numeric; mixed/categorical vectors keep
-field access only.
+field access only. A long vector such as an embedding can instead be stored as one
+vector per cell of a single [`Covariate`](@ref) column.
 
 # Arguments
 - `columns::Vector{Symbol}`: names of the data-frame columns to collect.

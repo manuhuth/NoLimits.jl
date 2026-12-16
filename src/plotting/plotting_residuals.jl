@@ -532,8 +532,9 @@ row has no `logscore`, since the joint density needs every component. A row is o
 wholly `missing` when every component is.
 
 Component `pit` / `res_quantile` need the component marginals of the outcome
-distribution (known for `MvNormal` and for distributions with an `_re_marginals`
-method, such as `Copulas.SklarDist`); requesting them for a distribution without known
+distribution (known for `MvNormal`, for a `product_distribution` of univariate
+distributions, and for distributions with an `_re_marginals` method, such as
+`Copulas.SklarDist`); requesting them for a distribution without known
 marginals throws, because a joint PIT has no canonical definition. A matrix-valued
 `fitted_stat` such as `cov` also throws. Statistics a distribution simply does not
 implement (e.g. no `mean`) stay `missing`, as for scalar outcomes.

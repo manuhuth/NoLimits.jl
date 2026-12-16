@@ -163,7 +163,7 @@ res_ode = fit_model(dm_ode, NoLimits.MLE())
 
 ## Non-Gaussian Outcome Example
 
-NoLimits.jl supports any outcome distribution from `Distributions.jl` whose `logpdf` is differentiable with the chosen AD backend. The default backend is `Optimization.AutoForwardDiff()`.
+NoLimits.jl supports any outcome distribution from `Distributions.jl` whose `logpdf` is differentiable with the chosen AD backend. The default backend is `Optimization.AutoForwardDiff()`. For models with many free parameters, such as large networks, reverse mode with Enzyme is described in [Automatic differentiation for large networks](../model-building/universal-function-approximators.md#Automatic-differentiation-for-large-networks).
 
 The known exception is the Rmath-backed family, `NoncentralT`, `NoncentralF`, `NoncentralChisq`, `NoncentralBeta` and `StudentizedRange`. Their `logpdf` calls the Rmath C library, which cannot accept dual numbers, so they only work when none of their parameters is estimated. `fit_model` detects this before optimizing and raises an `ArgumentError` naming the workaround: pick a non-ForwardDiff backend,
 

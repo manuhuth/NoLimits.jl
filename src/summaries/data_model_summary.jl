@@ -38,7 +38,8 @@ The duplicate count `n_duplicate_id_time_obs` counts, per outcome, the observati
 (ID, time) repeats an earlier observation of the same outcome, as the duplicate-time
 warning of `DataModel` does; long-format rows of different outcomes at one time are not
 duplicates. The random-effect levels (`n_levels`, `rows_per_level`) are the levels the
-DataModel's individuals use.
+DataModel's individuals use. A vector-valued outcome gets one statistics row per component,
+or a single pooled row over all components when it has more than 10.
 """
 struct DataModelSummary
     model_type::Symbol
