@@ -288,7 +288,7 @@ The trailing batch dimension is added automatically, and a cell of size `(W, H, 
 
 Every estimator differentiates with ForwardDiff by default (`adtype = AutoForwardDiff()`). Forward mode suits networks of up to a few hundred weights; its gradient cost grows with the square of the number of free parameters, and for larger networks reverse mode is faster. With the default `adtype` and more than 1000 free parameters, `fit_model` prints one `@info` message that names the reverse-mode option.
 
-Reverse mode uses Enzyme, a weak dependency that is activated with `using Enzyme`. `MLE`, `MAP`, `Pooled`, `PooledMap`, `VEM` (Gaussian random effects only) and `MCEM` (for the M-step) accept `adtype = AutoEnzyme(...)`; these fits evaluate the objective serially.
+Reverse mode uses Enzyme, a weak dependency that is activated with `using Enzyme`. `MLE`, `MAP`, `Pooled`, `PooledMap`, `VEM` (Gaussian random effects only) and `MCEM` (for the M-step) accept `adtype = AutoEnzyme(...)`.
 
 ```julia
 using Enzyme
