@@ -2340,6 +2340,18 @@ end
         @test get_df(dm_cells).y[1] == [0.1, 0.2]
         @test get_individual(dm_cells, 1).series.obs.y[1] == [0.1, 0.2]
     end
+
+    # A cell shared between rows is copied once and stays shared (#713).
+    imgs = [rand(100, 100) for _ in 1:2]
+    df_img = DataFrame(
+        ID = repeat(1:2, inner = 5), t = repeat(0.0:4.0, 2),
+        y = [rand(2) for _ in 1:10], img = repeat(imgs, inner = 5)
+    )
+    dm_img = DataModel(model, df_img; primary_id = :ID, time_col = :t)
+    cells = get_df(dm_img).img
+    @test cells[1] === cells[5] && cells[6] === cells[10]
+    @test cells[1] !== imgs[1]
+    @test Base.summarysize(dm_img) < 1.2 * sum(sizeof, imgs)
 end
 
 @testset "batch and likelihood weights column validation" begin

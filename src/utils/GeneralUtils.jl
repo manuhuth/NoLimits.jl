@@ -64,12 +64,14 @@ Base.length(c::_SharedCache) = length(_cache_snapshot(c))
 _as_dataframe(df::DataFrames.DataFrame) = _copy_array_cells!(copy(df))
 _as_dataframe(x) = DataFrames.Tables.istable(x) ? _copy_array_cells!(DataFrames.DataFrame(x)) : x
 
+# Each distinct array is copied once, so cells shared between rows stay shared (#713).
 function _copy_array_cells!(df::DataFrames.DataFrame)
+    copies = IdDict{Any, Any}()
     for col in DataFrames.eachcol(df)
         isbitstype(nonmissingtype(eltype(col))) && continue
         for i in eachindex(col)
             x = col[i]
-            x isa AbstractArray && (col[i] = deepcopy(x))
+            x isa AbstractArray && (col[i] = get!(() -> deepcopy(x), copies, x))
         end
     end
     return df

@@ -343,16 +343,20 @@ end
 # Multivariate outcomes/covariates store a container per cell, so the scan recurses;
 # a nested NaN otherwise only surfaces as an `Inf` objective mid-fit (#249).
 _nonfinite(x) = x isa Real ? !isfinite(x) : x isa AbstractArray ? any(_nonfinite, x) : false
+# Array cells shared between rows are scanned once (#713).
+_nonfinite_once(x, seen) = x isa AbstractArray ? (x in seen ? false : (push!(seen, x); _nonfinite(x))) : _nonfinite(x)
 
 function _check_finite(col, name::Symbol)
-    bad = findfirst(_nonfinite, col)
+    seen = Base.IdSet{Any}()
+    bad = findfirst(x -> _nonfinite_once(x, seen), col)
     bad === nothing && return nothing
     error("Column $(name) contains the non-finite value $(col[bad]) in row $(bad). Remove or replace non-finite values before constructing DataModel.")
 end
 
 # Same check restricted to `rows`, reporting the row number of the frame.
 function _check_finite(col, name::Symbol, rows::AbstractVector{<:Integer})
-    bad = findfirst(r -> _nonfinite(col[r]), rows)
+    seen = Base.IdSet{Any}()
+    bad = findfirst(r -> _nonfinite_once(col[r], seen), rows)
     bad === nothing && return nothing
     r = rows[bad]
     error("Column $(name) contains the non-finite value $(col[r]) in row $(r). Remove or replace non-finite values before constructing DataModel.")
@@ -796,7 +800,7 @@ function _check_constant_within_group(
             ref = get(refs, g, 0)
             if ref == 0
                 refs[g] = i
-            elseif !same(col[i], col[ref])
+            elseif !(col[i] === col[ref] || same(col[i], col[ref]))
                 msgs = get!(bad, g, String[])
                 any(startswith(m, "$(c):") for m in msgs) ||
                     push!(msgs, "$(c): $(repr(col[ref])) (row $(ref)) vs $(repr(col[i])) (row $(i))")
