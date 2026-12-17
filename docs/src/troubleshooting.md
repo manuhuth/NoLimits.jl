@@ -40,6 +40,10 @@ Nonlinear mixed-effects objectives are routinely multimodal. Two remedies, cheap
   res = fit_model(dm, NoLimits.Laplace(); pooled_init = true)
   ```
 
+  The pre-fit can itself end in a local optimum of its own objective, for example the
+  flip-flop mirror of an oral absorption model, so compare the result with a fit without
+  `pooled_init` (see [Use as a Warm Start](estimation/pooled.md#Use-as-a-Warm-Start)).
+
 - **Search from several starting points** - see [Multistart](estimation/multistart.md).
 
   ```julia

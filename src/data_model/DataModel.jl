@@ -363,7 +363,8 @@ function _check_finite(col, name::Symbol, rows::AbstractVector{<:Integer})
 end
 
 # An observation is missing when it is `missing` or a container whose components all are.
-# Anything in between has no defined likelihood, so it is rejected at construction.
+# A partially observed array cell becomes a `_MaskedCell`: distributions that support it
+# score the observed elements, others refuse it at evaluation (see `_observed_dist`).
 @inline _obs_is_missing(y) = y === missing
 @inline function _obs_is_missing(y::AbstractArray)
     Missing <: eltype(y) || return false
