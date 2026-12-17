@@ -27,8 +27,8 @@
 - Network calls in `@formulas` that depend only on fixed effects and covariates are
   evaluated once per individual: a Lux network on a per-row covariate (for example one
   embedding per observation) runs once on the stacked inputs of all rows of the individual
-  instead of once per row, and `Laplace`, `SAEM`, `MCEM` and `VEM` with
-  `AutoEnzyme` reuse these values, and those of calls on constant covariates, across all
+  instead of once per row, and `Laplace`, `SAEM`, `MCEM` and the `AutoEnzyme` path
+  of `VEM` reuse these values, and those of calls on constant covariates, across all
   random-effect evaluations at one parameter vector (#406). A network whose stacked output
   differs from the per-row output at the initial parameters is called per row as before.
 - `Laplace` and `FOCEI` use `adtype`: with `using Enzyme`, `adtype = Optimization.AutoEnzyme()`

@@ -249,7 +249,8 @@ not vary the start values. For fits from several starts wrap the method in
 
 The `serialization` keyword of `fit_model` (default `EnsembleThreads()`) parallelizes the
 per-batch work (ELBO and gradient, initialization, refinement, importance sampling and
-EBEs) over Julia threads; `EnsembleSerial()` runs it on one thread. Random draws are made
+EBEs) over Julia threads, except the Enzyme reverse-mode gradient passes described below;
+`EnsembleSerial()` runs it on one thread. Random draws are made
 before the threaded loops and batch results are summed in batch order, so a threaded fit is
 bitwise equal to a serial one with the same `rng`, for every `adtype`.
 
