@@ -4353,8 +4353,8 @@ Fit a model to data using the specified estimation method.
 - `store_data_model::Bool = true`: whether to store a reference to `dm` in the result.
 - `precision = Float64`: floating-point type of the fit. `Float32` evaluates the objective
   and its gradient in Float32 (parameters, network weights, bounds, priors, observations,
-  covariates and ForwardDiff duals), which halves their memory and doubles the SIMD width
-  of network layers. It is supported for `MLE` and `MAP` on models without random effects,
+  covariates and ForwardDiff duals), which halves their memory. It is supported for `MLE`
+  and `MAP` on models without random effects,
   without a `@DifferentialEquation` block, without `DataModel` weights or dynamic
   covariates, and with `RealNumber`, `RealVector`, `NNParameters` (also
   `FFNNParameters`), `SoftTreeParameters` and `SplineParameters` blocks; anything else

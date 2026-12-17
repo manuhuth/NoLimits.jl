@@ -925,7 +925,7 @@ end
     df = DataFrame(ID = repeat(1:6, inner = 4), t = repeat([0.0, 0.5, 1.0, 1.5], 6), x = [sin(0.7 * i) for i in 1:24])
     df.y = tanh.(df.t .- df.x) .+ 0.05 .* cos.(1:24)
     dm = DataModel(m, df; primary_id = :ID, time_col = :t)
-    # `[t, x]` in @formulas fails type analysis without strict aliasing, in Float64 as well
+    # this model fails Enzyme type analysis without strict aliasing, in Float64 as well
     Enzyme.API.strictAliasing!(true)
     try
         for method in (NoLimits.MLE, NoLimits.MAP)
