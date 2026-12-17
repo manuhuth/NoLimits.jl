@@ -404,6 +404,8 @@ With ForwardDiff, the numeric M-step of `SAEM` and `MCEM` evaluates the model on
 
 The first fit with Enzyme compiles for several minutes: 50 to 530 s per estimator and network architecture were measured, and a changed layer width compiles again. For `MLE` and `MAP`, `objective_and_gradient(MLE(; adtype=AE), dm, θ)` computes the gradient with the method's `adtype` as the fit does; with `hessian=true` it uses ForwardDiff.
 
+`MLE` and `MAP` fits of models without random effects and without a `@DifferentialEquation` block can run in single precision with `fit_model(dm, MLE(; adtype=AE); precision=Float32)`; see [Float32 precision](../estimation/mle.md#Float32-precision) for the scope. Network weights, data and the gradient are then Float32 with ForwardDiff and with Enzyme. For a Lux network with 33,538 weights (three hidden layers of width 128) and 24 observations, one objective evaluation and one Enzyme gradient took 0.18 ms and 1.5 ms in Float64 and 0.08 ms and 1.0 ms in Float32, and the gradient allocated 10.6 MiB and 5.5 MiB. The ForwardDiff gradient took about 10.7 s in both precisions, while its allocations fell from 15.3 GiB to 7.9 GiB.
+
 ## Practical Notes
 
 - The `function_name` keyword controls the callable name used to invoke the approximator in model expressions. Each approximator must have a unique function name.

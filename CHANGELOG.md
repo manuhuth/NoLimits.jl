@@ -51,6 +51,17 @@
   weighted mean squared residual over the observed elements) instead of in the numeric
   M-step. The function-approximator page has a new section "Images as outcomes".
 
+- `fit_model(dm, MLE(); precision = Float32)` (also `MAP`) evaluates the objective and its
+  gradient in Float32 for models without random effects and without a
+  `@DifferentialEquation` block: parameters, network weights (Lux, SimpleChains,
+  `FFNNParameters`), bounds, priors, data, ForwardDiff duals and Enzyme reverse passes are
+  Float32, and the log-likelihood is summed in Float32. The model and data are converted once
+  when the fit starts; the `DataModel` passed in is not changed. Results are returned in
+  Float64, so UQ and plotting run in Float64. Other estimators, random effects, a
+  differential equation, weights, dynamic covariates, other parameter blocks and Float64
+  constants in `@formulas` raise an `ArgumentError`. Optim.jl optimizers default to
+  `g_abstol = sqrt(eps(Float32))` in this mode. The default `precision = Float64` gives
+  bitwise unchanged results (#412).
 - Lux networks (`NNParameters`) no longer copy their weights on each Float64 call: outside
   Enzyme the layers read views of the flat parameter vector, and a vector input is passed
   as a column without a copy. A network weight block used only as a model-function argument

@@ -147,6 +147,7 @@ end
     res = fit_model(dm, NoLimits.MLE())
 
     @test res isa FitResult
+    @test_throws r"without a @DifferentialEquation" fit_model(dm, NoLimits.MLE(); precision = Float32)
 end
 
 @testset "MLE rejects random effects" begin
@@ -1104,4 +1105,99 @@ end
     finally
         NoLimits._REVERSE_MODE_HINT_THRESHOLD[] = thr
     end
+end
+
+# Records the type of a value inside the likelihood (#412).
+const _NL412_SEEN = DataType[]
+const _NL412_LOCK = ReentrantLock()
+_nl412_probe(x) = (lock(() -> push!(_NL412_SEEN, typeof(x)), _NL412_LOCK); x)
+
+@testset "precision = Float32 (#412)" begin
+    FD = NoLimits.ForwardDiff
+    dm = fx_nore_dm()
+    r64 = fit_model(dm, NoLimits.MLE())
+    r32 = fit_model(dm, NoLimits.MLE(); precision = Float32)
+    p64 = NoLimits.get_params(r64; scale = :untransformed)
+    p32 = NoLimits.get_params(r32; scale = :untransformed)
+    @test eltype(p32) === Float64
+    @test eltype(NoLimits.get_params(r32; scale = :transformed)) === Float64
+    @test NoLimits.get_objective(r32) isa Float64
+    @test eltype(NoLimits.get_raw(r32).minimizer) === Float32
+    @test NoLimits.get_converged(r32) === true
+    @test NoLimits.get_data_model(r32) === dm
+    @test isapprox(collect(p32), collect(p64); atol = 1.0e-4)
+    @test isapprox(NoLimits.get_objective(r32), NoLimits.get_objective(r64); rtol = 1.0e-5)
+    # the explicit default is the Float64 path, bit for bit
+    r64b = fit_model(dm, NoLimits.MLE(); precision = Float64)
+    @test collect(NoLimits.get_params(r64b; scale = :untransformed)) == collect(p64)
+    @test NoLimits.get_objective(r64b) === NoLimits.get_objective(r64)
+    # post-fit tools take the Float64 result
+    @test isfinite(NoLimits.loglikelihood(dm, p32, ComponentArray(); serialization = _SER))
+    uq32 = compute_uq(r32; method = :wald, n_draws = 20)
+    uq64 = compute_uq(r64; method = :wald, n_draws = 20)
+    @test isapprox(
+        collect(NoLimits.get_uq_intervals(uq32).upper), collect(NoLimits.get_uq_intervals(uq64).upper); rtol = 1.0e-2
+    )
+    @test summarize(r32) isa FitResultSummary
+
+    # FFNN weights, data, objective and its ForwardDiff gradient in Float32; the probe records
+    # the network output inside the likelihood
+    seen = _NL412_SEEN
+    model = @Model begin
+        @fixedEffects begin
+            ζ = FFNNParameters((2, 4, 1); function_name = :NN1, seed = 1)
+            σ = RealNumber(0.3, scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+            x = Covariate()
+        end
+        @formulas begin
+            y ~ Normal(_nl412_probe(NN1([t, x], ζ)[1]), σ)
+        end
+    end
+    df = DataFrame(
+        ID = repeat(1:6, inner = 4), t = repeat([0.0, 0.5, 1.0, 1.5], 6),
+        x = [sin(0.7 * i) for i in 1:24]
+    )
+    df.y = tanh.(df.t .- df.x) .+ 0.05 .* cos.(1:24)
+    dmn = DataModel(model, df; primary_id = :ID, time_col = :t)
+    dm32 = NoLimits._float32_data_model(dmn)
+    fe32 = NoLimits.get_fixed(NoLimits.get_model(dm32))
+    θt = NoLimits.get_θ0_transformed(fe32)
+    @test eltype(θt) === Float32
+    @test eltype(NoLimits.get_df(dmn).t) === Float64   # the caller's DataModel is untouched
+    it = NoLimits.get_inverse_transform(fe32)
+    obj(θ) = -NoLimits.loglikelihood(dm32, it(θ), ComponentArray(); serialization = _SER)
+    @test @inferred(obj(θt)) isa Float32
+    empty!(seen)
+    g = FD.gradient(obj, θt)
+    @test eltype(g) === Float32
+    @test !isempty(seen) && all(T -> T <: FD.Dual && FD.valtype(T) === Float32, seen)
+    @test all(a -> NoLimits._ffnn_scalar_ok(NoLimits.FFNN([1, 2, 1], a), Float32), keys(NoLimits._FFNN_ACTIVATIONS))
+    # the Float32 sum of the log-likelihood agrees with Float64 to Float32 resolution
+    quick = (; optim_kwargs = (; maxiters = 200))
+    f64 = fit_model(dmn, NoLimits.MLE(; quick...))
+    θ64 = NoLimits.get_params(f64; scale = :untransformed)
+    θ64_32 = ComponentArray(Float32.(collect(θ64)), getaxes(θ64))
+    ll64 = NoLimits.loglikelihood(dmn, θ64, ComponentArray(); serialization = _SER)
+    @test isapprox(NoLimits.loglikelihood(dm32, θ64_32, ComponentArray(); serialization = _SER), ll64; rtol = 1.0e-5)
+    # a network fit has no unique optimum: started at the Float64 estimate, the Float32 fit
+    # must not end worse than it beyond Float32 resolution
+    f32 = fit_model(dmn, NoLimits.MLE(; quick...); precision = Float32, theta_0_untransformed = θ64)
+    @test eltype(NoLimits.get_raw(f32).minimizer) === Float32
+    @test NoLimits.get_objective(f32) <= NoLimits.get_objective(f64) + 1.0e-5 * abs(NoLimits.get_objective(f64))
+    # Multistart forwards the keyword to every start
+    ms = NoLimits.Multistart(dists = (; σ = LogNormal(log(0.3), 0.1)), n_draws_requested = 2, n_draws_used = 2)
+    rms = fit_model(ms, dm, NoLimits.MLE(; optim_kwargs = (; maxiters = 20)); precision = Float32)
+    @test eltype(NoLimits.get_params(rms; scale = :untransformed)) === Float64
+
+    # supported scope
+    @test_throws r"Float64 \(the default\) or Float32" fit_model(dm, NoLimits.MLE(); precision = Float16)
+    @test_throws r"MLE and MAP" fit_model(fx_re_dm(), NoLimits.Laplace(); precision = Float32)
+    @test_throws r"MLE and MAP" fit_model(dm, NoLimits.MiniBatch(NoLimits.MLE(); schedule = 2); precision = Float32)
+    @test_throws r"random effects" fit_model(fx_re_dm(), NoLimits.MLE(); precision = Float32)
+    dfw = transform(fx_nore_df(), :ID => (id -> 1.0 .+ 0 .* id) => :w)
+    dmw = DataModel(fx_nore_model(), dfw; primary_id = :ID, time_col = :t, weights = :w)
+    @test_throws r"weights" fit_model(dmw, NoLimits.MLE(); precision = Float32)
 end
