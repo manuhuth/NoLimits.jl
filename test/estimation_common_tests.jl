@@ -2342,7 +2342,7 @@ end
     for r in (1, 5, 9, 14)
         dfm.img[r][hide] .= missing
     end
-    dfm.img[18] = fill(missing, 16)                       # a fully missing cell stays skipped
+    dfm.img[16] = fill(missing, 16)                       # a fully missing cell stays skipped
     dfm.img = Vector{Union{Missing, Vector{Union{Missing, Float64}}}}(dfm.img)
     dfm.img[12] = missing                                 # and so does a scalar `missing`
     dm = DataModel(model, df; primary_id = :ID, time_col = :t)
@@ -2395,6 +2395,8 @@ end
     p = [0.2, 0.5, 0.7, 0.9]
     cell = NL._MaskedCell(y)
     bern(q) = NL._masked_logpdf(product_distribution(Bernoulli.(q)), cell, :y, 1)
+    @test NL._masked_logpdf(product_distribution(Normal(), Bernoulli(0.3), Normal(), Bernoulli(0.6)), cell, :y, 1) ≈
+        logpdf(Normal(), 1.0) + logpdf(Normal(), 0.0) + log(0.6)
     @test bern(p) ≈ log(0.2) + log(0.3) + log(0.9)
     @test ForwardDiff.gradient(bern, p) ≈ [1 / 0.2, 0.0, -1 / 0.3, 1 / 0.9]
     @test NL._masked_logpdf(product_distribution(Normal.(zeros(2, 2), 1.0)), NL._MaskedCell(reshape(y, 2, 2)), :y, 1) ≈
@@ -2436,6 +2438,7 @@ end
         )
         r = fit_model(dmm, M; rng = Random.Xoshiro(1))
         @test isfinite(get_objective(r))
+        @test isfinite(get_loglikelihood(r))
     end
     # residuals: masked elements have missing raw residuals, logscore over the observed ones
     r = fit_model(dmm, NL.Laplace(; optim_kwargs = (; maxiters = 2)))

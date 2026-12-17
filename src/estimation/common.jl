@@ -6730,7 +6730,7 @@ end
 end
 @inline function _observed_dist(d::_UnivariateProduct, y::_MaskedCell, col, i)
     _check_cell_length(d, y, col, i)
-    return product_distribution(vec(_outcome_parts(d))[y.idx])
+    return product_distribution(collect(_outcome_parts(d))[y.idx])
 end
 @inline function _check_cell_length(d, y, col, i)
     length(d) == length(y) && return nothing

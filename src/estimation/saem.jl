@@ -4446,7 +4446,7 @@ end
 # One row of one target column; `(stat, false)` when the column cannot be pooled.
 @inline function _saem_outcome_stat_push(st, dist, y, rng, ::Type{T}, sc) where {T}
     _saem_outcome_family(dist) == :unsupported && return (st, true)
-    ismissing(y) && return (st, true)
+    _obs_is_missing(y) && return (st, true)
     y_use, dist_base = _impute_censored_y(dist, y, rng)
     nxt = _saem_push_outcome_stat(st.n == 0 ? nothing : st, dist_base, y_use, T, sc)
     nxt === nothing && return (st, false)
