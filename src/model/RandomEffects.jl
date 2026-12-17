@@ -41,6 +41,30 @@ end
 # A copy of a few entries per distribution build.
 _re_materialize(x) = x
 _re_materialize(x::AbstractArray) = Array(x)
+# A block passed only to model functions (network weights) is not copied outside Enzyme (#708).
+_re_bind_model_arg(x, model_arg::Bool) = model_arg && !_nl_within_enzyme(nothing) ? x : _re_materialize(x)
+
+# Symbols used only as bare arguments of calls with a Symbol head, mapped to those heads.
+function _re_model_arg_syms(exs)
+    heads = Dict{Symbol, Set{Symbol}}()
+    other = Set{Symbol}()
+    for ex in exs
+        _macro_collect_var_symbols(_re_strip_call_args(ex, heads), other)
+    end
+    return Dict(s => h for (s, h) in heads if !(s in other))
+end
+function _re_strip_call_args(ex, heads)
+    ex isa Expr || return ex
+    args = Any[_re_strip_call_args(a, heads) for a in ex.args]
+    if ex.head == :call && ex.args[1] isa Symbol
+        for i in 2:length(args)
+            ex.args[i] isa Symbol || continue
+            push!(get!(Set{Symbol}, heads, ex.args[i]), ex.args[1])
+            args[i] = nothing
+        end
+    end
+    return Expr(ex.head, args...)
+end
 
 struct _REDistBuilder{F, L <: Tuple}
     f::F
@@ -498,6 +522,15 @@ macro randomEffects(block)
     # or NoLimits (`abs2` in `sum(abs2, x)`, #427) when no branch hits.
     _caller_ref = s -> _macro_global_fallback(__module__, s, nothing)
 
+    model_args = _re_model_arg_syms(dist_exprs_rewritten)
+    _fixed_bind(sym) = haskey(model_args, sym) ?
+        :(
+            _re_bind_model_arg(
+                getproperty(fixed_effects, $(QuoteNode(sym))),
+                $(foldl((a, b) -> :($a && $b), [:(hasproperty(model_funs, $(QuoteNode(h)))) for h in model_args[sym]]))
+            )
+        ) :
+        :(_re_materialize(getproperty(fixed_effects, $(QuoteNode(sym)))))
     binds_vars = [
         if sym in prop_syms
                 quote
@@ -512,7 +545,7 @@ macro randomEffects(block)
                     if hasproperty(constant_features_i, $(QuoteNode(sym)))
                         $(sym) = getproperty(constant_features_i, $(QuoteNode(sym)))
                 elseif hasproperty(fixed_effects, $(QuoteNode(sym)))
-                        $(sym) = _re_materialize(getproperty(fixed_effects, $(QuoteNode(sym))))
+                        $(sym) = $(_fixed_bind(sym))
                 else
                         $(_caller_ref(sym))
                 end

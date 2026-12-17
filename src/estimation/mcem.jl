@@ -242,9 +242,11 @@ marginal likelihood that `Laplace`/`FOCEI`/`GHQuadrature` maximize.
   increase the Monte Carlo Q-function (generalized EM, Dempster, Laird & Rubin 1977), whose
   maximizer is itself only known up to Monte Carlo error, so a few quasi-Newton iterations
   per EM iteration suffice; the EM fixed point is unchanged.
-- `adtype`: AD backend for the M-step. Defaults to `AutoForwardDiff()`.
-  Any `adtype` other than ForwardDiff or FiniteDiff evaluates the numeric M-step objective
-  serially, whatever `serialization` is.
+- `adtype`: AD backend for the M-step. Defaults to `AutoForwardDiff()`, whose gradient
+  cost grows with the number of numerically optimized parameters (e.g. network weights).
+  `AutoEnzyme()` (reverse mode, after `using Enzyme`) is supported for networks other
+  than SimpleChains. Any `adtype` other than ForwardDiff or FiniteDiff evaluates the
+  numeric M-step objective serially, whatever `serialization` is.
 - `e_step`: E-step strategy. Either [`MCEM_MCMC`](@ref) or [`MCEM_IS`](@ref). When
   omitted, defaults to `MCEM_MCMC` constructed from the legacy keyword arguments below.
 - `sampler`: (legacy) E-step sampler; used when `e_step` is not provided. Defaults to `SaemixMH()`.
@@ -1548,9 +1550,9 @@ function _mcem_obs_logf_batch(
         θ_re = tctx === nothing ? _symmetrize_psd_params(θ, get_fixed(get_model(dm))) :
             tctx.θ_re
         ll = zero(T)
-        for i in get_inds(batch_info)
+        for (k, i) in enumerate(get_inds(batch_info))
             η_ind = _build_eta_ind(dm, i, batch_info, b, const_cache, θ_re)
-            lli = _loglikelihood_individual(dm, i, θ_re, η_ind, cache)
+            lli = _loglikelihood_individual(dm, i, θ_re, η_ind, cache, _tctx_refree(tctx, k, i))
             isfinite(lli) || return convert(T, -Inf)::T
             ll += lli
         end

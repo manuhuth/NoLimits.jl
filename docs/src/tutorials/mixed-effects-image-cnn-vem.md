@@ -213,7 +213,7 @@ The following was measured on a laptop (Apple silicon, 4 Julia threads) with Jul
 - **Reverse mode.** `VEM(; adtype = AutoEnzyme(...))` requires Gaussian random effects. Its `refine` step uses forward mode and is skipped for models with more than 50 free fixed-effect coordinates, as here.
 - **Compile time.** The first fit took 188.0 s and a second, identical fit in the same session 59.7 s, so about 130 s of the first fit is compilation. During compilation Enzyme prints 16 warnings of the form `Enzyme: Cannot deduce type of store`; the fit is not affected.
 - **Memory.** The whole script reached a peak memory footprint of 3.4 GB (maximum resident set size 5.4 GB).
-- **Threads.** The fits used the default `serialization = EnsembleThreads()` with 4 threads; no crash occurred in any run for this tutorial.
+- **Threads.** The fits used the default `serialization = EnsembleThreads()` with 4 threads; no crash occurred in any run for this tutorial. `VEM` with an Enzyme `adtype` now runs its reverse-mode gradient passes serially whatever `serialization` is, and threads only the value-only evaluations, because threaded reverse passes intermittently crashed Julia 1.12 (see [VEM](../estimation/vem.md)). The timings in these notes were measured before this change, with threaded reverse passes.
 - **Network size.** With 2x2 pooling (196 features, 237 weights) a 3000-iteration fit gave ω = 0.046 and an error of 0.124 on new images, against 0.094 after 1000 iterations: the larger network fits subject-level variation. A `relu` convolution with 7x7 pooling ended at a constant network output (ω = 0.296). For the model above, a longer fit changes the estimates only slightly:
 
 ```julia

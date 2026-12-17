@@ -171,6 +171,81 @@ end
     @test ll_serial == ll_thread_scalar
 end
 
+@testset "row-batched network calls in @formulas (#406)" begin
+    chain = Chain(Dense(3 => 4, tanh), Dense(4 => 2))
+    # subtracts the batch mean: not sample-wise, so it must stay per row
+    mixchain = Chain(Dense(3 => 2), WrappedFunction(x -> x .- sum(x; dims = 2) ./ size(x, 2)))
+    model = @Model begin
+        @fixedEffects begin
+            σ = RealNumber(0.5; scale = :log)
+            ω = RealNumber(0.3; scale = :log)
+            ζ = NNParameters(chain; function_name = :NNR, calculate_se = false)
+            κ = NNParameters(mixchain; function_name = :NNM, calculate_se = false)
+        end
+        @covariates begin
+            t = Covariate()
+            z = Covariate()
+            w = Covariate()
+            c = ConstantCovariate(; constant_on = :ID)
+        end
+        @randomEffects begin
+            η = RandomEffect(Normal(0.0, ω); column = :ID)
+        end
+        @formulas begin
+            h = z .* w
+            μ = NNR(h, ζ)[1] + NNM(z, κ)[2] + 0.3 * NNR(c, ζ)[2] + η
+            q = w > 0 ? NNR(z, ζ)[2] : 0.0
+            y ~ Normal(μ + q, σ)
+            y2 ~ Normal(NNR(z .+ η, ζ)[1], σ)
+        end
+    end
+    rng = Random.Xoshiro(3)
+    df = DataFrame(ID = [1, 1, 1, 1, 2, 2, 2, 3], t = [0.0, 1, 2, 3, 0, 1, 2, 0])
+    df.z = [randn(rng, 3) for _ in 1:8]
+    df.w = randn(rng, 8)
+    df.y = Union{Missing, Float64}[randn(rng, 8)...]
+    df.y[2] = missing
+    df.y2 = randn(rng, 8)
+    df.c = [[0.1, -0.2, 0.3] .* id for id in df.ID]
+    dm = DataModel(model, df; primary_id = :ID, time_col = :t)
+    rb = model.formulas.rowbatch
+    θ = get_θ0_untransformed(model.fixed.fixed)
+    # the RE-free per-row calls NNR(h, ζ) and NNM(z, κ); the conditional and η-dependent ones stay
+    @test length(rb.static(θ, NamedTuple(), get_model_funs(model), get_helper_funs(model))) == 2
+    c_on = build_ll_cache(dm)
+    NoLimits._ROWBATCH[] = false
+    c_off = build_ll_cache(dm)
+    NoLimits._ROWBATCH[] = true
+    @test c_on.rowbatch_ok == [true true false; false false false]
+    @test !any(c_off.rowbatch_ok)
+
+    ηs = [ComponentArray((η = v,)) for v in (0.2, -0.1, 0.4)]
+    ll(c) = θv -> sum(NoLimits._loglikelihood_individual(dm, i, θv, ηs[i], c) for i in 1:3)
+    @test isapprox(ll(c_on)(θ), ll(c_off)(θ); rtol = 1.0e-12)
+    @test isapprox(ForwardDiff.gradient(ll(c_on), θ), ForwardDiff.gradient(ll(c_off), θ); rtol = 1.0e-10)
+    llη(c) = v -> NoLimits._loglikelihood_individual(dm, 1, θ, ComponentArray((η = v[1],)), c)
+    @test isapprox(ForwardDiff.gradient(llη(c_on), [0.2]), ForwardDiff.gradient(llη(c_off), [0.2]); rtol = 1.0e-12)
+    # Float64 weights with dual random effects: the batched results are not promoted
+    vrows = c_on.vary_cache[1]
+    vals = NoLimits._rowbatch_values(rb, θ, NamedTuple(), c_on, vrows, 1)
+    @test eltype(first(vals.__nl_rb_1)) == Float64 && length(vals.__nl_rb_1) == 4
+    # threaded and serial evaluation agree bitwise
+    @test loglikelihood(dm, θ, ηs; serialization = EnsembleSerial()) ==
+        loglikelihood(dm, θ, ηs; serialization = EnsembleThreads(), cache = build_ll_cache(dm; nthreads = Threads.maxthreadid()))
+    # NNR(c, ζ) is row-invariant: evaluated once per θ and individual (`prede.__refree`)
+    @test rb.refree !== nothing
+    # a Laplace fit (values reused across the inner solves at one θ) is unchanged
+    function fit(on)
+        NoLimits._ROWBATCH[] = on
+        r = fit_model(dm, NoLimits.Laplace(; optim_kwargs = (maxiters = 3,)))
+        NoLimits._ROWBATCH[] = true
+        return r
+    end
+    r_on, r_off = fit(true), fit(false)
+    @test isapprox(get_objective(r_on), get_objective(r_off); rtol = 1.0e-9)
+    @test isapprox(collect(get_params(r_on; scale = :transformed)), collect(get_params(r_off; scale = :transformed)); rtol = 1.0e-7)
+end
+
 @testset "loglikelihood complex (NN/SoftTree/MvNormal/NPF)" begin
     chain = Chain(Dense(3, 4, tanh), Dense(4, 2))
 

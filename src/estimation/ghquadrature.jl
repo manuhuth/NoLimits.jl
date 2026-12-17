@@ -97,7 +97,9 @@ Laplace approximation; `Laplace()` computes it faster, so use `level ≥ 3` here
 - `optim_kwargs = nothing`: forwarded to `Optimization.solve`; `nothing` = `NamedTuple()`, plus `reltol = 1e-12` for an Optim.jl optimizer (as [`Laplace`](@ref))
   (e.g. `maxiters`, `reltol`).
 - `adtype`: AD backend for the outer gradient.  Defaults to
-  `AutoForwardDiff()`.
+  `AutoForwardDiff()`, the only supported backend, whose cost grows with the number of
+  free parameters; for networks with many weights use `Laplace` or `FOCEI` with
+  `adtype = AutoEnzyme()`.
 - `inner_options / inner_optimizer / inner_kwargs / inner_adtype / inner_grad_tol`:
   configure the Laplace-style inner optimizer for the empirical-Bayes modes. It runs
   on every objective evaluation (the modes center the adaptive rule, or warm-start the

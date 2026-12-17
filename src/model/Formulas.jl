@@ -631,6 +631,126 @@ function _hoist_lift(ex, blocked::Set{Symbol}, bound::Set{Symbol}, names, exprs,
     return Expr(ex.head, out...)
 end
 
+# RE-free model-function calls (#406): they depend on no random effect, preDE value, DE
+# state or RNG, so they can be evaluated once per θ and individual (`_refree_values`), and
+# Laplace-type estimators reuse them across all inner evaluations at that θ
+# (`BatchThetaContext`). Two kinds:
+# - row sites `F(x, w)` whose input `x` changes between rows: evaluated for all rows of an
+#   individual in one call, read per row from `ctx.__rowbatch` (set by `_ll_rows_obs`).
+#   `rowx` gives the inputs of one row, `static` the `(F, w)` pairs.
+# - row-invariant calls: `refree` evaluates them, read from `prede.__refree`.
+# Every other caller (no such field) evaluates the original call.
+struct _FormulasRowBatch{X, S, R}
+    rowx::X
+    static::S
+    refree::R
+end
+
+# Not entered: calls there are conditional or bound to local names.
+const _ROWBATCH_SCOPE_HEADS = (
+    :->, :generator, :comprehension, :let, :for, :while, :if, :elseif, :&&, :||, :try,
+    :do, :function, :macrocall, :quote, :$, :local, :global,
+)
+
+_is_mf_call(ex) = ex isa Expr && ex.head == :call && ex.args[1] isa Expr &&
+    ex.args[1].head == :. && ex.args[1].args[1] === :model_funs
+_has_mf_call(ex) = ex isa Expr && (_is_mf_call(ex) || any(_has_mf_call, ex.args))
+
+# The precomputed value of a row-invariant site, else the call itself. One call node, so
+# the hoister lifts it whole; no closure, since an RGF turns closures into opaque closures,
+# which Enzyme cannot differentiate.
+@inline _refree_or_call(pre::NamedTuple, ::Val{k}, f::F, args...) where {k, F} =
+    haskey(pre, :__refree) ? getfield(getfield(pre, :__refree), k) : f(args...)
+@inline _refree_or_call(pre, ::Val, f::F, args...) where {F} = f(args...)
+
+function _formulas_rowbatch!(det_exprs, obs_exprs, det_names, binds, bind_names, not_free, per_row)
+    # nodes an input may use: RE-free and without model-function calls (computed per row)
+    xblocked = copy(not_free)
+    row_dets = Set{Symbol}()
+    for i in eachindex(det_names)
+        s = _hoist_collect!(Set{Symbol}(), det_exprs[i])
+        if !isdisjoint(s, xblocked) || _has_mf_call(det_exprs[i])
+            push!(xblocked, det_names[i])
+        elseif !isdisjoint(s, per_row) || !isdisjoint(s, row_dets)
+            push!(row_dets, det_names[i])
+        end
+    end
+    row_syms = union(per_row, row_dets)
+    sites = Expr[]
+    rsites = Expr[]
+    memo = Dict{Expr, Expr}()
+    function rw(ex)
+        ex isa Expr || return ex
+        ex.head in _ROWBATCH_SCOPE_HEADS && return ex
+        if _is_mf_call(ex) && !any(a -> a isa Expr && a.head in (:parameters, :kw, :...), ex.args)
+            haskey(memo, ex) && return memo[ex]
+            args = ex.args[2:end]
+            sa = _hoist_collect!(Set{Symbol}(), Expr(:tuple, args...))
+            if isdisjoint(sa, xblocked) && !any(_has_mf_call, args)
+                if length(args) == 2 && !isdisjoint(_hoist_collect!(Set{Symbol}(), args[1]), row_syms) &&
+                        isdisjoint(_hoist_collect!(Set{Symbol}(), args[2]), row_syms)
+                    push!(sites, ex)
+                    n = QuoteNode(Symbol("__nl_rb_", length(sites)))
+                    return memo[ex] = :(haskey(ctx, :__rowbatch) ? getproperty(getproperty(ctx, :__rowbatch), $(n)) : $(ex))
+                elseif isdisjoint(sa, row_syms)
+                    push!(rsites, ex)
+                    n = QuoteNode(Symbol("__nl_rs_", length(rsites)))
+                    return memo[ex] = :(_refree_or_call(prede, Val($(n)), $(ex.args[1]), $(args...)))
+                end
+            end
+        end
+        return Expr(ex.head, map(rw, ex.args)...)
+    end
+    orig_det = copy(det_exprs)
+    map!(rw, det_exprs, det_exprs)
+    map!(rw, obs_exprs, obs_exprs)
+    isempty(sites) && isempty(rsites) && return nothing
+
+    # binds and (transitively) the deterministic nodes the given expressions read
+    function needed(exprs)
+        need = Set{Symbol}()
+        foreach(ex -> _hoist_collect!(need, ex), exprs)
+        idx = Int[]
+        for i in reverse(eachindex(det_names))
+            det_names[i] in need || continue
+            pushfirst!(idx, i)
+            _hoist_collect!(need, orig_det[i])
+        end
+        bs = [binds[k] for k in eachindex(binds) if bind_names[k] in need]
+        return vcat(bs, [:($(det_names[i]) = $(orig_det[i])) for i in idx])
+    end
+    nt(prefix, vals) = Expr(
+        :call, Expr(:curly, :NamedTuple, Expr(:tuple, [QuoteNode(Symbol(prefix, k)) for k in eachindex(vals)]...)),
+        Expr(:tuple, vals...)
+    )
+    rowx = static = refree = nothing
+    if !isempty(sites)
+        xs = Any[s.args[2] for s in sites]
+        fw = Any[Expr(:tuple, s.args[1], s.args[3]) for s in sites]
+        rowx = :(
+            function (fixed_effects, constant_covariates_i, varying_covariates, model_funs, helpers)
+                $(needed(vcat(xs, :t))...)
+                return $(nt("__nl_rb_", xs))
+            end
+        )
+        static = :(
+            function (fixed_effects, constant_covariates_i, model_funs, helpers)
+                $(needed(fw)...)
+                return $(nt("__nl_rb_", fw))
+            end
+        )
+    end
+    if !isempty(rsites)
+        refree = :(
+            function (fixed_effects, constant_covariates_i, model_funs, helpers)
+                $(needed(rsites)...)
+                return $(nt("__nl_rs_", rsites))
+            end
+        )
+    end
+    return (rowx, static, refree)
+end
+
 function _formulas_build_formulas_expr(
         ir::FormulasIR,
         fixed_names::Vector{Symbol},
@@ -830,6 +950,22 @@ function _formulas_build_formulas_expr(
             end
         )
     end
+    bind_names = Symbol[something(_hoist_bind_name(b), :t) for b in binds]
+    bind_names[(end - length(implicit_var) + 1):end] .= implicit_var
+
+    rowbatch_expr = nothing
+    if hoist
+        not_free = Set{Symbol}(
+            vcat(
+                re_names, prede_names, state_names, signal_names, dynamic_cov_names,
+                [:sol_accessors, :random_effects, :prede, :ctx, :ξ, :rand, :randn, :randexp, :rand!, :randn!, :shuffle, :shuffle!, :sample]
+            )
+        )
+        per_row = Set{Symbol}(vcat(varying_cov_names, [index_sym, :t, :varying_covariates]))
+        rowbatch_expr = _formulas_rowbatch!(
+            det_exprs, obs_exprs, ir.det_names, binds, bind_names, not_free, per_row
+        )
+    end
 
     # Row-invariant deterministic nodes are evaluated once per individual in
     # `calculate_prede` (stored as `prede.__hoisted`); the fallback branch recomputes them
@@ -838,7 +974,7 @@ function _formulas_build_formulas_expr(
         vcat(
             varying_cov_names, dynamic_cov_names, state_names, signal_names,
             [
-                index_sym, :t, :ξ, :sol_accessors, :varying_covariates, :rand, :randn,
+                index_sym, :t, :ξ, :sol_accessors, :varying_covariates, :ctx, :rand, :randn,
                 :randexp, :rand!, :randn!, :shuffle, :shuffle!, :sample,
             ]
         )
@@ -950,7 +1086,7 @@ function _formulas_build_formulas_expr(
         end
     )
 
-    return (all_expr, obs_expr, required_states, required_signals, hoist_expr, hoisted_names)
+    return (all_expr, obs_expr, required_states, required_signals, hoist_expr, hoisted_names, rowbatch_expr)
 end
 
 # Rewrite call heads and dot-path bases that the @Model caller's module defines but
@@ -1079,7 +1215,7 @@ function get_formulas_builders(
         context_module::Module = @__MODULE__,
         hoist::Bool = true
     )
-    (form_all_expr, form_obs_expr, req_states, req_signals, hoist_expr, hoisted_names) = _formulas_build_formulas_expr(
+    (form_all_expr, form_obs_expr, req_states, req_signals, hoist_expr, hoisted_names, rowbatch_expr) = _formulas_build_formulas_expr(
         f.ir,
         fixed_names, random_names, prede_names,
         const_cov_names, varying_cov_names,
@@ -1106,7 +1242,15 @@ function get_formulas_builders(
             _lower_range_comprehensions(_rewrite_filtered_generators(_qualify_context_globals(hoist_expr, context_module)))
         )
     end
-    return (form_all_rgf, form_obs_rgf, req_states, req_signals, hoist_rgf, hoisted_names)
+    rowbatch = rowbatch_expr === nothing ? nothing : _FormulasRowBatch(
+            map(rowbatch_expr) do ex
+                ex === nothing ? nothing : RuntimeGeneratedFunction(
+                    @__MODULE__, @__MODULE__,
+                    _lower_range_comprehensions(_rewrite_filtered_generators(_qualify_context_globals(ex, context_module)))
+                )
+        end...
+        )
+    return (form_all_rgf, form_obs_rgf, req_states, req_signals, hoist_rgf, hoisted_names, rowbatch)
 end
 
 """

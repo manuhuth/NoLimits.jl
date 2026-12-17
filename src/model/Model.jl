@@ -224,7 +224,7 @@ once-per-individual `hoist` function for row-invariant nodes) with its two
 runtime-generated evaluation functions (`all` and `obs`) and the lists of DE states
 and signals that the formulas require.
 """
-struct FormulasBundle{F, A, O, H}
+struct FormulasBundle{F, A, O, H, RB}
     formulas::F
     all::A
     obs::O
@@ -232,6 +232,8 @@ struct FormulasBundle{F, A, O, H}
     required_signals::Vector{Symbol}
     hoist::H
     hoisted_names::Vector{Symbol}
+    # row-batched model-function calls (`_FormulasRowBatch`, #406) or `nothing`
+    rowbatch::RB
 end
 
 """
@@ -633,14 +635,20 @@ function calculate_prede(
         m::Model,
         θ::ComponentArray,
         η::ComponentArray,
-        const_covariates_i::NamedTuple
+        const_covariates_i::NamedTuple,
+        refree = nothing
     )
     builder = _get_prede_builder_or_default(m)
     model_funs = get_model_funs(m)
     helpers = get_helper_funs(m)
-    pre = builder(θ, η, const_covariates_i, model_funs, helpers)
+    pre = _prede_with_refree(builder(θ, η, const_covariates_i, model_funs, helpers), refree)
     return _prede_with_hoisted(m.formulas.hoist, pre, θ, η, const_covariates_i, model_funs, helpers)
 end
+
+# Precomputed RE-free model-function values (`_refree_values`, #406) ride along as
+# `pre.__refree`, read by the formulas instead of calling the function.
+_prede_with_refree(pre, ::Nothing) = pre
+_prede_with_refree(pre, refree::NamedTuple) = merge(pre, (; __refree = refree))
 
 # Row-invariant @formulas nodes ride along as `pre.__hoisted` (see `_formulas_hoistable`).
 _prede_with_hoisted(::Nothing, pre, θ, η, cc, model_funs, helpers) = pre
@@ -914,6 +922,7 @@ macro Model(block)
     req_signals_var = gensym(:req_signals)
     hoist_var = gensym(:hoist)
     hoisted_names_var = gensym(:hoisted_names)
+    rowbatch_var = gensym(:rowbatch)
     formulas_bundle_var = gensym(:formulas_bundle)
     source_var = gensym(:source)
 
@@ -1019,7 +1028,7 @@ macro Model(block)
 
         local (
             $(form_all_var), $(form_obs_var), $(req_states_var),
-            $(req_signals_var), $(hoist_var), $(hoisted_names_var),
+            $(req_signals_var), $(hoist_var), $(hoisted_names_var), $(rowbatch_var),
         ) = get_formulas_builders(
             $(formulas_var);
             fixed_names = $(fixed_names_var),
@@ -1038,7 +1047,8 @@ macro Model(block)
 
         local $(formulas_bundle_var) = FormulasBundle(
             $(formulas_var), $(form_all_var), $(form_obs_var),
-            $(req_states_var), $(req_signals_var), $(hoist_var), $(hoisted_names_var)
+            $(req_states_var), $(req_signals_var), $(hoist_var), $(hoisted_names_var),
+            $(rowbatch_var)
         )
         local $(source_var) = (
             helpers = $(QuoteNode(helpers_expr)),

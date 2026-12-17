@@ -404,12 +404,6 @@ end
     @test_throws ArgumentError NoLimits.MCEM(; atol_theta = -1.0)
     @test_throws ArgumentError NoLimits.MCEM(; sampler = 42)
     @test_throws ArgumentError NoLimits.MCEM_MCMC(; sampler = :mh)
-    # Enzyme with a numeric M-step is refused up front; closed-form-only fits pass (#527).
-    @test_throws ArgumentError NoLimits._saem_check_enzyme_mstep(
-        NoLimits.Optimization.AutoEnzyme(), [:b]
-    )
-    @test NoLimits._saem_check_enzyme_mstep(NoLimits.Optimization.AutoEnzyme(), Symbol[]) === nothing
-    @test NoLimits._saem_check_enzyme_mstep(NoLimits.Optimization.AutoForwardDiff(), [:b]) === nothing
     @test_logs (:warn, r"never move") SaemixMH(n_kern1 = 0, n_kern2 = 0, n_kern3 = 0)
 
     # The default line searches cap the first step, and every constructor keyword is
@@ -514,6 +508,23 @@ end
             @test collect(NoLimits.get_params(res_serial, scale = :untransformed)) ==
                 collect(NoLimits.get_params(res_threads, scale = :untransformed))
         end
+    end
+end
+
+@testset "SAEM current-sample Q: serial loop equals threaded branch (#715)" begin
+    # The serial branch is a plain loop (the form Enzyme differentiates); it must stay
+    # bitwise equal to the threaded branch, in value and ForwardDiff gradient.
+    dm = _SAEM_DM_S
+    _, infos, cc = NoLimits._build_re_batch_infos(dm, NamedTuple())
+    llc = NoLimits.build_ll_cache(dm)
+    θ0 = NoLimits.get_θ0_untransformed(dm.model.fixed.fixed)
+    bch = [[randn(Xoshiro(bi + c), max(info.n_b, 1)) for c in 1:2] for (bi, info) in enumerate(infos)]
+    for qf in (NoLimits._saem_Q_current, NoLimits._saem_Q2_current)
+        q(v, ser) = qf(dm, infos, NoLimits.ComponentArray(v, NoLimits.getaxes(θ0)), cc, llc, bch, 2; serialization = ser)
+        v0 = collect(θ0)
+        @test q(v0, EnsembleSerial()) == q(v0, EnsembleThreads())
+        @test NoLimits.ForwardDiff.gradient(v -> q(v, EnsembleSerial()), v0) ==
+            NoLimits.ForwardDiff.gradient(v -> q(v, EnsembleThreads()), v0)
     end
 end
 

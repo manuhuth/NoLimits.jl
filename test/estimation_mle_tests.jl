@@ -1088,8 +1088,14 @@ end
         @test nhint(() -> fit_model(dm, NoLimits.MLE(; adtype = Optimization.AutoFiniteDiff(), quick...))) == 0
         ms = NoLimits.Multistart(dists = (; a = Normal(1.0, 0.2)), n_draws_requested = 3, n_draws_used = 3)
         @test nhint(() -> fit_model(ms, dm, NoLimits.MLE(; quick...))) == 1
-        @test_logs (:info, r"Laplace has no reverse-mode option") NoLimits._hint_reverse_mode(
+        @test_logs (:info, r"GHQuadrature has no reverse-mode option") NoLimits._hint_reverse_mode(
+            dm, NoLimits.GHQuadrature(), NamedTuple()
+        )
+        @test_logs (:info, r"Laplace fit .*AutoEnzyme\(\)` to Laplace") NoLimits._hint_reverse_mode(
             dm, NoLimits.Laplace(), NamedTuple()
+        )
+        @test_logs (:info, r"SAEM fit .*pass `adtype = Optimization.AutoEnzyme\(\)` to SAEM") NoLimits._hint_reverse_mode(
+            dm, NoLimits.SAEM(), NamedTuple()
         )
         # constants are not free parameters
         n = length(NoLimits.get_θ0_transformed(NoLimits.get_fixed(NoLimits.get_model(dm))))

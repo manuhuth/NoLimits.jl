@@ -395,6 +395,40 @@ function _to_type(::Type{T}, x) where {T}
     return x
 end
 
+# Batched model-function evaluation (#406). `_model_fun_batch(f, xs, w, stacked)` returns
+# what `map(x -> f(x, w), xs)` returns. A model function that can evaluate stacked inputs
+# in one call (Lux chains, NoLimitsLuxExt) adds a `_model_fun_stacked` method; `nothing`
+# means no stacked form for these inputs. `stacked` is the verdict of
+# `_model_fun_stack_ok` on the same inputs.
+_model_fun_stacked(f, xs, w) = nothing
+
+struct _ApplyModelFun{F, W}
+    f::F
+    w::W
+end
+@inline (a::_ApplyModelFun)(x) = a.f(x, a.w)
+_model_fun_loop(f, xs, w) = map(_ApplyModelFun(f, w), xs)
+
+function _model_fun_batch(f, xs, w, stacked::Bool)
+    stacked || return _model_fun_loop(f, xs, w)
+    y = _model_fun_stacked(f, xs, w)
+    return y === nothing ? _model_fun_loop(f, xs, w) : y
+end
+
+# A chain need not act on each sample of a batch separately (e.g. a function reducing over
+# the last dimension), so the stacked result is compared with the per-sample one once.
+function _model_fun_stack_ok(f, xs, w; rtol::Real = 1.0e-10)
+    length(xs) < 2 && return false
+    y = _model_fun_stacked(f, xs, w)
+    y === nothing && return false
+    ref = _model_fun_loop(f, xs, w)
+    typeof(y) == typeof(ref) || return false
+    return all(eachindex(ref)) do i
+        a, b = y[i], ref[i]
+        size(a) == size(b) && LinearAlgebra.norm(a .- b) <= rtol * max(LinearAlgebra.norm(b), 1)
+    end
+end
+
 # Parameter blocks validate the *closed* natural-scale constraint, but every transform
 # needs the open interior: 0 on :log, a singular PSD matrix, a zero simplex weight or
 # zero off-diagonal rate all map to -Inf/NaN. Those become an optimizer start the fit
