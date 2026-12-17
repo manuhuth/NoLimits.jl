@@ -874,6 +874,9 @@ _nl709_count(x) = (Threads.atomic_add!(_NL709_CALLS, 1); x)
             ω = RealNumber(0.5; scale = :log)
             σ = RealNumber(0.5; scale = :log)
         end
+        @covariates begin
+            t = Covariate()
+        end
         @randomEffects begin
             η = RandomEffect(Normal(μ + 0.5 * sin(3μ), ω); column = :ID)
         end
