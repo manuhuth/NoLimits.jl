@@ -257,8 +257,9 @@ With an Enzyme `adtype` the reverse-mode gradient passes always run serially on 
 that calls `fit_model`, whatever `serialization` is; only the value-only evaluations are
 threaded. Threaded Enzyme reverse passes intermittently corrupted the Julia heap on Julia
 1.12 (a segmentation fault or "GC error (probable corruption)" after tens to hundreds of
-fits, issue #375). Calling `fit_model` from a task that can move between threads, for
-example inside `Threads.@spawn`, is not covered by this guard.
+fits, issue #375). The guard does not cover fits that run concurrently or on a task that
+can move between threads: `Multistart` with its default `EnsembleThreads()`, or a fit inside
+`Threads.@spawn`. Use `Multistart(...; serialization = EnsembleSerial())` with Enzyme.
 
 Stochastic VEM (a random subset of batches per optimizer iteration) is a wrapper around the method: `fit_model(dm, MiniBatch(VEM(); schedule = 50))`. See [Mini-batching](minibatch.md).
 

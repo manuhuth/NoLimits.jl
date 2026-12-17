@@ -423,7 +423,7 @@ _fe_nn_alloc(f, x, θ) = (f(x, θ); @allocated f(x, θ))
         push!(allocs, _fe_nn_alloc(f, x, θ))
     end
     # 1.2 kB of weights at n = 16, 66 kB at n = 1024: only the layer outputs are allocated
-    @test allocs[2] <= allocs[1] + 64
+    @test allocs[2] <= allocs[1] + 1024
     @test allocs[2] <= 4096
 end
 

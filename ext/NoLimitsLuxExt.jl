@@ -101,9 +101,11 @@ _nn_input(::Type, x::AbstractArray{<:Integer}, ::Lux.Embedding) = x
 _nn_input(::Type, x::AbstractVector{<:Integer}, ::Lux.Embedding) = x
 _nn_input(::Type{T}, x::AbstractArray, l::Lux.Conv) where {T} = _nn_conv_input(T, x, l)
 _nn_input(::Type{T}, x::AbstractVector, l::Lux.Conv) where {T} = _nn_conv_input(T, x, l)
-# Outside Enzyme a vector input of type T goes in as an aliasing column (#708).
+# Outside Enzyme a vector input of type T goes in as an aliasing column (#708). Before Julia
+# 1.11 a reshape made the caller's vector non-resizable for good, so it is copied there.
 _nn_input_alias(::Type{T}, x::Vector{T}, l) where {T} =
-    _nl_within_enzyme(nothing) || l isa Lux.Conv ? _nn_input(T, x, l) : reshape(x, :, 1)
+    _nl_within_enzyme(nothing) || l isa Lux.Conv || VERSION < v"1.11" ? _nn_input(T, x, l) :
+    reshape(x, :, 1)
 _nn_input_alias(::Type{T}, x, l) where {T} = _nn_input(T, x, l)
 function _nn_conv_input(::Type{T}, x, l) where {T}
     N = length(l.kernel_size) + 2
