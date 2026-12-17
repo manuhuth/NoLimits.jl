@@ -10,7 +10,7 @@ using Functors
 using Optimisers
 using Random: Xoshiro
 import NoLimits: NNParameters, _nn_model_fun, _nn_axes_template, _to_type, _value_type,
-    _check_nn_prior, Priorless, _check_param_length
+    _check_nn_prior, Priorless, _check_param_length, _nl_within_enzyme
 
 function NNParameters(
         chain::Lux.Chain; name::Symbol = :unnamed, function_name::Symbol,
@@ -78,14 +78,19 @@ function _nn_plan(v::ComponentArrays.ViewAxis, off::Int)
     return _NNLeaf(r .+ off, applicable(size, v.ax) ? size(v.ax) : (length(r),))
 end
 
-# Layers get fresh arrays, not reshaped views of the flat vector or the input: Enzyme reverse
-# mode through LuxLib's fused_dense! rule with aliased arrays corrupts the GC heap once the
-# gradient runs on more than one thread. Same copy count as converting the flat vector.
+# Under Enzyme, layers get fresh arrays, not reshaped views of the flat vector or the input:
+# Enzyme reverse mode through LuxLib's fused_dense! rule with aliased arrays corrupted the GC
+# heap once the gradient ran on more than one thread (#375). Elsewhere views avoid copying
+# every weight on each call (#708); the branch is a compile-time constant.
 _nn_flat(θ::ComponentArray) = getdata(θ)
 _nn_flat(θ) = θ
 _nn_take(::Type{T}, θ, l::_NNLeaf) where {T} = reshape(T.(view(θ, l.range)), l.dims)
 _nn_take(::Type{T}, θ, i::Int) where {T} = convert(T, θ[i])
 _nn_take(::Type{T}, θ, plan::NamedTuple) where {T} = map(l -> _nn_take(T, θ, l), plan)
+_nn_view(θ, l::_NNLeaf) = reshape(view(θ, l.range), l.dims)
+_nn_view(θ, i::Int) = θ[i]
+_nn_view(θ, plan::NamedTuple) = map(l -> _nn_view(θ, l), plan)
+_nn_params(::Type{T}, θ, plan) where {T} = _nl_within_enzyme(nothing) ? _nn_take(T, θ, plan) : _nn_view(θ, plan)
 
 # Vector inputs go in as one column: Lux's reshape(x, :, 1) would alias them, and BatchNorm
 # needs a batch dimension. `l` is the first layer: token ids reach an Embedding
@@ -96,6 +101,10 @@ _nn_input(::Type, x::AbstractArray{<:Integer}, ::Lux.Embedding) = x
 _nn_input(::Type, x::AbstractVector{<:Integer}, ::Lux.Embedding) = x
 _nn_input(::Type{T}, x::AbstractArray, l::Lux.Conv) where {T} = _nn_conv_input(T, x, l)
 _nn_input(::Type{T}, x::AbstractVector, l::Lux.Conv) where {T} = _nn_conv_input(T, x, l)
+# Outside Enzyme a vector input of type T goes in as an aliasing column (#708).
+_nn_input_alias(::Type{T}, x::Vector{T}, l) where {T} =
+    _nl_within_enzyme(nothing) || l isa Lux.Conv ? _nn_input(T, x, l) : reshape(x, :, 1)
+_nn_input_alias(::Type{T}, x, l) where {T} = _nn_input(T, x, l)
 function _nn_conv_input(::Type{T}, x, l) where {T}
     N = length(l.kernel_size) + 2
     ndims(x) == N && return _to_type(T, x)
@@ -132,9 +141,9 @@ function (f::_LuxModelFun)(x, θ)
 end
 
 function _lux_forward(f::_LuxModelFun{T}, x, θ, ::Type{T}) where {T}
-    ps = _nn_take(T, _nn_flat(θ), f.plan)
+    ps = _nn_params(T, _nn_flat(θ), f.plan)
     l = _nn_first_layer(f.chain)
-    return _nn_output(x, first(Lux.apply(f.chain, _nn_input(T, x, l), ps, f.st)), l)
+    return _nn_output(x, first(Lux.apply(f.chain, _nn_input_alias(T, x, l), ps, f.st)), l)
 end
 
 # Mixed element types (Float64 weights with dual inputs, e.g. the inner random-effect

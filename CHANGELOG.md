@@ -4,6 +4,16 @@
 
 ### Changes
 
+- Lux networks (`NNParameters`) no longer copy their weights on each Float64 call: outside
+  Enzyme the layers read views of the flat parameter vector, and a vector input is passed
+  as a column without a copy. A network weight block used only as a model-function argument
+  in `@randomEffects` is no longer copied either. The allocation of one call no longer grows
+  with the number of weights (for example 209 kB to 0.6 kB for a 768-32-1 network, and an
+  `Embedding(5000 => 32)` text model went from 23 µs to 1.7 µs per call). Under Enzyme the
+  layers still receive owned arrays (#708).
+- `VEM` with an Enzyme `adtype` runs its reverse-mode gradient passes serially, whatever
+  `serialization` is; value-only evaluations stay threaded. Threaded reverse passes
+  intermittently crashed Julia 1.12 with heap corruption (#375).
 - `SAEM` and `MCEM` update the generator of a `ContinuousTimeDiscreteStatesHMM` without
   the numeric optimizer, from the expected numbers of jumps and the expected times in each
   state, both exact given the random effects:

@@ -617,3 +617,61 @@ end
     @test collect(get_params(re; scale = :transformed)) ≈
         collect(get_params(rf; scale = :transformed)) rtol = 1.0e-5
 end
+
+# Returns 2 W'x on views of the flat weights and W'x on owned arrays, so the gradient shows
+# which arrays the layers received.
+struct _EnzOwnedProbe <: Lux.AbstractLuxLayer end
+Lux.initialparameters(::Random.AbstractRNG, ::_EnzOwnedProbe) = (; weight = ones(2, 1))
+(::_EnzOwnedProbe)(x, ps, st) = ((ps.weight isa Array ? 1.0 : 2.0) .* (ps.weight' * x), st)
+
+@testset "Enzyme smoke: Lux network in threaded VEM reverse (#375, #708)" begin
+    # Outside Enzyme the layers read views of the flat weights; under Enzyme owned arrays
+    fe = @fixedEffects begin
+        ζ = NNParameters(Chain(_EnzOwnedProbe()); function_name = :NNP)
+    end
+    nnp = get_model_funs(fe).NNP
+    xp, wp = [0.3, -0.7], [1.5, 2.0]
+    @test nnp(xp, wp)[1] == 2 * (wp' * xp)
+    gp = Enzyme.gradient(set_runtime_activity(Enzyme.Reverse), Const(w -> nnp(xp, w)[1]), wp)[1]
+    @test gp == xp
+
+    rng = Xoshiro(3)
+    N = 12
+    ID = repeat(1:N, inner = 4)
+    tt = repeat([0.25, 0.5, 0.75, 1.0], N)
+    w = rand(rng, N)[ID]
+    df = DataFrame(; ID, t = tt, w, y = sin.(2 .* tt) .+ w .+ 0.3 .* randn(rng, N)[ID] .+ 0.1 .* randn(rng, 4N))
+    chain = Chain(Dense(2, 4, tanh), Dense(4, 1))
+    m = @Model begin
+        @fixedEffects begin
+            σ = RealNumber(0.3; scale = :log)
+            ω = RealNumber(0.5; scale = :log)
+            ζ = NNParameters(chain; function_name = :NN, seed = 1)
+        end
+        @covariates begin
+            t = Covariate()
+            w = ConstantCovariate(; constant_on = :ID)
+        end
+        @randomEffects begin
+            η = RandomEffect(Normal(NN([w, 0.0], ζ)[1], ω); column = :ID)
+        end
+        @formulas begin
+            y ~ Normal(NN([t, η], ζ)[1], σ)
+        end
+    end
+    dm = DataModel(m, df; primary_id = :ID, time_col = :t)
+    ad = NoLimits.Optimization.AutoEnzyme(;
+        mode = set_runtime_activity(Enzyme.Reverse), function_annotation = Enzyme.Duplicated
+    )
+    P(adt, ser) = collect(
+        get_params(
+            fit_model(dm, NoLimits.VEM(; adtype = adt, optim_kwargs = (; maxiters = 5)); rng = Xoshiro(1), serialization = ser);
+            scale = :transformed
+        )
+    )
+    Threads.nthreads() > 1 || @info "Lux threaded VEM test runs on one thread; start Julia with --threads=4 to test the threaded reverse pass."
+    ps = P(ad, NoLimits.EnsembleSerial())
+    @test ps ≈ P(NoLimits.Optimization.AutoForwardDiff(), NoLimits.EnsembleSerial()) rtol = 1.0e-6
+    # repeated threaded fits (value-only passes threaded, reverse passes serial, #375)
+    @test all(_ -> P(ad, NoLimits.EnsembleThreads()) == ps, 1:5)
+end

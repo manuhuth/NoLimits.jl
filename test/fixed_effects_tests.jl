@@ -404,6 +404,29 @@ end
     @test_throws "(W, H, C)" mf.NNC(img[:, :, 1], pc)
 end
 
+# Bytes of one call, inside a function so that no global dispatch is counted.
+_fe_nn_alloc(f, x, θ) = (f(x, θ); @allocated f(x, θ))
+
+@testset "Lux NN Float64 call does not copy the weights (#708)" begin
+    ext = Base.get_extension(NoLimits, :NoLimitsLuxExt)
+    allocs = Int[]
+    for n in (16, 1024)
+        fe = @fixedEffects begin
+            ζ = NNParameters(Chain(Dense(n, 8, tanh), Dense(8, 1)); function_name = :NN)
+        end
+        f = get_model_funs(fe).NN
+        θ = collect(NoLimits.get_params(fe).ζ.value)
+        x = collect(range(-1.0, 1.0; length = n))
+        # same result as the owned arrays that Enzyme gets
+        owned = ext._nn_take(Float64, θ, f.plan)
+        @test f(x, θ) == first(Lux.apply(f.chain, reshape(copy(x), :, 1), owned, f.st))[:, 1]
+        push!(allocs, _fe_nn_alloc(f, x, θ))
+    end
+    # 1.2 kB of weights at n = 16, 66 kB at n = 1024: only the layer outputs are allocated
+    @test allocs[2] <= allocs[1] + 64
+    @test allocs[2] <= 4096
+end
+
 @testset "FixedEffects logprior" begin
     fe = @fixedEffects begin
         a = RealNumber(1.0, prior = Normal(0.0, 1.0))

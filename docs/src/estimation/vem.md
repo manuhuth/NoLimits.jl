@@ -74,8 +74,9 @@ VEM takes the same optimizer keywords as [`Laplace`](@ref) and [`MLE`](@ref):
   NamedTuple you pass replaces these defaults.
 - `adtype`: the default `AutoForwardDiff()` differentiates batch by batch in forward mode.
   Reverse mode through Enzyme differentiates each batch's ELBO over the fixed effects and
-  that batch's variational parameters in one pass (batches threaded like the default) and pays
-  off for roughly 100 or more fixed-effect coordinates.
+  that batch's variational parameters in one pass and pays off for roughly 100 or more
+  fixed-effect coordinates. The reverse passes run one after another on the calling task
+  (see below).
 - `lb`, `ub`, `ignore_model_bounds`: bounds on the transformed fixed-effect scale, resolved
   as for the other methods (model-declared bounds by default). The variational parameters
   are unbounded, so optimizers that need finite bounds on every coordinate
@@ -251,6 +252,13 @@ per-batch work (ELBO and gradient, initialization, refinement, importance sampli
 EBEs) over Julia threads; `EnsembleSerial()` runs it on one thread. Random draws are made
 before the threaded loops and batch results are summed in batch order, so a threaded fit is
 bitwise equal to a serial one with the same `rng`, for every `adtype`.
+
+With an Enzyme `adtype` the reverse-mode gradient passes always run serially on the task
+that calls `fit_model`, whatever `serialization` is; only the value-only evaluations are
+threaded. Threaded Enzyme reverse passes intermittently corrupted the Julia heap on Julia
+1.12 (a segmentation fault or "GC error (probable corruption)" after tens to hundreds of
+fits, issue #375). Calling `fit_model` from a task that can move between threads, for
+example inside `Threads.@spawn`, is not covered by this guard.
 
 Stochastic VEM (a random subset of batches per optimizer iteration) is a wrapper around the method: `fit_model(dm, MiniBatch(VEM(); schedule = 50))`. See [Mini-batching](minibatch.md).
 
