@@ -2879,6 +2879,11 @@ function _saem_in_bounds(θ, lower, upper, s, k)
     return k == 0 ? lo <= x <= hi : lo[k] <= x[k] <= hi[k]
 end
 
+# Probe moves of the scale-term search, in order of preference: the first that stays inside the
+# declared bounds is used. Factors c (or shifts log(c)) for spreads, shifts h for annealed means.
+const _SAEM_SCALE_PROBES = ((0.9, 0.8), (1 / 0.9, 1 / 0.8), (0.99, 0.98), (1 / 0.99, 1 / 0.98))
+const _SAEM_SHIFT_PROBES = (1.0, -1.0, 0.01, -0.01)
+
 # How the change θ -> θn(c), c in `cs`, scales the random effect: (; comps, power) when it
 # multiplies the SDs of `comps` by c^power in all individuals and changes nothing else.
 function _saem_scale_effect(moments, θ, θn, cs = (0.9, 0.8))
@@ -2931,10 +2936,10 @@ function _saem_scale_terms(dm::DataModel, θ, family::NamedTuple, free_names; an
                 (v isa AbstractMatrix || length(v) > d) && continue
                 for k in (v isa Number ? (0,) : eachindex(v))
                     trial = _SAEMScaleTerm(re, s, k, Int[], false, 1.0, false, 1:1, 1.0)
-                    # probes stay inside the declared bounds (#725)
-                    i = findfirst(h -> _saem_in_bounds(_saem_scale_theta((trial,), θ, [h]), lower, upper, s, k), (1.0, -1.0))
+                    # probes stay inside the declared bounds: else the reverse direction or a smaller move (#725)
+                    i = findfirst(h -> _saem_in_bounds(_saem_scale_theta((trial,), θ, [h]), lower, upper, s, k), _SAEM_SHIFT_PROBES)
                     i === nothing && continue
-                    h = (1.0, -1.0)[i]
+                    h = _SAEM_SHIFT_PROBES[i]
                     M0, M = _saem_try_moments(moments, θ), _saem_try_moments(moments, _saem_scale_theta((trial,), θ, [h]))
                     (M0 === nothing || M === nothing) && continue
                     Δ = [isapprox(V, V0) ? m - m0 : fill(NaN, d) for ((m0, V0), (m, V)) in zip(M0, M)]
@@ -2968,10 +2973,10 @@ function _saem_scale_terms(dm::DataModel, θ, family::NamedTuple, free_names; an
                 for add in (false, true)
                     trial = _SAEMScaleTerm(re, s, k, Int[], add, 1.0, false, 1:1, 0.0)
                     probe(c) = _saem_scale_theta((trial,), θ, [log(c)])
-                    # probes stay inside the declared bounds: else the reverse direction (#725)
-                    cs = findfirst(cs -> all(c -> _saem_in_bounds(probe(c), lower, upper, s, k), cs), ((0.9, 0.8), (1 / 0.9, 1 / 0.8)))
+                    # probes stay inside the declared bounds: else the reverse direction or a smaller move (#725)
+                    cs = findfirst(cs -> all(c -> _saem_in_bounds(probe(c), lower, upper, s, k), cs), _SAEM_SCALE_PROBES)
                     cs === nothing && continue
-                    e = _saem_scale_effect(moments, θ, probe, ((0.9, 0.8), (1 / 0.9, 1 / 0.8))[cs])
+                    e = _saem_scale_effect(moments, θ, probe, _SAEM_SCALE_PROBES[cs])
                     (e === nothing || any(taken[e.comps])) && continue
                     taken[e.comps] .= true
                     push!(terms, _SAEMScaleTerm(re, s, k, e.comps, add, e.power, fam in (:lognormal, :mvlognormal), (n + 1):(n + 1), 0.0))

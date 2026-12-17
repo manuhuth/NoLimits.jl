@@ -505,7 +505,8 @@ end
             (:(MvNormal([m, 0.0], Diagonal(v))), [(:v, [1], 0.5), (:v, [2], 0.5)]),
             (:(MvNormal([m, 0.0], Diagonal([s, exp(m2)]))), [(:s, [1], 0.5), (:m2, [2], 0.5)]),
             (:(MvNormal([m, 0.0], Ω)), [(:Ω, [1, 2], 1.0)]), (:(MvNormal([m, 0.0], Symmetric(Ω * Ω))), []),
-            # probes leave the domain of log (s < -log(0.9)) or of sqrt (m + log(0.9) < 0.15) (#725)
+            # probes leave the domain of log (s < -log(0.9)) or of sqrt (m + log(0.9) < 0.15), and
+            # only moves of w by 1% stay inside its bounds (#725)
             (:(Normal(log(s), sqrt(m - 0.15) * w)), [(:w, [1], 1.0)]),
         )
         model = @eval @Model begin
@@ -513,7 +514,7 @@ end
                 m = RealNumber(0.2)
                 m2 = RealNumber(0.3)
                 s = RealNumber(0.5, scale = :log)
-                w = RealNumber(0.3, scale = :log, lower = 0.25)
+                w = RealNumber(0.3, scale = :log, lower = 0.25, upper = 0.32)
                 v = RealVector([0.5, 0.7], scale = [:log, :log])
                 Ω = RealPSDMatrix([0.5 0.1; 0.1 0.4], scale = :cholesky)
             end
