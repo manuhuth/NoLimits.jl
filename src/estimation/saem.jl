@@ -5207,7 +5207,7 @@ function _saem_Q_current_batch(
         anneal_sds::NamedTuple, ::Type{T}
     ) where {F, I, C, B, T}
     if get_n_b(info) == 0
-        # Chain-independent contribution — evaluate once at full weight.
+        # Chain-independent contribution: evaluate once at full weight.
         logf = logf_fn(dm, info, θ, T[], const_cache, cache; anneal_sds = anneal_sds)
         isfinite(logf) || return (zero(T), false)
         return (convert(T, wb * logf), true)
