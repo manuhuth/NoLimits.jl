@@ -38,9 +38,8 @@
   that enter `@formulas` or the ODE blocks keep the forward pass they share with the random
   effects. A network in a random-effect mean no longer multiplies the cost of a gradient by
   its number of weights: on a head with 6,161 weights over 768-dimensional embeddings, 100
-  individuals and 4 threads, a Laplace gradient took 0.17 s instead of 42 s, with 6 network
-  calls per individual instead of 517, and agreed with the default gradient to about 1e-16
-  relative. The default `AutoForwardDiff()` path is unchanged and remains faster for small
+  individuals, a Laplace gradient makes 6 network calls per individual instead of 517
+  and agrees with the default gradient to about 1e-16 relative. The default `AutoForwardDiff()` path is unchanged and remains faster for small
   models. Batches on the nested (block-arrow), kink, support-edge or mixture paths, FOCE,
   the Hutchinson log-determinant gradient and the Wald Hessian keep forward mode. The
   reverse passes run on one task (#375), and an Enzyme error falls back to the forward-mode
