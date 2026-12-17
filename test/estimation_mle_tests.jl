@@ -1091,6 +1091,9 @@ end
         @test_logs (:info, r"Laplace has no reverse-mode option") NoLimits._hint_reverse_mode(
             dm, NoLimits.Laplace(), NamedTuple()
         )
+        @test_logs (:info, r"SAEM fit .*pass `adtype = Optimization.AutoEnzyme\(\)` to SAEM") NoLimits._hint_reverse_mode(
+            dm, NoLimits.SAEM(), NamedTuple()
+        )
         # constants are not free parameters
         n = length(NoLimits.get_θ0_transformed(NoLimits.get_fixed(NoLimits.get_model(dm))))
         NoLimits._REVERSE_MODE_HINT_THRESHOLD[] = n - 1

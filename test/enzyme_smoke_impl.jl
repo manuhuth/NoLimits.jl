@@ -464,18 +464,97 @@ end
         @test est(f_en) ≈ est(f_fd) rtol = 1.0e-2
     end
 
-    # SAEM refuses Enzyme when its M-step is numeric (here a and g) and keeps working
-    # when every free parameter has a closed-form update (a and g held constant) (#527).
-    saem(adt) = NoLimits.SAEM(; adtype = adt, maxiters = 3, progress = false, louis = false)
-    @test_throws ArgumentError fit_model(
-        dm, saem(NoLimits.Optimization.AutoEnzyme()); rng = Xoshiro(7), serialization = ser
+    # SAEM numeric M-step (a and g) under Enzyme (#715; refused before, #527). With the
+    # default 4 LBFGS iterations per M-step the fits differ by a few percent (ForwardDiff
+    # with at most 12 parameters carries a BFGS preconditioner across M-steps), so the
+    # M-steps are solved to convergence here.
+    saem(adt; kw...) = NoLimits.SAEM(;
+        adtype = adt, maxiters = 8, progress = false, louis = false,
+        optim_kwargs = (; iterations = 200, g_abstol = 1.0e-9), kw...
     )
+    for kw in (NamedTuple(), (; mstep_sa_on_params = false), (; builtin_stats = :none))
+        s_fd = fit_model(dm, saem(NoLimits.Optimization.AutoForwardDiff(); kw...); rng = Xoshiro(7))
+        s_en = fit_model(dm, saem(NoLimits.Optimization.AutoEnzyme(); kw...); rng = Xoshiro(7))
+        @test est(s_en) ≈ est(s_fd) rtol = 1.0e-8
+        # the silent failure of #527 left a and g at their start values
+        @test abs(est(s_en)[1] - 0.5) > 0.05 && abs(est(s_en)[2] - 0.2) > 0.01
+    end
     cst = (; a = 0.5, g = 0.2)
     s_fd = fit_model(dm, saem(NoLimits.Optimization.AutoForwardDiff()); constants = cst, rng = Xoshiro(7), serialization = ser)
     s_en = fit_model(dm, saem(NoLimits.Optimization.AutoEnzyme()); constants = cst, rng = Xoshiro(7), serialization = ser)
     @test est(s_en) == est(s_fd)
 end
 
+
+const _NL715_CH = Lux.Chain(Lux.Dense(6 => 3, tanh), Lux.Dense(3 => 1))
+
+@testset "Enzyme smoke: SAEM and MCEM M-step for network weights (rev) (#715)" begin
+    rng = Xoshiro(5)
+    embs = [randn(rng, 6) for _ in 1:12]
+    df = DataFrame(
+        ID = repeat(1:12, inner = 4), t = repeat(1.0:4, 12),
+        y = 1 .+ 0.5 .* randn(rng, 48), emb = repeat(embs, inner = 4)
+    )
+    m = @Model begin
+        @fixedEffects begin
+            μ = RealNumber(0.0)
+            σ = RealNumber(0.3; scale = :log)
+            ω = RealNumber(0.5; scale = :log)
+            ζ = NNParameters(_NL715_CH; function_name = :HEAD, seed = 0)
+        end
+        @covariates begin
+            t = Covariate()
+            emb = ConstantCovariate(; constant_on = :ID)
+        end
+        @randomEffects begin
+            η = RandomEffect(Normal(μ + HEAD(emb, ζ)[1], ω); column = :ID)
+        end
+        @formulas begin
+            y ~ Normal(η, σ)
+        end
+    end
+    dm = DataModel(m, df; primary_id = :ID, time_col = :t)
+    AF, AE = NoLimits.Optimization.AutoForwardDiff(), NoLimits.Optimization.AutoEnzyme()
+
+    # The Q1 M-step objective, differentiated the way OptimizationBase does (objective
+    # passed as `Const`), equals the ForwardDiff gradient.
+    _, infos, cc = NoLimits._build_re_batch_infos(dm, NamedTuple())
+    llc = NoLimits.build_ll_cache(dm)
+    fe = NoLimits.get_fixed(NoLimits.get_model(dm))
+    θt = NoLimits.get_transform(fe)(get_θ0_untransformed(fe))
+    ax = getaxes(θt)
+    names = collect(keys(ax[1]))
+    bch = [[randn(Xoshiro(bi + c), max(info.n_b, 1)) for c in 1:2] for (bi, info) in enumerate(infos)]
+    obj = NoLimits._SAEMQ1Objective(
+        z -> ComponentArray(θt .+ z, ax), NoLimits.get_inverse_transform(fe), θt, ax, names,
+        dm, infos, cc, llc, bch, 2, nothing, nothing, NamedTuple(), NoLimits.EnsembleSerial(),
+        nothing, nothing, true, NamedTuple(), nothing, NoLimits._SAEMMStepCurvature(),
+        (θ = Ref{Union{Nothing, Vector{Float64}}}(nothing), obj = Ref(NaN)), false
+    )
+    z0 = 0.1 .* randn(Xoshiro(3), length(θt))
+    OB = NoLimits.Optimization.OptimizationBase
+    AEn = NoLimits.SAEM(; adtype = AE).adtype   # runtime activity, as in a fit
+    inst = OB.instantiate_function(NoLimits._mstep_plain_optf(obj, AEn), z0, AEn, nothing; g = true)
+    g_en = zeros(length(z0))
+    inst.grad(g_en, z0)
+    g_fd = ForwardDiff.gradient(z -> obj(z, nothing), z0)
+    @test all(isfinite, g_fd) && norm(g_fd) > 0
+    @test g_en ≈ g_fd rtol = 1.0e-10
+
+    # Short fits: every free parameter except σ (closed form) is on the numeric Q2 M-step,
+    # which uses the plain optimizer for both backends, so the fits agree closely.
+    tr(r) = collect(get_params(r; scale = :transformed))
+    θ0 = collect(θt)
+    for est in (
+            adt -> NoLimits.SAEM(; adtype = adt, maxiters = 9, progress = false, louis = false),
+            adt -> NoLimits.MCEM(; adtype = adt, maxiters = 2, progress = false, louis = false),
+        )
+        r_fd = fit_model(dm, est(AF); rng = Xoshiro(1))
+        r_en = fit_model(dm, est(AE); rng = Xoshiro(1))
+        @test tr(r_en) ≈ tr(r_fd) rtol = 1.0e-6
+        @test maximum(abs, tr(r_en)[4:end] .- θ0[4:end]) > 1.0e-3   # network weights moved
+    end
+end
 
 # #432: a non-const global named like a covariate (seeded into the RE builder before the fix)
 _nl432_w = [0.0]

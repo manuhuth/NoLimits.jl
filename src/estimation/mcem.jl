@@ -242,9 +242,11 @@ marginal likelihood that `Laplace`/`FOCEI`/`GHQuadrature` maximize.
   increase the Monte Carlo Q-function (generalized EM, Dempster, Laird & Rubin 1977), whose
   maximizer is itself only known up to Monte Carlo error, so a few quasi-Newton iterations
   per EM iteration suffice; the EM fixed point is unchanged.
-- `adtype`: AD backend for the M-step. Defaults to `AutoForwardDiff()`.
-  Any `adtype` other than ForwardDiff or FiniteDiff evaluates the numeric M-step objective
-  serially, whatever `serialization` is.
+- `adtype`: AD backend for the M-step. Defaults to `AutoForwardDiff()`, whose gradient
+  cost grows with the number of numerically optimized parameters (e.g. network weights).
+  `AutoEnzyme()` (reverse mode, after `using Enzyme`) is supported for networks other
+  than SimpleChains. Any `adtype` other than ForwardDiff or FiniteDiff evaluates the
+  numeric M-step objective serially, whatever `serialization` is.
 - `e_step`: E-step strategy. Either [`MCEM_MCMC`](@ref) or [`MCEM_IS`](@ref). When
   omitted, defaults to `MCEM_MCMC` constructed from the legacy keyword arguments below.
 - `sampler`: (legacy) E-step sampler; used when `e_step` is not provided. Defaults to `SaemixMH()`.

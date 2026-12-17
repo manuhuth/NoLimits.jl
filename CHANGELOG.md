@@ -14,6 +14,16 @@
 - `VEM` with an Enzyme `adtype` runs its reverse-mode gradient passes serially, whatever
   `serialization` is; value-only evaluations stay threaded. Threaded reverse passes
   intermittently crashed Julia 1.12 with heap corruption (#375).
+- `SAEM` accepts `adtype = AutoEnzyme()` when parameters are optimized numerically in the
+  M-step (#715); it raised an `ArgumentError` before (#527). Reverse mode makes the M-step
+  for network weights evaluate the model a fixed number of times per gradient instead of
+  once per 12 weights. Two causes are fixed: the Q1 M-step objective, a closure, wrote the
+  active parameters into a captured variable, so the gradient that OptimizationBase obtains
+  from Enzyme was zero and the optimizer returned the start values; and the current-sample
+  Q evaluation called the density on an abstractly typed batch, which Enzyme rejected with
+  `EnzymeNoTypeError`. As in `MCEM`, the differentiated M-step objectives run serially
+  under Enzyme. ForwardDiff fits are unchanged. `MCEM` with `AutoEnzyme()` is now covered
+  by tests for network weights and documented.
 - `SAEM` and `MCEM` update the generator of a `ContinuousTimeDiscreteStatesHMM` without
   the numeric optimizer, from the expected numbers of jumps and the expected times in each
   state, both exact given the random effects:

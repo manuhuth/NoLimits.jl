@@ -342,6 +342,78 @@ end
 _mstep_value_cache_on(adtype) =
     adtype isa Union{Optimization.AutoForwardDiff, Optimization.AutoFiniteDiff}
 
+# The SAEM numeric (Q1) M-step objective. A functor, not a closure: the closure's `θt_full`
+# was the enclosing function's variable (a `Core.Box`, like `s`), so each call stored the
+# active parameters in captured memory. OptimizationBase passes the objective to Enzyme as
+# `Const`, which drops derivatives through such stores: zero gradient, and LBFGS stayed at
+# the start values without an error (#527, #715).
+struct _SAEMQ1Objective{FZ, IT, TC, AX, D, CC, LC, BC, SS, QC, AS, SE, QF, ST, P, X, OC}
+    θt_from_z::FZ
+    inv_transform::IT
+    θ_const_t::TC
+    axs_full::AX
+    free_names::Vector{Symbol}
+    dm::D
+    batch_infos::Vector{REBatchInfo}
+    const_cache::CC
+    ll_cache::LC
+    b_chains::BC
+    n_chains::Int
+    store::SS
+    q_cache::QC
+    anneal_sds::AS
+    serialization::SE
+    q_from_stats::QF   # `nothing` unless custom sufficient statistics are set
+    s::ST
+    sa_on_params::Bool
+    penalty::P
+    extra_objective::X
+    curv::_SAEMMStepCurvature
+    obj_cache::OC
+    cache_on::Bool
+end
+
+function (o::_SAEMQ1Objective)(z, p)
+    any(isnan, z) && return eltype(z)(Inf)
+    θt_free_loc = o.θt_from_z(z)
+    θt_vec = θt_free_loc
+    use_cache = o.cache_on && eltype(θt_free_loc) === Float64
+    cached_θ = o.obj_cache.θ[]
+    if use_cache && cached_θ !== nothing && length(cached_θ) == length(θt_vec)
+        _maxabsdiff(θt_vec, cached_θ) == 0.0 && return o.obj_cache.obj[]
+    end
+    T = eltype(θt_free_loc)
+    θt_full = ComponentArray(T.(o.θ_const_t), o.axs_full)
+    for name in o.free_names
+        setproperty!(θt_full, name, getproperty(θt_free_loc, name))
+    end
+    θu = o.inv_transform(θt_full)
+    dm = o.dm
+    Q = if o.q_from_stats !== nothing
+        o.q_from_stats(o.s, θu, dm)
+    elseif o.sa_on_params
+        _saem_Q_current(
+            dm, o.batch_infos, θu, o.const_cache, o.ll_cache, o.b_chains, o.n_chains;
+            serialization = o.serialization, anneal_sds = o.anneal_sds
+        )
+    else
+        _saem_Q(
+            dm, o.batch_infos, θu, o.const_cache, o.ll_cache, o.store;
+            serialization = o.serialization, q_cache = o.q_cache, anneal_sds = o.anneal_sds
+        )
+    end
+    !isfinite(Q) && return T(Inf)
+    obj = -Q + _penalty_value(θu, o.penalty)
+    o.extra_objective === nothing || (obj += o.extra_objective(θu))
+    !isfinite(obj) && return T(Inf)
+    _saem_mstep_record!(o.curv, z, obj)
+    if use_cache
+        o.obj_cache.θ[] = copyto!(Vector{Float64}(undef, length(θt_vec)), θt_vec)
+        o.obj_cache.obj[] = obj
+    end
+    return obj
+end
+
 # ── anneal_to_fixed helpers ──────────────────────────────────────────────────
 
 function _saem_validate_anneal(anneal_to_fixed, anneal_schedule, dm, θ_const_u)
@@ -534,9 +606,15 @@ that `Laplace`/`FOCEI`/`GHQuadrature` maximize.
   and convergence tolerances (max-norm gradient < 1e-4, relative function improvement
   < 1e-6) appropriate for the approximate M-step in SAEM — tight convergence is
   unnecessary since the SA step-size γ already limits how far θ moves.
-- `adtype`: AD backend for the M-step. Defaults to `AutoForwardDiff()`. `AutoEnzyme()` is
-  supported only when every free parameter has a closed-form update; when the M-step
-  optimizes parameters numerically, `fit_model` raises an `ArgumentError`.
+- `adtype`: AD backend for the numeric M-step. Defaults to `AutoForwardDiff()`, whose
+  gradient costs one model evaluation per 12 numerically optimized parameters, for each
+  sample the M-step averages over (the current chains, or up to `q_store_max` snapshots
+  with `mstep_sa_on_params = false`). For network weights this cost grows with the number
+  of weights; fewer chains or snapshots and a smaller M-step `maxiters` in `optim_kwargs`
+  reduce it. `AutoEnzyme()` (reverse mode, after `using Enzyme`) evaluates the model a
+  fixed number of times per gradient whatever the number of parameters; the
+  differentiated M-step objectives then run serially, whatever `serialization` is.
+  Enzyme does not differentiate SimpleChains networks.
 - `sampler`: Sampler for the E-step. Defaults to `SaemixMH()` (saemix-style 3-kernel MH,
   no Turing overhead). Pass `AdaptiveNoLimitsMH()` (native as well) or a Turing.jl sampler
   such as `MH()` or `NUTS()` (needs `import Turing`).
@@ -5120,6 +5198,32 @@ end
 # Used when mstep_sa_on_params=true: O(N × n_chains) vs O(q_store_max × N) for _saem_Q.
 # Shared core, parameterized like `_saem_Q_core` (Q vs Q2 density). Each chain is a
 # separate E-step draw, so Q is the chain average of the log-densities.
+# Chain loop of one batch for `_saem_Q_current_core`. A function barrier like
+# `_saem_Q_batch_acc`: only here is `info` concrete, so `logf` is inferred, which Enzyme
+# needs (an abstract `info` made the M-step fail with `EnzymeNoTypeError`, #527/#715).
+function _saem_Q_current_batch(
+        logf_fn::F, dm::DataModel, info::I, θ::ComponentArray,
+        const_cache::REConstantsCache, cache::C, b_bi::B, n_chains::Int, wb, inv_nc,
+        anneal_sds::NamedTuple, ::Type{T}
+    ) where {F, I, C, B, T}
+    if get_n_b(info) == 0
+        # Chain-independent contribution — evaluate once at full weight.
+        logf = logf_fn(dm, info, θ, T[], const_cache, cache; anneal_sds = anneal_sds)
+        isfinite(logf) || return (zero(T), false)
+        return (convert(T, wb * logf), true)
+    end
+    acc = zero(T)
+    for c in 1:n_chains
+        logf = logf_fn(
+            dm, info, θ, b_bi[c], const_cache, cache;
+            anneal_sds = anneal_sds
+        )
+        isfinite(logf) || return (acc, false)
+        acc += wb * (inv_nc * logf)
+    end
+    return (acc, true)
+end
+
 function _saem_Q_current_core(
         logf_fn::F, dm::DataModel,
         batch_infos::Vector{REBatchInfo},
@@ -5133,6 +5237,25 @@ function _saem_Q_current_core(
     ) where {F}
     Tθ = eltype(θ)
     inv_nc = one(Tθ) / n_chains
+    if !(serialization isa SciMLBase.EnsembleThreads)
+        # Plain loop, no closure or atomic: the form Enzyme differentiates. Summed in batch
+        # order, so bitwise equal to the threaded branch below.
+        cache = ll_cache isa Vector ? ll_cache[1] : ll_cache
+        total = zero(Tθ)
+        for bi in eachindex(batch_infos)
+            info = batch_infos[bi]
+            wb = _batch_weight(dm, get_inds(info))
+            # zero weight (e.g. a batch outside a scaled MiniBatch subset): skip its stale draws
+            iszero(wb) && continue
+            part::Tθ, ok::Bool = _saem_Q_current_batch(
+                logf_fn, dm, info, θ, const_cache, cache, b_chains[bi], n_chains, wb,
+                inv_nc, anneal_sds, Tθ
+            )
+            ok || return Tθ(Inf)
+            total += part
+        end
+        return total
+    end
     # Per-batch parts, summed in batch order below: the result does not depend on the
     # schedule and is bitwise the same under EnsembleSerial and EnsembleThreads.
     parts = Vector{Tθ}(undef, length(batch_infos))
@@ -5141,25 +5264,13 @@ function _saem_Q_current_core(
         bad[] && return
         info = batch_infos[bi]
         wb = _batch_weight(dm, get_inds(info))
-        # zero weight (e.g. a batch outside a scaled MiniBatch subset): skip its stale draws
         iszero(wb) && (parts[bi] = zero(Tθ); return)
-        if get_n_b(info) == 0
-            # Chain-independent contribution — evaluate once at full weight.
-            logf = logf_fn(dm, info, θ, Tθ[], const_cache, cache; anneal_sds = anneal_sds)
-            isfinite(logf) || (bad[] = true; return)
-            parts[bi] = wb * logf
-            return
-        end
-        acc = zero(Tθ)
-        for c in 1:n_chains
-            logf = logf_fn(
-                dm, info, θ, b_chains[bi][c], const_cache, cache;
-                anneal_sds = anneal_sds
-            )
-            isfinite(logf) || (bad[] = true; return)
-            acc += wb * (inv_nc * logf)
-        end
-        parts[bi] = acc
+        part::Tθ, ok::Bool = _saem_Q_current_batch(
+            logf_fn, dm, info, θ, const_cache, cache, b_chains[bi], n_chains, wb,
+            inv_nc, anneal_sds, Tθ
+        )
+        ok || (bad[] = true; return)
+        parts[bi] = part
     end
     bad[] && return Tθ(Inf)
     total = zero(Tθ)
@@ -5303,20 +5414,6 @@ function _saem_numeric_mstep_names(
         union!(cf_set, base_free_names)   # custom closed-form handles everything
     end
     return [n for n in base_free_names if !(n in cf_set)]
-end
-
-# The numeric M-step differentiates its objective with `adtype`; under Enzyme that fails
-# with an internal error (#527), while a closed-form-only fit never differentiates.
-function _saem_check_enzyme_mstep(adtype, numeric_params::Vector{Symbol})
-    (adtype isa Optimization.AutoEnzyme && !isempty(numeric_params)) || return nothing
-    throw(
-        ArgumentError(
-            "SAEM does not support adtype = AutoEnzyme() when the M-step optimizes " *
-                "parameters numerically (here $(numeric_params)). Use AutoForwardDiff() " *
-                "(the default) or AutoFiniteDiff(), or a model whose parameters all have " *
-                "closed-form updates (see `builtin_stats`)."
-        )
-    )
 end
 
 function _saem_log_closed_form_plan(
@@ -5794,13 +5891,6 @@ function _fit_model(
         # whole Q2 set into the joint Q1 M-step (exact joint maximizer of Q + extra).
         Symbol[]
     end
-    _saem_check_enzyme_mstep(
-        method.adtype,
-        _saem_numeric_mstep_names(
-            re_cov_params, re_mean_params, resid_var_param, hmm_emission_params,
-            has_custom_closed_form, base_free_names
-        )
-    )
     _saem_log_closed_form_plan(
         method.saem.builtin_stats, builtin_stats_mode, builtin_cf_elig,
         re_cov_params, re_mean_params, resid_var_param, hmm_emission_params,
@@ -5883,6 +5973,8 @@ function _fit_model(
     )
 
     q_cache = _init_saem_q_cache(T0, length(batch_infos), serialization)
+    # the differentiated M-step objectives run serially for non-ForwardDiff backends (#583)
+    mstep_serialization = _ad_serialization(method.adtype, serialization)
 
     effective_n_chains = _saem_effective_chains(
         method.saem.n_chains,
@@ -6395,13 +6487,13 @@ function _fit_model(
                         Q2val = if method.saem.mstep_sa_on_params
                             _saem_Q2_current(
                                 dm, batch_infos, θu_q2, const_cache, ll_cache,
-                                b_chains, effective_n_chains; serialization = serialization,
+                                b_chains, effective_n_chains; serialization = mstep_serialization,
                                 anneal_sds = anneal_sds
                             )
                         else
                             _saem_Q2(
                                 dm, batch_infos, θu_q2, const_cache, ll_cache,
-                                sample_store; serialization = serialization,
+                                sample_store; serialization = mstep_serialization,
                                 anneal_sds = anneal_sds
                             )
                         end
@@ -6496,67 +6588,21 @@ function _fit_model(
                 obj_cache = (θ = Ref{Union{Nothing, Vector{Float64}}}(nothing), obj = Ref(NaN))
                 cache_on = _mstep_value_cache_on(method.adtype)
                 obj_at_new = nothing
-                # Single-assignment aliases for the captured per-iteration state: the
-                # `*_iter` locals (and `axs_free`) are assigned twice per iteration, so
-                # capturing them directly boxes them (`Core.Box`) and dynamically types
-                # the θt_full rebuild in every M-step objective evaluation. The free
-                # vector is a closure-LOCAL (`θt_free_loc`): the objective must not
-                # write through to the outer `θt_free`, which the non-finite-solution
-                # path reads after the solve expecting the pre-solve iterate.
-                θ_const_t_obj = θ_const_t_iter
-                axs_full_obj = axs_full_iter
-                free_names_obj = free_names_iter
-                axs_free_obj = axs_free
                 # Anchored at the current iterate, as for Q2. The objective cache below is keyed on
                 # θt and lives inside this loop; with a per-iteration anchor, z = 0 means a different
                 # θt each iteration, so hoisting the cache would make it permanently stale.
                 _, s_pc_m, _θt_from_z, _z_from_θt = _precondition_maps(
                     get_model(dm), free_names_iter, θt_free, axs_free, _precondition_on(method)
                 )
-                function obj_only(z, p)
-                    any(isnan, z) && return eltype(z)(Inf)
-                    θt_free_loc = _θt_from_z(z)
-                    θt_vec = θt_free_loc
-                    use_cache = cache_on && eltype(θt_free_loc) === Float64
-                    cached_θ = obj_cache.θ[]
-                    if use_cache && cached_θ !== nothing && length(cached_θ) == length(θt_vec)
-                        maxdiff = _maxabsdiff(θt_vec, cached_θ)
-                        if maxdiff == 0.0
-                            return obj_cache.obj[]
-                        end
-                    end
-                    T = eltype(θt_free_loc)
-                    θt_full = ComponentArray(T.(θ_const_t_obj), axs_full_obj)
-                    for name in free_names_obj
-                        setproperty!(θt_full, name, getproperty(θt_free_loc, name))
-                    end
-                    θu = inv_transform(θt_full)
-                    Q = if method.saem.suffstats !== nothing &&
-                            method.saem.q_from_stats !== nothing
-                        method.saem.q_from_stats(s, θu, dm)
-                    elseif method.saem.mstep_sa_on_params
-                        _saem_Q_current(
-                            dm, batch_infos, θu, const_cache, ll_cache,
-                            b_chains, effective_n_chains;
-                            serialization = serialization, anneal_sds = anneal_sds
-                        )
-                    else
-                        _saem_Q(
-                            dm, batch_infos, θu, const_cache, ll_cache, sample_store;
-                            serialization = serialization, q_cache = q_cache, anneal_sds = anneal_sds
-                        )
-                    end
-                    !isfinite(Q) && return T(Inf)
-                    obj = -Q + _penalty_value(θu, penalty)
-                    extra_objective === nothing || (obj += extra_objective(θu))
-                    !isfinite(obj) && return T(Inf)
-                    _saem_mstep_record!(mstep_curv, z, obj)
-                    if use_cache
-                        obj_cache.θ[] = copyto!(Vector{Float64}(undef, length(θt_vec)), θt_vec)
-                        obj_cache.obj[] = obj
-                    end
-                    return obj
-                end
+                obj_only = _SAEMQ1Objective(
+                    _θt_from_z, inv_transform, θ_const_t_iter, axs_full_iter, free_names_iter, dm,
+                    batch_infos,
+                    const_cache, ll_cache, b_chains, effective_n_chains, sample_store, q_cache,
+                    anneal_sds, mstep_serialization,
+                    method.saem.suffstats !== nothing ? method.saem.q_from_stats : nothing,
+                    s, method.saem.mstep_sa_on_params, penalty, extra_objective, mstep_curv,
+                    obj_cache, cache_on
+                )
 
                 optf = _saem_mstep_optf(
                     obj_only, method.adtype, length(θt_free);
