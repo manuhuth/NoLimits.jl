@@ -42,7 +42,9 @@
   calls per individual instead of 517, and agreed with the default gradient to about 1e-16
   relative. The default `AutoForwardDiff()` path is unchanged and remains faster for small
   models. Batches on the nested (block-arrow), kink, support-edge or mixture paths, FOCE,
-  the Hutchinson log-determinant gradient and the Wald Hessian keep forward mode.
+  the Hutchinson log-determinant gradient and the Wald Hessian keep forward mode. The
+  reverse passes run on one task (#375), and an Enzyme error falls back to the forward-mode
+  gradient with one warning.
   `GHQuadrature` still supports forward mode only, which its docstring now states.
 - `SAEM` and `MCEM` update the generator of a `ContinuousTimeDiscreteStatesHMM` without
   the numeric optimizer, from the expected numbers of jumps and the expected times in each

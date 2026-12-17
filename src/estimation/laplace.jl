@@ -380,11 +380,13 @@ mutable struct _LaplaceCache{T, B, G, A, H}
     # (modes), and the last solve per batch (`missing`: failed)
     power_mode::Any
     power::Vector{Any}
+    # an Enzyme reverse pass failed in this fit: forward-mode outer gradient from then on
+    rev_failed::Bool
     # explicit inner ctor: the auto outer ctor leaves T unbound for θ_cache=nothing (Aqua, 1.10)
     function _LaplaceCache{T, B, G, A, H}(θ_cache, bstar_cache, grad_cache, ad_cache, hess_cache) where {T, B, G, A, H}
         return new{T, B, G, A, H}(
             θ_cache, bstar_cache, grad_cache, ad_cache, hess_cache, nothing, nothing, nothing, false,
-            nothing, false, nothing, Any[nothing for _ in bstar_cache.b_star]
+            nothing, false, nothing, Any[nothing for _ in bstar_cache.b_star], false
         )
     end
 end
@@ -3603,7 +3605,10 @@ Hessian that is not positive definite.
   (`use_hutchinson = false`); batches handled by the nested (block-arrow), kink, support-edge
   or mixture paths, FOCE (`interaction = false`), models with a differential equation, Wald
   Hessians and other backends use the forward-mode gradient. Enzyme cannot differentiate
-  SimpleChains networks. A second-order outer optimizer differences the gradient either way.
+  SimpleChains networks. The reverse passes run on one task, whatever `serialization` is,
+  since concurrent Enzyme reverse passes can crash Julia 1.12 (#375). If Enzyme cannot
+  differentiate the random-effects distributions, the fit warns once and uses the forward-mode
+  gradient. A second-order outer optimizer differences the gradient either way.
 - `inner_optimizer`: inner optimizer for computing EBE modes. Defaults to [`NewtonInner`](@ref)
   (damped Newton, falls back to LBFGS when a solve stalls). Give a user-supplied Optim.jl
   optimizer a bounded first step, e.g. `LBFGS(linesearch = LineSearches.BackTracking(maxstep = 1.0))`:
@@ -3979,7 +3984,7 @@ function _laplace_grad_term(
         )
         res === nothing || return res
     end
-    return _laplace_grad_batch(
+    grad_batch(oa) = _laplace_grad_batch(
         dm, info, θ, b, const_cache, cache, ebe_cache.ad_cache, bi;
         jitter = hessian.jitter,
         max_tries = hessian.max_tries,
@@ -3995,9 +4000,23 @@ function _laplace_grad_term(
         use_cache = use_cache,
         bstar_cache = ebe_cache.bstar_cache,
         kink = kink,
-        outer_ad = outer_ad
+        outer_ad = oa
     )
+    if outer_ad !== nothing && !ebe_cache.rev_failed
+        try
+            return grad_batch(outer_ad)
+        catch e
+            _is_enzyme_error(e) || rethrow()
+            # the reverse passes run on one task (#375), so the flag needs no lock
+            ebe_cache.rev_failed = true
+            @warn "Reverse mode could not differentiate this model's random-effects " *
+                "distributions; the forward-mode gradient is used instead." error = nameof(typeof(e))
+        end
+    end
+    return grad_batch(nothing)
 end
+
+_is_enzyme_error(e) = startswith(string(parentmodule(typeof(e))), "Enzyme")
 
 # One batch term (log f, logdet(-H)) of the objective; logf = -Inf or logdet = Inf flags an
 # infeasible point. `ad_cache`: the dense log-determinant's config cache (or nothing).
@@ -4054,10 +4073,10 @@ end
 # `batch_threading`, the structured batches run after the others, one at a time, each
 # owning all of `caches` for its per-individual work, so no slot is ever shared by two
 # tasks.
-function _laplace_foreach_batch(f, ebe::_LaplaceCache, n::Int, caches)
+function _laplace_foreach_batch(f, ebe::_LaplaceCache, n::Int, caches; ntasks::Int = length(caches))
     inner = ebe.batch_threading && length(caches) > 1 && ebe.structures !== nothing
     sts = inner ? ebe.structures[2] : nothing
-    _greedy_foreach(n, length(caches)) do bi, c
+    _greedy_foreach(n, ntasks) do bi, c
         inner && sts[bi] !== nothing && return
         f(bi, caches[c], nothing)
     end
@@ -4136,8 +4155,10 @@ function _laplace_objective_and_grad_impl(
         grad_by_batch = Matrix{eltype(θ)}(undef, length(θ), length(batch_infos))
         bad = Threads.Atomic{Bool}(false)
         # Each task owns cache slot `c` (see _laplace_get_bstar!); per-batch results are
-        # reduced below in batch order.
-        _laplace_foreach_batch(ebe_cache, length(batch_infos), caches) do bi, cache_c, pool
+        # reduced below in batch order. Enzyme reverse passes on several tasks at once
+        # crash Julia 1.12 (#375): they run on one task.
+        ntasks = outer_ad === nothing || ebe_cache.rev_failed ? length(caches) : 1
+        _laplace_foreach_batch(ebe_cache, length(batch_infos), caches; ntasks) do bi, cache_c, pool
             bad[] && return
             active !== nothing && !(bi in active) && return
             info = batch_infos[bi]

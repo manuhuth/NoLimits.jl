@@ -867,4 +867,25 @@ _nl709_count(x) = (Threads.atomic_add!(_NL709_CALLS, 1); x)
         end
         @test 3 * calls[2] < calls[1]
     end
+    # Enzyme cannot differentiate this prior: one warning, then the forward-mode gradient
+    m2 = @Model begin
+        @fixedEffects begin
+            μ = RealNumber(0.1)
+            ω = RealNumber(0.5; scale = :log)
+            σ = RealNumber(0.5; scale = :log)
+        end
+        @randomEffects begin
+            η = RandomEffect(Normal(μ + 0.5 * sin(3μ), ω); column = :ID)
+        end
+        @formulas begin
+            y ~ Normal(exp(0.3 * η) + μ, σ)
+        end
+    end
+    dm2 = DataModel(m2, df; primary_id = :ID, time_col = :t)
+    θ2 = get_params(dm2; scale = :untransformed)
+    _, g0 = NoLimits.objective_and_gradient(NoLimits.Laplace(; adtype = fd), dm2, θ2)
+    _, g1 = @test_logs (:warn, r"Reverse mode could not") match_mode = :any NoLimits.objective_and_gradient(
+        NoLimits.Laplace(; adtype = ae), dm2, θ2
+    )
+    @test collect(g1) == collect(g0)
 end
