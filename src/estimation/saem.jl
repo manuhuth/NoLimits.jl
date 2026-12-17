@@ -2863,19 +2863,41 @@ _saem_re_moments(d::Union{Normal, LogNormal, Distributions.LogitNormal}) = [Dist
 _saem_re_moments(d) = collect(Distributions.mean(d)), Matrix(Distributions.cov(d))
 _saem_re_moments(d::Union{Distributions.MvLogNormal, Distributions.MvLogitNormal}) = _saem_re_moments(d.normal)
 
-# How the change θ -> θn(c), c = 0.9 and 0.8, scales the random effect: (; comps, power) when it
+# The random-effect moments at θ, `nothing` where the model cannot evaluate them (#725).
+function _saem_try_moments(moments, θ)
+    try
+        return collect(moments(θ))
+    catch err
+        _is_numeric_error(err) || rethrow()
+        return nothing
+    end
+end
+
+# Entry k (0: the number) of parameter s of θ lies within its declared bounds.
+function _saem_in_bounds(θ, lower, upper, s, k)
+    x, lo, hi = getproperty(θ, s), getproperty(lower, s), getproperty(upper, s)
+    return k == 0 ? lo <= x <= hi : lo[k] <= x[k] <= hi[k]
+end
+
+# How the change θ -> θn(c), c in `cs`, scales the random effect: (; comps, power) when it
 # multiplies the SDs of `comps` by c^power in all individuals and changes nothing else.
-function _saem_scale_effect(moments, θ, θn)
+function _saem_scale_effect(moments, θ, θn, cs = (0.9, 0.8))
     found = nothing
-    for c in (0.9, 0.8), ((m0, V0), (m, V)) in zip(moments(θ), moments(θn(c)))
-        (all(isfinite, V) && all(>(0), diag(V)) && all(>(0), diag(V0))) || return nothing
-        q = sqrt.(diag(V) ./ diag(V0))
-        (isapprox(m, m0; rtol = 1.0e-8, atol = 1.0e-12) && isapprox(V, V0 .* (q * q'); rtol = 1.0e-6)) || return nothing
-        comps = findall(x -> abs(x - 1) > 1.0e-6, q)
-        isempty(comps) && return nothing
-        pw = log.(q[comps]) ./ log(c)
-        found === nothing && (found = (; comps, power = round(2pw[1]) / 2))
-        (comps == found.comps && found.power != 0 && all(x -> abs(x - found.power) < 1.0e-6, pw)) || return nothing
+    M0 = _saem_try_moments(moments, θ)
+    M0 === nothing && return nothing
+    for c in cs
+        M = _saem_try_moments(moments, θn(c))
+        M === nothing && return nothing
+        for ((m0, V0), (m, V)) in zip(M0, M)
+            (all(isfinite, V) && all(>(0), diag(V)) && all(>(0), diag(V0))) || return nothing
+            q = sqrt.(diag(V) ./ diag(V0))
+            (isapprox(m, m0; rtol = 1.0e-8, atol = 1.0e-12) && isapprox(V, V0 .* (q * q'); rtol = 1.0e-6)) || return nothing
+            comps = findall(x -> abs(x - 1) > 1.0e-6, q)
+            isempty(comps) && return nothing
+            pw = log.(q[comps]) ./ log(c)
+            found === nothing && (found = (; comps, power = round(2pw[1]) / 2))
+            (comps == found.comps && found.power != 0 && all(x -> abs(x - found.power) < 1.0e-6, pw)) || return nothing
+        end
     end
     return found
 end
@@ -2891,6 +2913,7 @@ function _saem_scale_terms(dm::DataModel, θ, family::NamedTuple, free_names; an
     builder = create_random_effect_distribution(get_random(model))
     covs = unique(get_const_cov(ind) for ind in get_individuals(dm))
     rc = get_laplace_cache(get_re_group_info(dm))
+    lower, upper = get_bounds_untransformed(get_fixed(model))
     n = 0
     for (ri, re) in enumerate(get_re_names(rc))
         fam = getfield(family, re)
@@ -2908,9 +2931,15 @@ function _saem_scale_terms(dm::DataModel, θ, family::NamedTuple, free_names; an
                 (v isa AbstractMatrix || length(v) > d) && continue
                 for k in (v isa Number ? (0,) : eachindex(v))
                     trial = _SAEMScaleTerm(re, s, k, Int[], false, 1.0, false, 1:1, 1.0)
-                    Δ = [isapprox(V, V0) ? m - m0 : fill(NaN, d) for ((m0, V0), (m, V)) in zip(moments(θ), moments(_saem_scale_theta((trial,), θ, [1.0])))]
+                    # probes stay inside the declared bounds (#725)
+                    i = findfirst(h -> _saem_in_bounds(_saem_scale_theta((trial,), θ, [h]), lower, upper, s, k), (1.0, -1.0))
+                    i === nothing && continue
+                    h = (1.0, -1.0)[i]
+                    M0, M = _saem_try_moments(moments, θ), _saem_try_moments(moments, _saem_scale_theta((trial,), θ, [h]))
+                    (M0 === nothing || M === nothing) && continue
+                    Δ = [isapprox(V, V0) ? m - m0 : fill(NaN, d) for ((m0, V0), (m, V)) in zip(M0, M)]
                     comps = findall(!iszero, first(Δ))
-                    all(x -> findall(!iszero, x) == comps && all(≈(1), x[comps]), Δ) && !isempty(comps) && !any(taken[comps]) || continue
+                    all(x -> findall(!iszero, x) == comps && all(≈(h), x[comps]), Δ) && !isempty(comps) && !any(taken[comps]) || continue
                     taken[comps] .= true
                     push!(terms, _SAEMScaleTerm(re, s, k, comps, false, 1.0, false, (n + 1):(n + 1), anneal_sds[re]))
                     n += 1
@@ -2922,7 +2951,9 @@ function _saem_scale_terms(dm::DataModel, θ, family::NamedTuple, free_names; an
                 D = [1 + 0.1i for i in 1:d]
                 θn = copy(θ)
                 setproperty!(θn, s, v .* (D * D'))
-                ok = all(zip(moments(θ), moments(θn))) do ((m0, V0), (m, V))
+                M0, M = _saem_try_moments(moments, θ), _saem_try_moments(moments, θn)
+                (M0 === nothing || M === nothing) && continue
+                ok = all(zip(M0, M)) do ((m0, V0), (m, V))
                     isapprox(m, m0; rtol = 1.0e-8, atol = 1.0e-12) && isapprox(V, V0 .* (D * D'); rtol = 1.0e-6)
                 end
                 ok || continue
@@ -2936,7 +2967,11 @@ function _saem_scale_terms(dm::DataModel, θ, family::NamedTuple, free_names; an
                 # a trial term with power 1 gives the two changes of the entry: factor or shift
                 for add in (false, true)
                     trial = _SAEMScaleTerm(re, s, k, Int[], add, 1.0, false, 1:1, 0.0)
-                    e = _saem_scale_effect(moments, θ, c -> _saem_scale_theta((trial,), θ, [log(c)]))
+                    probe(c) = _saem_scale_theta((trial,), θ, [log(c)])
+                    # probes stay inside the declared bounds: else the reverse direction (#725)
+                    cs = findfirst(cs -> all(c -> _saem_in_bounds(probe(c), lower, upper, s, k), cs), ((0.9, 0.8), (1 / 0.9, 1 / 0.8)))
+                    cs === nothing && continue
+                    e = _saem_scale_effect(moments, θ, probe, ((0.9, 0.8), (1 / 0.9, 1 / 0.8))[cs])
                     (e === nothing || any(taken[e.comps])) && continue
                     taken[e.comps] .= true
                     push!(terms, _SAEMScaleTerm(re, s, k, e.comps, add, e.power, fam in (:lognormal, :mvlognormal), (n + 1):(n + 1), 0.0))
@@ -3227,12 +3262,20 @@ function _saem_spread_level(dm::DataModel, θ, free_names, sc, annealed)
     model = get_model(dm)
     builder = create_random_effect_distribution(get_random(model))
     θn = copy(θ)
+    lower, upper = get_bounds_untransformed(get_fixed(model))
+    # the moved value stays inside the declared bounds, else it moves the other way (#725)
+    move(x, lo, hi) = (y = iszero(x) ? oftype(x, 1.0e-3) : 0.9x; lo <= y <= hi ? y : x / 0.9)
     for s in free_names
         v = getproperty(θ, s)   # a scaled covariance matrix stays positive definite
-        setproperty!(θn, s, v isa AbstractMatrix ? 0.9 * v : map(x -> iszero(x) ? oftype(x, 1.0e-3) : 0.9x, v))
+        setproperty!(θn, s, v isa AbstractMatrix ? 0.9 * v : map(move, v, getproperty(lower, s), getproperty(upper, s)))
     end
     for cc in unique(get_const_cov(ind) for ind in get_individuals(dm))
-        d0, d1 = (builder(x, cc, get_model_funs(model), get_helper_funs(model)) for x in (θ, θn))
+        d0, d1 = try
+            Tuple(builder(x, cc, get_model_funs(model), get_helper_funs(model)) for x in (θ, θn))
+        catch err
+            _is_numeric_error(err) || rethrow()
+            return 2    # not known to be covered
+        end
         for re in setdiff(keys(d0), annealed)
             d = getproperty(d0, re)
             d isa Union{Normal, LogNormal, Distributions.LogitNormal, Distributions.AbstractMvNormal, Distributions.MvLogNormal, Distributions.MvLogitNormal} || continue

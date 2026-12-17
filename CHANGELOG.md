@@ -17,6 +17,12 @@
 
 ### Changes
 
+- `SAEM` no longer throws during setup when a fixed effect enters a random-effect
+  distribution through a function with a restricted domain, for example `log(Emax)` with a
+  start below 0.105 (#725). The setup probes that look for parameters scaling a random
+  effect moved the natural value by a factor or a shift without regard to its declared
+  bounds. They now stay inside the bounds (moving the other way where needed), and a probe
+  the model cannot evaluate counts as no scale effect. Fits that started before are unchanged.
 - Lux networks (`NNParameters`) no longer copy their weights on each Float64 call: outside
   Enzyme the layers read views of the flat parameter vector, and a vector input is passed
   as a column without a copy. A network weight block used only as a model-function argument
