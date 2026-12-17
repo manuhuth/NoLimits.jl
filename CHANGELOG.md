@@ -17,14 +17,6 @@
 
 ### Changes
 
-- `SAEM` no longer throws during setup when a fixed effect enters a random-effect
-  distribution through a function with a restricted domain, for example `log(Emax)` with a
-  start below 0.105 (#725). The setup probes that look for parameters scaling a random
-  effect moved the natural value by a factor or a shift without regard to its declared
-  bounds. They now stay inside the bounds (moving the other way, or by 1%, where needed), and
-  a probe the model cannot evaluate counts as no scale effect. Where the probes stayed inside
-  the bounds before, the detected parameters and the fits are unchanged; a parameter whose
-  bounds leave no room even for a 1% move is no longer rescaled by the scale step.
 - New outcome distributions `CategoricalLogits(logits)` and
   `CategoricalLogitsSequence(logits)` for categorical outcomes given by unnormalised
   log-probabilities, for example a decoder network without a final softmax. The first is
@@ -158,6 +150,14 @@
 
 ### Bug fixes
 
+- `SAEM` no longer throws during setup when a fixed effect enters a random-effect
+  distribution through a function with a restricted domain, for example `log(Emax)` with a
+  start below 0.105 (#725). The setup probes that look for parameters scaling a random
+  effect moved the natural value by a factor or a shift without regard to its declared
+  bounds. They now stay inside the bounds (moving the other way, or by 1%, where needed), and
+  a probe the model cannot evaluate counts as no scale effect. Where the probes stayed inside
+  the bounds before, the detected parameters and the fits are unchanged; a parameter whose
+  bounds leave no room even for a 1% move is no longer rescaled by the scale step.
 - `RealLiePSDMatrix`: for a non-diagonal start value the eigenpairs are ordered by
   dimension (eigenvalue `i` belongs to the eigenvector closest to axis `i`) instead of
   ascending, so `eigenvalue_lower`/`eigenvalue_upper` and `fix_eigenvalues` refer to the
