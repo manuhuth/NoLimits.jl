@@ -210,6 +210,16 @@ use `fit_options_pooled_init` to override its keywords. The warm start requires 
 effects and is not available when the fitted method is itself `Pooled`/`PooledMap`; a
 failing pre-fit warns and falls back to the unmodified start.
 
+The pre-fit is a local optimisation from the initial values, and the main fit continues from
+its result without comparing it with the original start. In models with first-order
+absorption (oral dosing), the absorption rate constant and the elimination rate constant
+can be exchanged with a rescaled volume (flip-flop) and give nearly the same concentration
+curve. Started from uninformative values (for example `ka = CL = V = 1`), the pre-fit can
+end in the flip-flop mirror solution, and the main fit started there can remain in that
+local optimum even when its marginal log-likelihood is clearly worse. For such models
+compare the result with a fit without `pooled_init`, for example by
+[`get_marginal_likelihood`](@ref).
+
 ## Uncertainty Quantification
 
 Wald confidence intervals for the free (non-frozen) parameters are available through

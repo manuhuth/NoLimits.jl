@@ -4365,6 +4365,11 @@ Fit a model to data using the specified estimation method.
   itself is `Pooled`/`PooledMap`. An [`SAEM`](@ref) instance is accepted too: its fit,
   random effects included, becomes the starting point. For HMM outcomes with closed-form
   Baum–Welch updates this is fast and lets `Laplace` converge in far fewer iterations.
+  The pre-fit is a local optimisation, and its result replaces the start without a
+  comparison. In oral absorption models started from uninformative values (for example
+  `ka = CL = V = 1`) it can end in the flip-flop mirror solution (absorption and
+  elimination rate exchanged, volume rescaled), where the main fit can stay at a clearly
+  worse marginal log-likelihood; compare with a fit without `pooled_init` for such models.
 - `fit_options_pooled_init::NamedTuple = NamedTuple()`: extra keyword arguments for the
   pooled pre-fit (same keywords as `fit_model`, e.g. `constants`, `penalty`,
   `serialization`). By default the pre-fit inherits `constants`, `penalty`,

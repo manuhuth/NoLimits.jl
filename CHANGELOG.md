@@ -106,6 +106,10 @@
 
 ### Documentation
 
+- The `pooled_init` docstring and the Pooled page state that the pooled pre-fit can end in
+  the flip-flop mirror solution of an oral absorption model, where the main fit can stay
+  at a worse marginal log-likelihood, and that the result should be compared with a fit
+  without `pooled_init` (#726).
 - The function-approximator page has sections on arrays (embeddings, token sequences,
   images) as network inputs and on reverse-mode AD for large networks (#707, #716). The
   SimpleChains tip is corrected (#710), the `CovariateVector` docs point to vector-valued
