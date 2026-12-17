@@ -145,7 +145,9 @@ function _float32_data_model(dm::DataModel)
     cfg = dm.config
     df = DataFrame(get_df(dm); copycols = false)
     for c in names(df)
-        nonmissingtype(eltype(df[!, c])) === Float64 && (df[!, c] = _f32_column(df[!, c]))
+        T = nonmissingtype(eltype(df[!, c]))
+        T === Float64 && (df[!, c] = _f32_column(df[!, c]))
+        T <: AbstractArray && (df[!, c] = map(_f32_cell, df[!, c]))
     end
     dm32 = DataModel(
         model32, df; primary_id = cfg.primary_id, time_col = cfg.time_col,
@@ -169,6 +171,10 @@ function _float32_data_model(dm::DataModel)
 end
 _f32_column(v::AbstractVector{Float64}) = Float32.(v)
 _f32_column(v::AbstractVector) = Union{Missing, Float32}[ismissing(x) ? missing : Float32(x) for x in v]
+# Array outcome cells (#719) keep their shape and `missing` elements.
+_f32_cell(x) = x
+_f32_cell(x::AbstractArray) = copyto!(similar(x, _f32_eltype(eltype(x))), x)
+_f32_eltype(T) = T === Float64 ? Float32 : T === Union{Missing, Float64} ? Union{Missing, Float32} : T
 
 function _fit_model_float32(dm::DataModel, method, args...; store_data_model::Bool = true, kwargs...)
     dm32 = _float32_data_model(dm)

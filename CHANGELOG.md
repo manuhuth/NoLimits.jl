@@ -49,12 +49,12 @@
   and compares it through `vec`, which raised a `DimensionMismatch` before; residuals treat
   any array cell as multivariate. `SAEM` and `MCEM` update `σ` of `MvNormal(μ, σ)` in closed form (the
   weighted mean squared residual over the observed elements) instead of in the numeric
-  M-step. The function-approximator page has a new section "Images as outcomes".
-
+  M-step, which changes their estimates for models with such an outcome. The
+  function-approximator page has a new section "Images as outcomes".
 - `fit_model(dm, MLE(); precision = Float32)` (also `MAP`) evaluates the objective and its
   gradient in Float32 for models without random effects and without a
   `@DifferentialEquation` block: parameters, network weights (Lux, SimpleChains,
-  `FFNNParameters`), bounds, priors, data, ForwardDiff duals and Enzyme reverse passes are
+  `FFNNParameters`), bounds, priors, data (array outcome cells included), ForwardDiff duals and Enzyme reverse passes are
   Float32, and the log-likelihood is summed in Float32. The model and data are converted once
   when the fit starts; the `DataModel` passed in is not changed. Results are returned in
   Float64, so UQ and plotting run in Float64. Other estimators, random effects, a

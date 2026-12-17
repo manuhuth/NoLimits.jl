@@ -2482,4 +2482,35 @@ end
     # simulation keeps masked elements missing and the cell shape
     sim = simulate_data(dmm4; rng = Random.Xoshiro(2))
     @test size(sim.img[1]) == (4, 4) && isequal(ismissing.(sim.img[1]), ismissing.(dfm4.img[1]))
+
+    # precision = Float32 (#412) with CategoricalLogits on Lux logits and vector cells, also
+    # with missing elements: the likelihood evaluates in Float32
+    m32 = @Model begin
+        @fixedEffects begin
+            a = RealNumber(0.5)
+            σ = RealNumber(0.3; scale = :log)
+            ζ = NNParameters(Chain(Dense(1 => 3, tanh), Dense(3 => 3)); function_name = :L3, calculate_se = false, seed = 1)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @formulas begin
+            y ~ CategoricalLogits(L3([t], ζ))
+            v ~ MvNormal([a, a * t, 1.0f0], σ)
+        end
+    end
+    d32 = DataFrame(ID = repeat(1:5, inner = 2), t = repeat([0.0, 1.0], 5), y = [1 + k % 3 for k in 1:10])
+    d32.v = [[0.4 + 0.1 * k, 0.5, 1.1] for k in 1:10]
+    d32m = copy(d32)
+    d32m.v = [Union{Missing, Float64}[0.4 + 0.1 * k, isodd(k) ? missing : 0.5, 1.1] for k in 1:10]
+    for d in (d32, d32m)
+        dm = DataModel(m32, d; primary_id = :ID, time_col = :t)
+        dm32 = NL._float32_data_model(dm)
+        θ = NL.get_params(dm; scale = :untransformed)
+        ll32 = NL.loglikelihood(dm32, ComponentArray(Float32.(collect(θ)), getaxes(θ)), ComponentArray(); serialization = NL.EnsembleSerial())
+        @test ll32 isa Float32
+        @test ll32 ≈ NL.loglikelihood(dm, θ, ComponentArray(); serialization = NL.EnsembleSerial()) rtol = 1.0e-5
+    end
+    r32 = fit_model(DataModel(m32, d32m; primary_id = :ID, time_col = :t), NL.MLE(; optim_kwargs = (; maxiters = 20)); precision = Float32)
+    @test eltype(NL.get_raw(r32).minimizer) === Float32 && isfinite(NL.get_objective(r32))
 end
