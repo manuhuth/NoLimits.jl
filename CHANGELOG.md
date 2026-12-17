@@ -38,6 +38,19 @@
   `get_residuals` and `get_loglikelihood` support both; `FOCEI` refuses them as it
   refuses `Categorical`. The documentation gains a section on text and other categorical
   sequences as outcomes (#717).
+- Image and array outcomes (#719). A vector or array outcome cell may have `missing`
+  elements: for `product_distribution` of univariate components and `MvNormal` with
+  isotropic or diagonal covariance the log-likelihood uses the observed elements only, in
+  every estimator, `get_loglikelihood`, `FOCEI`'s Fisher information, residuals (missing
+  raw residuals, `logscore` over the observed elements) and simulation (the elements stay
+  `missing`). `DataModel` computes the masks once. A dense-covariance `MvNormal` refuses
+  such cells with an error that says so; before, every partially observed cell outside
+  multivariate HMMs was refused. An `MvNormal` outcome accepts a matrix or higher-rank cell
+  and compares it through `vec`, which raised a `DimensionMismatch` before; residuals treat
+  any array cell as multivariate. `SAEM` and `MCEM` update `σ` of `MvNormal(μ, σ)` in closed form (the
+  weighted mean squared residual over the observed elements) instead of in the numeric
+  M-step. The function-approximator page has a new section "Images as outcomes".
+
 - Lux networks (`NNParameters`) no longer copy their weights on each Float64 call: outside
   Enzyme the layers read views of the flat parameter vector, and a vector input is passed
   as a column without a copy. A network weight block used only as a model-function argument

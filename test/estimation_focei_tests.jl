@@ -785,6 +785,42 @@ end
             @test collect(gs) ≈ collect(gd) rtol = 1.0e-8
         end
     end
+
+    # Element-wise `missing` (#719): the masked isotropic/diagonal cells equal the dense
+    # model of the observed sub-vectors (y1 without element 2, y2 without element 1).
+    model_sub = @Model begin
+        @fixedEffects begin
+            a = RealNumber(0.4)
+            c = RealNumber(-0.3)
+            ω = RealNumber(0.6; scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @randomEffects begin
+            η = RandomEffect(Normal(0.0, ω); column = :ID)
+        end
+        @formulas begin
+            y1 ~ MvNormal([a + η, 2a + 0.5η], Matrix(exp(c + 0.8η)^2 * LinearAlgebra.I(2)))
+            y2 ~ MvNormal([a, -η], Matrix(LinearAlgebra.Diagonal([exp(2c), 1.5])))
+        end
+    end
+    dfm = copy(df)
+    dfm.y1 = [Union{Missing, Float64}[v[1], missing, v[3]] for v in df.y1]
+    dfm.y2 = [Union{Missing, Float64}[missing, v[2], v[3]] for v in df.y2]
+    dfs = copy(df)
+    dfs.y1 = [v[[1, 3]] for v in df.y1]
+    dfs.y2 = [v[[2, 3]] for v in df.y2]
+    dm_m = DataModel(model_s, dfm; primary_id = :ID, time_col = :t)
+    dm_sub = DataModel(model_sub, dfs; primary_id = :ID, time_col = :t)
+    θ = NL.get_params(dm_m; scale = :untransformed)
+    tight = NL.NewtonInner(curvature = NL.FisherInformationCurvature(true), x_abstol = 1.0e-12, g_abstol = 1.0e-12)
+    for M in (NL.FOCEI(inner_optimizer = tight), NL.Laplace())
+        vm, gm = og(M, dm_m, θ)
+        vsub, gsub = og(M, dm_sub, θ)
+        @test vm ≈ vsub rtol = 1.0e-8
+        @test collect(gm) ≈ collect(gsub) rtol = 1.0e-8
+    end
 end
 
 @testset "FOCEI data term skips infinite information on b-independent rows (F06)" begin

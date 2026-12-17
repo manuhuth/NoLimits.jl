@@ -2311,3 +2311,141 @@ end
     @test NoLimits._ebe_grad_exceeds(abs.(NoLimits._ebe_grad_scaled([0.0, 1.0e-5], H)), 1.0e-8)
     @test NoLimits._ebe_grad_scaled([10.0, 0.0], nothing) == [10.0, 0.0]
 end
+
+@testset "image outcomes: element-wise missing and array cells (#719)" begin
+    NL = NoLimits
+    dec = Chain(Dense(3 => 6, tanh), Dense(6 => 16))
+    model = @Model begin
+        @fixedEffects begin
+            σ = RealNumber(0.5; scale = :log)
+            Ω = RealDiagonalMatrix([1.0, 1.0])
+            ζ = NNParameters(dec; function_name = :D, calculate_se = false, seed = 1)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @randomEffects begin
+            z = RandomEffect(MvNormal(zeros(2), LinearAlgebra.Diagonal(Ω)); column = :ID)
+        end
+        @formulas begin
+            img ~ MvNormal(D(vcat(z, t), ζ), σ)
+        end
+    end
+    rng = Random.Xoshiro(719)
+    ns, nper = 6, 3
+    pattern = sin.(range(0, 3; length = 16))
+    df = DataFrame(ID = repeat(1:ns, inner = nper), t = repeat(1.0:nper, ns))
+    df.img = [pattern .* (1 + 0.3 * randn(rng)) .+ 0.2 .* randn(rng, 16) for _ in 1:nrow(df)]
+    hide = [2, 7, 11]                                   # 3 of 16 elements in rows 1, 5, 9, 14
+    dfm = copy(df)
+    dfm.img = [Union{Missing, Float64}[v...] for v in df.img]
+    for r in (1, 5, 9, 14)
+        dfm.img[r][hide] .= missing
+    end
+    dfm.img[18] = fill(missing, 16)                       # a fully missing cell stays skipped
+    dfm.img = Vector{Union{Missing, Vector{Union{Missing, Float64}}}}(dfm.img)
+    dfm.img[12] = missing                                 # and so does a scalar `missing`
+    dm = DataModel(model, df; primary_id = :ID, time_col = :t)
+    dmm = DataModel(model, dfm; primary_id = :ID, time_col = :t)
+    # fully observed data are not converted; the masked column holds one concrete cell type
+    @test NL._masked_obs_cols(df, [:img]) == ()
+    @test get_obs(get_series(get_individuals(dm)[1])).img isa Vector{Vector{Float64}}
+    cells = get_obs(get_series(get_individuals(dmm)[1])).img
+    @test cells[1] isa NL._MaskedCell
+    @test all(i -> typeof(get_obs(get_series(get_individuals(dmm)[i])).img) == typeof(cells), 1:ns)
+    @test isequal(collect(cells[1]), dfm.img[1])
+
+    θ = get_θ0_untransformed(model.fixed.fixed)
+    ηs = [ComponentArray((z = 0.3 .* randn(rng, 2),)) for _ in 1:ns]
+    # masked log-likelihood = hand sum of the observed elements' Normal log-densities
+    hand = 0.0
+    for i in 1:ns
+        ds = NL.obs_distributions(dm, i, θ, ηs[i])
+        for (k, r) in enumerate(((i - 1) * nper + 1):(i * nper))
+            d = ds[k].img
+            μ, s = mean(d), sqrt(d.Σ.value)
+            for e in 1:16
+                ismissing(dfm.img[r]) || ismissing(dfm.img[r][e]) || (hand += logpdf(Normal(μ[e], s), dfm.img[r][e]))
+            end
+        end
+    end
+    llm = loglikelihood(dmm, θ, ηs)
+    @test llm ≈ hand rtol = 1.0e-12
+    @test loglikelihood(dm, θ, ηs) > llm || loglikelihood(dm, θ, ηs) < llm   # differs from full data
+    # ForwardDiff gradient through the masked cells, against finite differences
+    f(x) = loglikelihood(dmm, ComponentArray(x, getaxes(θ)), ηs)
+    g = ForwardDiff.gradient(f, collect(θ))
+    gfd = FiniteDifferences.grad(FiniteDifferences.central_fdm(5, 1), f, collect(θ))[1]
+    @test g ≈ gfd rtol = 1.0e-6
+    # threaded and serial evaluation agree bitwise
+    @test loglikelihood(dmm, θ, ηs; serialization = EnsembleSerial()) ==
+        loglikelihood(dmm, θ, ηs; serialization = EnsembleThreads(), cache = build_ll_cache(dmm; nthreads = Threads.maxthreadid()))
+
+    # a 4x4 matrix cell equals the flattened vector, observed or masked
+    df4 = copy(df)
+    df4.img = [reshape(v, 4, 4) for v in df.img]
+    dfm4 = copy(dfm)
+    dfm4.img = [ismissing(v) ? missing : reshape(v, 4, 4) for v in dfm.img]
+    @test loglikelihood(DataModel(model, df4; primary_id = :ID, time_col = :t), θ, ηs) == loglikelihood(dm, θ, ηs)
+    dmm4 = DataModel(model, dfm4; primary_id = :ID, time_col = :t)
+    @test loglikelihood(dmm4, θ, ηs) == llm
+
+    # products of univariate outcomes and the dense-covariance refusal, element by element
+    y = Union{Missing, Float64}[1.0, missing, 0.0, 1.0]
+    p = [0.2, 0.5, 0.7, 0.9]
+    cell = NL._MaskedCell(y)
+    bern(q) = NL._masked_logpdf(product_distribution(Bernoulli.(q)), cell, :y, 1)
+    @test bern(p) ≈ log(0.2) + log(0.3) + log(0.9)
+    @test ForwardDiff.gradient(bern, p) ≈ [1 / 0.2, 0.0, -1 / 0.3, 1 / 0.9]
+    @test NL._masked_logpdf(product_distribution(Normal.(zeros(2, 2), 1.0)), NL._MaskedCell(reshape(y, 2, 2)), :y, 1) ≈
+        sum(logpdf.(Normal(), [1.0, 0.0, 1.0]))
+    dense = MvNormal(zeros(4), [2.0 0.5 0 0; 0.5 2.0 0 0; 0 0 1 0; 0 0 0 1])
+    @test_throws "dense-covariance Gaussian" NL._masked_logpdf(dense, cell, :y, 1)
+    @test isfinite(NL._masked_logpdf(dense, NL._MaskedCell(Union{Missing, Float64}[1.0, 0, 0, 1]), :y, 1))
+
+    # SAEM: σ of `MvNormal(μ, σ)` is a closed-form target, and the update maximises the
+    # weighted Gaussian log-likelihood over the observed elements (Lean:
+    # SaemVectorScale.wmse_maximises): σ² = Σᵢ wᵢ Σ_{k observed} rᵢₖ² / Σᵢ wᵢ |Oᵢ|.
+    @test NL._saem_autodetect_gaussian_re(dmm, NL.get_names(model.fixed.fixed)).resid_var_param == :σ
+    @test NL._saem_check_outcome_targets(dmm, :σ) == (:σ, Symbol[])
+    cfg = NL._saem_resolve_closed_form_config(dmm, NL.SAEM().saem)
+    @test cfg.resid_var_param == :σ
+    @test !(:σ in NL._saem_numeric_mstep_names(cfg.re_cov_params, cfg.re_mean_params, cfg.resid_var_param, cfg.hmm_emission_params, false, NL.get_names(model.fixed.fixed)))
+    w = [0.5, 2.0, 1.0]
+    rows = [(cells[1], 1), (cells[2], 2), (get_obs(get_series(get_individuals(dmm)[2])).img[2], 3)]
+    dists = [MvNormal(randn(rng, 16), 0.7) for _ in 1:3]
+    st = nothing
+    for ((c, j), d) in zip(rows, dists)
+        s = NL._saem_push_mvnormal_stat(nothing, d, c, Float64)
+        s = (family = s.family, s1 = w[j] * s.s1, s2 = w[j] * s.s2, ss = w[j] * s.ss, n = w[j] * s.n)
+        st = st === nothing ? s : NL._saem_merge_outcome_stats(st, s)
+    end
+    upd = Pair{Symbol, Any}[]
+    NL._saem_outcome_update_from_stat!(upd, θ, :σ, st, :img)
+    s2_hat = only(upd).second^2
+    Lw(v) = sum(w[j] * sum(logpdf(Normal(mean(d)[k], sqrt(v)), c[k]) for k in c.idx) for ((c, j), d) in zip(rows, dists))
+    @test st.n ≈ 0.5 * 13 + 2.0 * 16 + 1.0 * 13
+    @test FiniteDifferences.central_fdm(5, 1)(Lw, s2_hat) ≈ 0 atol = 1.0e-8
+    @test Lw(s2_hat) > max(Lw(0.99 * s2_hat), Lw(1.01 * s2_hat))
+
+    # Laplace, SAEM and VEM fit the masked model
+    for M in (
+            NL.Laplace(; optim_kwargs = (; maxiters = 3)),
+            NL.SAEM(; maxiters = 8, progress = false),
+            NL.VEM(; optim_kwargs = (; maxiters = 3)),
+        )
+        r = fit_model(dmm, M; rng = Random.Xoshiro(1))
+        @test isfinite(get_objective(r))
+    end
+    # residuals: masked elements have missing raw residuals, logscore over the observed ones
+    r = fit_model(dmm, NL.Laplace(; optim_kwargs = (; maxiters = 2)))
+    res = get_residuals(r; residuals = [:raw, :logscore])
+    @test all(ismissing, res.res_raw[1][hide]) && !any(ismissing, res.res_raw[1][setdiff(1:16, hide)])
+    @test all(isfinite, skipmissing(res.logscore))
+    r4 = get_residuals(fit_model(dmm4, NL.Laplace(; optim_kwargs = (; maxiters = 2))); residuals = [:raw, :logscore])
+    @test length(r4.res_raw[1]) == 16 && all(ismissing, r4.res_raw[1][hide])
+    @test all(isfinite, skipmissing(r4.logscore))
+    # simulation keeps masked elements missing and the cell shape
+    sim = simulate_data(dmm4; rng = Random.Xoshiro(2))
+    @test size(sim.img[1]) == (4, 4) && isequal(ismissing.(sim.img[1]), ismissing.(dfm4.img[1]))
+end

@@ -320,6 +320,68 @@ Its `logpdf` is the sum of the per-position log-probabilities and equals the `pr
 
 `Laplace`, `GHQuadrature`, `SAEM`, `MCEM` and `VEM` accept both distributions. `FOCEI` refuses them, as it refuses `Categorical`, because no closed-form Fisher information is registered for them. `Laplace` differentiates a decoder in the observation model in forward mode also with `AutoEnzyme()` (see below), while `VEM` with `AutoEnzyme()` differentiates it in reverse mode, which pays off for large decoders.
 
+## Images as outcomes
+
+An outcome cell may also hold an array, for example an image, with a network as the decoder of a low-dimensional random effect. The outcome distribution is then an `MvNormal` with isotropic (`MvNormal(μ, σ)`, `MvNormal(μ, σ^2 * I)`) or diagonal (`MvNormal(μ, Diagonal(s))`) covariance, or a `product_distribution` of univariate components, for example `product_distribution(Bernoulli.(p))` for binary pixels.
+
+```julia
+using NoLimits, Distributions, DataFrames, Lux, LinearAlgebra, Random
+
+dec = Chain(Dense(3 => 16, tanh), Dense(16 => 64))
+model = @Model begin
+    @fixedEffects begin
+        σ = RealNumber(0.3; scale=:log)
+        Ω = RealDiagonalMatrix([1.0, 1.0])
+        ζ = NNParameters(dec; function_name=:D, calculate_se=false)
+    end
+    @covariates begin
+        t = Covariate()
+    end
+    @randomEffects begin
+        z = RandomEffect(MvNormal(zeros(2), Diagonal(Ω)); column=:ID)
+    end
+    @formulas begin
+        img ~ MvNormal(D(vcat(z, t), ζ), σ)
+    end
+end
+
+rng = Xoshiro(1)
+df = DataFrame(ID=repeat(1:10; inner=3), t=repeat([1.0, 2.0, 3.0], 10))
+df.img = [rand(rng, 8, 8) for _ in 1:nrow(df)]   # one 8×8 image per row
+dm = DataModel(model, df; primary_id=:ID, time_col=:t)
+res = fit_model(dm, VEM(; optim_kwargs=(; maxiters=50)))
+get_residuals(res; residuals=[:raw, :logscore])
+```
+
+An `MvNormal` outcome compares a matrix or higher-rank cell with its mean through `vec`, in column-major order, so an `8×8` cell and the same values as a vector of length 64 give the same log-likelihood. The decoder therefore returns a vector. A decoder that ends in a convolution ends with a `FlattenLayer()`:
+
+```julia
+dec = Chain(
+    Dense(3 => 32, tanh), ReshapeLayer((4, 4, 2)),
+    ConvTranspose((2, 2), 2 => 1; stride=2), FlattenLayer(),
+)
+```
+
+Without the `FlattenLayer()` the output keeps the trailing batch dimension (`8×8×1×1` here), and `vec(D(vcat(z, t), ζ))` in `@formulas` is needed instead.
+
+### Partially observed images
+
+Unobserved elements of a cell (an occluded region, a cropped field of view, padding) are marked by `missing` entries. The log-likelihood then uses the observed elements only: for the distributions above the elements are independent given the random effects, so the observed ones keep their marginal densities. The column must have an element type that admits `missing`:
+
+```julia
+df.img = [Matrix{Union{Missing, Float64}}(x) for x in df.img]
+df.img[1][1:3, 1:3] .= missing
+dm = DataModel(model, df; primary_id=:ID, time_col=:t)
+```
+
+The masks are computed once by `DataModel`. The log-likelihood of every estimator, `get_loglikelihood`, `FOCEI`'s Fisher information and the `SAEM` statistics use the observed elements only; `get_residuals` reports `missing` raw residuals for the unobserved elements and a `logscore` over the observed ones, and `simulate_data` keeps them `missing` unless `replace_missings = true`. A cell with every element `missing` is skipped, as before. An `MvNormal` with a dense covariance refuses a partially observed cell: marginalising it over the missing elements is possible but not implemented.
+
+For `MvNormal(μ, σ)` with a bare fixed effect `σ`, `SAEM` and `MCEM` update `σ` in closed form, as for a `Normal` outcome: `σ²` is the weighted mean of the squared residuals over the observed elements.
+
+### Choice of estimator
+
+`VEM` with `adtype = AutoEnzyme(...)` (see the next section) is the recommended estimator for image outcomes: the cost of a gradient does not grow with the number of decoder weights. Its reverse passes run on one task, whatever `serialization` is. `Laplace` and `FOCEI` keep the outer gradient of a decoder in `@formulas` in forward mode, and `SAEM` and `MCEM` evaluate the decoder many times per iteration. With many pixels, request `residuals = [:raw, :logscore]` from `get_residuals`: quantile and PIT residuals need the component marginals of every observation and are slower.
+
 ## Automatic differentiation for large networks
 
 Every estimator differentiates with ForwardDiff by default (`adtype = AutoForwardDiff()`). Forward mode suits networks of up to a few hundred weights; its gradient cost grows with the square of the number of free parameters, and for larger networks reverse mode is faster. With the default `adtype` and more than 1000 free parameters, `fit_model` prints one `@info` message that names the reverse-mode option.

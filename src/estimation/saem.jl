@@ -1969,6 +1969,11 @@ function _saem_parse_outcome_builtin_target(dist_expr, fixed_set::Set{Symbol})
         length(dist_expr.args) == 2 || return nothing
         λarg = dist_expr.args[2]
         return (λarg isa Symbol && λarg in fixed_set) ? λarg : nothing
+    elseif cname == :MvNormal
+        # isotropic `MvNormal(μ, σ)` with a scalar sd (checked in the autodetection, #719)
+        length(dist_expr.args) == 3 || return nothing
+        σarg = dist_expr.args[3]
+        return (σarg isa Symbol && σarg in fixed_set) ? σarg : nothing
     end
     return nothing
 end
@@ -2006,9 +2011,12 @@ function _saem_autodetect_resid_var_param(dm::DataModel, fixed_set::Set{Symbol})
     obs_exprs = ir.obs_exprs
     pairs = Pair{Symbol, Any}[]
 
+    θ0 = get_θ0_untransformed(get_fixed(get_model(dm)))
     for (obs, ex) in zip(obs_names, obs_exprs)
         target = _saem_parse_outcome_builtin_target(ex, fixed_set)
         target === nothing && continue
+        # `MvNormal(μ, Σ)` with a covariance-matrix parameter has no closed-form update here
+        _saem_call_name(ex) === :MvNormal && !(getproperty(θ0, target) isa Number) && continue
         push!(pairs, obs => target)
     end
 
@@ -2172,11 +2180,16 @@ end
 # Positions of an outcome target's symbols in the parameters of `d`, as the update writes them.
 function _saem_outcome_target_pos(d, target)
     d isa LogNormal && return [s => i for (i, s) in enumerate(_saem_lognormal_targets(target)) if s !== nothing]
-    names = d isa Normal ? (:σ, :sigma, :scale) : d isa Exponential ? (:θ, :scale, :theta) :
+    gauss = d isa Union{Normal, _ScalMvNormal}
+    names = gauss ? (:σ, :sigma, :scale) : d isa Exponential ? (:θ, :scale, :theta) :
         d isa Bernoulli ? (:p,) : (:λ, :lambda)
     s = target isa NamedTuple ? _saem_named_target_value(target, names) : target
-    return [s => (d isa Normal ? 2 : 1) for s in _saem_collect_target_symbols!(Symbol[], s)]
+    return [s => (gauss ? 2 : 1) for s in _saem_collect_target_symbols!(Symbol[], s)]
 end
+
+# Parameters as the closed-form update writes them: an isotropic `MvNormal` by its sd.
+_saem_written_params(d) = Distributions.params(d)
+_saem_written_params(d::_ScalMvNormal) = (d.μ, sqrt(d.Σ.value))
 
 # Splits the outcome targets into those that hold what the closed-form update writes and the
 # columns where they do not (#621), such as `Normal(μ, sqrt(s))` or an `s` that is also used
@@ -2189,7 +2202,7 @@ function _saem_check_outcome_targets(dm::DataModel, resid_var_param)
     syms_of(t) = _saem_collect_target_symbols!(Symbol[], t)
     syms = filter!(s -> hasproperty(θ0, s), unique!(syms_of(targets)))
     isempty(syms) && return resid_var_param, Symbol[]
-    supported = Union{Normal, LogNormal, Exponential, Bernoulli, Poisson}
+    supported = Union{Normal, LogNormal, Exponential, Bernoulli, Poisson, _ScalMvNormal}
     base(d) = d isa Distributions.Censored ? d.uncensored : d
     wrong, used = Set{Symbol}(), Set{Symbol}()      # symbols, columns
     for s in syms
@@ -2213,7 +2226,7 @@ function _saem_check_outcome_targets(dm::DataModel, resid_var_param)
                 for (r, r0) in zip(rows(θ), ref), col in keys(r)
                     d, d0 = base(r[col]), base(r0[col])
                     d isa supported || continue
-                    p, p0 = Distributions.params(d), Distributions.params(d0)
+                    p, p0 = _saem_written_params(d), _saem_written_params(d0)
                     p == p0 && continue
                     push!(used, col)
                     pos = haskey(targets, col) ? _saem_outcome_target_pos(d, targets[col]) : Pair{Symbol, Int}[]
@@ -3457,7 +3470,7 @@ end
 
 @inline function _saem_outcome_family(dist)
     d = dist isa Distributions.Censored ? dist.uncensored : dist
-    if d isa Normal
+    if d isa Union{Normal, _ScalMvNormal}
         return :normal
     elseif d isa LogNormal
         return :lognormal
@@ -4226,6 +4239,7 @@ end
 # `sc`: the current σ of a proportional target (sd `σ * g`), else `nothing`.
 function _saem_push_outcome_stat(prev, dist, y, T::Type, sc = nothing)
     ismissing(y) && return prev
+    dist isa _ScalMvNormal && return _saem_push_mvnormal_stat(prev, dist, y, T)
     family = _saem_outcome_family(dist)
     family == :unsupported && return nothing
     yy = T(y)
@@ -4277,6 +4291,29 @@ function _saem_push_outcome_stat(prev, dist, y, T::Type, sc = nothing)
         ss = prev.ss + ss,
         n = prev.n + 1,
     )
+end
+
+# Isotropic Gaussian vector or array cell (#719): the Normal statistic summed over the observed
+# elements, each counted in `n`, so σ² = s1 / n is the weighted mean squared residual over the
+# observed elements (Lean: SaemVectorScale.wmse_maximises).
+function _saem_push_mvnormal_stat(prev, dist, y, ::Type{T}) where {T}
+    (y isa AbstractArray && length(y) == length(dist)) || return nothing
+    vals = y isa _MaskedCell ? y.vals : y
+    μ = dist.μ
+    s1 = zero(T)
+    n = 0
+    for k in (y isa _MaskedCell ? y.idx : (1:length(vals)))
+        v = vals[k]
+        ismissing(v) && continue
+        r = T(v) - T(μ[k])
+        isfinite(r) || continue
+        s1 += r * r
+        n += 1
+    end
+    n == 0 && return prev
+    prev === nothing && return (family = :normal, s1 = s1, s2 = zero(T), ss = s1, n = n)
+    prev.family == :normal || return nothing
+    return (family = :normal, s1 = prev.s1 + s1, s2 = prev.s2, ss = prev.ss + s1, n = prev.n + n)
 end
 
 # Batch and likelihood weights scale an individual's sufficient statistics and its count: the batch

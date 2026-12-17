@@ -1208,6 +1208,7 @@ end
 if get(ENV, "NOLIMITS_TEST_ENZYME", "false") == "true" && VERSION >= v"1.12.5" &&
         Base.find_package("Enzyme") !== nothing
     using Enzyme
+    using Lux
     @testset "VEM: Enzyme reverse mode (opt-in)" begin
         ad = NoLimits.Optimization.AutoEnzyme(;
             mode = Enzyme.set_runtime_activity(Enzyme.Reverse),
@@ -1314,6 +1315,37 @@ if get(ENV, "NOLIMITS_TEST_ENZYME", "false") == "true" && VERSION >= v"1.12.5" &
                 @test collect(get_params(re; scale = :transformed)) ≈
                     collect(get_params(rf; scale = :transformed)) rtol = 1.0e-6
             end
+        end
+        @testset "image decoder with element-wise missing pixels (#719)" begin
+            dec = Lux.Chain(Lux.Dense(3 => 6, tanh), Lux.Dense(6 => 16))
+            model = @Model begin
+                @fixedEffects begin
+                    σ = RealNumber(0.5; scale = :log)
+                    Ω = RealDiagonalMatrix([1.0, 1.0])
+                    ζ = NNParameters(dec; function_name = :D, calculate_se = false, seed = 1)
+                end
+                @covariates begin
+                    t = Covariate()
+                end
+                @randomEffects begin
+                    z = RandomEffect(MvNormal(zeros(2), LinearAlgebra.Diagonal(Ω)); column = :ID)
+                end
+                @formulas begin
+                    img ~ MvNormal(D(vcat(z, t), ζ), σ)
+                end
+            end
+            rng = Xoshiro(719)
+            df = DataFrame(ID = repeat(1:4, inner = 3), t = repeat(1.0:3, 4))
+            df.img = [Union{Missing, Float64}[(sin.(range(0, 3; length = 16)) .+ 0.2 .* randn(rng, 16))...] for _ in 1:12]
+            for r in (1, 5, 9)
+                df.img[r][[2, 7, 11]] .= missing
+            end
+            dm = DataModel(model, df; primary_id = :ID, time_col = :t)
+            vem(a) = NoLimits.VEM(; n_is = 0, adtype = a, optim_kwargs = (; maxiters = 5))
+            rf = fit_model(dm, vem(NoLimits.Optimization.AutoForwardDiff()); rng = Xoshiro(3))
+            re = fit_model(dm, vem(ad); rng = Xoshiro(3))
+            @test collect(get_params(re; scale = :transformed)) ≈
+                collect(get_params(rf; scale = :transformed)) rtol = 1.0e-6
         end
     end
 end

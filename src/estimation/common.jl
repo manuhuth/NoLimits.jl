@@ -6065,7 +6065,7 @@ end
 # @inline keeps static dispatch (no boxing) so callers match the hand-inlined path.
 @inline function _accum_obs_val(ll::T, y, dist, col::Symbol, i) where {T}
     _obs_is_missing(y) && return ll
-    yv = _narrow_if_observed(y)
+    yv = _obs_shape(dist, _narrow_if_observed(y))
     v = _fast_logpdf(dist, yv)
     if v === nothing
         v = try
@@ -6088,6 +6088,23 @@ end
     isfinite(v) || return T(-Inf)
     return ll + v
 end
+
+# Partially observed cell (#719): the log-density of the observed elements.
+@inline function _accum_obs_val(ll::T, y::_MaskedCell, dist, col::Symbol, i) where {T}
+    _obs_is_missing(y) && return ll
+    v = _masked_logpdf(dist, y, col, i)
+    isfinite(v) || return T(-Inf)
+    return ll + v
+end
+
+@inline function _masked_logpdf(dist, y::_MaskedCell, col, i)
+    d = _observed_dist(dist, y, col, i)
+    return d === nothing ? _component_logpdf(dist, _obs_shape(dist, y.vals)) : _component_logpdf(d, y.obsvals)
+end
+
+# An `MvNormal` outcome scores an array cell (e.g. an image) by its `vec` (#719).
+@inline _obs_shape(dist, y) = y
+@inline _obs_shape(::MvNormal, y::AbstractArray) = vec(y)
 
 # All outcome columns of row `i`, unrolled (see `_row_has_hmm_dist`); stops at the first
 # non-finite contribution.
@@ -6686,6 +6703,39 @@ const _OutcomeContainer = Union{_UnivariateProduct, MixtureModel, Distributions.
 @inline _outcome_parts(d::Distributions.Censored) = (d.uncensored,)
 @inline _outcome_parts(d::Truncated) = (d.untruncated,)
 @inline _outcome_parts(d::_DiscreteAffine) = (d.ρ,)
+
+const _ScalMvNormal = MvNormal{<:Real, <:Distributions.PDMats.ScalMat}
+const _DiagMvNormal = MvNormal{<:Real, <:Distributions.PDMats.PDiagMat}
+
+# The outcome distribution of the observed elements of a masked cell: independent
+# components, so the marginal keeps the observed ones. `nothing` for a fully observed cell
+# under any other distribution, which is then scored whole.
+function _observed_dist(dist, y::_MaskedCell, col, i)
+    length(y.idx) == length(y) && return nothing
+    error(
+        "Column $(col) row $(i) is a partially observed array. Element-wise `missing` is " *
+            "supported for `product_distribution` of univariate components and for `MvNormal` " *
+            "with isotropic or diagonal covariance, not for $(nameof(typeof(dist))). " *
+            "Marginalising a dense-covariance Gaussian over the missing elements is not " *
+            "implemented. Supply every element or set the whole cell to `missing`."
+    )
+end
+@inline function _observed_dist(d::_ScalMvNormal, y::_MaskedCell, col, i)
+    _check_cell_length(d, y, col, i)
+    return MvNormal(d.μ[y.idx], Distributions.PDMats.ScalMat(length(y.idx), d.Σ.value))
+end
+@inline function _observed_dist(d::_DiagMvNormal, y::_MaskedCell, col, i)
+    _check_cell_length(d, y, col, i)
+    return MvNormal(d.μ[y.idx], Distributions.PDMats.PDiagMat(d.Σ.diag[y.idx]))
+end
+@inline function _observed_dist(d::_UnivariateProduct, y::_MaskedCell, col, i)
+    _check_cell_length(d, y, col, i)
+    return product_distribution(vec(_outcome_parts(d))[y.idx])
+end
+@inline function _check_cell_length(d, y, col, i)
+    length(d) == length(y) && return nothing
+    throw(DimensionMismatch("Column $(col) row $(i): the cell has $(length(y)) elements, the outcome distribution $(length(d))."))
+end
 
 # Read off the type, except that a vector of different component types hides theirs.
 _type_has_dual(T) = T isa DataType && (T <: ForwardDiff.Dual || any(_type_has_dual, T.parameters))
