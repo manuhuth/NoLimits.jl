@@ -739,7 +739,7 @@ get_raw(res::FitResult) = get_raw(get_result(res))
 
 Return the method-specific notes attached to the result. Depending on the method this is
 `nothing`, a `String`, or a `NamedTuple` (for example `GHQuadrature` stores its
-`rule_check`, `Laplace` and `FOCEI` store the reasons for `converged = false` in
+`rule_check`, `Laplace`, `FOCEI`, `VEM` and `SAEM` store the reasons for `converged = false` in
 `not_converged`, and `VEM`, `SAEM`, `MCEM` and `Pooled` store diagnostics there).
 Errors for methods that keep no notes.
 """

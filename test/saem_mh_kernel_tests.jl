@@ -783,8 +783,12 @@ end
         res, _ = check(ml; kw...)
         @test NoLimits.get_converged(res)
         @test maximum(NoLimits.get_notes(res).score_check.distance) < tol
+        @test last(NoLimits.get_notes(res).score_checks).outcome === :ok_pass
+        @test isempty(NoLimits.get_notes(res).not_converged)
         res, exact = check(ml .+ [0.0, 0.0, -0.3]; kw...)
         @test !NoLimits.get_converged(res)
+        @test last(NoLimits.get_notes(res).score_checks).outcome === :ok_fail
+        @test !isempty(NoLimits.get_notes(res).not_converged)
         @test NoLimits.get_notes(res).score_check.distance ≈ exact atol = 0.8
         @test maximum(exact) > 2
     end

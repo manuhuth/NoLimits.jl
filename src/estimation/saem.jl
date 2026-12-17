@@ -3377,35 +3377,50 @@ const _SAEM_SCORE_PAST_TOL = 1.5
 const _SAEM_SCORE_MAX_COORDS = 30
 
 # The short check at any θ (transformed scale), on copies of the chains and random-number
-# streams, so the fit itself is unchanged. `nothing` when the information is not positive
-# definite or not accurate enough for compute_uq; a failed check must not lose the fit.
-# `draws`: a check from that many E-steps instead, used like the one of `louis = :posterior`.
+# streams, so the fit itself is unchanged. Returns `(; sc, outcome, draws)`: `sc` is `nothing`
+# unless `outcome === :ok`; a failed check must not lose the fit. A Monte Carlo error of the SEs
+# above _LOUIS_MC_RTOL repeats the check with 2 and 4 times the draws (outcome `:mc_error` if
+# all fail). `draws`: a check from that many E-steps instead, used like the one of `louis = :posterior`.
 function _saem_score_check(
         st, θt::ComponentArray, names, inv_transform, lower, upper, dm::DataModel, dm_s::DataModel,
         batch_infos, const_cache, sampler, tkwargs, batch_rngs, re_names, last_chain_params,
         nc::Int, serialization, iter::Int; offset = nothing, draws::Int = 0
     )
-    return try
-        with_logger(NullLogger()) do
-            draws > 0 ? _louis_reset!(st) : _louis_reset!(st; thin = _SAEM_SCORE_THIN)
-            x = Vector{Float64}(collect(θt[names]))
-            _saem_louis_postfit!(
-                st, dm, dm_s, batch_infos, inv_transform(θt), x, const_cache, sampler, tkwargs,
-                batch_rngs, re_names, true, last_chain_params, nc, serialization, draws > 0 ? draws : _SAEM_SCORE_DRAWS, iter
-            )
-            st.n[] == 0 && return nothing
-            A = _louis_matrices(st.S, st.Δw, st.Δu, dm, batch_infos)[1]
-            Ap = offset === nothing ? A : A + ForwardDiff.hessian(offset, x)
-            all(isfinite, Ap) && _louis_check(Ap) === :ok || return nothing
-            mc = draws > 0 ? nothing : _louis_se_mc(Ap, st.Aseg)
-            draws > 0 || (mc !== nothing && maximum(mc.se_mc_rel) <= _LOUIS_MC_RTOL) || return nothing
-            _saem_score_distance(st, A, dm, batch_infos, x, collect(lower[names]), collect(upper[names]); offset = offset)
+    n0 = draws > 0 ? draws : _SAEM_SCORE_DRAWS
+    for n in (n0, 2n0, 4n0)
+        r = try
+            with_logger(NullLogger()) do
+                draws > 0 ? _louis_reset!(st) : _louis_reset!(st; thin = _SAEM_SCORE_THIN)
+                x = Vector{Float64}(collect(θt[names]))
+                _saem_louis_postfit!(
+                    st, dm, dm_s, batch_infos, inv_transform(θt), x, const_cache, sampler, tkwargs,
+                    batch_rngs, re_names, true, last_chain_params, nc, serialization, n, iter
+                )
+                st.n[] == 0 && return (nothing, :no_draws)
+                A = _louis_matrices(st.S, st.Δw, st.Δu, dm, batch_infos)[1]
+                Ap = offset === nothing ? A : A + ForwardDiff.hessian(offset, x)
+                all(isfinite, Ap) || return (nothing, :not_finite)
+                _louis_check(Ap) === :ok || return (nothing, :indefinite)
+                if draws == 0
+                    mc = _louis_se_mc(Ap, st.Aseg)
+                    mc === nothing && return (nothing, :not_finite)
+                    maximum(mc.se_mc_rel) <= _LOUIS_MC_RTOL || return (nothing, :mc_error)
+                end
+                sc = _saem_score_distance(st, A, dm, batch_infos, x, collect(lower[names]), collect(upper[names]); offset = offset)
+                (sc, sc === nothing ? :not_finite : :ok)
+            end
+        catch e
+            e isa InterruptException && rethrow()
+            (nothing, :exception)
         end
-    catch e
-        e isa InterruptException && rethrow()
-        nothing
+        (r[2] === :mc_error && draws == 0 && n < 4n0) || return (; sc = r[1], outcome = r[2], draws = n)
     end
+    return
 end
+
+# Outcome of a check for `notes.score_checks`: `:ok` becomes `:ok_pass` or `:ok_fail`.
+_saem_score_record(iter, r, passed::Bool) =
+    (; iter, outcome = r.outcome === :ok ? (passed ? :ok_pass : :ok_fail) : r.outcome, r.draws)
 
 function _saem_re_family_map(dm::DataModel)
     re_names = get_re_names(get_random(get_model(dm)))
@@ -6256,6 +6271,7 @@ function _fit_model(
         max(method.saem.atol_Q, method.saem.rtol_Q) > 0
     score_usable = true    # false once a short check gave no usable information
     score_stop = nothing   # the short check that ended the fit
+    score_checks = @NamedTuple{iter::Int, outcome::Symbol, draws::Int}[]
     score_half = conv_window ÷ 2
     score_next = 1
     score_terminal = conv_window + score_half
@@ -6992,18 +7008,21 @@ function _fit_model(
             if γ > 0 && !mstep_skipped && iter + score_terminal < method.saem.maxiters &&
                     length(θ_past) == 4 * score_half
                 half_mean(w) = ComponentArray(sum(w) ./ score_half, axs_full)
-                sc = _saem_score_check(
+                sc_r = _saem_score_check(
                     score_st, half_mean(last(θ_past, score_half)), louis_names, inv_transform, fit_bounds.lb, fit_bounds.ub, dm, dm_s,
                     batch_infos, const_cache, method.saem.sampler, tkwargs, batch_rngs, re_names,
                     last_chain_params, effective_n_chains, serialization, iter; offset = score_offset
                 )
-                score_on = score_usable = sc !== nothing
+                sc = sc_r.sc
+                # Monte Carlo error and an indefinite information can change at a later check.
+                score_on = score_usable = sc_r.outcome in (:ok, :mc_error, :indefinite)
                 # A fit that was far from this maximum three half windows before moves slowly, and
                 # the terminal phase would freeze it on the way.
                 x_past = Vector{Float64}(collect(half_mean(first(θ_past, score_half))[louis_names]))
                 passed = _saem_score_passed(sc, spread_level) &&
                     maximum(_saem_score_at(sc, x_past).distance) <= _SAEM_SCORE_PAST_TOL
                 passed && (score_stop = sc)
+                push!(score_checks, _saem_score_record(iter, sc_r, passed))
             end
         end
         if passed
@@ -7064,11 +7083,16 @@ function _fit_model(
     score_check = if score_st === nothing
         nothing
     elseif method.saem.louis === :posterior
-        louis_note.status !== :ok ? nothing : _saem_score_distance(
+        sc = louis_note.status !== :ok ? nothing : _saem_score_distance(
                 louis_st, louis_note.A, dm, batch_infos, Vector{Float64}(collect(θ_hat_t[louis_names])),
                 collect(fit_bounds.lb[louis_names]), collect(fit_bounds.ub[louis_names]);
                 offset = score_offset
             )
+        ls = louis_note.status
+        sc_outcome = ls === :ok ? (sc === nothing ? :not_finite : :ok) : ls === :nonfinite ? :not_finite :
+            ls === :too_few_iterations ? :no_draws : :indefinite
+        push!(score_checks, _saem_score_record(length(diag.Q_hist), (; outcome = sc_outcome, draws = method.saem.louis_draws), _saem_score_passed(sc, spread_level)))
+        sc
     else
         # the short check that ended the fit also gives the distance of the final estimate
         args = (
@@ -7076,11 +7100,21 @@ function _fit_model(
             batch_infos, const_cache, method.saem.sampler, tkwargs, batch_rngs, re_names,
             last_chain_params, effective_n_chains, serialization, length(diag.Q_hist),
         )
-        sc = score_stop !== nothing ? _saem_score_at(score_stop, Vector{Float64}(collect(θ_hat_t[louis_names]))) :
-            score_usable ? _saem_score_check(args...; offset = score_offset) : nothing
+        sc = if score_stop !== nothing
+            _saem_score_at(score_stop, Vector{Float64}(collect(θ_hat_t[louis_names])))
+        elseif score_usable
+            sc_r = _saem_score_check(args...; offset = score_offset)
+            push!(score_checks, _saem_score_record(args[end], sc_r, _saem_score_passed(sc_r.sc, spread_level)))
+            sc_r.sc
+        end
         # the drift tests are not sufficient there, so a check that is accurate enough decides
-        spread_level == 0 || _saem_score_passed(sc, spread_level) ? sc :
-            _saem_score_check(args...; offset = score_offset, draws = method.saem.louis_draws)
+        if spread_level == 0 || _saem_score_passed(sc, spread_level)
+            sc
+        else
+            sc_r = _saem_score_check(args...; offset = score_offset, draws = method.saem.louis_draws)
+            push!(score_checks, _saem_score_record(args[end], sc_r, _saem_score_passed(sc_r.sc, spread_level)))
+            sc_r.sc
+        end
     end
     window_converged = converged
     converged = _saem_score_converged(window_converged, score_check, spread_level)
@@ -7089,6 +7123,17 @@ function _fit_model(
     elseif window_converged && !converged
         d, k = findmax(score_check.distance)
         @warn "SAEM: the iterates passed the stopping test, but the score at the estimate puts $(louis_coords[k]) about $(round(d; sigdigits = 2)) standard errors from the maximum of the likelihood. The fit is marked as not converged; raise maxiters or start from this estimate."
+    end
+
+    not_converged = String[]   # why `converged` is false
+    if !converged
+        window_converged || push!(not_converged, "the stopping test did not pass within maxiters")
+        k_fail = findlast(c -> c.outcome !== :ok_pass, score_checks)
+        if score_check !== nothing
+            push!(not_converged, "the score check puts the estimate up to $(round(maximum(score_check.distance; init = 0.0); sigdigits = 2)) standard errors from the maximum (Monte Carlo sd up to $(round(maximum(score_check.mc_sd; init = 0.0); sigdigits = 2)))")
+        elseif k_fail !== nothing
+            push!(not_converged, "score check at iteration $(score_checks[k_fail].iter): $(score_checks[k_fail].outcome)")
+        end
     end
 
     closed_form_used = closed_form_builtin_used || closed_form_custom_used
@@ -7112,6 +7157,8 @@ function _fit_model(
         louis_deferred = louis_deferred,
         score_check = score_check === nothing ? nothing :
             (; coords = louis_coords, score_check.distance, score_check.mc_sd),
+        score_checks = score_checks,
+        not_converged = not_converged,
     )
     # A non-finite Q means the E-step's sample landed where the model cannot be evaluated.
     # Report it as-is: substituting an earlier finite Q would pair an objective from one
