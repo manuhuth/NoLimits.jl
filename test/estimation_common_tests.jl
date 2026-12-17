@@ -186,13 +186,14 @@ end
             t = Covariate()
             z = Covariate()
             w = Covariate()
+            c = ConstantCovariate(; constant_on = :ID)
         end
         @randomEffects begin
             η = RandomEffect(Normal(0.0, ω); column = :ID)
         end
         @formulas begin
             h = z .* w
-            μ = NNR(h, ζ)[1] + NNM(z, κ)[2] + η
+            μ = NNR(h, ζ)[1] + NNM(z, κ)[2] + 0.3 * NNR(c, ζ)[2] + η
             q = w > 0 ? NNR(z, ζ)[2] : 0.0
             y ~ Normal(μ + q, σ)
             y2 ~ Normal(NNR(z .+ η, ζ)[1], σ)
@@ -205,6 +206,7 @@ end
     df.y = Union{Missing, Float64}[randn(rng, 8)...]
     df.y[2] = missing
     df.y2 = randn(rng, 8)
+    df.c = [[0.1, -0.2, 0.3] .* id for id in df.ID]
     dm = DataModel(model, df; primary_id = :ID, time_col = :t)
     rb = model.formulas.rowbatch
     θ = get_θ0_untransformed(model.fixed.fixed)
@@ -230,9 +232,18 @@ end
     # threaded and serial evaluation agree bitwise
     @test loglikelihood(dm, θ, ηs; serialization = EnsembleSerial()) ==
         loglikelihood(dm, θ, ηs; serialization = EnsembleThreads(), cache = build_ll_cache(dm; nthreads = Threads.maxthreadid()))
-    # a Laplace fit is unchanged
-    fit(on) = (NoLimits._ROWBATCH[] = on; r = fit_model(dm, NoLimits.Laplace(; optim_kwargs = (maxiters = 3,))); NoLimits._ROWBATCH[] = true; get_objective(r))
-    @test isapprox(fit(true), fit(false); rtol = 1.0e-9)
+    # NNR(c, ζ) is row-invariant: evaluated once per θ and individual (`prede.__refree`)
+    @test rb.refree !== nothing
+    # a Laplace fit (values reused across the inner solves at one θ) is unchanged
+    function fit(on)
+        NoLimits._ROWBATCH[] = on
+        r = fit_model(dm, NoLimits.Laplace(; optim_kwargs = (maxiters = 3,)))
+        NoLimits._ROWBATCH[] = true
+        return r
+    end
+    r_on, r_off = fit(true), fit(false)
+    @test isapprox(get_objective(r_on), get_objective(r_off); rtol = 1.0e-9)
+    @test isapprox(collect(get_params(r_on; scale = :transformed)), collect(get_params(r_off; scale = :transformed)); rtol = 1.0e-7)
 end
 
 @testset "loglikelihood complex (NN/SoftTree/MvNormal/NPF)" begin

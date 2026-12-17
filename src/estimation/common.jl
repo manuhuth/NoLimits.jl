@@ -5860,9 +5860,9 @@ end
 # @formulas or in the DE right-hand side — into the same -Inf a failed solve gives, rather
 # than an exception that kills the fit (the SAEM/MCEM E-step has no handler of its own).
 # The guard sits in this thin wrapper, not around the body, so the hot path is untouched.
-function _loglikelihood_individual(dm::DataModel, idx::Int, θ, η_ind, cache::_LLCache)
+function _loglikelihood_individual(dm::DataModel, idx::Int, θ, η_ind, cache::_LLCache, rf = nothing)
     try
-        return _lik_weight(dm.likelihood_weights, idx, __loglikelihood_individual(dm, idx, θ, η_ind, cache))
+        return _lik_weight(dm.likelihood_weights, idx, __loglikelihood_individual(dm, idx, θ, η_ind, cache, rf))
     catch err
         _is_numeric_error(err) || rethrow(err)
         if !Threads.atomic_cas!(_WARNED_NUMERIC_ERROR, false, true)
@@ -5879,39 +5879,44 @@ end
 # so every objective sees p(y_i | η, θ)^v_i; `_lik_weight` is the identity when unweighted.
 # The comment sits here so the wrapper keeps its line numbers (they enter its compiled code).
 
-function __loglikelihood_individual(dm::DataModel, idx::Int, θ, η_ind, cache::_LLCache)
+# `rf`: the RE-free model-function values of this individual at θ (`_refree_values`,
+# #406), precomputed once per θ by Laplace-type estimators; `nothing`: computed here.
+function __loglikelihood_individual(dm::DataModel, idx::Int, θ, η_ind, cache::_LLCache, rf = nothing)
     if η_ind isa NamedTuple
         η_ind = ComponentArray(η_ind)
     end
     model = get_model(dm)
+    rf === nothing && (rf = _refree_values(model.formulas.rowbatch, dm, idx, θ, cache))
     get_de(model) === nothing &&
-        return _ll_individual_rows(dm, idx, θ, η_ind, cache, nothing, nothing)
-    pre = calculate_prede(model, θ, η_ind, get_const_cov(get_individuals(dm)[idx]))
+        return _ll_individual_rows(dm, idx, θ, η_ind, cache, nothing, nothing, rf)
+    pre = calculate_prede(model, θ, η_ind, get_const_cov(get_individuals(dm)[idx]), _refree_static(rf))
     T_el = promote_type(eltype(θ), eltype(η_ind))
     # `pre` is not inferred for every preDE block: concrete behind this barrier.
-    return convert(T_el, _ll_solve_rows(dm, idx, θ, η_ind, cache, pre))::T_el
+    return convert(T_el, _ll_solve_rows(dm, idx, θ, η_ind, cache, pre, rf))::T_el
 end
 
 # The rows run as the solve's continuation, where the accessors are concrete.
-_ll_solve_rows(dm, idx, θ, η_ind, cache, pre) =
-    _ll_solve_de(dm, idx, θ, η_ind, cache, pre, _LLRowsK(dm, idx, θ, η_ind, cache, pre))
+_ll_solve_rows(dm, idx, θ, η_ind, cache, pre, rf = nothing) =
+    _ll_solve_de(dm, idx, θ, η_ind, cache, pre, _LLRowsK(dm, idx, θ, η_ind, cache, pre, rf))
 
 # Row part of the individual log-likelihood, given the DE accessors (`nothing` without a
 # DE) and the preDE values (`nothing`: computed here when needed).
-struct _LLRowsK{D, TH, E, C, P}
+struct _LLRowsK{D, TH, E, C, P, R}
     dm::D
     idx::Int
     θ::TH
     η::E
     cache::C
     pre::P
+    rf::R
 end
+_LLRowsK(dm, idx, θ, η, cache, pre) = _LLRowsK(dm, idx, θ, η, cache, pre, nothing)
 (k::_LLRowsK)(sol_accessors) =
-    _ll_individual_rows(k.dm, k.idx, k.θ, k.η, k.cache, k.pre, sol_accessors)
+    _ll_individual_rows(k.dm, k.idx, k.θ, k.η, k.cache, k.pre, sol_accessors, k.rf)
 _ll_failed_value(k::_LLRowsK) = convert(promote_type(eltype(k.θ), eltype(k.η)), -Inf)
 
 function _ll_individual_rows(
-        dm::DataModel, idx::Int, θ, η_ind, cache::_LLCache, pre, sol_accessors
+        dm::DataModel, idx::Int, θ, η_ind, cache::_LLCache, pre, sol_accessors, rf = nothing
     )
     model = get_model(dm)
     ind = get_individuals(dm)[idx]
@@ -5929,7 +5934,8 @@ function _ll_individual_rows(
     if _needs_rowwise_random_effects(dm, idx; obs_only = true)
         return _loglikelihood_individual_rowwise(dm, idx, θ, η_ind, cache, sol_accessors)
     end
-    pre === nothing && (pre = calculate_prede(model, θ, η_ind, const_cov))
+    rf === nothing && (rf = _refree_values(model.formulas.rowbatch, dm, idx, θ, cache))
+    pre === nothing && (pre = calculate_prede(model, θ, η_ind, const_cov, _refree_static(rf)))
     ctx = (;
         fixed_effects = θ, random_effects = η_ind, prede = pre,
         helpers = cache.helpers, model_funs = cache.model_funs,
@@ -5940,7 +5946,7 @@ function _ll_individual_rows(
             _get_col(get_df(dm), get_time_col(dm))[obs_rows],
             length(obs_rows)
         )
-    rb = _rowbatch_values(model.formulas.rowbatch, θ, const_cov, cache, vrows, idx)
+    rb = _refree_rows(rf)
     sol_acc = sol_accessors === nothing ? NamedTuple() : sol_accessors
     T_el = promote_type(eltype(θ), eltype(η_ind))
     # Where the per-row `obs` is not inferred (e.g. accessors of a crossing model),
@@ -5959,10 +5965,32 @@ function _ll_individual_rows(
     )::T_el
 end
 
-# Row-batched model-function calls of @formulas (`_FormulasRowBatch`, #406): every call
-# site evaluated for all rows of individual `idx` at once, as a NamedTuple of per-row
-# results, or `nothing` when the model has none.
-_rowbatch_values(::Nothing, θ, const_cov, cache, vrows, idx) = nothing
+# RE-free model-function values of individual `idx` at θ (`_FormulasRowBatch`, #406):
+# `rows` (each row site for all rows at once, per-row results) and `static` (row-invariant
+# calls), or `nothing` when the model has none.
+_refree_values(::Nothing, dm, idx, θ, cache) = nothing
+function _refree_values(rb::_FormulasRowBatch, dm::DataModel, idx::Int, θ, cache::_LLCache)
+    ind = get_individuals(dm)[idx]
+    cc = get_const_cov(ind)
+    rows = if rb.rowx === nothing
+        nothing
+    else
+        vrows = cache.vary_cache !== nothing ? cache.vary_cache[idx] :
+            _build_vary_cache_individual(
+                get_vary(get_series(ind)), get_dyn(get_series(ind)),
+                _get_col(get_df(dm), get_time_col(dm))[get_obs_rows(get_row_groups(dm))[idx]],
+                length(get_obs_rows(get_row_groups(dm))[idx])
+            )
+        _rowbatch_values(rb, θ, cc, cache, vrows, idx)
+    end
+    static = rb.refree === nothing ? nothing : rb.refree(θ, cc, cache.model_funs, cache.helpers)
+    return (; rows, static)
+end
+_refree_rows(::Nothing) = nothing
+_refree_rows(rf::NamedTuple) = rf.rows
+_refree_static(::Nothing) = nothing
+_refree_static(rf::NamedTuple) = rf.static
+
 function _rowbatch_values(rb::_FormulasRowBatch, θ, const_cov, cache, vrows, idx)
     mf, h = cache.model_funs, cache.helpers
     xr = map(_RowBatchX(rb.rowx, θ, const_cov, mf, h), vrows)
@@ -5997,7 +6025,7 @@ function _rowbatch_verify(dm::DataModel, vary_cache)
     model = get_model(dm)
     rb = model.formulas.rowbatch
     n = length(get_individuals(dm))
-    rb === nothing && return Matrix{Bool}(undef, 0, n)
+    (rb === nothing || rb.static === nothing) && return Matrix{Bool}(undef, 0, n)
     _ROWBATCH[] || return fill(false, length(rb.static(get_θ0_untransformed(get_fixed(model)), get_const_cov(get_individuals(dm)[1]), get_model_funs(model), get_helper_funs(model))), n)
     θ0 = get_θ0_untransformed(get_fixed(model))
     mf, h = get_model_funs(model), get_helper_funs(model)

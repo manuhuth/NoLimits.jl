@@ -1550,9 +1550,9 @@ function _mcem_obs_logf_batch(
         θ_re = tctx === nothing ? _symmetrize_psd_params(θ, get_fixed(get_model(dm))) :
             tctx.θ_re
         ll = zero(T)
-        for i in get_inds(batch_info)
+        for (k, i) in enumerate(get_inds(batch_info))
             η_ind = _build_eta_ind(dm, i, batch_info, b, const_cache, θ_re)
-            lli = _loglikelihood_individual(dm, i, θ_re, η_ind, cache)
+            lli = _loglikelihood_individual(dm, i, θ_re, η_ind, cache, _tctx_refree(tctx, k, i))
             isfinite(lli) || return convert(T, -Inf)::T
             ll += lli
         end

@@ -284,6 +284,15 @@ The trailing batch dimension is added automatically, and a cell of size `(W, H, 
 
 `FFNNParameters` takes one input vector. A matrix or another array raises an `ArgumentError`; flatten the cell in the call instead, for example `NN(vec(img), ζ)` with `FFNNParameters((64, 4, 1); ...)` for an `8×8` image.
 
+### Batched evaluation of network calls
+
+A network call in `@formulas` whose arguments depend only on fixed effects, covariates, helper functions and deterministic nodes built from these, and not on random effects, preDE values, ODE states or random numbers, is evaluated by the package as follows. No change to the model is needed.
+
+- If its input changes between the rows of an individual (a `Covariate` cell such as one embedding per observation), a Lux network is applied once to the inputs of all rows of the individual, stacked in a trailing batch dimension, instead of once per row. This applies to inputs without a batch dimension of equal size: vectors, token-id vectors for an `Embedding` first layer, and arrays of rank N - 1 for an N-dimensional `Conv` first layer.
+- `Laplace`, `SAEM`, `MCEM` and `VEM` (with `AutoEnzyme`) evaluate such calls, and calls on constant covariates, once per parameter vector and random-effects batch, and reuse the values across all evaluations at different random-effect values (inner optimisation steps, MCMC proposals, variational draws).
+
+A chain need not treat the samples of a batch separately, for example a `WrappedFunction` that pools over the last dimension. Before the fit, the stacked output is therefore compared with the per-row outputs at the initial parameter values for every individual; where they differ (relative tolerance `1e-10`) or the inputs of the rows have different sizes, the network is called once per row as before. Calls inside `if`/`? :` branches, generators and anonymous functions, calls whose input is the output of another network, other model functions (`FFNNParameters`, `SoftTreeParameters`, `SplineParameters`, SimpleChains networks) and `FOCEI` keep the per-row evaluation. Stacking never combines rows of different individuals. Stacked and per-row evaluation can differ in the last digits, because the matrix products are computed in a different order.
+
 ## Automatic differentiation for large networks
 
 Every estimator differentiates with ForwardDiff by default (`adtype = AutoForwardDiff()`). Forward mode suits networks of up to a few hundred weights; its gradient cost grows with the square of the number of free parameters, and for larger networks reverse mode is faster. With the default `adtype` and more than 1000 free parameters, `fit_model` prints one `@info` message that names the reverse-mode option.

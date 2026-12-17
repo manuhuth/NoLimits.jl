@@ -1087,13 +1087,21 @@ _FOCEMemo() = _FOCEMemo(nothing, nothing, Float64[], nothing)
 # Correctness contract: a context is valid only for the θ it was built from and
 # must not cross a θ change — every use below builds it locally inside a scope
 # where θ is fixed (one inner solve, one gradient, one Hessian, one batch term).
-struct BatchThetaContext{TH, D, L}
+struct BatchThetaContext{TH, D, L, R}
     θ_re::TH
     dists::D          # Vector (per RE) of Vector (per free level) of builder NamedTuples
     prior_hess::L     # nothing, or cached Λ (all-Gaussian REs only)
     foce::_FOCEMemo   # FOCE outcome distributions that stay valid at this θ (focei.jl)
+    # RE-free model-function values per individual of the batch (`_batch_refree`, #406)
+    refree::R
 end
-BatchThetaContext(θ_re, dists, prior_hess) = BatchThetaContext(θ_re, dists, prior_hess, _FOCEMemo())
+BatchThetaContext(θ_re, dists, prior_hess) = BatchThetaContext(θ_re, dists, prior_hess, _FOCEMemo(), nothing)
+BatchThetaContext(θ_re, dists, prior_hess, foce::_FOCEMemo) = BatchThetaContext(θ_re, dists, prior_hess, foce, nothing)
+_tctx_refree(::Nothing, k, i) = nothing
+_tctx_refree(t::BatchThetaContext, k, i) = _refree_at(t.refree, k, i)
+_refree_at(::Nothing, k, i) = nothing
+# a context used with another batch than it was built for falls back to the per-call path
+_refree_at(r::NamedTuple, k, i) = (k <= length(r.inds) && r.inds[k] == i) ? r.vals[k] : nothing
 const _LaplaceThetaCtx = BatchThetaContext
 
 function build_batch_theta_context(
@@ -1103,7 +1111,24 @@ function build_batch_theta_context(
         cache::_LLCache
     )
     θ_re = _symmetrize_psd_params(θ, get_fixed(get_model(dm)))
-    return _LaplaceThetaCtx(θ_re, _batch_re_dists(dm, batch_info, θ_re, cache), nothing)
+    return _LaplaceThetaCtx(
+        θ_re, _batch_re_dists(dm, batch_info, θ_re, cache), nothing, _FOCEMemo(),
+        _batch_refree(dm, batch_info, θ_re, cache)
+    )
+end
+
+# Values per individual of a batch, for a `BatchThetaContext` at θ_re; `nothing` without
+# RE-free calls or at a numerically degenerate θ (the per-call path then reports -Inf).
+function _batch_refree(dm::DataModel, batch_info::REBatchInfo, θ_re, cache::_LLCache)
+    rb = get_model(dm).formulas.rowbatch
+    (rb === nothing || !_ROWBATCH[]) && return nothing
+    try
+        inds = collect(get_inds(batch_info))
+        return (; inds, vals = [_refree_values(rb, dm, i, θ_re, cache) for i in inds])
+    catch err
+        _is_numeric_error(err) || rethrow(err)
+        return nothing
+    end
 end
 
 # Builder outputs per (RE, free level). The builder returns the distributions of all REs at
@@ -1164,7 +1189,7 @@ function _ctx_with_prior_hess(
     lp = _FOCEIPriorLogf(dm, batch_info, tctx.θ_re, const_cache, cache, tctx)
     cfg = _focei_cfg!(() -> _prior_hess_cfg(lp, b), cache, :prior_hess, lp, b)
     Λ = -ForwardDiff.hessian(lp, b, cfg, Val(false))
-    return _LaplaceThetaCtx(tctx.θ_re, tctx.dists, Λ, tctx.foce)
+    return _LaplaceThetaCtx(tctx.θ_re, tctx.dists, Λ, tctx.foce, tctx.refree)
 end
 
 # Exception-safe variant of `_build_theta_ctx`: a degenerate θ falls back to
@@ -1357,9 +1382,9 @@ function _laplace_logf_batch_impl(
     # likelihood term; pinned to T_ll: an `Any` sum here made Enzyme's type analysis fail (#527)
     _is_foce(cache) &&
         return convert(T_ll, ll + _foce_data_logf(dm, batch_info, θ_re, b, const_cache, cache, tctx, T_ll))::T_ll
-    for i in get_inds(batch_info)
+    for (k, i) in enumerate(get_inds(batch_info))
         η_ind = _build_eta_ind(dm, i, batch_info, b, const_cache, θ_re)
-        lli = _loglikelihood_individual(dm, i, θ_re, η_ind, cache)
+        lli = _loglikelihood_individual(dm, i, θ_re, η_ind, cache, _tctx_refree(tctx, k, i))
         !isfinite(lli) && return T_ll(-Inf)
         ll += convert(T_ll, lli)::T_ll
     end

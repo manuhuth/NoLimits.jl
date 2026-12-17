@@ -631,14 +631,19 @@ function _hoist_lift(ex, blocked::Set{Symbol}, bound::Set{Symbol}, names, exprs,
     return Expr(ex.head, out...)
 end
 
-# Model-function calls `F(x, w)` whose input `x` changes between the rows of an individual
-# but depends on no random effect, preDE value, DE state or RNG (#406). The call becomes a
-# read of `ctx.__rowbatch` (set per row by `_ll_rows_obs`, filled once per individual by
-# `_rowbatch_values`) with the original call as fallback for every other caller. `rowx`
-# gives the inputs of one row, `static` the `(F, w)` pairs.
-struct _FormulasRowBatch{X, S}
+# RE-free model-function calls (#406): they depend on no random effect, preDE value, DE
+# state or RNG, so they can be evaluated once per θ and individual (`_refree_values`), and
+# Laplace-type estimators reuse them across all inner evaluations at that θ
+# (`BatchThetaContext`). Two kinds:
+# - row sites `F(x, w)` whose input `x` changes between rows: evaluated for all rows of an
+#   individual in one call, read per row from `ctx.__rowbatch` (set by `_ll_rows_obs`).
+#   `rowx` gives the inputs of one row, `static` the `(F, w)` pairs.
+# - row-invariant calls: `refree` evaluates them, read from `prede.__refree`.
+# Every other caller (no such field) evaluates the original call.
+struct _FormulasRowBatch{X, S, R}
     rowx::X
     static::S
+    refree::R
 end
 
 # Not entered: calls there are conditional or bound to local names.
@@ -650,6 +655,13 @@ const _ROWBATCH_SCOPE_HEADS = (
 _is_mf_call(ex) = ex isa Expr && ex.head == :call && ex.args[1] isa Expr &&
     ex.args[1].head == :. && ex.args[1].args[1] === :model_funs
 _has_mf_call(ex) = ex isa Expr && (_is_mf_call(ex) || any(_has_mf_call, ex.args))
+
+# The precomputed value of a row-invariant site, else the call itself. One call node, so
+# the hoister lifts it whole; no closure, since an RGF turns closures into opaque closures,
+# which Enzyme cannot differentiate.
+@inline _refree_or_call(pre::NamedTuple, ::Val{k}, f::F, args...) where {k, F} =
+    haskey(pre, :__refree) ? getfield(getfield(pre, :__refree), k) : f(args...)
+@inline _refree_or_call(pre, ::Val, f::F, args...) where {F} = f(args...)
 
 function _formulas_rowbatch!(det_exprs, obs_exprs, det_names, binds, bind_names, not_free, per_row)
     # nodes an input may use: RE-free and without model-function calls (computed per row)
@@ -665,22 +677,26 @@ function _formulas_rowbatch!(det_exprs, obs_exprs, det_names, binds, bind_names,
     end
     row_syms = union(per_row, row_dets)
     sites = Expr[]
-    memo = Dict{Expr, Symbol}()
+    rsites = Expr[]
+    memo = Dict{Expr, Expr}()
     function rw(ex)
         ex isa Expr || return ex
         ex.head in _ROWBATCH_SCOPE_HEADS && return ex
-        if _is_mf_call(ex) && length(ex.args) == 3 &&
-                !any(a -> a isa Expr && a.head in (:parameters, :kw, :...), ex.args)
-            x, w = ex.args[2], ex.args[3]
-            sx = _hoist_collect!(Set{Symbol}(), x)
-            sw = _hoist_collect!(Set{Symbol}(), w)
-            if isdisjoint(sx, xblocked) && !isdisjoint(sx, row_syms) && !_has_mf_call(x) &&
-                    isdisjoint(sw, xblocked) && isdisjoint(sw, row_syms)
-                n = get!(memo, ex) do
+        if _is_mf_call(ex) && !any(a -> a isa Expr && a.head in (:parameters, :kw, :...), ex.args)
+            haskey(memo, ex) && return memo[ex]
+            args = ex.args[2:end]
+            sa = _hoist_collect!(Set{Symbol}(), Expr(:tuple, args...))
+            if isdisjoint(sa, xblocked) && !any(_has_mf_call, args)
+                if length(args) == 2 && !isdisjoint(_hoist_collect!(Set{Symbol}(), args[1]), row_syms) &&
+                        isdisjoint(_hoist_collect!(Set{Symbol}(), args[2]), row_syms)
                     push!(sites, ex)
-                    Symbol("__nl_rb_", length(sites))
+                    n = QuoteNode(Symbol("__nl_rb_", length(sites)))
+                    return memo[ex] = :(haskey(ctx, :__rowbatch) ? getproperty(getproperty(ctx, :__rowbatch), $(n)) : $(ex))
+                elseif isdisjoint(sa, row_syms)
+                    push!(rsites, ex)
+                    n = QuoteNode(Symbol("__nl_rs_", length(rsites)))
+                    return memo[ex] = :(_refree_or_call(prede, Val($(n)), $(ex.args[1]), $(args...)))
                 end
-                return :(haskey(ctx, :__rowbatch) ? getproperty(getproperty(ctx, :__rowbatch), $(QuoteNode(n))) : $(ex))
             end
         end
         return Expr(ex.head, map(rw, ex.args)...)
@@ -688,7 +704,7 @@ function _formulas_rowbatch!(det_exprs, obs_exprs, det_names, binds, bind_names,
     orig_det = copy(det_exprs)
     map!(rw, det_exprs, det_exprs)
     map!(rw, obs_exprs, obs_exprs)
-    isempty(sites) && return nothing
+    isempty(sites) && isempty(rsites) && return nothing
 
     # binds and (transitively) the deterministic nodes the given expressions read
     function needed(exprs)
@@ -703,23 +719,36 @@ function _formulas_rowbatch!(det_exprs, obs_exprs, det_names, binds, bind_names,
         bs = [binds[k] for k in eachindex(binds) if bind_names[k] in need]
         return vcat(bs, [:($(det_names[i]) = $(orig_det[i])) for i in idx])
     end
-    names = [Symbol("__nl_rb_", k) for k in eachindex(sites)]
-    nt(vals) = Expr(:call, Expr(:curly, :NamedTuple, Expr(:tuple, QuoteNode.(names)...)), Expr(:tuple, vals...))
-    xs = Any[s.args[2] for s in sites]
-    fw = Any[Expr(:tuple, s.args[1], s.args[3]) for s in sites]
-    rowx = :(
-        function (fixed_effects, constant_covariates_i, varying_covariates, model_funs, helpers)
-            $(needed(vcat(xs, :t))...)
-            return $(nt(xs))
-        end
+    nt(prefix, vals) = Expr(
+        :call, Expr(:curly, :NamedTuple, Expr(:tuple, [QuoteNode(Symbol(prefix, k)) for k in eachindex(vals)]...)),
+        Expr(:tuple, vals...)
     )
-    static = :(
-        function (fixed_effects, constant_covariates_i, model_funs, helpers)
-            $(needed(fw)...)
-            return $(nt(fw))
-        end
-    )
-    return (rowx, static)
+    rowx = static = refree = nothing
+    if !isempty(sites)
+        xs = Any[s.args[2] for s in sites]
+        fw = Any[Expr(:tuple, s.args[1], s.args[3]) for s in sites]
+        rowx = :(
+            function (fixed_effects, constant_covariates_i, varying_covariates, model_funs, helpers)
+                $(needed(vcat(xs, :t))...)
+                return $(nt("__nl_rb_", xs))
+            end
+        )
+        static = :(
+            function (fixed_effects, constant_covariates_i, model_funs, helpers)
+                $(needed(fw)...)
+                return $(nt("__nl_rb_", fw))
+            end
+        )
+    end
+    if !isempty(rsites)
+        refree = :(
+            function (fixed_effects, constant_covariates_i, model_funs, helpers)
+                $(needed(rsites)...)
+                return $(nt("__nl_rs_", rsites))
+            end
+        )
+    end
+    return (rowx, static, refree)
 end
 
 function _formulas_build_formulas_expr(
@@ -1215,7 +1244,7 @@ function get_formulas_builders(
     end
     rowbatch = rowbatch_expr === nothing ? nothing : _FormulasRowBatch(
             map(rowbatch_expr) do ex
-                RuntimeGeneratedFunction(
+                ex === nothing ? nothing : RuntimeGeneratedFunction(
                     @__MODULE__, @__MODULE__,
                     _lower_range_comprehensions(_rewrite_filtered_generators(_qualify_context_globals(ex, context_module)))
                 )

@@ -635,14 +635,20 @@ function calculate_prede(
         m::Model,
         θ::ComponentArray,
         η::ComponentArray,
-        const_covariates_i::NamedTuple
+        const_covariates_i::NamedTuple,
+        refree = nothing
     )
     builder = _get_prede_builder_or_default(m)
     model_funs = get_model_funs(m)
     helpers = get_helper_funs(m)
-    pre = builder(θ, η, const_covariates_i, model_funs, helpers)
+    pre = _prede_with_refree(builder(θ, η, const_covariates_i, model_funs, helpers), refree)
     return _prede_with_hoisted(m.formulas.hoist, pre, θ, η, const_covariates_i, model_funs, helpers)
 end
+
+# Precomputed RE-free model-function values (`_refree_values`, #406) ride along as
+# `pre.__refree`, read by the formulas instead of calling the function.
+_prede_with_refree(pre, ::Nothing) = pre
+_prede_with_refree(pre, refree::NamedTuple) = merge(pre, (; __refree = refree))
 
 # Row-invariant @formulas nodes ride along as `pre.__hoisted` (see `_formulas_hoistable`).
 _prede_with_hoisted(::Nothing, pre, θ, η, cc, model_funs, helpers) = pre

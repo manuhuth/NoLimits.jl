@@ -754,3 +754,55 @@ Lux.initialparameters(::Random.AbstractRNG, ::_EnzOwnedProbe) = (; weight = ones
     # repeated threaded fits (value-only passes threaded, reverse passes serial, #375)
     @test all(_ -> P(ad, NoLimits.EnsembleThreads()) == ps, 1:5)
 end
+
+@testset "Enzyme smoke: RE-free Lux calls in @formulas, batched per row (#406)" begin
+    w64 = (init_weight = (r, d...) -> Lux.glorot_uniform(r, Float64, d...), init_bias = (r, d...) -> zeros(Float64, d...))
+    chain = Chain(Dense(3 => 4, tanh; w64...), Dense(4 => 1; w64...))
+    m = @Model begin
+        @fixedEffects begin
+            ζ = NNParameters(chain; function_name = :NNB, seed = 1)
+            ω = RealNumber(0.4; scale = :log)
+            σ = RealNumber(0.5; scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+            z = Covariate()
+            c = ConstantCovariate(; constant_on = :ID)
+        end
+        @randomEffects begin
+            η = RandomEffect(Normal(0.0, ω); column = :ID)
+        end
+        @formulas begin
+            y ~ Normal(NNB(z, ζ)[1] + 0.5 * NNB(c, ζ)[1] + η, σ)
+        end
+    end
+    rng = Xoshiro(5)
+    df = DataFrame(ID = repeat(1:6, inner = 4), t = repeat([0.0, 1.0, 2.0, 3.0], 6))
+    df.z = [randn(rng, 3) for _ in 1:24]
+    df.c = [randn(rng, 3) for _ in df.ID]
+    for i in 1:6
+        df.c[df.ID .== i] .= Ref(df.c[findfirst(==(i), df.ID)])
+    end
+    df.y = randn(rng, 24)
+    dm = DataModel(m, df; primary_id = :ID, time_col = :t)
+    @test all(NoLimits.build_ll_cache(dm).rowbatch_ok)
+    rev = set_runtime_activity(Enzyme.Reverse)
+    # the conditional log-likelihood (the MLE/Pooled path), row stacks inside the reverse pass
+    lc = NoLimits.build_ll_cache(dm)
+    θ0 = get_θ0_untransformed(dm.model.fixed.fixed)
+    ηs = [ComponentArray(η = 0.1 * i) for i in 1:6]
+    fθ = v -> sum(NoLimits._loglikelihood_individual(dm, i, ComponentArray(v, getaxes(θ0)), ηs[i], lc) for i in 1:6)
+    v0 = collect(θ0)
+    @test collect(Enzyme.gradient(rev, Const(fθ), copy(v0))[1]) ≈ ForwardDiff.gradient(fθ, v0) rtol = 1.0e-8
+    ad = NoLimits.Optimization.AutoEnzyme(; mode = rev, function_annotation = Enzyme.Duplicated)
+    vem(adt, ser) = fit_model(
+        dm, NoLimits.VEM(; n_is = 0, adtype = adt, optim_kwargs = (; maxiters = 10));
+        rng = Xoshiro(1), serialization = ser
+    )
+    v_fd = vem(NoLimits.Optimization.AutoForwardDiff(), NoLimits.EnsembleThreads())
+    v_en = vem(ad, NoLimits.EnsembleThreads())
+    v_es = vem(ad, NoLimits.EnsembleSerial())
+    @test collect(get_params(v_en; scale = :transformed)) ≈
+        collect(get_params(v_fd; scale = :transformed)) rtol = 1.0e-5
+    @test collect(get_params(v_en; scale = :transformed)) == collect(get_params(v_es; scale = :transformed))
+end

@@ -24,6 +24,13 @@
   `EnzymeNoTypeError`. As in `MCEM`, the differentiated M-step objectives run serially
   under Enzyme. ForwardDiff fits are unchanged. `MCEM` with `AutoEnzyme()` is now covered
   by tests for network weights and documented.
+- Network calls in `@formulas` that depend only on fixed effects and covariates are
+  evaluated once per individual: a Lux network on a per-row covariate (for example one
+  embedding per observation) runs once on the stacked inputs of all rows of the individual
+  instead of once per row, and `Laplace`, `SAEM`, `MCEM` and `VEM` with
+  `AutoEnzyme` reuse these values, and those of calls on constant covariates, across all
+  random-effect evaluations at one parameter vector (#406). A network whose stacked output
+  differs from the per-row output at the initial parameters is called per row as before.
 - `SAEM` and `MCEM` update the generator of a `ContinuousTimeDiscreteStatesHMM` without
   the numeric optimizer, from the expected numbers of jumps and the expected times in each
   state, both exact given the random effects:
