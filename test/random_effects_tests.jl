@@ -377,3 +377,11 @@ end
         @test isfinite(logpdf(Gamma(log1p(abs(η[1])^2) + 1.0e-6, 0.3), 1.0))
     end
 end
+
+@testset "RE builder: model-function weights are bound without a copy (#708)" begin
+    args = NoLimits._re_model_arg_syms([:(Normal(NN([x, z], ζ)[1] + f(μ), σ)), :(MvNormal(μ, Σ))])
+    @test args == Dict(:ζ => Set([:NN]), :σ => Set([:Normal]), :Σ => Set([:MvNormal]), :μ => Set([:f, :MvNormal]))
+    v = ComponentArray(a = [1.0, 2.0]).a
+    @test NoLimits._re_bind_model_arg(v, true) === v
+    @test NoLimits._re_bind_model_arg(v, false) isa Vector{Float64}
+end

@@ -402,6 +402,55 @@ end
     @test mf.NNC(img, pc) ≈ y4
     @test ForwardDiff.gradient(v -> mf.NNC(img, v)[1], pc) ≈ ForwardDiff.gradient(v -> mf.NNC(reshape(img, 3, 3, 2, 1), v)[1], pc)
     @test_throws "(W, H, C)" mf.NNC(img[:, :, 1], pc)
+
+    # Stacked evaluation (#406) equals the per-sample calls, also with dual weights.
+    toks = [[3, 1, 7, 7], [2, 2, 9, 4], [10, 5, 1, 3]]
+    imgs = [img, 2 .* img, img .^ 2]
+    pd = ForwardDiff.Dual{Nothing}.(pc, 1.0)
+    for (f, xs, w) in ((mf.NNE, toks, pe), (mf.NNC, imgs, pc), (mf.NNC, imgs, pd))
+        ref = map(x -> f(x, w), xs)
+        y = NoLimits._model_fun_stacked(f, xs, w)
+        @test typeof(y) == typeof(ref) && all(y .≈ ref)
+        @test NoLimits._model_fun_stack_ok(f, xs, w)
+        @test NoLimits._model_fun_batch(f, xs, w, true) == y
+        @test NoLimits._model_fun_batch(f, xs, w, false) == ref
+    end
+    @test !NoLimits._model_fun_stack_ok(mf.NNE, [[1, 2], [1, 2, 3]], pe)   # ragged: no stacking
+    @test !NoLimits._model_fun_stack_ok(mf.NNE, toks[1:1], pe)
+    # a chain mixing the samples of a batch is caught and evaluated per sample
+    mix = Chain(Dense(2 => 2), WrappedFunction(x -> x .- sum(x; dims = 2)))
+    fm = @fixedEffects begin
+        m = NNParameters(mix; function_name = :NNM)
+    end
+    pm = collect(NoLimits.get_params(fm).m.value)
+    xv = [[1.0, 2.0], [0.5, -1.0]]
+    @test !NoLimits._model_fun_stack_ok(get_model_funs(fm).NNM, xv, pm)
+    # model functions without a stacked form loop
+    @test NoLimits._model_fun_stacked((x, w) -> x, xv, pm) === nothing
+    @test NoLimits._model_fun_batch((x, w) -> 2 .* x, xv, pm, true) == [2 .* x for x in xv]
+end
+
+# Bytes of one call, inside a function so that no global dispatch is counted.
+_fe_nn_alloc(f, x, θ) = (f(x, θ); @allocated f(x, θ))
+
+@testset "Lux NN Float64 call does not copy the weights (#708)" begin
+    ext = Base.get_extension(NoLimits, :NoLimitsLuxExt)
+    allocs = Int[]
+    for n in (16, 1024)
+        fe = @fixedEffects begin
+            ζ = NNParameters(Chain(Dense(n, 8, tanh), Dense(8, 1)); function_name = :NN)
+        end
+        f = get_model_funs(fe).NN
+        θ = collect(NoLimits.get_params(fe).ζ.value)
+        x = collect(range(-1.0, 1.0; length = n))
+        # same result as the owned arrays that Enzyme gets
+        owned = ext._nn_take(Float64, θ, f.plan)
+        @test f(x, θ) == first(Lux.apply(f.chain, reshape(copy(x), :, 1), owned, f.st))[:, 1]
+        push!(allocs, _fe_nn_alloc(f, x, θ))
+    end
+    # 1.2 kB of weights at n = 16, 66 kB at n = 1024: only the layer outputs are allocated
+    @test allocs[2] <= allocs[1] + 1024
+    @test allocs[2] <= 4096
 end
 
 @testset "FixedEffects logprior" begin

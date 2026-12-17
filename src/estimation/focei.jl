@@ -1248,7 +1248,7 @@ end
 function _onepass_logdet_derivatives(
         c::FisherInformationCurvature, dm::DataModel, batch_info::REBatchInfo, θ, b,
         const_cache::REConstantsCache, cache::_LLCache, tctx; split = nothing,
-        shared_means = nothing
+        shared_means = nothing, prior_cols::Bool = true
     )
     r = _focei_grad_negH_batch(
         dm, batch_info, θ, b, const_cache, cache; interaction = c.interaction, tctx = tctx
@@ -1267,7 +1267,9 @@ function _onepass_logdet_derivatives(
         (s === nothing || s[1] === nothing) && return fill(T(NaN), length(bv) + nv)
         return vcat(s[1], _vech(-s[2]))
     end
-    return _onepass_from_F(F, dm, batch_info, θ, b, const_cache, cache, tctx; split = split)
+    return _onepass_from_F(
+        F, dm, batch_info, θ, b, const_cache, cache, tctx; split = split, prior_cols = prior_cols
+    )
 end
 
 # Newton-step hook (laplace.jl `_newton_grad_hess!`): gradient and curvature in one pass.
@@ -1332,7 +1334,8 @@ curvature (`NewtonInner(curvature = FisherInformationCurvature(true), x_abstol =
 which needs first-order AD only and falls back to LBFGS where it stalls. Pass
 `inner_optimizer = LBFGS(linesearch = LineSearches.BackTracking(maxstep = 1.0))` for the
 previous default; give any user-supplied Optim.jl inner optimizer such a bounded first step.
-As in `Laplace`, `adtype` is accepted but not used: the outer gradient is analytic.
+As in `Laplace`, `adtype = AutoEnzyme()` takes the θ-derivatives of the analytic outer
+gradient in reverse mode (see `adtype` there); the default is forward mode.
 The convergence flag is defined in [`Laplace`](@ref). If the empirical Bayes modes solved
 afresh at the estimate give a lower objective than the modes the optimizer tracked, the estimate
 is not an optimum of the reported objective; the optimizer is then restarted from the estimate

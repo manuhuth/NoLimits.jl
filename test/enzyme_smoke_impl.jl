@@ -464,18 +464,97 @@ end
         @test est(f_en) ≈ est(f_fd) rtol = 1.0e-2
     end
 
-    # SAEM refuses Enzyme when its M-step is numeric (here a and g) and keeps working
-    # when every free parameter has a closed-form update (a and g held constant) (#527).
-    saem(adt) = NoLimits.SAEM(; adtype = adt, maxiters = 3, progress = false, louis = false)
-    @test_throws ArgumentError fit_model(
-        dm, saem(NoLimits.Optimization.AutoEnzyme()); rng = Xoshiro(7), serialization = ser
+    # SAEM numeric M-step (a and g) under Enzyme (#715; refused before, #527). With the
+    # default 4 LBFGS iterations per M-step the fits differ by a few percent (ForwardDiff
+    # with at most 12 parameters carries a BFGS preconditioner across M-steps), so the
+    # M-steps are solved to convergence here.
+    saem(adt; kw...) = NoLimits.SAEM(;
+        adtype = adt, maxiters = 8, progress = false, louis = false,
+        optim_kwargs = (; iterations = 200, g_abstol = 1.0e-9), kw...
     )
+    for kw in (NamedTuple(), (; mstep_sa_on_params = false), (; builtin_stats = :none))
+        s_fd = fit_model(dm, saem(NoLimits.Optimization.AutoForwardDiff(); kw...); rng = Xoshiro(7))
+        s_en = fit_model(dm, saem(NoLimits.Optimization.AutoEnzyme(); kw...); rng = Xoshiro(7))
+        @test est(s_en) ≈ est(s_fd) rtol = 1.0e-8
+        # the silent failure of #527 left a and g at their start values
+        @test abs(est(s_en)[1] - 0.5) > 0.05 && abs(est(s_en)[2] - 0.2) > 0.01
+    end
     cst = (; a = 0.5, g = 0.2)
     s_fd = fit_model(dm, saem(NoLimits.Optimization.AutoForwardDiff()); constants = cst, rng = Xoshiro(7), serialization = ser)
     s_en = fit_model(dm, saem(NoLimits.Optimization.AutoEnzyme()); constants = cst, rng = Xoshiro(7), serialization = ser)
     @test est(s_en) == est(s_fd)
 end
 
+
+const _NL715_CH = Lux.Chain(Lux.Dense(6 => 3, tanh), Lux.Dense(3 => 1))
+
+@testset "Enzyme smoke: SAEM and MCEM M-step for network weights (rev) (#715)" begin
+    rng = Xoshiro(5)
+    embs = [randn(rng, 6) for _ in 1:12]
+    df = DataFrame(
+        ID = repeat(1:12, inner = 4), t = repeat(1.0:4, 12),
+        y = 1 .+ 0.5 .* randn(rng, 48), emb = repeat(embs, inner = 4)
+    )
+    m = @Model begin
+        @fixedEffects begin
+            μ = RealNumber(0.0)
+            σ = RealNumber(0.3; scale = :log)
+            ω = RealNumber(0.5; scale = :log)
+            ζ = NNParameters(_NL715_CH; function_name = :HEAD, seed = 0)
+        end
+        @covariates begin
+            t = Covariate()
+            emb = ConstantCovariate(; constant_on = :ID)
+        end
+        @randomEffects begin
+            η = RandomEffect(Normal(μ + HEAD(emb, ζ)[1], ω); column = :ID)
+        end
+        @formulas begin
+            y ~ Normal(η, σ)
+        end
+    end
+    dm = DataModel(m, df; primary_id = :ID, time_col = :t)
+    AF, AE = NoLimits.Optimization.AutoForwardDiff(), NoLimits.Optimization.AutoEnzyme()
+
+    # The Q1 M-step objective, differentiated the way OptimizationBase does (objective
+    # passed as `Const`), equals the ForwardDiff gradient.
+    _, infos, cc = NoLimits._build_re_batch_infos(dm, NamedTuple())
+    llc = NoLimits.build_ll_cache(dm)
+    fe = NoLimits.get_fixed(NoLimits.get_model(dm))
+    θt = NoLimits.get_transform(fe)(get_θ0_untransformed(fe))
+    ax = getaxes(θt)
+    names = collect(keys(ax[1]))
+    bch = [[randn(Xoshiro(bi + c), max(info.n_b, 1)) for c in 1:2] for (bi, info) in enumerate(infos)]
+    obj = NoLimits._SAEMQ1Objective(
+        z -> ComponentArray(θt .+ z, ax), NoLimits.get_inverse_transform(fe), θt, ax, names,
+        dm, infos, cc, llc, bch, 2, nothing, nothing, NamedTuple(), NoLimits.EnsembleSerial(),
+        nothing, nothing, true, NamedTuple(), nothing, NoLimits._SAEMMStepCurvature(),
+        (θ = Ref{Union{Nothing, Vector{Float64}}}(nothing), obj = Ref(NaN)), false
+    )
+    z0 = 0.1 .* randn(Xoshiro(3), length(θt))
+    OB = NoLimits.Optimization.OptimizationBase
+    AEn = NoLimits.SAEM(; adtype = AE).adtype   # runtime activity, as in a fit
+    inst = OB.instantiate_function(NoLimits._mstep_plain_optf(obj, AEn), z0, AEn, nothing; g = true)
+    g_en = zeros(length(z0))
+    inst.grad(g_en, z0)
+    g_fd = ForwardDiff.gradient(z -> obj(z, nothing), z0)
+    @test all(isfinite, g_fd) && norm(g_fd) > 0
+    @test g_en ≈ g_fd rtol = 1.0e-10
+
+    # Short fits: every free parameter except σ (closed form) is on the numeric Q2 M-step,
+    # which uses the plain optimizer for both backends, so the fits agree closely.
+    tr(r) = collect(get_params(r; scale = :transformed))
+    θ0 = collect(θt)
+    for est in (
+            adt -> NoLimits.SAEM(; adtype = adt, maxiters = 9, progress = false, louis = false),
+            adt -> NoLimits.MCEM(; adtype = adt, maxiters = 2, progress = false, louis = false),
+        )
+        r_fd = fit_model(dm, est(AF); rng = Xoshiro(1))
+        r_en = fit_model(dm, est(AE); rng = Xoshiro(1))
+        @test tr(r_en) ≈ tr(r_fd) rtol = 1.0e-6
+        @test maximum(abs, tr(r_en)[4:end] .- θ0[4:end]) > 1.0e-3   # network weights moved
+    end
+end
 
 # #432: a non-const global named like a covariate (seeded into the RE builder before the fix)
 _nl432_w = [0.0]
@@ -555,6 +634,16 @@ _nl432_w = [0.0]
     @test collect(get_params(rb; scale = :transformed)) == collect(get_params(rs; scale = :transformed))
     @test collect(get_params(fit(bare); scale = :transformed)) ≈
         collect(get_params(rf; scale = :transformed)) rtol = 1.0e-6
+
+    # Laplace/FOCEI with the reverse-mode outer gradient (#709): same optimum as the default
+    for M in (NoLimits.Laplace, NoLimits.FOCEI)
+        rl = map((NoLimits.Optimization.AutoForwardDiff(), bare)) do adt
+            fit_model(dm, M(; adtype = adt))
+        end
+        @test get_objective(rl[2]) ≈ get_objective(rl[1]) rtol = 1.0e-8
+        @test collect(get_params(rl[2]; scale = :transformed)) ≈
+            collect(get_params(rl[1]; scale = :transformed)) rtol = 1.0e-4
+    end
 end
 
 @testset "Enzyme smoke: ODE state at a parameter-dependent time (rev) (#568)" begin
@@ -616,4 +705,190 @@ end
     rf, re = fit(NoLimits.Optimization.AutoForwardDiff()), fit(ad)
     @test collect(get_params(re; scale = :transformed)) ≈
         collect(get_params(rf; scale = :transformed)) rtol = 1.0e-5
+end
+
+# Returns 2 W'x on views of the flat weights and W'x on owned arrays, so the gradient shows
+# which arrays the layers received.
+struct _EnzOwnedProbe <: Lux.AbstractLuxLayer end
+Lux.initialparameters(::Random.AbstractRNG, ::_EnzOwnedProbe) = (; weight = ones(2, 1))
+(::_EnzOwnedProbe)(x, ps, st) = ((ps.weight isa Array ? 1.0 : 2.0) .* (ps.weight' * x), st)
+
+@testset "Enzyme smoke: Lux network in threaded VEM reverse (#375, #708)" begin
+    # Outside Enzyme the layers read views of the flat weights; under Enzyme owned arrays
+    fe = @fixedEffects begin
+        ζ = NNParameters(Chain(_EnzOwnedProbe()); function_name = :NNP)
+    end
+    nnp = get_model_funs(fe).NNP
+    xp, wp = [0.3, -0.7], [1.5, 2.0]
+    @test nnp(xp, wp)[1] == 2 * (wp' * xp)
+    gp = Enzyme.gradient(set_runtime_activity(Enzyme.Reverse), Const(w -> nnp(xp, w)[1]), wp)[1]
+    @test gp == xp
+
+    rng = Xoshiro(3)
+    N = 12
+    ID = repeat(1:N, inner = 4)
+    tt = repeat([0.25, 0.5, 0.75, 1.0], N)
+    w = rand(rng, N)[ID]
+    df = DataFrame(; ID, t = tt, w, y = sin.(2 .* tt) .+ w .+ 0.3 .* randn(rng, N)[ID] .+ 0.1 .* randn(rng, 4N))
+    chain = Chain(Dense(2, 4, tanh), Dense(4, 1))
+    m = @Model begin
+        @fixedEffects begin
+            σ = RealNumber(0.3; scale = :log)
+            ω = RealNumber(0.5; scale = :log)
+            ζ = NNParameters(chain; function_name = :NN, seed = 1)
+        end
+        @covariates begin
+            t = Covariate()
+            w = ConstantCovariate(; constant_on = :ID)
+        end
+        @randomEffects begin
+            η = RandomEffect(Normal(NN([w, 0.0], ζ)[1], ω); column = :ID)
+        end
+        @formulas begin
+            y ~ Normal(NN([t, η], ζ)[1], σ)
+        end
+    end
+    dm = DataModel(m, df; primary_id = :ID, time_col = :t)
+    ad = NoLimits.Optimization.AutoEnzyme(;
+        mode = set_runtime_activity(Enzyme.Reverse), function_annotation = Enzyme.Duplicated
+    )
+    P(adt, ser) = collect(
+        get_params(
+            fit_model(dm, NoLimits.VEM(; adtype = adt, optim_kwargs = (; maxiters = 5)); rng = Xoshiro(1), serialization = ser);
+            scale = :transformed
+        )
+    )
+    Threads.nthreads() > 1 || @info "Lux threaded VEM test runs on one thread; start Julia with --threads=4 to test the threaded reverse pass."
+    ps = P(ad, NoLimits.EnsembleSerial())
+    @test ps ≈ P(NoLimits.Optimization.AutoForwardDiff(), NoLimits.EnsembleSerial()) rtol = 1.0e-6
+    # repeated threaded fits (value-only passes threaded, reverse passes serial, #375)
+    @test all(_ -> P(ad, NoLimits.EnsembleThreads()) == ps, 1:5)
+end
+
+@testset "Enzyme smoke: RE-free Lux calls in @formulas, batched per row (#406)" begin
+    w64 = (init_weight = (r, d...) -> Lux.glorot_uniform(r, Float64, d...), init_bias = (r, d...) -> zeros(Float64, d...))
+    chain = Chain(Dense(3 => 4, tanh; w64...), Dense(4 => 1; w64...))
+    m = @Model begin
+        @fixedEffects begin
+            ζ = NNParameters(chain; function_name = :NNB, seed = 1)
+            ω = RealNumber(0.4; scale = :log)
+            σ = RealNumber(0.5; scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+            z = Covariate()
+            c = ConstantCovariate(; constant_on = :ID)
+        end
+        @randomEffects begin
+            η = RandomEffect(Normal(0.0, ω); column = :ID)
+        end
+        @formulas begin
+            y ~ Normal(NNB(z, ζ)[1] + 0.5 * NNB(c, ζ)[1] + η, σ)
+        end
+    end
+    rng = Xoshiro(5)
+    df = DataFrame(ID = repeat(1:6, inner = 4), t = repeat([0.0, 1.0, 2.0, 3.0], 6))
+    df.z = [randn(rng, 3) for _ in 1:24]
+    df.c = [randn(rng, 3) for _ in df.ID]
+    for i in 1:6
+        df.c[df.ID .== i] .= Ref(df.c[findfirst(==(i), df.ID)])
+    end
+    df.y = randn(rng, 24)
+    dm = DataModel(m, df; primary_id = :ID, time_col = :t)
+    @test all(NoLimits.build_ll_cache(dm).rowbatch_ok)
+    rev = set_runtime_activity(Enzyme.Reverse)
+    # the conditional log-likelihood (the MLE/Pooled path), row stacks inside the reverse pass
+    lc = NoLimits.build_ll_cache(dm)
+    θ0 = get_θ0_untransformed(dm.model.fixed.fixed)
+    ηs = [ComponentArray(η = 0.1 * i) for i in 1:6]
+    fθ = v -> sum(NoLimits._loglikelihood_individual(dm, i, ComponentArray(v, getaxes(θ0)), ηs[i], lc) for i in 1:6)
+    v0 = collect(θ0)
+    @test collect(Enzyme.gradient(rev, Const(fθ), copy(v0))[1]) ≈ ForwardDiff.gradient(fθ, v0) rtol = 1.0e-8
+    ad = NoLimits.Optimization.AutoEnzyme(; mode = rev, function_annotation = Enzyme.Duplicated)
+    vem(adt, ser) = fit_model(
+        dm, NoLimits.VEM(; n_is = 0, adtype = adt, optim_kwargs = (; maxiters = 10));
+        rng = Xoshiro(1), serialization = ser
+    )
+    v_fd = vem(NoLimits.Optimization.AutoForwardDiff(), NoLimits.EnsembleThreads())
+    v_en = vem(ad, NoLimits.EnsembleThreads())
+    v_es = vem(ad, NoLimits.EnsembleSerial())
+    @test collect(get_params(v_en; scale = :transformed)) ≈
+        collect(get_params(v_fd; scale = :transformed)) rtol = 1.0e-5
+    @test collect(get_params(v_en; scale = :transformed)) == collect(get_params(v_es; scale = :transformed))
+end
+
+const _NL709_CALLS = Threads.Atomic{Int}(0)
+_nl709_count(x) = (Threads.atomic_add!(_NL709_CALLS, 1); x)
+
+@testset "Enzyme smoke: Laplace and FOCEI reverse-mode outer gradient (#709)" begin
+    rng = Xoshiro(709)
+    N = 6
+    df = DataFrame(
+        ID = repeat(1:N, inner = 4), t = repeat(1.0:4.0, N), y = randn(rng, 4N),
+        x1 = repeat(randn(rng, N), inner = 4), x2 = repeat(randn(rng, N), inner = 4)
+    )
+    # 513 weights: the forward-mode θ pass runs the network about 43 times per individual
+    chain = Lux.Chain(Lux.WrappedFunction(_nl709_count), Lux.Dense(2, 128, tanh), Lux.Dense(128, 1))
+    m = @Model begin
+        @fixedEffects begin
+            μ = RealNumber(0.1)
+            ω1 = RealNumber(0.5; scale = :log)
+            ω2 = RealNumber(0.3; scale = :log)
+            σ = RealNumber(0.5; scale = :log)
+            ζ = NNParameters(chain; function_name = :NN709, seed = 1, calculate_se = false)
+        end
+        @covariates begin
+            t = Covariate()
+            x = ConstantCovariateVector([:x1, :x2])
+        end
+        @randomEffects begin
+            η1 = RandomEffect(Normal(μ + NN709([x.x1, x.x2], ζ)[1], ω1); column = :ID)
+            η2 = RandomEffect(Normal(0.0, ω2); column = :ID)
+        end
+        @formulas begin
+            y ~ Normal(exp(0.3 * η1) + μ * η2 * t / 4 + η1 * η2, σ)
+        end
+    end
+    dm = DataModel(m, df; primary_id = :ID, time_col = :t)
+    θ = get_params(dm; scale = :untransformed)
+    fd = NoLimits.Optimization.AutoForwardDiff()
+    ae = NoLimits.Optimization.AutoEnzyme()
+    for mk in (ad -> NoLimits.Laplace(; adtype = ad), ad -> NoLimits.FOCEI(; adtype = ad))
+        v0, g0 = NoLimits.objective_and_gradient(mk(fd), dm, θ)
+        v1, g1 = NoLimits.objective_and_gradient(mk(ae), dm, θ)
+        @test v1 == v0
+        @test collect(g1) ≈ collect(g0) rtol = 1.0e-8
+        _, gs = NoLimits.objective_and_gradient(mk(ae), dm, θ; serialization = NoLimits.EnsembleSerial())
+        @test collect(gs) == collect(g1)
+        calls = map((fd, ae)) do ad
+            _NL709_CALLS[] = 0
+            NoLimits.objective_and_gradient(mk(ad), dm, θ)
+            _NL709_CALLS[]
+        end
+        @test 3 * calls[2] < calls[1]
+    end
+    # Enzyme cannot differentiate this prior: one warning, then the forward-mode gradient
+    m2 = @Model begin
+        @fixedEffects begin
+            μ = RealNumber(0.1)
+            ω = RealNumber(0.5; scale = :log)
+            σ = RealNumber(0.5; scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @randomEffects begin
+            η = RandomEffect(Normal(μ + 0.5 * sin(3μ), ω); column = :ID)
+        end
+        @formulas begin
+            y ~ Normal(exp(0.3 * η) + μ, σ)
+        end
+    end
+    dm2 = DataModel(m2, df; primary_id = :ID, time_col = :t)
+    θ2 = get_params(dm2; scale = :untransformed)
+    _, g0 = NoLimits.objective_and_gradient(NoLimits.Laplace(; adtype = fd), dm2, θ2)
+    _, g1 = @test_logs (:warn, r"Reverse mode could not") match_mode = :any NoLimits.objective_and_gradient(
+        NoLimits.Laplace(; adtype = ae), dm2, θ2
+    )
+    @test collect(g1) == collect(g0)
 end

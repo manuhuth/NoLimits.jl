@@ -84,7 +84,8 @@ effects: no inner mode finding or Hessian per objective evaluation, unlike Lapla
   function_annotation = Enzyme.Duplicated)` with Enzyme loaded (without the `Duplicated`
   annotation Enzyme rejects the objective, which captures mutable caches) - differentiates
   each batch's ELBO over the fixed effects and that batch's variational parameters in one
-  DifferentiationInterface pass, batches threaded like the default: reverse mode for large
+  DifferentiationInterface pass, batches one after another (threaded Enzyme reverse passes
+  corrupted the heap on Julia 1.12, #375): reverse mode for large
   networks (paper: reverse mode is what makes VEM scale). Rule of thumb: reverse mode pays off from
   roughly 100 fixed-effect coordinates (FFNN with 116 weights: 69 s vs 258 s with forward
   mode; 27 coordinates with 13-dimensional random effects: 418 s vs 295 s). Requires
@@ -225,8 +226,8 @@ not vary the start values. For fits from several starts wrap the method in
 [`Multistart`](@ref) or pass `theta_0_untransformed`.
 
 The `serialization` keyword of `fit_model` (default `EnsembleThreads()`) runs the per-batch
-work on threads, for every `adtype`; threaded and serial (`EnsembleSerial()`) fits are
-bitwise equal.
+work on threads, for every `adtype` (Enzyme reverse-mode gradient passes always run
+serially); threaded and serial (`EnsembleSerial()`) fits are bitwise equal.
 
 Fits support Wald UQ ([`compute_uq`](@ref)), and [`sample_random_effects`](@ref) and
 conditional cross-validation draw from the fitted variational distributions: for a
@@ -1435,11 +1436,13 @@ function _fit_model(
     # the Duplicated function, Enzyme could not type their shadows under
     # `strictAliasing!(false)` (EnzymeNoTypeError, #527).
     infos_keep = _concrete_batch_infos(batch_infos[keep])
+    # Reverse passes run on one task: threaded Enzyme reverse passes corrupted the GC heap on
+    # Julia 1.12 (#375). Value-only evaluations stay threaded.
     fbs = [
         (z, k, tf, dr) -> _vem_batch_elbo_rev(
                 tf(view(z, 1:p)), view(z, (p + 1):length(z)), dr, family, dm,
                 infos_keep[k], const_cache, lc
-            ) for lc in caches
+            ) for lc in caches[1:1]
     ]
     DI = Optimization.OptimizationBase.DifferentiationInterface
     preps = use_fd ? nothing : [
@@ -1453,7 +1456,7 @@ function _fit_model(
                 end for l in unique(length.(ranges))
             ) for fb in fbs
         ]
-    tids = collect(eachindex(caches))
+    tids = [1]
     function fg!(F, G, x)
         st = _minibatch_current!(mb_ref[])
         c = _minibatch_scale(st)

@@ -284,11 +284,20 @@ The trailing batch dimension is added automatically, and a cell of size `(W, H, 
 
 `FFNNParameters` takes one input vector. A matrix or another array raises an `ArgumentError`; flatten the cell in the call instead, for example `NN(vec(img), ζ)` with `FFNNParameters((64, 4, 1); ...)` for an `8×8` image.
 
+### Batched evaluation of network calls
+
+A network call in `@formulas` whose arguments depend only on fixed effects, covariates, helper functions and deterministic nodes built from these, and not on random effects, preDE values, ODE states or random numbers, is evaluated by the package as follows. No change to the model is needed.
+
+- If its input changes between the rows of an individual (a `Covariate` cell such as one embedding per observation), a Lux network is applied once to the inputs of all rows of the individual, stacked in a trailing batch dimension, instead of once per row. This applies to inputs without a batch dimension of equal size: vectors, token-id vectors for an `Embedding` first layer, and arrays of rank N - 1 for an N-dimensional `Conv` first layer.
+- `Laplace`, `SAEM`, `MCEM` and the `AutoEnzyme` path of `VEM` evaluate such calls, of any model function and also on constant covariates, once per parameter vector and random-effects batch, and reuse the values across the evaluations at different random-effect values at that parameter vector (inner optimisation steps, MCMC proposals, variational draws). Inside a derivative with respect to the fixed effects they are computed once per evaluation. The outcome distributions that `FOCEI` collects for its Fisher-information curvature and for FOCE use neither the stacking nor the reuse.
+
+A chain need not treat the samples of a batch separately, for example a `WrappedFunction` that pools over the last dimension. Before the fit, the stacked output is therefore compared with the per-row outputs at the initial parameter values for every individual; where they differ (relative tolerance `1e-10`) or the inputs of the rows have different sizes, the network is called once per row as before. Calls inside `if`/`? :` branches, generators and anonymous functions, calls whose input is the output of another network, and model functions other than Lux networks (`FFNNParameters`, `SoftTreeParameters`, `SplineParameters`, SimpleChains networks) are not stacked. Stacking never combines rows of different individuals. Stacked and per-row evaluation can differ in the last digits, because the matrix products are computed in a different order.
+
 ## Automatic differentiation for large networks
 
 Every estimator differentiates with ForwardDiff by default (`adtype = AutoForwardDiff()`). Forward mode suits networks of up to a few hundred weights; its gradient cost grows with the square of the number of free parameters, and for larger networks reverse mode is faster. With the default `adtype` and more than 1000 free parameters, `fit_model` prints one `@info` message that names the reverse-mode option.
 
-Reverse mode uses Enzyme, a weak dependency that is activated with `using Enzyme`. `MLE`, `MAP`, `Pooled`, `PooledMap`, `VEM` (Gaussian random effects only) and `MCEM` (for the M-step) accept `adtype = AutoEnzyme(...)`.
+Reverse mode uses Enzyme, a weak dependency that is activated with `using Enzyme`. `MLE`, `MAP`, `Pooled`, `PooledMap`, `VEM` (Gaussian random effects only), `SAEM` and `MCEM` (both for the numeric M-step), `Laplace` and `FOCEI` accept `adtype = AutoEnzyme(...)`.
 
 ```julia
 using Enzyme
@@ -300,7 +309,9 @@ AE = NoLimits.Optimization.AutoEnzyme(;
 res = fit_model(dm, MLE(; adtype=AE))
 ```
 
-The other marginal estimators have no reverse-mode option: `Laplace` and `FOCEI` compute the outer gradient analytically and do not use `adtype`, `SAEM` accepts `AutoEnzyme()` only when every parameter has a closed-form M-step update (so nothing is differentiated), and `GHQuadrature` rejects it. SimpleChains networks cannot be differentiated by Enzyme (see the tip above).
+With ForwardDiff, the numeric M-step of `SAEM` and `MCEM` evaluates the model once per 12 network weights for each sample it averages over (for `SAEM` the current chains, or up to `q_store_max` snapshots with `mstep_sa_on_params = false`), so its cost grows with the number of weights; fewer chains or snapshots and a smaller M-step `maxiters` reduce it. With `AutoEnzyme()` the number of model evaluations per gradient does not depend on the number of weights. Both estimators then evaluate the differentiated M-step objective serially.
+
+`Laplace` and `FOCEI` compute the outer gradient analytically; with `AutoEnzyme()` its derivatives with respect to the fixed effects are taken in reverse mode, except for the fixed effects that enter `@formulas` or the ODE blocks, which stay in forward mode. A network in a random-effect mean (for example a head on image or text embeddings) is therefore covered, a network in the observation model (a decoder) is not. `GHQuadrature` has no reverse-mode option and rejects `AutoEnzyme()`. SimpleChains networks cannot be differentiated by Enzyme (see the tip above).
 
 The first fit with Enzyme compiles for several minutes: 50 to 530 s per estimator and network architecture were measured, and a changed layer width compiles again. For `MLE` and `MAP`, `objective_and_gradient(MLE(; adtype=AE), dm, θ)` computes the gradient with the method's `adtype` as the fit does; with `hessian=true` it uses ForwardDiff.
 

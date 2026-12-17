@@ -252,7 +252,8 @@ SAEM uses the SciML [Optimization.jl](https://docs.sciml.ai/Optimization/stable/
 
 - `adtype`
   - AD backend that differentiates the numerical M-step objective. Default: `AutoForwardDiff()`.
-  - `AutoEnzyme()` is supported only when every free parameter has a closed-form update. When the M-step optimizes parameters numerically, `fit_model` raises an `ArgumentError` before the first iteration.
+  - With ForwardDiff, a gradient of the M-step objective costs one model evaluation per 12 numerically optimized parameters, for each sample the M-step averages over (the current chains, or up to `q_store_max` snapshots with `mstep_sa_on_params = false`). For network weights this grows with the number of weights; fewer chains or snapshots and a smaller M-step `maxiters` in `optim_kwargs` reduce it.
+  - `AutoEnzyme()` (reverse mode, after `using Enzyme`) differentiates the numeric M-step with a fixed number of model evaluations per gradient, whatever the number of parameters. The differentiated M-step objectives then run serially, whatever `serialization` is; the E-step stays threaded. SimpleChains networks cannot be differentiated by Enzyme. The fits agree with ForwardDiff fits up to the optimizer tolerance of each M-step, not bitwise: with at most 12 numerically optimized parameters, the ForwardDiff M-step uses a value-and-gradient cache and carries a BFGS preconditioner from one M-step to the next.
 
 ### Automatic Centering
 

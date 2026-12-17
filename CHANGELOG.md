@@ -4,6 +4,47 @@
 
 ### Changes
 
+- Lux networks (`NNParameters`) no longer copy their weights on each Float64 call: outside
+  Enzyme the layers read views of the flat parameter vector, and a vector input is passed
+  as a column without a copy. A network weight block used only as a model-function argument
+  in `@randomEffects` is no longer copied either. The allocation of one call no longer grows
+  with the number of weights (for example 209 kB to 0.6 kB for a 768-32-1 network, and an
+  `Embedding(5000 => 32)` text model went from 23 µs to 1.7 µs per call). Under Enzyme the
+  layers still receive owned arrays (#708).
+- `VEM` with an Enzyme `adtype` runs its reverse-mode gradient passes serially, whatever
+  `serialization` is; value-only evaluations stay threaded. Threaded reverse passes
+  intermittently crashed Julia 1.12 with heap corruption (#375).
+- `SAEM` accepts `adtype = AutoEnzyme()` when parameters are optimized numerically in the
+  M-step (#715); it raised an `ArgumentError` before (#527). Reverse mode makes the M-step
+  for network weights evaluate the model a fixed number of times per gradient instead of
+  once per 12 weights. Two causes are fixed: the Q1 M-step objective, a closure, wrote the
+  active parameters into a captured variable, so the gradient that OptimizationBase obtains
+  from Enzyme was zero and the optimizer returned the start values; and the current-sample
+  Q evaluation called the density on an abstractly typed batch, which Enzyme rejected with
+  `EnzymeNoTypeError`. As in `MCEM`, the differentiated M-step objectives run serially
+  under Enzyme. ForwardDiff fits are unchanged. `MCEM` with `AutoEnzyme()` is now covered
+  by tests for network weights and documented.
+- Network calls in `@formulas` that depend only on fixed effects and covariates are
+  evaluated once per individual: a Lux network on a per-row covariate (for example one
+  embedding per observation) runs once on the stacked inputs of all rows of the individual
+  instead of once per row, and `Laplace`, `SAEM`, `MCEM` and the `AutoEnzyme` path
+  of `VEM` reuse these values, and those of calls on constant covariates, across all
+  random-effect evaluations at one parameter vector (#406). A network whose stacked output
+  differs from the per-row output at the initial parameters is called per row as before.
+- `Laplace` and `FOCEI` use `adtype`: with `using Enzyme`, `adtype = Optimization.AutoEnzyme()`
+  takes the fixed-effect derivatives of the analytic outer gradient in reverse mode (#709).
+  The gradient formula is unchanged; its Jacobians with respect to the fixed effects are
+  replaced by vector-Jacobian products, one reverse pass per batch, while the fixed effects
+  that enter `@formulas` or the ODE blocks keep the forward pass they share with the random
+  effects. A network in a random-effect mean no longer multiplies the cost of a gradient by
+  its number of weights: on a head with 6,161 weights over 768-dimensional embeddings, 100
+  individuals, a Laplace gradient makes 6 network calls per individual instead of 517
+  and agrees with the default gradient to about 1e-16 relative. The default `AutoForwardDiff()` path is unchanged and remains faster for small
+  models. Batches on the nested (block-arrow), kink, support-edge or mixture paths, FOCE,
+  the Hutchinson log-determinant gradient and the Wald Hessian keep forward mode. The
+  reverse passes run on one task (#375), and an Enzyme error falls back to the forward-mode
+  gradient with one warning.
+  `GHQuadrature` still supports forward mode only, which its docstring now states.
 - `SAEM` and `MCEM` update the generator of a `ContinuousTimeDiscreteStatesHMM` without
   the numeric optimizer, from the expected numbers of jumps and the expected times in each
   state, both exact given the random effects:

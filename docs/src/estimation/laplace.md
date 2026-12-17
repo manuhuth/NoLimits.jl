@@ -84,7 +84,7 @@ The `Laplace` constructor exposes options that control the outer fixed-effects o
 | --- | --- | --- |
 | `optimizer` | `LBFGS(m = 20, linesearch = BackTracking(maxstep = 1.0))` | outer optimizer over fixed effects |
 | `optim_kwargs` | `(; maxiters = 1000)`, plus `reltol = 1e-12` for an Optim.jl optimizer | outer optimizer settings |
-| `adtype` | `AutoForwardDiff()` | unused (the outer gradient is analytic) |
+| `adtype` | `AutoForwardDiff()` | backend for the θ-derivatives of the analytic outer gradient; `AutoEnzyme()` for reverse mode |
 | `inner_optimizer` | `NewtonInner(x_abstol = 1e-8)` | optimizer for the per-batch EB modes |
 | `inner_kwargs` | `NamedTuple()` | settings for the LBFGS inner path (opt-in or Newton fallback) |
 | `inner_adtype` | `AutoForwardDiff()` | AD backend for the inner problem |
@@ -152,7 +152,7 @@ Notes:
 - `use_trace_logdet_grad=true` is the default gradient path for the log-determinant term.
 - `lb`/`ub` are bounds on transformed fixed-effect parameters.
 - `ignore_model_bounds=false` by default; set `true` to disable the model-declared parameter bounds during optimization.
-- `adtype` is not used: the outer gradient is analytic, and a second-order outer optimizer differences that gradient.
+- `adtype` selects how the θ-derivatives of the analytic outer gradient are taken. The default `AutoForwardDiff()` evaluates the model about (number of free parameters)/12 times per batch and gradient. With `using Enzyme`, `adtype = Optimization.AutoEnzyme()` takes them in reverse mode: one reverse pass per batch for the log-density and for the fixed effects that enter only random-effects distributions, plus a forward pass over the fixed effects that enter `@formulas` together with the random effects. A network on covariates inside a random-effect mean then no longer multiplies the cost of a gradient by its number of weights. The reverse path applies to the default trace log-determinant gradient; batches on the nested (block-arrow), kink, support-edge or mixture paths, FOCE, models with a differential equation, and the Wald Hessian keep forward mode, and Enzyme cannot differentiate SimpleChains networks. The reverse passes run on one task, whatever `serialization` is, since concurrent Enzyme reverse passes can crash Julia 1.12 (#375); if Enzyme cannot differentiate the random-effects distributions, the fit warns once and uses the forward-mode gradient. For small models the default is faster. A second-order outer optimizer differences the gradient either way.
 - `inner_kwargs` and `inner_adtype` apply to Optimization.jl inner optimizers and to the LBFGS fallback of `NewtonInner`; `NewtonInner` itself uses its own `maxiters`, `g_abstol` and `x_abstol`.
 
 Mini-batching (a random subset of random-effect batches per optimizer iteration) is a wrapper around the method: `fit_model(dm, MiniBatch(NoLimits.Laplace(); schedule = 8))`. See [Mini-batching](minibatch.md).
