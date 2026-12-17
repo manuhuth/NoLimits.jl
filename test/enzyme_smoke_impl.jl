@@ -307,6 +307,18 @@ end
     end
 end
 
+@testset "Enzyme smoke: CategoricalLogits and CategoricalLogitsSequence logpdf (fwd + rev) (#717)" begin
+    z = [0.3, -1.2, 2.0, 0.0, 0.5, 1.1, -0.4, 0.9, 0.2, -2.0]
+    f1(v) = logpdf(CategoricalLogits(v), 3)
+    f2(v) = logpdf(CategoricalLogitsSequence(reshape(v, 5, 2)), [1, 5])
+    f3(v) = logpdf(product_distribution(fill(CategoricalLogits(v), 3)), [2, 2, 4])
+    for (f, x) in ((f1, z), (f2, z), (f3, z[1:5]))
+        g = ForwardDiff.gradient(f, x)
+        @test Enzyme.gradient(set_runtime_activity(Enzyme.Reverse), f, x)[1] ≈ g rtol = 1.0e-12
+        @test collect(Enzyme.gradient(set_runtime_activity(Enzyme.Forward), f, x)[1]) ≈ g rtol = 1.0e-12
+    end
+end
+
 @testset "Enzyme smoke: CT-HMM loglik at extreme rates (fwd + rev)" begin
     # Past max exit rate × Δt = 200 the propagation takes the stationary shortcut (gated
     # by a primal eigvals, inactive for Enzyme) or Padé scaling and squaring (plain-loop

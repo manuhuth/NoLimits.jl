@@ -1657,6 +1657,117 @@ end
         :(_outcome_dist(MixtureModel, c, w))
 end
 
+@testset "CategoricalLogits and CategoricalLogitsSequence (#717)" begin
+    sm(z) = exp.(z .- maximum(z)) ./ sum(exp.(z .- maximum(z)))
+    z = [0.3, -1.2, 2.0, 0.0, 700.0 - 699.5]
+    d, c = CategoricalLogits(z), Categorical(sm(z))
+    for k in 0:6
+        @test logpdf(d, k) ≈ logpdf(c, k) atol = 1.0e-12
+        @test logpdf(d, Float64(k)) ≈ logpdf(c, k) atol = 1.0e-12
+        @test cdf(d, k) ≈ cdf(c, k) atol = 1.0e-12
+    end
+    @test [quantile(d, q) for q in (0.05, 0.3, 0.7, 0.99)] == [quantile(c, q) for q in (0.05, 0.3, 0.7, 0.99)]
+    # shared logits normalise once in a product
+    @test logpdf(product_distribution(fill(d, 3)), [1, 3, 3]) ≈ logpdf(product_distribution(fill(c, 3)), [1, 3, 3]) atol = 1.0e-12
+    @test logpdf(d, 2.5) == -Inf
+    @test logpdf(CategoricalLogits([1000.0, 0.0]), 2) ≈ -1000.0 # stable at large logits
+    @test mode(d) == mode(c) && mean(d) ≈ mean(c) && var(d) ≈ var(c)
+    @test ncategories(d) == 5 && support(d) == 1:5 && probs(d) ≈ probs(c)
+    r1, r2 = MersenneTwister(3), MersenneTwister(3)
+    @test [rand(r1, d) for _ in 1:200] == [rand(r2, c) for _ in 1:200]
+    draws = rand(MersenneTwister(5), d, 20_000)
+    @test [count(==(k), draws) / 20_000 for k in 1:5] ≈ probs(c) atol = 0.015
+    @test (@inferred logpdf(d, 3)) isa Float64
+    @test (@inferred logpdf(CategoricalLogits(Float32.(z)), 3)) isa Float32
+    @test logpdf(CategoricalLogits(Float32.(z)), 9) === -Inf32
+    g = ForwardDiff.gradient(v -> logpdf(CategoricalLogits(v), 3), z)
+    @test g ≈ (1:5 .== 3) .- sm(z) atol = 1.0e-12
+    @test ForwardDiff.hessian(v -> logpdf(CategoricalLogits(v), 3), z) ≈
+        ForwardDiff.hessian(v -> log(sm(v)[3]), z) atol = 1.0e-10
+
+    Z = [z reverse(z) 0.1 .* z]
+    s = CategoricalLogitsSequence(Z)
+    pd = product_distribution([Categorical(sm(col)) for col in eachcol(Z)])
+    @test length(s) == 3 && ncategories(s) == 5
+    for ids in ([1, 5, 3], [2.0, 2.0, 4.0])
+        @test logpdf(s, ids) ≈ logpdf(pd, ids) atol = 1.0e-12
+    end
+    @test logpdf(s, [1, 6, 3]) == -Inf
+    @test_throws DimensionMismatch logpdf(s, [1, 2])
+    @test (@inferred logpdf(CategoricalLogitsSequence(Float32.(Z)), [1, 2, 3])) isa Float32
+    @test mean(s) ≈ mean(pd) && var(s) ≈ var(pd) && mode(s) == [mode(Categorical(sm(col))) for col in eachcol(Z)]
+    @test rand(MersenneTwister(4), s) isa Vector{Int}
+    @test rand(MersenneTwister(4), s) == [rand(MersenneTwister(4), pd)...]
+    gs = ForwardDiff.gradient(v -> logpdf(CategoricalLogitsSequence(reshape(v, 5, 3)), [1, 5, 3]), vec(Z))
+    @test gs ≈ ForwardDiff.gradient(v -> logpdf(product_distribution([Categorical(sm(col)) for col in eachcol(reshape(v, 5, 3))]), [1, 5, 3]), vec(Z)) atol = 1.0e-12
+    @test NoLimits._dist_marginals(s)[2] isa CategoricalLogits
+
+    # Same Laplace fit as the softmax `Categorical` formulation; post-fit tools work for both forms.
+    df0 = DataFrame(ID = repeat(1:12, inner = 4), t = repeat(1.0:4.0, 12))
+    df0.y = ones(Int, nrow(df0))
+    df0.s = [[1, 1] for _ in 1:nrow(df0)]
+    m_logits = @Model begin
+        @fixedEffects begin
+            a = RealVector([0.2, -0.1])
+            ω = RealNumber(0.5; scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @randomEffects begin
+            η = RandomEffect(Normal(0.0, ω); column = :ID)
+        end
+        @formulas begin
+            y ~ CategoricalLogits([a[1] + η, a[2] * t, 0.0])
+            s ~ CategoricalLogitsSequence(hcat([a[1] + η, a[2] * t, 0.0], [a[2], 0.0, η]))
+        end
+    end
+    m_cat = @Model begin
+        @fixedEffects begin
+            a = RealVector([0.2, -0.1])
+            ω = RealNumber(0.5; scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @randomEffects begin
+            η = RandomEffect(Normal(0.0, ω); column = :ID)
+        end
+        @formulas begin
+            y ~ Categorical(exp.([a[1] + η, a[2] * t, 0.0]) ./ sum(exp.([a[1] + η, a[2] * t, 0.0])))
+            s ~ product_distribution([Categorical(exp.([a[1] + η, a[2] * t, 0.0]) ./ sum(exp.([a[1] + η, a[2] * t, 0.0]))), Categorical(exp.([a[2], 0.0, η]) ./ sum(exp.([a[2], 0.0, η])))])
+        end
+    end
+    sim = simulate_data(
+        DataModel(m_logits, df0; primary_id = :ID, time_col = :t);
+        rng = MersenneTwister(1), theta_untransformed = ComponentArray(a = [1.0, -0.5], ω = 1.2)
+    )
+    @test all(in(1:3), sim.y)
+    @test all(v -> length(v) == 2 && all(in(1:3), v), sim.s)
+    dm_l = DataModel(m_logits, sim; primary_id = :ID, time_col = :t)
+    dm_c = DataModel(m_cat, sim; primary_id = :ID, time_col = :t)
+    θ0 = NoLimits.get_params(dm_l; scale = :untransformed)
+    o_l = NoLimits.objective_and_gradient(NoLimits.Laplace(), dm_l, θ0)
+    o_c = NoLimits.objective_and_gradient(NoLimits.Laplace(), dm_c, θ0)
+    @test o_l[1] ≈ o_c[1] rtol = 1.0e-10
+    @test collect(o_l[2]) ≈ collect(o_c[2]) rtol = 1.0e-8
+    r_l = fit_model(dm_l, NoLimits.Laplace())
+    r_c = fit_model(dm_c, NoLimits.Laplace())
+    @test NoLimits.get_objective(r_l) ≈ NoLimits.get_objective(r_c) rtol = 1.0e-6
+    @test collect(NoLimits.get_params(r_l; scale = :untransformed)) ≈
+        collect(NoLimits.get_params(r_c; scale = :untransformed)) rtol = 1.0e-3
+    @test NoLimits.get_loglikelihood(r_l) ≈ NoLimits.get_loglikelihood(dm_c, r_l) rtol = 1.0e-10
+    kw = (; residuals = [:pit, :raw, :pearson, :logscore], randomize_discrete = false)
+    rd_l = get_residuals(r_l; kw...)
+    rd_c = get_residuals(r_l; dm = dm_c, kw...)
+    @test all(!ismissing, rd_l.res_raw) && all(!ismissing, rd_l.logscore)
+    for col in (:pit, :res_raw, :res_pearson, :logscore)
+        # each call re-solves the empirical Bayes modes to the inner tolerance
+        @test all(isapprox.(rd_l[!, col], rd_c[!, col]; atol = 1.0e-7))
+    end
+    @test_throws "does not support outcome distribution" fit_model(dm_l, NoLimits.FOCEI())
+end
+
 # A dispatch-visible ensemble type: `_ensemble_nthreads` is the one place the
 # `serialization` object is dispatched on, so a spy can record that the exact object
 # passed by the caller reached the cache builder (#244).

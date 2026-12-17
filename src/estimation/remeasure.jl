@@ -1604,6 +1604,7 @@ end
 const _DISCRETE_RE_TYPES = (
     :Bernoulli, :Binomial, :Categorical, :DiscreteUniform, :Geometric,
     :Hypergeometric, :NegativeBinomial, :Poisson, :Skellam, :Multinomial,
+    :CategoricalLogits, :CategoricalLogitsSequence,
 )
 
 # Every estimator except MCMC treats random effects as continuous (inner modes, Gaussian

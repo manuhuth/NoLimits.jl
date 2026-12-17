@@ -1,6 +1,6 @@
 # Distributions and Utilities API
 
-Markov and normalizing-flow distributions, soft decision trees, and B-splines.
+Markov, categorical-logits and normalizing-flow distributions, soft decision trees, and B-splines.
 
 !!! note "Some entries need an optional dependency"
     Parts of this API are implemented in package extensions and become available only once the
@@ -37,6 +37,16 @@ DiscreteTimeObservedStatesMarkovModel
 ContinuousTimeObservedStatesMarkovModel
 CoarsedObservedStatesMarkovModel
 coarsed
+```
+
+### Categorical Outcomes from Logits
+
+Categorical outcomes parametrised by unnormalised log-probabilities, for one category per
+row or a vector cell of tokens.
+
+```@docs
+CategoricalLogits
+CategoricalLogitsSequence
 ```
 
 ### Normalizing Flows

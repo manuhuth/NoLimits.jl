@@ -293,6 +293,33 @@ A network call in `@formulas` whose arguments depend only on fixed effects, cova
 
 A chain need not treat the samples of a batch separately, for example a `WrappedFunction` that pools over the last dimension. Before the fit, the stacked output is therefore compared with the per-row outputs at the initial parameter values for every individual; where they differ (relative tolerance `1e-10`) or the inputs of the rows have different sizes, the network is called once per row as before. Calls inside `if`/`? :` branches, generators and anonymous functions, calls whose input is the output of another network, and model functions other than Lux networks (`FFNNParameters`, `SoftTreeParameters`, `SplineParameters`, SimpleChains networks) are not stacked. Stacking never combines rows of different individuals. Stacked and per-row evaluation can differ in the last digits, because the matrix products are computed in a different order.
 
+## Text and other categorical sequences as outcomes
+
+A network that outputs one unnormalised log-probability (logit) per category, without a final softmax layer, defines a categorical outcome through [`CategoricalLogits`](@ref). It equals `Categorical(softmax(logits))`, but it computes `logpdf` as `logits[k] - logsumexp(logits)` and builds no probability vector. With a decoder of 100 categories and one token per row, a `Laplace` gradient took about 2.5 times less time than with `Categorical(softmax(...))`:
+
+```julia
+# in @formulas:  token ~ CategoricalLogits(DEC(vcat(η, t / L), ζ))
+# data column:   token = one token id in 1:V per row
+```
+
+For text, one vector cell of token ids per text is the efficient form: the decoder then runs once per text instead of once per token row. When all positions share one set of logits, a product of one `CategoricalLogits` computes the normaliser once:
+
+```julia
+# in @formulas:  tokens ~ product_distribution(fill(CategoricalLogits(DEC(η, ζ)), L))
+# data column:   tokens = [rand(1:V, L) for each row]
+```
+
+When the logits depend on the position, [`CategoricalLogitsSequence`](@ref) scores the whole cell from a `(V, L)` logits matrix with one column per position:
+
+```julia
+ζ = NNParameters(Chain(Dense(2 => 16, tanh), Dense(16 => V * L)); function_name=:DEC)
+# in @formulas:  tokens ~ CategoricalLogitsSequence(reshape(DEC(η, ζ), V, L))
+```
+
+Its `logpdf` is the sum of the per-position log-probabilities and equals the `product_distribution` of the per-position `Categorical(softmax(...))` distributions. All cells of the column must have length `L`. For position-independent logits, `CategoricalLogitsSequence(repeat(logits, 1, L))` gives the same values but copies the logits and computes `L` normalisers, so the product form above is faster there. `simulate_data` returns a vector of ids per cell, and `get_residuals` reports per-position raw and Pearson residuals, PIT and quantile residuals from the per-position marginals, and the joint logscore.
+
+`Laplace`, `GHQuadrature`, `SAEM`, `MCEM` and `VEM` accept both distributions. `FOCEI` refuses them, as it refuses `Categorical`, because no closed-form Fisher information is registered for them. `Laplace` differentiates a decoder in the observation model in forward mode also with `AutoEnzyme()` (see below), while `VEM` with `AutoEnzyme()` differentiates it in reverse mode, which pays off for large decoders.
+
 ## Automatic differentiation for large networks
 
 Every estimator differentiates with ForwardDiff by default (`adtype = AutoForwardDiff()`). Forward mode suits networks of up to a few hundred weights; its gradient cost grows with the square of the number of free parameters, and for larger networks reverse mode is faster. With the default `adtype` and more than 1000 free parameters, `fit_model` prints one `@info` message that names the reverse-mode option.

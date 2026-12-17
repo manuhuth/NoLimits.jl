@@ -25,6 +25,19 @@
   a probe the model cannot evaluate counts as no scale effect. Where the probes stayed inside
   the bounds before, the detected parameters and the fits are unchanged; a parameter whose
   bounds leave no room even for a 1% move is no longer rescaled by the scale step.
+- New outcome distributions `CategoricalLogits(logits)` and
+  `CategoricalLogitsSequence(logits)` for categorical outcomes given by unnormalised
+  log-probabilities, for example a decoder network without a final softmax. The first is
+  `Categorical(softmax(logits))` for one category per row; the second scores a vector cell
+  of token ids against a `(V, L)` logits matrix, one column per position. Their `logpdf`
+  needs one `logsumexp` per position and builds no probability vector; on a decoder with
+  100 categories a Laplace gradient took about 2.5 times less time than with
+  `Categorical(softmax(...))`. `CategoricalLogits` computes its normaliser once, so
+  `product_distribution(fill(CategoricalLogits(logits), L))` scores tokens that share one
+  set of logits with one `logsumexp`. `simulate_data`,
+  `get_residuals` and `get_loglikelihood` support both; `FOCEI` refuses them as it
+  refuses `Categorical`. The documentation gains a section on text and other categorical
+  sequences as outcomes (#717).
 - Lux networks (`NNParameters`) no longer copy their weights on each Float64 call: outside
   Enzyme the layers read views of the flat parameter vector, and a vector input is passed
   as a column without a copy. A network weight block used only as a model-function argument

@@ -312,6 +312,7 @@ _product_marginals(e) = nothing
 _product_marginals(e::Distributions.Product) = collect(e.v)
 _product_marginals(e::Distributions.ProductDistribution{1}) =
     all(d -> d isa UnivariateDistribution, e.dists) ? collect(e.dists) : nothing
+_product_marginals(e::CategoricalLogitsSequence) = _positions(e)
 
 # Scalar component marginals of a (possibly multivariate) observation distribution.
 # MV HMMs mix each state's component marginal by the prior hidden-state probabilities.
