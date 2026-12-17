@@ -73,6 +73,7 @@ vector cell holding the token ids of one text. It equals
 
 `logpdf(d, ids)` sums the per-position log-probabilities; `rand` returns a vector of ids;
 `mean`, `var` and `mode` are per position.
+In a fit, a cell with `missing` entries (padding) is scored on its observed positions.
 
 ```julia
 @formulas begin

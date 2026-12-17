@@ -322,7 +322,7 @@ Its `logpdf` is the sum of the per-position log-probabilities and equals the `pr
 
 ## Images as outcomes
 
-An outcome cell may also hold an array, for example an image, with a network as the decoder of a low-dimensional random effect. The outcome distribution is then an `MvNormal` with isotropic (`MvNormal(μ, σ)`, `MvNormal(μ, σ^2 * I)`) or diagonal (`MvNormal(μ, Diagonal(s))`) covariance, or a `product_distribution` of univariate components, for example `product_distribution(Bernoulli.(p))` for binary pixels.
+An outcome cell may also hold an array, for example an image, with a network as the decoder of a low-dimensional random effect. The outcome distribution is then an `MvNormal` with isotropic (`MvNormal(μ, σ)`, `MvNormal(μ, σ^2 * I)`) or diagonal (`MvNormal(μ, Diagonal(s))`) covariance, or a `product_distribution` of univariate components, for example `product_distribution(Bernoulli.(p))` for binary pixels. For token sequences, `CategoricalLogitsSequence` scores a cell of token ids with `missing` at padded positions on the observed positions only.
 
 ```julia
 using NoLimits, Distributions, DataFrames, Lux, LinearAlgebra, Random

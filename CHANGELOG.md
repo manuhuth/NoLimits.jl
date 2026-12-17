@@ -39,8 +39,8 @@
   refuses `Categorical`. The documentation gains a section on text and other categorical
   sequences as outcomes (#717).
 - Image and array outcomes (#719). A vector or array outcome cell may have `missing`
-  elements: for `product_distribution` of univariate components and `MvNormal` with
-  isotropic or diagonal covariance the log-likelihood uses the observed elements only, in
+  elements: for `product_distribution` of univariate components, `CategoricalLogitsSequence`
+  (padded token sequences) and `MvNormal` with isotropic or diagonal covariance the log-likelihood uses the observed elements only, in
   every estimator, `get_loglikelihood`, `FOCEI`'s Fisher information, residuals (missing
   raw residuals, `logscore` over the observed elements) and simulation (the elements stay
   `missing`). `DataModel` computes the masks once. A dense-covariance `MvNormal` refuses

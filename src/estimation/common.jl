@@ -6744,7 +6744,7 @@ function _observed_dist(dist, y::_MaskedCell, col, i)
     length(y.idx) == length(y) && return nothing
     error(
         "Column $(col) row $(i) is a partially observed array. Element-wise `missing` is " *
-            "supported for `product_distribution` of univariate components and for `MvNormal` " *
+            "supported for `product_distribution` of univariate components, `CategoricalLogitsSequence` and `MvNormal` " *
             "with isotropic or diagonal covariance, not for $(nameof(typeof(dist))). " *
             "Marginalising a dense-covariance Gaussian over the missing elements is not " *
             "implemented. Supply every element or set the whole cell to `missing`."
@@ -6761,6 +6761,10 @@ end
 @inline function _observed_dist(d::_UnivariateProduct, y::_MaskedCell, col, i)
     _check_cell_length(d, y, col, i)
     return product_distribution(collect(_outcome_parts(d))[y.idx])
+end
+@inline function _observed_dist(d::CategoricalLogitsSequence, y::_MaskedCell, col, i)
+    _check_cell_length(d, y, col, i)
+    return CategoricalLogitsSequence(view(d.logits, :, y.idx))
 end
 @inline function _check_cell_length(d, y, col, i)
     length(d) == length(y) && return nothing

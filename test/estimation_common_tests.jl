@@ -1766,6 +1766,37 @@ end
         @test all(isapprox.(rd_l[!, col], rd_c[!, col]; atol = 1.0e-7))
     end
     @test_throws "does not support outcome distribution" fit_model(dm_l, NoLimits.FOCEI())
+
+    # Padded token sequences (#719): only the observed positions are scored.
+    sim_m = copy(sim)
+    sim_m.s = [Union{Missing, Int}[k % 3 == 1 ? missing : v[1], k % 3 == 2 ? missing : v[2]] for (k, v) in enumerate(sim.s)]
+    dm_m = DataModel(m_logits, sim_m; primary_id = :ID, time_col = :t)
+    ηs = [ComponentArray(η = 0.1 * k - 0.6) for k in 1:12]
+    lsm(z) = z .- log(sum(exp.(z)))
+    function hand(a)
+        return sum(eachrow(sim_m)) do r
+            η = ηs[r.ID].η
+            c1, c2 = [a[1] + η, a[2] * r.t, 0.0], [a[2], 0.0, η]
+            l = lsm(c1)[r.y]
+            for (j, c) in enumerate((c1, c2))
+                ismissing(r.s[j]) || (l += lsm(c)[r.s[j]])
+            end
+            l
+        end
+    end
+    llm(a) = NoLimits.loglikelihood(dm_m, ComponentArray(vcat(a, θ0.ω), getaxes(θ0)), ηs; serialization = NoLimits.EnsembleSerial())
+    @test llm(collect(θ0.a)) ≈ hand(θ0.a) rtol = 1.0e-12
+    @test ForwardDiff.gradient(llm, collect(θ0.a)) ≈ ForwardDiff.gradient(hand, collect(θ0.a)) rtol = 1.0e-10
+    @test NoLimits.loglikelihood(DataModel(m_cat, sim_m; primary_id = :ID, time_col = :t), θ0, ηs) ≈ llm(collect(θ0.a)) rtol = 1.0e-12
+    @test nrow(simulate_data(dm_m; rng = MersenneTwister(2))) == nrow(sim_m)
+    rd_m = get_residuals(r_l; dm = dm_m, kw...)
+    @test count(!ismissing, rd_m.logscore) > 0
+    @test_throws "does not support outcome distribution" fit_model(dm_m, NoLimits.FOCEI())
+    # shared logits through the product branch
+    pz, cell = product_distribution(fill(CategoricalLogits(z), 3)), NoLimits._MaskedCell(Union{Missing, Int}[2, missing, 4])
+    @test NoLimits._masked_logpdf(pz, cell, :s, 1) ≈ lsm(z)[2] + lsm(z)[4] rtol = 1.0e-12
+    @test ForwardDiff.gradient(v -> NoLimits._masked_logpdf(product_distribution(fill(CategoricalLogits(v), 3)), cell, :s, 1), z) ≈
+        ForwardDiff.gradient(v -> lsm(v)[2] + lsm(v)[4], z) rtol = 1.0e-10
 end
 
 # A dispatch-visible ensemble type: `_ensemble_nthreads` is the one place the
