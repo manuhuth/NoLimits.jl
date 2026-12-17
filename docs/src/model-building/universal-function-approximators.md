@@ -297,7 +297,7 @@ A chain need not treat the samples of a batch separately, for example a `Wrapped
 
 Every estimator differentiates with ForwardDiff by default (`adtype = AutoForwardDiff()`). Forward mode suits networks of up to a few hundred weights; its gradient cost grows with the square of the number of free parameters, and for larger networks reverse mode is faster. With the default `adtype` and more than 1000 free parameters, `fit_model` prints one `@info` message that names the reverse-mode option.
 
-Reverse mode uses Enzyme, a weak dependency that is activated with `using Enzyme`. `MLE`, `MAP`, `Pooled`, `PooledMap`, `VEM` (Gaussian random effects only), `SAEM` and `MCEM` (both for the numeric M-step) accept `adtype = AutoEnzyme(...)`.
+Reverse mode uses Enzyme, a weak dependency that is activated with `using Enzyme`. `MLE`, `MAP`, `Pooled`, `PooledMap`, `VEM` (Gaussian random effects only), `SAEM` and `MCEM` (both for the numeric M-step), `Laplace` and `FOCEI` accept `adtype = AutoEnzyme(...)`.
 
 ```julia
 using Enzyme
@@ -311,7 +311,7 @@ res = fit_model(dm, MLE(; adtype=AE))
 
 With ForwardDiff, the numeric M-step of `SAEM` and `MCEM` evaluates the model once per 12 network weights for each sample it averages over (for `SAEM` the current chains, or up to `q_store_max` snapshots with `mstep_sa_on_params = false`), so its cost grows with the number of weights; fewer chains or snapshots and a smaller M-step `maxiters` reduce it. With `AutoEnzyme()` the number of model evaluations per gradient does not depend on the number of weights. Both estimators then evaluate the differentiated M-step objective serially.
 
-The other marginal estimators have no reverse-mode option: `Laplace` and `FOCEI` compute the outer gradient analytically and do not use `adtype`, and `GHQuadrature` rejects it. SimpleChains networks cannot be differentiated by Enzyme (see the tip above).
+`Laplace` and `FOCEI` compute the outer gradient analytically; with `AutoEnzyme()` its derivatives with respect to the fixed effects are taken in reverse mode, except for the fixed effects that enter `@formulas` or the ODE blocks, which stay in forward mode. A network in a random-effect mean (for example a head on image or text embeddings) is therefore covered, a network in the observation model (a decoder) is not. `GHQuadrature` has no reverse-mode option and rejects `AutoEnzyme()`. SimpleChains networks cannot be differentiated by Enzyme (see the tip above).
 
 The first fit with Enzyme compiles for several minutes: 50 to 530 s per estimator and network architecture were measured, and a changed layer width compiles again. For `MLE` and `MAP`, `objective_and_gradient(MLE(; adtype=AE), dm, θ)` computes the gradient with the method's `adtype` as the fit does; with `hessian=true` it uses ForwardDiff.
 

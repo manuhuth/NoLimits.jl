@@ -835,8 +835,10 @@ function _dev_laplace_population(
         hutchinson_n::Int = 8, rng::AbstractRNG = _default_rng(),
         constants_re::Union{NamedTuple, AbstractDict} = NamedTuple(), ode_args::Tuple = (),
         ode_kwargs::Union{NamedTuple, AbstractDict} = NamedTuple(),
-        serialization::SciMLBase.EnsembleAlgorithm = EnsembleThreads(), kink_check::Bool = true
+        serialization::SciMLBase.EnsembleAlgorithm = EnsembleThreads(), kink_check::Bool = true,
+        outer_ad = nothing
     )
+    outer_ad === nothing || _require_enzyme_backend(outer_ad)
     dm, infos, cc, cache0, constants_re, serialization = _dev_laplace_setup(
         target, constants_re, ode_args, ode_kwargs, serialization
     )
@@ -877,7 +879,8 @@ function _dev_laplace_population(
     obj, grad, bstars = _laplace_objective_and_grad(
         dm, infos, θ_re, cc, cache, ebe;
         inner = inner, hessian = hess, cache_opts = LaplaceCacheOptions(0.0),
-        multistart = multistart, rng = rng, serialization = serialization, hmode = curvature
+        multistart = multistart, rng = rng, serialization = serialization, hmode = curvature,
+        outer_ad = outer_ad
     )
     kink_check && _dev_laplace_kink_warn(:laplace_marginal_gradient, dm, infos, θ_re, bstars, cc, cache)
     if !isfinite(obj)
@@ -1447,8 +1450,11 @@ _dev_dm(dm::DataModel) = dm
 function _dev_laplace_pop_kwargs(method, kwargs)
     base = _dev_laplace_kwargs(method, kwargs)
     bt = (; batch_threading = _batch_threading(method))
-    haskey(kwargs, :ebe_options) && return merge(bt, base)
-    return merge((; inner = method.inner, multistart = method.multistart), bt, base)
+    haskey(kwargs, :ebe_options) && return merge((; outer_ad = _laplace_outer_ad(method.adtype)), bt, base)
+    return merge(
+        (; inner = method.inner, multistart = method.multistart, outer_ad = _laplace_outer_ad(method.adtype)),
+        bt, base
+    )
 end
 
 function _dev_laplace_pair(target, θ::ComponentArray, call_kwargs, include_penalty, penalty)

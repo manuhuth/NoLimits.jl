@@ -4493,10 +4493,12 @@ function _hint_reverse_mode(dm::DataModel, method, constants)
     n > _REVERSE_MODE_HINT_THRESHOLD[] || return nothing
     name = nameof(typeof(m))
     head = "$(name) fit with $(n) free parameters uses forward-mode AD (adtype = AutoForwardDiff(), the default), whose gradient cost grows with the square of the parameter count."
-    if m isa Union{MLE, MAP, Pooled, PooledMap, VEM, MCEM, SAEM}
+    if m isa Union{Laplace, FOCEI}
+        @info head * " If most of them enter only random-effects distributions (for example network weights in a random-effect mean), reverse mode is much faster: load Enzyme (`using Enzyme`) and pass `adtype = Optimization.AutoEnzyme()` to $(name)."
+    elseif m isa Union{MLE, MAP, Pooled, PooledMap, VEM, MCEM, SAEM}
         @info head * " Reverse mode is usually much faster here: load Enzyme (`using Enzyme`) and pass `adtype = Optimization.AutoEnzyme()` to $(name)."
     else
-        @info head * " $(name) has no reverse-mode option; MLE, MAP, Pooled, PooledMap, VEM, SAEM and MCEM accept `adtype = Optimization.AutoEnzyme()`."
+        @info head * " $(name) has no reverse-mode option; MLE, MAP, Pooled, PooledMap, VEM, SAEM, MCEM, Laplace and FOCEI accept `adtype = Optimization.AutoEnzyme()`."
     end
     return nothing
 end

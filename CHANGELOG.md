@@ -31,6 +31,19 @@
   `AutoEnzyme` reuse these values, and those of calls on constant covariates, across all
   random-effect evaluations at one parameter vector (#406). A network whose stacked output
   differs from the per-row output at the initial parameters is called per row as before.
+- `Laplace` and `FOCEI` use `adtype`: with `using Enzyme`, `adtype = Optimization.AutoEnzyme()`
+  takes the fixed-effect derivatives of the analytic outer gradient in reverse mode (#709).
+  The gradient formula is unchanged; its Jacobians with respect to the fixed effects are
+  replaced by vector-Jacobian products, one reverse pass per batch, while the fixed effects
+  that enter `@formulas` or the ODE blocks keep the forward pass they share with the random
+  effects. A network in a random-effect mean no longer multiplies the cost of a gradient by
+  its number of weights: on a head with 6,161 weights over 768-dimensional embeddings, 100
+  individuals and 4 threads, a Laplace gradient took 0.17 s instead of 42 s, with 6 network
+  calls per individual instead of 517, and agreed with the default gradient to about 1e-16
+  relative. The default `AutoForwardDiff()` path is unchanged and remains faster for small
+  models. Batches on the nested (block-arrow), kink, support-edge or mixture paths, FOCE,
+  the Hutchinson log-determinant gradient and the Wald Hessian keep forward mode.
+  `GHQuadrature` still supports forward mode only, which its docstring now states.
 - `SAEM` and `MCEM` update the generator of a `ContinuousTimeDiscreteStatesHMM` without
   the numeric optimizer, from the expected numbers of jumps and the expected times in each
   state, both exact given the random effects:

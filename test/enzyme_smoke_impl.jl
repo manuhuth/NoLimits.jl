@@ -634,6 +634,16 @@ _nl432_w = [0.0]
     @test collect(get_params(rb; scale = :transformed)) == collect(get_params(rs; scale = :transformed))
     @test collect(get_params(fit(bare); scale = :transformed)) ≈
         collect(get_params(rf; scale = :transformed)) rtol = 1.0e-6
+
+    # Laplace/FOCEI with the reverse-mode outer gradient (#709): same optimum as the default
+    for M in (NoLimits.Laplace, NoLimits.FOCEI)
+        rl = map((NoLimits.Optimization.AutoForwardDiff(), bare)) do adt
+            fit_model(dm, M(; adtype = adt))
+        end
+        @test get_objective(rl[2]) ≈ get_objective(rl[1]) rtol = 1.0e-8
+        @test collect(get_params(rl[2]; scale = :transformed)) ≈
+            collect(get_params(rl[1]; scale = :transformed)) rtol = 1.0e-4
+    end
 end
 
 @testset "Enzyme smoke: ODE state at a parameter-dependent time (rev) (#568)" begin
@@ -805,4 +815,56 @@ end
     @test collect(get_params(v_en; scale = :transformed)) ≈
         collect(get_params(v_fd; scale = :transformed)) rtol = 1.0e-5
     @test collect(get_params(v_en; scale = :transformed)) == collect(get_params(v_es; scale = :transformed))
+end
+
+const _NL709_CALLS = Threads.Atomic{Int}(0)
+_nl709_count(x) = (Threads.atomic_add!(_NL709_CALLS, 1); x)
+
+@testset "Enzyme smoke: Laplace and FOCEI reverse-mode outer gradient (#709)" begin
+    rng = Xoshiro(709)
+    N = 6
+    df = DataFrame(
+        ID = repeat(1:N, inner = 4), t = repeat(1.0:4.0, N), y = randn(rng, 4N),
+        x1 = repeat(randn(rng, N), inner = 4), x2 = repeat(randn(rng, N), inner = 4)
+    )
+    # 513 weights: the forward-mode θ pass runs the network about 43 times per individual
+    chain = Lux.Chain(Lux.WrappedFunction(_nl709_count), Lux.Dense(2, 128, tanh), Lux.Dense(128, 1))
+    m = @Model begin
+        @fixedEffects begin
+            μ = RealNumber(0.1)
+            ω1 = RealNumber(0.5; scale = :log)
+            ω2 = RealNumber(0.3; scale = :log)
+            σ = RealNumber(0.5; scale = :log)
+            ζ = NNParameters(chain; function_name = :NN709, seed = 1, calculate_se = false)
+        end
+        @covariates begin
+            t = Covariate()
+            x = ConstantCovariateVector([:x1, :x2])
+        end
+        @randomEffects begin
+            η1 = RandomEffect(Normal(μ + NN709([x.x1, x.x2], ζ)[1], ω1); column = :ID)
+            η2 = RandomEffect(Normal(0.0, ω2); column = :ID)
+        end
+        @formulas begin
+            y ~ Normal(exp(0.3 * η1) + μ * η2 * t / 4 + η1 * η2, σ)
+        end
+    end
+    dm = DataModel(m, df; primary_id = :ID, time_col = :t)
+    θ = get_params(dm; scale = :untransformed)
+    fd = NoLimits.Optimization.AutoForwardDiff()
+    ae = NoLimits.Optimization.AutoEnzyme()
+    for mk in (ad -> NoLimits.Laplace(; adtype = ad), ad -> NoLimits.FOCEI(; adtype = ad))
+        v0, g0 = NoLimits.objective_and_gradient(mk(fd), dm, θ)
+        v1, g1 = NoLimits.objective_and_gradient(mk(ae), dm, θ)
+        @test v1 == v0
+        @test collect(g1) ≈ collect(g0) rtol = 1.0e-8
+        _, gs = NoLimits.objective_and_gradient(mk(ae), dm, θ; serialization = NoLimits.EnsembleSerial())
+        @test collect(gs) == collect(g1)
+        calls = map((fd, ae)) do ad
+            _NL709_CALLS[] = 0
+            NoLimits.objective_and_gradient(mk(ad), dm, θ)
+            _NL709_CALLS[]
+        end
+        @test 3 * calls[2] < calls[1]
+    end
 end
