@@ -1631,6 +1631,7 @@ function _fit_model(
     refine_retcode = nothing
     refined = false
     nll_joint = nothing   # refinement objective at the joint fit's θ
+    fd_grads = Ref(0)   # refinement gradients taken by finite differences
     # a full-data pass per iteration: off by default under MiniBatch
     do_refine = method.refine === :on || (
         method.refine === :auto && mb === nothing && p <= 50 &&
@@ -1695,6 +1696,23 @@ function _fit_model(
             v = DRr.value(r)
             G .= DRr.gradient(r)
             isfinite(v) || (G .= NaN)
+            # a finite value with a non-finite AD gradient: an exp overflow at a tail node gives
+            # Inf * 0 = NaN in the partials (Preece-Baines: 0 refinement iterations)
+            if isfinite(v) && !all(isfinite, G)
+                fd_grads[] += 1
+                xh = Vector{Float64}(xθ)
+                for j in eachindex(xh)
+                    h = 1.0e-4 * max(1.0, abs(xh[j]))
+                    xj = xh[j]
+                    xh[j] = xj + h
+                    fp = fr(xh)
+                    xh[j] = xj - h
+                    fm = fr(xh)
+                    xh[j] = xj
+                    G[j] = isfinite(fp) && isfinite(fm) ? (fp - fm) / (2h) :
+                        isfinite(fp) ? (fp - v) / h : isfinite(fm) ? (v - fm) / h : NaN
+                end
+            end
             return F === nothing ? nothing : v
         end
         xθ0 = Vector{Float64}(x̂[1:p])
@@ -2051,7 +2069,7 @@ function _fit_model(
         _compute_bstars(dm, θ_hat_u, constants_re, ll_caches, method.ebe, rng)[1] : nothing
     notes = (
         elbo = elbo, objective_kind = method.n_is > 0 ? :importance_sampling : :neg_elbo,
-        refine_iterations = refine_iters, refine_stalled = refine_stalled, family = family, n_nodes = [length(ξ.w) for ξ in ξs], variational_params = q_params,
+        refine_iterations = refine_iters, refine_stalled = refine_stalled, refine_fd_gradients = fd_grads[], family = family, n_nodes = [length(ξ.w) for ξ in ξs], variational_params = q_params,
         variational_batches = keep, rule_check = rule_check, not_converged = reasons,
     )
     raw = hasproperty(sol, :original) ? sol.original : sol
