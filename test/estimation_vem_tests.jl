@@ -59,15 +59,16 @@ end
     @test isempty(get_notes(rv).not_converged)
     @test get_result(rv).notes.elbo isa Real
     @test get_result(rv).notes.elbo <= -get_objective(rv) + 1.0e-6   # lower bound (#664)
-    # notes.elbo is the joint fit's ELBO, also after an accepted refinement (#430)
-    @test get_result(rv).notes.elbo ==
-        get_result(fit_model(dm, NoLimits.VEM(; refine = false); rng = Xoshiro(3))).notes.elbo
+    # notes.elbo is the joint fit's ELBO, also after an accepted refinement (#430); with a
+    # refinement the joint stage stops on a gain below 1e-3, so it ends near the full joint fit
+    @test get_result(rv).notes.elbo ≈
+        get_result(fit_model(dm, NoLimits.VEM(; refine = false); rng = Xoshiro(3))).notes.elbo atol = 1.0e-2
     # default fit pinned (joint LBFGS, refinement with the Newton finish)
     @test collect(get_params(rv; scale = :transformed)) ≈ [
         1.9644160037839495, -0.5044155745441045, -1.3508847730251867,
         -0.4893692963941299, 0.2553785623357366, -0.811031668764076,
     ] rtol = 1.0e-6
-    @test get_iterations(rv) == 25
+    @test get_iterations(rv) == 20
     # random effects for prediction
     p = NoLimits.predict(rv, get_df(dm); re_mode = :ebe)
     @test all(isfinite, p.prediction)
@@ -75,14 +76,14 @@ end
     # #408: the precompile workload runs without error and its outer-solve types match the
     # fit sites under default settings, so drift in defaults cannot silently void it.
     @test NoLimits._precompile_workload(; strict = true) === nothing
-    function pc_sol_types(m; hess_prototype = NoLimits._hess_prototype(m.optimizer))
+    function pc_sol_types(m; hess_prototype = NoLimits._hess_prototype(m.optimizer), kw = m.optim_kwargs)
         optf = NoLimits._pc_erased_optf(m.adtype; hess_prototype)
         z0 = [1.0, -1.0]
         probs = (
             NoLimits.OptimizationProblem(optf, z0),
             NoLimits.OptimizationProblem(optf, z0; lb = [-2.0, -2.0], ub = [2.0, 2.0]),
         )
-        return Set(typeof(NoLimits.Optimization.solve(pr, m.optimizer; m.optim_kwargs...)) for pr in probs)
+        return Set(typeof(NoLimits.Optimization.solve(pr, m.optimizer; kw...)) for pr in probs)
     end
     # FOCEI with one multistart start: the outer-solve fields keep their default types
     fo = NoLimits.FOCEI(; multistart_n = 1, multistart_k = 1)
@@ -95,9 +96,12 @@ end
     # VEM passes a 0×0 Hessian prototype, which is part of the solution type
     mv = NoLimits.VEM()
     @test size(get_result(rv).solution.cache.f.hess_prototype) == (0, 0)
+    # the joint solve carries the gain-stop callback (a refinement follows)
+    kwv = merge(mv.optim_kwargs, (; callback = NoLimits._VEMGainStop(Returns(false))))
+    @test get_result(rv).notes.joint_gain_stop
     @test typeof(get_result(rv).solution) in
-        pc_sol_types(mv; hess_prototype = NoLimits._hess_prototype(mv.optimizer))
-    @test !(typeof(get_result(rv).solution) in pc_sol_types(mv; hess_prototype = nothing))
+        pc_sol_types(mv; hess_prototype = NoLimits._hess_prototype(mv.optimizer), kw = kwv)
+    @test !(typeof(get_result(rv).solution) in pc_sol_types(mv; hess_prototype = nothing, kw = kwv))
     @test NoLimits._hess_prototype(OptimizationOptimJL.Newton()) === nothing
     # SAEM/MCEM M-step: same erased OptimizationFunction, and the default optimizer takes
     # the preconditioned branch of `_saem_mstep_optimizer`.

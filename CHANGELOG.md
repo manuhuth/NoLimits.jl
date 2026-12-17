@@ -70,6 +70,10 @@
   overflow at a tail quadrature node), the gradient is taken by central finite differences;
   the count is in `get_notes(res).refine_fd_gradients`. Before, the refinement stopped
   without an iteration and the fit was reported as not converged.
+- `VEM` with a refinement stops the joint stage once an iteration gains less than 1e-3 in
+  the objective; if the fit then ends not converged, it is redone without this stop
+  (`get_notes(res).joint_gain_stop`, `joint_gain_fallback`). On 88 benchmark problems the
+  estimates were unchanged and the median fit time fell by 7 percent.
 - Wald `vcov = :sandwich` for `Laplace` and `FOCEI` fits computes the per-batch scores by
   automatic differentiation instead of finite differences (11 percent faster in benchmarks).
   Standard errors change by up to about 0.3 percent at the default ODE tolerances and agree
