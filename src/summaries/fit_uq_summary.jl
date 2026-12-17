@@ -683,7 +683,7 @@ function _fq_check_chain_draws(res::FitResult, uq::UQResult, fe::FixedEffects, n
     indices = _fq_chain_indices(fe, names, _chain_param_names(chain))
     arr = _fq_chain_array(chain)
     warmup = get(uq.diagnostics, :warmup, _uq_mcmc_warmup(res))
-    # Structured Lie log-eigenvalue columns enter the UQ draws as eigenvalues.
+    # Structured Lie eigenvalue-slot columns enter the UQ draws as eigenvalues.
     slot_by_name = Dict(zip(get_flat_names(fe), _structured_lie_slots(fe, get_names(fe))))
     eigen = [slot_by_name[name] === :eigen for name in names]
     # UQ can use a different warmup and a random subset of the fit's draws.
@@ -692,7 +692,7 @@ function _fq_check_chain_draws(res::FitResult, uq::UQResult, fe::FixedEffects, n
         delete!(
             unmatched,
             Tuple(
-                (v = Float64(arr[it, indices[k], c]); eigen[k] ? exp(v) : v)
+                (v = Float64(arr[it, indices[k], c]); eigen[k] ? _lie_eig_inverse(v) : v)
                     for k in eachindex(indices)
             )
         )

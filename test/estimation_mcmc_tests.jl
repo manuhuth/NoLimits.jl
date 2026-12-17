@@ -320,14 +320,14 @@ end
     @test Matrix(θm.ΩA) ≈ ΣA rtol = 1.0e-12
     @test minimum(abs.(eigvals(Symmetric(Matrix(θm.ΩB))) .- λfix)) < 1.0e-10
 
-    # Chain UQ reports the natural coordinates: eigenvalues exp(z) for log-eigenvalue slots.
+    # Chain UQ reports the natural coordinates: eigenvalues exp(2z) for eigenvalue slots.
     uq = compute_uq(res; method = :chain)
     zA1 = vec(Array(NoLimits.get_chain(res)[Symbol("ΩA[1]")]))
     draws = NoLimits.get_uq_draws(uq; scale = :natural)
     pnames = NoLimits.get_uq_parameter_names(uq; scale = :natural)
     j = findfirst(==(:ΩA_1), pnames)
     @test j !== nothing
-    @test all(v -> any(z -> exp(z) == v, zA1), draws[:, j])
+    @test all(v -> any(z -> exp(2 * z) == v, zA1), draws[:, j])
     @test NoLimits.summarize(res, uq) isa NoLimits.UQResultSummary
 
     # NUTS differentiates through the restricted prior; mcmc_refit and VI share the model.

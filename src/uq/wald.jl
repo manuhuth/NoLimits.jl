@@ -210,13 +210,16 @@ end
 # `_scalar_inverse` apply per coordinate. `:elementwise` masks are already expanded into
 # these by `_flat_transform_kinds_for_free`.
 @inline function _is_monotone_scalar_kind(kind::Symbol)
-    return kind === :identity || kind === :log || kind === :logit
+    return kind === :identity || kind === :log || kind === :logit || kind === :lie_eigen
 end
+
+# Natural = exp(a * transformed) for these kinds; 0 for any other kind.
+_exp_rate(kind) = kind === :log ? 1 : kind === :lie_eigen ? _LIE_EIG_RATE : 0
 _is_monotone_scalar_kind(::Logit) = true
 
-# Kinds for natural-scale summaries. A slot of a structured RealLiePSDMatrix is `exp` of
-# its log-eigenvalue or its rotation coefficient (`_natural_coords_from_free`, #572), so it
-# is a `:log` or `:identity` coordinate here.
+# Kinds for natural-scale summaries. A slot of a structured RealLiePSDMatrix is its
+# eigenvalue exp(2μ) or its rotation coefficient (`_natural_coords_from_free`, #572), so it
+# is a `:lie_eigen` or `:identity` coordinate here.
 function _natural_kinds_for_free(fe::FixedEffects, free_names::Vector{Symbol})
     kinds = _flat_transform_kinds_for_free(fe, free_names)
     spec_map = _spec_map(fe)
@@ -227,7 +230,7 @@ function _natural_kinds_for_free(fe::FixedEffects, free_names::Vector{Symbol})
         lay = spec.lie
         if spec.kind === :lie && lay !== nothing
             for (k, idx) in enumerate(lay.free_idx)
-                kinds[pos + k] = idx <= lay.n ? :log : :identity
+                kinds[pos + k] = idx <= lay.n ? :lie_eigen : :identity
             end
         end
         pos += length(getproperty(θt, name))
@@ -236,7 +239,7 @@ function _natural_kinds_for_free(fe::FixedEffects, free_names::Vector{Symbol})
 end
 
 # Exact natural-scale variances where they exist: identity copies the transformed one,
-# `:log` uses the lognormal closed form. Rows/columns are rescaled by the same factor so
+# `:log`/`:lie_eigen` use the lognormal closed form. Rows/columns are rescaled by the same factor so
 # the drawn correlations - and with them PSD-ness - are preserved.
 function _wald_closed_form_natural_vcov(
         Vn::Matrix{Float64}, est_t::Vector{Float64}, Vt::Matrix{Float64},
@@ -249,10 +252,11 @@ function _wald_closed_form_natural_vcov(
         j <= p || break
         kind = active_kinds[j]
         s2 = Vt[j, j]
+        a = _exp_rate(kind)
         v_new = if kind === :identity
             s2
-        elseif kind === :log
-            expm1(s2) * exp(2 * est_t[j] + s2)
+        elseif a > 0
+            expm1(a^2 * s2) * exp(2 * a * est_t[j] + a^2 * s2)
         else
             continue
         end
@@ -278,7 +282,7 @@ function _wald_closed_form_natural_vcov(
     return _wald_closed_form_natural_cov(Vn2, est_t, Vt, active_kinds)
 end
 
-# Exact covariances between :identity/:log coordinates (Gaussian and lognormal moments of
+# Exact covariances between :identity/:log/:lie_eigen coordinates (Gaussian and lognormal moments of
 # the transformed normal), replacing the sampled ones. When other kinds remain draw-based,
 # the mixed matrix is kept only if it is still PSD.
 function _wald_closed_form_natural_cov(
@@ -286,21 +290,22 @@ function _wald_closed_form_natural_cov(
         active_kinds::AbstractVector
     )
     m = min(size(Vn, 1), length(active_kinds), size(Vt, 1))
-    exact = [active_kinds[j] === :identity || active_kinds[j] === :log for j in 1:m]
+    exact = [active_kinds[j] === :identity || _exp_rate(active_kinds[j]) > 0 for j in 1:m]
     count(exact) >= 2 || return Vn
     Vc = copy(Vn)
     for i in 1:m, j in (i + 1):m
         (exact[i] && exact[j]) || continue
-        li = active_kinds[i] === :log
-        lj = active_kinds[j] === :log
-        c = if !li && !lj
+        ai = _exp_rate(active_kinds[i])
+        aj = _exp_rate(active_kinds[j])
+        c = if ai == 0 && aj == 0
             Vt[i, j]
-        elseif li && lj
-            exp(est_t[i] + est_t[j] + (Vt[i, i] + Vt[j, j]) / 2) * expm1(Vt[i, j])
+        elseif ai > 0 && aj > 0
+            exp(ai * est_t[i] + aj * est_t[j] + (ai^2 * Vt[i, i] + aj^2 * Vt[j, j]) / 2) *
+                expm1(ai * aj * Vt[i, j])
         else
-            # Stein's lemma: Cov(X, exp(Y)) = Cov(X, Y) E[exp(Y)]
-            k = li ? i : j
-            Vt[i, j] * exp(est_t[k] + Vt[k, k] / 2)
+            # Stein's lemma: Cov(X, exp(aY)) = a Cov(X, Y) E[exp(aY)]
+            k, a = ai > 0 ? (i, ai) : (j, aj)
+            a * Vt[i, j] * exp(a * est_t[k] + a^2 * Vt[k, k] / 2)
         end
         isfinite(c) || continue
         Vc[i, j] = c
@@ -314,14 +319,14 @@ function _wald_closed_form_natural_cov(
     return Vc
 end
 
-# A :log/:logit coordinate whose transformed SE exceeds 10 sits at the boundary of its
+# A :log/:lie_eigen/:logit coordinate whose transformed SE exceeds 10 sits at the boundary of its
 # support (e.g. an RE SD estimated near zero). Its natural-scale moments from the draws are
 # meaningless (an SE of 1e146 in #461), so they become NaN; the closed-form interval stays.
 function _wald_support_boundary!(Vn::Matrix{Float64}, se_t, active_kinds, active_names)
     out = Symbol[]
     for j in eachindex(active_kinds)
         k = active_kinds[j]
-        (j <= size(Vn, 1) && (k === :log || k === :logit || k isa Logit) && se_t[j] > 10) ||
+        (j <= size(Vn, 1) && (k === :log || k === :lie_eigen || k === :logit || k isa Logit) && se_t[j] > 10) ||
             continue
         push!(out, active_names[j])
         Vn[j, :] .= NaN
@@ -448,7 +453,7 @@ function _finalize_wald_uqresult(
     # endpoints to the natural scale exactly (quantiles are equivariant). `:identity`,
     # `:log` and `:logit` are all increasing, so the endpoints keep their order. Structured
     # blocks (cholesky/expm/dense lie/stickbreak/lograterows) have no per-coordinate map and
-    # stay draw-based; structured RealLiePSDMatrix slots are `:log`/`:identity` here.
+    # stay draw-based; structured RealLiePSDMatrix slots are `:lie_eigen`/`:identity` here.
     z = quantile(Normal(), 1.0 - (1.0 - level) / 2)
     se_t = [sqrt(max(Vt[i, i], 0.0)) for i in axes(Vt, 1)]
     intervals_t = UQIntervals(level, est_t .- z .* se_t, est_t .+ z .* se_t)
@@ -481,7 +486,7 @@ function _finalize_wald_uqresult(
     # above still fill the :identity and :log coordinates exactly; the rest would read as
     # zero uncertainty, which is a lack of samples, not certainty (#338).
     n_usable = count(Vn_rows)
-    if n_usable < 2 && any(k -> !(k === :identity || k === :log), active_kinds)
+    if n_usable < 2 && any(k -> !(k === :identity || _exp_rate(k) > 0), active_kinds)
         @warn "Wald natural-scale covariance built from $(n_usable) usable draw(s): sampled moments are undefined, so only :identity and :log coordinates carry an exact variance and the remaining entries are zero. Use n_draws >= 2."
     end
 

@@ -530,6 +530,7 @@ function build_fixed_effects(params::NamedTuple)
     bounds_transformed = _transform_bounds(
         bounds_untransformed, names, specs; params = params
     )
+    _check_lie_start_in_bounds(θ0_transformed, bounds_transformed, names, specs)
 
     flat_names = _flatten_by_specs(θ0_transformed, names, specs)
     _check_component_name_clash(names, specs, θ0_transformed, θ0_untransformed)
@@ -568,7 +569,7 @@ function _param_lower(p::RealPSDMatrix)
 end
 
 # Natural-scale bounds on the matrix entries are unbounded; the eigenvalue box bounds
-# are applied on the transformed (log-eigenvalue) scale in `_transform_bounds`.
+# are applied on the transformed eigenvalue slots in `_transform_bounds`.
 function _param_lower(p::RealLiePSDMatrix)
     return fill(-Inf, size(p.value))
 end
@@ -876,7 +877,7 @@ function _flatten_by_specs(
         elseif spec.kind == :expm
             # Upper triangle, column by column -- must match `_upper_tri_vec` and the
             # natural-scale `:expm` branch of `_coords_for_param`. `:lie` keeps linear
-            # indices: its coordinates are [log-eigenvalues; rotation coefficients],
+            # indices: its coordinates are [eigenvalue slots; rotation coefficients],
             # not matrix entries.
             for c in 1:spec.size[2]
                 for r in 1:c
@@ -984,15 +985,15 @@ function _transform_bounds(
             push!(lower_pairs, name => fill(-Inf, n * (n - 1)))
             push!(upper_pairs, name => fill(Inf, n * (n - 1)))
         elseif spec.kind == :lie
-            # Transformed layout is `[λ (n); α (nA)]` (or, when structured, only the free
-            # entries). Eigenvalue box bounds map through the log to bounds on the λ slots
-            # (0 → -Inf, Inf → Inf); rotation-coefficient (α) slots are unbounded.
+            # Transformed layout is `[μ (n); α (nA)]` (or, when structured, only the free
+            # entries). Eigenvalue box bounds map through `_lie_eig_forward` to bounds on the
+            # μ slots (0 → -Inf, Inf → Inf); rotation-coefficient (α) slots are unbounded.
             n = spec.size[1]
             p = hasproperty(params, name) ? getproperty(params, name) : nothing
             lo_eig = p isa RealLiePSDMatrix ? p.eigenvalue_lower : fill(0.0, n)
             up_eig = p isa RealLiePSDMatrix ? p.eigenvalue_upper : fill(Inf, n)
-            _lie_lo(i) = i > n ? -Inf : (lo_eig[i] <= 0 ? -Inf : log(lo_eig[i]))
-            _lie_up(i) = i > n ? Inf : (isinf(up_eig[i]) ? Inf : log(up_eig[i]))
+            _lie_lo(i) = i > n ? -Inf : (lo_eig[i] <= 0 ? -Inf : _lie_eig_forward(lo_eig[i]))
+            _lie_up(i) = i > n ? Inf : (isinf(up_eig[i]) ? Inf : _lie_eig_forward(up_eig[i]))
             slots = spec.lie === nothing ? (1:(n * (n + 1) ÷ 2)) : spec.lie.free_idx
             l2 = [_lie_lo(i) for i in slots]
             u2 = [_lie_up(i) for i in slots]
@@ -1008,6 +1009,29 @@ function _transform_bounds(
         ComponentArray(NamedTuple{Tuple(first.(lower_pairs))}(Tuple(last.(lower_pairs)))),
         ComponentArray(NamedTuple{Tuple(first.(upper_pairs))}(Tuple(last.(upper_pairs)))),
     )
+end
+
+# Free eigenvalue slots of a `:lie` start must lie in their bounds; the optimizer would
+# otherwise start from an infeasible point.
+function _check_lie_start_in_bounds(θt, bounds, names::Vector{Symbol}, specs::Vector{TransformSpec})
+    lo, up = bounds
+    for (i, name) in enumerate(names)
+        spec = specs[i]
+        spec.kind == :lie || continue
+        n = spec.size[1]
+        slots = spec.lie === nothing ? (1:(n * (n + 1) ÷ 2)) : spec.lie.free_idx
+        t, l, u = θt[name], lo[name], up[name]
+        for (k, d) in enumerate(slots)
+            d <= n || continue
+            tol = 1.0e-10 * max(1.0, abs(t[k]))
+            below = t[k] < l[k] - tol
+            (below || t[k] > u[k] + tol) || continue
+            bound = below ? "eigenvalue_lower[$(d)] = $(_lie_eig_inverse(l[k]))" :
+                "eigenvalue_upper[$(d)] = $(_lie_eig_inverse(u[k]))"
+            error("RealLiePSDMatrix $(name): the starting value has eigenvalue $(_lie_eig_inverse(t[k])) at dimension $(d), outside $(bound). Change the starting matrix or the bounds.")
+        end
+    end
+    return nothing
 end
 
 function _se_mask(

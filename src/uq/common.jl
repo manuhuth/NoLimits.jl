@@ -195,14 +195,14 @@ end
     elseif natural && spec.kind == :lie && spec.lie !== nothing &&
             value isa AbstractMatrix
         # Structured Lie covariance: report per free slot — the eigenvalue for a free
-        # log-eigenvalue slot, the coefficient for a free rotation slot. Count equals the
+        # eigenvalue slot, the coefficient for a free rotation slot. Count equals the
         # transformed free-parameter count (Wald delta-method stays square). From the
         # matrix this is the canonical chart; UQ uses `_natural_coords_from_free` (#572).
         layout = spec.lie
         p_full = _liepsd_forward_blocks(value, layout.blocks, layout)
         out = Float64[]
         for idx in layout.free_idx
-            push!(out, idx <= layout.n ? exp(p_full[idx]) : p_full[idx])
+            push!(out, idx <= layout.n ? _lie_eig_inverse(p_full[idx]) : p_full[idx])
         end
         return out
     elseif natural && (
@@ -289,8 +289,8 @@ function _coords_on_transformed_layout(
 end
 
 # Natural coordinates on the transformed layout, for the free transformed vector `x` and
-# its natural parameters `θu`. A slot of a structured RealLiePSDMatrix is `exp`
-# (log-eigenvalue) or the identity (rotation) of its own coordinate (#572); recomputing it
+# its natural parameters `θu`. A slot of a structured RealLiePSDMatrix is the eigenvalue
+# (`_lie_eig_inverse`) or the identity (rotation) of its own coordinate (#572); recomputing it
 # from the matrix through `eigen` orders the eigenvalues and takes the rotation modulo π,
 # which is discontinuous.
 function _natural_coords_from_free(fe::FixedEffects, θu, x::AbstractVector, names::Vector{Symbol})
@@ -303,7 +303,7 @@ function _natural_coords_from_free(fe::FixedEffects, θu, x::AbstractVector, nam
             pos = length(out)
             for (k, idx) in enumerate(lay.free_idx)
                 v = Float64(x[pos + k])
-                push!(out, idx <= lay.n ? exp(v) : v)
+                push!(out, idx <= lay.n ? _lie_eig_inverse(v) : v)
             end
         else
             append!(out, _coords_for_param(getproperty(θu, name), spec; natural = true))

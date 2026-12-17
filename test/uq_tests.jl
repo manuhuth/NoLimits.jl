@@ -696,7 +696,7 @@ end
 
 @testset "Natural-scale UQ of structured RealLiePSDMatrix slots (#572)" begin
     # blocks = [1, 2, 2]: slot 1 is Ω[1, 1], slots 2-4 are the two eigenvalues and the
-    # rotation of block 2. Every slot is exp (eigenvalue) or the identity (rotation) of its
+    # rotation of block 2. Every slot is exp(2x) (eigenvalue) or the identity (rotation) of its
     # own transformed coordinate, not recomputed from the matrix.
     model = @Model begin
         @fixedEffects begin
@@ -712,13 +712,13 @@ end
     end
     fe = NoLimits.get_fixed(model)
     spec = NoLimits._spec_map(fe)[:Ω]
-    @test NoLimits._natural_kinds_for_free(fe, [:Ω]) == [:log, :log, :log, :identity]
+    @test NoLimits._natural_kinds_for_free(fe, [:Ω]) == [:lie_eigen, :lie_eigen, :lie_eigen, :identity]
     # Also outside the chart of the block eigendecomposition (eigenvalue coordinates
     # descending, rotation beyond the cut at π/4), where `eigen` would reorder or wrap.
     for x in ([-1.0, -0.2, 0.8, -0.9], [-1.0, 0.8, -0.2, -0.9], [-1.0, -0.2, 0.8, 1.7], [-1.0, 0.0, 0.0, π / 4 + 1.0e-6])
         θu = ComponentArray(Ω = NoLimits._liepsd_inverse_layout(x, spec.lie))
         nat = NoLimits._natural_coords_from_free(fe, θu, x, [:Ω])
-        @test nat ≈ [exp.(x[1:3]); x[4]] rtol = 1.0e-14
+        @test nat ≈ [exp.(2 .* x[1:3]); x[4]] rtol = 1.0e-14
     end
     # At the canonical chart the matrix-based slots agree (the estimate is reported there).
     xc = NoLimits._liepsd_forward_layout([0.5 0.0 0.0; 0.0 1.0 0.2; 0.0 0.2 0.6], spec.lie)
@@ -733,7 +733,7 @@ end
         return fit_model(dm, NoLimits.MLE())
     end
 
-    # Wald: closed forms for every slot (interval exp(est ± z se) or est ± z se, lognormal
+    # Wald: closed forms for every slot (interval exp(2(est ± z se)) or est ± z se, lognormal
     # or transformed variance), for every seed.
     zq = quantile(Normal(), 0.975)
     function check_wald(res, seed)
@@ -744,11 +744,19 @@ end
         iw = get_uq_intervals(uw; scale = :natural, as_component = false)
         for k in 1:4
             v = V[k, k]
-            f = k <= 3 ? exp : identity
+            f = k <= 3 ? (x -> exp(2x)) : identity
             @test iw.lower[k] ≈ f(est[k] - zq * sqrt(v)) rtol = 1.0e-10
             @test iw.upper[k] ≈ f(est[k] + zq * sqrt(v)) rtol = 1.0e-10
-            @test Vn[k, k] ≈ (k <= 3 ? expm1(v) * exp(2 * est[k] + v) : v) rtol = 1.0e-10
+            @test Vn[k, k] ≈ (k <= 3 ? expm1(4v) * exp(4 * est[k] + 4v) : v) rtol = 1.0e-10
         end
+        # off-diagonal closed forms, rate 2: lognormal pairs and Stein with the rotation slot
+        for i in 1:3, j in (i + 1):4
+            c = j <= 3 ?
+                exp(2 * est[i] + 2 * est[j] + 2 * (V[i, i] + V[j, j])) * expm1(4 * V[i, j]) :
+                2 * V[i, 4] * exp(2 * est[i] + 2 * V[i, i])
+            @test Vn[i, j] ≈ c rtol = 1.0e-8 atol = 1.0e-12
+        end
+        @test Vn ≈ Vn' rtol = 1.0e-12
         return uw
     end
     res_w = fit_lie(800, 2.0, 9)
@@ -771,7 +779,7 @@ end
     @test all(isfinite, it.lower[2:4]) && all(isfinite, it.upper[2:4])
     for k in 1:4, (bt, bn) in ((it.lower, ip.lower), (it.upper, ip.upper))
         if isfinite(bt[k])
-            @test bn[k] ≈ (k <= 3 ? exp(bt[k]) : bt[k]) rtol = 1.0e-12
+            @test bn[k] ≈ (k <= 3 ? exp(2 * bt[k]) : bt[k]) rtol = 1.0e-12
         else
             @test isnan(bn[k])
         end
@@ -1364,6 +1372,11 @@ end
     vcov_t = ones(1, 1)
     kind = NoLimits._wald_closed_form_kind(:wald, :natural, 1, vcov_t, coord_transforms)
     @test kind == :lognormal
+    @test NoLimits._wald_closed_form_kind(:wald, :natural, 1, vcov_t, [:lie_eigen]) == :lie_lognormal
+    μ, v = 0.3, 0.04
+    x, y = NoLimits._wald_density_xy(:lie_lognormal, μ, v)
+    @test y ≈ pdf.(LogNormal(2μ, 2sqrt(v)), x) rtol = 1.0e-12
+    @test isapprox(sum((y[2:end] .+ y[1:(end - 1)]) ./ 2 .* diff(x)), 1.0; atol = 0.01)
 end
 
 @testset "_wald_closed_form_kind — :identity on natural scale" begin

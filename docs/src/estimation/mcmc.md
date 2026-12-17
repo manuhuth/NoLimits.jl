@@ -268,7 +268,7 @@ The point estimate `get_params(res)` and the one reported by `summarize(res)` is
 A `RealLiePSDMatrix` with `blocks` (more than one label) or `fix_eigenvalues` describes a set
 ``S`` of positive-definite matrices of dimension ``d``, smaller than ``n(n+1)/2``: block-diagonal
 matrices, or matrices with pinned eigenvalues. `MCMC`, `VI` and `compute_uq(...; method = :mcmc_refit)`
-sample such a block on its ``d`` free coordinates ``z`` (the free log-eigenvalues, then the
+sample such a block on its ``d`` free coordinates ``z`` (the free eigenvalue coordinates ``\mu_i = \log(\lambda_i)/2``, then the
 within-block rotation coefficients for the index pairs ``(i, j)``, ``i < j``, in lexicographic
 order), the same coordinates the optimizers use, so every draw lies in ``S``.
 
@@ -311,7 +311,7 @@ and the computed volume term is ``-\infty`` or a value determined by rounding er
 blocks are not rejected; use distinct fixed eigenvalues within a block with `MCMC`, `VI` and
 `:mcmc_refit`.
 
-Turing draws the log-eigenvalues from ``N(z_{0,k}, 1)`` and a 2x2 rotation coefficient from the
+Turing draws the eigenvalue coordinates from ``N(z_{0,k}, 1)`` and a 2x2 rotation coefficient from the
 uniform distribution on its interval (sampled through a logit link, so it never leaves the
 interval), and adds the difference between ``\log \pi`` and this density to the log density, so
 the target is exact. `MH()` with its default proposal, which proposes from the prior, therefore proposes
@@ -329,7 +329,7 @@ Outputs differ from a dense block:
   pinned eigenvalue need not have it). It is not ``\Sigma(\bar z)`` at the mean ``\bar z`` of
   the free coordinates, which depends on the rotation domain.
 - With `calculate_se = true`, chain UQ and `:mcmc_refit` report the natural coordinates used by
-  Wald and profile UQ: the eigenvalue ``\exp(z_k)`` for a log-eigenvalue slot and the
+  Wald and profile UQ: the eigenvalue ``\exp(2 z_k)`` for an eigenvalue slot and the
   coefficient ``z_k`` for a rotation slot; the transformed-scale draws are ``z``. A rotation
   slot is bounded by its domain; when the data do not identify the rotation (for example a
   block with nearly equal eigenvalues), its draws cover the whole domain.
