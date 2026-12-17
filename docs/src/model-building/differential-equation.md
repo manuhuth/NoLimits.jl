@@ -290,9 +290,12 @@ allocate. In `@formulas`, `x(t)` at an observation time is a view into the solut
 
 ## Solver Tolerances for Estimation
 
-NoLimits sets no ODE tolerances of its own: without `kwargs` in [`set_solver_config`](@ref), the
-solver defaults apply (for OrdinaryDiffEq `reltol = 1e-3`, `abstol = 1e-6`). Every evaluation of
-the objective solves the ODE for each individual, so the solver error enters the objective. For
+Without `kwargs` in [`set_solver_config`](@ref) or `ode_kwargs` in `fit_model`, NoLimits solves
+with `abstol = 1e-8` and `reltol = 1e-6`, tighter than the OrdinaryDiffEq defaults
+(`abstol = 1e-6`, `reltol = 1e-3`). Every evaluation of the objective solves the ODE for each
+individual, so the solver error enters the objective. On 17 benchmark problems with numerically
+integrated ODE models, fits at the OrdinaryDiffEq defaults ended as not converged in 36 of 153 fits
+that converged at 1e-8/1e-6, and FOCEI and FOCE fits took longer. For
 stiff or sensitive individuals, even `reltol = 1e-6` can change the contribution of an
 individual to the objective at the level of the Laplace approximation; `Laplace` and
 `GHQuadrature` fits can then end at different optima, and the starts of a multistart fit can

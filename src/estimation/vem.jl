@@ -752,7 +752,7 @@ end
 
 # Dual-chunk count (ForwardDiff's default chunk is ≤ 12): joint needs ⌈(p+v)/12⌉ passes over
 # the draws; split needs ⌈p/12⌉ passes plus per-draw u-gradients worth ⌈n_b/12⌉ passes.
-_vem_split_cheaper(p::Int, v::Int, n_b::Int) = cld(p + v, 12) > cld(p, 12) + cld(n_b, 12)
+_vem_split_cheaper(p::Int, v::Int, n_b::Int) = cld(p + v, 12) >= cld(p, 12) + cld(n_b, 12)
 
 # Jensen: the ELBO cannot exceed the log marginal likelihood at the same θ. `obj` is the joint
 # objective (-ELBO) and `nll` the quadrature marginal objective there (`nothing`: not
@@ -1959,6 +1959,12 @@ function _fit_model(
     # stops at MaxIters on an ELBO plateau in 10/10 starts although the refinement converged)
     converged = (refined ? refine_ok : sol.retcode == SciMLBase.ReturnCode.Success) &&
         isfinite(objective)
+    reasons = String[]   # why `converged` is false (#646)
+    converged || push!(
+        reasons, !isfinite(objective) ? "the objective is not finite at the estimate" :
+            refined ? "the refinement's Newton finish did not converge (retcode $(refine_retcode), stalled = $(refine_stalled))" :
+            "joint optimizer return code $(sol.retcode)"
+    )
     # #664: a joint fit whose ELBO is not finite or exceeds the marginal likelihood at the same θ
     # is not valid, also when the refinement converged from there. Compared only where both are
     # deterministic quadrature values (a Monte Carlo ELBO is biased upward).
@@ -1968,6 +1974,7 @@ function _fit_model(
     elbo_ok = _vem_elbo_plausible(obj_elbo, nll_ref)
     if !elbo_ok
         converged = false
+        push!(reasons, "the joint fit's ELBO is not finite or exceeds the marginal likelihood (#664)")
         @warn "VEM: the joint fit ended at an objective (-ELBO) of $(obj_elbo)" * (nll_ref === nothing ? "" : ", against a marginal objective of $(nll_ref) at the same fixed effects") * ". The ELBO is a lower bound of the log marginal likelihood and must be finite, so the joint fit is not valid and the fit is marked as not converged. Try other start values or a different optimizer."
     end
     # post-fit check on the stage that produced θ̂
@@ -1985,16 +1992,18 @@ function _fit_model(
             g = grad_of((G, z) -> fgr!(nothing, G, z)), z = xθ_hat,
             lb = rbounds ? lb : nothing, ub = rbounds ? ub : nothing,
             # a stalled finish is no failure by itself; a non-finite or invalid fit stays one
-            stalled = refine_stalled && isfinite(objective) && elbo_ok
+            stalled = refine_stalled && isfinite(objective) && elbo_ok, reasons = reasons
         )
     else
         _postfit_converged(
             converged, string(nameof(typeof(method))), dm, opt_use; niter = niter,
             f = mb === nothing ? (y -> fy(y, nothing)) : nothing,
             g = grad_of((G, y) -> fgy!(nothing, G, y)), z = sol.u,
-            lb = use_bounds_y ? lb_y : nothing, ub = use_bounds_y ? ub_y : nothing
+            lb = use_bounds_y ? lb_y : nothing, ub = use_bounds_y ? ub_y : nothing,
+            reasons = reasons
         )
     end
+    converged && empty!(reasons)
     # #565: the flow ELBO over fixed draws has no maximum, so an unrefined flow fit can drift
     # (Optimisers rules always run to maxiters)
     if method.flow > 0 && !refined && !(opt_use isa Optimisers.AbstractRule) &&
@@ -2043,7 +2052,7 @@ function _fit_model(
     notes = (
         elbo = elbo, objective_kind = method.n_is > 0 ? :importance_sampling : :neg_elbo,
         refine_iterations = refine_iters, refine_stalled = refine_stalled, family = family, n_nodes = [length(ξ.w) for ξ in ξs], variational_params = q_params,
-        variational_batches = keep, rule_check = rule_check,
+        variational_batches = keep, rule_check = rule_check, not_converged = reasons,
     )
     raw = hasproperty(sol, :original) ? sol.original : sol
     result = FrequentistREResult(sol, objective, niter, raw, notes, eb_modes)

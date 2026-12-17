@@ -56,6 +56,7 @@ end
     # IS objective close to the exact marginal likelihood
     @test abs(get_objective(rv) - get_objective(rl)) < 1.0
     @test get_converged(rv)
+    @test isempty(get_notes(rv).not_converged)
     @test get_result(rv).notes.elbo isa Real
     @test get_result(rv).notes.elbo <= -get_objective(rv) + 1.0e-6   # lower bound (#664)
     # notes.elbo is the joint fit's ELBO, also after an accepted refinement (#430)
@@ -190,6 +191,10 @@ end
     @test get_iterations(rm) <= 3
     @test get_result(rm).notes.refine_iterations <= 3
     @test !get_converged(rm)
+    @test !isempty(get_notes(rm).not_converged)   # the reason is stored with the fit (#646)
+    # split per-batch gradient also on a tie of the dual-chunk counts
+    @test NoLimits._vem_split_cheaper(10, 3, 2)
+    @test !NoLimits._vem_split_cheaper(5, 3, 2)
     # transformed-scale upper bound on `a` (MLE ≈ 1.96) is active at the fit
     lo, hi = default_bounds_from_start(dm; margin = 5.0)
     hi.a = 1.5

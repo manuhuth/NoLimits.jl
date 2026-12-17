@@ -156,6 +156,11 @@ end
     @test sol.retcode == ReturnCode.MaxIters
     sol = NoLimits._solve_with_fallback(prob, Tsit5(), Rodas5P(), (); kw..., fallback_kwargs = (; maxiters = 10^4))
     @test sol.retcode == ReturnCode.Success
+    # default tolerances abstol = 1e-8, reltol = 1e-6; model kwargs and ode_kwargs override them
+    kd = NoLimits._ode_solve_kwargs(NamedTuple())
+    @test kd.abstol == 1.0e-8 && kd.reltol == 1.0e-6
+    ko = NoLimits._ode_solve_kwargs((; reltol = 1.0e-3), (; abstol = 1.0e-4))
+    @test ko.reltol == 1.0e-3 && ko.abstol == 1.0e-4
 end
 
 # Counts RHS calls by element type: Float64 calls and dual calls separately.
