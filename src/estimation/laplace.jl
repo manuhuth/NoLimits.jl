@@ -3024,8 +3024,10 @@ function _laplace_grad_batch(
             _FDCfgStore(), _FDCfgStore(), _FDCfgStore(), nothing, (Int[], Int[])
         ) :
         _get_grad_buffers!(ad_cache, bi, eltype(θ_vec), nθ, nb, use_trace_logdet_grad)
+    # ODE solves need SciMLSensitivity under reverse mode, so DE models keep forward mode.
     if outer_ad !== nothing && eltype(θ_vec) === Float64 && use_trace_logdet_grad &&
-            !use_hutchinson && !_is_foce(cache) && !_foce_of(hmode)
+            !use_hutchinson && !_is_foce(cache) && !_foce_of(hmode) &&
+            get_model(dm).de.de === nothing
         kink === missing &&
             (kink = _kink_active_set(dm, batch_info, θ, b, const_cache, cache)[2])
         g = kink === nothing ? _laplace_grad_batch_rev(
@@ -3594,14 +3596,14 @@ Hessian that is not positive definite.
   `AutoForwardDiff()` runs the model about (number of free parameters)/12 times per batch and
   gradient. `AutoEnzyme()` (requires `using Enzyme`) takes them in reverse mode instead: one
   reverse pass per batch, plus a forward pass over the fixed effects that enter `@formulas`
-  (or the ODE blocks) and the random effects, so fixed effects that enter only
+  and the random effects, so fixed effects that enter only
   random-effects distributions, such as a network on covariates in a random-effect mean, no
   longer add model evaluations. Use it for large networks there; it is slower for small
   models. It applies to Float64 gradients with the default trace log-determinant gradient
   (`use_hutchinson = false`); batches handled by the nested (block-arrow), kink, support-edge
-  or mixture paths, FOCE (`interaction = false`), Wald Hessians and other backends use the
-  forward-mode gradient. Enzyme cannot differentiate SimpleChains networks. A second-order
-  outer optimizer differences the gradient either way.
+  or mixture paths, FOCE (`interaction = false`), models with a differential equation, Wald
+  Hessians and other backends use the forward-mode gradient. Enzyme cannot differentiate
+  SimpleChains networks. A second-order outer optimizer differences the gradient either way.
 - `inner_optimizer`: inner optimizer for computing EBE modes. Defaults to [`NewtonInner`](@ref)
   (damped Newton, falls back to LBFGS when a solve stalls). Give a user-supplied Optim.jl
   optimizer a bounded first step, e.g. `LBFGS(linesearch = LineSearches.BackTracking(maxstep = 1.0))`:
