@@ -2162,6 +2162,8 @@ end
     for M in (NL.Laplace(), NL.FOCEI(), NL.SAEM())
         @test_throws "does not support discrete random-effect" fit_model(dm_pois, M)
     end
+    # the RE type symbol of a `RandomEffect(CategoricalLogits(...))` is in the rejected list (#717)
+    @test all(in(NL._DISCRETE_RE_TYPES), NL._dist_type_symbol.([:(CategoricalLogits(z)), :(NoLimits.CategoricalLogitsSequence(Z))]))
 
     # Unsupported fit_model keywords are named up front, not a raw MethodError (#465).
     @test_throws r"unsupported keyword .optim_kwargs. for Laplace.*constructor" fit_model(
