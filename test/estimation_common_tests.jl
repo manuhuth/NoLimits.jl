@@ -1756,7 +1756,8 @@ end
     @test NoLimits.get_objective(r_l) ≈ NoLimits.get_objective(r_c) rtol = 1.0e-6
     @test collect(NoLimits.get_params(r_l; scale = :untransformed)) ≈
         collect(NoLimits.get_params(r_c; scale = :untransformed)) rtol = 1.0e-3
-    @test NoLimits.get_loglikelihood(r_l) ≈ NoLimits.get_loglikelihood(dm_c, r_l) rtol = 1.0e-10
+    # each call re-solves the EB modes to the inner tolerance, so the values agree to about 1e-10
+    @test NoLimits.get_loglikelihood(r_l) ≈ NoLimits.get_loglikelihood(dm_c, r_l) rtol = 1.0e-8
     kw = (; residuals = [:pit, :raw, :pearson, :logscore], randomize_discrete = false)
     rd_l = get_residuals(r_l; kw...)
     rd_c = get_residuals(r_l; dm = dm_c, kw...)
