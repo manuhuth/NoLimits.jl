@@ -6316,6 +6316,8 @@ function _xstack_same(a, b; rtol::Real = 1.0e-10)
     typeof(a) == typeof(b) && length(a) == length(b) || return false
     return all(eachindex(b)) do i
         x, y = a[i], b[i]
+        # e.g. a distribution returned by a flow: not stacked
+        x isa Union{Real, AbstractArray{<:Real}} || return false
         tol = eltype(y) === Float32 ? sqrt(eps(Float32)) : rtol
         size(x) == size(y) && LinearAlgebra.norm(x .- y) <= tol * max(LinearAlgebra.norm(y), 1)
     end
