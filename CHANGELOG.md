@@ -54,6 +54,30 @@
   constants in `@formulas` raise an `ArgumentError`. Optim.jl optimizers default to
   `g_abstol = sqrt(eps(Float32))` in this mode. The default `precision = Float64` gives
   bitwise unchanged results (#412).
+- ODE solves use `abstol = 1e-8` and `reltol = 1e-6` when neither the model
+  (`set_solver_config(model; kwargs)`) nor `ode_kwargs` sets them, instead of the
+  OrdinaryDiffEq defaults `abstol = 1e-6`, `reltol = 1e-3`. Estimates, objectives and
+  simulations of numerically integrated models change; closed-form models are unaffected.
+  On 17 benchmark problems with numerically integrated ODE models, 36 of 153 fits that
+  converged at the new default ended as not converged at the old one, and FOCEI and FOCE
+  fits were 1.7 and 1.35 times faster at the new default. Pass the old values through
+  `kwargs` or `ode_kwargs` to restore the previous behaviour.
+- `VEM` records why a fit is not converged in `get_notes(res).not_converged`, as
+  `Laplace`, `FOCEI` and the other methods already do (#646).
+- `VEM` uses the split per-batch gradient also when it needs as many ForwardDiff passes as
+  the joint gradient; on ODE models this saved 0 to 11 percent of the fit time.
+- `VEM` refinement: when the objective is finite but its ForwardDiff gradient is not (an
+  overflow at a tail quadrature node), the gradient is taken by central finite differences;
+  the count is in `get_notes(res).refine_fd_gradients`. Before, the refinement stopped
+  without an iteration and the fit was reported as not converged.
+- `VEM` with a refinement stops the joint stage once an iteration gains less than 1e-3 in
+  the objective; if the fit then ends not converged, it is redone without this stop
+  (`get_notes(res).joint_gain_stop`, `joint_gain_fallback`). On 88 benchmark problems the
+  estimates were unchanged and the median fit time fell by 7 percent.
+- Wald `vcov = :sandwich` for `Laplace` and `FOCEI` fits computes the per-batch scores by
+  automatic differentiation instead of finite differences (11 percent faster in benchmarks).
+  Standard errors change by up to about 0.3 percent at the default ODE tolerances and agree
+  to about 1e-6 at tight tolerances.
 - Lux networks (`NNParameters`) no longer copy their weights on each Float64 call: outside
   Enzyme the layers read views of the flat parameter vector, and a vector input is passed
   as a column without a copy. A network weight block used only as a model-function argument

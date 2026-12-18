@@ -73,6 +73,10 @@ function _precompile_workload(; strict::Bool = false)
         optf = _pc_erased_optf(m.adtype; hess_prototype = _hess_prototype(m.optimizer))
         _pc_outer_solve(optf, m.optimizer, m.optim_kwargs, false, true)
         _pc_outer_solve(optf, m.optimizer, m.optim_kwargs, true, true)
+        # joint solve with the gain stop (a refinement follows)
+        kw = merge(m.optim_kwargs, (; callback = _VEMGainStop(get(m.optim_kwargs, :callback, Returns(false)))))
+        _pc_outer_solve(optf, m.optimizer, kw, false, false)
+        _pc_outer_solve(optf, m.optimizer, kw, true, false)
     end
     # SAEM and MCEM numeric M-step: plain LBFGS (first M-step, or bounded -> Fminbox) and
     # the LBFGS carrying the Cholesky preconditioner from `_saem_mstep_optimizer`.

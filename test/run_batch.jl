@@ -8,6 +8,7 @@
 # Fixtures are included fresh here (lazy/memoized per process), so each batch
 # builds only the canonical models its own files actually touch.
 using Test
+using Random
 using NoLimits
 
 include(joinpath(@__DIR__, "fixtures.jl"))
@@ -18,6 +19,9 @@ include(joinpath(@__DIR__, "fixtures.jl"))
 # verbose: print per-file times in the summary (shard balancing depends on them)
 @testset "batch" verbose = true begin
     for f in ARGS
+        # @testset starts from the last seed! state, which is process-random without this;
+        # NL_TEST_SEED reruns the suite under another stream
+        Random.seed!(parse(Int, get(ENV, "NL_TEST_SEED", "1")))
         @testset "$f" begin
             include(joinpath(@__DIR__, f))
         end

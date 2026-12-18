@@ -195,7 +195,7 @@ res = fit_model(dm, NoLimits.GHQuadrature(level=[1, 2]))
 
 The default outer optimizer is `OptimizationOptimJL.LBFGS(m = 20, linesearch = LineSearches.BackTracking(maxstep = 1.0))`. The default inner optimizer is [`NewtonInner(x_abstol = 1e-8)`](@ref NewtonInner), as for `Laplace`; see the [Laplace](laplace.md) page for the inner options.
 
-For models with an ODE, a tighter ODE tolerance than the solver default, for example `fit_model(dm, GHQuadrature(); ode_kwargs = (; abstol = 1e-8, reltol = 1e-8))`, reduces the number of fits that end as not converged.
+For models with an ODE, a tighter ODE tolerance than the default (`abstol = 1e-8`, `reltol = 1e-6`), for example `fit_model(dm, GHQuadrature(); ode_kwargs = (; reltol = 1e-8))`, reduces the number of fits that end as not converged.
 
 !!! note "Inner optimization during fitting"
     Like `Laplace`, `GHQuadrature` solves the EB modes on every objective evaluation; they center the adaptive rule for random effects supported on the whole real line, and warm-start the reference-space mode search for bounded-support random effects. The modes are solved once more, cold-started, at the optimum for `get_random_effects`.

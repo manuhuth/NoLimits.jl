@@ -185,7 +185,8 @@ end
         extra::NamedTuple = NamedTuple(),
         overrides::NamedTuple = NamedTuple()
     )
-    merged = merge((verbose = _ODE_VERBOSE_SILENT, maxiters = 5000), base, extra, overrides)
+    # Estimation-grade default tolerances; model kwargs and ode_kwargs still take priority.
+    merged = merge((verbose = _ODE_VERBOSE_SILENT, maxiters = 5000, abstol = 1.0e-8, reltol = 1.0e-6), base, extra, overrides)
     return _ode_normalize_verbose(merged, merged.verbose)
 end
 

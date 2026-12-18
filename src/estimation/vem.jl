@@ -752,7 +752,7 @@ end
 
 # Dual-chunk count (ForwardDiff's default chunk is ≤ 12): joint needs ⌈(p+v)/12⌉ passes over
 # the draws; split needs ⌈p/12⌉ passes plus per-draw u-gradients worth ⌈n_b/12⌉ passes.
-_vem_split_cheaper(p::Int, v::Int, n_b::Int) = cld(p + v, 12) > cld(p, 12) + cld(n_b, 12)
+_vem_split_cheaper(p::Int, v::Int, n_b::Int) = cld(p + v, 12) >= cld(p, 12) + cld(n_b, 12)
 
 # Jensen: the ELBO cannot exceed the log marginal likelihood at the same θ. `obj` is the joint
 # objective (-ELBO) and `nll` the quadrature marginal objective there (`nothing`: not
@@ -763,6 +763,23 @@ _vem_elbo_plausible(obj::Real, nll) = isfinite(obj) &&
 # IS-refinement nodes of one batch: base-space nodes x (n, K) and log weights such that
 # Starting Gauss-Hermite nodes per dimension of batches with 1, 2, 3 random effects.
 const _VEM_NODES = (21, 9, 7)
+# gain below which the joint fit stops when a refinement follows
+const _VEM_JOINT_GAIN_TOL = 1.0e-3
+
+# joint-stage callback: stops once an iteration gains less than _VEM_JOINT_GAIN_TOL. A named
+# type (not a closure) so the precompile workload can build the same solve type (#408).
+mutable struct _VEMGainStop{F}
+    user::F
+    fprev::Float64
+    stopped::Bool
+end
+_VEMGainStop(user) = _VEMGainStop(user, Inf, false)
+function (c::_VEMGainStop)(st, l)
+    c.user(st, l) && return true
+    c.stopped = c.fprev - l < _VEM_JOINT_GAIN_TOL
+    c.fprev = l
+    return c.stopped
+end
 
 # log p(y_b | θ) ≈ logsumexp_k [lw_k + logint(μ + L x_k)] (+ the u-space Jacobian log|L|).
 # 1-3 REs: tensor Gauss-Hermite (lw = log w + |x|²/2; adaptive quadrature around q);
@@ -1215,8 +1232,11 @@ function _fit_model(
         rng::AbstractRNG = _default_rng(),
         theta_0_untransformed::Union{Nothing, ComponentArray} = nothing,
         store_eb_modes::Bool = true,
-        store_data_model::Bool = true
+        store_data_model::Bool = true,
+        joint_gain_stop::Bool = true
     )
+    # internal: joint_gain_stop = false is the full-joint-stage fallback (no gain stop)
+    rng_entry = joint_gain_stop ? copy(rng) : nothing
     fit_kwargs = (
         constants = constants, constants_re = constants_re, penalty = penalty,
         ode_args = ode_args, ode_kwargs = ode_kwargs, serialization = serialization,
@@ -1615,27 +1635,32 @@ function _fit_model(
     )
     prob = use_bounds_y ? OptimizationProblem(optf, y0; lb = lb_y, ub = ub_y) :
         OptimizationProblem(optf, y0)
+    # a full-data pass per iteration: off by default under MiniBatch
+    do_refine = method.refine === :on || (
+        method.refine === :auto && mb === nothing && p <= 50 &&
+            maximum(nb[keep]; init = 0) <= 3
+    )
     t0 = time()
     mb_ref[] = mb
-    sol = Optimization.solve(
-        prob, opt_use;
-        _minibatch_solve_kwargs(method.optim_kwargs, opt_use, mb, Returns(nothing))...
-    )
+    jkw = _minibatch_solve_kwargs(method.optim_kwargs, opt_use, mb, Returns(nothing))
+    # the refinement re-optimizes θ, so the joint fit stops once an iteration gains < tol
+    gstop = _VEMGainStop(get(jkw, :callback, Returns(false)))
+    if joint_gain_stop && do_refine && mb === nothing && opt_use isa Optim.AbstractOptimizer && SciMLBase.allowscallback(opt_use)
+        jkw = merge(jkw, (; callback = gstop))
+    end
+    sol = Optimization.solve(prob, opt_use; jkw...)
     mb_ref[] = nothing
     x̂ = xmap(sol.u)
     xθ_hat = Vector{Float64}(x̂[1:p])
     θ_hat_u = θu_of(xθ_hat)
+    niter_stop = 0   # joint iterations before a continuation after the gain stop
     refine_iters = 0
     refine_ok = true
     refine_stalled = false   # the Newton finish ended on a failed line search
     refine_retcode = nothing
     refined = false
     nll_joint = nothing   # refinement objective at the joint fit's θ
-    # a full-data pass per iteration: off by default under MiniBatch
-    do_refine = method.refine === :on || (
-        method.refine === :auto && mb === nothing && p <= 50 &&
-            maximum(nb[keep]; init = 0) <= 3
-    )
+    fd_grads = Ref(0)   # refinement gradients taken by finite differences
     if do_refine
         # ---- refinement: maximize the adaptive quadrature / IS marginal likelihood ----
         # (removes the variational bias). The rule of each batch is re-centered at every θ
@@ -1695,6 +1720,23 @@ function _fit_model(
             v = DRr.value(r)
             G .= DRr.gradient(r)
             isfinite(v) || (G .= NaN)
+            # a finite value with a non-finite AD gradient: an exp overflow at a tail node gives
+            # Inf * 0 = NaN in the partials (Preece-Baines: 0 refinement iterations)
+            if isfinite(v) && !all(isfinite, G)
+                fd_grads[] += 1
+                xh = Vector{Float64}(xθ)
+                for j in eachindex(xh)
+                    h = 1.0e-4 * max(1.0, abs(xh[j]))
+                    xj = xh[j]
+                    xh[j] = xj + h
+                    fp = fr(xh)
+                    xh[j] = xj - h
+                    fm = fr(xh)
+                    xh[j] = xj
+                    G[j] = isfinite(fp) && isfinite(fm) ? (fp - fm) / (2h) :
+                        isfinite(fp) ? (fp - v) / h : isfinite(fm) ? (v - fm) / h : NaN
+                end
+            end
             return F === nothing ? nothing : v
         end
         xθ0 = Vector{Float64}(x̂[1:p])
@@ -1831,6 +1873,20 @@ function _fit_model(
             refine_stalled = newton_stalled
             refined = true
         end
+        if !refined && gstop.stopped
+            # refinement not used: finish the joint fit from where the gain stop left it
+            niter_stop = _sol_iterations(sol)
+            kw2 = merge(method.optim_kwargs, (; maxiters = max(1, get(method.optim_kwargs, :maxiters, 1000) - niter_stop)))
+            sol = Optimization.solve(remake(prob; u0 = sol.u), opt_use; kw2...)
+            x̂ = xmap(sol.u)
+            xθ_hat = Vector{Float64}(x̂[1:p])
+            θ_hat_u = θu_of(xθ_hat)
+            for (k, bi) in enumerate(keep)
+                qs[k] = (_vem_q_moments(Vector{Float64}(x̂[ranges[k]]), ξs[k], nb[bi], family, θ_hat_u)..., qs[k][3])
+            end
+            fill!(rules, nothing)
+            nll_joint = fr(xθ_hat)
+        end
     end
     # ---- objective: importance-sampling marginal likelihood around the fitted q ----
     # batches with 1-3 REs: adaptive tensor Gauss-Hermite around q (the refinement rule;
@@ -1953,12 +2009,18 @@ function _fit_model(
     elbo = has_pen ? -(obj_elbo - pen_of(θu_of(x̂[1:p]))) : -obj_elbo
 
     objective = is_rngs === nothing ? obj_joint : marg_nll(θ_hat_u, xθ_hat, do_refine, is_rngs)
-    niter = _sol_iterations(sol)
+    niter = niter_stop + _sol_iterations(sol)
     # after an accepted refinement θ̂ is the refinement's optimum and the objective is
     # re-centered there, so the joint fit's retcode does not bear on it (M18: the joint fit
     # stops at MaxIters on an ELBO plateau in 10/10 starts although the refinement converged)
     converged = (refined ? refine_ok : sol.retcode == SciMLBase.ReturnCode.Success) &&
         isfinite(objective)
+    reasons = String[]   # why `converged` is false (#646)
+    converged || push!(
+        reasons, !isfinite(objective) ? "the objective is not finite at the estimate" :
+            refined ? "the refinement's Newton finish did not converge (retcode $(refine_retcode), stalled = $(refine_stalled))" :
+            "joint optimizer return code $(sol.retcode)"
+    )
     # #664: a joint fit whose ELBO is not finite or exceeds the marginal likelihood at the same θ
     # is not valid, also when the refinement converged from there. Compared only where both are
     # deterministic quadrature values (a Monte Carlo ELBO is biased upward).
@@ -1968,6 +2030,7 @@ function _fit_model(
     elbo_ok = _vem_elbo_plausible(obj_elbo, nll_ref)
     if !elbo_ok
         converged = false
+        push!(reasons, "the joint fit's ELBO is not finite or exceeds the marginal likelihood (#664)")
         @warn "VEM: the joint fit ended at an objective (-ELBO) of $(obj_elbo)" * (nll_ref === nothing ? "" : ", against a marginal objective of $(nll_ref) at the same fixed effects") * ". The ELBO is a lower bound of the log marginal likelihood and must be finite, so the joint fit is not valid and the fit is marked as not converged. Try other start values or a different optimizer."
     end
     # post-fit check on the stage that produced θ̂
@@ -1985,14 +2048,27 @@ function _fit_model(
             g = grad_of((G, z) -> fgr!(nothing, G, z)), z = xθ_hat,
             lb = rbounds ? lb : nothing, ub = rbounds ? ub : nothing,
             # a stalled finish is no failure by itself; a non-finite or invalid fit stays one
-            stalled = refine_stalled && isfinite(objective) && elbo_ok
+            stalled = refine_stalled && isfinite(objective) && elbo_ok, reasons = reasons
         )
     else
         _postfit_converged(
             converged, string(nameof(typeof(method))), dm, opt_use; niter = niter,
             f = mb === nothing ? (y -> fy(y, nothing)) : nothing,
             g = grad_of((G, y) -> fgy!(nothing, G, y)), z = sol.u,
-            lb = use_bounds_y ? lb_y : nothing, ub = use_bounds_y ? ub_y : nothing
+            lb = use_bounds_y ? lb_y : nothing, ub = use_bounds_y ? ub_y : nothing,
+            reasons = reasons
+        )
+    end
+    converged && empty!(reasons)
+    # the gain stop can leave the refinement at a worse optimum (real_spruce: -2LL 124.6
+    # worse, not converged): redo the fit with the full joint stage from the same rng state
+    if gstop.stopped && !converged
+        return _fit_model(
+            dm, method, args...; constants = constants, constants_re = constants_re,
+            penalty = penalty, extra_objective = extra_objective, ode_args = ode_args,
+            ode_kwargs = ode_kwargs, serialization = serialization, rng = rng_entry,
+            theta_0_untransformed = theta_0_untransformed, store_eb_modes = store_eb_modes,
+            store_data_model = store_data_model, joint_gain_stop = false
         )
     end
     # #565: the flow ELBO over fixed draws has no maximum, so an unrefined flow fit can drift
@@ -2042,8 +2118,9 @@ function _fit_model(
         _compute_bstars(dm, θ_hat_u, constants_re, ll_caches, method.ebe, rng)[1] : nothing
     notes = (
         elbo = elbo, objective_kind = method.n_is > 0 ? :importance_sampling : :neg_elbo,
-        refine_iterations = refine_iters, refine_stalled = refine_stalled, family = family, n_nodes = [length(ξ.w) for ξ in ξs], variational_params = q_params,
-        variational_batches = keep, rule_check = rule_check,
+        refine_iterations = refine_iters, refine_stalled = refine_stalled, refine_fd_gradients = fd_grads[], family = family, n_nodes = [length(ξ.w) for ξ in ξs], variational_params = q_params,
+        variational_batches = keep, rule_check = rule_check, not_converged = reasons,
+        joint_gain_stop = gstop.stopped, joint_gain_fallback = !joint_gain_stop,
     )
     raw = hasproperty(sol, :original) ? sol.original : sol
     result = FrequentistREResult(sol, objective, niter, raw, notes, eb_modes)
