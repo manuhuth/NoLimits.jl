@@ -929,10 +929,10 @@ end
     Enzyme.API.strictAliasing!(true)
     try
         for method in (NoLimits.MLE, NoLimits.MAP)
-            fit(adt) = fit_model(dm, method(; adtype = adt, optim_kwargs = (; maxiters = 5)); precision = Float32)
+            fit(adt) = fit_model(dm, method(; adtype = adt, optim_kwargs = (; maxiters = 5)); precision = Float32, float32_polish = false)
             r = fit(NoLimits.Optimization.AutoEnzyme())
             r_fd = fit(NoLimits.Optimization.AutoForwardDiff())
-            @test eltype(NoLimits.get_raw(r).minimizer) === Float32
+            @test eltype(NoLimits.get_raw(r).minimizer) === Float64   # Float64 iterate (#412)
             @test collect(NoLimits.get_raw(r).minimizer) ≈ collect(NoLimits.get_raw(r_fd).minimizer) rtol = 1.0e-3
             @test isfinite(get_objective(r))
         end

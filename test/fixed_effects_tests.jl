@@ -485,8 +485,8 @@ end
     θ = get_θ0_untransformed(fe32)
     @test eltype(f(Float32[0.1, 0.2], θ.ζ)) === Float32
     it = NoLimits.get_inverse_transform(fe32)
-    obj(v) = -NoLimits.loglikelihood(dm32, it(v), ComponentArray(); serialization = NoLimits.EnsembleSerial()) -
-        NoLimits.logprior(fe32, it(v))
+    # priors stay Float64 (evaluated on the caller's model), so only the likelihood here
+    obj(v) = -NoLimits.loglikelihood(dm32, it(v), ComponentArray(); serialization = NoLimits.EnsembleSerial())
     @test eltype(ForwardDiff.gradient(obj, NoLimits.get_θ0_transformed(fe32))) === Float32
     # Network fits are not run to a unique optimum, so the Float32 fit starts at the Float64
     # estimate and must not end worse than it beyond Float32 resolution.
@@ -495,7 +495,7 @@ end
         r64 = fit_model(dm, m)
         θ64 = NoLimits.get_params(r64; scale = :untransformed)
         r32 = fit_model(dm, m; precision = Float32, theta_0_untransformed = θ64)
-        @test eltype(NoLimits.get_raw(r32).minimizer) === Float32
+        @test eltype(NoLimits.get_raw(r32).minimizer) === Float64   # Float64 iterate (#412)
         @test NoLimits.get_objective(r32) <= NoLimits.get_objective(r64) + 1.0e-5 * abs(NoLimits.get_objective(r64))
     end
 end

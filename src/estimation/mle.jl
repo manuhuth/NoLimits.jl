@@ -157,7 +157,8 @@ function _fit_no_re(
         theta_0_untransformed::Union{Nothing, ComponentArray} = nothing,
         store_data_model::Bool = true,
         fit_args::Tuple = (),
-        fit_kwargs::NamedTuple = NamedTuple()
+        fit_kwargs::NamedTuple = NamedTuple(),
+        twin = nothing
     )
     _require_no_random_effects(dm)
     serialization = _ad_serialization(method.adtype, serialization)
@@ -182,7 +183,7 @@ function _fit_no_re(
     θ0_free_t = layout.θ0_free_t
     cache = build_ll_cache(
         dm; ode_args = ode_args, ode_kwargs = ode_kwargs,
-        serialization = serialization, force_saveat = true
+        serialization = serialization, force_saveat = true, _twin = twin
     )
     # The optimizer works on the preconditioned offset z. No explicit gradient is supplied here,
     # so `adtype` differentiates through the affine map and applies the chain rule itself.
@@ -322,7 +323,8 @@ function _fit_model(
         serialization::SciMLBase.EnsembleAlgorithm = EnsembleThreads(),
         rng::AbstractRNG = _default_rng(),
         theta_0_untransformed::Union{Nothing, ComponentArray} = nothing,
-        store_data_model::Bool = true
+        store_data_model::Bool = true,
+        _float32_twin = nothing
     )
     fit_kwargs = (
         constants = constants,
@@ -347,6 +349,7 @@ function _fit_model(
         theta_0_untransformed = theta_0_untransformed,
         store_data_model = store_data_model,
         fit_args = args,
-        fit_kwargs = fit_kwargs
+        fit_kwargs = fit_kwargs,
+        twin = _float32_twin
     )
 end

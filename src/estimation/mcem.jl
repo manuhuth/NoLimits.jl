@@ -32,7 +32,7 @@ end
             ode_args = ll_cache.ode_args,
             ode_kwargs = ll_cache.ode_kwargs,
             force_saveat = ll_cache.saveat_cache !== nothing,
-            nthreads = nthreads
+            nthreads = nthreads, _twin = _twin_dm(ll_cache)
         )
         return caches isa Vector ? caches : [caches]
     else
@@ -1630,7 +1630,8 @@ function _fit_model(
         theta_0_untransformed::Union{Nothing, ComponentArray} = nothing,
         re_0 = nothing,
         store_eb_modes::Bool = true,
-        store_data_model::Bool = true
+        store_data_model::Bool = true,
+        _float32_twin = nothing
     )
     fit_kwargs = (
         constants = constants,
@@ -1687,7 +1688,7 @@ function _fit_model(
     pairing, batch_infos, _ = _build_re_batch_infos(dm, constants_re)
     ll_cache = build_ll_cache(
         dm; ode_args = ode_args, ode_kwargs = ode_kwargs,
-        serialization = serialization, force_saveat = true
+        serialization = serialization, force_saveat = true, _twin = _float32_twin
     )
     # Start repair (shared with SAEM): no finite log-joint for any initial RE draw at θ0.
     if re_0 === nothing

@@ -5906,7 +5906,8 @@ function _fit_model(
         theta_0_untransformed::Union{Nothing, ComponentArray} = nothing,
         re_0 = nothing,
         store_eb_modes::Bool = true,
-        store_data_model::Bool = true
+        store_data_model::Bool = true,
+        _float32_twin = nothing
     )
     fit_kwargs = (
         constants = constants,
@@ -5966,7 +5967,7 @@ function _fit_model(
     pairing, batch_infos, _ = _build_re_batch_infos(dm, fixed_maps)
     ll_cache = build_ll_cache(
         dm; ode_args = ode_args, ode_kwargs = ode_kwargs,
-        serialization = serialization, force_saveat = true
+        serialization = serialization, force_saveat = true, _twin = _float32_twin
     )
     if re_0 === nothing
         # probe θ0_u: that is the point the pre-loop seed below evaluates

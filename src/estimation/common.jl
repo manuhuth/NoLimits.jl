@@ -4303,7 +4303,7 @@ end
 """
     fit_model(dm::DataModel, method::FittingMethod; constants, penalty,
               ode_args, ode_kwargs, serialization, rng,
-              theta_0_untransformed, store_data_model, precision) -> FitResult
+              theta_0_untransformed, store_data_model, precision, float32_polish) -> FitResult
 
 Fit a model to data using the specified estimation method.
 
@@ -4351,21 +4351,28 @@ Fit a model to data using the specified estimation method.
   non-finite log-density falls back to the prior mean. The `MCEM_IS` importance-sampling
   E-step does not use it. `nothing` keeps the default behaviour.
 - `store_data_model::Bool = true`: whether to store a reference to `dm` in the result.
-- `precision = Float64`: floating-point type of the fit. `Float32` evaluates the objective
-  and its gradient in Float32 (parameters, network weights, bounds, priors, observations,
-  covariates and ForwardDiff duals), which halves their memory. It is supported for `MLE`
-  and `MAP` on models without random effects,
-  without a `@DifferentialEquation` block, without `DataModel` weights or dynamic
-  covariates, and with `RealNumber`, `RealVector`, `NNParameters` (also
-  `FFNNParameters`), `SoftTreeParameters` and `SplineParameters` blocks; anything else
-  raises an `ArgumentError`. The model and the data are converted once, when the fit
-  starts; `dm` itself is not changed. A Float64 constant in `@formulas` (e.g.
-  `Normal(μ, 0.1)`) would promote the likelihood and is rejected; write it as `0.1f0`.
-  The default Optim.jl gradient tolerance becomes `sqrt(eps(Float32))` unless
-  `optim_kwargs` sets `g_abstol`. The result reports parameters and objective in Float64
-  (the natural-scale values are the Float64 inverse transform of the upcast estimate), so
-  summaries, UQ and plotting work as usual and run in Float64; [`get_raw`](@ref) keeps the
-  Float32 optimizer state.
+- `precision = Float64`: floating-point type of the likelihood evaluation. With `Float32`
+  each evaluation of the conditional likelihood (network and other model functions,
+  observations, covariates and their ForwardDiff duals) runs in Float32 on a converted copy
+  of the model and the data, which halves the memory of that evaluation. The optimizer
+  state, the sum over individuals, priors, penalties, random-effect distributions and
+  state, and all linear algebra stay Float64, and the result is reported in Float64 against
+  `dm`. Supported for `MLE` and `MAP` (models without random effects) and for `VEM`, `SAEM`
+  and `MCEM`; not for `Laplace`, `FOCEI`, `GHQuadrature`, `MCMC` or other methods. Also not
+  supported: a `@DifferentialEquation` block, `DataModel` weights, dynamic covariates, and
+  parameter blocks other than `RealNumber`, `RealVector`, `RealPSDMatrix`,
+  `RealDiagonalMatrix`, `NNParameters` (also `FFNNParameters`), `SoftTreeParameters` and
+  `SplineParameters`; these raise an `ArgumentError`. A Float64 constant in `@formulas`
+  (e.g. `Normal(μ, 0.1)`) would promote the likelihood and is rejected when the fit
+  starts; write it as `0.1f0`. For `MLE`/`MAP` the default Optim.jl gradient tolerance
+  of the Float32 phase becomes `sqrt(eps(Float32))` unless `optim_kwargs` sets `g_abstol`.
+- `float32_polish = true`: `MLE`/`MAP` with `precision = Float32` only. Below the Float32
+  resolution of the objective the line search finds no decrease and L-BFGS stops on a zero
+  step with the gradient not converged. With `true` the fit continues in Float64 from the
+  Float32 estimate; [`get_notes`](@ref) reports the iterations, time and objective of the
+  `float32_phase` and the iterations and time of the `float64_polish`, and
+  [`get_iterations`](@ref) their sum. With `false` the Float32 estimate is returned, with a
+  warning if it stopped on a zero step.
 - `pooled_init = false`: warm-start the fit from a quick [`Pooled`](@ref) pre-fit.
   `true` runs `Pooled(optim_kwargs=(; maxiters=50))` with the `lb`, `ub` and
   `ignore_model_bounds` of `method` (when `method` has them), so the pre-fit searches
@@ -4401,13 +4408,14 @@ function fit_model(
         fit_options_pooled_init::Union{NamedTuple, AbstractDict} = NamedTuple(),
         _ad_hint::Bool = true,   # false for the per-start fits of `Multistart`
         precision::Type = Float64,
+        float32_polish::Bool = true,
         kwargs...
     )
     if precision !== Float64
         (pooled_init === false && isempty(fit_options_pooled_init)) ||
             throw(ArgumentError("precision = Float32 does not support pooled_init."))
         _check_precision(dm, method, precision)
-        return _fit_model_float32(dm, method, args...; store_data_model, _ad_hint, kwargs...)
+        return _fit_model_float32(dm, method, args...; float32_polish, store_data_model, _ad_hint, kwargs...)
     end
     _reset_numeric_warnings!()
     # An all-missing outcome frame fits to objective 0.0 and reports success (#208, #212).
@@ -4824,7 +4832,7 @@ end
     return ComponentArray(vals, axs)
 end
 
-mutable struct _LLCache{H, M, S, A, O, K, P, V, SA, DT, EC, SL}
+mutable struct _LLCache{H, M, S, A, O, K, P, V, SA, DT, EC, SL, TW}
     helpers::H
     model_funs::M
     solver_cfg::S
@@ -4861,6 +4869,9 @@ mutable struct _LLCache{H, M, S, A, O, K, P, V, SA, DT, EC, SL}
     focei_memo::Dict{Any, Any}
     # per (row-batched call, individual): stacked evaluation verified (`_rowbatch_verify`, #406)
     rowbatch_ok::Matrix{Bool}
+    # `precision = Float32` (#412): `(dm32, cache32)`, the Float32 twin the likelihood is
+    # evaluated on (`_ll_twin`); `nothing` otherwise
+    twin::TW
     # FOCE log-joint (#457): the Laplace-family log f takes each outcome's dispersion at the
     # random-effects prior mean (`_foce_data_logf`, focei.jl); set by `_with_foce`
     foce::Bool
@@ -5892,6 +5903,7 @@ end
 # than an exception that kills the fit (the SAEM/MCEM E-step has no handler of its own).
 # The guard sits in this thin wrapper, not around the body, so the hot path is untouched.
 function _loglikelihood_individual(dm::DataModel, idx::Int, θ, η_ind, cache::_LLCache, rf = nothing)
+    _twin_on(cache) && return _ll_twin(idx, θ, η_ind, cache)
     try
         return _lik_weight(dm.likelihood_weights, idx, __loglikelihood_individual(dm, idx, θ, η_ind, cache, rf))
     catch err
@@ -7004,17 +7016,18 @@ function build_likelihood_cache(
         ode_kwargs::Union{NamedTuple, AbstractDict} = NamedTuple(),
         serialization::SciMLBase.EnsembleAlgorithm = EnsembleSerial(),
         force_saveat::Bool = false,
-        nthreads::Int = 1
+        nthreads::Int = 1,
+        _twin = nothing
     )
     ode_kwargs = _as_namedtuple(ode_kwargs)
     if nthreads == 1
         nthreads = _ensemble_nthreads(serialization)
     end
     nthreads <= 1 && return _build_ll_cache_single(
-        dm; ode_args = ode_args, ode_kwargs = ode_kwargs, force_saveat = force_saveat
+        dm; ode_args = ode_args, ode_kwargs = ode_kwargs, force_saveat = force_saveat, twin = _twin
     )
     c1 = _build_ll_cache_single(
-        dm; ode_args = ode_args, ode_kwargs = ode_kwargs, force_saveat = force_saveat
+        dm; ode_args = ode_args, ode_kwargs = ode_kwargs, force_saveat = force_saveat, twin = _twin
     )
     # Covariate rows are read-only; only dynamic-covariate interpolants need a copy per thread (#712).
     no_dyn = all(ind -> isempty(get_dyn(get_series(ind))), get_individuals(dm))
@@ -7022,7 +7035,8 @@ function build_likelihood_cache(
     return [
         k == 1 ? c1 : _build_ll_cache_single(
                 dm; ode_args = ode_args, ode_kwargs = ode_kwargs,
-                force_saveat = force_saveat, vary_cache = shared, rowbatch_ok = c1.rowbatch_ok
+                force_saveat = force_saveat, vary_cache = shared, rowbatch_ok = c1.rowbatch_ok,
+                twin = _twin
             ) for k in 1:nthreads
     ]
 end
@@ -7034,7 +7048,8 @@ function _build_ll_cache_single(
         ode_kwargs::NamedTuple = NamedTuple(),
         force_saveat::Bool = false,
         vary_cache = nothing,
-        rowbatch_ok = nothing
+        rowbatch_ok = nothing,
+        twin = nothing
     )
     solver_cfg = get_solver_config(get_model(dm))
     alg = _resolve_ode_alg(solver_cfg.alg)
@@ -7074,6 +7089,11 @@ function _build_ll_cache_single(
         _edge_possible(dm) || :LogNormal in values(get_re_types(get_random(get_model(dm)))),
         Dict{Any, Any}(),
         rowbatch_ok,
+        twin === nothing ? nothing : (
+                twin, _build_ll_cache_single(
+                    twin; ode_args = ode_args, ode_kwargs = ode_kwargs, force_saveat = force_saveat
+                ),
+            ),
         false
     )
 end
@@ -7185,12 +7205,13 @@ function _loglikelihood_indices(
     # below, and reassigning a captured variable boxes it (`Core.Box`) — which made
     # every `η[i]` lookup and the whole serial loop dynamically typed (measured
     # ~1 KB/individual of boxing overhead on a 16 B/individual evaluation).
-    θs = _symmetrize_psd_params(θ, get_fixed(get_model(dm)))
+    # Float32 twin (#412): θ and η cast once here; the sum runs in the Float64 type.
+    θs = _twin_cast(cache, _symmetrize_psd_params(θ, get_fixed(get_model(dm))))
     # A shared NamedTuple η would otherwise be converted to a ComponentArray inside
     # EVERY `_loglikelihood_individual` call (measured 15× on simple models) —
     # convert once up front. (Vector-of-NamedTuple elements are used once each, so
     # they are left to the per-call guard.)
-    ηs = η isa NamedTuple ? ComponentArray(η) : η
+    ηs = _twin_cast(cache, η isa NamedTuple ? ComponentArray(η) : η)
     cache_use = cache === nothing ?
         build_ll_cache(
             dm; ode_args = ode_args, ode_kwargs = ode_kwargs,
@@ -7198,7 +7219,7 @@ function _loglikelihood_indices(
         ) : cache
     # All entries: pinned levels (constants_re) can be Float64 next to Dual free levels.
     η_eltype = ηs isa Vector ? (isempty(ηs) ? Float64 : mapreduce(eltype, promote_type, ηs)) : eltype(ηs)
-    T = promote_type(eltype(θs), η_eltype)
+    T = _twin_widen(cache, promote_type(eltype(θs), η_eltype))
     if serialization isa SciMLBase.EnsembleThreads
         nthreads = Threads.maxthreadid()
         caches = if cache_use isa Vector
@@ -7213,7 +7234,7 @@ function _loglikelihood_indices(
                 built = build_ll_cache(
                     dm; ode_args = get_ode_args(cache_use),
                     ode_kwargs = get_ode_kwargs(cache_use), nthreads = nthreads,
-                    force_saveat = cache_use.saveat_cache !== nothing
+                    force_saveat = cache_use.saveat_cache !== nothing, _twin = _twin_dm(cache_use)
                 )
                 _with_foce(built, _is_foce(cache_use))
             end

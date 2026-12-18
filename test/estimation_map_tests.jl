@@ -16,18 +16,15 @@ end
     r64 = fit_model(dm, NoLimits.MAP())
     r32 = fit_model(dm, NoLimits.MAP(); precision = Float32)
     @test NoLimits.get_converged(r32) === true
-    @test eltype(NoLimits.get_raw(r32).minimizer) === Float32
+    @test haskey(NoLimits.get_notes(r32), :float64_polish)
     @test isapprox(
         collect(NoLimits.get_params(r32; scale = :untransformed)),
         collect(NoLimits.get_params(r64; scale = :untransformed)); atol = 1.0e-4
     )
     @test isapprox(NoLimits.get_objective(r32), NoLimits.get_objective(r64); rtol = 1.0e-5)
-    # priors are rebuilt in Float32, so the log-prior is a Float32 sum
-    fe32 = NoLimits.get_fixed(NoLimits.get_model(NoLimits._float32_data_model(dm)))
-    @test NoLimits.logprior(fe32, NoLimits.get_θ0_untransformed(fe32)) isa Float32
-    @test NoLimits._float32_prior(fill(Normal(0.0, 1.0), 2)) == fill(Normal(0.0f0, 1.0f0), 2)
-    @test NoLimits._float32_prior(MvNormal(zeros(2), 2.0 * I)) isa MvNormal{Float32}
-    @test NoLimits._float32_prior(NoLimits.Flat()) === NoLimits.Flat()
+    # the prior is evaluated in Float64 on the caller's model, only the likelihood in Float32
+    r32n = fit_model(dm, NoLimits.MAP(); precision = Float32, float32_polish = false)
+    @test isapprox(NoLimits.get_objective(r32n), NoLimits.get_objective(r64); rtol = 1.0e-5)
 end
 
 @testset "MAP requires priors" begin
@@ -114,7 +111,9 @@ end
     dm = DataModel(model, df; primary_id = :ID, time_col = :t)
     res = fit_model(dm, NoLimits.MAP(; optim_kwargs = (; maxiters = 5)))
     @test isfinite(NoLimits.get_objective(res))
-    @test_throws r"RealDiagonalMatrix parameter Σ" fit_model(dm, NoLimits.MAP(); precision = Float32)
+    # RealDiagonalMatrix is on the Float32 block list (#412); the literal 0.5 in @formulas is not
+    @test eltype(NoLimits.get_θ0_untransformed(NoLimits.get_fixed(NoLimits.get_model(NoLimits._float32_data_model(dm))))) === Float32
+    @test_throws r"Float32 literal" fit_model(dm, NoLimits.MAP(; optim_kwargs = (; maxiters = 5)); precision = Float32)
 end
 
 @testset "MAP non-normal Bernoulli outcome" begin

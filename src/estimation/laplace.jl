@@ -3911,7 +3911,7 @@ end
             ode_args = ll_cache.ode_args,
             ode_kwargs = ll_cache.ode_kwargs,
             force_saveat = ll_cache.saveat_cache !== nothing,
-            nthreads = nthreads
+            nthreads = nthreads, _twin = _twin_dm(ll_cache)
         )
     else
         build_ll_cache(dm; nthreads = nthreads)

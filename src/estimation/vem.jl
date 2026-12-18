@@ -1233,7 +1233,8 @@ function _fit_model(
         theta_0_untransformed::Union{Nothing, ComponentArray} = nothing,
         store_eb_modes::Bool = true,
         store_data_model::Bool = true,
-        joint_gain_stop::Bool = true
+        joint_gain_stop::Bool = true,
+        _float32_twin = nothing
     )
     # internal: joint_gain_stop = false is the full-joint-stage fallback (no gain stop)
     rng_entry = joint_gain_stop ? copy(rng) : nothing
@@ -1271,7 +1272,7 @@ function _fit_model(
     _, batch_infos, _ = _build_re_batch_infos(dm, constants_re)
     ll_caches = build_ll_cache(
         dm; ode_args = ode_args, ode_kwargs = ode_kwargs,
-        serialization = serialization, force_saveat = true
+        serialization = serialization, force_saveat = true, _twin = _float32_twin
     )
     caches = ll_caches isa Vector ? ll_caches : [ll_caches]
     ll_cache = caches[1]
@@ -2068,7 +2069,8 @@ function _fit_model(
             penalty = penalty, extra_objective = extra_objective, ode_args = ode_args,
             ode_kwargs = ode_kwargs, serialization = serialization, rng = rng_entry,
             theta_0_untransformed = theta_0_untransformed, store_eb_modes = store_eb_modes,
-            store_data_model = store_data_model, joint_gain_stop = false
+            store_data_model = store_data_model, joint_gain_stop = false,
+            _float32_twin = _float32_twin
         )
     end
     # #565: the flow ELBO over fixed draws has no maximum, so an unrefined flow fit can drift
