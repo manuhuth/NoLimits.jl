@@ -495,7 +495,8 @@ end
         r64 = fit_model(dm, m)
         θ64 = NoLimits.get_params(r64; scale = :untransformed)
         r32 = fit_model(dm, m; precision = Float32, theta_0_untransformed = θ64)
-        @test eltype(NoLimits.get_raw(r32).minimizer) === Float64   # Float64 iterate (#412)
+        # Float32 iterate under ForwardDiff, Float64 after the polish (#412)
+        @test eltype(NoLimits.get_raw(r32).minimizer) === (NoLimits.get_notes(r32).float64_polish.ran ? Float64 : Float32)
         @test NoLimits.get_objective(r32) <= NoLimits.get_objective(r64) + 1.0e-5 * abs(NoLimits.get_objective(r64))
     end
 end
