@@ -62,8 +62,8 @@
   converged at the new default ended as not converged at the old one, and FOCEI and FOCE
   fits were 1.7 and 1.35 times faster at the new default. Pass the old values through
   `kwargs` or `ode_kwargs` to restore the previous behaviour.
-- `SAEM` repeats a short score check whose Monte Carlo error of the SEs exceeds 10 % with
-  2 and 4 times the E-steps, and a check without result (that error, or an information that is
+- `SAEM` repeats the short score check at the returned estimate with 2 and 4 times the
+  E-steps when the Monte Carlo error of its SEs exceeds 10 %, and a check without result (that error, or an information that is
   not positive definite) no longer stops the later checks or the final check at the estimate.
   Fits can stop earlier, and the converged flag can change in both directions. `get_notes(res).score_checks` records the outcome of every
   check, and `get_notes(res).not_converged` why the fit is not converged.

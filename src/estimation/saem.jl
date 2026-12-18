@@ -3379,15 +3379,16 @@ const _SAEM_SCORE_MAX_COORDS = 30
 # The short check at any θ (transformed scale), on copies of the chains and random-number
 # streams, so the fit itself is unchanged. Returns `(; sc, outcome, draws)`: `sc` is `nothing`
 # unless `outcome === :ok`; a failed check must not lose the fit. A Monte Carlo error of the SEs
-# above _LOUIS_MC_RTOL repeats the check with 2 and 4 times the draws (outcome `:mc_error` if
-# all fail). `draws`: a check from that many E-steps instead, used like the one of `louis = :posterior`.
+# above _LOUIS_MC_RTOL gives `:mc_error`; with `retries` (final check only) the check is first
+# repeated with 2 and 4 times the draws. `draws`: a check from that many E-steps instead, used
+# like the one of `louis = :posterior`.
 function _saem_score_check(
         st, θt::ComponentArray, names, inv_transform, lower, upper, dm::DataModel, dm_s::DataModel,
         batch_infos, const_cache, sampler, tkwargs, batch_rngs, re_names, last_chain_params,
-        nc::Int, serialization, iter::Int; offset = nothing, draws::Int = 0
+        nc::Int, serialization, iter::Int; offset = nothing, draws::Int = 0, retries::Bool = false
     )
     n0 = draws > 0 ? draws : _SAEM_SCORE_DRAWS
-    for n in (n0, 2n0, 4n0)
+    for n in (retries ? (n0, 2n0, 4n0) : (n0,))
         r = try
             with_logger(NullLogger()) do
                 draws > 0 ? _louis_reset!(st) : _louis_reset!(st; thin = _SAEM_SCORE_THIN)
@@ -3413,7 +3414,7 @@ function _saem_score_check(
             e isa InterruptException && rethrow()
             (nothing, :exception)
         end
-        (r[2] === :mc_error && draws == 0 && n < 4n0) || return (; sc = r[1], outcome = r[2], draws = n)
+        (r[2] === :mc_error && draws == 0 && retries && n < 4n0) || return (; sc = r[1], outcome = r[2], draws = n)
     end
     return
 end
@@ -7103,7 +7104,7 @@ function _fit_model(
         sc = if score_stop !== nothing
             _saem_score_at(score_stop, Vector{Float64}(collect(θ_hat_t[louis_names])))
         elseif score_usable
-            sc_r = _saem_score_check(args...; offset = score_offset)
+            sc_r = _saem_score_check(args...; offset = score_offset, retries = true)
             push!(score_checks, _saem_score_record(args[end], sc_r, _saem_score_passed(sc_r.sc, spread_level)))
             sc_r.sc
         end
