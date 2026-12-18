@@ -1132,6 +1132,11 @@ _nl412_probe(x) = (lock(() -> push!(_NL412_SEEN, typeof(x)), _NL412_LOCK); x)
     @test NoLimits.get_data_model(r32) === dm
     @test isapprox(collect(p32), collect(p64); atol = 1.0e-4)
     @test isapprox(NoLimits.get_objective(r32), NoLimits.get_objective(r64); rtol = 1.0e-5)
+    # an estimate on a bound of the Float32 phase is a valid start of the polish
+    ubm = NoLimits.MLE(; ub = (; a = p64.a - 0.05))
+    rb = fit_model(dm, ubm; precision = Float32)
+    @test NoLimits.get_params(rb; scale = :untransformed).a ≈ p64.a - 0.05 atol = 1.0e-6
+    @test NoLimits.get_objective(rb) ≈ NoLimits.get_objective(fit_model(dm, ubm)) rtol = 1.0e-6
     # the explicit default is the Float64 path, bit for bit
     r64b = fit_model(dm, NoLimits.MLE(); precision = Float64)
     @test collect(NoLimits.get_params(r64b; scale = :untransformed)) == collect(p64)
@@ -1208,12 +1213,15 @@ _nl412_probe(x) = (lock(() -> push!(_NL412_SEEN, typeof(x)), _NL412_LOCK); x)
     f32 = fit_model(dmn, NoLimits.MLE(; quick...); precision = Float32, theta_0_untransformed = θ64)
     @test NoLimits.get_objective(f32) <= NoLimits.get_objective(f64) + 1.0e-5 * abs(NoLimits.get_objective(f64))
     # From the default start the Float32 phase stops on a zero step (f unchanged, gradient
-    # not converged); without the polish that is a warning, the polish ends at least as low.
-    f32n = @test_logs (:warn, r"zero step") match_mode = :any fit_model(
-        dmn, NoLimits.MLE(); precision = Float32, float32_polish = false
-    )
+    # not converged; seen on arm64); without the polish the warning appears exactly then, and
+    # the polish ends at least as low.
+    logs, f32n = Test.collect_test_logs() do
+        fit_model(dmn, NoLimits.MLE(); precision = Float32, float32_polish = false)
+    end
+    stall = NoLimits._float32_zero_step(NoLimits.get_raw(f32n))
+    @test any(l -> occursin("zero step", string(l.message)), logs) == stall
     f32p = fit_model(dmn, NoLimits.MLE(); precision = Float32)
-    @test NoLimits.get_notes(f32p).float32_phase.zero_step
+    @test NoLimits.get_notes(f32p).float32_phase.zero_step == stall
     @test NoLimits.get_notes(f32p).float32_phase.objective ≈ NoLimits.get_objective(f32n) rtol = 1.0e-6
     @test NoLimits.get_objective(f32p) <= NoLimits.get_objective(f32n)
     # the detector on an objective that is flat below its resolution, and on a smooth one

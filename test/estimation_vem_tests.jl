@@ -143,6 +143,9 @@ end
         @test eltype(p32) === Float64
         @test isapprox(collect(p32), collect(p64); atol = tol)
         @test isapprox(get_objective(r32), get_objective(r64); rtol = otol)
+        @test get_converged(r32) == get_converged(r64)
+        # same draws, so any difference comes from the Float32 likelihood
+        @test collect(p32) != collect(p64)
     end
 end
 

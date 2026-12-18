@@ -4354,7 +4354,10 @@ Fit a model to data using the specified estimation method.
 - `precision = Float64`: floating-point type of the likelihood evaluation. With `Float32`
   each evaluation of the conditional likelihood (network and other model functions,
   observations, covariates and their ForwardDiff duals) runs in Float32 on a converted copy
-  of the model and the data, which halves the memory of that evaluation. The optimizer
+  of the model and the data. This reduces the memory and time of that evaluation and of
+  Enzyme gradients; ForwardDiff still seeds Float64 duals of all parameters and casts them
+  at every evaluation, so its memory falls only where the network evaluation is large
+  compared with the number of parameters. The optimizer
   state, the sum over individuals, priors, penalties, random-effect distributions and
   state, and all linear algebra stay Float64, and the result is reported in Float64 against
   `dm`. Supported for `MLE` and `MAP` (models without random effects) and for `VEM`, `SAEM`
@@ -4371,7 +4374,8 @@ Fit a model to data using the specified estimation method.
   step with the gradient not converged. With `true` the fit continues in Float64 from the
   Float32 estimate; [`get_notes`](@ref) reports the iterations, time and objective of the
   `float32_phase` and the iterations and time of the `float64_polish`, and
-  [`get_iterations`](@ref) their sum. With `false` the Float32 estimate is returned, with a
+  [`get_iterations`](@ref) their sum. Both phases use the method's `optim_kwargs`, so
+  `maxiters` applies to each. With `false` the Float32 estimate is returned, with a
   warning if it stopped on a zero step.
 - `pooled_init = false`: warm-start the fit from a quick [`Pooled`](@ref) pre-fit.
   `true` runs `Pooled(optim_kwargs=(; maxiters=50))` with the `lb`, `ub` and
