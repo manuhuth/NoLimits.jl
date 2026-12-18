@@ -77,7 +77,7 @@ end
 # FrequentistResult is a StandardOptimizationResult{:frequentist} alias + constructor (see common.jl).
 
 struct _NoOpTerm end
-@inline (_::_NoOpTerm)(θ) = 0.0
+@inline (_::_NoOpTerm)(θ) = zero(_acc_real(eltype(θ)))
 
 # Combine a method's internal objective term (e.g. the MAP log-prior, or the
 # MLE no-op) with an optional user-supplied `extra_objective(θu)` term. Both are
@@ -297,8 +297,8 @@ end
 const _apply_constants! = apply_constants!
 
 function penalty_value(θ, penalty::NamedTuple)
-    isempty(keys(penalty)) && return 0.0
-    acc = 0.0
+    acc = zero(_acc_real(eltype(θ)))
+    isempty(keys(penalty)) && return acc
     for name in keys(penalty)
         w = getfield(penalty, name)
         v = getproperty(θ, name)

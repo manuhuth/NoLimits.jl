@@ -17,6 +17,43 @@
 
 ### Changes
 
+- New outcome distributions `CategoricalLogits(logits)` and
+  `CategoricalLogitsSequence(logits)` for categorical outcomes given by unnormalised
+  log-probabilities, for example a decoder network without a final softmax. The first is
+  `Categorical(softmax(logits))` for one category per row; the second scores a vector cell
+  of token ids against a `(V, L)` logits matrix, one column per position. Their `logpdf`
+  needs one `logsumexp` per position and builds no probability vector; on a decoder with
+  100 categories a Laplace gradient took about 2.5 times less time than with
+  `Categorical(softmax(...))`. `CategoricalLogits` computes its normaliser once, so
+  `product_distribution(fill(CategoricalLogits(logits), L))` scores tokens that share one
+  set of logits with one `logsumexp`. `simulate_data`,
+  `get_residuals` and `get_loglikelihood` support both; `FOCEI` refuses them as it
+  refuses `Categorical`. The documentation gains a section on text and other categorical
+  sequences as outcomes (#717).
+- Image and array outcomes (#719). A vector or array outcome cell may have `missing`
+  elements: for `product_distribution` of univariate components, `CategoricalLogitsSequence`
+  (padded token sequences) and `MvNormal` with isotropic or diagonal covariance the log-likelihood uses the observed elements only, in
+  every estimator, `get_loglikelihood`, `FOCEI`'s Fisher information, residuals (missing
+  raw residuals, `logscore` over the observed elements) and simulation (the elements stay
+  `missing`). `DataModel` computes the masks once. A dense-covariance `MvNormal` refuses
+  such cells with an error that says so; before, every partially observed cell outside
+  multivariate HMMs was refused. An `MvNormal` outcome accepts a matrix or higher-rank cell
+  and compares it through `vec`, which raised a `DimensionMismatch` before; residuals treat
+  any array cell as multivariate. `SAEM` and `MCEM` update `σ` of `MvNormal(μ, σ^2 * I)` (or the deprecated `MvNormal(μ, σ)`) in closed form (the
+  weighted mean squared residual over the observed elements) instead of in the numeric
+  M-step, which changes their estimates for models with such an outcome. The
+  function-approximator page has a new section "Images as outcomes".
+- `fit_model(dm, MLE(); precision = Float32)` (also `MAP`) evaluates the objective and its
+  gradient in Float32 for models without random effects and without a
+  `@DifferentialEquation` block: parameters, network weights (Lux, SimpleChains,
+  `FFNNParameters`), bounds, priors, data (array outcome cells included), ForwardDiff duals and Enzyme reverse passes are
+  Float32, and the log-likelihood is summed in Float32. The model and data are converted once
+  when the fit starts; the `DataModel` passed in is not changed. Results are returned in
+  Float64, so UQ and plotting run in Float64. Other estimators, random effects, a
+  differential equation, weights, dynamic covariates, other parameter blocks and Float64
+  constants in `@formulas` raise an `ArgumentError`. Optim.jl optimizers default to
+  `g_abstol = sqrt(eps(Float32))` in this mode. The default `precision = Float64` gives
+  bitwise unchanged results (#412).
 - Lux networks (`NNParameters`) no longer copy their weights on each Float64 call: outside
   Enzyme the layers read views of the flat parameter vector, and a vector input is passed
   as a column without a copy. A network weight block used only as a model-function argument
@@ -100,6 +137,10 @@
 
 ### Documentation
 
+- The `pooled_init` docstring and the Pooled page state that the pooled pre-fit can end in
+  the flip-flop mirror solution of an oral absorption model, where the main fit can stay
+  at a worse marginal log-likelihood, and that the result should be compared with a fit
+  without `pooled_init` (#726).
 - The function-approximator page has sections on arrays (embeddings, token sequences,
   images) as network inputs and on reverse-mode AD for large networks (#707, #716). The
   SimpleChains tip is corrected (#710), the `CovariateVector` docs point to vector-valued
@@ -109,6 +150,14 @@
 
 ### Bug fixes
 
+- `SAEM` no longer throws during setup when a fixed effect enters a random-effect
+  distribution through a function with a restricted domain, for example `log(Emax)` with a
+  start below 0.105 (#725). The setup probes that look for parameters scaling a random
+  effect moved the natural value by a factor or a shift without regard to its declared
+  bounds. They now stay inside the bounds (moving the other way, or by 1%, where needed), and
+  a probe the model cannot evaluate counts as no scale effect. Where the probes stayed inside
+  the bounds before, the detected parameters and the fits are unchanged; a parameter whose
+  bounds leave no room even for a 1% move is no longer rescaled by the scale step.
 - `RealLiePSDMatrix`: for a non-diagonal start value the eigenpairs are ordered by
   dimension (eigenvalue `i` belongs to the eigenvector closest to axis `i`) instead of
   ascending, so `eigenvalue_lower`/`eigenvalue_upper` and `fix_eigenvalues` refer to the

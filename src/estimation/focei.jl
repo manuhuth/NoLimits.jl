@@ -291,8 +291,6 @@ end
 # k/(2v²), or 1/sᵢ and 1/(2sᵢ²) (#718). The dense (μ, vech Σ) path pulled back through
 # Σ = v·I or diag(s) gives the same Jᵀ ℐ J and Jᵀ s (Lean: FoceiMvnormal.focei_iso_eq and
 # focei_diag_eq), at O(k) instead of O(k⁴) per observation.
-const _ScalMvNormal = MvNormal{<:Real, <:Distributions.PDMats.ScalMat}
-const _DiagMvNormal = MvNormal{<:Real, <:Distributions.PDMats.PDiagMat}
 _focei_params(d::_ScalMvNormal) = vcat(d.μ, d.Σ.value)
 _focei_params(d::_DiagMvNormal) = vcat(d.μ, d.Σ.diag)
 _focei_paramcount(d::_ScalMvNormal) = length(d) + 1
@@ -370,7 +368,7 @@ function _focei_collect_obs!(
             for col in obs_cols
                 y = getfield(obs_series, col)[i]
                 _obs_is_missing(y) && continue
-                _focei_collect_push!(out, getproperty(obs, col))
+                _focei_collect_push!(out, _focei_obs_dist(getproperty(obs, col), y, col, i))
             end
         end
         return true
@@ -402,12 +400,22 @@ end
 # recursion below unrolls over the columns and every field access is static.
 @inline _focei_cols_val(cols::AbstractVector{Symbol}) = Val((cols...,))
 
+# A masked cell (#719) enters as the marginal of its observed elements, an array cell by `vec`.
+@inline _focei_obs_dist(d, y, col, i) = d
+@inline function _focei_obs_dist(d::MvNormal, y::_MaskedCell, col, i)
+    o = _observed_dist(d, y, col, i)
+    return o === nothing ? d : o
+end
+@inline _focei_obs_y(y) = y
+@inline _focei_obs_y(y::AbstractArray) = vec(y)
+@inline _focei_obs_y(y::_MaskedCell) = y.obsvals
+
 # Push the (non-missing) outcome distributions of one row, in column order.
 @inline _focei_push_cols!(out, obs, obs_series, i, ::Val{()}) = nothing
 @inline function _focei_push_cols!(out, obs, obs_series, i, ::Val{C}) where {C}
     col = first(C)
     y = getfield(obs_series, col)[i]
-    _obs_is_missing(y) || _focei_collect_push!(out, getproperty(obs, col))
+    _obs_is_missing(y) || _focei_collect_push!(out, _focei_obs_dist(getproperty(obs, col), y, col, i))
     return _focei_push_cols!(out, obs, obs_series, i, Val(Base.tail(C)))
 end
 
@@ -415,7 +423,7 @@ end
 @inline _focei_push_ys!(out, obs_series, i, ::Val{()}) = nothing
 @inline function _focei_push_ys!(out, obs_series, i, ::Val{C}) where {C}
     y = getfield(obs_series, first(C))[i]
-    _obs_is_missing(y) || push!(out, y)
+    _obs_is_missing(y) || push!(out, _focei_obs_y(y))
     return _focei_push_ys!(out, obs_series, i, Val(Base.tail(C)))
 end
 

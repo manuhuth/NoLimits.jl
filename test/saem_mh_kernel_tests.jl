@@ -505,12 +505,16 @@ end
             (:(MvNormal([m, 0.0], Diagonal(v))), [(:v, [1], 0.5), (:v, [2], 0.5)]),
             (:(MvNormal([m, 0.0], Diagonal([s, exp(m2)]))), [(:s, [1], 0.5), (:m2, [2], 0.5)]),
             (:(MvNormal([m, 0.0], Ω)), [(:Ω, [1, 2], 1.0)]), (:(MvNormal([m, 0.0], Symmetric(Ω * Ω))), []),
+            # probes leave the domain of log (s < -log(0.9)) or of sqrt (m + log(0.9) < 0.15), and
+            # only moves of w by 1% stay inside its bounds (#725)
+            (:(Normal(log(s), sqrt(m - 0.15) * w)), [(:w, [1], 1.0)]),
         )
         model = @eval @Model begin
             @fixedEffects begin
                 m = RealNumber(0.2)
                 m2 = RealNumber(0.3)
                 s = RealNumber(0.5, scale = :log)
+                w = RealNumber(0.3, scale = :log, lower = 0.25, upper = 0.32)
                 v = RealVector([0.5, 0.7], scale = [:log, :log])
                 Ω = RealPSDMatrix([0.5 0.1; 0.1 0.4], scale = :cholesky)
             end
@@ -529,6 +533,18 @@ end
         θ = NoLimits.get_θ0_untransformed(NoLimits.get_fixed(model))
         terms = NoLimits._saem_scale_terms(d, θ, NoLimits._saem_re_family_map(d), NoLimits.get_names(NoLimits.get_fixed(model)))
         @test sort([(x.target, x.comps, x.power) for x in terms]; by = x -> x[2]) == want
+        if dist.args[2] == :(log(s))
+            # the same terms on both sides of s = -log(0.9), and the fit starts there (#725)
+            for s0 in (0.2, 0.11, 0.1)
+                θs = copy(θ)
+                θs.s = s0
+                @test [(x.target, x.comps, x.power) for x in NoLimits._saem_scale_terms(d, θs, NoLimits._saem_re_family_map(d), NoLimits.get_names(NoLimits.get_fixed(model)))] == want
+            end
+            θs = copy(θ)
+            θs.s = 0.1
+            r = fit_model(d, SAEM(; maxiters = 3, progress = false, louis = false); theta_0_untransformed = θs, rng = Xoshiro(1))
+            @test isfinite(NoLimits.get_objective(r))
+        end
         # 2: a free spread without a step, 1: one factor for several components of a batch
         _, bis, _ = NoLimits.build_re_batch_infos(d, NamedTuple())
         level = NoLimits._saem_spread_level(d, θ, NoLimits.get_names(NoLimits.get_fixed(model)), NoLimits._saem_scale_init(d, terms, bis, [:η]), ())

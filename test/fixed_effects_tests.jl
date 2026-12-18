@@ -5,6 +5,7 @@ using Distributions
 using LinearAlgebra
 using Lux
 using ForwardDiff
+using ComponentArrays
 
 @testset "FixedEffects macro" begin
     # Full-scale example to validate parsing, names, transforms, and model_funs.
@@ -451,6 +452,52 @@ _fe_nn_alloc(f, x, θ) = (f(x, θ); @allocated f(x, θ))
     # 1.2 kB of weights at n = 16, 66 kB at n = 1024: only the layer outputs are allocated
     @test allocs[2] <= allocs[1] + 1024
     @test allocs[2] <= 4096
+end
+
+@testset "Lux NN MLE and MAP fits with precision = Float32 (#412)" begin
+    ext = Base.get_extension(NoLimits, :NoLimitsLuxExt)
+    model = @Model begin
+        @fixedEffects begin
+            ζ = NNParameters(
+                Chain(Dense(2, 4, tanh), Dense(4, 1)); function_name = :NN1,
+                prior = fill(Normal(0.0, 2.0), 17)
+            )
+            σ = RealNumber(0.3, scale = :log, prior = LogNormal(-1.0, 1.0))
+        end
+        @covariates begin
+            t = Covariate()
+            x = Covariate()
+        end
+        @formulas begin
+            y ~ Normal(NN1([t, x], ζ)[1], σ)
+        end
+    end
+    df = DataFrame(
+        ID = repeat(1:6, inner = 4), t = repeat([0.0, 0.5, 1.0, 1.5], 6),
+        x = [sin(0.7 * i) for i in 1:24]
+    )
+    df.y = tanh.(df.t .- df.x) .+ 0.05 .* cos.(1:24)
+    dm = DataModel(model, df; primary_id = :ID, time_col = :t)
+    dm32 = NoLimits._float32_data_model(dm)
+    fe32 = NoLimits.get_fixed(NoLimits.get_model(dm32))
+    f = get_model_funs(fe32).NN1
+    @test f isa ext._LuxModelFun{Float32}
+    θ = get_θ0_untransformed(fe32)
+    @test eltype(f(Float32[0.1, 0.2], θ.ζ)) === Float32
+    it = NoLimits.get_inverse_transform(fe32)
+    obj(v) = -NoLimits.loglikelihood(dm32, it(v), ComponentArray(); serialization = NoLimits.EnsembleSerial()) -
+        NoLimits.logprior(fe32, it(v))
+    @test eltype(ForwardDiff.gradient(obj, NoLimits.get_θ0_transformed(fe32))) === Float32
+    # Network fits are not run to a unique optimum, so the Float32 fit starts at the Float64
+    # estimate and must not end worse than it beyond Float32 resolution.
+    for method in (NoLimits.MLE, NoLimits.MAP)
+        m = method(; optim_kwargs = (; maxiters = 200))
+        r64 = fit_model(dm, m)
+        θ64 = NoLimits.get_params(r64; scale = :untransformed)
+        r32 = fit_model(dm, m; precision = Float32, theta_0_untransformed = θ64)
+        @test eltype(NoLimits.get_raw(r32).minimizer) === Float32
+        @test NoLimits.get_objective(r32) <= NoLimits.get_objective(r64) + 1.0e-5 * abs(NoLimits.get_objective(r64))
+    end
 end
 
 @testset "FixedEffects logprior" begin

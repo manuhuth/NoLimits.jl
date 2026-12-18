@@ -1190,11 +1190,13 @@ end
 # `constants`/`penalty` take plain NamedTuples, so users reasonably expect the same of
 # `theta_0_untransformed`; merge one onto the model's declared starting values (#206).
 function _coerce_theta_0(dm::DataModel, θ0)
-    # A narrower eltype (Float32) clashes with the Float64 bounds and optimizer state.
-    θ0 isa ComponentArray && eltype(θ0) <: Real && promote_type(eltype(θ0), Float64) !== eltype(θ0) &&
-        return ComponentArray(Float64.(ComponentArrays.getdata(θ0)), getaxes(θ0))
-    θ0 isa NamedTuple || return θ0
+    # A narrower eltype clashes with the bounds and optimizer state, which are Float64 unless
+    # the model was converted for `precision = Float32` (#412).
     fe = get_fixed(get_model(dm))
+    T = _acc_real(eltype(get_θ0_untransformed(fe)))
+    θ0 isa ComponentArray && eltype(θ0) <: Real && promote_type(eltype(θ0), T) !== eltype(θ0) &&
+        return ComponentArray(T.(ComponentArrays.getdata(θ0)), getaxes(θ0))
+    θ0 isa NamedTuple || return θ0
     known = Set(get_names(fe))
     base = copy(get_θ0_untransformed(fe))
     for (k, v) in Base.pairs(θ0)
@@ -4301,7 +4303,7 @@ end
 """
     fit_model(dm::DataModel, method::FittingMethod; constants, penalty,
               ode_args, ode_kwargs, serialization, rng,
-              theta_0_untransformed, store_data_model) -> FitResult
+              theta_0_untransformed, store_data_model, precision) -> FitResult
 
 Fit a model to data using the specified estimation method.
 
@@ -4349,6 +4351,21 @@ Fit a model to data using the specified estimation method.
   non-finite log-density falls back to the prior mean. The `MCEM_IS` importance-sampling
   E-step does not use it. `nothing` keeps the default behaviour.
 - `store_data_model::Bool = true`: whether to store a reference to `dm` in the result.
+- `precision = Float64`: floating-point type of the fit. `Float32` evaluates the objective
+  and its gradient in Float32 (parameters, network weights, bounds, priors, observations,
+  covariates and ForwardDiff duals), which halves their memory. It is supported for `MLE`
+  and `MAP` on models without random effects,
+  without a `@DifferentialEquation` block, without `DataModel` weights or dynamic
+  covariates, and with `RealNumber`, `RealVector`, `NNParameters` (also
+  `FFNNParameters`), `SoftTreeParameters` and `SplineParameters` blocks; anything else
+  raises an `ArgumentError`. The model and the data are converted once, when the fit
+  starts; `dm` itself is not changed. A Float64 constant in `@formulas` (e.g.
+  `Normal(μ, 0.1)`) would promote the likelihood and is rejected; write it as `0.1f0`.
+  The default Optim.jl gradient tolerance becomes `sqrt(eps(Float32))` unless
+  `optim_kwargs` sets `g_abstol`. The result reports parameters and objective in Float64
+  (the natural-scale values are the Float64 inverse transform of the upcast estimate), so
+  summaries, UQ and plotting work as usual and run in Float64; [`get_raw`](@ref) keeps the
+  Float32 optimizer state.
 - `pooled_init = false`: warm-start the fit from a quick [`Pooled`](@ref) pre-fit.
   `true` runs `Pooled(optim_kwargs=(; maxiters=50))` with the `lb`, `ub` and
   `ignore_model_bounds` of `method` (when `method` has them), so the pre-fit searches
@@ -4365,6 +4382,11 @@ Fit a model to data using the specified estimation method.
   itself is `Pooled`/`PooledMap`. An [`SAEM`](@ref) instance is accepted too: its fit,
   random effects included, becomes the starting point. For HMM outcomes with closed-form
   Baum–Welch updates this is fast and lets `Laplace` converge in far fewer iterations.
+  The pre-fit is a local optimisation, and its result replaces the start without a
+  comparison. In oral absorption models started from uninformative values (for example
+  `ka = CL = V = 1`) it can end in the flip-flop mirror solution (absorption and
+  elimination rate exchanged, volume rescaled), where the main fit can stay at a clearly
+  worse marginal log-likelihood; compare with a fit without `pooled_init` for such models.
 - `fit_options_pooled_init::NamedTuple = NamedTuple()`: extra keyword arguments for the
   pooled pre-fit (same keywords as `fit_model`, e.g. `constants`, `penalty`,
   `serialization`). By default the pre-fit inherits `constants`, `penalty`,
@@ -4378,8 +4400,15 @@ function fit_model(
         pooled_init = false,
         fit_options_pooled_init::Union{NamedTuple, AbstractDict} = NamedTuple(),
         _ad_hint::Bool = true,   # false for the per-start fits of `Multistart`
+        precision::Type = Float64,
         kwargs...
     )
+    if precision !== Float64
+        (pooled_init === false && isempty(fit_options_pooled_init)) ||
+            throw(ArgumentError("precision = Float32 does not support pooled_init."))
+        _check_precision(dm, method, precision)
+        return _fit_model_float32(dm, method, args...; store_data_model, _ad_hint, kwargs...)
+    end
     _reset_numeric_warnings!()
     # An all-missing outcome frame fits to objective 0.0 and reports success (#208, #212).
     _has_observations(dm) ||
@@ -5874,9 +5903,11 @@ function _loglikelihood_individual(dm::DataModel, idx::Int, θ, η_ind, cache::_
                 "check those domains in @formulas / @DifferentialEquation. " *
                 "Warned once per fit."
         end
-        return _lik_weight(dm.likelihood_weights, idx, -Inf)
+        return _lik_weight(dm.likelihood_weights, idx, _neg_inf_of(eltype(θ)))
     end
 end
+# -Inf as a `T` in Float32 fits, so return types stay concrete (#412); Float64 -Inf otherwise.
+_neg_inf_of(::Type{T}) where {T} = _acc_real(T) === Float32 ? convert(T, -Inf) : -Inf
 # Likelihood weights (`DataModel(...; likelihood_weights)`) are applied in the wrapper above,
 # so every objective sees p(y_i | η, θ)^v_i; `_lik_weight` is the identity when unweighted.
 # The comment sits here so the wrapper keeps its line numbers (they enter its compiled code).
@@ -6060,7 +6091,7 @@ end
 # @inline keeps static dispatch (no boxing) so callers match the hand-inlined path.
 @inline function _accum_obs_val(ll::T, y, dist, col::Symbol, i) where {T}
     _obs_is_missing(y) && return ll
-    yv = _narrow_if_observed(y)
+    yv = _obs_shape(dist, _narrow_if_observed(y))
     v = _fast_logpdf(dist, yv)
     if v === nothing
         v = try
@@ -6083,6 +6114,23 @@ end
     isfinite(v) || return T(-Inf)
     return ll + v
 end
+
+# Partially observed cell (#719): the log-density of the observed elements.
+@inline function _accum_obs_val(ll::T, y::_MaskedCell, dist, col::Symbol, i) where {T}
+    _obs_is_missing(y) && return ll
+    v = _masked_logpdf(dist, y, col, i)
+    isfinite(v) || return T(-Inf)
+    return ll + v
+end
+
+@inline function _masked_logpdf(dist, y::_MaskedCell, col, i)
+    d = _observed_dist(dist, y, col, i)
+    return d === nothing ? _component_logpdf(dist, _obs_shape(dist, y.vals)) : _component_logpdf(d, y.obsvals)
+end
+
+# An `MvNormal` outcome scores an array cell (e.g. an image) by its `vec` (#719).
+@inline _obs_shape(dist, y) = y
+@inline _obs_shape(::MvNormal, y::AbstractArray) = vec(y)
 
 # All outcome columns of row `i`, unrolled (see `_row_has_hmm_dist`); stops at the first
 # non-finite contribution.
@@ -6632,20 +6680,24 @@ function _resid_stats_individual(dm::DataModel, idx::Int, θ, η_ind, cache::_LL
     return (resid_ss, resid_n, true)
 end
 
+# Constants in the value type of `z`, so Float32 fits stay Float32 (#412); for Float64 they
+# are the former literals.
 @inline function _fast_logpdf(dist::Normal, y)
     σ = dist.σ
-    σ > 0 || return -Inf
+    σ > 0 || return _neg_inf_of(typeof(σ))
     z = (y - dist.μ) / σ
-    return -log(σ) - 0.5 * log(2π) - 0.5 * z * z
+    R = _acc_real(typeof(z))
+    return -log(σ) - R(0.5) * log(R(2π)) - R(0.5) * z * z
 end
 
 @inline function _fast_logpdf(dist::LogNormal, y)
-    y > 0 || return -Inf
     σ = dist.σ
-    σ > 0 || return -Inf
+    y > 0 || return _neg_inf_of(typeof(σ))
+    σ > 0 || return _neg_inf_of(typeof(σ))
     ly = log(y)
     z = (ly - dist.μ) / σ
-    return -ly - log(σ) - 0.5 * log(2π) - 0.5 * z * z
+    R = _acc_real(typeof(z))
+    return -ly - log(σ) - R(0.5) * log(R(2π)) - R(0.5) * z * z
 end
 
 # ForwardDiff orders Duals lexicographically, so p = Dual(1.0, +ε) fails `p <= 1` although
@@ -6653,8 +6705,8 @@ end
 @inline function _fast_logpdf(dist::Bernoulli, y)
     p = dist.p
     p0 = _primal(p)
-    (p0 >= 0 && p0 <= 1) || return -Inf
-    return y == 1 ? log(p) : y == 0 ? log1p(-p) : -Inf
+    (p0 >= 0 && p0 <= 1) || return _neg_inf_of(typeof(p))
+    return y == 1 ? log(p) : y == 0 ? log1p(-p) : _neg_inf_of(typeof(p))
 end
 
 # StatsFuns' `binomlogpdf` clamps p and tests `p > 1`, which drops a saturated Dual to -Inf
@@ -6681,6 +6733,43 @@ const _OutcomeContainer = Union{_UnivariateProduct, MixtureModel, Distributions.
 @inline _outcome_parts(d::Distributions.Censored) = (d.uncensored,)
 @inline _outcome_parts(d::Truncated) = (d.untruncated,)
 @inline _outcome_parts(d::_DiscreteAffine) = (d.ρ,)
+
+const _ScalMvNormal = MvNormal{<:Real, <:Distributions.PDMats.ScalMat}
+const _DiagMvNormal = MvNormal{<:Real, <:Distributions.PDMats.PDiagMat}
+
+# The outcome distribution of the observed elements of a masked cell: independent
+# components, so the marginal keeps the observed ones. `nothing` for a fully observed cell
+# under any other distribution, which is then scored whole.
+function _observed_dist(dist, y::_MaskedCell, col, i)
+    length(y.idx) == length(y) && return nothing
+    error(
+        "Column $(col) row $(i) is a partially observed array. Element-wise `missing` is " *
+            "supported for `product_distribution` of univariate components, `CategoricalLogitsSequence` and `MvNormal` " *
+            "with isotropic or diagonal covariance, not for $(nameof(typeof(dist))). " *
+            "Marginalising a dense-covariance Gaussian over the missing elements is not " *
+            "implemented. Supply every element or set the whole cell to `missing`."
+    )
+end
+@inline function _observed_dist(d::_ScalMvNormal, y::_MaskedCell, col, i)
+    _check_cell_length(d, y, col, i)
+    return MvNormal(d.μ[y.idx], Distributions.PDMats.ScalMat(length(y.idx), d.Σ.value))
+end
+@inline function _observed_dist(d::_DiagMvNormal, y::_MaskedCell, col, i)
+    _check_cell_length(d, y, col, i)
+    return MvNormal(d.μ[y.idx], Distributions.PDMats.PDiagMat(d.Σ.diag[y.idx]))
+end
+@inline function _observed_dist(d::_UnivariateProduct, y::_MaskedCell, col, i)
+    _check_cell_length(d, y, col, i)
+    return product_distribution(collect(_outcome_parts(d))[y.idx])
+end
+@inline function _observed_dist(d::CategoricalLogitsSequence, y::_MaskedCell, col, i)
+    _check_cell_length(d, y, col, i)
+    return CategoricalLogitsSequence(view(d.logits, :, y.idx))
+end
+@inline function _check_cell_length(d, y, col, i)
+    length(d) == length(y) && return nothing
+    throw(DimensionMismatch("Column $(col) row $(i): the cell has $(length(y)) elements, the outcome distribution $(length(d))."))
+end
 
 # Read off the type, except that a vector of different component types hides theirs.
 _type_has_dual(T) = T isa DataType && (T <: ForwardDiff.Dual || any(_type_has_dual, T.parameters))
@@ -7077,6 +7166,11 @@ function loglikelihood(
     )
 end
 
+# `_ind_weight(dm, i) * lli` in the type of `lli`: unweighted it is `lli` itself (equal to
+# `1.0 * lli`), so a Float32 likelihood is not promoted (#412).
+@inline _ind_weighted(dm::DataModel, i::Integer, lli) =
+    dm.weights === nothing ? lli : convert(typeof(lli), dm.weights[i] * lli)
+
 # Sum of the individual log-likelihoods over the GLOBAL individual indices in `sel`
 # (no scaling). `sel = 1:n` reproduces the full likelihood bit-for-bit.
 function _loglikelihood_indices(
@@ -7147,10 +7241,10 @@ function _loglikelihood_indices(
             if !isfinite(lli)
                 bad[] = true
             else
-                by_individual[k] = _ind_weight(dm, i) * lli
+                by_individual[k] = _ind_weighted(dm, i, lli)
             end
         end
-        bad[] && return -Inf
+        bad[] && return _neg_inf_of(T)
         ll = zero(T)
         @inbounds for k in 1:m
             ll += by_individual[k]
@@ -7165,8 +7259,8 @@ function _loglikelihood_indices(
             iszero(_ind_weight(dm, i)) && continue
             η_ind = ηs isa Vector ? ηs[i] : ηs
             lli = _loglikelihood_individual(dm, i, θs, η_ind, cache_use)
-            !isfinite(lli) && return -Inf
-            ll += _ind_weight(dm, i) * lli
+            !isfinite(lli) && return _neg_inf_of(T)
+            ll += _ind_weighted(dm, i, lli)
         end
         return ll
     end

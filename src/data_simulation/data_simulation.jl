@@ -267,6 +267,7 @@ function _simulate_obs_rows!(
             if val isa Number && (isnan(val) || isinf(val))
                 _warn_bad_value(dm, row, col, dist, val)
             end
+            val = _cell_shape(val, check_df[row, col])
             !replace_missings && (val = _keep_missing_components(val, check_df[row, col]))
             store(col, i, row, val)
         end
@@ -276,12 +277,31 @@ end
 
 # Missing components of a partially observed vector cell stay missing (#575). The
 # multivariate HMM likelihood marginalises over them; MvNormal and SklarDist outcomes
-# reject such cells (#249), as they reject the input.
+# reject such cells (#249), as they reject the input. Array cells under `product_distribution`
+# or an isotropic/diagonal `MvNormal` keep them too (#719).
 function _keep_missing_components(val, cell)
-    (val isa AbstractVector && cell isa AbstractVector && length(val) == length(cell) && any(ismissing, cell)) ||
+    (val isa AbstractArray && cell isa AbstractArray && length(val) == length(cell) && any(ismissing, cell)) ||
         return val
-    return Union{Missing, eltype(val)}[ismissing(c) ? missing : v for (v, c) in zip(val, cell)]
+    out = similar(val, Union{Missing, eltype(val)})
+    for k in eachindex(out, cell)
+        out[k] = ismissing(cell[k]) ? missing : val[k]
+    end
+    return out
 end
+
+# An `MvNormal` draw for an array cell (e.g. an image) takes the cell's shape (#719).
+# Widens the column when the draw's type does not fit it, e.g. a `Matrix` draw for a column of
+# reshaped-array cells.
+function _set_sim_cell!(df::DataFrame, row, col, val)
+    c = df[!, col]
+    val isa eltype(c) || (df[!, col] = convert(Vector{Union{eltype(c), typeof(val)}}, c))
+    df[row, col] = val
+    return nothing
+end
+
+_cell_shape(val, cell) = val
+_cell_shape(val::AbstractVector, cell::AbstractArray) =
+    (ndims(cell) > 1 && length(val) == length(cell)) ? reshape(val, size(cell)) : val
 
 function _simulate_individual!(
         df::DataFrame, dm::DataModel, idx::Int, θ, re_samples, rng, replace_missings::Bool,
@@ -291,7 +311,7 @@ function _simulate_individual!(
     sol_accessors = _simulate_sol_accessors(dm, idx, θ, η)
     _simulate_obs_rows!(
         dm, idx, θ, η, sol_accessors, rng, replace_missings, df,
-        (col, i, row, val) -> (df[row, col] = val),
+        (col, i, row, val) -> _set_sim_cell!(df, row, col, val),
         (col, i, row) -> nothing; noise = noise
     )
     return nothing

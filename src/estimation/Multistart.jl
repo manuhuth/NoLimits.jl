@@ -870,7 +870,7 @@ function fit_model(ms::Multistart, dm::DataModel, method::FittingMethod, args...
     # Checked before any start runs, not as "All N multistart runs failed" (#465).
     _check_fit_kwargs(
         dm, method, args,
-        Base.structdiff(kw_nt, NamedTuple{(:store_data_model, :pooled_init, :fit_options_pooled_init)})
+        Base.structdiff(kw_nt, NamedTuple{(:store_data_model, :pooled_init, :fit_options_pooled_init, :precision)})
     )
     _check_enzyme_param_times(dm, _base_method(method))
     constants = get(kw_nt, :constants, NamedTuple())

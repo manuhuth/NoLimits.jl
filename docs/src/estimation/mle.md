@@ -115,8 +115,25 @@ The following keyword arguments are accepted by `fit_model(dm, NoLimits.MLE(...)
 - `rng` - random number generator, used where stochastic initialization is needed.
 - `theta_0_untransformed` - custom starting values on the natural (untransformed) scale.
 - `store_data_model` - whether to store the `DataModel` in the result (default: `true`).
+- `precision` - `Float64` (default) or `Float32`; see [Float32 precision](#Float32-precision).
 
 The keyword `constants_re` does not apply to `MLE`, as this method does not involve random effects.
+
+## Float32 precision
+
+For models whose free parameters are mostly network weights, `precision = Float32` evaluates the objective and its gradient in single precision:
+
+```julia
+res = fit_model(dm, NoLimits.MLE(); precision=Float32)
+```
+
+`MLE` and `MAP` support it for models without random effects and without a `@DifferentialEquation` block, whose parameter blocks are `RealNumber`, `RealVector`, `NNParameters` (Lux, SimpleChains or `FFNNParameters`), `SoftTreeParameters` or `SplineParameters`. Other estimators, random effects, a differential equation, `DataModel` weights, dynamic covariates and other parameter blocks raise an `ArgumentError`.
+
+When the fit starts, `fit_model` builds a Float32 copy of the fixed effects (values, bounds, priors and network weights) and of the data (observations, array outcome cells, covariates and the time column); the `DataModel` passed in is not changed. The parameters, the ForwardDiff duals (`Dual{T, Float32, N}`), Enzyme reverse mode and the log-likelihood sum over all observations are then Float32. Priors are rebuilt in Float32 for univariate families, vectors and products of them, and `MvNormal`; a prior or a constant that would still evaluate in Float64 raises an error at the start of the fit, for example `Normal(μ, 0.1)` in `@formulas`, which is written `Normal(μ, 0.1f0)` instead. Unless `optim_kwargs` sets `g_abstol`, the gradient tolerance of Optim.jl optimizers is `sqrt(eps(Float32))` instead of `1e-8`.
+
+The result holds parameters and the objective in Float64, with the natural-scale values computed from the transformed estimate by the Float64 inverse transform, so summaries, uncertainty quantification, predictions and plots work as for a Float64 fit and run in Float64. [`get_raw`](@ref) returns the Float32 optimizer state.
+
+Float32 resolves the objective to about 7 significant digits. An optimizer that needs smaller differences in the objective stops earlier than in Float64, which matters for slowly converging network fits; refining a Float32 estimate in Float64 by passing it as `theta_0_untransformed` is one option.
 
 ## ODE Example
 

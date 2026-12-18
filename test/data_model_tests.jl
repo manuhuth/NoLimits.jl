@@ -2294,7 +2294,7 @@ end
             t = Covariate()
         end
         @formulas begin
-            y ~ MvNormal(collect(μ), σ^2 * LinearAlgebra.I(2))
+            y ~ MvNormal(collect(μ), [σ^2 0.5; 0.5 σ^2])
         end
     end
     mk(vals) = DataModel(
@@ -2310,15 +2310,19 @@ end
     θ = NoLimits.get_θ0_untransformed(NoLimits.get_fixed(model))
     @test isfinite(NoLimits.loglikelihood(dm, θ, [ComponentArray()]))
 
-    # A partially observed cell constructs fine (some outcomes, e.g. HMM emissions,
-    # define their own vector logpdf and decompose it component-wise); one that reaches
-    # a distribution with no such method (like this MvNormal) fails loudly at evaluation
-    # instead of silently returning a non-finite log-likelihood.
+    # A partially observed cell constructs fine (HMM emissions, products and isotropic or
+    # diagonal MvNormals use the observed components, #719); one that reaches a distribution
+    # without a marginal for it (this dense MvNormal) fails loudly at evaluation instead of
+    # silently returning a non-finite log-likelihood.
     dm_partial = mk(Vector{Union{Missing, Float64}}[[0.1, missing], [0.3, 0.4]])
     # Threaded (the default) wraps it in a Task/CompositeException; serial keeps it bare.
+    @test_throws "dense-covariance Gaussian" NoLimits.loglikelihood(
+        dm_partial, θ, [ComponentArray()]; serialization = NoLimits.EnsembleSerial()
+    )
     @test_throws ErrorException NoLimits.loglikelihood(
         dm_partial, θ, [ComponentArray()]; serialization = NoLimits.EnsembleSerial()
     )
+    @test_throws "dense-covariance Gaussian" fit_model(dm_partial, NoLimits.MLE())
     # A nested NaN is a non-finite observation just like a scalar NaN.
     @test_throws ErrorException mk(
         Vector{Union{Missing, Float64}}[[NaN, 0.2], [0.3, 0.4]]

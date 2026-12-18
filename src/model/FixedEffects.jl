@@ -226,13 +226,17 @@ end
     )
 end
 
+# Accumulator type of sums over terms of eltype `T`: Float32 for Float32 values and their
+# duals (#412), Float64 otherwise.
+_acc_real(::Type{T}) where {T} = ForwardDiff.valtype(T) === Float32 ? Float32 : Float64
+
 function logprior(priors::NamedTuple, θ::ComponentArray)
     # getproperty (a view), not θ[name] (which copies array-valued components) —
     # logpdf is evaluated on identical values either way, and this runs per
     # MAP/profile/wald objective evaluation. Typed zero keeps the accumulator
     # concrete under Dual-θ gradient sweeps. The names are unrolled as constants:
     # a runtime Symbol makes both lookups dynamic and boxes the accumulator.
-    total = zero(promote_type(eltype(θ), Float64))
+    total = zero(promote_type(eltype(θ), _acc_real(eltype(θ))))
     return _logprior_sum(total, priors, θ)
 end
 
@@ -425,7 +429,8 @@ function _model_fun_stack_ok(f, xs, w; rtol::Real = 1.0e-10)
     typeof(y) == typeof(ref) || return false
     return all(eachindex(ref)) do i
         a, b = y[i], ref[i]
-        size(a) == size(b) && LinearAlgebra.norm(a .- b) <= rtol * max(LinearAlgebra.norm(b), 1)
+        tol = eltype(b) === Float32 ? sqrt(eps(Float32)) : rtol   # Float32 fits (#412)
+        size(a) == size(b) && LinearAlgebra.norm(a .- b) <= tol * max(LinearAlgebra.norm(b), 1)
     end
 end
 
@@ -459,7 +464,7 @@ function _forward_or_argerror(transform, θu)
     end
 end
 
-function build_fixed_effects(params::NamedTuple)
+function build_fixed_effects(params::NamedTuple; scalar_type::Union{Nothing, Type} = nothing)
     names = Symbol[collect(keys(params))...]
 
     if isempty(names)
@@ -495,7 +500,7 @@ function build_fixed_effects(params::NamedTuple)
         se_flags[name] = p.calculate_se
     end
 
-    scalar_T = _infer_scalar_type(last.(value_pairs))
+    scalar_T = scalar_type === nothing ? _infer_scalar_type(last.(value_pairs)) : scalar_type
     for name in names
         p = getfield(params, name)
         _collect_model_fun!(p, model_fun_pairs, scalar_T)

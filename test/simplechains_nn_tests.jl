@@ -141,6 +141,18 @@ end
     dm_mle = DataModel(model_mle, df; primary_id = :ID, time_col = :t)
     res_mle = fit_model(dm_mle, NoLimits.MLE(optim_kwargs = (; iterations = 10)))
     @test isfinite(NoLimits.get_objective(res_mle))
+    # precision = Float32 (#412): SimpleChains weights and Dual{Float32} gradients
+    res32 = fit_model(dm_mle, NoLimits.MLE(optim_kwargs = (; iterations = 10)); precision = Float32)
+    @test eltype(NoLimits.get_raw(res32).minimizer) === Float32
+    @test isfinite(NoLimits.get_objective(res32))
+    dm32 = NoLimits._float32_data_model(dm_mle)
+    fe32 = NoLimits.get_fixed(NoLimits.get_model(dm32))
+    it32 = NoLimits.get_inverse_transform(fe32)
+    g32 = ForwardDiff.gradient(
+        v -> -NoLimits.loglikelihood(dm32, it32(v), ComponentArray(); serialization = NoLimits.EnsembleSerial()),
+        NoLimits.get_θ0_transformed(fe32)
+    )
+    @test eltype(g32) === Float32
     # AutoEnzyme cannot differentiate SimpleChains' kernels: refused at fit_model entry (#710).
     mle_enz = NoLimits._with_fields(
         NoLimits.MLE(), (; adtype = NoLimits.Optimization.AutoEnzyme())

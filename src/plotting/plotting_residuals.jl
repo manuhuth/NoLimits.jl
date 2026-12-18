@@ -100,18 +100,23 @@ const _ResidualCell = Union{
 
 # Observation / fitted values keep their multivariate shape until after metric dispatch.
 # Partially observed vectors keep their observed components rather than collapsing.
+# Array cells (e.g. images) are multivariate, flattened in column-major order (#719).
 @inline function _obs_value(v)
     ismissing(v) && return missing
-    if v isa AbstractVector
+    if v isa AbstractArray
         all(ismissing, v) && return missing
         return _narrow_components(
-            Union{Missing, Float64}[ismissing(x) ? missing : Float64(x) for x in v]
+            Union{Missing, Float64}[ismissing(x) ? missing : Float64(x) for x in vec(v)]
         )
     end
     return _to_float_or_missing(v)
 end
 
 _residual_error(msg) = error("get_residuals: " * msg)
+
+# Distributions over matrices or higher-rank arrays, scored on the flattened cell (#719).
+_array_variate(::Distribution{Distributions.ArrayLikeVariate{N}}) where {N} = N > 1
+_array_variate(_) = false
 
 # Component marginals of a multivariate outcome distribution, or `nothing` when they
 # are not available in closed form (component PIT/quantile is then refused).
@@ -196,6 +201,7 @@ function _mv_fitted(dist, fitted_stat)
     catch
         return missing
     end
+    _array_variate(dist) && v isa AbstractArray && (v = vec(v))
     v isa AbstractMatrix && _residual_error(
         "fitted_stat returned a $(size(v, 1))x$(size(v, 2)) matrix for a multivariate " *
             "outcome; matrix-valued statistics (e.g. `cov`) have no per-observation " *
@@ -213,7 +219,7 @@ function _mv_variances(dist)
     catch
         nothing
     end
-    v isa AbstractVector && return Float64[Float64(x) for x in v]
+    v isa AbstractArray && return Float64[Float64(x) for x in v]
     c = try
         cov(dist)
     catch
@@ -287,13 +293,18 @@ function _compute_mv_residual_metrics(
     end
 
     logscore = missing
-    # The joint score needs every component; a partial vector has no joint density.
-    if (:logscore in req) && !any(ismissing, y)
+    # A partial vector is scored on its observed components where the likelihood does so
+    # (#719); array-shaped products are scored the same way on the flattened cell.
+    if (:logscore in req)
         ls = try
-            yv = Float64[y...]
-            # Same scoring as the likelihood (e.g. a SklarDist with discrete margins).
-            v = _fast_logpdf(dist, yv)
-            -Float64(v === nothing ? logpdf(dist, yv) : v)
+            if any(ismissing, y) || _array_variate(dist)
+                -Float64(_masked_logpdf(dist, _MaskedCell(y), :logscore, 0))
+            else
+                yv = Float64[y...]
+                # Same scoring as the likelihood (e.g. a SklarDist with discrete margins).
+                v = _fast_logpdf(dist, yv)
+                -Float64(v === nothing ? logpdf(dist, yv) : v)
+            end
         catch
             missing
         end

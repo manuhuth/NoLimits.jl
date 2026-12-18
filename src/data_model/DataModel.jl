@@ -363,12 +363,35 @@ function _check_finite(col, name::Symbol, rows::AbstractVector{<:Integer})
 end
 
 # An observation is missing when it is `missing` or a container whose components all are.
-# Anything in between has no defined likelihood, so it is rejected at construction.
+# A partially observed array cell becomes a `_MaskedCell`: distributions that support it
+# score the observed elements, others refuse it at evaluation (see `_observed_dist`).
 @inline _obs_is_missing(y) = y === missing
 @inline function _obs_is_missing(y::AbstractArray)
     Missing <: eltype(y) || return false
     return all(ismissing, y)
 end
+
+# An array outcome cell with `missing` elements (#719), prepared once at construction:
+# concrete values (zero where missing), the observed linear indices and their values.
+# Indexing returns `missing` where unobserved, so generic consumers see the original cell.
+struct _MaskedCell{T, N, A <: AbstractArray{T, N}} <: AbstractArray{Union{Missing, T}, N}
+    vals::A
+    observed::BitArray{N}
+    idx::Vector{Int}
+    obsvals::Vector{T}
+end
+function _MaskedCell(y::AbstractArray)
+    S = nonmissingtype(eltype(y))
+    V = isconcretetype(S) ? S : Float64
+    observed = BitArray(!ismissing(v) for v in y)
+    vals = map(v -> ismissing(v) ? zero(V) : convert(V, v), y)
+    idx = findall(vec(observed))
+    return _MaskedCell(vals, observed, idx, vals[idx])
+end
+Base.size(c::_MaskedCell) = size(c.vals)
+Base.IndexStyle(::Type{<:_MaskedCell}) = IndexLinear()
+Base.@propagate_inbounds Base.getindex(c::_MaskedCell, i::Int) = c.observed[i] ? c.vals[i] : missing
+@inline _obs_is_missing(y::_MaskedCell) = isempty(y.idx)
 
 # Narrow a `Union{Missing,T}` cell to plain `T` only when it truly has no missing
 # component -- some outcomes (e.g. HMM emissions) define their own `logpdf` over a
@@ -1614,13 +1637,22 @@ function _validate_dynamic_covariates(covariates, df, rows, t, id_val)
     return nothing
 end
 
-function _build_obs(df, rows, obs_rows, obs_cols)
+function _build_obs(df, rows, obs_rows, obs_cols, masked = NamedTuple())
     pairs = Pair{Symbol, Any}[]
     for col in obs_cols
-        push!(pairs, col => _get_col(df, col)[obs_rows])
+        push!(pairs, col => (haskey(masked, col) ? masked[col] : _get_col(df, col))[obs_rows])
     end
     return NamedTuple(pairs)
 end
+
+# Outcome columns with a partially observed array cell. Every array cell of such a column
+# becomes a `_MaskedCell`, mapped over the whole column so all individuals share its type.
+_partial_cell(y) = false
+_partial_cell(y::AbstractArray) = Missing <: eltype(y) && any(ismissing, y) && !all(ismissing, y)
+_masked_obs_cols(df, obs_cols) = Tuple(c for c in obs_cols if hasproperty(df, c) && any(_partial_cell, _get_col(df, c)))
+_masked_obs(df, obs_cols) = NamedTuple(c => map(_mask_cell, _get_col(df, c)) for c in _masked_obs_cols(df, obs_cols))
+_mask_cell(y) = y
+_mask_cell(y::AbstractArray) = _MaskedCell(y)
 
 # `t0` is the individual's actual integration start (see the `tspan` construction in
 # `_data_model`): only events recorded exactly there are folded into u0 / the initial
@@ -2242,6 +2274,7 @@ function DataModel(
     off_max = isempty(time_offsets) ? 0.0 : maximum(time_offsets)
     tqueries = _formula_time_queries(model, state_names, signal_names, cov)
     keys_sorted, groups = _group_indices(df, primary_id)
+    masked_obs = _masked_obs(df, obs_cols)
     individuals = Vector{Individual}(undef, length(groups))
     obs_groups = Vector{Vector{Int}}(undef, length(groups))
 
@@ -2258,7 +2291,7 @@ function DataModel(
             obs_rows = rows[findall(==(0), evid)]
         end
         obs_groups[i] = obs_rows
-        obs = _build_obs(df, rows, obs_rows, obs_cols)
+        obs = _build_obs(df, rows, obs_rows, obs_cols, masked_obs)
         vary = _build_vary_cov(cov, df, rows, obs_rows, time_col, include_t)
         scored_outcomes === nothing ||
             (vary = merge(vary, NamedTuple{(_SCORED_KEY,)}((_scored_rows(obs, scored_outcomes),))))

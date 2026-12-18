@@ -1657,6 +1657,149 @@ end
         :(_outcome_dist(MixtureModel, c, w))
 end
 
+@testset "CategoricalLogits and CategoricalLogitsSequence (#717)" begin
+    sm(z) = exp.(z .- maximum(z)) ./ sum(exp.(z .- maximum(z)))
+    z = [0.3, -1.2, 2.0, 0.0, 700.0 - 699.5]
+    d, c = CategoricalLogits(z), Categorical(sm(z))
+    for k in 0:6
+        @test logpdf(d, k) ≈ logpdf(c, k) atol = 1.0e-12
+        @test logpdf(d, Float64(k)) ≈ logpdf(c, k) atol = 1.0e-12
+        @test cdf(d, k) ≈ cdf(c, k) atol = 1.0e-12
+    end
+    @test [quantile(d, q) for q in (0.05, 0.3, 0.7, 0.99)] == [quantile(c, q) for q in (0.05, 0.3, 0.7, 0.99)]
+    # shared logits normalise once in a product
+    @test logpdf(product_distribution(fill(d, 3)), [1, 3, 3]) ≈ logpdf(product_distribution(fill(c, 3)), [1, 3, 3]) atol = 1.0e-12
+    @test logpdf(d, 2.5) == -Inf
+    @test logpdf(CategoricalLogits([1000.0, 0.0]), 2) ≈ -1000.0 # stable at large logits
+    @test mode(d) == mode(c) && mean(d) ≈ mean(c) && var(d) ≈ var(c)
+    @test ncategories(d) == 5 && support(d) == 1:5 && probs(d) ≈ probs(c)
+    r1, r2 = MersenneTwister(3), MersenneTwister(3)
+    @test [rand(r1, d) for _ in 1:200] == [rand(r2, c) for _ in 1:200]
+    draws = rand(MersenneTwister(5), d, 20_000)
+    @test [count(==(k), draws) / 20_000 for k in 1:5] ≈ probs(c) atol = 0.015
+    @test (@inferred logpdf(d, 3)) isa Float64
+    @test (@inferred logpdf(CategoricalLogits(Float32.(z)), 3)) isa Float32
+    @test logpdf(CategoricalLogits(Float32.(z)), 9) === -Inf32
+    g = ForwardDiff.gradient(v -> logpdf(CategoricalLogits(v), 3), z)
+    @test g ≈ (1:5 .== 3) .- sm(z) atol = 1.0e-12
+    @test ForwardDiff.hessian(v -> logpdf(CategoricalLogits(v), 3), z) ≈
+        ForwardDiff.hessian(v -> log(sm(v)[3]), z) atol = 1.0e-10
+
+    Z = [z reverse(z) 0.1 .* z]
+    s = CategoricalLogitsSequence(Z)
+    pd = product_distribution([Categorical(sm(col)) for col in eachcol(Z)])
+    @test length(s) == 3 && ncategories(s) == 5
+    for ids in ([1, 5, 3], [2.0, 2.0, 4.0])
+        @test logpdf(s, ids) ≈ logpdf(pd, ids) atol = 1.0e-12
+    end
+    @test logpdf(s, [1, 6, 3]) == -Inf
+    @test_throws DimensionMismatch logpdf(s, [1, 2])
+    @test (@inferred logpdf(CategoricalLogitsSequence(Float32.(Z)), [1, 2, 3])) isa Float32
+    @test mean(s) ≈ mean(pd) && var(s) ≈ var(pd) && mode(s) == [mode(Categorical(sm(col))) for col in eachcol(Z)]
+    @test rand(MersenneTwister(4), s) isa Vector{Int}
+    @test rand(MersenneTwister(4), s) == [rand(MersenneTwister(4), pd)...]
+    gs = ForwardDiff.gradient(v -> logpdf(CategoricalLogitsSequence(reshape(v, 5, 3)), [1, 5, 3]), vec(Z))
+    @test gs ≈ ForwardDiff.gradient(v -> logpdf(product_distribution([Categorical(sm(col)) for col in eachcol(reshape(v, 5, 3))]), [1, 5, 3]), vec(Z)) atol = 1.0e-12
+    @test NoLimits._dist_marginals(s)[2] isa CategoricalLogits
+
+    # Same Laplace fit as the softmax `Categorical` formulation; post-fit tools work for both forms.
+    df0 = DataFrame(ID = repeat(1:12, inner = 4), t = repeat(1.0:4.0, 12))
+    df0.y = ones(Int, nrow(df0))
+    df0.s = [[1, 1] for _ in 1:nrow(df0)]
+    m_logits = @Model begin
+        @fixedEffects begin
+            a = RealVector([0.2, -0.1])
+            ω = RealNumber(0.5; scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @randomEffects begin
+            η = RandomEffect(Normal(0.0, ω); column = :ID)
+        end
+        @formulas begin
+            y ~ CategoricalLogits([a[1] + η, a[2] * t, 0.0])
+            s ~ CategoricalLogitsSequence(hcat([a[1] + η, a[2] * t, 0.0], [a[2], 0.0, η]))
+        end
+    end
+    m_cat = @Model begin
+        @fixedEffects begin
+            a = RealVector([0.2, -0.1])
+            ω = RealNumber(0.5; scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @randomEffects begin
+            η = RandomEffect(Normal(0.0, ω); column = :ID)
+        end
+        @formulas begin
+            y ~ Categorical(exp.([a[1] + η, a[2] * t, 0.0]) ./ sum(exp.([a[1] + η, a[2] * t, 0.0])))
+            s ~ product_distribution([Categorical(exp.([a[1] + η, a[2] * t, 0.0]) ./ sum(exp.([a[1] + η, a[2] * t, 0.0]))), Categorical(exp.([a[2], 0.0, η]) ./ sum(exp.([a[2], 0.0, η])))])
+        end
+    end
+    sim = simulate_data(
+        DataModel(m_logits, df0; primary_id = :ID, time_col = :t);
+        rng = MersenneTwister(1), theta_untransformed = ComponentArray(a = [1.0, -0.5], ω = 1.2)
+    )
+    @test all(in(1:3), sim.y)
+    @test all(v -> length(v) == 2 && all(in(1:3), v), sim.s)
+    dm_l = DataModel(m_logits, sim; primary_id = :ID, time_col = :t)
+    dm_c = DataModel(m_cat, sim; primary_id = :ID, time_col = :t)
+    θ0 = NoLimits.get_params(dm_l; scale = :untransformed)
+    o_l = NoLimits.objective_and_gradient(NoLimits.Laplace(), dm_l, θ0)
+    o_c = NoLimits.objective_and_gradient(NoLimits.Laplace(), dm_c, θ0)
+    @test o_l[1] ≈ o_c[1] rtol = 1.0e-10
+    @test collect(o_l[2]) ≈ collect(o_c[2]) rtol = 1.0e-8
+    r_l = fit_model(dm_l, NoLimits.Laplace())
+    r_c = fit_model(dm_c, NoLimits.Laplace())
+    @test NoLimits.get_objective(r_l) ≈ NoLimits.get_objective(r_c) rtol = 1.0e-6
+    @test collect(NoLimits.get_params(r_l; scale = :untransformed)) ≈
+        collect(NoLimits.get_params(r_c; scale = :untransformed)) rtol = 1.0e-3
+    # each call re-solves the EB modes to the inner tolerance, so the values agree to about 1e-10
+    @test NoLimits.get_loglikelihood(r_l) ≈ NoLimits.get_loglikelihood(dm_c, r_l) rtol = 1.0e-8
+    kw = (; residuals = [:pit, :raw, :pearson, :logscore], randomize_discrete = false)
+    rd_l = get_residuals(r_l; kw...)
+    rd_c = get_residuals(r_l; dm = dm_c, kw...)
+    @test all(!ismissing, rd_l.res_raw) && all(!ismissing, rd_l.logscore)
+    for col in (:pit, :res_raw, :res_pearson, :logscore)
+        # each call re-solves the empirical Bayes modes to the inner tolerance
+        @test all(isapprox.(rd_l[!, col], rd_c[!, col]; atol = 1.0e-7))
+    end
+    @test_throws "does not support outcome distribution" fit_model(dm_l, NoLimits.FOCEI())
+
+    # Padded token sequences (#719): only the observed positions are scored.
+    sim_m = copy(sim)
+    sim_m.s = [Union{Missing, Int}[k % 3 == 1 ? missing : v[1], k % 3 == 2 ? missing : v[2]] for (k, v) in enumerate(sim.s)]
+    dm_m = DataModel(m_logits, sim_m; primary_id = :ID, time_col = :t)
+    ηs = [ComponentArray(η = 0.1 * k - 0.6) for k in 1:12]
+    lsm(z) = z .- log(sum(exp.(z)))
+    function hand(a)
+        return sum(eachrow(sim_m)) do r
+            η = ηs[r.ID].η
+            c1, c2 = [a[1] + η, a[2] * r.t, 0.0], [a[2], 0.0, η]
+            l = lsm(c1)[r.y]
+            for (j, c) in enumerate((c1, c2))
+                ismissing(r.s[j]) || (l += lsm(c)[r.s[j]])
+            end
+            l
+        end
+    end
+    llm(a) = NoLimits.loglikelihood(dm_m, ComponentArray(vcat(a, θ0.ω), getaxes(θ0)), ηs; serialization = NoLimits.EnsembleSerial())
+    @test llm(collect(θ0.a)) ≈ hand(θ0.a) rtol = 1.0e-12
+    @test ForwardDiff.gradient(llm, collect(θ0.a)) ≈ ForwardDiff.gradient(hand, collect(θ0.a)) rtol = 1.0e-10
+    @test NoLimits.loglikelihood(DataModel(m_cat, sim_m; primary_id = :ID, time_col = :t), θ0, ηs) ≈ llm(collect(θ0.a)) rtol = 1.0e-12
+    @test nrow(simulate_data(dm_m; rng = MersenneTwister(2))) == nrow(sim_m)
+    rd_m = get_residuals(r_l; dm = dm_m, kw...)
+    @test count(!ismissing, rd_m.logscore) > 0
+    @test_throws "does not support outcome distribution" fit_model(dm_m, NoLimits.FOCEI())
+    # shared logits through the product branch
+    pz, cell = product_distribution(fill(CategoricalLogits(z), 3)), NoLimits._MaskedCell(Union{Missing, Int}[2, missing, 4])
+    @test NoLimits._masked_logpdf(pz, cell, :s, 1) ≈ lsm(z)[2] + lsm(z)[4] rtol = 1.0e-12
+    @test ForwardDiff.gradient(v -> NoLimits._masked_logpdf(product_distribution(fill(CategoricalLogits(v), 3)), cell, :s, 1), z) ≈
+        ForwardDiff.gradient(v -> lsm(v)[2] + lsm(v)[4], z) rtol = 1.0e-10
+end
+
 # A dispatch-visible ensemble type: `_ensemble_nthreads` is the one place the
 # `serialization` object is dispatched on, so a spy can record that the exact object
 # passed by the caller reached the cache builder (#244).
@@ -2020,6 +2163,8 @@ end
     for M in (NL.Laplace(), NL.FOCEI(), NL.SAEM())
         @test_throws "does not support discrete random-effect" fit_model(dm_pois, M)
     end
+    # the RE type symbol of a `RandomEffect(CategoricalLogits(...))` is in the rejected list (#717)
+    @test all(in(NL._DISCRETE_RE_TYPES), NL._dist_type_symbol.([:(CategoricalLogits(z)), :(NoLimits.CategoricalLogitsSequence(Z))]))
 
     # Unsupported fit_model keywords are named up front, not a raw MethodError (#465).
     @test_throws r"unsupported keyword .optim_kwargs. for Laplace.*constructor" fit_model(
@@ -2199,4 +2344,181 @@ end
     @test !NoLimits._ebe_grad_exceeds(abs.(NoLimits._ebe_grad_scaled([10.0, 0.0], H)), 1.0e-8)
     @test NoLimits._ebe_grad_exceeds(abs.(NoLimits._ebe_grad_scaled([0.0, 1.0e-5], H)), 1.0e-8)
     @test NoLimits._ebe_grad_scaled([10.0, 0.0], nothing) == [10.0, 0.0]
+end
+
+@testset "image outcomes: element-wise missing and array cells (#719)" begin
+    NL = NoLimits
+    dec = Chain(Dense(3 => 6, tanh), Dense(6 => 16))
+    model = @Model begin
+        @fixedEffects begin
+            σ = RealNumber(0.5; scale = :log)
+            Ω = RealDiagonalMatrix([1.0, 1.0])
+            ζ = NNParameters(dec; function_name = :D, calculate_se = false, seed = 1)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @randomEffects begin
+            z = RandomEffect(MvNormal(zeros(2), LinearAlgebra.Diagonal(Ω)); column = :ID)
+        end
+        @formulas begin
+            img ~ MvNormal(D(vcat(z, t), ζ), σ^2 * I)
+        end
+    end
+    rng = Random.Xoshiro(719)
+    ns, nper = 6, 3
+    pattern = sin.(range(0, 3; length = 16))
+    df = DataFrame(ID = repeat(1:ns, inner = nper), t = repeat(1.0:nper, ns))
+    df.img = [pattern .* (1 + 0.3 * randn(rng)) .+ 0.2 .* randn(rng, 16) for _ in 1:nrow(df)]
+    hide = [2, 7, 11]                                   # 3 of 16 elements in rows 1, 5, 9, 14
+    dfm = copy(df)
+    dfm.img = [Union{Missing, Float64}[v...] for v in df.img]
+    for r in (1, 5, 9, 14)
+        dfm.img[r][hide] .= missing
+    end
+    dfm.img[16] = fill(missing, 16)                       # a fully missing cell stays skipped
+    dfm.img = Vector{Union{Missing, Vector{Union{Missing, Float64}}}}(dfm.img)
+    dfm.img[12] = missing                                 # and so does a scalar `missing`
+    dm = DataModel(model, df; primary_id = :ID, time_col = :t)
+    dmm = DataModel(model, dfm; primary_id = :ID, time_col = :t)
+    # fully observed data are not converted; the masked column holds one concrete cell type
+    @test NL._masked_obs_cols(df, [:img]) == ()
+    @test get_obs(get_series(get_individuals(dm)[1])).img isa Vector{Vector{Float64}}
+    cells = get_obs(get_series(get_individuals(dmm)[1])).img
+    @test cells[1] isa NL._MaskedCell
+    @test all(i -> typeof(get_obs(get_series(get_individuals(dmm)[i])).img) == typeof(cells), 1:ns)
+    @test isequal(collect(cells[1]), dfm.img[1])
+
+    θ = get_θ0_untransformed(model.fixed.fixed)
+    ηs = [ComponentArray((z = 0.3 .* randn(rng, 2),)) for _ in 1:ns]
+    # masked log-likelihood = hand sum of the observed elements' Normal log-densities
+    hand = 0.0
+    for i in 1:ns
+        ds = NL.obs_distributions(dm, i, θ, ηs[i])
+        for (k, r) in enumerate(((i - 1) * nper + 1):(i * nper))
+            d = ds[k].img
+            μ, s = mean(d), sqrt(d.Σ.value)
+            for e in 1:16
+                ismissing(dfm.img[r]) || ismissing(dfm.img[r][e]) || (hand += logpdf(Normal(μ[e], s), dfm.img[r][e]))
+            end
+        end
+    end
+    llm = loglikelihood(dmm, θ, ηs)
+    @test llm ≈ hand rtol = 1.0e-12
+    @test loglikelihood(dm, θ, ηs) > llm || loglikelihood(dm, θ, ηs) < llm   # differs from full data
+    # ForwardDiff gradient through the masked cells, against finite differences
+    f(x) = loglikelihood(dmm, ComponentArray(x, getaxes(θ)), ηs)
+    g = ForwardDiff.gradient(f, collect(θ))
+    gfd = FiniteDifferences.grad(FiniteDifferences.central_fdm(5, 1), f, collect(θ))[1]
+    @test g ≈ gfd rtol = 1.0e-6
+    # threaded and serial evaluation agree bitwise
+    @test loglikelihood(dmm, θ, ηs; serialization = EnsembleSerial()) ==
+        loglikelihood(dmm, θ, ηs; serialization = EnsembleThreads(), cache = build_ll_cache(dmm; nthreads = Threads.maxthreadid()))
+
+    # a 4x4 matrix cell equals the flattened vector, observed or masked
+    df4 = copy(df)
+    df4.img = [reshape(v, 4, 4) for v in df.img]
+    dfm4 = copy(dfm)
+    dfm4.img = [ismissing(v) ? missing : reshape(v, 4, 4) for v in dfm.img]
+    @test loglikelihood(DataModel(model, df4; primary_id = :ID, time_col = :t), θ, ηs) == loglikelihood(dm, θ, ηs)
+    dmm4 = DataModel(model, dfm4; primary_id = :ID, time_col = :t)
+    @test loglikelihood(dmm4, θ, ηs) == llm
+
+    # products of univariate outcomes and the dense-covariance refusal, element by element
+    y = Union{Missing, Float64}[1.0, missing, 0.0, 1.0]
+    p = [0.2, 0.5, 0.7, 0.9]
+    cell = NL._MaskedCell(y)
+    bern(q) = NL._masked_logpdf(product_distribution(Bernoulli.(q)), cell, :y, 1)
+    @test NL._masked_logpdf(product_distribution(Normal(), Bernoulli(0.3), Normal(), Bernoulli(0.6)), cell, :y, 1) ≈
+        logpdf(Normal(), 1.0) + logpdf(Normal(), 0.0) + log(0.6)
+    @test bern(p) ≈ log(0.2) + log(0.3) + log(0.9)
+    @test ForwardDiff.gradient(bern, p) ≈ [1 / 0.2, 0.0, -1 / 0.3, 1 / 0.9]
+    @test NL._masked_logpdf(product_distribution(Normal.(zeros(2, 2), 1.0)), NL._MaskedCell(reshape(y, 2, 2)), :y, 1) ≈
+        sum(logpdf.(Normal(), [1.0, 0.0, 1.0]))
+    dense = MvNormal(zeros(4), [2.0 0.5 0 0; 0.5 2.0 0 0; 0 0 1 0; 0 0 0 1])
+    @test_throws "dense-covariance Gaussian" NL._masked_logpdf(dense, cell, :y, 1)
+    @test isfinite(NL._masked_logpdf(dense, NL._MaskedCell(Union{Missing, Float64}[1.0, 0, 0, 1]), :y, 1))
+
+    # SAEM: σ of `MvNormal(μ, σ^2 * I)` is a closed-form target, and the update maximises the
+    # weighted Gaussian log-likelihood over the observed elements (Lean:
+    # SaemVectorScale.wmse_maximises): σ² = Σᵢ wᵢ Σ_{k observed} rᵢₖ² / Σᵢ wᵢ |Oᵢ|.
+    @test NL._saem_autodetect_gaussian_re(dmm, NL.get_names(model.fixed.fixed)).resid_var_param == :σ
+    for ex in (:σ, :(σ^2 * I), :(I * σ^2), :(abs2(σ) * I), :(σ^2 * LinearAlgebra.I))
+        @test NL._saem_iso_sd_symbol(ex) === :σ
+    end
+    @test NL._saem_iso_sd_symbol(:(σ^3 * I)) === nothing
+    @test NL._saem_iso_sd_symbol(:(σ * I)) === nothing
+    @test NL._saem_check_outcome_targets(dmm, :σ) == (:σ, Symbol[])
+    cfg = NL._saem_resolve_closed_form_config(dmm, NL.SAEM().saem)
+    @test cfg.resid_var_param == :σ
+    @test !(:σ in NL._saem_numeric_mstep_names(cfg.re_cov_params, cfg.re_mean_params, cfg.resid_var_param, cfg.hmm_emission_params, false, NL.get_names(model.fixed.fixed)))
+    w = [0.5, 2.0, 1.0]
+    rows = [(cells[1], 1), (cells[2], 2), (get_obs(get_series(get_individuals(dmm)[2])).img[2], 3)]
+    dists = [MvNormal(randn(rng, 16), 0.7^2 * I) for _ in 1:3]
+    st = nothing
+    for ((c, j), d) in zip(rows, dists)
+        s = NL._saem_push_mvnormal_stat(nothing, d, c, Float64)
+        s = (family = s.family, s1 = w[j] * s.s1, s2 = w[j] * s.s2, ss = w[j] * s.ss, n = w[j] * s.n)
+        st = st === nothing ? s : NL._saem_merge_outcome_stats(st, s)
+    end
+    upd = Pair{Symbol, Any}[]
+    NL._saem_outcome_update_from_stat!(upd, θ, :σ, st, :img)
+    s2_hat = only(upd).second^2
+    Lw(v) = sum(w[j] * sum(logpdf(Normal(mean(d)[k], sqrt(v)), c[k]) for k in c.idx) for ((c, j), d) in zip(rows, dists))
+    @test st.n ≈ 0.5 * 13 + 2.0 * 16 + 1.0 * 13
+    @test FiniteDifferences.central_fdm(5, 1)(Lw, s2_hat) ≈ 0 atol = 1.0e-8
+    @test Lw(s2_hat) > max(Lw(0.99 * s2_hat), Lw(1.01 * s2_hat))
+
+    # Laplace, SAEM and VEM fit the masked model
+    for M in (
+            NL.Laplace(; optim_kwargs = (; maxiters = 3)),
+            NL.SAEM(; maxiters = 8, progress = false),
+            NL.VEM(; optim_kwargs = (; maxiters = 3)),
+        )
+        r = fit_model(dmm, M; rng = Random.Xoshiro(1))
+        @test isfinite(get_objective(r))
+        @test isfinite(get_loglikelihood(r))
+    end
+    # residuals: masked elements have missing raw residuals, logscore over the observed ones
+    r = fit_model(dmm, NL.Laplace(; optim_kwargs = (; maxiters = 2)))
+    res = get_residuals(r; residuals = [:raw, :logscore])
+    @test all(ismissing, res.res_raw[1][hide]) && !any(ismissing, res.res_raw[1][setdiff(1:16, hide)])
+    @test all(isfinite, skipmissing(res.logscore))
+    r4 = get_residuals(fit_model(dmm4, NL.Laplace(; optim_kwargs = (; maxiters = 2))); residuals = [:raw, :logscore])
+    @test length(r4.res_raw[1]) == 16 && all(ismissing, r4.res_raw[1][hide])
+    @test all(isfinite, skipmissing(r4.logscore))
+    # simulation keeps masked elements missing and the cell shape
+    sim = simulate_data(dmm4; rng = Random.Xoshiro(2))
+    @test size(sim.img[1]) == (4, 4) && isequal(ismissing.(sim.img[1]), ismissing.(dfm4.img[1]))
+
+    # precision = Float32 (#412) with CategoricalLogits on Lux logits and vector cells, also
+    # with missing elements: the likelihood evaluates in Float32
+    m32 = @Model begin
+        @fixedEffects begin
+            a = RealNumber(0.5)
+            σ = RealNumber(0.3; scale = :log)
+            ζ = NNParameters(Chain(Dense(1 => 3, tanh), Dense(3 => 3)); function_name = :L3, calculate_se = false, seed = 1)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @formulas begin
+            y ~ CategoricalLogits(L3([t], ζ))
+            v ~ MvNormal([a, a * t, 1.0f0], σ^2 * I)
+        end
+    end
+    d32 = DataFrame(ID = repeat(1:5, inner = 2), t = repeat([0.0, 1.0], 5), y = [1 + k % 3 for k in 1:10])
+    d32.v = [[0.4 + 0.1 * k, 0.5, 1.1] for k in 1:10]
+    d32m = copy(d32)
+    d32m.v = [Union{Missing, Float64}[0.4 + 0.1 * k, isodd(k) ? missing : 0.5, 1.1] for k in 1:10]
+    for d in (d32, d32m)
+        dm = DataModel(m32, d; primary_id = :ID, time_col = :t)
+        dm32 = NL._float32_data_model(dm)
+        θ = NL.get_params(dm; scale = :untransformed)
+        ll32 = NL.loglikelihood(dm32, ComponentArray(Float32.(collect(θ)), getaxes(θ)), ComponentArray(); serialization = NL.EnsembleSerial())
+        @test ll32 isa Float32
+        @test ll32 ≈ NL.loglikelihood(dm, θ, ComponentArray(); serialization = NL.EnsembleSerial()) rtol = 1.0e-5
+    end
+    r32 = fit_model(DataModel(m32, d32m; primary_id = :ID, time_col = :t), NL.MLE(; optim_kwargs = (; maxiters = 20)); precision = Float32)
+    @test eltype(NL.get_raw(r32).minimizer) === Float32 && isfinite(NL.get_objective(r32))
 end

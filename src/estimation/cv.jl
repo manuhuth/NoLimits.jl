@@ -433,9 +433,9 @@ function __eval_individual_obs(
                 _obs_is_missing(y_raw) && continue
                 # `-Inf` is a valid score (the model rules the held-out value out); only
                 # a failed evaluation may become `NaN`, which aggregation drops (#249).
-                yv = _narrow_if_observed(y_raw)
+                yv = _obs_shape(dist, _narrow_if_observed(y_raw))
                 lp = try
-                    v = _fast_logpdf(dist, yv)
+                    v = y_raw isa _MaskedCell ? _masked_logpdf(dist, y_raw, col, i) : _fast_logpdf(dist, yv)
                     v === nothing && (v = logpdf(dist, yv))
                     Float64(v)
                 catch e

@@ -307,6 +307,18 @@ end
     end
 end
 
+@testset "Enzyme smoke: CategoricalLogits and CategoricalLogitsSequence logpdf (fwd + rev) (#717)" begin
+    z = [0.3, -1.2, 2.0, 0.0, 0.5, 1.1, -0.4, 0.9, 0.2, -2.0]
+    f1(v) = logpdf(CategoricalLogits(v), 3)
+    f2(v) = logpdf(CategoricalLogitsSequence(reshape(v, 5, 2)), [1, 5])
+    f3(v) = logpdf(product_distribution(fill(CategoricalLogits(v), 3)), [2, 2, 4])
+    for (f, x) in ((f1, z), (f2, z), (f3, z[1:5]))
+        g = ForwardDiff.gradient(f, x)
+        @test Enzyme.gradient(set_runtime_activity(Enzyme.Reverse), f, x)[1] ≈ g rtol = 1.0e-12
+        @test collect(Enzyme.gradient(set_runtime_activity(Enzyme.Forward), f, x)[1]) ≈ g rtol = 1.0e-12
+    end
+end
+
 @testset "Enzyme smoke: CT-HMM loglik at extreme rates (fwd + rev)" begin
     # Past max exit rate × Δt = 200 the propagation takes the stationary shortcut (gated
     # by a primal eigvals, inactive for Enzyme) or Padé scaling and squaring (plain-loop
@@ -891,4 +903,40 @@ _nl709_count(x) = (Threads.atomic_add!(_NL709_CALLS, 1); x)
         NoLimits.Laplace(; adtype = ae), dm2, θ2
     )
     @test collect(g1) == collect(g0)
+end
+
+@testset "Enzyme smoke: MLE and MAP with precision = Float32 (rev) (#412)" begin
+    m = @Model begin
+        @fixedEffects begin
+            ζ = NNParameters(
+                Chain(Dense(2 => 4, tanh), Dense(4 => 1)); function_name = :NNF,
+                prior = fill(Normal(0.0, 2.0), 17)
+            )
+            σ = RealNumber(0.3; scale = :log, prior = LogNormal(-1.0, 1.0))
+        end
+        @covariates begin
+            t = Covariate()
+            x = Covariate()
+        end
+        @formulas begin
+            y ~ Normal(NNF([t, x], ζ)[1], σ)
+        end
+    end
+    df = DataFrame(ID = repeat(1:6, inner = 4), t = repeat([0.0, 0.5, 1.0, 1.5], 6), x = [sin(0.7 * i) for i in 1:24])
+    df.y = tanh.(df.t .- df.x) .+ 0.05 .* cos.(1:24)
+    dm = DataModel(m, df; primary_id = :ID, time_col = :t)
+    # this model fails Enzyme type analysis without strict aliasing, in Float64 as well
+    Enzyme.API.strictAliasing!(true)
+    try
+        for method in (NoLimits.MLE, NoLimits.MAP)
+            fit(adt) = fit_model(dm, method(; adtype = adt, optim_kwargs = (; maxiters = 5)); precision = Float32)
+            r = fit(NoLimits.Optimization.AutoEnzyme())
+            r_fd = fit(NoLimits.Optimization.AutoForwardDiff())
+            @test eltype(NoLimits.get_raw(r).minimizer) === Float32
+            @test collect(NoLimits.get_raw(r).minimizer) ≈ collect(NoLimits.get_raw(r_fd).minimizer) rtol = 1.0e-3
+            @test isfinite(get_objective(r))
+        end
+    finally
+        Enzyme.API.strictAliasing!(false)
+    end
 end
