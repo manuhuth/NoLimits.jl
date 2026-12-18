@@ -40,15 +40,18 @@ Distributions.probs(d::CategoricalLogits) = softmax(d.logits)
 
 # log softmax(z)_k = z_k - log Σ_j exp(z_j), the standard log-softmax identity
 # (Goodfellow, Bengio and Courville 2016, Deep Learning, Sec. 6.2.2.3).
-Distributions.logpdf(d::CategoricalLogits, k::Real) =
+# Concrete number types, not `Real`: `Real` would be ambiguous with Symbolics' methods for `Num`.
+const _CLNumber = Union{Integer, AbstractFloat}
+
+Distributions.logpdf(d::CategoricalLogits, k::_CLNumber) =
     insupport(d, k) ? d.logits[Int(k)] - d.lse : oftype(d.lse, -Inf)
 
-function Distributions.cdf(d::CategoricalLogits, x::Real)
+function Distributions.cdf(d::CategoricalLogits, x::_CLNumber)
     p = probs(d)
     return sum(view(p, 1:clamp(floor(Int, x), 0, length(p))); init = zero(eltype(p)))
 end
 
-Distributions.quantile(d::CategoricalLogits, q::Real) =
+Distributions.quantile(d::CategoricalLogits, q::_CLNumber) =
     something(findfirst(>=(q), cumsum(probs(d))), length(d.logits))
 
 Distributions.mode(d::CategoricalLogits) = argmax(d.logits)
