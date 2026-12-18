@@ -6253,13 +6253,22 @@ end
 # Samples grouped by identical (`===`) function and weights and equal input type and size;
 # only `===` weights share a call, so no derivative is attributed to another weight array.
 function _xstack_groups(fs, ws, xs, owner)
-    idx = IdDict{Any, Int}()
+    keys = Tuple{Any, Any, Any, Any}[]
     groups = Vector{Int}[]
+    g, last = 0, 0
     for s in eachindex(xs)
-        o = owner[s]
-        key = (fs[o], ws[o], typeof(xs[s]), size(xs[s]))
-        g = get!(idx, key, length(groups) + 1)
-        g > length(groups) && push!(groups, Int[])
+        o, x = owner[s], xs[s]
+        # (f, w) is compared once per individual, the rows of one individual mostly share a group
+        if o != last || !(keys[g][3] === typeof(x) && keys[g][4] == size(x))
+            f, w = fs[o], ws[o]
+            g = something(findfirst(k -> k[1] === f && k[2] === w && k[3] === typeof(x) && k[4] == size(x), keys), 0)
+            if g == 0
+                push!(keys, (f, w, typeof(x), size(x)))
+                push!(groups, Int[])
+                g = length(groups)
+            end
+            last = o
+        end
         push!(groups[g], s)
     end
     return groups
@@ -6310,6 +6319,97 @@ function _xstack_same(a, b; rtol::Real = 1.0e-10)
         tol = eltype(y) === Float32 ? sqrt(eps(Float32)) : rtol
         size(x) == size(y) && LinearAlgebra.norm(x .- y) <= tol * max(LinearAlgebra.norm(y), 1)
     end
+end
+
+# Chain-rule split of the Laplace gradient (#406). With y_k the table values of batch k
+# (`_xpack_batch`), L(θ) = Σ_k L_k(θ, y_k(θ)) gives
+#   dL/dθ = Σ_k ∂L_k/∂θ|_y + Σ_k J_{y_k}(θ)ᵀ ∂L_k/∂y_k.
+# The batch passes differentiate in y_k instead of the network weights (`_xsplit_w`), the
+# second sum is one gradient of the stacked table (`_xsplit_vjp!`).
+# Kill switch of the split, for tests comparing it against the unsplit gradient.
+const _XSPLIT = Ref(true)
+_xlen(::Real) = 1
+_xlen(x::AbstractArray{<:Real}) = length(x)
+_xlen(x::Union{Tuple, NamedTuple, AbstractArray}) = sum(_xlen, x; init = 0)
+_xlen(::Nothing) = 0
+_xpack!(out, i, x::Real) = (out[i + 1] = x; i + 1)
+_xpack!(out, i, x::AbstractArray{<:Real}) = (copyto!(out, i + 1, x, firstindex(x), length(x)); i + length(x))
+_xpack!(out, i, ::Nothing) = i
+function _xpack!(out, i, x::Union{Tuple, NamedTuple, AbstractArray})
+    for v in x
+        i = _xpack!(out, i, v)
+    end
+    return i
+end
+_xunpack(::Real, y, i) = (y[i + 1], i + 1)
+_xunpack(x::AbstractArray{<:Real}, y, i) = (reshape(y[(i + 1):(i + length(x))], size(x)), i + length(x))
+_xunpack(::Nothing, y, i) = (nothing, i)
+function _xunpack(x::Union{Tuple, NamedTuple, AbstractArray}, y, i)
+    vals = Any[]
+    for v in x
+        u, i = _xunpack(v, y, i)
+        push!(vals, u)
+    end
+    x isa NamedTuple && return NamedTuple{keys(x)}(Tuple(vals)), i
+    x isa Tuple && return Tuple(vals), i
+    return map(identity, vals), i
+end
+
+_xbatch_rf(tab, inds) = [tab.rf[tab.pos[i]] for i in inds]
+function _xpack_batch(tab, inds)
+    rfs = _xbatch_rf(tab, inds)
+    out = Vector{tab.T}(undef, _xlen(rfs))
+    _xpack!(out, 0, rfs)
+    return out
+end
+# The table of `inds` with values `y` (eltype of `y`), `@randomEffects` sites recomputed.
+function _xunpack_tab(tab, inds, y)
+    rfs, _ = _xunpack(_xbatch_rf(tab, inds), y, 0)
+    pos = zeros(Int, length(tab.pos))
+    pos[inds] .= eachindex(inds)
+    return (; T = eltype(y), pos, rf = rfs, re = nothing)
+end
+
+# Positions in θ of network weights read only through table sites: in `@formulas` only as
+# the weight argument of sites (`wcover`), not in `@randomEffects`, and no DE blocks.
+function _xsplit_w(dm::DataModel, θ::ComponentArray)
+    model = get_model(dm)
+    rb = model.formulas.rowbatch
+    (rb === nothing || isempty(rb.wcover)) && return Int[]
+    de = model.de
+    (de.de === nothing && de.prede === nothing && de.initial === nothing) || return Int[]
+    re_syms = Set{Symbol}()
+    for (_, s) in Base.pairs(get_re_syms(get_random(model)))
+        union!(re_syms, s)
+    end
+    m = ComponentArray(zeros(length(θ)), getaxes(θ))
+    for n in rb.wcover
+        (n in re_syms || !hasproperty(m, n)) && continue
+        v = getproperty(m, n)
+        v isa AbstractArray ? (v .= 1) : setproperty!(m, n, 1.0)
+    end
+    return findall(!iszero, collect(m))
+end
+
+# grad += Σ_k w_k J_{y_k}(θ)ᵀ ȳ_k over the batches `bis` with a split (`sink[k]` nonempty):
+# one ForwardDiff gradient of the stacked table.
+function _xsplit_vjp!(grad, dm::DataModel, batch_infos, θ, cache, sink, bis)
+    ks = [bi for bi in bis if !isempty(sink[bi])]
+    isempty(ks) && return grad
+    inds = reduce(vcat, [get_inds(batch_infos[bi]) for bi in ks])
+    c = cache isa AbstractVector ? first(cache) : cache
+    fixed = get_fixed(get_model(dm))
+    f = θv -> begin
+        tab = __refree_table(get_model(dm).formulas.rowbatch, _re_sites(get_model(dm)), dm, _symmetrize_psd_params(θv, fixed), inds, c)
+        s = zero(eltype(θv))
+        for bi in ks
+            ib = get_inds(batch_infos[bi])
+            s += _batch_weight(dm, ib) * LinearAlgebra.dot(sink[bi], _xpack_batch(tab, ib))
+        end
+        s
+    end
+    grad .+= ForwardDiff.gradient(f, θ)
+    return grad
 end
 
 @inline _row_ctx(ctx, ::Nothing, i) = ctx

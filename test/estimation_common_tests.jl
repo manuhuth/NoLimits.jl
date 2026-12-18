@@ -244,7 +244,8 @@ const _XSTACK_CALLS = Ref(0)
         return r
     end
     r_on, r_off = fit(true), fit(false)
-    @test isapprox(get_objective(r_on), get_objective(r_off); rtol = 1.0e-9)
+    # the split gradient (κ) differs from the unsplit one in the last digits
+    @test isapprox(get_objective(r_on), get_objective(r_off); rtol = 1.0e-7)
     @test isapprox(collect(get_params(r_on; scale = :transformed)), collect(get_params(r_off; scale = :transformed)); rtol = 1.0e-7)
 
     # Across individuals: one stacked call per (site, f, w) group for all individuals,
@@ -328,6 +329,80 @@ end
     r0 = fit_model(dm, NoLimits.MLE(; optim_kwargs = (maxiters = 3,)))
     NoLimits._ROWBATCH[] = true
     @test isapprox(get_objective(r), get_objective(r0); rtol = 1.0e-10)
+end
+
+@testset "chain-rule split of the Laplace and FOCEI gradients (#406)" begin
+    chain = Chain(Dense(2 => 6, tanh), WrappedFunction(x -> (_XSTACK_CALLS[] += 1; x)), Dense(6 => 2))
+    head = Chain(Dense(1 => 3, tanh), Dense(3 => 1))
+    model = @Model begin
+        @fixedEffects begin
+            σ = RealNumber(0.4; scale = :log)
+            ω = RealNumber(0.5; scale = :log)
+            a = RealNumber(0.2)
+            ζ = NNParameters(chain; function_name = :NNC, calculate_se = false)
+            κ = NNParameters(head; function_name = :NNH, calculate_se = false)
+        end
+        @covariates begin
+            t = Covariate()
+            z = Covariate()
+            c = ConstantCovariate(; constant_on = :ID)
+        end
+        @randomEffects begin
+            # a network outside the table sites: its weights stay in the batch passes
+            η = RandomEffect(Normal(tanh(NNH([c], κ)[1]), ω); column = :ID)
+        end
+        @formulas begin
+            # the table values enter nonlinearly, and through θ (`a`) in a site input
+            u = NNC([z, a * t], ζ)
+            μ = exp(0.3 * u[1]) * exp(η) + u[2]^2 + NNC([c, 1.0], ζ)[1]
+            y ~ Normal(μ, σ)
+        end
+    end
+    rng = Random.Xoshiro(3)
+    n = 6
+    df = DataFrame(
+        ID = repeat(1:n, inner = 4), t = repeat(0.0:3.0, n), z = randn(rng, 4n),
+        c = repeat(randn(rng, n), inner = 4), y = randn(rng, 4n) .+ 1
+    )
+    dm = DataModel(model, df; primary_id = :ID, time_col = :t)
+    θ = get_θ0_untransformed(model.fixed.fixed)
+    @test model.formulas.rowbatch.wcover == [:ζ]
+    @test length(NoLimits._xsplit_w(dm, θ)) == length(θ.ζ)
+    _, batch_infos, const_cache = NoLimits._build_re_batch_infos(dm, NamedTuple())
+    ll_cache = build_ll_cache(dm)
+    nb = length(batch_infos)
+    mkcache() = NoLimits._LaplaceCache(
+        nothing,
+        NoLimits._LaplaceBStarCache([Float64[] for _ in 1:nb], falses(nb)),
+        NoLimits._LaplaceGradCache([Float64[] for _ in 1:nb], fill(NaN, nb), [Float64[] for _ in 1:nb], falses(nb)),
+        NoLimits._init_laplace_ad_cache(nb), NoLimits._init_laplace_hess_cache(Float64, nb)
+    )
+    for (method, hmode) in (
+            (NoLimits.Laplace(), NoLimits.ExactHessianCurvature()),
+            (NoLimits.FOCEI(), NoLimits.FisherInformationCurvature(true)),
+        )
+        inner = NoLimits._resolve_inner_options(method.inner, dm)
+        ms = NoLimits._resolve_multistart_options(method.multistart, inner)
+        og(ser) = NoLimits._laplace_objective_and_grad(
+            dm, batch_infos, θ, const_cache, ll_cache, mkcache();
+            inner = inner, hessian = method.hessian, cache_opts = method.cache, multistart = ms,
+            rng = Random.Xoshiro(0), serialization = ser, hmode = hmode
+        )
+        og(EnsembleSerial())   # fills the per-cache memos (outcome families)
+        _XSTACK_CALLS[] = 0
+        o1, g1, _ = og(EnsembleSerial())
+        n1 = _XSTACK_CALLS[]
+        _, g2, _ = og(EnsembleThreads())
+        NoLimits._XSPLIT[] = false
+        _XSTACK_CALLS[] = 0
+        o0, g0, _ = og(EnsembleSerial())
+        n0 = _XSTACK_CALLS[]
+        NoLimits._XSPLIT[] = true
+        @test o1 == o0
+        @test isapprox(collect(g1), collect(g0); rtol = 1.0e-9)
+        @test isapprox(collect(g2), collect(g1); rtol = 1.0e-13)
+        @test n1 < n0
+    end
 end
 
 @testset "loglikelihood complex (NN/SoftTree/MvNormal/NPF)" begin

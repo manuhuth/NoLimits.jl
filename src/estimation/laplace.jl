@@ -2959,7 +2959,8 @@ function _laplace_grad_batch(
         kink = missing,
         outer_ad = nothing,
         rev_full::Bool = true,
-        xtab = nothing
+        xtab = nothing,
+        xsplit = nothing
     )
     nb = get_n_b(batch_info)
     if nb == 0
@@ -3059,15 +3060,33 @@ function _laplace_grad_batch(
     # Gθ with ∂H/∂θ, and the exact Hessian with ∂H/∂b, each take one nested AD pass, and
     # RE-only fixed effects no model solve. `nothing` (e.g. a third-party curvature): the
     # separate passes below.
+    # chain-rule split (#406): the batch differentiated in its table values y instead of the
+    # network weights; the y columns are appended to the θ columns and returned via the sink
+    ysplit = nothing
+    if xsplit !== nothing && eltype(θ_vec) === Float64 &&
+            (hmode isa _ExactHess || (hmode isa _FOCEIHess && hmode.interaction && !_is_foce(cache))) &&
+            use_trace_logdet_grad && !use_hutchinson && get_de(get_model(dm)) === nothing &&
+            _tab_has_rf(xtab, θ_vec, get_inds(batch_info)) &&
+            !any(i -> _needs_rowwise_random_effects(dm, i; obs_only = true), get_inds(batch_info))
+        kink === missing &&
+            (kink = _kink_active_set(dm, batch_info, θ, b, const_cache, cache)[2])
+        if kink === nothing
+            yk = _xpack_batch(xtab, get_inds(batch_info))
+            length(yk) < length(xsplit.w) &&
+                (ysplit = (; w = xsplit.w, y = yk, ctx = _XSplitCtx(dm, batch_info, cache, xtab)))
+        end
+    end
     fast = use_trace_logdet_grad && !use_hutchinson ?
         _onepass_logdet_derivatives(
             hmode, dm, batch_info, θ_vec, b, const_cache, cache, tctx;
-            split = _onepass_split!(buf, dm, θ_vec)
+            split = _onepass_split!(buf, dm, θ_vec), ysplit = ysplit
         ) :
         nothing
     # envelope term (from the one-pass θ derivatives when they carry it)
     grad_logf = if fast !== nothing && fast.grad_logf !== nothing
         fast.grad_logf
+    elseif ysplit !== nothing
+        _xsplit_grad_logf(dm, batch_info, θ_vec, b, const_cache, cache, ysplit)
     else
         logf_θ = _LaplaceLogfTheta(dm, batch_info, b, const_cache, cache)
         cfg = _get_fd_cfg!(
@@ -3237,11 +3256,43 @@ function _laplace_grad_batch(
         )
     end
     dbdθ = chol_b \ Gθ
-    _laplace_store_predictor!(bstar_cache, bi, θ_vec, b, dbdθ)
+    # split: the predictor ignores weight changes (their columns are zero)
+    _laplace_store_predictor!(bstar_cache, bi, θ_vec, b, ysplit === nothing ? dbdθ : dbdθ[:, 1:nθ])
     corr = vec(grad_logdet_b' * dbdθ)
     grad = grad_logf .- 0.5 .* (grad_logdet_θ .+ corr)
+    if ysplit !== nothing
+        xsplit.sink[bi] = grad[(nθ + 1):end]
+        grad = grad[1:nθ]
+    end
     return (logf = logf, logdet = logdet, grad = ComponentArray(grad, axs))
 end
+
+# ∂ log f/∂(θ, y) of a split batch, the weight entries zero
+function _xsplit_grad_logf(dm, batch_info, θ, b, const_cache, cache, ys)
+    nθ, ny = length(θ), length(ys.y)
+    keep = setdiff(1:nθ, ys.w)
+    nk = length(keep)
+    f = x -> begin
+        θv = _theta_with(θ, keep, view(x, 1:nk))
+        _laplace_logf_batch(dm, batch_info, θv, b, const_cache, cache; tctx = ys.ctx(θv, x[(nk + 1):end]))
+    end
+    gx = ForwardDiff.gradient(f, vcat(θ[keep], ys.y))
+    g = zeros(nθ + ny)
+    g[keep] = view(gx, 1:nk)
+    g[(nθ + 1):end] = view(gx, (nk + 1):(nk + ny))
+    return g
+end
+
+# θ-context of a split pass: the batch's table rebuilt from y (`_xunpack_tab`)
+struct _XSplitCtx{D, I, C, T}
+    dm::D
+    info::I
+    cache::C
+    tab::T
+end
+(c::_XSplitCtx)(θv, yv) = _build_theta_ctx(
+    c.dm, c.info, θv, c.cache; tab = _xunpack_tab(c.tab, get_inds(c.info), yv)
+)
 
 # `adtype` of Laplace/FOCEI: AutoEnzyme selects the reverse-mode outer gradient (#709), any
 # other backend the forward-mode one.
@@ -3970,7 +4021,7 @@ function _laplace_grad_term(
         dm::DataModel, info::REBatchInfo, θ::ComponentArray, b,
         const_cache::REConstantsCache, cache::_LLCache, ebe_cache::_LaplaceCache, bi::Int,
         pool; hessian::LaplaceHessianOptions, rng::AbstractRNG, hmode::_HessMode,
-        use_cache::Bool, outer_ad = nothing, xtab = nothing
+        use_cache::Bool, outer_ad = nothing, xtab = nothing, xsplit = nothing
     )
     h = _batch_hmode(hmode, dm, info, θ, b, const_cache, cache)
     # mixtures with a kinked component (laplace_kink.jl)
@@ -4022,7 +4073,8 @@ function _laplace_grad_term(
         kink = kink,
         outer_ad = oa,
         rev_full = full,
-        xtab = xtab
+        xtab = xtab,
+        xsplit = xsplit
     )
     if outer_ad !== nothing
         # Laplace: all of θ in reverse mode; after an Enzyme error θ[o] in forward mode, and
@@ -4191,6 +4243,8 @@ function _laplace_objective_and_grad_impl(
     axs = getaxes(θ)
     batch_rngs = _batch_label_rngs(rng, dm, batch_infos)
     xtab = _batches_refree_table(dm, batch_infos, θ, ll_cache, active)
+    xw = (xtab === nothing || eltype(θ) !== Float64 || !_XSPLIT[]) ? Int[] : _xsplit_w(dm, θ)
+    xsplit = isempty(xw) ? nothing : (; w = xw, sink = [Float64[] for _ in batch_infos])
     if serialization isa SciMLBase.EnsembleThreads
         nthreads = Threads.maxthreadid()
         caches = _laplace_thread_caches(dm, ll_cache, nthreads, ebe_cache)
@@ -4214,7 +4268,7 @@ function _laplace_objective_and_grad_impl(
             res = _laplace_grad_term(
                 dm, info, θ, bstars[bi], const_cache, cache_c, ebe_cache, bi, pool;
                 hessian = hessian, rng = batch_rngs[bi], hmode = hmode, use_cache = use_cache,
-                outer_ad = outer_ad, xtab = xtab
+                outer_ad = outer_ad, xtab = xtab, xsplit = xsplit
             )
             if res.logf == -Inf
                 bad[] = true
@@ -4233,6 +4287,10 @@ function _laplace_objective_and_grad_impl(
             total += obj_by_batch[bi]
             @views grad .+= grad_by_batch[:, bi]
         end
+        xsplit === nothing || _xsplit_vjp!(
+            grad, dm, batch_infos, θ, ll_cache, xsplit.sink,
+            minibatch === nothing ? eachindex(batch_infos) : minibatch.selected
+        )
         if minibatch !== nothing
             total *= minibatch.scale
             grad .*= minibatch.scale
@@ -4246,13 +4304,14 @@ function _laplace_objective_and_grad_impl(
             res = _laplace_grad_term(
                 dm, info, θ, bstars[bi], const_cache, ll_cache, ebe_cache, bi, nothing;
                 hessian = hessian, rng = batch_rngs[bi], hmode = hmode, use_cache = use_cache,
-                outer_ad = outer_ad, xtab = xtab
+                outer_ad = outer_ad, xtab = xtab, xsplit = xsplit
             )
             res.logf == -Inf && return (infT, ComponentArray(grad, axs), bstars)
             w = _batch_weight(dm, get_inds(info))
             total += w * (res.logf + 0.5 * get_n_b(info) * log(2π) - 0.5 * res.logdet)
             grad .+= w .* res.grad
         end
+        xsplit === nothing || _xsplit_vjp!(grad, dm, batch_infos, θ, ll_cache, xsplit.sink, eachindex(batch_infos))
         if minibatch !== nothing
             total *= minibatch.scale
             grad .*= minibatch.scale
@@ -5394,7 +5453,7 @@ _onepass_logdet_derivatives(::AbstractCurvature, args...; kwargs...) = nothing
 function _onepass_logdet_derivatives(
         ::ExactHessianCurvature, dm::DataModel, batch_info::REBatchInfo, θ, b,
         const_cache::REConstantsCache, cache::_LLCache, tctx; split = nothing,
-        prior_cols::Bool = true
+        prior_cols::Bool = true, ysplit = nothing
     )
     # value, gradient and Hessian of log f in b from one second-order pass; the value row
     # gives the envelope term ∂ log f/∂θ from the same θ pass (`with_logf`). `cb` is the
@@ -5419,7 +5478,7 @@ function _onepass_logdet_derivatives(
         o -> _onepass_J_x_inner(dm, batch_info, θ, b, const_cache, cache, o)
     return _onepass_from_F(
         F, dm, batch_info, θ, b, const_cache, cache, tctx; with_logf = true, split = split,
-        Jx = Jx, prior_cols = prior_cols
+        Jx = Jx, prior_cols = prior_cols, ysplit = ysplit
     )
 end
 
@@ -5535,31 +5594,46 @@ end
 # is entered once through a function barrier: same chunks, tags and arithmetic.
 function _onepass_from_F(
         F, dm::DataModel, batch_info::REBatchInfo, θ, b, const_cache, cache, tctx;
-        with_logf::Bool = false, split = nothing, Jx = nothing, prior_cols::Bool = true
+        with_logf::Bool = false, split = nothing, Jx = nothing, prior_cols::Bool = true,
+        ysplit = nothing
     )
     # Dual θ or b (an outer AD pass): the caller's eltype-generic separate passes
     (eltype(θ) === Float64 && eltype(b) === Float64) || return nothing
     o, p = split === nothing ? _theta_split_obs_re(dm, θ) : split
-    cx = ForwardDiff.Chunk(length(o) + length(b))
+    ysplit === nothing || (o = setdiff(o, ysplit.w))
+    ny = ysplit === nothing ? 0 : length(ysplit.y)
+    cx = ForwardDiff.Chunk(length(o) + ny + length(b))
     cp = isempty(p) ? nothing : ForwardDiff.Chunk(length(p))
     return _onepass_kernel(
         F, dm, batch_info, θ, b, const_cache, cache, o, p,
-        cx, ForwardDiff.Chunk(b), cp, with_logf, Jx, prior_cols
+        cx, ForwardDiff.Chunk(b), cp, with_logf, Jx, prior_cols, ysplit
     )::_OnePassDerivs
 end
 
 function _onepass_kernel(
         F::FF, dm::DataModel, batch_info::REBatchInfo, θ, b, const_cache, cache, o, p,
         cx::ForwardDiff.Chunk, cb::ForwardDiff.Chunk, cp, with_logf::Bool, Jx::JX,
-        prior_cols::Bool = true
-    ) where {FF, JX}
+        prior_cols::Bool = true, ys::YS = nothing
+    ) where {FF, JX, YS}
     nb = length(b)
     nv = _ntri(nb)
     k = with_logf ? 1 : 0
-    Jθ = Matrix{Float64}(undef, k + nb + nv, length(θ))
+    # split (#406): x = (θ[o], y, b) with the weights (`ys.w`) out of `o`; the y columns
+    # follow the θ columns
+    ny = ys === nothing ? 0 : length(ys.y)
+    nθ = length(θ)
+    Jθ = Matrix{Float64}(undef, k + nb + nv, nθ + ny)
     # outcome-side θ and b differentiated together: one model solve instead of two
     no = length(o)
-    J = if Jx === nothing
+    J = if ys !== nothing
+        gy = x -> begin
+            θv = _theta_with(θ, o, view(x, 1:no))
+            F(θv, x[(no + ny + 1):end], ys.ctx(θv, x[(no + 1):(no + ny)]), cb)
+        end
+        xy = vcat(θ[o], ys.y, b)
+        cfg_y = ForwardDiff.JacobianConfig(gy, xy, cx, _nl_tag(_TagOnePassX(), xy, θ, b))
+        ForwardDiff.jacobian(gy, xy, cfg_y, Val(false))
+    elseif Jx === nothing
         gx = x -> F(_theta_with(θ, o, view(x, 1:no)), x[(no + 1):end], nothing, cb)
         xo = vcat(θ[o], b)
         cfg_x = ForwardDiff.JacobianConfig(gx, xo, cx, _nl_tag(_TagOnePassX(), xo, θ, b))
@@ -5568,6 +5642,11 @@ function _onepass_kernel(
         Jx(o)::Matrix{Float64}
     end
     Jθ[:, o] = view(J, :, 1:no)
+    if ys !== nothing
+        Jθ[:, ys.w] .= 0
+        Jθ[:, (nθ + 1):end] = view(J, :, (no + 1):(no + ny))
+        J = J[:, vcat(1:no, (no + ny + 1):size(J, 2))]
+    end
     # `prior_cols = false`: the caller takes the θ[p] columns from reverse mode (#709)
     prior_cols || (Jθ[:, p] .= 0)
     if !isempty(p) && prior_cols

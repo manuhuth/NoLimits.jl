@@ -649,12 +649,14 @@ end
 #   `rowx` gives the inputs of one row, `static` the `(F, w)` pairs.
 # - row-invariant calls: `refree` evaluates them, read from `prede.__refree`; `refreex`
 #   returns each call's `(f, args...)`, so `_refree_table` can stack them across individuals.
-# Every other caller (no such field) evaluates the original call.
+# Every other caller (no such field) evaluates the original call. `wcover`: symbols that
+# occur in `@formulas` only as the weight argument of two-argument sites.
 struct _FormulasRowBatch{X, S, R, RX}
     rowx::X
     static::S
     refree::R
     refreex::RX
+    wcover::Vector{Symbol}
 end
 
 # Not entered: calls there are conditional or bound to local names.
@@ -690,21 +692,25 @@ function _formulas_rowbatch!(det_exprs, obs_exprs, det_names, binds, bind_names,
     sites = Expr[]
     rsites = Expr[]
     memo = Dict{Expr, Expr}()
+    whits = Dict{Symbol, Int}()
+    hit(ex) = (length(ex.args) == 3 && ex.args[3] isa Symbol && (whits[ex.args[3]] = get(whits, ex.args[3], 0) + 1); nothing)
     function rw(ex)
         ex isa Expr || return ex
         ex.head in _ROWBATCH_SCOPE_HEADS && return ex
         if _is_mf_call(ex) && !any(a -> a isa Expr && a.head in (:parameters, :kw, :...), ex.args)
-            haskey(memo, ex) && return memo[ex]
+            haskey(memo, ex) && (hit(ex); return memo[ex])
             args = ex.args[2:end]
             sa = _hoist_collect!(Set{Symbol}(), Expr(:tuple, args...))
             if isdisjoint(sa, xblocked) && !any(_has_mf_call, args)
                 if length(args) == 2 && !isdisjoint(_hoist_collect!(Set{Symbol}(), args[1]), row_syms) &&
                         isdisjoint(_hoist_collect!(Set{Symbol}(), args[2]), row_syms)
                     push!(sites, ex)
+                    hit(ex)
                     n = QuoteNode(Symbol("__nl_rb_", length(sites)))
                     return memo[ex] = :(haskey(ctx, :__rowbatch) ? getproperty(getproperty(ctx, :__rowbatch), $(n)) : $(ex))
                 elseif isdisjoint(sa, row_syms)
                     push!(rsites, ex)
+                    hit(ex)
                     n = QuoteNode(Symbol("__nl_rs_", length(rsites)))
                     return memo[ex] = :(_refree_or_call(prede, Val($(n)), $(ex.args[1]), $(args...)))
                 end
@@ -713,6 +719,7 @@ function _formulas_rowbatch!(det_exprs, obs_exprs, det_names, binds, bind_names,
         return Expr(ex.head, map(rw, ex.args)...)
     end
     orig_det = copy(det_exprs)
+    orig_all = vcat(orig_det, obs_exprs)
     map!(rw, det_exprs, det_exprs)
     map!(rw, obs_exprs, obs_exprs)
     isempty(sites) && isempty(rsites) && return nothing
@@ -765,7 +772,9 @@ function _formulas_rowbatch!(det_exprs, obs_exprs, det_names, binds, bind_names,
             end
         )
     end
-    return (rowx, static, refree, refreex)
+    nocc(ex, s) = ex === s ? 1 : ex isa Expr ? sum(a -> nocc(a, s), ex.args; init = 0) : 0
+    wcover = Symbol[s for (s, n) in whits if n == sum(ex -> nocc(ex, s), orig_all; init = 0)]
+    return (rowx, static, refree, refreex, wcover)
 end
 
 function _formulas_build_formulas_expr(
@@ -1260,12 +1269,12 @@ function get_formulas_builders(
         )
     end
     rowbatch = rowbatch_expr === nothing ? nothing : _FormulasRowBatch(
-            map(rowbatch_expr) do ex
+            map(rowbatch_expr[1:4]) do ex
                 ex === nothing ? nothing : RuntimeGeneratedFunction(
                     @__MODULE__, @__MODULE__,
                     _lower_range_comprehensions(_rewrite_filtered_generators(_qualify_context_globals(ex, context_module)))
                 )
-        end...
+        end..., rowbatch_expr[5]
         )
     return (form_all_rgf, form_obs_rgf, req_states, req_signals, hoist_rgf, hoisted_names, rowbatch)
 end
