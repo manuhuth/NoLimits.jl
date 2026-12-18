@@ -931,13 +931,13 @@ Base.eltype(re::AdaptiveTransportRE) = promote_type(eltype(re.base), eltype(re.�
 # Σᵢ ℓᵢ(T(u)) + c(u) - |u|²/2. Generic in eltype(u) for ForwardDiff.
 function _transport_logintegrand(
         u::AbstractVector, base::AbstractREMeasure, dm::DataModel, info::REBatchInfo,
-        θ_re::ComponentArray, const_cache, ll_cache::_LLCache
+        θ_re::ComponentArray, const_cache, ll_cache::_LLCache, tab = nothing
     )
     b = transform(base, u)
     total = logcorrection(base, u) - sum(abs2, u) / 2
     for i in get_inds(info)
         η_i = _build_eta_ind(dm, i, info, b, const_cache, θ_re)
-        lli = _loglikelihood_individual(dm, i, θ_re, η_i, ll_cache)
+        lli = _loglikelihood_individual(dm, i, θ_re, η_i, ll_cache, _tab_rf(tab, i))
         isfinite(lli) || return oftype(total, -Inf)
         total += lli
     end

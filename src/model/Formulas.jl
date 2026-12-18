@@ -647,12 +647,14 @@ end
 # - row sites `F(x, w)` whose input `x` changes between rows: evaluated for all rows of an
 #   individual in one call, read per row from `ctx.__rowbatch` (set by `_ll_rows_obs`).
 #   `rowx` gives the inputs of one row, `static` the `(F, w)` pairs.
-# - row-invariant calls: `refree` evaluates them, read from `prede.__refree`.
+# - row-invariant calls: `refree` evaluates them, read from `prede.__refree`; `refreex`
+#   returns each call's `(f, args...)`, so `_refree_table` can stack them across individuals.
 # Every other caller (no such field) evaluates the original call.
-struct _FormulasRowBatch{X, S, R}
+struct _FormulasRowBatch{X, S, R, RX}
     rowx::X
     static::S
     refree::R
+    refreex::RX
 end
 
 # Not entered: calls there are conditional or bound to local names.
@@ -732,7 +734,7 @@ function _formulas_rowbatch!(det_exprs, obs_exprs, det_names, binds, bind_names,
         :call, Expr(:curly, :NamedTuple, Expr(:tuple, [QuoteNode(Symbol(prefix, k)) for k in eachindex(vals)]...)),
         Expr(:tuple, vals...)
     )
-    rowx = static = refree = nothing
+    rowx = static = refree = refreex = nothing
     if !isempty(sites)
         xs = Any[s.args[2] for s in sites]
         fw = Any[Expr(:tuple, s.args[1], s.args[3]) for s in sites]
@@ -756,8 +758,14 @@ function _formulas_rowbatch!(det_exprs, obs_exprs, det_names, binds, bind_names,
                 return $(nt("__nl_rs_", rsites))
             end
         )
+        refreex = :(
+            function (fixed_effects, constant_covariates_i, model_funs, helpers)
+                $(needed(rsites)...)
+                return $(nt("__nl_rs_", [Expr(:tuple, s.args...) for s in rsites]))
+            end
+        )
     end
-    return (rowx, static, refree)
+    return (rowx, static, refree, refreex)
 end
 
 function _formulas_build_formulas_expr(

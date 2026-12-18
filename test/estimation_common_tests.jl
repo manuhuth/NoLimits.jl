@@ -171,8 +171,9 @@ end
     @test ll_serial == ll_thread_scalar
 end
 
+const _XSTACK_CALLS = Ref(0)
 @testset "row-batched network calls in @formulas (#406)" begin
-    chain = Chain(Dense(3 => 4, tanh), Dense(4 => 2))
+    chain = Chain(Dense(3 => 4, tanh), WrappedFunction(x -> (_XSTACK_CALLS[] += 1; x)), Dense(4 => 2))
     # subtracts the batch mean: not sample-wise, so it must stay per row
     mixchain = Chain(Dense(3 => 2), WrappedFunction(x -> x .- sum(x; dims = 2) ./ size(x, 2)))
     model = @Model begin
@@ -189,7 +190,8 @@ end
             c = ConstantCovariate(; constant_on = :ID)
         end
         @randomEffects begin
-            η = RandomEffect(Normal(0.0, ω); column = :ID)
+            # a network head on a constant covariate: one stacked call for all levels
+            η = RandomEffect(Normal(0.1 * NNR(c, ζ)[1], ω); column = :ID)
         end
         @formulas begin
             h = z .* w
@@ -244,6 +246,88 @@ end
     r_on, r_off = fit(true), fit(false)
     @test isapprox(get_objective(r_on), get_objective(r_off); rtol = 1.0e-9)
     @test isapprox(collect(get_params(r_on; scale = :transformed)), collect(get_params(r_off; scale = :transformed)); rtol = 1.0e-7)
+
+    # Across individuals: one stacked call per (site, f, w) group for all individuals,
+    # including the one-row individual 3 (the mean-subtracting NNM stays per individual).
+    @test c_on.xstack_ok == (rows = [true, false], static = [true], re = [true])
+    @test c_off.xstack_ok == (rows = [false, false], static = [false], re = [false])
+    tab = NoLimits._refree_table(dm, θ, 1:3, c_on)
+    flat(rows) = reduce(vcat, reduce(vcat, collect(values(rows))))
+    for i in 1:3
+        a, b = NoLimits._refree_values(rb, dm, i, θ, c_on), tab.rf[i]
+        @test typeof(a) == typeof(b)
+        @test isapprox(flat(a.rows), flat(b.rows); rtol = 1.0e-12)
+        @test isapprox(a.static.__nl_rs_1, b.static.__nl_rs_1; rtol = 1.0e-12)
+    end
+    # the @randomEffects head is read from the table
+    bld = create_random_effect_distribution(model.random.random)
+    mf, hf = get_model_funs(model), get_helper_funs(model)
+    cc2 = NoLimits.get_const_cov(get_individuals(dm)[2])
+    @test isapprox(mean(bld(θ, cc2, NoLimits._tab_mf(mf, tab, 2), hf).η), mean(bld(θ, cc2, mf, hf).η); rtol = 1.0e-12)
+    # mini-batching: only the individuals of the active batches
+    @test NoLimits._refree_table(dm, θ, [1, 3], c_on).pos == [1, 0, 2]
+    # stacked and per-individual values give the same fits for every estimator
+    for m in (
+            NoLimits.FOCEI(; optim_kwargs = (maxiters = 2,)),
+            NoLimits.GHQuadrature(; optim_kwargs = (maxiters = 2,)),
+            NoLimits.SAEM(; maxiters = 4), NoLimits.MCEM(; maxiters = 2),
+            NoLimits.VEM(; optim_kwargs = (maxiters = 2,)),
+        )
+        NoLimits._ROWBATCH[] = true
+        _XSTACK_CALLS[] = 0
+        a = fit_model(dm, m; rng = Random.Xoshiro(1))
+        n_on = _XSTACK_CALLS[]
+        NoLimits._ROWBATCH[] = false
+        _XSTACK_CALLS[] = 0
+        b = fit_model(dm, m; rng = Random.Xoshiro(1))
+        NoLimits._ROWBATCH[] = true
+        @test n_on < _XSTACK_CALLS[]
+        @test isapprox(collect(get_params(a; scale = :transformed)), collect(get_params(b; scale = :transformed)); rtol = 1.0e-6)
+    end
+end
+
+@testset "network calls stacked across individuals (#406)" begin
+    chain = Chain(Dense(2 => 3, tanh), WrappedFunction(x -> (_XSTACK_CALLS[] += 1; x)), Dense(3 => 1))
+    model = @Model begin
+        @fixedEffects begin
+            σ = RealNumber(0.5; scale = :log)
+            ζ = NNParameters(chain; function_name = :NNC, calculate_se = false)
+        end
+        @covariates begin
+            t = Covariate()
+            z = Covariate()
+        end
+        @formulas begin
+            y ~ Normal(NNC([z, t], ζ)[1], σ)
+        end
+    end
+    rng = Random.Xoshiro(5)
+    # one row per individual (as one image per individual) next to several rows
+    df = DataFrame(ID = [1, 2, 3, 4, 4, 4], t = [0.0, 0, 0, 0, 1, 2], z = randn(rng, 6), y = randn(rng, 6))
+    dm = DataModel(model, df; primary_id = :ID, time_col = :t)
+    θ = get_θ0_untransformed(model.fixed.fixed)
+    cache = build_ll_cache(dm)
+    ll(t) = NoLimits.loglikelihood(dm, t, ComponentArray(); cache = cache, serialization = EnsembleSerial())
+    _XSTACK_CALLS[] = 0
+    v = ll(θ)
+    @test _XSTACK_CALLS[] == 1
+    _XSTACK_CALLS[] = 0
+    g = ForwardDiff.gradient(ll, θ)
+    @test _XSTACK_CALLS[] == cld(length(θ), ForwardDiff.pickchunksize(length(θ)))
+    NoLimits._ROWBATCH[] = false
+    c0 = build_ll_cache(dm)
+    _XSTACK_CALLS[] = 0
+    v0 = NoLimits.loglikelihood(dm, θ, ComponentArray(); cache = c0, serialization = EnsembleSerial())
+    @test _XSTACK_CALLS[] == 6
+    g0 = ForwardDiff.gradient(t -> NoLimits.loglikelihood(dm, t, ComponentArray(); cache = c0, serialization = EnsembleSerial()), θ)
+    NoLimits._ROWBATCH[] = true
+    @test isapprox(v, v0; rtol = 1.0e-12)
+    @test isapprox(g, g0; rtol = 1.0e-10)
+    r = fit_model(dm, NoLimits.MLE(; optim_kwargs = (maxiters = 3,)))
+    NoLimits._ROWBATCH[] = false
+    r0 = fit_model(dm, NoLimits.MLE(; optim_kwargs = (maxiters = 3,)))
+    NoLimits._ROWBATCH[] = true
+    @test isapprox(get_objective(r), get_objective(r0); rtol = 1.0e-10)
 end
 
 @testset "loglikelihood complex (NN/SoftTree/MvNormal/NPF)" begin

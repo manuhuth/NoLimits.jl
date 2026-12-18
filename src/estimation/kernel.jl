@@ -96,7 +96,8 @@ function batch_loglik_ghq(
         sgrid::GHQuadratureNodes{Float64},
         const_cache::REConstantsCache,
         ll_cache::_LLCache;
-        fallback::Bool = true   # false: return -Inf instead of the level-1 fallback
+        fallback::Bool = true,   # false: return -Inf instead of the level-1 fallback
+        tab = nothing   # `_refree_table` at θ (#406)
     )
     R = size(sgrid.nodes, 2)
     θ_re = _symmetrize_psd_params(θ, get_fixed(get_model(dm)))
@@ -132,7 +133,7 @@ function batch_loglik_ghq(
                 _build_eta_ind_fast!(
                     η_buf, template, i, batch_info, b_r, const_cache, re_cache
                 )
-            lli = _loglikelihood_individual(dm, i, θ_re, η_i, ll_cache)
+            lli = _loglikelihood_individual(dm, i, θ_re, η_i, ll_cache, _tab_rf(tab, i))
             if !isfinite(lli)
                 valid = false
                 break
@@ -162,7 +163,7 @@ function batch_loglik_ghq(
         "the level-1 rule for this batch. A higher `level` or SAEM/MCEM gives a more " *
         "accurate marginal." maxlog = 1
     return batch_loglik_ghq(
-        dm, batch_info, θ, re_measure, get_sparse_grid(sgrid.dim, 1), const_cache, ll_cache
+        dm, batch_info, θ, re_measure, get_sparse_grid(sgrid.dim, 1), const_cache, ll_cache; tab = tab
     )
 end
 
@@ -171,10 +172,10 @@ end
 function batch_loglik_ghq(
         dm::DataModel, batch_info::REBatchInfo, θ::ComponentArray, re_measure::_KinkSplitREs,
         sgrid::GHQuadratureNodes{Float64}, const_cache::REConstantsCache, ll_cache::_LLCache;
-        fallback::Bool = true
+        fallback::Bool = true, tab = nothing
     )
     ll(g) = [
-        batch_loglik_ghq(dm, batch_info, θ, p, g, const_cache, ll_cache; fallback = false)
+        batch_loglik_ghq(dm, batch_info, θ, p, g, const_cache, ll_cache; fallback = false, tab = tab)
             for p in re_measure.pieces
     ]
     vals = ll(sgrid)

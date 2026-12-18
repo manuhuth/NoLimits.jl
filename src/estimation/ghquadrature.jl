@@ -338,7 +338,8 @@ function _ghq_batch_ll(
         H_star = nothing;   # exact ∇²_b log f at b_star (Float64 θ), when known
         fallback::Bool = true, inner::NamedTuple = NamedTuple(),
         n_prior::Union{Nothing, Base.RefValue{Int}} = nothing,   # counts batches whose rule misses the mode
-        scale::NamedTuple = NamedTuple()   # `_ghq_scale_kwargs` of the method
+        scale::NamedTuple = NamedTuple(),   # `_ghq_scale_kwargs` of the method
+        xtab = nothing   # `_refree_table` at θu_re (#406)
     )
     level === :auto && (level = _ghq_auto_batch_level(dm, info))
     T = eltype(θu_re)
@@ -350,7 +351,7 @@ function _ghq_batch_ll(
         empty_b = T[]
         for i in get_inds(info)
             η_i = _build_eta_ind(dm, i, info, empty_b, const_cache, θu_re)
-            lli = _loglikelihood_individual(dm, i, θu_re, η_i, ll_cache)
+            lli = _loglikelihood_individual(dm, i, θu_re, η_i, ll_cache, _tab_rf(xtab, i))
             !isfinite(lli) && return T(-Inf)
             total += convert(T, lli)
         end
@@ -392,7 +393,7 @@ function _ghq_batch_ll(
     # isotropic (Int) or anisotropic (NamedTuple)
     re_measure, sgrid = _ghq_checked_rule(re_measure, dm, info, level)
     return _ghq_measure_ll(
-        dm, info, θu_re, re_measure, sgrid, const_cache, ll_cache, fallback
+        dm, info, θu_re, re_measure, sgrid, const_cache, ll_cache, fallback, xtab
     )::T
 end
 
@@ -523,12 +524,12 @@ end
 # so everything after its construction runs here with all types known.
 function _ghq_measure_ll(
         dm::DataModel, info::REBatchInfo, θu_re::ComponentArray, re_measure::AbstractREMeasure,
-        sgrid, const_cache::REConstantsCache, ll_cache::_LLCache, fallback::Bool
+        sgrid, const_cache::REConstantsCache, ll_cache::_LLCache, fallback::Bool, xtab = nothing
     )
     T = eltype(θu_re)
     # A negative signed Smolyak sum falls back to the level-1 rule inside batch_loglik_ghq.
     ghq_ll = batch_loglik_ghq(
-        dm, info, θu_re, re_measure, sgrid, const_cache, ll_cache; fallback = fallback
+        dm, info, θu_re, re_measure, sgrid, const_cache, ll_cache; fallback = fallback, tab = xtab
     )
     const_ll = _const_re_prior_logf(dm, info, θu_re, const_cache, ll_cache)
     (!isfinite(ghq_ll) || !isfinite(const_ll)) && return T(-Inf)
@@ -1242,6 +1243,7 @@ function _fit_model_scalar(
         # One warm-started EBE pass per θ feeds the adaptive quadrature centers; the
         # per-batch fallback inside `_ghq_batch_ll` would cold-start every solve.
         bstars = bstars_at!(θu_re, active)
+        xtab = _batches_refree_table(dm, batch_infos, θu_re, ll_cache, active)
 
         # Both branches fill the same per-batch vector and reduce it with the same
         # `sum`, so the objective is bit-identical under `EnsembleSerial` and
@@ -1261,7 +1263,7 @@ function _fit_model_scalar(
                 bll = _ghq_batch_ll(
                     dm, batch_infos[bi], θu_re, const_cache,
                     ll_cache[c], method.level, bstars[bi],
-                    _laplace_mode_hess(ebe_cache.hess_cache, bi, bstars[bi]); scale = scale_kw
+                    _laplace_mode_hess(ebe_cache.hess_cache, bi, bstars[bi]); scale = scale_kw, xtab = xtab
                 )
                 if bll == -Inf
                     Threads.atomic_or!(bad, true)
@@ -1283,7 +1285,7 @@ function _fit_model_scalar(
                 bll = _ghq_batch_ll(
                     dm, info, θu_re, const_cache, ll_cache,
                     method.level, bstars[bi],
-                    _laplace_mode_hess(ebe_cache.hess_cache, bi, bstars[bi]); scale = scale_kw
+                    _laplace_mode_hess(ebe_cache.hess_cache, bi, bstars[bi]); scale = scale_kw, xtab = xtab
                 )
                 bll == -Inf && return infT
                 results[bi] = _batch_weight(dm, get_inds(info)) * convert(T, bll)

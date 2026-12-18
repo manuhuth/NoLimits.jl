@@ -1111,18 +1111,22 @@ function build_batch_theta_context(
         dm::DataModel,
         batch_info::REBatchInfo,
         θ::ComponentArray,
-        cache::_LLCache
+        cache::_LLCache;
+        tab = nothing
     )
     θ_re = _symmetrize_psd_params(θ, get_fixed(get_model(dm)))
     return _LaplaceThetaCtx(
-        θ_re, _batch_re_dists(dm, batch_info, θ_re, cache), nothing, _FOCEMemo(),
-        _batch_refree(dm, batch_info, θ_re, cache)
+        θ_re, _batch_re_dists(dm, batch_info, θ_re, cache, tab), nothing, _FOCEMemo(),
+        _batch_refree(dm, batch_info, θ_re, cache, tab)
     )
 end
 
 # Values per individual of a batch, for a `BatchThetaContext` at θ_re; `nothing` without
 # RE-free calls or at a numerically degenerate θ (the per-call path then reports -Inf).
-function _batch_refree(dm::DataModel, batch_info::REBatchInfo, θ_re, cache::_LLCache)
+# `tab`: a `_refree_table` at θ_re covering the batch, sliced instead of evaluated (#406).
+function _batch_refree(dm::DataModel, batch_info::REBatchInfo, θ_re, cache::_LLCache, tab = nothing)
+    _tab_has_rf(tab, θ_re, get_inds(batch_info)) &&
+        return (; inds = collect(get_inds(batch_info)), vals = [_tab_rf(tab, i) for i in get_inds(batch_info)])
     rb = get_model(dm).formulas.rowbatch
     (rb === nothing || !_ROWBATCH[]) && return nothing
     try
@@ -1136,20 +1140,25 @@ end
 
 # Builder outputs per (RE, free level). The builder returns the distributions of all REs at
 # once, so it runs once per representative individual and is shared across the REs (#401).
-function _batch_re_dists(dm::DataModel, batch_info::REBatchInfo, θ_re, cache::_LLCache)
+function _batch_re_dists(dm::DataModel, batch_info::REBatchInfo, θ_re, cache::_LLCache, tab = nothing)
     builder = create_random_effect_distribution(get_random(get_model(dm)))
     re_info = get_re_info(batch_info)
+    t = tab !== nothing && _tab_has_re(tab, θ_re, _batch_reps(re_info)) ? tab : nothing
     build(rep) = builder(
-        θ_re, get_const_cov(get_individuals(dm)[rep]), cache.model_funs, cache.helpers
+        θ_re, get_const_cov(get_individuals(dm)[rep]), _tab_mf(cache.model_funs, t, rep), cache.helpers
     )
     length(re_info) == 1 && return [[build(rep) for rep in get_reps(re_info[1])]]
     # ponytail: linear scans, O(levels × reps) per batch; a rep→slot map if huge nested batches matter
+    reps = _batch_reps(re_info)
+    built = [build(rep) for rep in reps]
+    return [[built[findfirst(==(rep), reps)] for rep in get_reps(rinfo)] for rinfo in re_info]
+end
+function _batch_reps(re_info)
     reps = Int[]
     for rinfo in re_info, rep in get_reps(rinfo)
         rep in reps || push!(reps, rep)
     end
-    built = [build(rep) for rep in reps]
-    return [[built[findfirst(==(rep), reps)] for rep in get_reps(rinfo)] for rinfo in re_info]
+    return reps
 end
 const _build_theta_ctx = build_batch_theta_context
 
@@ -1203,10 +1212,11 @@ function _safe_theta_ctx(
         dm::DataModel,
         batch_info::REBatchInfo,
         θ::ComponentArray,
-        cache::_LLCache
+        cache::_LLCache;
+        tab = nothing
     )
     try
-        return _build_theta_ctx(dm, batch_info, θ, cache)
+        return _build_theta_ctx(dm, batch_info, θ, cache; tab)
     catch err
         if _is_numeric_error(err)
             return nothing
@@ -2056,7 +2066,8 @@ function _laplace_compute_bstar_batch!(
         pool = nothing,
         edge::Bool = false,
         warm_saddle_check::Symbol = :none,
-        power = nothing
+        power = nothing,
+        xtab = nothing
     )
     nb = get_n_b(info)
     st = _ba_get(cache, bi, info)
@@ -2071,7 +2082,7 @@ function _laplace_compute_bstar_batch!(
     # θ-only work (symmetrize + RE-distribution table) hoisted once per batch
     # per θ-evaluation — every logf/gradient/Hessian/solve below reuses it.
     tctx = try
-        _build_theta_ctx(dm, info, θ_val, ll_cache)
+        _build_theta_ctx(dm, info, θ_val, ll_cache; tab = xtab)
     catch err
         if _is_numeric_error(err)
             nothing   # degenerate θ: fall back to the per-call path (returns -Inf downstream)
@@ -2595,6 +2606,7 @@ function _laplace_get_bstar_impl!(
         ) : nothing
     θ_val = _laplace_floatize(θ)
     batch_rngs = _batch_label_rngs(rng, dm, batch_infos)
+    xtab = _batches_refree_table(dm, batch_infos, θ_val, ll_cache, active_batches)
     use_threaded = serialization isa SciMLBase.EnsembleThreads ||
         ll_cache isa AbstractVector
     if use_threaded
@@ -2620,7 +2632,8 @@ function _laplace_get_bstar_impl!(
                     mcmc_candidates_by_batch[bi],
                 edge = edge,
                 warm_saddle_check = warm_saddle_check,
-                power = power
+                power = power,
+                xtab = xtab
             )
             n_ind = _progress_n_inds(info)
             new_count = Threads.atomic_add!(ind_counter, n_ind) + n_ind
@@ -2644,7 +2657,8 @@ function _laplace_get_bstar_impl!(
                     mcmc_candidates_by_batch[bi],
                 edge = edge,
                 warm_saddle_check = warm_saddle_check,
-                power = power
+                power = power,
+                xtab = xtab
             )
             ind_done += _progress_n_inds(info)
             ProgressMeter.update!(p, ind_done)
@@ -2944,7 +2958,8 @@ function _laplace_grad_batch(
         bstar_cache::Union{Nothing, _LaplaceBStarCache} = nothing,
         kink = missing,
         outer_ad = nothing,
-        rev_full::Bool = true
+        rev_full::Bool = true,
+        xtab = nothing
     )
     nb = get_n_b(batch_info)
     if nb == 0
@@ -2970,7 +2985,7 @@ function _laplace_grad_batch(
     # b-paths (base logdet and the fb Jacobian); its ∂/∂b contribution is
     # exactly zero either way.
     tctx0 = try
-        _build_theta_ctx(dm, batch_info, θ, cache)
+        _build_theta_ctx(dm, batch_info, θ, cache; tab = xtab)
     catch err
         if _is_numeric_error(err)
             nothing
@@ -3955,7 +3970,7 @@ function _laplace_grad_term(
         dm::DataModel, info::REBatchInfo, θ::ComponentArray, b,
         const_cache::REConstantsCache, cache::_LLCache, ebe_cache::_LaplaceCache, bi::Int,
         pool; hessian::LaplaceHessianOptions, rng::AbstractRNG, hmode::_HessMode,
-        use_cache::Bool, outer_ad = nothing
+        use_cache::Bool, outer_ad = nothing, xtab = nothing
     )
     h = _batch_hmode(hmode, dm, info, θ, b, const_cache, cache)
     # mixtures with a kinked component (laplace_kink.jl)
@@ -4006,7 +4021,8 @@ function _laplace_grad_term(
         bstar_cache = ebe_cache.bstar_cache,
         kink = kink,
         outer_ad = oa,
-        rev_full = full
+        rev_full = full,
+        xtab = xtab
     )
     if outer_ad !== nothing
         # Laplace: all of θ in reverse mode; after an Enzyme error θ[o] in forward mode, and
@@ -4046,7 +4062,8 @@ _is_enzyme_error(e) = startswith(string(parentmodule(typeof(e))), "Enzyme")
 function _laplace_obj_term(
         dm::DataModel, info::REBatchInfo, θ::ComponentArray, b,
         const_cache::REConstantsCache, cache::_LLCache, ebe_cache::_LaplaceCache, bi::Int,
-        pool, ad_cache; hessian::LaplaceHessianOptions, hmode::_HessMode, use_cache::Bool
+        pool, ad_cache; hessian::LaplaceHessianOptions, hmode::_HessMode, use_cache::Bool,
+        xtab = nothing
     )
     h = _batch_hmode(hmode, dm, info, θ, b, const_cache, cache)
     mix = _kink_mixture(dm, info, θ, const_cache, cache)
@@ -4071,7 +4088,9 @@ function _laplace_obj_term(
     if st !== nothing && eltype(θ) === Float64
         return _ba_objective_batch(st, dm, θ, b, const_cache, cache, pool, h)
     end
-    tctx = _objective_theta_ctx(dm, info, θ, const_cache, cache, b, h)
+    tctx = _objective_theta_ctx(
+        dm, info, θ, const_cache, cache, b, h; tctx = _safe_theta_ctx(dm, info, θ, cache; tab = xtab)
+    )
     logf = _laplace_cached_logf(ebe_cache.hess_cache, bi, b, use_cache)
     isnan(logf) &&
         (logf = _laplace_logf_batch(dm, info, θ, b, const_cache, cache; tctx = tctx))
@@ -4171,6 +4190,7 @@ function _laplace_objective_and_grad_impl(
     grad = zeros(eltype(θ), length(θ))
     axs = getaxes(θ)
     batch_rngs = _batch_label_rngs(rng, dm, batch_infos)
+    xtab = _batches_refree_table(dm, batch_infos, θ, ll_cache, active)
     if serialization isa SciMLBase.EnsembleThreads
         nthreads = Threads.maxthreadid()
         caches = _laplace_thread_caches(dm, ll_cache, nthreads, ebe_cache)
@@ -4194,7 +4214,7 @@ function _laplace_objective_and_grad_impl(
             res = _laplace_grad_term(
                 dm, info, θ, bstars[bi], const_cache, cache_c, ebe_cache, bi, pool;
                 hessian = hessian, rng = batch_rngs[bi], hmode = hmode, use_cache = use_cache,
-                outer_ad = outer_ad
+                outer_ad = outer_ad, xtab = xtab
             )
             if res.logf == -Inf
                 bad[] = true
@@ -4226,7 +4246,7 @@ function _laplace_objective_and_grad_impl(
             res = _laplace_grad_term(
                 dm, info, θ, bstars[bi], const_cache, ll_cache, ebe_cache, bi, nothing;
                 hessian = hessian, rng = batch_rngs[bi], hmode = hmode, use_cache = use_cache,
-                outer_ad = outer_ad
+                outer_ad = outer_ad, xtab = xtab
             )
             res.logf == -Inf && return (infT, ComponentArray(grad, axs), bstars)
             w = _batch_weight(dm, get_inds(info))
@@ -4295,6 +4315,7 @@ function _laplace_objective_only_impl(
         maxdiff = _maxabsdiff(θ, ebe_cache.θ_cache)
         use_cache = isfinite(maxdiff) && maxdiff <= cache_opts.theta_tol
     end
+    xtab = _batches_refree_table(dm, batch_infos, θ, ll_cache, active)
     if serialization isa SciMLBase.EnsembleThreads
         nthreads = Threads.maxthreadid()
         caches = _laplace_thread_caches(dm, ll_cache, nthreads, ebe_cache)
@@ -4311,7 +4332,7 @@ function _laplace_objective_only_impl(
             end
             r = _laplace_obj_term(
                 dm, info, θ, bstars[bi], const_cache, cache_c, ebe_cache, bi, pool, nothing;
-                hessian = hessian, hmode = hmode, use_cache = use_cache
+                hessian = hessian, hmode = hmode, use_cache = use_cache, xtab = xtab
             )
             (r.logf == -Inf || r.logdet == Inf) && (bad[] = true; return)
             obj_by_batch[bi] = _batch_weight(dm, get_inds(info)) *
@@ -4333,7 +4354,7 @@ function _laplace_objective_only_impl(
             iszero(_batch_weight(dm, get_inds(info))) && continue
             r = _laplace_obj_term(
                 dm, info, θ, bstars[bi], const_cache, ll_cache_use, ebe_cache, bi, nothing,
-                ebe_cache.ad_cache; hessian = hessian, hmode = hmode, use_cache = use_cache
+                ebe_cache.ad_cache; hessian = hessian, hmode = hmode, use_cache = use_cache, xtab = xtab
             )
             (r.logf == -Inf || r.logdet == Inf) && return infT
             total += _batch_weight(dm, get_inds(info)) *
