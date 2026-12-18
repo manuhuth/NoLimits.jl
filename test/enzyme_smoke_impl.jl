@@ -986,7 +986,7 @@ end
     # the number of weights
     Enzyme.API.strictAliasing!(true)
     try
-        for (name, mm, dd, k) in ((:m3, m3, dfr, 2), (:m4, m4, dfr, 3), (:m8, m8, df8, 2))
+        for (name, mm, dd, k) in ((:m3, m3, dfr, 1), (:m4, m4, dfr, 3), (:m8, m8, df8, 2))
             dmm = DataModel(mm, dd; primary_id = :ID, time_col = :t)
             θm = get_params(dmm; scale = :untransformed)
             v0, g0 = NoLimits.objective_and_gradient(NoLimits.Laplace(; adtype = fd), dmm, θm)
@@ -1009,7 +1009,7 @@ end
             end
             @info "#709 network calls (ForwardDiff, Enzyme)" name calls
             # the inner mode solve dominates the reverse-mode count; for m3 forward mode
-            # evaluates the RE-free head once per row batch (#406)
+            # stacks the RE-free head across individuals and splits its weights (#406)
             @test k * calls[2] < calls[1]
         end
     finally
