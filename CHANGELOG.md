@@ -54,6 +54,16 @@
   constants in `@formulas` raise an `ArgumentError`. Optim.jl optimizers default to
   `g_abstol = sqrt(eps(Float32))` in this mode. The default `precision = Float64` gives
   bitwise unchanged results (#412).
+- `precision = Float32` also supports `VEM`, `SAEM` and `MCEM`, and `RealPSDMatrix` and
+  `RealDiagonalMatrix` blocks (#412). These fits, and `MLE`/`MAP` with
+  `adtype = AutoEnzyme()`, keep the optimizer iterate, the sum over individuals, priors,
+  penalties, random-effect state and the linear algebra in Float64 and evaluate the
+  log-likelihood on a Float32 copy of the model and data. `MLE`/`MAP` under ForwardDiff keep
+  the Float32 iterate. When the Float32 phase of an `MLE`/`MAP` fit stops on a zero step, the
+  fit continues in Float64 from its estimate (`float32_polish = true`, the default; with
+  `false` a warning is raised instead). `get_notes` records `float32_phase` and
+  `float64_polish = (; ran, reason, iterations, time)`. `Laplace`, `FOCEI`, `GHQuadrature`
+  and `MCMC` still raise an `ArgumentError`.
 - ODE solves use `abstol = 1e-8` and `reltol = 1e-6` when neither the model
   (`set_solver_config(model; kwargs)`) nor `ode_kwargs` sets them, instead of the
   OrdinaryDiffEq defaults `abstol = 1e-6`, `reltol = 1e-3`. Estimates, objectives and
@@ -110,6 +120,19 @@
   of `VEM` reuse these values, and those of calls on constant covariates, across all
   random-effect evaluations at one parameter vector (#406). A network whose stacked output
   differs from the per-row output at the initial parameters is called per row as before.
+- These network calls are now stacked across individuals (#406): one call per network and
+  weight vector for all individuals of the active batches, in blocks of at most 4,096
+  samples, in `Laplace`, `FOCEI`, `GHQuadrature`, `SAEM`, `MCEM`, `VEM`, `MLE`, `MAP` and
+  `Pooled`. Sites whose values are not numeric (for example a flow returning a
+  distribution) keep the per-individual evaluation, and `MLE`/`MAP` with an `adtype` other
+  than ForwardDiff or FiniteDiff evaluate without the stacked values. The forward-mode
+  `Laplace` and `FOCEI` gradients differentiate each batch in the stacked network outputs
+  instead of the network weights and map the output derivatives to the weights with one
+  gradient of the stacked call. This applies to weights read in `@formulas` only through
+  such calls and not in `@randomEffects`, for models without `@DifferentialEquation` blocks,
+  `FOCEI` with interaction, and batches with at least 10 weights per network output;
+  otherwise the gradient is computed as before. The gradients agree with the unsplit ones
+  to 1e-10 relative or better in the tests.
 - `Laplace` and `FOCEI` use `adtype`: with `using Enzyme`, `adtype = Optimization.AutoEnzyme()`
   takes the fixed-effect derivatives of the analytic outer gradient in reverse mode (#709).
   The gradient formula is unchanged; its Jacobians with respect to the fixed effects are
