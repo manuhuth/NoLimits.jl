@@ -343,6 +343,26 @@ end
         sol(0.25; idxs = 1) rtol = 1.0e-12
 end
 
+@testset "reverse-mode Laplace scalar pairs w with vech(H) in `_vech_weights!` order (#709)" begin
+    dm = fx_mvn_dm()
+    θ = NoLimits.get_params(dm; scale = :untransformed)
+    _, infos, cc = NoLimits._build_re_batch_infos(dm, NamedTuple())
+    info = infos[argmax([NoLimits.get_n_b(i) for i in infos])]
+    nb = NoLimits.get_n_b(info)
+    @test nb >= 3
+    llc = NoLimits.build_ll_cache(dm)
+    lp = NoLimits._re_prior_logf_batch
+    b = collect(range(-0.3, 0.4; length = nb))
+    w = collect(range(0.1, 0.9; length = nb * (nb + 1) ÷ 2))
+    u = collect(range(-0.2, 0.3; length = nb))
+    H = ForwardDiff.hessian(bb -> lp(dm, info, θ, bb, cc, llc), b)
+    gb = ForwardDiff.gradient(bb -> lp(dm, info, θ, bb, cc, llc), b)
+    wH = sum(w[k] * H[i, j] for (k, (i, j)) in enumerate((i, j) for j in 1:nb for i in 1:j))
+    v = NoLimits._laplace_rev_scalar(collect(θ), θ, collect(eachindex(θ)), dm, info, b, cc, llc, w, u)
+    lf = NoLimits._laplace_logf_batch(dm, info, θ, b, cc, llc)
+    @test v ≈ lf + 0.5 * wH - 0.5 * dot(u, gb) rtol = 1.0e-10
+end
+
 @testset "_logpdf_re_static ≡ dynamic logpdf dispatch" begin
     dists = (b = Normal(0.0, 0.7), m = MvNormal(zeros(2), I))
     @test NoLimits._logpdf_re_static(dists, :b, 0.3, Float64) == logpdf(dists.b, 0.3)

@@ -3306,7 +3306,8 @@ function _laplace_rev_scalar(x, θ0, p, dm, info, b, const_cache, cache, w, u)
     TO = ForwardDiff.Tag{_TagRevBB, ForwardDiff.Dual{TI, Float64, 1}}
     acc = zero(eltype(x))
     k = 0
-    for j in 1:nb, i in j:nb
+    # the order of `_vech_weights!` (wrong for nb >= 3 with `i in j:nb`)
+    for j in 1:nb, i in 1:j
         k += 1
         bh = [
             ForwardDiff.Dual{TO}(
