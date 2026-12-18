@@ -49,8 +49,8 @@
   `FFNNParameters`), bounds, priors, data (array outcome cells included), ForwardDiff duals and Enzyme reverse passes are
   Float32, and the log-likelihood is summed in Float32. The model and data are converted once
   when the fit starts; the `DataModel` passed in is not changed. Results are returned in
-  Float64, so UQ and plotting run in Float64. Other estimators, random effects, a
-  differential equation, weights, dynamic covariates, other parameter blocks and Float64
+  Float64, so UQ and plotting run in Float64. Estimators not named here or in the next
+  entry, a differential equation, weights, dynamic covariates, other parameter blocks and Float64
   constants in `@formulas` raise an `ArgumentError`. Optim.jl optimizers default to
   `g_abstol = sqrt(eps(Float32))` in this mode. The default `precision = Float64` gives
   bitwise unchanged results (#412).
