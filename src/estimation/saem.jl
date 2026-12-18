@@ -1970,11 +1970,25 @@ function _saem_parse_outcome_builtin_target(dist_expr, fixed_set::Set{Symbol})
         λarg = dist_expr.args[2]
         return (λarg isa Symbol && λarg in fixed_set) ? λarg : nothing
     elseif cname == :MvNormal
-        # isotropic `MvNormal(μ, σ)` with a scalar sd (checked in the autodetection, #719)
+        # isotropic `MvNormal(μ, σ^2 * I)`, or the deprecated `MvNormal(μ, σ)`, with a scalar sd
+        # (checked in the autodetection, #719)
         length(dist_expr.args) == 3 || return nothing
-        σarg = dist_expr.args[3]
+        σarg = _saem_iso_sd_symbol(dist_expr.args[3])
         return (σarg isa Symbol && σarg in fixed_set) ? σarg : nothing
     end
+    return nothing
+end
+
+# `σ` from `σ`, `σ^2 * I`, `I * σ^2` or `abs2(σ) * I`; anything else gives `nothing`.
+function _saem_iso_sd_symbol(ex)
+    ex isa Symbol && return ex
+    (ex isa Expr && ex.head === :call && ex.args[1] === :* && length(ex.args) == 3) || return nothing
+    a, b = ex.args[2], ex.args[3]
+    isI(x) = x === :I || x == :(LinearAlgebra.I)
+    sq = isI(a) ? b : isI(b) ? a : return nothing
+    sq isa Expr && sq.head === :call || return nothing
+    sq.args[1] === :^ && length(sq.args) == 3 && sq.args[3] == 2 && sq.args[2] isa Symbol && return sq.args[2]
+    sq.args[1] === :abs2 && length(sq.args) == 2 && sq.args[2] isa Symbol && return sq.args[2]
     return nothing
 end
 

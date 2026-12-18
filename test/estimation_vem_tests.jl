@@ -1331,7 +1331,7 @@ if get(ENV, "NOLIMITS_TEST_ENZYME", "false") == "true" && VERSION >= v"1.12.5" &
                     z = RandomEffect(MvNormal(zeros(2), LinearAlgebra.Diagonal(Ω)); column = :ID)
                 end
                 @formulas begin
-                    img ~ MvNormal(D(vcat(z, t), ζ), σ)
+                    img ~ MvNormal(D(vcat(z, t), ζ), σ^2 * I)
                 end
             end
             rng = Xoshiro(719)

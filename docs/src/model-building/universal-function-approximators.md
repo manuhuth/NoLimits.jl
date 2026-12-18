@@ -322,7 +322,7 @@ Its `logpdf` is the sum of the per-position log-probabilities and equals the `pr
 
 ## Images as outcomes
 
-An outcome cell may also hold an array, for example an image, with a network as the decoder of a low-dimensional random effect. The outcome distribution is then an `MvNormal` with isotropic (`MvNormal(μ, σ)`, `MvNormal(μ, σ^2 * I)`) or diagonal (`MvNormal(μ, Diagonal(s))`) covariance, or a `product_distribution` of univariate components, for example `product_distribution(Bernoulli.(p))` for binary pixels. For token sequences, `CategoricalLogitsSequence` scores a cell of token ids with `missing` at padded positions on the observed positions only.
+An outcome cell may also hold an array, for example an image, with a network as the decoder of a low-dimensional random effect. The outcome distribution is then an `MvNormal` with isotropic (`MvNormal(μ, σ^2 * I)`) or diagonal (`MvNormal(μ, Diagonal(s))`) covariance, or a `product_distribution` of univariate components, for example `product_distribution(Bernoulli.(p))` for binary pixels. For token sequences, `CategoricalLogitsSequence` scores a cell of token ids with `missing` at padded positions on the observed positions only.
 
 ```julia
 using NoLimits, Distributions, DataFrames, Lux, LinearAlgebra, Random
@@ -341,7 +341,7 @@ model = @Model begin
         z = RandomEffect(MvNormal(zeros(2), Diagonal(Ω)); column=:ID)
     end
     @formulas begin
-        img ~ MvNormal(D(vcat(z, t), ζ), σ)
+        img ~ MvNormal(D(vcat(z, t), ζ), σ^2 * I)
     end
 end
 
@@ -376,7 +376,7 @@ dm = DataModel(model, df; primary_id=:ID, time_col=:t)
 
 The masks are computed once by `DataModel`. The log-likelihood of every estimator, `get_loglikelihood`, `FOCEI`'s Fisher information and the `SAEM` statistics use the observed elements only; `get_residuals` reports `missing` raw residuals for the unobserved elements and a `logscore` over the observed ones, and `simulate_data` keeps them `missing` unless `replace_missings = true`. A cell with every element `missing` is skipped, as before. An `MvNormal` with a dense covariance refuses a partially observed cell: marginalising it over the missing elements is possible but not implemented.
 
-For `MvNormal(μ, σ)` with a bare fixed effect `σ`, `SAEM` and `MCEM` update `σ` in closed form, as for a `Normal` outcome: `σ²` is the weighted mean of the squared residuals over the observed elements.
+For `MvNormal(μ, σ^2 * I)` with a scalar fixed effect `σ` (also written `abs2(σ) * I`, or as the form `MvNormal(μ, σ)` that Distributions.jl deprecates), `SAEM` and `MCEM` update `σ` in closed form, as for a `Normal` outcome: `σ²` is the weighted mean of the squared residuals over the observed elements.
 
 ### Choice of estimator
 

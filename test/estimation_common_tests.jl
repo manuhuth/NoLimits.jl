@@ -2361,7 +2361,7 @@ end
             z = RandomEffect(MvNormal(zeros(2), LinearAlgebra.Diagonal(Ω)); column = :ID)
         end
         @formulas begin
-            img ~ MvNormal(D(vcat(z, t), ζ), σ)
+            img ~ MvNormal(D(vcat(z, t), ζ), σ^2 * I)
         end
     end
     rng = Random.Xoshiro(719)
@@ -2438,17 +2438,22 @@ end
     @test_throws "dense-covariance Gaussian" NL._masked_logpdf(dense, cell, :y, 1)
     @test isfinite(NL._masked_logpdf(dense, NL._MaskedCell(Union{Missing, Float64}[1.0, 0, 0, 1]), :y, 1))
 
-    # SAEM: σ of `MvNormal(μ, σ)` is a closed-form target, and the update maximises the
+    # SAEM: σ of `MvNormal(μ, σ^2 * I)` is a closed-form target, and the update maximises the
     # weighted Gaussian log-likelihood over the observed elements (Lean:
     # SaemVectorScale.wmse_maximises): σ² = Σᵢ wᵢ Σ_{k observed} rᵢₖ² / Σᵢ wᵢ |Oᵢ|.
     @test NL._saem_autodetect_gaussian_re(dmm, NL.get_names(model.fixed.fixed)).resid_var_param == :σ
+    for ex in (:σ, :(σ^2 * I), :(I * σ^2), :(abs2(σ) * I), :(σ^2 * LinearAlgebra.I))
+        @test NL._saem_iso_sd_symbol(ex) === :σ
+    end
+    @test NL._saem_iso_sd_symbol(:(σ^3 * I)) === nothing
+    @test NL._saem_iso_sd_symbol(:(σ * I)) === nothing
     @test NL._saem_check_outcome_targets(dmm, :σ) == (:σ, Symbol[])
     cfg = NL._saem_resolve_closed_form_config(dmm, NL.SAEM().saem)
     @test cfg.resid_var_param == :σ
     @test !(:σ in NL._saem_numeric_mstep_names(cfg.re_cov_params, cfg.re_mean_params, cfg.resid_var_param, cfg.hmm_emission_params, false, NL.get_names(model.fixed.fixed)))
     w = [0.5, 2.0, 1.0]
     rows = [(cells[1], 1), (cells[2], 2), (get_obs(get_series(get_individuals(dmm)[2])).img[2], 3)]
-    dists = [MvNormal(randn(rng, 16), 0.7) for _ in 1:3]
+    dists = [MvNormal(randn(rng, 16), 0.7^2 * I) for _ in 1:3]
     st = nothing
     for ((c, j), d) in zip(rows, dists)
         s = NL._saem_push_mvnormal_stat(nothing, d, c, Float64)
@@ -2498,7 +2503,7 @@ end
         end
         @formulas begin
             y ~ CategoricalLogits(L3([t], ζ))
-            v ~ MvNormal([a, a * t, 1.0f0], σ)
+            v ~ MvNormal([a, a * t, 1.0f0], σ^2 * I)
         end
     end
     d32 = DataFrame(ID = repeat(1:5, inner = 2), t = repeat([0.0, 1.0], 5), y = [1 + k % 3 for k in 1:10])
