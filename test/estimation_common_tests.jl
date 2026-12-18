@@ -390,7 +390,7 @@ end
         )
         og(EnsembleSerial())   # fills the per-cache memos (outcome families)
         _XSTACK_CALLS[] = 0
-        o1, g1, _ = og(EnsembleSerial())
+        o1, g1, bstars = og(EnsembleSerial())
         n1 = _XSTACK_CALLS[]
         _, g2, _ = og(EnsembleThreads())
         NoLimits._XSPLIT[] = false
@@ -399,9 +399,39 @@ end
         n0 = _XSTACK_CALLS[]
         NoLimits._XSPLIT[] = true
         @test o1 == o0
-        @test isapprox(collect(g1), collect(g0); rtol = 1.0e-9)
+        @test isapprox(collect(g1), collect(g0); rtol = 1.0e-10)
         @test isapprox(collect(g2), collect(g1); rtol = 1.0e-13)
         @test n1 < n0
+        # the batch pass takes the split: weight columns zero, their part in the sink
+        w = NoLimits._xsplit_w(dm, θ)
+        xsplit = (; w = w, sink = [Float64[] for _ in 1:nb])
+        c = mkcache()
+        NoLimits._ba_structures!(c, dm, batch_infos, const_cache)
+        NoLimits._kink_memo!(c, batch_infos)
+        res = NoLimits._laplace_grad_term(
+            dm, batch_infos[1], θ, bstars[1], const_cache, ll_cache, c, 1, nothing;
+            hessian = method.hessian, rng = Random.Xoshiro(0), hmode = hmode, use_cache = false,
+            xtab = NoLimits._batches_refree_table(dm, batch_infos, θ, ll_cache), xsplit = xsplit
+        )
+        @test !isempty(xsplit.sink[1])
+        @test all(iszero, collect(res.grad)[w])
+        # per-batch scores (Wald sandwich, identifiability): each batch adds its own VJP part
+        sb() = [
+            collect(
+                    NoLimits._laplace_objective_and_grad(
+                        dm, batch_infos[bi:bi], θ, const_cache, ll_cache, mkcache();
+                        inner = inner, hessian = method.hessian, cache_opts = method.cache, multistart = ms,
+                        rng = Random.Xoshiro(0), serialization = EnsembleSerial(), hmode = hmode
+                    )[2]
+                ) for bi in 1:nb
+        ]
+        gs = sb()
+        NoLimits._XSPLIT[] = false
+        gs0 = sb()
+        NoLimits._XSPLIT[] = true
+        # per-batch modes are solved afresh: about 4e-10 apart, with or without the split
+        @test isapprox(sum(gs), collect(g1); rtol = 1.0e-8)
+        @test all(k -> isapprox(gs[k], gs0[k]; rtol = 1.0e-12), 1:nb)
     end
 end
 
