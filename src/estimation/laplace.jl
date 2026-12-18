@@ -380,13 +380,11 @@ mutable struct _LaplaceCache{T, B, G, A, H}
     # (modes), and the last solve per batch (`missing`: failed)
     power_mode::Any
     power::Vector{Any}
-    # an Enzyme reverse pass failed in this fit: forward-mode outer gradient from then on
-    rev_failed::Bool
     # explicit inner ctor: the auto outer ctor leaves T unbound for θ_cache=nothing (Aqua, 1.10)
     function _LaplaceCache{T, B, G, A, H}(θ_cache, bstar_cache, grad_cache, ad_cache, hess_cache) where {T, B, G, A, H}
         return new{T, B, G, A, H}(
             θ_cache, bstar_cache, grad_cache, ad_cache, hess_cache, nothing, nothing, nothing, false,
-            nothing, false, nothing, Any[nothing for _ in bstar_cache.b_star], false
+            nothing, false, nothing, Any[nothing for _ in bstar_cache.b_star]
         )
     end
 end
@@ -2945,7 +2943,8 @@ function _laplace_grad_batch(
         use_cache::Bool = false,
         bstar_cache::Union{Nothing, _LaplaceBStarCache} = nothing,
         kink = missing,
-        outer_ad = nothing
+        outer_ad = nothing,
+        rev_full::Bool = true
     )
     nb = get_n_b(batch_info)
     if nb == 0
@@ -3034,7 +3033,7 @@ function _laplace_grad_batch(
             (kink = _kink_active_set(dm, batch_info, θ, b, const_cache, cache)[2])
         g = kink === nothing ? _laplace_grad_batch_rev(
                 outer_ad, hmode, dm, batch_info, θ_vec, b, const_cache, cache, tctx, buf, chol;
-                jitter, max_tries, growth, adaptive, scale_factor
+                jitter, max_tries, growth, adaptive, scale_factor, full = rev_full
             ) : nothing
         if g !== nothing
             bstar_cache === nothing || empty!(bstar_cache.pred_θ[bi])
@@ -3254,16 +3253,19 @@ end
 # Jacobians replaced by vector-Jacobian products:
 #   grad = ∂θ log f - ½ (grad_logdet_θ + corr),  grad_logdet_θ = -Jθ' w,
 #   corr = grad_logdet_b' (chol_b \ Gθ) = Gθ' u,  u = chol_b' \ grad_logdet_b.
-# The θ[o] columns of Jθ and Gθ come from the forward one-pass derivatives over (θ[o], b);
-# the θ[p] columns (prior-only fixed effects: the one-pass kernel takes them from the
-# prior alone) and ∂θ log f from one reverse pass of `_laplace_rev_scalar`. `nothing`:
-# use the forward path.
+# FOCEI: the θ[o] columns of Jθ and Gθ come from the forward one-pass derivatives over
+# (θ[o], b); the θ[p] columns (prior-only fixed effects: the one-pass kernel takes them from
+# the prior alone) and ∂θ log f from one reverse pass of `_laplace_rev_scalar`. Laplace
+# (exact Hessian): the forward pass runs over b alone and all of θ comes from the reverse
+# pass, with log f in place of the prior. Not for FOCEI: its H is not ∇²_b log f.
+# `nothing`: use the forward path.
 function _laplace_grad_batch_rev(
         ad, hmode, dm::DataModel, info::REBatchInfo, θ::ComponentArray, b,
         const_cache::REConstantsCache, cache::_LLCache, tctx, buf, chol;
-        jitter, max_tries, growth, adaptive, scale_factor
+        jitter, max_tries, growth, adaptive, scale_factor, full::Bool = true
     )
-    o, p = _onepass_split!(buf, dm, θ)
+    full = full && hmode isa _ExactHess
+    o, p = full ? (Int[], collect(eachindex(θ))) : _onepass_split!(buf, dm, θ)
     fast = _onepass_logdet_derivatives(
         hmode, dm, info, θ, b, const_cache, cache, tctx; split = (o, p), prior_cols = false
     )
@@ -3277,26 +3279,28 @@ function _laplace_grad_batch_rev(
             chol, fast.Hex; jitter, max_tries, growth, adaptive, scale_factor
         )
     u = chol_b' \ grad_logdet_b
-    g = _laplace_rev_gradient(ad, dm, info, θ, b, const_cache, cache, w, u, p)
+    lp = full ? _laplace_logf_batch : _re_prior_logf_batch
+    g = _laplace_rev_gradient(ad, dm, info, θ, b, const_cache, cache, w, u, p, lp)
+    full && return g
     return g .- 0.5 .* (fast.Gθ' * u .- fast.Jθ' * w)
 end
 
 # ∂θ of `_laplace_rev_scalar` with `ad` (DifferentiationInterface); the cache is the
 # function's scratch state.
-function _laplace_rev_gradient(ad, dm, info, θ, b, const_cache, cache, w, u, p)
+function _laplace_rev_gradient(ad, dm, info, θ, b, const_cache, cache, w, u, p, lp)
     DI = Optimization.OptimizationBase.DifferentiationInterface
     return DI.gradient(
         _laplace_rev_scalar, ad, Vector{Float64}(θ), DI.Constant(θ), DI.Constant(p),
         DI.Constant(dm), DI.Constant(info), DI.Constant(b), DI.Constant(const_cache),
-        DI.Cache(cache), DI.Constant(w), DI.Constant(u)
+        DI.Cache(cache), DI.Constant(w), DI.Constant(u), DI.Constant(lp)
     )
 end
 
-# log f(θ, b) + ½ wᵀ vech(∇²_b log p) - ½ uᵀ ∇_b log p, log p the batch RE prior evaluated
-# at θ with only the θ[p] entries taken from x, so that the prior rows reach θ[p] alone.
-# H entries and the u-direction derivative from single-partial duals: Enzyme cannot type
-# the multi-partial nested duals of `ForwardDiff.hessian` (EnzymeNoTypeError).
-function _laplace_rev_scalar(x, θ0, p, dm, info, b, const_cache, cache, w, u)
+# log f(θ, b) + ½ wᵀ vech(∇²_b log p) - ½ uᵀ ∇_b log p, log p = `lp` (the batch RE prior, or
+# log f itself) evaluated at θ with only the θ[p] entries taken from x, so that the prior
+# rows reach θ[p] alone. H entries and the u-direction derivative from single-partial duals:
+# Enzyme cannot type the multi-partial nested duals of `ForwardDiff.hessian` (EnzymeNoTypeError).
+function _laplace_rev_scalar(x, θ0, p, dm, info, b, const_cache, cache, w, u, lp::LP) where {LP}
     θ = ComponentArray(x, getaxes(θ0))
     lf = _laplace_logf_batch(dm, info, θ, b, const_cache, cache)
     isempty(p) && return lf
@@ -3315,12 +3319,12 @@ function _laplace_rev_scalar(x, θ0, p, dm, info, b, const_cache, cache, w, u)
                     ForwardDiff.Dual{TI}(Float64(l == j), 0.0)
                 ) for l in 1:nb
         ]
-        y = _re_prior_logf_batch(dm, info, θp, bh, const_cache, cache)
+        y = lp(dm, info, θp, bh, const_cache, cache)
         acc += w[k] * ForwardDiff.partials(ForwardDiff.partials(y, 1), 1)
     end
     TD = ForwardDiff.Tag{_TagRevDir, Float64}
     bd = [ForwardDiff.Dual{TD}(b[l], u[l]) for l in 1:nb]
-    gu = ForwardDiff.partials(_re_prior_logf_batch(dm, info, θp, bd, const_cache, cache), 1)
+    gu = ForwardDiff.partials(lp(dm, info, θp, bd, const_cache, cache), 1)
     return lf + 0.5 * acc - 0.5 * gu
 end
 
@@ -3598,11 +3602,11 @@ Hessian that is not positive definite.
 - `adtype`: backend for the θ-derivatives of the analytic outer gradient. The default
   `AutoForwardDiff()` runs the model about (number of free parameters)/12 times per batch and
   gradient. `AutoEnzyme()` (requires `using Enzyme`) takes them in reverse mode instead: one
-  reverse pass per batch, plus a forward pass over the fixed effects that enter `@formulas`
-  and the random effects, so fixed effects that enter only
-  random-effects distributions, such as a network on covariates in a random-effect mean, no
-  longer add model evaluations. Use it for large networks there; it is slower for small
-  models. It applies to Float64 gradients with the default trace log-determinant gradient
+  reverse pass per batch for all fixed effects, plus a forward pass over the random effects,
+  so a network in a random-effect mean or in `@formulas` no longer adds model evaluations.
+  Where Enzyme cannot differentiate the observation model this way, the fixed effects that
+  enter `@formulas` move to the forward pass (as in `FOCEI`) with one warning. Use it for large networks; it
+  is slower for small models. It applies to Float64 gradients with the default trace log-determinant gradient
   (`use_hutchinson = false`); batches handled by the nested (block-arrow), kink, support-edge
   or mixture paths, FOCE (`interaction = false`), models with a differential equation, Wald
   Hessians and other backends use the forward-mode gradient. Enzyme cannot differentiate
@@ -3985,7 +3989,7 @@ function _laplace_grad_term(
         )
         res === nothing || return res
     end
-    grad_batch(oa) = _laplace_grad_batch(
+    grad_batch(oa, full = false) = _laplace_grad_batch(
         dm, info, θ, b, const_cache, cache, ebe_cache.ad_cache, bi;
         jitter = hessian.jitter,
         max_tries = hessian.max_tries,
@@ -4001,21 +4005,39 @@ function _laplace_grad_term(
         use_cache = use_cache,
         bstar_cache = ebe_cache.bstar_cache,
         kink = kink,
-        outer_ad = oa
+        outer_ad = oa,
+        rev_full = full
     )
-    if outer_ad !== nothing && !ebe_cache.rev_failed
-        try
-            return grad_batch(outer_ad)
-        catch e
-            _is_enzyme_error(e) || rethrow()
-            # the reverse passes run on one task (#375), so the flag needs no lock
-            ebe_cache.rev_failed = true
-            @warn "Reverse mode could not differentiate this model's random-effects " *
-                "distributions; the forward-mode gradient is used instead." error = nameof(typeof(e))
+    if outer_ad !== nothing
+        # Laplace: all of θ in reverse mode; after an Enzyme error θ[o] in forward mode, and
+        # after a second one forward mode only.
+        for full in (h isa _ExactHess, false)
+            _rev_failed(dm, outer_ad, full) && continue
+            try
+                return grad_batch(outer_ad, full)
+            catch e
+                _is_enzyme_error(e) || rethrow()
+                _rev_failed!(dm, outer_ad, full)
+                @warn (
+                    full ? "Reverse mode could not differentiate the observation model; the " *
+                        "fixed effects that enter `@formulas` use the slower forward pass for this " *
+                        "model and backend in this Julia session." :
+                        "Reverse mode could not differentiate this model; the forward-mode " *
+                        "gradient is used for this model and backend in this Julia session."
+                ) error = nameof(typeof(e))
+            end
         end
     end
     return grad_batch(nothing)
 end
+
+# Enzyme failures per DataModel type, backend and pass (`full`: all of θ), kept for the
+# session so that a failed compile (several seconds) is not retried on every gradient call.
+const _REV_FAILED = Set{Tuple{DataType, DataType, Bool}}()
+const _REV_FAILED_LOCK = ReentrantLock()
+_rev_key(dm, ad, full) = (typeof(dm), typeof(ad), full)
+_rev_failed(dm, ad, full::Bool) = lock(() -> _rev_key(dm, ad, full) in _REV_FAILED, _REV_FAILED_LOCK)
+_rev_failed!(dm, ad, full::Bool) = lock(() -> push!(_REV_FAILED, _rev_key(dm, ad, full)), _REV_FAILED_LOCK)
 
 _is_enzyme_error(e) = startswith(string(parentmodule(typeof(e))), "Enzyme")
 
@@ -4158,7 +4180,7 @@ function _laplace_objective_and_grad_impl(
         # Each task owns cache slot `c` (see _laplace_get_bstar!); per-batch results are
         # reduced below in batch order. Enzyme reverse passes on several tasks at once
         # crash Julia 1.12 (#375): they run on one task.
-        ntasks = outer_ad === nothing || ebe_cache.rev_failed ? length(caches) : 1
+        ntasks = outer_ad === nothing || _rev_failed(dm, outer_ad, false) ? length(caches) : 1
         _laplace_foreach_batch(ebe_cache, length(batch_infos), caches; ntasks) do bi, cache_c, pool
             bad[] && return
             active !== nothing && !(bi in active) && return

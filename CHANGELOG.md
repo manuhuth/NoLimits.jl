@@ -115,7 +115,7 @@
   The gradient formula is unchanged; its Jacobians with respect to the fixed effects are
   replaced by vector-Jacobian products, one reverse pass per batch, while the fixed effects
   that enter `@formulas` or the ODE blocks keep the forward pass they share with the random
-  effects. A network in a random-effect mean no longer multiplies the cost of a gradient by
+  effects (for `Laplace` see the next entry). A network in a random-effect mean no longer multiplies the cost of a gradient by
   its number of weights: on a head with 6,161 weights over 768-dimensional embeddings, 100
   individuals, a Laplace gradient makes 6 network calls per individual instead of 517
   and agrees with the default gradient to about 1e-16 relative. The default `AutoForwardDiff()` path is unchanged and remains faster for small
@@ -124,6 +124,23 @@
   reverse passes run on one task (#375), and an Enzyme error falls back to the forward-mode
   gradient with one warning.
   `GHQuadrature` still supports forward mode only, which its docstring now states.
+- `Laplace` with `adtype = AutoEnzyme()` also takes the derivatives with respect to the
+  fixed effects that enter `@formulas` in reverse mode (#709): the reverse pass now carries
+  the log-determinant and mode-correction terms of the whole log-density, as it did for the
+  random-effects distributions, and the forward pass runs over the random effects alone. A
+  network in the observation model (a decoder, or a head on a per-row covariate) no longer
+  multiplies the cost of a gradient by its number of weights: for a decoder on one random
+  effect and a covariate, 20 individuals with 5 observations, one `objective_and_gradient`
+  call (inner mode solve included) took 0.70 s and 669 network calls per individual in
+  forward mode against 0.011 s and 194 calls in reverse mode at 1,185 weights, and 9.4 s and
+  4,566 calls against 0.076 s and 206 calls at 10,501 weights, with the gradients equal to
+  about 1e-16 relative. Where Enzyme cannot differentiate the observation model this way
+  (for example under `Enzyme.API.strictAliasing!(false)`, which models with a numerical ODE
+  need), those fixed effects move to the forward pass with one warning, and the failure is
+  remembered for the Julia session so that it is not compiled again on every gradient;
+  `FOCEI` keeps them in the forward pass. Scalar random effects in `@formulas` are now read
+  through a static index instead of the bounds-checked `getproperty`, on which Enzyme failed
+  in the per-row likelihood loops ("Illegal replace ficticious phi"); results are unchanged.
 - `SAEM` and `MCEM` update the generator of a `ContinuousTimeDiscreteStatesHMM` without
   the numeric optimizer, from the expected numbers of jumps and the expected times in each
   state, both exact given the random effects:
@@ -179,6 +196,11 @@
 
 ### Bug fixes
 
+- `Laplace` and `FOCEI` with `adtype = AutoEnzyme()` gave wrong gradients, without a
+  warning, for batches with 3 or more random-effect coordinates (a vector random effect, or
+  random effects on two grouping levels): the reverse pass paired the Hessian weights with
+  the Hessian entries in a different order. This affected the development version since the
+  reverse-mode outer gradient (#709) and no release.
 - `SAEM` no longer throws during setup when a fixed effect enters a random-effect
   distribution through a function with a restricted domain, for example `log(Emax)` with a
   start below 0.105 (#725). The setup probes that look for parameters scaling a random

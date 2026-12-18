@@ -358,7 +358,7 @@ end
     H = ForwardDiff.hessian(bb -> lp(dm, info, θ, bb, cc, llc), b)
     gb = ForwardDiff.gradient(bb -> lp(dm, info, θ, bb, cc, llc), b)
     wH = sum(w[k] * H[i, j] for (k, (i, j)) in enumerate((i, j) for j in 1:nb for i in 1:j))
-    v = NoLimits._laplace_rev_scalar(collect(θ), θ, collect(eachindex(θ)), dm, info, b, cc, llc, w, u)
+    v = NoLimits._laplace_rev_scalar(collect(θ), θ, collect(eachindex(θ)), dm, info, b, cc, llc, w, u, lp)
     lf = NoLimits._laplace_logf_batch(dm, info, θ, b, cc, llc)
     @test v ≈ lf + 0.5 * wH - 0.5 * dot(u, gb) rtol = 1.0e-10
 end
