@@ -11,6 +11,15 @@ using Distributions
 
 RuntimeGeneratedFunctions.init(@__MODULE__)
 
+# Scalar random effects are read through a static index: the bounds-checked `getproperty`
+# path breaks Enzyme's reverse loop caching (#709). Vector random effects keep `getproperty`.
+_re_bind(x, ::Val{s}) where {s} = getproperty(x, s)
+@generated function _re_bind(x::ComponentArrays.ComponentVector{T, A, Tuple{Ax}}, ::Val{s}) where {T, A, Ax, s}
+    i = getproperty(ComponentArrays.indexmap(Ax), s)
+    i isa Int && return :(@inbounds ComponentArrays.getdata(x)[$i])
+    return :(getproperty(x, $(QuoteNode(s))))
+end
+
 struct FormulasMeta
     obs_names::Vector{Symbol}
 end
@@ -914,7 +923,7 @@ function _formulas_build_formulas_expr(
         end
     end
     for s in re_used
-        push!(binds, :($(s) = getproperty(random_effects, $(QuoteNode(s)))))
+        push!(binds, :($(s) = _re_bind(random_effects, Val($(QuoteNode(s))))))
     end
     # Helpers and model functions outside call heads (`h.(v)`, `map(h, v)`) need a local.
     for s in helper_names
