@@ -66,6 +66,14 @@
   `Laplace`, `FOCEI` and the other methods already do (#646).
 - `VEM` uses the split per-batch gradient also when it needs as many ForwardDiff passes as
   the joint gradient; on ODE models this saved 0 to 11 percent of the fit time.
+- `VEM` refinement: when the objective is finite but its ForwardDiff gradient is not (an
+  overflow at a tail quadrature node), the gradient is taken by central finite differences;
+  the count is in `get_notes(res).refine_fd_gradients`. Before, the refinement stopped
+  without an iteration and the fit was reported as not converged.
+- Wald `vcov = :sandwich` for `Laplace` and `FOCEI` fits computes the per-batch scores by
+  automatic differentiation instead of finite differences (11 percent faster in benchmarks).
+  Standard errors change by up to about 0.3 percent at the default ODE tolerances and agree
+  to about 1e-6 at tight tolerances.
 - Lux networks (`NNParameters`) no longer copy their weights on each Float64 call: outside
   Enzyme the layers read views of the flat parameter vector, and a vector input is passed
   as a column without a copy. A network weight block used only as a model-function argument

@@ -1106,12 +1106,28 @@ function _compute_uq_wald_re(
                 end
                 return obj_bi == Inf ? Inf : Float64(obj_bi)
             end
-            g = _gradient_fd_from_obj(
-                obj_b, xhat_active;
-                abs_step = fd_abs_step,
-                rel_step = fd_rel_step,
-                max_tries = fd_max_tries
-            )
+            # per-batch score by AD for Laplace/FOCEI; finite differences only for GHQ
+            g = if approx_method isa GHQuadrature
+                _gradient_fd_from_obj(
+                    obj_b, xhat_active;
+                    abs_step = fd_abs_step,
+                    rel_step = fd_rel_step,
+                    max_tries = fd_max_tries
+                )
+            else
+                _, g_b, _ = _laplace_objective_and_grad(
+                    dm, info_single, _θu_from_active(xhat_active), const_cache, ll_cache, ebe_cache_i;
+                    inner = inner_fd,
+                    hessian = approx_method.hessian,
+                    cache_opts = cache_opts,
+                    multistart = approx_method.multistart,
+                    rng = Random.Xoshiro(seed_i),
+                    serialization = serialization_use,
+                    hmode = hmode_use
+                )
+                J_b = ForwardDiff.jacobian(x -> collect(_θu_from_active(x)), xhat_active)
+                J_b' * collect(g_b)
+            end
             B .+= g * g'
         end
         B = 0.5 .* (B .+ B')
