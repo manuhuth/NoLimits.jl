@@ -1,8 +1,11 @@
-# Float32 fits (#412). `fit_model(dm, method; precision = Float32)` builds a Float32 twin of
-# the model and the data and carries it in the likelihood cache (`_LLCache.twin`). The
-# optimizer iterate, priors, penalties, random-effect state and all linear algebra stay
-# Float64; each likelihood evaluation casts θ and η to Float32 (`_ll_twin`), evaluates on the
-# twin, and returns the value in the Float64 type, so sums over individuals run in Float64.
+# Float32 fits (#412). Two paths, chosen by the method and its adtype:
+# - MLE/MAP under ForwardDiff (and other non-Enzyme backends): the converted Float32 model and
+#   data are fitted with a Float32 iterate (PR #727), so duals and network buffers are Float32;
+#   the result is reported in Float64 against the caller's DataModel (`_float64_fit_result`).
+# - MLE/MAP under AutoEnzyme, and VEM/SAEM/MCEM: a Float32 twin of the model and the data rides
+#   in the likelihood cache (`_LLCache.twin`). The iterate, priors, penalties, random-effect
+#   state and linear algebra stay Float64; each likelihood evaluation casts θ and η to Float32
+#   (`_ll_twin`) and returns its value in the Float64 type, so sums run in Float64.
 
 const _Float32Blocks = Union{
     RealNumber, RealVector, RealPSDMatrix, RealDiagonalMatrix, NNParameters,
@@ -15,6 +18,11 @@ _f32(x::AbstractArray{<:AbstractFloat}) = Float32.(x)
 _f32(x::AbstractArray{<:AbstractArray}) = map(_f32, x)
 _f32(x::NamedTuple) = map(_f32, x)
 _f32(x) = x
+
+_f64(x::Float32) = Float64(x)
+_f64(x::AbstractArray{Float32}) = Float64.(x)
+_f64(x::NamedTuple) = map(_f64, x)
+_f64(x) = x
 
 # Float32-valued twin of a value: Float64 and ForwardDiff duals of Float64 (nested too) keep
 # their partials, now in Float32.
@@ -74,10 +82,48 @@ function _check_precision(dm::DataModel, method, precision)
     return nothing
 end
 
-# A copy of the block with every floating-point field in Float32. Priors are not used by the
-# twin (they are evaluated in Float64 on the caller's model), so they are kept as they are.
+# A copy of the block with every floating-point field, and the prior, in Float32. The twin path
+# evaluates priors on the caller's Float64 model and ignores these.
 function _float32_block(p::T) where {T <: _Float32Blocks}
-    return Base.typename(T).wrapper(map(f -> _f32(getfield(p, f)), fieldnames(T))...)
+    vals = map(fieldnames(T)) do f
+        v = getfield(p, f)
+        f === :prior ? _float32_prior(v) : _f32(v)
+    end
+    return Base.typename(T).wrapper(vals...)
+end
+
+# Priors are rebuilt from their parameters where the family allows it; `_check_float32_priors`
+# rejects any prior that still evaluates in another type (Float32 iterate only).
+_float32_prior(d) = d
+_float32_prior(d::AbstractVector{<:UnivariateDistribution}) = map(_float32_prior, d)
+_float32_prior(d::Distributions.Product) = Distributions.Product(map(_float32_prior, d.v))
+function _float32_prior(d::UnivariateDistribution)
+    d isa Flat && return d
+    return try
+        Base.typename(typeof(d)).wrapper(map(_f32, Distributions.params(d))...)
+    catch
+        d
+    end
+end
+function _float32_prior(d::MvNormal)
+    Σ = d.Σ
+    Σ32 = Σ isa Distributions.PDMats.ScalMat ? Distributions.PDMats.ScalMat(Σ.dim, Float32(Σ.value)) :
+        Σ isa Distributions.PDMats.PDiagMat ? Distributions.PDMats.PDiagMat(Float32.(Σ.diag)) : Float32.(Matrix(Σ))
+    return MvNormal(Float32.(d.μ), Σ32)
+end
+
+function _check_float32_priors(fe::FixedEffects)
+    θ = get_θ0_untransformed(fe)
+    priors = get_priors(fe)
+    for n in keys(priors)
+        p = getfield(priors, n)
+        p isa Priorless && continue
+        T = typeof(_logprior_eval(p, getproperty(θ, n)))
+        T === Float32 || throw(
+            ArgumentError("precision = Float32: the prior of $(n) evaluates its log-density in $(T). Use a prior whose parameters convert to Float32 (univariate families, vectors or products of them, MvNormal), or adtype = AutoEnzyme(), which evaluates priors in Float64.")
+        )
+    end
+    return nothing
 end
 
 # Each individual's log-likelihood is converted to the parameter eltype, so a Float64 term
@@ -138,6 +184,9 @@ end
 
 _float32_method(m::Union{MLE, MAP}) = _with_fields(m, (; optim_kwargs = _float32_optim_kwargs(m)))
 _float32_method(m) = m
+# Float32 iterate: the bounds too.
+_float32_iterate_method(m::Union{MLE, MAP}) = _with_fields(_float32_method(m), (; lb = _f32(m.lb), ub = _f32(m.ub)))
+_float32_iterate(m) = m isa Union{MLE, MAP} && !(m.adtype isa Optimization.AutoEnzyme)
 
 # Float32 twin of `dm`: fixed effects, data columns and the row time `t` in Float32. The
 # constructor stores times in Float64 (event bookkeeping, unused without a DE), so the time
@@ -183,31 +232,66 @@ _f32_cell(x) = x
 _f32_cell(x::AbstractArray) = copyto!(similar(x, _f32_eltype(eltype(x))), x)
 _f32_eltype(T) = T === Float64 ? Float32 : T === Union{Missing, Float64} ? Union{Missing, Float32} : T
 
-# The Float32 phase, then (MLE/MAP, `float32_polish = true`) a Float64 fit from its estimate.
-# EM-type fits get no polish: their Monte Carlo noise is far above Float32 resolution.
-function _fit_model_float32(dm::DataModel, method, args...; float32_polish::Bool = true, kwargs...)
+# The Float32 phase, then (MLE/MAP, `float32_polish = true`) a Float64 fit from its estimate,
+# only when the Float32 phase stopped on a zero step. EM-type fits get no polish: their Monte
+# Carlo noise is far above Float32 resolution.
+function _fit_model_float32(dm::DataModel, method, args...; float32_polish::Bool = true, store_data_model::Bool = true, kwargs...)
     dm32 = _float32_data_model(dm)
     _check_float32_likelihood(dm, dm32)
-    t32 = @elapsed res32 = fit_model(dm, _float32_method(method), args...; _float32_twin = dm32, kwargs...)
+    t32 = @elapsed res32 = _float32_iterate(method) ?
+        _fit_float32_iterate(dm, dm32, method, args...; store_data_model, kwargs...) :
+        fit_model(dm, _float32_method(method), args...; _float32_twin = dm32, store_data_model, kwargs...)
     method isa Union{MLE, MAP} || return res32
     stall = _float32_zero_step(get_raw(res32))
-    if !float32_polish
-        res32 = _with_fields(res32, (; method = method))
+    phase = (; iterations = get_iterations(get_result(res32)), time = t32, objective = get_objective(res32), zero_step = stall)
+    if !(stall && float32_polish)
         stall && @warn "precision = Float32: the optimizer stopped on a zero step with the gradient not converged; the objective cannot decrease further at Float32 resolution. Continue in Float64 from this estimate (`float32_polish = true`, the default, or `fit_model(dm, method; theta_0_untransformed = get_params(res; scale = :untransformed))`)."
-        return res32
+        reason = stall ? :disabled : :no_zero_step
+        return _with_float32_notes(res32, method, phase, (; ran = false, reason, iterations = 0, time = 0.0))
     end
-    kw = merge(NamedTuple(kwargs), (; theta_0_untransformed = get_params(res32; scale = :untransformed)))
+    kw = merge(NamedTuple(kwargs), (; store_data_model, theta_0_untransformed = get_params(res32; scale = :untransformed)))
     tp = @elapsed res = fit_model(dm, method, args...; kw...)
-    r, r32 = get_result(res), get_result(res32)
-    n32, np = get_iterations(r32), get_iterations(r)
-    notes = merge(
-        r.notes, (;
-            float32_phase = (; iterations = n32, time = t32, objective = get_objective(res32), zero_step = stall),
-            float64_polish = (; iterations = np, time = tp),
-        )
+    polish = (; ran = true, reason = :zero_step, iterations = get_iterations(get_result(res)), time = tp)
+    out = _with_float32_notes(res, method, phase, polish)
+    return _with_fields(out, (; fit_kwargs = res32.fit_kwargs))
+end
+
+function _with_float32_notes(res::FitResult, method, phase, polish)
+    r = get_result(res)
+    notes = merge(r.notes, (; float32_phase = phase, float64_polish = polish))
+    result = FrequentistResult(r.solution, r.objective, phase.iterations + polish.iterations, r.raw, notes)
+    return _with_fields(res, (; method, result))
+end
+
+# The Float32 iterate of PR #727: fits the converted model and data, reports in Float64.
+function _fit_float32_iterate(dm::DataModel, dm32::DataModel, method, args...; store_data_model::Bool = true, kwargs...)
+    method isa MAP && _check_float32_priors(get_fixed(get_model(dm32)))
+    kw = NamedTuple(kwargs)
+    for k in (:constants, :penalty)
+        haskey(kw, k) && (kw = merge(kw, NamedTuple{(k,)}((_f32(_as_namedtuple(kw[k])),))))
+    end
+    if get(kw, :theta_0_untransformed, nothing) !== nothing
+        θ0 = _coerce_theta_0(dm, kw.theta_0_untransformed)
+        kw = merge(kw, (; theta_0_untransformed = ComponentArray(Float32.(getdata(θ0)), getaxes(θ0))))
+    end
+    res = fit_model(dm32, _float32_iterate_method(method), args...; store_data_model = false, kw...)
+    return _float64_fit_result(res, dm, method, store_data_model)
+end
+
+# Estimates and objective in Float64, the caller's method and DataModel. The natural-scale
+# values come from the Float64 inverse transform of the upcast transformed vector.
+function _float64_fit_result(res::FitResult, dm::DataModel, method, store_data_model::Bool)
+    fe = get_fixed(get_model(dm))
+    s = res.summary
+    θt = _f64(s.params.transformed)
+    params = FitParameters(θt, get_inverse_transform(fe)(θt))
+    summary = FitSummary(Float64(s.objective), s.converged, params, s.notes)
+    r = res.result
+    result = FrequentistResult(r.solution, Float64(r.objective), r.iterations, r.raw, r.notes)
+    return FitResult(
+        method, result, summary, res.diagnostics, store_data_model ? dm : nothing,
+        res.fit_args, merge(map(_f64, res.fit_kwargs), (; store_data_model))
     )
-    result = FrequentistResult(r.solution, r.objective, n32 + np, r.raw, notes)
-    return FitResult(method, result, res.summary, res.diagnostics, res.data_model, res.fit_args, res32.fit_kwargs)
 end
 
 # L-BFGS stopped although the gradient test failed, with no change in x or f: the line search

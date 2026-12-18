@@ -932,7 +932,8 @@ end
             fit(adt) = fit_model(dm, method(; adtype = adt, optim_kwargs = (; maxiters = 5)); precision = Float32, float32_polish = false)
             r = fit(NoLimits.Optimization.AutoEnzyme())
             r_fd = fit(NoLimits.Optimization.AutoForwardDiff())
-            @test eltype(NoLimits.get_raw(r).minimizer) === Float64   # Float64 iterate (#412)
+            @test eltype(NoLimits.get_raw(r).minimizer) === Float64   # Enzyme: Float64 iterate (#412)
+            @test eltype(NoLimits.get_raw(r_fd).minimizer) === Float32   # ForwardDiff: Float32 iterate
             @test collect(NoLimits.get_raw(r).minimizer) ≈ collect(NoLimits.get_raw(r_fd).minimizer) rtol = 1.0e-3
             @test isfinite(get_objective(r))
         end

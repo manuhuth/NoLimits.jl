@@ -2520,5 +2520,5 @@ end
         @test ll32 ≈ NL.loglikelihood(dm, θ, ComponentArray(); serialization = NL.EnsembleSerial()) rtol = 1.0e-5
     end
     r32 = fit_model(DataModel(m32, d32m; primary_id = :ID, time_col = :t), NL.MLE(; optim_kwargs = (; maxiters = 20)); precision = Float32)
-    @test eltype(NL.get_raw(r32).minimizer) === Float64 && isfinite(NL.get_objective(r32))   # Float64 iterate
+    @test eltype(NL.get_raw(r32).minimizer) === Float32 && isfinite(NL.get_objective(r32))   # ForwardDiff: Float32 iterate
 end

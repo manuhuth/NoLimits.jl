@@ -4351,32 +4351,39 @@ Fit a model to data using the specified estimation method.
   non-finite log-density falls back to the prior mean. The `MCEM_IS` importance-sampling
   E-step does not use it. `nothing` keeps the default behaviour.
 - `store_data_model::Bool = true`: whether to store a reference to `dm` in the result.
-- `precision = Float64`: floating-point type of the likelihood evaluation. With `Float32`
-  each evaluation of the conditional likelihood (network and other model functions,
-  observations, covariates and their ForwardDiff duals) runs in Float32 on a converted copy
-  of the model and the data. This reduces the memory and time of that evaluation and of
-  Enzyme gradients; ForwardDiff still seeds Float64 duals of all parameters and casts them
-  at every evaluation, so its memory falls only where the network evaluation is large
-  compared with the number of parameters. The optimizer
-  state, the sum over individuals, priors, penalties, random-effect distributions and
-  state, and all linear algebra stay Float64, and the result is reported in Float64 against
-  `dm`. Supported for `MLE` and `MAP` (models without random effects) and for `VEM`, `SAEM`
-  and `MCEM`; not for `Laplace`, `FOCEI`, `GHQuadrature`, `MCMC` or other methods. Also not
-  supported: a `@DifferentialEquation` block, `DataModel` weights, dynamic covariates, and
-  parameter blocks other than `RealNumber`, `RealVector`, `RealPSDMatrix`,
-  `RealDiagonalMatrix`, `NNParameters` (also `FFNNParameters`), `SoftTreeParameters` and
-  `SplineParameters`; these raise an `ArgumentError`. A Float64 constant in `@formulas`
-  (e.g. `Normal(μ, 0.1)`) would promote the likelihood and is rejected when the fit
-  starts; write it as `0.1f0`. For `MLE`/`MAP` the default Optim.jl gradient tolerance
-  of the Float32 phase becomes `sqrt(eps(Float32))` unless `optim_kwargs` sets `g_abstol`.
+- `precision = Float64`: floating-point type of the fit. With `Float32` the model functions
+  (networks among them), observations and covariates are converted once, when the fit starts;
+  `dm` itself is not changed. How far Float32 reaches depends on the method and its `adtype`:
+  - `MLE` and `MAP` (models without random effects) under ForwardDiff, the default: the
+    optimizer iterate, bounds, priors, constants, penalties and ForwardDiff duals are Float32
+    too, which halves the memory of the gradient. Priors must convert to Float32 (univariate
+    families, vectors or products of them, `MvNormal`). [`get_raw`](@ref) keeps the Float32
+    optimizer state, or the Float64 state of the polish when it ran.
+  - `MLE` and `MAP` under `AutoEnzyme()`, and `VEM`, `SAEM` and `MCEM`: each likelihood
+    evaluation runs in Float32 on a converted copy of the model and the data, while the
+    optimizer iterate, the sum over individuals, priors, penalties, random-effect
+    distributions and state, and all linear algebra stay Float64.
+  In both cases the result reports parameters and objective in Float64 against `dm`, so
+  summaries, UQ and plotting run in Float64. Not supported: `Laplace`, `FOCEI`,
+  `GHQuadrature`, `MCMC` and other methods, a `@DifferentialEquation` block, `DataModel`
+  weights, dynamic covariates, and parameter blocks other than `RealNumber`, `RealVector`,
+  `RealPSDMatrix`, `RealDiagonalMatrix`, `NNParameters` (also `FFNNParameters`),
+  `SoftTreeParameters` and `SplineParameters`; these raise an `ArgumentError`. A Float64
+  constant in `@formulas` (e.g. `Normal(μ, 0.1)`) would promote the likelihood and is
+  rejected when the fit starts; write it as `0.1f0`. For `MLE`/`MAP` the default Optim.jl
+  gradient tolerance of the Float32 phase becomes `sqrt(eps(Float32))` unless `optim_kwargs`
+  sets `g_abstol`.
 - `float32_polish = true`: `MLE`/`MAP` with `precision = Float32` only. Below the Float32
   resolution of the objective the line search finds no decrease and L-BFGS stops on a zero
-  step with the gradient not converged. With `true` the fit continues in Float64 from the
-  Float32 estimate; [`get_notes`](@ref) reports the iterations, time and objective of the
-  `float32_phase` and the iterations and time of the `float64_polish`, and
-  [`get_iterations`](@ref) their sum. Both phases use the method's `optim_kwargs`, so
-  `maxiters` applies to each. With `false` the Float32 estimate is returned, with a
-  warning if it stopped on a zero step.
+  step (no change in the parameters or the objective) with the gradient not converged. Only
+  then, with `true`, the fit continues in Float64 from the Float32 estimate; a Float32 phase
+  that converged or stopped on `maxiters` is returned as it is. [`get_notes`](@ref) reports
+  the iterations, time, objective and `zero_step` flag of the `float32_phase`, and for the
+  `float64_polish` whether it `ran`, the `reason` (`:zero_step`, `:no_zero_step`, or
+  `:disabled` with `float32_polish = false`), its iterations and time;
+  [`get_iterations`](@ref) is the sum of both phases. The polish uses the method's
+  `optim_kwargs`, so `maxiters` applies to each phase. With `false` a zero-step stop is
+  returned as it is, with a warning.
 - `pooled_init = false`: warm-start the fit from a quick [`Pooled`](@ref) pre-fit.
   `true` runs `Pooled(optim_kwargs=(; maxiters=50))` with the `lb`, `ub` and
   `ignore_model_bounds` of `method` (when `method` has them), so the pre-fit searches

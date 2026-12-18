@@ -1122,21 +1122,30 @@ _nl412_probe(x) = (lock(() -> push!(_NL412_SEEN, typeof(x)), _NL412_LOCK); x)
     @test eltype(p32) === Float64
     @test eltype(NoLimits.get_params(r32; scale = :transformed)) === Float64
     @test NoLimits.get_objective(r32) isa Float64
-    # the optimizer iterate stays Float64; the Float32 phase and the Float64 polish are reported
-    @test eltype(NoLimits.get_raw(r32).minimizer) === Float64
+    # under ForwardDiff the optimizer iterate is Float32 (#727); the phases are reported, and
+    # the polish runs only after a zero-step stop
     n32 = NoLimits.get_notes(r32)
+    @test eltype(NoLimits.get_raw(r32).minimizer) === (n32.float64_polish.ran ? Float64 : Float32)
     @test n32.float32_phase.iterations + n32.float64_polish.iterations == NoLimits.get_iterations(r32)
-    @test n32.float32_phase.time > 0 && n32.float64_polish.time > 0
+    @test n32.float32_phase.time > 0
+    @test n32.float64_polish.ran == n32.float32_phase.zero_step
+    @test n32.float64_polish.reason === (n32.float64_polish.ran ? :zero_step : :no_zero_step)
+    # a Float32 phase stopped on maxiters is not polished
+    rmx = fit_model(dm, NoLimits.MLE(; optim_kwargs = (; maxiters = 2)); precision = Float32)
+    nmx = NoLimits.get_notes(rmx)
+    @test !nmx.float32_phase.zero_step && !nmx.float64_polish.ran && nmx.float64_polish.reason === :no_zero_step
+    @test NoLimits.get_iterations(rmx) == nmx.float32_phase.iterations
+    @test eltype(NoLimits.get_raw(rmx).minimizer) === Float32
     @test NoLimits.get_method(r32) isa NoLimits.MLE
     @test NoLimits.get_converged(r32) === true
     @test NoLimits.get_data_model(r32) === dm
     @test isapprox(collect(p32), collect(p64); atol = 1.0e-4)
     @test isapprox(NoLimits.get_objective(r32), NoLimits.get_objective(r64); rtol = 1.0e-5)
-    # an estimate on a bound of the Float32 phase is a valid start of the polish
+    # bounds convert to Float32 with the iterate
     ubm = NoLimits.MLE(; ub = (; a = p64.a - 0.05))
     rb = fit_model(dm, ubm; precision = Float32)
     @test NoLimits.get_params(rb; scale = :untransformed).a ≈ p64.a - 0.05 atol = 1.0e-6
-    @test NoLimits.get_objective(rb) ≈ NoLimits.get_objective(fit_model(dm, ubm)) rtol = 1.0e-6
+    @test NoLimits.get_objective(rb) ≈ NoLimits.get_objective(fit_model(dm, ubm)) rtol = 1.0e-5
     # the explicit default is the Float64 path, bit for bit
     r64b = fit_model(dm, NoLimits.MLE(); precision = Float64)
     @test collect(NoLimits.get_params(r64b; scale = :untransformed)) == collect(p64)
@@ -1222,6 +1231,8 @@ _nl412_probe(x) = (lock(() -> push!(_NL412_SEEN, typeof(x)), _NL412_LOCK); x)
     @test any(l -> occursin("zero step", string(l.message)), logs) == stall
     f32p = fit_model(dmn, NoLimits.MLE(); precision = Float32)
     @test NoLimits.get_notes(f32p).float32_phase.zero_step == stall
+    @test NoLimits.get_notes(f32p).float64_polish.ran == stall
+    @test NoLimits.get_notes(f32n).float64_polish.reason === (stall ? :disabled : :no_zero_step)
     @test NoLimits.get_notes(f32p).float32_phase.objective ≈ NoLimits.get_objective(f32n) rtol = 1.0e-6
     @test NoLimits.get_objective(f32p) <= NoLimits.get_objective(f32n)
     # the detector on an objective that is flat below its resolution, and on a smooth one
