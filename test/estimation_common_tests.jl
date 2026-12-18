@@ -244,8 +244,7 @@ const _XSTACK_CALLS = Ref(0)
         return r
     end
     r_on, r_off = fit(true), fit(false)
-    # the split gradient (κ) differs from the unsplit one in the last digits
-    @test isapprox(get_objective(r_on), get_objective(r_off); rtol = 1.0e-7)
+    @test isapprox(get_objective(r_on), get_objective(r_off); rtol = 1.0e-9)
     @test isapprox(collect(get_params(r_on; scale = :transformed)), collect(get_params(r_off; scale = :transformed)); rtol = 1.0e-7)
 
     # Across individuals: one stacked call per (site, f, w) group for all individuals,
@@ -332,7 +331,8 @@ end
 end
 
 @testset "chain-rule split of the Laplace and FOCEI gradients (#406)" begin
-    chain = Chain(Dense(2 => 6, tanh), WrappedFunction(x -> (_XSTACK_CALLS[] += 1; x)), Dense(6 => 2))
+    # 122 weights, 10 table values per individual: above `_XSPLIT_RATIO`
+    chain = Chain(Dense(2 => 24, tanh), WrappedFunction(x -> (_XSTACK_CALLS[] += 1; x)), Dense(24 => 2))
     head = Chain(Dense(1 => 3, tanh), Dense(3 => 1))
     model = @Model begin
         @fixedEffects begin

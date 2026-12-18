@@ -162,6 +162,8 @@ function _fit_no_re(
     )
     _require_no_random_effects(dm)
     serialization = _ad_serialization(method.adtype, serialization)
+    # the stacked table (#406) is type-unstable bookkeeping that Enzyme cannot analyse
+    xtab = nameof(typeof(method.adtype)) in (:AutoForwardDiff, :AutoFiniteDiff)
 
     fe = get_fixed(get_model(dm))
     fixed_names = get_names(fe)
@@ -202,13 +204,14 @@ function _fit_no_re(
         isinf(add) && return infT
         st = _minibatch_current!(mb_ref[])
         ll = if st === nothing
-            loglikelihood(
-                dm, θu, ComponentArray(); cache = cache, serialization = serialization
+            _loglikelihood_indices(
+                dm, θu, ComponentArray(), Base.OneTo(length(get_individuals(dm)));
+                cache = cache, serialization = serialization, xtab = xtab
             )
         else
             st.scale * _loglikelihood_indices(
                 dm, θu, ComponentArray(), st.selected;
-                cache = cache, serialization = serialization
+                cache = cache, serialization = serialization, xtab = xtab
             )
         end
         ll == -Inf && return infT

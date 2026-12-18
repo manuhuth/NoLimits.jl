@@ -3072,7 +3072,9 @@ function _laplace_grad_batch(
             (kink = _kink_active_set(dm, batch_info, θ, b, const_cache, cache)[2])
         if kink === nothing
             yk = _xpack_batch(xtab, get_inds(batch_info))
-            length(yk) < length(xsplit.w) &&
+            # fixed ratio from the measured crossover (Laplace ~16, FOCEI ~6 weights per
+            # output, Dense nets); a per-curvature cost model if this misjudges other networks
+            _XSPLIT_RATIO * length(yk) < length(xsplit.w) &&
                 (ysplit = (; w = xsplit.w, y = yk, ctx = _XSplitCtx(dm, batch_info, cache, xtab)))
         end
     end
@@ -3082,6 +3084,8 @@ function _laplace_grad_batch(
             split = _onepass_split!(buf, dm, θ_vec), ysplit = ysplit
         ) :
         nothing
+    # no one-pass derivatives (e.g. a family without a closed-form score): no split
+    fast === nothing && (ysplit = nothing)
     # envelope term (from the one-pass θ derivatives when they carry it)
     grad_logf = if fast !== nothing && fast.grad_logf !== nothing
         fast.grad_logf

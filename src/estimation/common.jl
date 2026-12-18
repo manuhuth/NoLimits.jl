@@ -6328,6 +6328,8 @@ end
 # second sum is one gradient of the stacked table (`_xsplit_vjp!`).
 # Kill switch of the split, for tests comparing it against the unsplit gradient.
 const _XSPLIT = Ref(true)
+# split only for at least this many weights per table value of a batch
+const _XSPLIT_RATIO = 10
 _xlen(::Real) = 1
 _xlen(x::AbstractArray{<:Real}) = length(x)
 _xlen(x::Union{Tuple, NamedTuple, AbstractArray}) = sum(_xlen, x; init = 0)
@@ -7520,7 +7522,7 @@ function _loglikelihood_indices(
         ode_args::Tuple = (),
         ode_kwargs::Union{NamedTuple, AbstractDict} = NamedTuple(),
         serialization::SciMLBase.EnsembleAlgorithm = EnsembleThreads(),
-        cache = nothing
+        cache = nothing, xtab::Bool = true
     )
     ode_kwargs = _as_namedtuple(ode_kwargs)
     # Fresh bindings throughout: `θ` and `η` are captured by the threaded closure
@@ -7545,7 +7547,7 @@ function _loglikelihood_indices(
     # RE-free model-function values of all selected individuals, stacked (#406); the Float32
     # twin (#412) recomputes them itself, so no table there
     c1 = cache_use isa Vector ? cache_use[1] : cache_use
-    tab = _twin_on(c1) ? nothing : _refree_table(dm, θs, sel, c1)
+    tab = (xtab && !_twin_on(c1)) ? _refree_table(dm, θs, sel, c1) : nothing
     if serialization isa SciMLBase.EnsembleThreads
         nthreads = Threads.maxthreadid()
         caches = if cache_use isa Vector
