@@ -290,6 +290,15 @@ function _keep_missing_components(val, cell)
 end
 
 # An `MvNormal` draw for an array cell (e.g. an image) takes the cell's shape (#719).
+# Widens the column when the draw's type does not fit it, e.g. a `Matrix` draw for a column of
+# reshaped-array cells.
+function _set_sim_cell!(df::DataFrame, row, col, val)
+    c = df[!, col]
+    val isa eltype(c) || (df[!, col] = convert(Vector{Union{eltype(c), typeof(val)}}, c))
+    df[row, col] = val
+    return nothing
+end
+
 _cell_shape(val, cell) = val
 _cell_shape(val::AbstractVector, cell::AbstractArray) =
     (ndims(cell) > 1 && length(val) == length(cell)) ? reshape(val, size(cell)) : val
@@ -302,7 +311,7 @@ function _simulate_individual!(
     sol_accessors = _simulate_sol_accessors(dm, idx, θ, η)
     _simulate_obs_rows!(
         dm, idx, θ, η, sol_accessors, rng, replace_missings, df,
-        (col, i, row, val) -> (df[row, col] = val),
+        (col, i, row, val) -> _set_sim_cell!(df, row, col, val),
         (col, i, row) -> nothing; noise = noise
     )
     return nothing
