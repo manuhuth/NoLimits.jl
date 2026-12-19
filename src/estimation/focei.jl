@@ -332,7 +332,7 @@ _focei_is_supported(d::MvNormal) = !_focei_dense_too_large(d)
 # `_focei_push_cols!`).
 function _focei_collect_obs!(
         rows_f!::RF, out::Vector, dm::DataModel, idx::Int,
-        θ, η_ind, cache::_LLCache
+        θ, η_ind, cache::_LLCache, rf = nothing
     ) where {RF}
     model = get_model(dm)
     ind = get_individuals(dm)[idx]
@@ -374,7 +374,7 @@ function _focei_collect_obs!(
         return true
     end
 
-    pre === nothing && (pre = calculate_prede(model, θ, η_ind, const_cov))
+    pre === nothing && (pre = calculate_prede(model, θ, η_ind, const_cov, _refree_static(rf)))
     ctx = (;
         fixed_effects = θ, random_effects = η_ind, prede = pre,
         helpers = cache.helpers, model_funs = cache.model_funs,
@@ -388,7 +388,7 @@ function _focei_collect_obs!(
     sol_acc = sol_accessors === nothing ? NamedTuple() : sol_accessors
     rows_f!(
         out, model.formulas.obs, ctx, sol_acc, const_cov, obs_series, vrows,
-        _focei_cols_val(obs_cols)
+        _focei_cols_val(obs_cols), _refree_rows(rf)
     )
     return true
 end
@@ -456,19 +456,19 @@ _focei_push_params!(out, d::_DiagMvNormal) = append!(append!(out, d.μ), d.Σ.di
 
 function _focei_rows_push!(
         out::Vector, obs_f::F, ctx::C, sol_acc::SA, const_cov::CC,
-        obs_series::OS, vrows::Vector{V}, cols::Val
+        obs_series::OS, vrows::Vector{V}, cols::Val, rb = nothing
     ) where {F, C, SA, CC, OS, V}
     for i in eachindex(vrows)
-        obs = obs_f(ctx, sol_acc, const_cov, vrows[i])
+        obs = obs_f(_row_ctx(ctx, rb, i), sol_acc, const_cov, vrows[i])
         _focei_push_cols!(out, obs, obs_series, i, cols)
     end
     return nothing
 end
 
 function _focei_collect_obs_dists!(
-        out::Vector, dm::DataModel, idx::Int, θ, η_ind, cache::_LLCache
+        out::Vector, dm::DataModel, idx::Int, θ, η_ind, cache::_LLCache, rf = nothing
     )
-    return _focei_collect_obs!(_focei_rows_push!, out, dm, idx, θ, η_ind, cache)
+    return _focei_collect_obs!(_focei_rows_push!, out, dm, idx, θ, η_ind, cache, rf)
 end
 
 # Largest number of distinct concrete element types `_focei_narrow` keeps as a `Union`
@@ -515,12 +515,12 @@ end
 # then means: no observations).
 function _focei_obs_dists_or_nothing(
         dm::DataModel, batch_info::REBatchInfo, θ_re::ComponentArray,
-        b, const_cache::REConstantsCache, cache::_LLCache
+        b, const_cache::REConstantsCache, cache::_LLCache, refree = nothing
     )
     out = Vector{Any}()
-    for i in get_inds(batch_info)
+    for (k, i) in enumerate(get_inds(batch_info))
         η_ind = _build_eta_ind(dm, i, batch_info, b, const_cache, θ_re)
-        ok = _focei_collect_obs_dists!(out, dm, i, θ_re, η_ind, cache)
+        ok = _focei_collect_obs_dists!(out, dm, i, θ_re, η_ind, cache, _refree_at(refree, k, i))
         ok || return nothing
     end
     return _focei_narrow(out)
@@ -529,18 +529,19 @@ end
 # Stacked outcome-distribution parameters Φ(b), the Jacobian target. The distributions of
 # the last evaluation are kept in `dists`, so the Jacobian pass also yields the outcome
 # distributions at b (their primal) without a second model evaluation (#529).
-struct _FOCEIPhi{DM, INFO, TH, CC, CA}
+struct _FOCEIPhi{DM, INFO, TH, CC, CA, RF}
     dm::DM
     info::INFO
     θ::TH
     const_cache::CC
     cache::CA
     dists::Base.RefValue{Any}
+    refree::RF
 end
-_FOCEIPhi(dm, info, θ, const_cache, cache) =
-    _FOCEIPhi(dm, info, θ, const_cache, cache, Base.RefValue{Any}(nothing))
+_FOCEIPhi(dm, info, θ, const_cache, cache, refree = nothing) =
+    _FOCEIPhi(dm, info, θ, const_cache, cache, Base.RefValue{Any}(nothing), refree)
 function (f::_FOCEIPhi)(b)
-    dists = _focei_obs_dists_or_nothing(f.dm, f.info, f.θ, b, f.const_cache, f.cache)
+    dists = _focei_obs_dists_or_nothing(f.dm, f.info, f.θ, b, f.const_cache, f.cache, f.refree)
     f.dists[] = dists
     T = promote_type(eltype(f.θ), eltype(b))
     dists === nothing && return Vector{T}()
@@ -916,7 +917,11 @@ function _focei_dists_jacobian(
             const_cache, cache
         ) : nothing
     ode && isempty(dists_b) && return (dists_b, nothing)
-    Φ = _FOCEIPhi(dm, batch_info, θ_re, const_cache, cache)
+    # the table values of a context at this θ (#406)
+    Φ = _FOCEIPhi(
+        dm, batch_info, θ_re, const_cache, cache,
+        tctx isa BatchThetaContext && tctx.θ_re === θ_re ? tctx.refree : nothing
+    )
     cfg = _focei_cfg!(() -> _phi_jac_cfg(Φ, b), cache, :phi_jac, Φ, b)
     J = ForwardDiff.jacobian(Φ, b, cfg, Val(false))
     ode || (dists_b = _focei_primal_dists(Φ.dists[], _cfg_tag(cfg)))
@@ -1256,7 +1261,7 @@ end
 function _onepass_logdet_derivatives(
         c::FisherInformationCurvature, dm::DataModel, batch_info::REBatchInfo, θ, b,
         const_cache::REConstantsCache, cache::_LLCache, tctx; split = nothing,
-        shared_means = nothing, prior_cols::Bool = true
+        shared_means = nothing, prior_cols::Bool = true, ysplit = nothing
     )
     r = _focei_grad_negH_batch(
         dm, batch_info, θ, b, const_cache, cache; interaction = c.interaction, tctx = tctx
@@ -1276,7 +1281,8 @@ function _onepass_logdet_derivatives(
         return vcat(s[1], _vech(-s[2]))
     end
     return _onepass_from_F(
-        F, dm, batch_info, θ, b, const_cache, cache, tctx; split = split, prior_cols = prior_cols
+        F, dm, batch_info, θ, b, const_cache, cache, tctx; split = split, prior_cols = prior_cols,
+        ysplit = ysplit
     )
 end
 

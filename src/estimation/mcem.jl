@@ -32,7 +32,7 @@ end
             ode_args = ll_cache.ode_args,
             ode_kwargs = ll_cache.ode_kwargs,
             force_saveat = ll_cache.saveat_cache !== nothing,
-            nthreads = nthreads
+            nthreads = nthreads, _twin = _twin_dm(ll_cache)
         )
         return caches isa Vector ? caches : [caches]
     else
@@ -645,7 +645,8 @@ function _mcem_sample_batch(
         dm, info, θ, const_cache, cache, sampler, turing_kwargs, rng,
         re_names, warm_start, last_params;
         anneal_sds::NamedTuple = NamedTuple(),
-        outer_iter::Int = 1
+        outer_iter::Int = 1,
+        xtab = nothing
     )
     if sampler isa SaemixMH
         error("SAEM internal error: SaemixMH dispatched to generic _mcem_sample_batch with cache type $(typeof(cache)). This usually means a threaded SAEM path passed a cache vector instead of a per-thread cache.")
@@ -1442,12 +1443,12 @@ _mcmc_e_step(es::MCEM_IS) = es.mcmc_warmup
 # the sample average (or the IS-weighted sum) and `false` at the first non-finite value.
 function _mcem_Q_batch_acc(
         logf_fn::F, dm::DataModel, info::I, θ::ComponentArray,
-        const_cache::REConstantsCache, cache::C, samples::AbstractMatrix, ws, ::Type{T}
+        const_cache::REConstantsCache, cache::C, samples::AbstractMatrix, ws, ::Type{T}, tab = nothing
     ) where {F, I, C, T}
     acc = zero(T)
     # θ is fixed for this whole Q evaluation — hoist the θ-only work
     # (symmetrize + RE-distribution table) out of the sample loop.
-    tctx = _safe_theta_ctx(dm, info, θ, cache)
+    tctx = _safe_theta_ctx(dm, info, θ, cache; tab)
     for s in 1:size(samples, 2)
         # zero IS weight (e.g. a draw outside the RE support) drops out of Q
         ws !== nothing && iszero(ws[s]) && continue
@@ -1492,6 +1493,10 @@ function _mcem_Q_core(
     for (bi, info) in enumerate(batch_infos)
         get_n_b(info) > 0 && size(samples_by_batch[bi], 2) == 0 && return Tθ(Inf)
     end
+    # RE-free model-function values of all sampled batches, stacked (#406)
+    tab = _batches_refree_table(
+        dm, batch_infos, θ, ll_cache_c, findall(info -> get_n_b(info) > 0, batch_infos)
+    )
     if serialization isa SciMLBase.EnsembleThreads
         nthreads = Threads.maxthreadid()
         caches = _mcem_thread_caches(dm, ll_cache, nthreads)
@@ -1512,7 +1517,7 @@ function _mcem_Q_core(
             info = batch_infos[bi]
             ws = weights_by_batch === nothing ? nothing : weights_by_batch[bi]
             acc::Tθ, ok::Bool = _mcem_Q_batch_acc(
-                logf_fn, dm, info, θ, const_cache, caches[c], samples_by_batch[bi], ws, Tθ
+                logf_fn, dm, info, θ, const_cache, caches[c], samples_by_batch[bi], ws, Tθ, tab
             )
             ok || (bad[] = true; return)
             partial_obj[bi] = _batch_weight(dm, get_inds(info)) * acc
@@ -1527,7 +1532,7 @@ function _mcem_Q_core(
             (get_n_b(info) == 0 || iszero(_batch_weight(dm, get_inds(info)))) && continue
             ws = weights_by_batch === nothing ? nothing : weights_by_batch[bi]
             acc::Tθ, ok::Bool = _mcem_Q_batch_acc(
-                logf_fn, dm, info, θ, const_cache, ll_cache_local, samples_by_batch[bi], ws, Tθ
+                logf_fn, dm, info, θ, const_cache, ll_cache_local, samples_by_batch[bi], ws, Tθ, tab
             )
             ok || return Tθ(Inf)
             total += _batch_weight(dm, get_inds(info)) * acc
@@ -1630,7 +1635,8 @@ function _fit_model(
         theta_0_untransformed::Union{Nothing, ComponentArray} = nothing,
         re_0 = nothing,
         store_eb_modes::Bool = true,
-        store_data_model::Bool = true
+        store_data_model::Bool = true,
+        _float32_twin = nothing
     )
     fit_kwargs = (
         constants = constants,
@@ -1687,7 +1693,7 @@ function _fit_model(
     pairing, batch_infos, _ = _build_re_batch_infos(dm, constants_re)
     ll_cache = build_ll_cache(
         dm; ode_args = ode_args, ode_kwargs = ode_kwargs,
-        serialization = serialization, force_saveat = true
+        serialization = serialization, force_saveat = true, _twin = _float32_twin
     )
     # Start repair (shared with SAEM): no finite log-joint for any initial RE draw at θ0.
     if re_0 === nothing

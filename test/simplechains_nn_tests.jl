@@ -143,7 +143,8 @@ end
     @test isfinite(NoLimits.get_objective(res_mle))
     # precision = Float32 (#412): SimpleChains weights and Dual{Float32} gradients
     res32 = fit_model(dm_mle, NoLimits.MLE(optim_kwargs = (; iterations = 10)); precision = Float32)
-    @test eltype(NoLimits.get_raw(res32).minimizer) === Float32
+    # Float32 iterate under ForwardDiff, Float64 after the polish (#412)
+    @test eltype(NoLimits.get_raw(res32).minimizer) === (NoLimits.get_notes(res32).float64_polish.ran ? Float64 : Float32)
     @test isfinite(NoLimits.get_objective(res32))
     dm32 = NoLimits._float32_data_model(dm_mle)
     fe32 = NoLimits.get_fixed(NoLimits.get_model(dm32))

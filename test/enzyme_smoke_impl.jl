@@ -903,6 +903,158 @@ _nl709_count(x) = (Threads.atomic_add!(_NL709_CALLS, 1); x)
         NoLimits.Laplace(; adtype = ae), dm2, θ2
     )
     @test collect(g1) == collect(g0)
+    # The failure is remembered: no second compile and no second warning
+    logs, (_, g2) = Test.collect_test_logs(; min_level = Base.CoreLogging.Warn) do
+        NoLimits.objective_and_gradient(NoLimits.Laplace(; adtype = ae), dm2, θ2)
+    end
+    @test !any(l -> occursin("Reverse mode could not", string(l.message)), logs)
+    @test collect(g2) == collect(g0)
+end
+
+@testset "Enzyme smoke: Laplace full reverse-mode gradient for networks in @formulas (#709)" begin
+    rng = Xoshiro(7091)
+    N = 6
+    fd = NoLimits.Optimization.AutoForwardDiff()
+    ae = NoLimits.Optimization.AutoEnzyme()
+    dfr = DataFrame(
+        ID = repeat(1:N, inner = 6), t = repeat(1.0:6.0, N), y = randn(rng, 6N),
+        x1 = randn(rng, 6N), x2 = randn(rng, 6N)
+    )
+    df8 = DataFrame(ID = repeat(1:N, inner = 3), t = repeat(1.0:3.0, N))
+    df8.y = [randn(rng, 6) for _ in 1:(3N)]
+    # 513, 1281 and 3078 weights, so that forward mode runs each network many times
+    head = Lux.Chain(Lux.WrappedFunction(_nl709_count), Lux.Dense(2, 128, tanh), Lux.Dense(128, 1))
+    dec = Lux.Chain(Lux.WrappedFunction(_nl709_count), Lux.Dense(3, 256, tanh), Lux.Dense(256, 1))
+    dec8 = Lux.Chain(Lux.WrappedFunction(_nl709_count), Lux.Dense(9, 192, tanh), Lux.Dense(192, 6))
+    # a head on per-row covariates
+    m3 = @Model begin
+        @fixedEffects begin
+            ω = RealNumber(0.5; scale = :log)
+            σ = RealNumber(0.5; scale = :log)
+            ζ = NNParameters(head; function_name = :NN709h, seed = 1, calculate_se = false)
+        end
+        @covariates begin
+            t = Covariate()
+            x1 = Covariate()
+            x2 = Covariate()
+        end
+        @randomEffects begin
+            η = RandomEffect(Normal(0.0, ω); column = :ID)
+        end
+        @formulas begin
+            y ~ Normal(η + NN709h([x1, x2], ζ)[1], σ)
+        end
+    end
+    # a decoder on two scalar random effects
+    m4 = @Model begin
+        @fixedEffects begin
+            ω1 = RealNumber(0.5; scale = :log)
+            ω2 = RealNumber(0.3; scale = :log)
+            σ = RealNumber(0.5; scale = :log)
+            ζ = NNParameters(dec; function_name = :NN709d, seed = 1, calculate_se = false)
+        end
+        @covariates begin
+            t = Covariate()
+            x1 = Covariate()
+        end
+        @randomEffects begin
+            η1 = RandomEffect(Normal(0.0, ω1); column = :ID)
+            η2 = RandomEffect(Normal(0.0, ω2); column = :ID)
+        end
+        @formulas begin
+            y ~ Normal(NN709d([η1, η2, x1], ζ)[1], σ)
+        end
+    end
+    # a decoder on an 8-dimensional latent, vector outcome
+    m8 = @Model begin
+        @fixedEffects begin
+            ω = RealNumber(0.7; scale = :log)
+            σ = RealNumber(0.5; scale = :log)
+            ζ = NNParameters(dec8; function_name = :NN709v, seed = 1, calculate_se = false)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @randomEffects begin
+            z = RandomEffect(MvNormal(zeros(8), ω^2 * I); column = :ID)
+        end
+        @formulas begin
+            y ~ MvNormal(NN709v(vcat(z, t), ζ), σ^2 * I)
+        end
+    end
+    # Enzyme's default aliasing: all of θ in reverse mode, network calls do not grow with
+    # the number of weights
+    Enzyme.API.strictAliasing!(true)
+    try
+        for (name, mm, dd, k) in ((:m3, m3, dfr, 1), (:m4, m4, dfr, 3), (:m8, m8, df8, 2))
+            dmm = DataModel(mm, dd; primary_id = :ID, time_col = :t)
+            θm = get_params(dmm; scale = :untransformed)
+            v0, g0 = NoLimits.objective_and_gradient(NoLimits.Laplace(; adtype = fd), dmm, θm)
+            # Enzyme's own compile-time warnings are allowed, the fallback warning is not
+            logs, (v1, g1) = Test.collect_test_logs(; min_level = Base.CoreLogging.Warn) do
+                NoLimits.objective_and_gradient(NoLimits.Laplace(; adtype = ae), dmm, θm)
+            end
+            @test !any(l -> occursin("Reverse mode could not", string(l.message)), logs)
+            @test !any(k -> k[1] === typeof(dmm) && k[3], NoLimits._REV_FAILED)
+            @test v1 == v0
+            @test collect(g1) ≈ collect(g0) rtol = 1.0e-8
+            _, gs = NoLimits.objective_and_gradient(
+                NoLimits.Laplace(; adtype = ae), dmm, θm; serialization = NoLimits.EnsembleSerial()
+            )
+            @test collect(gs) == collect(g1)
+            calls = map((fd, ae)) do ad
+                _NL709_CALLS[] = 0
+                NoLimits.objective_and_gradient(NoLimits.Laplace(; adtype = ad), dmm, θm)
+                _NL709_CALLS[]
+            end
+            @info "#709 network calls (ForwardDiff, Enzyme)" name calls
+            # the inner mode solve dominates the reverse-mode count; for m3 forward mode
+            # stacks the RE-free head across individuals and splits its weights (#406)
+            @test k * calls[2] < calls[1]
+        end
+    finally
+        Enzyme.API.strictAliasing!(false)
+    end
+    # Under this file's strictAliasing!(false) Enzyme may fail on a decoder (it did on m4 in
+    # a fresh process). Then: one warning, θ in @formulas in the forward pass, and the
+    # failure is not compiled again. A new model type, so nothing is reused from above.
+    m5 = @Model begin
+        @fixedEffects begin
+            ω1 = RealNumber(0.5; scale = :log)
+            ω2 = RealNumber(0.3; scale = :log)
+            σ = RealNumber(0.5; scale = :log)
+            ζ = NNParameters(dec; function_name = :NN709e, seed = 1, calculate_se = false)
+        end
+        @covariates begin
+            t = Covariate()
+            x1 = Covariate()
+        end
+        @randomEffects begin
+            η1 = RandomEffect(Normal(0.0, ω1); column = :ID)
+            η2 = RandomEffect(Normal(0.0, ω2); column = :ID)
+        end
+        @formulas begin
+            y ~ Normal(NN709e([η1, η2, x1], ζ)[1], σ)
+        end
+    end
+    dm5 = DataModel(m5, dfr; primary_id = :ID, time_col = :t)
+    θ5 = get_params(dm5; scale = :untransformed)
+    _, g5 = NoLimits.objective_and_gradient(NoLimits.Laplace(; adtype = fd), dm5, θ5)
+    logs, (_, g1) = Test.collect_test_logs(; min_level = Base.CoreLogging.Warn) do
+        NoLimits.objective_and_gradient(NoLimits.Laplace(; adtype = ae), dm5, θ5)
+    end
+    @test collect(g1) ≈ collect(g5) rtol = 1.0e-8
+    @test !any(l -> occursin("forward-mode gradient is used", string(l.message)), logs)
+    fellback = any(l -> occursin("could not differentiate the observation model", string(l.message)), logs)
+    @test fellback == any(k -> k[1] === typeof(dm5) && k[3], NoLimits._REV_FAILED)
+    if fellback
+        t2 = @elapsed logs, _ = Test.collect_test_logs(; min_level = Base.CoreLogging.Warn) do
+            NoLimits.objective_and_gradient(NoLimits.Laplace(; adtype = ae), dm5, θ5)
+        end
+        @test !any(l -> occursin("Reverse mode could not", string(l.message)), logs)
+        @info "#709 call after the split fallback" t2
+    end
+    @info "#709 full pass under strictAliasing!(false)" fellback
 end
 
 @testset "Enzyme smoke: MLE and MAP with precision = Float32 (rev) (#412)" begin
@@ -929,10 +1081,11 @@ end
     Enzyme.API.strictAliasing!(true)
     try
         for method in (NoLimits.MLE, NoLimits.MAP)
-            fit(adt) = fit_model(dm, method(; adtype = adt, optim_kwargs = (; maxiters = 5)); precision = Float32)
+            fit(adt) = fit_model(dm, method(; adtype = adt, optim_kwargs = (; maxiters = 5)); precision = Float32, float32_polish = false)
             r = fit(NoLimits.Optimization.AutoEnzyme())
             r_fd = fit(NoLimits.Optimization.AutoForwardDiff())
-            @test eltype(NoLimits.get_raw(r).minimizer) === Float32
+            @test eltype(NoLimits.get_raw(r).minimizer) === Float64   # Enzyme: Float64 iterate (#412)
+            @test eltype(NoLimits.get_raw(r_fd).minimizer) === Float32   # ForwardDiff: Float32 iterate
             @test collect(NoLimits.get_raw(r).minimizer) ≈ collect(NoLimits.get_raw(r_fd).minimizer) rtol = 1.0e-3
             @test isfinite(get_objective(r))
         end

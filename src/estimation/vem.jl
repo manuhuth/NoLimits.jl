@@ -524,18 +524,18 @@ end
 # small L the likelihood barely depends on u and the gradient that would grow L vanishes -
 # M03 from a perturbed start converged to Ω₁₁ = 0, objective 992 vs 702). Numerical errors
 # at trial points count as -Inf for the line search; anything else is rethrown.
-function _vem_logjoint(v, base, dm::DataModel, info::REBatchInfo, θ_re, const_cache, ll_cache::_LLCache)
+function _vem_logjoint(v, base, dm::DataModel, info::REBatchInfo, θ_re, const_cache, ll_cache::_LLCache, tab = nothing)
     T = promote_type(eltype(v), eltype(base), eltype(θ_re))
     try
         (base isa GaussianRE && base.L isa LowerTriangular && _vem_loops(dm)) &&
-            return _vem_gauss_logjoint(v, base, dm, info, θ_re, const_cache, ll_cache, T)
+            return _vem_gauss_logjoint(v, base, dm, info, θ_re, const_cache, ll_cache, T, tab)
         if base isa GaussianRE
             L = base.L
             u = L \ (v .- base.μ)
-            return convert(T, _transport_logintegrand(u, base, dm, info, θ_re, const_cache, ll_cache)) -
+            return convert(T, _transport_logintegrand(u, base, dm, info, θ_re, const_cache, ll_cache, tab)) -
                 sum(x -> log(abs(x)), diag(L))
         end
-        return convert(T, _transport_logintegrand(v, base, dm, info, θ_re, const_cache, ll_cache))
+        return convert(T, _transport_logintegrand(v, base, dm, info, θ_re, const_cache, ll_cache, tab))
     catch err
         _is_numeric_error(err) || rethrow()
         return convert(T, -Inf)
@@ -547,7 +547,7 @@ end
 # triangular solve on these tiny factors cost more than a closed-form likelihood (#643).
 function _vem_gauss_logjoint(
         v, base::GaussianRE, dm::DataModel, info::REBatchInfo, θ_re, const_cache,
-        ll_cache::_LLCache, ::Type{T}
+        ll_cache::_LLCache, ::Type{T}, tab = nothing
     ) where {T}
     L, μ = base.L, base.μ
     n = length(v)
@@ -563,7 +563,7 @@ function _vem_gauss_logjoint(
     end
     total = zero(eltype(u)) - sum(abs2, u) / 2
     for i in get_inds(info)
-        lli = _loglikelihood_individual(dm, i, θ_re, _build_eta_ind(dm, i, info, v, const_cache, θ_re), ll_cache)
+        lli = _loglikelihood_individual(dm, i, θ_re, _build_eta_ind(dm, i, info, v, const_cache, θ_re), ll_cache, _tab_rf(tab, i))
         isfinite(lli) || return convert(T, -Inf)
         total += lli
     end
@@ -606,13 +606,15 @@ function _vem_batch_elbo_nodes(
     acc = zero(T)
     M = size(ξ, 2)
     nG = _vem_nkappa(n, family)
+    # RE-free model-function values of the batch, once per evaluation instead of per draw (#406)
+    tab = _refree_table(dm, θ_re, get_inds(info), ll_cache)
     for j in 1:M
         if dr.K == 0
             u = _vem_draw(μ, L, view(ξ, :, j), family, dm)
-            v = _vem_logjoint(u, base, dm, info, θ_re, const_cache, ll_cache)
+            v = _vem_logjoint(u, base, dm, info, θ_re, const_cache, ll_cache, tab)
         else
             z, ld = _vem_flow(κ, nG, view(ξ, :, j), n, dr.K)
-            v = _vem_logjoint(_vem_draw(μ, L, z, family), base, dm, info, θ_re, const_cache, ll_cache) + ld
+            v = _vem_logjoint(_vem_draw(μ, L, z, family), base, dm, info, θ_re, const_cache, ll_cache, tab) + ld
         end
         isfinite(v) || return T(-Inf)
         acc += w[j] * v
@@ -721,7 +723,8 @@ function _vem_draw_grads!(
         info::REBatchInfo, const_cache, ll_cache::_LLCache
     )
     ξ, w = dr.ξ, dr.w
-    f = u -> _vem_logjoint(u, base, dm, info, θ_re, const_cache, ll_cache)
+    tab = _refree_table(dm, θ_re, get_inds(info), ll_cache)
+    f = u -> _vem_logjoint(u, base, dm, info, θ_re, const_cache, ll_cache, tab)
     for j in axes(ξ, 2)
         ξj = view(ξ, :, j)
         u = _vem_draw(μ, L, ξj, family, dm)
@@ -1233,7 +1236,8 @@ function _fit_model(
         theta_0_untransformed::Union{Nothing, ComponentArray} = nothing,
         store_eb_modes::Bool = true,
         store_data_model::Bool = true,
-        joint_gain_stop::Bool = true
+        joint_gain_stop::Bool = true,
+        _float32_twin = nothing
     )
     # internal: joint_gain_stop = false is the full-joint-stage fallback (no gain stop)
     rng_entry = joint_gain_stop ? copy(rng) : nothing
@@ -1271,7 +1275,7 @@ function _fit_model(
     _, batch_infos, _ = _build_re_batch_infos(dm, constants_re)
     ll_caches = build_ll_cache(
         dm; ode_args = ode_args, ode_kwargs = ode_kwargs,
-        serialization = serialization, force_saveat = true
+        serialization = serialization, force_saveat = true, _twin = _float32_twin
     )
     caches = ll_caches isa Vector ? ll_caches : [ll_caches]
     ll_cache = caches[1]
@@ -2068,7 +2072,8 @@ function _fit_model(
             penalty = penalty, extra_objective = extra_objective, ode_args = ode_args,
             ode_kwargs = ode_kwargs, serialization = serialization, rng = rng_entry,
             theta_0_untransformed = theta_0_untransformed, store_eb_modes = store_eb_modes,
-            store_data_model = store_data_model, joint_gain_stop = false
+            store_data_model = store_data_model, joint_gain_stop = false,
+            _float32_twin = _float32_twin
         )
     end
     # #565: the flow ELBO over fixed draws has no maximum, so an unrefined flow fit can drift

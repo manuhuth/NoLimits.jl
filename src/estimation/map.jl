@@ -100,7 +100,8 @@ function _fit_model(
         serialization::SciMLBase.EnsembleAlgorithm = EnsembleThreads(),
         rng::AbstractRNG = _default_rng(),
         theta_0_untransformed::Union{Nothing, ComponentArray} = nothing,
-        store_data_model::Bool = true
+        store_data_model::Bool = true,
+        _float32_twin = nothing
     )
     fe = get_fixed(get_model(dm))
     has_prior = _has_fixed_priors(fe, constants)
@@ -134,7 +135,8 @@ function _fit_model(
         theta_0_untransformed = theta_0_untransformed,
         store_data_model = store_data_model,
         fit_args = args,
-        fit_kwargs = fit_kwargs
+        fit_kwargs = fit_kwargs,
+        twin = _float32_twin
     )
 end
 

@@ -157,10 +157,13 @@ function _fit_no_re(
         theta_0_untransformed::Union{Nothing, ComponentArray} = nothing,
         store_data_model::Bool = true,
         fit_args::Tuple = (),
-        fit_kwargs::NamedTuple = NamedTuple()
+        fit_kwargs::NamedTuple = NamedTuple(),
+        twin = nothing
     )
     _require_no_random_effects(dm)
     serialization = _ad_serialization(method.adtype, serialization)
+    # the stacked table (#406) is type-unstable bookkeeping that Enzyme cannot analyse
+    xtab = nameof(typeof(method.adtype)) in (:AutoForwardDiff, :AutoFiniteDiff)
 
     fe = get_fixed(get_model(dm))
     fixed_names = get_names(fe)
@@ -182,7 +185,7 @@ function _fit_no_re(
     θ0_free_t = layout.θ0_free_t
     cache = build_ll_cache(
         dm; ode_args = ode_args, ode_kwargs = ode_kwargs,
-        serialization = serialization, force_saveat = true
+        serialization = serialization, force_saveat = true, _twin = twin
     )
     # The optimizer works on the preconditioned offset z. No explicit gradient is supplied here,
     # so `adtype` differentiates through the affine map and applies the chain rule itself.
@@ -201,13 +204,14 @@ function _fit_no_re(
         isinf(add) && return infT
         st = _minibatch_current!(mb_ref[])
         ll = if st === nothing
-            loglikelihood(
-                dm, θu, ComponentArray(); cache = cache, serialization = serialization
+            _loglikelihood_indices(
+                dm, θu, ComponentArray(), Base.OneTo(length(get_individuals(dm)));
+                cache = cache, serialization = serialization, xtab = xtab
             )
         else
             st.scale * _loglikelihood_indices(
                 dm, θu, ComponentArray(), st.selected;
-                cache = cache, serialization = serialization
+                cache = cache, serialization = serialization, xtab = xtab
             )
         end
         ll == -Inf && return infT
@@ -322,7 +326,8 @@ function _fit_model(
         serialization::SciMLBase.EnsembleAlgorithm = EnsembleThreads(),
         rng::AbstractRNG = _default_rng(),
         theta_0_untransformed::Union{Nothing, ComponentArray} = nothing,
-        store_data_model::Bool = true
+        store_data_model::Bool = true,
+        _float32_twin = nothing
     )
     fit_kwargs = (
         constants = constants,
@@ -347,6 +352,7 @@ function _fit_model(
         theta_0_untransformed = theta_0_untransformed,
         store_data_model = store_data_model,
         fit_args = args,
-        fit_kwargs = fit_kwargs
+        fit_kwargs = fit_kwargs,
+        twin = _float32_twin
     )
 end

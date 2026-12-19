@@ -1122,11 +1122,30 @@ _nl412_probe(x) = (lock(() -> push!(_NL412_SEEN, typeof(x)), _NL412_LOCK); x)
     @test eltype(p32) === Float64
     @test eltype(NoLimits.get_params(r32; scale = :transformed)) === Float64
     @test NoLimits.get_objective(r32) isa Float64
-    @test eltype(NoLimits.get_raw(r32).minimizer) === Float32
+    # under ForwardDiff the optimizer iterate is Float32 (#727); the phases are reported, and
+    # the polish runs only after a zero-step stop
+    n32 = NoLimits.get_notes(r32)
+    @test eltype(NoLimits.get_raw(r32).minimizer) === (n32.float64_polish.ran ? Float64 : Float32)
+    @test n32.float32_phase.iterations + n32.float64_polish.iterations == NoLimits.get_iterations(r32)
+    @test n32.float32_phase.time > 0
+    @test n32.float64_polish.ran == n32.float32_phase.zero_step
+    @test n32.float64_polish.reason === (n32.float64_polish.ran ? :zero_step : :no_zero_step)
+    # a Float32 phase stopped on maxiters is not polished
+    rmx = fit_model(dm, NoLimits.MLE(; optim_kwargs = (; maxiters = 2)); precision = Float32)
+    nmx = NoLimits.get_notes(rmx)
+    @test !nmx.float32_phase.zero_step && !nmx.float64_polish.ran && nmx.float64_polish.reason === :no_zero_step
+    @test NoLimits.get_iterations(rmx) == nmx.float32_phase.iterations
+    @test eltype(NoLimits.get_raw(rmx).minimizer) === Float32
+    @test NoLimits.get_method(r32) isa NoLimits.MLE
     @test NoLimits.get_converged(r32) === true
     @test NoLimits.get_data_model(r32) === dm
     @test isapprox(collect(p32), collect(p64); atol = 1.0e-4)
     @test isapprox(NoLimits.get_objective(r32), NoLimits.get_objective(r64); rtol = 1.0e-5)
+    # bounds convert to Float32 with the iterate
+    ubm = NoLimits.MLE(; ub = (; a = p64.a - 0.05))
+    rb = fit_model(dm, ubm; precision = Float32)
+    @test NoLimits.get_params(rb; scale = :untransformed).a ≈ p64.a - 0.05 atol = 1.0e-6
+    @test NoLimits.get_objective(rb) ≈ NoLimits.get_objective(fit_model(dm, ubm)) rtol = 1.0e-5
     # the explicit default is the Float64 path, bit for bit
     r64b = fit_model(dm, NoLimits.MLE(); precision = Float64)
     @test collect(NoLimits.get_params(r64b; scale = :untransformed)) == collect(p64)
@@ -1174,6 +1193,22 @@ _nl412_probe(x) = (lock(() -> push!(_NL412_SEEN, typeof(x)), _NL412_LOCK); x)
     g = FD.gradient(obj, θt)
     @test eltype(g) === Float32
     @test !isempty(seen) && all(T -> T <: FD.Dual && FD.valtype(T) === Float32, seen)
+    # the Float32 twin in the cache of the Float64 DataModel: Float64 θ and its duals are cast
+    # per evaluation, the network runs in Float32, the value and gradient come back in Float64
+    θn = NoLimits.get_params(dmn; scale = :untransformed)
+    ctw = NoLimits.build_ll_cache(dmn; _twin = dm32)
+    objtw(θ) = -NoLimits.loglikelihood(dmn, θ, ComponentArray(); cache = ctw, serialization = _SER)
+    obj64(θ) = -NoLimits.loglikelihood(dmn, θ, ComponentArray(); serialization = _SER)
+    @test @inferred(objtw(θn)) isa Float64
+    @test objtw(θn) ≈ obj64(θn) rtol = 1.0e-5
+    empty!(seen)
+    gtw = FD.gradient(objtw, θn)
+    @test eltype(gtw) === Float64
+    @test !isempty(seen) && all(T -> T <: FD.Dual && FD.valtype(T) === Float32, seen)
+    @test collect(gtw) ≈ collect(FD.gradient(obj64, θn)) rtol = 1.0e-4
+    @test NoLimits._to_f32(FD.Dual{:a}(FD.Dual{:b}(1.0, 2.0), FD.Dual{:b}(3.0, 4.0))) ===
+        FD.Dual{:a}(FD.Dual{:b}(1.0f0, 2.0f0), FD.Dual{:b}(3.0f0, 4.0f0))
+    @test NoLimits._widen32(FD.Dual{:a, Float32, 2}) === FD.Dual{:a, Float64, 2}
     @test all(a -> NoLimits._ffnn_scalar_ok(NoLimits.FFNN([1, 2, 1], a), Float32), keys(NoLimits._FFNN_ACTIVATIONS))
     # the Float32 sum of the log-likelihood agrees with Float64 to Float32 resolution
     quick = (; optim_kwargs = (; maxiters = 200))
@@ -1185,8 +1220,28 @@ _nl412_probe(x) = (lock(() -> push!(_NL412_SEEN, typeof(x)), _NL412_LOCK); x)
     # a network fit has no unique optimum: started at the Float64 estimate, the Float32 fit
     # must not end worse than it beyond Float32 resolution
     f32 = fit_model(dmn, NoLimits.MLE(; quick...); precision = Float32, theta_0_untransformed = θ64)
-    @test eltype(NoLimits.get_raw(f32).minimizer) === Float32
     @test NoLimits.get_objective(f32) <= NoLimits.get_objective(f64) + 1.0e-5 * abs(NoLimits.get_objective(f64))
+    # From the default start the Float32 phase stops on a zero step (f unchanged, gradient
+    # not converged; seen on arm64); without the polish the warning appears exactly then, and
+    # the polish ends at least as low.
+    logs, f32n = Test.collect_test_logs() do
+        fit_model(dmn, NoLimits.MLE(); precision = Float32, float32_polish = false)
+    end
+    stall = NoLimits._float32_zero_step(NoLimits.get_raw(f32n))
+    @test any(l -> occursin("zero step", string(l.message)), logs) == stall
+    f32p = fit_model(dmn, NoLimits.MLE(); precision = Float32)
+    @test NoLimits.get_notes(f32p).float32_phase.zero_step == stall
+    @test NoLimits.get_notes(f32p).float64_polish.ran == stall
+    @test NoLimits.get_notes(f32n).float64_polish.reason === (stall ? :disabled : :no_zero_step)
+    @test NoLimits.get_notes(f32p).float32_phase.objective ≈ NoLimits.get_objective(f32n) rtol = 1.0e-6
+    @test NoLimits.get_objective(f32p) <= NoLimits.get_objective(f32n)
+    # the detector on an objective that is flat below its resolution, and on a smooth one
+    O = NoLimits.OptimizationOptimJL.Optim
+    ros(x) = (1 - x[1])^2 + 100 * (x[2] - x[1]^2)^2
+    gr!(G, x) = (G[1] = -2 * (1 - x[1]) - 400 * x[1] * (x[2] - x[1]^2); G[2] = 200 * (x[2] - x[1]^2))
+    @test NoLimits._float32_zero_step(O.optimize(x -> Float64(Float32(1000 + ros(x))), gr!, [-1.2, 1.0], O.LBFGS()))
+    @test !NoLimits._float32_zero_step(O.optimize(ros, gr!, [-1.2, 1.0], O.LBFGS()))
+    @test !NoLimits._float32_zero_step(nothing)
     # Multistart forwards the keyword to every start
     ms = NoLimits.Multistart(dists = (; σ = LogNormal(log(0.3), 0.1)), n_draws_requested = 2, n_draws_used = 2)
     rms = fit_model(ms, dm, NoLimits.MLE(; optim_kwargs = (; maxiters = 20)); precision = Float32)
@@ -1194,7 +1249,9 @@ _nl412_probe(x) = (lock(() -> push!(_NL412_SEEN, typeof(x)), _NL412_LOCK); x)
 
     # supported scope
     @test_throws r"Float64 \(the default\) or Float32" fit_model(dm, NoLimits.MLE(); precision = Float16)
-    @test_throws r"MLE and MAP" fit_model(fx_re_dm(), NoLimits.Laplace(); precision = Float32)
+    for m in (NoLimits.Laplace(), NoLimits.FOCEI(), NoLimits.GHQuadrature())
+        @test_throws r"MLE and MAP \(models without random effects\), VEM, SAEM and MCEM" fit_model(fx_re_dm(), m; precision = Float32)
+    end
     @test_throws r"MLE and MAP" fit_model(dm, NoLimits.MiniBatch(NoLimits.MLE(); schedule = 2); precision = Float32)
     @test_throws r"random effects" fit_model(fx_re_dm(), NoLimits.MLE(); precision = Float32)
     dfw = transform(fx_nore_df(), :ID => (id -> 1.0 .+ 0 .* id) => :w)

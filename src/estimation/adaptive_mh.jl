@@ -855,7 +855,8 @@ function _mcem_sample_batch(
         rng::AbstractRNG, re_names::Vector{Symbol},
         warm_start, last_params;
         anneal_sds::NamedTuple = NamedTuple(),
-        outer_iter::Int = 1
+        outer_iter::Int = 1,
+        xtab = nothing   # not used by this sampler
     )
     nb = get_n_b(info)
     if nb == 0

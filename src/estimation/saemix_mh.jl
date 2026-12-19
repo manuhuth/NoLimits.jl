@@ -223,11 +223,12 @@ function _saemixmh_init_indiv_ll!(
         θ_re::ComponentArray,   # pre-symmetrized by the caller
         const_cache::REConstantsCache,
         cache::_LLCache,
-        b::Vector{Float64}
+        b::Vector{Float64},
+        xtab = nothing
     )
     for (pos, i) in enumerate(get_inds(batch_info))
         η_ind = _build_eta_ind(dm, i, batch_info, b, const_cache, θ_re)
-        indiv_ll[pos] = _loglikelihood_individual(dm, i, θ_re, η_ind, cache)
+        indiv_ll[pos] = _loglikelihood_individual(dm, i, θ_re, η_ind, cache, _tab_rf(xtab, i))
     end
     return indiv_ll
 end
@@ -240,7 +241,8 @@ function _saemixmh_level_plp!(
         const_cache::REConstantsCache,
         cache::_LLCache,
         b::Vector{Float64};
-        anneal_sds::NamedTuple = NamedTuple()
+        anneal_sds::NamedTuple = NamedTuple(),
+        xtab = nothing
     )
     dists_builder = create_random_effect_distribution(get_random(get_model(dm)))
     model_funs = cache.model_funs
@@ -250,7 +252,7 @@ function _saemixmh_level_plp!(
     for (k, lv) in enumerate(levels)
         re = re_names[lv.ri]
         const_cov = get_const_cov(get_individuals(dm)[lv.rep_ind])
-        dists = dists_builder(θ_re, const_cov, model_funs, helpers)
+        dists = dists_builder(θ_re, const_cov, _tab_mf(model_funs, xtab, lv.rep_ind), helpers)
         dist = getproperty(dists, re)
         if has_anneal && haskey(anneal_sds, re)
             dist = _saem_apply_anneal_dist(dist, getfield(anneal_sds, re))
@@ -483,7 +485,8 @@ function _saemixmh_kern1!(
         rng::AbstractRNG,
         re_names::Vector{Symbol},
         n_steps::Int,
-        anneal_sds::NamedTuple
+        anneal_sds::NamedTuple;
+        xtab = nothing
     )
     n_steps == 0 && return
     dists_builder = create_random_effect_distribution(get_random(get_model(dm)))
@@ -503,7 +506,7 @@ function _saemixmh_kern1!(
         for (k, lv) in enumerate(state.levels)
             re = re_names[lv.ri]
             const_cov = get_const_cov(get_individuals(dm)[lv.rep_ind])
-            dist = getproperty(dists_builder(θ_re, const_cov, model_funs, helpers), re)
+            dist = getproperty(dists_builder(θ_re, const_cov, _tab_mf(model_funs, xtab, lv.rep_ind), helpers), re)
             if has_anneal && haskey(anneal_sds, re)
                 dist = _saem_apply_anneal_dist(dist, getfield(anneal_sds, re))
             end
@@ -535,7 +538,7 @@ function _saemixmh_kern1!(
                 pos = lv.group_pos[1]
                 i = get_inds(batch_info)[pos]
                 η_ind = _build_eta_ind(dm, i, batch_info, b_prop, const_cache, θ_re)
-                ll_new = _loglikelihood_individual(dm, i, θ_re, η_ind, cache)
+                ll_new = _loglikelihood_individual(dm, i, θ_re, η_ind, cache, _tab_rf(xtab, i))
                 if log(rand(rng)) < ll_new - indiv_ll[pos]
                     copyto!(b, b_prop)
                     state.level_plp[k] = logpdf(dist, eta_star)
@@ -548,7 +551,7 @@ function _saemixmh_kern1!(
                 for (gi, pos) in enumerate(lv.group_pos)
                     i = get_inds(batch_info)[pos]
                     η_ind = _build_eta_ind(dm, i, batch_info, b_prop, const_cache, θ_re)
-                    ll_new = _loglikelihood_individual(dm, i, θ_re, η_ind, cache)
+                    ll_new = _loglikelihood_individual(dm, i, θ_re, η_ind, cache, _tab_rf(xtab, i))
                     new_ll[gi] = ll_new
                     Δ_ll += ll_new - indiv_ll[pos]
                 end
@@ -600,7 +603,8 @@ function _saemixmh_kern2!(
         n_steps::Int,
         proba_mcmc::Float64,
         stepsize_rw::Float64,
-        anneal_sds::NamedTuple
+        anneal_sds::NamedTuple;
+        xtab = nothing
     )
     n_steps == 0 && return
     dists_builder = create_random_effect_distribution(get_random(get_model(dm)))
@@ -618,7 +622,7 @@ function _saemixmh_kern2!(
         # Hoist the prior distribution out of the step loop (constant in b across steps).
         re = re_names[lv.ri]
         const_cov = get_const_cov(get_individuals(dm)[lv.rep_ind])
-        dist = getproperty(dists_builder(θ_re, const_cov, model_funs, helpers), re)
+        dist = getproperty(dists_builder(θ_re, const_cov, _tab_mf(model_funs, xtab, lv.rep_ind), helpers), re)
         if has_anneal && haskey(anneal_sds, re)
             dist = _saem_apply_anneal_dist(dist, getfield(anneal_sds, re))
         end
@@ -648,7 +652,7 @@ function _saemixmh_kern2!(
                     pos = lv.group_pos[1]
                     i = get_inds(batch_info)[pos]
                     η_ind = _build_eta_ind(dm, i, batch_info, b_prop, const_cache, θ_re)
-                    ll_new = _loglikelihood_individual(dm, i, θ_re, η_ind, cache)
+                    ll_new = _loglikelihood_individual(dm, i, θ_re, η_ind, cache, _tab_rf(xtab, i))
                     Δ = new_plp - state.level_plp[k] + (ll_new - indiv_ll[pos]) + log_jac_d
                     if log(rand(rng)) < Δ
                         copyto!(b, b_prop)
@@ -663,7 +667,7 @@ function _saemixmh_kern2!(
                     for (gi, pos) in enumerate(lv.group_pos)
                         i = get_inds(batch_info)[pos]
                         η_ind = _build_eta_ind(dm, i, batch_info, b_prop, const_cache, θ_re)
-                        ll_new = _loglikelihood_individual(dm, i, θ_re, η_ind, cache)
+                        ll_new = _loglikelihood_individual(dm, i, θ_re, η_ind, cache, _tab_rf(xtab, i))
                         new_ll[gi] = ll_new
                         Δ_ll += ll_new - indiv_ll[pos]
                     end
@@ -707,7 +711,8 @@ function _saemixmh_kern3!(
         outer_iter::Int,
         proba_mcmc::Float64,
         stepsize_rw::Float64,
-        anneal_sds::NamedTuple
+        anneal_sds::NamedTuple;
+        xtab = nothing
     )
     n_steps == 0 && return
     dists_builder = create_random_effect_distribution(get_random(get_model(dm)))
@@ -729,7 +734,7 @@ function _saemixmh_kern3!(
         # Hoist the prior distribution out of the step loop (constant in b across steps).
         re = re_names[lv.ri]
         const_cov = get_const_cov(get_individuals(dm)[lv.rep_ind])
-        dist = getproperty(dists_builder(θ_re, const_cov, model_funs, helpers), re)
+        dist = getproperty(dists_builder(θ_re, const_cov, _tab_mf(model_funs, xtab, lv.rep_ind), helpers), re)
         if has_anneal && haskey(anneal_sds, re)
             dist = _saem_apply_anneal_dist(dist, getfield(anneal_sds, re))
         end
@@ -765,7 +770,7 @@ function _saemixmh_kern3!(
                     pos = lv.group_pos[1]
                     i = get_inds(batch_info)[pos]
                     η_ind = _build_eta_ind(dm, i, batch_info, b_prop, const_cache, θ_re)
-                    ll_new = _loglikelihood_individual(dm, i, θ_re, η_ind, cache)
+                    ll_new = _loglikelihood_individual(dm, i, θ_re, η_ind, cache, _tab_rf(xtab, i))
                     Δ = new_plp - state.level_plp[k] + (ll_new - indiv_ll[pos]) +
                         log_jac_block
                     if log(rand(rng)) < Δ
@@ -783,7 +788,7 @@ function _saemixmh_kern3!(
                     for (gi, pos) in enumerate(lv.group_pos)
                         i = get_inds(batch_info)[pos]
                         η_ind = _build_eta_ind(dm, i, batch_info, b_prop, const_cache, θ_re)
-                        ll_new = _loglikelihood_individual(dm, i, θ_re, η_ind, cache)
+                        ll_new = _loglikelihood_individual(dm, i, θ_re, η_ind, cache, _tab_rf(xtab, i))
                         new_ll[gi] = ll_new
                         Δ_ll += ll_new - indiv_ll[pos]
                     end
@@ -818,14 +823,14 @@ end
 # Priors of the levels of a block (annealed where `anneal_sds` says so).
 function _saemixmh_block_dists(
         state::_SaemixMHState, blk::_SaemixMHBlock, dm::DataModel, θ_re::ComponentArray,
-        cache::_LLCache, re_names::Vector{Symbol}, anneal_sds::NamedTuple
+        cache::_LLCache, re_names::Vector{Symbol}, anneal_sds::NamedTuple; xtab = nothing
     )
     dists_builder = create_random_effect_distribution(get_random(get_model(dm)))
     return map(blk.levels) do k
         lv = state.levels[k]
         re = re_names[lv.ri]
         const_cov = get_const_cov(get_individuals(dm)[lv.rep_ind])
-        dist = getproperty(dists_builder(θ_re, const_cov, cache.model_funs, cache.helpers), re)
+        dist = getproperty(dists_builder(θ_re, const_cov, _tab_mf(cache.model_funs, xtab, lv.rep_ind), cache.helpers), re)
         haskey(anneal_sds, re) ? _saem_apply_anneal_dist(dist, getfield(anneal_sds, re)) : dist
     end
 end
@@ -836,14 +841,14 @@ end
 function _saemixmh_block_accept!(
         state::_SaemixMHState, blk::_SaemixMHBlock, dm::DataModel, batch_info::REBatchInfo,
         θ_re::ComponentArray, const_cache::REConstantsCache, cache::_LLCache, rng::AbstractRNG,
-        Δ::Float64
+        Δ::Float64; xtab = nothing
     )
     group_pos = state.levels[first(blk.levels)].group_pos
     new_ll = state.ll_scratch
     for (gi, pos) in enumerate(group_pos)
         i = get_inds(batch_info)[pos]
         η_ind = _build_eta_ind(dm, i, batch_info, state.b_prop, const_cache, θ_re)
-        new_ll[gi] = _loglikelihood_individual(dm, i, θ_re, η_ind, cache)
+        new_ll[gi] = _loglikelihood_individual(dm, i, θ_re, η_ind, cache, _tab_rf(xtab, i))
         Δ += new_ll[gi] - state.indiv_ll[pos]
     end
     state.n_total += 1
@@ -863,12 +868,13 @@ end
 function _saemixmh_kern1_block!(
         state::_SaemixMHState, dm::DataModel, batch_info::REBatchInfo, θ_re::ComponentArray,
         const_cache::REConstantsCache, cache::_LLCache, rng::AbstractRNG,
-        re_names::Vector{Symbol}, n_steps::Int, anneal_sds::NamedTuple
+        re_names::Vector{Symbol}, n_steps::Int, anneal_sds::NamedTuple;
+        xtab = nothing
     )
     n_steps == 0 && return
     b_prop = state.b_prop
     for blk in state.blocks
-        dists = _saemixmh_block_dists(state, blk, dm, θ_re, cache, re_names, anneal_sds)
+        dists = _saemixmh_block_dists(state, blk, dm, θ_re, cache, re_names, anneal_sds; xtab)
         for _ in 1:n_steps
             copyto!(b_prop, state.b)
             for (j, k) in enumerate(blk.levels)
@@ -882,7 +888,7 @@ function _saemixmh_kern1_block!(
                 blk.plp[j] = logpdf(dists[j], eta_star)
             end
             # the proposal is the prior, so only the likelihood ratio remains
-            _saemixmh_block_accept!(state, blk, dm, batch_info, θ_re, const_cache, cache, rng, 0.0)
+            _saemixmh_block_accept!(state, blk, dm, batch_info, θ_re, const_cache, cache, rng, 0.0; xtab)
         end
     end
     return
@@ -893,7 +899,8 @@ function _saemixmh_kern3_block!(
         state::_SaemixMHState, dm::DataModel, batch_info::REBatchInfo, θ_re::ComponentArray,
         const_cache::REConstantsCache, cache::_LLCache, rng::AbstractRNG,
         re_names::Vector{Symbol}, n_steps::Int, outer_iter::Int, proba_mcmc::Float64,
-        stepsize_rw::Float64, anneal_sds::NamedTuple
+        stepsize_rw::Float64, anneal_sds::NamedTuple;
+        xtab = nothing
     )
     n_steps == 0 && return
     b = state.b
@@ -901,7 +908,7 @@ function _saemixmh_kern3_block!(
     for blk in state.blocks
         D = length(blk.coords)
         nrs2 = _saemixmh_nrs2(D, outer_iter)
-        dists = _saemixmh_block_dists(state, blk, dm, θ_re, cache, re_names, anneal_sds)
+        dists = _saemixmh_block_dists(state, blk, dm, θ_re, cache, re_names, anneal_sds; xtab)
         nbc2 = zeros(Int, D)
         nt2 = zeros(Int, D)
         VK = vcat(collect(1:D), collect(1:D))
@@ -932,7 +939,7 @@ function _saemixmh_kern3_block!(
                         logpdf(dists[j], view(b_prop, lv.range))
                     Δ += blk.plp[j] - state.level_plp[k]
                 end
-                if _saemixmh_block_accept!(state, blk, dm, batch_info, θ_re, const_cache, cache, rng, Δ)
+                if _saemixmh_block_accept!(state, blk, dm, batch_info, θ_re, const_cache, cache, rng, Δ; xtab)
                     for c in vk2
                         nbc2[c] += 1
                     end
@@ -951,30 +958,30 @@ end
 function _saemixmh_sweep!(
         state, dm::DataModel, info::REBatchInfo, θ_re, const_cache::REConstantsCache,
         cache::_LLCache, rng::AbstractRNG, re_names::Vector{Symbol}, sampler::SaemixMH,
-        outer_iter::Int, anneal_sds::NamedTuple
+        outer_iter::Int, anneal_sds::NamedTuple; xtab = nothing
     )
     _saemixmh_kern1!(
         state, dm, info, θ_re, const_cache, cache, rng, re_names,
-        sampler.n_kern1, anneal_sds
+        sampler.n_kern1, anneal_sds; xtab
     )
     _saemixmh_kern1_block!(
         state, dm, info, θ_re, const_cache, cache, rng, re_names,
-        sampler.n_kern1, anneal_sds
+        sampler.n_kern1, anneal_sds; xtab
     )
     _saemixmh_kern2!(
         state, dm, info, θ_re, const_cache, cache, rng, re_names,
         sampler.n_kern2, sampler.proba_mcmc, sampler.stepsize_rw,
-        anneal_sds
+        anneal_sds; xtab
     )
     _saemixmh_kern3!(
         state, dm, info, θ_re, const_cache, cache, rng, re_names,
         sampler.n_kern3, outer_iter, sampler.proba_mcmc,
-        sampler.stepsize_rw, anneal_sds
+        sampler.stepsize_rw, anneal_sds; xtab
     )
     _saemixmh_kern3_block!(
         state, dm, info, θ_re, const_cache, cache, rng, re_names,
         sampler.n_kern3, outer_iter, sampler.proba_mcmc,
-        sampler.stepsize_rw, anneal_sds
+        sampler.stepsize_rw, anneal_sds; xtab
     )
     return nothing
 end
@@ -996,7 +1003,8 @@ function _mcem_sample_batch(
         warm_start,
         last_params;
         anneal_sds::NamedTuple = NamedTuple(),
-        outer_iter::Int = 1
+        outer_iter::Int = 1,
+        xtab = nothing   # `_refree_table` at θ (#406)
     )
     nb = get_n_b(info)
     if nb == 0
@@ -1007,6 +1015,7 @@ function _mcem_sample_batch(
     # and thread the result through the resync helpers and the per-sweep kernels
     # (each used to recompute it; for PSD-Ω models that was a flat θ copy per call).
     θ_re = _symmetrize_psd_params(θ, get_fixed(get_model(dm)))
+    xt = xtab !== nothing && xtab.T === eltype(θ_re) ? xtab : nothing
 
     # Initialize or warm-start state. `restart`: an existing chain is replaced by a new one.
     restart = !warm_start && last_params isa _SaemixMHState
@@ -1023,11 +1032,11 @@ function _mcem_sample_batch(
     # Re-sync indiv_ll and level_plp when θ has changed (e.g. M-step update), unless the
     # caller already synced indiv_ll to this θ and b.
     _saemixmh_ll_synced(state, dm, θ_re) ||
-        _saemixmh_init_indiv_ll!(state.indiv_ll, dm, info, θ_re, const_cache, cache, state.b)
+        _saemixmh_init_indiv_ll!(state.indiv_ll, dm, info, θ_re, const_cache, cache, state.b, xt)
     state.ll_dm = UInt(0)   # a sync holds for one E-step
     _saemixmh_level_plp!(
         state.level_plp, state.levels, dm, θ_re, const_cache, cache,
-        state.b; anneal_sds = anneal_sds
+        state.b; anneal_sds = anneal_sds, xtab = xt
     )
 
     # A restarted chain starts at a prior draw: discard a burn-in before recording (#530).
@@ -1035,7 +1044,7 @@ function _mcem_sample_batch(
         for _ in 1:(sampler.cold_start_sweeps)
             _saemixmh_sweep!(
                 state, dm, info, θ_re, const_cache, cache, rng, re_names, sampler,
-                outer_iter, anneal_sds
+                outer_iter, anneal_sds; xtab = xt
             )
         end
     end
@@ -1046,7 +1055,7 @@ function _mcem_sample_batch(
     for s in 1:n_sweeps
         _saemixmh_sweep!(
             state, dm, info, θ_re, const_cache, cache, rng, re_names, sampler,
-            outer_iter, anneal_sds
+            outer_iter, anneal_sds; xtab = xt
         )
         @views samples[:, s] .= state.b
     end

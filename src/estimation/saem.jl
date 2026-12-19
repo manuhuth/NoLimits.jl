@@ -534,6 +534,8 @@ function _saem_sample_batches!(
         outer_iter::Int = 1
     )
     isempty(batches) && return nothing
+    # RE-free model-function values of the sampled batches, stacked (#406)
+    xtab = _batches_refree_table(dm, batch_infos, θ, ll_cache, batches)
     if serialization isa SciMLBase.EnsembleThreads
         caches = _saem_thread_caches(dm, ll_cache, Threads.maxthreadid())
         # Each task owns cache slot `slot`: `caches[Threads.threadid()]` is unsafe under
@@ -546,7 +548,7 @@ function _saem_sample_batches!(
                     dm, info, θ, const_cache, caches[slot],
                     sampler, turing_kwargs, batch_rngs[bi],
                     re_names, warm_start, last_chain_params[bi][c];
-                    anneal_sds = anneal_sds, outer_iter = outer_iter
+                    anneal_sds = anneal_sds, outer_iter = outer_iter, xtab = xtab
                 )
                 b_chains[bi][c] = lastb
                 last_chain_params[bi][c] = lastp
@@ -560,7 +562,7 @@ function _saem_sample_batches!(
                     dm, info, θ, const_cache, ll_cache,
                     sampler, turing_kwargs, batch_rngs[bi],
                     re_names, warm_start, last_chain_params[bi][c];
-                    anneal_sds = anneal_sds, outer_iter = outer_iter
+                    anneal_sds = anneal_sds, outer_iter = outer_iter, xtab = xtab
                 )
                 b_chains[bi][c] = lastb
                 last_chain_params[bi][c] = lastp
@@ -5140,14 +5142,14 @@ end
 function _saem_Q_batch_acc(
         logf_fn::F, dm::DataModel, info::I, θ::ComponentArray,
         const_cache::REConstantsCache, cache::C, store::_SAEMSampleStore, bi::Int,
-        h_start::Int, active_len::Int, anneal_sds::NamedTuple, ::Type{T}
+        h_start::Int, active_len::Int, anneal_sds::NamedTuple, ::Type{T}, tab = nothing
     ) where {F, I, C, T}
     acc = zero(T)
     h = h_start
     cap = store.capacity
     # θ is fixed for this whole Q evaluation — hoist the θ-only work
     # (symmetrize + RE-distribution table) out of the sample loop.
-    tctx = _safe_theta_ctx(dm, info, θ, cache)
+    tctx = _safe_theta_ctx(dm, info, θ, cache; tab)
     @inbounds for _ in 1:active_len
         w = store.weights[h]
         snap = store.snaps[h][bi]
@@ -5200,6 +5202,10 @@ function _saem_Q_core(
         !isfinite(logf) && return Tθ(Inf)
         const_total += _batch_weight(dm, get_inds(info)) * logf
     end
+    # RE-free model-function values of all sampled batches, stacked (#406)
+    tab = _batches_refree_table(
+        dm, batch_infos, θ, ll_cache_c, findall(info -> get_n_b(info) > 0, batch_infos)
+    )
     if serialization isa SciMLBase.EnsembleThreads
         nthreads = Threads.maxthreadid()
         caches = _saem_thread_caches(dm, ll_cache, nthreads)
@@ -5219,7 +5225,7 @@ function _saem_Q_core(
             info = batch_infos[bi]
             acc::Tθ, ok::Bool = _saem_Q_batch_acc(
                 logf_fn, dm, info, θ, const_cache, caches[c], store, bi, h_start,
-                active_len, anneal_sds, Tθ
+                active_len, anneal_sds, Tθ, tab
             )
             ok || (bad[] = true; return)
             partial_obj[bi] = _batch_weight(dm, get_inds(info)) * acc
@@ -5237,7 +5243,7 @@ function _saem_Q_core(
             (get_n_b(info) == 0 || iszero(_batch_weight(dm, get_inds(info)))) && continue
             acc::Tθ, ok::Bool = _saem_Q_batch_acc(
                 logf_fn, dm, info, θ, const_cache, ll_cache_local, store, bi, h_start,
-                active_len, anneal_sds, Tθ
+                active_len, anneal_sds, Tθ, tab
             )
             ok || return Tθ(Inf)
             weighted_total += _batch_weight(dm, get_inds(info)) * acc
@@ -5906,7 +5912,8 @@ function _fit_model(
         theta_0_untransformed::Union{Nothing, ComponentArray} = nothing,
         re_0 = nothing,
         store_eb_modes::Bool = true,
-        store_data_model::Bool = true
+        store_data_model::Bool = true,
+        _float32_twin = nothing
     )
     fit_kwargs = (
         constants = constants,
@@ -5966,7 +5973,7 @@ function _fit_model(
     pairing, batch_infos, _ = _build_re_batch_infos(dm, fixed_maps)
     ll_cache = build_ll_cache(
         dm; ode_args = ode_args, ode_kwargs = ode_kwargs,
-        serialization = serialization, force_saveat = true
+        serialization = serialization, force_saveat = true, _twin = _float32_twin
     )
     if re_0 === nothing
         # probe θ0_u: that is the point the pre-loop seed below evaluates

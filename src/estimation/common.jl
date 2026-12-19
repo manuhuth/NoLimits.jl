@@ -4303,7 +4303,7 @@ end
 """
     fit_model(dm::DataModel, method::FittingMethod; constants, penalty,
               ode_args, ode_kwargs, serialization, rng,
-              theta_0_untransformed, store_data_model, precision) -> FitResult
+              theta_0_untransformed, store_data_model, precision, float32_polish) -> FitResult
 
 Fit a model to data using the specified estimation method.
 
@@ -4351,21 +4351,39 @@ Fit a model to data using the specified estimation method.
   non-finite log-density falls back to the prior mean. The `MCEM_IS` importance-sampling
   E-step does not use it. `nothing` keeps the default behaviour.
 - `store_data_model::Bool = true`: whether to store a reference to `dm` in the result.
-- `precision = Float64`: floating-point type of the fit. `Float32` evaluates the objective
-  and its gradient in Float32 (parameters, network weights, bounds, priors, observations,
-  covariates and ForwardDiff duals), which halves their memory. It is supported for `MLE`
-  and `MAP` on models without random effects,
-  without a `@DifferentialEquation` block, without `DataModel` weights or dynamic
-  covariates, and with `RealNumber`, `RealVector`, `NNParameters` (also
-  `FFNNParameters`), `SoftTreeParameters` and `SplineParameters` blocks; anything else
-  raises an `ArgumentError`. The model and the data are converted once, when the fit
-  starts; `dm` itself is not changed. A Float64 constant in `@formulas` (e.g.
-  `Normal(μ, 0.1)`) would promote the likelihood and is rejected; write it as `0.1f0`.
-  The default Optim.jl gradient tolerance becomes `sqrt(eps(Float32))` unless
-  `optim_kwargs` sets `g_abstol`. The result reports parameters and objective in Float64
-  (the natural-scale values are the Float64 inverse transform of the upcast estimate), so
-  summaries, UQ and plotting work as usual and run in Float64; [`get_raw`](@ref) keeps the
-  Float32 optimizer state.
+- `precision = Float64`: floating-point type of the fit. With `Float32` the model functions
+  (networks among them), observations and covariates are converted once, when the fit starts;
+  `dm` itself is not changed. How far Float32 reaches depends on the method and its `adtype`:
+  - `MLE` and `MAP` (models without random effects) under ForwardDiff, the default: the
+    optimizer iterate, bounds, priors, constants, penalties and ForwardDiff duals are Float32
+    too, which halves the memory of the gradient. Priors must convert to Float32 (univariate
+    families, vectors or products of them, `MvNormal`). [`get_raw`](@ref) keeps the Float32
+    optimizer state, or the Float64 state of the polish when it ran.
+  - `MLE` and `MAP` under `AutoEnzyme()`, and `VEM`, `SAEM` and `MCEM`: each likelihood
+    evaluation runs in Float32 on a converted copy of the model and the data, while the
+    optimizer iterate, the sum over individuals, priors, penalties, random-effect
+    distributions and state, and all linear algebra stay Float64.
+  In both cases the result reports parameters and objective in Float64 against `dm`, so
+  summaries, UQ and plotting run in Float64. Not supported: `Laplace`, `FOCEI`,
+  `GHQuadrature`, `MCMC` and other methods, a `@DifferentialEquation` block, `DataModel`
+  weights, dynamic covariates, and parameter blocks other than `RealNumber`, `RealVector`,
+  `RealPSDMatrix`, `RealDiagonalMatrix`, `NNParameters` (also `FFNNParameters`),
+  `SoftTreeParameters` and `SplineParameters`; these raise an `ArgumentError`. A Float64
+  constant in `@formulas` (e.g. `Normal(μ, 0.1)`) would promote the likelihood and is
+  rejected when the fit starts; write it as `0.1f0`. For `MLE`/`MAP` the default Optim.jl
+  gradient tolerance of the Float32 phase becomes `sqrt(eps(Float32))` unless `optim_kwargs`
+  sets `g_abstol`.
+- `float32_polish = true`: `MLE`/`MAP` with `precision = Float32` only. Below the Float32
+  resolution of the objective the line search finds no decrease and L-BFGS stops on a zero
+  step (no change in the parameters or the objective) with the gradient not converged. Only
+  then, with `true`, the fit continues in Float64 from the Float32 estimate; a Float32 phase
+  that converged or stopped on `maxiters` is returned as it is. [`get_notes`](@ref) reports
+  the iterations, time, objective and `zero_step` flag of the `float32_phase`, and for the
+  `float64_polish` whether it `ran`, the `reason` (`:zero_step`, `:no_zero_step`, or
+  `:disabled` with `float32_polish = false`), its iterations and time;
+  [`get_iterations`](@ref) is the sum of both phases. The polish uses the method's
+  `optim_kwargs`, so `maxiters` applies to each phase. With `false` a zero-step stop is
+  returned as it is, with a warning.
 - `pooled_init = false`: warm-start the fit from a quick [`Pooled`](@ref) pre-fit.
   `true` runs `Pooled(optim_kwargs=(; maxiters=50))` with the `lb`, `ub` and
   `ignore_model_bounds` of `method` (when `method` has them), so the pre-fit searches
@@ -4401,13 +4419,14 @@ function fit_model(
         fit_options_pooled_init::Union{NamedTuple, AbstractDict} = NamedTuple(),
         _ad_hint::Bool = true,   # false for the per-start fits of `Multistart`
         precision::Type = Float64,
+        float32_polish::Bool = true,
         kwargs...
     )
     if precision !== Float64
         (pooled_init === false && isempty(fit_options_pooled_init)) ||
             throw(ArgumentError("precision = Float32 does not support pooled_init."))
         _check_precision(dm, method, precision)
-        return _fit_model_float32(dm, method, args...; store_data_model, _ad_hint, kwargs...)
+        return _fit_model_float32(dm, method, args...; float32_polish, store_data_model, _ad_hint, kwargs...)
     end
     _reset_numeric_warnings!()
     # An all-missing outcome frame fits to objective 0.0 and reports success (#208, #212).
@@ -4824,7 +4843,7 @@ end
     return ComponentArray(vals, axs)
 end
 
-mutable struct _LLCache{H, M, S, A, O, K, P, V, SA, DT, EC, SL}
+mutable struct _LLCache{H, M, S, A, O, K, P, V, SA, DT, EC, SL, XO, TW}
     helpers::H
     model_funs::M
     solver_cfg::S
@@ -4861,6 +4880,11 @@ mutable struct _LLCache{H, M, S, A, O, K, P, V, SA, DT, EC, SL}
     focei_memo::Dict{Any, Any}
     # per (row-batched call, individual): stacked evaluation verified (`_rowbatch_verify`, #406)
     rowbatch_ok::Matrix{Bool}
+    # per site of each kind: stacked across individuals (`_xstack_verify`, #406), or nothing
+    xstack_ok::XO
+    # `precision = Float32` (#412): `(dm32, cache32)`, the Float32 twin the likelihood is
+    # evaluated on (`_ll_twin`); `nothing` otherwise
+    twin::TW
     # FOCE log-joint (#457): the Laplace-family log f takes each outcome's dispersion at the
     # random-effects prior mean (`_foce_data_logf`, focei.jl); set by `_with_foce`
     foce::Bool
@@ -5892,6 +5916,7 @@ end
 # than an exception that kills the fit (the SAEM/MCEM E-step has no handler of its own).
 # The guard sits in this thin wrapper, not around the body, so the hot path is untouched.
 function _loglikelihood_individual(dm::DataModel, idx::Int, θ, η_ind, cache::_LLCache, rf = nothing)
+    _twin_on(cache) && return _ll_twin(idx, θ, η_ind, cache)
     try
         return _lik_weight(dm.likelihood_weights, idx, __loglikelihood_individual(dm, idx, θ, η_ind, cache, rf))
     catch err
@@ -6079,6 +6104,316 @@ function _rowbatch_verify(dm::DataModel, vary_cache)
         end
     end
     return ok
+end
+
+# ── Cross-individual stacking (#406) ────────────────────────────────────────────────────
+# `_refree_table(dm, θ, inds, cache)` evaluates the RE-free model-function calls of the
+# individuals `inds` at θ with one `_model_fun_batch` call per (site, f, w, input type and
+# size) group over the samples of all of them: the row sites and row-invariant calls of
+# `@formulas` (`_FormulasRowBatch`) and the two-argument calls in `@randomEffects`
+# (`_REDistBuilder.sites`). It returns, per individual, the `_refree_values` layout (`rf`)
+# and the `@randomEffects` values (`re`, read from `model_funs.__refree`), or `nothing` for a
+# model without such calls. Built on the calling thread, read-only afterwards; a table is
+# valid only for the θ it was built from (`T` is its element type).
+const _XSTACK_BLOCK = 4096 # ponytail: fixed max samples per stacked call; an option if memory needs it
+
+_re_builder_sites(b::_REDistBuilder) = b.sites === nothing ? nothing : b
+_re_builder_sites(b) = nothing
+_re_sites(m::Model) = _re_builder_sites(create_random_effect_distribution(get_random(m)))
+
+_refree_table(dm::DataModel, θ, inds, cache::_LLCache) =
+    _xtable(get_model(dm).formulas.rowbatch, _re_sites(get_model(dm)), dm, θ, inds, cache)
+_xtable(::Nothing, ::Nothing, dm, θ, inds, cache) = nothing
+function _xtable(rb, rs, dm, θ, inds, cache)
+    (_ROWBATCH[] && !isempty(inds)) || return nothing
+    # at a numerically degenerate θ the per-individual path reports -Inf
+    try
+        return __refree_table(rb, rs, dm, θ, inds, cache)
+    catch err
+        _is_numeric_error(err) || rethrow(err)
+        return nothing
+    end
+end
+function __refree_table(rb, rs, dm::DataModel, θ, inds, cache::_LLCache)
+    # weight 0 is removal: such individuals are never evaluated
+    inds = Int[i for i in inds if !iszero(_ind_weight(dm, i))]
+    isempty(inds) && return nothing
+    pos = zeros(Int, length(get_individuals(dm)))
+    pos[inds] .= eachindex(inds)
+    v = _xtab_sites(rb, rs, dm, θ, inds, cache.model_funs, cache.helpers, cache.vary_cache, cache.rowbatch_ok, cache.xstack_ok)
+    rf = [(; rows = _xslice(v.rows, k), static = _xslice(v.static, k)) for k in eachindex(inds)]
+    re = v.re === nothing ? nothing : [_xslice(v.re, k) for k in eachindex(inds)]
+    return (; T = eltype(θ), pos, rf, re)
+end
+
+_has_xsites(m::Model) = !(m.formulas.rowbatch === nothing && _re_sites(m) === nothing)
+
+# The table over the individuals of the batches in `active` (`nothing`: all) at θ, as the
+# batch contexts see it (PSD blocks symmetrized).
+function _batches_refree_table(dm::DataModel, batch_infos, θ, cache, active = nothing)
+    _has_xsites(get_model(dm)) || return nothing
+    inds = Int[]
+    act = active === nothing ? nothing : Set(active)
+    for (bi, info) in enumerate(batch_infos)
+        (act === nothing || bi in act) && append!(inds, get_inds(info))
+    end
+    c = cache isa AbstractVector ? first(cache) : cache
+    return _refree_table(dm, _symmetrize_psd_params(θ, get_fixed(get_model(dm))), inds, c)
+end
+
+# Table entries for individual `i`: `nothing` without a table or when `i` is not in it.
+@inline _tab_rf(::Nothing, i) = nothing
+@inline _tab_rf(tab::NamedTuple, i) = (k = tab.pos[i]; k == 0 ? nothing : tab.rf[k])
+# `model_funs` carrying the `@randomEffects` values of representative `rep` (`_tab_has_re` first)
+@inline _tab_mf(mf, ::Nothing, rep) = mf
+@inline _tab_mf(mf, tab::NamedTuple, rep) = (tab.re === nothing || tab.pos[rep] == 0) ? mf : merge(mf, (; __refree = tab.re[tab.pos[rep]]))
+_tab_has_re(::Nothing, θ, reps) = false
+_tab_has_re(tab::NamedTuple, θ, reps) = tab.re !== nothing && tab.T === eltype(θ) && all(r -> tab.pos[r] > 0, reps)
+_tab_has_rf(::Nothing, θ, inds) = false
+_tab_has_rf(tab::NamedTuple, θ, inds) = tab.T === eltype(θ) && all(i -> tab.pos[i] > 0, inds)
+
+_xslice(::Nothing, k) = nothing
+_xslice(v::NamedTuple{(:vals, :ranges)}, k) = map(x -> x[v.ranges[k]], v.vals)
+_xslice(vals::NamedTuple, k) = map(x -> x[k], vals)
+
+_xvrows(dm::DataModel, vc, i) = vc !== nothing ? vc[i] :
+    _build_vary_cache_individual(
+        get_vary(get_series(get_individuals(dm)[i])), get_dyn(get_series(get_individuals(dm)[i])),
+        _get_col(get_df(dm), get_time_col(dm))[get_obs_rows(get_row_groups(dm))[i]],
+        length(get_obs_rows(get_row_groups(dm))[i])
+    )
+
+# Flat per-site values over `inds`: row sites `(; vals, ranges)`, row-invariant and
+# `@randomEffects` sites one value per individual. `xok`: cross-individual stacking allowed
+# per site (`nothing`: nowhere, the per-individual path of `_refree_values`).
+function _xtab_sites(rb, rs, dm::DataModel, θ, inds, mf, h, vc, rbok, xok)
+    ccs = [get_const_cov(get_individuals(dm)[i]) for i in inds]
+    rows = static = re = nothing
+    if rb !== nothing && rb.rowx !== nothing
+        sts = [rb.static(θ, cc, mf, h) for cc in ccs]
+        xrs = [map(_RowBatchX(rb.rowx, θ, ccs[k], mf, h), _xvrows(dm, vc, inds[k])) for k in eachindex(inds)]
+        lens = length.(xrs)
+        ends = cumsum(lens)
+        ranges = [(ends[k] - lens[k] + 1):ends[k] for k in eachindex(lens)]
+        owner = reduce(vcat, [fill(k, lens[k]) for k in eachindex(lens)])
+        rows = (; vals = _xtab_row_sites(sts, xrs, owner, inds, rbok, xok === nothing ? nothing : xok.rows), ranges)
+    end
+    if rb !== nothing && rb.refreex !== nothing
+        static = _xtab_call_sites([rb.refreex(θ, cc, mf, h) for cc in ccs], xok === nothing ? nothing : xok.static)
+    end
+    if rs !== nothing
+        re = _xtab_call_sites([rs.sites(θ, cc, mf, h, rs.lits) for cc in ccs], xok === nothing ? nothing : xok.re)
+    end
+    return (; rows, static, re)
+end
+
+@generated function _xtab_row_sites(sts::AbstractVector{<:NamedTuple{K}}, xrs, owner, inds, rbok, xok) where {K}
+    vals = [
+        :(_xtab_row_site(sts, xrs, owner, inds, Val($(QuoteNode(k))), rbok, $j, xok === nothing ? false : xok[$j]))
+            for (j, k) in enumerate(K)
+    ]
+    return :(NamedTuple{$K}(($(vals...),)))
+end
+
+function _xtab_row_site(sts, xrs, owner, inds, ::Val{k}, rbok, j, ok::Bool) where {k}
+    fs = [getfield(st, k)[1] for st in sts]
+    ws = [getfield(st, k)[2] for st in sts]
+    xs = [getfield(r, k) for xr in xrs for r in xr]
+    isempty(xs) && return xs
+    if ok
+        groups = _xstack_groups(fs, ws, xs, owner)
+        return _xstack_eval(fs, ws, xs, owner, groups, trues(length(groups)))
+    end
+    # per individual, stacked over its rows where `_rowbatch_verify` allows (`_refree_values`)
+    groups = [findall(==(o), owner) for o in eachindex(sts)]
+    keep = .!isempty.(groups)
+    groups = groups[keep]
+    flags = [isempty(rbok) ? false : rbok[j, inds[o]] for o in eachindex(sts)][keep]
+    return _xstack_eval(fs, ws, xs, owner, groups, flags)
+end
+
+@generated function _xtab_call_sites(sxs::AbstractVector{<:NamedTuple{K}}, xok) where {K}
+    vals = [:(_xtab_call_site(sxs, Val($(QuoteNode(k))), xok === nothing ? false : xok[$j])) for (j, k) in enumerate(K)]
+    return :(NamedTuple{$K}(($(vals...),)))
+end
+
+# One value per individual of a call site `(f, args...)`: two-argument calls through
+# `_xstack_eval`, others called directly.
+function _xtab_call_site(sxs, ::Val{k}, ok::Bool) where {k}
+    t1 = getfield(first(sxs), k)
+    length(t1) == 3 || return [(t = getfield(s, k); t[1](Base.tail(t)...)) for s in sxs]
+    fs = [getfield(s, k)[1] for s in sxs]
+    xs = [getfield(s, k)[2] for s in sxs]
+    ws = [getfield(s, k)[3] for s in sxs]
+    owner = collect(eachindex(sxs))
+    groups = ok ? _xstack_groups(fs, ws, xs, owner) : [[o] for o in owner]
+    return _xstack_eval(fs, ws, xs, owner, groups, fill(ok, length(groups)))
+end
+
+# Samples grouped by identical (`===`) function and weights and equal input type and size;
+# only `===` weights share a call, so no derivative is attributed to another weight array.
+function _xstack_groups(fs, ws, xs, owner)
+    keys = Tuple{Any, Any, Any, Any}[]
+    groups = Vector{Int}[]
+    g, last = 0, 0
+    for s in eachindex(xs)
+        o, x = owner[s], xs[s]
+        # (f, w) is compared once per individual, the rows of one individual mostly share a group
+        if o != last || !(keys[g][3] === typeof(x) && keys[g][4] == size(x))
+            f, w = fs[o], ws[o]
+            g = something(findfirst(k -> k[1] === f && k[2] === w && k[3] === typeof(x) && k[4] == size(x), keys), 0)
+            if g == 0
+                push!(keys, (f, w, typeof(x), size(x)))
+                push!(groups, Int[])
+                g = length(groups)
+            end
+            last = o
+        end
+        push!(groups[g], s)
+    end
+    return groups
+end
+
+function _xstack_eval(fs, ws, xs, owner, groups, flags)
+    out = nothing
+    for (g, fl) in zip(groups, flags), blk in Iterators.partition(g, _XSTACK_BLOCK)
+        o = owner[first(blk)]
+        y = _model_fun_batch(fs[o], xs[blk], ws[o], fl && length(blk) > 1)
+        out = _xstore!(out, blk, y, length(xs))
+    end
+    return out
+end
+_xstore!(::Nothing, blk, y, n) = _xstore!(similar(y, n), blk, y, n)
+_xstore!(out::AbstractVector, blk, y, n) = (out[blk] = y; out)
+
+# Cross-individual verdict per site at θ0 (one entry per site of each kind): the stacked
+# table equals the per-sample one (`_model_fun_stack_ok` tolerance) for all individuals.
+function _xstack_verify(dm::DataModel, vary_cache, rbok)
+    model = get_model(dm)
+    rb, rs = model.formulas.rowbatch, _re_sites(model)
+    (rb === nothing && rs === nothing) && return nothing
+    θ0 = get_θ0_untransformed(get_fixed(model))
+    mf, h = get_model_funs(model), get_helper_funs(model)
+    inds = collect(eachindex(get_individuals(dm)))
+    isempty(inds) && return nothing
+    ref = _xtab_sites(rb, rs, dm, θ0, inds, mf, h, vary_cache, rbok, nothing)
+    nsite(v::NamedTuple{(:vals, :ranges)}) = length(v.vals)
+    nsite(v) = v === nothing ? 0 : length(v)
+    off = (; rows = fill(false, nsite(ref.rows)), static = fill(false, nsite(ref.static)), re = fill(false, nsite(ref.re)))
+    _ROWBATCH[] || return off
+    on = (; rows = fill(true, length(off.rows)), static = fill(true, length(off.static)), re = fill(true, length(off.re)))
+    st = try
+        _xtab_sites(rb, rs, dm, θ0, inds, mf, h, vary_cache, rbok, on)
+    catch
+        return off
+    end
+    vals(v::NamedTuple{(:vals, :ranges)}) = v.vals
+    vals(v) = v
+    cmp(a, b) = a === nothing ? Bool[] : Bool[_xstack_same(x, y) for (x, y) in zip(values(vals(a)), values(vals(b)))]
+    return (; rows = cmp(st.rows, ref.rows), static = cmp(st.static, ref.static), re = cmp(st.re, ref.re))
+end
+function _xstack_same(a, b; rtol::Real = 1.0e-10)
+    typeof(a) == typeof(b) && length(a) == length(b) || return false
+    return all(eachindex(b)) do i
+        x, y = a[i], b[i]
+        # e.g. a distribution returned by a flow: not stacked
+        x isa Union{Real, AbstractArray{<:Real}} || return false
+        tol = eltype(y) === Float32 ? sqrt(eps(Float32)) : rtol
+        size(x) == size(y) && LinearAlgebra.norm(x .- y) <= tol * max(LinearAlgebra.norm(y), 1)
+    end
+end
+
+# Chain-rule split of the Laplace gradient (#406). With y_k the table values of batch k
+# (`_xpack_batch`), L(θ) = Σ_k L_k(θ, y_k(θ)) gives
+#   dL/dθ = Σ_k ∂L_k/∂θ|_y + Σ_k J_{y_k}(θ)ᵀ ∂L_k/∂y_k.
+# The batch passes differentiate in y_k instead of the network weights (`_xsplit_w`), the
+# second sum is one gradient of the stacked table (`_xsplit_vjp!`).
+# Kill switch of the split, for tests comparing it against the unsplit gradient.
+const _XSPLIT = Ref(true)
+# split only for at least this many weights per table value of a batch
+const _XSPLIT_RATIO = 10
+_xlen(::Real) = 1
+_xlen(x::AbstractArray{<:Real}) = length(x)
+_xlen(x::Union{Tuple, NamedTuple, AbstractArray}) = sum(_xlen, x; init = 0)
+_xlen(::Nothing) = 0
+_xpack!(out, i, x::Real) = (out[i + 1] = x; i + 1)
+_xpack!(out, i, x::AbstractArray{<:Real}) = (copyto!(out, i + 1, x, firstindex(x), length(x)); i + length(x))
+_xpack!(out, i, ::Nothing) = i
+function _xpack!(out, i, x::Union{Tuple, NamedTuple, AbstractArray})
+    for v in x
+        i = _xpack!(out, i, v)
+    end
+    return i
+end
+_xunpack(::Real, y, i) = (y[i + 1], i + 1)
+_xunpack(x::AbstractArray{<:Real}, y, i) = (reshape(y[(i + 1):(i + length(x))], size(x)), i + length(x))
+_xunpack(::Nothing, y, i) = (nothing, i)
+function _xunpack(x::Union{Tuple, NamedTuple, AbstractArray}, y, i)
+    vals = Any[]
+    for v in x
+        u, i = _xunpack(v, y, i)
+        push!(vals, u)
+    end
+    x isa NamedTuple && return NamedTuple{keys(x)}(Tuple(vals)), i
+    x isa Tuple && return Tuple(vals), i
+    return map(identity, vals), i
+end
+
+_xbatch_rf(tab, inds) = [tab.rf[tab.pos[i]] for i in inds]
+function _xpack_batch(tab, inds)
+    rfs = _xbatch_rf(tab, inds)
+    out = Vector{tab.T}(undef, _xlen(rfs))
+    _xpack!(out, 0, rfs)
+    return out
+end
+# The table of `inds` with values `y` (eltype of `y`), `@randomEffects` sites recomputed.
+function _xunpack_tab(tab, inds, y)
+    rfs, _ = _xunpack(_xbatch_rf(tab, inds), y, 0)
+    pos = zeros(Int, length(tab.pos))
+    pos[inds] .= eachindex(inds)
+    return (; T = eltype(y), pos, rf = rfs, re = nothing)
+end
+
+# Positions in θ of network weights read only through table sites: in `@formulas` only as
+# the weight argument of sites (`wcover`), not in `@randomEffects`, and no DE blocks.
+function _xsplit_w(dm::DataModel, θ::ComponentArray)
+    model = get_model(dm)
+    rb = model.formulas.rowbatch
+    (rb === nothing || isempty(rb.wcover)) && return Int[]
+    de = model.de
+    (de.de === nothing && de.prede === nothing && de.initial === nothing) || return Int[]
+    re_syms = Set{Symbol}()
+    for (_, s) in Base.pairs(get_re_syms(get_random(model)))
+        union!(re_syms, s)
+    end
+    m = ComponentArray(zeros(length(θ)), getaxes(θ))
+    for n in rb.wcover
+        (n in re_syms || !hasproperty(m, n)) && continue
+        v = getproperty(m, n)
+        v isa AbstractArray ? (v .= 1) : setproperty!(m, n, 1.0)
+    end
+    return findall(!iszero, collect(m))
+end
+
+# grad += Σ_k w_k J_{y_k}(θ)ᵀ ȳ_k over the batches `bis` with a split (`sink[k]` nonempty):
+# one ForwardDiff gradient of the stacked table.
+function _xsplit_vjp!(grad, dm::DataModel, batch_infos, θ, cache, sink, bis)
+    ks = [bi for bi in bis if !isempty(sink[bi])]
+    isempty(ks) && return grad
+    inds = reduce(vcat, [get_inds(batch_infos[bi]) for bi in ks])
+    c = cache isa AbstractVector ? first(cache) : cache
+    fixed = get_fixed(get_model(dm))
+    f = θv -> begin
+        tab = __refree_table(get_model(dm).formulas.rowbatch, _re_sites(get_model(dm)), dm, _symmetrize_psd_params(θv, fixed), inds, c)
+        s = zero(eltype(θv))
+        for bi in ks
+            ib = get_inds(batch_infos[bi])
+            s += _batch_weight(dm, ib) * LinearAlgebra.dot(sink[bi], _xpack_batch(tab, ib))
+        end
+        s
+    end
+    grad .+= ForwardDiff.gradient(f, θ)
+    return grad
 end
 
 @inline _row_ctx(ctx, ::Nothing, i) = ctx
@@ -7004,17 +7339,18 @@ function build_likelihood_cache(
         ode_kwargs::Union{NamedTuple, AbstractDict} = NamedTuple(),
         serialization::SciMLBase.EnsembleAlgorithm = EnsembleSerial(),
         force_saveat::Bool = false,
-        nthreads::Int = 1
+        nthreads::Int = 1,
+        _twin = nothing
     )
     ode_kwargs = _as_namedtuple(ode_kwargs)
     if nthreads == 1
         nthreads = _ensemble_nthreads(serialization)
     end
     nthreads <= 1 && return _build_ll_cache_single(
-        dm; ode_args = ode_args, ode_kwargs = ode_kwargs, force_saveat = force_saveat
+        dm; ode_args = ode_args, ode_kwargs = ode_kwargs, force_saveat = force_saveat, twin = _twin
     )
     c1 = _build_ll_cache_single(
-        dm; ode_args = ode_args, ode_kwargs = ode_kwargs, force_saveat = force_saveat
+        dm; ode_args = ode_args, ode_kwargs = ode_kwargs, force_saveat = force_saveat, twin = _twin
     )
     # Covariate rows are read-only; only dynamic-covariate interpolants need a copy per thread (#712).
     no_dyn = all(ind -> isempty(get_dyn(get_series(ind))), get_individuals(dm))
@@ -7022,7 +7358,8 @@ function build_likelihood_cache(
     return [
         k == 1 ? c1 : _build_ll_cache_single(
                 dm; ode_args = ode_args, ode_kwargs = ode_kwargs,
-                force_saveat = force_saveat, vary_cache = shared, rowbatch_ok = c1.rowbatch_ok
+                force_saveat = force_saveat, vary_cache = shared, rowbatch_ok = c1.rowbatch_ok,
+                xstack_ok = c1.xstack_ok, twin = _twin
             ) for k in 1:nthreads
     ]
 end
@@ -7034,7 +7371,9 @@ function _build_ll_cache_single(
         ode_kwargs::NamedTuple = NamedTuple(),
         force_saveat::Bool = false,
         vary_cache = nothing,
-        rowbatch_ok = nothing
+        rowbatch_ok = nothing,
+        xstack_ok = false,
+        twin = nothing
     )
     solver_cfg = get_solver_config(get_model(dm))
     alg = _resolve_ode_alg(solver_cfg.alg)
@@ -7045,6 +7384,7 @@ function _build_ll_cache_single(
     end
     vary_cache = vary_cache === nothing ? _build_vary_cache(dm) : vary_cache
     rowbatch_ok === nothing && (rowbatch_ok = _rowbatch_verify(dm, vary_cache))
+    xstack_ok === false && (xstack_ok = _xstack_verify(dm, vary_cache, rowbatch_ok))
     saveat_cache = _build_fit_saveat_cache(dm, force_saveat)
     dense_tstops = nothing
     if prob_templates !== nothing && saveat_cache === nothing
@@ -7074,6 +7414,12 @@ function _build_ll_cache_single(
         _edge_possible(dm) || :LogNormal in values(get_re_types(get_random(get_model(dm)))),
         Dict{Any, Any}(),
         rowbatch_ok,
+        xstack_ok,
+        twin === nothing ? nothing : (
+                twin, _build_ll_cache_single(
+                    twin; ode_args = ode_args, ode_kwargs = ode_kwargs, force_saveat = force_saveat
+                ),
+            ),
         false
     )
 end
@@ -7178,19 +7524,20 @@ function _loglikelihood_indices(
         ode_args::Tuple = (),
         ode_kwargs::Union{NamedTuple, AbstractDict} = NamedTuple(),
         serialization::SciMLBase.EnsembleAlgorithm = EnsembleThreads(),
-        cache = nothing
+        cache = nothing, xtab::Bool = true
     )
     ode_kwargs = _as_namedtuple(ode_kwargs)
     # Fresh bindings throughout: `θ` and `η` are captured by the threaded closure
     # below, and reassigning a captured variable boxes it (`Core.Box`) — which made
     # every `η[i]` lookup and the whole serial loop dynamically typed (measured
     # ~1 KB/individual of boxing overhead on a 16 B/individual evaluation).
-    θs = _symmetrize_psd_params(θ, get_fixed(get_model(dm)))
+    # Float32 twin (#412): θ and η cast once here; the sum runs in the Float64 type.
+    θs = _twin_cast(cache, _symmetrize_psd_params(θ, get_fixed(get_model(dm))))
     # A shared NamedTuple η would otherwise be converted to a ComponentArray inside
     # EVERY `_loglikelihood_individual` call (measured 15× on simple models) —
     # convert once up front. (Vector-of-NamedTuple elements are used once each, so
     # they are left to the per-call guard.)
-    ηs = η isa NamedTuple ? ComponentArray(η) : η
+    ηs = _twin_cast(cache, η isa NamedTuple ? ComponentArray(η) : η)
     cache_use = cache === nothing ?
         build_ll_cache(
             dm; ode_args = ode_args, ode_kwargs = ode_kwargs,
@@ -7198,7 +7545,11 @@ function _loglikelihood_indices(
         ) : cache
     # All entries: pinned levels (constants_re) can be Float64 next to Dual free levels.
     η_eltype = ηs isa Vector ? (isempty(ηs) ? Float64 : mapreduce(eltype, promote_type, ηs)) : eltype(ηs)
-    T = promote_type(eltype(θs), η_eltype)
+    T = _twin_widen(cache, promote_type(eltype(θs), η_eltype))
+    # RE-free model-function values of all selected individuals, stacked (#406); the Float32
+    # twin (#412) recomputes them itself, so no table there
+    c1 = cache_use isa Vector ? cache_use[1] : cache_use
+    tab = (xtab && !_twin_on(c1)) ? _refree_table(dm, θs, sel, c1) : nothing
     if serialization isa SciMLBase.EnsembleThreads
         nthreads = Threads.maxthreadid()
         caches = if cache_use isa Vector
@@ -7213,7 +7564,7 @@ function _loglikelihood_indices(
                 built = build_ll_cache(
                     dm; ode_args = get_ode_args(cache_use),
                     ode_kwargs = get_ode_kwargs(cache_use), nthreads = nthreads,
-                    force_saveat = cache_use.saveat_cache !== nothing
+                    force_saveat = cache_use.saveat_cache !== nothing, _twin = _twin_dm(cache_use)
                 )
                 _with_foce(built, _is_foce(cache_use))
             end
@@ -7237,7 +7588,7 @@ function _loglikelihood_indices(
                 return
             end
             η_ind = ηs isa Vector ? ηs[i] : ηs
-            lli = _loglikelihood_individual(dm, i, θs, η_ind, caches[c])
+            lli = _loglikelihood_individual(dm, i, θs, η_ind, caches[c], _tab_rf(tab, i))
             if !isfinite(lli)
                 bad[] = true
             else
@@ -7258,7 +7609,7 @@ function _loglikelihood_indices(
         for i in sel
             iszero(_ind_weight(dm, i)) && continue
             η_ind = ηs isa Vector ? ηs[i] : ηs
-            lli = _loglikelihood_individual(dm, i, θs, η_ind, cache_use)
+            lli = _loglikelihood_individual(dm, i, θs, η_ind, cache_use, _tab_rf(tab, i))
             !isfinite(lli) && return _neg_inf_of(T)
             ll += _ind_weighted(dm, i, lli)
         end

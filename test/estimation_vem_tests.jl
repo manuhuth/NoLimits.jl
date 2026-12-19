@@ -118,6 +118,37 @@ end
     end
 end
 
+@testset "VEM, SAEM and MCEM with precision = Float32 (#412)" begin
+    # RealPSDMatrix block and an MvNormal RE: the likelihood runs in Float32 on the twin, the
+    # RE distribution, RE state and linear algebra in Float64
+    dm = _vem_lin_dm(Xoshiro(11))
+    θ = get_params(dm; scale = :untransformed)
+    η = ComponentArray(η = [0.1, -0.2])
+    dm32 = NoLimits._float32_data_model(dm)
+    ctw = NoLimits.build_ll_cache(dm; _twin = dm32)
+    ll64 = NoLimits._loglikelihood_individual(dm, 1, θ, η, NoLimits.build_ll_cache(dm))
+    lltw = NoLimits._loglikelihood_individual(dm, 1, θ, η, ctw)
+    @test lltw isa Float64
+    @test lltw ≈ ll64 rtol = 1.0e-5
+    @test lltw != ll64
+    # the Float64 literals of the RE distribution (`MvNormal([0.0, 0.0], Ω)`) are allowed
+    @test NoLimits._check_float32_likelihood(dm, dm32) === nothing
+    # SAEM's objective is a stochastic estimate (it differs by more than 10 between seeds), so
+    # only its estimates are compared
+    for (m, tol, otol) in ((NoLimits.VEM(), 1.0e-3, 1.0e-3), (NoLimits.SAEM(), 0.02, Inf), (NoLimits.MCEM(; maxiters = 10), 0.02, 1.0e-4))
+        r64 = fit_model(dm, m; rng = Xoshiro(3))
+        r32 = fit_model(dm, m; rng = Xoshiro(3), precision = Float32)
+        p64 = get_params(r64; scale = :untransformed)
+        p32 = get_params(r32; scale = :untransformed)
+        @test eltype(p32) === Float64
+        @test isapprox(collect(p32), collect(p64); atol = tol)
+        @test isapprox(get_objective(r32), get_objective(r64); rtol = otol)
+        @test get_converged(r32) == get_converged(r64)
+        # same draws, so any difference comes from the Float32 likelihood
+        @test collect(p32) != collect(p64)
+    end
+end
+
 @testset "VEM: options and validation" begin
     @test_throws ErrorException NoLimits.VEM(; family = :full)
     @test_throws ErrorException NoLimits.VEM(; n_samples = 0)

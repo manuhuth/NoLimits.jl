@@ -66,10 +66,32 @@ function _re_strip_call_args(ex, heads)
     return Expr(ex.head, args...)
 end
 
-struct _REDistBuilder{F, L <: Tuple}
+# `sites`: `(f, x, w)` of each two-argument model-function call, for `_refree_table` (#406);
+# the builder then reads a precomputed value from `model_funs.__refree` when present.
+struct _REDistBuilder{F, L <: Tuple, S}
     f::F
     lits::L
+    sites::S
 end
+_REDistBuilder(f, lits::Tuple) = _REDistBuilder(f, lits, nothing)
+
+# Two-argument calls `f(x, w)` of candidate model functions (`fs`), outside scopes with local
+# binders and not fed by another such call, rewritten to `_refree_or_call` (#406).
+function _re_rowbatch_sites!(ex, fs, sites)
+    ex isa Expr || return ex
+    ex.head in _ROWBATCH_SCOPE_HEADS && return ex
+    if ex.head == :call && ex.args[1] isa Symbol && ex.args[1] in fs && length(ex.args) == 3 &&
+            !any(a -> a isa Expr && a.head in (:parameters, :kw, :...), ex.args) &&
+            !any(a -> _re_has_site(a, fs), ex.args[2:3])
+        push!(sites, ex)
+        k = QuoteNode(Symbol("__nl_re_", length(sites)))
+        return :(_refree_or_call(model_funs, Val($k), $(ex.args...)))
+    end
+    return Expr(ex.head, (_re_rowbatch_sites!(a, fs, sites) for a in ex.args)...)
+end
+_re_has_site(ex, fs) = ex isa Expr && (
+    (ex.head == :call && ex.args[1] isa Symbol && ex.args[1] in fs) || any(a -> _re_has_site(a, fs), ex.args)
+)
 
 function (b::_REDistBuilder)(
         fixed_effects::ComponentArray,
@@ -571,6 +593,8 @@ macro randomEffects(block)
 
     lits = Any[]
     dist_bodies = [_hoist_re_float_literals(ex, lits) for ex in dist_exprs_rewritten]
+    re_sites = Expr[]
+    dist_bodies = [_re_rowbatch_sites!(ex, call_syms, re_sites) for ex in dist_bodies]
     dist_assigns = [
         :($(re_names[i]) = $(dist_bodies[i]))
             for i in eachindex(re_names)
@@ -580,6 +604,24 @@ macro randomEffects(block)
     )
 
     mod = @__MODULE__
+    sites_expr = isempty(re_sites) ? nothing : :(
+            function (
+                    fixed_effects::ComponentArray,
+                    constant_features_i::NamedTuple,
+                    model_funs::NamedTuple,
+                    helper_functions::NamedTuple,
+                    __re_lits::Tuple,
+                )
+                $(binds_vars...)
+                $(binds_funs...)
+                return $(
+                    Expr(
+                        :call, Expr(:curly, :NamedTuple, Expr(:tuple, [QuoteNode(Symbol("__nl_re_", k)) for k in eachindex(re_sites)]...)),
+                        Expr(:tuple, [Expr(:tuple, ex.args...) for ex in re_sites]...)
+                    )
+                )
+        end
+        )
     func_expr = :(
         function (
                 fixed_effects::ComponentArray,
@@ -608,6 +650,10 @@ macro randomEffects(block)
     # Construction stays inside the quote: the body must be re-registered in the RGF
     # cache in every fresh session.
     func_expr = _rewrite_filtered_generators(_qualify_context_globals(func_expr, __module__))
+    sites_expr === nothing ||
+        (sites_expr = _rewrite_filtered_generators(_qualify_context_globals(sites_expr, __module__)))
+    sites_rgf = sites_expr === nothing ? nothing :
+        :(RuntimeGeneratedFunction($mod, $mod, $(QuoteNode(sites_expr))))
     return quote
         create_dist = RuntimeGeneratedFunction($mod, $mod, $(QuoteNode(func_expr)))
         meta = RandomEffectsMeta(
@@ -618,7 +664,7 @@ macro randomEffects(block)
             NamedTuple{($(QuoteNode.(re_names)...),)}($dist_expr_values)
         )
         builders = RandomEffectsBuilders(
-            _REDistBuilder(create_dist, $(Expr(:tuple, lits...))),
+            _REDistBuilder(create_dist, $(Expr(:tuple, lits...)), $sites_rgf),
             _RELogpdf{$(Expr(:tuple, QuoteNode.(re_names)...))}()
         )
         RandomEffects(meta, builders)
