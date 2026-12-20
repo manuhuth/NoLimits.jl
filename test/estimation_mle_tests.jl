@@ -1233,6 +1233,7 @@ _nl412_probe(x) = (lock(() -> push!(_NL412_SEEN, typeof(x)), _NL412_LOCK); x)
     @test NoLimits.get_notes(f32p).float32_phase.zero_step == stall
     @test NoLimits.get_notes(f32p).float64_polish.ran == stall
     @test NoLimits.get_notes(f32n).float64_polish.reason === (stall ? :disabled : :no_zero_step)
+    @test !stall || NoLimits.get_converged(f32n) === false
     @test NoLimits.get_notes(f32p).float32_phase.objective ≈ NoLimits.get_objective(f32n) rtol = 1.0e-6
     @test NoLimits.get_objective(f32p) <= NoLimits.get_objective(f32n)
     # the detector on an objective that is flat below its resolution, and on a smooth one

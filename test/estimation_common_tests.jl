@@ -266,6 +266,9 @@ const _XSTACK_CALLS = Ref(0)
     @test isapprox(mean(bld(θ, cc2, NoLimits._tab_mf(mf, tab, 2), hf).η), mean(bld(θ, cc2, mf, hf).η); rtol = 1.0e-12)
     # mini-batching: only the individuals of the active batches
     @test NoLimits._refree_table(dm, θ, [1, 3], c_on).pos == [1, 0, 2]
+    # the Float32 twin (#412) never reads the @formulas values: only the @randomEffects head is stacked
+    tab32 = NoLimits._refree_table(dm, θ, 1:3, build_ll_cache(dm; _twin = NoLimits._float32_data_model(dm)))
+    @test all(r -> r.rows === nothing && r.static === nothing, tab32.rf) && tab32.re !== nothing
     # stacked and per-individual values give the same fits for every estimator
     for m in (
             NoLimits.FOCEI(; optim_kwargs = (maxiters = 2,)),

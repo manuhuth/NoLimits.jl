@@ -827,6 +827,21 @@ end
     @test collect(get_params(v_en; scale = :transformed)) ≈
         collect(get_params(v_fd; scale = :transformed)) rtol = 1.0e-5
     @test collect(get_params(v_en; scale = :transformed)) == collect(get_params(v_es; scale = :transformed))
+    # Pooled and MCEM under Enzyme's default strict aliasing: the stacked table stays out of
+    # the reverse pass
+    Enzyme.API.strictAliasing!(true)
+    try
+        for mk in (
+                a -> NoLimits.Pooled(; adtype = a, optim_kwargs = (; maxiters = 10)),
+                a -> NoLimits.MCEM(; adtype = a, maxiters = 3),
+            )
+            r_en = fit_model(dm, mk(ad); rng = Xoshiro(1))
+            r_fd = fit_model(dm, mk(NoLimits.Optimization.AutoForwardDiff()); rng = Xoshiro(1))
+            @test get_objective(r_en) ≈ get_objective(r_fd) rtol = 1.0e-6
+        end
+    finally
+        Enzyme.API.strictAliasing!(false)
+    end
 end
 
 const _NL709_CALLS = Threads.Atomic{Int}(0)

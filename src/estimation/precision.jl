@@ -247,7 +247,10 @@ function _fit_model_float32(dm::DataModel, method, args...; float32_polish::Bool
     if !(stall && float32_polish)
         stall && @warn "precision = Float32: the optimizer stopped on a zero step with the gradient not converged; the objective cannot decrease further at Float32 resolution. Continue in Float64 from this estimate (`float32_polish = true`, the default, or `fit_model(dm, method; theta_0_untransformed = get_params(res; scale = :untransformed))`)."
         reason = stall ? :disabled : :no_zero_step
-        return _with_float32_notes(res32, method, phase, (; ran = false, reason, iterations = 0, time = 0.0))
+        out = _with_float32_notes(res32, method, phase, (; ran = false, reason, iterations = 0, time = 0.0))
+        stall || return out
+        s = out.summary
+        return _with_fields(out, (; summary = FitSummary(s.objective, false, s.params, s.notes)))
     end
     kw = merge(NamedTuple(kwargs), (; store_data_model, theta_0_untransformed = get_params(res32; scale = :untransformed)))
     tp = @elapsed res = fit_model(dm, method, args...; kw...)

@@ -6125,7 +6125,10 @@ _refree_table(dm::DataModel, θ, inds, cache::_LLCache) =
     _xtable(get_model(dm).formulas.rowbatch, _re_sites(get_model(dm)), dm, θ, inds, cache)
 _xtable(::Nothing, ::Nothing, dm, θ, inds, cache) = nothing
 function _xtable(rb, rs, dm, θ, inds, cache)
-    (_ROWBATCH[] && !isempty(inds)) || return nothing
+    # inside Enzyme the per-individual path: the stacked build defeats its type analysis
+    (_ROWBATCH[] && !isempty(inds) && !_nl_within_enzyme(nothing)) || return nothing
+    # the Float32 twin (#412) recomputes the @formulas values; only the @randomEffects ones are read
+    rb !== nothing && _twin_on(cache) && return _xtable(nothing, rs, dm, θ, inds, cache)
     # at a numerically degenerate θ the per-individual path reports -Inf
     try
         return __refree_table(rb, rs, dm, θ, inds, cache)
