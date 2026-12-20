@@ -46,6 +46,12 @@ jobs:
         with:
           cache-name: julia-cov
           include-matrix: "false"
+      # The root Manifest.toml is untracked, so buildpkg would resolve the newest
+      # registry versions, Pkg.test would then re-resolve against the pinned
+      # test/Manifest.toml and recompile whatever moved (18-34 min per shard).
+      # Seeding the root from the test manifest keeps both on one version set.
+      - name: Pin root dependencies to test/Manifest.toml
+        run: julia --color=yes -e 'import Pkg, TOML; m = TOML.parsefile("test/Manifest.toml"); delete!(m["deps"], "NoLimits"); open(io -> TOML.print(io, m), "Manifest.toml", "w"); Pkg.activate("."); Pkg.resolve()'
       - uses: julia-actions/julia-buildpkg@v1
       - name: Run tests with coverage
         env:
