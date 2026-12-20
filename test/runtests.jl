@@ -1,9 +1,10 @@
 using Test
 
-# This is ONE CI job (no GitHub sharding), but it runs the suite as a handful of
-# sequential `julia` subprocesses ("batches") rather than a single process.
+# CI runs the fixture-affine groups below as sharded jobs (NL_TEST_GROUP, see
+# .github/workflows/CI.yml); a plain local run executes them as sequential
+# `julia` subprocesses ("batches") rather than a single process.
 # Reason: every distinct `@Model` in the suite emits type-specialized native
-# code that Julia never frees within a process. Running all ~97 files in one
+# code that Julia never frees within a process. Running all files in one
 # process accumulates enough compiled code to exhaust RAM and stall (~50 min,
 # 0% CPU). Splitting into batches caps per-process memory by exiting between
 # batches. Each subprocess includes fixtures.jl fresh (lazy/memoized), so the
@@ -15,16 +16,13 @@ using Test
 # flat N-way split instead (bounds per-process memory harder, but re-runs shared
 # fits across the split). Groups are capped near ~15 files so per-process
 # compiled-code memory stays within the known-good envelope.
-# Sized from measured GH-x86 per-file times (CI run 31788608168, warm cache):
-# every group carries ≤ ~6-7 min of test content so each CI shard finishes
-# under ~9 min wall. The four largest files (aqua ambiguities, laplace, saem,
-# closed_form_ode) are physically split into part-1/part-2 files whose halves
-# sit in different groups — no single file may exceed ~5 min or it becomes the
-# wall-clock floor. Keep each group's opening line as a bare `[` or `["...` —
+# Sized from cluster per-file times (2026-12-17 audit, -O0): most groups carry
+# at most ~1400 s. Slow files are physically split into part files whose halves
+# sit in different groups. Keep each group's opening line as a bare `[` or `["...` -
 # parallel.sh and cluster job scripts count groups via `^\s+\[($|")`.
 const TEST_GROUPS = [
-    # ── G1: Aqua ambiguity scan + tiny unit/AD + Laplace part 3 (support edges,
-    # simplex random effects; no shared fixtures) ──────────────────────────────
+    # ── G1: Aqua ambiguity scan + tiny unit/AD + Laplace part 3 (support edges; no
+    # shared fixtures)
     [
         "aqua_ambiguities_tests.jl",
         "helpers_tests.jl",
@@ -33,12 +31,11 @@ const TEST_GROUPS = [
         "ad_random_effects.jl",
         "estimation_laplace3_tests.jl",
     ],
-    # ── G2: Aqua rest — ALONE: the persistent-tasks check spawns precompile
-    # workers that starve anything sharing the lane ─────────────────────────
+    # ── G2: Aqua rest - ALONE: the persistent-tasks check spawns precompile
+    # workers that starve anything sharing the lane
     ["aqua_tests.jl"],
-    # ── G3: AD + model-layer units + closed-form part 1 ──────────────────────
+    # ── G3: AD + model-layer units + closed-form part 1
     [
-        "simplechains_nn_tests.jl",
         "ffnn_forward_tests.jl",
         "ad_tests.jl",
         "transform_tests.jl",
@@ -53,12 +50,14 @@ const TEST_GROUPS = [
         "initialde_tests.jl",
         "closed_form_ode_tests.jl",
     ],
-    # ── G4: closed-form part 2 (fit-vs-numerical oracles) + copulas ──────────
+    # ── G4: closed-form part 2 (fit-vs-numerical oracles) + copulas + MCEM
     [
         "closed_form_ode2_tests.jl",
         "copulas_tests.jl",
+        "estimation_mcem_tests.jl",
+        "extra_objective_tests.jl",
     ],
-    # ── G5: model / data layer ───────────────────────────────────────────────
+    # ── G5: model / data layer
     [
         "model_macro_tests.jl",
         "model_tests.jl",
@@ -73,7 +72,7 @@ const TEST_GROUPS = [
         "ode_fallback_tests.jl",
         "datasets_tests.jl",
     ],
-    # ── G6-G8: plotting (shares fx_nore/re/ode/pois/bern/npf/npf2/recov) ─────
+    # ── G6-G8: plotting (shares fx_nore/re/ode/pois/bern/npf/npf2/recov)
     [
         "plot_cache_tests.jl",
         "plotting_functions_tests.jl",
@@ -86,7 +85,7 @@ const TEST_GROUPS = [
         "plot_hmm_tests.jl",
     ],
     ["plot_random_effects_tests.jl"],
-    # ── G9-G11: estimation API + samplers + cv + Laplace part 4 (shapes) ─────
+    # ── G9-G11: estimation API + samplers + cv + Laplace part 4 (shapes)
     [
         "estimation_common_tests.jl",
         "complete_data_loglikelihood_tests.jl",
@@ -104,62 +103,60 @@ const TEST_GROUPS = [
         "estimation_mcmc_re_tests.jl",
         "estimation_laplace4_tests.jl",
     ],
-    # ── G12-G14: Laplace family; API primitives ──────────────────────────────
-    # CI runs the Julia 1.10 job on groups 2, 8, 9 and 14: keep api_primitives in one.
+    # ── G12-G15: Laplace family; neural nets; API primitives
+    # CI runs the Julia 1.10 job on groups 2, 8, 9 and 15: keep api_primitives in one.
     ["estimation_laplace_tests.jl"],
-    ["accepted_warm_starts_tests.jl"],
+    ["estimation_laplace5_tests.jl"],
+    [
+        "accepted_warm_starts_tests.jl",
+        "simplechains_nn_tests.jl",
+    ],
     [
         "estimation_pooled_tests.jl",
         "api_primitives_tests.jl",
     ],
-    # ── G15-G17: SAEM ────────────────────────────────────────────────────────
+    # ── G16-G20: SAEM
     [
         "saem_schedule_tests.jl",
         "estimation_saem_autodetect_tests.jl",
+        "estimation_saem_tests.jl",
     ],
     [
         "estimation_saem2_tests.jl",
         "saem_sa_anneal_tests.jl",
     ],
+    ["saem_mh_kernel_tests.jl"],
     [
-        "saem_mh_kernel_tests.jl",
+        "saem_mh_kernel2_tests.jl",
         "saem_var_lb_tests.jl",
     ],
-    # ── G18-G23: quadrature / multistart / MCEM / UQ ─────────────────────────
-    [
-        "estimation_ghquadrature_tests.jl",
-        "estimation_ghquadrature3_tests.jl",
-    ],
-    [
-        "estimation_vem_tests.jl",
-        "estimation_saem_tests.jl",
-    ],
+    ["estimation_saem3_tests.jl"],
+    # ── G21-G26: quadrature / VEM / multistart / UQ / HMM
+    ["estimation_ghquadrature_tests.jl"],
+    ["estimation_ghquadrature3_tests.jl"],
+    ["estimation_vem_tests.jl"],
     [
         "estimation_multistart_tests.jl",
         "estimation_precondition_tests.jl",
-    ],
-    [
-        "estimation_mcem_tests.jl",
-        "extra_objective_tests.jl",
     ],
     ["uq_tests.jl"],
     [
         "uq_edge_cases_tests.jl",
         "vector_states_tests.jl",
-    ],
-    # ── G24-G25: HMM / Markov / Laplace part 2 / stickbreak / Enzyme / FOCEI ─
-    # Enzyme regression tests (merged from enzyme-compat). proxy = always-on,
-    # ForwardDiff-only structural/numeric invariants; smoke = opt-in real Enzyme
-    # gradients, no-op unless NOLIMITS_TEST_ENZYME=true (+ Julia>=1.12.5 + Enzyme).
-    [
         "hmm_continuous_tests.jl",
         "hmm_discrete_time_tests.jl",
         "hmm_estimation_method_matrix_tests.jl",
         "hmm_mv_tests.jl",
         "markov_observed_states_tests.jl",
         "ad_stickbreak_hmm.jl",
-        "estimation_laplace2_tests.jl",
     ],
+    # ── G27-G28: Laplace part 2 halves
+    ["estimation_laplace2_tests.jl"],
+    ["estimation_laplace6_tests.jl"],
+    # ── G29: stickbreak / Enzyme / FOCEI
+    # Enzyme regression tests (merged from enzyme-compat). proxy = always-on,
+    # ForwardDiff-only structural/numeric invariants; smoke = opt-in real Enzyme
+    # gradients, no-op unless NOLIMITS_TEST_ENZYME=true (+ Julia>=1.12.5 + Enzyme).
     [
         "stickbreak_tests.jl",
         "stickbreak_uq_natural_extension_tests.jl",
@@ -169,15 +166,16 @@ const TEST_GROUPS = [
         "enzyme_compat_proxy_tests.jl",
         "estimation_focei_tests.jl",
     ],
-    # ── G26: RE-plotting part 2 + plotting integration ───────────────────────
+    # ── G30: RE-plotting part 2 + plotting integration
     [
         "plot_random_effects2_tests.jl",
         "integration_plotting.jl",
     ],
-    # ── G27: GHQ part 2 ──────────────────────────────────────────────────────
+    # ── G31-G32: GHQ part 2 halves
     ["estimation_ghquadrature2_tests.jl"],
-    # ── G28: Aqua persistent-tasks (own lane: its wrapper precompile dies and
-    # retries when it shares a machine budget with anything else) ────────────
+    ["estimation_ghquadrature4_tests.jl"],
+    # ── G33: Aqua persistent-tasks (own lane: its wrapper precompile dies and
+    # retries when it shares a machine budget with anything else)
     ["aqua_persistent_tasks_tests.jl"],
 ]
 
