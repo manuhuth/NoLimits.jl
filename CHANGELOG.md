@@ -224,6 +224,12 @@
   random effects on two grouping levels): the reverse pass paired the Hessian weights with
   the Hessian entries in a different order. This affected the development version since the
   reverse-mode outer gradient (#709) and no release.
+- `Pooled`, `MCEM` and the dev-API log-likelihood gradients with `adtype = AutoEnzyme()`
+  threw an `EnzymeNoTypeError` for a network in `@formulas` under Enzyme's default strict
+  aliasing: the cross-individual stacking (#406) is now skipped inside Enzyme. This affected
+  the development version and no release.
+- `precision = Float32` with `float32_polish = false`: a fit whose Float32 phase stopped on
+  a zero step now reports `get_converged` as `false`, as its warning says (#412).
 - `SAEM` no longer throws during setup when a fixed effect enters a random-effect
   distribution through a function with a restricted domain, for example `log(Emax)` with a
   start below 0.105 (#725). The setup probes that look for parameters scaling a random
