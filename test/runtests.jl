@@ -174,7 +174,10 @@ const TEST_GROUPS = [
     # ── G31-G32: GHQ part 2 halves
     ["estimation_ghquadrature2_tests.jl"],
     ["estimation_ghquadrature4_tests.jl"],
-    # ── G33: Aqua persistent-tasks (own lane: its wrapper precompile dies and
+    # ── G33: estimation API, thread-free half of estimation_common (its threaded
+    # half stays in G9 and is what CI's 4-thread job runs)
+    ["estimation_common2_tests.jl"],
+    # ── G34: Aqua persistent-tasks (own lane: its wrapper precompile dies and
     # retries when it shares a machine budget with anything else)
     ["aqua_persistent_tasks_tests.jl"],
 ]
@@ -193,6 +196,8 @@ const TEST_FILES = reduce(vcat, TEST_GROUPS)
 # NL_TEST_GROUP accepts a comma-separated list ("1,2"): CI packs two groups per
 # runner and launches their batch subprocesses concurrently (NL_BATCH_PARALLEL)
 # to use the otherwise-idle runner cores. Locally the default stays sequential.
+# NL_TEST_GATE=true (set by CI) skips the top-level testsets listed in
+# gate_skip.tsv (see run_batch.jl); unset, every testset runs.
 const _GROUP = strip(get(ENV, "NL_TEST_GROUP", ""))
 const _GROUP_FILES = if isempty(_GROUP)
     TEST_FILES
