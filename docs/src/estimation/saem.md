@@ -15,7 +15,29 @@ SAEM is designed for models that include both fixed and random effects:
 - The model must declare at least one random effect and at least one free fixed effect.
 - Multiple random-effect grouping columns and multivariate random effects are fully supported.
 
-If fixed-effect priors are defined in the model, SAEM ignores them in its objective. To incorporate priors, use `MCMC` instead.
+If fixed-effect priors are defined in the model, SAEM ignores them in its objective. To use them, fit with `SAEMMAP` (below) for the posterior mode or with `MCMC` for the full posterior.
+
+## Prior-Aware SAEM: `SAEMMAP`
+
+`SAEMMAP` takes the same keyword arguments as `SAEM` and estimates the mode of the marginal posterior of the fixed effects,
+
+```math
+\hat\theta = \arg\max_\theta \; \log p(y \mid \theta) + \log p(\theta),
+```
+
+with the priors declared in `@fixedEffects` (at least one free fixed effect needs one, as for `MAP`). Since `log p(y | θ) + log p(θ) ≥ Q(θ | θ_k) + H_k + log p(θ)` with equality at `θ = θ_k`, the EM ascent argument carries over when the log-prior is added to the M-step objective; the E-step and the stochastic approximation are unchanged.
+
+- The log-prior is evaluated on the natural (untransformed) scale with no Jacobian, as in `MAP`, and enters the M-step objective once per evaluation. Under `MiniBatch` it is not scaled.
+- Closed-form M-step updates do not include the prior, so parameters with a prior are updated numerically with their log-prior term (as for `penalty`); parameters without one keep their closed-form updates. The centering of a fixed effect against its random effect stays on; the shift then also accounts for the prior of that fixed effect. Prior-carrying parameters are kept inside the prior support, as in `MAP`.
+- The convergence test uses `Q` without the log-prior, as with `penalty`.
+- The reported objective, `get_loglikelihood` and information criteria exclude the prior. `get_notes(res).log_prior` holds the log-prior at the estimate.
+- Wald UQ adds the curvature of the log-prior to the Louis information or the marginal Hessian, so standard errors are those of the posterior mode. `Multistart` ranks the runs by the Laplace marginal plus the log-prior.
+- User `suffstats`, `q_from_stats` and `mstep_closed_form` are rejected.
+
+```julia
+res = fit_model(dm, SAEMMAP(; maxiters = 600))
+get_notes(res).log_prior
+```
 
 ## Basic Usage
 

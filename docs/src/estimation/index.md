@@ -45,9 +45,10 @@ underneath gives the trade-offs behind each answer.
 | [`Laplace`](laplace.md) | required | not used | second-order approximation at the empirical Bayes mode | low | point estimates, EB modes, Wald UQ |
 | [`FOCEI`](focei.md) | required | not used | same approximation with Fisher-information curvature | low | as `Laplace`, cheaper per iteration |
 | [`GHQuadrature`](ghquadrature.md) | required | not used | adaptive sparse-grid Gauss-Hermite quadrature, nodes centered at the empirical Bayes mode; accuracy set by the number of nodes | medium, grows fast with the number of random effects | point estimates with controllable integration error |
-| [`SAEM`](saem.md) | required | not used | Monte Carlo with stochastic approximation | medium | point estimates, sampled random effects |
-| [`MCEM`](mcem.md) | required | not used | Monte Carlo, no curvature assumption | high | point estimates, sampled random effects |
+| [`SAEM` / `SAEMMAP`](saem.md) | required | `SAEMMAP` only | Monte Carlo with stochastic approximation | medium | point estimates, sampled random effects |
+| [`MCEM` / `MCEMMAP`](mcem.md) | required | `MCEMMAP` only | Monte Carlo, no curvature assumption | high | point estimates, sampled random effects |
 | [`VEM`](vem.md) | required | not used | Gaussian variational lower bound, optionally refined by importance sampling | low to medium, scales to many parameters | point estimates, variational posteriors of the random effects |
+| [`BayesVEM`](bayesvem.md) | required | required | VEM bound with a Gaussian variational distribution of the fixed effects | low to medium | variational posteriors of fixed and random effects |
 | [`MCMC`](mcmc.md) | optional | required | sampled jointly with the parameters | high | full posterior chains |
 | [`Pooled` / `PooledMap`](pooled.md) | plugged in at their mean | `PooledMap` only | none | lowest | fast warm start via `pooled_init` |
 | [`MLE` / `MAP`](mle.md) | not allowed | `MAP` needs at least one | not applicable | lowest | point estimates |
@@ -62,7 +63,7 @@ underneath gives the trade-offs behind each answer.
 
 ## Method Pages
 
-Each method has a dedicated page with its objective, options, and examples: [Laplace](laplace.md), [FOCEI](focei.md), [GH Quadrature](ghquadrature.md), [MCEM](mcem.md), [SAEM](saem.md), [VEM](vem.md), [Pooled / PooledMap](pooled.md), [MCMC](mcmc.md), [VI](vi.md), and [MLE / MAP](mle.md). Model comparison is covered by [Cross-Validation](cv.md) (`cross_validate` + `fit_cv`, observation-wise or subject-wise k-fold, with EBE or Monte Carlo random-effect prediction).
+Each method has a dedicated page with its objective, options, and examples: [Laplace](laplace.md), [FOCEI](focei.md), [GH Quadrature](ghquadrature.md), [MCEM](mcem.md), [SAEM](saem.md), [VEM](vem.md), [BayesVEM](bayesvem.md), [Pooled / PooledMap](pooled.md), [MCMC](mcmc.md), [VI](vi.md), and [MLE / MAP](mle.md). Model comparison is covered by [Cross-Validation](cv.md) (`cross_validate` + `fit_cv`, observation-wise or subject-wise k-fold, with EBE or Monte Carlo random-effect prediction).
 
 ## Common Fit Keywords
 
@@ -85,7 +86,7 @@ Several keyword arguments are shared across methods (though not all apply to eve
 - `VI` requires priors on all free fixed effects (fixed-effects-only models).
 - `MAP` requires at least one fixed-effect prior.
 - `PooledMap` requires a prior on at least one fixed effect.
-- `MCEM` and `SAEM` do not incorporate fixed-effect priors in their objective.
+- `MCEM` and `SAEM` do not incorporate fixed-effect priors in their objective; `MCEMMAP` and `SAEMMAP` add them (posterior mode) and require a prior on at least one fixed effect.
 
 ## Multistart Wrapper
 

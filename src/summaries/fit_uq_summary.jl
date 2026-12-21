@@ -521,7 +521,7 @@ function summarize(
     method = get_method(res)
     # Inference kind follows the result the estimator produced (a posterior chain is Bayesian
     # regardless of the method type), falling back to the method for point-estimate results.
-    inference = (get_result(res) isa MCMCResult || get_result(res) isa VIResult) ?
+    inference = (get_result(res) isa MCMCResult || get_result(res) isa VIResult || _is_bayesvem_fit(res)) ?
         :bayesian : _fq_inference_from_method(method)
 
     param_rows, n_total, n_eligible, notes1, n_reported = _fq_fit_parameter_rows(
@@ -721,8 +721,9 @@ function _fq_check_fit_uq(res::FitResult, uq::UQResult, dm::DataModel, scale::Sy
         "UQ result does not match the fit parameter layout on scale :$(check_scale): " *
             "$(unknown) are not fixed-effect coordinates of this fit."
     )
-    # A refit's posterior is centred independently of the original point estimate.
-    uq.backend == :mcmc_refit && return nothing
+    # A refit's posterior is centred independently of the original point estimate, and a
+    # BayesVEM fit reports θ at the mean of q(z), not the mean of the natural-scale draws.
+    (uq.backend == :mcmc_refit || _is_bayesvem_fit(res)) && return nothing
     estimates = get_uq_estimates(uq; scale = check_scale, as_component = false)
     draws = uq.backend == :chain ? get_uq_draws(uq; scale = check_scale) : nothing
     tolerances = fill(1.0e-8, length(names))

@@ -62,7 +62,7 @@ fully optimized.
   individual or batch) when `screening = :ebe`. Lower values trade accuracy for speed.
 
 Runs are ranked by `get_objective`, lowest first; VI reports the final ELBO, which is
-negated for the ranking. SAEM and MCEM runs are ranked by the Laplace approximation of
+negated for the ranking. SAEM and MCEM runs (SAEMMAP and MCEMMAP: plus the log-prior) are ranked by the Laplace approximation of
 the marginal log-likelihood at each run's estimate minus `penalty` and `extra_objective`
 (highest first): their objective is the final complete-data Q estimate, which is not
 comparable across estimates and favours runs with a collapsed random-effect scale. The
@@ -721,11 +721,18 @@ end
 
 # SAEM/MCEM store the maximized Q and VI the final ELBO; ranking is lower-is-better.
 _multistart_sign(_) = 1
-_multistart_sign(::Union{SAEM, MCEM, VI}) = -1
+_multistart_sign(::Union{_SAEMLike, _MCEMLike, VI}) = -1
 
 # SAEM/MCEM runs are ranked by the Laplace marginal at their estimate instead (#531).
 _multistart_rank_by_laplace(_) = false
-_multistart_rank_by_laplace(::Union{SAEM, MCEM}) = true
+_multistart_rank_by_laplace(::Union{_SAEMLike, _MCEMLike}) = true
+
+# SAEMMAP/MCEMMAP runs maximize the marginal plus the log-prior, so the prior joins the score.
+function _multistart_laplace_score(dm::DataModel, res)
+    ll, err = _multistart_laplace_ll(dm, res)
+    notes = get_notes(res)
+    return hasproperty(notes, :log_prior) ? (ll + notes.log_prior, err) : (ll, err)
+end
 
 # Some random-effect density is finite at a support edge at θ, so modes can lie on it.
 _multistart_has_edges(dm::DataModel, θ, infos, cache) = _edge_possible(dm) && any(infos) do info
@@ -942,7 +949,7 @@ function fit_model(ms::Multistart, dm::DataModel, method::FittingMethod, args...
             results[i] = fit_model(
                 dm, method, args...; theta_0_untransformed = starts[i], _ad_hint = false, local_kwargs...
             )
-            by_laplace && (laplace_lls[i] = _multistart_laplace_ll(dm, results[i]))
+            by_laplace && (laplace_lls[i] = _multistart_laplace_score(dm, results[i]))
         catch err
             if err isa InterruptException
                 interrupted[] = true

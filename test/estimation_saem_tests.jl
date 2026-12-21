@@ -847,3 +847,72 @@ end
     )
     @test res isa FitResult
 end
+
+# SAEMMAP: posterior mode of log p(y | θ) + log p(θ); exact oracle on the linear Gaussian fixture (#733)
+@testset "SAEMMAP matches the exact marginal posterior mode" begin
+
+    # exact marginal of the linear Gaussian fixture: y_i ~ MvNormal(a, σ²I + ω²J)
+    df = fx_re_df()
+    ys = [df.y[df.ID .== i] for i in unique(df.ID)]
+    lml(x) = sum(logpdf(MvNormal(fill(x[1], length(y)), exp(2x[2]) * I + exp(2x[3]) * ones(length(y), length(y))), y) for y in ys)
+    lpost(x) = lml(x) + logpdf(Normal(0.0, 1.0), x[1]) + logpdf(LogNormal(0.0, 0.5), exp(x[2])) + logpdf(LogNormal(0.0, 0.5), exp(x[3]))
+    function newton(f, x)
+        for _ in 1:100
+            g = ForwardDiff.gradient(f, x)
+            step = -(ForwardDiff.hessian(f, x) \ g)
+            s = 1.0
+            while f(x + s * step) < f(x) && s > 1.0e-8
+                s /= 2
+            end
+            x = x + s * step
+            norm(g) < 1.0e-10 && break
+        end
+        return x
+    end
+    x_mle = newton(lml, [0.4, log(0.05), log(0.1)])
+    x_map = newton(lpost, [0.4, log(0.05), log(0.1)])
+    nat(x) = [x[1], exp(x[2]), exp(x[3])]
+    # the prior moves σ and ω (closed-form blocks under SAEM/MCEM) far beyond the tolerance
+    @test abs(exp(x_map[2]) - exp(x_mle[2])) > 0.03 && abs(exp(x_map[3]) - exp(x_mle[3])) > 0.1
+
+    res = fit_model(fx_re_prior_dm(), SAEMMAP(; progress = false); rng = Xoshiro(2))
+    θ = collect(NoLimits.get_params(res; scale = :untransformed))
+    # about 1.5x the largest error over seeds 1:3 (σ -3.5%, ω +1%, a 1e-4; SE(a) = 0.09)
+    @test isapprox(θ[2], exp(x_map[2]); rtol = 0.05)
+    @test isapprox(θ[3], exp(x_map[3]); rtol = 0.02)
+    @test isapprox(θ[1], x_map[1]; atol = 0.005)
+    notes = NoLimits.get_notes(res)
+    @test notes.fixed_effect_priors && notes.closed_form_mstep_mode === :numeric_only
+    @test notes.log_prior ≈ NoLimits.logprior(NoLimits.get_fixed(NoLimits.get_model(fx_re_prior_dm())), NoLimits.get_params(res; scale = :untransformed))
+    # Wald includes the prior curvature: compare with the exact posterior-mode and likelihood-only
+    # information at the mode on the transformed scale (log σ, log ω); about 1.5x the largest
+    # error over seeds 1:3 (a 1.8%, log σ 3.7%, log ω 0.7%)
+    uq = compute_uq(res; method = :wald)
+    v = diag(get_uq_vcov(uq; scale = :transformed))
+    v_post = diag(inv(-ForwardDiff.hessian(lpost, x_map)))
+    v_lik = diag(inv(-ForwardDiff.hessian(lml, x_map)))
+    @test isapprox(v[1], v_post[1]; rtol = 0.03)
+    @test isapprox(v[2], v_post[2]; rtol = 0.06) && v[2] < 0.7 * v_lik[2]
+    @test isapprox(v[3], v_post[3]; rtol = 0.015) && v[3] < 0.7 * v_lik[3]
+
+    # SAEM keeps ignoring the priors: bitwise the fit of the prior-free twin
+    r_prior = fit_model(fx_re_prior_dm(), SAEM(; progress = false, maxiters = 40); rng = Xoshiro(3))
+    r_free = fit_model(fx_re_dm(), SAEM(; progress = false, maxiters = 40); rng = Xoshiro(3))
+    @test collect(NoLimits.get_params(r_prior; scale = :untransformed)) == collect(NoLimits.get_params(r_free; scale = :untransformed))
+    @test NoLimits.get_objective(r_prior) == NoLimits.get_objective(r_free)
+
+    @test_throws r"SAEMMAP requires priors" fit_model(fx_re_dm(), SAEMMAP(; progress = false, maxiters = 2))
+    rmb = fit_model(fx_re_prior_dm(), NoLimits.MiniBatch(SAEMMAP(; progress = false, maxiters = 20); schedule = 3); rng = Xoshiro(1))
+    @test all(isfinite, collect(NoLimits.get_params(rmb; scale = :untransformed)))
+    # save/load, Multistart (ranked by Laplace + log-prior) and CV accept the method
+    path = tempname() * ".jld2"
+    save_fit(path, res)
+    res2 = load_fit(path; dm = fx_re_prior_dm())
+    @test NoLimits.get_params(res2).untransformed == NoLimits.get_params(res).untransformed
+    @test NoLimits.get_notes(res2).log_prior == notes.log_prior
+    ms = NoLimits.Multistart(dists = (; a = Normal(0.4, 0.1)), n_draws_requested = 2, n_draws_used = 2)
+    rms = fit_model(ms, fx_re_prior_dm(), SAEMMAP(; progress = false, maxiters = 40))
+    @test NoLimits.get_multistart_best_index(rms) in 1:2
+    cv = cross_validate(fx_re_prior_dm(), 2; kind = :id, rng = MersenneTwister(1))
+    @test fit_cv(cv, SAEMMAP(; progress = false, maxiters = 20); rng = MersenneTwister(2)) isa NoLimits.CVResult
+end

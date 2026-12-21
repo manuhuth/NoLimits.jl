@@ -191,7 +191,7 @@ _method_symbol(m::_SavedFittingMethod) = m.kind
 function uq_family(m::_SavedFittingMethod)
     m.kind === :mle && return :wald_no_re
     m.kind === :vem && return :wald_re
-    m.kind in (:mcmc, :vi) && return :chain
+    m.kind in (:mcmc, :vi, :bayesvem) && return :chain
     throw(
         ArgumentError(
             "Wald UQ is not available for a $(uppercase(string(m.kind))) fit restored with load_fit: " *
@@ -686,7 +686,7 @@ require a DataModel.
 | `get_vi_state` (VI) | Returns `nothing` (state not serializable) |
 | `sample_posterior` (VI) | Natural scale (model rebuilt from `dm`; needs Turing loaded) |
 | `get_random_effects`, `get_loglikelihood`, plots that need data | Require `dm` or `model` with saved data |
-| `compute_uq` (default method) | Requires a DataModel. Supports Wald UQ for MLE and VEM and posterior UQ for MCMC and VI. Refit with the original method for other fits. If the fit used `extra_objective`, refit with the original term to recompute Wald UQ. |
+| `compute_uq` (default method) | Requires a DataModel. Supports Wald UQ for MLE and VEM and posterior UQ for MCMC, VI and BayesVEM. Refit with the original method for other fits. If the fit used `extra_objective`, refit with the original term to recompute Wald UQ. |
 | `get_multistart_errors` | Returns `Vector{String}` instead of `Vector{Exception}` |
 
 # See also

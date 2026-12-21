@@ -17,6 +17,24 @@
 
 ### Changes
 
+- New method `BayesVEM`: full variational Bayes for models with random effects (#734). It
+  adds a Gaussian variational distribution of the free fixed effects on their transformed
+  scale to `VEM` and maximizes the lower bound of `log p(y)` with the priors and the
+  Jacobian of the transform. `get_params` is the fixed effects at the mean of that
+  distribution, `get_objective` the negative bound, and `sample_posterior` and
+  `compute_uq` use draws from it. The expectation over it uses fixed draws whitened to zero
+  mean and identity sample covariance. Variances of the fixed effects are typically too small
+  under this factorization. `VEM` results are unchanged.
+- New methods `SAEMMAP` and `MCEMMAP` (#733): prior-aware SAEM and MCEM that estimate the mode
+  of the marginal posterior `log p(y | θ) + log p(θ)` with the fixed-effect priors of
+  `@fixedEffects`. They take the keyword arguments of `SAEM`/`MCEM` and require a prior on at
+  least one free fixed effect, like `MAP`. The E-step is unchanged; the natural-scale log-prior
+  (no Jacobian, as in `MAP`) is added once to the M-step objective and is not scaled under
+  `MiniBatch`. Parameters with a prior leave the closed-form updates and are updated numerically;
+  the others keep them, and the centering of fixed effects stays on. The reported objective and likelihood exclude the prior;
+  `get_notes(res).log_prior` records it. Wald UQ adds the curvature of the log-prior, and
+  `Multistart` ranks the runs by the Laplace marginal plus the log-prior. `SAEM` and `MCEM`
+  still ignore priors, with unchanged results.
 - New outcome distributions `CategoricalLogits(logits)` and
   `CategoricalLogitsSequence(logits)` for categorical outcomes given by unnormalised
   log-probabilities, for example a decoder network without a final softmax. The first is

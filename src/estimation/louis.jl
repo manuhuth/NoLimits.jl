@@ -819,13 +819,13 @@ mutable struct _LouisDeferred{S}
 end
 _LouisDeferred(state) = _LouisDeferred(state, nothing, ReentrantLock())
 
-_louis_deferred_draws!(m::SAEM, st, s, dm, batch_infos, const_cache, θu, x) = _saem_louis_postfit!(
+_louis_deferred_draws!(m::_SAEMLike, st, s, dm, batch_infos, const_cache, θu, x) = _saem_louis_postfit!(
     st, dm, _sampling_dm(dm), batch_infos, θu, x, const_cache, m.saem.sampler, s.tkwargs,
     s.batch_rngs, get_re_names(get_random(get_model(dm))), true, s.chains, s.nc, s.serialization,
     m.saem.louis_draws, s.iter
 )
 
-function _louis_deferred_draws!(m::MCEM, st, s, dm, batch_infos, const_cache, θu, x)
+function _louis_deferred_draws!(m::_MCEMLike, st, s, dm, batch_infos, const_cache, θu, x)
     smp, ws = _mcem_louis_draws(
         _sampling_dm(dm), batch_infos, θu, const_cache, st.cache isa Vector ? st.cache[1] : st.cache,
         m.e_step, s.use_mcmc, s.batch_rngs, get_re_names(get_random(get_model(dm))), s.re_types,
@@ -876,7 +876,7 @@ end
 # `nothing` for the marginal-Hessian path: an explicit re_approx / re_approx_method or changed
 # constants select that path.
 function _louis_for_uq(res, source_method, re_approx, re_approx_method, constants, constants_re, coords)
-    source_method isa Union{SAEM, MCEM} || return nothing
+    source_method isa Union{_SAEMLike, _MCEMLike} || return nothing
     notes = get_notes(res)
     (notes isa NamedTuple && hasproperty(notes, :louis)) || return nothing
     lou = notes.louis

@@ -1970,10 +1970,11 @@ and the updated state. Draws are deterministic in the per-batch RNGs, so a fixed
 first call reproduces the fit's E-step draws.
 """
 function mcem_e_step(
-        dm::DataModel, θ::ComponentArray, method::MCEM, state;
+        dm::DataModel, θ::ComponentArray, method::_MCEMLike, state;
         rng::AbstractRNG = Random.default_rng(),
         constants_re::Union{NamedTuple, AbstractDict} = NamedTuple()
     )
+    _em_no_map(method, "mcem_e_step", "MCEM")
     # draws target the unweighted conditional posterior (likelihood weights act on the M-step)
     dm_s = _sampling_dm(dm)
     st = state === nothing ? _mcem_estep_init(dm_s, θ, method, rng, constants_re) : state
@@ -2078,9 +2079,10 @@ separable, the fit disables all closed-form updates, and every free parameter is
 function saem_closed_form_eligibility(
         dm::DataModel;
         constants::Union{NamedTuple, AbstractDict} = NamedTuple(),
-        method::SAEM = SAEM(),
+        method::_SAEMLike = SAEM(),
         extra_objective = nothing
     )
+    _em_no_map(method, "saem_closed_form_eligibility", "SAEM")
     constants = _as_namedtuple(constants)
     fe = get_fixed(get_model(dm))
     free = [n for n in get_names(fe) if !(n in keys(constants))]
@@ -2228,9 +2230,10 @@ function saem_sufficient_statistics(
         draws::AbstractVector{<:RandomEffectPosteriorSample};
         constants_re::Union{NamedTuple, AbstractDict} = NamedTuple(),
         constants::Union{NamedTuple, AbstractDict} = NamedTuple(),
-        method::SAEM = SAEM(), cache = nothing,
+        method::_SAEMLike = SAEM(), cache = nothing,
         rng::AbstractRNG = Random.default_rng()
     )
+    _em_no_map(method, "saem_sufficient_statistics", "SAEM")
     batch_infos, const_cache, llc = _saem_stats_setup(dm, draws, constants_re, cache)
     b_chains, n_chains, dw = _saem_draws_to_chains(draws)
     return _saem_stats_collect(dm, batch_infos, b_chains, n_chains, dw, θ, const_cache, llc, method, rng, constants)
@@ -2241,9 +2244,10 @@ function saem_sufficient_statistics(
         draws::AbstractVector{<:RandomEffectPosteriorSample}, idx::Integer;
         constants_re::Union{NamedTuple, AbstractDict} = NamedTuple(),
         constants::Union{NamedTuple, AbstractDict} = NamedTuple(),
-        method::SAEM = SAEM(), cache = nothing,
+        method::_SAEMLike = SAEM(), cache = nothing,
         rng::AbstractRNG = Random.default_rng()
     )
+    _em_no_map(method, "saem_sufficient_statistics", "SAEM")
     batch_infos, const_cache, llc = _saem_stats_setup(dm, draws, constants_re, cache)
     idx = _dev_check_index(:saem_sufficient_statistics, "batch", idx, length(batch_infos))
     b_chains, n_chains, dw = _saem_draws_to_chains(draws)
@@ -2277,8 +2281,9 @@ function saem_closed_form_mstep(
         dm::DataModel, aggregated_stats, smoothed_state,
         θ::ComponentArray, γ::Real;
         constants::Union{NamedTuple, AbstractDict} = NamedTuple(),
-        method::SAEM = SAEM()
+        method::_SAEMLike = SAEM()
     )
+    _em_no_map(method, "saem_closed_form_mstep", "SAEM")
     constants = _as_namedtuple(constants)
     cfg = _saem_resolve_closed_form_config(dm, method.saem; constants = constants)
     new_state = _saem_builtin_smooth_stats(smoothed_state, aggregated_stats, γ)

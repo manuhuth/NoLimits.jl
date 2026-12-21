@@ -519,12 +519,7 @@ function NoLimits._mcmc_fit_impl(
     if isempty(free_names) && isempty(re_names)
         error("MCMC requires at least one sampled parameter. For fixed-effects-only models, leave at least one fixed effect free.")
     end
-    for name in free_names
-        haskey(priors, name) ||
-            error("MCMC requires priors on all free fixed effects. Missing prior for $(name).")
-        getfield(priors, name) isa Priorless &&
-            error("MCMC requires priors on all free fixed effects. Priorless for $(name).")
-    end
+    NoLimits._require_all_priors(priors, free_names, "MCMC")
     if theta_0_untransformed !== nothing
         for n in fixed_names
             hasproperty(theta_0_untransformed, n) ||

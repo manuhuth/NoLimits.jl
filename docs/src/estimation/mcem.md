@@ -7,6 +7,8 @@ The Monte Carlo Expectation-Maximization (MCEM) algorithm is a likelihood-based 
 
 This formulation accommodates arbitrary nonlinear observation models, including those defined through ordinary differential equations, without requiring analytically tractable integrals over the random effects.
 
+Fixed-effect priors are ignored by `MCEM`. `MCEMMAP` takes the same keyword arguments and adds the log-prior of the fixed effects to the M-step objective, so it estimates the mode of the marginal posterior `log p(y | θ) + log p(θ)`. The rules are those of [`SAEMMAP`](@ref): natural-scale log-prior without Jacobian, added once and not scaled under `MiniBatch`; parameters with a prior are updated numerically while the others keep their closed-form updates, and centering stays on; the convergence test uses `Q` without the log-prior, as with `penalty`; the reported objective and likelihood exclude the prior and `get_notes(res).log_prior` records it; Wald UQ includes its curvature. At least one free fixed effect needs a prior.
+
 ## E-Step Strategies
 
 MCEM supports two E-step implementations, controlled by the `e_step` argument.

@@ -1,4 +1,5 @@
 export SAEM
+export SAEMMAP
 export SAEMResult
 
 using Optimization
@@ -1034,6 +1035,37 @@ function SAEM(;
     )
     return SAEM(optimizer, optim_kwargs, _normalize_adtype(adtype), saem, lb, ub, precondition)
 end
+
+"""
+    SAEMMAP(; kwargs...) <: FittingMethod
+
+Prior-aware [`SAEM`](@ref): estimates the mode of the marginal posterior of the fixed
+effects, `argmax_θ log p(y | θ) + log p(θ)`, with the fixed-effect priors declared in
+`@fixedEffects`. Takes the same keyword arguments as [`SAEM`](@ref) and requires priors on
+at least one free fixed effect, like [`MAP`](@ref).
+
+The E-step is unchanged; the log-prior is added once to the M-step objective, on the natural
+(untransformed) scale with no Jacobian, as in [`MAP`](@ref). Closed-form M-step updates
+ignore the prior, so parameters with a prior are updated numerically; the others keep them. The reported objective,
+`get_loglikelihood` and information criteria exclude the prior; `get_notes(res).log_prior`
+holds the log-prior at the estimate. Wald UQ adds the curvature of the log-prior to the
+information (posterior-mode standard errors). User `suffstats`, `q_from_stats` and
+`mstep_closed_form` are rejected. Under [`MiniBatch`](@ref) the log-prior is not scaled.
+"""
+struct SAEMMAP{O, K, A, SO, L, U} <: FittingMethod
+    optimizer::O
+    optim_kwargs::K
+    adtype::A
+    saem::SO
+    lb::L
+    ub::U
+    precondition::Bool
+end
+
+SAEMMAP(; kwargs...) = _as_map_method(SAEMMAP, SAEM(; kwargs...))
+
+const _SAEMLike = Union{SAEM, SAEMMAP}
+_is_em_map(::SAEMMAP) = true
 
 # SAEMResult is a StandardOptimizationResult{:saem} alias (see common.jl).
 
@@ -2759,7 +2791,7 @@ _cs_groups(pairs) = [filter(p -> p.re === re, pairs) for re in unique(p.re for p
 # for a log-normal), P_k the prior precision of level k and c_k its likelihood weight. Empty when
 # there is nothing to average. `draws(bi)` iterates the draws of a batch, `ws(bi)` gives their
 # weights (nothing: no draws).
-function _cs_shift(ps, dm::DataModel, batch_infos, θu, cache, re_names, γ, draws::F, ws::G) where {F, G}
+function _cs_shift(ps, dm::DataModel, batch_infos, θu, cache, re_names, γ, draws::F, ws::G; prior = nothing) where {F, G}
     re, lnm, d = first(ps).re, first(ps).mode === :lnmul, length(ps)
     ri = findfirst(==(re), re_names)
     moms = [
@@ -2791,8 +2823,51 @@ function _cs_shift(ps, dm::DataModel, batch_infos, θu, cache, re_names, γ, dra
             end
         end
     end
+    priors = get_priors(get_fixed(get_model(dm)))
+    if prior !== nothing && any(p -> !(getfield(priors, p.fe) isa Priorless), ps)
+        # SAEMMAP/MCEMMAP: the prior of the shifted fixed effect changes along the ridge, so δ
+        # maximizes the RE prior term plus the log-prior; δ = 0 at the EM fixed point still
+        if plain
+            n == 0 && return Float64[]
+            P1 = inv(Symmetric(first(m for mb in moms for m in mb)[2]))
+            return γ .* _cs_prior_shift(ps, θu, prior, n .* Matrix(P1), P1 * N)
+        end
+        return all(iszero, D) ? Float64[] : γ .* _cs_prior_shift(ps, θu, prior, D, N)
+    end
     plain && return n == 0 ? Float64[] : γ .* N ./ n
     return all(iszero, D) ? Float64[] : D \ (γ .* N)
+end
+
+# argmax_δ N'δ - δ'Dδ/2 + log p(θ(δ)), θ(δ) the parameters with the paired fixed effects shifted
+# (`prior` returns -log p); Newton from the prior-free shift D \ N, with backtracking.
+function _cs_prior_shift(ps, θu, prior, D, N)
+    function θ_of(δ)
+        θ = ComponentArray(eltype(δ).(collect(θu)), getaxes(θu))
+        for (p, d) in zip(ps, δ)
+            v = getproperty(θu, p.fe)
+            setproperty!(θ, p.fe, p.mode === :add ? v + d : v * exp(d))
+        end
+        return θ
+    end
+    F(δ) = dot(N, δ) - dot(δ, D * δ) / 2 - prior(θ_of(δ))
+    δ = D \ N
+    isfinite(F(δ)) || (δ = zeros(length(N)))
+    isfinite(F(δ)) || return zeros(length(N))
+    for _ in 1:50
+        g = ForwardDiff.gradient(F, δ)
+        H = ForwardDiff.hessian(F, δ)
+        (all(isfinite, g) && all(isfinite, H)) || break
+        # Newton where F is concave, else a D-preconditioned gradient step
+        step = isposdef(Symmetric(-H)) ? -(Symmetric(H) \ g) : D \ g
+        f0, t = F(δ), 1.0
+        while !(F(δ + t * step) >= f0) && t > 1.0e-10
+            t /= 2
+        end
+        t > 1.0e-10 || break
+        δ = δ + t * step
+        maximum(abs, t * step) < 1.0e-12 && break
+    end
+    return δ
 end
 
 """
@@ -2804,14 +2879,16 @@ For a log-normal η that enters as `a * η` the shift acts on log η.
 """
 function _saem_center!(
         pairs, θu, dm::DataModel, batch_infos, b_current, b_chains, last_chain_params,
-        sample_store, const_cache, cache, re_names, n_chains::Int, γ::Real = 1, stats = nothing
+        sample_store, const_cache, cache, re_names, n_chains::Int, γ::Real = 1, stats = nothing;
+        prior = nothing
     )
     θn = copy(θu)
     # the RE prior term of each batch carries its batch weight
-    ws(bi) = fill(_batch_weight(dm, get_inds(batch_infos[bi])), n_chains)
+    # (the prior shift needs the chain mean: per-chain weights then sum to the batch weight)
+    ws(bi) = fill(_batch_weight(dm, get_inds(batch_infos[bi])) / (prior === nothing ? 1 : n_chains), n_chains)
     draws(bi) = view(b_chains[bi], 1:n_chains)
     # SA step γ: an undamped shift would carry one iteration's Monte Carlo noise into `fe`
-    for ps in _cs_groups(pairs), (p, δ) in zip(ps, _cs_shift(ps, dm, batch_infos, θu, cache, re_names, γ, draws, ws))
+    for ps in _cs_groups(pairs), (p, δ) in zip(ps, _cs_shift(ps, dm, batch_infos, θu, cache, re_names, γ, draws, ws; prior))
         lnm = p.mode === :lnmul      # the shift acts on log η
         idx = [_cs_batch_indices(info, re_names, p.re, p.k) for info in batch_infos]
         (isfinite(δ) && δ != 0) || continue
@@ -5627,7 +5704,8 @@ function _saem_builtin_mean_updates(
         anneal_sds::NamedTuple = NamedTuple(),
         user_lb = nothing,
         user_ub = nothing,
-        sa_step = nothing
+        sa_step = nothing,
+        prior_support::Bool = false
     )
     isempty(mean_params) && return NamedTuple()
     if get_de(get_model(dm)) === nothing
@@ -5674,7 +5752,7 @@ function _saem_builtin_mean_updates(
     optf = OptimizationFunction(obj_only, adtype; hess_prototype = _hess_prototype(optimizer))
     lb, ub, use_bounds, θ0_init = _resolve_optim_bounds(
         get_fixed(get_model(dm)), mean_names, collect(θt_mean), optimizer,
-        user_lb, user_ub, NamedTuple(); allow_bbo = false, method_label = "SAEM"
+        user_lb, user_ub, NamedTuple(); allow_bbo = false, method_label = "SAEM", prior_support
     )
     prob = use_bounds ? OptimizationProblem(optf, collect(θ0_init); lb = lb, ub = ub) :
         OptimizationProblem(optf, collect(θ0_init))
@@ -5700,7 +5778,7 @@ end
 function _saem_resolve_closed_form_config(
         dm::DataModel, saem::SAEMOptions, extra_objective = nothing;
         label::String = "SAEM", penalty::NamedTuple = NamedTuple(),
-        constants::NamedTuple = NamedTuple()
+        constants::NamedTuple = NamedTuple(), prior_names = Symbol[]
     )
     _saem_check_param_maps(dm, saem, label)
     fixed_names = get_names(get_fixed(get_model(dm)))
@@ -5795,8 +5873,9 @@ function _saem_resolve_closed_form_config(
     end
     # A closed-form update ignores the penalty, so penalized names stay numeric (#421). An RE
     # loses both its mean and covariance update: the covariance is centered on the mean.
-    if !isempty(keys(penalty))
-        pen = Set(keys(penalty))
+    # SAEMMAP/MCEMMAP treat the names with a prior the same way.
+    if !isempty(keys(penalty)) || !isempty(prior_names)
+        pen = union(Set(keys(penalty)), prior_names)
         hit(nt, re) = haskey(nt, re) && _saem_target_is_shared(getfield(nt, re), pen)
         drop_re = [re for re in union(keys(re_cov_params), keys(re_mean_params)) if hit(re_cov_params, re) || hit(re_mean_params, re)]
         keep_re(nt) = NamedTuple([k => v for (k, v) in Base.pairs(nt) if !(k in drop_re)])
@@ -5900,7 +5979,7 @@ function _saem_resolve_closed_form_config(
 end
 
 function _fit_model(
-        dm::DataModel, method::SAEM, args...;
+        dm::DataModel, method::_SAEMLike, args...;
         constants::NamedTuple = NamedTuple(),
         constants_re::NamedTuple = NamedTuple(),
         penalty::NamedTuple = NamedTuple(),
@@ -5931,6 +6010,8 @@ function _fit_model(
     get_likelihood_weights(dm) === nothing ||
         (method.saem.suffstats === nothing && method.saem.q_from_stats === nothing && method.saem.mstep_closed_form === nothing) ||
         throw(ArgumentError("SAEM: user `suffstats`/`q_from_stats`/`mstep_closed_form` cannot be combined with `likelihood_weights`; use the built-in statistics (`builtin_stats`), which apply them."))
+    method isa SAEMMAP && !(method.saem.suffstats === nothing && method.saem.q_from_stats === nothing && method.saem.mstep_closed_form === nothing) &&
+        throw(ArgumentError("SAEMMAP: user `suffstats`/`q_from_stats`/`mstep_closed_form` would bypass the prior; use the built-in M-step."))
     # the E-step draws from the unweighted conditional posterior (weights act on the M-step)
     dm_s = _sampling_dm(dm)
     re_names = get_re_names(get_random(get_model(dm)))
@@ -5938,9 +6019,14 @@ function _fit_model(
         error("SAEM requires random effects. Use MLE/MAP for fixed-effects models.")
     fe = get_fixed(get_model(dm))
     priors = get_priors(fe)
-    if any(!(getfield(priors, k) isa Priorless) for k in keys(priors))
+    if method isa SAEM && any(!(getfield(priors, k) isa Priorless) for k in keys(priors))
         @info "SAEM ignores fixed-effect priors. Use MAP/MCMC for prior-aware inference."
     end
+    # SAEMMAP: the log-prior joins every M-step objective value (`fit_extra`); structural choices
+    # (closed-form routing, Q2 split, centering) keep following the user's `extra_objective`
+    prior_term = method isa SAEMMAP ? _em_map_term("SAEMMAP", fe, constants) : nothing
+    fit_extra = prior_term === nothing ? extra_objective : _combine_add_terms(prior_term, extra_objective)
+    prior_names = prior_term === nothing ? Symbol[] : _em_prior_names(fe, constants)
 
     fixed_names = get_names(fe)
     isempty(fixed_names) && error("SAEM requires at least one fixed effect.")
@@ -5991,7 +6077,8 @@ function _fit_model(
     end
 
     _cf_cfg = _saem_resolve_closed_form_config(
-        dm, method.saem, extra_objective; penalty = penalty, constants = constants
+        dm, method.saem, extra_objective; label = method isa SAEMMAP ? "SAEMMAP" : "SAEM", penalty = penalty,
+        constants = constants, prior_names = prior_names
     )
     builtin_stats_mode = _cf_cfg.builtin_stats_mode
     re_cov_params = _cf_cfg.re_cov_params
@@ -6255,7 +6342,7 @@ function _fit_model(
             method.saem.maxiters <= method.saem.sa_burnin_iters
         @warn "SAEM: maxiters = $(method.saem.maxiters) <= sa_burnin_iters = $(method.saem.sa_burnin_iters), so every iteration is burn-in (γ = 0) and skips the M-step. θ is returned at its start value, up to the variance-floor and sa_anneal clamps. Lower sa_burnin_iters or raise maxiters."
     end
-    louis_check = isempty(keys(penalty)) && extra_objective === nothing
+    louis_check = isempty(keys(penalty)) && fit_extra === nothing
     louis_status = method.saem.louis === :off ? :off :
         method.saem.update_schedule !== :all ? :minibatch :
         do_anneal ? :anneal_to_fixed : :ok
@@ -6273,7 +6360,7 @@ function _fit_model(
             dm, batch_infos, louis_map, const_cache, score_x0; ode_args = ode_args, ode_kwargs = ode_kwargs,
             serialization = serialization, segments = _LOUIS_MC_SEGMENTS
         )
-    score_offset = louis_check || score_st === nothing ? nothing : _em_offset(penalty, extra_objective) ∘ score_st.map
+    score_offset = louis_check || score_st === nothing ? nothing : _em_offset(penalty, fit_extra) ∘ score_st.map
     # atol == rtol == 0 disables early stopping
     score_on = score_short && score_st !== nothing && max(method.saem.atol_theta, method.saem.rtol_theta) > 0 &&
         max(method.saem.atol_Q, method.saem.rtol_Q) > 0
@@ -6291,7 +6378,7 @@ function _fit_model(
         _saem_scale_terms(dm, θ0_u, re_family_map, louis_names; anneal_sds = anneal_initial_sds)
     scale_st = _saem_scale_init(
         dm, scale_terms, batch_infos, re_names;
-        offset = isempty(keys(penalty)) && extra_objective === nothing ? nothing : _em_offset(penalty, extra_objective)
+        offset = isempty(keys(penalty)) && fit_extra === nothing ? nothing : _em_offset(penalty, fit_extra)
     )
     scale_st = _saem_scale_probe(
         scale_st, dm, dm_s, batch_infos, θ0_u, [[copy(b)] for b in b_current], const_cache, ll_cache
@@ -6528,7 +6615,7 @@ function _fit_model(
                         optimizer = method.optimizer, adtype = method.adtype,
                         optim_kwargs = method.optim_kwargs,
                         serialization = serialization, penalty = penalty,
-                        extra_objective = extra_objective,
+                        extra_objective = fit_extra, prior_support = prior_term !== nothing,
                         anneal_sds = anneal_sds,
                         user_lb = user_lb, user_ub = user_ub,
                         sa_step = (method.saem.mstep_sa_on_params && γ != 1) ? γ : nothing
@@ -6621,11 +6708,13 @@ function _fit_model(
                             )
                         end
                         isfinite(Q2val) || return T(Inf)
-                        return -Q2val + _penalty_value(θu_q2, penalty)
+                        obj_q2v = -Q2val + _penalty_value(θu_q2, penalty)
+                        return prior_term === nothing ? obj_q2v : obj_q2v + prior_term(θu_q2)
                     end
                     lb_q2, ub_q2, use_bounds_q2, θ0_q2 = _resolve_optim_bounds(
                         fe, q2_free_now, collect(θt_q2), method.optimizer, user_lb,
-                        user_ub, NamedTuple(); allow_bbo = false, method_label = "SAEM"
+                        user_ub, NamedTuple(); allow_bbo = false, method_label = "SAEM",
+                        prior_support = prior_term !== nothing
                     )
                     optf_q2 = _mstep_plain_optf(
                         obj_q2, method.adtype; hess_prototype = _hess_prototype(method.optimizer)
@@ -6723,7 +6812,7 @@ function _fit_model(
                     const_cache, ll_cache, b_chains, effective_n_chains, sample_store, q_cache,
                     anneal_sds, mstep_serialization,
                     method.saem.suffstats !== nothing ? method.saem.q_from_stats : nothing,
-                    s, method.saem.mstep_sa_on_params, penalty, extra_objective, mstep_curv,
+                    s, method.saem.mstep_sa_on_params, penalty, fit_extra, mstep_curv,
                     obj_cache, cache_on
                 )
 
@@ -6733,7 +6822,8 @@ function _fit_model(
                 )
                 lb, ub, use_bounds, θ0_init = _resolve_optim_bounds(
                     fe, free_names_iter, collect(θt_free), method.optimizer,
-                    user_lb, user_ub, constants; method_label = "SAEM"
+                    user_lb, user_ub, constants; method_label = "SAEM",
+                    prior_support = prior_term !== nothing
                 )
                 # z-space problem only; `lb`/`ub` stay on the θt scale below, where the closed-form
                 # M-step clamps with them directly.
@@ -6813,7 +6903,7 @@ function _fit_model(
                 if method.saem.suffstats !== nothing && method.saem.q_from_stats !== nothing
                     Q_new = method.saem.q_from_stats(s, θu_new, dm)
                 elseif obj_at_new !== nothing
-                    extra_new = extra_objective === nothing ? 0.0 : extra_objective(θu_new)
+                    extra_new = fit_extra === nothing ? 0.0 : fit_extra(θu_new)
                     Q_new = -(obj_at_new - _penalty_value(θu_new, penalty) - extra_new)
                     isfinite(Q_new) || (
                         Q_new = _saem_Q(
@@ -6889,7 +6979,8 @@ function _fit_model(
             θu_new, builtin_stats_state = _saem_center!(
                 center_pairs, θu_new, dm, batch_infos, b_current, b_chains,
                 last_chain_params, sample_store, const_cache,
-                ll_cache isa Vector ? ll_cache[1] : ll_cache, re_names, effective_n_chains, γ, builtin_stats_state
+                ll_cache isa Vector ? ll_cache[1] : ll_cache, re_names, effective_n_chains, γ, builtin_stats_state;
+                prior = prior_term
             )
             θt_full = transform(θu_new)
             for name in base_free_names
@@ -7062,7 +7153,7 @@ function _fit_model(
             (;
                 map = louis_map, names = copy(louis_names), batch_rngs = deepcopy(batch_rngs),
                 chains = deepcopy(last_chain_params), nc = effective_n_chains, iter = length(diag.Q_hist),
-                tkwargs = tkwargs, constants_re = fixed_maps, penalty = penalty, extra_objective = extra_objective,
+                tkwargs = tkwargs, constants_re = fixed_maps, penalty = penalty, extra_objective = fit_extra,
                 ode_args = ode_args, ode_kwargs = ode_kwargs, serialization = serialization, check = louis_check,
             )
         )
@@ -7081,7 +7172,7 @@ function _fit_model(
         _louis_curvature(
             _louis_finish(louis_st, dm, batch_infos, louis_coords; check = louis_check),
             dm, louis_st.map, Vector{Float64}(collect(θ_hat_t[louis_names]));
-            constants_re = fixed_maps, penalty = penalty, extra_objective = extra_objective,
+            constants_re = fixed_maps, penalty = penalty, extra_objective = fit_extra,
             ode_args = ode_args, ode_kwargs = ode_kwargs, serialization = serialization
         )
     else
@@ -7150,23 +7241,25 @@ function _fit_model(
     closed_form_custom_used && push!(closed_form_sources, :custom_mstep_closed_form)
     mstep_mode = closed_form_used ? (numeric_mstep_used ? :hybrid : :closed_form_only) :
         :numeric_only
-    notes = (
-        diagnostics = diag,
-        closed_form_mstep_used = closed_form_used,
-        closed_form_mstep_mode = mstep_mode,
-        closed_form_mstep_sources = Tuple(closed_form_sources),
-        builtin_stats_mode_requested = method.saem.builtin_stats,
-        builtin_stats_mode_effective = builtin_stats_mode,
-        builtin_stats_closed_form_eligibility = builtin_cf_elig,
-        anneal_to_fixed = method.saem.anneal_to_fixed,
-        # stride of `diagnostics.θ_hist` (kept so reloaded fits can plot EM trajectories)
-        diagnostics_every = method.saem.diagnostics_every,
-        louis = louis_note,
-        louis_deferred = louis_deferred,
-        score_check = score_check === nothing ? nothing :
-            (; coords = louis_coords, score_check.distance, score_check.mc_sd),
-        score_checks = score_checks,
-        not_converged = not_converged,
+    notes = _em_map_notes(
+        method, fe, θ_hat_u, (
+            diagnostics = diag,
+            closed_form_mstep_used = closed_form_used,
+            closed_form_mstep_mode = mstep_mode,
+            closed_form_mstep_sources = Tuple(closed_form_sources),
+            builtin_stats_mode_requested = method.saem.builtin_stats,
+            builtin_stats_mode_effective = builtin_stats_mode,
+            builtin_stats_closed_form_eligibility = builtin_cf_elig,
+            anneal_to_fixed = method.saem.anneal_to_fixed,
+            # stride of `diagnostics.θ_hist` (kept so reloaded fits can plot EM trajectories)
+            diagnostics_every = method.saem.diagnostics_every,
+            louis = louis_note,
+            louis_deferred = louis_deferred,
+            score_check = score_check === nothing ? nothing :
+                (; coords = louis_coords, score_check.distance, score_check.mc_sd),
+            score_checks = score_checks,
+            not_converged = not_converged,
+        )
     )
     # A non-finite Q means the E-step's sample landed where the model cannot be evaluated.
     # Report it as-is: substituting an earlier finite Q would pair an objective from one

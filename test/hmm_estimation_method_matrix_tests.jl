@@ -178,6 +178,7 @@ end
     res_s = fit_model(dm, saem; rng = Random.Xoshiro(2))
     res = fit_model(dm, NoLimits.HMMEM(; saem = saem, mcem = NoLimits.MCEM(; maxiters = 30, progress = false)); rng = Random.Xoshiro(2))
     @test res isa FitResult
+    @test_throws r"HMMEM supports only SAEM and MCEM; the prior-aware SAEMMAP" NoLimits.HMMEM(; saem = NoLimits.SAEMMAP())
     θ = NoLimits.get_params(res; scale = :untransformed)
     @test all(isfinite, θ)
     # same SAEM phase (same rng), so the MCEM phase must not lose marginal likelihood

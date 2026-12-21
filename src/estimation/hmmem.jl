@@ -26,7 +26,11 @@ struct HMMEM{S <: SAEM, M <: MCEM} <: FittingMethod
     mcem::M
 end
 
-HMMEM(; saem::SAEM = SAEM(), mcem::MCEM = MCEM()) = HMMEM(saem, mcem)
+function HMMEM(; saem::_SAEMLike = SAEM(), mcem::_MCEMLike = MCEM())
+    _em_no_map(saem, "HMMEM", "SAEM and MCEM")
+    _em_no_map(mcem, "HMMEM", "SAEM and MCEM")
+    return HMMEM(saem, mcem)
+end
 
 _base_method(m::HMMEM) = m.mcem
 

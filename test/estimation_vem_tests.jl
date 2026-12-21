@@ -9,6 +9,7 @@ using Statistics
 using ForwardDiff
 import FiniteDifferences
 using ComponentArrays
+using JLD2
 import Optimisers
 
 # VEM (variational EM, Tarek & Afonso 2026). Linear-Gaussian anchor: the dense Gaussian
@@ -1243,6 +1244,116 @@ end
     end
 end
 
+# BayesVEM (#734): oracle on a random-intercept model with ω, σ held, so q(a) is exact up to the
+# factorization: mean = exact posterior mean, variance = 1/(N/ω² + 1/τ²) (the VB variance,
+# not the exact 1/(N/(ω² + σ²/n) + 1/τ²)), and bound = log p(y) - KL(q || p(a, b | y)).
+@testset "BayesVEM: oracle, validation, UQ, save/load, MiniBatch (#734)" begin
+    dm = fx_re_prior_dm()   # a ~ Normal(0, 1), y ~ Normal(a + η, σ), η ~ Normal(0, ω)
+    ω, σ, τ = 0.5, 0.3, 1.0
+    cst = (; ω = ω, σ = σ)
+    df = get_df(dm)
+    ids = sort(unique(df.ID))
+    N, n, nobs = length(ids), count(==(ids[1]), df.ID), nrow(df)
+    ybar = [mean(df.y[df.ID .== i]) for i in ids]
+    v = ω^2 + σ^2 / n
+    mean_exact = sum(ybar) / v / (N / v + 1 / τ^2)
+    var_vb = 1 / (N / ω^2 + 1 / τ^2)
+    Σ = τ^2 .+ ω^2 .* (df.ID .== permutedims(df.ID)) .+ σ^2 .* I(nobs)
+    lpy = logpdf(MvNormal(zeros(nobs), Symmetric(Matrix(Σ))), df.y)
+    # exact posterior of x = (a, b_1, ..., b_N): precision Λ, mean mpost
+    X = hcat(ones(nobs), Float64.(df.ID .== permutedims(ids)))
+    Λ = Diagonal(vcat(1 / τ^2, fill(1 / ω^2, N))) + X' * X ./ σ^2
+    mpost = Λ \ (X' * df.y ./ σ^2)
+    fits = Dict{Any, Any}()
+    for tf in (:diagonal, :dense), S in (30, 60)
+        r = fit_model(dm, NoLimits.BayesVEM(; theta_family = tf, n_theta_draws = S); constants = cst, rng = Xoshiro(3))
+        fits[(tf, S)] = r
+        q = get_notes(r).theta_q
+        sa2 = (q.scale * q.scale')[1, 1]
+        @test get_method(r) isa NoLimits.BayesVEM
+        @test get_converged(r)
+        @test q.family === tf && q.n_theta_draws == S
+        @test get_params(r; scale = :untransformed).a ≈ mean_exact rtol = 1.0e-6
+        @test sa2 ≈ var_vb rtol = 1.0e-6
+        bound = get_notes(r).elbo
+        @test get_objective(r) == -bound
+        @test bound < lpy
+        # q: a = μ + s ε, b_i = m_i - s ε + s_i ξ_i (the q mean of b_i follows a, slope -1)
+        vd = get_variational_distributions(r)
+        mq = vcat(q.mean[1], [only(x) for x in vd.mean])
+        c = vcat(1.0, fill(-1.0, N))
+        Sq = sa2 .* (c * c') + Diagonal(vcat(0.0, [only(x)^2 for x in vd.scale]))
+        Δ = mpost - mq
+        kl = (tr(Λ * Sq) + Δ' * Λ * Δ - (N + 1) - logdet(Λ) - logdet(Sq)) / 2
+        @test lpy - bound ≈ kl rtol = 1.0e-6
+    end
+    # a and log ω free (p = 2): the Jacobian of the log scale enters the bound. log p(y) by
+    # quadrature over u = log ω (a integrated in closed form); dropping the Jacobian would
+    # move the bound by -E_q[u] ≈ 0.9 above log p(y).
+    lpy_ω(w) = logpdf(MvNormal(zeros(nobs), Symmetric(Matrix(τ^2 .+ w^2 .* (df.ID .== permutedims(df.ID)) .+ σ^2 .* I(nobs)))), df.y)
+    lv = [lpy_ω(exp(u)) + logpdf(Normal(0.0, 0.5), u) for u in -8:1.0e-3:4]
+    lpy2 = maximum(lv) + log(sum(exp.(lv .- maximum(lv))) * 1.0e-3)
+    for tf in (:diagonal, :dense)
+        rp = fit_model(dm, NoLimits.BayesVEM(; theta_family = tf); constants = (; σ = σ), rng = Xoshiro(3))
+        q2 = get_notes(rp).theta_q
+        @test get_converged(rp)
+        @test q2.mean[2] < -0.5
+        @test 0 < lpy2 - get_notes(rp).elbo < 0.5
+        @test (tf === :dense) == !iszero(q2.scale[2, 1])
+        uq2 = compute_uq(rp; n_draws = 500, rng = Xoshiro(2))
+        @test all(>(0), get_uq_estimates(uq2; as_component = false))
+        @test summarize(rp, uq2) isa NoLimits.UQResultSummary
+    end
+    # standardized draws: the number of draws does not move a quadratic optimum
+    for tf in (:diagonal, :dense)
+        @test get_params(fits[(tf, 30)]; scale = :untransformed).a ≈ get_params(fits[(tf, 60)]; scale = :untransformed).a rtol = 1.0e-8
+        @test get_notes(fits[(tf, 30)]).elbo ≈ get_notes(fits[(tf, 60)]).elbo rtol = 1.0e-8
+    end
+    r = fits[(:diagonal, 30)]
+    rs = fit_model(dm, NoLimits.BayesVEM(); constants = cst, rng = Xoshiro(3), serialization = NoLimits.EnsembleSerial())
+    @test collect(get_params(rs; scale = :transformed)) == collect(get_params(r; scale = :transformed))
+    @test get_objective(rs) === get_objective(r)
+
+    # q(θ) draws, chain UQ, summaries; no likelihood
+    d = sample_posterior(r; n_draws = 4000, rng = Xoshiro(1), return_names = true)
+    @test d.names == ["a"]
+    @test mean(d.draws) ≈ mean_exact atol = 5 * sqrt(var_vb / 4000)
+    @test var(d.draws) ≈ var_vb rtol = 0.1
+    @test uq_family(get_method(r)) === :chain
+    uq = compute_uq(r; n_draws = 2000, rng = Xoshiro(2))
+    @test get_uq_backend(uq) === :chain
+    @test only(get_uq_estimates(uq; as_component = false)) ≈ mean_exact atol = 5 * sqrt(var_vb / 2000)
+    @test summarize(r).inference === :bayesian
+    @test summarize(r, uq) isa NoLimits.UQResultSummary
+    @test_throws r"not defined for BayesVEM fits" get_loglikelihood(r)
+    @test !isempty(get_random_effects(r))
+
+    # save/load keeps q(θ), q(b) and chain UQ
+    path = joinpath(mktempdir(), "bayesvem.jld2")
+    save_fit(path, r)
+    r2 = load_fit(path; dm = dm)
+    @test collect(get_params(r2; scale = :transformed)) == collect(get_params(r; scale = :transformed))
+    @test get_notes(r2).theta_q.scale == get_notes(r).theta_q.scale
+    @test get_variational_distributions(r2) == get_variational_distributions(r)
+    @test uq_family(get_method(r2)) === :chain
+    @test get_uq_estimates(compute_uq(r2; n_draws = 2000, rng = Xoshiro(2))) == get_uq_estimates(uq)
+
+    # validation
+    @test_throws r"needs more θ draws" fit_model(dm, NoLimits.BayesVEM(; theta_family = :dense, n_theta_draws = 2); constants = (; σ = σ), rng = Xoshiro(3))
+    @test_throws r"requires priors on all free fixed effects" fit_model(fx_re_dm(), NoLimits.BayesVEM())
+    @test_throws r"penalty" fit_model(dm, NoLimits.BayesVEM(); constants = cst, penalty = (; a = 1.0))
+    @test_throws r"extra_objective" fit_model(dm, NoLimits.BayesVEM(); constants = cst, extra_objective = θ -> 0.0)
+    @test_throws ArgumentError NoLimits.BayesVEM(; refine = true)
+    @test_throws ArgumentError NoLimits.BayesVEM(; family = PlanarFlowFamily(1))
+    @test_throws r"n_theta_draws" NoLimits.BayesVEM(; n_theta_draws = 1)
+
+    # MiniBatch: the schedule and optimizer reach the inner VEM
+    mb = NoLimits.MiniBatch(NoLimits.BayesVEM(); schedule = 3, optimizer = Optimisers.Adam(0.01), optim_kwargs = (; maxiters = 5))
+    rmb = fit_model(dm, mb; constants = cst, rng = Xoshiro(3))
+    @test get_method(rmb) isa NoLimits.BayesVEM
+    @test isfinite(get_objective(rmb))
+end
+
 # Opt-in like enzyme_compat_proxy_tests.jl: Enzyme is not a test dependency. One outer
 # testset, last in the file: a failure is reported without skipping other testsets.
 if get(ENV, "NOLIMITS_TEST_ENZYME", "false") == "true" && VERSION >= v"1.12.5" &&
@@ -1311,6 +1422,15 @@ if get(ENV, "NOLIMITS_TEST_ENZYME", "false") == "true" && VERSION >= v"1.12.5" &
             rme = fit_model(dm, mbv(ad); rng = Xoshiro(3))
             @test collect(get_params(rme; scale = :transformed)) ≈
                 collect(get_params(rmf; scale = :transformed)) rtol = 1.0e-6
+        end
+        @testset "BayesVEM fit matches ForwardDiff (#734)" begin
+            dm = fx_re_prior_dm()
+            cst = (; ω = 0.5, σ = 0.3)
+            rf = fit_model(dm, NoLimits.BayesVEM(); constants = cst, rng = Xoshiro(3))
+            re = fit_model(dm, NoLimits.BayesVEM(; adtype = ad); constants = cst, rng = Xoshiro(3))
+            @test collect(get_params(re; scale = :transformed)) ≈
+                collect(get_params(rf; scale = :transformed)) rtol = 1.0e-6
+            @test get_notes(re).theta_q.scale ≈ get_notes(rf).theta_q.scale rtol = 1.0e-6
         end
         @testset "theta context inside the reverse pass (#400)" begin
             DI = NoLimits.Optimization.OptimizationBase.DifferentiationInterface

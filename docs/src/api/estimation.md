@@ -39,7 +39,9 @@ GHQuadrature
 MCEM
 MCEM_MCMC
 MCEM_IS
+MCEMMAP
 SAEM
+SAEMMAP
 HMMEM
 SaemixMH
 AdaptiveNoLimitsMH
