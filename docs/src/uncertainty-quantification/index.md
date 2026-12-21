@@ -24,7 +24,7 @@ The table below summarizes the available UQ backends, their associated estimatio
 
 | Backend | `method` | Typical source fit | Output style |
 | --- | --- | --- | --- |
-| Wald | `:wald` | `MLE`, `MAP`, `Pooled`, `PooledMap`, `Laplace`, `FOCEI`, `MCEM`, `SAEM`, `GHQuadrature`, `VEM` | covariance + normal-quantile intervals |
+| Wald | `:wald` | `MLE`, `MAP`, `Pooled`, `PooledMap`, `Laplace`, `FOCEI`, `MCEM`, `MCEMMAP`, `SAEM`, `SAEMMAP`, `GHQuadrature`, `VEM` | covariance + normal-quantile intervals |
 | Chain | `:chain` | `MCMC`, `VI` | posterior-draw intervals |
 | Profile likelihood | `:profile` | `MLE`, `MAP`, `Laplace`, `GHQuadrature` | profile intervals |
 | MCMC refit | `:mcmc_refit` | non-`MCMC` fits | posterior-draw intervals from refit |

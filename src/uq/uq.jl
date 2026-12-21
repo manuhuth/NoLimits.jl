@@ -24,10 +24,11 @@ uq_family(::Pooled) = :wald_no_re
 uq_family(::PooledMap) = :wald_no_re
 uq_family(::Laplace) = :wald_re
 uq_family(::FOCEI) = :wald_re
-uq_family(::MCEM) = :wald_re
-uq_family(::SAEM) = :wald_re
+uq_family(::_MCEMLike) = :wald_re
+uq_family(::_SAEMLike) = :wald_re
 uq_family(::GHQuadrature) = :wald_re
 uq_family(::VEM) = :wald_re
+uq_family(::BayesVEM) = :chain
 uq_family(::MCMC) = :chain
 uq_family(::VI) = :chain
 
@@ -203,7 +204,7 @@ function compute_uq(
         if interval == :profile
             :profile
         else
-            (get_result(res) isa MCMCResult || get_result(res) isa VIResult) ? :chain :
+            (get_result(res) isa MCMCResult || get_result(res) isa VIResult || _is_bayesvem_fit(res)) ? :chain :
                 :wald
         end
     else

@@ -140,6 +140,41 @@ function _fit_model(
     )
 end
 
+# SAEMMAP / MCEMMAP: validate the priors as MAP does; returns the MAP term (natural scale, no
+# Jacobian) that the EM M-step objective adds once per evaluation.
+function _em_map_term(label::String, fe, constants::NamedTuple)
+    base = chop(label; tail = 3)
+    _has_fixed_priors(fe, constants) ||
+        error("$(label) requires priors on free fixed effects. Define priors in @fixedEffects (e.g., RealNumber(...; prior=Normal(...))), drop the prior-carrying parameters from `constants`, or use $(base) instead.")
+    _map_only_bound_priors(fe, constants) &&
+        @warn "$(label): no free fixed effect has an explicit prior. The Uniform(lower, upper) priors implied by finite bounds only add a constant, so $(label) returns the $(base) estimate. Declare priors with `prior = ...` or use $(base)."
+    _warn_unbounded_prior_at_bounds(fe)
+    return _MAPTerm(fe)
+end
+
+# Free fixed effects with a prior: they leave the closed-form M-step blocks (the prior term is
+# separable, so the other parameters keep them, as for `penalty`).
+# Uniform priors implied by the bounds only add a constant and leave them where they are.
+function _em_prior_names(fe, constants::NamedTuple)
+    priors = get_priors(fe)
+    lo, hi = get_bounds_untransformed(fe)
+    keep(k, p) = !(p isa Priorless) && !haskey(constants, k) &&
+        !(hasproperty(lo, k) && _is_bound_uniform(p, getproperty(lo, k), getproperty(hi, k)))
+    return Symbol[k for k in keys(priors) if keep(k, getfield(priors, k))]
+end
+
+# The MAP variant of an EM method with the same fields (SAEMMAP from SAEM, MCEMMAP from MCEM).
+_as_map_method(::Type{M}, m) where {M} = M(map(f -> getfield(m, f), fieldnames(typeof(m)))...)
+
+# Fit notes of a prior-aware EM fit record the log-prior at the estimate.
+_em_map_notes(method, fe, θu, notes) = _is_em_map(method) ?
+    merge(notes, (; fixed_effect_priors = true, log_prior = Float64(logprior(fe, θu)))) : notes
+_is_em_map(::Any) = false
+
+# Entry check where only the plain EM types are supported.
+_em_no_map(m, where::String, plain::String) = _is_em_map(m) &&
+    throw(ArgumentError("$(where) supports only $(plain); the prior-aware $(nameof(typeof(m))) is not supported there."))
+
 # Priors of the free fixed effects are all the Uniform(lower, upper) defaults that finite
 # bounds imply (#468). ponytail: matched by value, so an explicit Uniform equal to the
 # bounds also counts; a flag on the parameter would separate them.

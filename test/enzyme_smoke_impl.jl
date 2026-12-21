@@ -498,6 +498,30 @@ end
 end
 
 
+# SAEMMAP/MCEMMAP (#733): every parameter of fx_re_prior has a prior, so all are updated in the
+# numeric M-step together with the log-prior.
+isdefined(@__MODULE__, :fx_re_prior_dm) || include(joinpath(@__DIR__, "fixtures.jl"))
+
+@testset "Enzyme smoke: MCEMMAP numeric M-step with priors (rev)" begin
+    est(r) = collect(get_params(r; scale = :transformed))
+    mk(adt) = NoLimits.MCEMMAP(; adtype = adt, maxiters = 2, progress = false, louis = false)
+    ser = NoLimits.EnsembleSerial()
+    r_fd = fit_model(fx_re_prior_dm(), mk(NoLimits.Optimization.AutoForwardDiff()); rng = Xoshiro(7), serialization = ser)
+    r_en = fit_model(fx_re_prior_dm(), mk(NoLimits.Optimization.AutoEnzyme()); rng = Xoshiro(7), serialization = ser)
+    @test est(r_en) ≈ est(r_fd) rtol = 1.0e-2
+end
+
+@testset "Enzyme smoke: SAEMMAP numeric M-step with priors (rev)" begin
+    est(r) = collect(get_params(r; scale = :transformed))
+    mk(adt) = NoLimits.SAEMMAP(;
+        adtype = adt, maxiters = 8, progress = false, louis = false,
+        optim_kwargs = (; iterations = 200, g_abstol = 1.0e-9)
+    )
+    s_fd = fit_model(fx_re_prior_dm(), mk(NoLimits.Optimization.AutoForwardDiff()); rng = Xoshiro(7))
+    s_en = fit_model(fx_re_prior_dm(), mk(NoLimits.Optimization.AutoEnzyme()); rng = Xoshiro(7))
+    @test est(s_en) ≈ est(s_fd) rtol = 1.0e-8
+end
+
 const _NL715_CH = Lux.Chain(Lux.Dense(6 => 3, tanh), Lux.Dense(3 => 1))
 
 @testset "Enzyme smoke: SAEM and MCEM M-step for network weights (rev) (#715)" begin

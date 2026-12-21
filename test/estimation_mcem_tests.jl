@@ -10,6 +10,8 @@ using Optimization
 using OptimizationOptimisers
 using OptimizationOptimJL
 using OptimizationBBO
+using LinearAlgebra
+using ForwardDiff
 
 # One scalar-RE model shared by the option/sampler/constants testsets below
 # (they assert fit-option behavior, not model structure). Structure-specific
@@ -1545,4 +1547,55 @@ end
     for upd in (collect(1:nb), [7, 5, 2], [1, 2])
         @test bb(thr, upd) == bb(ser, upd) == (5 in upd ? [5] : Int[])
     end
+end
+
+# MCEMMAP: posterior mode of log p(y | θ) + log p(θ); exact oracle on the linear Gaussian fixture (#733)
+@testset "MCEMMAP matches the exact marginal posterior mode" begin
+
+    # exact marginal of the linear Gaussian fixture: y_i ~ MvNormal(a, σ²I + ω²J)
+    df = fx_re_df()
+    ys = [df.y[df.ID .== i] for i in unique(df.ID)]
+    lml(x) = sum(logpdf(MvNormal(fill(x[1], length(y)), exp(2x[2]) * I + exp(2x[3]) * ones(length(y), length(y))), y) for y in ys)
+    lpost(x) = lml(x) + logpdf(Normal(0.0, 1.0), x[1]) + logpdf(LogNormal(0.0, 0.5), exp(x[2])) + logpdf(LogNormal(0.0, 0.5), exp(x[3]))
+    function newton(f, x)
+        for _ in 1:100
+            g = ForwardDiff.gradient(f, x)
+            step = -(ForwardDiff.hessian(f, x) \ g)
+            s = 1.0
+            while f(x + s * step) < f(x) && s > 1.0e-8
+                s /= 2
+            end
+            x = x + s * step
+            norm(g) < 1.0e-10 && break
+        end
+        return x
+    end
+    x_mle = newton(lml, [0.4, log(0.05), log(0.1)])
+    x_map = newton(lpost, [0.4, log(0.05), log(0.1)])
+    nat(x) = [x[1], exp(x[2]), exp(x[3])]
+    # the prior moves σ and ω (closed-form blocks under SAEM/MCEM) far beyond the tolerance
+    @test abs(exp(x_map[2]) - exp(x_mle[2])) > 0.03 && abs(exp(x_map[3]) - exp(x_mle[3])) > 0.1
+
+    res = fit_model(fx_re_prior_dm(), MCEMMAP(; progress = false); rng = Xoshiro(2))
+    θ = collect(NoLimits.get_params(res; scale = :untransformed))
+    # about 1.5x the largest error over seeds 1:3 (σ +3.8%, ω +2.5%, a 2e-4; SE(a) = 0.09)
+    @test isapprox(θ[2], exp(x_map[2]); rtol = 0.06)
+    @test isapprox(θ[3], exp(x_map[3]); rtol = 0.04)
+    @test isapprox(θ[1], x_map[1]; atol = 0.005)
+    @test NoLimits.get_notes(res).fixed_effect_priors
+    # Wald includes the prior curvature: compare with the exact posterior-mode and likelihood-only
+    # information at the mode on the transformed scale (log σ, log ω); about 1.5x the largest
+    # error over seeds 1:3 (a 5.3%, log σ 11.5%, log ω 1.9%)
+    uq = compute_uq(res; method = :wald)
+    v = diag(get_uq_vcov(uq; scale = :transformed))
+    v_post = diag(inv(-ForwardDiff.hessian(lpost, x_map)))
+    v_lik = diag(inv(-ForwardDiff.hessian(lml, x_map)))
+    @test isapprox(v[1], v_post[1]; rtol = 0.08)
+    @test isapprox(v[2], v_post[2]; rtol = 0.15) && v[2] < 0.7 * v_lik[2]
+    @test isapprox(v[3], v_post[3]; rtol = 0.03) && v[3] < 0.7 * v_lik[3]
+
+    r_prior = fit_model(fx_re_prior_dm(), MCEM(; progress = false, maxiters = 15); rng = Xoshiro(3))
+    r_free = fit_model(fx_re_dm(), MCEM(; progress = false, maxiters = 15); rng = Xoshiro(3))
+    @test collect(NoLimits.get_params(r_prior; scale = :untransformed)) == collect(NoLimits.get_params(r_free; scale = :untransformed))
+    @test_throws r"MCEMMAP requires priors" fit_model(fx_re_dm(), MCEMMAP(; progress = false, maxiters = 2))
 end

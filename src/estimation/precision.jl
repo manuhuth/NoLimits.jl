@@ -61,7 +61,7 @@ function _check_precision(dm::DataModel, method, precision)
     precision === Float32 ||
         throw(ArgumentError("precision must be Float64 (the default) or Float32; got $(repr(precision))."))
     supported = "precision = Float32 supports $(_FLOAT32_METHODS), for models without a @DifferentialEquation block"
-    method isa Union{MLE, MAP, VEM, SAEM, MCEM} ||
+    method isa Union{MLE, MAP, VEM, SAEM, MCEM, SAEMMAP, MCEMMAP} ||
         throw(ArgumentError("$(supported); got the method $(nameof(typeof(method))). Use the default precision = Float64."))
     model = get_model(dm)
     method isa Union{MLE, MAP} && !isempty(get_re_names(get_random(model))) &&

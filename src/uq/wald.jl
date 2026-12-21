@@ -568,7 +568,7 @@ function _resolve_wald_re_approx_method(
     end
 
     if !(
-            source_method isa MCEM || source_method isa SAEM ||
+            source_method isa _MCEMLike || source_method isa _SAEMLike ||
                 uq_family(source_method) == :wald_re
         )
         error(
@@ -825,7 +825,10 @@ function _compute_uq_wald_re(
         re_approx_method = re_approx_method,
         dm = dm, ode_args = ode_args_use, ode_kwargs = ode_kwargs_use
     )
-    extra_use = _fit_kw(res, :extra_objective, nothing)   # see the no-RE path (#331)
+    # see the no-RE path (#331); SAEMMAP/MCEMMAP add the log-prior (posterior-mode curvature)
+    extra_use = _is_em_map(source_method) ?
+        _combine_add_terms(_MAPTerm(get_fixed(get_model(dm))), _fit_kw(res, :extra_objective, nothing)) :
+        _fit_kw(res, :extra_objective, nothing)
     # Force SERIAL evaluation of the random-effects Laplace objective (EB solve + inner
     # logdet/Hessian) used to build the covariance. The threaded per-batch inner Hessian
     # is non-deterministic run-to-run (it produces a varying Wald covariance) — the

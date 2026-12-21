@@ -265,15 +265,15 @@ struct MiniBatch{M <: FittingMethod, S, O, K} <: FittingMethod
 end
 
 const _MB_OUTER_METHODS = Union{MLE, MAP, Laplace, FOCEI, GHQuadrature, VEM}
-const _MB_EM_METHODS = Union{SAEM, MCEM}
+const _MB_EM_METHODS = Union{_SAEMLike, _MCEMLike}
 
 function MiniBatch(
         method::FittingMethod; schedule, optimizer = nothing, optim_kwargs = nothing,
         em_variant = :incremental
     )
     method isa MiniBatch && error("MiniBatch: the method is already wrapped in MiniBatch.")
-    method isa Union{_MB_OUTER_METHODS, _MB_EM_METHODS} || error(
-        "MiniBatch supports MLE, MAP, Laplace, FOCEI, GHQuadrature, VEM, SAEM and MCEM; " *
+    method isa Union{_MB_OUTER_METHODS, _MB_EM_METHODS, BayesVEM} || error(
+        "MiniBatch supports MLE, MAP, Laplace, FOCEI, GHQuadrature, VEM, BayesVEM, SAEM and MCEM; " *
             "got $(nameof(typeof(method)))."
     )
     schedule = _check_update_schedule(_as_symbol(schedule), "MiniBatch")
@@ -285,7 +285,7 @@ function MiniBatch(
             "MiniBatch: `optimizer` and `optim_kwargs` set the outer optimizer of " *
                 "gradient-based methods; $(nameof(typeof(method))) keeps its M-step optimizer."
         )
-        if em_variant === :scaled && method isa SAEM
+        if em_variant === :scaled && method isa _SAEMLike
             method.saem.mstep_sa_on_params || error(
                 "MiniBatch: em_variant = :scaled requires SAEM(mstep_sa_on_params = true)."
             )
@@ -295,7 +295,7 @@ function MiniBatch(
         return MiniBatch(method, schedule, nothing, nothing, em_variant)
     end
     _check_warm_starts(_warm_starts(method), schedule, "MiniBatch")
-    optimizer, optim_kwargs = _minibatch_optimizer(method, schedule, optimizer, optim_kwargs)
+    optimizer, optim_kwargs = _minibatch_optimizer(_base_method(method), schedule, optimizer, optim_kwargs)
     return MiniBatch(method, schedule, optimizer, optim_kwargs, em_variant)
 end
 
@@ -327,7 +327,7 @@ function _minibatch_optimizer(method, schedule, optimizer, optim_kwargs)
 end
 
 _base_method(m) = m
-_base_method(m::MiniBatch) = m.method
+_base_method(m::MiniBatch) = _base_method(m.method)
 
 # Copy of an immutable struct with some fields replaced (positional default constructor).
 function _with_fields(x::T, nt::NamedTuple) where {T}
@@ -336,13 +336,15 @@ end
 
 # The wrapped method with its internal schedule (and outer optimizer) set. Each method reads
 # the schedule through `_update_schedule` and evaluates only the selected batches.
-function _with_schedule(m::SAEM, s)
+function _with_schedule(m::_SAEMLike, s)
     return _with_fields(m, (; saem = _with_fields(m.saem, (; update_schedule = s))))
 end
-_with_schedule(m::MCEM, s) = _with_fields(m, (; update_schedule = s))
+_with_schedule(m::_MCEMLike, s) = _with_fields(m, (; update_schedule = s))
 function _minibatch_method(mb::MiniBatch)
     m = mb.method
     m isa _MB_EM_METHODS && return _with_schedule(m, mb.schedule)
+    # BayesVEM: the schedule and outer optimizer go to its VEM
+    m isa BayesVEM && return _with_fields(m, (; vem = _minibatch_method(_with_fields(mb, (; method = m.vem)))))
     return _with_fields(
         m, (; update_schedule = mb.schedule, optimizer = mb.optimizer, optim_kwargs = mb.optim_kwargs)
     )

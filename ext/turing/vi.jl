@@ -284,12 +284,7 @@ function NoLimits._vi_fit_impl(
     if isempty(free_names)
         error("VI requires at least one sampled parameter. Leave at least one fixed effect free.")
     end
-    for name in free_names
-        haskey(priors, name) ||
-            error("VI requires priors on all free fixed effects. Missing prior for $(name).")
-        getfield(priors, name) isa Priorless &&
-            error("VI requires priors on all free fixed effects. Priorless for $(name).")
-    end
+    NoLimits._require_all_priors(priors, free_names, "VI")
     # The rotation of a block of 3 or more dimensions is restricted by a -Inf wall (#561),
     # which a Gaussian variational family on the linked space cannot represent.
     for pr in values(NoLimits._turing_priors(fe, free_names))

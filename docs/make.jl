@@ -75,6 +75,7 @@ makedocs(;
             "Bayesian" => [
                 "MCMC" => "estimation/mcmc.md",
                 "VI" => "estimation/vi.md",
+                "BayesVEM" => "estimation/bayesvem.md",
             ],
             "Without random effects" => [
                 "MLE / MAP" => "estimation/mle.md",

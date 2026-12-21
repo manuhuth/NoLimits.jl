@@ -801,9 +801,11 @@ get_vi_state(res::FitResult) = get_vi_state(get_result(res))
 """
     sample_posterior(res::FitResult; n_draws, rng)
 
-Draw posterior samples from methods that expose a posterior sampler (e.g. VI).
+Draw posterior samples from methods that expose a posterior sampler (VI, and BayesVEM, whose
+draws of the free fixed effects come from its variational distribution).
 """
-sample_posterior(res::FitResult; kwargs...) = sample_posterior(get_result(res); kwargs...)
+sample_posterior(res::FitResult; kwargs...) = _is_bayesvem_fit(res) ?
+    _bayesvem_sample_posterior(res; kwargs...) : sample_posterior(get_result(res); kwargs...)
 
 @inline function _maxabs(v::AbstractVector)
     m = zero(eltype(v))
@@ -1347,6 +1349,17 @@ function _warn_unbounded_prior_at_bounds(fe; ignore_model_bounds::Bool = false)
                     "tighten the bound."
             end
         end
+    end
+    return nothing
+end
+
+# Every free fixed effect declares a non-`Priorless` prior (MCMC, VI, BayesVEM).
+function _require_all_priors(priors, free_names, label::AbstractString)
+    for name in free_names
+        haskey(priors, name) ||
+            error("$(label) requires priors on all free fixed effects. Missing prior for $(name).")
+        getfield(priors, name) isa Priorless &&
+            error("$(label) requires priors on all free fixed effects. Priorless for $(name).")
     end
     return nothing
 end
@@ -3456,6 +3469,8 @@ function get_loglikelihood(
     ode_kwargs = _as_namedtuple(_resolve_fit_kw(res, ode_kwargs, :ode_kwargs, NamedTuple()))
     constants_re = _res_constants_re(res, constants_re)
     θu = get_params(res; scale = :untransformed)
+    _is_bayesvem_fit(res) &&
+        error("get_loglikelihood is not defined for BayesVEM fits: they return a variational posterior and its lower bound (get_objective), not a maximized likelihood. Evaluate loglikelihood(dm, θ, η) at chosen parameter values instead.")
     if get_result(res) isa FrequentistResult || get_result(res) isa MAPResult
         return loglikelihood(
             dm, θu, ComponentArray(); ode_args = ode_args,
@@ -4449,8 +4464,8 @@ function fit_model(
     kwargs = _drop_constant_penalties(kwargs)
     _base_method(method) isa MCMC ||
         _validate_re_continuous(dm, string(nameof(typeof(_base_method(method)))))
-    get(kwargs, :re_0, nothing) === nothing || _base_method(method) isa Union{SAEM, MCEM} ||
-        error("re_0 is supported only by SAEM and MCEM; got $(nameof(typeof(method))).")
+    get(kwargs, :re_0, nothing) === nothing || _base_method(method) isa Union{SAEM, MCEM, SAEMMAP, MCEMMAP} ||
+        error("re_0 is supported only by SAEM, MCEM, SAEMMAP and MCEMMAP; got $(nameof(typeof(method))).")
     _check_fit_kwargs(dm, method, args, kwargs)
     _check_enzyme_param_times(dm, _base_method(method))
     _check_enzyme_simplechains(dm, _base_method(method))
@@ -4512,7 +4527,7 @@ end
 function _check_enzyme_param_times(dm::DataModel, method)
     prop(x, n) = hasproperty(x, n) ? getproperty(x, n) : nothing
     _check_enzyme_reverse_param_times(
-        dm, prop(method, :adtype); any_mode = !(method isa Union{VEM, MCMC, Laplace, FOCEI, SAEM})
+        dm, prop(method, :adtype); any_mode = !(method isa Union{VEM, MCMC, Laplace, FOCEI, SAEM, SAEMMAP})
     )
     for ad in (prop(prop(method, :inner), :adtype), prop(prop(method, :ebe), :adtype), prop(prop(method, :saem), :ebe_adtype))
         _check_enzyme_reverse_param_times(dm, ad)
@@ -4533,7 +4548,7 @@ const _REVERSE_MODE_HINT_THRESHOLD = Ref(1000)
 # explicitly passed `AutoForwardDiff()` cannot be told apart and also gets the message.
 function _hint_reverse_mode(dm::DataModel, method, constants)
     m = _base_method(method)
-    m isa Union{MLE, MAP, Pooled, PooledMap, VEM, MCEM, Laplace, FOCEI, SAEM, GHQuadrature} || return nothing
+    m isa Union{MLE, MAP, Pooled, PooledMap, VEM, MCEM, MCEMMAP, Laplace, FOCEI, SAEM, SAEMMAP, GHQuadrature} || return nothing
     m.adtype isa Optimization.AutoForwardDiff || return nothing
     θt = get_θ0_transformed(get_fixed(get_model(dm)))
     cn = keys(_as_namedtuple(constants))
@@ -4543,7 +4558,7 @@ function _hint_reverse_mode(dm::DataModel, method, constants)
     head = "$(name) fit with $(n) free parameters uses forward-mode AD (adtype = AutoForwardDiff(), the default), whose gradient cost grows with the square of the parameter count."
     if m isa Union{Laplace, FOCEI}
         @info head * " If most of them enter only random-effects distributions (for example network weights in a random-effect mean), reverse mode is much faster: load Enzyme (`using Enzyme`) and pass `adtype = Optimization.AutoEnzyme()` to $(name)."
-    elseif m isa Union{MLE, MAP, Pooled, PooledMap, VEM, MCEM, SAEM}
+    elseif m isa Union{MLE, MAP, Pooled, PooledMap, VEM, MCEM, MCEMMAP, SAEM, SAEMMAP}
         @info head * " Reverse mode is usually much faster here: load Enzyme (`using Enzyme`) and pass `adtype = Optimization.AutoEnzyme()` to $(name)."
     else
         @info head * " $(name) has no reverse-mode option; MLE, MAP, Pooled, PooledMap, VEM, SAEM, MCEM, Laplace and FOCEI accept `adtype = Optimization.AutoEnzyme()`."

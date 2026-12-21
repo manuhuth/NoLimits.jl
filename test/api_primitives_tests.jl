@@ -353,6 +353,7 @@ end
         @test_throws ArgumentError NoLimits.mcem_q_objective_and_gradient(dm, θ, dr, length(infos) + 1; part = :q1)
         @test_throws ArgumentError NoLimits.mcem_q_objective_and_gradient(dm, θ, dr; part = :q1, scale = :foo)
         @test_throws ArgumentError NoLimits.saem_sufficient_statistics(dm, θ, dr, 0)
+        @test_throws r"supports only SAEM; the prior-aware SAEMMAP" NoLimits.saem_sufficient_statistics(dm, θ, dr; method = NoLimits.SAEMMAP())
         @test_throws DimensionMismatch NoLimits.empirical_bayes_covariance(dm, θ, fill(b, length(infos) + 1))
         @test NoLimits.laplace_marginal_gradient(dm, θ, batch, b; scale = "transformed", kw...)[2] ==
             NoLimits.laplace_marginal_gradient(dm, θ, batch, b; scale = :transformed, kw...)[2]
@@ -1876,6 +1877,7 @@ end
     mc = NoLimits.MCEM(; maxiters = 2, progress = false)
     draws0, _ = NoLimits.mcem_e_step(dm0, θ, mc, nothing; rng = Random.Xoshiro(1))
     drawsr, _ = NoLimits.mcem_e_step(dmr, θ, mc, nothing; rng = Random.Xoshiro(1))
+    @test_throws r"supports only MCEM; the prior-aware MCEMMAP" NoLimits.mcem_e_step(dm0, θ, NoLimits.MCEMMAP(; progress = false), nothing)
     @test all(NoLimits.get_draws(a) == NoLimits.get_draws(b) for (a, b) in zip(draws0, drawsr))
     q(d; kw...) = NoLimits.mcem_q_objective_and_gradient(d, θ, draws0; serialization = ser, kw...)
     @test q(dm1)[1] == q(dm0)[1]

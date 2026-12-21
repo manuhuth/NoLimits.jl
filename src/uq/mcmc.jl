@@ -125,10 +125,10 @@ function _compute_uq_chain(
     # Chain UQ only needs the posterior chain, which the result carries - so route on the
     # result type (a custom Bayesian method packaged via build_fit_result is first-class here).
     (
-        method isa MCMC || method isa VI ||
+        method isa MCMC || method isa VI || _is_bayesvem_fit(res) ||
             get_result(res) isa MCMCResult || get_result(res) isa VIResult
     ) ||
-        error("Chain UQ requires a posterior-chain fit result (MCMC/VI or an MCMCResult).")
+        error("Chain UQ requires a posterior-chain fit result (MCMC/VI/BayesVEM or an MCMCResult).")
 
     dm = get_data_model(res)
     dm === nothing &&
@@ -255,7 +255,7 @@ function _compute_uq_chain(
             n_iter = missing,
             n_chains = 1,
             n_active_parameters = length(active_idx),
-            source = :vi_posterior,
+            source = _is_bayesvem_fit(res) ? :bayesvem_posterior : :vi_posterior,
         )
     end
 

@@ -1,4 +1,5 @@
 export MCEM
+export MCEMMAP
 export MCEM_MCMC
 export MCEM_IS
 export MCEMResult
@@ -468,6 +469,51 @@ function MCEM(;
     )
 end
 
+"""
+    MCEMMAP(; kwargs...) <: FittingMethod
+
+Prior-aware [`MCEM`](@ref): estimates the mode of the marginal posterior of the fixed
+effects, `argmax_θ log p(y | θ) + log p(θ)`, with the fixed-effect priors declared in
+`@fixedEffects`. Takes the same keyword arguments as [`MCEM`](@ref) and requires priors on
+at least one free fixed effect, like [`MAP`](@ref).
+
+The E-step is unchanged; the log-prior is added once to the M-step objective, on the natural
+(untransformed) scale with no Jacobian, as in [`MAP`](@ref). Closed-form M-step updates
+ignore the prior, so parameters with a prior are updated numerically; the others keep them. The reported objective,
+`get_loglikelihood` and information criteria exclude the prior; `get_notes(res).log_prior`
+holds the log-prior at the estimate. Wald UQ adds the curvature of the log-prior to the
+information (posterior-mode standard errors). Under [`MiniBatch`](@ref) the log-prior is not
+scaled.
+"""
+struct MCEMMAP{O, K, A, ES, EO, EB, ER, L, U, US, RV, RC, RM} <: FittingMethod
+    optimizer::O
+    optim_kwargs::K
+    adtype::A
+    e_step::ES
+    em::EO
+    ebe::EB
+    ebe_rescue::ER
+    lb::L
+    ub::U
+    update_schedule::US
+    verbose::Bool
+    progress::Bool
+    store_diagnostics::Bool
+    diagnostics_every::Int
+    precondition::Bool
+    builtin_stats::Symbol
+    resid_var_param::RV
+    re_cov_params::RC
+    re_mean_params::RM
+    louis::Symbol
+    louis_draws::Int
+end
+
+MCEMMAP(; kwargs...) = _as_map_method(MCEMMAP, MCEM(; kwargs...))
+
+const _MCEMLike = Union{MCEM, MCEMMAP}
+_is_em_map(::MCEMMAP) = true
+
 # MCEMResult is a StandardOptimizationResult{:mcem} alias (see common.jl).
 
 function get_closed_form_mstep_used(res::MCEMResult)
@@ -480,7 +526,7 @@ end
 
 # MCEM's closed-form M-step reuses SAEM's resolver verbatim, so the eligibility rules,
 # autodetection and shared-target exclusions are identical for both estimators.
-function _mcem_saem_opts(method::MCEM)
+function _mcem_saem_opts(method::_MCEMLike)
     return SAEM(;
         builtin_stats = method.builtin_stats,
         resid_var_param = method.resid_var_param,
@@ -861,7 +907,7 @@ end
 # level in the bijected space, which is the identity for the Normal/MvNormal REs paired here.
 function _mcem_center!(
         pairs, θu, dm::DataModel, batch_infos, samples_by_batch, weights_by_batch,
-        proposal_blocks, last_params, const_cache, cache, re_names
+        proposal_blocks, last_params, const_cache, cache, re_names; prior = nothing
     )
     θn = copy(θu)
     # (IS-)weights of the draws; the RE prior term of each batch carries its batch weight
@@ -872,7 +918,7 @@ function _mcem_center!(
             fill(wb / nS, nS) : wb .* weights_by_batch[bi] ./ sum(weights_by_batch[bi])
     end
     draws(bi) = eachcol(samples_by_batch[bi])
-    for ps in _cs_groups(pairs), (p, δ) in zip(ps, _cs_shift(ps, dm, batch_infos, θu, cache, re_names, 1, draws, ws))
+    for ps in _cs_groups(pairs), (p, δ) in zip(ps, _cs_shift(ps, dm, batch_infos, θu, cache, re_names, 1, draws, ws; prior))
         ri = findfirst(==(p.re), re_names)
         lnm = p.mode === :lnmul
         idx = [_cs_batch_indices(info, re_names, p.re, p.k) for info in batch_infos]
@@ -1623,7 +1669,7 @@ function _mcem_Q2(
 end
 
 function _fit_model(
-        dm::DataModel, method::MCEM, args...;
+        dm::DataModel, method::_MCEMLike, args...;
         constants::NamedTuple = NamedTuple(),
         constants_re::NamedTuple = NamedTuple(),
         penalty::NamedTuple = NamedTuple(),
@@ -1659,9 +1705,14 @@ function _fit_model(
         error("MCEM requires random effects. Use MLE/MAP for fixed-effects models.")
     fe = get_fixed(get_model(dm))
     priors = get_priors(fe)
-    if any(!(getfield(priors, k) isa Priorless) for k in keys(priors))
+    if method isa MCEM && any(!(getfield(priors, k) isa Priorless) for k in keys(priors))
         @info "MCEM ignores fixed-effect priors. Use MAP/MCMC for prior-aware inference."
     end
+    # MCEMMAP: the log-prior joins every M-step objective value (`fit_extra`); structural choices
+    # (closed-form routing, Q2 split, centering) keep following the user's `extra_objective`
+    prior_term = method isa MCEMMAP ? _em_map_term("MCEMMAP", fe, constants) : nothing
+    fit_extra = prior_term === nothing ? extra_objective : _combine_add_terms(prior_term, extra_objective)
+    prior_names = prior_term === nothing ? Symbol[] : _em_prior_names(fe, constants)
 
     fixed_names = get_names(fe)
     isempty(fixed_names) && error("MCEM requires at least one fixed effect.")
@@ -1734,7 +1785,8 @@ function _fit_model(
     end
 
     _cf_cfg = _saem_resolve_closed_form_config(
-        dm, _mcem_saem_opts(method), extra_objective; label = "MCEM", penalty = penalty,
+        dm, _mcem_saem_opts(method), extra_objective; label = method isa MCEMMAP ? "MCEMMAP" : "MCEM", penalty = penalty,
+        prior_names = prior_names,
         constants = constants
     )
     cf_mode = _cf_cfg.builtin_stats_mode
@@ -2105,11 +2157,13 @@ function _fit_model(
                         serialization = mstep_serialization
                     )
                     isfinite(Q2val) || return T(Inf)
-                    return -Q2val + _penalty_value(θu_q2, penalty)
+                    obj_q2v = -Q2val + _penalty_value(θu_q2, penalty)
+                    return prior_term === nothing ? obj_q2v : obj_q2v + prior_term(θu_q2)
                 end
                 lb_q2, ub_q2, use_bounds_q2, θ0_q2 = _resolve_optim_bounds(
                     fe, q2_free_now, collect(θt_q2), method.optimizer, user_lb,
-                    user_ub, NamedTuple(); allow_bbo = false, method_label = "MCEM"
+                    user_ub, NamedTuple(); allow_bbo = false, method_label = "MCEM",
+                    prior_support = prior_term !== nothing
                 )
                 optf_q2 = _mstep_plain_optf(
                     obj_q2, method.adtype; hess_prototype = _hess_prototype(method.optimizer)
@@ -2206,7 +2260,7 @@ function _fit_model(
                     )
                 !isfinite(Q) && return T(Inf)
                 obj = -Q + _penalty_value(θu, penalty)
-                extra_objective === nothing || (obj += extra_objective(θu))
+                fit_extra === nothing || (obj += fit_extra(θu))
                 !isfinite(obj) && return T(Inf)
                 _saem_mstep_record!(mstep_curv, z, obj)   # gradients for the carried curvature
                 if use_cache
@@ -2225,7 +2279,7 @@ function _fit_model(
             )
             lb, ub, use_bounds, θ0_init = _resolve_optim_bounds(
                 fe, free_names_q1, collect(θt_free_iter), method.optimizer, user_lb,
-                user_ub, constants; method_label = "MCEM"
+                user_ub, constants; method_label = "MCEM", prior_support = prior_term !== nothing
             )
             z0 = _z_from_θt(θ0_init)
             prob = use_bounds ?
@@ -2264,7 +2318,7 @@ function _fit_model(
             θu_new = _mcem_center!(
                 center_pairs, θu_new, dm, batch_infos, samples_by_batch,
                 use_mcmc ? nothing : weights_by_batch, proposal_blocks, last_params,
-                const_cache, ll_cache_single, re_names
+                const_cache, ll_cache_single, re_names; prior = prior_term
             )
         end
 
@@ -2385,9 +2439,9 @@ function _fit_model(
                 names = copy(free_names), batch_rngs = deepcopy(batch_rngs), chains = deepcopy(last_params),
                 proposal_blocks = deepcopy(proposal_blocks), use_mcmc = prev_use_mcmc === true,
                 re_types = re_types, iter = length(diag.Q_hist) + 1, constants_re = constants_re,
-                penalty = penalty, extra_objective = extra_objective, ode_args = ode_args,
+                penalty = penalty, extra_objective = fit_extra, ode_args = ode_args,
                 ode_kwargs = ode_kwargs, serialization = serialization,
-                check = isempty(keys(penalty)) && extra_objective === nothing,
+                check = isempty(keys(penalty)) && fit_extra === nothing,
             )
         )
         _louis_note(:deferred)
@@ -2420,30 +2474,32 @@ function _fit_model(
         )
         louis_fin = _louis_finish(
             louis_st, dm, batch_infos, _flat_names_for_free(fe, free_names);
-            check = isempty(keys(penalty)) && extra_objective === nothing
+            check = isempty(keys(penalty)) && fit_extra === nothing
         )
         _louis_curvature(
             louis_fin, dm, louis_st.map, Vector{Float64}(collect(θ_hat_t[free_names]));
-            constants_re = constants_re, penalty = penalty, extra_objective = extra_objective,
+            constants_re = constants_re, penalty = penalty, extra_objective = fit_extra,
             ode_args = ode_args, ode_kwargs = ode_kwargs, serialization = serialization
         )
     end
 
     mstep_mode = closed_form_used ? (numeric_mstep_used ? :hybrid : :closed_form_only) :
         :numeric_only
-    notes = (
-        diagnostics = diag,
-        closed_form_mstep_used = closed_form_used,
-        closed_form_mstep_mode = mstep_mode,
-        builtin_stats_mode_requested = method.builtin_stats,
-        builtin_stats_mode_effective = cf_mode,
-        builtin_stats_closed_form_eligibility = _cf_cfg.builtin_cf_elig,
-        closed_form_targets = closed_form_targets,
-        numeric_targets = numeric_targets,
-        # stride of `diagnostics.θ_hist` (kept so reloaded fits can plot EM trajectories)
-        diagnostics_every = method.diagnostics_every,
-        louis = louis_note,
-        louis_deferred = louis_deferred,
+    notes = _em_map_notes(
+        method, fe, θ_hat_u, (
+            diagnostics = diag,
+            closed_form_mstep_used = closed_form_used,
+            closed_form_mstep_mode = mstep_mode,
+            builtin_stats_mode_requested = method.builtin_stats,
+            builtin_stats_mode_effective = cf_mode,
+            builtin_stats_closed_form_eligibility = _cf_cfg.builtin_cf_elig,
+            closed_form_targets = closed_form_targets,
+            numeric_targets = numeric_targets,
+            # stride of `diagnostics.θ_hist` (kept so reloaded fits can plot EM trajectories)
+            diagnostics_every = method.diagnostics_every,
+            louis = louis_note,
+            louis_deferred = louis_deferred,
+        )
     )
 
     result = MCEMResult(nothing, Q_prev, length(diag.Q_hist), nothing, notes, eb_modes)

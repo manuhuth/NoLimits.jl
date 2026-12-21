@@ -341,9 +341,9 @@ _ms_fmt_q(p) = (v = round(100 * p; digits = 2); (isinteger(v) ? string(Int(v)) :
 
 # EM method kind of a fit (`:saem`/`:mcem`), also after `load_fit` (whose method is a
 # `_SavedFittingMethod`); `nothing` for any other method.
-_em_kind(::SAEM) = :saem
-_em_kind(::MCEM) = :mcem
-_em_kind(m::_SavedFittingMethod) = m.kind in (:saem, :mcem) ? m.kind : nothing
+_em_kind(::Union{SAEM, SAEMMAP}) = :saem
+_em_kind(::Union{MCEM, MCEMMAP}) = :mcem
+_em_kind(m::_SavedFittingMethod) = m.kind in (:saem, :mcem) ? m.kind : m.kind in (:saemmap, :mcemmap) ? Symbol(chop(string(m.kind); tail = 3)) : nothing
 _em_kind(::Any) = nothing
 
 # Stride of the stored parameter history (`θ_hist[k]` belongs to iteration
@@ -351,8 +351,8 @@ _em_kind(::Any) = nothing
 # record it), else inferred from the history lengths of a reloaded fit; `nothing` when the
 # lengths admit more than one stride.
 function _em_diagnostics_every(method, notes, n_q::Int, n_θ::Int)
-    method isa SAEM && return method.saem.diagnostics_every
-    method isa MCEM && return method.diagnostics_every
+    method isa Union{SAEM, SAEMMAP} && return method.saem.diagnostics_every
+    method isa Union{MCEM, MCEMMAP} && return method.diagnostics_every
     hasproperty(notes, :diagnostics_every) && return Int(getproperty(notes, :diagnostics_every))
     n_θ == n_q && return 1
     cands = [e for e in 1:max(n_q, 1) if fld(n_q, e) == n_θ]
