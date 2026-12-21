@@ -46,12 +46,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Group 33 (Aqua persistent-tasks) is deliberately NOT here: the check
+        # Group 34 (Aqua persistent-tasks) is deliberately NOT here: the check
         # measures 10m40 alone (its wrapper env fresh-resolves and precompiles
         # regardless of every cache), which would set the whole gate's wall
         # clock. It still runs at full strength weekly via
-        # Coverage.yml (group "33"), in full local runs, and on a cluster.
-        group: ["9,2", "15,25", "22,17", "31,16", "19,20", "29,21", "30,18", "4,6",
+        # Coverage.yml (group "34"), in full local runs, and on a cluster.
+        group: ["9,33,2", "15,25", "22,17", "31,16", "19,20", "29,21", "30,18", "4,6",
                 "24,32", "28,7", "26,8", "10,13", "27,3", "12,5", "14,1", "23,11"]
     steps:
       - uses: actions/checkout@v7
@@ -91,10 +91,11 @@ jobs:
   # non-determinism is issue #194, closed won't-fix at ~7e-10 relative on the
   # objective (nonlinear-in-eta models, ~3% of threaded fits). Its magnitude is
   # pinned by the Laplace rtol=1e-6 oracle in estimation_common_tests.jl. So
-  # exactly the two files carrying those oracles run threaded here. This is the
+  # only estimation_common_tests.jl, the file carrying those oracles, runs
+  # threaded here; its thread-free testsets live in estimation_common2_tests.jl. This is the
   # guard that would have caught #151 (GHQ objective differing by 0.62-0.74
   # relative between serial and threaded).
-  # The GHQ #151 oracle lives in api_primitives_tests.jl (tight serial==threaded
+  # The GHQ #151 oracle lives in estimation_common_tests.jl (tight serial==threaded
   # fit comparison), so the full ghquadrature file no longer re-runs here — it
   # was ~7 min of threaded re-execution of tests that don't touch threading.
   threaded:
@@ -120,11 +121,11 @@ jobs:
       - name: Run invariance oracles with 4 threads
         env:
           JULIA_NUM_THREADS: "4"
-          NL_TEST_FILES: "estimation_common_tests.jl,api_primitives_tests.jl"
+          NL_TEST_FILES: "estimation_common_tests.jl"
         run: julia --color=yes --project=. -e 'using Pkg; Pkg.test(; julia_args=["--check-bounds=auto"])'
 
-  # Compat canary for the 1.10 (LTS) floor (#37): one job, four groups (Aqua
-  # compat/deps, RE plotting so 1.10 draws real figures, estimation API,
+  # Compat canary for the 1.10 (LTS) floor (#37): one job, five groups (Aqua
+  # compat/deps, RE plotting so 1.10 draws real figures, estimation API (two groups),
   # pooled — the file with 1.10-RNG-sensitive tolerances — with api_primitives). The full 1.10 sweep
   # runs on a cluster, not here. Own cache family: a 1.10 depot shares nothing with the 1.12 shards. The pinned
   # test/Manifest.toml is 1.12-only and 1.10's Pkg.test sandbox errors on it
@@ -149,7 +150,7 @@ jobs:
         run: rm test/Manifest.toml
       - name: Run tests
         env:
-          NL_TEST_GROUP: "2,8,9,15"
+          NL_TEST_GROUP: "2,8,9,33,15"
           NL_BATCH_PARALLEL: "true"
           OPENBLAS_NUM_THREADS: "2"
         run: julia --color=yes --project=. -e 'using Pkg; Pkg.test(; julia_args=["--check-bounds=auto"])'

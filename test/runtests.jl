@@ -174,7 +174,10 @@ const TEST_GROUPS = [
     # ── G31-G32: GHQ part 2 halves
     ["estimation_ghquadrature2_tests.jl"],
     ["estimation_ghquadrature4_tests.jl"],
-    # ── G33: Aqua persistent-tasks (own lane: its wrapper precompile dies and
+    # ── G33: estimation API, thread-free half of estimation_common (its threaded
+    # half stays in G9 and is what CI's 4-thread job runs)
+    ["estimation_common2_tests.jl"],
+    # ── G34: Aqua persistent-tasks (own lane: its wrapper precompile dies and
     # retries when it shares a machine budget with anything else)
     ["aqua_persistent_tasks_tests.jl"],
 ]
