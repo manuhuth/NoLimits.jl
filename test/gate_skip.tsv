@@ -1,0 +1,395 @@
+# Top-level testsets the PR gate does not run (NL_TEST_GATE=true, set in CI.yml).
+# The weekly coverage run and local runs execute all of them. Format: file<TAB>testset name.
+# Listed testsets cover (almost) no source line that the remaining suite does not cover.
+accessors_tests.jl	Accessors: fixed-effects methods (MLE / MAP)
+accessors_tests.jl	Accessors: MCMC
+accessors_tests.jl	Accessors: random-effects covariate usage
+accessors_tests.jl	Shrinkage covers non-primary RE levels (#291)
+accessors_tests.jl	Shrinkage standardises per level for a level-dependent RE SD (#528)
+accessors_tests.jl	predict uses each new subject's covariate-dependent RE prior (F13)
+accessors_tests.jl	EBEs of a crossed design: level-wise predict and simulate_data input (#576, #577)
+accessors_tests.jl	Post-fit accessors default to the fit's ODE settings (F18)
+ad_random_effects.jl	RandomEffects AD
+ad_random_effects.jl	RandomEffects value AD (large)
+ad_random_effects.jl	NormalizingPlanarFlow AD
+ad_stickbreak_hmm.jl	AD gradients – stickbreak params + HMM
+ad_tests.jl	FixedEffects builders AD
+ad_tests.jl	PreDE AD (model_funs)
+ad_tests.jl	ODE solve AD (transformed params, richer)
+ad_tests.jl	ODE solve AD (edge cases)
+ad_tests.jl	ODE solve AD (random effects)
+ad_tests.jl	AD through full model (callbacks + formulas)
+api_primitives_tests.jl	batch weights: marginal objectives, fits, UQ, CV
+closed_form_ode2_tests.jl	closed-form fit matches numerical (single state, Laplace)
+closed_form_ode2_tests.jl	closed-form fit matches numerical (two-state, MLE)
+closed_form_ode2_tests.jl	closed-form fit matches numerical (Bateman chain, MLE)
+closed_form_ode2_tests.jl	closed-form matches numerical (PKPD events)
+closed_form_ode2_tests.jl	closed-form Bateman with a forced upstream compartment (#112)
+closed_form_ode2_tests.jl	closed-form and numerical simulate agree
+complete_data_loglikelihood_tests.jl	complete_data_loglikelihood
+complete_data_loglikelihood_tests.jl	complete_data_loglikelihood :ebe without a fit — NPF random effect
+complete_data_loglikelihood_tests.jl	complete_data_loglikelihood :mean is differentiable in θ (#592)
+crossing_tests.jl	crossing_rootval values (fired vs non-fired)
+crossing_tests.jl	crossing_rootval likelihood is finite and AD-differentiable
+crossing_tests.jl	crossing inside one solver step is ForwardDiff-exact (#482)
+data_model_ode_tests.jl	DataModel ODE logpdf with covariate interpolation
+data_model_ode_tests.jl	DataModel ODE logpdf with NN/SoftTree/Spline + multiple RE groups (1)
+data_model_ode_tests.jl	DataModel ODE logpdf with NN/SoftTree/Spline + multiple RE groups (3)
+data_model_tests.jl	DataModel data validation
+data_model_tests.jl	multivariate observation missingness is validated at construction (#249)
+data_simulation_tests.jl	simulate_data ODE (small, multi-RE)
+data_simulation_tests.jl	simulate_data ODE (NN/SoftTree/Spline, multi-RE)
+data_simulation_tests.jl	simulate_data dense solve inside an infusion window (#479)
+enzyme_compat_proxy_tests.jl	individuals container is concrete (reverse-mode getfield)
+enzyme_compat_proxy_tests.jl	ODE solve params: flat Vector via DERHSFlat; options baked into prob.kwargs
+enzyme_compat_proxy_tests.jl	_de_state_at: exact-time index access (no interpolation at saved points)
+estimation_common2_tests.jl	loglikelihood non-ODE
+estimation_common2_tests.jl	loglikelihood complex (NN/SoftTree/MvNormal/NPF)
+estimation_common2_tests.jl	loglikelihood complex ODE (NN/SoftTree/Spline, multi-RE)
+estimation_common2_tests.jl	loglikelihood ODE ForwardDiff (fixed effects)
+estimation_common2_tests.jl	objectives are finite at the fitted estimate
+estimation_common2_tests.jl	censored outcome distributions
+estimation_common2_tests.jl	post-fit convergence checks
+estimation_common2_tests.jl	NaN outer gradient from a truncated RE is not reported as converged
+estimation_common2_tests.jl	state^parameter at a zero state: finite Laplace gradient (#639)
+estimation_cv_tests.jl	fit_cv id-wise + MLE: basic shape and finite LL
+estimation_cv_tests.jl	fit_cv id-wise + Laplace seen_re_mode=:ebe: runs without error
+estimation_cv_tests.jl	fit_cv constants_re with levels absent from a training fold
+estimation_cv_tests.jl	fit_cv unseen individuals with several occasion levels
+estimation_cv_tests.jl	fit_cv fold with nothing to score
+estimation_cv_tests.jl	fit_cv observation-wise + dynamic covariate: training keeps held-out covariate rows
+estimation_focei_tests.jl	FOCEI negH equals exact Laplace Hessian (linear-Gaussian)
+estimation_focei_tests.jl	FOCEI Wald UQ matches Laplace (linear-Gaussian)
+estimation_focei_tests.jl	FOCEI outer gradient matches finite differences
+estimation_focei_tests.jl	FOCEI and Laplace gradients with a crossing level and an RE-only parameter
+estimation_focei_tests.jl	FOCEI rejects unsupported (HMM) outcome distributions
+estimation_focei_tests.jl	FOCEI fits an ODE model
+estimation_focei_tests.jl	FOCEI Hessian catches numeric failures (backtracks, no crash)
+estimation_focei_tests.jl	FOCEI isotropic and diagonal MvNormal equal the dense path (#718)
+estimation_focei_tests.jl	FOCE rejects random effects without a finite prior mean (F06)
+estimation_focei_tests.jl	FOCE objective is bounded when the frozen dispersion depends on θ (#457)
+estimation_ghquadrature2_tests.jl	the integral is split at the kink of a Laplace random effect (#595)
+estimation_ghquadrature2_tests.jl	Anisotropic sparse grids
+estimation_ghquadrature2_tests.jl	GHQuadrature progressive refinement (level::Vector{Int})
+estimation_ghquadrature2_tests.jl	ghq_marginal with the EB mode on the support boundary (#456)
+estimation_ghquadrature3_tests.jl	AGHQ measure whitens the integrand (S'(-H)S = I)
+estimation_ghquadrature3_tests.jl	GHQuadrature is adaptive (issue #98)
+estimation_ghquadrature3_tests.jl	GHQuadrature is order-invariant on ill-conditioned data (issue #151)
+estimation_ghquadrature3_tests.jl	mixed Gaussian/non-Gaussian crossed batch stays finite
+estimation_ghquadrature3_tests.jl	Transports for one-sided shifted supports (#249 NL-05)
+estimation_ghquadrature3_tests.jl	gradient with an estimated scale of a shifted random effect (#620)
+estimation_ghquadrature3_tests.jl	a random effect with an upper support edge equals its mirrored model (#619, #620)
+estimation_ghquadrature3_tests.jl	GHQuadrature leaves the start: EB warm starts only from accepted iterates (#456)
+estimation_ghquadrature3_tests.jl	GHQuadrature mini-batching (#281)
+estimation_ghquadrature4_tests.jl	GHQuadrature with many Laplace random effects in a batch (#595)
+estimation_ghquadrature4_tests.jl	a mixture with a Laplace component next to a Normal random effect (#607)
+estimation_ghquadrature4_tests.jl	the integral is split at the kink of a truncated Laplace random effect (#607)
+estimation_ghquadrature_tests.jl	GHQuadrature remeasure.jl + kernel.jl
+estimation_ghquadrature_tests.jl	GHQuadrature NPF RE support
+estimation_ghquadrature_tests.jl	GHQuadrature mcmc_refit UQ
+estimation_ghquadrature_tests.jl	GHQuadrature: RE bounds that depend on fixed effects stay in the AD graph
+estimation_laplace2_tests.jl	Laplace fit with BlackBoxOptim requires bounds
+estimation_laplace2_tests.jl	Laplace multistart options
+estimation_laplace2_tests.jl	Distributions.Laplace outcome: warning and Fisher-scaled quadrature (#468)
+estimation_laplace3_tests.jl	one-sided Laplace at support-edge modes (#525)
+estimation_laplace3_tests.jl	edge term: interval probability and two correlated bounded coordinates (#596)
+estimation_laplace5_tests.jl	singular curvature of additive edge random effects (#598, #618)
+estimation_laplace6_tests.jl	Hessian-based inner optimizer gets a SecondOrder adtype (#471, #587)
+estimation_laplace6_tests.jl	Laplace with Rosenbrock23 gives an actionable error
+estimation_laplace6_tests.jl	Laplace penalty enters objective AND gradient
+estimation_laplace6_tests.jl	Hutchinson logdet gradient approximates trace
+estimation_laplace6_tests.jl	NewtonInner inner solver
+estimation_laplace6_tests.jl	preconditioning frees a near-zero transformed coordinate
+estimation_laplace6_tests.jl	Laplace mini-batching (#281)
+estimation_laplace_tests.jl	Laplace fit (non-ODE) returns EB modes
+estimation_laplace_tests.jl	Laplace fit (ODE) runs
+estimation_laplace_tests.jl	Laplace fit non-normal Poisson outcome
+estimation_laplace_tests.jl	Laplace objective gradient matches FD (scalar RE)
+estimation_laplace_tests.jl	Laplace objective gradient matches FD (multivariate + multiple groups)
+estimation_laplace_tests.jl	Laplace objective gradient matches FD (ODE)
+estimation_laplace_tests.jl	Laplace objective gradient matches FD (multiple RE groups)
+estimation_laplace_tests.jl	outer gradient matches FD at the defaults (nonlinear in η)
+estimation_laplace_tests.jl	RE distribution builder runs once per individual, not once per RE (#401)
+estimation_laplace_tests.jl	Laplace with constants_re fixes all REs for one individual
+estimation_laplace_tests.jl	Laplace: a fixed level shared by batches is conditioned on
+estimation_map_tests.jl	MAP non-ODE
+estimation_map_tests.jl	MAP requires priors
+estimation_map_tests.jl	MAP with a matrix-variate prior on RealDiagonalMatrix
+estimation_map_tests.jl	MAP non-normal Bernoulli outcome
+estimation_mcem_tests.jl	MCEM windowed drift test triggers early stop
+estimation_mcem_tests.jl	MCEM basic (random effects)
+estimation_mcem_tests.jl	MCEM basic with NUTS
+estimation_mcem_tests.jl	MCEM constants_re
+estimation_mcem_tests.jl	MCEM RE distribution with constant covariates
+estimation_mcem_tests.jl	MCEM multivariate RE
+estimation_mcem_tests.jl	MCEM multivariate RE with NUTS
+estimation_mcem_tests.jl	MCEM optimizer BlackBoxOptim (OptimizationBBO)
+estimation_mcem_tests.jl	MCEM non-normal Poisson outcome
+estimation_mcem_tests.jl	IS prior proposal — basic fit
+estimation_mcem_tests.jl	IS warm_start_mcmc_iters — MCMC then IS
+estimation_mcem_tests.jl	IS with multi-RE model
+estimation_mcem_tests.jl	IS LogNormal RE — bijection applied
+estimation_mcem_tests.jl	MCEM closed-form M-step with a structured random-effect mean
+estimation_mcem_tests.jl	batch weights: MCEM/SAEM Q and closed-form M-step
+estimation_mcmc_re_tests.jl	MCMC RE multivariate (NUTS)
+estimation_mcmc_re_tests.jl	MCMC RE multiple groups (NUTS)
+estimation_mcmc_re_tests.jl	MCMC RE constants_re (NUTS)
+estimation_mcmc_re_tests.jl	MCMC constants_re accepts valid multivariate constants
+estimation_mcmc_re_tests.jl	MCMC RE non-normal distribution (Laplace)
+estimation_mcmc_re_tests.jl	MCMC RE NormalizingPlanarFlow
+estimation_mcmc_re_tests.jl	MCMC RE with NN/SoftTree/Spline
+estimation_mcmc_re_tests.jl	MCMC RE with ODE model
+estimation_mcmc_re_tests.jl	MCMC RE with HMM
+estimation_mcmc_re_tests.jl	MCMC RE with continuous-time HMM
+estimation_mcmc_re_tests.jl	MCMC RE non-HMM Bernoulli outcome
+estimation_mcmc_tests.jl	MCMC warmup diagnostics describe rows in the chain (#335)
+estimation_mcmc_tests.jl	predict(:population) integrates the posterior for MCMC fits (#339)
+estimation_mcmc_tests.jl	MCMC supports random effects (basic)
+estimation_mcmc_tests.jl	MCMC supports constants for fixed effects
+estimation_mcmc_tests.jl	MCMC chain keys follow the flat-name order of PSD blocks (F03)
+estimation_mcmc_tests.jl	MCMC keeps a 3x3 structured Lie rotation in its domain; VI rejects it (#561)
+estimation_mcmc_tests.jl	MCMC/VI warn when the prior ignores declared bounds (F34)
+estimation_mcmc_tests.jl	MCMC fixed vector parameters
+estimation_mcmc_tests.jl	MCMC with NN/SoftTree/Spline (fixed blocks)
+estimation_mcmc_tests.jl	MCMC/VI accept Vector{Distribution} priors on flat blocks
+estimation_mcmc_tests.jl	MCMC ODE with NN/SoftTree/Spline (fixed blocks)
+estimation_mcmc_tests.jl	MCMC params keep the full fixed-effect layout (#99)
+estimation_mle_tests.jl	MLE non-ODE
+estimation_mle_tests.jl	MLE rejects random effects
+estimation_mle_tests.jl	MLE penalty mimics Normal prior
+estimation_mle_tests.jl	MLE bound edge cases (F09, F31, F37)
+estimation_mle_tests.jl	MLE optimizer NelderMead (Optim)
+estimation_mle_tests.jl	MLE optimizer BlackBoxOptim (OptimizationBBO)
+estimation_mle_tests.jl	MLE non-normal Poisson outcome
+estimation_mle_tests.jl	fit_model starting-value validation
+estimation_mle_tests.jl	MLE mini-batching (#281)
+estimation_mle_tests.jl	Rmath-backed outcome is rejected under ForwardDiff (#326)
+estimation_mle_tests.jl	precision = Float32 (#412)
+estimation_multistart_tests.jl	Multistart basic (MLE)
+estimation_multistart_tests.jl	Multistart MAP
+estimation_multistart_tests.jl	Multistart Laplace
+estimation_multistart_tests.jl	Multistart MCMC
+estimation_multistart_tests.jl	Multistart MCEM / SAEM
+estimation_multistart_tests.jl	Multistart SAEM suffstats
+estimation_multistart_tests.jl	Multistart mean eta: non-zero constant RE mean
+estimation_multistart_tests.jl	Multistart mean eta: covariate-dependent RE distribution
+estimation_multistart_tests.jl	Multistart mean eta: MvNormal RE with non-zero mean
+estimation_multistart_tests.jl	Multistart mean eta: multiple RE groups with non-zero means
+estimation_pooled_tests.jl	pooled shared mean parameter is estimated
+estimation_pooled_tests.jl	pooled RE-only mean parameter is estimated
+estimation_pooled_tests.jl	pooled covariate-dependent RE mean
+estimation_pooled_tests.jl	pooled Beta RE collinearity freeze
+estimation_pooled_tests.jl	pooled LogNormal RE rank freeze
+estimation_pooled_tests.jl	pooled truncated Normal RE
+estimation_pooled_tests.jl	pooled AD gradient includes plug-in path
+estimation_pooled_tests.jl	pooled user constants interplay
+estimation_pooled_tests.jl	pooled MvNormal RE
+estimation_pooled_tests.jl	PooledMap with RE-only mean
+estimation_pooled_tests.jl	PooledMap finds a mode on the edge of the prior support (#525)
+estimation_pooled_tests.jl	pooled_init warm start
+estimation_pooled_tests.jl	pooled Wald UQ
+estimation_precondition_tests.jl	precondition on/off agree per method
+estimation_saem2_tests.jl	SAEM Baum–Welch closed form: transitions and Normal emissions
+estimation_saem2_tests.jl	SAEM builtin_stats classifies HMM closed-form eligibility
+estimation_saem2_tests.jl	SAEM builtin_stats runs lts_random_no_cv style model in closed-form-only mode
+estimation_saem2_tests.jl	SAEM builtin_mean glm honours adtype and bounds
+estimation_saem2_tests.jl	SAEM builtin_mean glm (Bernoulli + Poisson)
+estimation_saem2_tests.jl	SAEM builtin_mean glm (Normal + Exponential)
+estimation_saem2_tests.jl	SAEM builtin_mean glm (ODE Normal)
+estimation_saem2_tests.jl	SAEM builtin_mean glm + builtin_stats (Normal)
+estimation_saem2_tests.jl	SAEM builtin_mean glm + builtin_stats (Normal outcomes, separate σ)
+estimation_saem2_tests.jl	SAEM/MCEM get_random_effects recomputes EB modes with rescue options
+estimation_saem2_tests.jl	SAEM/MCEM constants_re: fixed-RE individuals contribute observations to Q
+estimation_saem3_tests.jl	SAEM builtin_stats gaussian_re (multivariate RE)
+estimation_saem3_tests.jl	SAEM builtin_stats gaussian_re (multivariate diagonal + means)
+estimation_saem3_tests.jl	SAEM builtin_stats gaussian_re (multiple RE dists)
+estimation_saem3_tests.jl	SAEM builtin_stats gaussian_re (multiple normal outcomes)
+estimation_saem3_tests.jl	SAEM builtin_stats gaussian_re (multiple normal outcomes, separate σ)
+estimation_saem3_tests.jl	SAEM builtin_stats skips missing normal outcomes (regression)
+estimation_saem3_tests.jl	SAEM builtin_stats gaussian_re falls back for non-Normal outcomes
+estimation_saem3_tests.jl	SAEM builtin_stats = :auto fit smoke (MvNormal diagonal + means)
+estimation_saem_autodetect_tests.jl	SAEM auto-detect: MvNormal mean as vector Symbol + fixed diagonal expression
+estimation_saem_autodetect_tests.jl	SAEM auto-detect: RE scale shared with the outcome is not closed-form
+estimation_saem_autodetect_tests.jl	SAEM auto-detect: warfarin-style model is fully closed-form
+estimation_saem_autodetect_tests.jl	SAEM closed form: extra_objective clears targets in diagnostics and dev API
+estimation_saem_autodetect_tests.jl	SAEM auto-detect: no closed-form RE mean with a group-varying sd
+estimation_saem_tests.jl	SAEM closed-form M-step flag metadata
+estimation_saem_tests.jl	SAEM sufficient stats (linear Gaussian)
+estimation_saem_tests.jl	SAEM sufficient stats (nonlinear Gaussian)
+estimation_saem_tests.jl	SAEM default sampler + RealPSDMatrix: MvLogNormal and MvLogitNormal RE
+estimation_saem_tests.jl	SAEM builtin stats MvLogNormal and MvLogitNormal RE
+estimation_saem_tests.jl	SAEM Louis information rejects an indefinite estimate (#485)
+estimation_saem_tests.jl	SAEM current-sample Q: serial loop equals threaded branch (#715)
+estimation_saem_tests.jl	SAEM basic with NUTS
+estimation_saem_tests.jl	SAEM/MCEM convergence requires both parameter and Q stabilization
+estimation_saem_tests.jl	SAEM/MCEM multiple RE groups
+estimation_saem_tests.jl	SAEM minibatch updates
+estimation_saem_tests.jl	SAEM optimizer BlackBoxOptim (OptimizationBBO)
+estimation_saem_tests.jl	SAEM constants for fixed effects
+estimation_saem_tests.jl	SAEM RE distribution with constant covariates
+estimation_vem_tests.jl	VEM: planar-flow variational family
+estimation_vem_tests.jl	VEM: MiniBatch (stochastic VEM)
+estimation_vem_tests.jl	VEM: DataModel weights
+estimation_vem_tests.jl	VEM: Beta random effect does not collapse to a point mass (#371)
+estimation_vem_tests.jl	VEM: refinement leaves an RE sd that collapsed in the joint fit (#638)
+estimation_vem_tests.jl	VEM: objective after refinement is the marginal likelihood at the estimate (#371)
+estimation_vem_tests.jl	VEM: threaded fit equals serial bitwise
+estimation_vem_tests.jl	VEM: model errors propagate, discrete random effects are rejected
+extra_objective_tests.jl	SAEM: variance-only extra_objective moves ω (bug fix)
+extra_objective_tests.jl	MCEM: variance-only extra_objective moves ω (bug fix)
+extra_objective_tests.jl	SAEM ω with extra approaches Laplace/FOCEI
+extra_objective_tests.jl	MCMC honors extra_objective (bug fix)
+extra_objective_tests.jl	VI accepts extra_objective
+ffnn_forward_tests.jl	FFNN with a vector-valued covariate cell (#707)
+fixed_effects_tests.jl	FixedEffects macro
+fixed_effects_tests.jl	FixedEffects edge cases
+fixed_effects_tests.jl	Lux NN MLE and MAP fits with precision = Float32 (#412)
+formulas_tests.jl	Formulas NormalizingPlanarFlow outcome
+formulas_tests.jl	Formulas hoist row-invariant subexpressions
+hmm_continuous_tests.jl	CT HMM equilibrium shortcut under nested ForwardDiff and integer Δt
+hmm_continuous_tests.jl	CT propagation keeps small state probabilities positive and accurate (#556)
+hmm_continuous_tests.jl	HMM MLE/MAP/MCMC/VI optimization
+hmm_continuous_tests.jl	CT HMM adjoint filter: shared and per-row emissions, cache on/off
+hmm_discrete_time_tests.jl	Discrete-time HMM MLE/MAP/MCMC/VI
+hmm_mv_tests.jl	MVDiscreteTimeHMM: MLE/MAP/MCMC/VI
+hmm_mv_tests.jl	MVContinuousTimeHMM: MLE/MAP/MCMC/VI
+identifiability_tests.jl	identifiability_report for FOCEI uses the FOCEI objective
+integration_plotting.jl	plot_data and plot_fits basic
+lie_psd_matrix_tests.jl	RealLiePSDMatrix as random-effect covariance
+lie_psd_matrix_tests.jl	RealLiePSDMatrix block-diagonal RE covariance end-to-end
+markov_observed_states_tests.jl	DT observed MC: MLE/MAP/MCMC
+markov_observed_states_tests.jl	DT observed MC: random effects — Laplace and SAEM smoke test
+markov_observed_states_tests.jl	CT observed MC: ForwardDiff gradient through rate parameters
+markov_observed_states_tests.jl	CT observed MC: MLE/MAP/MCMC
+markov_observed_states_tests.jl	CT observed MC: random effects — Laplace and SAEM smoke test
+model_tests.jl	Model example (NN + SoftTree + Spline + NPF)
+ode_callbacks_tests.jl	ODE callbacks: dose at a first row later than t0 (#285)
+ode_callbacks_tests.jl	ODE callbacks: infusion rate state is per-solve (#308)
+ode_fallback_tests.jl	ODE fallback kwargs
+ode_fallback_tests.jl	ODE fallback restores infusion rates
+ode_fallback_tests.jl	ODE stiff fallback under nested duals
+ode_solve_tests.jl	ode_args rejects an ODE algorithm
+plot_cache_tests.jl	Plot cache (RE ODE, Laplace)
+plot_cache_tests.jl	Plot cache kwargs
+plot_cache_tests.jl	Plot cache kwargs (MCMC warmup override)
+plot_cache_tests.jl	Plot cache inherits constants_re from fit result
+plot_cache_tests.jl	Plot cache (VI, fixed-effects only)
+plot_hmm_tests.jl	plot_hidden_states univariate HMM (#294)
+plot_observation_distributions_tests.jl	plot_observation_distributions multiple individuals and obs rows
+plot_observation_distributions_tests.jl	plot_observation_distributions discrete
+plot_observation_distributions_tests.jl	plot_observation_distributions ODE with callbacks
+plot_observation_distributions_tests.jl	plot_observation_distributions NN and SoftTree
+plot_observation_distributions_tests.jl	plot_observation_distributions inherits constants_re from fit result
+plot_observation_distributions_tests.jl	plot_observation_distributions Bernoulli discrete outcome
+plot_observation_distributions_tests.jl	plot_observation_distributions on a Laplace RE fit
+plot_observation_distributions_tests.jl	plot_observation_distributions AoG layout and legend
+plot_random_effects2_tests.jl	random effects new plots Laplace (multi-id, MVN)
+plot_random_effects2_tests.jl	RE posterior prediction plots (MCMC)
+plot_random_effects_tests.jl	plot_random_effects Laplace multiple RE groups
+plot_random_effects_tests.jl	plot_random_effects Laplace non-normal RE
+plot_random_effects_tests.jl	plot_random_effects Laplace single-level RE
+plot_random_effects_tests.jl	plot_random_effects Laplace multivariate Normal RE
+plot_random_effects_tests.jl	plot_random_effects MCMC constants_re
+plot_random_effects_tests.jl	plot_random_effects Laplace NormalizingPlanarFlow RE
+plot_random_effects_tests.jl	plot_random_effects MCMC multivariate NormalizingPlanarFlow RE
+plot_random_effects_tests.jl	plot_random_effects Laplace RE with constant covariates
+plot_random_effects_tests.jl	plot_random_effects MLE error
+plotting_functions_tests.jl	plot_fits/plot_data AoG layout policy
+plotting_functions_tests.jl	plot_fits draws fit lines sorted by x for unsorted rows
+plotting_functions_tests.jl	plot_data/plot_fits skip missing scalar observations (regression)
+plotting_functions_tests.jl	user limits and log-scale shared limits
+plotting_functions_tests.jl	fonts scale with large figures
+plotting_functions_tests.jl	plot_fits discrete poisson
+plotting_functions_tests.jl	plot_data and plot_fits (ODE)
+plotting_functions_tests.jl	EM trajectory plots (MCEM with diagnostics)
+plotting_functions_tests.jl	VI posterior-draw prediction plots (no RE)
+plotting_functions_tests.jl	plot_fits posterior quantile lines (#383)
+plotting_functions_tests.jl	plot functions without the plotting extension hint at loading it
+residual_plots_tests.jl	residuals with constants_re inherited from fit result
+residual_plots_tests.jl	constants_re with string levels: residuals and predict
+residual_plots_tests.jl	residuals MCMC summary and draw-level outputs
+residual_plots_tests.jl	plot_dv_ipred on MCMC fits uses posterior-mean random effects
+residual_plots_tests.jl	residual API validation errors
+residual_plots_tests.jl	GOF and diagnostic plots (Laplace RE fit)
+residual_plots_tests.jl	compute_shrinkage takes LogitNormal REs on the logit scale
+residual_plots_tests.jl	PRED/IPRED of an outcome without a mean are reported as such (#472)
+residual_plots_tests.jl	predict on new data inherits the DataModel t0
+residual_plots_tests.jl	reestimate on a new DataModel never leaks training EBEs (#146)
+residual_plots_tests.jl	predict marginal on crossed RE groups (#152)
+saem_mh_kernel_tests.jl	AdaptiveNoLimitsMH Normal RE recovery
+saem_mh_kernel_tests.jl	AdaptiveNoLimitsMH LogNormal RE
+saem_mh_kernel_tests.jl	SaemixMH step adaptation leaves the posterior invariant (#612)
+saem_mh_kernel_tests.jl	SAEM scale step of the random effects (#613)
+saem_mh_kernel_tests.jl	SAEM convergence check at the estimate (#614)
+saem_mh_kernel_tests.jl	SaemixMH kernel 3 multivariate RE finite objective
+saem_mh_kernel_tests.jl	mstep_sa_on_params tests
+saem_sa_anneal_tests.jl	SA anneal: Normal RE — auto-detected ω floored
+saem_sa_anneal_tests.jl	SA anneal: Normal RE — no clamp when ω starts large
+saem_sa_anneal_tests.jl	SA anneal: Normal RE — disabled when sa_anneal_alpha=0.0
+saem_sa_anneal_tests.jl	SA anneal: LogNormal RE — auto-detected
+saem_sa_anneal_tests.jl	SA anneal: MvNormal RE — manual targets
+saem_sa_anneal_tests.jl	SA anneal: no annealing when targets is empty and re_cov_params is empty
+saem_sa_anneal_tests.jl	SA anneal: linear schedule works
+saem_sa_anneal_tests.jl	SA anneal: t0 = 0 gives no floor (#581)
+saem_schedule_tests.jl	SA schedule: default robbins_monro regression
+saem_schedule_tests.jl	SA schedule: two_phase integration
+saem_schedule_tests.jl	SA schedule: custom schedule integration
+saem_schedule_tests.jl	SA schedule: γ = 0 before the last iteration cannot report convergence (#581)
+saem_schedule_tests.jl	SA schedule: γ = 0 skips the M-step and keeps θ
+saem_var_lb_tests.jl	var lb integration: Normal RE — lb prevents collapse
+saem_var_lb_tests.jl	var lb integration: auto_var_lb=false — no floor enforced
+saem_var_lb_tests.jl	var lb integration: LogNormal RE — lb active on ω
+saem_var_lb_tests.jl	var lb integration: min rule — anneal_min_sd < var_lb_value
+saem_var_lb_tests.jl	var lb prevents collapse without explicit lower= bound (regression)
+saem_var_lb_tests.jl	anneal_to_fixed: MvNormal RE — sd0 from initial distribution
+saem_var_lb_tests.jl	anneal_to_fixed EBE: scalar Normal — values equal distribution mean
+saem_var_lb_tests.jl	anneal_to_fixed EBE: non-annealed RE still varies freely
+saem_var_lb_tests.jl	anneal_to_fixed EBE: MvNormal RE — value equals distribution mean
+saem_var_lb_tests.jl	Multi-chain: n_chains=1 regression (matches single-chain behavior)
+saem_var_lb_tests.jl	Multi-chain: auto_small_n_chains inflates chain count
+saem_var_lb_tests.jl	Multi-chain: auto_small_n_chains no inflation when n_batches >= target
+saem_var_lb_tests.jl	Multi-chain: closed-form M-step respects user constants
+serialization_tests.jl	Serialization MLE
+serialization_tests.jl	Serialization MLE include_data
+serialization_tests.jl	Serialization MAP
+serialization_tests.jl	Serialization Laplace
+serialization_tests.jl	Serialization SAEM keeps the Louis information (#441)
+serialization_tests.jl	Cross-session MLE: params + LL + residuals
+serialization_tests.jl	Cross-session Laplace: params + RE + LL
+simplechains_nn_tests.jl	SimpleChains model_fun plumbing + output shape
+simplechains_nn_tests.jl	SimpleChains ForwardDiff correctness
+simplechains_nn_tests.jl	SimpleChains end-to-end MLE + Laplace
+simplechains_nn_tests.jl	SimpleChains and Lux NN backends coexist
+simplechains_nn_tests.jl	SimpleChains nested-AD agreement with a plain reference
+simplechains_nn_tests.jl	FFNNParameters block, plumbing and AD
+simplechains_nn_tests.jl	FFNNParameters end-to-end Laplace fit
+softtrees_tests.jl	degenerate soft-tree start is flagged
+stickbreak_tests.jl	StickBreakTransforms
+stickbreak_tests.jl	StickBreakUQ
+stickbreak_tests.jl	saturated stick-break fit is not reported as converged
+summaries_tests.jl	DataModelSummary counts levels and duplicates as the DataModel does (#536)
+summaries_tests.jl	Fit/UQ summaries (frequentist, fixed effects only)
+summaries_tests.jl	Fit/UQ summaries (frequentist Laplace with random effects)
+summaries_tests.jl	natural-scale coords match the flat layout for every block kind
+summaries_tests.jl	summarize works with a matrix parameter block
+transform_tests.jl	ParameterTransformations
+transform_tests.jl	matrix-exp transforms — 2nd-order ForwardDiff (nested Duals)
+uq_edge_cases_tests.jl	UQ edge: MLE/MAP/profile/mcmc_refit with vector FE + NN/SoftTree/Spline
+uq_edge_cases_tests.jl	UQ edge: MCMC chain with multivariate + planar-flow REs and vector FE
+uq_edge_cases_tests.jl	UQ edge: Laplace with multivariate + planar-flow REs, vector FE, NN/SoftTree/Spline
+uq_edge_cases_tests.jl	UQ edge: MCEM/SAEM with multivariate + planar-flow REs, vector FE, NN/SoftTree/Spline
+uq_tests.jl	UQ Wald for MLE
+uq_tests.jl	UQ Wald for MAP
+uq_tests.jl	UQ chain for MCMC
+uq_tests.jl	UQ chain for VI
+uq_tests.jl	UQ errors when no active calculate_se parameters
+uq_tests.jl	UQ Wald for Laplace
+uq_tests.jl	Wald and profile reuse the fit's extra_objective (#331)
+uq_tests.jl	Natural-scale UQ of structured RealLiePSDMatrix slots (#572)
+uq_tests.jl	UQ mcmc_refit for MLE
+uq_tests.jl	UQ Wald sandwich for MLE
+uq_tests.jl	Wald Hessian of Laplace/FOCEI includes the implicit db*/dθ term
+uq_tests.jl	Logit(a, b) scale: MLE fit and Wald UQ on fx_nore_df
+vector_states_tests.jl	transit chain with a global length; globals in initialDE/RHS/formulas
+vpc_tests.jl	plot_vpc skips missing observed outcomes (regression)
+vpc_tests.jl	plot_vpc discrete mcmc random effects

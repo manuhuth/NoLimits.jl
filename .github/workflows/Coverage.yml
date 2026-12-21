@@ -3,6 +3,8 @@ name: Coverage
 # Coverage instrumentation is ~4x slower than a plain test run, so it is kept
 # OUT of the PR gate (CI.yml) and runs here: weekly (Sunday 03:23 UTC) and on
 # demand. A full run costs ~510 runner-minutes, too much for every merge.
+# It is also the only CI run of the testsets the PR gate skips
+# (test/gate_skip.tsv), so a failure here can be a real regression.
 # Sharded like CI.yml; each shard uploads its lcov and Codecov merges all
 # uploads for the commit. Non-blocking (fail_ci_if_error: false).
 

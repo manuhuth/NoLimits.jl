@@ -34,6 +34,9 @@ jobs:
   # group with a light one; sized from cluster per-file times (most groups
   # carry at most ~1400 s at -O0). 16 jobs + 1 threaded stays under the
   # 20-runner concurrency cap with room for Format/Documenter.
+  # NL_TEST_GATE skips the testsets listed in test/gate_skip.tsv (half the
+  # suite's time, under 1% of its covered lines); the weekly Coverage.yml run
+  # and local runs execute all of them.
   shard:
     name: test shard ${{ matrix.group }}
     runs-on: ubuntu-latest
@@ -80,6 +83,7 @@ jobs:
         env:
           NL_TEST_GROUP: ${{ matrix.group }}
           NL_BATCH_PARALLEL: "true"
+          NL_TEST_GATE: "true"
           # Two lanes x default-4 BLAS threads oversubscribes the 4 vCPUs
           # (measured ~20-30% inflation on fit-heavy lanes); 2 each fits.
           OPENBLAS_NUM_THREADS: "2"
@@ -122,6 +126,7 @@ jobs:
         env:
           JULIA_NUM_THREADS: "4"
           NL_TEST_FILES: "estimation_common_tests.jl"
+          NL_TEST_GATE: "true"
         run: julia --color=yes --project=. -e 'using Pkg; Pkg.test(; julia_args=["--check-bounds=auto"])'
 
   # Compat canary for the 1.10 (LTS) floor (#37): one job, five groups (Aqua
@@ -152,6 +157,7 @@ jobs:
         env:
           NL_TEST_GROUP: "2,8,9,33,15"
           NL_BATCH_PARALLEL: "true"
+          NL_TEST_GATE: "true"
           OPENBLAS_NUM_THREADS: "2"
         run: julia --color=yes --project=. -e 'using Pkg; Pkg.test(; julia_args=["--check-bounds=auto"])'
 
