@@ -57,10 +57,14 @@
   such cells with an error that says so; before, every partially observed cell outside
   multivariate HMMs was refused. An `MvNormal` outcome accepts a matrix or higher-rank cell
   and compares it through `vec`, which raised a `DimensionMismatch` before; residuals treat
-  any array cell as multivariate. `SAEM` and `MCEM` update `σ` of `MvNormal(μ, σ^2 * I)` (or the deprecated `MvNormal(μ, σ)`) in closed form (the
-  weighted mean squared residual over the observed elements) instead of in the numeric
-  M-step, which changes their estimates for models with such an outcome. The
-  function-approximator page has a new section "Images as outcomes".
+  any array cell as multivariate. `SAEM` and `MCEM` update in closed form a scalar fixed
+  effect shared by all elements of a cell: `σ` of `MvNormal(μ, σ^2 * I)`,
+  `MvNormal(μ, Diagonal(fill(σ^2, n)))` (or the deprecated `MvNormal(μ, σ)`) and of
+  `product_distribution(Normal.(m, σ))`, and the parameters of products of `LogNormal`,
+  `Exponential`, `Bernoulli` and `Poisson`, with the formula of the scalar outcome summed
+  over the observed elements. Before, these were in the numeric M-step, so estimates of
+  models with such an outcome change. The function-approximator page has a new section
+  "Images as outcomes".
 - `fit_model(dm, MLE(); precision = Float32)` (also `MAP`) evaluates the objective and its
   gradient in Float32 for models without random effects and without a
   `@DifferentialEquation` block: parameters, network weights (Lux, SimpleChains,

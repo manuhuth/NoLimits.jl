@@ -1951,6 +1951,9 @@ end
     return nothing
 end
 
+const _SAEMDiagNormal = Union{_ScalMvNormal, _DiagMvNormal}
+const _SAEMScalarOutcome = Union{Normal, LogNormal, Exponential, Bernoulli, Poisson}
+
 function _saem_parse_outcome_builtin_target(dist_expr, fixed_set::Set{Symbol})
     cname = _saem_call_name(dist_expr)
     cname === nothing && return nothing
@@ -2003,9 +2006,24 @@ function _saem_parse_outcome_builtin_target(dist_expr, fixed_set::Set{Symbol})
         length(dist_expr.args) == 2 || return nothing
         λarg = dist_expr.args[2]
         return (λarg isa Symbol && λarg in fixed_set) ? λarg : nothing
+    elseif cname == :product_distribution
+        # components of one family that share the scalar targets (#719)
+        length(dist_expr.args) == 2 || return nothing
+        comp = _saem_product_component(dist_expr.args[2])
+        comp === nothing && return nothing
+        call, loopvars = comp
+        target = _saem_parse_outcome_builtin_target(call, fixed_set)
+        (target === nothing || _saem_is_prop_target(target)) && return nothing
+        # the `LogNormal` μ update averages the logs unweighted: the sd must be shared too
+        if target isa NamedTuple && haskey(target, :μ)
+            σarg = call.args[3]
+            (σarg isa Number || (σarg isa Symbol && σarg in fixed_set)) || return nothing
+        end
+        isdisjoint(_saem_collect_target_symbols!(Symbol[], target), loopvars) || return nothing
+        return target
     elseif cname == :MvNormal
-        # isotropic `MvNormal(μ, σ^2 * I)`, or the deprecated `MvNormal(μ, σ)`, with a scalar sd
-        # (checked in the autodetection, #719)
+        # isotropic covariance with one scalar sd, or the deprecated `MvNormal(μ, σ)`
+        # (scalar checked in the autodetection, #719)
         length(dist_expr.args) == 3 || return nothing
         σarg = _saem_iso_sd_symbol(dist_expr.args[3])
         return (σarg isa Symbol && σarg in fixed_set) ? σarg : nothing
@@ -2013,16 +2031,62 @@ function _saem_parse_outcome_builtin_target(dist_expr, fixed_set::Set{Symbol})
     return nothing
 end
 
-# `σ` from `σ`, `σ^2 * I`, `I * σ^2` or `abs2(σ) * I`; anything else gives `nothing`.
+# The scalar component of `F.(args...)` or `[F(args...) for i in r]` with the loop variables.
+function _saem_product_component(ex)
+    ex isa Expr || return nothing
+    loopvars = Symbol[]
+    if ex.head === :. && length(ex.args) == 2 && Meta.isexpr(ex.args[2], :tuple)
+        call = Expr(:call, ex.args[1], ex.args[2].args...)
+    elseif ex.head === :comprehension && Meta.isexpr(ex.args[1], :generator)
+        gen = ex.args[1]
+        for it in @view gen.args[2:end]
+            (Meta.isexpr(it, :(=)) && it.args[1] isa Symbol) || return nothing
+            push!(loopvars, it.args[1])
+        end
+        call = gen.args[1]
+    else
+        return nothing
+    end
+    _saem_call_name(call) in (:Normal, :LogNormal, :Exponential, :Bernoulli, :Poisson) || return nothing
+    any(a -> Meta.isexpr(a, (:parameters, :kw)), call.args) && return nothing
+    return call, loopvars
+end
+
+# `σ` from the deprecated sd `σ`, from `σ^2 * I` (also `I(n)`, `abs2(σ)`), or from a
+# `Diagonal` that repeats `σ^2`; anything else gives `nothing`.
 function _saem_iso_sd_symbol(ex)
     ex isa Symbol && return ex
-    (ex isa Expr && ex.head === :call && ex.args[1] === :* && length(ex.args) == 3) || return nothing
+    Meta.isexpr(ex, :call) || return nothing
+    _saem_call_name(ex) === :Diagonal && length(ex.args) == 2 && return _saem_const_diag_sd(ex.args[2])
+    (ex.args[1] === :* && length(ex.args) == 3) || return nothing
     a, b = ex.args[2], ex.args[3]
-    isI(x) = x === :I || x == :(LinearAlgebra.I)
-    sq = isI(a) ? b : isI(b) ? a : return nothing
-    sq isa Expr && sq.head === :call || return nothing
-    sq.args[1] === :^ && length(sq.args) == 3 && sq.args[3] == 2 && sq.args[2] isa Symbol && return sq.args[2]
-    sq.args[1] === :abs2 && length(sq.args) == 2 && sq.args[2] isa Symbol && return sq.args[2]
+    # `I(n)` only with a literal or `length` size: a model may name something else `I`
+    isI(x) = x === :I || x == :(LinearAlgebra.I) ||
+        (
+        Meta.isexpr(x, :call, 2) && x.args[1] === :I &&
+            (x.args[2] isa Integer || _saem_call_name(x.args[2]) === :length)
+    )
+    return isI(a) ? _saem_squared_sd(b) : isI(b) ? _saem_squared_sd(a) : nothing
+end
+
+function _saem_squared_sd(ex)
+    Meta.isexpr(ex, :call) || return nothing
+    ex.args[1] === :^ && length(ex.args) == 3 && ex.args[3] == 2 && ex.args[2] isa Symbol && return ex.args[2]
+    ex.args[1] === :abs2 && length(ex.args) == 2 && ex.args[2] isa Symbol && return ex.args[2]
+    return nothing
+end
+
+# `σ` from the diagonal `fill(σ^2, n)`, `fill(σ, n) .^ 2` or `σ^2 .* ones(n)`.
+function _saem_const_diag_sd(ex)
+    Meta.isexpr(ex, :call) || return nothing
+    isfill(x) = _saem_call_name(x) === :fill && length(x.args) >= 3
+    isfill(ex) && return _saem_squared_sd(ex.args[2])
+    length(ex.args) == 3 || return nothing
+    op, a, b = ex.args
+    op === :.^ && b == 2 && isfill(a) && a.args[2] isa Symbol && return a.args[2]
+    op === :.* || return nothing
+    _saem_call_name(a) === :ones && return _saem_squared_sd(b)
+    _saem_call_name(b) === :ones && return _saem_squared_sd(a)
     return nothing
 end
 
@@ -2063,8 +2127,9 @@ function _saem_autodetect_resid_var_param(dm::DataModel, fixed_set::Set{Symbol})
     for (obs, ex) in zip(obs_names, obs_exprs)
         target = _saem_parse_outcome_builtin_target(ex, fixed_set)
         target === nothing && continue
-        # `MvNormal(μ, Σ)` with a covariance-matrix parameter has no closed-form update here
-        _saem_call_name(ex) === :MvNormal && !(getproperty(θ0, target) isa Number) && continue
+        # a covariance matrix or a parameter vector (one per component) has no closed form here
+        _saem_call_name(ex) in (:MvNormal, :product_distribution) &&
+            !all(s -> getproperty(θ0, s) isa Number, _saem_collect_target_symbols!(Symbol[], target)) && continue
         push!(pairs, obs => target)
     end
 
@@ -2227,17 +2292,37 @@ end
 
 # Positions of an outcome target's symbols in the parameters of `d`, as the update writes them.
 function _saem_outcome_target_pos(d, target)
+    parts = _saem_product_parts(d)
+    parts === nothing || return _saem_outcome_target_pos(first(parts), target)
     d isa LogNormal && return [s => i for (i, s) in enumerate(_saem_lognormal_targets(target)) if s !== nothing]
-    gauss = d isa Union{Normal, _ScalMvNormal}
+    gauss = d isa Union{Normal, _SAEMDiagNormal}
     names = gauss ? (:σ, :sigma, :scale) : d isa Exponential ? (:θ, :scale, :theta) :
         d isa Bernoulli ? (:p,) : (:λ, :lambda)
     s = target isa NamedTuple ? _saem_named_target_value(target, names) : target
     return [s => (gauss ? 2 : 1) for s in _saem_collect_target_symbols!(Symbol[], s)]
 end
 
-# Parameters as the closed-form update writes them: an isotropic `MvNormal` by its sd.
-_saem_written_params(d) = Distributions.params(d)
+# Parameters as the closed-form update writes them: an isotropic or diagonal `MvNormal` by its
+# sd, a product by the parameters of its components; a value shared by all of them as a scalar.
+function _saem_written_params(d)
+    parts = _saem_product_parts(d)
+    parts === nothing && return Distributions.params(d)
+    ps = map(Distributions.params, vec(collect(parts)))
+    return ntuple(k -> _saem_shared_value(map(p -> p[k], ps)), length(first(ps)))
+end
 _saem_written_params(d::_ScalMvNormal) = (d.μ, sqrt(d.Σ.value))
+_saem_written_params(d::_DiagMvNormal) = (d.μ, _saem_shared_value(sqrt.(d.Σ.diag)))
+_saem_shared_value(v) = all(==(first(v)), v) ? first(v) : v
+_saem_same_param(p, want) = size(p) == size(want) && isapprox(p, want; rtol = 1.0e-6, atol = 1.0e-12)
+
+# The components of a product of one closed-form family, else `nothing`.
+_saem_product_parts(d) = nothing
+function _saem_product_parts(d::_UnivariateProduct)
+    parts = _outcome_parts(d)
+    family = _saem_outcome_family(first(parts))
+    same(p) = p isa _SAEMScalarOutcome && _saem_outcome_family(p) === family
+    return all(same, parts) ? parts : nothing
+end
 
 # Splits the outcome targets into those that hold what the closed-form update writes and the
 # columns where they do not (#621), such as `Normal(μ, sqrt(s))` or an `s` that is also used
@@ -2250,7 +2335,6 @@ function _saem_check_outcome_targets(dm::DataModel, resid_var_param)
     syms_of(t) = _saem_collect_target_symbols!(Symbol[], t)
     syms = filter!(s -> hasproperty(θ0, s), unique!(syms_of(targets)))
     isempty(syms) && return resid_var_param, Symbol[]
-    supported = Union{Normal, LogNormal, Exponential, Bernoulli, Poisson, _ScalMvNormal}
     base(d) = d isa Distributions.Censored ? d.uncensored : d
     wrong, used = Set{Symbol}(), Set{Symbol}()      # symbols, columns
     for s in syms
@@ -2273,14 +2357,14 @@ function _saem_check_outcome_targets(dm::DataModel, resid_var_param)
                 setproperty!(θ, s, c * getproperty(θ0, s))
                 for (r, r0) in zip(rows(θ), ref), col in keys(r)
                     d, d0 = base(r[col]), base(r0[col])
-                    d isa supported || continue
+                    _saem_outcome_family(d) === :unsupported && continue
                     p, p0 = _saem_written_params(d), _saem_written_params(d0)
                     p == p0 && continue
                     push!(used, col)
                     pos = haskey(targets, col) ? _saem_outcome_target_pos(d, targets[col]) : Pair{Symbol, Int}[]
                     prop = haskey(targets, col) && _saem_is_prop_target(targets[col])
                     want = ntuple(k -> (s => k) in pos ? (prop ? c * p0[k] : getproperty(θ, s)) : p0[k], length(p))
-                    all(isapprox.(p, want; rtol = 1.0e-6, atol = 1.0e-12)) || push!(wrong, s)
+                    all(map(_saem_same_param, p, want)) || push!(wrong, s)
                 end
             end
         end
@@ -3579,7 +3663,9 @@ end
 
 @inline function _saem_outcome_family(dist)
     d = dist isa Distributions.Censored ? dist.uncensored : dist
-    if d isa Union{Normal, _ScalMvNormal}
+    parts = _saem_product_parts(d)
+    parts === nothing || return _saem_outcome_family(first(parts))
+    if d isa Union{Normal, _SAEMDiagNormal}
         return :normal
     elseif d isa LogNormal
         return :lognormal
@@ -4348,7 +4434,9 @@ end
 # `sc`: the current σ of a proportional target (sd `σ * g`), else `nothing`.
 function _saem_push_outcome_stat(prev, dist, y, T::Type, sc = nothing)
     ismissing(y) && return prev
-    dist isa _ScalMvNormal && return _saem_push_mvnormal_stat(prev, dist, y, T)
+    dist isa _SAEMDiagNormal && return _saem_push_mvnormal_stat(prev, dist, y, T)
+    parts = _saem_product_parts(dist)
+    parts === nothing || return _saem_push_product_stat(prev, parts, y, T)
     family = _saem_outcome_family(dist)
     family == :unsupported && return nothing
     yy = T(y)
@@ -4402,7 +4490,22 @@ function _saem_push_outcome_stat(prev, dist, y, T::Type, sc = nothing)
     )
 end
 
-# Isotropic Gaussian vector or array cell (#719): the Normal statistic summed over the observed
+# Product outcome (#719): the statistics of the components summed over the observed elements.
+function _saem_push_product_stat(prev, parts, y, ::Type{T}) where {T}
+    (y isa AbstractArray && length(y) == length(parts)) || return nothing
+    vals = y isa _MaskedCell ? y.vals : y
+    st = prev
+    for k in (y isa _MaskedCell ? y.idx : (1:length(vals)))
+        v = vals[k]
+        (ismissing(v) || !isfinite(T(v))) && continue
+        st = _saem_push_outcome_stat(st, parts[k], v, T)
+        st === nothing && return nothing
+    end
+    return st
+end
+
+# Isotropic Gaussian vector or array cell (#719), also a diagonal one with equal variances
+# (checked by the target detection): the Normal statistic summed over the observed
 # elements, each counted in `n`, so σ² = s1 / n is the weighted mean squared residual over the
 # observed elements (Lean: SaemVectorScale.wmse_maximises).
 function _saem_push_mvnormal_stat(prev, dist, y, ::Type{T}) where {T}

@@ -377,7 +377,18 @@ dm = DataModel(model, df; primary_id=:ID, time_col=:t)
 
 The masks are computed once by `DataModel`. The log-likelihood of every estimator, `get_loglikelihood`, `FOCEI`'s Fisher information and the `SAEM` statistics use the observed elements only; `get_residuals` reports `missing` raw residuals for the unobserved elements and a `logscore` over the observed ones, and `simulate_data` keeps them `missing` unless `replace_missings = true`. A cell with every element `missing` is skipped, as before. An `MvNormal` with a dense covariance refuses a partially observed cell: marginalising it over the missing elements is possible but not implemented.
 
-For `MvNormal(μ, σ^2 * I)` with a scalar fixed effect `σ` (also written `abs2(σ) * I`, or as the form `MvNormal(μ, σ)` that Distributions.jl deprecates), `SAEM` and `MCEM` update `σ` in closed form, as for a `Normal` outcome: `σ²` is the weighted mean of the squared residuals over the observed elements.
+`SAEM` and `MCEM` update a scalar fixed effect that all elements of a cell share in closed form, with the formula of the scalar outcome summed over the observed elements:
+
+| Outcome | Closed-form target |
+| --- | --- |
+| `MvNormal(μ, σ^2 * I)`, `MvNormal(μ, Diagonal(fill(σ^2, n)))`, `MvNormal(μ, σ)` (deprecated by Distributions.jl) | `σ` |
+| `product_distribution(Normal.(m, σ))` | `σ` |
+| `product_distribution(LogNormal.(μ, σ))` | `μ` and `σ`, or `σ` with a numeric `μ` |
+| `product_distribution(Exponential.(θ))` | `θ` |
+| `product_distribution(Bernoulli.(p))` | `p` |
+| `product_distribution(Poisson.(λ))` | `λ` |
+
+A product may also be written as a comprehension, such as `product_distribution([Normal(m[i], σ) for i in 1:16])`. The variance may also be written `abs2(σ)`, and the diagonal as `fill(σ, n) .^ 2`, `σ^2 .* ones(n)` or `σ^2 * I(n)` with an integer or `length(...)` as `n`. Other spellings, parameters that differ between elements (a parameter vector, probabilities from a network) and parameters that also occur elsewhere in the model are estimated by the numeric M-step.
 
 ### Choice of estimator
 
