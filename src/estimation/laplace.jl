@@ -3489,6 +3489,15 @@ struct LaplaceCacheOptions{T}
     end
 end
 
+# A re-solve of the same mode gains up to about 1e-7 in log f on ODE models, so a gain counts
+# as another mode only above this value, well over the inner-solve noise (#731).
+const _MODE_GAIN_TOL = 1.0e-3
+# Rise of the objective at an accepted iterate after which the outer solve starts again there.
+# Inner-solve noise in the objective is up to 3e-5 on ODE models (#731).
+const _MODE_RAISE_TOL = 1.0e-4
+# Raises per batch after which its mode is kept; bounds the number of restarts (#731).
+const _MAX_MODE_RAISES = 2
+
 """
     AcceptedWarmStarts(; multistart_every = nothing, n_draw = 25, n_local = 3,
                        d_min = 2.0, u_min = 1e-3, seed = 0,
@@ -3522,13 +3531,27 @@ iterate (iteration count `state.iter`, `nothing` = never), per batch of random e
 first warm starts are committed. There the distances of step 3 are measured to the default
 start of the inner optimization instead of to the mode.
 
-A multistart changes the objective at the accepted iterate, so the optimizer's value and
-gradient there are stale. For an optimizer that supports it (`InteriorPointBFGS.IPBFGS`
-≥ 0.2), the callback then returns `:refresh` and the optimizer re-evaluates both. For
-other optimizers the run continues with the stale values (warned once) and the next trial
-point is evaluated with the new warm starts. `refresh = false` never returns `:refresh`
-(and does not warn): the optimizer always continues with the stale values, as MEMOIR's
-legacy fits did.
+A mode is replaced only if log f gains more than $(_MODE_GAIN_TOL); smaller gains come from
+solving the same mode again.
+
+The mode with the higher log f can have the larger objective term (-log f + 1/2 logdet(-H)),
+so a replacement can raise the objective at the accepted iterate. The value the optimizer
+holds there is then too low, and its line search would fail at every step length. What
+happens depends on the optimizer:
+- `InteriorPointBFGS.IPBFGS` ≥ 0.2 (not released yet): the callback returns `:refresh` after
+  every replacement, and the optimizer re-evaluates value and gradient.
+- Other optimizers: if the objective rose by more than $(_MODE_RAISE_TOL), the solve stops and
+  a new one starts from that iterate with the new modes. Iterations, `maxiters`, `maxtime` and
+  `multistart_every` count over all these solves, and a user callback sees `state.iter`
+  continue (the iterate of the restart is passed to it twice). If the objective did not rise by
+  that much, the run continues with the old value and gradient.
+
+A batch whose mode was replaced in two such raises keeps its mode for the rest of the fit, so
+an individual cannot switch between two modes at every multistart. Modes at which the
+objective is not finite are not taken over.
+
+`refresh = false` turns all of this off: no `:refresh`, no new solve and no limit per batch;
+the optimizer always continues with the stale values, as MEMOIR's legacy fits did.
 
 Requires an outer optimizer whose callback is called once per accepted iterate (Optim.jl
 methods, `IPBFGS`), and no mini-batching ([`MiniBatch`](@ref) with `schedule = :all` only).
@@ -4651,8 +4674,8 @@ function _laplace_accepted_multistart_batch!(
             inner.grad_tol
         )
         pinned === nothing || ((b_new, f) = (pinned.b, pinned.logf))
-        # A rounding-level gain is the same mode, not a changed one (#426).
-        if isfinite(f) && (!isfinite(best_f) || f > best_f + max(1.0e-8, 1.0e-10 * abs(best_f)))
+        # A smaller gain is the same mode solved again, not a changed one (#426, #731).
+        if isfinite(f) && f > max(best_f, f_warm + _MODE_GAIN_TOL)
             best_b, best_f = b_new, f
         end
     end
@@ -4661,10 +4684,12 @@ function _laplace_accepted_multistart_batch!(
     return Float64(best_f - f_warm)
 end
 
+# `raises[bi]`: raises of the objective batch `bi` took part in; at the limit it is skipped.
 function _laplace_accepted_multistart!(
         cache::_LaplaceCache, dm::DataModel, batch_infos::Vector{REBatchInfo}, θ,
         const_cache::REConstantsCache, ll_cache, inner::LaplaceInnerOptions,
-        ws::AcceptedWarmStarts; from_default::Bool = false, progress::Bool = false
+        ws::AcceptedWarmStarts; from_default::Bool = false, progress::Bool = false,
+        raises::Vector{Int} = zeros(Int, length(batch_infos))
     )
     _ba_structures!(cache, dm, batch_infos, const_cache)
     θ_val = _laplace_floatize(θ)
@@ -4678,10 +4703,10 @@ function _laplace_accepted_multistart!(
     # as in `_laplace_get_bstar!`: block-arrow batches solve per individual, on `pool`
     # with `batch_threading`
     _laplace_foreach_batch(cache, nbat, caches) do bi, cache_c, pool
-        g = _laplace_accepted_multistart_batch!(
-            cache, bi, dm, batch_infos[bi], θ_val, const_cache, cache_c, inner, ws;
-            from_default = from_default, pool = pool
-        )
+        g = raises[bi] >= _MAX_MODE_RAISES ? 0.0 : _laplace_accepted_multistart_batch!(
+                cache, bi, dm, batch_infos[bi], θ_val, const_cache, cache_c, inner, ws;
+                from_default = from_default, pool = pool
+            )
         if progress
             lock(plock) do   # all reads and writes of `gains` under the lock
                 gains[bi] = g
@@ -4699,29 +4724,46 @@ function _laplace_accepted_multistart!(
     return any(>(0), gains)
 end
 
-const _WARNED_STALE_REFRESH = Threads.Atomic{Bool}(false)
-
-# Optimization.jl callback of `AcceptedWarmStarts`: called once per accepted iterate.
-struct _AcceptedWarmCallback{F, M, U}
-    at_accepted!::F     # (state) -> Bool: re-solve at the accepted θ if needed, multistart, commit
-    refresh_ok::Bool
-    user_cb::U
-    method_label::M
-    warn_stale::Bool    # false: stale values after a multistart are intended (`refresh = false`)
+# Optimization.jl callback of `AcceptedWarmStarts`: called once per accepted iterate. A fit is
+# a chain of solves: where `at_accepted!` asks for it, the solve stops and the next one starts
+# from `restart` (#731). `state.iter` is passed on counted over the whole chain.
+mutable struct _AcceptedWarmCallback{F, U}
+    # (state, iterations done) -> false, :refresh or true (solve again from this iterate)
+    const at_accepted!::F
+    const user_cb::U
+    restart::Any       # start point of the next solve, or nothing
+    new_solve::Bool    # the next call is the first one of a solve
+    iter::Int          # `state.iter` of the last call, over the chain
+    offset::Int        # added to the `state.iter` of the current solve
+    first::Int         # number of the start point: 1 for Optim.jl, 0 for IPBFGS
 end
-_AcceptedWarmCallback(f, refresh_ok, user_cb, label) =
-    _AcceptedWarmCallback(f, refresh_ok, user_cb, label, true)
+_AcceptedWarmCallback(f, user_cb) = _AcceptedWarmCallback(f, user_cb, nothing, true, 0, 0, -1)
+
+_shift_iter(state, k::Int) = k == 0 ? state : Optimization.OptimizationBase.OptimizationState(;
+        iter = state.iter + k, state.u, state.objective, state.grad, state.hess, state.original, state.p
+    )
 
 function (cb::_AcceptedWarmCallback)(state, args...)
-    changed = cb.at_accepted!(state)
+    if cb.new_solve   # called at the start point, the iterate the last solve stopped at
+        cb.first < 0 ? (cb.first = state.iter) : (cb.offset = cb.iter - state.iter)
+        cb.new_solve = false
+    end
+    state = _shift_iter(state, cb.offset)
+    cb.iter = state.iter
+    action = cb.at_accepted!(state, cb.iter - cb.first)
     halt = cb.user_cb === nothing ? false : cb.user_cb(state, args...)
     halt === true && return true
-    if changed
-        cb.refresh_ok && return :refresh
-        cb.warn_stale && !Threads.atomic_cas!(_WARNED_STALE_REFRESH, false, true) &&
-            @warn "$(cb.method_label): the inner multistart of AcceptedWarmStarts changed the modes at the accepted iterate, but the outer optimizer cannot be told to re-evaluate there (only InteriorPointBFGS.IPBFGS ≥ 0.2 supports a :refresh callback). It continues with the stale objective value and gradient at this iterate. Warned once per session."
+    action === false && return halt
+    action === true && (cb.restart = copy(state.u); cb.new_solve = true)
+    return action
+end
+
+# Solve keywords for the next solve of a chain: the limits hold for the whole chain.
+function _chain_kwargs(kw::NamedTuple, iter_keys, used, seconds)
+    for (ks, u, lo) in ((iter_keys, used, 1), ((:maxtime, :time_limit), seconds, 1.0e-3)), k in ks
+        get(kw, k, nothing) === nothing || (kw = merge(kw, NamedTuple{(k,)}((max(kw[k] - u, lo),))))
     end
-    return halt
+    return kw
 end
 
 # Shared optimizer driver for the Laplace family: exact-Hessian Laplace and
@@ -5142,6 +5184,20 @@ function _fit_laplace_family(
     solve_kwargs = _minibatch_solve_kwargs(
         method.optim_kwargs, opt_use, mb, invalidate!
     )
+    chain_cb = nothing
+    # Optimization.jl wraps Optim.jl methods without native bounds in Fminbox, where `maxiters`
+    # limits the barrier rounds.
+    fminbox = opt_use isa OptimizationOptimJL.Optim.Fminbox || (
+        use_bounds && opt_use isa OptimizationOptimJL.Optim.AbstractOptimizer && !(
+            opt_use isa Union{
+                OptimizationOptimJL.Optim.AbstractConstrainedOptimizer, OptimizationOptimJL.Optim.ParticleSwarm,
+            }
+        )
+    )
+    fminbox_rounds = Ref(1)
+    last_z = Ref{Any}(nothing)
+    iter_keys = fminbox ? (:maxiters, :outer_iterations) : (:maxiters, :iterations)
+    maxit = get(solve_kwargs, :maxiters, get(solve_kwargs, :iterations, nothing))
     if ws !== nothing
         θu_of(z) = inv_transform(
             _merge_free_into_full(θ_const_t_vec, free_idx, _θt_from_z(z), axs_full)
@@ -5164,48 +5220,84 @@ function _fit_laplace_family(
         end
         _commit_warm!(ebe_cache)
         last_ms = Ref(0)
-        function at_accepted!(state)
+        raises = zeros(Int, n_batches)
+        refresh_ok = _supports_refresh(opt_use)
+        function at_accepted!(state, iters_done)
             z = state.u
             θu = θu_of(z)
             θc = ebe_cache.θ_cache
+            if fminbox   # a round starts at the end point of the one before
+                fminbox_rounds[] += z == last_z[]
+                last_z[] = copy(z)
+            end
             # The optimizer may accept a point other than the last evaluated one.
             if θc === nothing || length(θc) != length(θu) || _maxabsdiff(θu, θc) != 0
                 _reset_obj_cache!(obj_cache)
                 obj_only(z, nothing)
             end
             k = ws.multistart_every
-            changed = false
+            action = false
             if k !== nothing && state.iter > 0 && state.iter % k == 0 && state.iter != last_ms[]
                 last_ms[] = state.iter
+                # not `state.objective`: under Fminbox it includes the barrier term
+                f_old = ws.refresh ? obj_only(z, nothing) : NaN
+                b_star = ebe_cache.bstar_cache.b_star
+                b_old = copy.(b_star)
                 changed = _laplace_accepted_multistart!(
                     ebe_cache, dm, batch_infos, θu, const_cache, ll_cache, inner_opts, ws;
-                    progress = multistart_opts.progress
+                    progress = multistart_opts.progress, raises = raises
                 )
                 changed && drop_bstar_derived!()
+                if changed && ws.refresh
+                    f_new = obj_only(z, nothing)
+                    wall = _infeasible(T0)
+                    raised = f_new - f_old > _MODE_RAISE_TOL * _weight_scale(dm)
+                    # ponytail: every batch changed here counts, not only those whose own term rose
+                    raised && (raises .+= b_star .!= b_old)
+                    if f_new >= wall && f_old < wall
+                        foreach(bi -> _laplace_store_bstar!(ebe_cache, bi, b_old[bi]), eachindex(b_old))
+                        drop_bstar_derived!()
+                    elseif refresh_ok
+                        action = :refresh
+                    elseif raised && (fminbox || maxit === nothing || iters_done < maxit)
+                        action = true
+                        last_z[] = nothing
+                    end
+                end
             end
             _commit_warm!(ebe_cache)
-            return changed
+            return action
         end
-        solve_kwargs = merge(
-            solve_kwargs,
-            (;
-                callback = _AcceptedWarmCallback(
-                    at_accepted!, ws.refresh && _supports_refresh(opt_use),
-                    get(solve_kwargs, :callback, nothing), string(nameof(typeof(method))),
-                    ws.refresh
-                ),
-            )
-        )
+        chain_cb = _AcceptedWarmCallback(at_accepted!, get(solve_kwargs, :callback, nothing))
+        solve_kwargs = merge(solve_kwargs, (; callback = chain_cb))
     end
-    solve_from(p) = try
-        Optimization.solve(p, opt_use; solve_kwargs...)
+    solve_once(p, kw) = try
+        Optimization.solve(p, opt_use; kw...)
     catch err
         e = _nl_unwrap_exception(err)   # threaded batches wrap it in a TaskFailedException
         _is_forwarddiff_dual_methoderror(e) || rethrow(err)
         # #465: the analytic outer gradient is ForwardDiff-based whatever `adtype` is.
         throw(_not_forwarddiff_error(method, e))
     end
-    sol = solve_from(prob)
+    _iters(s) = hasproperty(s, :stats) && hasproperty(s.stats, :iterations) ?
+        s.stats.iterations : missing
+    # The outer solve and its iterations, with the restarts `AcceptedWarmStarts` asks for (#731).
+    function solve_from(p)
+        t0 = time()
+        s = solve_once(p, solve_kwargs)
+        n = _iters(s)
+        while chain_cb !== nothing && chain_cb.restart !== nothing
+            z = chain_cb.restart
+            chain_cb.restart = nothing
+            used = fminbox ? fminbox_rounds[] - 1 : coalesce(n, 0)   # the round goes on
+            s = solve_once(
+                SciMLBase.remake(p; u0 = z), _chain_kwargs(solve_kwargs, iter_keys, used, time() - t0)
+            )
+            n += _iters(s)
+        end
+        return s, n
+    end
+    sol, niter = solve_from(prob)
 
     # Final full-data evaluation at θ̂ (#322). The optimizer's last evaluation need not be
     # at `sol.u` (Optim keeps the state of a rejected line-search trial), and a
@@ -5217,9 +5309,6 @@ function _fit_laplace_family(
     # the fused AD objective (Optimisers.jl rules), which never evaluate it in Float64 and
     # would otherwise look like an infeasible fit.
     mb_ref[] = nothing
-    _iters(s) = hasproperty(s, :stats) && hasproperty(s.stats, :iterations) ?
-        s.stats.iterations : missing
-    niter = _iters(sol)
     obj_z(z) = obj_only(z, nothing)
     function grad_z(z)
         o, gr = obj_grad(z, nothing)
@@ -5295,8 +5384,8 @@ function _fit_laplace_family(
     function resolve(r)
         recording[] = true
         best_obj[] = Inf
-        local s = solve_from(SciMLBase.remake(prob; u0 = r.sol.u))
-        return s, r.niter + _iters(s)
+        local s, n = solve_from(SciMLBase.remake(prob; u0 = r.sol.u))
+        return s, r.niter + n
     end
     # the modes at the kept estimate again, and the objective at them
     restore(r, niter) = merge(r, (; niter, final_obj = cold_obj!(r.sol.u, r.accepted)))

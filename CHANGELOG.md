@@ -237,6 +237,18 @@
 
 ### Bug fixes
 
+- `Laplace` and `FOCEI` fits with `warm_starts = AcceptedWarmStarts(multistart_every = k)`
+  could stop with a failed line search right after the multistart at an accepted iterate had
+  replaced an empirical Bayes mode (#731). The mode with the higher log-joint can have the
+  larger objective term, and the optimizer then compared every trial point with a value it
+  could no longer reach. If a replacement raises the objective by more than 1e-4, the fit now
+  starts a new solve from that iterate with the new modes; iterations, `maxiters` and
+  `multistart_every` count over all solves of the fit. Optimizers that support `:refresh`
+  re-evaluate as before, and `refresh = false` still continues with the old values. A mode is
+  replaced only for a gain in the log-joint above 1e-3 instead of 1e-8, which solving the same
+  mode again could reach on ODE models, and a batch whose replacements took part in two raises
+  keeps its mode for the rest of the fit. The once-per-session warning about stale values is
+  gone. Fits without `warm_starts` are unchanged.
 - `Laplace` and `FOCEI` with `adtype = AutoEnzyme()` gave wrong gradients, without a
   warning, for batches with 3 or more random-effect coordinates (a vector random effect, or
   random effects on two grouping levels): the reverse pass paired the Hessian weights with

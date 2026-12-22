@@ -62,11 +62,19 @@ end
         @test !NoLimits._supports_refresh(OptimizationOptimJL.LBFGS())
         # callback protocol after a multistart that changed the modes
         st = (; iter = 2, u = [0.0])
-        cb(refresh_ok, user) = NoLimits._AcceptedWarmCallback(_ -> true, refresh_ok, user, "Laplace")
-        @test cb(true, nothing)(st, 0.0) === :refresh
-        @test cb(true, (s, f) -> true)(st, 0.0) === true            # the user's halt wins
-        @test (@test_logs (:warn, r"stale") cb(false, nothing)(st, 0.0)) === false
-        @test NoLimits._AcceptedWarmCallback(_ -> false, true, nothing, "L")(st, 0.0) === false
+        cb(action, user = nothing) = NoLimits._AcceptedWarmCallback((_, _) -> action, user)
+        @test cb(:refresh)(st, 0.0) === :refresh
+        @test cb(:refresh, (s, f) -> true)(st, 0.0) === true        # the user's halt wins
+        @test cb(false)(st, 0.0) === false
+        c = cb(true)                                                # halt, solve again from u
+        @test c(st, 0.0) === true && c.restart == st.u
+        c = cb(true, (s, f) -> true)                                # the user's halt: no restart
+        @test c(st, 0.0) === true && c.restart === nothing
+        # limits of the next solve after 3 iterations and 1.5 s
+        ck(kw) = NoLimits._chain_kwargs(kw, (:maxiters, :iterations), 3, 1.5)
+        @test ck((; maxiters = 10, maxtime = 2.0, reltol = 1.0e-3)) ==
+            (; maxiters = 7, maxtime = 0.5, reltol = 1.0e-3)
+        @test ck((; iterations = 3, maxiters = nothing)) == (; iterations = 1, maxiters = nothing)
     end
 
     @testset "value at θ does not depend on earlier trial points" begin
@@ -112,11 +120,25 @@ end
         @test !NoLimits._laplace_accepted_multistart!(
             s.cache, dm, s.binfos, ComponentArray(μ = 0.5), s.cc, s.llc, s.inner, ws
         )
-        # a rounding-level gain from re-solving the same mode is no change (#426)
-        foreach(b -> (b .+= 1.0e-7), s.cache.bstar_cache.b_star)
-        @test !NoLimits._laplace_accepted_multistart!(
-            s.cache, dm, s.binfos, ComponentArray(μ = 0.5), s.cc, s.llc, s.inner, ws
+        # a gain of 1e-7 from re-solving the same mode is no change (#426, #731); d_min = 0
+        # starts next to the mode
+        logf1() = NoLimits._laplace_logf_batch(
+            dm, s.binfos[1], ComponentArray(μ = 0.5), s.cache.bstar_cache.b_star[1], s.cc, s.llc
         )
+        f_mode = logf1()
+        foreach(b -> (b .+= 1.1e-5), s.cache.bstar_cache.b_star)
+        @test 5.0e-8 < f_mode - logf1() < 2.0e-7
+        @test !NoLimits._laplace_accepted_multistart!(
+            s.cache, dm, s.binfos, ComponentArray(μ = 0.5), s.cc, s.llc, s.inner,
+            AcceptedWarmStarts(; multistart_every = 1, d_min = 0.0)
+        )
+        # a batch at the limit of raises keeps its mode (#731)
+        foreach(b -> (b .= -2.0), s.cache.bstar_cache.b_star)
+        @test NoLimits._laplace_accepted_multistart!(
+            s.cache, dm, s.binfos, ComponentArray(μ = 0.5), s.cc, s.llc, s.inner, ws;
+            raises = [NoLimits._MAX_MODE_RAISES, NoLimits._MAX_MODE_RAISES - 1]
+        )
+        @test s.cache.bstar_cache.b_star[1] == [-2.0] && s.cache.bstar_cache.b_star[2][1] > 0
         # a stored mode with log f = -Inf is still replaced
         foreach(b -> fill!(b, 1.0e200), s.cache.bstar_cache.b_star)
         @test NoLimits._laplace_accepted_multistart!(
@@ -128,10 +150,6 @@ end
     @testset "legacy options: initial multistart, no refresh, per-individual seed" begin
         ws = AcceptedWarmStarts()
         @test !ws.initial_multistart && ws.refresh
-        st = (; iter = 2, u = [0.0])
-        # refresh = false: stale values are intended, no :refresh and no warning
-        cb = NoLimits._AcceptedWarmCallback(_ -> true, false, nothing, "FOCEI", false)
-        @test (@test_logs cb(st, 0.0)) === false
         # streams keyed by seed and ID label, not by data position (#532)
         s = _aws_setup(dm, true)
         ws7 = AcceptedWarmStarts(; seed = 7)
@@ -202,6 +220,84 @@ end
         θ̂ = NoLimits.get_params(res; scale = :untransformed)
         ev = fit_model(dm, NoLimits.Laplace(); constants = NamedTuple(θ̂), serialization = SciMLBase.EnsembleSerial())
         @test NoLimits.get_objective(res) ≈ NoLimits.get_objective(ev) rtol = 1.0e-8
+    end
+
+    @testset "replacement that raises the objective (#731)" begin
+        # Individual 1 (x = 0) has a mode at every integer k, with log f = -(k - μ)²/2 and a
+        # Laplace term that grows by 1.5 per step; individual 2 has its mode at y = m. With the
+        # first at k the optimum is μ = (k + m)/2, where an integer closer to μ has the higher
+        # log f and the larger objective.
+        model_s = @Model begin
+            @fixedEffects begin
+                μ = RealNumber(0.1)
+            end
+            @covariates begin
+                t = Covariate()
+                x = Covariate()
+            end
+            @randomEffects begin
+                η = RandomEffect(Normal(μ, 1.0); column = :ID)
+            end
+            @formulas begin
+                y ~ Normal(x * η + (1 - x) * sin(π * η) * exp(1.5 * η), 0.1)
+            end
+        end
+        function fit(M, m; ws = (;), halt = _ -> false, kw = (;), optim_kwargs...)
+            dm_s = DataModel(
+                model_s, DataFrame(ID = [1, 2], t = zeros(2), x = [0.0, 1.0], y = [0.0, m]);
+                primary_id = :ID, time_col = :t
+            )
+            iters = Int[]
+            method = M(;
+                warm_starts = AcceptedWarmStarts(; multistart_every = 1, d_min = 0.5, ws...),
+                optim_kwargs = (;
+                    maxiters = 100, optim_kwargs...,
+                    callback = (s, f) -> (push!(iters, s.iter); halt(iters)),
+                ), kw...
+            )
+            res = fit_model(dm_s, method; serialization = SciMLBase.EnsembleSerial())
+            return (;
+                res, iters, μ = NoLimits.get_params(res; scale = :untransformed).μ,
+                converged = NoLimits.get_converged(res), n = NoLimits.get_iterations(res),
+                restarts = count(iszero, diff(iters)), why = NoLimits.get_notes(res).not_converged,
+            )
+        end
+        L = NoLimits.Laplace
+        for M in (L, NoLimits.FOCEI)
+            r = fit(M, 1.4)     # k = 0 -> 1; the line search failed there, at μ = 1.1
+            @test r.converged && r.restarts == 1
+            @test r.μ ≈ 1.2 atol = 0.01
+            @test isempty(r.why)
+            # one iteration count over both solves; Optim.jl also calls at the start point
+            @test r.iters == sort(r.iters) && r.n == r.iters[end] - 1
+        end
+        r = fit(L, 1.4)
+        i = findfirst(iszero, diff(r.iters))      # callbacks before the restart
+        # maxiters holds for the whole chain, also where the raise is at the last iteration
+        for n in (i - 1, i)
+            rn = fit(L, 1.4; maxiters = n)
+            @test rn.n == n && rn.restarts == n - i + 1
+            @test rn.why == ["optimizer return code MaxIters"]
+        end
+        # the user's halt at the iterate of the raise ends the fit
+        rh = fit(L, 1.4; halt = it -> length(it) == i)
+        @test length(rh.iters) == i && rh.restarts == 0 && !rh.converged
+        # bounds: Fminbox, whose callback objective includes the barrier
+        rb = fit(L, 1.4; kw = (; lb = ComponentArray(μ = -5.0), ub = ComponentArray(μ = 5.0)))
+        @test rb.converged && rb.restarts == 1
+        @test rb.μ ≈ 1.2 atol = 0.01
+        # refresh = false: the stale values stay
+        rs = fit(L, 1.4; ws = (; refresh = false))
+        @test !rs.converged && rs.restarts == 0
+        @test rs.μ ≈ 1.1 atol = 0.01
+        # two raises, k = 0 -> 1 -> 2
+        r2 = fit(L, 2.6)
+        @test r2.converged && r2.restarts == 2
+        @test r2.μ ≈ 2.3 atol = 0.01
+        # after two raises the batch keeps k = 2, although 3 is closer to μ = 3.3
+        rc = fit(L, 4.6)
+        @test rc.restarts == NoLimits._MAX_MODE_RAISES
+        @test rc.μ ≈ 3.3 atol = 0.01
     end
 
     @testset "inner solve escapes a stationary saddle at the prior mean (F07)" begin
