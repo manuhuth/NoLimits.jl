@@ -731,6 +731,116 @@ end
     @test upd.s ≈ sqrt(5) && upd.σ ≈ 2
 end
 
+@testset "SAEM closed form: diagonal and product spellings of a shared scalar (#719)" begin
+    NL = NoLimits
+    fs = Set([:s, :m, :p])
+    parse(ex) = NL._saem_parse_outcome_builtin_target(ex, fs)
+    for ex in (
+            :(MvNormal(x, Diagonal(fill(s^2, 3)))), :(MvNormal(x, LinearAlgebra.Diagonal(fill(abs2(s), n)))),
+            :(MvNormal(x, Diagonal(fill(s, 3) .^ 2))), :(MvNormal(x, Diagonal(s^2 .* ones(3)))),
+            :(MvNormal(x, Diagonal(ones(3) .* abs2(s)))), :(MvNormal(x, s^2 * I(3))), :(MvNormal(x, I(length(x)) * s^2)),
+            :(product_distribution(Normal.(x, s))), :(product_distribution([Normal(x[i], s) for i in 1:3])),
+            :(product_distribution(Exponential.(s))), :(product_distribution([Poisson(s) for i in 1:3])),
+            :(product_distribution([Bernoulli(s) for i in 1:2, j in 1:2])),
+        )
+        @test parse(ex) === :s
+    end
+    @test parse(:(product_distribution(LogNormal.(m, s)))) == (; μ = :m, σ = :s)
+    for ex in (
+            :(MvNormal(x, Diagonal(fill(s, 3)))), :(MvNormal(x, Diagonal([s^2, s^2]))), :(MvNormal(x, Diagonal(fill(s^2, 3) .* w))),
+            :(MvNormal(x, s^2 * I(t))), :(product_distribution(Normal.(x, s .* w))), :(product_distribution([Normal(x[i], s * w[i]) for i in 1:3])),
+            :(product_distribution([Normal(0, s) for s in w])), :(product_distribution([Normal(x[i], s) for i in 1:3 if i > 1])),
+            :(product_distribution(Bernoulli.(logistic.(x)))), :(product_distribution(LogNormal.(m, w))),
+            :(product_distribution(Normal.(x, s), Normal())),
+        )
+        @test parse(ex) === nothing
+    end
+
+    model = @Model begin
+        @fixedEffects begin
+            a = RealNumber(0.2)
+            s = RealNumber(0.5; scale = :log)
+            l = RealNumber(0.1)
+            sl = RealNumber(0.4; scale = :log)
+            θe = RealNumber(1.0; scale = :log)
+            λ = RealNumber(2.0; scale = :log)
+            p = RealNumber(0.4; scale = :logit)
+            u = RealNumber(0.3; scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @randomEffects begin
+            η = RandomEffect(Normal(0.0, 1.0); column = :ID)
+        end
+        @formulas begin
+            y1 ~ MvNormal([a + η, η, t], Diagonal(fill(s^2, 3)))
+            y2 ~ product_distribution(Normal.([η, a, t], s))
+            y3 ~ product_distribution([LogNormal(l, sl) for i in 1:3])
+            y4 ~ product_distribution([Exponential(θe) for i in 1:3])
+            y5 ~ product_distribution([Poisson(λ) for i in 1:3])
+            y6 ~ product_distribution(Bernoulli.(p))
+            y7 ~ product_distribution(Normal.([η, a, t], u .* [1, 2, 3]))
+        end
+    end
+    rng = Random.Xoshiro(719)
+    cells(f) = [Union{Missing, Float64}[f() for _ in 1:3] for _ in 1:8]
+    df = DataFrame(ID = repeat(1:4, inner = 2), t = repeat([0.0, 1.0], 4))
+    df.y1, df.y2, df.y7 = cells(() -> randn(rng)), cells(() -> randn(rng)), cells(() -> randn(rng))
+    df.y3, df.y4 = cells(() -> exp(randn(rng))), cells(() -> rand(rng) + 0.1)
+    df.y5, df.y6 = cells(() -> rand(rng, 0:4)), [Union{Missing, Float64}[rand(rng, 0:1)] for _ in 1:8]
+    for c in (:y1, :y2, :y3, :y4, :y5)
+        df[1, c][2] = missing
+    end
+    dm = DataModel(model, df; primary_id = :ID, time_col = :t)
+
+    expected = (; y1 = :s, y2 = :s, y3 = (; μ = :l, σ = :sl), y4 = :θe, y5 = :λ, y6 = :p)
+    cfg = NL._saem_resolve_closed_form_config(dm, NL.SAEM().saem)
+    @test cfg.resid_var_param == expected
+    @test NL._saem_resolve_closed_form_config(dm, NL._mcem_saem_opts(NL.MCEM()); label = "MCEM").resid_var_param == expected
+    # the numeric check accepts the new forms and refuses unequal component sds
+    @test NL._saem_check_outcome_targets(dm, expected) == (expected, Symbol[])
+    @test NL._saem_check_outcome_targets(dm, merge(expected, (; y7 = :u))) == (expected, [:y7])
+    @test NL._saem_check_outcome_targets(dm, (; y1 = :a)) == (NamedTuple(), [:y1])
+
+    # each closed-form update maximises the log-likelihood of the observed elements at fixed η
+    θ = NL.get_θ0_untransformed(model.fixed.fixed)
+    ηs = [ComponentArray((η = randn(rng),)) for _ in 1:4]
+    rows = reduce(vcat, [NL.obs_distributions(dm, i, θ, ηs[i]) for i in 1:4])
+    function ll(θ)
+        r = reduce(vcat, [NL.obs_distributions(dm, i, θ, ηs[i]) for i in 1:4])
+        return sum(NL._masked_logpdf(r[k][c], NL._MaskedCell(df[k, c]), c, k) for k in 1:8, c in keys(expected))
+    end
+    upd = Pair{Symbol, Any}[]
+    for c in keys(expected)
+        st = nothing
+        for k in 1:8
+            st = NL._saem_push_outcome_stat(st, rows[k][c], NL._MaskedCell(df[k, c]), Float64)
+        end
+        # y1 and y2 share s: pooled
+        if c === :y2
+            for k in 1:8
+                st = NL._saem_push_outcome_stat(st, rows[k].y1, NL._MaskedCell(df[k, :y1]), Float64)
+            end
+        end
+        c === :y1 || NL._saem_outcome_update_from_stat!(upd, θ, expected[c], st, c)
+    end
+    θhat = copy(θ)
+    for (name, v) in upd
+        setproperty!(θhat, name, v)
+    end
+    for name in first.(upd)
+        for f in (0.99, 1.01)
+            θf = copy(θhat)
+            setproperty!(θf, name, f * getproperty(θhat, name))
+            @test ll(θf) < ll(θhat)
+        end
+    end
+
+    res = fit_model(dm, NL.SAEM(; maxiters = 8, sa_burnin_iters = 2, progress = false); rng = Random.Xoshiro(1))
+    @test isfinite(get_objective(res))
+end
+
 @testset "SAEM auto-detect: partial outcome mapping keeps only direct-symbol targets" begin
     model = @Model begin
         @covariates begin
