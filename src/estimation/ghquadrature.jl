@@ -1336,7 +1336,7 @@ function _fit_model_scalar(
         ebe_cache.warm = [Float64[] for _ in 1:n_batches]
         bstars_at!(θu_re_of(z0))
         _commit_warm!(ebe_cache)
-        function at_accepted!(state)
+        function at_accepted!(state, _)
             bstars_at!(θu_re_of(state.u))
             _commit_warm!(ebe_cache)
             return false
@@ -1345,8 +1345,7 @@ function _fit_model_scalar(
             solve_kwargs,
             (;
                 callback = _AcceptedWarmCallback(
-                    at_accepted!, false, get(solve_kwargs, :callback, nothing),
-                    "GHQuadrature", false
+                    at_accepted!, get(solve_kwargs, :callback, nothing)
                 ),
             )
         )
