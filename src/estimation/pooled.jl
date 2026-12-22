@@ -1233,7 +1233,8 @@ function _fit_pooled(
         store_data_model::Bool = true,
         fit_args::Tuple = (),
         extra_objective = nothing,
-        freeze_on_data_only::Bool = false
+        freeze_on_data_only::Bool = false,
+        twin = nothing
     )
     serialization = _ad_serialization(method.adtype, serialization)
     model = get_model(dm)
@@ -1286,6 +1287,12 @@ function _fit_pooled(
         dm; ode_args = ode_args, ode_kwargs = ode_kwargs,
         serialization = serialization, force_saveat = true
     )
+    # `precision = Float32` (#412): only the optimization runs on the Float32 twin; the
+    # freezing analysis compares values below Float32 resolution and stays in Float64.
+    fit_cache = twin === nothing ? cache : build_ll_cache(
+            dm; ode_args = ode_args, ode_kwargs = ode_kwargs,
+            serialization = serialization, force_saveat = true, _twin = twin
+        )
     part = _pooled_partition(
         dm, method, θ_user_t, inv_transform, constants,
         strategies, rng, cache
@@ -1344,7 +1351,7 @@ function _fit_pooled(
         )
         sol, θ_hat_t, θ_hat_u, fit_bounds, post = _pooled_solve(
             dm, method, θ_round_u, merged_constants,
-            penalty, add_term, cache, serialization,
+            penalty, add_term, fit_cache, serialization,
             strategies, re_dist_syms, fe,
             transform, inv_transform;
             info_bounds = (round == 1) && !isempty(keys(constants)),
@@ -1643,7 +1650,8 @@ function _fit_model(
         rng::AbstractRNG = _default_rng(),
         theta_0_untransformed::Union{Nothing, ComponentArray} = nothing,
         store_data_model::Bool = true,
-        _freeze_on_data_only::Bool = false
+        _freeze_on_data_only::Bool = false,
+        _float32_twin = nothing
     )
     re_names = get_re_names(get_random(get_model(dm)))
     isempty(re_names) && error(
@@ -1663,7 +1671,8 @@ function _fit_model(
         store_data_model = store_data_model,
         fit_args = args,
         extra_objective = extra_objective,
-        freeze_on_data_only = _freeze_on_data_only
+        freeze_on_data_only = _freeze_on_data_only,
+        twin = _float32_twin
     )
 end
 
@@ -1678,7 +1687,8 @@ function _fit_model(
         rng::AbstractRNG = _default_rng(),
         theta_0_untransformed::Union{Nothing, ComponentArray} = nothing,
         store_data_model::Bool = true,
-        _freeze_on_data_only::Bool = false
+        _freeze_on_data_only::Bool = false,
+        _float32_twin = nothing
     )
     re_names = get_re_names(get_random(get_model(dm)))
     isempty(re_names) && error(
@@ -1708,6 +1718,7 @@ function _fit_model(
         store_data_model = store_data_model,
         fit_args = args,
         extra_objective = extra_objective,
-        freeze_on_data_only = _freeze_on_data_only
+        freeze_on_data_only = _freeze_on_data_only,
+        twin = _float32_twin
     )
 end

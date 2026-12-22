@@ -1132,3 +1132,38 @@ end
         Enzyme.API.strictAliasing!(false)
     end
 end
+
+@testset "Enzyme smoke: Pooled with precision = Float32 (rev) (#412)" begin
+    m = @Model begin
+        @fixedEffects begin
+            ζ = NNParameters(Chain(Dense(2 => 4, tanh), Dense(4 => 1)); function_name = :NNF)
+            μ = RealNumber(0.1)
+            ω = RealNumber(0.5; scale = :log)
+            σ = RealNumber(0.3; scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+            x = Covariate()
+        end
+        @randomEffects begin
+            η = RandomEffect(Normal(μ, ω); column = :ID)
+        end
+        @formulas begin
+            y ~ Normal(NNF([t, x], ζ)[1] + η, σ)
+        end
+    end
+    df = DataFrame(ID = repeat(1:6, inner = 4), t = repeat([0.0, 0.5, 1.0, 1.5], 6), x = [sin(0.7 * i) for i in 1:24])
+    df.y = tanh.(df.t .- df.x) .+ 0.05 .* cos.(1:24)
+    dm = DataModel(m, df; primary_id = :ID, time_col = :t)
+    Enzyme.API.strictAliasing!(true)
+    try
+        fit(adt) = fit_model(dm, NoLimits.Pooled(; adtype = adt, optim_kwargs = (; maxiters = 5)); precision = Float32, float32_polish = false)
+        r = fit(NoLimits.Optimization.AutoEnzyme())
+        r_fd = fit(NoLimits.Optimization.AutoForwardDiff())
+        @test collect(NoLimits.get_params(r; scale = :untransformed)) ≈
+            collect(NoLimits.get_params(r_fd; scale = :untransformed)) rtol = 1.0e-3
+        @test isfinite(get_objective(r))
+    finally
+        Enzyme.API.strictAliasing!(false)
+    end
+end

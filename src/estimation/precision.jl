@@ -2,7 +2,7 @@
 # - MLE/MAP under ForwardDiff (and other non-Enzyme backends): the converted Float32 model and
 #   data are fitted with a Float32 iterate (PR #727), so duals and network buffers are Float32;
 #   the result is reported in Float64 against the caller's DataModel (`_float64_fit_result`).
-# - MLE/MAP under AutoEnzyme, and VEM/SAEM/MCEM: a Float32 twin of the model and the data rides
+# - MLE/MAP under AutoEnzyme, and Pooled/PooledMap/VEM/SAEM/MCEM: a Float32 twin of the model and the data rides
 #   in the likelihood cache (`_LLCache.twin`). The iterate, priors, penalties, random-effect
 #   state and linear algebra stay Float64; each likelihood evaluation casts θ and η to Float32
 #   (`_ll_twin`) and returns its value in the Float64 type, so sums run in Float64.
@@ -11,7 +11,9 @@ const _Float32Blocks = Union{
     RealNumber, RealVector, RealPSDMatrix, RealDiagonalMatrix, NNParameters,
     SoftTreeParameters, SplineParameters,
 }
-const _FLOAT32_METHODS = "MLE and MAP (models without random effects), VEM, SAEM and MCEM"
+const _FLOAT32_METHODS = "MLE and MAP (models without random effects), Pooled, PooledMap, VEM, SAEM, MCEM, SAEMMAP and MCEMMAP"
+# Fits by one optimizer run: gradient tolerance and Float64 polish apply.
+const _Float32Optimized = Union{MLE, MAP, Pooled, PooledMap}
 
 _f32(x::AbstractFloat) = Float32(x)
 _f32(x::AbstractArray{<:AbstractFloat}) = Float32.(x)
@@ -61,11 +63,15 @@ function _check_precision(dm::DataModel, method, precision)
     precision === Float32 ||
         throw(ArgumentError("precision must be Float64 (the default) or Float32; got $(repr(precision))."))
     supported = "precision = Float32 supports $(_FLOAT32_METHODS), for models without a @DifferentialEquation block"
-    method isa Union{MLE, MAP, VEM, SAEM, MCEM, SAEMMAP, MCEMMAP} ||
-        throw(ArgumentError("$(supported); got the method $(nameof(typeof(method))). Use the default precision = Float64."))
+    method isa Union{_Float32Optimized, VEM, SAEM, MCEM, SAEMMAP, MCEMMAP} ||
+        throw(ArgumentError("$(supported); got the method $(nameof(typeof(method))). The mode solves and log-determinants of the other methods (Laplace, FOCEI, GHQuadrature, ...) need Float64; use the default precision = Float64."))
     model = get_model(dm)
+    # finite-difference steps of a Float64 iterate are below the Float32 resolution of the twin
+    !(method isa Union{MLE, MAP}) && hasproperty(method, :adtype) &&
+        method.adtype isa Optimization.AutoFiniteDiff &&
+        throw(ArgumentError("precision = Float32 does not support adtype = AutoFiniteDiff() for $(nameof(typeof(method))); use ForwardDiff or Enzyme, or the default precision = Float64."))
     method isa Union{MLE, MAP} && !isempty(get_re_names(get_random(model))) &&
-        throw(ArgumentError("$(supported); this model has random effects, so use VEM, SAEM or MCEM, or the default precision = Float64."))
+        throw(ArgumentError("$(supported); this model has random effects, so use Pooled, VEM, SAEM or MCEM, or the default precision = Float64."))
     get_de(model) === nothing ||
         throw(ArgumentError("$(supported); this model has a @DifferentialEquation block. Use the default precision = Float64."))
     (dm.weights === nothing && dm.likelihood_weights === nothing) ||
@@ -182,7 +188,7 @@ function _float32_optim_kwargs(method)
     return merge((; g_abstol = Float64(sqrt(eps(Float32)))), kw)
 end
 
-_float32_method(m::Union{MLE, MAP}) = _with_fields(m, (; optim_kwargs = _float32_optim_kwargs(m)))
+_float32_method(m::_Float32Optimized) = _with_fields(m, (; optim_kwargs = _float32_optim_kwargs(m)))
 _float32_method(m) = m
 # Float32 iterate: the bounds too.
 _float32_iterate_method(m::Union{MLE, MAP}) = _with_fields(_float32_method(m), (; lb = _f32(m.lb), ub = _f32(m.ub)))
@@ -232,16 +238,19 @@ _f32_cell(x) = x
 _f32_cell(x::AbstractArray) = copyto!(similar(x, _f32_eltype(eltype(x))), x)
 _f32_eltype(T) = T === Float64 ? Float32 : T === Union{Missing, Float64} ? Union{Missing, Float32} : T
 
-# The Float32 phase, then (MLE/MAP, `float32_polish = true`) a Float64 fit from its estimate,
+# The Float32 phase, then (MLE/MAP/Pooled/PooledMap, `float32_polish = true`) a Float64 fit from its estimate,
 # only when the Float32 phase stopped on a zero step. EM-type fits get no polish: their Monte
 # Carlo noise is far above Float32 resolution.
 function _fit_model_float32(dm::DataModel, method, args...; float32_polish::Bool = true, store_data_model::Bool = true, kwargs...)
     dm32 = _float32_data_model(dm)
     _check_float32_likelihood(dm, dm32)
+    # a passed `rng` is copied so that the polish draws what the Float32 phase drew (flow plug-ins)
+    kw32 = method isa Union{Pooled, PooledMap} && haskey(kwargs, :rng) ?
+        merge(NamedTuple(kwargs), (; rng = copy(kwargs[:rng]))) : NamedTuple(kwargs)
     t32 = @elapsed res32 = _float32_iterate(method) ?
-        _fit_float32_iterate(dm, dm32, method, args...; store_data_model, kwargs...) :
-        fit_model(dm, _float32_method(method), args...; _float32_twin = dm32, store_data_model, kwargs...)
-    method isa Union{MLE, MAP} || return res32
+        _fit_float32_iterate(dm, dm32, method, args...; store_data_model, kw32...) :
+        fit_model(dm, _float32_method(method), args...; _float32_twin = dm32, store_data_model, kw32...)
+    method isa _Float32Optimized || return res32
     stall = _float32_zero_step(get_raw(res32))
     phase = (; iterations = get_iterations(get_result(res32)), time = t32, objective = get_objective(res32), zero_step = stall)
     if !(stall && float32_polish)
@@ -262,7 +271,7 @@ end
 function _with_float32_notes(res::FitResult, method, phase, polish)
     r = get_result(res)
     notes = merge(r.notes, (; float32_phase = phase, float64_polish = polish))
-    result = FrequentistResult(r.solution, r.objective, phase.iterations + polish.iterations, r.raw, notes)
+    result = _with_result(r; iterations = phase.iterations + polish.iterations, notes)
     return _with_fields(res, (; method, result))
 end
 
@@ -281,6 +290,15 @@ function _fit_float32_iterate(dm::DataModel, dm32::DataModel, method, args...; s
     return _float64_fit_result(res, dm, method, store_data_model)
 end
 
+# Keeps the result kind (`MAPResult`, `PooledResult`, ...), which `_with_fields` cannot rebuild.
+function _with_result(
+        r::StandardOptimizationResult{K}; objective = r.objective,
+        iterations = r.iterations, notes = r.notes
+    ) where {K}
+    vals = (r.solution, objective, iterations, r.raw, notes, r.eb_modes, r.eta_vec, r.strategies)
+    return StandardOptimizationResult{K, map(typeof, vals)...}(vals...)
+end
+
 # Estimates and objective in Float64, the caller's method and DataModel. The natural-scale
 # values come from the Float64 inverse transform of the upcast transformed vector.
 function _float64_fit_result(res::FitResult, dm::DataModel, method, store_data_model::Bool)
@@ -290,7 +308,7 @@ function _float64_fit_result(res::FitResult, dm::DataModel, method, store_data_m
     params = FitParameters(θt, get_inverse_transform(fe)(θt))
     summary = FitSummary(Float64(s.objective), s.converged, params, s.notes)
     r = res.result
-    result = FrequentistResult(r.solution, Float64(r.objective), r.iterations, r.raw, r.notes)
+    result = _with_result(r; objective = Float64(r.objective))
     return FitResult(
         method, result, summary, res.diagnostics, store_data_model ? dm : nothing,
         res.fit_args, merge(map(_f64, res.fit_kwargs), (; store_data_model))

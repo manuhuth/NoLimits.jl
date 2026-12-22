@@ -86,6 +86,12 @@
   `false` a warning is raised instead). `get_notes` records `float32_phase` and
   `float64_polish = (; ran, reason, iterations, time)`. `Laplace`, `FOCEI`, `GHQuadrature`
   and `MCMC` still raise an `ArgumentError`.
+- `precision = Float32` also supports `Pooled` and `PooledMap`: the optimization evaluates the
+  log-likelihood on the Float32 copy, the parameters, plug-in values, priors and freezing
+  decisions stay Float64, and the Float64 polish applies as for `MLE`. `Laplace`, `FOCEI` and
+  `GHQuadrature` stay in Float64 by design, since their mode solves and log-determinants need
+  it. Outside `MLE`/`MAP`, `adtype = AutoFiniteDiff()` with `precision = Float32` now raises an
+  `ArgumentError` (#412).
 - ODE solves use `abstol = 1e-8` and `reltol = 1e-6` when neither the model
   (`set_solver_config(model; kwargs)`) nor `ode_kwargs` sets them, instead of the
   OrdinaryDiffEq defaults `abstol = 1e-6`, `reltol = 1e-3`. Estimates, objectives and

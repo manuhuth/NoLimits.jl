@@ -194,6 +194,20 @@ dm_map  = DataModel(model_map, df; primary_id=:ID, time_col=:t)
 res_map = fit_model(dm_map, NoLimits.PooledMap())
 ```
 
+## Float32 precision
+
+`fit_model(dm, NoLimits.Pooled(); precision=Float32)` (also `PooledMap`) evaluates the data
+log-likelihood of the optimization in Float32, while the parameters, the plug-in values, the
+priors and the freezing decisions stay Float64. As for `MLE`, a fit that stops on a zero step
+at Float32 resolution is continued in Float64 (`float32_polish = true`); see
+[Float32 precision](mle.md#Float32-precision) for the scope.
+
+For a network with many weights use `adtype = AutoEnzyme()`. With 33,537 weights and 24
+observations one Enzyme gradient of the pooled likelihood took 0.64 ms and allocated 5.6 MB in
+Float64, and 0.40 ms and 3.3 MB in Float32. A ForwardDiff gradient took 6.1 s (5.6 GB) in Float64
+and 9.3 s (7.7 GB) in Float32, because the Float64 duals of all weights are cast on every
+evaluation.
+
 ## Use as a Warm Start
 
 Because it is cheap, a quick pooled pre-fit is an effective way to initialize a full

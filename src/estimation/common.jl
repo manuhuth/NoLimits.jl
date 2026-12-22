@@ -4374,21 +4374,22 @@ Fit a model to data using the specified estimation method.
     too, which halves the memory of the gradient. Priors must convert to Float32 (univariate
     families, vectors or products of them, `MvNormal`). [`get_raw`](@ref) keeps the Float32
     optimizer state, or the Float64 state of the polish when it ran.
-  - `MLE` and `MAP` under `AutoEnzyme()`, and `VEM`, `SAEM` and `MCEM`: each likelihood
-    evaluation runs in Float32 on a converted copy of the model and the data, while the
+  - `MLE` and `MAP` under `AutoEnzyme()`, and `Pooled`, `PooledMap`, `VEM`, `SAEM`, `MCEM`,
+    `SAEMMAP` and `MCEMMAP`: each likelihood evaluation runs in Float32 on a converted copy of the model and the data, while the
     optimizer iterate, the sum over individuals, priors, penalties, random-effect
     distributions and state, and all linear algebra stay Float64.
   In both cases the result reports parameters and objective in Float64 against `dm`, so
   summaries, UQ and plotting run in Float64. Not supported: `Laplace`, `FOCEI`,
-  `GHQuadrature`, `MCMC` and other methods, a `@DifferentialEquation` block, `DataModel`
+  `GHQuadrature` (their mode solves and log-determinants need Float64), `MCMC` and other
+  methods, `pooled_init`, `MiniBatch`, `adtype = AutoFiniteDiff()` outside `MLE`/`MAP`, a `@DifferentialEquation` block, `DataModel`
   weights, dynamic covariates, and parameter blocks other than `RealNumber`, `RealVector`,
   `RealPSDMatrix`, `RealDiagonalMatrix`, `NNParameters` (also `FFNNParameters`),
   `SoftTreeParameters` and `SplineParameters`; these raise an `ArgumentError`. A Float64
   constant in `@formulas` (e.g. `Normal(μ, 0.1)`) would promote the likelihood and is
-  rejected when the fit starts; write it as `0.1f0`. For `MLE`/`MAP` the default Optim.jl
+  rejected when the fit starts; write it as `0.1f0`. For `MLE`/`MAP`/`Pooled`/`PooledMap` the default Optim.jl
   gradient tolerance of the Float32 phase becomes `sqrt(eps(Float32))` unless `optim_kwargs`
   sets `g_abstol`.
-- `float32_polish = true`: `MLE`/`MAP` with `precision = Float32` only. Below the Float32
+- `float32_polish = true`: `MLE`/`MAP`/`Pooled`/`PooledMap` with `precision = Float32` only. Below the Float32
   resolution of the objective the line search finds no decrease and L-BFGS stops on a zero
   step (no change in the parameters or the objective) with the gradient not converged. Only
   then, with `true`, the fit continues in Float64 from the Float32 estimate; a Float32 phase
