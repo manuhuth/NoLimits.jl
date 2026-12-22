@@ -22,6 +22,35 @@ EnzymeRules.reverse(
     config, ::EnzymeCore.Const{typeof(NoLimits._nl_reverse_probe)}, ::Type{<:EnzymeCore.Const}, tape
 ) = ()
 
+# Enzyme's own reverse rule for `vcat`/`hcat` of scalars of mixed types returns a zero
+# cotangent for `Dual` entries and fails on `Float64(::Dual)` for the others (#709). The
+# adjoint of `convert(Dual, x)` is the value part.
+_dual_cotangent(::Type{T}, r::T) where {T <: NoLimits.ForwardDiff.Dual} = r
+_dual_cotangent(::Type{T}, r::T) where {T <: AbstractFloat} = r
+_dual_cotangent(::Type{T}, r::AbstractFloat) where {T <: AbstractFloat} = T(r)
+_dual_cotangent(::Type{T}, r::NoLimits.ForwardDiff.Dual) where {T <: Union{AbstractFloat, NoLimits.ForwardDiff.Dual}} =
+    _dual_cotangent(T, NoLimits.ForwardDiff.value(r))
+_dual_cotangent(::Type{T}, r) where {T} = zero(T)
+
+function EnzymeRules.reverse(
+        config::EnzymeRules.RevConfig, ::EnzymeCore.Const{typeof(Base.hvcat_fill!)}, ::Type{RT}, _,
+        out::EnzymeCore.Annotation{AT}, inp::EnzymeCore.Active{BT}
+    ) where {RT, AT <: Array{<:NoLimits.ForwardDiff.Dual}, BT <: Tuple}
+    function pull(da)
+        # runtime activity: a constant array has itself as shadow
+        da === out.val && return map(zero, inp.val)
+        nc = size(da, 2)
+        return ntuple(Val(fieldcount(BT))) do k
+            i, j = fldmod1(k, nc)
+            r = da[i, j]
+            da[i, j] = zero(r)
+            _dual_cotangent(fieldtype(BT, k), r)
+        end
+    end
+    out isa EnzymeCore.Const && return (nothing, map(zero, inp.val))
+    return (nothing, EnzymeRules.width(config) == 1 ? pull(out.dval) : map(pull, out.dval))
+end
+
 # Bare or plain-Reverse AutoEnzyme fails with EnzymeRuntimeActivityError on NoLimits
 # objectives; other modes and explicit annotations are kept (#432).
 function NoLimits._normalize_enzyme_adtype(

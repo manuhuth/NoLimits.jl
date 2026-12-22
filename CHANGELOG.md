@@ -259,6 +259,11 @@
   mode again could reach on ODE models, and a batch whose replacements took part in two raises
   keeps its mode for the rest of the fit. The once-per-session warning about stale values is
   gone. Fits without `warm_starts` are unchanged.
+- `Laplace` with `adtype = AutoEnzyme()` failed with a `MethodError`, or gave a wrong
+  gradient without a warning, when `@formulas` concatenates a scalar random effect with
+  numbers of another type, for example `NN(vcat(η, t), ζ)` or `NN(vcat(η + a, 1), ζ)`.
+  Enzyme's reverse rule for such a `vcat` or `hcat` does not handle dual numbers; the Enzyme
+  extension now has one that does (#709).
 - `Laplace` and `FOCEI` with `adtype = AutoEnzyme()` gave wrong gradients, without a
   warning, for batches with 3 or more random-effect coordinates (a vector random effect, or
   random effects on two grouping levels): the reverse pass paired the Hessian weights with

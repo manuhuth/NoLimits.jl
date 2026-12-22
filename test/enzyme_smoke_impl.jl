@@ -1021,11 +1021,34 @@ end
             y ~ MvNormal(NN709v(vcat(z, t), ζ), σ^2 * I)
         end
     end
+    # `vcat` of a random effect (dual) with a Float64 covariate and an Int: Enzyme's own rule
+    # threw for the first and dropped the gradient for the second
+    decc = Lux.Chain(Lux.WrappedFunction(_nl709_count), Lux.Dense(2, 256, tanh), Lux.Dense(256, 1))
+    mc = @Model begin
+        @fixedEffects begin
+            a = RealNumber(0.3)
+            ω = RealNumber(0.5; scale = :log)
+            σ = RealNumber(0.5; scale = :log)
+            ζ = NNParameters(decc; function_name = :NN709c, seed = 1, calculate_se = false)
+        end
+        @covariates begin
+            t = Covariate()
+            x1 = Covariate()
+        end
+        @randomEffects begin
+            η = RandomEffect(Normal(0.0, ω); column = :ID)
+        end
+        @formulas begin
+            y ~ Normal(NN709c(vcat(η + a, x1), ζ)[1] + NN709c(vcat(η + a, 1), ζ)[1], σ)
+        end
+    end
     # Enzyme's default aliasing: all of θ in reverse mode, network calls do not grow with
     # the number of weights
     Enzyme.API.strictAliasing!(true)
     try
-        for (name, mm, dd, k) in ((:m3, m3, dfr, 1), (:m4, m4, dfr, 3), (:m8, m8, df8, 2))
+        for (name, mm, dd, k) in (
+                (:m3, m3, dfr, 1), (:m4, m4, dfr, 3), (:m8, m8, df8, 2), (:mc, mc, dfr, 1),
+            )
             dmm = DataModel(mm, dd; primary_id = :ID, time_col = :t)
             θm = get_params(dmm; scale = :untransformed)
             v0, g0 = NoLimits.objective_and_gradient(NoLimits.Laplace(; adtype = fd), dmm, θm)
