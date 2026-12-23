@@ -4126,13 +4126,14 @@ function _laplace_grad_term(
     return grad_batch(nothing)
 end
 
-# Enzyme failures per DataModel type, backend and pass (`full`: all of θ), kept for the
-# session so that a failed compile (several seconds) is not retried on every gradient call.
-const _REV_FAILED = Set{Tuple{DataType, DataType, Bool}}()
+# Enzyme failures per DataModel type, backend and pass (`full`: all of θ; `:split`: see
+# `_xsplit_try`), kept for the session so that a failed compile (several seconds) is not
+# retried on every gradient call.
+const _REV_FAILED = Set{Tuple{DataType, DataType, Union{Bool, Symbol}}}()
 const _REV_FAILED_LOCK = ReentrantLock()
 _rev_key(dm, ad, full) = (typeof(dm), typeof(ad), full)
-_rev_failed(dm, ad, full::Bool) = lock(() -> _rev_key(dm, ad, full) in _REV_FAILED, _REV_FAILED_LOCK)
-_rev_failed!(dm, ad, full::Bool) = lock(() -> push!(_REV_FAILED, _rev_key(dm, ad, full)), _REV_FAILED_LOCK)
+_rev_failed(dm, ad, full) = lock(() -> _rev_key(dm, ad, full) in _REV_FAILED, _REV_FAILED_LOCK)
+_rev_failed!(dm, ad, full) = lock(() -> push!(_REV_FAILED, _rev_key(dm, ad, full)), _REV_FAILED_LOCK)
 
 _is_enzyme_error(e) = startswith(string(parentmodule(typeof(e))), "Enzyme")
 

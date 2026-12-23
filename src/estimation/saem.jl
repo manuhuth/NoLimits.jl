@@ -308,7 +308,7 @@ end
 # The numeric M-step's OptimizationFunction: the value-and-gradient form above for
 # ForwardDiff with a single-chunk gradient (n <= 12, ForwardDiff's default chunk limit),
 # else the plain objective differentiated by `adtype`.
-function _saem_mstep_optf(obj::F, adtype, n::Int; hess_prototype = nothing) where {F}
+function _saem_mstep_optf(obj::F, adtype, n::Int; hess_prototype = nothing, split = nothing) where {F}
     if adtype isa Optimization.AutoForwardDiff && 1 <= n <= 12
         fgc = _SAEMFGCache(n)
         # Erased wrappers (#408): `obj` captures the DataModel. The dual pass inside
@@ -320,7 +320,7 @@ function _saem_mstep_optf(obj::F, adtype, n::Int; hess_prototype = nothing) wher
             hess_prototype
         )
     end
-    return _mstep_plain_optf(obj, adtype; hess_prototype)
+    return _mstep_plain_optf(obj, adtype; hess_prototype, split)
 end
 
 # Float64 return asserted for backends that differentiate the Float64 primal call (Enzyme
@@ -331,11 +331,18 @@ end
 (o::_MStepTypedObjective)(z::AbstractVector{Float64}, p) = o.f(z, p)::Float64
 (o::_MStepTypedObjective)(z, p) = o.f(z, p)
 
-_mstep_plain_optf(obj, adtype::Optimization.AutoForwardDiff; hess_prototype = nothing) =
+_mstep_plain_optf(obj, adtype::Optimization.AutoForwardDiff; hess_prototype = nothing, split = nothing) =
     OptimizationFunction(obj, adtype; hess_prototype)
-function _mstep_plain_optf(obj, adtype; hess_prototype = nothing)
+function _mstep_plain_optf(obj, adtype; hess_prototype = nothing, split = nothing)
     _require_enzyme_backend(adtype)
-    return OptimizationFunction(_MStepTypedObjective(obj), adtype; hess_prototype)
+    return _xsplit_optf(_MStepTypedObjective(obj), adtype, split; hess_prototype)
+end
+
+# Network split (#406) of an M-step objective with natural-scale parameters `θu_of(z)`.
+function _mstep_split(θu_of, dm::DataModel, batch_infos, const_cache, ll_cache, adtype, n::Int)
+    adtype isa Optimization.AutoEnzyme || return nothing
+    inds = Int[i for info in batch_infos if get_n_b(info) > 0 for i in get_inds(info)]
+    return _xsplit_setup(θu_of, dm, ll_cache, Returns(inds), adtype, n; const_cache)
 end
 
 # The M-step objectives cache their last Float64 value. Only safe where a Float64 call is
@@ -374,6 +381,18 @@ struct _SAEMQ1Objective{FZ, IT, TC, AX, D, CC, LC, BC, SS, QC, AS, SE, QF, ST, P
     cache_on::Bool
 end
 
+function _saem_q1_θu(o::_SAEMQ1Objective, θt_free_loc)
+    θt_full = ComponentArray(eltype(θt_free_loc).(o.θ_const_t), o.axs_full)
+    for name in o.free_names
+        setproperty!(θt_full, name, getproperty(θt_free_loc, name))
+    end
+    return o.inv_transform(θt_full)
+end
+struct _SAEMQ1Theta{O}
+    o::O
+end
+(t::_SAEMQ1Theta)(z) = _saem_q1_θu(t.o, t.o.θt_from_z(z))
+
 function (o::_SAEMQ1Objective)(z, p)
     any(isnan, z) && return eltype(z)(Inf)
     θt_free_loc = o.θt_from_z(z)
@@ -384,23 +403,22 @@ function (o::_SAEMQ1Objective)(z, p)
         _maxabsdiff(θt_vec, cached_θ) == 0.0 && return o.obj_cache.obj[]
     end
     T = eltype(θt_free_loc)
-    θt_full = ComponentArray(T.(o.θ_const_t), o.axs_full)
-    for name in o.free_names
-        setproperty!(θt_full, name, getproperty(θt_free_loc, name))
-    end
-    θu = o.inv_transform(θt_full)
+    θu = _saem_q1_θu(o, θt_free_loc)
+    tab = _split_tab(p)
+    θq = _xreduce(θu, tab)
     dm = o.dm
     Q = if o.q_from_stats !== nothing
         o.q_from_stats(o.s, θu, dm)
     elseif o.sa_on_params
         _saem_Q_current(
-            dm, o.batch_infos, θu, o.const_cache, o.ll_cache, o.b_chains, o.n_chains;
-            serialization = o.serialization, anneal_sds = o.anneal_sds
+            dm, o.batch_infos, θq, o.const_cache, o.ll_cache, o.b_chains, o.n_chains;
+            serialization = o.serialization, anneal_sds = o.anneal_sds, stab = tab
         )
     else
         _saem_Q(
-            dm, o.batch_infos, θu, o.const_cache, o.ll_cache, o.store;
-            serialization = o.serialization, q_cache = o.q_cache, anneal_sds = o.anneal_sds
+            dm, o.batch_infos, θq, o.const_cache, o.ll_cache, o.store;
+            serialization = o.serialization, q_cache = o.q_cache, anneal_sds = o.anneal_sds,
+            stab = tab
         )
     end
     !isfinite(Q) && return T(Inf)
@@ -5359,7 +5377,7 @@ function _saem_Q_core(
         store::_SAEMSampleStore;
         serialization::SciMLBase.EnsembleAlgorithm = EnsembleThreads(),
         q_cache::Union{Nothing, _SAEMQCache} = nothing,
-        anneal_sds::NamedTuple = NamedTuple()
+        anneal_sds::NamedTuple = NamedTuple(), stab = nothing
     ) where {F}
     total = zero(eltype(θ))
     store.len == 0 && return total
@@ -5382,10 +5400,10 @@ function _saem_Q_core(
         !isfinite(logf) && return Tθ(Inf)
         const_total += _batch_weight(dm, get_inds(info)) * logf
     end
-    # RE-free model-function values of all sampled batches, stacked (#406)
-    tab = _batches_refree_table(
-        dm, batch_infos, θ, ll_cache_c, findall(info -> get_n_b(info) > 0, batch_infos)
-    )
+    # RE-free model-function values of all sampled batches, stacked (#406; `stab`: of a split pass)
+    tab = stab !== nothing ? stab : _batches_refree_table(
+            dm, batch_infos, θ, ll_cache_c, findall(info -> get_n_b(info) > 0, batch_infos)
+        )
     if serialization isa SciMLBase.EnsembleThreads
         nthreads = Threads.maxthreadid()
         caches = _saem_thread_caches(dm, ll_cache, nthreads)
@@ -5441,12 +5459,12 @@ function _saem_Q(
         store::_SAEMSampleStore;
         serialization::SciMLBase.EnsembleAlgorithm = EnsembleThreads(),
         q_cache::Union{Nothing, _SAEMQCache} = nothing,
-        anneal_sds::NamedTuple = NamedTuple()
+        anneal_sds::NamedTuple = NamedTuple(), stab = nothing
     )
     return _saem_Q_core(
         _laplace_logf_batch, dm, batch_infos, θ, const_cache,
         ll_cache, store; serialization = serialization, q_cache = q_cache,
-        anneal_sds = anneal_sds
+        anneal_sds = anneal_sds, stab = stab
     )
 end
 
@@ -5505,7 +5523,7 @@ end
 function _saem_Q_current_batch(
         logf_fn::F, dm::DataModel, info::I, θ::ComponentArray,
         const_cache::REConstantsCache, cache::C, b_bi::B, n_chains::Int, wb, inv_nc,
-        anneal_sds::NamedTuple, ::Type{T}
+        anneal_sds::NamedTuple, ::Type{T}, stab = nothing
     ) where {F, I, C, B, T}
     if get_n_b(info) == 0
         # Chain-independent contribution: evaluate once at full weight.
@@ -5514,10 +5532,11 @@ function _saem_Q_current_batch(
         return (convert(T, wb * logf), true)
     end
     acc = zero(T)
+    tctx = stab === nothing ? nothing : _safe_theta_ctx(dm, info, θ, cache; tab = stab)
     for c in 1:n_chains
         logf = logf_fn(
             dm, info, θ, b_bi[c], const_cache, cache;
-            anneal_sds = anneal_sds
+            anneal_sds = anneal_sds, tctx = tctx
         )
         isfinite(logf) || return (acc, false)
         acc += wb * (inv_nc * logf)
@@ -5534,7 +5553,7 @@ function _saem_Q_current_core(
         b_chains::AbstractVector,
         n_chains::Int;
         serialization::SciMLBase.EnsembleAlgorithm = EnsembleThreads(),
-        anneal_sds::NamedTuple = NamedTuple()
+        anneal_sds::NamedTuple = NamedTuple(), stab = nothing
     ) where {F}
     Tθ = eltype(θ)
     inv_nc = one(Tθ) / n_chains
@@ -5550,7 +5569,7 @@ function _saem_Q_current_core(
             iszero(wb) && continue
             part::Tθ, ok::Bool = _saem_Q_current_batch(
                 logf_fn, dm, info, θ, const_cache, cache, b_chains[bi], n_chains, wb,
-                inv_nc, anneal_sds, Tθ
+                inv_nc, anneal_sds, Tθ, stab
             )
             ok || return Tθ(Inf)
             total += part
@@ -5590,12 +5609,12 @@ function _saem_Q_current(
         b_chains::AbstractVector,
         n_chains::Int;
         serialization::SciMLBase.EnsembleAlgorithm = EnsembleThreads(),
-        anneal_sds::NamedTuple = NamedTuple()
+        anneal_sds::NamedTuple = NamedTuple(), stab = nothing
     )
     return _saem_Q_current_core(
         _laplace_logf_batch, dm, batch_infos, θ,
         const_cache, ll_cache, b_chains, n_chains;
-        serialization = serialization, anneal_sds = anneal_sds
+        serialization = serialization, anneal_sds = anneal_sds, stab = stab
     )
 end
 
@@ -5609,11 +5628,11 @@ function _saem_Q2(
         ll_cache,
         store::_SAEMSampleStore;
         serialization::SciMLBase.EnsembleAlgorithm = EnsembleThreads(),
-        anneal_sds::NamedTuple = NamedTuple()
+        anneal_sds::NamedTuple = NamedTuple(), stab = nothing
     )
     return _saem_Q_core(
         _re_logpdf_batch, dm, batch_infos, θ, const_cache,
-        ll_cache, store; serialization = serialization, anneal_sds = anneal_sds
+        ll_cache, store; serialization = serialization, anneal_sds = anneal_sds, stab = stab
     )
 end
 
@@ -5628,12 +5647,12 @@ function _saem_Q2_current(
         b_chains::AbstractVector,
         n_chains::Int;
         serialization::SciMLBase.EnsembleAlgorithm = EnsembleThreads(),
-        anneal_sds::NamedTuple = NamedTuple()
+        anneal_sds::NamedTuple = NamedTuple(), stab = nothing
     )
     return _saem_Q_current_core(
         _re_logpdf_batch, dm, batch_infos, θ,
         const_cache, ll_cache, b_chains, n_chains;
-        serialization = serialization, anneal_sds = anneal_sds
+        serialization = serialization, anneal_sds = anneal_sds, stab = stab
     )
 end
 
@@ -6788,26 +6807,31 @@ function _fit_model(
                     _, _, _q2_from_z, _z_from_q2 = _precondition_maps(
                         get_model(dm), q2_free_now, θt_q2, axs_q2, _precondition_on(method)
                     )
-                    function obj_q2(z, p)
-                        any(isnan, z) && return eltype(z)(Inf)
+                    function θu_q2_of(z)
                         ψt_ca = _q2_from_z(z)
-                        T = eltype(ψt_ca)
-                        θt_full_q2 = ComponentArray(T.(collect(θt_full_q2_base)), axs_full_q2)
+                        θt_full_q2 = ComponentArray(eltype(ψt_ca).(collect(θt_full_q2_base)), axs_full_q2)
                         for name in q2_free_now
                             setproperty!(θt_full_q2, name, getproperty(ψt_ca, name))
                         end
-                        θu_q2 = inv_transform(θt_full_q2)
+                        return inv_transform(θt_full_q2)
+                    end
+                    function obj_q2(z, p)
+                        any(isnan, z) && return eltype(z)(Inf)
+                        θu_q2 = θu_q2_of(z)
+                        T = eltype(θu_q2)
+                        tab = _split_tab(p)
+                        θq = _xreduce(θu_q2, tab)
                         Q2val = if method.saem.mstep_sa_on_params
                             _saem_Q2_current(
-                                dm, batch_infos, θu_q2, const_cache, ll_cache,
+                                dm, batch_infos, θq, const_cache, ll_cache,
                                 b_chains, effective_n_chains; serialization = mstep_serialization,
-                                anneal_sds = anneal_sds
+                                anneal_sds = anneal_sds, stab = tab
                             )
                         else
                             _saem_Q2(
-                                dm, batch_infos, θu_q2, const_cache, ll_cache,
+                                dm, batch_infos, θq, const_cache, ll_cache,
                                 sample_store; serialization = mstep_serialization,
-                                anneal_sds = anneal_sds
+                                anneal_sds = anneal_sds, stab = tab
                             )
                         end
                         isfinite(Q2val) || return T(Inf)
@@ -6820,7 +6844,10 @@ function _fit_model(
                         prior_support = prior_term !== nothing
                     )
                     optf_q2 = _mstep_plain_optf(
-                        obj_q2, method.adtype; hess_prototype = _hess_prototype(method.optimizer)
+                        obj_q2, method.adtype; hess_prototype = _hess_prototype(method.optimizer),
+                        split = _mstep_split(
+                            θu_q2_of, dm, batch_infos, const_cache, ll_cache, method.adtype, length(θt_q2)
+                        )
                     )
                     z0_q2 = _z_from_q2(θ0_q2)
                     prob_q2 = use_bounds_q2 ?
@@ -6921,7 +6948,11 @@ function _fit_model(
 
                 optf = _saem_mstep_optf(
                     obj_only, method.adtype, length(θt_free);
-                    hess_prototype = _hess_prototype(method.optimizer)
+                    hess_prototype = _hess_prototype(method.optimizer),
+                    split = obj_only.q_from_stats !== nothing ? nothing : _mstep_split(
+                            _SAEMQ1Theta(obj_only), dm, batch_infos, const_cache, ll_cache,
+                            method.adtype, length(θt_free)
+                        )
                 )
                 lb, ub, use_bounds, θ0_init = _resolve_optim_bounds(
                     fe, free_names_iter, collect(θt_free), method.optimizer,

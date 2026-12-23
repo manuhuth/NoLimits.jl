@@ -153,7 +153,7 @@
   samples, in `Laplace`, `FOCEI`, `GHQuadrature`, `SAEM`, `MCEM`, `VEM`, `MLE`, `MAP` and
   `Pooled`. Sites whose values are not numeric (for example a flow returning a
   distribution) keep the per-individual evaluation, and `MLE`/`MAP` with an `adtype` other
-  than ForwardDiff or FiniteDiff evaluate without the stacked values. The forward-mode
+  than ForwardDiff, FiniteDiff or AutoEnzyme evaluate without the stacked values. The forward-mode
   `Laplace` and `FOCEI` gradients differentiate each batch in the stacked network outputs
   instead of the network weights and map the output derivatives to the weights with one
   gradient of the stacked call. This applies to weights read in `@formulas` only through
@@ -161,6 +161,14 @@
   `FOCEI` with interaction, and batches with at least 10 weights per network output;
   otherwise the gradient is computed as before. The gradients agree with the unsplit ones
   to 1e-10 relative or better in the tests.
+- With `adtype = AutoEnzyme()`, the reverse-mode gradients of `MLE`, `MAP`, `Pooled`, `VEM`
+  and the numeric M-steps of `SAEM` and `MCEM` use the calls stacked across individuals as
+  well (#406): one reverse pass differentiates the objective in the fixed effects and the
+  stacked network outputs, a second one the stacked calls alone. With 100 individuals and a
+  network of 24,641 weights one gradient took a third to a fifth of the time (single thread,
+  one measurement on a busy machine). It applies to models without differential equations from
+  16 free fixed-effect parameters on (`VEM`: more than 50), in `Float64`, when no input of such a call depends on a fixed effect; otherwise, and if Enzyme
+  fails on it, the gradient is computed as before.
 - `Laplace` and `FOCEI` use `adtype`: with `using Enzyme`, `adtype = Optimization.AutoEnzyme()`
   takes the fixed-effect derivatives of the analytic outer gradient in reverse mode (#709).
   The gradient formula is unchanged; its Jacobians with respect to the fixed effects are

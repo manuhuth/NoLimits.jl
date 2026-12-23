@@ -162,7 +162,8 @@ function _fit_no_re(
     )
     _require_no_random_effects(dm)
     serialization = _ad_serialization(method.adtype, serialization)
-    # the stacked table (#406) is type-unstable bookkeeping that Enzyme cannot analyse
+    # the stacked table (#406) is type-unstable bookkeeping that Enzyme cannot analyse; it is
+    # differentiated outside Enzyme (`_xsplit_fg!`)
     xtab = nameof(typeof(method.adtype)) in (:AutoForwardDiff, :AutoFiniteDiff)
 
     fe = get_fixed(get_model(dm))
@@ -206,12 +207,12 @@ function _fit_no_re(
         ll = if st === nothing
             _loglikelihood_indices(
                 dm, θu, ComponentArray(), Base.OneTo(length(get_individuals(dm)));
-                cache = cache, serialization = serialization, xtab = xtab
+                cache = cache, serialization = serialization, xtab = xtab, stab = _split_tab(p)
             )
         else
             st.scale * _loglikelihood_indices(
                 dm, θu, ComponentArray(), st.selected;
-                cache = cache, serialization = serialization, xtab = xtab
+                cache = cache, serialization = serialization, xtab = xtab, stab = _split_tab(p)
             )
         end
         ll == -Inf && return infT
@@ -219,7 +220,13 @@ function _fit_no_re(
     end
 
     _require_enzyme_backend(method.adtype)
-    optf = OptimizationFunction(obj, method.adtype; hess_prototype = _hess_prototype(method.optimizer))
+    θu_of(z) = inv_transform(_merge_free_into_full(θ_const_t_vec, free_idx, θ0_pc, s_pc, z, axs_full))
+    split_inds() = (st = _minibatch_current!(mb_ref[]); st === nothing ? eachindex(get_individuals(dm)) : st.selected)
+    optf = _xsplit_optf(
+        obj, method.adtype,
+        _xsplit_setup(θu_of, dm, cache, split_inds, method.adtype, length(θ0_free_t));
+        hess_prototype = _hess_prototype(method.optimizer)
+    )
     lb, ub, use_bounds, θ0_init = _resolve_optim_bounds(
         fe, free_names, θ0_free_t, method.optimizer, method.lb, method.ub, constants;
         ignore_model_bounds = method.ignore_model_bounds, method_label = string(nameof(typeof(method))),

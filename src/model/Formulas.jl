@@ -665,6 +665,7 @@ const _ROWBATCH_SCOPE_HEADS = (
     :do, :function, :macrocall, :quote, :$, :local, :global,
 )
 
+_expr_count(ex, s) = ex === s ? 1 : ex isa Expr ? sum(a -> _expr_count(a, s), ex.args; init = 0) : 0
 _is_mf_call(ex) = ex isa Expr && ex.head == :call && ex.args[1] isa Expr &&
     ex.args[1].head == :. && ex.args[1].args[1] === :model_funs
 _has_mf_call(ex) = ex isa Expr && (_is_mf_call(ex) || any(_has_mf_call, ex.args))
@@ -772,8 +773,7 @@ function _formulas_rowbatch!(det_exprs, obs_exprs, det_names, binds, bind_names,
             end
         )
     end
-    nocc(ex, s) = ex === s ? 1 : ex isa Expr ? sum(a -> nocc(a, s), ex.args; init = 0) : 0
-    wcover = Symbol[s for (s, n) in whits if n == sum(ex -> nocc(ex, s), orig_all; init = 0)]
+    wcover = Symbol[s for (s, n) in whits if n == sum(ex -> _expr_count(ex, s), orig_all; init = 0)]
     return (rowx, static, refree, refreex, wcover)
 end
 

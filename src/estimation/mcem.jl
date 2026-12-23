@@ -1522,7 +1522,7 @@ function _mcem_Q_core(
         samples_by_batch::AbstractVector{<:AbstractMatrix},
         weights_by_batch::Union{Nothing, AbstractVector{<:AbstractVector}} = nothing;
         serialization::SciMLBase.EnsembleAlgorithm = EnsembleThreads(),
-        q_cache::Union{Nothing, _MCEMQCache} = nothing
+        q_cache::Union{Nothing, _MCEMQCache} = nothing, stab = nothing
     ) where {F}
     Tθ = eltype(θ)
     total = zero(Tθ)
@@ -1539,10 +1539,10 @@ function _mcem_Q_core(
     for (bi, info) in enumerate(batch_infos)
         get_n_b(info) > 0 && size(samples_by_batch[bi], 2) == 0 && return Tθ(Inf)
     end
-    # RE-free model-function values of all sampled batches, stacked (#406)
-    tab = _batches_refree_table(
-        dm, batch_infos, θ, ll_cache_c, findall(info -> get_n_b(info) > 0, batch_infos)
-    )
+    # RE-free model-function values of all sampled batches, stacked (#406; `stab`: of a split pass)
+    tab = stab !== nothing ? stab : _batches_refree_table(
+            dm, batch_infos, θ, ll_cache_c, findall(info -> get_n_b(info) > 0, batch_infos)
+        )
     if serialization isa SciMLBase.EnsembleThreads
         nthreads = Threads.maxthreadid()
         caches = _mcem_thread_caches(dm, ll_cache, nthreads)
@@ -1623,12 +1623,12 @@ function _mcem_Q_array(
         samples_by_batch::AbstractVector{<:AbstractMatrix},
         weights_by_batch::Union{Nothing, AbstractVector{<:AbstractVector}} = nothing;
         serialization::SciMLBase.EnsembleAlgorithm = EnsembleThreads(),
-        q_cache::Union{Nothing, _MCEMQCache} = nothing
+        q_cache::Union{Nothing, _MCEMQCache} = nothing, stab = nothing
     )
     return _mcem_Q_core(
         _laplace_logf_batch, dm, batch_infos, θ, const_cache,
         ll_cache, samples_by_batch, weights_by_batch;
-        serialization = serialization, q_cache = q_cache
+        serialization = serialization, q_cache = q_cache, stab = stab
     )
 end
 
@@ -1641,11 +1641,11 @@ function _mcem_Q(
         samples_by_batch::AbstractVector{<:AbstractMatrix},
         weights_by_batch::Union{Nothing, AbstractVector{<:AbstractVector}} = nothing;
         serialization::SciMLBase.EnsembleAlgorithm = EnsembleThreads(),
-        q_cache::Union{Nothing, _MCEMQCache} = nothing
+        q_cache::Union{Nothing, _MCEMQCache} = nothing, stab = nothing
     )
     return _mcem_Q_array(
         dm, batch_infos, θ, const_cache, ll_cache, samples_by_batch,
-        weights_by_batch; serialization = serialization, q_cache = q_cache
+        weights_by_batch; serialization = serialization, q_cache = q_cache, stab = stab
     )
 end
 
@@ -1659,12 +1659,12 @@ function _mcem_Q2(
         ll_cache,
         samples_by_batch::AbstractVector{<:AbstractMatrix},
         weights_by_batch::Union{Nothing, AbstractVector{<:AbstractVector}} = nothing;
-        serialization::SciMLBase.EnsembleAlgorithm = EnsembleThreads()
+        serialization::SciMLBase.EnsembleAlgorithm = EnsembleThreads(), stab = nothing
     )
     return _mcem_Q_core(
         _re_logpdf_batch, dm, batch_infos, θ, const_cache,
         ll_cache, samples_by_batch, weights_by_batch;
-        serialization = serialization
+        serialization = serialization, stab = stab
     )
 end
 
@@ -2142,19 +2142,23 @@ function _fit_model(
                 # Single-assignment alias: `θt_full_curr` is reassigned per iteration, so
                 # capturing it directly boxes it (untyped for Enzyme).
                 θt_full_q2_base = θt_full_curr
-                function obj_q2(z, p)
-                    any(isnan, z) && return eltype(z)(Inf)
+                function θu_q2_of(z)
                     ψt_ca = _q2_from_z(z)
-                    T = eltype(ψt_ca)
-                    θt_full_q2 = ComponentArray(T.(collect(θt_full_q2_base)), axs_full)
+                    θt_full_q2 = ComponentArray(eltype(ψt_ca).(collect(θt_full_q2_base)), axs_full)
                     for name in q2_free_now
                         setproperty!(θt_full_q2, name, getproperty(ψt_ca, name))
                     end
-                    θu_q2 = inv_transform(θt_full_q2)
+                    return inv_transform(θt_full_q2)
+                end
+                function obj_q2(z, p)
+                    any(isnan, z) && return eltype(z)(Inf)
+                    θu_q2 = θu_q2_of(z)
+                    T = eltype(θu_q2)
+                    tab = _split_tab(p)
                     Q2val = _mcem_Q2(
-                        dm, batch_infos, θu_q2, const_cache, ll_cache,
+                        dm, batch_infos, _xreduce(θu_q2, tab), const_cache, ll_cache,
                         samples_by_batch, weights_by_batch;
-                        serialization = mstep_serialization
+                        serialization = mstep_serialization, stab = tab
                     )
                     isfinite(Q2val) || return T(Inf)
                     obj_q2v = -Q2val + _penalty_value(θu_q2, penalty)
@@ -2166,7 +2170,10 @@ function _fit_model(
                     prior_support = prior_term !== nothing
                 )
                 optf_q2 = _mstep_plain_optf(
-                    obj_q2, method.adtype; hess_prototype = _hess_prototype(method.optimizer)
+                    obj_q2, method.adtype; hess_prototype = _hess_prototype(method.optimizer),
+                    split = _mstep_split(
+                        θu_q2_of, dm, batch_infos, const_cache, ll_cache, method.adtype, length(θt_q2)
+                    )
                 )
                 z0_q2 = _z_from_q2(θ0_q2)
                 prob_q2 = use_bounds_q2 ?
@@ -2233,6 +2240,13 @@ function _fit_model(
             # iteration 1's objective forever and report instant convergence with no error.
             obj_cache = (θ = Ref{Union{Nothing, Vector{Float64}}}(nothing), obj = Ref(NaN))
             cache_on = _mstep_value_cache_on(method.adtype)
+            function θu_q1_of(θt_free_loc)
+                θt_full_loc = ComponentArray(eltype(θt_free_loc).(θ_const_t_q1), axs_full_q1)
+                for name in free_names_q1
+                    setproperty!(θt_full_loc, name, getproperty(θt_free_loc, name))
+                end
+                return inv_transform(θt_full_loc)
+            end
             function obj_only(z, p)
                 any(isnan, z) && return eltype(z)(Inf)
                 θt_free_loc = _θt_from_z(z)
@@ -2243,20 +2257,19 @@ function _fit_model(
                     _maxabsdiff(θt_vec, cached_θ) == 0.0 && return obj_cache.obj[]
                 end
                 T = eltype(θt_free_loc)
-                θt_full_loc = ComponentArray(T.(θ_const_t_q1), axs_full_q1)
-                for name in free_names_q1
-                    setproperty!(θt_full_loc, name, getproperty(θt_free_loc, name))
-                end
-                θu = inv_transform(θt_full_loc)
+                θu = θu_q1_of(θt_free_loc)
+                tab = _split_tab(p)
+                θq = _xreduce(θu, tab)
                 Q = q1_obs_only ?
                     _mcem_Q_core(
-                        _mcem_obs_logf_batch, dm, batch_infos, θu, const_cache, ll_cache,
+                        _mcem_obs_logf_batch, dm, batch_infos, θq, const_cache, ll_cache,
                         samples_by_batch, weights_by_batch;
-                        serialization = mstep_serialization, q_cache = q_cache
+                        serialization = mstep_serialization, q_cache = q_cache, stab = tab
                     ) :
                     _mcem_Q(
-                        dm, batch_infos, θu, const_cache, ll_cache, samples_by_batch,
-                        weights_by_batch; serialization = mstep_serialization, q_cache = q_cache
+                        dm, batch_infos, θq, const_cache, ll_cache, samples_by_batch,
+                        weights_by_batch; serialization = mstep_serialization, q_cache = q_cache,
+                        stab = tab
                     )
                 !isfinite(Q) && return T(Inf)
                 obj = -Q + _penalty_value(θu, penalty)
@@ -2275,7 +2288,11 @@ function _fit_model(
             # trial point, and each M-step's LBFGS starts from the curvature of the last ones.
             optf = _saem_mstep_optf(
                 obj_only, method.adtype, length(θt_free_iter);   # coordinates, not names
-                hess_prototype = _hess_prototype(method.optimizer)
+                hess_prototype = _hess_prototype(method.optimizer),
+                split = _mstep_split(
+                    z -> θu_q1_of(_θt_from_z(z)), dm, batch_infos, const_cache, ll_cache,
+                    method.adtype, length(θt_free_iter)
+                )
             )
             lb, ub, use_bounds, θ0_init = _resolve_optim_bounds(
                 fe, free_names_q1, collect(θt_free_iter), method.optimizer, user_lb,
