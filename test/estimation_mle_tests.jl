@@ -1251,7 +1251,7 @@ _nl412_probe(x) = (lock(() -> push!(_NL412_SEEN, typeof(x)), _NL412_LOCK); x)
     # supported scope
     @test_throws r"Float64 \(the default\) or Float32" fit_model(dm, NoLimits.MLE(); precision = Float16)
     for m in (NoLimits.Laplace(), NoLimits.FOCEI(), NoLimits.GHQuadrature())
-        @test_throws r"MLE and MAP \(models without random effects\), VEM, SAEM and MCEM" fit_model(fx_re_dm(), m; precision = Float32)
+        @test_throws r"MLE and MAP \(models without random effects\), Pooled, PooledMap, VEM.*mode solves and log-determinants.*need Float64" fit_model(fx_re_dm(), m; precision = Float32)
     end
     @test_throws r"MLE and MAP" fit_model(dm, NoLimits.MiniBatch(NoLimits.MLE(); schedule = 2); precision = Float32)
     @test_throws r"random effects" fit_model(fx_re_dm(), NoLimits.MLE(); precision = Float32)

@@ -326,7 +326,7 @@ end
 # axes made Enzyme fail on its type lowering (#527).
 function _pooled_etas_fill(
         lay::_PooledEtaLayout{AX}, dists_builder, θs, individuals, model_funs, helpers, dims,
-        strategies, ::Type{T}
+        strategies, ::Type{T}, stab = nothing
     ) where {AX, T}
     n = length(individuals)
     out = Vector{ComponentVector{T, Vector{T}, AX}}(undef, n)
@@ -340,7 +340,7 @@ function _pooled_etas_fill(
         else
             _pooled_fill_ind!(
                 vals, lay, i == 1 ? noreuse : lay.reuse, ref, dists_builder, θs,
-                get_const_cov(individuals[i]), model_funs, helpers, dims, strategies
+                get_const_cov(individuals[i]), _tab_mf(model_funs, stab, i), helpers, dims, strategies
             )
         end
         i == 1 && copyto!(ref, vals)
@@ -349,9 +349,10 @@ function _pooled_etas_fill(
     return out
 end
 
+# (`stab` unused: these layouts call the networks directly)
 function _pooled_etas_fill(
         lay::_PooledVaryingLayout, dists_builder, θs, individuals, model_funs, helpers,
-        dims, strategies, ::Type{T}
+        dims, strategies, ::Type{T}, stab = nothing
     ) where {T}
     out = Vector{ComponentVector{T, Vector{T}}}(undef, length(individuals))
     return _pooled_fill_groups!(
@@ -442,7 +443,7 @@ function _pooled_eta_layout(dm::DataModel)
 end
 
 function _compute_pooled_etas(
-        dm::DataModel, θ::ComponentArray, strategies, layout = _pooled_eta_layout(dm)
+        dm::DataModel, θ::ComponentArray, strategies, layout = _pooled_eta_layout(dm), stab = nothing
     )
     model = get_model(dm)
     lp_cache = get_laplace_cache(get_re_group_info(dm))
@@ -453,7 +454,7 @@ function _compute_pooled_etas(
     # with the layout's axes.
     return _pooled_etas_fill(
         layout, dists_builder, θs, get_individuals(dm), get_model_funs(model),
-        get_helper_funs(model), get_dims(lp_cache), Tuple(strategies), eltype(θs)
+        get_helper_funs(model), get_dims(lp_cache), Tuple(strategies), eltype(θs), stab
     )
 end
 
@@ -1233,7 +1234,8 @@ function _fit_pooled(
         store_data_model::Bool = true,
         fit_args::Tuple = (),
         extra_objective = nothing,
-        freeze_on_data_only::Bool = false
+        freeze_on_data_only::Bool = false,
+        twin = nothing
     )
     serialization = _ad_serialization(method.adtype, serialization)
     model = get_model(dm)
@@ -1286,6 +1288,12 @@ function _fit_pooled(
         dm; ode_args = ode_args, ode_kwargs = ode_kwargs,
         serialization = serialization, force_saveat = true
     )
+    # `precision = Float32` (#412): only the optimization runs on the Float32 twin; the
+    # freezing analysis compares values below Float32 resolution and stays in Float64.
+    fit_cache = twin === nothing ? cache : build_ll_cache(
+            dm; ode_args = ode_args, ode_kwargs = ode_kwargs,
+            serialization = serialization, force_saveat = true, _twin = twin
+        )
     part = _pooled_partition(
         dm, method, θ_user_t, inv_transform, constants,
         strategies, rng, cache
@@ -1344,7 +1352,7 @@ function _fit_pooled(
         )
         sol, θ_hat_t, θ_hat_u, fit_bounds, post = _pooled_solve(
             dm, method, θ_round_u, merged_constants,
-            penalty, add_term, cache, serialization,
+            penalty, add_term, fit_cache, serialization,
             strategies, re_dist_syms, fe,
             transform, inv_transform;
             info_bounds = (round == 1) && !isempty(keys(constants)),
@@ -1497,20 +1505,30 @@ function _pooled_solve(
         isinf(add) && return infT
         η_loc = if recompute_eta
             try
-                _compute_pooled_etas(dm, θu, strategies, layout)
+                _compute_pooled_etas(dm, θu, strategies, layout, _split_tab(p))
             catch
                 return infT
             end
         else
             η_fixed
         end
-        ll = loglikelihood(dm, θu, η_loc; cache = cache, serialization = serialization)
+        ll = _loglikelihood_indices(
+            dm, θu, η_loc, Base.OneTo(length(get_individuals(dm)));
+            cache = cache, serialization = serialization, stab = _split_tab(p)
+        )
         ll == -Inf && return infT
         return -ll + _penalty_value(θu, penalty) + add
     end
 
     _require_enzyme_backend(method.adtype)
-    optf = OptimizationFunction(obj, method.adtype; hess_prototype = _hess_prototype(method.optimizer))
+    θu_of(z) = inv_transform(_merge_free_into_full(θ_const_t_vec, free_idx, θ0_pc, s_pc, z, axs_full))
+    optf = _xsplit_optf(
+        obj, method.adtype,
+        _xsplit_setup(
+            θu_of, dm, cache, Returns(eachindex(get_individuals(dm))), method.adtype, length(θ0_free_t)
+        );
+        hess_prototype = _hess_prototype(method.optimizer)
+    )
     lb, ub, use_bounds, θ0_init = _resolve_optim_bounds(
         fe, free_names, θ0_free_t, method.optimizer, lb, ub, merged_constants;
         ignore_model_bounds = method.ignore_model_bounds, emit_info = info_bounds,
@@ -1643,7 +1661,8 @@ function _fit_model(
         rng::AbstractRNG = _default_rng(),
         theta_0_untransformed::Union{Nothing, ComponentArray} = nothing,
         store_data_model::Bool = true,
-        _freeze_on_data_only::Bool = false
+        _freeze_on_data_only::Bool = false,
+        _float32_twin = nothing
     )
     re_names = get_re_names(get_random(get_model(dm)))
     isempty(re_names) && error(
@@ -1663,7 +1682,8 @@ function _fit_model(
         store_data_model = store_data_model,
         fit_args = args,
         extra_objective = extra_objective,
-        freeze_on_data_only = _freeze_on_data_only
+        freeze_on_data_only = _freeze_on_data_only,
+        twin = _float32_twin
     )
 end
 
@@ -1678,7 +1698,8 @@ function _fit_model(
         rng::AbstractRNG = _default_rng(),
         theta_0_untransformed::Union{Nothing, ComponentArray} = nothing,
         store_data_model::Bool = true,
-        _freeze_on_data_only::Bool = false
+        _freeze_on_data_only::Bool = false,
+        _float32_twin = nothing
     )
     re_names = get_re_names(get_random(get_model(dm)))
     isempty(re_names) && error(
@@ -1708,6 +1729,7 @@ function _fit_model(
         store_data_model = store_data_model,
         fit_args = args,
         extra_objective = extra_objective,
-        freeze_on_data_only = _freeze_on_data_only
+        freeze_on_data_only = _freeze_on_data_only,
+        twin = _float32_twin
     )
 end

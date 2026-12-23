@@ -57,10 +57,14 @@
   such cells with an error that says so; before, every partially observed cell outside
   multivariate HMMs was refused. An `MvNormal` outcome accepts a matrix or higher-rank cell
   and compares it through `vec`, which raised a `DimensionMismatch` before; residuals treat
-  any array cell as multivariate. `SAEM` and `MCEM` update `σ` of `MvNormal(μ, σ^2 * I)` (or the deprecated `MvNormal(μ, σ)`) in closed form (the
-  weighted mean squared residual over the observed elements) instead of in the numeric
-  M-step, which changes their estimates for models with such an outcome. The
-  function-approximator page has a new section "Images as outcomes".
+  any array cell as multivariate. `SAEM` and `MCEM` update in closed form a scalar fixed
+  effect shared by all elements of a cell: `σ` of `MvNormal(μ, σ^2 * I)`,
+  `MvNormal(μ, Diagonal(fill(σ^2, n)))` (or the deprecated `MvNormal(μ, σ)`) and of
+  `product_distribution(Normal.(m, σ))`, and the parameters of products of `LogNormal`,
+  `Exponential`, `Bernoulli` and `Poisson`, with the formula of the scalar outcome summed
+  over the observed elements. Before, these were in the numeric M-step, so estimates of
+  models with such an outcome change. The function-approximator page has a new section
+  "Images as outcomes".
 - `fit_model(dm, MLE(); precision = Float32)` (also `MAP`) evaluates the objective and its
   gradient in Float32 for models without random effects and without a
   `@DifferentialEquation` block: parameters, network weights (Lux, SimpleChains,
@@ -82,6 +86,12 @@
   `false` a warning is raised instead). `get_notes` records `float32_phase` and
   `float64_polish = (; ran, reason, iterations, time)`. `Laplace`, `FOCEI`, `GHQuadrature`
   and `MCMC` still raise an `ArgumentError`.
+- `precision = Float32` also supports `Pooled` and `PooledMap`: the optimization evaluates the
+  log-likelihood on the Float32 copy, the parameters, plug-in values, priors and freezing
+  decisions stay Float64, and the Float64 polish applies as for `MLE`. `Laplace`, `FOCEI` and
+  `GHQuadrature` stay in Float64 by design, since their mode solves and log-determinants need
+  it. Outside `MLE`/`MAP`, `adtype = AutoFiniteDiff()` with `precision = Float32` now raises an
+  `ArgumentError` (#412).
 - ODE solves use `abstol = 1e-8` and `reltol = 1e-6` when neither the model
   (`set_solver_config(model; kwargs)`) nor `ode_kwargs` sets them, instead of the
   OrdinaryDiffEq defaults `abstol = 1e-6`, `reltol = 1e-3`. Estimates, objectives and
@@ -143,7 +153,7 @@
   samples, in `Laplace`, `FOCEI`, `GHQuadrature`, `SAEM`, `MCEM`, `VEM`, `MLE`, `MAP` and
   `Pooled`. Sites whose values are not numeric (for example a flow returning a
   distribution) keep the per-individual evaluation, and `MLE`/`MAP` with an `adtype` other
-  than ForwardDiff or FiniteDiff evaluate without the stacked values. The forward-mode
+  than ForwardDiff, FiniteDiff or AutoEnzyme evaluate without the stacked values. The forward-mode
   `Laplace` and `FOCEI` gradients differentiate each batch in the stacked network outputs
   instead of the network weights and map the output derivatives to the weights with one
   gradient of the stacked call. This applies to weights read in `@formulas` only through
@@ -151,6 +161,15 @@
   `FOCEI` with interaction, and batches with at least 10 weights per network output;
   otherwise the gradient is computed as before. The gradients agree with the unsplit ones
   to 1e-10 relative or better in the tests.
+- With `adtype = AutoEnzyme()`, the reverse-mode gradients of `MLE`, `MAP`, `Pooled`, `VEM`
+  and the numeric M-steps of `SAEM` and `MCEM` use the calls stacked across individuals as
+  well (#406): one reverse pass differentiates the objective in the fixed effects and the
+  stacked network outputs, a second one the stacked calls alone. With 100 individuals and a
+  network of 24,641 weights one gradient took a third to a fifth of the time (single thread,
+  one measurement on a busy machine). It applies to models without differential equations from
+  16 free fixed-effect parameters on (`VEM`: more than 50), in `Float64`, when no input of
+  such a call depends on a fixed effect; otherwise, and if Enzyme fails on it, the gradient is
+  computed as before.
 - `Laplace` and `FOCEI` use `adtype`: with `using Enzyme`, `adtype = Optimization.AutoEnzyme()`
   takes the fixed-effect derivatives of the analytic outer gradient in reverse mode (#709).
   The gradient formula is unchanged; its Jacobians with respect to the fixed effects are
@@ -237,6 +256,23 @@
 
 ### Bug fixes
 
+- `Laplace` and `FOCEI` fits with `warm_starts = AcceptedWarmStarts(multistart_every = k)`
+  could stop with a failed line search right after the multistart at an accepted iterate had
+  replaced an empirical Bayes mode (#731). The mode with the higher log-joint can have the
+  larger objective term, and the optimizer then compared every trial point with a value it
+  could no longer reach. If a replacement raises the objective by more than 1e-4, the fit now
+  starts a new solve from that iterate with the new modes; iterations, `maxiters` and
+  `multistart_every` count over all solves of the fit. Optimizers that support `:refresh`
+  re-evaluate as before, and `refresh = false` still continues with the old values. A mode is
+  replaced only for a gain in the log-joint above 1e-3 instead of 1e-8, which solving the same
+  mode again could reach on ODE models, and a batch whose replacements took part in two raises
+  keeps its mode for the rest of the fit. The once-per-session warning about stale values is
+  gone. Fits without `warm_starts` are unchanged.
+- `Laplace` with `adtype = AutoEnzyme()` failed with a `MethodError`, or gave a wrong
+  gradient without a warning, when `@formulas` concatenates a scalar random effect with
+  numbers of another type, for example `NN(vcat(η, t), ζ)` or `NN(vcat(η + a, 1), ζ)`.
+  Enzyme's reverse rule for such a `vcat` or `hcat` does not handle dual numbers; the Enzyme
+  extension now has one that does (#709).
 - `Laplace` and `FOCEI` with `adtype = AutoEnzyme()` gave wrong gradients, without a
   warning, for batches with 3 or more random-effect coordinates (a vector random effect, or
   random effects on two grouping levels): the reverse pass paired the Hessian weights with

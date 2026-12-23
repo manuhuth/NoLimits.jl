@@ -1066,3 +1066,93 @@ end
     θ̂ = NoLimits.get_params(best; scale = :untransformed)
     @test θ̂.b ≈ 0.5 atol = 0.15
 end
+
+# Records the type of a value inside the likelihood (#412).
+const _NL412P_SEEN = DataType[]
+const _NL412P_LOCK = ReentrantLock()
+_nl412p_probe(x) = (lock(() -> push!(_NL412P_SEEN, typeof(x)), _NL412P_LOCK); x)
+
+@testset "Pooled and PooledMap with precision = Float32 (#412)" begin
+    FD = NoLimits.ForwardDiff
+    model = @Model begin
+        @fixedEffects begin
+            μ = RealNumber(0.5, prior = Normal(0.0, 2.0))
+            ω = RealNumber(0.5, scale = :log, prior = LogNormal(0.0, 1.0))
+            b = RealNumber(0.1, prior = Normal(0.0, 0.2))
+            σ = RealNumber(0.4, scale = :log, prior = LogNormal(0.0, 1.0))
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @randomEffects begin
+            η = RandomEffect(Normal(μ, ω); column = :ID)
+        end
+        @formulas begin
+            y ~ Normal(_nl412p_probe(η + b * t), σ)
+        end
+    end
+    df = _pooled_df(; gen = (id, t, rng) -> 1.2 + 0.5 * t + 0.2 * randn(rng))
+    dm = DataModel(model, df; primary_id = :ID, time_col = :t)
+    seen = _NL412P_SEEN
+    float32_seen() = any(T -> (T <: FD.Dual ? FD.valtype(T) : T) === Float32, seen)
+
+    # the likelihood of the optimization runs in Float32, θ and η staying Float64
+    θ = NoLimits.get_params(dm; scale = :untransformed)
+    η = [ComponentArray(η = 0.1 * i) for i in 1:12]
+    ctw = NoLimits.build_ll_cache(dm; _twin = NoLimits._float32_data_model(dm))
+    obj64(θ) = -NoLimits.loglikelihood(dm, θ, η; serialization = NoLimits.EnsembleSerial())
+    obj32(θ) = -NoLimits.loglikelihood(
+        dm, θ, η; cache = ctw, serialization = NoLimits.EnsembleSerial()
+    )
+    empty!(seen)
+    g32 = FD.gradient(obj32, θ)
+    @test !isempty(seen) && all(T -> T <: FD.Dual && FD.valtype(T) === Float32, seen)
+    @test all(isfinite, g32)
+    @test collect(g32) ≈ collect(FD.gradient(obj64, θ)) rtol = 1.0e-4
+
+    for method in (NoLimits.Pooled(), NoLimits.PooledMap())
+        empty!(seen)
+        r64 = fit_model(dm, method)
+        @test !float32_seen()
+        empty!(seen)
+        r32 = fit_model(dm, method; precision = Float32)
+        @test float32_seen()
+        p64 = NoLimits.get_params(r64; scale = :untransformed)
+        p32 = NoLimits.get_params(r32; scale = :untransformed)
+        @test eltype(p32) === Float64
+        @test NoLimits.get_result(r32) isa NoLimits.PooledResult
+        @test NoLimits.get_method(r32) === method
+        @test NoLimits.get_converged(r32)
+        @test collect(p32) ≈ collect(p64) rtol = 1.0e-5
+        # whether the Float64 polish runs depends on the platform; without it this is Float32
+        @test NoLimits.get_objective(r32) ≈ NoLimits.get_objective(r64) rtol = 1.0e-4
+        notes = NoLimits.get_notes(r32)
+        @test notes.frozen_dispersion == NoLimits.get_notes(r64).frozen_dispersion == (:ω,)
+        # the Float32 phase alone agrees to Float32 resolution
+        r32n = fit_model(dm, method; precision = Float32, float32_polish = false)
+        @test collect(NoLimits.get_params(r32n; scale = :untransformed)) ≈ collect(p64) rtol = 1.0e-3
+        @test NoLimits.get_objective(r32n) ≈ NoLimits.get_objective(r64) rtol = 1.0e-5
+    end
+    # the prior acts in the Float32 fit
+    b32(m) = NoLimits.get_params(fit_model(dm, m; precision = Float32); scale = :untransformed).b
+    @test b32(NoLimits.PooledMap()) < b32(NoLimits.Pooled())
+
+    ms = NoLimits.Multistart(
+        dists = (; b = Normal(0.0, 0.5)), n_draws_requested = 2, n_draws_used = 2,
+        progress = false
+    )
+    rms = fit_model(ms, dm, NoLimits.Pooled(); precision = Float32)
+    @test isempty(NoLimits.get_multistart_errors(rms))
+    @test NoLimits.get_notes(NoLimits.get_multistart_best(rms)).float32_phase.iterations > 0
+
+    @test_throws r"does not support adtype = AutoFiniteDiff" fit_model(
+        dm, NoLimits.Pooled(; adtype = NoLimits.Optimization.AutoFiniteDiff());
+        precision = Float32
+    )
+    @test_throws r"does not support pooled_init" fit_model(
+        dm, NoLimits.Pooled(); precision = Float32, pooled_init = true
+    )
+    @test_throws r"MiniBatch supports|got the method MiniBatch" fit_model(
+        dm, NoLimits.MiniBatch(NoLimits.Pooled(); schedule = 4); precision = Float32
+    )
+end

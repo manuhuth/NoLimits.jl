@@ -845,7 +845,7 @@ end
 # fixed by `constants_re` (done by the θ-only terms, once per fixed level, as on the ForwardDiff path).
 function _vem_batch_elbo_rev(
         θu::ComponentArray, κ::AbstractVector, dr::_VEMDraws, family::Symbol,
-        dm::DataModel, info::REBatchInfo, const_cache, ll_cache::_LLCache
+        dm::DataModel, info::REBatchInfo, const_cache, ll_cache::_LLCache, tab = nothing
     )
     ξ, w = dr.ξ, dr.w
     n = size(ξ, 1)
@@ -853,7 +853,7 @@ function _vem_batch_elbo_rev(
     acc = zero(promote_type(eltype(θu), eltype(κ)))
     nG = _vem_nkappa(n, family)
     # θ-only RE distributions built once per evaluation, not per node (#400)
-    tctx = build_batch_theta_context(dm, info, θu, ll_cache)
+    tctx = build_batch_theta_context(dm, info, θu, ll_cache; tab = tab)
     for j in 1:size(ξ, 2)
         if dr.K == 0
             v = _vem_draw(μ, L, view(ξ, :, j), family)
@@ -874,6 +874,59 @@ function _vem_batch_elbo_rev(
         logdet += κ[n + k]
     end
     return acc + logdet + n / 2 * (1 + log(2π))
+end
+
+# Batch ELBO of a split pass (#406) in x = [reduced θ; κ; table values]
+function _vem_split_elbo(x, nθ::Int, nκ::Int, tab::_XTab, dr, family, dm, info, const_cache, ll_cache)
+    return _vem_batch_elbo_rev(
+        ComponentArray(x[1:nθ], tab.axs), x[(nθ + 1):(nθ + nκ)], dr, family, dm, info, const_cache, ll_cache, _xtab_from(tab, x, nθ + nκ)
+    )
+end
+
+# Gradient in xθ of Σ_j ws[j] ELBO_{ks[j]} with the split; values and κ-gradients per batch go to
+# `vals` and `gκs`. The batch passes stop at the natural-scale θ, one pullback maps their sum to xθ.
+function _vem_split_grads!(vals, gκs, s::_XSplit, xθ, x, ks, ws, ranges, ξs, family, infos, const_cache)
+    θu = s.θu_of(xθ)
+    pl = _xsplit_plan(s, θu, reduce(vcat, [get_inds(infos[k]) for k in ks]))
+    pl === nothing && return nothing
+    DI = Optimization.OptimizationBase.DifferentiationInterface
+    tab = pl.tab
+    θk = ComponentArrays.getdata(θu)[tab.keep]
+    nθ = length(θk)
+    θ̄, ȳ = zeros(nθ), zeros(length(pl.y))
+    lens = map(_xlen, tab.vals)
+    off = cumsum(lens) .- lens
+    pos = zeros(Int, length(tab.pos))
+    for (j, k) in enumerate(ks)
+        nκ = length(ranges[k])
+        vals[j], gκs[j] = 0.0, zeros(nκ)
+        iszero(ws[j]) && continue
+        inds = get_inds(infos[k])
+        at = tab.pos[inds]
+        pos[inds] .= eachindex(inds)
+        iy = reduce(vcat, [(off[a] + 1):(off[a] + lens[a]) for a in at])
+        z = vcat(θk, x[ranges[k]], pl.y[iy])
+        v, g = try
+            DI.value_and_gradient(
+                _vem_split_elbo, s.ad, z,
+                map(
+                    DI.Constant, (
+                        nθ, nκ, _XTab(pos, tab.vals[at], tab.keep, tab.axs), ξs[k], family, s.dm,
+                        infos[k], const_cache, s.cache,
+                    )
+                )...
+            )
+        catch err
+            _is_numeric_error(err) || rethrow()
+            -Inf, z
+        end
+        vals[j] = v
+        isfinite(v) || return zeros(length(xθ))   # the caller rejects the point
+        gκs[j] = g[(nθ + 1):(nθ + nκ)]
+        @views θ̄ .+= ws[j] .* g[1:nθ]
+        @views ȳ[iy] .+= ws[j] .* g[(nθ + nκ + 1):end]
+    end
+    return _xsplit_pullback(s.ad, xθ, s.θu_of, pl.calls, ȳ, θ̄, tab.keep)
 end
 
 # value-only reverse-path ELBO: numerical failures at line-search trial points count as -Inf
@@ -1721,6 +1774,9 @@ function _fit_model(
             ) for fb in fbs
         ]
     tids = [1]
+    # network split (#406); up to 50 fixed effects the preconditioner below reads the per-batch gθs
+    xsplit = p <= 50 ? nothing :
+        _xsplit_setup(θu_of, dm, caches[1], nothing, method.adtype, p; const_cache)
     function fg!(F, G, x)
         st = _minibatch_current!(mb_ref[])
         c = _minibatch_scale(st)
@@ -1745,7 +1801,15 @@ function _fit_model(
             has_glob && (total += glob(collect(view(x, 1:p)), nothing))
             return isfinite(total) ? total : Inf
         end
-        if use_fd
+        gθ_split = xsplit === nothing ? nothing : _xsplit_try(xsplit) do
+                _vem_split_grads!(
+                    vals, gκs, xsplit, x[1:p], x, ks, c .* wk[ks], ranges, ξs, family,
+                    infos_keep, const_cache
+                )
+        end
+        if gθ_split !== nothing
+            # done
+        elseif use_fd
             xθ = collect(view(x, 1:p))
             _vem_foreach(nsel, caches) do j, lc
                 k = ks[j]
@@ -1779,16 +1843,20 @@ function _fit_model(
         end
         fill!(G, 0.0)
         total = 0.0
+        if gθ_split !== nothing   # already summed over the batches
+            all(isfinite, gθ_split) || (fill!(G, NaN); return Inf)
+            @views G[1:p] .-= gθ_split
+        end
         for j in 1:nsel
             w = c * wk[ks[j]]
             iszero(w) && continue
-            v, gθ, gκ = vals[j], gθs[j], gκs[j]
-            if !(isfinite(v) && all(isfinite, gθ) && all(isfinite, gκ))
+            v, gκ = vals[j], gκs[j]
+            if !(isfinite(v) && (gθ_split !== nothing || all(isfinite, gθs[j])) && all(isfinite, gκ))
                 fill!(G, NaN)
                 return Inf
             end
             total -= w * v
-            @views G[1:p] .-= w .* gθ
+            gθ_split === nothing && (@views G[1:p] .-= w .* gθs[j])
             @views G[ranges[ks[j]]] .-= w .* gκ
         end
         if has_glob

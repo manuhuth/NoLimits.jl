@@ -4374,21 +4374,22 @@ Fit a model to data using the specified estimation method.
     too, which halves the memory of the gradient. Priors must convert to Float32 (univariate
     families, vectors or products of them, `MvNormal`). [`get_raw`](@ref) keeps the Float32
     optimizer state, or the Float64 state of the polish when it ran.
-  - `MLE` and `MAP` under `AutoEnzyme()`, and `VEM`, `SAEM` and `MCEM`: each likelihood
-    evaluation runs in Float32 on a converted copy of the model and the data, while the
+  - `MLE` and `MAP` under `AutoEnzyme()`, and `Pooled`, `PooledMap`, `VEM`, `SAEM`, `MCEM`,
+    `SAEMMAP` and `MCEMMAP`: each likelihood evaluation runs in Float32 on a converted copy of the model and the data, while the
     optimizer iterate, the sum over individuals, priors, penalties, random-effect
     distributions and state, and all linear algebra stay Float64.
   In both cases the result reports parameters and objective in Float64 against `dm`, so
   summaries, UQ and plotting run in Float64. Not supported: `Laplace`, `FOCEI`,
-  `GHQuadrature`, `MCMC` and other methods, a `@DifferentialEquation` block, `DataModel`
+  `GHQuadrature` (their mode solves and log-determinants need Float64), `MCMC` and other
+  methods, `pooled_init`, `MiniBatch`, `adtype = AutoFiniteDiff()` outside `MLE`/`MAP`, a `@DifferentialEquation` block, `DataModel`
   weights, dynamic covariates, and parameter blocks other than `RealNumber`, `RealVector`,
   `RealPSDMatrix`, `RealDiagonalMatrix`, `NNParameters` (also `FFNNParameters`),
   `SoftTreeParameters` and `SplineParameters`; these raise an `ArgumentError`. A Float64
   constant in `@formulas` (e.g. `Normal(μ, 0.1)`) would promote the likelihood and is
-  rejected when the fit starts; write it as `0.1f0`. For `MLE`/`MAP` the default Optim.jl
+  rejected when the fit starts; write it as `0.1f0`. For `MLE`/`MAP`/`Pooled`/`PooledMap` the default Optim.jl
   gradient tolerance of the Float32 phase becomes `sqrt(eps(Float32))` unless `optim_kwargs`
   sets `g_abstol`.
-- `float32_polish = true`: `MLE`/`MAP` with `precision = Float32` only. Below the Float32
+- `float32_polish = true`: `MLE`/`MAP`/`Pooled`/`PooledMap` with `precision = Float32` only. Below the Float32
   resolution of the objective the line search finds no decrease and L-BFGS stops on a zero
   step (no change in the parameters or the objective) with the gradient not converged. Only
   then, with `true`, the fit continues in Float64 from the Float32 estimate; a Float32 phase
@@ -6152,13 +6153,13 @@ function _xtable(rb, rs, dm, θ, inds, cache)
         return nothing
     end
 end
-function __refree_table(rb, rs, dm::DataModel, θ, inds, cache::_LLCache)
+function __refree_table(rb, rs, dm::DataModel, θ, inds, cache::_LLCache, mf = cache.model_funs)
     # weight 0 is removal: such individuals are never evaluated
     inds = Int[i for i in inds if !iszero(_ind_weight(dm, i))]
     isempty(inds) && return nothing
     pos = zeros(Int, length(get_individuals(dm)))
     pos[inds] .= eachindex(inds)
-    v = _xtab_sites(rb, rs, dm, θ, inds, cache.model_funs, cache.helpers, cache.vary_cache, cache.rowbatch_ok, cache.xstack_ok)
+    v = _xtab_sites(rb, rs, dm, θ, inds, mf, cache.helpers, cache.vary_cache, cache.rowbatch_ok, cache.xstack_ok)
     rf = [(; rows = _xslice(v.rows, k), static = _xslice(v.static, k)) for k in eachindex(inds)]
     re = v.re === nothing ? nothing : [_xslice(v.re, k) for k in eachindex(inds)]
     return (; T = eltype(θ), pos, rf, re)
@@ -6350,6 +6351,10 @@ end
 const _XSPLIT = Ref(true)
 # split only for at least this many weights per table value of a batch
 const _XSPLIT_RATIO = 10
+# reverse-mode split only for at least this many free parameters: measured with 10 and 100
+# individuals, 4 parameters gave no reliable gain, from 18 on the gradient was as fast or up to
+# 2.5 times faster
+const _XSPLIT_MIN = 16
 _xlen(::Real) = 1
 _xlen(x::AbstractArray{<:Real}) = length(x)
 _xlen(x::Union{Tuple, NamedTuple, AbstractArray}) = sum(_xlen, x; init = 0)
@@ -6363,18 +6368,35 @@ function _xpack!(out, i, x::Union{Tuple, NamedTuple, AbstractArray})
     end
     return i
 end
-_xunpack(::Real, y, i) = (y[i + 1], i + 1)
-_xunpack(x::AbstractArray{<:Real}, y, i) = (reshape(y[(i + 1):(i + length(x))], size(x)), i + length(x))
-_xunpack(::Nothing, y, i) = (nothing, i)
-function _xunpack(x::Union{Tuple, NamedTuple, AbstractArray}, y, i)
-    vals = Any[]
-    for v in x
-        u, i = _xunpack(v, y, i)
-        push!(vals, u)
+# Type-stable (Enzyme differentiates it): containers are rebuilt with the types of their entries.
+_xunpack(::Real, y, i::Int) = (y[i + 1], i + 1)
+_xunpack(::Nothing, y, i::Int) = (nothing, i)
+_xunpack(::Tuple{}, y, i::Int) = ((), i)
+function _xunpack(x::Tuple, y, i::Int)
+    a, i1 = _xunpack(first(x), y, i)
+    r, i2 = _xunpack(Base.tail(x), y, i1)
+    return (a, r...), i2
+end
+function _xunpack(x::NamedTuple{K}, y, i::Int) where {K}
+    v, j = _xunpack(values(x), y, i)
+    return NamedTuple{K}(v), j
+end
+function _xunpack(x::AbstractArray{<:Real}, y, i::Int)
+    o = similar(x, eltype(y))
+    for k in 1:length(x)
+        o[k] = y[i + k]
     end
-    x isa NamedTuple && return NamedTuple{keys(x)}(Tuple(vals)), i
-    x isa Tuple && return Tuple(vals), i
-    return map(identity, vals), i
+    return o, i + length(x)
+end
+function _xunpack(x::AbstractVector, y, i::Int)
+    isempty(x) && return x, i
+    v, j = _xunpack(x[1], y, i)
+    o = Vector{typeof(v)}(undef, length(x))
+    o[1] = v
+    for k in 2:length(x)
+        o[k], j = _xunpack(x[k], y, j)
+    end
+    return o, j
 end
 
 _xbatch_rf(tab, inds) = [tab.rf[tab.pos[i]] for i in inds]
@@ -6433,6 +6455,241 @@ function _xsplit_vjp!(grad, dm::DataModel, batch_infos, θ, cache, sink, bis)
     grad .+= ForwardDiff.gradient(f, θ)
     return grad
 end
+
+# Reverse-mode form of the split (#406), done outside Enzyme, which cannot type the table
+# build. With the table values y as extra active inputs of `obj` (pass 1) and one reverse pass
+# of the stacked calls alone (pass 2),
+#   d obj/dz = ∂obj/∂z|_y + J_y(θ(z))ᵀ ∂obj/∂y.
+# Only the calls read from the table move to pass 2; a call evaluated directly (random-effect
+# dependent inputs, fixed levels) stays in pass 1, so both parts together are complete.
+
+# Table of a split pass: `vals[pos[i]] = (; rf, re)`, always covering the individuals read, so
+# that each read is type-stable. `keep`/`axs`: see `_xreduce`.
+struct _XTab{V, A}
+    pos::Vector{Int}
+    vals::V
+    keep::Vector{Int}
+    axs::A
+end
+@inline _tab_rf(t::_XTab, i) = t.vals[t.pos[i]].rf
+@inline _tab_mf(mf, t::_XTab, rep) = _tab_mf_re(mf, t.vals[t.pos[rep]].re)
+@inline _tab_mf_re(mf, ::Nothing) = mf
+@inline _tab_mf_re(mf, re) = merge(mf, (; __refree = re))
+_tab_has_re(::_XTab, θ, reps) = true
+_tab_has_rf(::_XTab, θ, inds) = true
+_xtab_from(t::_XTab, y, i::Int) = _XTab(t.pos, first(_xunpack(t.vals, y, i)), t.keep, t.axs)
+
+# A split pass hands its table to the objective in the parameter slot `p`.
+@inline _split_tab(p) = nothing
+@inline _split_tab(p::_XTab) = p
+
+# θ without the blocks read only through the table: the per-batch code would copy them once
+# per batch under Enzyme.
+@inline _xreduce(θ, ::Nothing) = θ
+@inline _xreduce(θ, t::_XTab) = ComponentArray(ComponentArrays.getdata(θ)[t.keep], t.axs)
+
+# Fixed effects occurring only as the weight argument of table sites, in `@formulas` (`wcover`)
+# and in `@randomEffects`. A batch with fixed levels or row-varying random effects evaluates
+# calls directly: nothing is dropped there.
+function _xcovered(dm::DataModel, const_cache)
+    m = get_model(dm)
+    (any(any, const_cache.is_const) || any(i -> _needs_rowwise_random_effects(dm, i), eachindex(get_individuals(dm)))) &&
+        return Symbol[]
+    ir = get_formulas_ir(m.formulas.formulas)
+    fex = Any[ir.det_exprs..., ir.obs_exprs...]
+    rex = Any[values(get_re_dist_exprs(get_random(m)))...]
+    sites = Expr[]
+    foreach(ex -> _re_rowbatch_sites!(ex, keys(get_model_funs(m)), sites), rex)
+    rb = m.formulas.rowbatch
+    return filter(get_names(get_fixed(m))) do n
+        nf, nr = sum(ex -> _expr_count(ex, n), fex; init = 0), sum(ex -> _expr_count(ex, n), rex; init = 0)
+        nf + nr > 0 && nr == count(s -> s.args[3] === n, sites) &&
+            (nf == 0 || (rb !== nothing && n in rb.wcover))
+    end
+end
+function _xreduction(θ::ComponentArray, covered)
+    lab = ComponentArray(collect(1:length(θ)), getaxes(θ))
+    red = ComponentArray(
+        NamedTuple{propertynames(θ)}(Tuple(n in covered ? Int[] : getproperty(lab, n) for n in propertynames(θ)))
+    )
+    return Vector{Int}(ComponentArrays.getdata(red)), getaxes(red)
+end
+
+# One stacked call `f(X, θ[r])`; the output of sample k is at the table positions `at[k] .+ (1:len)`.
+struct _XCall{F, A}
+    f::F
+    X::A
+    r::UnitRange{Int}
+    at::Vector{Int}
+    len::Int
+end
+
+# Stand-in for a model function during the table build at dual θ: evaluates each stacked call
+# at Float64 weights and records it. Dual inputs depend on θ, which pass 2 does not cover.
+struct _XRecorder{F, D}
+    f::F
+    θd::D
+    θv::Vector{Float64}
+    calls::Vector{Any}
+end
+struct _XNoSplit <: Exception end
+(::_XRecorder)(args...) = throw(_XNoSplit())
+function _model_fun_batch(r::_XRecorder, xs, w, stacked::Bool)
+    v = w isa ComponentArray ? ComponentArrays.getdata(w) : w
+    x1 = first(xs)
+    (
+        v isa SubArray && parent(v) === r.θd && only(parentindices(v)) isa UnitRange{Int} &&
+            x1 isa AbstractArray{<:Union{AbstractFloat, Integer}} && (stacked || length(xs) == 1)
+    ) || throw(_XNoSplit())
+    rg = only(parentindices(v))
+    wv = view(r.θv, rg)
+    ys = stacked ? _model_fun_stacked(r.f, xs, wv) : [r.f(x1, wv)]
+    (ys !== nothing && first(ys) isa AbstractArray{<:Real}) || throw(_XNoSplit())
+    push!(r.calls, (; r.f, X = stacked ? stack(xs) : x1, r = rg, ys))
+    return ys
+end
+
+# With an IdDict: the position of each array instead of its values.
+_xpack!(out::IdDict, i, x::AbstractArray{<:Real}) = (out[x] = i; i + length(x))
+
+# What the split needs besides the objective: θ(z), the individuals `inds()` of the next
+# evaluation and the droppable blocks. `nothing`: never applies to this fit.
+struct _XSplit{TH, D, C, I, A}
+    θu_of::TH
+    dm::D
+    cache::C
+    inds::I
+    covered::Vector{Symbol}
+    ad::A
+    on::Base.RefValue{Bool}   # off after a call that cannot be split
+end
+
+# Table, packed values and recorded calls at θ, or `nothing` where the split does not apply.
+function _xsplit_plan(s::_XSplit, θ::ComponentArray, inds)
+    s.on[] || return nothing
+    dm, cache = s.dm, s.cache
+    inds = Int[i for i in inds if !iszero(_ind_weight(dm, i))]
+    isempty(inds) && return nothing
+    m = get_model(dm)
+    θv = Vector{Float64}(ComponentArrays.getdata(θ))
+    θd = map(v -> ForwardDiff.Dual{Nothing}(v, 1.0), θv)
+    calls = Any[]
+    t = try
+        __refree_table(
+            m.formulas.rowbatch, _re_sites(m), dm, ComponentArray(θd, getaxes(θ)), inds, cache,
+            map(f -> _XRecorder(f, θd, θv, calls), cache.model_funs)
+        )
+    catch err
+        err isa _XNoSplit ? (s.on[] = false) : (_is_numeric_error(err) || rethrow())
+        return nothing
+    end
+    vals = [(; rf = t.rf[k], re = t.re === nothing ? nothing : t.re[k]) for k in eachindex(t.rf)]
+    # a site that is not a recorded network call, e.g. a helper function of fixed effects
+    s.on[] = sum(c -> sum(length, c.ys), calls; init = 0) == _xlen(vals)
+    s.on[] || return nothing
+    at = IdDict{Any, Int}()
+    _xpack!(at, 0, vals)
+    y = Vector{Float64}(undef, _xlen(vals))
+    _xpack!(y, 0, vals)
+    xc = [_XCall(c.f, c.X, c.r, [at[u] for u in c.ys], length(first(c.ys))) for c in calls]
+    typed = Tuple(convert(Vector{T}, filter(c -> c isa T, xc)) for T in unique(map(typeof, xc)))
+    return (; tab = _XTab(t.pos, vals, _xreduction(θ, s.covered)...), y, calls = typed)
+end
+
+# Pass 1, and pass 2: Σ_calls ȳ ⋅ f(X, θ[r]) + lin ⋅ θ[keep] (`lin`: a gradient already taken in θ).
+_xsplit_pass1(x, obj::F, n::Int, tab::_XTab) where {F} = obj(x[1:n], _xtab_from(tab, x, n))::Float64
+function _xsplit_pass2(z, θu_of::F, calls, ȳ, lin, keep) where {F}
+    θ = ComponentArrays.getdata(θu_of(z))
+    s = _xcalls_dot(calls, θ, ȳ)
+    for j in eachindex(lin)
+        s += lin[j] * θ[keep[j]]
+    end
+    return s
+end
+_xcalls_dot(::Tuple{}, θ, ȳ) = 0.0
+function _xcalls_dot(calls::Tuple, θ, ȳ)
+    s = _xcalls_dot(Base.tail(calls), θ, ȳ)
+    for c in first(calls)
+        s += _xcall_dot(c.f, c.X, θ[c.r], ȳ, c.at, c.len)
+    end
+    return s
+end
+function _xcall_dot(f::F, X, w, ȳ, at, len) where {F}
+    Y = f(X, w)
+    s = 0.0
+    for k in eachindex(at), j in 1:len
+        s += ȳ[at[k] + j] * Y[(k - 1) * len + j]
+    end
+    return s
+end
+function _xsplit_pullback(ad, z, θu_of, calls, ȳ, lin = Float64[], keep = Int[])
+    DI = Optimization.OptimizationBase.DifferentiationInterface
+    return DI.gradient(_xsplit_pass2, ad, z, map(DI.Constant, (θu_of, calls, ȳ, lin, keep))...)
+end
+
+function _xsplit_setup(θu_of, dm::DataModel, cache, inds, adtype, n::Int; const_cache = nothing)
+    adtype isa Optimization.AutoEnzyme || return nothing
+    c = cache isa AbstractVector ? first(cache) : cache
+    de, xok = get_model(dm).de, c.xstack_ok
+    (
+        _XSPLIT[] && _ROWBATCH[] && n >= _XSPLIT_MIN && xok !== nothing && !_twin_on(c) &&
+            all(all, values(xok)) && de.de === nothing && de.prede === nothing && de.initial === nothing
+    ) || return nothing
+    # the function annotation belongs to the objective, which the passes take as a constant
+    ad = Optimization.AutoEnzyme(; mode = adtype.mode)
+    _rev_failed(dm, ad, :split) && return nothing
+    return _XSplit(θu_of, dm, c, inds, const_cache === nothing ? Symbol[] : _xcovered(dm, const_cache), ad, Ref(true))
+end
+
+# `f()`, or `nothing` after an Enzyme error (remembered, see `_REV_FAILED`).
+function _xsplit_try(f, s::_XSplit)
+    _rev_failed(s.dm, s.ad, :split) && return nothing
+    return try
+        f()
+    catch e
+        _is_enzyme_error(e) || rethrow()
+        _rev_failed!(s.dm, s.ad, :split)
+        @warn "Enzyme could not differentiate the stacked network calls; they are evaluated per " *
+            "individual for this model and backend in this Julia session." error = nameof(typeof(e))
+        nothing
+    end
+end
+
+# Fused value and gradient with the split, the plain reverse pass where it does not apply.
+struct _XSplitFG{F, S, P}
+    obj::F
+    split::S
+    plain::P
+end
+function (o::_XSplitFG)(G, z, p)
+    v = _xsplit_try(() -> _xsplit_fg!(G, o.obj, o.split, z), o.split)
+    return v === nothing ? o.plain(G, z) : v
+end
+function _xsplit_fg!(G, obj, s::_XSplit, z)
+    pl = _xsplit_plan(s, s.θu_of(z), s.inds())
+    pl === nothing && return nothing
+    DI = Optimization.OptimizationBase.DifferentiationInterface
+    n = length(z)
+    v, g = DI.value_and_gradient(_xsplit_pass1, s.ad, vcat(z, pl.y), map(DI.Constant, (obj, n, pl.tab))...)
+    # a rejected point: value and gradient as without the split
+    isfinite(v) || return nothing
+    G .= view(g, 1:n) .+ _xsplit_pullback(s.ad, z, s.θu_of, pl.calls, g[(n + 1):end])
+    return v
+end
+
+_xsplit_optf(obj, adtype, ::Nothing; hess_prototype = nothing) =
+    OptimizationFunction(obj, adtype; hess_prototype)
+function _xsplit_optf(obj, adtype, s::_XSplit; hess_prototype = nothing)
+    plain = Optimization.OptimizationBase.instantiate_function(
+        OptimizationFunction(obj, adtype), Float64[], adtype, SciMLBase.NullParameters(); g = true, fg = true
+    )
+    fg = _XSplitFG(obj, s, plain.fg)
+    return OptimizationFunction(obj, adtype; grad = _XSplitGrad(fg), fg, hess_prototype)
+end
+struct _XSplitGrad{O}
+    fg::O
+end
+(o::_XSplitGrad)(G, z, p) = (o.fg(G, z, p); nothing)
 
 @inline _row_ctx(ctx, ::Nothing, i) = ctx
 @inline _row_ctx(ctx, rb::NamedTuple, i) = merge(ctx, (; __rowbatch = map(v -> @inbounds(v[i]), rb)))
@@ -7542,7 +7799,7 @@ function _loglikelihood_indices(
         ode_args::Tuple = (),
         ode_kwargs::Union{NamedTuple, AbstractDict} = NamedTuple(),
         serialization::SciMLBase.EnsembleAlgorithm = EnsembleThreads(),
-        cache = nothing, xtab::Bool = true
+        cache = nothing, xtab::Bool = true, stab = nothing
     )
     ode_kwargs = _as_namedtuple(ode_kwargs)
     # Fresh bindings throughout: `θ` and `η` are captured by the threaded closure
@@ -7567,7 +7824,8 @@ function _loglikelihood_indices(
     # RE-free model-function values of all selected individuals, stacked (#406); the Float32
     # twin (#412) recomputes them itself, so no table there
     c1 = cache_use isa Vector ? cache_use[1] : cache_use
-    tab = (xtab && !_twin_on(c1)) ? _refree_table(dm, θs, sel, c1) : nothing
+    # (`stab`: the table of a split pass)
+    tab = stab !== nothing ? stab : (xtab && !_twin_on(c1)) ? _refree_table(dm, θs, sel, c1) : nothing
     if serialization isa SciMLBase.EnsembleThreads
         nthreads = Threads.maxthreadid()
         caches = if cache_use isa Vector

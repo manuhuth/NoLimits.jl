@@ -308,7 +308,7 @@ end
 # The numeric M-step's OptimizationFunction: the value-and-gradient form above for
 # ForwardDiff with a single-chunk gradient (n <= 12, ForwardDiff's default chunk limit),
 # else the plain objective differentiated by `adtype`.
-function _saem_mstep_optf(obj::F, adtype, n::Int; hess_prototype = nothing) where {F}
+function _saem_mstep_optf(obj::F, adtype, n::Int; hess_prototype = nothing, split = nothing) where {F}
     if adtype isa Optimization.AutoForwardDiff && 1 <= n <= 12
         fgc = _SAEMFGCache(n)
         # Erased wrappers (#408): `obj` captures the DataModel. The dual pass inside
@@ -320,7 +320,7 @@ function _saem_mstep_optf(obj::F, adtype, n::Int; hess_prototype = nothing) wher
             hess_prototype
         )
     end
-    return _mstep_plain_optf(obj, adtype; hess_prototype)
+    return _mstep_plain_optf(obj, adtype; hess_prototype, split)
 end
 
 # Float64 return asserted for backends that differentiate the Float64 primal call (Enzyme
@@ -331,11 +331,18 @@ end
 (o::_MStepTypedObjective)(z::AbstractVector{Float64}, p) = o.f(z, p)::Float64
 (o::_MStepTypedObjective)(z, p) = o.f(z, p)
 
-_mstep_plain_optf(obj, adtype::Optimization.AutoForwardDiff; hess_prototype = nothing) =
+_mstep_plain_optf(obj, adtype::Optimization.AutoForwardDiff; hess_prototype = nothing, split = nothing) =
     OptimizationFunction(obj, adtype; hess_prototype)
-function _mstep_plain_optf(obj, adtype; hess_prototype = nothing)
+function _mstep_plain_optf(obj, adtype; hess_prototype = nothing, split = nothing)
     _require_enzyme_backend(adtype)
-    return OptimizationFunction(_MStepTypedObjective(obj), adtype; hess_prototype)
+    return _xsplit_optf(_MStepTypedObjective(obj), adtype, split; hess_prototype)
+end
+
+# Network split (#406) of an M-step objective with natural-scale parameters `θu_of(z)`.
+function _mstep_split(θu_of, dm::DataModel, batch_infos, const_cache, ll_cache, adtype, n::Int)
+    adtype isa Optimization.AutoEnzyme || return nothing
+    inds = Int[i for info in batch_infos if get_n_b(info) > 0 for i in get_inds(info)]
+    return _xsplit_setup(θu_of, dm, ll_cache, Returns(inds), adtype, n; const_cache)
 end
 
 # The M-step objectives cache their last Float64 value. Only safe where a Float64 call is
@@ -374,6 +381,18 @@ struct _SAEMQ1Objective{FZ, IT, TC, AX, D, CC, LC, BC, SS, QC, AS, SE, QF, ST, P
     cache_on::Bool
 end
 
+function _saem_q1_θu(o::_SAEMQ1Objective, θt_free_loc)
+    θt_full = ComponentArray(eltype(θt_free_loc).(o.θ_const_t), o.axs_full)
+    for name in o.free_names
+        setproperty!(θt_full, name, getproperty(θt_free_loc, name))
+    end
+    return o.inv_transform(θt_full)
+end
+struct _SAEMQ1Theta{O}
+    o::O
+end
+(t::_SAEMQ1Theta)(z) = _saem_q1_θu(t.o, t.o.θt_from_z(z))
+
 function (o::_SAEMQ1Objective)(z, p)
     any(isnan, z) && return eltype(z)(Inf)
     θt_free_loc = o.θt_from_z(z)
@@ -384,23 +403,22 @@ function (o::_SAEMQ1Objective)(z, p)
         _maxabsdiff(θt_vec, cached_θ) == 0.0 && return o.obj_cache.obj[]
     end
     T = eltype(θt_free_loc)
-    θt_full = ComponentArray(T.(o.θ_const_t), o.axs_full)
-    for name in o.free_names
-        setproperty!(θt_full, name, getproperty(θt_free_loc, name))
-    end
-    θu = o.inv_transform(θt_full)
+    θu = _saem_q1_θu(o, θt_free_loc)
+    tab = _split_tab(p)
+    θq = _xreduce(θu, tab)
     dm = o.dm
     Q = if o.q_from_stats !== nothing
         o.q_from_stats(o.s, θu, dm)
     elseif o.sa_on_params
         _saem_Q_current(
-            dm, o.batch_infos, θu, o.const_cache, o.ll_cache, o.b_chains, o.n_chains;
-            serialization = o.serialization, anneal_sds = o.anneal_sds
+            dm, o.batch_infos, θq, o.const_cache, o.ll_cache, o.b_chains, o.n_chains;
+            serialization = o.serialization, anneal_sds = o.anneal_sds, stab = tab
         )
     else
         _saem_Q(
-            dm, o.batch_infos, θu, o.const_cache, o.ll_cache, o.store;
-            serialization = o.serialization, q_cache = o.q_cache, anneal_sds = o.anneal_sds
+            dm, o.batch_infos, θq, o.const_cache, o.ll_cache, o.store;
+            serialization = o.serialization, q_cache = o.q_cache, anneal_sds = o.anneal_sds,
+            stab = tab
         )
     end
     !isfinite(Q) && return T(Inf)
@@ -1951,6 +1969,9 @@ end
     return nothing
 end
 
+const _SAEMDiagNormal = Union{_ScalMvNormal, _DiagMvNormal}
+const _SAEMScalarOutcome = Union{Normal, LogNormal, Exponential, Bernoulli, Poisson}
+
 function _saem_parse_outcome_builtin_target(dist_expr, fixed_set::Set{Symbol})
     cname = _saem_call_name(dist_expr)
     cname === nothing && return nothing
@@ -2003,9 +2024,24 @@ function _saem_parse_outcome_builtin_target(dist_expr, fixed_set::Set{Symbol})
         length(dist_expr.args) == 2 || return nothing
         λarg = dist_expr.args[2]
         return (λarg isa Symbol && λarg in fixed_set) ? λarg : nothing
+    elseif cname == :product_distribution
+        # components of one family that share the scalar targets (#719)
+        length(dist_expr.args) == 2 || return nothing
+        comp = _saem_product_component(dist_expr.args[2])
+        comp === nothing && return nothing
+        call, loopvars = comp
+        target = _saem_parse_outcome_builtin_target(call, fixed_set)
+        (target === nothing || _saem_is_prop_target(target)) && return nothing
+        # the `LogNormal` μ update averages the logs unweighted: the sd must be shared too
+        if target isa NamedTuple && haskey(target, :μ)
+            σarg = call.args[3]
+            (σarg isa Number || (σarg isa Symbol && σarg in fixed_set)) || return nothing
+        end
+        isdisjoint(_saem_collect_target_symbols!(Symbol[], target), loopvars) || return nothing
+        return target
     elseif cname == :MvNormal
-        # isotropic `MvNormal(μ, σ^2 * I)`, or the deprecated `MvNormal(μ, σ)`, with a scalar sd
-        # (checked in the autodetection, #719)
+        # isotropic covariance with one scalar sd, or the deprecated `MvNormal(μ, σ)`
+        # (scalar checked in the autodetection, #719)
         length(dist_expr.args) == 3 || return nothing
         σarg = _saem_iso_sd_symbol(dist_expr.args[3])
         return (σarg isa Symbol && σarg in fixed_set) ? σarg : nothing
@@ -2013,16 +2049,62 @@ function _saem_parse_outcome_builtin_target(dist_expr, fixed_set::Set{Symbol})
     return nothing
 end
 
-# `σ` from `σ`, `σ^2 * I`, `I * σ^2` or `abs2(σ) * I`; anything else gives `nothing`.
+# The scalar component of `F.(args...)` or `[F(args...) for i in r]` with the loop variables.
+function _saem_product_component(ex)
+    ex isa Expr || return nothing
+    loopvars = Symbol[]
+    if ex.head === :. && length(ex.args) == 2 && Meta.isexpr(ex.args[2], :tuple)
+        call = Expr(:call, ex.args[1], ex.args[2].args...)
+    elseif ex.head === :comprehension && Meta.isexpr(ex.args[1], :generator)
+        gen = ex.args[1]
+        for it in @view gen.args[2:end]
+            (Meta.isexpr(it, :(=)) && it.args[1] isa Symbol) || return nothing
+            push!(loopvars, it.args[1])
+        end
+        call = gen.args[1]
+    else
+        return nothing
+    end
+    _saem_call_name(call) in (:Normal, :LogNormal, :Exponential, :Bernoulli, :Poisson) || return nothing
+    any(a -> Meta.isexpr(a, (:parameters, :kw)), call.args) && return nothing
+    return call, loopvars
+end
+
+# `σ` from the deprecated sd `σ`, from `σ^2 * I` (also `I(n)`, `abs2(σ)`), or from a
+# `Diagonal` that repeats `σ^2`; anything else gives `nothing`.
 function _saem_iso_sd_symbol(ex)
     ex isa Symbol && return ex
-    (ex isa Expr && ex.head === :call && ex.args[1] === :* && length(ex.args) == 3) || return nothing
+    Meta.isexpr(ex, :call) || return nothing
+    _saem_call_name(ex) === :Diagonal && length(ex.args) == 2 && return _saem_const_diag_sd(ex.args[2])
+    (ex.args[1] === :* && length(ex.args) == 3) || return nothing
     a, b = ex.args[2], ex.args[3]
-    isI(x) = x === :I || x == :(LinearAlgebra.I)
-    sq = isI(a) ? b : isI(b) ? a : return nothing
-    sq isa Expr && sq.head === :call || return nothing
-    sq.args[1] === :^ && length(sq.args) == 3 && sq.args[3] == 2 && sq.args[2] isa Symbol && return sq.args[2]
-    sq.args[1] === :abs2 && length(sq.args) == 2 && sq.args[2] isa Symbol && return sq.args[2]
+    # `I(n)` only with a literal or `length` size: a model may name something else `I`
+    isI(x) = x === :I || x == :(LinearAlgebra.I) ||
+        (
+        Meta.isexpr(x, :call, 2) && x.args[1] === :I &&
+            (x.args[2] isa Integer || _saem_call_name(x.args[2]) === :length)
+    )
+    return isI(a) ? _saem_squared_sd(b) : isI(b) ? _saem_squared_sd(a) : nothing
+end
+
+function _saem_squared_sd(ex)
+    Meta.isexpr(ex, :call) || return nothing
+    ex.args[1] === :^ && length(ex.args) == 3 && ex.args[3] == 2 && ex.args[2] isa Symbol && return ex.args[2]
+    ex.args[1] === :abs2 && length(ex.args) == 2 && ex.args[2] isa Symbol && return ex.args[2]
+    return nothing
+end
+
+# `σ` from the diagonal `fill(σ^2, n)`, `fill(σ, n) .^ 2` or `σ^2 .* ones(n)`.
+function _saem_const_diag_sd(ex)
+    Meta.isexpr(ex, :call) || return nothing
+    isfill(x) = _saem_call_name(x) === :fill && length(x.args) >= 3
+    isfill(ex) && return _saem_squared_sd(ex.args[2])
+    length(ex.args) == 3 || return nothing
+    op, a, b = ex.args
+    op === :.^ && b == 2 && isfill(a) && a.args[2] isa Symbol && return a.args[2]
+    op === :.* || return nothing
+    _saem_call_name(a) === :ones && return _saem_squared_sd(b)
+    _saem_call_name(b) === :ones && return _saem_squared_sd(a)
     return nothing
 end
 
@@ -2063,8 +2145,9 @@ function _saem_autodetect_resid_var_param(dm::DataModel, fixed_set::Set{Symbol})
     for (obs, ex) in zip(obs_names, obs_exprs)
         target = _saem_parse_outcome_builtin_target(ex, fixed_set)
         target === nothing && continue
-        # `MvNormal(μ, Σ)` with a covariance-matrix parameter has no closed-form update here
-        _saem_call_name(ex) === :MvNormal && !(getproperty(θ0, target) isa Number) && continue
+        # a covariance matrix or a parameter vector (one per component) has no closed form here
+        _saem_call_name(ex) in (:MvNormal, :product_distribution) &&
+            !all(s -> getproperty(θ0, s) isa Number, _saem_collect_target_symbols!(Symbol[], target)) && continue
         push!(pairs, obs => target)
     end
 
@@ -2227,17 +2310,37 @@ end
 
 # Positions of an outcome target's symbols in the parameters of `d`, as the update writes them.
 function _saem_outcome_target_pos(d, target)
+    parts = _saem_product_parts(d)
+    parts === nothing || return _saem_outcome_target_pos(first(parts), target)
     d isa LogNormal && return [s => i for (i, s) in enumerate(_saem_lognormal_targets(target)) if s !== nothing]
-    gauss = d isa Union{Normal, _ScalMvNormal}
+    gauss = d isa Union{Normal, _SAEMDiagNormal}
     names = gauss ? (:σ, :sigma, :scale) : d isa Exponential ? (:θ, :scale, :theta) :
         d isa Bernoulli ? (:p,) : (:λ, :lambda)
     s = target isa NamedTuple ? _saem_named_target_value(target, names) : target
     return [s => (gauss ? 2 : 1) for s in _saem_collect_target_symbols!(Symbol[], s)]
 end
 
-# Parameters as the closed-form update writes them: an isotropic `MvNormal` by its sd.
-_saem_written_params(d) = Distributions.params(d)
+# Parameters as the closed-form update writes them: an isotropic or diagonal `MvNormal` by its
+# sd, a product by the parameters of its components; a value shared by all of them as a scalar.
+function _saem_written_params(d)
+    parts = _saem_product_parts(d)
+    parts === nothing && return Distributions.params(d)
+    ps = map(Distributions.params, vec(collect(parts)))
+    return ntuple(k -> _saem_shared_value(map(p -> p[k], ps)), length(first(ps)))
+end
 _saem_written_params(d::_ScalMvNormal) = (d.μ, sqrt(d.Σ.value))
+_saem_written_params(d::_DiagMvNormal) = (d.μ, _saem_shared_value(sqrt.(d.Σ.diag)))
+_saem_shared_value(v) = all(==(first(v)), v) ? first(v) : v
+_saem_same_param(p, want) = size(p) == size(want) && isapprox(p, want; rtol = 1.0e-6, atol = 1.0e-12)
+
+# The components of a product of one closed-form family, else `nothing`.
+_saem_product_parts(d) = nothing
+function _saem_product_parts(d::_UnivariateProduct)
+    parts = _outcome_parts(d)
+    family = _saem_outcome_family(first(parts))
+    same(p) = p isa _SAEMScalarOutcome && _saem_outcome_family(p) === family
+    return all(same, parts) ? parts : nothing
+end
 
 # Splits the outcome targets into those that hold what the closed-form update writes and the
 # columns where they do not (#621), such as `Normal(μ, sqrt(s))` or an `s` that is also used
@@ -2250,7 +2353,6 @@ function _saem_check_outcome_targets(dm::DataModel, resid_var_param)
     syms_of(t) = _saem_collect_target_symbols!(Symbol[], t)
     syms = filter!(s -> hasproperty(θ0, s), unique!(syms_of(targets)))
     isempty(syms) && return resid_var_param, Symbol[]
-    supported = Union{Normal, LogNormal, Exponential, Bernoulli, Poisson, _ScalMvNormal}
     base(d) = d isa Distributions.Censored ? d.uncensored : d
     wrong, used = Set{Symbol}(), Set{Symbol}()      # symbols, columns
     for s in syms
@@ -2273,14 +2375,14 @@ function _saem_check_outcome_targets(dm::DataModel, resid_var_param)
                 setproperty!(θ, s, c * getproperty(θ0, s))
                 for (r, r0) in zip(rows(θ), ref), col in keys(r)
                     d, d0 = base(r[col]), base(r0[col])
-                    d isa supported || continue
+                    _saem_outcome_family(d) === :unsupported && continue
                     p, p0 = _saem_written_params(d), _saem_written_params(d0)
                     p == p0 && continue
                     push!(used, col)
                     pos = haskey(targets, col) ? _saem_outcome_target_pos(d, targets[col]) : Pair{Symbol, Int}[]
                     prop = haskey(targets, col) && _saem_is_prop_target(targets[col])
                     want = ntuple(k -> (s => k) in pos ? (prop ? c * p0[k] : getproperty(θ, s)) : p0[k], length(p))
-                    all(isapprox.(p, want; rtol = 1.0e-6, atol = 1.0e-12)) || push!(wrong, s)
+                    all(map(_saem_same_param, p, want)) || push!(wrong, s)
                 end
             end
         end
@@ -3579,7 +3681,9 @@ end
 
 @inline function _saem_outcome_family(dist)
     d = dist isa Distributions.Censored ? dist.uncensored : dist
-    if d isa Union{Normal, _ScalMvNormal}
+    parts = _saem_product_parts(d)
+    parts === nothing || return _saem_outcome_family(first(parts))
+    if d isa Union{Normal, _SAEMDiagNormal}
         return :normal
     elseif d isa LogNormal
         return :lognormal
@@ -4348,7 +4452,9 @@ end
 # `sc`: the current σ of a proportional target (sd `σ * g`), else `nothing`.
 function _saem_push_outcome_stat(prev, dist, y, T::Type, sc = nothing)
     ismissing(y) && return prev
-    dist isa _ScalMvNormal && return _saem_push_mvnormal_stat(prev, dist, y, T)
+    dist isa _SAEMDiagNormal && return _saem_push_mvnormal_stat(prev, dist, y, T)
+    parts = _saem_product_parts(dist)
+    parts === nothing || return _saem_push_product_stat(prev, parts, y, T)
     family = _saem_outcome_family(dist)
     family == :unsupported && return nothing
     yy = T(y)
@@ -4402,7 +4508,22 @@ function _saem_push_outcome_stat(prev, dist, y, T::Type, sc = nothing)
     )
 end
 
-# Isotropic Gaussian vector or array cell (#719): the Normal statistic summed over the observed
+# Product outcome (#719): the statistics of the components summed over the observed elements.
+function _saem_push_product_stat(prev, parts, y, ::Type{T}) where {T}
+    (y isa AbstractArray && length(y) == length(parts)) || return nothing
+    vals = y isa _MaskedCell ? y.vals : y
+    st = prev
+    for k in (y isa _MaskedCell ? y.idx : (1:length(vals)))
+        v = vals[k]
+        (ismissing(v) || !isfinite(T(v))) && continue
+        st = _saem_push_outcome_stat(st, parts[k], v, T)
+        st === nothing && return nothing
+    end
+    return st
+end
+
+# Isotropic Gaussian vector or array cell (#719), also a diagonal one with equal variances
+# (checked by the target detection): the Normal statistic summed over the observed
 # elements, each counted in `n`, so σ² = s1 / n is the weighted mean squared residual over the
 # observed elements (Lean: SaemVectorScale.wmse_maximises).
 function _saem_push_mvnormal_stat(prev, dist, y, ::Type{T}) where {T}
@@ -5256,7 +5377,7 @@ function _saem_Q_core(
         store::_SAEMSampleStore;
         serialization::SciMLBase.EnsembleAlgorithm = EnsembleThreads(),
         q_cache::Union{Nothing, _SAEMQCache} = nothing,
-        anneal_sds::NamedTuple = NamedTuple()
+        anneal_sds::NamedTuple = NamedTuple(), stab = nothing
     ) where {F}
     total = zero(eltype(θ))
     store.len == 0 && return total
@@ -5279,10 +5400,10 @@ function _saem_Q_core(
         !isfinite(logf) && return Tθ(Inf)
         const_total += _batch_weight(dm, get_inds(info)) * logf
     end
-    # RE-free model-function values of all sampled batches, stacked (#406)
-    tab = _batches_refree_table(
-        dm, batch_infos, θ, ll_cache_c, findall(info -> get_n_b(info) > 0, batch_infos)
-    )
+    # RE-free model-function values of all sampled batches, stacked (#406; `stab`: of a split pass)
+    tab = stab !== nothing ? stab : _batches_refree_table(
+            dm, batch_infos, θ, ll_cache_c, findall(info -> get_n_b(info) > 0, batch_infos)
+        )
     if serialization isa SciMLBase.EnsembleThreads
         nthreads = Threads.maxthreadid()
         caches = _saem_thread_caches(dm, ll_cache, nthreads)
@@ -5338,12 +5459,12 @@ function _saem_Q(
         store::_SAEMSampleStore;
         serialization::SciMLBase.EnsembleAlgorithm = EnsembleThreads(),
         q_cache::Union{Nothing, _SAEMQCache} = nothing,
-        anneal_sds::NamedTuple = NamedTuple()
+        anneal_sds::NamedTuple = NamedTuple(), stab = nothing
     )
     return _saem_Q_core(
         _laplace_logf_batch, dm, batch_infos, θ, const_cache,
         ll_cache, store; serialization = serialization, q_cache = q_cache,
-        anneal_sds = anneal_sds
+        anneal_sds = anneal_sds, stab = stab
     )
 end
 
@@ -5402,7 +5523,7 @@ end
 function _saem_Q_current_batch(
         logf_fn::F, dm::DataModel, info::I, θ::ComponentArray,
         const_cache::REConstantsCache, cache::C, b_bi::B, n_chains::Int, wb, inv_nc,
-        anneal_sds::NamedTuple, ::Type{T}
+        anneal_sds::NamedTuple, ::Type{T}, stab = nothing
     ) where {F, I, C, B, T}
     if get_n_b(info) == 0
         # Chain-independent contribution: evaluate once at full weight.
@@ -5411,10 +5532,11 @@ function _saem_Q_current_batch(
         return (convert(T, wb * logf), true)
     end
     acc = zero(T)
+    tctx = stab === nothing ? nothing : _safe_theta_ctx(dm, info, θ, cache; tab = stab)
     for c in 1:n_chains
         logf = logf_fn(
             dm, info, θ, b_bi[c], const_cache, cache;
-            anneal_sds = anneal_sds
+            anneal_sds = anneal_sds, tctx = tctx
         )
         isfinite(logf) || return (acc, false)
         acc += wb * (inv_nc * logf)
@@ -5431,7 +5553,7 @@ function _saem_Q_current_core(
         b_chains::AbstractVector,
         n_chains::Int;
         serialization::SciMLBase.EnsembleAlgorithm = EnsembleThreads(),
-        anneal_sds::NamedTuple = NamedTuple()
+        anneal_sds::NamedTuple = NamedTuple(), stab = nothing
     ) where {F}
     Tθ = eltype(θ)
     inv_nc = one(Tθ) / n_chains
@@ -5447,7 +5569,7 @@ function _saem_Q_current_core(
             iszero(wb) && continue
             part::Tθ, ok::Bool = _saem_Q_current_batch(
                 logf_fn, dm, info, θ, const_cache, cache, b_chains[bi], n_chains, wb,
-                inv_nc, anneal_sds, Tθ
+                inv_nc, anneal_sds, Tθ, stab
             )
             ok || return Tθ(Inf)
             total += part
@@ -5487,12 +5609,12 @@ function _saem_Q_current(
         b_chains::AbstractVector,
         n_chains::Int;
         serialization::SciMLBase.EnsembleAlgorithm = EnsembleThreads(),
-        anneal_sds::NamedTuple = NamedTuple()
+        anneal_sds::NamedTuple = NamedTuple(), stab = nothing
     )
     return _saem_Q_current_core(
         _laplace_logf_batch, dm, batch_infos, θ,
         const_cache, ll_cache, b_chains, n_chains;
-        serialization = serialization, anneal_sds = anneal_sds
+        serialization = serialization, anneal_sds = anneal_sds, stab = stab
     )
 end
 
@@ -5506,11 +5628,11 @@ function _saem_Q2(
         ll_cache,
         store::_SAEMSampleStore;
         serialization::SciMLBase.EnsembleAlgorithm = EnsembleThreads(),
-        anneal_sds::NamedTuple = NamedTuple()
+        anneal_sds::NamedTuple = NamedTuple(), stab = nothing
     )
     return _saem_Q_core(
         _re_logpdf_batch, dm, batch_infos, θ, const_cache,
-        ll_cache, store; serialization = serialization, anneal_sds = anneal_sds
+        ll_cache, store; serialization = serialization, anneal_sds = anneal_sds, stab = stab
     )
 end
 
@@ -5525,12 +5647,12 @@ function _saem_Q2_current(
         b_chains::AbstractVector,
         n_chains::Int;
         serialization::SciMLBase.EnsembleAlgorithm = EnsembleThreads(),
-        anneal_sds::NamedTuple = NamedTuple()
+        anneal_sds::NamedTuple = NamedTuple(), stab = nothing
     )
     return _saem_Q_current_core(
         _re_logpdf_batch, dm, batch_infos, θ,
         const_cache, ll_cache, b_chains, n_chains;
-        serialization = serialization, anneal_sds = anneal_sds
+        serialization = serialization, anneal_sds = anneal_sds, stab = stab
     )
 end
 
@@ -6685,26 +6807,31 @@ function _fit_model(
                     _, _, _q2_from_z, _z_from_q2 = _precondition_maps(
                         get_model(dm), q2_free_now, θt_q2, axs_q2, _precondition_on(method)
                     )
-                    function obj_q2(z, p)
-                        any(isnan, z) && return eltype(z)(Inf)
+                    function θu_q2_of(z)
                         ψt_ca = _q2_from_z(z)
-                        T = eltype(ψt_ca)
-                        θt_full_q2 = ComponentArray(T.(collect(θt_full_q2_base)), axs_full_q2)
+                        θt_full_q2 = ComponentArray(eltype(ψt_ca).(collect(θt_full_q2_base)), axs_full_q2)
                         for name in q2_free_now
                             setproperty!(θt_full_q2, name, getproperty(ψt_ca, name))
                         end
-                        θu_q2 = inv_transform(θt_full_q2)
+                        return inv_transform(θt_full_q2)
+                    end
+                    function obj_q2(z, p)
+                        any(isnan, z) && return eltype(z)(Inf)
+                        θu_q2 = θu_q2_of(z)
+                        T = eltype(θu_q2)
+                        tab = _split_tab(p)
+                        θq = _xreduce(θu_q2, tab)
                         Q2val = if method.saem.mstep_sa_on_params
                             _saem_Q2_current(
-                                dm, batch_infos, θu_q2, const_cache, ll_cache,
+                                dm, batch_infos, θq, const_cache, ll_cache,
                                 b_chains, effective_n_chains; serialization = mstep_serialization,
-                                anneal_sds = anneal_sds
+                                anneal_sds = anneal_sds, stab = tab
                             )
                         else
                             _saem_Q2(
-                                dm, batch_infos, θu_q2, const_cache, ll_cache,
+                                dm, batch_infos, θq, const_cache, ll_cache,
                                 sample_store; serialization = mstep_serialization,
-                                anneal_sds = anneal_sds
+                                anneal_sds = anneal_sds, stab = tab
                             )
                         end
                         isfinite(Q2val) || return T(Inf)
@@ -6717,7 +6844,10 @@ function _fit_model(
                         prior_support = prior_term !== nothing
                     )
                     optf_q2 = _mstep_plain_optf(
-                        obj_q2, method.adtype; hess_prototype = _hess_prototype(method.optimizer)
+                        obj_q2, method.adtype; hess_prototype = _hess_prototype(method.optimizer),
+                        split = _mstep_split(
+                            θu_q2_of, dm, batch_infos, const_cache, ll_cache, method.adtype, length(θt_q2)
+                        )
                     )
                     z0_q2 = _z_from_q2(θ0_q2)
                     prob_q2 = use_bounds_q2 ?
@@ -6818,7 +6948,11 @@ function _fit_model(
 
                 optf = _saem_mstep_optf(
                     obj_only, method.adtype, length(θt_free);
-                    hess_prototype = _hess_prototype(method.optimizer)
+                    hess_prototype = _hess_prototype(method.optimizer),
+                    split = obj_only.q_from_stats !== nothing ? nothing : _mstep_split(
+                            _SAEMQ1Theta(obj_only), dm, batch_infos, const_cache, ll_cache,
+                            method.adtype, length(θt_free)
+                        )
                 )
                 lb, ub, use_bounds, θ0_init = _resolve_optim_bounds(
                     fe, free_names_iter, collect(θt_free), method.optimizer,
