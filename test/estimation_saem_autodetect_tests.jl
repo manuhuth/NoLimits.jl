@@ -702,6 +702,8 @@ end
             (:(Normal(a + η, s)), :(Normal(a, ω)), (; y = :s, z = :ω), (; y = :s), [:s]),
             # hidden at the prior mean of η
             (:(Normal(a, s * exp(η))), :(Normal(a, σ)), (; y = :s, z = :σ), (; z = :σ), [:s, :σ]),
+            # the model fails for an `a` above its start value
+            (:(Normal(a + η + sqrt(0.1 - a), 1.0 * s)), :(Normal(a, s)), :s, :s, [:s]),
         )
         ext = @eval @Model begin
             @covariates begin

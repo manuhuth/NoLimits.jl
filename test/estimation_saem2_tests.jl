@@ -510,11 +510,12 @@ end
 
 @testset "SAEM Baum–Welch closed form: emissions that the update does not fit" begin
     # One mean for both states, sds that grow with the means, an sd in a third entry of the means, a
-    # mean used under a second name, a mean in the differential equation, items listed state by state.
-    # Only y7 has a closed form.
+    # mean used under a second name, a mean in the differential equation, items listed state by state,
+    # joint and mixture emissions, an sd that differs between rows once `β` is not 0. Only y7 has a closed form.
     model = @Model begin
         @covariates begin
             t = Covariate()
+            x = Covariate()
         end
         @fixedEffects begin
             m1 = RealNumber(0.5)
@@ -528,6 +529,10 @@ end
             q = RealVector([0.2, 0.3, 0.7, 0.6]; scale = fill(:logit, 4))
             m7 = RealVector([0.0, 2.0])
             s7 = RealNumber(1.0; scale = :log)
+            m8 = RealVector([0.0, 1.0, 2.0, 3.0])
+            m9 = RealVector([0.0, 1.0, 4.0])
+            m10 = RealVector([0.0, 2.0])
+            β = RealNumber(0.0)
         end
         @randomEffects begin
             η = RandomEffect(Normal(0.0, 1.0); column = :ID)
@@ -550,11 +555,14 @@ end
             y5 ~ DiscreteTimeDiscreteStatesHMM([0.8 0.2; 0.3 0.7], (Normal(m5[1], s5), Normal(m5[2], s5)), Categorical([0.5, 0.5]))
             y6 ~ MVDiscreteTimeDiscreteStatesHMM([0.8 0.2; 0.3 0.7], ((Bernoulli(q[1]), Bernoulli(q[2])), (Bernoulli(q[3]), Bernoulli(q[4]))), Categorical([0.5, 0.5]))
             y7 ~ DiscreteTimeDiscreteStatesHMM([0.8 0.2; 0.3 0.7], (Normal(m7[1] + η, s7), Normal(m7[2] + η, s7)), Categorical([0.5, 0.5]))
+            y8 ~ MVDiscreteTimeDiscreteStatesHMM([0.8 0.2; 0.3 0.7], (product_distribution([Normal(m8[1], 1.0), Normal(m8[2], 1.0)]), product_distribution([Normal(m8[3], 1.0), Normal(m8[4], 1.0)])), Categorical([0.5, 0.5]))
+            y9 ~ DiscreteTimeDiscreteStatesHMM([0.8 0.2; 0.3 0.7], (MixtureModel([Normal(m9[1], 1.0), Normal(m9[2], 1.0)], [0.5, 0.5]), Normal(m9[3], 1.0)), Categorical([0.5, 0.5]))
+            y10 ~ DiscreteTimeDiscreteStatesHMM([0.8 0.2; 0.3 0.7], (Normal(m10[1], exp(β * x)), Normal(m10[2], exp(β * x))), Categorical([0.5, 0.5]))
             z ~ Normal(mu[1] + u(t) + η, 0.3)
         end
     end
-    y = [0.1, 2.1, 1.9, 0.2]
-    df = DataFrame(ID = [1, 1, 2, 2], t = [0.0, 1.0, 0.0, 1.0], z = y, y1 = y, y2 = y, y3 = y, y4 = y, y5 = y, y6 = [[0, 1], [1, 1], [0, 0], [1, 0]], y7 = y)
+    y, yy = [0.1, 2.1, 1.9, 0.2], [[0.1, 1.1], [2.0, 3.1], [0.0, 0.9], [1.9, 2.8]]
+    df = DataFrame(ID = [1, 1, 2, 2], t = [0.0, 1.0, 0.0, 1.0], x = [0.0, 1.0, 1.0, 0.0], z = y, y1 = y, y2 = y, y3 = y, y4 = y, y5 = y, y6 = [[0, 1], [1, 1], [0, 0], [1, 0]], y7 = y, y8 = yy, y9 = y, y10 = y)
     dm = DataModel(model, df; primary_id = :ID, time_col = :t)
     detected = NoLimits._saem_autodetect_hmm_emission_params(dm, Set(NoLimits.get_names(model.fixed.fixed)))
     @test keys(detected) == (:y7,)

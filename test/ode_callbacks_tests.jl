@@ -127,10 +127,13 @@ using Distributions
             model, df_evt; primary_id = :ID, time_col = :t
         )
         # Doses coded in ADDL or SS are not given, which is warned about; SS = 99 is no code.
-        for (c, v, warned) in ((:ADDL, 2, true), (:ss, 1, true), (:SS, 99, false))
+        for (c, v, ii, none, warned) in (
+                (:ADDL, 2, 24, 0, true), (:ss, 1, 24, 0, true), (:SS, 99, 24, 0, false),
+                (:ADDL, "2", "24", ".", true), (:SS, "1", "24", ".", true),
+            )
             df_c = copy(df_evt)
-            df_c.II = [0, 24, 0]
-            df_c[!, c] = [0, v, 0]
+            df_c.II = [none, ii, none]
+            df_c[!, c] = [none, v, none]
             logs, _ = Test.collect_test_logs() do
                 @test _ll(df_c; use_events = true) == ll_evt
             end

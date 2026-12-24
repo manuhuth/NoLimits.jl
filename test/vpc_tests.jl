@@ -192,6 +192,9 @@ _vpc_line_y(fig) = [
     d = NoLimits.sample_posterior(bv; n_draws = 5, rng = Random.Xoshiro(1), return_names = true)
     @test [θ.ω for θ in θs] ≈ d.draws[:, findfirst(==("ω"), string.(d.names))]
     @test allunique(θ.ω for θ in θs)
+    # a fit without its data
+    bv = fit_model(fx_re_prior_dm(), NoLimits.BayesVEM(); rng = Random.Xoshiro(1), store_data_model = false)
+    @test plot_vpc(bv; dm = fx_re_prior_dm(), mcmc_draws = 5, n_bins = 3) !== nothing
 end
 
 @testset "plot_vpc constants_re and unsupported serialization" begin

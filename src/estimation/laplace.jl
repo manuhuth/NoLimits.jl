@@ -1530,7 +1530,8 @@ Inner-EBE optimizer for [`Laplace`](@ref), [`FOCEI`](@ref) and [`GHQuadrature`](
 on the same AD gradient/Hessian the Laplace approximation already uses. Where `-H` is
 not positive definite the step takes the absolute eigenvalues of `-H` in the coordinates
 scaled by its diagonal, so it does not depend on the units of the random effects, and is
-at most one unit long in those coordinates (block-arrow batches: a diagonal shift of `-H`).
+at most one unit long in those coordinates (block-arrow batches with more than `max_dim`
+random effects: a diagonal shift of `-H`, which stays cheap for many of them).
 
 It is the default inner optimizer of `Laplace` and `GHQuadrature`
 (`NewtonInner(x_abstol = 1e-8)`); FOCEI defaults to its Gauss-Newton variant
@@ -5021,9 +5022,9 @@ function _warn_singular_modes(
     isempty(ids) && return false
     shown = length(ids) > 10 ? join(ids[1:10], ", ") * ", ..." : join(ids, ", ")
     why = ghq ?
-        "The quadrature nodes are spread by this curvature, so no `level` is accurate near such points, and the optimizer can stop on one. The fit is marked as not converged; refit from other starting values or with SAEM." :
-        "The Laplace objective grows without bound towards such points, so the optimizer can stop on one, and the Gaussian approximation is not reliable near it. The fit is marked as not converged. GHQuadrature does not rely on this approximation."
-    @warn "$(label): at the estimate the empirical Bayes mode of $(length(ids)) individual(s) ($(get_primary_id(dm)): $(shown)) is at or near a point where it splits into several modes: its curvature is almost cancelled there (smallest eigenvalue of -H relative to the random-effect prior precision below $(_SINGULAR_MODE_TOL)). $(why)"
+        "The quadrature nodes are spread by this curvature, so no `level` is accurate near such points, and the optimizer can stop on one." :
+        "The Laplace objective grows without bound towards such points, so the optimizer can stop on one, and the Gaussian approximation is not reliable near it. GHQuadrature spreads its nodes by the same curvature and does not help there."
+    @warn "$(label): at the estimate the empirical Bayes mode of $(length(ids)) individual(s) ($(get_primary_id(dm)): $(shown)) is at or near a point where it splits into several modes: its curvature is almost cancelled there (smallest eigenvalue of -H relative to the random-effect prior precision below $(_SINGULAR_MODE_TOL)). $(why) The fit is marked as not converged; refit from other starting values or with SAEM."
     return true
 end
 
@@ -5794,7 +5795,7 @@ function _onepass_J_x_inner(
                 "Laplace needs third-order ForwardDiff derivatives through the ODE solve, " *
                     "which failed with ODE solver $(nameof(typeof(alg))) ($(_brief_error_message(err))). " *
                     "Some solvers do not support this (e.g. Rosenbrock23, whose Jacobian reuse is Float64-typed); " *
-                    "if the solver is the cause, use Rodas5P() or AutoTsit5(Rodas5P()) via set_solver_config, or FOCEI."
+                    "if the solver is the cause, use Rodas5P() or AutoTsit5(Rodas5P(); dtfac = 1) via set_solver_config, or FOCEI."
             )
         )
     end

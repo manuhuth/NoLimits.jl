@@ -115,7 +115,13 @@ A batch is drawn only every `nbatches / |B|` iterations on average, so `maxiters
 `SAEM`, have to grow by about this factor. With small batches the stopping tests can pass on the
 noise of the draws. `SAEM` therefore marks a mini-batch fit as converged only if the score check at
 the estimate confirms it (see [Convergence and Early Stopping](saem.md#Convergence-and-Early-Stopping)).
-The check draws all batches 50 times or more after the last iteration. `MCEM` has no such check.
+The check draws all batches 50 times after the last iteration, up to 350 times in total when its
+Monte Carlo error is large, and `louis_draws` times more when the spread of a random effect has no
+full scale step. Its memory grows with the number of batches times the square of the number of free
+coordinates. `SAEM(; louis = false)` leaves the check out. It also does not exist with more than 30
+free fixed-effect coordinates or with `anneal_to_fixed`. Without the check a mini-batch fit is always
+reported as not converged; to confirm it, start a full-data fit at its estimate
+(`theta_0_untransformed`). `MCEM` has no such check.
 
 ### Choice of the Default
 
@@ -168,7 +174,9 @@ budget multiplied by `nbatches / |B|` (the same number of E-step draws per indiv
 the full fit), the incremental variant had the smaller error in all 8 pairs. The
 incremental variant evaluates the M-step on all batches, so its time per iteration was 77
 to 90 percent of the full fit for these models; it saves more when the E-step dominates
-the cost of an iteration.
+the cost of an iteration. The SAEM rows were measured before `SAEM` had the score check
+after the fit, and the incremental ones before it drew every batch in the burn-in iterations;
+both add time.
 
 ## API
 

@@ -749,7 +749,7 @@ function _hmm_ct_filter_values(x::Vector{V}, n::Int, K::Int, mode::Symbol, obser
             for k in 1:K
                 lwbar = vs[k, t + 1] * (one(V) + vbar[k] - c)
                 Ebar[k, t] = lwbar
-                ubar[k] = iszero(_primal(qs[k, t])) ? zero(V) : lwbar / qs[k, t]
+                ubar[k] = iszero(_primal(qs[k, t])) ? zero(V) : _hmm_div(lwbar, qs[k, t])
             end
         else
             ubar .= vbar

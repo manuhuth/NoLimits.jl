@@ -593,6 +593,26 @@ end
         @test sum(Ec[:, 2]) ≈ 1
     end
 
+    # derivatives of the adjoints (Laplace's Hessian and its gradient) where state 1 falls c log units behind
+    # and the last row brings it back: the quotients of the reverse pass must not overflow
+    d1(g, x) = ForwardDiff.derivative(g, x)
+    d2(g, x) = d1(z -> d1(g, z), x)
+    dir = sin.(1:(2 * count(obs)))
+    for c in (200, 370, 500, 650)
+        Ec = copy(Ev)
+        Ec[1, 2:n] .= Ev[2, 2:n]
+        Ec[1, 2] -= c
+        Ec[1, n] += c
+        em(ε) = vec(Ec[:, obs]) .+ ε .* dir
+        dt(ε) = NoLimits._hmm_dt_filter_values([v0; vec(P); em(ε)], ones(Int, n), [1], obs, 2, typeof(ε))[4]
+        ct(ε) = NoLimits._hmm_ct_filter_values([v0; vec(Q(a)); Δ; em(ε)], n, 2, :auto, obs, typeof(ε))[4]
+        for (h, Pt) in ((dt, t -> big.(P)), (ct, t -> E(big(a), big(Δ[t]))))
+            href(ε) = ForwardDiff.gradient(z -> ref(big.(v0), Pt, full(reshape(z, 2, :))), em(ε))
+            @test vec(d1(h, 0.0)[:, obs]) ≈ Float64.(d1(href, big(0.0))) rtol = 1.0e-10
+            @test vec(d2(h, 0.0)[:, obs]) ≈ Float64.(d2(href, big(0.0))) rtol = 1.0e-10
+        end
+    end
+
     # Laplace's derivatives in η, which does not enter Q, belong to the same paths as the value
     model = @Model begin
         @fixedEffects begin
@@ -611,7 +631,6 @@ end
         end
     end
     lp(m, y, η) = ismissing(y) ? zero(η) : y * (log(m) + η) - m * exp(η) - log(factorial(big(y)))
-    d2(g, x) = ForwardDiff.derivative(z -> ForwardDiff.derivative(g, z), x)
     for ys in (ys, [3, 2, 250, missing, 210, 190, 205, 200, 180])      # state 1 is needed again, or not
         dm = DataModel(model, DataFrame(ID = 1, t = cumsum(Δ), dt = Δ, y = ys); primary_id = :ID, time_col = :t)
         θ, cache = NoLimits.get_θ0_untransformed(dm.model.fixed.fixed), build_ll_cache(dm)

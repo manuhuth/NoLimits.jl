@@ -453,8 +453,10 @@ end
 # for them. Some tables fill SS with 99 (and II = 0) on ordinary rows.
 function _warn_dose_codes(model, df, evt_idx)
     cols = Dict(uppercase(string(c)) => c for c in propertynames(df) if !_is_covariate_column(model, c))
+    # A column with "." on the other rows is read as text.
+    number(v) = v isa AbstractString ? something(tryparse(Float64, v), missing) : v
     coded(name, test) = haskey(cols, name) ?
-        [v isa Real && test(v) for v in _get_col(df, cols[name])[evt_idx]] : falses(length(evt_idx))
+        [v isa Real && test(v) for v in number.(_get_col(df, cols[name])[evt_idx])] : falses(length(evt_idx))
     any(coded("ADDL", >(0)) .| (coded("SS", in((1, 2))) .& coded("II", >(0)))) || return nothing
     @warn "The columns ADDL, SS and II are not supported and are ignored: each event row gives one dose, although some rows have ADDL > 0 or SS = 1. Write the additional doses as rows of their own (for a steady state, enough doses before the first observation)."
     return nothing

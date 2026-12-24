@@ -744,6 +744,10 @@ end
         @test NoLimits.get_data_model(r) === dm
         @test NoLimits.get_method(r).saem.update_schedule == 2
     end
+    # `louis = false` leaves out the check at the estimate, without which no mini-batch fit counts as converged
+    r = fit_model(dm, NoLimits.MiniBatch(NoLimits.SAEM(; louis = false, fast...); schedule = 2); rng = MersenneTwister(1))
+    @test !NoLimits.get_converged(r) && isempty(NoLimits.get_notes(r).score_checks)
+    @test any(contains("`louis = false`"), NoLimits.get_notes(r).not_converged)
     # a draw that is impossible at the new parameters gives no statistics, a bug still stops the fit
     @test NoLimits._saem_try_stats(() -> throw(DomainError(-1.0))) == (NamedTuple(), false)
     @test_throws ErrorException NoLimits._saem_try_stats(() -> error("bug"))

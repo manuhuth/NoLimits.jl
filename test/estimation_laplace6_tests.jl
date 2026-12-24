@@ -1178,9 +1178,13 @@ end
     df = copy(fx_re_df())
     df.y[1] = 1.0e200
     dm = DataModel(fx_re_model(), df; primary_id = :ID, time_col = :t)
-    r = @test_logs (:warn, r"never became finite") match_mode = :any fit_model(dm, NoLimits.Laplace())
-    @test NoLimits.get_objective(r) == Inf
-    @test NoLimits.get_converged(r) === false
+    for m in (NoLimits.Laplace(), NoLimits.GHQuadrature(level = 1))
+        logs, r = Test.collect_test_logs(() -> fit_model(dm, m); min_level = Base.CoreLogging.Warn)
+        warned(s) = any(l -> occursin(s, string(l.message)), logs)
+        @test warned("never became finite") && !warned("splits into several modes")
+        @test NoLimits.get_objective(r) == Inf
+        @test NoLimits.get_converged(r) === false
+    end
 end
 
 # Optimization.jl builds a fused AD `fg!` from the objective whenever the

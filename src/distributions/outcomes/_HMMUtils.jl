@@ -174,6 +174,17 @@ end
     return log((p * exp2(Float64(h))) * exp2(Float64(-e - h))) + e * log(2.0)
 end
 
+# a / q for a state probability q, rescaled in the same way: the partials of a quotient carry 1/q², in
+# Duals nested twice 1/q⁴ and three times 1/q⁸, which overflow for a tiny q.
+@inline function _hmm_div(a, q)
+    v = _primal(q)
+    (v > 0 && v < 1.0e-30) || return a / q
+    e = exponent(v)
+    h = -e ÷ 2
+    s, r = exp2(Float64(h)), exp2(Float64(-e - h))
+    return ((a * s) * r) / ((q * s) * r)
+end
+
 # Posterior from per-state log weights lw (log prior + log emission) with
 # lse = _hmm_logsumexp(lw), normalized in log space so it survives emission
 # densities that all underflow. States beyond the logsumexp cutoff get exactly 0.
@@ -574,7 +585,7 @@ function _hmm_dt_filter_values(x::Vector{V}, group, reps, observed, K::Int, ::Ty
             for k in 1:K
                 lwbar = vs[k, t + 1] * (one(V) + vbar[k] - c)
                 Ebar[k, t] = lwbar
-                qbar[k] = iszero(_primal(qs[k, t])) ? zero(V) : lwbar / qs[k, t]
+                qbar[k] = iszero(_primal(qs[k, t])) ? zero(V) : _hmm_div(lwbar, qs[k, t])
             end
         else
             for k in 1:K

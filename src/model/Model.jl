@@ -69,9 +69,9 @@ Configuration for the ODE solver used when integrating the `@DifferentialEquatio
 # Fields
 - `alg`: ODE algorithm (e.g. `Tsit5()`, `Rodas5P()`). `nothing` solves with `Tsit5()`, which
   gets a fifth of the step budget `maxiters` (default: 5000 steps, and 500 more for each event
-  and covariate knot), and repeats a failed solve with `AutoTsit5(Rodas5P())`, which switches to the stiff method when
-  the problem needs it. A model whose solves are stiff at its start values uses
-  `AutoTsit5(Rodas5P())` directly, as do gradients with `AutoEnzyme()`. Pass `Tsit5()` for a
+  and covariate knot), and repeats a failed solve with `AutoTsit5(Rodas5P(); dtfac = 1)`, which
+  switches to the stiff method when the problem needs it. A model whose solves are stiff at its
+  start values uses this pair directly, as do gradients with `AutoEnzyme()`. Pass `Tsit5()` for a
   non-stiff model that should never switch.
 - `kwargs::NamedTuple`: keyword arguments forwarded to `solve` (e.g. `abstol`, `reltol`).
 - `args::Tuple`: positional arguments forwarded to `solve`.
@@ -91,7 +91,7 @@ Configuration for the ODE solver used when integrating the `@DifferentialEquatio
   - `:diagonal` — require a whole-system diagonal linear ODE; error otherwise.
 - `fallback_alg`: ODE algorithm used to re-solve the same problem (same `kwargs`/`args`)
   when the solve with `alg` does not return a successful retcode, e.g. `Tsit5()` as `alg`
-  with a step budget in `kwargs` and `AutoVern7(Rodas5P())` as fallback. The failed first
+  with a step budget in `kwargs` and `AutoVern7(Rodas5P(); dtfac = 1)` as fallback. The failed first
   attempt is silent. `nothing` (default) means no second attempt.
 - `stiffness_check`: threshold for solving with `fallback_alg` directly, skipping the
   attempt with `alg` (default `2.0e4`, `nothing` disables it; no effect without a
@@ -204,6 +204,13 @@ end
 
 _de_inline(ex, d) = ex isa Symbol ? get(d, ex, ex) : ex isa Expr ? Expr(ex.head, (_de_inline(a, d) for a in ex.args)...) : ex
 
+# `t / λ > 0` switches at t = 0 for every λ: in a product, only the factor with the time moves it.
+function _de_time_factor(ex)
+    ex isa Expr && ex.head === :call && ex.args[1] in (:*, :/) || return ex
+    timed = filter(a -> !isdisjoint(_nl_collect_free_syms!(Set{Symbol}(), a), (:t, :ξ)), ex.args[2:end])
+    return length(timed) == 1 ? _de_time_factor(timed[1]) : ex
+end
+
 # Walks `ex`, helper calls included: `smooth` gets the symbols that reach its value other than
 # through a comparison, `switch` those in a comparison with the time.
 function _de_split_syms!(smooth::Set{Symbol}, switch::Set{Symbol}, ex, helpers::Vector{HelperDef})
@@ -211,6 +218,8 @@ function _de_split_syms!(smooth::Set{Symbol}, switch::Set{Symbol}, ex, helpers::
     ex isa Expr || return smooth
     f = ex.head === :call && ex.args[1] isa Symbol ? ex.args[1] : nothing
     if ex.head === :comparison || f !== nothing && Base.operator_precedence(f) == Base.operator_precedence(:<)
+        # not in a chain: `0 < t / λ < 1` also compares with 1
+        f !== nothing && any(a -> a isa Number && iszero(a), ex.args) && (ex = Expr(:call, map(_de_time_factor, ex.args)...))
         syms = _nl_collect_free_syms!(Set{Symbol}(), ex)
         isdisjoint(syms, (:t, :ξ)) || union!(switch, syms)
         return smooth
@@ -588,7 +597,7 @@ arguments and replaces the existing configuration.
 
 # Keyword Arguments
 - `alg`: ODE algorithm (e.g. `Tsit5()`). `nothing` solves with `Tsit5()` and uses
-  `AutoTsit5(Rodas5P())` for stiff models and failed solves (see [`ODESolverConfig`](@ref)).
+  `AutoTsit5(Rodas5P(); dtfac = 1)` for stiff models and failed solves (see [`ODESolverConfig`](@ref)).
 - `kwargs = NamedTuple()`: keyword arguments forwarded to `solve`.
 - `args = ()`: positional arguments forwarded to `solve`.
 - `saveat_mode::Symbol = :dense`: save-time mode (`:dense`, `:saveat`, or `:auto`).

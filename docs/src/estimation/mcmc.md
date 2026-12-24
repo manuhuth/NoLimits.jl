@@ -142,7 +142,7 @@ res = fit_model(
     theta_0_untransformed=get_params(fit; scale=:untransformed),
 )
 
-using MCMCChains
+using MCMCChains   # add it once with Pkg.add("MCMCChains")
 summarystats(get_chain(res))   # the `rhat` values should be close to 1
 ```
 

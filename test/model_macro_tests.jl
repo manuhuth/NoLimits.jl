@@ -396,6 +396,35 @@ end
             end
         )
     end
+    # A state `I` leaves `I` the identity matrix, unless the calling module has its own `I`.
+    sir = quote
+        @Model begin
+            @fixedEffects begin
+                ω = RealNumber(0.5, scale = :log)
+            end
+            @covariates begin
+                t = Covariate()
+            end
+            @randomEffects begin
+                η = RandomEffect(MvNormal(zeros(2), ω^2 * I); column = :ID)
+            end
+            @DifferentialEquation begin
+                D(I) ~ -exp(η[1]) * I
+            end
+            @initialDE begin
+                I = 1.0
+            end
+            @formulas begin
+                y ~ Normal(I(t) + η[2], 1.0)
+            end
+        end
+    end
+    m = Core.eval(mod_g, sir)
+    dists = create_random_effect_distribution(m.random.random)
+    θ = get_θ0_untransformed(m.fixed.fixed)
+    @test var(dists(θ, (;), get_model_funs(m), get_helper_funs(m)).η) ≈ [0.25, 0.25]
+    Core.eval(mod_g, :(I = 0.01))
+    @test_throws "RandomEffect `η` references I" Core.eval(mod_g, sir)
 
     # A misspelled random-effect distribution used to fail only at fit time (#312).
     @test_throws "calls undefined function(s) Normall" @Model begin
@@ -862,19 +891,22 @@ end
 end
 
 @testset "Model macro warns about parameters that move a switch" begin
-    # not t3, k and the data column TI
-    @test_logs (:warn, r"uses T1, t2, t4 in comparisons") @Model begin
+    # not t3, k, the data column TI and the scale λ, whose guards switch at T1 and 0
+    @test_logs (:warn, r"uses T1, t2, t4, t5 in comparisons") @Model begin
         @helpers begin
             step(t, a) = pos(t - a)
             pos(x) = x > 0 ? 1.0 : 0.0
             gate(t, d) = t < d ? 1 / d : 0.0
+            weib(z, k) = z > 0 ? k * z^(k - 1) : 0.0
         end
         @fixedEffects begin
             lt1 = RealNumber(0.3)
             t2 = RealNumber(3.0)
             t3 = RealNumber(4.0)
             t4 = RealNumber(6.0)
+            t5 = RealNumber(8.0)
             k = RealNumber(0.2)
+            λ = RealNumber(2.0)
         end
         @covariates begin
             t = Covariate()
@@ -888,8 +920,8 @@ end
             TI = c.TI
         end
         @DifferentialEquation begin
-            on(t) = ifelse(t - T1 > 0, 1.0, 0.0) * step(t, t2) + (t < TI ? k : 0.0)
-            D(x) ~ on(t) + max(t - t3, 0.0) - gate(t, t4) * x
+            on(t) = ifelse((t - T1) / λ > 0, 1.0, 0.0) * step(t, t2) + (0 < t / t5 < 1 ? k : 0.0)
+            D(x) ~ on(t) + max(t - t3, 0.0) - gate(t, t4) * x + weib(k * t / λ, k) / λ + (t < TI ? k : 0.0)
         end
         @initialDE begin
             x = 0.0

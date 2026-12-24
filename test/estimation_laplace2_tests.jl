@@ -364,6 +364,8 @@ end
     @test ForwardDiff.hessian(gq, x0)[1:3, 1:3] ≈ HF rtol = 1.0e-4
     # no warning for these batches; the mixed batch keeps the exact Hessian, with the warning
     @test_logs NoLimits._ghq_warn_nonsmooth(dm, infos, θ, cc, llc)
+    # a scale that is invalid at the start does not throw: the fit moves the start later
+    @test_logs NoLimits._ghq_warn_nonsmooth(dm, infos, ComponentArray(θ; ω = -0.4), cc, llc)
     bz, infz, ccz, _, cache = NoLimits._empirical_bayes_batches(dmz, θ)
     lz = cache isa AbstractVector ? cache[1] : cache
     @test_logs (:warn, r"GHQuadrature: .* no closed-form Fisher information") NoLimits._ghq_warn_nonsmooth(

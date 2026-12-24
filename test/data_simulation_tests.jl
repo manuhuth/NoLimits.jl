@@ -735,6 +735,14 @@ end
     @test df.n === cols[1] && df.m === cols[2]
     NoLimits._narrow_sim_cols!(df, types)
     @test df.n == [7, 2] && eltype(df.n) == Int
+    # an all-missing column takes array draws without being replaced
+    df = DataFrame(z = Vector{Missing}(missing, 2))
+    types = NoLimits._widen_sim_cols!(df, [:z])
+    col = df.z
+    foreach(i -> NoLimits._set_sim_cell!(df, i, :z, [1.0, i]), 1:2)
+    @test df.z === col
+    NoLimits._narrow_sim_cols!(df, types)
+    @test eltype(df.z) == Vector{Float64}
 end
 
 @testset "simulate_data returns NaN where the ODE solve fails" begin

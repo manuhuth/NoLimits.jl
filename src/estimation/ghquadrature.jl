@@ -1015,7 +1015,12 @@ function _ghq_warn_nonsmooth(dm::DataModel, batch_infos, θu, const_cache, ll_ca
     θ_re = _symmetrize_psd_params(θu, get_fixed(get_model(dm)))
     any(batch_infos) do info
         get_n_b(info) > 0 || return false
-        m = build_re_measure_from_batch(info, θ_re, const_cache, dm, c)
+        m = try
+            build_re_measure_from_batch(info, θ_re, const_cache, dm, c)
+        catch err   # a scale that is invalid at the start: the fit moves the start later
+            _is_numeric_error(err) || rethrow()
+            return false
+        end
         (m isa CompositeRE && !m.unbounded) || return false
         b0 = _laplace_default_b0(dm, info, θ_re, const_cache, c)
         return _nonsmooth_class(dm, info, θ_re, b0, const_cache, c) == 1
@@ -1438,7 +1443,7 @@ function _fit_model_scalar(
     ) && (converged = false)
     # Where a mode splits the nodes are spread far too wide, and the fit can end there as a
     # Laplace fit does. Batches with bounded random effects use another rule.
-    singular = !_edge_possible(dm) && _warn_singular_modes(
+    singular = isfinite(final_obj) && !_edge_possible(dm) && _warn_singular_modes(
         ebe_cache, dm, batch_infos, θ_hat_u, const_cache, ll_cache,
         string(nameof(typeof(method))); ghq = true
     )

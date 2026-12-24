@@ -94,15 +94,15 @@ number of random effects, or fixing one of them with `constants_re`, is often th
 ## The ODE solver fails or the fit is very slow
 
 - **Stiffness.** By default, NoLimits solves with `Tsit5()` and repeats a failed solve with
-  `AutoTsit5(Rodas5P())`, which switches to a stiff method when the problem needs it. A model
-  that is stiff at the start values declared in `@fixedEffects` uses `AutoTsit5(Rodas5P())`
+  `AutoTsit5(Rodas5P(); dtfac = 1)`, which switches to a stiff method when the problem needs it.
+  A model that is stiff at the start values declared in `@fixedEffects` uses this pair
   directly. Name it as `alg` if the model is stiff only at other values. To pick a different
   solver, as in the
   [Neural Differential Equations](tutorials/mixed-effects-nn-saem.md) tutorial, pass it with the
   solver tolerances in `kwargs`:
 
   ```julia
-  model = set_solver_config(model; alg = AutoTsit5(Rosenbrock23()), kwargs = (; abstol = 1.0e-6, reltol = 1.0e-6))
+  model = set_solver_config(model; alg = AutoTsit5(Rosenbrock23(); dtfac = 1), kwargs = (; abstol = 1.0e-6, reltol = 1.0e-6))
   ```
 
   Each keyword call rebuilds the whole solver configuration from the defaults, so pass every
@@ -111,7 +111,7 @@ number of random effects, or fixing one of them with `constants_re`, is often th
   can be combined with a stiff fallback that re-solves only the failed solves:
 
   ```julia
-  model = set_solver_config(model; alg = Tsit5(), fallback_alg = AutoVern7(Rodas5P()),
+  model = set_solver_config(model; alg = Tsit5(), fallback_alg = AutoVern7(Rodas5P(); dtfac = 1),
                             kwargs = (; maxiters = 10^4, abstol = 1.0e-8, reltol = 1.0e-8))
   ```
 

@@ -363,16 +363,16 @@
   LikelihoodProfiler needs version 1.5.4 or newer (#748).
 - `Laplace`, `FOCEI`, `GHQuadrature`, `SAEM`, `MCEM` and `VEM`: the joint density of a batch no longer
   looks at the random-effect levels of all individuals, so the time of a fit grows with the number
-  of individuals and not with its square (#NNN).
+  of individuals and not with its square (#751).
 - The check for singular modes after a `Laplace` fit uses the block structure of crossed designs
-  (#NNN).
+  (#751).
 - A random effect whose distribution uses another random effect, a variable of
   `@preDifferentialEquation` or an ODE state is rejected with an error that names the way out. If a
-  global variable of the same name existed, its value was used without a message (#NNN).
+  global variable of the same name existed, its value was used without a message (#751).
 - `get_params`, `get_θ0_untransformed`, `get_θ0_transformed` and the functions that return bounds
   return copies. Changing the result changed the start values of the model or the stored estimate
-  of a fit (#NNN).
-- New warnings (#NNN):
+  of a fit (#751).
+- New warnings (#751):
   - `fit_model`, when all hidden states of a Markov outcome start with the same emission
     distribution, because the gradient cannot separate them;
   - `@Model`, when a parameter moves a switch in `@DifferentialEquation`, for example `t > T1`.
@@ -383,7 +383,7 @@
     penalty, so the standard errors are too small if it stands for data.
 - The type of a model no longer changes with a parameter named like a `Base` function, a global
   variable of the same name or a comprehension over a range, so precompiled model code is reused in
-  these cases too (#NNN).
+  these cases too (#751).
 
 ### Documentation
 
@@ -400,7 +400,7 @@
 - The MCMC, VI and fixed-effects pages state that declared bounds are not enforced while sampling
   (#745). The page on precompiling models describes the workload of NoLimits itself, and its
   example caches the method type that the analysis uses (#748).
-- New or corrected statements (#NNN): when the curvature of `FOCEI` is positive definite, and that
+- New or corrected statements (#751): when the curvature of `FOCEI` is positive definite, and that
   `FOCEI` is not faster than `Laplace` in general; `SAEM` for a random lag time; events with exactly
   known times in Markov outcomes; what `weights` mean for standard errors; scaled inputs for
   networks and soft trees; missing constant covariates; which methods an outcome distribution of
@@ -416,6 +416,8 @@
     therefore wrong for a transition matrix that depends on random effects only (#742, #748);
   - the gradient was `NaN` for an emission probability of exactly 0, and `Bernoulli(1.0)` emissions
     gave `-Inf` in gradient calls;
+  - second derivatives, and with them a `Laplace` fit, could be `NaN` when a hidden state had a very
+    small weight (#751);
   - a state more than 700 log units behind the best one (87 with `precision = Float32`) was dropped
     for good, also when a later row needs it, for example in a chain that only moves forward. Such
     records are now filtered in log space. Records with several hidden Markov outcomes, with random
@@ -569,9 +571,10 @@
   the development version and no release.
 - `precision = Float32` with `float32_polish = false`: a fit whose Float32 phase stopped on
   a zero step now reports `get_converged` as `false`, as its warning says (#412).
-- `Laplace`, `FOCEI` and `GHQuadrature` (#NNN):
+- `Laplace`, `FOCEI` and `GHQuadrature` (#751):
   - with nested or crossed random effects, the search for the empirical Bayes modes could end in
-    worse modes than the search without block structure;
+    worse modes than the search without block structure. This is repaired for batches with at most
+    `max_dim` (32) random effects; larger batches keep the previous step;
   - `FOCEI` used a gradient of 0 when only the ODE solve with derivatives failed. The gradient is
     now `NaN`, and the fit is reported as not converged;
   - `Laplace` and `FOCEI` could report the internal value of an infeasible point as the objective,
@@ -580,29 +583,38 @@
     as `Laplace` does;
   - `get_marginal_likelihood` and `GHQuadrature` could run forever when the Hessian at a mode is
     not finite;
-  - a start value that is moved away from an infeasible point stays inside the bounds.
+  - a start value that is moved away from an infeasible point stays inside the bounds, and
+    `GHQuadrature` moves a start with an invalid random-effect scale instead of stopping.
 - `MiniBatch(SAEM())` used random effects of zero for individuals that had not been drawn yet, which
   could stop the fit or end far from the optimum, and still reported convergence. It now draws every
   individual before the first M-step, and reports convergence only if the score at the estimate
-  confirms it (#NNN).
+  confirms it. Without this check (`louis = false`, `anneal_to_fixed` or more than 30 free
+  coordinates) such a fit is always reported as not converged (#751).
+- `MCMC` with `theta_0_untransformed` stopped with a `MethodError` for a covariance matrix with an
+  inverse Wishart prior (#751).
+- `plot_vpc` of a `BayesVEM` fit simulates from draws of the posterior, as for `MCMC` and `VI`, and
+  not from the estimate alone; `mcmc_draws` (1000 by default) replaces `n_simulations` there (#751).
 - `SAEM` and `MCEM` used closed-form updates in two cases in which they are wrong: for a residual
   standard deviation that is multiplied by a random effect or a covariate effect, and for emission
   parameters of hidden Markov outcomes that the update does not fit, for example one mean shared by
-  two states. These parameters are now estimated numerically (#NNN).
+  two states. These parameters are now estimated numerically (#751).
 - ODE models whose solves need the default solver pair for stiff problems could save wrong states
   just before a dose or another event. The cause is an error of OrdinaryDiffEqCore before 4.20,
-  which NoLimits now avoids (#NNN).
+  which NoLimits now avoids (#751).
 - A solver step with time `NaN` stopped the fit of an ODE model with a stepwise covariate with an
-  `InexactError`. The point now counts as infeasible (#NNN).
-- Models built in parallel threads in one module could overwrite each other (#NNN).
-- The gradient of outcomes such as `truncated(Geometric(p); lower = 0)` was `NaN` (#NNN).
-- A start vector of probabilities with an almost empty last state stopped with a `DomainError`
-  (#NNN).
+  `InexactError`. The point now counts as infeasible (#751).
+- `simulate_data` with several threads lost vector-valued draws of an outcome column in which every
+  value was missing (#751).
+- Models built in parallel threads in one module could overwrite each other (#751).
+- The gradient of outcomes such as `truncated(Geometric(p); lower = 0)` was `NaN` (#751).
+- A start vector of probabilities, or a row of a transition matrix, with almost empty last states
+  stopped with a `DomainError`. Transformed start values of such parameters can change in the last
+  digits (#751).
 - `objective_and_gradient` failed for a model with `@helpers` that was built in the same function
-  call (#NNN).
+  call (#751).
 - Clearer messages for a failed ODE solve whose right-hand side is not finite, for random effects
   that vary within an individual of an ODE model, for a missing constant covariate and for an
-  outcome distribution without a `rand` method (#NNN).
+  outcome distribution without a `rand` method (#751).
 
 ## v0.4.0
 

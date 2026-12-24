@@ -657,6 +657,7 @@ end
     @test NoLimits._ba_factor(st, [-H for H in Hs]) === nothing
     Hz = [zeros(length(m), length(m)) for m in st.maps]
     @test NoLimits._ba_factor(st, Hz) === nothing
+    @test NoLimits._ba_factor_jittered(st, Hz) !== nothing
 
     # the parent's RE distributions are built once per θ and shared by the sub-batches:
     # n builder runs for an n-individual batch, not one more per sub-batch for the shared

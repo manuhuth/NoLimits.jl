@@ -406,6 +406,20 @@ end
                     isapprox(s.u, d.u; atol = 1.0e-6)
                 end
             end
+            # With more than `max_dim` effects in the batch the step is the diagonal shift, which
+            # needs no eigenvalues of the whole batch.
+            st = NoLimits._ba_structure(dm_n, binfos[1], cc)
+            b0 = fill(0.05, NoLimits.get_n_b(binfos[1]))
+            ctxs = NoLimits._ba_theta_ctxs(st, newton.curvature, dm_n, θn, cc, llc, nothing, b0)
+            _, g, Hs = NoLimits._ba_grad_hess(st, newton.curvature, dm_n, θn, b0, cc, llc, nothing, ctxs)
+            @test NoLimits._ba_factor(st, Hs) === nothing
+            Δ = NoLimits._ba_solve(st, NoLimits._ba_factor_jittered(st, Hs), g)
+            unit(x) = x ./ maximum(abs, x)
+            step(max_dim) = NoLimits._ba_newton_solve(
+                st, dm_n, θn, cc, llc, nothing, b0, NewtonInner(; max_dim, maxiters = 1)
+            ).u .- b0
+            @test unit(step(length(b0) - 1)) ≈ unit(Δ)
+            @test !isapprox(unit(step(length(b0))), unit(Δ); rtol = 1.0e-3)
 
             # FOCEI: its curvature is positive definite at the saddle. With the site effects
             # held at 0, η = 0 stays exactly stationary, the warm solve returns at its start

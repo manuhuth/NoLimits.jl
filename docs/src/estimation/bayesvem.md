@@ -167,9 +167,9 @@ The result is a [`UQResult`](@ref) as for MCMC draws. The diagnostics also hold 
 2024) and at least 30 % of the draws are effective. Otherwise a warning is given: do not use the
 result, use [MCMC](mcmc.md) with several chains started at the fit:
 `compute_uq(res; method = :mcmc_refit, mcmc_turing_kwargs = (; n_chains = 4))`. This does not
-report whether the chains agree. To see that, fit `MCMC` with
+report whether the chains agree. To see that, fit `MCMC(; turing_kwargs = (; n_chains = 4))` with
 `theta_0_untransformed = get_params(res; scale = :untransformed)` and compare the `rhat` values of
-`MCMCChains.summarystats(get_chain(...))`.
+`MCMCChains.summarystats(get_chain(...))` (after `Pkg.add("MCMCChains")`).
 
 - Only the fixed effects are corrected, not the random effects.
 - Parameters with `calculate_se = false` are part of the weights but are not reported.
