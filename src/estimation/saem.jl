@@ -2198,13 +2198,13 @@ end
 """
     _saem_shared_closed_form_targets(dm, fixed_names) -> Set{Symbol}
 
-Fixed effects that autodetection would claim as closed-form targets but that are also
-referenced outside the block whose sufficient statistics would update them: an RE
-mean/covariance parameter that also enters an outcome-side block (`@formulas`,
-`@preDifferentialEquation`, `@DifferentialEquation`, `@initialDE`) or another random
-effect's distribution, or a residual-variance parameter that also enters a random-effect
-distribution. The closed-form update would discard the likelihood information carried
-through the other block, so these fall back to the numeric M-step.
+Fixed effects that autodetection would claim as closed-form targets but that occur more
+than once in the model: an RE mean/covariance parameter that also enters an outcome-side
+block (`@formulas`, `@preDifferentialEquation`, `@DifferentialEquation`, `@initialDE`),
+another random effect's distribution or its own one a second time (`MvNormal([μ, μ], Ω)`),
+or a residual-variance parameter that also enters a random-effect distribution. The
+closed-form update would discard the likelihood information carried through the other
+place, so these fall back to the numeric M-step.
 """
 function _saem_shared_closed_form_targets(dm::DataModel, fixed_names::Vector{Symbol})
     model = get_model(dm)
@@ -2214,10 +2214,8 @@ function _saem_shared_closed_form_targets(dm::DataModel, fixed_names::Vector{Sym
     isempty(re_names) && return shared
     fixed_set = Set(fixed_names)
     re_dists = get_re_dist_exprs(re_model)
-    obs_fe = _compute_obs_fe_syms(model)
-    re_syms_map = get_re_syms(re_model)
     re_fe_syms = Set{Symbol}()
-    for (_, syms) in Base.pairs(re_syms_map)
+    for (_, syms) in Base.pairs(get_re_syms(re_model))
         union!(re_fe_syms, filter(∈(fixed_set), syms))
     end
 
@@ -2225,15 +2223,8 @@ function _saem_shared_closed_form_targets(dm::DataModel, fixed_names::Vector{Sym
         hasproperty(re_dists, re) || continue
         mapping = _saem_parse_re_gaussian_mapping(getproperty(re_dists, re), fixed_set)
         mapping === nothing && continue
-        other_re_syms = Set{Symbol}()
-        for (name, syms) in Base.pairs(re_syms_map)
-            name === re || union!(other_re_syms, filter(∈(fixed_set), syms))
-        end
         for target in (mapping.cov, mapping.mean)
-            target === nothing && continue
-            for s in _saem_collect_target_symbols!(Symbol[], target)
-                (s in obs_fe || s in other_re_syms) && push!(shared, s)
-            end
+            target === nothing || union!(shared, _saem_re_target_used_elsewhere(model, target))
         end
     end
 
@@ -2244,6 +2235,23 @@ function _saem_shared_closed_form_targets(dm::DataModel, fixed_names::Vector{Sym
     end
     _saem_mark_resid_used_elsewhere!(shared, model, resid, unique(resid_syms))
     return shared
+end
+
+# The symbols of a random-effect target whose value is used at a second place: outcome-side, by
+# another random effect or twice in the same distribution. `length(μ)` in
+# `Diagonal(ones(length(μ)))` does not read the value of μ. With `own`, the random effect of a
+# user's map, its distribution is left to `_saem_target_matches_update`: it may be written in any
+# form, for example `[m[1], m[2]]`.
+const _SAEM_VALUE_FREE = (:length, :size, :axes, :eachindex, :ndims, :eltype, :zero, :one)
+function _saem_re_target_used_elsewhere(model, target, own = nothing)
+    obs_fe = _compute_obs_fe_syms(model)
+    dists, fe = get_re_dist_exprs(get_random(model)), get_re_syms(get_random(model))
+    # `fe` leaves out keyword names and loop variables
+    n_uses(s) = sum(keys(dists); init = 0) do re
+        re === own ? 1 : s in fe[re] ? _cs_count_sym(dists[re], s; skip = _SAEM_VALUE_FREE) : 0
+    end
+    syms = _saem_collect_target_symbols!(Symbol[], target)
+    return filter(s -> s in obs_fe || n_uses(s) > 1 || count(==(s), syms) > 1, syms)
 end
 
 # A residual/outcome target must occur only as the bare parameter of the outcomes mapped
@@ -2284,29 +2292,34 @@ function _saem_update_writes(d, family::Symbol, location::Bool, matrix::Bool)
     return matrix ? Distributions.cov(g) : Distributions.var(g)
 end
 
-# True when the target holds what the update writes. `MvNormal(μ, v)` reads `v` as standard
-# deviations, `Normal(μ, sqrt(v))` as a variance, so the target is compared with the
-# distributions built from it (#453, #502, #621).
+# True when the target holds what the update writes and sets nothing else in the distribution.
+# `MvNormal(μ, v)` reads `v` as standard deviations, `Normal(μ, sqrt(v))` as a variance, so the
+# target is compared with the distributions built from it (#453, #502, #621).
 function _saem_target_matches_update(dm::DataModel, re::Symbol, target, family::Symbol; location::Bool = false)
     family in (:normal, :lognormal, :mvnormal, :mvlognormal, :mvlogitnormal) ||
         (family === :exponential && !location) || return true
     syms = _saem_collect_target_symbols!(Symbol[], target)
-    allunique(syms) || return false
     model = get_model(dm)
     θ0 = get_θ0_untransformed(get_fixed(model))
     builder = create_random_effect_distribution(get_random(model))
+    dist(θ, ind) = getproperty(builder(θ, get_const_cov(ind), get_model_funs(model), get_helper_funs(model)), re)
+    same(a, b) = length(a) == length(b) && all(isapprox.(a, b; rtol = 1.0e-6, atol = 1.0e-12))
     # two values away from the start: at 1 a variance and a standard deviation agree
     return all((0.9, 0.8)) do c
+        # unequal steps, so that another order of the elements shows
+        step = ComponentArray(c .+ 0.05 .* sin.(1:length(θ0)), getaxes(θ0))
         θ = copy(θ0)
-        for s in syms
+        for s in unique(syms)
             v = getproperty(θ0, s)
-            setproperty!(θ, s, location ? v .+ c : v .* c)
+            δ = v isa AbstractMatrix ? c : getproperty(step, s)
+            setproperty!(θ, s, location ? v .+ δ : v .* δ)
         end
         value = length(syms) == 1 ? getproperty(θ, syms[1]) : reduce(vcat, [getproperty(θ, s) for s in syms])
         all(get_individuals(dm)) do ind
-            d = getproperty(builder(θ, get_const_cov(ind), get_model_funs(model), get_helper_funs(model)), re)
-            written = _saem_update_writes(d, family, location, value isa AbstractMatrix)
-            length(written) == length(value) && all(isapprox.(written, value; rtol = 1.0e-6, atol = 1.0e-12))
+            d = dist(θ, ind)
+            rest(d) = _saem_update_writes(d, family, !location, true)
+            same(_saem_update_writes(d, family, location, value isa AbstractMatrix), value) &&
+                (family === :exponential || same(rest(d), rest(dist(θ0, ind))))
         end
     end
 end
@@ -2605,12 +2618,13 @@ _cs_is_term(ex, re::Symbol, k::Int) =
         ex.args[1] === re && ex.args[2] == k
     )
 
-# occurrences of symbol `s` (as a value, not as a call head)
-function _cs_count_sym(ex, s::Symbol)
+# occurrences of symbol `s` (as a value, not as the name of a called function)
+function _cs_count_sym(ex, s::Symbol; skip = ())
     ex === s && return 1
     ex isa Expr || return 0
-    args = ex.head === :call ? ex.args[2:end] : ex.args
-    return sum((_cs_count_sym(a, s) for a in args); init = 0)
+    ex.head === :call && ex.args[1] in skip && return 0
+    args = ex.head === :call && ex.args[1] isa Symbol ? ex.args[2:end] : ex.args
+    return sum((_cs_count_sym(a, s; skip) for a in args); init = 0)
 end
 
 function _cs_count_term(ex, re::Symbol, k::Int)
@@ -4363,19 +4377,24 @@ function _saem_hmm_bw_updates!(updates, θ, st, col, keep = (name, v) -> v)
         return updates
     end
     w = max.(vec(st.sum_w), ϵ)
+    # a state never visited keeps its values, as it keeps its row of the transition matrix
+    visited(name, v) = ifelse.(vec(st.sum_w) .> ϵ, v, vec(collect(getproperty(θ, name))))
     m = vec(st.sum_wy) ./ w
     if st.family === :poisson
-        push!(updates, st.target => _saem_shape_like(getproperty(θ, st.target), max.(m, ϵ)))
+        m = visited(st.target, max.(m, ϵ))
+        push!(updates, st.target => _saem_shape_like(getproperty(θ, st.target), m))
         return updates
     end
     μ_sym, σ_sym = st.target isa Tuple ? st.target : (st.target, nothing)
+    m = visited(μ_sym, m)
     push!(updates, μ_sym => _saem_shape_like(getproperty(θ, μ_sym), m))
     σ_sym === nothing && return updates
     m = vec(collect(keep(μ_sym, _saem_shape_like(getproperty(θ, μ_sym), m))))
     # Σ_t γ (y - μ_k)² per state, from the first and second weighted moments.
     ss = max.(vec(st.sum_wyy) .- 2 .* m .* vec(st.sum_wy) .+ m .^ 2 .* vec(st.sum_w), 0.0)
     σ_cur = getproperty(θ, σ_sym)
-    σ_new = σ_cur isa Number ? [sqrt(sum(ss) / sum(w))] : sqrt.(ss ./ w)
+    σ_new = !(σ_cur isa Number) ? visited(σ_sym, sqrt.(ss ./ w)) :
+        [sum(st.sum_w) > ϵ ? sqrt(sum(ss) / sum(w)) : σ_cur]
     push!(updates, σ_sym => _saem_shape_like(σ_cur, max.(σ_new, sqrt(ϵ))))
     return updates
 end
@@ -5015,14 +5034,18 @@ function _saem_builtin_smooth_re_stats(prev_re::NamedTuple, curr_re::NamedTuple,
             fam = hasproperty(c, :family) ? c.family : :normal
             cap = fam === :mvnormal ? _SAEM_MVN_STATS_GAMMA_CAP : _saem_re_stats_gamma_cap(c.n)
             γ = min(γ0, cap)
+            # The moments are divided by `n`, which differs between scaled mini-batches. Blending
+            # them with weight g averages the sums, not the ratios; g = γ when `n` is constant.
+            n = _saem_blend(p.n, c.n, γ)
+            g = γ * (c.n / n)
             push!(
                 pairs,
                 re => (
                     family = hasproperty(c, :family) ? c.family :
                         (hasproperty(p, :family) ? p.family : :normal),
-                    mean = _saem_blend(p.mean, c.mean, γ),
-                    second = _saem_blend(p.second, c.second, γ),
-                    n = c.n,
+                    mean = _saem_blend(p.mean, c.mean, g),
+                    second = _saem_blend(p.second, c.second, g),
+                    n = n,
                     known_mean = hasproperty(c, :known_mean) ? c.known_mean :
                         (hasproperty(p, :known_mean) && p.known_mean),
                 )
@@ -5056,20 +5079,28 @@ function _saem_builtin_smooth_outcome_stats(
                         s1 = _saem_blend(p.s1, c.s1, γ),
                         s2 = _saem_blend(p.s2, c.s2, γ),
                         ss = _saem_blend(p.ss, c.ss, γ),
-                        n = c.n,
+                        # differs between scaled mini-batches, so it is averaged like the sums
+                        n = _saem_blend(p.n, c.n, γ),
                     )
                 )
             else
                 push!(pairs, col => c)
             end
         elseif haskey(curr_out, col)
-            push!(pairs, col => getfield(curr_out, col))
+            # A column without a row in one of the two mini-batches has sums of zero there; this matters
+            # when columns share a parameter. An empty tuple means that no statistics are available.
+            st = getfield(curr_out, col)
+            push!(pairs, col => isempty(prev_out) ? st : _saem_scale_outcome_stat(st, γ))
         else
-            push!(pairs, col => getfield(prev_out, col))
+            st = getfield(prev_out, col)
+            push!(pairs, col => isempty(curr_out) ? st : _saem_scale_outcome_stat(st, 1 - γ))
         end
     end
     return NamedTuple(pairs)
 end
+
+_saem_scale_outcome_stat(st, c::Real) =
+    merge(st, (; s1 = c .* st.s1, s2 = c .* st.s2, ss = c .* st.ss, n = c * st.n))
 
 function _saem_builtin_smooth_hmm_stats(prev_hmm::NamedTuple, curr_hmm::NamedTuple, γ::Real)
     keys_order = Symbol[collect(keys(prev_hmm))...]
@@ -5158,7 +5189,13 @@ function _saem_outcome_update_from_stat!(
         keep = (name, v) -> v
     )
     n = stat.n
-    n > 0 || return nothing
+    if !(n > 0)
+        # no row in the mini-batch at step size 1: the values stay, as for a state never visited
+        for s in _saem_collect_target_symbols!(Symbol[], target)
+            hasproperty(θ, s) && push!(updates, s => copy(getproperty(θ, s)))
+        end
+        return nothing
+    end
     T = promote_type(eltype(θ), typeof(stat.s1))
     if stat.family == :normal
         σ2 = stat.s1 / T(n)
@@ -5321,6 +5358,10 @@ function _saem_builtin_updates_from_smoothed_stats(
             )
             if target isa Symbol && hasproperty(θ, target)
                 θ_target = getproperty(θ, target)
+                # a state never visited keeps its probability
+                cur = θ_target isa Number ? θ_target :
+                    length(θ_target) == length(p_hat) ? reshape(vec(collect(θ_target)), size(p_hat)) : p_hat
+                p_hat = ifelse.(sum_w .> eps(eltype(sum_w)), p_hat, cur)
                 val = if θ_target isa AbstractVector
                     vec(p_hat)
                 elseif θ_target isa AbstractMatrix
@@ -5871,7 +5912,7 @@ function _saem_log_closed_form_plan(
         msg = "$(label): numerically optimized parameters: $(join(groups, "  "))"
         excluded = [n for n in shared_excluded if n in numeric_params]
         isempty(excluded) ||
-            (msg *= "; $(excluded) excluded from the closed-form M-step because they are shared with other model blocks")
+            (msg *= "; $(excluded) excluded from the closed-form M-step because they occur more than once in the model")
         @info msg
     end
     return nothing
@@ -6069,14 +6110,18 @@ function _saem_resolve_closed_form_config(
         mean_of(re) = _saem_parse_re_gaussian_mapping(getproperty(dists, re), Set(fixed_names)).mean
         for (opt, map) in (("re_cov_params", saem.re_cov_params), ("re_mean_params", saem.re_mean_params)), (re, target) in Base.pairs(map)
             location = opt == "re_mean_params"
-            # a detected `β + offset`: the offset is subtracted before the update
-            location && haskey(re_mean_offsets, re) && mean_of(re) === target && continue
             family = get(family_map, re, :unknown)
-            _saem_target_matches_update(dm, re, target, family; location = location) && continue
-            @warn "$(label): $(opt).$(re) = $(repr(target)) does not hold the $(_saem_update_writes(family, location)) of $(re)'s distribution ($(getproperty(dists, re))), which the closed-form update would write. It is estimated by the numeric M-step."
+            # a detected `β + offset`: the offset is subtracted before the update
+            holds = location && haskey(re_mean_offsets, re) && mean_of(re) === target ||
+                _saem_target_matches_update(dm, re, target, family; location = location)
+            elsewhere = holds && !isempty(_saem_re_target_used_elsewhere(get_model(dm), target, re))
+            holds && !elsewhere && continue
+            why = elsewhere ? "occurs more than once in the model, and the closed-form update would use one place only" :
+                "does not hold the $(_saem_update_writes(family, location)) of $(re)'s distribution ($(getproperty(dists, re))) and nothing else, as the closed-form update assumes"
+            @warn "$(label): $(opt).$(re) = $(repr(target)) $(why). It is estimated by the numeric M-step."
             location && (re_mean_params = drop(re_mean_params, re))
-            # without its mean target only a known mean can center the covariance
-            location && haskey(re_mean_offsets, re) || (re_cov_params = drop(re_cov_params, re))
+            # the covariance is then centered on each level's prior mean if that is known or shared
+            location && (elsewhere || haskey(re_mean_offsets, re)) || (re_cov_params = drop(re_cov_params, re))
         end
     end
     if builtin_stats_mode == :closed_form && _saem_sound_outcome_targets(dm, fixed_names) != resid_var_param
@@ -6092,10 +6137,10 @@ function _saem_resolve_closed_form_config(
         shared = _saem_shared_closed_form_targets(dm, fixed_names)
         for re in keys(re_cov_params)
             (haskey(re_mean_params, re) || haskey(re_mean_offsets, re)) && continue
+            get(family_map, re, :unsupported) in (:exponential, :unsupported) && continue
             m = _saem_parse_re_gaussian_mapping(getproperty(dists, re), Set(fixed_names))
-            (m === nothing || m.family === :exponential) && continue
-            free_common = m.mean !== nothing && !m.mean_offset && !_saem_target_is_bounded(dm, m.mean) &&
-                !_saem_target_is_shared(m.mean, union(shared, keys(constants)))
+            free_common = m !== nothing && m.mean !== nothing && !m.mean_offset && !_saem_target_is_bounded(dm, m.mean) &&
+                !_saem_target_is_shared(m.mean, union(shared, keys(constants), keys(penalty), prior_names))
             free_common || (re_mean_offsets = merge(re_mean_offsets, NamedTuple{(re,)}((true,))))
         end
     end

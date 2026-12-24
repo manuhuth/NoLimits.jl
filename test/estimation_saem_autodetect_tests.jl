@@ -4,7 +4,9 @@ using DataFrames
 using Distributions
 using LinearAlgebra
 using ComponentArrays
+using ForwardDiff
 using Random
+using SciMLBase
 
 @inline function _auto_cfg(model, df; primary_id = :ID)
     dm = DataModel(model, df; primary_id = primary_id, time_col = :t)
@@ -600,6 +602,11 @@ end
             (:(MvNormal([m, 0.0], Symmetric(V * V))), :V, nothing, false),
             (:(MvNormal([0.0, 0.0], v * I(2))), :v, nothing, false),
             (:(MvNormal([0.0, 0.0], Diagonal([v, v]))), (:v, :v), nothing, false),
+            (:(MvNormal([m, m], Diagonal([v, w]))), (:v, :w), (:m, :m), :cov),
+            # at the start m = 0 the spread looks like v, and equal elements hide their order
+            (:(LogNormal(m, v * exp(m))), :v, :m, false),
+            (:(MvNormal([M[1], M[2]], Diagonal([D[1], D[2]]))), :D, :M, true),
+            (:(MvNormal([M[2], M[1]], Diagonal([D[2], D[1]]))), :D, :M, false),
         )
         ext = @eval @Model $model_dv begin
             @covariates begin
@@ -608,7 +615,10 @@ end
             @fixedEffects begin
                 m = RealNumber(0.0)
                 v = RealNumber(1.0, scale = :log)
+                w = RealNumber(1.0, scale = :log)
                 V = RealPSDMatrix([1.0 0.0; 0.0 1.0], scale = :cholesky)
+                M = RealVector([0.3, 0.3])
+                D = RealVector([0.5, 0.5], scale = [:log, :log])
             end
             @randomEffects begin
                 η = RandomEffect($dist; column = :ID)
@@ -624,9 +634,13 @@ end
             logs, cfg = Test.collect_test_logs() do
                 NoLimits._saem_resolve_closed_form_config(dm_ext, o; label = label)
             end
-            @test any(l -> occursin(Regex("^$label: re_(cov|mean)_params.η = .* does not hold the"), l.message), logs) == !kept
-            @test cfg.re_cov_params == (kept ? covs : (;)) && cfg.re_mean_params == (kept ? means : (;))
+            @test any(l -> occursin(Regex("^$label: re_(cov|mean)_params.η = .* (does not hold the|occurs more than once)"), l.message), logs) == (kept !== true)
+            @test cfg.re_cov_params == (kept === false ? (;) : covs) && cfg.re_mean_params == (kept === true ? means : (;))
+            # the spread of a mean that is used twice is taken about each level's prior mean
+            kept === :cov && @test haskey(cfg.re_mean_offsets, :η)
         end
+        # nor is a mean shared by two components detected: each would overwrite the other's update
+        mean isa Tuple && @test NoLimits._saem_resolve_closed_form_config(dm_ext, NoLimits.SAEM().saem).re_mean_params == (;)
         dist == :(Normal(m + x, v)) || continue
         # :auto subtracts the detected offset x before the update, so both targets stay
         cfg = NoLimits._saem_resolve_closed_form_config(dm_ext, NoLimits.SAEM(; kw..., builtin_stats = :auto).saem)
@@ -1281,6 +1295,88 @@ end
     )
     @test :μ ∈ num
     @test :μ ∉ cf
+end
+
+@testset "SAEM closed form: parameters with a second use, a penalty or a prior" begin
+    model = @Model begin
+        @fixedEffects begin
+            m = RealVector([0.1, 0.2])
+            V = RealPSDMatrix([1.0 0.0; 0.0 1.0], scale = :cholesky)
+            W = RealPSDMatrix([1.0 0.0; 0.0 1.0], scale = :cholesky)
+            z = RealVector([0.1, 0.2])
+            v = RealVector([0.5, 0.6], scale = [:log, :log])
+            μ = RealNumber(0.1)
+            ω = RealNumber(0.5, scale = :log)
+            σ = RealNumber(0.3, scale = :log)
+            p = RealVector([0.1, 0.2])
+            U = RealPSDMatrix([1.0 0.0; 0.0 1.0], scale = :cholesky)
+            q = RealNumber(0.1)
+            lower = RealNumber(0.1)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @randomEffects begin
+            a = RandomEffect(MvNormal(m, V); column = :ID)
+            b = RandomEffect(MvNormal(zeros(length(m)), Diagonal([1.0, 1.0])); column = :ID)
+            c = RandomEffect(MvNormal([0.0, 0.0], Symmetric(W)); column = :ID)
+            d = RandomEffect(MvNormal([0.0, 0.0], Symmetric(W)); column = :ID)
+            e = RandomEffect(MvNormal(z, Diagonal(ones(eltype(z), length(z)))); column = :ID)
+            f = RandomEffect(MvNormal(zero(v), Diagonal(v)); column = :ID)
+            g = RandomEffect(Normal(μ, ω); column = :ID)
+            h = RandomEffect(MvLogNormal(MvNormal(p, U)); column = :ID)
+            i = RandomEffect(Normal(q, 1.0); column = :ID)
+            j = RandomEffect(Normal((u -> u * q)(1.0), 1.0); column = :ID)
+            k = RandomEffect(Normal(lower, 1.0); column = :ID)
+            l = RandomEffect(truncated(Normal(0.0, 1.0); lower = -5.0); column = :ID)
+        end
+        @formulas begin
+            y ~ Normal(a[1] + b[1] + c[1] + d[1] + e[1] + f[1] + g + h[1] + i + j + k + l + p[1], σ)
+        end
+    end
+    df = DataFrame(ID = [1, 1, 2, 2], t = [0.0, 1.0, 0.0, 1.0], y = [0.1, 0.2, -0.1, 0.0])
+    dm = DataModel(model, df; primary_id = :ID, time_col = :t)
+    resolve(; kw...) = NoLimits._saem_resolve_closed_form_config(dm, NoLimits.SAEM(; builtin_stats = :closed_form, kw...).saem)
+    # `length`, `eltype` and `zero` do not read the value: these maps are right
+    maps = (; re_cov_params = (; a = :V, f = :v), re_mean_params = (; a = :m, e = :z))
+    cfg = @test_logs min_level = Base.CoreLogging.Warn resolve(; maps...)
+    @test cfg.re_cov_params == maps.re_cov_params && cfg.re_mean_params == maps.re_mean_params
+    auto = NoLimits._saem_resolve_closed_form_config(dm, NoLimits.SAEM().saem)
+    @test auto.re_mean_params.a == :m && auto.re_mean_params.e == :z
+    # `j` reads q as well; the keyword `lower` of `l` is not the parameter
+    @test !haskey(auto.re_mean_params, :i) && auto.re_mean_params.k == :lower
+    # W also belongs to `d`; the detection does not know `Symmetric(W)`, the check of the map must
+    cfg = @test_logs (:warn, r"re_cov_params.c = :W occurs more than once") resolve(; re_cov_params = (; c = :W))
+    @test cfg.re_cov_params == (;)
+    # p is also in the outcome: U is taken about it, though the detection does not know this form
+    maps = (; re_cov_params = (; maps.re_cov_params..., h = :U), re_mean_params = (; maps.re_mean_params..., h = :p))
+    cfg = @test_logs (:warn, r"re_mean_params.h = :p occurs more than once") resolve(; maps...)
+    @test cfg.re_cov_params == maps.re_cov_params && !haskey(cfg.re_mean_params, :h) && haskey(cfg.re_mean_offsets, :h)
+    # One step is the M-step: the complete-data log-likelihood has no slope in what it updates.
+    rng, θ = Xoshiro(1), copy(NoLimits.get_θ0_untransformed(NoLimits.get_fixed(model)))
+    θ.p .= [0.5, -0.3]
+    dists = NoLimits.create_random_effect_distribution(NoLimits.get_random(model))(θ, (;), (;), (;))
+    _, infos, cc = NoLimits.build_re_batch_infos(dm, (;))
+    bs = [[reduce(vcat, [0.7 .* rand(rng, d) for d in dists]) for _ in 1:6] for _ in infos]
+    stats = NoLimits._saem_builtin_collect_current_stats(
+        dm, infos, bs, 6, θ, cc, cfg.resid_var_param, cfg.hmm_emission_params, cfg.re_cov_params, cfg.re_mean_params,
+        cfg.re_family_map, NoLimits.build_ll_cache(dm; serialization = SciMLBase.EnsembleSerial()), rng; re_mean_offsets = cfg.re_mean_offsets
+    )
+    upd = NoLimits._saem_builtin_updates_from_smoothed_stats(
+        dm, θ, stats, cfg.resid_var_param, cfg.hmm_emission_params, cfg.re_cov_params, cfg.re_mean_params
+    )
+    @test issetequal(keys(upd), (:V, :v, :U, :m, :z, :σ))
+    foreach(s -> setproperty!(θ, s, upd[s]), keys(upd))
+    slope = ForwardDiff.gradient(θ) do θ
+        sum(NoLimits.complete_data_loglikelihood(dm, infos[n], θ, b; const_cache = cc) for n in 1:2 for b in bs[n])
+    end
+    @test all(s -> maximum(abs, getproperty(slope, s)) < 1.0e-4, keys(upd))
+    # A penalty or a prior holds μ away from the mean of the draws: ω is taken about μ.
+    opts = NoLimits.SAEM(; builtin_stats = :closed_form, re_cov_params = (; g = :ω)).saem
+    for (kw, about_μ) in (((;), false), ((; penalty = (; μ = 1.0)), true), ((; prior_names = [:μ]), true))
+        cfg = NoLimits._saem_resolve_closed_form_config(dm, opts; kw...)
+        @test cfg.re_cov_params == (; g = :ω) && haskey(cfg.re_mean_offsets, :g) == about_μ
+    end
 end
 
 @testset "no closed-form LogNormal mean when the sd differs between rows" begin
