@@ -295,15 +295,20 @@ end
 @testset "RealLiePSDMatrix Jacobianᵀ" begin
     using NoLimits: _inv_jac_spec_val, TransformSpec
     rng = MersenneTwister(7)
-    n = 3
-    spec = TransformSpec(:Ω, :lie, (n, n), nothing)
-    for _ in 1:4
+    # The size of G must not matter: the exponential behind it is scaled.
+    for n in 1:5, scale in (1.0, 1.0e12, 1.0e-12)
+        spec = TransformSpec(:Ω, :lie, (n, n), nothing)
         t = vcat(0.5 .* randn(rng, n), 0.4 .* randn(rng, n * (n - 1) ÷ 2))
-        G = randn(rng, n, n)                       # raw natural gradient (any G)
+        G = scale .* randn(rng, n, n)              # raw natural gradient (any G)
         gt = _inv_jac_spec_val(spec, t, G)
         J = ForwardDiff.jacobian(liepsd_inverse, collect(t))
-        @test isapprox(gt, J' * vec(G); atol = 1.0e-9)
+        @test isapprox(gt, J' * vec(G); rtol = 1.0e-12)
     end
+    spec = TransformSpec(:Ω, :lie, (3, 3), nothing)
+    t = randn(rng, 6)
+    @test _inv_jac_spec_val(spec, t, zeros(3, 3)) == zeros(6)
+    # A failed likelihood gives a NaN gradient, not an error from `exp`.
+    @test all(isnan, _inv_jac_spec_val(spec, t, fill(NaN, 3, 3)))
 end
 
 # ---------------------------------------------------------------------------

@@ -312,6 +312,10 @@
 - `MCMC` and `VI` warn when a sampled `RealLiePSDMatrix` has eigenvalue bounds, which they do
   not enforce: draws and posterior means can have eigenvalues outside
   `eigenvalue_lower`/`eigenvalue_upper`. The docs say so too. Results are unchanged.
+- `Laplace` and `FOCEI`: the gradient of a `RealLiePSDMatrix` is mapped to the transformed
+  scale with one matrix exponential instead of the full Jacobian of the transform. This step
+  is about 5 times faster for a 3x3 matrix and 95 times for 10x10. Results are unchanged up
+  to rounding.
 
 ### Documentation
 

@@ -1248,7 +1248,10 @@ end
 # Scatter the free transformed vector into the full `[μ; α]` layout (fixed entries pinned)
 # and map to `Σ`. ForwardDiff-transparent: the element type follows `t`, so the pinned
 # Float64 values are promoted to `Dual` (with zero partials) on the AD path.
-function _liepsd_inverse_layout(t::AbstractVector, layout::LiePSDLayout)
+_liepsd_inverse_layout(t::AbstractVector, layout::LiePSDLayout) =
+    liepsd_inverse(_liepsd_scatter(t, layout))
+
+function _liepsd_scatter(t::AbstractVector, layout::LiePSDLayout)
     L = layout.n * (layout.n + 1) ÷ 2
     p = Vector{eltype(t)}(undef, L)
     @inbounds for k in eachindex(layout.free_idx)
@@ -1257,7 +1260,31 @@ function _liepsd_inverse_layout(t::AbstractVector, layout::LiePSDLayout)
     @inbounds for k in eachindex(layout.fixed_idx)
         p[layout.fixed_idx[k]] = eltype(t)(layout.fixed_val[k])
     end
-    return liepsd_inverse(p)
+    return p
+end
+
+# Jᵀ vec(G) for the Jacobian J of the :lie inverse map in one pass. With S = (G + Gᵀ)/2,
+# U = exp(A) and D = diag(exp 2μ): <G, dΣ> = Σₖ 2 Dₖₖ (UᵀSU)ₖₖ dμₖ + <W, dA>, where W is the
+# Fréchet derivative of exp at Aᵀ in direction E = 2 S U D (the adjoint of the one at A).
+function _liepsd_inv_jacobian_T(t::Vector{Float64}, G::Matrix{Float64}, layout)
+    p = layout === nothing ? t : _liepsd_scatter(t, layout)
+    n = size(G, 1)
+    A = _lie_antisym(view(p, (n + 1):length(p)), n)
+    U = exp(A)
+    E = (G + G') * U * Diagonal(_lie_eig_inverse.(view(p, 1:n)))
+    c = maximum(abs, E)
+    isfinite(c) || return fill(NaN, length(t))  # `exp` throws on NaN and Inf
+    iszero(c) && return zeros(length(t))
+    g = zeros(length(p))
+    for k in 1:n
+        g[k] = _LIE_EIG_RATE * dot(view(U, :, k), view(E, :, k)) / 2
+    end
+    # W is linear in E: scaling E to size 1 keeps the scaling and squaring of `exp` accurate.
+    _, W = _expm_frechet(A', E ./ c)
+    for (k, (i, j)) in enumerate(_lie_pairs(n))
+        g[n + k] = c * (W[i, j] - W[j, i])
+    end
+    return layout === nothing ? g : g[layout.free_idx]
 end
 
 # Forward for the structured case: recover the full block-wise `[μ; α]` and keep the free
@@ -1559,15 +1586,9 @@ function _inv_jac_spec_val(spec::TransformSpec, θti, gu)
             end
             return out
         elseif spec.kind == :lie
-            # θti: free transformed vector; gu: n×n natural gradient w.r.t. Σ.
-            # gₜ[k] = Σ_ij (∂Σ_ij/∂t_k) gu_ij = (Jᵀ vec(gu))[k], with J the Jacobian of the
-            # (possibly structured) inverse map. The transform is Float64 on both gradient
-            # paths that call this (Laplace/FOCEI, identifiability), so ForwardDiff is exact.
-            tvec = collect(Float64, θti)
-            J = spec.lie === nothing ?
-                ForwardDiff.jacobian(liepsd_inverse, tvec) :
-                ForwardDiff.jacobian(t -> _liepsd_inverse_layout(t, spec.lie), tvec)
-            return J' * vec(collect(Float64, gu))
+            # θti: free transformed vector; gu: n×n natural gradient w.r.t. Σ. The transform is
+            # Float64 on every gradient path that calls this (Laplace/FOCEI, identifiability).
+            return _liepsd_inv_jacobian_T(collect(Float64, θti), collect(Float64, gu), spec.lie)
         else
             return gu
         end
