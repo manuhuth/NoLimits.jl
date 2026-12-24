@@ -383,12 +383,13 @@ function _hmm_dt_contract_vP(
         acc, vbar0, Pbars, v0, Ps, reps, ::Type{T}
     ) where {Tg, V, N, T <: ForwardDiff.Dual{Tg, V, N}}
     K = length(v0)
-    if eltype(v0) <: T
+    # match the tag, not T: these inputs may lack inner Dual levels that T has
+    if eltype(v0) <: ForwardDiff.Dual{Tg}
         @inbounds for i in 1:K
             acc = _adj_acc(acc, vbar0[i], v0[i], T)
         end
     end
-    if eltype(eltype(Ps)) <: T
+    if eltype(eltype(Ps)) <: ForwardDiff.Dual{Tg}
         @inbounds for (g, r) in enumerate(reps), j in 1:K, i in 1:K
             acc = _adj_acc(acc, Pbars[g][i, j], Ps[r][i, j], T)
         end

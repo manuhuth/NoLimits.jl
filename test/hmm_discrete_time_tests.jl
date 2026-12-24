@@ -195,14 +195,19 @@ end
     η = [ComponentArray(η = 0.2), ComponentArray(η = -0.3)]
     f = x -> NoLimits.loglikelihood(dm, x, η)
     fη = e -> NoLimits.loglikelihood(dm, θ0, [ComponentArray(η = e[1]), η[2]])
+    # θ carries the outer Dual level only, η both
+    mixed = θ -> ForwardDiff.derivative(0.0) do h
+        ForwardDiff.derivative(t -> NoLimits.loglikelihood(dm, θ .* (1 + t), [ηi .+ h .+ t for ηi in η]), 0.0)
+    end
     vals = map((false, true)) do flag
         NoLimits._HMM_DT_ADJOINT[] = flag
-        (f(θ0), ForwardDiff.gradient(f, θ0), ForwardDiff.hessian(fη, [0.2]))
+        (f(θ0), ForwardDiff.gradient(f, θ0), ForwardDiff.hessian(fη, [0.2]), mixed(θ0))
     end
     NoLimits._HMM_DT_ADJOINT[] = true
     @test vals[1][1] == vals[2][1]
     @test isapprox(vals[1][2], vals[2][2]; rtol = 1.0e-12)
     @test isapprox(vals[1][3], vals[2][3]; rtol = 1.0e-10)
+    @test isapprox(vals[1][4], vals[2][4]; rtol = 1.0e-10)
 
     # Vector emissions beyond the tuple size where inference gives up.
     K = 40
