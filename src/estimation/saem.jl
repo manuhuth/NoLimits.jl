@@ -3078,7 +3078,6 @@ function (f::_SAEMScaleLogf)(u)
     end
     return _mcem_obs_logf_batch(f.dm, f.info, f.θ, b, f.const_cache, f.cache)
 end
-struct _SAEMScaleTag end
 _saem_scaled(x, m, a, islog) = islog ? exp(m + a * (log(x) - m)) : m + a * (x - m)
 _saem_moved(x, m, u, islog, shift) = iszero(shift) ? _saem_scaled(x, m, exp(u), islog) : x + shift * u
 
@@ -4705,10 +4704,44 @@ function _saem_outcome_stats_rows(
     return (acc, true)
 end
 
+# Stands in for the shared rng in the threaded statistics pass: the draws for censored values
+# are made in order, so such a column is left to the serial loop.
+struct _SerialDraws <: Random.AbstractRNG end
+
+# Outcome statistics of every individual and draw, computed over the threads and merged by the
+# caller in draw order: the result does not depend on the thread count. `nothing` when a column
+# has no statistic or needs draws; the serial loop then decides.
+function _saem_threaded_outcome_stats(
+        dm, batch_infos, b_chains, n_chains, θ, const_cache, obs_targets, draw_weights,
+        ll_cache, serialization
+    )
+    out = Vector{Vector{Vector{Any}}}(undef, length(batch_infos))
+    bad = Threads.Atomic{Bool}(false)
+    _saem_foreach_batch(dm, ll_cache, length(batch_infos), serialization) do bi, cache
+        info = batch_infos[bi]
+        out[bi] = map(1:_saem_n_chains_at(n_chains, bi)) do c
+            wd = _saem_draw_weight(draw_weights, bi, c)
+            res = Any[]
+            (bad[] || iszero(_batch_weight(dm, get_inds(info))) || (wd !== nothing && iszero(wd))) && return res
+            for i in get_inds(info)
+                η_ind = _build_eta_ind(dm, i, info, b_chains[bi][c], const_cache, θ)
+                st, ok = _saem_collect_outcome_stats_individual(
+                    dm, i, θ, η_ind, cache, obs_targets, _SerialDraws()
+                )
+                ok || (bad[] = true)
+                push!(res, st)
+            end
+            return res
+        end
+    end
+    return bad[] ? nothing : out
+end
+
 # One row of one target column; `(stat, false)` when the column cannot be pooled.
 @inline function _saem_outcome_stat_push(st, dist, y, rng, ::Type{T}, sc) where {T}
     _saem_outcome_family(dist) == :unsupported && return (st, true)
     _obs_is_missing(y) && return (st, true)
+    rng isa _SerialDraws && dist isa Distributions.Censored && return (st, false)
     y_use, dist_base = _impute_censored_y(dist, y, rng)
     nxt = _saem_push_outcome_stat(st.n == 0 ? nothing : st, dist_base, y_use, T, sc)
     nxt === nothing && return (st, false)
@@ -4749,6 +4782,56 @@ _saem_re_location(d) = Distributions.params(d)[1]
 _saem_re_location(d::Distributions.MvLogNormal) = Distributions.mean(d.normal)
 _saem_re_location(d::Distributions.MvLogitNormal) = Distributions.mean(d.normal)
 
+# Adds the first and second moments of one effect at one draw of one batch. A function of its
+# own because the batch types are not inferred in the collector: one dynamic call per draw
+# instead of several per level.
+function _saem_add_re_moments!(
+        sum_x::Vector{T}, sum_xx::Matrix{T}, nvals::Int, wsum, rei, b, wb, family::Symbol, offsets
+    ) where {T}
+    for (li, lvl_id) in enumerate(get_levels(get_re_map(rei)))
+        v = _re_value_from_b(rei, lvl_id, b)
+        v === nothing && continue
+        raw = v isa Number ? T[v] : T.(collect(v))
+        x = if family == :lognormal || family == :mvlognormal
+            all(raw .> zero(T)) || continue
+            log.(raw)
+        elseif family == :mvlogitnormal
+            # ALR: z_i = log(η_i / η_{d+1}); raw is (d+1)-dim simplex vector
+            all(raw .> zero(T)) || continue
+            η_ref = raw[end]
+            η_ref > zero(T) || continue
+            log.(raw[begin:(end - 1)]) .- log(η_ref)
+        elseif family == :normal || family == :mvnormal || family == :exponential
+            raw
+        else
+            continue
+        end
+        offsets === nothing || (x = x .- offsets[li])
+        sum_x .+= wb .* x
+        # `vector * adjoint` dispatches to `broadcast(*, u, v)`, so this whole
+        # accumulation is BLAS-free and bit-reproducible across CPU kernels. Do NOT
+        # "optimize" it into `mul!`/`BLAS.syrk!`: that is exactly the dispatch the
+        # closed-form M-step exists to avoid.
+        sum_xx .+= wb .* (x * x')
+        nvals += 1
+        wsum += wb
+    end
+    return nvals, wsum
+end
+
+# Adds one individual's outcome statistics to the totals; `false` when a column mixes families.
+function _saem_add_outcome_stats!(acc::Dict{Symbol, Any}, stats_i::NamedTuple, dm, i::Int, wd)
+    for (col, st0) in pairs(stats_i)
+        st0.n == 0 && continue
+        st = _saem_weight_outcome_stat(st0, dm, i, wd)
+        prev = get(acc, col, nothing)
+        merged = prev === nothing ? st : _saem_merge_outcome_stats(prev, st)
+        merged === nothing && return false
+        acc[col] = merged
+    end
+    return true
+end
+
 # Collect this iteration's sufficient statistics from EVERY chain's sample. Each chain
 # is a separate E-step draw: second moments must include the across-chain dispersion,
 # so the chains' η are never averaged before the moments are formed (doing so deflates
@@ -4770,7 +4853,8 @@ function _saem_builtin_collect_current_stats(
         ll_cache::_LLCache,
         rng::AbstractRNG;
         re_mean_offsets::NamedTuple = NamedTuple(),
-        draw_weights::Union{Nothing, AbstractVector{<:AbstractVector}} = nothing
+        draw_weights::Union{Nothing, AbstractVector{<:AbstractVector}} = nothing,
+        threads = nothing   # (all caches, serialization)
     )
     Tθ = promote_type(eltype(θ), Float64)
     cache = get_laplace_cache(get_re_group_info(dm))
@@ -4791,50 +4875,21 @@ function _saem_builtin_collect_current_stats(
         # out and no fixed effect estimates it: the variance maximizer is then the second
         # moment about that mean, with no empirical-mean correction.
         known_mean = offsets !== nothing && mean_sym === nothing
-        sum_x = nothing
-        sum_xx = nothing
+        # The ALR coordinates of a simplex effect are one fewer than its entries.
+        dim = get_dims(cache)[ri] - (family == :mvlogitnormal)
+        sum_x = zeros(Tθ, dim)
+        sum_xx = zeros(Tθ, dim, dim)
         nvals = 0
         wsum = 0.0
         for (bi, info) in enumerate(batch_infos), c in 1:_saem_n_chains_at(n_chains, bi)
-            b = b_chains[bi][c]
             wb = _saem_times_draw_weight(
                 _batch_weight(dm, get_inds(info)), _saem_draw_weight(draw_weights, bi, c)
             )
             iszero(wb) && continue
-            rei = get_re_info(info)[ri]
-            for (li, lvl_id) in enumerate(get_levels(get_re_map(rei)))
-                v = _re_value_from_b(rei, lvl_id, b)
-                v === nothing && continue
-                raw = v isa Number ? Tθ[v] : Tθ.(collect(v))
-                x = if family == :lognormal || family == :mvlognormal
-                    all(raw .> zero(Tθ)) || continue
-                    log.(raw)
-                elseif family == :mvlogitnormal
-                    # ALR: z_i = log(η_i / η_{d+1}); raw is (d+1)-dim simplex vector
-                    all(raw .> zero(Tθ)) || continue
-                    η_ref = raw[end]
-                    η_ref > zero(Tθ) || continue
-                    log.(raw[begin:(end - 1)]) .- log(η_ref)
-                elseif family == :normal || family == :mvnormal || family == :exponential
-                    raw
-                else
-                    continue
-                end
-                offsets === nothing || (x = x .- offsets[bi][li])
-                if sum_x === nothing
-                    dim = length(x)
-                    sum_x = zeros(Tθ, dim)
-                    sum_xx = zeros(Tθ, dim, dim)
-                end
-                sum_x .+= wb .* x
-                # `vector * adjoint` dispatches to `broadcast(*, u, v)`, so this whole
-                # accumulation is BLAS-free and bit-reproducible across CPU kernels. Do NOT
-                # "optimize" it into `mul!`/`BLAS.syrk!`: that is exactly the dispatch the
-                # closed-form M-step exists to avoid.
-                sum_xx .+= wb .* (x * x')
-                nvals += 1
-                wsum += wb
-            end
+            nvals, wsum = _saem_add_re_moments!(
+                sum_x, sum_xx, nvals, wsum, get_re_info(info)[ri], b_chains[bi][c], wb, family,
+                offsets === nothing ? nothing : offsets[bi]
+            )
         end
         (nvals == 0 || iszero(wsum)) && continue
         mean_x = sum_x ./ wsum
@@ -4856,32 +4911,25 @@ function _saem_builtin_collect_current_stats(
     if !isempty(keys(obs_targets))
         obs_acc = Dict{Symbol, Any}()
         all_supported = true
+        pre = threads === nothing || !(threads[2] isa SciMLBase.EnsembleThreads) ? nothing :
+            _saem_threaded_outcome_stats(
+                dm, batch_infos, b_chains, n_chains, θ, const_cache, obs_targets, draw_weights, threads...
+            )
         for (bi, info) in enumerate(batch_infos), c in 1:_saem_n_chains_at(n_chains, bi)
             iszero(_batch_weight(dm, get_inds(info))) && continue
             wd = _saem_draw_weight(draw_weights, bi, c)
             wd !== nothing && iszero(wd) && continue
             b = b_chains[bi][c]
-            for i in get_inds(info)
-                η_ind = _build_eta_ind(dm, i, info, b, const_cache, θ)
-                stats_i, ok = _saem_collect_outcome_stats_individual(
-                    dm, i, θ, η_ind, ll_cache, obs_targets, rng
-                )
+            for (k, i) in enumerate(get_inds(info))
+                stats_i, ok = pre !== nothing ? (pre[bi][c][k], true) :
+                    _saem_collect_outcome_stats_individual(
+                        dm, i, θ, _build_eta_ind(dm, i, info, b, const_cache, θ), ll_cache, obs_targets, rng
+                    )
                 if !ok
                     all_supported = false
                     break
                 end
-                for (col, st0) in pairs(stats_i)
-                    st0.n == 0 && continue
-                    st = _saem_weight_outcome_stat(st0, dm, i, wd)
-                    prev = get(obs_acc, col, nothing)
-                    if prev === nothing
-                        obs_acc[col] = st
-                    else
-                        merged = _saem_merge_outcome_stats(prev, st)
-                        merged === nothing && (all_supported = false; break)
-                        obs_acc[col] = merged
-                    end
-                end
+                all_supported = _saem_add_outcome_stats!(obs_acc, stats_i, dm, i, wd)
                 all_supported || break
             end
             all_supported || break
@@ -6708,7 +6756,7 @@ function _fit_model(
                     resid_var_param, hmm_emission_params,
                     re_cov_params, re_mean_params,
                     re_family_map, cache, rng;
-                    re_mean_offsets = re_mean_offsets
+                    re_mean_offsets = re_mean_offsets, threads = (ll_cache, serialization)
                 )
                 builtin_stats_state = _saem_builtin_smooth_stats(
                     builtin_stats_state, curr_stats, γ

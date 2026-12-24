@@ -4675,19 +4675,10 @@ end
         dm::DataModel, idx::Int; obs_only::Bool = true
     )
     get_de(get_model(dm)) !== nothing && return false
-    re_names = get_re_names(get_random(get_model(dm)))
-    isempty(re_names) && return false
-    info = get_re_group_info(dm).index_by_individual
-    for re in re_names
-        re_info = getfield(info, re)
-        positions = obs_only ? re_info.unique_pos_obs[idx] : re_info.unique_pos_all[idx]
-        isempty(positions) && continue
-        first_pos = positions[1]
-        @inbounds for k in 2:length(positions)
-            positions[k] != first_pos && return true
-        end
+    # over the tuple of effects: a lookup by name is a run-time field access per likelihood call
+    return any(values(get_re_group_info(dm).index_by_individual)) do re_info
+        !allequal(obs_only ? re_info.unique_pos_obs[idx] : re_info.unique_pos_all[idx])
     end
-    return false
 end
 
 @inline function _row_random_effects_at(

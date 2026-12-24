@@ -197,8 +197,11 @@ end
 # Measured over the six nlmixr2 benchmark models: 2.4x faster in aggregate than Tsit5
 # (mavoglurant 3.7x) at a relative log-likelihood difference of ~1e-7, and it removes
 # nimo's MaxIters failures entirely. `Rodas5P` rather than `Rosenbrock23` as the stiff
-# partner — same speed, three orders of magnitude more accurate here.
-@inline _resolve_ode_alg(alg) = alg === nothing ? AutoTsit5(Rodas5P()) : alg
+# partner — same speed, three orders of magnitude more accurate here. The fixed chunk size keeps
+# the setup of every solve static (its choice at run time doubled the time of short Float64 solves);
+# 1 is the only size that fits any number of states.
+@inline _resolve_ode_alg(alg) =
+    alg === nothing ? AutoTsit5(Rodas5P(; autodiff = AutoForwardDiff(; chunksize = 1))) : alg
 
 # Solve with `alg`; when that attempt fails and a `fallback` algorithm is configured
 # (`ODESolverConfig.fallback_alg`), re-solve the same problem with it. `reset!` restores

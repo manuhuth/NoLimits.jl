@@ -443,7 +443,8 @@ function _pooled_eta_layout(dm::DataModel)
 end
 
 function _compute_pooled_etas(
-        dm::DataModel, θ::ComponentArray, strategies, layout = _pooled_eta_layout(dm), stab = nothing
+        dm::DataModel, θ::ComponentArray, strategies, layout = _pooled_eta_layout(dm), stab = nothing,
+        individuals = get_individuals(dm)
     )
     model = get_model(dm)
     lp_cache = get_laplace_cache(get_re_group_info(dm))
@@ -453,7 +454,7 @@ function _compute_pooled_etas(
     # Runs once per objective evaluation, per individual: fill a flat vector and wrap it
     # with the layout's axes.
     return _pooled_etas_fill(
-        layout, dists_builder, θs, get_individuals(dm), get_model_funs(model),
+        layout, dists_builder, θs, individuals, get_model_funs(model),
         get_helper_funs(model), get_dims(lp_cache), Tuple(strategies), eltype(θs), stab
     )
 end

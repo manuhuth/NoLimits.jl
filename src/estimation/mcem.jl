@@ -2104,7 +2104,8 @@ function _fit_model(
             stats_cf = _saem_builtin_collect_current_stats(
                 dm, batch_infos, b_chains, n_draws, θ_cf, const_cache,
                 cf_resid, cf_hmm, cf_cov, cf_mean, _cf_cfg.re_family_map,
-                cache_cf, rng; re_mean_offsets = _cf_cfg.re_mean_offsets, draw_weights = draw_weights
+                cache_cf, rng; re_mean_offsets = _cf_cfg.re_mean_offsets, draw_weights = draw_weights,
+                threads = (ll_cache, serialization)
             )
             updates = _saem_builtin_updates_from_smoothed_stats(
                 dm, θ_cf, stats_cf, cf_resid, cf_hmm, cf_cov, cf_mean; constants = constants

@@ -1044,6 +1044,7 @@ function build_adaptive_transport_measure(
         eval!(u)
         Fu = ForwardDiff.DiffResults.value(dr)
         isfinite(Fu) || return (Fu, false)
+        plain = 0
         for _ in 1:maxiter
             g = copy(ForwardDiff.DiffResults.gradient(dr))
             A = -Matrix(ForwardDiff.DiffResults.hessian(dr))
@@ -1059,7 +1060,14 @@ function build_adaptive_transport_measure(
             issuccess(C) || break
             d = C \ g
             t, slope, moved = 1.0, dot(g, d), false
-            while t > 1.0e-10
+            if λ == 0 && slope / 2 <= 1.0e-8 * max(1.0, abs(Fu))
+                # Below the error of an ODE solve a line search only compares noise: at most three
+                # plain Newton steps, to the stationarity `_ghq_lift_point` needs for the gradient.
+                (maximum(abs, d) <= 1.0e-7 || (plain += 1) > 3) && return (Fu, true)
+                u .+= d
+                moved = true
+            end
+            while !moved && t > 1.0e-10
                 Fn = F(u .+ t .* d)
                 if isfinite(Fn) && Fn >= Fu + 1.0e-4 * t * slope
                     u .+= t .* d
@@ -1082,10 +1090,13 @@ function build_adaptive_transport_measure(
     if warm && !conv
         uc = zeros(Float64, n)
         Fc, _ = ascend!(uc)
-        (isfinite(Fc) && !(Fc <= Fu)) && (u = uc; Fu = Fc)
+        if isfinite(Fc) && !(Fc <= Fu)
+            u, Fu = uc, Fc
+        else
+            eval!(u)
+        end
     end
-    isfinite(Fu) || return nothing
-    eval!(u)
+    isfinite(Fu) || return nothing   # `dr` holds the derivatives at u
     A = -Matrix(ForwardDiff.DiffResults.hessian(dr))
     all(isfinite, A) || return nothing
     C = cholesky(Symmetric(A); check = false)

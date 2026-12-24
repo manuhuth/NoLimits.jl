@@ -49,8 +49,8 @@ end
 #    duals (θ, b; contexts are built from θ), so a pass inside an outer AD pass gets a tag
 #    whose value type contains the outer tag, and `≺` below orders them by that containment.
 # The tags no longer match `typeof(f)`, so these calls pass `Val(false)` (no tag check).
-struct _TagLogfB end        # _LaplaceLogfBatch in b (inner Newton, b-Hessian, block-arrow)
-struct _TagLogfTheta end    # _LaplaceLogfTheta in θ (envelope term)
+struct _TagLogfB end        # _LaplaceLogfBatch in b (inner Newton, b-Hessian, block-arrow); u-passes of VEM
+struct _TagLogfTheta end    # _LaplaceLogfTheta in θ (envelope term); every θ-pass of VEM
 struct _TagPriorLogfB end   # _FOCEIPriorLogf in b (prior gradient/Hessian)
 struct _TagFOCEIPhiB end    # _FOCEIPhi in b (FOCEI outcome-parameter Jacobian)
 struct _TagOnePassX end     # one-pass Jacobian over x = (θ[o], b) (`_onepass_kernel`)
@@ -62,6 +62,7 @@ struct _TagJxG end          # innermost gradient over x (g)
 struct _TagRevB end         # reverse outer gradient (#709): inner b-level of a prior H entry
 struct _TagRevBB end        # its outer b-level
 struct _TagRevDir end       # directional b-derivative of the prior along u
+struct _SAEMScaleTag end    # SAEM: log scale factors of the scale step
 
 @inline _tag_eltype(x::AbstractArray) = eltype(x)
 @inline _nl_tag(t, x, ctx...) =
@@ -72,7 +73,7 @@ struct _TagRevDir end       # directional b-derivative of the prior along u
 # a NoLimits tag is ordered by type instead: the tag whose value type contains the other is inner.
 const _NLTag = Union{
     _TagLogfB, _TagLogfTheta, _TagPriorLogfB, _TagFOCEIPhiB, _TagOnePassX, _TagOnePassFb,
-    _TagOnePassP, _TagJxA, _TagJxGx, _TagJxG, _TagRevB, _TagRevBB, _TagRevDir,
+    _TagOnePassP, _TagJxA, _TagJxGx, _TagJxG, _TagRevB, _TagRevBB, _TagRevDir, _SAEMScaleTag,
 }
 @inline _has_tag(::Type, ::Type) = false
 @inline _has_tag(::Type{ForwardDiff.Dual{S, V, N}}, ::Type{T}) where {S, V, N, T} =
@@ -1995,6 +1996,9 @@ function _laplace_solve_batch!(
             optimizer_use, optim_kwargs, pctx
         ), optimizer, dm, batch_info, θ_val, const_cache, cache, ad_cache, bi, tctx, structure, pool
     )
+    # The tag of the Newton path, so its compiled dual code is reused here
+    adtype isa Optimization.AutoForwardDiff{nothing, Nothing} && eltype(θ_val) === Float64 &&
+        (adtype = Optimization.AutoForwardDiff(; tag = ForwardDiff.Tag(_TagLogfB(), Float64)))
     # A Hessian-based optimizer needs a SecondOrder adtype; OptimizationBase otherwise
     # builds one itself and warns on every inner solve (#471).
     DI = Optimization.OptimizationBase.DifferentiationInterface

@@ -672,9 +672,10 @@ function _compute_uq_wald_no_re(
     # Pooled: η is the plug-in value of the RE distributions — a function of θ that
     # must be recomputed inside the objective so the Hessian carries the chain rule.
     pooled_strategies = is_pooled ? get_result(res).strategies : nothing
-    eta_for = function (θu)
+    pooled_layout = is_pooled ? _pooled_eta_layout(dm) : nothing
+    eta_for = function (θu, inds = get_individuals(dm))
         is_pooled || return ComponentArray()
-        return _compute_pooled_etas(dm, θu, pooled_strategies)
+        return _compute_pooled_etas(dm, θu, pooled_strategies, pooled_layout, nothing, inds)
     end
 
     function _θu_from_active(x_active::AbstractVector)
@@ -742,7 +743,7 @@ function _compute_uq_wald_no_re(
             obj_i = function (x_active::AbstractVector)
                 θu = _θu_from_active(x_active)
                 η = try
-                    eta_for(θu)
+                    eta_for(θu, view(get_individuals(dm), i:i))
                 catch
                     return Inf
                 end
@@ -750,7 +751,7 @@ function _compute_uq_wald_no_re(
                 # whole model; pooled returns one eta per individual. Only index in the
                 # pooled case — an empty ComponentArray is itself an AbstractVector, so a
                 # plain `isa AbstractVector` test would wrongly try to index it.
-                η_i = is_pooled ? η[i] : η
+                η_i = is_pooled ? η[1] : η
                 ll_i = _loglikelihood_individual(dm, i, θu, η_i, ll_cache_local)
                 return -ll_i   # Float64(::Dual) would throw and force finite differences
             end

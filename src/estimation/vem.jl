@@ -590,10 +590,11 @@ function _vem_measure(info::REBatchInfo, θu, const_cache, dm::DataModel, ll_cac
 end
 
 # Sample-average ELBO of one batch (exact constants: log p(y, u) = logint - n/2 log 2π and
-# H(q) = n/2 (1 + log 2π) + log|det L|).
+# H(q) = n/2 (1 + log 2π) + log|det L|). `_vem_batch_grad` shifts all draws by `δ` and takes the
+# values of the integrand in `vals`.
 function _vem_batch_elbo(
         θu::ComponentArray, κ::AbstractVector, dr::_VEMDraws, family::Symbol,
-        dm::DataModel, info::REBatchInfo, const_cache, ll_cache::_LLCache
+        dm::DataModel, info::REBatchInfo, const_cache, ll_cache::_LLCache, vals = nothing, δ = nothing
     )
     T = promote_type(eltype(θu), eltype(κ))
     base = _vem_measure(info, θu, const_cache, dm, ll_cache)
@@ -601,17 +602,18 @@ function _vem_batch_elbo(
     θ_re = _symmetrize_psd_params(θu, get_fixed(get_model(dm)))
     # function barrier: the type of the measure is not inferred
     return convert(
-        T, _vem_batch_elbo_nodes(base, θ_re, θu, κ, dr, family, dm, info, const_cache, ll_cache, T)
+        T, _vem_batch_elbo_nodes(base, θ_re, θu, κ, dr, family, dm, info, const_cache, ll_cache, T, vals, δ)
     )::T
 end
 
 function _vem_batch_elbo_nodes(
         base, θ_re, θu::ComponentArray, κ::AbstractVector, dr::_VEMDraws, family::Symbol,
-        dm::DataModel, info::REBatchInfo, const_cache, ll_cache::_LLCache, ::Type{T}
+        dm::DataModel, info::REBatchInfo, const_cache, ll_cache::_LLCache, ::Type{T}, vals, δ
     ) where {T}
     ξ, w = dr.ξ, dr.w
     n = size(ξ, 1)
-    μ, L = _vem_effective(κ, dr, n, family, θu)
+    μ0, L = _vem_effective(κ, dr, n, family, θu)
+    μ = δ === nothing ? μ0 : μ0 .+ δ
     acc = zero(T)
     M = size(ξ, 2)
     nG = _vem_nkappa(n, family)
@@ -626,6 +628,7 @@ function _vem_batch_elbo_nodes(
             v = _vem_logjoint(_vem_draw(μ, L, z, family), base, dm, info, θ_re, const_cache, ll_cache, tab) + ld
         end
         isfinite(v) || return T(-Inf)
+        vals === nothing || (vals[j] = v)
         acc += w[j] * v
     end
     logdet = T(dr.logdetS0)
@@ -736,43 +739,61 @@ function _vem_batch_elbo_rev_value(args...)
     end
 end
 
-# ForwardDiff configurations with shared tags: the closures below then use the same dual types,
-# and the likelihood is compiled once for them instead of once per closure. ctx: other inputs of
-# the closure that can carry duals.
-_vem_gcfg(tag, x, ctx...) = ForwardDiff.GradientConfig(nothing, x, ForwardDiff.Chunk(x), _nl_tag(tag, x, ctx...))
-_vem_hcfg(tag, x, ctx...) = ForwardDiff.HessianConfig(nothing, x, ForwardDiff.Chunk(x), _nl_tag(tag, x, ctx...))
+# The θ- and u-passes of VEM share two tags (see `_nl_tag`): with the default tag, which holds the
+# closure type, the model and its ODE solver compiled again for every closure below.
+_vem_gradient_θ!(res, f, x) = ForwardDiff.gradient!(
+    res, f, x, ForwardDiff.GradientConfig(f, x, ForwardDiff.Chunk(x), _nl_tag(_TagLogfTheta(), x)), Val(false)
+)
+_vem_gradient_u(f, u) = ForwardDiff.gradient(
+    f, u, ForwardDiff.GradientConfig(f, u, ForwardDiff.Chunk(u), _nl_tag(_TagLogfB(), u)), Val(false)
+)
+_vem_hessian_u(f, u) = ForwardDiff.hessian(
+    f, u, ForwardDiff.HessianConfig(f, u, ForwardDiff.Chunk(u), _nl_tag(_TagLogfB(), u)), Val(false)
+)
+_vem_hessian_u!(res, f, u) = ForwardDiff.hessian!(
+    res, f, u, ForwardDiff.HessianConfig(f, res, u, ForwardDiff.Chunk(u), _nl_tag(_TagLogfB(), u)), Val(false)
+)
+_vem_jacobian_θ!(res, f, x) = ForwardDiff.jacobian!(
+    res, f, x, ForwardDiff.JacobianConfig(f, x, ForwardDiff.Chunk(x), _nl_tag(_TagLogfTheta(), x)), Val(false)
+)
 
-# Value and gradient of one batch's ELBO. θ-part: one ForwardDiff pass over the fixed
-# effects with κ held at Float64. κ-part by the chain rule from per-draw u-gradients of the
-# integrand (ForwardDiff over n_b only): ∂/∂μ = mean ∇u, ∂/∂L = mean ∇u ξ' (+ 1 on log-diag
-# from the entropy). Cost (p + n_b) dual directions instead of p + dim(κ).
+# Value and gradient of one batch's ELBO (no flow). One ForwardDiff pass over [xθ; δ], δ a shift
+# of every draw, gives the θ- and the u-gradient of the integrand at each draw. κ-part by the
+# chain rule: ∂/∂μ = mean ∇u, ∂/∂L = mean ∇u ξ' (+ 1 on log-diag from the entropy).
+# Cost (p + n_b) dual directions instead of p + dim(κ).
 function _vem_batch_grad(
         θu_of, xθ::Vector{Float64}, κ::Vector{Float64}, dr::_VEMDraws, family::Symbol,
         dm::DataModel, info::REBatchInfo, const_cache, ll_cache::_LLCache
     )
     DR = ForwardDiff.DiffResults
-    fθ = z -> _vem_batch_elbo(θu_of(z), κ, dr, family, dm, info, const_cache, ll_cache)
-    res = DR.GradientResult(xθ)
-    ForwardDiff.gradient!(res, fθ, xθ, _vem_gcfg(_TagLogfTheta(), xθ), Val(false))
-    v = DR.value(res)
-    gθ = copy(DR.gradient(res))
     ξ, w = dr.ξ, dr.w
     n, M = size(ξ)
+    p = length(xθ)
+    fz = function (z)
+        vals = fill(eltype(z)(-Inf), M)
+        _vem_batch_elbo(θu_of(z[1:p]), κ, dr, family, dm, info, const_cache, ll_cache, vals, z[(p + 1):end])
+        return vals
+    end
+    res = DR.JacobianResult(zeros(M), zeros(p + n))
+    _vem_jacobian_θ!(res, fz, vcat(xθ, zeros(n)))
+    vals, J = DR.value(res), DR.jacobian(res)
     gκ = zeros(Float64, length(κ))
-    isfinite(v) || return v, gθ, gκ
-    θu = θu_of(xθ)
-    base = build_re_measure_from_batch(info, θu, const_cache, dm, ll_cache)
-    θ_re = _symmetrize_psd_params(θu, get_fixed(get_model(dm)))
-    μ, L = _vem_effective(κ, dr, n, family, θu)
+    all(isfinite, vals) || return -Inf, zeros(p), gκ
+    v = 0.0
+    for j in 1:M
+        v += w[j] * vals[j]
+    end
+    wJ = w .* J
+    gθ = vec(sum(view(wJ, :, 1:p); dims = 1))
+    Gu = view(wJ, :, (p + 1):(p + n))
     L̃ = _vem_scale(κ, n, family)
-    gμ = zeros(n)
-    gL = zeros(n, n)
-    _vem_draw_grads!(gμ, gL, base, θ_re, μ, L, dr, family, dm, info, const_cache, ll_cache)
+    logdet = dr.logdetS0
     # chain rule through the fixed preconditioner: v = m0 + S0 (μ̃ + L̃ ξ)
-    gκ[1:n] .= dr.S0' * gμ
-    gL = dr.S0' * gL
+    gκ[1:n] .= dr.S0' * vec(sum(Gu; dims = 1))
+    gL = dr.S0' * (ξ * Gu)'
     for k in 1:n
         gκ[n + k] = gL[k, k] * L̃[k, k] + 1.0
+        logdet += κ[n + k]
     end
     if family === :dense
         idx = 2n
@@ -781,30 +802,10 @@ function _vem_batch_grad(
             gκ[idx] = gL[i, jj]
         end
     end
-    return v, gθ, gκ
+    return v + logdet + n / 2, gθ, gκ
 end
 
-# Weighted sums of the per-draw u-gradients for `_vem_batch_grad` (function barrier over the
-# measure type)
-function _vem_draw_grads!(
-        gμ, gL, base, θ_re, μ, L, dr::_VEMDraws, family::Symbol, dm::DataModel,
-        info::REBatchInfo, const_cache, ll_cache::_LLCache
-    )
-    ξ, w = dr.ξ, dr.w
-    tab = _refree_table(dm, θ_re, get_inds(info), ll_cache)
-    f = u -> _vem_logjoint(u, base, dm, info, θ_re, const_cache, ll_cache, tab)
-    cfg = _vem_gcfg(_TagLogfB(), gμ)
-    for j in axes(ξ, 2)
-        ξj = view(ξ, :, j)
-        u = _vem_draw(μ, L, ξj, family, dm)
-        gu = ForwardDiff.gradient(f, u, cfg, Val(false))
-        gμ .+= w[j] .* gu
-        gL .+= w[j] .* (gu * ξj')
-    end
-    return nothing
-end
-
-# Joint ForwardDiff over (θ, κ): cheaper when both fit in few dual chunks (small models).
+# Joint ForwardDiff over (θ, κ), for the flow family.
 function _vem_batch_grad_joint(
         θu_of, xθ::Vector{Float64}, κ::Vector{Float64}, dr::_VEMDraws, family::Symbol,
         dm::DataModel, info::REBatchInfo, const_cache, ll_cache::_LLCache
@@ -817,14 +818,10 @@ function _vem_batch_grad_joint(
         ll_cache
     )
     res = DR.GradientResult(z0)
-    ForwardDiff.gradient!(res, fz, z0, _vem_gcfg(_TagLogfTheta(), z0), Val(false))
+    _vem_gradient_θ!(res, fz, z0)
     g = DR.gradient(res)
     return DR.value(res), g[1:p], g[(p + 1):end]
 end
-
-# Dual-chunk count (ForwardDiff's default chunk is ≤ 12): joint needs ⌈(p+v)/12⌉ passes over
-# the draws; split needs ⌈p/12⌉ passes plus per-draw u-gradients worth ⌈n_b/12⌉ passes.
-_vem_split_cheaper(p::Int, v::Int, n_b::Int) = cld(p + v, 12) >= cld(p, 12) + cld(n_b, 12)
 
 # Jensen: the ELBO cannot exceed the log marginal likelihood at the same θ. `obj` is the joint
 # objective (-ELBO) and `nll` the quadrature marginal objective there (`nothing`: not
@@ -959,15 +956,15 @@ end
 # damped Newton for the mode of f from u0: (mode, (-H)⁻¹), or (point, nothing) when f is
 # not finite at u0 or -H is not positive definite at the end point
 function _vem_newton_mode(f, u0::Vector{Float64})
-    n = length(u0)
+    DR = ForwardDiff.DiffResults
     u = copy(u0)
-    fu = f(u)
+    dr = DR.HessianResult(u)
+    _vem_hessian_u!(dr, f, u)
+    fu = DR.value(dr)
     isfinite(fu) || return u, nothing
     λ = 1.0e-3
-    gcfg, hcfg = _vem_gcfg(_TagLogfB(), u), _vem_hcfg(_TagLogfB(), u)
     for _ in 1:100
-        g = ForwardDiff.gradient(f, u, gcfg, Val(false))
-        H = ForwardDiff.hessian(f, u, hcfg, Val(false))
+        g, H = DR.gradient(dr), DR.hessian(dr)
         (all(isfinite, g) && all(isfinite, H)) || break
         C = cholesky(Symmetric(-H + λ * I); check = false)
         if !issuccess(C)
@@ -976,24 +973,22 @@ function _vem_newton_mode(f, u0::Vector{Float64})
             continue
         end
         Δ = C \ g
+        # the last step gains less than the error of f: taken without a trial value
+        done = maximum(abs, Δ) < 1.0e-8 || dot(g, Δ) / 2 <= 1.0e-8 * max(1.0, abs(fu))
         unew = u .+ Δ
-        fnew = f(unew)
+        fnew = done ? fu : f(unew)
         if isfinite(fnew) && fnew >= fu
-            done = maximum(abs, Δ) < 1.0e-8 || fnew - fu < 1.0e-12
-            u, fu = unew, fnew
+            u = unew
             λ = max(λ / 10, 1.0e-10)
+            _vem_hessian_u!(dr, f, u)
+            fu = DR.value(dr)
             done && break
         else
             λ *= 10
             λ > 1.0e8 && break
         end
     end
-    H = try
-        ForwardDiff.hessian(f, u, hcfg, Val(false))
-    catch err
-        _is_numeric_error(err) || rethrow()
-        return u, nothing
-    end
+    H = DR.hessian(dr)
     all(isfinite, H) || return u, nothing
     C = cholesky(Symmetric(-H); check = false)
     issuccess(C) || return u, nothing
@@ -1048,11 +1043,10 @@ function _vem_refine_rule(
     base === nothing && return μ, L
     θ_re = _symmetrize_psd_params(θu, get_fixed(get_model(dm)))
     f = v -> _vem_logjoint(v, base, dm, info, θ_re, const_cache, ll_cache)
-    μT = Vector{T}(μ)
-    g = ForwardDiff.gradient(f, μT, _vem_gcfg(_TagLogfB(), μT), Val(false))
+    g = _vem_gradient_u(f, Vector{T}(μ))
     all(isfinite, g) || return μ, L
     μd = μ .+ Σ * (g .- ForwardDiff.value.(g))
-    Hd = ForwardDiff.hessian(f, μd, _vem_hcfg(_TagLogfB(), μd), Val(false))
+    Hd = _vem_hessian_u(f, μd)
     all(isfinite, Hd) || return μd, L
     Cd = cholesky(Symmetric(-Hd); check = false)
     issuccess(Cd) || return μd, L
@@ -1502,7 +1496,7 @@ function _fit_model(
             end
             _vem_foreach(nf, caches) do j, lc
                 local r = DRg.GradientResult(xθ)
-                ForwardDiff.gradient!(r, z -> fixed_ll(θu_of(z), j, lc), xθ)
+                _vem_gradient_θ!(r, z -> fixed_ll(θu_of(z), j, lc), xθ)
                 fvals[j] = DRg.value(r)
                 fgs[j] = copy(DRg.gradient(r))
             end
@@ -1605,8 +1599,7 @@ function _fit_model(
             _vem_foreach(nsel, caches) do j, lc
                 k = ks[j]
                 r, ξ = ranges[k], ξs[k]
-                grad = ξ.K == 0 && _vem_split_cheaper(p, length(r), size(ξ.ξ, 1)) ?
-                    _vem_batch_grad : _vem_batch_grad_joint
+                grad = ξ.K == 0 ? _vem_batch_grad : _vem_batch_grad_joint
                 vals[j], gθs[j], gκs[j] = grad(
                     θu_of, xθ, Vector{Float64}(x[r]), ξ, family, dm, batch_infos[keep[k]],
                     const_cache, lc
@@ -1824,7 +1817,7 @@ function _fit_model(
                 return fr(xθ)
             end
             r = DRr.GradientResult(xθ)
-            ForwardDiff.gradient!(r, fr, xθ, _vem_gcfg(_TagLogfTheta(), xθ), Val(false))
+            _vem_gradient_θ!(r, fr, xθ)
             v = DRr.value(r)
             G .= DRr.gradient(r)
             isfinite(v) || (G .= NaN)

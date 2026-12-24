@@ -98,7 +98,7 @@ end
 @inline function _ba_get(ebe::_LaplaceCache, bi::Int, info::REBatchInfo)
     s = ebe.structures
     s === nothing && return nothing
-    st = s[2][bi]
+    st = (s[2]::Vector{Union{Nothing, _BAStructure}})[bi]
     return st !== nothing && st.info === info ? st : nothing
 end
 

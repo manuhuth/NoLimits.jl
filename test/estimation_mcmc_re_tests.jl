@@ -8,6 +8,8 @@ using LinearAlgebra
 using Random
 using Lux
 using SciMLBase
+using ComponentArrays
+using ForwardDiff
 
 # One scalar-RE prior-bearing model shared by the option/sampler testsets below
 # (they assert smoke properties of fit options, not model structure). The
@@ -624,4 +626,30 @@ end
     pw = NoLimits._turing_prior(W, :Ω)
     @test logpdf(pw, [0.3 0.0; 0.0 0.3]) ≈ logpdf(W, [0.3 0.0; 0.0 0.3])
     @test logpdf(pw, [1.0 2.0; 2.0 1.0]) == -Inf
+end
+
+@testset "MCMC gradient from per-individual gradients" begin
+    dm = fx_re_prior_dm()
+    ext = Base.get_extension(NoLimits, :NoLimitsTuringExt)
+    θ0 = NoLimits.get_θ0_untransformed(dm.model.fixed.fixed)
+    n, p = length(NoLimits.get_individuals(dm)), length(θ0)
+    cache = build_ll_cache(dm)
+    split(x) = (ComponentArray(x[1:p], getaxes(θ0)), [ComponentArray(η = x[p + i]) for i in 1:n])
+    lik = ext._MCMCLikelihood(cache)
+    f(x) = ext._mcmc_loglikelihood(lik, dm, split(x)..., _SER)
+    x = vcat(collect(θ0), 0.1 .* (1:n))
+    for x in (x, x .+ 0.05)       # several passes over one point, then a new point
+        g = ForwardDiff.gradient(f, x, ForwardDiff.GradientConfig(f, x, ForwardDiff.Chunk{4}()))
+        @test g ≈ ForwardDiff.gradient(x -> NoLimits.loglikelihood(dm, split(x)...; cache), x) rtol = 1.0e-10
+        @test f(x) ≈ NoLimits.loglikelihood(dm, split(x)...; cache)
+    end
+    # with every fixed effect constant only the random effects carry dual numbers
+    res = fit_model(
+        dm, MCMC(; turing_kwargs = (n_samples = 5, n_adapt = 5, progress = false));
+        constants = (; a = 0.2, σ = 0.3, ω = 0.4), rng = Xoshiro(1)
+    )
+    @test all(isfinite, Array(NoLimits.get_chain(res)))
+    # Turing leaves the samples of a vector effect in a `Vector{Vector}` then
+    d = ForwardDiff.Dual(1.0, 1.0)
+    @test ext._mcmc_eltype(Vector[[d], [d]]) === ext._mcmc_eltype([[d]]) === typeof(d)
 end

@@ -475,6 +475,17 @@ end
 # (Julia's union splitting limit, `InferenceParams.max_union_splitting`).
 const _FOCEI_MAX_UNION = 4
 
+# `Vector{T}(out)` if every element is a `T`, else `nothing`; one dispatch instead of one per element.
+function _focei_narrow_one(out::Vector{Any}, ::T) where {T}
+    v = Vector{T}(undef, length(out))
+    for i in eachindex(out)
+        x = out[i]
+        x isa T || return nothing
+        v[i] = x
+    end
+    return v
+end
+
 # Narrow a boxed `Vector{Any}` for the per-observation loops. One element type: the
 # concrete vector of `map(identity, out)`. Two to `_FOCEI_MAX_UNION` types (models with
 # several outcome families, e.g. Normal + Poisson + Bernoulli): a `Vector` of their
@@ -484,8 +495,8 @@ const _FOCEI_MAX_UNION = 4
 function _focei_narrow(out::Vector{Any})
     isempty(out) && return map(identity, out)
     # one outcome family (the usual model): no scan for further types (#641)
-    t1 = typeof(first(out))
-    all(x -> typeof(x) === t1, out) && return Vector{t1}(out)
+    one = _focei_narrow_one(out, first(out))
+    one === nothing || return one
     types = Any[]
     for x in out
         t = typeof(x)

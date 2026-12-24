@@ -107,6 +107,12 @@ end
     # #408: the precompile workload runs without error and its outer-solve types match the
     # fit sites under default settings, so drift in defaults cannot silently void it.
     @test NoLimits._precompile_workload(; strict = true) === nothing
+    # A package image can cache the counter of the scale-step tag, which can put it after a tag nested
+    # in it: ordered by type instead.
+    T1 = NoLimits.ForwardDiff.Tag{NoLimits._SAEMScaleTag, Float16}
+    T2 = NoLimits.ForwardDiff.Tag{typeof(sin), NoLimits.ForwardDiff.Dual{T1, Float16, 1}}
+    @test NoLimits.ForwardDiff.tagcount(T2) < NoLimits.ForwardDiff.tagcount(T1)
+    @test NoLimits.ForwardDiff.:≺(T1, T2) && !NoLimits.ForwardDiff.:≺(T2, T1)
     function pc_sol_types(m; hess_prototype = NoLimits._hess_prototype(m.optimizer), kw = m.optim_kwargs)
         optf = NoLimits._pc_erased_optf(m.adtype; hess_prototype)
         z0 = [1.0, -1.0]
@@ -258,9 +264,6 @@ end
     @test get_result(rm).notes.refine_iterations <= 3
     @test !get_converged(rm)
     @test !isempty(get_notes(rm).not_converged)   # the reason is stored with the fit (#646)
-    # split per-batch gradient also on a tie of the dual-chunk counts
-    @test NoLimits._vem_split_cheaper(10, 3, 2)
-    @test !NoLimits._vem_split_cheaper(5, 3, 2)
     # transformed-scale upper bound on `a` (MLE ≈ 1.96) is active at the fit
     lo, hi = default_bounds_from_start(dm; margin = 5.0)
     hi.a = 1.5

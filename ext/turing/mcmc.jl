@@ -20,6 +20,78 @@ const _MCMC_MODEL_CACHE_RE = Dict{
 # Guards both caches; held across the `Core.eval` so each key is defined once.
 const _MCMC_MODEL_CACHE_LOCK = ReentrantLock()
 
+# Likelihood of the model with random effects and its gradient at the last point. ForwardDiff
+# differentiates the Turing model in ⌈D/12⌉ passes over one point (D = all sampled coordinates),
+# and each pass would evaluate every individual, so a gradient cost O(N²). An individual depends
+# on θ and its own η only: its gradient is taken once and every pass reads its derivatives from
+# it. Like the likelihood cache, one per chain (Turing copies the model for parallel chains).
+mutable struct _MCMCLikelihood{C}
+    cache::C
+    θ::Vector{Float64}
+    η::Vector{Vector{Float64}}
+    ll::Float64
+    gθ::Vector{Float64}
+    gη::Vector{Vector{Float64}}
+end
+_MCMCLikelihood(cache) =
+    _MCMCLikelihood(cache, Float64[], Vector{Float64}[], NaN, Float64[], Vector{Float64}[])
+
+function _mcmc_loglikelihood(m::_MCMCLikelihood, dm, θ, η_vec, serialization)
+    D = mapreduce(eltype, promote_type, η_vec; init = eltype(θ))
+    D <: ForwardDiff.Dual{<:Any, Float64} ||
+        return NoLimits.loglikelihood(dm, θ, η_vec; cache = m.cache, serialization = serialization)
+    θv = ForwardDiff.value.(ComponentArrays.getdata(θ))
+    ηv = [Vector{Float64}(ForwardDiff.value.(ComponentArrays.getdata(η))) for η in η_vec]
+    (θv == m.θ && ηv == m.η) ||
+        _mcmc_gradient!(m, dm, θv, getaxes(θ), ηv, map(getaxes, η_vec), serialization)
+    return _mcmc_directional(D, m, ComponentArrays.getdata(θ), η_vec)
+end
+
+function _mcmc_gradient!(m, dm, θv, axθ, ηv, axs, serialization)
+    p, N = length(θv), length(ηv)
+    lls = zeros(N)
+    gs = Vector{Vector{Float64}}(undef, N)
+    caches = m.cache isa Vector ? m.cache : [m.cache]
+    function one!(i, c)
+        x = vcat(θv, ηv[i])
+        gs[i] = zeros(length(x))
+        iszero(NoLimits._ind_weight(dm, i)) && return nothing
+        f = z -> NoLimits._ind_weighted(
+            dm, i, NoLimits._loglikelihood_individual(
+                dm, i, ComponentArray(z[1:p], axθ), ComponentArray(z[(p + 1):end], axs[i]), caches[c]
+            )
+        )
+        res = ForwardDiff.DiffResults.GradientResult(x)
+        ForwardDiff.gradient!(res, f, x)
+        lls[i] = ForwardDiff.DiffResults.value(res)
+        gs[i] = ForwardDiff.DiffResults.gradient(res)
+        return nothing
+    end
+    if serialization isa EnsembleThreads && length(caches) > 1
+        NoLimits._greedy_foreach(one!, N, length(caches))
+    else
+        foreach(i -> one!(i, 1), 1:N)
+    end
+    m.ll = sum(lls)
+    m.gθ = sum(g -> g[1:p], gs)
+    m.gη = [g[(p + 1):end] for g in gs]
+    m.θ, m.η = θv, ηv
+    return nothing
+end
+
+# The stored value with the derivatives along the partials of (θ, η).
+function _mcmc_directional(::Type{D}, m, θ, η_vec) where {T, K, D <: ForwardDiff.Dual{T, Float64, K}}
+    isfinite(m.ll) || return D(-Inf)
+    ∂ = zero(ForwardDiff.Partials{K, Float64})
+    for (g, x) in zip(m.gθ, θ)
+        ∂ += g * ForwardDiff.partials(convert(D, x))
+    end
+    for (gi, η) in zip(m.gη, η_vec), (g, x) in zip(gi, ComponentArrays.getdata(η))
+        ∂ += g * ForwardDiff.partials(convert(D, x))
+    end
+    return D(m.ll, ∂)
+end
+
 struct _MCMCReMeta{L, M, R}
     levels::L
     level_to_index::M
@@ -252,12 +324,68 @@ function _build_turing_model_re(
     end
 end
 
+# Where the random effects of every individual sit in the vector of all of them (the sampled
+# levels of each effect in order, then the fixed ones), and the axes of their ComponentArrays.
+# Built once per fit: assembling the ComponentArrays by name took most of a NUTS gradient.
+struct _MCMCEtaLayout{A}
+    pos::Vector{Vector{Int}}
+    axes::Vector{A}
+    fixed::Vector{Float64}
+    n::Int
+end
+
+function _mcmc_eta_layout(dm, re_meta::NamedTuple, fixed_maps)
+    n = 0
+    lookup = map(re_meta) do m
+        Dict{Any, Any}(
+            map(m.levels) do lvl
+                d = m.is_scalar ? 1 : m.dim
+                n += d
+                lvl => (d == 1 ? n : collect((n - d + 1):n))
+            end
+        )
+    end
+    fixed = Float64[]
+    for re in keys(re_meta), (lvl, v) in Base.pairs(get(fixed_maps, re, Dict()))
+        lookup[re][lvl] = map(x -> (push!(fixed, x); n += 1), v)
+    end
+    η = map(get_individuals(dm)) do ind
+        ComponentArray(
+            NamedTuple{keys(re_meta)}(
+                map(keys(re_meta)) do re
+                    g, at = getfield(get_re_groups(ind), re), lookup[re]
+                    g isa AbstractVector || return at[g]
+                    length(g) == 1 ? at[g[1]] : [at[gv] for gv in g]
+                end
+            )
+        )
+    end
+    return _MCMCEtaLayout(map(x -> Vector{Int}(ComponentArrays.getdata(x)), η), map(getaxes, η), fixed, n)
+end
+
+# With every fixed effect constant only the samples carry dual numbers, and Turing widens the
+# vector of a vector-valued effect to an abstract element type.
+_mcmc_eltype(s::AbstractVector{<:Real}) =
+    isconcretetype(eltype(s)) ? eltype(s) : mapreduce(typeof, promote_type, s)
+_mcmc_eltype(s::AbstractVector) =
+    isconcretetype(eltype(s)) ? eltype(eltype(s)) : mapreduce(_mcmc_eltype, promote_type, s)
+
+function _mcmc_eta_vec(lay::_MCMCEtaLayout, samples::NamedTuple)
+    all_levels = Vector{promote_type(Float64, map(_mcmc_eltype, values(samples))...)}(undef, lay.n)
+    k = 0
+    for s in values(samples), v in s, x in v
+        all_levels[k += 1] = x
+    end
+    copyto!(all_levels, k + 1, lay.fixed)
+    return map((p, ax) -> ComponentArray(all_levels[p], ax), lay.pos, lay.axes)
+end
+
 function _define_turing_model_re(
         fixed_names::Vector{Symbol}, free_names::Vector{Symbol}, re_names::Vector{Symbol}
     )
     fname = gensym(:_mcmc_model_re)
     s = _mcmc_syms(
-        :dm, :cache, :serialization, :priors, :constants, :re_names, :re_meta, :fixed_maps,
+        :dm, :cache, :serialization, :priors, :constants, :re_meta, :eta_layout,
         :const_covs, :const_re_info, :extra_objective, :θ, :θ_re, :ll
     )
     assigns, θ_expr = _mcmc_theta_reconstruction(fixed_names, free_names, s.priors, s.constants)
@@ -344,7 +472,7 @@ function _define_turing_model_re(
     ex = quote
         @model function $(fname)(
                 $(s.dm), $(s.cache), $(s.serialization), $(s.priors), $(s.constants),
-                $(s.re_names), $(s.re_meta), $(s.fixed_maps), $(s.const_covs),
+                $(s.re_meta), $(s.eta_layout), $(s.const_covs),
                 $(s.const_re_info), $(s.extra_objective)
             )
             $(assigns...)
@@ -366,91 +494,9 @@ function _define_turing_model_re(
             )
             re_samples = $re_samples_expr
 
-            η_vec = Vector{ComponentArray}(undef, length(get_individuals($(s.dm))))
-            for i in eachindex(get_individuals($(s.dm)))
-                nt_pairs = Pair{Symbol, Any}[]
-                ind = get_individuals($(s.dm))[i]
-                for re in $(s.re_names)
-                    meta = getproperty($(s.re_meta), re)
-                    g = getfield(get_re_groups(ind), re)
-                    fixed = haskey($(s.fixed_maps), re) ? getfield($(s.fixed_maps), re) : nothing
-                    levels = meta.levels
-                    lvl_to_idx = meta.level_to_index
-                    samples = getproperty(re_samples, re)
-                    scalar_like = meta.is_scalar || meta.dim == 1
-                    if g isa AbstractVector
-                        if length(g) == 1
-                            gv = g[1]
-                            if fixed !== nothing && haskey(fixed, gv)
-                                v = fixed[gv]
-                            else
-                                idx = get(lvl_to_idx, gv, 0)
-                                idx == 0 &&
-                                    error("Missing random effect value for $(re) level $(gv).")
-                                v = samples[idx]
-                            end
-                            if scalar_like
-                                push!(nt_pairs, re => v)
-                            else
-                                push!(
-                                    nt_pairs,
-                                    re => (v isa AbstractVector ? collect(v) : [v])
-                                )
-                            end
-                        else
-                            if scalar_like
-                                vals = [
-                                    begin
-                                            if fixed !== nothing && haskey(fixed, gv)
-                                                fixed[gv]
-                                        else
-                                                idx = get(lvl_to_idx, gv, 0)
-                                                idx == 0 &&
-                                                error("Missing random effect value for $(re) level $(gv).")
-                                                samples[idx]
-                                        end
-                                        end
-                                        for gv in g
-                                ]
-                            else
-                                vals = [
-                                    begin
-                                            if fixed !== nothing && haskey(fixed, gv)
-                                                v = fixed[gv]
-                                        else
-                                                idx = get(lvl_to_idx, gv, 0)
-                                                idx == 0 &&
-                                                error("Missing random effect value for $(re) level $(gv).")
-                                                v = samples[idx]
-                                        end
-                                            v isa AbstractVector ? collect(v) : [v]
-                                        end
-                                        for gv in g
-                                ]
-                            end
-                            push!(nt_pairs, re => vals)
-                        end
-                    else
-                        if fixed !== nothing && haskey(fixed, g)
-                            v = fixed[g]
-                        else
-                            idx = get(lvl_to_idx, g, 0)
-                            idx == 0 &&
-                                error("Missing random effect value for $(re) level $(g).")
-                            v = samples[idx]
-                        end
-                        if scalar_like
-                            push!(nt_pairs, re => v)
-                        else
-                            push!(nt_pairs, re => (v isa AbstractVector ? collect(v) : [v]))
-                        end
-                    end
-                end
-                η_vec[i] = ComponentArray(NamedTuple(nt_pairs))
-            end
-
-            $(s.ll) = NoLimits.loglikelihood(
-                $(s.dm), $(s.θ_re), η_vec; cache = $(s.cache), serialization = $(s.serialization)
+            η_vec = _mcmc_eta_vec($(s.eta_layout), re_samples)
+            $(s.ll) = _mcmc_loglikelihood(
+                $(s.cache), $(s.dm), $(s.θ_re), η_vec, $(s.serialization)
             )
             $(epilogue...)
         end
@@ -610,8 +656,9 @@ function NoLimits._mcmc_fit_impl(
         fname = _build_turing_model_re(fixed_names, free_names, re_names)
         model_fn = Base.invokelatest(getfield, @__MODULE__, fname)
         model = Base.invokelatest(
-            model_fn, dm, cache, serialization, priors_nt, constants,
-            re_names, re_meta, fixed_maps, const_covs, const_re_info, extra_objective
+            model_fn, dm, _MCMCLikelihood(cache), serialization, priors_nt, constants,
+            re_meta, _mcmc_eta_layout(dm, re_meta, fixed_maps), const_covs, const_re_info,
+            extra_objective
         )
     end
     model = _invokelatest_model(model)
