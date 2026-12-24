@@ -8028,9 +8028,14 @@ complete-data log-likelihood), enabling a cheaper M-step that skips ODE evaluati
 """
 function _compute_obs_fe_syms(model)
     fe_names = Set(get_names(get_fixed(model)))
-    syms = Set{Symbol}()
     # @formulas — FormulasIR.var_syms contains all variable symbols
-    union!(syms, filter(∈(fe_names), get_formulas(model).ir.var_syms))
+    return union!(_compute_de_fe_syms(model), filter(∈(fe_names), get_formulas(model).ir.var_syms))
+end
+
+# The part of `_compute_obs_fe_syms` outside `@formulas`.
+function _compute_de_fe_syms(model)
+    fe_names = Set(get_names(get_fixed(model)))
+    syms = Set{Symbol}()
     # crossing levels are quoted symbols (`crossing_time(:x, :level)`), not variable references
     for c in get_formulas_crossings(get_formulas(model))
         c.threshold in fe_names && push!(syms, c.threshold)

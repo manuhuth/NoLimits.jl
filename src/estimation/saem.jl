@@ -786,7 +786,9 @@ that `Laplace`/`FOCEI`/`GHQuadrature` maximize.
 - `mstep_sa_on_params::Bool = true`: if `true`, the numerical M-step uses only the
   current iteration's random-effect samples (not the ring buffer) as the objective,
   and applies a Robbins-Monro parameter update
-  `θ_new = θ_old + γ*(θ̂ − θ_old)` rather than setting `θ_new = θ̂` directly.
+  `θ_new = θ_old + γ*(θ̂ − θ_old)` rather than setting `θ_new = θ̂` directly. The SDs of
+  normal and log-normal outcomes, e.g. of a combined error model, average their variances
+  with a step of at most 0.3, so that they do not collapse to zero.
   Works with any sampler; see `max_estep_retries` for robustness against non-finite
   objectives early in training. Set to `false` to revert to the ring-buffer M-step.
 - `max_estep_retries::Int = 3`: when `mstep_sa_on_params=true`, maximum number of
@@ -5090,6 +5092,40 @@ const _SAEM_MVN_STATS_GAMMA_CAP = 0.1
 # The same feedback acts on a single ω: at γ = 1 and few draws `n` (levels × chains), log ω is a
 # noisy recursion with downward drift of order γ / n, which small values leave only slowly (#613).
 _saem_re_stats_gamma_cap(n::Real) = clamp(n / 1000, 0.3, 1.0)
+# Cap for the outcome SDs of the numeric M-step, see `_saem_sa_step`.
+const _SAEM_OUTCOME_SD_GAMMA_CAP = 0.3
+
+# Free fixed effects on the log scale that occur only in the SD of normal or log-normal outcomes,
+# such as `s` and `p` in `Normal(f, sqrt(s^2 + (p * f)^2))`.
+function _saem_outcome_sds(model, free_names)
+    ir = get_formulas_ir(get_formulas(model))
+    assign_map = _saem_formulas_assignment_map(ir)
+    sds, other = Set{Symbol}(), _compute_de_fe_syms(model)
+    foreach(syms -> union!(other, syms), values(get_re_syms(get_random(model))))
+    for ex in ir.obs_exprs
+        d = _saem_call_name(ex) === :censored ? _saem_censored_inner_dist_expr(ex) : ex
+        has_sd = _saem_call_name(d) in (:Normal, :LogNormal) && length(d.args) == 3
+        has_sd && _saem_expr_syms!(sds, d.args[3], assign_map)
+        _saem_expr_syms!(other, has_sd ? d.args[2] : d, assign_map)
+        d === ex || foreach(a -> a === d || _saem_expr_syms!(other, a, assign_map), ex.args)
+    end
+    return filter(free_names) do s
+        p = getproperty(get_params(get_fixed(model)), s)
+        s in sds && !(s in other) && p isa Union{RealNumber, RealVector} && all(==(:log), vcat(p.scale))
+    end
+end
+
+# SA step of the numeric M-step from `old` to `new` on the transformed scale. The entries `sds`, log
+# SDs of outcomes, average the variances instead, σ² = (1 - γ) σ_old² + γ σ_new²: next to another
+# error term an SD can be 0 at the maximum for one set of draws, and since the derivative in log σ
+# vanishes there, a step that follows it on the log scale cannot be undone.
+function _saem_sa_step(old, new, gain, sds)
+    out = old .+ gain .* (new .- old)
+    for i in sds
+        out[i] = logaddexp(log1p(-gain[i]) + 2 * old[i], log(gain[i]) + 2 * new[i]) / 2
+    end
+    return out
+end
 
 function _saem_builtin_smooth_re_stats(prev_re::NamedTuple, curr_re::NamedTuple, γ0::Real)
     keys_order = Symbol[collect(keys(prev_re))...]
@@ -6705,12 +6741,16 @@ function _fit_model(
         _saem_spread_level(dm, θ0_u, louis_names, scale_st, keys(anneal_initial_sds))
     # Without the scale step a spread moves slowly, and the terminal phase is too short.
     score_on &= spread_level < 2
+    outcome_sds = _saem_outcome_sds(get_model(dm), louis_names)
     # Step sizes of a numeric update: the spreads get the limit of the closed-form statistics, and
     # a smaller one with a mini-batch (`frac` of the batches), whose draws stay longer.
     function scale_gain(θt, γ, frac)
-        scale_st === nothing && return γ
+        scale_st === nothing && isempty(outcome_sds) && return γ
         out = ComponentArray(fill(Float64(γ), length(θt)), getaxes(θt))
-        for t in scale_st.terms
+        for s in outcome_sds
+            hasproperty(out, s) && setproperty!(out, s, getproperty(out, s) .* 0 .+ min(γ, _SAEM_OUTCOME_SD_GAMMA_CAP))
+        end
+        for t in (scale_st === nothing ? () : scale_st.terms)
             hasproperty(out, t.target) || continue
             cap = t.entry == -1 ? _SAEM_MVN_STATS_GAMMA_CAP : _saem_re_stats_gamma_cap(scale_st.counts[first(t.u)] * effective_n_chains) * clamp(frac, 1 / 3, 1)
             setproperty!(out, t.target, getproperty(out, t.target) .* 0 .+ min(γ, cap))
@@ -7234,10 +7274,10 @@ function _fit_model(
                         θ_hat_t_free = _θt_from_z(sol.u)
                         if method.saem.mstep_sa_on_params
                             # SA update: θ_new = θ_old + γ*(θ̂ − θ_old)
+                            entry = ComponentArray(collect(eachindex(θt_free_before)), axs_free)
+                            sds = Int[i for s in outcome_sds if hasproperty(entry, s) for i in getproperty(entry, s)]
                             θt_free = ComponentArray(
-                                θt_free_before .+
-                                    gain .* (collect(θ_hat_t_free) .- θt_free_before),
-                                axs_free
+                                _saem_sa_step(θt_free_before, collect(θ_hat_t_free), gain, sds), axs_free
                             )
                         else
                             θt_free = θ_hat_t_free

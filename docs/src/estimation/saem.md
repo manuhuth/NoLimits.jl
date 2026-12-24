@@ -268,6 +268,7 @@ When the M-step is performed numerically (i.e., no closed-form update is provide
   - Default: `(; iterations=4, g_abstol=1e-4, f_reltol=1e-6)`. The inner LBFGS is capped at 4 iterations per SAEM step; the outer SA loop provides the global convergence trajectory.
 - `mstep_sa_on_params`
   - When `true` (default), the M-step optimizes only the current iteration's samples and applies a Robbins-Monro parameter update: `θ_new = θ_old + γ*(θ̂ - θ_old)`. The ring buffer is capped to capacity 1, eliminating storage and reweighting overhead from previous snapshots. This is significantly more memory-efficient than the ring-buffer path and is the recommended mode.
+  - The SDs of normal and log-normal outcomes without a closed-form update, for example both SDs in the combined error model `Normal(f, sqrt(s^2 + (p * f)^2))`, average their variances with a step of at most 0.3, also while γ = 1. For one set of draws such an SD can be zero at the maximum, and since the derivative vanishes there on the log scale, the fit could not leave it again. This applies to fixed effects on the `:log` scale that occur nowhere else in the model.
   - When `false`, the M-step minimizes the full ring-buffer Q-function and sets `θ_new = θ̂` directly. Useful as a diagnostic or when you want the classical ring-buffer SAEM behavior.
 
 SAEM uses the SciML [Optimization.jl](https://docs.sciml.ai/Optimization/stable/) interface for numerical M-step updates.

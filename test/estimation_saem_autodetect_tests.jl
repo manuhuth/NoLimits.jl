@@ -4,6 +4,7 @@ using DataFrames
 using Distributions
 using LinearAlgebra
 using ComponentArrays
+using Random
 
 @inline function _auto_cfg(model, df; primary_id = :ID)
     dm = DataModel(model, df; primary_id = primary_id, time_col = :t)
@@ -664,20 +665,23 @@ end
 
     # Outcome targets: a parameter that is not what the update writes, or that is used elsewhere,
     # is left to the numeric M-step (#621). `late` differs from 1 only in the last individual.
+    # Last entry: the parameters that occur only in outcome SDs. These average their variances.
+    @test NoLimits._saem_sa_step([log(2.0), 1.0, -500.0], [log(4.0), 2.0, -900.0], [0.3, 0.3, 0.3], [1, 3]) ≈
+        [log(0.7 * 2.0^2 + 0.3 * 4.0^2) / 2, 1.3, -500 + log(0.7) / 2]
     df2 = DataFrame(ID = repeat(1:3, inner = 2), t = repeat([0.0, 1.0], 3), late = repeat([1.0, 1.0, 2.0], inner = 2), y = 0.1:0.1:0.6, z = 0.6:-0.1:0.1)
-    for (dy, dz, target, kept) in (
-            (:(Normal(a + η, s)), :(Normal(a, s)), :s, :s),
-            (:(Normal(a + η, 1.0 * s)), :(Normal(a, s)), :s, :s),
-            (:(Normal(a + η, sqrt(s))), :(Normal(a, sqrt(s))), :s, (;)),
-            (:(Normal(a + η, sqrt(σ))), :(Normal(a, sqrt(σ))), :σ, (;)),
-            (:(Normal(a + η, s * late)), :(Normal(a, s)), :s, (;)),
-            (:(Normal(a + η + s, s)), :(Normal(a, s)), :s, (;)),
-            (:(Normal(a + η, s)), :(Normal(a, 0.5)), :s, (; y = :s)),
-            (:(Normal(a + η, s)), :(Normal(a, sqrt(σ))), (; y = :s, z = :σ), (; y = :s)),
-            (:(Normal(a + η, s)), :(Normal(a, s)), (; y = :s), (;)),
-            (:(censored(Normal(a + η, sqrt(s)), 0.0, Inf)), :(Normal(a, σ)), (; y = :s, z = :σ), (; z = :σ)),
-            (:(LogNormal(a + η, s)), :(Exponential(1 / σ)), (; y = :s, z = :σ), (; y = :s)),
-            (:(Normal(a + η, s)), :(Normal(a, ω)), (; y = :s, z = :ω), (; y = :s)),
+    for (dy, dz, target, kept, sds) in (
+            (:(Normal(a + η, s)), :(Normal(a, s)), :s, :s, [:s]),
+            (:(Normal(a + η, 1.0 * s)), :(Normal(a, s)), :s, :s, [:s]),
+            (:(Normal(a + η, sqrt(s))), :(Normal(a, sqrt(s))), :s, (;), [:s]),
+            (:(Normal(a + η, sqrt(σ))), :(Normal(a, sqrt(σ))), :σ, (;), [:σ]),
+            (:(Normal(a + η, s * late)), :(Normal(a, s)), :s, (;), [:s]),
+            (:(Normal(a + η + s, s)), :(Normal(a, s)), :s, (;), []),
+            (:(Normal(a + η, s)), :(Normal(a, 0.5)), :s, (; y = :s), [:s]),
+            (:(Normal(a + η, s)), :(Normal(a, sqrt(σ))), (; y = :s, z = :σ), (; y = :s), [:s, :σ]),
+            (:(Normal(a + η, s)), :(Normal(a, s)), (; y = :s), (;), [:s]),
+            (:(censored(Normal(a + η, sqrt(s)), 0.0, Inf)), :(Normal(a, σ)), (; y = :s, z = :σ), (; z = :σ), [:s, :σ]),
+            (:(LogNormal(a + η, s)), :(Exponential(1 / σ)), (; y = :s, z = :σ), (; y = :s), [:s]),
+            (:(Normal(a + η, s)), :(Normal(a, ω)), (; y = :s, z = :ω), (; y = :s), [:s]),
         )
         ext = @eval @Model begin
             @covariates begin
@@ -707,6 +711,16 @@ end
             @test cfg.resid_var_param == kept
             warned = any(l -> startswith(l.message, "$label: resid_var_param = "), logs)
             @test warned == !(kept == target || dz == :(Normal(a, 0.5)))
+        end
+        @test NoLimits._saem_outcome_sds(ext, [:a, :ω, :s, :σ]) == sds
+        # With a step of at most 0.3: the data want s near 0.03, so one M-step from s = 1 gives s² of
+        # about 0.7; the average of log(s) would be below 0.4.
+        if dy == :(Normal(a + η, sqrt(s)))
+            r = fit_model(
+                dm_ext, NoLimits.SAEM(; maxiters = 1, t0 = 1, sa_burnin_iters = 0, progress = false, louis = false);
+                rng = Random.Xoshiro(1), store_eb_modes = false
+            )
+            @test NoLimits.get_params(r; scale = :untransformed).s ≈ sqrt(0.7) rtol = 0.02
         end
         # Detected sd `s * late` (#642): a closed-form target only while no parameter of the
         # numeric M-step (here `a`) enters the outcome side; z's bare `s` is dropped with it.

@@ -267,6 +267,11 @@
 
 ### Bug fixes
 
+- `SAEM` could estimate a residual SD as zero in models with two residual error terms, such as the
+  combined error model `Normal(f, sqrt(s^2 + (p * f)^2))`. For one set of draws such an SD can be zero
+  at the maximum, and since the derivative vanishes there on the log scale, the fit could not leave
+  it again. The SDs of normal and log-normal outcomes without a closed-form update now average their
+  variances with a step of at most 0.3. Fits of such models change.
 - The numeric M-step of `SAEM` and `MCEM` could almost stop moving on models with a numerically
   solved ODE. It carries an estimate of the curvature from one iteration to the next. The last, very
   short steps of a long line search put solver noise into this estimate, which could make it many
