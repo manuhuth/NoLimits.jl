@@ -56,7 +56,7 @@ function _bv_gradient_error(dm, family)
     _, infos, _ = NoLimits._build_re_batch_infos(dm, cre)
     lcs = [NoLimits.build_ll_cache(dm; serialization = NoLimits.EnsembleSerial(), force_saveat = true)]
     pb = NoLimits._bv_problem(
-        dm, z -> itr(ComponentArray(z, axs)), z -> -sum(abs2, z) / 8, infos[1:3], cc, lcs, z0,
+        dm, z -> itr(ComponentArray(z, axs)), (z, _) -> -sum(abs2, z) / 8, infos[1:3], cc, lcs, z0,
         NoLimits.get_names(fe), axs, family, NoLimits.Optimization.AutoForwardDiff()
     )
     rng = Xoshiro(5)
