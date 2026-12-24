@@ -62,7 +62,6 @@ struct _TagJxG end          # innermost gradient over x (g)
 struct _TagRevB end         # single-partial b-levels of the reverse outer gradient (#709) and of
 # `_curvature_scalar`: inner one
 struct _TagRevBB end        # its outer b-level
-struct _TagRevDir end       # directional b-derivative of the prior along u
 struct _TagHessX end        # both levels of the Hessians in laplace_hess.jl
 
 @inline _tag_eltype(x::AbstractArray) = eltype(x)
@@ -74,7 +73,7 @@ struct _TagHessX end        # both levels of the Hessians in laplace_hess.jl
 # a NoLimits tag is ordered by type instead: the tag whose value type contains the other is inner.
 const _NLTag = Union{
     _TagLogfB, _TagLogfTheta, _TagPriorLogfB, _TagFOCEIPhiB, _TagOnePassX, _TagOnePassFb,
-    _TagOnePassP, _TagJxA, _TagJxGx, _TagJxG, _TagRevB, _TagRevBB, _TagRevDir,
+    _TagOnePassP, _TagJxA, _TagJxGx, _TagJxG, _TagRevB, _TagRevBB,
     _TagHessX,
 }
 @inline _has_tag(::Type, ::Type) = false
@@ -3368,61 +3367,58 @@ function _laplace_grad_batch_rev(
     )
     fast === nothing && return nothing
     nb = length(b)
-    Ainv = chol \ Matrix{Float64}(I, nb, nb)
+    C = chol.U \ Matrix{Float64}(I, nb, nb)   # A⁻¹ = C C'
     w = Vector{Float64}(undef, _ntri(nb))
-    _vech_weights!(w, Ainv)
+    _vech_weights!(w, C * C')
     grad_logdet_b = -(fast.Jb' * w)
     chol_b = hmode isa _ExactHess ? chol : _laplace_exact_factor(
             chol, fast.Hex; jitter, max_tries, growth, adaptive, scale_factor
         )
     u = chol_b' \ grad_logdet_b
     lp = full ? _laplace_logf_batch : _re_prior_logf_batch
-    g = _laplace_rev_gradient(ad, dm, info, θ, b, const_cache, cache, w, u, p, lp)
+    g = _laplace_rev_gradient(ad, dm, info, θ, b, const_cache, cache, C, u, p, lp)
     full && return g
     return g .- 0.5 .* (fast.Gθ' * u .- fast.Jθ' * w)
 end
 
 # ∂θ of `_laplace_rev_scalar` with `ad` (DifferentiationInterface); the cache is the
 # function's scratch state.
-function _laplace_rev_gradient(ad, dm, info, θ, b, const_cache, cache, w, u, p, lp)
+function _laplace_rev_gradient(ad, dm, info, θ, b, const_cache, cache, C, u, p, lp)
     DI = Optimization.OptimizationBase.DifferentiationInterface
     return DI.gradient(
         _laplace_rev_scalar, ad, Vector{Float64}(θ), DI.Constant(θ), DI.Constant(p),
         DI.Constant(dm), DI.Constant(info), DI.Constant(b), DI.Constant(const_cache),
-        DI.Cache(cache), DI.Constant(w), DI.Constant(u), DI.Constant(lp)
+        DI.Cache(cache), DI.Constant(C), DI.Constant(u), DI.Constant(lp)
     )
 end
 
-# log f(θ, b) + ½ wᵀ vech(∇²_b log p) - ½ uᵀ ∇_b log p, log p = `lp` (the batch RE prior, or
+# log f(θ, b) + ½ tr(C'(∇²_b log p)C) - ½ uᵀ ∇_b log p, log p = `lp` (the batch RE prior, or
 # log f itself) evaluated at θ with only the θ[p] entries taken from x, so that the prior
-# rows reach θ[p] alone. H entries and the u-direction derivative from single-partial duals:
-# Enzyme cannot type the multi-partial nested duals of `ForwardDiff.hessian` (EnzymeNoTypeError).
-function _laplace_rev_scalar(x, θ0, p, dm, info, b, const_cache, cache, w, u, lp::LP) where {LP}
+# rows reach θ[p] alone. One evaluation of `lp` per column of C, the u term in the mixed seed
+# of the first. Single-partial duals: Enzyme cannot type the multi-partial nested duals of
+# `ForwardDiff.hessian` (EnzymeNoTypeError).
+function _laplace_rev_scalar(x, θ0, p, dm, info, b, const_cache, cache, C, u, lp::LP) where {LP}
     θ = ComponentArray(x, getaxes(θ0))
-    lf = _laplace_logf_batch(dm, info, θ, b, const_cache, cache)
+    full = lp === _laplace_logf_batch && !isempty(p)   # log f then comes with the first pass
+    lf = full ? zero(eltype(x)) : _laplace_logf_batch(dm, info, θ, b, const_cache, cache)
     isempty(p) && return lf
     θp = _theta_with(θ0, p, x[p])
     nb = length(b)
     TI = ForwardDiff.Tag{_TagRevB, Float64}
     TO = ForwardDiff.Tag{_TagRevBB, ForwardDiff.Dual{TI, Float64, 1}}
     acc = zero(eltype(x))
-    k = 0
-    # the order of `_vech_weights!` (wrong for nb >= 3 with `i in j:nb`)
-    for j in 1:nb, i in 1:j
-        k += 1
+    for k in 1:nb
         bh = [
             ForwardDiff.Dual{TO}(
-                    ForwardDiff.Dual{TI}(b[l], Float64(l == i)),
-                    ForwardDiff.Dual{TI}(Float64(l == j), 0.0)
+                    ForwardDiff.Dual{TI}(b[l], C[l, k]),
+                    ForwardDiff.Dual{TI}(C[l, k], k == 1 ? -u[l] : 0.0)
                 ) for l in 1:nb
         ]
         y = lp(dm, info, θp, bh, const_cache, cache)
-        acc += w[k] * ForwardDiff.partials(ForwardDiff.partials(y, 1), 1)
+        full && k == 1 && (lf += ForwardDiff.value(ForwardDiff.value(y)))
+        acc += ForwardDiff.partials(ForwardDiff.partials(y, 1), 1)
     end
-    TD = ForwardDiff.Tag{_TagRevDir, Float64}
-    bd = [ForwardDiff.Dual{TD}(b[l], u[l]) for l in 1:nb]
-    gu = ForwardDiff.partials(lp(dm, info, θp, bd, const_cache, cache), 1)
-    return lf + 0.5 * acc - 0.5 * gu
+    return lf + 0.5 * acc
 end
 
 # LU of -H, H the exact Hessian of log f at a stationary point where it is not negative

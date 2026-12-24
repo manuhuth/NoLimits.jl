@@ -199,7 +199,8 @@
   The gradient formula is unchanged; its Jacobians with respect to the fixed effects are
   replaced by vector-Jacobian products, one reverse pass per batch, while the fixed effects
   that enter `@formulas` or the ODE blocks keep the forward pass they share with the random
-  effects (for `Laplace` see the next entry). A network in a random-effect mean no longer multiplies the cost of a gradient by
+  effects (for `Laplace` see the next entry). The log-determinant term takes one model evaluation
+  per random effect of the batch, not one per entry of their Hessian (#737). A network in a random-effect mean no longer multiplies the cost of a gradient by
   its number of weights: on a head with 6,161 weights over 768-dimensional embeddings, 100
   individuals, a Laplace gradient makes 6 network calls per individual instead of 517
   and agrees with the default gradient to about 1e-16 relative. The default `AutoForwardDiff()` path is unchanged and remains faster for small
