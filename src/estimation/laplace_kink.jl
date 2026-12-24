@@ -955,6 +955,9 @@ const _KINK_MAX_PARTS = 64
 # (laplace_nest.jl), and so are all of them beyond `_KINK_MAX_PARTS` combinations.
 function _kink_mixture(dm::DataModel, info::REBatchInfo, θ::ComponentArray, const_cache::REConstantsCache, cache::_LLCache)
     (cache.re_kink && get_n_b(info) > 0) || return nothing
+    return Base.invokelatest(_kink_mixture_parts, dm, info, θ, cache)::Union{Nothing, Vector{Tuple{Int, Symbol, Int}}}
+end
+function _kink_mixture_parts(dm::DataModel, info::REBatchInfo, θ::ComponentArray, cache::_LLCache)
     tctx = _safe_theta_ctx(dm, info, _laplace_floatize(θ), cache)
     tctx === nothing && return nothing
     out = Tuple{Int, Symbol, Int}[]

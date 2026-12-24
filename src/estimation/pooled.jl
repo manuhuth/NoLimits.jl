@@ -1431,7 +1431,7 @@ function _fit_pooled(
         obj_z = z -> post.obj(z, nothing)
         converged = _postfit_converged(
             converged, string(nameof(typeof(method))), dm, post.opt;
-            niter = niter, f = obj_z, g = z -> ForwardDiff.gradient(obj_z, z), z = sol.u,
+            niter = niter, f = obj_z, g = z -> _objective_gradient(post.obj, z), z = sol.u,
             lb = post.use_bounds ? post.lb : nothing, ub = post.use_bounds ? post.ub : nothing
         )
     end

@@ -105,6 +105,41 @@ function _precompile_workload(; strict::Bool = false)
             _pc_outer_solve(optf, opt_pc, m.optim_kwargs, false, false)
         end
     end
+    # Macro expansion, model builders and `DataModel` checks that are the same for every model
+    # (no fit: its code depends on the model). `eval`, so that the expansion runs here.
+    _pc_try(strict) do
+        m = Core.eval(
+            @__MODULE__, :(
+                @Model begin
+                    @fixedEffects begin
+                        a = RealNumber(0.3)
+                        ω = RealNumber(0.3, scale = :log)
+                        σ = RealNumber(0.4, scale = :log)
+                    end
+                    @covariates begin
+                        t = Covariate()
+                    end
+                    @randomEffects begin
+                        η = RandomEffect(Normal(0.0, ω); column = :ID)
+                    end
+                    @DifferentialEquation begin
+                        D(x1) ~ -a * exp(η) * x1
+                    end
+                    @initialDE begin
+                        x1 = 1.0
+                    end
+                    @formulas begin
+                        y ~ Normal(x1(t), σ)
+                    end
+                end
+            )
+        )
+        df = DataFrame(ID = [1, 1, 2, 2], t = [0.0, 1.0, 0.0, 1.0], y = [1.0, 0.7, 1.1, 0.8])
+        Base.CoreLogging.with_logger(Base.CoreLogging.NullLogger()) do
+            Base.invokelatest(DataModel, m, df; primary_id = :ID, time_col = :t)
+        end
+        empty!(_warned_numeric_re_group_cols)   # else the image holds the note back in every session
+    end
     # Symbolic closed-form ODE detection (argument types are model-independent):
     # a diagonal, a Bateman (1-cmt oral) and a nonlinear (ineligible) system.
     _pc_try(strict) do

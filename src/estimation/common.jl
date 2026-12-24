@@ -2154,18 +2154,18 @@ function _ebe_grad_norms(
         )
         # a coordinate held on a support edge by an outward slope (#525), or at a kink of the
         # random-effect density (#607), is at its mode
-        coords = ebe_cache.edge ? _edge_coords(dm, info, θu, b, ll_local) : nothing
-        ebe_cache.edge && (g = _re_kink_project(g, dm, info, θu, b, ll_local))
-        ebe_cache.edge && (g = _edge_hold_project(g, dm, info, θu, b, ll_local))
+        coords = ebe_cache.edge ? Base.invokelatest(_edge_coords, dm, info, θu, b, ll_local) : nothing
+        ebe_cache.edge && (g = Base.invokelatest(_re_kink_project, g, dm, info, θu, b, ll_local))
+        ebe_cache.edge && (g = Base.invokelatest(_edge_hold_project, g, dm, info, θu, b, ll_local))
         gn = _edge_projected_norm(_ebe_grad_scaled(g, _ebe_mode_hess(ebe_cache, bi, b)), coords)
         # a mode on a kink of a Laplace outcome is judged on its active set, with the held
         # edges as further constraints (#510)
         if gn > 0
             ks = coords === nothing ?
                 _kink_detect!(ebe_cache, bi, dm, info, θu, b, const_cache, ll_local) :
-                _edge_kink_set(dm, info, θu, b, const_cache, ll_local, bi, ebe_cache, coords)
+                Base.invokelatest(_edge_kink_set, dm, info, θu, b, const_cache, ll_local, bi, ebe_cache, coords)
             kn = ks === nothing ? nothing :
-                _kink_stationarity_norm(dm, info, θu, b, const_cache, ll_local, ks)
+                Base.invokelatest(_kink_stationarity_norm, dm, info, θu, b, const_cache, ll_local, ks)
             kn === nothing || (gn = kn)
         end
         norms[bi] = isfinite(gn) ? Float64(gn) : Inf
@@ -4447,7 +4447,7 @@ function fit_model(
         (pooled_init === false && isempty(fit_options_pooled_init)) ||
             throw(ArgumentError("precision = Float32 does not support pooled_init."))
         _check_precision(dm, method, precision)
-        return _fit_model_float32(dm, method, args...; float32_polish, store_data_model, _ad_hint, kwargs...)
+        return Base.invokelatest(_fit_model_float32, dm, method, args...; float32_polish, store_data_model, _ad_hint, kwargs...)
     end
     _reset_numeric_warnings!()
     # An all-missing outcome frame fits to objective 0.0 and reports success (#208, #212).
@@ -4483,15 +4483,17 @@ function fit_model(
         if pooled_init === false
             isempty(fit_options_pooled_init) ||
                 @warn "fit_options_pooled_init is ignored because pooled_init is false."
-            return _fit_model(
-                dm, method, args...; store_data_model = store_data_model, kwargs...
+            # `invokelatest`: a direct call compiles the driver a second time at the inexact type
+            # of `kwargs`, and with it the Pooled driver of the branch below.
+            return Base.invokelatest(
+                _fit_model, dm, method, args...; store_data_model = store_data_model, kwargs...
             )
         end
-        θ_init = _pooled_init_theta(
-            dm, _base_method(method), pooled_init, fit_options_pooled_init, kwargs
+        θ_init = Base.invokelatest(
+            _pooled_init_theta, dm, _base_method(method), pooled_init, fit_options_pooled_init, kwargs
         )
         kw = merge(kwargs, (theta_0_untransformed = θ_init,))
-        return _fit_model(dm, method, args...; store_data_model = store_data_model, kw...)
+        return Base.invokelatest(_fit_model, dm, method, args...; store_data_model = store_data_model, kw...)
     catch e
         unwrapped = _nl_unwrap_exception(e)
         _is_forwarddiff_dual_methoderror(unwrapped) &&
@@ -5095,7 +5097,7 @@ end
 # A ForwardDiff failure inside an Rmath-backed `logpdf` surfaces as an opaque
 # `MethodError: Float64(::ForwardDiff.Dual)` from deep inside the optimizer (#326). One
 # gradient at the start point turns that into an actionable message, and it builds the
-# same specialization the optimizer needs anyway.
+# same specialization the optimizer needs anyway (`_objective_gradient`).
 #
 # Only a Dual argument counts as the cause: the same call with Float64 in place of each
 # Dual must have a method. A wrong arity or a non-callable object whose type merely
@@ -5110,10 +5112,18 @@ _is_dual_arg(a) = a isa ForwardDiff.Dual || a isa AbstractArray{<:ForwardDiff.Du
 _undual_argtype(a) = a isa ForwardDiff.Dual ? Float64 :
     a isa AbstractArray{<:ForwardDiff.Dual} ? Array{Float64, ndims(a)} : Core.Typeof(a)
 
+# Gradient of the objective `obj(z, p)` with the tag that the optimizer's own gradient has
+# (`Tag(obj, eltype(z))`, DifferentiationInterface). With another tag Julia would compile the
+# whole objective again for this call.
+function _objective_gradient(obj, z)
+    cfg = _fd(ForwardDiff.GradientConfig, nothing, z, ForwardDiff.Chunk(z), ForwardDiff.Tag(obj, eltype(z)))
+    return _fd(ForwardDiff.gradient, z -> obj(z, SciMLBase.NullParameters()), z, cfg, Val(false))
+end
+
 function _probe_forwarddiff_objective(obj, adtype, z0, method)
     adtype isa Optimization.AutoForwardDiff || return nothing
     try
-        ForwardDiff.gradient(z -> obj(z, nothing), z0)
+        _objective_gradient(obj, z0)
     catch err0
         # threaded likelihoods wrap the MethodError in TaskFailed/CompositeException (#484)
         err = _nl_unwrap_exception(err0)
@@ -6453,7 +6463,7 @@ function _xsplit_vjp!(grad, dm::DataModel, batch_infos, θ, cache, sink, bis)
         end
         s
     end
-    grad .+= ForwardDiff.gradient(f, θ)
+    grad .+= _fd(ForwardDiff.gradient, f, θ)
     return grad
 end
 

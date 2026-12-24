@@ -113,6 +113,7 @@ end
     T2 = NoLimits.ForwardDiff.Tag{typeof(sin), NoLimits.ForwardDiff.Dual{T1, Float16, 1}}
     @test NoLimits.ForwardDiff.tagcount(T2) < NoLimits.ForwardDiff.tagcount(T1)
     @test NoLimits.ForwardDiff.:≺(T1, T2) && !NoLimits.ForwardDiff.:≺(T2, T1)
+    @test isempty(NoLimits._warned_numeric_re_group_cols)   # the image must not hold back this note
     function pc_sol_types(m; hess_prototype = NoLimits._hess_prototype(m.optimizer), kw = m.optim_kwargs)
         optf = NoLimits._pc_erased_optf(m.adtype; hess_prototype)
         z0 = [1.0, -1.0]

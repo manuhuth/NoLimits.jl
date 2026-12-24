@@ -271,7 +271,8 @@ const _build_re_batch_infos = build_re_batch_infos
 # u_k = log(x_k / x_{d+1}), x = softmax([u; 0]). The Laplace-family inner problem runs in u;
 # every other consumer of a batch vector keeps the natural layout.
 
-# Writes x(u) for u = b[r] into vals[pos:(pos + length(r))].
+# Writes x(u) for u = b[r] into vals[pos:(pos + length(r))]. Called behind an inference
+# barrier: it compiles slowly for nested duals, and only simplex random effects need it.
 function _alr_inverse!(vals::AbstractVector, pos::Int, b, r::UnitRange{Int})
     d = length(r)
     m = zero(eltype(vals))
@@ -380,7 +381,7 @@ function _natural_from_chart(cinfo::REBatchInfo, u::AbstractVector)
     pos = 0
     for ri in cinfo.re_info, r in ri.ranges
         if _is_chart(ri)
-            _alr_inverse!(b, pos + 1, u, r)
+            Base.inferencebarrier(_alr_inverse!)(b, pos + 1, u, r)
         else
             copyto!(b, pos + 1, u, first(r), ri.nat_dim)
         end
@@ -493,7 +494,7 @@ function _build_eta_ind_fast!(
                 @inbounds vals[out_pos] = b[first(r)]
                 out_pos += 1
             elseif _is_chart(info)
-                _alr_inverse!(vals, out_pos, b, r)
+                Base.inferencebarrier(_alr_inverse!)(vals, out_pos, b, r)
                 out_pos += info.nat_dim
             else
                 d = info.dim
@@ -563,7 +564,7 @@ function _build_eta_ind_het(
                     vals[pos] = b[first(r)]
                     pos += 1
                 elseif _is_chart(info)
-                    _alr_inverse!(vals, pos, b, r)
+                    Base.inferencebarrier(_alr_inverse!)(vals, pos, b, r)
                     pos += info.nat_dim
                 else
                     for k in r

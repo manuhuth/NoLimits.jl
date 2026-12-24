@@ -741,20 +741,25 @@ end
 
 # The θ- and u-passes of VEM share two tags (see `_nl_tag`): with the default tag, which holds the
 # closure type, the model and its ODE solver compiled again for every closure below.
-_vem_gradient_θ!(res, f, x) = ForwardDiff.gradient!(
-    res, f, x, ForwardDiff.GradientConfig(f, x, ForwardDiff.Chunk(x), _nl_tag(_TagLogfTheta(), x)), Val(false)
+_vem_gradient_θ!(res, f, x) = _fd(
+    ForwardDiff.gradient!, res, f, x,
+    _fd(ForwardDiff.GradientConfig, f, x, ForwardDiff.Chunk(x), _nl_tag(_TagLogfTheta(), x)), Val(false)
 )
-_vem_gradient_u(f, u) = ForwardDiff.gradient(
-    f, u, ForwardDiff.GradientConfig(f, u, ForwardDiff.Chunk(u), _nl_tag(_TagLogfB(), u)), Val(false)
+_vem_gradient_u(f, u) = _fd(
+    ForwardDiff.gradient, f, u,
+    _fd(ForwardDiff.GradientConfig, f, u, ForwardDiff.Chunk(u), _nl_tag(_TagLogfB(), u)), Val(false)
 )
-_vem_hessian_u(f, u) = ForwardDiff.hessian(
-    f, u, ForwardDiff.HessianConfig(f, u, ForwardDiff.Chunk(u), _nl_tag(_TagLogfB(), u)), Val(false)
+_vem_hessian_u(f, u) = _fd(
+    ForwardDiff.hessian, f, u,
+    _fd(ForwardDiff.HessianConfig, f, u, ForwardDiff.Chunk(u), _nl_tag(_TagLogfB(), u)), Val(false)
 )
-_vem_hessian_u!(res, f, u) = ForwardDiff.hessian!(
-    res, f, u, ForwardDiff.HessianConfig(f, res, u, ForwardDiff.Chunk(u), _nl_tag(_TagLogfB(), u)), Val(false)
+_vem_hessian_u!(res, f, u) = _fd(
+    ForwardDiff.hessian!, res, f, u,
+    _fd(ForwardDiff.HessianConfig, f, res, u, ForwardDiff.Chunk(u), _nl_tag(_TagLogfB(), u)), Val(false)
 )
-_vem_jacobian_θ!(res, f, x) = ForwardDiff.jacobian!(
-    res, f, x, ForwardDiff.JacobianConfig(f, x, ForwardDiff.Chunk(x), _nl_tag(_TagLogfTheta(), x)), Val(false)
+_vem_jacobian_θ!(res, f, x) = _fd(
+    ForwardDiff.jacobian!, res, f, x,
+    _fd(ForwardDiff.JacobianConfig, f, x, ForwardDiff.Chunk(x), _nl_tag(_TagLogfTheta(), x)), Val(false)
 )
 
 # Value and gradient of one batch's ELBO (no flow). One ForwardDiff pass over [xθ; δ], δ a shift

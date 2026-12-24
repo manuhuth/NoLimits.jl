@@ -292,7 +292,7 @@ function _saem_fg_pass!(c::_SAEMFGCache, f::F, z::AbstractVector{Float64}, p, ::
 end
 
 @inline function _saem_fg_ensure!(c::_SAEMFGCache, f::F, z::AbstractVector{Float64}, p) where {F}
-    (c.valid && c.z == z) || _saem_fg_pass!(c, f, z, p, Val(length(z)))
+    (c.valid && c.z == z) || _fd(_saem_fg_pass!, c, f, z, p, Val(length(z)))
     return c
 end
 
@@ -3321,7 +3321,7 @@ function _saem_scale_score!(w, sc, dm, dm_s, info, θ, θ_re, builder, loc0, b_c
     iszero(wb) && return nothing
     for b in b_chain
         f = _SAEMScaleLogf(dm_s, info, θ, const_cache, cache, b, w.ix, w.iu, w.islog, w.loc, w.shift)
-        ForwardDiff.gradient!(w.gc, f, sc.u0, w.cfg, Val(false))
+        _fd(ForwardDiff.gradient!, w.gc, f, sc.u0, w.cfg, Val(false))
         all(isfinite, w.gc) || continue
         w.g .+= wb .* w.gc
         w.h .+= wb .* w.gc .^ 2
@@ -4215,7 +4215,7 @@ function _saem_autodetect_hmm_rate_params!(pairs, dm, ir, assign_map, fixed_set)
         all(s -> _saem_hmm_symbol_exclusive(dm, ir, assign_map, s, obs, 2), syms) || continue
         coords = _saem_rate_coords(blocks, syms)
         coords === nothing && continue
-        design = _saem_rate_design(dm, obs, coords)
+        design = Base.invokelatest(_saem_rate_design, dm, obs, coords)
         design === nothing && continue
         push!(
             pairs, key => (

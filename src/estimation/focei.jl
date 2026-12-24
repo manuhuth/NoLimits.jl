@@ -615,14 +615,15 @@ _FOCEIPriorLogf(dm, info, θ, const_cache, cache, tctx = nothing) =
 )
 
 # Compact tags (#408, see `_TagLogfB` in laplace.jl); default chunks.
-@inline _prior_hess_cfg(f::_FOCEIPriorLogf, b) = ForwardDiff.HessianConfig(
-    f, b, ForwardDiff.Chunk(b), _nl_tag(_TagPriorLogfB(), b, f.θ)
+@inline _prior_hess_cfg(f::_FOCEIPriorLogf, b) = _fd(
+    ForwardDiff.HessianConfig, f, b, ForwardDiff.Chunk(b), _nl_tag(_TagPriorLogfB(), b, f.θ)
 )
-@inline _prior_grad_cfg(f::_FOCEIPriorLogf, b) = ForwardDiff.GradientConfig(
-    f, b, ForwardDiff.Chunk(b), _nl_tag(_TagPriorLogfB(), b, f.θ)
+_prior_neg_hess(lp, b, cfg) = -_fd(ForwardDiff.hessian, lp, b, cfg, Val(false))
+@inline _prior_grad_cfg(f::_FOCEIPriorLogf, b) = _fd(
+    ForwardDiff.GradientConfig, f, b, ForwardDiff.Chunk(b), _nl_tag(_TagPriorLogfB(), b, f.θ)
 )
-@inline _phi_jac_cfg(f::_FOCEIPhi, b) = ForwardDiff.JacobianConfig(
-    f, b, ForwardDiff.Chunk(b), _nl_tag(_TagFOCEIPhiB(), b, f.θ)
+@inline _phi_jac_cfg(f::_FOCEIPhi, b) = _fd(
+    ForwardDiff.JacobianConfig, f, b, ForwardDiff.Chunk(b), _nl_tag(_TagFOCEIPhiB(), b, f.θ)
 )
 @inline _cfg_tag(::ForwardDiff.JacobianConfig{TG}) where {TG} = TG
 
@@ -934,7 +935,7 @@ function _focei_dists_jacobian(
         tctx isa BatchThetaContext && tctx.θ_re === θ_re ? tctx.refree : nothing
     )
     cfg = _focei_cfg!(() -> _phi_jac_cfg(Φ, b), cache, :phi_jac, Φ, b)
-    J = ForwardDiff.jacobian(Φ, b, cfg, Val(false))
+    J = _fd(ForwardDiff.jacobian, Φ, b, cfg, Val(false))
     ode || (dists_b = _focei_primal_dists(Φ.dists[], _cfg_tag(cfg)))
     if dists_b === nothing
         # no evaluation under the AD seed: as before, failure unless the model gives no
@@ -1073,7 +1074,7 @@ function _focei_prior_negH(
         dm, batch_info, θ_re, const_cache, cache, _focei_ctx_for(tctx, θ_re), own
     )
     cfg = _focei_cfg!(() -> _prior_hess_cfg(lp, b), cache, :prior_hess, lp, b)
-    return -ForwardDiff.hessian(lp, b, cfg, Val(false))
+    return _prior_neg_hess(lp, b, cfg)
 end
 
 # Score ∂ log p(y | φ)/∂φ in the `_focei_params` order, for every family with a registered
@@ -1209,7 +1210,7 @@ function _focei_grad_negH_batch(
             dm, batch_info, θ_re, const_cache, cache, _focei_ctx_for(tctx, θ_re), own
         )
         cfg = _focei_cfg!(() -> _prior_grad_cfg(lp, b), cache, :prior_grad, lp, b)
-        grad = ForwardDiff.gradient(lp, b, cfg, Val(false))
+        grad = _fd(ForwardDiff.gradient, lp, b, cfg, Val(false))
         Hdata = zeros(T, nb, nb)
         if J !== nothing
             ys = _focei_obs_values_batch(dm, batch_info, cache)

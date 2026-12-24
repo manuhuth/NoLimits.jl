@@ -1037,7 +1037,7 @@ function build_adaptive_transport_measure(
     u0 = (b_star === nothing || !(base_val isa CompositeRE) || length(b_star) != n) ? nothing :
         _transport_inverse(base_val, b_star)
     dr = ForwardDiff.DiffResults.HessianResult(zeros(Float64, n))
-    eval! = v -> ForwardDiff.hessian!(dr, F, v)
+    eval! = v -> _fd(ForwardDiff.hessian!, dr, F, v)
     # Damped Newton ascent from u (in place); returns (F(u), converged).
     function ascend!(u)
         local Fu, g, A, C, λ, d, t, slope, moved, Fn

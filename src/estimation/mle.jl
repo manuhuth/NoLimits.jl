@@ -259,7 +259,7 @@ function _fit_no_re(
     converged = _postfit_converged(
         sol.retcode == SciMLBase.ReturnCode.Success, string(nameof(typeof(method))), dm,
         opt_use; niter = niter, f = mb === nothing ? obj_z : nothing,
-        g = z -> ForwardDiff.gradient(obj_z, z), z = sol.u,
+        g = z -> _objective_gradient(obj, z), z = sol.u,
         lb = use_bounds ? lb_z : nothing, ub = use_bounds ? ub_z : nothing,
         θt_start = θ0_free_t, θt_hat = fitted.transformed
     )

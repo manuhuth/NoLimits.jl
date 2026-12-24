@@ -496,8 +496,9 @@ function _ba_grad_batch(
         @views gld_b[m] .-= d.Jb' * w
     end
     # a mode at a kink: active-set derivative (laplace_kink.jl), as on the dense path
-    ksens = kink === nothing ? nothing :
-        _ba_kink_sensitivity(st, dm, θ, b, const_cache, cache, pool, kink)
+    ksens = kink === nothing ? nothing : _restate_sens(
+            Base.invokelatest(_ba_kink_sensitivity, st, dm, θ, b, const_cache, cache, pool, kink), eltype(θ)
+        )
     if ksens !== nothing
         _laplace_store_predictor!(bstar_cache, bi, θ, b, ksens.dbdθ)
         grad = ksens.grad_logf .- 0.5 .* (gld_θ .+ vec(gld_b' * ksens.dbdθ))
