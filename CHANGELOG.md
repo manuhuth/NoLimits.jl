@@ -26,6 +26,8 @@
   best known fit fall from 18 to 3 of 243, those above 5 units from 28 to 10. A fit takes 11 %
   longer in the median and at most twice as long. Models with only closed-form updates now also
   run the M-step `optimizer` in these iterations. Seeded SAEM results change.
+- `SAEM` warns after the fit when the data do not support a scalar random effect (shrinkage above
+  90 %), for example because its SD is estimated at about zero. Estimates are unchanged.
 - New method `BayesVEM`: full variational Bayes for models with random effects (#734). It
   adds a Gaussian variational distribution of the free fixed effects on their transformed
   scale to `VEM` and maximizes the lower bound of `log p(y)` with the priors and the

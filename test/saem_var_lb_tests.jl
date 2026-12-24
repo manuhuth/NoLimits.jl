@@ -259,7 +259,8 @@ end
         y = fill(0.5, 32)   # identical observations → RE variance collapses to 0 immediately
     )
     dm = DataModel(m, df; primary_id = :ID, time_col = :t)
-    res = fit_model(
+    # the fit also reports that the data do not support η
+    res = @test_logs (:warn, r"do not support the random effect η") match_mode = :any fit_model(
         dm,
         NoLimits.SAEM(;
             louis_draws = 50,
@@ -389,6 +390,8 @@ end
     # All individuals should have the same value for annealed REs
     @test length(unique(re.a.a_1)) == 1
     @test length(unique(re.b.b_1)) == 1
+    # by design, so no warning that the data do not support them
+    @test_logs NoLimits._saem_warn_unsupported_re(res, dm, (:a, :b))
 
     # That value should equal the distribution mean = mu_a / mu_b at estimated θu
     @test re.a.a_1[1] ≈ θu.mu_a atol = 1.0e-8

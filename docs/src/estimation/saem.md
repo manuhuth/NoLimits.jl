@@ -502,6 +502,8 @@ When `suffstats` is provided, `builtin_mean=:glm` is skipped by design to avoid 
 
 After convergence, SAEM computes empirical Bayes modal estimates of the random effects for use by downstream accessors and diagnostics, configured through the `ebe_*` keywords. When `ebe_rescue_on_high_grad=true` (default `false`), a rescue strategy governed by the `ebe_rescue_*` keywords is activated if the final EB gradient norm remains above threshold. See the [`SAEM`](@ref) API entry for the full keyword list and defaults.
 
+SAEM warns when the shrinkage of a scalar random effect at these modes is above 90 % (see [`compute_shrinkage`](@ref)), except for effects in `anneal_to_fixed`. The data then do not support this random effect, typically because its SD is estimated at about zero, and it could be dropped from the model. The estimates are not changed.
+
 ### Bound Inputs
 
 `lb`, `ub` are optional transformed-scale bounds for the numerical M-step over the free fixed effects. They do not apply to closed-form updates: those are clamped to each fixed effect's own declared natural-scale bounds (`lower`/`upper` in `@fixedEffects`), and scalar variance/scale targets additionally respect the `auto_var_lb`/`var_lb_value` floor. A warning is emitted when a finite `lb`/`ub` entry targets such a parameter; use `builtin_stats = :none` to enforce it.

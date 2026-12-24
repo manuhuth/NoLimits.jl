@@ -7671,11 +7671,27 @@ function _fit_model(
             mcmc_candidates_by_batch = last_b_candidates
         )[1] : nothing
     result = SAEMResult(nothing, Q_prev, length(diag.Q_hist), nothing, notes, eb_modes)
-    return FitResult(
+    res = FitResult(
         method, result, summary, diagnostics,
         store_data_model ? dm : nothing, args,
         _with_data_fingerprint(merge(fit_kwargs, (; fit_bounds = fit_bounds)), dm, store_data_model)
     )
+    eb_modes === nothing || _saem_warn_unsupported_re(res, dm, method.saem.anneal_to_fixed)
+    return res
+end
+
+# The SD itself is no criterion: SAEM approaches an estimate of zero slowly and stops at a small
+# positive value, and what counts as small depends on the scale of the random effect.
+const _SAEM_UNSUPPORTED_SHRINKAGE = 0.9
+
+function _saem_warn_unsupported_re(res::FitResult, dm::DataModel, annealed)
+    # compute_shrinkage warns about each random effect it skips (multivariate, no analytic SD)
+    shrinkage = with_logger(() -> compute_shrinkage(res; dm), NullLogger())
+    for (re, s) in Base.pairs(shrinkage)
+        (re in annealed || !(s.shrinkage > _SAEM_UNSUPPORTED_SHRINKAGE)) && continue
+        @warn "SAEM: the data do not support the random effect $re: all its modes sit near the population mean (shrinkage $(round(100 * s.shrinkage; digits = 1)) %). It could be dropped from the model."
+    end
+    return nothing
 end
 
 function _with_eb_modes(result::SAEMResult, eb_modes)
