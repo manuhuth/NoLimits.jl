@@ -281,7 +281,10 @@ end
     for crossing in (false, true)
         ll_ref, g_ref = _fb_ll_grad(_fb_dm(Rodas5P(), nothing; crossing))
         dm = dmf(_fb_model(; crossing), crossing)
-        @test NoLimits._ode_stiff_at_start(dm)
+        # the probe runs out of steps: no warning, and the one of a later failure is not used up
+        NoLimits._reset_numeric_warnings!()
+        @test @test_logs min_level = Base.CoreLogging.Warn NoLimits._ode_stiff_at_start(dm)
+        @test !NoLimits._WARNED_SOLVE_DROP[]
         for stiff in (true, false)    # false: `Tsit5` runs out of steps first
             dm.ode_stiff[] = stiff
             ll, g = _fb_ll_grad(dm)
@@ -290,6 +293,37 @@ end
         end
     end
     @test !NoLimits._ode_stiff_at_start(dmf(_fb_model(; crossing = false, k0 = 1.0), false))
+    # Two probes at the same time (parallel starts or folds) leave the warning flags as they were,
+    # and a fit that starts meanwhile and resets the flags does not make them warn.
+    slow = @Model begin
+        @helpers begin
+            pause(x) = (yield(); x)
+        end
+        @fixedEffects begin
+            k = RealNumber(1.0e4)
+            σ = RealNumber(0.2, scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @DifferentialEquation begin
+            D(x) ~ -k * (pause(x) - t)
+        end
+        @initialDE begin
+            x = 0.0
+        end
+        @formulas begin
+            y ~ Normal(x(t), σ)
+        end
+    end
+    NoLimits._reset_numeric_warnings!()
+    @test_logs min_level = Base.CoreLogging.Warn @sync begin
+        for dm in (dmf(slow, false), dmf(slow, false))
+            @async NoLimits._ode_stiff_at_start(dm)
+        end
+        @async NoLimits._reset_numeric_warnings!()
+    end
+    @test !NoLimits._WARNED_SOLVE_DROP[] && !NoLimits._WARNED_NUMERIC_ERROR[]
 end
 
 # Nested duals on the stiff route (Laplace Hessian). ForwardDiff orders tags by a generated

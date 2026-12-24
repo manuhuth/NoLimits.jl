@@ -237,29 +237,33 @@ function _ct_hmm_equilibrium(Q::AbstractMatrix, Δt::Real, max_exit_dt::Real)
     return _ct_hmm_stationary(Q)
 end
 
-# Stationary distribution of Q: null eigenvector of Qᵀ with ∑πᵢ = 1.
-# Solved via the linear system [Qᵀ (last row replaced by 1…1)] π = e_n.
-# Returns nothing for non-ergodic Q (multiple communicating classes or absorbing states),
-# where the null space has dimension > 1 and the long-time limit of exp(Qt)v depends on v.
-# Non-ergodicity is detected by any π component being negative after solving.
+# Stationary distribution of an irreducible Q by the elimination of Grassmann, Taksar and
+# Heyman (1985). It uses the off-diagonal rates only and no subtraction, so every entry is
+# positive and accurate relative to itself; a linear solve returned negative values for
+# entries around 1e-17. Plain loops: no LAPACK (Enzyme).
 function _ct_hmm_stationary(Q::AbstractMatrix{T}) where {T}
     n = size(Q, 1)
-    A = Matrix{T}(transpose(Q))
-    for j in 1:n
-        A[n, j] = one(T)
+    A = Matrix{T}(Q)
+    for k in n:-1:2
+        s = zero(T)
+        for j in 1:(k - 1)
+            s += A[k, j]
+        end
+        for i in 1:(k - 1)
+            A[i, k] /= s
+        end
+        for j in 1:(k - 1), i in 1:(k - 1)
+            A[i, j] += A[i, k] * A[k, j]
+        end
     end
-    b = zeros(T, n)
-    b[n] = one(T)
-    # For non-ergodic Q (multiple communicating classes or absorbing states) the
-    # system is rank-deficient: an exactly singular solve returns nothing, and near-singular
-    # cases give negative components. Both mean the long-time limit depends on v, so the
-    # caller falls back to the matrix exponential. Plain-loop solve: no LAPACK (Enzyme).
-    π = _gepp_solve_or_nothing(A, b)
-    π === nothing && return nothing
-    tol = sqrt(eps(float(real(one(T)))))
-    any(x -> x < -tol, π) && return nothing
-    s = sum(π)
-    return π ./ s  # renormalize for floating-point safety
+    π = ones(T, n)
+    for k in 2:n
+        π[k] = zero(T)
+        for i in 1:(k - 1)
+            π[k] += π[i] * A[i, k]
+        end
+    end
+    return π ./ sum(π)
 end
 
 # exp(QᵀΔt) p0 by uniformization: with q the largest exit rate and P = I + Q/q (a stochastic
@@ -310,18 +314,24 @@ function _ct_hmm_uniformization(Q::AbstractMatrix, p0::AbstractVector, Δt::Real
     return p
 end
 
-# exp(QΔt) (row = start state) by uniformization on the whole matrix with BLAS products; the
-# stopping rule of `_ct_hmm_uniformization` applied to the smallest positive entry.
-function _ct_hmm_uniformization_matrix(Q::Matrix{Float64}, Δt::Float64, kmin::Int)
-    n = size(Q, 1)
-    q = maximum(i -> -Q[i, i], 1:n)
-    q > 0 || (q = Δt > 0 ? inv(Δt) : 1.0)
-    x = q * Δt
-    P = Q ./ q
+# exp(M) of M = QΔt (row = start state) by uniformization on the whole matrix; the stopping rule
+# of `_ct_hmm_uniformization` applied to the smallest positive entry, and squaring for fast rates.
+# Without subtractions a transition that is impossible keeps probability 0. Padé leaves values
+# around 1e-17 there, which a filter in log space and the reverse passes take for real.
+# `generator = false`: M is not a generator, so the rows of exp(M) do not sum to 1.
+function _ct_hmm_exp(M::AbstractMatrix{T}, kmin::Int = size(M, 1); generator::Bool = true) where {T}
+    _nl_within_enzyme(nothing) && return _matexp_pade(M)   # uniformization is untested there
+    n = size(M, 1)
+    q = float(maximum(i -> -_ct_hmm_primal(M[i, i]), 1:n))
+    isfinite(q) || return fill(convert(T, NaN), n, n)
+    q > 0 || (q = 1.0)
+    squarings = q > 4 ? ceil(Int, log2(q / 4)) : 0
+    x = q / 2.0^squarings
+    P = Matrix{T}(M ./ q)
     for i in 1:n
         P[i, i] += 1
     end
-    V = Matrix{Float64}(I, n, n)
+    V = Matrix{T}(I, n, n)
     W = similar(V)
     w = exp(-x)
     E = w .* V
@@ -334,7 +344,12 @@ function _ct_hmm_uniformization_matrix(Q::Matrix{Float64}, Δt::Float64, kmin::I
         E .+= w .* V
         (k >= kmin && k + 2 > x) || continue
         tail = w * x / (k + 1) / (1 - x / (k + 2))
-        tail * (k + 1)^2 > eps(Float64) * minimum(e -> e > 0 ? e : Inf, E) || break
+        emin = minimum(e -> (ev = _ct_hmm_primal(e); ev > 0 ? ev : Inf), E)
+        tail * (k + 1)^2 > eps(Float64) * emin || break
+    end
+    for _ in 1:squarings
+        generator && (E ./= sum(E; dims = 2))   # else rounding errors double in every step
+        E = E * E
     end
     return E
 end
@@ -353,15 +368,15 @@ function _ct_hmm_step_propagators(Q::AbstractMatrix, Δts::Vector{Float64}, mode
     end
     for (Δt, c) in counts
         (c >= max(2, K ÷ 2) && max_exit * Δt <= _CT_HMM_EQUIL_THRESHOLD) || continue
-        props[Δt] = _ct_hmm_uniformization_matrix(Q, Δt, kmin)
+        props[Δt] = _ct_hmm_exp(Q .* Δt, kmin)
     end
     return props
 end
 
 # `expv` takes a number of Taylor substeps proportional to ‖QΔt‖, so extreme rates made a
 # single propagation run for minutes (#371). Past the equilibrium threshold (and when the
-# stationary shortcut does not apply) use Padé scaling and squaring of exp(QᵀΔt), whose
-# cost grows with log2‖QΔt‖. Below the threshold uniformization is used, except under
+# stationary shortcut does not apply) use exp(QΔt) with squaring, whose cost grows with
+# log2‖QΔt‖. Below the threshold uniformization is used, except under
 # Enzyme, which keeps the Padé path of #539 (uniformization is untested there).
 function _ct_hmm_expv(Q::AbstractMatrix, p0::AbstractVector, Δt::Real, max_exit_dt::Real; kmin::Int = size(Q, 1))
     (isfinite(max_exit_dt) && all(x -> isfinite(_ct_hmm_primal(x)), Q)) || throw(
@@ -370,10 +385,10 @@ function _ct_hmm_expv(Q::AbstractMatrix, p0::AbstractVector, Δt::Real, max_exit
     (max_exit_dt > _CT_HMM_EQUIL_THRESHOLD || _nl_within_enzyme(nothing)) ||
         return _ct_hmm_uniformization(Q, p0, Δt; kmin = kmin)
     n = size(Q, 1)
-    E = _matexp_pade([Q[j, i] * Δt for i in 1:n, j in 1:n])   # exp(QᵀΔt), no BLAS
+    E = _ct_hmm_exp([Q[i, j] * Δt for i in 1:n, j in 1:n], kmin)   # Enzyme fails on Q .* Δt here
     p = zeros(promote_type(eltype(E), eltype(p0)), n)
     @inbounds for j in 1:n, i in 1:n
-        p[i] += E[i, j] * p0[j]
+        p[j] += E[i, j] * p0[i]
     end
     p = max.(p, 0)
     return p ./ sum(p)
@@ -393,7 +408,7 @@ function _ct_hmm_probabilities_hidden_states(
         # Equilibrium shortcut: when spectral_gap(Q) × Δt >> 1, exp(Q Δt) v → stationary.
         # Gate on max_exit first (free) to avoid the eigvals call in the common case.
         # For ForwardDiff Dual inputs, _ct_hmm_spectral_gap strips to primal Float64 values;
-        # _ct_hmm_stationary uses A\b which is generic and works for Dual.
+        # _ct_hmm_stationary is generic and works for Dual.
         max_exit = maximum(-_ct_hmm_primal.(diag(transition_matrix)))
         max_exit_dt = max_exit * _ct_hmm_primal(Δt)
         π = _ct_hmm_equilibrium(transition_matrix, Δt, max_exit_dt)
@@ -693,7 +708,7 @@ function _hmm_ct_filter_values(x::Vector{V}, n::Int, K::Int, mode::Symbol, obser
     ubar = Vector{V}(undef, K)
     if inlog
         for Δt in unique(Δts)
-            expm[Δt], Ebars[Δt] = _matexp_pade(Qp .* Δt), zeros(V, K, K)
+            expm[Δt], Ebars[Δt] = _ct_hmm_exp(Qp .* Δt, kmin), zeros(V, K, K)
         end
         ll, vbar, Ebar = _hmm_log_filter(
             view(x, 1:K), (t, i, j) -> expm[Δts[t]][i, j], (k, t) -> x[eoff[t] + k], observed, V,
@@ -716,7 +731,7 @@ function _hmm_ct_filter_values(x::Vector{V}, n::Int, K::Int, mode::Symbol, obser
             ubar .= vbar
         end
         Δt = Δts[t]
-        E = get!(() -> _matexp_pade(Qp .* Δt), expm, Δt)
+        E = get!(() -> _ct_hmm_exp(Qp .* Δt, kmin), expm, Δt)
         Eb = get!(() -> zeros(V, K, K), Ebars, Δt)
         for j in 1:K, i in 1:K
             Eb[i, j] += vs[i, t] * ubar[j]
@@ -736,7 +751,7 @@ function _hmm_ct_filter_values(x::Vector{V}, n::Int, K::Int, mode::Symbol, obser
         # norm of `M`, and with it the number of squarings, and rounding destroys the other entries.
         c = max(1.0, maximum(x -> abs(_ct_hmm_primal(x)), Eb))
         M = [At (Eb ./ c); zeros(V, K, K) At]
-        Qbar .+= (Δt * c) .* view(_matexp_pade(M), 1:K, (K + 1):(2K))
+        Qbar .+= (Δt * c) .* view(_ct_hmm_exp(M, 2kmin + 1; generator = false), 1:K, (K + 1):(2K))
     end
     return (ll, vbar, Qbar, Ebar)
 end
@@ -754,7 +769,7 @@ function _hmm_ct_forward_ll(
     props = _ct_hmm_step_propagators(Q, Δts, mode, kmin)
     behind = false
     inlog() = begin
-        E = Dict(Δt => _matexp_pade(Q .* Δt) for Δt in unique(Δts))
+        E = Dict(Δt => _ct_hmm_exp(Q .* Δt, kmin) for Δt in unique(Δts))
         _hmm_log_filter(v0, (t, i, j) -> E[Δts[t]][i, j], (k, t) -> Ev[k, t], observed, Float64)[1]
     end
     for t in eachindex(Δts)

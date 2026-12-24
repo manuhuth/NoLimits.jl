@@ -57,7 +57,8 @@ likelihood contribution**:
   (variance / IQR) and an end-to-end objective-invariance test.
 - **Collinear** parameters whose plug-in effect is redundant given the remaining free
   parameters at every probe point (for example, only the ratio of a `Beta(α, β)` is
-  identified from its mean).
+  identified from its mean). The parameter that changes the spread most per change of the
+  plug-in is held: for `LogNormal(log(V), ω)` this is `ω`, and `V` is estimated.
 
 The freeze classification - which parameters were held constant and why - is reported in
 [`get_notes`](@ref):

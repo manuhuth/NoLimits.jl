@@ -1361,7 +1361,7 @@ function _re_free_prior_sum(
             lp = get_is_scalar(info) ?
                 _re_prior_lp(dists, re, b[first(r)], has_anneal, anneal_sds, T_ll) :
                 _is_chart(info) ?
-                Base.inferencebarrier(_re_chart_prior_lp)(dists, re, view(b, r), has_anneal, anneal_sds, T_ll)::T_ll :
+                _rare(_re_chart_prior_lp)(dists, re, view(b, r), has_anneal, anneal_sds, T_ll)::T_ll :
                 _re_prior_lp(dists, re, view(b, r), has_anneal, anneal_sds, T_ll)
             isfinite(lp) || return T_ll(-Inf)
             ll += lp
@@ -1400,7 +1400,7 @@ function _laplace_logf_batch_impl(
     end
     # likelihood term; pinned to T_ll: an `Any` sum here made Enzyme's type analysis fail (#527)
     _is_foce(cache) &&
-        return convert(T_ll, ll + Base.inferencebarrier(_foce_data_logf)(dm, batch_info, θ_re, b, const_cache, cache, tctx, T_ll))::T_ll
+        return convert(T_ll, ll + _rare(_foce_data_logf)(dm, batch_info, θ_re, b, const_cache, cache, tctx, T_ll)::T_ll)::T_ll
     for (k, i) in enumerate(get_inds(batch_info))
         η_ind = _build_eta_ind(dm, i, batch_info, b, const_cache, θ_re)
         lli = _loglikelihood_individual(dm, i, θ_re, η_ind, cache, _tctx_refree(tctx, k, i))
@@ -1532,9 +1532,9 @@ per-solve `OptimizationProblem` setup overhead (in profiles of a GHQ fit on a 1-
 the LBFGS inner solves with their backtracking line search were ~2/3 of the time).
 
 - `max_dim`: batches with more than `max_dim` random-effect dimensions fall
-  back to the default LBFGS path. For a nested random-effects batch solved through its
-  block-arrow structure (see `batch_threading` in [`Laplace`](@ref)) the bound applies to
-  the random effects of one individual and to the shared random effects instead.
+  back to the default LBFGS path. For a batch solved through its block-arrow structure
+  (see `batch_threading` in [`Laplace`](@ref)) the bound applies to the random effects of one
+  individual instead.
 - `maxiters`: maximum Newton iterations.
 - `g_abstol`: gradient sup-norm convergence tolerance (matches the Optim.jl
   default of `1e-8`).
@@ -3142,8 +3142,6 @@ function _laplace_grad_batch(
     # envelope term (from the one-pass θ derivatives when they carry it)
     grad_logf = if fast !== nothing && fast.grad_logf !== nothing
         fast.grad_logf
-    elseif ysplit !== nothing
-        _xsplit_grad_logf(dm, batch_info, θ_vec, b, const_cache, cache, ysplit)
     else
         logf_θ = _LaplaceLogfTheta(dm, batch_info, b, const_cache, cache)
         cfg = _get_fd_cfg!(
@@ -3326,22 +3324,6 @@ function _laplace_grad_batch(
         grad = grad[1:nθ]
     end
     return (logf = logf, logdet = logdet, grad = ComponentArray(grad, axs))
-end
-
-# ∂ log f/∂(θ, y) of a split batch, the weight entries zero
-function _xsplit_grad_logf(dm, batch_info, θ, b, const_cache, cache, ys)
-    nθ, ny = length(θ), length(ys.y)
-    keep = setdiff(1:nθ, ys.w)
-    nk = length(keep)
-    f = x -> begin
-        θv = _theta_with(θ, keep, view(x, 1:nk))
-        _laplace_logf_batch(dm, batch_info, θv, b, const_cache, cache; tctx = ys.ctx(θv, x[(nk + 1):end]))
-    end
-    gx = _fd(ForwardDiff.gradient, f, vcat(θ[keep], ys.y))
-    g = zeros(nθ + ny)
-    g[keep] = view(gx, 1:nk)
-    g[(nθ + 1):end] = view(gx, (nk + 1):(nk + ny))
-    return g
 end
 
 # θ-context of a split pass: the batch's table rebuilt from y (`_xunpack_tab`)
@@ -3757,7 +3739,8 @@ Hessian that is not positive definite.
   Where Enzyme cannot differentiate the observation model this way, the fixed effects that
   enter `@formulas` move to the forward pass (as in `FOCEI`) with one warning. Use it for large networks; it
   is slower for small models. It applies to Float64 gradients with the default trace log-determinant gradient
-  (`use_hutchinson = false`); batches handled by the nested (block-arrow), kink, support-edge
+  (`use_hutchinson = false`); batches handled by the nested (block-arrow; not crossed designs
+  whose shared random effects are more than half of the batch), kink, support-edge
   or mixture paths, FOCE (`interaction = false`), models with a differential equation, Wald
   Hessians and other backends use the forward-mode gradient. Enzyme cannot differentiate
   SimpleChains networks. The reverse passes run on one task, whatever `serialization` is,
@@ -3768,6 +3751,7 @@ Hessian that is not positive definite.
   (damped Newton, falls back to LBFGS when a solve stalls). Give a user-supplied Optim.jl
   optimizer a bounded first step, e.g. `LBFGS(linesearch = LineSearches.BackTracking(maxstep = 1.0))`:
   the default line search can try random-effect values far from the mode (and fail ODE solves).
+  Where such an optimizer stops at a point that is not stationary, `NewtonInner` finishes the solve.
 - `inner_kwargs::NamedTuple = NamedTuple()`: keyword arguments for the inner `solve` call.
 - `inner_adtype`: AD backend for the inner optimizer. Defaults to `AutoForwardDiff()`.
   `inner_kwargs` and `inner_adtype` apply to Optimization.jl inner optimizers and to the LBFGS
@@ -3824,12 +3808,13 @@ Hessian that is not positive definite.
 - `batch_threading::Bool = false`: thread over the individuals inside one random-effects
   batch. With nested random effects (e.g. subject-level REs inside experiment-level REs)
   all individuals sharing a level form one batch, and batches are otherwise the unit of
-  threading. A batch with at least two individuals whose shared random effects make up at
-  most half of its random-effect dimension is always solved through its block-arrow
-  structure: its log-joint, gradient and Hessian are assembled from per-individual terms
-  (Schur complement on the shared random effects in the Newton step and the
-  log-determinant). This holds for every `inner_optimizer`: `NewtonInner` (whose `max_dim`
-  then bounds the per-individual and shared dimensions) and any other optimizer, which gets
+  threading. A batch with at least two individuals is always solved through its block-arrow
+  structure where the shared random effects, or the random effects of each individual (as in
+  crossed designs), make up at most half of its random-effect dimension: its log-joint, gradient and
+  Hessian are assembled from per-individual terms (Schur complement on the shared random
+  effects in the Newton step and the log-determinant). This holds for every
+  `inner_optimizer`: `NewtonInner` (whose `max_dim` then bounds the random effects of one
+  individual) and any other optimizer, which gets
   the assembled objective, gradient and Hessian, so `inner_adtype` is not used for such a
   batch. With this option the per-individual work runs on all threads. Only active with
   `serialization = EnsembleThreads()`. Results are bitwise identical to `false`.
@@ -4138,7 +4123,14 @@ function _laplace_grad_term(
     st = _ba_get(ebe_cache, bi, info)
     # a mode at a kink: active-set derivative (laplace_kink.jl)
     kink = _kink_detect!(ebe_cache, bi, dm, info, θ, b, const_cache, cache)
-    if st !== nothing && eltype(θ) === Float64 &&
+    # crossed designs keep the dense batch for reverse mode and for the network split
+    dense = st !== nothing && 2 * length(st.shared) > get_n_b(info) && (
+        outer_ad !== nothing || (
+            xsplit !== nothing && _tab_has_rf(xtab, θ, get_inds(info)) &&
+                _XSPLIT_RATIO * length(_xpack_batch(xtab, get_inds(info))) < length(xsplit.w)
+        )
+    )
+    if st !== nothing && !dense && eltype(θ) === Float64 &&
             hessian.use_trace_logdet_grad && !hessian.use_hutchinson
         res = Base.invokelatest(
             _ba_grad_batch, st, dm, θ, b, const_cache, cache, pool, bi;

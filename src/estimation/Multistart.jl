@@ -66,8 +66,8 @@ negated for the ranking. SAEM and MCEM runs (SAEMMAP and MCEMMAP: plus the log-p
 the marginal log-likelihood at each run's estimate minus `penalty` and `extra_objective`
 (highest first): their objective is the final complete-data Q estimate, which is not
 comparable across estimates and favours runs with a collapsed random-effect scale. VEM runs
-are ranked in the same way, because the evidence lower bound of a failed run can be far too
-high. The
+are ranked in the same way, because the objective of a run whose quadrature fails can be far too
+low; BayesVEM runs are ranked by their bound. The
 Laplace approximation uses the run's stored empirical Bayes modes; with
 `likelihood_weights`, or a random effect whose density is finite at a support edge, the
 modes of the Laplace objective are solved from them for the ranking only. `get_objective`
@@ -92,7 +92,8 @@ end
 Result from a [`Multistart`](@ref) run. Stores all successful and failed per-start
 results together with the index of the best successful start (lowest objective; for VI,
 whose objective is maximized, the highest; for SAEM, MCEM and VEM the highest Laplace
-marginal log-likelihood at the estimate, minus `penalty` and `extra_objective`).
+marginal log-likelihood at the estimate, minus `penalty` and `extra_objective`). The `solution`
+of each run is its parameter vector, not the optimizer's solution object.
 
 Use the accessor functions to retrieve individual components:
 [`get_multistart_results`](@ref), [`get_multistart_errors`](@ref),
@@ -726,9 +727,11 @@ _multistart_sign(_) = 1
 _multistart_sign(::Union{_SAEMLike, _MCEMLike, VI}) = -1
 
 # SAEM/MCEM runs are ranked by the Laplace marginal at their estimate instead (#531). So are VEM
-# runs: where the quadrature fails, the ELBO is far above the log-likelihood, its upper bound.
+# runs: where the quadrature of a run fails, its objective is far too low. Not BayesVEM: its bound
+# includes the priors.
 _multistart_rank_by_laplace(_) = false
-_multistart_rank_by_laplace(::Union{_SAEMLike, _MCEMLike, VEM}) = true
+_multistart_rank_by_laplace(::Union{_SAEMLike, _MCEMLike, HMMEM, VEM}) = true
+_multistart_rank_by_laplace(m::MiniBatch) = _multistart_rank_by_laplace(m.method)
 
 # SAEMMAP/MCEMMAP runs maximize the marginal plus the log-prior, so the prior joins the score.
 function _multistart_laplace_score(dm::DataModel, res)
@@ -742,7 +745,7 @@ _multistart_has_edges(dm::DataModel, θ, infos, cache) = _edge_possible(dm) && a
     _edge_bounds(dm, info, _safe_theta_ctx(dm, info, θ, cache); pin = true) !== nothing
 end
 
-# EB modes of the Laplace objective at a SAEM/MCEM estimate, solved from the stored modes
+# EB modes of the Laplace objective at a SAEM/MCEM/VEM estimate, solved from the stored modes
 # `bstars`. Those ignore `likelihood_weights` (#434) and are not held on support edges (#550).
 function _multistart_laplace_modes(dm::DataModel, θ, bstars, infos, constants_re, ll_cache)
     ebe_cache = _init_laplace_eval_cache(length(infos), eltype(θ))
@@ -758,7 +761,7 @@ function _multistart_laplace_modes(dm::DataModel, θ, bstars, infos, constants_r
     )
 end
 
-# Ranking value of a SAEM/MCEM run: the Laplace marginal log-likelihood at its estimate minus
+# Ranking value of a SAEM/MCEM/VEM run: the Laplace marginal log-likelihood at its estimate minus
 # `penalty` and `extra_objective`, the negated objective of a Laplace fit;
 # `(value, nothing)` or `(NaN, error)`.
 function _multistart_laplace_ll(dm::DataModel, res::FitResult)
@@ -934,7 +937,7 @@ function fit_model(ms::Multistart, dm::DataModel, method::FittingMethod, args...
     n_starts = length(starts)
     results = Vector{Union{FitResult, Nothing}}(undef, n_starts)
     errors = Vector{Any}(undef, n_starts)
-    by_laplace = _multistart_rank_by_laplace(_base_method(method))
+    by_laplace = _multistart_rank_by_laplace(method)
     laplace_lls = Vector{Tuple{Float64, Any}}(undef, n_starts)
     # Every start gets its own forked rng: a shared rng object would be raced by the
     # threaded starts (mini-batch draws call `randperm!` on it).

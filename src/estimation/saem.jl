@@ -521,7 +521,8 @@ const _saem_thread_caches = _mcem_thread_caches
 # migration); otherwise they run in order on one cache. `f` must write its result by `k`
 # and the caller reduces in index order, so both paths give the same number.
 function _saem_foreach_batch(f, dm::DataModel, ll_cache, n::Int, serialization)
-    if serialization isa SciMLBase.EnsembleThreads
+    # one thread: the serial path, which builds no new caches
+    if serialization isa SciMLBase.EnsembleThreads && Threads.maxthreadid() > 1
         caches = _saem_thread_caches(dm, ll_cache, Threads.maxthreadid())
         _greedy_foreach((k, c) -> f(k, caches[c]), n, length(caches))
     else
@@ -2779,10 +2780,18 @@ function _em_user_bound_finite(b, a::Symbol)
     return has && any(isfinite, getproperty(b, a))
 end
 
-# Whether a declared bound can hold a parameter of the target.
+# Whether a declared bound can hold a parameter of the target. The log scale's own lower bound
+# `EPSILON` does not count.
 function _saem_target_is_bounded(dm::DataModel, target)
-    lo, hi = get_bounds_untransformed(get_fixed(get_model(dm)))
-    return any(s -> _em_user_bound_finite(lo, s) || _em_user_bound_finite(hi, s), _saem_collect_target_symbols!(Symbol[], target))
+    fe = get_fixed(get_model(dm))
+    lo, hi = get_bounds_untransformed(fe)
+    syms = _saem_collect_target_symbols!(Symbol[], target)
+    return any(get_transform(fe).specs) do spec
+        spec.name in syms || return false
+        islog = spec.mask === nothing ? spec.kind === :log : spec.mask .=== :log
+        l, h = getproperty(lo, spec.name), getproperty(hi, spec.name)
+        return any(isfinite.(h) .| (isfinite.(l) .& .!(islog .& (l .== EPSILON))))
+    end
 end
 
 # A bound on one component of a vector mean moves the others, unless the covariance is diagonal.
@@ -3976,7 +3985,8 @@ function _saem_hmm_forward_backward(dists::Vector, ys::Vector, ::Type{T}) where 
         behind && _hmm_unreached(u) && return inlog()
         α[:, t + 1] .= u .* view(b, :, t)
         c = sum(view(α, :, t + 1))
-        (isfinite(c) && c > zero(T)) || return inlog()
+        # `b` is relative to the best state, which the individual may not be able to reach
+        (isfinite(c) && c > 1.0e-290) || return inlog()
         α[:, t + 1] ./= c
         behind = _hmm_behind(u, view(α, :, t + 1))
     end
@@ -3993,7 +4003,7 @@ function _saem_hmm_forward_backward(dists::Vector, ys::Vector, ::Type{T}) where 
             ξt[i, j] = α[i, t] * T(P[i, j]) * b[j, t] * β[j]
         end
         s = sum(ξt)
-        (isfinite(s) && s > zero(T)) || return (nothing, nothing, false)
+        (isfinite(s) && s > 1.0e-290) || return inlog()
         ξ .+= ξt ./ s
         for i in 1:K
             acc = zero(T)
@@ -4009,7 +4019,7 @@ end
 
 # One-step transition matrix of a row for the forward–backward recursion.
 _saem_hmm_step_matrix(d::DiscreteTimeDiscreteStatesHMM) = d.transition_matrix
-_saem_hmm_step_matrix(d::ContinuousTimeDiscreteStatesHMM) = exp(Matrix{Float64}(d.transition_matrix) .* d.Δt)
+_saem_hmm_step_matrix(d::ContinuousTimeDiscreteStatesHMM) = _ct_hmm_exp(Matrix{Float64}(d.transition_matrix) .* d.Δt)
 _saem_hmm_step_matrix(::Any) = nothing
 
 # Continuous time, one generator Q for all rows of the individual (`nothing` otherwise). The
@@ -6845,7 +6855,7 @@ function _fit_model(
             elseif method.saem.builtin_mean != :none
                 @info "Unknown builtin_mean option; using numeric SAEM." option = method.saem.builtin_mean
             end
-            iter_constants = _saem_clamp_constants_to_bounds(iter_constants, fe)
+            iter_constants = merge(_saem_clamp_constants_to_bounds(iter_constants, fe), constants)
             if !isempty(var_lb_targets)
                 iter_constants = _saem_apply_var_lb_to_constants(
                     iter_constants, var_lb_targets, var_lb_eff
@@ -6974,7 +6984,7 @@ function _fit_model(
                             Tuple(getproperty(θu_q2_opt, n) for n in q2_free_now)
                         )
                         iter_constants = merge(iter_constants, q2_updates)
-                        iter_constants = _saem_clamp_constants_to_bounds(iter_constants, fe)
+                        iter_constants = merge(_saem_clamp_constants_to_bounds(iter_constants, fe), constants)
                         if !isempty(var_lb_targets)
                             iter_constants = _saem_apply_var_lb_to_constants(
                                 iter_constants, var_lb_targets, var_lb_eff

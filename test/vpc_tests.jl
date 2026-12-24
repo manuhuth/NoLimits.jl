@@ -412,7 +412,11 @@ end
     bands = map((0.5, 5.0)) do ω
         res = fit_model(dm, NoLimits.Pooled(); theta_0_untransformed = (; ω))
         @test NoLimits.get_params(res; scale = :untransformed).ω ≈ ω
-        _vpc_line_y(plot_vpc(res; n_simulations = 20, n_bins = 2))
+        lines(; kw...) = _vpc_line_y(plot_vpc(res; n_simulations = 20, n_bins = 2, kw...))
+        # individuals that the fit has not seen
+        dm_new = DataModel(model, transform(df, :ID => ByRow(i -> i + 10) => :ID); primary_id = :ID, time_col = :t)
+        @test isequal(lines(; dm = dm_new), lines())
+        lines()
     end
     @test !isempty(bands[1])
     @test isequal(round.(bands[1]; digits = 5), round.(bands[2]; digits = 5))

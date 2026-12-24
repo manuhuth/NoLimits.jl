@@ -97,7 +97,7 @@ include("plotting/plotting_observation_distributions.jl")
 include("plotting/plotting_residuals.jl")
 include("plotting/plotting_random_effects.jl")
 include("plotting/plotting_uq.jl")
-# Precompilation workload for the model-independent outer-optimizer glue (#408); last,
+# Precompilation workload (outer-optimizer glue, #408, and two fits of a small model); last,
 # so that every method it exercises is defined.
 include("precompile.jl")
 

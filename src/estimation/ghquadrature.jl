@@ -166,7 +166,7 @@ end
 # Returns the normalized level: any `Integer` (Int8, UInt, ...) becomes `Int`, so the
 # `level isa Int` dispatch below cannot mistake an isotropic level for an anisotropic one.
 function _check_ghq_level(level)
-    (level === :auto || level isa _GHQTensorLevel) && return level
+    (level === :auto || level isa _TensorLevel) && return level
     bad(l) = !(l isa Integer) || l < 1
     if level isa NamedTuple
         isempty(level) && throw(ArgumentError("GHQuadrature: anisotropic `level` must not be empty."))
@@ -218,16 +218,21 @@ _ghq_auto_batch_level(dm::DataModel, info::REBatchInfo) =
 
 # `level = :auto` with batches of several random effects: per coordinate the 1-D rule of the
 # Smolyak level L (L nodes, more on the coordinates with finer rules, `build_sparse_grid`), as
-# the full tensor grid where it has at most `max_nodes` nodes, else the Smolyak grid
-# of level L. In one dimension the two agree.
-struct _GHQTensorLevel
+# the full tensor grid where it has at most `_max_tensor_nodes` nodes, else the Smolyak grid
+# of level L. In one dimension the two agree. `_GHQTensorLevel` is stored in saved fits, so its
+# fields must not change; `_QuadTensorLevel` has the node budget of `get_marginal_likelihood`.
+abstract type _TensorLevel end
+struct _GHQTensorLevel <: _TensorLevel
     level::Int
-    max_nodes::Int
 end
-_GHQTensorLevel(level::Int) = _GHQTensorLevel(level, _GHQ_AUTO_MAX_NODES)
-Base.show(io::IO, l::_GHQTensorLevel) = print(io, l.level, " (tensor)")
+struct _QuadTensorLevel <: _TensorLevel
+    level::Int
+end
+_max_tensor_nodes(::_GHQTensorLevel) = _GHQ_AUTO_MAX_NODES
+_max_tensor_nodes(::_QuadTensorLevel) = _QUAD_AUTO_MAX_NODES
+Base.show(io::IO, l::_TensorLevel) = print(io, l.level, " (tensor)")
 
-# Node counts per coordinate of the tensor grid of `_GHQTensorLevel(L)`.
+# Node counts per coordinate of the tensor grid of level L.
 _ghq_tensor_counts(m, n::Int, L::Int) = fill(L, n)
 function _ghq_tensor_counts(m::PowerEdgeRE, n::Int, L::Int)
     fine = m.order[1:length(m.dev)]
@@ -239,8 +244,8 @@ function _ghq_tensor_grid(m, n::Int, L::Int, max_nodes::Int = _GHQ_AUTO_MAX_NODE
     prod(Float64, c) <= max_nodes || return nothing
     return get_anisotropic_grid(ones(Int, n), c)
 end
-function _ghq_grid(m::AbstractREMeasure, dm, info, level::_GHQTensorLevel)
-    g = _ghq_tensor_grid(m, get_n_b(info), level.level, level.max_nodes)
+function _ghq_grid(m::AbstractREMeasure, dm, info, level::_TensorLevel)
+    g = _ghq_tensor_grid(m, get_n_b(info), level.level, _max_tensor_nodes(level))
     return g === nothing ? _ghq_grid(m, dm, info, level.level) : g
 end
 
@@ -458,7 +463,7 @@ function _ghq_tree_ll(dm, dmc, info, θ, re::KinkNestRE{T}, const_cache, ll_cach
         k = findfirst(==(j), re.R)
         pri[k] = d
         rules[k] = get_sparse_grid(
-            1, level isa Int ? level : level isa _GHQTensorLevel ? level.level : get(level, name, 1)
+            1, level isa Int ? level : level isa _TensorLevel ? level.level : get(level, name, 1)
         )
         return nothing
     end
@@ -1065,13 +1070,13 @@ end
 
 # Pre-build all grids needed for this fit so concurrent use is thread-safe.
 function _prepopulate_ghq_cache(dm::DataModel, batch_infos, level)
-    if level === :auto || level isa _GHQTensorLevel
+    if level === :auto || level isa _TensorLevel
         for info in batch_infos
             n = get_n_b(info)
             n > 0 || continue
             lv = level === :auto ? _ghq_auto_batch_level(dm, info) : level
             lv isa Int && (get_sparse_grid(n, lv); continue)
-            _ghq_tensor_grid(nothing, n, lv.level, lv.max_nodes) === nothing && get_sparse_grid(n, lv.level)
+            _ghq_tensor_grid(nothing, n, lv.level, _max_tensor_nodes(lv)) === nothing && get_sparse_grid(n, lv.level)
         end
         return nothing
     end
@@ -1090,9 +1095,9 @@ end
 # Node-count upper bound for a batch grid, without building it.
 function _batch_grid_bound(dm::DataModel, info::REBatchInfo, level)
     level === :auto && (level = _ghq_auto_batch_level(dm, info))
-    if level isa _GHQTensorLevel
+    if level isa _TensorLevel
         t = Float64(level.level)^get_n_b(info)
-        return t <= level.max_nodes ? t : ghq_points_bound(get_n_b(info), level.level)
+        return t <= _max_tensor_nodes(level) ? t : ghq_points_bound(get_n_b(info), level.level)
     end
     level isa Int && return ghq_points_bound(get_n_b(info), level)
     dims, levels = _anisotropic_dims_levels(dm, info, level)
@@ -1490,7 +1495,7 @@ const _GHQ_RULE_CHECK_TOL = 0.5
 const _GHQ_AUTO_MAX_REFINE = 4
 const _GHQ_AUTO_MAX_NODES = 2_000
 _ghq_next_level(level::Int, maxdim::Int) = maxdim <= 1 ? 2level + 1 : level + 2
-_ghq_next_level(level::_GHQTensorLevel, maxdim::Int) = _GHQTensorLevel(level.level + 2, level.max_nodes)
+_ghq_next_level(level::_GHQTensorLevel, maxdim::Int) = _GHQTensorLevel(level.level + 2)
 
 # Post-fit accuracy check for multi-RE batches (#424), which `:auto` does not refine: the
 # marginal at θ̂ under the fitted rule and the next finer one, and the batches whose signed

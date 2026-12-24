@@ -215,6 +215,8 @@ _resolve_ode_alg(::Nothing, dm) = _DefaultODEAlg(_ode_stiff_at_start(dm), nothin
 _ode_solve(prob, alg, args, reset!; kw...) = solve(prob, alg, args...; kw...)
 # The barriers keep the two rare solves out of inference: only models that need them compile them.
 function _ode_solve(prob, alg::_DefaultODEAlg, args, reset!; kw...)
+    # one solution type within Enzyme, for its type analysis
+    _nl_within_enzyme(nothing) && return solve(prob, _stiff_pair(), args...; kw...)
     if alg.probe !== nothing
         # the pair's stiffness test without its stiff partner
         sol = Base.inferencebarrier(solve)(prob, AutoTsit5(Tsit5()), args...; kw..., save_everystep = true)
@@ -267,7 +269,7 @@ const _WARNED_FAILED_SOLVE = Threads.Atomic{Bool}(false)
 function _nan_if_failed!(sol, i)
     SciMLBase.successful_retcode(sol) && return sol
     if !Threads.atomic_cas!(_WARNED_FAILED_SOLVE, false, true)
-        @warn "ODE solve failed (retcode $(sol.retcode)) for individual $(i); its states are set to NaN. Raise maxiters or use a stiff solver via set_solver_config."
+        @warn "ODE solve failed (retcode $(sol.retcode)) for individual $(i); its states and simulated outcomes are NaN. Raise maxiters or use a stiff solver via set_solver_config."
     end
     _nanfill!(sol.u)
     sol.k === nothing || _nanfill!(sol.k)

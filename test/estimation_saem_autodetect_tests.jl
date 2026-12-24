@@ -4,6 +4,7 @@ using DataFrames
 using Distributions
 using LinearAlgebra
 using ComponentArrays
+using Random
 
 @inline function _auto_cfg(model, df; primary_id = :ID)
     dm = DataModel(model, df; primary_id = primary_id, time_col = :t)
@@ -707,6 +708,20 @@ end
             @test cfg.resid_var_param == kept
             warned = any(l -> startswith(l.message, "$label: resid_var_param = "), logs)
             @test warned == !(kept == target || dz == :(Normal(a, 0.5)))
+        end
+        # Threaded statistics agree with the serial ones, also where a censored column needs draws.
+        if dy.args[1] == :censored || dz == :(Normal(a, ω))
+            df3 = dy.args[1] == :censored ? transform(df2, :y => ByRow(v -> max(v - 0.2, 0.0)) => :y) : df2
+            dm_c = DataModel(ext, df3; primary_id = :ID, time_col = :t)
+            _, infos, cc = NoLimits.build_re_batch_infos(dm_c, NamedTuple())
+            thr = NoLimits.EnsembleThreads()
+            llc = NoLimits.build_ll_cache(dm_c; serialization = thr, force_saveat = true)
+            stats(threads) = NoLimits._saem_builtin_collect_current_stats(
+                dm_c, infos, [[[0.1], [-0.2]] for _ in infos], 2, NoLimits.get_θ0_untransformed(ext.fixed.fixed), cc,
+                (; y = :s, z = :σ), (;), (;), (;), (;), llc isa Vector ? llc[1] : llc, Xoshiro(1); threads
+            )
+            @test stats((llc, thr)) == stats(nothing)
+            @test keys(stats(nothing).outcome) == (:y, :z)
         end
         # Detected sd `s * late` (#642): a closed-form target only while no parameter of the
         # numeric M-step (here `a`) enters the outcome side; z's bare `s` is dropped with it.

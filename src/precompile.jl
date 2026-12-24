@@ -1,4 +1,5 @@
-# Precompilation of the model-independent outer-optimizer glue (#408).
+# Precompilation of the model-independent outer-optimizer glue (#408), and of a `Laplace` and a
+# `SAEM` fit of a small model.
 #
 # The outer objectives of Laplace/FOCEI, the SAEM/MCEM numeric M-step and VEM are handed to
 # Optimization.jl through the type-erased `_ErasedObjective`/`_ErasedGradient`/

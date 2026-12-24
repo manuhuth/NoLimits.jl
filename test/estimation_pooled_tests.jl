@@ -1005,6 +1005,16 @@ end
         serialization = NoLimits.EnsembleSerial()
     )
     @test all(isfinite, diag(NoLimits.get_uq_vcov(uq_sand; scale = :transformed)))
+
+    # individuals with one, two or three levels of the random effect
+    df_c = transform(df, :ID => ByRow(i -> 3 * ((i - 1) ÷ 6) + (1, 2, 2, 3, 3, 3)[mod1(i, 6)]) => :SUBJ)
+    v_pooled, v_mle = map(((model_pooled, NoLimits.Pooled()), (model_mle, NoLimits.MLE()))) do (m, method)
+        dm = DataModel(m, sort(df_c, [:SUBJ, :t]); primary_id = :SUBJ, time_col = :t)
+        res = fit_model(dm, method; serialization = NoLimits.EnsembleSerial())
+        uq = compute_uq(res; vcov = :sandwich, n_draws = 30, serialization = NoLimits.EnsembleSerial())
+        NoLimits.get_uq_vcov(uq; scale = :transformed)
+    end
+    @test v_pooled ≈ v_mle rtol = 1.0e-3
 end
 
 # ─── 18. cross-validation with Pooled ─────────────────────────────────────────────
@@ -1162,25 +1172,27 @@ end
     a, b = [1.0; 0.0;;], [0.0; 1.0;;]
     @test !NoLimits._pooled_block_redundant(a, b)
     @test !NoLimits._pooled_block_redundant(1.0e-9 .* a, 1.0e-9 .* b)
-    # which of two collinear parameters is frozen must not depend on their order
+    # ω is held, not the typical value, whatever their order and scales; with V held at 50 the
+    # plug-in could not go below 50
     model = @Model begin
         @fixedEffects begin
-            ω = RealNumber(0.4, scale = :log)
-            tv = RealNumber(1.0, scale = :log)
-            σ = RealNumber(0.2, scale = :log)
+            ω = RealNumber(0.3, scale = :log)
+            V = RealNumber(50.0)
+            σ = RealNumber(5.0, scale = :log)
         end
         @covariates begin
             t = Covariate()
         end
         @randomEffects begin
-            η = RandomEffect(LogNormal(log(tv), ω); column = :ID)
+            η = RandomEffect(LogNormal(log(V), ω); column = :ID)
         end
         @formulas begin
             y ~ Normal(η, σ)
         end
     end
-    df = DataFrame(ID = repeat(1:12; inner = 4), t = repeat(1.0:4.0, 12), y = 0.5 .+ 0.1 .* randn(Xoshiro(1), 48))
+    df = DataFrame(ID = repeat(1:12; inner = 4), t = repeat(1.0:4.0, 12), y = 45.0 .+ 2.0 .* randn(Xoshiro(1), 48))
     res = fit_model(DataModel(model, df; primary_id = :ID, time_col = :t), NoLimits.Pooled(); serialization = _SER)
     θ = NoLimits.get_params(res; scale = :untransformed)
-    @test θ.tv * exp(θ.ω^2 / 2) ≈ mean(df.y) atol = 5.0e-3
+    @test NoLimits.get_notes(res).frozen_collinear == (:ω,)
+    @test θ.V * exp(θ.ω^2 / 2) ≈ mean(df.y) rtol = 1.0e-4
 end

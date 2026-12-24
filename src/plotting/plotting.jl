@@ -1266,7 +1266,7 @@ end
 function _posterior_theta_draws(
         res::FitResult, dm::DataModel, max_draws::Int, rng::AbstractRNG
     )
-    max_draws >= 1 || error("marginal_draws must be >= 1.")
+    max_draws >= 1 || error("marginal_draws (plot_vpc: mcmc_draws) must be >= 1.")
     consts = _fit_kw(res, :constants, NamedTuple())
     if get_result(res) isa MCMCResult
         chain = get_chain(res)

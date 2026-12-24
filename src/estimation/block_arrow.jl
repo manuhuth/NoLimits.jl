@@ -1,5 +1,6 @@
 # Block-arrow batches (#408). With nested random effects (e.g. subject-level REs inside
-# experiment-level REs) one batch holds all individuals of an experiment. Its log-joint is
+# experiment-level REs) one batch holds all individuals of an experiment, with crossed ones all
+# individuals linked through a level. Its log-joint is
 # a sum of per-individual terms, each depending on the individual's own levels and the
 # shared ones, so -∇²_b log f is block diagonal over the own blocks plus a dense coupling
 # to the shared block. Derivatives are taken per individual on single-individual
@@ -8,9 +9,9 @@
 # shared block. Per-individual results land in their own slots and are reduced serially
 # in index order, so the result does not depend on who filled the slots (`pool`).
 
-# A batch is structured when it has >= 2 individuals and its shared block (indices touched
-# by >= 2 individuals) is non-empty and at most half the batch dimension; other batches
-# (single individuals, crossed designs) keep the dense path.
+# A batch is structured when it has >= 2 individuals, a shared block (indices touched by >= 2
+# individuals), and either this block or every individual's own dimension is at most half the
+# batch dimension; other batches keep the dense path.
 struct _BAStructure{I}
     info::REBatchInfo             # parent batch (identity key)
     subs::Vector{I}               # one single-individual sub-batch per individual

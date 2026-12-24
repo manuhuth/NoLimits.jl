@@ -1357,8 +1357,8 @@ A gradient-based outer optimizer must cap its line-search step; see the `optimiz
 Keyword arguments mirror [`Laplace`](@ref) (including `precondition`, `multistart_progress`
 (a progress bar for the inner EBE multistart), `warm_starts`,
 see [`AcceptedWarmStarts`](@ref), and `batch_threading`, which threads over the individuals
-of a nested random-effects batch for every `inner_optimizer`, default `false`; a nested batch
-ignores `inner_adtype`, see [`Laplace`](@ref)); the only
+of a nested or crossed random-effects batch for every `inner_optimizer`, default `false`; such a
+batch ignores `inner_adtype`, see [`Laplace`](@ref)); the only
 addition is `interaction::Bool=true`. The `optimizer` default is LBFGS with backtracking
 (for mini-batching wrap the method in [`MiniBatch`](@ref)). The `inner_optimizer` default
 differs from Laplace: a Gauss-Newton [`NewtonInner`](@ref) with the same Fisher-information

@@ -2176,14 +2176,6 @@ function _fit_model(
         push!(reasons, "the joint fit's ELBO is not finite or exceeds the marginal likelihood (#664)")
         @warn "VEM: the joint fit ended at an objective (-ELBO) of $(obj_elbo)" * (nll_ref === nothing ? "" : ", against a marginal objective of $(nll_ref) at the same fixed effects") * ". The ELBO is a lower bound of the log marginal likelihood and must be finite, so the joint fit is not valid and the fit is marked as not converged. Try other start values or a different optimizer."
     end
-    # A coarse rule can have an optimum far from that of the marginal likelihood (starts off by a
-    # factor of 5: converged fits 590 to 2600 above the best -2LL).
-    rule_ok = isempty(rule_check) ||
-        !(abs(rule_check.loglikelihood_finer - rule_check.loglikelihood) > _GHQ_RULE_CHECK_TOL)
-    if !rule_ok
-        converged = false
-        push!(reasons, "the quadrature rule is not accurate at the estimate")
-    end
     # post-fit check on the stage that produced θ̂
     grad_of(fg) = z -> (G = zeros(length(z)); fg(G, z); G)
     converged = if refined
@@ -2200,7 +2192,7 @@ function _fit_model(
             g = grad_of((G, z) -> fgr!(nothing, G, z)), z = xθ_hat,
             lb = rbounds ? lb : nothing, ub = rbounds ? ub : nothing,
             # a stalled finish is no failure by itself; a non-finite or invalid fit stays one
-            stalled = refine_stalled && isfinite(objective) && elbo_ok && rule_ok,
+            stalled = refine_stalled && isfinite(objective) && elbo_ok,
         )
         # 2p values or more: the fewer nodes suffice when they find no decrease. Their optimum
         # is not exactly the estimate, so a decrease has to show with all nodes.
@@ -2229,6 +2221,13 @@ function _fit_model(
             store_data_model = store_data_model, joint_gain_stop = false,
             _float32_twin = _float32_twin
         )
+    end
+    # A coarse rule can have an optimum far from that of the marginal likelihood (starts off by a
+    # factor of 5: converged fits 590 to 2600 above the best -2LL).
+    if !isempty(rule_check) &&
+            abs(rule_check.loglikelihood_finer - rule_check.loglikelihood) > _GHQ_RULE_CHECK_TOL
+        converged = false
+        push!(reasons, "the quadrature rule is not accurate at the estimate")
     end
     # #565: the flow ELBO over fixed draws has no maximum, so an unrefined flow fit can drift
     # (Optimisers rules always run to maxiters)

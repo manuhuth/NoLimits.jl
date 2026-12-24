@@ -301,7 +301,8 @@ end
     @test isempty(rc.rule_check.fallback_batches)
     # The full grid is used up to 2000 nodes in a fit and up to 10 000 in `get_marginal_likelihood`.
     @test NoLimits._batch_grid_bound(dm, infos[1], NoLimits._GHQTensorLevel(3)) < 2000
-    @test NoLimits._batch_grid_bound(dm, infos[1], NoLimits._GHQTensorLevel(3, NoLimits._QUAD_AUTO_MAX_NODES)) == 3^8
+    @test NoLimits._batch_grid_bound(dm, infos[1], NoLimits._QuadTensorLevel(3)) == 3^8
+    @test fieldnames(NoLimits._GHQTensorLevel) == (:level,)     # as in the fits saved by v0.4.0
     # The level-5 rule for 8 REs exceeds the node limit: the skipped check is reported (#594).
     @test NoLimits._batch_grid_bound(dm, infos[1], 5) > NoLimits._GHQ_AUTO_MAX_NODES
     rc3 = @test_logs (:warn, r"rule check was skipped") NoLimits._ghq_rule_check(

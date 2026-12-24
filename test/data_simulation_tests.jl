@@ -3,6 +3,7 @@ using NoLimits
 using DataFrames
 using DataInterpolations
 using Distributions
+using ComponentArrays
 using Random
 using Lux
 using SciMLBase
@@ -761,4 +762,10 @@ end
     )
     @test all(isnan, sim.y[4:6])
     @test all(isfinite, sim.y[[1:3; 7:9]])
+    # also in the draws of a VPC, and `solve_individual` has no accessors to return
+    θ, ηs = NoLimits.get_θ0_untransformed(model.fixed.fixed), [ComponentArray(η = v) for v in (0.0, 2.0, 0.0)]
+    _, vals = NoLimits._simulate_obs(dm, θ, ηs, :y, Xoshiro(1), nothing)
+    @test all(isnan, vals[2]) && all(isfinite, [vals[1]; vals[3]])
+    @test NoLimits.solve_individual(dm, 2, θ, ηs[2]; dense = true) === nothing
+    @test NoLimits.solve_individual(dm, 1, θ, ηs[1]; dense = true).x1(2.0) ≈ 1.25 rtol = 1.0e-3
 end

@@ -908,3 +908,39 @@ end
         @test isfinite(NoLimits.get_objective(res))
     end
 end
+
+# The search for the centre of a batch stops at the error of the ODE solves, but the gradient
+# assumes a stationary centre. The solution x = 1 / ((1 + η) exp(a t) - η) gives exact values.
+@testset "bounded random effect with an ODE model" begin
+    model = @Model begin
+        @fixedEffects begin
+            a = RealNumber(0.4)
+            σ = RealNumber(0.1, scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @randomEffects begin
+            η = RandomEffect(Beta(2.0, 3.0); column = :ID)
+        end
+        @DifferentialEquation begin
+            D(x1) ~ -a * x1 * (1 + η * x1)
+        end
+        @initialDE begin
+            x1 = 1.0
+        end
+        @formulas begin
+            y ~ Normal(x1(t), σ)
+        end
+    end
+    y = [0.72, 0.5, 0.35, 0.81, 0.62, 0.41]
+    dm = DataModel(model, DataFrame(ID = repeat(1:2; inner = 3), t = repeat([0.5, 1.0, 2.0], 2), y = y); primary_id = :ID, time_col = :t)
+    x(a, η, t) = 1 / ((1 + η) * exp(a * t) - η)
+    lik(p, i, η) = pdf(Beta(2.0, 3.0), η) *
+        prod(k -> pdf(Normal(x(p[1], η, dm.df.t[k]), p[2]), y[k]), (3i - 2):(3i))
+    exact(p) = sum(i -> log(_simpson(η -> lik(p, i, η), 0.0, 1.0, 2000)), 1:2)
+    θ = NoLimits.get_θ0_untransformed(dm.model.fixed.fixed)
+    v, g = NoLimits.objective_and_gradient(NoLimits.GHQuadrature(level = 15), dm, θ)
+    @test v ≈ exact(collect(θ)) rtol = 1.0e-6
+    @test collect(g) ≈ ForwardDiff.gradient(exact, collect(θ)) rtol = 1.0e-5
+end

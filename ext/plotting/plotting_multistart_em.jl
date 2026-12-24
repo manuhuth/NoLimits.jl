@@ -8,7 +8,7 @@ using NoLimits: _SavedFittingMethod, _flat_linear_indices, _resolve_component_se
 
 Plot the scores of all successful multistart runs from best to worst (waterfall plot).
 The score is the ranking score of [`Multistart`](@ref): the run's objective (negated for VI,
-whose objective is maximized) and, for SAEM and MCEM, the negated Laplace marginal
+whose objective is maximized) and, for SAEM, MCEM and VEM, the negated Laplace marginal
 log-likelihood at the run's estimate plus `penalty` and `extra_objective`, so lower is
 better for every method.
 
@@ -33,7 +33,7 @@ function plot_multistart_waterfall(
     objectives = Float64[]
     ranks = Int[]
     for (rank, idx) in enumerate(perm)
-        # Ranking score (#468, #531), not get_objective for SAEM/MCEM/VI.
+        # Ranking score (#468, #531), not get_objective for SAEM/MCEM/VEM/VI.
         obj = res.scores_ok[idx]
         if isfinite(obj)
             push!(objectives, float(obj))

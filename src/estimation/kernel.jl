@@ -194,6 +194,9 @@ end
 # Batch log-likelihood via Monte Carlo integration
 # ---------------------------------------------------------------------------
 
+# Warned once per `get_loglikelihood_quadrature` call.
+const _WARNED_MC_WEIGHTS = Threads.Atomic{Bool}(false)
+
 # Log of the mean importance weight. If the weights are worth fewer than 10 equal ones, the
 # draws miss most of the integral and the estimate can be far too low.
 function _log_mean_weight(log_ws, remedy)
@@ -201,9 +204,10 @@ function _log_mean_weight(log_ws, remedy)
     amax = maximum(lw for lw in log_ws if isfinite(lw))
     w = [exp(lw - amax) for lw in log_ws if isfinite(lw)]
     n, ess = length(log_ws), sum(w)^2 / sum(abs2, w)
-    ess < 10 && n >= 100 && @warn "MCIntegrator: a few draws carry the whole weight of a batch " *
+    ess < 10 && n >= 100 && !Threads.atomic_xchg!(_WARNED_MC_WEIGHTS, true) &&
+        @warn "MCIntegrator: a few draws carry the whole weight of a batch " *
         "(effective sample size $(round(ess; digits = 1)) of $(n)), so the log-likelihood can be " *
-        "far too low. $(remedy)" maxlog = 1
+        "far too low. $(remedy)"
     return amax + log(sum(w)) - log(n)
 end
 

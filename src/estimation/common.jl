@@ -96,7 +96,8 @@ of it, so `res isa FrequentistREResult` and dispatch on `::FrequentistREResult` 
 Fields: `solution`, `objective`, `iterations`, `raw`, `notes`, plus the optional `eb_modes`
 (random-effect modes), `eta_vec`, and `strategies` (`nothing` when a method does not use them).
 
-`solution` is the optimizer's own object, kept for provenance: it holds only the free
+`solution` is the optimizer's own object (in the runs of a [`Multistart`](@ref) only its
+minimizer), kept for provenance: it holds only the free
 parameters in optimizer coordinates, which for Laplace/FOCEI with `precondition = true` is
 the preconditioned offset `z` rather than the transformed θ. Use
 [`get_params`](@ref) for parameters.
@@ -3621,7 +3622,8 @@ The integration measure for AGHQ is
     b = b* + S * z,  z ~ N(0, I)
 
 where **b*** is the empirical-Bayes mode and **S** is the lower Cholesky factor of
-(-H)⁻¹ (S S' = (-H)⁻¹), with H the Hessian of log p(b | y, θ) at b*. The log-correction
+(-H)⁻¹ (S S' = (-H)⁻¹), with H the Hessian of log p(b | y, θ) at b*. Where S is more than
+two prior SDs wide it is shortened, so that the nodes cover the integrand. The log-correction
 
     logcorrection(z) = log p(b* + Sz | θ) + log|det(S)| + ½‖z‖² + ½d·log(2π)
 
@@ -3699,6 +3701,7 @@ function get_loglikelihood_quadrature(
         :get_loglikelihood_quadrature
     )
     jitter = 1.0e-6
+    _WARNED_MC_WEIGHTS[] = false
     ode_args, ode_kwargs = _fit_ode_settings(res, ode_args, ode_kwargs)
     max_level === nothing || max_level >= 1 ||
         throw(ArgumentError("max_level must be a positive integer or nothing; got $(max_level)."))
@@ -3957,7 +3960,7 @@ function _quadrature_auto_level(dm::DataModel, res::FitResult, kw; tol = 1.0e-2,
     # the grid choice of `GHQuadrature(level = :auto)` (#695), with tensor grids up to the node budget here
     tensor = fit_lvl isa _GHQTensorLevel ||
         (fit_lvl === :auto && any(info -> _ghq_auto_batch_level(dm, info) isa _GHQTensorLevel, infos))
-    rule(l) = tensor ? _GHQTensorLevel(l, _QUAD_AUTO_MAX_NODES) : l
+    rule(l) = tensor ? _QuadTensorLevel(l) : l
     fit_lvl isa _GHQTensorLevel && (fit_lvl = fit_lvl.level)
     lvl = fit_lvl isa Integer ? Int(fit_lvl) :
         maximum((_ghq_auto_level(dm, info) for info in infos); init = 3)
@@ -5641,7 +5644,7 @@ end
 
 # Slots carried as layout constants must not hold duals (they would bypass compression).
 @inline _layout_dual_free(layout::NamedTuple) = all(_slot_dual_free, values(layout))
-@inline _slot_dual_free(::DEVarSlot) = true
+@inline _slot_dual_free(::Union{DEVarSlot, DEVarNamed}) = true
 @inline _slot_dual_free(::DEVarConst{<:Union{Bool, Integer, AbstractArray{Bool}, AbstractString, Symbol}}) = true
 @inline _slot_dual_free(_) = false
 
@@ -6439,9 +6442,13 @@ function _xsplit_w(dm::DataModel, θ::ComponentArray)
     for (_, s) in Base.pairs(get_re_syms(get_random(model)))
         union!(re_syms, s)
     end
+    return _flat_positions(θ, (n for n in rb.wcover if !(n in re_syms) && hasproperty(θ, n)))
+end
+
+# Positions of the entries of the parameters `names` in the flat θ.
+function _flat_positions(θ::ComponentArray, names)
     m = ComponentArray(zeros(length(θ)), getaxes(θ))
-    for n in rb.wcover
-        (n in re_syms || !hasproperty(m, n)) && continue
+    for n in names
         v = getproperty(m, n)
         v isa AbstractArray ? (v .= 1) : setproperty!(m, n, 1.0)
     end
@@ -6873,7 +6880,7 @@ end
 # (a function barrier where they are not inferred, as on the rowwise path). Returns `(v, status)`:
 # `:ok` (add v), `:prior` (missing observation, prior updated), `:bad` (likelihood -Inf).
 function _hmm_row_column(
-        dist, y, j::Int, hmm_seen, hmm_init, hmm_has_prior, hmm_priors, ::Type{T_hmm}
+        dist, y, j::Int, hmm_seen, hmm_init, hmm_has_prior, hmm_priors, hmm_behind, ::Type{T_hmm}
     ) where {T_hmm}
     if !hmm_seen[j]
         init_probs = dist isa CoarsedObservedStatesMarkovModel ?
@@ -6900,6 +6907,7 @@ function _hmm_row_column(
     end
     v = res[1]
     isfinite(v) || return (T_hmm(-Inf), :bad)
+    T_hmm <: ForwardDiff.Dual && (hmm_behind[j] |= _hmm_behind(something(prior, init_p), res[2]))
     hmm_priors[j] = res[2]
     hmm_has_prior[j] = true
     return (convert(T_hmm, v), :ok)
@@ -6933,6 +6941,7 @@ function _hmm_filter_state(n_cols::Int, ::Type{T}) where {T}
     return (
         falses(n_cols), Vector{Vector{T}}(undef, n_cols),
         falses(n_cols), Vector{Vector{T}}(undef, n_cols),
+        falses(n_cols),      # duals: a state fell behind (`_hmm_behind`)
     )
 end
 
@@ -7004,26 +7013,27 @@ end
 
 function _ll_rows_hmm_adjoint(
         obs_f::F, ctx::C, sol_acc::SA, const_cov::CC, obs_series::OS,
-        vrows::Vector{V}, i_start::Int, ::Type{T}
+        vrows::Vector{V}, i_start::Int, ::Type{T}, behind::Bool = false
     ) where {F, C, SA, CC, OS, V, T}
     obs1 = obs_f(ctx, sol_acc, const_cov, vrows[i_start])
     col = _single_dt_hmm_col(obs1, obs_series)
     col === nothing && return nothing
     return _ll_rows_hmm_adjoint_col(
         obs_f, ctx, sol_acc, const_cov, obs_series, vrows, i_start, col,
-        getproperty(obs1, typeof(col).parameters[1]), T
+        getproperty(obs1, typeof(col).parameters[1]), T, behind
     )
 end
 
 function _ll_rows_hmm_adjoint_col(
         obs_f::F, ctx::C, sol_acc::SA, const_cov::CC, obs_series::OS,
-        vrows::Vector{V}, i_start::Int, ::Val{col}, d1::D, ::Type{T}
+        vrows::Vector{V}, i_start::Int, ::Val{col}, d1::D, ::Type{T}, behind::Bool
     ) where {F, C, SA, CC, OS, V, col, D <: _AdjCTHMM, T}
     # Shared generator object and data-valued Δt (the hoisted case); otherwise generic.
     d1.Δt isa ForwardDiff.Dual && return nothing
     Q = d1.transition_matrix
-    # Without partials of this Dual level in Q (Laplace's η-Hessian) the generic Dual filter is cheaper.
-    T <: ForwardDiff.Dual && !(eltype(Q) <: ForwardDiff.Dual{ForwardDiff.tagtype(T)}) && return nothing
+    # Without partials of this Dual level in Q (Laplace's η-Hessian) the generic Dual filter is
+    # cheaper; it calls back with `behind` where it can differ from the Float64 filter.
+    T <: ForwardDiff.Dual && !behind && !(eltype(Q) <: ForwardDiff.Dual{ForwardDiff.tagtype(T)}) && return nothing
     K = d1.n_states
     n = length(vrows) - i_start + 1
     Δts = Vector{Float64}(undef, n)
@@ -7082,7 +7092,7 @@ end
 
 function _ll_rows_hmm_adjoint_col(
         obs_f::F, ctx::C, sol_acc::SA, const_cov::CC, obs_series::OS,
-        vrows::Vector{V}, i_start::Int, ::Val{col}, d1::D, ::Type{T}
+        vrows::Vector{V}, i_start::Int, ::Val{col}, d1::D, ::Type{T}, ::Bool
     ) where {F, C, SA, CC, OS, V, col, D, T}
     M = typeof(d1.transition_matrix)
     K = d1.n_states
@@ -7186,10 +7196,16 @@ function _ll_rows_hmm(
     end
     fs = _hmm_filter_state(length(obs_series), T)
     ll = zero(T)
+    retry = T <: ForwardDiff.Dual && _HMM_DT_ADJOINT[]
     for i in i_start:length(vrows)
         obs = obs_f(ctx, sol_acc, const_cov, vrows[i])
         ll, ok = _hmm_accum_cols(ll, obs, obs_series, i, fs)
         ok || return T(-Inf)
+        if retry && any(last(fs))
+            retry = false
+            r = _ll_rows_hmm_adjoint(obs_f, ctx, sol_acc, const_cov, obs_series, vrows, i_start, T, true)
+            r === nothing || return r
+        end
     end
     return ll
 end
@@ -7720,16 +7736,32 @@ function _ode_stiff_at_start(dm::DataModel)
     known === missing || return known::Bool
     de = get_de(get_model(dm))
     (de === nothing || _cf_is_whole(get_closed_form_plan(dm))) && return dm.ode_stiff[] = false
+    # one probe at a time: it swaps global flags, and parallel starts can use the first result
+    return lock(() -> _probe_ode_stiffness!(dm), _ODE_PROBE_LOCK)
+end
+
+const _ODE_PROBE_LOCK = ReentrantLock()
+
+function _probe_ode_stiffness!(dm::DataModel)
+    known = dm.ode_stiff[]
+    known === missing || return known::Bool
     steps = [0, 0]
+    # The probe may run out of steps; the real solves then use the stiff pair and must still warn.
+    # No log output either, because a fit that starts meanwhile sets the flags back.
+    warned = map(w -> Threads.atomic_xchg!(w, true), (_WARNED_SOLVE_DROP, _WARNED_NUMERIC_ERROR))
     try
-        cache = _build_ll_cache_single(dm; alg = _DefaultODEAlg(false, steps), force_saveat = true)
-        θ = get_θ0_untransformed(get_fixed(get_model(dm)))
-        η = _build_mean_eta(dm, θ)
-        for i in eachindex(get_individuals(dm))
-            _loglikelihood_individual(dm, i, θ, isempty(η) ? ComponentArray() : η[i], cache)
+        with_logger(NullLogger()) do
+            cache = _build_ll_cache_single(dm; alg = _DefaultODEAlg(false, steps), force_saveat = true)
+            θ = get_θ0_untransformed(get_fixed(get_model(dm)))
+            η = _build_mean_eta(dm, θ)
+            for i in eachindex(get_individuals(dm))
+                _loglikelihood_individual(dm, i, θ, isempty(η) ? ComponentArray() : η[i], cache)
+            end
         end
     catch err    # the fit itself reports a model that cannot be evaluated at the start values
         err isa InterruptException && rethrow()
+    finally
+        _WARNED_SOLVE_DROP[], _WARNED_NUMERIC_ERROR[] = warned
     end
     return dm.ode_stiff[] = steps[2] > 0.7 * steps[1]
 end

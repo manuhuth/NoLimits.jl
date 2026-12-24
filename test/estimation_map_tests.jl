@@ -368,6 +368,8 @@ end
     θ = NoLimits.get_θ0_untransformed(fe)
     θ.σ = nextfloat(10.0)        # its upper bound after the log/exp round trip
     @test NoLimits._em_map_term("SAEMMAP", fe, NamedTuple())(θ) ≈ -logpdf(Normal(), 0.0)
+    notes = NoLimits._em_map_notes(NoLimits.SAEMMAP(), fe, θ, NamedTuple())
+    @test notes.log_prior ≈ logpdf(Normal(), 0.0) - log(10.0 - 1.0e-3)
 
     # the scale step keeps ω inside the support of its prior
     model = @Model begin

@@ -409,12 +409,15 @@ end
     @test err isa DomainError
     @test NoLimits._is_numeric_error(err)
     @test_throws DomainError probabilities_hidden_states(hmm([-1.0 NaN 1.0; 1.0 -1.0 0.0; 0.0 1.0 -1.0]))
-    # finite max exit rate × Δt but ‖QᵀΔt‖₁ = Inf: a DomainError, not an InexactError
+    # finite max exit rate × Δt but ‖QᵀΔt‖₁ = Inf
     r = 1.0e300
     Qo = [-2r r r; 0.0 0.0 0.0; 0.0 0.0 0.0]
-    @test_throws DomainError logpdf(
+    @test logpdf(
         ContinuousTimeDiscreteStatesHMM(Qo, emis, Categorical(p0), 6.0e7; propagation_mode = :expv), 0.5
-    )
+    ) ≈ log(0.4 * pdf(emis[2], 0.5) + 0.6 * pdf(emis[3], 0.5))
+    # a stationary probability of 3.1e-17, where a linear solve returned -2.3e-18
+    πs = NoLimits._ct_hmm_stationary([-0.8008 0.0008 0.8; 5.0e-9 -8.000000005 8.0; 0.0 4.0e-8 -4.0e-8])
+    @test πs[1:2] ./ πs[3] ≈ [5.0e-9 * (4.0e-8 / (8.0 + 5.0e-9 * 0.8 / 0.8008)) / 0.8008, 4.0e-8 / (8.0 + 5.0e-9 * 0.8 / 0.8008)] rtol = 1.0e-12
 
     # the plain-loop solve used by the Padé step and the stationary shortcut
     A = [4.0 1.0 -2.0; 0.5 -3.0 1.0; 2.0 1.0 0.1]
@@ -658,7 +661,7 @@ end
     end
     # propagator for repeated Δt: rows of exp(QΔt) equal the vector uniformization entrywise
     for Δt in (1.0e-3, 1.0)
-        E = NoLimits._ct_hmm_uniformization_matrix(ring(r0), Δt, kd)
+        E = NoLimits._ct_hmm_exp(ring(r0) .* Δt, kd)
         for i in 1:8
             ei = zeros(8)
             ei[i] = 1.0
@@ -684,9 +687,10 @@ end
     Q(a) = [-a a; zero(a) zero(a)]
     E(a) = [exp(-a) -expm1(-a); zero(a) one(a)]
     ref(a) = log(sum(foldl((w, t) -> (E(a)' * w) .* exp.(big.(Ev[:, t])), 1:n; init = big.([1.0, 0.0]))))
-    for a in (0.1, 0.5)
-        ll, _, G, _ = NoLimits._hmm_ct_filter_values([1.0; 0.0; vec(Q(a)); Δ; vec(Ev)], n, 2, :auto, trues(n), Float64)
+    # with the absorbing state last and first: no state may leave it through rounding errors
+    for a in (0.1, 0.5), o in ([1, 2], [2, 1])
+        ll, _, G, _ = NoLimits._hmm_ct_filter_values([[1.0, 0.0][o]; vec(Q(a)[o, o]); Δ; vec(Ev[o, :])], n, 2, :auto, trues(n), Float64)
         @test ll ≈ Float64(ref(big(a))) rtol = 1.0e-12
-        @test G[1, 2] - G[1, 1] ≈ Float64(ForwardDiff.derivative(ref, big(a))) rtol = 1.0e-10
+        @test G[o, o][1, 2] - G[o, o][1, 1] ≈ Float64(ForwardDiff.derivative(ref, big(a))) rtol = 1.0e-10
     end
 end

@@ -955,8 +955,7 @@ end
 # the RHS — carry it (and any other non-real value) as an inert layout constant.
 _flat_len(::Bool) = 0
 # Integers (e.g. a global state dimension `NSTATE` used as an index) stay exact
-# constants: packing them as floats would break indexing in the RHS. Integer values
-# cannot be θ/η-dependent.
+# constants: packing them as floats would break indexing in the RHS.
 _flat_len(::Integer) = 0
 _flat_len(::Real) = 1
 _flat_len(v::AbstractArray{<:Real}) = eltype(v) === Bool ? 0 : length(v)

@@ -27,14 +27,15 @@ const _MCMC_MODEL_CACHE_LOCK = ReentrantLock()
 # it. Like the likelihood cache, one per chain (Turing copies the model for parallel chains).
 mutable struct _MCMCLikelihood{C}
     cache::C
+    free::Vector{Int}      # positions of the sampled entries of θ
     θ::Vector{Float64}
     η::Vector{Vector{Float64}}
     ll::Float64
     gθ::Vector{Float64}
     gη::Vector{Vector{Float64}}
 end
-_MCMCLikelihood(cache) =
-    _MCMCLikelihood(cache, Float64[], Vector{Float64}[], NaN, Float64[], Vector{Float64}[])
+_MCMCLikelihood(cache, free) =
+    _MCMCLikelihood(cache, free, Float64[], Vector{Float64}[], NaN, Float64[], Vector{Float64}[])
 
 function _mcmc_loglikelihood(m::_MCMCLikelihood, dm, θ, η_vec, serialization)
     D = mapreduce(eltype, promote_type, η_vec; init = eltype(θ))
@@ -48,19 +49,21 @@ function _mcmc_loglikelihood(m::_MCMCLikelihood, dm, θ, η_vec, serialization)
 end
 
 function _mcmc_gradient!(m, dm, θv, axθ, ηv, axs, serialization)
-    p, N = length(θv), length(ηv)
+    p, N = length(m.free), length(ηv)
+    θ0, fe = ComponentArray(θv, axθ), get_fixed(get_model(dm))
     lls = zeros(N)
     gs = Vector{Vector{Float64}}(undef, N)
     caches = m.cache isa Vector ? m.cache : [m.cache]
     function one!(i, c)
-        x = vcat(θv, ηv[i])
+        x = vcat(θv[m.free], ηv[i])
         gs[i] = zeros(length(x))
         iszero(NoLimits._ind_weight(dm, i)) && return nothing
-        f = z -> NoLimits._ind_weighted(
-            dm, i, NoLimits._loglikelihood_individual(
-                dm, i, ComponentArray(z[1:p], axθ), ComponentArray(z[(p + 1):end], axs[i]), caches[c]
-            )
-        )
+        f = z -> begin
+            # Σ[i, j] and Σ[j, i] carry different partials, which `cholesky` takes for asymmetry
+            θ = _symmetrize_psd_params(NoLimits._theta_with(θ0, m.free, view(z, 1:p)), fe)
+            ll = NoLimits._loglikelihood_individual(dm, i, θ, ComponentArray(z[(p + 1):end], axs[i]), caches[c])
+            return NoLimits._ind_weighted(dm, i, ll)
+        end
         res = ForwardDiff.DiffResults.GradientResult(x)
         ForwardDiff.gradient!(res, f, x)
         lls[i] = ForwardDiff.DiffResults.value(res)
@@ -83,7 +86,7 @@ end
 function _mcmc_directional(::Type{D}, m, θ, η_vec) where {T, K, D <: ForwardDiff.Dual{T, Float64, K}}
     isfinite(m.ll) || return D(-Inf)
     ∂ = zero(ForwardDiff.Partials{K, Float64})
-    for (g, x) in zip(m.gθ, θ)
+    for (g, x) in zip(m.gθ, view(θ, m.free))
         ∂ += g * ForwardDiff.partials(convert(D, x))
     end
     for (gi, η) in zip(m.gη, η_vec), (g, x) in zip(gi, ComponentArrays.getdata(η))
@@ -92,9 +95,8 @@ function _mcmc_directional(::Type{D}, m, θ, η_vec) where {T, K, D <: ForwardDi
     return D(m.ll, ∂)
 end
 
-struct _MCMCReMeta{L, M, R}
+struct _MCMCReMeta{L, R}
     levels::L
-    level_to_index::M
     reps::R
     dim::Int
     is_scalar::Bool
@@ -619,10 +621,6 @@ function NoLimits._mcmc_fit_impl(
                 push!(levels_free, lvl)
                 push!(reps, reps_map[lvl])
             end
-            level_to_index = Dict{Any, Int}()
-            for (i, lvl) in enumerate(levels_free)
-                level_to_index[lvl] = i
-            end
             dim = 0
             is_scalar = true
             if !isempty(levels_free)
@@ -636,7 +634,7 @@ function NoLimits._mcmc_fit_impl(
             end
             push!(
                 re_pairs,
-                re => _MCMCReMeta(levels_free, level_to_index, reps, dim, is_scalar)
+                re => _MCMCReMeta(levels_free, reps, dim, is_scalar)
             )
             # Collect constant-level (val, rep_idx) pairs for this RE.
             const_vals = Any[]
@@ -654,9 +652,10 @@ function NoLimits._mcmc_fit_impl(
             error("MCMC requires at least one sampled parameter. All fixed effects are constants and constants_re fixes every random-effect level; leave at least one parameter free.")
         const_re_info = NamedTuple(const_re_info_pairs)
         fname = _build_turing_model_re(fixed_names, free_names, re_names)
+        lik = _MCMCLikelihood(cache, NoLimits._flat_positions(θ_template, free_names))
         model_fn = Base.invokelatest(getfield, @__MODULE__, fname)
         model = Base.invokelatest(
-            model_fn, dm, _MCMCLikelihood(cache), serialization, priors_nt, constants,
+            model_fn, dm, lik, serialization, priors_nt, constants,
             re_meta, _mcmc_eta_layout(dm, re_meta, fixed_maps), const_covs, const_re_info,
             extra_objective
         )

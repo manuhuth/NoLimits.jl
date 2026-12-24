@@ -575,7 +575,8 @@ Random effects are drawn from their prior distributions (or taken from `random_e
 and observation columns are replaced with draws from the model's observation distributions
 (or their means with `noise = false`). The random-effect values are attached as columns
 (`η` for a scalar random effect, `η_1`, `η_2`, ... for a vector-valued one). Other columns
-are left unchanged.
+are left unchanged. The outcomes of an individual whose ODE solve fails are `NaN`, with one
+warning per call.
 
 # Keyword Arguments
 - `rng::AbstractRNG = Random.default_rng()`: random-number generator.
@@ -625,6 +626,7 @@ function simulate_data(
     θ = _resolve_sim_theta(dm, theta_untransformed)
     orig_types = _widen_sim_cols!(df, get_obs_cols(dm))
     _WARNED_FAILED_SOLVE[] = false
+    _resolve_ode_alg(get_solver_config(get_model(dm)).alg, dm)     # once, not in every thread
 
     re_dists = random_effects === nothing ? nothing : Dict{Symbol, Vector{Any}}()
     re_samples = _sample_random_effects(dm, rng, θ; level_dists = re_dists)

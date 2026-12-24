@@ -231,7 +231,8 @@ function plot_vpc(
         # effects (it is part of the residual error): its model has the plug-in values.
         θ_draws = is_mcmc ? _posterior_theta_draws(res, dm, mcmc_draws, rng) :
             fill(get_params(res; scale = :untransformed), n_simulations)
-        η_pooled = get_result(res) isa PooledResult ? _pooled_eta_vec(dm, res) : nothing
+        η_pooled = get_result(res) isa PooledResult ?
+            _compute_pooled_etas(dm, first(θ_draws), get_result(res).strategies) : nothing
         for θ in θ_draws
             η_vec = η_pooled === nothing ?
                 _eta_vec_from_levels(dm, _sample_random_effects_levels(dm, θ, constants_re_use, rng)) :

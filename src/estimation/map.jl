@@ -170,9 +170,15 @@ end
 # The MAP variant of an EM method with the same fields (SAEMMAP from SAEM, MCEMMAP from MCEM).
 _as_map_method(::Type{M}, m) where {M} = M(map(f -> getfield(m, f), fieldnames(typeof(m)))...)
 
-# Fit notes of a prior-aware EM fit record the log-prior at the estimate.
+# Fit notes of a prior-aware EM fit record the log-prior at the estimate, inside its bounds (see
+# `_em_priors`).
 _em_map_notes(method, fe, θu, notes) = _is_em_map(method) ?
-    merge(notes, (; fixed_effect_priors = true, log_prior = Float64(logprior(fe, θu)))) : notes
+    merge(
+        notes, (;
+            fixed_effect_priors = true,
+            log_prior = Float64(logprior(fe, clamp.(θu, get_bounds_untransformed(fe)...))),
+        )
+    ) : notes
 _is_em_map(::Any) = false
 
 # Entry check where only the plain EM types are supported.

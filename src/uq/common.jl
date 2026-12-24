@@ -634,8 +634,10 @@ function _gradient_from_objective(
         fd_rel_step::Real = 1.0e-6,
         fd_max_tries::Int = 8
     )
+    # A value of ±Inf has zero partials, which would pass as a gradient of zero.
+    finite(v) = isfinite(v) ? v : throw(DomainError(v))
     g = try
-        Float64.(ForwardDiff.gradient(obj, x0))
+        Float64.(ForwardDiff.gradient(finite ∘ obj, x0))
     catch err
         err isa InterruptException && rethrow()
         nothing

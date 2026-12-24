@@ -221,7 +221,8 @@ end
 # AD still works), then propagates adjoints backwards through exactly the same ops and
 # contracts them with the input partials once: O(T·K² + T·K·N + n_P·K²·N), where n_P is
 # the number of distinct transition-matrix objects (1 when the matrix is hoisted out of
-# the row loop). Same primal ops as `_hmm_row_eval`, so values are bit-identical.
+# the row loop). Same primal ops as `_hmm_row_eval`, so values are bit-identical unless the
+# filter goes to log space (`_hmm_behind`).
 #
 # Inputs: v0 initial probabilities; Ps[t] transition matrix of row t; Es[t] per-state
 # emission logpdfs of row t (ignored when !observed[t]). Recursion per row:
@@ -244,7 +245,7 @@ end
 # ponytail: one global table under a lock, emptied when full; per-thread tables if the lock shows up in profiles.
 const _HMM_ADJ_CACHE = Dict{UInt, Any}()
 const _HMM_ADJ_LOCK = ReentrantLock()
-# Bound on the cached keys' total bytes; the table is emptied when it would be exceeded.
+# Bound on the total bytes of the cached entries; the table is emptied when it would be exceeded.
 const _HMM_ADJ_CACHE_MAXBYTES = 256 * 2^20
 const _HMM_ADJ_CACHE_BYTES = Ref(0)
 const _HMM_ADJ_CACHE_ON = Ref(true)
@@ -345,24 +346,39 @@ function _hmm_log_filter(v0, P, e, observed, ::Type{V}, add! = nothing) where {V
     lg(x) = _primal(x) > 0 ? convert(V, _hmm_log(x)) : convert(V, -Inf)
     em(k, t) = observed[t] ? convert(V, e(k, t)) : zero(V)
     ex(x) = exp(_primal(x) > 600 ? convert(V, 600) : x)   # finite where a zero entry blocks a far better path
+    # log P(t, ⋅, ⋅), recomputed only where an entry changes: most rows share one matrix
+    Pt, lP = fill(convert(V, NaN), K, K), Matrix{V}(undef, K, K)
+    step!(t) = for j in 1:K, i in 1:K
+        p = convert(V, P(t, i, j))
+        p === Pt[i, j] || (Pt[i, j] = p; lP[i, j] = lg(p))
+    end
     a = Matrix{V}(undef, K, n + 1)
     a[:, 1] .= lg.(v0)
-    for t in 1:n, j in 1:K
-        a[j, t + 1] = _hmm_logsumexp([a[i, t] + lg(P(t, i, j)) for i in 1:K]) + em(j, t)
+    w, z = zeros(V, K), zeros(V, K)
+    for t in 1:n
+        step!(t)
+        for j in 1:K
+            z .= view(a, :, t) .+ view(lP, :, j)
+            a[j, t + 1] = _hmm_logsumexp(z) + em(j, t)
+        end
     end
     ll = _hmm_logsumexp(a[:, n + 1])
     vbar, Ebar = zeros(V, K), zeros(V, K, n)
     (add! === nothing || !isfinite(ll)) && return (ll, vbar, Ebar)
     b = zeros(V, K)
     for t in n:-1:1
-        w = [b[j] + em(j, t) for j in 1:K]
+        step!(t)
         for j in 1:K
+            w[j] = b[j] + em(j, t)
             Ebar[j, t] = exp(a[j, t + 1] + b[j] - ll)   # P(state j in row t | data)
             for i in 1:K
                 add!(t, i, j, ex(a[i, t] + w[j] - ll))
             end
         end
-        b = [_hmm_logsumexp([lg(P(t, i, j)) + w[j] for j in 1:K]) for i in 1:K]
+        for i in 1:K
+            z .= view(lP, i, :) .+ w
+            b[i] = _hmm_logsumexp(z)
+        end
     end
     vbar .= ex.(b .- ll)
     return (ll, vbar, Ebar)

@@ -738,12 +738,13 @@ The change-of-variables correction is
 which accounts for the RE prior density, the Jacobian of the mapping, and
 the division by the N(0,I) quadrature measure.
 
-It is zero only when b* and S S' equal the prior mean and covariance.
+It is zero only when b* and S S' equal the prior mean and covariance. Outside a fit **S** is
+shortened where it is more than two prior SDs wide (`bounded` in `build_centered_re_measure`).
 """
 struct CenteredREMeasure{T <: Number, LT <: LowerTriangular{T, Matrix{T}}, F} <:
     AbstractREMeasure
     b_star::Vector{T}    # EBE mode (free RE space)
-    S::LT           # chol((-H)^{-1}).L, so S*S' = posterior covariance
+    S::LT           # chol((-H)^{-1}).L, so S*S' = posterior covariance (unless shortened)
     log_det_S::T            # log|det(S)|
     re_prior_logf::F            # closure: b -> Σ_levels log p(b_level | θ)
     n_b::Int

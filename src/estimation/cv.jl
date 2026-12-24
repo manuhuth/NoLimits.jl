@@ -1090,6 +1090,9 @@ unseen — at the deterministic plug-in η computed from that individual's covar
 with the strategies resolved by the training fit; `seen_re_mode`/`unseen_re_mode`
 do not apply and must be left at their defaults.
 
+A warning names the folds whose training fit did not converge (`converged` in
+[`CVFoldResult`](@ref)). Their scores are included.
+
 Returns a [`CVResult`](@ref).
 """
 function fit_cv(
@@ -1155,7 +1158,7 @@ function fit_cv(
 
     unconverged = [fr.fold for fr in fold_results if fr.converged === false]
     isempty(unconverged) ||
-        @warn "fit_cv: the training fit did not converge in $(length(unconverged)) of $(n_folds) folds ($(join(unconverged, ", "))); their scores are included and are not those of the maximum-likelihood fit."
+        @warn "fit_cv: the training fit did not converge in $(length(unconverged)) of $(n_folds) folds ($(join(unconverged, ", "))); their scores are included, although these parameters are not the optimum."
 
     # A fold that scored nothing has no score columns.
     scored_dfs = [fr.obs_scores for fr in fold_results if nrow(fr.obs_scores) > 0]

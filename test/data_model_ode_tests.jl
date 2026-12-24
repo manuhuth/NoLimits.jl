@@ -890,6 +890,8 @@ end
     dm = DataModel(set_solver_config(model; alg = Tsit5()), df; primary_id = :ID, time_col = :t)
     θ = NoLimits.get_θ0_untransformed(dm.model.fixed.fixed)
     @test NoLimits.conditional_loglikelihood(dm, 1, θ, ComponentArray()) ≈ sum(logpdf.(Normal.(mean_y, 0.3), df.y)) rtol = 1.0e-4
+    # its values are packed like other numbers, so the dual numbers of a solve stay compressed
+    @test NoLimits._slot_dual_free(NoLimits._flat_slot(ComponentArray(WT = 84.0, AGE = 40.0), 1))
 end
 
 @testset "a solve does not write to the interpolants of the DataModel" begin

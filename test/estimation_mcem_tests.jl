@@ -1631,9 +1631,12 @@ end
     stats = NoLimits.saem_sufficient_statistics(dm, θ, draws)
     upd, _ = NoLimits.saem_closed_form_mstep(dm, stats, nothing, θ, 1.0; constants = (; m = 0.0))
     η = reduce(vcat, [vec(NoLimits.get_draws(d)) for d in draws])
-    @test upd.μ > 1.0                     # the fit keeps the bound 1 instead
+    @test mean(η) > 1.0 && upd.μ == 1.0   # the mean stays at its bound
     @test upd.ω ≈ sqrt(mean(abs2, η .- 1.0)) rtol = 1.0e-8
     @test upd.τ ≈ sqrt(mean(abs2, log.(df.z))) rtol = 1.0e-8
+    # a constant outside the bounds is used as given, as the warning says
+    res = fit_model(dm, NoLimits.SAEM(; maxiters = 3, sa_burnin_iters = 1, progress = false); constants = (; μ = 2.0), rng = Xoshiro(1))
+    @test NoLimits.get_params(res; scale = :untransformed).μ == 2.0
 
     # only the spread in closed form: it is taken about the model's mean, not that of the draws
     config(dm; kw...) = NoLimits._saem_resolve_closed_form_config(dm, NoLimits.SAEM(; kw...).saem)
@@ -1648,6 +1651,8 @@ end
             Ω2 = RealPSDMatrix([1.0 0.3; 0.3 1.0]; scale = :cholesky)
             μ3 = RealVector([0.5, 0.0]; upper = [1.0, Inf])
             ω3 = RealVector([1.0, 1.0]; scale = [:log, :log])
+            μ4 = RealVector([0.5, 1.0]; scale = [:log, :log])
+            Ω4 = RealPSDMatrix([1.0 0.3; 0.3 1.0]; scale = :cholesky)
             σ = RealNumber(0.5, scale = :log)
         end
         @covariates begin
@@ -1657,11 +1662,13 @@ end
             η1 = RandomEffect(MvNormal(μ1, Ω1); column = :ID)
             η2 = RandomEffect(MvNormal(μ2, Ω2); column = :ID)
             η3 = RandomEffect(MvNormal(μ3, Diagonal(ω3)); column = :ID)
+            η4 = RandomEffect(MvNormal(μ4, Ω4); column = :ID)
         end
         @formulas begin
-            y ~ Normal(sum(η1 .+ η2 .+ η3) * t, σ)
+            y ~ Normal(sum(η1 .+ η2 .+ η3 .+ η4) * t, σ)
         end
     end
     cfg = config(DataModel(vector_means, df; primary_id = :ID, time_col = :t))
-    @test keys(cfg.re_mean_params) == keys(cfg.re_cov_params) == (:η2, :η3)
+    # the log scale's own lower bound of μ4 does not count
+    @test keys(cfg.re_mean_params) == keys(cfg.re_cov_params) == (:η2, :η3, :η4)
 end
