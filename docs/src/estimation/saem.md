@@ -297,6 +297,19 @@ When ω is so small that the draws carry almost no information about α, for exa
 
 The step needs the derivative of the outcome log-likelihood with respect to η (ForwardDiff); when the model does not support that, SAEM warns and continues without the step.
 
+### Location Step of the Random Effects
+
+While the SD ω of a random effect is small, its draws stay close to the mean μ they were drawn with. The usual update of μ, the mean of the draws, then moves μ only slowly, and ω cannot approach its estimate as long as μ is far off, so that a fit can end far from the maximum of the likelihood. The numeric M-step therefore also moves μ together with the draws, `η → η + δ` (parameter expansion, as in the scale step), jointly with the fixed effects of the outcome model. This leaves the prior density of `η - μ` unchanged, so δ is chosen from the outcome log-likelihood, minus a `penalty` at the new μ. If the outcome log-likelihood is differentiable in η, the expected step is zero at a stationary point of the usual updates, so the step changes the iteration path, not the estimand.
+
+The step follows the usual update of μ, closed-form or numeric, and runs only while the step size γ is 1, which with the default schedule are the first `t0` iterations after the burn-in. It brings the iterates close to the maximum; the later iterations do without it. This matters when the outcome log-likelihood jumps in η, for example with a random lag time before a bolus dose. The derivative then misses the jumps and the step can move μ in a wrong direction, which the later iterations correct.
+
+It applies to scalar and vector fixed effects that occur only in the location of `Normal`, `LogNormal`, `MvNormal` or `MvLogNormal` random effects, for example μ in `Normal(μ, ω)` and μ and β in `Normal(μ + β * x, ω)` with a covariate `x`. For the log-normal families the draws move on the log scale. A model with only closed-form updates therefore also runs the M-step `optimizer` in these iterations. There is no location step
+
+- for a random effect in `anneal_to_fixed` (see the scale step), with levels pinned by `constants_re`, or whose location contains a parameter with finite bounds (the limits of a `:log` or `:logit` scale do not count),
+- with an `extra_objective`, custom `suffstats`, `likelihood_weights`, `builtin_mean = :glm` or `mstep_sa_on_params = false`,
+- with an `optimizer` that is not a gradient-based method of Optim.jl,
+- when the outcome log-likelihood cannot be differentiated with respect to η.
+
 ### E-step Retry Inputs
 
 When `mstep_sa_on_params=true`, batches that produce a non-finite objective after an E-step update are automatically re-sampled before the M-step. This makes the mode safe to use with any sampler, including Turing-based samplers (`MH()`, `NUTS`) that can occasionally draw from low-density regions early in training.
@@ -488,6 +501,8 @@ When `suffstats` is provided, `builtin_mean=:glm` is skipped by design to avoid 
 ### Final EB Mode Inputs
 
 After convergence, SAEM computes empirical Bayes modal estimates of the random effects for use by downstream accessors and diagnostics, configured through the `ebe_*` keywords. When `ebe_rescue_on_high_grad=true` (default `false`), a rescue strategy governed by the `ebe_rescue_*` keywords is activated if the final EB gradient norm remains above threshold. See the [`SAEM`](@ref) API entry for the full keyword list and defaults.
+
+SAEM warns when the shrinkage of a scalar random effect at these modes is above 90 % (see [`compute_shrinkage`](@ref)), except for effects in `anneal_to_fixed`. The data then do not support this random effect, typically because its SD is estimated at about zero, and it could be dropped from the model. The estimates are not changed.
 
 ### Bound Inputs
 

@@ -28,6 +28,25 @@
   large. A fit that still depends on the draws is reported as not converged. `get_params` is
   the fixed effects at the mean of `q(z)`, `get_objective` the negative bound, and
   `sample_posterior` and `compute_uq` use draws from `q(z)`.
+- `SAEM` moves the mean of a random effect together with its draws in the numeric M-step while the
+  step size is 1 (location step, parameter expansion as in the scale step). It applies to fixed
+  effects without finite bounds that occur only in the location of normal and log-normal random
+  effects, scalar and multivariate, for example `μ` in `Normal(μ, ω)`. Before, the mean moved only
+  as fast as its draws, and with a small SD a fit could end far from the maximum. In 81 benchmark
+  problems with 3 seeds each, the fits that end more than 20 units of -2 log-likelihood above the
+  best known fit fall from 18 to 3 of 243, those above 5 units from 28 to 10. A fit takes 11 %
+  longer in the median and at most twice as long. Models with only closed-form updates now also
+  run the M-step `optimizer` in these iterations. Seeded SAEM results change.
+- `SAEM` warns after the fit when the data do not support a scalar random effect (shrinkage above
+  90 %), for example because its SD is estimated at about zero. Estimates are unchanged.
+- New method `BayesVEM`: full variational Bayes for models with random effects (#734). It
+  adds a Gaussian variational distribution of the free fixed effects on their transformed
+  scale to `VEM` and maximizes the lower bound of `log p(y)` with the priors and the
+  Jacobian of the transform. `get_params` is the fixed effects at the mean of that
+  distribution, `get_objective` the negative bound, and `sample_posterior` and
+  `compute_uq` use draws from it. The expectation over it uses fixed draws whitened to zero
+  mean and identity sample covariance. Variances of the fixed effects are typically too small
+  under this factorization. `VEM` results are unchanged.
 - New methods `SAEMMAP` and `MCEMMAP` (#733): prior-aware SAEM and MCEM that estimate the mode
   of the marginal posterior `log p(y | θ) + log p(θ)` with the fixed-effect priors of
   `@fixedEffects`. They take the keyword arguments of `SAEM`/`MCEM` and require a prior on at

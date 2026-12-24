@@ -355,7 +355,7 @@ _mstep_value_cache_on(adtype) =
 # active parameters in captured memory. OptimizationBase passes the objective to Enzyme as
 # `Const`, which drops derivatives through such stores: zero gradient, and LBFGS stayed at
 # the start values without an error (#527, #715).
-struct _SAEMQ1Objective{FZ, IT, TC, AX, D, CC, LC, BC, SS, QC, AS, SE, QF, ST, P, X, OC}
+struct _SAEMQ1Objective{FZ, IT, TC, AX, D, CC, LC, BC, SS, QC, AS, SE, QF, ST, P, X, OC, LS}
     θt_from_z::FZ
     inv_transform::IT
     θ_const_t::TC
@@ -379,6 +379,7 @@ struct _SAEMQ1Objective{FZ, IT, TC, AX, D, CC, LC, BC, SS, QC, AS, SE, QF, ST, P
     curv::_SAEMMStepCurvature
     obj_cache::OC
     cache_on::Bool
+    locs::LS           # `nothing` without a location step
 end
 
 function _saem_q1_θu(o::_SAEMQ1Objective, θt_free_loc)
@@ -410,8 +411,10 @@ function (o::_SAEMQ1Objective)(z, p)
     Q = if o.q_from_stats !== nothing
         o.q_from_stats(o.s, θu, dm)
     elseif o.sa_on_params
-        _saem_Q_current(
-            dm, o.batch_infos, θq, o.const_cache, o.ll_cache, o.b_chains, o.n_chains;
+        loc = _saem_locations(o.locs, dm, θu, o.ll_cache)
+        b_chains = _saem_moved_draws(o.locs, loc, o.b_chains)
+        _saem_move_logjac(o.locs, loc, dm, o.batch_infos) + _saem_Q_current(
+            dm, o.batch_infos, θq, o.const_cache, o.ll_cache, b_chains, o.n_chains;
             serialization = o.serialization, anneal_sds = o.anneal_sds, stab = tab
         )
     else
@@ -3316,7 +3319,7 @@ function _saem_scale_probe(sc, dm, dm_s, batch_infos, θu, b_chains, const_cache
         sc.offset === nothing || _saem_scale_offset(sc, θu)
     catch err
         err isa InterruptException && rethrow()
-        @warn "SAEM: the outcome log-likelihood (or the penalty and extra_objective) cannot be differentiated in the random effects; the scale step of the random effects is off." exception = err
+        @warn "SAEM: the outcome log-likelihood (or the penalty and extra_objective) cannot be differentiated in the random effects; the scale and location steps of the random effects are off." exception = err
         return nothing
     end
     return sc
@@ -3495,6 +3498,178 @@ function _saem_scale_rescue(
         return s
     end
     return 10.0^((argmax([total(10.0^(e / 4)) for e in 0:12]) - 1) / 4)
+end
+
+# ---------------------------------------------------------------------------
+# Location step of the random effects
+#
+# While ω is small the draws of η stay near the mean μ they were drawn with, so the M-step
+# μ = E[η] hardly moves, and ω stays wrong as long as μ is: a fit can stop far from the maximum.
+# As in parameter-expanded EM (Liu, Rubin & Wu, 1998) the numeric M-step therefore also moves μ
+# by δ together with the draws, η -> η + δ. This leaves the prior of η - μ unchanged, so only
+# log p(y | η + δ) decides on δ, jointly with the fixed effects of the outcomes. For a
+# differentiable likelihood E[∂ log p(y | η) / ∂η] = E[η - μ] / ω² (integration by parts), so the
+# expected step is zero at an EM fixed point.
+# ---------------------------------------------------------------------------
+
+# `names`: free parameters that occur only in the locations of the random effects `res`. Entry j
+# of a batch is component ic[j] of res[it[j]], at the level carried by individual reps[j]; loc0[j]
+# is its location before the step. `shared`: the RE distributions use fixed effects only, so all
+# levels have the same location.
+struct _SAEMLocationStep{W}
+    names::Vector{Symbol}
+    res::Vector{Symbol}
+    shared::Bool
+    work::Vector{W}
+end
+
+# `nothing` when no parameter qualifies. `skip`: random effects whose draws must not be moved.
+function _saem_location_init(dm::DataModel, batch_infos, family::NamedTuple, free_names, lb, ub, skip)
+    model = get_model(dm)
+    fe, re_model = get_fixed(model), get_random(model)
+    exprs, re_names = get_re_dist_exprs(re_model), get_re_names(re_model)
+    lower, upper = get_bounds_transformed(fe)
+    n_in(ex, s) = _cs_count_sym(ex, s)
+    unbounded(s) = all(isinf, getproperty(lower, s)) && all(isinf, getproperty(upper, s)) &&
+        !_em_user_bound_finite(lb, s) && !_em_user_bound_finite(ub, s)
+    # A bounded mean is clamped by its closed-form update. This is not the maximizer when it shares
+    # a covariance with other means, and the step would then change their estimates.
+    function movable(re)
+        getfield(family, re) in (:normal, :lognormal, :mvnormal, :mvlognormal) && !(re in skip) || return false
+        args = getproperty(exprs, re).args
+        return length(args) == 3 && all(s -> n_in(args[2], s) == 0 || unbounded(s), free_names)   # name(location, scale)
+    end
+    names = filter(_partition_q1_q2_names(model, collect(Symbol, free_names)).q2) do s
+        getfield(get_params(fe), s) isa Union{RealNumber, RealVector} && all(re_names) do re
+            ex = getproperty(exprs, re)
+            n_in(ex, s) == 0 || (movable(re) && n_in(ex, s) == n_in(ex.args[2], s))
+        end
+    end
+    isempty(names) && return nothing
+    res = filter(re -> any(s -> n_in(getproperty(exprs, re), s) > 0, names), collect(Symbol, re_names))
+    work = map(batch_infos) do info
+        ix, it, ic, islog, reps = Int[], Int[], Int[], Bool[], Int[]
+        for (k, re) in enumerate(res)
+            rei = get_re_info(info)[findfirst(==(re), re_names)]
+            for (li, r) in enumerate(get_ranges(rei)), (c, i) in enumerate(r)
+                push!(ix, i)
+                push!(it, k)
+                push!(ic, c)
+                push!(islog, getfield(family, re) in (:lognormal, :mvlognormal))
+                push!(reps, get_reps(rei)[li])
+            end
+        end
+        (; ix, it, ic, islog, reps, loc0 = zeros(length(ix)))
+    end
+    fixed, re_syms = get_names(fe), get_re_syms(re_model)
+    return _SAEMLocationStep(names, res, all(re -> all(in(fixed), getfield(re_syms, re)), res), work)
+end
+
+# The scale step has probed the derivatives in the entries it moves.
+function _saem_location_probe(ls, sc, dm_s, batch_infos, θu, b_current, const_cache, ll_cache)
+    ls === nothing && return nothing
+    sc !== nothing && all(issubset(w.ix, v.ix) for (w, v) in zip(ls.work, sc.work)) && return ls
+    bi = findfirst(w -> !isempty(w.ix), ls.work)
+    cache = ll_cache isa Vector ? ll_cache[1] : ll_cache
+    try
+        ForwardDiff.derivative(0.0) do δ
+            b = b_current[bi] .+ zero(δ)
+            b[ls.work[bi].ix] .+= δ
+            _mcem_obs_logf_batch(dm_s, batch_infos[bi], θu, b, const_cache, cache)
+        end
+    catch err
+        err isa InterruptException && rethrow()
+        @warn "SAEM: the outcome log-likelihood cannot be differentiated in the random effects; the location step of the random effects is off." exception = err
+        return nothing
+    end
+    return ls
+end
+
+# What `_saem_locations` keeps of the distributions: Enzyme cannot carry one with a full covariance
+# through its loop.
+_saem_move_location(d) = nothing
+_saem_move_location(d::Union{Normal, LogNormal, MvNormal, Distributions.MvLogNormal}) = _saem_re_location(d)
+
+# Prior location of every entry of the location step at θu, per batch (log scale for the
+# log-normal families).
+_saem_locations(::Nothing, dm, θu, ll_cache) = nothing
+function _saem_locations(ls::_SAEMLocationStep, dm::DataModel, θu, ll_cache)
+    T = eltype(θu)
+    cache = ll_cache isa Vector ? ll_cache[1] : ll_cache
+    θ_re = _symmetrize_psd_params(θu, get_fixed(get_model(dm)))
+    builder = create_random_effect_distribution(get_random(get_model(dm)))
+    locs(rep) = map(_saem_move_location, builder(θ_re, get_const_cov(get_individuals(dm)[rep]), cache.model_funs, cache.helpers))
+    last_rep = 1
+    l = locs(last_rep)
+    out = Vector{T}[]
+    for w in ls.work
+        loc = Vector{T}(undef, length(w.ix))
+        for j in eachindex(loc)
+            if !ls.shared && w.reps[j] != last_rep
+                last_rep = w.reps[j]
+                l = locs(last_rep)
+            end
+            loc[j] = _re_static_lp(getindex, l, ls.res[w.it[j]], w.ic[j], T)
+        end
+        push!(out, loc)
+    end
+    return out
+end
+
+_saem_shifted(x, δ, islog::Bool) = islog ? x * exp(δ) : x + δ
+
+# Log Jacobian of the move to the locations `loc` for the log-normal families, which keeps their
+# prior term constant. Not returned with the draws: Enzyme rejects a tuple of an array and a number.
+_saem_move_logjac(::Nothing, loc, dm, batch_infos) = false
+_saem_move_logjac(ls::_SAEMLocationStep, loc, dm, batch_infos) = sum(enumerate(ls.work)) do (bi, w)
+    _batch_weight(dm, get_inds(batch_infos[bi])) * sum((loc[bi] .- w.loc0)[w.islog]; init = zero(eltype(loc[bi])))
+end
+
+# The draws moved to the locations `loc`.
+_saem_moved_draws(::Nothing, loc, b_chains) = b_chains
+function _saem_moved_draws(ls::_SAEMLocationStep, loc::Vector{Vector{T}}, b_chains) where {T}
+    moved = Vector{Vector{T}}[]
+    for (bi, w) in enumerate(ls.work)
+        chains = Vector{T}[]
+        for b in b_chains[bi]
+            x = Vector{T}(b)
+            for (j, i) in enumerate(w.ix)
+                x[i] = _saem_shifted(x[i], loc[bi][j] - w.loc0[j], w.islog[j])
+            end
+            push!(chains, x)
+        end
+        push!(moved, chains)
+    end
+    return moved
+end
+
+# After the M-step: move every stored and chain value to the locations at θu, and the smoothed
+# closed-form statistics of the random effects (`nothing` without them) with them. Returns these
+# and the log Jacobian of the move.
+function _saem_move_draws!(
+        ls::_SAEMLocationStep, θu, stats, dm::DataModel, batch_infos, b_current, b_chains,
+        last_chain_params, sample_store, ll_cache, re_names
+    )
+    loc = _saem_locations(ls, dm, θu, ll_cache)
+    jac = _saem_move_logjac(ls, loc, dm, batch_infos)
+    for (bi, w) in enumerate(ls.work)
+        _saem_map_b!(
+            (x, j) -> _saem_shifted(x, loc[bi][j] - w.loc0[j], w.islog[j]), w.ix, bi, batch_infos[bi],
+            b_current, b_chains, last_chain_params, sample_store, re_names
+        )
+    end
+    stats === nothing && return stats, jac
+    for (k, re) in enumerate(ls.res)
+        haskey(stats.re, re) && !getfield(stats.re, re).known_mean || continue
+        # a mean with its own closed-form update moves by the same δ at all levels
+        st = getfield(stats.re, re)
+        bi = findfirst(w -> k in w.it, ls.work)
+        js = findall(==(k), ls.work[bi].it)[1:length(st.mean)]
+        δ = loc[bi][js] .- ls.work[bi].loc0[js]
+        st = merge(st, (; mean = st.mean .+ δ, second = st.second .+ δ * st.mean' .+ st.mean * δ' .+ δ * δ'))
+        stats = merge(stats, (; re = merge(stats.re, NamedTuple{(re,)}((st,)))))
+    end
+    return stats, jac
 end
 
 # ---------------------------------------------------------------------------
@@ -5937,7 +6112,7 @@ function _saem_log_closed_form_plan(
     q1_numeric = [n for n in numeric_params if n ∉ q2_set]
     q2_numeric = [n for n in numeric_params if n ∈ q2_set]
     if isempty(numeric_params)
-        @info "$(label): all parameters handled by closed-form M-step; numeric optimizer inactive."
+        @info "$(label): all parameters handled by closed-form M-step."
     else
         groups = String[]
         !isempty(q1_numeric) && push!(groups, string(q1_numeric))
@@ -6691,6 +6866,23 @@ function _fit_model(
     scale_st = _saem_scale_probe(
         scale_st, dm, dm_s, batch_infos, θ0_u, [[copy(b)] for b in b_current], const_cache, ll_cache
     )
+    # The location step joins the numeric M-step on the current draws. Without the user's own
+    # statistics or objective, which it could not move, and without `likelihood_weights`, which the
+    # draws do not see. An annealed mean moves in the scale step. Optimizers that need a box
+    # would need bounds for the means.
+    loc_st = method.saem.suffstats === nothing && method.saem.mstep_sa_on_params &&
+        method.saem.builtin_mean === :none && extra_objective === nothing &&
+        get_likelihood_weights(dm) === nothing && (isempty(scale_terms) || scale_st !== nothing) &&
+        method.optimizer isa Union{OptimizationOptimJL.Optim.FirstOrderOptimizer, OptimizationOptimJL.Optim.SecondOrderOptimizer} ?
+        _saem_location_init(
+            dm, batch_infos, re_family_map, louis_names, user_lb, user_ub,
+            [re for re in re_names if haskey(anneal_initial_sds, re) || !isempty(get(fixed_maps, re, ()))]
+        ) : nothing
+    loc_st = _saem_location_probe(
+        loc_st, scale_st, dm_s, batch_infos, θ0_u, b_current, const_cache, ll_cache
+    )
+    loc_st === nothing ||
+        @info "SAEM: $(loc_st.names) also move together with the draws of $(loc_st.res) in the numeric M-step while the step size is 1 (location step)."
     spread_level = score_st === nothing ? 0 :
         _saem_spread_level(dm, θ0_u, louis_names, scale_st, keys(anneal_initial_sds))
     # Without the scale step a spread moves slowly, and the terminal phase is too short.
@@ -7098,6 +7290,26 @@ function _fit_model(
                 end
             end
 
+            # Only while γ = 1: a likelihood that jumps in a random effect gives the step a wrong
+            # direction, and the later iterations correct this. A mean clamped to 0 on a log scale
+            # has no finite coordinate to start from.
+            loc_value(n) = getproperty(n in keys(iter_constants) ? θ_const_t : θt_full_curr, n)
+            loc_now = loc_st === nothing || γ < 1 || !all(n -> all(isfinite, loc_value(n)), loc_st.names) ? nothing : loc_st
+            if loc_now !== nothing
+                names = union(free_names_iter, loc_now.names)
+                θt_free = ComponentArray(NamedTuple{Tuple(names)}(Tuple(loc_value(n) for n in names)))
+                axs_free = getaxes(θt_free)
+                free_names_iter = collect(Symbol, keys(θt_free))
+                base_free_names = free_names_iter
+                θt_ref = copy(θ_const_t)
+                for name in base_free_names
+                    setproperty!(θt_ref, name, getproperty(θt_free, name))
+                end
+                for (w, loc) in zip(loc_now.work, _saem_locations(loc_now, dm, inv_transform(θt_ref), ll_cache))
+                    copyto!(w.loc0, loc)
+                end
+            end
+
             anneal_was_active = false
             all_fixed_by_builtin = isempty(free_names_iter)
             if all_fixed_by_builtin
@@ -7129,7 +7341,7 @@ function _fit_model(
                     anneal_sds, mstep_serialization,
                     method.saem.suffstats !== nothing ? method.saem.q_from_stats : nothing,
                     s, method.saem.mstep_sa_on_params, penalty, fit_extra, mstep_curv,
-                    obj_cache, cache_on
+                    obj_cache, cache_on, loc_now
                 )
 
                 optf = _saem_mstep_optf(
@@ -7177,7 +7389,8 @@ function _fit_model(
                         θt_free = ComponentArray(θt_free_vec, axs_free)
                     end
                 else
-                    numeric_mstep_used = true
+                    # the location step moves a parameter further, but is not its only update
+                    numeric_mstep_used |= loc_now === nothing || !issubset(free_names_iter, loc_now.names)
                     θt_free_before = method.saem.mstep_sa_on_params ? collect(θt_free) : nothing
                     _saem_mstep_curv_reset!(mstep_curv, free_names_iter)
                     mstep_opt = use_bounds ? method.optimizer :
@@ -7220,11 +7433,18 @@ function _fit_model(
                     setproperty!(θt_full, name, getproperty(θt_free, name))
                 end
                 θu_new = inv_transform(θt_full)
+                loc_jac = 0.0
+                loc_now === nothing || (
+                    (builtin_stats_state, loc_jac) = _saem_move_draws!(
+                        loc_now, θu_new, builtin_stats_state, dm, batch_infos, b_current, b_chains,
+                        last_chain_params, sample_store, ll_cache, re_names
+                    )
+                )
                 if method.saem.suffstats !== nothing && method.saem.q_from_stats !== nothing
                     Q_new = method.saem.q_from_stats(s, θu_new, dm)
                 elseif obj_at_new !== nothing
                     extra_new = fit_extra === nothing ? 0.0 : fit_extra(θu_new)
-                    Q_new = -(obj_at_new - _penalty_value(θu_new, penalty) - extra_new)
+                    Q_new = -(obj_at_new - _penalty_value(θu_new, penalty) - extra_new) - loc_jac
                     isfinite(Q_new) || (
                         Q_new = _saem_Q(
                             dm, batch_infos, θu_new, const_cache, ll_cache, sample_store;
@@ -7645,11 +7865,27 @@ function _fit_model(
             mcmc_candidates_by_batch = last_b_candidates
         )[1] : nothing
     result = SAEMResult(nothing, Q_prev, length(diag.Q_hist), nothing, notes, eb_modes)
-    return FitResult(
+    res = FitResult(
         method, result, summary, diagnostics,
         store_data_model ? dm : nothing, args,
         _with_data_fingerprint(merge(fit_kwargs, (; fit_bounds = fit_bounds)), dm, store_data_model)
     )
+    eb_modes === nothing || _saem_warn_unsupported_re(res, dm, method.saem.anneal_to_fixed)
+    return res
+end
+
+# The SD itself is no criterion: SAEM approaches an estimate of zero slowly and stops at a small
+# positive value, and what counts as small depends on the scale of the random effect.
+const _SAEM_UNSUPPORTED_SHRINKAGE = 0.9
+
+function _saem_warn_unsupported_re(res::FitResult, dm::DataModel, annealed)
+    # compute_shrinkage warns about each random effect it skips (multivariate, no analytic SD)
+    shrinkage = with_logger(() -> compute_shrinkage(res; dm), NullLogger())
+    for (re, s) in Base.pairs(shrinkage)
+        (re in annealed || !(s.shrinkage > _SAEM_UNSUPPORTED_SHRINKAGE)) && continue
+        @warn "SAEM: the data do not support the random effect $re: all its modes sit near the population mean (shrinkage $(round(100 * s.shrinkage; digits = 1)) %). It could be dropped from the model."
+    end
+    return nothing
 end
 
 function _with_eb_modes(result::SAEMResult, eb_modes)

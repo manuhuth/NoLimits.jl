@@ -314,6 +314,29 @@ end
     @test auto_cfg.resid_var_param == (; y_ln = (; μ = :μy, σ = :σy), y_exp = :θy)
     @test fx_weighted_stats_agree(dm; re = (:η_ln, :η_exp), outcome = (:y_ln, :y_exp))   # importance-weighted draws (#591)
 
+    # Location step: only μη qualifies (θη is no location). Moving it with the draws keeps the
+    # random-effects density, up to the log Jacobian of the log-normal family.
+    fe = NoLimits.get_fixed(model)
+    _, infos, cc = NoLimits._build_re_batch_infos(dm, NamedTuple())
+    ls = NoLimits._saem_location_init(
+        dm, infos, NoLimits._saem_re_family_map(dm), NoLimits.get_names(fe), nothing, nothing, ()
+    )
+    @test ls.names == [:μη] && ls.res == [:η_ln]
+    @test NoLimits._saem_location_init(
+        dm, infos, NoLimits._saem_re_family_map(dm), NoLimits.get_names(fe), (; μη = 0.0), nothing, ()
+    ) === nothing   # a bounded mean
+    llc = NoLimits.build_ll_cache(dm)
+    θa = NoLimits.get_θ0_untransformed(fe)
+    θb = copy(θa)
+    θb.μη += 0.7
+    foreach((w, l) -> copyto!(w.loc0, l), ls.work, NoLimits._saem_locations(ls, dm, θa, llc))
+    draws = [[exp.(0.1 .* (1:NoLimits.get_n_b(info)))] for info in infos]
+    loc = NoLimits._saem_locations(ls, dm, θb, llc)
+    moved, jac = NoLimits._saem_moved_draws(ls, loc, draws), NoLimits._saem_move_logjac(ls, loc, dm, infos)
+    Q2(θ, b) = NoLimits._saem_Q2_current(dm, infos, θ, cc, llc, b, 1)
+    @test Q2(θb, moved) + jac ≈ Q2(θa, draws) rtol = 1.0e-12
+    @test !isapprox(Q2(θb, draws), Q2(θa, draws); rtol = 1.0e-3)
+
     res = fit_model(
         dm,
         NoLimits.SAEM(;
