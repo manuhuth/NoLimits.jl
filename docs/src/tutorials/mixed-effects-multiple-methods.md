@@ -340,7 +340,7 @@ objectives
 ```
 
 ```text
-(laplace = 140.19090573807753, mcem = -157.18969217858782, saem = -157.14664482951272)
+(laplace = 140.19090573807753, mcem = -157.18969217858785, saem = -156.74400189228513)
 ```
 
 The values differ by construction:
@@ -368,11 +368,11 @@ ParameterComparison
 ===================================================
   parameter   Laplace      MCEM      SAEM      MCMC
 ---------------------------------------------------
-  phi1        31.2235   31.2325   31.2165   31.2078
-  log_vmax     5.0347    5.0390    5.0336    5.0319
-  phi3       639.7143  640.6619  639.4051  639.4406
-  omega        0.1669    0.1649    0.1679    0.1788
-  sigma        0.1126    0.1124    0.1129    0.1185
+  phi1        31.2235   31.2325   31.2140   31.1836
+  log_vmax     5.0347    5.0390    5.0333    5.0340
+  phi3       639.7143  640.6619  639.3066  638.9600
+  omega        0.1669    0.1649    0.1678    0.1795
+  sigma        0.1126    0.1124    0.1130    0.1183
 ```
 
 The agreement is striking: all four recover the same initial size (`phi1 ≈ 31`), log-asymptote (`log_vmax ≈ 5.04`, i.e. ~155), midpoint (`phi3 ≈ 640`), and variability (`omega ≈ 0.17`, `sigma ≈ 0.11`), with differences well within Monte Carlo noise. When estimates line up this cleanly, the conclusions are not an artifact of the algorithm.
@@ -628,7 +628,7 @@ Parameter uncertainty summary
   -----------------------------------------------------------------
   phi1            31.2235        1.6624       27.9653       34.4817
   log_vmax         5.0347        0.0789        4.8801        5.1894
-  phi3           639.7143       15.1726      609.9766      669.4520
+  phi3           639.7143       15.1725      609.9766      669.4519
   omega            0.1669        0.0631        0.0848        0.3284
   sigma            0.1126        0.0147        0.0875        0.1451
 
@@ -636,7 +636,7 @@ Outcome data coverage
   outcome             n_obs   n_missing          unit
   ---------------------------------------------------
   circumference          35           0           row
-  TOTAL                  35           0              
+  TOTAL                  35           0
 
 Empirical Bayes random effects summary (across RE levels)
   random effect       n          mean            sd           q25        median           q75

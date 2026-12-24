@@ -137,7 +137,7 @@ NoLimits.get_params(res; scale = :untransformed)
 ```
 
 ```text
-ComponentVector{Float64}(ktr = 1.7122369792936605, ke = 0.21795265955312332, V = 9.453464465229724, ω = 0.3205182082997142, σ = 0.2534812804874075)
+ComponentVector{Float64}(ktr = 1.712242753934466, ke = 0.21795428674945475, V = 9.453410561457034, ω = 0.3204758644383437, σ = 0.2534849122673719)
 ```
 
 ```julia
@@ -264,7 +264,7 @@ res_nn = fit_model(dm_nn, NoLimits.Laplace(; optim_kwargs = (maxiters = 300,)); 
 ```
 
 ```text
-(objective = 21.184553554846225,)
+(objective = 23.115226169240565,)
 ```
 
 ```julia

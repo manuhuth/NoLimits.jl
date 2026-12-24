@@ -127,10 +127,10 @@ t_fit = @elapsed res = fit_model(dm, NoLimits.VEM(; adtype = adtype); rng = Xosh
 ```
 
 ```text
-(seconds = 188.0, iterations = 1000, converged = false)
+(seconds = 188.0, iterations = 934, converged = true)
 ```
 
-The time includes compilation (see Practical Notes). The optimiser stopped at the default limit of 1000 L-BFGS iterations. The population parameters against the values used in the simulation:
+The time includes compilation (see Practical Notes). The optimiser converged after 934 L-BFGS iterations; the default limit is 1000. The population parameters against the values used in the simulation:
 
 ```julia
 θ̂ = get_params(res; scale = :untransformed)
@@ -146,9 +146,9 @@ DataFrame(
  Row │ parameter  truth    estimate
      │ String     Float64  Float64
 ─────┼──────────────────────────────
-   1 │ A             10.0    10.007
-   2 │ ω              0.1     0.102
-   3 │ σ              0.3     0.298
+   1 │ A             10.0    10.008
+   2 │ ω              0.1     0.107
+   3 │ σ              0.3     0.297
 ```
 
 All three population parameters are close to the simulation values.
@@ -176,10 +176,10 @@ rmse(a, b) = sqrt(sum(abs2, a .- b) / length(a))
 ```
 
 ```text
-(rmse_fitted = 0.047, rmse_new = 0.046, cor_new = 0.984)
+(rmse_fitted = 0.038, rmse_new = 0.027, cor_new = 0.994)
 ```
 
-The error on new images is about the same as the error on the fitted subjects and is about half the random-effect standard deviation of 0.1.
+The error on new images is not larger than the error on the fitted subjects, and both are less than half the random-effect standard deviation of 0.1.
 
 ```julia
 fig = Figure(size = (800, 500))
@@ -214,7 +214,7 @@ The following was measured on a laptop (Apple silicon, 4 Julia threads) with Jul
 - **Compile time.** The first fit took 188.0 s and a second, identical fit in the same session 59.7 s, so about 130 s of the first fit is compilation. During compilation Enzyme prints 16 warnings of the form `Enzyme: Cannot deduce type of store`; the fit is not affected.
 - **Memory.** The whole script reached a peak memory footprint of 3.4 GB (maximum resident set size 5.4 GB).
 - **Threads.** The fits used the default `serialization = EnsembleThreads()` with 4 threads; no crash occurred in any run for this tutorial. `VEM` with an Enzyme `adtype` now runs its reverse-mode gradient passes serially whatever `serialization` is, and threads only the value-only evaluations, because threaded reverse passes intermittently crashed Julia 1.12 (see [VEM](../estimation/vem.md)). The timings in these notes were measured before this change, with threaded reverse passes.
-- **Network size.** With 2x2 pooling (196 features, 237 weights) a 3000-iteration fit gave ω = 0.046 and an error of 0.124 on new images, against 0.094 after 1000 iterations: the larger network fits subject-level variation. A `relu` convolution with 7x7 pooling ended at a constant network output (ω = 0.296). For the model above, a longer fit changes the estimates only slightly:
+- **Network size.** With 2x2 pooling (196 features, 237 weights) a 3000-iteration fit gave ω = 0.046 and an error of 0.124 on new images, against 0.094 after 1000 iterations: the larger network fits subject-level variation. A `relu` convolution with 7x7 pooling ended at a constant network output (ω = 0.296). For the model above, a higher iteration limit changes nothing, because the fit converges before the default limit:
 
 ```julia
 res_long = fit_model(dm, NoLimits.VEM(; adtype = adtype,
@@ -228,7 +228,7 @@ mu_new_long = [NNfit(x, θl.ζ)[1] for x in img_new]
 ```
 
 ```text
-(iterations = 3000, converged = false, A = 10.005, ω = 0.088, σ = 0.298, rmse_new = 0.051)
+(iterations = 934, converged = true, A = 10.008, ω = 0.107, σ = 0.297, rmse_new = 0.027)
 ```
 
 ## Where to go next

@@ -410,7 +410,7 @@ p = get_params(res_lap; scale=:untransformed)
 ```
 
 ```text
-(σ = 0.3957735775962215, ω = 0.5430504988004217)
+(σ = 0.39459750888355116, ω = 0.5411583403788643)
 ```
 
 ### The Recovered Effect Function
