@@ -54,7 +54,7 @@ end
 Plot marginal parameter distributions from a `UQResult`, one panel per parameter, each
 with its own x and y range.
 
-For `:chain` and `:mcmc_refit` backends, draws are shown as a KDE or histogram. For the
+For `:chain`, `:importance` and `:mcmc_refit` backends, draws are shown as a KDE or histogram. For the
 `:wald` backend, analytic Gaussian approximations are plotted where the parameter is on
 a transformed scale; otherwise KDE is used. Point estimates and credible/confidence
 intervals are overlaid as vertical lines and shaded regions. The `:profile` backend

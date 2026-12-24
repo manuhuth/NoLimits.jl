@@ -28,6 +28,10 @@
   large. A fit that still depends on the draws is reported as not converged. `get_params` is
   the fixed effects at the mean of `q(z)`, `get_objective` the negative bound, and
   `sample_posterior` and `compute_uq` use draws from `q(z)`.
+- `compute_uq(res; method = :importance)` for `BayesVEM` fits (#734): posterior draws of the
+  fixed effects weighted with their exact posterior density (importance sampling squared), with
+  the log evidence `log p(y)` and its standard error. A warning says when the weights are not
+  reliable (Pareto k-hat of 0.7 or more, or less than 30 % effective draws).
 - `SAEM` moves the mean of a random effect together with its draws in the numeric M-step while the
   step size is 1 (location step, parameter expansion as in the scale step). It applies to fixed
   effects without finite bounds that occur only in the location of normal and log-normal random
@@ -64,14 +68,6 @@
   `KrylovTrustRegion` gets products with that Hessian; before, its curvature held the empirical
   Bayes modes fixed. Its default `optim_kwargs` now include `x_abstol = 1e-8`, without which it
   does not stop after a rejected step.
-- New method `BayesVEM`: full variational Bayes for models with random effects (#734). It
-  adds a Gaussian variational distribution of the free fixed effects on their transformed
-  scale to `VEM` and maximizes the lower bound of `log p(y)` with the priors and the
-  Jacobian of the transform. `get_params` is the fixed effects at the mean of that
-  distribution, `get_objective` the negative bound, and `sample_posterior` and
-  `compute_uq` use draws from it. The expectation over it uses fixed draws whitened to zero
-  mean and identity sample covariance. Variances of the fixed effects are typically too small
-  under this factorization. `VEM` results are unchanged.
 - New methods `SAEMMAP` and `MCEMMAP` (#733): prior-aware SAEM and MCEM that estimate the mode
   of the marginal posterior `log p(y | θ) + log p(θ)` with the fixed-effect priors of
   `@fixedEffects`. They take the keyword arguments of `SAEM`/`MCEM` and require a prior on at

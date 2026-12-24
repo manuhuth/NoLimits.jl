@@ -66,7 +66,9 @@ as `get_notes(res).elbo`; `get_notes(res).theta_q` holds `q(z)` (`mean`, lower-t
 `scale`, `family`), and `get_notes(res).fresh_gradient` the gradient on the fresh draws. A
 fit with a gradient above 0.5 is reported as not converged: its result still depends on the
 draws. [`sample_posterior`](@ref) draws natural-scale fixed effects from `q`, and
-`compute_uq` gives posterior intervals from these draws.
+`compute_uq` gives posterior intervals from these draws. [`compute_uq`](@ref) with
+`method = :importance` corrects the fixed-effect posterior with importance weights and
+estimates the log evidence.
 """
 struct BayesVEM{V <: VEM} <: FittingMethod
     vem::V
@@ -97,37 +99,44 @@ function _is_bayesvem_fit(res::FitResult)
     return hasproperty(r, :notes) && r.notes isa NamedTuple && haskey(r.notes, :theta_q)
 end
 
-# Natural-scale draws of the free fixed effects from q(z), named as the chain keys
-# (structured Lie slots stay on their free coordinates, as for VI).
 function _bayesvem_sample_posterior(
         res::FitResult; n_draws::Int = 1000, rng::AbstractRNG = Random.default_rng(),
         return_names::Bool = false
     )
     n_draws >= 1 || error("n_draws must be >= 1.")
-    dm = get_data_model(res)
-    dm === nothing && error("sample_posterior of a BayesVEM fit needs the DataModel; fit with store_data_model = true or load_fit with dm.")
-    fe = get_fixed(get_model(dm))
     q = get_notes(res).theta_q
-    θt0 = get_params(res; scale = :transformed)
-    axs = getaxes(θt0)
-    idx = ComponentArray(collect(1:length(θt0)), axs)
-    free_idx = reduce(vcat, [vec(collect(getproperty(idx, n))) for n in q.free_names])
+    d = _bv_natural_draws(res, q.mean .+ q.scale * randn(rng, length(q.mean), n_draws))
+    return return_names ? d : d.draws
+end
+
+# Natural-scale values of the free fixed effects at the columns of Z, one row each, named as the
+# chain keys (structured Lie slots stay on their free coordinates, as for VI).
+function _bv_natural_draws(res::FitResult, Z::Matrix{Float64})
+    dm = get_data_model(res)
+    dm === nothing && error("Posterior draws of a BayesVEM fit need the DataModel; fit with store_data_model = true or load_fit with dm.")
+    fe = get_fixed(get_model(dm))
+    names = get_notes(res).theta_q.free_names
+    θt = get_params(res; scale = :transformed)
+    free_idx = _bv_free_idx(θt, names)
     inv_transform = get_inverse_transform(fe)
-    slots = _structured_lie_slots(fe, q.free_names)
-    base = Vector{Float64}(ComponentArrays.getdata(θt0))
-    draws = Matrix{Float64}(undef, n_draws, length(q.mean))
-    for d in 1:n_draws
-        z = q.mean .+ q.scale * randn(rng, length(q.mean))
-        v = copy(base)
-        v[free_idx] .= z
-        θt = ComponentArray(v, axs)
-        c = _natural_coords_from_free(fe, inv_transform(θt), z, q.free_names)
+    slots = _structured_lie_slots(fe, names)
+    base = Vector{Float64}(ComponentArrays.getdata(θt))
+    draws = Matrix{Float64}(undef, size(Z, 2), size(Z, 1))
+    for d in axes(Z, 2)
+        z = Z[:, d]
+        c = _natural_coords_from_free(fe, inv_transform(_merge_free_into_full(base, free_idx, z, getaxes(θt))), z, names)
         for j in eachindex(slots)
             slots[j] === :eigen && (c[j] = z[j])
         end
         draws[d, :] .= c
     end
-    return return_names ? (draws = draws, names = _chain_keys_for_free(fe, q.free_names)) : draws
+    return (draws = draws, names = _chain_keys_for_free(fe, names))
+end
+
+# positions of the free fixed effects in the full vector θt
+function _bv_free_idx(θt::ComponentArray, free_names)
+    idx = ComponentArray(collect(1:length(θt)), getaxes(θt))
+    return reduce(vcat, [vec(collect(getproperty(idx, n))) for n in free_names])
 end
 
 # Values chosen on the benchmark of #734 (88 classic and 25 other models).
@@ -203,14 +212,7 @@ end
 # the nodes: the log joint of a linear Gaussian model with known variances.
 function _bv_nodes(rng::AbstractRNG, p::Int, nb::Vector{Int}, S::Int)
     H = max(S ÷ 2, 1)
-    # Latin hypercube draws: every coordinate covers its H strata, tails included
-    function draw(d)
-        X = zeros(d, H)
-        for i in 1:d
-            X[i, :] .= quantile.(Normal(), (randperm(rng, H) .- rand(rng, H)) ./ H)
-        end
-        return X
-    end
+    draw(d) = _bv_hypercube(rng, Normal(), d, H)
     white(X, full) = full ? cholesky(Symmetric(X * X' ./ H)).L \ X : X ./ sqrt.(mean(abs2, X; dims = 2))
     E = white(draw(p), H >= p)
     ξ = map(nb) do n
@@ -221,6 +223,15 @@ function _bv_nodes(rng::AbstractRNG, p::Int, nb::Vector{Int}, S::Int)
         hcat(X, -X)
     end
     return (; ε = hcat(E, -E), ξ, w = fill(fill(1 / 2H, 2H), length(nb)), point = false)
+end
+
+# d x H Latin hypercube draws with marginals `dist`: every row covers its H strata, tails included
+function _bv_hypercube(rng::AbstractRNG, dist, d::Int, H::Int)
+    X = zeros(d, H)
+    for i in 1:d
+        X[i, :] .= quantile.(dist, (randperm(rng, H) .- rand(rng, H)) ./ H)
+    end
+    return X
 end
 
 # q(z) = z0: nodes in the random effects only
@@ -810,18 +821,31 @@ function _bv_ref(pb::_BVProblem, z0::Vector{Float64}, L0::AbstractMatrix{Float64
     )
 end
 
-# mean m and inverse square root Ci of the covariance of q(b_k | z)
-function _bv_cond(pb::_BVProblem, ref::_BVRef, k::Int, κ, c, z::Vector{Float64}, lc)
-    st = _bv_site(pb, ref, k, κ)
-    δ = (z[pb.o[1:pb.np]] .- ref.z0[pb.o[1:pb.np]]) ./ ref.so
-    a = exp(dot(c, δ))
-    pr = _bv_prior(pb, k, z, lc, false)
-    n = pb.nb[k]
+# q(b | z) at x in plain arrays, as kept in the result: what δ(z) and a(z) need, and the reference
+# mean and site of every batch (see top)
+function _bv_conditional(pb::_BVProblem, ref::_BVRef, x)
+    o = pb.o[1:pb.np]
+    sites = map(eachindex(pb.infos)) do k
+        st = _bv_site(pb, ref, k, x[pb.ranges[k]])
+        (; m = ref.m[k], st.Λ, st.h, st.G)
+    end
+    return (; o, z0 = ref.z0[o], ref.so, c = x[(pb.nθ - pb.np + 1):pb.nθ] .* ref.cs, sites)
+end
+
+# q(b_k | z) = N(m, Ki' Ki) with precision K K', Ki = K⁻¹; ld = log|K|, not finite where K does not
+# exist. pr: the prior of the batch at z
+function _bv_cond(q, k::Int, pr::_BVPrior, z::Vector{Float64})
+    s, n = q.sites[k], length(q.sites[k].m)
+    δ = (z[q.o] .- q.z0) ./ q.so
+    a = exp(dot(q.c, δ))
     K, Ki = zeros(n, n), zeros(n, n)
-    ld = _bv_chol_inv!(Ki, K, pr.P .+ a .* st.Λ)      # as in the objective
-    isfinite(ld) || error("BayesVEM: the covariance of a random-effect batch is not finite.")
-    m = ref.m[k]
-    return m .+ Ki' * (Ki * (pr.P * (pr.μ .- m) .+ a .* (st.h .+ st.G * δ))), Matrix(LowerTriangular(K)')
+    ld = _bv_chol_inv!(Ki, K, pr.P .+ a .* s.Λ)      # as in the objective
+    return (; m = s.m .+ Ki' * (Ki * (pr.P * (pr.μ .- s.m) .+ a .* (s.h .+ s.G * δ))), K, Ki, ld)
+end
+function _bv_cond_checked(pb::_BVProblem, q, k::Int, z::Vector{Float64}, lc)
+    r = _bv_cond(q, k, _bv_prior(pb, k, z, lc, false), z)
+    isfinite(r.ld) || error("BayesVEM: the covariance of a random-effect batch is not finite.")
+    return r
 end
 
 # standardized effects: batches of one size share the prior N(0, I)
@@ -1022,9 +1046,10 @@ function _bv_start(pb::_BVProblem, z::Vector{Float64}, m, Ci, nd, corr, solve::F
         gain = f0 - _bv_fg!(nothing, x, pb, ref, nd, ks)
         it += max(_sol_iterations(s.sol), 1)
         z = ref.z0 .+ ref.L0 * x[1:p]
-        c = x[(nθ - np + 1):nθ] .* ref.cs
+        q = _bv_conditional(pb, ref, x)
         _vem_foreach(nk, pb.caches) do k, lc
-            m[k], Ci[k] = _bv_cond(pb, ref, k, x[pb.ranges[k]], c, z, lc)
+            r = _bv_cond_checked(pb, q, k, z, lc)
+            m[k], Ci[k] = r.m, Matrix(LowerTriangular(r.K)')
         end
         (gain < 1.0e-2 || s.halt) && (maxit = it)     # one more pass sets the scales at the end point
     end
@@ -1185,10 +1210,9 @@ function _bv_joint(pb::_BVProblem, s1, S::Int, Smax::Int, optimizer, optim_kwarg
 end
 
 # mean and Cholesky factor of q(b) for `batches` (pos: their index in pb)
-function _bv_moments(pb::_BVProblem, s2, c, zm, Lz, batches, pos, batch_infos, θ_hat_u)
+function _bv_moments(pb::_BVProblem, q, Z, batches, pos, batch_infos, θ_hat_u)
     out = Vector{NamedTuple{(:mean, :scale, :space), Tuple{Vector{Float64}, Matrix{Float64}, Symbol}}}(undef, length(batches))
     space = pb.gauss ? :natural : :standardized
-    Z = zm .+ Lz * s2.nd.ε
     nz = size(Z, 2)
     _vem_foreach(length(batches), pb.caches) do i, lc
         info = batch_infos[batches[i]]
@@ -1200,14 +1224,59 @@ function _bv_moments(pb::_BVProblem, s2, c, zm, Lz, batches, pos, batch_infos, �
             return nothing
         end
         k = pos[batches[i]]
-        qs = [_bv_cond(pb, s2.ref, k, s2.x[pb.ranges[k]], c, Z[:, j], lc) for j in 1:nz]
-        mk = mean(first, qs)
+        qs = [_bv_cond_checked(pb, q, k, Z[:, j], lc) for j in 1:nz]
+        mk = mean(r -> r.m, qs)
         # covariance A A' / nz with A = [C_1 ... C_nz, m_1 - mk ...]
-        R = qr(hcat((inv(q[2]) for q in qs)..., (q[1] .- mk for q in qs)...)' ./ sqrt(nz)).R
+        R = qr(hcat((r.Ki' for r in qs)..., (r.m .- mk for r in qs)...)' ./ sqrt(nz)).R
         out[i] = (mean = mk, scale = Matrix(LowerTriangular((R .* sign.(diag(R)))')), space = space)
         return nothing
     end
     return out
+end
+
+# Log density glob(z, cache) of the free fixed effects z (transformed scale) without the random
+# effects: prior, Jacobian and the batches without free levels. θt0: full transformed vector, read
+# at the fixed names. θu_of(z): natural scale. keep: the batches with free levels.
+function _bv_density(dm::DataModel, θt0::ComponentArray, free_names, batch_infos, const_cache)
+    fe = get_fixed(get_model(dm))
+    priors, inv_transform = get_priors(fe), get_inverse_transform(fe)
+    θt_vec, axs_full = Vector{Float64}(ComponentArrays.getdata(θt0)), getaxes(θt0)
+    free_idx = _bv_free_idx(θt0, free_names)
+    θu_of(z) = inv_transform(_merge_free_into_full(θt_vec, free_idx, z, axs_full))
+    # levels fixed by constants_re enter as in VEM
+    nb = [get_n_b(info) for info in batch_infos]
+    w = [_batch_weight(dm, get_inds(info)) for info in batch_infos]
+    keep = [bi for bi in eachindex(nb) if nb[bi] > 0 && !iszero(w[bi])]
+    fixed_b = [
+        bi for bi in eachindex(nb)
+            if !iszero(w[bi]) && (nb[bi] == 0 || _vem_has_const_levels(dm, batch_infos[bi], const_cache))
+    ]
+    priors_free = NamedTuple{Tuple(free_names)}(Tuple(getfield(priors, n) for n in free_names))
+    specs_free = [sp for sp in inv_transform.specs if sp.name in free_names]
+    function glob(z, lc)
+        T = eltype(z)
+        try
+            θt = _merge_free_into_full(θt_vec, free_idx, z, axs_full)
+            θu = inv_transform(θt)
+            v = zero(T)
+            for sp in specs_free
+                v += _block_logabsdetjac(sp, getproperty(θt, sp.name))
+            end
+            v += logprior(priors_free, θu)
+            for bi in fixed_b
+                info = batch_infos[bi]
+                v += w[bi] * (
+                    nb[bi] == 0 ? _laplace_logf_batch(dm, info, θu, Float64[], const_cache, lc) :
+                        _const_re_prior_logf(dm, info, _symmetrize_psd_params(θu, fe), const_cache, lc)
+                )
+            end
+            return convert(T, v)
+        catch err
+            _is_numeric_error(err) || rethrow()
+            return convert(T, -Inf)
+        end
+    end
+    return (; θu_of, glob, keep)
 end
 
 function _fit_model(
@@ -1230,15 +1299,14 @@ function _fit_model(
     isempty(re_names) && error("BayesVEM requires random effects. Use VI for fixed-effects models.")
     _ghq_validate_re_distributions(dm, "BayesVEM")
     fe = get_fixed(get_model(dm))
-    priors = get_priors(fe)
     fixed_names = get_names(fe)
     for name in keys(constants)
         name in fixed_names || error("Unknown constant parameter $(name).")
     end
     free_names = [n for n in fixed_names if !(n in keys(constants))]
     isempty(free_names) && error("BayesVEM requires at least one free fixed effect.")
-    _require_all_priors(priors, free_names, "BayesVEM")
-    transform, inv_transform = get_transform(fe), get_inverse_transform(fe)
+    _require_all_priors(get_priors(fe), free_names, "BayesVEM")
+    transform = get_transform(fe)
     constants_re = _normalize_constants_re(dm, constants_re)
     const_cache = _build_constants_cache(dm, constants_re)
     _, batch_infos, _ = _build_re_batch_infos(dm, constants_re)
@@ -1253,11 +1321,8 @@ function _fit_model(
     _apply_constants!(θ_const_u, constants)
     θ_const_t = transform(θ_const_u)
     θt_free = ComponentArray(NamedTuple{Tuple(free_names)}(Tuple(getproperty(θ_const_t, n) for n in free_names)))
-    axs_free, axs_full = getaxes(θt_free), getaxes(θ_const_t)
-    θ_const_t_vec = Vector{Float64}(ComponentArrays.getdata(θ_const_t))
-    idx_full = ComponentArray(collect(1:length(θ_const_t)), axs_full)
-    free_idx = reduce(vcat, [vec(collect(getproperty(idx_full, n))) for n in free_names])
-    θu_of(z) = inv_transform(_merge_free_into_full(θ_const_t_vec, free_idx, z, axs_full))
+    axs_free = getaxes(θt_free)
+    (; θu_of, glob, keep) = _bv_density(dm, θ_const_t, free_names, batch_infos, const_cache)
     p = length(θt_free)
     lbz, ubz, use_bounds, θ0_init = _resolve_optim_bounds(
         fe, free_names, θt_free, vem.optimizer, vem.lb, vem.ub, constants;
@@ -1265,40 +1330,6 @@ function _fit_model(
     )
     z0 = Vector{Float64}(ComponentArrays.getdata(θ0_init))
     bounds = use_bounds ? (; lb = Vector{Float64}(ComponentArrays.getdata(lbz)), ub = Vector{Float64}(ComponentArrays.getdata(ubz))) : nothing
-
-    # θ-only log density of z; levels fixed by constants_re enter it as in VEM
-    nb = [get_n_b(info) for info in batch_infos]
-    w = [_batch_weight(dm, get_inds(info)) for info in batch_infos]
-    keep = [bi for bi in eachindex(nb) if nb[bi] > 0 && !iszero(w[bi])]
-    fixed_b = [
-        bi for bi in eachindex(nb)
-            if !iszero(w[bi]) && (nb[bi] == 0 || _vem_has_const_levels(dm, batch_infos[bi], const_cache))
-    ]
-    priors_free = NamedTuple{Tuple(free_names)}(Tuple(getfield(priors, n) for n in free_names))
-    specs_free = [sp for sp in inv_transform.specs if sp.name in free_names]
-    function glob(z, lc)
-        T = eltype(z)
-        try
-            θt = _merge_free_into_full(θ_const_t_vec, free_idx, z, axs_full)
-            θu = inv_transform(θt)
-            v = zero(T)
-            for sp in specs_free
-                v += _block_logabsdetjac(sp, getproperty(θt, sp.name))
-            end
-            v += logprior(priors_free, θu)
-            for bi in fixed_b
-                info = batch_infos[bi]
-                v += w[bi] * (
-                    nb[bi] == 0 ? _laplace_logf_batch(dm, info, θu, Float64[], const_cache, lc) :
-                        _const_re_prior_logf(dm, info, _symmetrize_psd_params(θu, fe), const_cache, lc)
-                )
-            end
-            return convert(T, v)
-        catch err
-            _is_numeric_error(err) || rethrow()
-            return convert(T, -Inf)
-        end
-    end
 
     # scale of q(z): L0 T with L0 from the start stage; :auto and :diagonal fit a diagonal T.
     # net: network weights, corr: coordinates of z with correlations in L0
@@ -1361,10 +1392,10 @@ function _fit_model(
     isfinite(objective) || _warn_nonfinite_fit(dm, θ_hat_u, "BayesVEM")
     # q(b) of every batch: the mixture over the nodes of z, matched by mean and covariance.
     # Zero-weight batches: Laplace approximation at the estimate.
-    c = s2.x[(pb.nθ - pb.np + 1):pb.nθ] .* s2.ref.cs
-    batches = findall(>(0), nb)
+    re_q = _bv_conditional(pb, s2.ref, s2.x)
+    batches = findall(info -> get_n_b(info) > 0, batch_infos)
     pos = Dict(bi => k for (k, bi) in enumerate(keep))
-    q_params = _bv_moments(pb, s2, c, zm, Lz, batches, pos, batch_infos, θ_hat_u)
+    q_params = _bv_moments(pb, re_q, zm .+ Lz * s2.nd.ε, batches, pos, batch_infos, θ_hat_u)
     niter = s1.it + s2.it
     summary = FitSummary(objective, converged, FitParameters(transform(θ_hat_u), θ_hat_u), NamedTuple())
     diagnostics = FitDiagnostics(
@@ -1377,6 +1408,7 @@ function _fit_model(
         variational_batches = batches, not_converged = reasons, elbo_fit = s2.elbo_fit,
         iterations_start = s1.it, iterations_joint = s2.it, fresh_gradient = s2.err,
         theta_q = (mean = zm, scale = Lz, family = Lz isa Diagonal ? :diagonal : :dense, free_names = free_names, n_theta_draws = size(s2.nd.ε, 2)),
+        re_q = re_q,
     )
     raw = hasproperty(s2.sol, :original) ? s2.sol.original : s2.sol
     result = FrequentistREResult(s2.sol, objective, niter, raw, notes, eb_modes)
