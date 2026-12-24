@@ -2302,8 +2302,8 @@ Columns:
   batch, with `scale` lower triangular (diagonal for `family = :diagonal`). For a
   [`PlanarFlowFamily`](@ref) they are the mean and Cholesky factor of the moment-matched
   Gaussian;
-- `space`: `:natural` when all random effects of the batch are Gaussian (`Normal`,
-  `MvNormal`), so that ``q`` is a distribution of the random effects ``b``;
+- `space`: `:natural` when all random effects of the batch (for [`BayesVEM`](@ref), of the
+  model) are Gaussian (`Normal`, `MvNormal`), so that ``q`` is a distribution of the random effects ``b``;
   `:standardized` otherwise, so that ``q`` is a distribution of the standardized
   ``u`` and ``b = T_{\\hat\\theta}(u)`` with the prior transport ``T_{\\hat\\theta}`` (as
   in [`sample_random_effects`](@ref));

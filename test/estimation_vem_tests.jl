@@ -1398,6 +1398,17 @@ end
     @test_throws r"not defined for BayesVEM fits" get_loglikelihood(r)
     @test !isempty(get_random_effects(r))
 
+    # q(b) of a Gaussian batch stored on the standardized scale, as in a model that also has
+    # non-Gaussian random effects, gives the same draws
+    qz = [(mean = q.mean ./ ω, scale = q.scale ./ ω, space = :standardized) for q in get_notes(r).variational_params]
+    rz = NoLimits.build_fit_result(
+        dm, get_method(r), get_params(r; scale = :untransformed); kind = :frequentist_re,
+        objective = get_objective(r), eb_modes = get_result(r).eb_modes,
+        notes = merge(get_notes(r), (; variational_params = qz))
+    )
+    b_draws(x) = sample_random_effects(x; n_samples = 3, rng = Xoshiro(1)).η.η_1
+    @test b_draws(rz) ≈ b_draws(r)
+
     # save/load keeps q(θ), q(b) and chain UQ
     path = joinpath(mktempdir(), "bayesvem.jld2")
     save_fit(path, r)
