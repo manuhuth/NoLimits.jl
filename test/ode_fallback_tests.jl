@@ -10,11 +10,11 @@ using ForwardDiff
 # (stability-limited), so a budget of 300 steps fails; Rodas5P needs a few dozen.
 # The crossing x = level fires early (t ≈ level + 1/k), i.e. inside the failed Tsit5
 # attempt, so the fallback must start from a reset crossing record.
-function _fb_model(; crossing::Bool)
+function _fb_model(; crossing::Bool, k0 = 1.0e4)
     return crossing ? @Model(
             begin
                 @fixedEffects begin
-                    k = RealNumber(1.0e4)
+                    k = RealNumber(k0)
                     σ = RealNumber(0.2, scale = :log)
                     level = RealNumber(0.01)
                 end
@@ -39,7 +39,7 @@ function _fb_model(; crossing::Bool)
         ) : @Model(
             begin
                 @fixedEffects begin
-                    k = RealNumber(1.0e4)
+                    k = RealNumber(k0)
                     σ = RealNumber(0.2, scale = :log)
                 end
                 @covariates begin
@@ -272,6 +272,58 @@ end
         @test ll == ll_ref
         @test g == g_ref
     end
+end
+
+@testset "default solver: the stiff pair for stiff models and failed solves" begin
+    dmf(m, crossing) = DataModel(
+        set_solver_config(m; closed_form = :off), _fb_df(; crossing); primary_id = :ID, time_col = :t
+    )
+    for crossing in (false, true)
+        ll_ref, g_ref = _fb_ll_grad(_fb_dm(Rodas5P(), nothing; crossing))
+        dm = dmf(_fb_model(; crossing), crossing)
+        # the probe runs out of steps: no warning, and the one of a later failure is not used up
+        NoLimits._reset_numeric_warnings!()
+        @test @test_logs min_level = Base.CoreLogging.Warn NoLimits._ode_stiff_at_start(dm)
+        @test !NoLimits._WARNED_SOLVE_DROP[]
+        for stiff in (true, false)    # false: `Tsit5` runs out of steps first
+            dm.ode_stiff[] = stiff
+            ll, g = _fb_ll_grad(dm)
+            @test ll ≈ ll_ref rtol = 1.0e-6
+            @test g ≈ g_ref rtol = 1.0e-4
+        end
+    end
+    @test !NoLimits._ode_stiff_at_start(dmf(_fb_model(; crossing = false, k0 = 1.0), false))
+    # Two probes at the same time (parallel starts or folds) leave the warning flags as they were,
+    # and a fit that starts meanwhile and resets the flags does not make them warn.
+    slow = @Model begin
+        @helpers begin
+            pause(x) = (yield(); x)
+        end
+        @fixedEffects begin
+            k = RealNumber(1.0e4)
+            σ = RealNumber(0.2, scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @DifferentialEquation begin
+            D(x) ~ -k * (pause(x) - t)
+        end
+        @initialDE begin
+            x = 0.0
+        end
+        @formulas begin
+            y ~ Normal(x(t), σ)
+        end
+    end
+    NoLimits._reset_numeric_warnings!()
+    @test_logs min_level = Base.CoreLogging.Warn @sync begin
+        for dm in (dmf(slow, false), dmf(slow, false))
+            @async NoLimits._ode_stiff_at_start(dm)
+        end
+        @async NoLimits._reset_numeric_warnings!()
+    end
+    @test !NoLimits._WARNED_SOLVE_DROP[] && !NoLimits._WARNED_NUMERIC_ERROR[]
 end
 
 # Nested duals on the stiff route (Laplace Hessian). ForwardDiff orders tags by a generated

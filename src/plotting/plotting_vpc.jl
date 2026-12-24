@@ -239,9 +239,17 @@ function _simulate_obs(
         y_obs = getfield(get_obs(get_series(ind)), obs_name)
         η_ind = η_vec[i]
         rowwise_re = _needs_rowwise_random_effects(dm, i; obs_only = true)
+        # Every row is simulated (HMM state propagation), but only rows where the plotted
+        # outcome is observed enter the bands, matching `_collect_observed_xy`.
+        keep = [_vpc_observed(_obs_component(yv, marginal)) for yv in y_obs]
+        sim_x[i] = Float64.(x[keep])
         sol_accessors = nothing
         if get_de(get_model(dm)) !== nothing
             sol, compiled = _solve_dense_individual(dm, ind, θ, η_ind)
+            if !SciMLBase.successful_retcode(sol)
+                sim_vals[i] = fill(NaN, count(keep))
+                continue
+            end
             sol_accessors = _sol_accessors_with_crossings(
                 get_model(dm), sol, compiled, θ, η_ind, get_const_cov(ind); tend = last(get_tspan(ind))
             )
@@ -271,10 +279,6 @@ function _simulate_obs(
             # A multivariate draw is a vector; keep only the component this panel plots.
             vals[j] = marginal === nothing ? draw : draw[marginal]
         end
-        # Every row is simulated (HMM state propagation), but only rows where the plotted
-        # outcome is observed enter the bands, matching `_collect_observed_xy`.
-        keep = [_vpc_observed(_obs_component(yv, marginal)) for yv in y_obs]
-        sim_x[i] = Float64.(x[keep])
         sim_vals[i] = vals[keep]
     end
     return sim_x, sim_vals

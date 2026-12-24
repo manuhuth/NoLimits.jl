@@ -12,6 +12,7 @@ using OptimizationOptimJL
 using OptimizationBBO
 using LinearAlgebra
 using ForwardDiff
+using Statistics
 
 # One scalar-RE model shared by the option/sampler/constants testsets below
 # (they assert fit-option behavior, not model structure). Structure-specific
@@ -1598,4 +1599,76 @@ end
     r_free = fit_model(fx_re_dm(), MCEM(; progress = false, maxiters = 15); rng = Xoshiro(3))
     @test collect(NoLimits.get_params(r_prior; scale = :untransformed)) == collect(NoLimits.get_params(r_free; scale = :untransformed))
     @test_throws r"MCEMMAP requires priors" fit_model(fx_re_dm(), MCEMMAP(; progress = false, maxiters = 2))
+end
+
+@testset "closed-form spread around a mean held by a bound or a constant" begin
+    model = @Model begin
+        @fixedEffects begin
+            μ = RealNumber(0.5, lower = 0.0, upper = 1.0)
+            ω = RealNumber(0.5, scale = :log)
+            σ = RealNumber(0.5, scale = :log)
+            m = RealNumber(0.0)
+            τ = RealNumber(0.5, scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @randomEffects begin
+            η = RandomEffect(Normal(μ, ω); column = :ID)
+        end
+        @formulas begin
+            y ~ Normal(η, σ)
+            z ~ LogNormal(m, τ)
+        end
+    end
+    rng = Xoshiro(1)
+    df = DataFrame(ID = repeat(1:6; inner = 4), t = repeat(1.0:4.0, 6))
+    df.y = 2.0 .+ 0.3 .* randn(rng, 24)
+    df.z = exp.(1.0 .+ 0.3 .* randn(rng, 24))
+    dm = DataModel(model, df; primary_id = :ID, time_col = :t)
+    θ = NoLimits.get_θ0_untransformed(dm.model.fixed.fixed)
+    draws, _ = NoLimits.mcem_e_step(dm, θ, NoLimits.MCEM(), nothing; rng)
+    stats = NoLimits.saem_sufficient_statistics(dm, θ, draws)
+    upd, _ = NoLimits.saem_closed_form_mstep(dm, stats, nothing, θ, 1.0; constants = (; m = 0.0))
+    η = reduce(vcat, [vec(NoLimits.get_draws(d)) for d in draws])
+    @test mean(η) > 1.0 && upd.μ == 1.0   # the mean stays at its bound
+    @test upd.ω ≈ sqrt(mean(abs2, η .- 1.0)) rtol = 1.0e-8
+    @test upd.τ ≈ sqrt(mean(abs2, log.(df.z))) rtol = 1.0e-8
+    # a constant outside the bounds is used as given, as the warning says
+    res = fit_model(dm, NoLimits.SAEM(; maxiters = 3, sa_burnin_iters = 1, progress = false); constants = (; μ = 2.0), rng = Xoshiro(1))
+    @test NoLimits.get_params(res; scale = :untransformed).μ == 2.0
+
+    # only the spread in closed form: it is taken about the model's mean, not that of the draws
+    config(dm; kw...) = NoLimits._saem_resolve_closed_form_config(dm, NoLimits.SAEM(; kw...).saem)
+    @test config(dm; builtin_stats = :closed_form, re_cov_params = (; η = :ω)).re_mean_offsets == (; η = true)
+
+    # a bound on one component of a vector mean moves the others too if the effects are correlated
+    vector_means = @Model begin
+        @fixedEffects begin
+            μ1 = RealVector([0.5, 0.0]; upper = [1.0, Inf])
+            Ω1 = RealPSDMatrix([1.0 0.3; 0.3 1.0]; scale = :cholesky)
+            μ2 = RealVector([0.5, 0.0])
+            Ω2 = RealPSDMatrix([1.0 0.3; 0.3 1.0]; scale = :cholesky)
+            μ3 = RealVector([0.5, 0.0]; upper = [1.0, Inf])
+            ω3 = RealVector([1.0, 1.0]; scale = [:log, :log])
+            μ4 = RealVector([0.5, 1.0]; scale = [:log, :log])
+            Ω4 = RealPSDMatrix([1.0 0.3; 0.3 1.0]; scale = :cholesky)
+            σ = RealNumber(0.5, scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @randomEffects begin
+            η1 = RandomEffect(MvNormal(μ1, Ω1); column = :ID)
+            η2 = RandomEffect(MvNormal(μ2, Ω2); column = :ID)
+            η3 = RandomEffect(MvNormal(μ3, Diagonal(ω3)); column = :ID)
+            η4 = RandomEffect(MvNormal(μ4, Ω4); column = :ID)
+        end
+        @formulas begin
+            y ~ Normal(sum(η1 .+ η2 .+ η3 .+ η4) * t, σ)
+        end
+    end
+    cfg = config(DataModel(vector_means, df; primary_id = :ID, time_col = :t))
+    # the log scale's own lower bound of μ4 does not count
+    @test keys(cfg.re_mean_params) == keys(cfg.re_cov_params) == (:η2, :η3, :η4)
 end

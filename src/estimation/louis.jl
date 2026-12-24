@@ -145,7 +145,7 @@ function _louis_remainder_dm(dm::DataModel, batch_infos, re_names, re::Symbol)
     any(!iszero, u) || return nothing
     return DataModel(
         getfield(dm, :payload), dm.df, dm.individuals, dm.id_index, dm.weights,
-        _LikWeights(_lik_weights_col(dm), u), dm.closed_form_plan, dm.state_layout
+        _LikWeights(_lik_weights_col(dm), u), dm.closed_form_plan, dm.state_layout, dm.ode_stiff
     )
 end
 
@@ -677,7 +677,7 @@ end
 
 # Equal-weight running mean over the E-steps passed in (Polyak averaging, see SAEM docs).
 function _louis_average!(st, dm::DataModel, batch_infos, x::Vector{Float64}, draws_of, ws_of, serialization)
-    S = _louis_eval!(st.W, dm, batch_infos, st.map, x, draws_of, ws_of, st.cache, serialization)
+    S = _fd(_louis_eval!, st.W, dm, batch_infos, st.map, x, draws_of, ws_of, st.cache, serialization)
     S === nothing && (st.nfail[] += 1; return st)
     γ = 1.0 / (st.n[] += 1)
     st.S .+= γ .* (S .- st.S)

@@ -162,7 +162,7 @@ function _simulate_sol_accessors(dm::DataModel, idx::Int, θ, η; tspan = nothin
     if !has_cross && is_cf_eligible(plan) && states === nothing &&
             (_cf_is_whole(plan) || cb === nothing)
         solver_cfg = get_solver_config(model)
-        cf_alg = _resolve_ode_alg(solver_cfg.alg)
+        cf_alg = _resolve_ode_alg(solver_cfg.alg, dm)
         sol = _cf_dispatch_solve(
             model, compiled, u0, span, get_saveat(ind), plan,
             events, cf_alg, solver_cfg.args,
@@ -174,9 +174,9 @@ function _simulate_sol_accessors(dm::DataModel, idx::Int, θ, η; tspan = nothin
     end
     f!_use = _with_infusion(get_de_f!(get_de(model)), infusion_rates)
     # Dynamic-covariate knots as problem-level tstops, as in the likelihood solve (#309).
-    prob = ODEProblem(f!_use, u0, span, compiled; tstops = get_tstops(ind))
+    prob = ODEProblem(f!_use, u0, span, compiled; tstops = get_tstops(ind), maxiters = _ode_maxiters(ind))
     solver_cfg = get_solver_config(model)
-    alg = _resolve_ode_alg(solver_cfg.alg)
+    alg = _resolve_ode_alg(solver_cfg.alg, dm)
     sc = (stiffness_check = solver_cfg.stiffness_check, fallback_kwargs = solver_cfg.fallback_kwargs)
     reset! = events === nothing ? nothing :
         _CrossingReset((), Base.RefValue{Bool}[], (), events)
@@ -202,9 +202,14 @@ function _simulate_sol_accessors(dm::DataModel, idx::Int, θ, η; tspan = nothin
             _solve_with_fallback(prob, alg, solver_cfg.fallback_alg, solver_cfg.args, reset!; sc..., solve_kwargs...) :
             _solve_with_fallback(prob, alg, solver_cfg.fallback_alg, solver_cfg.args, reset!; sc..., solve_kwargs..., callback = cb)
     end
-    _nan_if_failed!(sol, idx)
+    SciMLBase.successful_retcode(sol) || (_nan_if_failed!(sol, idx); return _FailedSolve())
     return _sim_acc_extended(dm, idx, θ, η, tspan, _sol_accessors_with_crossings(model, sol, compiled, θ, η, const_cov; tend = last(get_tspan(ind))))
 end
+
+# Stands for the accessors of a failed solve: its outcomes are NaN without evaluating the
+# formulas, since most outcome distributions reject NaN parameters.
+struct _FailedSolve end
+_nan_cell(cell) = cell isa AbstractArray ? fill(NaN, size(cell)) : NaN
 
 # Shared per-(i, row, col) simulation body for both individual simulators. `check_df`
 # supplies the missing-status source, `store(col, i, row, val)` records a drawn value,
@@ -223,6 +228,18 @@ function _simulate_obs_rows!(
     rowwise_re = _needs_rowwise_random_effects(dm, idx; obs_only = true)
     hmm_states = Dict{Symbol, Int}()
     hmm_probs = Dict{Symbol, Vector{Float64}}()
+    if sol_accessors isa _FailedSolve
+        for (i, row) in enumerate(obs_rows), col in obs_cols
+            cell = check_df[row, col]
+            if !replace_missings && ismissing(cell)
+                on_missing(col, i, row)
+            else
+                val = _nan_cell(cell)
+                store(col, i, row, replace_missings ? val : _keep_missing_components(val, cell))
+            end
+        end
+        return nothing
+    end
     for (i, row) in enumerate(obs_rows)
         vary = _varying_at(dm, ind, i, row)
         η_row = _row_random_effects_at(dm, idx, i, η, rowwise_re; obs_only = true)
@@ -294,7 +311,9 @@ end
 # reshaped-array cells.
 function _set_sim_cell!(df::DataFrame, row, col, val)
     c = df[!, col]
-    val isa eltype(c) || (df[!, col] = convert(Vector{Union{eltype(c), typeof(val)}}, c))
+    # A number converts to the column type set by `_widen_sim_cols!`: replacing the column in
+    # the threaded loop would lose the draws other tasks write meanwhile.
+    val isa Union{eltype(c), Number} || (df[!, col] = convert(Vector{Union{eltype(c), typeof(val)}}, c))
     df[row, col] = val
     return nothing
 end
@@ -500,7 +519,8 @@ function _widen_sim_cols!(df::DataFrame, cols)
         T = eltype(df[!, col])
         push!(types, col => T)
         S = nonmissingtype(T)
-        S <: Real || continue
+        # array cells: one column type for draws of any type, for the same reason
+        S <: Real || (df[!, col] = convert(Vector{Any}, df[!, col]); continue)
         W = promote_type(S, Float64)
         W === S && continue
         df[!, col] = convert(Vector{T >: Missing ? Union{Missing, W} : W}, df[!, col])
@@ -512,6 +532,11 @@ end
 function _narrow_sim_cols!(df::DataFrame, types)
     for (col, T) in types
         S = nonmissingtype(T)
+        if !(S <: Real)
+            c = df[!, col]
+            df[!, col] = all(x -> x isa T, c) ? convert(Vector{T}, c) : identity.(c)
+            continue
+        end
         (S !== Union{} && S <: Integer) || continue
         eltype(df[!, col]) === T && continue
         try
@@ -550,7 +575,8 @@ Random effects are drawn from their prior distributions (or taken from `random_e
 and observation columns are replaced with draws from the model's observation distributions
 (or their means with `noise = false`). The random-effect values are attached as columns
 (`η` for a scalar random effect, `η_1`, `η_2`, ... for a vector-valued one). Other columns
-are left unchanged.
+are left unchanged. The outcomes of an individual whose ODE solve fails are `NaN`, with one
+warning per call.
 
 # Keyword Arguments
 - `rng::AbstractRNG = Random.default_rng()`: random-number generator.
@@ -600,6 +626,7 @@ function simulate_data(
     θ = _resolve_sim_theta(dm, theta_untransformed)
     orig_types = _widen_sim_cols!(df, get_obs_cols(dm))
     _WARNED_FAILED_SOLVE[] = false
+    _resolve_ode_alg(get_solver_config(get_model(dm)).alg, dm)     # once, not in every thread
 
     re_dists = random_effects === nothing ? nothing : Dict{Symbol, Vector{Any}}()
     re_samples = _sample_random_effects(dm, rng, θ; level_dists = re_dists)

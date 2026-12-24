@@ -166,7 +166,7 @@ end
 # Returns the normalized level: any `Integer` (Int8, UInt, ...) becomes `Int`, so the
 # `level isa Int` dispatch below cannot mistake an isotropic level for an anisotropic one.
 function _check_ghq_level(level)
-    (level === :auto || level isa _GHQTensorLevel) && return level
+    (level === :auto || level isa _TensorLevel) && return level
     bad(l) = !(l isa Integer) || l < 1
     if level isa NamedTuple
         isempty(level) && throw(ArgumentError("GHQuadrature: anisotropic `level` must not be empty."))
@@ -218,27 +218,34 @@ _ghq_auto_batch_level(dm::DataModel, info::REBatchInfo) =
 
 # `level = :auto` with batches of several random effects: per coordinate the 1-D rule of the
 # Smolyak level L (L nodes, more on the coordinates with finer rules, `build_sparse_grid`), as
-# the full tensor grid where it has at most `_GHQ_AUTO_MAX_NODES` nodes, else the Smolyak grid
-# of level L. In one dimension the two agree.
-struct _GHQTensorLevel
+# the full tensor grid where it has at most `_max_tensor_nodes` nodes, else the Smolyak grid
+# of level L. In one dimension the two agree. `_GHQTensorLevel` is stored in saved fits, so its
+# fields must not change; `_QuadTensorLevel` has the node budget of `get_marginal_likelihood`.
+abstract type _TensorLevel end
+struct _GHQTensorLevel <: _TensorLevel
     level::Int
 end
-Base.show(io::IO, l::_GHQTensorLevel) = print(io, l.level, " (tensor)")
+struct _QuadTensorLevel <: _TensorLevel
+    level::Int
+end
+_max_tensor_nodes(::_GHQTensorLevel) = _GHQ_AUTO_MAX_NODES
+_max_tensor_nodes(::_QuadTensorLevel) = _QUAD_AUTO_MAX_NODES
+Base.show(io::IO, l::_TensorLevel) = print(io, l.level, " (tensor)")
 
-# Node counts per coordinate of the tensor grid of `_GHQTensorLevel(L)`.
+# Node counts per coordinate of the tensor grid of level L.
 _ghq_tensor_counts(m, n::Int, L::Int) = fill(L, n)
 function _ghq_tensor_counts(m::PowerEdgeRE, n::Int, L::Int)
     fine = m.order[1:length(m.dev)]
     step = length(fine) == 1 ? 4 : 2
     return [k in fine ? step * (L - 1) + 1 : L for k in 1:n]
 end
-function _ghq_tensor_grid(m, n::Int, L::Int)
+function _ghq_tensor_grid(m, n::Int, L::Int, max_nodes::Int = _GHQ_AUTO_MAX_NODES)
     c = _ghq_tensor_counts(m, n, L)
-    prod(Float64, c) <= _GHQ_AUTO_MAX_NODES || return nothing
+    prod(Float64, c) <= max_nodes || return nothing
     return get_anisotropic_grid(ones(Int, n), c)
 end
-function _ghq_grid(m::AbstractREMeasure, dm, info, level::_GHQTensorLevel)
-    g = _ghq_tensor_grid(m, get_n_b(info), level.level)
+function _ghq_grid(m::AbstractREMeasure, dm, info, level::_TensorLevel)
+    g = _ghq_tensor_grid(m, get_n_b(info), level.level, _max_tensor_nodes(level))
     return g === nothing ? _ghq_grid(m, dm, info, level.level) : g
 end
 
@@ -363,16 +370,10 @@ function _ghq_batch_ll(
     # mixtures with a kinked component: the sum over the components (laplace_kink.jl)
     mix = _kink_mixture(dm, info, θu_re, const_cache, ll_cache)
     if mix !== nothing
-        _kink_const_ok(dm, info, θu_re, const_cache, ll_cache) || return T(-Inf)
-        v = _kink_foreach_part(dm, info, θu_re, const_cache, ll_cache, b_star, mix) do dmc, ebe, cc
-            bc = ebe.bstar_cache.b_star[1]
-            _kink_leaves(mix) ? _ghq_mix_ll(dm, dmc, info, θu_re, cc, ll_cache, level, bc, mix, fallback) :
-                _ghq_batch_ll(dmc, info, θu_re, cc, ll_cache, level, bc; fallback = fallback, n_prior = n_prior, scale = scale)
-        end
-        if !any(isnothing, v)
-            any(==(-Inf), v) && return T(-Inf)
-            return convert(T, _edge_lse(v .+ _kink_logweights(dm, info, θu_re, ll_cache, mix)))::T
-        end
+        v = Base.invokelatest(
+            _ghq_kink_mixture_ll, dm, info, θu_re, const_cache, ll_cache, level, b_star, mix, fallback, n_prior, scale
+        )
+        v === nothing || return convert(T, v)::T
     end
 
     # build_re_measure_from_batch may throw when distribution parameters hit numerical
@@ -395,6 +396,18 @@ function _ghq_batch_ll(
     return _ghq_measure_ll(
         dm, info, θu_re, re_measure, sgrid, const_cache, ll_cache, fallback, xtab
     )::T
+end
+
+function _ghq_kink_mixture_ll(dm, info, θ, const_cache, ll_cache, level, b_star, mix, fallback, n_prior, scale)
+    _kink_const_ok(dm, info, θ, const_cache, ll_cache) || return -Inf
+    v = _kink_foreach_part(dm, info, θ, const_cache, ll_cache, b_star, mix) do dmc, ebe, cc
+        bc = ebe.bstar_cache.b_star[1]
+        _kink_leaves(mix) ? _ghq_mix_ll(dm, dmc, info, θ, cc, ll_cache, level, bc, mix, fallback) :
+            _ghq_batch_ll(dmc, info, θ, cc, ll_cache, level, bc; fallback = fallback, n_prior = n_prior, scale = scale)
+    end
+    any(isnothing, v) && return nothing
+    any(==(-Inf), v) && return -Inf
+    return _edge_lse(v .+ _kink_logweights(dm, info, θ, ll_cache, mix))
 end
 
 # One combination of components of a batch with mixtures that have several levels (#607): the
@@ -450,7 +463,7 @@ function _ghq_tree_ll(dm, dmc, info, θ, re::KinkNestRE{T}, const_cache, ll_cach
         k = findfirst(==(j), re.R)
         pri[k] = d
         rules[k] = get_sparse_grid(
-            1, level isa Int ? level : level isa _GHQTensorLevel ? level.level : get(level, name, 1)
+            1, level isa Int ? level : level isa _TensorLevel ? level.level : get(level, name, 1)
         )
         return nothing
     end
@@ -609,24 +622,9 @@ function _ghq_adaptive_measure(
     )
     # The center and scale are found at Float64 θ; under ForwardDiff they are then lifted
     # to the outer Duals (`_ghq_lift_mode`), so the gradient is that of the rule's value.
-    if prior_measure isa CompositeRE && !prior_measure.unbounded
-        θ_val = _laplace_floatize(θu_re)
-        # Warm start from the EB mode as in the fit; a cold start at u = 0 can miss the mode.
-        b = b_star === nothing ?
-            _ghq_bstar_batch(dm, info, θ_val, const_cache, ll_cache; inner = inner) : b_star
-        mk = _ghq_kink_measure(dm, info, θu_re, const_cache, ll_cache, b; unbounded = false)
-        mk === nothing || return mk
-        mt = build_adaptive_transport_measure(
-            prior_measure, dm, info, θ_val, const_cache, ll_cache; b_star = b
-        )
-        mt === nothing && return nothing
-        θ_re = _symmetrize_psd_params(θu_re, get_fixed(get_model(dm)))
-        F = u -> _transport_logintegrand(u, prior_measure, dm, info, θ_re, const_cache, ll_cache)
-        eltype(θu_re) <: ForwardDiff.Dual || return _power_edge_measure(mt, F)
-        lifted = _ghq_lift_mode(F, mt.û, mt.S, ll_cache.re_kink)
-        lifted === nothing && return _power_edge_measure(mt, F)
-        return _power_edge_measure(AdaptiveTransportRE(prior_measure, lifted..., mt.n_b), F)
-    end
+    prior_measure isa CompositeRE && !prior_measure.unbounded && return Base.invokelatest(
+        _ghq_bounded_measure, dm, info, θu_re, const_cache, ll_cache, prior_measure, b_star, inner
+    )
     prior_measure isa GaussianRE ||
         (prior_measure isa CompositeRE && prior_measure.unbounded) || return nothing
     # `θ_prior` keeps the RE-prior term of the correction differentiable in θ.
@@ -645,14 +643,35 @@ function _ghq_adaptive_measure(
     )
     (mc === nothing || !(eltype(θu_re) <: ForwardDiff.Dual)) && return mc
     cls = _nonsmooth_class(dm, info, θ_val, mc.b_star, const_cache, ll_cache)
-    lifted = if cls == 0
-        F = _LaplaceLogfBatch(dm, info, θu_re, const_cache, ll_cache)
-        _ghq_lift_mode(F, mc.b_star, mc.S, ll_cache.re_kink)
-    else
-        _ghq_lift_nonsmooth(dm, info, θu_re, mc.b_star, const_cache, ll_cache, cls == 1)
+    if cls != 0
+        kinked = Base.invokelatest(_ghq_lift_nonsmooth, dm, info, θu_re, mc.b_star, const_cache, ll_cache, cls == 1)
+        return kinked === nothing ? mc : CenteredREMeasure(kinked..., mc.re_prior_logf, mc.n_b)
     end
+    F = _LaplaceLogfBatch(dm, info, θu_re, const_cache, ll_cache)
+    lifted = _ghq_lift_mode(F, mc.b_star, mc.S, ll_cache.re_kink)
     lifted === nothing && return mc
     return CenteredREMeasure(lifted..., mc.re_prior_logf, mc.n_b)
+end
+
+# The rule of a batch with a bounded-support random effect, adaptive in the reference space of
+# its transport.
+function _ghq_bounded_measure(dm, info, θu_re, const_cache, ll_cache, prior_measure, b_star, inner)
+    θ_val = _laplace_floatize(θu_re)
+    # Warm start from the EB mode as in the fit; a cold start at u = 0 can miss the mode.
+    b = b_star === nothing ?
+        _ghq_bstar_batch(dm, info, θ_val, const_cache, ll_cache; inner = inner) : b_star
+    mk = _ghq_kink_measure(dm, info, θu_re, const_cache, ll_cache, b; unbounded = false)
+    mk === nothing || return mk
+    mt = build_adaptive_transport_measure(
+        prior_measure, dm, info, θ_val, const_cache, ll_cache; b_star = b
+    )
+    mt === nothing && return nothing
+    θ_re = _symmetrize_psd_params(θu_re, get_fixed(get_model(dm)))
+    F = u -> _transport_logintegrand(u, prior_measure, dm, info, θ_re, const_cache, ll_cache)
+    eltype(θu_re) <: ForwardDiff.Dual || return _power_edge_measure(mt, F)
+    lifted = _ghq_lift_mode(F, mt.û, mt.S, ll_cache.re_kink)
+    lifted === nothing && return _power_edge_measure(mt, F)
+    return _power_edge_measure(AdaptiveTransportRE(prior_measure, lifted..., mt.n_b), F)
 end
 
 # At most this many Laplace random-effect coordinates are split jointly (2^K pieces for K kinks
@@ -671,6 +690,9 @@ function _ghq_kink_measure(
         const_cache::REConstantsCache, ll_cache::_LLCache, b_star; unbounded::Bool = true
     )
     ll_cache.re_kink || return nothing
+    return Base.invokelatest(_ghq_kink_measure_split, dm, info, θu_re, const_cache, ll_cache, b_star, unbounded)
+end
+function _ghq_kink_measure_split(dm, info, θu_re, const_cache, ll_cache, b_star, unbounded::Bool)
     θf = _laplace_floatize(θu_re)
     if !unbounded
         b_star === nothing && return nothing
@@ -806,7 +828,7 @@ function _ghq_box_mode(
     tol = 1.0e-6
     r = _re_kink_snap(dm, info, θf, const_cache, ll_cache, tctx, bounds, b, f(b), tol)
     if r === nothing
-        g = ForwardDiff.gradient(f, b, _logfb_grad_cfg(f, b), Val(false))
+        g = _logfb_gradient(f, b)
         all(isfinite, g) || return nothing
         (maximum(abs, g) <= tol && !_edge_reached(b, bounds)) && return b
         r = _edge_pin_kinks(f, b, g, lo, hi, tol, _edge_kinks(dm, info, tctx), nothing)
@@ -876,7 +898,7 @@ function _ghq_fallback_scale(F, x, dm, info, θ, const_cache, ll_cache, prior, s
     h = scale.hess
     negM = scale.fallback === :gauss_newton ?
         _focei_negH_batch(dm, info, θ, x, const_cache, ll_cache; interaction = true) :
-        -ForwardDiff.hessian(F, x)
+        -_fd(ForwardDiff.hessian, F, x)
     if all(v -> isfinite(_laplace_value(v)), negM)
         chol, _ = _laplace_cholesky_negH(
             -negM; jitter = h.jitter, max_tries = h.max_tries, growth = h.growth,
@@ -903,19 +925,19 @@ end
 # effects or a nonsmooth outcome, whose kinks can pin the mode, and with an indefinite H, where
 # b is no maximizer.
 function _ghq_lift_point(F, b::Vector{Float64}, P::AbstractMatrix, strict::Bool)
-    g = ForwardDiff.gradient(F, b)
+    g = _fd(ForwardDiff.gradient, F, b)
     r = map(_laplace_value, g)
     strict && maximum(abs, P * r; init = 0.0) > 1.0e-6 && return b
     x = b .+ P * (g .- r)
     eltype(x) <: ForwardDiff.Dual{<:Any, <:ForwardDiff.Dual} &&
-        (x = x .+ P * (ForwardDiff.gradient(F, x) .- r))
+        (x = x .+ P * (_fd(ForwardDiff.gradient, F, x) .- r))
     return x
 end
 
 # `_ghq_lift_point` (strict) with the exact, possibly indefinite, Hessian at b; a singular H
 # keeps the center fixed.
 function _ghq_lift_stationary(F, b::Vector{Float64})
-    H = map(_laplace_value, ForwardDiff.hessian(F, b))
+    H = map(_laplace_value, _fd(ForwardDiff.hessian, F, b))
     f = lu(-H; check = false)
     issuccess(f) || return b
     return _ghq_lift_point(F, b, inv(f), true)
@@ -928,7 +950,7 @@ end
 # the caller keeps the Float64 center and scale).
 function _ghq_lift_mode(F, x̂::AbstractVector, S0::AbstractMatrix, strict::Bool)
     x = _ghq_lift_point(F, Vector{Float64}(x̂), S0 * S0', strict)
-    return _ghq_lifted_rule(x, -ForwardDiff.hessian(F, x))
+    return _ghq_lifted_rule(x, -_fd(ForwardDiff.hessian, F, x))
 end
 
 # (x, S, log|det S|) with S S' = negH⁻¹, or `nothing`.
@@ -962,7 +984,7 @@ function _ghq_lift_nonsmooth(
     end
     x === nothing && return nothing
     negH = fisher ? _focei_negH_batch(dm, info, θ, x, const_cache, cache; interaction = true) :
-        -ForwardDiff.hessian(F, x)
+        -_fd(ForwardDiff.hessian, F, x)
     return _ghq_lifted_rule(x, negH)
 end
 
@@ -1048,13 +1070,13 @@ end
 
 # Pre-build all grids needed for this fit so concurrent use is thread-safe.
 function _prepopulate_ghq_cache(dm::DataModel, batch_infos, level)
-    if level === :auto || level isa _GHQTensorLevel
+    if level === :auto || level isa _TensorLevel
         for info in batch_infos
             n = get_n_b(info)
             n > 0 || continue
             lv = level === :auto ? _ghq_auto_batch_level(dm, info) : level
             lv isa Int && (get_sparse_grid(n, lv); continue)
-            _ghq_tensor_grid(nothing, n, lv.level) === nothing && get_sparse_grid(n, lv.level)
+            _ghq_tensor_grid(nothing, n, lv.level, _max_tensor_nodes(lv)) === nothing && get_sparse_grid(n, lv.level)
         end
         return nothing
     end
@@ -1073,9 +1095,9 @@ end
 # Node-count upper bound for a batch grid, without building it.
 function _batch_grid_bound(dm::DataModel, info::REBatchInfo, level)
     level === :auto && (level = _ghq_auto_batch_level(dm, info))
-    if level isa _GHQTensorLevel
+    if level isa _TensorLevel
         t = Float64(level.level)^get_n_b(info)
-        return t <= _GHQ_AUTO_MAX_NODES ? t : ghq_points_bound(get_n_b(info), level.level)
+        return t <= _max_tensor_nodes(level) ? t : ghq_points_bound(get_n_b(info), level.level)
     end
     level isa Int && return ghq_points_bound(get_n_b(info), level)
     dims, levels = _anisotropic_dims_levels(dm, info, level)
@@ -1376,7 +1398,7 @@ function _fit_model_scalar(
     converged = _postfit_converged(
         sol.retcode == SciMLBase.ReturnCode.Success, string(nameof(typeof(method))), dm,
         opt_use; niter = niter, f = mb === nothing ? obj_z : nothing,
-        g = z -> ForwardDiff.gradient(obj_z, z), z = sol.u,
+        g = z -> _objective_gradient(obj, z), z = sol.u,
         lb = use_bounds ? lb_z : nothing, ub = use_bounds ? ub_z : nothing,
         θt_start = θ0_free_t, θt_hat = θ_hat_t
     )

@@ -672,9 +672,10 @@ function _compute_uq_wald_no_re(
     # Pooled: η is the plug-in value of the RE distributions — a function of θ that
     # must be recomputed inside the objective so the Hessian carries the chain rule.
     pooled_strategies = is_pooled ? get_result(res).strategies : nothing
+    pooled_layout = is_pooled ? _pooled_eta_layout(dm) : nothing
     eta_for = function (θu)
         is_pooled || return ComponentArray()
-        return _compute_pooled_etas(dm, θu, pooled_strategies)
+        return _compute_pooled_etas(dm, θu, pooled_strategies, pooled_layout)
     end
 
     function _θu_from_active(x_active::AbstractVector)
@@ -739,21 +740,20 @@ function _compute_uq_wald_no_re(
         ll_cache_local = ll_cache isa Vector ? ll_cache[1] : ll_cache
         B = zeros(Float64, length(active_idx), length(active_idx))
         for i in eachindex(get_individuals(dm))
+            ind_i = view(get_individuals(dm), i:i)
+            layout_i = is_pooled ? _pooled_ind_layout(pooled_layout, i) : nothing
             obj_i = function (x_active::AbstractVector)
-                θu = _θu_from_active(x_active)
-                η = try
-                    eta_for(θu)
-                catch
+                θu = _symmetrize_psd_params(_θu_from_active(x_active), fe)
+                η_i = try
+                    is_pooled ?
+                        only(_compute_pooled_etas(dm, θu, pooled_strategies, layout_i, nothing, ind_i)) :
+                        ComponentArray()
+                catch err
+                    _is_numeric_error(err) || rethrow()
                     return Inf
                 end
-                # Non-pooled `eta_for` returns a single (empty) ComponentArray for the
-                # whole model; pooled returns one eta per individual. Only index in the
-                # pooled case — an empty ComponentArray is itself an AbstractVector, so a
-                # plain `isa AbstractVector` test would wrongly try to index it.
-                η_i = is_pooled ? η[i] : η
                 ll_i = _loglikelihood_individual(dm, i, θu, η_i, ll_cache_local)
-                ll_i == -Inf && return Inf
-                return Float64(-ll_i)
+                return -ll_i   # Float64(::Dual) would throw and force finite differences
             end
             g = _gradient_from_objective(
                 obj_i, xhat_active;
@@ -827,7 +827,7 @@ function _compute_uq_wald_re(
     )
     # see the no-RE path (#331); SAEMMAP/MCEMMAP add the log-prior (posterior-mode curvature)
     extra_use = _is_em_map(source_method) ?
-        _combine_add_terms(_MAPTerm(get_fixed(get_model(dm))), _fit_kw(res, :extra_objective, nothing)) :
+        _combine_add_terms(_MAPTerm(_em_priors(get_fixed(get_model(dm)), constants_use)), _fit_kw(res, :extra_objective, nothing)) :
         _fit_kw(res, :extra_objective, nothing)
     # Force SERIAL evaluation of the random-effects Laplace objective (EB solve + inner
     # logdet/Hessian) used to build the covariance. The threaded per-batch inner Hessian

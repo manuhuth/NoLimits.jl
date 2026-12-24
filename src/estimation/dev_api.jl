@@ -132,7 +132,10 @@ function solve_individual(
     get_de(model) === nothing && return NamedTuple()
     θ_re = symmetrize_psd_parameters(θ, get_fixed(model))
     η_ca = η isa NamedTuple ? ComponentArray(η) : η
-    dense && return _simulate_sol_accessors(dm, Int(idx), θ_re, η_ca)
+    if dense
+        acc = _simulate_sol_accessors(dm, Int(idx), θ_re, η_ca)
+        return acc isa _FailedSolve ? nothing : acc
+    end
     c = _dev_ll_cache(dm, cache)
     const_cov = get_const_cov(get_individuals(dm)[Int(idx)])
     pre = calculate_prede(model, θ_re, η_ca, const_cov)
@@ -2268,8 +2271,9 @@ sufficient statistics from [`saem_sufficient_statistics`](@ref)) against the car
 
 Pass `smoothed_state === nothing` on the first iteration (the SA state initializes to the
 current stats); thread the returned `new_smoothed_state` into the next call. `θ_updates` is a
-NamedTuple of natural-scale values for the closed-form-eligible parameters (keys in
-`constants` are dropped — user constants win, as in the fit). Reuses `_saem_builtin_smooth_stats`
+NamedTuple of natural-scale values for the closed-form-eligible parameters, inside their declared
+bounds (keys in `constants` are dropped — user constants win, as in the fit; `θ` must hold the
+constant values, because the spread is taken about a constant mean). Reuses `_saem_builtin_smooth_stats`
 and `_saem_builtin_updates_from_smoothed_stats` verbatim; annealing/SA floors are the
 federated driver's responsibility (control them through `γ`). The fit then also rescales the
 random effects (see `builtin_stats` in [`SAEM`](@ref)); this step needs the draws of all batches
@@ -2290,12 +2294,13 @@ function saem_closed_form_mstep(
     θ_re = symmetrize_psd_parameters(θ, get_fixed(get_model(dm)))
     updates = _saem_builtin_updates_from_smoothed_stats(
         dm, θ_re, new_state, cfg.resid_var_param, cfg.hmm_emission_params,
-        cfg.re_cov_params, cfg.re_mean_params
+        cfg.re_cov_params, cfg.re_mean_params; constants = constants
     )
     for k in keys(constants)
         haskey(updates, k) &&
             (updates = Base.structdiff(updates, NamedTuple{(k,)}((nothing,))))
     end
+    updates = _saem_clamp_constants_to_bounds(updates, get_fixed(get_model(dm)))
     return (θ_updates = updates, new_smoothed_state = new_state)
 end
 

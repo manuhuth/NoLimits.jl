@@ -31,6 +31,10 @@ end
 # method (`EnzymeCore.within_autodiff()`); without it the answer is always `false`.
 _nl_within_enzyme(::Any) = false
 
+# The function `f` of a rare branch, hidden from inference so that it is compiled only when it
+# runs. Not within Enzyme, whose type analysis fails on calls that are not inferred.
+@inline _rare(f) = _nl_within_enzyme(nothing) ? f : Base.inferencebarrier(f)
+
 # `true` only in Enzyme reverse mode, where a rule in NoLimitsEnzymeCoreExt replaces
 # `_nl_reverse_probe`. The `Ref` load keeps the probe from being constant-folded; outside
 # Enzyme the first test is a compile-time `false`.

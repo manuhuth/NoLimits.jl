@@ -3,6 +3,7 @@ using NoLimits
 using DataFrames
 using DataInterpolations
 using Distributions
+using ComponentArrays
 using Random
 using Lux
 using SciMLBase
@@ -718,4 +719,53 @@ end
     # σ_η = 1 (θ0) → std ≈ 1; σ_η = 20 (fitted) → std ≈ 20
     @test std(η_θ0) < 5.0
     @test std(η_fitted) > 5.0
+end
+
+@testset "simulate_data does not replace a column while tasks write to it" begin
+    # replacing a column inside the threaded loop loses the draws of the other tasks
+    df = DataFrame(n = [1, 2], m = [1, missing])
+    types = NoLimits._widen_sim_cols!(df, [:n, :m])
+    cols = (df.n, df.m)
+    NoLimits._set_sim_cell!(df, 1, :n, 7)
+    NoLimits._set_sim_cell!(df, 2, :m, 8)
+    @test df.n === cols[1] && df.m === cols[2]
+    NoLimits._narrow_sim_cols!(df, types)
+    @test df.n == [7, 2] && eltype(df.n) == Int
+end
+
+@testset "simulate_data returns NaN where the ODE solve fails" begin
+    model = @Model begin
+        @fixedEffects begin
+            k = RealNumber(0.1, scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @randomEffects begin
+            η = RandomEffect(Normal(0.0, 1.0); column = :ID)
+        end
+        @DifferentialEquation begin
+            D(x1) ~ k * exp(η) * x1^2
+        end
+        @initialDE begin
+            x1 = 1.0
+        end
+        @formulas begin
+            y ~ Normal(x1(t), 0.1 * x1(t))
+        end
+    end
+    df = DataFrame(ID = repeat(1:3; inner = 3), t = repeat([0.0, 2.0, 4.0], 3), y = 1.0)
+    dm = DataModel(set_solver_config(model; alg = Tsit5()), df; primary_id = :ID, time_col = :t)
+    # x = 1 / (1 - k exp(η) t) blows up before t = 4 for the second individual only
+    _, sim = Test.collect_test_logs(
+        () -> simulate_data(dm; random_effects = (; η = Dict(1 => 0.0, 2 => 2.0, 3 => 0.0)), rng = Xoshiro(1))
+    )
+    @test all(isnan, sim.y[4:6])
+    @test all(isfinite, sim.y[[1:3; 7:9]])
+    # also in the draws of a VPC, and `solve_individual` has no accessors to return
+    θ, ηs = NoLimits.get_θ0_untransformed(model.fixed.fixed), [ComponentArray(η = v) for v in (0.0, 2.0, 0.0)]
+    _, vals = NoLimits._simulate_obs(dm, θ, ηs, :y, Xoshiro(1), nothing)
+    @test all(isnan, vals[2]) && all(isfinite, [vals[1]; vals[3]])
+    @test NoLimits.solve_individual(dm, 2, θ, ηs[2]; dense = true) === nothing
+    @test NoLimits.solve_individual(dm, 1, θ, ηs[1]; dense = true).x1(2.0) ≈ 1.25 rtol = 1.0e-3
 end

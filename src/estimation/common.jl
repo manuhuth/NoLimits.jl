@@ -96,7 +96,8 @@ of it, so `res isa FrequentistREResult` and dispatch on `::FrequentistREResult` 
 Fields: `solution`, `objective`, `iterations`, `raw`, `notes`, plus the optional `eb_modes`
 (random-effect modes), `eta_vec`, and `strategies` (`nothing` when a method does not use them).
 
-`solution` is the optimizer's own object, kept for provenance: it holds only the free
+`solution` is the optimizer's own object (in the runs of a [`Multistart`](@ref) only its
+minimizer), kept for provenance: it holds only the free
 parameters in optimizer coordinates, which for Laplace/FOCEI with `precondition = true` is
 the preconditioned offset `z` rather than the transformed θ. Use
 [`get_params`](@ref) for parameters.
@@ -279,9 +280,10 @@ Configuration for Monte Carlo marginal log-likelihood integration used by
 - `sampler`: MCMC sampler used when `mode = :turing`; `nothing` (default) uses
   `AdaptiveNoLimitsMH()`. Turing samplers (e.g. `MH()`, `NUTS(0.65)`) need `import Turing`.
   Ignored for `:prior`.
-- `n_warmup::Int = 500`: the chain runs `max(n_warmup, 50)` kept steps; adaptive
+- `n_warmup::Int = 5000`: the chain runs `max(n_warmup, 50)` kept steps; adaptive
   Hamiltonian Turing samplers (e.g. `NUTS`) run `n_warmup` additional, discarded
-  adaptation steps first. Ignored for `:prior`.
+  adaptation steps first. A chain too short to cover the posterior gives a value far too
+  low, mostly with a warning about the effective sample size. Ignored for `:prior`.
 - `rng::Union{Nothing, AbstractRNG} = nothing`: random number generator.
   `nothing` (default) means the RNG is inherited from `get_loglikelihood_quadrature`'s
   `seed` argument, ensuring reproducibility without setting it explicitly here.
@@ -299,7 +301,7 @@ function MCIntegrator(;
         n_samples::Int = 1000,
         mode::Union{Symbol, AbstractString} = :turing,
         sampler = nothing,
-        n_warmup::Int = 500,
+        n_warmup::Int = 5000,
         rng::Union{Nothing, AbstractRNG} = nothing
     )
     mode = _as_symbol(mode)
@@ -912,12 +914,17 @@ end
 # is nondeterministic, so `f` must write results by `k` and callers reduce afterwards.
 function _greedy_foreach(f, n::Int, ntasks::Int)
     next = Threads.Atomic{Int}(0)
-    @sync for c in 1:min(ntasks, n)
-        Threads.@spawn while true
-            k = Threads.atomic_add!(next, 1) + 1
-            k > n && break
-            f(k, c)
+    try
+        @sync for c in 1:min(ntasks, n)
+            Threads.@spawn while true
+                k = Threads.atomic_add!(next, 1) + 1
+                k > n && break
+                f(k, c)
+            end
         end
+    catch
+        next[] = n   # Ctrl-C reaches only the waiting caller: the tasks must not take new items
+        rethrow()
     end
     return nothing
 end
@@ -2149,18 +2156,18 @@ function _ebe_grad_norms(
         )
         # a coordinate held on a support edge by an outward slope (#525), or at a kink of the
         # random-effect density (#607), is at its mode
-        coords = ebe_cache.edge ? _edge_coords(dm, info, θu, b, ll_local) : nothing
-        ebe_cache.edge && (g = _re_kink_project(g, dm, info, θu, b, ll_local))
-        ebe_cache.edge && (g = _edge_hold_project(g, dm, info, θu, b, ll_local))
+        coords = ebe_cache.edge ? Base.invokelatest(_edge_coords, dm, info, θu, b, ll_local) : nothing
+        ebe_cache.edge && (g = Base.invokelatest(_re_kink_project, g, dm, info, θu, b, ll_local))
+        ebe_cache.edge && (g = Base.invokelatest(_edge_hold_project, g, dm, info, θu, b, ll_local))
         gn = _edge_projected_norm(_ebe_grad_scaled(g, _ebe_mode_hess(ebe_cache, bi, b)), coords)
         # a mode on a kink of a Laplace outcome is judged on its active set, with the held
         # edges as further constraints (#510)
         if gn > 0
             ks = coords === nothing ?
                 _kink_detect!(ebe_cache, bi, dm, info, θu, b, const_cache, ll_local) :
-                _edge_kink_set(dm, info, θu, b, const_cache, ll_local, bi, ebe_cache, coords)
+                Base.invokelatest(_edge_kink_set, dm, info, θu, b, const_cache, ll_local, bi, ebe_cache, coords)
             kn = ks === nothing ? nothing :
-                _kink_stationarity_norm(dm, info, θu, b, const_cache, ll_local, ks)
+                Base.invokelatest(_kink_stationarity_norm, dm, info, θu, b, const_cache, ll_local, ks)
             kn === nothing || (gn = kn)
         end
         norms[bi] = isfinite(gn) ? Float64(gn) : Inf
@@ -3615,7 +3622,8 @@ The integration measure for AGHQ is
     b = b* + S * z,  z ~ N(0, I)
 
 where **b*** is the empirical-Bayes mode and **S** is the lower Cholesky factor of
-(-H)⁻¹ (S S' = (-H)⁻¹), with H the Hessian of log p(b | y, θ) at b*. The log-correction
+(-H)⁻¹ (S S' = (-H)⁻¹), with H the Hessian of log p(b | y, θ) at b*. Where S is more than
+two prior SDs wide it is shortened, so that the nodes cover the integrand. The log-correction
 
     logcorrection(z) = log p(b* + Sz | θ) + log|det(S)| + ½‖z‖² + ½d·log(2π)
 
@@ -3632,9 +3640,9 @@ Laplace, FOCEI, VEM, SAEM, MCEM, GHQuadrature.
 # Keyword Arguments
 - `level`: Smolyak accuracy level. The default `:auto` starts at the level of a
   `GHQuadrature` fit (otherwise at the `GHQuadrature(level = :auto)` base level `L`: 3, or
-  5, 7 or 4 for bounded random effects, see [`GHQuadrature`](@ref)) and refines it. Its
-  grids are those of `GHQuadrature(level = :auto)`: a batch of several random effects uses
-  the full tensor grid while it has at most 2000 nodes, else the Smolyak grid; after a
+  5, 7 or 4 for bounded random effects, see [`GHQuadrature`](@ref)) and refines it. A
+  batch of several random effects uses the full tensor grid while it has at most 10 000
+  nodes (2000 in a `GHQuadrature(level = :auto)` fit), else the Smolyak grid; after a
   `GHQuadrature` fit with an integer or `NamedTuple` level, Smolyak grids. With scalar random
   effects it compares level L with 2L + 1, as the `GHQuadrature(level = :auto)` fit does,
   and returns the finer value once the two agree within 0.01 nats. With
@@ -3693,6 +3701,7 @@ function get_loglikelihood_quadrature(
         :get_loglikelihood_quadrature
     )
     jitter = 1.0e-6
+    _WARNED_MC_WEIGHTS[] = false
     ode_args, ode_kwargs = _fit_ode_settings(res, ode_args, ode_kwargs)
     max_level === nothing || max_level >= 1 ||
         throw(ArgumentError("max_level must be a positive integer or nothing; got $(max_level)."))
@@ -3851,7 +3860,7 @@ function _quadrature_batch_ll(
             else
                 mk = _ghq_kink_measure(dm, info, θu_re, const_cache, ll_cache, b_star)
                 mk !== nothing ? mk : build_centered_re_measure(
-                        b_star, info, bi, θu_re, const_cache, dm, ll_cache
+                        b_star, info, bi, θu_re, const_cache, dm, ll_cache; bounded = true
                     )
             end
             if re_measure !== nothing
@@ -3936,6 +3945,7 @@ end
 
 const _QUAD_AUTO_MAX_LEVEL_SCALAR = 255
 const _QUAD_AUTO_MAX_LEVEL_MULTI = 15
+const _QUAD_AUTO_MAX_NODES = 10_000
 
 function _quadrature_auto_level(dm::DataModel, res::FitResult, kw; tol = 1.0e-2, max_level = nothing)
     cre = _res_constants_re(res, kw.constants_re)
@@ -3947,10 +3957,10 @@ function _quadrature_auto_level(dm::DataModel, res::FitResult, kw; tol = 1.0e-2,
     _, batch_infos, _ = _build_re_chart_batch_infos(dm, cre)
     infos = [info for info in batch_infos if get_n_b(info) > 0]
     fit_lvl = get_result(res) isa GHQuadratureResult ? _ghq_fit_level(res) : :auto
-    # the grid choice of `GHQuadrature(level = :auto)`: tensor grids within the node budget (#695)
+    # the grid choice of `GHQuadrature(level = :auto)` (#695), with tensor grids up to the node budget here
     tensor = fit_lvl isa _GHQTensorLevel ||
         (fit_lvl === :auto && any(info -> _ghq_auto_batch_level(dm, info) isa _GHQTensorLevel, infos))
-    rule(l) = tensor ? _GHQTensorLevel(l) : l
+    rule(l) = tensor ? _QuadTensorLevel(l) : l
     fit_lvl isa _GHQTensorLevel && (fit_lvl = fit_lvl.level)
     lvl = fit_lvl isa Integer ? Int(fit_lvl) :
         maximum((_ghq_auto_level(dm, info) for info in infos); init = 3)
@@ -3959,7 +3969,7 @@ function _quadrature_auto_level(dm::DataModel, res::FitResult, kw; tol = 1.0e-2,
         (max_level = scalar ? _QUAD_AUTO_MAX_LEVEL_SCALAR : _QUAD_AUTO_MAX_LEVEL_MULTI)
     ll(l) = _loglikelihood_quadrature_level(dm, res, rule(l); kw..., rng = copy(kw.rng), kink_check = l == lvl)
     # same node budget at which _check_batch_grid_sizes starts warning
-    fits(l) = all(info -> _batch_grid_bound(dm, info, rule(l)) <= 10_000, infos)
+    fits(l) = all(info -> _batch_grid_bound(dm, info, rule(l)) <= _QUAD_AUTO_MAX_NODES, infos)
     return _quadrature_auto_search(ll, fits, lvl, max_level, scalar, tol; rule)
 end
 
@@ -4442,7 +4452,7 @@ function fit_model(
         (pooled_init === false && isempty(fit_options_pooled_init)) ||
             throw(ArgumentError("precision = Float32 does not support pooled_init."))
         _check_precision(dm, method, precision)
-        return _fit_model_float32(dm, method, args...; float32_polish, store_data_model, _ad_hint, kwargs...)
+        return Base.invokelatest(_fit_model_float32, dm, method, args...; float32_polish, store_data_model, _ad_hint, kwargs...)
     end
     _reset_numeric_warnings!()
     # An all-missing outcome frame fits to objective 0.0 and reports success (#208, #212).
@@ -4478,15 +4488,17 @@ function fit_model(
         if pooled_init === false
             isempty(fit_options_pooled_init) ||
                 @warn "fit_options_pooled_init is ignored because pooled_init is false."
-            return _fit_model(
-                dm, method, args...; store_data_model = store_data_model, kwargs...
+            # `invokelatest`: a direct call compiles the driver a second time at the inexact type
+            # of `kwargs`, and with it the Pooled driver of the branch below.
+            return Base.invokelatest(
+                _fit_model, dm, method, args...; store_data_model = store_data_model, kwargs...
             )
         end
-        θ_init = _pooled_init_theta(
-            dm, _base_method(method), pooled_init, fit_options_pooled_init, kwargs
+        θ_init = Base.invokelatest(
+            _pooled_init_theta, dm, _base_method(method), pooled_init, fit_options_pooled_init, kwargs
         )
         kw = merge(kwargs, (theta_0_untransformed = θ_init,))
-        return _fit_model(dm, method, args...; store_data_model = store_data_model, kw...)
+        return Base.invokelatest(_fit_model, dm, method, args...; store_data_model = store_data_model, kw...)
     catch e
         unwrapped = _nl_unwrap_exception(e)
         _is_forwarddiff_dual_methoderror(unwrapped) &&
@@ -4670,19 +4682,10 @@ end
         dm::DataModel, idx::Int; obs_only::Bool = true
     )
     get_de(get_model(dm)) !== nothing && return false
-    re_names = get_re_names(get_random(get_model(dm)))
-    isempty(re_names) && return false
-    info = get_re_group_info(dm).index_by_individual
-    for re in re_names
-        re_info = getfield(info, re)
-        positions = obs_only ? re_info.unique_pos_obs[idx] : re_info.unique_pos_all[idx]
-        isempty(positions) && continue
-        first_pos = positions[1]
-        @inbounds for k in 2:length(positions)
-            positions[k] != first_pos && return true
-        end
+    # over the tuple of effects: a lookup by name is a run-time field access per likelihood call
+    return any(values(get_re_group_info(dm).index_by_individual)) do re_info
+        !allequal(obs_only ? re_info.unique_pos_obs[idx] : re_info.unique_pos_all[idx])
     end
-    return false
 end
 
 @inline function _row_random_effects_at(
@@ -4966,9 +4969,9 @@ end
 # `tstops` always merged (empty vector when the DE reads no dynamic covariate): a
 # conditional merge would make the return a Union of two NamedTuple types, which is the
 # shape the comment above says breaks Enzyme.
-@inline function _ll_prob_kwargs(cb, saveat_use, tstops)
-    base = saveat_use === nothing ? (dense = true, tstops = tstops) :
-        (saveat = saveat_use, save_everystep = false, dense = false, tstops = tstops)
+@inline function _ll_prob_kwargs(cb, saveat_use, tstops, maxiters)
+    base = saveat_use === nothing ? (dense = true, tstops = tstops, maxiters = maxiters) :
+        (saveat = saveat_use, save_everystep = false, dense = false, tstops = tstops, maxiters = maxiters)
     return cb === nothing ? base : merge(base, (callback = cb,))
 end
 
@@ -5047,8 +5050,8 @@ function _ll_known_time_args(dm::DataModel)
     return unique!(reduce(vcat, (q[3] for q in queries); init = Any[]))
 end
 
-function _ll_build_prob_template(f!_use, u0, tspan, p_flat, cb, saveat_use, tstops)
-    kw = _ll_prob_kwargs(cb, saveat_use, tstops)
+function _ll_build_prob_template(f!_use, u0, tspan, p_flat, cb, saveat_use, tstops, maxiters)
+    kw = _ll_prob_kwargs(cb, saveat_use, tstops, maxiters)
     return ODEProblem{true, SciMLBase.FullSpecialize}(f!_use, u0, tspan, p_flat; kw...)
 end
 
@@ -5088,7 +5091,7 @@ function (cr::_CrossingReset)()
         cr.refs[k][] = cr.tinits[k]
     end
     cr.events === nothing ||
-        copyto!(get_infusion_rates(cr.events), get_init_infusion_rates(cr.events))
+        _has_infusions(cr.events) && copyto!(get_infusion_rates(cr.events), get_init_infusion_rates(cr.events))
     return nothing
 end
 
@@ -5099,7 +5102,7 @@ end
 # A ForwardDiff failure inside an Rmath-backed `logpdf` surfaces as an opaque
 # `MethodError: Float64(::ForwardDiff.Dual)` from deep inside the optimizer (#326). One
 # gradient at the start point turns that into an actionable message, and it builds the
-# same specialization the optimizer needs anyway.
+# same specialization the optimizer needs anyway (`_objective_gradient`).
 #
 # Only a Dual argument counts as the cause: the same call with Float64 in place of each
 # Dual must have a method. A wrong arity or a non-callable object whose type merely
@@ -5114,10 +5117,18 @@ _is_dual_arg(a) = a isa ForwardDiff.Dual || a isa AbstractArray{<:ForwardDiff.Du
 _undual_argtype(a) = a isa ForwardDiff.Dual ? Float64 :
     a isa AbstractArray{<:ForwardDiff.Dual} ? Array{Float64, ndims(a)} : Core.Typeof(a)
 
+# Gradient of the objective `obj(z, p)` with the tag that the optimizer's own gradient has
+# (`Tag(obj, eltype(z))`, DifferentiationInterface). With another tag Julia would compile the
+# whole objective again for this call.
+function _objective_gradient(obj, z)
+    cfg = _fd(ForwardDiff.GradientConfig, nothing, z, ForwardDiff.Chunk(z), ForwardDiff.Tag(obj, eltype(z)))
+    return _fd(ForwardDiff.gradient, z -> obj(z, SciMLBase.NullParameters()), z, cfg, Val(false))
+end
+
 function _probe_forwarddiff_objective(obj, adtype, z0, method)
     adtype isa Optimization.AutoForwardDiff || return nothing
     try
-        ForwardDiff.gradient(z -> obj(z, nothing), z0)
+        _objective_gradient(obj, z0)
     catch err0
         # threaded likelihoods wrap the MethodError in TaskFailed/CompositeException (#484)
         err = _nl_unwrap_exception(err0)
@@ -5517,7 +5528,7 @@ function _cf_hybrid_solve(
     u0N = vcat(collect(u0)[n_idx], float(tspan[1]))
     g! = _CFReducedRHS(get_de_f(get_de(model)), compiled, L_sol, cf, n_idx, n, float(tspan[2]))
     # Problem-level `tstops` (dynamic-covariate knots), so `ode_kwargs` can still override.
-    prob = ODEProblem(g!, u0N, tspan, nothing; tstops = tstops)
+    prob = ODEProblem(g!, u0N, tspan, nothing; tstops = tstops, maxiters = _ode_maxiters(length(tstops)))
     kw = saveat === nothing ? merge(solve_kwargs, (; dense = true)) :
         merge(solve_kwargs, (; saveat = saveat, save_everystep = false, dense = false))
     N_sol = _solve_with_fallback(
@@ -5566,7 +5577,7 @@ end
 # solve tails (flat-p templates + saveat + crossings vs dense) stay at each call site.
 @inline function _solve_preamble(
         dm::DataModel, ind::Individual, θ, η_ind, pre, helpers, model_funs, events,
-        layout_hint = nothing
+        layout_hint = nothing, dyn = get_dyn(get_series(ind))
     )
     model = get_model(dm)
     const_cov = get_const_cov(ind)
@@ -5575,7 +5586,7 @@ end
         random_effects = η_ind,
         constant_covariates = const_cov,
         varying_covariates = merge(
-            (t = get_vary(get_series(ind)).t[1],), get_dyn(get_series(ind))
+            (t = get_vary(get_series(ind)).t[1],), dyn
         ),
         helpers = helpers,
         model_funs = model_funs,
@@ -5633,7 +5644,7 @@ end
 
 # Slots carried as layout constants must not hold duals (they would bypass compression).
 @inline _layout_dual_free(layout::NamedTuple) = all(_slot_dual_free, values(layout))
-@inline _slot_dual_free(::DEVarSlot) = true
+@inline _slot_dual_free(::Union{DEVarSlot, DEVarNamed}) = true
 @inline _slot_dual_free(::DEVarConst{<:Union{Bool, Integer, AbstractArray{Bool}, AbstractString, Symbol}}) = true
 @inline _slot_dual_free(_) = false
 
@@ -5734,9 +5745,13 @@ function _ll_solve_de(
     model = get_model(dm)
     ind = get_individuals(dm)[idx]
     events = cache.event_cbs === nothing ? nothing : cache.event_cbs[idx]
+    # the interpolants owned by this cache (`_build_vary_cache_individual`): evaluating one can
+    # write to it, and concurrent fits share the DataModel's
+    dyn, rows = get_dyn(get_series(ind)), cache.vary_cache[idx]
+    isempty(dyn) || isempty(rows) || (dyn = NamedTuple{keys(dyn)}(rows[1]))
     compiled, u0, cb, infusion_rates = _solve_preamble(
         dm, ind, θ, η_ind, pre, cache.helpers, cache.model_funs, events,
-        cache.state_layout
+        cache.state_layout, dyn
     )
     # T must cover the vars eltype too (η/θ can enter the RHS without entering
     # u0) — pack once with the promoted type, reuse for template and remake.
@@ -5780,12 +5795,13 @@ function _ll_solve_de(
     eager = infusion_rates !== nothing
     if isempty(crossings)
         prob = cache.prob_templates === nothing ? nothing : cache.prob_templates[idx]
-        if prob === nothing
+        # Bool, integer and tuple preDE values sit in the layout and can change with θ and η.
+        if prob === nothing || _flat_rhs_layout(prob.f.f) !== layout
             saveat_use = _ll_saveat(cache, idx, ind)
             tstops = (saveat_use === nothing && cache.dense_tstops !== nothing) ?
                 cache.dense_tstops[idx] : get_tstops(ind)
             prob = _ll_build_prob_template(
-                f!_use, u0, get_tspan(ind), p_flat, cb, saveat_use, tstops
+                f!_use, u0, get_tspan(ind), p_flat, cb, saveat_use, tstops, _ode_maxiters(ind)
             )
             if cache.prob_templates !== nothing
                 cache.prob_templates[idx] = prob
@@ -5818,7 +5834,7 @@ function _ll_solve_de(
         cbk, cbj = _crossing_callbacks(sidx, c, r, fired)
         cbset = cb === nothing ? cbk : SciMLBase.CallbackSet(cbk, cb, cbj)
         prob = ODEProblem{true, SciMLBase.FullSpecialize}(
-            f!_use, u0_T, get_tspan(ind), p_flat; _ll_prob_kwargs(cbset, saveat_use, get_tstops(ind))...
+            f!_use, u0_T, get_tspan(ind), p_flat; _ll_prob_kwargs(cbset, saveat_use, get_tstops(ind), _ode_maxiters(ind))...
         )
         sol = _ll_ode_solve_baked(cache, prob, _CrossingReset((r,), [fired], (tinit,), events); eager = eager)
         SciMLBase.successful_retcode(sol) || return _ll_failed(k, sol.retcode)
@@ -5909,7 +5925,7 @@ function _ll_solve_de_crossings(
         SciMLBase.CallbackSet(cross_cbs..., cb, jump_cbs...)
     end
     prob = ODEProblem{true, SciMLBase.FullSpecialize}(
-        f!_use, u0_T, get_tspan(ind), p_flat; _ll_prob_kwargs(cbset, saveat_use, get_tstops(ind))...
+        f!_use, u0_T, get_tspan(ind), p_flat; _ll_prob_kwargs(cbset, saveat_use, get_tstops(ind), _ode_maxiters(ind))...
     )
     sol = _ll_ode_solve_baked(
         cache, prob, _CrossingReset(reset_refs, reset_fireds, reset_tinits, events);
@@ -6426,9 +6442,13 @@ function _xsplit_w(dm::DataModel, θ::ComponentArray)
     for (_, s) in Base.pairs(get_re_syms(get_random(model)))
         union!(re_syms, s)
     end
+    return _flat_positions(θ, (n for n in rb.wcover if !(n in re_syms) && hasproperty(θ, n)))
+end
+
+# Positions of the entries of the parameters `names` in the flat θ.
+function _flat_positions(θ::ComponentArray, names)
     m = ComponentArray(zeros(length(θ)), getaxes(θ))
-    for n in rb.wcover
-        (n in re_syms || !hasproperty(m, n)) && continue
+    for n in names
         v = getproperty(m, n)
         v isa AbstractArray ? (v .= 1) : setproperty!(m, n, 1.0)
     end
@@ -6452,7 +6472,7 @@ function _xsplit_vjp!(grad, dm::DataModel, batch_infos, θ, cache, sink, bis)
         end
         s
     end
-    grad .+= ForwardDiff.gradient(f, θ)
+    grad .+= _fd(ForwardDiff.gradient, f, θ)
     return grad
 end
 
@@ -6860,7 +6880,7 @@ end
 # (a function barrier where they are not inferred, as on the rowwise path). Returns `(v, status)`:
 # `:ok` (add v), `:prior` (missing observation, prior updated), `:bad` (likelihood -Inf).
 function _hmm_row_column(
-        dist, y, j::Int, hmm_seen, hmm_init, hmm_has_prior, hmm_priors, ::Type{T_hmm}
+        dist, y, j::Int, hmm_seen, hmm_init, hmm_has_prior, hmm_priors, hmm_behind, ::Type{T_hmm}
     ) where {T_hmm}
     if !hmm_seen[j]
         init_probs = dist isa CoarsedObservedStatesMarkovModel ?
@@ -6887,6 +6907,7 @@ function _hmm_row_column(
     end
     v = res[1]
     isfinite(v) || return (T_hmm(-Inf), :bad)
+    T_hmm <: ForwardDiff.Dual && (hmm_behind[j] |= _hmm_behind(something(prior, init_p), res[2]))
     hmm_priors[j] = res[2]
     hmm_has_prior[j] = true
     return (convert(T_hmm, v), :ok)
@@ -6920,6 +6941,7 @@ function _hmm_filter_state(n_cols::Int, ::Type{T}) where {T}
     return (
         falses(n_cols), Vector{Vector{T}}(undef, n_cols),
         falses(n_cols), Vector{Vector{T}}(undef, n_cols),
+        falses(n_cols),      # duals: a state fell behind (`_hmm_behind`)
     )
 end
 
@@ -6991,26 +7013,27 @@ end
 
 function _ll_rows_hmm_adjoint(
         obs_f::F, ctx::C, sol_acc::SA, const_cov::CC, obs_series::OS,
-        vrows::Vector{V}, i_start::Int, ::Type{T}
+        vrows::Vector{V}, i_start::Int, ::Type{T}, behind::Bool = false
     ) where {F, C, SA, CC, OS, V, T}
     obs1 = obs_f(ctx, sol_acc, const_cov, vrows[i_start])
     col = _single_dt_hmm_col(obs1, obs_series)
     col === nothing && return nothing
     return _ll_rows_hmm_adjoint_col(
         obs_f, ctx, sol_acc, const_cov, obs_series, vrows, i_start, col,
-        getproperty(obs1, typeof(col).parameters[1]), T
+        getproperty(obs1, typeof(col).parameters[1]), T, behind
     )
 end
 
 function _ll_rows_hmm_adjoint_col(
         obs_f::F, ctx::C, sol_acc::SA, const_cov::CC, obs_series::OS,
-        vrows::Vector{V}, i_start::Int, ::Val{col}, d1::D, ::Type{T}
+        vrows::Vector{V}, i_start::Int, ::Val{col}, d1::D, ::Type{T}, behind::Bool
     ) where {F, C, SA, CC, OS, V, col, D <: _AdjCTHMM, T}
     # Shared generator object and data-valued Δt (the hoisted case); otherwise generic.
     d1.Δt isa ForwardDiff.Dual && return nothing
     Q = d1.transition_matrix
-    # Without partials of this Dual level in Q (Laplace's η-Hessian) the generic Dual filter is cheaper.
-    T <: ForwardDiff.Dual && !(eltype(Q) <: ForwardDiff.Dual{ForwardDiff.tagtype(T)}) && return nothing
+    # Without partials of this Dual level in Q (Laplace's η-Hessian) the generic Dual filter is
+    # cheaper; it calls back with `behind` where it can differ from the Float64 filter.
+    T <: ForwardDiff.Dual && !behind && !(eltype(Q) <: ForwardDiff.Dual{ForwardDiff.tagtype(T)}) && return nothing
     K = d1.n_states
     n = length(vrows) - i_start + 1
     Δts = Vector{Float64}(undef, n)
@@ -7069,7 +7092,7 @@ end
 
 function _ll_rows_hmm_adjoint_col(
         obs_f::F, ctx::C, sol_acc::SA, const_cov::CC, obs_series::OS,
-        vrows::Vector{V}, i_start::Int, ::Val{col}, d1::D, ::Type{T}
+        vrows::Vector{V}, i_start::Int, ::Val{col}, d1::D, ::Type{T}, ::Bool
     ) where {F, C, SA, CC, OS, V, col, D, T}
     M = typeof(d1.transition_matrix)
     K = d1.n_states
@@ -7173,10 +7196,16 @@ function _ll_rows_hmm(
     end
     fs = _hmm_filter_state(length(obs_series), T)
     ll = zero(T)
+    retry = T <: ForwardDiff.Dual && _HMM_DT_ADJOINT[]
     for i in i_start:length(vrows)
         obs = obs_f(ctx, sol_acc, const_cov, vrows[i])
         ll, ok = _hmm_accum_cols(ll, obs, obs_series, i, fs)
         ok || return T(-Inf)
+        if retry && any(last(fs))
+            retry = false
+            r = _ll_rows_hmm_adjoint(obs_f, ctx, sol_acc, const_cov, obs_series, vrows, i_start, T, true)
+            r === nothing || return r
+        end
     end
     return ll
 end
@@ -7648,10 +7677,10 @@ function _build_ll_cache_single(
         vary_cache = nothing,
         rowbatch_ok = nothing,
         xstack_ok = false,
-        twin = nothing
+        twin = nothing,
+        alg = _resolve_ode_alg(get_solver_config(get_model(dm)).alg, dm)
     )
     solver_cfg = get_solver_config(get_model(dm))
-    alg = _resolve_ode_alg(solver_cfg.alg)
     prob_templates = get_de(get_model(dm)) === nothing ? nothing :
         Vector{Any}(undef, length(get_individuals(dm)))
     if prob_templates !== nothing
@@ -7697,6 +7726,44 @@ function _build_ll_cache_single(
             ),
         false
     )
+end
+
+# Whether the solves at the start values and the prior means of the random effects are so stiff
+# that the solver pair is faster than `Tsit5`: more than 70 % of all steps are limited by
+# stability (break-even in the benchmarks: 60 to 80 %).
+function _ode_stiff_at_start(dm::DataModel)
+    known = dm.ode_stiff[]
+    known === missing || return known::Bool
+    de = get_de(get_model(dm))
+    (de === nothing || _cf_is_whole(get_closed_form_plan(dm))) && return dm.ode_stiff[] = false
+    # one probe at a time: it swaps global flags, and parallel starts can use the first result
+    return lock(() -> _probe_ode_stiffness!(dm), _ODE_PROBE_LOCK)
+end
+
+const _ODE_PROBE_LOCK = ReentrantLock()
+
+function _probe_ode_stiffness!(dm::DataModel)
+    known = dm.ode_stiff[]
+    known === missing || return known::Bool
+    steps = [0, 0]
+    # The probe may run out of steps; the real solves then use the stiff pair and must still warn.
+    # No log output either, because a fit that starts meanwhile sets the flags back.
+    warned = map(w -> Threads.atomic_xchg!(w, true), (_WARNED_SOLVE_DROP, _WARNED_NUMERIC_ERROR))
+    try
+        with_logger(NullLogger()) do
+            cache = _build_ll_cache_single(dm; alg = _DefaultODEAlg(false, steps), force_saveat = true)
+            θ = get_θ0_untransformed(get_fixed(get_model(dm)))
+            η = _build_mean_eta(dm, θ)
+            for i in eachindex(get_individuals(dm))
+                _loglikelihood_individual(dm, i, θ, isempty(η) ? ComponentArray() : η[i], cache)
+            end
+        end
+    catch err    # the fit itself reports a model that cannot be evaluated at the start values
+        err isa InterruptException && rethrow()
+    finally
+        _WARNED_SOLVE_DROP[], _WARNED_NUMERIC_ERROR[] = warned
+    end
+    return dm.ode_stiff[] = steps[2] > 0.7 * steps[1]
 end
 
 function _dm_time_offsets_dynamic(dm::DataModel)

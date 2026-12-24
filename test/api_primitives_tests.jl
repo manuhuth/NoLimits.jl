@@ -1808,6 +1808,17 @@ end
     @test NoLimits.get_likelihood_weights(dmr) == [0.5, 3.0, 1.5, 0.25]
     @test NoLimits.get_weights(dmr) === nothing
     θ = NoLimits.get_θ0_untransformed(NoLimits.get_fixed(model))
+    # The modes of η_s are found also when the spread of η_e is almost 0 (block-arrow and dense batch).
+    θs = copy(θ)
+    θs.ω_e = 1.0e-10
+    for (dm, d) in ((dm0, df), (dmd, vcat(df, dup)))
+        r = d.y .- θ.a .- 0.2 .* d.t
+        exact = [
+            sum(r[d.SUBJ .== s]) / θ.σ^2 / (count(==(s), d.SUBJ) / θ.σ^2 + 1 / θ.ω_s^2) for s in unique(d.SUBJ)
+        ]
+        bs = reduce(vcat, NoLimits.empirical_bayes(dm, θs; serialization = ser))
+        @test sort(filter(x -> abs(x) > 1.0e-6, bs)) ≈ sort(exact) rtol = 1.0e-6
+    end
     # experiment A of dmv takes the block-arrow path, its duplicate copy the dense one
     _, bisv, ccv = NoLimits.build_re_batch_infos(dmv, NamedTuple())
     _, bisd, ccd = NoLimits.build_re_batch_infos(dmd, NamedTuple())
@@ -2153,4 +2164,16 @@ end
     cv = cross_validate(mkn(dfn; likelihood_weights = :v), 2; rng = Random.MersenneTwister(3))
     sw = get_obs_scores(fit_cv(cv, NoLimits.MLE(); rng = Random.MersenneTwister(1)))
     @test sw.weight == [id == 1 ? 2.0 : 1.0 for id in sw.individual]
+end
+
+@testset "empirical Bayes modes in large units" begin
+    U = 1.0e6                                             # unit of the outcome and of the random effect
+    df = copy(fx_re_df())
+    df.y .*= U
+    dm = DataModel(fx_re_model(), df; primary_id = :ID, time_col = :t)
+    θ = copy(NoLimits.get_θ0_untransformed(dm.model.fixed.fixed))
+    θ.a, θ.σ, θ.ω = 0.0, 0.1U, 0.5U
+    bs = NoLimits.empirical_bayes(dm, θ; ebe_options = NoLimits.EBEOptions(), serialization = _SER)
+    exact = [sum(g.y) / θ.σ^2 / (nrow(g) / θ.σ^2 + 1 / θ.ω^2) for g in groupby(df, :ID)]
+    @test sort([only(b) for b in bs]) ≈ sort(exact) rtol = 1.0e-6     # `bs` is in batch order
 end

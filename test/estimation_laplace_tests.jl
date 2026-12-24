@@ -17,6 +17,7 @@ using SciMLBase
 using OrdinaryDiffEq
 using ForwardDiff
 import Optimisers
+using Statistics
 
 # Consolidated Laplace tests, part 1 of 4 (estimation_laplace2_tests.jl to
 # estimation_laplace4_tests.jl; split for CI shard balance, the parts run in different shards).
@@ -683,14 +684,13 @@ end
         NoLimits._ba_theta_ctxs(st, curv, dm, θ, cc, cache, nothing, b; pctx = pctx)
         @test _RE_TAP[] == 0
         # gradient: n for the parent context, then per individual one run in the one-pass
-        # Jacobian and one in the prior's θ pass; FOCEI takes ∂ log f/∂θ from a separate
-        # θ gradient (n more). FOCE also takes that θ gradient but differentiates all of θ in
-        # the one-pass Jacobian (its curvature depends on the prior mean, #423), so it has
-        # no prior θ pass (9); its shared prior mean comes from the representative's run
+        # Jacobian and one in the prior's θ pass. The FOCE curvature takes ∂ log f/∂θ of this
+        # log-joint from a separate θ gradient (n more) but differentiates all of θ in the
+        # one-pass Jacobian (its curvature depends on the prior mean, #423), so it has no
+        # prior θ pass; its shared prior mean comes from the representative's run
         _RE_TAP[] = 0
         NoLimits._ba_grad_batch(st, dm, θ, b, cc, cache, nothing, 1; hmode = curv)
-        focei = curv isa NoLimits.FisherInformationCurvature && curv.interaction
-        @test _RE_TAP[] == (focei ? 12 : 9)
+        @test _RE_TAP[] == 9
     end
     # FOCE reuses a shared level's dual prior mean across sub-batches, per (RE, level): one
     # cache over both sites, whose means differ through the SITE covariate, reproduces the
@@ -868,6 +868,23 @@ end
             @test d.Hex ≈ ForwardDiff.hessian(bv -> lf(θ0, bv), b) rtol = rt
             @test d.Jb ≈ ForwardDiff.jacobian(bb -> vech(ForwardDiff.hessian(bv -> lf(θ0, bv), bb)), b) rtol = rt
             @test d.grad_logf ≈ ForwardDiff.gradient(x -> lf(θc(x), b), x0) rtol = rt
+            # DE models: the third derivatives contracted with W = A⁻¹ for any A = U'U
+            if NoLimits.get_de(NoLimits.get_model(dm)) !== nothing
+                A = [i == j ? 2.0 + i : 0.4 for i in eachindex(b), j in eachindex(b)]
+                w = NoLimits._vech_weights!(zeros(size(d.Jθ, 1)), inv(A))
+                U, sp = Matrix(cholesky(A).U), NoLimits._theta_split_obs_re(dm, θ0)
+                t = NoLimits._onepass_trace_derivatives(dm, info, θ0, b, cc, cache, U, sp)
+                @test vec(t.Jθ) ≈ d.Jθ' * w rtol = rt
+                @test vec(t.Jb) ≈ d.Jb' * w rtol = rt
+                @test t.Gθ ≈ d.Gθ rtol = rt
+                @test t.Hex ≈ d.Hex rtol = rt
+                @test t.grad_logf ≈ d.grad_logf rtol = rt
+                # a solve that fails along one column (here by a NaN) takes the full array
+                J(args...) = NoLimits._onepass_J_x_inner(dm, info, θ0, b, cc, cache, sp[1], args...)
+                U[end, end] = NaN
+                k = 1 + length(b)
+                @test J(U, w) ≈ vcat(J()[1:k, :], w' * J()[(k + 1):end, :]) rtol = 1.0e-12
+            end
             @test NoLimits._logftheta_gradient(NoLimits._LaplaceLogfTheta(dm, info, b, cc, cache), θ0) ≈
                 ForwardDiff.gradient(θv -> lf(θv, b), θ0) rtol = 1.0e-12
             # inner b-Hessian (LogfB) under an outer θ gradient
@@ -881,6 +898,7 @@ end
             df = NoLimits._onepass_logdet_derivatives(focei, dm, info, θ0, b, cc, cache, nothing)
             @test df.Jθ ≈ Jcf rtol = 1.0e-6
             @test df.Gθ ≈ d.Gθ rtol = rt
+            @test df.grad_logf ≈ d.grad_logf rtol = rt
             NoLimits.get_de(NoLimits.get_model(dm)) === nothing || continue
             # θ Hessian over the b-Hessian: four dual levels, two of them compact
             @test ForwardDiff.hessian(x -> sum(abs2, hb(x)), x0) ≈
@@ -1009,4 +1027,58 @@ end
         @test h.growth === 10.0
         @test h.scale_factor === 1.0e-6
     end
+end
+
+@testset "Laplace: random effects of very different size in one batch" begin
+    model = @Model begin
+        @fixedEffects begin
+            lV = RealNumber(log(2.0e4))
+            lk = RealNumber(log(5.0e-3))
+            ω = RealNumber(1.0; scale = :log)
+            σ = RealNumber(0.3; scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @randomEffects begin
+            V = RandomEffect(LogNormal(lV, ω); column = :ID)
+            k = RandomEffect(LogNormal(lk, ω); column = :ID)
+            s = RandomEffect(Normal(0.0, 0.3); column = :SITE)
+        end
+        @formulas begin
+            y ~ Normal(log(V) - k * t + s, σ)
+        end
+    end
+    z = quantile.(Normal(), ((0:14) .+ 0.5) ./ 15)
+    ts = [0.0, 50.0, 100.0, 200.0]
+    df = DataFrame(ID = repeat(1:15; inner = 4), SITE = 1, t = repeat(ts, 15))
+    df.y = [log(2.0e4) + z[i] - exp(log(5.0e-3) + z[mod(7 * (i - 1), 15) + 1]) * t for i in 1:15 for t in ts]
+    dm = DataModel(model, df; primary_id = :ID, time_col = :t)
+    # V of order 1e4 and k of order 1e-3 in one batch; reference: the dense inner solve
+    θ = NoLimits.get_θ0_untransformed(dm.model.fixed.fixed)
+    @test evaluate_objective(dm, NoLimits.Laplace(); theta = θ, serialization = _SER) ≈ 44.752403 rtol = 1.0e-6
+end
+
+@testset "Laplace: block-arrow structure of a crossed design" begin
+    # 24 rows in 4 schools x 6 neighbourhoods: every effect is shared, each row touches two of ten
+    df = DataFrame(ROW = 1:24, ID = repeat(1:4, 6), SITE = repeat(1:6; inner = 4), t = 0.0, y = sin.(1.7 .* (1:24)))
+    dm = DataModel(fx_mg_model(), df; primary_id = :ROW, time_col = :t)
+    _, infos, cc = NoLimits._build_re_batch_infos(dm, NamedTuple())
+    info = only(infos)
+    st = NoLimits._ba_structure(dm, info, cc)
+    @test st !== nothing
+    θ = NoLimits.get_θ0_untransformed(dm.model.fixed.fixed)
+    cache = build_ll_cache(dm)
+    curv = NoLimits.ExactHessianCurvature()
+    b = collect(range(-0.2, 0.3; length = NoLimits.get_n_b(info)))
+    if st !== nothing
+        rs = NoLimits._ba_grad_batch(st, dm, θ, b, cc, cache, nothing, 1; hmode = curv)
+        rd = NoLimits._laplace_grad_batch(dm, info, θ, b, cc, cache, nothing, 1; hmode = curv)
+        @test rs.logf ≈ rd.logf rtol = 1.0e-12
+        @test rs.logdet ≈ rd.logdet rtol = 1.0e-10
+        @test collect(rs.grad) ≈ collect(rd.grad) rtol = 1.0e-9
+    end
+    same(c) = Float64[i == j for i in c, j in c]
+    V = same(df.ID) + same(df.SITE) + θ.σ^2 * I       # linear Normal model: Laplace is exact
+    @test evaluate_objective(dm, NoLimits.Laplace(); theta = θ, serialization = _SER) ≈ -logpdf(MvNormal(fill(θ.a, 24), Symmetric(V)), df.y) rtol = 1.0e-8
 end

@@ -252,6 +252,63 @@
 - With the default `adtype` and more than 1000 free parameters, `fit_model` prints one
   `@info` naming the reverse-mode option; `objective_and_gradient` for `MLE` and `MAP` uses
   the method's `adtype` (#716).
+- ODE models without a named solver use `Tsit5()`, the default pair `AutoTsit5(Rodas5P())` only
+  where it is needed: for a model whose solves are stiff at the start values of `@fixedEffects`,
+  and to repeat a failed solve. The first attempt gets a fifth of the step budget `maxiters`.
+  Compilation and later solves are faster (19 fits: 83 instead of 111 s). Results of ODE models
+  change in the last digits, and `SAEM` can take another random path. Gradients with
+  `AutoEnzyme()` use the pair as before, and `alg` in `set_solver_config` selects a solver as
+  before.
+- The first fit of a session is faster: code for rare cases (nested designs, kinks, bounded
+  random effects) is compiled only when a model needs it, and the likelihood is no longer compiled
+  two or three times. With the next entry, loading the package, building the model and the first
+  `Laplace` fit took 55 instead of 137 s for a one-compartment model with an explicit formula and,
+  with the new default solver, 127 instead of 353 s for a model with a numerical ODE solution (one
+  thread, single measurements).
+- A `Laplace` and a `SAEM` fit of a small model run when the package is precompiled, which takes
+  15 to 29 s off the first fit of a session. Precompiling NoLimits itself took 251 instead of
+  100 s and 5.5 instead of 2.3 GB of memory. The PrecompileTools preference
+  `precompile_workload = false` switches the workload off.
+- `MCMC` with random effects takes the gradient of the likelihood in one pass per individual
+  instead of one pass over all individuals per 12 sampled coordinates: with 120 individuals a
+  gradient took 0.9 instead of 10.9 ms, and 120 NUTS iterations 12 to 13 instead of 81 to 87 s.
+  The gradient is rounded differently, so the same seed gives another chain.
+- `Laplace` with ODE models and two or more random effects per batch (not in batches that use the
+  block structure of nested and crossed designs) computes the third derivatives only along the
+  directions that the gradient of the log-determinant needs, and `FOCEI` takes the gradient of the
+  log-likelihood from the pass that computes the curvature, which saves one ODE solve per gradient.
+  On 16 benchmark problems the fits took 24 percent (`Laplace`) and 4 percent (`FOCEI`) less time
+  (median). Estimates agree to the solver tolerance.
+- Designs with crossed random effects take the Hessian of the inner problem from one small block per
+  individual. One gradient took 0.35 instead of 17 ms in a test with crossed effects.
+- Faster statistics in `SAEM` and `MCEM`, a faster per-batch gradient of `VEM`, a shorter search
+  for the centre of a batch in `GHQuadrature` with bounded random effects, and sandwich standard
+  errors of `Pooled` whose cost grows linearly with the number of individuals. Estimates of `VEM`
+  and of `GHQuadrature` with bounded random effects change slightly.
+- `plot_vpc` of an `MCMC` or `VI` fit draws new random effects from the fitted distribution for
+  every simulated dataset, as for the other methods, so that a wrong random-effects distribution
+  shows; before, it used the sampled random effects of the observed individuals. For a `Pooled`
+  fit, which estimates no spread of the random effects, it uses the plug-in values instead of draws
+  with the start values of the spreads.
+- `Multistart` ranks `VEM` runs by the Laplace approximation of the marginal log-likelihood, as it
+  does for `SAEM` and `MCEM`. The objective of a run whose quadrature fails can be far too low.
+- `VEM` reports `converged = false`, with the reason in `get_notes(res).not_converged`, when the
+  quadrature rule is not accurate at the estimate; before, it only warned.
+- `fit_cv` warns about folds whose training fit did not converge, and `CVFoldResult` has a field
+  `converged`.
+- `Multistart` results keep the parameters and notes of every start, but no longer its likelihood
+  and mode caches (1.1 instead of 65 MiB for 50 starts with 400 individuals). `solution` of a
+  start is the parameter vector instead of the optimizer's object.
+- `MCIntegrator`: `n_warmup`, the length of the chain behind the proposal, is 5000 instead of 500
+  by default. With several correlated random effects the short chain did not cover the posterior,
+  and the log-likelihood was too low by hundreds of units without a message. A warning reports when
+  a few draws carry the whole weight of a batch.
+- `get_marginal_likelihood` and `get_loglikelihood_quadrature` with `level = :auto` use the full
+  tensor grid for several random effects up to 10 000 instead of 2000 nodes. The slowest
+  benchmark problems took up to 2.7 times longer per value.
+- Optimization 5.7 and newer are supported. `Pkg.add("NoLimits")` in a project with a newer
+  Optimization selected NoLimits 0.2.0, the last version without an upper bound. LikelihoodProfiler
+  needs version 1.5.4 or newer.
 
 ### Documentation
 
@@ -309,6 +366,82 @@
   ascending, so `eigenvalue_lower`/`eigenvalue_upper` and `fix_eigenvalues` refer to the
   dimension as documented, and the start rotation is close to the identity. The matrix is
   unchanged. A start value with an eigenvalue outside its bounds is now an error.
+- ODE models with long dosing records: the default budget of 5000 solver steps covered the whole
+  record, and with the tolerances of #728 a record with about 80 or more doses ran out of steps,
+  which gave a log-likelihood of `-Inf`. The default is now 5000 steps plus 500 per event and
+  covariate knot; an explicit `maxiters` is used as before. This affected the development version
+  and no release.
+- `simulate_data` with threads could keep observed values of an integer-valued outcome in the
+  simulated data, without a message, because one task replaced the column while others wrote to it.
+  This affected the development version and no release.
+- Hidden Markov outcomes:
+  - the gradient was wrong for a transition matrix that depends on random effects only, and `NaN`
+    for an emission probability of exactly 0; `Bernoulli(1.0)` emissions gave `-Inf` in gradient
+    calls;
+  - a state more than 700 log units behind the best one was dropped for good, also when a later
+    row needs it, for example in a chain that only moves forward. Such records are now filtered in
+    log space. Records with several hidden Markov outcomes, with random effects that vary within the
+    record, or in continuous time with a generator that differs between rows, still drop the state,
+    as do the held-out scores of `fit_cv`, residuals, plots and hidden-state probabilities;
+  - in continuous time, rounding errors of the matrix exponential gave impossible transitions a
+    probability of about 1e-17. In models with an absorbing state, the log-likelihood and its
+    gradient could be wrong when an observation contradicts the path. Such transitions now have
+    probability 0, except within `AutoEnzyme()` gradients. A stationary probability of this size
+    could be negative, which gave a log-likelihood of `-Inf`.
+- `Bool`, integer and tuple values of `@preDifferentialEquation` kept the value of their first
+  evaluation in every later ODE solve of the likelihood.
+- `@formulas` evaluated calls in branches that are not taken, for example `log(WT / 70)` in
+  `WT > 0 ? log(WT / 70) : 0.0`, which gave a log-likelihood of `-Inf`.
+- `x.WT` of a `ConstantCovariateVector` threw an error in the right-hand side of a numerically
+  solved ODE.
+- Parallel `Multistart` fits shared the covariate interpolants of the `DataModel`. Lagrange
+  interpolation stores state while it is evaluated, so log-likelihoods could be wrong.
+- One failed ODE solve stopped `simulate_data` and `plot_vpc` with an error. The affected cells are
+  now `NaN`, with one warning.
+- `Laplace` returned the objective `Inf` for nested random effects of very different size. The
+  diagonal shift of the inner Newton steps is now relative to each diagonal entry.
+- The search for the empirical Bayes modes after `SAEM`, `MCEM` and `VEM`, and in
+  `get_marginal_likelihood`, could stop far from the mode when random effects have large units or
+  one standard deviation is much smaller than the others. Newton steps, which do not depend on the
+  units, now finish it, also after an `inner_optimizer` chosen by the user.
+- `Pooled` could freeze the wrong parameter when the outcome has small units, or depending on the
+  order in which the parameters are declared, and still report convergence. Of the parameters
+  that the plug-in value cannot tell apart, it now holds the one that changes the spread of the
+  random effect most, for example `ω` of `LogNormal(log(V), ω)`.
+- `get_marginal_likelihood` and `GHQuadrature`: a log-likelihood about one unit per individual or
+  more too high when the standard deviation of a random effect is smaller than the rounding of its
+  mean (about 1e-16 of it).
+- `get_marginal_likelihood` and `get_loglikelihood_quadrature` could be off by thousands of units
+  when the curvature at the mode of one individual nearly vanishes, because all quadrature nodes
+  except the centre missed the integrand. The scale of the nodes is now at most about two prior
+  standard deviations.
+- `SAEM` and `MCEM`: the closed-form update of a spread used the free maximizer of the mean also
+  when the mean is a constant or held by a bound. The spread is now taken about the mean that the
+  fit keeps, also for `re_cov_params` alone when the mean has a penalty or a prior. The mean of a
+  `LogNormal` outcome is no longer updated in closed form when the standard deviation differs
+  between rows. A parameter that occurs twice in the distribution of a random effect, such as the
+  mean of `MvNormal([μ, μ], Diagonal([v1, v2]))`, got the update of the last component; it is now
+  estimated by the numeric M-step. So is a parameter named in `re_cov_params` or `re_mean_params`
+  that the model uses more than once, with a warning; the other map stays where it can be used.
+  A vector mean with declared bounds and a non-diagonal covariance is now estimated numerically,
+  together with the covariance. `saem_closed_form_mstep` returns values inside the declared bounds,
+  and its `θ` must hold the values of the constants.
+- `SAEM` and `MCEM` with a hidden Markov outcome set the emission of a state that is never visited
+  to mean 0 and standard deviation 1.5e-8, or a Bernoulli probability to about 2e-16. All emission
+  parameters of such a state now keep their current values.
+- `SAEM` moved a constant outside the declared bounds of its parameter to the bound. It is now used
+  as given, as the warning says.
+- `SAEMMAP` and `MCEMMAP`: a spread that reached its bound or the edge of its prior support froze
+  the other parameters. This affected the development version and no release.
+- Ctrl-C stops threaded loops after the running items, and `compute_uq` no longer swallows it.
+- Sandwich standard errors of models without random effects and of `Pooled` take the scores by
+  automatic differentiation; an error in a type conversion had replaced it by finite differences.
+- `MiniBatch(SAEM(); em_variant = :scaled)` averaged the sums of the closed-form updates over the
+  iterations but not the counts. With individuals of different size, the residual standard
+  deviation depended on the last mini-batch, also through an outcome without a row in it that shares
+  the parameter. The mean and spread of a random effect were off when mini-batches differ in their
+  number of levels or their weights: in a test with weights 5 and 1, the mean was 0.46 instead of
+  0.59. Sums and counts are now both averaged.
 
 ## v0.4.0
 

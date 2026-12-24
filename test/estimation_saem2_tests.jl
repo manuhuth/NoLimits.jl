@@ -400,6 +400,24 @@ end
     @test cfg.hmm_emission_params.y.target == (:μ, :σ)
     @test cfg.hmm_emission_params.y__transition.target == :P
 
+    # A state never visited keeps its emission: it was set to mean 0 and sd 1.5e-8.
+    stat = (family = :normal, target = (:m, :s), sum_w = [4.0, 0.0], sum_wy = [8.0, 0.0], sum_wyy = [17.0, 0.0])
+    θ_cur = ComponentArray(m = [1.0, 90.0], s = [1.0, 3.0], λ = [1.0, 7.0])
+    new = Dict(NoLimits._saem_hmm_bw_updates!(Pair{Symbol, Any}[], θ_cur, stat, :y))
+    @test new[:m] == [2.0, 90.0] && new[:s] == [0.5, 3.0]
+    new = Dict(NoLimits._saem_hmm_bw_updates!(Pair{Symbol, Any}[], θ_cur, (; stat..., family = :poisson, target = :λ), :y))
+    @test new[:λ] == [2.0, 7.0]
+    # the same for a probability, and for a shared sd when no row of the outcome is observed
+    θ_cur = ComponentArray(m = [1.0, 90.0], s = 3.0, p = [0.6, 0.3])
+    none = (; stat..., sum_w = [0.0, 0.0], sum_wy = [0.0, 0.0], sum_wyy = [0.0, 0.0])
+    new = Dict(NoLimits._saem_hmm_bw_updates!(Pair{Symbol, Any}[], θ_cur, none, :y))
+    @test new[:m] == [1.0, 90.0] && new[:s] == 3.0
+    bern = (; y = (family = :hmm_bernoulli, target = :p, sum_w = [0.0; 40.0;;], sum_wy = [0.0; 8.0;;]))
+    new = NoLimits._saem_builtin_updates_from_smoothed_stats(
+        dm, θ_cur, (re = (;), outcome = (;), hmm = bern), :none, (; y = (family = :bernoulli, target = :p)), (;), (;)
+    )
+    @test new.p ≈ [0.6, 0.2]
+
     # Forward–backward marginals against brute-force enumeration of the state paths.
     Pm = [0.8 0.2; 0.3 0.7]
     π0 = [0.6, 0.4]

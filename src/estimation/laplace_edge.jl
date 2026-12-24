@@ -30,6 +30,17 @@ const _EDGE_FREE_RE_TYPES = (
     :Gumbel, :SkewNormal, :NormalizingPlanarFlow,
 )
 
+# Code for rare cases (modes at a support edge, a power or a kink, block-arrow batches) is called
+# through `invokelatest`, so that only models with such effects or outcomes compile it. The call
+# hides the result type from inference: restate it.
+const _HeldMode = Union{Nothing, @NamedTuple{b::Vector{Float64}, logf::Float64, g_norm::Float64}}
+_restate_obj(r, ::Type{T}) where {T} = (logf = convert(T, r.logf)::T, logdet = convert(T, r.logdet)::T)
+_restate_grad(r, θ::ComponentArray{T}) where {T} =
+    (; _restate_obj(r, T)..., grad = ComponentArray(convert(Vector{T}, ComponentArrays.getdata(r.grad))::Vector{T}, getaxes(θ)))
+_restate_sens(::Nothing, ::Type) = nothing
+_restate_sens(r, ::Type{T}) where {T} =
+    (grad_logf = convert(Vector{T}, r.grad_logf)::Vector{T}, dbdθ = convert(Matrix{T}, r.dbdθ)::Matrix{T})
+
 # Distance (in posterior standard deviations) beyond which log Φ(z) == 0.0.
 const _EDGE_FAR_Z = 8.3
 
@@ -1010,13 +1021,16 @@ function _edge_kink_finish(
     isfinite(logf_b) || return nothing
     r = nothing
     if bounds !== nothing && (g_norm > grad_tol || _edge_reached(b, bounds))
-        r = _edge_pin_solved(
+        r = Base.invokelatest(
+            _edge_pin_solved,
             cache, bi, dm, info, θ_val, const_cache, ll_cache, tctx, bounds, b, logf_b, grad_tol
-        )
+        )::_HeldMode
     end
     ll_cache.re_kink || return r
     bk, fk, gk = r === nothing ? (b, logf_b, g_norm) : (r.b, r.logf, r.g_norm)
-    k = _re_kink_snap(dm, info, θ_val, const_cache, ll_cache, tctx, bounds, bk, fk, grad_tol, gk)
+    k = Base.invokelatest(
+        _re_kink_snap, dm, info, θ_val, const_cache, ll_cache, tctx, bounds, bk, fk, grad_tol, gk
+    )::_HeldMode
     return k === nothing ? r : k
 end
 

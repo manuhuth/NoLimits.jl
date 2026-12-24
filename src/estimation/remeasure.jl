@@ -738,12 +738,13 @@ The change-of-variables correction is
 which accounts for the RE prior density, the Jacobian of the mapping, and
 the division by the N(0,I) quadrature measure.
 
-It is zero only when b* and S S' equal the prior mean and covariance.
+It is zero only when b* and S S' equal the prior mean and covariance. Outside a fit **S** is
+shortened where it is more than two prior SDs wide (`bounded` in `build_centered_re_measure`).
 """
 struct CenteredREMeasure{T <: Number, LT <: LowerTriangular{T, Matrix{T}}, F} <:
     AbstractREMeasure
     b_star::Vector{T}    # EBE mode (free RE space)
-    S::LT           # chol((-H)^{-1}).L, so S*S' = posterior covariance
+    S::LT           # chol((-H)^{-1}).L, so S*S' = posterior covariance (unless shortened)
     log_det_S::T            # log|det(S)|
     re_prior_logf::F            # closure: b -> Σ_levels log p(b_level | θ)
     n_b::Int
@@ -756,7 +757,14 @@ logcorrection(re::CenteredREMeasure, z::AbstractVector) = _logcorrection_at(re, 
 _logcorrection_at(re::AbstractREMeasure, z::AbstractVector, b) = logcorrection(re, z)
 _logcorrection_at(re::AbstractREMeasure, z::AbstractVector, b, buf) = _logcorrection_at(re, z, b)
 function _logcorrection_at(re::CenteredREMeasure, z::AbstractVector, b)
-    return re.re_prior_logf(b) + re.log_det_S + 0.5 * sum(abs2, z) + 0.5 * length(z) * log(2π)
+    lp = re.re_prior_logf(b)
+    # A spread below the rounding of b* puts every node on b*, where the prior does not decay in z.
+    # Its density at the exact node needs more digits (compiled only when used).
+    if any(k -> _primal(re.S[k, k]) < 1.0e-10 * abs(_primal(re.b_star[k])), eachindex(re.b_star))
+        o = big(1.0)
+        lp = convert(typeof(lp), Base.invokelatest(re.re_prior_logf, o .* re.b_star .+ re.S * (o .* z)))::typeof(lp)
+    end
+    return lp + re.log_det_S + 0.5 * sum(abs2, z) + 0.5 * length(z) * log(2π)
 end
 Base.eltype(::CenteredREMeasure{T}) where {T} = T
 
@@ -797,8 +805,21 @@ end
 @inline (f::_CenteredPriorLogf)(b) =
     _re_free_prior_logf(f.dm, f.info, f.θ_re, b, f.cache; tctx = f.tctx, own = f.own)
 
+# Halve each column s of S until the prior falls by at most 2 on average from b to b ± s, as over
+# two SDs of a normal prior. Steps below the rounding of b are left alone.
+function _shorten_to_prior!(S::AbstractMatrix, b::AbstractVector, prior_logf)
+    p0 = prior_logf(b)
+    for s in eachcol(S)
+        all(k -> abs(s[k]) <= 1.0e-8 * abs(b[k]), eachindex(b)) && continue
+        while 2p0 - prior_logf(b + s) - prior_logf(b - s) > 4
+            s ./= 2
+        end
+    end
+    return S
+end
+
 """
-    build_centered_re_measure(b_star, batch_info, bi, θu, const_cache, dm, ll_cache; θ_prior, H_star)
+    build_centered_re_measure(b_star, batch_info, bi, θu, const_cache, dm, ll_cache; θ_prior, H_star, bounded)
 
 Build a `CenteredREMeasure` for AGHQ, centering the quadrature nodes at `b_star`
 and scaling by the inverse Cholesky of the negative log-posterior Hessian at b* (of the
@@ -815,6 +836,10 @@ keeps the prior-centered rule for that batch; `get_loglikelihood_quadrature` use
 defaults to `θu` and only differs on the AD path, where `θu` is the Float64 value
 (b*, H and S are built in Float64 and lifted to the Duals by the caller) while
 `θ_prior` still carries the `Dual` tags the gradient has to flow through.
+
+`bounded = true` shortens `S` where it is more than two prior SDs wide. Where `-H` nearly
+vanishes at `b_star`, every node but the center would otherwise miss the integrand. Not for a
+fit, whose gradient assumes `S * S' = (-H)⁻¹`.
 """
 function build_centered_re_measure(
         b_star::AbstractVector,
@@ -825,7 +850,8 @@ function build_centered_re_measure(
         dm::DataModel,
         ll_cache::_LLCache;
         θ_prior::ComponentArray = θu,
-        H_star::Union{Nothing, AbstractMatrix} = nothing
+        H_star::Union{Nothing, AbstractMatrix} = nothing,
+        bounded::Bool = false
     )
     # Always work in Float64: SAEM stores eb_modes as Float32, and the Hessian
     # computation promotes to Float64 regardless, so T must be Float64.
@@ -869,6 +895,10 @@ function build_centered_re_measure(
     S = LowerTriangular(Matrix(cS.L))
     log_det_S = -sum(log, diag(L))  # |det S| = 1/sqrt(det(-H)) either way
     re_prior_logf = _CenteredPriorLogf(dm, batch_info, θ_prior, ll_cache)
+    if bounded
+        _shorten_to_prior!(S.data, b_star, re_prior_logf)
+        log_det_S = sum(log, diag(S))
+    end
     return CenteredREMeasure(b_star, S, T(log_det_S), re_prior_logf, get_n_b(batch_info))
 end
 
@@ -1030,13 +1060,14 @@ function build_adaptive_transport_measure(
     u0 = (b_star === nothing || !(base_val isa CompositeRE) || length(b_star) != n) ? nothing :
         _transport_inverse(base_val, b_star)
     dr = ForwardDiff.DiffResults.HessianResult(zeros(Float64, n))
-    eval! = v -> ForwardDiff.hessian!(dr, F, v)
+    eval! = v -> _fd(ForwardDiff.hessian!, dr, F, v)
     # Damped Newton ascent from u (in place); returns (F(u), converged).
     function ascend!(u)
         local Fu, g, A, C, λ, d, t, slope, moved, Fn
         eval!(u)
         Fu = ForwardDiff.DiffResults.value(dr)
         isfinite(Fu) || return (Fu, false)
+        plain = 0
         for _ in 1:maxiter
             g = copy(ForwardDiff.DiffResults.gradient(dr))
             A = -Matrix(ForwardDiff.DiffResults.hessian(dr))
@@ -1052,7 +1083,14 @@ function build_adaptive_transport_measure(
             issuccess(C) || break
             d = C \ g
             t, slope, moved = 1.0, dot(g, d), false
-            while t > 1.0e-10
+            if λ == 0 && slope / 2 <= 1.0e-8 * max(1.0, abs(Fu))
+                # Below the error of an ODE solve a line search only compares noise: at most three
+                # plain Newton steps, to the stationarity `_ghq_lift_point` needs for the gradient.
+                (maximum(abs, d) <= 1.0e-7 || (plain += 1) > 3) && return (Fu, true)
+                u .+= d
+                moved = true
+            end
+            while !moved && t > 1.0e-10
                 Fn = F(u .+ t .* d)
                 if isfinite(Fn) && Fn >= Fu + 1.0e-4 * t * slope
                     u .+= t .* d
@@ -1075,10 +1113,13 @@ function build_adaptive_transport_measure(
     if warm && !conv
         uc = zeros(Float64, n)
         Fc, _ = ascend!(uc)
-        (isfinite(Fc) && !(Fc <= Fu)) && (u = uc; Fu = Fc)
+        if isfinite(Fc) && !(Fc <= Fu)
+            u, Fu = uc, Fc
+        else
+            eval!(u)
+        end
     end
-    isfinite(Fu) || return nothing
-    eval!(u)
+    isfinite(Fu) || return nothing   # `dr` holds the derivatives at u
     A = -Matrix(ForwardDiff.DiffResults.hessian(dr))
     all(isfinite, A) || return nothing
     C = cholesky(Symmetric(A); check = false)

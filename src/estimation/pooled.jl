@@ -32,7 +32,9 @@ initial values:
   IQR) and an end-to-end objective-invariance test;
 - *collinear* parameters whose plug-in effect is redundant at every probe point, either
   with other plug-in parameters (e.g. the shapes of `Beta(α, β)`) or with structural
-  parameters in the outcome distribution (e.g. an additive intercept and RE mean).
+  parameters in the outcome distribution (e.g. an additive intercept and RE mean). Among
+  plug-in parameters the one that changes the spread most per change of the plug-in is held,
+  e.g. `ω` of `LogNormal(log(V), ω)`.
 
 The freeze classification is reported in `get_notes(res)`. The RE prior is never
 evaluated.
@@ -309,6 +311,10 @@ struct _PooledVaryingLayout{L <: Tuple}
     groups::Vector{Vector{Int}}
 end
 
+# The layout for a call with individual `i` alone.
+_pooled_ind_layout(lay::_PooledEtaLayout, ::Int) = lay
+_pooled_ind_layout(lay::_PooledVaryingLayout, i::Int) = lay.lays[findfirst(g -> i in g, lay.groups)]
+
 # η of one individual with the plug-in values filled in place: `vals` has `lay.len`
 # entries; `ref` holds the first individual's values for `lay.reuse`.
 function _pooled_fill_ind!(
@@ -443,7 +449,8 @@ function _pooled_eta_layout(dm::DataModel)
 end
 
 function _compute_pooled_etas(
-        dm::DataModel, θ::ComponentArray, strategies, layout = _pooled_eta_layout(dm), stab = nothing
+        dm::DataModel, θ::ComponentArray, strategies, layout = _pooled_eta_layout(dm), stab = nothing,
+        individuals = get_individuals(dm)
     )
     model = get_model(dm)
     lp_cache = get_laplace_cache(get_re_group_info(dm))
@@ -453,7 +460,7 @@ function _compute_pooled_etas(
     # Runs once per objective evaluation, per individual: fill a flat vector and wrap it
     # with the layout's axes.
     return _pooled_etas_fill(
-        layout, dists_builder, θs, get_individuals(dm), get_model_funs(model),
+        layout, dists_builder, θs, individuals, get_model_funs(model),
         get_helper_funs(model), get_dims(lp_cache), Tuple(strategies), eltype(θs), stab
     )
 end
@@ -672,6 +679,8 @@ function _pooled_spread_value(dist, kind::Symbol, ::Type{T}) where {T}
         return T[v]
     elseif kind === :cov
         return Vector{T}(vec(Matrix(cov(dist))))
+    elseif kind === :sd
+        return Vector{T}(sqrt.(dist isa UnivariateDistribution ? [var(dist)] : diag(cov(dist))))
     elseif kind === :iqr
         return T[quantile(dist, 0.75) - quantile(dist, 0.25)]
     end
@@ -775,10 +784,30 @@ function _pooled_block_redundant(Jo::AbstractMatrix, Jn::AbstractMatrix)
     size(Jo, 2) == 0 && return false
     coef = pinv(Jo; rtol = _POOLED_RANK_RTOL) * Jn
     resid = norm(Jn .- Jo * coef)
-    return resid <= _POOLED_REDUNDANT_RTOL * max(1.0, norm(Jn))
+    return resid <= _POOLED_REDUNDANT_RTOL * norm(Jn)   # relative: Jn has the unit of the data
 end
 
 _pooled_zero_tol(J::AbstractMatrix) = _POOLED_ZERO_RTOL * max(1.0, norm(J))
+
+# How much a parameter changes the spread of the random effects per change of the plug-ins. Of
+# collinear parameters the one with the largest value is held (the ω of a LogNormal, not its
+# median), so that the free one can reach the data. The scale of the parameter cancels.
+function _pooled_spread_leverage(dm, strategies, θ_vec, axs, inv_transform, cand_idx, rel)
+    kinds = map(_pooled_spread_kinds(dm, inv_transform(ComponentArray(θ_vec, axs)))) do k
+        k in (:var, :cov) ? :sd : k
+    end
+    jac(f) = _pooled_coord_jacobian(f, θ_vec, axs, inv_transform, cand_idx)
+    J, S = try
+        jac(θu -> _pooled_stacked_means(dm, θu, strategies)), jac(θu -> _pooled_stacked_spreads(dm, θu, kinds))
+    catch err
+        err isa InterruptException && rethrow()
+        return Returns(0.0)
+    end
+    return function (n)
+        r = norm(S[:, rel[n]]) / norm(J[:, rel[n]])
+        return isnan(r) ? 0.0 : round(r; sigdigits = 6)
+    end
+end
 
 function _pooled_outcome_jacobians(
         dm, strategies, cache, probes, axs, inv_transform, candidate_idx, structural_idx
@@ -859,7 +888,8 @@ end
 #  - zero mean-Jacobian at every probe            → dispersion candidate, frozen,
 #    cross-checked against a spread measure (verification A);
 #  - redundant given the kept set at every probe  → collinear, frozen (pivoted
-#    greedy elimination, later-declared parameters frozen first).
+#    greedy elimination in the order of `_pooled_spread_leverage`, on ties the parameter
+#    declared later first).
 # Ties go to free: wrong-free is a flat direction, wrong-frozen is a silent bias.
 
 function _pooled_partition(
@@ -1002,12 +1032,14 @@ function _pooled_partition(
                 push!(frozen_collinear, n)
         end
         kept = setdiff(nonzero, frozen_collinear)
-        for n in reverse(kept)
-            others = filter(!=(n), kept)
-            isempty(others) && continue
-            cols_o = reduce(vcat, (rel[k] for k in others); init = Int[])
-            redundant = all(J -> _pooled_block_redundant(J[:, cols_o], J[:, rel[n]]), Js)
-            if redundant
+        redundant(n, others) = all(Js) do J
+            _pooled_block_redundant(J[:, reduce(vcat, (rel[k] for k in others); init = Int[])], J[:, rel[n]])
+        end
+        if any(n -> redundant(n, setdiff(kept, (n,))), kept)
+            leverage = _pooled_spread_leverage(dm, strategies, probes[1], axs, inv_transform, cand_idx, rel)
+            for n in sort(reverse(kept); by = leverage, rev = true)
+                others = setdiff(kept, (n,))
+                redundant(n, others) || continue
                 push!(frozen_collinear, n)
                 kept = others
             end
@@ -1426,7 +1458,7 @@ function _fit_pooled(
         obj_z = z -> post.obj(z, nothing)
         converged = _postfit_converged(
             converged, string(nameof(typeof(method))), dm, post.opt;
-            niter = niter, f = obj_z, g = z -> ForwardDiff.gradient(obj_z, z), z = sol.u,
+            niter = niter, f = obj_z, g = z -> _objective_gradient(post.obj, z), z = sol.u,
             lb = post.use_bounds ? post.lb : nothing, ub = post.use_bounds ? post.ub : nothing
         )
     end

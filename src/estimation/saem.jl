@@ -292,7 +292,7 @@ function _saem_fg_pass!(c::_SAEMFGCache, f::F, z::AbstractVector{Float64}, p, ::
 end
 
 @inline function _saem_fg_ensure!(c::_SAEMFGCache, f::F, z::AbstractVector{Float64}, p) where {F}
-    (c.valid && c.z == z) || _saem_fg_pass!(c, f, z, p, Val(length(z)))
+    (c.valid && c.z == z) || _fd(_saem_fg_pass!, c, f, z, p, Val(length(z)))
     return c
 end
 
@@ -521,7 +521,8 @@ const _saem_thread_caches = _mcem_thread_caches
 # migration); otherwise they run in order on one cache. `f` must write its result by `k`
 # and the caller reduces in index order, so both paths give the same number.
 function _saem_foreach_batch(f, dm::DataModel, ll_cache, n::Int, serialization)
-    if serialization isa SciMLBase.EnsembleThreads
+    # one thread: the serial path, which builds no new caches
+    if serialization isa SciMLBase.EnsembleThreads && Threads.maxthreadid() > 1
         caches = _saem_thread_caches(dm, ll_cache, Threads.maxthreadid())
         _greedy_foreach((k, c) -> f(k, caches[c]), n, length(caches))
     else
@@ -1999,6 +2000,8 @@ function _saem_parse_outcome_builtin_target(dist_expr, fixed_set::Set{Symbol})
         σarg = dist_expr.args[3]
         μ_target = (μarg isa Symbol && μarg in fixed_set) ? μarg : nothing
         σ_target = (σarg isa Symbol && σarg in fixed_set) ? σarg : nothing
+        # the μ update averages the logs unweighted: only with one sd for all rows
+        _saem_expr_group_invariant(σarg, fixed_set) || (μ_target = nothing)
 
         # For closed-form LogNormal updates, if only σ is free we require μ to be scalar or a fixed symbol.
         if μ_target === nothing && σ_target !== nothing
@@ -2195,13 +2198,13 @@ end
 """
     _saem_shared_closed_form_targets(dm, fixed_names) -> Set{Symbol}
 
-Fixed effects that autodetection would claim as closed-form targets but that are also
-referenced outside the block whose sufficient statistics would update them: an RE
-mean/covariance parameter that also enters an outcome-side block (`@formulas`,
-`@preDifferentialEquation`, `@DifferentialEquation`, `@initialDE`) or another random
-effect's distribution, or a residual-variance parameter that also enters a random-effect
-distribution. The closed-form update would discard the likelihood information carried
-through the other block, so these fall back to the numeric M-step.
+Fixed effects that autodetection would claim as closed-form targets but that occur more
+than once in the model: an RE mean/covariance parameter that also enters an outcome-side
+block (`@formulas`, `@preDifferentialEquation`, `@DifferentialEquation`, `@initialDE`),
+another random effect's distribution or its own one a second time (`MvNormal([μ, μ], Ω)`),
+or a residual-variance parameter that also enters a random-effect distribution. The
+closed-form update would discard the likelihood information carried through the other
+place, so these fall back to the numeric M-step.
 """
 function _saem_shared_closed_form_targets(dm::DataModel, fixed_names::Vector{Symbol})
     model = get_model(dm)
@@ -2211,10 +2214,8 @@ function _saem_shared_closed_form_targets(dm::DataModel, fixed_names::Vector{Sym
     isempty(re_names) && return shared
     fixed_set = Set(fixed_names)
     re_dists = get_re_dist_exprs(re_model)
-    obs_fe = _compute_obs_fe_syms(model)
-    re_syms_map = get_re_syms(re_model)
     re_fe_syms = Set{Symbol}()
-    for (_, syms) in Base.pairs(re_syms_map)
+    for (_, syms) in Base.pairs(get_re_syms(re_model))
         union!(re_fe_syms, filter(∈(fixed_set), syms))
     end
 
@@ -2222,15 +2223,8 @@ function _saem_shared_closed_form_targets(dm::DataModel, fixed_names::Vector{Sym
         hasproperty(re_dists, re) || continue
         mapping = _saem_parse_re_gaussian_mapping(getproperty(re_dists, re), fixed_set)
         mapping === nothing && continue
-        other_re_syms = Set{Symbol}()
-        for (name, syms) in Base.pairs(re_syms_map)
-            name === re || union!(other_re_syms, filter(∈(fixed_set), syms))
-        end
         for target in (mapping.cov, mapping.mean)
-            target === nothing && continue
-            for s in _saem_collect_target_symbols!(Symbol[], target)
-                (s in obs_fe || s in other_re_syms) && push!(shared, s)
-            end
+            target === nothing || union!(shared, _saem_re_target_used_elsewhere(model, target))
         end
     end
 
@@ -2241,6 +2235,23 @@ function _saem_shared_closed_form_targets(dm::DataModel, fixed_names::Vector{Sym
     end
     _saem_mark_resid_used_elsewhere!(shared, model, resid, unique(resid_syms))
     return shared
+end
+
+# The symbols of a random-effect target whose value is used at a second place: outcome-side, by
+# another random effect or twice in the same distribution. `length(μ)` in
+# `Diagonal(ones(length(μ)))` does not read the value of μ. With `own`, the random effect of a
+# user's map, its distribution is left to `_saem_target_matches_update`: it may be written in any
+# form, for example `[m[1], m[2]]`.
+const _SAEM_VALUE_FREE = (:length, :size, :axes, :eachindex, :ndims, :eltype, :zero, :one)
+function _saem_re_target_used_elsewhere(model, target, own = nothing)
+    obs_fe = _compute_obs_fe_syms(model)
+    dists, fe = get_re_dist_exprs(get_random(model)), get_re_syms(get_random(model))
+    # `fe` leaves out keyword names and loop variables
+    n_uses(s) = sum(keys(dists); init = 0) do re
+        re === own ? 1 : s in fe[re] ? _cs_count_sym(dists[re], s; skip = _SAEM_VALUE_FREE) : 0
+    end
+    syms = _saem_collect_target_symbols!(Symbol[], target)
+    return filter(s -> s in obs_fe || n_uses(s) > 1 || count(==(s), syms) > 1, syms)
 end
 
 # A residual/outcome target must occur only as the bare parameter of the outcomes mapped
@@ -2281,29 +2292,34 @@ function _saem_update_writes(d, family::Symbol, location::Bool, matrix::Bool)
     return matrix ? Distributions.cov(g) : Distributions.var(g)
 end
 
-# True when the target holds what the update writes. `MvNormal(μ, v)` reads `v` as standard
-# deviations, `Normal(μ, sqrt(v))` as a variance, so the target is compared with the
-# distributions built from it (#453, #502, #621).
+# True when the target holds what the update writes and sets nothing else in the distribution.
+# `MvNormal(μ, v)` reads `v` as standard deviations, `Normal(μ, sqrt(v))` as a variance, so the
+# target is compared with the distributions built from it (#453, #502, #621).
 function _saem_target_matches_update(dm::DataModel, re::Symbol, target, family::Symbol; location::Bool = false)
     family in (:normal, :lognormal, :mvnormal, :mvlognormal, :mvlogitnormal) ||
         (family === :exponential && !location) || return true
     syms = _saem_collect_target_symbols!(Symbol[], target)
-    allunique(syms) || return false
     model = get_model(dm)
     θ0 = get_θ0_untransformed(get_fixed(model))
     builder = create_random_effect_distribution(get_random(model))
+    dist(θ, ind) = getproperty(builder(θ, get_const_cov(ind), get_model_funs(model), get_helper_funs(model)), re)
+    same(a, b) = length(a) == length(b) && all(isapprox.(a, b; rtol = 1.0e-6, atol = 1.0e-12))
     # two values away from the start: at 1 a variance and a standard deviation agree
     return all((0.9, 0.8)) do c
+        # unequal steps, so that another order of the elements shows
+        step = ComponentArray(c .+ 0.05 .* sin.(1:length(θ0)), getaxes(θ0))
         θ = copy(θ0)
-        for s in syms
+        for s in unique(syms)
             v = getproperty(θ0, s)
-            setproperty!(θ, s, location ? v .+ c : v .* c)
+            δ = v isa AbstractMatrix ? c : getproperty(step, s)
+            setproperty!(θ, s, location ? v .+ δ : v .* δ)
         end
         value = length(syms) == 1 ? getproperty(θ, syms[1]) : reduce(vcat, [getproperty(θ, s) for s in syms])
         all(get_individuals(dm)) do ind
-            d = getproperty(builder(θ, get_const_cov(ind), get_model_funs(model), get_helper_funs(model)), re)
-            written = _saem_update_writes(d, family, location, value isa AbstractMatrix)
-            length(written) == length(value) && all(isapprox.(written, value; rtol = 1.0e-6, atol = 1.0e-12))
+            d = dist(θ, ind)
+            rest(d) = _saem_update_writes(d, family, !location, true)
+            same(_saem_update_writes(d, family, location, value isa AbstractMatrix), value) &&
+                (family === :exponential || same(rest(d), rest(dist(θ0, ind))))
         end
     end
 end
@@ -2602,12 +2618,13 @@ _cs_is_term(ex, re::Symbol, k::Int) =
         ex.args[1] === re && ex.args[2] == k
     )
 
-# occurrences of symbol `s` (as a value, not as a call head)
-function _cs_count_sym(ex, s::Symbol)
+# occurrences of symbol `s` (as a value, not as the name of a called function)
+function _cs_count_sym(ex, s::Symbol; skip = ())
     ex === s && return 1
     ex isa Expr || return 0
-    args = ex.head === :call ? ex.args[2:end] : ex.args
-    return sum((_cs_count_sym(a, s) for a in args); init = 0)
+    ex.head === :call && ex.args[1] in skip && return 0
+    args = ex.head === :call && ex.args[1] isa Symbol ? ex.args[2:end] : ex.args
+    return sum((_cs_count_sym(a, s; skip) for a in args); init = 0)
 end
 
 function _cs_count_term(ex, re::Symbol, k::Int)
@@ -2775,6 +2792,28 @@ _em_user_bound_finite(b::Number, ::Symbol) = isfinite(b)
 function _em_user_bound_finite(b, a::Symbol)
     has = b isa NamedTuple ? haskey(b, a) : hasproperty(b, a)
     return has && any(isfinite, getproperty(b, a))
+end
+
+# Whether a declared bound can hold a parameter of the target. The log scale's own lower bound
+# `EPSILON` does not count.
+function _saem_target_is_bounded(dm::DataModel, target)
+    fe = get_fixed(get_model(dm))
+    lo, hi = get_bounds_untransformed(fe)
+    syms = _saem_collect_target_symbols!(Symbol[], target)
+    return any(get_transform(fe).specs) do spec
+        spec.name in syms || return false
+        islog = spec.mask === nothing ? spec.kind === :log : spec.mask .=== :log
+        l, h = getproperty(lo, spec.name), getproperty(hi, spec.name)
+        return any(isfinite.(h) .| (isfinite.(l) .& .!(islog .& (l .== EPSILON))))
+    end
+end
+
+# A bound on one component of a vector mean moves the others, unless the covariance is diagonal.
+function _saem_mean_partly_bounded(dm::DataModel, target, cov)
+    θ0 = get_θ0_untransformed(get_fixed(get_model(dm)))
+    sum(s -> length(getproperty(θ0, s)), _saem_collect_target_symbols!(Symbol[], target)) > 1 || return false
+    diagonal = cov isa Tuple || (cov isa Symbol && !(getproperty(θ0, cov) isa AbstractMatrix))
+    return !diagonal && _saem_target_is_bounded(dm, target)
 end
 
 # Fixed effects updated by the built-in closed-form M-step.
@@ -3062,7 +3101,6 @@ function (f::_SAEMScaleLogf)(u)
     end
     return _mcem_obs_logf_batch(f.dm, f.info, f.θ, b, f.const_cache, f.cache)
 end
-struct _SAEMScaleTag end
 _saem_scaled(x, m, a, islog) = islog ? exp(m + a * (log(x) - m)) : m + a * (x - m)
 _saem_moved(x, m, u, islog, shift) = iszero(shift) ? _saem_scaled(x, m, exp(u), islog) : x + shift * u
 
@@ -3306,7 +3344,7 @@ function _saem_scale_score!(w, sc, dm, dm_s, info, θ, θ_re, builder, loc0, b_c
     iszero(wb) && return nothing
     for b in b_chain
         f = _SAEMScaleLogf(dm_s, info, θ, const_cache, cache, b, w.ix, w.iu, w.islog, w.loc, w.shift)
-        ForwardDiff.gradient!(w.gc, f, sc.u0, w.cfg, Val(false))
+        _fd(ForwardDiff.gradient!, w.gc, f, sc.u0, w.cfg, Val(false))
         all(isfinite, w.gc) || continue
         w.g .+= wb .* w.gc
         w.h .+= wb .* w.gc .^ 2
@@ -3906,7 +3944,8 @@ end
 # Exact forward–backward over the hidden states of one individual (discrete time):
 # smoothed state probabilities γ (K × n) and the summed two-slice marginals Σ_t ξ_t (K × K),
 # including the step from the pinned initial distribution into row 1. Emission densities
-# are shifted by their per-row maximum (cancels in γ and ξ), so they cannot underflow.
+# are shifted by their per-row maximum (cancels in γ and ξ); a state so far behind that it
+# underflows although a later row needs it is handled in log space (`_hmm_log_filter`).
 # Entry from the untyped per-column row stores: narrow both vectors (one concrete HMM type
 # per column, usually the very same hoisted object) behind a function barrier.
 _saem_hmm_forward_backward(dists::Vector{Any}, ys::Vector{Any}, T::Type) =
@@ -3927,6 +3966,17 @@ function _saem_hmm_forward_backward(dists::Vector, ys::Vector, ::Type{T}) where 
     b = ones(T, K, n)
     α[:, 1] .= T.(d1.initial_dist.p)
     lb = Vector{T}(undef, K)
+    u = similar(lb)
+    behind = false
+    ct = d1 isa ContinuousTimeDiscreteStatesHMM
+    inlog() = begin
+        ξl = zeros(T, K, K)
+        ll, _, γl = _hmm_log_filter(
+            d1.initial_dist.p, (t, i, j) -> Ps[t][i, j], (k, t) -> logpdf(dists[t].emission_dists[k], ys[t]),
+            .!ismissing.(ys), T, (t, i, j, w) -> (ξl[i, j] += Ps[t][i, j] * w)
+        )
+        isfinite(ll) ? (γl, ct ? nothing : ξl, true) : (nothing, nothing, false)
+    end
     for t in 1:n
         d = dists[t]
         y = ys[t]
@@ -3944,11 +3994,15 @@ function _saem_hmm_forward_backward(dists::Vector, ys::Vector, ::Type{T}) where 
             for i in 1:K
                 acc += T(P[i, j]) * α[i, t]
             end
-            α[j, t + 1] = acc * b[j, t]
+            u[j] = acc
         end
+        behind && _hmm_unreached(u) && return inlog()
+        α[:, t + 1] .= u .* view(b, :, t)
         c = sum(view(α, :, t + 1))
-        (isfinite(c) && c > zero(T)) || return (nothing, nothing, false)
+        # `b` is relative to the best state, which the individual may not be able to reach
+        (isfinite(c) && c > 1.0e-290) || return inlog()
         α[:, t + 1] ./= c
+        behind = _hmm_behind(u, view(α, :, t + 1))
     end
     β = ones(T, K)
     βn = similar(β)
@@ -3963,7 +4017,7 @@ function _saem_hmm_forward_backward(dists::Vector, ys::Vector, ::Type{T}) where 
             ξt[i, j] = α[i, t] * T(P[i, j]) * b[j, t] * β[j]
         end
         s = sum(ξt)
-        (isfinite(s) && s > zero(T)) || return (nothing, nothing, false)
+        (isfinite(s) && s > 1.0e-290) || return inlog()
         ξ .+= ξt ./ s
         for i in 1:K
             acc = zero(T)
@@ -3974,12 +4028,12 @@ function _saem_hmm_forward_backward(dists::Vector, ys::Vector, ::Type{T}) where 
         end
         β .= βn ./ sum(βn)
     end
-    return (γ, d1 isa ContinuousTimeDiscreteStatesHMM ? nothing : ξ, true)
+    return (γ, ct ? nothing : ξ, true)
 end
 
 # One-step transition matrix of a row for the forward–backward recursion.
 _saem_hmm_step_matrix(d::DiscreteTimeDiscreteStatesHMM) = d.transition_matrix
-_saem_hmm_step_matrix(d::ContinuousTimeDiscreteStatesHMM) = exp(Matrix{Float64}(d.transition_matrix) .* d.Δt)
+_saem_hmm_step_matrix(d::ContinuousTimeDiscreteStatesHMM) = _ct_hmm_exp(Matrix{Float64}(d.transition_matrix) .* d.Δt)
 _saem_hmm_step_matrix(::Any) = nothing
 
 # Continuous time, one generator Q for all rows of the individual (`nothing` otherwise). The
@@ -4185,7 +4239,7 @@ function _saem_autodetect_hmm_rate_params!(pairs, dm, ir, assign_map, fixed_set)
         all(s -> _saem_hmm_symbol_exclusive(dm, ir, assign_map, s, obs, 2), syms) || continue
         coords = _saem_rate_coords(blocks, syms)
         coords === nothing && continue
-        design = _saem_rate_design(dm, obs, coords)
+        design = Base.invokelatest(_saem_rate_design, dm, obs, coords)
         design === nothing && continue
         push!(
             pairs, key => (
@@ -4287,7 +4341,7 @@ function _saem_shape_like(cur, v)
     return vec(v)
 end
 
-function _saem_hmm_bw_updates!(updates, θ, st, col)
+function _saem_hmm_bw_updates!(updates, θ, st, col, keep = (name, v) -> v)
     ϵ = eps(Float64)
     if st.family === :transition
         P = getproperty(θ, st.target)
@@ -4323,18 +4377,24 @@ function _saem_hmm_bw_updates!(updates, θ, st, col)
         return updates
     end
     w = max.(vec(st.sum_w), ϵ)
+    # a state never visited keeps its values, as it keeps its row of the transition matrix
+    visited(name, v) = ifelse.(vec(st.sum_w) .> ϵ, v, vec(collect(getproperty(θ, name))))
     m = vec(st.sum_wy) ./ w
     if st.family === :poisson
-        push!(updates, st.target => _saem_shape_like(getproperty(θ, st.target), max.(m, ϵ)))
+        m = visited(st.target, max.(m, ϵ))
+        push!(updates, st.target => _saem_shape_like(getproperty(θ, st.target), m))
         return updates
     end
     μ_sym, σ_sym = st.target isa Tuple ? st.target : (st.target, nothing)
+    m = visited(μ_sym, m)
     push!(updates, μ_sym => _saem_shape_like(getproperty(θ, μ_sym), m))
     σ_sym === nothing && return updates
+    m = vec(collect(keep(μ_sym, _saem_shape_like(getproperty(θ, μ_sym), m))))
     # Σ_t γ (y - μ_k)² per state, from the first and second weighted moments.
     ss = max.(vec(st.sum_wyy) .- 2 .* m .* vec(st.sum_wy) .+ m .^ 2 .* vec(st.sum_w), 0.0)
     σ_cur = getproperty(θ, σ_sym)
-    σ_new = σ_cur isa Number ? [sqrt(sum(ss) / sum(w))] : sqrt.(ss ./ w)
+    σ_new = !(σ_cur isa Number) ? visited(σ_sym, sqrt.(ss ./ w)) :
+        [sum(st.sum_w) > ϵ ? sqrt(sum(ss) / sum(w)) : σ_cur]
     push!(updates, σ_sym => _saem_shape_like(σ_cur, max.(σ_new, sqrt(ϵ))))
     return updates
 end
@@ -4673,10 +4733,44 @@ function _saem_outcome_stats_rows(
     return (acc, true)
 end
 
+# Stands in for the shared rng in the threaded statistics pass: the draws for censored values
+# are made in order, so such a column is left to the serial loop.
+struct _SerialDraws <: Random.AbstractRNG end
+
+# Outcome statistics of every individual and draw, computed over the threads and merged by the
+# caller in draw order: the result does not depend on the thread count. `nothing` when a column
+# has no statistic or needs draws; the serial loop then decides.
+function _saem_threaded_outcome_stats(
+        dm, batch_infos, b_chains, n_chains, θ, const_cache, obs_targets, draw_weights,
+        ll_cache, serialization
+    )
+    out = Vector{Vector{Vector{Any}}}(undef, length(batch_infos))
+    bad = Threads.Atomic{Bool}(false)
+    _saem_foreach_batch(dm, ll_cache, length(batch_infos), serialization) do bi, cache
+        info = batch_infos[bi]
+        out[bi] = map(1:_saem_n_chains_at(n_chains, bi)) do c
+            wd = _saem_draw_weight(draw_weights, bi, c)
+            res = Any[]
+            (bad[] || iszero(_batch_weight(dm, get_inds(info))) || (wd !== nothing && iszero(wd))) && return res
+            for i in get_inds(info)
+                η_ind = _build_eta_ind(dm, i, info, b_chains[bi][c], const_cache, θ)
+                st, ok = _saem_collect_outcome_stats_individual(
+                    dm, i, θ, η_ind, cache, obs_targets, _SerialDraws()
+                )
+                ok || (bad[] = true)
+                push!(res, st)
+            end
+            return res
+        end
+    end
+    return bad[] ? nothing : out
+end
+
 # One row of one target column; `(stat, false)` when the column cannot be pooled.
 @inline function _saem_outcome_stat_push(st, dist, y, rng, ::Type{T}, sc) where {T}
     _saem_outcome_family(dist) == :unsupported && return (st, true)
     _obs_is_missing(y) && return (st, true)
+    rng isa _SerialDraws && dist isa Distributions.Censored && return (st, false)
     y_use, dist_base = _impute_censored_y(dist, y, rng)
     nxt = _saem_push_outcome_stat(st.n == 0 ? nothing : st, dist_base, y_use, T, sc)
     nxt === nothing && return (st, false)
@@ -4717,6 +4811,56 @@ _saem_re_location(d) = Distributions.params(d)[1]
 _saem_re_location(d::Distributions.MvLogNormal) = Distributions.mean(d.normal)
 _saem_re_location(d::Distributions.MvLogitNormal) = Distributions.mean(d.normal)
 
+# Adds the first and second moments of one effect at one draw of one batch. A function of its
+# own because the batch types are not inferred in the collector: one dynamic call per draw
+# instead of several per level.
+function _saem_add_re_moments!(
+        sum_x::Vector{T}, sum_xx::Matrix{T}, nvals::Int, wsum, rei, b, wb, family::Symbol, offsets
+    ) where {T}
+    for (li, lvl_id) in enumerate(get_levels(get_re_map(rei)))
+        v = _re_value_from_b(rei, lvl_id, b)
+        v === nothing && continue
+        raw = v isa Number ? T[v] : T.(collect(v))
+        x = if family == :lognormal || family == :mvlognormal
+            all(raw .> zero(T)) || continue
+            log.(raw)
+        elseif family == :mvlogitnormal
+            # ALR: z_i = log(η_i / η_{d+1}); raw is (d+1)-dim simplex vector
+            all(raw .> zero(T)) || continue
+            η_ref = raw[end]
+            η_ref > zero(T) || continue
+            log.(raw[begin:(end - 1)]) .- log(η_ref)
+        elseif family == :normal || family == :mvnormal || family == :exponential
+            raw
+        else
+            continue
+        end
+        offsets === nothing || (x = x .- offsets[li])
+        sum_x .+= wb .* x
+        # `vector * adjoint` dispatches to `broadcast(*, u, v)`, so this whole
+        # accumulation is BLAS-free and bit-reproducible across CPU kernels. Do NOT
+        # "optimize" it into `mul!`/`BLAS.syrk!`: that is exactly the dispatch the
+        # closed-form M-step exists to avoid.
+        sum_xx .+= wb .* (x * x')
+        nvals += 1
+        wsum += wb
+    end
+    return nvals, wsum
+end
+
+# Adds one individual's outcome statistics to the totals; `false` when a column mixes families.
+function _saem_add_outcome_stats!(acc::Dict{Symbol, Any}, stats_i::NamedTuple, dm, i::Int, wd)
+    for (col, st0) in pairs(stats_i)
+        st0.n == 0 && continue
+        st = _saem_weight_outcome_stat(st0, dm, i, wd)
+        prev = get(acc, col, nothing)
+        merged = prev === nothing ? st : _saem_merge_outcome_stats(prev, st)
+        merged === nothing && return false
+        acc[col] = merged
+    end
+    return true
+end
+
 # Collect this iteration's sufficient statistics from EVERY chain's sample. Each chain
 # is a separate E-step draw: second moments must include the across-chain dispersion,
 # so the chains' η are never averaged before the moments are formed (doing so deflates
@@ -4738,7 +4882,8 @@ function _saem_builtin_collect_current_stats(
         ll_cache::_LLCache,
         rng::AbstractRNG;
         re_mean_offsets::NamedTuple = NamedTuple(),
-        draw_weights::Union{Nothing, AbstractVector{<:AbstractVector}} = nothing
+        draw_weights::Union{Nothing, AbstractVector{<:AbstractVector}} = nothing,
+        threads = nothing   # (all caches, serialization)
     )
     Tθ = promote_type(eltype(θ), Float64)
     cache = get_laplace_cache(get_re_group_info(dm))
@@ -4759,50 +4904,21 @@ function _saem_builtin_collect_current_stats(
         # out and no fixed effect estimates it: the variance maximizer is then the second
         # moment about that mean, with no empirical-mean correction.
         known_mean = offsets !== nothing && mean_sym === nothing
-        sum_x = nothing
-        sum_xx = nothing
+        # The ALR coordinates of a simplex effect are one fewer than its entries.
+        dim = get_dims(cache)[ri] - (family == :mvlogitnormal)
+        sum_x = zeros(Tθ, dim)
+        sum_xx = zeros(Tθ, dim, dim)
         nvals = 0
         wsum = 0.0
         for (bi, info) in enumerate(batch_infos), c in 1:_saem_n_chains_at(n_chains, bi)
-            b = b_chains[bi][c]
             wb = _saem_times_draw_weight(
                 _batch_weight(dm, get_inds(info)), _saem_draw_weight(draw_weights, bi, c)
             )
             iszero(wb) && continue
-            rei = get_re_info(info)[ri]
-            for (li, lvl_id) in enumerate(get_levels(get_re_map(rei)))
-                v = _re_value_from_b(rei, lvl_id, b)
-                v === nothing && continue
-                raw = v isa Number ? Tθ[v] : Tθ.(collect(v))
-                x = if family == :lognormal || family == :mvlognormal
-                    all(raw .> zero(Tθ)) || continue
-                    log.(raw)
-                elseif family == :mvlogitnormal
-                    # ALR: z_i = log(η_i / η_{d+1}); raw is (d+1)-dim simplex vector
-                    all(raw .> zero(Tθ)) || continue
-                    η_ref = raw[end]
-                    η_ref > zero(Tθ) || continue
-                    log.(raw[begin:(end - 1)]) .- log(η_ref)
-                elseif family == :normal || family == :mvnormal || family == :exponential
-                    raw
-                else
-                    continue
-                end
-                offsets === nothing || (x = x .- offsets[bi][li])
-                if sum_x === nothing
-                    dim = length(x)
-                    sum_x = zeros(Tθ, dim)
-                    sum_xx = zeros(Tθ, dim, dim)
-                end
-                sum_x .+= wb .* x
-                # `vector * adjoint` dispatches to `broadcast(*, u, v)`, so this whole
-                # accumulation is BLAS-free and bit-reproducible across CPU kernels. Do NOT
-                # "optimize" it into `mul!`/`BLAS.syrk!`: that is exactly the dispatch the
-                # closed-form M-step exists to avoid.
-                sum_xx .+= wb .* (x * x')
-                nvals += 1
-                wsum += wb
-            end
+            nvals, wsum = _saem_add_re_moments!(
+                sum_x, sum_xx, nvals, wsum, get_re_info(info)[ri], b_chains[bi][c], wb, family,
+                offsets === nothing ? nothing : offsets[bi]
+            )
         end
         (nvals == 0 || iszero(wsum)) && continue
         mean_x = sum_x ./ wsum
@@ -4824,32 +4940,25 @@ function _saem_builtin_collect_current_stats(
     if !isempty(keys(obs_targets))
         obs_acc = Dict{Symbol, Any}()
         all_supported = true
+        pre = threads === nothing || !(threads[2] isa SciMLBase.EnsembleThreads) ? nothing :
+            _saem_threaded_outcome_stats(
+                dm, batch_infos, b_chains, n_chains, θ, const_cache, obs_targets, draw_weights, threads...
+            )
         for (bi, info) in enumerate(batch_infos), c in 1:_saem_n_chains_at(n_chains, bi)
             iszero(_batch_weight(dm, get_inds(info))) && continue
             wd = _saem_draw_weight(draw_weights, bi, c)
             wd !== nothing && iszero(wd) && continue
             b = b_chains[bi][c]
-            for i in get_inds(info)
-                η_ind = _build_eta_ind(dm, i, info, b, const_cache, θ)
-                stats_i, ok = _saem_collect_outcome_stats_individual(
-                    dm, i, θ, η_ind, ll_cache, obs_targets, rng
-                )
+            for (k, i) in enumerate(get_inds(info))
+                stats_i, ok = pre !== nothing ? (pre[bi][c][k], true) :
+                    _saem_collect_outcome_stats_individual(
+                        dm, i, θ, _build_eta_ind(dm, i, info, b, const_cache, θ), ll_cache, obs_targets, rng
+                    )
                 if !ok
                     all_supported = false
                     break
                 end
-                for (col, st0) in pairs(stats_i)
-                    st0.n == 0 && continue
-                    st = _saem_weight_outcome_stat(st0, dm, i, wd)
-                    prev = get(obs_acc, col, nothing)
-                    if prev === nothing
-                        obs_acc[col] = st
-                    else
-                        merged = _saem_merge_outcome_stats(prev, st)
-                        merged === nothing && (all_supported = false; break)
-                        obs_acc[col] = merged
-                    end
-                end
+                all_supported = _saem_add_outcome_stats!(obs_acc, stats_i, dm, i, wd)
                 all_supported || break
             end
             all_supported || break
@@ -4925,14 +5034,18 @@ function _saem_builtin_smooth_re_stats(prev_re::NamedTuple, curr_re::NamedTuple,
             fam = hasproperty(c, :family) ? c.family : :normal
             cap = fam === :mvnormal ? _SAEM_MVN_STATS_GAMMA_CAP : _saem_re_stats_gamma_cap(c.n)
             γ = min(γ0, cap)
+            # The moments are divided by `n`, which differs between scaled mini-batches. Blending
+            # them with weight g averages the sums, not the ratios; g = γ when `n` is constant.
+            n = _saem_blend(p.n, c.n, γ)
+            g = γ * (c.n / n)
             push!(
                 pairs,
                 re => (
                     family = hasproperty(c, :family) ? c.family :
                         (hasproperty(p, :family) ? p.family : :normal),
-                    mean = _saem_blend(p.mean, c.mean, γ),
-                    second = _saem_blend(p.second, c.second, γ),
-                    n = c.n,
+                    mean = _saem_blend(p.mean, c.mean, g),
+                    second = _saem_blend(p.second, c.second, g),
+                    n = n,
                     known_mean = hasproperty(c, :known_mean) ? c.known_mean :
                         (hasproperty(p, :known_mean) && p.known_mean),
                 )
@@ -4966,20 +5079,28 @@ function _saem_builtin_smooth_outcome_stats(
                         s1 = _saem_blend(p.s1, c.s1, γ),
                         s2 = _saem_blend(p.s2, c.s2, γ),
                         ss = _saem_blend(p.ss, c.ss, γ),
-                        n = c.n,
+                        # differs between scaled mini-batches, so it is averaged like the sums
+                        n = _saem_blend(p.n, c.n, γ),
                     )
                 )
             else
                 push!(pairs, col => c)
             end
         elseif haskey(curr_out, col)
-            push!(pairs, col => getfield(curr_out, col))
+            # A column without a row in one of the two mini-batches has sums of zero there; this matters
+            # when columns share a parameter. An empty tuple means that no statistics are available.
+            st = getfield(curr_out, col)
+            push!(pairs, col => isempty(prev_out) ? st : _saem_scale_outcome_stat(st, γ))
         else
-            push!(pairs, col => getfield(prev_out, col))
+            st = getfield(prev_out, col)
+            push!(pairs, col => isempty(curr_out) ? st : _saem_scale_outcome_stat(st, 1 - γ))
         end
     end
     return NamedTuple(pairs)
 end
+
+_saem_scale_outcome_stat(st, c::Real) =
+    merge(st, (; s1 = c .* st.s1, s2 = c .* st.s2, ss = c .* st.ss, n = c * st.n))
 
 function _saem_builtin_smooth_hmm_stats(prev_hmm::NamedTuple, curr_hmm::NamedTuple, γ::Real)
     keys_order = Symbol[collect(keys(prev_hmm))...]
@@ -5064,10 +5185,17 @@ function _saem_outcome_update_from_stat!(
         θ::ComponentArray,
         target,
         stat,
-        col::Symbol
+        col::Symbol,
+        keep = (name, v) -> v
     )
     n = stat.n
-    n > 0 || return nothing
+    if !(n > 0)
+        # no row in the mini-batch at step size 1: the values stay, as for a state never visited
+        for s in _saem_collect_target_symbols!(Symbol[], target)
+            hasproperty(θ, s) && push!(updates, s => copy(getproperty(θ, s)))
+        end
+        return nothing
+    end
     T = promote_type(eltype(θ), typeof(stat.s1))
     if stat.family == :normal
         σ2 = stat.s1 / T(n)
@@ -5087,7 +5215,7 @@ function _saem_outcome_update_from_stat!(
         end
         if σ_target !== nothing
             use_free_μ = μ_target !== nothing && _saem_target_hits_param(θ, μ_target)
-            var_log = use_free_μ ? max(stat.s2 / T(n) - μ_hat * μ_hat, zero(T)) :
+            var_log = use_free_μ ? max(stat.s2 / T(n) - μ_hat * μ_hat, zero(T)) + (μ_hat - only(keep(μ_target, μ_hat)))^2 :
                 max(stat.ss / T(n), zero(T))
             σ_hat = sqrt(var_log)
             _saem_push_param_updates!(
@@ -5165,10 +5293,16 @@ function _saem_builtin_updates_from_smoothed_stats(
         resid_var_param,
         hmm_emission_params::NamedTuple,
         re_cov_params::NamedTuple,
-        re_mean_params::NamedTuple
+        re_mean_params::NamedTuple;
+        constants::NamedTuple = NamedTuple()
     )
     stats === nothing && return NamedTuple()
     updates = Pair{Symbol, Any}[]
+    # The value a mean ends at: its constant, or its update clamped to the declared bounds. The
+    # spread is the second moment about that value, not about the free maximizer.
+    fe = get_fixed(get_model(dm))
+    keep(name, v) = haskey(constants, name) ? getproperty(θ, name) :
+        only(values(_saem_clamp_constants_to_bounds(NamedTuple{(name,)}((v,)), fe)))
 
     if !isempty(keys(stats.outcome))
         if resid_var_param isa Symbol
@@ -5186,7 +5320,7 @@ function _saem_builtin_updates_from_smoothed_stats(
                 end
             end
             if !mixed && agg !== nothing
-                _saem_outcome_update_from_stat!(updates, θ, resid_var_param, agg, :all)
+                _saem_outcome_update_from_stat!(updates, θ, resid_var_param, agg, :all, keep)
             end
         elseif resid_var_param isa NamedTuple
             # columns with the same target are pooled; families that cannot be stay numeric
@@ -5197,7 +5331,7 @@ function _saem_builtin_updates_from_smoothed_stats(
                 count(t -> !isdisjoint(syms_of(t), syms_of(target)), targets) == 1 || continue
                 same = filter(c -> resid_var_param[c] == target, cols)
                 st = reduce((a, b) -> a === nothing ? a : _saem_merge_outcome_stats(a, b), (stats.outcome[c] for c in same))
-                st === nothing || _saem_outcome_update_from_stat!(updates, θ, target, st, first(same))
+                st === nothing || _saem_outcome_update_from_stat!(updates, θ, target, st, first(same), keep)
             end
         end
     end
@@ -5207,7 +5341,7 @@ function _saem_builtin_updates_from_smoothed_stats(
             haskey(stats.hmm, col) || continue
             st = getfield(stats.hmm, col)
             if st.family in (:poisson, :normal, :transition, :generator)
-                _saem_hmm_bw_updates!(updates, θ, st, col)
+                _saem_hmm_bw_updates!(updates, θ, st, col, keep)
                 continue
             end
             if st.family === :lograte
@@ -5224,6 +5358,10 @@ function _saem_builtin_updates_from_smoothed_stats(
             )
             if target isa Symbol && hasproperty(θ, target)
                 θ_target = getproperty(θ, target)
+                # a state never visited keeps its probability
+                cur = θ_target isa Number ? θ_target :
+                    length(θ_target) == length(p_hat) ? reshape(vec(collect(θ_target)), size(p_hat)) : p_hat
+                p_hat = ifelse.(sum_w .> eps(eltype(sum_w)), p_hat, cur)
                 val = if θ_target isa AbstractVector
                     vec(p_hat)
                 elseif θ_target isa AbstractMatrix
@@ -5275,6 +5413,14 @@ function _saem_builtin_updates_from_smoothed_stats(
         # mean the moments are already central, so there is nothing to subtract.
         Σ_hat = (hasproperty(st, :known_mean) && st.known_mean) ? S2_hat :
             S2_hat .- μ_hat * μ_hat'
+        if haskey(re_mean_params, re)
+            ups = Pair{Symbol, Any}[]
+            _saem_push_param_updates!(
+                ups, θ, getfield(re_mean_params, re), μ_hat; context = "re_mean_params.$(re)"
+            )
+            kept = reduce(vcat, [vec(collect(keep(k, v))) for (k, v) in ups]; init = similar(μ_hat, 0))
+            length(kept) == length(μ_hat) && (Σ_hat = Σ_hat .+ (μ_hat .- kept) * (μ_hat .- kept)')
+        end
         if any(!isfinite, Σ_hat)
             @warn "SAEM closed-form: non-finite covariance estimate for RE :$re; skipping update."
             continue
@@ -5766,7 +5912,7 @@ function _saem_log_closed_form_plan(
         msg = "$(label): numerically optimized parameters: $(join(groups, "  "))"
         excluded = [n for n in shared_excluded if n in numeric_params]
         isempty(excluded) ||
-            (msg *= "; $(excluded) excluded from the closed-form M-step because they are shared with other model blocks")
+            (msg *= "; $(excluded) excluded from the closed-form M-step because they occur more than once in the model")
         @info msg
     end
     return nothing
@@ -5964,14 +6110,18 @@ function _saem_resolve_closed_form_config(
         mean_of(re) = _saem_parse_re_gaussian_mapping(getproperty(dists, re), Set(fixed_names)).mean
         for (opt, map) in (("re_cov_params", saem.re_cov_params), ("re_mean_params", saem.re_mean_params)), (re, target) in Base.pairs(map)
             location = opt == "re_mean_params"
-            # a detected `β + offset`: the offset is subtracted before the update
-            location && haskey(re_mean_offsets, re) && mean_of(re) === target && continue
             family = get(family_map, re, :unknown)
-            _saem_target_matches_update(dm, re, target, family; location = location) && continue
-            @warn "$(label): $(opt).$(re) = $(repr(target)) does not hold the $(_saem_update_writes(family, location)) of $(re)'s distribution ($(getproperty(dists, re))), which the closed-form update would write. It is estimated by the numeric M-step."
+            # a detected `β + offset`: the offset is subtracted before the update
+            holds = location && haskey(re_mean_offsets, re) && mean_of(re) === target ||
+                _saem_target_matches_update(dm, re, target, family; location = location)
+            elsewhere = holds && !isempty(_saem_re_target_used_elsewhere(get_model(dm), target, re))
+            holds && !elsewhere && continue
+            why = elsewhere ? "occurs more than once in the model, and the closed-form update would use one place only" :
+                "does not hold the $(_saem_update_writes(family, location)) of $(re)'s distribution ($(getproperty(dists, re))) and nothing else, as the closed-form update assumes"
+            @warn "$(label): $(opt).$(re) = $(repr(target)) $(why). It is estimated by the numeric M-step."
             location && (re_mean_params = drop(re_mean_params, re))
-            # without its mean target only a known mean can center the covariance
-            location && haskey(re_mean_offsets, re) || (re_cov_params = drop(re_cov_params, re))
+            # the covariance is then centered on each level's prior mean if that is known or shared
+            location && (elsewhere || haskey(re_mean_offsets, re)) || (re_cov_params = drop(re_cov_params, re))
         end
     end
     if builtin_stats_mode == :closed_form && _saem_sound_outcome_targets(dm, fixed_names) != resid_var_param
@@ -5987,9 +6137,10 @@ function _saem_resolve_closed_form_config(
         shared = _saem_shared_closed_form_targets(dm, fixed_names)
         for re in keys(re_cov_params)
             (haskey(re_mean_params, re) || haskey(re_mean_offsets, re)) && continue
+            get(family_map, re, :unsupported) in (:exponential, :unsupported) && continue
             m = _saem_parse_re_gaussian_mapping(getproperty(dists, re), Set(fixed_names))
-            (m === nothing || m.family === :exponential) && continue
-            free_common = m.mean !== nothing && !m.mean_offset && !_saem_target_is_shared(m.mean, union(shared, keys(constants)))
+            free_common = m !== nothing && m.mean !== nothing && !m.mean_offset && !_saem_target_is_bounded(dm, m.mean) &&
+                !_saem_target_is_shared(m.mean, union(shared, keys(constants), keys(penalty), prior_names))
             free_common || (re_mean_offsets = merge(re_mean_offsets, NamedTuple{(re,)}((true,))))
         end
     end
@@ -6013,9 +6164,9 @@ function _saem_resolve_closed_form_config(
         )
     end
     # A mean fixed by `constants` is known: center the covariance on it, not on the draws.
-    # If only part of a vector mean is fixed, the free part depends on Ω, so the RE's mean
-    # and covariance both move to the numeric M-step.
-    if !isempty(keys(constants)) && !isempty(keys(re_mean_params))
+    # If only part of a vector mean is fixed, or can be held by a declared bound, the free part
+    # depends on Ω, so the RE's mean and covariance both move to the numeric M-step.
+    if !isempty(keys(re_mean_params))
         consts = Set(keys(constants))
         family_map = _saem_re_family_map(dm)
         mean_pairs = Pair{Symbol, Any}[]
@@ -6023,7 +6174,7 @@ function _saem_resolve_closed_form_config(
         drop_cov = Symbol[]
         for (re, target) in Base.pairs(re_mean_params)
             syms = _saem_collect_target_symbols!(Symbol[], target)
-            if !any(in(consts), syms)
+            if !any(in(consts), syms) && !_saem_mean_partly_bounded(dm, target, get(re_cov_params, re, nothing))
                 push!(mean_pairs, re => target)
             elseif all(in(consts), syms) && hasproperty(family_map, re) &&
                     getproperty(family_map, re) in
@@ -6660,7 +6811,7 @@ function _fit_model(
                     resid_var_param, hmm_emission_params,
                     re_cov_params, re_mean_params,
                     re_family_map, cache, rng;
-                    re_mean_offsets = re_mean_offsets
+                    re_mean_offsets = re_mean_offsets, threads = (ll_cache, serialization)
                 )
                 builtin_stats_state = _saem_builtin_smooth_stats(
                     builtin_stats_state, curr_stats, γ
@@ -6668,7 +6819,7 @@ function _fit_model(
                 updates = _saem_builtin_updates_from_smoothed_stats(
                     dm, ComponentArray(θu_curr, getaxes(θu_curr)),
                     builtin_stats_state, resid_var_param, hmm_emission_params,
-                    re_cov_params, re_mean_params
+                    re_cov_params, re_mean_params; constants = constants
                 )
                 # User-supplied constants always win over builtin closed-form updates.
                 for k in keys(constants)
@@ -6749,7 +6900,7 @@ function _fit_model(
             elseif method.saem.builtin_mean != :none
                 @info "Unknown builtin_mean option; using numeric SAEM." option = method.saem.builtin_mean
             end
-            iter_constants = _saem_clamp_constants_to_bounds(iter_constants, fe)
+            iter_constants = merge(_saem_clamp_constants_to_bounds(iter_constants, fe), constants)
             if !isempty(var_lb_targets)
                 iter_constants = _saem_apply_var_lb_to_constants(
                     iter_constants, var_lb_targets, var_lb_eff
@@ -6878,7 +7029,7 @@ function _fit_model(
                             Tuple(getproperty(θu_q2_opt, n) for n in q2_free_now)
                         )
                         iter_constants = merge(iter_constants, q2_updates)
-                        iter_constants = _saem_clamp_constants_to_bounds(iter_constants, fe)
+                        iter_constants = merge(_saem_clamp_constants_to_bounds(iter_constants, fe), constants)
                         if !isempty(var_lb_targets)
                             iter_constants = _saem_apply_var_lb_to_constants(
                                 iter_constants, var_lb_targets, var_lb_eff
@@ -7069,6 +7220,14 @@ function _fit_model(
             θt_full = transform(θu_new)
             if user_lb !== nothing || user_ub !== nothing
                 θt_full = clamp.(θt_full, fit_bounds.lb, fit_bounds.ub)
+                θu_new = inv_transform(θt_full)
+            end
+            if prior_term !== nothing   # the step knows the declared bounds only, not the prior support
+                ax = getaxes(_ca_subset(θt_full, prior_names))
+                plo, phi = map(v -> ComponentArray(v, ax), _prior_support_bounds_t(fe, prior_names))
+                for name in prior_names   # just inside: exp(log(edge)) can overshoot the edge
+                    setproperty!(θt_full, name, clamp.(getproperty(θt_full, name), getproperty(plo, name) .+ 1.0e-12, getproperty(phi, name) .- 1.0e-12))
+                end
                 θu_new = inv_transform(θt_full)
             end
             for name in base_free_names

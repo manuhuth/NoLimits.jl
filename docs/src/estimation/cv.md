@@ -78,7 +78,7 @@ os = get_obs_scores(res_cv)
 
 # Per-fold breakdown
 for fr in get_fold_results(res_cv)
-    println("Fold $(fr.fold): LL = $(fr.test_loglikelihood)")
+    println("Fold $(fr.fold): LL = $(fr.test_loglikelihood), converged = $(fr.converged)")
 end
 ```
 

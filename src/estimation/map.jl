@@ -149,8 +149,12 @@ function _em_map_term(label::String, fe, constants::NamedTuple)
     _map_only_bound_priors(fe, constants) &&
         @warn "$(label): no free fixed effect has an explicit prior. The Uniform(lower, upper) priors implied by finite bounds only add a constant, so $(label) returns the $(base) estimate. Declare priors with `prior = ...` or use $(base)."
     _warn_unbounded_prior_at_bounds(fe)
-    return _MAPTerm(fe)
+    return _MAPTerm(_em_priors(fe, constants))
 end
+
+# The priors of `_em_prior_names` only: the implied Uniform of a closed-form parameter that is
+# clamped to its bound is -Inf after the log/exp round trip and would freeze the numeric M-step.
+_em_priors(fe, constants) = NamedTuple{Tuple(_em_prior_names(fe, constants))}(get_priors(fe))
 
 # Free fixed effects with a prior: they leave the closed-form M-step blocks (the prior term is
 # separable, so the other parameters keep them, as for `penalty`).
@@ -166,9 +170,15 @@ end
 # The MAP variant of an EM method with the same fields (SAEMMAP from SAEM, MCEMMAP from MCEM).
 _as_map_method(::Type{M}, m) where {M} = M(map(f -> getfield(m, f), fieldnames(typeof(m)))...)
 
-# Fit notes of a prior-aware EM fit record the log-prior at the estimate.
+# Fit notes of a prior-aware EM fit record the log-prior at the estimate, inside its bounds (see
+# `_em_priors`).
 _em_map_notes(method, fe, θu, notes) = _is_em_map(method) ?
-    merge(notes, (; fixed_effect_priors = true, log_prior = Float64(logprior(fe, θu)))) : notes
+    merge(
+        notes, (;
+            fixed_effect_priors = true,
+            log_prior = Float64(logprior(fe, clamp.(θu, get_bounds_untransformed(fe)...))),
+        )
+    ) : notes
 _is_em_map(::Any) = false
 
 # Entry check where only the plain EM types are supported.

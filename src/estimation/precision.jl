@@ -228,7 +228,7 @@ function _float32_data_model(dm::DataModel)
     return DataModel(
         model32, df32, inds, dm32.pairing, dm32.config, dm32.id_index,
         dm32.row_groups, dm32.re_group_info, dm32.weights, dm32.likelihood_weights,
-        dm32.closed_form_plan, dm32.state_layout
+        dm32.closed_form_plan, dm32.state_layout, dm32.ode_stiff
     )
 end
 _f32_column(v::AbstractVector{Float64}) = Float32.(v)
@@ -292,10 +292,10 @@ end
 
 # Keeps the result kind (`MAPResult`, `PooledResult`, ...), which `_with_fields` cannot rebuild.
 function _with_result(
-        r::StandardOptimizationResult{K}; objective = r.objective,
+        r::StandardOptimizationResult{K}; solution = r.solution, objective = r.objective,
         iterations = r.iterations, notes = r.notes
     ) where {K}
-    vals = (r.solution, objective, iterations, r.raw, notes, r.eb_modes, r.eta_vec, r.strategies)
+    vals = (solution, objective, iterations, r.raw, notes, r.eb_modes, r.eta_vec, r.strategies)
     return StandardOptimizationResult{K, map(typeof, vals)...}(vals...)
 end
 

@@ -756,6 +756,33 @@ end
     rt = fit_model(dm, mbs; serialization = EnsembleThreads(), rng = MersenneTwister(4))
     @test NoLimits.get_params(rs; scale = :transformed) ==
         NoLimits.get_params(rt; scale = :transformed)
+    # Mini-batches with the same residual variance and other row counts keep that variance:
+    # the count is averaged like the sums.
+    stat(n) = (; y = (family = :normal, s1 = 0.0, s2 = 0.0, ss = 0.09 * n, n = n))
+    smoothed = NoLimits._saem_builtin_smooth_outcome_stats(stat(40), stat(4), 0.3).y
+    @test smoothed.ss / smoothed.n ≈ 0.09
+    # A column without a row in the mini-batch counts with sums of zero, as it may share its σ;
+    # an empty tuple means that no statistics are available.
+    two = (; stat(40)..., z = stat(10).y)
+    smoothed = NoLimits._saem_builtin_smooth_outcome_stats(two, stat(4), 0.25)
+    @test smoothed.z.n ≈ 7.5 && smoothed.z.ss ≈ 0.09 * 7.5 && smoothed.y.n ≈ 31.0
+    @test NoLimits._saem_builtin_smooth_outcome_stats(stat(4), two, 0.25).z.n ≈ 2.5
+    @test NoLimits._saem_builtin_smooth_outcome_stats(two, (;), 0.25) == two
+    # At step size 1 nothing is left of that column: its own parameters stay instead of going to
+    # the numeric M-step, whose objective does not depend on them.
+    gone = NoLimits._saem_builtin_smooth_outcome_stats(two, stat(4), 1.0).z
+    θ_cur, upd = ComponentArray(μ = 0.4, σ = 0.7), Pair{Symbol, Any}[]
+    NoLimits._saem_outcome_update_from_stat!(upd, θ_cur, :σ, gone, :z)
+    NoLimits._saem_outcome_update_from_stat!(upd, θ_cur, (; μ = :μ), (; gone..., family = :lognormal), :z)
+    @test gone.n == 0 && upd == [:σ => 0.7, :μ => 0.4]
+    # The moments of a random effect are ratios: blended so that they are ratios of blended sums.
+    re(n, m, s) = (; η = (family = :normal, mean = [m], second = [s;;], n = n, known_mean = false))
+    p, c, n = re(40.0, 1.0, 1.25), re(4.0, 3.0, 9.5), 0.7 * 40 + 0.3 * 4
+    smoothed = NoLimits._saem_builtin_smooth_re_stats(p, c, 0.3).η
+    @test smoothed.n ≈ n
+    @test smoothed.mean ≈ [(0.7 * 40 * 1.0 + 0.3 * 4 * 3.0) / n]
+    @test smoothed.second ≈ [(0.7 * 40 * 1.25 + 0.3 * 4 * 9.5) / n;;]
+    @test NoLimits._saem_builtin_smooth_re_stats(re(4, 1.0, 1.25), re(4, 3.0, 9.5), 0.3).η.mean == [1.0 + 0.3 * 2.0]
     # Incremental variant: duplicated callable indices are ignored (they used to sample a
     # batch twice, concurrently under threads); empty or out-of-range selections error.
     m_inc = NoLimits.SAEM(; louis_draws = 50, merge(fast, (; maxiters = 10, sa_burnin_iters = 2))...)

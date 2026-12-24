@@ -681,3 +681,10 @@ end
     cv = fit_cv(spec, NoLimits.Laplace(); seen_re_mode = :conditional, n_mc_samples = 300, rng = Xoshiro(5))
     @test isfinite(sum(get_obs_scores(cv)[!, :loglikelihood]))
 end
+
+@testset "fit_cv reports training fits that did not converge" begin
+    folds = cross_validate(fx_nore_dm(), 2; kind = :id, rng = Xoshiro(1))
+    quick = NoLimits.MLE(; optim_kwargs = (; maxiters = 1))
+    res = @test_logs (:warn, r"did not converge in 2 of 2 folds") match_mode = :any fit_cv(folds, quick)
+    @test all(fr -> fr.converged === false, NoLimits.get_fold_results(res))
+end

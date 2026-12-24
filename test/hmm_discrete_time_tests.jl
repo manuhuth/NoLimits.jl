@@ -448,3 +448,149 @@ end
     @test quantile(coarsed(omm), 0.5) == quantile(omm, 0.5)
     @test median(coarsed(omm)) == median(omm)
 end
+
+@testset "HMM adjoint rule: nested duals, zero weights, degenerate outcomes" begin
+    model = @Model begin
+        @covariates begin
+            t = Covariate()
+        end
+        @fixedEffects begin
+            a = RealNumber(-1.5)
+            ω = RealNumber(0.8; scale = :log)
+        end
+        @randomEffects begin
+            η = RandomEffect(Normal(0.0, ω); column = :ID)
+        end
+        @formulas begin
+            p = 1 / (1 + exp(-a))
+            q = 1 / (1 + exp(-η))
+            P = [1 - q q; 0.3 0.7]
+            y ~ DiscreteTimeDiscreteStatesHMM(P, (Bernoulli(p), Bernoulli(1.0)), Categorical([0.6, 0.4]))
+        end
+    end
+    dm = DataModel(model, DataFrame(ID = fill(1, 6), t = 0.0:5.0, y = [1, 1, 0, 1, 0, 1]); primary_id = :ID, time_col = :t)
+    θ0 = NoLimits.get_θ0_untransformed(dm.model.fixed.fixed)
+    f(θ, b) = NoLimits.loglikelihood(dm, θ, [ComponentArray(η = b)])
+    # the inner derivative sees a transition matrix without the outer dual level, and Dual(1.0, 1.0) <= 1 is false
+    on, off = map((true, false)) do flag
+        NoLimits._HMM_DT_ADJOINT[] = flag
+        try
+            ForwardDiff.derivative(b -> f(θ0, b), 0.2), ForwardDiff.gradient(θ -> ForwardDiff.derivative(b -> f(θ, b), 0.2), θ0)
+        finally
+            NoLimits._HMM_DT_ADJOINT[] = true
+        end
+    end
+    @test on[1] ≈ (f(θ0, 0.2 + 1.0e-6) - f(θ0, 0.2 - 1.0e-6)) / 2.0e-6 rtol = 1.0e-6
+    @test on[1] ≈ off[1] rtol = 1.0e-10
+    @test on[2] ≈ off[2] rtol = 1.0e-10
+    @test abs(on[2].a) > 1.0e-3
+    # a structural zero: weight 0 times the NaN partial of log(0)
+    T = ForwardDiff.Dual{:x, Float64, 1}
+    acc = ForwardDiff.Partials((0.5,))
+    @test NoLimits._adj_acc(acc, 0.0, log(T(0.0, ForwardDiff.Partials((0.0,)))), T) == acc
+end
+
+@testset "HMM filters keep a state far behind that later rows need" begin
+    # state 1 cannot be entered again; one outlying count puts it more than 900 log units behind,
+    # and the later rows prefer it by more than that
+    v0 = [1.0, 0.0]
+    P = [0.98 0.02; 0.0 1.0]
+    ys = [3, 250, 2, missing, 1, 2, 3, 2, 1]
+    ds = (Poisson(2.0), Poisson(200.0))
+    obs = .!ismissing.(ys)
+    Ev = [y === missing ? 0.0 : logpdf(d, y) for d in ds, y in ys]
+    n = length(ys)
+    # reference: plain forward recursion, exact because BigFloat exponents do not underflow
+    ref(v, Pt, E) = log(sum(foldl((w, t) -> (Pt(t)' * w) .* exp.(E[:, t]), 1:n; init = v)))
+    ll = Float64(ref(big.(v0), t -> big.(P), big.(Ev)))
+    @test NoLimits._hmm_dt_forward_ll(v0, fill(P, n), Ev, obs) ≈ ll rtol = 1.0e-12
+
+    # adjoints of v0, P and the emissions; P[2, 1] = 0 blocks a path e^900 times better (derivative capped)
+    x = [v0; vec(P); vec(Ev[:, obs])]
+    full(E) = [obs[t] ? E[k, sum(obs[1:t])] : zero(eltype(E)) for k in 1:2, t in 1:n]
+    f(z) = ref(z[1:2], t -> reshape(z[3:6], 2, 2), full(reshape(z[7:end], 2, :)))
+    g = ForwardDiff.gradient(f, big.(x))
+    l, vb, Pb, Eb = NoLimits._hmm_dt_filter_values(x, ones(Int, n), [1], obs, 2, Float64)
+    keep = setdiff(eachindex(x), 4)
+    @test l ≈ ll rtol = 1.0e-12
+    @test [vb; vec(Pb[1]); vec(Eb[:, obs])][keep] ≈ Float64.(g[keep]) rtol = 1.0e-10
+    @test all(isfinite, Pb[1])
+    # nested derivatives: forward mode through the filter agrees with its own adjoint
+    val(z) = NoLimits._hmm_dt_filter_values(z, ones(Int, n), [1], obs, 2, eltype(z))[1]
+    @test ForwardDiff.gradient(val, x)[7:end] ≈ vec(Eb[:, obs]) rtol = 1.0e-10
+    # an observation that is impossible under the leading state only
+    @test NoLimits._hmm_dt_forward_ll(v0, fill(P, n), [Ev[1:1, :]; [Ev[2, 1:(n - 1)]; -Inf]'], obs) ≈
+        Float64(ref(big.(v0), t -> big.(P), big.([Ev[1:1, :]; [Ev[2, 1:(n - 1)]; -Inf]']))) rtol = 1.0e-12
+
+    # SAEM's smoothing step: state and transition probabilities against the enumerated paths
+    dists = [DiscreteTimeDiscreteStatesHMM(P, ds, Categorical(v0)) for _ in 1:n]
+    γ, ξ, ok = NoLimits._saem_hmm_forward_backward(dists, ys, Float64)
+    γref, ξref = zeros(BigFloat, 2, n), zeros(BigFloat, 2, 2)
+    for path in Iterators.product(ntuple(_ -> 1:2, n)...)
+        s = (1, path...)
+        w = prod(big(P[s[t], s[t + 1]]) * exp(big(Ev[s[t + 1], t])) for t in 1:n)
+        for t in 1:n
+            γref[s[t + 1], t] += w
+            ξref[s[t], s[t + 1]] += w
+        end
+    end
+    z = sum(γref[:, 1])
+    @test ok
+    @test γ ≈ Float64.(γref ./ z) atol = 1.0e-12
+    @test ξ ≈ Float64.(ξref ./ z) atol = 1.0e-12
+
+    # densities relative to a state that cannot be reached: the weights of the others underflow
+    γ, _, ok = NoLimits._saem_hmm_forward_backward(
+        [DiscreteTimeDiscreteStatesHMM([0.5 0.5 0.0; 0.0 0.5 0.5; 0.0 0.0 1.0], Normal.((0.0, -0.026, 38.56), 1.0), Categorical([1.0, 0.0, 0.0]))],
+        [38.56], Float64
+    )
+    @test ok
+    @test γ[1] / γ[2] ≈ exp(0.026 * 38.56 + 0.026^2 / 2) rtol = 1.0e-10
+    ds = fill(DiscreteTimeDiscreteStatesHMM([1.0 0.0; 0.0 1.0], Normal.((0.0, 28.3), 1.0), Categorical([1.0, 0.0])), 2)
+    γ, ξ, ok = NoLimits._saem_hmm_forward_backward(ds, [28.3, 28.3], Float64)
+    @test ok && γ ≈ [1.0 1.0; 0.0 0.0] && ξ ≈ [2.0 0.0; 0.0 0.0]
+
+    # continuous time: generator with an absorbing state, exp(QΔ) in closed form. The absorbing
+    # state is the last or the first one, and at a = 150 a step has more than 200 expected jumps.
+    a, Δ = 0.05, [1.0, 0.5, 1.0, 2.0, 1.0, 1.0, 0.5, 1.0, 2.0]
+    Q(a) = [-a a; zero(a) zero(a)]
+    E(a, d) = [exp(-a * d) -expm1(-a * d); zero(a) one(a)]
+    lla(a) = ref(big.(v0), t -> E(a, big(Δ[t])), big.(Ev))
+    for r in (a, 150.0), o in ([1, 2], [2, 1])
+        lr, Qo, Evo = Float64(lla(big(r))), Q(r)[o, o], Ev[o, :]
+        @test NoLimits._hmm_ct_forward_ll(v0[o], Qo, Δ, :auto, Evo, obs) ≈ lr rtol = 1.0e-12
+        lc, _, G, Ec = NoLimits._hmm_ct_filter_values([v0[o]; vec(Qo); Δ; vec(Evo[:, obs])], n, 2, :auto, obs, Float64)
+        @test lc ≈ lr rtol = 1.0e-12
+        @test G[o, o][1, 2] - G[o, o][1, 1] ≈ Float64(ForwardDiff.derivative(lla, big(r))) rtol = 1.0e-10
+        @test sum(Ec[:, 2]) ≈ 1
+    end
+
+    # Laplace's derivatives in η, which does not enter Q, belong to the same paths as the value
+    model = @Model begin
+        @fixedEffects begin
+            a = RealNumber(0.05, scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+            dt = Covariate()
+        end
+        @randomEffects begin
+            η = RandomEffect(Normal(0.0, 1.0); column = :ID)
+        end
+        @formulas begin
+            Q = [-a a; zero(a) zero(a)]
+            y ~ ContinuousTimeDiscreteStatesHMM(Q, (Poisson(2 * exp(η)), Poisson(200 * exp(η))), Categorical([1.0, 0.0]), dt)
+        end
+    end
+    dm = DataModel(model, DataFrame(ID = 1, t = cumsum(Δ), dt = Δ, y = ys); primary_id = :ID, time_col = :t)
+    θ, cache = NoLimits.get_θ0_untransformed(dm.model.fixed.fixed), build_ll_cache(dm)
+    f(η) = NoLimits._loglikelihood_individual(dm, 1, θ, ComponentArray(η = η), cache)
+    lp(m, y, η) = ismissing(y) ? zero(η) : y * (log(m) + η) - m * exp(η) - log(factorial(big(y)))
+    fref(η) = ref(big.(v0), t -> E(big(a), big(Δ[t])), [lp(m, y, η) for m in (big(2), big(200)), y in ys])
+    d2(g, x) = ForwardDiff.derivative(z -> ForwardDiff.derivative(g, z), x)
+    for η in (0.0, 0.1)
+        @test f(η) ≈ Float64(fref(big(η))) rtol = 1.0e-10
+        @test ForwardDiff.derivative(f, η) ≈ Float64(ForwardDiff.derivative(fref, big(η))) rtol = 1.0e-10
+        @test d2(f, η) ≈ Float64(d2(fref, big(η))) rtol = 1.0e-10
+    end
+end

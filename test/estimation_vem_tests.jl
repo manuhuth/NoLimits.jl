@@ -107,6 +107,13 @@ end
     # #408: the precompile workload runs without error and its outer-solve types match the
     # fit sites under default settings, so drift in defaults cannot silently void it.
     @test NoLimits._precompile_workload(; strict = true) === nothing
+    # A package image can cache the counter of the scale-step tag, which can put it after a tag nested
+    # in it: ordered by type instead.
+    T1 = NoLimits.ForwardDiff.Tag{NoLimits._SAEMScaleTag, Float16}
+    T2 = NoLimits.ForwardDiff.Tag{typeof(sin), NoLimits.ForwardDiff.Dual{T1, Float16, 1}}
+    @test NoLimits.ForwardDiff.tagcount(T2) < NoLimits.ForwardDiff.tagcount(T1)
+    @test NoLimits.ForwardDiff.:≺(T1, T2) && !NoLimits.ForwardDiff.:≺(T2, T1)
+    @test isempty(NoLimits._warned_numeric_re_group_cols)   # the image must not hold back this note
     function pc_sol_types(m; hess_prototype = NoLimits._hess_prototype(m.optimizer), kw = m.optim_kwargs)
         optf = NoLimits._pc_erased_optf(m.adtype; hess_prototype)
         z0 = [1.0, -1.0]
@@ -258,9 +265,6 @@ end
     @test get_result(rm).notes.refine_iterations <= 3
     @test !get_converged(rm)
     @test !isempty(get_notes(rm).not_converged)   # the reason is stored with the fit (#646)
-    # split per-batch gradient also on a tie of the dual-chunk counts
-    @test NoLimits._vem_split_cheaper(10, 3, 2)
-    @test !NoLimits._vem_split_cheaper(5, 3, 2)
     # transformed-scale upper bound on `a` (MLE ≈ 1.96) is active at the fit
     lo, hi = default_bounds_from_start(dm; margin = 5.0)
     hi.a = 1.5
@@ -1164,6 +1168,11 @@ end
     @test rm isa NoLimits.MultistartFitResult
     @test length(NoLimits.get_multistart_results(rm)) == 2
     @test isfinite(get_objective(rm))
+    # VEM runs are ranked by the Laplace marginal, BayesVEM runs by their bound
+    mb(m) = NoLimits.MiniBatch(m; schedule = 1, optimizer = Optimisers.Adam(0.01))
+    by_laplace = NoLimits._multistart_rank_by_laplace
+    @test by_laplace(m) && by_laplace(mb(m))
+    @test !by_laplace(NoLimits.BayesVEM()) && !by_laplace(mb(NoLimits.BayesVEM()))
 
     # a likelihood that is never finite returns the start with a warning (no box: Fminbox
     # rejects a non-finite start itself)
@@ -1692,4 +1701,34 @@ if get(ENV, "NOLIMITS_TEST_ENZYME", "false") == "true" && VERSION >= v"1.12.5" &
                 collect(get_params(rf; scale = :transformed)) rtol = 1.0e-6
         end
     end
+end
+
+@testset "VEM: a failed check of the quadrature rule is not a converged fit" begin
+    model = @Model begin
+        @fixedEffects begin
+            a = RealNumber(0.5)
+            σ = RealNumber(0.3, scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @randomEffects begin
+            η = RandomEffect(MvNormal([0.0, 0.0], [4.0 0.0; 0.0 4.0]); column = :ID)
+        end
+        @formulas begin
+            y ~ Normal(a + sin(3 * η[1]) * exp(η[2]) + t * η[1], σ)      # far from normal in η
+        end
+    end
+    rng = Xoshiro(2)
+    η = 2 .* randn(rng, 16, 2)
+    df = DataFrame(ID = repeat(1:16; inner = 3), t = repeat(0.0:2.0, 16))
+    df.y = [0.5 + sin(3 * η[i, 1]) * exp(η[i, 2]) + t * η[i, 1] for (i, t) in zip(df.ID, df.t)] .+ 0.3 .* randn(rng, 48)
+    dm = DataModel(model, df; primary_id = :ID, time_col = :t)
+    res = @test_logs (:warn, r"rule is not accurate") match_mode = :any fit_model(
+        dm, NoLimits.VEM(); constants = (; σ = 0.3), rng = Xoshiro(1), serialization = _SER
+    )
+    rc = NoLimits.get_notes(res).rule_check
+    @test abs(rc.loglikelihood_finer - rc.loglikelihood) > 0.5
+    @test !NoLimits.get_converged(res)
+    @test NoLimits.get_notes(res).not_converged == ["the quadrature rule is not accurate at the estimate"]
 end

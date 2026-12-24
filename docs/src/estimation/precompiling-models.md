@@ -63,15 +63,16 @@ fit(dm) = fit_model(dm, NoLimits.Laplace(); serialization = NoLimits.EnsembleSer
         y = [exp(-0.3 * t) + 0.05 * i / 6 for (i, t) in zip(repeat(1:6, inner = 3), repeat([0.0, 1.0, 2.0], 6))]
     )
     dm = build_dm(df)
-    fit_model(dm, NoLimits.Laplace(; optim_kwargs = (maxiters = 3,)); serialization = NoLimits.EnsembleSerial())
+    fit(dm)
 end
 
 end
 ```
 
-The workload runs on a tiny synthetic dataset for a few iterations. What gets cached is
-the code specialized to the model and the estimator, so neither the data values nor the
-iteration count matter. In your analysis:
+The workload runs `fit` on a tiny synthetic dataset. What gets cached is the code specialized
+to the model and the estimator, so the data values do not matter, but the option types do:
+`optim_kwargs = (maxiters = 3,)` would cache another `Laplace` type than the one `fit` uses.
+In your analysis:
 
 ```julia
 using MyModels
@@ -100,8 +101,20 @@ Measured on Julia 1.12 for the small ODE model above with `Laplace`:
 
 | | First fit in a fresh session | Pkgimage size |
 | --- | --- | --- |
-| Without workload | 55 s | - |
-| With workload | < 0.1 s | ~85 MB |
+| Without workload | 11 s | - |
+| With workload | < 0.5 s | 15 MB |
+
+## The workload of NoLimits itself
+
+NoLimits runs a small `Laplace` and a small `SAEM` fit while it is precompiled. This makes the
+first fit of every session faster, but needs about 5.5 GB of memory. To switch it off, for
+example on a small machine, put this in the `LocalPreferences.toml` next to the
+`Project.toml` of your environment:
+
+```toml
+[NoLimits]
+precompile_workload = false
+```
 
 ## Tips
 
