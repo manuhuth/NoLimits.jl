@@ -30,7 +30,8 @@ Use the accessor functions to retrieve individual components:
 [`get_uq_diagnostics`](@ref).
 
 Fields:
-- `backend::Symbol`: UQ backend used (`:wald`, `:chain`, `:profile`, or `:mcmc_refit`).
+- `backend::Symbol`: UQ backend used (`:wald`, `:chain`, `:importance`, `:profile`, or
+  `:mcmc_refit`).
 - `source_method::Symbol`: estimation method of the source fit result.
 - `parameter_names::Vector{Symbol}`: names on the transformed scale.
 - `parameter_names_natural::Union{Nothing, Vector{Symbol}}`: names on the natural scale,
@@ -41,7 +42,7 @@ Fields:
 - `estimates_transformed`, `estimates_natural`: point estimates on each scale.
 - `intervals_transformed`, `intervals_natural`: [`UQIntervals`](@ref) or `nothing`.
 - `vcov_transformed`, `vcov_natural`: variance-covariance matrices or `nothing`.
-- `draws_transformed`, `draws_natural`: posterior draws (`:chain`, `:mcmc_refit`) or Gaussian
+- `draws_transformed`, `draws_natural`: posterior draws (`:chain`, `:importance`, `:mcmc_refit`) or Gaussian
   draws of the Wald approximation (`:wald`), n_draws × n_params with one row per draw and
   columns aligned with the parameter names; `nothing` for `:profile`.
 - `diagnostics::NamedTuple`: backend-specific diagnostic information.

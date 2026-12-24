@@ -31,14 +31,14 @@ end
         plot_type::Symbol = :density
     )
     if plot_type == :histogram
-        if backend == :chain || backend == :mcmc_refit
+        if backend in (:chain, :importance, :mcmc_refit)
             return "Posterior Density Histogram"
         elseif backend == :wald
             return analytic_wald ? "Wald Approximate Histogram" : "Wald Histogram Density"
         end
         return "Histogram Density"
     end
-    if backend == :chain || backend == :mcmc_refit
+    if backend in (:chain, :importance, :mcmc_refit)
         return "Posterior Density"
     elseif backend == :wald
         return analytic_wald ? "Wald Approximate Density" :

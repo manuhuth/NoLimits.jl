@@ -28,6 +28,10 @@
   large. A fit that still depends on the draws is reported as not converged. `get_params` is
   the fixed effects at the mean of `q(z)`, `get_objective` the negative bound, and
   `sample_posterior` and `compute_uq` use draws from `q(z)`.
+- `compute_uq(res; method = :importance)` for `BayesVEM` fits (#734): posterior draws of the
+  fixed effects weighted with their exact posterior density (importance sampling squared), with
+  the log evidence `log p(y)` and its standard error. A warning says when the weights are not
+  reliable (Pareto k-hat of 0.7 or more, or less than 30 % effective draws).
 - New methods `SAEMMAP` and `MCEMMAP` (#733): prior-aware SAEM and MCEM that estimate the mode
   of the marginal posterior `log p(y | θ) + log p(θ)` with the fixed-effect priors of
   `@fixedEffects`. They take the keyword arguments of `SAEM`/`MCEM` and require a prior on at

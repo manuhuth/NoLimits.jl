@@ -12,7 +12,7 @@ using ComponentArrays
 """
     get_uq_backend(uq::UQResult) -> Symbol
 
-Return the UQ backend used (`:wald`, `:chain`, `:profile`, or `:mcmc_refit`).
+Return the UQ backend used (`:wald`, `:chain`, `:importance`, `:profile`, or `:mcmc_refit`).
 """
 get_uq_backend(uq::UQResult) = uq.backend
 
@@ -136,8 +136,8 @@ end
 """
     get_uq_draws(uq::UQResult; scale=:natural) -> Matrix{Float64} or nothing
 
-Return the draws stored in a [`UQResult`](@ref): posterior draws (`:chain`, `:mcmc_refit`)
-or Gaussian draws of the Wald approximation (`:wald`), or `nothing` if not available
+Return the draws stored in a [`UQResult`](@ref): posterior draws (`:chain`, `:importance`,
+`:mcmc_refit`) or Gaussian draws of the Wald approximation (`:wald`), or `nothing` if not available
 (`:profile`). The matrix is `n_draws × n_params`: one row per draw, columns aligned with
 [`get_uq_parameter_names`](@ref) for the same `scale`.
 

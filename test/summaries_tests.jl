@@ -883,7 +883,8 @@ end
     # Interval aliases are validated against the resolved backend.
     for (backend, ok) in (
             (:wald, (:auto, :wald, :normal)), (:chain, (:auto, :equaltail, :chain)),
-            (:mcmc_refit, (:auto, :equaltail, :chain)), (:profile, (:auto, :profile)),
+            (:importance, (:auto, :equaltail, :chain)), (:mcmc_refit, (:auto, :equaltail, :chain)),
+            (:profile, (:auto, :profile)),
         )
         for iv in ok
             @test NoLimits._validate_uq_interval(backend, iv) == iv

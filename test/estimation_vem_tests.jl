@@ -1419,6 +1419,43 @@ end
     @test uq_family(get_method(r2)) === :chain
     @test get_uq_estimates(compute_uq(r2; n_draws = 2000, rng = Xoshiro(2))) == get_uq_estimates(uq)
 
+    # importance weights against the exact posterior (a alone, and with the held log ω as lpy2)
+    imp(x; seed = 1, n = 4000, kw...) = compute_uq(x; method = :importance, n_draws = n, rng = Xoshiro(seed), kw...)
+    ui = imp(r)
+    di = get_uq_diagnostics(ui)
+    ai = get_uq_draws(ui)
+    @test get_uq_backend(ui) === :importance
+    @test di.accepted && di.khat < 0.7 && di.rounds in 1:3
+    @test first(di.random_effect_draws) >= 4
+    @test only(get_uq_estimates(ui; as_component = false)) ≈ mean_exact atol = 4 * sqrt(var_exact / di.ess)
+    @test var(ai) ≈ var_exact rtol = 4 * sqrt(2 / di.ess)
+    @test di.log_evidence ≈ lpy atol = 4 * di.log_evidence_se + 1.0e-3
+    rω = fit_model(dm, NoLimits.BayesVEM(); constants = (; σ = σ), rng = Xoshiro(3))
+    dω = get_uq_diagnostics(imp(rω))
+    @test dω.accepted
+    @test dω.log_evidence ≈ lpy2 atol = 4 * dω.log_evidence_se + 1.0e-3
+    @test summarize(r, ui) isa NoLimits.UQResultSummary
+    @test summarize(r, ui).inference === :bayesian
+    # same seed, same draws: serial, threaded and after save/load
+    for x in (imp(r; serialization = NoLimits.EnsembleSerial()), imp(r; serialization = NoLimits.EnsembleThreads()), imp(r2))
+        @test get_uq_draws(x) == ai
+        @test get_uq_diagnostics(x).log_evidence == di.log_evidence
+    end
+    # the evidence is not below the bound: non-Gaussian random effect, every effect held
+    for x in (fit_model(fx_npf_dm(), NoLimits.BayesVEM(); rng = Xoshiro(3)), rc)
+        dx = get_uq_diagnostics(imp(x))
+        @test get_notes(x).elbo <= dx.log_evidence + 4 * dx.log_evidence_se
+    end
+    # too few draws to judge the weights
+    ux = @test_logs (:warn, r"not reliable.*MCMC") match_mode = :any imp(r; n = 20)
+    @test !get_uq_diagnostics(ux).accepted
+    @test_throws r"needs a BayesVEM fit" imp(fx_laplace())
+    dfw = copy(df)
+    dfw.w = [i == ids[1] ? 2.0 : 1.0 for i in dfw.ID]
+    dmw = DataModel(fx_re_prior_model(), dfw; primary_id = :ID, time_col = :t, weights = :w)
+    rw = fit_model(dmw, NoLimits.BayesVEM(); constants = cst, rng = Xoshiro(3))
+    @test_throws ArgumentError imp(rw)
+
     # validation
     @test_throws r"n_theta_draws must be at least" fit_model(dm, NoLimits.BayesVEM(; theta_family = :dense, n_theta_draws = 2); constants = (; σ = σ), rng = Xoshiro(3))
     @test_throws r"requires priors on all free fixed effects" fit_model(fx_re_dm(), NoLimits.BayesVEM())

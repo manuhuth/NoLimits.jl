@@ -119,7 +119,8 @@ function _compute_uq_chain(
         mcmc_warmup::Union{Nothing, Int},
         mcmc_draws::Union{Nothing, Int},
         default_draws::Int,
-        rng::AbstractRNG
+        rng::AbstractRNG,
+        importance = nothing      # draws of `_bv_importance_sample`
     )
     method = get_method(res)
     # Chain UQ only needs the posterior chain, which the result carries - so route on the
@@ -222,9 +223,8 @@ function _compute_uq_chain(
     else
         requested_draws = mcmc_draws === nothing ? Int(default_draws) : Int(mcmc_draws)
         requested_draws > 0 || error("mcmc_draws must be positive.")
-        vi_draws = sample_posterior(
-            res; n_draws = requested_draws, rng = rng, return_names = true
-        )
+        vi_draws = importance === nothing ?
+            sample_posterior(res; n_draws = requested_draws, rng = rng, return_names = true) : importance
         raw_draws = vi_draws.draws
         coord_names = vi_draws.names
         size(raw_draws, 1) >= 1 || error("VI posterior sampling returned no draws.")
@@ -244,7 +244,7 @@ function _compute_uq_chain(
         draws_z = _structured_lie_natural!(draws_n, lie_slot)
 
         n_draws_used = size(draws_n, 1)
-        @info "VI UQ draws" requested = requested_draws used = n_draws_used n_active_parameters = length(active_idx)
+        importance === nothing && @info "VI UQ draws" requested = requested_draws used = n_draws_used n_active_parameters = length(active_idx)
         diag = (;
             chain_scale = :natural,
             warmup = 0,
@@ -255,8 +255,9 @@ function _compute_uq_chain(
             n_iter = missing,
             n_chains = 1,
             n_active_parameters = length(active_idx),
-            source = _is_bayesvem_fit(res) ? :bayesvem_posterior : :vi_posterior,
+            source = importance !== nothing ? :bayesvem_importance : _is_bayesvem_fit(res) ? :bayesvem_posterior : :vi_posterior,
         )
+        importance === nothing || (diag = merge(diag, importance.info))
     end
 
     est_n = vec(mean(draws_n; dims = 1))
@@ -305,7 +306,7 @@ function _compute_uq_chain(
     Vt = _cov_from_draws(draws_t)
 
     return UQResult(
-        :chain,
+        importance === nothing ? :chain : :importance,
         _method_symbol(method),
         active_names,
         nothing,

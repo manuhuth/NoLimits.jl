@@ -28,7 +28,7 @@ end
 # UQ backends that remain valid for a weighted DataModel (#437). MCMC rejects
 # `likelihood_weights`, so the MCMC-based backends apply to batch `weights` only.
 const _WEIGHTED_UQ_OPTIONS = "method = :wald with vcov = :sandwich (vcov = :auto selects it), " *
-    "or, for batch `weights` only, method = :mcmc_refit (or :chain for an MCMC/VI fit)"
+    "or, for batch `weights` only, method = :mcmc_refit (or :chain for an MCMC, VI or BayesVEM fit)"
 
 # With weights the information identity fails (the score covariance scales with w^2, the
 # Hessian with w), so the inverse Hessian and the profile cutoff built on it are invalid.
@@ -51,6 +51,7 @@ end
 const _UQ_BACKEND_INTERVALS = (
     wald = (:auto, :wald, :normal),
     chain = (:auto, :equaltail, :chain),
+    importance = (:auto, :equaltail, :chain),
     mcmc_refit = (:auto, :equaltail, :chain),
     profile = (:auto, :profile),
 )
@@ -63,7 +64,7 @@ function _validate_uq_interval(backend::Symbol, interval::Symbol)
         "interval=:$(interval) is not available for the :$(backend) UQ backend. " *
             "Valid intervals for :$(backend) are $(allowed). Interval types are " *
             "backend-specific: :wald/:normal need method=:wald, :equaltail/:chain need " *
-            "method=:chain or :mcmc_refit, and :profile needs method=:profile."
+            "method=:chain, :importance or :mcmc_refit, and :profile needs method=:profile."
     )
 end
 

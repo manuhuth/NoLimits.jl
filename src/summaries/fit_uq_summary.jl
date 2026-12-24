@@ -111,11 +111,8 @@ end
         method isa VI
     ) ? :bayesian :
     :frequentist
-@inline _fq_inference_from_uq(uq::UQResult) = (
-        uq.backend == :chain ||
-        uq.backend == :mcmc_refit
-    ) ? :bayesian :
-    :frequentist
+@inline _fq_inference_from_uq(uq::UQResult) =
+    uq.backend in (:chain, :importance, :mcmc_refit) ? :bayesian : :frequentist
 
 # Returns (value, notes): a caught accessor failure becomes a summary note instead of a
 # silent `nothing` (#237).
@@ -711,9 +708,10 @@ function _fq_check_fit_uq(res::FitResult, uq::UQResult, dm::DataModel, scale::Sy
 
     fe = get_fixed(get_model(dm))
     # Chain UQ applies scalar transforms to individual draws before averaging.
-    check_scale = uq.backend == :chain ? :natural : scale
+    from_draws = uq.backend in (:chain, :importance)
+    check_scale = from_draws ? :natural : scale
     θ = get_params(res; scale = check_scale == :natural ? :untransformed : :transformed)
-    layout = _fq_coordinate_layout(fe, θ, check_scale; include_derived = uq.backend != :chain)
+    layout = _fq_coordinate_layout(fe, θ, check_scale; include_derived = !from_draws)
     names = get_uq_parameter_names(uq; scale = check_scale)
     fit_idx = Dict(name => i for (i, name) in enumerate(layout.flat_names))
     unknown = filter(name -> !haskey(fit_idx, name), names)

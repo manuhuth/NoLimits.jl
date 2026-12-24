@@ -143,17 +143,49 @@ res = fit_model(dm, NoLimits.BayesVEM(); rng = Random.Xoshiro(1))
   each batch, averaged over `q(z)`.
 - The empirical Bayes modes and `save_fit`/`load_fit` work as for VEM.
 
+## Importance Weighting
+
+`compute_uq(res; method = :importance)` corrects the Gaussian approximation of the fixed effects. It
+draws them from a wider version of `q(z)` and weights every draw with its exact posterior density.
+A few draws of the random effects estimate the likelihood of each group of random effects
+(importance sampling squared, [Tran, Scharth, Pitt and Kohn 2013](https://arxiv.org/abs/1309.3339)).
+The weighted draws follow the exact posterior up to Monte Carlo error. The proposal is adapted in
+up to 3 rounds.
+
+```julia
+uq = compute_uq(res; method = :importance, rng = Random.Xoshiro(2))
+
+diag = get_uq_diagnostics(uq)
+diag.accepted                              # false: do not use uq
+diag.khat, diag.ess                        # Pareto k-hat and effective number of draws
+diag.log_evidence, diag.log_evidence_se    # log p(y) and its standard error
+get_uq_intervals(uq)
+```
+
+The result is a [`UQResult`](@ref) as for MCMC draws. The diagnostics also hold `rounds` and
+`random_effect_draws`. The weights are accepted if the Pareto k-hat is below 0.7 (Vehtari et al.
+2024) and at least 30 % of the draws are effective. Otherwise a warning is given: do not use the
+result, use [MCMC](mcmc.md).
+
+- Only the fixed effects are corrected, not the random effects.
+- Parameters with `calculate_se = false` are part of the weights but are not reported.
+- `DataModel` `weights` other than 0 and 1 are not supported. With `likelihood_weights` the log
+  evidence is that of the weighted likelihood.
+- The checks cannot detect with certainty a part of the posterior that no draw reached.
+
 ## What BayesVEM Is Not
 
 - The approximation is Gaussian on the transformed scale. For skewed or multimodal posteriors, for
   example of weakly identified variance parameters, means and standard deviations can differ
   clearly from those of the posterior, and the standard deviations are usually too small.
-- The bound is a lower bound of `log p(y)`, not an estimate of it.
+- The bound is a lower bound of `log p(y)`, not an estimate of it. [Importance weighting](#Importance-Weighting)
+  estimates it.
 - The slopes `G_i` and `c` cover at most 200 coordinates, smaller parameter blocks first. In
   networks with more weights, `q(b_i | z)` does not follow the weights, and their standard
   deviations are too small.
 
-For full posterior uncertainty, use [MCMC](mcmc.md).
+Importance weighting corrects the fixed effects or warns that it cannot. For full posterior
+uncertainty, also of the random effects, use [MCMC](mcmc.md).
 
 ## API
 
