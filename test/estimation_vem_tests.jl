@@ -1493,6 +1493,51 @@ end
     end
 end
 
+# An individual whose random effects are all held is part of the θ-only density, which several
+# threads evaluate. An infusion changes the likelihood cache during a solve (nonlinear right-hand
+# side: no closed form), so every thread needs its own cache.
+@testset "BayesVEM: held individuals with an infusion, threaded = serial (#734)" begin
+    model = @Model begin
+        @fixedEffects begin
+            lk = RealNumber(-1.0; prior = Normal(-1.0, 1.0))
+            σ = RealNumber(0.2; scale = :log, prior = LogNormal(log(0.2), 1.0))
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @randomEffects begin
+            η = RandomEffect(Normal(lk, 0.3); column = :ID)
+        end
+        @DifferentialEquation begin
+            D(x1) ~ -exp(η) * x1 * x1 / (1 + x1)
+        end
+        @initialDE begin
+            x1 = 0.0
+        end
+        @formulas begin
+            y ~ Normal(x1(t), σ)
+        end
+    end
+    df = DataFrame(
+        ID = repeat(1:8; inner = 4), t = repeat([0.0, 1.0, 2.0, 4.0], 8),
+        EVID = repeat([1, 0, 0, 0], 8), AMT = repeat([10.0, 0.0, 0.0, 0.0], 8),
+        RATE = repeat([5.0, 0.0, 0.0, 0.0], 8), CMT = 1,
+        y = repeat([missing, 4.1, 6.7, 3.4], 8) .+ 0.2 .* randn(Xoshiro(1), 32)
+    )
+    dm = DataModel(
+        model, df; primary_id = :ID, time_col = :t, evid_col = :EVID,
+        amt_col = :AMT, rate_col = :RATE, cmt_col = :CMT
+    )
+    r1, r2 = map((NoLimits.EnsembleSerial(), NoLimits.EnsembleThreads())) do ser
+        fit_model(
+            dm, NoLimits.BayesVEM(); constants_re = (; η = Dict(i => -1.0 for i in 1:6)),
+            rng = Xoshiro(3), serialization = ser
+        )
+    end
+    @test get_converged(r1) && get_objective(r1) === get_objective(r2)
+    @test get_notes(r1).theta_q.mean == get_notes(r2).theta_q.mean
+end
+
 # Opt-in like enzyme_compat_proxy_tests.jl: Enzyme is not a test dependency. One outer
 # testset, last in the file: a failure is reported without skipping other testsets.
 if get(ENV, "NOLIMITS_TEST_ENZYME", "false") == "true" && VERSION >= v"1.12.5" &&

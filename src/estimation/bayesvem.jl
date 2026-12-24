@@ -150,7 +150,7 @@ const _BV_GAIN_TOL = 5.0e-3
 struct _BVProblem{DM, TF, PF, IN, CC, CA, RV}
     dm::DM
     θu_of::TF
-    glob::PF                         # θ-only log density of z: prior, Jacobian, fixed levels
+    glob::PF                         # (z, cache) -> θ-only log density: prior, Jacobian, fixed levels
     infos::IN
     const_cache::CC
     caches::CA
@@ -701,11 +701,11 @@ function __bv_fg!(G, x, pb::_BVProblem, ref::_BVRef, nd, ks, sc::Float64, scores
     _vem_foreach(nz, pb.caches) do j, lc
         if grad
             r = ForwardDiff.DiffResults.GradientResult(Z[:, j])
-            ForwardDiff.gradient!(r, pb.glob, Z[:, j])
+            ForwardDiff.gradient!(r, z -> pb.glob(z, lc), Z[:, j])
             lps[j] = ForwardDiff.DiffResults.value(r)
             Zb[:, j] .= ForwardDiff.DiffResults.gradient(r) ./ nz
         else
-            lps[j] = pb.glob(Z[:, j])
+            lps[j] = pb.glob(Z[:, j], lc)
         end
     end
     all(isfinite, lps) || return bad()
@@ -759,7 +759,8 @@ end
 
 # diagonal curvature of the prior at z0, exact for independent coordinates
 function _bv_prior_curvature(pb::_BVProblem, z0::Vector{Float64}; h = 1.0e-4)
-    dg = ForwardDiff.gradient(pb.glob, z0 .- h) .- ForwardDiff.gradient(pb.glob, z0 .+ h)
+    f = z -> pb.glob(z, pb.caches[1])
+    dg = ForwardDiff.gradient(f, z0 .- h) .- ForwardDiff.gradient(f, z0 .+ h)
     return Diagonal([isfinite(d) ? max(d / 2h, 1.0e-6) : 1.0 for d in dg])
 end
 
@@ -1275,7 +1276,7 @@ function _fit_model(
     ]
     priors_free = NamedTuple{Tuple(free_names)}(Tuple(getfield(priors, n) for n in free_names))
     specs_free = [sp for sp in inv_transform.specs if sp.name in free_names]
-    function glob(z)
+    function glob(z, lc)
         T = eltype(z)
         try
             θt = _merge_free_into_full(θ_const_t_vec, free_idx, z, axs_full)
@@ -1288,8 +1289,8 @@ function _fit_model(
             for bi in fixed_b
                 info = batch_infos[bi]
                 v += w[bi] * (
-                    nb[bi] == 0 ? _laplace_logf_batch(dm, info, θu, Float64[], const_cache, caches[1]) :
-                        _const_re_prior_logf(dm, info, _symmetrize_psd_params(θu, fe), const_cache, caches[1])
+                    nb[bi] == 0 ? _laplace_logf_batch(dm, info, θu, Float64[], const_cache, lc) :
+                        _const_re_prior_logf(dm, info, _symmetrize_psd_params(θu, fe), const_cache, lc)
                 )
             end
             return convert(T, v)
