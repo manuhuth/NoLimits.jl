@@ -535,6 +535,9 @@ end
     @test !NoLimits._is_numeric_error(ArgumentError("Information missing"))
     @test !NoLimits._is_numeric_error(ArgumentError("Infinite loop guard"))
     @test !NoLimits._is_numeric_error(MethodError(sqrt, (nothing,)))
+    # a stepwise covariate looked up at a NaN solver time
+    @test NoLimits._is_numeric_error(InexactError(:Int64, Int64, NaN))
+    @test !NoLimits._is_numeric_error(InexactError(:Int64, Int64, 1.5))
 
     model = @Model begin
         @fixedEffects begin
@@ -822,6 +825,18 @@ end
     @test NoLimits.get_params(res; scale = "transformed") ==
         NoLimits.get_params(res; scale = :transformed)
     @test_throws ErrorException NoLimits.get_params(res; scale = "transfomed")
+    # the result belongs to the caller: changing it changes neither the model nor the fit
+    for x in (dm, res), scale in (:transformed, :untransformed)
+        before = copy(NoLimits.get_params(x; scale))
+        NoLimits.get_params(x; scale) .= 7.0
+        getproperty(NoLimits.get_params(x), scale) .= 7.0
+        @test NoLimits.get_params(x; scale) == before
+    end
+    for f in (NoLimits.get_bounds_transformed, NoLimits.get_bounds_untransformed)
+        before = deepcopy(f(dm.model.fixed.fixed))
+        foreach(b -> b .= 7.0, f(dm.model.fixed.fixed))
+        @test f(dm.model.fixed.fixed) == before
+    end
 
     m_str2 = set_solver_config(fx_nore_model(); saveat_mode = "auto", closed_form = "off")
     m_sym2 = set_solver_config(fx_nore_model(); saveat_mode = :auto, closed_form = :off)
@@ -986,6 +1001,13 @@ end
         if dexp !== nothing
             @test ForwardDiff.derivative(x -> score(NoLimits._outcome_dist(D, args(x)...), y), 40.0) ≈ dexp rtol = 1.0e-8
         end
+    end
+    # Geometric at a truncation bound that truncates nothing (0) and at one that does.
+    for b in ((0, nothing), (0, 9), (nothing, 9), (1, nothing), (1, 9)), y in (1, 4)
+        tg(p) = truncated(Geometric(p), b...)
+        d1 = ForwardDiff.derivative(p -> score(tg(p), y), 0.3)
+        @test ForwardDiff.value(score(tg(ForwardDiff.Dual(0.3, 1.0)), y)) ≈ logpdf(tg(0.3), y) rtol = 1.0e-12
+        @test d1 ≈ (logpdf(tg(0.3 + 1.0e-6), y) - logpdf(tg(0.3 - 1.0e-6), y)) / 2.0e-6 rtol = 1.0e-6
     end
     # A primal value outside the support is still rejected, as for Float64.
     @test_throws DomainError NoLimits._outcome_dist(Geometric, 1 - sat(ForwardDiff.Dual(40.0, 1.0)))
@@ -1631,6 +1653,37 @@ end
         NL.cross_validate(dm, 2), NL.Laplace();
         fold_serialization = SciMLBase.EnsembleSplitThreads()
     )
+end
+
+# Likelihood weights of 1 that count how often the mean weight reads them.
+struct _CountedWeights <: AbstractVector{Float64}
+    n::Int
+    reads::Threads.Atomic{Int}
+end
+Base.size(w::_CountedWeights) = (w.n,)
+Base.getindex(w::_CountedWeights, ::Int) = (Threads.atomic_add!(w.reads, 1); 1.0)
+struct _CountedLikWeights
+    v::_CountedWeights
+end
+NoLimits._lik_weight(::_CountedLikWeights, ::Integer, ll) = ll
+NoLimits._lik_values(w::_CountedLikWeights) = w.v
+NoLimits._lik_col(::_CountedLikWeights) = nothing
+
+@testset "a fit reads the weights of all individuals a few times, not once per individual" begin
+    n = 100
+    df = DataFrame(ID = repeat(1:n, inner = 2), t = repeat(1.0:2.0, n), y = sin.(1:(2n)))
+    dm = DataModel(fx_re_model(), df; primary_id = :ID, time_col = :t)
+    # without weights no vector over the individuals is built
+    bytes(d) = @allocated NoLimits._mean_weight(d)
+    bytes(dm)
+    @test bytes(dm) < 8n
+    w = _CountedWeights(n, Threads.Atomic{Int}(0))
+    dmw = DataModel(
+        getfield(dm, :payload), dm.df, dm.individuals, dm.id_index, dm.weights, _CountedLikWeights(w),
+        dm.closed_form_plan, dm.state_layout, dm.ode_stiff
+    )
+    fit_model(dmw, NoLimits.Laplace(; optim_kwargs = (; maxiters = 2)))
+    @test n <= w.reads[] < 20n
 end
 
 @testset "NaN outer gradient from a truncated RE is not reported as converged" begin

@@ -46,7 +46,7 @@ NoLimits.MCEM_MCMC(;
 
 An alternative E-step based on self-normalized importance sampling (IS). Samples are drawn from a tractable proposal `q(b)` and reweighted by `log p(y, b | θ) − log q(b)`. The weighted Q-function replaces the uniform average used by the MCMC E-step.
 
-IS is often substantially faster per iteration than MCMC because it requires only independent forward passes through the log-likelihood rather than a sequential Markov chain.
+IS requires only independent forward passes through the log-likelihood rather than a sequential Markov chain. For the same number of draws an iteration can therefore be faster than with MCMC when the model is expensive, for example with an ODE. The defaults differ, however: `MCEM_IS()` uses up to 500 draws and searches the posterior mode of every batch, `MCEM()` runs 25 sweeps. An iteration with `MCEM_IS()` then usually takes several times as long.
 
 ```julia
 NoLimits.MCEM_IS(;

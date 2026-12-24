@@ -941,6 +941,14 @@ end
     @test ub_flag === true
 end
 
+@testset "a start moved off an infeasible point stays in the bounds" begin
+    kw = (; lb = (; a = 0.5), precondition = false, optim_kwargs = (; maxiters = 2))   # declared a = 0.2
+    for m in (NoLimits.Laplace(; kw...), NoLimits.GHQuadrature(; level = 1, kw...))
+        res = fit_model(fx_re_dm(), m; theta_0_untransformed = (; a = 1.0e200))
+        @test NoLimits.get_params(res; scale = :untransformed).a >= 0.5
+    end
+end
+
 @testset "Laplace mini-batching (#281)" begin
     dm = fx_re_dm()
     ser = SciMLBase.EnsembleSerial()
@@ -1165,6 +1173,14 @@ end
     @test isfinite(obj)
     @test obj < 1.0e9
     @test NoLimits.get_summary(res).notes == NamedTuple()
+
+    # Never finite (the residual overflows): Inf is reported, not the wall of the line search.
+    df = copy(fx_re_df())
+    df.y[1] = 1.0e200
+    dm = DataModel(fx_re_model(), df; primary_id = :ID, time_col = :t)
+    r = @test_logs (:warn, r"never became finite") match_mode = :any fit_model(dm, NoLimits.Laplace())
+    @test NoLimits.get_objective(r) == Inf
+    @test NoLimits.get_converged(r) === false
 end
 
 # Optimization.jl builds a fused AD `fg!` from the objective whenever the
@@ -1274,7 +1290,8 @@ end
         @test hess(SciMLBase.EnsembleThreads()) == H
     end
     # next to a singular Ω, as in the preconditioning test: the Hessian converges as d²
-    H1, H2 = map((1.0e-3, 1.0e-5)) do d
+    # (rounding grows as 1/d²: with 1e-5 the test failed on some processors)
+    H1, H2 = map((1.0e-3, 1.0e-4)) do d
         x = [0.3, log(0.5), 0.1, log(d), 0.4]
         _marginal_hess(dm_s, NoLimits.Laplace(), x)[1](SciMLBase.EnsembleSerial())
     end

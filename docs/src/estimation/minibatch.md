@@ -55,7 +55,12 @@ The objective is stochastic, so line-search optimizers are inappropriate. Unless
 method was given its own optimizer, `MiniBatch` replaces the default LBFGS by
 `Optimisers.Adam(0.01)` with `optim_kwargs = (; maxiters = 1000)`; `save_best = false` is
 added for Optimisers.jl rules (the best single-minibatch objective is not a meaningful
-criterion). The optimizer and its keywords can also be set on the wrapper:
+criterion). The fit returns the last step. With a constant learning rate the steps do not settle
+but keep moving around the optimum, and with many individuals this movement can be much larger than
+the standard errors. A second fit with a smaller rate that starts at the first estimate comes
+closer. The `precondition` option of the wrapped method stays on: the steps of the rule act on the
+scaled offset, so the step of a parameter on the identity scale that starts at `θ0` is multiplied by
+`max(abs(θ0), 1)`. The optimizer and its keywords can also be set on the wrapper:
 
 ```julia
 using Optimisers
@@ -80,7 +85,10 @@ targets the same optimum as the full-batch fit. With `refine = :auto` the
 importance-sampling refinement (a full-data pass per iteration) is skipped under
 mini-batching; `refine = true` still runs it. With an Optimisers.jl rule the curvature
 preconditioning of the fixed effects is off, so the rule's steps act on the transformed
-fixed-effect scale.
+fixed-effect scale. The variational parameters of an individual move only when its batch is drawn.
+With few draws per batch they still belong to the start values, and the fixed effects can then end
+many standard errors from the full-data estimate. The fit is reported as not converged; to finish,
+start a full-data fit at its estimate (`theta_0_untransformed`).
 
 ## SAEM and MCEM
 
@@ -90,7 +98,8 @@ the E-step of each iteration. The `em_variant` keyword chooses the M-step:
 - `:incremental` (default; incremental EM, Neal and Hinton 1998): the batches that were not
   selected keep their draws from the iteration that last visited them, and the M-step uses
   all batches. This trades a small bias from draws made under an older `θ` for a cheaper
-  E-step.
+  E-step. Every batch is drawn before the first M-step: in the first iteration of `MCEM`, in
+  the burn-in iterations (`sa_burnin_iters`) of `SAEM`.
 - `:scaled`: the M-step uses only the selected batches, with their batch weights
   multiplied by `nbatches / |B|`, an unbiased estimate of the full-data Q-function. The
   M-step cost then also scales with `|B|`. For `SAEM` it requires
@@ -101,6 +110,12 @@ the E-step of each iteration. The `em_variant` keyword chooses the M-step:
 res = fit_model(dm, MiniBatch(SAEM(); schedule = 30); rng = Xoshiro(1))
 res = fit_model(dm, MiniBatch(MCEM(); schedule = 30, em_variant = :scaled); rng = Xoshiro(1))
 ```
+
+A batch is drawn only every `nbatches / |B|` iterations on average, so `maxiters`, and `t0` of
+`SAEM`, have to grow by about this factor. With small batches the stopping tests can pass on the
+noise of the draws. `SAEM` therefore marks a mini-batch fit as converged only if the score check at
+the estimate confirms it (see [Convergence and Early Stopping](saem.md#Convergence-and-Early-Stopping)).
+The check draws all batches 50 times or more after the last iteration. `MCEM` has no such check.
 
 ### Choice of the Default
 

@@ -34,7 +34,7 @@ For the common case - a plain multilayer perceptron - `FFNNParameters` takes the
 z_nn = FFNNParameters((2, 8, 8, 1); activation=:tanh, function_name=:NN1, calculate_se=false)
 ```
 
-The block it returns is an `NNParameters` block, so call sites (`NN1([x.Age, x.BMI], z_nn)[1]`), priors, `calculate_se`, random effects on the weights and every estimator behave exactly as with a Lux or SimpleChains network. `activation` and `output_activation` accept a `Symbol`, a `String`, or any callable; the registry is `:tanh`, `:relu`, `:sigmoid` (alias `:logistic`), `:softplus`, `:identity`, `:gelu`, `:swish`, plus the output-only `:softmax`. Weights start from a Glorot-uniform draw (deterministic given `seed`) and biases from zero.
+The block it returns is an `NNParameters` block, so call sites (`NN1(u, z_nn)[1]` with the input vector `u`), priors, `calculate_se`, random effects on the weights and every estimator behave exactly as with a Lux or SimpleChains network. `activation` and `output_activation` accept a `Symbol`, a `String`, or any callable; the registry is `:tanh`, `:relu`, `:sigmoid` (alias `:logistic`), `:softplus`, `:identity`, `:gelu`, `:swish`, plus the output-only `:softmax`. Weights start from a Glorot-uniform draw (deterministic given `seed`) and biases from zero.
 
 Reach for `NNParameters` with a Lux `Chain` or a SimpleChains `SimpleChain` when the architecture goes beyond a plain MLP. The tutorials that build networks with a backend, [Neural Differential-Equation Components](../tutorials/mixed-effects-nn-saem.md) and [Building Custom Estimators](../tutorials/building-custom-estimators.md), note the equivalent `FFNNParameters` call where the chain is introduced.
 
@@ -74,6 +74,16 @@ Model functions created from `NNParameters` and `SoftTreeParameters` are availab
 - `@initialDE` - setting initial conditions
 - `@formulas` - constructing the observation model
 
+## Scale the Inputs
+
+Bring every input of a network or soft tree to about mean 0 and standard deviation 1, and write the constants into the model, as in the examples of this page:
+
+```julia
+u = [(x.Age - 50) / 15, (x.BMI - 27) / 5]
+```
+
+The initial weights are made for inputs of this size. With raw values, for example an age in years, the optimizer often stops far from the optimum or misses the effect of the input. An offset that is large compared with the spread of the input does most of the harm. Keep the same constants for predictions on new data. With few individuals a network on scaled inputs can overfit; a `penalty` on its weights (see [Estimation](../estimation/index.md)) helps against that.
+
 ## Pattern 1: Population-Level Approximators with Separate Random Effects
 
 In this pattern, the approximator parameters are shared across all individuals (population-level fixed effects), while between-subject variability is captured by separate, additive random effects. This is the simplest way to introduce flexible nonlinearity without dramatically increasing the dimensionality of the random-effects space.
@@ -102,7 +112,8 @@ model = @Model begin
     end
 
     @formulas begin
-        mu = NN1([x.Age, x.BMI], z_nn)[1] + ST1([x.Age, x.BMI], z_st)[1] + tanh(eta) + eta^2
+        u = [(x.Age - 50) / 15, (x.BMI - 27) / 5]
+        mu = NN1(u, z_nn)[1] + ST1(u, z_st)[1] + tanh(eta) + eta^2
         y ~ Gamma(abs(mu) + 1e-6, sigma)
     end
 end

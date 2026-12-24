@@ -93,7 +93,7 @@ another right-hand side of the block uses.
 The values are concatenated, in `@DifferentialEquation` state order, into the one flat
 initial state vector the solver integrates.
 """
-macro initialDE(block)
+macro initialDE(block, declared = ())
     names, exprs = _parse_initialde(block)
     call_syms = Set{Symbol}()
     var_syms = Set{Symbol}()
@@ -149,8 +149,8 @@ macro initialDE(block)
         collect(var_syms),
         collect(prop_syms),
         Expr[
-            _caller_global(__module__, s)
-                for s in union(var_syms, caller_funs) if isdefined(__module__, s)
+            _nl_global_ref(__module__, s)
+                for s in union(setdiff(var_syms, declared), caller_funs) if isdefined(__module__, s)
         ]
     )
     return :(InitialDE($meta, $ir))

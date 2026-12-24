@@ -20,8 +20,8 @@ Requires prior distributions on at least one free fixed effect.
   line search. For mini-batching wrap the method in [`MiniBatch`](@ref).
 - `optim_kwargs::NamedTuple = NamedTuple()`: keyword arguments forwarded to `Optimization.solve`
   (e.g. `maxiters`, `reltol`). With finite bounds (declared or `lb`/`ub`) Optimization.jl
-  wraps an Optim.jl optimizer in `Optim.Fminbox`; `maxiters`, `reltol` and `abstol` then
-  act on the outer barrier rounds, not on the inner iterations. The finite support of a
+  wraps an Optim.jl optimizer in `Optim.Fminbox`; `maxiters` then limits the outer barrier
+  rounds, not the inner iterations, and `reltol` and `abstol` act on the inner run of each round. The finite support of a
   univariate prior on a scalar parameter, and of each univariate element prior of a
   `RealVector` (a vector of univariate distributions or a product distribution), counts as
   such a bound, so a posterior mode on the edge of the prior support is found. This holds

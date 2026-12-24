@@ -126,6 +126,13 @@ When a `DataModel` is constructed, the covariate declarations are validated agai
 
 See [Data Model Construction](../data-model-construction.md) for the complete rules.
 
+### Missing Values of a Constant Covariate
+
+`DataModel` stops with an error when a constant covariate is missing on every row of an individual. There are two ways out:
+
+- Leave out these individuals. The estimates become less precise, and they can be biased when the gaps depend on the outcome.
+- Impute the values. Create several completed data sets with an imputation model that also uses the outcome, fit each of them and combine the estimates (multiple imputation). Filling in the mean of the covariate is simpler, but it biases covariate effects and random-effect standard deviations.
+
 ## Where to go next
 
 - [@randomEffects](random-effects.md) - the next block in a model definition.

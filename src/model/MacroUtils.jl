@@ -175,8 +175,8 @@ end
 function _macro_global_fallback(mod::Module, sym::Symbol, err)
     _nl_shadowed_distribution(sym) &&
         return :($(sym) = $(_caller_global(Distributions, sym)))
-    isdefined(mod, sym) && return :($(sym) = $(_caller_global(mod, sym)))
-    isdefined(@__MODULE__, sym) && return :($(sym) = $(_caller_global(@__MODULE__, sym)))
+    (isdefined(mod, sym) || isdefined(@__MODULE__, sym)) &&
+        return :($(sym) = $(_nl_global_ref(mod, sym)))
     return err
 end
 
@@ -184,6 +184,10 @@ end
 # (its own `norm`); same rule as `_qcg_sym` in the other blocks.
 _nl_caller_redefines(mod::Module, sym::Symbol) = isdefined(mod, sym) &&
     !(isdefined(@__MODULE__, sym) && getglobal(mod, sym) === getglobal(@__MODULE__, sym))
+
+# A reference to the calling module makes the type of the model depend on that module.
+_nl_global_ref(mod::Module, sym::Symbol) =
+    _caller_global(_nl_caller_redefines(mod, sym) ? mod : @__MODULE__, sym)
 
 function _macro_forbidden_symbol(ex)
     ex isa Symbol && (ex == :t || ex == :ξ) && return ex
@@ -258,7 +262,8 @@ function _lower_range_comprehensions(ex::Expr)
                 g.args[2] isa Expr && g.args[2].head == :(=) && g.args[2].args[1] isa Symbol &&
                 _nl_is_range_expr(g.args[2].args[2])
             body, var, iter = g.args[1], g.args[2].args[1], g.args[2].args[2]
-            it, out, i, v = gensym(:it), gensym(:out), gensym(:i), gensym(:v)
+            # Fixed names, no `gensym`: the type of the model must not change with every expansion.
+            it, out, i, v = :__nl_it__, :__nl_out__, :__nl_i__, :__nl_v__
             widen = GlobalRef(@__MODULE__, :_nl_widen_setindex)
             return quote
                 let $it = $iter
@@ -266,10 +271,10 @@ function _lower_range_comprehensions(ex::Expr)
                         Any[]
                     else
                         local $out
-                        $i = 0
+                        local $i = 0
                         for $var in $it
                             $i += 1
-                            $v = $body
+                            local $v = $body
                             if $i == 1
                                 $out = Base.Vector{Base.typeof($v)}(undef, Base.length($it))
                                 $out[1] = $v

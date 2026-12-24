@@ -448,7 +448,7 @@ from the corresponding `NPFParameter` in `@fixedEffects`.
 
 The `@randomEffects` block is typically used inside `@Model`.
 """
-macro randomEffects(block)
+macro randomEffects(block, declared = ())
     RuntimeGeneratedFunctions.init(__module__)
     re_names, dist_exprs, columns = _parse_random_effects(block)
     dist_exprs_rewritten = _rewrite_npf_calls.(dist_exprs)
@@ -543,6 +543,7 @@ macro randomEffects(block)
     # caller-global rewrite below. Fall back to the caller module (user types, `Copulas`, ...)
     # or NoLimits (`abs2` in `sum(abs2, x)`, #427) when no branch hits.
     _caller_ref = s -> _macro_global_fallback(__module__, s, nothing)
+    _var_ref = s -> s in declared ? nothing : _caller_ref(s)
 
     model_args = _re_model_arg_syms(dist_exprs_rewritten)
     _fixed_bind(sym) = haskey(model_args, sym) ?
@@ -559,7 +560,7 @@ macro randomEffects(block)
                     if hasproperty(constant_features_i, $(QuoteNode(sym)))
                         $(sym) = getproperty(constant_features_i, $(QuoteNode(sym)))
                 else
-                        $(_caller_ref(sym))
+                        $(_var_ref(sym))
                 end
                 end
         else
@@ -569,7 +570,7 @@ macro randomEffects(block)
                 elseif hasproperty(fixed_effects, $(QuoteNode(sym)))
                         $(sym) = $(_fixed_bind(sym))
                 else
-                        $(_caller_ref(sym))
+                        $(_var_ref(sym))
                 end
                 end
         end

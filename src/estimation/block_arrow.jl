@@ -136,17 +136,14 @@ struct _BAFactor{T, C, SC}
     logdet::T
 end
 
-# `nothing` when A + jit·|diag A| is not positive definite (or not finite): A is positive
-# definite iff every own block and the Schur complement are, so this is the un-jittered
-# definiteness test of `negH_definite_without_jitter` at jit = 0. The shift is relative to the
-# diagonal: a raw one leaves no step along a direction of small curvature (#650).
-_ba_shift(jit, d) = Diagonal([jit * (iszero(x) ? one(x) : abs(x)) for x in d])
-function _ba_factor(st::_BAStructure, Hs::AbstractVector, jit::Real = 0)
+# `nothing` when A is not positive definite (or not finite): A is positive definite iff
+# every own block and the Schur complement are, so this is the un-jittered definiteness test
+# of `negH_definite_without_jitter`.
+function _ba_factor(st::_BAStructure, Hs::AbstractVector)
     T = eltype(first(Hs))
     ns = length(st.shared)
     n = length(Hs)
     D = zeros(T, ns, ns)
-    dD = zeros(T, ns)
     chols = Vector{Cholesky{T, Matrix{T}}}(undef, n)
     Ms = Vector{Matrix{T}}(undef, n)
     Bs = Vector{Matrix{T}}(undef, n)
@@ -156,39 +153,18 @@ function _ba_factor(st::_BAStructure, Hs::AbstractVector, jit::Real = 0)
         all(isfinite, H) || return nothing
         A = (H .+ H') ./ -2
         o, sl, sg = st.own[k], st.shl[k], st.shg[k]
-        Aoo = A[o, o]
-        iszero(jit) || (Aoo += _ba_shift(jit, diag(Aoo)))
-        c = cholesky(Symmetric(Aoo), check = false)
+        c = cholesky(Symmetric(A[o, o]), check = false)
         issuccess(c) || return nothing
         Bk = A[o, sl]
         Mk = c \ Bk
         @views D[sg, sg] .+= A[sl, sl] .- Bk' * Mk
-        @views dD[sg] .+= diag(A)[sl]
         chols[k], Ms[k], Bs[k] = c, Mk, Bk
         ld += 2 * sum(log, diag(c.U); init = zero(T))
     end
-    iszero(jit) || (D += _ba_shift(jit, dD))
     cS = cholesky(Symmetric(D), check = false)
     issuccess(cS) || return nothing
     ld += 2 * sum(log, diag(cS.U))
     return _BAFactor(chols, Ms, Bs, cS, ld)
-end
-
-# Newton-step factorization: un-jittered first, then the adaptive jitter of the dense
-# Newton loops on the whole diagonal, relative to it.
-function _ba_factor_jittered(
-        st::_BAStructure, Hs::AbstractVector; jitter = 1.0e-6, max_tries = 8,
-        growth = 10.0
-    )
-    F = _ba_factor(st, Hs)
-    F === nothing || return F
-    jit = jitter
-    for _ in 1:max_tries
-        F = _ba_factor(st, Hs, jit)
-        F === nothing || return F
-        jit *= growth
-    end
-    return nothing
 end
 
 # A \ R for a vector or matrix R in parent b coordinates.
@@ -324,9 +300,18 @@ function _ba_newton_solve(
         gn = maximum(abs, g)
         isfinite(gn) || return _NewtonSol(b, fval, Inf, false)
         gn <= newton.g_abstol && return _NewtonSol(b, fval, gn, true, exact ? Hs : nothing)
-        F = _ba_factor_jittered(st, Hs)
-        F === nothing && return _NewtonSol(b, fval, gn, false)
-        Δ = _ba_solve(st, F, g)
+        # not definite: the bounded step of the dense path (a growing shift ends in other modes)
+        F = _ba_factor(st, Hs)
+        Δ = if F === nothing
+            H = zeros(length(b), length(b))
+            for k in eachindex(Hs)
+                @views H[st.maps[k], st.maps[k]] .+= Hs[k]
+            end
+            _newton_direction(H, g)
+        else
+            _ba_solve(st, F, g)
+        end
+        Δ === nothing && return _NewtonSol(b, fval, gn, false)
         slope = dot(g, Δ)
         (isfinite(slope) && slope > 0) || return _NewtonSol(b, fval, gn, false)
         α = 1.0

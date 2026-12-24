@@ -1003,14 +1003,12 @@ function _const_re_prior_logf(
     dists_builder = create_random_effect_distribution(get_random(get_model(dm)))
     has_anneal = !isempty(anneal_sds)
     for (ri, re) in enumerate(get_re_names(re_cache))
-        const_mask = const_cache.is_const[ri]
-        any(const_mask) || continue
         owner = const_cache.owner[ri]
-        seen = falses(length(const_mask))
+        isempty(owner) && continue   # no fixed level; a look at the mask of all levels costs N per batch
+        const_mask = const_cache.is_const[ri]
         for i in get_inds(batch_info)
             for id in get_ind_level_ids(re_cache)[i][ri]
-                (const_mask[id] && owner[id] == i && !seen[id]) || continue
-                seen[id] = true
+                (const_mask[id] && owner[id] == i) || continue
                 dists = dists_builder(
                     θ_re, get_const_cov(get_individuals(dm)[i]),
                     cache.model_funs, cache.helpers
@@ -1557,8 +1555,8 @@ the LBFGS inner solves with their backtracking line search were ~2/3 of the time
   default).
 - `curvature`: the Hessian of the Newton step. `ExactHessianCurvature()` (default) is full
   second-order AD. `FisherInformationCurvature(true)` is the Gauss-Newton /
-  expected-information Hessian from first-order AD only: much cheaper per step for ODE
-  models, and still an ascent direction, since the matrix is negative definite.
+  expected-information Hessian from first-order AD only, which can be cheaper per step for ODE
+  models. A matrix that is not negative definite is handled as described above.
 - `x_abstol`: step convergence tolerance (as Optim.jl's `x_abstol`). The solve has
   converged when a step, accepted or backtracked, moves `b` by at most `x_abstol` in every
   coordinate. With ODE solutions the gradient of the log-joint has a noise floor, where the
@@ -3881,9 +3879,9 @@ end
 # For an Optim.jl optimizer the fit also stops after two
 # successive iterations that change the objective by <= 1e-12 relative (Optim's
 # `f_reltol`, `successive_f_tol = 1`): the marginal is evaluated through inner mode solves
-# and ODE solves whose own tolerances put a noise floor of about that size on it, so
-# iterations below it only chase that noise (measured: the last ~30% of an ODE fit moved
-# the objective by < 1e-9). `KrylovTrustRegion` rejects the steps there, and after a rejected step
+# and ODE solves whose own tolerances put a noise floor on it (with an ODE often above this
+# tolerance), so iterations below it only chase that noise (measured: the last ~30% of an ODE
+# fit moved the objective by < 1e-9). `KrylovTrustRegion` rejects the steps there, and after a rejected step
 # it stops only for a trust region smaller than `x_abstol`.
 function _outer_default_optim_kwargs(optimizer, base::NamedTuple)
     optimizer isa Optim.AbstractOptimizer || return base
@@ -4900,7 +4898,8 @@ end
 # stationary point that stopped being the mode (#586). Tolerance of the descent probe plus
 # `noise` for modes solved only to the inner tolerance (measured: ODE models, inner_grad_tol
 # 1e-2, differ by ~5e-6 per batch; the caller allows n_batches * inner_grad_tol^2).
-_warm_cold_tol(cold, dm::DataModel, noise) = 1.0e-3 * _weight_scale(dm) + 1.0e-8 * abs(cold) + noise
+_warm_cold_tol(cold, dm::DataModel, noise) = _warm_cold_tol(cold, _weight_scale(dm), noise)
+_warm_cold_tol(cold, scale::Real, noise) = 1.0e-3 * scale + 1.0e-8 * abs(cold) + noise
 
 # The fresh modes give a lower objective than the tracked ones: the optimizer was held at
 # stationary points that are no longer the modes, and θ̂ need not be stationary for the
@@ -4918,7 +4917,7 @@ function _keep_better_modes!(b_star, tracked, logf, tol)
         bt = tracked[bi]
         (bt === nothing || isempty(bt) || length(bt) != length(b_star[bi])) && continue
         lc, lt = logf(bi, b_star[bi]), logf(bi, bt)
-        (isfinite(lc) && isfinite(lt) && lt - lc > tol(lc)) || continue
+        (isfinite(lt) && !(lt - lc <= tol(lc))) || continue   # lc is not finite after a failed solve
         copyto!(b_star[bi], bt)
         kept = true
     end
@@ -4954,8 +4953,20 @@ end
 # exceeds the prior's own by 4.6 nats in that direction alone.
 const _SINGULAR_MODE_TOL = 1.0e-4
 
-function _mode_singular(dm::DataModel, info::REBatchInfo, θu, b, negH, const_cache, llc, edge::Bool)
-    P = _fd(ForwardDiff.hessian, x -> -_re_prior_logf_batch(dm, info, θu, x, const_cache, llc), b)
+# -∇² log p(b | θ). On a structured batch the sum over its sub-batches, which count every
+# level once: one Hessian over all effects of a crossed design took most of the fit.
+function _prior_precision(dm::DataModel, info::REBatchInfo, θu, b, const_cache, llc, st)
+    P = zeros(length(b), length(b))
+    for (sub, m) in (st === nothing ? ((info, eachindex(b)),) : zip(st.subs, st.maps))
+        P[m, m] .-= _fd(ForwardDiff.hessian, x -> _re_prior_logf_batch(dm, sub, θu, x, const_cache, llc), b[m])
+    end
+    return P
+end
+
+function _mode_singular(
+        dm::DataModel, info::REBatchInfo, θu, b, negH, const_cache, llc, edge::Bool, st = nothing
+    )
+    P = _prior_precision(dm, info, θu, b, const_cache, llc, st)
     (all(isfinite, negH) && all(isfinite, P)) || return false
     ok(N) = cholesky(Symmetric(negH[N, N] .- _SINGULAR_MODE_TOL .* P[N, N]); check = false).info == 0
     ok(eachindex(b)) && return false
@@ -4970,7 +4981,7 @@ end
 # a batch fails.
 function _warn_singular_modes(
         ebe_cache, dm::DataModel, batch_infos, θu::ComponentArray, const_cache, ll_cache,
-        label::AbstractString
+        label::AbstractString; ghq::Bool = false
     )
     llc = ll_cache isa AbstractVector ? first(ll_cache) : ll_cache
     edge = _edge_possible(dm)
@@ -4993,7 +5004,7 @@ function _warn_singular_modes(
             _is_numeric_error(err) || rethrow(err)
             continue
         end
-        _mode_singular(dm, info, θu, b, negH, const_cache, llc, edge) || continue
+        _mode_singular(dm, info, θu, b, negH, const_cache, llc, edge, _ba_get(ebe_cache, bi, info)) || continue
         # of a mixture with a kinked component only the parts are expanded (laplace_kink.jl)
         mix = _kink_mixture(dm, info, θu, const_cache, llc)
         if mix !== nothing
@@ -5009,7 +5020,10 @@ function _warn_singular_modes(
     end
     isempty(ids) && return false
     shown = length(ids) > 10 ? join(ids[1:10], ", ") * ", ..." : join(ids, ", ")
-    @warn "$(label): at the estimate the empirical Bayes mode of $(length(ids)) individual(s) ($(get_primary_id(dm)): $(shown)) is at or near a point where it splits into several modes: its curvature is almost cancelled there (smallest eigenvalue of -H relative to the random-effect prior precision below $(_SINGULAR_MODE_TOL)). The Laplace objective grows without bound towards such points, so the optimizer can stop on one, and the Gaussian approximation is not reliable near it. The fit is marked as not converged. GHQuadrature does not rely on this approximation."
+    why = ghq ?
+        "The quadrature nodes are spread by this curvature, so no `level` is accurate near such points, and the optimizer can stop on one. The fit is marked as not converged; refit from other starting values or with SAEM." :
+        "The Laplace objective grows without bound towards such points, so the optimizer can stop on one, and the Gaussian approximation is not reliable near it. The fit is marked as not converged. GHQuadrature does not rely on this approximation."
+    @warn "$(label): at the estimate the empirical Bayes mode of $(length(ids)) individual(s) ($(get_primary_id(dm)): $(shown)) is at or near a point where it splits into several modes: its curvature is almost cancelled there (smallest eigenvalue of -H relative to the random-effect prior precision below $(_SINGULAR_MODE_TOL)). $(why)"
     return true
 end
 
@@ -5309,6 +5323,7 @@ function _fit_laplace_family(
     ws === nothing && let f0 = obj_only(z0, nothing)
         if !isfinite(f0) || f0 >= _infeasible(typeof(f0))
             θd = free_parameter_layout(fe; constants = constants).θ0_free_t
+            use_bounds && (θd = _clamp_inside.(θd, lb, ub))
             for λ in (0.5 .^ (1:8)..., 0.0)
                 zλ = _z_from_θt(λ .* θ0_init .+ (1 - λ) .* θd)
                 fλ = obj_only(zλ, nothing)
@@ -5467,6 +5482,8 @@ function _fit_laplace_family(
         return isfinite(o) ? s_pc .* gr : fill(NaN, length(gr))
     end
     gap_noise = n_batches * Float64(inner_opts.grad_tol)^2
+    # The wall that `obj_only` returns at an infeasible point is for the line search only.
+    feasible(o) = o < _infeasible(T0)
     function cold_obj!(z, accepted = nothing)
         bsc = ebe_cache.bstar_cache
         tracked = [bsc.has_bstar[bi] ? copy(bsc.b_star[bi]) : nothing for bi in eachindex(bsc.b_star)]
@@ -5474,20 +5491,26 @@ function _fit_laplace_family(
         fill!(bsc.has_bstar, false)
         ebe_cache.warm = nothing   # AcceptedWarmStarts: the final solve is cold too
         o = obj_only(z, nothing)
-        (isfinite(o) && all(isnothing, ebe_cache.power)) || return o
+        all(isnothing, ebe_cache.power) || return feasible(o) ? o : T0(Inf)
         # The mode is the maximizer of log f: where the cold solve ended below the mode the
         # optimizer tracked, solve again from that one (#646).
         θu = resolve_fitted_parameters(layout, _θt_from_z(z)).untransformed
         llc = ll_cache isa AbstractVector ? first(ll_cache) : ll_cache
         lf(bi, b) = _laplace_logf_batch(dm, batch_infos[bi], θu, b, const_cache, llc)
-        tol(lc) = _warm_cold_tol(lc, dm, 0.0)
-        kept = accepted !== nothing && _keep_better_modes!(bsc.b_star, accepted, lf, tol)
-        if _keep_better_modes!(bsc.b_star, tracked, lf, tol) || kept
+        scale = _weight_scale(dm)   # loops over all individuals: once, not per batch
+        tol(lc) = _warm_cold_tol(lc, scale, 0.0)
+        kept = if feasible(o)
+            ka = accepted !== nothing && _keep_better_modes!(bsc.b_star, accepted, lf, tol)
+            _keep_better_modes!(bsc.b_star, tracked, lf, tol) || ka
+        else   # not finite with the cold modes: from all those of the optimizer
+            _keep_better_modes!(bsc.b_star, something(accepted, tracked), lf, Returns(-Inf))
+        end
+        if kept
             foreach(empty!, bsc.pred_θ)   # start from these modes, not from an extrapolated one
             invalidate!()
             o = obj_only(z, nothing)
         end
-        return o
+        return feasible(o) ? o : T0(Inf)
     end
     function evaluate(sol, niter)
         local fitted, warm_obj, held, converged, reasons, accepted   # not the variables of the enclosing function
@@ -5549,7 +5572,7 @@ function _fit_laplace_family(
     # and not a fit; the flat wall otherwise lets the optimizer report success (#247).
     infeasible_fit = wall_ref[] === nothing
     infeasible_fit && push!(reasons, "the objective was infeasible at every parameter tried")
-    infeasible_fit || isfinite(final_obj) || push!(reasons, "the objective is not finite at the estimate")
+    infeasible_fit || isfinite(final_obj) || unconverged("the objective is not finite at the estimate")
     # laplace_power.jl expands at a mean; the empirical Bayes estimates are modes.
     if any(!isnothing, ebe_cache.power)
         fill!(ebe_cache.bstar_cache.has_bstar, false)
@@ -5566,7 +5589,7 @@ function _fit_laplace_family(
         inner_opts.grad_tol; label = string(nameof(typeof(method)))
     )
     (infeasible_fit || !isfinite(final_obj)) &&
-        _warn_nonfinite_fit(dm, fitted.untransformed, string(nameof(typeof(method))))
+        _warn_nonfinite_fit(dm, fitted.untransformed, string(nameof(typeof(method))); moved = !infeasible_fit)
     # Modes on a support edge (#525): a note where the one-sided approximation is used,
     # not converged where it could not be applied.
     no_edge = infeasible_fit || !_edge_possible(dm)
@@ -5598,7 +5621,7 @@ function _fit_laplace_family(
         !infeasible_fit && converged,
         fitted,
         infeasible_fit ?
-            "The Laplace objective was infeasible at every parameter tried; the reported value is an infeasibility wall, not a marginal likelihood. Check starting values, and whether a bounded-support random-effect distribution puts empirical Bayes estimates outside its support." :
+            "The Laplace objective was infeasible at every parameter tried. Check starting values, and whether a bounded-support random-effect distribution puts empirical Bayes estimates outside its support." :
             NamedTuple()
     )
     diagnostics = FitDiagnostics(

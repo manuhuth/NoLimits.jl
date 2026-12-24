@@ -36,13 +36,15 @@ uq = compute_uq(
 The `vcov` argument selects the variance-covariance estimator.
 
 - `vcov=:hessian`: computes the covariance as the inverse of the observed information (Hessian) matrix. This is the standard choice when the model is correctly specified.
-- `vcov=:sandwich`: computes the sandwich (robust) covariance estimator, which provides consistent standard errors even under mild model misspecification.
+- `vcov=:sandwich`: computes the sandwich (robust) covariance estimator, which provides consistent standard errors even under mild model misspecification. An `extra_objective` of the fit is counted as a penalty: it enters the Hessian but not the scores, so the standard errors are too small when it stands for data, and `compute_uq` warns.
 - `vcov=:auto` (default): `:sandwich` when the `DataModel` has `weights` or `likelihood_weights` (the inverse Hessian of a weighted objective is not a covariance estimate), `:hessian` otherwise.
 
 ```julia
 uq_hessian = compute_uq(res; method=:wald, vcov=:hessian, n_draws=1000)
 uq_sandwich = compute_uq(res; method=:wald, vcov=:sandwich, n_draws=1000)
 ```
+
+The sandwich treats the `weights` of a `DataModel` as sampling weights. If a weight counts identical individuals, the sandwich standard errors are too large (see [Batch Weights](../data-model-construction.md#Batch-Weights)).
 
 ## Numerical Robustness Controls
 
@@ -70,7 +72,7 @@ uq_robust = compute_uq(
 )
 ```
 
-A fixed effect that the data do not determine gives a singular Hessian, and `compute_uq` stops with an error that names the parameters. If rounding errors or an estimate that is not exactly at the optimum leave a little curvature in such a direction, it returns very large standard errors instead. With `pseudo_inverse=true` it returns a covariance in which these directions have a very large variance. For `vcov=:sandwich` this holds only where the curvature is zero up to rounding errors; otherwise the standard errors can be far too small, and a warning recommends `vcov=:hessian`.
+A fixed effect that the data do not determine gives a singular Hessian, and `compute_uq` stops with an error that names the parameters. If rounding errors or an estimate that is not exactly at the optimum leave a little curvature in such a direction, it returns very large standard errors instead. With `pseudo_inverse=true` it returns a covariance in which these directions have a very large variance on the transformed scale. For `vcov=:sandwich` this holds only where the curvature is zero up to rounding errors; otherwise the standard errors can be far too small, and a warning recommends `vcov=:hessian`. On the natural scale, the standard error of an undetermined entry of a covariance matrix can then be 0, and those of the other entries can be wrong as well. Do not use them; simplify the random effects instead, for example with a diagonal matrix.
 
 ### Hessian That Is Not Positive Definite
 

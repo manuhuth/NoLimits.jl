@@ -120,8 +120,8 @@ model = @Model begin
     end
 
     @preDifferentialEquation begin
-        nn = NNB([x.Age, x.BMI], ζ)[1]
-        st = STB([x.Age, x.BMI], Γ)[1]
+        nn = NNB([(x.Age - 50) / 15, (x.BMI - 27) / 5], ζ)[1]
+        st = STB([(x.Age - 50) / 15, (x.BMI - 27) / 5], Γ)[1]
         spv = SPB(0.4, sp)
         drive = sat(nn + st + spv)
     end

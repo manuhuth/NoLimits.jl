@@ -678,9 +678,10 @@ posterior mean of the fixed effects.
 function get_params(res::FitResult; scale::Union{Symbol, AbstractString} = :both)
     scale = _as_symbol(scale)
     params = get_summary(res).params
-    scale === :both && return params
-    scale === :transformed && return params.transformed
-    scale === :untransformed && return params.untransformed
+    # copies: the summary keeps the estimate when the caller changes the result
+    scale === :both && return FitParameters(copy(params.transformed), copy(params.untransformed))
+    scale === :transformed && return copy(params.transformed)
+    scale === :untransformed && return copy(params.untransformed)
     error("scale must be :both, :transformed, or :untransformed.")
 end
 
@@ -4485,6 +4486,8 @@ function fit_model(
     _check_serialization(get(kwargs, :serialization, EnsembleThreads()))
     _warn_small_weights(dm)
     _warn_degenerate_soft_trees(dm, get(kwargs, :theta_0_untransformed, nothing))
+    _ad_hint && !(_base_method(method) isa MCMC) &&
+        _warn_equal_hidden_states(dm, get(kwargs, :theta_0_untransformed, nothing), get(kwargs, :constants, NamedTuple()))
     try
         if pooled_init === false
             isempty(fit_options_pooled_init) ||
@@ -5195,10 +5198,30 @@ function _warn_degenerate_soft_trees(dm::DataModel, θ_start)
     return nothing
 end
 
+# Hidden states that all start with the same emission distribution are a symmetry saddle as well: the
+# likelihood does not depend on the transitions there and the gradient does not separate the states.
+function _warn_equal_hidden_states(dm::DataModel, θ_start, constants)
+    cols = _saem_hmm_outcome_names(dm)
+    isempty(cols) && return nothing
+    θ = copy(θ_start === nothing ? get_params(dm; scale = :untransformed) : θ_start)
+    try
+        _apply_constants!(θ, constants)
+        η = _build_mean_eta(dm, θ)
+        rows(i) = obs_distributions(dm, i, θ, isempty(η) ? η : η[i]; hmm_filter = false)
+        filter!(c -> all(i -> all(r -> allequal(getproperty(r, c).emission_dists), rows(i)), eachindex(get_individuals(dm))), cols)
+    catch
+        return nothing      # the fit reports a start that cannot be evaluated
+    end
+    isempty(cols) && return nothing
+    @warn "All hidden states of $(join(cols, ", ")) start with the same emission distribution. The gradient cannot separate equal states, so the fit can stay there and still report convergence. Give the states different start values (`theta_0_untransformed`), for example quantiles of the data."
+    return nothing
+end
+
 # A fit whose objective never became finite (`Inf`, or the RE path's infeasibility wall)
 # leaves the optimizer on a flat surface, so the returned "estimates" are the starting
 # values. Name the individuals whose contribution is -Inf so the culprit is visible.
-function _warn_nonfinite_fit(dm::DataModel, θu, label::AbstractString)
+# `moved`: the objective was finite during the fit, only not at the estimate.
+function _warn_nonfinite_fit(dm::DataModel, θu, label::AbstractString; moved::Bool = false)
     ids = try
         cache = build_ll_cache(dm; serialization = SciMLBase.EnsembleSerial())
         cache1 = cache isa Vector ? first(cache) : cache
@@ -5218,6 +5241,7 @@ function _warn_nonfinite_fit(dm::DataModel, θu, label::AbstractString)
     isempty(bounded) || (
         culprit *= " Random effect(s) $(join(string.(bounded), ", ")) have bounded support, so Laplace/FOCEI modes can sit on the support boundary where the objective is infinite; use GHQuadrature or an unbounded reparameterisation."
     )
+    moved && (@warn "$(label): the objective was finite during the fit, but is not at the estimate with the empirical Bayes modes solved afresh there, so it is reported as Inf and the fit is marked as not converged.$(culprit) Refit from other starting values."; return nothing)
     @warn "$(label): the objective never became finite, so the optimizer saw a constant value everywhere and stopped without moving. The returned parameters are the starting values, NOT estimates.$(culprit) Check for observations large enough to overflow the residual, observations outside the support of their outcome distribution, out-of-domain `log`/`sqrt`/`^` in @formulas or @DifferentialEquation, and a random-effect distribution whose mean is undefined at the start (FOCE). For Laplace/FOCEI, empirical Bayes modes on the support boundary of a bounded random-effect distribution, or an indefinite empirical Bayes Hessian, also make the objective infinite; GHQuadrature or an unbounded reparameterisation of the random effect avoids this."
     return nothing
 end
@@ -5325,9 +5349,9 @@ _ind_wvs(dm::DataModel) = [_ind_wv(dm, i) for i in eachindex(get_individuals(dm)
 # A common weight factor below 1 scales the objective down; the post-fit tolerances follow
 # it (#459). Capped at 1 so large weights do not loosen the checks.
 _weight_scale(dm::DataModel) = min(1.0, _mean_weight(dm))
-function _mean_weight(dm::DataModel, ws = _ind_wvs(dm))
+function _mean_weight(dm::DataModel, ws = nothing)
     _no_weights(dm) && return 1.0
-    pos = [x for x in ws if x > 0]
+    pos = [x for x in (ws === nothing ? _ind_wvs(dm) : ws) if x > 0]
     return isempty(pos) ? 1.0 : sum(pos) / length(pos)
 end
 # Common weight factor of a marginal likelihood. `likelihood_weights` count up to 1 only: the
@@ -5448,9 +5472,14 @@ end
 function _ll_drop_solve(retcode)
     if !Threads.atomic_cas!(_WARNED_SOLVE_DROP, false, true)
         @warn "ODE solve failed (retcode $(retcode)); the log-likelihood is -Inf at this " *
-            "parameter/random-effect value. If the fit behaves badly, raise the step " *
-            "budget or use a stiff solver, e.g. set_solver_config(model; " *
-            "alg=AutoTsit5(Rodas5P()), kwargs=(; maxiters=10^5)). Warned once per fit."
+            "parameter/random-effect value. If the fit behaves badly, " * (
+            retcode == SciMLBase.ReturnCode.Unstable ?
+                "check that the right-hand side and its derivatives are finite, also at the first " *
+                "time and for states of 0 (there `t^(k - 1)` with `k <= 1` and `x^h` with `h < 2` " *
+                "are not). More steps or a stiff solver rarely help." :
+                "raise the step budget or use a stiff solver, e.g. set_solver_config(model; " *
+                "alg=AutoTsit5(Rodas5P(); dtfac = 1), kwargs=(; maxiters=10^5))."
+        ) * " Warned once per fit."
     end
     return nothing
 end
@@ -6886,7 +6915,7 @@ end
 # (a function barrier where they are not inferred, as on the rowwise path). Returns `(v, status)`:
 # `:ok` (add v), `:prior` (missing observation, prior updated), `:bad` (likelihood -Inf).
 function _hmm_row_column(
-        dist, y, j::Int, hmm_seen, hmm_init, hmm_has_prior, hmm_priors, hmm_behind, ::Type{T_hmm}
+        dist, y, j::Int, hmm_seen, hmm_init, hmm_has_prior, hmm_priors, hmm_lost, ::Type{T_hmm}
     ) where {T_hmm}
     if !hmm_seen[j]
         init_probs = dist isa CoarsedObservedStatesMarkovModel ?
@@ -6912,8 +6941,11 @@ function _hmm_row_column(
         return (zero(T_hmm), :prior)
     end
     v = res[1]
-    isfinite(v) || return (T_hmm(-Inf), :bad)
-    T_hmm <: ForwardDiff.Dual && (hmm_behind[j] |= _hmm_behind(something(prior, init_p), res[2]))
+    if !isfinite(v)
+        T_hmm <: ForwardDiff.Dual && (hmm_lost[j] = Inf)
+        return (T_hmm(-Inf), :bad)
+    end
+    T_hmm <: ForwardDiff.Dual && length(res) > 2 && (hmm_lost[j] = _hmm_lost(hmm_lost[j], res[3], res[4], v))
     hmm_priors[j] = res[2]
     hmm_has_prior[j] = true
     return (convert(T_hmm, v), :ok)
@@ -6947,7 +6979,7 @@ function _hmm_filter_state(n_cols::Int, ::Type{T}) where {T}
     return (
         falses(n_cols), Vector{Vector{T}}(undef, n_cols),
         falses(n_cols), Vector{Vector{T}}(undef, n_cols),
-        falses(n_cols),      # duals: a state fell behind (`_hmm_behind`)
+        fill(T <: ForwardDiff.Dual ? _hmm_floor(T) : -Inf, n_cols),      # duals: what the filter lost (`_hmm_lost`)
     )
 end
 
@@ -7202,16 +7234,14 @@ function _ll_rows_hmm(
     end
     fs = _hmm_filter_state(length(obs_series), T)
     ll = zero(T)
-    retry = T <: ForwardDiff.Dual && _HMM_DT_ADJOINT[]
     for i in i_start:length(vrows)
         obs = obs_f(ctx, sol_acc, const_cov, vrows[i])
         ll, ok = _hmm_accum_cols(ll, obs, obs_series, i, fs)
-        ok || return T(-Inf)
-        if retry && any(last(fs))
-            retry = false
-            r = _ll_rows_hmm_adjoint(obs_f, ctx, sol_acc, const_cov, obs_series, vrows, i_start, T, true)
-            r === nothing || return r
-        end
+        ok || break      # ll is -Inf
+    end
+    if T <: ForwardDiff.Dual && _HMM_DT_ADJOINT[] && any(>(_hmm_lost_max(T)), last(fs))
+        r = _ll_rows_hmm_adjoint(obs_f, ctx, sol_acc, const_cov, obs_series, vrows, i_start, T, true)
+        r === nothing || return r
     end
     return ll
 end
@@ -7531,13 +7561,16 @@ end
 @inline _logpdf_ad(dist, x) = logpdf(dist, x)
 # Distributions' normalizer of a truncation at ±Inf has NaN partials for a Dual scale
 # ((Inf - μ) / σ), and likewise at a support edge (log(0) at 0 for LogNormal); such a
-# bound truncates nothing, so only the other bound enters the normalizer.
-function _logpdf_ad(d::Truncated{<:ContinuousUnivariateDistribution}, x::Real)
+# bound truncates nothing, so only the other bound enters the normalizer. A discrete
+# distribution keeps `logtp` for its lower bound, which includes the mass at the bound.
+function _logpdf_ad(d::Truncated, x::Real)
     lo_inf, hi_inf = _trunc_inert(d)
     d0 = d.untruncated
     insupport(d, x) || return logpdf(d, x)
     lo_inf && hi_inf && return _outcome_logpdf(d0, x)
-    return _outcome_logpdf(d0, x) - (lo_inf ? logcdf(d0, d.upper) : hi_inf ? logccdf(d0, d.lower) : d.logtp)
+    lo_inf && return _outcome_logpdf(d0, x) - logcdf(d0, d.upper)
+    hi_inf && d0 isa ContinuousUnivariateDistribution && return _outcome_logpdf(d0, x) - logccdf(d0, d.lower)
+    return _outcome_logpdf(d0, x) - d.logtp
 end
 
 # Bounds of a truncation that truncate nothing (absent, ±Inf, or outside the support).

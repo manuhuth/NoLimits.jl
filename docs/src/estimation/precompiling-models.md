@@ -12,7 +12,11 @@ This works because the functions NoLimits generates are `RuntimeGeneratedFunctio
 whose *types* are keyed by a content hash of the model expressions. The cached
 specializations therefore remain valid in a new session as long as the model text is
 unchanged, and since [PR #328](https://github.com/manuhuth/NoLimits.jl/pull/328) the
-`Model` type no longer depends on where or how often the block is expanded.
+`Model` type no longer depends on where or how often the block is expanded, with two
+exceptions: a model with `@helpers` gets a new type at every expansion, and a model that uses
+functions or global variables of the surrounding module is tied to that module. Build such a
+model only in the package, as in the recipe below; the same `@Model` block in a script does
+not use the stored code.
 
 ## Recipe
 
@@ -103,6 +107,10 @@ Measured on Julia 1.12 for the small ODE model above with `Laplace`:
 | --- | --- | --- |
 | Without workload | 11 s | - |
 | With workload | < 0.5 s | 15 MB |
+
+If CSV.jl is loaded in the session, the first fit takes a few seconds even with a workload: CSV.jl
+adds methods to common functions, and Julia then compiles a part of the stored code again. Loading
+CSV.jl in the model package, too, keeps more of the stored code.
 
 ## The workload of NoLimits itself
 

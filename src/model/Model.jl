@@ -202,6 +202,45 @@ function _validate_de_symbols(
     return nothing
 end
 
+_de_inline(ex, d) = ex isa Symbol ? get(d, ex, ex) : ex isa Expr ? Expr(ex.head, (_de_inline(a, d) for a in ex.args)...) : ex
+
+# Walks `ex`, helper calls included: `smooth` gets the symbols that reach its value other than
+# through a comparison, `switch` those in a comparison with the time.
+function _de_split_syms!(smooth::Set{Symbol}, switch::Set{Symbol}, ex, helpers::Vector{HelperDef})
+    ex isa Symbol && return push!(smooth, ex)
+    ex isa Expr || return smooth
+    f = ex.head === :call && ex.args[1] isa Symbol ? ex.args[1] : nothing
+    if ex.head === :comparison || f !== nothing && Base.operator_precedence(f) == Base.operator_precedence(:<)
+        syms = _nl_collect_free_syms!(Set{Symbol}(), ex)
+        isdisjoint(syms, (:t, :ξ)) || union!(switch, syms)
+        return smooth
+    end
+    args = f === nothing ? ex.args : ex.args[2:end]
+    i = f === nothing ? nothing : findfirst(h -> h.name === something(_helper_unmarker(f), f), helpers)
+    if i !== nothing && length(helpers[i].args) == length(args)
+        body = _de_inline(helpers[i].body, Dict{Symbol, Any}(zip(helpers[i].args, args)))
+        # without the helper itself, so that a recursive one ends
+        return _de_split_syms!(smooth, switch, body, helpers[eachindex(helpers) .!= i])
+    end
+    foreach(a -> _de_split_syms!(smooth, switch, a, helpers), args)
+    return smooth
+end
+
+# The derivative of a comparison is 0: AD misses that a parameter moves the switch `t > T1`.
+function _warn_switch_parameters(de, prede, helpers_block, params)
+    de === nothing && return nothing
+    helpers = helpers_block === nothing ? HelperDef[] : [_parse_helper(s) for s in helpers_block.args if s isa Expr]
+    params = Set{Symbol}(params)
+    for ln in (prede === nothing ? () : get_prede_lines(prede))
+        isdisjoint(_nl_collect_free_syms!(Set{Symbol}(), ln.args[2]), params) || push!(params, ln.args[1])
+    end
+    smooth, switch = Set{Symbol}(), Set{Symbol}()
+    foreach(ln -> _de_split_syms!(smooth, switch, ln.args[end], helpers), get_de_lines(de))
+    names = sort!([s for s in get_de_meta(de).var_syms if s in params && (s in switch || !(s in smooth))])
+    isempty(names) || @warn "@DifferentialEquation uses $(join(names, ", ")) in comparisons such as `t > $(names[1])`, whose derivative is 0. Unless the right-hand side is continuous at the switch, the gradient is wrong: fits that use it stop at the start values or away from the optimum and may still report convergence. Write a lag time as a shifted time in @formulas (`x(max(t - $(names[1]), 0.0))`), use a smooth switch, or fix the parameter with `constants`."
+    return nothing
+end
+
 # Same messages as the per-individual runtime checks in `_ll_solve_de` /
 # `_crossing_threshold`, raised once at build time (#314).
 function _validate_crossings(formulas; state_names, fixed_names, prede_names)
@@ -889,10 +928,17 @@ macro Model(block)
     de_block = de_expr === nothing ? :(nothing) : de_expr
     initial_block = initial_expr === nothing ? :(nothing) : initial_expr
     helper_clash = _model_colliding_helpers(helpers_expr)
-    random_block = _model_rename_helper_calls(random_block, helper_clash)
-    prede_block = _model_rename_helper_calls(prede_block, helper_clash)
-    de_block = _model_rename_helper_calls(de_block, helper_clash)
-    initial_block = _model_rename_helper_calls(initial_block, helper_clash)
+    # The blocks read these names from the model. A fallback to a same-named global of the
+    # calling module would tie the type of the model to that module.
+    declared = Set{Any}(
+        _block_line_key(ln) for ex in (fixed_expr, cov_expr, random_expr, prede_expr)
+            if ex !== nothing for ln in _block_body(ex).args
+    )
+    random_block, prede_block, de_block, initial_block =
+        map((random_block, prede_block, de_block, initial_block)) do blk
+        blk = _model_rename_helper_calls(blk, helper_clash)
+        blk isa Expr && blk.head == :macrocall ? Expr(:macrocall, blk.args..., declared) : blk
+    end
 
     helpers_var = gensym(:helpers)
     fixed_var = gensym(:fixed)
@@ -929,7 +975,9 @@ macro Model(block)
     formulas_bundle_var = gensym(:formulas_bundle)
     source_var = gensym(:source)
 
-    return quote
+    # `let`: the variables of the block macros would otherwise be globals of the calling module,
+    # and models built in parallel tasks would overwrite each other's blocks.
+    model_expr = quote
         local $(helpers_var) = $(esc(helpers_block))
         local $(fixed_var) = $(esc(fixed_block))
         local $(covariates_var) = $(esc(cov_block))
@@ -1022,6 +1070,10 @@ macro Model(block)
             model_fun_names = $(model_fun_names_var),
             context_module = $(__module__)
         )
+        _warn_switch_parameters(
+            $(de_var), $(prede_var), $(QuoteNode(helpers_expr === nothing ? nothing : helpers_expr.args[end])),
+            vcat($(fixed_names_var), $(random_names_var))
+        )
         _validate_crossings(
             $(formulas_var);
             state_names = $(state_names_var),
@@ -1068,6 +1120,7 @@ macro Model(block)
             $(helpers_bundle_var), $(formulas_bundle_var), $(source_var)
         )
     end
+    return Expr(:let, Expr(:block), model_expr)
 end
 
 # ---------------------------------------------------------------------------

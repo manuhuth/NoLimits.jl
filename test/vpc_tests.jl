@@ -185,6 +185,13 @@ _vpc_line_y(fig) = [
         constants = (; ω = 20.0), rng = Random.Xoshiro(2)
     )
     @test any(y -> abs(y) > 10, _vpc_line_y(plot_vpc(wide; n_bins = 3)))
+    # BayesVEM: one dataset per draw of the posterior, not all at its mean
+    bv = fit_model(fx_re_prior_dm(), NoLimits.BayesVEM(); rng = Random.Xoshiro(1))
+    @test_logs (:info, r"posterior draws") match_mode = :any plot_vpc(bv; mcmc_draws = 5, n_bins = 3)
+    θs = NoLimits._posterior_theta_draws(bv, fx_re_prior_dm(), 5, Random.Xoshiro(1))
+    d = NoLimits.sample_posterior(bv; n_draws = 5, rng = Random.Xoshiro(1), return_names = true)
+    @test [θ.ω for θ in θs] ≈ d.draws[:, findfirst(==("ω"), string.(d.names))]
+    @test allunique(θ.ω for θ in θs)
 end
 
 @testset "plot_vpc constants_re and unsupported serialization" begin

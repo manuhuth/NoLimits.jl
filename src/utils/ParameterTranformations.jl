@@ -364,7 +364,8 @@ function stickbreak_forward(p::AbstractVector{<:Real})
                 "stickbreak_forward: the probability vector is on the boundary of the simplex (all remaining mass is consumed at index $(i)). The :stickbreak transform is defined on the open interior only; move every entry strictly between 0 and 1."
             )
         )
-        νi = pi / remaining
+        # Rounding can put the ratio above 1 when the later entries are nearly 0.
+        νi = min(pi / remaining, one(T))
         t[i] = logit_forward(νi)
         remaining -= pi
     end

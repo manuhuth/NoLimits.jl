@@ -184,8 +184,9 @@ H_i(\theta) = \sum_{j} J_{ij}^{\top}\, \mathcal{I}(\phi_{ij})\, J_{ij} - \nabla_
 
 with $J_{ij} = \partial \phi_{ij}/\partial\eta$ the first-order Jacobian of the
 outcome-distribution parameters $\phi_{ij}$ and $\mathcal{I}(\phi_{ij})$ the closed-form
-Fisher information. This lowers the differentiation order and yields positive-definite
-curvature by construction. Without interaction (FOCE), each outcome's dispersion parameters
+Fisher information. This lowers the differentiation order. The first term is positive
+semidefinite, so the curvature is positive definite for `Normal` and `MvNormal` random effects;
+the second term of other densities can be negative. Without interaction (FOCE), each outcome's dispersion parameters
 are evaluated at the random-effects prior mean $m_i(\theta) = \mathbb{E}[\eta_i \mid \theta]$
 and its location parameters at $\eta$; this defines the FOCE log-joint, whose mode, value and
 curvature (dispersion rows of $J_{ij}$ zero) enter the approximation above. Conditional weighted residuals (CWRES), a standard diagnostic for
@@ -212,7 +213,10 @@ Q^{(t)}(\theta) = (1 - \gamma_t)\, Q^{(t-1)}(\theta) + \gamma_t\, \frac{1}{M_t}\
 where the classical convergence results assume step sizes with $\sum_t \gamma_t = \infty$ and
 $\sum_t \gamma_t^2 < \infty$. NoLimits runs a finite number of iterations: the default
 `:robbins_monro` schedule keeps $\gamma_t = 1$ during a stabilization phase and then decreases
-$\gamma_t$ to 0 at the last iteration (see [SAEM](estimation/saem.md)).
+$\gamma_t$ to 0 at the last iteration (see [SAEM](estimation/saem.md)). Parameters without a
+closed-form update are averaged themselves by default: the M-step maximizes the objective of the
+current draws only, and the parameters move by the fraction $\gamma_t$ towards that maximum.
+`mstep_sa_on_params = false` averages $Q$ as in the formula.
 SAEM is particularly effective when each likelihood evaluation is expensive, as with ODE
 models.
 

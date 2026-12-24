@@ -231,7 +231,8 @@ Supported methods: `MLE`, `MAP`, `Laplace`, `FOCEI`, `GHQuadrature`, `VEM`, `Bay
 - `em_variant = :incremental`: mini-batch form of `SAEM`/`MCEM` (ignored by the other
   methods). Both draw new random effects only for the selected batches.
   - `:incremental` (incremental EM, Neal & Hinton 1998): the other batches keep their draws
-    from their last visit, and the M-step uses all batches.
+    from their last visit, and the M-step uses all batches. Every batch is drawn before the
+    first M-step.
   - `:scaled`: the M-step uses only the selected batches, with their batch weights
     multiplied by `nbatches / length(selected)` (an unbiased estimate of the full-data
     Q-function). For `SAEM` it requires `mstep_sa_on_params = true` and no custom

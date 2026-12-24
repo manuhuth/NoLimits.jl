@@ -538,9 +538,10 @@ Vector-valued observations keep one row per observation; the `y`, `fitted`, `res
 scalar. Scalar outcomes are unaffected and keep scalar cells throughout.
 
 A partially observed vector keeps its observed components: the cell type widens to
-`Vector{Union{Missing, Float64}}` and only the missing components are `missing`. Such a
-row has no `logscore`, since the joint density needs every component. A row is only
-wholly `missing` when every component is.
+`Vector{Union{Missing, Float64}}` and only the missing components are `missing`. The
+`logscore` of such a row is the score of its observed components, as in the likelihood (only
+for distributions whose likelihood accepts a partially observed vector, for example `MvNormal`
+with a diagonal covariance). A row is only wholly `missing` when every component is.
 
 Component `pit` / `res_quantile` need the component marginals of the outcome
 distribution (known for `MvNormal`, for a `product_distribution` of univariate

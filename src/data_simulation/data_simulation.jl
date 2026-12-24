@@ -279,7 +279,7 @@ function _simulate_obs_rows!(
                     on_missing(col, i, row)
                     continue
                 end
-                val = rand(rng, dist)
+                val = _rand_outcome(rng, dist)
             end
             if val isa Number && (isnan(val) || isinf(val))
                 _warn_bad_value(dm, row, col, dist, val)
@@ -290,6 +290,17 @@ function _simulate_obs_rows!(
         end
     end
     return nothing
+end
+
+# A user-written distribution without a `rand` method ends in an error about `iterate`.
+function _rand_outcome(rng, dist)
+    return try
+        rand(rng, dist)
+    catch e
+        e isa MethodError && e.f === iterate && e.args[1] === dist || rethrow()
+        D = nameof(typeof(dist))
+        throw(ArgumentError("The outcome distribution $(D) cannot be simulated: it has no method for random draws. Define `Base.rand(rng::Random.AbstractRNG, d::$(D))`."))
+    end
 end
 
 # Missing components of a partially observed vector cell stay missing (#575). The

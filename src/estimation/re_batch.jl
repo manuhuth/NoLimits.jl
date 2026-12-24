@@ -117,7 +117,7 @@ function _build_constants_cache(dm::DataModel, constants_re::NamedTuple)
             end
         end
     end
-    owner = [zeros(Int, length(m)) for m in is_const]
+    owner = [zeros(Int, any(m) ? length(m) : 0) for m in is_const]   # empty without a fixed level
     for i in eachindex(cache.ind_level_ids), ri in 1:nre
         for id in cache.ind_level_ids[i][ri]
             is_const[ri][id] && owner[ri][id] == 0 && (owner[ri][id] = i)

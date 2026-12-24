@@ -361,6 +361,29 @@
 - Optimization 5.7 and newer are supported. `Pkg.add("NoLimits")` in a project with a newer
   Optimization selected NoLimits 0.2.0, the last version without an upper bound.
   LikelihoodProfiler needs version 1.5.4 or newer (#748).
+- `Laplace`, `FOCEI`, `GHQuadrature`, `SAEM`, `MCEM` and `VEM`: the joint density of a batch no longer
+  looks at the random-effect levels of all individuals, so the time of a fit grows with the number
+  of individuals and not with its square (#NNN).
+- The check for singular modes after a `Laplace` fit uses the block structure of crossed designs
+  (#NNN).
+- A random effect whose distribution uses another random effect, a variable of
+  `@preDifferentialEquation` or an ODE state is rejected with an error that names the way out. If a
+  global variable of the same name existed, its value was used without a message (#NNN).
+- `get_params`, `get_θ0_untransformed`, `get_θ0_transformed` and the functions that return bounds
+  return copies. Changing the result changed the start values of the model or the stored estimate
+  of a fit (#NNN).
+- New warnings (#NNN):
+  - `fit_model`, when all hidden states of a Markov outcome start with the same emission
+    distribution, because the gradient cannot separate them;
+  - `@Model`, when a parameter moves a switch in `@DifferentialEquation`, for example `t > T1`.
+    Automatic differentiation returns 0 for the derivative of a comparison;
+  - `DataModel`, when event rows contain doses coded in the NONMEM columns `ADDL` or `SS`, which
+    are not supported;
+  - `compute_uq` with `vcov = :sandwich`, when the fit has an `extra_objective`. It counts as a
+    penalty, so the standard errors are too small if it stands for data.
+- The type of a model no longer changes with a parameter named like a `Base` function, a global
+  variable of the same name or a comprehension over a range, so precompiled model code is reused in
+  these cases too (#NNN).
 
 ### Documentation
 
@@ -377,6 +400,13 @@
 - The MCMC, VI and fixed-effects pages state that declared bounds are not enforced while sampling
   (#745). The page on precompiling models describes the workload of NoLimits itself, and its
   example caches the method type that the analysis uses (#748).
+- New or corrected statements (#NNN): when the curvature of `FOCEI` is positive definite, and that
+  `FOCEI` is not faster than `Laplace` in general; `SAEM` for a random lag time; events with exactly
+  known times in Markov outcomes; what `weights` mean for standard errors; scaled inputs for
+  networks and soft trees; missing constant covariates; which methods an outcome distribution of
+  your own needs; random start values and the single chain of `MCMC`; that `BayesVEM` estimates the
+  standard deviations of random effects slightly too low; what `maxiters` and the tolerances do in
+  a fit with bounds; and the Monte Carlo score of `fit_cv`, which is too low with few draws.
 
 ### Bug fixes
 
@@ -386,11 +416,12 @@
     therefore wrong for a transition matrix that depends on random effects only (#742, #748);
   - the gradient was `NaN` for an emission probability of exactly 0, and `Bernoulli(1.0)` emissions
     gave `-Inf` in gradient calls;
-  - a state more than 700 log units behind the best one was dropped for good, also when a later
-    row needs it, for example in a chain that only moves forward. Such records are now filtered in
-    log space. Records with several hidden Markov outcomes, with random effects that vary within the
-    record, or in continuous time with a generator that differs between rows, still drop the state,
-    as do the held-out scores of `fit_cv`, residuals, plots and hidden-state probabilities;
+  - a state more than 700 log units behind the best one (87 with `precision = Float32`) was dropped
+    for good, also when a later row needs it, for example in a chain that only moves forward. Such
+    records are now filtered in log space. Records with several hidden Markov outcomes, with random
+    effects that vary within the record, or in continuous time with a generator that differs between
+    rows, still drop the state, as do the held-out scores of `fit_cv`, residuals, plots and
+    hidden-state probabilities;
   - in continuous time, rounding errors of the matrix exponential gave impossible transitions a
     probability of about 1e-17. In models with an absorbing state, the log-likelihood and its
     gradient could be wrong when an observation contradicts the path. Such transitions now have
@@ -538,6 +569,40 @@
   the development version and no release.
 - `precision = Float32` with `float32_polish = false`: a fit whose Float32 phase stopped on
   a zero step now reports `get_converged` as `false`, as its warning says (#412).
+- `Laplace`, `FOCEI` and `GHQuadrature` (#NNN):
+  - with nested or crossed random effects, the search for the empirical Bayes modes could end in
+    worse modes than the search without block structure;
+  - `FOCEI` used a gradient of 0 when only the ODE solve with derivatives failed. The gradient is
+    now `NaN`, and the fit is reported as not converged;
+  - `Laplace` and `FOCEI` could report the internal value of an infeasible point as the objective,
+    which then also entered AIC and BIC. They now report `Inf` when no finite value exists;
+  - `GHQuadrature` marks a fit as not converged when a mode is near a point where it splits in two,
+    as `Laplace` does;
+  - `get_marginal_likelihood` and `GHQuadrature` could run forever when the Hessian at a mode is
+    not finite;
+  - a start value that is moved away from an infeasible point stays inside the bounds.
+- `MiniBatch(SAEM())` used random effects of zero for individuals that had not been drawn yet, which
+  could stop the fit or end far from the optimum, and still reported convergence. It now draws every
+  individual before the first M-step, and reports convergence only if the score at the estimate
+  confirms it (#NNN).
+- `SAEM` and `MCEM` used closed-form updates in two cases in which they are wrong: for a residual
+  standard deviation that is multiplied by a random effect or a covariate effect, and for emission
+  parameters of hidden Markov outcomes that the update does not fit, for example one mean shared by
+  two states. These parameters are now estimated numerically (#NNN).
+- ODE models whose solves need the default solver pair for stiff problems could save wrong states
+  just before a dose or another event. The cause is an error of OrdinaryDiffEqCore before 4.20,
+  which NoLimits now avoids (#NNN).
+- A solver step with time `NaN` stopped the fit of an ODE model with a stepwise covariate with an
+  `InexactError`. The point now counts as infeasible (#NNN).
+- Models built in parallel threads in one module could overwrite each other (#NNN).
+- The gradient of outcomes such as `truncated(Geometric(p); lower = 0)` was `NaN` (#NNN).
+- A start vector of probabilities with an almost empty last state stopped with a `DomainError`
+  (#NNN).
+- `objective_and_gradient` failed for a model with `@helpers` that was built in the same function
+  call (#NNN).
+- Clearer messages for a failed ODE solve whose right-hand side is not finite, for random effects
+  that vary within an individual of an ODE model, for a missing constant covariate and for an
+  outcome distribution without a `rand` method (#NNN).
 
 ## v0.4.0
 

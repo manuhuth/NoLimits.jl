@@ -33,6 +33,11 @@ The following constraints are enforced at parse time:
 - Derived signals must always be referenced as function calls (`s(t)` or `s(\xi)`), never as bare symbols (`s`).
 - Unresolved symbols or functions in DE expressions raise an error during compilation.
 
+A parameter that moves a switch, such as `T1` in `ifelse(t > T1, 1.0, 0.0)`, gives a warning.
+Automatic differentiation returns 0 for the derivative of a comparison, so the gradient is wrong
+when the right-hand side jumps there. Write a lag time as a shifted time in `@formulas`
+(`x(max(t - T1, 0.0))`) or use a smooth switch.
+
 ## Symbol and Function Resolution
 
 NoLimits resolves symbols appearing in DE expressions from the following sources:
@@ -296,6 +301,8 @@ stiff at the start values of `@fixedEffects`, and gradients with `AutoEnzyme()`,
 `AutoTsit5(Rodas5P())` directly. The step budget `maxiters` is 5000, plus 500 for each event and
 covariate knot, unless you set it; the attempt with `Tsit5()` gets a fifth of it. If a model is
 stiff only at other parameter values, name the solver as `alg` to avoid the failed attempts.
+For models with doses or other events write `AutoTsit5(Rodas5P(); dtfac = 1)`: without `dtfac = 1`,
+OrdinaryDiffEqCore before version 4.20 can return wrong states just before an event.
 
 Without `kwargs` in [`set_solver_config`](@ref) or `ode_kwargs` in `fit_model`, NoLimits solves
 with `abstol = 1e-8` and `reltol = 1e-6`, tighter than the OrdinaryDiffEq defaults

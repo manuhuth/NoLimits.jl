@@ -700,6 +700,8 @@ end
             (:(censored(Normal(a + η, sqrt(s)), 0.0, Inf)), :(Normal(a, σ)), (; y = :s, z = :σ), (; z = :σ), [:s, :σ]),
             (:(LogNormal(a + η, s)), :(Exponential(1 / σ)), (; y = :s, z = :σ), (; y = :s), [:s]),
             (:(Normal(a + η, s)), :(Normal(a, ω)), (; y = :s, z = :ω), (; y = :s), [:s]),
+            # hidden at the prior mean of η
+            (:(Normal(a, s * exp(η))), :(Normal(a, σ)), (; y = :s, z = :σ), (; z = :σ), [:s, :σ]),
         )
         ext = @eval @Model begin
             @covariates begin

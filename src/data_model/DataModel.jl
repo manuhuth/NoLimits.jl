@@ -449,6 +449,17 @@ function _warn_time_layout(df, config::DataModelConfig)
     return nothing
 end
 
+# NONMEM tables code further doses in ADDL and SS (with the interval II). No event is built
+# for them. Some tables fill SS with 99 (and II = 0) on ordinary rows.
+function _warn_dose_codes(model, df, evt_idx)
+    cols = Dict(uppercase(string(c)) => c for c in propertynames(df) if !_is_covariate_column(model, c))
+    coded(name, test) = haskey(cols, name) ?
+        [v isa Real && test(v) for v in _get_col(df, cols[name])[evt_idx]] : falses(length(evt_idx))
+    any(coded("ADDL", >(0)) .| (coded("SS", in((1, 2))) .& coded("II", >(0)))) || return nothing
+    @warn "The columns ADDL, SS and II are not supported and are ignored: each event row gives one dose, although some rows have ADDL > 0 or SS = 1. Write the additional doses as rows of their own (for a steady state, enough doses before the first observation)."
+    return nothing
+end
+
 function _group_row_indices(ids)
     out = Dict{Any, Vector{Int}}()
     for (i, id) in enumerate(ids)
@@ -562,6 +573,7 @@ function _validate_schema(model, df, config::DataModelConfig)
                 ]
                 isempty(dosing_only) ||
                     error("$(config.primary_id) $(join(sort(dosing_only), ", ")) has only event rows ($(config.evid_col) != 0). With a @DifferentialEquation each individual needs at least one $(config.evid_col) == 0 row.")
+                _warn_dose_codes(model, df, evt_idx)
             end
             # Without a DE block, EVID only excludes rows from the observations -- the
             # dose amounts have nowhere to go (#174).
@@ -655,7 +667,7 @@ function _check_constant_covariate_present(df, col::Symbol, id_groups, cov_name:
     data = _get_col(df, col)
     for (id, rows) in id_groups
         all(r -> ismissing(data[r]), rows) &&
-            error("Covariate $(cov_name) uses column $(col), but $(col) is missing on every row of $(primary_id) $(id). A constant covariate needs at least one non-missing value per individual.")
+            error("Covariate $(cov_name) uses column $(col), but $(col) is missing on every row of $(primary_id) $(id). A constant covariate needs at least one non-missing value per individual. Leave out these individuals or impute the value (see the section on missing values in the covariates documentation).")
     end
     return nothing
 end
@@ -1120,7 +1132,7 @@ function _validate_re_group_within_primary(model, df, config::DataModelConfig)
         bad = _check_constant_within_group(df, primary_id, [group_col])
         if !isempty(bad)
             details = join(["$(k) => [$(join(bad[k], "; "))]" for k in keys(bad)], ", ")
-            error("RandomEffect $(re) is grouped by $(group_col), which varies within primary_id $(primary_id). Offending ids: $(details). Time-varying random effects are not supported yet; ensure $(group_col) is constant within each $(primary_id) group or split the data.")
+            error("RandomEffect $(re) is grouped by $(group_col), which varies within primary_id $(primary_id). Offending ids: $(details). In an ODE model a random effect has one value per $(primary_id). For occasion effects use a vector with one entry per occasion (`MvNormal`, `column = :$(primary_id)`) and pick the entry in @DifferentialEquation with a `DynamicCovariate` that holds the occasion number. Do not give every occasion its own $(primary_id) unless the states are back at their start: what is left from the occasion before would be lost and bias the estimates.")
         end
     end
     return nothing
@@ -2170,7 +2182,8 @@ observation counts, and saveat-mode resolution.
   weights. Each individual contributes `w * log p(y_i | θ)` to the objective. The column
   must be constant within each individual, finite and nonnegative with at least one
   positive value, and equal within each batch of individuals that share a random-effect
-  level. Weights are not normalized. See [`get_weights`](@ref).
+  level. Weights are not normalized. They are sampling weights: with a weight that counts
+  identical individuals the sandwich standard errors are too large. See [`get_weights`](@ref).
 - `likelihood_weights::Union{Nothing, Symbol} = nothing`: column of per-individual
   conditional-likelihood weights `v_i`. The objective becomes
   `Σ_b w_b log ∫ Π_{i∈b} p(y_i | η, θ)^{v_i} p(η | θ) dη`: each individual's conditional

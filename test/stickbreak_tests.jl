@@ -381,6 +381,13 @@ end
         @test isapprox(sum(p2), 1.0; atol = 1.0e-12)
     end
 
+    @testset "last probability next to zero" begin
+        # 0.1 / (1 - 0.9) is above 1 in floating-point numbers
+        p = [0.9, 0.1, 1.0e-18]
+        @test stickbreak_forward(p)[2] == NoLimits.LOGIT_CLAMP
+        @test stickbreak_inverse(stickbreak_forward(p)) ≈ p atol = 1.0e-8
+    end
+
     @testset "RoundTrip k=3 uniform" begin
         p = [1 / 3, 1 / 3, 1 / 3]
         t = stickbreak_forward(p)

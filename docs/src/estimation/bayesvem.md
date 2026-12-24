@@ -165,7 +165,11 @@ get_uq_intervals(uq)
 The result is a [`UQResult`](@ref) as for MCMC draws. The diagnostics also hold `rounds` and
 `random_effect_draws`. The weights are accepted if the Pareto k-hat is below 0.7 (Vehtari et al.
 2024) and at least 30 % of the draws are effective. Otherwise a warning is given: do not use the
-result, use [MCMC](mcmc.md).
+result, use [MCMC](mcmc.md) with several chains started at the fit:
+`compute_uq(res; method = :mcmc_refit, mcmc_turing_kwargs = (; n_chains = 4))`. This does not
+report whether the chains agree. To see that, fit `MCMC` with
+`theta_0_untransformed = get_params(res; scale = :untransformed)` and compare the `rhat` values of
+`MCMCChains.summarystats(get_chain(...))`.
 
 - Only the fixed effects are corrected, not the random effects.
 - Parameters with `calculate_se = false` are part of the weights but are not reported.
@@ -178,6 +182,10 @@ result, use [MCMC](mcmc.md).
 - The approximation is Gaussian on the transformed scale. For skewed or multimodal posteriors, for
   example of weakly identified variance parameters, means and standard deviations can differ
   clearly from those of the posterior, and the standard deviations are usually too small.
+- When the outcome is not normal or the random effects enter nonlinearly, the standard deviations
+  of the random effects are estimated slightly too low. More individuals do not reduce this
+  error, but the posterior gets narrower, so with many individuals the error can exceed the
+  reported posterior standard deviation.
 - The bound is a lower bound of `log p(y)`, not an estimate of it. [Importance weighting](#Importance-Weighting)
   estimates it.
 - The slopes `G_i` and `c` cover at most 200 coordinates, smaller parameter blocks first. In

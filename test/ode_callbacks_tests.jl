@@ -126,6 +126,16 @@ using Distributions
         @test_logs (:warn, r"evid_col is not set") match_mode = :any DataModel(
             model, df_evt; primary_id = :ID, time_col = :t
         )
+        # Doses coded in ADDL or SS are not given, which is warned about; SS = 99 is no code.
+        for (c, v, warned) in ((:ADDL, 2, true), (:ss, 1, true), (:SS, 99, false))
+            df_c = copy(df_evt)
+            df_c.II = [0, 24, 0]
+            df_c[!, c] = [0, v, 0]
+            logs, _ = Test.collect_test_logs() do
+                @test _ll(df_c; use_events = true) == ll_evt
+            end
+            @test any(l -> occursin("ADDL, SS and II are not supported", l.message), logs) == warned
+        end
         # Non-numeric AMT/RATE on event rows (e.g. "." read as text) name the column.
         df_str = copy(df_evt)
         df_str.AMT = [".", "3", "."]

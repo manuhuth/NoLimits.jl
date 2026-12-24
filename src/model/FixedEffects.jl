@@ -97,30 +97,30 @@ get_flat_names(fe::FixedEffects) = fe.meta.flat_names
 """
     get_θ0_untransformed(fe::FixedEffects) -> ComponentArray
 
-Return the initial parameter vector on the natural (untransformed) scale.
+Return a copy of the initial parameter vector on the natural (untransformed) scale.
 """
-get_θ0_untransformed(fe::FixedEffects) = fe.values.θ0_untransformed
+get_θ0_untransformed(fe::FixedEffects) = copy(fe.values.θ0_untransformed)
 
 """
     get_θ0_transformed(fe::FixedEffects) -> ComponentArray
 
-Return the initial parameter vector on the transformed (optimization) scale.
+Return a copy of the initial parameter vector on the transformed (optimization) scale.
 """
-get_θ0_transformed(fe::FixedEffects) = fe.values.θ0_transformed
+get_θ0_transformed(fe::FixedEffects) = copy(fe.values.θ0_transformed)
 
 """
     get_bounds_untransformed(fe::FixedEffects) -> Tuple{ComponentArray, ComponentArray}
 
-Return `(lower, upper)` bounds on the natural scale.
+Return copies of the `(lower, upper)` bounds on the natural scale.
 """
-get_bounds_untransformed(fe::FixedEffects) = fe.bounds.untransformed
+get_bounds_untransformed(fe::FixedEffects) = map(copy, fe.bounds.untransformed)
 
 """
     get_bounds_transformed(fe::FixedEffects) -> Tuple{ComponentArray, ComponentArray}
 
-Return `(lower, upper)` bounds on the transformed scale.
+Return copies of the `(lower, upper)` bounds on the transformed scale.
 """
-get_bounds_transformed(fe::FixedEffects) = fe.bounds.transformed
+get_bounds_transformed(fe::FixedEffects) = map(copy, fe.bounds.transformed)
 
 """
     get_transform(fe::FixedEffects) -> ForwardTransform

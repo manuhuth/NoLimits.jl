@@ -9,7 +9,11 @@ using Lux
 using SciMLBase
 using OrdinaryDiffEq
 
+struct NoRandDist <: ContinuousUnivariateDistribution end
+
 @testset "simulate_data basic" begin
+    @test_throws "NoRandDist cannot be simulated" NoLimits._rand_outcome(MersenneTwister(1), NoRandDist())
+
     model = @Model begin
         @helpers begin
             softplus(u) = log1p(exp(u))

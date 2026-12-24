@@ -1286,7 +1286,7 @@ function _posterior_theta_draws(
                     overrides = consts
                 ) for (iter_idx, chain_idx) in draw_idxs
         ]
-    elseif get_result(res) isa VIResult
+    elseif get_result(res) isa VIResult || _is_bayesvem_fit(res)
         raw = sample_posterior(res; n_draws = max_draws, rng = rng, return_names = true)
         draws = raw.draws
         size(draws, 1) >= 1 || error("No VI posterior draws available.")

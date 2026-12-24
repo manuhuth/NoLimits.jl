@@ -39,9 +39,9 @@ res = fit_model(dm, SAEM(
 ```
 
 Constructor keywords:
-- `n_kern1::Int = 2`: prior-proposal steps per E-step call.
-- `n_kern2::Int = 2`: coordinate random-walk steps per E-step call.
-- `n_kern3::Int = 2`: block random-walk steps per E-step call, matching saemix default.
+- `n_kern1::Int = 2`: prior-proposal steps per sweep. An E-step runs `mcmc_steps` sweeps, by default one per 3 random-effect dimensions of the largest batch.
+- `n_kern2::Int = 2`: coordinate random-walk steps per sweep.
+- `n_kern3::Int = 2`: block random-walk steps per sweep, matching saemix default.
 - `proba_mcmc::Float64 = 0.4`: saemix acceptance-rate target.
 - `stepsize_rw::Float64 = 0.4`: initial gain of saemix's multiplicative adaptation of the proposal scales; `0` turns the adaptation off. saemix keeps one scale per random effect, adapted with a constant gain to the acceptance rate over all subjects. `SaemixMH` adapts the scales of every level separately, where a constant gain would bias the draws, so the gain decreases: it is `stepsize_rw * min(1, 20 / j)^0.7` at the `j`-th adaptation of a scale. The count continues across E-steps and starts anew when a chain is restarted (`warm_start = false`).
 - `rw_init::Float64 = 0.5`: saemix initial random-walk scale multiplier.

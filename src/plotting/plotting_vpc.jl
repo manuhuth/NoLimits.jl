@@ -274,7 +274,7 @@ function _simulate_obs(
                 hmm_prev_state = state
                 _float_if_real(_hmm_emission_rand(rng, dist, state))
             else
-                rand(rng, dist)
+                _rand_outcome(rng, dist)
             end
             # A multivariate draw is a vector; keep only the component this panel plots.
             vals[j] = marginal === nothing ? draw : draw[marginal]

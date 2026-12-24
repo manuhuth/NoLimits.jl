@@ -358,6 +358,17 @@ end
     )
     @test res isa FitResult
     @test NoLimits.get_chain(res) isa MCMCChains.Chains
+
+    # more derivatives per individual than fit into one ForwardDiff pass
+    ext = Base.get_extension(NoLimits, :NoLimitsTuringExt)
+    θ0, cache = NoLimits.get_θ0_untransformed(model.fixed.fixed), build_ll_cache(dm)
+    p = length(θ0)
+    at(x) = (ComponentArray(x[1:p], getaxes(θ0)), [ComponentArray(η = v) for v in x[(p + 1):end]])
+    lik = ext._MCMCLikelihood(cache, collect(1:p))
+    x = vcat(collect(θ0), 0.1, -0.2)
+    @test p > 16
+    @test ForwardDiff.gradient(x -> ext._mcmc_loglikelihood(lik, dm, at(x)..., EnsembleSerial()), x) ≈
+        ForwardDiff.gradient(x -> NoLimits.loglikelihood(dm, at(x)...; cache), x) rtol = 1.0e-10
 end
 
 @testset "MCMC RE with ODE model" begin

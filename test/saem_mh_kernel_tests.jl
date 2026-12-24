@@ -647,11 +647,29 @@ end
         j0 = ceil(Int, 1 / dg.gamma[stop])       # terminal phase as after the drift test (#530)
         @test dg.gamma[(stop + 1):end] == 1 ./ (j0:(j0 + 11))
         @test NoLimits.get_converged(res)
+        # the check that ended the fit, taken from the estimate without new draws
+        c = last(NoLimits.get_notes(res).score_checks)
+        @test c.iter == NoLimits.get_iterations(res) && c.draws == 0
         # the checks leave the fit alone until one ends it, and do not depend on `louis`
         full = fit(; louis = false, atol_theta = 0.0, rtol_theta = 0.0)
         @test NoLimits.get_iterations(full) == 200
         @test NoLimits.get_notes(full).diagnostics.θ_hist[1:stop] == dg.θ_hist[1:stop]
         @test NoLimits.get_params(fit(); scale = :untransformed) == NoLimits.get_params(res; scale = :untransformed)
+    end
+
+    # Mini-batches: the noise passes the drift test far from the maximum, so only the check counts
+    θ0.a, θ0.σ, θ0.ω = 2.5, 0.3, 1.5
+    for (m, variant, near) in ((50, :incremental, true), (2, :scaled, false))
+        res = fit_model(
+            dm, MiniBatch(SAEM(; progress = false); schedule = m, em_variant = variant);
+            rng = Xoshiro(4), theta_0_untransformed = θ0
+        )
+        x = NoLimits.get_params(res; scale = :transformed)
+        x = [x.a, x.σ, x.ω]
+        V = inv(FD.hessian(nll, x))
+        exact = maximum(abs.(V * FD.gradient(nll, x)) ./ sqrt.(diag(V)))
+        @test NoLimits.get_converged(res) == near == (exact < 1)
+        @test only(NoLimits.get_notes(res).score_checks).outcome === (near ? :ok_pass : :ok_fail)
     end
 end
 
