@@ -213,11 +213,15 @@ end
 
 # BFGS updates of `c.B` from consecutive recorded gradient evaluations of the last solve.
 # z and θt are related by θt = θ0 + s_pc .* z, so the pair maps to θt as (s_pc .* Δz,
-# Δg ./ s_pc). Pairs violating the curvature condition are skipped (B stays PD).
+# Δg ./ s_pc). Pairs violating the curvature condition are skipped (B stays PD), and so are the
+# last trial points of a long backtracking: over such short steps the gradients differ by rounding
+# and ODE solver noise, which made B so large that the next M-steps hardly moved.
 function _saem_mstep_curv_update!(c::_SAEMMStepCurvature, s_pc::AbstractVector)
     n = length(s_pc)
+    longest = maximum(k -> norm(c.zs[k + 1] .- c.zs[k]), 1:(length(c.zs) - 1); init = 0.0)
     for k in 1:(length(c.zs) - 1)
         sz = c.zs[k + 1] .- c.zs[k]
+        norm(sz) >= 1.0e-3 * longest || continue
         yz = c.gs[k + 1] .- c.gs[k]
         sy = dot(sz, yz)
         (isfinite(sy) && sy > 1.0e-10 * norm(sz) * norm(yz) && sy > 0) || continue

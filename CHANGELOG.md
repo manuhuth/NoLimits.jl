@@ -267,6 +267,10 @@
 
 ### Bug fixes
 
+- The numeric M-step of `SAEM` and `MCEM` could almost stop moving on models with a numerically
+  solved ODE. It carries an estimate of the curvature from one iteration to the next. The last, very
+  short steps of a long line search put solver noise into this estimate, which could make it many
+  orders of magnitude too large. These steps are now left out.
 - `Laplace` and `FOCEI` fits with `warm_starts = AcceptedWarmStarts(multistart_every = k)`
   could stop with a failed line search right after the multistart at an accepted iterate had
   replaced an empirical Bayes mode (#731). The mode with the higher log-joint can have the
