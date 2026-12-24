@@ -311,6 +311,17 @@ end
     @test res isa FitResult
     θ = NoLimits.get_params(res; scale = :untransformed)
 
+    # The data want μ near -2, so at the maximum μ sits at its bound 0, and ω is the spread about 0,
+    # not about the mean of the draws: ω² = mean(ȳ²) - σ²/2 with σ² the pooled variance.
+    rb = fit_model(
+        dm, NoLimits.SAEM(; maxiters = 150, t0 = 50, progress = false, louis = false); rng = Random.Xoshiro(1)
+    )
+    θb = NoLimits.get_params(rb; scale = :untransformed)
+    @test θb.μ < 0.02
+    @test θb.ω ≈ sqrt(1.95^2 - 0.175 / 6) rtol = 0.05
+    mcem = NoLimits._mcem_saem_opts(NoLimits.MCEM())
+    @test isempty(NoLimits._saem_resolve_closed_form_config(dm, mcem; label = "MCEM").re_mean_params)
+
     # A mean fixed by `constants` is known: one frozen step from re_0 gives ω as the root
     # mean square of η about it, not about the draws' own mean.
     E = [-1.9, -2.0, -2.1]

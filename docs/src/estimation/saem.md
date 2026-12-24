@@ -507,7 +507,7 @@ SAEM warns when the shrinkage of a scalar random effect at these modes is above 
 
 ### Bound Inputs
 
-`lb`, `ub` are optional transformed-scale bounds for the numerical M-step over the free fixed effects. They do not apply to closed-form updates: those are clamped to each fixed effect's own declared natural-scale bounds (`lower`/`upper` in `@fixedEffects`), and scalar variance/scale targets additionally respect the `auto_var_lb`/`var_lb_value` floor. A warning is emitted when a finite `lb`/`ub` entry targets such a parameter; use `builtin_stats = :none` to enforce it.
+`lb`, `ub` are optional transformed-scale bounds for the numerical M-step over the free fixed effects. They do not apply to closed-form updates: those are clamped to each fixed effect's own declared natural-scale bounds (`lower`/`upper` in `@fixedEffects`), and scalar variance/scale targets additionally respect the `auto_var_lb`/`var_lb_value` floor. The mean of a random effect with a declared bound is the exception: the numerical M-step updates it within its bounds, and the closed-form update takes the covariance about it. A warning is emitted when a finite `lb`/`ub` entry targets such a parameter; use `builtin_stats = :none` to enforce it.
 
 ### RE Annealing Inputs
 

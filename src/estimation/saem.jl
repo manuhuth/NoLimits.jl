@@ -3488,8 +3488,7 @@ function _saem_location_init(dm::DataModel, batch_infos, family::NamedTuple, fre
     n_in(ex, s) = _cs_count_sym(ex, s)
     unbounded(s) = all(isinf, getproperty(lower, s)) && all(isinf, getproperty(upper, s)) &&
         !_em_user_bound_finite(lb, s) && !_em_user_bound_finite(ub, s)
-    # A bounded mean is clamped by its closed-form update. This is not the maximizer when it shares
-    # a covariance with other means, and the step would then change their estimates.
+    # A mean with bounds is left to its own numeric update, which keeps it within them.
     function movable(re)
         getfield(family, re) in (:normal, :lognormal, :mvnormal, :mvlognormal) && !(re in skip) || return false
         args = getproperty(exprs, re).args
@@ -6253,6 +6252,16 @@ function _saem_resolve_closed_form_config(
         re_mean_params = NamedTuple(mean_pairs)
         re_mean_offsets = NamedTuple(offset_pairs)
         re_cov_params = NamedTuple([k => v for (k, v) in Base.pairs(re_cov_params) if !(k in drop_cov)])
+    end
+    # A mean held at a declared bound is not the mean of the draws: the spread is then taken about
+    # the bound, and with a full covariance the other means shift. So a mean with declared bounds
+    # stays numeric, and the covariance is centered on the model's mean.
+    lower, upper = get_bounds_transformed(get_fixed(get_model(dm)))
+    bounded(s) = any(isfinite, getproperty(lower, s)) || any(isfinite, getproperty(upper, s))
+    for (re, target) in Base.pairs(re_mean_params)
+        any(bounded, _saem_collect_target_symbols!(Symbol[], target)) || continue
+        re_mean_params = Base.structdiff(re_mean_params, NamedTuple{(re,)}((nothing,)))
+        re_mean_offsets = merge(re_mean_offsets, NamedTuple{(re,)}((true,)))
     end
     resid_var_param = _saem_drop_prop_targets(
         dm, resid_var_param, re_cov_params, re_mean_params, hmm_emission_params, constants

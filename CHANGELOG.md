@@ -276,6 +276,12 @@
   solved ODE. It carries an estimate of the curvature from one iteration to the next. The last, very
   short steps of a long line search put solver noise into this estimate, which could make it many
   orders of magnitude too large. These steps are now left out.
+- `SAEM` and `MCEM` (also `SAEMMAP` and `MCEMMAP`) gave wrong estimates, without a warning, when
+  the mean of a random effect reached its declared bound. The closed-form update moved the mean to
+  the bound but took the covariance about the mean of the draws, so the SD was too small, and with
+  a full covariance the other means were wrong too. A random-effect mean with a declared `lower`
+  or `upper` is now updated by the numeric M-step, and the covariance is taken about it. Fits with
+  such bounds change and can take longer, also when the bound is not reached.
 - `Laplace` and `FOCEI` fits with `warm_starts = AcceptedWarmStarts(multistart_every = k)`
   could stop with a failed line search right after the multistart at an accepted iterate had
   replaced an empirical Bayes mode (#731). The mode with the higher log-joint can have the
