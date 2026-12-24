@@ -145,8 +145,8 @@ effects: no inner mode finding or Hessian per objective evaluation, unlike Lapla
   half-line random effect such as `Exponential` or `truncated(Normal(μ, ω), 0, Inf)` needs
   more than 21 nodes). With 2-3 random effects per batch, the full rule is compared after the fit
   with the fewer nodes of the refinement or, if there are none or they differ by more than 0.5,
-  with the next finer rule (11² / 9³ nodes), with a warning above 0.5. Both values and node
-  counts are in `get_notes(res).rule_check`. This rule check also runs without refinement for the
+  with the next finer rule (11² / 9³ nodes), with a warning and `converged = false` above 0.5. Both
+  values and node counts are in `get_notes(res).rule_check`. This rule check also runs without refinement for the
   reported objective (`n_is > 0`). At every θ the rule of each
   batch is centered at the mode of its integrand and scaled by the curvature there (Newton
   from the fitted q's mean; q where the curvature is not negative definite), and the
@@ -2178,6 +2178,14 @@ function _fit_model(
         push!(reasons, "the joint fit's ELBO is not finite or exceeds the marginal likelihood (#664)")
         @warn "VEM: the joint fit ended at an objective (-ELBO) of $(obj_elbo)" * (nll_ref === nothing ? "" : ", against a marginal objective of $(nll_ref) at the same fixed effects") * ". The ELBO is a lower bound of the log marginal likelihood and must be finite, so the joint fit is not valid and the fit is marked as not converged. Try other start values or a different optimizer."
     end
+    # A coarse rule can have an optimum far from that of the marginal likelihood (starts off by a
+    # factor of 5: converged fits 590 to 2600 above the best -2LL).
+    rule_ok = isempty(rule_check) ||
+        !(abs(rule_check.loglikelihood_finer - rule_check.loglikelihood) > _GHQ_RULE_CHECK_TOL)
+    if !rule_ok
+        converged = false
+        push!(reasons, "the quadrature rule is not accurate at the estimate")
+    end
     # post-fit check on the stage that produced θ̂
     grad_of(fg) = z -> (G = zeros(length(z)); fg(G, z); G)
     converged = if refined
@@ -2194,7 +2202,7 @@ function _fit_model(
             g = grad_of((G, z) -> fgr!(nothing, G, z)), z = xθ_hat,
             lb = rbounds ? lb : nothing, ub = rbounds ? ub : nothing,
             # a stalled finish is no failure by itself; a non-finite or invalid fit stays one
-            stalled = refine_stalled && isfinite(objective) && elbo_ok,
+            stalled = refine_stalled && isfinite(objective) && elbo_ok && rule_ok,
         )
         # 2p values or more: the fewer nodes suffice when they find no decrease. Their optimum
         # is not exactly the estimate, so a decrease has to show with all nodes.

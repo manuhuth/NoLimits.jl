@@ -2107,7 +2107,7 @@ function _fit_model(
                 cache_cf, rng; re_mean_offsets = _cf_cfg.re_mean_offsets, draw_weights = draw_weights
             )
             updates = _saem_builtin_updates_from_smoothed_stats(
-                dm, θ_cf, stats_cf, cf_resid, cf_hmm, cf_cov, cf_mean
+                dm, θ_cf, stats_cf, cf_resid, cf_hmm, cf_cov, cf_mean; constants = constants
             )
             # User-supplied constants always win over the closed-form updates.
             for k in keys(constants)

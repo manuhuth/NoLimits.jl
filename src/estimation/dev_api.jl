@@ -2290,7 +2290,7 @@ function saem_closed_form_mstep(
     θ_re = symmetrize_psd_parameters(θ, get_fixed(get_model(dm)))
     updates = _saem_builtin_updates_from_smoothed_stats(
         dm, θ_re, new_state, cfg.resid_var_param, cfg.hmm_emission_params,
-        cfg.re_cov_params, cfg.re_mean_params
+        cfg.re_cov_params, cfg.re_mean_params; constants = constants
     )
     for k in keys(constants)
         haskey(updates, k) &&

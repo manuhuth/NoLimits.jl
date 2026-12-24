@@ -197,8 +197,9 @@ With `DataModel(...; likelihood_weights = :v)` each individual's conditional log
   ``\eta = a + \exp(z)`` gives the integrand an exponential tail in ``z``. For batches with two or
   three random effects, the full rule is compared at the estimate with the fewer nodes of the
   refinement or, if there are none or they differ by more than 0.5, with the next finer rule
-  (11² or 9³ nodes), with a warning when these two differ by more than 0.5. The values and node
-  counts of the last comparison are in `get_notes(res).rule_check`.
+  (11² or 9³ nodes). When these two differ by more than 0.5, the fit warns and reports
+  `converged = false`. The values and node counts of the last comparison are in
+  `get_notes(res).rule_check`.
   `n_is = 0` reports the negative ELBO instead.
   `get_result(res).notes.elbo` is the ELBO of the joint fit (its fixed effects and fitted
   q, also after a refinement). With Monte Carlo draws it is the sample average over the

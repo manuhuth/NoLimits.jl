@@ -1693,3 +1693,33 @@ if get(ENV, "NOLIMITS_TEST_ENZYME", "false") == "true" && VERSION >= v"1.12.5" &
         end
     end
 end
+
+@testset "VEM: a failed check of the quadrature rule is not a converged fit" begin
+    model = @Model begin
+        @fixedEffects begin
+            a = RealNumber(0.5)
+            σ = RealNumber(0.3, scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @randomEffects begin
+            η = RandomEffect(MvNormal([0.0, 0.0], [4.0 0.0; 0.0 4.0]); column = :ID)
+        end
+        @formulas begin
+            y ~ Normal(a + sin(3 * η[1]) * exp(η[2]) + t * η[1], σ)      # far from normal in η
+        end
+    end
+    rng = Xoshiro(2)
+    η = 2 .* randn(rng, 16, 2)
+    df = DataFrame(ID = repeat(1:16; inner = 3), t = repeat(0.0:2.0, 16))
+    df.y = [0.5 + sin(3 * η[i, 1]) * exp(η[i, 2]) + t * η[i, 1] for (i, t) in zip(df.ID, df.t)] .+ 0.3 .* randn(rng, 48)
+    dm = DataModel(model, df; primary_id = :ID, time_col = :t)
+    res = @test_logs (:warn, r"rule is not accurate") match_mode = :any fit_model(
+        dm, NoLimits.VEM(); constants = (; σ = 0.3), rng = Xoshiro(1), serialization = _SER
+    )
+    rc = NoLimits.get_notes(res).rule_check
+    @test abs(rc.loglikelihood_finer - rc.loglikelihood) > 0.5
+    @test !NoLimits.get_converged(res)
+    @test NoLimits.get_notes(res).not_converged == ["the quadrature rule is not accurate at the estimate"]
+end

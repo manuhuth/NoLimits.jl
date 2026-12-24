@@ -1267,3 +1267,28 @@ end
     @test :μ ∈ num
     @test :μ ∉ cf
 end
+
+@testset "no closed-form LogNormal mean when the sd differs between rows" begin
+    model = @Model begin
+        @fixedEffects begin
+            m = RealNumber(0.0)
+            σ = RealNumber(0.5, scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+            w = Covariate()
+        end
+        @randomEffects begin
+            η = RandomEffect(Normal(0.0, 1.0); column = :ID)
+        end
+        @formulas begin
+            y ~ Normal(η, σ)
+            z ~ LogNormal(m, w)
+        end
+    end
+    df = DataFrame(ID = [1, 1, 2, 2], t = [0.0, 1.0, 0.0, 1.0], w = [0.1, 2.0, 0.1, 2.0], y = [0.1, 0.2, -0.1, 0.0], z = [1.0, 2.0, 1.5, 0.5])
+    dm = DataModel(model, df; primary_id = :ID, time_col = :t)
+    cfg = NoLimits._saem_resolve_closed_form_config(dm, NoLimits.SAEM().saem)
+    @test !occursin(":m", string(cfg.resid_var_param))   # rows with different sds need a weighted mean
+    @test occursin("σ", string(cfg.resid_var_param))
+end

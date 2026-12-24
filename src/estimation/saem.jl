@@ -1999,6 +1999,8 @@ function _saem_parse_outcome_builtin_target(dist_expr, fixed_set::Set{Symbol})
         σarg = dist_expr.args[3]
         μ_target = (μarg isa Symbol && μarg in fixed_set) ? μarg : nothing
         σ_target = (σarg isa Symbol && σarg in fixed_set) ? σarg : nothing
+        # the μ update averages the logs unweighted: only with one sd for all rows
+        _saem_expr_group_invariant(σarg, fixed_set) || (μ_target = nothing)
 
         # For closed-form LogNormal updates, if only σ is free we require μ to be scalar or a fixed symbol.
         if μ_target === nothing && σ_target !== nothing
@@ -2775,6 +2777,20 @@ _em_user_bound_finite(b::Number, ::Symbol) = isfinite(b)
 function _em_user_bound_finite(b, a::Symbol)
     has = b isa NamedTuple ? haskey(b, a) : hasproperty(b, a)
     return has && any(isfinite, getproperty(b, a))
+end
+
+# Whether a declared bound can hold a parameter of the target.
+function _saem_target_is_bounded(dm::DataModel, target)
+    lo, hi = get_bounds_untransformed(get_fixed(get_model(dm)))
+    return any(s -> _em_user_bound_finite(lo, s) || _em_user_bound_finite(hi, s), _saem_collect_target_symbols!(Symbol[], target))
+end
+
+# A bound on one component of a vector mean moves the others, unless the covariance is diagonal.
+function _saem_mean_partly_bounded(dm::DataModel, target, cov)
+    θ0 = get_θ0_untransformed(get_fixed(get_model(dm)))
+    sum(s -> length(getproperty(θ0, s)), _saem_collect_target_symbols!(Symbol[], target)) > 1 || return false
+    diagonal = cov isa Tuple || (cov isa Symbol && !(getproperty(θ0, cov) isa AbstractMatrix))
+    return !diagonal && _saem_target_is_bounded(dm, target)
 end
 
 # Fixed effects updated by the built-in closed-form M-step.
@@ -4302,7 +4318,7 @@ function _saem_shape_like(cur, v)
     return vec(v)
 end
 
-function _saem_hmm_bw_updates!(updates, θ, st, col)
+function _saem_hmm_bw_updates!(updates, θ, st, col, keep = (name, v) -> v)
     ϵ = eps(Float64)
     if st.family === :transition
         P = getproperty(θ, st.target)
@@ -4346,6 +4362,7 @@ function _saem_hmm_bw_updates!(updates, θ, st, col)
     μ_sym, σ_sym = st.target isa Tuple ? st.target : (st.target, nothing)
     push!(updates, μ_sym => _saem_shape_like(getproperty(θ, μ_sym), m))
     σ_sym === nothing && return updates
+    m = vec(collect(keep(μ_sym, _saem_shape_like(getproperty(θ, μ_sym), m))))
     # Σ_t γ (y - μ_k)² per state, from the first and second weighted moments.
     ss = max.(vec(st.sum_wyy) .- 2 .* m .* vec(st.sum_wy) .+ m .^ 2 .* vec(st.sum_w), 0.0)
     σ_cur = getproperty(θ, σ_sym)
@@ -5079,7 +5096,8 @@ function _saem_outcome_update_from_stat!(
         θ::ComponentArray,
         target,
         stat,
-        col::Symbol
+        col::Symbol,
+        keep = (name, v) -> v
     )
     n = stat.n
     n > 0 || return nothing
@@ -5102,7 +5120,7 @@ function _saem_outcome_update_from_stat!(
         end
         if σ_target !== nothing
             use_free_μ = μ_target !== nothing && _saem_target_hits_param(θ, μ_target)
-            var_log = use_free_μ ? max(stat.s2 / T(n) - μ_hat * μ_hat, zero(T)) :
+            var_log = use_free_μ ? max(stat.s2 / T(n) - μ_hat * μ_hat, zero(T)) + (μ_hat - only(keep(μ_target, μ_hat)))^2 :
                 max(stat.ss / T(n), zero(T))
             σ_hat = sqrt(var_log)
             _saem_push_param_updates!(
@@ -5180,10 +5198,16 @@ function _saem_builtin_updates_from_smoothed_stats(
         resid_var_param,
         hmm_emission_params::NamedTuple,
         re_cov_params::NamedTuple,
-        re_mean_params::NamedTuple
+        re_mean_params::NamedTuple;
+        constants::NamedTuple = NamedTuple()
     )
     stats === nothing && return NamedTuple()
     updates = Pair{Symbol, Any}[]
+    # The value a mean ends at: its constant, or its update clamped to the declared bounds. The
+    # spread is the second moment about that value, not about the free maximizer.
+    fe = get_fixed(get_model(dm))
+    keep(name, v) = haskey(constants, name) ? getproperty(θ, name) :
+        only(values(_saem_clamp_constants_to_bounds(NamedTuple{(name,)}((v,)), fe)))
 
     if !isempty(keys(stats.outcome))
         if resid_var_param isa Symbol
@@ -5201,7 +5225,7 @@ function _saem_builtin_updates_from_smoothed_stats(
                 end
             end
             if !mixed && agg !== nothing
-                _saem_outcome_update_from_stat!(updates, θ, resid_var_param, agg, :all)
+                _saem_outcome_update_from_stat!(updates, θ, resid_var_param, agg, :all, keep)
             end
         elseif resid_var_param isa NamedTuple
             # columns with the same target are pooled; families that cannot be stay numeric
@@ -5212,7 +5236,7 @@ function _saem_builtin_updates_from_smoothed_stats(
                 count(t -> !isdisjoint(syms_of(t), syms_of(target)), targets) == 1 || continue
                 same = filter(c -> resid_var_param[c] == target, cols)
                 st = reduce((a, b) -> a === nothing ? a : _saem_merge_outcome_stats(a, b), (stats.outcome[c] for c in same))
-                st === nothing || _saem_outcome_update_from_stat!(updates, θ, target, st, first(same))
+                st === nothing || _saem_outcome_update_from_stat!(updates, θ, target, st, first(same), keep)
             end
         end
     end
@@ -5222,7 +5246,7 @@ function _saem_builtin_updates_from_smoothed_stats(
             haskey(stats.hmm, col) || continue
             st = getfield(stats.hmm, col)
             if st.family in (:poisson, :normal, :transition, :generator)
-                _saem_hmm_bw_updates!(updates, θ, st, col)
+                _saem_hmm_bw_updates!(updates, θ, st, col, keep)
                 continue
             end
             if st.family === :lograte
@@ -5290,6 +5314,14 @@ function _saem_builtin_updates_from_smoothed_stats(
         # mean the moments are already central, so there is nothing to subtract.
         Σ_hat = (hasproperty(st, :known_mean) && st.known_mean) ? S2_hat :
             S2_hat .- μ_hat * μ_hat'
+        if haskey(re_mean_params, re)
+            ups = Pair{Symbol, Any}[]
+            _saem_push_param_updates!(
+                ups, θ, getfield(re_mean_params, re), μ_hat; context = "re_mean_params.$(re)"
+            )
+            kept = reduce(vcat, [vec(collect(keep(k, v))) for (k, v) in ups]; init = similar(μ_hat, 0))
+            length(kept) == length(μ_hat) && (Σ_hat = Σ_hat .+ (μ_hat .- kept) * (μ_hat .- kept)')
+        end
         if any(!isfinite, Σ_hat)
             @warn "SAEM closed-form: non-finite covariance estimate for RE :$re; skipping update."
             continue
@@ -6004,7 +6036,8 @@ function _saem_resolve_closed_form_config(
             (haskey(re_mean_params, re) || haskey(re_mean_offsets, re)) && continue
             m = _saem_parse_re_gaussian_mapping(getproperty(dists, re), Set(fixed_names))
             (m === nothing || m.family === :exponential) && continue
-            free_common = m.mean !== nothing && !m.mean_offset && !_saem_target_is_shared(m.mean, union(shared, keys(constants)))
+            free_common = m.mean !== nothing && !m.mean_offset && !_saem_target_is_bounded(dm, m.mean) &&
+                !_saem_target_is_shared(m.mean, union(shared, keys(constants)))
             free_common || (re_mean_offsets = merge(re_mean_offsets, NamedTuple{(re,)}((true,))))
         end
     end
@@ -6028,9 +6061,9 @@ function _saem_resolve_closed_form_config(
         )
     end
     # A mean fixed by `constants` is known: center the covariance on it, not on the draws.
-    # If only part of a vector mean is fixed, the free part depends on Ω, so the RE's mean
-    # and covariance both move to the numeric M-step.
-    if !isempty(keys(constants)) && !isempty(keys(re_mean_params))
+    # If only part of a vector mean is fixed, or can be held by a declared bound, the free part
+    # depends on Ω, so the RE's mean and covariance both move to the numeric M-step.
+    if !isempty(keys(re_mean_params))
         consts = Set(keys(constants))
         family_map = _saem_re_family_map(dm)
         mean_pairs = Pair{Symbol, Any}[]
@@ -6038,7 +6071,7 @@ function _saem_resolve_closed_form_config(
         drop_cov = Symbol[]
         for (re, target) in Base.pairs(re_mean_params)
             syms = _saem_collect_target_symbols!(Symbol[], target)
-            if !any(in(consts), syms)
+            if !any(in(consts), syms) && !_saem_mean_partly_bounded(dm, target, get(re_cov_params, re, nothing))
                 push!(mean_pairs, re => target)
             elseif all(in(consts), syms) && hasproperty(family_map, re) &&
                     getproperty(family_map, re) in
@@ -6683,7 +6716,7 @@ function _fit_model(
                 updates = _saem_builtin_updates_from_smoothed_stats(
                     dm, ComponentArray(θu_curr, getaxes(θu_curr)),
                     builtin_stats_state, resid_var_param, hmm_emission_params,
-                    re_cov_params, re_mean_params
+                    re_cov_params, re_mean_params; constants = constants
                 )
                 # User-supplied constants always win over builtin closed-form updates.
                 for k in keys(constants)
@@ -7084,6 +7117,14 @@ function _fit_model(
             θt_full = transform(θu_new)
             if user_lb !== nothing || user_ub !== nothing
                 θt_full = clamp.(θt_full, fit_bounds.lb, fit_bounds.ub)
+                θu_new = inv_transform(θt_full)
+            end
+            if prior_term !== nothing   # the step knows the declared bounds only, not the prior support
+                ax = getaxes(_ca_subset(θt_full, prior_names))
+                plo, phi = map(v -> ComponentArray(v, ax), _prior_support_bounds_t(fe, prior_names))
+                for name in prior_names   # just inside: exp(log(edge)) can overshoot the edge
+                    setproperty!(θt_full, name, clamp.(getproperty(θt_full, name), getproperty(plo, name) .+ 1.0e-12, getproperty(phi, name) .- 1.0e-12))
+                end
                 θu_new = inv_transform(θt_full)
             end
             for name in base_free_names
