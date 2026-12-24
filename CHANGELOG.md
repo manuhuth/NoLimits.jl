@@ -442,6 +442,13 @@
   the parameter. The mean and spread of a random effect were off when mini-batches differ in their
   number of levels or their weights: in a test with weights 5 and 1, the mean was 0.46 instead of
   0.59. Sums and counts are now both averaged.
+- `SAEM` and `MCEM` (also `SAEMMAP` and `MCEMMAP`) now respect the eigenvalue bounds of a
+  `RealLiePSDMatrix`. The closed-form covariance update ignored them, and in `SAEM` the
+  scale step and the variance floor of the annealing phase could move the matrix out of its
+  bounds even with `builtin_stats = :none`. With one eigenvalue interval per block the
+  closed-form update now clips the eigenvalues, which is the constrained maximizer; with
+  pinned eigenvalues or different bounds within a block the matrix is updated numerically.
+  Fits without eigenvalue bounds, blocks or pins are unchanged.
 
 ## v0.4.0
 

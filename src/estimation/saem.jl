@@ -1301,7 +1301,7 @@ _saem_sa_anneal_idx(v) = eachindex(v)
 function _saem_apply_sa_anneal_clamp(
         θu::ComponentArray, active::NamedTuple,
         initial::NamedTuple, iter::Int, anneal_iters::Int,
-        alpha::Float64, schedule::Symbol
+        alpha::Float64, schedule::Symbol, fe::Union{Nothing, FixedEffects} = nothing
     )
     isempty(keys(active)) && return θu
     iter > anneal_iters && return θu
@@ -1348,6 +1348,9 @@ function _saem_apply_sa_anneal_clamp(
                 )
                 Float64(curr_v[i]) < floor_v && (curr_v[i] = floor_v)
             end
+            # raising a variance can lift an eigenvalue above its bound; the bound wins
+            fe === nothing || !(curr_v isa AbstractMatrix) ||
+                setproperty!(new_θu, sym, _em_project_lie(fe, sym, curr_v))
         end
     end
     return new_θu
@@ -3404,6 +3407,15 @@ function _saem_scale!(
         c = _saem_scale_rescue(sc, k, θu, dm, dm_s, batch_infos, b_chains, builder, θ_re, const_cache, ll_cache, serialization)
         c > 1 && (u[k] = log(c))
     end
+    # A covariance move that breaks an eigenvalue bound or pin is skipped: clipping it afterwards
+    # would leave the draws on another scale than the covariance.
+    θn = _saem_scale_theta(sc.terms, θu, u)
+    for t in sc.terms
+        t.entry == -1 || continue
+        Ω = getproperty(θn, t.target)
+        P = _em_project_lie(get_fixed(get_model(dm)), t.target, Ω)
+        P === Ω || isapprox(P, Ω; rtol = 1.0e-8) || (u[t.u] .= 0.0)
+    end
     a = exp.(u)
     for (bi, w) in enumerate(sc.work)
         _saem_map_b!(
@@ -5286,6 +5298,27 @@ function _saem_clamp_constants_to_bounds(constants::NamedTuple, fe::FixedEffects
     return NamedTuple(pairs)
 end
 
+# A covariance with the block zeros, pinned eigenvalues and eigenvalue bounds of its
+# `RealLiePSDMatrix` enforced. Without pins and with one eigenvalue interval per block this
+# clips the eigenvalues of each block, which is the constrained maximizer of the M-step.
+function _em_project_lie(fe::FixedEffects, name::Symbol, Ω::AbstractMatrix)
+    spec = get(_spec_map(fe), name, nothing)
+    (spec === nothing || spec.kind !== :lie) && return Ω
+    lb, ub = (getproperty(b, name) for b in get_bounds_transformed(fe))
+    layout = spec.lie
+    layout === nothing && !any(isfinite, lb) && !any(isfinite, ub) && return Ω
+    t = clamp.(layout === nothing ? liepsd_forward(Ω) : _liepsd_forward_layout(Ω, layout), lb, ub)
+    return layout === nothing ? liepsd_inverse(t) : _liepsd_inverse_layout(t, layout)
+end
+
+# Whether clipping gives the closed-form M-step of this covariance (see `_em_project_lie`).
+function _em_lie_closed_form(fe::FixedEffects, target)
+    p = target isa Symbol && hasproperty(get_params(fe), target) ? getproperty(get_params(fe), target) : nothing
+    p isa RealLiePSDMatrix || return true
+    one_interval(b) = allequal(p.eigenvalue_lower[b]) && allequal(p.eigenvalue_upper[b])
+    return isempty(p.fixed_eigenvalues) && all(k -> one_interval(p.blocks .== k), p.blocks)
+end
+
 function _saem_builtin_updates_from_smoothed_stats(
         dm::DataModel,
         θ::ComponentArray,
@@ -5451,7 +5484,7 @@ function _saem_builtin_updates_from_smoothed_stats(
                             one(real(eltype(Ω_hat)))
                         jitter = max(sqrt(eps(real(eltype(Ω_hat)))), 1.0e-8 * scale)
                         Ω_hat = Ω_hat + jitter * I
-                        push!(updates, cov_target => Ω_hat)
+                        push!(updates, cov_target => _em_project_lie(get_fixed(get_model(dm)), cov_target, Ω_hat))
                     elseif θ_cov isa AbstractVector
                         push!(updates, cov_target => cov_diag)
                     else
@@ -6144,6 +6177,8 @@ function _saem_resolve_closed_form_config(
             free_common || (re_mean_offsets = merge(re_mean_offsets, NamedTuple{(re,)}((true,))))
         end
     end
+    # Pinned eigenvalues and different eigenvalue bounds within a block have no closed form.
+    re_cov_params = NamedTuple(re => t for (re, t) in Base.pairs(re_cov_params) if _em_lie_closed_form(get_fixed(get_model(dm)), t))
     # A closed-form update ignores the penalty, so penalized names stay numeric (#421). An RE
     # loses both its mean and covariance update: the covariance is centered on the mean.
     # SAEMMAP/MCEMMAP treat the names with a prior the same way.
@@ -6928,7 +6963,7 @@ function _fit_model(
                 θ_const_u_work = _saem_apply_sa_anneal_clamp(
                     θ_const_u_work,
                     sa_anneal_targets_eff, sa_anneal_initial_vals, iter, sa_anneal_iters_eff,
-                    method.saem.sa_anneal_alpha, method.saem.sa_anneal_schedule
+                    method.saem.sa_anneal_alpha, method.saem.sa_anneal_schedule, fe
                 )
             end
             θ_const_t_iter = transform(θ_const_u_work)
@@ -7051,7 +7086,7 @@ function _fit_model(
                                 θ_const_u_work,
                                 sa_anneal_targets_eff, sa_anneal_initial_vals, iter,
                                 sa_anneal_iters_eff, method.saem.sa_anneal_alpha,
-                                method.saem.sa_anneal_schedule
+                                method.saem.sa_anneal_schedule, fe
                             )
                         end
                         θ_const_t_iter = transform(θ_const_u_work)
@@ -7241,7 +7276,7 @@ function _fit_model(
             θu_new_clamped = _saem_apply_sa_anneal_clamp(
                 θu_new, sa_anneal_targets_eff, sa_anneal_initial_vals,
                 iter, sa_anneal_iters_eff, method.saem.sa_anneal_alpha,
-                method.saem.sa_anneal_schedule
+                method.saem.sa_anneal_schedule, fe
             )
             if θu_new_clamped !== θu_new
                 θu_new = θu_new_clamped

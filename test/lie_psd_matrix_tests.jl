@@ -756,3 +756,83 @@ end
     Σbar = sum(NoLimits._liepsd_inverse_layout(z[i, :], spec_Ω.lie) for i in (w0 + 1):20) ./ (20 - w0)
     @test isapprox(Matrix(θc.Ω), Σbar; atol = 1.0e-12)
 end
+
+@testset "RealLiePSDMatrix bounds in the SAEM and MCEM M-steps" begin
+    using DataFrames
+
+    function clip(S, lo, up)
+        F = eigen(Symmetric(S))
+        return F.vectors * Diagonal(clamp.(F.values, lo, up)) * F.vectors'
+    end
+    S = [2.0 0.9 0.3; 0.9 0.5 0.1; 0.3 0.1 0.1]
+    # one interval for the whole matrix, then one per block: eigenvalues are clipped per block
+    fe = @fixedEffects begin
+        Ω = RealLiePSDMatrix(Matrix(0.5I, 3, 3); eigenvalue_lower = 0.2, eigenvalue_upper = 1.0)
+        B = RealLiePSDMatrix(
+            Matrix(0.5I, 3, 3); blocks = [1, 1, 2],
+            eigenvalue_lower = [0.1, 0.1, 0.3], eigenvalue_upper = [1.0, 1.0, Inf]
+        )
+        D = RealLiePSDMatrix(Matrix(0.5I, 3, 3); eigenvalue_upper = [1.0, 2.0, 1.0])
+        P = RealLiePSDMatrix(Matrix(0.5I, 3, 3); fix_eigenvalues = [1])
+        F = RealLiePSDMatrix(Matrix(0.5I, 3, 3))
+    end
+    @test NoLimits._em_project_lie(fe, :Ω, S) ≈ clip(S, 0.2, 1.0) rtol = 1.0e-10
+    B = NoLimits._em_project_lie(fe, :B, S)
+    @test B[1:2, 1:2] ≈ clip(S[1:2, 1:2], 0.1, 1.0) rtol = 1.0e-10
+    @test B[3, 3] ≈ 0.3 && iszero(B[1:2, 3])
+    @test NoLimits._em_project_lie(fe, :F, S) === S
+    # no closed form with different bounds inside a block or a pinned eigenvalue
+    @test [NoLimits._em_lie_closed_form(fe, t) for t in (:Ω, :B, :D, :P, :F)] ==
+        [true, true, false, false, true]
+
+    # the variance floor of the annealing phase does not lift an eigenvalue above its bound
+    θ = ComponentArray(; Ω = [0.505 0.495; 0.495 0.505])
+    fe2 = @fixedEffects begin
+        Ω = RealLiePSDMatrix(Matrix(0.95I, 2, 2); eigenvalue_upper = 1.0)
+    end
+    floored = NoLimits._saem_apply_sa_anneal_clamp(
+        θ, (; Ω = 0.95), (; Ω = Matrix(0.95I, 2, 2)), 1, 10, 0.95, :exponential, fe2
+    )
+    @test maximum(eigvals(Symmetric(Matrix(floored.Ω)))) <= 1.0 + 1.0e-10
+
+    model = @Model begin
+        @fixedEffects begin
+            a = RealNumber(1.0)
+            b = RealNumber(0.5)
+            σ = RealNumber(0.3, scale = :log)
+            Ω = RealLiePSDMatrix([0.3 0.0; 0.0 0.3]; eigenvalue_upper = 0.6)
+        end
+        @randomEffects begin
+            η = RandomEffect(MvNormal(zeros(2), Ω); column = :ID)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @formulas begin
+            y ~ Normal(a + η[1] + (b + η[2]) * t, σ)
+        end
+    end
+    # variances 1 and correlation 0.8: the unconstrained estimate has an eigenvalue near 1.4
+    rng = Xoshiro(1)
+    C = cholesky([1.0 0.8; 0.8 1.0]).L
+    df = DataFrame(ID = Int[], t = Float64[], y = Float64[])
+    for i in 1:60
+        e = C * randn(rng, 2)
+        for t in 0:0.5:3
+            push!(df, (i, t, 1 + e[1] + (0.5 + e[2]) * t + 0.3 * randn(rng)))
+        end
+    end
+    dm = DataModel(model, df; primary_id = :ID, time_col = :t)
+    @test haskey(NoLimits._saem_resolve_closed_form_config(dm, NoLimits.SAEM().saem).re_cov_params, :η)
+    est(m) = Matrix(NoLimits.get_params(fit_model(dm, m; rng = Xoshiro(1)); scale = :untransformed).Ω)
+    ref = est(NoLimits.FOCEI())   # the exact constrained estimate: the model is linear in η
+    @test maximum(eigvals(Symmetric(ref))) ≈ 0.6 rtol = 1.0e-6
+    for m in (
+            NoLimits.SAEM(maxiters = 100), NoLimits.SAEM(maxiters = 100, builtin_stats = :none),
+            NoLimits.MCEM(maxiters = 15),
+        )
+        Ω = est(m)
+        @test maximum(eigvals(Symmetric(Ω))) <= 0.6 * (1 + 1.0e-8)
+        @test Ω ≈ ref atol = 0.08
+    end
+end
