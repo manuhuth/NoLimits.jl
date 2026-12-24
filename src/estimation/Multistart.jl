@@ -65,11 +65,13 @@ Runs are ranked by `get_objective`, lowest first; VI reports the final ELBO, whi
 negated for the ranking. SAEM and MCEM runs (SAEMMAP and MCEMMAP: plus the log-prior) are ranked by the Laplace approximation of
 the marginal log-likelihood at each run's estimate minus `penalty` and `extra_objective`
 (highest first): their objective is the final complete-data Q estimate, which is not
-comparable across estimates and favours runs with a collapsed random-effect scale. The
+comparable across estimates and favours runs with a collapsed random-effect scale. VEM runs
+are ranked in the same way, because the evidence lower bound of a failed run can be far too
+high. The
 Laplace approximation uses the run's stored empirical Bayes modes; with
 `likelihood_weights`, or a random effect whose density is finite at a support edge, the
 modes of the Laplace objective are solved from them for the ranking only. `get_objective`
-still returns Q. A run whose Laplace evaluation fails or is not finite is ranked last, with
+still returns Q or the VEM objective. A run whose Laplace evaluation fails or is not finite is ranked last, with
 a warning.
 """
 struct Multistart{D, S, R}
@@ -89,7 +91,7 @@ end
 
 Result from a [`Multistart`](@ref) run. Stores all successful and failed per-start
 results together with the index of the best successful start (lowest objective; for VI,
-whose objective is maximized, the highest; for SAEM and MCEM the highest Laplace
+whose objective is maximized, the highest; for SAEM, MCEM and VEM the highest Laplace
 marginal log-likelihood at the estimate, minus `penalty` and `extra_objective`).
 
 Use the accessor functions to retrieve individual components:
@@ -723,9 +725,10 @@ end
 _multistart_sign(_) = 1
 _multistart_sign(::Union{_SAEMLike, _MCEMLike, VI}) = -1
 
-# SAEM/MCEM runs are ranked by the Laplace marginal at their estimate instead (#531).
+# SAEM/MCEM runs are ranked by the Laplace marginal at their estimate instead (#531). So are VEM
+# runs: where the quadrature fails, the ELBO is far above the log-likelihood, its upper bound.
 _multistart_rank_by_laplace(_) = false
-_multistart_rank_by_laplace(::Union{_SAEMLike, _MCEMLike}) = true
+_multistart_rank_by_laplace(::Union{_SAEMLike, _MCEMLike, VEM}) = true
 
 # SAEMMAP/MCEMMAP runs maximize the marginal plus the log-prior, so the prior joins the score.
 function _multistart_laplace_score(dm::DataModel, res)
@@ -842,7 +845,7 @@ get_multistart_failed_starts(res::MultistartFitResult) = res.starts_err
     get_multistart_best_index(res::MultistartFitResult) -> Int
 
 Return the index (into `get_multistart_results`) of the best run: the lowest objective
-value, the highest for VI, whose objective is maximized, and for SAEM and MCEM the
+value, the highest for VI, whose objective is maximized, and for SAEM, MCEM and VEM the
 highest Laplace marginal log-likelihood at the estimate, minus `penalty` and
 `extra_objective` (see [`Multistart`](@ref)).
 """
@@ -1008,7 +1011,7 @@ function fit_model(ms::Multistart, dm::DataModel, method::FittingMethod, args...
         @warn "Multistart: $(length(errors_err)) of $(n_starts) starts threw an error; see get_multistart_errors."
     if !isempty(lap_failed)
         msgs = unique(lerr === nothing ? "not finite" : first(sprint(showerror, lerr), 300) for lerr in lap_errors)
-        @warn "Multistart: the Laplace marginal log-likelihood used to rank SAEM/MCEM runs could not be evaluated for $(length(lap_failed)) of $(length(results_ok)) successful runs (indices $(lap_failed) of get_multistart_results); they are ranked last. Reasons:\n" * join(msgs, "\n")
+        @warn "Multistart: the Laplace marginal log-likelihood used to rank SAEM/MCEM/VEM runs could not be evaluated for $(length(lap_failed)) of $(length(results_ok)) successful runs (indices $(lap_failed) of get_multistart_results); they are ranked last. Reasons:\n" * join(msgs, "\n")
     end
     all(!isfinite, scores_ok) && !by_laplace &&
         @warn "Multistart: no start reached a finite objective; the returned best run is not an estimate."

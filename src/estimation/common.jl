@@ -279,9 +279,10 @@ Configuration for Monte Carlo marginal log-likelihood integration used by
 - `sampler`: MCMC sampler used when `mode = :turing`; `nothing` (default) uses
   `AdaptiveNoLimitsMH()`. Turing samplers (e.g. `MH()`, `NUTS(0.65)`) need `import Turing`.
   Ignored for `:prior`.
-- `n_warmup::Int = 500`: the chain runs `max(n_warmup, 50)` kept steps; adaptive
+- `n_warmup::Int = 5000`: the chain runs `max(n_warmup, 50)` kept steps; adaptive
   Hamiltonian Turing samplers (e.g. `NUTS`) run `n_warmup` additional, discarded
-  adaptation steps first. Ignored for `:prior`.
+  adaptation steps first. A chain too short to cover the posterior gives a value far too
+  low, mostly with a warning about the effective sample size. Ignored for `:prior`.
 - `rng::Union{Nothing, AbstractRNG} = nothing`: random number generator.
   `nothing` (default) means the RNG is inherited from `get_loglikelihood_quadrature`'s
   `seed` argument, ensuring reproducibility without setting it explicitly here.
@@ -299,7 +300,7 @@ function MCIntegrator(;
         n_samples::Int = 1000,
         mode::Union{Symbol, AbstractString} = :turing,
         sampler = nothing,
-        n_warmup::Int = 500,
+        n_warmup::Int = 5000,
         rng::Union{Nothing, AbstractRNG} = nothing
     )
     mode = _as_symbol(mode)
@@ -3637,9 +3638,9 @@ Laplace, FOCEI, VEM, SAEM, MCEM, GHQuadrature.
 # Keyword Arguments
 - `level`: Smolyak accuracy level. The default `:auto` starts at the level of a
   `GHQuadrature` fit (otherwise at the `GHQuadrature(level = :auto)` base level `L`: 3, or
-  5, 7 or 4 for bounded random effects, see [`GHQuadrature`](@ref)) and refines it. Its
-  grids are those of `GHQuadrature(level = :auto)`: a batch of several random effects uses
-  the full tensor grid while it has at most 2000 nodes, else the Smolyak grid; after a
+  5, 7 or 4 for bounded random effects, see [`GHQuadrature`](@ref)) and refines it. A
+  batch of several random effects uses the full tensor grid while it has at most 10 000
+  nodes (2000 in a `GHQuadrature(level = :auto)` fit), else the Smolyak grid; after a
   `GHQuadrature` fit with an integer or `NamedTuple` level, Smolyak grids. With scalar random
   effects it compares level L with 2L + 1, as the `GHQuadrature(level = :auto)` fit does,
   and returns the finer value once the two agree within 0.01 nats. With
@@ -3856,7 +3857,7 @@ function _quadrature_batch_ll(
             else
                 mk = _ghq_kink_measure(dm, info, θu_re, const_cache, ll_cache, b_star)
                 mk !== nothing ? mk : build_centered_re_measure(
-                        b_star, info, bi, θu_re, const_cache, dm, ll_cache
+                        b_star, info, bi, θu_re, const_cache, dm, ll_cache; bounded = true
                     )
             end
             if re_measure !== nothing
@@ -3941,6 +3942,7 @@ end
 
 const _QUAD_AUTO_MAX_LEVEL_SCALAR = 255
 const _QUAD_AUTO_MAX_LEVEL_MULTI = 15
+const _QUAD_AUTO_MAX_NODES = 10_000
 
 function _quadrature_auto_level(dm::DataModel, res::FitResult, kw; tol = 1.0e-2, max_level = nothing)
     cre = _res_constants_re(res, kw.constants_re)
@@ -3952,10 +3954,10 @@ function _quadrature_auto_level(dm::DataModel, res::FitResult, kw; tol = 1.0e-2,
     _, batch_infos, _ = _build_re_chart_batch_infos(dm, cre)
     infos = [info for info in batch_infos if get_n_b(info) > 0]
     fit_lvl = get_result(res) isa GHQuadratureResult ? _ghq_fit_level(res) : :auto
-    # the grid choice of `GHQuadrature(level = :auto)`: tensor grids within the node budget (#695)
+    # the grid choice of `GHQuadrature(level = :auto)` (#695), with tensor grids up to the node budget here
     tensor = fit_lvl isa _GHQTensorLevel ||
         (fit_lvl === :auto && any(info -> _ghq_auto_batch_level(dm, info) isa _GHQTensorLevel, infos))
-    rule(l) = tensor ? _GHQTensorLevel(l) : l
+    rule(l) = tensor ? _GHQTensorLevel(l, _QUAD_AUTO_MAX_NODES) : l
     fit_lvl isa _GHQTensorLevel && (fit_lvl = fit_lvl.level)
     lvl = fit_lvl isa Integer ? Int(fit_lvl) :
         maximum((_ghq_auto_level(dm, info) for info in infos); init = 3)
@@ -3964,7 +3966,7 @@ function _quadrature_auto_level(dm::DataModel, res::FitResult, kw; tol = 1.0e-2,
         (max_level = scalar ? _QUAD_AUTO_MAX_LEVEL_SCALAR : _QUAD_AUTO_MAX_LEVEL_MULTI)
     ll(l) = _loglikelihood_quadrature_level(dm, res, rule(l); kw..., rng = copy(kw.rng), kink_check = l == lvl)
     # same node budget at which _check_batch_grid_sizes starts warning
-    fits(l) = all(info -> _batch_grid_bound(dm, info, rule(l)) <= 10_000, infos)
+    fits(l) = all(info -> _batch_grid_bound(dm, info, rule(l)) <= _QUAD_AUTO_MAX_NODES, infos)
     return _quadrature_auto_search(ll, fits, lvl, max_level, scalar, tol; rule)
 end
 

@@ -299,12 +299,24 @@ end
     @test rc.rule_check.loglikelihood ≈ exact atol = 1.0e-8
     @test rc.rule_check.loglikelihood_finer ≈ exact atol = 1.0e-8
     @test isempty(rc.rule_check.fallback_batches)
+    # The full grid is used up to 2000 nodes in a fit and up to 10 000 in `get_marginal_likelihood`.
+    @test NoLimits._batch_grid_bound(dm, infos[1], NoLimits._GHQTensorLevel(3)) < 2000
+    @test NoLimits._batch_grid_bound(dm, infos[1], NoLimits._GHQTensorLevel(3, NoLimits._QUAD_AUTO_MAX_NODES)) == 3^8
     # The level-5 rule for 8 REs exceeds the node limit: the skipped check is reported (#594).
     @test NoLimits._batch_grid_bound(dm, infos[1], 5) > NoLimits._GHQ_AUTO_MAX_NODES
     rc3 = @test_logs (:warn, r"rule check was skipped") NoLimits._ghq_rule_check(
         dm, infos, θ, cc, cache, 3, Any[nothing]
     )
     @test isnan(rc3.rule_check.loglikelihood_finer)
+    # Monte Carlo: the default chain covers the posterior, a chain that does not is reported.
+    mc(θ; kw...) = NoLimits.get_marginal_likelihood(
+        dm, NoLimits.build_fit_result(dm, GHQuadrature(), θ; kind = :ghquadrature, objective = 0.0);
+        mc_integrator = NoLimits.MCIntegrator(; kw...)
+    )
+    @test mc(θ) ≈ exact atol = 0.5
+    θ_narrow = ComponentArray(a = 1.0, σ = 0.03)
+    @test_logs (:warn, r"effective sample size") match_mode = :any mc(θ_narrow; n_warmup = 50)
+    @test_logs (:warn, r"effective sample size") match_mode = :any mc(θ_narrow; mode = :prior)
 end
 
 # Issue #151: on ill-conditioned batches the adaptive rule was rejected by the
@@ -527,6 +539,18 @@ end
     )
     g = ForwardDiff.gradient(x -> at_mode(x, :gauss_newton), x0)
     @test isapprox(g, FiniteDifferences.grad(central_fdm(5, 1), x -> at_mode(x, :gauss_newton), x0)[1]; rtol = 1.0e-6)
+end
+
+# With y = 4 exp(1.5), σ = √2 exp(1.5) and a = ω = 1 the first three derivatives of the log
+# density vanish at η = 1.5; with a slightly larger σ, (-H)^(-1/2) at the mode is about 50 prior SDs.
+@testset "get_marginal_likelihood at a mode without curvature" begin
+    y = 4 * exp(1.5)
+    dm = DataModel(_GHQ_EXP_MODEL, DataFrame(ID = [1], t = [1.0], y = [y]); primary_id = :ID, time_col = :t)
+    θ = ComponentArray(a = 1.0, σ = sqrt(2) * exp(1.5) * (1 + 1.0e-6), ω = 1.0)
+    res = NoLimits.build_fit_result(dm, GHQuadrature(), θ; kind = :ghquadrature, objective = 0.0)
+    h = 1.0e-3
+    exact = log(h * sum(η -> pdf(Normal(exp(η), θ.σ), y) * pdf(Normal(0.0, θ.ω), η), -10.0:h:10.0))
+    @test NoLimits.get_marginal_likelihood(dm, res) ≈ exact atol = 1.0e-2
 end
 
 # #176: adaptive centering is skipped when a crossed batch is not purely Gaussian, and the

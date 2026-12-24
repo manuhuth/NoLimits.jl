@@ -259,8 +259,10 @@ end
     )
     res_saem = fit_model(ms, fx_re_dm(), saem_m)
     @test !isempty(NoLimits.get_random_effects(res_saem))
-    # SAEM/MCEM runs are ranked by the Laplace marginal at the estimate, not by Q (#531)
-    for r in (res_mcem, res_saem)
+    res_vem = fit_model(ms, fx_re_dm(), NoLimits.VEM(; n_is = 0, optim_kwargs = (; maxiters = 2)))
+    # SAEM/MCEM runs are ranked by the Laplace marginal at the estimate, not by Q (#531), and
+    # VEM runs not by the ELBO
+    for r in (res_mcem, res_saem, res_vem)
         runs = NoLimits.get_multistart_results(r)
         lls = [first(NoLimits._multistart_laplace_ll(fx_re_dm(), run)) for run in runs]
         @test all(isfinite, lls)

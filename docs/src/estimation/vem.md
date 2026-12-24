@@ -288,8 +288,8 @@ ms = NoLimits.Multistart(;
 res_ms = fit_model(ms, dm, NoLimits.VEM(); rng = Random.Xoshiro(1))
 ```
 
-`get_multistart_best(res_ms)` returns the run with the lowest objective; accessors called on
-`res_ms` use that run.
+`get_multistart_best(res_ms)` returns the run with the highest Laplace approximation of the
+marginal log-likelihood at its estimate; accessors called on `res_ms` use that run.
 
 ## Downstream Analysis
 

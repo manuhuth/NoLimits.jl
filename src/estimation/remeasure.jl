@@ -804,8 +804,21 @@ end
 @inline (f::_CenteredPriorLogf)(b) =
     _re_free_prior_logf(f.dm, f.info, f.θ_re, b, f.cache; tctx = f.tctx, own = f.own)
 
+# Halve each column s of S until the prior falls by at most 2 on average from b to b ± s, as over
+# two SDs of a normal prior. Steps below the rounding of b are left alone.
+function _shorten_to_prior!(S::AbstractMatrix, b::AbstractVector, prior_logf)
+    p0 = prior_logf(b)
+    for s in eachcol(S)
+        all(k -> abs(s[k]) <= 1.0e-8 * abs(b[k]), eachindex(b)) && continue
+        while 2p0 - prior_logf(b + s) - prior_logf(b - s) > 4
+            s ./= 2
+        end
+    end
+    return S
+end
+
 """
-    build_centered_re_measure(b_star, batch_info, bi, θu, const_cache, dm, ll_cache; θ_prior, H_star)
+    build_centered_re_measure(b_star, batch_info, bi, θu, const_cache, dm, ll_cache; θ_prior, H_star, bounded)
 
 Build a `CenteredREMeasure` for AGHQ, centering the quadrature nodes at `b_star`
 and scaling by the inverse Cholesky of the negative log-posterior Hessian at b* (of the
@@ -822,6 +835,10 @@ keeps the prior-centered rule for that batch; `get_loglikelihood_quadrature` use
 defaults to `θu` and only differs on the AD path, where `θu` is the Float64 value
 (b*, H and S are built in Float64 and lifted to the Duals by the caller) while
 `θ_prior` still carries the `Dual` tags the gradient has to flow through.
+
+`bounded = true` shortens `S` where it is more than two prior SDs wide. Where `-H` nearly
+vanishes at `b_star`, every node but the center would otherwise miss the integrand. Not for a
+fit, whose gradient assumes `S * S' = (-H)⁻¹`.
 """
 function build_centered_re_measure(
         b_star::AbstractVector,
@@ -832,7 +849,8 @@ function build_centered_re_measure(
         dm::DataModel,
         ll_cache::_LLCache;
         θ_prior::ComponentArray = θu,
-        H_star::Union{Nothing, AbstractMatrix} = nothing
+        H_star::Union{Nothing, AbstractMatrix} = nothing,
+        bounded::Bool = false
     )
     # Always work in Float64: SAEM stores eb_modes as Float32, and the Hessian
     # computation promotes to Float64 regardless, so T must be Float64.
@@ -876,6 +894,10 @@ function build_centered_re_measure(
     S = LowerTriangular(Matrix(cS.L))
     log_det_S = -sum(log, diag(L))  # |det S| = 1/sqrt(det(-H)) either way
     re_prior_logf = _CenteredPriorLogf(dm, batch_info, θ_prior, ll_cache)
+    if bounded
+        _shorten_to_prior!(S.data, b_star, re_prior_logf)
+        log_det_S = sum(log, diag(S))
+    end
     return CenteredREMeasure(b_star, S, T(log_det_S), re_prior_logf, get_n_b(batch_info))
 end
 
