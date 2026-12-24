@@ -138,7 +138,7 @@ effects: no inner mode finding or Hessian per objective evaluation, unlike Lapla
   and at most 50 fixed-effect coordinates, the optimizer stage and the curvature of the Newton
   finish use 5 / 3² / 3³ or 9 / 5² / 5³ nodes where the marginal log-likelihood at the start agrees
   with the full rule to 0.5. The finish itself uses all nodes, and the optimizer continues with all
-  nodes if it fails, so the estimate is the optimum of the full rule. As for
+  nodes if it stalls, so the estimate is the optimum of the full rule. As for
   `GHQuadrature(level = :auto)`, when every batch has one random effect the node count is
   raised (n → 2n + 1, at most 4 times; the refinement is refitted from the estimate) until
   the marginal log-likelihood at the estimate changes by at most 0.01 between two rules (a
@@ -1926,10 +1926,10 @@ function _fit_model(
             end
         end
         xr, fθ, newton_ok, refine_iters, refine_retcode, newton_stalled = refine_from(xθ0; coarse = grid !== nothing)
-        if grid !== nothing && !(newton_ok && isfinite(fθ) && fθ <= nll_joint)
-            # the finish failed, e.g. at the noise of an ODE solution, or the fewer nodes led away
+        better = isfinite(fθ) && fθ <= nll_joint
+        if grid !== nothing && (newton_stalled || !better)
+            # the finish stalled, e.g. at the noise of an ODE solution, or the fewer nodes led away
             # from the optimum: continue with all nodes from the better point
-            better = isfinite(fθ) && fθ <= nll_joint
             better || (grid = nothing)
             xr, fθ, newton_ok, its, refine_retcode, newton_stalled = refine_from(better ? xr : xθ0)
             refine_iters += its

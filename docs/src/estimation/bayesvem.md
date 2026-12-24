@@ -72,6 +72,10 @@ reported as not converged (`get_converged(res) == false`): its result still depe
 `get_notes(res).not_converged` gives the reason. Typical causes are likelihoods with jumps in the
 random effects, such as lag times, and networks with many weights.
 
+The bound can have several optima, and one fit finds only one of them, also when it is reported as
+converged. [Multistart](multistart.md) runs the fit from several starting points and keeps the one with
+the highest bound.
+
 ## Applicability
 
 - Requires random effects and a prior on every free fixed effect.

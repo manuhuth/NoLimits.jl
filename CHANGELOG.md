@@ -120,7 +120,7 @@
   the objective; if the fit then ends not converged, it is redone without this stop
   (`get_notes(res).joint_gain_stop`, `joint_gain_fallback`). On 88 benchmark problems the
   estimates were unchanged and the median fit time fell by 7 percent.
-- The first `VEM` fit of a model compiles faster (12 percent less time over five benchmark
+- The first `VEM` fit of a model compiles faster (17 percent less time over five benchmark
   models): its derivatives share their ForwardDiff tags, so the likelihood is compiled once
   instead of once per closure (#734).
 - The refinement of `VEM` uses 5, 3² or 3³ quadrature nodes (or 9, 5² or 5³) instead of 21, 9² or
