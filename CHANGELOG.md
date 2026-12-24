@@ -29,10 +29,11 @@
   be far off. For a model with few fixed effects in the observation model it takes the time of a
   few gradients instead of two per parameter; the cost grows with the square of their number.
   The first call for a model compiles longer.
-- A Wald covariance at an exactly singular Hessian: a fixed effect without any influence on the
-  likelihood used to get a finite standard error made of finite-difference noise. `compute_uq`
-  now stops with the error that names such parameters, or, with `pseudo_inverse = true`,
-  returns a very large variance for them.
+- A fixed effect that the data do not determine could get a finite standard error made of
+  finite-difference noise, for example one that acts only on an ODE state that is not observed.
+  The exact Hessian is singular there: `compute_uq` stops with the error that names such
+  parameters, or returns very large standard errors where rounding errors leave a little
+  curvature. With `pseudo_inverse = true` it returns a very large variance for them.
 - A second-order outer optimizer of `Laplace` and `FOCEI`, for example
   `OptimizationOptimJL.NewtonTrustRegion()`, gets the exact Hessian instead of finite
   differences of the gradient (#737). It is built from the modes, factorizations and
@@ -280,10 +281,13 @@
 ### Bug fixes
 
 - Wald `vcov = :sandwich` with `pseudo_inverse = true` gave a small standard error for a
-  direction that the data do not determine: the scores vanish along it, so the sandwich
-  product did too. The large variance of the pseudo-inverse is kept now, as for
-  `vcov = :hessian`. A variance estimated at zero is also recognized as a boundary estimate
-  with `vcov = :sandwich`.
+  direction without curvature: the scores vanish along it, so the sandwich product did too. The
+  large variance of the pseudo-inverse is kept now, as for `vcov = :hessian`, where the curvature
+  is zero up to rounding errors. A variance estimated at zero is also recognized as a boundary
+  estimate with `vcov = :sandwich`.
+- Wald `vcov = :sandwich` of `MLE`, `MAP`, `Pooled` and `PooledMap` fits took the scores of the
+  individuals by finite differences without a message, because automatic differentiation failed
+  on a type conversion. They are exact now.
 - Nested ForwardDiff derivatives of the log-likelihood of a hidden Markov outcome dropped the
   derivatives of the transition matrix and of the initial probabilities when the emissions
   carried more nested levels than these, for example in a mixed second derivative in a fixed
@@ -292,6 +296,8 @@
   digits when two exit rates were nearly equal (`propagation_mode = :auto`). The matrix
   exponential now takes over earlier, the more so the higher the derivative. This also concerns
   the gradient of a `Laplace` fit, which takes third derivatives, at rates within a few percent.
+  At nearly equal rates the derivatives of a path-sum coefficient that is exactly zero were
+  dropped as well.
 - `Laplace` and `FOCEI` fits with `warm_starts = AcceptedWarmStarts(multistart_every = k)`
   could stop with a failed line search right after the multistart at an accepted iterate had
   replaced an empirical Bayes mode (#731). The mode with the higher log-joint can have the

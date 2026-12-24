@@ -120,6 +120,13 @@ _curvature_part(y::ForwardDiff.Dual{Tg, V, N}, first::Bool) where {Tg <: Union{_
     _curvature_part(ForwardDiff.value(y), first), ntuple(k -> _curvature_part(ForwardDiff.partials(y, k), first), Val(N))
 )
 
+# A failed evaluation has no partials and would count as zero in the Hessian. The error leads to
+# finite differences, with this reason.
+_no_hess_value(info::REBatchInfo) = error(
+    "the outcome model of individual $(only(get_inds(info))) could not be evaluated with the " *
+        "derivatives that the Hessian needs, for example because an ODE solve failed"
+)
+
 # Outcome terms of S for one individual (`info`: its single-individual batch), W = C C'. For the
 # exact Hessian ...
 function _hess_outcome_scalar(
@@ -127,7 +134,8 @@ function _hess_outcome_scalar(
     )
     i = only(get_inds(info))
     return _curvature_scalar(b, C, λ) do bv
-        _loglikelihood_individual(dm, i, θ, _build_eta_ind(dm, i, info, bv, const_cache, θ), cache)
+        ll = _loglikelihood_individual(dm, i, θ, _build_eta_ind(dm, i, info, bv, const_cache, θ), cache)
+        isfinite(ll) ? ll : _no_hess_value(info)
     end
 end
 
@@ -136,16 +144,16 @@ function _hess_outcome_scalar(
         c::FisherInformationCurvature, dm::DataModel, info::REBatchInfo, θ, b, const_cache, cache, λ, W, C
     )
     T = promote_type(eltype(θ), eltype(b))
+    ys = _focei_obs_values_batch(dm, info, cache)
+    isempty(ys) && return zero(T)
     # FOCE takes the dispersion at the prior mean
     tctx, own = c.interaction && !_is_foce(cache) ? (nothing, nothing) : _prior_dists(dm, info, θ, cache)
     parts = _focei_dists_jacobian(dm, info, θ, b, const_cache, cache, c.interaction, tctx, own)
-    parts === nothing && return T(NaN)
+    (parts === nothing || parts[2] === nothing) && _no_hess_value(info)
     dists, J = parts
-    J === nothing && return zero(T)
-    ys = _focei_obs_values_batch(dm, info, cache)
     vobs = _focei_obs_weights_batch(dm, info)
     g = zeros(T, length(b))
-    (length(ys) == length(dists) && _focei_add_scores!(g, dists, ys, J, vobs)) || return T(NaN)
+    (length(ys) == length(dists) && _focei_add_scores!(g, dists, ys, J, vobs)) || _no_hess_value(info)
     return convert(
         T, _foce_sum_logpdf(dists, ys, vobs, T) - dot(λ, g) - dot(W, _focei_data_term(J, dists, T, vobs)) / 2
     )::T
@@ -369,8 +377,8 @@ function _laplace_hess_part(dm::DataModel, θ::ComponentArray, batch::REBatchInf
     st = s.st
     info, m = x.subs[k]
     fe = get_fixed(get_model(dm))
-    M = zero(x.M)
     λ, b, B = s.λ[m], s.b[m], x.B[m, :]
+    M = zeros(size(B, 2), size(B, 2))
     W = st === nothing ? s.W[m, m] : _ba_inverse_block(st, s.F, s.W, k)
     C = _inverse_root(W)
     # An ODE solver takes twice as long to compile with 8 and runs no faster.
@@ -500,11 +508,6 @@ function _laplace_state_hess(state, D, T, dm::DataModel, batch_infos, const_cach
     slot = fixed_only ? Dict{Int, Int}() : Dict(zip(reps, 0:(length(reps) - 1)))
     at(rep, ri) = ng * get(slot, rep, 0) + gi[ri]
     prior(rep, ri) = parts[at(rep, ri)]
-    xs = Vector{Any}(undef, length(batch_infos))
-    foreach_task(length(use)) do k, _
-        bi = use[k]
-        xs[bi] = _hess_batch(dm, θ, batch_infos[bi], sink[bi], const_cache, dirs, prior)
-    end
     na = size(D, 2)
     H = zeros(na, na)
     G = zeros(0, 0, na)
@@ -516,8 +519,19 @@ function _laplace_state_hess(state, D, T, dm::DataModel, batch_infos, const_cach
         end
         return
     end
+    # in blocks, so that the matrices of all batches or individuals are never held at once
+    xs = Vector{Any}(undef, length(batch_infos))
+    for block in Iterators.partition(use, 8 * length(caches))
+        foreach_task(length(block)) do k, _
+            bi = block[k]
+            xs[bi] = _hess_batch(dm, θ, batch_infos[bi], sink[bi], const_cache, dirs, prior)
+        end
+        for bi in block
+            add!(ws[bi], xs[bi])
+            xs[bi] = (; xs[bi].subs, xs[bi].B)
+        end
+    end
     tasks = [(bi, k) for bi in use for k in eachindex(xs[bi].subs)]
-    # in blocks, so that not every individual's matrix is held at once
     for block in Iterators.partition(tasks, 8 * length(caches))
         out = Vector{Any}(undef, length(block))
         foreach_task(length(block)) do l, c
@@ -528,7 +542,6 @@ function _laplace_state_hess(state, D, T, dm::DataModel, batch_infos, const_cach
         end
         for ((bi, k), x) in zip(block, out)
             w, st, Sinv = ws[bi], sink[bi].st, sink[bi].W
-            k == 1 && add!(w, xs[bi])
             add!(w, x)
             st === nothing && continue
             k == 1 && (G = zeros(size(Sinv)..., na))
@@ -572,6 +585,6 @@ function _laplace_outer_hess(
             "the derivatives that the Hessian needs, or a value that is not finite"
     catch e
         e isa InterruptException && rethrow()
-        return nothing, first(sprint(showerror, e), 500)
+        return nothing, first(sprint(showerror, _nl_unwrap_exception(e)), 500)
     end
 end

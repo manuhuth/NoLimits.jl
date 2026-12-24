@@ -153,10 +153,11 @@ end
 
 # Sandwich covariance. The scores carry nothing along a direction without curvature, so the
 # product alone gives a small variance there (0 * Inf); keep the large one of `_wald_pinv`.
-function _wald_sandwich(bread::AbstractMatrix, B::AbstractMatrix, H::AbstractMatrix)
+function _wald_sandwich(bread::AbstractMatrix, B::AbstractMatrix, H::AbstractMatrix, unit_free)
     M = bread * B * bread'
-    d, Hs = _corr_scale(H)
-    E = eigen(Symmetric(Hs))
+    d, _ = _corr_scale(H)
+    d[unit_free] .= max.(d[unit_free], 1.0)   # as in `_wald_bread_split`
+    E = eigen(Symmetric(H ./ (d .* d')))
     smax = maximum(abs, E.values)
     flat = findall(<=(smax / _WALD_INV_MAX_COND), abs.(E.values))
     if !isempty(flat)
@@ -750,9 +751,8 @@ function _compute_uq_wald_no_re(
             _wald_fallback_methods(_method_symbol(method), _has_likelihood_weights(dm)) * "."
     )
 
-    bread, neg = _wald_bread_split(
-        H_active, pseudo_inverse, active_names, _wald_unit_free(fe, free_names)[active_idx]
-    )
+    unit_free = _wald_unit_free(fe, free_names)[active_idx]
+    bread, neg = _wald_bread_split(H_active, pseudo_inverse, active_names, unit_free)
     affected = _wald_affected(bread, neg)
 
     meat_diag = NamedTuple()
@@ -776,7 +776,7 @@ function _compute_uq_wald_no_re(
                 η_i = is_pooled ? η[i] : η
                 ll_i = _loglikelihood_individual(dm, i, θu, η_i, ll_cache_local)
                 ll_i == -Inf && return Inf
-                return Float64(-ll_i)
+                return -ll_i
             end
             g = _gradient_from_objective(
                 obj_i, xhat_active;
@@ -789,7 +789,7 @@ function _compute_uq_wald_no_re(
         B = 0.5 .* (B .+ B')
         meat_diag = _wald_meat_diag(B, H_active, length(get_individuals(dm)), _has_likelihood_weights(dm))
         affected = _wald_affected(bread, neg, B)
-        _wald_sandwich(bread, B, H_active)
+        _wald_sandwich(bread, B, H_active, unit_free)
     else
         error("Unsupported vcov=$(vcov). Use :hessian or :sandwich.")
     end
@@ -1099,9 +1099,8 @@ function _compute_uq_wald_re(
             abs_step = fd_abs_step, rel_step = fd_rel_step
         ) : Symbol[]
 
-    bread, neg = _wald_bread_split(
-        H_active, pseudo_inverse, active_names, _wald_unit_free(fe, free_names)[active_idx]
-    )
+    unit_free = _wald_unit_free(fe, free_names)[active_idx]
+    bread, neg = _wald_bread_split(H_active, pseudo_inverse, active_names, unit_free)
     affected = _wald_affected(bread, neg)
 
     meat_diag = NamedTuple()
@@ -1168,7 +1167,7 @@ function _compute_uq_wald_re(
         B = 0.5 .* (B .+ B')
         meat_diag = _wald_meat_diag(B, H_active, length(batch_infos), _has_likelihood_weights(dm))
         affected = _wald_affected(bread, neg, B)
-        _wald_sandwich(bread, B, H_active)
+        _wald_sandwich(bread, B, H_active, unit_free)
     else
         error("Unsupported vcov=$(vcov). Use :hessian or :sandwich.")
     end
@@ -1180,6 +1179,6 @@ function _compute_uq_wald_re(
         merge((; approximation_method = _method_symbol(approx_method), at_kink = at_kink), meat_diag),
         _has_likelihood_weights(dm); method = source_method,
         fit_constants = _fit_kw(res, :constants, NamedTuple()),
-        fit_bounds = _fit_kw(res, :fit_bounds, nothing), affected = affected, bread = _mean_weight(dm) .* bread, neg = neg
+        fit_bounds = _fit_kw(res, :fit_bounds, nothing), affected = affected, bread = _marginal_weight(dm) .* bread, neg = neg
     )
 end

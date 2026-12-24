@@ -5314,11 +5314,16 @@ _ind_wvs(dm::DataModel) = [_ind_wv(dm, i) for i in eachindex(get_individuals(dm)
 # A common weight factor below 1 scales the objective down; the post-fit tolerances follow
 # it (#459). Capped at 1 so large weights do not loosen the checks.
 _weight_scale(dm::DataModel) = min(1.0, _mean_weight(dm))
-function _mean_weight(dm::DataModel)
+function _mean_weight(dm::DataModel, ws = _ind_wvs(dm))
     _no_weights(dm) && return 1.0
-    pos = [x for x in _ind_wvs(dm) if x > 0]
+    pos = [x for x in ws if x > 0]
     return isempty(pos) ? 1.0 : sum(pos) / length(pos)
 end
+# The common factor of a marginal likelihood: `likelihood_weights` above 1 are none, since they
+# leave the random-effect density unweighted.
+_marginal_weight(dm::DataModel) = _mean_weight(
+    dm, [_ind_weight(dm, i) * min(1.0, _ind_lik_weight(dm, i)) for i in eachindex(get_individuals(dm))]
+)
 
 function _warn_small_weights(dm::DataModel)
     _no_weights(dm) && return nothing

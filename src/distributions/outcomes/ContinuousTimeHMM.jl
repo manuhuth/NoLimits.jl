@@ -134,9 +134,10 @@ function _ct_hmm_probabilities_pathsum_dag(
             λmax = max(abs(λ[j]), abs(λ[r]))
             if abs(d) <= max(eps_tol, min_gap * λmax)
                 # Explicit :pathsum drops a negligible resonance term (relative floor, so
-                # rescaling time does not change the result); :auto hands it to expv.
+                # rescaling time does not change the result); :auto hands it to expv. A term
+                # that is zero only in value still has derivatives.
                 rhs_tol = explicit ? max(eps_tol, 1.0e-10 * λmax) : eps_tol
-                abs(rhs) <= rhs_tol || return nothing
+                _ct_hmm_absmax(rhs) <= _ct_hmm_primal(rhs_tol) || return nothing
                 C[j, r] = zero(Tprob)
             else
                 C[j, r] = rhs / d
@@ -197,6 +198,11 @@ const _CT_HMM_PATHSUM_RTOL = 1.0e-8
 # and stripping only one layer handed a Dual matrix to `eigvals` (MethodError eigvals!).
 @inline _ct_hmm_primal(x::Real) = x
 @inline _ct_hmm_primal(x::ForwardDiff.Dual) = _ct_hmm_primal(ForwardDiff.value(x))
+
+# Largest magnitude among the value and the partials of every level.
+@inline _ct_hmm_absmax(x::Real) = abs(x)
+@inline _ct_hmm_absmax(x::ForwardDiff.Dual) =
+    max(_ct_hmm_absmax(ForwardDiff.value(x)), maximum(_ct_hmm_absmax, ForwardDiff.partials(x); init = 0.0))
 
 # Returns the spectral gap of Q: slowest decay rate -Re(λ) over non-zero eigenvalues
 # (|λ| overstates the decay of complex pairs, e.g. for cyclic generators).

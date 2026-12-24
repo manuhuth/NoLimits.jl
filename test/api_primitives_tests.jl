@@ -1813,6 +1813,8 @@ end
     @test NoLimits.get_likelihood_weights(dm0) === nothing
     @test NoLimits.get_likelihood_weights(dmr) == [0.5, 3.0, 1.5, 0.25]
     @test NoLimits.get_weights(dmr) === nothing
+    # above 1 they are no common factor of the marginal likelihood
+    @test NoLimits._marginal_weight(dmr) ≈ (0.5 + 1 + 1 + 0.25) / 4
     θ = NoLimits.get_θ0_untransformed(NoLimits.get_fixed(model))
     # experiment A of dmv takes the block-arrow path, its duplicate copy the dense one
     _, bisv, ccv = NoLimits.build_re_batch_infos(dmv, NamedTuple())

@@ -51,9 +51,11 @@ Reach for `NNParameters` with a Lux `Chain` or a SimpleChains `SimpleChain` when
     [Automatic differentiation for large networks](#Automatic-differentiation-for-large-networks)).
     Fits that differentiate the network
     more deeply than SimpleChains' own nested-`Dual` support reaches - a Laplace or FOCEI
-    marginal gradient under an implicit ODE solver, or a Wald standard error on top of one -
+    marginal gradient under an implicit ODE solver, a Wald standard error on top of one, or the
+    exact Hessian of a `Laplace` fit (Wald standard errors, second-order optimizers) -
     evaluate it through an equivalent plain-Julia pass instead. That covers `TurboDense` and
     `Activation` chains; for any other SimpleChains layer, use a Lux `Chain` in those fits.
+    Without it, the Hessian of a `Laplace` fit is taken by finite differences, with a message.
 
     ```julia
     using SimpleChains

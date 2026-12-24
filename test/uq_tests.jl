@@ -916,7 +916,7 @@ end
     @test get_uq_vcov(uq; scale = :transformed) ≈ _uq_exact_vcov(
         (q, y) -> -sum(logpdf.(Normal(q[1], exp(q[2])), y)), [df.y[df.ID .== i] for i in 1:4],
         collect(get_params(res; scale = :transformed)), :sandwich
-    ) rtol = 1.0e-3
+    ) rtol = 1.0e-9   # scores by AD, not finite differences
     d = get_uq_diagnostics(uq)
     @test d.vcov == :sandwich
 end
@@ -1625,9 +1625,15 @@ end
     @test_throws r"Parameter\(s\) [ab] are only weakly identified" split(Hs)
     @test_logs (:warn, r"weakly identified") split([1.0 1.0 0.0; 1.0 1.0 0.0; 0.0 0.0 -2.0])
     bs, _ = @test_logs (:warn,) match_mode = :any split(Hs; pinv = true)
-    Vs = NoLimits._wald_sandwich(bs, Hs, Hs)
+    Vs = NoLimits._wald_sandwich(bs, Hs, Hs, none)
     @test all(diag(Vs)[1:2] .> 1.0e7) && Vs[3, 3] ≈ 0.5
-    @test NoLimits._wald_sandwich(inv(Hp), B, Hp) ≈ inv(Hp) * B * inv(Hp)
+    @test NoLimits._wald_sandwich(inv(Hp), B, Hp, none) ≈ inv(Hp) * B * inv(Hp)
+    # nor is a log-scale coordinate whose curvature is rounding noise determined by its scores
+    for h in (1.0e-14, -1.0e-14)
+        Hr, uf = [4.0 1.0 0.0; 1.0 3.0 0.0; 0.0 0.0 h], [false, false, true]
+        br, _ = Test.collect_test_logs(() -> split(Hr, uf; pinv = true))[2]
+        @test NoLimits._wald_sandwich(br, zeros(3, 3), Hr, uf)[3, 3] > 1.0e7
+    end
     @test bl[3, 3] ≈ 1.0e9 && bl[1:2, 1:2] ≈ inv([4.0 1.0; 1.0 3.0])
 end
 

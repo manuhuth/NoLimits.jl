@@ -1292,6 +1292,16 @@ end
         end
     end
     @test H_ode ≈ H_cf rtol = 1.0e-7
+    # a failed solve is an error, which leads to finite differences, and not a zero contribution
+    dm_off = DataModel(off, fx_ode_df(); primary_id = :ID, time_col = :t)
+    _, infos, cc = NoLimits._build_re_batch_infos(dm_off, NamedTuple())
+    short = NoLimits.build_ll_cache(dm_off; ode_kwargs = (; maxiters = 1), force_saveat = true)
+    θ_off = NoLimits.get_params(dm_off; scale = :untransformed)
+    for c in (NoLimits.ExactHessianCurvature(), NoLimits.FisherInformationCurvature(true))
+        @test_throws r"ODE solve failed" NoLimits._hess_outcome_scalar(
+            c, dm_off, first(infos), θ_off, [0.1], cc, short, [0.0], ones(1, 1), ones(1, 1)
+        )
+    end
     # without the derivatives it needs: `nothing`, and the callers take finite differences
     no_trace = NoLimits.Laplace(use_trace_logdet_grad = false)
     @test _marginal_hess(fx_re_dm(), no_trace, zeros(3))[1](SciMLBase.EnsembleSerial()) === nothing

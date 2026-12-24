@@ -5263,7 +5263,11 @@ function _fit_laplace_family(
     opt_use, use_bounds = _bounded_optimizer(method.optimizer, use_bounds, lb_z, ub_z)
     prob = use_bounds ? OptimizationProblem(optf, z0; lb = lb_z, ub = ub_z) :
         OptimizationProblem(optf, z0)
-    invalidate! = _LaplaceMinibatchInvalidate(obj_cache, ebe_cache)
+    drop_caches! = _LaplaceMinibatchInvalidate(obj_cache, ebe_cache)
+    function invalidate!()
+        hess_at[] = (Float64[], zeros(0, 0))   # the Hessian of the old modes or mini-batch
+        return drop_caches!()
+    end
     solve_kwargs = _minibatch_solve_kwargs(
         method.optim_kwargs, opt_use, mb, invalidate!
     )
