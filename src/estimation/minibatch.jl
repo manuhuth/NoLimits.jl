@@ -220,7 +220,7 @@ Supported methods: `MLE`, `MAP`, `Laplace`, `FOCEI`, `GHQuadrature`, `VEM`, `Bay
   - `:all`: every batch every iteration; the wrapped method then behaves exactly like the
     unwrapped one.
 - `optimizer = nothing`: outer optimizer of `MLE`, `MAP`, `Laplace`, `FOCEI`,
-  `GHQuadrature` and `VEM` while mini-batching. `nothing` keeps the method's optimizer,
+  `GHQuadrature`, `VEM` and `BayesVEM` while mini-batching. `nothing` keeps the method's optimizer,
   except that the method's default optimizer becomes `Optimisers.Adam(0.01)` when
   `schedule !== :all`. A non-Optimisers.jl optimizer warns (the objective is stochastic);
   it must support Optimization.jl callbacks.
