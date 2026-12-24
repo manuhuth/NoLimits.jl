@@ -2964,7 +2964,7 @@ function _sample_vem_bstars_raw(
             end
             q, base = qs[bi]
             v = q.mean .+ q.scale * randn(rng, length(q.mean))
-            sampled[bi] = base isa GaussianRE ? v : transform(base, v)
+            sampled[bi] = q.space === :natural ? v : transform(base, v)
         end
         bstars_per_sample[s] = sampled
     end

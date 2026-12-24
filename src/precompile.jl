@@ -77,6 +77,18 @@ function _precompile_workload(; strict::Bool = false)
         kw = merge(m.optim_kwargs, (; callback = _VEMGainStop(get(m.optim_kwargs, :callback, Returns(false)))))
         _pc_outer_solve(optf, m.optimizer, kw, false, false)
         _pc_outer_solve(optf, m.optimizer, kw, true, false)
+        # BayesVEM: both stages (bounds are not passed to the optimizer)
+        kw = merge(m.optim_kwargs, (; callback = _BVGainStop(Returns(false), Float64[], false, false)))
+        _pc_outer_solve(optf, m.optimizer, kw, false, false)
+    end
+    # its nodes and scales
+    _pc_try(strict) do
+        rng = Random.Xoshiro(1)
+        _bv_point_nodes(rng, 2, [1, 2, 3])
+        _bv_nodes(rng, 2, [1, 2, 3], _BV_NODES)
+        H = [2.0 1.0; 1.0 2.0]
+        E = eigen(Symmetric(_bv_decorrelate!(H, trues(2))))
+        _bv_inv_root(H) * _bv_lower_root(E.vectors, E.values)
     end
     # SAEM and MCEM numeric M-step: plain LBFGS (first M-step, or bounded -> Fminbox) and
     # the LBFGS carrying the Cholesky preconditioner from `_saem_mstep_optimizer`.

@@ -11,8 +11,8 @@ using Random
 res = fit_model(dm, MiniBatch(Laplace(); schedule = 8); rng = Xoshiro(1))
 ```
 
-`MiniBatch` works with `MLE`, `MAP`, `Laplace`, `FOCEI`, `GHQuadrature`, `VEM`, `SAEM` and
-`MCEM`. The result is the `FitResult` of the wrapped method, so every accessor, plot and
+`MiniBatch` works with `MLE`, `MAP`, `Laplace`, `FOCEI`, `GHQuadrature`, `VEM`,
+[`BayesVEM`](bayesvem.md), `SAEM` and `MCEM`. The result is the `FitResult` of the wrapped method, so every accessor, plot and
 uncertainty method applies unchanged.
 
 ## Batches and Schedules

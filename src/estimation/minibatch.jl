@@ -206,7 +206,8 @@ export MiniBatch
 Mini-batch wrapper around an estimation method: each iteration uses a random subset of the
 random-effect batches (individuals linked by random effects; for `MLE`/`MAP` every
 individual is one batch). Fit with `fit_model(dm, MiniBatch(method; schedule = ...))`.
-Supported methods: `MLE`, `MAP`, `Laplace`, `FOCEI`, `GHQuadrature`, `VEM`, `SAEM`, `MCEM`.
+Supported methods: `MLE`, `MAP`, `Laplace`, `FOCEI`, `GHQuadrature`, `VEM`, `BayesVEM`, `SAEM`,
+`MCEM`.
 
 # Keyword Arguments
 - `schedule`: which batches are used per iteration.

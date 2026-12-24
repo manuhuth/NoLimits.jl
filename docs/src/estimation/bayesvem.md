@@ -1,45 +1,89 @@
 # BayesVEM
 
-Variational Bayes EM (BayesVEM) is full variational Bayes for mixed-effects models with priors
-on all free fixed effects. It extends [VEM](vem.md) by a Gaussian variational
-distribution of the fixed effects. Model and family:
+BayesVEM is variational Bayes for mixed-effects models with priors on all free fixed
+effects. It approximates the joint posterior of the fixed effects and the random effects by
+Gaussian distributions. One fit needs far fewer model evaluations than [MCMC](mcmc.md).
 
 ```math
 p(y, b, \theta) = p(\theta) \prod_i p(y_i \mid b_i, \theta)\, p(b_i \mid \theta), \qquad
-q(\theta) \prod_i q(b_i \mid \theta; \kappa_i).
+p(z, b \mid y) \approx q(z) \prod_i q(b_i \mid z).
 ```
 
-`q(θ)` is Gaussian on the transformed (unconstrained) scale `z` of the free fixed
-effects, `θ = θ(z)`, and `q(b_i | θ; κ_i)` is the variational distribution of VEM, whose
-mean follows paired fixed effects such as `a` in `a + η`. BayesVEM maximizes the lower bound
+`z` are the free fixed effects on their transformed (unconstrained) scale, `θ = θ(z)`, and `b_i` are
+the random effects of batch `i` (one individual, or individuals that share random effects).
+
+## Variational Family
+
+- `q(z)` is Gaussian.
+- `q(b_i | z)` is the random-effect distribution at `z` times a Gaussian factor for the data:
 
 ```math
-\log p(y) \ge \mathbb{E}_{q(z)}\Big[\sum_i w_i\, \mathrm{ELBO}_i(\theta(z), \kappa_i)
-    + \log p(\theta(z)) + \log\Big|\det \frac{\partial \theta}{\partial z}\Big|\Big]
-    + H\big[q(z)\big],
+q(b_i \mid z) \propto p(b_i \mid \theta(z))\,
+\exp\Big(a(z) \Big[(h_i + G_i \delta)^\top (b_i - m_i)
+    - \tfrac12 (b_i - m_i)^\top \Lambda_i (b_i - m_i)\Big]\Big),
+\qquad a(z) = e^{c^\top \delta}.
 ```
 
-with `ELBO_i` the batch bound of VEM and `w_i` the batch weights of the `DataModel`.
+`δ` is the change of `z` from a reference point in the coordinates that enter the likelihood
+itself. The parameters of the random-effect distribution act through `p(b_i | θ(z))` exactly, the
+other fixed effects through the fitted slopes `G_i` and `c` (for at most 200 coordinates, smallest
+parameter blocks first). `Λ_i` is positive semidefinite, so `q(b_i | z)` is a proper distribution
+for every `z`.
 
-- The Jacobian term is needed because `q` lives on `z` and the prior on the natural
-  scale. (MAP, which maximizes the prior on the natural scale, has no such term.)
-- The prior, the Jacobian and the entropy enter once. Batch weights and [MiniBatch](minibatch.md) scaling apply only to the data term.
-- The expectation over `q(z)` uses `n_theta_draws` fixed draws, standardized to zero
-  mean and an identity sample covariance. If a `:diagonal` family has no more draws than
-  coordinates, each coordinate is instead scaled to a unit second moment. With raw draws,
-  the fitted variance of a quadratic integrand would be off by the sample second moment of
-  the draws (about 25% at 30 draws). A dense family with no more draws than coordinates
-  would also make the objective unbounded, so it is rejected.
+This dependence of `b_i` on `z` matters for the uncertainty of the fixed effects. With a
+`q(b_i)` that ignores `z`, the posterior standard deviations of the fixed effects are too
+small. For a linear Gaussian model with fixed effects on the identity scale and one residual
+standard deviation on the log scale, the family contains the exact conditional posterior of
+`b_i`.
+
+Random effects that are not Gaussian use the same form on the standardized scale of their
+prior transport, where the prior is `N(0, I)`.
+
+## Objective
+
+BayesVEM maximizes the lower bound
+
+```math
+\log p(y) \ge \mathbb{E}_{q(z)}\Big[\log p(\theta(z))
+    + \log\Big|\det \frac{\partial \theta}{\partial z}\Big|
+    + \sum_i w_i \Big(\mathbb{E}_{q(b_i \mid z)}\big[\log p(y_i \mid b_i, \theta(z))\big]
+    - \mathrm{KL}\big(q(b_i \mid z) \,\|\, p(b_i \mid \theta(z))\big)\Big)\Big]
+    + H\big[q(z)\big]
+```
+
+with the batch weights `w_i` of the `DataModel`. The Jacobian term is needed because `q` lives on
+`z` and the prior on the natural scale. ([MAP](mle.md#MAP-Estimation) maximizes the prior on the natural scale
+and has no such term.)
+
+1. **Start.** With `z` at a point, the fit starts from the empirical Bayes modes at the start
+   values and alternates short optimizer runs with a rescaling of `z` to unit posterior curvature.
+2. **Joint fit.** `q(z)` and all `q(b_i | z)` are fitted on `n_theta_draws` fixed joint draws. These are
+   antithetic Latin hypercube draws with zero mean and identity covariance, so quadratic
+   functions are integrated exactly.
+3. **Check.** The bound and its gradient are evaluated on fresh draws. If the gradient exceeds 0.25
+   posterior standard deviations, the number of draws is doubled, up to 512.
+
+With more than 256 free coordinates, `q` would adapt to a fixed set of draws. By default the joint
+fit then consists of `maxiters` steps (default 1000) of Adam with 16 new draws in every step. With more than
+256 network weights, the start is also limited to 20 iterations: a longer one overfits the weights.
+
+A fit whose final gradient on fresh draws exceeds 0.5 posterior standard deviations is
+reported as not converged (`get_converged(res) == false`): its result still depends on the draws.
+`get_notes(res).not_converged` gives the reason. Typical causes are likelihoods with jumps in the
+random effects, such as lag times, and networks with many weights.
+
+The bound can have several optima, and one fit finds only one of them, also when it is reported as
+converged. [Multistart](multistart.md) runs the fit from several starting points and keeps the one with
+the highest bound.
 
 ## Applicability
 
 - Requires random effects and a prior on every free fixed effect.
-- `penalty`, `extra_objective`, `refine`, `n_is`, a [`PlanarFlowFamily`](@ref) and
-  `precision = Float32` are rejected.
-- Every other [VEM](vem.md) option applies, including `adtype = AutoEnzyme(...)`, the
-  Optimization.jl `optimizer`/`optim_kwargs`, and [MiniBatch](minibatch.md).
-- `lb`, `ub` and model bounds act on the mean of `q(z)` only. A draw outside the
-  support of a prior makes the objective infinite, so the line search backs off.
+- `penalty`, `extra_objective` and `precision = Float32` are rejected.
+- `lb`, `ub` and model bounds act on the mean of `q(z)` only.
+- With [MiniBatch](minibatch.md), the start uses all batches and the joint fit the minibatches.
+- `adtype = AutoEnzyme(...)` requires Gaussian random effects. It is faster than the default from
+  several hundred network weights on; for smaller models its long first compilation does not pay off.
 
 ## Basic Usage
 
@@ -73,42 +117,41 @@ res = fit_model(dm, NoLimits.BayesVEM(); rng = Random.Xoshiro(1))
 
 ## Options
 
-- `theta_family = :diagonal`: `:diagonal` or `:dense` Gaussian `q(z)`.
-- `n_theta_draws = :auto`: 30 for `:diagonal` and `max(30, 2p)` for `:dense`, with `p`
-  the number of free transformed coordinates. `:dense` needs more than `p` draws.
-- All other keywords are VEM keywords (`family` of `q(b)`, `n_samples`, `optimizer`, ...).
+- `theta_family = :auto`: covariance of `q(z)`. `:auto` takes the correlations from the
+  posterior curvature of the start stage and fits the scales. The weights of neural networks
+  (`NNParameters`) get no correlations: their posterior is far from Gaussian, and correlations from
+  its curvature at one point led to worse bounds. `:dense` fits the full
+  covariance, which takes longer with many coordinates. `:diagonal` uses no correlations.
+- `n_theta_draws = :auto`: number of joint draws. `:auto` starts with 64, or with twice the number of
+  free coordinates plus random effects of a batch if that is more (up to 512), and doubles them as
+  described above, or takes new draws in every step with more than 256 free coordinates. An even
+  integer fixes the number.
+- `optimizer`, `optim_kwargs`, `adtype`, `lb`, `ub`, `ignore_model_bounds` and `ebe_*` work as for
+  [VEM](vem.md). An Optimisers.jl rule such as `Optimisers.Adam(0.01)` applies to the joint fit and
+  takes new draws in every step.
 
 ## Results
 
 - `get_params(res)` is `θ` at the mean of `q(z)`.
-- `get_objective(res)` is the negative bound, which is also stored as `get_notes(res).elbo`.
-  `get_loglikelihood` is not defined for BayesVEM fits.
+- `get_objective(res)` is the negative bound on the fresh draws, which is also stored as
+  `get_notes(res).elbo`. `get_loglikelihood` is not defined for BayesVEM fits.
 - `get_notes(res).theta_q` holds `q(z)`: `mean` and lower-triangular `scale` on the
   transformed scale of the free fixed effects, and `family`.
 - `sample_posterior(res; n_draws)` draws natural-scale fixed effects from `q`.
 - `compute_uq(res)` gives posterior intervals from these draws (`method = :chain`).
-- `get_variational_distributions`, the empirical Bayes modes and `save_fit`/`load_fit`
-  work as for VEM.
+- `get_variational_distributions(res)` gives the mean and covariance factor of the random effects of
+  each batch, averaged over `q(z)`.
+- The empirical Bayes modes and `save_fit`/`load_fit` work as for VEM.
 
 ## What BayesVEM Is Not
 
-The factorization `q(θ) q(b | θ)` keeps the posterior mean, but the variances of `θ` are
-typically too small. On a random-intercept model, BayesVEM gives the exact posterior mean and
-the following variances:
-
-```math
-y_{ij} = a + b_i + e_{ij}, \quad b_i \sim N(0, \omega^2), \quad e_{ij} \sim N(0, \sigma^2),
-\quad a \sim N(0, \tau^2),
-```
-
-with `N` individuals of `n` observations each and `ω`, `σ` known. There, the variance of
-`q(a)` is
-
-```math
-\operatorname{Var}_q(a) = \Big(\frac{N}{\omega^2} + \frac{1}{\tau^2}\Big)^{-1}
-\quad\text{instead of}\quad
-\operatorname{Var}(a \mid y) = \Big(\frac{N}{\omega^2 + \sigma^2 / n} + \frac{1}{\tau^2}\Big)^{-1}.
-```
+- The approximation is Gaussian on the transformed scale. For skewed or multimodal posteriors, for
+  example of weakly identified variance parameters, means and standard deviations can differ
+  clearly from those of the posterior, and the standard deviations are usually too small.
+- The bound is a lower bound of `log p(y)`, not an estimate of it.
+- The slopes `G_i` and `c` cover at most 200 coordinates, smaller parameter blocks first. In
+  networks with more weights, `q(b_i | z)` does not follow the weights, and their standard
+  deviations are too small.
 
 For full posterior uncertainty, use [MCMC](mcmc.md).
 

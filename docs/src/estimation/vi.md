@@ -13,7 +13,8 @@ Compared with `MCMC`, VI is often faster and easier to scale, but it returns an 
 
 !!! note "VI is fixed-effects only"
     VI is not supported for models with random effects. For full Bayesian inference on
-    mixed-effects models use [`MCMC`](mcmc.md) instead. For a worked fixed-effects VI
+    mixed-effects models use [`MCMC`](mcmc.md) instead, or [`BayesVEM`](bayesvem.md) for a
+    fast variational approximation. For a worked fixed-effects VI
     example, see the [Fixed-Effects VI tutorial](../tutorials/fixed-effects-vi.md).
 
 ## Applicability

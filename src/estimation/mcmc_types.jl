@@ -445,7 +445,7 @@ not that the variational distribution is at its optimum.
 
 !!! note
     VI is not supported for models with random effects. Use `MCMC` for full Bayesian
-    inference on mixed-effects models.
+    inference on mixed-effects models, or `BayesVEM` for a fast variational approximation.
 """
 struct VI{K} <: FittingMethod
     turing_kwargs::K
