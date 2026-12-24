@@ -178,6 +178,44 @@ const _LAPLACE_OUTCOME_MODEL = @Model begin
     end
 end
 
+# DE models take tr(A⁻¹ ∂H) from one pass per column of A⁻¹ = VV' (`_onepass_dir_kernel`): the
+# same gradient as differentiating the log-determinant directly.
+@testset "Laplace gradient of a DE model with two random effects per batch" begin
+    model = @Model begin
+        @fixedEffects begin
+            k = RealNumber(0.5; scale = :log)
+            v = RealNumber(1.2; scale = :log)
+            ω = RealVector([0.3, 0.4]; scale = [:log, :log])
+            σ = RealNumber(0.2; scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @randomEffects begin
+            η = RandomEffect(MvNormal(zeros(2), Diagonal(ω .^ 2)); column = :ID)
+        end
+        @DifferentialEquation begin
+            D(x) ~ -k * exp(η[1]) * x
+        end
+        @initialDE begin
+            x = 2.0 / (v * exp(η[2]))
+        end
+        @formulas begin
+            y ~ Normal(x(t), σ)
+        end
+    end
+    df = DataFrame(
+        ID = repeat(1:2; inner = 4), t = repeat([0.0, 1.0, 2.0, 4.0], 2),
+        y = [1.9, 1.1, 0.5, 0.2, 1.3, 1.0, 0.8, 0.4]
+    )
+    dm = DataModel(model, df; primary_id = :ID, time_col = :t)
+    θ = NoLimits.get_params(dm; scale = :untransformed)
+    f, g = NoLimits.objective_and_gradient(NoLimits.Laplace(), dm, θ)
+    fT, gT = NoLimits.objective_and_gradient(NoLimits.Laplace(; use_trace_logdet_grad = false), dm, θ)
+    @test f ≈ fT rtol = 1.0e-12
+    @test collect(g) ≈ collect(gT) rtol = 1.0e-8
+end
+
 @testset "Distributions.Laplace outcome: warning and Fisher-scaled quadrature (#468)" begin
     rng = Xoshiro(468)
     n_id, n_obs = 8, 5

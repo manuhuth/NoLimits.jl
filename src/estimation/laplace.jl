@@ -57,7 +57,7 @@ struct _TagOnePassX end     # one-pass Jacobian over x = (θ[o], b) (`_onepass_k
 struct _TagOnePassFb end    # its inner b-Hessian of log f (exact-Hessian F)
 struct _TagOnePassP end     # one-pass Jacobian over the prior-only θ[p]
 struct _TagJxA end          # `_onepass_J_x_inner`: outer Jacobian over β (A)
-struct _TagJxGx end         # middle Jacobian over β (Gx)
+struct _TagJxGx end         # middle Jacobian over β (Gx); both also in `_onepass_dir_kernel`
 struct _TagJxG end          # innermost gradient over x (g)
 struct _TagRevB end         # reverse outer gradient (#709): inner b-level of a prior H entry
 struct _TagRevBB end        # its outer b-level
@@ -3122,12 +3122,21 @@ function _laplace_grad_batch(
                 (ysplit = (; w = xsplit.w, y = yk, ctx = _XSplitCtx(dm, batch_info, cache, xtab)))
         end
     end
-    fast = use_trace_logdet_grad && !use_hutchinson ?
+    # DE models: tr(A⁻¹ ∂H) alone, A = U'U (nb = 1: nothing to save)
+    U = hmode isa _ExactHess && nb > 1 && eltype(θ_vec) === Float64 && eltype(b) === Float64 &&
+        get_de(get_model(dm)) !== nothing ? Matrix{Float64}(chol.U) : nothing
+    fast = if !use_trace_logdet_grad || use_hutchinson
+        nothing
+    elseif U !== nothing
+        _onepass_trace_derivatives(
+            dm, batch_info, θ_vec, b, const_cache, cache, U, _onepass_split!(buf, dm, θ_vec)
+        )
+    else
         _onepass_logdet_derivatives(
             hmode, dm, batch_info, θ_vec, b, const_cache, cache, tctx;
             split = _onepass_split!(buf, dm, θ_vec), ysplit = ysplit
-        ) :
-        nothing
+        )
+    end
     # no one-pass derivatives (e.g. a family without a closed-form score): no split
     fast === nothing && (ysplit = nothing)
     # envelope term (from the one-pass θ derivatives when they carry it)
@@ -3161,7 +3170,10 @@ function _laplace_grad_batch(
     end
 
     # logdet(-H) gradients w.r.t θ and b (b fixed)
-    if fast !== nothing
+    if fast !== nothing && U !== nothing
+        grad_logdet_θ = -vec(fast.Jθ)
+        grad_logdet_b = -vec(fast.Jb)
+    elseif fast !== nothing
         Ainv = chol \ Matrix{eltype(H)}(I, nb, nb)
         weights = Vector{eltype(H)}(undef, _ntri(nb))
         _vech_weights!(weights, Ainv)
@@ -5639,6 +5651,19 @@ function _onepass_logdet_derivatives(
     )
 end
 
+# `_onepass_logdet_derivatives` of a DE model with ∂H contracted: `Jθ` and `Jb` have the one
+# row tr(W ∂H), W = (U'U)⁻¹.
+function _onepass_trace_derivatives(
+        dm::DataModel, batch_info::REBatchInfo, θ, b, const_cache, cache, U::Matrix{Float64}, split
+    )
+    V = inv(UpperTriangular(U))
+    w = _vech_weights!(Vector{Float64}(undef, _ntri(length(b))), V * V')
+    return _onepass_from_F(
+        nothing, dm, batch_info, θ, b, const_cache, cache, nothing; with_logf = true, split = split,
+        Jx = o -> _onepass_J_x_inner(dm, batch_info, θ, b, const_cache, cache, o, U, w), w = w
+    )
+end
+
 # J = ∂[log f; ∇_b log f; vech ∇²_b log f]/∂(θ[o], b), the matrix `_onepass_from_F` gets
 # from `ForwardDiff.jacobian` of F, with the nesting reversed: two outer passes over a
 # shift β of b (second order in b) around an inner gradient over x = (θ[o], b). The
@@ -5647,9 +5672,20 @@ end
 # parameters that depend on x (e.g. n = 8 -> 3); in the original order that level is the
 # innermost one and cannot be compressed. Same function (log f at θ(x), x_b + (β - b);
 # x_b + (β - b) == b exactly in Float64), same derivatives, one model solve.
-function _onepass_J_x_inner(dm::DataModel, batch_info::REBatchInfo, θ, b, const_cache, cache, o)
+# With `U` and `w`: the one row w'vech(∇²_b log f) instead of vech ∇²_b log f, from the columns
+# of U⁻¹ (w = vech weights of (U'U)⁻¹) or, when a solve along one of them fails, from the array.
+function _onepass_J_x_inner(
+        dm::DataModel, batch_info::REBatchInfo, θ, b, const_cache, cache, o, U = nothing, w = nothing
+    )
     try
-        return __onepass_J_x_inner(dm, batch_info, θ, b, const_cache, cache, o)
+        Jw = U === nothing ? nothing : _fd(
+                _onepass_dir_kernel, dm, batch_info, θ, b, const_cache, cache, o, U,
+                ForwardDiff.Chunk(length(o) + length(b))
+            )::Union{Nothing, Matrix{Float64}}
+        Jw === nothing || return Jw
+        J = __onepass_J_x_inner(dm, batch_info, θ, b, const_cache, cache, o)
+        k = 1 + length(b)
+        return U === nothing ? J : vcat(J[1:k, :], w' * J[(k + 1):end, :])
     catch err
         _is_forwarddiff_dual_methoderror(err) || rethrow(err)
         alg = get_solver_config(get_model(dm)).alg
@@ -5728,6 +5764,49 @@ function _onepass_J_x_kernel(
     return J
 end
 
+# J = ∂[log f; ∇_b log f; Σ_k v_k'(∇²_b log f)v_k]/∂(θ[o], b) for the columns v_k of V = U⁻¹:
+# one gradient over x = (θ[o], b) of log f(θ(x), x_b + r v_k) per k, with r = ε₁ + ε₂. Its ε₁
+# part is ∂(v_k'∇_b log f)/∂x, its ε₁ε₂ part ∂(v_k'(∇²_b log f)v_k)/∂x. The dual numbers have
+# 4(n + 1) entries instead of (nb + 1)²(n + 1) and x is again the outer level of the solve.
+function _onepass_dir_kernel(
+        dm::DataModel, batch_info::REBatchInfo, θ, b, const_cache, cache, o, U,
+        cx::ForwardDiff.Chunk
+    )
+    no, nb = length(o), length(b)
+    n = no + nb
+    x0 = vcat(θ[o], b)
+    T1 = typeof(_nl_tag(_TagJxA(), x0, θ))
+    D1 = ForwardDiff.Dual{T1, Float64, 1}
+    T2 = typeof(ForwardDiff.Tag(_TagJxGx(), D1))
+    r = ForwardDiff.Dual{T2}(ForwardDiff.Dual{T1}(0.0, 1.0), ForwardDiff.Dual{T1}(1.0, 0.0))
+    xT = convert(Vector{typeof(r)}, x0)
+    V = Matrix(inv(UpperTriangular(U)))
+    VtG = Matrix{Float64}(undef, nb, n)     # V' ∂∇_b log f
+    J = zeros(2 + nb, n)
+    for k in 1:nb
+        δ = r .* view(V, :, k)
+        g = x -> _laplace_logf_batch(
+            dm, batch_info, _theta_with(θ, o, view(x, 1:no)), view(x, (no + 1):n) .+ δ,
+            const_cache, cache; tctx = nothing
+        )
+        cfg = ForwardDiff.GradientConfig(g, xT, cx, _nl_tag(_TagJxG(), xT, θ, b))
+        res = ForwardDiff.gradient!(
+            ForwardDiff.DiffResults.GradientResult(similar(xT)), g, xT, cfg, Val(false)
+        )
+        # a failed solve has zero partials: its term would be missing without a trace
+        isfinite(ForwardDiff.DiffResults.value(res)) || return nothing
+        G = ForwardDiff.DiffResults.gradient(res)
+        for i in 1:n
+            v, d2 = ForwardDiff.value(G[i]), ForwardDiff.partials(G[i], 1)
+            J[1, i] = ForwardDiff.value(v)
+            VtG[k, i] = ForwardDiff.partials(v, 1)
+            J[2 + nb, i] += ForwardDiff.partials(d2, 1)
+        end
+    end
+    J[2:(1 + nb), :] = U' * VtG
+    return J
+end
+
 # Result of `_onepass_from_F` (concrete field types, so `_laplace_grad_batch` stays
 # statically dispatched behind the kernel's function barrier).
 struct _OnePassDerivs
@@ -5751,6 +5830,7 @@ end
 # `Jx`: `nothing`, or `o -> J` returning the (θ[o], b) Jacobian of F's rows directly
 # (DE models, `_onepass_J_x_inner`); it is passed through the barrier and replaces the
 # outer `ForwardDiff.jacobian` over F, so `cx` is then unused.
+# `w`: with `Jx` only; its last row is w'vech(H) instead of vech(H).
 # `prior_cols = false`: the θ[p] columns are left zero.
 #
 # ForwardDiff picks its default chunk from the input length at runtime, so configs built
@@ -5760,7 +5840,7 @@ end
 function _onepass_from_F(
         F, dm::DataModel, batch_info::REBatchInfo, θ, b, const_cache, cache, tctx;
         with_logf::Bool = false, split = nothing, Jx = nothing, prior_cols::Bool = true,
-        ysplit = nothing
+        ysplit = nothing, w = nothing
     )
     # Dual θ or b (an outer AD pass): the caller's eltype-generic separate passes
     (eltype(θ) === Float64 && eltype(b) === Float64) || return nothing
@@ -5771,17 +5851,17 @@ function _onepass_from_F(
     cp = isempty(p) ? nothing : ForwardDiff.Chunk(length(p))
     return _fd(
         _onepass_kernel, F, dm, batch_info, θ, b, const_cache, cache, o, p,
-        cx, ForwardDiff.Chunk(b), cp, with_logf, Jx, prior_cols, ysplit
+        cx, ForwardDiff.Chunk(b), cp, with_logf, Jx, prior_cols, ysplit, w
     )::_OnePassDerivs
 end
 
 function _onepass_kernel(
         F::FF, dm::DataModel, batch_info::REBatchInfo, θ, b, const_cache, cache, o, p,
         cx::ForwardDiff.Chunk, cb::ForwardDiff.Chunk, cp, with_logf::Bool, Jx::JX,
-        prior_cols::Bool = true, ys::YS = nothing
+        prior_cols::Bool = true, ys::YS = nothing, w = nothing
     ) where {FF, JX, YS}
     nb = length(b)
-    nv = _ntri(nb)
+    nv = w === nothing ? _ntri(nb) : 1
     k = with_logf ? 1 : 0
     # split (#406): x = (θ[o], y, b) with the weights (`ys.w`) out of `o`; the y columns
     # follow the θ columns
@@ -5836,7 +5916,9 @@ function _onepass_kernel(
         gp = x -> prior(_theta_with(θ, p, x))
         xp = θ[p]
         cfg_p = ForwardDiff.JacobianConfig(gp, xp, cp, _nl_tag(_TagOnePassP(), xp, θ, b))
-        Jθ[:, p] = ForwardDiff.jacobian(gp, xp, cfg_p, Val(false))
+        Jp = ForwardDiff.jacobian(gp, xp, cfg_p, Val(false))
+        Jθ[:, p] = w === nothing ? Jp :
+            vcat(Jp[1:(k + nb), :], w' * view(Jp, (k + nb + 1):size(Jp, 1), :))
     end
     Jb = J[:, (no + 1):end]
     Hex = Jb[(k + 1):(k + nb), :]

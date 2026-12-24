@@ -684,14 +684,13 @@ end
         NoLimits._ba_theta_ctxs(st, curv, dm, θ, cc, cache, nothing, b; pctx = pctx)
         @test _RE_TAP[] == 0
         # gradient: n for the parent context, then per individual one run in the one-pass
-        # Jacobian and one in the prior's θ pass; FOCEI takes ∂ log f/∂θ from a separate
-        # θ gradient (n more). FOCE also takes that θ gradient but differentiates all of θ in
-        # the one-pass Jacobian (its curvature depends on the prior mean, #423), so it has
-        # no prior θ pass (9); its shared prior mean comes from the representative's run
+        # Jacobian and one in the prior's θ pass. The FOCE curvature takes ∂ log f/∂θ of this
+        # log-joint from a separate θ gradient (n more) but differentiates all of θ in the
+        # one-pass Jacobian (its curvature depends on the prior mean, #423), so it has no
+        # prior θ pass; its shared prior mean comes from the representative's run
         _RE_TAP[] = 0
         NoLimits._ba_grad_batch(st, dm, θ, b, cc, cache, nothing, 1; hmode = curv)
-        focei = curv isa NoLimits.FisherInformationCurvature && curv.interaction
-        @test _RE_TAP[] == (focei ? 12 : 9)
+        @test _RE_TAP[] == 9
     end
     # FOCE reuses a shared level's dual prior mean across sub-batches, per (RE, level): one
     # cache over both sites, whose means differ through the SITE covariate, reproduces the
@@ -869,6 +868,23 @@ end
             @test d.Hex ≈ ForwardDiff.hessian(bv -> lf(θ0, bv), b) rtol = rt
             @test d.Jb ≈ ForwardDiff.jacobian(bb -> vech(ForwardDiff.hessian(bv -> lf(θ0, bv), bb)), b) rtol = rt
             @test d.grad_logf ≈ ForwardDiff.gradient(x -> lf(θc(x), b), x0) rtol = rt
+            # DE models: the third derivatives contracted with W = A⁻¹ for any A = U'U
+            if NoLimits.get_de(NoLimits.get_model(dm)) !== nothing
+                A = [i == j ? 2.0 + i : 0.4 for i in eachindex(b), j in eachindex(b)]
+                w = NoLimits._vech_weights!(zeros(size(d.Jθ, 1)), inv(A))
+                U, sp = Matrix(cholesky(A).U), NoLimits._theta_split_obs_re(dm, θ0)
+                t = NoLimits._onepass_trace_derivatives(dm, info, θ0, b, cc, cache, U, sp)
+                @test vec(t.Jθ) ≈ d.Jθ' * w rtol = rt
+                @test vec(t.Jb) ≈ d.Jb' * w rtol = rt
+                @test t.Gθ ≈ d.Gθ rtol = rt
+                @test t.Hex ≈ d.Hex rtol = rt
+                @test t.grad_logf ≈ d.grad_logf rtol = rt
+                # a solve that fails along one column (here by a NaN) takes the full array
+                J(args...) = NoLimits._onepass_J_x_inner(dm, info, θ0, b, cc, cache, sp[1], args...)
+                U[end, end] = NaN
+                k = 1 + length(b)
+                @test J(U, w) ≈ vcat(J()[1:k, :], w' * J()[(k + 1):end, :]) rtol = 1.0e-12
+            end
             @test NoLimits._logftheta_gradient(NoLimits._LaplaceLogfTheta(dm, info, b, cc, cache), θ0) ≈
                 ForwardDiff.gradient(θv -> lf(θv, b), θ0) rtol = 1.0e-12
             # inner b-Hessian (LogfB) under an outer θ gradient
@@ -882,6 +898,7 @@ end
             df = NoLimits._onepass_logdet_derivatives(focei, dm, info, θ0, b, cc, cache, nothing)
             @test df.Jθ ≈ Jcf rtol = 1.0e-6
             @test df.Gθ ≈ d.Gθ rtol = rt
+            @test df.grad_logf ≈ d.grad_logf rtol = rt
             NoLimits.get_de(NoLimits.get_model(dm)) === nothing || continue
             # θ Hessian over the b-Hessian: four dual levels, two of them compact
             @test ForwardDiff.hessian(x -> sum(abs2, hb(x)), x0) ≈

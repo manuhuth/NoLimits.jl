@@ -1186,12 +1186,13 @@ end
 # Gradient of the batch log-joint and the negative FOCEI curvature from ONE Jacobian pass:
 # ∇_b log f = Σⱼ Jⱼᵀ sⱼ + ∇_b log π with the closed-form scores sⱼ, so a Gauss-Newton inner
 # step costs one AD solve instead of two (gradient and Jacobian separately). Returns
-# `(grad, negH)`; `grad` is `nothing` when a family has no closed-form score (the caller
-# then takes the gradient by AD and keeps negH). `nothing` when the evaluation fails.
+# `(grad, negH, logf)`; `grad` is `nothing` when a family has no closed-form score (the caller
+# then takes the gradient by AD and keeps negH), `logf` (the log-joint) is `nothing` without
+# `with_logf`. `nothing` when the evaluation fails.
 function _focei_grad_negH_batch(
         dm::DataModel, batch_info::REBatchInfo, θ, b,
         const_cache::REConstantsCache, cache::_LLCache;
-        interaction::Bool, tctx = nothing, shared_means = nothing
+        interaction::Bool, tctx = nothing, shared_means = nothing, with_logf::Bool = false
     )
     try
         θ_re = tctx === nothing ? _symmetrize_psd_params(θ, get_fixed(get_model(dm))) :
@@ -1211,15 +1212,18 @@ function _focei_grad_negH_batch(
         )
         cfg = _focei_cfg!(() -> _prior_grad_cfg(lp, b), cache, :prior_grad, lp, b)
         grad = _fd(ForwardDiff.gradient, lp, b, cfg, Val(false))
+        logf = with_logf ?
+            _re_logpdf_batch(dm, batch_info, θ_re, b, const_cache, cache; tctx = tctx, own = own) : nothing
         Hdata = zeros(T, nb, nb)
         if J !== nothing
             ys = _focei_obs_values_batch(dm, batch_info, cache)
             length(ys) == length(dists) || return nothing
             vobs = _focei_obs_weights_batch(dm, batch_info)
+            with_logf && (logf += _foce_sum_logpdf(dists, ys, vobs, T))
             _focei_add_scores!(grad, dists, ys, J, vobs) || (grad = nothing)
             Hdata = _focei_data_term(J, dists, T, vobs)
         end
-        return (grad, Hdata .+ _focei_prior_negH(dm, batch_info, θ_re, b, const_cache, cache, tctx, own))
+        return (grad, Hdata .+ _focei_prior_negH(dm, batch_info, θ_re, b, const_cache, cache, tctx, own), logf)
     catch err
         _is_numeric_error(err) && return nothing
         rethrow(err)
@@ -1267,9 +1271,10 @@ _foce_of(c::FisherInformationCurvature) = !c.interaction
     )
 end
 
-# FOCEI method of `_onepass_logdet_derivatives` (laplace.jl): F(θ, b) = [∇_b log f; vech(H)]
-# from one Jacobian pass with the closed-form scores. `nothing` when a family has no
-# closed-form score or the evaluation fails at (θ, b).
+# FOCEI method of `_onepass_logdet_derivatives` (laplace.jl): F(θ, b) = [log f; ∇_b log f;
+# vech(H)] from one Jacobian pass with the closed-form scores (without log f for the FOCE
+# curvature on a FOCEI/Laplace log-joint). `nothing` when a family has no closed-form score or
+# the evaluation fails at (θ, b).
 function _onepass_logdet_derivatives(
         c::FisherInformationCurvature, dm::DataModel, batch_info::REBatchInfo, θ, b,
         const_cache::REConstantsCache, cache::_LLCache, tctx; split = nothing,
@@ -1283,18 +1288,19 @@ function _onepass_logdet_derivatives(
     # FOCE: H depends on θ through the prior mean too (dispersion at m(θ)), so no fixed
     # effect is prior-only and all of θ is differentiated through F (#423).
     (c.interaction && !_is_foce(cache)) || (split = (collect(1:length(θ)), Int[]))
+    with_logf = c.interaction || _is_foce(cache)
     function F(θv, bv, tc, _)
         s = _focei_grad_negH_batch(
             dm, batch_info, θv, bv, const_cache, cache; interaction = c.interaction, tctx = tc,
-            shared_means = shared_means
+            shared_means = shared_means, with_logf = with_logf
         )
         T = promote_type(eltype(θv), eltype(bv))
-        (s === nothing || s[1] === nothing) && return fill(T(NaN), length(bv) + nv)
-        return vcat(s[1], _vech(-s[2]))
+        (s === nothing || s[1] === nothing) && return fill(T(NaN), with_logf + length(bv) + nv)
+        return with_logf ? vcat(s[3], s[1], _vech(-s[2])) : vcat(s[1], _vech(-s[2]))
     end
     return _onepass_from_F(
-        F, dm, batch_info, θ, b, const_cache, cache, tctx; split = split, prior_cols = prior_cols,
-        ysplit = ysplit
+        F, dm, batch_info, θ, b, const_cache, cache, tctx; with_logf = with_logf, split = split,
+        prior_cols = prior_cols, ysplit = ysplit
     )
 end
 
