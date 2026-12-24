@@ -1958,7 +1958,7 @@ function _laplace_solve_batch!(
     pctx = structure === nothing ? nothing :
         tctx isa _LaplaceThetaCtx ? tctx : _safe_theta_ctx(dm, batch_info, θ_val, cache)
     if optimizer isa NewtonInner
-        # block-arrow batch: `max_dim` bounds the sub-batch and shared-block dimensions
+        # block-arrow batch: `max_dim` bounds the sub-batch dimension
         fits = structure === nothing ? nb <= optimizer.max_dim :
             structure.max_dim <= optimizer.max_dim
         if fits && structure !== nothing && optimizer.globalization === :linesearch
@@ -1989,9 +1989,11 @@ function _laplace_solve_batch!(
         optimizer_use = OptimizationOptimJL.LBFGS(linesearch = LineSearches.BackTracking(maxstep = 1.0))
     end
     # block-arrow batch: per-individual objective and derivatives, whatever `batch_threading`
-    structure === nothing || return _ba_optim_solve(
-        structure, dm, θ_val, const_cache, cache, pool, collect(Float64, b0_use),
-        optimizer_use, optim_kwargs, pctx
+    structure === nothing || return _newton_finish(
+        _ba_optim_solve(
+            structure, dm, θ_val, const_cache, cache, pool, collect(Float64, b0_use),
+            optimizer_use, optim_kwargs, pctx
+        ), optimizer, dm, batch_info, θ_val, const_cache, cache, ad_cache, bi, tctx, structure, pool
     )
     # A Hessian-based optimizer needs a SecondOrder adtype; OptimizationBase otherwise
     # builds one itself and warns on every inner solve (#471).
@@ -2011,7 +2013,23 @@ function _laplace_solve_batch!(
     p = tctx === nothing ? θ_val : (θ_val, tctx)
     prob = OptimizationProblem(optf, b0_use, p)
     sol = solve(prob, optimizer_use; optim_kwargs...)
-    return sol
+    return _newton_finish(
+        sol, optimizer, dm, batch_info, θ_val, const_cache, cache, ad_cache, bi, tctx, structure, pool
+    )
+end
+
+# L-BFGS steps are capped in raw units and scale all random effects alike, so the search can stop
+# far from the mode when units are large or one spread is much smaller than the others. Newton,
+# whose steps do not depend on units, then finishes it (compiled only when used).
+function _newton_finish(
+        sol, optimizer, dm, batch_info, θ_val, const_cache, cache, ad_cache, bi, tctx, structure, pool
+    )
+    (optimizer isa NewtonInner || eltype(θ_val) !== Float64 || !all(isfinite, sol.u)) && return sol
+    _laplace_sol_grad_norm(sol) * max(1.0, maximum(abs, sol.u)) > 1.0e-2 || return sol
+    return Base.invokelatest(
+        _laplace_solve_batch!, dm, batch_info, θ_val, const_cache, cache, ad_cache, bi, sol.u;
+        optimizer = NewtonInner(x_abstol = 1.0e-8), tctx = tctx, structure = structure, pool = pool
+    )
 end
 
 @inline function _laplace_sol_logf(sol)

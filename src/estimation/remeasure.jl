@@ -756,7 +756,14 @@ logcorrection(re::CenteredREMeasure, z::AbstractVector) = _logcorrection_at(re, 
 _logcorrection_at(re::AbstractREMeasure, z::AbstractVector, b) = logcorrection(re, z)
 _logcorrection_at(re::AbstractREMeasure, z::AbstractVector, b, buf) = _logcorrection_at(re, z, b)
 function _logcorrection_at(re::CenteredREMeasure, z::AbstractVector, b)
-    return re.re_prior_logf(b) + re.log_det_S + 0.5 * sum(abs2, z) + 0.5 * length(z) * log(2π)
+    lp = re.re_prior_logf(b)
+    # A spread below the rounding of b* puts every node on b*, where the prior does not decay in z.
+    # Its density at the exact node needs more digits (compiled only when used).
+    if any(k -> _primal(re.S[k, k]) < 1.0e-10 * abs(_primal(re.b_star[k])), eachindex(re.b_star))
+        o = big(1.0)
+        lp = convert(typeof(lp), Base.invokelatest(re.re_prior_logf, o .* re.b_star .+ re.S * (o .* z)))::typeof(lp)
+    end
+    return lp + re.log_det_S + 0.5 * sum(abs2, z) + 0.5 * length(z) * log(2π)
 end
 Base.eltype(::CenteredREMeasure{T}) where {T} = T
 

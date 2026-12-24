@@ -218,6 +218,42 @@ end
     end
 end
 
+# b = μ + ω z is rounded to μ for ω = 1e-17, so its prior has to come from the exact node. Before, each
+# individual added 0.8 (level 3) or 1.1 (level 5) to the log-likelihood.
+@testset "sd of a random effect below the rounding of its mean" begin
+    model = @Model begin
+        @fixedEffects begin
+            μ = RealNumber(2.0)
+            ω = RealNumber(0.3, scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @randomEffects begin
+            b = RandomEffect(Normal(μ, ω); column = :ID)
+            u = RandomEffect(TDist(4.0); column = :ID)
+        end
+        @formulas begin
+            y ~ Normal(b * t + u, 0.5)
+        end
+    end
+    ts = [0.5, 1.0, 2.0]
+    y = [1.2, 1.7, 4.3]
+    df = DataFrame(ID = fill("s1", 3), t = ts, y = y)
+    dm = DataModel(model, df; primary_id = :ID, time_col = :t)
+    _, infos, cc = NoLimits._build_re_batch_infos(dm, NamedTuple())
+    cache = NoLimits.build_ll_cache(dm; force_saveat = true)
+    cache = cache isa AbstractVector ? cache[1] : cache
+    ax = getaxes(ComponentArray(μ = 2.0, ω = 0.3))
+    us = -60:0.01:60
+    exact(μ) = log(sum(pdf(TDist(4.0), u) * prod(pdf.(Normal.(μ .* ts .+ u, 0.5), y)) for u in us) * step(us))
+    for ω in (1.0e-6, 1.0e-12, 1.0e-15, 1.0e-17), level in (3, 5)
+        ll(μ) = NoLimits._ghq_batch_ll(dm, infos[1], ComponentArray([μ, ω], ax), cc, cache, level)
+        @test ll(2.0) ≈ exact(2.0) atol = 1.0e-4
+        @test ForwardDiff.derivative(ll, 2.0) ≈ ForwardDiff.derivative(exact, 2.0) atol = 1.0e-4
+    end
+end
+
 # Eight random effects per individual: the level-2 Smolyak rule puts weight -7 on the
 # mode. On a linear-Gaussian model the whitened integrand is constant, so adaptive GHQ
 # must still return the exact marginal at every level.

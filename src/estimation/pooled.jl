@@ -775,7 +775,7 @@ function _pooled_block_redundant(Jo::AbstractMatrix, Jn::AbstractMatrix)
     size(Jo, 2) == 0 && return false
     coef = pinv(Jo; rtol = _POOLED_RANK_RTOL) * Jn
     resid = norm(Jn .- Jo * coef)
-    return resid <= _POOLED_REDUNDANT_RTOL * max(1.0, norm(Jn))
+    return resid <= _POOLED_REDUNDANT_RTOL * norm(Jn)   # relative: Jn has the unit of the data
 end
 
 _pooled_zero_tol(J::AbstractMatrix) = _POOLED_ZERO_RTOL * max(1.0, norm(J))
@@ -859,7 +859,8 @@ end
 #  - zero mean-Jacobian at every probe            → dispersion candidate, frozen,
 #    cross-checked against a spread measure (verification A);
 #  - redundant given the kept set at every probe  → collinear, frozen (pivoted
-#    greedy elimination, later-declared parameters frozen first).
+#    greedy elimination, the parameter with the smallest effect on the plug-ins frozen first,
+#    on ties the one declared later).
 # Ties go to free: wrong-free is a flat direction, wrong-frozen is a silent bias.
 
 function _pooled_partition(
@@ -1002,7 +1003,10 @@ function _pooled_partition(
                 push!(frozen_collinear, n)
         end
         kept = setdiff(nonzero, frozen_collinear)
-        for n in reverse(kept)
+        # Weakest first, so that the kept parameter reaches the data (the median of a LogNormal, not
+        # its ω); rounding leaves ties to the declaration order.
+        strength(n) = round(norm(first(Js)[:, rel[n]]); sigdigits = 6)
+        for n in sort(reverse(kept); by = strength)
             others = filter(!=(n), kept)
             isempty(others) && continue
             cols_o = reduce(vcat, (rel[k] for k in others); init = Int[])

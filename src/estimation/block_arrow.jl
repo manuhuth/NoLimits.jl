@@ -21,7 +21,7 @@ struct _BAStructure{I}
     shl::Vector{Vector{Int}}      # sub-batch positions of shared indices
     shg::Vector{Vector{Int}}      # their positions in the shared block
     shared::Vector{Int}           # parent b indices of the shared block
-    max_dim::Int                  # largest sub-batch or shared-block dimension
+    max_dim::Int                  # largest sub-batch dimension
 end
 
 # Sub-batch of individual `i`: every free level `i` touches (so η and the FOCE prior mean
@@ -70,7 +70,8 @@ function _ba_structure(dm::DataModel, info::REBatchInfo, const_cache::REConstant
     end
     shared = findall(>=(2), count)
     ns = length(shared)
-    (ns >= 1 && 2 * ns <= nb) || return nothing
+    # The saving is the small sub-batches, also when most effects are shared (crossed groups).
+    ns >= 1 && 2 * min(ns, maximum(length, maps)) <= nb || return nothing
     shpos = zeros(Int, nb)
     shpos[shared] .= 1:ns
     own = [findall(j -> count[j] == 1, m) for m in maps]
@@ -78,7 +79,7 @@ function _ba_structure(dm::DataModel, info::REBatchInfo, const_cache::REConstant
     return _BAStructure(
         info, subs, maps, [l for (_, _, l) in built], own, [m[o] for (m, o) in zip(maps, own)], shl,
         [shpos[m[s]] for (m, s) in zip(maps, shl)], shared,
-        max(ns, maximum(length, maps))
+        maximum(length, maps)
     )
 end
 
@@ -124,7 +125,8 @@ function _ba_foreach(f, n::Int, cache, pool)
 end
 
 # Factorization of A = -H = [blockdiag(A_oo) B; Bᵀ D]: Cholesky of each own block,
-# M_k = A_oo,k \ B_k and of the Schur complement S = D - Σ B_kᵀ M_k.
+# M_k = A_oo,k \ B_k and of the Schur complement S = D - Σ B_kᵀ M_k. B_k and M_k hold only the
+# shared columns that individual k touches.
 struct _BAFactor{T, C, SC}
     chols::Vector{C}
     M::Vector{Matrix{T}}
@@ -133,14 +135,17 @@ struct _BAFactor{T, C, SC}
     logdet::T
 end
 
-# `nothing` when A + jit·I is not positive definite (or not finite): A is positive definite
-# iff every own block and the Schur complement are, so this is the un-jittered
-# definiteness test of `negH_definite_without_jitter` at jit = 0.
+# `nothing` when A + jit·|diag A| is not positive definite (or not finite): A is positive
+# definite iff every own block and the Schur complement are, so this is the un-jittered
+# definiteness test of `negH_definite_without_jitter` at jit = 0. The shift is relative to the
+# diagonal: a raw one leaves no step along a direction of small curvature (#650).
+_ba_shift(jit, d) = Diagonal([jit * (iszero(x) ? one(x) : abs(x)) for x in d])
 function _ba_factor(st::_BAStructure, Hs::AbstractVector, jit::Real = 0)
     T = eltype(first(Hs))
     ns = length(st.shared)
     n = length(Hs)
     D = zeros(T, ns, ns)
+    dD = zeros(T, ns)
     chols = Vector{Cholesky{T, Matrix{T}}}(undef, n)
     Ms = Vector{Matrix{T}}(undef, n)
     Bs = Vector{Matrix{T}}(undef, n)
@@ -151,18 +156,17 @@ function _ba_factor(st::_BAStructure, Hs::AbstractVector, jit::Real = 0)
         A = (H .+ H') ./ -2
         o, sl, sg = st.own[k], st.shl[k], st.shg[k]
         Aoo = A[o, o]
-        iszero(jit) || (Aoo += jit * I)
+        iszero(jit) || (Aoo += _ba_shift(jit, diag(Aoo)))
         c = cholesky(Symmetric(Aoo), check = false)
         issuccess(c) || return nothing
-        Bk = zeros(T, length(o), ns)
-        Bk[:, sg] = A[o, sl]
+        Bk = A[o, sl]
         Mk = c \ Bk
-        @views D[sg, sg] .+= A[sl, sl]
-        D .-= Bk' * Mk
+        @views D[sg, sg] .+= A[sl, sl] .- Bk' * Mk
+        @views dD[sg] .+= diag(A)[sl]
         chols[k], Ms[k], Bs[k] = c, Mk, Bk
         ld += 2 * sum(log, diag(c.U); init = zero(T))
     end
-    iszero(jit) || (D += jit * I)
+    iszero(jit) || (D += _ba_shift(jit, dD))
     cS = cholesky(Symmetric(D), check = false)
     issuccess(cS) || return nothing
     ld += 2 * sum(log, diag(cS.U))
@@ -170,27 +174,14 @@ function _ba_factor(st::_BAStructure, Hs::AbstractVector, jit::Real = 0)
 end
 
 # Newton-step factorization: un-jittered first, then the adaptive jitter of the dense
-# Newton loops on the whole diagonal, scaled by mean|diag(A)|.
+# Newton loops on the whole diagonal, relative to it.
 function _ba_factor_jittered(
         st::_BAStructure, Hs::AbstractVector; jitter = 1.0e-6, max_tries = 8,
-        growth = 10.0, scale_factor = 1.0e-6
+        growth = 10.0
     )
     F = _ba_factor(st, Hs)
     F === nothing || return F
-    dsum = 0.0
-    dsh = zeros(length(st.shared))
-    for k in eachindex(Hs)
-        H = Hs[k]
-        for p in st.own[k]
-            dsum += abs(H[p, p])
-        end
-        for (p, q) in zip(st.shl[k], st.shg[k])
-            dsh[q] -= H[p, p]
-        end
-    end
-    scale = (dsum + sum(abs, dsh)) / sum(length, st.own; init = length(st.shared))
-    scale = isfinite(scale) ? scale : 1.0
-    jit = max(jitter, scale_factor * scale)
+    jit = jitter
     for _ in 1:max_tries
         F = _ba_factor(st, Hs, jit)
         F === nothing || return F
@@ -208,12 +199,12 @@ function _ba_solve(st::_BAStructure, F::_BAFactor, R::AbstractVecOrMat)
     ys = Vector{Matrix{T}}(undef, length(F.chols))
     for k in eachindex(F.chols)
         ys[k] = F.chols[k] \ Rm[st.ownglob[k], :]
-        rs .-= F.B[k]' * ys[k]
+        rs[st.shg[k], :] .-= F.B[k]' * ys[k]
     end
     xs = F.S \ rs
     X[st.shared, :] = xs
     for k in eachindex(F.chols)
-        X[st.ownglob[k], :] = ys[k] .- F.M[k] * xs
+        X[st.ownglob[k], :] = ys[k] .- F.M[k] * xs[st.shg[k], :]
     end
     return R isa AbstractVector ? vec(X) : X
 end
@@ -224,11 +215,10 @@ function _ba_inverse_block(st::_BAStructure, F::_BAFactor, Sinv::AbstractMatrix,
     o, sl, sg = st.own[k], st.shl[k], st.shg[k]
     m = length(st.maps[k])
     W = zeros(eltype(Sinv), m, m)
-    MS = F.M[k] * Sinv
+    MS = F.M[k] * Sinv[sg, sg]
     W[o, o] = inv(F.chols[k]) .+ MS * F.M[k]'
-    Wos = -MS[:, sg]
-    W[o, sl] = Wos
-    W[sl, o] = Wos'
+    W[o, sl] = -MS
+    W[sl, o] = -MS'
     W[sl, sl] = Sinv[sg, sg]
     return W
 end

@@ -1156,3 +1156,31 @@ _nl412p_probe(x) = (lock(() -> push!(_NL412P_SEEN, typeof(x)), _NL412P_LOCK); x)
         dm, NoLimits.MiniBatch(NoLimits.Pooled(); schedule = 4); precision = Float32
     )
 end
+
+@testset "Pooled redundancy test does not depend on units or order" begin
+    # orthogonal columns stay independent when the outcome is in small units
+    a, b = [1.0; 0.0;;], [0.0; 1.0;;]
+    @test !NoLimits._pooled_block_redundant(a, b)
+    @test !NoLimits._pooled_block_redundant(1.0e-9 .* a, 1.0e-9 .* b)
+    # which of two collinear parameters is frozen must not depend on their order
+    model = @Model begin
+        @fixedEffects begin
+            ω = RealNumber(0.4, scale = :log)
+            tv = RealNumber(1.0, scale = :log)
+            σ = RealNumber(0.2, scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @randomEffects begin
+            η = RandomEffect(LogNormal(log(tv), ω); column = :ID)
+        end
+        @formulas begin
+            y ~ Normal(η, σ)
+        end
+    end
+    df = DataFrame(ID = repeat(1:12; inner = 4), t = repeat(1.0:4.0, 12), y = 0.5 .+ 0.1 .* randn(Xoshiro(1), 48))
+    res = fit_model(DataModel(model, df; primary_id = :ID, time_col = :t), NoLimits.Pooled(); serialization = _SER)
+    θ = NoLimits.get_params(res; scale = :untransformed)
+    @test θ.tv * exp(θ.ω^2 / 2) ≈ mean(df.y) atol = 5.0e-3
+end

@@ -17,6 +17,7 @@ using SciMLBase
 using OrdinaryDiffEq
 using ForwardDiff
 import Optimisers
+using Statistics
 
 # Consolidated Laplace tests, part 1 of 4 (estimation_laplace2_tests.jl to
 # estimation_laplace4_tests.jl; split for CI shard balance, the parts run in different shards).
@@ -1009,4 +1010,58 @@ end
         @test h.growth === 10.0
         @test h.scale_factor === 1.0e-6
     end
+end
+
+@testset "Laplace: random effects of very different size in one batch" begin
+    model = @Model begin
+        @fixedEffects begin
+            lV = RealNumber(log(2.0e4))
+            lk = RealNumber(log(5.0e-3))
+            ω = RealNumber(1.0; scale = :log)
+            σ = RealNumber(0.3; scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @randomEffects begin
+            V = RandomEffect(LogNormal(lV, ω); column = :ID)
+            k = RandomEffect(LogNormal(lk, ω); column = :ID)
+            s = RandomEffect(Normal(0.0, 0.3); column = :SITE)
+        end
+        @formulas begin
+            y ~ Normal(log(V) - k * t + s, σ)
+        end
+    end
+    z = quantile.(Normal(), ((0:14) .+ 0.5) ./ 15)
+    ts = [0.0, 50.0, 100.0, 200.0]
+    df = DataFrame(ID = repeat(1:15; inner = 4), SITE = 1, t = repeat(ts, 15))
+    df.y = [log(2.0e4) + z[i] - exp(log(5.0e-3) + z[mod(7 * (i - 1), 15) + 1]) * t for i in 1:15 for t in ts]
+    dm = DataModel(model, df; primary_id = :ID, time_col = :t)
+    # V of order 1e4 and k of order 1e-3 in one batch; reference: the dense inner solve
+    θ = NoLimits.get_θ0_untransformed(dm.model.fixed.fixed)
+    @test evaluate_objective(dm, NoLimits.Laplace(); theta = θ, serialization = _SER) ≈ 44.752403 rtol = 1.0e-6
+end
+
+@testset "Laplace: block-arrow structure of a crossed design" begin
+    # 24 rows in 4 schools x 6 neighbourhoods: every effect is shared, each row touches two of ten
+    df = DataFrame(ROW = 1:24, ID = repeat(1:4, 6), SITE = repeat(1:6; inner = 4), t = 0.0, y = sin.(1.7 .* (1:24)))
+    dm = DataModel(fx_mg_model(), df; primary_id = :ROW, time_col = :t)
+    _, infos, cc = NoLimits._build_re_batch_infos(dm, NamedTuple())
+    info = only(infos)
+    st = NoLimits._ba_structure(dm, info, cc)
+    @test st !== nothing
+    θ = NoLimits.get_θ0_untransformed(dm.model.fixed.fixed)
+    cache = build_ll_cache(dm)
+    curv = NoLimits.ExactHessianCurvature()
+    b = collect(range(-0.2, 0.3; length = NoLimits.get_n_b(info)))
+    if st !== nothing
+        rs = NoLimits._ba_grad_batch(st, dm, θ, b, cc, cache, nothing, 1; hmode = curv)
+        rd = NoLimits._laplace_grad_batch(dm, info, θ, b, cc, cache, nothing, 1; hmode = curv)
+        @test rs.logf ≈ rd.logf rtol = 1.0e-12
+        @test rs.logdet ≈ rd.logdet rtol = 1.0e-10
+        @test collect(rs.grad) ≈ collect(rd.grad) rtol = 1.0e-9
+    end
+    same(c) = Float64[i == j for i in c, j in c]
+    V = same(df.ID) + same(df.SITE) + θ.σ^2 * I       # linear Normal model: Laplace is exact
+    @test evaluate_objective(dm, NoLimits.Laplace(); theta = θ, serialization = _SER) ≈ -logpdf(MvNormal(fill(θ.a, 24), Symmetric(V)), df.y) rtol = 1.0e-8
 end
