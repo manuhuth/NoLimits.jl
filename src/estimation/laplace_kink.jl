@@ -1011,7 +1011,7 @@ function _kink_part_dm(dm::DataModel, mix, part)
             Model(m.fixed, random, m.covariates, m.de, m.helpers, m.formulas, m.source),
             p.pairing, p.config, p.row_groups, p.re_group_info, p.id_hashes
         ), dm.df, dm.individuals, dm.id_index, dm.weights, dm.likelihood_weights,
-        dm.closed_form_plan, dm.state_layout
+        dm.closed_form_plan, dm.state_layout, dm.ode_stiff
     )
 end
 

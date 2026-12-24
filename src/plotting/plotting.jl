@@ -524,7 +524,7 @@ function _solve_dense_individual(
     if is_cf_eligible(plan) && _de_states(compiled) === nothing &&
             (_cf_is_whole(plan) || cb === nothing)
         solver_cfg = get_solver_config(model)
-        cf_alg = _resolve_ode_alg(solver_cfg.alg)
+        cf_alg = _resolve_ode_alg(solver_cfg.alg, dm)
         sol = _cf_dispatch_solve(
             model, compiled, u0, tspan, nothing, plan,
             events, cf_alg, solver_cfg.args,
@@ -536,7 +536,7 @@ function _solve_dense_individual(
     # Dynamic-covariate knots as problem-level tstops, as in the likelihood solve (#309).
     prob = ODEProblem(f!, u0, tspan, compiled; tstops = get_tstops(ind), maxiters = _ode_maxiters(ind))
     solver_cfg = get_solver_config(model)
-    alg = _resolve_ode_alg(solver_cfg.alg)
+    alg = _resolve_ode_alg(solver_cfg.alg, dm)
     solve_kwargs = _ode_solve_kwargs(solver_cfg.kwargs, ode_kwargs, (dense = true,))
     fb = solver_cfg.fallback_alg
     if infusion_rates !== nothing

@@ -245,17 +245,19 @@ struct DataModel{M, D, I, P, C, K, G, R, W}
     closed_form_plan::Base.RefValue{Union{Nothing, ClosedFormPlan}}
     # Lazily probed ODE state layout (see `_dm_state_layout`); `missing` = not yet probed.
     state_layout::Base.RefValue{Any}
+    # Whether the default ODE solver skips `Tsit5` (see `_ode_stiff_at_start`); `missing` = not yet probed.
+    ode_stiff::Base.RefValue{Any}
 end
 
 function DataModel(
         model, df, individuals, pairing, config, id_index, row_groups, re_group_info,
-        weights, likelihood_weights, closed_form_plan, state_layout
+        weights, likelihood_weights, closed_form_plan, state_layout, ode_stiff
     )
     return DataModel(
         _DataModelPayload(
             model, pairing, config, row_groups, re_group_info, _id_label_hashes(id_index)
         ), df,
-        individuals, id_index, weights, likelihood_weights, closed_form_plan, state_layout
+        individuals, id_index, weights, likelihood_weights, closed_form_plan, state_layout, ode_stiff
     )
 end
 
@@ -268,7 +270,7 @@ end
 end
 Base.propertynames(::DataModel) = (
     :model, :df, :individuals, :pairing, :config, :id_index, :row_groups, :re_group_info,
-    :weights, :likelihood_weights, :closed_form_plan, :state_layout,
+    :weights, :likelihood_weights, :closed_form_plan, :state_layout, :ode_stiff,
 )
 
 function _nl_datamodel_show_line(dm::DataModel)
@@ -2399,7 +2401,7 @@ function DataModel(
     return DataModel(
         model, df, individuals, pairing, config, id_index, row_groups,
         re_group_info, ind_weights, lik_weights, Base.RefValue{Union{Nothing, ClosedFormPlan}}(nothing),
-        Base.RefValue{Any}(missing)
+        Base.RefValue{Any}(missing), Base.RefValue{Any}(missing)
     )
 end
 
@@ -2629,7 +2631,7 @@ _sampling_dm(dm::DataModel{M, D, I, P, C, K, G, R, Nothing}) where {M, D, I, P, 
 function _sampling_dm(dm::DataModel)
     return DataModel(
         getfield(dm, :payload), dm.df, dm.individuals, dm.id_index, dm.weights, nothing,
-        dm.closed_form_plan, dm.state_layout
+        dm.closed_form_plan, dm.state_layout, dm.ode_stiff
     )
 end
 

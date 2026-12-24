@@ -197,11 +197,38 @@ end
 # Measured over the six nlmixr2 benchmark models: 2.4x faster in aggregate than Tsit5
 # (mavoglurant 3.7x) at a relative log-likelihood difference of ~1e-7, and it removes
 # nimo's MaxIters failures entirely. `Rodas5P` rather than `Rosenbrock23` as the stiff
-# partner — same speed, three orders of magnitude more accurate here. The fixed chunk size keeps
-# the setup of every solve static (its choice at run time doubled the time of short Float64 solves);
-# 1 is the only size that fits any number of states.
-@inline _resolve_ode_alg(alg) =
-    alg === nothing ? AutoTsit5(Rodas5P(; autodiff = AutoForwardDiff(; chunksize = 1))) : alg
+# partner — same speed, three orders of magnitude more accurate here.
+#
+# The pair is used only where it pays: its stiff partner costs compile time, a cache per solve
+# and, with dual numbers, false switches (the stiffness estimate includes the partials). Other
+# solves use `Tsit5` and repeat a failed solve with the pair. `stiff`: the solves are stiff at
+# the start values (`_ode_stiff_at_start`), so the attempt with `Tsit5` is skipped.
+struct _DefaultODEAlg
+    stiff::Bool
+    probe::Union{Nothing, Vector{Int}}    # counts all steps and those `Tsit5` finds stiff
+end
+_stiff_pair() = AutoTsit5(Rodas5P(; autodiff = AutoForwardDiff(; chunksize = 1)))
+
+_resolve_ode_alg(alg, dm) = alg
+_resolve_ode_alg(::Nothing, dm) = _DefaultODEAlg(_ode_stiff_at_start(dm), nothing)
+
+_ode_solve(prob, alg, args, reset!; kw...) = solve(prob, alg, args...; kw...)
+# The barriers keep the two rare solves out of inference: only models that need them compile them.
+function _ode_solve(prob, alg::_DefaultODEAlg, args, reset!; kw...)
+    if alg.probe !== nothing
+        # the pair's stiffness test without its stiff partner
+        sol = Base.inferencebarrier(solve)(prob, AutoTsit5(Tsit5()), args...; kw..., save_everystep = true)
+        alg.probe .+= (length(sol.alg_choice), count(==(2), sol.alg_choice))
+        return sol
+    elseif !alg.stiff
+        # give up early: a solve that needs the stiff method runs out of any budget
+        budget = get(kw, :maxiters, get(prob.kwargs, :maxiters, 5000))
+        sol = solve(prob, Tsit5(), args...; kw..., maxiters = budget ÷ 5)
+        SciMLBase.successful_retcode(sol) && return sol
+        reset! === nothing || reset!()
+    end
+    return Base.inferencebarrier(solve)(prob, _stiff_pair(), args...; kw...)
+end
 
 # Solve with `alg`; when that attempt fails and a `fallback` algorithm is configured
 # (`ODESolverConfig.fallback_alg`), re-solve the same problem with it. `reset!` restores
@@ -228,7 +255,7 @@ function _solve_with_fallback(
             _route_to_fallback(prob, alg, args, reset!, stiffness_check; kw...)
         return solve(prob, fallback, args...; kw..., fallback_kwargs...)
     end
-    sol = solve(prob, alg, args...; kw...)
+    sol = _ode_solve(prob, alg, args, reset!; kw...)
     (fallback === nothing || SciMLBase.successful_retcode(sol)) && return sol
     reset! === nothing || reset!()
     return solve(prob, fallback, args...; kw..., fallback_kwargs...)
@@ -267,7 +294,7 @@ function _route_to_fallback(prob, alg, args, reset!, threshold; kw...)
     dual || return false
     probe = remake(prob; u0 = u0, p = p)
     ok = SciMLBase.successful_retcode(
-        solve(probe, alg, args...; kw..., save_everystep = false, dense = false)
+        _ode_solve(probe, alg, args, reset!; kw..., save_everystep = false, dense = false)
     )
     reset! === nothing || reset!()   # callbacks of the probe recorded state
     return !ok

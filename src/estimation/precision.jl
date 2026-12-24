@@ -228,7 +228,7 @@ function _float32_data_model(dm::DataModel)
     return DataModel(
         model32, df32, inds, dm32.pairing, dm32.config, dm32.id_index,
         dm32.row_groups, dm32.re_group_info, dm32.weights, dm32.likelihood_weights,
-        dm32.closed_form_plan, dm32.state_layout
+        dm32.closed_form_plan, dm32.state_layout, dm32.ode_stiff
     )
 end
 _f32_column(v::AbstractVector{Float64}) = Float32.(v)

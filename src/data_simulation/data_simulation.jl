@@ -162,7 +162,7 @@ function _simulate_sol_accessors(dm::DataModel, idx::Int, θ, η; tspan = nothin
     if !has_cross && is_cf_eligible(plan) && states === nothing &&
             (_cf_is_whole(plan) || cb === nothing)
         solver_cfg = get_solver_config(model)
-        cf_alg = _resolve_ode_alg(solver_cfg.alg)
+        cf_alg = _resolve_ode_alg(solver_cfg.alg, dm)
         sol = _cf_dispatch_solve(
             model, compiled, u0, span, get_saveat(ind), plan,
             events, cf_alg, solver_cfg.args,
@@ -176,7 +176,7 @@ function _simulate_sol_accessors(dm::DataModel, idx::Int, θ, η; tspan = nothin
     # Dynamic-covariate knots as problem-level tstops, as in the likelihood solve (#309).
     prob = ODEProblem(f!_use, u0, span, compiled; tstops = get_tstops(ind), maxiters = _ode_maxiters(ind))
     solver_cfg = get_solver_config(model)
-    alg = _resolve_ode_alg(solver_cfg.alg)
+    alg = _resolve_ode_alg(solver_cfg.alg, dm)
     sc = (stiffness_check = solver_cfg.stiffness_check, fallback_kwargs = solver_cfg.fallback_kwargs)
     reset! = events === nothing ? nothing :
         _CrossingReset((), Base.RefValue{Bool}[], (), events)

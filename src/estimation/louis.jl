@@ -145,7 +145,7 @@ function _louis_remainder_dm(dm::DataModel, batch_infos, re_names, re::Symbol)
     any(!iszero, u) || return nothing
     return DataModel(
         getfield(dm, :payload), dm.df, dm.individuals, dm.id_index, dm.weights,
-        _LikWeights(_lik_weights_col(dm), u), dm.closed_form_plan, dm.state_layout
+        _LikWeights(_lik_weights_col(dm), u), dm.closed_form_plan, dm.state_layout, dm.ode_stiff
     )
 end
 

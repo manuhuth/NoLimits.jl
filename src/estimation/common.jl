@@ -7659,10 +7659,10 @@ function _build_ll_cache_single(
         vary_cache = nothing,
         rowbatch_ok = nothing,
         xstack_ok = false,
-        twin = nothing
+        twin = nothing,
+        alg = _resolve_ode_alg(get_solver_config(get_model(dm)).alg, dm)
     )
     solver_cfg = get_solver_config(get_model(dm))
-    alg = _resolve_ode_alg(solver_cfg.alg)
     prob_templates = get_de(get_model(dm)) === nothing ? nothing :
         Vector{Any}(undef, length(get_individuals(dm)))
     if prob_templates !== nothing
@@ -7708,6 +7708,28 @@ function _build_ll_cache_single(
             ),
         false
     )
+end
+
+# Whether the solves at the start values and the prior means of the random effects are so stiff
+# that the solver pair is faster than `Tsit5`: more than 70 % of all steps are limited by
+# stability (break-even in the benchmarks: 60 to 80 %).
+function _ode_stiff_at_start(dm::DataModel)
+    known = dm.ode_stiff[]
+    known === missing || return known::Bool
+    de = get_de(get_model(dm))
+    (de === nothing || _cf_is_whole(get_closed_form_plan(dm))) && return dm.ode_stiff[] = false
+    steps = [0, 0]
+    try
+        cache = _build_ll_cache_single(dm; alg = _DefaultODEAlg(false, steps), force_saveat = true)
+        θ = get_θ0_untransformed(get_fixed(get_model(dm)))
+        η = _build_mean_eta(dm, θ)
+        for i in eachindex(get_individuals(dm))
+            _loglikelihood_individual(dm, i, θ, isempty(η) ? ComponentArray() : η[i], cache)
+        end
+    catch err    # the fit itself reports a model that cannot be evaluated at the start values
+        err isa InterruptException && rethrow()
+    end
+    return dm.ode_stiff[] = steps[2] > 0.7 * steps[1]
 end
 
 function _dm_time_offsets_dynamic(dm::DataModel)
