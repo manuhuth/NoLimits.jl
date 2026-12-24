@@ -240,6 +240,10 @@
 - With the default `adtype` and more than 1000 free parameters, `fit_model` prints one
   `@info` naming the reverse-mode option; `objective_and_gradient` for `MLE` and `MAP` uses
   the method's `adtype` (#716).
+- `Laplace` and `FOCEI`: the gradient of a `RealLiePSDMatrix` is mapped to the transformed
+  scale with one matrix exponential instead of the full Jacobian of the transform. This step
+  is about 5 times faster for a 3x3 matrix and 95 times for 10x10. Results are unchanged up
+  to rounding.
 
 ### Documentation
 
