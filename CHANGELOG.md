@@ -422,7 +422,9 @@
   between rows. A parameter that occurs twice in the distribution of a random effect, such as the
   mean of `MvNormal([μ, μ], Diagonal([v1, v2]))`, got the update of the last component; it is now
   estimated by the numeric M-step. So is a parameter named in `re_cov_params` or `re_mean_params`
-  that the model uses more than once, with a warning; the other map stays where it can be used.
+  that also sets something else in the model or whose update is not the maximizer, with a warning.
+  Not noticed before were `m` in `Normal(m + β * x, ω)` with `β = 0` at the start, variances next to
+  a covariance, and a mean whose spread differs between levels.
   A vector mean with declared bounds and a non-diagonal covariance is now estimated numerically,
   together with the covariance. `saem_closed_form_mstep` returns values inside the declared bounds,
   and its `θ` must hold the values of the constants.
