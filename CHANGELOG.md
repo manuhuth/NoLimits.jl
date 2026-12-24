@@ -286,8 +286,9 @@
 - Wald `vcov = :sandwich` with `pseudo_inverse = true` gave a small standard error for a
   direction without curvature: the scores vanish along it, so the sandwich product did too. The
   large variance of the pseudo-inverse is kept now, as for `vcov = :hessian`, where the curvature
-  is zero up to rounding errors. A variance estimated at zero is also recognized as a boundary
-  estimate with `vcov = :sandwich`.
+  is zero up to rounding errors. Where a little curvature is left, rounding errors of the product
+  could give wrong or negative variances; it is formed from the scores now. A variance estimated
+  at zero is also recognized as a boundary estimate with `vcov = :sandwich`.
 - `Laplace` on ODE models: where a solve failed only with the third derivatives of the outer
   gradient, that gradient was silently zero for the batch in the fixed effects of the
   observation model, for example for a term `x^h` with `2 <= h < 3` in a state that starts at 0.

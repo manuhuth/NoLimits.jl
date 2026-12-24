@@ -151,10 +151,13 @@ function _wald_bread_split(H::AbstractMatrix, pseudo_inverse::Bool, active_names
     return bread, (; part = part(bad), load = load, min_eig_rel = λ[1] / λmax)
 end
 
-# Sandwich covariance. The scores carry nothing along a direction without curvature, so the
-# product alone gives a small variance there (0 * Inf); keep the large one of `_wald_pinv`.
-function _wald_sandwich(bread::AbstractMatrix, B::AbstractMatrix, H::AbstractMatrix, unit_free)
-    M = bread * B * bread'
+# Sandwich covariance from the scores `G`, one column per cluster. `bread * (G * G') * bread'` would
+# multiply the rounding errors of the meat twice by a large variance. The scores carry nothing
+# along a direction without curvature, so the product alone gives a small variance there
+# (0 * Inf); keep the large one of `_wald_pinv`.
+function _wald_sandwich(bread::AbstractMatrix, G::AbstractMatrix, H::AbstractMatrix, unit_free)
+    A = bread * G
+    M = A * A'
     d, _ = _corr_scale(H)
     d[unit_free] .= max.(d[unit_free], 1.0)   # as in `_wald_bread_split`
     E = eigen(Symmetric(H ./ (d .* d')))
@@ -760,7 +763,7 @@ function _compute_uq_wald_no_re(
         copy(bread)
     elseif vcov == :sandwich
         ll_cache_local = ll_cache isa Vector ? ll_cache[1] : ll_cache
-        B = zeros(Float64, length(active_idx), length(active_idx))
+        G = zeros(Float64, length(active_idx), length(get_individuals(dm)))
         for i in eachindex(get_individuals(dm))
             iszero(_ind_weight(dm, i)) && continue   # as in the fit: the score may not be finite
             obj_i = function (x_active::AbstractVector)
@@ -785,12 +788,12 @@ function _compute_uq_wald_no_re(
                 fd_rel_step = fd_rel_step,
                 fd_max_tries = fd_max_tries
             )
-            B .+= _ind_weight(dm, i)^2 .* (g * g')
+            G[:, i] .= _ind_weight(dm, i) .* g
         end
-        B = 0.5 .* (B .+ B')
+        B = G * G'
         meat_diag = _wald_meat_diag(B, H_active, length(get_individuals(dm)), _has_likelihood_weights(dm))
         affected = _wald_affected(bread, neg, B)
-        _wald_sandwich(bread, B, H_active, unit_free)
+        _wald_sandwich(bread, G, H_active, unit_free)
     else
         error("Unsupported vcov=$(vcov). Use :hessian or :sandwich.")
     end
@@ -1108,7 +1111,7 @@ function _compute_uq_wald_re(
     Vt_raw = if vcov == :hessian
         copy(bread)
     elseif vcov == :sandwich
-        B = zeros(Float64, length(active_idx), length(active_idx))
+        G = zeros(Float64, length(active_idx), length(batch_infos))
         for (bi, info) in enumerate(batch_infos)
             iszero(_batch_weight(dm, get_inds(info))) && continue
             info_single = REBatchInfo[info]
@@ -1163,12 +1166,12 @@ function _compute_uq_wald_re(
                 J_b = ForwardDiff.jacobian(x -> collect(_θu_from_active(x)), xhat_active)
                 J_b' * collect(g_b)
             end
-            B .+= g * g'
+            G[:, bi] .= g
         end
-        B = 0.5 .* (B .+ B')
+        B = G * G'
         meat_diag = _wald_meat_diag(B, H_active, length(batch_infos), _has_likelihood_weights(dm))
         affected = _wald_affected(bread, neg, B)
-        _wald_sandwich(bread, B, H_active, unit_free)
+        _wald_sandwich(bread, G, H_active, unit_free)
     else
         error("Unsupported vcov=$(vcov). Use :hessian or :sandwich.")
     end

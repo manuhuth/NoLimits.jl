@@ -5262,7 +5262,7 @@ function _postfit_converged(
     ws = _weight_scale(dm)
     problems = String[]
     if zero_iter
-        push!(problems, "the optimizer made zero iterations, so the returned parameters are the start values (a NaN gradient at the start, e.g. from a truncated random-effect distribution, has this effect)")
+        push!(problems, "the optimizer made zero iterations, so the returned parameters are the start values (a NaN gradient at the start, e.g. from a truncated random-effect distribution or an ODE solve that fails with its derivatives, has this effect; Laplace accepts `nan_recovery = :fd`)")
     elseif (gradient_based || fminbox_dfo) && f !== nothing
         msg = with_logger(NullLogger()) do
             _postfit_descent_problem(f, g, z, lb, ub; scale = ws, along_gradient = stalled)

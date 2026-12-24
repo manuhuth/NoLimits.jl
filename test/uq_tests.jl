@@ -1648,9 +1648,17 @@ end
     @test_throws r"Parameter\(s\) [ab] are only weakly identified" split(Hs)
     @test_logs (:warn, r"weakly identified") split([1.0 1.0 0.0; 1.0 1.0 0.0; 0.0 0.0 -2.0])
     bs, _ = @test_logs (:warn,) match_mode = :any split(Hs; pinv = true)
-    Vs = NoLimits._wald_sandwich(bs, Hs, Hs, none)
+    Vs = NoLimits._wald_sandwich(bs, [1.0 0.0; 1.0 0.0; 0.0 sqrt(2.0)], Hs, none)
     @test all(diag(Vs)[1:2] .> 1.0e7) && Vs[3, 3] ≈ 0.5
-    @test NoLimits._wald_sandwich(inv(Hp), B, Hp, none) ≈ inv(Hp) * B * inv(Hp)
+    @test NoLimits._wald_sandwich(inv(Hp), cholesky(B).L, Hp, none) ≈ inv(Hp) * B * inv(Hp)
+    # Where a little curvature is left, rounding errors of the scores must not grow into variances.
+    v = normalize([0.0, 0.3, 0.7])
+    for seed in 1:20
+        G = (I - v * v') * randn(Xoshiro(seed), 3, 25)
+        H = G * G' + 1.0e-9 * v * v'
+        br, _ = Test.collect_test_logs(() -> split((H + H') / 2; pinv = true))[2]
+        @test NoLimits._wald_sandwich(br, G, H, none) ≈ pinv(G * G'; rtol = 1.0e-8) rtol = 1.0e-3
+    end
     # nor is a log-scale coordinate whose curvature is rounding noise determined by its scores
     for h in (1.0e-14, -1.0e-14)
         Hr, uf = [4.0 1.0 0.0; 1.0 3.0 0.0; 0.0 0.0 h], [false, false, true]
