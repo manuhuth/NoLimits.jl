@@ -25,6 +25,8 @@ The following conditions must hold to use `MCMC`:
 
 Note that `MCMC` samples on the natural (untransformed) parameter scale. The parameter transforms used by optimization-based methods (such as `MLE` or `Laplace`) do not apply during sampling.
 
+Declared bounds are not enforced either: `lower`/`upper` of a scalar or vector parameter, and `eigenvalue_lower`/`eigenvalue_upper` of a `RealLiePSDMatrix`. Draws and posterior means can lie outside them wherever the prior has mass there, and `MCMC` warns in that case. For scalars, use a prior restricted to the bounds, for example `truncated(prior, lower, upper)`. For eigenvalue bounds, choose a matrix prior with little mass outside them, or use a method that enforces them, such as `MAP`, `Laplace` or `FOCEI`. `fix_eigenvalues` and `blocks` are respected.
+
 ## Basic Usage (Mixed Effects, Nonlinear in Random Effects)
 
 ```julia

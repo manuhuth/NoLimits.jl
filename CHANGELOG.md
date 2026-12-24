@@ -240,6 +240,9 @@
 - With the default `adtype` and more than 1000 free parameters, `fit_model` prints one
   `@info` naming the reverse-mode option; `objective_and_gradient` for `MLE` and `MAP` uses
   the method's `adtype` (#716).
+- `MCMC` and `VI` warn when a sampled `RealLiePSDMatrix` has eigenvalue bounds, which they do
+  not enforce: draws and posterior means can have eigenvalues outside
+  `eigenvalue_lower`/`eigenvalue_upper`. The docs say so too. Results are unchanged.
 
 ### Documentation
 

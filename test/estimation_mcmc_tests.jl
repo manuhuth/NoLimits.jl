@@ -401,6 +401,13 @@ end
         w = RealNumber(0.3, prior = Normal(0.0, 1.0))
     end
     @test_logs NoLimits._warn_if_scaled_params(fe_ok)
+    fe_lie = @fixedEffects begin
+        Ω1 = RealLiePSDMatrix(0.2 * [1.0 0.0; 0.0 1.0]; eigenvalue_upper = 0.3, prior = InverseWishart(5.0, [1.0 0.0; 0.0 1.0]))
+        Ω2 = RealLiePSDMatrix(0.2 * [1.0 0.0; 0.0 1.0]; blocks = [1, 2], eigenvalue_lower = [0.0, 0.1], prior = InverseWishart(5.0, [1.0 0.0; 0.0 1.0]))
+        Ω3 = RealLiePSDMatrix(0.2 * [1.0 0.0; 0.0 1.0]; prior = InverseWishart(5.0, [1.0 0.0; 0.0 1.0]))
+        Ω4 = RealLiePSDMatrix(0.2 * [1.0 0.0; 0.0 1.0]; eigenvalue_upper = 0.3)
+    end
+    @test_logs (:warn, r"eigenvalue_upper of Ω1") (:warn, r"eigenvalue_upper of Ω2") NoLimits._warn_if_scaled_params(fe_lie)
 
     # mcmc_refit warns about the source fit's lb/ub, not about the declared bounds (#562).
     wb = NoLimits._warn_mcmc_refit_fit_bounds
