@@ -69,7 +69,9 @@ simulated probability `P(Y=1)` (Bernoulli) or PMF instead of percentile lines.
 
 # Keyword Arguments
 - `dm::Union{Nothing, DataModel} = nothing`: data model (inferred from `res` by default).
-- `n_simulations::Int = 100`: number of simulated datasets for the VPC envelopes.
+- `n_simulations::Int = 100`: number of simulated datasets for the VPC envelopes. Each has
+  new random effects from the fitted distribution; Pooled fits use their plug-in values.
+  MCMC and VI fits simulate one dataset per posterior draw instead (`mcmc_draws`).
 - `percentiles::Vector = [5, 50, 95]`: percentiles to display (distinct values in [0, 100], at least two);
   see above for the line styles and legend entries.
 - `show_obs_points::Bool = true`: overlay observed data points.
@@ -94,7 +96,7 @@ simulated probability `P(Y=1)` (Bernoulli) or PMF instead of percentile lines.
   `:quantile` when `bandwidth = nothing` and `:kernel` otherwise, so observed and
   simulated percentiles use the same estimator.
 - `constants_re::NamedTuple = NamedTuple()`: random-effect constants.
-- `mcmc_draws::Int = 1000`, `mcmc_warmup`: MCMC draw settings.
+- `mcmc_draws::Int = 1000`, `mcmc_warmup`: number of posterior draws of the fixed effects, and warmup draws to skip.
 - `style::PlotStyle = PlotStyle()`: visual style configuration.
 - `return_panel::Bool = false`: with a single scalar observable, return the built panel (an
   AlgebraOfGraphics panel) instead of a `Figure`, for composing several diagnostics into one figure via `combine_plots`.
@@ -224,33 +226,21 @@ function plot_vpc(
         is_discrete = dist_rep isa DiscreteDistribution
         is_bern = dist_rep isa Bernoulli
 
-        if is_mcmc
-            θ_draws, η_draws, _ = _posterior_drawn_params(
-                res, dm, constants_re_use, NamedTuple(), mcmc_draws, rng
+        # Every replicate draws new random effects from the fitted population, so that a wrong
+        # random-effects distribution shows. A Pooled fit estimates no spread of the random
+        # effects (it is part of the residual error): its model has the plug-in values.
+        θ_draws = is_mcmc ? _posterior_theta_draws(res, dm, mcmc_draws, rng) :
+            fill(get_params(res; scale = :untransformed), n_simulations)
+        η_pooled = get_result(res) isa PooledResult ? _pooled_eta_vec(dm, res) : nothing
+        for θ in θ_draws
+            η_vec = η_pooled === nothing ?
+                _eta_vec_from_levels(dm, _sample_random_effects_levels(dm, θ, constants_re_use, rng)) :
+                η_pooled
+            sim_x, sim_vals = _simulate_obs(
+                dm, θ, η_vec, obs_name, rng, x_axis_feature, marginal
             )
-            n_sim = length(θ_draws)
-            for s in 1:n_sim
-                sim_x, sim_vals = _simulate_obs(
-                    dm, θ_draws[s], η_draws[s], obs_name, rng, x_axis_feature, marginal
-                )
-                xs = reduce(vcat, sim_x)
-                ys = reduce(vcat, sim_vals)
-                append!(sim_x_all, xs)
-                append!(sim_y_all, ys)
-            end
-        else
-            for s in 1:n_simulations
-                θ = get_params(res; scale = :untransformed)
-                level_vals = _sample_random_effects_levels(dm, θ, constants_re_use, rng)
-                η_vec = _eta_vec_from_levels(dm, level_vals)
-                sim_x, sim_vals = _simulate_obs(
-                    dm, θ, η_vec, obs_name, rng, x_axis_feature, marginal
-                )
-                xs = reduce(vcat, sim_x)
-                ys = reduce(vcat, sim_vals)
-                append!(sim_x_all, xs)
-                append!(sim_y_all, ys)
-            end
+            append!(sim_x_all, reduce(vcat, sim_x))
+            append!(sim_y_all, reduce(vcat, sim_vals))
         end
 
         bad = isnan.(sim_y_all)

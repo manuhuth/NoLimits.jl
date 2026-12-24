@@ -70,7 +70,7 @@ using NoLimits: COLOR_ACCENT, COLOR_CI, COLOR_PRIMARY, COLOR_REFERENCE, COLOR_SE
     _mv_n_outcomes, _needs_rowwise_random_effects,
     _normalize_top_level_parameter_selection,
     _obs_component, _obs_marginals_or_throw, _obs_multivariate_info, _pad_limits, _pit_value, _posterior_drawn_params,
-    _posterior_fixed_means, _representative_dist,
+    _posterior_fixed_means, _posterior_theta_draws, _pooled_eta_vec, PooledResult, get_result, _representative_dist,
     _require_re_supported, _require_varying_covariate, _res_constants_re,
     _residual_metric_column, _residual_metric_label, _resolve_emission_row,
     _resolve_individuals, _resolve_levels, _resolve_n_bins, _resolve_obs_rows,
