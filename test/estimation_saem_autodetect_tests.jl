@@ -1329,6 +1329,7 @@ end
             U = RealPSDMatrix([1.0 0.0; 0.0 1.0], scale = :cholesky)
             q = RealNumber(0.1)
             lower = RealNumber(0.1)
+            K = RealPSDMatrix([1.0;;], scale = :cholesky)
         end
         @covariates begin
             t = Covariate()
@@ -1346,9 +1347,10 @@ end
             j = RandomEffect(Normal((u -> u * q)(1.0), 1.0); column = :ID)
             k = RandomEffect(Normal(lower, 1.0); column = :ID)
             l = RandomEffect(truncated(Normal(0.0, 1.0); lower = -5.0); column = :ID)
+            n = RandomEffect(Normal(0.0, sqrt(K[1, 1])); column = :ID)
         end
         @formulas begin
-            y ~ Normal(a[1] + b[1] + c[1] + d[1] + e[1] + f[1] + g + h[1] + i + j + k + l + p[1], σ)
+            y ~ Normal(a[1] + b[1] + c[1] + d[1] + e[1] + f[1] + g + h[1] + i + j + k + l + n + p[1], σ)
         end
     end
     df = DataFrame(ID = [1, 1, 2, 2], t = [0.0, 1.0, 0.0, 1.0], y = [0.1, 0.2, -0.1, 0.0])
@@ -1366,7 +1368,7 @@ end
     cfg = @test_logs (:warn, r"re_cov_params.c = :W occurs more than once") resolve(; re_cov_params = (; c = :W))
     @test cfg.re_cov_params == (;)
     # p is also in the outcome: U is taken about it, though the detection does not know this form
-    maps = (; re_cov_params = (; maps.re_cov_params..., h = :U), re_mean_params = (; maps.re_mean_params..., h = :p))
+    maps = (; re_cov_params = (; maps.re_cov_params..., h = :U, n = :K), re_mean_params = (; maps.re_mean_params..., h = :p))
     cfg = @test_logs (:warn, r"re_mean_params.h = :p occurs more than once") resolve(; maps...)
     @test cfg.re_cov_params == maps.re_cov_params && !haskey(cfg.re_mean_params, :h) && haskey(cfg.re_mean_offsets, :h)
     # One step is the M-step: the complete-data log-likelihood has no slope in what it updates.
@@ -1382,7 +1384,7 @@ end
     upd = NoLimits._saem_builtin_updates_from_smoothed_stats(
         dm, θ, stats, cfg.resid_var_param, cfg.hmm_emission_params, cfg.re_cov_params, cfg.re_mean_params
     )
-    @test issetequal(keys(upd), (:V, :v, :U, :m, :z, :σ))
+    @test issetequal(keys(upd), (:V, :v, :U, :K, :m, :z, :σ))
     foreach(s -> setproperty!(θ, s, upd[s]), keys(upd))
     slope = ForwardDiff.gradient(θ) do θ
         sum(NoLimits.complete_data_loglikelihood(dm, infos[n], θ, b; const_cache = cc) for n in 1:2 for b in bs[n])
@@ -1394,6 +1396,59 @@ end
         cfg = NoLimits._saem_resolve_closed_form_config(dm, opts; kw...)
         @test cfg.re_cov_params == (; g = :ω) && haskey(cfg.re_mean_offsets, :g) == about_μ
     end
+end
+
+@testset "SAEM closed form: maps that the update does not fit" begin
+    # The start values hide it: variances of 1, an identity matrix, β = 0 next to a large q.
+    model = @Model begin
+        @fixedEffects begin
+            m = RealNumber(0.5)
+            p = RealNumber(0.5)
+            q = RealNumber(1.0e6)
+            β = RealNumber(0.0)
+            v = RealNumber(1.0, scale = :log)
+            w = RealNumber(1.0, scale = :log)
+            V = RealPSDMatrix([1.0 0.0; 0.0 1.0], scale = :cholesky)
+            K = RealPSDMatrix([1.0;;], scale = :cholesky)
+            ρ = RealNumber(0.99)
+            σ = RealNumber(0.3, scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+            x = ConstantCovariate(constant_on = :ID)
+        end
+        @randomEffects begin
+            a = RandomEffect(MvNormal([0.0, 0.0], [v 0.5 * sqrt(v * w); 0.5 * sqrt(v * w) w]); column = :ID)
+            b = RandomEffect(MvNormal([0.0, 0.0], [V[2, 2] V[1, 2]; V[1, 2] V[1, 1]]); column = :ID)
+            c = RandomEffect(Normal(m, v * exp(x)); column = :ID)
+            d = RandomEffect(Normal(m, v * exp(β * m)); column = :ID)
+            e = RandomEffect(Normal(q + β * x, 1.0); column = :ID)
+            f = RandomEffect(Normal(0.0, K[1, 1]); column = :ID)
+            g = RandomEffect(Normal(log(p / (1 - p)), 1.0); column = :ID)
+            # fails at the first trial value, where ρ > 1
+            h = RandomEffect(MvNormal([0.0, 0.0], [1.0 ρ; ρ 1.0]); column = :ID)
+        end
+        @formulas begin
+            y ~ Normal(a[1] + b[1] + c + d + e + f + g + h[1], σ)
+        end
+    end
+    df = DataFrame(ID = [1, 1, 2, 2], t = [0.0, 1.0, 0.0, 1.0], x = [0.0, 0.0, 1.0, 1.0], y = [0.1, 0.2, -0.1, 0.0])
+    dm = DataModel(model, df; primary_id = :ID, time_col = :t)
+    resolve(opt, map; kw...) = NoLimits._saem_resolve_closed_form_config(
+        dm, NoLimits.SAEM(; builtin_stats = :closed_form, (; opt => map)...).saem; kw...
+    )
+    for (opt, map, what) in (
+            (:re_cov_params, (; a = (:v, :w)), "variances"), (:re_cov_params, (; b = :V), "variances"),
+            (:re_cov_params, (; d = :v), "standard deviation"), (:re_cov_params, (; f = :K), "variance"),
+            (:re_mean_params, (; c = :m), "mean"), (:re_mean_params, (; d = :m), "mean"), (:re_mean_params, (; e = :q), "mean"),
+            (:re_mean_params, (; g = :p), "mean"),   # moving p leaves the domain of log
+        )
+        cfg = @test_logs (:warn, Regex("does not hold the $what of .* and nothing else")) resolve(opt, map)
+        @test getfield(cfg, opt) == (;)
+    end
+    # with β held at 0, q is the mean
+    cfg = @test_logs min_level = Base.CoreLogging.Warn resolve(:re_mean_params, (; e = :q); constants = (; β = 0.0))
+    @test cfg.re_mean_params == (; e = :q)
 end
 
 @testset "no closed-form LogNormal mean when the sd differs between rows" begin

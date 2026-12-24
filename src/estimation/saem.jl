@@ -2296,46 +2296,70 @@ function _saem_mark_resid_used_elsewhere!(shared::Set{Symbol}, model, resid, sym
 end
 
 # What the closed-form update writes into a target: standard deviations for the scalar
-# Gaussian families, variances for the multivariate ones (the covariance for a matrix), the
-# mean for an exponential. `location` selects the mean target.
-_saem_update_writes(family::Symbol, location::Bool) = location ? "mean" :
-    family in (:normal, :lognormal) ? "standard deviation" : family === :exponential ? "mean" : "variances"
+# Gaussian families (the variance for a 1x1 matrix), variances for the multivariate ones (the
+# covariance for a matrix), the mean for an exponential. `location` selects the mean target.
+_saem_update_writes(family::Symbol, location::Bool, matrix::Bool) = location || family === :exponential ? "mean" :
+    !(family in (:normal, :lognormal)) ? "variances" : matrix ? "variance" : "standard deviation"
 function _saem_update_writes(d, family::Symbol, location::Bool, matrix::Bool)
     location && return _saem_re_location(d)
-    family in (:normal, :lognormal) && return Distributions.params(d)[2]
     family === :exponential && return Distributions.mean(d)
-    g = family === :mvnormal ? d : d.normal
-    return matrix ? Distributions.cov(g) : Distributions.var(g)
+    sd = family in (:normal, :lognormal) ? Distributions.params(d)[2] : nothing
+    return sd === nothing ? Distributions.cov(family === :mvnormal ? d : d.normal) : matrix ? abs2(sd) : sd
 end
 
 # True when the target holds what the update writes and sets nothing else in the distribution.
 # `MvNormal(μ, v)` reads `v` as standard deviations, `Normal(μ, sqrt(v))` as a variance, so the
 # target is compared with the distributions built from it (#453, #502, #621).
-function _saem_target_matches_update(dm::DataModel, re::Symbol, target, family::Symbol; location::Bool = false)
+function _saem_target_matches_update(
+        dm::DataModel, re::Symbol, target, family::Symbol; location::Bool = false, constants::NamedTuple = NamedTuple()
+    )
     family in (:normal, :lognormal, :mvnormal, :mvlognormal, :mvlogitnormal) ||
         (family === :exponential && !location) || return true
     syms = _saem_collect_target_symbols!(Symbol[], target)
     model = get_model(dm)
-    θ0 = get_θ0_untransformed(get_fixed(model))
+    fe = get_fixed(model)
     builder = create_random_effect_distribution(get_random(model))
-    dist(θ, ind) = getproperty(builder(θ, get_const_cov(ind), get_model_funs(model), get_helper_funs(model)), re)
-    same(a, b) = length(a) == length(b) && all(isapprox.(a, b; rtol = 1.0e-6, atol = 1.0e-12))
+    # one distribution per individual, `nothing` if the model fails at θ: a trial value must not stop the fit
+    dists(θ) = try
+        map(get_individuals(dm)) do ind
+            getproperty(builder(θ, get_const_cov(ind), get_model_funs(model), get_helper_funs(model)), re)
+        end
+    catch err
+        err isa InterruptException && rethrow()
+        nothing
+    end
+    # relative and tight, because the parameters can have any units
+    same(a, b; rtol = 1.0e-12) = length(a) == length(b) && all(isapprox.(a, b; rtol, atol = 1.0e-14 * maximum(abs, b)))
+    rest(d) = _saem_update_writes(d, family, !location, true)
+    # a little away from the start, where `β = 0` hides that `μ + β * x` is not `μ`
+    θt = get_θ0_transformed(fe)
+    near(h) = _apply_constants!(get_inverse_transform(fe)(θt .+ h .* (1 .+ abs.(θt)) .* (1 .+ 0.5 .* sin.(1:length(θt)))), constants)
+    hs = (0.01, -0.01, 1.0e-4, 0.0)   # the first one at which the model works
+    k = findfirst(h -> dists(near(h)) !== nothing, hs)
+    k === nothing && return false
+    θ0 = near(hs[k])
+    before = dists(θ0)
     # two values away from the start: at 1 a variance and a standard deviation agree
     return all((0.9, 0.8)) do c
         # unequal steps, so that another order of the elements shows
-        step = ComponentArray(c .+ 0.05 .* sin.(1:length(θ0)), getaxes(θ0))
+        steps(n) = c .+ 0.05 .* sin.(1:n)
+        step = ComponentArray(steps(length(θ0)), getaxes(θ0))
         θ = copy(θ0)
         for s in unique(syms)
             v = getproperty(θ0, s)
-            δ = v isa AbstractMatrix ? c : getproperty(step, s)
+            δ = v isa AbstractMatrix ? sqrt.(steps(size(v, 1)) .* steps(size(v, 1))') : getproperty(step, s)
             setproperty!(θ, s, location ? v .+ δ : v .* δ)
         end
         value = length(syms) == 1 ? getproperty(θ, syms[1]) : reduce(vcat, [getproperty(θ, s) for s in syms])
-        all(get_individuals(dm)) do ind
-            d = dist(θ, ind)
-            rest(d) = _saem_update_writes(d, family, !location, true)
-            same(_saem_update_writes(d, family, location, value isa AbstractMatrix), value) &&
-                (family === :exponential || same(rest(d), rest(dist(θ0, ind))))
+        matrix = value isa AbstractMatrix
+        # variances stand for a diagonal covariance
+        location || matrix || family in (:normal, :lognormal, :exponential) || (value = Diagonal(vcat(value)))
+        after = dists(θ)
+        # a mean of all levels is the maximizer only if they have the same spread
+        return after !== nothing && all(zip(after, before)) do (d, d0)
+            # a covariance may have a jitter
+            same(_saem_update_writes(d, family, location, matrix), value; rtol = location ? 1.0e-12 : 1.0e-6) &&
+                (family === :exponential || same(rest(d), rest(location ? first(before) : d0)))
         end
     end
 end
@@ -6400,11 +6424,12 @@ function _saem_resolve_closed_form_config(
             family = get(family_map, re, :unknown)
             # a detected `β + offset`: the offset is subtracted before the update
             holds = location && haskey(re_mean_offsets, re) && mean_of(re) === target ||
-                _saem_target_matches_update(dm, re, target, family; location = location)
+                _saem_target_matches_update(dm, re, target, family; location = location, constants = constants)
             elsewhere = holds && !isempty(_saem_re_target_used_elsewhere(get_model(dm), target, re))
             holds && !elsewhere && continue
+            matrix = target isa Symbol && getproperty(get_θ0_untransformed(get_fixed(get_model(dm))), target) isa AbstractMatrix
             why = elsewhere ? "occurs more than once in the model, and the closed-form update would use one place only" :
-                "does not hold the $(_saem_update_writes(family, location)) of $(re)'s distribution ($(getproperty(dists, re))) and nothing else, as the closed-form update assumes"
+                "does not hold the $(_saem_update_writes(family, location, matrix)) of $(re)'s distribution ($(getproperty(dists, re))) and nothing else$(location ? ", with one spread for all levels" : ""), as the closed-form update assumes"
             @warn "$(label): $(opt).$(re) = $(repr(target)) $(why). It is estimated by the numeric M-step."
             location && (re_mean_params = drop(re_mean_params, re))
             # the covariance is then centered on each level's prior mean if that is known or shared
