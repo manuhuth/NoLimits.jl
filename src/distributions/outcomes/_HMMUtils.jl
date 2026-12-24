@@ -443,7 +443,7 @@ function _hmm_dt_contract_vP(
         acc, vbar0, Pbars, v0, Ps, reps, ::Type{T}
     ) where {Tg, V, N, T <: ForwardDiff.Dual{Tg, V, N}}
     K = length(v0)
-    # by tag: under a nested pass v0 or Ps can lack the inner dual level of T
+    # match the tag, not T: these inputs may lack inner Dual levels that T has
     if eltype(v0) <: ForwardDiff.Dual{Tg}
         @inbounds for i in 1:K
             acc = _adj_acc(acc, vbar0[i], v0[i], T)

@@ -575,7 +575,8 @@ end
 
 # `grad`: optional analytic gradient of `obj` for the :fd_gradient backend. Needed when AD
 # through `obj` is not the total derivative, e.g. a Laplace objective whose inner modes b*
-# are re-solved in Float64 (AD at fixed b* misses the implicit db*/dθ term).
+# are re-solved in Float64 (AD at fixed b* misses the implicit db*/dθ term). `hess`: the Hessian
+# of the :ad_gradient backend, or `nothing`, and the reason for `nothing`.
 function _hessian_from_objective(
         obj::Function,
         x0::Vector{Float64};
@@ -583,11 +584,19 @@ function _hessian_from_objective(
         fd_abs_step::Real = 1.0e-4,
         fd_rel_step::Real = 1.0e-3,
         fd_max_tries::Int = 8,
-        grad = nothing
+        grad = nothing,
+        hess = nothing
     )
     backend_use = backend == :auto ? :forwarddiff : backend
-    backend_use == :forwarddiff || backend_use == :fd_gradient ||
-        error("Unsupported Hessian backend $(backend). Use :auto, :forwarddiff, or :fd_gradient.")
+    backend_use in (:forwarddiff, :fd_gradient, :ad_gradient) ||
+        error("Unsupported Hessian backend $(backend). Use :auto, :forwarddiff, :ad_gradient, or :fd_gradient.")
+
+    if backend_use == :ad_gradient
+        H, reason = hess(x0)
+        H === nothing || return H, :ad_gradient
+        @info "compute_uq: no exact Hessian of the marginal likelihood; using finite differences of its gradient." reason
+        backend_use = :fd_gradient
+    end
 
     grad_fun = grad !== nothing ? (x -> Float64.(grad(Float64.(x)))) : x -> begin
             xv = Float64.(x)

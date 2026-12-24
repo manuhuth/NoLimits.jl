@@ -39,6 +39,31 @@
   run the M-step `optimizer` in these iterations. Seeded SAEM results change.
 - `SAEM` warns after the fit when the data do not support a scalar random effect (shrinkage above
   90 %), for example because its SD is estimated at about zero. Estimates are unchanged.
+- Wald standard errors of `Laplace` and `FOCEI` fits, with `vcov = :hessian` and with
+  `vcov = :sandwich`, use the exact Hessian of the marginal likelihood instead of finite
+  differences of its gradient (#737). The same holds for `MCEM` and `SAEM` fits whose Wald
+  covariance uses the Laplace or FOCEI approximation. The new `hessian_backend = :ad_gradient`
+  is what `:auto` selects; `:fd_gradient` still selects the previous computation. `:auto` keeps
+  it for a `Distributions.Laplace` outcome and, with a message, where the exact Hessian is not
+  available, for example for random effects with a bounded support (`Gamma`, `Beta`,
+  `Exponential`). There is no step size to choose any more, and the Hessian stays accurate next
+  to a singular covariance matrix of normal random effects, where the finite differences could
+  be far off. For a model with few fixed effects in the observation model it takes the time of a
+  few gradients instead of two per parameter; the cost grows with the square of their number.
+  The first call for a model compiles longer.
+- A fixed effect that the data do not determine could get a finite standard error made of
+  finite-difference noise, for example one that acts only on an ODE state that is not observed.
+  The exact Hessian is singular there: `compute_uq` stops with the error that names such
+  parameters, or returns very large standard errors where rounding errors or an estimate that
+  is not exactly at the optimum leave a little curvature. With `pseudo_inverse = true` it
+  returns a very large variance for them.
+- A second-order outer optimizer of `Laplace` and `FOCEI`, for example
+  `OptimizationOptimJL.NewtonTrustRegion()`, gets the exact Hessian instead of finite
+  differences of the gradient (#737). It is built from the modes, factorizations and
+  derivatives that the gradient at the same point leaves behind. `LBFGS` stays the default.
+  `KrylovTrustRegion` gets products with that Hessian; before, its curvature held the empirical
+  Bayes modes fixed. Its default `optim_kwargs` now include `x_abstol = 1e-8`, without which it
+  does not stop after a rejected step.
 - New method `BayesVEM`: full variational Bayes for models with random effects (#734). It
   adds a Gaussian variational distribution of the free fixed effects on their transformed
   scale to `VEM` and maximizes the lower bound of `log p(y)` with the priors and the
@@ -206,9 +231,11 @@
   The gradient formula is unchanged; its Jacobians with respect to the fixed effects are
   replaced by vector-Jacobian products, one reverse pass per batch, while the fixed effects
   that enter `@formulas` or the ODE blocks keep the forward pass they share with the random
-  effects (for `Laplace` see the next entry). A network in a random-effect mean no longer multiplies the cost of a gradient by
-  its number of weights: on a head with 6,161 weights over 768-dimensional embeddings, 100
-  individuals, a Laplace gradient makes 6 network calls per individual instead of 517
+  effects (for `Laplace` see the next entry). The log-determinant term takes one model
+  evaluation per random effect of the batch, not one per entry of their Hessian (#737). A
+  network in a random-effect mean no longer multiplies the cost of a gradient by its number
+  of weights: on a head with 6,161 weights over 768-dimensional embeddings, 100
+  individuals, a Laplace gradient makes 3 network calls per individual instead of 516
   and agrees with the default gradient to about 1e-16 relative. The default `AutoForwardDiff()` path is unchanged and remains faster for small
   models. Batches on the nested (block-arrow), kink, support-edge or mixture paths, FOCE,
   the Hutchinson log-determinant gradient and the Wald Hessian keep forward mode. The
@@ -223,8 +250,8 @@
   multiplies the cost of a gradient by its number of weights: for a decoder on one random
   effect and a covariate, 20 individuals with 5 observations, one `objective_and_gradient`
   call (inner mode solve included) took 0.70 s and 669 network calls per individual in
-  forward mode against 0.011 s and 194 calls in reverse mode at 1,185 weights, and 9.4 s and
-  4,566 calls against 0.076 s and 206 calls at 10,501 weights, with the gradients equal to
+  forward mode against 0.011 s and 184 calls in reverse mode at 1,185 weights, and 9.4 s and
+  4,566 calls against 0.076 s and 196 calls at 10,501 weights, with the gradients equal to
   about 1e-16 relative. Where Enzyme cannot differentiate the observation model this way
   (for example under `Enzyme.API.strictAliasing!(false)`, which models with a numerical ODE
   need), those fixed effects move to the forward pass with one warning, and the failure is
@@ -351,6 +378,30 @@
 
 ### Bug fixes
 
+- Wald `vcov = :sandwich` with `pseudo_inverse = true` gave a small standard error for a
+  direction without curvature: the scores vanish along it, so the sandwich product did too. The
+  large variance of the pseudo-inverse is kept now, as for `vcov = :hessian`, where the curvature
+  is zero up to rounding errors. Where a little curvature is left, rounding errors of the product
+  could give wrong or negative variances; it is formed from the scores now. A variance estimated
+  at zero is also recognized as a boundary estimate with `vcov = :sandwich`.
+- `Laplace` on ODE models: where a solve failed only with the third derivatives of the outer
+  gradient, that gradient was silently zero for the batch in the fixed effects of the
+  observation model, for example for a term `x^h` with `2 <= h < 3` in a state that starts at 0.
+  It is `NaN` there now, which `nan_recovery` handles: by default the fit stops and is marked as
+  not converged, and with `nan_recovery = :fd` it continues with finite differences.
+- Wald `vcov = :sandwich` of `MLE`, `MAP`, `Pooled` and `PooledMap` fits took the scores of the
+  individuals by finite differences without a message, because automatic differentiation failed
+  on a type conversion. They are exact now.
+- Nested ForwardDiff derivatives of the log-likelihood of a hidden Markov outcome dropped the
+  derivatives of the transition matrix and of the initial probabilities when the emissions
+  carried more nested levels than these, for example in a mixed second derivative in a fixed
+  and a random effect. Gradients were not affected.
+- Higher derivatives of a continuous-time Markov outcome with an acyclic generator lost their
+  digits when two exit rates were nearly equal (`propagation_mode = :auto`). The matrix
+  exponential now takes over earlier, the more so the higher the derivative. This also concerns
+  the gradient of a `Laplace` fit, which takes third derivatives, at rates within a few percent.
+  At nearly equal rates the derivatives of a path-sum coefficient that is exactly zero were
+  dropped as well.
 - `Laplace` and `FOCEI` fits with `warm_starts = AcceptedWarmStarts(multistart_every = k)`
   could stop with a failed line search right after the multistart at an accepted iterate had
   replaced an empirical Bayes mode (#731). The mode with the higher log-joint can have the

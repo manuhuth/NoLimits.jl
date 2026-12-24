@@ -63,6 +63,14 @@ end
     @test NoLimits._phi_expm1(0.0) ≈ 1.0
     @test NoLimits._phi_expm1(1.0e-6) ≈ expm1(1.0e-6) / 1.0e-6 rtol = 1.0e-9
     @test NoLimits._phi_expm1(0.5) ≈ expm1(0.5) / 0.5 rtol = 1.0e-12
+    # Fourth derivatives, as in the exact Laplace Hessian, next to the removable singularity:
+    # φ⁗(z) = Σ z^j / (j! (j + 5)), and the even terms of that for sinhc.
+    d(f) = z -> ForwardDiff.derivative(f, z)
+    for z in (1.1e-4, 1.1e-3, 9.0e-3, 1.1e-2)
+        ref(js) = sum(z^j / (factorial(j) * (j + 5)) for j in js)
+        @test d(d(d(d(NoLimits._phi_expm1))))(z) ≈ ref(0:8) rtol = 1.0e-5
+        @test d(d(d(d(NoLimits._sinhc))))(z) ≈ ref(0:2:8) rtol = 1.0e-5
+    end
     # Bateman divided difference (e^{pΔ}-e^{qΔ})/(p-q): distinct, confluent, and
     # near-confluent (the sinh form must stay stable through p = q — no 1/(p-q)).
     p, q, Δ2 = -1.2, -0.4, 2.0

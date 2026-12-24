@@ -1735,6 +1735,12 @@ end
     uq0s = compute_uq(rn0; method = :wald, vcov = :sandwich, rng = Random.Xoshiro(1))
     @test NoLimits.get_uq_vcov(uq2; scale = :transformed) ≈
         NoLimits.get_uq_vcov(uq0s; scale = :transformed) rtol = 1.0e-3
+    # A small one does not turn a parameter into a boundary estimate, though H⁻¹ grows by 1/c.
+    dfn.w2 = fill(1.0e-5, nrow(dfn))
+    rn5 = fit_model(DataModel(mn, dfn; primary_id = :ID, time_col = :t, weights = :w2), NoLimits.MLE(); serialization = ser)
+    uq5 = compute_uq(rn5; method = :wald, rng = Random.Xoshiro(1))
+    @test isempty(NoLimits.get_uq_diagnostics(uq5).at_support_boundary)
+    @test NoLimits.get_uq_vcov(uq5) ≈ NoLimits.get_uq_vcov(uq0s) rtol = 1.0e-2
     # :hessian and :profile (also via :auto + interval = :profile) are rejected with weights.
     @test_throws ArgumentError compute_uq(rn2; method = :wald, vcov = :hessian)
     @test_throws r"vcov = :hessian.*likelihood_weights" compute_uq(rn2; method = :wald, vcov = :hessian)
@@ -1807,6 +1813,8 @@ end
     @test NoLimits.get_likelihood_weights(dm0) === nothing
     @test NoLimits.get_likelihood_weights(dmr) == [0.5, 3.0, 1.5, 0.25]
     @test NoLimits.get_weights(dmr) === nothing
+    # above 1 they are no common factor of the marginal likelihood
+    @test NoLimits._marginal_weight(dmr) ≈ (0.5 + 1 + 1 + 0.25) / 4
     θ = NoLimits.get_θ0_untransformed(NoLimits.get_fixed(model))
     # The modes of η_s are found also when the spread of η_e is almost 0 (block-arrow and dense batch).
     θs = copy(θ)

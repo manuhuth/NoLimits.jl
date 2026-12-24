@@ -89,7 +89,8 @@ function _ct_hmm_probabilities_pathsum_dag(
         initial_p::AbstractVector{<:Real},
         Δt::Real;
         atol::Real = 0.0,
-        explicit::Bool = false
+        explicit::Bool = false,
+        adjoint::Bool = false
     )
     n_states = size(transition_matrix, 1)
     adj = _ct_hmm_adjacency(transition_matrix; atol = atol)
@@ -108,6 +109,13 @@ function _ct_hmm_probabilities_pathsum_dag(
     Tprob = promote_type(eltype(transition_matrix), eltype(initial_p), typeof(Δt))
     C = zeros(Tprob, n_states, n_states) # row j: coefficients for exp(-λ[r] t)
     eps_tol = Tprob(atol)
+    # The n-th derivative of the 1/d terms below loses about n!·eps/gap^(n+1), n the number of
+    # nested Dual levels. Explicit :pathsum throws below the gap, so it accepts the loss for a
+    # gradient and more of it for the Hessian of a marginal likelihood (four levels, one of which
+    # `_hmm_ct_adjoint_values` takes off).
+    n_ad = _dual_depth(Tprob)
+    min_gap = explicit && n_ad + adjoint < 4 ? 1.0e-4 :
+        max(1.0e-4, (factorial(n_ad) * eps() / (explicit ? 1.0e-4 : 1.0e-10))^(1 / (n_ad + 1)))
 
     # Solve lower-triangular-in-topological-order coefficient system:
     # p_j(t) = sum_r C[j,r] exp(-λ_r t)
@@ -124,11 +132,10 @@ function _ct_hmm_probabilities_pathsum_dag(
             d = λ[j] - λ[r]
             # relative gate: for nearly equal rates the 1/d terms cancel catastrophically
             λmax = max(abs(λ[j]), abs(λ[r]))
-            if abs(d) <= max(eps_tol, 1.0e-4 * λmax)
+            if abs(d) <= max(eps_tol, min_gap * λmax)
                 # Explicit :pathsum drops a negligible resonance term (relative floor, so
                 # rescaling time does not change the result); :auto hands it to expv.
-                rhs_tol = explicit ? max(eps_tol, 1.0e-10 * λmax) : eps_tol
-                abs(rhs) <= rhs_tol || return nothing
+                _ct_hmm_negligible(rhs, λ[j], λ[r], explicit ? 1.0e-10 : 0.0, atol) || return nothing
                 C[j, r] = zero(Tprob)
             else
                 C[j, r] = rhs / d
@@ -189,6 +196,17 @@ const _CT_HMM_PATHSUM_RTOL = 1.0e-8
 # and stripping only one layer handed a Dual matrix to `eigvals` (MethodError eigvals!).
 @inline _ct_hmm_primal(x::Real) = x
 @inline _ct_hmm_primal(x::ForwardDiff.Dual) = _ct_hmm_primal(ForwardDiff.value(x))
+
+# Largest magnitude among the value and the partials of every level.
+@inline _ct_hmm_absmax(x::Real) = abs(x)
+@inline _ct_hmm_absmax(x::ForwardDiff.Dual) =
+    max(_ct_hmm_absmax(ForwardDiff.value(x)), maximum(_ct_hmm_absmax, ForwardDiff.partials(x); init = 0.0))
+
+# Whether x is negligible next to the rates a and b, in value and, since a term that is zero only
+# in value still has derivatives, together with its partials.
+_ct_hmm_negligible(x, a, b, rtol, atol) = all((abs ∘ _ct_hmm_primal, _ct_hmm_absmax)) do f
+    f(x) <= max(atol, rtol * max(f(a), f(b)))
+end
 
 # Returns the spectral gap of Q: slowest decay rate -Re(λ) over non-zero eigenvalues
 # (|λ| overstates the decay of complex pairs, e.g. for cyclic generators).
@@ -400,7 +418,8 @@ function _ct_hmm_probabilities_hidden_states(
         Δt::Real;
         mode::Symbol = :auto,
         atol::Real = 0.0,
-        kmin::Int = size(transition_matrix, 1)
+        kmin::Int = size(transition_matrix, 1),
+        adjoint::Bool = false
     )
     _ct_hmm_validate_mode(mode)
 
@@ -418,7 +437,7 @@ function _ct_hmm_probabilities_hidden_states(
 
     if mode == :pathsum || mode == :auto
         p = _ct_hmm_probabilities_pathsum_dag(
-            transition_matrix, initial_p, Δt; atol = atol, explicit = mode == :pathsum
+            transition_matrix, initial_p, Δt; atol = atol, explicit = mode == :pathsum, adjoint = adjoint
         )
         if p !== nothing
             return p
@@ -477,7 +496,8 @@ Implements the `Distributions.jl` interface.
   short gaps or nearly equal exit rates. It counts as ill-conditioned when its round-off
   bound exceeds `1e-8` times a state probability; an explicit `:pathsum` then throws an
   error that also stops a fit (use `:auto` or `:expv`). It also throws for cyclic
-  generators.
+  generators. Derivatives lose their digits earlier, so for them `:auto` also takes the matrix
+  exponential at close exit rates.
 """
 struct ContinuousTimeDiscreteStatesHMM{
         M <: AbstractMatrix{<:Real},
@@ -681,7 +701,9 @@ function _hmm_ct_filter_values(x::Vector{V}, n::Int, K::Int, mode::Symbol, obser
     @inbounds for t in 1:n
         E = get(props, Δts[t], nothing)
         if E === nothing
-            qs[:, t] .= _ct_hmm_probabilities_hidden_states(Qp, view(vs, :, t), Δts[t]; mode = mode, kmin = kmin)
+            qs[:, t] .= _ct_hmm_probabilities_hidden_states(
+                Qp, view(vs, :, t), Δts[t]; mode = mode, kmin = kmin, adjoint = true
+            )
         else
             mul!(view(qs, :, t), transpose(E), view(vs, :, t))
         end

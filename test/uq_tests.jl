@@ -204,6 +204,8 @@ end
     # :auto is :forwarddiff for MLE
     uq_ad = compute_uq(res; method = :wald, hessian_backend = :forwarddiff, n_draws = 30, rng = Random.Xoshiro(1))
     @test get_uq_vcov(uq_ad) == get_uq_vcov(uq)
+    # the exact Laplace/FOCEI Hessian
+    @test_throws ArgumentError compute_uq(res; method = :wald, hessian_backend = :ad_gradient)
 end
 
 @testset "UQ Wald for MAP" begin
@@ -312,9 +314,17 @@ end
     @test get_uq_source_method(uq) == :laplace
     @test get_uq_parameter_names(uq) == [:a, :ω]
     @test size(get_uq_vcov(uq)) == (2, 2)
-    @test get_uq_vcov(uq; scale = :transformed) ≈ _uq_re_exact_vcov(:hessian) rtol = 1.0e-3
+    # exact Hessian by default (#737), finite differences on request
+    @test get_uq_vcov(uq; scale = :transformed) ≈ _uq_re_exact_vcov(:hessian) rtol = 1.0e-8
+    uq_fd = compute_uq(res; method = :wald, hessian_backend = :fd_gradient, n_draws = 30)
+    @test_logs (:warn, r"were not used: the Hessian is exact") match_mode = :any compute_uq(
+        res; method = :wald, fd_abs_step = 1.0e-3, n_draws = 30
+    )
+    @test get_uq_diagnostics(uq_fd).hessian_backend == :fd_gradient
+    @test get_uq_vcov(uq_fd; scale = :transformed) ≈ _uq_re_exact_vcov(:hessian) rtol = 1.0e-3
     @test size(get_uq_draws(uq)) == (30, 2)
     d = get_uq_diagnostics(uq)
+    @test d.hessian_backend == :ad_gradient
     @test haskey(d, :hessian_reduced)
     @test haskey(d, :inactive_fixed_effects_held_constant)
     @test d.hessian_reduced
@@ -407,6 +417,23 @@ end
         @test all(isfinite, V)
         @test isapprox(V, V'; rtol = 1.0e-10, atol = 1.0e-10)
         @test size(get_uq_draws(uq)) == (40, n_coords)
+
+        # At t = 0 the data say nothing about η[2]: Ω_2_1 and Ω_2_2 are named and do not disturb
+        # Ω_1_1, whose standard error has a closed form at fixed a and σ.
+        scale === :cholesky || continue
+        df0 = _uq_psd_re_df()
+        df0.t .= 0.0
+        a, σ, ω = 0.13, 0.07, 0.134
+        θ0 = ComponentArray(a = a, σ = σ, Ω = [ω 0.0; 0.3 0.1] * [ω 0.3; 0.0 0.1])
+        res0 = NoLimits.build_fit_result(
+            DataModel(model, df0; primary_id = :ID, time_col = :t), NoLimits.Laplace(), θ0; objective = 1.0
+        )
+        @test_throws r"Ω_2_(1, Ω_2_2|2, Ω_2_1) are only weakly" compute_uq(res0; method = :wald)
+        se = sqrt.(diag(get_uq_vcov(compute_uq(res0; method = :wald, pseudo_inverse = true, n_draws = 10); scale = :transformed)))
+        S = sum(abs2, vec(mean(reshape(df0.y, 3, 12); dims = 1)) .- a)
+        v = ω^2 + σ^2 / 3
+        @test se[1] ≈ inv(sqrt((S / v^3 - 6 / v^2) * 4ω^4 + (6 / v - S / 2v^2) * 4ω^2)) rtol = 1.0e-6
+        @test all(>(1.0e5), se[2:3])
     end
 end
 
@@ -906,9 +933,15 @@ end
     @test get_uq_vcov(uq; scale = :transformed) ≈ _uq_exact_vcov(
         (q, y) -> -sum(logpdf.(Normal(q[1], exp(q[2])), y)), [df.y[df.ID .== i] for i in 1:4],
         collect(get_params(res; scale = :transformed)), :sandwich
-    ) rtol = 1.0e-12   # exact scores, no finite differences
+    ) rtol = 1.0e-9   # scores by AD, not finite differences
     d = get_uq_diagnostics(uq)
     @test d.vcov == :sandwich
+    # weight 0 removes an individual, also when its squared score overflows
+    dfw = vcat(df, DataFrame(ID = 5, t = [0.0, 1.0], y = 1.0e150))
+    dfw.w = [id == 5 ? 0.0 : 1.0 for id in dfw.ID]
+    resw = fit_model(DataModel(model, dfw; primary_id = :ID, time_col = :t, weights = :w), NoLimits.MLE())
+    @test get_uq_vcov(compute_uq(resw; method = :wald, n_draws = 30); scale = :transformed) ≈
+        get_uq_vcov(uq; scale = :transformed) rtol = 1.0e-6
 end
 
 @testset "UQ Wald sandwich for Laplace" begin
@@ -919,9 +952,21 @@ end
     @test get_uq_backend(uq) == :wald
     @test get_uq_source_method(uq) == :laplace
     @test size(get_uq_vcov(uq)) == (2, 2)
-    @test get_uq_vcov(uq; scale = :transformed) ≈ _uq_re_exact_vcov(:sandwich) rtol = 1.0e-3
+    @test get_uq_vcov(uq; scale = :transformed) ≈ _uq_re_exact_vcov(:sandwich) rtol = 1.0e-8
     d = get_uq_diagnostics(uq)
     @test d.vcov == :sandwich
+    @test d.hessian_backend == :ad_gradient
+end
+
+@testset "no exact Hessian: finite differences with the reason" begin
+    A = [2.0 0.5; 0.5 1.0]
+    hess(f) = NoLimits._hessian_from_objective(
+        x -> x' * A * x / 2, [0.3, -0.2]; backend = :ad_gradient, fd_abs_step = 1.0e-4,
+        fd_rel_step = 1.0e-3, fd_max_tries = 8, grad = x -> A * x, hess = f
+    )
+    @test hess(_ -> (A, "")) == (A, :ad_gradient)
+    H, backend = @test_logs (:info, r"finite differences") hess(_ -> (nothing, "why"))
+    @test H ≈ A && backend == :fd_gradient
 end
 
 @testset "UQ Wald for MCEM via Laplace approximation" begin
@@ -1597,6 +1642,29 @@ end
     @test all(diag(bn)[1:2] .> 1.0e7) && bn[3, 3] ≈ 0.5
     bl, negl = @test_logs (:warn, r"weakly identified") split([4.0 1.0 0.0; 1.0 3.0 0.0; 0.0 0.0 -1.0e-9], [false, false, true])
     @test negl === nothing
+    # A direction without any curvature: an error, but not next to a saddle. The scores vanish
+    # along it as well, and the sandwich keeps its large variance.
+    Hs = [1.0 1.0 0.0; 1.0 1.0 0.0; 0.0 0.0 2.0]
+    @test_throws r"Parameter\(s\) [ab] are only weakly identified" split(Hs)
+    @test_logs (:warn, r"weakly identified") split([1.0 1.0 0.0; 1.0 1.0 0.0; 0.0 0.0 -2.0])
+    bs, _ = @test_logs (:warn,) match_mode = :any split(Hs; pinv = true)
+    Vs = NoLimits._wald_sandwich(bs, [1.0 0.0; 1.0 0.0; 0.0 sqrt(2.0)], Hs, none)
+    @test all(diag(Vs)[1:2] .> 1.0e7) && Vs[3, 3] ≈ 0.5
+    @test NoLimits._wald_sandwich(inv(Hp), cholesky(B).L, Hp, none) ≈ inv(Hp) * B * inv(Hp)
+    # Where a little curvature is left, rounding errors of the scores must not grow into variances.
+    v = normalize([0.0, 0.3, 0.7])
+    for seed in 1:20
+        G = (I - v * v') * randn(Xoshiro(seed), 3, 25)
+        H = G * G' + 1.0e-9 * v * v'
+        br, _ = Test.collect_test_logs(() -> split((H + H') / 2; pinv = true))[2]
+        @test NoLimits._wald_sandwich(br, G, H, none) ≈ pinv(G * G'; rtol = 1.0e-8) rtol = 1.0e-3
+    end
+    # nor is a log-scale coordinate whose curvature is rounding noise determined by its scores
+    for h in (1.0e-14, -1.0e-14)
+        Hr, uf = [4.0 1.0 0.0; 1.0 3.0 0.0; 0.0 0.0 h], [false, false, true]
+        br, _ = Test.collect_test_logs(() -> split(Hr, uf; pinv = true))[2]
+        @test NoLimits._wald_sandwich(br, zeros(3, 3), Hr, uf)[3, 3] > 1.0e7
+    end
     @test bl[3, 3] ≈ 1.0e9 && bl[1:2, 1:2] ≈ inv([4.0 1.0; 1.0 3.0])
 end
 

@@ -87,13 +87,16 @@ Four backends are supported:
 - `level::Real = 0.95`: nominal coverage level for the intervals.
 - `pseudo_inverse::Bool = false`: use the Moore-Penrose pseudo-inverse for singular
   Hessians (Wald only).
-- `hessian_backend::Symbol = :auto`: Hessian computation backend, `:auto`, `:forwarddiff` or
-  `:fd_gradient`. `:auto` uses `:forwarddiff` for `MLE`, `MAP`, `Pooled`, `PooledMap` and
-  `GHQuadrature` fits and `:fd_gradient` otherwise. A Laplace/FOCEI Hessian (also the
-  approximation for `MCEM`/`SAEM`) differences the exact marginal gradient with the modes
-  re-solved at every evaluation; `:forwarddiff` is an `ArgumentError` there, since AD of that
-  objective holds the modes fixed.
-- `fd_abs_step`, `fd_rel_step`, `fd_max_tries`: finite-difference Hessian settings.
+- `hessian_backend::Symbol = :auto`: Hessian computation backend, `:auto`, `:forwarddiff`,
+  `:ad_gradient` or `:fd_gradient`. `:auto` uses `:forwarddiff` for `MLE`, `MAP`, `Pooled`,
+  `PooledMap` and `GHQuadrature` fits. A Laplace/FOCEI Hessian (also the approximation for
+  `MCEM`/`SAEM`) uses `:ad_gradient`: the exact Hessian of the marginal likelihood, including
+  the dependence of the modes on the parameters. `:fd_gradient`, finite differences of the
+  exact marginal gradient with the modes re-solved at every evaluation, is used for a
+  `Distributions.Laplace` outcome and, with a message, where `:ad_gradient` is not available.
+  `:forwarddiff` is an `ArgumentError` there, since AD of that objective holds the modes fixed.
+- `fd_abs_step`, `fd_rel_step`, `fd_max_tries`: settings of `:fd_gradient`, and of the batch
+  scores of `GHQuadrature` with `vcov = :sandwich`.
 - `n_draws::Int = 2000`: number of Gaussian draws generated for Wald UQ, and the number of
   posterior samples drawn from a VI fit when `mcmc_draws` is not set. Chain UQ of an MCMC
   fit (and `:mcmc_refit`) uses every post-warm-up draw unless `mcmc_draws` is set.
@@ -185,7 +188,7 @@ function compute_uq(
     for (name, v, allowed) in (
             ("vcov", vcov, (:auto, :hessian, :sandwich)),
             ("re_approx", re_approx, (:auto, :focei, :laplace)),
-            ("hessian_backend", hessian_backend, (:auto, :forwarddiff, :fd_gradient)),
+            ("hessian_backend", hessian_backend, (:auto, :forwarddiff, :ad_gradient, :fd_gradient)),
         )
         v in allowed || error("$(name) must be one of $(allowed). Got :$(v).")
     end
@@ -235,6 +238,8 @@ function compute_uq(
             error("For Wald UQ, vcov must be :hessian or :sandwich.")
         # every :wald_re Hessian except GHQuadrature's is a Laplace/FOCEI one
         src_w = get_method(res)
+        hessian_backend === :ad_gradient && (uq_family(src_w) != :wald_re || src_w isa GHQuadrature) &&
+            throw(ArgumentError("hessian_backend = :ad_gradient is the Laplace/FOCEI Hessian; $(nameof(typeof(src_w))) uses :forwarddiff (:auto)."))
         hessian_backend === :forwarddiff && uq_family(src_w) == :wald_re &&
             !(src_w isa GHQuadrature) && throw(_re_forwarddiff_error(src_w))
         # A non-finite objective means the likelihood short-circuits to a constant, which

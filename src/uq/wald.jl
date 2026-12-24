@@ -126,8 +126,7 @@ end
 # on them, while `_wald_affected` selects the others for NaN. A negative eigenvalue within
 # noise becomes a large variance, as in `_wald_pinv`.
 function _wald_bread_split(H::AbstractMatrix, pseudo_inverse::Bool, active_names, unit_free)
-    bread = _wald_bread(H, pseudo_inverse, active_names)
-    isposdef(Symmetric(H)) && return bread, nothing
+    isposdef(Symmetric(H)) && return _wald_bread(H, pseudo_inverse, active_names), nothing
     d, _ = _corr_scale(H)
     # a log-type coordinate with curvature below 1 is flat, not in small units
     d[unit_free] .= max.(d[unit_free], 1.0)
@@ -136,7 +135,11 @@ function _wald_bread_split(H::AbstractMatrix, pseudo_inverse::Bool, active_names
     λmax = maximum(abs, λ)
     floor_λ = eps(Float64) * λmax * length(λ)
     bad = findall(<(-_WALD_NEG_RTOL * λmax), λ)
-    weak = findall(l -> -_WALD_NEG_RTOL * λmax <= l < -floor_λ, λ)
+    # A singular Hessian is an error (or a pseudo-inverse) only without a saddle: next to one the
+    # message would blame the identification. Its flat directions get a large variance here.
+    isempty(bad) && _wald_bread(H, pseudo_inverse, active_names)
+    flat = isempty(bad) ? -floor_λ : λmax / _WALD_INV_MAX_COND
+    weak = findall(l -> -_WALD_NEG_RTOL * λmax <= l < flat, λ)
     isempty(weak) ||
         @warn "Wald covariance: the curvature of the objective is zero up to numerical noise in $(length(weak)) direction(s); the standard errors for these parameters are large because they are only weakly identified." parameters = _wald_weak_names(V, weak, active_names)
     part(idx) = (V[:, idx] * Diagonal(inv.(max.(abs.(λ[idx]), floor_λ))) * V[:, idx]') ./ (d .* d')
@@ -146,6 +149,25 @@ function _wald_bread_split(H::AbstractMatrix, pseudo_inverse::Bool, active_names
     load = abs2.(V[:, bad])
     load = vec(maximum(load ./ maximum(load; dims = 1); dims = 2))
     return bread, (; part = part(bad), load = load, min_eig_rel = λ[1] / λmax)
+end
+
+# Sandwich covariance from the scores `G`, one column per cluster. `bread * (G * G') * bread'` would
+# multiply the rounding errors of the meat twice by a large variance. The scores carry nothing
+# along a direction without curvature, so the product alone gives a small variance there
+# (0 * Inf); keep the large one of `_wald_pinv`.
+function _wald_sandwich(bread::AbstractMatrix, G::AbstractMatrix, H::AbstractMatrix, unit_free)
+    A = bread * G
+    M = A * A'
+    d, _ = _corr_scale(H)
+    d[unit_free] .= max.(d[unit_free], 1.0)   # as in `_wald_bread_split`
+    E = eigen(Symmetric(H ./ (d .* d')))
+    smax = maximum(abs, E.values)
+    flat = findall(<=(smax / _WALD_INV_MAX_COND), abs.(E.values))
+    if !isempty(flat)
+        V = E.vectors[:, flat] ./ d
+        M += V * Diagonal(inv.(max.(abs.(E.values[flat]), eps(Float64) * smax * length(d)))) * V'
+    end
+    return Matrix{Float64}(0.5 .* (M .+ M'))
 end
 
 # Indices of the parameters without a Wald standard error: they load on a negative direction,
@@ -393,7 +415,7 @@ function _finalize_wald_uqresult(
         active_names, active_kinds, θu_from_active, Vt_raw, backend_used, vcov,
         pseudo_inverse, n_draws, level, rng, method_sym, extra_diag, weighted::Bool = false;
         method = nothing, fit_constants = NamedTuple(), fit_bounds = nothing,
-        affected::Vector{Int} = Int[], neg = nothing
+        affected::Vector{Int} = Int[], neg = nothing, bread = nothing
     )
     Vt, vcov_diag = _project_psd_covariance(
         Vt_raw; fallbacks = _wald_fallback_methods(method_sym, weighted)
@@ -480,7 +502,12 @@ function _finalize_wald_uqresult(
     ]
     Vn_use = _cov_from_draws(all(Vn_rows) ? Vn_src : Vn_src[Vn_rows, :])
     Vn_use = _wald_closed_form_natural_vcov(Vn_use, est_t, Vt, active_kinds)
-    at_boundary = _wald_support_boundary!(Vn_use, se_t, active_kinds, active_names)
+    # The sandwich SE of a collapsed variance stays of order 1 (curvature and scores vanish at the
+    # same rate), so the check uses the bread as well, times the mean weight: a common factor of
+    # the weights cancels in the sandwich.
+    se_check = bread === nothing ? se_t :
+        [j in affected ? 0.0 : max(se_t[j], sqrt(max(bread[j, j], 0.0))) for j in eachindex(se_t)]
+    at_boundary = _wald_support_boundary!(Vn_use, se_check, active_kinds, active_names)
     at_bound = _wald_at_bound(fe, method, free_names, active_idx, active_names, est_t, se_bound, fit_constants, fit_bounds)
     # Fewer than two usable draws leaves the sampled moments undefined. The closed forms
     # above still fill the :identity and :log coordinates exactly; the rest would read as
@@ -728,9 +755,8 @@ function _compute_uq_wald_no_re(
             _wald_fallback_methods(_method_symbol(method), _has_likelihood_weights(dm)) * "."
     )
 
-    bread, neg = _wald_bread_split(
-        H_active, pseudo_inverse, active_names, _wald_unit_free(fe, free_names)[active_idx]
-    )
+    unit_free = _wald_unit_free(fe, free_names)[active_idx]
+    bread, neg = _wald_bread_split(H_active, pseudo_inverse, active_names, unit_free)
     affected = _wald_affected(bread, neg)
 
     meat_diag = NamedTuple()
@@ -738,8 +764,9 @@ function _compute_uq_wald_no_re(
         copy(bread)
     elseif vcov == :sandwich
         ll_cache_local = ll_cache isa Vector ? ll_cache[1] : ll_cache
-        B = zeros(Float64, length(active_idx), length(active_idx))
+        G = zeros(Float64, length(active_idx), length(get_individuals(dm)))
         for i in eachindex(get_individuals(dm))
+            iszero(_ind_weight(dm, i)) && continue   # as in the fit: the score may not be finite
             ind_i = view(get_individuals(dm), i:i)
             layout_i = is_pooled ? _pooled_ind_layout(pooled_layout, i) : nothing
             obj_i = function (x_active::AbstractVector)
@@ -761,13 +788,12 @@ function _compute_uq_wald_no_re(
                 fd_rel_step = fd_rel_step,
                 fd_max_tries = fd_max_tries
             )
-            B .+= _ind_weight(dm, i)^2 .* (g * g')
+            G[:, i] .= _ind_weight(dm, i) .* g
         end
-        B = 0.5 .* (B .+ B')
+        B = G * G'
         meat_diag = _wald_meat_diag(B, H_active, length(get_individuals(dm)), _has_likelihood_weights(dm))
         affected = _wald_affected(bread, neg, B)
-        M = bread * B * bread'
-        Matrix{Float64}(0.5 .* (M .+ M'))
+        _wald_sandwich(bread, G, H_active, unit_free)
     else
         error("Unsupported vcov=$(vcov). Use :hessian or :sandwich.")
     end
@@ -778,7 +804,7 @@ function _compute_uq_wald_no_re(
         pseudo_inverse, n_draws, level, rng, _method_symbol(method), meat_diag,
         _has_likelihood_weights(dm); method = method,
         fit_constants = _fit_kw(res, :constants, NamedTuple()),
-        fit_bounds = _fit_kw(res, :fit_bounds, nothing), affected = affected, neg = neg
+        fit_bounds = _fit_kw(res, :fit_bounds, nothing), affected = affected, bread = _mean_weight(dm) .* bread, neg = neg
     )
 end
 
@@ -995,10 +1021,10 @@ function _compute_uq_wald_re(
     end
 
     # Laplace/FOCEI: the objective re-solves the modes b* in Float64, so AD through it is
-    # only the partial derivative at fixed b*; the Hessian differences the analytic
-    # gradient (with the implicit db*/dθ term) instead.
+    # only the partial derivative at fixed b*; the Hessian comes from the analytic gradient
+    # (with the implicit db*/dθ term) instead.
     inner_fd = approx_method isa GHQuadrature ? nothing : _wald_tight_inner(approx_method.inner)
-    grad_active = approx_method isa GHQuadrature ? nothing : function (x_active)
+    grad_active = approx_method isa GHQuadrature ? nothing : function (x_active; keep_hess = false)
             θu = _θu_from_active(x_active)
             obj, g, _ = _laplace_objective_and_grad(
                 dm, batch_infos, θu, const_cache, ll_cache, ebe_cache;
@@ -1008,7 +1034,8 @@ function _compute_uq_wald_re(
                 multistart = approx_method.multistart,
                 rng = Random.Xoshiro(seed),
                 serialization = serialization_use,
-                hmode = hmode_use
+                hmode = hmode_use,
+                keep_hess = keep_hess
             )
             isfinite(obj) || return fill(NaN, length(x_active))
             g_u = collect(g)
@@ -1026,12 +1053,24 @@ function _compute_uq_wald_re(
             J = ForwardDiff.jacobian(x -> collect(_θu_from_active(x)), x_active)
             return J' * g_u
     end
+    hess_extra = use_penalty || extra_use !== nothing ?
+        θu -> (use_penalty ? _penalty_value(θu, penalty_use) : 0.0) + (extra_use === nothing ? 0.0 : extra_use(θu)) :
+        nothing
+    function hess_active(x_active)
+        grad_active(x_active; keep_hess = true)
+        return _laplace_outer_hess(
+            hess_extra, _θu_from_active, x_active, dm, batch_infos, const_cache, ll_cache, ebe_cache;
+            serialization = serialization_use, hmode = hmode_use
+        )
+    end
+    # #670: only a Distributions.Laplace outcome is checked for a kink at the estimate
+    kinked = _any_nonsmooth_outcome(dm, batch_infos, _θu_from_active(xhat_active), const_cache, ll_cache)
     hess_backend_use = if hessian_backend != :auto
         hessian_backend
     elseif approx_method isa GHQuadrature
         :forwarddiff
     else
-        :fd_gradient
+        kinked ? :fd_gradient : :ad_gradient
     end
     H_active, backend_used = _hessian_from_objective(
         obj_active, xhat_active;
@@ -1039,8 +1078,11 @@ function _compute_uq_wald_re(
         fd_abs_step = fd_abs_step,
         fd_rel_step = fd_rel_step,
         fd_max_tries = fd_max_tries,
-        grad = grad_active
+        grad = grad_active,
+        hess = hess_active
     )
+    backend_used === :ad_gradient && (fd_abs_step, fd_rel_step, fd_max_tries) != (1.0e-4, 1.0e-3, 8) &&
+        @warn "fd_abs_step, fd_rel_step and fd_max_tries were not used: the Hessian is exact. Pass hessian_backend = :fd_gradient for finite differences."
     H_active = 0.5 .* (H_active .+ H_active')
     if lou_mc !== nothing
         # An indefinite marginal Hessian would give NaN (#602), a singular one no inverse. Also a
@@ -1054,29 +1096,22 @@ function _compute_uq_wald_re(
         @warn "$(lou_mc.msg); Wald UQ uses the FOCEI/Laplace marginal Hessian instead. Refit with a larger `louis_draws` to use the Louis information." status = :monte_carlo_error
     end
 
-    # #670: only a Distributions.Laplace outcome is checked for a kink at the estimate
-    c_ns = ll_cache isa AbstractVector ? first(ll_cache) : ll_cache
-    θu_hat = _θu_from_active(xhat_active)
-    at_kink = any(batch_infos) do info
-            get_n_b(info) > 0 &&
-            _nonsmooth_class(dm, info, θu_hat, zeros(get_n_b(info)), const_cache, c_ns) != 0
-    end ? _wald_at_kink(
+    at_kink = kinked ? _wald_at_kink(
             grad_active === nothing ? (x -> ForwardDiff.gradient(obj_active, x)) : grad_active,
             xhat_active, active_names,
             _wald_fallback_methods(_method_symbol(source_method), _has_likelihood_weights(dm));
             abs_step = fd_abs_step, rel_step = fd_rel_step
         ) : Symbol[]
 
-    bread, neg = _wald_bread_split(
-        H_active, pseudo_inverse, active_names, _wald_unit_free(fe, free_names)[active_idx]
-    )
+    unit_free = _wald_unit_free(fe, free_names)[active_idx]
+    bread, neg = _wald_bread_split(H_active, pseudo_inverse, active_names, unit_free)
     affected = _wald_affected(bread, neg)
 
     meat_diag = NamedTuple()
     Vt_raw = if vcov == :hessian
         copy(bread)
     elseif vcov == :sandwich
-        B = zeros(Float64, length(active_idx), length(active_idx))
+        G = zeros(Float64, length(active_idx), length(batch_infos))
         for (bi, info) in enumerate(batch_infos)
             iszero(_batch_weight(dm, get_inds(info))) && continue
             info_single = REBatchInfo[info]
@@ -1131,13 +1166,12 @@ function _compute_uq_wald_re(
                 J_b = ForwardDiff.jacobian(x -> collect(_θu_from_active(x)), xhat_active)
                 J_b' * collect(g_b)
             end
-            B .+= g * g'
+            G[:, bi] .= g
         end
-        B = 0.5 .* (B .+ B')
+        B = G * G'
         meat_diag = _wald_meat_diag(B, H_active, length(batch_infos), _has_likelihood_weights(dm))
         affected = _wald_affected(bread, neg, B)
-        M = bread * B * bread'
-        Matrix{Float64}(0.5 .* (M .+ M'))
+        _wald_sandwich(bread, G, H_active, unit_free)
     else
         error("Unsupported vcov=$(vcov). Use :hessian or :sandwich.")
     end
@@ -1149,6 +1183,6 @@ function _compute_uq_wald_re(
         merge((; approximation_method = _method_symbol(approx_method), at_kink = at_kink), meat_diag),
         _has_likelihood_weights(dm); method = source_method,
         fit_constants = _fit_kw(res, :constants, NamedTuple()),
-        fit_bounds = _fit_kw(res, :fit_bounds, nothing), affected = affected, neg = neg
+        fit_bounds = _fit_kw(res, :fit_bounds, nothing), affected = affected, bread = _marginal_weight(dm) .* bread, neg = neg
     )
 end

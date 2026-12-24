@@ -439,7 +439,8 @@ end
 # path. `kink`: the active kinks of the mode (`_kink_active_set`), or nothing.
 function _ba_grad_batch(
         st::_BAStructure, dm::DataModel, θ::ComponentArray, b, const_cache, cache, pool,
-        bi::Int; hmode::_HessMode = _ExactHess(), bstar_cache = nothing, kink = nothing
+        bi::Int; hmode::_HessMode = _ExactHess(), bstar_cache = nothing, kink = nothing,
+        hess_sink = nothing
     )
     n = length(st.subs)
     nb, nθ = length(b), length(θ)
@@ -526,6 +527,12 @@ function _ba_grad_batch(
     _laplace_store_predictor!(bstar_cache, bi, θ, b, dbdθ)
     corr = vec(gld_b' * dbdθ)
     grad = grad_logf .- 0.5 .* (gld_θ .+ corr)
+    if hess_sink !== nothing
+        db = let Fb = Fb, lu_x = lu_x
+            G -> lu_x === nothing ? _ba_solve(st, Fb, G) : lu_x \ G
+        end
+        hess_sink[bi] = (; hmode, st, b = copy(b), W = Sinv, F, Hs, ds, db, λ = 0.5 .* db(gld_b))
+    end
     return (logf = logf, logdet = F.logdet, grad = ComponentArray(grad, axs))
 end
 

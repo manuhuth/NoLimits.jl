@@ -164,7 +164,8 @@ gradient in reverse mode (FOCEI only, not FOCE; models with a differential equat
 
 As with `Laplace`, the **outer** fixed-effects optimizer defaults to
 `OptimizationOptimJL.LBFGS(m = 20, linesearch = LineSearches.BackTracking(maxstep = 1.0))`, and the outer
-problem is preconditioned by default (`precondition=true`). The inner EB optimization defaults
+problem is preconditioned by default (`precondition=true`). A second-order outer optimizer gets the
+exact Hessian of the FOCEI objective, as for `Laplace`. The inner EB optimization defaults
 to the Gauss-Newton variant of [`NewtonInner`](@ref),
 `NewtonInner(curvature = FisherInformationCurvature(true), x_abstol = 1e-8)`, which uses the
 same Fisher-information curvature as the FOCEI approximation and needs first-order AD only. A

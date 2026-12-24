@@ -1847,6 +1847,7 @@ struct _ErasedGradient
     f::Any
 end
 (g::_ErasedGradient)(G, x, p) = (g.f(G, x, p); nothing)
+(g::_ErasedGradient)(Hv, x, v, p) = (g.f(Hv, x, v, p); nothing)
 
 struct _ErasedValueGradient
     f::Any
@@ -5272,7 +5273,7 @@ function _postfit_converged(
     ws = _weight_scale(dm)
     problems = String[]
     if zero_iter
-        push!(problems, "the optimizer made zero iterations, so the returned parameters are the start values (a NaN gradient at the start, e.g. from a truncated random-effect distribution, has this effect)")
+        push!(problems, "the optimizer made zero iterations, so the returned parameters are the start values (a NaN gradient at the start, e.g. from a truncated random-effect distribution or an ODE solve that fails with its derivatives, has this effect; Laplace accepts `nan_recovery = :fd`)")
     elseif (gradient_based || fminbox_dfo) && f !== nothing
         msg = with_logger(NullLogger()) do
             _postfit_descent_problem(f, g, z, lb, ub; scale = ws, along_gradient = stalled)
@@ -5323,12 +5324,17 @@ _ind_wvs(dm::DataModel) = [_ind_wv(dm, i) for i in eachindex(get_individuals(dm)
 
 # A common weight factor below 1 scales the objective down; the post-fit tolerances follow
 # it (#459). Capped at 1 so large weights do not loosen the checks.
-function _weight_scale(dm::DataModel)
+_weight_scale(dm::DataModel) = min(1.0, _mean_weight(dm))
+function _mean_weight(dm::DataModel, ws = _ind_wvs(dm))
     _no_weights(dm) && return 1.0
-    pos = [x for x in _ind_wvs(dm) if x > 0]
-    isempty(pos) && return 1.0
-    return min(1.0, sum(pos) / length(pos))
+    pos = [x for x in ws if x > 0]
+    return isempty(pos) ? 1.0 : sum(pos) / length(pos)
 end
+# Common weight factor of a marginal likelihood. `likelihood_weights` count up to 1 only: the
+# random-effect density stays unweighted, so larger ones do not scale the whole objective.
+_marginal_weight(dm::DataModel) = _mean_weight(
+    dm, [_ind_weight(dm, i) * min(1.0, _ind_lik_weight(dm, i)) for i in eachindex(get_individuals(dm))]
+)
 
 function _warn_small_weights(dm::DataModel)
     _no_weights(dm) && return nothing

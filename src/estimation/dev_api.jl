@@ -1379,9 +1379,9 @@ free/constant merging are not part of the primitive. The gradient is a `Componen
 
 `hessian = true` additionally returns the symmetric Hessian as a plain `Matrix` in the flat
 coordinate order of the returned gradient. Per family: `Laplace`/`FOCEI` use central finite
-differences over the ANALYTIC gradient (2p gradient evaluations - second-order AD through the
-implicit empirical-Bayes modes is not available), everything else a second-order ForwardDiff
-sweep. Expect ~5-6 digits from the FD-based Hessian and full precision from the AD one.
+differences over the ANALYTIC gradient (2p gradient evaluations), everything else a
+second-order ForwardDiff sweep. Expect ~5-6 digits from the FD-based Hessian and full
+precision from the AD one.
 
 `penalty` is excluded by default; pass `include_penalty = true` together with the fit's
 `penalty` named tuple to reproduce a penalized fit's objective. `MAP`'s log-priors are not a
