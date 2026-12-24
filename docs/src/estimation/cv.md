@@ -82,6 +82,8 @@ for fr in get_fold_results(res_cv)
 end
 ```
 
+`fit_cv` warns about folds whose training fit did not converge; their scores are included.
+
 ## Result Types
 
 ```@docs

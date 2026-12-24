@@ -2276,8 +2276,9 @@ bounds (keys in `constants` are dropped — user constants win, as in the fit; `
 constant values, because the spread is taken about a constant mean). Reuses `_saem_builtin_smooth_stats`
 and `_saem_builtin_updates_from_smoothed_stats` verbatim; annealing/SA floors are the
 federated driver's responsibility (control them through `γ`). The fit then also rescales the
-random effects (see `builtin_stats` in [`SAEM`](@ref)); this step needs the draws of all batches
-and is not part of the developer API, so a loop over these primitives has the fixed points of the
+random effects and, while the step size is 1, moves their means together with the draws (see
+`builtin_stats` in [`SAEM`](@ref)); these steps need the draws of all batches and are not part of
+the developer API, so a loop over these primitives has the fixed points of the
 fit but not its iterates. The centering step of the fit is available through
 [`em_centering_sums`](@ref) and [`em_centering_step`](@ref).
 """

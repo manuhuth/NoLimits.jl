@@ -81,10 +81,9 @@ Configuration for the ODE solver used when integrating the `@DifferentialEquatio
   - `:auto` — resolves to `:saveat` unless non-constant time offsets require `:dense`.
 - `closed_form::Symbol`: closed-form linear-ODE fast path (see [`ClosedFormPlan`](@ref)).
   Eligibility is proven symbolically (exact, over all parameters).
-  - `:auto` (default) — use the closed form only for the scalar-fast cases: a whole-system
-    diagonal constant-coefficient linear ODE, or the two-state sequential Bateman case
-    (1-cmt oral, depot → central). Both are faster than numerical integration; integrate
-    numerically otherwise.
+  - `:auto` (default) — use the closed form for a whole-system constant-coefficient linear ODE
+    that is diagonal or has two states (e.g. 1-cmt oral, 2-cmt IV); integrate numerically
+    otherwise.
   - `:off` — always integrate numerically.
   - `:all` — additionally use the closed form for general/triangular linear systems and
     linear/nonlinear splits. Exact, but for small dense systems not necessarily faster than

@@ -26,7 +26,7 @@ The following conditions must hold to use `VI`:
 - At least one fixed effect must remain free (not held constant).
 - `penalty` is not supported.
 
-`VI` samples on the natural (untransformed) parameter scale. As for [`MCMC`](mcmc.md#Applicability), declared bounds, including `eigenvalue_lower`/`eigenvalue_upper` of a `RealLiePSDMatrix`, are not enforced; `VI` warns when the prior extends beyond them.
+`VI` samples on the natural (untransformed) parameter scale. As for [`MCMC`](mcmc.md#Applicability), declared bounds, including `eigenvalue_lower`/`eigenvalue_upper` of a `RealLiePSDMatrix`, are not enforced; `VI` warns when the prior extends beyond them, and for every eigenvalue bound.
 
 ## Basic Usage (Fixed Effects)
 

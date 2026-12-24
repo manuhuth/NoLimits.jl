@@ -742,6 +742,9 @@ that `Laplace`/`FOCEI`/`GHQuadrature` maximize.
   the deviations of a (multivariate) normal or log-normal RE from its mean and its SD or
   covariance are rescaled jointly by a factor chosen from the outcome log-likelihood
   (parameter expansion, Lavielle and Meza 2007), so that an SD that starts too small can grow.
+  While the step size is 1, the numeric M-step also moves the mean of a (multivariate) normal
+  or log-normal RE together with its draws (location step), so `optimizer` also runs when all
+  updates are in closed form. A mean with finite bounds is not moved.
 - `builtin_mean = :none`: `:glm` adds a numerical generalized-linear sub-step for the
   outcome fixed effects that are not residual, RE-covariance or RE-mean targets. `:none`
   leaves them to the closed-form or numeric M-step.
@@ -749,6 +752,7 @@ that `Laplace`/`FOCEI`/`GHQuadrature` maximize.
 - `re_cov_params::NamedTuple = NamedTuple()`: mapping of RE name to covariance parameter.
 - `re_mean_params::NamedTuple = NamedTuple()`: mapping of RE name to mean parameter.
 - `ebe_optimizer`, `ebe_optim_kwargs`, `ebe_adtype`, `ebe_grad_tol`: EBE inner optimizer.
+  After the fit, a warning names scalar random effects with a shrinkage above 90 %.
 - `ebe_multistart_n`, `ebe_multistart_k` (default 1), `ebe_multistart_max_rounds`,
   `ebe_multistart_sampling`: multistart settings for EBE mode computation.
 - `ebe_rescue_on_high_grad` (default `false`), `ebe_rescue_*`: rescue multistart settings
@@ -777,9 +781,9 @@ that `Laplace`/`FOCEI`/`GHQuadrature` maximize.
   `θ_transformed = θ0 + s .* z`, so every fit starts at `z = 0` and no coordinate can be
   frozen by an unlucky starting value. `s` is 1 for any coordinate already in log/logit
   space and `max(abs(θ0), 1)` for a genuinely natural-scale `:identity` coordinate. Set
-  `false` to optimize the transformed vector directly, which reproduces pre-0.2 results
-  bit-for-bit. Note that with preconditioning on, the optimizer object behind
-  [`get_raw`](@ref) works in `z`; [`get_params`](@ref) always returns the usual scales.
+  `false` to optimize the transformed vector directly. Note that with preconditioning on, the
+  optimizer object behind [`get_raw`](@ref) works in `z`; [`get_params`](@ref) always returns
+  the usual scales.
 - `mstep_sa_on_params::Bool = true`: if `true`, the numerical M-step uses only the
   current iteration's random-effect samples (not the ring buffer) as the objective,
   and applies a Robbins-Monro parameter update

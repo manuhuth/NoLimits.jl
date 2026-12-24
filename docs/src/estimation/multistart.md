@@ -205,7 +205,7 @@ pred        = predict(res_ms, dm; re_mode=:population)
 fig         = plot_fits(res_ms)
 ```
 
-This covers the accessors, `summarize`, `compute_uq`, `get_residuals`, `predict`, `complete_data_loglikelihood`, `get_marginal_likelihood`, `compute_shrinkage`, `compare_parameters`, and every `plot_*` function. `get_multistart_best(res_ms)` is still available whenever the underlying `FitResult` itself is needed.
+This covers the accessors, `summarize`, `compute_uq`, `get_residuals`, `predict`, `complete_data_loglikelihood`, `get_marginal_likelihood`, `compute_shrinkage`, `compare_parameters`, and every `plot_*` function. `get_multistart_best(res_ms)` is still available whenever the underlying `FitResult` itself is needed. To save memory, the runs keep their estimates and notes but not the full solution object of the optimizer; read the estimates of a run with [`get_params`](@ref).
 
 ## Example: Fixed-Effects MLE with Screening
 

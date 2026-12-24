@@ -288,7 +288,14 @@ such as `x[2:end]` are views, not copies. Calls that build new vectors (`vcat`, 
 with more than 8 elements, functions returning vectors such as a neural network) still
 allocate. In `@formulas`, `x(t)` at an observation time is a view into the solution.
 
-## Solver Tolerances for Estimation
+## Solver and Tolerances for Estimation
+
+Without `alg` in [`set_solver_config`](@ref), NoLimits solves with `Tsit5()` and repeats a failed
+solve with `AutoTsit5(Rodas5P())`, which switches to a stiff method when needed. Models that are
+stiff at the start values of `@fixedEffects`, and gradients with `AutoEnzyme()`, use
+`AutoTsit5(Rodas5P())` directly. The step budget `maxiters` is 5000, plus 500 for each event and
+covariate knot, unless you set it; the attempt with `Tsit5()` gets a fifth of it. If a model is
+stiff only at other parameter values, name the solver as `alg` to avoid the failed attempts.
 
 Without `kwargs` in [`set_solver_config`](@ref) or `ode_kwargs` in `fit_model`, NoLimits solves
 with `abstol = 1e-8` and `reltol = 1e-6`, tighter than the OrdinaryDiffEq defaults
@@ -308,10 +315,10 @@ res = fit_model(dm, Laplace(); ode_kwargs = (; reltol = 1.0e-8))
 ```
 
 A looser tolerance can still be used while exploring a model (see
-[Troubleshooting](../troubleshooting.md)). A linear system with two states can be solved exactly
-in closed form instead: `closed_form = :auto` already does this for a one-compartment oral model
-(depot to central), and `set_solver_config(model; closed_form = :all)` for any other linear
-two-state system (see [`ClosedFormPlan`](@ref)).
+[Troubleshooting](../troubleshooting.md)). A linear system with constant coefficients that is
+diagonal or has two states (for example one-compartment oral or two-compartment IV) is already
+solved exactly in closed form with the default `closed_form = :auto`; `closed_form = :all` also
+covers linear systems with three or more states (see [`ClosedFormPlan`](@ref)).
 
 ## DE Accessors for States and Signals
 

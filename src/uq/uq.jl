@@ -90,8 +90,8 @@ Four backends are supported:
 - `hessian_backend::Symbol = :auto`: Hessian computation backend, `:auto`, `:forwarddiff`,
   `:ad_gradient` or `:fd_gradient`. `:auto` uses `:forwarddiff` for `MLE`, `MAP`, `Pooled`,
   `PooledMap` and `GHQuadrature` fits. A Laplace/FOCEI Hessian (also the approximation for
-  `MCEM`/`SAEM`) uses `:ad_gradient`: the exact Hessian of the marginal likelihood, including
-  the dependence of the modes on the parameters. `:fd_gradient`, finite differences of the
+  `MCEM`, `SAEM` and `VEM`) uses `:ad_gradient`: the exact Hessian of the marginal likelihood,
+  including the dependence of the modes on the parameters. `:fd_gradient`, finite differences of the
   exact marginal gradient with the modes re-solved at every evaluation, is used for a
   `Distributions.Laplace` outcome and, with a message, where `:ad_gradient` is not available.
   `:forwarddiff` is an `ArgumentError` there, since AD of that objective holds the modes fixed.

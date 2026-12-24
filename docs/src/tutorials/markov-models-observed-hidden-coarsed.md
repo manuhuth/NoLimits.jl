@@ -199,6 +199,7 @@ This is exactly the Hidden Markov Model (HMM) setting. We therefore combine:
 - `ContinuousTransitionMatrix` parameterizes a valid generator matrix: off-diagonal entries are strictly positive rates and diagonals are derived as minus row sums.
 - Each row's `dt` gives the time elapsed since the previous state. The first row uses the interval from the time of `pi0` to the first observation. The model propagates the state distribution across that interval with `exp(Q * dt)`.
 - Emission rows are declared as `ProbabilityVector`s, then used as `Categorical` distributions.
+- A state that falls more than 700 log units behind the best one is kept when a later row may need it: the record is then filtered in log space. Records with several hidden Markov outcomes, with random effects that vary within the record, or with a continuous-time generator that differs between rows still drop it.
 
 ```julia
 model_ct = @Model begin

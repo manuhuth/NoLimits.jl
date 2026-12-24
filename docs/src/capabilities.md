@@ -34,7 +34,7 @@ NoLimits.jl provides a broad set of modeling, estimation, and diagnostic capabil
 
 ## Estimation Methods
 
-Twelve methods share one `fit_model` interface, covering mixed-effects, naive-pooled, and
+All methods share one `fit_model` interface, covering mixed-effects, naive-pooled, and
 fixed-effects-only models in both frequentist and Bayesian form. The
 [decision table](estimation/index.md#Choosing-a-Method) is the canonical list: it gives each
 method's assumptions, cost, and output side by side.
