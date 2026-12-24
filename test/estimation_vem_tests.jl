@@ -154,6 +154,12 @@ end
         @test typeof(NoLimits._saem_mstep_optimizer(m.optimizer, curv, [1.0, 1.0])) !=
             typeof(m.optimizer)
     end
+    # gradient noise over a very short step stays out of the carried curvature
+    for (z, noise) in (([1.0, 1.0], 0.0), ([0.2, -0.5], 0.0), ([0.2, -0.5 + 1.0e-9], 1.0e-6))
+        push!(curv.zs, z)
+        push!(curv.gs, [4.0 1.0; 1.0 3.0] * z .+ noise)
+    end
+    @test opnorm(NoLimits._saem_mstep_curv_update!(curv, [1.0, 1.0]).B) < 10
 end
 
 @testset "VEM, SAEM and MCEM with precision = Float32 (#412)" begin

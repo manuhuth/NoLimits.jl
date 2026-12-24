@@ -1676,7 +1676,7 @@ function resolve_optimizer_bounds(
             any(isfinite, Iterators.flatten(_prior_support_bounds_t(fe, free_names; ignore_model_bounds = true)))
         throw(
             ArgumentError(
-                "$(method_label): $(nameof(typeof(optimizer))) cannot be used with bounds: Optimization.jl then wraps the optimizer in Optim.Fminbox, which supports only first-order optimizers. The bounds come from $(prior_bounds ? "the finite support of a prior, which MAP and PooledMap use as a bound" : user_bounds ? "lb/ub" : "the bounds declared in @fixedEffects"). $(prior_bounds || keeps_box ? "Use" : "Pass ignore_model_bounds = true (and no lb/ub), or use") a first-order optimizer such as LBFGS().$(keeps_box && !prior_bounds ? " The finite support of a prior (also the Uniform(lower, upper) prior implied by declared bounds) stays a bound under ignore_model_bounds = true." : "")"
+                "$(method_label): $(nameof(typeof(optimizer))) cannot be used with bounds: Optimization.jl then wraps the optimizer in Optim.Fminbox, which supports only first-order optimizers. The bounds come from $(prior_bounds ? "the finite support of a prior, which MAP and PooledMap use as a bound" : user_bounds ? "lb/ub" : "the bounds declared in @fixedEffects"). $(prior_bounds || keeps_box || method_label in ("SAEM", "MCEM") ? "Use" : "Pass ignore_model_bounds = true (and no lb/ub), or use") a first-order optimizer such as LBFGS().$(keeps_box && !prior_bounds ? " The finite support of a prior (also the Uniform(lower, upper) prior implied by declared bounds) stays a bound under ignore_model_bounds = true." : "")"
             )
         )
     end
@@ -8101,9 +8101,14 @@ complete-data log-likelihood), enabling a cheaper M-step that skips ODE evaluati
 """
 function _compute_obs_fe_syms(model)
     fe_names = Set(get_names(get_fixed(model)))
-    syms = Set{Symbol}()
     # @formulas — FormulasIR.var_syms contains all variable symbols
-    union!(syms, filter(∈(fe_names), get_formulas(model).ir.var_syms))
+    return union!(_compute_de_fe_syms(model), filter(∈(fe_names), get_formulas(model).ir.var_syms))
+end
+
+# The part of `_compute_obs_fe_syms` outside `@formulas`.
+function _compute_de_fe_syms(model)
+    fe_names = Set(get_names(get_fixed(model)))
+    syms = Set{Symbol}()
     # crossing levels are quoted symbols (`crossing_time(:x, :level)`), not variable references
     for c in get_formulas_crossings(get_formulas(model))
         c.threshold in fe_names && push!(syms, c.threshold)
@@ -8216,6 +8221,21 @@ function compute_shrinkage(
         dm::Union{Nothing, DataModel} = nothing,
         constants_re::Union{NamedTuple, AbstractDict} = NamedTuple()
     )
+    pairs = map(_shrinkage_residuals(res, dm, constants_re)) do (re, (etas, sigmas))
+        sigma1 = sigmas[1]
+        if all(s -> isapprox(s, sigma1; rtol = 1.0e-10), sigmas)
+            eta_s = std(etas)
+            return re => (; shrinkage = 1.0 - eta_s / sigma1, eta_std = eta_s, sigma = sigma1)
+        end
+        # No single omega: standardise per level (#528).
+        eta_s = std(etas ./ sigmas)
+        return re => (; shrinkage = 1.0 - eta_s, eta_std = eta_s, sigma = NaN)
+    end
+    return NamedTuple(pairs)
+end
+
+# `re => (eta_i, omega_i)` of the levels of every random effect in `compute_shrinkage`.
+function _shrinkage_residuals(res::FitResult, dm, constants_re)
     constants_re = _as_namedtuple(constants_re)
     dm_use = dm !== nothing ? dm : get_data_model(res)
     dm_use === nothing &&
@@ -8229,7 +8249,7 @@ function compute_shrinkage(
     helpers = get_helper_funs(get_model(dm_use))
     weighted = get_weights(dm_use) !== nothing || get_likelihood_weights(dm_use) !== nothing
 
-    pairs = Pair{Symbol, NamedTuple}[]
+    out = Pair{Symbol, NTuple{2, Vector{Float64}}}[]
     for re in re_names
         # EBEs at the random effect's own grouping level (one value per level).
         levels, ebes = try
@@ -8286,16 +8306,7 @@ function compute_shrinkage(
         end
 
         valid && !isempty(etas) && all(s -> isfinite(s) && s > 0, sigmas) || continue
-        sigma1 = sigmas[1]
-        if all(s -> isapprox(s, sigma1; rtol = 1.0e-10), sigmas)
-            eta_s = std(etas)
-            shrink = 1.0 - eta_s / sigma1
-            push!(pairs, re => (; shrinkage = shrink, eta_std = eta_s, sigma = sigma1))
-        else
-            # No single omega: standardise per level (#528).
-            eta_s = std(etas ./ sigmas)
-            push!(pairs, re => (; shrinkage = 1.0 - eta_s, eta_std = eta_s, sigma = NaN))
-        end
+        push!(out, re => (etas, sigmas))
     end
-    return NamedTuple(pairs)
+    return out
 end

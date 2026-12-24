@@ -244,13 +244,13 @@ end
             σ = RealNumber(0.3; scale = :log)    # deliberately NO lower= bound
         end
         @randomEffects begin
-            η = RandomEffect(LogNormal(0.0, ω); column = :ID)
+            η = RandomEffect(LogNormal(a, ω); column = :ID)
         end
         @covariates begin
             t = Covariate()
         end
         @formulas begin
-            y ~ Normal(a + η, σ)
+            y ~ Normal(η, σ)
         end
     end
     df = DataFrame(
@@ -277,6 +277,16 @@ end
     @test Float64(θ.ω) >= 1.0e-5 * (1 - 1.0e-12)
     @test Float64(θ.σ) >= 1.0e-5 * (1 - 1.0e-12)
     @test isfinite(NoLimits.get_objective(res))
+
+    # One individual per iteration: the check uses all of them, not those of the last iteration.
+    saem = NoLimits.SAEM(; maxiters = 60, t0 = 40, progress = false, louis = false)
+    @test_logs (:warn, r"do not support the random effect η") match_mode = :any fit_model(
+        dm, MiniBatch(saem; schedule = 1, em_variant = :scaled); rng = Random.Xoshiro(0)
+    )
+    # With a held at 1.0 every mode is far from the population mean: a large shrinkage, no warning.
+    far = fit_model(dm, saem; constants = (; a = 1.0), rng = Random.Xoshiro(0))
+    @test NoLimits.compute_shrinkage(far).η.shrinkage > 0.9
+    @test_logs NoLimits._saem_warn_unsupported_re(far, dm, ())
 end
 
 # MvNormal-diagonal RE model shared by the two anneal_to_fixed testsets below.

@@ -38,11 +38,14 @@
   effects, scalar and multivariate, for example `μ` in `Normal(μ, ω)`. Before, the mean moved only
   as fast as its draws, and with a small SD a fit could end far from the maximum. In 81 benchmark
   problems with 3 seeds each, the fits that end more than 20 units of -2 log-likelihood above the
-  best known fit fall from 18 to 3 of 243, those above 5 units from 28 to 10. A fit takes 11 %
-  longer in the median and at most twice as long. Models with only closed-form updates now also
-  run the M-step `optimizer` in these iterations. Seeded SAEM results change.
+  best known fit fall from 18 to 3 of 243, those above 5 units from 28 to 9 (together with the
+  SAEM bug fixes below). A fit takes 15 % longer in the median, and more than twice as long in 6 of
+  87 problems. Parameters that the data do not determine can end at more extreme values than
+  before. Models with only closed-form updates now also run the M-step `optimizer` in these
+  iterations. Seeded SAEM results change.
 - `SAEM` warns after the fit when the data do not support a scalar random effect (shrinkage above
-  90 %), for example because its SD is estimated at about zero. Estimates are unchanged.
+  90 %, with all modes near the population mean), for example because its SD is estimated at about
+  zero. Estimates are unchanged.
 - Wald standard errors of `Laplace` and `FOCEI` fits, with `vcov = :hessian` and with
   `vcov = :sandwich`, use the exact Hessian of the marginal likelihood instead of finite
   differences of its gradient (#737). The same holds for `MCEM` and `SAEM` fits whose Wald
@@ -398,6 +401,15 @@
   the gradient of a `Laplace` fit, which takes third derivatives, at rates within a few percent.
   At nearly equal rates the derivatives of a path-sum coefficient that is exactly zero were
   dropped as well.
+- `SAEM` could estimate a residual SD as zero in models with two residual error terms, such as the
+  combined error model `Normal(f, sqrt(s^2 + (p * f)^2))`. For one set of draws such an SD can be zero
+  at the maximum, and since the derivative vanishes there on the log scale, the fit could not leave
+  it again. The SDs of normal and log-normal outcomes without a closed-form update now average their
+  variances with a step of at most 0.3. Fits of such models change.
+- The numeric M-step of `SAEM` and `MCEM` could almost stop moving on models with a numerically
+  solved ODE. It carries an estimate of the curvature from one iteration to the next. The last, very
+  short steps of a long line search put solver noise into this estimate, which could make it many
+  orders of magnitude too large. These steps are now left out.
 - `Laplace` and `FOCEI` fits with `warm_starts = AcceptedWarmStarts(multistart_every = k)`
   could stop with a failed line search right after the multistart at an accepted iterate had
   replaced an empirical Bayes mode (#731). The mode with the higher log-joint can have the

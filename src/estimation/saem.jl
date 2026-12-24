@@ -213,11 +213,15 @@ end
 
 # BFGS updates of `c.B` from consecutive recorded gradient evaluations of the last solve.
 # z and θt are related by θt = θ0 + s_pc .* z, so the pair maps to θt as (s_pc .* Δz,
-# Δg ./ s_pc). Pairs violating the curvature condition are skipped (B stays PD).
+# Δg ./ s_pc). Pairs violating the curvature condition are skipped (B stays PD), and so are the
+# last trial points of a long backtracking: over such short steps the gradients differ by rounding
+# and ODE solver noise, which made B so large that the next M-steps hardly moved.
 function _saem_mstep_curv_update!(c::_SAEMMStepCurvature, s_pc::AbstractVector)
     n = length(s_pc)
+    longest = maximum(k -> norm(c.zs[k + 1] .- c.zs[k]), 1:(length(c.zs) - 1); init = 0.0)
     for k in 1:(length(c.zs) - 1)
         sz = c.zs[k + 1] .- c.zs[k]
+        norm(sz) >= 1.0e-3 * longest || continue
         yz = c.gs[k + 1] .- c.gs[k]
         sy = dot(sz, yz)
         (isfinite(sy) && sy > 1.0e-10 * norm(sz) * norm(yz) && sy > 0) || continue
@@ -736,15 +740,14 @@ that `Laplace`/`FOCEI`/`GHQuadrature` maximize.
   M-step. The statistics of a multivariate normal RE (mean and covariance) are averaged with
   an SA step of at most 0.1, also while γ = 1: resetting a full covariance to the moments of
   one draw per subject drove its correlation to the rank-1 boundary. A full covariance on the
-  numeric M-step (`builtin_stats = :none`) has no such averaging; use `n_chains > 1` there.
-  For all other REs the step is at most `clamp(n / 1000, 0.3, 1)`, with `n` the number of RE
+  numeric M-step has the same limit if the rescaling below applies to it. For all other REs the step is at most `clamp(n / 1000, 0.3, 1)`, with `n` the number of RE
   levels times chains, so that a weakly identified SD does not collapse. After each M-step
   the deviations of a (multivariate) normal or log-normal RE from its mean and its SD or
   covariance are rescaled jointly by a factor chosen from the outcome log-likelihood
   (parameter expansion, Lavielle and Meza 2007), so that an SD that starts too small can grow.
-  While the step size is 1, the numeric M-step also moves the mean of a (multivariate) normal
-  or log-normal RE together with its draws (location step), so `optimizer` also runs when all
-  updates are in closed form. A mean with finite bounds is not moved.
+  While γ = 1, the numeric M-step also moves the mean of a (multivariate) normal or log-normal RE
+  together with its draws (location step), so `optimizer` and `adtype` are used in these
+  iterations even if every update is closed-form. A mean with finite bounds is not moved.
 - `builtin_mean = :none`: `:glm` adds a numerical generalized-linear sub-step for the
   outcome fixed effects that are not residual, RE-covariance or RE-mean targets. `:none`
   leaves them to the closed-form or numeric M-step.
@@ -787,7 +790,10 @@ that `Laplace`/`FOCEI`/`GHQuadrature` maximize.
 - `mstep_sa_on_params::Bool = true`: if `true`, the numerical M-step uses only the
   current iteration's random-effect samples (not the ring buffer) as the objective,
   and applies a Robbins-Monro parameter update
-  `θ_new = θ_old + γ*(θ̂ − θ_old)` rather than setting `θ_new = θ̂` directly.
+  `θ_new = θ_old + γ*(θ̂ − θ_old)` rather than setting `θ_new = θ̂` directly. The SDs of
+  normal and log-normal outcomes, e.g. of a combined error model, average their variances
+  with a step of at most 0.3, so that they do not collapse to zero (not with
+  `builtin_mean = :glm`).
   Works with any sampler; see `max_estep_retries` for robustness against non-finite
   objectives early in training. Set to `false` to revert to the ring-buffer M-step.
 - `max_estep_retries::Int = 3`: when `mstep_sa_on_params=true`, maximum number of
@@ -3536,8 +3542,7 @@ function _saem_location_init(dm::DataModel, batch_infos, family::NamedTuple, fre
     n_in(ex, s) = _cs_count_sym(ex, s)
     unbounded(s) = all(isinf, getproperty(lower, s)) && all(isinf, getproperty(upper, s)) &&
         !_em_user_bound_finite(lb, s) && !_em_user_bound_finite(ub, s)
-    # A bounded mean is clamped by its closed-form update. This is not the maximizer when it shares
-    # a covariance with other means, and the step would then change their estimates.
+    # A mean with bounds is left to its own update, which keeps it within them.
     function movable(re)
         getfield(family, re) in (:normal, :lognormal, :mvnormal, :mvlognormal) && !(re in skip) || return false
         args = getproperty(exprs, re).args
@@ -3569,24 +3574,38 @@ function _saem_location_init(dm::DataModel, batch_infos, family::NamedTuple, fre
     return _SAEMLocationStep(names, res, all(re -> all(in(fixed), getfield(re_syms, re)), res), work)
 end
 
-# The scale step has probed the derivatives in the entries it moves.
-function _saem_location_probe(ls, sc, dm_s, batch_infos, θu, b_current, const_cache, ll_cache)
+# A derivative in a random effect that is not finite, e.g. of `h * log(t)` at t = 0, would stop the
+# numeric M-step at its start for all parameters. The derivatives of the scale step are used where it
+# moves the same entries, because they are compiled.
+function _saem_location_probe(ls, sc, dm, dm_s, batch_infos, θu, b_current, const_cache, ll_cache)
     ls === nothing && return nothing
-    sc !== nothing && all(issubset(w.ix, v.ix) for (w, v) in zip(ls.work, sc.work)) && return ls
-    bi = findfirst(w -> !isempty(w.ix), ls.work)
     cache = ll_cache isa Vector ? ll_cache[1] : ll_cache
     try
-        ForwardDiff.derivative(0.0) do δ
-            b = b_current[bi] .+ zero(δ)
-            b[ls.work[bi].ix] .+= δ
-            _mcem_obs_logf_batch(dm_s, batch_infos[bi], θu, b, const_cache, cache)
+        ctx = sc !== nothing && all(issubset(w.ix, v.ix) for (w, v) in zip(ls.work, sc.work)) ?
+            _saem_scale_ctx(sc, dm, θu, ll_cache) : nothing
+        finite = all(eachindex(ls.work)) do bi
+            info, b0 = batch_infos[bi], b_current[bi]
+            isempty(ls.work[bi].ix) && return true
+            if ctx !== nothing
+                _saem_scale_score!(sc.work[bi], sc, dm, dm_s, info, θu, ctx..., [b0], const_cache, cache)
+                return all(isfinite, sc.work[bi].gc)
+            end
+            return isfinite(
+                ForwardDiff.derivative(0.0) do δ
+                    b = b0 .+ zero(δ)
+                    b[ls.work[bi].ix] .+= δ
+                    _mcem_obs_logf_batch(dm_s, info, θu, b, const_cache, cache)
+                end
+            )
         end
+        finite && return ls
+        @warn "SAEM: a derivative of the outcome log-likelihood in the random effects is not finite; the location step of the random effects is off."
+        return nothing
     catch err
         err isa InterruptException && rethrow()
         @warn "SAEM: the outcome log-likelihood cannot be differentiated in the random effects; the location step of the random effects is off." exception = err
         return nothing
     end
-    return ls
 end
 
 # What `_saem_locations` keeps of the distributions: Enzyme cannot carry one with a full covariance
@@ -5211,6 +5230,62 @@ const _SAEM_MVN_STATS_GAMMA_CAP = 0.1
 # The same feedback acts on a single ω: at γ = 1 and few draws `n` (levels × chains), log ω is a
 # noisy recursion with downward drift of order γ / n, which small values leave only slowly (#613).
 _saem_re_stats_gamma_cap(n::Real) = clamp(n / 1000, 0.3, 1.0)
+# Cap for the outcome SDs of the numeric M-step, see `_saem_sa_step`.
+const _SAEM_OUTCOME_SD_GAMMA_CAP = 0.3
+
+# Sorts the symbols of an outcome SD: `sds` gets those it grows with, as sums, products and positive
+# powers of them, and `other` the rest, such as a precision.
+function _saem_sd_syms!(sds, other, ex, assign_map, seen = Set{Symbol}())
+    rec(a) = _saem_sd_syms!(sds, other, a, assign_map, seen)
+    positive(x) = x isa Real ? x > 0 : Meta.isexpr(x, :call, 3) && x.args[1] === :/ && all(positive, x.args[2:3])
+    name = _saem_call_name(ex)
+    if ex isa Symbol
+        ex in seen && return nothing
+        push!(seen, ex)
+        haskey(assign_map, ex) ? rec(assign_map[ex]) : push!(sds, ex)
+    elseif name in (:+, :*, :sqrt, :√, :abs, :abs2, :hypot, :max)
+        foreach(rec, ex.args[2:end])
+    elseif name === :/ || (name === :^ && positive(ex.args[3])) || (ex isa Expr && ex.head === :ref)
+        k = ex.head === :ref ? 1 : 2
+        rec(ex.args[k])
+        foreach(a -> _saem_expr_syms!(other, a, assign_map), ex.args[(k + 1):end])
+    else
+        _saem_expr_syms!(other, ex, assign_map)
+    end
+    return nothing
+end
+
+# Free fixed effects on the log scale that occur only in the SD of normal or log-normal outcomes and
+# that it grows with, such as `s` and `p` in `Normal(f, sqrt(s^2 + (p * f)^2))`.
+function _saem_outcome_sds(model, free_names)
+    ir = get_formulas_ir(get_formulas(model))
+    assign_map = _saem_formulas_assignment_map(ir)
+    sds, other = Set{Symbol}(), _compute_de_fe_syms(model)
+    foreach(syms -> union!(other, syms), values(get_re_syms(get_random(model))))
+    for ex in ir.obs_exprs
+        d = _saem_call_name(ex) === :censored ? _saem_censored_inner_dist_expr(ex) : ex
+        has_sd = _saem_call_name(d) in (:Normal, :LogNormal) && length(d.args) == 3
+        has_sd && _saem_sd_syms!(sds, other, d.args[3], assign_map)
+        _saem_expr_syms!(other, has_sd ? d.args[2] : d, assign_map)
+        d === ex || foreach(a -> a === d || _saem_expr_syms!(other, a, assign_map), ex.args)
+    end
+    return filter(free_names) do s
+        p = getproperty(get_params(get_fixed(model)), s)
+        s in sds && !(s in other) && p isa Union{RealNumber, RealVector} && all(==(:log), vcat(p.scale))
+    end
+end
+
+# SA step of the numeric M-step from `old` to `new` on the transformed scale. The entries `sds`, log
+# SDs of outcomes, average the variances instead, σ² = (1 - γ) σ_old² + γ σ_new²: next to another
+# error term an SD can be 0 at the maximum for one set of draws, and since the derivative in log σ
+# vanishes there, a step that follows it on the log scale cannot be undone.
+function _saem_sa_step(old, new, gain, sds)
+    out = old .+ gain .* (new .- old)
+    for i in sds
+        out[i] = logaddexp(log1p(-gain[i]) + 2 * old[i], log(gain[i]) + 2 * new[i]) / 2
+    end
+    return out
+end
 
 function _saem_builtin_smooth_re_stats(prev_re::NamedTuple, curr_re::NamedTuple, γ0::Real)
     keys_order = Symbol[collect(keys(prev_re))...]
@@ -6883,7 +6958,7 @@ function _fit_model(
             [re for re in re_names if haskey(anneal_initial_sds, re) || !isempty(get(fixed_maps, re, ()))]
         ) : nothing
     loc_st = _saem_location_probe(
-        loc_st, scale_st, dm_s, batch_infos, θ0_u, b_current, const_cache, ll_cache
+        loc_st, scale_st, dm, dm_s, batch_infos, θ0_u, b_current, const_cache, ll_cache
     )
     loc_st === nothing ||
         @info "SAEM: $(loc_st.names) also move together with the draws of $(loc_st.res) in the numeric M-step while the step size is 1 (location step)."
@@ -6891,12 +6966,16 @@ function _fit_model(
         _saem_spread_level(dm, θ0_u, louis_names, scale_st, keys(anneal_initial_sds))
     # Without the scale step a spread moves slowly, and the terminal phase is too short.
     score_on &= spread_level < 2
+    outcome_sds = _saem_outcome_sds(get_model(dm), louis_names)
     # Step sizes of a numeric update: the spreads get the limit of the closed-form statistics, and
     # a smaller one with a mini-batch (`frac` of the batches), whose draws stay longer.
     function scale_gain(θt, γ, frac)
-        scale_st === nothing && return γ
+        scale_st === nothing && isempty(outcome_sds) && return γ
         out = ComponentArray(fill(Float64(γ), length(θt)), getaxes(θt))
-        for t in scale_st.terms
+        for s in outcome_sds
+            hasproperty(out, s) && setproperty!(out, s, getproperty(out, s) .* 0 .+ min(γ, _SAEM_OUTCOME_SD_GAMMA_CAP))
+        end
+        for t in (scale_st === nothing ? () : scale_st.terms)
             hasproperty(out, t.target) || continue
             cap = t.entry == -1 ? _SAEM_MVN_STATS_GAMMA_CAP : _saem_re_stats_gamma_cap(scale_st.counts[first(t.u)] * effective_n_chains) * clamp(frac, 1 / 3, 1)
             setproperty!(out, t.target, getproperty(out, t.target) .* 0 .+ min(γ, cap))
@@ -7420,10 +7499,10 @@ function _fit_model(
                         θ_hat_t_free = _θt_from_z(sol.u)
                         if method.saem.mstep_sa_on_params
                             # SA update: θ_new = θ_old + γ*(θ̂ − θ_old)
+                            entry = ComponentArray(collect(eachindex(θt_free_before)), axs_free)
+                            sds = Int[i for s in outcome_sds if hasproperty(entry, s) for i in getproperty(entry, s)]
                             θt_free = ComponentArray(
-                                θt_free_before .+
-                                    gain .* (collect(θ_hat_t_free) .- θt_free_before),
-                                axs_free
+                                _saem_sa_step(θt_free_before, collect(θ_hat_t_free), gain, sds), axs_free
                             )
                         else
                             θt_free = θ_hat_t_free
@@ -7874,7 +7953,11 @@ function _fit_model(
         store_data_model ? dm : nothing, args,
         _with_data_fingerprint(merge(fit_kwargs, (; fit_bounds = fit_bounds)), dm, store_data_model)
     )
-    eb_modes === nothing || _saem_warn_unsupported_re(res, dm, method.saem.anneal_to_fixed)
+    if eb_modes !== nothing
+        sched = method.saem.update_schedule
+        sched isa _ScaledEMSchedule && (sched.w .= sched.base)   # not the weights of the last mini-batch
+        _saem_warn_unsupported_re(res, dm, method.saem.anneal_to_fixed)
+    end
     return res
 end
 
@@ -7883,11 +7966,14 @@ end
 const _SAEM_UNSUPPORTED_SHRINKAGE = 0.9
 
 function _saem_warn_unsupported_re(res::FitResult, dm::DataModel, annealed)
-    # compute_shrinkage warns about each random effect it skips (multivariate, no analytic SD)
-    shrinkage = with_logger(() -> compute_shrinkage(res; dm), NullLogger())
-    for (re, s) in Base.pairs(shrinkage)
-        (re in annealed || !(s.shrinkage > _SAEM_UNSUPPORTED_SHRINKAGE)) && continue
-        @warn "SAEM: the data do not support the random effect $re: all its modes sit near the population mean (shrinkage $(round(100 * s.shrinkage; digits = 1)) %). It could be dropped from the model."
+    # warns about each random effect it skips (multivariate, no analytic SD)
+    residuals = with_logger(() -> _shrinkage_residuals(res, dm, NamedTuple()), NullLogger())
+    for (re, (etas, sigmas)) in residuals
+        z = etas ./ sigmas
+        shrinkage = 1 - std(z)
+        # A mean held far from all modes gives a large SD, and so also a large shrinkage.
+        (re in annealed || !(shrinkage > _SAEM_UNSUPPORTED_SHRINKAGE && abs(mean(z)) < 0.5)) && continue
+        @warn "SAEM: the data do not support the random effect $re: all its modes sit near the population mean (shrinkage $(round(100 * shrinkage; digits = 1)) %). It could be dropped from the model."
     end
     return nothing
 end
