@@ -937,19 +937,25 @@ end
 
 Layout slot for a DE variable that is NOT packed into the flat vector but carried
 as an inert constant inside the layout itself (e.g. `Symbol`/`String`/`Bool`
-covariate values). Such values cannot be θ/η-dependent (parameter transforms and
-preDE numerics are real-valued), so storing them at layout-build time is exact.
+covariate values, or Bool, integer and tuple preDE values). A cached problem holds the layout
+it was built with, so it is rebuilt when such a value changes.
 """
 struct DEVarConst{V}
     val::V
+end
+
+# Slot of a named vector (numeric covariate vector): read by name (`x.WT`) in the RHS.
+struct DEVarNamed{A}
+    offset::Int
+    len::Int
+    axes::A
 end
 
 # Bool is a Number, but packing it as a float would change `if`/`&&` semantics in
 # the RHS — carry it (and any other non-real value) as an inert layout constant.
 _flat_len(::Bool) = 0
 # Integers (e.g. a global state dimension `NSTATE` used as an index) stay exact
-# constants: packing them as floats would break indexing in the RHS. Integer values
-# cannot be θ/η-dependent.
+# constants: packing them as floats would break indexing in the RHS.
 _flat_len(::Integer) = 0
 _flat_len(::Real) = 1
 _flat_len(v::AbstractArray{<:Real}) = eltype(v) === Bool ? 0 : length(v)
@@ -961,6 +967,8 @@ _flat_slot(::Real, o::Int) = DEVarSlot{0}(o, ())
 function _flat_slot(v::AbstractArray{<:Real, N}, o::Int) where {N}
     return eltype(v) === Bool ? DEVarConst(v) : DEVarSlot{N}(o, size(v))
 end
+_flat_slot(v::ComponentVector{<:Real}, o::Int) =
+    eltype(v) === Bool ? DEVarConst(v) : DEVarNamed(o, length(v), getaxes(v))
 _flat_slot(v, o::Int) = DEVarConst(v)
 
 """
@@ -980,7 +988,7 @@ function _flat_layout(vars::NamedTuple{names}) where {names}
 end
 
 @inline _flat_write!(p, v::Number, s::DEVarSlot{0}) = (@inbounds p[s.offset] = v; p)
-@inline function _flat_write!(p, v::AbstractArray, s::DEVarSlot)
+@inline function _flat_write!(p, v::AbstractArray, s::Union{DEVarSlot, DEVarNamed})
     o = s.offset
     j = 0
     @inbounds for x in vec(v)
@@ -1031,6 +1039,16 @@ from the layout type.
         slotT = S.parameters[i]
         if slotT <: DEVarConst
             push!(exprs, :(layout[$i].val))
+        elseif slotT <: DEVarNamed
+            push!(
+                exprs,
+                :(
+                    ComponentArray(
+                        view(p, (layout[$i].offset):(layout[$i].offset + layout[$i].len - 1)),
+                        layout[$i].axes
+                    )
+                )
+            )
         else
             N = slotT.parameters[1]
             if N == 0
@@ -1082,6 +1100,8 @@ struct DERHSFlat{F, L, C, S}
     states::S      # state layout (`nothing` when all states are scalar)
 end
 DERHSFlat(inner!, layout, funs) = DERHSFlat(inner!, layout, funs, nothing)
+_flat_rhs_layout(f::DERHSFlat) = f.layout
+_flat_rhs_layout(f) = _flat_rhs_layout(f.f!)   # the closure of `_with_infusion`
 
 @inline _de_flat_p(f::DERHSFlat{<:Any, <:Any, <:Any, Nothing}, vars) = (vars = vars, funs = f.funs)
 @inline _de_flat_p(f::DERHSFlat, vars) = (vars = vars, funs = f.funs, states = f.states)

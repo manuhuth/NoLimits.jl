@@ -93,8 +93,11 @@ number of random effects, or fixing one of them with `constants_re`, is often th
 
 ## The ODE solver fails or the fit is very slow
 
-- **Stiffness.** The default solver, `AutoTsit5(Rodas5P())`, already switches to a stiff method
-  when the problem needs it. To pick a different solver, as in the
+- **Stiffness.** By default, NoLimits solves with `Tsit5()` and repeats a failed solve with
+  `AutoTsit5(Rodas5P())`, which switches to a stiff method when the problem needs it. A model
+  that is stiff at the start values declared in `@fixedEffects` uses `AutoTsit5(Rodas5P())`
+  directly. Name it as `alg` if the model is stiff only at other values. To pick a different
+  solver, as in the
   [Neural Differential Equations](tutorials/mixed-effects-nn-saem.md) tutorial, pass it with the
   solver tolerances in `kwargs`:
 

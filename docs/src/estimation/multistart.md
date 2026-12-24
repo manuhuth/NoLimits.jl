@@ -22,6 +22,7 @@ where `ms` is a `NoLimits.Multistart(...)` object and `method` is any fitting me
 - `MCEM`
 - `SAEM`
 - `VEM`
+- `BayesVEM`
 - `VI` (see note below)
 - `MCMC` (supported, but usually not recommended as a primary restart strategy)
 
@@ -138,7 +139,7 @@ Setting `n_draws_requested == n_draws_used` disables screening: all candidates p
 
 After all fits complete, each successful run is scored by its objective from `get_objective`. `VI` reports the final ELBO, which is maximized, so its objective is negated for the score. A non-finite objective scores `Inf`.
 
-`SAEM` and `MCEM` runs are scored differently. Their objective is the final Monte Carlo estimate of the complete-data Q-function, which is not comparable across estimates: a run near a collapsed random-effect scale can have a much larger Q and a much lower likelihood. They are therefore scored by the negated Laplace approximation of the marginal log-likelihood at each run's estimate plus `penalty` and `extra_objective`, i.e. by the objective of a `Laplace` fit at that estimate. The approximation is evaluated at the run's stored empirical Bayes modes. With `likelihood_weights` these are the modes of the unweighted posterior, and for a random effect whose density is finite at a support edge (e.g. `Exponential`) they are not held on the edge; in both cases the modes of the `Laplace` objective are solved from the stored ones for the score, and the modes stored with the run do not change. This costs one Laplace evaluation (one Hessian per batch, plus the mode solve in the two cases above) per successful run and is exact for linear Gaussian models. `get_objective` still returns Q. A run whose Laplace evaluation throws or is not finite scores `Inf` and is ranked last, and a warning gives the number of such runs and the reasons. Use [`get_marginal_likelihood`](@ref) to compare the returned run with other fits by adaptive quadrature.
+`SAEM` and `MCEM` runs are scored differently. Their objective is the final Monte Carlo estimate of the complete-data Q-function, which is not comparable across estimates: a run near a collapsed random-effect scale can have a much larger Q and a much lower likelihood. They are therefore scored by the negated Laplace approximation of the marginal log-likelihood at each run's estimate plus `penalty` and `extra_objective`, i.e. by the objective of a `Laplace` fit at that estimate. The approximation is evaluated at the run's stored empirical Bayes modes. With `likelihood_weights` these are the modes of the unweighted posterior, and for a random effect whose density is finite at a support edge (e.g. `Exponential`) they are not held on the edge; in both cases the modes of the `Laplace` objective are solved from the stored ones for the score, and the modes stored with the run do not change. This costs one Laplace evaluation (one Hessian per batch, plus the mode solve in the two cases above) per successful run and is exact for linear Gaussian models. `get_objective` still returns Q. A run whose Laplace evaluation throws or is not finite scores `Inf` and is ranked last, and a warning gives the number of such runs and the reasons. `VEM` runs are scored in the same way: where the quadrature of a run fails, its objective can be far too low, and the run would win. `BayesVEM` runs are scored by their bound. Use [`get_marginal_likelihood`](@ref) to compare the returned run with other fits by adaptive quadrature.
 
 The run with the lowest score is selected as the best result:
 
@@ -204,7 +205,7 @@ pred        = predict(res_ms, dm; re_mode=:population)
 fig         = plot_fits(res_ms)
 ```
 
-This covers the accessors, `summarize`, `compute_uq`, `get_residuals`, `predict`, `complete_data_loglikelihood`, `get_marginal_likelihood`, `compute_shrinkage`, `compare_parameters`, and every `plot_*` function. `get_multistart_best(res_ms)` is still available whenever the underlying `FitResult` itself is needed.
+This covers the accessors, `summarize`, `compute_uq`, `get_residuals`, `predict`, `complete_data_loglikelihood`, `get_marginal_likelihood`, `compute_shrinkage`, `compare_parameters`, and every `plot_*` function. `get_multistart_best(res_ms)` is still available whenever the underlying `FitResult` itself is needed. To save memory, the runs keep their estimates and notes but not the full solution object of the optimizer; read the estimates of a run with [`get_params`](@ref).
 
 ## Example: Fixed-Effects MLE with Screening
 

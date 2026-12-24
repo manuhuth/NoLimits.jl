@@ -14,6 +14,7 @@ using MCMCChains
 using Bijectors
 using Distributions
 using ComponentArrays
+using ForwardDiff
 using SciMLBase
 using SciMLBase: EnsembleSerial, EnsembleThreads
 using Random

@@ -29,7 +29,7 @@ fit_summary
 
 ## Choosing a Method
 
-Start here. The four questions below narrow twelve methods down to one or two, and the table
+Start here. The four questions below narrow the methods down to one or two, and the table
 underneath gives the trade-offs behind each answer.
 
 1. **Does the model have random effects?** No: `MLE`, `MAP`, `VI`, or `MCMC`. Yes: continue - `MCMC` handles both cases, the others below do not.
@@ -48,7 +48,7 @@ underneath gives the trade-offs behind each answer.
 | [`SAEM` / `SAEMMAP`](saem.md) | required | `SAEMMAP` only | Monte Carlo with stochastic approximation | medium | point estimates, sampled random effects |
 | [`MCEM` / `MCEMMAP`](mcem.md) | required | `MCEMMAP` only | Monte Carlo, no curvature assumption | high | point estimates, sampled random effects |
 | [`VEM`](vem.md) | required | not used | Gaussian variational lower bound, optionally refined by importance sampling | low to medium, scales to many parameters | point estimates, variational posteriors of the random effects |
-| [`BayesVEM`](bayesvem.md) | required | required | VEM bound with a Gaussian variational distribution of the fixed effects | low to medium | variational posteriors of fixed and random effects |
+| [`BayesVEM`](bayesvem.md) | required | required | Gaussian variational lower bound; the distribution of the random effects depends on the fixed effects | low to medium | variational posteriors of fixed and random effects |
 | [`MCMC`](mcmc.md) | optional | required | sampled jointly with the parameters | high | full posterior chains |
 | [`Pooled` / `PooledMap`](pooled.md) | plugged in at their mean | `PooledMap` only | none | lowest | fast warm start via `pooled_init` |
 | [`MLE` / `MAP`](mle.md) | not allowed | `MAP` needs at least one | not applicable | lowest | point estimates |

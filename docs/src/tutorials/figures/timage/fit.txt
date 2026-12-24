@@ -1,1 +1,1 @@
-(seconds = 188.0, iterations = 1000, converged = false)
+(seconds = 188.0, iterations = 934, converged = true)

@@ -43,9 +43,9 @@ Requires prior distributions on at least one free fixed effect.
   `θ_transformed = θ0 + s .* z`, so every fit starts at `z = 0` and no coordinate can be
   frozen by an unlucky starting value. `s` is 1 for any coordinate already in log/logit
   space and `max(abs(θ0), 1)` for a genuinely natural-scale `:identity` coordinate. Set
-  `false` to optimize the transformed vector directly, which reproduces pre-0.2 results
-  bit-for-bit. Note that with preconditioning on, the optimizer object behind
-  [`get_raw`](@ref) works in `z`; [`get_params`](@ref) always returns the usual scales.
+  `false` to optimize the transformed vector directly. Note that with preconditioning on, the
+  optimizer object behind [`get_raw`](@ref) works in `z`; [`get_params`](@ref) always returns
+  the usual scales.
 
 Under [`MiniBatch`](@ref) the log-prior is a global term applied once per objective
 evaluation and is never scaled.
@@ -149,8 +149,12 @@ function _em_map_term(label::String, fe, constants::NamedTuple)
     _map_only_bound_priors(fe, constants) &&
         @warn "$(label): no free fixed effect has an explicit prior. The Uniform(lower, upper) priors implied by finite bounds only add a constant, so $(label) returns the $(base) estimate. Declare priors with `prior = ...` or use $(base)."
     _warn_unbounded_prior_at_bounds(fe)
-    return _MAPTerm(fe)
+    return _MAPTerm(_em_priors(fe, constants))
 end
+
+# The priors of `_em_prior_names` only: the implied Uniform of a closed-form parameter that is
+# clamped to its bound is -Inf after the log/exp round trip and would freeze the numeric M-step.
+_em_priors(fe, constants) = NamedTuple{Tuple(_em_prior_names(fe, constants))}(get_priors(fe))
 
 # Free fixed effects with a prior: they leave the closed-form M-step blocks (the prior term is
 # separable, so the other parameters keep them, as for `penalty`).
@@ -166,9 +170,15 @@ end
 # The MAP variant of an EM method with the same fields (SAEMMAP from SAEM, MCEMMAP from MCEM).
 _as_map_method(::Type{M}, m) where {M} = M(map(f -> getfield(m, f), fieldnames(typeof(m)))...)
 
-# Fit notes of a prior-aware EM fit record the log-prior at the estimate.
+# Fit notes of a prior-aware EM fit record the log-prior at the estimate, inside its bounds (see
+# `_em_priors`).
 _em_map_notes(method, fe, θu, notes) = _is_em_map(method) ?
-    merge(notes, (; fixed_effect_priors = true, log_prior = Float64(logprior(fe, θu)))) : notes
+    merge(
+        notes, (;
+            fixed_effect_priors = true,
+            log_prior = Float64(logprior(fe, clamp.(θu, get_bounds_untransformed(fe)...))),
+        )
+    ) : notes
 _is_em_map(::Any) = false
 
 # Entry check where only the plain EM types are supported.

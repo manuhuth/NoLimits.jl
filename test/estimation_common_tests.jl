@@ -979,3 +979,14 @@ end
     r32 = fit_model(DataModel(m32, d32m; primary_id = :ID, time_col = :t), NL.MLE(; optim_kwargs = (; maxiters = 20)); precision = Float32)
     @test eltype(NL.get_raw(r32).minimizer) === Float32 && isfinite(NL.get_objective(r32))   # ForwardDiff: Float32 iterate
 end
+
+@testset "an interrupt stops a threaded loop" begin
+    n = Threads.Atomic{Int}(0)
+    t = @async NoLimits._greedy_foreach((k, c) -> (Threads.atomic_add!(n, 1); sleep(0.01)), 2000, 2)
+    timedwait(() -> n[] > 0, 60.0)
+    schedule(t, InterruptException(); error = true)      # what Ctrl-C does to the waiting caller
+    @test_throws TaskFailedException wait(t)
+    k = n[]
+    sleep(0.3)
+    @test 0 < k && n[] <= k + 2
+end

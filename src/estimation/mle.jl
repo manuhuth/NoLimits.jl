@@ -41,9 +41,9 @@ Maximum Likelihood Estimation for models without random effects.
   `θ_transformed = θ0 + s .* z`, so every fit starts at `z = 0` and no coordinate can be
   frozen by an unlucky starting value. `s` is 1 for any coordinate already in log/logit
   space and `max(abs(θ0), 1)` for a genuinely natural-scale `:identity` coordinate. Set
-  `false` to optimize the transformed vector directly, which reproduces pre-0.2 results
-  bit-for-bit. Note that with preconditioning on, the optimizer object behind
-  [`get_raw`](@ref) works in `z`; [`get_params`](@ref) always returns the usual scales.
+  `false` to optimize the transformed vector directly. Note that with preconditioning on, the
+  optimizer object behind [`get_raw`](@ref) works in `z`; [`get_params`](@ref) always returns
+  the usual scales.
 """
 struct MLE{O, K, A, L, U, US} <: FittingMethod
     optimizer::O
@@ -122,7 +122,7 @@ _ad_serialization(adtype, serialization) =
 # Bare `AutoEnzyme()` gets runtime activity (and `Duplicated` where the objective captures
 # mutable caches); the conversion lives in NoLimitsEnzymeCoreExt (#432).
 function _normalize_adtype(adtype; duplicated::Bool = false)
-    adtype isa Optimization.AbstractADType || throw(
+    adtype isa SciMLBase.AbstractADType || throw(
         ArgumentError(
             "adtype must be an ADTypes backend such as Optimization.AutoForwardDiff(); got $(repr(adtype))."
         )
@@ -259,7 +259,7 @@ function _fit_no_re(
     converged = _postfit_converged(
         sol.retcode == SciMLBase.ReturnCode.Success, string(nameof(typeof(method))), dm,
         opt_use; niter = niter, f = mb === nothing ? obj_z : nothing,
-        g = z -> ForwardDiff.gradient(obj_z, z), z = sol.u,
+        g = z -> _objective_gradient(obj, z), z = sol.u,
         lb = use_bounds ? lb_z : nothing, ub = use_bounds ? ub_z : nothing,
         θt_start = θ0_free_t, θt_hat = fitted.transformed
     )

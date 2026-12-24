@@ -1,1 +1,1 @@
-(first_fit_s = 134.3, second_fit_s = 4.8, iterations = 250)
+(first_fit_s = 134.3, second_fit_s = 4.8, iterations = 269)

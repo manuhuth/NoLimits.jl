@@ -3,6 +3,8 @@ using NoLimits
 using DataFrames
 using Distributions
 using LinearAlgebra
+using Random
+using Statistics
 
 # Testsets shared with MLE (ODE, bounds, constants, free-fixed-effect, vector
 # parameters, +Inf objective) live in estimation_mle_tests.jl as MLE/MAP loops.
@@ -356,4 +358,40 @@ end
     θt.b .= [1.0, log(0.5)]
     @test NoLimits._prior_edge_estimates(fe_v, [:b, :c, :d], θt, θt) ==
         [(Symbol("b[1]"), "upper", 1.0), (Symbol("b[2]"), "lower", 0.5)]
+end
+
+@testset "EM-MAP: prior term at a bound, scale step inside the prior support" begin
+    fe = @fixedEffects begin
+        a = RealNumber(0.0, prior = Normal(0.0, 1.0))
+        σ = RealNumber(1.0, scale = :log, lower = 1.0e-3, upper = 10.0)
+    end
+    θ = NoLimits.get_θ0_untransformed(fe)
+    θ.σ = nextfloat(10.0)        # its upper bound after the log/exp round trip
+    @test NoLimits._em_map_term("SAEMMAP", fe, NamedTuple())(θ) ≈ -logpdf(Normal(), 0.0)
+    notes = NoLimits._em_map_notes(NoLimits.SAEMMAP(), fe, θ, NamedTuple())
+    @test notes.log_prior ≈ logpdf(Normal(), 0.0) - log(10.0 - 1.0e-3)
+
+    # the scale step keeps ω inside the support of its prior
+    model = @Model begin
+        @fixedEffects begin
+            a = RealNumber(0.0, prior = Normal(0.0, 10.0))
+            ω = RealNumber(0.45, scale = :log, prior = Uniform(0.0, 0.5))
+            σ = RealNumber(0.5, scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @randomEffects begin
+            η = RandomEffect(Normal(0.0, ω); column = :ID)
+        end
+        @formulas begin
+            y ~ Normal(a + η, σ)
+        end
+    end
+    z = quantile.(Normal(), ((1:20) .- 0.5) ./ 20)
+    df = DataFrame(ID = repeat(1:20; inner = 4), t = repeat(1.0:4.0, 20))
+    df.y = 1.0 .+ z[df.ID] .+ 0.5 .* repeat([1.0, -1.0], 40)
+    res = fit_model(DataModel(model, df; primary_id = :ID, time_col = :t), NoLimits.SAEMMAP(; progress = false); rng = Xoshiro(1))
+    @test NoLimits.get_params(res; scale = :untransformed).ω <= 0.5
+    @test isfinite(NoLimits.get_notes(res).log_prior)
 end

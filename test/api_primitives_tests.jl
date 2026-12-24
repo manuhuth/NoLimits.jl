@@ -1735,6 +1735,12 @@ end
     uq0s = compute_uq(rn0; method = :wald, vcov = :sandwich, rng = Random.Xoshiro(1))
     @test NoLimits.get_uq_vcov(uq2; scale = :transformed) ≈
         NoLimits.get_uq_vcov(uq0s; scale = :transformed) rtol = 1.0e-3
+    # A small one does not turn a parameter into a boundary estimate, though H⁻¹ grows by 1/c.
+    dfn.w2 = fill(1.0e-5, nrow(dfn))
+    rn5 = fit_model(DataModel(mn, dfn; primary_id = :ID, time_col = :t, weights = :w2), NoLimits.MLE(); serialization = ser)
+    uq5 = compute_uq(rn5; method = :wald, rng = Random.Xoshiro(1))
+    @test isempty(NoLimits.get_uq_diagnostics(uq5).at_support_boundary)
+    @test NoLimits.get_uq_vcov(uq5) ≈ NoLimits.get_uq_vcov(uq0s) rtol = 1.0e-2
     # :hessian and :profile (also via :auto + interval = :profile) are rejected with weights.
     @test_throws ArgumentError compute_uq(rn2; method = :wald, vcov = :hessian)
     @test_throws r"vcov = :hessian.*likelihood_weights" compute_uq(rn2; method = :wald, vcov = :hessian)
@@ -1807,7 +1813,20 @@ end
     @test NoLimits.get_likelihood_weights(dm0) === nothing
     @test NoLimits.get_likelihood_weights(dmr) == [0.5, 3.0, 1.5, 0.25]
     @test NoLimits.get_weights(dmr) === nothing
+    # above 1 they are no common factor of the marginal likelihood
+    @test NoLimits._marginal_weight(dmr) ≈ (0.5 + 1 + 1 + 0.25) / 4
     θ = NoLimits.get_θ0_untransformed(NoLimits.get_fixed(model))
+    # The modes of η_s are found also when the spread of η_e is almost 0 (block-arrow and dense batch).
+    θs = copy(θ)
+    θs.ω_e = 1.0e-10
+    for (dm, d) in ((dm0, df), (dmd, vcat(df, dup)))
+        r = d.y .- θ.a .- 0.2 .* d.t
+        exact = [
+            sum(r[d.SUBJ .== s]) / θ.σ^2 / (count(==(s), d.SUBJ) / θ.σ^2 + 1 / θ.ω_s^2) for s in unique(d.SUBJ)
+        ]
+        bs = reduce(vcat, NoLimits.empirical_bayes(dm, θs; serialization = ser))
+        @test sort(filter(x -> abs(x) > 1.0e-6, bs)) ≈ sort(exact) rtol = 1.0e-6
+    end
     # experiment A of dmv takes the block-arrow path, its duplicate copy the dense one
     _, bisv, ccv = NoLimits.build_re_batch_infos(dmv, NamedTuple())
     _, bisd, ccd = NoLimits.build_re_batch_infos(dmd, NamedTuple())
@@ -2153,4 +2172,16 @@ end
     cv = cross_validate(mkn(dfn; likelihood_weights = :v), 2; rng = Random.MersenneTwister(3))
     sw = get_obs_scores(fit_cv(cv, NoLimits.MLE(); rng = Random.MersenneTwister(1)))
     @test sw.weight == [id == 1 ? 2.0 : 1.0 for id in sw.individual]
+end
+
+@testset "empirical Bayes modes in large units" begin
+    U = 1.0e6                                             # unit of the outcome and of the random effect
+    df = copy(fx_re_df())
+    df.y .*= U
+    dm = DataModel(fx_re_model(), df; primary_id = :ID, time_col = :t)
+    θ = copy(NoLimits.get_θ0_untransformed(dm.model.fixed.fixed))
+    θ.a, θ.σ, θ.ω = 0.0, 0.1U, 0.5U
+    bs = NoLimits.empirical_bayes(dm, θ; ebe_options = NoLimits.EBEOptions(), serialization = _SER)
+    exact = [sum(g.y) / θ.σ^2 / (nrow(g) / θ.σ^2 + 1 / θ.ω^2) for g in groupby(df, :ID)]
+    @test sort([only(b) for b in bs]) ≈ sort(exact) rtol = 1.0e-6     # `bs` is in batch order
 end

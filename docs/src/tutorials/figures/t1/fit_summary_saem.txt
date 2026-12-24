@@ -4,7 +4,7 @@ Overview
   method                                   : saem
   inference                                : frequentist
   scale                                    : natural
-  objective                                : -157.1466
+  objective                                : -156.7440
   converged                                : true
   iterations                               : 382
   free parameters shown (reported / total) : 5 / 5
@@ -12,19 +12,19 @@ Overview
 Parameter estimates
   parameter      Estimate
   -----------------------
-  phi1            31.2165
-  log_vmax         5.0336
-  phi3           639.4051
-  omega            0.1679
-  sigma            0.1129
+  phi1            31.2140
+  log_vmax         5.0333
+  phi3           639.3066
+  omega            0.1678
+  sigma            0.1130
 
 Outcome data coverage
   outcome             n_obs   n_missing          unit
   ---------------------------------------------------
   circumference          35           0           row
-  TOTAL                  35           0              
+  TOTAL                  35           0
 
 Empirical Bayes random effects summary (across RE levels)
   random effect       n          mean            sd           q25        median           q75
   ---------------------------------------------------------------------------
-  vmax_i              5      155.2493       24.9151      134.1167      147.4079      182.2115
+  vmax_i              5      155.2326       24.9052      134.1093      147.3936      182.1847

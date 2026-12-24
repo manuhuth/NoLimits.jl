@@ -522,6 +522,38 @@ end
     @test est(s_en) ≈ est(s_fd) rtol = 1.0e-8
 end
 
+@testset "Enzyme smoke: SAEM location step with a full covariance (rev)" begin
+    m = @Model begin
+        @fixedEffects begin
+            μ = RealVector([0.2, 0.1])
+            c = RealNumber(0.05)
+            ω = RealNumber(0.3; scale = :log)
+            σ = RealNumber(0.3; scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @randomEffects begin
+            η = RandomEffect(MvNormal(μ, [ω^2 0.0; 0.0 0.01]); column = :ID)
+        end
+        @formulas begin
+            y ~ Normal(exp(η[1]) + η[2] * t + c, σ)
+        end
+    end
+    dm = DataModel(m, fx_re_df(); primary_id = :ID, time_col = :t)
+    est(adt) = collect(
+        get_params(
+            fit_model(
+                dm, NoLimits.SAEM(;
+                    adtype = adt, maxiters = 8, progress = false, louis = false,
+                    optim_kwargs = (; iterations = 200, g_abstol = 1.0e-9)
+                ); rng = Xoshiro(7)
+            ); scale = :transformed
+        )
+    )
+    @test est(NoLimits.Optimization.AutoEnzyme()) ≈ est(NoLimits.Optimization.AutoForwardDiff()) rtol = 1.0e-8
+end
+
 const _NL715_CH = Lux.Chain(Lux.Dense(6 => 3, tanh), Lux.Dense(3 => 1))
 
 @testset "Enzyme smoke: SAEM and MCEM M-step for network weights (rev) (#715)" begin
@@ -565,7 +597,7 @@ const _NL715_CH = Lux.Chain(Lux.Dense(6 => 3, tanh), Lux.Dense(3 => 1))
         z -> ComponentArray(θt .+ z, ax), NoLimits.get_inverse_transform(fe), θt, ax, names,
         dm, infos, cc, llc, bch, 2, nothing, nothing, NamedTuple(), NoLimits.EnsembleSerial(),
         nothing, nothing, true, NamedTuple(), nothing, NoLimits._SAEMMStepCurvature(),
-        (θ = Ref{Union{Nothing, Vector{Float64}}}(nothing), obj = Ref(NaN)), false
+        (θ = Ref{Union{Nothing, Vector{Float64}}}(nothing), obj = Ref(NaN)), false, nothing
     )
     z0 = 0.1 .* randn(Xoshiro(3), length(θt))
     OB = NoLimits.Optimization.OptimizationBase

@@ -66,7 +66,7 @@ get_params(res; scale = :untransformed)
 VEM takes the same optimizer keywords as [`Laplace`](@ref) and [`MLE`](@ref):
 
 - `optimizer`: any Optimization.jl optimizer. The default is
-  `LBFGS(m = 20, linesearch = BackTracking(maxstep = 30.0))` from OptimizationOptimJL.
+  `LBFGS(m = 20, linesearch = BackTracking(maxstep = 30.0, iterations = 30))` from OptimizationOptimJL.
 - `optim_kwargs`: keyword arguments forwarded to `Optimization.solve`. With the default
   (`nothing`) VEM uses `(; maxiters = 1000)`, plus `g_abstol = 1e-5`, `reltol = 1e-8` and
   `allow_f_increases = false` for an Optim.jl optimizer (`reltol = 1e-12` for a
@@ -185,16 +185,21 @@ With `DataModel(...; likelihood_weights = :v)` each individual's conditional log
   reported objective, an estimate of ``-\log p(y \mid \hat\theta)``, for batches with more
   than three random effects. Batches with one to three random effects use adaptive
   Gauss-Hermite quadrature around q (the `refine` rule; after a refinement centered at the
-  mode at the estimate) instead. The rule starts with 21, 9² or 7³ nodes. As for
+  mode at the estimate) instead. The rule starts with 21, 9² or 7³ nodes. With an Optim.jl optimizer
+  and at most 50 fixed-effect coordinates, the refinement does most of its work with 5, 3² or 3³
+  nodes (or 9, 5² or 5³) where their marginal log-likelihood at its start agrees with the full rule
+  to 0.5. Its final Newton steps use all nodes, so the estimate is the optimum of the full rule. As for
   `GHQuadrature(level = :auto)`, when every batch has one random effect the number of nodes
   is raised (n → 2n + 1, at most 4 times, refitting a refinement from the estimate) until the
   marginal log-likelihood at the estimate changes by at most 0.01 between two rules; a
   random effect on a half-line (`Exponential`, `Gamma`, `truncated(Normal(μ, ω), 0, Inf)`)
   with posterior mass near the edge needs more than 21 nodes, since the transport
-  ``\eta = a + \exp(z)`` gives the integrand an exponential tail in ``z``. Batches with two or
-  three random effects are compared with the next finer rule (11² or 9³ nodes) at the
-  estimate, with a warning when the two values differ by more than 0.5. The values and node
-  counts of the last comparison are in `get_notes(res).rule_check`.
+  ``\eta = a + \exp(z)`` gives the integrand an exponential tail in ``z``. For batches with two or
+  three random effects, the full rule is compared at the estimate with the fewer nodes of the
+  refinement or, if there are none or they differ by more than 0.5, with the next finer rule
+  (11² or 9³ nodes). When these two differ by more than 0.5, the fit warns and reports
+  `converged = false`. The values and node counts of the last comparison are in
+  `get_notes(res).rule_check`.
   `n_is = 0` reports the negative ELBO instead.
   `get_result(res).notes.elbo` is the ELBO of the joint fit (its fixed effects and fitted
   q, also after a refinement). With Monte Carlo draws it is the sample average over the
@@ -283,8 +288,8 @@ ms = NoLimits.Multistart(;
 res_ms = fit_model(ms, dm, NoLimits.VEM(); rng = Random.Xoshiro(1))
 ```
 
-`get_multistart_best(res_ms)` returns the run with the lowest objective; accessors called on
-`res_ms` use that run.
+`get_multistart_best(res_ms)` returns the run with the highest Laplace approximation of the
+marginal log-likelihood at its estimate; accessors called on `res_ms` use that run.
 
 ## Downstream Analysis
 

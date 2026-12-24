@@ -107,7 +107,38 @@ end
     for s in (1.0, 1.0e-6, 1.0e6)
         pe = NoLimits._ct_hmm_probabilities_hidden_states(Qe .* s, pe0, 0.7 / s; mode = :pathsum)
         @test pe ≈ exp(transpose(Qe) * 0.7) * pe0 atol = 1.0e-10
+        dlog3(mode) = ForwardDiff.derivative(s) do k
+            log(NoLimits._ct_hmm_probabilities_hidden_states(Qe .* k, pe0, 0.7 / s; mode)[3])
+        end
+        @test dlog3(:pathsum) ≈ dlog3(:expv) rtol = 1.0e-9
     end
+
+    # Derivatives up to the fourth, as in the exact Laplace Hessian, at close exit rates: they
+    # lose their digits in the path sum long before the probabilities do.
+    nest(f, x, n) = n == 0 ? f(x) : ForwardDiff.derivative(y -> nest(f, y, n - 1), x)
+    d(mode, gap, n; kw...) = nest(0.0, n) do u
+        k1, k2, o = exp(u), exp(gap + u / 3), zero(u)
+        p = NoLimits._ct_hmm_probabilities_hidden_states([-k1 k1 o; o -k2 k2; o o o], [1.0, 0.0, 0.0], 0.5; mode, kw...)
+        log(p[2])
+    end
+    for gap in (2.0e-4, 1.0e-3, 1.0e-2, 0.1), n in 1:4
+        @test d(:auto, gap, n) ≈ d(:expv, gap, n) rtol = 1.0e-4
+        # explicit :pathsum gives up only for a Hessian, and only where it would be wrong
+        gap >= 1.0e-2 && @test d(:pathsum, gap, n) ≈ d(:expv, gap, n) rtol = 1.0e-3
+    end
+    @test isfinite(d(:pathsum, 2.0e-4, 3))
+    @test_throws ErrorException d(:pathsum, 2.0e-4, 4)
+    @test_throws ErrorException d(:pathsum, 2.0e-4, 3; adjoint = true)
+    # A coefficient that is zero only in value, 0.5 - 0.5k1 / (k2 - k1) at (1, 2), has derivatives.
+    z(mode, k3, n) = nest(0.0, n) do u
+        k1, k2, o = exp(u), 2 * one(u), zero(u)
+        Qz = [-k1 k1 o o; o -k2 k2 o; o o -k3 k3; o o o o]
+        log(NoLimits._ct_hmm_probabilities_hidden_states(Qz, [0.5, 0.5, 0.0, 0.0], 0.7; mode)[3])
+    end
+    for k3 in (2.0, 2.1), n in 1:4
+        @test z(:auto, k3, n) ≈ z(:expv, k3, n) rtol = 1.0e-6
+    end
+    @test_throws ErrorException z(:pathsum, 2.01, 4)
 end
 
 @testset "CT observed MC: cyclic Q auto mode is consistent with matrix exponential" begin

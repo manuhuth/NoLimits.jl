@@ -263,7 +263,7 @@ end
         serialization = NoLimits.EnsembleSerial()
     )
     prob_d = cache_d.prob_templates[1]
-    @test keys(prob_d.kwargs) == (:dense, :tstops)
+    @test keys(prob_d.kwargs) == (:dense, :tstops, :maxiters)
     # dense solves also step onto the observation times (states read at saved points)
     @test prob_d.kwargs[:tstops] == [0.5, 1.0]
     @test prob_d.kwargs[:dense] === true
@@ -343,7 +343,7 @@ end
         sol(0.25; idxs = 1) rtol = 1.0e-12
 end
 
-@testset "reverse-mode Laplace scalar pairs w with vech(H) in `_vech_weights!` order (#709)" begin
+@testset "reverse-mode Laplace scalar: one pass per random effect (#709, #737)" begin
     dm = fx_mvn_dm()
     θ = NoLimits.get_params(dm; scale = :untransformed)
     _, infos, cc = NoLimits._build_re_batch_infos(dm, NamedTuple())
@@ -351,16 +351,21 @@ end
     nb = NoLimits.get_n_b(info)
     @test nb >= 3
     llc = NoLimits.build_ll_cache(dm)
-    lp = NoLimits._re_prior_logf_batch
     b = collect(range(-0.3, 0.4; length = nb))
-    w = collect(range(0.1, 0.9; length = nb * (nb + 1) ÷ 2))
+    C = [sin(i + 2j) for i in 1:nb, j in 1:nb]
     u = collect(range(-0.2, 0.3; length = nb))
-    H = ForwardDiff.hessian(bb -> lp(dm, info, θ, bb, cc, llc), b)
-    gb = ForwardDiff.gradient(bb -> lp(dm, info, θ, bb, cc, llc), b)
-    wH = sum(w[k] * H[i, j] for (k, (i, j)) in enumerate((i, j) for j in 1:nb for i in 1:j))
-    v = NoLimits._laplace_rev_scalar(collect(θ), θ, collect(eachindex(θ)), dm, info, b, cc, llc, w, u, lp)
     lf = NoLimits._laplace_logf_batch(dm, info, θ, b, cc, llc)
-    @test v ≈ lf + 0.5 * wH - 0.5 * dot(u, gb) rtol = 1.0e-10
+    for lp in (NoLimits._re_prior_logf_batch, NoLimits._laplace_logf_batch)
+        calls = Ref(0)
+        counted(args...) = (calls[] += eltype(args[4]) <: ForwardDiff.Dual; lp(args...))
+        H = ForwardDiff.hessian(bb -> lp(dm, info, θ, bb, cc, llc), b)
+        gb = ForwardDiff.gradient(bb -> lp(dm, info, θ, bb, cc, llc), b)
+        for f in (lp, counted)
+            v = NoLimits._laplace_rev_scalar(collect(θ), θ, collect(eachindex(θ)), dm, info, b, cc, llc, C, u, f)
+            @test v ≈ lf + tr(C' * H * C) / 2 - dot(u, gb) / 2 rtol = 1.0e-10
+        end
+        @test calls[] == nb
+    end
 end
 
 @testset "_logpdf_re_static ≡ dynamic logpdf dispatch" begin

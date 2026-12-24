@@ -840,7 +840,7 @@ end  # @testset "GHQuadrature progressive refinement"
         @test mc.n_samples == 1000
         @test mc.mode === :turing
         @test mc.sampler === nothing
-        @test mc.n_warmup == 500
+        @test mc.n_warmup == 5000
         @test mc.rng === nothing
 
         mc2 = MCIntegrator(n_samples = 2, mode = :prior)

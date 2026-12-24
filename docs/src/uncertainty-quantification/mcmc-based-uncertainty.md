@@ -1,20 +1,20 @@
 # MCMC-Based Uncertainty
 
-Posterior-draw uncertainty quantification in NoLimits.jl supports both exact posterior chains (`MCMC`) and approximate posterior draws (`VI`). This family of methods is useful when Gaussian approximations (Wald-style) are too restrictive, for example in correlated, skewed, or otherwise non-quadratic posterior geometries.
+Posterior-draw uncertainty quantification in NoLimits.jl supports both exact posterior chains (`MCMC`) and approximate posterior draws (`VI`, `BayesVEM`). This family of methods is useful when Gaussian approximations (Wald-style) are too restrictive, for example in correlated, skewed, or otherwise non-quadratic posterior geometries.
 
 NoLimits.jl provides two posterior-draw UQ workflows:
 
-- **Chain UQ** (`method=:chain`): extracts uncertainty directly from an existing `MCMC` or `VI` fit.
+- **Chain UQ** (`method=:chain`): extracts uncertainty directly from an existing `MCMC`, `VI` or `BayesVEM` fit.
 - **MCMC refit UQ** (`method=:mcmc_refit`): launches a new MCMC sampling run from a non-`MCMC` source fit.
 
 Both workflows build on the package's MCMC interface, which integrates with [Turing.jl](https://turinglang.org/).
 
 ## 1) Chain UQ (`method=:chain`)
 
-Chain UQ operates on posterior draws already available from a fitted `MCMC` or `VI` result:
+Chain UQ operates on posterior draws already available from a fitted `MCMC`, `VI` or `BayesVEM` result:
 
 - For `MCMC`, it uses retained post-warmup chain samples.
-- For `VI`, it samples draws from the fitted variational posterior.
+- For `VI` and `BayesVEM`, it samples draws from the fitted variational posterior.
 
 ```julia
 using NoLimits
@@ -44,7 +44,7 @@ end
 
 ### Requirements
 
-- The source fit must originate from `NoLimits.MCMC` or `NoLimits.VI`.
+- The source fit must originate from `NoLimits.MCMC`, `NoLimits.VI` or `NoLimits.BayesVEM`.
 - The fit must include a stored `DataModel` (`store_data_model=true`), or the `DataModel` must be passed as `dm`.
 
 ### Key Controls
@@ -147,7 +147,7 @@ Common fields include:
 - `warmup`: number of discarded warmup iterations (`0` for VI chain UQ).
 - `requested_draws`, `available_draws`, `used_draws`: draw accounting information.
 - `n_iter`, `n_chains`, `n_samples`: draw-source metadata.
-- `source`: draw source tag (for example `:mcmc_chain` or `:vi_posterior`).
+- `source`: draw source tag (for example `:mcmc_chain`, `:vi_posterior`, `:bayesvem_posterior`, or `:bayesvem_importance` for [`method=:importance`](../estimation/bayesvem.md#Importance-Weighting)).
 - `n_active_parameters`: number of active fixed-effect coordinates used in UQ.
 
 For `method=:mcmc_refit`, the diagnostics additionally include:

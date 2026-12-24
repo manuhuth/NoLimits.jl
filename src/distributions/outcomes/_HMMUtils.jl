@@ -221,7 +221,8 @@ end
 # AD still works), then propagates adjoints backwards through exactly the same ops and
 # contracts them with the input partials once: O(T·K² + T·K·N + n_P·K²·N), where n_P is
 # the number of distinct transition-matrix objects (1 when the matrix is hoisted out of
-# the row loop). Same primal ops as `_hmm_row_eval`, so values are bit-identical.
+# the row loop). Same primal ops as `_hmm_row_eval`, so values are bit-identical unless the
+# filter goes to log space (`_hmm_behind`).
 #
 # Inputs: v0 initial probabilities; Ps[t] transition matrix of row t; Es[t] per-state
 # emission logpdfs of row t (ignored when !observed[t]). Recursion per row:
@@ -232,7 +233,8 @@ end
 @inline _adj_val(x, ::Type{ForwardDiff.Dual{Tg, V, N}}) where {Tg, V, N} = convert(V, x)
 
 @inline function _adj_acc(acc, w, x::ForwardDiff.Dual{Tg}, ::Type{ForwardDiff.Dual{Tg, V, N}}) where {Tg, V, N}
-    return acc + w * ForwardDiff.partials(x)
+    # a term of weight 0 can have NaN partials (log of a structural zero)
+    return iszero(w) ? acc : acc + w * ForwardDiff.partials(x)
 end
 @inline _adj_acc(acc, w, x, ::Type) = acc
 
@@ -240,11 +242,10 @@ end
 # every chunk re-runs the likelihood with identical values (only the seeded partials
 # differ), so the K²-per-row forward/backward work is done once and later chunks only
 # contract. Keys compare values bit-for-bit, recursively through nested Duals.
-# ponytail: one global table under a lock, emptied when full (the factor 3 roughly
-# covers the stored adjoints); per-thread tables if the lock shows up in profiles.
+# ponytail: one global table under a lock, emptied when full; per-thread tables if the lock shows up in profiles.
 const _HMM_ADJ_CACHE = Dict{UInt, Any}()
 const _HMM_ADJ_LOCK = ReentrantLock()
-# Bound on the cached keys' total bytes; the table is emptied when it would be exceeded.
+# Bound on the total bytes of the cached entries; the table is emptied when it would be exceeded.
 const _HMM_ADJ_CACHE_MAXBYTES = 256 * 2^20
 const _HMM_ADJ_CACHE_BYTES = Ref(0)
 const _HMM_ADJ_CACHE_ON = Ref(true)
@@ -274,8 +275,11 @@ function _hmm_adj_lookup(key::Vector, shape::Vector{Int})
     return (h, nothing)
 end
 
+_adj_bytes(x) = sizeof(x)
+_adj_bytes(x::Union{Tuple, AbstractVector{<:AbstractArray}}) = sum(_adj_bytes, x; init = 0)
+
 function _hmm_adj_store!(h::UInt, key, shape, res)
-    nb = 3 * sizeof(key)
+    nb = sizeof(key) + sizeof(shape) + _adj_bytes(res)
     nb > _HMM_ADJ_CACHE_MAXBYTES ÷ 8 && return res
     lock(_HMM_ADJ_LOCK) do
         if _HMM_ADJ_CACHE_BYTES[] + nb > _HMM_ADJ_CACHE_MAXBYTES
@@ -309,6 +313,8 @@ function _hmm_dt_forward_ll(v0::AbstractVector, Ps::AbstractVector, Ev::Abstract
     u = similar(v)
     lw = similar(v)
     ll = 0.0
+    behind = false
+    inlog() = _hmm_log_filter(v0, (t, i, j) -> Ps[t][i, j], (k, t) -> Ev[k, t], observed, Float64)[1]
     @inbounds for t in eachindex(Ps)
         P = Ps[t]
         for j in 1:K
@@ -318,10 +324,64 @@ function _hmm_dt_forward_ll(v0::AbstractVector, Ps::AbstractVector, Ev::Abstract
             end
             u[j] = a
         end
-        _hmm_forward_step!(v, u, lw, Ev, t, observed[t]) || return -Inf
+        behind && _hmm_unreached(u) && return inlog()
+        _hmm_forward_step!(v, u, lw, Ev, t, observed[t]) || return inlog()
+        behind = _hmm_behind(u, v)
         ll += observed[t] ? lw[1] : 0.0
     end
     return ll
+end
+
+# A state more than 700 log units behind the best one is dropped from the filter. That is exact
+# unless the states ahead (almost) never return to it: then a later row can need it, and the
+# individual is filtered in log space. `u`: propagated weights, `v`: weights after the row.
+_hmm_behind(u, v) = any(k -> _primal(u[k]) > 0 && _primal(v[k]) < 1.0e-260, eachindex(u, v))
+_hmm_unreached(u) = any(x -> _primal(x) < 1.0e-240, u)
+
+# Forward and backward pass in log space with step matrices P(t, i, j) and log emissions e(k, t):
+# (ll, v̄0, ē), the adjoints of the log-likelihood as in the filters. `add!(t, i, j, w)` receives
+# those of P(t, i, j): forward weight of state i before row t times backward weight of entering j.
+function _hmm_log_filter(v0, P, e, observed, ::Type{V}, add! = nothing) where {V}
+    K, n = length(v0), length(observed)
+    lg(x) = _primal(x) > 0 ? convert(V, _hmm_log(x)) : convert(V, -Inf)
+    em(k, t) = observed[t] ? convert(V, e(k, t)) : zero(V)
+    ex(x) = exp(_primal(x) > 600 ? convert(V, 600) : x)   # finite where a zero entry blocks a far better path
+    # log P(t, ⋅, ⋅), recomputed only where an entry changes: most rows share one matrix
+    Pt, lP = fill(convert(V, NaN), K, K), Matrix{V}(undef, K, K)
+    step!(t) = for j in 1:K, i in 1:K
+        p = convert(V, P(t, i, j))
+        p === Pt[i, j] || (Pt[i, j] = p; lP[i, j] = lg(p))
+    end
+    a = Matrix{V}(undef, K, n + 1)
+    a[:, 1] .= lg.(v0)
+    w, z = zeros(V, K), zeros(V, K)
+    for t in 1:n
+        step!(t)
+        for j in 1:K
+            z .= view(a, :, t) .+ view(lP, :, j)
+            a[j, t + 1] = _hmm_logsumexp(z) + em(j, t)
+        end
+    end
+    ll = _hmm_logsumexp(a[:, n + 1])
+    vbar, Ebar = zeros(V, K), zeros(V, K, n)
+    (add! === nothing || !isfinite(ll)) && return (ll, vbar, Ebar)
+    b = zeros(V, K)
+    for t in n:-1:1
+        step!(t)
+        for j in 1:K
+            w[j] = b[j] + em(j, t)
+            Ebar[j, t] = exp(a[j, t + 1] + b[j] - ll)   # P(state j in row t | data)
+            for i in 1:K
+                add!(t, i, j, ex(a[i, t] + w[j] - ll))
+            end
+        end
+        for i in 1:K
+            z .= view(lP, i, :) .+ w
+            b[i] = _hmm_logsumexp(z)
+        end
+    end
+    vbar .= ex.(b .- ll)
+    return (ll, vbar, Ebar)
 end
 
 # Shared update of the filtered state from the propagated (unnormalized) u. For an
@@ -383,12 +443,13 @@ function _hmm_dt_contract_vP(
         acc, vbar0, Pbars, v0, Ps, reps, ::Type{T}
     ) where {Tg, V, N, T <: ForwardDiff.Dual{Tg, V, N}}
     K = length(v0)
-    if eltype(v0) <: T
+    # match the tag, not T: these inputs may lack inner Dual levels that T has
+    if eltype(v0) <: ForwardDiff.Dual{Tg}
         @inbounds for i in 1:K
             acc = _adj_acc(acc, vbar0[i], v0[i], T)
         end
     end
-    if eltype(eltype(Ps)) <: T
+    if eltype(eltype(Ps)) <: ForwardDiff.Dual{Tg}
         @inbounds for (g, r) in enumerate(reps), j in 1:K, i in 1:K
             acc = _adj_acc(acc, Pbars[g][i, j], Ps[r][i, j], T)
         end
@@ -404,7 +465,7 @@ const _HMMStripFamilies = Union{
 function _hmm_em_strip(d::_HMMStripFamilies, ::Type{T}) where {T}
     ps = Distributions.params(d)
     all(p -> p isa Union{AbstractFloat, ForwardDiff.Dual}, ps) || return nothing
-    return Base.typename(typeof(d)).wrapper(map(p -> _adj_val(p, T), ps)...)
+    return Base.typename(typeof(d)).wrapper(map(p -> _adj_val(p, T), ps)...; check_args = false)
 end
 _hmm_em_strip(::Any, ::Type) = nothing
 
@@ -417,7 +478,8 @@ function _hmm_em_contract(acc, d, ys, rows, ebar_k, ::Type{T}) where {Tg, V, N, 
     m = length(ps)
     TE = typeof(ForwardDiff.Tag(_HMMEmTag(), V))
     dd = Base.typename(typeof(d)).wrapper(
-        ntuple(i -> ForwardDiff.Dual{TE}(_adj_val(ps[i], T), ntuple(j -> V(i == j), m)), m)...
+        ntuple(i -> ForwardDiff.Dual{TE}(_adj_val(ps[i], T), ntuple(j -> V(i == j), m)), m)...;
+        check_args = false   # Dual(1.0, 1.0) <= 1 is false
     )
     G = ntuple(_ -> zero(V), m)
     for (t, i) in enumerate(rows)
@@ -452,6 +514,13 @@ function _hmm_dt_filter_values(x::Vector{V}, group, reps, observed, K::Int, ::Ty
     lw = Vector{V}(undef, K)
     Ebar = zeros(V, K, n)
     Pbars = [zeros(V, K, K) for _ in reps]
+    inlog() = begin
+        l, v̄, ē = _hmm_log_filter(
+            view(x, 1:K), (t, i, j) -> Pv(group[t], i, j), (k, t) -> x[eoff[t] + k], observed, V,
+            (t, i, j, w) -> (Pbars[group[t]][i, j] += w)
+        )
+        (l, v̄, Pbars, ē)
+    end
     @inbounds for t in 1:n
         g = group[t]
         for j in 1:K
@@ -461,6 +530,7 @@ function _hmm_dt_filter_values(x::Vector{V}, group, reps, observed, K::Int, ::Ty
             end
             u[j] = acc
         end
+        t > 1 && _hmm_unreached(u) && _hmm_behind(view(qs, :, t - 1), view(vs, :, t)) && return inlog()
         s = sum(u)
         ss[t] = s
         for j in 1:K
@@ -471,7 +541,7 @@ function _hmm_dt_filter_values(x::Vector{V}, group, reps, observed, K::Int, ::Ty
                 lw[k] = _hmm_log(qs[k, t]) + x[eoff[t] + k]
             end
             L = _hmm_logsumexp(lw)
-            isfinite(L) || return (convert(V, -Inf), zeros(V, K), Pbars, Ebar)
+            isfinite(L) || return inlog()
             ll += L
             for k in 1:K
                 vs[k, t + 1] = lw[k] - L > -700.0 ? exp(lw[k] - L) : zero(V)
@@ -494,7 +564,7 @@ function _hmm_dt_filter_values(x::Vector{V}, group, reps, observed, K::Int, ::Ty
             for k in 1:K
                 lwbar = vs[k, t + 1] * (one(V) + vbar[k] - c)
                 Ebar[k, t] = lwbar
-                qbar[k] = iszero(qs[k, t]) ? zero(V) : lwbar / qs[k, t]
+                qbar[k] = iszero(_primal(qs[k, t])) ? zero(V) : lwbar / qs[k, t]
             end
         else
             for k in 1:K

@@ -51,6 +51,15 @@ function _warn_if_scaled_params(fe::FixedEffects; method_name::AbstractString = 
         _prior_exceeds_bounds(pr, lo, hi) &&
             @warn "$(method_name) ignores the declared bounds of $(name) (lower = $(lo), upper = $(hi)): sampling uses its prior, whose support extends beyond them. Use a prior restricted to the bounds, e.g. truncated(prior, lower, upper)."
     end
+    # Eigenvalue bounds exist only on the transformed scale, where rotations are unbounded.
+    lo_t, hi_t = get_bounds_transformed(fe)
+    for spec in specs
+        name = spec.name
+        (spec.kind === :lie && haskey(priors, name)) || continue
+        getfield(priors, name) isa Priorless && continue
+        (any(isfinite, getproperty(lo_t, name)) || any(isfinite, getproperty(hi_t, name))) &&
+            @warn "$(method_name) ignores eigenvalue_lower and eigenvalue_upper of $(name): sampling uses its prior, so draws and the posterior mean can have eigenvalues outside these bounds. Choose a prior with little mass outside them, or use a method that enforces them, e.g. MAP, Laplace or FOCEI."
+    end
     return nothing
 end
 
@@ -445,7 +454,7 @@ not that the variational distribution is at its optimum.
 
 !!! note
     VI is not supported for models with random effects. Use `MCMC` for full Bayesian
-    inference on mixed-effects models.
+    inference on mixed-effects models, or `BayesVEM` for a fast variational approximation.
 """
 struct VI{K} <: FittingMethod
     turing_kwargs::K

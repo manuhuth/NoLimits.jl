@@ -6,7 +6,7 @@ Overview
   scale                                    : natural
   objective                                : 203.7202
   converged                                : true
-  iterations                               : 30
+  iterations                               : 32
   free parameters shown (reported / total) : 6 / 6
 
 Parameter estimates
@@ -23,7 +23,7 @@ Outcome data coverage
   outcome       n_obs   n_missing          unit
   ---------------------------------------------
   Log_VL          300           0           row
-  TOTAL           300           0              
+  TOTAL           300           0
 
 Empirical Bayes random effects summary (across RE levels)
   random effect       n          mean            sd           q25        median           q75

@@ -186,7 +186,8 @@ end
         overrides::NamedTuple = NamedTuple()
     )
     # Estimation-grade default tolerances; model kwargs and ode_kwargs still take priority.
-    merged = merge((verbose = _ODE_VERBOSE_SILENT, maxiters = 5000, abstol = 1.0e-8, reltol = 1.0e-6), base, extra, overrides)
+    # The step budget is an option of the problem (`_ode_maxiters`).
+    merged = merge((verbose = _ODE_VERBOSE_SILENT, abstol = 1.0e-8, reltol = 1.0e-6), base, extra, overrides)
     return _ode_normalize_verbose(merged, merged.verbose)
 end
 
@@ -197,7 +198,39 @@ end
 # (mavoglurant 3.7x) at a relative log-likelihood difference of ~1e-7, and it removes
 # nimo's MaxIters failures entirely. `Rodas5P` rather than `Rosenbrock23` as the stiff
 # partner — same speed, three orders of magnitude more accurate here.
-@inline _resolve_ode_alg(alg) = alg === nothing ? AutoTsit5(Rodas5P()) : alg
+#
+# The pair is used only where it pays: its stiff partner costs compile time, a cache per solve
+# and, with dual numbers, false switches (the stiffness estimate includes the partials). Other
+# solves use `Tsit5` and repeat a failed solve with the pair. `stiff`: the solves are stiff at
+# the start values (`_ode_stiff_at_start`), so the attempt with `Tsit5` is skipped.
+struct _DefaultODEAlg
+    stiff::Bool
+    probe::Union{Nothing, Vector{Int}}    # counts all steps and those `Tsit5` finds stiff
+end
+_stiff_pair() = AutoTsit5(Rodas5P(; autodiff = AutoForwardDiff(; chunksize = 1)))
+
+_resolve_ode_alg(alg, dm) = alg
+_resolve_ode_alg(::Nothing, dm) = _DefaultODEAlg(_ode_stiff_at_start(dm), nothing)
+
+_ode_solve(prob, alg, args, reset!; kw...) = solve(prob, alg, args...; kw...)
+# The barriers keep the two rare solves out of inference: only models that need them compile them.
+function _ode_solve(prob, alg::_DefaultODEAlg, args, reset!; kw...)
+    # one solution type within Enzyme, for its type analysis
+    _nl_within_enzyme(nothing) && return solve(prob, _stiff_pair(), args...; kw...)
+    if alg.probe !== nothing
+        # the pair's stiffness test without its stiff partner
+        sol = Base.inferencebarrier(solve)(prob, AutoTsit5(Tsit5()), args...; kw..., save_everystep = true)
+        alg.probe .+= (length(sol.alg_choice), count(==(2), sol.alg_choice))
+        return sol
+    elseif !alg.stiff
+        # give up early: a solve that needs the stiff method runs out of any budget
+        budget = get(kw, :maxiters, get(prob.kwargs, :maxiters, 5000))
+        sol = solve(prob, Tsit5(), args...; kw..., maxiters = budget ÷ 5)
+        SciMLBase.successful_retcode(sol) && return sol
+        reset! === nothing || reset!()
+    end
+    return Base.inferencebarrier(solve)(prob, _stiff_pair(), args...; kw...)
+end
 
 # Solve with `alg`; when that attempt fails and a `fallback` algorithm is configured
 # (`ODESolverConfig.fallback_alg`), re-solve the same problem with it. `reset!` restores
@@ -224,7 +257,7 @@ function _solve_with_fallback(
             _route_to_fallback(prob, alg, args, reset!, stiffness_check; kw...)
         return solve(prob, fallback, args...; kw..., fallback_kwargs...)
     end
-    sol = solve(prob, alg, args...; kw...)
+    sol = _ode_solve(prob, alg, args, reset!; kw...)
     (fallback === nothing || SciMLBase.successful_retcode(sol)) && return sol
     reset! === nothing || reset!()
     return solve(prob, fallback, args...; kw..., fallback_kwargs...)
@@ -236,7 +269,7 @@ const _WARNED_FAILED_SOLVE = Threads.Atomic{Bool}(false)
 function _nan_if_failed!(sol, i)
     SciMLBase.successful_retcode(sol) && return sol
     if !Threads.atomic_cas!(_WARNED_FAILED_SOLVE, false, true)
-        @warn "ODE solve failed (retcode $(sol.retcode)) for individual $(i); its states are set to NaN. Raise maxiters or use a stiff solver via set_solver_config."
+        @warn "ODE solve failed (retcode $(sol.retcode)) for individual $(i); its states and simulated outcomes are NaN. Raise maxiters or use a stiff solver via set_solver_config."
     end
     _nanfill!(sol.u)
     sol.k === nothing || _nanfill!(sol.k)
@@ -263,7 +296,7 @@ function _route_to_fallback(prob, alg, args, reset!, threshold; kw...)
     dual || return false
     probe = remake(prob; u0 = u0, p = p)
     ok = SciMLBase.successful_retcode(
-        solve(probe, alg, args...; kw..., save_everystep = false, dense = false)
+        _ode_solve(probe, alg, args, reset!; kw..., save_everystep = false, dense = false)
     )
     reset! === nothing || reset!()   # callbacks of the probe recorded state
     return !ok

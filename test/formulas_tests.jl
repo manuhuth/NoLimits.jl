@@ -807,3 +807,25 @@ end
     @test low(:([k for k in 1:0])) == Any[]
     @test low(:([k for k in [5, 6]])) == [5, 6]   # not a literal range: left as written
 end
+
+@testset "guarded branches are not lifted out of their guard" begin
+    model = @Model begin
+        @fixedEffects begin
+            b = RealNumber(0.5)
+            c = RealNumber(0.1)
+        end
+        @covariates begin
+            t = Covariate()
+            WT = ConstantCovariate(; constant_on = :ID)
+        end
+        @formulas begin
+            y ~ Normal((WT > 0 ? b * log(WT / 70) : 0.0) + (b > 1 && sqrt(b - 1) > 0 ? 1.0 : 0.0) + c * t, 0.3)
+        end
+    end
+    df = DataFrames.DataFrame(ID = [1, 1, 2, 2], t = [0.0, 1.0, 0.0, 1.0], WT = [80.0, 80.0, -99.0, -99.0], y = [0.1, 0.2, 0.0, 0.1])
+    dm = DataModel(model, df; primary_id = :ID, time_col = :t)
+    θ = NoLimits.get_θ0_untransformed(dm.model.fixed.fixed)
+    # the untaken branches throw a DomainError when they are lifted out of the guard
+    mean_y = [0.5 * log(80 / 70), 0.5 * log(80 / 70) + 0.1, 0.0, 0.1]
+    @test NoLimits.loglikelihood(dm, θ, ComponentArray()) ≈ sum(logpdf.(Normal.(mean_y, 0.3), df.y))
+end

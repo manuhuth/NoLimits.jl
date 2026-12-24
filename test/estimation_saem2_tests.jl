@@ -279,7 +279,7 @@ end
         @fixedEffects begin
             μη = RealNumber(0.1)
             ση = RealNumber(0.5, scale = :log)
-            θη = RealNumber(1.2, scale = :log)
+            θη = RealNumber(1.2, scale = :log, lower = 0.01)
             μy = RealNumber(0.0)
             σy = RealNumber(0.4, scale = :log)
             θy = RealNumber(1.1, scale = :log)
@@ -313,6 +313,32 @@ end
     @test auto_cfg.re_mean_params == (; η_ln = :μη)
     @test auto_cfg.resid_var_param == (; y_ln = (; μ = :μy, σ = :σy), y_exp = :θy)
     @test fx_weighted_stats_agree(dm; re = (:η_ln, :η_exp), outcome = (:y_ln, :y_exp))   # importance-weighted draws (#591)
+    # The bound of θη needs no numeric update: the mean is the only parameter of an Exponential.
+    opts = NoLimits._mcem_saem_opts(NoLimits.MCEM(; re_mean_params = (; η_exp = :θη)))
+    @test NoLimits._saem_resolve_closed_form_config(dm, opts; label = "MCEM").re_mean_params == (; η_ln = :μη, η_exp = :θη)
+
+    # Location step: only μη qualifies (θη is no location). Moving it with the draws keeps the
+    # random-effects density, up to the log Jacobian of the log-normal family.
+    fe = NoLimits.get_fixed(model)
+    _, infos, cc = NoLimits._build_re_batch_infos(dm, NamedTuple())
+    ls = NoLimits._saem_location_init(
+        dm, infos, NoLimits._saem_re_family_map(dm), NoLimits.get_names(fe), nothing, nothing, ()
+    )
+    @test ls.names == [:μη] && ls.res == [:η_ln]
+    @test NoLimits._saem_location_init(
+        dm, infos, NoLimits._saem_re_family_map(dm), NoLimits.get_names(fe), (; μη = 0.0), nothing, ()
+    ) === nothing   # a bounded mean
+    llc = NoLimits.build_ll_cache(dm)
+    θa = NoLimits.get_θ0_untransformed(fe)
+    θb = copy(θa)
+    θb.μη += 0.7
+    foreach((w, l) -> copyto!(w.loc0, l), ls.work, NoLimits._saem_locations(ls, dm, θa, llc))
+    draws = [[exp.(0.1 .* (1:NoLimits.get_n_b(info)))] for info in infos]
+    loc = NoLimits._saem_locations(ls, dm, θb, llc)
+    moved, jac = NoLimits._saem_moved_draws(ls, loc, draws), NoLimits._saem_move_logjac(ls, loc, dm, infos)
+    Q2(θ, b) = NoLimits._saem_Q2_current(dm, infos, θ, cc, llc, b, 1)
+    @test Q2(θb, moved) + jac ≈ Q2(θa, draws) rtol = 1.0e-12
+    @test !isapprox(Q2(θb, draws), Q2(θa, draws); rtol = 1.0e-3)
 
     res = fit_model(
         dm,
@@ -325,6 +351,35 @@ end
         )
     )
     @test res isa FitResult
+end
+
+@testset "SAEM location step is off when a derivative in a random effect is not finite" begin
+    # At t = 0 the derivative in h is 0 * -Inf. In the numeric M-step it would keep E0 at its start, or
+    # stop the fit with an error because E0 has a bound.
+    model = @Model begin
+        @covariates begin
+            t = Covariate()
+        end
+        @fixedEffects begin
+            E0 = RealNumber(5.0, lower = 0.0)
+            μ = RealNumber(1.0)
+            ω = RealNumber(0.3, scale = :log)
+            σ = RealNumber(0.5, scale = :log)
+        end
+        @randomEffects begin
+            h = RandomEffect(Normal(μ, ω); column = :ID)
+        end
+        @formulas begin
+            y ~ Normal(E0 * exp(-exp(h * log(t))), σ)
+        end
+    end
+    df = DataFrame(ID = repeat(1:6, inner = 4), t = repeat([0.0, 0.5, 1.0, 2.0], 6))
+    df.y = 10 .* exp.(-df.t .^ (1.0 .+ 0.1 .* df.ID)) .+ 0.1 .* cos.(1:24)
+    dm = DataModel(model, df; primary_id = :ID, time_col = :t)
+    res = @test_logs (:warn, r"random effects is not finite; the location step") match_mode = :any fit_model(
+        dm, NoLimits.SAEM(; maxiters = 30, t0 = 20, progress = false, louis = false); rng = Random.Xoshiro(1)
+    )
+    @test NoLimits.get_params(res; scale = :untransformed).E0 ≈ 10 rtol = 0.03
 end
 
 @testset "SAEM builtin_stats auto detects Bernoulli/Poisson outcome params when direct symbols" begin
@@ -399,6 +454,24 @@ end
     @test cfg.hmm_emission_params.y.family == :normal
     @test cfg.hmm_emission_params.y.target == (:μ, :σ)
     @test cfg.hmm_emission_params.y__transition.target == :P
+
+    # A state never visited keeps its emission: it was set to mean 0 and sd 1.5e-8.
+    stat = (family = :normal, target = (:m, :s), sum_w = [4.0, 0.0], sum_wy = [8.0, 0.0], sum_wyy = [17.0, 0.0])
+    θ_cur = ComponentArray(m = [1.0, 90.0], s = [1.0, 3.0], λ = [1.0, 7.0])
+    new = Dict(NoLimits._saem_hmm_bw_updates!(Pair{Symbol, Any}[], θ_cur, stat, :y))
+    @test new[:m] == [2.0, 90.0] && new[:s] == [0.5, 3.0]
+    new = Dict(NoLimits._saem_hmm_bw_updates!(Pair{Symbol, Any}[], θ_cur, (; stat..., family = :poisson, target = :λ), :y))
+    @test new[:λ] == [2.0, 7.0]
+    # the same for a probability, and for a shared sd when no row of the outcome is observed
+    θ_cur = ComponentArray(m = [1.0, 90.0], s = 3.0, p = [0.6, 0.3])
+    none = (; stat..., sum_w = [0.0, 0.0], sum_wy = [0.0, 0.0], sum_wyy = [0.0, 0.0])
+    new = Dict(NoLimits._saem_hmm_bw_updates!(Pair{Symbol, Any}[], θ_cur, none, :y))
+    @test new[:m] == [1.0, 90.0] && new[:s] == 3.0
+    bern = (; y = (family = :hmm_bernoulli, target = :p, sum_w = [0.0; 40.0;;], sum_wy = [0.0; 8.0;;]))
+    new = NoLimits._saem_builtin_updates_from_smoothed_stats(
+        dm, θ_cur, (re = (;), outcome = (;), hmm = bern), :none, (; y = (family = :bernoulli, target = :p)), (;), (;)
+    )
+    @test new.p ≈ [0.6, 0.2]
 
     # Forward–backward marginals against brute-force enumeration of the state paths.
     Pm = [0.8 0.2; 0.3 0.7]

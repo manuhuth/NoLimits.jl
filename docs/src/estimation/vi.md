@@ -13,7 +13,8 @@ Compared with `MCMC`, VI is often faster and easier to scale, but it returns an 
 
 !!! note "VI is fixed-effects only"
     VI is not supported for models with random effects. For full Bayesian inference on
-    mixed-effects models use [`MCMC`](mcmc.md) instead. For a worked fixed-effects VI
+    mixed-effects models use [`MCMC`](mcmc.md) instead, or [`BayesVEM`](bayesvem.md) for a
+    fast variational approximation. For a worked fixed-effects VI
     example, see the [Fixed-Effects VI tutorial](../tutorials/fixed-effects-vi.md).
 
 ## Applicability
@@ -25,7 +26,7 @@ The following conditions must hold to use `VI`:
 - At least one fixed effect must remain free (not held constant).
 - `penalty` is not supported.
 
-`VI` samples on the natural (untransformed) parameter scale.
+`VI` samples on the natural (untransformed) parameter scale. As for [`MCMC`](mcmc.md#Applicability), declared bounds, including `eigenvalue_lower`/`eigenvalue_upper` of a `RealLiePSDMatrix`, are not enforced; `VI` warns when the prior extends beyond them, and for every eigenvalue bound.
 
 ## Basic Usage (Fixed Effects)
 

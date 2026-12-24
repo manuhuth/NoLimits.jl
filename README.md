@@ -85,7 +85,7 @@ directly on the same model and dataset without rewriting it.
 | Inference paradigm | Methods |
 |---|---|
 | **Fixed effects** | MLE, MAP, MCMC, VI |
-| **Mixed effects** | Laplace, FOCEI, GHQuadrature, MCEM, SAEM, VEM, MCMC |
+| **Mixed effects** | Laplace, FOCEI, GHQuadrature, MCEM, SAEM, MCEMMAP, SAEMMAP, VEM, BayesVEM, MCMC |
 | **Pooled (mixed effects)** | Pooled, PooledMap |
 | **Cross-method** | Multistart, [MiniBatch](https://manuhuth.github.io/NoLimits.jl/dev/estimation/minibatch) |
 

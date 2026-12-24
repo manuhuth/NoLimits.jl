@@ -245,17 +245,19 @@ struct DataModel{M, D, I, P, C, K, G, R, W}
     closed_form_plan::Base.RefValue{Union{Nothing, ClosedFormPlan}}
     # Lazily probed ODE state layout (see `_dm_state_layout`); `missing` = not yet probed.
     state_layout::Base.RefValue{Any}
+    # Whether the default ODE solver skips `Tsit5` (see `_ode_stiff_at_start`); `missing` = not yet probed.
+    ode_stiff::Base.RefValue{Any}
 end
 
 function DataModel(
         model, df, individuals, pairing, config, id_index, row_groups, re_group_info,
-        weights, likelihood_weights, closed_form_plan, state_layout
+        weights, likelihood_weights, closed_form_plan, state_layout, ode_stiff
     )
     return DataModel(
         _DataModelPayload(
             model, pairing, config, row_groups, re_group_info, _id_label_hashes(id_index)
         ), df,
-        individuals, id_index, weights, likelihood_weights, closed_form_plan, state_layout
+        individuals, id_index, weights, likelihood_weights, closed_form_plan, state_layout, ode_stiff
     )
 end
 
@@ -268,7 +270,7 @@ end
 end
 Base.propertynames(::DataModel) = (
     :model, :df, :individuals, :pairing, :config, :id_index, :row_groups, :re_group_info,
-    :weights, :likelihood_weights, :closed_form_plan, :state_layout,
+    :weights, :likelihood_weights, :closed_form_plan, :state_layout, :ode_stiff,
 )
 
 function _nl_datamodel_show_line(dm::DataModel)
@@ -1782,10 +1784,11 @@ function _build_callbacks(
     infusion_rates = zeros(Float64, n_states)
     infusion_rates .+= init_rate_starts
     init_infusion_rates = copy(infusion_rates)
+    has_infusions = !isempty(rate_delta_by_time) || any(!iszero, init_infusion_rates)
     # Every solve restarts from the t0 rates, also one that the AD rules start on their own
     # (Enzyme's sensitivity re-solve would otherwise begin with the end-of-solve rates).
     reset_rates! = function (c, u, t, integrator)
-        copyto!(infusion_rates, init_infusion_rates)
+        has_infusions && copyto!(infusion_rates, init_infusion_rates)
         SciMLBase.u_modified!(integrator, false)
         return nothing
     end
@@ -1885,7 +1888,7 @@ end
     callbacks.init_bolus !== nothing && @inbounds for (idx, val) in callbacks.init_bolus
         u0[idx] += val
     end
-    copyto!(callbacks.infusion_rates, callbacks.init_infusion_rates)
+    _has_infusions(callbacks) && copyto!(callbacks.infusion_rates, callbacks.init_infusion_rates)
     return u0
 end
 
@@ -1894,7 +1897,9 @@ end
 # in parallel take a private copy; deepcopy keeps the struct field and the closure's
 # captured buffer pointing at the same new vector.
 @inline _private_event_callbacks(::Nothing) = nothing
-_private_event_callbacks(e::EventCallbacks) = deepcopy(e)
+_private_event_callbacks(e::EventCallbacks) = _has_infusions(e) ? deepcopy(e) : e
+# Without infusions the rates stay zero and are never written, so the schedule can be shared.
+_has_infusions(e::EventCallbacks) = !isempty(e.rate_delta_by_time) || any(!iszero, e.init_infusion_rates)
 
 # Non-DE models ignore event rows, so their RE levels come from observation rows only.
 _re_rows(model, rows, obs_rows) = (model.de.de === nothing && !isempty(obs_rows)) ? obs_rows : rows
@@ -2396,7 +2401,7 @@ function DataModel(
     return DataModel(
         model, df, individuals, pairing, config, id_index, row_groups,
         re_group_info, ind_weights, lik_weights, Base.RefValue{Union{Nothing, ClosedFormPlan}}(nothing),
-        Base.RefValue{Any}(missing)
+        Base.RefValue{Any}(missing), Base.RefValue{Any}(missing)
     )
 end
 
@@ -2626,7 +2631,7 @@ _sampling_dm(dm::DataModel{M, D, I, P, C, K, G, R, Nothing}) where {M, D, I, P, 
 function _sampling_dm(dm::DataModel)
     return DataModel(
         getfield(dm, :payload), dm.df, dm.individuals, dm.id_index, dm.weights, nothing,
-        dm.closed_form_plan, dm.state_layout
+        dm.closed_form_plan, dm.state_layout, dm.ode_stiff
     )
 end
 
@@ -2698,6 +2703,13 @@ Return the individual's `saveat` grid, or `nothing` for dense saving.
 @inline get_saveat(ind::Individual) = ind.saveat
 
 @inline get_tstops(ind::Individual) = ind.tstops
+
+# Default step budget of one ODE solve. A failing solve runs it out, so it is small; but the
+# solver restarts at every event and covariate knot, so long dosing records need more.
+_ode_maxiters(n_stops::Int) = 5000 + 500 * n_stops
+_ode_maxiters(ind::Individual) = _ode_maxiters(length(get_tstops(ind)) + _n_events(get_callbacks(ind)))
+_n_events(::Nothing) = 0
+_n_events(e::EventCallbacks) = length(get_all_times(e))
 
 # Per-individual random-effect grouping levels (distinct from
 # `get_re_groups(re::RandomEffects)`, which maps RE names to grouping columns).

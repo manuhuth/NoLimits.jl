@@ -67,9 +67,12 @@ end
 Configuration for the ODE solver used when integrating the `@DifferentialEquation` block.
 
 # Fields
-- `alg`: ODE algorithm (e.g. `Tsit5()`, `Rodas5P()`). `nothing` falls back to
-  `AutoTsit5(Rodas5P())`, which switches to the stiff method when the problem needs it.
-  Pass `Tsit5()` explicitly for a purely non-stiff model that should never switch.
+- `alg`: ODE algorithm (e.g. `Tsit5()`, `Rodas5P()`). `nothing` solves with `Tsit5()`, which
+  gets a fifth of the step budget `maxiters` (default: 5000 steps, and 500 more for each event
+  and covariate knot), and repeats a failed solve with `AutoTsit5(Rodas5P())`, which switches to the stiff method when
+  the problem needs it. A model whose solves are stiff at its start values uses
+  `AutoTsit5(Rodas5P())` directly, as do gradients with `AutoEnzyme()`. Pass `Tsit5()` for a
+  non-stiff model that should never switch.
 - `kwargs::NamedTuple`: keyword arguments forwarded to `solve` (e.g. `abstol`, `reltol`).
 - `args::Tuple`: positional arguments forwarded to `solve`.
 - `saveat_mode::Symbol`: one of `:dense`, `:saveat`, or `:auto`.
@@ -78,10 +81,9 @@ Configuration for the ODE solver used when integrating the `@DifferentialEquatio
   - `:auto` — resolves to `:saveat` unless non-constant time offsets require `:dense`.
 - `closed_form::Symbol`: closed-form linear-ODE fast path (see [`ClosedFormPlan`](@ref)).
   Eligibility is proven symbolically (exact, over all parameters).
-  - `:auto` (default) — use the closed form only for the scalar-fast cases: a whole-system
-    diagonal constant-coefficient linear ODE, or the two-state sequential Bateman case
-    (1-cmt oral, depot → central). Both are faster than numerical integration; integrate
-    numerically otherwise.
+  - `:auto` (default) — use the closed form for a whole-system constant-coefficient linear ODE
+    that is diagonal or has two states (e.g. 1-cmt oral, 2-cmt IV); integrate numerically
+    otherwise.
   - `:off` — always integrate numerically.
   - `:all` — additionally use the closed form for general/triangular linear systems and
     linear/nonlinear splits. Exact, but for small dense systems not necessarily faster than
@@ -546,7 +548,8 @@ The keyword form constructs a new [`ODESolverConfig`](@ref) from the given keywo
 arguments and replaces the existing configuration.
 
 # Keyword Arguments
-- `alg`: ODE algorithm (e.g. `Tsit5()`). `nothing` falls back to `AutoTsit5(Rodas5P())`.
+- `alg`: ODE algorithm (e.g. `Tsit5()`). `nothing` solves with `Tsit5()` and uses
+  `AutoTsit5(Rodas5P())` for stiff models and failed solves (see [`ODESolverConfig`](@ref)).
 - `kwargs = NamedTuple()`: keyword arguments forwarded to `solve`.
 - `args = ()`: positional arguments forwarded to `solve`.
 - `saveat_mode::Symbol = :dense`: save-time mode (`:dense`, `:saveat`, or `:auto`).

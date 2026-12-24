@@ -166,12 +166,25 @@ end
     @test plot_vpc(res_pois; n_simulations = 5, n_bins = 3, mcmc_draws = 5) !== nothing
 end
 
+# y values of all lines of a VPC
+_vpc_line_y(fig) = [
+    Float64(p[2]) for ax in fig.content if ax isa CairoMakie.Axis
+        for pl in ax.scene.plots if pl isa CairoMakie.Lines
+        for p in CairoMakie.Makie.to_value(pl[1])
+]
+
 @testset "plot_vpc MCMC random effects" begin
     # fx_mcmc_re is a scalar-RE MCMC fit (priors, 20 samples): exercises the
     # MCMC-RE VPC branch incl. mcmc_draws/mcmc_warmup.
     res = fx_mcmc_re()
     @test plot_vpc(res; n_simulations = 5, n_bins = 3, mcmc_draws = 5, mcmc_warmup = 3) !==
         nothing
+    # Each dataset has new random effects, so the bands follow ω and not the fitted individuals.
+    wide = fit_model(
+        fx_re_prior_dm(), NoLimits.MCMC(; turing_kwargs = (n_samples = 20, n_adapt = 10, progress = false));
+        constants = (; ω = 20.0), rng = Random.Xoshiro(2)
+    )
+    @test any(y -> abs(y) > 10, _vpc_line_y(plot_vpc(wide; n_bins = 3)))
 end
 
 @testset "plot_vpc constants_re and unsupported serialization" begin
@@ -373,4 +386,38 @@ end
     @test "sim PMF" in labs
     # discrete outcomes draw no percentile lines, so no median / interval entries
     @test !any(l -> occursin("median", l) || occursin("–", l), labs)
+end
+
+# A Pooled fit holds ω at its start value, which must not enter the bands.
+@testset "plot_vpc of a Pooled fit does not depend on the start of ω" begin
+    model = @Model begin
+        @fixedEffects begin
+            a = RealNumber(1.0)
+            ω = RealNumber(0.5, scale = :log)
+            σ = RealNumber(0.3, scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @randomEffects begin
+            η = RandomEffect(Normal(0.0, ω); column = :ID)
+        end
+        @formulas begin
+            y ~ Normal(a + η, σ)
+        end
+    end
+    df = DataFrame(ID = repeat(1:6, inner = 3), t = repeat([0.0, 1.0, 2.0], 6))
+    df.y = 1.0 .+ 0.8 .* randn(Random.Xoshiro(1), 18)
+    dm = DataModel(model, df; primary_id = :ID, time_col = :t)
+    bands = map((0.5, 5.0)) do ω
+        res = fit_model(dm, NoLimits.Pooled(); theta_0_untransformed = (; ω))
+        @test NoLimits.get_params(res; scale = :untransformed).ω ≈ ω
+        lines(; kw...) = _vpc_line_y(plot_vpc(res; n_simulations = 20, n_bins = 2, kw...))
+        # individuals that the fit has not seen
+        dm_new = DataModel(model, transform(df, :ID => ByRow(i -> i + 10) => :ID); primary_id = :ID, time_col = :t)
+        @test isequal(lines(; dm = dm_new), lines())
+        lines()
+    end
+    @test !isempty(bands[1])
+    @test isequal(round.(bands[1]; digits = 5), round.(bands[2]; digits = 5))
 end

@@ -111,7 +111,7 @@ t_second = @elapsed fit_model(dm_tok, vem; rng = Xoshiro(1), serialization = NoL
 ```
 
 ```text
-(first_fit_s = 134.3, second_fit_s = 4.8, iterations = 250)
+(first_fit_s = 134.3, second_fit_s = 4.8, iterations = 269)
 ```
 
 ### Step 4: Compare with the Truth
@@ -130,8 +130,8 @@ DataFrame(parameter = ["k", "ω", "σ"], truth = [k_true, ω_true, σ_true],
      │ String     Float64  Float64
 ─────┼──────────────────────────────
    1 │ k             0.4     0.3995
-   2 │ ω             0.1     0.0854
-   3 │ σ             0.05    0.0494
+   2 │ ω             0.1     0.0855
+   3 │ σ             0.05    0.0495
 ```
 
 The network output at the estimated weights is the predicted individual location from the text alone. It is compared with the true `μᵢ` for the 200 fitted subjects and for 500 new notes drawn from the same vocabulary, which the fit has not seen. The empirical Bayes estimates of `ηᵢ` would be a weaker check, since they follow the longitudinal data of each subject even when the network has learned nothing.

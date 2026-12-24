@@ -194,6 +194,23 @@ end
 # Batch log-likelihood via Monte Carlo integration
 # ---------------------------------------------------------------------------
 
+# Warned once per `get_loglikelihood_quadrature` call.
+const _WARNED_MC_WEIGHTS = Threads.Atomic{Bool}(false)
+
+# Log of the mean importance weight. If the weights are worth fewer than 10 equal ones, the
+# draws miss most of the integral and the estimate can be far too low.
+function _log_mean_weight(log_ws, remedy)
+    all(isequal(-Inf), log_ws) && return -Inf
+    amax = maximum(lw for lw in log_ws if isfinite(lw))
+    w = [exp(lw - amax) for lw in log_ws if isfinite(lw)]
+    n, ess = length(log_ws), sum(w)^2 / sum(abs2, w)
+    ess < 10 && n >= 100 && !Threads.atomic_xchg!(_WARNED_MC_WEIGHTS, true) &&
+        @warn "MCIntegrator: a few draws carry the whole weight of a batch " *
+        "(effective sample size $(round(ess; digits = 1)) of $(n)), so the log-likelihood can be " *
+        "far too low. $(remedy)"
+    return amax + log(sum(w)) - log(n)
+end
+
 """
     batch_loglik_mc_prior(dm, batch_info, θ, const_cache, ll_cache, n_samples, rng)
 
@@ -238,10 +255,7 @@ function batch_loglik_mc_prior(
         log_cond[r] = isfinite(logf) ? Float64(logf) - log_qs[r] : -Inf
     end
 
-    all(isequal(-Inf), log_cond) && return -Inf
-    amax = maximum(lc for lc in log_cond if isfinite(lc))
-    return amax + log(sum(exp(lc - amax) for lc in log_cond if isfinite(lc))) -
-        log(Float64(n_samples))
+    return _log_mean_weight(log_cond, "Increase `n_samples` or use `mode = :turing`.")
 end
 
 """
@@ -339,10 +353,7 @@ function batch_loglik_mc_turing(
         log_ws[r] = isfinite(logf) ? Float64(logf) - logq : -Inf
     end
 
-    all(isequal(-Inf), log_ws) && return -Inf
-    amax = maximum(lw for lw in log_ws if isfinite(lw))
-    return amax + log(sum(exp(lw - amax) for lw in log_ws if isfinite(lw))) -
-        log(Float64(n_samples))
+    return _log_mean_weight(log_ws, "Increase `n_warmup`, the length of the chain behind the proposal.")
 end
 
 """

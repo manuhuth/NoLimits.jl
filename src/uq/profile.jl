@@ -489,6 +489,7 @@ function _compute_uq_profile(
                 threshold, profile_kwargs
             )
         catch err
+            err isa InterruptException && rethrow()
             errors[j] = sprint(showerror, err)
             left_status[j] = :ERROR
             right_status[j] = :ERROR

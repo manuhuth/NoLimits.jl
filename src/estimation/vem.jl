@@ -17,7 +17,7 @@
 # The final objective is an importance-sampling estimate of -log p(y | θ̂) with a
 # multivariate-t proposal around each fitted q (the ELBO itself is reported in the notes).
 
-export VEM, BayesVEM, PlanarFlowFamily, get_variational_distributions
+export VEM, PlanarFlowFamily, get_variational_distributions
 
 """
     PlanarFlowFamily(K::Integer; base = :dense, seed = 0)
@@ -68,8 +68,8 @@ effects: no inner mode finding or Hessian per objective evaluation, unlike Lapla
 
 # Keyword Arguments
 - `optimizer`: Optimization.jl-compatible optimizer for the joint ELBO fit and the `refine`
-  step. `nothing` selects `LBFGS(m = 20, linesearch = BackTracking(maxstep = 30.0))`. The optimizer works
-  on a diagonally preconditioned offset of the fixed effects and receives the analytic
+  step. `nothing` selects `LBFGS(m = 20, linesearch = BackTracking(maxstep = 30.0, iterations = 30))`.
+  The optimizer works on a diagonally preconditioned offset of the fixed effects and receives the analytic
   value and gradient in one call (`fg`).
 - `optim_kwargs = nothing`: keyword arguments forwarded to `Optimization.solve` (both
   stages). `nothing` uses `(; maxiters = 1000)`, plus `g_abstol = 1e-5`, `reltol = 1e-8` and
@@ -134,14 +134,19 @@ effects: no inner mode finding or Hessian per objective evaluation, unlike Lapla
 - `refine = :auto`, `refine_nodes = 64`: after the joint VEM optimization, maximize the
   marginal likelihood over the fixed effects with fixed base nodes: a tensor Gauss-Hermite
   rule for batches with 1-3 random effects (adaptive quadrature; 21 / 9² / 7³ nodes to
-  start), `refine_nodes` multivariate-t draws (ν = `is_df`) otherwise. As for
+  start), `refine_nodes` multivariate-t draws (ν = `is_df`) otherwise. With an Optim.jl optimizer
+  and at most 50 fixed-effect coordinates, the optimizer stage and the curvature of the Newton
+  finish use 5 / 3² / 3³ or 9 / 5² / 5³ nodes where the marginal log-likelihood at the start agrees
+  with the full rule to 0.5. The finish itself uses all nodes, and the optimizer continues with all
+  nodes if it stalls above the optimum, so the estimate is the optimum of the full rule. As for
   `GHQuadrature(level = :auto)`, when every batch has one random effect the node count is
   raised (n → 2n + 1, at most 4 times; the refinement is refitted from the estimate) until
   the marginal log-likelihood at the estimate changes by at most 0.01 between two rules (a
   half-line random effect such as `Exponential` or `truncated(Normal(μ, ω), 0, Inf)` needs
-  more than 21 nodes); batches with 2-3 random effects are compared with the next finer rule
-  (11² / 9³ nodes) after the fit, with a warning above 0.5. Both values and node counts are
-  in `get_notes(res).rule_check`. This rule check also runs without refinement for the
+  more than 21 nodes). With 2-3 random effects per batch, the full rule is compared after the fit
+  with the fewer nodes of the refinement or, if there are none or they differ by more than 0.5,
+  with the next finer rule (11² / 9³ nodes), with a warning and `converged = false` above 0.5. Both
+  values and node counts are in `get_notes(res).rule_check`. This rule check also runs without refinement for the
   reported objective (`n_is > 0`). At every θ the rule of each
   batch is centered at the mode of its integrand and scaled by the curvature there (Newton
   from the fitted q's mean; q where the curvature is not negative definite), and the
@@ -314,9 +319,13 @@ function VEM(;
     # memory 20; BackTracking step capped at 30 in the preconditioned coordinates (|.|∞): the
     # outer default's maxstep = 1 shortens early steps of the joint problem, while an
     # uncapped first step sent a CT-Markov fit (M14) to rates whose likelihood evaluation
-    # did not return for 20 minutes
-    optimizer === nothing &&
-        (optimizer = OptimizationOptimJL.LBFGS(m = 20, linesearch = LineSearches.BackTracking(maxstep = 30.0)))
+    # did not return for 20 minutes. At most 30 trials: at the noise level of an ODE solution no
+    # step passes, and the 1000 trials of the LineSearches default took most of the time of some fits
+    optimizer === nothing && (
+        optimizer = OptimizationOptimJL.LBFGS(
+            m = 20, linesearch = LineSearches.BackTracking(maxstep = 30.0, iterations = 30)
+        )
+    )
     optim_kwargs === nothing && (
         optim_kwargs = optimizer isa Optim.AbstractOptimizer ?
             (; maxiters = 1000, g_abstol = 1.0e-5, reltol = flow > 0 ? 1.0e-12 : 1.0e-8, allow_f_increases = false) :
@@ -334,218 +343,6 @@ function VEM(;
             error("VEM: refine must be :auto, true or false. Got: $refine"),
         refine_nodes, Float64(refine_tol), ebe, :all
     )
-end
-
-"""
-    BayesVEM(; theta_family = :diagonal, n_theta_draws = :auto, kwargs...)
-
-Variational Bayes EM: full variational Bayes for models with random effects and priors on
-all free fixed effects. It extends [`VEM`](@ref) by a Gaussian variational distribution
-`q(θ)` of the free fixed effects on their transformed (unconstrained) scale `z` and
-maximizes the lower bound
-
-```math
-\\log p(y) \\ge E_{q(z)}\\Big[\\sum_i w_i \\mathrm{ELBO}_i(\\theta(z), \\kappa_i) + \\log p(\\theta(z))
-    + \\log\\Big|\\det \\frac{\\partial \\theta}{\\partial z}\\Big|\\Big] + H[q(z)]
-```
-
-over `q(z)` and the random-effect distributions `q(b_i | θ)` of VEM. The expectation over
-`q(z)` uses `n_theta_draws` fixed draws, standardized to zero mean and an identity sample
-covariance (for `:diagonal` with no more draws than coordinates: unit second moment per
-coordinate).
-
-# Keyword Arguments
-- `theta_family = :diagonal`: `:diagonal` or `:dense` Gaussian `q(z)`.
-- `n_theta_draws = :auto`: draws of `z` per objective evaluation; `:auto` is 30 for
-  `:diagonal` and `max(30, 2p)` for `:dense` (`p` free transformed coordinates).
-  `:dense` needs more than `p` draws.
-- every other keyword is a [`VEM`](@ref) keyword, except `refine` and `n_is` (BayesVEM
-  reports the bound, not a marginal likelihood) and a [`PlanarFlowFamily`](@ref).
-  `lb`/`ub` and model bounds act on the mean of `q(z)`.
-
-`fit_model` rejects `penalty` and `extra_objective`. The point estimate
-(`get_params`) is `θ` at the mean of `q(z)`; `get_objective` is the negative bound,
-stored as `get_notes(res).elbo`, and `get_notes(res).theta_q` holds `q(z)`
-(`mean`, lower-triangular `scale`, `family`). [`sample_posterior`](@ref) draws
-natural-scale fixed effects from `q`, and `compute_uq` gives posterior intervals from
-these draws.
-"""
-struct BayesVEM{V <: VEM} <: FittingMethod
-    vem::V
-    theta_family::Symbol
-    n_theta_draws::Int   # 0: :auto
-end
-
-function BayesVEM(; theta_family = :diagonal, n_theta_draws = :auto, kwargs...)
-    theta_family = _as_symbol(theta_family)
-    theta_family in (:diagonal, :dense) ||
-        error("BayesVEM: theta_family must be :diagonal or :dense. Got: $theta_family")
-    S = n_theta_draws === :auto ? 0 : n_theta_draws
-    (S isa Integer && (S == 0 || S >= 2)) ||
-        error("BayesVEM: n_theta_draws must be :auto or an integer ≥ 2. Got: $n_theta_draws")
-    for k in (:refine, :n_is)
-        haskey(kwargs, k) && throw(ArgumentError("BayesVEM: `$k` is not a BayesVEM option; BayesVEM reports the variational bound."))
-    end
-    get(kwargs, :family, :dense) isa PlanarFlowFamily &&
-        throw(ArgumentError("BayesVEM: a PlanarFlowFamily is not supported; use family = :dense or :diagonal."))
-    # refine would replace the posterior mean by a prior-free marginal MLE
-    vem = _with_fields(VEM(; kwargs...), (; refine = :off, n_is = 0))
-    return BayesVEM(vem, theta_family, Int(S))
-end
-
-_base_method(m::BayesVEM) = m.vem
-_update_schedule(m::BayesVEM) = _update_schedule(m.vem)
-
-function _fit_model(
-        dm::DataModel, method::BayesVEM, args...;
-        constants::NamedTuple = NamedTuple(), penalty::NamedTuple = NamedTuple(),
-        extra_objective = nothing, kwargs...
-    )
-    isempty(keys(penalty)) || error("BayesVEM does not support penalty terms. Use priors instead.")
-    extra_objective === nothing ||
-        error("BayesVEM does not support extra_objective. Express the term through the priors.")
-    fe = get_fixed(get_model(dm))
-    _require_all_priors(get_priors(fe), [n for n in get_names(fe) if !(n in keys(constants))], "BayesVEM")
-    return _fit_model(dm, method.vem, args...; constants = constants, kwargs..., _bayes = method)
-end
-
-# Fixed standardized draws of q(z) (p × S): zero row means and identity sample covariance
-# when S > p (both families), else unit second moments per row (:diagonal). With raw draws
-# the fitted variance of a quadratic integrand is off by the sample second moment, and
-# cross-moments left by the per-row rule shifted a diagonal q's mean.
-function _bayesvem_theta_draws(rng::AbstractRNG, p::Int, S::Int, family::Symbol)
-    S >= 2 || error("BayesVEM: n_theta_draws must be ≥ 2. Got: $S")
-    family === :dense && S <= p &&
-        error("BayesVEM: theta_family = :dense needs more θ draws than free fixed-effect coordinates ($p); got n_theta_draws = $S.")
-    E = randn(rng, p, S)
-    E .-= mean(E; dims = 2)
-    if S > p
-        C = cholesky(Symmetric(E * E' ./ S))
-        E = C.L \ E
-    else
-        E ./= sqrt.(mean(abs2, E; dims = 2))
-    end
-    return E
-end
-
-# Objective of BayesVEM on Y = [κθ; κ]: the mean of the VEM objective `fgy!` (θ-part y = μ̃ + L̃ ε_s)
-# over the fixed draws, minus the entropy Σ log L̃_kk; the gradient chains the θ-part to κθ.
-struct _BayesVEMObjective{F}
-    fgy!::F
-    E::Matrix{Float64}
-    p::Int
-    nθ::Int
-    family::Symbol
-end
-
-_bayesvem_linear(κθ, gθ, E, p, family) =
-    (sum(gθ .* (κθ[1:p] .+ _vem_scale(κθ, p, family) * E)) / size(E, 2))
-
-function (o::_BayesVEMObjective)(F, G, Y)
-    p, nθ, S = o.p, o.nθ, size(o.E, 2)
-    κθ = Vector{Float64}(Y[1:nθ])
-    μ, L = κθ[1:p], _vem_scale(κθ, p, o.family)
-    y = Vector{Float64}(undef, length(Y) - nθ + p)
-    @views y[(p + 1):end] .= Y[(nθ + 1):end]
-    ent = sum(@view κθ[(p + 1):(2p)])
-    total = 0.0
-    if G === nothing
-        for j in 1:S
-            @views y[1:p] .= μ .+ L * o.E[:, j]
-            v = o.fgy!(0.0, nothing, y)
-            isfinite(v) || return Inf
-            total += v
-        end
-        return total / S - ent
-    end
-    g = similar(y)
-    gθ = zeros(p, S)
-    fill!(G, 0.0)
-    for j in 1:S
-        @views y[1:p] .= μ .+ L * o.E[:, j]
-        v = o.fgy!(0.0, g, y)
-        if !(isfinite(v) && all(isfinite, g))
-            fill!(G, NaN)
-            return Inf
-        end
-        total += v
-        @views gθ[:, j] .= g[1:p]
-        @views G[(nθ + 1):end] .+= g[(p + 1):end]
-    end
-    @views G[(nθ + 1):end] ./= S
-    @views G[1:nθ] .= ForwardDiff.gradient(k -> _bayesvem_linear(k, gθ, o.E, p, o.family), κθ)
-    @views G[(p + 1):(2p)] .-= 1.0
-    return F === nothing ? nothing : total / S - ent
-end
-
-function _bayesvem_problem(fgy!, y0, lb_y, ub_y, p::Int, s_set::Bool, m::BayesVEM, rng::AbstractRNG)
-    tf = m.theta_family
-    S = m.n_theta_draws == 0 ? (tf === :dense ? max(30, 2p) : 30) : m.n_theta_draws
-    E = _bayesvem_theta_draws(rng, p, S, tf)
-    nθ = _vem_nkappa(p, tf)
-    o = _BayesVEMObjective(fgy!, E, p, nθ, tf)
-    Y0 = vcat(zeros(nθ), y0[(p + 1):end])
-    # κθ = 0 is sd = s_j, the curvature scale.
-    # ponytail: without it (p > 50, MiniBatch rule) a fixed sd 0.01; a BHHH scale is the upgrade
-    s_set || (Y0[(p + 1):(2p)] .= log(0.01))
-    for k in 0:20
-        isfinite(o(0.0, nothing, Y0)) && break
-        k == 20 && error("BayesVEM: the objective is not finite at the start, also with the start sd of q(θ) lowered 2^20-fold. Check the start values and that they lie inside the support of the priors.")
-        Y0[(p + 1):(2p)] .-= log(2)
-    end
-    pad = nθ - p
-    return (;
-        fg! = o, y0 = Y0, E = E, nθ = nθ,
-        lb = vcat(lb_y[1:p], fill(-Inf, pad), lb_y[(p + 1):end]),
-        ub = vcat(ub_y[1:p], fill(Inf, pad), ub_y[(p + 1):end]),
-        y_of = Y -> vcat(Y[1:p], Y[(nθ + 1):end]),
-    )
-end
-
-# q(z) on the transformed free fixed effects: z = mean + scale ξ, ξ ~ N(0, I)
-function _bayesvem_theta_q(vb, u, zbar, s, free_names)
-    o = vb.fg!
-    L = s .* _vem_scale(Vector{Float64}(u[1:vb.nθ]), o.p, o.family)
-    return (mean = Vector{Float64}(zbar), scale = L, family = o.family, free_names = free_names, n_theta_draws = size(o.E, 2))
-end
-
-# A BayesVEM fit, also after `load_fit`.
-function _is_bayesvem_fit(res::FitResult)
-    r = get_result(res)
-    return hasproperty(r, :notes) && r.notes isa NamedTuple && haskey(r.notes, :theta_q)
-end
-
-# Natural-scale draws of the free fixed effects from q(z), named as the chain keys
-# (structured Lie slots stay on their free coordinates, as for VI).
-function _bayesvem_sample_posterior(
-        res::FitResult; n_draws::Int = 1000, rng::AbstractRNG = Random.default_rng(),
-        return_names::Bool = false
-    )
-    n_draws >= 1 || error("n_draws must be >= 1.")
-    dm = get_data_model(res)
-    dm === nothing && error("sample_posterior of a BayesVEM fit needs the DataModel; fit with store_data_model = true or load_fit with dm.")
-    fe = get_fixed(get_model(dm))
-    q = get_notes(res).theta_q
-    θt0 = get_params(res; scale = :transformed)
-    axs = getaxes(θt0)
-    idx = ComponentArray(collect(1:length(θt0)), axs)
-    free_idx = reduce(vcat, [vec(collect(getproperty(idx, n))) for n in q.free_names])
-    inv_transform = get_inverse_transform(fe)
-    slots = _structured_lie_slots(fe, q.free_names)
-    base = Vector{Float64}(ComponentArrays.getdata(θt0))
-    draws = Matrix{Float64}(undef, n_draws, length(q.mean))
-    for d in 1:n_draws
-        z = q.mean .+ q.scale * randn(rng, length(q.mean))
-        v = copy(base)
-        v[free_idx] .= z
-        θt = ComponentArray(v, axs)
-        c = _natural_coords_from_free(fe, inv_transform(θt), z, q.free_names)
-        for j in eachindex(slots)
-            slots[j] === :eigen && (c[j] = z[j])
-        end
-        draws[d, :] .= c
-    end
-    return return_names ? (draws = draws, names = _chain_keys_for_free(fe, q.free_names)) : draws
 end
 
 # ---------------------------------------------------------------------------------------
@@ -793,10 +590,11 @@ function _vem_measure(info::REBatchInfo, θu, const_cache, dm::DataModel, ll_cac
 end
 
 # Sample-average ELBO of one batch (exact constants: log p(y, u) = logint - n/2 log 2π and
-# H(q) = n/2 (1 + log 2π) + log|det L|).
+# H(q) = n/2 (1 + log 2π) + log|det L|). `_vem_batch_grad` shifts all draws by `δ` and takes the
+# values of the integrand in `vals`.
 function _vem_batch_elbo(
         θu::ComponentArray, κ::AbstractVector, dr::_VEMDraws, family::Symbol,
-        dm::DataModel, info::REBatchInfo, const_cache, ll_cache::_LLCache
+        dm::DataModel, info::REBatchInfo, const_cache, ll_cache::_LLCache, vals = nothing, δ = nothing
     )
     T = promote_type(eltype(θu), eltype(κ))
     base = _vem_measure(info, θu, const_cache, dm, ll_cache)
@@ -804,17 +602,18 @@ function _vem_batch_elbo(
     θ_re = _symmetrize_psd_params(θu, get_fixed(get_model(dm)))
     # function barrier: the type of the measure is not inferred
     return convert(
-        T, _vem_batch_elbo_nodes(base, θ_re, θu, κ, dr, family, dm, info, const_cache, ll_cache, T)
+        T, _vem_batch_elbo_nodes(base, θ_re, θu, κ, dr, family, dm, info, const_cache, ll_cache, T, vals, δ)
     )::T
 end
 
 function _vem_batch_elbo_nodes(
         base, θ_re, θu::ComponentArray, κ::AbstractVector, dr::_VEMDraws, family::Symbol,
-        dm::DataModel, info::REBatchInfo, const_cache, ll_cache::_LLCache, ::Type{T}
+        dm::DataModel, info::REBatchInfo, const_cache, ll_cache::_LLCache, ::Type{T}, vals, δ
     ) where {T}
     ξ, w = dr.ξ, dr.w
     n = size(ξ, 1)
-    μ, L = _vem_effective(κ, dr, n, family, θu)
+    μ0, L = _vem_effective(κ, dr, n, family, θu)
+    μ = δ === nothing ? μ0 : μ0 .+ δ
     acc = zero(T)
     M = size(ξ, 2)
     nG = _vem_nkappa(n, family)
@@ -829,6 +628,7 @@ function _vem_batch_elbo_nodes(
             v = _vem_logjoint(_vem_draw(μ, L, z, family), base, dm, info, θ_re, const_cache, ll_cache, tab) + ld
         end
         isfinite(v) || return T(-Inf)
+        vals === nothing || (vals[j] = v)
         acc += w[j] * v
     end
     logdet = T(dr.logdetS0)
@@ -939,37 +739,66 @@ function _vem_batch_elbo_rev_value(args...)
     end
 end
 
-# Value and gradient of one batch's ELBO. θ-part: one ForwardDiff pass over the fixed
-# effects with κ held at Float64. κ-part by the chain rule from per-draw u-gradients of the
-# integrand (ForwardDiff over n_b only): ∂/∂μ = mean ∇u, ∂/∂L = mean ∇u ξ' (+ 1 on log-diag
-# from the entropy). Cost (p + n_b) dual directions instead of p + dim(κ).
+# The θ- and u-passes of VEM share two tags (see `_nl_tag`): with the default tag, which holds the
+# closure type, the model and its ODE solver compiled again for every closure below.
+_vem_gradient_θ!(res, f, x) = _fd(
+    ForwardDiff.gradient!, res, f, x,
+    _fd(ForwardDiff.GradientConfig, f, x, ForwardDiff.Chunk(x), _nl_tag(_TagLogfTheta(), x)), Val(false)
+)
+_vem_gradient_u(f, u) = _fd(
+    ForwardDiff.gradient, f, u,
+    _fd(ForwardDiff.GradientConfig, f, u, ForwardDiff.Chunk(u), _nl_tag(_TagLogfB(), u)), Val(false)
+)
+_vem_hessian_u(f, u) = _fd(
+    ForwardDiff.hessian, f, u,
+    _fd(ForwardDiff.HessianConfig, f, u, ForwardDiff.Chunk(u), _nl_tag(_TagLogfB(), u)), Val(false)
+)
+_vem_hessian_u!(res, f, u) = _fd(
+    ForwardDiff.hessian!, res, f, u,
+    _fd(ForwardDiff.HessianConfig, f, res, u, ForwardDiff.Chunk(u), _nl_tag(_TagLogfB(), u)), Val(false)
+)
+_vem_jacobian_θ!(res, f, x) = _fd(
+    ForwardDiff.jacobian!, res, f, x,
+    _fd(ForwardDiff.JacobianConfig, f, x, ForwardDiff.Chunk(x), _nl_tag(_TagLogfTheta(), x)), Val(false)
+)
+
+# Value and gradient of one batch's ELBO (no flow). One ForwardDiff pass over [xθ; δ], δ a shift
+# of every draw, gives the θ- and the u-gradient of the integrand at each draw. κ-part by the
+# chain rule: ∂/∂μ = mean ∇u, ∂/∂L = mean ∇u ξ' (+ 1 on log-diag from the entropy).
+# Cost (p + n_b) dual directions instead of p + dim(κ).
 function _vem_batch_grad(
         θu_of, xθ::Vector{Float64}, κ::Vector{Float64}, dr::_VEMDraws, family::Symbol,
         dm::DataModel, info::REBatchInfo, const_cache, ll_cache::_LLCache
     )
     DR = ForwardDiff.DiffResults
-    fθ = z -> _vem_batch_elbo(θu_of(z), κ, dr, family, dm, info, const_cache, ll_cache)
-    res = DR.GradientResult(xθ)
-    ForwardDiff.gradient!(res, fθ, xθ)
-    v = DR.value(res)
-    gθ = copy(DR.gradient(res))
     ξ, w = dr.ξ, dr.w
     n, M = size(ξ)
+    p = length(xθ)
+    fz = function (z)
+        vals = fill(eltype(z)(-Inf), M)
+        _vem_batch_elbo(θu_of(z[1:p]), κ, dr, family, dm, info, const_cache, ll_cache, vals, z[(p + 1):end])
+        return vals
+    end
+    res = DR.JacobianResult(zeros(M), zeros(p + n))
+    _vem_jacobian_θ!(res, fz, vcat(xθ, zeros(n)))
+    vals, J = DR.value(res), DR.jacobian(res)
     gκ = zeros(Float64, length(κ))
-    isfinite(v) || return v, gθ, gκ
-    θu = θu_of(xθ)
-    base = build_re_measure_from_batch(info, θu, const_cache, dm, ll_cache)
-    θ_re = _symmetrize_psd_params(θu, get_fixed(get_model(dm)))
-    μ, L = _vem_effective(κ, dr, n, family, θu)
+    all(isfinite, vals) || return -Inf, zeros(p), gκ
+    v = 0.0
+    for j in 1:M
+        v += w[j] * vals[j]
+    end
+    wJ = w .* J
+    gθ = vec(sum(view(wJ, :, 1:p); dims = 1))
+    Gu = view(wJ, :, (p + 1):(p + n))
     L̃ = _vem_scale(κ, n, family)
-    gμ = zeros(n)
-    gL = zeros(n, n)
-    _vem_draw_grads!(gμ, gL, base, θ_re, μ, L, dr, family, dm, info, const_cache, ll_cache)
+    logdet = dr.logdetS0
     # chain rule through the fixed preconditioner: v = m0 + S0 (μ̃ + L̃ ξ)
-    gκ[1:n] .= dr.S0' * gμ
-    gL = dr.S0' * gL
+    gκ[1:n] .= dr.S0' * vec(sum(Gu; dims = 1))
+    gL = dr.S0' * (ξ * Gu)'
     for k in 1:n
         gκ[n + k] = gL[k, k] * L̃[k, k] + 1.0
+        logdet += κ[n + k]
     end
     if family === :dense
         idx = 2n
@@ -978,29 +807,10 @@ function _vem_batch_grad(
             gκ[idx] = gL[i, jj]
         end
     end
-    return v, gθ, gκ
+    return v + logdet + n / 2, gθ, gκ
 end
 
-# Weighted sums of the per-draw u-gradients for `_vem_batch_grad` (function barrier over the
-# measure type)
-function _vem_draw_grads!(
-        gμ, gL, base, θ_re, μ, L, dr::_VEMDraws, family::Symbol, dm::DataModel,
-        info::REBatchInfo, const_cache, ll_cache::_LLCache
-    )
-    ξ, w = dr.ξ, dr.w
-    tab = _refree_table(dm, θ_re, get_inds(info), ll_cache)
-    f = u -> _vem_logjoint(u, base, dm, info, θ_re, const_cache, ll_cache, tab)
-    for j in axes(ξ, 2)
-        ξj = view(ξ, :, j)
-        u = _vem_draw(μ, L, ξj, family, dm)
-        gu = ForwardDiff.gradient(f, u)
-        gμ .+= w[j] .* gu
-        gL .+= w[j] .* (gu * ξj')
-    end
-    return nothing
-end
-
-# Joint ForwardDiff over (θ, κ): cheaper when both fit in few dual chunks (small models).
+# Joint ForwardDiff over (θ, κ), for the flow family.
 function _vem_batch_grad_joint(
         θu_of, xθ::Vector{Float64}, κ::Vector{Float64}, dr::_VEMDraws, family::Symbol,
         dm::DataModel, info::REBatchInfo, const_cache, ll_cache::_LLCache
@@ -1013,14 +823,10 @@ function _vem_batch_grad_joint(
         ll_cache
     )
     res = DR.GradientResult(z0)
-    ForwardDiff.gradient!(res, fz, z0)
+    _vem_gradient_θ!(res, fz, z0)
     g = DR.gradient(res)
     return DR.value(res), g[1:p], g[(p + 1):end]
 end
-
-# Dual-chunk count (ForwardDiff's default chunk is ≤ 12): joint needs ⌈(p+v)/12⌉ passes over
-# the draws; split needs ⌈p/12⌉ passes plus per-draw u-gradients worth ⌈n_b/12⌉ passes.
-_vem_split_cheaper(p::Int, v::Int, n_b::Int) = cld(p + v, 12) >= cld(p, 12) + cld(n_b, 12)
 
 # Jensen: the ELBO cannot exceed the log marginal likelihood at the same θ. `obj` is the joint
 # objective (-ELBO) and `nll` the quadrature marginal objective there (`nothing`: not
@@ -1031,6 +837,11 @@ _vem_elbo_plausible(obj::Real, nll) = isfinite(obj) &&
 # IS-refinement nodes of one batch: base-space nodes x (n, K) and log weights such that
 # Starting Gauss-Hermite nodes per dimension of batches with 1, 2, 3 random effects.
 const _VEM_NODES = (21, 9, 7)
+# Fewer nodes for the optimizer stage of the refinement and the curvature of its Newton finish: the
+# first of these rules within _GHQ_RULE_CHECK_TOL of the _VEM_NODES rule at the start. The finish
+# uses all nodes (3 random effects: 343, not 27), so the estimate does not depend on them.
+const _VEM_COARSE_NODES = ((5, 3, 3), (9, 5, 5))
+const _VEMGrids = NTuple{3, Tuple{Matrix{Float64}, Vector{Float64}}}
 # gain below which the joint fit stops when a refinement follows
 const _VEM_JOINT_GAIN_TOL = 1.0e-3
 
@@ -1150,14 +961,15 @@ end
 # damped Newton for the mode of f from u0: (mode, (-H)⁻¹), or (point, nothing) when f is
 # not finite at u0 or -H is not positive definite at the end point
 function _vem_newton_mode(f, u0::Vector{Float64})
-    n = length(u0)
+    DR = ForwardDiff.DiffResults
     u = copy(u0)
-    fu = f(u)
+    dr = DR.HessianResult(u)
+    _vem_hessian_u!(dr, f, u)
+    fu = DR.value(dr)
     isfinite(fu) || return u, nothing
     λ = 1.0e-3
     for _ in 1:100
-        g = ForwardDiff.gradient(f, u)
-        H = ForwardDiff.hessian(f, u)
+        g, H = DR.gradient(dr), DR.hessian(dr)
         (all(isfinite, g) && all(isfinite, H)) || break
         C = cholesky(Symmetric(-H + λ * I); check = false)
         if !issuccess(C)
@@ -1166,24 +978,22 @@ function _vem_newton_mode(f, u0::Vector{Float64})
             continue
         end
         Δ = C \ g
+        # the last step gains less than the error of f: taken without a trial value
+        done = maximum(abs, Δ) < 1.0e-8 || dot(g, Δ) / 2 <= 1.0e-8 * max(1.0, abs(fu))
         unew = u .+ Δ
-        fnew = f(unew)
+        fnew = done ? fu : f(unew)
         if isfinite(fnew) && fnew >= fu
-            done = maximum(abs, Δ) < 1.0e-8 || fnew - fu < 1.0e-12
-            u, fu = unew, fnew
+            u = unew
             λ = max(λ / 10, 1.0e-10)
+            _vem_hessian_u!(dr, f, u)
+            fu = DR.value(dr)
             done && break
         else
             λ *= 10
             λ > 1.0e8 && break
         end
     end
-    H = try
-        ForwardDiff.hessian(f, u)
-    catch err
-        _is_numeric_error(err) || rethrow()
-        return u, nothing
-    end
+    H = DR.hessian(dr)
     all(isfinite, H) || return u, nothing
     C = cholesky(Symmetric(-H); check = false)
     issuccess(C) || return u, nothing
@@ -1238,10 +1048,10 @@ function _vem_refine_rule(
     base === nothing && return μ, L
     θ_re = _symmetrize_psd_params(θu, get_fixed(get_model(dm)))
     f = v -> _vem_logjoint(v, base, dm, info, θ_re, const_cache, ll_cache)
-    g = ForwardDiff.gradient(f, Vector{T}(μ))
+    g = _vem_gradient_u(f, Vector{T}(μ))
     all(isfinite, g) || return μ, L
     μd = μ .+ Σ * (g .- ForwardDiff.value.(g))
-    Hd = ForwardDiff.hessian(f, μd)
+    Hd = _vem_hessian_u(f, μd)
     all(isfinite, Hd) || return μd, L
     Cd = cholesky(Symmetric(-Hd); check = false)
     issuccess(Cd) || return μd, L
@@ -1259,10 +1069,11 @@ end
 # its line search (a new one costs p gradients; M14: 5 steps with central differences, 2p
 # gradients each, took 33 of 50 s of the fit). Converged when |g|∞ ≤ gtol on the free
 # coordinates, or when the predicted or the achieved decrease of a Newton step is at most
-# rtol max(|f|, 1).
+# rtol max(|f|, 1). `curv!`: a cheaper gradient for the curvature of the first 3 iterations.
 # Returns (f(x), converged, iterations, stalled); stalled: no step size decreased f.
 function _vem_newton_finish!(
-        f, grad!, x::Vector{Float64}, lb, ub, nmax::Int, gtol::Float64, rtol::Float64
+        f, grad!, x::Vector{Float64}, lb, ub, nmax::Int, gtol::Float64, rtol::Float64;
+        curv! = nothing
     )
     p = length(x)
     fx = f(x)
@@ -1279,13 +1090,20 @@ function _vem_newton_finish!(
         gmax <= gtol && return fx, true, it - 1, false
         reused = keep && free == free_E && gmax <= gmax_prev / 4
         if !reused
+            it > 3 && (curv! = nothing)
             H = zeros(length(free), length(free))
+            hgrad!, gx = curv! === nothing ? (grad!, g) : (curv!, zeros(p))
+            curv! === nothing || hgrad!(gx, x)
             for (c, j) in enumerate(free)
                 h = 1.0e-6 * max(1.0, abs(x[j]))
                 xj = copy(x)
                 xj[j] = x[j] + h
-                grad!(gp, xj)
-                @views H[:, c] .= (gp[free] .- g[free]) ./ h
+                hgrad!(gp, xj)
+                @views H[:, c] .= (gp[free] .- gx[free]) ./ h
+            end
+            if curv! !== nothing && !all(isfinite, H)
+                curv! = nothing
+                continue
             end
             all(isfinite, H) || return fx, false, it - 1, false
             E = eigen(Symmetric((H .+ H') ./ 2))
@@ -1502,12 +1320,9 @@ function _fit_model(
         store_eb_modes::Bool = true,
         store_data_model::Bool = true,
         joint_gain_stop::Bool = true,
-        _float32_twin = nothing,
-        _bayes = nothing
+        _float32_twin = nothing
     )
-    # internal: joint_gain_stop = false is the full-joint-stage fallback (no gain stop);
-    # `_bayes` (a BayesVEM) adds q(θ) on the transformed free fixed effects (BayesVEM)
-    mname = string(nameof(typeof(_bayes === nothing ? method : _bayes)))
+    # internal: joint_gain_stop = false is the full-joint-stage fallback (no gain stop)
     rng_entry = joint_gain_stop ? copy(rng) : nothing
     fit_kwargs = (
         constants = constants, constants_re = constants_re, penalty = penalty,
@@ -1523,7 +1338,7 @@ function _fit_model(
     _ghq_validate_re_distributions(dm, "VEM")
     fe = get_fixed(get_model(dm))
     priors = get_priors(fe)
-    if _bayes === nothing && any(!(getfield(priors, k) isa Priorless) for k in keys(priors))
+    if any(!(getfield(priors, k) isa Priorless) for k in keys(priors))
         @info "VEM ignores fixed-effect priors (marginal maximum likelihood)."
     end
     fixed_names = get_names(fe)
@@ -1650,26 +1465,8 @@ function _fit_model(
     # ForwardDiff for every adtype, as in Laplace (`obj_grad` there).
     has_pen = !isempty(keys(penalty)) || extra_objective !== nothing
     nf = length(fixed_b)
-    # BayesVEM: -(log p(θ) + log|det ∂θ/∂z|) of the free fixed effects, once per evaluation
-    has_bayes = _bayes !== nothing
-    has_glob = has_pen || nf > 0 || has_bayes
+    has_glob = has_pen || nf > 0
     pen_of(θu) = _vem_penalty(θu, penalty, extra_objective)
-    priors_free = NamedTuple{Tuple(free_names)}(Tuple(getfield(priors, n) for n in free_names))
-    specs_free = [sp for sp in inv_transform.specs if sp.name in free_names]
-    function bayes_of(xθ)
-        θt = _merge_free_into_full(θ_const_t_vec, free_idx, xθ, axs_full)
-        lp = try
-            jac = zero(eltype(θt))
-            for sp in specs_free
-                jac += _block_logabsdetjac(sp, getproperty(θt, sp.name))
-            end
-            logprior(priors_free, inv_transform(θt)) + jac
-        catch err
-            _is_numeric_error(err) || rethrow()
-            convert(eltype(xθ), -Inf)
-        end
-        return -lp
-    end
     function fixed_ll(θu, j, lc)
         info = batch_infos[fixed_b[j]]
         w = _batch_weight(dm, get_inds(info))
@@ -1692,7 +1489,6 @@ function _fit_model(
         if gθ === nothing
             θu = θu_of(xθ)
             has_pen && (total += pen_of(θu))
-            has_bayes && (total += bayes_of(xθ))
             _vem_foreach(nf, caches) do j, lc
                 fvals[j] = fixed_ll(θu, j, lc)
             end
@@ -1703,15 +1499,9 @@ function _fit_model(
                 total += DRg.value(r)
                 gθ .+= DRg.gradient(r)
             end
-            if has_bayes
-                rb = DRg.GradientResult(xθ)
-                ForwardDiff.gradient!(rb, bayes_of, xθ)
-                total += DRg.value(rb)
-                gθ .+= DRg.gradient(rb)
-            end
             _vem_foreach(nf, caches) do j, lc
                 local r = DRg.GradientResult(xθ)
-                ForwardDiff.gradient!(r, z -> fixed_ll(θu_of(z), j, lc), xθ)
+                _vem_gradient_θ!(r, z -> fixed_ll(θu_of(z), j, lc), xθ)
                 fvals[j] = DRg.value(r)
                 fgs[j] = copy(DRg.gradient(r))
             end
@@ -1814,8 +1604,7 @@ function _fit_model(
             _vem_foreach(nsel, caches) do j, lc
                 k = ks[j]
                 r, ξ = ranges[k], ξs[k]
-                grad = ξ.K == 0 && _vem_split_cheaper(p, length(r), size(ξ.ξ, 1)) ?
-                    _vem_batch_grad : _vem_batch_grad_joint
+                grad = ξ.K == 0 ? _vem_batch_grad : _vem_batch_grad_joint
                 vals[j], gθs[j], gκs[j] = grad(
                     θu_of, xθ, Vector{Float64}(x[r]), ξ, family, dm, batch_infos[keep[k]],
                     const_cache, lc
@@ -1881,14 +1670,12 @@ function _fit_model(
     # was ~100x the posterior-sd scale of the other coordinates, and on a Beta RE (M05)
     # L-BFGS then drove log α₁ onto the flat asymptote α₁ → ∞ (Beta mass at 1).
     s = ones(Float64, p)
-    s_set = false   # BayesVEM: s is the curvature scale
     # Under MiniBatch an Optimisers rule takes fixed-size steps in these units; posterior-sd
     # units would make them tiny for well-determined effects, so s stays 1 there.
     if p <= 50 && !(mb !== nothing && method.optimizer isa Optimisers.AbstractRule)
         G0 = zeros(Float64, off)
         f0 = fg!(0.0, G0, x0)
         if isfinite(f0) && all(isfinite, G0)
-            s_set = true
             # BHHH = Σ_b w_b s_b², s_b the unweighted score of batch b (its ELBO plus the
             # prior of its fixed levels, or the log-likelihood of a batch without q): a
             # weight-w batch counts as w copies, as in the objective. The penalty and
@@ -1934,25 +1721,21 @@ function _fit_model(
     end
     y0 = copy(x0)
     y0[1:p] .= 0.0
+    fy(y, _) = fgy!(0.0, nothing, y)
     # bounds act on the fixed effects only, mapped into y; κ stays unbounded
     lb_y = vcat((lb .- x0[1:p]) ./ s, fill(-Inf, off - p))
     ub_y = vcat((ub .- x0[1:p]) ./ s, fill(Inf, off - p))
-    # BayesVEM: the optimizer works on [κθ; κ] (q(θ) and the q(b) blocks), drawn last from rng
-    vb = _bayes === nothing ? nothing : _bayesvem_problem(fgy!, y0, lb_y, ub_y, p, s_set, _bayes, rng)
-    fo! = vb === nothing ? fgy! : vb.fg!
-    yo0, lb_o, ub_o = vb === nothing ? (y0, lb_y, ub_y) : (vb.y0, vb.lb, vb.ub)
-    fy(y, _) = fo!(0.0, nothing, y)
-    opt_use, use_bounds_y = _bounded_optimizer(method.optimizer, use_bounds, lb_o, ub_o)
+    opt_use, use_bounds_y = _bounded_optimizer(method.optimizer, use_bounds, lb_y, ub_y)
     # `fg` makes Optim's line search and Optimisers rules use the fused value + gradient
     optf = OptimizationFunction(
         _ErasedObjective(fy), method.adtype;
-        grad = _ErasedGradient((G, y, _) -> (fo!(nothing, G, y); nothing)),
-        fg = _ErasedValueGradient((G, y, _) -> fo!(0.0, G, y)),
-        hess = _vem_fd_hess(opt_use, (G, y) -> fo!(nothing, G, y)),
+        grad = _ErasedGradient((G, y, _) -> (fgy!(nothing, G, y); nothing)),
+        fg = _ErasedValueGradient((G, y, _) -> fgy!(0.0, G, y)),
+        hess = _vem_fd_hess(opt_use, (G, y) -> fgy!(nothing, G, y)),
         hess_prototype = _hess_prototype(opt_use)
     )
-    prob = use_bounds_y ? OptimizationProblem(optf, yo0; lb = lb_o, ub = ub_o) :
-        OptimizationProblem(optf, yo0)
+    prob = use_bounds_y ? OptimizationProblem(optf, y0; lb = lb_y, ub = ub_y) :
+        OptimizationProblem(optf, y0)
     # a full-data pass per iteration: off by default under MiniBatch
     do_refine = method.refine === :on || (
         method.refine === :auto && mb === nothing && p <= 50 &&
@@ -1968,7 +1751,7 @@ function _fit_model(
     end
     sol = Optimization.solve(prob, opt_use; jkw...)
     mb_ref[] = nothing
-    x̂ = xmap(vb === nothing ? sol.u : vb.y_of(sol.u))
+    x̂ = xmap(sol.u)
     xθ_hat = Vector{Float64}(x̂[1:p])
     θ_hat_u = θu_of(xθ_hat)
     niter_stop = 0   # joint iterations before a continuation after the gain stop
@@ -1979,6 +1762,9 @@ function _fit_model(
     refined = false
     nll_joint = nothing   # refinement objective at the joint fit's θ
     fd_grads = Ref(0)   # refinement gradients taken by finite differences
+    grid = nothing      # fewer nodes for the refinement, see _VEM_COARSE_NODES
+    few_nodes = nothing # their number per dimension
+    grid_ok = false     # the refinement used them
     if do_refine
         # ---- refinement: maximize the adaptive quadrature / IS marginal likelihood ----
         # (removes the variational bias). The rule of each batch is re-centered at every θ
@@ -1996,6 +1782,7 @@ function _fit_model(
         # the evaluations of f and its gradient at one point share it
         RuleT = Tuple{Vector{Float64}, Vector{Float64}, Matrix{Float64}, Union{Nothing, Matrix{Float64}}}
         rules = Vector{Union{Nothing, RuleT}}(nothing, nk)
+        few = Ref{Union{Nothing, _VEMGrids}}(nothing)   # nodes in use instead of those in qs
         fr = xθ -> begin
             θu = θu_of(xθ)
             xv = eltype(xθ) === Float64 ? xθ : ForwardDiff.value.(xθ)
@@ -2005,6 +1792,7 @@ function _fit_model(
             _vem_foreach(nk, caches) do k, lc
                 iszero(wk[k]) && (lls[k] = zero(T); return)
                 μq, Lq, (xn, lw) = qs[k]
+                few[] === nothing || nb[keep[k]] > 3 || ((xn, lw) = few[][nb[keep[k]]])
                 info = batch_infos[keep[k]]
                 rule = rules[k]
                 if rule === nothing || rule[1] != xv
@@ -2034,7 +1822,7 @@ function _fit_model(
                 return fr(xθ)
             end
             r = DRr.GradientResult(xθ)
-            ForwardDiff.gradient!(r, fr, xθ)
+            _vem_gradient_θ!(r, fr, xθ)
             v = DRr.value(r)
             G .= DRr.gradient(r)
             isfinite(v) || (G .= NaN)
@@ -2076,8 +1864,12 @@ function _fit_model(
         okw = method.optim_kwargs
         rtol = Float64(get(okw, :reltol, 1.0e-8))
         sd_min = [1.0e-6 * getproperty(θu0, n) for n in sd_names]  # floor of the restart below
+        # value (or gradient, to G) with the fewer nodes
+        with_few(f) = (few[] = grid; v = f(); few[] = nothing; v)
+        few_grad!(G, xθ) = with_few(() -> fgr!(nothing, G, xθ))
         # stop(x) = true abandons the run (optimizers with callbacks; the others run to the end)
-        function refine_from(xs; stop = nothing, gain = true)
+        # coarse: the optimizer stage and the curvature of the finish with the fewer nodes
+        function refine_from(xs; stop = nothing, gain = true, coarse = false)
             local kw = okw
             local halted = Ref(false)
             # #685: an Optim.jl stage hands over to the Newton finish once a step gains less
@@ -2100,7 +1892,8 @@ function _fit_model(
                     )
                 )
             end
-            local rsol = Optimization.solve(remake(rprob; u0 = xs), ropt; kw...)
+            local run() = Optimization.solve(remake(rprob; u0 = xs), ropt; kw...)
+            local rsol = coarse ? with_few(run) : run()
             local its = _sol_iterations(rsol)
             local x = Vector{Float64}(rsol.u)
             halted[] && return x, Inf, false, its, rsol.retcode, false
@@ -2112,7 +1905,8 @@ function _fit_model(
             if nmax > 0
                 fx, ok, nit, stalled = _vem_newton_finish!(
                     fr, (G, z) -> fgr!(nothing, G, z), x, lb, ub, nmax,
-                    Float64(get(okw, :g_abstol, 1.0e-5)), rtol
+                    Float64(get(okw, :g_abstol, 1.0e-5)), rtol;
+                    curv! = coarse ? few_grad! : nothing
                 )
                 its += nit
             else
@@ -2120,7 +1914,32 @@ function _fit_model(
             end
             return x, fx, ok, its, rc, stalled
         end
-        xr, fθ, newton_ok, refine_iters, refine_retcode, newton_stalled = refine_from(xθ0)
+        nll_joint = fr(xθ0)
+        if p <= 50 && ropt isa Optim.AbstractOptimizer && any(<=(3), nb[keep])
+            for nodes in _VEM_COARSE_NODES
+                grid = ntuple(n -> _vem_refine_nodes(n, 0, method.is_df, rng; nodes = nodes[n]), 3)
+                few_nodes = nodes
+                abs(with_few(() -> fr(xθ0)) - nll_joint) <= _GHQ_RULE_CHECK_TOL && break
+                grid = nothing
+            end
+        end
+        xr, fθ, newton_ok, refine_iters, refine_retcode, newton_stalled = refine_from(xθ0; coarse = grid !== nothing)
+        better = isfinite(fθ) && fθ <= nll_joint
+        # A finish can stall at the noise of an ODE solution. That is the optimum unless the post-fit
+        # check finds a smaller objective.
+        descends(z) = with_logger(NullLogger()) do
+            _postfit_descent_problem(
+                fr, y -> (G = zeros(p); fgr!(nothing, G, y); G), z,
+                rbounds ? lb : nothing, rbounds ? ub : nothing;
+                scale = _weight_scale(dm), along_gradient = true
+            ) !== nothing
+        end
+        if grid !== nothing && (!better || newton_stalled && with_few(() -> descends(xr)) && descends(xr))
+            # the fewer nodes led away from the optimum: continue with all nodes from the better point
+            better || (grid = nothing)
+            xr, fθ, newton_ok, its, refine_retcode, newton_stalled = refine_from(better ? xr : xθ0)
+            refine_iters += its
+        end
         # #430: the gradient in log sd vanishes as an RE sd goes to 0, so a fit from a tiny
         # start could end there although the marginal likelihood still decreases with the
         # variance (sd 5e-5, objective 70.27 vs 58.43). Probe 10x larger sds and restart
@@ -2183,13 +2002,13 @@ function _fit_model(
                 end
             end
         end
-        nll_joint = fr(xθ0)
         if isfinite(fθ) && fθ <= nll_joint
             xθ_hat = xr
             θ_hat_u = θu_of(xθ_hat)
             refine_ok = newton_ok
             refine_stalled = newton_stalled
             refined = true
+            grid_ok = grid !== nothing
         end
         if !refined && gstop.stopped
             # refinement not used: finish the joint fit from where the gain stop left it
@@ -2286,17 +2105,22 @@ function _fit_model(
     if !isempty(quad) && (do_refine || is_rngs !== nothing)
         maxdim = maximum(nb[keep[k]] for k in quad)
         for r in 0:_GHQ_AUTO_MAX_REFINE
-            finer = [_ghq_next_level(rule_nodes[d], d) for d in 1:3]
-            l1 = marg_ll(θ_hat_u, do_refine, nothing, rule_nodes)
+            # 2-3 random effects: the fewer nodes of the refinement against the full rule, and
+            # the full rule against the next finer one only when these two disagree
+            few_check = r == 0 && maxdim > 1 && grid_ok
+            coarser, finer = few_check ? (collect(few_nodes), rule_nodes) :
+                (rule_nodes, [_ghq_next_level(rule_nodes[d], d) for d in 1:3])
+            l1 = marg_ll(θ_hat_u, do_refine, nothing, coarser)
             l2 = marg_ll(θ_hat_u, do_refine, nothing, finer)
             rule_check = (
-                nodes = Tuple(rule_nodes), loglikelihood = l1,
+                nodes = Tuple(coarser), loglikelihood = l1,
                 finer_nodes = Tuple(finer), loglikelihood_finer = l2,
             )
+            few_check && !(abs(l2 - l1) <= _GHQ_RULE_CHECK_TOL) && continue
             (isfinite(l1) && isfinite(l2)) || break
             if maxdim > 1
                 abs(l2 - l1) > _GHQ_RULE_CHECK_TOL &&
-                    @warn "VEM: at the estimate the quadrature marginal log-likelihood is $(round(l1; sigdigits = 8)) with $(rule_nodes[maxdim]) nodes and $(round(l2; sigdigits = 8)) with $(finer[maxdim]) nodes per dimension. The rule is not accurate for these multi-dimensional random-effect batches, so the objective and the estimates may be off; compare with GHQuadrature at a higher level."
+                    @warn "VEM: at the estimate the quadrature marginal log-likelihood is $(round(l1; sigdigits = 8)) with $(coarser[maxdim]) nodes and $(round(l2; sigdigits = 8)) with $(finer[maxdim]) nodes per dimension. The rule is not accurate for these multi-dimensional random-effect batches, so the objective and the estimates may be off; compare with GHQuadrature at a higher level."
                 break
             end
             abs(l2 - l1) <= _GHQ_AUTO_TOL && break
@@ -2312,6 +2136,7 @@ function _fit_model(
             end
             xr2, fθ2, ok2, its2, rc2, st2 = refine_from(xθ_hat)
             refine_iters += its2
+            grid_ok = false
             if isfinite(fθ2)
                 xθ_hat, refine_ok, refine_retcode, refine_stalled = xr2, ok2, rc2, st2
                 θ_hat_u = θu_of(xθ_hat)
@@ -2327,11 +2152,6 @@ function _fit_model(
     elbo = has_pen ? -(obj_elbo - pen_of(θu_of(x̂[1:p]))) : -obj_elbo
 
     objective = is_rngs === nothing ? obj_joint : marg_nll(θ_hat_u, xθ_hat, do_refine, is_rngs)
-    if vb !== nothing
-        # the bound: VB objective plus the entropy constants of q(z) (log|det diag(s)| and Gaussian)
-        elbo = -fo!(0.0, nothing, sol.u) + sum(log, s) + p / 2 * (1 + log(2π))
-        objective = -elbo
-    end
     niter = niter_stop + _sol_iterations(sol)
     # after an accepted refinement θ̂ is the refinement's optimum and the objective is
     # re-centered there, so the joint fit's retcode does not bear on it (M18: the joint fit
@@ -2366,19 +2186,26 @@ function _fit_model(
             θz = θu_of(z)
             any(getproperty(θz, n) < lo for (n, lo) in zip(sd_names, sd_lo)) ? Inf : fr(z)
         end
-        _postfit_converged(
-            converged, mname, dm, ropt; niter = niter + refine_iters, f = f_chk,
+        chk = (converged, string(nameof(typeof(method))), dm, ropt)
+        chk_kw = (;
+            niter = niter + refine_iters, f = f_chk,
             g = grad_of((G, z) -> fgr!(nothing, G, z)), z = xθ_hat,
             lb = rbounds ? lb : nothing, ub = rbounds ? ub : nothing,
             # a stalled finish is no failure by itself; a non-finite or invalid fit stays one
-            stalled = refine_stalled && isfinite(objective) && elbo_ok, reasons = reasons
+            stalled = refine_stalled && isfinite(objective) && elbo_ok,
         )
+        # 2p values or more: the fewer nodes suffice when they find no decrease. Their optimum
+        # is not exactly the estimate, so a decrease has to show with all nodes.
+        few[] = grid_ok ? grid : nothing
+        ok = grid_ok && with_logger(() -> _postfit_converged(chk...; chk_kw...), NullLogger())
+        few[] = nothing
+        ok || _postfit_converged(chk...; chk_kw..., reasons = reasons)
     else
         _postfit_converged(
-            converged, mname, dm, opt_use; niter = niter,
+            converged, string(nameof(typeof(method))), dm, opt_use; niter = niter,
             f = mb === nothing ? (y -> fy(y, nothing)) : nothing,
-            g = grad_of((G, y) -> fo!(nothing, G, y)), z = sol.u,
-            lb = use_bounds_y ? lb_o : nothing, ub = use_bounds_y ? ub_o : nothing,
+            g = grad_of((G, y) -> fgy!(nothing, G, y)), z = sol.u,
+            lb = use_bounds_y ? lb_y : nothing, ub = use_bounds_y ? ub_y : nothing,
             reasons = reasons
         )
     end
@@ -2392,8 +2219,15 @@ function _fit_model(
             ode_kwargs = ode_kwargs, serialization = serialization, rng = rng_entry,
             theta_0_untransformed = theta_0_untransformed, store_eb_modes = store_eb_modes,
             store_data_model = store_data_model, joint_gain_stop = false,
-            _float32_twin = _float32_twin, _bayes = _bayes
+            _float32_twin = _float32_twin
         )
+    end
+    # A coarse rule can have an optimum far from that of the marginal likelihood (starts off by a
+    # factor of 5: converged fits 590 to 2600 above the best -2LL).
+    if !isempty(rule_check) &&
+            abs(rule_check.loglikelihood_finer - rule_check.loglikelihood) > _GHQ_RULE_CHECK_TOL
+        converged = false
+        push!(reasons, "the quadrature rule is not accurate at the estimate")
     end
     # #565: the flow ELBO over fixed draws has no maximum, so an unrefined flow fit can drift
     # (Optimisers rules always run to maxiters)
@@ -2402,7 +2236,7 @@ function _fit_model(
         @warn "VEM: the PlanarFlowFamily fit stopped at the iteration cap and is marked as not converged. A flow family optimizes the ELBO against fixed base draws, which has no maximum, so the layers can keep fitting single draws. Use more draws (n_samples), fewer layers, a Gaussian family (dense or diagonal), or refine = true."
     end
     isfinite(objective) ||
-        _warn_nonfinite_fit(dm, θ_hat_u, mname)
+        _warn_nonfinite_fit(dm, θ_hat_u, string(nameof(typeof(method))))
     q_params = [
         begin
                 bi = keep[k]
@@ -2446,11 +2280,10 @@ function _fit_model(
         variational_batches = keep, rule_check = rule_check, not_converged = reasons,
         joint_gain_stop = gstop.stopped, joint_gain_fallback = !joint_gain_stop,
     )
-    vb === nothing || (notes = merge(notes, (; objective_kind = :neg_bound, theta_q = _bayesvem_theta_q(vb, sol.u, xθ_hat, s, free_names))))
     raw = hasproperty(sol, :original) ? sol.original : sol
     result = FrequentistREResult(sol, objective, niter, raw, notes, eb_modes)
     return FitResult(
-        _bayes === nothing ? method : _bayes, result, summary, diagnostics, store_data_model ? dm : nothing, args,
+        method, result, summary, diagnostics, store_data_model ? dm : nothing, args,
         _with_data_fingerprint(merge(fit_kwargs, (; fit_bounds = fit_bounds)), dm, store_data_model)
     )
 end
@@ -2474,8 +2307,8 @@ Columns:
   batch, with `scale` lower triangular (diagonal for `family = :diagonal`). For a
   [`PlanarFlowFamily`](@ref) they are the mean and Cholesky factor of the moment-matched
   Gaussian;
-- `space`: `:natural` when all random effects of the batch are Gaussian (`Normal`,
-  `MvNormal`), so that ``q`` is a distribution of the random effects ``b``;
+- `space`: `:natural` when all random effects of the batch (for [`BayesVEM`](@ref), of the
+  model) are Gaussian (`Normal`, `MvNormal`), so that ``q`` is a distribution of the random effects ``b``;
   `:standardized` otherwise, so that ``q`` is a distribution of the standardized
   ``u`` and ``b = T_{\\hat\\theta}(u)`` with the prior transport ``T_{\\hat\\theta}`` (as
   in [`sample_random_effects`](@ref));

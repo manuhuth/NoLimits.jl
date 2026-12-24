@@ -365,7 +365,7 @@ fit_summary
 ```
 
 ```text
-(objective = -145.09445415750474,)
+(objective = -145.09445415750469,)
 ```
 
 ### FitResult Summary
@@ -427,7 +427,7 @@ params = NoLimits.get_params(res_mcem; scale=:untransformed)
 ```
 
 ```text
-(tka = 0.4605106399735238, tcl = 1.0113811109313595, tv = 3.455689024669551, sigma_eps = 0.6965464437845948)
+(tka = 0.4605106403570925, tcl = 1.011381110805797, tv = 3.4556890247450287, sigma_eps = 0.6965464437845642)
 ```
 
 ## Step 6: Visualize Fitted Trajectories

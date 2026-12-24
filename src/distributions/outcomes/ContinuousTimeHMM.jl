@@ -89,7 +89,8 @@ function _ct_hmm_probabilities_pathsum_dag(
         initial_p::AbstractVector{<:Real},
         Δt::Real;
         atol::Real = 0.0,
-        explicit::Bool = false
+        explicit::Bool = false,
+        adjoint::Bool = false
     )
     n_states = size(transition_matrix, 1)
     adj = _ct_hmm_adjacency(transition_matrix; atol = atol)
@@ -108,6 +109,13 @@ function _ct_hmm_probabilities_pathsum_dag(
     Tprob = promote_type(eltype(transition_matrix), eltype(initial_p), typeof(Δt))
     C = zeros(Tprob, n_states, n_states) # row j: coefficients for exp(-λ[r] t)
     eps_tol = Tprob(atol)
+    # The n-th derivative of the 1/d terms below loses about n!·eps/gap^(n+1), n the number of
+    # nested Dual levels. Explicit :pathsum throws below the gap, so it accepts the loss for a
+    # gradient and more of it for the Hessian of a marginal likelihood (four levels, one of which
+    # `_hmm_ct_adjoint_values` takes off).
+    n_ad = _dual_depth(Tprob)
+    min_gap = explicit && n_ad + adjoint < 4 ? 1.0e-4 :
+        max(1.0e-4, (factorial(n_ad) * eps() / (explicit ? 1.0e-4 : 1.0e-10))^(1 / (n_ad + 1)))
 
     # Solve lower-triangular-in-topological-order coefficient system:
     # p_j(t) = sum_r C[j,r] exp(-λ_r t)
@@ -124,11 +132,10 @@ function _ct_hmm_probabilities_pathsum_dag(
             d = λ[j] - λ[r]
             # relative gate: for nearly equal rates the 1/d terms cancel catastrophically
             λmax = max(abs(λ[j]), abs(λ[r]))
-            if abs(d) <= max(eps_tol, 1.0e-4 * λmax)
+            if abs(d) <= max(eps_tol, min_gap * λmax)
                 # Explicit :pathsum drops a negligible resonance term (relative floor, so
                 # rescaling time does not change the result); :auto hands it to expv.
-                rhs_tol = explicit ? max(eps_tol, 1.0e-10 * λmax) : eps_tol
-                abs(rhs) <= rhs_tol || return nothing
+                _ct_hmm_negligible(rhs, λ[j], λ[r], explicit ? 1.0e-10 : 0.0, atol) || return nothing
                 C[j, r] = zero(Tprob)
             else
                 C[j, r] = rhs / d
@@ -190,6 +197,17 @@ const _CT_HMM_PATHSUM_RTOL = 1.0e-8
 @inline _ct_hmm_primal(x::Real) = x
 @inline _ct_hmm_primal(x::ForwardDiff.Dual) = _ct_hmm_primal(ForwardDiff.value(x))
 
+# Largest magnitude among the value and the partials of every level.
+@inline _ct_hmm_absmax(x::Real) = abs(x)
+@inline _ct_hmm_absmax(x::ForwardDiff.Dual) =
+    max(_ct_hmm_absmax(ForwardDiff.value(x)), maximum(_ct_hmm_absmax, ForwardDiff.partials(x); init = 0.0))
+
+# Whether x is negligible next to the rates a and b, in value and, since a term that is zero only
+# in value still has derivatives, together with its partials.
+_ct_hmm_negligible(x, a, b, rtol, atol) = all((abs ∘ _ct_hmm_primal, _ct_hmm_absmax)) do f
+    f(x) <= max(atol, rtol * max(f(a), f(b)))
+end
+
 # Returns the spectral gap of Q: slowest decay rate -Re(λ) over non-zero eigenvalues
 # (|λ| overstates the decay of complex pairs, e.g. for cyclic generators).
 # Operates on the primal Float64 values so it works for both plain floats and Dual arrays.
@@ -237,29 +255,33 @@ function _ct_hmm_equilibrium(Q::AbstractMatrix, Δt::Real, max_exit_dt::Real)
     return _ct_hmm_stationary(Q)
 end
 
-# Stationary distribution of Q: null eigenvector of Qᵀ with ∑πᵢ = 1.
-# Solved via the linear system [Qᵀ (last row replaced by 1…1)] π = e_n.
-# Returns nothing for non-ergodic Q (multiple communicating classes or absorbing states),
-# where the null space has dimension > 1 and the long-time limit of exp(Qt)v depends on v.
-# Non-ergodicity is detected by any π component being negative after solving.
+# Stationary distribution of an irreducible Q by the elimination of Grassmann, Taksar and
+# Heyman (1985). It uses the off-diagonal rates only and no subtraction, so every entry is
+# positive and accurate relative to itself; a linear solve returned negative values for
+# entries around 1e-17. Plain loops: no LAPACK (Enzyme).
 function _ct_hmm_stationary(Q::AbstractMatrix{T}) where {T}
     n = size(Q, 1)
-    A = Matrix{T}(transpose(Q))
-    for j in 1:n
-        A[n, j] = one(T)
+    A = Matrix{T}(Q)
+    for k in n:-1:2
+        s = zero(T)
+        for j in 1:(k - 1)
+            s += A[k, j]
+        end
+        for i in 1:(k - 1)
+            A[i, k] /= s
+        end
+        for j in 1:(k - 1), i in 1:(k - 1)
+            A[i, j] += A[i, k] * A[k, j]
+        end
     end
-    b = zeros(T, n)
-    b[n] = one(T)
-    # For non-ergodic Q (multiple communicating classes or absorbing states) the
-    # system is rank-deficient: an exactly singular solve returns nothing, and near-singular
-    # cases give negative components. Both mean the long-time limit depends on v, so the
-    # caller falls back to the matrix exponential. Plain-loop solve: no LAPACK (Enzyme).
-    π = _gepp_solve_or_nothing(A, b)
-    π === nothing && return nothing
-    tol = sqrt(eps(float(real(one(T)))))
-    any(x -> x < -tol, π) && return nothing
-    s = sum(π)
-    return π ./ s  # renormalize for floating-point safety
+    π = ones(T, n)
+    for k in 2:n
+        π[k] = zero(T)
+        for i in 1:(k - 1)
+            π[k] += π[i] * A[i, k]
+        end
+    end
+    return π ./ sum(π)
 end
 
 # exp(QᵀΔt) p0 by uniformization: with q the largest exit rate and P = I + Q/q (a stochastic
@@ -310,18 +332,24 @@ function _ct_hmm_uniformization(Q::AbstractMatrix, p0::AbstractVector, Δt::Real
     return p
 end
 
-# exp(QΔt) (row = start state) by uniformization on the whole matrix with BLAS products; the
-# stopping rule of `_ct_hmm_uniformization` applied to the smallest positive entry.
-function _ct_hmm_uniformization_matrix(Q::Matrix{Float64}, Δt::Float64, kmin::Int)
-    n = size(Q, 1)
-    q = maximum(i -> -Q[i, i], 1:n)
-    q > 0 || (q = Δt > 0 ? inv(Δt) : 1.0)
-    x = q * Δt
-    P = Q ./ q
+# exp(M) of M = QΔt (row = start state) by uniformization on the whole matrix; the stopping rule
+# of `_ct_hmm_uniformization` applied to the smallest positive entry, and squaring for fast rates.
+# Without subtractions a transition that is impossible keeps probability 0. Padé leaves values
+# around 1e-17 there, which a filter in log space and the reverse passes take for real.
+# `generator = false`: M is not a generator, so the rows of exp(M) do not sum to 1.
+function _ct_hmm_exp(M::AbstractMatrix{T}, kmin::Int = size(M, 1); generator::Bool = true) where {T}
+    _nl_within_enzyme(nothing) && return _matexp_pade(M)   # uniformization is untested there
+    n = size(M, 1)
+    q = float(maximum(i -> -_ct_hmm_primal(M[i, i]), 1:n))
+    isfinite(q) || return fill(convert(T, NaN), n, n)
+    q > 0 || (q = 1.0)
+    squarings = q > 4 ? ceil(Int, log2(q / 4)) : 0
+    x = q / 2.0^squarings
+    P = Matrix{T}(M ./ q)
     for i in 1:n
         P[i, i] += 1
     end
-    V = Matrix{Float64}(I, n, n)
+    V = Matrix{T}(I, n, n)
     W = similar(V)
     w = exp(-x)
     E = w .* V
@@ -334,7 +362,12 @@ function _ct_hmm_uniformization_matrix(Q::Matrix{Float64}, Δt::Float64, kmin::I
         E .+= w .* V
         (k >= kmin && k + 2 > x) || continue
         tail = w * x / (k + 1) / (1 - x / (k + 2))
-        tail * (k + 1)^2 > eps(Float64) * minimum(e -> e > 0 ? e : Inf, E) || break
+        emin = minimum(e -> (ev = _ct_hmm_primal(e); ev > 0 ? ev : Inf), E)
+        tail * (k + 1)^2 > eps(Float64) * emin || break
+    end
+    for _ in 1:squarings
+        generator && (E ./= sum(E; dims = 2))   # else rounding errors double in every step
+        E = E * E
     end
     return E
 end
@@ -353,15 +386,15 @@ function _ct_hmm_step_propagators(Q::AbstractMatrix, Δts::Vector{Float64}, mode
     end
     for (Δt, c) in counts
         (c >= max(2, K ÷ 2) && max_exit * Δt <= _CT_HMM_EQUIL_THRESHOLD) || continue
-        props[Δt] = _ct_hmm_uniformization_matrix(Q, Δt, kmin)
+        props[Δt] = _ct_hmm_exp(Q .* Δt, kmin)
     end
     return props
 end
 
 # `expv` takes a number of Taylor substeps proportional to ‖QΔt‖, so extreme rates made a
 # single propagation run for minutes (#371). Past the equilibrium threshold (and when the
-# stationary shortcut does not apply) use Padé scaling and squaring of exp(QᵀΔt), whose
-# cost grows with log2‖QΔt‖. Below the threshold uniformization is used, except under
+# stationary shortcut does not apply) use exp(QΔt) with squaring, whose cost grows with
+# log2‖QΔt‖. Below the threshold uniformization is used, except under
 # Enzyme, which keeps the Padé path of #539 (uniformization is untested there).
 function _ct_hmm_expv(Q::AbstractMatrix, p0::AbstractVector, Δt::Real, max_exit_dt::Real; kmin::Int = size(Q, 1))
     (isfinite(max_exit_dt) && all(x -> isfinite(_ct_hmm_primal(x)), Q)) || throw(
@@ -370,10 +403,10 @@ function _ct_hmm_expv(Q::AbstractMatrix, p0::AbstractVector, Δt::Real, max_exit
     (max_exit_dt > _CT_HMM_EQUIL_THRESHOLD || _nl_within_enzyme(nothing)) ||
         return _ct_hmm_uniformization(Q, p0, Δt; kmin = kmin)
     n = size(Q, 1)
-    E = _matexp_pade([Q[j, i] * Δt for i in 1:n, j in 1:n])   # exp(QᵀΔt), no BLAS
+    E = _ct_hmm_exp([Q[i, j] * Δt for i in 1:n, j in 1:n], kmin)   # Enzyme fails on Q .* Δt here
     p = zeros(promote_type(eltype(E), eltype(p0)), n)
     @inbounds for j in 1:n, i in 1:n
-        p[i] += E[i, j] * p0[j]
+        p[j] += E[i, j] * p0[i]
     end
     p = max.(p, 0)
     return p ./ sum(p)
@@ -385,7 +418,8 @@ function _ct_hmm_probabilities_hidden_states(
         Δt::Real;
         mode::Symbol = :auto,
         atol::Real = 0.0,
-        kmin::Int = size(transition_matrix, 1)
+        kmin::Int = size(transition_matrix, 1),
+        adjoint::Bool = false
     )
     _ct_hmm_validate_mode(mode)
 
@@ -393,7 +427,7 @@ function _ct_hmm_probabilities_hidden_states(
         # Equilibrium shortcut: when spectral_gap(Q) × Δt >> 1, exp(Q Δt) v → stationary.
         # Gate on max_exit first (free) to avoid the eigvals call in the common case.
         # For ForwardDiff Dual inputs, _ct_hmm_spectral_gap strips to primal Float64 values;
-        # _ct_hmm_stationary uses A\b which is generic and works for Dual.
+        # _ct_hmm_stationary is generic and works for Dual.
         max_exit = maximum(-_ct_hmm_primal.(diag(transition_matrix)))
         max_exit_dt = max_exit * _ct_hmm_primal(Δt)
         π = _ct_hmm_equilibrium(transition_matrix, Δt, max_exit_dt)
@@ -403,7 +437,7 @@ function _ct_hmm_probabilities_hidden_states(
 
     if mode == :pathsum || mode == :auto
         p = _ct_hmm_probabilities_pathsum_dag(
-            transition_matrix, initial_p, Δt; atol = atol, explicit = mode == :pathsum
+            transition_matrix, initial_p, Δt; atol = atol, explicit = mode == :pathsum, adjoint = adjoint
         )
         if p !== nothing
             return p
@@ -462,7 +496,8 @@ Implements the `Distributions.jl` interface.
   short gaps or nearly equal exit rates. It counts as ill-conditioned when its round-off
   bound exceeds `1e-8` times a state probability; an explicit `:pathsum` then throws an
   error that also stops a fit (use `:auto` or `:expv`). It also throws for cyclic
-  generators.
+  generators. Derivatives lose their digits earlier, so for them `:auto` also takes the matrix
+  exponential at close exit rates.
 """
 struct ContinuousTimeDiscreteStatesHMM{
         M <: AbstractMatrix{<:Real},
@@ -662,19 +697,25 @@ function _hmm_ct_filter_values(x::Vector{V}, n::Int, K::Int, mode::Symbol, obser
     Ebar = zeros(V, K, n)
     mode, kmin = _ct_hmm_resolve_mode(Qp, mode)
     props = _ct_hmm_step_propagators(Qp, Δts, mode, kmin)
+    inlog = false
     @inbounds for t in 1:n
         E = get(props, Δts[t], nothing)
         if E === nothing
-            qs[:, t] .= _ct_hmm_probabilities_hidden_states(Qp, view(vs, :, t), Δts[t]; mode = mode, kmin = kmin)
+            qs[:, t] .= _ct_hmm_probabilities_hidden_states(
+                Qp, view(vs, :, t), Δts[t]; mode = mode, kmin = kmin, adjoint = true
+            )
         else
             mul!(view(qs, :, t), transpose(E), view(vs, :, t))
         end
+        inlog = t > 1 && _hmm_unreached(view(qs, :, t)) && _hmm_behind(view(qs, :, t - 1), view(vs, :, t))
+        inlog && break
         if observed[t]
             for k in 1:K
                 lw[k] = _hmm_log(qs[k, t]) + x[eoff[t] + k]
             end
             L = _hmm_logsumexp(lw)
-            isfinite(L) || return (convert(V, -Inf), zeros(V, K), zeros(V, K, K), Ebar)
+            inlog = !isfinite(L)
+            inlog && break
             ll += L
             for k in 1:K
                 vs[k, t + 1] = lw[k] - L > -700.0 ? exp(lw[k] - L) : zero(V)
@@ -687,7 +728,17 @@ function _hmm_ct_filter_values(x::Vector{V}, n::Int, K::Int, mode::Symbol, obser
     Ebars = Dict{Float64, Matrix{V}}()
     vbar = zeros(V, K)
     ubar = Vector{V}(undef, K)
-    @inbounds for t in n:-1:1
+    if inlog
+        for Δt in unique(Δts)
+            expm[Δt], Ebars[Δt] = _ct_hmm_exp(Qp .* Δt, kmin), zeros(V, K, K)
+        end
+        ll, vbar, Ebar = _hmm_log_filter(
+            view(x, 1:K), (t, i, j) -> expm[Δts[t]][i, j], (k, t) -> x[eoff[t] + k], observed, V,
+            (t, i, j, w) -> (Ebars[Δts[t]][i, j] += w)
+        )
+        isfinite(ll) || return (ll, vbar, zeros(V, K, K), Ebar)
+    end
+    @inbounds for t in (inlog ? 0 : n):-1:1
         if observed[t]
             c = zero(V)
             for m in 1:K
@@ -696,13 +747,13 @@ function _hmm_ct_filter_values(x::Vector{V}, n::Int, K::Int, mode::Symbol, obser
             for k in 1:K
                 lwbar = vs[k, t + 1] * (one(V) + vbar[k] - c)
                 Ebar[k, t] = lwbar
-                ubar[k] = iszero(qs[k, t]) ? zero(V) : lwbar / qs[k, t]
+                ubar[k] = iszero(_primal(qs[k, t])) ? zero(V) : lwbar / qs[k, t]
             end
         else
             ubar .= vbar
         end
         Δt = Δts[t]
-        E = get!(() -> _matexp_pade(Qp .* Δt), expm, Δt)
+        E = get!(() -> _ct_hmm_exp(Qp .* Δt, kmin), expm, Δt)
         Eb = get!(() -> zeros(V, K, K), Ebars, Δt)
         for j in 1:K, i in 1:K
             Eb[i, j] += vs[i, t] * ubar[j]
@@ -718,8 +769,11 @@ function _hmm_ct_filter_values(x::Vector{V}, n::Int, K::Int, mode::Symbol, obser
     Qbar = zeros(V, K, K)
     for (Δt, Eb) in Ebars
         At = permutedims(Qp) .* Δt
-        M = [At Eb; zeros(V, K, K) At]
-        Qbar .+= Δt .* view(_matexp_pade(M), 1:K, (K + 1):(2K))
+        # The adjoint of a step from a state that cannot be left can be huge. Unscaled it sets the
+        # norm of `M`, and with it the number of squarings, and rounding destroys the other entries.
+        c = max(1.0, maximum(x -> abs(_ct_hmm_primal(x)), Eb))
+        M = [At (Eb ./ c); zeros(V, K, K) At]
+        Qbar .+= (Δt * c) .* view(_ct_hmm_exp(M, 2kmin + 1; generator = false), 1:K, (K + 1):(2K))
     end
     return (ll, vbar, Qbar, Ebar)
 end
@@ -735,10 +789,17 @@ function _hmm_ct_forward_ll(
     ll = 0.0
     mode, kmin = _ct_hmm_resolve_mode(Q, mode)
     props = _ct_hmm_step_propagators(Q, Δts, mode, kmin)
+    behind = false
+    inlog() = begin
+        E = Dict(Δt => _ct_hmm_exp(Q .* Δt, kmin) for Δt in unique(Δts))
+        _hmm_log_filter(v0, (t, i, j) -> E[Δts[t]][i, j], (k, t) -> Ev[k, t], observed, Float64)[1]
+    end
     for t in eachindex(Δts)
         E = get(props, Δts[t], nothing)
         u = E === nothing ? _ct_hmm_probabilities_hidden_states(Q, v, Δts[t]; mode = mode, kmin = kmin) : transpose(E) * v
-        _hmm_forward_step!(v, u, lw, Ev, t, observed[t]) || return -Inf
+        behind && _hmm_unreached(u) && return inlog()
+        _hmm_forward_step!(v, u, lw, Ev, t, observed[t]) || return inlog()
+        behind = _hmm_behind(u, v)
         ll += observed[t] ? lw[1] : 0.0
     end
     return ll

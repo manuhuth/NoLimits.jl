@@ -1,1 +1,1 @@
-(iterations = 3000, converged = false, A = 10.005, ω = 0.088, σ = 0.298, rmse_new = 0.051)
+(iterations = 934, converged = true, A = 10.008, ω = 0.107, σ = 0.297, rmse_new = 0.027)

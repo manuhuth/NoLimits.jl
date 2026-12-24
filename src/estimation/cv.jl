@@ -26,13 +26,15 @@ end
     CVFoldResult{R}
 
 Results for a single cross-validation fold, including per-observation scores on
-the held-out set and optionally the fitted `FitResult`.
+the held-out set and optionally the fitted `FitResult`. `converged` is the flag of the training
+fit ([`get_converged`](@ref)), `missing` where the method has none.
 """
 struct CVFoldResult{R}
     fold::Int
     test_loglikelihood::Float64
     obs_scores::DataFrame
     fit_result::R
+    converged::Union{Bool, Missing}
 end
 
 """
@@ -943,7 +945,7 @@ function _cv_run_fold(cv_spec::CVSpec, f::Int, method::FittingMethod, args, kwar
         throw(ArgumentError("fit_cv: the training set of fold $f has no individual with positive weight."))
     if _cv_rows_unweighted(dm_ref, eval_rows)
         @warn "fit_cv: fold $f holds only zero-weight test individuals and is not scored."
-        return CVFoldResult{Nothing}(f, NaN, DataFrame(fold = Int[]), nothing)
+        return CVFoldResult{Nothing}(f, NaN, DataFrame(fold = Int[]), nothing, missing)
     end
     dm_test = _rebuild_dm(dm_ref, eval_rows)
     dm_train = _cv_train_dm(cv_spec, f, eval_rows)
@@ -986,8 +988,10 @@ function _cv_run_fold(cv_spec::CVSpec, f::Int, method::FittingMethod, args, kwar
     end
 
     fit_res = opts.store_results ? res_train : nothing
-    return CVFoldResult{typeof(fit_res)}(f, test_ll, obs_df, fit_res)
+    return CVFoldResult{typeof(fit_res)}(f, test_ll, obs_df, fit_res, _cv_converged(res_train))
 end
+
+_cv_converged(res) = (c = get_converged(res); c isa Bool ? c : missing)
 
 # Per-observation scores of the held-out rows of fold `f` under the training fit.
 function _cv_score_fold(
@@ -1086,6 +1090,9 @@ unseen — at the deterministic plug-in η computed from that individual's covar
 with the strategies resolved by the training fit; `seen_re_mode`/`unseen_re_mode`
 do not apply and must be left at their defaults.
 
+A warning names the folds whose training fit did not converge (`converged` in
+[`CVFoldResult`](@ref)). Their scores are included.
+
 Returns a [`CVResult`](@ref).
 """
 function fit_cv(
@@ -1148,6 +1155,10 @@ function fit_cv(
         end
         buf
     end
+
+    unconverged = [fr.fold for fr in fold_results if fr.converged === false]
+    isempty(unconverged) ||
+        @warn "fit_cv: the training fit did not converge in $(length(unconverged)) of $(n_folds) folds ($(join(unconverged, ", "))); their scores are included, although these parameters are not the optimum."
 
     # A fold that scored nothing has no score columns.
     scored_dfs = [fr.obs_scores for fr in fold_results if nrow(fr.obs_scores) > 0]

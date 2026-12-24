@@ -49,10 +49,13 @@ uq_sandwich = compute_uq(res; method=:wald, vcov=:sandwich, n_draws=1000)
 When the Hessian is poorly conditioned - for example, because the log-likelihood surface is locally flat along certain parameter directions - the following controls can improve numerical stability:
 
 - `pseudo_inverse`: use the Moore-Penrose pseudo-inverse when direct matrix inversion is numerically unstable.
-- `hessian_backend`: choose the differentiation strategy - `:auto`, `:forwarddiff`, or `:fd_gradient` (finite differences of the gradient). `:auto` uses `:forwarddiff` for `MLE`, `MAP`, `Pooled`, `PooledMap` and `GHQuadrature` fits and `:fd_gradient` otherwise. For `Laplace` and `FOCEI` fits, and for the Laplace or FOCEI approximation of `MCEM`/`SAEM` fits, `:fd_gradient` differences the exact marginal gradient with the empirical Bayes modes re-solved at every evaluation, and `:forwarddiff` is rejected with an `ArgumentError`: automatic differentiation of that objective holds the modes fixed, so the standard errors would be wrong.
-- `fd_abs_step`: absolute step size for finite-difference computation.
-- `fd_rel_step`: relative step size for finite-difference computation.
-- `fd_max_tries`: maximum number of retry attempts for finite-difference gradient and Hessian evaluations.
+- `hessian_backend`: choose the differentiation strategy - `:auto`, `:forwarddiff`, `:ad_gradient`, or `:fd_gradient`. `:auto` uses `:forwarddiff` for `MLE`, `MAP`, `Pooled`, `PooledMap` and `GHQuadrature` fits and `:ad_gradient` otherwise.
+  - `:ad_gradient` is the exact Hessian of the Laplace or FOCEI marginal likelihood, for `Laplace` and `FOCEI` fits and for the Laplace or FOCEI approximation of `MCEM`, `SAEM` and `VEM` fits. It includes the dependence of the empirical Bayes modes on the parameters [vandebeek2026exact, vandebeek2026adjoint](@cite) and has no step size. `vcov=:hessian` and `vcov=:sandwich` both use it. The first call for a model takes longer than with `:fd_gradient`, because it compiles higher-order derivatives.
+  - `:fd_gradient` takes finite differences of the exact marginal gradient, with the modes re-solved at every evaluation. `:auto` uses it for a `Distributions.Laplace` outcome, whose marginal likelihood is only piecewise smooth, and, with a message, where the exact Hessian is not available: for random effects whose density has an edge or a kink (`Gamma`, `Beta`, `Exponential`, `Uniform`, truncated and `Distributions.Laplace` ones), with `use_hutchinson=true` or `use_trace_logdet_grad=false`, or when a derivative is not finite or an ODE solve fails with the additional derivatives.
+  - `:forwarddiff` is rejected with an `ArgumentError` for these fits: automatic differentiation of the objective holds the modes fixed, so the standard errors would be wrong.
+- `fd_abs_step`: absolute step size of `:fd_gradient`.
+- `fd_rel_step`: relative step size of `:fd_gradient`.
+- `fd_max_tries`: maximum number of retry attempts for finite-difference gradient and Hessian evaluations. `GHQuadrature` with `vcov=:sandwich` uses these three settings for its batch scores too.
 
 ```julia
 uq_robust = compute_uq(
@@ -67,6 +70,8 @@ uq_robust = compute_uq(
 )
 ```
 
+A fixed effect that the data do not determine gives a singular Hessian, and `compute_uq` stops with an error that names the parameters. If rounding errors or an estimate that is not exactly at the optimum leave a little curvature in such a direction, it returns very large standard errors instead. With `pseudo_inverse=true` it returns a covariance in which these directions have a very large variance. For `vcov=:sandwich` this holds only where the curvature is zero up to rounding errors; otherwise the standard errors can be far too small, and a warning recommends `vcov=:hessian`.
+
 ### Hessian That Is Not Positive Definite
 
 A Wald covariance exists only at an interior local minimum of the objective. When the Hessian at the estimate has a negative eigenvalue, for example because the fit stopped early or a random-effect standard deviation was estimated near zero, `compute_uq` reports `NaN` for the standard errors, covariances, intervals and draws of the parameters affected by that direction. The other parameters keep finite values. `compute_uq` warns on every call and names the affected parameters, and the diagnostics list them as `indefinite_parameters`. This applies to `vcov=:hessian` and `vcov=:sandwich`. Check the convergence of the fit, or use the profile or MCMC-refit backend for these parameters.
@@ -79,7 +84,7 @@ The decision is made on the Hessian ``H`` after scaling, ``H_{ij} / (d_i d_j)`` 
 
 A positive definite covariance matrix is returned as computed. When rounding errors make a projection to a positive semi-definite matrix necessary, this is reported in the diagnostics (`vcov_projected`). The projection and the eigenvalues in the diagnostics (`vcov_min_eig_raw`, `vcov_min_eig_used`, `vcov_min_eig_rel`) refer to the matrix scaled to unit diagonal, so they do not depend on the units of the parameters.
 
-The Wald interval assumes an interior estimate. A coordinate whose estimate lies on a finite bound (of the model or of the fit's `lb`/`ub`) is listed in the diagnostics as `at_bound` with a warning. Its interval is not clipped and is not valid there, and the intervals of parameters correlated with it are affected as well; use the profile backend instead. A `:log` or `:logit` coordinate with a transformed-scale standard error above 10 (for example a random-effect standard deviation estimated near zero) is listed as `at_support_boundary`; its natural-scale variance is reported as `NaN`, while its interval keeps the closed-form transformation of the transformed-scale interval.
+The Wald interval assumes an interior estimate. A coordinate whose estimate lies on a finite bound (of the model or of the fit's `lb`/`ub`) is listed in the diagnostics as `at_bound` with a warning. Its interval is not clipped and is not valid there, and the intervals of parameters correlated with it are affected as well; use the profile backend instead. A `:log` or `:logit` coordinate with a transformed-scale standard error above 10 (for example a random-effect standard deviation estimated near zero; with `vcov=:sandwich`, the standard error from the Hessian counts as well) is listed as `at_support_boundary`; its natural-scale variance is reported as `NaN`, while its interval keeps the closed-form transformation of the transformed-scale interval.
 
 The `Laplace`, `FOCEI` or `GHQuadrature` objective of a model with a `Distributions.Laplace` outcome is piecewise smooth, and the estimate can lie on a kink, where the gradient of the objective jumps and no Hessian exists. The coordinates in which the gradient jumps at the estimate are listed in the diagnostics as `at_kink` with a warning. Their standard errors depend on how the Hessian is computed (`hessian_backend`, finite-difference step) and are not valid, and those of correlated parameters are affected; use the profile backend (`MLE`, `MAP`, `Laplace` and `GHQuadrature` fits) or the MCMC-refit backend instead.
 

@@ -320,9 +320,9 @@ marginal likelihood that `Laplace`/`FOCEI`/`GHQuadrature` maximize.
   `θ_transformed = θ0 + s .* z`, so every fit starts at `z = 0` and no coordinate can be
   frozen by an unlucky starting value. `s` is 1 for any coordinate already in log/logit
   space and `max(abs(θ0), 1)` for a genuinely natural-scale `:identity` coordinate. Set
-  `false` to optimize the transformed vector directly, which reproduces pre-0.2 results
-  bit-for-bit. Note that with preconditioning on, the optimizer object behind
-  [`get_raw`](@ref) works in `z`; [`get_params`](@ref) always returns the usual scales.
+  `false` to optimize the transformed vector directly. Note that with preconditioning on, the
+  optimizer object behind [`get_raw`](@ref) works in `z`; [`get_params`](@ref) always returns
+  the usual scales.
 - `louis = :deferred`: observed Fisher information for Wald UQ, estimated with Louis' identity
   (Louis 1982) from posterior draws of the random effects.
   `compute_uq(res; method = :wald)` uses it in place of the FOCEI/Laplace marginal
@@ -2104,10 +2104,11 @@ function _fit_model(
             stats_cf = _saem_builtin_collect_current_stats(
                 dm, batch_infos, b_chains, n_draws, θ_cf, const_cache,
                 cf_resid, cf_hmm, cf_cov, cf_mean, _cf_cfg.re_family_map,
-                cache_cf, rng; re_mean_offsets = _cf_cfg.re_mean_offsets, draw_weights = draw_weights
+                cache_cf, rng; re_mean_offsets = _cf_cfg.re_mean_offsets, draw_weights = draw_weights,
+                threads = (ll_cache, serialization)
             )
             updates = _saem_builtin_updates_from_smoothed_stats(
-                dm, θ_cf, stats_cf, cf_resid, cf_hmm, cf_cov, cf_mean
+                dm, θ_cf, stats_cf, cf_resid, cf_hmm, cf_cov, cf_mean; constants = constants
             )
             # User-supplied constants always win over the closed-form updates.
             for k in keys(constants)

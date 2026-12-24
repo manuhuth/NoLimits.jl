@@ -251,7 +251,9 @@ Uncertainty for $\theta$ is quantified through several backends (see
 [Uncertainty Quantification](uncertainty-quantification/index.md)):
 
 - **Wald intervals** from the observed information $\mathcal{J}(\hat\theta) = -\nabla^2 \ell(\hat\theta)$,
-  giving the asymptotic covariance $\mathcal{J}(\hat\theta)^{-1}$.
+  giving the asymptotic covariance $\mathcal{J}(\hat\theta)^{-1}$. For `Laplace` and `FOCEI` the
+  Hessian is exact and includes the dependence of the modes on $\theta$
+  [vandebeek2026exact, vandebeek2026adjoint](@cite).
 - **Sandwich (robust) intervals** that remain valid under mild misspecification
   [white1982maximum](@cite).
 - **Profile-likelihood intervals**, obtained by inverting the likelihood-ratio statistic and

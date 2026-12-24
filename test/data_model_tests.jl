@@ -274,7 +274,7 @@ end
     @test dm.model === get_model(dm) && dm.config === dm.config
     @test propertynames(dm) == (
         :model, :df, :individuals, :pairing, :config, :id_index, :row_groups,
-        :re_group_info, :weights, :likelihood_weights, :closed_form_plan, :state_layout,
+        :re_group_info, :weights, :likelihood_weights, :closed_form_plan, :state_layout, :ode_stiff,
     )
     dm_s = NoLimits._sampling_dm(dm)
     @test dm_s.model === dm.model && dm_s.row_groups === dm.row_groups

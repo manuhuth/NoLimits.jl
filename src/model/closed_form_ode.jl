@@ -259,10 +259,12 @@ end
 # ---------------------------------------------------------------------------
 
 # φ(z) = expm1(z)/z with the smooth z→0 limit. The Taylor branch near 0 avoids
-# 0/0 and keeps the value and derivatives continuous for ForwardDiff.
+# 0/0 and keeps the value and derivatives continuous for ForwardDiff. Outside of it the n-th
+# derivative loses about n!·eps/z^n, and the exact Laplace Hessian takes four.
 @inline function _phi_expm1(z)
-    abs(z) < 1.0e-4 &&
-        return @evalpoly(z, 1.0, 0.5, inv(6.0), inv(24.0), inv(120.0))
+    abs(z) < 1.0e-2 && return @evalpoly(
+        z, 1.0, 0.5, inv(6.0), inv(24.0), inv(120.0), inv(720.0), inv(5040.0), inv(40320.0)
+    )
     return expm1(z) / z
 end
 
@@ -273,7 +275,7 @@ end
 # sinh(x)/x with the smooth x→0 limit (even Taylor). Underlies the divided
 # difference below, which is what makes the ka ≈ ke case numerically stable.
 @inline function _sinhc(x)
-    abs(x) < 1.0e-3 && return @evalpoly(x * x, 1.0, inv(6.0), inv(120.0), inv(5040.0))
+    abs(x) < 1.0e-2 && return @evalpoly(x * x, 1.0, inv(6.0), inv(120.0), inv(5040.0))
     return sinh(x) / x
 end
 

@@ -2,7 +2,7 @@
 
 Point estimates alone are insufficient for reliable scientific conclusions. Uncertainty quantification (UQ) provides confidence intervals and variance-covariance information that characterize the precision of estimated parameters, enabling principled model comparison and decision-making. Reporting parameter uncertainty is standard practice in the biological sciences and is typically required for publication.
 
-NoLimits.jl offers a unified UQ interface through `compute_uq`, which accepts a fitted model result (`FitResult`) and returns a `UQResult`. The same interface supports multiple uncertainty backends - Wald-based approximations, profile-likelihood intervals, posterior-chain intervals, and MCMC refit workflows - so that the choice of UQ method can be varied independently of the estimation method.
+NoLimits.jl offers a unified UQ interface through `compute_uq`, which accepts a fitted model result (`FitResult`) and returns a `UQResult`. The same interface supports multiple uncertainty backends - Wald-based approximations, profile-likelihood intervals, posterior-chain intervals, importance weighting of `BayesVEM` fits, and MCMC refit workflows - so that the choice of UQ method can be varied independently of the estimation method.
 
 ## Quick Start
 
@@ -15,7 +15,7 @@ uq = compute_uq(res)  # method=:auto
 When `method=:auto` is used, the backend is selected automatically based on the source fit:
 
 - If `interval=:profile` is explicitly requested, the backend is `:profile`.
-- Otherwise, if `res` comes from `MCMC` or `VI`, the backend is `:chain`.
+- Otherwise, if `res` comes from `MCMC`, `VI` or `BayesVEM`, the backend is `:chain`.
 - Otherwise, the backend defaults to `:wald`.
 
 ## Backends
@@ -25,7 +25,8 @@ The table below summarizes the available UQ backends, their associated estimatio
 | Backend | `method` | Typical source fit | Output style |
 | --- | --- | --- | --- |
 | Wald | `:wald` | `MLE`, `MAP`, `Pooled`, `PooledMap`, `Laplace`, `FOCEI`, `MCEM`, `MCEMMAP`, `SAEM`, `SAEMMAP`, `GHQuadrature`, `VEM` | covariance + normal-quantile intervals |
-| Chain | `:chain` | `MCMC`, `VI` | posterior-draw intervals |
+| Chain | `:chain` | `MCMC`, `VI`, `BayesVEM` | posterior-draw intervals |
+| Importance weighting | `:importance` | `BayesVEM` | posterior-draw intervals, log evidence |
 | Profile likelihood | `:profile` | `MLE`, `MAP`, `Laplace`, `GHQuadrature` | profile intervals |
 | MCMC refit | `:mcmc_refit` | non-`MCMC` fits | posterior-draw intervals from refit |
 
@@ -47,14 +48,14 @@ Key options:
 
 - `vcov`: `:hessian` or `:sandwich`. For a `DataModel` with `weights` or `likelihood_weights` only `:sandwich` (selected by `:auto`) is accepted, and `method = :profile` is rejected; see [Batch Weights](../data-model-construction.md#Batch-Weights) and [Conditional-Likelihood Weights](../data-model-construction.md#Conditional-Likelihood-Weights)
 - `pseudo_inverse`: use pseudo-inverse if direct inversion is unstable
-- `hessian_backend`: `:auto`, `:forwarddiff`, or `:fd_gradient`. `:forwarddiff` is available only for `MLE`, `MAP`, `Pooled`, `PooledMap` and `GHQuadrature` fits; the Laplace/FOCEI Hessians use finite differences of the exact marginal gradient
-- finite-difference controls: `fd_abs_step`, `fd_rel_step`, `fd_max_tries`
+- `hessian_backend`: `:auto`, `:forwarddiff`, `:ad_gradient`, or `:fd_gradient`. `:auto` uses `:forwarddiff` for `MLE`, `MAP`, `Pooled`, `PooledMap` and `GHQuadrature` fits and the exact Laplace/FOCEI Hessian (`:ad_gradient`) otherwise; see [Wald](wald.md)
+- controls of `:fd_gradient`, and of the batch scores of `GHQuadrature` with `vcov=:sandwich`: `fd_abs_step`, `fd_rel_step`, `fd_max_tries`
 
 For `MCEM` and `SAEM` source fits, the Wald backend also accepts random-effects approximation controls via `re_approx` and `re_approx_method`. By default such a fit uses its Louis information (see [Wald](wald.md)); otherwise the default approximation is `FOCEI` (`Laplace` for outcomes without a closed-form Fisher information).
 
 ### Chain (`method=:chain`)
 
-The chain backend extracts posterior samples from an existing `MCMC` fit or draws from an existing `VI` variational posterior and computes equal-tail credible intervals directly from those samples.
+The chain backend extracts posterior samples from an existing `MCMC` fit or draws from the variational posterior of a `VI` or `BayesVEM` fit and computes equal-tail credible intervals directly from those samples.
 
 ```julia
 if @isdefined(res_mcmc) && res_mcmc !== nothing
@@ -72,6 +73,14 @@ Key options:
 
 - `mcmc_warmup`: number of warmup/adaptation iterations to discard
 - `mcmc_draws`: number of retained draws used for interval construction
+
+### Importance Weighting (`method=:importance`)
+
+For `BayesVEM` fits, the importance backend weights draws of the fixed effects with their exact posterior density and estimates the log evidence. Check `get_uq_diagnostics(uq).accepted` before using the result; see [BayesVEM](../estimation/bayesvem.md#Importance-Weighting) for the method, the acceptance rule and the limits.
+
+```julia
+uq_is = compute_uq(res_bayesvem; method=:importance)
+```
 
 ### Profile (`method=:profile`)
 
@@ -141,7 +150,7 @@ diag = get_uq_diagnostics(uq)
 
 Note that not all quantities are available from every backend:
 
-- `:wald` and `:chain` provide covariance matrices and draws.
+- `:wald`, `:chain` and `:importance` provide covariance matrices and draws.
 - `:profile` provides intervals but does not return covariance or draw matrices.
 - `:mcmc_refit` returns chain-based quantities from the refit.
 
@@ -194,7 +203,7 @@ For mixed-effects fits, `constants_re` can be passed to hold selected random-eff
 
 - `compute_uq` requires access to the original `DataModel`. This is available when the fit was run with `store_data_model=true` (the default); for a fit made with `store_data_model=false`, pass it as `dm`.
 - The `level` argument must satisfy `0 < level < 1`.
-- Methods that rely on random draws (`:wald`, `:chain`, `:mcmc_refit`) default to `rng = Xoshiro(42)` and are reproducible across calls; pass another `rng` for different draws.
+- Methods that rely on random draws (`:wald`, `:chain`, `:importance`, `:mcmc_refit`) default to `rng = Xoshiro(42)` and are reproducible across calls; pass another `rng` for different draws.
 
 ## Where to go next
 

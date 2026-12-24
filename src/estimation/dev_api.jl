@@ -132,7 +132,10 @@ function solve_individual(
     get_de(model) === nothing && return NamedTuple()
     θ_re = symmetrize_psd_parameters(θ, get_fixed(model))
     η_ca = η isa NamedTuple ? ComponentArray(η) : η
-    dense && return _simulate_sol_accessors(dm, Int(idx), θ_re, η_ca)
+    if dense
+        acc = _simulate_sol_accessors(dm, Int(idx), θ_re, η_ca)
+        return acc isa _FailedSolve ? nothing : acc
+    end
     c = _dev_ll_cache(dm, cache)
     const_cov = get_const_cov(get_individuals(dm)[Int(idx)])
     pre = calculate_prede(model, θ_re, η_ca, const_cov)
@@ -1376,9 +1379,9 @@ free/constant merging are not part of the primitive. The gradient is a `Componen
 
 `hessian = true` additionally returns the symmetric Hessian as a plain `Matrix` in the flat
 coordinate order of the returned gradient. Per family: `Laplace`/`FOCEI` use central finite
-differences over the ANALYTIC gradient (2p gradient evaluations - second-order AD through the
-implicit empirical-Bayes modes is not available), everything else a second-order ForwardDiff
-sweep. Expect ~5-6 digits from the FD-based Hessian and full precision from the AD one.
+differences over the ANALYTIC gradient (2p gradient evaluations), everything else a
+second-order ForwardDiff sweep. Expect ~5-6 digits from the FD-based Hessian and full
+precision from the AD one.
 
 `penalty` is excluded by default; pass `include_penalty = true` together with the fit's
 `penalty` named tuple to reproduce a penalized fit's objective. `MAP`'s log-priors are not a
@@ -2199,8 +2202,9 @@ result plugs straight into [`saem_closed_form_mstep`](@ref).
   `second = Σxx'/n` over the `n` draw contributions (`x` is η; `log η` for lognormal
   families; the ALR transform for `MvLogitNormal`). When the random effect's declared mean
   is structured, the level's own mean is subtracted from `x` first; `known_mean` is `true`
-  when that mean carries no fixed effect at all, in which case `second` is already the
-  central second moment and the closed-form variance update uses it directly.
+  when that mean has no closed-form update (for example because it carries no fixed effect, or
+  only fixed effects held by `constants`). `second` is then the second moment about the mean at
+  the given `θ`, and the closed-form variance update uses it directly.
 - `outcome[col] = (family, s1, s2, ss, n)`: additive residual sufficient statistics. With
   likelihood weights `v` each observation counts with `w * v` (batch weight times
   likelihood weight), so `n` is the weighted count.
@@ -2268,12 +2272,14 @@ sufficient statistics from [`saem_sufficient_statistics`](@ref)) against the car
 
 Pass `smoothed_state === nothing` on the first iteration (the SA state initializes to the
 current stats); thread the returned `new_smoothed_state` into the next call. `θ_updates` is a
-NamedTuple of natural-scale values for the closed-form-eligible parameters (keys in
-`constants` are dropped — user constants win, as in the fit). Reuses `_saem_builtin_smooth_stats`
+NamedTuple of natural-scale values for the closed-form-eligible parameters, inside their declared
+bounds (keys in `constants` are dropped — user constants win, as in the fit; `θ` must hold the
+constant values, because the spread is taken about a constant mean). Reuses `_saem_builtin_smooth_stats`
 and `_saem_builtin_updates_from_smoothed_stats` verbatim; annealing/SA floors are the
 federated driver's responsibility (control them through `γ`). The fit then also rescales the
-random effects (see `builtin_stats` in [`SAEM`](@ref)); this step needs the draws of all batches
-and is not part of the developer API, so a loop over these primitives has the fixed points of the
+random effects and, while the step size is 1, moves their means together with the draws (see
+`builtin_stats` in [`SAEM`](@ref)); these steps need the draws of all batches and are not part of
+the developer API, so a loop over these primitives has the fixed points of the
 fit but not its iterates. The centering step of the fit is available through
 [`em_centering_sums`](@ref) and [`em_centering_step`](@ref).
 """
@@ -2290,12 +2296,13 @@ function saem_closed_form_mstep(
     θ_re = symmetrize_psd_parameters(θ, get_fixed(get_model(dm)))
     updates = _saem_builtin_updates_from_smoothed_stats(
         dm, θ_re, new_state, cfg.resid_var_param, cfg.hmm_emission_params,
-        cfg.re_cov_params, cfg.re_mean_params
+        cfg.re_cov_params, cfg.re_mean_params; constants = constants
     )
     for k in keys(constants)
         haskey(updates, k) &&
             (updates = Base.structdiff(updates, NamedTuple{(k,)}((nothing,))))
     end
+    updates = _saem_clamp_constants_to_bounds(updates, get_fixed(get_model(dm)))
     return (θ_updates = updates, new_smoothed_state = new_state)
 end
 

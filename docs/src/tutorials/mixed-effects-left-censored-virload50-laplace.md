@@ -268,7 +268,7 @@ Overview
   scale                                    : natural
   objective                                : 203.7202
   converged                                : true
-  iterations                               : 30
+  iterations                               : 32
   free parameters shown (reported / total) : 6 / 6
 
 Parameter estimates
@@ -285,7 +285,7 @@ Outcome data coverage
   outcome       n_obs   n_missing          unit
   ---------------------------------------------
   Log_VL          300           0           row
-  TOTAL           300           0              
+  TOTAL           300           0
 
 Empirical Bayes random effects summary (across RE levels)
   random effect       n          mean            sd           q25        median           q75
@@ -363,7 +363,7 @@ Parameter uncertainty summary
   beta_A           9.8184        0.3049        9.2209       10.4159
   beta_B           4.8200        0.2478        4.3344        5.3056
   beta_k1         -1.8495        0.0741       -1.9947       -1.7043
-  beta_k2         -4.3923        0.1977       -4.7798       -4.0048
+  beta_k2         -4.3923        0.1977       -4.7799       -4.0047
   omega_A          1.9008        0.2359        1.4944        2.4176
   sigma            0.4111        0.0295        0.3574        0.4728
 ```
@@ -392,7 +392,7 @@ Parameter uncertainty summary
   beta_A           9.8184        0.3049        9.2209       10.4159
   beta_B           4.8200        0.2478        4.3344        5.3056
   beta_k1         -1.8495        0.0741       -1.9947       -1.7043
-  beta_k2         -4.3923        0.1977       -4.7798       -4.0048
+  beta_k2         -4.3923        0.1977       -4.7799       -4.0047
   omega_A          1.9008        0.2359        1.4944        2.4176
   sigma            0.4111        0.0295        0.3574        0.4728
 
@@ -400,7 +400,7 @@ Outcome data coverage
   outcome       n_obs   n_missing          unit
   ---------------------------------------------
   Log_VL          300           0           row
-  TOTAL           300           0              
+  TOTAL           300           0
 
 Empirical Bayes random effects summary (across RE levels)
   random effect       n          mean            sd           q25        median           q75

@@ -206,7 +206,8 @@ export MiniBatch
 Mini-batch wrapper around an estimation method: each iteration uses a random subset of the
 random-effect batches (individuals linked by random effects; for `MLE`/`MAP` every
 individual is one batch). Fit with `fit_model(dm, MiniBatch(method; schedule = ...))`.
-Supported methods: `MLE`, `MAP`, `Laplace`, `FOCEI`, `GHQuadrature`, `VEM`, `SAEM`, `MCEM`.
+Supported methods: `MLE`, `MAP`, `Laplace`, `FOCEI`, `GHQuadrature`, `VEM`, `BayesVEM`, `SAEM`,
+`MCEM`.
 
 # Keyword Arguments
 - `schedule`: which batches are used per iteration.
@@ -219,7 +220,7 @@ Supported methods: `MLE`, `MAP`, `Laplace`, `FOCEI`, `GHQuadrature`, `VEM`, `SAE
   - `:all`: every batch every iteration; the wrapped method then behaves exactly like the
     unwrapped one.
 - `optimizer = nothing`: outer optimizer of `MLE`, `MAP`, `Laplace`, `FOCEI`,
-  `GHQuadrature` and `VEM` while mini-batching. `nothing` keeps the method's optimizer,
+  `GHQuadrature`, `VEM` and `BayesVEM` while mini-batching. `nothing` keeps the method's optimizer,
   except that the method's default optimizer becomes `Optimisers.Adam(0.01)` when
   `schedule !== :all`. A non-Optimisers.jl optimizer warns (the objective is stochastic);
   it must support Optimization.jl callbacks.

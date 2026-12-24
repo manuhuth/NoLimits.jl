@@ -1,4 +1,5 @@
-# Precompilation of the model-independent outer-optimizer glue (#408).
+# Precompilation of the model-independent outer-optimizer glue (#408), and of a `Laplace` and a
+# `SAEM` fit of a small model.
 #
 # The outer objectives of Laplace/FOCEI, the SAEM/MCEM numeric M-step and VEM are handed to
 # Optimization.jl through the type-erased `_ErasedObjective`/`_ErasedGradient`/
@@ -77,6 +78,18 @@ function _precompile_workload(; strict::Bool = false)
         kw = merge(m.optim_kwargs, (; callback = _VEMGainStop(get(m.optim_kwargs, :callback, Returns(false)))))
         _pc_outer_solve(optf, m.optimizer, kw, false, false)
         _pc_outer_solve(optf, m.optimizer, kw, true, false)
+        # BayesVEM: both stages (bounds are not passed to the optimizer)
+        kw = merge(m.optim_kwargs, (; callback = _BVGainStop(Returns(false), Float64[], false, false)))
+        _pc_outer_solve(optf, m.optimizer, kw, false, false)
+    end
+    # its nodes and scales
+    _pc_try(strict) do
+        rng = Random.Xoshiro(1)
+        _bv_point_nodes(rng, 2, [1, 2, 3])
+        _bv_nodes(rng, 2, [1, 2, 3], _BV_NODES)
+        H = [2.0 1.0; 1.0 2.0]
+        E = eigen(Symmetric(_bv_decorrelate!(H, trues(2))))
+        _bv_inv_root(H) * _bv_lower_root(E.vectors, E.values)
     end
     # SAEM and MCEM numeric M-step: plain LBFGS (first M-step, or bounded -> Fminbox) and
     # the LBFGS carrying the Cholesky preconditioner from `_saem_mstep_optimizer`.
@@ -92,6 +105,44 @@ function _precompile_workload(; strict::Bool = false)
             opt_pc = _saem_mstep_optimizer(m.optimizer, curv, [1.0, 1.0])
             _pc_outer_solve(optf, opt_pc, m.optim_kwargs, false, false)
         end
+    end
+    # Macro expansion, model builders, `DataModel` checks and the driver code of the fits that
+    # are the same for every model. `eval`, so that the expansion runs here.
+    _pc_try(strict) do
+        m = Core.eval(
+            @__MODULE__, :(
+                @Model begin
+                    @fixedEffects begin
+                        a = RealNumber(0.3)
+                        ω = RealNumber(0.3, scale = :log)
+                        σ = RealNumber(0.4, scale = :log)
+                    end
+                    @covariates begin
+                        t = Covariate()
+                    end
+                    @randomEffects begin
+                        η = RandomEffect(Normal(0.0, ω); column = :ID)
+                    end
+                    @DifferentialEquation begin
+                        D(x1) ~ -a * exp(η) * x1
+                    end
+                    @initialDE begin
+                        x1 = 1.0
+                    end
+                    @formulas begin
+                        y ~ Normal(x1(t), σ)
+                    end
+                end
+            )
+        )
+        df = DataFrame(ID = [1, 1, 2, 2], t = [0.0, 1.0, 0.0, 1.0], y = [1.0, 0.7, 1.1, 0.8])
+        Base.CoreLogging.with_logger(Base.CoreLogging.NullLogger()) do
+            dm = Base.invokelatest(DataModel, m, df; primary_id = :ID, time_col = :t)
+            for method in (Laplace(), SAEM(; progress = false))
+                Base.invokelatest(fit_model, dm, method; rng = Xoshiro(1))
+            end
+        end
+        empty!(_warned_numeric_re_group_cols)   # else the image holds the note back in every session
     end
     # Symbolic closed-form ODE detection (argument types are model-independent):
     # a diagonal, a Bateman (1-cmt oral) and a nonlinear (ineligible) system.

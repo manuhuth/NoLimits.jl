@@ -3,6 +3,9 @@ using NoLimits
 using ComponentArrays
 using Lux
 using ForwardDiff
+using DataFrames
+using Distributions
+using OrdinaryDiffEq
 
 const _NL427_GB = [5.0, 5.0]
 
@@ -147,5 +150,39 @@ end
     end
     @test_logs (:warn,) @eval @preDifferentialEquation begin
         v = (x = [1.0, 2.0]; push!(x, 3.0); x[1])
+    end
+end
+
+@testset "grouped preDE values follow the parameters in one cache" begin
+    model = @Model begin
+        @fixedEffects begin
+            lr = RealNumber(-0.7)
+            σ = RealNumber(0.3; scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @preDifferentialEquation begin
+            pk = (r = exp(lr), K = 10.0)
+        end
+        @DifferentialEquation begin
+            D(x1) ~ pk.r * x1 * (1 - x1 / pk.K)
+        end
+        @initialDE begin
+            x1 = 1.0
+        end
+        @formulas begin
+            y ~ Normal(x1(t), σ)
+        end
+    end
+    x(t, r) = 10 / (1 + 9 * exp(-r * t))
+    df = DataFrame(ID = 1, t = 0.0:1.0:7.0, y = x.(0.0:1.0:7.0, 0.5))
+    dm = DataModel(set_solver_config(model; alg = Tsit5()), df; primary_id = :ID, time_col = :t)
+    θ = NoLimits.get_θ0_untransformed(dm.model.fixed.fixed)
+    cache = build_ll_cache(dm; force_saveat = true)       # the grouped values must follow θ in one cache
+    for lr in (-0.7, -0.2)
+        θ.lr = lr
+        ll = NoLimits.conditional_loglikelihood(dm, 1, θ, ComponentArray(); cache)
+        @test ll ≈ sum(logpdf.(Normal.(x.(df.t, exp(lr)), θ.σ), df.y)) rtol = 1.0e-4
     end
 end

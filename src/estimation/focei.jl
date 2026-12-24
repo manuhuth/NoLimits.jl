@@ -475,6 +475,17 @@ end
 # (Julia's union splitting limit, `InferenceParams.max_union_splitting`).
 const _FOCEI_MAX_UNION = 4
 
+# `Vector{T}(out)` if every element is a `T`, else `nothing`; one dispatch instead of one per element.
+function _focei_narrow_one(out::Vector{Any}, ::T) where {T}
+    v = Vector{T}(undef, length(out))
+    for i in eachindex(out)
+        x = out[i]
+        x isa T || return nothing
+        v[i] = x
+    end
+    return v
+end
+
 # Narrow a boxed `Vector{Any}` for the per-observation loops. One element type: the
 # concrete vector of `map(identity, out)`. Two to `_FOCEI_MAX_UNION` types (models with
 # several outcome families, e.g. Normal + Poisson + Bernoulli): a `Vector` of their
@@ -484,8 +495,8 @@ const _FOCEI_MAX_UNION = 4
 function _focei_narrow(out::Vector{Any})
     isempty(out) && return map(identity, out)
     # one outcome family (the usual model): no scan for further types (#641)
-    t1 = typeof(first(out))
-    all(x -> typeof(x) === t1, out) && return Vector{t1}(out)
+    one = _focei_narrow_one(out, first(out))
+    one === nothing || return one
     types = Any[]
     for x in out
         t = typeof(x)
@@ -604,14 +615,15 @@ _FOCEIPriorLogf(dm, info, θ, const_cache, cache, tctx = nothing) =
 )
 
 # Compact tags (#408, see `_TagLogfB` in laplace.jl); default chunks.
-@inline _prior_hess_cfg(f::_FOCEIPriorLogf, b) = ForwardDiff.HessianConfig(
-    f, b, ForwardDiff.Chunk(b), _nl_tag(_TagPriorLogfB(), b, f.θ)
+@inline _prior_hess_cfg(f::_FOCEIPriorLogf, b) = _fd(
+    ForwardDiff.HessianConfig, f, b, ForwardDiff.Chunk(b), _nl_tag(_TagPriorLogfB(), b, f.θ)
 )
-@inline _prior_grad_cfg(f::_FOCEIPriorLogf, b) = ForwardDiff.GradientConfig(
-    f, b, ForwardDiff.Chunk(b), _nl_tag(_TagPriorLogfB(), b, f.θ)
+_prior_neg_hess(lp, b, cfg) = -_fd(ForwardDiff.hessian, lp, b, cfg, Val(false))
+@inline _prior_grad_cfg(f::_FOCEIPriorLogf, b) = _fd(
+    ForwardDiff.GradientConfig, f, b, ForwardDiff.Chunk(b), _nl_tag(_TagPriorLogfB(), b, f.θ)
 )
-@inline _phi_jac_cfg(f::_FOCEIPhi, b) = ForwardDiff.JacobianConfig(
-    f, b, ForwardDiff.Chunk(b), _nl_tag(_TagFOCEIPhiB(), b, f.θ)
+@inline _phi_jac_cfg(f::_FOCEIPhi, b) = _fd(
+    ForwardDiff.JacobianConfig, f, b, ForwardDiff.Chunk(b), _nl_tag(_TagFOCEIPhiB(), b, f.θ)
 )
 @inline _cfg_tag(::ForwardDiff.JacobianConfig{TG}) where {TG} = TG
 
@@ -923,7 +935,7 @@ function _focei_dists_jacobian(
         tctx isa BatchThetaContext && tctx.θ_re === θ_re ? tctx.refree : nothing
     )
     cfg = _focei_cfg!(() -> _phi_jac_cfg(Φ, b), cache, :phi_jac, Φ, b)
-    J = ForwardDiff.jacobian(Φ, b, cfg, Val(false))
+    J = _fd(ForwardDiff.jacobian, Φ, b, cfg, Val(false))
     ode || (dists_b = _focei_primal_dists(Φ.dists[], _cfg_tag(cfg)))
     if dists_b === nothing
         # no evaluation under the AD seed: as before, failure unless the model gives no
@@ -1062,7 +1074,7 @@ function _focei_prior_negH(
         dm, batch_info, θ_re, const_cache, cache, _focei_ctx_for(tctx, θ_re), own
     )
     cfg = _focei_cfg!(() -> _prior_hess_cfg(lp, b), cache, :prior_hess, lp, b)
-    return -ForwardDiff.hessian(lp, b, cfg, Val(false))
+    return _prior_neg_hess(lp, b, cfg)
 end
 
 # Score ∂ log p(y | φ)/∂φ in the `_focei_params` order, for every family with a registered
@@ -1174,12 +1186,13 @@ end
 # Gradient of the batch log-joint and the negative FOCEI curvature from ONE Jacobian pass:
 # ∇_b log f = Σⱼ Jⱼᵀ sⱼ + ∇_b log π with the closed-form scores sⱼ, so a Gauss-Newton inner
 # step costs one AD solve instead of two (gradient and Jacobian separately). Returns
-# `(grad, negH)`; `grad` is `nothing` when a family has no closed-form score (the caller
-# then takes the gradient by AD and keeps negH). `nothing` when the evaluation fails.
+# `(grad, negH, logf)`; `grad` is `nothing` when a family has no closed-form score (the caller
+# then takes the gradient by AD and keeps negH), `logf` (the log-joint) is `nothing` without
+# `with_logf`. `nothing` when the evaluation fails.
 function _focei_grad_negH_batch(
         dm::DataModel, batch_info::REBatchInfo, θ, b,
         const_cache::REConstantsCache, cache::_LLCache;
-        interaction::Bool, tctx = nothing, shared_means = nothing
+        interaction::Bool, tctx = nothing, shared_means = nothing, with_logf::Bool = false
     )
     try
         θ_re = tctx === nothing ? _symmetrize_psd_params(θ, get_fixed(get_model(dm))) :
@@ -1198,16 +1211,19 @@ function _focei_grad_negH_batch(
             dm, batch_info, θ_re, const_cache, cache, _focei_ctx_for(tctx, θ_re), own
         )
         cfg = _focei_cfg!(() -> _prior_grad_cfg(lp, b), cache, :prior_grad, lp, b)
-        grad = ForwardDiff.gradient(lp, b, cfg, Val(false))
+        grad = _fd(ForwardDiff.gradient, lp, b, cfg, Val(false))
+        logf = with_logf ?
+            _re_logpdf_batch(dm, batch_info, θ_re, b, const_cache, cache; tctx = tctx, own = own) : nothing
         Hdata = zeros(T, nb, nb)
         if J !== nothing
             ys = _focei_obs_values_batch(dm, batch_info, cache)
             length(ys) == length(dists) || return nothing
             vobs = _focei_obs_weights_batch(dm, batch_info)
+            with_logf && (logf += _foce_sum_logpdf(dists, ys, vobs, T))
             _focei_add_scores!(grad, dists, ys, J, vobs) || (grad = nothing)
             Hdata = _focei_data_term(J, dists, T, vobs)
         end
-        return (grad, Hdata .+ _focei_prior_negH(dm, batch_info, θ_re, b, const_cache, cache, tctx, own))
+        return (grad, Hdata .+ _focei_prior_negH(dm, batch_info, θ_re, b, const_cache, cache, tctx, own), logf)
     catch err
         _is_numeric_error(err) && return nothing
         rethrow(err)
@@ -1255,9 +1271,10 @@ _foce_of(c::FisherInformationCurvature) = !c.interaction
     )
 end
 
-# FOCEI method of `_onepass_logdet_derivatives` (laplace.jl): F(θ, b) = [∇_b log f; vech(H)]
-# from one Jacobian pass with the closed-form scores. `nothing` when a family has no
-# closed-form score or the evaluation fails at (θ, b).
+# FOCEI method of `_onepass_logdet_derivatives` (laplace.jl): F(θ, b) = [log f; ∇_b log f;
+# vech(H)] from one Jacobian pass with the closed-form scores (without log f for the FOCE
+# curvature on a FOCEI/Laplace log-joint). `nothing` when a family has no closed-form score or
+# the evaluation fails at (θ, b).
 function _onepass_logdet_derivatives(
         c::FisherInformationCurvature, dm::DataModel, batch_info::REBatchInfo, θ, b,
         const_cache::REConstantsCache, cache::_LLCache, tctx; split = nothing,
@@ -1271,18 +1288,19 @@ function _onepass_logdet_derivatives(
     # FOCE: H depends on θ through the prior mean too (dispersion at m(θ)), so no fixed
     # effect is prior-only and all of θ is differentiated through F (#423).
     (c.interaction && !_is_foce(cache)) || (split = (collect(1:length(θ)), Int[]))
+    with_logf = c.interaction || _is_foce(cache)
     function F(θv, bv, tc, _)
         s = _focei_grad_negH_batch(
             dm, batch_info, θv, bv, const_cache, cache; interaction = c.interaction, tctx = tc,
-            shared_means = shared_means
+            shared_means = shared_means, with_logf = with_logf
         )
         T = promote_type(eltype(θv), eltype(bv))
-        (s === nothing || s[1] === nothing) && return fill(T(NaN), length(bv) + nv)
-        return vcat(s[1], _vech(-s[2]))
+        (s === nothing || s[1] === nothing) && return fill(T(NaN), with_logf + length(bv) + nv)
+        return with_logf ? vcat(s[3], s[1], _vech(-s[2])) : vcat(s[1], _vech(-s[2]))
     end
     return _onepass_from_F(
-        F, dm, batch_info, θ, b, const_cache, cache, tctx; split = split, prior_cols = prior_cols,
-        ysplit = ysplit
+        F, dm, batch_info, θ, b, const_cache, cache, tctx; with_logf = with_logf, split = split,
+        prior_cols = prior_cols, ysplit = ysplit
     )
 end
 
@@ -1339,8 +1357,8 @@ A gradient-based outer optimizer must cap its line-search step; see the `optimiz
 Keyword arguments mirror [`Laplace`](@ref) (including `precondition`, `multistart_progress`
 (a progress bar for the inner EBE multistart), `warm_starts`,
 see [`AcceptedWarmStarts`](@ref), and `batch_threading`, which threads over the individuals
-of a nested random-effects batch for every `inner_optimizer`, default `false`; a nested batch
-ignores `inner_adtype`, see [`Laplace`](@ref)); the only
+of a nested or crossed random-effects batch for every `inner_optimizer`, default `false`; such a
+batch ignores `inner_adtype`, see [`Laplace`](@ref)); the only
 addition is `interaction::Bool=true`. The `optimizer` default is LBFGS with backtracking
 (for mini-batching wrap the method in [`MiniBatch`](@ref)). The `inner_optimizer` default
 differs from Laplace: a Gauss-Newton [`NewtonInner`](@ref) with the same Fisher-information

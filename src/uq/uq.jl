@@ -44,18 +44,42 @@ uq_family(::VI) = :chain
 
 Compute uncertainty quantification for the fixed-effect parameters of a fitted model.
 
-Four backends are supported:
+Five backends are supported:
 - **`:wald`** – Wald intervals derived from the inverse Hessian of the objective.
 - **`:chain`** – Posterior intervals from posterior draws (MCMC chains or VI posterior
   samples).
+- **`:importance`** – Posterior intervals of a `BayesVEM` fit from weighted draws with the
+  exact posterior density (see below).
 - **`:profile`** – Profile-likelihood intervals computed via LikelihoodProfiler.jl.
 - **`:mcmc_refit`** – Posterior intervals from a fresh MCMC refit of the fitted model.
 
+# Importance weighting of `BayesVEM` fits
+A `BayesVEM` fit approximates the posterior by Gaussian distributions. `method = :importance`
+draws the fixed effects from a wider version of this approximation and weights every draw with
+its exact posterior density. A few draws of the random effects estimate the likelihood of each
+group of random effects (importance sampling squared; Tran, Scharth, Pitt & Kohn 2013,
+arXiv:1309.3339). The weighted draws follow the exact posterior up to Monte Carlo error. The
+proposal is adapted in up to 3 rounds.
+
+The result holds intervals, covariance and draws, as for MCMC draws. `get_uq_diagnostics`
+also reports the log evidence `log p(y)` (`log_evidence`) with its standard error
+(`log_evidence_se`), and `accepted`, `khat`, `ess`, `rounds` and `random_effect_draws`.
+The weights are accepted if the Pareto k-hat is below 0.7 (Vehtari et al. 2024) and at least
+30 % of the draws are effective. Otherwise a warning is given: do not use the result, use
+MCMC.
+
+Only the fixed effects are corrected, not the random effects. Parameters with
+`calculate_se = false` are part of the weights but are not reported. `DataModel` `weights`
+other than 0 and 1 are not supported; with `likelihood_weights` the log evidence is that of
+the weighted likelihood. The checks cannot detect with certainty a part of the posterior that
+no draw reached.
+
 # Keyword Arguments
-- `method::Symbol = :auto`: UQ backend. `:auto` selects `:chain` for MCMC/VI fits and
-  `:wald` otherwise; can also be `:wald`, `:chain`, `:profile`, or `:mcmc_refit`.
+- `method::Symbol = :auto`: UQ backend. `:auto` selects `:chain` for MCMC, VI and `BayesVEM`
+  fits and `:wald` otherwise; can also be `:wald`, `:chain`, `:importance`, `:profile`, or
+  `:mcmc_refit`.
 - `interval::Symbol = :auto`: interval type, validated against the resolved backend. Wald
-  accepts `:auto`, `:wald`, `:normal`; chain and `:mcmc_refit` accept `:auto`, `:equaltail`,
+  accepts `:auto`, `:wald`, `:normal`; chain, `:importance` and `:mcmc_refit` accept `:auto`, `:equaltail`,
   `:chain`; profile accepts `:auto`, `:profile`. Each backend implements one interval type,
   so the aliases select the backend's interval rather than a variant of it, and a
   cross-backend alias (e.g. `method=:wald, interval=:equaltail`) is an error.
@@ -66,7 +90,7 @@ Four backends are supported:
   covariance, so `vcov = :hessian` and `method = :profile` (also reached through
   `interval = :profile`) throw an `ArgumentError`. Valid options there are `method = :wald`
   with `vcov = :sandwich` (or `:auto`) and, for batch `weights` only, `method = :mcmc_refit`
-  and `method = :chain` for MCMC/VI fits (MCMC rejects `likelihood_weights`).
+  and `method = :chain` for MCMC/VI/BayesVEM fits (MCMC rejects `likelihood_weights`).
   When the Hessian at the estimate is not positive definite, the Wald standard errors,
   intervals and draws of the parameters that load on its negative directions are `NaN`, for
   both choices; a warning names them and the diagnostics list them as
@@ -87,16 +111,20 @@ Four backends are supported:
 - `level::Real = 0.95`: nominal coverage level for the intervals.
 - `pseudo_inverse::Bool = false`: use the Moore-Penrose pseudo-inverse for singular
   Hessians (Wald only).
-- `hessian_backend::Symbol = :auto`: Hessian computation backend, `:auto`, `:forwarddiff` or
-  `:fd_gradient`. `:auto` uses `:forwarddiff` for `MLE`, `MAP`, `Pooled`, `PooledMap` and
-  `GHQuadrature` fits and `:fd_gradient` otherwise. A Laplace/FOCEI Hessian (also the
-  approximation for `MCEM`/`SAEM`) differences the exact marginal gradient with the modes
-  re-solved at every evaluation; `:forwarddiff` is an `ArgumentError` there, since AD of that
-  objective holds the modes fixed.
-- `fd_abs_step`, `fd_rel_step`, `fd_max_tries`: finite-difference Hessian settings.
+- `hessian_backend::Symbol = :auto`: Hessian computation backend, `:auto`, `:forwarddiff`,
+  `:ad_gradient` or `:fd_gradient`. `:auto` uses `:forwarddiff` for `MLE`, `MAP`, `Pooled`,
+  `PooledMap` and `GHQuadrature` fits. A Laplace/FOCEI Hessian (also the approximation for
+  `MCEM`, `SAEM` and `VEM`) uses `:ad_gradient`: the exact Hessian of the marginal likelihood,
+  including the dependence of the modes on the parameters. `:fd_gradient`, finite differences of the
+  exact marginal gradient with the modes re-solved at every evaluation, is used for a
+  `Distributions.Laplace` outcome and, with a message, where `:ad_gradient` is not available.
+  `:forwarddiff` is an `ArgumentError` there, since AD of that objective holds the modes fixed.
+- `fd_abs_step`, `fd_rel_step`, `fd_max_tries`: settings of `:fd_gradient`, and of the batch
+  scores of `GHQuadrature` with `vcov = :sandwich`.
 - `n_draws::Int = 2000`: number of Gaussian draws generated for Wald UQ, and the number of
   posterior samples drawn from a VI fit when `mcmc_draws` is not set. Chain UQ of an MCMC
   fit (and `:mcmc_refit`) uses every post-warm-up draw unless `mcmc_draws` is set.
+  `:importance` uses `mcmc_draws` draws, or `n_draws` if it is not set.
 - `mcmc_warmup`, `mcmc_draws`: chain-draw settings. For MCMC, warm-up and draw count;
   for VI, `mcmc_draws` is the posterior sample count (`mcmc_warmup` ignored).
 - `constants`, `constants_re`, `penalty`, `ode_args`, `ode_kwargs`, `serialization`:
@@ -185,7 +213,7 @@ function compute_uq(
     for (name, v, allowed) in (
             ("vcov", vcov, (:auto, :hessian, :sandwich)),
             ("re_approx", re_approx, (:auto, :focei, :laplace)),
-            ("hessian_backend", hessian_backend, (:auto, :forwarddiff, :fd_gradient)),
+            ("hessian_backend", hessian_backend, (:auto, :forwarddiff, :ad_gradient, :fd_gradient)),
         )
         v in allowed || error("$(name) must be one of $(allowed). Got :$(v).")
     end
@@ -235,6 +263,8 @@ function compute_uq(
             error("For Wald UQ, vcov must be :hessian or :sandwich.")
         # every :wald_re Hessian except GHQuadrature's is a Laplace/FOCEI one
         src_w = get_method(res)
+        hessian_backend === :ad_gradient && (uq_family(src_w) != :wald_re || src_w isa GHQuadrature) &&
+            throw(ArgumentError("hessian_backend = :ad_gradient is the Laplace/FOCEI Hessian; $(nameof(typeof(src_w))) uses :forwarddiff (:auto)."))
         hessian_backend === :forwarddiff && uq_family(src_w) == :wald_re &&
             !(src_w isa GHQuadrature) && throw(_re_forwarddiff_error(src_w))
         # A non-finite objective means the likelihood short-circuits to a constant, which
@@ -249,7 +279,12 @@ function compute_uq(
         )
     end
 
-    if backend == :chain
+    if backend == :chain || backend == :importance
+        importance = backend == :chain ? nothing :
+            _bv_importance_sample(
+                res; n_draws = something(mcmc_draws, n_draws), rng = rng, ode_args = ode_args,
+                ode_kwargs = ode_kwargs, serialization = serialization
+            )
         return _compute_uq_chain(
             res;
             level = level_use,
@@ -257,7 +292,8 @@ function compute_uq(
             mcmc_warmup = mcmc_warmup,
             mcmc_draws = mcmc_draws,
             default_draws = n_draws,
-            rng = rng
+            rng = rng,
+            importance = importance
         )
     elseif backend == :wald
         src_method = get_method(res)
@@ -348,6 +384,6 @@ function compute_uq(
             rng = rng
         )
     else
-        error("Unsupported UQ method $(backend). Use :auto, :wald, :chain, :profile, or :mcmc_refit.")
+        error("Unsupported UQ method $(backend). Use :auto, :wald, :chain, :importance, :profile, or :mcmc_refit.")
     end
 end

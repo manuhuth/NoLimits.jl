@@ -2142,9 +2142,9 @@ version = "1.1.0"
 
 [[deps.LikelihoodProfiler]]
 deps = ["ADTypes", "ComponentArrays", "DataFrames", "Distributed", "Distributions", "LinearAlgebra", "Optimization", "PreallocationTools", "RecipesBase", "Reexport", "SciMLBase", "SimpleUnPack"]
-git-tree-sha1 = "77981e7194b9f4fedfdfca98306144491ea941d8"
+git-tree-sha1 = "dfdeba1fa2152ced2c6c82ebcb218982fc1029fc"
 uuid = "93acb638-a083-5915-8dce-d129bc6a3f59"
-version = "1.6.1"
+version = "1.6.2"
 
     [deps.LikelihoodProfiler.extensions]
     CICOBaseExt = "CICOBase"
@@ -2945,9 +2945,9 @@ version = "0.4.11"
 
 [[deps.Optimization]]
 deps = ["ADTypes", "ArrayInterface", "ConsoleProgressMonitor", "DocStringExtensions", "LinearAlgebra", "Logging", "LoggingExtras", "OptimizationBase", "Printf", "Reexport", "SciMLBase", "SparseArrays", "TerminalLoggers"]
-git-tree-sha1 = "91e05286c6460f23cde0feecf509433c0721f6ba"
+git-tree-sha1 = "a72bde690f941ab6be37b284fe0c1efc2d851d9d"
 uuid = "7f7a1694-90dd-40f0-9382-eb1efda571ba"
-version = "5.6.5"
+version = "5.9.2"
 
 [[deps.OptimizationBBO]]
 deps = ["BlackBoxOptim", "OptimizationBase", "Reexport", "SciMLBase", "SciMLLogging"]

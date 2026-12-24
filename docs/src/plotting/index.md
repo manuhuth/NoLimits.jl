@@ -149,7 +149,7 @@ p_fits
 
 ## Multistart objective-value plot
 
-When the optimization landscape is multimodal, a single fit may converge to a local rather than global optimum. `plot_multistart_waterfall` shows the scores of all successful multistart runs, sorted by rank. The score is the ranking score of [`Multistart`](@ref): the objective for most methods, the negated ELBO for VI, and the negated Laplace marginal log-likelihood at the run's estimate, plus `penalty` and `extra_objective`, for SAEM and MCEM. Lower is better for every method. A flat plateau among the top runs suggests convergence to a consistent solution, while large gaps or a smooth decline may signal identifiability issues or the presence of multiple basins of attraction.
+When the optimization landscape is multimodal, a single fit may converge to a local rather than global optimum. `plot_multistart_waterfall` shows the scores of all successful multistart runs, sorted by rank. The score is the ranking score of [`Multistart`](@ref): the objective for most methods, the negated ELBO for VI, and the negated Laplace marginal log-likelihood at the run's estimate, plus `penalty` and `extra_objective`, for SAEM, MCEM and VEM. Lower is better for every method. A flat plateau among the top runs suggests convergence to a consistent solution, while large gaps or a smooth decline may signal identifiability issues or the presence of multiple basins of attraction.
 
 ```@example plotting_overview
 ms = NoLimits.Multistart(;
@@ -261,7 +261,7 @@ p_vpc = plot_vpc(res; n_simulations=20, percentiles=[5, 50, 95])
 p_vpc
 ```
 
-`n_simulations` sets the number of simulated datasets used to build the predictive envelopes, and `percentiles` selects the envelope quantiles (here the 5th, 50th, and 95th); see the API reference for the remaining keywords. By default the observed and the simulated percentiles are computed in the same bins of the x axis; with `bandwidth` both are smoothed with a Gaussian kernel instead. Colour distinguishes observed from simulated summaries, and line style distinguishes the percentiles: the median is solid and the outer percentiles are dashed, with one legend entry per pair (`sim median`, `sim 5–95%`, and likewise for the observed lines).
+`n_simulations` sets the number of simulated datasets used to build the predictive envelopes (for MCMC and VI fits there is one dataset per posterior draw, set by `mcmc_draws`), and `percentiles` selects the envelope quantiles (here the 5th, 50th, and 95th); see the API reference for the remaining keywords. Every dataset has new random effects from the fitted distribution; a Pooled fit, whose residual error contains the between-individual spread, uses its plug-in random effects. By default the observed and the simulated percentiles are computed in the same bins of the x axis; with `bandwidth` both are smoothed with a Gaussian kernel instead. Colour distinguishes observed from simulated summaries, and line style distinguishes the percentiles: the median is solid and the outer percentiles are dashed, with one legend entry per pair (`sim median`, `sim 5–95%`, and likewise for the observed lines).
 
 ## Random-effects distribution diagnostic
 

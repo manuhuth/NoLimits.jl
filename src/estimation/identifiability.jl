@@ -550,7 +550,8 @@ function _build_no_re_objective(
         xv = Float64.(collect(x))
         try
             return Float64.(ForwardDiff.gradient(obj_only, xv))
-        catch
+        catch err
+            err isa InterruptException && rethrow()
             return _gradient_fd_from_obj(obj_only, xv)
         end
     end
@@ -574,7 +575,8 @@ function _build_no_re_objective(
             end
             S[:, i] .= try
                 ForwardDiff.gradient(f_i, xv)
-            catch
+            catch err
+                err isa InterruptException && rethrow()
                 _gradient_fd_from_obj(f_i, xv)
             end
         end

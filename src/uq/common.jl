@@ -28,7 +28,7 @@ end
 # UQ backends that remain valid for a weighted DataModel (#437). MCMC rejects
 # `likelihood_weights`, so the MCMC-based backends apply to batch `weights` only.
 const _WEIGHTED_UQ_OPTIONS = "method = :wald with vcov = :sandwich (vcov = :auto selects it), " *
-    "or, for batch `weights` only, method = :mcmc_refit (or :chain for an MCMC/VI fit)"
+    "or, for batch `weights` only, method = :mcmc_refit (or :chain for an MCMC, VI or BayesVEM fit)"
 
 # With weights the information identity fails (the score covariance scales with w^2, the
 # Hessian with w), so the inverse Hessian and the profile cutoff built on it are invalid.
@@ -51,6 +51,7 @@ end
 const _UQ_BACKEND_INTERVALS = (
     wald = (:auto, :wald, :normal),
     chain = (:auto, :equaltail, :chain),
+    importance = (:auto, :equaltail, :chain),
     mcmc_refit = (:auto, :equaltail, :chain),
     profile = (:auto, :profile),
 )
@@ -63,7 +64,7 @@ function _validate_uq_interval(backend::Symbol, interval::Symbol)
         "interval=:$(interval) is not available for the :$(backend) UQ backend. " *
             "Valid intervals for :$(backend) are $(allowed). Interval types are " *
             "backend-specific: :wald/:normal need method=:wald, :equaltail/:chain need " *
-            "method=:chain or :mcmc_refit, and :profile needs method=:profile."
+            "method=:chain, :importance or :mcmc_refit, and :profile needs method=:profile."
     )
 end
 
@@ -575,7 +576,8 @@ end
 
 # `grad`: optional analytic gradient of `obj` for the :fd_gradient backend. Needed when AD
 # through `obj` is not the total derivative, e.g. a Laplace objective whose inner modes b*
-# are re-solved in Float64 (AD at fixed b* misses the implicit db*/dθ term).
+# are re-solved in Float64 (AD at fixed b* misses the implicit db*/dθ term). `hess`: the Hessian
+# of the :ad_gradient backend, or `nothing`, and the reason for `nothing`.
 function _hessian_from_objective(
         obj::Function,
         x0::Vector{Float64};
@@ -583,17 +585,26 @@ function _hessian_from_objective(
         fd_abs_step::Real = 1.0e-4,
         fd_rel_step::Real = 1.0e-3,
         fd_max_tries::Int = 8,
-        grad = nothing
+        grad = nothing,
+        hess = nothing
     )
     backend_use = backend == :auto ? :forwarddiff : backend
-    backend_use == :forwarddiff || backend_use == :fd_gradient ||
-        error("Unsupported Hessian backend $(backend). Use :auto, :forwarddiff, or :fd_gradient.")
+    backend_use in (:forwarddiff, :fd_gradient, :ad_gradient) ||
+        error("Unsupported Hessian backend $(backend). Use :auto, :forwarddiff, :ad_gradient, or :fd_gradient.")
+
+    if backend_use == :ad_gradient
+        H, reason = hess(x0)
+        H === nothing || return H, :ad_gradient
+        @info "compute_uq: no exact Hessian of the marginal likelihood; using finite differences of its gradient." reason
+        backend_use = :fd_gradient
+    end
 
     grad_fun = grad !== nothing ? (x -> Float64.(grad(Float64.(x)))) : x -> begin
             xv = Float64.(x)
             try
                 return Float64.(ForwardDiff.gradient(obj, xv))
-        catch
+        catch err
+                err isa InterruptException && rethrow()
                 # gradient step defaults, not the coarser Hessian ones (#461)
                 return _gradient_fd_from_obj(obj, xv; max_tries = fd_max_tries)
         end
@@ -609,6 +620,7 @@ function _hessian_from_objective(
             )
             return Matrix{Float64}(0.5 .* (H .+ H')), :forwarddiff
         catch err
+            err isa InterruptException && rethrow()
             @warn "ForwardDiff Hessian failed in compute_uq; falling back to finite-difference Hessian from gradients." error = sprint(
                 showerror, err
             )
@@ -632,16 +644,21 @@ function _gradient_from_objective(
         fd_rel_step::Real = 1.0e-6,
         fd_max_tries::Int = 8
     )
-    try
-        return Float64.(ForwardDiff.gradient(obj, x0))
-    catch
-        return _gradient_fd_from_obj(
-            obj, x0;
-            abs_step = fd_abs_step,
-            rel_step = fd_rel_step,
-            max_tries = fd_max_tries
-        )
+    # A value of ±Inf has zero partials, which would pass as a gradient of zero.
+    finite(v) = isfinite(v) ? v : throw(DomainError(v))
+    g = try
+        Float64.(ForwardDiff.gradient(finite ∘ obj, x0))
+    catch err
+        err isa InterruptException && rethrow()
+        nothing
     end
+    g !== nothing && all(isfinite, g) && return g
+    return _gradient_fd_from_obj(
+        obj, x0;
+        abs_step = fd_abs_step,
+        rel_step = fd_rel_step,
+        max_tries = fd_max_tries
+    )
 end
 
 function _uq_mcmc_warmup(res::FitResult)
