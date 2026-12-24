@@ -17,14 +17,17 @@
 
 ### Changes
 
-- New method `BayesVEM`: full variational Bayes for models with random effects (#734). It
-  adds a Gaussian variational distribution of the free fixed effects on their transformed
-  scale to `VEM` and maximizes the lower bound of `log p(y)` with the priors and the
-  Jacobian of the transform. `get_params` is the fixed effects at the mean of that
-  distribution, `get_objective` the negative bound, and `sample_posterior` and
-  `compute_uq` use draws from it. The expectation over it uses fixed draws whitened to zero
-  mean and identity sample covariance. Variances of the fixed effects are typically too small
-  under this factorization. `VEM` results are unchanged.
+- New method `BayesVEM`: variational Bayes for models with random effects (#734). It fits
+  Gaussian distributions of the free fixed effects on their transformed scale `z` and of
+  the random effects of each batch given `z` by maximizing the lower bound of `log p(y)` with
+  the priors and the Jacobian of the transform. The random effects follow the parameters of
+  their distribution exactly and the other fixed effects through fitted slopes, so posterior
+  standard deviations of the fixed effects are close to those of MCMC on most models. The fit
+  starts from the empirical Bayes modes, rescales `z` to unit posterior curvature and
+  doubles its number of draws (64 to 512) while the gradient of the bound on fresh draws is
+  large. A fit that still depends on the draws is reported as not converged. `get_params` is
+  the fixed effects at the mean of `q(z)`, `get_objective` the negative bound, and
+  `sample_posterior` and `compute_uq` use draws from `q(z)`.
 - New methods `SAEMMAP` and `MCEMMAP` (#733): prior-aware SAEM and MCEM that estimate the mode
   of the marginal posterior `log p(y | θ) + log p(θ)` with the fixed-effect priors of
   `@fixedEffects`. They take the keyword arguments of `SAEM`/`MCEM` and require a prior on at
@@ -117,6 +120,15 @@
   the objective; if the fit then ends not converged, it is redone without this stop
   (`get_notes(res).joint_gain_stop`, `joint_gain_fallback`). On 88 benchmark problems the
   estimates were unchanged and the median fit time fell by 7 percent.
+- The first `VEM` fit of a model compiles faster (12 percent less time over five benchmark
+  models): its derivatives share their ForwardDiff tags, so the likelihood is compiled once
+  instead of once per closure (#734).
+- The refinement of `VEM` uses 5, 3² or 3³ quadrature nodes (or 9, 5² or 5³) instead of 21, 9² or
+  7³ for its L-BFGS stage, the curvature of its Newton finish and the check after the fit, where
+  the marginal log-likelihoods of both rules agree to 0.5. The Newton finish still uses all nodes,
+  so the estimate is the optimum of the same objective as before (#734).
+- The line search of the default optimizer of `VEM` stops after 30 step sizes instead of 1000. On
+  models with a numerical ODE solution it tried hundreds of steps close to the optimum (#734).
 - Wald `vcov = :sandwich` for `Laplace` and `FOCEI` fits computes the per-batch scores by
   automatic differentiation instead of finite differences (11 percent faster in benchmarks).
   Standard errors change by up to about 0.3 percent at the default ODE tolerances and agree
