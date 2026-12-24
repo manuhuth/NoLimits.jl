@@ -101,8 +101,20 @@ Measured on Julia 1.12 for the small ODE model above with `Laplace`:
 
 | | First fit in a fresh session | Pkgimage size |
 | --- | --- | --- |
-| Without workload | 55 s | - |
-| With workload | < 0.1 s | ~85 MB |
+| Without workload | 11 s | - |
+| With workload | < 0.5 s | 15 MB |
+
+## The workload of NoLimits itself
+
+NoLimits runs a small `Laplace` and a small `SAEM` fit while it is precompiled. This makes the
+first fit of every session faster, but needs about 5.5 GB of memory. To switch it off, for
+example on a small machine, put this in the `LocalPreferences.toml` next to the
+`Project.toml` of your environment:
+
+```toml
+[NoLimits]
+precompile_workload = false
+```
 
 ## Tips
 
