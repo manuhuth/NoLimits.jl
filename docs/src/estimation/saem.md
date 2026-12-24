@@ -268,7 +268,7 @@ When the M-step is performed numerically (i.e., no closed-form update is provide
   - Default: `(; iterations=4, g_abstol=1e-4, f_reltol=1e-6)`. The inner LBFGS is capped at 4 iterations per SAEM step; the outer SA loop provides the global convergence trajectory.
 - `mstep_sa_on_params`
   - When `true` (default), the M-step optimizes only the current iteration's samples and applies a Robbins-Monro parameter update: `θ_new = θ_old + γ*(θ̂ - θ_old)`. The ring buffer is capped to capacity 1, eliminating storage and reweighting overhead from previous snapshots. This is significantly more memory-efficient than the ring-buffer path and is the recommended mode.
-  - The SDs of normal and log-normal outcomes without a closed-form update, for example both SDs in the combined error model `Normal(f, sqrt(s^2 + (p * f)^2))`, average their variances with a step of at most 0.3, also while γ = 1. For one set of draws such an SD can be zero at the maximum, and since the derivative vanishes there on the log scale, the fit could not leave it again. This applies to fixed effects on the `:log` scale that occur nowhere else in the model.
+  - The SDs of normal and log-normal outcomes without a closed-form update, for example both SDs in the combined error model `Normal(f, sqrt(s^2 + (p * f)^2))`, average their variances with a step of at most 0.3, also while γ = 1. For one set of draws such an SD can be zero at the maximum, and since the derivative vanishes there on the log scale, the fit could not leave it again. This applies to fixed effects on the `:log` scale that the SD grows with (not to a precision) and that occur nowhere else in the model, except with `builtin_mean = :glm`.
   - When `false`, the M-step minimizes the full ring-buffer Q-function and sets `θ_new = θ̂` directly. Useful as a diagnostic or when you want the classical ring-buffer SAEM behavior.
 
 SAEM uses the SciML [Optimization.jl](https://docs.sciml.ai/Optimization/stable/) interface for numerical M-step updates.
@@ -309,7 +309,7 @@ It applies to scalar and vector fixed effects that occur only in the location of
 - for a random effect in `anneal_to_fixed` (see the scale step), with levels pinned by `constants_re`, or whose location contains a parameter with finite bounds (the limits of a `:log` or `:logit` scale do not count),
 - with an `extra_objective`, custom `suffstats`, `likelihood_weights`, `builtin_mean = :glm` or `mstep_sa_on_params = false`,
 - with an `optimizer` that is not a gradient-based method of Optim.jl,
-- when the outcome log-likelihood cannot be differentiated with respect to η.
+- when the outcome log-likelihood cannot be differentiated with respect to η, or this derivative is not finite, as for `exp(h * log(t))` with a random effect `h` at `t = 0`.
 
 ### E-step Retry Inputs
 
@@ -503,11 +503,11 @@ When `suffstats` is provided, `builtin_mean=:glm` is skipped by design to avoid 
 
 After convergence, SAEM computes empirical Bayes modal estimates of the random effects for use by downstream accessors and diagnostics, configured through the `ebe_*` keywords. When `ebe_rescue_on_high_grad=true` (default `false`), a rescue strategy governed by the `ebe_rescue_*` keywords is activated if the final EB gradient norm remains above threshold. See the [`SAEM`](@ref) API entry for the full keyword list and defaults.
 
-SAEM warns when the shrinkage of a scalar random effect at these modes is above 90 % (see [`compute_shrinkage`](@ref)), except for effects in `anneal_to_fixed`. The data then do not support this random effect, typically because its SD is estimated at about zero, and it could be dropped from the model. The estimates are not changed.
+SAEM warns when the shrinkage of a scalar random effect at these modes is above 90 % (see [`compute_shrinkage`](@ref)) and the modes are near its population mean, except for effects in `anneal_to_fixed`. The data then do not support this random effect, typically because its SD is estimated at about zero, and it could be dropped from the model. The estimates are not changed.
 
 ### Bound Inputs
 
-`lb`, `ub` are optional transformed-scale bounds for the numerical M-step over the free fixed effects. They do not apply to closed-form updates: those are clamped to each fixed effect's own declared natural-scale bounds (`lower`/`upper` in `@fixedEffects`), and scalar variance/scale targets additionally respect the `auto_var_lb`/`var_lb_value` floor. The mean of a random effect with a declared bound is the exception: the numerical M-step updates it within its bounds, and the closed-form update takes the covariance about it. A warning is emitted when a finite `lb`/`ub` entry targets such a parameter; use `builtin_stats = :none` to enforce it.
+`lb`, `ub` are optional transformed-scale bounds for the numerical M-step over the free fixed effects. They do not apply to closed-form updates: those are clamped to each fixed effect's own declared natural-scale bounds (`lower`/`upper` in `@fixedEffects`), and scalar variance/scale targets additionally respect the `auto_var_lb`/`var_lb_value` floor. The mean of a normal, log-normal or logit-normal random effect with a declared bound is the exception: the numerical M-step updates it within its bounds, and the closed-form update takes the covariance about it. A warning is emitted when a finite `lb`/`ub` entry targets such a parameter; use `builtin_stats = :none` to enforce it.
 
 ### RE Annealing Inputs
 

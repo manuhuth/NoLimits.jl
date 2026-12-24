@@ -279,7 +279,7 @@ end
         @fixedEffects begin
             μη = RealNumber(0.1)
             ση = RealNumber(0.5, scale = :log)
-            θη = RealNumber(1.2, scale = :log)
+            θη = RealNumber(1.2, scale = :log, lower = 0.01)
             μy = RealNumber(0.0)
             σy = RealNumber(0.4, scale = :log)
             θy = RealNumber(1.1, scale = :log)
@@ -313,6 +313,9 @@ end
     @test auto_cfg.re_mean_params == (; η_ln = :μη)
     @test auto_cfg.resid_var_param == (; y_ln = (; μ = :μy, σ = :σy), y_exp = :θy)
     @test fx_weighted_stats_agree(dm; re = (:η_ln, :η_exp), outcome = (:y_ln, :y_exp))   # importance-weighted draws (#591)
+    # The bound of θη needs no numeric update: the mean is the only parameter of an Exponential.
+    opts = NoLimits._mcem_saem_opts(NoLimits.MCEM(; re_mean_params = (; η_exp = :θη)))
+    @test NoLimits._saem_resolve_closed_form_config(dm, opts; label = "MCEM").re_mean_params == (; η_ln = :μη, η_exp = :θη)
 
     # Location step: only μη qualifies (θη is no location). Moving it with the draws keeps the
     # random-effects density, up to the log Jacobian of the log-normal family.
@@ -348,6 +351,35 @@ end
         )
     )
     @test res isa FitResult
+end
+
+@testset "SAEM location step is off when a derivative in a random effect is not finite" begin
+    # At t = 0 the derivative in h is 0 * -Inf. In the numeric M-step it would keep E0 at its start, or
+    # stop the fit with an error because E0 has a bound.
+    model = @Model begin
+        @covariates begin
+            t = Covariate()
+        end
+        @fixedEffects begin
+            E0 = RealNumber(5.0, lower = 0.0)
+            μ = RealNumber(1.0)
+            ω = RealNumber(0.3, scale = :log)
+            σ = RealNumber(0.5, scale = :log)
+        end
+        @randomEffects begin
+            h = RandomEffect(Normal(μ, ω); column = :ID)
+        end
+        @formulas begin
+            y ~ Normal(E0 * exp(-exp(h * log(t))), σ)
+        end
+    end
+    df = DataFrame(ID = repeat(1:6, inner = 4), t = repeat([0.0, 0.5, 1.0, 2.0], 6))
+    df.y = 10 .* exp.(-df.t .^ (1.0 .+ 0.1 .* df.ID)) .+ 0.1 .* cos.(1:24)
+    dm = DataModel(model, df; primary_id = :ID, time_col = :t)
+    res = @test_logs (:warn, r"random effects is not finite; the location step") match_mode = :any fit_model(
+        dm, NoLimits.SAEM(; maxiters = 30, t0 = 20, progress = false, louis = false); rng = Random.Xoshiro(1)
+    )
+    @test NoLimits.get_params(res; scale = :untransformed).E0 ≈ 10 rtol = 0.03
 end
 
 @testset "SAEM builtin_stats auto detects Bernoulli/Poisson outcome params when direct symbols" begin

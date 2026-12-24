@@ -2199,8 +2199,9 @@ result plugs straight into [`saem_closed_form_mstep`](@ref).
   `second = Σxx'/n` over the `n` draw contributions (`x` is η; `log η` for lognormal
   families; the ALR transform for `MvLogitNormal`). When the random effect's declared mean
   is structured, the level's own mean is subtracted from `x` first; `known_mean` is `true`
-  when that mean carries no fixed effect at all, in which case `second` is already the
-  central second moment and the closed-form variance update uses it directly.
+  when that mean has no closed-form update (for example because it carries no fixed effect, or
+  only fixed effects held by `constants` or with declared bounds). `second` is then the second moment about the
+  mean at the given `θ`, and the closed-form variance update uses it directly.
 - `outcome[col] = (family, s1, s2, ss, n)`: additive residual sufficient statistics. With
   likelihood weights `v` each observation counts with `w * v` (batch weight times
   likelihood weight), so `n` is the weighted count.

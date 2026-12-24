@@ -23,11 +23,14 @@
   effects, scalar and multivariate, for example `μ` in `Normal(μ, ω)`. Before, the mean moved only
   as fast as its draws, and with a small SD a fit could end far from the maximum. In 81 benchmark
   problems with 3 seeds each, the fits that end more than 20 units of -2 log-likelihood above the
-  best known fit fall from 18 to 3 of 243, those above 5 units from 28 to 10. A fit takes 11 %
-  longer in the median and at most twice as long. Models with only closed-form updates now also
-  run the M-step `optimizer` in these iterations. Seeded SAEM results change.
+  best known fit fall from 18 to 3 of 243, those above 5 units from 28 to 9 (together with the
+  SAEM bug fixes below). A fit takes 15 % longer in the median, and more than twice as long in 6 of
+  87 problems. Parameters that the data do not determine can end at more extreme values than
+  before. Models with only closed-form updates now also run the M-step `optimizer` in these
+  iterations. Seeded SAEM results change.
 - `SAEM` warns after the fit when the data do not support a scalar random effect (shrinkage above
-  90 %), for example because its SD is estimated at about zero. Estimates are unchanged.
+  90 %, with all modes near the population mean), for example because its SD is estimated at about
+  zero. Estimates are unchanged.
 - New method `BayesVEM`: full variational Bayes for models with random effects (#734). It
   adds a Gaussian variational distribution of the free fixed effects on their transformed
   scale to `VEM` and maximizes the lower bound of `log p(y)` with the priors and the
@@ -279,9 +282,11 @@
 - `SAEM` and `MCEM` (also `SAEMMAP` and `MCEMMAP`) gave wrong estimates, without a warning, when
   the mean of a random effect reached its declared bound. The closed-form update moved the mean to
   the bound but took the covariance about the mean of the draws, so the SD was too small, and with
-  a full covariance the other means were wrong too. A random-effect mean with a declared `lower`
-  or `upper` is now updated by the numeric M-step, and the covariance is taken about it. Fits with
-  such bounds change and can take longer, also when the bound is not reached.
+  a full covariance the other means were wrong too. The mean of a normal, log-normal or
+  logit-normal random effect with a declared `lower` or `upper` is now updated by the numeric
+  M-step, and the covariance is taken about it. Fits with such bounds change and can take longer,
+  also when the bound is not reached. They stop with an error if the M-step `optimizer` does not
+  support bounds, such as `Newton()`.
 - `Laplace` and `FOCEI` fits with `warm_starts = AcceptedWarmStarts(multistart_every = k)`
   could stop with a failed line search right after the multistart at an accepted iterate had
   replaced an empirical Bayes mode (#731). The mode with the higher log-joint can have the

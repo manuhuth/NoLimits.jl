@@ -668,6 +668,10 @@ end
     # Last entry: the parameters that occur only in outcome SDs. These average their variances.
     @test NoLimits._saem_sa_step([log(2.0), 1.0, -500.0], [log(4.0), 2.0, -900.0], [0.3, 0.3, 0.3], [1, 3]) ≈
         [log(0.7 * 2.0^2 + 0.3 * 4.0^2) / 2, 1.3, -500 + log(0.7) / 2]
+    # An SD does not grow with a precision or a rate, so these keep the step on the log scale.
+    sds, other = Set{Symbol}(), Set{Symbol}()
+    NoLimits._saem_sd_syms!(sds, other, :(√(abs2(s) + (p * f)^2 + 1 / q + r^-1) * w[k]^(1 / 2) * exp(-c * t)), Dict{Symbol, Any}(:f => :(A / V)))
+    @test sds == Set([:s, :p, :A, :w]) && issubset([:V, :q, :r, :k, :c, :t], other)
     df2 = DataFrame(ID = repeat(1:3, inner = 2), t = repeat([0.0, 1.0], 3), late = repeat([1.0, 1.0, 2.0], inner = 2), y = 0.1:0.1:0.6, z = 0.6:-0.1:0.1)
     for (dy, dz, target, kept, sds) in (
             (:(Normal(a + η, s)), :(Normal(a, s)), :s, :s, [:s]),
