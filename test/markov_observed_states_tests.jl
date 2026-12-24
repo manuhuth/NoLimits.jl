@@ -108,6 +108,23 @@ end
         pe = NoLimits._ct_hmm_probabilities_hidden_states(Qe .* s, pe0, 0.7 / s; mode = :pathsum)
         @test pe ≈ exp(transpose(Qe) * 0.7) * pe0 atol = 1.0e-10
     end
+
+    # Derivatives up to the fourth, as in the exact Laplace Hessian, at close exit rates: they
+    # lose their digits in the path sum long before the probabilities do.
+    nest(f, x, n) = n == 0 ? f(x) : ForwardDiff.derivative(y -> nest(f, y, n - 1), x)
+    d(mode, gap, n; kw...) = nest(0.0, n) do u
+        k1, k2, o = exp(u), exp(gap + u / 3), zero(u)
+        p = NoLimits._ct_hmm_probabilities_hidden_states([-k1 k1 o; o -k2 k2; o o o], [1.0, 0.0, 0.0], 0.5; mode, kw...)
+        log(p[2])
+    end
+    for gap in (2.0e-4, 1.0e-3, 1.0e-2, 0.1), n in 1:4
+        @test d(:auto, gap, n) ≈ d(:expv, gap, n) rtol = 1.0e-4
+        # explicit :pathsum gives up only for a Hessian, and only where it would be wrong
+        gap >= 1.0e-2 && @test d(:pathsum, gap, n) ≈ d(:expv, gap, n) rtol = 1.0e-3
+    end
+    @test isfinite(d(:pathsum, 2.0e-4, 3))
+    @test_throws ErrorException d(:pathsum, 2.0e-4, 4)
+    @test_throws ErrorException d(:pathsum, 2.0e-4, 3; adjoint = true)
 end
 
 @testset "CT observed MC: cyclic Q auto mode is consistent with matrix exponential" begin
