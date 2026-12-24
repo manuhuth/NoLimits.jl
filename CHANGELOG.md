@@ -297,6 +297,13 @@
   ascending, so `eigenvalue_lower`/`eigenvalue_upper` and `fix_eigenvalues` refer to the
   dimension as documented, and the start rotation is close to the identity. The matrix is
   unchanged. A start value with an eigenvalue outside its bounds is now an error.
+- `SAEM` and `MCEM` (also `SAEMMAP` and `MCEMMAP`) now respect the eigenvalue bounds of a
+  `RealLiePSDMatrix`. The closed-form covariance update ignored them, and in `SAEM` the
+  scale step and the variance floor of the annealing phase could move the matrix out of its
+  bounds even with `builtin_stats = :none`. With one eigenvalue interval per block the
+  closed-form update now clips the eigenvalues, which is the constrained maximizer; with
+  pinned eigenvalues or different bounds within a block the matrix is updated numerically.
+  Fits without eigenvalue bounds, blocks or pins are unchanged.
 
 ## v0.4.0
 

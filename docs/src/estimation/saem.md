@@ -491,7 +491,7 @@ After convergence, SAEM computes empirical Bayes modal estimates of the random e
 
 ### Bound Inputs
 
-`lb`, `ub` are optional transformed-scale bounds for the numerical M-step over the free fixed effects. They do not apply to closed-form updates: those are clamped to each fixed effect's own declared natural-scale bounds (`lower`/`upper` in `@fixedEffects`), and scalar variance/scale targets additionally respect the `auto_var_lb`/`var_lb_value` floor. A warning is emitted when a finite `lb`/`ub` entry targets such a parameter; use `builtin_stats = :none` to enforce it.
+`lb`, `ub` are optional transformed-scale bounds for the numerical M-step over the free fixed effects. They do not apply to closed-form updates: those are clamped to each fixed effect's own declared natural-scale bounds (`lower`/`upper` in `@fixedEffects`), the eigenvalues of a `RealLiePSDMatrix` are clipped to `eigenvalue_lower`/`eigenvalue_upper` (with pinned eigenvalues, or different bounds within a block, the matrix is updated numerically instead), and scalar variance/scale targets additionally respect the `auto_var_lb`/`var_lb_value` floor. A warning is emitted when a finite `lb`/`ub` entry targets such a parameter; use `builtin_stats = :none` to enforce it.
 
 ### RE Annealing Inputs
 
