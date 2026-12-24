@@ -309,6 +309,9 @@
 - Optimization 5.7 and newer are supported. `Pkg.add("NoLimits")` in a project with a newer
   Optimization selected NoLimits 0.2.0, the last version without an upper bound. LikelihoodProfiler
   needs version 1.5.4 or newer.
+- `MCMC` and `VI` warn when a sampled `RealLiePSDMatrix` has eigenvalue bounds, which they do
+  not enforce: draws and posterior means can have eigenvalues outside
+  `eigenvalue_lower`/`eigenvalue_upper`. The docs say so too. Results are unchanged.
 
 ### Documentation
 
