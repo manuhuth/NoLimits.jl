@@ -17,6 +17,29 @@
 
 ### Changes
 
+- Wald standard errors of `Laplace` and `FOCEI` fits, with `vcov = :hessian` and with
+  `vcov = :sandwich`, use the exact Hessian of the marginal likelihood instead of finite
+  differences of its gradient (#737). The same holds for `MCEM` and `SAEM` fits whose Wald
+  covariance uses the Laplace or FOCEI approximation. The new `hessian_backend = :ad_gradient`
+  is what `:auto` selects; `:fd_gradient` still selects the previous computation. `:auto` keeps
+  it for a `Distributions.Laplace` outcome and, with a message, where the exact Hessian is not
+  available, for example for random effects with a bounded support (`Gamma`, `Beta`,
+  `Exponential`). There is no step size to choose any more, and the Hessian stays accurate next
+  to a singular covariance matrix of normal random effects, where the finite differences could
+  be far off. For a model with few fixed effects in the observation model it takes the time of a
+  few gradients instead of two per parameter; the cost grows with the square of their number.
+  The first call for a model compiles longer.
+- A Wald covariance at an exactly singular Hessian: a fixed effect without any influence on the
+  likelihood used to get a finite standard error made of finite-difference noise. `compute_uq`
+  now stops with the error that names such parameters, or, with `pseudo_inverse = true`,
+  returns a very large variance for them.
+- A second-order outer optimizer of `Laplace` and `FOCEI`, for example
+  `OptimizationOptimJL.NewtonTrustRegion()`, gets the exact Hessian instead of finite
+  differences of the gradient (#737). It is built from the modes, factorizations and
+  derivatives that the gradient at the same point leaves behind. `LBFGS` stays the default.
+  `KrylovTrustRegion` gets products with that Hessian; before, its curvature held the empirical
+  Bayes modes fixed. Its default `optim_kwargs` now include `x_abstol = 1e-8`, without which it
+  does not stop after a rejected step.
 - New method `BayesVEM`: full variational Bayes for models with random effects (#734). It
   adds a Gaussian variational distribution of the free fixed effects on their transformed
   scale to `VEM` and maximizes the lower bound of `log p(y)` with the priors and the
@@ -256,6 +279,19 @@
 
 ### Bug fixes
 
+- Wald `vcov = :sandwich` with `pseudo_inverse = true` gave a small standard error for a
+  direction that the data do not determine: the scores vanish along it, so the sandwich
+  product did too. The large variance of the pseudo-inverse is kept now, as for
+  `vcov = :hessian`. A variance estimated at zero is also recognized as a boundary estimate
+  with `vcov = :sandwich`.
+- Nested ForwardDiff derivatives of the log-likelihood of a hidden Markov outcome dropped the
+  derivatives of the transition matrix and of the initial probabilities when the emissions
+  carried more nested levels than these, for example in a mixed second derivative in a fixed
+  and a random effect. Gradients were not affected.
+- Higher derivatives of a continuous-time Markov outcome with an acyclic generator lost their
+  digits when two exit rates were nearly equal (`propagation_mode = :auto`). The matrix
+  exponential now takes over earlier, the more so the higher the derivative. This also concerns
+  the gradient of a `Laplace` fit, which takes third derivatives, at rates within a few percent.
 - `Laplace` and `FOCEI` fits with `warm_starts = AcceptedWarmStarts(multistart_every = k)`
   could stop with a failed line search right after the multistart at an accepted iterate had
   replaced an empirical Bayes mode (#731). The mode with the higher log-joint can have the

@@ -49,10 +49,13 @@ uq_sandwich = compute_uq(res; method=:wald, vcov=:sandwich, n_draws=1000)
 When the Hessian is poorly conditioned - for example, because the log-likelihood surface is locally flat along certain parameter directions - the following controls can improve numerical stability:
 
 - `pseudo_inverse`: use the Moore-Penrose pseudo-inverse when direct matrix inversion is numerically unstable.
-- `hessian_backend`: choose the differentiation strategy - `:auto`, `:forwarddiff`, or `:fd_gradient` (finite differences of the gradient). `:auto` uses `:forwarddiff` for `MLE`, `MAP`, `Pooled`, `PooledMap` and `GHQuadrature` fits and `:fd_gradient` otherwise. For `Laplace` and `FOCEI` fits, and for the Laplace or FOCEI approximation of `MCEM`/`SAEM` fits, `:fd_gradient` differences the exact marginal gradient with the empirical Bayes modes re-solved at every evaluation, and `:forwarddiff` is rejected with an `ArgumentError`: automatic differentiation of that objective holds the modes fixed, so the standard errors would be wrong.
-- `fd_abs_step`: absolute step size for finite-difference computation.
-- `fd_rel_step`: relative step size for finite-difference computation.
-- `fd_max_tries`: maximum number of retry attempts for finite-difference gradient and Hessian evaluations.
+- `hessian_backend`: choose the differentiation strategy - `:auto`, `:forwarddiff`, `:ad_gradient`, or `:fd_gradient`. `:auto` uses `:forwarddiff` for `MLE`, `MAP`, `Pooled`, `PooledMap` and `GHQuadrature` fits and `:ad_gradient` otherwise.
+  - `:ad_gradient` is the exact Hessian of the Laplace or FOCEI marginal likelihood, for `Laplace` and `FOCEI` fits and for the Laplace or FOCEI approximation of `MCEM`/`SAEM` fits. It includes the dependence of the empirical Bayes modes on the parameters [vandebeek2026exact, vandebeek2026adjoint](@cite) and has no step size. `vcov=:hessian` and `vcov=:sandwich` both use it. The first call for a model takes longer than with `:fd_gradient`, because it compiles higher-order derivatives.
+  - `:fd_gradient` takes finite differences of the exact marginal gradient, with the modes re-solved at every evaluation. `:auto` uses it for a `Distributions.Laplace` outcome, whose marginal likelihood is only piecewise smooth, and, with a message, where the exact Hessian is not available: for random effects whose density has an edge or a kink (`Gamma`, `Beta`, `Exponential`, `Uniform`, truncated and `Distributions.Laplace` ones), with `use_hutchinson=true` or `use_trace_logdet_grad=false`, or when a derivative is not finite.
+  - `:forwarddiff` is rejected with an `ArgumentError` for these fits: automatic differentiation of the objective holds the modes fixed, so the standard errors would be wrong.
+- `fd_abs_step`: absolute step size of `:fd_gradient`.
+- `fd_rel_step`: relative step size of `:fd_gradient`.
+- `fd_max_tries`: maximum number of retry attempts for finite-difference gradient and Hessian evaluations. `GHQuadrature` with `vcov=:sandwich` uses these three settings for its batch scores too.
 
 ```julia
 uq_robust = compute_uq(
@@ -66,6 +69,8 @@ uq_robust = compute_uq(
     n_draws=1500,
 )
 ```
+
+A fixed effect that the data do not determine gives a singular Hessian, and `compute_uq` stops with an error that names the parameters. With `pseudo_inverse=true` it returns a covariance in which these directions have a very large variance, for `vcov=:hessian` and `vcov=:sandwich`.
 
 ### Hessian That Is Not Positive Definite
 

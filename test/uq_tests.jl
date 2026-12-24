@@ -204,6 +204,8 @@ end
     # :auto is :forwarddiff for MLE
     uq_ad = compute_uq(res; method = :wald, hessian_backend = :forwarddiff, n_draws = 30, rng = Random.Xoshiro(1))
     @test get_uq_vcov(uq_ad) == get_uq_vcov(uq)
+    # the exact Laplace/FOCEI Hessian
+    @test_throws ArgumentError compute_uq(res; method = :wald, hessian_backend = :ad_gradient)
 end
 
 @testset "UQ Wald for MAP" begin
@@ -312,9 +314,17 @@ end
     @test get_uq_source_method(uq) == :laplace
     @test get_uq_parameter_names(uq) == [:a, :ω]
     @test size(get_uq_vcov(uq)) == (2, 2)
-    @test get_uq_vcov(uq; scale = :transformed) ≈ _uq_re_exact_vcov(:hessian) rtol = 1.0e-3
+    # exact Hessian by default (#737), finite differences on request
+    @test get_uq_vcov(uq; scale = :transformed) ≈ _uq_re_exact_vcov(:hessian) rtol = 1.0e-8
+    uq_fd = compute_uq(res; method = :wald, hessian_backend = :fd_gradient, n_draws = 30)
+    @test_logs (:warn, r"were not used: the Hessian is exact") match_mode = :any compute_uq(
+        res; method = :wald, fd_abs_step = 1.0e-3, n_draws = 30
+    )
+    @test get_uq_diagnostics(uq_fd).hessian_backend == :fd_gradient
+    @test get_uq_vcov(uq_fd; scale = :transformed) ≈ _uq_re_exact_vcov(:hessian) rtol = 1.0e-3
     @test size(get_uq_draws(uq)) == (30, 2)
     d = get_uq_diagnostics(uq)
+    @test d.hessian_backend == :ad_gradient
     @test haskey(d, :hessian_reduced)
     @test haskey(d, :inactive_fixed_effects_held_constant)
     @test d.hessian_reduced
@@ -919,9 +929,21 @@ end
     @test get_uq_backend(uq) == :wald
     @test get_uq_source_method(uq) == :laplace
     @test size(get_uq_vcov(uq)) == (2, 2)
-    @test get_uq_vcov(uq; scale = :transformed) ≈ _uq_re_exact_vcov(:sandwich) rtol = 1.0e-3
+    @test get_uq_vcov(uq; scale = :transformed) ≈ _uq_re_exact_vcov(:sandwich) rtol = 1.0e-8
     d = get_uq_diagnostics(uq)
     @test d.vcov == :sandwich
+    @test d.hessian_backend == :ad_gradient
+end
+
+@testset "no exact Hessian: finite differences with the reason" begin
+    A = [2.0 0.5; 0.5 1.0]
+    hess(f) = NoLimits._hessian_from_objective(
+        x -> x' * A * x / 2, [0.3, -0.2]; backend = :ad_gradient, fd_abs_step = 1.0e-4,
+        fd_rel_step = 1.0e-3, fd_max_tries = 8, grad = x -> A * x, hess = f
+    )
+    @test hess(_ -> (A, "")) == (A, :ad_gradient)
+    H, backend = @test_logs (:info, r"finite differences") hess(_ -> (nothing, "why"))
+    @test H ≈ A && backend == :fd_gradient
 end
 
 @testset "UQ Wald for MCEM via Laplace approximation" begin
@@ -1597,6 +1619,15 @@ end
     @test all(diag(bn)[1:2] .> 1.0e7) && bn[3, 3] ≈ 0.5
     bl, negl = @test_logs (:warn, r"weakly identified") split([4.0 1.0 0.0; 1.0 3.0 0.0; 0.0 0.0 -1.0e-9], [false, false, true])
     @test negl === nothing
+    # A direction without any curvature: an error, but not next to a saddle. The scores vanish
+    # along it as well, and the sandwich keeps its large variance.
+    Hs = [1.0 1.0 0.0; 1.0 1.0 0.0; 0.0 0.0 2.0]
+    @test_throws r"Parameter\(s\) [ab] are only weakly identified" split(Hs)
+    @test_logs (:warn, r"weakly identified") split([1.0 1.0 0.0; 1.0 1.0 0.0; 0.0 0.0 -2.0])
+    bs, _ = @test_logs (:warn,) match_mode = :any split(Hs; pinv = true)
+    Vs = NoLimits._wald_sandwich(bs, Hs, Hs)
+    @test all(diag(Vs)[1:2] .> 1.0e7) && Vs[3, 3] ≈ 0.5
+    @test NoLimits._wald_sandwich(inv(Hp), B, Hp) ≈ inv(Hp) * B * inv(Hp)
     @test bl[3, 3] ≈ 1.0e9 && bl[1:2, 1:2] ≈ inv([4.0 1.0; 1.0 3.0])
 end
 

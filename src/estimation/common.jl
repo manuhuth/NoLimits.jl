@@ -1840,6 +1840,7 @@ struct _ErasedGradient
     f::Any
 end
 (g::_ErasedGradient)(G, x, p) = (g.f(G, x, p); nothing)
+(g::_ErasedGradient)(Hv, x, v, p) = (g.f(Hv, x, v, p); nothing)
 
 struct _ErasedValueGradient
     f::Any
@@ -5312,11 +5313,11 @@ _ind_wvs(dm::DataModel) = [_ind_wv(dm, i) for i in eachindex(get_individuals(dm)
 
 # A common weight factor below 1 scales the objective down; the post-fit tolerances follow
 # it (#459). Capped at 1 so large weights do not loosen the checks.
-function _weight_scale(dm::DataModel)
+_weight_scale(dm::DataModel) = min(1.0, _mean_weight(dm))
+function _mean_weight(dm::DataModel)
     _no_weights(dm) && return 1.0
     pos = [x for x in _ind_wvs(dm) if x > 0]
-    isempty(pos) && return 1.0
-    return min(1.0, sum(pos) / length(pos))
+    return isempty(pos) ? 1.0 : sum(pos) / length(pos)
 end
 
 function _warn_small_weights(dm::DataModel)

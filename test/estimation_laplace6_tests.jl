@@ -577,6 +577,39 @@ end
     end
 end
 
+# Hessian in the transformed parameters x[idx] of the marginal objective plus Σθ² (θ on the natural
+# scale): the exact one as a function of the serialization, and finite differences of the gradient.
+function _marginal_hess(dm, m, x; idx = eachindex(x), constants_re = NamedTuple())
+    hmode = m isa NoLimits.FOCEI ? NoLimits._FOCEIHess(m.interaction) : NoLimits._ExactHess()
+    _, infos, cc = NoLimits._build_re_batch_infos(dm, constants_re)
+    llc = NoLimits._with_foce(NoLimits.build_ll_cache(dm; force_saveat = true), NoLimits._foce_of(hmode))
+    inner = NoLimits._wald_tight_inner(NoLimits._resolve_inner_options(m.inner, dm))
+    inv_transform = NoLimits.get_inverse_transform(NoLimits.get_fixed(NoLimits.get_model(dm)))
+    axs = getaxes(NoLimits.get_params(dm; scale = :transformed))
+    θ(z) = (v = Vector{eltype(z)}(x); v[idx] = z; inv_transform(ComponentArray(v, axs)))
+    obj_grad(z, ebe; kw...) = NoLimits._laplace_objective_and_grad(
+        dm, infos, θ(z), cc, llc, ebe; inner, hessian = m.hessian, hmode, rng = Xoshiro(0),
+        cache_opts = NoLimits.LaplaceCacheOptions(0.0),
+        multistart = NoLimits._resolve_multistart_options(m.multistart, inner), kw...
+    )
+    function hess(serialization)
+        ebe = NoLimits._init_laplace_eval_cache(length(infos), Float64)
+        obj_grad(x[idx], ebe; serialization, keep_hess = true)
+        return NoLimits._laplace_outer_hess(
+            θu -> sum(abs2, θu), θ, x[idx], dm, infos, cc, llc, ebe; serialization, hmode
+        )[1]
+    end
+    function ref()
+        ebe = NoLimits._init_laplace_eval_cache(length(infos), Float64)
+        function grad(z)
+            g = collect(obj_grad(z, ebe; serialization = SciMLBase.EnsembleSerial())[2]) .+ 2 .* collect(θ(z))
+            return ForwardDiff.jacobian(v -> collect(θ(v)), z)' * g
+        end
+        return FiniteDifferences.jacobian(FiniteDifferences.central_fdm(5, 1), grad, x[idx])[1]
+    end
+    return hess, ref
+end
+
 # The outer derivative-free optimizers size each coordinate's first step by that
 # coordinate's own value, so a correlated Ω starting at [1 ε; ε 1] leaves the second
 # log-Cholesky diagonal (≈ -ε²/2) effectively frozen. Preconditioning gives every
@@ -611,6 +644,18 @@ end
         y = 0.05 .* exp.(0.4 .* randn(rng, 48))
     )
     dm = DataModel(model, df; primary_id = :ID, time_col = :t)
+
+    # The exact Hessian next to a singular Ω, diagonal entry d of its factor (#737): it converges as
+    # d², but terms as large as Ω⁻¹ cancel, and at d = 1e-4 the reference has lost all digits.
+    H1, H2 = map((1.0e-2, 1.0e-4)) do d
+        x = collect(NoLimits.get_params(dm; scale = :transformed))
+        x[4:5] = [0.5, log(d)]
+        hess, ref = _marginal_hess(dm, NoLimits.FOCEI(), x)
+        H = hess(SciMLBase.EnsembleSerial())
+        d == 1.0e-2 && @test H ≈ ref() rtol = 1.0e-4
+        H
+    end
+    @test H2 ≈ H1 rtol = 1.0e-4
 
     # BOBYQA is pinned, not defaulted: this test exercises a DERIVATIVE-FREE pathology - such an
     # optimizer sizes each coordinate's first step by that coordinate's own value, so a
@@ -1139,14 +1184,117 @@ end
         @test NoLimits.get_params(f1; scale = :transformed) ==
             NoLimits.get_params(f2; scale = :transformed)
         @test NoLimits.get_objective(f1) == NoLimits.get_objective(f2)
-        # second-order optimizer: the Hessian is supplied (FD of the exact gradient), so
-        # NoAD works and the optimum matches the LBFGS one
-        ref, fn = map((ctor(), ctor(optimizer = OptimizationOptimJL.Newton(), adtype = SciMLBase.NoAD(), ignore_model_bounds = true))) do m
-            fit_model(fx_re_dm(), m; serialization = SciMLBase.EnsembleSerial())
+        # second-order optimizer: the exact Hessian is supplied (no message about finite
+        # differences), so NoAD works and the optimum matches the LBFGS one
+        fitp(m) = fit_model(fx_re_dm(), m; serialization = SciMLBase.EnsembleSerial(), penalty = (; a = 5.0))
+        ref = fitp(ctor())
+        opts = (
+            OptimizationOptimJL.Newton(), OptimizationOptimJL.NewtonTrustRegion(),
+            OptimizationOptimJL.Optim.KrylovTrustRegion(),
+        )
+        fits = map(opts) do opt
+            m = ctor(optimizer = opt, adtype = SciMLBase.NoAD(), ignore_model_bounds = true)
+            logs, fn = Test.collect_test_logs(() -> fitp(m))
+            @test !any(l -> occursin("exact Hessian", string(l.message)), logs)
+            @test NoLimits.get_converged(fn)
+            @test NoLimits.get_params(fn; scale = :transformed) ≈
+                NoLimits.get_params(ref; scale = :transformed) rtol = 1.0e-6
+            fn
         end
-        @test NoLimits.get_params(fn; scale = :transformed) ≈
-            NoLimits.get_params(ref; scale = :transformed) rtol = 1.0e-6
+        # The Hessian and its products as the optimizer gets them, with the penalty, away from the
+        # point of the last gradient.
+        sol = NoLimits.get_result(last(fits)).solution
+        f, z, v = sol.cache.f, sol.u .+ [0.1, -0.2, 0.15], [1.0, 2.0, -1.0]
+        H, Hv = zeros(3, 3), zeros(3)
+        f.hess(H, z)
+        f.hv(Hv, z, v)
+        grad(z) = (G = zeros(3); f.grad(G, z); G)
+        @test H ≈ FiniteDifferences.jacobian(FiniteDifferences.central_fdm(5, 1), grad, z)[1] rtol = 1.0e-4
+        @test Hv ≈ H * v
+        # no exact Hessian without the trace gradient: a message, and finite differences instead
+        if ctor === NoLimits.Laplace
+            m = ctor(optimizer = first(opts), ignore_model_bounds = true, use_trace_logdet_grad = false)
+            fd = @test_logs (:info, r"no exact Hessian for the optimizer") match_mode = :any fitp(m)
+            @test NoLimits.get_params(fd; scale = :transformed) ≈
+                NoLimits.get_params(ref; scale = :transformed) rtol = 1.0e-6
+        end
     end
+end
+
+@testset "exact marginal Hessian from the gradient's state (#737)" begin
+    # two individuals crossed with three sites: a dense batch of several individuals
+    df_x = DataFrame(
+        ID = repeat(1:2, inner = 6), SITE = repeat([:A, :B, :C], 4),
+        t = repeat(0.0:5.0, 2), y = 1 .+ 0.3 .* sin.(1:12)
+    )
+    dm_x = DataModel(fx_mg_model(), df_x; primary_id = :ID, time_col = :t)
+    df_w = copy(fx_recov_df())
+    df_w.w = repeat([1.0, 2.5, 0.0, 0.7], inner = 2)
+    dm_w = DataModel(fx_recov_model(), df_w; primary_id = :ID, time_col = :t, weights = :w)
+    # A Gaussian next to a Student-t effect, and fixed effects in both priors and on the outcome
+    # side: the gradient's derivatives mix the three.
+    shared = @Model begin
+        @fixedEffects begin
+            μ = RealNumber(0.3)
+            τ = RealNumber(0.5, scale = :log)
+            Ω = RealLiePSDMatrix([1.0 0.0; 0.0 1.0], scale = :lie)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @randomEffects begin
+            η = RandomEffect(MvNormal([μ, 0.0], τ * Ω); column = :ID)
+            u = RandomEffect(μ + τ * TDist(5); column = :ID)
+        end
+        @formulas begin
+            y ~ Normal(η[1] + exp(η[2]) * u + μ * t, τ * exp(η[1] / 4))
+        end
+    end
+    dm_s = DataModel(shared, fx_recov_df(); primary_id = :ID, time_col = :t)
+    fixed_A = (; η = (; A = 0.1))
+    fixed_all = (; η = (; A = 0.1, B = 0.2, C = 0.3, D = 0.4))
+    for (dm, m, idx, constants_re) in (
+            (fx_mvn_dm(), NoLimits.Laplace(), 1:4, NamedTuple()),                     # block-arrow batches
+            (dm_x, NoLimits.FOCEI(), 1:2, NamedTuple()),
+            (dm_w, NoLimits.Laplace(), 1:3, NamedTuple()),                            # covariate in the prior
+            (dm_w, NoLimits.Laplace(), 2:2, NamedTuple()),                            # one free parameter
+            (dm_w, NoLimits.FOCEI(), 1:3, fixed_A),                                   # a batch without random effects
+            (dm_w, NoLimits.FOCEI(; interaction = false), 1:3, fixed_all),
+            (fx_re_dm(), NoLimits.FOCEI(; interaction = false), 1:3, NamedTuple()),   # FOCE
+            (dm_s, NoLimits.Laplace(), 1:5, NamedTuple()),
+            (dm_s, NoLimits.FOCEI(; interaction = false), 1:5, NamedTuple()),
+            (fx_npf_dm(), NoLimits.Laplace(), 1:2, NamedTuple()),                     # no Gaussian prior
+        )
+        x = collect(NoLimits.get_params(dm; scale = :transformed)) .+ 0.1
+        # equal eigenvalues and angle 0: Ω's derivative in the angle vanishes, the mixed second ones do not
+        dm === dm_s && (x[end] = 0.0)
+        hess, ref = _marginal_hess(dm, m, x; idx, constants_re)
+        H = hess(SciMLBase.EnsembleSerial())
+        @test H ≈ ref() rtol = 1.0e-5
+        @test hess(SciMLBase.EnsembleThreads()) == H
+    end
+    # next to a singular Ω, as in the preconditioning test: the Hessian converges as d²
+    H1, H2 = map((1.0e-3, 1.0e-5)) do d
+        x = [0.3, log(0.5), 0.1, log(d), 0.4]
+        _marginal_hess(dm_s, NoLimits.Laplace(), x)[1](SciMLBase.EnsembleSerial())
+    end
+    @test H2 ≈ H1 rtol = 1.0e-4
+    # An ODE solver under a third Dual level, as in FOCEI; the blocks (a, η) and σ have different
+    # numbers of inputs to the ODE. Reference: the closed form of the same model.
+    off = set_solver_config(
+        fx_ode_model(); saveat_mode = :saveat, closed_form = :off, kwargs = (; abstol = 1.0e-9, reltol = 1.0e-9)
+    )
+    H_cf, H_ode = map((fx_ode_dm(), DataModel(off, fx_ode_df(); primary_id = :ID, time_col = :t))) do dm
+        NoLimits._block_hessian([0.3, 0.1, 0.4], Matrix(1.0I, 3, 3), fill(zeros(0, 0), 3), ForwardDiff.Chunk{2}()) do y
+            ForwardDiff.derivative(zero(eltype(y))) do e
+                NoLimits.loglikelihood(dm, ComponentArray(a = y[1], σ = y[3]), fill(ComponentArray(η = y[2] + e), 2))
+            end
+        end
+    end
+    @test H_ode ≈ H_cf rtol = 1.0e-7
+    # without the derivatives it needs: `nothing`, and the callers take finite differences
+    no_trace = NoLimits.Laplace(use_trace_logdet_grad = false)
+    @test _marginal_hess(fx_re_dm(), no_trace, zeros(3))[1](SciMLBase.EnsembleSerial()) === nothing
 end
 
 # Issue #322: the optimizer's last objective evaluation need not be at `sol.u`, so the
