@@ -2699,6 +2699,13 @@ Return the individual's `saveat` grid, or `nothing` for dense saving.
 
 @inline get_tstops(ind::Individual) = ind.tstops
 
+# Default step budget of one ODE solve. A failing solve runs it out, so it is small; but the
+# solver restarts at every event and covariate knot, so long dosing records need more.
+_ode_maxiters(n_stops::Int) = 5000 + 500 * n_stops
+_ode_maxiters(ind::Individual) = _ode_maxiters(length(get_tstops(ind)) + _n_events(get_callbacks(ind)))
+_n_events(::Nothing) = 0
+_n_events(e::EventCallbacks) = length(get_all_times(e))
+
 # Per-individual random-effect grouping levels (distinct from
 # `get_re_groups(re::RandomEffects)`, which maps RE names to grouping columns).
 @inline get_re_groups(ind::Individual) = ind.re_groups

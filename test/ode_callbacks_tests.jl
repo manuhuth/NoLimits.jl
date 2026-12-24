@@ -3,6 +3,7 @@ using NoLimits
 using DataFrames
 using ComponentArrays
 using OrdinaryDiffEq
+using Distributions
 
 @testset "ODE callbacks: bolus, infusion, reset" begin
     model = @Model begin
@@ -717,4 +718,23 @@ end
         out[i] = NoLimits.loglikelihood(dm, θ, ComponentArray())
     end
     @test all(==(ref), out)
+end
+
+@testset "ODE step budget grows with the number of doses" begin
+    nd, τ, a = 500, 24.0, 0.3
+    tobs = nd * τ .+ [-23.0, -20.0, -12.0, 0.0]            # after the last dose
+    df = DataFrame(
+        ID = 1, t = vcat(τ .* (0:(nd - 1)), tobs), EVID = vcat(fill(1, nd), zeros(Int, 4)),
+        AMT = vcat(ones(nd), zeros(4)), RATE = 0.0, CMT = 1
+    )
+    x(t) = exp(-a * t) + sum(exp(-a * (t - τ * k)) for k in 0:(nd - 1))
+    df.y = vcat(fill(missing, nd), x.(tobs))
+    dm = DataModel(
+        set_solver_config(fx_ode_model(); closed_form = :off), df; primary_id = :ID, time_col = :t,
+        evid_col = :EVID, amt_col = :AMT, rate_col = :RATE, cmt_col = :CMT
+    )
+    θ = NoLimits.get_θ0_untransformed(dm.model.fixed.fixed)
+    @test θ.a == a
+    ll = NoLimits.conditional_loglikelihood(dm, 1, θ, ComponentArray(η = 0.0); cache = build_ll_cache(dm; force_saveat = true))
+    @test ll ≈ 4 * logpdf(Normal(0.0, θ.σ), 0.0) rtol = 1.0e-6
 end

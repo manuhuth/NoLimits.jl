@@ -4966,9 +4966,9 @@ end
 # `tstops` always merged (empty vector when the DE reads no dynamic covariate): a
 # conditional merge would make the return a Union of two NamedTuple types, which is the
 # shape the comment above says breaks Enzyme.
-@inline function _ll_prob_kwargs(cb, saveat_use, tstops)
-    base = saveat_use === nothing ? (dense = true, tstops = tstops) :
-        (saveat = saveat_use, save_everystep = false, dense = false, tstops = tstops)
+@inline function _ll_prob_kwargs(cb, saveat_use, tstops, maxiters)
+    base = saveat_use === nothing ? (dense = true, tstops = tstops, maxiters = maxiters) :
+        (saveat = saveat_use, save_everystep = false, dense = false, tstops = tstops, maxiters = maxiters)
     return cb === nothing ? base : merge(base, (callback = cb,))
 end
 
@@ -5047,8 +5047,8 @@ function _ll_known_time_args(dm::DataModel)
     return unique!(reduce(vcat, (q[3] for q in queries); init = Any[]))
 end
 
-function _ll_build_prob_template(f!_use, u0, tspan, p_flat, cb, saveat_use, tstops)
-    kw = _ll_prob_kwargs(cb, saveat_use, tstops)
+function _ll_build_prob_template(f!_use, u0, tspan, p_flat, cb, saveat_use, tstops, maxiters)
+    kw = _ll_prob_kwargs(cb, saveat_use, tstops, maxiters)
     return ODEProblem{true, SciMLBase.FullSpecialize}(f!_use, u0, tspan, p_flat; kw...)
 end
 
@@ -5517,7 +5517,7 @@ function _cf_hybrid_solve(
     u0N = vcat(collect(u0)[n_idx], float(tspan[1]))
     g! = _CFReducedRHS(get_de_f(get_de(model)), compiled, L_sol, cf, n_idx, n, float(tspan[2]))
     # Problem-level `tstops` (dynamic-covariate knots), so `ode_kwargs` can still override.
-    prob = ODEProblem(g!, u0N, tspan, nothing; tstops = tstops)
+    prob = ODEProblem(g!, u0N, tspan, nothing; tstops = tstops, maxiters = _ode_maxiters(length(tstops)))
     kw = saveat === nothing ? merge(solve_kwargs, (; dense = true)) :
         merge(solve_kwargs, (; saveat = saveat, save_everystep = false, dense = false))
     N_sol = _solve_with_fallback(
@@ -5785,7 +5785,7 @@ function _ll_solve_de(
             tstops = (saveat_use === nothing && cache.dense_tstops !== nothing) ?
                 cache.dense_tstops[idx] : get_tstops(ind)
             prob = _ll_build_prob_template(
-                f!_use, u0, get_tspan(ind), p_flat, cb, saveat_use, tstops
+                f!_use, u0, get_tspan(ind), p_flat, cb, saveat_use, tstops, _ode_maxiters(ind)
             )
             if cache.prob_templates !== nothing
                 cache.prob_templates[idx] = prob
@@ -5818,7 +5818,7 @@ function _ll_solve_de(
         cbk, cbj = _crossing_callbacks(sidx, c, r, fired)
         cbset = cb === nothing ? cbk : SciMLBase.CallbackSet(cbk, cb, cbj)
         prob = ODEProblem{true, SciMLBase.FullSpecialize}(
-            f!_use, u0_T, get_tspan(ind), p_flat; _ll_prob_kwargs(cbset, saveat_use, get_tstops(ind))...
+            f!_use, u0_T, get_tspan(ind), p_flat; _ll_prob_kwargs(cbset, saveat_use, get_tstops(ind), _ode_maxiters(ind))...
         )
         sol = _ll_ode_solve_baked(cache, prob, _CrossingReset((r,), [fired], (tinit,), events); eager = eager)
         SciMLBase.successful_retcode(sol) || return _ll_failed(k, sol.retcode)
@@ -5909,7 +5909,7 @@ function _ll_solve_de_crossings(
         SciMLBase.CallbackSet(cross_cbs..., cb, jump_cbs...)
     end
     prob = ODEProblem{true, SciMLBase.FullSpecialize}(
-        f!_use, u0_T, get_tspan(ind), p_flat; _ll_prob_kwargs(cbset, saveat_use, get_tstops(ind))...
+        f!_use, u0_T, get_tspan(ind), p_flat; _ll_prob_kwargs(cbset, saveat_use, get_tstops(ind), _ode_maxiters(ind))...
     )
     sol = _ll_ode_solve_baked(
         cache, prob, _CrossingReset(reset_refs, reset_fireds, reset_tinits, events);

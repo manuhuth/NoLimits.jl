@@ -174,7 +174,7 @@ function _simulate_sol_accessors(dm::DataModel, idx::Int, θ, η; tspan = nothin
     end
     f!_use = _with_infusion(get_de_f!(get_de(model)), infusion_rates)
     # Dynamic-covariate knots as problem-level tstops, as in the likelihood solve (#309).
-    prob = ODEProblem(f!_use, u0, span, compiled; tstops = get_tstops(ind))
+    prob = ODEProblem(f!_use, u0, span, compiled; tstops = get_tstops(ind), maxiters = _ode_maxiters(ind))
     solver_cfg = get_solver_config(model)
     alg = _resolve_ode_alg(solver_cfg.alg)
     sc = (stiffness_check = solver_cfg.stiffness_check, fallback_kwargs = solver_cfg.fallback_kwargs)
@@ -294,7 +294,9 @@ end
 # reshaped-array cells.
 function _set_sim_cell!(df::DataFrame, row, col, val)
     c = df[!, col]
-    val isa eltype(c) || (df[!, col] = convert(Vector{Union{eltype(c), typeof(val)}}, c))
+    # A number converts to the column type set by `_widen_sim_cols!`: replacing the column in
+    # the threaded loop would lose the draws other tasks write meanwhile.
+    val isa Union{eltype(c), Number} || (df[!, col] = convert(Vector{Union{eltype(c), typeof(val)}}, c))
     df[row, col] = val
     return nothing
 end
@@ -500,7 +502,8 @@ function _widen_sim_cols!(df::DataFrame, cols)
         T = eltype(df[!, col])
         push!(types, col => T)
         S = nonmissingtype(T)
-        S <: Real || continue
+        # array cells: one column type for draws of any type, for the same reason
+        S <: Real || (df[!, col] = convert(Vector{Any}, df[!, col]); continue)
         W = promote_type(S, Float64)
         W === S && continue
         df[!, col] = convert(Vector{T >: Missing ? Union{Missing, W} : W}, df[!, col])
@@ -512,6 +515,11 @@ end
 function _narrow_sim_cols!(df::DataFrame, types)
     for (col, T) in types
         S = nonmissingtype(T)
+        if !(S <: Real)
+            c = df[!, col]
+            df[!, col] = all(x -> x isa T, c) ? convert(Vector{T}, c) : identity.(c)
+            continue
+        end
         (S !== Union{} && S <: Integer) || continue
         eltype(df[!, col]) === T && continue
         try

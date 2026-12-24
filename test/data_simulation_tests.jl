@@ -719,3 +719,15 @@ end
     @test std(η_θ0) < 5.0
     @test std(η_fitted) > 5.0
 end
+
+@testset "simulate_data does not replace a column while tasks write to it" begin
+    # replacing a column inside the threaded loop loses the draws of the other tasks
+    df = DataFrame(n = [1, 2], m = [1, missing])
+    types = NoLimits._widen_sim_cols!(df, [:n, :m])
+    cols = (df.n, df.m)
+    NoLimits._set_sim_cell!(df, 1, :n, 7)
+    NoLimits._set_sim_cell!(df, 2, :m, 8)
+    @test df.n === cols[1] && df.m === cols[2]
+    NoLimits._narrow_sim_cols!(df, types)
+    @test df.n == [7, 2] && eltype(df.n) == Int
+end

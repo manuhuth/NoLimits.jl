@@ -263,7 +263,7 @@ end
         serialization = NoLimits.EnsembleSerial()
     )
     prob_d = cache_d.prob_templates[1]
-    @test keys(prob_d.kwargs) == (:dense, :tstops)
+    @test keys(prob_d.kwargs) == (:dense, :tstops, :maxiters)
     # dense solves also step onto the observation times (states read at saved points)
     @test prob_d.kwargs[:tstops] == [0.5, 1.0]
     @test prob_d.kwargs[:dense] === true

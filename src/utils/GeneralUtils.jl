@@ -186,7 +186,8 @@ end
         overrides::NamedTuple = NamedTuple()
     )
     # Estimation-grade default tolerances; model kwargs and ode_kwargs still take priority.
-    merged = merge((verbose = _ODE_VERBOSE_SILENT, maxiters = 5000, abstol = 1.0e-8, reltol = 1.0e-6), base, extra, overrides)
+    # The step budget is an option of the problem (`_ode_maxiters`).
+    merged = merge((verbose = _ODE_VERBOSE_SILENT, abstol = 1.0e-8, reltol = 1.0e-6), base, extra, overrides)
     return _ode_normalize_verbose(merged, merged.verbose)
 end
 
