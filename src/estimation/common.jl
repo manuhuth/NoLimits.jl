@@ -999,8 +999,8 @@ function _scale_domain(kind::Symbol)
 end
 _scale_domain(s::Logit) = ("values in ($(s.lower), $(s.upper))", x -> s.lower < x < s.upper)
 
-# Stick-breaking reads only the first k - 1 entries of each simplex, so an off-simplex
-# constant, start or simulation value was silently replaced (#533). Same tolerance as the
+# Stick-breaking rescales each simplex to sum to 1, so an off-simplex constant, start or
+# simulation value would change without a message (#533). Same tolerance as the
 # ProbabilityVector and DiscreteTransitionMatrix constructors.
 function _check_simplex_value(spec::TransformSpec, val, label::AbstractString)
     spec.kind in (:stickbreak, :stickbreakrows) || return nothing
@@ -1014,7 +1014,7 @@ function _check_simplex_value(spec::TransformSpec, val, label::AbstractString)
         abs(s - 1) <= 1.0e-6 || throw(
             ArgumentError(
                 "$(what) must sum to 1 (within 1e-6); got sum = $(s) for $(collect(r)). " *
-                    "The stick-breaking transform keeps only the first k - 1 entries and would replace the last one."
+                    "The stick-breaking transform would rescale the entries to sum to 1."
             )
         )
     end

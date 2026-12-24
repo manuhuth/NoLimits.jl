@@ -418,7 +418,7 @@ _mcmc_natural_value(p, x) = x
 _mcmc_natural_value(p::_StructuredLiePrior, z) = _liepsd_inverse_layout(z, p.layout)
 # A natural-scale start value as the sampled variable (free coordinates for structured Lie).
 _mcmc_sampling_value(p, v) = v
-_mcmc_sampling_value(::MatrixDistribution, v) = Matrix(v)   # not a view of the parameter vector: `insupport` has no method for it
+_mcmc_sampling_value(::MatrixDistribution, v::AbstractMatrix) = Matrix(v)   # not a view of the parameter vector: `insupport` has no method for it
 function _mcmc_sampling_value(p::_StructuredLiePrior, Σ)
     z = _liepsd_forward_layout(Σ, p.layout)
     # Σ is unchanged by a shift of a 2x2 rotation coefficient by π: move it into the domain.

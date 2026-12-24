@@ -763,6 +763,10 @@ end
     θ_hmm = NoLimits.get_θ0_untransformed(_SAEM_HMM2_MODEL.fixed.fixed)
     η_hmm = ComponentArray(eta_hmm = [0.1, -0.2], eta_initial = 0.3)
     @test _saem2_rows_obs_rt(dm_partial, 1, θ_hmm, η_hmm) === Float64
+    # a trial value at which the model stops with any error counts as failing, it does not stop the fit
+    cache_hmm = NoLimits.build_likelihood_cache(dm_partial)
+    @test !isempty(NoLimits._saem_trial_rows(dm_partial, 1, θ_hmm, η_hmm, cache_hmm))
+    @test isempty(NoLimits._saem_trial_rows(dm_partial, 1, θ_hmm, ComponentArray(other = 0.0), cache_hmm))
 
     elig_partial = NoLimits._saem_builtin_closed_form_eligibility(
         dm_partial,

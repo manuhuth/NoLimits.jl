@@ -1709,13 +1709,14 @@ function _saem_hmm_target_matches_update(dm::DataModel, obs::Symbol, family::Sym
     par(d, j) = [Distributions.params(e isa Tuple ? e[m] : e)[j] for m in 1:length(first(d.emission_dists)) for e in d.emission_dists]
     same(x, v) = length(x) == length(v) && isapprox(x, vec(collect(v)); rtol = 1.0e-6)
     scalar(e) = all(x -> x isa Union{Normal, Bernoulli, Poisson}, e isa Tuple ? e : (e,))
-    rng, sd0 = _default_rng(), nothing
+    rng, sd0, compared = _default_rng(), nothing, false
     for info in infos
         b = only(_laplace_sample_b0s(dm, info, θ0, const_cache, cache, rng, 1, :random))
         for i in get_inds(info)
             η = _build_eta_ind(dm, i, info, b, const_cache, θ0)
             for (r, r0) in zip(_saem_trial_rows(dm, i, θ, η, cache), _saem_trial_rows(dm, i, θ0, η, cache))
                 d, d0 = r[obs], r0[obs]
+                compared = true
                 # a joint or mixture emission has no closed form
                 all(scalar, d.emission_dists) || return false
                 same(par(d, 1) .- par(d0, 1), getproperty(θ, syms[1]) .- getproperty(θ0, syms[1])) || return false
@@ -1726,7 +1727,7 @@ function _saem_hmm_target_matches_update(dm::DataModel, obs::Symbol, family::Sym
             end
         end
     end
-    return true
+    return compared
 end
 
 # Baum–Welch transition update P_ij = Σ_t ξ_t(i, j) / Σ_t γ_{t-1}(i): eligible when the
@@ -2451,7 +2452,7 @@ function _saem_trial_rows(dm::DataModel, i::Int, θ, η, cache)
     return try
         obs_distributions(dm, i, θ, η; cache, hmm_filter = false)
     catch err
-        _is_numeric_error(err) || rethrow()
+        err isa InterruptException && rethrow()
         NamedTuple[]
     end
 end
@@ -2460,7 +2461,12 @@ end
 function _saem_near_start_rows(dm::DataModel, infos, const_cache, cache, constants::NamedTuple = NamedTuple())
     fe = get_fixed(get_model(dm))
     works(θ) = any(infos) do info
-        b = only(_laplace_sample_b0s(dm, info, θ, const_cache, cache, _default_rng(), 1, :random))
+        b = try
+            only(_laplace_sample_b0s(dm, info, θ, const_cache, cache, _default_rng(), 1, :random))
+        catch err
+            err isa InterruptException && rethrow()
+            return false
+        end
         any(i -> !isempty(_saem_trial_rows(dm, i, θ, _build_eta_ind(dm, i, info, b, const_cache, θ), cache)), get_inds(info))
     end
     return something(_saem_near_start(works, fe, constants), _apply_constants!(copy(get_θ0_untransformed(fe)), constants))

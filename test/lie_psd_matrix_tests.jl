@@ -458,6 +458,8 @@ end
         g = ForwardDiff.gradient(x -> NoLimits._structured_lie_logprior(p, x), t)
         @test all(isfinite, g)
         @test NoLimits._mcmc_sampling_value(p, NoLimits._mcmc_natural_value(p, t)) ≈ t
+        # a `RealDiagonalMatrix` with a matrix prior is stored as a vector
+        @test NoLimits._mcmc_sampling_value(InverseWishart(ν, Ψ), [1.0, 2.0, 3.0]) == [1.0, 2.0, 3.0]
 
         # Σ(z) and the restricted density are periodic in the rotation coefficient (period
         # π), so the target is restricted to one period around the start (#561): the base
