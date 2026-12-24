@@ -762,6 +762,7 @@ function _compute_uq_wald_no_re(
         ll_cache_local = ll_cache isa Vector ? ll_cache[1] : ll_cache
         B = zeros(Float64, length(active_idx), length(active_idx))
         for i in eachindex(get_individuals(dm))
+            iszero(_ind_weight(dm, i)) && continue   # as in the fit: the score may not be finite
             obj_i = function (x_active::AbstractVector)
                 θu = _θu_from_active(x_active)
                 η = try

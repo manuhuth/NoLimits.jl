@@ -134,10 +134,8 @@ function _ct_hmm_probabilities_pathsum_dag(
             λmax = max(abs(λ[j]), abs(λ[r]))
             if abs(d) <= max(eps_tol, min_gap * λmax)
                 # Explicit :pathsum drops a negligible resonance term (relative floor, so
-                # rescaling time does not change the result); :auto hands it to expv. A term
-                # that is zero only in value still has derivatives.
-                rhs_tol = explicit ? max(eps_tol, 1.0e-10 * λmax) : eps_tol
-                _ct_hmm_absmax(rhs) <= _ct_hmm_primal(rhs_tol) || return nothing
+                # rescaling time does not change the result); :auto hands it to expv.
+                _ct_hmm_negligible(rhs, λ[j], λ[r], explicit ? 1.0e-10 : 0.0, atol) || return nothing
                 C[j, r] = zero(Tprob)
             else
                 C[j, r] = rhs / d
@@ -203,6 +201,12 @@ const _CT_HMM_PATHSUM_RTOL = 1.0e-8
 @inline _ct_hmm_absmax(x::Real) = abs(x)
 @inline _ct_hmm_absmax(x::ForwardDiff.Dual) =
     max(_ct_hmm_absmax(ForwardDiff.value(x)), maximum(_ct_hmm_absmax, ForwardDiff.partials(x); init = 0.0))
+
+# Whether x is negligible next to the rates a and b, in value and, since a term that is zero only
+# in value still has derivatives, together with its partials.
+_ct_hmm_negligible(x, a, b, rtol, atol) = all((abs ∘ _ct_hmm_primal, _ct_hmm_absmax)) do f
+    f(x) <= max(atol, rtol * max(f(a), f(b)))
+end
 
 # Returns the spectral gap of Q: slowest decay rate -Re(λ) over non-zero eigenvalues
 # (|λ| overstates the decay of complex pairs, e.g. for cyclic generators).

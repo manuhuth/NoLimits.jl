@@ -1293,15 +1293,23 @@ end
     end
     @test H_ode ≈ H_cf rtol = 1.0e-7
     # a failed solve is an error, which leads to finite differences, and not a zero contribution
-    dm_off = DataModel(off, fx_ode_df(); primary_id = :ID, time_col = :t)
+    df_off = copy(fx_ode_df())
+    df_off.ID = [17, 17, 5, 5]
+    dm_off = DataModel(off, df_off; primary_id = :ID, time_col = :t)
     _, infos, cc = NoLimits._build_re_batch_infos(dm_off, NamedTuple())
     short = NoLimits.build_ll_cache(dm_off; ode_kwargs = (; maxiters = 1), force_saveat = true)
     θ_off = NoLimits.get_params(dm_off; scale = :untransformed)
     for c in (NoLimits.ExactHessianCurvature(), NoLimits.FisherInformationCurvature(true))
-        @test_throws r"ODE solve failed" NoLimits._hess_outcome_scalar(
+        @test_throws r"individual 17 .* ODE solve failed" NoLimits._hess_outcome_scalar(
             c, dm_off, first(infos), θ_off, [0.1], cc, short, [0.0], ones(1, 1), ones(1, 1)
         )
     end
+    _, infos_c, cc_c = NoLimits._build_re_batch_infos(dm_off, (; η = Dict(17 => 0.1, 5 => 0.1)))
+    @test_throws r"individual 17 .* ODE solve failed" NoLimits._hess_fixed_scalar(
+        dm_off, first(infos_c), θ_off, Float64[], cc_c, short
+    )
+    # the third-order pass of the Laplace gradient: unknown, not zero
+    @test all(isnan, NoLimits._onepass_J_x_inner(dm_off, first(infos), θ_off, [0.1], cc, short, 1:length(θ_off)))
     # without the derivatives it needs: `nothing`, and the callers take finite differences
     no_trace = NoLimits.Laplace(use_trace_logdet_grad = false)
     @test _marginal_hess(fx_re_dm(), no_trace, zeros(3))[1](SciMLBase.EnsembleSerial()) === nothing

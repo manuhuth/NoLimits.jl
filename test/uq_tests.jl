@@ -417,6 +417,23 @@ end
         @test all(isfinite, V)
         @test isapprox(V, V'; rtol = 1.0e-10, atol = 1.0e-10)
         @test size(get_uq_draws(uq)) == (40, n_coords)
+
+        # At t = 0 the data say nothing about η[2]: Ω_2_1 and Ω_2_2 are named and do not disturb
+        # Ω_1_1, whose standard error has a closed form at fixed a and σ.
+        scale === :cholesky || continue
+        df0 = _uq_psd_re_df()
+        df0.t .= 0.0
+        a, σ, ω = 0.13, 0.07, 0.134
+        θ0 = ComponentArray(a = a, σ = σ, Ω = [ω 0.0; 0.3 0.1] * [ω 0.3; 0.0 0.1])
+        res0 = NoLimits.build_fit_result(
+            DataModel(model, df0; primary_id = :ID, time_col = :t), NoLimits.Laplace(), θ0; objective = 1.0
+        )
+        @test_throws r"Ω_2_(1, Ω_2_2|2, Ω_2_1) are only weakly" compute_uq(res0; method = :wald)
+        se = sqrt.(diag(get_uq_vcov(compute_uq(res0; method = :wald, pseudo_inverse = true, n_draws = 10); scale = :transformed)))
+        S = sum(abs2, vec(mean(reshape(df0.y, 3, 12); dims = 1)) .- a)
+        v = ω^2 + σ^2 / 3
+        @test se[1] ≈ inv(sqrt((S / v^3 - 6 / v^2) * 4ω^4 + (6 / v - S / 2v^2) * 4ω^2)) rtol = 1.0e-6
+        @test all(>(1.0e5), se[2:3])
     end
 end
 
@@ -919,6 +936,12 @@ end
     ) rtol = 1.0e-9   # scores by AD, not finite differences
     d = get_uq_diagnostics(uq)
     @test d.vcov == :sandwich
+    # weight 0 removes an individual, also when its squared score overflows
+    dfw = vcat(df, DataFrame(ID = 5, t = [0.0, 1.0], y = 1.0e150))
+    dfw.w = [id == 5 ? 0.0 : 1.0 for id in dfw.ID]
+    resw = fit_model(DataModel(model, dfw; primary_id = :ID, time_col = :t, weights = :w), NoLimits.MLE())
+    @test get_uq_vcov(compute_uq(resw; method = :wald, n_draws = 30); scale = :transformed) ≈
+        get_uq_vcov(uq; scale = :transformed) rtol = 1.0e-6
 end
 
 @testset "UQ Wald sandwich for Laplace" begin

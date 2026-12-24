@@ -3781,7 +3781,8 @@ Hessian that is not positive definite.
   less accurate estimate. Part of the comparison is on natural-scale θ, so the effect depends
   on the units of the data. `0.0` is exact.
 - `nan_recovery::Symbol = :backtrack`: handling of a NaN in the outer gradient at a point
-  where the objective is finite (for example a derivative of `sqrt(x)` at `x = 0`).
+  where the objective is finite (for example a derivative of `sqrt(x)` at `x = 0`, or an ODE
+  solve that fails only with the derivatives of the gradient).
   `:backtrack` reports the point as infeasible with a zero gradient; an optimizer whose line
   search evaluates the objective only (the default) then stops there and the fit is marked as
   not converged. `:fd` replaces the gradient at that point by central differences of the
@@ -5725,6 +5726,9 @@ function __onepass_J_x_inner(dm::DataModel, batch_info::REBatchInfo, θ, b, cons
         Val(false)
     )
     Av = ForwardDiff.DiffResults.value(res)
+    # A solve that fails with these Duals has the value -Inf and no partials: the gradient is
+    # unknown (`nan_recovery`), not zero.
+    isfinite(Av[1]) || return fill(NaN, 1 + nb + _ntri(nb), n)
     B = ForwardDiff.DiffResults.jacobian(res)
     # Av[m1*a + 1 + i] = ∂²log f/∂β_a∂x_i;  B[m1*a + 1 + i, c] = ∂³log f/∂β_c∂β_a∂x_i
     J = Matrix{Float64}(undef, 1 + nb + _ntri(nb), n)

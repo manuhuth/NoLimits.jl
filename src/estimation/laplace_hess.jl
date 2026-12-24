@@ -122,9 +122,9 @@ _curvature_part(y::ForwardDiff.Dual{Tg, V, N}, first::Bool) where {Tg <: Union{_
 
 # A failed evaluation has no partials and would count as zero in the Hessian. The error leads to
 # finite differences, with this reason.
-_no_hess_value(info::REBatchInfo) = error(
-    "the outcome model of individual $(only(get_inds(info))) could not be evaluated with the " *
-        "derivatives that the Hessian needs, for example because an ODE solve failed"
+_no_hess_value(dm::DataModel, info::REBatchInfo) = error(
+    "the outcome model of individual $(_individual_id(dm, only(get_inds(info)))) could not be evaluated " *
+        "with the derivatives that the Hessian needs, for example because an ODE solve failed"
 )
 
 # Outcome terms of S for one individual (`info`: its single-individual batch), W = C C'. For the
@@ -135,7 +135,7 @@ function _hess_outcome_scalar(
     i = only(get_inds(info))
     return _curvature_scalar(b, C, λ) do bv
         ll = _loglikelihood_individual(dm, i, θ, _build_eta_ind(dm, i, info, bv, const_cache, θ), cache)
-        isfinite(ll) ? ll : _no_hess_value(info)
+        isfinite(ll) ? ll : _no_hess_value(dm, info)
     end
 end
 
@@ -149,11 +149,11 @@ function _hess_outcome_scalar(
     # FOCE takes the dispersion at the prior mean
     tctx, own = c.interaction && !_is_foce(cache) ? (nothing, nothing) : _prior_dists(dm, info, θ, cache)
     parts = _focei_dists_jacobian(dm, info, θ, b, const_cache, cache, c.interaction, tctx, own)
-    (parts === nothing || parts[2] === nothing) && _no_hess_value(info)
+    (parts === nothing || parts[2] === nothing) && _no_hess_value(dm, info)
     dists, J = parts
     vobs = _focei_obs_weights_batch(dm, info)
     g = zeros(T, length(b))
-    (length(ys) == length(dists) && _focei_add_scores!(g, dists, ys, J, vobs)) || _no_hess_value(info)
+    (length(ys) == length(dists) && _focei_add_scores!(g, dists, ys, J, vobs)) || _no_hess_value(dm, info)
     return convert(
         T, _foce_sum_logpdf(dists, ys, vobs, T) - dot(λ, g) - dot(W, _focei_data_term(J, dists, T, vobs)) / 2
     )::T
@@ -364,6 +364,12 @@ function _hess_batch(dm::DataModel, θ::ComponentArray, info::REBatchInfo, s, co
     return (; subs, B = X .+ Y, M, sums)
 end
 
+# ... and for an individual whose random effects are all fixed (`constants_re`).
+function _hess_fixed_scalar(dm::DataModel, info::REBatchInfo, θ, b, const_cache, cache)
+    ll = _laplace_logf_batch(dm, info, θ, b, const_cache, cache)
+    return isfinite(ll) ? ll : _no_hess_value(dm, info)
+end
+
 # The products N_c v and N_c'v with the slices of N, as columns.
 _slices_mul(N, v) =
     [sum(N[i, j, c] * v[j] for j in axes(N, 2)) for i in axes(N, 1), c in axes(N, 3)]
@@ -385,8 +391,7 @@ function _laplace_hess_part(dm::DataModel, θ::ComponentArray, batch::REBatchInf
     chunk = get_de(get_model(dm)) === nothing ? 8 : 4
     _add_projected_hess!(M, θ, b, o, oc, dirs, B, chunk) do θv, bv
         θs = _symmetrize_psd_params(θv, fe)
-        # all random effects fixed (`constants_re`): the log-likelihood alone
-        isempty(m) ? _laplace_logf_batch(dm, info, θs, bv, const_cache, cache) :
+        isempty(m) ? _hess_fixed_scalar(dm, info, θs, bv, const_cache, cache) :
             _hess_outcome_scalar(s.hmode, dm, info, θs, bv, const_cache, cache, λ, W, C)
     end
     all(gauss) || _add_projected_hess!(M, θ, b, r, rc, dirs, B) do θv, bv
@@ -556,6 +561,21 @@ function _laplace_state_hess(state, D, T, dm::DataModel, batch_infos, const_cach
         foreach_task((g, _) -> (Hq[g] = _gauss_prior_hess(gps[g], sums[g])), length(gps))
         foreach(h -> H[dirs.qc, dirs.qc] .-= h, Hq)
     end
+    # A parameter of the Gaussian priors that the data say nothing about: its terms cancel, and a
+    # diagonal of rounding error squared next to a row of rounding error looks like correlations.
+    # `full`: its curvature if the random effects were observed, the size of these terms.
+    full = zeros(na)
+    for bi in use, (ri, _, rep) in _levels(batch_infos[bi])
+        gauss[ri] || continue
+        p = prior(rep, ri)
+        for (a, c) in enumerate(dirs.qc)
+            full[c] += ws[bi] * (sum(abs2, view(p.dm, :, a)) + sum(abs2, view(p.dL, :, :, a)))
+        end
+    end
+    s = sqrt.(max.(abs.(diag(H)), full))
+    none = [all(abs.(H[:, c]) .<= 1.0e-12 .* s[c] .* s) for c in 1:na]
+    H[none, :] .= 0
+    H[:, none] .= 0
     return H
 end
 

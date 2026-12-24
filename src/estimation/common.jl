@@ -5319,8 +5319,8 @@ function _mean_weight(dm::DataModel, ws = _ind_wvs(dm))
     pos = [x for x in ws if x > 0]
     return isempty(pos) ? 1.0 : sum(pos) / length(pos)
 end
-# The common factor of a marginal likelihood: `likelihood_weights` above 1 are none, since they
-# leave the random-effect density unweighted.
+# Common weight factor of a marginal likelihood. `likelihood_weights` count up to 1 only: the
+# random-effect density stays unweighted, so larger ones do not scale the whole objective.
 _marginal_weight(dm::DataModel) = _mean_weight(
     dm, [_ind_weight(dm, i) * min(1.0, _ind_lik_weight(dm, i)) for i in eachindex(get_individuals(dm))]
 )
