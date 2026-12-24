@@ -173,6 +173,39 @@ const _SAEM_SEP_DM_MISSING = DataModel(
     @test Ωs[1, 2] / sqrt(Ωs[1, 1] * Ωs[2, 2]) < 0.95
     @test margll(θs) > -negll(x) - 0.5
 
+    # Held at a small Ω the draws stay near (a, b), so their mean alone moves (a, b) by less than
+    # 1 % per iteration; the location step, used while γ = 1, moves both together. The exact maximizer
+    # does not depend on Ω.
+    for (γ, reached) in ((1.0, true), (0.99, false))
+        rh = fit_model(
+            dmf,
+            NoLimits.SAEM(;
+                maxiters = 40, progress = false, louis = false, sa_schedule = :custom, sa_schedule_fn = (_, _) -> γ
+            );
+            constants = (; Ω = [1.0e-4 0.0; 0.0 1.0e-5]), rng = Random.Xoshiro(1)
+        )
+        θh = NoLimits.get_params(rh; scale = :untransformed)
+        @test isapprox([θh.a, θh.b], Z \ (sum(ys) ./ 50); atol = 0.02) == reached
+    end
+    # The smoothed statistics move like the draws.
+    _, infos, cc = NoLimits.build_re_batch_infos(dmf, NamedTuple())
+    llc = NoLimits.build_ll_cache(dmf)
+    ls = NoLimits._saem_location_init(dmf, infos, (; η = :mvnormal), NoLimits.get_names(fef), nothing, nothing, ())
+    θa = NoLimits.get_θ0_untransformed(fef)
+    θb = copy(θa)
+    θb.a += 0.7
+    θb.b -= 0.2
+    foreach((w, l) -> copyto!(w.loc0, l), ls.work, NoLimits._saem_locations(ls, dmf, θa, llc))
+    draws = [[randn(rng, 2)] for _ in infos]
+    st() = NoLimits.saem_sufficient_statistics(
+        dmf, θa, [NoLimits.RandomEffectPosteriorSample(hcat(b...), nothing, nothing, :mcmc) for b in draws]
+    )
+    s, jac = NoLimits._saem_move_draws!(
+        ls, θb, st(), dmf, infos, [copy(only(b)) for b in draws], draws, [Any[nothing] for _ in infos],
+        NoLimits._init_saem_sample_store(1, 0.0, 1, infos), llc, [:η]
+    )
+    @test s.re.η.mean ≈ st().re.η.mean && s.re.η.second ≈ st().re.η.second && jac == 0
+
     # With `a` fixed by constants the maximizer of `b` depends on Ω, so neither `b` nor Ω
     # has a closed-form update; the moment update b = mean(η[2]) converged off the MLE.
     cf_c, num_c = NoLimits.saem_closed_form_eligibility(dmf; constants = (; a = 0.0))
