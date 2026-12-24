@@ -122,7 +122,7 @@ _ad_serialization(adtype, serialization) =
 # Bare `AutoEnzyme()` gets runtime activity (and `Duplicated` where the objective captures
 # mutable caches); the conversion lives in NoLimitsEnzymeCoreExt (#432).
 function _normalize_adtype(adtype; duplicated::Bool = false)
-    adtype isa Optimization.AbstractADType || throw(
+    adtype isa SciMLBase.AbstractADType || throw(
         ArgumentError(
             "adtype must be an ADTypes backend such as Optimization.AutoForwardDiff(); got $(repr(adtype))."
         )
