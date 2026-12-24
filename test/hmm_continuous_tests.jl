@@ -674,3 +674,19 @@ end
     @test !isempty(NoLimits._ct_hmm_step_propagators(ring(r0), fill(0.5, 40), :expv, kd))
     @test ll_cached ≈ ll_steps rtol = 1.0e-11
 end
+
+@testset "Continuous-time HMM: rate gradient when a row contradicts an absorbing state" begin
+    # row 4 looks like the absorbing state 2, the later rows like state 1: the adjoint of the
+    # impossible step 2 → 1 is about 1e30 and must not disturb the other entries
+    ys = [0.0, 0.0, 0.0, 12.0, 0.0, 0.0]
+    n, Δ = length(ys), fill(1.0, length(ys))
+    Ev = [logpdf(Normal(m, 1.0), y) for m in (0.0, 12.0), y in ys]
+    Q(a) = [-a a; zero(a) zero(a)]
+    E(a) = [exp(-a) -expm1(-a); zero(a) one(a)]
+    ref(a) = log(sum(foldl((w, t) -> (E(a)' * w) .* exp.(big.(Ev[:, t])), 1:n; init = big.([1.0, 0.0]))))
+    for a in (0.1, 0.5)
+        ll, _, G, _ = NoLimits._hmm_ct_filter_values([1.0; 0.0; vec(Q(a)); Δ; vec(Ev)], n, 2, :auto, trues(n), Float64)
+        @test ll ≈ Float64(ref(big(a))) rtol = 1.0e-12
+        @test G[1, 2] - G[1, 1] ≈ Float64(ForwardDiff.derivative(ref, big(a))) rtol = 1.0e-10
+    end
+end

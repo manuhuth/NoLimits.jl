@@ -3906,7 +3906,8 @@ end
 # Exact forward–backward over the hidden states of one individual (discrete time):
 # smoothed state probabilities γ (K × n) and the summed two-slice marginals Σ_t ξ_t (K × K),
 # including the step from the pinned initial distribution into row 1. Emission densities
-# are shifted by their per-row maximum (cancels in γ and ξ), so they cannot underflow.
+# are shifted by their per-row maximum (cancels in γ and ξ); a state so far behind that it
+# underflows although a later row needs it is handled in log space (`_hmm_log_filter`).
 # Entry from the untyped per-column row stores: narrow both vectors (one concrete HMM type
 # per column, usually the very same hoisted object) behind a function barrier.
 _saem_hmm_forward_backward(dists::Vector{Any}, ys::Vector{Any}, T::Type) =
@@ -3927,6 +3928,17 @@ function _saem_hmm_forward_backward(dists::Vector, ys::Vector, ::Type{T}) where 
     b = ones(T, K, n)
     α[:, 1] .= T.(d1.initial_dist.p)
     lb = Vector{T}(undef, K)
+    u = similar(lb)
+    behind = false
+    ct = d1 isa ContinuousTimeDiscreteStatesHMM
+    inlog() = begin
+        ξl = zeros(T, K, K)
+        ll, _, γl = _hmm_log_filter(
+            d1.initial_dist.p, (t, i, j) -> Ps[t][i, j], (k, t) -> logpdf(dists[t].emission_dists[k], ys[t]),
+            .!ismissing.(ys), T, (t, i, j, w) -> (ξl[i, j] += Ps[t][i, j] * w)
+        )
+        isfinite(ll) ? (γl, ct ? nothing : ξl, true) : (nothing, nothing, false)
+    end
     for t in 1:n
         d = dists[t]
         y = ys[t]
@@ -3944,11 +3956,14 @@ function _saem_hmm_forward_backward(dists::Vector, ys::Vector, ::Type{T}) where 
             for i in 1:K
                 acc += T(P[i, j]) * α[i, t]
             end
-            α[j, t + 1] = acc * b[j, t]
+            u[j] = acc
         end
+        behind && _hmm_unreached(u) && return inlog()
+        α[:, t + 1] .= u .* view(b, :, t)
         c = sum(view(α, :, t + 1))
-        (isfinite(c) && c > zero(T)) || return (nothing, nothing, false)
+        (isfinite(c) && c > zero(T)) || return inlog()
         α[:, t + 1] ./= c
+        behind = _hmm_behind(u, view(α, :, t + 1))
     end
     β = ones(T, K)
     βn = similar(β)
@@ -3974,7 +3989,7 @@ function _saem_hmm_forward_backward(dists::Vector, ys::Vector, ::Type{T}) where 
         end
         β .= βn ./ sum(βn)
     end
-    return (γ, d1 isa ContinuousTimeDiscreteStatesHMM ? nothing : ξ, true)
+    return (γ, ct ? nothing : ξ, true)
 end
 
 # One-step transition matrix of a row for the forward–backward recursion.

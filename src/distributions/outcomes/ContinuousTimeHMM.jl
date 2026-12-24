@@ -662,6 +662,7 @@ function _hmm_ct_filter_values(x::Vector{V}, n::Int, K::Int, mode::Symbol, obser
     Ebar = zeros(V, K, n)
     mode, kmin = _ct_hmm_resolve_mode(Qp, mode)
     props = _ct_hmm_step_propagators(Qp, Δts, mode, kmin)
+    inlog = false
     @inbounds for t in 1:n
         E = get(props, Δts[t], nothing)
         if E === nothing
@@ -669,12 +670,15 @@ function _hmm_ct_filter_values(x::Vector{V}, n::Int, K::Int, mode::Symbol, obser
         else
             mul!(view(qs, :, t), transpose(E), view(vs, :, t))
         end
+        inlog = t > 1 && _hmm_unreached(view(qs, :, t)) && _hmm_behind(view(qs, :, t - 1), view(vs, :, t))
+        inlog && break
         if observed[t]
             for k in 1:K
                 lw[k] = _hmm_log(qs[k, t]) + x[eoff[t] + k]
             end
             L = _hmm_logsumexp(lw)
-            isfinite(L) || return (convert(V, -Inf), zeros(V, K), zeros(V, K, K), Ebar)
+            inlog = !isfinite(L)
+            inlog && break
             ll += L
             for k in 1:K
                 vs[k, t + 1] = lw[k] - L > -700.0 ? exp(lw[k] - L) : zero(V)
@@ -687,7 +691,17 @@ function _hmm_ct_filter_values(x::Vector{V}, n::Int, K::Int, mode::Symbol, obser
     Ebars = Dict{Float64, Matrix{V}}()
     vbar = zeros(V, K)
     ubar = Vector{V}(undef, K)
-    @inbounds for t in n:-1:1
+    if inlog
+        for Δt in unique(Δts)
+            expm[Δt], Ebars[Δt] = _matexp_pade(Qp .* Δt), zeros(V, K, K)
+        end
+        ll, vbar, Ebar = _hmm_log_filter(
+            view(x, 1:K), (t, i, j) -> expm[Δts[t]][i, j], (k, t) -> x[eoff[t] + k], observed, V,
+            (t, i, j, w) -> (Ebars[Δts[t]][i, j] += w)
+        )
+        isfinite(ll) || return (ll, vbar, zeros(V, K, K), Ebar)
+    end
+    @inbounds for t in (inlog ? 0 : n):-1:1
         if observed[t]
             c = zero(V)
             for m in 1:K
@@ -696,7 +710,7 @@ function _hmm_ct_filter_values(x::Vector{V}, n::Int, K::Int, mode::Symbol, obser
             for k in 1:K
                 lwbar = vs[k, t + 1] * (one(V) + vbar[k] - c)
                 Ebar[k, t] = lwbar
-                ubar[k] = iszero(qs[k, t]) ? zero(V) : lwbar / qs[k, t]
+                ubar[k] = iszero(_primal(qs[k, t])) ? zero(V) : lwbar / qs[k, t]
             end
         else
             ubar .= vbar
@@ -718,8 +732,11 @@ function _hmm_ct_filter_values(x::Vector{V}, n::Int, K::Int, mode::Symbol, obser
     Qbar = zeros(V, K, K)
     for (Δt, Eb) in Ebars
         At = permutedims(Qp) .* Δt
-        M = [At Eb; zeros(V, K, K) At]
-        Qbar .+= Δt .* view(_matexp_pade(M), 1:K, (K + 1):(2K))
+        # The adjoint of a step from a state that cannot be left can be huge. Unscaled it sets the
+        # norm of `M`, and with it the number of squarings, and rounding destroys the other entries.
+        c = max(1.0, maximum(x -> abs(_ct_hmm_primal(x)), Eb))
+        M = [At (Eb ./ c); zeros(V, K, K) At]
+        Qbar .+= (Δt * c) .* view(_matexp_pade(M), 1:K, (K + 1):(2K))
     end
     return (ll, vbar, Qbar, Ebar)
 end
@@ -735,10 +752,17 @@ function _hmm_ct_forward_ll(
     ll = 0.0
     mode, kmin = _ct_hmm_resolve_mode(Q, mode)
     props = _ct_hmm_step_propagators(Q, Δts, mode, kmin)
+    behind = false
+    inlog() = begin
+        E = Dict(Δt => _matexp_pade(Q .* Δt) for Δt in unique(Δts))
+        _hmm_log_filter(v0, (t, i, j) -> E[Δts[t]][i, j], (k, t) -> Ev[k, t], observed, Float64)[1]
+    end
     for t in eachindex(Δts)
         E = get(props, Δts[t], nothing)
         u = E === nothing ? _ct_hmm_probabilities_hidden_states(Q, v, Δts[t]; mode = mode, kmin = kmin) : transpose(E) * v
-        _hmm_forward_step!(v, u, lw, Ev, t, observed[t]) || return -Inf
+        behind && _hmm_unreached(u) && return inlog()
+        _hmm_forward_step!(v, u, lw, Ev, t, observed[t]) || return inlog()
+        behind = _hmm_behind(u, v)
         ll += observed[t] ? lw[1] : 0.0
     end
     return ll
