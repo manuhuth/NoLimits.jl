@@ -93,7 +93,8 @@ Result from a [`Multistart`](@ref) run. Stores all successful and failed per-sta
 results together with the index of the best successful start (lowest objective; for VI,
 whose objective is maximized, the highest; for SAEM, MCEM and VEM the highest Laplace
 marginal log-likelihood at the estimate, minus `penalty` and `extra_objective`). The `solution`
-of each run is its parameter vector, not the optimizer's solution object.
+of each run is the optimizer's final point in its own coordinates, not its solution object; read
+the estimates with [`get_params`](@ref).
 
 Use the accessor functions to retrieve individual components:
 [`get_multistart_results`](@ref), [`get_multistart_errors`](@ref),
