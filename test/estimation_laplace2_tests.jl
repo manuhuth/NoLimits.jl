@@ -214,6 +214,18 @@ end
     fT, gT = NoLimits.objective_and_gradient(NoLimits.Laplace(; use_trace_logdet_grad = false), dm, θ)
     @test f ≈ fT rtol = 1.0e-12
     @test collect(g) ≈ collect(gT) rtol = 1.0e-8
+
+    # the exact Hessian needs all of ∂H, not its trace alone (#737)
+    rng = Xoshiro(1)
+    df = DataFrame(ID = repeat(1:20; inner = 5), t = repeat([0.0, 0.5, 1.0, 2.0, 4.0], 20))
+    e = 0.3 .* randn(rng, 2, 20)
+    df.y = [2 / (1.2 * exp(e[2, i])) * exp(-0.5 * exp(e[1, i]) * t) + 0.1 * randn(rng) for (i, t) in zip(df.ID, df.t)]
+    res = fit_model(DataModel(model, df; primary_id = :ID, time_col = :t), NoLimits.Laplace())
+    uq, uq_fd = map((:auto, :fd_gradient)) do hessian_backend
+        compute_uq(res; method = :wald, hessian_backend, n_draws = 10, rng = Xoshiro(1))
+    end
+    @test get_uq_diagnostics(uq).hessian_backend == :ad_gradient
+    @test get_uq_vcov(uq; scale = :transformed) ≈ get_uq_vcov(uq_fd; scale = :transformed) rtol = 1.0e-3
 end
 
 @testset "Distributions.Laplace outcome: warning and Fisher-scaled quadrature (#468)" begin

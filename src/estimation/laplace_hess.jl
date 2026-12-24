@@ -284,7 +284,7 @@ end
 function _hess_dirs(dm::DataModel, θ::ComponentArray, D, T, foce::Bool, gauss, reps, cache)
     o, p = _theta_split_obs_re(dm, θ)
     re_syms = get_re_syms(get_random(get_model(dm)))
-    of(res) = _theta_positions(θ, unique(n for re in res for n in getproperty(re_syms, re) if hasproperty(θ, n)))
+    of(res) = _flat_positions(θ, unique(n for re in res for n in getproperty(re_syms, re) if hasproperty(θ, n)))
     names = _hess_re_names(dm)
     q = union(p, of(names))
     r = all(gauss) ? Int[] : setdiff(q, setdiff(of(names[gauss]), of(names[.!gauss])))

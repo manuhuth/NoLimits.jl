@@ -3141,9 +3141,9 @@ function _laplace_grad_batch(
                 (ysplit = (; w = xsplit.w, y = yk, ctx = _XSplitCtx(dm, batch_info, cache, xtab)))
         end
     end
-    # DE models: tr(A⁻¹ ∂H) alone, A = U'U (nb = 1: nothing to save)
-    U = hmode isa _ExactHess && nb > 1 && eltype(θ_vec) === Float64 && eltype(b) === Float64 &&
-        get_de(get_model(dm)) !== nothing ? Matrix{Float64}(chol.U) : nothing
+    # DE models: tr(A⁻¹ ∂H) alone, A = U'U (nb = 1: nothing to save); the exact Hessian needs all of ∂H
+    U = hess_sink === nothing && hmode isa _ExactHess && nb > 1 && eltype(θ_vec) === Float64 &&
+        eltype(b) === Float64 && get_de(get_model(dm)) !== nothing ? Matrix{Float64}(chol.U) : nothing
     fast = if !use_trace_logdet_grad || use_hutchinson
         nothing
     elseif U !== nothing
@@ -6023,18 +6023,8 @@ end
 # Positions in θ of the outcome-side fixed effects (`o`) and of those that enter only
 # random-effects distributions (`p`).
 function _theta_split_obs_re(dm::DataModel, θ::ComponentArray)
-    o = _theta_positions(θ, _compute_obs_fe_syms(get_model(dm)))
+    o = _flat_positions(θ, _compute_obs_fe_syms(get_model(dm)))
     return o, setdiff(1:length(θ), o)
-end
-
-# Positions in θ of the fixed effects `names`.
-function _theta_positions(θ::ComponentArray, names)
-    m = ComponentArray(zeros(length(θ)), getaxes(θ))
-    for n in names
-        v = getproperty(m, n)
-        v isa AbstractArray ? (v .= 1) : setproperty!(m, n, 1.0)
-    end
-    return findall(!iszero, collect(m))
 end
 
 # θ with the entries at `idx` replaced by `x` (element type promoted to that of `x`).
