@@ -1054,7 +1054,10 @@ performance on the held-out test set. All `kwargs` are forwarded to
   `predict(re_mode = :population)`; `:montecarlo`
   integrates over `n_mc_samples` draws from the RE prior `p(b|θ̂)`.
 - `n_mc_samples`: number of MC draws when either mode is `:conditional` or
-  `:montecarlo`.
+  `:montecarlo`. With few draws the `:montecarlo` score is too low on average, because it is the
+  logarithm of a mean over the draws. Individuals with many observations or a small residual
+  error need far more draws than the default; compare the score with that of a larger
+  `n_mc_samples`.
 - `store_results`: if `true`, each [`CVFoldResult`](@ref) stores the full
   `FitResult` from that fold.
 - `loss`: optional `(dist, y) -> scalar` function. When provided, a `:loss`

@@ -495,6 +495,14 @@ end
     @test length(re_dfs.η_id.ID) == 2 && length(re_dfs.η_site.SITE) == 2
 end
 
+# A mask of fixed levels that counts how often it is read.
+struct _CountedMask <: AbstractVector{Bool}
+    mask::BitVector
+    reads::Base.RefValue{Int}
+end
+Base.size(m::_CountedMask) = size(m.mask)
+Base.getindex(m::_CountedMask, id::Int) = (m.reads[] += 1; m.mask[id])
+
 @testset "Laplace: a fixed level shared by batches is conditioned on" begin
     # Site A is fixed through constants_re and shared by 4 subjects with free subject REs,
     # so it sits in 4 batches; site B is free (one batch). The model is linear Gaussian, so
@@ -552,6 +560,12 @@ end
             for info in infos
     )
     @test lp ≈ 6 * logpdf(Normal(0.0, 0.7), 0.0) + logpdf(Normal(0.0, 0.9), 0.0) rtol = 1.0e-12
+    # a batch of one individual reads the mask at its own levels only: site A here, no ID is fixed
+    reads = Ref(0)
+    counted = NoLimits.REConstantsCache(_CountedMask.(cc.is_const, Ref(reads)), cc.scalar_vals, cc.vector_vals, cc.owner)
+    info = infos[findfirst(info -> NoLimits.get_inds(info) == [1], infos)]
+    @test NoLimits._const_re_prior_logf(dm, info, θ, counted, NoLimits.build_ll_cache(dm)) == 0
+    @test reads[] == 1
 end
 
 @testset "Laplace fit single-thread vs multithread (if available)" begin
@@ -1071,6 +1085,9 @@ end
     cache = build_ll_cache(dm)
     curv = NoLimits.ExactHessianCurvature()
     b = collect(range(-0.2, 0.3; length = NoLimits.get_n_b(info)))
+    for s in (st, nothing)   # both effects have SD 1
+        @test NoLimits._prior_precision(dm, info, θ, b, cc, cache, s) ≈ I(length(b))
+    end
     if st !== nothing
         rs = NoLimits._ba_grad_batch(st, dm, θ, b, cc, cache, nothing, 1; hmode = curv)
         rd = NoLimits._laplace_grad_batch(dm, info, θ, b, cc, cache, nothing, 1; hmode = curv)

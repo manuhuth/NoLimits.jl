@@ -519,7 +519,14 @@ function _validate_model_symbols(
     )
     re_syms = get_re_syms(random)
     re_dist_exprs = get_re_dist_exprs(random)
+    # Model names a distribution cannot read; a same-named global would be used instead (#533).
+    # A state `I` (SIR) leaves `I` the identity matrix, unless the caller has its own global `I`.
+    states = _nl_caller_redefines(context_module, :I) ? state_names : filter(!=(:I), state_names)
+    hidden = setdiff(Set{Symbol}(vcat(re_names, prede_names, states)), re_known)
     for name in re_names
+        used = sort([s for s in getproperty(re_syms, name) if s in hidden])
+        isempty(used) ||
+            error("RandomEffect `$(name)` references $(join(string.(used), ", ")). The distribution of a random effect can use fixed effects, constant covariates, helpers and model functions, but no other random effect, pre-DE variable or DE state. To nest two random effects, center `$(name)` at zero and use their sum in @formulas or @preDifferentialEquation. To use a global with such a name, write its module too, as in `LinearAlgebra.I`.")
         bad = sort(
             [
                 s

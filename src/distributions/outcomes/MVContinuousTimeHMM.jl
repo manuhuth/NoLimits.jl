@@ -156,7 +156,7 @@ function _hmm_logpdf_and_posterior(
     ls = map(d -> _mv_emission_logpdf(d, row), dists)
     lw = map((pi, l) -> _hmm_log(pi) + l, pt, ls)
     lp = _hmm_logsumexp(lw)
-    return lp, _hmm_posterior_from_logs(lw, lp, pt)
+    return lp, _hmm_posterior_from_logs(lw, lp, pt), p_hidden, map(_primal, ls)
 end
 
 # ---------------------------------------------------------------------------

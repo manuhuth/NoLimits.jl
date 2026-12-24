@@ -197,7 +197,7 @@ function _bv_importance_sample(res::FitResult; n_draws::Int, rng::AbstractRNG, k
             g = _is_adapt(Z, lw, g)
             continue
         end
-        s.accepted || @warn "BayesVEM importance weights are not reliable for this model: k-hat = $(round(s.khat; digits = 2)) (needs < $(_IS_KHAT)), effective draws = $(floor(Int, s.ess)) of $(n_draws) (needs at least $(ceil(Int, _IS_ESS * n_draws))). The intervals and the log evidence can be wrong; use MCMC."
+        s.accepted || @warn "BayesVEM importance weights are not reliable for this model: k-hat = $(round(s.khat; digits = 2)) (needs < $(_IS_KHAT)), effective draws = $(floor(Int, s.ess)) of $(n_draws) (needs at least $(ceil(Int, _IS_ESS * n_draws))). The intervals and the log evidence can be wrong; use MCMC started at this fit: `compute_uq(res; method = :mcmc_refit, mcmc_turing_kwargs = (; n_chains = 4))`."
         w = exp.(lw .- maximum(lw))
         cw, u = cumsum(s.W), rand(rng)
         ix = [min(searchsortedfirst(cw, (i - u) / n_draws), n_draws) for i in 1:n_draws]

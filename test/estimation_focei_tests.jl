@@ -481,6 +481,10 @@ end
     # convert that to a NaN Hessian (→ -Inf marginal → optimizer backtracks), mirroring
     # the robustness of _laplace_logf_batch, rather than crashing the fit.
     model = @Model begin
+        @helpers begin
+            # below 0 only the evaluation with derivatives in θ fails, as an ODE solve can
+            guard(a) = a isa Float64 || a > 0 ? a : throw(DomainError(a))
+        end
         @fixedEffects begin
             a = RealNumber(0.5)
             c = RealNumber(0.4)
@@ -493,7 +497,7 @@ end
             η = RandomEffect(Normal(0.0, ω); column = :ID)
         end
         @formulas begin
-            y ~ Normal(a + η, sqrt(c + η))
+            y ~ Normal(guard(a) + η, sqrt(c + η))
         end
     end
     Random.seed!(11)
@@ -518,6 +522,11 @@ end
             dm, info, θu, [-1.0], const_cache, ll_cache; interaction = true
         )
     )
+    # the gradient is unknown where only the pass with derivatives fails, not 0
+    θf = copy(θu)
+    θf.a = -0.1
+    v, g = NL.objective_and_gradient(NL.FOCEI(), dm, θf)
+    @test isfinite(v) && any(isnan, g)
     # A full fit must complete (the optimizer may probe the invalid region).
     res = fit_model(
         dm, NL.FOCEI(multistart_n = 1, multistart_k = 1, optim_kwargs = (maxiters = 4,));

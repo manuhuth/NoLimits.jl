@@ -273,6 +273,7 @@ using NoLimits
 using DataFrames
 using Distributions
 using Random
+import Turing
 
 model = @Model begin
     @covariates begin

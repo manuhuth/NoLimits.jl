@@ -392,6 +392,35 @@ end
                 @test -obj(θn) ≈ vLn rtol = 1.0e-8
             end
 
+            # Where -H is not definite both paths take the same bounded step, so they end in
+            # the same mode (the growing shift of the structured path ended in worse ones).
+            newton = NewtonInner(; curvature = NoLimits.ExactHessianCurvature(), x_abstol = 1.0e-10)
+            rng = Random.Xoshiro(1)
+            ad = NoLimits._init_laplace_ad_cache(length(binfos))
+            for (bi, info) in enumerate(binfos)
+                st = NoLimits._ba_structure(dm_n, info, cc)
+                @test all(1:200) do _
+                    b0 = 0.1 .* randn(rng, NoLimits.get_n_b(info))
+                    s = NoLimits._ba_newton_solve(st, dm_n, θn, cc, llc, nothing, b0, newton)
+                    d = NoLimits._newton_inner_solve(dm_n, info, θn, cc, llc, ad, bi, b0, newton)
+                    isapprox(s.u, d.u; atol = 1.0e-6)
+                end
+            end
+            # With more than `max_dim` effects in the batch the step is the diagonal shift, which
+            # needs no eigenvalues of the whole batch.
+            st = NoLimits._ba_structure(dm_n, binfos[1], cc)
+            b0 = fill(0.05, NoLimits.get_n_b(binfos[1]))
+            ctxs = NoLimits._ba_theta_ctxs(st, newton.curvature, dm_n, θn, cc, llc, nothing, b0)
+            _, g, Hs = NoLimits._ba_grad_hess(st, newton.curvature, dm_n, θn, b0, cc, llc, nothing, ctxs)
+            @test NoLimits._ba_factor(st, Hs) === nothing
+            Δ = NoLimits._ba_solve(st, NoLimits._ba_factor_jittered(st, Hs), g)
+            unit(x) = x ./ maximum(abs, x)
+            step(max_dim) = NoLimits._ba_newton_solve(
+                st, dm_n, θn, cc, llc, nothing, b0, NewtonInner(; max_dim, maxiters = 1)
+            ).u .- b0
+            @test unit(step(length(b0) - 1)) ≈ unit(Δ)
+            @test !isapprox(unit(step(length(b0))), unit(Δ); rtol = 1.0e-3)
+
             # FOCEI: its curvature is positive definite at the saddle. With the site effects
             # held at 0, η = 0 stays exactly stationary, the warm solve returns at its start
             # and gets the exact-Hessian check; it gave a finite wrong value. Laplace alike.
@@ -453,6 +482,10 @@ end
             @test NoLimits._keep_better_modes!(bs, trk, lfs, lc -> 1.0e-3)
             @test bs == [[-1.2], [0.1], [0.3], Float64[]]
             @test !NoLimits._keep_better_modes!(bs, trk, lfs, lc -> 1.0e-3)
+            # objective not finite with the cold modes: every tracked one with a finite log f
+            bs = [[0.4], [0.1], [0.3], Float64[]]
+            @test NoLimits._keep_better_modes!(bs, trk, (bi, b) -> b[1] > 0.3 ? -Inf : lfs(bi, b), Returns(-Inf))
+            @test bs == [[-1.2], [0.2], [0.3], Float64[]]
             # Laplace (#639): a lower restart with a mode that splits is dropped as well
             @test rounds([5.0, 4.0, 3.0], [true, true, false], r -> r.sol != 3) ==
                 (2, 30, [:restart, :restart, :restore])
@@ -474,6 +507,19 @@ end
                 else
                     @test !(@test_logs chk())
                 end
+            end
+            # GHQuadrature spreads its nodes by that curvature. μ = 0 is stationary by symmetry,
+            # and the fit stopped there with `converged = true`.
+            for (μ, c, singular) in ((1.0, 0.005, false), (0.0, (1 - 5.0e-5) * 0.3^2 / (2 * 5.0), true))
+                θs = ComponentArray(μ = μ, c = c, ωs = 0.4, σ = 0.3)
+                fit() = fit_model(
+                    dm_n, NoLimits.GHQuadrature(level = 3); constants = (; c, ωs = 0.4, σ = 0.3),
+                    constants_re = cre, theta_0_untransformed = θs
+                )
+                r = singular ? (@test_logs (:warn, r"\(ID: 3\).*no `level` is accurate") match_mode = :any fit()) : fit()
+                @test NoLimits.get_converged(r) == !singular
+                θ1 = 2 .* θs
+                @test (NoLimits._ghq_next_start(r, θ1) === θ1) == singular
             end
         end
 

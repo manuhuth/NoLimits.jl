@@ -65,7 +65,8 @@ function _mcmc_gradient!(m, dm, θv, axθ, ηv, axs, serialization)
             return NoLimits._ind_weighted(dm, i, ll)
         end
         res = ForwardDiff.DiffResults.GradientResult(x)
-        ForwardDiff.gradient!(res, f, x)
+        # one pass, and so one ODE solve, up to 16 derivatives (ForwardDiff's default ends at 12)
+        ForwardDiff.gradient!(res, f, x, ForwardDiff.GradientConfig(f, x, NoLimits._hess_chunk(length(x), 16)))
         lls[i] = ForwardDiff.DiffResults.value(res)
         gs[i] = ForwardDiff.DiffResults.gradient(res)
         return nothing

@@ -124,12 +124,27 @@ The call `fit_model(dm, NoLimits.MCMC(...); ...)` accepts the following keyword 
 - **`ode_args`, `ode_kwargs`** - Forwarded to ODE solvers used during likelihood evaluation.
 - **`serialization`** - Controls whether likelihood evaluation proceeds via `EnsembleSerial()` or `EnsembleThreads()`.
 - **`rng`** - Random number generator used for sampling.
-- **`theta_0_untransformed`** - When provided (and `turing_kwargs` does not already include `initial_params`), this value initializes the free fixed effects. Each value must lie in the support of its prior; otherwise an `ArgumentError` is raised. Samplers that work in the unconstrained space (NUTS, HMC, HMCDA) also reject a value exactly on a bound of the support, for example an estimate that ended on that bound; `MH()` accepts it.
+- **`theta_0_untransformed`** - When provided (and `turing_kwargs` does not already include `initial_params`), this value initializes the free fixed effects. Otherwise they start at random values, not at the initial values of the model (see [Start Values and Convergence](#Start-Values-and-Convergence)). Each value must lie in the support of its prior; otherwise an `ArgumentError` is raised. Samplers that work in the unconstrained space (NUTS, HMC, HMCDA) also reject a value exactly on a bound of the support, for example an estimate that ended on that bound; `MH()` accepts it.
 - **`store_data_model`** - If `true`, stores the `DataModel` inside the `FitResult` for use by downstream accessor functions.
 
 Not supported:
 
 - **`penalty`** - Raises an error. Use `MAP` for penalized inference.
+
+## Start Values and Convergence
+
+By default one chain runs, and it starts at random values: for gradient-based samplers such as `NUTS`, Turing draws every fixed and random effect uniformly from (-2, 2) on the unconstrained scale. In nonlinear models such a start can be far from the posterior, and the chain can stay there. NoLimits does not check this: `get_converged(res)` is `missing`. Start at a fit, run several chains and compare them:
+
+```julia
+fit = fit_model(dm, NoLimits.Laplace())
+res = fit_model(
+    dm, NoLimits.MCMC(; turing_kwargs=(n_samples=1000, n_adapt=500, n_chains=4));
+    theta_0_untransformed=get_params(fit; scale=:untransformed),
+)
+
+using MCMCChains   # add it once with Pkg.add("MCMCChains")
+summarystats(get_chain(res))   # the `rhat` values should be close to 1
+```
 
 ## Pattern: Fix Known Random-Effect Levels (`constants_re`)
 

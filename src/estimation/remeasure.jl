@@ -893,6 +893,8 @@ function build_centered_re_measure(
     cS = cholesky(Symmetric(Σ); check = false)
     issuccess(cS) || return nothing
     S = LowerTriangular(Matrix(cS.L))
+    # LAPACK reports success for a matrix with NaN, and `_shorten_to_prior!` would never end.
+    all(isfinite, S) || return nothing
     log_det_S = -sum(log, diag(L))  # |det S| = 1/sqrt(det(-H)) either way
     re_prior_logf = _CenteredPriorLogf(dm, batch_info, θ_prior, ll_cache)
     if bounded

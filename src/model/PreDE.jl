@@ -161,7 +161,7 @@ are available inside `@DifferentialEquation` and `@initialDE`.
 
 Mutating operations trigger a warning since they may break some reverse-mode AD backends.
 """
-macro preDifferentialEquation(block)
+macro preDifferentialEquation(block, declared = ())
     RuntimeGeneratedFunctions.init(__module__)
     names, exprs, lines = _parse_prede(block)
     call_syms = Set{Symbol}()
@@ -201,9 +201,11 @@ macro preDifferentialEquation(block)
     # objective evaluation (#309). Pre-DE variables assigned in this same block resolve
     # from the generated assignments below, so they keep the fall-through.
     # Last resort: a caller-module or NoLimits global, e.g. `abs2` in `sum(abs2, x)` (#427).
-    _unknown_sym = sym -> sym in names ? :() : _macro_global_fallback(
-            __module__, sym, :(error($("Unknown symbol $(sym) in preDifferentialEquation.")))
-        )
+    _unknown_sym = function (sym)
+        sym in names && return :()
+        err = :(error($("Unknown symbol $(sym) in preDifferentialEquation.")))
+        return sym in declared ? err : _macro_global_fallback(__module__, sym, err)
+    end
     binds_vars = [
         if sym in prop_syms
                 quote

@@ -279,7 +279,7 @@ function _simulate_obs_rows!(
                     on_missing(col, i, row)
                     continue
                 end
-                val = rand(rng, dist)
+                val = _rand_outcome(rng, dist)
             end
             if val isa Number && (isnan(val) || isinf(val))
                 _warn_bad_value(dm, row, col, dist, val)
@@ -290,6 +290,17 @@ function _simulate_obs_rows!(
         end
     end
     return nothing
+end
+
+# A user-written distribution without a `rand` method ends in an error about `iterate`.
+function _rand_outcome(rng, dist)
+    return try
+        rand(rng, dist)
+    catch e
+        e isa MethodError && e.f === iterate && e.args[1] === dist || rethrow()
+        D = nameof(typeof(dist))
+        throw(ArgumentError("The outcome distribution $(D) cannot be simulated: it has no method for random draws. Define `Base.rand(rng::Random.AbstractRNG, d::$(D))`."))
+    end
 end
 
 # Missing components of a partially observed vector cell stay missing (#575). The
@@ -519,8 +530,8 @@ function _widen_sim_cols!(df::DataFrame, cols)
         T = eltype(df[!, col])
         push!(types, col => T)
         S = nonmissingtype(T)
-        # array cells: one column type for draws of any type, for the same reason
-        S <: Real || (df[!, col] = convert(Vector{Any}, df[!, col]); continue)
+        # array cells, or all missing (draws of unknown type): one column type for draws of any type, for the same reason
+        (S <: Real && S !== Union{}) || (df[!, col] = convert(Vector{Any}, df[!, col]); continue)
         W = promote_type(S, Float64)
         W === S && continue
         df[!, col] = convert(Vector{T >: Missing ? Union{Missing, W} : W}, df[!, col])
@@ -532,12 +543,17 @@ end
 function _narrow_sim_cols!(df::DataFrame, types)
     for (col, T) in types
         S = nonmissingtype(T)
+        if S === Union{}
+            c = identity.(df[!, col])
+            df[!, col] = nonmissingtype(eltype(c)) <: Real ? convert(Vector{Union{Missing, Float64}}, c) : c
+            continue
+        end
         if !(S <: Real)
             c = df[!, col]
             df[!, col] = all(x -> x isa T, c) ? convert(Vector{T}, c) : identity.(c)
             continue
         end
-        (S !== Union{} && S <: Integer) || continue
+        S <: Integer || continue
         eltype(df[!, col]) === T && continue
         try
             df[!, col] = convert(Vector{T}, df[!, col])

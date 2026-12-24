@@ -348,25 +348,25 @@ function stickbreak_forward(p::AbstractVector{<:Real})
     k = length(p)
     k >= 2 || error("stickbreak_forward requires at least 2 elements.")
     T = promote_type(eltype(p), Float64)
-    # `remaining` tracks 1 - Σ_{j<i} p_j, updated by subtracting each pᵢ in the loop.
+    # `remaining` is 1 - Σ_{j<i} p_j as the sum of the entries from i on: differences of
+    # rounded numbers can be too small or negative when the last entries are nearly 0.
     # A simple mutating loop suffices here: the forward transform runs at parameter
     # setup and is not differentiated by the optimizer, so it need not be non-mutating.
     t = Vector{T}(undef, k - 1)
-    remaining = one(T)
-    for i in 1:(k - 1)
+    remaining = T(p[k])
+    for i in (k - 1):-1:1
         pi = T(p[i])
+        remaining += pi
         # An exhausted stick (remaining == 0 at a simplex vertex / absorbing row) makes
         # pi / remaining a 0/0 NaN. Say what is wrong instead: `_forward_or_argerror`
         # turns a DomainError into the declaration-level message (#336, same policy as #249).
         remaining > 0 || throw(
             DomainError(
                 p,
-                "stickbreak_forward: the probability vector is on the boundary of the simplex (all remaining mass is consumed at index $(i)). The :stickbreak transform is defined on the open interior only; move every entry strictly between 0 and 1."
+                "stickbreak_forward: the probability vector is on the boundary of the simplex (no mass is left from index $(i) on). The :stickbreak transform is defined on the open interior only; move every entry strictly between 0 and 1."
             )
         )
-        νi = pi / remaining
-        t[i] = logit_forward(νi)
-        remaining -= pi
+        t[i] = logit_forward(pi / remaining)
     end
     return t
 end

@@ -731,16 +731,26 @@ end
     @test res isa FitResult
     # SaemixMH (default sampler), both variants; the scaled one fits a private weighted
     # copy of the DataModel and reports the user's.
-    fast = (maxiters = 6, t0 = 2, kappa = 0.6, mcmc_steps = 1, progress = false)
+    fast = (maxiters = 6, sa_burnin_iters = 1, t0 = 2, kappa = 0.6, mcmc_steps = 1, progress = false)
     for variant in (:incremental, :scaled)
         r = fit_model(
-            dm, NoLimits.MiniBatch(NoLimits.SAEM(; louis_draws = 50, fast...); schedule = 2, em_variant = variant);
+            dm, NoLimits.MiniBatch(NoLimits.SAEM(; louis_draws = 50, store_diagnostics = true, fast...); schedule = 2, em_variant = variant);
             rng = MersenneTwister(1)
         )
+        # the incremental M-step uses all batches, so each needs a draw before the first one
+        drawn = length.(NoLimits.get_notes(r).diagnostics.batches)
+        @test drawn == [variant === :incremental ? 4 : 2; fill(2, 5)]
         @test isfinite(NoLimits.get_objective(r))
         @test NoLimits.get_data_model(r) === dm
         @test NoLimits.get_method(r).saem.update_schedule == 2
     end
+    # `louis = false` leaves out the check at the estimate, without which no mini-batch fit counts as converged
+    r = fit_model(dm, NoLimits.MiniBatch(NoLimits.SAEM(; louis = false, fast...); schedule = 2); rng = MersenneTwister(1))
+    @test !NoLimits.get_converged(r) && isempty(NoLimits.get_notes(r).score_checks)
+    @test any(contains("`louis = false`"), NoLimits.get_notes(r).not_converged)
+    # a draw that is impossible at the new parameters gives no statistics, a bug still stops the fit
+    @test NoLimits._saem_try_stats(() -> throw(DomainError(-1.0))) == (NamedTuple(), false)
+    @test_throws ErrorException NoLimits._saem_try_stats(() -> error("bug"))
     # full batch reproduces the unwrapped fit for both variants
     mk(m) = fit_model(dm, m; serialization = EnsembleSerial(), rng = MersenneTwister(3))
     r0 = mk(NoLimits.SAEM(; louis_draws = 50, fast...))

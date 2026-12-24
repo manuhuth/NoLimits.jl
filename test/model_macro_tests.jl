@@ -367,6 +367,65 @@ end
         end
     end
 
+    # Another random effect or a pre-DE variable in a distribution is rejected, also when the
+    # calling module has a global of that name, which was used without a message.
+    mod_g = Core.eval(Main, :(module $(gensym(:NLHiddenNames)) end))
+    Core.eval(mod_g, :(using NoLimits, Distributions; site_g = 3.0; cl_g = 3.0))
+    for loc in (:site_g, :cl_g)
+        @test_throws "RandomEffect `η` references $(loc)" Core.eval(
+            mod_g, quote
+                @Model begin
+                    @fixedEffects begin
+                        a = RealNumber(0.5)
+                        σ = RealNumber(0.5)
+                    end
+                    @covariates begin
+                        t = Covariate()
+                    end
+                    @randomEffects begin
+                        η = RandomEffect(Normal($loc, 1.0); column = :ID)
+                        site_g = RandomEffect(Normal(0.0, 1.0); column = :SITE)
+                    end
+                    @preDifferentialEquation begin
+                        cl_g = a
+                    end
+                    @formulas begin
+                        y ~ Normal(site_g + η * cl_g, σ)
+                    end
+                end
+            end
+        )
+    end
+    # A state `I` leaves `I` the identity matrix, unless the calling module has its own `I`.
+    sir = quote
+        @Model begin
+            @fixedEffects begin
+                ω = RealNumber(0.5, scale = :log)
+            end
+            @covariates begin
+                t = Covariate()
+            end
+            @randomEffects begin
+                η = RandomEffect(MvNormal(zeros(2), ω^2 * I); column = :ID)
+            end
+            @DifferentialEquation begin
+                D(I) ~ -exp(η[1]) * I
+            end
+            @initialDE begin
+                I = 1.0
+            end
+            @formulas begin
+                y ~ Normal(I(t) + η[2], 1.0)
+            end
+        end
+    end
+    m = Core.eval(mod_g, sir)
+    dists = create_random_effect_distribution(m.random.random)
+    θ = get_θ0_untransformed(m.fixed.fixed)
+    @test var(dists(θ, (;), get_model_funs(m), get_helper_funs(m)).η) ≈ [0.25, 0.25]
+    Core.eval(mod_g, :(I = 0.01))
+    @test_throws "RandomEffect `η` references I" Core.eval(mod_g, sir)
+
     # A misspelled random-effect distribution used to fail only at fit time (#312).
     @test_throws "calls undefined function(s) Normall" @Model begin
         @fixedEffects begin
@@ -831,6 +890,48 @@ end
     end
 end
 
+@testset "Model macro warns about parameters that move a switch" begin
+    # not t3, k, the data column TI and the scale λ, whose guards switch at T1 and 0
+    @test_logs (:warn, r"uses T1, t2, t4, t5 in comparisons") @Model begin
+        @helpers begin
+            step(t, a) = pos(t - a)
+            pos(x) = x > 0 ? 1.0 : 0.0
+            gate(t, d) = t < d ? 1 / d : 0.0
+            weib(z, k) = z > 0 ? k * z^(k - 1) : 0.0
+        end
+        @fixedEffects begin
+            lt1 = RealNumber(0.3)
+            t2 = RealNumber(3.0)
+            t3 = RealNumber(4.0)
+            t4 = RealNumber(6.0)
+            t5 = RealNumber(8.0)
+            k = RealNumber(0.2)
+            λ = RealNumber(2.0)
+        end
+        @covariates begin
+            t = Covariate()
+            c = ConstantCovariateVector([:TI])
+        end
+        @randomEffects begin
+            η = RandomEffect(Normal(0.0, 1.0); column = :ID)
+        end
+        @preDifferentialEquation begin
+            T1 = exp(lt1 + η)
+            TI = c.TI
+        end
+        @DifferentialEquation begin
+            on(t) = ifelse((t - T1) / λ > 0, 1.0, 0.0) * step(t, t2) + (0 < t / t5 < 1 ? k : 0.0)
+            D(x) ~ on(t) + max(t - t3, 0.0) - gate(t, t4) * x + weib(k * t / λ, k) / λ + (t < TI ? k : 0.0)
+        end
+        @initialDE begin
+            x = 0.0
+        end
+        @formulas begin
+            y ~ Normal(x(t), 1.0)
+        end
+    end
+end
+
 @testset "Model runtime checks" begin
     model = @Model begin
         @fixedEffects begin
@@ -976,6 +1077,8 @@ end
     )
 
     @test ok === true
+    # No variable of the macros is left as a global that a model built in another task shares.
+    @test !any(n -> endswith(string(n), r"#(meta|builders|a)"), names(mod; all = true))
 end
 
 @testset "Component macros auto-initialize RuntimeGeneratedFunctions in caller module" begin
@@ -1006,37 +1109,40 @@ end
 end
 
 @testset "Model type is identical across expansion modules" begin
+    # `a`, `k` and `σ` are also globals of the calling module, `eps` and `abs2` are Base functions.
     body = quote
         @Model begin
             @fixedEffects begin
                 a = RealNumber(0.3)
+                eps = RealNumber(0.2)
                 σ = RealNumber(0.4, scale = :log)
             end
             @covariates begin
                 t = Covariate()
             end
             @randomEffects begin
-                η = RandomEffect(Normal(0.0, 1.0); column = :ID)
+                η = RandomEffect(Normal(sum(abs2, [a]), eps); column = :ID)
             end
             @preDifferentialEquation begin
-                k = a * exp(η)
+                k = a * exp(η) + eps
             end
             @DifferentialEquation begin
-                D(x1) ~ -k * x1
+                D(x1) ~ -k * x1 * a * eps
                 sig(t) = 2.0 * x1
             end
             @initialDE begin
-                x1 = 1.0
+                x1 = a + k + eps
             end
             @formulas begin
-                y ~ Normal(x1(t) + 0.0 * sig(t), σ)
+                y ~ Normal(x1(t) + 0.0 * sig(t) + sum([sum([i * j * a for i in 1:2]) for j in 1:2]), σ)
             end
         end
     end
-    types = map(1:2) do _
+    types = map(1:2) do i
         mod = Core.eval(Main, :(module $(gensym(:LDTypeStable)) end))
         Core.eval(mod, :(using NoLimits))
         Core.eval(mod, :(using Distributions))
+        Core.eval(mod, :((a, k, σ) = ($i, $i, $i)))
         typeof(Core.eval(mod, body))
     end
     @test types[1] === types[2]

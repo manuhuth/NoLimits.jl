@@ -174,6 +174,17 @@ end
     return log((p * exp2(Float64(h))) * exp2(Float64(-e - h))) + e * log(2.0)
 end
 
+# a / q for a state probability q, rescaled in the same way: the partials of a quotient carry 1/q², in
+# Duals nested twice 1/q⁴ and three times 1/q⁸, which overflow for a tiny q.
+@inline function _hmm_div(a, q)
+    v = _primal(q)
+    (v > 0 && v < 1.0e-30) || return a / q
+    e = exponent(v)
+    h = -e ÷ 2
+    s, r = exp2(Float64(h)), exp2(Float64(-e - h))
+    return ((a * s) * r) / ((q * s) * r)
+end
+
 # Posterior from per-state log weights lw (log prior + log emission) with
 # lse = _hmm_logsumexp(lw), normalized in log space so it survives emission
 # densities that all underflow. States beyond the logsumexp cutoff get exactly 0.
@@ -222,7 +233,7 @@ end
 # contracts them with the input partials once: O(T·K² + T·K·N + n_P·K²·N), where n_P is
 # the number of distinct transition-matrix objects (1 when the matrix is hoisted out of
 # the row loop). Same primal ops as `_hmm_row_eval`, so values are bit-identical unless the
-# filter goes to log space (`_hmm_behind`).
+# filter goes to log space (`_hmm_lost`).
 #
 # Inputs: v0 initial probabilities; Ps[t] transition matrix of row t; Es[t] per-state
 # emission logpdfs of row t (ignored when !observed[t]). Recursion per row:
@@ -312,8 +323,7 @@ function _hmm_dt_forward_ll(v0::AbstractVector, Ps::AbstractVector, Ev::Abstract
     v = Vector{Float64}(v0)
     u = similar(v)
     lw = similar(v)
-    ll = 0.0
-    behind = false
+    ll, lost = 0.0, _hmm_floor(Float64)
     inlog() = _hmm_log_filter(v0, (t, i, j) -> Ps[t][i, j], (k, t) -> Ev[k, t], observed, Float64)[1]
     @inbounds for t in eachindex(Ps)
         P = Ps[t]
@@ -324,19 +334,29 @@ function _hmm_dt_forward_ll(v0::AbstractVector, Ps::AbstractVector, Ev::Abstract
             end
             u[j] = a
         end
-        behind && _hmm_unreached(u) && return inlog()
         _hmm_forward_step!(v, u, lw, Ev, t, observed[t]) || return inlog()
-        behind = _hmm_behind(u, v)
-        ll += observed[t] ? lw[1] : 0.0
+        observed[t] || continue
+        lost = _hmm_lost(lost, u, view(Ev, :, t), lw[1])
+        ll += lw[1]
     end
-    return ll
+    return lost > _hmm_lost_max(Float64) ? inlog() : ll
 end
 
-# A state more than 700 log units behind the best one is dropped from the filter. That is exact
-# unless the states ahead (almost) never return to it: then a later row can need it, and the
-# individual is filtered in log space. `u`: propagated weights, `v`: weights after the row.
-_hmm_behind(u, v) = any(k -> _primal(u[k]) > 0 && _primal(v[k]) < 1.0e-260, eachindex(u, v))
-_hmm_unreached(u) = any(x -> _primal(x) < 1.0e-240, u)
+# The filters lose weights below e^-700 (Float32: e^-87) of the row's likelihood. A later row needs a lost
+# state only if the states ahead (almost) never return to it and the data prefer it by about as much;
+# the individual is then filtered in log space. `lost` is the log of a bound on what all lost paths
+# contribute relative to the computed likelihood. A row (propagated weights `u`, emission log densities
+# `e`, log-likelihood `L`) passes it on, at the odds of the emission, only to states that get less than
+# e^140 (e^17) times as much from the filter: in the others it can no longer matter.
+_hmm_floor(::Type{T}) where {T} = max(-700.0, log(floatmin(_base_float(T))))
+_hmm_lost_max(::Type{T}) where {T} = _hmm_floor(T) / 5
+@inline function _hmm_lost(lost, u, e, L::T, cut = _hmm_floor(T)) where {T}
+    gain, reached = -Inf, exp(lost - _hmm_lost_max(T))
+    for k in eachindex(e)
+        _primal(u[k]) > reached || (gain = max(gain, _primal(e[k]) - _primal(L)))
+    end
+    return max(lost + gain, cut)
+end
 
 # Forward and backward pass in log space with step matrices P(t, i, j) and log emissions e(k, t):
 # (ll, v̄0, ē), the adjoints of the log-likelihood as in the filters. `add!(t, i, j, w)` receives
@@ -509,7 +529,7 @@ function _hmm_dt_filter_values(x::Vector{V}, group, reps, observed, K::Int, ::Ty
     qs = Matrix{V}(undef, K, n)
     ss = Vector{V}(undef, n)
     vs[:, 1] .= view(x, 1:K)
-    ll = zero(V)
+    ll, lost = zero(V), _hmm_floor(V)
     u = Vector{V}(undef, K)
     lw = Vector{V}(undef, K)
     Ebar = zeros(V, K, n)
@@ -530,7 +550,6 @@ function _hmm_dt_filter_values(x::Vector{V}, group, reps, observed, K::Int, ::Ty
             end
             u[j] = acc
         end
-        t > 1 && _hmm_unreached(u) && _hmm_behind(view(qs, :, t - 1), view(vs, :, t)) && return inlog()
         s = sum(u)
         ss[t] = s
         for j in 1:K
@@ -542,6 +561,7 @@ function _hmm_dt_filter_values(x::Vector{V}, group, reps, observed, K::Int, ::Ty
             end
             L = _hmm_logsumexp(lw)
             isfinite(L) || return inlog()
+            lost = _hmm_lost(lost, u, view(x, eoff[t] .+ (1:K)), L)
             ll += L
             for k in 1:K
                 vs[k, t + 1] = lw[k] - L > -700.0 ? exp(lw[k] - L) : zero(V)
@@ -552,6 +572,7 @@ function _hmm_dt_filter_values(x::Vector{V}, group, reps, observed, K::Int, ::Ty
             end
         end
     end
+    lost > _hmm_lost_max(V) && return inlog()
     vbar = zeros(V, K)
     qbar = Vector{V}(undef, K)
     ubar = Vector{V}(undef, K)
@@ -564,7 +585,7 @@ function _hmm_dt_filter_values(x::Vector{V}, group, reps, observed, K::Int, ::Ty
             for k in 1:K
                 lwbar = vs[k, t + 1] * (one(V) + vbar[k] - c)
                 Ebar[k, t] = lwbar
-                qbar[k] = iszero(_primal(qs[k, t])) ? zero(V) : lwbar / qs[k, t]
+                qbar[k] = iszero(_primal(qs[k, t])) ? zero(V) : _hmm_div(lwbar, qs[k, t])
             end
         else
             for k in 1:K

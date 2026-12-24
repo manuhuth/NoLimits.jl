@@ -207,7 +207,9 @@ struct _DefaultODEAlg
     stiff::Bool
     probe::Union{Nothing, Vector{Int}}    # counts all steps and those `Tsit5` finds stiff
 end
-_stiff_pair() = AutoTsit5(Rodas5P(; autodiff = AutoForwardDiff(; chunksize = 1)))
+# `dtfac = 1`: OrdinaryDiffEqCore < 4.20 saves the states of a step that ends at a stop time (an event)
+# at a wrong time when the pair changes the step size there while it switches the method.
+_stiff_pair() = AutoTsit5(Rodas5P(; autodiff = AutoForwardDiff(; chunksize = 1)); dtfac = 1)
 
 _resolve_ode_alg(alg, dm) = alg
 _resolve_ode_alg(::Nothing, dm) = _DefaultODEAlg(_ode_stiff_at_start(dm), nothing)
@@ -342,6 +344,8 @@ end
         err isa LinearAlgebra.SingularException ||
         err isa DomainError ||
         (err isa ArgumentError && _is_numeric_argument_error(err)) ||
+        # a NaN solver time reaches the interval lookup of a stepwise covariate as `Int64(NaN)`
+        (err isa InexactError && occursin(r"\bNaN\b|\bInf\b", sprint(showerror, err))) ||
         err isa Roots.ConvergenceFailed ||
         err isa DataInterpolations.LeftExtrapolationError ||
         err isa DataInterpolations.RightExtrapolationError

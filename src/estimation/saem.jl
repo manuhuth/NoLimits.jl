@@ -833,7 +833,8 @@ that `Laplace`/`FOCEI`/`GHQuadrature` maximize.
     at no extra cost (resembles nlmixr2's `covMethod = "fim"`). With fewer than 20 such
     iterations no information is stored and `compute_uq` falls back to the marginal Hessian
     with a warning.
-  - `false`: no Louis information; Wald UQ uses the marginal Hessian.
+  - `false`: no Louis information; Wald UQ uses the marginal Hessian. Under `MiniBatch` it also leaves out the
+    convergence check described below, and the fit is then always marked as not converged.
   With `:posterior` the draws also decide on `converged`: their mean score and the
   information give the distance of the estimate from the maximum of the likelihood in
   standard errors (`get_notes(res).score_check`). A fit that ran to `maxiters` is converged
@@ -1527,11 +1528,11 @@ end
 end
 
 @inline function _saem_formulas_assignment_map(ir)
-    pairs = Pair{Symbol, Expr}[]
+    pairs = Pair{Symbol, Union{Symbol, Expr}}[]
     for (nm, ex) in zip(ir.det_names, ir.det_exprs)
-        ex isa Expr && push!(pairs, nm => ex)
+        ex isa Union{Symbol, Expr} && push!(pairs, nm => ex)     # `mu = m` is a use of `m`
     end
-    return Dict{Symbol, Expr}(pairs)
+    return Dict{Symbol, Union{Symbol, Expr}}(pairs)
 end
 
 function _saem_collect_expr_calls!(out::Vector{Expr}, ex, pred::Function)
@@ -1549,7 +1550,7 @@ function _saem_collect_expr_calls!(out::Vector{Expr}, ex, pred::Function)
 end
 
 function _saem_resolve_to_fixed_symbol(
-        ex, assign_map::Dict{Symbol, Expr}, fixed_set::Set{Symbol};
+        ex, assign_map::AbstractDict, fixed_set::Set{Symbol};
         seen::Set{Symbol} = Set{Symbol}()
     )
     if ex isa Symbol
@@ -1590,7 +1591,7 @@ end
 end
 
 function _saem_parse_hmm_emission_target_expr(
-        em_expr, assign_map::Dict{Symbol, Expr}, fixed_set::Set{Symbol}
+        em_expr, assign_map::AbstractDict, fixed_set::Set{Symbol}
     )
     ex = em_expr
     if em_expr isa Symbol && haskey(assign_map, em_expr)
@@ -1675,6 +1676,7 @@ function _saem_autodetect_hmm_emission_params(dm::DataModel, fixed_set::Set{Symb
             s -> _saem_hmm_symbol_exclusive(dm, ir, assign_map, s, obs, 3),
             _saem_collect_target_symbols!(Symbol[], parsed.target)
         ) || continue
+        _saem_hmm_target_matches_update(dm, obs, parsed.family, parsed.target) || continue
         hmm_type = _saem_is_discrete_hmm_call_name(cname) ? :discrete_time :
             cname === :ContinuousTimeDiscreteStatesHMM ? :continuous_time : :continuous_time_mv
         push!(
@@ -1685,6 +1687,47 @@ function _saem_autodetect_hmm_emission_params(dm::DataModel, fixed_set::Set{Symb
     _saem_autodetect_hmm_transition_params!(pairs, dm, ir, assign_map, fixed_set)
     _saem_autodetect_hmm_rate_params!(pairs, dm, ir, assign_map, fixed_set)
     return NamedTuple(pairs)
+end
+
+# True when the update of an emission target is the maximizer. It weights all rows equally and writes entry
+# `k + K * (m - 1)` of a target into state k, item m: checked at two values with unequal steps, for a draw of the
+# random effects.
+function _saem_hmm_target_matches_update(dm::DataModel, obs::Symbol, family::Symbol, target)
+    fixed_maps = _normalize_constants_re(dm, NamedTuple())
+    const_cache = _build_constants_cache(dm, fixed_maps)
+    cache = build_ll_cache(dm; force_saveat = true)
+    cache isa Vector && (cache = cache[1])
+    infos = _build_re_batch_infos(dm, fixed_maps)[2]
+    θ0 = _saem_near_start_rows(dm, infos, const_cache, cache)
+    θ, syms = copy(θ0), _saem_collect_target_symbols!(Symbol[], target)
+    for s in syms
+        v = getproperty(θ0, s)
+        steps = reshape(0.05 .* sin.(1:length(v)), size(v))
+        location = family === :normal && s === syms[1]
+        setproperty!(θ, s, location ? v .+ (1 .+ abs.(v)) .* (0.5 .+ steps) : v .* (0.9 .+ steps))
+    end
+    par(d, j) = [Distributions.params(e isa Tuple ? e[m] : e)[j] for m in 1:length(first(d.emission_dists)) for e in d.emission_dists]
+    same(x, v) = length(x) == length(v) && isapprox(x, vec(collect(v)); rtol = 1.0e-6)
+    scalar(e) = all(x -> x isa Union{Normal, Bernoulli, Poisson}, e isa Tuple ? e : (e,))
+    rng, sd0, compared = _default_rng(), nothing, false
+    for info in infos
+        b = only(_laplace_sample_b0s(dm, info, θ0, const_cache, cache, rng, 1, :random))
+        for i in get_inds(info)
+            η = _build_eta_ind(dm, i, info, b, const_cache, θ0)
+            for (r, r0) in zip(_saem_trial_rows(dm, i, θ, η, cache), _saem_trial_rows(dm, i, θ0, η, cache))
+                d, d0 = r[obs], r0[obs]
+                compared = true
+                # a joint or mixture emission has no closed form
+                all(scalar, d.emission_dists) || return false
+                same(par(d, 1) .- par(d0, 1), getproperty(θ, syms[1]) .- getproperty(θ0, syms[1])) || return false
+                family === :normal || continue
+                sd0 === nothing && (sd0 = par(d0, 2))
+                sd = length(syms) == 1 ? sd0 : getproperty(θ, syms[2])
+                same(par(d, 2), sd isa Number ? fill(sd, length(sd0)) : sd) || return false
+            end
+        end
+    end
+    return compared
 end
 
 # Baum–Welch transition update P_ij = Σ_t ξ_t(i, j) / Σ_t γ_{t-1}(i): eligible when the
@@ -1746,8 +1789,9 @@ function _saem_expr_syms!(out::Set{Symbol}, ex, assign_map, seen = Set{Symbol}()
 end
 
 # `s` appears in argument `argpos` of outcome `obs` only: not in its other arguments, other
-# outcomes, or random-effect distributions.
+# outcomes, random-effect distributions or the differential equation.
 function _saem_hmm_symbol_exclusive(dm, ir, assign_map, s::Symbol, obs::Symbol, argpos::Int)
+    s in _compute_de_fe_syms(get_model(dm)) && return false
     for (o, ex) in zip(ir.obs_names, ir.obs_exprs)
         args = o === obs ? (ex isa Expr ? [a for (k, a) in enumerate(ex.args) if k != 1 && k != argpos] : Any[]) : Any[ex]
         for a in args
@@ -2307,6 +2351,15 @@ function _saem_update_writes(d, family::Symbol, location::Bool, matrix::Bool)
     return sd === nothing ? Distributions.cov(family === :mvnormal ? d : d.normal) : matrix ? abs2(sd) : sd
 end
 
+# The start values moved a little away on the transformed scale: the first of four steps at which the model works.
+function _saem_near_start(works, fe, constants::NamedTuple)
+    θt = get_θ0_transformed(fe)
+    near(h) = _apply_constants!(get_inverse_transform(fe)(θt .+ h .* (1 .+ abs.(θt)) .* (1 .+ 0.5 .* sin.(1:length(θt)))), constants)
+    hs = (0.01, -0.01, 1.0e-4, 0.0)
+    k = findfirst(works ∘ near, hs)
+    return k === nothing ? nothing : near(hs[k])
+end
+
 # True when the target holds what the update writes and sets nothing else in the distribution.
 # `MvNormal(μ, v)` reads `v` as standard deviations, `Normal(μ, sqrt(v))` as a variance, so the
 # target is compared with the distributions built from it (#453, #502, #621).
@@ -2332,12 +2385,8 @@ function _saem_target_matches_update(
     same(a, b; rtol = 1.0e-12) = length(a) == length(b) && all(isapprox.(a, b; rtol, atol = 1.0e-14 * maximum(abs, b)))
     rest(d) = _saem_update_writes(d, family, !location, true)
     # a little away from the start, where `β = 0` hides that `μ + β * x` is not `μ`
-    θt = get_θ0_transformed(fe)
-    near(h) = _apply_constants!(get_inverse_transform(fe)(θt .+ h .* (1 .+ abs.(θt)) .* (1 .+ 0.5 .* sin.(1:length(θt)))), constants)
-    hs = (0.01, -0.01, 1.0e-4, 0.0)   # the first one at which the model works
-    k = findfirst(h -> dists(near(h)) !== nothing, hs)
-    k === nothing && return false
-    θ0 = near(hs[k])
+    θ0 = _saem_near_start(θ -> dists(θ) !== nothing, fe, constants)
+    θ0 === nothing && return false
     before = dists(θ0)
     # two values away from the start: at 1 a variance and a standard deviation agree
     return all((0.9, 0.8)) do c
@@ -2398,33 +2447,61 @@ function _saem_product_parts(d::_UnivariateProduct)
     return all(same, parts) ? parts : nothing
 end
 
+# Outcome distributions of individual i at a trial value, where a failing model must not stop the fit.
+function _saem_trial_rows(dm::DataModel, i::Int, θ, η, cache)
+    return try
+        obs_distributions(dm, i, θ, η; cache, hmm_filter = false)
+    catch err
+        err isa InterruptException && rethrow()
+        NamedTuple[]
+    end
+end
+
+# `_saem_near_start` where the outcome distributions of some individual exist at a draw of its random effects.
+function _saem_near_start_rows(dm::DataModel, infos, const_cache, cache, constants::NamedTuple = NamedTuple())
+    fe = get_fixed(get_model(dm))
+    works(θ) = any(infos) do info
+        b = try
+            only(_laplace_sample_b0s(dm, info, θ, const_cache, cache, _default_rng(), 1, :random))
+        catch err
+            err isa InterruptException && rethrow()
+            return false
+        end
+        any(i -> !isempty(_saem_trial_rows(dm, i, θ, _build_eta_ind(dm, i, info, b, const_cache, θ), cache)), get_inds(info))
+    end
+    return something(_saem_near_start(works, fe, constants), _apply_constants!(copy(get_θ0_untransformed(fe)), constants))
+end
+
 # Splits the outcome targets into those that hold what the closed-form update writes and the
 # columns where they do not (#621), such as `Normal(μ, sqrt(s))` or an `s` that is also used
-# elsewhere. Compares the outcome distributions of all rows, at the prior mean of the random
-# effects, for two values of each target. A single Symbol applies to the columns that use it.
-function _saem_check_outcome_targets(dm::DataModel, resid_var_param)
+# elsewhere. Compares the outcome distributions of all rows for two values of each target, a little
+# away from the start and at a draw of the random effects: `β = 0` and `η = 0` hide that
+# `σ * exp(β * x + η)` is not `σ`. A single Symbol applies to the columns that use it.
+function _saem_check_outcome_targets(dm::DataModel, resid_var_param; constants::NamedTuple = NamedTuple())
     model = get_model(dm)
-    θ0 = get_θ0_untransformed(get_fixed(model))
     targets = _saem_outcome_targets(get_obs_cols(dm), resid_var_param)
     syms_of(t) = _saem_collect_target_symbols!(Symbol[], t)
-    syms = filter!(s -> hasproperty(θ0, s), unique!(syms_of(targets)))
+    syms = filter!(in(get_names(get_fixed(model))), unique!(syms_of(targets)))
     isempty(syms) && return resid_var_param, Symbol[]
+    fixed_maps = _normalize_constants_re(dm, NamedTuple())
+    const_cache = _build_constants_cache(dm, fixed_maps)
+    cache = build_ll_cache(dm; force_saveat = true)
+    cache isa Vector && (cache = cache[1])
+    infos = _build_re_batch_infos(dm, fixed_maps)[2]
+    θ0 = _saem_near_start_rows(dm, infos, const_cache, cache, constants)
     base(d) = d isa Distributions.Censored ? d.uncensored : d
     wrong, used = Set{Symbol}(), Set{Symbol}()      # symbols, columns
     for s in syms
         (getproperty(θ0, s) isa Number && !any(x -> s in x, values(get_re_syms(get_random(model))))) || push!(wrong, s)
     end
-    fixed_maps = _normalize_constants_re(dm, NamedTuple())
-    const_cache = _build_constants_cache(dm, fixed_maps)
-    cache = build_ll_cache(dm; force_saveat = true)
-    cache isa Vector && (cache = cache[1])
-    re_names = get_re_names(get_random(model))
-    for info in _build_re_batch_infos(dm, fixed_maps)[2]
-        b = _re_prior_mean_b(dm, info, θ0, const_cache, cache, re_names)
+    _saem_mark_resid_used_elsewhere!(wrong, model, resid_var_param, syms)
+    rng = _default_rng()
+    for info in infos
+        b = only(_laplace_sample_b0s(dm, info, θ0, const_cache, cache, rng, 1, :random))
         for i in get_inds(info), s in syms
             s in wrong && continue
             η = _build_eta_ind(dm, i, info, b, const_cache, θ0)
-            rows(θ) = obs_distributions(dm, i, θ, η; cache, hmm_filter = false)
+            rows(θ) = _saem_trial_rows(dm, i, θ, η, cache)
             ref = rows(θ0)
             for c in (0.9, 0.8)      # at 1 a variance and a standard deviation agree
                 θ = copy(θ0)
@@ -2701,15 +2778,6 @@ function _cs_count_mul_pairs(ex, fe::Symbol, re::Symbol, k::Int)
     return n + sum((_cs_count_mul_pairs(a, fe, re, k) for a in args); init = 0)
 end
 
-"""
-    _saem_detect_centering_pairs(dm, free_names) -> Vector{NamedTuple}
-
-Pairs `(fe, re, k)` (k = 0 for a scalar RE, else the component) such that the free
-fixed effect `fe` (scalar, identity scale, unbounded, absent from every RE distribution)
-and the RE term occur in `@formulas`/`@preDifferentialEquation` only as two direct
-arguments of the same `+` call, never in `@DifferentialEquation`/`@initialDE`, for a
-`Normal`/`MvNormal` RE. Vector REs qualify only when every component is paired.
-"""
 # number of `*` calls having `fe` and the (scalar) RE symbol as direct arguments
 # (fe * η with η log-normal: fe * η = fe e^δ * η e^{-δ}, a ridge in log η)
 function _cs_count_prod_pairs(ex, fe::Symbol, re::Symbol)
@@ -2723,6 +2791,15 @@ function _cs_count_prod_pairs(ex, fe::Symbol, re::Symbol)
     return n + sum((_cs_count_prod_pairs(a, fe, re) for a in args); init = 0)
 end
 
+"""
+    _saem_detect_centering_pairs(dm, free_names) -> Vector{NamedTuple}
+
+Pairs `(fe, re, k)` (k = 0 for a scalar RE, else the component) such that the free
+fixed effect `fe` (scalar, identity scale, unbounded, absent from every RE distribution)
+and the RE term occur in `@formulas`/`@preDifferentialEquation` only as two direct
+arguments of the same `+` call, never in `@DifferentialEquation`/`@initialDE`, for a
+`Normal`/`MvNormal` RE. Vector REs qualify only when every component is paired.
+"""
 function _saem_detect_centering_pairs(
         dm::DataModel, free_names::Vector{Symbol}; lognormal::Bool = false,
         penalty::NamedTuple = NamedTuple(), extra_objective = nothing,
@@ -4201,7 +4278,7 @@ function _saem_hmm_forward_backward(dists::Vector, ys::Vector, ::Type{T}) where 
     α[:, 1] .= T.(d1.initial_dist.p)
     lb = Vector{T}(undef, K)
     u = similar(lb)
-    behind = false
+    lost = _hmm_floor(T)
     ct = d1 isa ContinuousTimeDiscreteStatesHMM
     inlog() = begin
         ξl = zeros(T, K, K)
@@ -4230,14 +4307,15 @@ function _saem_hmm_forward_backward(dists::Vector, ys::Vector, ::Type{T}) where 
             end
             u[j] = acc
         end
-        behind && _hmm_unreached(u) && return inlog()
         α[:, t + 1] .= u .* view(b, :, t)
         c = sum(view(α, :, t + 1))
         # `b` is relative to the best state, which the individual may not be able to reach
         (isfinite(c) && c > 1.0e-290) || return inlog()
         α[:, t + 1] ./= c
-        behind = _hmm_behind(u, view(α, :, t + 1))
+        # here a weight is lost relative to the best emission, not to the row's likelihood
+        ismissing(y) || (lost = _hmm_lost(lost, u, lb, log(c) + m, _hmm_floor(T) - log(c)))
     end
+    lost > _hmm_lost_max(T) && return inlog()
     β = ones(T, K)
     βn = similar(β)
     γ = zeros(T, K, n)
@@ -4868,6 +4946,17 @@ end
 
 const _SAEMOutcomeStat{T} = NamedTuple{(:family, :s1, :s2, :ss, :n), Tuple{Symbol, T, T, T, Int}}
 
+# A draw can be impossible at a new θ, for example with a negative sd: no statistics then, as after a
+# failed solve.
+function _saem_try_stats(collect_stats::F, args...) where {F}
+    return try
+        collect_stats(args...)
+    catch err
+        _is_numeric_error(err) || rethrow()
+        (NamedTuple(), false)
+    end
+end
+
 function _saem_collect_outcome_stats_individual(
         dm::DataModel,
         idx::Int,
@@ -4988,8 +5077,8 @@ function _saem_threaded_outcome_stats(
             (bad[] || iszero(_batch_weight(dm, get_inds(info))) || (wd !== nothing && iszero(wd))) && return res
             for i in get_inds(info)
                 η_ind = _build_eta_ind(dm, i, info, b_chains[bi][c], const_cache, θ)
-                st, ok = _saem_collect_outcome_stats_individual(
-                    dm, i, θ, η_ind, cache, obs_targets, _SerialDraws()
+                st, ok = _saem_try_stats(
+                    _saem_collect_outcome_stats_individual, dm, i, θ, η_ind, cache, obs_targets, _SerialDraws()
                 )
                 ok || (bad[] = true)
                 push!(res, st)
@@ -5185,8 +5274,9 @@ function _saem_builtin_collect_current_stats(
             b = b_chains[bi][c]
             for (k, i) in enumerate(get_inds(info))
                 stats_i, ok = pre !== nothing ? (pre[bi][c][k], true) :
-                    _saem_collect_outcome_stats_individual(
-                        dm, i, θ, _build_eta_ind(dm, i, info, b, const_cache, θ), ll_cache, obs_targets, rng
+                    _saem_try_stats(
+                        _saem_collect_outcome_stats_individual, dm, i, θ,
+                        _build_eta_ind(dm, i, info, b, const_cache, θ), ll_cache, obs_targets, rng
                     )
                 if !ok
                     all_supported = false
@@ -5214,8 +5304,8 @@ function _saem_builtin_collect_current_stats(
             b = b_chains[bi][c]
             for i in get_inds(info)
                 η_ind = _build_eta_ind(dm, i, info, b, const_cache, θ)
-                stats_i, ok = _saem_collect_hmm_stats_individual(
-                    dm, i, θ, η_ind, ll_cache, hmm_emission_params
+                stats_i, ok = _saem_try_stats(
+                    _saem_collect_hmm_stats_individual, dm, i, θ, η_ind, ll_cache, hmm_emission_params
                 )
                 if !ok
                     all_supported = false
@@ -6438,7 +6528,7 @@ function _saem_resolve_closed_form_config(
     end
     if builtin_stats_mode == :closed_form && _saem_sound_outcome_targets(dm, fixed_names) != resid_var_param
         rv = resid_var_param
-        resid_var_param, bad = _saem_check_outcome_targets(dm, rv)
+        resid_var_param, bad = _saem_check_outcome_targets(dm, rv; constants)
         isempty(bad) ||
             @warn "$(label): resid_var_param = $(repr(rv)) does not hold what the closed-form update would write for $(join(bad, ", ")) (the standard deviation of a Normal or log-normal outcome, else the parameter of its distribution), or is also used elsewhere. It is estimated by the numeric M-step."
     end
@@ -6939,17 +7029,19 @@ function _fit_model(
             ode_args = ode_args, ode_kwargs = ode_kwargs, serialization = serialization,
             segments = method.saem.louis === :posterior ? _LOUIS_MC_SEGMENTS : 0
         ) : nothing
-    # The check at the estimate does not depend on `louis`, so neither does the stop of the fit.
+    # The check at the estimate does not depend on `louis`, so neither does the stop of the fit. Under
+    # mini-batches, where nothing else needs its memory, `false` switches it off.
     score_x0 = Vector{Float64}(collect(θt_full_init[louis_names]))
     score_short = 0 < length(score_x0) <= _SAEM_SCORE_MAX_COORDS
-    score_st = method.saem.update_schedule !== :all || do_anneal ? nothing :
-        method.saem.louis === :posterior ? louis_st : !score_short ? nothing : _louis_init(
+    minibatch = method.saem.update_schedule !== :all
+    score_st = do_anneal || (minibatch && method.saem.louis === :off) ? nothing :
+        method.saem.louis === :posterior && !minibatch ? louis_st : !score_short ? nothing : _louis_init(
             dm, batch_infos, louis_map, const_cache, score_x0; ode_args = ode_args, ode_kwargs = ode_kwargs,
             serialization = serialization, segments = _LOUIS_MC_SEGMENTS
         )
     score_offset = louis_check || score_st === nothing ? nothing : _em_offset(penalty, fit_extra) ∘ score_st.map
     # atol == rtol == 0 disables early stopping
-    score_on = score_short && score_st !== nothing && max(method.saem.atol_theta, method.saem.rtol_theta) > 0 &&
+    score_on = !minibatch && score_short && score_st !== nothing && max(method.saem.atol_theta, method.saem.rtol_theta) > 0 &&
         max(method.saem.atol_Q, method.saem.rtol_Q) > 0
     score_usable = true    # false once a short check gave no usable information
     score_stop = nothing   # the short check that ended the fit
@@ -7015,8 +7107,11 @@ function _fit_model(
         γ = terminal_j > 0 ? 1.0 / terminal_j : _saem_gamma_schedule(iter, method.saem)
         sched_phase = terminal_j > 0 ? :terminal : _saem_schedule_phase(iter, method.saem)
         mstep_skipped = false
+        # Incremental EM needs a draw of every batch before the first M-step: an unvisited one would
+        # enter it at b = 0.
+        first_pass = iter <= max(1, method.saem.sa_burnin_iters) && !(method.saem.update_schedule isa _ScaledEMSchedule)
         updated = _schedule_batches!(
-            q_cache.batches_buf, method.saem.update_schedule,
+            q_cache.batches_buf, first_pass ? :all : method.saem.update_schedule,
             length(batch_infos), iter, rng
         )
         frac = length(updated) / length(batch_infos)
@@ -7835,9 +7930,11 @@ function _fit_model(
         _louis_finish(louis_st, dm, batch_infos, louis_coords; min_n = _LOUIS_MIN_ITERS, check = louis_check)
     end
 
+    # The check uses all batches, not those of the last iteration.
+    _schedule_batches!(q_cache.batches_buf, _full_schedule(method.saem.update_schedule), length(batch_infos), 0, rng)
     score_check = if score_st === nothing
         nothing
-    elseif method.saem.louis === :posterior
+    elseif method.saem.louis === :posterior && !minibatch
         sc = louis_note.status !== :ok ? nothing : _saem_score_distance(
                 louis_st, louis_note.A, dm, batch_infos, Vector{Float64}(collect(θ_hat_t[louis_names])),
                 collect(fit_bounds.lb[louis_names]), collect(fit_bounds.ub[louis_names]);
@@ -7856,7 +7953,10 @@ function _fit_model(
             last_chain_params, effective_n_chains, serialization, length(diag.Q_hist),
         )
         sc = if score_stop !== nothing
-            _saem_score_at(score_stop, Vector{Float64}(collect(θ_hat_t[louis_names])))
+            sc_s = _saem_score_at(score_stop, Vector{Float64}(collect(θ_hat_t[louis_names])))
+            # no new draws
+            push!(score_checks, _saem_score_record(args[end], (; outcome = :ok, draws = 0), _saem_score_passed(sc_s, spread_level)))
+            sc_s
         elseif score_usable
             sc_r = _saem_score_check(args...; offset = score_offset, retries = true)
             push!(score_checks, _saem_score_record(args[end], sc_r, _saem_score_passed(sc_r.sc, spread_level)))
@@ -7872,8 +7972,13 @@ function _fit_model(
         end
     end
     window_converged = converged
-    converged = _saem_score_converged(window_converged, score_check, spread_level)
-    if window_converged && !converged && (score_check === nothing || spread_level == 2)
+    # The noise of small batches passes the stopping test far from the maximum, so only the check counts.
+    converged = _saem_score_converged(window_converged, score_check, spread_level) && !(minibatch && score_check === nothing)
+    no_check = score_st !== nothing ? "the score check at the estimate gave no result" : "there is no score check " *
+        (do_anneal ? "under `anneal_to_fixed`" : score_short ? "with `louis = false`" : "with more than $(_SAEM_SCORE_MAX_COORDS) free coordinates")
+    if window_converged && !converged && minibatch && score_check === nothing
+        @warn "SAEM: with mini-batches the stopping test alone does not show convergence, and $(no_check). The fit is marked as not converged; to confirm it, start a full-data fit at this estimate."
+    elseif window_converged && !converged && (score_check === nothing || spread_level == 2)
         @warn "SAEM: the iterates passed the stopping test, but this does not show convergence here: the spread of a random effect $(spread_level == 2 ? "has no scale step" : "is only partly covered by the scale step"), and the score and information at the estimate do not confirm a maximum. The fit is marked as not converged; compare with a larger start value of the spread, more chains or another estimator."
     elseif window_converged && !converged
         d, k = findmax(score_check.distance)
@@ -7883,6 +7988,7 @@ function _fit_model(
     not_converged = String[]   # why `converged` is false
     if !converged
         window_converged || push!(not_converged, "the stopping test did not pass within maxiters")
+        minibatch && score_check === nothing && push!(not_converged, "a mini-batch fit needs the score check at the estimate, but $(no_check)")
         k_fail = findlast(c -> c.outcome !== :ok_pass, score_checks)
         if score_check !== nothing
             push!(not_converged, "the score check puts the estimate up to $(round(maximum(score_check.distance; init = 0.0); sigdigits = 2)) standard errors from the maximum (Monte Carlo sd up to $(round(maximum(score_check.mc_sd; init = 0.0); sigdigits = 2)))")

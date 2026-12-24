@@ -1462,7 +1462,7 @@ end
         @test get_notes(x).elbo <= dx.log_evidence + 4 * dx.log_evidence_se
     end
     # too few draws to judge the weights
-    ux = @test_logs (:warn, r"not reliable.*MCMC") match_mode = :any imp(r; n = 20)
+    ux = @test_logs (:warn, r"not reliable.*MCMC.*mcmc_refit") match_mode = :any imp(r; n = 20)
     @test !get_uq_diagnostics(ux).accepted
     @test_throws r"needs a BayesVEM fit" imp(fx_laplace())
     dfw = copy(df)

@@ -324,9 +324,20 @@ function _ba_newton_solve(
         gn = maximum(abs, g)
         isfinite(gn) || return _NewtonSol(b, fval, Inf, false)
         gn <= newton.g_abstol && return _NewtonSol(b, fval, gn, true, exact ? Hs : nothing)
-        F = _ba_factor_jittered(st, Hs)
-        F === nothing && return _NewtonSol(b, fval, gn, false)
-        Δ = _ba_solve(st, F, g)
+        # not definite: the bounded step of the dense path (a growing shift can end in other modes);
+        # its cost is cubic in the batch, so batches with more than `max_dim` effects keep the shift
+        large = length(b) > newton.max_dim
+        F = large ? _ba_factor_jittered(st, Hs) : _ba_factor(st, Hs)
+        Δ = if F !== nothing
+            _ba_solve(st, F, g)
+        elseif !large
+            H = zeros(length(b), length(b))
+            for k in eachindex(Hs)
+                @views H[st.maps[k], st.maps[k]] .+= Hs[k]
+            end
+            _newton_direction(H, g)
+        end
+        Δ === nothing && return _NewtonSol(b, fval, gn, false)
         slope = dot(g, Δ)
         (isfinite(slope) && slope > 0) || return _NewtonSol(b, fval, gn, false)
         α = 1.0

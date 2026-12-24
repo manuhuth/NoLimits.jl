@@ -1303,6 +1303,13 @@ function _posterior_theta_draws(
                     overrides = consts
                 ) for k in 1:size(draws, 1)
         ]
+    elseif _is_bayesvem_fit(res)
+        # the draws of `sample_posterior` hold only the free entries of a matrix or simplex
+        q, θt = get_notes(res).theta_q, get_params(res; scale = :transformed)
+        base, free_idx = Vector{Float64}(ComponentArrays.getdata(θt)), _bv_free_idx(θt, q.free_names)
+        Z = q.mean .+ q.scale * randn(rng, length(q.mean), max_draws)
+        inv_transform = get_inverse_transform(get_fixed(get_model(dm)))
+        return [inv_transform(_merge_free_into_full(base, free_idx, Z[:, k], getaxes(θt))) for k in 1:max_draws]
     end
     error("Posterior draws are supported only for MCMC and VI fit results.")
 end

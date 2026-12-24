@@ -142,7 +142,7 @@ model = @Model begin
     end
 
     @formulas begin
-        lin = NN1([x.Age, x.BMI], z)[1] + softplus(eta^2)
+        lin = NN1([(x.Age - 50) / 15, (x.BMI - 27) / 5], z)[1] + softplus(eta^2)
         y ~ Gamma(lin + 1e-6, sigma)
     end
 end
@@ -265,6 +265,14 @@ Data encoding requirements (these concern the **observations** in column `y`, no
   labels).
 - Without `coarsed(...)`: observations must be scalar labels drawn from `state_labels`.
 
+A row states where the individual *is* at that time, not that it has just arrived. A transition whose
+exact time is known, such as a death between two visits, is therefore scored as if it had been found at a
+visit, and in continuous time this biases the rates (too many direct transitions into the final state).
+Write such an event at time `T` as two rows with `coarsed(...)`: all other states at `T - ε`, e.g.
+`[1, 2]`, and the entered state at `T`, e.g. `[3]`, with the time steps to match. For an `ε` far below
+all time steps (for example `1e-6`) this is the likelihood of the exact times, up to the constant
+`log(ε)` per event in the log-likelihood.
+
 ## Example: Multivariate Hidden Markov Observation Model
 
 When each observation consists of several outcome variables that share the same hidden state, use `MVDiscreteTimeDiscreteStatesHMM` or `MVContinuousTimeDiscreteStatesHMM`. The observable column in the DataFrame should contain `Vector{<:Real}` values, one vector per observation time.
@@ -375,12 +383,13 @@ model = @Model begin
 end
 ```
 
-This fits with `MLE`, `MAP`, `MCMC`, `Laplace`, `GHQuadrature`, `SAEM`, `MCEM`, `Pooled` and `PooledMap`, and `get_random_effects`, `simulate_data` and `get_residuals` all behave as usual (for `MCMC`, `get_random_effects` returns posterior means). `get_loglikelihood` works for the optimization-based methods; it is not defined for `MCMC` and `VI` fits, which return a posterior. Three caveats apply to any outcome distribution outside the standard families, not just censored ones:
+This fits with `MLE`, `MAP`, `MCMC`, `Laplace`, `GHQuadrature`, `SAEM`, `MCEM`, `Pooled` and `PooledMap`, and `get_random_effects`, `simulate_data` and `get_residuals` all behave as usual (for `MCMC`, `get_random_effects` returns posterior means). `get_loglikelihood` works for the optimization-based methods; it is not defined for `MCMC` and `VI` fits, which return a posterior. Some caveats apply to any outcome distribution outside the standard families, not just censored ones:
 
 - `FOCEI` builds its Fisher-information surrogate from a fixed list of families and rejects anything outside it with an error naming the supported ones. Use `Laplace` instead, which makes no such assumption.
 - `censored` and `truncated` versions of `Gamma`, `Poisson`, `NegativeBinomial`, `Binomial`, `Beta` and `TDist` evaluate their cdf through incomplete gamma or beta functions, which have no ForwardDiff rule. `MLE`, `MAP`, `Pooled` and `PooledMap` stop with an error recommending `adtype = Optimization.AutoFiniteDiff()` in the method constructor. `Laplace`, `GHQuadrature`, `SAEM` and `MCEM` take ForwardDiff derivatives of the likelihood whatever `adtype` is, so they stop with an error stating that they cannot fit such an outcome, and `FOCEI` rejects it as described above. Censored or truncated `Normal`, `LogNormal` and `Exponential` outcomes are not affected.
 - Distributions whose log-density is `-Inf` over part of the parameter space, including censored and truncated ones, can make `VI` diverge, because the ADVI sampler visits those regions during adaptation. The optimization-based methods are unaffected.
 - `get_residuals` fills `res_raw` and `res_pearson`, and `plot_fits` draws its prediction line, from `mean` and `var`. A distribution that defines neither leaves those columns `missing`; `pit`, `res_quantile` and `logscore` need only `cdf` and `logpdf` and remain available.
+- `simulate_data` and `plot_vpc` draw with `rand(rng, d)`. A distribution type of your own needs the method `Base.rand(rng::Random.AbstractRNG, d::MyDistribution)`.
 
 A worked example is the [interval-censored outcomes tutorial](../tutorials/mixed-effects-interval-censored-binned-laplace.md), which recovers known parameters from binned data and shows what the naive Normal likelihood costs.
 

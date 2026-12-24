@@ -30,7 +30,7 @@ For models with random effects, two separate modes control prediction for seen a
 **`unseen_re_mode`** - individuals or random-effect levels absent from training (individuals with `kind=:id`, occasion levels also with observation folds):
 
 - `:mean` (default) - set the random effect to the prior mean (zero for zero-mean priors), the value of `predict(re_mode = :population)`. This is the typical-individual prediction `p(y | b = E[b])`, not the marginal likelihood `∫ p(y | b) p(b) db`; use `:montecarlo` for the marginal.
-- `:montecarlo` - draw `n_mc_samples` samples from the RE prior `p(b | θ̂)` and aggregate them the same way as `:conditional`, giving the per-individual joint predictive marginal log-likelihood.
+- `:montecarlo` - draw `n_mc_samples` samples from the RE prior `p(b | θ̂)` and aggregate them the same way as `:conditional`, giving the per-individual joint predictive marginal log-likelihood. With few draws this score is too low on average, because it is the logarithm of a mean over the draws. Individuals with many observations or a small residual error need far more draws than the default of 100: compare the score with that of a larger `n_mc_samples` before you use it to choose between models.
 
 ## Usage
 
@@ -197,7 +197,8 @@ println(first(os, 5))
 
 When `kind=:id`, every held-out subject is absent from training. The default
 plugs in the prior mean of the random effects for these subjects. To instead
-marginalize over 50 draws from the random-effect prior:
+marginalize over draws from the random-effect prior (50 keep this example fast, a real
+comparison needs far more, see above):
 
 ```julia
 cv = cross_validate(dm, 3; kind=:id, rng=MersenneTwister(1))

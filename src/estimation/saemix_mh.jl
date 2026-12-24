@@ -44,9 +44,9 @@ eliminating interpreter and compilation overhead.
 
 # Keyword Arguments
 
-- `n_kern1::Int = 2`: prior-proposal steps per E-step call.
-- `n_kern2::Int = 2`: per-level RW steps per E-step call.
-- `n_kern3::Int = 2`: block RW steps per E-step call, matching saemix default.
+- `n_kern1::Int = 2`: prior-proposal steps per sweep. An E-step runs `mcmc_steps` sweeps.
+- `n_kern2::Int = 2`: per-level RW steps per sweep.
+- `n_kern3::Int = 2`: block RW steps per sweep, matching saemix default.
   With all three counts 0 the chains never move (a warning is emitted), so SAEM/MCEM
   estimates stay at the initial random effects.
 - `proba_mcmc::Float64 = 0.4`: saemix acceptance-rate target.

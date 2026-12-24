@@ -71,7 +71,7 @@ simulated probability `P(Y=1)` (Bernoulli) or PMF instead of percentile lines.
 - `dm::Union{Nothing, DataModel} = nothing`: data model (inferred from `res` by default).
 - `n_simulations::Int = 100`: number of simulated datasets for the VPC envelopes. Each has
   new random effects from the fitted distribution; Pooled fits use their plug-in values.
-  MCMC and VI fits simulate one dataset per posterior draw instead (`mcmc_draws`).
+  MCMC, VI and BayesVEM fits simulate one dataset per posterior draw instead (`mcmc_draws`).
 - `percentiles::Vector = [5, 50, 95]`: percentiles to display (distinct values in [0, 100], at least two);
   see above for the line styles and legend entries.
 - `show_obs_points::Bool = true`: overlay observed data points.
@@ -153,7 +153,7 @@ function plot_vpc(
     observables === nothing && (observables = obs_names)
     percentiles = _sorted_percent_levels(percentiles, "percentiles")
 
-    is_mcmc = _is_posterior_draw_fit(res)
+    is_mcmc = _is_posterior_draw_fit(res) || _is_bayesvem_fit(res)
     if is_mcmc
         @info "VPC uses posterior draws to simulate observations."
         res = _with_posterior_warmup(res, mcmc_warmup)

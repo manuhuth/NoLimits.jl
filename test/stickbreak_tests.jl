@@ -381,6 +381,23 @@ end
         @test isapprox(sum(p2), 1.0; atol = 1.0e-12)
     end
 
+    @testset "last probabilities next to zero" begin
+        # In floating-point numbers 0.1 / (1 - 0.9) is above 1 and 1 - 0.9 - 0.1 is negative.
+        for tail in ([1.0e-18], [1.0e-18, 1.0e-18], [1.0e-18, 1.0e-18, 2.0e-18])
+            p = [0.9; 0.1; tail]
+            t = stickbreak_forward(p)
+            @test t[2] == NoLimits.LOGIT_CLAMP
+            @test t[3:end] ≈ stickbreak_forward([0.9; 0.1; 1.0e10 .* tail])[3:end]
+            @test stickbreak_inverse(t) ≈ p atol = 1.0e-8
+            g = collect(1.0:length(p))
+            @test NoLimits._stickbreak_inv_jacobian_T(t, g) ≈
+                ForwardDiff.gradient(z -> dot(g, stickbreak_inverse(z)), t) atol = 1.0e-8
+        end
+        P = [0.9 0.1 1.0e-18 1.0e-18; 0.1 0.9 1.0e-18 1.0e-18; 0.1 0.2 0.3 0.4; 1.0e-18 1.0e-18 0.1 0.9]
+        t = NoLimits._stickbreakrow_forward(DiscreteTransitionMatrix(P).value)
+        @test NoLimits._stickbreakrow_inverse(t, 4) ≈ P atol = 1.0e-8
+    end
+
     @testset "RoundTrip k=3 uniform" begin
         p = [1 / 3, 1 / 3, 1 / 3]
         t = stickbreak_forward(p)

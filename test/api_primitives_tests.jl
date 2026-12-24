@@ -2185,3 +2185,32 @@ end
     exact = [sum(g.y) / θ.σ^2 / (nrow(g) / θ.σ^2 + 1 / θ.ω^2) for g in groupby(df, :ID)]
     @test sort([only(b) for b in bs]) ≈ sort(exact) rtol = 1.0e-6     # `bs` is in batch order
 end
+
+@testset "objective_and_gradient of a model built in the same call" begin
+    # the helper is newer than the calling function; fit_model accepts such a model
+    function build_and_evaluate()
+        model = Core.eval(
+            @__MODULE__, :(
+                @Model begin
+                    @helpers begin
+                        sq(x) = x^2
+                    end
+                    @fixedEffects begin
+                        a = RealNumber(0.5)
+                    end
+                    @covariates begin
+                        t = Covariate()
+                    end
+                    @formulas begin
+                        y ~ Normal(sq(a), 1.0)
+                    end
+                end
+            )
+        )
+        dm = DataModel(model, DataFrame(ID = [1, 1], t = [0.0, 1.0], y = [0.1, 0.9]); primary_id = :ID, time_col = :t)
+        return objective_and_gradient(NoLimits.MLE(), dm, ComponentArray(a = 0.5))
+    end
+    v, g = build_and_evaluate()
+    @test v ≈ sum(logpdf.(Normal(0.25, 1.0), [0.1, 0.9]))
+    @test g.a ≈ sum([0.1, 0.9] .- 0.25)
+end

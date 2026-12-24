@@ -358,6 +358,17 @@ end
     )
     @test res isa FitResult
     @test NoLimits.get_chain(res) isa MCMCChains.Chains
+
+    # more derivatives per individual than fit into one ForwardDiff pass
+    ext = Base.get_extension(NoLimits, :NoLimitsTuringExt)
+    θ0, cache = NoLimits.get_θ0_untransformed(model.fixed.fixed), build_ll_cache(dm)
+    p = length(θ0)
+    at(x) = (ComponentArray(x[1:p], getaxes(θ0)), [ComponentArray(η = v) for v in x[(p + 1):end]])
+    lik = ext._MCMCLikelihood(cache, collect(1:p))
+    x = vcat(collect(θ0), 0.1, -0.2)
+    @test p > 16
+    @test ForwardDiff.gradient(x -> ext._mcmc_loglikelihood(lik, dm, at(x)..., EnsembleSerial()), x) ≈
+        ForwardDiff.gradient(x -> NoLimits.loglikelihood(dm, at(x)...; cache), x) rtol = 1.0e-10
 end
 
 @testset "MCMC RE with ODE model" begin
@@ -683,4 +694,16 @@ end
     @test ForwardDiff.gradient(x -> ext._mcmc_loglikelihood(likΣ, dmΣ, at(x)..., _SER), x) ≈
         ForwardDiff.gradient(x -> NoLimits.loglikelihood(dmΣ, at(x)...; cache = cacheΣ), x) rtol = 1.0e-10
     @test length(likΣ.gθ) == 4 && !iszero(likΣ.gθ)
+
+    # a start value for the matrix, and all of its entries in the posterior draws of `plot_vpc`
+    res = fit_model(
+        dmΣ, MCMC(; turing_kwargs = (n_samples = 3, n_adapt = 2, progress = false));
+        theta_0_untransformed = θΣ, constants = (; b = 0.3), rng = Xoshiro(1)
+    )
+    @test all(isfinite, Array(NoLimits.get_chain(res)))
+    bv = fit_model(dmΣ, NoLimits.BayesVEM(); constants = (; b = 0.3), rng = Xoshiro(1))
+    θs = NoLimits._posterior_theta_draws(bv, dmΣ, 3, Xoshiro(1))
+    d = NoLimits.sample_posterior(bv; n_draws = 3, rng = Xoshiro(1), return_names = true)
+    @test [θ.Σ[1, 1] for θ in θs] ≈ d.draws[:, findfirst(==("Σ[1,1]"), string.(d.names))]
+    @test all(θ -> θ.b == 0.3 && θ.Σ[1, 2] == θ.Σ[2, 1], θs)
 end

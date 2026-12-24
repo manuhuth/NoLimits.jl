@@ -170,7 +170,8 @@ Every context call is a thin cover forwarding to the corresponding cache-explici
 with the context's stored objects - results are identical, and the explicit layer below remains
 the full-control path (own caches per thread, `BatchThetaContext` amortisation, custom bounds).
 Note that the population primitives called with a bare `dm` (e.g. `empirical_bayes(dm, θ)`)
-rebuild the caches on every call - inside a loop, prefer the context forms or the explicit
+rebuild the caches on every call, and so do the forms for one individual or one batch without
+`cache` - inside a loop, prefer the context forms or the explicit
 layer. The gradient-bearing primitives take a context too: `laplace_marginal_gradient(ctx, θ)`
 and `objective_and_gradient(method, ctx, θ)`, described above. See the [Building Custom Estimators](tutorials/building-custom-estimators.md) tutorial
 for the full walkthrough.

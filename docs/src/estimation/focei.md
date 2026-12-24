@@ -25,9 +25,13 @@ outcome-distribution parameters ``\phi_{ij}`` with respect to the random effects
 This has two consequences:
 
 - The per-subject curvature drops from **second-order to first-order** automatic
-  differentiation, which is typically cheaper and more numerically stable.
-- The curvature is **positive-definite by construction**, avoiding the Hessian
-  stabilization that the exact Laplace path may require.
+  differentiation, which is more numerically stable. It does not make a fit faster in general:
+  with few random effects, a `FOCEI` fit often takes longer than a `Laplace` fit.
+- The data term of the curvature is **positive semidefinite by construction**. With `Normal`
+  and `MvNormal` random effects the whole curvature is therefore positive definite, avoiding
+  the Hessian stabilization that the exact Laplace path may require. The prior term of other
+  densities can be negative (for example of a wide `LogNormal`), so there the curvature can be
+  indefinite.
 
 The `interaction` flag controls whether the dependence of dispersion-type parameters
 (e.g. a residual-error standard deviation) on the random effects is retained:
@@ -75,6 +79,7 @@ an error that points to Laplace.
 - With every fixed effect in `constants`, `fit_model` evaluates the objective at those values
   without optimizing; [`evaluate_objective`](@ref) returns that value directly.
 - The outcome distribution must be one of the supported families above.
+- For a random effect on a lag time use [SAEM](saem.md); [Laplace](laplace.md) describes why.
 - EB modes on or near the support edge of a bounded univariate random effect (for example
   `Exponential` or a `truncated` distribution) use the one-sided approximation described
   under [Modes on the Support Edge](laplace.md#Modes-on-the-Support-Edge), with the FOCEI

@@ -1239,8 +1239,8 @@ canonicalize(::SciMLStructures.Initials, p::DEParams) = _canonicalize_empty(p)
 # Last resort for a symbol that is no model name: a global of the module the block is
 # written in (e.g. `const NSTATE = 4`), resolved when the macro expands. Model names
 # take precedence because the generated lookup tries them first.
-function _de_global_fallback(mod::Module, sym::Symbol, block::String)
-    isdefined(mod, sym) && return _caller_global(mod, sym)
+function _de_global_fallback(mod::Module, sym::Symbol, block::String, declared = ())
+    isdefined(mod, sym) && !(sym in declared) && return _nl_global_ref(mod, sym)
     return :(error($("Unknown symbol $(sym) in $(block).")))
 end
 
@@ -1719,7 +1719,7 @@ slices of states (`x[2:end]`) are views.
 
 Must be paired with `@initialDE` when used inside `@Model`.
 """
-macro DifferentialEquation(block)
+macro DifferentialEquation(block, declared = ())
     RuntimeGeneratedFunctions.init(__module__)
     mod = @__MODULE__
     state_names, rhs_exprs, signal_names, signal_exprs, line_exprs = _parse_de(block)
@@ -1828,7 +1828,7 @@ macro DifferentialEquation(block)
             elseif hasproperty(constant_covariates, $(QuoteNode(sym)))
                     getproperty(constant_covariates, $(QuoteNode(sym)))
             else
-                    $(_de_global_fallback(__module__, sym, "DifferentialEquation"))
+                    $(_de_global_fallback(__module__, sym, "DifferentialEquation", declared))
             end
             end
             for sym in var_syms_no_states

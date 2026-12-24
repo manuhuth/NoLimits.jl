@@ -156,6 +156,13 @@ end
     @test sol.retcode == ReturnCode.MaxIters
     sol = NoLimits._solve_with_fallback(prob, Tsit5(), Rodas5P(), (); kw..., fallback_kwargs = (; maxiters = 10^4))
     @test sol.retcode == ReturnCode.Success
+    # A right-hand side that is not finite: no advice to change the solver.
+    hazard = ODEProblem((du, u, k, t) -> (du[1] = k * t^(k - 1); nothing), [0.0], (0.0, 2.0), 0.8)
+    for (p, advice) in ((hazard, r"finite, also at the first time"), (prob, r"raise the step budget"))
+        NoLimits._reset_numeric_warnings!()
+        rc = solve(p, Tsit5(); maxiters = 300).retcode
+        @test_logs (:warn, advice) NoLimits._ll_drop_solve(rc)
+    end
     # default tolerances abstol = 1e-8, reltol = 1e-6; model kwargs and ode_kwargs override them
     kd = NoLimits._ode_solve_kwargs(NamedTuple())
     @test kd.abstol == 1.0e-8 && kd.reltol == 1.0e-6
@@ -293,6 +300,15 @@ end
         end
     end
     @test !NoLimits._ode_stiff_at_start(dmf(_fb_model(; crossing = false, k0 = 1.0), false))
+    # A state saved shortly before a stop time is right when the pair switches in that step.
+    oral!(du, u, ka, t) = (du[1] = -ka * u[1]; du[2] = ka * u[1] - 0.05 * u[2]; nothing)
+    @test all(range(0.5, 8.0; length = 300)) do ka
+        s = solve(
+            ODEProblem(oral!, [100.0, 0.0], (0.0, 30.0), ka), NoLimits._stiff_pair();
+            tstops = [24.0], saveat = [23.99], save_end = false, abstol = 1.0e-8, reltol = 1.0e-6
+        )
+        isapprox(s.u[1][2], 100ka / (ka - 0.05) * (exp(-0.05 * 23.99) - exp(-ka * 23.99)); rtol = 1.0e-5)
+    end
     # Two probes at the same time (parallel starts or folds) leave the warning flags as they were,
     # and a fit that starts meanwhile and resets the flags does not make them warn.
     slow = @Model begin

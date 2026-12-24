@@ -78,6 +78,8 @@ Laplace approximation; `Laplace()` computes it faster, so use `level ≥ 3` here
   - `Vector{Int}` (progressive): fit at each level in turn, each fit started from the
     estimate of the previous one; the result is the fit at the last level, e.g.
     `level = [1, 3, 5]`.
+  A fit that ends near a point where an empirical Bayes mode splits into several modes is
+  marked as not converged, and the next level then starts from the starting values.
   The Smolyak weights are signed and the weight at the mode grows with the
   number of random effects `d` (−(d−1) at level 2, e.g. −7 for d = 8). A batch
   whose integrand is far from Gaussian can therefore get a negative signed sum;
@@ -1013,7 +1015,12 @@ function _ghq_warn_nonsmooth(dm::DataModel, batch_infos, θu, const_cache, ll_ca
     θ_re = _symmetrize_psd_params(θu, get_fixed(get_model(dm)))
     any(batch_infos) do info
         get_n_b(info) > 0 || return false
-        m = build_re_measure_from_batch(info, θ_re, const_cache, dm, c)
+        m = try
+            build_re_measure_from_batch(info, θ_re, const_cache, dm, c)
+        catch err   # a scale that is invalid at the start: the fit moves the start later
+            _is_numeric_error(err) || rethrow()
+            return false
+        end
         (m isa CompositeRE && !m.unbounded) || return false
         b0 = _laplace_default_b0(dm, info, θ_re, const_cache, c)
         return _nonsmooth_class(dm, info, θ_re, b0, const_cache, c) == 1
@@ -1333,6 +1340,7 @@ function _fit_model_scalar(
     let f0 = obj(z0, nothing)
         if !isfinite(f0)
             θd = free_parameter_layout(fe; constants = constants).θ0_free_t
+            use_bounds && (θd = _clamp_inside.(θd, lb, ub))
             for λ in (0.5 .^ (1:8)..., 0.0)
                 zλ = _z_from_θt(λ .* θ0_init .+ (1 - λ) .* θd)
                 if isfinite(obj(zλ, nothing))
@@ -1433,6 +1441,13 @@ function _fit_model_scalar(
         string(nameof(typeof(method))), dm, batch_infos, θ_hat_u, ebe_cache.bstar_cache.b_star,
         const_cache, ll_cache; ghq = true
     ) && (converged = false)
+    # Where a mode splits the nodes are spread far too wide, and the fit can end there as a
+    # Laplace fit does. Batches with bounded random effects use another rule.
+    singular = isfinite(final_obj) && !_edge_possible(dm) && _warn_singular_modes(
+        ebe_cache, dm, batch_infos, θ_hat_u, const_cache, ll_cache,
+        string(nameof(typeof(method))); ghq = true
+    )
+    singular && (converged = false)
 
     n_prior = Ref(0)
     let c = ll_cache isa AbstractVector ? ll_cache[1] : ll_cache,
@@ -1470,7 +1485,10 @@ function _fit_model_scalar(
             _natural_from_chart(batch_infos[bi], eb_modes[bi]) for bi in eachindex(batch_infos)
         ]
     )
-    result = GHQuadratureResult(sol, final_obj, niter, raw, rule_check, eb_modes)
+    notes = singular ?
+        merge(rule_check, (; not_converged = ["an empirical Bayes mode is near a point where it splits (-H close to singular)"])) :
+        rule_check
+    result = GHQuadratureResult(sol, final_obj, niter, raw, notes, eb_modes)
     return FitResult(
         method, result, summary, diagnostics,
         store_data_model ? dm : nothing, args,
@@ -1583,6 +1601,11 @@ function _ghq_replay(logs::_GHQHeldLogs)
     return nothing
 end
 
+# Start of the next finer fit: the estimate, but the start of the fit where a mode splits at
+# the estimate, which would hold the next fit as well.
+_ghq_next_start(res, θ0) =
+    haskey(get_notes(res), :not_converged) ? θ0 : get_params(res; scale = :untransformed)
+
 function _ghq_fit_auto(
         dm::DataModel, method::GHQuadrature, args...;
         theta_0_untransformed = nothing, kwargs...
@@ -1623,8 +1646,9 @@ function _ghq_fit_auto(
             break
         end
         m = _with_fields(method, (; level = L2))
+        θ0 = _ghq_next_start(res, theta_0_untransformed)
         res, logs = _ghq_held(
-            () -> _fit_model_scalar(dm, m, args...; theta_0_untransformed = θ̂, kwargs...)
+            () -> _fit_model_scalar(dm, m, args...; theta_0_untransformed = θ0, kwargs...)
         )
     end
     _ghq_replay(logs)
@@ -1717,7 +1741,7 @@ function _ghq_fit_levels(
         res, logs = _ghq_held(
             () -> _fit_model_scalar(dm, inner, args...; theta_0_untransformed = θ0, kwargs...)
         )
-        θ0 = get_params(res; scale = :untransformed)
+        θ0 = _ghq_next_start(res, theta_0_untransformed)
     end
     _ghq_replay(logs)
     return res

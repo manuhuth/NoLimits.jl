@@ -17,6 +17,7 @@ using CairoMakie, AlgebraOfGraphics
 using DataFrames
 using Distributions
 using Random
+import Turing   # needed by VI, an optional dependency of NoLimits
 
 Random.seed!(123)
 

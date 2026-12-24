@@ -43,7 +43,7 @@ underneath gives the trade-offs behind each answer.
 | Method | Random effects | Fixed-effect priors | Integration over the random effects | Relative cost | What you get |
 | --- | --- | --- | --- | --- | --- |
 | [`Laplace`](laplace.md) | required | not used | second-order approximation at the empirical Bayes mode | low | point estimates, EB modes, Wald UQ |
-| [`FOCEI`](focei.md) | required | not used | same approximation with Fisher-information curvature | low | as `Laplace`, cheaper per iteration |
+| [`FOCEI`](focei.md) | required | not used | same approximation with Fisher-information curvature | low | as `Laplace`, not faster in general |
 | [`GHQuadrature`](ghquadrature.md) | required | not used | adaptive sparse-grid Gauss-Hermite quadrature, nodes centered at the empirical Bayes mode; accuracy set by the number of nodes | medium, grows fast with the number of random effects | point estimates with controllable integration error |
 | [`SAEM` / `SAEMMAP`](saem.md) | required | `SAEMMAP` only | Monte Carlo with stochastic approximation | medium | point estimates, sampled random effects |
 | [`MCEM` / `MCEMMAP`](mcem.md) | required | `MCEMMAP` only | Monte Carlo, no curvature assumption | high | point estimates, sampled random effects |
@@ -72,7 +72,7 @@ Several keyword arguments are shared across methods (though not all apply to eve
 - `constants`: fix selected fixed effects to known values (specified on the natural, untransformed scale).
 - `constants_re`: fix selected random-effect levels to known values (available for mixed-effects methods only).
 - `penalty`: L2-style parameter penalties (not supported by `MCMC` or `VI`; use `MAP` for penalized estimation instead). In `SAEM` and `MCEM` a penalized parameter is updated numerically, never in closed form, and is not shifted by the automatic centering of additive random effects. A parameter with a finite user `lb`/`ub` is also excluded from that centering, and an `extra_objective` turns the centering off.
-- `optim_kwargs` (a method constructor option of `MLE`, `MAP`, `Laplace`, `FOCEI`, `GHQuadrature` and `Pooled`): with finite bounds Optimization.jl wraps an Optim.jl optimizer in `Optim.Fminbox`, so `maxiters`, `reltol` and `abstol` act on the outer barrier rounds, not on the inner iterations.
+- `optim_kwargs` (a method constructor option of `MLE`, `MAP`, `Laplace`, `FOCEI`, `GHQuadrature` and `Pooled`): with finite bounds Optimization.jl wraps an Optim.jl optimizer in `Optim.Fminbox`, so `maxiters` limits the outer barrier rounds, not the inner iterations, and `reltol` and `abstol` act on the inner run of each round.
 - `ode_args`, `ode_kwargs`: extra positional arguments (passed after the algorithm, as in `solve(prob, alg, ode_args...)`) and keyword arguments forwarded to the ODE solver during likelihood evaluation. The solver itself is chosen with `set_solver_config`. A model solved fully in closed form (linear ODE fast path) ignores both.
 - `serialization`: `EnsembleSerial()` or `EnsembleThreads()` for parallel evaluation across individuals. Other ensemble algorithms (`EnsembleDistributed()`, `EnsembleSplitThreads()`) raise an `ArgumentError`.
 - `rng`: random-number generator. The default is a fresh `Xoshiro(42)` per call, so stochastic estimators (`SAEM`, `MCEM`, `MCMC`, `VI`, `Multistart`, mini-batch schedules) give the same result on every run, independent of `Random.seed!`. Pass another `rng` for different draws.

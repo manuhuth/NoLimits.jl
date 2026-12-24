@@ -153,6 +153,14 @@ individuals with η built from the flat vector `b`. θ is natural-scale and symm
 With likelihood weights (`DataModel(...; likelihood_weights)`) the per-individual form
 returns `v_i * log p(y_i | θ, η_i)`.
 Returns `-Inf` on solve failure or non-finite density.
+
+Without `cache` the forms for one individual or one batch build a new cache for the whole
+`DataModel` at every call. In a loop build it once:
+
+```julia
+cache = build_likelihood_cache(dm; force_saveat = true)
+ll = sum(conditional_loglikelihood(dm, i, θ, η[i]; cache = cache) for i in eachindex(η))
+```
 """
 conditional_loglikelihood(dm::DataModel, θ::ComponentArray, η; kwargs...) = loglikelihood(
     dm, θ, η; kwargs...
@@ -1469,11 +1477,16 @@ function _dev_laplace_pair(target, θ::ComponentArray, call_kwargs, include_pena
     return (v, g)
 end
 
+# `invokelatest` as in `fit_model`: the helpers of a model that was built in the same call are
+# newer than the caller.
 function objective_and_gradient(
-        method::Union{Laplace, FOCEI}, dm::DataModel, θ::ComponentArray; kwargs...
+        method::Union{Laplace, FOCEI, GHQuadrature, Pooled, MLE, MAP}, dm::DataModel, θ::ComponentArray;
+        kwargs...
     )
-    return _dev_laplace_og(method, dm, θ; kwargs...)
+    return Base.invokelatest(_dev_og, method, dm, θ; kwargs...)
 end
+
+_dev_og(method::Union{Laplace, FOCEI}, dm::DataModel, θ; kwargs...) = _dev_laplace_og(method, dm, θ; kwargs...)
 
 # Shared body for the `dm` and `FitContext` forms (`target` is either).
 function _dev_laplace_og(
@@ -1564,7 +1577,7 @@ function _dev_ghq_kink_warn(o::_DevGHQObjective, θ::ComponentArray)
     return nothing
 end
 
-function objective_and_gradient(
+function _dev_og(
         method::GHQuadrature, dm::DataModel, θ::ComponentArray;
         scale::Union{Symbol, AbstractString} = :untransformed, hessian::Bool = false,
         include_penalty::Bool = false,
@@ -1632,7 +1645,7 @@ function _dev_pooled_strategies(dm::DataModel, θ::ComponentArray, method, rng::
     )
 end
 
-function objective_and_gradient(
+function _dev_og(
         method::Pooled, dm::DataModel, θ::ComponentArray;
         scale::Union{Symbol, AbstractString} = :untransformed, hessian::Bool = false,
         include_penalty::Bool = false,
@@ -1676,7 +1689,7 @@ end
     return ll + lp + _dev_penalty_term(θ, o.include_penalty, o.penalty)
 end
 
-function objective_and_gradient(
+function _dev_og(
         method::Union{MLE, MAP}, dm::DataModel, θ::ComponentArray;
         scale::Union{Symbol, AbstractString} = :untransformed, hessian::Bool = false,
         include_penalty::Bool = false,

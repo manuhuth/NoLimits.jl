@@ -73,6 +73,10 @@ using ForwardDiff
     @test !NoLimits._supports_row_varying_re_groups(
         model_ode, df_basic; primary_id = :ID, time_col = :t
     )
+    df_occ = DataFrame(person = 1, ID = [1, 1, 2, 2], t = 0.0:3.0, y = [0.0, 1.0, 0.0, 1.0])
+    @test_throws r"ID, which varies within primary_id person.*one entry per occasion" DataModel(
+        model_ode, df_occ; primary_id = :person, time_col = :t
+    )
 
     model_ct_hmm = @Model begin
         @fixedEffects begin
@@ -1224,7 +1228,7 @@ end
         c2 = [1.0, 1.0, 3.0, 3.0],
         y = [1.0, 1.1, 0.9, 1.0]
     )
-    @test_throws "missing on every row of ID 2" DataModel(
+    @test_throws r"missing on every row of ID 2.*Leave out these individuals or impute" DataModel(
         model, df_missing_c1; primary_id = :ID, time_col = :t
     )
 end

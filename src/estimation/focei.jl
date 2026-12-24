@@ -1247,8 +1247,9 @@ end
     FisherInformationCurvature(interaction::Bool) <: AbstractCurvature
 
 Curvature that replaces the inner Hessian with the expected-information (Gauss-Newton) form
-`Σ Jᵀ ℐ(φ) J − ∇²log π` - positive-definite by construction and one AD order cheaper than the
-exact Hessian. `interaction=true` gives FOCEI, `false` gives FOCE. See also `FOCEI`.
+`Σ Jᵀ ℐ(φ) J − ∇²log π` - one AD order lower than the exact Hessian, and positive definite
+for `Normal` and `MvNormal` random effects (the prior term of other densities can be negative).
+`interaction=true` gives FOCEI, `false` gives FOCE. See also `FOCEI`.
 """
 struct FisherInformationCurvature <: AbstractCurvature
     interaction::Bool
@@ -1295,7 +1296,8 @@ function _onepass_logdet_derivatives(
             shared_means = shared_means, with_logf = with_logf
         )
         T = promote_type(eltype(θv), eltype(bv))
-        (s === nothing || s[1] === nothing) && return fill(T(NaN), with_logf + length(bv) + nv)
+        # the caller reads the partials only, and those of `T(NaN)` are 0: a gradient of 0
+        (s === nothing || s[1] === nothing) && return fill(NaN * T(NaN), with_logf + length(bv) + nv)
         return with_logf ? vcat(s[3], s[1], _vech(-s[2])) : vcat(s[1], _vech(-s[2]))
     end
     return _onepass_from_F(
@@ -1338,8 +1340,10 @@ First-Order Conditional Estimation with Interaction for random-effects models.
 replaced by the expected-information form `Σ Jᵀ ℐ(φ) J − ∇²log π`, where `J = ∂φ/∂η` is a
 first-order Jacobian of the outcome-distribution parameters and `ℐ(φ)` is the closed-form
 Fisher information of the outcome family.  This drops the per-subject Hessian from
-second-order to first-order automatic differentiation and yields a positive-definite
-curvature by construction.
+second-order to first-order automatic differentiation. The first term is positive
+semidefinite by construction, so the curvature is positive definite for `Normal` and
+`MvNormal` random effects; the prior term of other densities, such as a wide `LogNormal`, can
+be negative.
 
 Set `interaction=false` for FOCE, which evaluates dispersion-type parameters (e.g. a
 residual-error standard deviation) at the random-effects prior mean in the conditional
@@ -1633,7 +1637,9 @@ end
 Objective of `method` at the fixed-effect values `theta`, including the inner empirical-Bayes
 solve, without optimizing. The value is on the scale of [`get_objective`](@ref) (the negative
 approximate marginal log-likelihood, plus `extra_objective` when given), so it
-equals `get_objective(fit_model(dm, method; kwargs...))` at that fit's estimate.
+equals `get_objective(fit_model(dm, method; kwargs...))` at that fit's estimate. An individual
+with several modes can be an exception: they are searched here from the prior mean, not from the
+modes of the fit, and a worse one gives a higher value.
 
 `theta` is on the natural scale: a `ComponentArray` (e.g. `get_params(res; scale = :untransformed)`),
 a `FitParameters`, or a `NamedTuple`/`Dict` as for `theta_0_untransformed`, where fixed effects

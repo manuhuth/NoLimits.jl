@@ -47,6 +47,10 @@ unsupported, and modelled rates or durations (`RATE = -1` or `RATE = -2`) are no
 with `AMT > 0` they are rejected with an error about the signs of `AMT` and `RATE`. Recode such
 rows before use.
 
+The columns `ADDL`, `II` and `SS` are not supported either. Each event row gives one dose, and
+`DataModel` warns when event rows use these columns. Write every additional dose as a row of its
+own; for a steady state write enough doses before the first observation.
+
 There is no `MDV` column. A row is either an observation of the outcome or an event; event rows
 carry `missing` in the outcome column. [Data Model Construction](data-model-construction.md)
 shows a complete event table, and the [ODE Model with Dosing](tutorials/mixed-effects-ode-mcem.md)

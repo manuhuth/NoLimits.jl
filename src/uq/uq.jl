@@ -66,7 +66,7 @@ also reports the log evidence `log p(y)` (`log_evidence`) with its standard erro
 (`log_evidence_se`), and `accepted`, `khat`, `ess`, `rounds` and `random_effect_draws`.
 The weights are accepted if the Pareto k-hat is below 0.7 (Vehtari et al. 2024) and at least
 30 % of the draws are effective. Otherwise a warning is given: do not use the result, use
-MCMC.
+MCMC started at the fit (`method = :mcmc_refit`, with several chains).
 
 Only the fixed effects are corrected, not the random effects. Parameters with
 `calculate_se = false` are part of the weights but are not reported. `DataModel` `weights`
@@ -85,7 +85,8 @@ no draw reached.
   cross-backend alias (e.g. `method=:wald, interval=:equaltail`) is an error.
 - `vcov::Symbol = :auto`: covariance source for Wald UQ (`:hessian` or `:sandwich`).
   `:auto` uses `:sandwich` when the `DataModel` has `weights` or `likelihood_weights` and
-  `:hessian` otherwise.
+  `:hessian` otherwise. The sandwich counts an `extra_objective` of the fit as a penalty, not
+  as data (with a warning).
   With either kind of weights the inverse Hessian of the weighted objective is not a valid
   covariance, so `vcov = :hessian` and `method = :profile` (also reached through
   `interval = :profile`) throw an `ArgumentError`. Valid options there are `method = :wald`
@@ -261,6 +262,8 @@ function compute_uq(
         vcov == :auto && (vcov = weighted ? :sandwich : :hessian)
         vcov in (:hessian, :sandwich) ||
             error("For Wald UQ, vcov must be :hessian or :sandwich.")
+        vcov == :sandwich && _fit_kw(res, :extra_objective, nothing) !== nothing &&
+            @warn "compute_uq: vcov = :sandwich counts the fit's `extra_objective` as a penalty, not as data: it adds curvature, but no variability of the scores. If it stands for data, such as a published result, the standard errors are too small; without weights, vcov = :hessian is then the right choice."
         # every :wald_re Hessian except GHQuadrature's is a Laplace/FOCEI one
         src_w = get_method(res)
         hessian_backend === :ad_gradient && (uq_family(src_w) != :wald_re || src_w isa GHQuadrature) &&

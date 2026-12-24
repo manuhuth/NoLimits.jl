@@ -109,7 +109,8 @@ model = @Model begin
     @randomEffects begin
         η = RandomEffect(
             LogNormal(
-                NN1([x.Age, x.BMI], ζη)[1] + ST1([x.Age, x.BMI], Γη)[1],
+                NN1([(x.Age - 50) / 15, (x.BMI - 27) / 5], ζη)[1] +
+                    ST1([(x.Age - 50) / 15, (x.BMI - 27) / 5], Γη)[1],
                 sη
             );
             column=:ID
@@ -221,6 +222,8 @@ Two related constraints still apply:
 
 - Random effects referenced in `@preDifferentialEquation` or `@DifferentialEquation` may be grouped by `primary_id` or by a coarser column (e.g. site), provided that column is constant within each `primary_id`. Only grouping columns that vary within an individual are rejected.
 - Constant covariates keep their current validation rules: their non-missing values must remain constant within `primary_id` and within every declared `constant_on` grouping.
+
+For effects per occasion in an ODE model, declare one vector per individual, e.g. `κ = RandomEffect(MvNormal(zeros(2), ω^2 * I); column = :ID)`, and pick its entry in `@DifferentialEquation` with a dynamic covariate that holds the occasion number: `ifelse(OCC(t) < 1.5, κ[1], κ[2])` with `OCC = DynamicCovariate(; interpolation = ConstantInterpolation)`. Separate individuals per occasion are correct only if the states are back at their start values when an occasion begins.
 
 ## Where to go next
 

@@ -251,8 +251,13 @@ end
 
     dm = DataModel(model, df; primary_id = :ID, time_col = :t)
 
-    res_mle = fit_model(dm, NoLimits.MLE(optim_kwargs = (; iterations = 5)))
+    # both states start at p = 0.5: a fit cannot separate them
+    res_mle = @test_logs (:warn, r"same emission distribution") match_mode = :any fit_model(
+        dm, NoLimits.MLE(optim_kwargs = (; iterations = 5))
+    )
     @test res_mle isa FitResult
+    @test_logs NoLimits._warn_equal_hidden_states(dm, ComponentArray(p1_r = 0.0, p2_r = 1.0), (;))
+    @test_logs NoLimits._warn_equal_hidden_states(dm, nothing, (; p2_r = 1.0))
 
     res_map = fit_model(dm, NoLimits.MAP(optim_kwargs = (; iterations = 5)))
     @test res_map isa FitResult
@@ -523,6 +528,24 @@ end
     # nested derivatives: forward mode through the filter agrees with its own adjoint
     val(z) = NoLimits._hmm_dt_filter_values(z, ones(Int, n), [1], obs, 2, eltype(z))[1]
     @test ForwardDiff.gradient(val, x)[7:end] ≈ vec(Eb[:, obs]) rtol = 1.0e-10
+    # later rows that prefer the lost state by c log units: 500 needs no log space, 600 takes it, from 950 on the state matters
+    later = findall(obs)[3:end]
+    shifted(c) = (Es = copy(Ev); Es[2, later] .= Ev[1, later] .- c / length(later); Es)
+    for c in (300, 500, 600, 950, 1200)
+        xc = [v0; vec(P); vec(shifted(c)[:, obs])]
+        gc = ForwardDiff.gradient(f, big.(xc))
+        lc, _, Pc, Ec = NoLimits._hmm_dt_filter_values(xc, ones(Int, n), [1], obs, 2, Float64)
+        @test lc ≈ Float64(f(big.(xc))) rtol = 1.0e-12
+        @test NoLimits._hmm_dt_forward_ll(v0, fill(P, n), shifted(c), obs) ≈ lc rtol = 1.0e-12
+        @test Pc[1][1, 2] - Pc[1][1, 1] ≈ Float64(gc[5] - gc[3]) rtol = 1.0e-10
+        @test vec(Ec[:, obs]) ≈ Float64.(gc[7:end]) rtol = 1.0e-10
+        @test NoLimits._hmm_dt_filter_values(Float32.(xc), ones(Int, n), [1], obs, 2, Float32)[1] ≈ lc rtol = 1.0e-5
+    end
+    # no log space for a state that is reached again, or that the data do not ask for
+    @test NoLimits._hmm_lost(-700.0, [0.5, 0.5], [0.0, -900.0], log(0.5)) == -700
+    @test NoLimits._hmm_lost(-700.0, [0.0, 1.0], [-900.0, 0.0], 0.0) == -700
+    @test NoLimits._hmm_lost(-700.0, [0.0, 1.0], [0.0, -600.0], -600.0) > NoLimits._hmm_lost_max(Float64)
+
     # an observation that is impossible under the leading state only
     @test NoLimits._hmm_dt_forward_ll(v0, fill(P, n), [Ev[1:1, :]; [Ev[2, 1:(n - 1)]; -Inf]'], obs) ≈
         Float64(ref(big.(v0), t -> big.(P), big.([Ev[1:1, :]; [Ev[2, 1:(n - 1)]; -Inf]']))) rtol = 1.0e-12
@@ -560,14 +583,34 @@ end
     a, Δ = 0.05, [1.0, 0.5, 1.0, 2.0, 1.0, 1.0, 0.5, 1.0, 2.0]
     Q(a) = [-a a; zero(a) zero(a)]
     E(a, d) = [exp(-a * d) -expm1(-a * d); zero(a) one(a)]
-    lla(a) = ref(big.(v0), t -> E(a, big(Δ[t])), big.(Ev))
-    for r in (a, 150.0), o in ([1, 2], [2, 1])
-        lr, Qo, Evo = Float64(lla(big(r))), Q(r)[o, o], Ev[o, :]
+    for r in (a, 150.0), o in ([1, 2], [2, 1]), Ex in (Ev, shifted(500), shifted(600), shifted(1200))
+        lla(a) = ref(big.(v0), t -> E(a, big(Δ[t])), big.(Ex))
+        lr, Qo, Evo = Float64(lla(big(r))), Q(r)[o, o], Ex[o, :]
         @test NoLimits._hmm_ct_forward_ll(v0[o], Qo, Δ, :auto, Evo, obs) ≈ lr rtol = 1.0e-12
         lc, _, G, Ec = NoLimits._hmm_ct_filter_values([v0[o]; vec(Qo); Δ; vec(Evo[:, obs])], n, 2, :auto, obs, Float64)
         @test lc ≈ lr rtol = 1.0e-12
         @test G[o, o][1, 2] - G[o, o][1, 1] ≈ Float64(ForwardDiff.derivative(lla, big(r))) rtol = 1.0e-10
         @test sum(Ec[:, 2]) ≈ 1
+    end
+
+    # derivatives of the adjoints (Laplace's Hessian and its gradient) where state 1 falls c log units behind
+    # and the last row brings it back: the quotients of the reverse pass must not overflow
+    d1(g, x) = ForwardDiff.derivative(g, x)
+    d2(g, x) = d1(z -> d1(g, z), x)
+    dir = sin.(1:(2 * count(obs)))
+    for c in (200, 370, 500, 650)
+        Ec = copy(Ev)
+        Ec[1, 2:n] .= Ev[2, 2:n]
+        Ec[1, 2] -= c
+        Ec[1, n] += c
+        em(ε) = vec(Ec[:, obs]) .+ ε .* dir
+        dt(ε) = NoLimits._hmm_dt_filter_values([v0; vec(P); em(ε)], ones(Int, n), [1], obs, 2, typeof(ε))[4]
+        ct(ε) = NoLimits._hmm_ct_filter_values([v0; vec(Q(a)); Δ; em(ε)], n, 2, :auto, obs, typeof(ε))[4]
+        for (h, Pt) in ((dt, t -> big.(P)), (ct, t -> E(big(a), big(Δ[t]))))
+            href(ε) = ForwardDiff.gradient(z -> ref(big.(v0), Pt, full(reshape(z, 2, :))), em(ε))
+            @test vec(d1(h, 0.0)[:, obs]) ≈ Float64.(d1(href, big(0.0))) rtol = 1.0e-10
+            @test vec(d2(h, 0.0)[:, obs]) ≈ Float64.(d2(href, big(0.0))) rtol = 1.0e-10
+        end
     end
 
     # Laplace's derivatives in η, which does not enter Q, belong to the same paths as the value
@@ -587,15 +630,16 @@ end
             y ~ ContinuousTimeDiscreteStatesHMM(Q, (Poisson(2 * exp(η)), Poisson(200 * exp(η))), Categorical([1.0, 0.0]), dt)
         end
     end
-    dm = DataModel(model, DataFrame(ID = 1, t = cumsum(Δ), dt = Δ, y = ys); primary_id = :ID, time_col = :t)
-    θ, cache = NoLimits.get_θ0_untransformed(dm.model.fixed.fixed), build_ll_cache(dm)
-    f(η) = NoLimits._loglikelihood_individual(dm, 1, θ, ComponentArray(η = η), cache)
     lp(m, y, η) = ismissing(y) ? zero(η) : y * (log(m) + η) - m * exp(η) - log(factorial(big(y)))
-    fref(η) = ref(big.(v0), t -> E(big(a), big(Δ[t])), [lp(m, y, η) for m in (big(2), big(200)), y in ys])
-    d2(g, x) = ForwardDiff.derivative(z -> ForwardDiff.derivative(g, z), x)
-    for η in (0.0, 0.1)
-        @test f(η) ≈ Float64(fref(big(η))) rtol = 1.0e-10
-        @test ForwardDiff.derivative(f, η) ≈ Float64(ForwardDiff.derivative(fref, big(η))) rtol = 1.0e-10
-        @test d2(f, η) ≈ Float64(d2(fref, big(η))) rtol = 1.0e-10
+    for ys in (ys, [3, 2, 250, missing, 210, 190, 205, 200, 180])      # state 1 is needed again, or not
+        dm = DataModel(model, DataFrame(ID = 1, t = cumsum(Δ), dt = Δ, y = ys); primary_id = :ID, time_col = :t)
+        θ, cache = NoLimits.get_θ0_untransformed(dm.model.fixed.fixed), build_ll_cache(dm)
+        fη(η) = NoLimits._loglikelihood_individual(dm, 1, θ, ComponentArray(η = η), cache)
+        fref(η) = ref(big.(v0), t -> E(big(a), big(Δ[t])), [lp(m, y, η) for m in (big(2), big(200)), y in ys])
+        for η in (0.0, 0.1)
+            @test fη(η) ≈ Float64(fref(big(η))) rtol = 1.0e-10
+            @test ForwardDiff.derivative(fη, η) ≈ Float64(ForwardDiff.derivative(fref, big(η))) rtol = 1.0e-10
+            @test d2(fη, η) ≈ Float64(d2(fref, big(η))) rtol = 1.0e-10
+        end
     end
 end

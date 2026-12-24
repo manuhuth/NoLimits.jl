@@ -465,6 +465,11 @@ end
     expected = 1.0 / (length(ys) / θ̂.σ^2 + k)
     @test isapprox(get_uq_vcov(uq; scale = :transformed)[1, 1], expected; rtol = 1.0e-4)
 
+    # the sandwich has the term in the Hessian but not in the scores
+    @test_logs (:warn, r"counts the fit's .extra_objective. as a penalty") match_mode = :any compute_uq(
+        res; vcov = :sandwich, n_draws = 20
+    )
+
     # Without the term the same fit gives the plain 1/(n/σ̂²).
     res0 = fit_model(dm, NoLimits.MLE())
     uq0 = compute_uq(res0; method = :wald, n_draws = 20, rng = Random.Xoshiro(3))

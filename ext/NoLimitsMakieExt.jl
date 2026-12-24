@@ -62,7 +62,7 @@ using NoLimits: COLOR_ACCENT, COLOR_CI, COLOR_PRIMARY, COLOR_REFERENCE, COLOR_SE
     _flatten_param_with_labels, _float_if_real, _get_dm, _get_observable,
     _get_x_values,
     _histogram_xy, _hmm_filtered_row_dist, _hmm_with_prior, _individual_id, _interp_linear, _is_bernoulli,
-    _is_discrete, _is_hmm_dist,
+    _is_bayesvem_fit, _is_discrete, _is_hmm_dist,
     _is_posterior_draw_fit,
     _kde_xy, _kernel_quantiles, _level_to_individual, _level_values_from_eta, _re_diag_coords, _re_diag_ebe, _re_diag_names, _marginal_colors,
     _marginal_label,

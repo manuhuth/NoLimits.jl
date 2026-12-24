@@ -552,6 +552,11 @@ end
     h = 1.0e-3
     exact = log(h * sum(η -> pdf(Normal(exp(η), θ.σ), y) * pdf(Normal(0.0, θ.ω), η), -10.0:h:10.0))
     @test NoLimits.get_marginal_likelihood(dm, res) ≈ exact atol = 1.0e-2
+    # A NaN curvature gives no rule; `get_marginal_likelihood` halved the NaN scale for ever.
+    _, infos, cc = NoLimits._build_re_batch_infos(dm, NamedTuple())
+    @test NoLimits.build_centered_re_measure(
+        [1.5], infos[1], 1, θ, cc, dm, build_ll_cache(dm); H_star = fill(NaN, 1, 1)
+    ) === nothing
 end
 
 # #176: adaptive centering is skipped when a crossed batch is not purely Gaussian, and the
