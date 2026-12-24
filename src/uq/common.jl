@@ -593,7 +593,8 @@ function _hessian_from_objective(
             xv = Float64.(x)
             try
                 return Float64.(ForwardDiff.gradient(obj, xv))
-        catch
+        catch err
+                err isa InterruptException && rethrow()
                 # gradient step defaults, not the coarser Hessian ones (#461)
                 return _gradient_fd_from_obj(obj, xv; max_tries = fd_max_tries)
         end
@@ -609,6 +610,7 @@ function _hessian_from_objective(
             )
             return Matrix{Float64}(0.5 .* (H .+ H')), :forwarddiff
         catch err
+            err isa InterruptException && rethrow()
             @warn "ForwardDiff Hessian failed in compute_uq; falling back to finite-difference Hessian from gradients." error = sprint(
                 showerror, err
             )
@@ -632,16 +634,19 @@ function _gradient_from_objective(
         fd_rel_step::Real = 1.0e-6,
         fd_max_tries::Int = 8
     )
-    try
-        return Float64.(ForwardDiff.gradient(obj, x0))
-    catch
-        return _gradient_fd_from_obj(
-            obj, x0;
-            abs_step = fd_abs_step,
-            rel_step = fd_rel_step,
-            max_tries = fd_max_tries
-        )
+    g = try
+        Float64.(ForwardDiff.gradient(obj, x0))
+    catch err
+        err isa InterruptException && rethrow()
+        nothing
     end
+    g !== nothing && all(isfinite, g) && return g
+    return _gradient_fd_from_obj(
+        obj, x0;
+        abs_step = fd_abs_step,
+        rel_step = fd_rel_step,
+        max_tries = fd_max_tries
+    )
 end
 
 function _uq_mcmc_warmup(res::FitResult)

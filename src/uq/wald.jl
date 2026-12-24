@@ -752,8 +752,7 @@ function _compute_uq_wald_no_re(
                 # plain `isa AbstractVector` test would wrongly try to index it.
                 η_i = is_pooled ? η[i] : η
                 ll_i = _loglikelihood_individual(dm, i, θu, η_i, ll_cache_local)
-                ll_i == -Inf && return Inf
-                return Float64(-ll_i)
+                return -ll_i   # Float64(::Dual) would throw and force finite differences
             end
             g = _gradient_from_objective(
                 obj_i, xhat_active;

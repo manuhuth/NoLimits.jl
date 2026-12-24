@@ -906,7 +906,7 @@ end
     @test get_uq_vcov(uq; scale = :transformed) ≈ _uq_exact_vcov(
         (q, y) -> -sum(logpdf.(Normal(q[1], exp(q[2])), y)), [df.y[df.ID .== i] for i in 1:4],
         collect(get_params(res; scale = :transformed)), :sandwich
-    ) rtol = 1.0e-3
+    ) rtol = 1.0e-12   # exact scores, no finite differences
     d = get_uq_diagnostics(uq)
     @test d.vcov == :sandwich
 end

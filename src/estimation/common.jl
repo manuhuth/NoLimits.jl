@@ -912,12 +912,17 @@ end
 # is nondeterministic, so `f` must write results by `k` and callers reduce afterwards.
 function _greedy_foreach(f, n::Int, ntasks::Int)
     next = Threads.Atomic{Int}(0)
-    @sync for c in 1:min(ntasks, n)
-        Threads.@spawn while true
-            k = Threads.atomic_add!(next, 1) + 1
-            k > n && break
-            f(k, c)
+    try
+        @sync for c in 1:min(ntasks, n)
+            Threads.@spawn while true
+                k = Threads.atomic_add!(next, 1) + 1
+                k > n && break
+                f(k, c)
+            end
         end
+    catch
+        next[] = n   # Ctrl-C reaches only the waiting caller: the tasks must not take new items
+        rethrow()
     end
     return nothing
 end

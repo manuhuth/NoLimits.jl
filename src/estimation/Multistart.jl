@@ -950,6 +950,10 @@ function fit_model(ms::Multistart, dm::DataModel, method::FittingMethod, args...
                 dm, method, args...; theta_0_untransformed = starts[i], _ad_hint = false, local_kwargs...
             )
             by_laplace && (laplace_lls[i] = _multistart_laplace_score(dm, results[i]))
+            # The solution's `cache` holds the objective with the likelihood and EB caches.
+            r = results[i].result
+            r isa StandardOptimizationResult &&
+                (results[i] = _with_fields(results[i], (; result = _with_result(r; solution = _strip_solution(r.solution)))))
         catch err
             if err isa InterruptException
                 interrupted[] = true
