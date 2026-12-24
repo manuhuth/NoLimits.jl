@@ -1035,21 +1035,18 @@ end
     fx, ok, _, stalled = NoLimits._vem_newton_finish!(fq, (G, z) -> (G .= [z[1], 1.0e6 * z[2]]), x, lo, hi, 50, 1.0e-5, 1.0e-8)
     @test !stalled
     @test ok && fx < 1.0e-8 && maximum(abs, x) < 1.0e-4
-    # #734: with the curvature of a cheaper gradient the optimum is still that of f. A wrong one
-    # is replaced by the curvature of f.
+    # #734: with the curvature of a cheaper gradient the optimum is still that of f
     ng = Ref(0)
     fc = z -> (z[1] - 1)^2 + (z[1] - 1)^4 / 4 + 2 * (z[2] + 0.5)^2
     gc! = (G, z) -> (ng[] += 1; G .= [2 * (z[1] - 1) + (z[1] - 1)^3, 4 * (z[2] + 0.5)])
-    for c in (1.1, -1.0)
-        x, ng[] = [-1.0, 1.0], 0
-        fx, ok, _, _ = NoLimits._vem_newton_finish!(
-            fc, gc!, x, lo, hi, 50, 1.0e-6, 1.0e-12;
-            curv! = (G, z) -> (G .= c .* [2.0 * (z[1] - 1.02), 4.0 * (z[2] + 0.48)]), ctol = 1.0e-9
-        )
-        @test ok
-        @test x ≈ [1.0, -0.5] atol = 1.0e-5
-        @test ng[] <= 8   # 15 without `curv!`
-    end
+    x = [-1.0, 1.0]
+    fx, ok, _, _ = NoLimits._vem_newton_finish!(
+        fc, gc!, x, lo, hi, 50, 1.0e-6, 1.0e-12;
+        curv! = (G, z) -> (G .= 1.1 .* [2.0 * (z[1] - 1.02), 4.0 * (z[2] + 0.48)])
+    )
+    @test ok
+    @test x ≈ [1.0, -0.5] atol = 1.0e-5
+    @test ng[] <= 8   # 15 without `curv!`
 end
 
 @testset "VEM: threaded fit equals serial bitwise" begin

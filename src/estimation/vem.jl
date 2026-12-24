@@ -137,8 +137,8 @@ effects: no inner mode finding or Hessian per objective evaluation, unlike Lapla
   start), `refine_nodes` multivariate-t draws (ν = `is_df`) otherwise. With an Optim.jl optimizer
   and at most 50 fixed-effect coordinates, the optimizer stage and the curvature of the Newton
   finish use 5 / 3² / 3³ or 9 / 5² / 5³ nodes where the marginal log-likelihood at the start agrees
-  with the full rule to 0.5. The finish itself uses all nodes, so the estimate is the optimum of the
-  full rule. As for
+  with the full rule to 0.5. The finish itself uses all nodes, and the optimizer continues with all
+  nodes if it fails, so the estimate is the optimum of the full rule. As for
   `GHQuadrature(level = :auto)`, when every batch has one random effect the node count is
   raised (n → 2n + 1, at most 4 times; the refinement is refitted from the estimate) until
   the marginal log-likelihood at the estimate changes by at most 0.01 between two rules (a
@@ -1070,12 +1070,11 @@ end
 # its line search (a new one costs p gradients; M14: 5 steps with central differences, 2p
 # gradients each, took 33 of 50 s of the fit). Converged when |g|∞ ≤ gtol on the free
 # coordinates, or when the predicted or the achieved decrease of a Newton step is at most
-# rtol max(|f|, 1). `curv!`: a cheaper gradient for the curvature of the first 3 iterations, or
-# until its step fails although it predicts a decrease above `ctol`.
+# rtol max(|f|, 1). `curv!`: a cheaper gradient for the curvature of the first 3 iterations.
 # Returns (f(x), converged, iterations, stalled); stalled: no step size decreased f.
 function _vem_newton_finish!(
         f, grad!, x::Vector{Float64}, lb, ub, nmax::Int, gtol::Float64, rtol::Float64;
-        curv! = nothing, ctol::Float64 = 0.0
+        curv! = nothing
     )
     p = length(x)
     fx = f(x)
@@ -1136,7 +1135,6 @@ function _vem_newton_finish!(
         if !(isfinite(fn) && fn <= fx - 1.0e-4 * α * pred)
             # a kept curvature failed: retry from x with a new one
             reused && (keep = false; gmax_prev = Inf; continue)
-            curv! === nothing || pred / 2 <= ctol || (curv! = nothing; gmax_prev = Inf; continue)
             # line search failed: stalled, the post-fit probes decide convergence (#638)
             return fx, pred / 2 <= tol, it - 1, pred / 2 > tol
         end
@@ -1910,7 +1908,7 @@ function _fit_model(
                 fx, ok, nit, stalled = _vem_newton_finish!(
                     fr, (G, z) -> fgr!(nothing, G, z), x, lb, ub, nmax,
                     Float64(get(okw, :g_abstol, 1.0e-5)), rtol;
-                    curv! = coarse ? few_grad! : nothing, ctol = method.refine_tol
+                    curv! = coarse ? few_grad! : nothing
                 )
                 its += nit
             else
@@ -1928,10 +1926,12 @@ function _fit_model(
             end
         end
         xr, fθ, newton_ok, refine_iters, refine_retcode, newton_stalled = refine_from(xθ0; coarse = grid !== nothing)
-        if grid !== nothing && !(isfinite(fθ) && fθ <= nll_joint && (newton_ok || newton_stalled))
-            # the fewer nodes led away from the optimum
-            grid = nothing
-            xr, fθ, newton_ok, its, refine_retcode, newton_stalled = refine_from(xθ0)
+        if grid !== nothing && !(newton_ok && isfinite(fθ) && fθ <= nll_joint)
+            # the finish failed, e.g. at the noise of an ODE solution, or the fewer nodes led away
+            # from the optimum: continue with all nodes from the better point
+            better = isfinite(fθ) && fθ <= nll_joint
+            better || (grid = nothing)
+            xr, fθ, newton_ok, its, refine_retcode, newton_stalled = refine_from(better ? xr : xθ0)
             refine_iters += its
         end
         # #430: the gradient in log sd vanishes as an RE sd goes to 0, so a fit from a tiny
