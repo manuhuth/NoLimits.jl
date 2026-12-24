@@ -5088,7 +5088,7 @@ function (cr::_CrossingReset)()
         cr.refs[k][] = cr.tinits[k]
     end
     cr.events === nothing ||
-        copyto!(get_infusion_rates(cr.events), get_init_infusion_rates(cr.events))
+        _has_infusions(cr.events) && copyto!(get_infusion_rates(cr.events), get_init_infusion_rates(cr.events))
     return nothing
 end
 
@@ -5566,7 +5566,7 @@ end
 # solve tails (flat-p templates + saveat + crossings vs dense) stay at each call site.
 @inline function _solve_preamble(
         dm::DataModel, ind::Individual, θ, η_ind, pre, helpers, model_funs, events,
-        layout_hint = nothing
+        layout_hint = nothing, dyn = get_dyn(get_series(ind))
     )
     model = get_model(dm)
     const_cov = get_const_cov(ind)
@@ -5575,7 +5575,7 @@ end
         random_effects = η_ind,
         constant_covariates = const_cov,
         varying_covariates = merge(
-            (t = get_vary(get_series(ind)).t[1],), get_dyn(get_series(ind))
+            (t = get_vary(get_series(ind)).t[1],), dyn
         ),
         helpers = helpers,
         model_funs = model_funs,
@@ -5734,9 +5734,13 @@ function _ll_solve_de(
     model = get_model(dm)
     ind = get_individuals(dm)[idx]
     events = cache.event_cbs === nothing ? nothing : cache.event_cbs[idx]
+    # the interpolants owned by this cache (`_build_vary_cache_individual`): evaluating one can
+    # write to it, and concurrent fits share the DataModel's
+    dyn, rows = get_dyn(get_series(ind)), cache.vary_cache[idx]
+    isempty(dyn) || isempty(rows) || (dyn = NamedTuple{keys(dyn)}(rows[1]))
     compiled, u0, cb, infusion_rates = _solve_preamble(
         dm, ind, θ, η_ind, pre, cache.helpers, cache.model_funs, events,
-        cache.state_layout
+        cache.state_layout, dyn
     )
     # T must cover the vars eltype too (η/θ can enter the RHS without entering
     # u0) — pack once with the promoted type, reuse for template and remake.
@@ -5780,7 +5784,8 @@ function _ll_solve_de(
     eager = infusion_rates !== nothing
     if isempty(crossings)
         prob = cache.prob_templates === nothing ? nothing : cache.prob_templates[idx]
-        if prob === nothing
+        # Bool, integer and tuple preDE values sit in the layout and can change with θ and η.
+        if prob === nothing || _flat_rhs_layout(prob.f.f) !== layout
             saveat_use = _ll_saveat(cache, idx, ind)
             tstops = (saveat_use === nothing && cache.dense_tstops !== nothing) ?
                 cache.dense_tstops[idx] : get_tstops(ind)

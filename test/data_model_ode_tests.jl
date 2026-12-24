@@ -863,3 +863,62 @@ end
     )
     @test NoLimits._validate_prede_random_effects(model, df, :ID) === nothing
 end
+
+@testset "constant covariate vector in a numerically solved DE" begin
+    model = @Model begin
+        @fixedEffects begin
+            r = RealNumber(0.5; scale = :log)
+            σ = RealNumber(0.3; scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+            x = ConstantCovariateVector([:WT, :AGE]; constant_on = :ID)
+        end
+        @DifferentialEquation begin
+            D(x1) ~ r * (x.WT / 70) * x1 * (1 - x1 / 10)
+        end
+        @initialDE begin
+            x1 = 1.0
+        end
+        @formulas begin
+            y ~ Normal(x1(t), σ)
+        end
+    end
+    ts = collect(0.0:1.0:7.0)
+    mean_y = 10 ./ (1 .+ 9 .* exp.(-0.6 .* ts))
+    df = DataFrame(ID = 1, t = ts, WT = 84.0, AGE = 40.0, y = mean_y .+ 0.1 .* sin.(3 .* ts))
+    dm = DataModel(set_solver_config(model; alg = Tsit5()), df; primary_id = :ID, time_col = :t)
+    θ = NoLimits.get_θ0_untransformed(dm.model.fixed.fixed)
+    @test NoLimits.conditional_loglikelihood(dm, 1, θ, ComponentArray()) ≈ sum(logpdf.(Normal.(mean_y, 0.3), df.y)) rtol = 1.0e-4
+end
+
+@testset "a solve does not write to the interpolants of the DataModel" begin
+    model = @Model begin
+        @fixedEffects begin
+            k = RealNumber(0.5; scale = :log)
+            σ = RealNumber(0.3; scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+            w = DynamicCovariate(; interpolation = LagrangeInterpolation)
+        end
+        @DifferentialEquation begin
+            D(x1) ~ -k * tanh(x1) + w(t)
+        end
+        @initialDE begin
+            x1 = 1.0
+        end
+        @formulas begin
+            y ~ Normal(x1(t), σ)
+        end
+    end
+    ts = collect(0.0:1.0:7.0)
+    df = DataFrame(ID = fill(1, 8), t = ts, w = 1.0 .+ 0.5 .* sin.(ts), y = 1.0 .+ 0.3 .* ts)
+    dm = DataModel(set_solver_config(model; alg = Tsit5()), df; primary_id = :ID, time_col = :t)
+    θ = NoLimits.get_θ0_untransformed(dm.model.fixed.fixed)
+    # concurrent fits share the DataModel: a solve must not write to its interpolants
+    itp = NoLimits.get_dyn(NoLimits.get_series(NoLimits.get_individuals(dm)[1])).w
+    fill!(itp.idxs, 0)
+    @test isfinite(NoLimits._loglikelihood_individual(dm, 1, θ, ComponentArray(), build_ll_cache(dm; force_saveat = true)))
+    @test all(iszero, itp.idxs)
+end

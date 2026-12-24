@@ -1782,10 +1782,11 @@ function _build_callbacks(
     infusion_rates = zeros(Float64, n_states)
     infusion_rates .+= init_rate_starts
     init_infusion_rates = copy(infusion_rates)
+    has_infusions = !isempty(rate_delta_by_time) || any(!iszero, init_infusion_rates)
     # Every solve restarts from the t0 rates, also one that the AD rules start on their own
     # (Enzyme's sensitivity re-solve would otherwise begin with the end-of-solve rates).
     reset_rates! = function (c, u, t, integrator)
-        copyto!(infusion_rates, init_infusion_rates)
+        has_infusions && copyto!(infusion_rates, init_infusion_rates)
         SciMLBase.u_modified!(integrator, false)
         return nothing
     end
@@ -1885,7 +1886,7 @@ end
     callbacks.init_bolus !== nothing && @inbounds for (idx, val) in callbacks.init_bolus
         u0[idx] += val
     end
-    copyto!(callbacks.infusion_rates, callbacks.init_infusion_rates)
+    _has_infusions(callbacks) && copyto!(callbacks.infusion_rates, callbacks.init_infusion_rates)
     return u0
 end
 
@@ -1894,7 +1895,9 @@ end
 # in parallel take a private copy; deepcopy keeps the struct field and the closure's
 # captured buffer pointing at the same new vector.
 @inline _private_event_callbacks(::Nothing) = nothing
-_private_event_callbacks(e::EventCallbacks) = deepcopy(e)
+_private_event_callbacks(e::EventCallbacks) = _has_infusions(e) ? deepcopy(e) : e
+# Without infusions the rates stay zero and are never written, so the schedule can be shared.
+_has_infusions(e::EventCallbacks) = !isempty(e.rate_delta_by_time) || any(!iszero, e.init_infusion_rates)
 
 # Non-DE models ignore event rows, so their RE levels come from observation rows only.
 _re_rows(model, rows, obs_rows) = (model.de.de === nothing && !isempty(obs_rows)) ? obs_rows : rows

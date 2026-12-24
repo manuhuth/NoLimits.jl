@@ -731,3 +731,34 @@ end
     NoLimits._narrow_sim_cols!(df, types)
     @test df.n == [7, 2] && eltype(df.n) == Int
 end
+
+@testset "simulate_data returns NaN where the ODE solve fails" begin
+    model = @Model begin
+        @fixedEffects begin
+            k = RealNumber(0.1, scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @randomEffects begin
+            η = RandomEffect(Normal(0.0, 1.0); column = :ID)
+        end
+        @DifferentialEquation begin
+            D(x1) ~ k * exp(η) * x1^2
+        end
+        @initialDE begin
+            x1 = 1.0
+        end
+        @formulas begin
+            y ~ Normal(x1(t), 0.1 * x1(t))
+        end
+    end
+    df = DataFrame(ID = repeat(1:3; inner = 3), t = repeat([0.0, 2.0, 4.0], 3), y = 1.0)
+    dm = DataModel(set_solver_config(model; alg = Tsit5()), df; primary_id = :ID, time_col = :t)
+    # x = 1 / (1 - k exp(η) t) blows up before t = 4 for the second individual only
+    _, sim = Test.collect_test_logs(
+        () -> simulate_data(dm; random_effects = (; η = Dict(1 => 0.0, 2 => 2.0, 3 => 0.0)), rng = Xoshiro(1))
+    )
+    @test all(isnan, sim.y[4:6])
+    @test all(isfinite, sim.y[[1:3; 7:9]])
+end

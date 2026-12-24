@@ -202,9 +202,14 @@ function _simulate_sol_accessors(dm::DataModel, idx::Int, θ, η; tspan = nothin
             _solve_with_fallback(prob, alg, solver_cfg.fallback_alg, solver_cfg.args, reset!; sc..., solve_kwargs...) :
             _solve_with_fallback(prob, alg, solver_cfg.fallback_alg, solver_cfg.args, reset!; sc..., solve_kwargs..., callback = cb)
     end
-    _nan_if_failed!(sol, idx)
+    SciMLBase.successful_retcode(sol) || (_nan_if_failed!(sol, idx); return _FailedSolve())
     return _sim_acc_extended(dm, idx, θ, η, tspan, _sol_accessors_with_crossings(model, sol, compiled, θ, η, const_cov; tend = last(get_tspan(ind))))
 end
+
+# Stands for the accessors of a failed solve: its outcomes are NaN without evaluating the
+# formulas, since most outcome distributions reject NaN parameters.
+struct _FailedSolve end
+_nan_cell(cell) = cell isa AbstractArray ? fill(NaN, size(cell)) : NaN
 
 # Shared per-(i, row, col) simulation body for both individual simulators. `check_df`
 # supplies the missing-status source, `store(col, i, row, val)` records a drawn value,
@@ -223,6 +228,18 @@ function _simulate_obs_rows!(
     rowwise_re = _needs_rowwise_random_effects(dm, idx; obs_only = true)
     hmm_states = Dict{Symbol, Int}()
     hmm_probs = Dict{Symbol, Vector{Float64}}()
+    if sol_accessors isa _FailedSolve
+        for (i, row) in enumerate(obs_rows), col in obs_cols
+            cell = check_df[row, col]
+            if !replace_missings && ismissing(cell)
+                on_missing(col, i, row)
+            else
+                val = _nan_cell(cell)
+                store(col, i, row, replace_missings ? val : _keep_missing_components(val, cell))
+            end
+        end
+        return nothing
+    end
     for (i, row) in enumerate(obs_rows)
         vary = _varying_at(dm, ind, i, row)
         η_row = _row_random_effects_at(dm, idx, i, η, rowwise_re; obs_only = true)

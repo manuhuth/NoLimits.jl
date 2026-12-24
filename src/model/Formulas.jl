@@ -631,6 +631,10 @@ function _hoist_lift(ex, blocked::Set{Symbol}, bound::Set{Symbol}, names, exprs,
             end
         end
     end
+    # Only the condition always runs: a call lifted out of a branch would lose its guard.
+    ex.head in (:if, :&&, :||) && return Expr(
+        ex.head, _hoist_lift(ex.args[1], blocked, bound, names, exprs, memo, taken), ex.args[2:end]...
+    )
     inner = ex.head in (:->, :generator) ? union(bound, _hoist_binders(ex)) : bound
     out = Any[]
     for (i, a) in enumerate(ex.args)

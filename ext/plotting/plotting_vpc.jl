@@ -253,6 +253,13 @@ function plot_vpc(
             end
         end
 
+        bad = isnan.(sim_y_all)
+        if any(bad)
+            @warn "plot_vpc: $(count(bad)) of $(length(bad)) simulated values of $(obs_name) are NaN (failed ODE solves) and are left out of the bands."
+            keepat!(sim_x_all, .!bad)
+            keepat!(sim_y_all, .!bad)
+        end
+
         # percentile lines by line style (one legend entry per percentile group)
         groups = _vpc_percentile_groups(percentiles)
         lines_df = Dict(ls => _tidy() for ls in _VPC_LINESTYLES)
