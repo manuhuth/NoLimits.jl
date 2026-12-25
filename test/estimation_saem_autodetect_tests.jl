@@ -354,7 +354,7 @@ end
     m1 = SAEM(
         louis_draws = 50,
         maxiters = 1, t0 = 1, sa_burnin_iters = 0, sampler = frozen, mcmc_steps = 1,
-        progress = false, sa_anneal_alpha = 0.0, laplace_finish = false
+        progress = false, sa_anneal_alpha = 0.0
     )
     S2 = [sum(E .^ 2) sum(E .* F); sum(E .* F) sum(F .^ 2)] ./ 2
     # the developer API gives the same M-step without the scale step (#591, #613)
@@ -739,7 +739,7 @@ end
         # about 0.7; the average of log(s) would be below 0.4.
         if dy == :(Normal(a + η, sqrt(s)))
             r = fit_model(
-                dm_ext, NoLimits.SAEM(; maxiters = 1, t0 = 1, sa_burnin_iters = 0, progress = false, louis = false, laplace_finish = false);
+                dm_ext, NoLimits.SAEM(; maxiters = 1, t0 = 1, sa_burnin_iters = 0, progress = false, louis = false);
                 rng = Random.Xoshiro(1), store_eb_modes = false
             )
             @test NoLimits.get_params(r; scale = :untransformed).s ≈ sqrt(0.7) rtol = 0.02
@@ -1453,6 +1453,17 @@ end
     s = start(8.0, 7.0)
     @test s.m1 ≈ 3.0 atol = 0.1
     @test s.p ≈ 0.6 atol = 0.05
+    # a constant holds from the first split on, and mini-batches start from the given components
+    fixed = only(NoLimits._saem_mixture_init(dm, θ, [:m2, :ω, :p, :σ]))
+    split(schedule) = NoLimits._saem_mixture_start(
+        dm2, ComponentArray(; m1 = 8.0, m2 = 7.0, ω = 2.0, p = 0.1, σ = 0.3), [fixed], nothing, NamedTuple(), Random.Xoshiro(1);
+        constants = (; σ = 0.3, m1 = 0.05), penalty = NamedTuple(), ode_args = (), ode_kwargs = NamedTuple(),
+        serialization = EnsembleSerial(), schedule
+    )
+    s = split(:all)
+    @test s.m1 == 0.05
+    @test s.m2 ≈ 3.0 atol = 0.1
+    @test split(3).m1 == 8.0
 end
 
 @testset "SAEM closed form: maps that the update does not fit" begin

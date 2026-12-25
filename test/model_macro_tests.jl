@@ -396,6 +396,33 @@ end
             end
         )
     end
+    # The same for a signal, a node and an outcome.
+    Core.eval(mod_g, :(sig_g = 3.0; node_g = 3.0; out_g = 3.0))
+    for loc in (:sig_g, :node_g, :out_g)
+        @test_throws "RandomEffect `η` references $(loc)" Core.eval(
+            mod_g, quote
+                @Model begin
+                    @covariates begin
+                        t = Covariate()
+                    end
+                    @randomEffects begin
+                        η = RandomEffect(Normal($loc, 1.0); column = :ID)
+                    end
+                    @DifferentialEquation begin
+                        sig_g(t) = 2 * x1
+                        D(x1) ~ -exp(η) * x1
+                    end
+                    @initialDE begin
+                        x1 = 1.0
+                    end
+                    @formulas begin
+                        node_g = sig_g(t)
+                        out_g ~ Normal(node_g, 1.0)
+                    end
+                end
+            end
+        )
+    end
     # A state `I` leaves `I` the identity matrix, unless the calling module has its own `I`.
     sir = quote
         @Model begin

@@ -415,7 +415,7 @@ end
             builtin_stats = :auto,
             store_diagnostics = true, diagnostics_every = 1,
             sa_anneal_iters = aiters, sa_anneal_alpha = alpha,
-            sa_anneal_schedule = :exponential, sa_anneal_targets = (; omega = alpha), laplace_finish = false
+            sa_anneal_schedule = :exponential, sa_anneal_targets = (; omega = alpha)
         )
     )
     θ = NoLimits.get_params(res; scale = :untransformed)

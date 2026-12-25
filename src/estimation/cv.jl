@@ -1212,8 +1212,9 @@ function fit_cv(
     end
 
     unconverged = [fr.fold for fr in fold_results if fr.converged === false]
+    why = method isa MCMC ? "the chains disagree or have too few effective draws there" : "these parameters are not the optimum"
     isempty(unconverged) ||
-        @warn "fit_cv: the training fit did not converge in $(length(unconverged)) of $(n_folds) folds ($(join(unconverged, ", "))); their scores are included, although these parameters are not the optimum."
+        @warn "fit_cv: the training fit did not converge in $(length(unconverged)) of $(n_folds) folds ($(join(unconverged, ", "))); their scores are included, although $(why)."
 
     # A fold that scored nothing has no score columns.
     scored_dfs = [fr.obs_scores for fr in fold_results if nrow(fr.obs_scores) > 0]

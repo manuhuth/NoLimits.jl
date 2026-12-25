@@ -61,6 +61,31 @@ const _VS_NN_VEC = @Model begin
     end
 end
 
+# the weights also in a condition of the formulas
+const _VS_NN_COND = @Model begin
+    @fixedEffects begin
+        V = RealNumber(10.0, scale = :log)
+        σ = RealNumber(0.2, scale = :log)
+        ω = RealNumber(0.2, scale = :log)
+        ζ = FFNNParameters((_VS_NNET, 4, _VS_NNET); function_name = :NNvs)
+    end
+    @covariates begin
+        t = Covariate()
+    end
+    @randomEffects begin
+        η = RandomEffect(Normal(0.0, ω); column = :ID)
+    end
+    @DifferentialEquation begin
+        D(x) ~ exp(η) * NNvs(x ./ 100.0, ζ) .- 0.1 .* x
+    end
+    @initialDE begin
+        x = [100.0, 0.0]
+    end
+    @formulas begin
+        y ~ Normal(ifelse(NNvs([0.5, 0.5], ζ)[1] > -1.0e6, x(t)[1], x(t)[2]) / V, σ)
+    end
+end
+
 const _VS_NN_SCA = @Model begin
     @fixedEffects begin
         V = RealNumber(10.0, scale = :log)
@@ -566,6 +591,11 @@ end
             return collect(r.grad)
         end
         @test all(isfinite, g[2]) && isapprox(g[1], g[2]; rtol = 1.0e-7)
+        # the same likelihood, but a use of the weights that this route cannot see
+        dm = DataModel(set_solver_config(_VS_NN_COND; kwargs = (; reltol = 1.0e-10, abstol = 1.0e-10)), _VS_DF; primary_id = :ID, time_col = :t)
+        cache = build_ll_cache(dm; force_saveat = true)
+        r = NoLimits._laplace_grad_batch(dm, infos[1], θ, [0.1], cc, cache, nothing, 1; hmode)
+        @test isapprox(collect(r.grad), g[2]; rtol = 1.0e-7)
     end
 end
 

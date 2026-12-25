@@ -11,6 +11,10 @@ using OptimizationNLopt: NLopt
 using Random
 using SciMLBase
 
+struct _BarePrior <: ContinuousMultivariateDistribution end
+Base.length(::_BarePrior) = 2
+Distributions._logpdf(::_BarePrior, x::AbstractVector{<:Real}) = all(>(0), x) ? -sum(x) : -Inf
+
 @testset "MCMC sampler-dependent defaults" begin
     # Sampling internals live in NoLimitsTuringExt now (#36).
     _TuringExt = Base.get_extension(NoLimits, :NoLimitsTuringExt)
@@ -577,6 +581,11 @@ end
 
     # Per parameter in Gibbs, per element for vector priors.
     ext = Base.get_extension(NoLimits, :NoLimitsTuringExt)
+    # a prior without `insupport`: its density decides
+    for spl in (MH(), NUTS(0.75))
+        @test ext._mcmc_start(ComponentArray(; v = [0.5, 0.2]), (; v = _BarePrior()), spl) isa Turing.DynamicPPL.InitFromParams
+        @test_throws r"outside the support" ext._mcmc_start(ComponentArray(; v = [-0.5, 0.2]), (; v = _BarePrior()), spl)
+    end
     gibbs = Turing.Gibbs(:a => HMC(0.01, 2), :v => MH())
     U = Uniform(0.0, 1.0)
     @test_throws r"a = 1.0 lies on the upper bound" ext._mcmc_check_start_edge(:a, 1.0, U, gibbs)

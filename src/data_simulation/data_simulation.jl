@@ -134,35 +134,17 @@ function _simulate_sol_accessors(dm::DataModel, idx::Int, θ, η; tspan = nothin
     span = tspan === nothing ? get_tspan(ind) : tspan
     const_cov = get_const_cov(ind)
     pre = calculate_prede(model, θ, η, const_cov)
-    pc = (;
-        fixed_effects = θ,
-        random_effects = η,
-        constant_covariates = const_cov,
-        varying_covariates = merge(
-            (t = get_vary(get_series(ind)).t[1],), get_dyn(get_series(ind))
-        ),
-        helpers = get_helper_funs(model),
-        model_funs = get_model_funs(model),
-        preDE = pre,
-    )
-    u0, states = _de_split_init(_initial_state_with_pre(model, θ, η, const_cov, pre))
-    compiled = _de_with_states(get_de_compiler(get_de(model))(pc), states)
-    cb = nothing
-    infusion_rates = nothing
     events = _private_event_callbacks(get_callbacks(ind))
-    if events !== nothing
-        _de_check_events_layout(u0, events)
-        _apply_initial_events!(u0, events)
-        cb = get_callback(events)
-        infusion_rates = get_infusion_rates(events)
-    end
+    compiled, u0, cb, infusion_rates = _solve_preamble(
+        dm, ind, θ, η, pre, get_helper_funs(model), get_model_funs(model), events
+    )
     # crossing values come from a dense trajectory, as in plotting
     has_cross = !isempty(get_formulas_crossings(get_formulas(model)))
     if _has_ss(events)
         u0 = _ss_start_output(dm, idx, compiled, u0, events)
     end
     plan = get_closed_form_plan(dm)
-    if !has_cross && is_cf_eligible(plan) && states === nothing &&
+    if !has_cross && is_cf_eligible(plan) && _de_states(compiled) === nothing &&
             (_cf_is_whole(plan) || cb === nothing) && !_has_ss(events)
         solver_cfg = get_solver_config(model)
         cf_alg = _resolve_ode_alg(solver_cfg.alg, dm)

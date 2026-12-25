@@ -67,7 +67,7 @@ function _use_stored_code(blocks)
                 elseif Base.isprecompiled(id)
                     Base.require(id)
                 else
-                    @info "Stored code for this model is out of date, because Julia, NoLimits or another package has changed. Call `store_compiled` again."
+                    @info "Stored code for this model is out of date, because Julia, its options, NoLimits or another package has changed. Call `store_compiled` again."
                 end
             end
         end
@@ -76,6 +76,14 @@ function _use_stored_code(blocks)
     end
     return nothing
 end
+
+# Packages that the script has loaded; loading them later must not make the stored code invalid. Not the tools of a terminal
+# or an editor: a batch job does not load them, and some lie in an environment that is active only while they load.
+_script_packages() = [
+    id for (id, m) in Base.loaded_modules
+        if id.uuid !== nothing && !(id.name in ("NoLimits", "Revise", "OhMyREPL", "IJulia", "Pluto")) &&
+        isdefined(Main, nameof(m)) && getfield(Main, nameof(m)) === m && Base.locate_package(id) !== nothing
+]
 
 # Runs in the process that compiles the stored package `mod`.
 function _stored_fit(mod::Module, dir)
@@ -115,11 +123,7 @@ function store_compiled(dm::DataModel, method::FittingMethod; kwargs...)
     _is_private(root) || error("$root belongs to another user or is open to other users. Restrict it to yourself (chmod 700) or use a depot of your own.")
     name = _stored_prefix(values(get_source(model))) * _stored_hash(string(typeof(method), typeof(values(kwargs))))
     dir = joinpath(root, name)
-    # packages that the script has loaded; loading them later must not make the stored code invalid
-    used = [
-        id for (id, m) in Base.loaded_modules
-            if id.uuid !== nothing && id.name != "NoLimits" && isdefined(Main, nameof(m)) && getfield(Main, nameof(m)) === m
-    ]
+    used = _script_packages()
     deps = [used; Base.PkgId(@__MODULE__); Base.PkgId(PrecompileTools)]
     mkpath(joinpath(dir, "src"); mode = 0o700)
     write(

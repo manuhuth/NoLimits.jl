@@ -812,6 +812,7 @@ _record_time!(v::Vector{Float64}, t) = push!(v, t)
     _record_time!(r.rec, Float64(_primal(t)))
     return r.acc(_de_clamp_time(r.acc.sol, t))
 end
+(r::_DETimeRecorder)(t::AbstractVector) = map(r, t)
 @inline _de_query_clamped(r::_DETimeRecorder, t) = r(t)
 
 # Callable struct instead of a gensym'd closure over `signal_fns`: two byte-identical
@@ -1571,8 +1572,8 @@ _de_join_callbacks(s, cb) = SciMLBase.CallbackSet(s, cb)
 @inline function _de_pow(x, y)
     _de_below_zero(x) || return x^y
     yp = _primal(y)
-    if isinteger(yp) && yp > 0
-        z = x^Int(yp)                        # polynomial in x, no log(x)
+    if isinteger(yp) && (yp > 0 || _primal(x) < 0)
+        z = x^Int(yp)                        # no log(x)
         return z + zero(y)
     end
     r = one(x)^y

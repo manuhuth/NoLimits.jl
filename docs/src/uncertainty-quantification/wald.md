@@ -36,7 +36,8 @@ uq = compute_uq(
 The `vcov` argument selects the variance-covariance estimator.
 
 - `vcov=:hessian`: computes the covariance as the inverse of the observed information (Hessian) matrix. This is the standard choice when the model is correctly specified.
-- `vcov=:sandwich`: computes the sandwich (robust) covariance estimator, which provides consistent standard errors even under mild model misspecification. An `extra_objective` of the fit is counted as a penalty: it enters the Hessian but not the scores, so the standard errors are too small when it stands for data, and `compute_uq` warns.
+- `vcov=:sandwich`: computes the sandwich (robust) covariance estimator, which provides consistent standard errors even under mild model misspecification. They are too small with few individuals. An `extra_objective` of the fit is counted as a penalty: it enters the Hessian but not the scores, so the standard errors are too small when it stands for data, and `compute_uq` warns.
+- `vcov=:cr2` and `vcov=:cr3`: sandwich estimators corrected for the leverage of each batch, for fits with few individuals (see [Few Individuals](#Few-Individuals)).
 - `vcov=:auto` (default): `:sandwich` when the `DataModel` has `weights` or `likelihood_weights` (the inverse Hessian of a weighted objective is not a covariance estimate), `:hessian` otherwise.
 
 ```julia
@@ -45,6 +46,24 @@ uq_sandwich = compute_uq(res; method=:wald, vcov=:sandwich, n_draws=1000)
 ```
 
 The sandwich treats the `weights` of a `DataModel` as sampling weights. If a weight counts identical individuals, the sandwich standard errors are too large (see [Batch Weights](../data-model-construction.md#Batch-Weights)).
+
+### Few Individuals
+
+With few individuals the sandwich standard errors are too small. A batch of individuals that share random effects (usually one individual) pulls the estimate towards itself, so its score at the estimate is smaller than at the true parameters. `vcov=:cr2` and `vcov=:cr3` correct each score for the leverage of its batch. With the gradient ``g_b`` and the Hessian ``H_b`` of the negative log-likelihood of batch ``b`` on the transformed scale, ``A = \sum_b H_b = L L^\top`` and ``M_b = L^{-1} H_b L^{-\top}``, the covariance is
+
+```math
+V = c \sum_b \psi_b \psi_b^\top, \qquad \psi_b = -L^{-\top} (I - M_b)^{-p} L^{-1} g_b,
+```
+
+with ``p = 1/2, c = 1`` for `:cr2` [the correction of clustered linear regression, [Pustejovsky and Tipton 2018](https://doi.org/10.1080/07350015.2016.1247004)] and ``p = 1, c = (N - 1)/N`` for `:cr3`, a one-step version of the jackknife over the ``N`` batches. Eigenvalues of ``M_b`` above 0.95 are set to 0.95, because a batch that alone identifies a parameter has leverage 1. The intervals use quantiles of the t distribution with ``N - 1`` degrees of freedom.
+
+If the log-likelihoods are quadratic with fixed Hessians and the model is correct, `:cr2` is unbiased as long as no eigenvalue is cut, and `:cr3` is unbiased when all batches have the same Hessian. For nonlinear mixed-effects models both statements hold only approximately. `:cr3` is the more cautious choice, in particular for an effect that rests on a small group of individuals. Neither repairs the bias of the estimates themselves, for example of variances estimated from few individuals.
+
+Both options are available for `MLE`, `Laplace`, `FOCEI` and `GHQuadrature` fits. They throw an error for other methods, for fits with weights, a penalty or an `extra_objective`, and when the Hessian is not positive definite. The diagnostics report the degrees of freedom (`df`) and the largest leverage before the cut (`max_leverage`). The Wald density plots and the natural-scale covariance still use the normal approximation.
+
+```julia
+uq_cr2 = compute_uq(res; method=:wald, vcov=:cr2)
+```
 
 ## Numerical Robustness Controls
 

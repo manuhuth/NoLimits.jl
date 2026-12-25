@@ -49,9 +49,11 @@ rows before use.
 
 The columns `ADDL`, `II` and `SS` are read when they are named:
 `DataModel(...; ss_col = :SS, ii_col = :II, addl_col = :ADDL)`. `ADDL = n` repeats the dose of its row
-at `t + II`, ..., `t + n * II`. `SS = 1` starts the individual at the steady state of this dose given
-every `II`; it is supported on the first event row of an individual, for a bolus or an infusion that
-is not longer than `II`. `SS = 2` is not supported. Event rows that use these columns without the
+at `t + II`, ..., `t + n * II`. `SS = 1` sets the states to the steady state of this dose given every `II`
+and then gives the dose. As in NONMEM, earlier doses no longer count from there on: running infusions
+and pending `ADDL` doses end. The dose can be on any event row and is a bolus or an infusion that is
+not longer than `II`. The equations must not read `t`, and a state that no equation reads (such as an
+area under the curve) keeps its value. `SS = 2` is not supported. Event rows that use these columns without the
 keywords stop with an error.
 
 There is no `MDV` column. A row is either an observation of the outcome or an event; event rows

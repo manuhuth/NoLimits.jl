@@ -247,7 +247,7 @@ end
         fx_re_dm(),
         NoLimits.MCEM(;
             sampler = MH(), turing_kwargs = (n_samples = 2, n_adapt = 2, progress = false),
-            maxiters = 2, laplace_finish = false      # with it all runs end at the same estimate
+            maxiters = 2
         )
     )
     @test !isempty(NoLimits.get_random_effects(res_mcem))
@@ -255,7 +255,7 @@ end
         louis_draws = 50,
         sampler = MH(), turing_kwargs = (n_samples = 2, n_adapt = 2, progress = false),
         q_store_max = 2,
-        maxiters = 2, laplace_finish = false
+        maxiters = 2
     )
     res_saem = fit_model(ms, fx_re_dm(), saem_m)
     @test !isempty(NoLimits.get_random_effects(res_saem))
@@ -846,8 +846,8 @@ end
         )
         return sel, sc
     end
-    mcem = NoLimits.MCEM(; maxiters = 2, progress = false, louis = false, laplace_finish = false)
-    saem = NoLimits.SAEM(; maxiters = 3, sa_burnin_iters = 0, q_store_max = 2, progress = false, louis = false, laplace_finish = false)
+    mcem = NoLimits.MCEM(; maxiters = 2, progress = false, louis = false)
+    saem = NoLimits.SAEM(; maxiters = 3, sa_burnin_iters = 0, q_store_max = 2, progress = false, louis = false)
     ms(dists) = NoLimits.Multistart(; dists, n_draws_requested = 2, n_draws_used = 2, progress = false)
 
     # nested design: exact marginal of the linear Gaussian model, one block per site
@@ -1170,6 +1170,10 @@ end
     @test best == 2
     @test scores[2] == scores[3] == -v
     @test scores[1] - scores[2] ≈ exact_mix(θm) - exact_mix(θw) atol = 0.5
+    # estimates that the draws cannot tell apart are named
+    race(gap, max_mean) = NoLimits._marginal_race!([NoLimits._marginal_is(dmm, θ) for θ in (θm, θw)], [0.0, 0.0]; gap, max_mean)
+    @test race(0.5, 1000)[[1, 3]] == (1, [])
+    @test race(-1000.0, 1)[3] == [2]
     # a run whose own objective cannot be computed does not win, even at the best estimate
     θv = copy(θm)
     θv.m = 4.0

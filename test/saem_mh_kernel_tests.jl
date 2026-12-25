@@ -472,6 +472,12 @@ end
             dm, infos[1], θ, cc, cache, sampler, (n_samples = 100_000,), rng, names, true, state; outer_iter = 307
         )
         @test length(state.shifts) == 1
+        # one sweep instead of the automatic number only while the learned proposals replace kernel 3
+        kw = (n_samples = 5, auto_sweeps = true)
+        @test NoLimits._saem_sweeps(kw, state).n_samples == (sampler.n_learned == 0 ? 5 : 1)
+        @test NoLimits._saem_sweeps((n_samples = 5,), state).n_samples == 5
+        state.all_learned = false
+        @test NoLimits._saem_sweeps(kw, state).n_samples == 5
         @test all(l -> l.tP > 0 && l.rate > 0.5, state.learned) && isempty(state.learned) == (sampler.n_learned == 0)
         z = cholesky(P).U * (s .- m)
         @test maximum(abs, mean(z; dims = 2)) < 0.03
@@ -484,8 +490,14 @@ end
     b = [randn(Xoshiro(bi), 3, 5) for bi in eachindex(infos)]
     rows(θ, b) = [θ.a .+ x[i, :] .+ x[3, :] for x in b for i in 1:2]
     before = rows(θ, b)
-    θn = NoLimits._mcem_center_levels!(pairs, θ, dm, infos, b, nothing, Any[nothing, nothing], cache, names)
+    site = [x[3, 1] for x in b]
+    blocks = [[(; μ_run = [0.0]), (; μ_run = [0.0])] for _ in infos]     # running means of importance-sampling proposals
+    θn = NoLimits._mcem_center_levels!(pairs, θ, dm, infos, b, nothing, blocks, Any[nothing, nothing], cache, names)
     @test rows(θn, b) ≈ before
+    @test [only(p[2].μ_run) for p in blocks] ≈ [x[3, 1] for x in b] .- site
+    @test all(p -> p[1].μ_run == [0.0], blocks)
+    @test isempty(NoLimits._saem_level_pairs(dm, [:a, :σ], NoLimits._saem_detect_centering_pairs(dm, [:a, :σ]); on = false))
+    @test isempty(NoLimits._saemixmh_init_state(dm, infos[1], θ, cc, cache, Xoshiro(1), names, 0.5; level_shift = false).shifts)
     @test abs(mean(x -> mean(x[3, :]), b)) < 1.0e-12 && θn.a != θ.a
 
     # `η + s` with the mean μ in the distribution of η, outcomes 0 and 4, all SDs 1: μ = 2 is stationary, with
@@ -513,7 +525,7 @@ end
     _, iw, _ = NoLimits.build_re_batch_infos(dmw, NamedTuple())
     none = Any[nothing, nothing]
     chains = [[[2.0 + e, e]] for e in (-2 / 3, 2 / 3)]
-    @test NoLimits._mcem_center_levels!(pw, θw, dmw, iw, [reshape(copy(c[1]), 2, 1) for c in chains], nothing, none, cw, [:η, :s]).μ ≈ 2.0
+    @test NoLimits._mcem_center_levels!(pw, θw, dmw, iw, [reshape(copy(c[1]), 2, 1) for c in chains], nothing, nothing, none, cw, [:η, :s]).μ ≈ 2.0
     θs, _ = NoLimits._saem_center_levels!(
         pw, θw, dmw, iw, first.(chains), chains, [none, none], NoLimits._init_saem_sample_store(1, 0.0, 1, iw), cw, [:η, :s], 1, 1.0, nothing
     )
@@ -559,7 +571,7 @@ end
             for bi in eachindex(io) for b in eachcol(bo[bi])
     ]
     kept = rest(θo)
-    θc = NoLimits._mcem_center_levels!(po, θo, dmo, io, bo, nothing, none, co, no)
+    θc = NoLimits._mcem_center_levels!(po, θo, dmo, io, bo, nothing, nothing, none, co, no)
     @test rest(θc) ≈ kept
     @test maximum(abs, mean(mean(bo[bi][second[bi], :]; dims = 2) for bi in eachindex(io))) < 1.0e-12
     @test all(k -> getproperty(θc, k) != getproperty(θo, k), (:cl, :m1, :m2))
@@ -568,18 +580,22 @@ end
     df = DataFrame(ID = repeat(1:4, inner = 9), SITE = repeat(1:9, 4), t = repeat(1.0:9.0, 4), y = zeros(36))
     crossed = DataModel(fx_mg_model(), df; primary_id = :ID, time_col = :t)
     _, ci, _ = NoLimits.build_re_batch_infos(crossed, NamedTuple())
-    @test NoLimits._saem_fully_crossed(crossed, ci, names) && !NoLimits._saem_fully_crossed(dm, infos, names)
+    @test NoLimits._saem_fully_crossed(crossed, ci, names, SaemixMH()) && !NoLimits._saem_fully_crossed(dm, infos, names, SaemixMH())
+    # samplers without the shift between the levels get no reduced number of chains
+    @test !any(s -> NoLimits._saem_fully_crossed(crossed, ci, names, s), (AdaptiveNoLimitsMH(), SaemixMH(level_shift = false)))
     @test NoLimits._saem_n_units(ci) == 4
-    @test NoLimits._saem_auto_sweeps(crossed, ci, names, SaemixMH(), true) == 1
-    @test NoLimits._saem_auto_sweeps(crossed, ci, names, SaemixMH(), false) == 5
+    @test NoLimits._saem_auto_sweeps(crossed, ci, names, true) == 1
+    @test NoLimits._saem_auto_sweeps(crossed, ci, names, false) == 5
 end
 
 @testset "SAEM/MCEM Laplace finish" begin
     # A linear normal model: Laplace is exact, so every fit ends at the maximum.
     dm = _mh_scalar_dm(MersenneTwister(5); n_id = 30)
     P(res) = collect(NoLimits.get_params(res; scale = :transformed))
-    ml = P(fit_model(dm, NoLimits.Laplace()))
-    fast = (; maxiters = 10, progress = false, louis = false)
+    lap = fit_model(dm, NoLimits.Laplace())
+    ml = P(lap)
+    se(res) = sqrt.(diag(NoLimits.get_uq_vcov(compute_uq(res; method = :wald); scale = :transformed)))
+    fast = (; maxiters = 10, progress = false, louis = false, laplace_finish = true)
     for mk in (kw -> SAEM(; fast..., kw...), kw -> MCEM(; fast..., kw...))
         res = fit_model(dm, mk((;)); rng = Xoshiro(1))
         note = NoLimits.get_notes(res).laplace_finish
@@ -590,6 +606,10 @@ end
         @test NoLimits.get_params(fixed; scale = :untransformed).σ ≈ 0.35
         plain = fit_model(dm, mk((; laplace_finish = false)); rng = Xoshiro(1))
         @test NoLimits.get_notes(plain).laplace_finish === nothing
+        # the draws of the fit belong to the estimate before the finish, so the information comes from new ones
+        r = fit_model(dm, mk((; louis = :online)); rng = Xoshiro(1), theta_0_untransformed = (; ω = 3.0))
+        @test NoLimits.get_notes(r).laplace_finish.accepted && NoLimits.get_notes(r).louis.status === :deferred
+        @test se(r) ≈ se(lap) rtol = 0.15
     end
     # Where Laplace is biased (three Bernoulli outcomes per person) its estimate is worse and is not taken.
     df = DataFrame(ID = repeat(1:40, inner = 3), t = repeat(0.0:2.0, 40), y = [i <= 14 ? 1 : i <= 28 ? 0 : k % 2 for i in 1:40 for k in 1:3])
@@ -600,6 +620,41 @@ end
         penalty = (;), extra_objective = nothing, ode_args = (), ode_kwargs = (;), serialization = EnsembleSerial(), seed = 1
     )
     @test !fin.accepted && fin.θ == θ && fin.m2ll_laplace > fin.m2ll_em
+    # An error after the Laplace fit, in the check by sampling, keeps the finished fit.
+    fails = Ref(false)
+    failed = @test_logs (:warn, r"SAEM estimate is kept") match_mode = :any NoLimits._em_laplace_finish(
+        dmb, θ, NoLimits.build_ll_cache(dmb), "SAEM"; lb = nothing, ub = nothing, constants = (;), constants_re = (;),
+        penalty = (;), extra_objective = _ -> fails[] ? error("table") : 0.0, ode_args = (), ode_kwargs = (;),
+        serialization = EnsembleSerial(), seed = 1, floor = θ -> (fails[] = true; θ)
+    )
+    @test failed === nothing
+    @test NoLimits._em_at_floor(ComponentArray(ω = [1.0, 1.0e-5], σ = 1.0), (:ω, :σ), 1.0e-5)
+    @test !NoLimits._em_at_floor(ComponentArray(ω = [1.0, 2.0e-5], σ = 1.0), (:ω, :σ), 1.0e-5)
+    # A spread without a scale step: the finish cannot set the flag, and the reasons say so.
+    model = @Model begin
+        @covariates begin
+            t = Covariate()
+        end
+        @fixedEffects begin
+            a = RealNumber(0.0)
+            ω = RealNumber(0.5, scale = :log)
+            σ = RealNumber(0.5, scale = :log)
+        end
+        @randomEffects begin
+            η = RandomEffect(Normal(0.0, sqrt(0.01 + ω^2)); column = :ID)
+        end
+        @formulas begin
+            y ~ Normal(a + η, σ)
+        end
+    end
+    reasons = map(1:4) do seed
+        rng = Xoshiro(seed)
+        y = [b + 1 + randn(rng) for b in 0.5 .* randn(rng, 40) for _ in 1:2]
+        dms = DataModel(model, DataFrame(ID = repeat(1:40, inner = 2), t = repeat([1.0, 2.0], 40), y = y); primary_id = :ID, time_col = :t)
+        NoLimits.get_notes(fit_model(dms, SAEM(; maxiters = 30, progress = false, louis_draws = 50, laplace_finish = true); rng = Xoshiro(seed))).not_converged
+    end
+    @test !any(isempty, reduce(vcat, reasons))
+    @test any(r -> any(contains("does not count"), r), reasons)
 end
 
 @testset "SAEM with one chain recovers a weakly identified ω (#613)" begin
@@ -744,7 +799,7 @@ end
     function check(x; kwargs...)
         θ0.a, θ0.σ, θ0.ω = x[1], exp(x[2]), exp(x[3])
         res = fit_model(
-            dm, SAEM(; maxiters = 5, sa_schedule = :custom, sa_schedule_fn = (i, _) -> 0.0, progress = false, laplace_finish = false, kwargs...);
+            dm, SAEM(; maxiters = 5, sa_schedule = :custom, sa_schedule_fn = (i, _) -> 0.0, progress = false, kwargs...);
             rng = Xoshiro(2), theta_0_untransformed = θ0
         )
         V = inv(FD.hessian(nll, x))
@@ -787,7 +842,7 @@ end
             dm, SAEM(;
                 sampler, turing_kwargs = sampler isa MH ? tk : NamedTuple(), maxiters = 200, sa_burnin_iters = 0,
                 t0 = 2, convergence_window = 8, consecutive_params = 1000, store_diagnostics = true,
-                progress = false, louis_draws = 50, laplace_finish = false, kw...
+                progress = false, louis_draws = 50, kw...
             ); rng = Xoshiro(3), theta_0_untransformed = θ0, serialization = ser
         )
         res = fit(; louis = false)
@@ -1197,8 +1252,8 @@ end
     # Through fit_model: with a still chain, the first M-step (γ = 1) sets ω² = mean(b0²), up
     # to the scale step (#613).
     for method in (
-            SAEM(louis_draws = 50, sampler = still, maxiters = 2, sa_burnin_iters = 0, progress = false, laplace_finish = false),
-            MCEM(sampler = still, maxiters = 1, progress = false, laplace_finish = false),
+            SAEM(louis_draws = 50, sampler = still, maxiters = 2, sa_burnin_iters = 0, progress = false),
+            MCEM(sampler = still, maxiters = 1, progress = false),
         )
         res = fit_model(dm, method; re_0 = re0, rng = MersenneTwister(1))
         ω = NoLimits.get_params(res; scale = :untransformed).ω

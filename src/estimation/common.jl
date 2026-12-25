@@ -378,7 +378,7 @@ High-level summary of a fitting result.
 
 # Fields
 - `objective::O`: the final objective value (negative log-likelihood, negative log-posterior, etc.).
-- `converged::C`: convergence flag (`true` / `false`, or `missing` if unknown, e.g. for one MCMC chain).
+- `converged::C`: convergence flag (`true` / `false`, or `missing` if unknown).
 - `params::P`: a [`FitParameters`](@ref) struct with parameter estimates.
 - `notes::N`: method-specific string notes or `nothing`.
 """
@@ -841,7 +841,10 @@ end
 # half-mean difference (from the within-half variance): pure sampling noise passes,
 # a genuine trend does not. atol == rtol == 0 disables the test entirely.
 # Returns (pass, drift, scale) with drift = ‖m₂ − m₁‖∞ and scale = max(1, ‖m₁‖∞).
+# A coordinate that is infinite in the whole window (a mean clamped to 0 on the log scale) sits at its limit and is left out.
 function _half_window_test(win::Vector{<:AbstractVector}, atol::Real, rtol::Real)
+    keep = findall(j -> isfinite(win[1][j]) || !all(v -> v[j] == win[1][j], win), eachindex(win[1]))
+    length(keep) < length(win[1]) && return _half_window_test([v[keep] for v in win], atol, rtol)
     half = length(win) ÷ 2
     m1 = sum(@view win[1:half]) / half
     m2 = sum(@view win[(end - half + 1):end]) / half
@@ -4439,7 +4442,7 @@ Fit a model to data using the specified estimation method.
   and the leaves of a soft tree, have their own `λ`. `get_notes(res).auto_penalty` holds `lambda`, `edf`,
   the number of fits and the term that turns the objective into the approximate evidence. `Laplace` and
   `FOCEI` return the best of these fits, which stop at `reltol = 1e-6` unless `optim_kwargs` sets another
-  one. `SAEM`, `MCEM`, `VEM` and `GHQuadrature` start from the best Laplace fit and use its penalty.
+  one (`1e-12`, the default of a single fit, counts as not set). `SAEM`, `MCEM`, `VEM` and `GHQuadrature` start from the best Laplace fit and use its penalty.
   `penalty = (; ζ = :cv)` multiplies this `λ` by 0.1, 10 or 100 if this predicts left-out individuals better
   by more than one standard error (5 folds). It takes about 25 fits, but holds where the random effects are
   too simple; `get_notes(res).cv_penalty` has the factor and the scores.
@@ -5816,7 +5819,8 @@ end
 # sequence this equals the uncompressed propagation up to floating-point reassociation.
 # Level l is re-seeded for every l <= L, where L is the deepest level with m_l < N_l:
 # re-seeding with constant unit seeds moves all deeper-level content into the values,
-# which the deeper levels then compress. Tags are unchanged at every level, and the
+# which the deeper levels then compress. The solver sees tags of its own at every level,
+# `_dual_expand` restores the original ones, and the
 # expansion multiplies only quantities of one level with each other (also for the
 # same-tag levels of `ForwardDiff.hessian`). The adaptive error norm of DiffEqBase
 # includes the dual partials, so the accepted steps can differ from the uncompressed
@@ -5945,7 +5949,7 @@ _dual_expand_at(::Type{Y}, sol, P, idx, t) where {Y} = _dual_expand(Y, P, _de_st
 _dual_expand_at(::Type{Y}, sol, P, idx::AbstractUnitRange, t) where {Y} =
     map(y -> _dual_expand(Y, P, y), _de_state_at(sol, idx, t))
 
-# Steady-state dose at the integration start. The state x before the dose solves x = F(x),
+# Steady-state doses. The state x before the dose solves x = F(x),
 # F = flow over one dosing interval after the dose: Newton in Float64 (repeated doses after a
 # step into negative states), then one chord step x <- x + (I - F'(x*))^-1 (F(x) - x) per dual
 # level, each adding one order of derivatives. A state that no equation reads and that only adds up
@@ -6026,13 +6030,13 @@ function _ss_newton(cache, f!, x0::Vector{Float64}, p::Vector{Float64}, ss, rate
     return nothing
 end
 
-# State at the integration start of a person with a steady-state dose: the steady state before
-# that dose plus the boluses at the start, which u0 already holds (_apply_initial_events!).
-# nothing without a steady state. Every numerical solve of a person goes through here.
+# For a person with steady-state doses: the state at the integration start and the entries that
+# `_ss_reset!` reads at the later doses (`_SSDoses`). A steady-state dose at the start gives the
+# steady state before it plus the boluses at the start, which u0 already holds
+# (_apply_initial_events!). nothing without a steady state. Every numerical solve goes through here.
 function _ss_start(cache, model, compiled, u0, events)
     _nl_enzyme_reverse() &&
         error("Steady-state doses (SS = 1) are not supported with Enzyme. Use ForwardDiff.")
-    ss = events.ss
     T = eltype(u0)
     layout, plen = _flat_layout(compiled.vars)
     p = _flat_pack(compiled.vars, layout, plen, T)
@@ -6043,13 +6047,28 @@ function _ss_start(cache, model, compiled, u0, events)
             bolus[i] += v
         end
     end
-    rates = zeros(length(u0))
-    rates[ss.cmt] = ss.rate
     pre = u0 .- bolus
+    tail = T[]
+    for ss in events.ss.later
+        res = _ss_state(cache, f!, pre, p, ss)
+        res === nothing && return nothing
+        x, keep = res
+        append!(tail, x)
+        append!(tail, [Float64(j in keep) for j in eachindex(x)])
+    end
+    events.ss.start === nothing && return u0, tail
+    res = _ss_state(cache, f!, pre, p, events.ss.start)
+    return res === nothing ? nothing : (first(res) .+ bolus, tail)
+end
+
+# (steady state before the dose `ss` with its derivatives, states that have one), or nothing.
+function _ss_state(cache, f!, pre::Vector{T}, p::Vector{T}, ss) where {T}
+    rates = zeros(length(pre))
+    rates[ss.cmt] = ss.rate
     res = _ss_newton(cache, f!, Vector{Float64}(_primal.(pre)), Vector{Float64}(_primal.(p)), ss, rates)
     res === nothing && return nothing
     xs, keep, F = res
-    x = Vector{T}(pre)
+    x = copy(pre)
     x[keep] .= xs[keep]
     M = inv(F)
     for _ in 1:_ss_depth(T)
@@ -6057,7 +6076,7 @@ function _ss_start(cache, model, compiled, u0, events)
         y === nothing && return nothing
         x[keep] = x[keep] .+ M * (y[keep] .- x[keep])
     end
-    return x .+ bolus
+    return x, keep
 end
 
 # For simulation and plots (Float64 solves, no cache), where a missing steady state is an error.
@@ -6065,9 +6084,11 @@ function _ss_start_output(dm::DataModel, idx, compiled, u0, events, ode_args = (
     model = get_model(dm)
     solver_cfg = get_solver_config(model)
     alg = _resolve_ode_alg(solver_cfg.alg, dm)
-    x = _ss_start((; solver_cfg, alg, ode_args, ode_kwargs), model, compiled, u0, events)
-    x === nothing &&
+    res = _ss_start((; solver_cfg, alg, ode_args, ode_kwargs), model, compiled, u0, events)
+    res === nothing &&
         error("No steady state for individual number $(idx) (SS = 1): repeated doses do not settle at these parameter values.")
+    x, tail = res
+    copyto!(events.ss.states, tail)
     return x
 end
 
@@ -6130,9 +6151,10 @@ function _ll_solve_de(
     p_flat = _flat_pack(compiled.vars, layout, plen, T)
     eager = infusion_rates !== nothing
     if _has_ss(events)
-        x = _ss_start(cache, model, compiled, u0_T, events)
-        x === nothing && return _ll_failed(k, :no_steady_state)
-        u0_T = x
+        ss = _ss_start(cache, model, compiled, u0_T, events)
+        ss === nothing && return _ll_failed(k, :no_steady_state)
+        u0_T = ss[1]
+        append!(p_flat, ss[2])
     end
     if isempty(crossings)
         prob = cache.prob_templates === nothing ? nothing : cache.prob_templates[idx]

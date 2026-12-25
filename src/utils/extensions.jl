@@ -30,7 +30,8 @@ end
 # Code around the hot loops takes longer to compile for a new model than to run. `@once` marks a method
 # that Julia interprets (code that runs once per fit), `@light` one that it compiles without
 # optimization (loops, and code that runs in some iterations). Not for functions that create functions
-# for a solver or an optimizer: these would be slow as well. The end of NoLimits.jl defines the methods.
+# for a solver or an optimizer: these would be slow as well. The exception is
+# `_fit_laplace_family`, which saves more compile time than its functions for the outer optimizer lose. The end of NoLimits.jl defines the methods.
 const _ONCE_METHODS = Pair{Symbol, Expr}[]
 const _LIGHT_METHODS = Pair{Symbol, Expr}[]
 macro once(ex)

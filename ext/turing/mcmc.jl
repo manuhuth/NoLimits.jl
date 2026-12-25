@@ -527,9 +527,24 @@ function _mcmc_resolve_sampler(sampler, adtype)
     return sampler
 end
 
-# MCMC() runs four chains; a given sampler runs one unless told otherwise.
 _mcmc_n_chains(method::MCMC) =
-    Int(get(method.turing_kwargs, :n_chains, get(method.turing_kwargs, :nchains, method.sampler === nothing ? 4 : 1)))
+    Int(get(method.turing_kwargs, :n_chains, get(method.turing_kwargs, :nchains, method.sampler === :bayesvem ? 4 : 1)))
+
+# A prior of the user may have no `insupport` (or no `minimum`, which it calls): its density decides.
+function _mcmc_insupport(d, x)
+    return try
+        insupport(d, x)
+    catch err
+        err isa MethodError || rethrow()
+        lp = try
+            logpdf(d, x)
+        catch e
+            NoLimits._is_numeric_error(e) || rethrow()
+            -Inf
+        end
+        isfinite(lp)
+    end
+end
 
 # Start of the free fixed effects at θ; Turing draws the random effects from their distributions there.
 function _mcmc_start(θ::ComponentArray, priors::NamedTuple, sampler)
@@ -537,7 +552,7 @@ function _mcmc_start(θ::ComponentArray, priors::NamedTuple, sampler)
         v = getproperty(θ, n)
         # Bijectors cannot link a start outside the prior support (#495).
         x = NoLimits._mcmc_sampling_value(pr, v)
-        insupport(NoLimits._mcmc_sampling_dist(pr), x) || throw(
+        _mcmc_insupport(NoLimits._mcmc_sampling_dist(pr), x) || throw(
             ArgumentError("MCMC: theta_0_untransformed.$(n) = $(v) lies outside the support of its prior $(pr).")
         )
         _mcmc_check_start_edge(n, v, pr, sampler)
@@ -547,13 +562,12 @@ function _mcmc_start(θ::ComponentArray, priors::NamedTuple, sampler)
 end
 
 # Largest R-hat and smallest effective sample size (rank-normalized, bulk and tail; Vehtari et al. 2021) of the
-# fixed effects. The limits are those of that paper, with 1.05 for R-hat instead of 1.01.
+# fixed effects. The limits are those of that paper, with 1.05 for R-hat instead of 1.01. Each chain is split into
+# halves, so that a single chain that drifts is found, too.
 function _mcmc_convergence(dm::DataModel, chain, n_warmup::Int)
     chain isa MCMCChains.Chains || return (; converged = missing, rhat = missing, ess = missing)
-    if size(chain, 3) == 1
-        @info "MCMC: one chain cannot show whether it reached the whole posterior. Run several, turing_kwargs = (; n_chains = 4), and compare them with R-hat." maxlog = 1
-        return (; converged = missing, rhat = missing, ess = missing)
-    end
+    single = size(chain, 3) == 1
+    single && @info "MCMC: R-hat compares the two halves of one chain. That cannot show whether the chain reached the whole posterior; run several, turing_kwargs = (; n_chains = 4)." maxlog = 1
     re = string.(get_re_names(get_random(get_model(dm))), "_vals[")
     fixed = [!any(r -> startswith(string(n), r), re) for n in NoLimits._chain_param_names(chain)]
     any(fixed) || fill!(fixed, true)
@@ -564,7 +578,7 @@ function _mcmc_convergence(dm::DataModel, chain, n_warmup::Int)
     ok = all(isfinite, bulk.rhat) && all(isfinite, bulk.ess) && all(isfinite, tail)     # not if chains are stuck
     rhat, ess = ok ? (maximum(bulk.rhat), min(minimum(bulk.ess), minimum(tail))) : (Inf, 0.0)
     converged = rhat <= 1.05 && ess >= 400
-    converged || @warn "MCMC: the draws are not reliable: largest R-hat = $(round(rhat; digits = 3)) (needs at most 1.05), smallest effective sample size = $(floor(Int, ess)) (needs at least 400). $(rhat > 1.05 ? "The chains disagree: raise n_adapt and n_samples, or check the model and its priors." : "Raise n_samples.")"
+    converged || @warn "MCMC: the draws are not reliable: largest R-hat = $(round(rhat; digits = 3)) (needs at most 1.05), smallest effective sample size = $(floor(Int, ess)) (needs at least 400). $(rhat > 1.05 ? "The $(single ? "halves of the chain" : "chains") disagree: raise n_adapt and n_samples, or check the model and its priors." : "Raise n_samples.")"
     return (; converged, rhat, ess)
 end
 
@@ -648,6 +662,8 @@ function NoLimits._mcmc_fit_impl(
     priors_nt = NoLimits._turing_priors(fe, free_names)
     model = nothing
     if isempty(re_names)
+        method.sampler === :bayesvem &&
+            throw(ArgumentError("MCMC: sampler = :bayesvem needs a model with random effects. Use the default sampler."))
         fname = _build_turing_model(fixed_names, free_names)
         model_fn = Base.invokelatest(getfield, @__MODULE__, fname)
         model = Base.invokelatest(
@@ -714,8 +730,8 @@ function NoLimits._mcmc_fit_impl(
         isempty(free_names) && all(m -> isempty(m.levels), values(re_meta)) &&
             error("MCMC requires at least one sampled parameter. All fixed effects are constants and constants_re fixes every random-effect level; leave at least one parameter free.")
         lay = _mcmc_eta_layout(dm, re_meta, fixed_maps)
-        res = _mcmc_from_fit(dm, method, args, fit_kwargs, priors_nt, re_meta, lay)
-        res === nothing || return res
+        method.sampler === :bayesvem &&
+            return _mcmc_from_fit(dm, method, args, fit_kwargs, priors_nt, re_meta, lay)
         const_re_info = NamedTuple(const_re_info_pairs)
         fname = _build_turing_model_re(fixed_names, free_names, re_names)
         lik = _MCMCLikelihood(cache, NoLimits._flat_positions(θ_template, free_names))

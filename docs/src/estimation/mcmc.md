@@ -70,8 +70,15 @@ res = fit_model(dm, NoLimits.MCMC())
 
 ## Default Sampler
 
-For a model with random effects, `MCMC()` first fits [`BayesVEM`](bayesvem.md) and then samples with
-NUTS (the no-U-turn sampler) in coordinates taken from that fit:
+`MCMC()` runs one chain of Turing's NUTS (the no-U-turn sampler), `NUTS(0.75)`, with 500 warm-up
+iterations and 1000 kept draws. The chain starts at the initial values declared in `@fixedEffects` or at
+`theta_0_untransformed`, for example the estimate of another fit, and random effects start at draws from their
+distribution.
+
+## Sampler from a BayesVEM Fit
+
+For a model with random effects, `MCMC(; sampler = :bayesvem)` first fits [`BayesVEM`](bayesvem.md) and
+then samples with NUTS in coordinates taken from that fit:
 
 1. The fit gives a Gaussian approximation of the posterior: of the fixed effects on their
    transformed scale, and of the random effects of each batch of individuals given the fixed effects.
@@ -83,32 +90,33 @@ NUTS (the no-U-turn sampler) in coordinates taken from that fit:
 
 The draws follow the exact posterior also where the approximation is poor; a poor approximation only
 costs time. The time per gradient grows linearly with the number of individuals. The chains run in
-parallel if Julia has several threads (`julia -t 4`) and `serialization` is `EnsembleThreads()`.
+parallel if Julia has several threads (`julia -t 4`), unless `turing_kwargs` has
+`parallel = MCMCSerial()` or `serialization` is `EnsembleSerial()`.
 `get_notes(res).time_fit` is the time of the BayesVEM fit in seconds.
 
-`MCMC()` uses Turing's `NUTS(0.75)` instead, also with four chains, if
+An `ArgumentError` names the reason if this sampler cannot be used. It needs
 
-- the model has no random effects, or `constants` or `constants_re` fix all fixed effects or all
-  levels,
-- `adtype`, `extra_objective`, `weights` other than 1, or a key of `turing_kwargs` other than
-  `n_samples`, `n_adapt`, `n_chains`, `nchains`, `parallel`, `progress` and `verbose` is given,
-- the prior of a free parameter has mass outside the domain of its scale, for example a `Normal`
+- a model with random effects, with at least one free fixed effect and one free level,
+- no `adtype`, no `extra_objective`, no `weights` other than 1, and no key of `turing_kwargs` other than
+  `n_samples`, `n_adapt`, `n_chains`, `nchains`, `parallel` (`MCMCSerial()` or `MCMCThreads()`),
+  `progress` and `verbose`,
+- no `RealLiePSDMatrix` with `blocks` or `fix_eigenvalues`,
+- priors without mass outside the domain of the parameter's scale, so for example no `Normal`
   prior with `scale = :log`,
-- a batch of individuals that share random effects has more than 50 of them (large crossed designs),
-- the BayesVEM fit fails (with a warning).
-
-A given `sampler` is always run by Turing: `MCMC(; sampler=Turing.NUTS(0.75))`.
+- at most 50 random effects in each batch of individuals that share some (no large crossed designs),
+- a BayesVEM fit that succeeds.
 
 ## Convergence
 
-With several chains, `get_converged(res)` is `true` if the largest R-hat of the fixed effects is at
-most 1.05 and their smallest effective sample size (bulk and tail) is at least 400 (Vehtari et al.
-2021). Otherwise it is `false` and a warning gives both numbers, which
-`get_diagnostics(res).convergence` stores as `rhat` and `ess`. With a single chain it is `missing`:
-one chain cannot show that it has not reached a part of the posterior.
+`get_converged(res)` is `true` if the largest R-hat of the fixed effects is at most 1.05 and their
+smallest effective sample size (bulk and tail) is at least 400 (Vehtari et al. 2021). Otherwise it is
+`false` and a warning gives both numbers, which `get_diagnostics(res).convergence` stores as `rhat`
+and `ess`. A run with fewer than 10 kept draws is never converged.
 
-All chains start near one BayesVEM fit. If the posterior has separate modes, they can all miss the same one
-and still agree. Compare fits from different `theta_0_untransformed` if you expect several modes.
+R-hat compares the halves of all chains. With a single chain, the default, it finds a chain that still drifts, but it
+cannot show that the chain has missed a part of the posterior. Run several chains for results that
+matter: `MCMC(; turing_kwargs = (; n_chains = 4))`. Chains that all start at the same values
+can still miss the same mode and agree. Compare fits from different `theta_0_untransformed` if you expect several modes.
 
 ## Constructor Options
 
@@ -132,8 +140,8 @@ When `n_samples` and `n_adapt` are not explicitly provided in `turing_kwargs`, N
 
 | Sampler kind | Default `n_samples` | Default `n_adapt` |
 | --- | --- | --- |
-| none given, [from a BayesVEM fit](#Default-Sampler) | `1000` | `300` |
-| `NUTS` | `1000` | `500` |
+| `NUTS` (the default) | `1000` | `500` |
+| `:bayesvem` | `1000` | `300` |
 | `HMC` | `1500` | `0` |
 | `MH` | `2500` | `0` |
 | Other | `1000` | `0` |
@@ -148,7 +156,7 @@ Turing discards the adaptation iterations by default. If they are kept (`discard
 
 - `sampler` is passed directly to `Turing.sample`. For `NUTS`, the adaptation count comes from `n_adapt` (see above), not from the sampler.
 - `turing_kwargs` are forwarded to `Turing.sample` after removing `n_samples`, `n_adapt`, `n_chains`, `nchains` and `parallel`, which NoLimits handles explicitly. A key within two edits of `n_samples`, `n_adapt`, `n_chains` or `progress` (for example `n_sample`) raises a warning, since `Turing.sample` ignores unknown keywords.
-- `n_chains` (alias `nchains`) runs several chains through Turing's multi-chain `sample` method, with `parallel` as the ensemble algorithm (default `MCMCSerial()`, or `MCMCThreads()`/`MCMCDistributed()`). The default is one chain with a given `sampler` and four without. The chain then has one slice per chain, and posterior means, chain-based UQ and summaries pool all chains. A `theta_0_untransformed` start is used for every chain.
+- `n_chains` (alias `nchains`) runs several chains through Turing's multi-chain `sample` method, with `parallel` as the ensemble algorithm (default `MCMCSerial()`, or `MCMCThreads()`/`MCMCDistributed()`). The default is one chain, and four with `sampler = :bayesvem`. The chain then has one slice per chain, and posterior means, chain-based UQ and summaries pool all chains. A `theta_0_untransformed` start is used for every chain.
 - The free fixed effects start at `theta_0_untransformed` or, without it, at the initial values declared in `@fixedEffects`; the random effects start at draws from their distribution. If a declared value lies outside the support of its prior, Turing starts at random (uniform on (-2, 2) in the unconstrained space).
 - If `progress` is not set in `turing_kwargs`, NoLimits uses the value from `MCMC(progress=...)`.
 - If `verbose` is not set in `turing_kwargs`, the default is `false`.
@@ -163,7 +171,7 @@ The call `fit_model(dm, NoLimits.MCMC(...); ...)` accepts the following keyword 
 - **`ode_args`, `ode_kwargs`** - Forwarded to ODE solvers used during likelihood evaluation.
 - **`serialization`** - Controls whether likelihood evaluation proceeds via `EnsembleSerial()` or `EnsembleThreads()`.
 - **`rng`** - Random number generator used for sampling.
-- **`theta_0_untransformed`** - When provided (and `turing_kwargs` does not already include `initial_params`), this value initializes the free fixed effects: of the BayesVEM fit with the [default sampler](#Default-Sampler), of every chain otherwise. For Turing's samplers each value must lie in the support of its prior; otherwise an `ArgumentError` is raised. Samplers that work in the unconstrained space (NUTS, HMC, HMCDA) also reject a value exactly on a bound of the support, for example an estimate that ended on that bound; `MH()` accepts it.
+- **`theta_0_untransformed`** - When provided (and `turing_kwargs` does not already include `initial_params`), this value initializes the free fixed effects: of the BayesVEM fit with [`sampler = :bayesvem`](#Sampler-from-a-BayesVEM-Fit), of every chain otherwise. For Turing's samplers each value must lie in the support of its prior; otherwise an `ArgumentError` is raised. Samplers that work in the unconstrained space (NUTS, HMC, HMCDA) also reject a value exactly on a bound of the support, for example an estimate that ended on that bound; `MH()` accepts it.
 - **`store_data_model`** - If `true`, stores the `DataModel` inside the `FitResult` for use by downstream accessor functions.
 
 Not supported:

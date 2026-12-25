@@ -47,6 +47,7 @@ Constructor keywords:
 - `n_kern2::Int = 2`: coordinate random-walk steps per sweep.
 - `n_kern3::Int = 2`: block random-walk steps per sweep, matching saemix default.
 - `n_learned::Int = 0`: steps per sweep with learned proposals. A sampler that you construct yourself has none unless you set this.
+- `level_shift::Bool = true`: exact draw of the shift between two grouping levels, and the centering of the mean on the second level that goes with it. `false` switches both off.
 - `proba_mcmc::Float64 = 0.4`: saemix acceptance-rate target. A lower value gives longer steps. Use
   `SaemixMH(n_learned = 4, proba_mcmc = 0.1)` when the likelihood jumps in a random effect, as with a random
   lag time before a bolus dose; short steps do not cross the jump.
@@ -248,9 +249,9 @@ Built-in blockwise closed-form updates are available for:
 - Random-effect distribution parameters in `Normal`, `MvNormal`, `LogNormal`, `MvLogNormal`, `MvLogitNormal`, and `Exponential` blocks (through `re_mean_params` and `re_cov_params`). A mean with a declared bound (`lower` or `upper` in `@fixedEffects`) stays within it, and the covariance update centers on the bounded mean. A vector mean with such a bound and a non-diagonal covariance is updated numerically, together with the covariance.
 - Structured scalar `Normal`/`LogNormal` means of the form `β + offset`, where `β` is a fixed effect and the offset carries none (for example the allometric `CL_mean + 0.75 * log(wt / 70)`). The per-level offset is subtracted before the moments are formed, so `β` is updated in closed form and the covariance update centers on the structured mean. A mean with two free fixed effects in it (`μ0 + β * x`) is not eligible and stays numeric.
 - Observation distribution parameters in `Normal`, `LogNormal`, `Exponential`, `Bernoulli`, and `Poisson` blocks (through `resid_var_param`, including named outcome-specific mappings).
-- Weights, means and SDs of a `MixtureModel` of `Normal` or of `LogNormal` components as the distribution of a scalar random effect, in any parameterization without covariates. Each draw counts for every component with its probability at the current parameters. Parameters with a prior, a penalty or a bound in `lb`/`ub` are updated numerically.
+- Weights, means and SDs of a `MixtureModel` of `Normal` or of `LogNormal` components as the distribution of a scalar random effect, in any parameterization without covariates. Each draw counts for every component with its probability at the current parameters. Parameters with a prior, a penalty or a bound in `lb`/`ub` are updated numerically. `refinements` without `:mixtures` switches this and the start below off.
 
-For such a mixture, SAEM and MCEM do not start from the given components alone, because EM often keeps a poor split of the individuals. They first fit the model with equal components by `Laplace`, draw the random effects from that fit, and run EM on these draws from the given components and from 10 random splits. The split with the largest likelihood is the start; its components keep the order of the given means. With `re_0` this step is skipped.
+For such a mixture, SAEM and MCEM do not start from the given components alone, because EM often keeps a poor split of the individuals. They first fit the model with equal components by `Laplace`, draw the random effects from that fit, and run EM on these draws from the given components and from 10 random splits. The split with the largest likelihood is the start; its components keep the order of the given means. With `re_0` or mini-batches this step is skipped.
 
 These updates are compatible with arbitrarily nonlinear model structure, including ODE-based dynamics and function-approximator components, provided that the updated parameters appear in the supported distribution blocks.
 

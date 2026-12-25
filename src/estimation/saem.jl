@@ -81,6 +81,8 @@ struct SAEMOptions{
     louis::Symbol
     louis_draws::Int
     laplace_finish::Bool
+    refinements::Vector{Symbol}
+    location_step::Symbol
 end
 
 struct _SAEMQCache{T}
@@ -177,18 +179,20 @@ mutable struct _SAEMMStepCurvature
     zs::Vector{Vector{Float64}}    # z-points of the current solve's gradient evaluations
     gs::Vector{Vector{Float64}}    # the gradients there (z coordinates)
     from::Int                      # M-step whose gradients are the first to be carried
+    guard::Bool                    # keep rejected trial points and a matrix that is not positive definite out
     n_solves::Int
     f::Float64                     # objective at the last recorded point
 end
-_SAEMMStepCurvature(names, B, n, zs, gs, from = 1) = _SAEMMStepCurvature(names, B, n, zs, gs, from, 0, Inf)
-function _SAEMMStepCurvature(from::Int = 1)
-    return _SAEMMStepCurvature(
-        Symbol[], zeros(0, 0), 0, Vector{Float64}[], Vector{Float64}[], from
-    )
-end
+_SAEMMStepCurvature(names, B, n, zs, gs; from::Int = 1, guard::Bool = false) =
+    _SAEMMStepCurvature(names, B, n, zs, gs, from, guard, 0, Inf)
+_SAEMMStepCurvature(; kw...) =
+    _SAEMMStepCurvature(Symbol[], zeros(0, 0), 0, Vector{Float64}[], Vector{Float64}[]; kw...)
 # The curvature of the first M-steps, far from the solution, sent a few SAEM fits hundreds of
 # log-likelihood units away without return.
 const _SAEM_CURV_FROM = 20
+_em_mstep_curvature(refinements) = _SAEMMStepCurvature(;
+    from = :curvature in refinements ? _SAEM_CURV_FROM : 1, guard = :curvature_guard in refinements
+)
 
 _saem_mstep_record!(::_SAEMMStepCurvature, z, obj) = nothing
 function _saem_mstep_record!(
@@ -200,10 +204,10 @@ function _saem_mstep_record!(
     @inbounds for j in 1:N
         ForwardDiff.partials(z[j])[j] == 1.0 || return nothing
     end
-    # Only points that improve the objective: a rejected trial point can lie so far away that
-    # its gradient (up to 1e70 for an exponential growth model) ruins the approximation.
+    # guard: a rejected trial point can lie so far away that its gradient (up to 1e70 for an
+    # exponential growth model) ruins the approximation.
     f = ForwardDiff.value(obj)
-    (isfinite(f) && f < c.f) || return nothing
+    (isfinite(f) && (!c.guard || f < c.f)) || return nothing
     g = Float64[ForwardDiff.partials(obj)[j] for j in 1:N]
     all(isfinite, g) || return nothing
     c.f = f
@@ -253,7 +257,7 @@ function _saem_mstep_curv_update!(c::_SAEMMStepCurvature, s_pc::AbstractVector)
         c.n_updates += 1
     end
     # Without positive definiteness (rounding) no later M-step could use it: start again.
-    if !all(isfinite, c.B) || !isposdef(Symmetric(c.B))
+    if c.guard && !(all(isfinite, c.B) && isposdef(Symmetric(c.B)))
         c.B, c.n_updates = zeros(0, 0), 0
     end
     empty!(c.zs)
@@ -353,11 +357,12 @@ function _mstep_recorded_optf(optf, adtype, n::Int, c::_SAEMMStepCurvature)
     f = Optimization.OptimizationBase.instantiate_function(
         optf, zeros(n), adtype, SciMLBase.NullParameters(); g = true, fg = true
     )
-    record(G, z) = all(isfinite, G) && (push!(c.zs, copy(z)); push!(c.gs, copy(G)))
+    # rejected trial points of the line search stay out, as in `_saem_mstep_record!`
+    record(v, G, z) = (!c.guard || v < c.f) && all(isfinite, G) && (c.f = v; push!(c.zs, copy(z)); push!(c.gs, copy(G)))
     return OptimizationFunction(
         optf.f, adtype; hess_prototype = optf.hess_prototype,
-        grad = _ErasedGradient((G, z, p) -> (f.grad(G, z, p); record(G, z))),
-        fg = _ErasedValueGradient((G, z, p) -> (v = f.fg(G, z, p); record(G, z); v))
+        grad = _ErasedGradient((G, z, p) -> (f.grad(G, z, p); record(optf.f(z, p), G, z))),
+        fg = _ErasedValueGradient((G, z, p) -> (v = f.fg(G, z, p); record(v, G, z); v))
     )
 end
 
@@ -575,6 +580,9 @@ function _saem_foreach_batch(f, dm::DataModel, ll_cache, n::Int, serialization)
     return nothing
 end
 
+# With the automatic number of sweeps one is enough for a chain whose learned proposals replace kernel 3.
+_saem_sweeps(kw, state) = haskey(kw, :auto_sweeps) && state isa _SaemixMHState && state.all_learned ? merge(kw, (n_samples = 1,)) : kw
+
 function _saem_sample_batches!(
         dm::DataModel,
         batch_infos::Vector{REBatchInfo},
@@ -607,7 +615,7 @@ function _saem_sample_batches!(
             for c in 1:effective_n_chains
                 _, lastp, lastb = _mcem_sample_batch(
                     dm, info, θ, const_cache, caches[slot],
-                    sampler, turing_kwargs, batch_rngs[bi],
+                    sampler, _saem_sweeps(turing_kwargs, last_chain_params[bi][c]), batch_rngs[bi],
                     re_names, warm_start, last_chain_params[bi][c];
                     anneal_sds = anneal_sds, outer_iter = outer_iter, xtab = xtab
                 )
@@ -621,7 +629,7 @@ function _saem_sample_batches!(
             for c in 1:effective_n_chains
                 _, lastp, lastb = _mcem_sample_batch(
                     dm, info, θ, const_cache, ll_cache,
-                    sampler, turing_kwargs, batch_rngs[bi],
+                    sampler, _saem_sweeps(turing_kwargs, last_chain_params[bi][c]), batch_rngs[bi],
                     re_names, warm_start, last_chain_params[bi][c];
                     anneal_sds = anneal_sds, outer_iter = outer_iter, xtab = xtab
                 )
@@ -694,9 +702,9 @@ that `Laplace`/`FOCEI`/`GHQuadrature` maximize.
   E-step costs that many sweeps more.
 - `verbose::Bool = false`: print per-iteration diagnostics.
 - `progress::Bool = true`: show a progress bar.
-- `mcmc_steps`: number of MCMC sweeps per E-step. Defaults for `SaemixMH` to one sweep if learned
-  proposals cover all random effects, else to one sweep per 3 random-effect dimensions of the largest
-  batch, `max(1, cld(n_b, 3))`; when all individuals share all levels of a second grouping column, only
+- `mcmc_steps`: number of MCMC sweeps per E-step. Defaults for `SaemixMH` to one sweep per
+  3 random-effect dimensions of the largest batch, `max(1, cld(n_b, 3))`, and to one sweep for a chain whose
+  learned proposals have replaced kernel 3; when all individuals share all levels of a second grouping column, only
   the effects that belong to the same individuals count (one sweep runs all kernels), and
   `80` for `AdaptiveNoLimitsMH` and Turing samplers (`MH`, `NUTS`). Override explicitly
   when needed.
@@ -893,13 +901,28 @@ that `Laplace`/`FOCEI`/`GHQuadrature` maximize.
 - `louis_draws::Int = 500`: E-step iterations of the `:posterior` (and `:deferred`) phase, and of
   the convergence check with `louis = :deferred`, `false` or `:online` when the spread of a random
   effect has no full scale step.
-- `laplace_finish::Bool = true`: end with a [`Laplace`](@ref) fit from the SAEM estimate. Monte Carlo
+- `laplace_finish::Bool = false`: `true` ends with a [`Laplace`](@ref) fit from the SAEM estimate. Monte Carlo
   noise leaves SAEM short of the maximum along flat directions. The Laplace estimate is kept if the
   marginal likelihood, sampled with the same random numbers at both estimates, is not lower;
   otherwise the SAEM estimate stays. The fit also counts as converged if the Laplace fit converged and its
   sampled -2 log-likelihood is at most 1 above that of the SAEM estimate; both values are in
   `get_notes(res).laplace_finish`. Skipped for mini-batches, conditional-likelihood weights,
-  `suffstats`, `anneal_to_fixed`, `MixtureModel` random effects and more than 200 free parameters.
+  `suffstats`, `anneal_to_fixed`, `MixtureModel` and simplex-valued random effects and more than 200 free parameters.
+- `location_step = :optimize`: how the location step (see the documentation page) finds the shift of the means in a model
+  whose other updates all have a closed form. `:newton` takes one damped Newton step per iteration instead of a numeric
+  optimization, which needs fewer passes over the data. Other models, and those with more than 12 shifted means, always optimize.
+- `refinements`: symbols of the parts below. All are on by default and change seeded results; leave one out to switch it
+  off, `refinements = ()` for all of them. The learned proposals and the shift between grouping levels belong to the
+  sampler: `sampler = SaemixMH(level_shift = false)` has neither.
+  - `:nested_sums`: the automatic centering also finds a fixed effect in nested sums and products, as in
+    `a * exp(η + κ)` or `(a + η) + κ`.
+  - `:mixtures`: start values by a few EM steps, and closed-form updates, for `MixtureModel` random effects with
+    `Normal` or `LogNormal` components.
+  - `:small_units`: the default lower bound of the SDs follows small start values, and the default tolerances do not depend
+    on the unit of the outcome (without it `rtol_theta = 1e-3`, `atol_theta = 1e-4`, `f_reltol = 1e-6` and `f_abstol = 0`).
+  - `:curvature_guard`: rejected trial points stay out of the curvature that the numeric M-step carries to the next
+    iteration, and a matrix that is not positive definite is dropped.
+  - `:curvature`: that curvature is also carried above 12 parameters, and from the 20th M-step on only.
 """
 struct SAEM{O, K, A, SO, L, U} <: FittingMethod
     optimizer::O
@@ -911,9 +934,23 @@ struct SAEM{O, K, A, SO, L, U} <: FittingMethod
     precondition::Bool
 end
 
+const _EM_REFINEMENTS = (:nested_sums, :mixtures, :small_units, :curvature_guard, :curvature)
+const _EM_REFINEMENTS_ON = _EM_REFINEMENTS    # the default of SAEM and MCEM
+_em_names(x) = x isa Union{Symbol, AbstractString} ? [Symbol(x)] : Symbol[Symbol(s) for s in x]
+_em_has(x, name::Symbol) = name in _em_names(x)
+function _em_refinements(label, x)
+    names = _em_names(x)
+    issubset(names, _EM_REFINEMENTS) ||
+        throw(ArgumentError("$label: refinements must contain only $(join(repr.(_EM_REFINEMENTS), ", ")). Got: $(repr(x))"))
+    return names
+end
+
 function SAEM(;
+        refinements = _EM_REFINEMENTS_ON,
         optimizer = OptimizationOptimJL.LBFGS(linesearch = LineSearches.BackTracking(maxstep = 1.0)),
-        optim_kwargs = (; iterations = 4, g_abstol = 1.0e-4, f_reltol = 0.0, f_abstol = 1.0e-3),
+        optim_kwargs = _em_has(refinements, :small_units) ?
+            (; iterations = 4, g_abstol = 1.0e-4, f_reltol = 0.0, f_abstol = 1.0e-3) :
+            (; iterations = 4, g_abstol = 1.0e-4, f_reltol = 1.0e-6, f_abstol = 0.0),
         adtype = Optimization.AutoForwardDiff(),
         sampler = SaemixMH(n_learned = 4),
         turing_kwargs = NamedTuple(),
@@ -927,8 +964,8 @@ function SAEM(;
         maxiters = 600,
         t0 = nothing,
         kappa = 0.65,
-        rtol_theta = 0.0,
-        atol_theta = 5.0e-3,
+        rtol_theta = _em_has(refinements, :small_units) ? 0.0 : 1.0e-3,
+        atol_theta = _em_has(refinements, :small_units) ? 5.0e-3 : 1.0e-4,
         rtol_Q = 1.0e-3,
         atol_Q = 1.0e-4,
         consecutive_params = 4,
@@ -986,8 +1023,13 @@ function SAEM(;
         precondition::Bool = true,
         louis::Union{Bool, Symbol} = :deferred,
         louis_draws::Int = _LOUIS_DRAWS,
-        laplace_finish::Bool = true
+        laplace_finish::Bool = false,
+        location_step::Union{Symbol, AbstractString} = :optimize
     )
+    refinements = _em_refinements("SAEM", refinements)
+    location_step = _as_symbol(location_step)
+    location_step in (:optimize, :newton) ||
+        throw(ArgumentError("SAEM: location_step must be :optimize or :newton. Got: $(repr(location_step))"))
     q_store_epsilon = Float64(q_store_epsilon)
     sa_phase2_kappa = Float64(sa_phase2_kappa)
     sa_anneal_alpha = Float64(sa_anneal_alpha)
@@ -1110,7 +1152,8 @@ function SAEM(;
         sa_anneal_targets, sa_anneal_schedule, resolved_sa_anneal_iters, sa_anneal_alpha,
         sa_anneal_fn,
         auto_var_lb, var_lb_value, max_estep_retries, retry_mcmc_steps,
-        store_obsLL, obsLL_every, store_diagnostics, diagnostics_every, louis, louis_draws, laplace_finish
+        store_obsLL, obsLL_every, store_diagnostics, diagnostics_every, louis, louis_draws, laplace_finish,
+        refinements, location_step
     )
     return SAEM(optimizer, optim_kwargs, _normalize_adtype(adtype), saem, lb, ub, precondition)
 end
@@ -1145,6 +1188,7 @@ SAEMMAP(; kwargs...) = _as_map_method(SAEMMAP, SAEM(; kwargs...))
 
 const _SAEMLike = Union{SAEM, SAEMMAP}
 _is_em_map(::SAEMMAP) = true
+_em_nested_sums(m::_SAEMLike) = :nested_sums in m.saem.refinements
 
 # SAEMResult is a StandardOptimizationResult{:saem} alias (see common.jl).
 
@@ -1317,7 +1361,8 @@ end
 
 # True when every level of a grouping column shares an individual with every level of the others
 # (all persons see all items) and the sampler shifts the effects of every two columns against each other.
-function _saem_fully_crossed(dm::DataModel, batch_infos, re_names)
+function _saem_fully_crossed(dm::DataModel, batch_infos, re_names, sampler)
+    _level_shift(sampler) || return false
     cols = get_re_groups(get_random(get_model(dm)))
     firsts = unique(ri -> getproperty(cols, re_names[ri]), eachindex(re_names))   # one random effect per column
     (length(firsts) > 1 && !isempty(batch_infos)) || return false
@@ -1343,12 +1388,8 @@ end
 # Automatic SaemixMH sweeps (mcmc_steps = 0): one sweep per 3 RE dimensions of the largest batch - a
 # single sweep mixed too slowly for network-weight REs (13-dim: held-out accuracy 1/10 starts vs 5/10
 # with 5 sweeps); batches with <= 3 REs keep 1. In a crossed design a sweep visits every level, so only
-# the effects that belong to the same individuals count. Learned proposals for all effects need one.
-function _saem_auto_sweeps(dm::DataModel, batch_infos, re_names, sampler::SaemixMH, crossed::Bool)
-    n_learned(lv) = sum(l -> length(l.blk.levels), _saemixmh_build_learned(lv); init = 0)
-    if sampler.n_learned > 0
-        all(info -> (lv = _saemixmh_build_levels(dm, info, re_names); n_learned(lv) == length(lv)), batch_infos) && return 1
-    end
+# the effects that belong to the same individuals count.
+function _saem_auto_sweeps(dm::DataModel, batch_infos, re_names, crossed::Bool)
     crossed || return max(1, cld(maximum(get_n_b, batch_infos; init = 1), 3))
     dim = maximum(batch_infos) do info
         dims = Dict{Tuple{Vector{Int}, Int}, Int}()   # the items have the same individuals, but each is a level of its own
@@ -2879,20 +2920,20 @@ function _cs_count_pairs(ex, fe::Symbol, re::Symbol, k::Int)
     return n + sum((_cs_count_pairs(a, fe, re, k) for a in args); init = 0)
 end
 
-# number of `*` calls having `fe` and `exp` of the RE term or of a sum with it as direct arguments (log-scale fe:
-# fe * exp(η + x) = exp(log fe + η + x), the additive ridge on the transformed scale)
-function _cs_count_mul_pairs(ex, fe::Symbol, re::Symbol, k::Int)
+# number of `*` calls having `fe` and `exp` of the RE term (`sums`: or of a sum with it) as direct arguments
+# (log-scale fe: fe * exp(η + x) = exp(log fe + η + x), the additive ridge on the transformed scale)
+function _cs_count_mul_pairs(ex, fe::Symbol, re::Symbol, k::Int, sums::Bool)
     ex isa Expr || return 0
     n = 0
     if ex.head === :call && ex.args[1] === :*
         args = ex.args[2:end]
         insum(a) = _cs_is_term(a, re, k) ||
-            (Meta.isexpr(a, :call) && a.args[1] === :+ && count(b -> _cs_is_term(b, re, k), a.args[2:end]) == 1)
+            (sums && Meta.isexpr(a, :call) && a.args[1] === :+ && count(b -> _cs_is_term(b, re, k), a.args[2:end]) == 1)
         isexpterm(a) = Meta.isexpr(a, :call, 2) && a.args[1] === :exp && insum(a.args[2])
         n += (count(==(fe), args) == 1 && count(isexpterm, args) == 1)
     end
     args = ex.head === :call ? ex.args[2:end] : ex.args
-    return n + sum((_cs_count_mul_pairs(a, fe, re, k) for a in args); init = 0)
+    return n + sum((_cs_count_mul_pairs(a, fe, re, k, sums) for a in args); init = 0)
 end
 
 # number of `*` calls having `fe` and the (scalar) RE symbol as direct arguments
@@ -2914,14 +2955,15 @@ end
 Pairs `(fe, re, k)` (k = 0 for a scalar RE, else the component) such that the free
 fixed effect `fe` (scalar, identity scale, unbounded, absent from every RE distribution)
 and the RE term occur in `@formulas`/`@preDifferentialEquation` only as two direct
-arguments of the same `+` call (nested sums and products of `exp` count as one sum), never in `@DifferentialEquation`/`@initialDE`, for a
-`Normal`/`MvNormal` RE. Vector REs qualify only when every component is paired.
+arguments of the same `+` call, never in `@DifferentialEquation`/`@initialDE`, for a
+`Normal`/`MvNormal` RE. Vector REs qualify only when every component is paired. With `sums = true`
+nested sums and products of `exp` count as one sum.
 """
 @once function _saem_detect_centering_pairs(
         dm::DataModel, free_names::Vector{Symbol}; lognormal::Bool = false,
         penalty::NamedTuple = NamedTuple(), extra_objective = nothing,
         lb = nothing, ub = nothing, constants_re::NamedTuple = NamedTuple(), skip_res = (),
-        last_res = ()
+        last_res = (), sums::Bool = :nested_sums in _EM_REFINEMENTS_ON
     )
     # The shift after each M-step would undo a penalty, extra objective or user bound (#421).
     # A pinned level of the RE would not be shifted, so a + η would change for it.
@@ -2942,7 +2984,7 @@ arguments of the same `+` call (nested sums and products of `exp` count as one s
         de.de !== nothing && union!(excluded, de.de.meta.var_syms, de.de.meta.fun_syms)
         de.initial !== nothing && union!(excluded, de.initial.ir.var_syms, de.initial.ir.prop_syms)
     end
-    lines = map(_cs_normal_form, lines)
+    sums && (lines = map(_cs_normal_form, lines))
     re_syms_map = get_re_syms(get_random(model))
     in_re_dists = Set{Symbol}()
     for (_, syms) in Base.pairs(re_syms_map)
@@ -2989,7 +3031,7 @@ arguments of the same `+` call (nested sums and products of `exp` count as one s
             for (a, mode) in candidates
                 (any(p -> p.fe === a, pairs) || any(p -> p.fe === a, found)) && continue
                 np = mode === :add ? count_all(l -> _cs_count_pairs(l, a, re, k)) :
-                    count_all(l -> _cs_count_mul_pairs(l, a, re, k))
+                    count_all(l -> _cs_count_mul_pairs(l, a, re, k, sums))
                 np >= 1 || continue
                 np == count_all(l -> _cs_count_sym(l, a)) || continue
                 np == count_all(l -> _cs_count_term(l, re, k)) || continue
@@ -3302,11 +3344,11 @@ end
 # ---------------------------------------------------------------------------
 function _saem_level_pairs(
         dm::DataModel, free_names, center_pairs; penalty = NamedTuple(), extra_objective = nothing,
-        lb = nothing, ub = nothing, constants_re = NamedTuple(), skip_res = (), map_fit::Bool = false
+        lb = nothing, ub = nothing, constants_re = NamedTuple(), skip_res = (), map_fit::Bool = false, on::Bool = true
     )
     pairs = @NamedTuple{fe::Symbol, with::Symbol, kw::Int, re::Symbol, k::Int, mode::Symbol}[]
     # shortcut: off for SAEMMAP and MCEMMAP, whose prior changes along the ridge; pass `prior` to `_cs_shift` when they need it
-    extra_objective === nothing && !map_fit || return pairs
+    on && extra_objective === nothing && !map_fit || return pairs
     model = get_model(dm)
     exprs = get_re_dist_exprs(get_random(model))
     re_names = collect(Symbol, get_re_names(get_random(model)))
@@ -3333,7 +3375,7 @@ function _saem_level_pairs(
             (a isa Symbol && a in q2 && sum(r -> _cs_count_sym(getproperty(exprs, r), a), re_names) == 1) || continue
         else
             a, with, mode = center_pairs[i].fe, :none, center_pairs[i].mode
-            n = count_all(l -> mode === :add ? _cs_count_pairs(l, a, re, k) : _cs_count_mul_pairs(l, a, re, k))
+            n = count_all(l -> mode === :add ? _cs_count_pairs(l, a, re, k) : _cs_count_mul_pairs(l, a, re, k, true))
             n == count_all(l -> _cs_count_sym(l, a)) == count_all(l -> _cs_count_term(l, re, k)) || continue
         end
         any(p -> p.re === re && p.k == k, pairs) || any(p -> p.re === re, center_pairs) || haskey(penalty, a) ||
@@ -3377,7 +3419,7 @@ end
 
 # MCEM counterpart.
 function _mcem_center_levels!(
-        pairs, θu, dm::DataModel, batch_infos, samples_by_batch, weights_by_batch, last_params, cache, re_names
+        pairs, θu, dm::DataModel, batch_infos, samples_by_batch, weights_by_batch, proposal_blocks, last_params, cache, re_names
     )
     θn = copy(θu)
     function ws(bi)
@@ -3392,6 +3434,11 @@ function _mcem_center_levels!(
         setproperty!(θn, p.fe, p.mode === :mul ? getproperty(θn, p.fe) * exp(δ) : getproperty(θn, p.fe) + δ)
         for (re, k, s) in ((p.re, p.k, -δ), (p.with, p.kw, δ)), (bi, info) in enumerate(batch_infos)
             re === :none && continue
+            # the running mean of the importance-sampling proposals, as in `_mcem_center!`
+            if proposal_blocks !== nothing
+                μ_run = proposal_blocks[bi][findfirst(==(re), re_names)].μ_run
+                length(μ_run) >= max(k, 1) && (μ_run[max(k, 1)] += s)
+            end
             for i in _cs_batch_indices(info, re_names, re, k)
                 isassigned(samples_by_batch, bi) && (samples_by_batch[bi][i, :] .+= s)
                 # shortcut: moves the warm start of the default sampler only, the others start from the old draw
@@ -4028,6 +4075,49 @@ function _saem_move_draws!(
     return stats, jac
 end
 
+# `location_step = :newton`: one damped Newton step on the M-step objective. Its Hessian, forward differences of the
+# gradient in θt, is kept until a step had to be halved, for at most 10 iterations.
+mutable struct _SAEMNewton
+    names::Vector{Symbol}
+    H::Matrix{Float64}
+    age::Int
+end
+_SAEMNewton() = _SAEMNewton(Symbol[], zeros(0, 0), 0)
+const _SAEM_NEWTON_KEEP = 10
+
+# `fg(G, z)` fills the gradient and returns the value. Returns the new point and its value, or `z0` when no step lowers
+# the value: the expected step is zero where the full optimization does not move either.
+function _saem_newton_step!(nw::_SAEMNewton, fg, f, z0::Vector{Float64}, s_pc, names)
+    n = length(z0)
+    G = zeros(n)
+    f0 = fg(G, z0)
+    (isfinite(f0) && all(isfinite, G)) || return (; u = z0, objective = f0)
+    if nw.names != names || nw.age == 0
+        H, Gh = zeros(n, n), zeros(n)
+        for j in 1:n
+            z = copy(z0)
+            z[j] += 1.0e-4
+            fg(Gh, z)
+            H[:, j] .= (Gh .- G) ./ 1.0e-4
+        end
+        all(isfinite, H) || return (; u = z0, objective = f0)
+        nw.names, nw.H, nw.age = copy(names), (H .+ H') ./ 2 ./ (s_pc * s_pc'), 1
+    end
+    E = eigen(Symmetric(nw.H .* (s_pc * s_pc')))
+    λ = max.(abs.(E.values), 1.0e-8 * maximum(abs, E.values))   # downhill also where the objective is not convex
+    d = -(E.vectors * ((E.vectors' * G) ./ λ))
+    all(isfinite, d) || return (; u = z0, objective = f0)
+    d .*= min(1.0, 1 / maximum(abs, d))                         # the longest step of the default line search
+    nw.age = mod(nw.age + 1, _SAEM_NEWTON_KEEP + 1)
+    for k in 0:10
+        z = z0 .+ d ./ 2^k
+        fz = f(z)
+        fz < f0 && return (; u = z, objective = fz)
+        nw.age = 0
+    end
+    return (; u = z0, objective = f0)
+end
+
 # ---------------------------------------------------------------------------
 # Convergence check at the estimate (#614)
 #
@@ -4084,8 +4174,8 @@ const _SAEM_SCORE_MC_STRICT = 0.25
 end
 
 # Newton step and its Monte Carlo sd (batch means over the segments of the draws) per free
-# coordinate, both in standard errors. A coordinate held at a bound by its score is left out
-# (distance 0). `target` is the estimated maximum, `se` the standard errors (Inf if left out).
+# coordinate, both in standard errors. A coordinate held at a bound by its score, or at a limit of its
+# scale (infinite), is left out (distance 0). `target` is the estimated maximum, `se` the standard errors (Inf if left out).
 # `nothing` when the draws give no finite value.
 # `offset(x)`: penalty + extra_objective, whose gradient and Hessian belong to the fitted objective.
 @light function _saem_score_distance(st, A, dm::DataModel, batch_infos, x::Vector{Float64}, lower, upper; offset = nothing)
@@ -4096,12 +4186,12 @@ end
     if offset !== nothing
         s -= ForwardDiff.gradient(offset, x)
         A = A + ForwardDiff.hessian(offset, x)
-        _louis_check(A) === :ok || return nothing
+        _louis_check(A[isfinite.(x), isfinite.(x)]) === :ok || return nothing
     end
     sseg = J' * reduce(hcat, [view(W.Δwseg, :, c, :) * w for c in 1:(W.K)])
-    (all(isfinite, s) && all(isfinite, sseg)) || return nothing
+    (all(isfinite, s[isfinite.(x)]) && all(isfinite, sseg[isfinite.(x), :])) || return nothing
     tol = 1.0e-8 .* max.(1.0, abs.(x))
-    ix = findall(@. !((x <= lower + tol && s < 0) || (x >= upper - tol && s > 0)))
+    ix = findall(@. isfinite(x) && !((x <= lower + tol && s < 0) || (x >= upper - tol && s > 0)))
     mc_sd, target, se = zeros(length(x)), copy(x), fill(Inf, length(x))
     if !isempty(ix)
         V = inv(Symmetric((A[ix, ix] + A[ix, ix]') / 2))
@@ -4113,7 +4203,16 @@ end
 end
 
 # The result of a check for an estimate x near the point of the check.
-_saem_score_at(sc, x) = (; distance = abs.(sc.target .- x) ./ sc.se, sc.mc_sd, sc.target, sc.se)
+_saem_score_at(sc, x) = (; distance = ifelse.(isinf.(sc.se), 0.0, abs.(sc.target .- x) ./ sc.se), sc.mc_sd, sc.target, sc.se)
+
+# Parameter coordinates at a limit of their scale, such as a mean of 0 on the log scale. The convergence checks leave them out.
+function _em_at_limit(label, fe, θt, names)
+    ks = findall(isinf, collect(θt[names]))
+    isempty(ks) && return Symbol[]
+    at_limit = _flat_names_for_free(fe, names)[ks]
+    @info "$label: $(join(at_limit, ", ")) ended at a limit of its scale (0 on the log scale). The convergence checks leave it out, and it has no standard error on the transformed scale."
+    return at_limit
+end
 
 # A check that shows convergence alone; `level`: see `_saem_spread_level`.
 _saem_score_passed(sc, level::Int = 0) = sc !== nothing &&
@@ -4147,7 +4246,7 @@ const _SAEM_SCORE_MAX_COORDS = 30
 @once function _saem_score_check(
         st, θt::ComponentArray, names, inv_transform, lower, upper, dm::DataModel, dm_s::DataModel,
         batch_infos, const_cache, sampler, tkwargs, batch_rngs, re_names, last_chain_params,
-        nc::Int, serialization, iter::Int; offset = nothing, draws::Int = 0, retries::Bool = false
+        nc::Int, serialization, iter::Int; offset = nothing, draws::Int = 0, retries::Bool = false, burn::Int = 0
     )
     n0 = draws > 0 ? draws : _SAEM_SCORE_DRAWS
     for n in (retries ? (n0, 2n0, 4n0) : (n0,))
@@ -4157,15 +4256,16 @@ const _SAEM_SCORE_MAX_COORDS = 30
                 x = Vector{Float64}(collect(θt[names]))
                 _saem_louis_postfit!(
                     st, dm, dm_s, batch_infos, inv_transform(θt), x, const_cache, sampler, tkwargs,
-                    batch_rngs, re_names, true, last_chain_params, nc, serialization, n, iter
+                    batch_rngs, re_names, true, last_chain_params, nc, serialization, n, iter; burn
                 )
                 st.n[] == 0 && return (nothing, :no_draws)
                 A = _louis_matrices(st.S, st.Δw, st.Δu, dm, batch_infos)[1]
-                Ap = offset === nothing ? A : A + ForwardDiff.hessian(offset, x)
+                free = findall(isfinite, x)   # a parameter at its limit is left out
+                Ap = (offset === nothing ? A : A + ForwardDiff.hessian(offset, x))[free, free]
                 all(isfinite, Ap) || return (nothing, :not_finite)
                 _louis_check(Ap) === :ok || return (nothing, :indefinite)
                 if draws == 0
-                    mc = _louis_se_mc(Ap, st.Aseg)
+                    mc = _louis_se_mc(Ap, st.Aseg === nothing ? nothing : st.Aseg[free, free, :])
                     mc === nothing && return (nothing, :not_finite)
                     maximum(mc.se_mc_rel) <= _LOUIS_MC_RTOL || return (nothing, :mc_error)
                 end
@@ -6911,6 +7011,7 @@ end
 
 function _saem_mixture_init(dm::DataModel, θ, q2_names)
     out = _SAEMMixture[]
+    isempty(q2_names) && return out
     model = get_model(dm)
     syms = get_re_syms(get_random(model))
     d0 = _saem_mixture_dists(dm, θ)
@@ -6928,8 +7029,8 @@ function _saem_mixture_init(dm::DataModel, θ, q2_names)
 end
 
 # Parameters that a closed-form update may set: the prior, a penalty and bounds of the user need the numeric M-step.
-function _saem_mixture_names(dm::DataModel, free_names, prior_names, penalty, extra_objective, method)
-    extra_objective === nothing && method.lb === nothing && method.ub === nothing || return Symbol[]
+function _saem_mixture_names(dm::DataModel, free_names, prior_names, penalty, extra_objective, method, refinements)
+    :mixtures in refinements && extra_objective === nothing && method.lb === nothing && method.ub === nothing || return Symbol[]
     return filter(n -> !(n in prior_names) && !haskey(penalty, n), _partition_q1_q2_names(get_model(dm), free_names).q2)
 end
 
@@ -6937,7 +7038,8 @@ end
 function _saem_mixture_dists(dm::DataModel, θ)
     model = get_model(dm)
     builder = create_random_effect_distribution(get_random(model))
-    return builder(θ, get_const_cov(first(get_individuals(dm))), get_model_funs(model), get_helper_funs(model))
+    θ_re = _symmetrize_psd_params(θ, get_fixed(model))
+    return builder(θ_re, get_const_cov(first(get_individuals(dm))), get_model_funs(model), get_helper_funs(model))
 end
 
 # Expected complete-data log-density per level as a function of the statistics
@@ -7049,9 +7151,12 @@ end
 # shortcut: with several levels in one batch every level takes the weights of its batch; the likelihood per level is needed for more
 function _saem_mixture_start(
         dm::DataModel, θ0, mix::Vector{_SAEMMixture}, re_0, constants_re, rng;
-        constants, penalty, ode_args, ode_kwargs, serialization
+        constants, penalty, ode_args, ode_kwargs, serialization, schedule = :all
     )
-    (isempty(mix) || re_0 !== nothing) && return θ0     # with `re_0` the fit goes on from an earlier one
+    # with `re_0` the fit goes on from an earlier one; mini-batches are for data too large for a Laplace fit
+    (isempty(mix) || re_0 !== nothing || schedule !== :all) && return θ0
+    θ0 = copy(θ0)
+    _apply_constants!(θ0, constants)
     fe = get_fixed(get_model(dm))
     maps = (get_transform(fe), get_inverse_transform(fe))
     dist(m, θ) = getproperty(_saem_mixture_dists(dm, θ), m.re)
@@ -7190,10 +7295,17 @@ end
             hasproperty(theta_0_untransformed, n) ||
                 error("theta_0_untransformed is missing parameter $(n).")
         end
-        θ0_u = theta_0_untransformed
+        # a covariance computed as D * R * D can differ from its transpose in the last digit
+        θ0_u = _symmetrize_psd_params(theta_0_untransformed, fe)
     end
-    mix_st = _saem_mixture_init(dm, θ0_u, _saem_mixture_names(dm, base_free_names, prior_names, penalty, extra_objective, method))
-    θ0_u = _saem_mixture_start(dm, θ0_u, mix_st, re_0, constants_re, rng; constants, penalty, ode_args, ode_kwargs, serialization)
+    refinements = method.saem.refinements
+    mix_st = _saem_mixture_init(
+        dm, θ0_u, _saem_mixture_names(dm, base_free_names, prior_names, penalty, extra_objective, method, refinements)
+    )
+    θ0_u = _saem_mixture_start(
+        dm, θ0_u, mix_st, re_0, constants_re, rng;
+        constants, penalty, ode_args, ode_kwargs, serialization, schedule = method.saem.update_schedule
+    )
     transform = get_transform(fe)
     inv_transform = get_inverse_transform(fe)
     θ0_t = transform(θ0_u)
@@ -7272,12 +7384,13 @@ end
     user_ub = _em_named_bounds(method.ub, θ0_t, base_free_names, "SAEM")
     center_pairs = _saem_detect_centering_pairs(
         dm, base_free_names; lognormal = true, penalty = penalty, extra_objective = extra_objective,
-        lb = user_lb, ub = user_ub, constants_re = fixed_maps, skip_res = _cs_mixed_weight_res(dm)
+        lb = user_lb, ub = user_ub, constants_re = fixed_maps, skip_res = _cs_mixed_weight_res(dm),
+        sums = _em_nested_sums(method)
     )
     level_pairs = _saem_level_pairs(
         dm, base_free_names, center_pairs; penalty = penalty, extra_objective = extra_objective,
         lb = user_lb, ub = user_ub, constants_re = fixed_maps, skip_res = _cs_mixed_weight_res(dm),
-        map_fit = _is_em_map(method)
+        map_fit = _is_em_map(method), on = _level_shift(method.saem.sampler)
     )
     cf_targets = _em_closed_form_targets(_cf_cfg)
     _em_warn_closed_form_bounds(cf_targets, user_lb, user_ub, "SAEM")
@@ -7337,7 +7450,7 @@ end
     # the differentiated M-step objectives run serially for non-ForwardDiff backends (#583)
     mstep_serialization = _ad_serialization(method.adtype, serialization)
 
-    crossed = _saem_fully_crossed(dm, batch_infos, re_names)
+    crossed = _saem_fully_crossed(dm, batch_infos, re_names, method.saem.sampler)
     effective_n_chains = _saem_effective_chains(
         method.saem.n_chains,
         _saem_resolve_auto_chains(method.saem.auto_small_n_chains, dm),
@@ -7409,7 +7522,7 @@ end
     end
     # Effective lb: min of anneal_min_sd and var_lb_value
     var_lb_eff = min(method.saem.anneal_min_sd, method.saem.var_lb_value)
-    var_lb_eff == _EM_VAR_LB && (var_lb_eff = _em_var_lb(θ0_u, var_lb_targets))
+    :small_units in refinements && var_lb_eff == _EM_VAR_LB && (var_lb_eff = _em_var_lb(θ0_u, var_lb_targets))
 
     # O2+O4+O5: preallocated ring buffer for SA sample history
     # When mstep_sa_on_params=true the M-step reads only the current iteration's chains,
@@ -7456,7 +7569,7 @@ end
     tkwargs = method.saem.turing_kwargs
     n_samples_saem = method.saem.mcmc_steps > 0 ? method.saem.mcmc_steps :
         method.saem.sampler isa SaemixMH ?
-        _saem_auto_sweeps(dm, batch_infos, re_names, method.saem.sampler, crossed) :
+        _saem_auto_sweeps(dm, batch_infos, re_names, crossed) :
         get(tkwargs, :n_samples, 1)
     tkwargs = merge(tkwargs, (n_samples = n_samples_saem,))
     haskey(tkwargs, :n_adapt) || (tkwargs = merge(tkwargs, (n_adapt = 50,)))
@@ -7465,6 +7578,9 @@ end
     # Retry tkwargs: same as tkwargs but with retry_mcmc_steps steps (kept small to
     # escape bad RE values cheaply — no need for full mixing on each retry).
     retry_tkwargs = merge(tkwargs, (n_samples = method.saem.retry_mcmc_steps,))
+    # read by `_saem_sweeps`
+    method.saem.sampler isa SaemixMH && method.saem.sampler.n_learned > 0 && method.saem.mcmc_steps == 0 &&
+        (tkwargs = merge(tkwargs, (auto_sweeps = true,)))
 
     # Pre-loop initialization: seed b_current and last_chain_params from the prior mean, a
     # valid, finite-likelihood point. Turing samplers start their first chain there; the
@@ -7573,7 +7689,8 @@ end
         end
         return collect(out)
     end
-    mstep_curv = _SAEMMStepCurvature(_SAEM_CURV_FROM)
+    mstep_curv = _em_mstep_curvature(refinements)
+    loc_newton = _SAEMNewton()
     # The pass for the progress value also provides the start of the next E-step (chain 1).
     sync_ll = method.saem.sampler isa SaemixMH && method.saem.warm_start &&
         method.saem.update_schedule === :all
@@ -8030,7 +8147,7 @@ end
 
                 optf = _saem_mstep_optf(
                     obj_only, method.adtype, length(θt_free);
-                    hess_prototype = _hess_prototype(method.optimizer), curv = mstep_curv,
+                    hess_prototype = _hess_prototype(method.optimizer), curv = :curvature in refinements ? mstep_curv : nothing,
                     split = obj_only.q_from_stats !== nothing ? nothing : _mstep_split(
                             _SAEMQ1Theta(obj_only), dm, batch_infos, const_cache, ll_cache,
                             method.adtype, length(θt_free)
@@ -8079,8 +8196,14 @@ end
                     _saem_mstep_curv_reset!(mstep_curv, free_names_iter)
                     mstep_opt = use_bounds ? method.optimizer :
                         _saem_mstep_optimizer(method.optimizer, mstep_curv, s_pc_m)
-                    sol = Optimization.solve(prob, mstep_opt; method.optim_kwargs...)
-                    use_bounds || _saem_mstep_curv_update!(mstep_curv, s_pc_m)
+                    newton = method.saem.location_step === :newton && loc_now !== nothing && !use_bounds &&
+                        issubset(free_names_iter, loc_now.names) && length(z0) <= 12 &&
+                        method.adtype isa Optimization.AutoForwardDiff
+                    sol = newton ? _saem_newton_step!(
+                            loc_newton, (G, z) -> optf.fg(G, z, SciMLBase.NullParameters()),
+                            z -> obj_only(z, SciMLBase.NullParameters()), Vector{Float64}(z0), s_pc_m, free_names_iter
+                        ) : Optimization.solve(prob, mstep_opt; method.optim_kwargs...)
+                    use_bounds || newton || _saem_mstep_curv_update!(mstep_curv, s_pc_m)
                     if any(!isfinite, sol.u)
                         @warn "SAEM M-step iter $iter: optimizer returned non-finite parameters; skipping update."
                         mstep_skipped = true
@@ -8388,8 +8511,18 @@ end
         _em_laplace_finish(
             dm, θ_hat_u, ll_cache, "SAEM"; lb = method.lb, ub = method.ub, constants, constants_re = fixed_maps, penalty,
             extra_objective = fit_extra, ode_args, ode_kwargs, serialization, seed = rand(rng, 1:typemax(Int)),
-            floor = θ -> _saem_apply_var_lb(θ, var_lb_targets, var_lb_eff)
+            # the limits of the last iteration
+            floor = θ -> _saem_apply_var_lb(
+                do_sa_anneal ? _saem_apply_sa_anneal_clamp(
+                    θ, sa_anneal_targets_eff, sa_anneal_initial_vals, length(diag.Q_hist), sa_anneal_iters_eff,
+                    method.saem.sa_anneal_alpha, method.saem.sa_anneal_schedule, fe
+                ) : θ, var_lb_targets, var_lb_eff
+            )
         ) : nothing
+    # The moments that `:online` averaged and the last draws belong to the estimate before the finish.
+    finish_moved = finish !== nothing && finish.accepted
+    louis_mode = finish_moved && method.saem.louis === :online ? :deferred : method.saem.louis
+    louis_burn = finish_moved ? _LOUIS_BURN : 0
     if finish !== nothing && finish.accepted
         θ_hat_u = finish.θ
         θ_hat_t = transform(θ_hat_u)
@@ -8403,13 +8536,13 @@ end
 
     louis_coords = _flat_names_for_free(fe, louis_names)
     louis_deferred = nothing
-    louis_note = if louis_status === :ok && method.saem.louis === :deferred
+    louis_note = if louis_status === :ok && louis_mode === :deferred
         louis_deferred = _LouisDeferred(
             (;
                 map = louis_map, names = copy(louis_names), batch_rngs = deepcopy(batch_rngs),
                 chains = deepcopy(last_chain_params), nc = effective_n_chains, iter = length(diag.Q_hist),
                 tkwargs = tkwargs, constants_re = fixed_maps, penalty = penalty, extra_objective = fit_extra,
-                ode_args = ode_args, ode_kwargs = ode_kwargs, serialization = serialization, check = louis_check,
+                ode_args = ode_args, ode_kwargs = ode_kwargs, serialization = serialization, check = louis_check, burn = louis_burn,
             )
         )
         _louis_note(:deferred)
@@ -8422,7 +8555,7 @@ end
             Vector{Float64}(collect(θ_hat_t[louis_names])), const_cache,
             method.saem.sampler, tkwargs, batch_rngs, re_names, true,
             last_chain_params, effective_n_chains, serialization,
-            method.saem.louis_draws, length(diag.Q_hist)
+            method.saem.louis_draws, length(diag.Q_hist); burn = louis_burn
         )
         _louis_curvature(
             _louis_finish(louis_st, dm, batch_infos, louis_coords; check = louis_check),
@@ -8436,9 +8569,10 @@ end
 
     # The check uses all batches, not those of the last iteration.
     _schedule_batches!(q_cache.batches_buf, _full_schedule(method.saem.update_schedule), length(batch_infos), 0, rng)
+    at_limit = _em_at_limit("SAEM", fe, θ_hat_t, louis_names)
     score_check = if score_st === nothing
         nothing
-    elseif method.saem.louis === :posterior && !minibatch
+    elseif method.saem.louis === :posterior && !minibatch && isempty(at_limit)
         sc = louis_note.status !== :ok ? nothing : _saem_score_distance(
                 louis_st, louis_note.A, dm, batch_infos, Vector{Float64}(collect(θ_hat_t[louis_names])),
                 collect(fit_bounds.lb[louis_names]), collect(fit_bounds.ub[louis_names]);
@@ -8462,7 +8596,7 @@ end
             push!(score_checks, _saem_score_record(args[end], (; outcome = :ok, draws = 0), _saem_score_passed(sc_s, spread_level)))
             sc_s
         elseif score_usable
-            sc_r = _saem_score_check(args...; offset = score_offset, retries = true)
+            sc_r = _saem_score_check(args...; offset = score_offset, retries = true, burn = louis_burn)
             push!(score_checks, _saem_score_record(args[end], sc_r, _saem_score_passed(sc_r.sc, spread_level)))
             sc_r.sc
         end
@@ -8470,7 +8604,7 @@ end
         if spread_level == 0 || _saem_score_passed(sc, spread_level)
             sc
         else
-            sc_r = _saem_score_check(args...; offset = score_offset, draws = method.saem.louis_draws)
+            sc_r = _saem_score_check(args...; offset = score_offset, draws = method.saem.louis_draws, burn = louis_burn)
             push!(score_checks, _saem_score_record(args[end], sc_r, _saem_score_passed(sc_r.sc, spread_level)))
             sc_r.sc
         end
@@ -8480,8 +8614,10 @@ end
     converged = _saem_score_converged(window_converged, score_check, spread_level) && !(minibatch && score_check === nothing)
     no_check = score_st !== nothing ? "the score check at the estimate gave no result" : "there is no score check " *
         (do_anneal ? "under `anneal_to_fixed`" : score_short ? "with `louis = false`" : "with more than $(_SAEM_SCORE_MAX_COORDS) free coordinates")
-    # Laplace also stops where the spread of a random effect is stuck near zero.
-    if finish !== nothing && finish.converged && spread_level == 0
+    # Laplace also stops where the spread of a random effect is stuck near zero. `spread_level` is not known without a check.
+    finish_level = finish === nothing ? 0 : _em_at_floor(θ_hat_u, var_lb_targets, var_lb_eff) ? 2 :
+        score_st !== nothing ? spread_level : _saem_spread_level(dm, θ0_u, louis_names, scale_st, keys(anneal_initial_sds))
+    if finish !== nothing && finish.converged && finish_level == 0
         converged = true
     elseif window_converged && !converged && minibatch && score_check === nothing
         @warn "SAEM: with mini-batches the stopping test alone does not show convergence, and $(no_check). The fit is marked as not converged; to confirm it, start a full-data fit at this estimate."
@@ -8494,7 +8630,10 @@ end
 
     not_converged = String[]   # why `converged` is false
     if !converged
-        finish === nothing || push!(not_converged, finish.why)
+        finish === nothing || push!(
+            not_converged, finish.converged ?
+                "the final Laplace fit does not count: a standard deviation is at its lower limit or has no full scale step" : finish.why
+        )
         window_converged || push!(not_converged, "the stopping test did not pass within maxiters")
         minibatch && score_check === nothing && push!(not_converged, "a mini-batch fit needs the score check at the estimate, but $(no_check)")
         k_fail = findlast(c -> c.outcome !== :ok_pass, score_checks)
@@ -8530,6 +8669,7 @@ end
             score_checks = score_checks,
             laplace_finish = _em_finish_note(finish),
             not_converged = not_converged,
+            at_limit = at_limit,
         )
     )
     # A non-finite Q means the E-step's sample landed where the model cannot be evaluated.
@@ -8636,10 +8776,13 @@ const _FINISH_MAX_PARAMS = 200    # free coordinates; above, a Laplace fit costs
 const _FINISH_CONV_TOL = 1.0      # -2 log-likelihood by which a rejected Laplace estimate may be worse for the flag
 
 # Laplace needs all data and is poor where a person has several modes (mixtures of random effects). Conditional-likelihood
-# weights change the objective of EM (see the SAEM docs).
+# weights change the objective of EM (see the SAEM docs). For simplex-valued effects the sampler can miss the posterior.
 _em_finish_applies(dm::DataModel, schedule, n_free::Int, θ) =
-    schedule === :all && dm.likelihood_weights === nothing && n_free <= _FINISH_MAX_PARAMS &&
+    schedule === :all && dm.likelihood_weights === nothing && n_free <= _FINISH_MAX_PARAMS && !_has_simplex_re(dm) &&
     !any(d -> d isa Distributions.AbstractMixtureModel, values(_saem_mixture_dists(dm, θ)))
+
+# Whether an estimated spread is at the lower limit `lb`.
+_em_at_floor(θ, targets, lb) = any(s -> any(<=(lb * (1 + 1.0e-8)), getproperty(θ, s)), targets)
 
 _em_finish_note(::Nothing) = nothing
 _em_finish_note(f) = (; f.accepted, f.converged, f.m2ll_em, f.m2ll_laplace)
@@ -8648,24 +8791,25 @@ function _em_laplace_finish(
         dm::DataModel, θ_em::ComponentArray, ll_cache, label::String; lb, ub, constants, constants_re, penalty,
         extra_objective, ode_args, ode_kwargs, serialization, seed::Int, floor = identity
     )
-    lap = try
-        _fit_model(
-            dm, Laplace(; lb, ub); theta_0_untransformed = ComponentArray(Float64.(θ_em), getaxes(θ_em)), constants,
-            constants_re, penalty, extra_objective, ode_args, ode_kwargs, serialization,
-            rng = Random.Xoshiro(seed), store_data_model = false
-        )
-    catch err
-        err isa InterruptException && rethrow()
-        msg = first(sprint(showerror, err), 300)
-        @warn "$label: the final Laplace fit failed, so the $label estimate is kept and its convergence is judged without it. $msg"
-        return nothing
-    end
-    θ_lap = floor(get_params(lap; scale = :untransformed))
     function sampled(θ)
         offset = -_penalty_value(θ, penalty) - (extra_objective === nothing ? 0.0 : extra_objective(θ))
         return -2 * _marginal_value(_marginal_is(dm, θ; constants_re, ll_cache, offset, seed))
     end
-    m2ll_em, m2ll_laplace = sampled(θ_em), sampled(θ_lap)
+    # everything that calls the model stands in the block: an error here must not lose the finished fit
+    lap, θ_lap, m2ll_em, m2ll_laplace = try
+        res = _fit_model(
+            dm, Laplace(; lb, ub); theta_0_untransformed = ComponentArray(Float64.(θ_em), getaxes(θ_em)), constants,
+            constants_re, penalty, extra_objective, ode_args, ode_kwargs, serialization,
+            rng = Random.Xoshiro(seed), store_data_model = false
+        )
+        θ = floor(get_params(res; scale = :untransformed))
+        res, θ, sampled(θ_em), sampled(θ)
+    catch err
+        err isa InterruptException && rethrow()
+        msg = first(sprint(showerror, err), 300)
+        @warn "$label: the final Laplace fit or its check failed, so the $label estimate is kept and its convergence is judged without it. $msg"
+        return nothing
+    end
     d = m2ll_laplace - m2ll_em
     accepted = d <= 0
     near = get_converged(lap) && d <= _FINISH_CONV_TOL
