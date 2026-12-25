@@ -765,10 +765,10 @@ end
             (λ -> censored(trunc(Poisson(λ); lower = 1); upper = 4), 2.5, 4, λ -> log(pc(λ))),
             (λ -> censored(trunc(Poisson(λ); lower = 1); lower = 1), 2.5, 1, λ -> log(λ / expm1(λ))),
         )
-        f(θ) = row(zero(θ), d(θ), y)
-        @test f(θ) ≈ v(θ) rtol = 1.0e-10
-        @test D(f, θ) ≈ D(v, θ) rtol = 1.0e-9
-        @test D(z -> D(f, z), θ) ≈ D(z -> D(v, z), θ) rtol = 1.0e-8
+        s = θ -> row(zero(θ), d(θ), y)
+        @test s(θ) ≈ v(θ) rtol = 1.0e-10
+        @test D(s, θ) ≈ D(v, θ) rtol = 1.0e-9
+        @test D(z -> D(s, z), θ) ≈ D(z -> D(v, z), θ) rtol = 1.0e-8
     end
     @test row(0.0, censored(trunc(Gamma(1.0, 0.7); lower = 0.1); lower = 0.05), 0.05) == -Inf
     # an ordinary bound keeps the value of Distributions
