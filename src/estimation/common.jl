@@ -4984,7 +4984,7 @@ end
     return ComponentArray(vals, axs)
 end
 
-mutable struct _LLCache{H, M, S, A, O, K, P, V, SA, DT, EC, SL, XO, TW}
+mutable struct _LLCache{H, M, S, A, O, K, P, V, SA, DT, EC, CF, SL, XO, TW}
     helpers::H
     model_funs::M
     solver_cfg::S
@@ -5001,7 +5001,8 @@ mutable struct _LLCache{H, M, S, A, O, K, P, V, SA, DT, EC, SL, XO, TW}
     # per-individual `_RowRELayout` of the rowwise path (`_row_re_layout`), filled lazily
     # like `prob_templates`
     row_re::Vector{Any}
-    closed_form_plan::ClosedFormPlan
+    # `nothing` when not eligible: a numerical solve then compiles without the closed-form code
+    closed_form_plan::CF
     # state layout as a type (`Val(layout)`) for vector-valued states, `nothing` otherwise:
     # the RHS then indexes with compile-time constants (type-stable, Enzyme-friendly)
     state_layout::SL
@@ -5050,7 +5051,7 @@ _with_foce(c::AbstractVector, foce::Bool) = [_with_foce(x, foce) for x in c]
 @inline get_vary_cache(c::_LLCache) = c.vary_cache
 @inline get_saveat_cache(c::_LLCache) = c.saveat_cache
 @inline get_event_cbs(c::_LLCache) = c.event_cbs
-@inline get_closed_form_plan(c::_LLCache) = c.closed_form_plan
+@inline get_closed_form_plan(c::_LLCache) = something(c.closed_form_plan, _NO_CLOSED_FORM)
 
 # `_is_hmm_dist` (the 7 HMM-family outcome types) is defined in
 # distributions/outcomes/_HMMSimulationUtils.jl.
@@ -6126,7 +6127,7 @@ function _ll_solve_de(
     # Closed-form fast path: diagonal-linear system with no mid-trajectory events
     # (t0 doses already folded into u0). Analytic states over the saveat grid.
     plan = cache.closed_form_plan
-    if isempty(crossings) && is_cf_eligible(plan) && _de_states(compiled) === nothing &&
+    if isempty(crossings) && plan !== nothing && _de_states(compiled) === nothing &&
             (_cf_is_whole(plan) || cb === nothing) && !_has_ss(events)
         saveat_use = _ll_saveat(cache, idx, ind)
         # Dense mode: an empty grid makes a whole closed form evaluate only the times
@@ -8280,7 +8281,7 @@ function _build_ll_cache_single(
         dense_tstops,
         event_cbs,
         Any[nothing for _ in get_individuals(dm)],
-        get_closed_form_plan(dm),
+        is_cf_eligible(get_closed_form_plan(dm)) ? get_closed_form_plan(dm) : nothing,
         _de_static_layout(_dm_state_layout_vec(dm)),
         !_dm_time_offsets_dynamic(dm),
         _has_param_time_queries(get_model(dm)),
