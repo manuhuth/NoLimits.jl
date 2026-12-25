@@ -75,7 +75,8 @@ function _marginal_is(dm::DataModel, res::FitResult; constants_re::NamedTuple = 
     return _marginal_is(dm, θu; constants_re, ll_cache = ll_cache === nothing ? cache : ll_cache, bstars, offset, kw...)
 end
 
-# A mixture gets one t distribution per component, at the mode and with the curvature of that component alone. The weights are
+# A mixture gets one t distribution per component, at the mode and with the curvature of that component alone (one in all if
+# several levels of the mixture share the batch, or with too many combinations: unbiased, but noisier). The weights are
 # half the Laplace approximations of the shares of the components, half equal, so that no component is missed where these are wrong.
 function _mis_parts(dm::DataModel, θ, info, b, const_cache, cache)
     cinfo = _chart_batch_info(dm, info; logs = true)
