@@ -913,6 +913,10 @@ end
     row = (e = [0.0], P = [1.0], t = [1.0], τ = [1.0])
     @test_throws "same time" NoLimits._car1_predict(CAR1(0.0, 1.0, 1.0, 1.0), row, 1)
     @test_throws "same in all rows" NoLimits._car1_predict(CAR1(0.0, 1.0, 2.0, 2.0), row, 1)
+    # a fit with precision = Float32 needs a likelihood in Float32
+    given(T) = (d = CAR1(T(0.3), T(1), T(1), 2.5); NoLimits._car1_given(d, NoLimits._car1_predict(d, (e = T[0.4], P = T[0.2], t = [1.0], τ = [1.0]), 1)))
+    @test given(Float32) isa Normal{Float32}
+    @test std(given(Float32)) ≈ std(given(Float64)) && mean(given(Float32)) ≈ mean(given(Float64))
 end
 
 @testset "estimator options reject non-positive counts" begin
