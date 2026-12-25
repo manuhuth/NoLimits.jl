@@ -1551,6 +1551,17 @@ end
         (G, x) -> (calls[] += 1; f(x)), zeros(3), 200, 0
     )
     @test calls[] == 0 && sol.u ≈ log.(c)
+    # a common factor on the objective (small weights) scales the amounts of gain that count
+    w = 1.0e-7
+    probw = OptimizationProblem(OptimizationFunction((x, _) -> w * f(x), Optimization.AutoForwardDiff()), zeros(3))
+    ends = map((1.0, w)) do scale
+        NoLimits._newton_end_solve(
+            (cb, u) -> solve(SciMLBase.remake(probw; u0 = u), OptimizationOptimJL.LBFGS(); callback = cb, maxiters = 200),
+            (G, x) -> (G .= w .* (exp.(x) .- c); w * f(x)), zeros(3), 200, 3, (x, v) -> nothing, scale
+        ).u
+    end
+    @test ends[2] ≈ log.(c) atol = 1.0e-3
+    @test maximum(abs, ends[1] .- log.(c)) > 10 * maximum(abs, ends[2] .- log.(c))
     # a whole fit against the optimizer alone
     res = fit_model(fx_pois_dm(), NoLimits.Laplace())
     ref = fit_model(fx_pois_dm(), NoLimits.Laplace(; optim_kwargs = (; maxiters = 500, reltol = 1.0e-10)))

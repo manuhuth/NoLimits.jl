@@ -5652,7 +5652,7 @@ end
     solve_once(p, kw) = two_phase ? _newton_end_solve(
             (cb, u) -> solve_lbfgs(SciMLBase.remake(p; u0 = u), merge(kw, (; callback = cb))),
             fg_trial, Vector{Float64}(p.u0), kw.maxiters, hessians[],
-            (z, f) -> record_best!(_θt_from_z(z), f)
+            (z, f) -> record_best!(_θt_from_z(z), f), _weight_scale(dm)
         ) : solve_lbfgs(p, kw)
     _iters = _outer_iterations
     # The outer solve and its iterations, with the restarts `AcceptedWarmStarts` asks for (#731).
