@@ -511,7 +511,7 @@ end
         end
         @randomEffects begin
             η = RandomEffect(Normal(μ, 1.0); column = :ID)
-            s = RandomEffect(Normal(0.0, 1.0); column = :SITE)
+            s = RandomEffect(Normal(); column = :SITE)
         end
         @formulas begin
             y ~ Normal(η + s, 1.0)

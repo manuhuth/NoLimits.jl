@@ -164,8 +164,9 @@ Wald UQ is computed only on the subset of free fixed-effect coordinates that are
 
 A coordinate is excluded when:
 
-- its fixed effect is held constant via `constants`, or
-- its parameter block has `calculate_se=false`.
+- its fixed effect is held constant via `constants`,
+- its parameter block has `calculate_se=false`, or
+- an `SAEM` or `MCEM` fit ended at a limit of its scale, such as a mean of 0 with `scale = :log` (`get_notes(res).at_limit`). It is held there, and the standard errors of the other parameters are conditional on it.
 
 If no eligible coordinates remain after exclusion, Wald UQ raises an error.
 
