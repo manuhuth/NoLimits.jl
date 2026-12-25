@@ -59,8 +59,17 @@
     random effects, instead of the optimizer;
   - `laplace_finish = true` (`SAEM`, `MCEM`; off by default): a final `Laplace` fit from the estimate,
     kept if the sampled likelihood is not lower;
+  - a move of more than 1 on the transformed scale in one numeric M-step is taken back when the
+    objective of that step is then less than 0.1 worse (`:step_limit` in `refinements`), so that
+    parameters that the data do not determine rarely run off;
   - a parameter at a limit of its scale, for example a mean of 0 with `scale = :log`, no longer
-    prevents convergence; `get_notes(res).at_limit` names it.
+    prevents convergence, unless the likelihood rises away from the limit;
+    `get_notes(res).at_limit` names it.
+- The first `compute_uq` after a `Laplace` or `FOCEI` fit compiles less code, in particular for models
+  with occasions, where it uses the same split of the random effects as the fit (#753).
+- `Laplace` and `FOCEI` name the individuals whose log-density is nearly flat at the mode of the random
+  effects, where the approximation can be poor, and suggest `GHQuadrature`. Messages for models with
+  occasions name the levels of all grouping columns (#753).
 - `Laplace` and `FOCEI` expand `LogNormal` and `MvLogNormal` random effects on the log scale, where
   their prior is Gaussian. Objective values and estimates of such models differ from older versions.
   Estimates of the random effects stay on the natural scale. For own estimators,
@@ -533,6 +542,13 @@
 
 - `SAEM` and `MCEM`: an asymmetric start covariance matrix no longer changes or stops a fit
   (#754).
+- `SAEMMAP` and `MCEMMAP`: the step that moves a mean together with its draws could lower the
+  objective when the prior is not log-concave (#753).
+- `Laplace` and `FOCEI` no longer report convergence when the optimizer never saw a finite
+  objective (#753).
+- `compute_uq(...; pseudo_inverse = true)` reported a standard error of 0 or a huge one for entries of a
+  covariance matrix that the data do not determine. They are now `NaN`, with a message, and listed in
+  the diagnostics as `undetermined_covariance` (#753).
 - `simulate_data` of ODE models could step over a short input window, could not simulate rows that
   read the solution at several times, and differed from the likelihood for a negative state to a
   negative whole-number power (#753).
