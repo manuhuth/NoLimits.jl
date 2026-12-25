@@ -1,4 +1,4 @@
-# Loaded by enzyme_smoke_tests.jl only when the opt-in gate passes.
+# Loaded by enzyme_compat_proxy_tests.jl only when the opt-in gate passes.
 using NoLimits
 using DataFrames
 using Distributions

@@ -12,7 +12,7 @@ using ComponentArrays
 using ForwardDiff
 using JLD2
 
-const SAEM_FAST = (maxiters = 2, t0 = 1, kappa = 0.6, mcmc_steps = 1, q_store_max = 2, laplace_finish = false)
+const SAEM_FAST = (maxiters = 2, t0 = 1, kappa = 0.6, mcmc_steps = 1, q_store_max = 2)
 
 # Part 1 of 2 (part 2: estimation_saem2_tests.jl, split for CI shard balance —
 # the halves run in different shards; the HMM/LTS fixtures moved with part 2).
@@ -266,11 +266,23 @@ end
     @test res_ln isa FitResult
     @test isfinite(NoLimits.get_params(res_ln; scale = :untransformed).σ)
 
+    # A start covariance that differs from its transpose in the last digit is made symmetric first.
+    θa = copy(NoLimits.get_θ0_untransformed(NoLimits.get_fixed(_SFX_MVLN_MODEL)))
+    θa.Ω = [1.0 0.3; nextfloat(0.3, 4) 1.0]
+    θs = NoLimits._symmetrize_psd_params(θa, NoLimits.get_fixed(_SFX_MVLN_MODEL))
+    @test !issymmetric(Matrix(θa.Ω)) && issymmetric(Matrix(θs.Ω))
+    for m in (NoLimits.SAEM(; louis = false, maxiters = 3, progress = false), NoLimits.MCEM(; louis = false, maxiters = 2, progress = false))
+        ra, rs = (fit_model(dm_ln, m; theta_0_untransformed = θ, rng = Xoshiro(1), store_eb_modes = false) for θ in (θa, θs))
+        @test collect(NoLimits.get_params(ra; scale = :transformed)) == collect(NoLimits.get_params(rs; scale = :transformed))
+    end
+
     # MvLogitNormal with default SaemixMH
     etas_lit = rand(MvLogitNormal([0.0, 0.0], Omega_true), n_id)
     df_lit = DataFrame(ID = ids, t = ts, y = etas_lit[1, ids] .+ 0.05 .* randn(length(ids)))
     dm_lit = DataModel(_SFX_MVLIT_MODEL, df_lit; primary_id = :ID, time_col = :t)
-    res_lit = fit_model(dm_lit, NoLimits.SAEM(louis_draws = 50, maxiters = 3, progress = false))
+    # no Laplace finish: its sampled likelihood can miss the posterior of a simplex-valued effect
+    res_lit = fit_model(dm_lit, NoLimits.SAEM(louis_draws = 50, maxiters = 3, progress = false, laplace_finish = true))
+    @test NoLimits.get_notes(res_lit).laplace_finish === nothing
     @test res_lit isa FitResult
     @test isfinite(NoLimits.get_params(res_lit; scale = :untransformed).σ)
 
@@ -495,9 +507,79 @@ end
     @test !pass
     @test d ≈ 2.0
     @test s ≈ 10.0
+    # A coordinate that stays infinite (a mean clamped to 0 on the log scale) does not count, one that jumps there does.
+    ok = [[-Inf, 1.0], [-Inf, 1.01], [-Inf, 0.99], [-Inf, 1.0]]
+    @test NoLimits._half_window_test(ok, 1.0e-4, 1.0e-3) == NoLimits._half_window_test([v[2:2] for v in ok], 1.0e-4, 1.0e-3)
+    @test first(NoLimits._half_window_test(ok, 1.0e-4, 1.0e-3))
+    @test first(NoLimits._half_window_test([v[1:1] for v in ok], 1.0e-4, 1.0e-3))
+    @test !first(NoLimits._half_window_test([[-Inf, 10.0], [-Inf, 10.0], [-Inf, 12.0], [-Inf, 12.0]], 1.0e-4, 1.0e-3))
+    @test !first(NoLimits._half_window_test([[0.0], [0.0], [-Inf], [-Inf]], 1.0e-4, 1.0e-3))
     # Scale floor of 1 for small-magnitude trajectories.
     _, _, s = NoLimits._half_window_test([0.1, 0.1, 0.2, 0.2], 1.0e-4, 1.0e-3)
     @test s == 1.0
+end
+
+@testset "SAEM/MCEM: a mean at the limit of its scale, location step" begin
+    model = @Model begin
+        @covariates begin
+            t = Covariate()
+        end
+        @fixedEffects begin
+            μ = RealNumber(0.2, scale = :log)
+            ω = RealNumber(0.5, scale = :log)
+            σ = RealNumber(0.3, scale = :log)
+        end
+        @randomEffects begin
+            η = RandomEffect(Normal(μ, ω); column = :ID)
+        end
+        @formulas begin
+            y ~ Normal(η, σ)
+        end
+    end
+    data(y) = DataModel(
+        model, DataFrame(ID = repeat(1:(length(y) ÷ 2); inner = 2), t = repeat([0.0, 1.0], length(y) ÷ 2), y = y);
+        primary_id = :ID, time_col = :t
+    )
+    P(res) = NoLimits.get_params(res; scale = :untransformed)
+    # All outcomes are negative: the best mean is 0, which is -Inf on the log scale (#754).
+    dm = data([-2.1, -1.8, -2.0, -1.9, -2.2, -1.7])
+    for m in (NoLimits.SAEM(; progress = false), NoLimits.SAEM(; progress = false, louis = :posterior), NoLimits.MCEM(; progress = false))
+        res = @test_logs (:info, r"μ ended at a limit of its scale") match_mode = :any fit_model(dm, m; rng = Xoshiro(1))
+        @test P(res).μ == 0
+        @test P(res).ω ≈ 1.943 rtol = 0.1
+        @test NoLimits.get_converged(res)
+        @test NoLimits.get_notes(res).at_limit == [:μ]
+    end
+    # The Newton form of the location step ends at the same estimates, here by hand (balanced linear normal model).
+    y = 2 .+ [0.5, 0.7, -0.4, -0.5, 1.1, 0.8, -1.0, -0.8, 0.1, -0.1, 0.3, 0.6, -0.3, -0.1, 0.9, 0.7]
+    m = mean(reshape(y, 2, :); dims = 1)
+    σ2 = sum(abs2, reshape(y, 2, :) .- m) / 8
+    ml = [mean(y), sqrt(mean(abs2, m .- mean(y)) - σ2 / 2), sqrt(σ2)]
+    for location_step in (:optimize, :newton)
+        res = fit_model(data(y), NoLimits.SAEM(; progress = false, louis = false, location_step); rng = Xoshiro(1), theta_0_untransformed = (; μ = 40.0))
+        @test NoLimits.get_converged(res) && isempty(NoLimits.get_notes(res).at_limit)
+        @test collect(P(res)) ≈ ml rtol = 0.1
+        @test NoLimits.get_notes(res).closed_form_mstep_mode == :closed_form_only     # the location step does not count
+    end
+    @test_throws ArgumentError NoLimits.SAEM(; location_step = :exact)
+    @test_throws ArgumentError NoLimits.SAEM(; refinements = (:mixture,))
+    @test_throws ArgumentError NoLimits.MCEM(; refinements = :mixture)
+    @test NoLimits.SAEM(; refinements = ()).saem.atol_theta == 1.0e-4 && NoLimits.SAEM().saem.atol_theta == 5.0e-3
+
+    # One step on a quadratic function ends at its minimum, in any units; the step is at most 1 long, never climbs, and a
+    # direction of negative curvature is followed downhill.
+    A, c, s_pc = [4.0 1.0; 1.0 3.0], [0.3, -0.2], [1.0, 100.0]
+    nw = NoLimits._SAEMNewton()
+    f(z) = (z - c)' * A * (z - c) / 2
+    step!(nw, f, z) = NoLimits._saem_newton_step!(nw, (G, z) -> (ForwardDiff.gradient!(G, f, z); f(z)), f, z, s_pc, [:a, :b])
+    @test step!(nw, f, zeros(2)).u ≈ c atol = 1.0e-3
+    @test step!(nw, f, zeros(2)).u ≈ c atol = 1.0e-3          # with the Hessian kept
+    @test nw.age == 3
+    @test maximum(abs, step!(nw, f, [9.0, 9.0]).u .- 9) ≈ 1
+    @test step!(nw, f, copy(c)).u == c
+    h(z) = -z[1]^2 + z[2]^4
+    r = step!(NoLimits._SAEMNewton(), h, [0.1, 1.0])
+    @test r.objective == h(r.u) < h([0.1, 1.0]) && r.u[1] > 0.1
 end
 
 @testset "SAEM/MCEM convergence requires both parameter and Q stabilization" begin
@@ -513,7 +595,7 @@ end
                 sampler = MH(), turing_kwargs = tk, sa_burnin_iters = 0,
                 t0 = 0, q_store_max = 2, maxiters = 8, convergence_window = 4,
                 consecutive_params = 1, atol_theta = Inf, rtol_theta = Inf,
-                atol_Q = 0.0, rtol_Q = 0.0, laplace_finish = false
+                atol_Q = 0.0, rtol_Q = 0.0
             )
         )
         @test res.result.iterations == 8
@@ -527,7 +609,7 @@ end
             NoLimits.MCEM(;
                 sampler = MH(), turing_kwargs = tk, maxiters = 8,
                 convergence_window = 4, consecutive_params = 1,
-                atol_theta = Inf, rtol_theta = Inf, atol_Q = 0.0, rtol_Q = 0.0, laplace_finish = false
+                atol_theta = Inf, rtol_theta = Inf, atol_Q = 0.0, rtol_Q = 0.0
             )
         )
         @test res.result.iterations == 8
@@ -731,7 +813,7 @@ end
     @test res isa FitResult
     # SaemixMH (default sampler), both variants; the scaled one fits a private weighted
     # copy of the DataModel and reports the user's.
-    fast = (maxiters = 6, sa_burnin_iters = 1, t0 = 2, kappa = 0.6, mcmc_steps = 1, progress = false, laplace_finish = false)
+    fast = (maxiters = 6, sa_burnin_iters = 1, t0 = 2, kappa = 0.6, mcmc_steps = 1, progress = false)
     for variant in (:incremental, :scaled)
         r = fit_model(
             dm, NoLimits.MiniBatch(NoLimits.SAEM(; louis_draws = 50, store_diagnostics = true, fast...); schedule = 2, em_variant = variant);
@@ -933,9 +1015,8 @@ end
     @test isapprox(v[3], v_post[3]; rtol = 0.015) && v[3] < 0.7 * v_lik[3]
 
     # SAEM keeps ignoring the priors: bitwise the fit of the prior-free twin
-    # (without the Laplace finish: the twins declare different bounds, which its optimizer sees)
-    r_prior = fit_model(fx_re_prior_dm(), SAEM(; progress = false, maxiters = 40, laplace_finish = false); rng = Xoshiro(3))
-    r_free = fit_model(fx_re_dm(), SAEM(; progress = false, maxiters = 40, laplace_finish = false); rng = Xoshiro(3))
+    r_prior = fit_model(fx_re_prior_dm(), SAEM(; progress = false, maxiters = 40); rng = Xoshiro(3))
+    r_free = fit_model(fx_re_dm(), SAEM(; progress = false, maxiters = 40); rng = Xoshiro(3))
     @test collect(NoLimits.get_params(r_prior; scale = :untransformed)) == collect(NoLimits.get_params(r_free; scale = :untransformed))
     @test NoLimits.get_objective(r_prior) == NoLimits.get_objective(r_free)
 

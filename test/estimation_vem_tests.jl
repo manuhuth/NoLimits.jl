@@ -146,7 +146,7 @@ end
     # SAEM/MCEM M-step: same erased OptimizationFunction, and the default optimizer takes
     # the preconditioned branch of `_saem_mstep_optimizer`.
     curv = NoLimits._SAEMMStepCurvature(
-        [:a, :b], [2.0 0.0; 0.0 2.0], 1, Vector{Float64}[], Vector{Float64}[]
+        [:a, :b], [2.0 0.0; 0.0 2.0], 1, Vector{Float64}[], Vector{Float64}[]; guard = true
     )
     for M in (NoLimits.SAEM, NoLimits.MCEM)
         m = M()
@@ -172,16 +172,23 @@ end
     curv.B = [1.0 2.0; 2.0 1.0]
     @test isempty(NoLimits._saem_mstep_curv_update!(curv, [1.0, 1.0]).B)
     # above 12 coordinates the gradients are recorded for the optimizer, and carried from M-step 2 on
-    A, c13, m13 = Diagonal(1.0:13.0) + fill(0.5, 13, 13), NoLimits._SAEMMStepCurvature(2), NoLimits.SAEM()
+    A, c13, m13 = Diagonal(1.0:13.0) + fill(0.5, 13, 13), NoLimits._SAEMMStepCurvature(; from = 2, guard = true), NoLimits.SAEM()
     updates = map(1:3) do _
         NoLimits._saem_mstep_curv_reset!(c13, [:a])
         optf = NoLimits._saem_mstep_optf((z, p) -> z' * A * z / 2, m13.adtype, 13; curv = c13)
         prob = NoLimits.Optimization.OptimizationProblem(optf, ones(13))
         NoLimits.Optimization.solve(prob, m13.optimizer; iterations = 4)
         @test length(c13.zs) > 1 && all(((z, g),) -> g ≈ A * z, zip(c13.zs, c13.gs))
+        n13 = length(c13.zs)
+        optf.fg(zeros(13), fill(10.0, 13), nothing)     # a rejected trial point
+        optf.grad(zeros(13), fill(10.0, 13), nothing)
+        @test length(c13.zs) == n13
         NoLimits._saem_mstep_curv_update!(c13, ones(13)).n_updates
     end
     @test 0 < updates[1] == updates[2] < updates[3]
+    # `refinements` switches both parts off
+    on, off = NoLimits._em_mstep_curvature(NoLimits.SAEM().saem.refinements), NoLimits._em_mstep_curvature(Symbol[])
+    @test (on.from, on.guard, off.from, off.guard) == (20, true, 1, false)
 end
 
 @testset "VEM, SAEM and MCEM with precision = Float32 (#412)" begin
