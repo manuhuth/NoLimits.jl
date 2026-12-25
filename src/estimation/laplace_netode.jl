@@ -405,8 +405,16 @@ function _ns_other_syms(model)
     foreach(s -> union!(syms, s), values(get_re_syms(get_random(model))))
     model.de.prede === nothing || union!(syms, model.de.prede.meta.syms)
     model.de.initial === nothing || union!(syms, model.de.initial.ir.var_syms)
+    # signals read by the formulas, with the earlier signals that they call
+    union!(syms, model.formulas.required_signals)
+    for line in Iterators.reverse(get_de_lines(get_de(model)))
+        line.head === :(=) && line.args[1].args[1] in syms && _ns_add_syms!(syms, line.args[2])
+    end
     return syms
 end
+_ns_add_syms!(syms, ex) = nothing
+_ns_add_syms!(syms, ex::Symbol) = (push!(syms, ex); nothing)
+_ns_add_syms!(syms, ex::Expr) = foreach(a -> _ns_add_syms!(syms, a), ex.args)
 
 # Augmented solves of the batch at (θ, b) and the list of the state reads.
 function _ns_capture!(ctx, dm, info, θ, b, const_cache, cache, ::Type{D0}, vn) where {D0}
@@ -596,7 +604,10 @@ end
 function _ns_solve!(cache, ctx, st)
     slots, rates = ctx.slots, st.args.rates
     K = st.nu + length(slots.outs) + count(>(st.nu), ctx.active)
-    st.sol = _fd(_ns_solve_aug, cache, st.args, slots, st.vals, st.nu, ctx.active, Val(K))
+    sol = _fd(_ns_solve_aug, cache, st.args, slots, st.vals, st.nu, ctx.active, Val(K))
+    # not covered: without this every gradient would repeat the solve in vain
+    sol === missing && (ctx.slots = missing)
+    st.sol = coalesce(sol, nothing)
     st.args.init === nothing || copyto!(rates, st.args.init)
     st.nact = length(ctx.active)
     return st.sol !== nothing
@@ -641,7 +652,8 @@ function _ns_solve_aug(cache, args, slots, vals::Vector{D0}, nu, active, ::Val{K
     budget = get(kw, :maxiters, get(prob.kwargs, :maxiters, 5000))
     default = cache.alg isa _DefaultODEAlg      # then with the budget of the first attempt in `_ode_solve`
     sol = solve(pr, default ? Tsit5() : cache.alg; kw..., maxiters = default ? budget ÷ 5 : budget)
-    return SciMLBase.successful_retcode(sol) && buf.known[] ? sol : nothing
+    buf.known[] || return missing      # a network call that the start does not show
+    return SciMLBase.successful_retcode(sol) ? sol : nothing
 end
 
 # Solutions for the formulas, read from the augmented one.

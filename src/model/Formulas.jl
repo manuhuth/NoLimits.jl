@@ -265,8 +265,12 @@ function _formula_time_known(ex, known::Set{Symbol}, excl::Set{Symbol})
     return false
 end
 
-_formula_time_known_syms(const_cov_names, varying_cov_names, dynamic_cov_names) =
-    setdiff(Set{Symbol}(vcat(const_cov_names, varying_cov_names)), dynamic_cov_names)
+# The state of a recursion replaces varying covariates row by row, so with `recursion_update` among
+# the helpers their column does not give the time.
+function _formula_time_known_syms(const_cov_names, varying_cov_names, dynamic_cov_names, helper_names)
+    :recursion_update in helper_names && return Set{Symbol}(const_cov_names)
+    return setdiff(Set{Symbol}(vcat(const_cov_names, varying_cov_names)), dynamic_cov_names)
+end
 
 # `outcomes`: the outcomes whose likelihood uses `ex` (through deterministic nodes too).
 function _formulas_replace_state_calls(
@@ -924,7 +928,7 @@ function _formulas_build_formulas_expr(
         foreach(k -> push!(expr_outcomes[k], ir.obs_names[j]), dets)
     end
     append!(expr_outcomes, [[y] for y in ir.obs_names])
-    known_syms = _formula_time_known_syms(const_cov_names, varying_cov_names, dynamic_cov_names)
+    known_syms = _formula_time_known_syms(const_cov_names, varying_cov_names, dynamic_cov_names, helper_names)
     excl_syms = Set{Symbol}(vcat(helper_names, model_fun_names))
     all_exprs = [
         _formulas_replace_state_calls(

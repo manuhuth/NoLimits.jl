@@ -45,8 +45,8 @@ Distributions.var(d::CAR1) = d.σ^2 + d.s^2
 _car1_state(n::Int, ::Type{T}) where {T} = (e = zeros(T, n), P = ones(T, n), t = fill(-Inf, n), τ = fill(NaN, n))
 
 # Mean and variance of the unit process in the row of `d`, given the rows before.
-@inline function _car1_predict(d::CAR1, st, j)
-    Δ = d.t - st.t[j]
+@inline function _car1_predict(d::CAR1{T}, st, j) where {T}
+    Δ = convert(_base_float(float(T)), d.t - st.t[j])   # Float32 for a fit in Float32
     isfinite(Δ) || return zero(d.μ), one(d.μ)
     Δ > 0 || iszero(Δ) && _primal(d.s) > 0 ||
         throw(ArgumentError("CAR1: two rows of one individual are at the same time or not in time order. Rows at the same time need `noise` > 0."))

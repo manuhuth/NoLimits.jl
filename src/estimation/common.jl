@@ -1240,9 +1240,9 @@ end
 #
 # Values are matched to the declared bounds by name: a ComponentArray in another order is a
 # valid start. `check_bounds = false` (methods with `ignore_model_bounds = true`) skips only
-# the declared-bound check.
+# the declared-bound check, `constant` names parameters without it: their start is not used.
 function _validate_theta_override(
-        dm::DataModel, θ, option::AbstractString; check_bounds::Bool = true
+        dm::DataModel, θ, option::AbstractString; check_bounds::Bool = true, constant = ()
     )
     θ === nothing && return nothing
     fe = get_fixed(get_model(dm))
@@ -1266,12 +1266,13 @@ function _validate_theta_override(
     lo_all, hi_all = get_bounds_untransformed(fe)
     if check_bounds && length(present) == length(known)
         for n in present
+            n in constant && continue
             xs = _vals(getproperty(θ, n))
             lo = _vals(getproperty(lo_all, n))
             hi = _vals(getproperty(hi_all, n))
             (length(lo) == length(xs) && length(hi) == length(xs)) || continue
             for i in eachindex(xs)
-                lo[i] <= xs[i] <= hi[i] ||
+                _in_bounds(xs[i], lo[i], hi[i]) ||
                     error("Value $(_label(n, i, length(xs))) in $(option) is $(xs[i]), outside its declared bounds [$(lo[i]), $(hi[i])].")
             end
         end
@@ -1304,7 +1305,10 @@ function _validate_theta_override(
     return nothing
 end
 
-function _validate_theta_0(dm::DataModel, θ0; check_bounds::Bool = true)
+# Up to rounding: an estimate at a bound can lie beyond it, as in exp(log(0.1)) > 0.1, or after a Float32 phase.
+_in_bounds(x, lo, hi; atol = 0) = lo <= x <= hi || any(b -> isapprox(x, b; atol, rtol = 1.0e-6), (lo, hi))
+
+function _validate_theta_0(dm::DataModel, θ0; check_bounds::Bool = true, constant = ())
     # Every estimator needs a complete start, including parameters fixed by constants (#465).
     if θ0 !== nothing
         for n in get_names(get_fixed(get_model(dm)))
@@ -1312,7 +1316,7 @@ function _validate_theta_0(dm::DataModel, θ0; check_bounds::Bool = true)
         end
     end
     return _validate_theta_override(
-        dm, θ0, "theta_0_untransformed"; check_bounds = check_bounds
+        dm, θ0, "theta_0_untransformed"; check_bounds, constant
     )
 end
 
@@ -1720,8 +1724,8 @@ end
     # which is ±Inf for a half-infinite box.
     if use_bounds
         v = collect(θ0_init)
-        outside = findall(i -> !(lb[i] <= v[i] <= ub[i]), eachindex(v))
-        on_bound = findall(i -> v[i] == lb[i] || v[i] == ub[i], eachindex(v))
+        outside = findall(i -> !_in_bounds(v[i], lb[i], ub[i]; atol = 1.0e-6), eachindex(v))
+        on_bound = findall(i -> v[i] <= lb[i] || v[i] >= ub[i], eachindex(v))
         isempty(on_bound) || (θ0_init = _clamp_inside.(v, lb, ub))
         if !isempty(outside)
             coord_names = try
@@ -2325,6 +2329,8 @@ end
         end
     end
 
+    _best_part_modes!(ebe_cache, dm, batch_infos, θu, const_cache, ll_cache, active_set)
+    bstars = ebe_cache.bstar_cache.b_star
     charted && (
         bstars = [_natural_from_chart(batch_infos[bi], bstars[bi]) for bi in eachindex(batch_infos)]
     )
@@ -2599,7 +2605,7 @@ function _data_fingerprint(dm::DataModel)
     cfg = dm.config
     opts = (
         cfg.primary_id, cfg.time_col, cfg.evid_col, cfg.amt_col, cfg.rate_col, cfg.cmt_col,
-        cfg.obs_cols, cfg.saveat_mode, cfg.t0, cfg.weights_col, _lik_weights_col(dm),
+        cfg.obs_cols, cfg.saveat_mode, cfg.t0 === nothing ? nothing : float(cfg.t0), cfg.weights_col, _lik_weights_col(dm),
     )
     # appended only when set, so that fingerprints of saved fits stay the same
     all(isnothing, (cfg.ss_col, cfg.ii_col, cfg.addl_col)) ||
@@ -4271,6 +4277,7 @@ function _cdll_terms(
         elseif eta === :mean
             # The value of `predict(re_mode = :population)`, Dual-typed under AD (#592).
             dim = get_dims(re_cache)[ri]
+            _check_class_mean(rn, level_dist[ri][li], "complete_data_loglikelihood(eta = :mean)", "`eta = :ebe`")
             m = _re_population_mean(rn, level_dist[ri][li], dim)
             (get_is_scalar(re_cache)[ri] || dim == 1) || return collect(m)
             return m isa AbstractVector ? first(m) : m
@@ -4450,7 +4457,7 @@ Fit a model to data using the specified estimation method.
   the natural-scale parameters, expressing extra log-likelihood contributions as a
   *cost* — added to the negative log-likelihood (and, for gradient-based methods,
   differentiated via ForwardDiff). A no-op when `nothing` (default), so existing fits
-  are unaffected. Honored by every estimator except `BayesVEM`: the optimization methods (`MLE`, `MAP`,
+  are unaffected. Honored by every estimator except `BayesVEM` and `MCMC(sampler = :bayesvem)`: the optimization methods (`MLE`, `MAP`,
   `Laplace`, `FOCEI`, `GHQuadrature`, `SAEM`, `MCEM`, `Pooled`, `PooledMap`) add it to
   the objective, and `MCMC`/`VI` add it to the Turing target via `@addlogprob!` as
   `-extra_objective` (i.e. a log-likelihood contribution on the natural scale). Under
@@ -4571,6 +4578,7 @@ Fit a model to data using the specified estimation method.
         error("Cannot fit: every observation of $(join(string.(get_obs_cols(dm)), ", ")) is missing (or excluded by the EVID column). At least one observed value is required.")
     kwargs = _normalize_fit_options(NamedTuple(kwargs))
     fit_options_pooled_init = _as_namedtuple(fit_options_pooled_init)
+    _validate_fit_overrides(dm, kwargs)
     if haskey(kwargs, :theta_0_untransformed)
         kwargs = merge(
             kwargs,
@@ -4579,10 +4587,10 @@ Fit a model to data using the specified estimation method.
         bm = _base_method(method)
         _validate_theta_0(
             dm, kwargs.theta_0_untransformed;
-            check_bounds = !(hasproperty(bm, :ignore_model_bounds) && bm.ignore_model_bounds)
+            check_bounds = !(hasproperty(bm, :ignore_model_bounds) && bm.ignore_model_bounds),
+            constant = keys(get(kwargs, :constants, NamedTuple()))
         )
     end
-    _validate_fit_overrides(dm, kwargs)
     kwargs = _drop_constant_penalties(kwargs)
     _base_method(method) isa MCMC ||
         _validate_re_continuous(dm, string(nameof(typeof(_base_method(method)))))
@@ -4976,7 +4984,7 @@ end
     return ComponentArray(vals, axs)
 end
 
-mutable struct _LLCache{H, M, S, A, O, K, P, V, SA, DT, EC, SL, XO, TW}
+mutable struct _LLCache{H, M, S, A, O, K, P, V, SA, DT, EC, CF, SL, XO, TW}
     helpers::H
     model_funs::M
     solver_cfg::S
@@ -4993,7 +5001,8 @@ mutable struct _LLCache{H, M, S, A, O, K, P, V, SA, DT, EC, SL, XO, TW}
     # per-individual `_RowRELayout` of the rowwise path (`_row_re_layout`), filled lazily
     # like `prob_templates`
     row_re::Vector{Any}
-    closed_form_plan::ClosedFormPlan
+    # `nothing` when not eligible: a numerical solve then compiles without the closed-form code
+    closed_form_plan::CF
     # state layout as a type (`Val(layout)`) for vector-valued states, `nothing` otherwise:
     # the RHS then indexes with compile-time constants (type-stable, Enzyme-friendly)
     state_layout::SL
@@ -5042,7 +5051,7 @@ _with_foce(c::AbstractVector, foce::Bool) = [_with_foce(x, foce) for x in c]
 @inline get_vary_cache(c::_LLCache) = c.vary_cache
 @inline get_saveat_cache(c::_LLCache) = c.saveat_cache
 @inline get_event_cbs(c::_LLCache) = c.event_cbs
-@inline get_closed_form_plan(c::_LLCache) = c.closed_form_plan
+@inline get_closed_form_plan(c::_LLCache) = something(c.closed_form_plan, _NO_CLOSED_FORM)
 
 # `_is_hmm_dist` (the 7 HMM-family outcome types) is defined in
 # distributions/outcomes/_HMMSimulationUtils.jl.
@@ -6118,7 +6127,7 @@ function _ll_solve_de(
     # Closed-form fast path: diagonal-linear system with no mid-trajectory events
     # (t0 doses already folded into u0). Analytic states over the saveat grid.
     plan = cache.closed_form_plan
-    if isempty(crossings) && is_cf_eligible(plan) && _de_states(compiled) === nothing &&
+    if isempty(crossings) && plan !== nothing && _de_states(compiled) === nothing &&
             (_cf_is_whole(plan) || cb === nothing) && !_has_ss(events)
         saveat_use = _ll_saveat(cache, idx, ind)
         # Dense mode: an empty grid makes a whole closed form evaluate only the times
@@ -7293,8 +7302,12 @@ end
 # The rule is inlined at the call: passing the state through a call costs more than the update.
 @inline function _rec_update(::Type{T}, rec, ctx, const_cov, row_prev, y_prev, row) where {T}
     h = ctx.helpers.recursion_update
-    return _rec_state(T, @inline h.f(h.helpers, rec, ctx.prede, const_cov, row_prev, y_prev, row))
+    new = @inline h.f(h.helpers, rec, ctx.prede, const_cov, row_prev, y_prev, row)
+    keys(new) === keys(rec) || _rec_check_names(rec, new)
+    return _rec_state(T, new)
 end
+@noinline _rec_check_names(rec, new) = issetequal(keys(rec), keys(new)) ||
+    error("`recursion_update` returns the state(s) $(join(keys(new), ", ")), but `recursion_start` returns $(join(keys(rec), ", ")). Both must return the same names.")
 # `__rec` marks a row that has its state (`_rec_check`).
 @inline _rec_row(row, rec) = merge(row, rec, (; __rec = nothing))
 _rec_check(h, row) = _has_recursion(h) && !haskey(row, :__rec) &&
@@ -8270,7 +8283,7 @@ function _build_ll_cache_single(
         dense_tstops,
         event_cbs,
         Any[nothing for _ in get_individuals(dm)],
-        get_closed_form_plan(dm),
+        is_cf_eligible(get_closed_form_plan(dm)) ? get_closed_form_plan(dm) : nothing,
         _de_static_layout(_dm_state_layout_vec(dm)),
         !_dm_time_offsets_dynamic(dm),
         _has_param_time_queries(get_model(dm)),
