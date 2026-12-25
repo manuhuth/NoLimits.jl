@@ -15,6 +15,7 @@ using Bijectors
 using Distributions
 using ComponentArrays
 using ForwardDiff
+using StaticArrays: SMatrix, SVector
 using SciMLBase
 using SciMLBase: EnsembleSerial, EnsembleThreads
 using Random
@@ -39,6 +40,8 @@ using NoLimits: NoLimits,
     get_reps, get_θ0_untransformed
 
 include("turing/mcmc.jl")
+include("turing/mcmc_gradient.jl")
+include("turing/mcmc_from_fit.jl")
 include("turing/vi.jl")
 include("turing/mcem.jl")
 

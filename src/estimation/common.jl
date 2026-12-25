@@ -378,7 +378,7 @@ High-level summary of a fitting result.
 
 # Fields
 - `objective::O`: the final objective value (negative log-likelihood, negative log-posterior, etc.).
-- `converged::C`: convergence flag (`true` / `false` / `missing` for MCMC).
+- `converged::C`: convergence flag (`true` / `false`, or `missing` if unknown, e.g. for one MCMC chain).
 - `params::P`: a [`FitParameters`](@ref) struct with parameter estimates.
 - `notes::N`: method-specific string notes or `nothing`.
 """
@@ -564,8 +564,8 @@ get_objective(res::FitResult) = res.summary.objective
 
 Return the convergence flag. `true` indicates successful convergence, `false` indicates
 failure (the criterion of `Laplace` and `FOCEI` is stated in the [`Laplace`](@ref)
-docstring), and `missing` is returned for methods that do not track convergence (e.g. MCMC)
-and for a custom estimator that did not report one to [`build_fit_result`](@ref).
+docstring), and `missing` is returned for methods that do not track convergence, for `MCMC` with
+one chain, and for a custom estimator that did not report one to [`build_fit_result`](@ref).
 """
 get_converged(res::FitResult) = res.summary.converged
 

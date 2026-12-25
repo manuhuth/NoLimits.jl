@@ -83,17 +83,19 @@ _chain_array3(chain) = MCMCChains.concretize(Array(MCMCChains.Chains(chain, :par
 """
     MCMC(; sampler, turing_kwargs, adtype, progress) <: FittingMethod
 
-Bayesian sampling via Turing.jl for models with or without random effects.
+Bayesian sampling for models with or without random effects.
 All free fixed effects and random effects must have prior distributions.
 
 # Keyword Arguments
-- `sampler`: Turing-compatible sampler. `nothing` (the default) resolves to `NUTS(0.75)`
-  once Turing is loaded.
-- `turing_kwargs::NamedTuple = NamedTuple()`: keyword arguments forwarded to `Turing.sample`
-  (e.g. `n_samples`, `n_adapt`). `n_chains` (alias `nchains`) runs several chains, with
-  `parallel` (default `MCMCSerial()`, e.g. `MCMCThreads()`) as the ensemble algorithm.
-- `adtype`: automatic-differentiation backend of the default `NUTS(0.75)` sampler. `nothing`
-  (the default) keeps Turing's `AutoForwardDiff()`. A gradient-based `sampler` carries its own
+- `sampler`: Turing-compatible sampler. `nothing` (the default) samples a model with random
+  effects by NUTS in the coordinates of a [`BayesVEM`](@ref) fit, and all others by Turing's
+  `NUTS(0.75)`. The MCMC page of the documentation lists further cases that use `NUTS(0.75)`.
+- `turing_kwargs::NamedTuple = NamedTuple()`: `n_samples` (draws kept per chain), `n_adapt`
+  (warm-up iterations) and `n_chains` (alias `nchains`; default 4, or 1 with a given `sampler`).
+  Everything else is forwarded to `Turing.sample`, with `parallel` (default `MCMCSerial()`, e.g.
+  `MCMCThreads()`) as the ensemble algorithm of its chains.
+- `adtype`: automatic-differentiation backend of `NUTS(0.75)`; setting it selects that sampler.
+  `nothing` (the default) keeps Turing's `AutoForwardDiff()`. A gradient-based `sampler` carries its own
   backend; a different `adtype` raises an error.
 - `progress::Bool = false`: whether to display a progress bar during sampling.
 """

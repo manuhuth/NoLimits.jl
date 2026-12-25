@@ -527,6 +527,69 @@ function _mcmc_resolve_sampler(sampler, adtype)
     return sampler
 end
 
+# MCMC() runs four chains; a given sampler runs one unless told otherwise.
+_mcmc_n_chains(method::MCMC) =
+    Int(get(method.turing_kwargs, :n_chains, get(method.turing_kwargs, :nchains, method.sampler === nothing ? 4 : 1)))
+
+# Start of the free fixed effects at θ; Turing draws the random effects from their distributions there.
+function _mcmc_start(θ::ComponentArray, priors::NamedTuple, sampler)
+    vals = map(keys(priors), values(priors)) do n, pr
+        v = getproperty(θ, n)
+        # Bijectors cannot link a start outside the prior support (#495).
+        x = NoLimits._mcmc_sampling_value(pr, v)
+        insupport(NoLimits._mcmc_sampling_dist(pr), x) || throw(
+            ArgumentError("MCMC: theta_0_untransformed.$(n) = $(v) lies outside the support of its prior $(pr).")
+        )
+        _mcmc_check_start_edge(n, v, pr, sampler)
+        x
+    end
+    return DynamicPPL.InitFromParams(NamedTuple{keys(priors)}(vals))
+end
+
+# Largest R-hat and smallest effective sample size (rank-normalized, bulk and tail; Vehtari et al. 2021) of the
+# fixed effects. The limits are those of that paper, with 1.05 for R-hat instead of 1.01.
+function _mcmc_convergence(dm::DataModel, chain, n_warmup::Int)
+    chain isa MCMCChains.Chains || return (; converged = missing, rhat = missing, ess = missing)
+    if size(chain, 3) == 1
+        @info "MCMC: one chain cannot show whether it reached the whole posterior. Run several, turing_kwargs = (; n_chains = 4), and compare them with R-hat." maxlog = 1
+        return (; converged = missing, rhat = missing, ess = missing)
+    end
+    re = string.(get_re_names(get_random(get_model(dm))), "_vals[")
+    fixed = [!any(r -> startswith(string(n), r), re) for n in NoLimits._chain_param_names(chain)]
+    any(fixed) || fill!(fixed, true)
+    X = permutedims(NoLimits._chain_array3(chain)[(n_warmup + 1):end, fixed, :], (1, 3, 2))
+    X = X[:, :, [!allequal(x) for x in eachslice(X; dims = 3)]]         # without e.g. the zeros of a block matrix
+    (size(X, 1) < 10 || isempty(X)) && return (; converged = false, rhat = NaN, ess = NaN)      # too few draws, or none moved
+    bulk, tail = MCMCDiagnosticTools.ess_rhat(X; kind = :rank), MCMCDiagnosticTools.ess(X; kind = :tail)
+    ok = all(isfinite, bulk.rhat) && all(isfinite, bulk.ess) && all(isfinite, tail)     # not if chains are stuck
+    rhat, ess = ok ? (maximum(bulk.rhat), min(minimum(bulk.ess), minimum(tail))) : (Inf, 0.0)
+    converged = rhat <= 1.05 && ess >= 400
+    converged || @warn "MCMC: the draws are not reliable: largest R-hat = $(round(rhat; digits = 3)) (needs at most 1.05), smallest effective sample size = $(floor(Int, ess)) (needs at least 400). $(rhat > 1.05 ? "The chains disagree: raise n_adapt and n_samples, or check the model and its priors." : "Raise n_samples.")"
+    return (; converged, rhat, ess)
+end
+
+function _mcmc_result(
+        dm::DataModel, method::MCMC, args, fit_kwargs::NamedTuple, chain, sampler, n_samples, n_warmup::Int, n_adapt, notes
+    )
+    (; converged, rhat, ess) = _mcmc_convergence(dm, chain, n_warmup)
+    summary = FitSummary(
+        _mcmc_objective(chain, n_warmup), converged,
+        FitParameters(ComponentArray(), ComponentArray()),
+        NamedTuple()
+    )
+    diagnostics = FitDiagnostics(
+        (;), (sampler = sampler,),
+        (; n_samples, n_adapt = n_warmup, n_adapt_requested = n_adapt, rhat, ess),
+        NamedTuple()
+    )
+    result = MCMCResult(chain, sampler, n_samples, notes, get_df(dm)[:, get_obs_cols(dm)])
+    res = FitResult(
+        method, result, summary, diagnostics,
+        fit_kwargs.store_data_model ? dm : nothing, args, fit_kwargs
+    )
+    return _with_posterior_params(res, dm; rng = fit_kwargs.rng)
+end
+
 function NoLimits._mcmc_fit_impl(
         dm::DataModel, method::MCMC, args...;
         constants::NamedTuple = NamedTuple(),
@@ -581,7 +644,6 @@ function NoLimits._mcmc_fit_impl(
         serialization = serialization, force_saveat = true
     )
 
-    free_names_t = Tuple(free_names)
     θ_template = get_θ0_untransformed(fe)
     priors_nt = NoLimits._turing_priors(fe, free_names)
     model = nothing
@@ -651,19 +713,23 @@ function NoLimits._mcmc_fit_impl(
         # constants_re can pin every level, leaving nothing to sample (#480).
         isempty(free_names) && all(m -> isempty(m.levels), values(re_meta)) &&
             error("MCMC requires at least one sampled parameter. All fixed effects are constants and constants_re fixes every random-effect level; leave at least one parameter free.")
+        lay = _mcmc_eta_layout(dm, re_meta, fixed_maps)
+        res = _mcmc_from_fit(dm, method, args, fit_kwargs, priors_nt, re_meta, lay)
+        res === nothing || return res
         const_re_info = NamedTuple(const_re_info_pairs)
         fname = _build_turing_model_re(fixed_names, free_names, re_names)
         lik = _MCMCLikelihood(cache, NoLimits._flat_positions(θ_template, free_names))
         model_fn = Base.invokelatest(getfield, @__MODULE__, fname)
         model = Base.invokelatest(
             model_fn, dm, lik, serialization, priors_nt, constants,
-            re_meta, _mcmc_eta_layout(dm, re_meta, fixed_maps), const_covs, const_re_info,
+            re_meta, lay, const_covs, const_re_info,
             extra_objective
         )
     end
     model = _invokelatest_model(model)
     # `nothing` is the Turing-free sentinel MCMC() carries; resolve it here.
     sampler = _mcmc_resolve_sampler(method.sampler, method.adtype)
+    run_sampler = isempty(re_names) ? sampler : _mcmc_per_individual(sampler)
     sampler_defaults = _mcmc_sampler_defaults(sampler)
     n_samples = get(method.turing_kwargs, :n_samples, sampler_defaults.n_samples)
     n_adapt = get(method.turing_kwargs, :n_adapt, sampler_defaults.n_adapt)
@@ -671,7 +737,7 @@ function NoLimits._mcmc_fit_impl(
     sampler isa HMCDA && haskey(method.turing_kwargs, :n_adapt) &&
         @warn "MCMC: turing_kwargs.n_adapt has no effect on HMCDA, which adapts for its own n_adapts = $(sampler.n_adapts). Set the count in the sampler, HMCDA(n_adapts, δ, λ), or pass nadapts in turing_kwargs."
     # Several chains go through Turing's multi-chain method (#495).
-    n_chains = Int(get(method.turing_kwargs, :n_chains, get(method.turing_kwargs, :nchains, 1)))
+    n_chains = _mcmc_n_chains(method)
     parallel = get(method.turing_kwargs, :parallel, MCMCSerial())
     turing_kwargs = Base.structdiff(
         method.turing_kwargs,
@@ -681,31 +747,23 @@ function NoLimits._mcmc_fit_impl(
         (turing_kwargs = merge(turing_kwargs, (progress = method.progress,)))
     haskey(turing_kwargs, :verbose) ||
         (turing_kwargs = merge(turing_kwargs, (verbose = false,)))
-    if theta_0_untransformed !== nothing && !haskey(turing_kwargs, :initial_params)
-        # Bijectors cannot link a start outside the prior support (#495).
-        for n in free_names
-            v = getproperty(theta_0_untransformed, n)
-            pr = getfield(priors_nt, n)
-            insupport(NoLimits._mcmc_sampling_dist(pr), NoLimits._mcmc_sampling_value(pr, v)) || throw(
-                ArgumentError(
-                    "MCMC: theta_0_untransformed.$(n) = $(v) lies outside the support of its prior $(pr)."
-                )
-            )
-            _mcmc_check_start_edge(n, v, pr, sampler)
+    if !haskey(turing_kwargs, :initial_params)
+        init = if theta_0_untransformed !== nothing
+            _mcmc_start(theta_0_untransformed, priors_nt, sampler)
+        else
+            try
+                _mcmc_start(θ_template, priors_nt, sampler)
+            catch err
+                err isa ArgumentError || rethrow()
+                nothing         # a declared value without prior density: Turing's random start
+            end
         end
-        init_nt = NamedTuple{free_names_t}(
-            Tuple(
-                NoLimits._mcmc_sampling_value(
-                        getfield(priors_nt, n), getproperty(theta_0_untransformed, n)
-                    )
-                    for n in free_names
+        init === nothing || (
+            turing_kwargs = merge(
+                turing_kwargs, (initial_params = n_chains == 1 ? init : fill(init, n_chains),)
             )
         )
-        init = DynamicPPL.InitFromParams(init_nt)
-        turing_kwargs = merge(
-            turing_kwargs, (initial_params = n_chains == 1 ? init : fill(init, n_chains),)
-        )
-    elseif theta_0_untransformed !== nothing && haskey(turing_kwargs, :initial_params)
+    elseif theta_0_untransformed !== nothing
         @debug "theta_0_untransformed ignored because turing_kwargs already specifies initial_params."
     end
 
@@ -727,10 +785,10 @@ function NoLimits._mcmc_fit_impl(
         )
     )
     chain = if n_chains == 1
-        Turing.sample(rng, model, sampler, n_samples; adapt_kw..., turing_kwargs...)
+        Turing.sample(rng, model, run_sampler, n_samples; adapt_kw..., turing_kwargs...)
     else
         Turing.sample(
-            rng, model, sampler, parallel, n_samples, n_chains; adapt_kw..., turing_kwargs...
+            rng, model, run_sampler, parallel, n_samples, n_chains; adapt_kw..., turing_kwargs...
         )
     end
 
@@ -742,21 +800,7 @@ function NoLimits._mcmc_fit_impl(
     n_adapt_eff = warmup.requested
     n_warmup = clamp(warmup.rows, 0, max(0, size(chain, 1) - 1))
 
-    obs = get_df(dm)[:, get_obs_cols(dm)]
-    summary = FitSummary(
-        _mcmc_objective(chain, n_warmup), missing,
-        FitParameters(ComponentArray(), ComponentArray()),
-        NamedTuple()
+    return _mcmc_result(
+        dm, method, args, fit_kwargs, chain, sampler, n_samples, n_warmup, n_adapt_eff, NamedTuple()
     )
-    diagnostics = FitDiagnostics(
-        (;), (sampler = sampler,),
-        (n_samples = n_samples, n_adapt = n_warmup, n_adapt_requested = n_adapt_eff),
-        NamedTuple()
-    )
-    result = MCMCResult(chain, sampler, n_samples, NamedTuple(), obs)
-    res = FitResult(
-        method, result, summary, diagnostics,
-        store_data_model ? dm : nothing, args, fit_kwargs
-    )
-    return _with_posterior_params(res, dm; rng = rng)
 end

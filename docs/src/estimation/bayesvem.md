@@ -165,11 +165,8 @@ get_uq_intervals(uq)
 The result is a [`UQResult`](@ref) as for MCMC draws. The diagnostics also hold `rounds` and
 `random_effect_draws`. The weights are accepted if the Pareto k-hat is below 0.7 (Vehtari et al.
 2024) and at least 30 % of the draws are effective. Otherwise a warning is given: do not use the
-result, use [MCMC](mcmc.md) with several chains started at the fit:
-`compute_uq(res; method = :mcmc_refit, mcmc_turing_kwargs = (; n_chains = 4))`. This does not
-report whether the chains agree. To see that, fit `MCMC(; turing_kwargs = (; n_chains = 4))` with
-`theta_0_untransformed = get_params(res; scale = :untransformed)` and compare the `rhat` values of
-`MCMCChains.summarystats(get_chain(...))` (after `Pkg.add("MCMCChains")`).
+result, use [MCMC](mcmc.md), which samples from such a fit and warns if its chains disagree:
+`fit_model(dm, MCMC())` or `compute_uq(res; method = :mcmc_refit)`.
 
 - Only the fixed effects are corrected, not the random effects.
 - Parameters with `calculate_se = false` are part of the weights but are not reported.
