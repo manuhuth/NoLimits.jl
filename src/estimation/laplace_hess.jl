@@ -24,8 +24,12 @@
 # without the substitution, plus the terms in the derivatives of L and m (`_hess_batch`,
 # `_add_trace_terms!` and `_gauss_prior_hess`), which need no further model evaluation.
 
-# n coordinates in equal blocks of at most `max`: larger blocks run faster, but the nested Dual
-# types then take longer to compile.
+# Directions per block and level of this Hessian: one size for every model and every function, so that
+# the code around the model evaluation is compiled once, at installation.
+const _HESS_BLOCK = ForwardDiff.Chunk{2}()
+
+# For the gradients of MCMC: n coordinates in equal blocks of at most `max`. Larger blocks run faster,
+# but take longer to compile.
 _hess_chunk(n::Int, max::Int) = ForwardDiff.Chunk{cld(n, cld(n, max))}()
 
 # Dual numbers of the two directions of `_curvature_scalar`, and the tags of the inner and the
@@ -42,12 +46,14 @@ const _HessXTag2 = ForwardDiff.Tag{_TagHessX, ForwardDiff.Dual{_HessXTag1, _Curv
 # coordinates of the inner and J of the outer partials. `T[l]`: the curvature of y_l over the
 # first columns of V, empty for none. `ForwardDiff.hessian` also evaluates the blocks below the
 # diagonal, nearly half of the work when there are many.
-function _each_block(use::U, g::G, y0, V, T, chunk::ForwardDiff.Chunk{N}) where {U, G, N}
+function _each_block(@nospecialize(use), @nospecialize(g), y0, V, T, chunk::ForwardDiff.Chunk{N}) where {N}
     T1 = ForwardDiff.Dual{_HessXTag1, Float64, N}
     return _each_block(use, g, y0, V, T, chunk, T1, ForwardDiff.Dual{_HessXTag2, T1, N})
 end
 # The types are parameters because a closure on Julia 1.10 forgets which type it has captured.
-function _each_block(use::U, g::G, y0, V, T, ::ForwardDiff.Chunk{N}, ::Type{T1}, ::Type{T2}) where {U, G, N, T1, T2}
+Base.@nospecializeinfer function _each_block(
+        @nospecialize(use), @nospecialize(g), y0, V, T, ::ForwardDiff.Chunk{N}, ::Type{T1}, ::Type{T2}
+    ) where {N, T1, T2}
     seed(f, ::Type{R}, block) where {R} =
         ForwardDiff.Partials{N, R}(ntuple(k -> k <= length(block) ? R(f(block[k])) : zero(R), Val(N)))
     curv(l, i, j) = max(i, j) <= size(T[l], 1) ? T[l][i, j] : 0.0
@@ -64,9 +70,11 @@ end
 _second(y, m, k) = ForwardDiff.partials(ForwardDiff.partials(y, m), k)
 
 # Hessian of u -> g(y(u)) at u = 0, see `_each_block`.
-function _block_hessian(g::G, y0, V, T, chunk) where {G}
+Base.@nospecializeinfer function _block_hessian(@nospecialize(g), y0, V, T, chunk)
     H = zeros(size(V, 2), size(V, 2))
     _each_block(g, y0, V, T, chunk) do y, I, J
+        # a constant function has no partials
+        y isa ForwardDiff.Dual || return
         for (m, j) in enumerate(J), (k, i) in enumerate(I)
             H[i, j] = H[j, i] = _second(y, m, k)
         end
@@ -75,12 +83,17 @@ function _block_hessian(g::G, y0, V, T, chunk) where {G}
 end
 
 # dθ/dx and the curvatures of the entries of θ(x), empty for the linear ones.
-function _theta_derivs(θ_of::F, x) where {F}
+struct _CollectTheta{F}
+    θ_of::F
+end
+(c::_CollectTheta)(x) = collect(c.θ_of(x))
+
+Base.@nospecializeinfer function _theta_derivs(@nospecialize(θ_of), x)
     n = length(x)
-    f(z) = collect(θ_of(z))
-    D = ForwardDiff.jacobian(f, x)
+    f = _CollectTheta(θ_of)
+    D = ForwardDiff.jacobian(f, x)::Matrix{Float64}
     T = fill(zeros(0, 0), size(D, 1))
-    _each_block(f, x, Matrix(1.0I, n, n), fill(zeros(0, 0), n), _hess_chunk(n, 8)) do θ, I, J
+    _each_block(f, x, Matrix(1.0I, n, n), fill(zeros(0, 0), n), _HESS_BLOCK) do θ, I, J
         for l in eachindex(θ), (m, j) in enumerate(J), (k, i) in enumerate(I)
             t = _second(θ[l], m, k)
             iszero(t) && continue
@@ -249,15 +262,22 @@ _sub_curvature(T, pos, cols) = [isempty(t) ? t : t[cols, cols] for t in T[pos]]
 # each.
 function _gauss_prior_hess(gp, sums)
     ws = [vec(_lsolve(p.L, s, 'T')) for (p, s) in zip(gp.parts, sums)]
-    return _block_hessian(gp.y0, gp.Dq, gp.Tq, _hess_chunk(size(gp.Dq, 2), 4)) do y
+    return _block_hessian(gp.y0, gp.Dq, gp.Tq, _HESS_BLOCK) do y
         sum(((d, w),) -> dot(_gauss_mL(d), w), zip(gp.dists(y), ws))
     end
 end
 
 # M += V'(∇²S)V, V = [I; B] and B = db*/dx, for `S(θ, b)` that depends on θ through θ[pos] only;
 # `cols`: the entries of x that move θ[pos]. In the coordinates (x[cols], b) or along V,
-# whichever are fewer. `chunk`: see `_hess_chunk`.
-function _add_projected_hess!(S::F, M, θ::ComponentArray, b, pos, cols, dirs, B, chunk::Int = 8) where {F}
+# whichever are fewer.
+struct _ProjectedS{F, A}
+    S::F
+    θ::A
+    pos::Vector{Int}
+end
+(p::_ProjectedS)(y) = p.S(_theta_with(p.θ, p.pos, view(y, eachindex(p.pos))), y[(length(p.pos) + 1):end])
+
+Base.@nospecializeinfer function _add_projected_hess!(@nospecialize(S), M, @nospecialize(θ::ComponentArray), b, pos, cols, dirs, B)
     (; D, T) = dirs
     n, nb, na = length(cols), length(b), size(M, 1)
     along = na < n + nb
@@ -265,9 +285,7 @@ function _add_projected_hess!(S::F, M, θ::ComponentArray, b, pos, cols, dirs, B
         [D[pos, cols] zeros(length(pos), nb); zeros(nb, n) Matrix(1.0I, nb, nb)]
     isempty(V) && return M
     Tz = vcat(along ? T[pos] : _sub_curvature(T, pos, cols), fill(zeros(0, 0), nb))
-    H = _block_hessian(vcat(θ[pos], b), V, Tz, _hess_chunk(size(V, 2), chunk)) do y
-        S(_theta_with(θ, pos, view(y, eachindex(pos))), y[(length(pos) + 1):end])
-    end
+    H = _block_hessian(_ProjectedS(S, θ, pos), vcat(Vector{Float64}(θ[pos]), b), V, Tz, _HESS_BLOCK)
     if along
         M .+= H
     else
@@ -283,7 +301,7 @@ end
 # the outcome side. `gauss`: see `_gauss_res`. `Dt`: dθ/dx in the rows whose first derivatives are
 # taken from the gradient state, those of the outcome terms and of the non-Gaussian priors; `both`
 # marks the ones of θ[q] among them, whose derivatives contain the Gaussian priors too.
-function _hess_dirs(dm::DataModel, θ::ComponentArray, D, T, foce::Bool, gauss, reps, cache)
+Base.@nospecializeinfer function _hess_dirs(@nospecialize(dm::DataModel), @nospecialize(θ::ComponentArray), D, T, foce::Bool, gauss, reps, @nospecialize(cache))
     o, p = _theta_split_obs_re(dm, θ)
     re_syms = get_re_syms(get_random(get_model(dm)))
     of(res) = _flat_positions(θ, unique(n for re in res for n in getproperty(re_syms, re) if hasproperty(θ, n)))
@@ -314,7 +332,9 @@ end
 # the Gaussian levels, with N_a = L⁻¹L_a and e = η - κ,
 #     -η_a'η_c + e'(N_a η_c + N_c η_a) - (N_a κ)'(η_c - N_c'η) - (N_c κ)'(η_a - N_a'η),
 # and `sums`, the coefficients [e, e η' - η κ'] for `_gauss_prior_hess`.
-function _hess_batch(dm::DataModel, θ::ComponentArray, info::REBatchInfo, s, const_cache, dirs, prior::F) where {F}
+Base.@nospecializeinfer function _hess_batch(
+        @nospecialize(dm::DataModel), @nospecialize(θ::ComponentArray), info::REBatchInfo, s, const_cache, dirs, prior::F
+    ) where {F}
     (; Dt, qc, gauss, both) = dirs
     (; st, b, λ) = s
     subs = if st !== nothing
@@ -380,7 +400,10 @@ _slices_tmul(N, v) =
 
 # Contribution of individual k of a batch to ∇²φ: `s` the gradient state of the batch, `x`: see
 # `_hess_batch`. The terms in tr(W H) of a dense batch are taken at its first individual.
-function _laplace_hess_part(dm::DataModel, θ::ComponentArray, batch::REBatchInfo, s, x, k, const_cache, cache, dirs, prior::F) where {F}
+Base.@nospecializeinfer function _laplace_hess_part(
+        @nospecialize(dm::DataModel), @nospecialize(θ::ComponentArray), batch::REBatchInfo, s, x, k, const_cache,
+        @nospecialize(cache), dirs, prior::F
+    ) where {F}
     (; o, oc, r, rc, gauss) = dirs
     st = s.st
     info, m = x.subs[k]
@@ -389,9 +412,7 @@ function _laplace_hess_part(dm::DataModel, θ::ComponentArray, batch::REBatchInf
     M = zeros(size(B, 2), size(B, 2))
     W = st === nothing ? s.W[m, m] : _ba_inverse_block(st, s.F, s.W, k)
     C = _inverse_root(W)
-    # An ODE solver takes twice as long to compile with 8 and runs no faster.
-    chunk = get_de(get_model(dm)) === nothing ? 8 : 4
-    _add_projected_hess!(M, θ, b, o, oc, dirs, B, chunk) do θv, bv
+    _add_projected_hess!(M, θ, b, o, oc, dirs, B) do θv, bv
         θs = _symmetrize_psd_params(θv, fe)
         isempty(m) ? _hess_fixed_scalar(dm, info, θs, bv, const_cache, cache) :
             _hess_outcome_scalar(s.hmode, dm, info, θs, bv, const_cache, cache, λ, W, C)
@@ -488,16 +509,28 @@ function _add_gram!(M, A, c)
     return mul!(M, X', X, c, 1)
 end
 
+Base.@nospecializeinfer function _hess_foreach(@nospecialize(f), n::Int, nc::Int)
+    nc == 1 || return _greedy_foreach(f, n, nc)
+    for k in 1:n
+        f(k, 1)
+    end
+    return nothing
+end
+
 # ∇²_x of the objective -φ at the point of the gradient state; `nothing` where a batch has no
 # state (random effects with an edge or a kink, a kinked mixture, no one-pass derivatives).
-function _laplace_state_hess(state, D, T, dm::DataModel, batch_infos, const_cache, ll_cache, ebe_cache, serialization, foce::Bool)
+Base.@nospecializeinfer function _laplace_state_hess(
+        @nospecialize(state), D, T, @nospecialize(dm::DataModel), batch_infos, const_cache, @nospecialize(ll_cache),
+        ebe_cache, serialization, foce::Bool
+    )
     ws = [_batch_weight(dm, get_inds(info)) for info in batch_infos]
     use = findall(!iszero, ws)
     (isfinite(state.obj) && all(bi -> state.sink[bi] !== nothing, use)) || return nothing
     (; θ, sink) = state
     caches = serialization isa SciMLBase.EnsembleThreads ?
         _laplace_thread_caches(dm, ll_cache, Threads.maxthreadid(), ebe_cache) : [ll_cache]
-    foreach_task(f, n) = length(caches) == 1 ? foreach(k -> f(k, 1), 1:n) : _greedy_foreach(f, n, length(caches))
+    nc = length(caches)::Int
+    foreach_task(f, n) = _hess_foreach(f, n, nc)
     # The Gaussian priors by representative individual: one set for all if they depend on fixed
     # effects only.
     gauss = _gauss_res(dm)
@@ -528,7 +561,7 @@ function _laplace_state_hess(state, D, T, dm::DataModel, batch_infos, const_cach
     end
     # in blocks, so that the matrices of all batches or individuals are never held at once
     xs = Vector{Any}(undef, length(batch_infos))
-    for block in Iterators.partition(use, 8 * length(caches))
+    for block in Iterators.partition(use, 8 * nc)
         foreach_task(length(block)) do k, _
             bi = block[k]
             xs[bi] = _hess_batch(dm, θ, batch_infos[bi], sink[bi], const_cache, dirs, prior)
@@ -539,7 +572,7 @@ function _laplace_state_hess(state, D, T, dm::DataModel, batch_infos, const_cach
         end
     end
     tasks = [(bi, k) for bi in use for k in eachindex(xs[bi].subs)]
-    for block in Iterators.partition(tasks, 8 * length(caches))
+    for block in Iterators.partition(tasks, 8 * nc)
         out = Vector{Any}(undef, length(block))
         foreach_task(length(block)) do l, c
             bi, k = block[l]
@@ -598,7 +631,7 @@ function _laplace_outer_hess(
         )
         if H !== nothing
             extra === nothing || (
-                H .+= _block_hessian(collect(θ), D, T, _hess_chunk(length(x), 8)) do y
+                H .+= _block_hessian(collect(θ), D, T, _HESS_BLOCK) do y
                     extra(ComponentArray(y, getaxes(θ)))
                 end
             )

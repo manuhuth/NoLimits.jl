@@ -6,7 +6,11 @@
 
 # The data model with these individuals; nothing: outside the scope, or it would not pay: it does from
 # `min_effects` random effects per person on, with several rows per combination and with one
-# (measured: 7 and 10 with Laplace; any number and 20 with FOCEI).
+# (measured: 7 and 10 with Laplace; any number and 20 with FOCEI). A curvature of a method developer may
+# hold values per person, so it gets the persons.
+_cell_data_model(dm::DataModel, ::ExactHessianCurvature) = _cell_data_model(dm, (7, 10))
+_cell_data_model(dm::DataModel, ::FisherInformationCurvature) = _cell_data_model(dm, (0, 20))
+_cell_data_model(::DataModel, ::AbstractCurvature) = nothing
 # shortcut: formula models without weights only; ODE models need the rows of a person together.
 function _cell_data_model(@nospecialize(dm::DataModel), min_effects::NTuple{2, Int})
     model, cfg, rc = get_model(dm), dm.config, get_laplace_cache(get_re_group_info(dm))
@@ -19,9 +23,11 @@ function _cell_data_model(@nospecialize(dm::DataModel), min_effects::NTuple{2, I
     (_re_corr(dm) === nothing && !_has_recursion(get_helper_funs(model)) && !_re_kink_possible(dm)) || return nothing
     df = get_df(dm)
     cols = [_get_col(df, c) for c in levels]
-    seen = Dict{Any, Int}()
-    cell = [get!(() -> length(seen) + 1, seen, map(c -> c[r], cols)) for r in 1:size(df, 1)]
-    n, nc = length(get_individuals(dm)), length(seen)
+    # messages name the individuals by this column and its values
+    id = Symbol(join(levels, ", "))
+    cell = ["(" * join((c[r] for c in cols), ", ") * ")" for r in 1:size(df, 1)]
+    n, nc = length(get_individuals(dm)), length(unique(zip(cols...)))
+    length(unique(cell)) == nc || return nothing      # two combinations with one text
     nc >= 2n || return nothing
     effects = sum(sum(length(l) * d for (l, d) in zip(ids, rc.dims)) for ids in rc.ind_level_ids) / n
     effects >= min_effects[length(cell) >= 2nc ? 1 : 2] || return nothing
@@ -32,13 +38,22 @@ function _cell_data_model(@nospecialize(dm::DataModel), min_effects::NTuple{2, I
             )
             any(d -> _is_hmm_dist(d) || d isa CAR1, values(first_dists)) && return nothing     # sequential
             dfc = copy(df)
-            dfc[!, :_nl_cell] = cell
-            DataModel(model, dfc; primary_id = :_nl_cell, time_col = cfg.time_col, t0 = cfg.t0, serialization = cfg.serialization)
+            dfc[!, id] = cell
+            DataModel(model, dfc; primary_id = id, time_col = cfg.time_col, t0 = cfg.t0, serialization = cfg.serialization)
         end
     catch err
         err isa InterruptException && rethrow()
         nothing      # a check of the constructor that the smaller individuals do not pass
     end
+end
+
+# The individuals of the fit, for standard errors and profiles of dm. `by_batch`: scores are summed per batch,
+# so the batches must be those of dm; without an effect of the person its cells are batches of their own.
+function _cells_or_persons(dm::DataModel, curvature, constants_re, by_batch::Bool = false)
+    cells = curvature === nothing ? nothing : _cell_data_model(dm, curvature)
+    cells === nothing && return dm
+    nb(d) = length(_build_re_batch_infos(d, constants_re)[2])
+    return by_batch && nb(cells) != nb(dm) ? dm : cells
 end
 
 # The fit of dm by the fit of its cells: the modes in the order of the batches of dm

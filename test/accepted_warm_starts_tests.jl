@@ -459,14 +459,14 @@ end
             @test !NoLimits._stale_modes(10.0 + 1.0e-6, 10.0, dm_n)
             @test !NoLimits._stale_modes(NaN, 10.0, dm_n)
             # Restart rounds with stubs: solve k ends at the cold objective objs[k].
-            function rounds(objs, stale, usable = _ -> true)
+            function rounds(objs, stale, usable = _ -> true, tie...)
                 calls = Symbol[]
                 r = NoLimits._stale_mode_rounds(
                     (sol, niter) -> (; sol, niter, final_obj = objs[sol]),
                     r -> (push!(calls, :restart); (r.sol + 1, r.niter + 10)),
                     r -> stale[r.sol],
                     (r, niter) -> (push!(calls, :restore); merge(r, (; niter))),
-                    1, 10, usable
+                    1, 10, usable, tie...
                 )
                 return r.sol, r.niter, calls
             end
@@ -474,6 +474,8 @@ end
             @test rounds([5.0, 4.0, 3.0], [true, true, false]) == (3, 30, [:restart, :restart])
             # a restart that does not end lower: the round it began from, with its iterations
             @test rounds([5.0, 4.0, 4.0], [true, true, true]) == (2, 30, [:restart, :restart, :restore])
+            # one that ends at the same objective and only then is converged
+            @test rounds([5.0, 5.0], [true, false], _ -> true, (new, r) -> new.sol == 2) == (2, 20, [:restart])
             @test rounds([5.0, 4.0, 3.0, 2.0, 1.0], fill(true, 5)) == (4, 40, fill(:restart, 3))
             # #646: a tracked mode with the higher log f replaces the cold one as the start
             bs = [[0.4], [0.1], [0.3], Float64[]]
@@ -507,6 +509,13 @@ end
                 else
                     @test !(@test_logs chk())
                 end
+                # nearly flat (0.1 of the prior precision left): a message, but no error of the fit
+                bis === binfos_c && singular || continue
+                θs.c *= 0.9
+                fill!(cache.hess_cache.last_valid, false)
+                flat() = NoLimits._warn_singular_modes(cache, dm_n, bis, θs, ccs, llc, "Laplace"; flat = true)
+                @test !(@test_logs (:warn, r"\(ID: 5, 3\) is nearly flat.*GHQuadrature") flat())
+                @test !(@test_logs chk())
             end
             # GHQuadrature spreads its nodes by that curvature. μ = 0 is stationary by symmetry,
             # and the fit stopped there with `converged = true`.

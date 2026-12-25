@@ -276,6 +276,18 @@ end
     end
     @test get_uq_diagnostics(uq).hessian_backend == :ad_gradient
     @test get_uq_vcov(uq; scale = :transformed) ≈ get_uq_vcov(uq_fd; scale = :transformed) rtol = 1.0e-3
+
+    # the same through the ODE solver
+    m_num = set_solver_config(model; closed_form = :off, kwargs = (; abstol = 1.0e-12, reltol = 1.0e-12))
+    θ̂ = NoLimits.get_params(res; scale = :untransformed)
+    res_num = NoLimits.build_fit_result(
+        DataModel(m_num, df; primary_id = :ID, time_col = :t), NoLimits.Laplace(), θ̂; objective = 1.0
+    )
+    V(r; kw...) = get_uq_vcov(compute_uq(r; method = :wald, n_draws = 2, rng = Xoshiro(1), kw...); scale = :transformed)
+    for kw in ((;), (; vcov = :sandwich), (; penalty = (; k = 30.0)), (; constants = (; σ = θ̂.σ)))
+        @test V(res_num; kw...) ≈ V(res; kw...) rtol = 1.0e-5
+        @test V(res_num; kw...) ≈ V(res_num; kw..., hessian_backend = :fd_gradient) rtol = 1.0e-3
+    end
 end
 
 @testset "Distributions.Laplace outcome: warning and Fisher-scaled quadrature (#468)" begin

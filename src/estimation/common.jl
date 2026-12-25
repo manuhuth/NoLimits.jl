@@ -733,7 +733,9 @@ get_iterations(res::FitResult) = get_iterations(get_result(res))
 """
     get_raw(res::FitResult)
 
-Return the raw method-specific result object (e.g. the Optim.jl result for MLE/MAP).
+Return the raw method-specific result object (e.g. the Optim.jl result for MLE/MAP). For a `Laplace` or
+`FOCEI` fit with the default optimizer it describes the first phase (LBFGS), not the second-order steps
+after it; read the estimate with [`get_params`](@ref).
 """
 get_raw(res::FitResult) = get_raw(get_result(res))
 
@@ -5457,8 +5459,10 @@ end
 end
 
 # Optim.jl stopped because its line search found no acceptable step, also after the reset to
-# the steepest-descent direction (not at an iteration, time or evaluation limit).
+# the steepest-descent direction (not at an iteration, time or evaluation limit). A second phase
+# (newton_end.jl) keeps the `original` of the first and has its own limit.
 function _ls_stalled(sol)
+    hasproperty(sol, :retcode) && sol.retcode == SciMLBase.ReturnCode.MaxIters && return false
     o = hasproperty(sol, :original) ? sol.original : nothing
     return hasproperty(o, :stopped_by) && get(o.stopped_by, :ls_failed, false) === true
 end
@@ -5849,8 +5853,14 @@ function _dual_levels(xs::Vector{ForwardDiff.Dual{Tg, V, N}}) where {Tg, V, N}
 end
 _npartials(::Vector{ForwardDiff.Partials{N, V}}) where {N, V} = N
 
+# The blocks of the exact Hessian (laplace_hess.jl) are small: compressing them would save little
+# and compile a solver for every combination of active counts.
+_hess_block(::Type) = false
+_hess_block(::Type{ForwardDiff.Dual{Tg, V, N}}) where {Tg, V, N} = Tg <: ForwardDiff.Tag{_TagHessX} || _hess_block(V)
+
 _ode_dual_compress(u0, p) = nothing
 function _ode_dual_compress(u0::Vector{D}, p::Vector{D}) where {D <: ForwardDiff.Dual}
+    _hess_block(D) && return nothing
     xs = vcat(u0, p)
     lv = _dual_levels(xs)
     L = 0

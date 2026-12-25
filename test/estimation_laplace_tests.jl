@@ -954,8 +954,10 @@ end
                 @test t.Gθ ≈ d.Gθ rtol = rt
                 @test t.Hex ≈ d.Hex rtol = rt
                 @test t.grad_logf ≈ d.grad_logf rtol = rt
-                # a solve that fails along one column (here by a NaN) takes the full array
                 J(args...) = NoLimits._onepass_J_x_inner(dm, info, θ0, b, cc, cache, sp[1], args...)
+                # all rows, one solve per entry of the Hessian in b (for the exact Hessian)
+                @test J(zeros(0, 0), Float64[]) ≈ J() rtol = rt
+                # a solve that fails along one column (here by a NaN) takes the full array
                 U[end, end] = NaN
                 k = 1 + length(b)
                 @test J(U, w) ≈ vcat(J()[1:k, :], w' * J()[(k + 1):end, :]) rtol = 1.0e-12

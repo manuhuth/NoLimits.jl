@@ -420,10 +420,24 @@ end
 
         # At t = 0 the data say nothing about η[2]: Ω_2_1 and Ω_2_2 are named and do not disturb
         # Ω_1_1, whose standard error has a closed form at fixed a and σ.
-        scale === :cholesky || continue
         df0 = _uq_psd_re_df()
         df0.t .= 0.0
         a, σ, ω = 0.13, 0.07, 0.134
+        # on the natural scale at the maximum v = S / 12 of the variance v of a person's mean
+        let v = mean(abs2, vec(mean(reshape(df0.y, 3, 12); dims = 1)) .- a), ω2 = v - σ^2 / 3
+            θ̂ = ComponentArray(a = a, σ = σ, Ω = [ω2 0.3 * sqrt(ω2); 0.3 * sqrt(ω2) 0.1])
+            r = NoLimits.build_fit_result(
+                DataModel(model, df0; primary_id = :ID, time_col = :t), NoLimits.Laplace(), θ̂; objective = 1.0
+            )
+            u = @test_logs (:warn, r"do not determine the covariance entries Ω") match_mode = :any compute_uq(
+                r; method = :wald, pseudo_inverse = true, n_draws = 10
+            )
+            Vn = get_uq_vcov(u)
+            @test sqrt(Vn[1, 1]) ≈ v / sqrt(6) rtol = 1.0e-3
+            @test all(isnan, diag(Vn)[2:3])
+            @test length(get_uq_diagnostics(u).undetermined_covariance) == 2
+        end
+        scale === :cholesky || continue
         θ0 = ComponentArray(a = a, σ = σ, Ω = [ω 0.0; 0.3 0.1] * [ω 0.3; 0.0 0.1])
         res0 = NoLimits.build_fit_result(
             DataModel(model, df0; primary_id = :ID, time_col = :t), NoLimits.Laplace(), θ0; objective = 1.0

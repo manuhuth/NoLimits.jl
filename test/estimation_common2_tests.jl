@@ -1692,6 +1692,8 @@ end
     @test NL._ls_stalled((; original = (; stopped_by = (; ls_failed = true))))
     @test !NL._ls_stalled((; original = (; stopped_by = (; ls_failed = false, iterations = true))))
     @test !NL._ls_stalled((; u = [0.0]))
+    # the second phase went on after the failed line search and reached its limit
+    @test !NL._ls_stalled((; retcode = SciMLBase.ReturnCode.MaxIters, original = (; stopped_by = (; ls_failed = true))))
     @test NL._postfit_converged(false, "Laplace", dm, lbfgs; niter = 5, f = f, g = g, z = [1.0e6, 0.0], stalled = true) === true
     @test NL._postfit_converged(false, "Laplace", dm, lbfgs; niter = 5, f = f, g = g, z = [0.2, 0.0], stalled = true) === false
     why = String[]
