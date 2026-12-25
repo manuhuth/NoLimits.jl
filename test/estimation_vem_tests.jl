@@ -129,7 +129,9 @@ end
         typeof.((NoLimits.FOCEI().optimizer, NoLimits.FOCEI().optim_kwargs, NoLimits.FOCEI().adtype))
     rf = fit_model(dm, fo)
     for (r, m) in ((rl, NoLimits.Laplace()), (rf, NoLimits.FOCEI()))
-        @test typeof(get_result(r).solution) in pc_sol_types(m)
+        # the two phases of the default pass a callback, which is part of the solution type
+        kw = merge(m.optim_kwargs, (; callback = NoLimits._NewtonEndSwitch(-Inf)))
+        @test typeof(get_result(r).solution) in pc_sol_types(m; kw)
     end
     # VEM passes a 0×0 Hessian prototype, which is part of the solution type
     mv = NoLimits.VEM()

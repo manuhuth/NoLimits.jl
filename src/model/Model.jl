@@ -279,7 +279,7 @@ once-per-individual `hoist` function for row-invariant nodes) with its two
 runtime-generated evaluation functions (`all` and `obs`) and the lists of DE states
 and signals that the formulas require.
 """
-struct FormulasBundle{F, A, O, H, RB}
+struct FormulasBundle{F, A, O, H, RB, RI}
     formulas::F
     all::A
     obs::O
@@ -289,6 +289,8 @@ struct FormulasBundle{F, A, O, H, RB}
     hoisted_names::Vector{Symbol}
     # row-batched model-function calls (`_FormulasRowBatch`, #406) or `nothing`
     rowbatch::RB
+    # names of the values the rows depend on (`_RowInputs`) or `nothing`
+    row_inputs::RI
 end
 
 """
@@ -988,6 +990,7 @@ macro Model(block)
     hoist_var = gensym(:hoist)
     hoisted_names_var = gensym(:hoisted_names)
     rowbatch_var = gensym(:rowbatch)
+    row_inputs_var = gensym(:row_inputs)
     formulas_bundle_var = gensym(:formulas_bundle)
     source_var = gensym(:source)
 
@@ -1099,7 +1102,7 @@ macro Model(block)
 
         local (
             $(form_all_var), $(form_obs_var), $(req_states_var),
-            $(req_signals_var), $(hoist_var), $(hoisted_names_var), $(rowbatch_var),
+            $(req_signals_var), $(hoist_var), $(hoisted_names_var), $(rowbatch_var), $(row_inputs_var),
         ) = get_formulas_builders(
             $(formulas_var);
             fixed_names = $(fixed_names_var),
@@ -1113,13 +1116,14 @@ macro Model(block)
             model_fun_names = $(model_fun_names_var),
             state_names = $(state_names_var),
             signal_names = $(signal_names_var),
-            context_module = $(__module__)
+            context_module = $(__module__),
+            vector_names = Symbol[n for n in $(fixed_names_var) if !(getproperty(get_θ0_untransformed($(fixed_var)), n) isa Number)]
         )
 
         local $(formulas_bundle_var) = FormulasBundle(
             $(formulas_var), $(form_all_var), $(form_obs_var),
             $(req_states_var), $(req_signals_var), $(hoist_var), $(hoisted_names_var),
-            $(rowbatch_var)
+            $(rowbatch_var), $(row_inputs_var)
         )
         local $(source_var) = (
             helpers = $(QuoteNode(helpers_expr)),

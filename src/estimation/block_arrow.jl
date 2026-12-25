@@ -249,17 +249,17 @@ function _ba_factor(st::_BAStructure, Hs::AbstractVector, jit::Real = 0)
         o, sl, sg = st.own[k], st.shl[k], st.shg[k]
         Aoo = A[o, o]
         iszero(jit) || (Aoo += _ba_shift(jit, diag(Aoo)))
-        c = cholesky(Symmetric(Aoo), check = false)
+        c = _small_cholesky(Symmetric(Aoo))
         issuccess(c) || return nothing
         Bk = A[o, sl]
-        Mk = c \ Bk
+        Mk = _small_ldiv(c, Bk)
         @views D[sg, sg] .+= A[sl, sl] .- Bk' * Mk
         @views dD[sg] .+= diag(A)[sl]
         chols[k], Ms[k], Bs[k] = c, Mk, Bk
         ld += 2 * sum(log, diag(c.U); init = zero(T))
     end
     iszero(jit) || (D += _ba_shift(jit, dD))
-    cS = cholesky(Symmetric(D), check = false)
+    cS = _small_cholesky(Symmetric(D))
     issuccess(cS) || return nothing
     ld += 2 * sum(log, diag(cS.U))
     return _BAFactor(chols, Ms, Bs, cS, ld)
@@ -290,10 +290,10 @@ function _ba_solve(st::_BAStructure, F::_BAFactor, R::AbstractVecOrMat)
     rs = Matrix{T}(Rm[st.shared, :])
     ys = Vector{Matrix{T}}(undef, length(F.chols))
     for k in eachindex(F.chols)
-        ys[k] = F.chols[k] \ Rm[st.ownglob[k], :]
+        ys[k] = _small_ldiv(F.chols[k], Rm[st.ownglob[k], :])
         rs[st.shg[k], :] .-= F.B[k]' * ys[k]
     end
-    xs = F.S \ rs
+    xs = _small_ldiv(F.S, rs)
     X[st.shared, :] = xs
     for k in eachindex(F.chols)
         X[st.ownglob[k], :] = ys[k] .- F.M[k] * xs[st.shg[k], :]
@@ -308,7 +308,7 @@ function _ba_inverse_block(st::_BAStructure, F::_BAFactor, Sinv::AbstractMatrix,
     m = length(st.maps[k])
     W = zeros(eltype(Sinv), m, m)
     MS = F.M[k] * Sinv[sg, sg]
-    W[o, o] = inv(F.chols[k]) .+ MS * F.M[k]'
+    W[o, o] = _small_ldiv(F.chols[k], Matrix{eltype(W)}(I, length(o), length(o))) .+ MS * F.M[k]'
     W[o, sl] = -MS
     W[sl, o] = -MS'
     W[sl, sl] = Sinv[sg, sg]
@@ -614,6 +614,7 @@ function _ba_grad_batch(
     Gθ = zeros(nb, nθ)
     gld_θ = zeros(nθ)
     gld_b = zeros(nb)
+    g_b = zeros(nb)
     Sinv = inv(F.S)
     for k in 1:n
         d = ds[k]
@@ -623,8 +624,12 @@ function _ba_grad_batch(
         w = _vech_weights!(Vector{Float64}(undef, _ntri(length(m))), _ba_inverse_block(st, F, Sinv, k))
         gld_θ .-= d.Jθ' * w
         @views gld_b[m] .-= d.Jb' * w
+        d.g === nothing || (@views g_b[m] .+= d.g)
     end
-    corr === nothing || _corr_theta!(grad_logf, Gθ, gld_θ, corr.terms, dm, st.info, θ, b, cache, Sinv, st.shared)
+    if corr !== nothing
+        _corr_theta!(grad_logf, Gθ, gld_θ, corr.terms, dm, st.info, θ, b, cache, Sinv, st.shared)
+        _corr_grad!(g_b, corr.terms, b)
+    end
     # a mode at a kink: active-set derivative (laplace_kink.jl), as on the dense path
     ksens = kink === nothing ? nothing : _restate_sens(
             Base.invokelatest(_ba_kink_sensitivity, st, dm, θ, b, const_cache, cache, pool, kink), eltype(θ)
@@ -654,7 +659,8 @@ function _ba_grad_batch(
     end
     dbdθ = lu_x === nothing ? _ba_solve(st, Fb, Gθ) : lu_x \ Gθ
     _laplace_store_predictor!(bstar_cache, bi, θ, b, dbdθ)
-    grad = grad_logf .- 0.5 .* (gld_θ .+ vec(gld_b' * dbdθ))
+    # last term: inexact mode, as in `_laplace_grad_batch`
+    grad = grad_logf .- 0.5 .* (gld_θ .+ vec(gld_b' * dbdθ)) .+ dbdθ' * g_b
     if hess_sink !== nothing
         db = let Fb = Fb, lu_x = lu_x
             G -> lu_x === nothing ? _ba_solve(st, Fb, G) : lu_x \ G

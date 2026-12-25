@@ -223,7 +223,7 @@ function _float32_data_model(dm::DataModel)
         s = get_series(ind)
         Individual(
             IndividualSeries(s.obs, _f32(s.vary), s.dyn), ind.const_cov, ind.callbacks,
-            ind.tspan, ind.re_groups, ind.saveat, ind.tstops
+            ind.tspan, ind.re_groups, ind.saveat, ind.tstops, ind.knots
         )
     end
     return DataModel(

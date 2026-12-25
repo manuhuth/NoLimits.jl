@@ -280,6 +280,58 @@ end
 _nanfill!(x::AbstractArray{<:Number}) = fill!(x, NaN)
 _nanfill!(x::AbstractArray) = foreach(_nanfill!, x)
 
+# OpenBLAS takes one global lock in every `potrf` and `potrs` call, also for a 3 x 3 matrix, so
+# threads that factorize one small matrix per individual wait for each other.
+# `_small_cholesky(A)` = `cholesky(A; check = false)` and `_small_ldiv(C, B)` = `C \ B`, in
+# plain Julia up to this dimension. As in OpenBLAS, NaN does not set `info`.
+const _SMALL_CHOLESKY_DIM = 16
+_small_cholesky(A) = cholesky(A; check = false)
+function _small_cholesky(A::Symmetric{Float64, Matrix{Float64}})
+    n = size(A, 1)
+    A.uplo == 'U' && n <= _SMALL_CHOLESKY_DIM || return cholesky(A; check = false)
+    U = copy(parent(A))
+    @inbounds for j in 1:n
+        for i in 1:j
+            t = U[i, j]
+            for k in 1:(i - 1)
+                t -= U[k, i] * U[k, j]
+            end
+            if i < j
+                U[i, j] = t / U[i, i]
+            else
+                t <= 0 && return Cholesky(U, 'U', j)
+                U[j, j] = sqrt(t)
+            end
+        end
+    end
+    return Cholesky(U, 'U', 0)
+end
+
+_small_ldiv(C, B) = C \ B
+function _small_ldiv(C::Cholesky{Float64, Matrix{Float64}}, B::VecOrMat{Float64})
+    U = C.factors
+    n = size(U, 1)
+    C.uplo == 'U' && n <= _SMALL_CHOLESKY_DIM && size(B, 1) == n || return C \ B
+    X = copy(B)
+    @inbounds for c in axes(X, 2)
+        for i in 1:n
+            t = X[i, c]
+            for k in 1:(i - 1)
+                t -= U[k, i] * X[k, c]
+            end
+            X[i, c] = t / U[i, i]
+        end
+        for i in n:-1:1
+            t = X[i, c]
+            for k in (i + 1):n
+                t -= U[i, k] * X[k, c]
+            end
+            X[i, c] = t / U[i, i]
+        end
+    end
+    return X
+end
+
 # Primal (Float64) value of a possibly nested ForwardDiff dual, elementwise for arrays.
 @inline _primal(x::ForwardDiff.Dual) = _primal(ForwardDiff.value(x))
 @inline _primal(x::AbstractArray{<:ForwardDiff.Dual}) = _primal.(x)

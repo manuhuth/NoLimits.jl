@@ -783,6 +783,64 @@ function _formulas_rowbatch!(det_exprs, obs_exprs, det_names, binds, bind_names,
     return (rowx, static, refree, refreex, wcover)
 end
 
+# Names of the values a row depends on (`RI`), the function that computes the hoisted ones among them
+# and the one that recomputes the other row-invariant values from them.
+struct _RowInputs{RI, F, H}
+    first::F
+    hoist::H
+end
+_RowInputs(::Val{RI}, f::F, h::H) where {RI, F, H} = _RowInputs{RI, F, H}(f, h)
+
+_indexed(ex, s) = ex isa Expr && ((ex.head == :ref && ex.args[1] === s) || any(a -> _indexed(a, s), ex.args))
+
+# Minimum vertex cut between the parameters `srcs` and the row function, over the row-invariant values
+# `names` (`deps[i]`: symbols of value i), the one closest to the parameters: unit-capacity maximum
+# flow on the graph with split vertices. Vector-valued parameters (`whole`), which no row reads, are
+# not cut.
+function _row_cut(srcs, names, deps, row_used, whole)
+    vs = vcat(srcs, names)
+    id = Dict(s => i for (i, s) in enumerate(vs))
+    n = length(vs)
+    s, t = 2n + 1, 2n + 2                          # vertex v: v (in) -> n + v (out)
+    cap = zeros(Int, 2n + 2, 2n + 2)
+    for v in 1:n
+        cap[v, n + v] = vs[v] in whole ? n + 1 : 1
+        v <= length(srcs) && (cap[s, v] = n + 1)
+        vs[v] in row_used && (cap[n + v, t] = n + 1)
+    end
+    for (i, d) in enumerate(deps), x in d
+        haskey(id, x) && id[x] != length(srcs) + i && (cap[n + id[x], length(srcs) + i] = n + 1)
+    end
+    while true                                     # one more unit along a shortest path
+        prev = zeros(Int, 2n + 2)
+        prev[s] = s
+        queue = [s]
+        while !isempty(queue) && prev[t] == 0
+            u = popfirst!(queue)
+            for w in 1:(2n + 2)
+                (cap[u, w] > 0 && prev[w] == 0) && (prev[w] = u; push!(queue, w))
+            end
+        end
+        prev[t] == 0 && break
+        w = t
+        while w != s
+            cap[prev[w], w] -= 1
+            cap[w, prev[w]] += 1
+            w = prev[w]
+        end
+    end
+    reach = falses(2n + 2)                         # vertices with a residual path from the parameters
+    reach[s] = true
+    queue = [s]
+    while !isempty(queue)
+        u = popfirst!(queue)
+        for w in 1:(2n + 2)
+            (cap[u, w] > 0 && !reach[w]) && (reach[w] = true; push!(queue, w))
+        end
+    end
+    return Set{Symbol}(vs[v] for v in 1:n if reach[v] && !reach[n + v])
+end
+
 function _formulas_build_formulas_expr(
         ir::FormulasIR,
         fixed_names::Vector{Symbol},
@@ -797,6 +855,7 @@ function _formulas_build_formulas_expr(
         index_sym::Symbol,
         collect_fixed_names::Vector{Symbol} = Symbol[];
         dynamic_cov_names::Vector{Symbol} = Symbol[],
+        vector_names::Vector{Symbol} = Symbol[],
         hoist::Bool = true
     )
     _formulas_check_det_order(
@@ -1036,6 +1095,7 @@ function _formulas_build_formulas_expr(
     store_names = vcat(hoisted_names, lifted_names)
     store_exprs = vcat(hoisted_exprs, lifted_exprs)
     hoist_expr = nothing
+    all_binds = copy(binds)
     if isempty(store_names)
         det_assigns = [:($(ir.det_names[i]) = $(det_exprs[i])) for i in eachindex(ir.det_names)]
     else
@@ -1074,6 +1134,58 @@ function _formulas_build_formulas_expr(
                 return $(Expr(:call, Expr(:curly, :NamedTuple, Expr(:tuple, QuoteNode.(store_names)...)), Expr(:tuple, store_names...)))
             end
         )
+    end
+    # Smallest set of values through which the parameters reach a row (`_row_cut`), by source: (fixed,
+    # random, preDE, hoisted, all stored hoisted names, those recomputed from the set by `cut_expr`);
+    # `nothing` where rows read something else that may carry derivatives.
+    row_inputs = nothing
+    if hoist && rowbatch_expr === nothing && isempty(state_call_syms) && isempty(ir.crossings)
+        row_used = Set{Symbol}()
+        foreach(i -> _hoist_collect!(row_used, det_exprs[i]), isempty(store_names) ? eachindex(ir.det_names) : rest_idx)
+        foreach(ex -> _hoist_collect!(row_used, ex), obs_exprs)
+        srcs = vcat(fixed_used, re_used, prede_used)
+        whole = Symbol[s for s in srcs if s in vector_names || any(ex -> _indexed(ex, s), ir.det_exprs) || any(ex -> _indexed(ex, s), ir.obs_exprs)]
+        # not covered: rows that read all of a parameter block or a vector, or a parameter with an index
+        if isdisjoint(row_used, (:fixed_effects, :random_effects, :prede, :ctx, :sol_accessors)) && isdisjoint(row_used, whole)
+            deps = [_hoist_collect!(Set{Symbol}(), ex) for ex in store_exprs]
+            cut = _row_cut(srcs, store_names, deps, row_used, whole)
+            need = copy(row_used)
+            again = Symbol[]
+            for i in reverse(eachindex(store_names))
+                (store_names[i] in need && !(store_names[i] in cut)) || continue
+                pushfirst!(again, store_names[i])
+                union!(need, deps[i])
+            end
+            pick(names) = Tuple(s for s in names if s in cut)
+            ids = (pick(fixed_used), pick(re_used), pick(prede_used), pick(store_names), Tuple(store_names), Tuple(again))
+            # the hoisted values of the set alone, from the parameters
+            first_expr = nothing
+            if !isempty(ids[4])
+                up = Set{Symbol}(ids[4])
+                for i in reverse(eachindex(store_names))
+                    store_names[i] in up && union!(up, deps[i])
+                end
+                first_expr = :(
+                    function (fixed_effects, random_effects, prede, constant_covariates_i, model_funs, helpers)
+                        $([b for b in all_binds if _hoist_bind_name(b) in up]...)
+                        $([:($(n) = $(ex)) for (n, ex) in zip(store_names, store_exprs) if n in up]...)
+                        return $(Expr(:call, Expr(:curly, :NamedTuple, Expr(:tuple, QuoteNode.(ids[4])...)), Expr(:tuple, ids[4]...)))
+                    end
+                )
+            end
+            cut_expr = nothing
+            if !isempty(again)
+                cut_expr = :(
+                    function (fixed_effects, random_effects, prede, constant_covariates_i, model_funs, helpers)
+                        $([b for b in all_binds if _hoist_bind_name(b) in need && !(_hoist_bind_name(b) in setdiff(vcat(fixed_used, re_used, prede_used), cut))]...)
+                        $([:($(s) = getproperty(prede, $(QuoteNode(s)))) for s in ids[4]]...)
+                        $([:($(n) = $(ex)) for (n, ex) in zip(store_names, store_exprs) if n in again]...)
+                        return $(Expr(:call, Expr(:curly, :NamedTuple, Expr(:tuple, QuoteNode.(again)...)), Expr(:tuple, again...)))
+                    end
+                )
+            end
+            row_inputs = (ids, first_expr, cut_expr)
+        end
     end
     all_vals = vcat([:($(name)) for name in ir.det_names], obs_exprs)
 
@@ -1118,7 +1230,7 @@ function _formulas_build_formulas_expr(
         end
     )
 
-    return (all_expr, obs_expr, required_states, required_signals, hoist_expr, hoisted_names, rowbatch_expr)
+    return (all_expr, obs_expr, required_states, required_signals, hoist_expr, hoisted_names, rowbatch_expr, row_inputs)
 end
 
 # Rewrite call heads and dot-path bases that the @Model caller's module defines but
@@ -1245,9 +1357,10 @@ function get_formulas_builders(
         signal_names::Vector{Symbol} = Symbol[],
         index_sym::Symbol = :t,
         context_module::Module = @__MODULE__,
+        vector_names::Vector{Symbol} = Symbol[],
         hoist::Bool = true
     )
-    (form_all_expr, form_obs_expr, req_states, req_signals, hoist_expr, hoisted_names, rowbatch_expr) = _formulas_build_formulas_expr(
+    (form_all_expr, form_obs_expr, req_states, req_signals, hoist_expr, hoisted_names, rowbatch_expr, row_inputs) = _formulas_build_formulas_expr(
         f.ir,
         fixed_names, random_names, prede_names,
         const_cov_names, varying_cov_names,
@@ -1255,7 +1368,7 @@ function get_formulas_builders(
         state_names, signal_names,
         index_sym,
         collect_fixed_names;
-        dynamic_cov_names, hoist
+        dynamic_cov_names, vector_names, hoist
     )
 
     # Globals only the @Model call site defines (e.g. Copulas.SklarDist) are
@@ -1282,7 +1395,12 @@ function get_formulas_builders(
                 )
         end..., rowbatch_expr[5]
         )
-    return (form_all_rgf, form_obs_rgf, req_states, req_signals, hoist_rgf, hoisted_names, rowbatch)
+    rgf(ex) = ex === nothing ? nothing : RuntimeGeneratedFunction(
+            @__MODULE__, @__MODULE__,
+            _lower_range_comprehensions(_rewrite_filtered_generators(_qualify_context_globals(ex, context_module)))
+        )
+    row_ri = row_inputs === nothing ? nothing : _RowInputs(Val(row_inputs[1]), rgf(row_inputs[2]), rgf(row_inputs[3]))
+    return (form_all_rgf, form_obs_rgf, req_states, req_signals, hoist_rgf, hoisted_names, rowbatch, row_ri)
 end
 
 """

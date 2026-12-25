@@ -25,7 +25,8 @@ with constant forcing, so numerical integration can be replaced by a closed form
 `mode` records the family: `:diagonal` (decoupled — per-state scalar closed form),
 `:bateman` (two-state sequential, e.g. 1-cmt oral — scalar Bateman form), `:linear`
 (general/triangular constant `A` — dense matrix exponential), or `:none` when
-ineligible. `n` is the number of states. `:diagonal`, `:bateman` and two-state `:linear`
+ineligible. `:newton` is a whole system of three to eight states with real eigenvalues (scalar
+Newton form). `n` is the number of states. `:diagonal`, `:bateman` and two-state `:linear`
 use scalar formulas; `:linear` with three or more states uses the matrix exponential.
 """
 struct ClosedFormPlan
@@ -45,10 +46,10 @@ const _NO_CLOSED_FORM = ClosedFormPlan(:none, false, 0, Int[])
 # Whole system solved in closed form (as opposed to a decoupled linear subset).
 _cf_is_whole(p::ClosedFormPlan) = p.eligible && length(p.cf_states) == p.n
 
-# `closed_form = :auto` keeps only whole systems with a scalar kernel: diagonal, Bateman,
-# and two-state `:linear` (`_cf_expv2`); larger matrix-exp systems stay numerical (#675).
+# `closed_form = :auto` keeps only whole systems with a scalar kernel: diagonal, Bateman, Newton
+# form, and two-state `:linear` (`_cf_expv2`); larger matrix-exp systems stay numerical (#675).
 _cf_auto_eligible(p::ClosedFormPlan) =
-    _cf_is_whole(p) && (p.mode === :diagonal || p.mode === :bateman || (p.mode === :linear && p.n == 2))
+    _cf_is_whole(p) && (p.mode in (:diagonal, :bateman, :newton) || (p.mode === :linear && p.n == 2))
 
 struct _NotClosedForm <: Exception end
 
@@ -169,14 +170,19 @@ function _detect_closed_form_impl(model)
     # forms are scalar-per-state, so such systems stay numerical.
     _de_has_elementwise_lines(de) && return _NO_CLOSED_FORM
     any(_de_compares_time, get_de_lines(de)) && return _NO_CLOSED_FORM
-    return _cf_plan(states, get_de_lines(de), get_de_signals(de))
+    # a dynamic covariate with constant interpolation is constant between its change points
+    steps = Symbol[
+        k for (k, p) in Base.pairs(get_covariates(model).params)
+            if p isa DynamicCovariate && p.interpolation === DataInterpolations.ConstantInterpolation
+    ]
+    return _cf_plan(states, get_de_lines(de), get_de_signals(de), steps)
 end
 
 # The symbolic part of `_detect_closed_form_impl`, on model-independent argument types
 # (`Vector{Symbol}`, `Vector{Expr}`, `Vector{Symbol}`) so that its compiled code, and the
 # Symbolics code it reaches, can be cached in the package image (src/precompile.jl, #408).
 # Callers hold `_CLOSED_FORM_LOCK`.
-function _cf_plan(states::Vector{Symbol}, lines::Vector{Expr}, signals::Vector{Symbol})
+function _cf_plan(states::Vector{Symbol}, lines::Vector{Expr}, signals::Vector{Symbol}, steps::Vector{Symbol} = Symbol[])
     n = length(states)
     try
         state_rhs = Dict{Symbol, Any}()
@@ -188,7 +194,10 @@ function _cf_plan(states::Vector{Symbol}, lines::Vector{Expr}, signals::Vector{S
                 signal_defs[ln.args[1].args[1]] = ln.args[2]
             end
         end
-        signalset = Set(signals)
+        for w in steps
+            signal_defs[w] = Symbol("_cf_step_", w)
+        end
+        signalset = Set(vcat(signals, steps))
         stateset = Set(states)
         Symbolics.@variables _t_cf
         svars = [Symbolics.variable(Symbol("_cf_x", i)) for i in 1:n]
@@ -247,6 +256,11 @@ function _cf_plan(states::Vector{Symbol}, lines::Vector{Expr}, signals::Vector{S
             if up != 0 && _cf_is_zero(Symbolics.substitute(syms[up], subs))
                 mode = :bateman
             end
+        end
+        # Three to eight states whose loops have at most three states: scalar Newton form.
+        if mode === :linear && length(cf_states) == n && 3 <= n <= 8
+            R = [j in deps[i] for i in 1:n, j in 1:n]
+            all(B -> _cf_newton_block(R, B), _cf_blocks(R)) && (mode = :newton)
         end
         return ClosedFormPlan(mode, true, n, cf_states)
     catch e
@@ -343,11 +357,11 @@ end
 # cosh(√z) and sinh(√z)/√z as entire functions of z (cos/sinc for z < 0). Keeping the
 # argument squared keeps derivatives finite at repeated eigenvalues (z = 0).
 @inline function _cf_coshsq(z)
-    abs(z) < 1.0e-6 && return @evalpoly(z, 1.0, 0.5, inv(24.0), inv(720.0))
+    abs(z) < 1.0e-6 && return @evalpoly(z, 1.0, 0.5, inv(24.0), inv(720.0), inv(40320.0))
     return z > 0 ? cosh(sqrt(z)) : cos(sqrt(-z))
 end
 @inline function _cf_sinhcsq(z)
-    abs(z) < 1.0e-6 && return @evalpoly(z, 1.0, inv(6.0), inv(120.0), inv(5040.0))
+    abs(z) < 1.0e-6 && return @evalpoly(z, 1.0, inv(6.0), inv(120.0), inv(5040.0), inv(362880.0))
     return z > 0 ? sinh(sqrt(z)) / sqrt(z) : sin(sqrt(-z)) / sqrt(-z)
 end
 
@@ -423,6 +437,263 @@ function _cf_expv(A, b, x0, Δ)
     return (_cf_matexp(_cf_augmented(A, b) .* Δ) * v)[1:n]
 end
 
+# ---------------------------------------------------------------------------
+# Newton form for three to eight states (mode `:newton`). With the eigenvalues l₁ ≤ … ≤ lₙ,
+#     exp(AΔ)·x0 = Σₖ exp[l₁Δ, …, lₖΔ]·Δᵏ⁻¹·vₖ,   v₁ = x0,  vₖ₊₁ = (A − lₖI)·vₖ,
+# where exp[…] are divided differences, regular at repeated eigenvalues. A forcing `b` is the
+# eigenvalue 0 of the augmented matrix. Eigenvalues come from the loops of the system.
+# ---------------------------------------------------------------------------
+
+# Nonzero in the value or in any derivative: a rate that is 0 today still couples its states.
+@inline _cf_nz(x) = !iszero(x)
+@inline _cf_nz(x::ForwardDiff.Dual) =
+    _cf_nz(ForwardDiff.value(x)) || any(_cf_nz, ForwardDiff.partials(x).values)
+
+# Strongly connected blocks of the coupling pattern (`R[i, j]`: state i depends on state j).
+function _cf_blocks(R::AbstractMatrix{Bool})
+    n = size(R, 1)
+    C = [i == j || R[i, j] for i in 1:n, j in 1:n]
+    for k in 1:n, i in 1:n
+        C[i, k] || continue
+        for j in 1:n
+            C[i, j] |= C[k, j]
+        end
+    end
+    blocks = Vector{Int}[]
+    for i in 1:n
+        any(j -> C[i, j] && C[j, i], 1:(i - 1)) && continue
+        push!(blocks, [j for j in i:n if C[i, j] && C[j, i]])
+    end
+    return blocks
+end
+
+# Loops of one or two states, or of three states exchanging through a common one: real eigenvalues
+# for rates of the same sign. One-way loops (enterohepatic recycling) can have complex ones.
+_cf_newton_block(R, B) = length(B) <= 2 ||
+    (length(B) == 3 && all(R[i, j] == R[j, i] for i in B, j in B) && count(R[i, j] for i in B, j in B if i != j) == 4)
+
+# Eigenvalues of a 3x3 block: the largest from the cosine formula, the other two from the remaining
+# quadratic (the cosine formula loses them when the rates differ by 1e7 or more), then Newton steps
+# in dual arithmetic. k steps are exact for derivatives up to order 2ᵏ − 1; the exact Laplace Hessian
+# needs order 4.
+function _cf_cubic_nodes!(nodes, a)
+    t = a[1, 1] + a[2, 2] + a[3, 3]
+    s = a[1, 1] * a[2, 2] - a[1, 2] * a[2, 1] + a[1, 1] * a[3, 3] - a[1, 3] * a[3, 1] +
+        a[2, 2] * a[3, 3] - a[2, 3] * a[3, 2]
+    g = a[1, 1] * (a[2, 2] * a[3, 3] - a[2, 3] * a[3, 2]) -
+        a[1, 2] * (a[2, 1] * a[3, 3] - a[2, 3] * a[3, 1]) +
+        a[1, 3] * (a[2, 1] * a[3, 2] - a[2, 2] * a[3, 1])
+    newton(x, t, s, g) = x - (((x - t) * x + s) * x - g) / ((3 * x - 2 * t) * x + s)
+    t0, s0, g0 = _primal(t), _primal(s), _primal(g)
+    p = t0^2 / 3 - s0
+    p > 0 || return false
+    c = 1.5 * (2 * t0^3 / 27 - t0 * s0 / 3 + g0) / p * sqrt(3 / p)
+    abs(c) <= 1 + 1.0e-12 || return false
+    φ = acos(clamp(c, -1.0, 1.0)) / 3
+    x1 = argmax(abs, ntuple(k -> t0 / 3 + 2 * sqrt(p / 3) * cos(φ - 2 * pi * k / 3), 3))
+    for _ in 1:3
+        x1 = newton(x1, t0, s0, g0)
+    end
+    m = g0 / x1               # product and half the sum of the other two, without cancellation
+    h = (s0 - m) / (2 * x1)
+    d = h^2 - m
+    d > 0 || return false
+    x2 = h + copysign(sqrt(d), h)
+    for x0 in (x1, x2, m / x2)
+        for _ in 1:3
+            x0 = newton(x0, t0, s0, g0)
+        end
+        x = newton(x0, t, s, g)
+        push!(nodes, newton(newton(x, t, s, g), t, s, g))
+    end
+    return true
+end
+
+# Sorted eigenvalues, or `nothing` if they are complex or two of one block are within 1 %:
+# their derivatives are then unbounded and the caller uses the matrix exponential.
+function _cf_newton_nodes(A::AbstractMatrix{T}) where {T}
+    nodes = T[]
+    for B in _cf_blocks(_cf_nz.(A))
+        old = length(nodes)
+        if length(B) == 1
+            push!(nodes, A[B[1], B[1]])
+        elseif length(B) == 2
+            i, j = B
+            m = (A[i, i] + A[j, j]) / 2
+            h = (A[i, i] - A[j, j]) / 2
+            disc = h * h + A[i, j] * A[j, i]
+            _primal(disc) > 0 || return nothing
+            r = sqrt(disc)
+            push!(nodes, m - r, m + r)
+        else
+            (length(B) == 3 && _cf_cubic_nodes!(nodes, view(A, B, B))) || return nothing
+        end
+        l = sort!([_primal(nodes[k]) for k in (old + 1):length(nodes)])
+        for k in 2:length(l)
+            l[k] - l[k - 1] > 0.005 * abs(l[k] + l[k - 1]) || return nothing
+        end
+    end
+    return sort!(nodes; by = _primal)
+end
+
+_cf_nodes(mode::Symbol, A) = mode === :newton ? _cf_newton_nodes(A) : nothing
+
+_cf_size(x) = maximum(abs ∘ _primal, x)
+
+# Nodes (with 0 for a forced segment), the vectors vₖ as columns and a bound of their rounding errors;
+# fixed within a segment. Zeros are skipped: chains and single doses leave most of A and of the
+# vectors empty.
+function _cf_newton_vectors(A, b, x0, nodes)
+    T = promote_type(eltype(A), eltype(b), eltype(x0))
+    l = Vector{T}(nodes)
+    forced = any(_cf_nz, b)
+    forced && sort!(push!(l, zero(T)); by = _primal)
+    n = length(x0)
+    V = Matrix{T}(undef, n, length(l))
+    V[:, 1] .= x0
+    c = one(T)   # the appended constant 1 of the augmented system
+    @inbounds for k in 1:(length(l) - 1)
+        for i in 1:n
+            v = V[i, k]
+            v = _cf_nz(v) ? -(l[k] * v) : zero(T)
+            V[i, k + 1] = forced ? v + b[i] * c : v
+        end
+        for j in 1:n
+            v = V[j, k]
+            _cf_nz(v) || continue
+            for i in 1:n
+                a = A[i, j]
+                _cf_nz(a) && (V[i, k + 1] += a * v)
+            end
+        end
+        forced && (c *= -l[k])
+    end
+    a = maximum(i -> sum(abs ∘ _primal, view(A, i, :)), 1:n)
+    e = fill(eps() * _cf_size(view(V, :, 1)), length(l))
+    for k in 1:(length(l) - 1)
+        e[k + 1] = (a + abs(_primal(l[k]))) * (e[k] + eps() * _cf_size(view(V, :, k)))
+    end
+    return l, V, e
+end
+
+struct _CFNewtonWork{T}
+    W::Matrix{T}
+    h::Vector{T}
+    z::Vector{T}
+    last::Vector{Int}
+end
+_CFNewtonWork{T}(n::Int) where {T} =
+    _CFNewtonWork{T}(Matrix{T}(undef, n, n), Vector{T}(undef, n), Vector{T}(undef, n), zeros(Int, n))
+
+const _CF_INVFACT = ntuple(k -> Float64(inv(factorial(big(k - 1)))), 40)
+
+# Derivative order that the series must carry: the levels of dual numbers, plus two for Enzyme.
+_cf_order(::Type{<:Real}) = 2
+_cf_order(::Type{ForwardDiff.Dual{Tg, V, N}}) where {Tg, V, N} = 1 + _cf_order(V)
+
+# Divided differences W[i, j] = exp[zᵢ, …, zⱼ] of the sorted z[1:n]: Taylor series where the
+# nodes lie within 1 of each other, the recurrence (which divides by zⱼ − zᵢ > 1) elsewhere.
+# Only the first row is read; rows that it does not need are not computed.
+function _cf_expdd!(w::_CFNewtonWork, n::Int)
+    (; W, h, z, last) = w
+    q = _cf_order(eltype(z))
+    rows = n
+    @inbounds for i in 1:n
+        j1 = i
+        while j1 < n && _primal(z[j1 + 1]) - _primal(z[i]) <= 1
+            j1 += 1
+        end
+        last[i] = j1
+        if j1 == i
+            W[i, i] = exp(z[i])
+            i == n && break
+            continue
+        end
+        c = (_primal(z[i]) + _primal(z[j1])) / 2
+        r = (_primal(z[j1]) - _primal(z[i])) / 2
+        # the first omitted term rᵐ/m! is below 3e-17 for derivatives up to order q
+        m = r == 0 ? 1 : r <= 0.01 ? 7 : r <= 0.1 ? 10 : r <= 0.25 ? 13 : 16
+        for j in i:j1
+            h[j] = one(eltype(h))
+            W[i, j] = _CF_INVFACT[j - i + 1]
+        end
+        for k in 1:(m - 1 + q)
+            h[i] *= z[i] - c
+            W[i, i] += h[i] * _CF_INVFACT[k + 1]
+            for j in (i + 1):j1   # h[j]: complete homogeneous polynomial of degree k in zᵢ−c, …, zⱼ−c
+                h[j] = h[j - 1] + h[j] * (z[j] - c)
+                W[i, j] += h[j] * _CF_INVFACT[k + j - i + 1]
+            end
+        end
+        ec = exp(c)
+        for j in i:j1
+            W[i, j] *= ec
+        end
+        j1 == n && (rows = i; break)
+    end
+    @inbounds for l in 1:(n - 1), i in 1:min(rows, n - l)
+        j = i + l
+        j > last[i] && (W[i, j] = (W[i + 1, j] - W[i, j - 1]) / (z[j] - z[i]))
+    end
+    return W
+end
+
+# Largest rounding error of the Newton form, relative to the amount in the system; above it (rates that
+# differ by orders of magnitude, long chains) the matrix exponential takes over.
+const _CF_NEWTON_TOL = 1.0e-11
+
+# The state after Δ into `out`; `false` where the terms cancel too much
+function _cf_newton_eval!(out, w::_CFNewtonWork, l, V, e, b, Δ)
+    n = length(l)
+    @inbounds for k in 1:n
+        w.z[k] = l[k] * Δ
+    end
+    _cf_expdd!(w, n)
+    fill!(out, zero(eltype(out)))
+    p = one(Δ)
+    err = 0.0
+    @inbounds for k in 1:n
+        f = w.W[1, k] * p
+        err += abs(_primal(f)) * e[k]
+        for i in eachindex(out)
+            v = V[i, k]
+            _cf_nz(v) && (out[i] += f * v)
+        end
+        p *= Δ
+    end
+    # NaN: a rate is not finite, for the matrix exponential too
+    return isnan(err) || err <= _CF_NEWTON_TOL * (_cf_size(view(V, :, 1)) + _cf_size(b) * _primal(Δ))
+end
+
+function _cf_newton(A, b, x0, Δ, nodes)
+    l, V, e = _cf_newton_vectors(A, b, x0, nodes)
+    T = promote_type(eltype(V), typeof(Δ))
+    out = Vector{T}(undef, length(x0))
+    _cf_newton_eval!(out, _CFNewtonWork{T}(length(l)), l, V, e, b, Δ) || _cf_propagate!(out, :linear, A, b, x0, Δ)
+    return out
+end
+
+# One column per grid point as in `_cf_materialize`; the vectors vₖ are built once per segment.
+function _cf_newton_materialize!(U::Matrix{T}, seg_A, seg_t, seg_x0, seg_b, seg_nodes, grid) where {T}
+    w = _CFNewtonWork{T}(size(U, 1) + 1)
+    l, V, e = T[], zeros(T, 0, 0), Float64[]
+    k0 = 0
+    for kk in eachindex(grid)
+        k = _cf_seg_index(seg_t, grid[kk])
+        nodes = seg_nodes[k]
+        Δ = grid[kk] - seg_t[k]
+        if nodes !== nothing
+            if k != k0
+                l, V, e = _cf_newton_vectors(seg_A[k], seg_b[k], seg_x0[k], nodes)
+                k0 = k
+            end
+            _cf_newton_eval!(view(U, :, kk), w, l, V, e, seg_b[k], Δ) && continue
+        end
+        _cf_propagate!(view(U, :, kk), :linear, seg_A[k], seg_b[k], seg_x0[k], Δ)
+    end
+    return U
+end
+
 # Two-state sequential (Bateman) scalar kernel: one state (`u`) is independent with
 # zero forcing (`xu' = au·xu`), the other (`d`) is driven by it
 # (`xd' = c·xu + ad·xd + bd`). Returns the indices and scalar values so the out-of-
@@ -454,8 +725,10 @@ end
 end
 
 # Advance `x' = A x + b` over `Δ` from `x0`: per-state scalar (:diagonal), the
-# two-state sequential scalar form (:bateman), or the matrix-exp action (:linear).
-function _cf_propagate(mode::Symbol, A, b, x0, Δ)
+# two-state sequential scalar form (:bateman), the Newton form (:newton, `nodes` = eigenvalues
+# of A), or the matrix-exp action (:linear, and :newton without usable eigenvalues).
+function _cf_propagate(mode::Symbol, A, b, x0, Δ, nodes = _cf_nodes(mode, A))
+    nodes === nothing || return _cf_newton(A, b, x0, Δ, nodes)
     m = _cf_segment_mode(mode, A, b)
     m === :diagonal &&
         return [_cf_state_value(A[i, i], b[i], x0[i], Δ) for i in eachindex(x0)]
@@ -493,9 +766,9 @@ end
 
 # Full state vector at time `t`: locate its segment (event-free interval), then
 # propagate from that segment's start state with its constant forcing.
-function _cf_state_vector(mode::Symbol, A, seg_t, seg_x0, seg_b, t)
+function _cf_state_vector(mode::Symbol, seg_A, seg_t, seg_x0, seg_b, t)
     k = _cf_seg_index(seg_t, t)
-    return _cf_propagate(mode, A, seg_b[k], seg_x0[k], t - seg_t[k])
+    return _cf_propagate(mode, seg_A[k], seg_b[k], seg_x0[k], t - seg_t[k])
 end
 
 # Materialize the state on a whole grid into an `m × length(grid)` matrix (state ×
@@ -503,14 +776,15 @@ end
 # `Vector{Vector}` (one vector per grid point) removes the dominant closed-form
 # allocation; `_cf_propagate!` fills each column in place. Segment lookup and the scalar
 # formulas are unchanged, so the values are bit-identical to the old comprehension.
-function _cf_materialize(mode::Symbol, A, seg_t, seg_x0, seg_b, grid)
+function _cf_materialize(mode::Symbol, seg_A, seg_t, seg_x0, seg_b, seg_nodes, grid)
     m = length(seg_x0[1])
     T = eltype(seg_x0[1])
     U = Matrix{T}(undef, m, length(grid))
+    mode === :newton && return _cf_newton_materialize!(U, seg_A, seg_t, seg_x0, seg_b, seg_nodes, grid)
     @inbounds for kk in eachindex(grid)
         tk = grid[kk]
         k = _cf_seg_index(seg_t, tk)
-        _cf_propagate!(view(U, :, kk), mode, A, seg_b[k], seg_x0[k], tk - seg_t[k])
+        _cf_propagate!(view(U, :, kk), mode, seg_A[k], seg_b[k], seg_x0[k], tk - seg_t[k])
     end
     return U
 end
@@ -521,15 +795,17 @@ end
 Solution-shaped object returned by the closed-form fast path. Not an
 `AbstractODESolution`: state access routes through the generic `sol(t; idxs=i)`
 accessor. `mode` is `:diagonal` (per-state scalar closed form), `:bateman`
-(two-state sequential divided-difference form) or `:linear` (matrix-exponential action). The trajectory is piecewise over event-free
-segments (`seg_t`/`seg_x0`/`seg_b`); with no events there is a single segment.
+(two-state sequential divided-difference form), `:newton` (three to eight states, scalar Newton
+form) or `:linear` (matrix-exponential action). The trajectory is piecewise over segments
+(`seg_A`/`seg_t`/`seg_x0`/`seg_b`) between events and changes of stepwise covariates; without
+them there is a single segment.
 Carries a materialized `t`/`u` grid (state × time matrix) for lookup, inspection,
 and plotting.
 """
 struct ClosedFormLinearSolution{T}
     mode::Symbol
     t0::Float64
-    A::Matrix{T}
+    seg_A::Vector{Matrix{T}}
     seg_t::Vector{Float64}
     seg_x0::Vector{Vector{T}}
     seg_b::Vector{Vector{T}}
@@ -544,7 +820,7 @@ _de_start_time(s::ClosedFormLinearSolution) = s.t0
     # avoids recomputing the matrix-exp action per state in :linear mode.
     i = searchsortedfirst(s.t, t)
     (i <= length(s.t) && @inbounds(s.t[i] == t)) && return @inbounds s.u[idxs, i]
-    return _cf_state_vector(s.mode, s.A, s.seg_t, s.seg_x0, s.seg_b, t)[idxs]
+    return _cf_state_vector(s.mode, s.seg_A, s.seg_t, s.seg_x0, s.seg_b, t)[idxs]
 end
 
 SciMLBase.successful_retcode(::ClosedFormLinearSolution) = true
@@ -565,92 +841,106 @@ Returns `nothing` on non-finite coefficients (mirrors a failed numerical solve).
 """
 function _closed_form_solve_de(
         model, compiled, u0::AbstractVector, tspan, saveat,
-        t0::Real, mode::Symbol; events = nothing, idxs = eachindex(u0)
+        t0::Real, mode::Symbol; events = nothing, idxs = eachindex(u0), knots = Float64[]
     )
-    de = get_de(model)
-    f = get_de_f(de)
+    f = get_de_f(get_de(model))
     n = length(u0)
-    m = length(idxs)
     t0f = float(t0)
-    z = zeros(Float64, n)
-    b_full = f(z, compiled, t0f)
-    b_base = [b_full[idxs[a]] for a in 1:m]
-    x0 = [u0[idxs[a]] for a in 1:m]
-    T = promote_type(eltype(b_base), eltype(x0))
-    # A[a,b] = ∂f_{idxs[a]}/∂u_{idxs[b]} = f(e_{idxs[b]})[idxs[a]] − b. For a self-
-    # contained subset the excluded states are zero in the probe (they don't feed in).
-    A = Matrix{T}(undef, m, m)
-    ej = zeros(Float64, n)   # reused across columns (fill! resets each probe)
-    for b in 1:m
-        fill!(ej, 0.0)
-        ej[idxs[b]] = 1.0
-        col = f(ej, compiled, t0f)
-        for a in 1:m
-            @inbounds A[a, b] = col[idxs[a]] - b_full[idxs[a]]
-        end
-    end
-    (
-        all(x -> isfinite(ForwardDiff.value(x)), A) &&
-            all(x -> isfinite(ForwardDiff.value(x)), b_base) &&
-            all(x -> isfinite(ForwardDiff.value(x)), x0)
-    ) || return nothing
-    seg_t, seg_x0, seg_b = _cf_build_segments(
-        mode, A, convert(Vector{T}, b_base), convert(Vector{T}, x0), t0f, tspan, events
+    x0 = [u0[i] for i in idxs]
+    A, b = _cf_system(f, compiled, idxs, n, eltype(x0), t0f)
+    (_cf_finite(A) && _cf_finite(b) && _cf_finite(x0)) || return nothing
+    T = eltype(A)
+    segs = _cf_build_segments(
+        mode, A, b, convert(Vector{T}, x0), t0f, events, knots,
+        t -> _cf_system(f, compiled, idxs, n, T, t)
     )
+    segs === nothing && return nothing
+    seg_A, seg_t, seg_x0, seg_b, seg_nodes = segs
     grid = saveat === nothing ?
         collect(range(float(tspan[1]), float(tspan[2]); length = 200)) :
         collect(float.(saveat))
-    uvals = _cf_materialize(mode, A, seg_t, seg_x0, seg_b, grid)
-    return ClosedFormLinearSolution{T}(mode, t0f, A, seg_t, seg_x0, seg_b, grid, uvals)
+    uvals = _cf_materialize(mode, seg_A, seg_t, seg_x0, seg_b, seg_nodes, grid)
+    return ClosedFormLinearSolution{T}(mode, t0f, seg_A, seg_t, seg_x0, seg_b, grid, uvals)
 end
 
-# No events: a single event-free segment spanning the whole solve.
-function _cf_build_segments(
-        mode, A, b_base::Vector{T}, x0::Vector{T}, t0f, tspan,
-        ::Nothing
-    ) where {T}
-    return Float64[t0f], Vector{T}[x0], Vector{T}[b_base]
+_cf_finite(x) = all(v -> isfinite(ForwardDiff.value(v)), x)
+
+# The linear system at time `t`: `b = f(0)`, `A[a, j] = f(e_{idxs[j]})[idxs[a]] - b[a]`. For a
+# self-contained subset the excluded states are zero in the probe (they don't feed in).
+function _cf_system(f::F, compiled, idxs, n::Int, ::Type{X}, t) where {F, X}
+    m = length(idxs)
+    e = zeros(Float64, n)   # reused across the probes
+    b_full = f(e, compiled, t)
+    T = promote_type(eltype(b_full), X)
+    b = T[b_full[i] for i in idxs]
+    A = Matrix{T}(undef, m, m)
+    for j in 1:m
+        fill!(e, 0.0)
+        e[idxs[j]] = 1.0
+        col = f(e, compiled, t)
+        for a in 1:m
+            @inbounds A[a, j] = col[idxs[a]] - b_full[idxs[a]]
+        end
+    end
+    return A, b
 end
 
-# With events (duck-typed `EventCallbacks`; that type is defined after this file):
-# split the trajectory at each mid-trajectory event time. Initial (t0) events are
-# already folded into `x0`/`init_infusion_rates` by `_apply_initial_events!`. Within
-# each segment `A` and forcing (`b_base + infusion`) are constant; at each event we
-# propagate to it, apply resets then boluses (state jumps), and update the infusion.
+# Split the trajectory at each mid-trajectory event time (`events`: duck-typed
+# `EventCallbacks`, defined after this file, or `nothing`) and at each of the sorted `knots`,
+# where a stepwise covariate changes. Initial (t0) events are already folded into
+# `x0`/`init_infusion_rates` by `_apply_initial_events!`. Within each segment the matrix and
+# the forcing (`b + infusion`) are constant; at each cut we propagate to it, apply resets then
+# boluses (state jumps), update the infusion, and read the system again if it is a knot.
+# `nothing` on non-finite coefficients.
 function _cf_build_segments(
-        mode, A, b_base::Vector{T}, x0::Vector{T}, t0f, tspan,
-        events
-    ) where {T}
+        mode, A::Matrix{T}, b::Vector{T}, x0::Vector{T}, t0f, events, knots, system::S
+    ) where {T, S}
+    nodes = _cf_nodes(mode, A)
+    events === nothing && isempty(knots) &&
+        return [A], Float64[t0f], Vector{T}[x0], Vector{T}[b], Union{Nothing, Vector{T}}[nodes]
     # events after the span end too (an infusion stop), so later formula times stay exact (#567)
-    etimes = sort!(filter(>(t0f), collect(events.all_times)))
-    infusion = collect(Float64, events.init_infusion_rates)
+    cuts = events === nothing ? Float64[] : filter(>(t0f), events.all_times)
+    isempty(knots) || (cuts = unique!(vcat(cuts, filter(>(t0f), knots))))
+    sort!(cuts)
+    infusion = events === nothing ? zeros(length(x0)) : collect(Float64, events.init_infusion_rates)
+    seg_A = fill(A, length(cuts) + 1)
+    seg_nodes = fill!(Vector{Union{Nothing, Vector{T}}}(undef, length(cuts) + 1), nodes)
     seg_t = Float64[t0f]
     seg_x0 = Vector{T}[x0]
-    seg_b = Vector{T}[b_base .+ infusion]
-    for e in etimes
-        xnew = _cf_propagate(mode, A, seg_b[end], seg_x0[end], e - seg_t[end])
-        if haskey(events.reset_by_time, e)
-            for (idx, val) in events.reset_by_time[e]
-                @inbounds xnew[idx] = val
+    seg_b = Vector{T}[b .+ infusion]
+    for (k, e) in enumerate(cuts)
+        xnew = _cf_propagate(mode, seg_A[k], seg_b[k], seg_x0[k], e - seg_t[k], seg_nodes[k])
+        if events !== nothing
+            if haskey(events.reset_by_time, e)
+                for (idx, val) in events.reset_by_time[e]
+                    @inbounds xnew[idx] = val
+                end
+            end
+            if haskey(events.bolus_by_time, e)
+                delta = events.bolus_by_time[e]
+                @inbounds for j in eachindex(delta)
+                    delta[j] == 0.0 || (xnew[j] += delta[j])
+                end
+            end
+            if haskey(events.rate_delta_by_time, e)
+                d = events.rate_delta_by_time[e]
+                @inbounds for j in eachindex(d)
+                    infusion[j] += d[j]
+                end
             end
         end
-        if haskey(events.bolus_by_time, e)
-            delta = events.bolus_by_time[e]
-            @inbounds for j in eachindex(delta)
-                delta[j] == 0.0 || (xnew[j] += delta[j])
-            end
+        if insorted(e, knots)
+            A, b = system(e)::Tuple{Matrix{T}, Vector{T}}   # keeps the loop inferred
+            (_cf_finite(A) && _cf_finite(b)) || return nothing
+            nodes = _cf_nodes(mode, A)
         end
-        if haskey(events.rate_delta_by_time, e)
-            d = events.rate_delta_by_time[e]
-            @inbounds for j in eachindex(d)
-                infusion[j] += d[j]
-            end
-        end
+        seg_A[k + 1] = A
+        seg_nodes[k + 1] = nodes
         push!(seg_t, e)
         push!(seg_x0, xnew)
-        push!(seg_b, b_base .+ infusion)
+        push!(seg_b, b .+ infusion)
     end
-    return seg_t, seg_x0, seg_b
+    return seg_A, seg_t, seg_x0, seg_b, seg_nodes
 end
 
 # --- Aqua ambiguity disambiguation (SymbolicsDistributionsExt) ---------------

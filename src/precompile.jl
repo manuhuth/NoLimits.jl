@@ -65,6 +65,20 @@ function _precompile_workload(; strict::Bool = false)
             optf = _pc_erased_optf(m.adtype; hess_prototype = _hess_prototype(m.optimizer))
             _pc_outer_solve(optf, m.optimizer, m.optim_kwargs, false, false)
             _pc_outer_solve(optf, m.optimizer, m.optim_kwargs, true, false)
+            # the two phases of the default (a quartic, so that LBFGS does not end before the second)
+            f(z) = sum(z .^ 4 .+ z .^ 2 .* (1:2))
+            g(z) = 4 .* z .^ 3 .+ 2 .* z .* (1:2)
+            optf = OptimizationFunction(
+                _ErasedObjective((x, p) -> f(x)), m.adtype;
+                grad = _ErasedGradient((G, x, p) -> (G .= g(x); nothing)),
+                fg = _ErasedValueGradient((G, x, p) -> (G .= g(x); f(x))),
+                hess_prototype = _hess_prototype(m.optimizer)
+            )
+            prob = OptimizationProblem(optf, [6.0, -4.0])
+            _newton_end_solve(
+                (cb, u) -> Optimization.solve(remake(prob; u0 = u), m.optimizer; m.optim_kwargs..., callback = cb),
+                (G, z) -> optf.fg(G, z, nothing), prob.u0, 1000
+            )
         end
     end
     # VEM: its own default LBFGS and keywords and its Hessian prototype; main solve and
@@ -164,6 +178,7 @@ function _precompile_workload(; strict::Bool = false)
 end
 
 precompile(_cf_plan, (Vector{Symbol}, Vector{Expr}, Vector{Symbol}))
+precompile(_row_cut, (Vector{Symbol}, Vector{Symbol}, Vector{Set{Symbol}}, Set{Symbol}, Vector{Symbol}))
 
 @setup_workload begin
     @compile_workload begin

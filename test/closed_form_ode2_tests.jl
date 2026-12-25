@@ -592,3 +592,43 @@ end
     s_off = simulate_data(dm_off; rng = MersenneTwister(1), replace_missings = true)
     @test s_cf.y ≈ s_off.y rtol = 1.0e-5
 end
+
+@testset "closed form with a stepwise covariate in a rate" begin
+    m = @Model begin
+        @fixedEffects begin
+            ka = RealNumber(1.2; scale = :log)
+            ke = RealNumber(0.4; scale = :log)
+            σ = RealNumber(0.3; scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+            w = DynamicCovariate(; interpolation = ConstantInterpolation)
+        end
+        @DifferentialEquation begin
+            D(gut) ~ -ka * gut
+            D(c) ~ ka * gut - ke * w(t) * c
+        end
+        @initialDE begin
+            gut = 6.0
+            c = 0.5
+        end
+        @formulas begin
+            y ~ Normal(c(t), σ)
+        end
+    end
+    df = DataFrame(
+        ID = 1, t = [0.0, 0.8, 2.0, 3.5, 5.0, 6.5, 8.0], w = [1.0, 3.0, 0.5, 2.0, 2.0, 1.0, 2.5],
+        y = [0.7, 2.3, 2.9, 1.0, 0.5, 0.3, 0.1]
+    )
+    dms = map((:auto, :off)) do cf
+        mc = set_solver_config(m; closed_form = cf, kwargs = (; abstol = 1.0e-12, reltol = 1.0e-12))
+        DataModel(mc, df; primary_id = :ID, time_col = :t)
+    end
+    @test get_closed_form_plan(dms[1]).eligible
+    @test !get_closed_form_plan(dms[2]).eligible
+    θ = NoLimits.get_params(dms[1]; scale = :untransformed)
+    v = collect(θ)
+    f(dm) = x -> NoLimits.loglikelihood(dm, ComponentArray(x, getaxes(θ)), ComponentArray())
+    @test f(dms[1])(v) ≈ f(dms[2])(v) rtol = 1.0e-8
+    @test ForwardDiff.gradient(f(dms[1]), v) ≈ ForwardDiff.gradient(f(dms[2]), v) rtol = 1.0e-6
+end

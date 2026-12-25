@@ -19,6 +19,8 @@ function _vs_η(dm, θ; scale = 0.1)
     ηz = NoLimits._default_random_effects_from_dm(dm, NamedTuple(), θ)
     return [ComponentArray(getdata(η) .+ scale * k, getaxes(η)) for (k, η) in enumerate(ηz)]
 end
+# The scalar models have an exact solution, the vector ones do not: both numerically.
+_vs_num(m) = set_solver_config(m; closed_form = :off)
 _vs_ll(dm, θ, η) = NoLimits.loglikelihood(dm, θ, η; serialization = NoLimits.EnsembleSerial())
 function _vs_grad(dm, θ, η)
     fe = get_model(dm).fixed.fixed
@@ -549,7 +551,7 @@ end
 @testset "mixed scalar + vector states; element-wise syntax" begin
     dmv = DataModel(_VS_MIX_VEC, _VS_DF; primary_id = :ID, time_col = :t)
     dme = DataModel(_VS_MIX_ELEM, _VS_DF; primary_id = :ID, time_col = :t)
-    dms = DataModel(_VS_MIX_SCA, _VS_DF; primary_id = :ID, time_col = :t)
+    dms = DataModel(_vs_num(_VS_MIX_SCA), _VS_DF; primary_id = :ID, time_col = :t)
     θ = _vs_θ(dmv)
     η = _vs_η(dmv, θ)
     lls = _vs_ll(dms, θ, η)
@@ -572,7 +574,7 @@ end
 
 @testset "transit chain with a global length; globals in initialDE/RHS/formulas" begin
     dmv = DataModel(_VS_TR_VEC, _VS_DF; primary_id = :ID, time_col = :t)
-    dms = DataModel(_VS_TR_SCA, _VS_DF; primary_id = :ID, time_col = :t)
+    dms = DataModel(_vs_num(_VS_TR_SCA), _VS_DF; primary_id = :ID, time_col = :t)
     θ = _vs_θ(dmv)
     η = _vs_η(dmv, θ)
     @test length(calculate_initial_state(_VS_TR_VEC, θ, η[1], NamedTuple())) == _VS_N + 2
@@ -608,7 +610,7 @@ end
 end
 
 @testset "dosing into elements of a vector state" begin
-    dms = _vs_dose_dm(_VS_DOSE_SCA, _vs_dose_df("g1", "g2", "c"))
+    dms = _vs_dose_dm(_vs_num(_VS_DOSE_SCA), _vs_dose_df("g1", "g2", "c"))
     θ = _vs_θ(dms)
     lls = _vs_ll(dms, θ, ComponentArray())
     gs = _vs_grad(dms, θ, ComponentArray())
@@ -619,7 +621,7 @@ end
         @test isapprox(_vs_grad(dmv, θ, ComponentArray()), gs; rtol = 1.0e-8)
     end
     # integer CMT on an all-scalar model keeps the state position
-    dmi = _vs_dose_dm(_VS_DOSE_SCA, _vs_dose_df(1, 2, 3))
+    dmi = _vs_dose_dm(_vs_num(_VS_DOSE_SCA), _vs_dose_df(1, 2, 3))
     @test _vs_ll(dmi, θ, ComponentArray()) == lls
     @test_throws ErrorException _vs_dose_dm(_VS_DOSE_VEC, _vs_dose_df("g", "g[2]", "c"))
     @test_throws ErrorException _vs_dose_dm(_VS_DOSE_VEC, _vs_dose_df("g[3]", "g[2]", "c"))
@@ -794,7 +796,7 @@ end
 @testset "element-wise ranges: parity with scalar and whole-vector forms" begin
     dme = DataModel(_VS_TR_ELEM, _VS_DF; primary_id = :ID, time_col = :t)
     dmv = DataModel(_VS_TR_VEC, _VS_DF; primary_id = :ID, time_col = :t)
-    dms = DataModel(_VS_TR_SCA, _VS_DF; primary_id = :ID, time_col = :t)
+    dms = DataModel(_vs_num(_VS_TR_SCA), _VS_DF; primary_id = :ID, time_col = :t)
     θ = _vs_θ(dme)
     η = _vs_η(dme, θ)
     lls = _vs_ll(dms, θ, η)
@@ -802,7 +804,7 @@ end
     @test _vs_ll(dmv, θ, η) == lls
     @test _vs_grad(dme, θ, η) == _vs_grad(dms, θ, η)
     dmr = DataModel(_VS_MIX_RANGE, _VS_DF; primary_id = :ID, time_col = :t)
-    dmm = DataModel(_VS_MIX_SCA, _VS_DF; primary_id = :ID, time_col = :t)
+    dmm = DataModel(_vs_num(_VS_MIX_SCA), _VS_DF; primary_id = :ID, time_col = :t)
     θm = _vs_θ(dmr)
     ηm = _vs_η(dmr, θm)
     @test _vs_ll(dmr, θm, ηm) == _vs_ll(dmm, θm, ηm)

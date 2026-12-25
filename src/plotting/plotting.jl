@@ -533,7 +533,7 @@ function _solve_dense_individual(
             model, compiled, u0, tspan, nothing, plan,
             events, cf_alg, solver_cfg.args,
             _ode_solve_kwargs(solver_cfg.kwargs, ode_kwargs, NamedTuple()), solver_cfg;
-            tstops = get_tstops(ind)
+            tstops = get_tstops(ind), knots = _get_knots(ind)
         )
         sol !== nothing && return sol, compiled
     end

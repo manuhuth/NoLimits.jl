@@ -904,6 +904,10 @@ function _focei_negH_batch_impl(
     tctx === nothing &&
         ((tctx, own) = _prior_dists(dm, batch_info, θ_re, cache))
 
+    if interaction
+        st = _focei_stream(dm, batch_info, θ_re, b, const_cache, cache, T)
+        st === nothing || return st[2] .+ _focei_prior_negH(dm, batch_info, θ_re, b, const_cache, cache, tctx, own)
+    end
     parts = _focei_dists_jacobian(
         dm, batch_info, θ_re, b, const_cache, cache, interaction, tctx, own
     )
@@ -1209,9 +1213,10 @@ function _focei_grad_negH_batch(
         own = nothing
         tctx === nothing &&
             ((tctx, own) = _prior_dists(dm, batch_info, θ_re, cache))
-        parts = _focei_dists_jacobian(
-            dm, batch_info, θ_re, b, const_cache, cache, interaction, tctx, own, shared_means
-        )
+        st = interaction ? _focei_stream(dm, batch_info, θ_re, b, const_cache, cache, T) : nothing
+        parts = st !== nothing ? (nothing, nothing) : _focei_dists_jacobian(
+                dm, batch_info, θ_re, b, const_cache, cache, interaction, tctx, own, shared_means
+            )
         parts === nothing && return nothing
         dists, J = parts
         lp = _FOCEIPriorLogf(
@@ -1222,7 +1227,11 @@ function _focei_grad_negH_batch(
         logf = with_logf ?
             _re_logpdf_batch(dm, batch_info, θ_re, b, const_cache, cache; tctx = tctx, own = own) : nothing
         Hdata = zeros(T, nb, nb)
-        if J !== nothing
+        if st !== nothing
+            grad = grad .+ st[1]
+            Hdata = st[2]
+            with_logf && (logf += st[3])
+        elseif J !== nothing
             ys = _focei_obs_values_batch(dm, batch_info, cache)
             length(ys) == length(dists) || return nothing
             vobs = _focei_obs_weights_batch(dm, batch_info)

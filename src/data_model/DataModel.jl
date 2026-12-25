@@ -158,6 +158,8 @@ mutable struct Individual{S, C, CB, TS, RG, SA}
     saveat::SA
     # Dynamic-covariate knot times inside `tspan`; empty unless the DE reads one (#309).
     tstops::Vector{Float64}
+    # Change times of the stepwise covariates in the DE: the closed form reads its matrix there again.
+    knots::Vector{Float64}
 end
 
 # The steady-state dose at the start: interval, flat compartment, amount and rate (0: bolus), and
@@ -1610,6 +1612,18 @@ function _dyn_interpolant(itp, y, t)
     return itp(yu, tu)
 end
 
+# Times where a stepwise dynamic covariate of the DE changes its value.
+function _dyn_knots(covariates, df, rows, t, de_dyn)
+    out = Float64[]
+    for name in de_dyn
+        p = getfield(covariates.params, name)
+        p isa DynamicCovariate && p.interpolation === DataInterpolations.ConstantInterpolation || continue
+        y = _get_col(df, p.column)[rows]
+        append!(out, t[i] for i in 2:length(t) if !isequal(y[i], y[i - 1]))
+    end
+    return sort!(unique!(out))
+end
+
 function _build_dyn_cov(covariates, df, rows, time_col)
     params = covariates.params
     t = _get_col(df, time_col)[rows]
@@ -2557,10 +2571,11 @@ function DataModel(
         # right-hand side; the adaptive controller only respects it if told (#309).
         tstops = isempty(de_dyn) ? Float64[] :
             Float64[x for x in sort(unique(tvals)) if tspan[1] <= x <= tspan[2]]
+        knots = _dyn_knots(cov, df, rows, tvals, de_dyn)
         re_groups = _build_re_groups(model, df, _re_rows(model, rows, obs_rows))
         cb_times = callbacks !== nothing ? callbacks.all_times : Float64[]
         saveat = _build_saveat(df, rows, obs_rows, time_col, config, time_offsets, cb_times; tspan)
-        individuals[i] = Individual(series, const_cov, callbacks, tspan, re_groups, saveat, tstops)
+        individuals[i] = Individual(series, const_cov, callbacks, tspan, re_groups, saveat, tstops, knots)
     end
 
     if !isempty(truncated_infusions)
@@ -2901,6 +2916,7 @@ Return the individual's `saveat` grid, or `nothing` for dense saving.
 @inline get_saveat(ind::Individual) = ind.saveat
 
 @inline get_tstops(ind::Individual) = ind.tstops
+@inline _get_knots(ind::Individual) = ind.knots
 
 # Default step budget of one ODE solve. A failing solve runs it out, so it is small; but the
 # solver restarts at every event and covariate knot, so long dosing records need more.

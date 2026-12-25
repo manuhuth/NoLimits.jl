@@ -180,6 +180,44 @@ end
     CFP = NoLimits.ClosedFormPlan
     @test NoLimits._cf_auto_eligible(CFP(:linear, true, 2, [1, 2]))
     @test !NoLimits._cf_auto_eligible(CFP(:linear, true, 3, [1, 2, 3]))
+    @test NoLimits._cf_auto_eligible(CFP(:newton, true, 3, [1, 2, 3]))
+    # Newton form against the matrix exponential: equal rates, a loop of three states, a forcing,
+    # and derivatives up to order 4 (needed by the exact Laplace Hessian)
+    chain(p) = [-p[1] 0 0 0; p[1] -p[1] 0 0; 0 p[1] -p[1] 0; 0 0 p[1] -p[2]]
+    loop3(p) = [-(p[1] + p[2] + 0.3) p[2] 0.1; p[2] -p[2] 0; 0.3 0 -0.1]
+    for (mk, x0) in ((chain, [1.0, 0.0, 0.0, 0.0]), (loop3, [1.0, 0.5, 0.0])), b1 in (0.0, 0.7)
+        b = [b1; zeros(length(x0) - 1)]
+        val(mode) = s -> sum(NoLimits._cf_propagate(mode, mk([0.8 * exp(s), 0.8 * exp(-s)]), b, x0, 2.5))
+        fs = (val(:newton), val(:linear))
+        for order in 0:4
+            @test fs[1](0.0) ≈ fs[2](0.0) rtol = 1.0e-9
+            fs = map(f -> (s -> NoLimits.ForwardDiff.derivative(f, s)), fs)
+        end
+    end
+    # the two-state formulas at equal eigenvalues (z = 0) carry these four derivatives too
+    for (f, c) in ((NoLimits._cf_coshsq, factorial(8)), (NoLimits._cf_sinhcsq, factorial(9)))
+        for _ in 1:4
+            f = let f = f
+                z -> NoLimits.ForwardDiff.derivative(f, z)
+            end
+        end
+        @test f(0.0) ≈ factorial(4) / c
+    end
+    # where the terms of the Newton form cancel, the matrix exponential takes over: a chain of eight
+    # states, and a loop with one rate far above the others
+    r8 = [0.7, 0.17, 5.4, 1.4, 3.9, 31.0, 0.35, 3.5]
+    chain8 = [i == j ? -r8[j] : i == j + 1 ? r8[j] : 0.0 for i in 1:8, j in 1:8]
+    for (A, x0, Δ) in ((chain8, ones(8), 29.0), ([-3.0e5 0.02 0.5; 1.0e5 -0.02 0; 2.0e5 0 -0.5], [1.0, 0.0, 0.0], 20.0))
+        b = [1.0; zeros(length(x0) - 1)]
+        @test NoLimits._cf_propagate(:newton, A, b, x0, Δ) ≈ NoLimits._cf_propagate(:linear, A, b, x0, Δ) rtol = 1.0e-9
+    end
+    # eigenvalues that differ by up to 1e10 (a far start can lead there): determinant, and the
+    # trace of the system in which the first two states have merged
+    for q in (1.0e5, 1.0e10)
+        l = NoLimits._cf_newton_nodes([-(q + 0.7) q 0.1; q -q 0; 0.2 0 -0.1])
+        @test prod(l) ≈ -0.05q rtol = 1.0e-4
+        @test l[2] + l[3] ≈ -0.45 rtol = 1.0e-4
+    end
     @test !NoLimits._cf_auto_eligible(CFP(:linear, true, 3, [1, 2]))
     @test !NoLimits._cf_auto_eligible(CFP(:diagonal, true, 2, [1]))
     # two-state linear with a dynamic covariate as forcing or coefficient → no closed form

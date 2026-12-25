@@ -5599,7 +5599,7 @@ function (r::_CFReducedRHS)(dw, w, p, t)
     # cannot be extrapolated.
     τ = min(w[nN + 1], r.tend)
     L = r.L_sol
-    Lvals = _cf_state_vector(L.mode, L.A, L.seg_t, L.seg_x0, L.seg_b, τ)
+    Lvals = _cf_state_vector(L.mode, L.seg_A, L.seg_t, L.seg_x0, L.seg_b, τ)
     u = similar(w, r.n)
     @inbounds for a in 1:nN
         u[r.n_idx[a]] = w[a]
@@ -5633,13 +5633,13 @@ _de_end_time(s::_CFHybridSolution) = _de_end_time(s.N_sol)
 
 function _cf_hybrid_solve(
         model, compiled, u0, tspan, saveat, plan::ClosedFormPlan,
-        alg, ode_args, solve_kwargs, solver_cfg; tstops = Float64[]
+        alg, ode_args, solve_kwargs, solver_cfg; tstops = Float64[], knots = Float64[]
     )
     cf = get_cf_states(plan)
     n = get_cf_n(plan)
     n_idx = [i for i in 1:n if !(i in cf)]
     L_sol = _closed_form_solve_de(
-        model, compiled, u0, tspan, saveat, float(tspan[1]), get_cf_mode(plan); idxs = cf
+        model, compiled, u0, tspan, saveat, float(tspan[1]), get_cf_mode(plan); idxs = cf, knots = knots
     )
     L_sol === nothing && return _ll_drop_solve(:closed_form_failed)
     # Append the clock state τ(0) = t0 (see `_CFReducedRHS`).
@@ -5671,15 +5671,15 @@ end
 # (`plan.eligible`, and either whole-system or event-free for the partial case).
 function _cf_dispatch_solve(
         model, compiled, u0, tspan, saveat, plan::ClosedFormPlan,
-        events, alg, ode_args, solve_kwargs, solver_cfg; tstops = Float64[]
+        events, alg, ode_args, solve_kwargs, solver_cfg; tstops = Float64[], knots = Float64[]
     )
     _cf_is_whole(plan) && return _closed_form_solve_de(
         model, compiled, u0, tspan, saveat, float(tspan[1]),
-        get_cf_mode(plan); events = events
+        get_cf_mode(plan); events = events, knots = knots
     )
     return _cf_hybrid_solve(
         model, compiled, u0, tspan, saveat, plan, alg, ode_args, solve_kwargs, solver_cfg;
-        tstops = tstops
+        tstops = tstops, knots = knots
     )
 end
 
@@ -6019,7 +6019,7 @@ function _ll_solve_de(
             model, compiled, u0_T, get_tspan(ind), saveat_use, plan,
             events, cache.alg, cache.ode_args,
             _ode_solve_kwargs(cache.solver_cfg.kwargs, cache.ode_kwargs, NamedTuple()),
-            cache.solver_cfg; tstops = get_tstops(ind)
+            cache.solver_cfg; tstops = get_tstops(ind), knots = _get_knots(ind)
         )
         sol === nothing && return _ll_failed(k, :closed_form_failed)
         return _ll_accessors_then(k, get_de_accessors_builder(get_de(model)), sol, compiled)

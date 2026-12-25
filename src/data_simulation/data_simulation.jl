@@ -170,7 +170,7 @@ function _simulate_sol_accessors(dm::DataModel, idx::Int, θ, η; tspan = nothin
             model, compiled, u0, span, get_saveat(ind), plan,
             events, cf_alg, solver_cfg.args,
             _ode_solve_kwargs(solver_cfg.kwargs, NamedTuple(), NamedTuple()), solver_cfg;
-            tstops = get_tstops(ind)
+            tstops = get_tstops(ind), knots = _get_knots(ind)
         )
         sol !== nothing &&
             return _sim_acc_extended(dm, idx, θ, η, tspan, get_de_accessors_builder(get_de(model))(sol, compiled))
