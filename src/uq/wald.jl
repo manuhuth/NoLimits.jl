@@ -1044,7 +1044,13 @@ function _compute_uq_wald_re(
     isempty(free_names) &&
         error("No free fixed effects are available for UQ after applying constants.")
 
-    active_mask = _active_mask_for_free(fe, free_names)
+    θ_hat_u = get_params(res; scale = :untransformed)
+    transform = get_transform(fe)
+    inv_transform = get_inverse_transform(fe)
+    θ_hat_t = transform(θ_hat_u)
+
+    # A coordinate at a limit of its scale (`at_limit` of an SAEM or MCEM fit) has no curvature in it and is held there.
+    active_mask = _active_mask_for_free(fe, free_names) .& isfinite.(collect(θ_hat_t[free_names]))
     active_idx = findall(identity, active_mask)
     isempty(active_idx) &&
         error("No UQ-eligible fixed-effect coordinates found. Mark parameters with calculate_se=true and ensure they are not fixed via constants.")
@@ -1053,11 +1059,6 @@ function _compute_uq_wald_re(
     free_flat_names = _flat_names_for_free(fe, free_names)
     active_names = free_flat_names[active_idx]
     active_kinds = _natural_kinds_for_free(fe, free_names)[active_idx]
-
-    θ_hat_u = get_params(res; scale = :untransformed)
-    transform = get_transform(fe)
-    inv_transform = get_inverse_transform(fe)
-    θ_hat_t = transform(θ_hat_u)
 
     θ_const_u = deepcopy(θ_hat_u)
     _apply_constants!(θ_const_u, constants_use)

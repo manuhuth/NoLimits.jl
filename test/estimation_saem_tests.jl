@@ -551,6 +551,14 @@ end
         @test P(res).ω ≈ 1.943 rtol = 0.1
         @test NoLimits.get_converged(res)
         @test NoLimits.get_notes(res).at_limit == [:μ]
+        # The other parameters keep their standard errors: Laplace is exact here, with μ held at 0.
+        uq = compute_uq(res; method = :wald, n_draws = 50)
+        @test NoLimits.get_uq_parameter_names(uq) == [:ω, :σ]
+        nll(z) = -sum(
+            logpdf(MvNormal(zeros(2), exp(2z[1]) .* ones(2, 2) + exp(2z[2]) * I), yi) for yi in ([-2.1, -1.8], [-2.0, -1.9], [-2.2, -1.7])
+        )
+        H = ForwardDiff.hessian(nll, log.([P(res).ω, P(res).σ]))
+        @test NoLimits.get_uq_vcov(uq; scale = :transformed) ≈ inv(H) rtol = 1.0e-3
     end
     # The Newton form of the location step ends at the same estimates, here by hand (balanced linear normal model).
     y = 2 .+ [0.5, 0.7, -0.4, -0.5, 1.1, 0.8, -1.0, -0.8, 0.1, -0.1, 0.3, 0.6, -0.3, -0.1, 0.9, 0.7]
