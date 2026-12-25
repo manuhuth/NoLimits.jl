@@ -1441,6 +1441,39 @@ end
     end
 end
 
+@testset "integral over two shared effects of a site with mixtures (laplace_nest.jl)" begin
+    # Slopes that differ between the components: the outermost centers move away with the second effect.
+    # 13 persons, 8192 combinations, against the sum over all of them.
+    rng = Random.Xoshiro(7)
+    for _ in 1:4
+        quads = Any[([1, 2], [(0.0, zeros(2), Matrix(1.0I, 2, 2))])]
+        for _ in 1:13
+            push!(
+                quads, (
+                    [1, 2], map(1:2) do _
+                        v = [1.0, 2.0 + randn(rng)]
+                        (randn(rng), 3.0 .* v .* randn(rng), 4.0 .* v .* v')
+                    end,
+                )
+            )
+        end
+        r = NoLimits._mix_lattice(quads, 2)
+        @test r !== nothing
+        l = [first(NoLimits._mix_phi(quads, x)) for x in r[1]]
+        @test maximum(l) + log(sum(exp, l .- maximum(l))) + r[2] ≈ NoLimits._mix_combinations(quads, quads, 2) rtol = 1.0e-10
+    end
+    # the cut of negative curvature has right first and second derivatives
+    M(t) = [1.0 t; t -1.0]
+    d1(f, t) = ForwardDiff.derivative(f, t)
+    @test d1(s -> d1(t -> NoLimits._mix_psd(M(t))[1, 1], s), 0.0) ≈ 0.5
+    K(t) = [1.0 + t 0.5 t^2; 0.5 -0.3 + t^2 0.2; t^2 0.2 -1.0 + sin(t)]
+    psd(A) = (e = eigen(Symmetric(A)); e.vectors * Diagonal(max.(e.values, 0.0)) * e.vectors')
+    h = 1.0e-3
+    @test NoLimits._mix_psd(K(0.2)) ≈ psd(K(0.2))
+    @test d1(t -> NoLimits._mix_psd(K(t)), 0.2) ≈ (psd(K(0.2 + h)) - psd(K(0.2 - h))) / 2h rtol = 1.0e-5
+    @test d1(s -> d1(t -> NoLimits._mix_psd(K(t)), s), 0.2) ≈ (psd(K(0.2 + h)) - 2 * psd(K(0.2)) + psd(K(0.2 - h))) / h^2 rtol = 1.0e-4
+end
+
 @testset "small Cholesky factorization agrees with LAPACK" begin
     rng = Random.Xoshiro(1)
     for n in (1, 3, 16, 17)      # LAPACK above 16

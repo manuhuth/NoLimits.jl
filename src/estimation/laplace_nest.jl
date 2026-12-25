@@ -763,14 +763,21 @@ end
 
 _mix_log_concave(d) = d isa Union{Normal, MvNormal, LogNormal, Distributions.MvLogNormal}     # the latter two in log b
 
-# The symmetric matrix M without its negative eigenvalues. For dual numbers the derivative is
-# V (F ∘ V' dM V) V', F_ij = (λ_i⁺ - λ_j⁺) / (λ_i - λ_j), at the eigenvectors V and eigenvalues λ of the values.
+# The symmetric matrix M without its negative eigenvalues, (M + |M|) / 2. In the eigenvectors V of the values,
+# S = |V'M V| solves S² = (V'M V)²; from the values |λ| every step makes one more order of the partials right.
 function _mix_psd(M::AbstractMatrix)
     λ, V = eigen(Symmetric(map(Float64 ∘ _scalar_value, M)))
     (isempty(λ) || λ[1] >= 0) && return M
-    f(i, j) = λ[i] == λ[j] ? float(λ[i] > 0) : (max(λ[i], 0.0) - max(λ[j], 0.0)) / (λ[i] - λ[j])
-    return V * ([f(i, j) for i in eachindex(λ), j in eachindex(λ)] .* (V' * M * V)) * V'
+    A = V' * M * V
+    S = Matrix{eltype(A)}(Diagonal(abs.(λ)))
+    d = [iszero(λ[i]) && iszero(λ[j]) ? Inf : abs(λ[i]) + abs(λ[j]) for i in eachindex(λ), j in eachindex(λ)]
+    for _ in 1:_dual_order(eltype(A))
+        S += (A * A - S * S) ./ d
+    end
+    return V * ((A + S) / 2) * V'
 end
+_dual_order(::Type) = 0
+_dual_order(::Type{ForwardDiff.Dual{T, V, N}}) where {T, V, N} = 1 + _dual_order(V)
 
 # Per person and combination (c, h, Q) and the places of its shared effects in δ, or `nothing`.
 function _mix_quadratics(dm, dmc, info, θ::ComponentArray, pl, const_cache, cache, mix; hmode)
@@ -858,6 +865,24 @@ function _mix_slopes(quads, δ, j::Int)
     return lo, hi
 end
 
+# Largest h'd - d'Q d, d = (x, y), over all combinations of components and x in [xa, xb]: the derivative of a term along the
+# ray through (x, y), at y > 0 with the sign of its slope there and beyond.
+function _mix_ray(quads, xa, xb, y)
+    return sum(quads) do (at, qs)
+        i, j = findfirst(==(1), at), findfirst(==(2), at)
+        maximum(qs) do (_, h, Q)
+            a, b, c = 0.0, 0.0, 0.0      # c + b x - a x²
+            j === nothing || (c = (h[j] - Q[j, j] * y) * y)
+            if i !== nothing
+                a, b = Q[i, i], h[i]
+                j === nothing || (b -= 2 * Q[i, j] * y)
+            end
+            x = a > 0 ? clamp(b / (2 * a), xa, xb) : b > 0 ? xb : xa
+            c + b * x - a * x^2
+        end
+    end
+end
+
 # f(j): log value at the lattice point j, and bounds of the slopes of all terms there. Both ways from 0, until
 # the value is exp(-`_NEST_DROP`) below the largest one AND every term falls: no term has its center beyond.
 # Returns the points with their values, and two points that enclose the centers of all terms.
@@ -884,7 +909,8 @@ end
 # step a is off by a factor of at most 1 ± 2n exp(-2π²/a²) (3e-13 for a = 0.8). Points left out are
 # exp(-`_NEST_DROP`) below the maximum. With two effects the second one is the outer coordinate: a term integrated over
 # the first has the slope of the term at its conditional center, which lies between the points that
-# `_mix_march` returns, and the bounds are convex and concave in between. `nothing`: too many points.
+# `_mix_march` returns, and the bounds are convex and concave in between. Far out these bounds can move away with the
+# second effect; the one along the ray from 0 (`_mix_ray`) then ends the sum. `nothing`: too many points.
 const _MIX_STEP = 0.8
 function _mix_lattice(quads, n::Int)
     P = zeros(n, n)
@@ -903,11 +929,13 @@ function _mix_lattice(quads, n::Int)
         return _edge_lse(last.(r[1])), point(r[2]), point(r[3])
     end
     ok = n == 1 ? line(Float64[]) : _mix_march(left) do j
-            r = line([_MIX_STEP * j / U[2, 2]])
+            y = _MIX_STEP * j / U[2, 2]
+            r = line([y])
             r === nothing && return (NaN, 0.0, 0.0)
             v, xa, xb = r
             (la, ha), (lb, hb) = _mix_slopes(quads, xa, 2), _mix_slopes(quads, xb, 2)
-            return v, min(la, lb), max(ha, hb)
+            lo, hi, ray = min(la, lb), max(ha, hb), _mix_ray(quads, xa[1], xb[1], y)
+            return v, y < 0 ? max(lo, -ray) : lo, y > 0 ? min(hi, ray) : hi
     end
     ok === nothing && return nothing
     best = maximum(first, pts)
