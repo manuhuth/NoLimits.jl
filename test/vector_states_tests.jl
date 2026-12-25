@@ -86,6 +86,59 @@ const _VS_NN_COND = @Model begin
     end
 end
 
+# the weights in a signal that the formulas read through another one, there in a condition
+const _VS_NN_SIG = @Model begin
+    @fixedEffects begin
+        V = RealNumber(10.0, scale = :log)
+        σ = RealNumber(0.2, scale = :log)
+        ω = RealNumber(0.2, scale = :log)
+        ζ = FFNNParameters((_VS_NNET, 4, _VS_NNET); function_name = :NNvs)
+    end
+    @covariates begin
+        t = Covariate()
+    end
+    @randomEffects begin
+        η = RandomEffect(Normal(0.0, ω); column = :ID)
+    end
+    @DifferentialEquation begin
+        pick(t) = ifelse(NNvs(x ./ 100.0, ζ)[1] > -1.0e6, x[1], x[2])
+        conc(t) = pick(t) / V
+        D(x) ~ exp(η) * NNvs(x ./ 100.0, ζ) .- 0.1 .* x
+    end
+    @initialDE begin
+        x = [100.0, 0.0]
+    end
+    @formulas begin
+        y ~ Normal(conc(t), σ)
+    end
+end
+
+# the right-hand side calls a second network later than at the start
+const _VS_NN_LATE = @Model begin
+    @fixedEffects begin
+        V = RealNumber(10.0, scale = :log)
+        σ = RealNumber(0.2, scale = :log)
+        ω = RealNumber(0.2, scale = :log)
+        ζ = FFNNParameters((_VS_NNET, 4, _VS_NNET); function_name = :NNvs)
+        ξn = FFNNParameters((_VS_NNET, 4, _VS_NNET); function_name = :NNlate, seed = 1)
+    end
+    @covariates begin
+        t = Covariate()
+    end
+    @randomEffects begin
+        η = RandomEffect(Normal(0.0, ω); column = :ID)
+    end
+    @DifferentialEquation begin
+        D(x) ~ exp(η) * (t < 1.5 ? NNvs(x ./ 100.0, ζ) : NNlate(x ./ 100.0, ξn)) .- 0.1 .* x
+    end
+    @initialDE begin
+        x = [100.0, 0.0]
+    end
+    @formulas begin
+        y ~ Normal(x(t)[1] / V, σ)
+    end
+end
+
 const _VS_NN_SCA = @Model begin
     @fixedEffects begin
         V = RealNumber(10.0, scale = :log)
@@ -592,11 +645,21 @@ end
         end
         @test all(isfinite, g[2]) && isapprox(g[1], g[2]; rtol = 1.0e-7)
         # the same likelihood, but a use of the weights that this route cannot see
-        dm = DataModel(set_solver_config(_VS_NN_COND; kwargs = (; reltol = 1.0e-10, abstol = 1.0e-10)), _VS_DF; primary_id = :ID, time_col = :t)
-        cache = build_ll_cache(dm; force_saveat = true)
-        r = NoLimits._laplace_grad_batch(dm, infos[1], θ, [0.1], cc, cache, nothing, 1; hmode)
-        @test isapprox(collect(r.grad), g[2]; rtol = 1.0e-7)
+        for m in (_VS_NN_COND, _VS_NN_SIG)
+            dm = DataModel(set_solver_config(m; kwargs = (; reltol = 1.0e-10, abstol = 1.0e-10)), _VS_DF; primary_id = :ID, time_col = :t)
+            cache = build_ll_cache(dm; force_saveat = true)
+            r = NoLimits._laplace_grad_batch(dm, infos[1], θ, [0.1], cc, cache, nothing, 1; hmode)
+            @test isapprox(collect(r.grad), g[2]; rtol = 1.0e-7)
+        end
     end
+    # a network call that the start does not show: tried once, then forward mode for good
+    dm = DataModel(_VS_NN_LATE, _VS_DF; primary_id = :ID, time_col = :t)
+    θl = copy(_vs_θ(dm))
+    θl.σ = 5.0
+    cache = build_ll_cache(dm; force_saveat = true)
+    r = NoLimits._laplace_grad_batch(dm, infos[1], θl, [0.1], cc, cache, nothing, 1; hmode = NoLimits._FOCEIHess(true))
+    @test all(isfinite, r.grad)
+    @test get(cache.focei_memo, :netsens_ctx, nothing).slots === missing
 end
 
 @testset "mixed scalar + vector states; element-wise syntax" begin
