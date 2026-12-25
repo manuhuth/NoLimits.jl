@@ -798,18 +798,115 @@ end
             @test collect(g) ≈ gx rtol = 1.0e-6
         end
     end
-    # crossed with the sites: two shared effects (exact), and three (a Laplace approximation in them)
-    for (site, tol) in (([1, 2, 1, 2, 1, 2, 1, 2], 1.0e-8), ([1, 2, 2, 3, 3, 1, 1, 2], 0.02))
+    # crossed with the sites: two and three shared effects
+    for site in ([1, 2, 1, 2, 1, 2, 1, 2], [1, 2, 2, 3, 3, 1, 1, 2])
         dm = DataModel(model, DataFrame(ID = id, SITE = site, t = repeat(1.0:2.0, 4), y = y); primary_id = :ID, time_col = :t)
         gx = ForwardDiff.gradient(v -> exact(v, site, ones(8)), collect(θ))
         for m in (NoLimits.Laplace(), NoLimits.FOCEI())
             v, g = @test_logs min_level = Base.CoreLogging.Warn NoLimits.objective_and_gradient(m, dm, θ)
-            @test v ≈ exact(collect(θ), site, ones(8)) atol = tol
-            obj(x) = NoLimits.objective_and_gradient(m, dm, ComponentArray(x, getaxes(θ)))[1]
-            @test collect(g) ≈ FiniteDifferences.grad(central_fdm(5, 1; max_range = 1.0e-3), obj, collect(θ))[1] rtol = 1.0e-5
-            tol < 0.01 && @test collect(g) ≈ gx rtol = 1.0e-6
+            @test v ≈ exact(collect(θ), site, ones(8)) rtol = 1.0e-8
+            @test collect(g) ≈ gx rtol = 1.0e-6
         end
     end
+
+    # Data between two narrow components: the shared effects have distant modes, one per component.
+    # One, two and three shared effects.
+    narrow = @Model begin
+        @covariates begin
+            t = Covariate()
+        end
+        @fixedEffects begin
+            m = RealNumber(1.0)
+            s = RealNumber(0.1; scale = :log)
+            o = RealNumber(1.0; scale = :log)
+            σ = RealNumber(0.1; scale = :log)
+        end
+        @randomEffects begin
+            η = RandomEffect(MixtureModel([Normal(-1.0, s), Normal(m, s)], [0.5, 0.5]); column = :ID)
+            γ = RandomEffect(Normal(0.0, o); column = :SITE)
+        end
+        @formulas begin
+            y ~ Normal(η + γ, σ)
+        end
+    end
+    θn = ComponentArray(m = 1.0, s = 0.1, o = 1.0, σ = 0.1)
+    for (idn, siten, yn) in (([1, 2], [1, 1], [0.1, 0.15]), ([1, 1, 2, 2], [1, 2, 1, 2], [0.1, 0.0, 0.15, 0.05]), (repeat(1:2; inner = 3), repeat(1:3, 2), [0.1, 0.0, 0.2, 0.15, 0.05, 0.1]))
+        function exn(v)
+            m, s, o, σ = v
+            S = [o^2 * (siten[i] == siten[j]) + s^2 * (idn[i] == idn[j]) + σ^2 * (i == j) for i in eachindex(yn), j in eachindex(yn)]
+            l = [logpdf(MvNormal([k[i] == 1 ? oftype(m, -1.0) : m for i in idn], Symmetric(S)), yn) - 2 * log(2) for k in Iterators.product(1:2, 1:2)]
+            return maximum(l) + log(sum(exp, l .- maximum(l)))
+        end
+        length(yn) == 2 && @test exn(collect(θn)) ≈ -1.453 atol = 1.0e-3
+        dm = DataModel(narrow, DataFrame(ID = idn, SITE = siten, t = 1.0:length(yn), y = yn); primary_id = :ID, time_col = :t)
+        for m in (NoLimits.Laplace(), NoLimits.FOCEI())
+            v, g = NoLimits.objective_and_gradient(m, dm, θn)
+            @test v ≈ exn(collect(θn)) rtol = 1.0e-8
+            @test collect(g) ≈ ForwardDiff.gradient(exn, collect(θn)) rtol = 1.0e-6
+        end
+    end
+    # An outcome without an expected curvature: one quadratic for all components, because the exact curvature at a
+    # component that the data contradict gives values that are far too high.
+    heavy = @Model begin
+        @covariates begin
+            t = Covariate()
+        end
+        @fixedEffects begin
+            m = RealNumber(1.0)
+            o = RealNumber(0.5; scale = :log)
+        end
+        @randomEffects begin
+            η = RandomEffect(MixtureModel([Normal(-1.0, 0.3), Normal(m, 0.3)], [0.5, 0.5]); column = :ID)
+            γ = RandomEffect(Normal(0.0, o); column = :SITE)
+        end
+        @formulas begin
+            y ~ LocationScale(η + γ, 0.3, TDist(3.0))
+        end
+    end
+    dt(e, y) = logpdf(LocationScale(e, 0.3, TDist(3.0)), y)
+    zt = -7.0:0.1:7.0
+    for yt in ([1.0, 1.1, -1.0, -0.9, 1.2, 0.8], [1.5, 1.6, -0.5, -0.4, 1.3, 1.4])
+        pt(k, g) = sum(0.05 * pdf(Normal(), u) * exp(dt(c + 0.3u + g, yt[2k - 1]) + dt(c + 0.3u + g, yt[2k])) for u in zt, c in (-1.0, 1.0))
+        dm = DataModel(heavy, DataFrame(ID = repeat(1:3; inner = 2), SITE = 1, t = 1.0:6.0, y = yt); primary_id = :ID, time_col = :t)
+        v = NoLimits.objective_and_gradient(NoLimits.Laplace(), dm, ComponentArray(m = 1.0, o = 0.5))[1]
+        @test v ≈ log(sum(0.1 * pdf(Normal(), g) * prod(k -> pt(k, 0.5g), 1:3) for g in zt)) atol = 0.3
+    end
+    # Log-normal components have no such quadratic: the value depends on the expansion point, and a warning says so.
+    heavy_positive = @Model begin
+        @covariates begin
+            t = Covariate()
+        end
+        @fixedEffects begin
+            m = RealNumber(1.4)
+        end
+        @randomEffects begin
+            η = RandomEffect(MixtureModel([LogNormal(0.0, 0.2), LogNormal(m, 0.2)], [0.5, 0.5]); column = :ID)
+            γ = RandomEffect(Normal(0.0, 0.5); column = :SITE)
+        end
+        @formulas begin
+            y ~ LocationScale(η + γ, 0.3, TDist(3.0))
+        end
+    end
+    dm = DataModel(
+        heavy_positive, DataFrame(ID = repeat(1:3; inner = 2), SITE = 1, t = 1.0:6.0, y = [2.3, 1.9, 2.2, 1.8, 3.2, 2.6]); primary_id = :ID, time_col = :t
+    )
+    depends = r"depends on the point at which the components are expanded"
+    @test_logs (:warn, depends) match_mode = :any NoLimits.objective_and_gradient(NoLimits.Laplace(), dm, ComponentArray(m = 1.4))
+    # the integral over the shared effects: the sum over all combinations against the lattice and, with one
+    # mode, against the Laplace approximation of many persons
+    rngq = Xoshiro(3)
+    for (n, sep) in ((1, 0.5), (1, 30.0), (2, 0.5), (2, 5.0))
+        quads = [(collect(1:n), [(A = randn(rngq, n, n); (randn(rngq), sep .* randn(rngq, n), A * A' + 0.1 * I)) for _ in 1:3]) for _ in 1:4]
+        pts, lv = NoLimits._mix_lattice(quads, n)
+        l = [first(NoLimits._mix_phi(quads, x)) for x in pts]
+        @test maximum(l) + log(sum(exp, l .- maximum(l))) + lv ≈ NoLimits._mix_combinations(quads, quads, n) rtol = 1.0e-10
+    end
+    # negative curvature is cut off, with the derivative of the cut matrix
+    Ms(t) = [1.0 + t 0.5; 0.5 -0.3 + t^2]
+    @test NoLimits._mix_psd([2.0 0.5; 0.5 1.0]) == [2.0 0.5; 0.5 1.0]
+    @test eigvals(Symmetric(NoLimits._mix_psd(Ms(0.2)))) ≈ [0.0, eigmax(Ms(0.2))] atol = 1.0e-12
+    @test ForwardDiff.derivative(t -> NoLimits._mix_psd(Ms(t)), 0.2) ≈
+        (NoLimits._mix_psd(Ms(0.2 + 1.0e-6)) - NoLimits._mix_psd(Ms(0.2 - 1.0e-6))) / 2.0e-6 rtol = 1.0e-6
 
     # log-normal components take the same way in log b, gamma components have none
     positive = @Model begin

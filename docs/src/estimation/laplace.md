@@ -496,9 +496,18 @@ expansion of each branch of the log density over its own half-line.
     `LogNormal`: given the effects that individuals share, each individual is expanded once per
     component at the mode of that component, `LogNormal` components in log b. The integral over
     up to two shared effects is numerical, the one over more (for example crossed item effects)
-    a Laplace approximation. The value is exact for normal components, an outcome that is normal
-    and linear in the effects, and up to two shared effects.
-  - Other components, FOCE, and nested batches with three or more shared effects: the likelihood
+    a sum over the combinations of the components of all individuals. Above 4096 combinations it
+    is a sum of Laplace approximations at the modes that are found from a few starts. Except for
+    these sums the value is exact for normal components and an outcome that is normal and linear
+    in the effects.
+  - Outcomes without a closed-form expected information (see
+    [Supported Outcome Families](focei.md#Supported-Outcome-Families)), such as `Gamma` or `TDist`:
+    the expansion per component is used only for `LogNormal` components and crossed effects. The
+    curvature at a component that the data contradict says little there, and the value can be
+    several units too high. The fit warns and is marked as not converged when the value depends on
+    the expansion point by more than 0.5 in a batch, which finds most of these cases, not all.
+  - Other components, FOCE, nested batches with three or more shared effects, and nested batches
+    with an outcome without a closed-form expected information: the likelihood
     is expanded once for all components. This is exact for an outcome that is normal and linear
     in the effects. For other outcomes the value can be off by several units, without a warning;
     [`GHQuadrature`](ghquadrature.md) is more accurate there.

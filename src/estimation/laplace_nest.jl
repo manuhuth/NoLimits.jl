@@ -646,7 +646,7 @@ function _nest_mix_term(
     )
     θf = _laplace_floatize(θ)
     ex = _mix_plan(dm, dmc, info, θf, b, const_cache, cache, mix)
-    pl = ex !== nothing && ex.ns <= 2 ? nothing : _nest_mix_plan(dm, dmc, info, θf, b, const_cache, cache, mix; hmode = hmode)
+    pl = ex !== nothing && _mix_first(ex, hmode) ? nothing : _nest_mix_plan(dm, dmc, info, θf, b, const_cache, cache, mix; hmode = hmode)
     if pl === nothing
         return ex === nothing ? nothing : _mix_term(dm, dmc, info, θ, ex, const_cache, cache, mix; hmode = hmode, grad = grad)
     end
@@ -668,10 +668,10 @@ end
 # with f_ik(u, s) the joint density of person i and its own effects u for component k. log f_ik is
 # expanded to second order at the mode of u given s0, the shared effects of the mode with Normal
 # distributions in place of the mixtures. Integrated over u this leaves exp(c + h'δ - δ'Q δ/2),
-# δ = s - s0. The rest is a sum of Gaussian densities in δ: a lattice sum is exact to rounding for up
-# to two shared effects; for more, a Laplace approximation in δ.
-# shortcut: with three or more shared effects a nested batch takes the one quadratic of
-# `_nest_mix_plan`, which is exact for linear models only.
+# δ = s - s0, with Q ⪰ 0 (`_mix_psd`). The rest is a sum of Gaussian terms in δ, one per combination of the
+# components of all persons, and can have several distant modes (`_mix_integral`).
+# shortcut: with three or more shared effects, and for outcomes without an expected curvature, a nested batch
+# takes the one quadratic of `_nest_mix_plan`, which is exact for linear normal models only (`_mix_first`).
 _nest_log_normal(d) = all(p -> p[2] isa LogNormal, _kink_parts(d))
 _nest_smooth(d) = all(_kink_parts(d)) do p
     p[2] isa Distributions.ContinuousUnivariateDistribution && _edge_support(p[2]) == (-Inf, Inf) &&
@@ -754,10 +754,22 @@ function _mix_plan(dm, dmc, info, θf, b, const_cache, cache, mix)
             return x === nothing ? nothing : (; c, dm = dmk, x, P = -_laplace_hessian_b(dmk, sub, θf, x, const_cache, cache, nothing, 1))
         end
         any(isnothing, parts) && return nothing
-        return (; info = sub, ks, shl, map = map0[shl], shg = [searchsortedfirst(shared, j) for j in map0[shl]], parts)
+        concave = all(q -> all(ds -> all(d -> all(_mix_log_concave, values(d)), ds), _batch_re_dists(q.dm, sub, θ_re, cache)), parts)
+        return (; concave, info = sub, ks, shl, map = map0[shl], shg = [searchsortedfirst(shared, j) for j in map0[shl]], parts)
     end
     any(isnothing, persons) && return nothing
-    return (; b = Vector{Float64}(b), ns = length(shared), persons)
+    return (; b = Vector{Float64}(b), ns = length(shared), shared, persons)
+end
+
+_mix_log_concave(d) = d isa Union{Normal, MvNormal, LogNormal, Distributions.MvLogNormal}     # the latter two in log b
+
+# The symmetric matrix M without its negative eigenvalues. For dual numbers the derivative is
+# V (F ∘ V' dM V) V', F_ij = (λ_i⁺ - λ_j⁺) / (λ_i - λ_j), at the eigenvectors V and eigenvalues λ of the values.
+function _mix_psd(M::AbstractMatrix)
+    λ, V = eigen(Symmetric(map(Float64 ∘ _scalar_value, M)))
+    (isempty(λ) || λ[1] >= 0) && return M
+    f(i, j) = λ[i] == λ[j] ? float(λ[i] > 0) : (max(λ[i], 0.0) - max(λ[j], 0.0)) / (λ[i] - λ[j])
+    return V * ([f(i, j) for i in eachindex(λ), j in eachindex(λ)] .* (V' * M * V)) * V'
 end
 
 # Per person and combination (c, h, Q) and the places of its shared effects in δ, or `nothing`.
@@ -777,6 +789,13 @@ function _mix_quadratics(dm, dmc, info, θ::ComponentArray, pl, const_cache, cac
             F = _LaplaceLogfBatch(q.dm, p.info, θ, const_cache, cache)
             x = dual ? Vector{T}(_ghq_lift_center(F, q.x, q.P, p.shl, x0[p.map])) : q.x
             H = _build_hess_b(hmode, q.dm, p.info, θ, x, const_cache, cache, nothing, 1; ctx = "mixture")
+            if hmode isa ExactHessianCurvature || !p.concave
+                # No expected curvature: the exact one of the outcomes (or a density with heavy tails) can be
+                # negative where the data contradict the component, and the term far too large. Without its
+                # negative part Q is positive semidefinite, as with the expected curvature.
+                P = -_fd(ForwardDiff.hessian, z -> _re_prior_logf_batch(q.dm, p.info, θ, z, const_cache, cache), x)
+                H = -(_mix_psd(P) + _mix_psd(-H - P))
+            end
             r = _nest_reduce(F(x), _logfb_gradient(F, x), H, x, x[p.shl], [_NestPiece{T}[] for _ in p.shl], (; R = p.shl), T)
             return r === nothing ? nothing : (convert(T, r.c + sum(lw[j][q.c[j]] for j in eachindex(lw); init = zero(T))), r.h, r.Q)
         end
@@ -808,9 +827,8 @@ function _mix_phi(quads, δ::AbstractVector, deriv::Bool = false)
     return Φ, G, N
 end
 
-# Maximum of Φ from 0 (Float64), or `nothing`.
-function _mix_maximum(quads, n::Int)
-    δ = zeros(n)
+# Local maximum of Φ from δ (Float64), or `nothing`.
+function _mix_maximum(quads, δ::Vector{Float64})
     for _ in 1:200
         Φ, G, N = _mix_phi(quads, δ, true)
         (isfinite(Φ) && all(isfinite, N)) || return nothing
@@ -827,58 +845,133 @@ function _mix_maximum(quads, n::Int)
     return nothing
 end
 
-# Points of a lattice for ∫ exp Φ and the log of its cell volume. In z = U δ with U'U = Σ_ik Q_ik every
-# Gaussian term of exp Φ has a covariance ≥ I, so the lattice sum with step a is off by a factor of at
-# most 1 ± 2n exp(-2π²/a²) (3e-13 for a = 0.8). The points reach out to exp(-`_NEST_DROP`) of the maximum.
+# The smallest and the largest derivative of a term of exp Φ in δ_j, over all combinations of components.
+function _mix_slopes(quads, δ, j::Int)
+    lo, hi = 0.0, 0.0
+    for (at, qs) in quads
+        m = findfirst(==(j), at)
+        m === nothing && continue
+        v = [h[m] - dot(view(Q, m, :), view(δ, at)) for (_, h, Q) in qs]
+        lo += minimum(v)
+        hi += maximum(v)
+    end
+    return lo, hi
+end
+
+# f(j): log value at the lattice point j, and bounds of the slopes of all terms there. Both ways from 0, until
+# the value is exp(-`_NEST_DROP`) below the largest one AND every term falls: no term has its center beyond.
+# Returns the points with their values, and two points that enclose the centers of all terms.
+function _mix_march(f, left::Base.RefValue{Int})
+    out, best, a, b = Tuple{Int, Float64}[], -Inf, typemin(Int), typemax(Int)
+    for s in (1, -1)
+        j = s == 1 ? 0 : -1
+        while true
+            v, lo, hi = f(j)
+            (isnan(v) || (left[] -= 1) < 0) && return nothing
+            best = max(best, v)
+            push!(out, (j, v))
+            lo > 0 && (a = max(a, j))
+            hi < 0 && (b = min(b, j))
+            v < best - _NEST_DROP && (s == 1 ? hi < 0 : lo > 0) && break
+            j += s
+        end
+    end
+    return out, a, b
+end
+
+# Points of a lattice for ∫ exp Φ (one or two shared effects) and the log of its cell volume. In z = U δ
+# with U'U = Σ_ik Q_ik every term of exp Φ has a covariance ≥ I, because Q_ik ⪰ 0, so the sum over the whole lattice with
+# step a is off by a factor of at most 1 ± 2n exp(-2π²/a²) (3e-13 for a = 0.8). Points left out are
+# exp(-`_NEST_DROP`) below the maximum. With two effects the second one is the outer coordinate: a term integrated over
+# the first has the slope of the term at its conditional center, which lies between the points that
+# `_mix_march` returns, and the bounds are convex and concave in between. `nothing`: too many points.
 const _MIX_STEP = 0.8
-function _mix_lattice(quads, δ::Vector{Float64})
-    n = length(δ)
+function _mix_lattice(quads, n::Int)
     P = zeros(n, n)
     for (at, qs) in quads, (_, _, Q) in qs
         P[at, at] += Q
     end
     C = cholesky(Symmetric(P); check = false)
     issuccess(C) || return nothing
-    point(z) = δ .+ _MIX_STEP .* (C.U \ collect(Float64, z))
-    best = first(_mix_phi(quads, δ))
-    start = ntuple(_ -> 0, n)
-    seen, todo, pts = Set([start]), [start], Vector{Float64}[]
-    while !isempty(todo)
-        z = pop!(todo)
-        x = point(z)
-        Φ = first(_mix_phi(quads, x))
-        Φ > best - _NEST_DROP || continue
-        push!(pts, x)
-        length(pts) <= 20_000 || return nothing
-        for j in 1:n, s in (-1, 1)
-            y = ntuple(i -> z[i] + s * (i == j), n)
-            y in seen || (push!(seen, y); push!(todo, y))
-        end
+    U, left = C.U, Ref(100_000)
+    pts = Tuple{Float64, Vector{Float64}}[]
+    function line(rest)      # the first coordinate, given the others
+        point(j) = vcat((_MIX_STEP * j - dot(U[1, 2:end], rest)) / U[1, 1], rest)
+        r = _mix_march(j -> (x = point(j); (first(_mix_phi(quads, x)), _mix_slopes(quads, x, 1)...)), left)
+        r === nothing && return nothing
+        append!(pts, [(v, point(j)) for (j, v) in r[1]])
+        return _edge_lse(last.(r[1])), point(r[2]), point(r[3])
     end
-    return pts, n * log(_MIX_STEP) - logdet(C) / 2
+    ok = n == 1 ? line(Float64[]) : _mix_march(left) do j
+            r = line([_MIX_STEP * j / U[2, 2]])
+            r === nothing && return (NaN, 0.0, 0.0)
+            v, xa, xb = r
+            (la, ha), (lb, hb) = _mix_slopes(quads, xa, 2), _mix_slopes(quads, xb, 2)
+            return v, min(la, lb), max(ha, hb)
+    end
+    ok === nothing && return nothing
+    best = maximum(first, pts)
+    return [x for (v, x) in pts if v >= best - _NEST_DROP], n * log(_MIX_STEP) - logdet(C) / 2
+end
+
+# The integral as the sum over the combinations of the components of all persons, each a Gaussian integral
+#     (2π)^(n/2) det(Q)^(-1/2) exp(c + h'Q⁻¹h/2),  c = Σ_i c_ik, h = Σ_i h_ik, Q = Σ_i Q_ik.
+const _MIX_MAX_COMBOS = 4096
+function _mix_combinations(quads, qf, n::Int)
+    ns = [length(qs) for (_, qs) in quads]
+    function term(quads, m, ::Type{T}) where {T}
+        c, h, Q = zero(T), zeros(T, n), zeros(T, n, n)
+        for (at, qs) in quads
+            m, k = divrem(m, length(qs))
+            c += qs[k + 1][1]
+            h[at] += qs[k + 1][2]
+            Q[at, at] += qs[k + 1][3]
+        end
+        C = cholesky(Symmetric(Q); check = false)
+        return issuccess(C) ? c + dot(h, C \ h) / 2 + (n * log(2π) - logdet(C)) / 2 : convert(T, NaN)
+    end
+    v = [term(qf, m, Float64) for m in 0:(prod(ns) - 1)]
+    all(isfinite, v) || return nothing
+    T = typeof(first(first(quads)[2])[1])
+    return _edge_lse([term(quads, m - 1, T) for m in findall(>=(maximum(v) - _NEST_DROP), v)])
 end
 
 _mix_float(quads) = [(at, [(Float64(_scalar_value(c)), map(Float64 ∘ _scalar_value, h), map(Float64 ∘ _scalar_value, Q)) for (c, h, Q) in qs]) for (at, qs) in quads]
-# log ∫ exp Φ dδ, or `nothing`
+# Starts for the modes of exp Φ: 0 and the centers with the same component for all persons.
+_mix_starts(quads, n::Int) = map(0:maximum(q -> length(q[2]), quads)) do k
+    k == 0 && return zeros(n)
+    _, G, N = _mix_phi([(at, [qs[min(k, end)]]) for (at, qs) in quads], zeros(n), true)
+    return Vector{Float64}(pinv(Symmetric(N)) * G)
+end
+
+# log ∫ exp Φ dδ, or `nothing`: up to two shared effects and up to `_MIX_MAX_COMBOS` combinations without
+# approximation, else the sum of the Laplace approximations at the modes of exp Φ.
+# shortcut: these modes are searched from 0 and from the centers with the same component for all persons; another
+# mode is missed. More starts if crossed designs with many persons need them.
 function _mix_integral(quads, n::Int)
     n == 0 && return first(_mix_phi(quads, Float64[]))
     qf = _mix_float(quads)
-    δ = _mix_maximum(qf, n)
-    δ === nothing && return nothing
     if n <= 2
-        r = _mix_lattice(qf, δ)
-        r === nothing && return nothing
-        return _edge_lse([first(_mix_phi(quads, x)) for x in r[1]]) + r[2]
+        r = _mix_lattice(qf, n)
+        r === nothing || return _edge_lse([first(_mix_phi(quads, x)) for x in r[1]]) + r[2]
     end
+    prod(q -> float(length(q[2])), qf) <= _MIX_MAX_COMBOS && return _mix_combinations(quads, qf, n)
     T = typeof(first(first(quads)[2])[1])
-    C = cholesky(Symmetric(_mix_phi(qf, δ, true)[3]); check = false)
-    issuccess(C) || return nothing
-    x = Vector{T}(δ)
-    for _ in 1:(T <: ForwardDiff.Dual{<:Any, <:ForwardDiff.Dual} ? 2 : T <: ForwardDiff.Dual ? 1 : 0)
-        x += C \ _mix_phi(quads, x, true)[2]      # moves with θ (implicit function theorem)
+    modes, out = Vector{Float64}[], T[]
+    for start in _mix_starts(qf, n)
+        δ = _mix_maximum(qf, start)
+        (δ === nothing || any(m -> maximum(abs, m - δ) <= 1.0e-6 * (1 + maximum(abs, δ)), modes)) && continue
+        C = cholesky(Symmetric(_mix_phi(qf, δ, true)[3]); check = false)
+        issuccess(C) || continue
+        push!(modes, δ)
+        x = Vector{T}(δ)
+        for _ in 1:(T <: ForwardDiff.Dual{<:Any, <:ForwardDiff.Dual} ? 2 : T <: ForwardDiff.Dual ? 1 : 0)
+            x += C \ _mix_phi(quads, x, true)[2]      # moves with θ (implicit function theorem)
+        end
+        Φ, _, N = _mix_phi(quads, x, true)
+        push!(out, Φ + n * log(2π) / 2 - logdet(cholesky(Symmetric(N))) / 2)
     end
-    Φ, _, N = _mix_phi(quads, x, true)
-    return Φ + n * log(2π) / 2 - logdet(cholesky(Symmetric(N))) / 2
+    return isempty(out) ? nothing : _edge_lse(out)
 end
 
 # The term of one combination of components of the batch, as `_nest_mix_term`.
@@ -894,6 +987,41 @@ function _mix_term(dm, dmc, info, θ::ComponentArray, pl, const_cache, cache, mi
     grad || return out
     cfg = ForwardDiff.GradientConfig(value, θ, ForwardDiff.Chunk(θ), _nl_tag(_TagLogfTheta(), θ))
     return merge(out, (; grad = ForwardDiff.gradient(value, θ, cfg, Val(false))))
+end
+
+# Error estimate for the expansions of `_mix_plan` at s0: the change of the batch value when the persons are
+# expanded at the highest mode of Φ instead. For outcomes without an expected curvature, where a component that
+# the data contradict can pull the shared effects far from s0; 0 elsewhere. In 400 simulated sites with gamma and t
+# outcomes it found 43 of 48 errors above 0.5.
+const _MIX_ERROR = 0.5
+function _mix_error(dm::DataModel, info::REBatchInfo, θ::ComponentArray, b, const_cache, cache::_LLCache)
+    (cache.re_kink && get_n_b(info) > 0 && length(b) == get_n_b(info)) || return 0.0
+    mix = _kink_mixture(dm, info, θ, const_cache, cache)
+    (mix === nothing || !_kink_leaves(mix)) && return 0.0
+    rs = _kink_foreach_part(dm, info, θ, const_cache, cache, b, mix) do dmc, ebe, cc
+        bc = ebe.bstar_cache.b_star[1]
+        hmode = ExactHessianCurvature()
+        # With the expected curvature the error stayed below 0.5 per site in simulations.
+        _kink_has_fisher(dmc, info, θ, bc, cc, cache) && return (-Inf, 0.0)
+        function quads(x)
+            pl = _mix_plan(dm, dmc, info, θ, x, cc, cache, mix)
+            return pl === nothing || pl.ns == 0 ? nothing : (_mix_quadratics(dm, dmc, info, θ, pl, cc, cache, mix; hmode), pl)
+        end
+        r = quads(bc)
+        (r === nothing || r[1] === nothing) && return (-Inf, 0.0)
+        q, pl = r
+        !_mix_first(pl, hmode) && _nest_mix_plan(dm, dmc, info, θ, bc, cc, cache, mix; hmode) !== nothing && return (-Inf, 0.0)
+        v = _mix_integral(q, pl.ns)
+        modes = filter(!isnothing, [_mix_maximum(q, δ) for δ in _mix_starts(q, pl.ns)])
+        (v === nothing || isempty(modes)) && return (-Inf, 0.0)
+        x = copy(pl.b)
+        x[pl.shared] .+= argmax(δ -> first(_mix_phi(q, δ)), modes)
+        r = quads(x)
+        v2 = r === nothing || r[1] === nothing ? nothing : _mix_integral(r[1], pl.ns)
+        return v2 === nothing ? (-Inf, 0.0) : (v, abs(v - v2))
+    end
+    best = maximum(first, rs)
+    return maximum(r -> r[1] >= best - 5 ? r[2] : 0.0, rs)
 end
 
 # Several levels of a mixture in the batch that are not integrated by component: the ordinary single
@@ -921,10 +1049,24 @@ function _warn_mix_unsplit(label::AbstractString, dm::DataModel, infos, θ::Comp
         b !== nothing && !iszero(_batch_weight(dm, get_inds(info))) &&
             _mix_unsplit(dm, info, _laplace_floatize(θ), b, const_cache, c; ghq)
     end
-    n == 0 && return false
+    bad = 0
+    if !ghq
+        err = [
+            b === nothing || iszero(_batch_weight(dm, get_inds(info))) ? 0.0 :
+                _mix_error(dm, info, _symmetrize_psd_params(_laplace_floatize(θ), get_fixed(get_model(dm))), b, const_cache, c) for (info, b) in zip(infos, bstars)
+        ]
+        bad = count(>(_MIX_ERROR), err)
+        bad > 0 && @warn "$(label): in $(_re_kink_batches(bad)) with several levels of a mixture random effect the value depends on the point at which the components are expanded (largest difference $(round(maximum(err); digits = 2))), so it can be off by as much or more. This happens where the data contradict a component, for outcomes without a closed-form expected information (such as Gamma or TDist). GHQuadrature (for normal components), SAEM and MCEM do not depend on this point.$(fit ? " The fit is marked as not converged." : "")"
+    end
+    n == 0 && return bad > 0
     @warn "$(label): in $(_re_kink_batches(n)) several levels of a mixture random effect share another random effect, and their components cannot be integrated separately. The whole mixture is approximated around one mode there, so the value can be far off. Use $(ghq ? "" : "GHQuadrature (for normal components), ")SAEM or MCEM$(ghq ? ", or Laplace for normal or log-normal components" : "").$(fit ? " The fit is marked as not converged." : "")"
     return true
 end
+
+# Whether the expansions by component go before the one quadratic of `_nest_mix_plan`. Not for outcomes without an
+# expected curvature: the exact one at a component that the data contradict says little about the likelihood
+# farther away, and the value was up to 27 too high in simulated sites with t outcomes (one quadratic: 1.7 off).
+_mix_first(ex, hmode) = ex.ns <= 2 && !(hmode isa ExactHessianCurvature)
 
 # The levels of the mixtures are integrated separately.
 function _nest_mix_covered(dm, dmc, info, θf, b, const_cache, cache, mix; ghq::Bool)
