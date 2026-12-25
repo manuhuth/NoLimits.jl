@@ -4025,7 +4025,14 @@ function _quadrature_checked(
     caches = build_ll_cache(
         dm; ode_args = kw.ode_args, ode_kwargs = kw.ode_kwargs, serialization = kw.serialization, force_saveat = true
     )
-    c = _marginal_is(dm, res; constants_re = kw.constants_re, ll_cache = caches)
+    c = try
+        _marginal_is(dm, res; constants_re = kw.constants_re, ll_cache = caches)
+    catch err
+        # a check must not stop the function, for example when a random-effect distribution of the user has no `rand`
+        err isa InterruptException && rethrow()
+        @warn "get_marginal_likelihood: the quadrature value could not be checked by importance sampling." exception = err
+        return v
+    end
     excess(k) = c.w[k] * c.batches[k].val - parts[k]
     clear(k) = excess(k) > max(tol, 4 * c.w[k] * c.batches[k].se)
     while sum(s -> length(s.logw), c.batches; init = 0) < max_mean * length(parts)
@@ -4047,7 +4054,7 @@ function _quadrature_checked(
         end
     end
     if _base_method(get_method(res)) isa Union{Laplace, FOCEI} &&
-            _stored_eb_modes(dm, res, [s.info for s in c.batches], kw.constants_re) !== nothing
+            _stored_eb_modes(dm, res, [s.info for s in c.batches], _res_constants_re(res, kw.constants_re)) !== nothing
         bias = -get_objective(res) - c.offset - v
         abs(bias) > 1 && @warn "get_marginal_likelihood: the objective of this $(nameof(typeof(_base_method(get_method(res))))) fit is a log-likelihood $(round(abs(bias); digits = 1)) $(bias > 0 ? "above" : "below") the marginal log-likelihood; compare models with the marginal log-likelihood, not with the objective."
     end

@@ -88,8 +88,9 @@
   fit, which estimates no spread of the random effects, it uses the plug-in values instead of
   draws with the start values of the spreads (#748).
 - `Multistart` ranks `Laplace`, `FOCEI`, `SAEM`, `MCEM` and `VEM` runs by the marginal
-  log-likelihood at their estimates, computed by importance sampling with the same random numbers for
+  log-likelihood at their estimates, computed by importance sampling with the same random seeds for
   all runs, instead of by the objective or, for `SAEM` and `MCEM`, by the Laplace approximation.
+  Models with a simplex-valued random effect keep the old ranking.
   With 4 starts, the run with the best `Laplace` or `FOCEI` objective was more than 1
   log-likelihood unit worse than the best run in 173 of 845 test rankings on six benchmark models; with
   the new ranking this happens in one. It takes 2 % of the time of the fits, and nothing when all runs
@@ -105,9 +106,10 @@
   of two models with a mixture random effect, 22 values were more than 1 log-likelihood unit too low
   before, by up to 13.5; the largest error is now 0.3. They also warn when the objective of a `Laplace`
   or `FOCEI` fit is more than 1 away from the result.
-- `fit_cv` with `unseen_re_mode = :montecarlo` computes the log-likelihood of a test individual whose
-  random-effect levels are all new by importance sampling around its mode, with a standard error of
-  about 0.05, instead of from `n_mc_samples` draws of the random-effect distribution. The mean over 100
+- `fit_cv` with `unseen_re_mode = :montecarlo` computes the log-likelihood of a test individual with
+  a new random-effect level by importance sampling around its mode, with a standard error of
+  about 0.05, instead of from `n_mc_samples` draws of the random-effect distribution. A warning
+  counts the individuals that are still scored from the draws, such as those that share a new level. The mean over 100
   such draws was too low by more than 1 per individual on 10 of 22 benchmark problems, and by 22 on one.
 - `VEM` reports `converged = false` when the quadrature rule is not accurate at the estimate;
   before, it only warned (#748). `get_notes(res).not_converged` gives the reason why a fit is not

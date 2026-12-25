@@ -28,8 +28,11 @@ struct _MarginalIS{D, T, C, L, B}
     offset::Float64         # what the objective of the fit adds to the log-likelihood
 end
 
-# Sampler with n draws (an even number) per batch at θ. The random numbers depend on seed and batch only, so two estimates
-# share them. weighted = false: every batch counts once, whatever the weights of the DataModel.
+# Whether some random effect takes values on a simplex. Not `_has_chart`, which is about the coordinates of Laplace.
+_has_simplex_re(dm::DataModel) = any(in(_SIMPLEX_RE_TYPES), values(get_re_types(get_random(get_model(dm)))))
+
+# Sampler with n draws (an even number) per batch at θ. The streams of random numbers depend on seed and batch only, so the
+# draws of two estimates move together (less for effects drawn by rejection, as gamma effects). weighted = false: every batch counts once, whatever the weights of the DataModel.
 function _marginal_is(
         dm::DataModel, θ::ComponentArray; constants_re::NamedTuple = NamedTuple(), ll_cache = nothing,
         bstars = nothing, offset = 0.0, n::Int = 128, seed::Int = 0, weighted::Bool = true
@@ -41,11 +44,12 @@ function _marginal_is(
     caches isa AbstractVector || (caches = [caches])
     _, infos, cc = _build_re_batch_infos(dm, constants_re)
     batches = Vector{_MarginalBatch{eltype(infos)}}(undef, length(infos))
-    chart = _has_chart(dm)
+    simplex = _has_simplex_re(dm)
     _greedy_foreach(length(infos), length(caches)) do k, slot
         b = Vector{Float64}(bstars[k])
-        # shortcut: simplex-valued random effects get draws from their distribution only; upgrade: propose in their chart
-        S = isempty(b) || chart ? nothing : _mis_factor(
+        # shortcut: simplex-valued random effects get draws from their distribution only, which can miss the posterior without
+        # a sign, so the ranking of Multistart and the score of fit_cv do not use them; upgrade: propose in their chart
+        S = isempty(b) || simplex ? nothing : _mis_factor(
                 empirical_bayes_covariance(dm, θu, infos[k], b; const_cache = cc, cache = caches[slot])
             )
         batches[k] = _MarginalBatch{eltype(infos)}(infos[k], b, S, hash((seed, k)), Float64[], NaN, NaN)
@@ -75,6 +79,16 @@ function _mis_factor(Σ::AbstractMatrix)
     return all(isfinite, L) ? L : nothing
 end
 
+# The code of a model can stop with any error at a far draw, for example in a table lookup. Such a draw gets weight 0.
+function _mis_try(f)
+    return try
+        f()
+    catch err
+        err isa InterruptException && rethrow()
+        -Inf
+    end
+end
+
 # n more draws of batch k. Each half has its own random numbers, which start anew with every call: a sampler with rejection
 # (gamma, beta) uses a different number of them at another estimate, and one estimate can lack the factor S.
 function _mis_draw!(c::_MarginalIS, k::Int, n::Int, cache)
@@ -97,12 +111,12 @@ function _mis_draw!(c::_MarginalIS, k::Int, n::Int, cache)
         mode = _chart_from_natural(cinfo, s.b)
         X = mode .+ s.S * rand(rngs[2], t, m)
         X[inlog, :] .= exp.(X[inlog, :])
-        append!(logp, [re_logprior(c.dm, s.info, c.θ, X[:, r]; const_cache = c.const_cache, cache = cache) for r in 1:m])
+        append!(logp, [_mis_try(() -> re_logprior(c.dm, s.info, c.θ, X[:, r]; const_cache = c.const_cache, cache = cache)) for r in 1:m])
         B = hcat(B, X)
     end
     for r in axes(B, 2)
         b = B[:, r]
-        logf = _laplace_logf_batch(c.dm, s.info, c.θ, b, c.const_cache, cache)
+        logf = _mis_try(() -> _laplace_logf_batch(c.dm, s.info, c.θ, b, c.const_cache, cache))
         logq = logp[r]
         if m > 0
             b[inlog] .= log.(b[inlog])
@@ -161,9 +175,10 @@ function _marginal_difference(a::_MarginalIS, b::_MarginalIS)
 end
 
 # Draws anew, so many that the standard error of the sum is about tol, or that of every batch in batches. The draws up to
-# here only fix these numbers and are dropped. Kept, they would make the sum too high (by up to 2 standard errors with
-# 100 similar batches), because a batch with a high value seems to need fewer draws. A batch gets at most max_draws, all
-# of them max_mean on average, so that a value does not take much longer than a fit; the standard error is larger then.
+# here only fix these numbers and are dropped. Kept, they would make the sum too high, because a batch with a high value
+# seems to need fewer draws (2 standard errors in a simulation of 100 batches, a tenth of one in a test with 100 persons).
+# A batch gets at most max_draws, all of them max_mean on average, so that a value does not take much longer than a fit;
+# the standard error is larger then.
 function _marginal_refine!(c::_MarginalIS, tol; max_draws::Int = 32_000, max_mean::Int = 4000, batches = nothing)
     ks = [k for k in (batches === nothing ? eachindex(c.batches) : batches) if !isempty(c.batches[k].logw)]
     limit = batches === nothing ? tol / sqrt(length(c.batches)) : tol

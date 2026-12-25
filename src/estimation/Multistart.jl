@@ -71,8 +71,9 @@ and VEM runs are ranked by the marginal log-likelihood at each run's estimate mi
 `extra_objective` (SAEMMAP and MCEMMAP: plus the log-prior), highest first. Their own objective is
 not enough: the final complete-data Q of SAEM and MCEM is not comparable across estimates, and of
 many Laplace or FOCEI runs the one with the lowest objective is often one whose approximation error
-is large. The value is computed by importance sampling with the same random numbers for all runs, with
-more draws only where runs are close. Runs that end at the same estimate share it, and it is not computed
+is large. The value is computed by importance sampling with the same random seeds for all runs, with
+more draws only where runs are close. Models with a simplex-valued random effect (`MvLogitNormal`,
+`Dirichlet`) keep the ranking by the approximate value. Runs that end at the same estimate share it, and it is not computed
 when all of them do. A warning says when the approximate value (for SAEM, MCEM and VEM the Laplace
 approximation) prefers a run that is more than 1 worse, and when the objective of the returned Laplace or FOCEI run
 is more than 1 away from its marginal log-likelihood. `get_objective` still returns the objective of the method. A run
@@ -1075,8 +1076,9 @@ function fit_model(ms::Multistart, dm::DataModel, method::FittingMethod, args...
     end
     all(!isfinite, scores_ok) && !by_laplace &&
         @warn "Multistart: no start reached a finite objective; the returned best run is not an estimate."
-    # the sampler of the marginal likelihood treats the levels of a random effect as independent
-    if _multistart_rank_by_marginal(method) && _re_corr(dm) === nothing && count(isfinite, scores_ok) > 1
+    # not with known correlations (the sampler treats the levels of a random effect as independent), and not with a
+    # simplex-valued random effect: its draws can miss the posterior without a sign (`_marginal_is`)
+    if _multistart_rank_by_marginal(method) && _re_corr(dm) === nothing && !_has_simplex_re(dm) && count(isfinite, scores_ok) > 1
         ranked = _multistart_marginal_scores(dm, results_ok, scores_ok, ms.serialization)
         if ranked !== nothing
             own_best = findmin(scores_ok)[2]

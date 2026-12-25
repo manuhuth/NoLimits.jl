@@ -676,15 +676,15 @@ function _cv_evaluate_ebe(
     return _cv_collect_obs(dm_test, θu, η_test, ll_cache_test, loss, score_rows)
 end
 
-# Marginal log-likelihood of the test persons in `new`, whose random-effect levels are all new, by importance sampling
+# Marginal log-likelihood of the test persons in `new`, given the values of the levels in `pins`, by importance sampling
 # (`_marginal_is`, standard error about 0.05 per person). Draws from the random-effect distribution alone miss the
 # narrow posterior of a person with many observations: 100 of them were up to 22 log units too low.
 # shortcut: a person that shares a new level with another one keeps the draws of `_cv_evaluate_mc`
-function _cv_new_person_lls(dm_test, θu, fixed_maps, new, ll_cache_test)
+function _cv_new_person_lls(dm_test, θu, pins, new, ll_cache_test)
     out = Dict{Int, Float64}()
     isempty(new) && return out
     dm = _sampling_dm(dm_test)
-    constants_re = _normalize_constants_re(dm, fixed_maps; strict = false)
+    constants_re = _normalize_constants_re(dm, pins; strict = false)
     _, infos, _ = _build_re_batch_infos(dm, constants_re)
     ks = [k for (k, info) in enumerate(infos) if length(get_inds(info)) == 1 && first(get_inds(info)) in new]
     isempty(ks) && return out
@@ -797,13 +797,28 @@ function _cv_evaluate_mc(
         end
     end
 
-    # A test person without any trained level is scored by its marginal log-likelihood.
+    # A test person with a new level is scored by its marginal log-likelihood, given its fixed levels and the training
+    # modes of its trained ones. Draws of a trained level, partly scored persons and simplex-valued effects keep the draws.
     obs_rows_test = get_obs_rows(get_row_groups(dm_test))
-    levels(j, re) = _cv_levels(get_re_groups(get_individuals(dm_test)[j]), re)
-    trained(j) = any(re -> any(lvl -> haskey(level_train, (re, lvl)), levels(j, re)), re_names)
+    pins = NamedTuple(re => Dict{Any, Any}() for re in re_names)
+    fresh, drawn = falses(n_test), fill(_has_simplex_re(dm_test), n_test)
+    for j in 1:n_test, re in re_names, lvl in _cv_levels(get_re_groups(get_individuals(dm_test)[j]), re)
+        t = get(level_train, (re, lvl), nothing)
+        if haskey(fixed_maps, re) && haskey(getfield(fixed_maps, re), lvl)
+            getfield(pins, re)[lvl] = getfield(fixed_maps, re)[lvl]
+        elseif t === nothing
+            fresh[j] = unseen_re_mode == :montecarlo
+        else
+            v = _cv_float(_cv_level_value(η_train_vec[t[1]], re, t[3], t[2]))
+            all(isfinite, v) ? (getfield(pins, re)[lvl] = v) : (drawn[j] = true)
+            seen_re_mode == :conditional && (drawn[j] = true)
+        end
+    end
     all_scored(j) = score_rows === nothing || all(score_rows[obs_rows_test[j]])
-    new = unseen_re_mode == :montecarlo ? filter(j -> !trained(j) && all_scored(j), 1:n_test) : Int[]
-    new_lls = _cv_new_person_lls(dm_test, θu, fixed_maps, new, ll_cache_test)
+    new = filter(j -> fresh[j] && !drawn[j] && all_scored(j), 1:n_test)
+    new_lls = _cv_new_person_lls(dm_test, θu, pins, new, ll_cache_test)
+    n_drawn = count(fresh) - length(new_lls)
+    n_drawn == 0 || @warn "fit_cv: the new random-effect levels of $(n_drawn) of $(n_test) test individuals are integrated with the $(n_mc_samples) draws only (individuals that share a new level, partly scored individuals, simplex-valued random effects, or trained levels with seen_re_mode = :conditional). With few draws their scores are too low on average; compare them with those of a larger n_mc_samples."
 
     # Aggregate across samples: logsumexp for loglikelihood, mean for predicted_mean/loss
     result_dfs = DataFrame[]
@@ -1087,11 +1102,13 @@ performance on the held-out test set. All `kwargs` are forwarded to
   `predict(re_mode = :population)`; `:montecarlo`
   integrates over the RE prior `p(b|θ̂)`.
 - `n_mc_samples`: number of MC draws when either mode is `:conditional` or
-  `:montecarlo`. The score of a test person whose random-effect levels are all new is not
-  taken from these draws but from importance sampling around the mode of the person, with a
-  standard error of about 0.05. A person who shares a new level with another test person is still
-  scored from the draws. With few draws this score is too low on average, because it is the
-  logarithm of a mean over the draws; compare it with that of a larger `n_mc_samples`.
+  `:montecarlo`. The score of a test person with a new random-effect level is not taken from
+  these draws but from importance sampling around the mode of the person, with its trained levels
+  at their training modes and a standard error of about 0.05. The draws are still used, with a warning, for
+  persons who share a new level, for partly scored persons, for simplex-valued random effects, and for
+  persons with a trained level when `seen_re_mode = :conditional`. With few draws such a score is
+  too low on average, because it is the logarithm of a mean over the draws; compare it with that
+  of a larger `n_mc_samples`.
 - `store_results`: if `true`, each [`CVFoldResult`](@ref) stores the full
   `FitResult` from that fold.
 - `loss`: optional `(dist, y) -> scalar` function. When provided, a `:loss`

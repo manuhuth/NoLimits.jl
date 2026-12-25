@@ -470,6 +470,23 @@ end
     expected = [θ.a + ebe[only(df.SITE[(df.ID .== os.individual[r]) .& (df.t .== os.time[r])])] for r in 1:nrow(os)]
     @test nrow(os) == length(test_rows)
     @test os.predicted_mean ≈ expected atol = 1.0e-6
+
+    # With :montecarlo a new person at trained sites is scored by the integral over the person effect alone,
+    # not by the mean over the draws.
+    mc = fit_cv(
+        CVSpec(dm, [train_rows], [test_rows], :id, 1), NoLimits.Laplace(); unseen_re_mode = :montecarlo, n_mc_samples = 2
+    )
+    exact = sum((4, 7)) do i
+        r = findall(==(i), df.ID)
+        logpdf(MvNormal([θ.a + ebe[s] for s in df.SITE[r]], θ.σ^2 * I(length(r)) + ones(length(r), length(r))), df.y[r])
+    end
+    @test sum(mc.obs_scores.loglikelihood) ≈ exact atol = 0.3      # 4 standard errors
+    # A new site that both persons share is integrated with the draws, and a warning says so.
+    df.SITE[(df.SITE .== "C") .& in((4, 7)).(df.ID)] .= "D"
+    dm_d = DataModel(fx_mg_model(), df; primary_id = :ID, time_col = :t)
+    @test_logs (:warn, r"2 of 2 test individuals are integrated with the 2 draws only") match_mode = :any fit_cv(
+        CVSpec(dm_d, [train_rows], [test_rows], :id, 1), NoLimits.Laplace(); unseen_re_mode = :montecarlo, n_mc_samples = 2
+    )
 end
 
 # An individual whose ODE solve fails scores -Inf instead of leaving the fold.
@@ -686,14 +703,17 @@ end
     # Unrestricted, about 2 % of these draws were <= 0.
     s = sample_random_effects(dm, res; n_samples = 500, rng = Xoshiro(1))
     @test all(>(0), s.κ[!, end])
+    # Log-normal effects are drawn around their mode too. The model is Gaussian in log(κ).
+    c = NoLimits._marginal_is(dm, res)
+    @test all(b -> b.S !== nothing, c.batches)
+    θ = NoLimits.get_params(res; scale = :untransformed)
+    exact = sum(1:10) do i
+        logpdf(MvNormal(θ.μ .+ 0.2 .* (0:2), θ.σ^2 * I(3) + θ.ω^2 * ones(3, 3)), df.y[df.ID .== i])
+    end
+    @test abs(NoLimits._marginal_value(c) - exact) < 4 * NoLimits._marginal_se(c)
     spec = cross_validate(dm, 3; kind = :observation, rng = Xoshiro(1))
     cv = fit_cv(spec, NoLimits.Laplace(); seen_re_mode = :conditional, n_mc_samples = 300, rng = Xoshiro(5))
     @test isfinite(sum(get_obs_scores(cv)[!, :loglikelihood]))
-    # The sampler of the marginal likelihood proposes log-normal effects in log b, where this model is Gaussian.
-    c = NoLimits._marginal_is(dm, res)
-    @test all(s -> s.S !== nothing, c.batches)
-    exact = NoLimits.laplace_marginal(dm, NoLimits.get_params(res; scale = :untransformed))
-    @test abs(NoLimits._marginal_value(c) - exact) < 4 * NoLimits._marginal_se(c)
 end
 
 @testset "fit_cv reports training fits that did not converge" begin

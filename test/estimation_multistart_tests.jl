@@ -247,7 +247,7 @@ end
         fx_re_dm(),
         NoLimits.MCEM(;
             sampler = MH(), turing_kwargs = (n_samples = 2, n_adapt = 2, progress = false),
-            maxiters = 2
+            maxiters = 2, laplace_finish = false      # with it all runs end at the same estimate
         )
     )
     @test !isempty(NoLimits.get_random_effects(res_mcem))
@@ -255,7 +255,7 @@ end
         louis_draws = 50,
         sampler = MH(), turing_kwargs = (n_samples = 2, n_adapt = 2, progress = false),
         q_store_max = 2,
-        maxiters = 2
+        maxiters = 2, laplace_finish = false
     )
     res_saem = fit_model(ms, fx_re_dm(), saem_m)
     @test !isempty(NoLimits.get_random_effects(res_saem))
@@ -267,6 +267,7 @@ end
         lls = [first(NoLimits._multistart_laplace_ll(fx_re_dm(), run)) for run in runs]
         @test all(isfinite, lls)
         @test maximum(abs, r.scores_ok .+ lls) < 1      # sampled; the Laplace value is exact here
+        r === res_vem || @test r.scores_ok != -lls      # both VEM runs end at the same estimate: nothing is sampled
         @test r.scores_ok != -NoLimits.get_objective.(runs)
         @test NoLimits.get_multistart_best_index(r) == argmin(r.scores_ok)
         # exact for this linear Gaussian model: the Laplace marginal at the run's estimate
@@ -918,8 +919,8 @@ end
         r = fit_model(ms((; a = Normal(0.5, 0.2))), dm_b, method)
         runs = NoLimits.get_multistart_results(r)
         @test any(x -> minimum(NoLimits.get_random_effects(dm_b, x).η[:, 2]) < 1.0e-6, runs)
-        @test [first(NoLimits._multistart_laplace_ll(dm_b, x)) for x in runs] ≈ ref_b.(nat.(runs)) rtol = 1.0e-6
-        @test maximum(abs, r.scores_ok .+ ref_b.(nat.(runs))) < 1
+        # the Laplace value, not a sampled one: the draws of a simplex-valued effect can miss the posterior
+        @test -r.scores_ok ≈ ref_b.(nat.(runs)) rtol = 1.0e-6
     end
 
     # A Laplace RE has no support edge but a kink at its location, so it takes the batch
@@ -1084,13 +1085,15 @@ end
     d4, sd4 = NoLimits._marginal_difference(c2, c)
     @test sd4 < 0.8 * sd
     @test abs(d4 - (exact(θ2) - exact(θ))) < 4 * sd4
+    kept = c.batches[1].logw[1:8]
     NoLimits._marginal_refine!(c, 0.02)
+    @test c.batches[1].logw[1:8] != kept      # drawn anew
     @test NoLimits._marginal_se(c) < 0.03
     @test abs(NoLimits._marginal_value(c) - exact(θ)) < 0.08
     # a limit on the draws, whatever the tolerance
     NoLimits._marginal_refine!(c2, 1.0e-4; max_mean = 500)
     @test sum(s -> length(s.logw), c2.batches) <= 502 * length(c2.batches)
-    # The refined value has no bias. With the draws that fix the number of draws kept, the mean error is about 0.1.
+    # The refined value has no bias. The draws that fix the number of draws would give one if they were kept.
     dfl = DataFrame(ID = repeat(1:100, inner = 2), t = repeat([0.0, 1.0], 100), y = repeat([1.0, 1.4, 0.6, 1.1], 50))
     dml = DataModel(fx_re_model(), dfl; primary_id = :ID, time_col = :t)
     θl = NoLimits.get_params(dml; scale = :untransformed)
@@ -1109,9 +1112,16 @@ end
         dm, rd, exact(θ) - 1, NoLimits._marginal_batches(c) .- 1, kw
     )
     @test abs(ll - exact(θ)) < 0.2       # 4 standard errors
+    # a check that fails does not stop the function
+    bad = merge(kw, (; constants_re = (; none = (; a = 1.0))))
+    ll = @test_logs (:warn, r"could not be checked") match_mode = :any NoLimits._quadrature_checked(dm, rd, -5.0, NoLimits._marginal_batches(c), bad)
+    @test ll == -5
 
     # Two modes per individual: the marginal is a sum of two normal densities.
     model = @Model begin
+        @helpers begin
+            lookup(x) = abs(x) < 30 ? x : [x][2]      # stops with a BoundsError at a far draw
+        end
         @covariates begin
             t = Covariate()
         end
@@ -1124,12 +1134,12 @@ end
             η = RandomEffect(MixtureModel([Normal(-m, ω), Normal(m, ω)], [0.5, 0.5]); column = :ID)
         end
         @formulas begin
-            y ~ Normal(η, σ)
+            y ~ Normal(lookup(η), σ)
         end
     end
     df = DataFrame(ID = repeat(1:4, inner = 2), t = repeat(0.0:1.0, 4), y = [0.5, -0.4, 1.0, 0.2, -0.3, 0.1, 2.0, 1.5])
     dmm = DataModel(model, df; primary_id = :ID, time_col = :t)
-    function exact_mix(θ)
+    function exact_mix(θ, df = df)
         S = θ.σ^2 * [1.0 0.0; 0.0 1.0] .+ θ.ω^2
         return sum(1:4) do id
             y = df.y[df.ID .== id]
@@ -1143,6 +1153,13 @@ end
     # the components of a mixture are integrated one by one, so nothing is missed
     ll = @test_logs min_level = Base.CoreLogging.Warn NoLimits.get_marginal_likelihood(dmm, r1)
     @test ll ≈ exact_mix(θm) atol = 0.05
+    # draws at which the model code stops with an error get weight 0
+    θf = copy(θm)
+    θf.ω = 15.0
+    cf = NoLimits._marginal_is(dmm, θf; bstars = fill([0.5], 4), n = 1024)
+    @test any(s -> -Inf in s.logw, cf.batches)
+    @test abs(NoLimits._marginal_value(cf) - exact_mix(θf)) < 4 * NoLimits._marginal_se(cf)
+    @test_throws InterruptException NoLimits._mis_try(() -> throw(InterruptException()))
 
     # The estimate with the better approximate value is the worse one.
     θw = copy(θm)
@@ -1163,4 +1180,16 @@ end
     @test scores[1] == Inf
     # one estimate only: nothing is evaluated
     @test NoLimits._multistart_marginal_scores(dmm, [r1, r1], [10.0, 10.0], EnsembleSerial()) === nothing
+    # fit_model ranks its runs by these values. m and -m fit equally well, so the two runs end at different estimates.
+    dfs = DataFrame(ID = df.ID, t = df.t, y = [3.5, 2.6, -3.1, -2.4, 2.8, 3.3, -2.7, -3.6])
+    res = fit_model(
+        NoLimits.Multistart(; dists = (; m = Uniform(-3, -1)), n_draws_requested = 2, n_draws_used = 2),
+        DataModel(model, dfs; primary_id = :ID, time_col = :t),
+        NoLimits.Laplace(; optim_kwargs = (maxiters = 2,)); theta_0_untransformed = (; m = 2.0)
+    )
+    runs = NoLimits.get_multistart_results(res)
+    @test res.scores_ok != NoLimits.get_objective.(runs)
+    lls = [exact_mix(NoLimits.get_params(r; scale = :untransformed), dfs) for r in runs]
+    @test maximum(abs, res.scores_ok .+ lls) < 0.6
+    @test NoLimits.get_multistart_best_index(res) == argmin(res.scores_ok)
 end
