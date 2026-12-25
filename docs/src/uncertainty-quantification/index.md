@@ -46,7 +46,7 @@ uq_wald = compute_uq(
 
 Key options:
 
-- `vcov`: `:hessian` or `:sandwich`. For a `DataModel` with `weights` or `likelihood_weights` only `:sandwich` (selected by `:auto`) is accepted, and `method = :profile` is rejected; see [Batch Weights](../data-model-construction.md#Batch-Weights) and [Conditional-Likelihood Weights](../data-model-construction.md#Conditional-Likelihood-Weights)
+- `vcov`: `:hessian`, `:sandwich`, or `:cr2` and `:cr3` for few individuals. For a `DataModel` with `weights` or `likelihood_weights` only `:sandwich` (selected by `:auto`) is accepted, and `method = :profile` is rejected; see [Batch Weights](../data-model-construction.md#Batch-Weights) and [Conditional-Likelihood Weights](../data-model-construction.md#Conditional-Likelihood-Weights)
 - `pseudo_inverse`: use pseudo-inverse if direct inversion is unstable
 - `hessian_backend`: `:auto`, `:forwarddiff`, `:ad_gradient`, or `:fd_gradient`. `:auto` uses `:forwarddiff` for `MLE`, `MAP`, `Pooled`, `PooledMap` and `GHQuadrature` fits and the exact Laplace/FOCEI Hessian (`:ad_gradient`) otherwise; see [Wald](wald.md)
 - controls of `:fd_gradient`, and of the batch scores of `GHQuadrature` with `vcov=:sandwich`: `fd_abs_step`, `fd_rel_step`, `fd_max_tries`
