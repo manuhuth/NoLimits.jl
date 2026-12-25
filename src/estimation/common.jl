@@ -7293,8 +7293,12 @@ end
 # The rule is inlined at the call: passing the state through a call costs more than the update.
 @inline function _rec_update(::Type{T}, rec, ctx, const_cov, row_prev, y_prev, row) where {T}
     h = ctx.helpers.recursion_update
-    return _rec_state(T, @inline h.f(h.helpers, rec, ctx.prede, const_cov, row_prev, y_prev, row))
+    new = @inline h.f(h.helpers, rec, ctx.prede, const_cov, row_prev, y_prev, row)
+    keys(new) === keys(rec) || _rec_check_names(rec, new)
+    return _rec_state(T, new)
 end
+@noinline _rec_check_names(rec, new) = issetequal(keys(rec), keys(new)) ||
+    error("`recursion_update` returns the state(s) $(join(keys(new), ", ")), but `recursion_start` returns $(join(keys(rec), ", ")). Both must return the same names.")
 # `__rec` marks a row that has its state (`_rec_check`).
 @inline _rec_row(row, rec) = merge(row, rec, (; __rec = nothing))
 _rec_check(h, row) = _has_recursion(h) && !haskey(row, :__rec) &&
