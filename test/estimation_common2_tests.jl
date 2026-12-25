@@ -1740,12 +1740,19 @@ end
         )
     )
 
-    # Data far from the start scale: the fit stopped on a flat ridge (F08).
+    # Data far from the start scale: the fit once stopped on a flat ridge (F08). It has to reach the
+    # exact maximum, or say that it did not.
     df_big = copy(df)
     df_big.y .*= 1.0e6
     dm_big = DataModel(model, df_big; primary_id = :ID, time_col = :t)
-    r_big = @test_logs (:warn, r"still decreases") match_mode = :any fit_model(dm_big, NL.Laplace())
-    @test NL.get_converged(r_big) === false
+    r_big = fit_model(dm_big, NL.Laplace())
+    Y = reshape(df_big.y, m, n)
+    μ, ȳ = mean(Y), vec(mean(Y; dims = 1))
+    s2 = sum(abs2, Y .- ȳ') / (n * (m - 1))
+    V = Symmetric(s2 * I(m) + fill(mean(abs2, ȳ .- μ) - s2 / m, m, m))
+    exact = -sum(logpdf(MvNormal(fill(μ, m), V), y) for y in eachcol(Y))
+    @test NL.get_converged(r_big) == isapprox(NL.get_objective(r_big), exact; atol = 1.0e-3)
+    @test NL.get_objective(r_big) ≈ exact atol = 1.0e-3
 
     # A Float32 start is promoted, so the bounded (Fminbox) path does not mix eltypes.
     θ32 = ComponentArray(a = 0.5f0, σ = 0.3f0, ω = 0.4f0)
