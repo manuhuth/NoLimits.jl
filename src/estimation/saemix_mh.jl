@@ -9,7 +9,7 @@ using Random
 # ---------------------------------------------------------------------------
 
 """
-    SaemixMH(; n_kern1=2, n_kern2=2, n_kern3=2, n_learned=0,
+    SaemixMH(; n_kern1=2, n_kern2=2, n_kern3=2, n_learned=0, level_shift=true,
                proba_mcmc=0.4, stepsize_rw=0.4, rw_init=0.5,
                cold_start_sweeps=50, target_accept=nothing, adapt_rate=nothing)
 
@@ -38,9 +38,9 @@ saemix: kernel 1 also proposes all of them at once from their priors, and the bl
 kernel 3 run across them. Kernel 2 moves one coordinate at a time. Simplex-valued random
 effects (`Dirichlet`, `MvLogitNormal`) are not part of such a vector.
 
-Random effects of two grouping levels that enter the model only as a sum (`η_site + η_id`) are also
-moved against each other: each sweep ends with one exact draw of the shift between them, which
-leaves the likelihood unchanged and needs no evaluation of it.
+Normal random effects of two grouping levels that enter the model only as a sum
+(`η_site + η_id`) are also moved against each other: each sweep ends with one exact draw of the shift between
+them, which leaves the likelihood unchanged and needs no evaluation of it.
 
 Like `AdaptiveNoLimitsMH()` and unlike Turing samplers (`MH()`, `NUTS()`), `SaemixMH` does
 **not** go through Turing.jl.  It operates directly on the flat b-vector using `_loglikelihood_individual`,
@@ -57,7 +57,10 @@ eliminating interpreter and compilation overhead.
   from a normal distribution learned from the past draws of the chain. From iteration 50 they replace
   kernel 3, unless fewer than one in five is accepted. Learning ends at iteration 306, so that the later
   draws come from fixed proposals. At most 20 random effects per vector; other models keep kernel 3.
-  The default sampler of [`SAEM`](@ref) uses 4.
+  The default sampler of [`SAEM`](@ref) uses 4. From then on the automatic number of sweeps of [`SAEM`](@ref) is one for these individuals.
+- `level_shift::Bool = true`: move the effects of two grouping levels against each other, see above. [`SAEM`](@ref) and
+  [`MCEM`](@ref) then also center the mean of such a sum on the effect of the second level after each M-step, and SAEM
+  counts the levels of a fully crossed design as independent units for its automatic chains and sweeps.
 - `proba_mcmc::Float64 = 0.4`: saemix acceptance-rate target. A lower value gives longer steps: use 0.1 when
   the likelihood jumps in a random effect, as with a random lag time before a bolus dose.
 - `stepsize_rw::Float64 = 0.4`: initial gain of saemix's multiplicative adaptation of the
@@ -99,7 +102,10 @@ struct SaemixMH
     rw_init::Float64
     cold_start_sweeps::Int
     n_learned::Int
+    level_shift::Bool
 end
+_level_shift(s::SaemixMH) = s.level_shift
+_level_shift(::Any) = false
 
 function SaemixMH(;
         n_kern1::Int = 2,
@@ -110,6 +116,7 @@ function SaemixMH(;
         rw_init::Real = 0.5,
         cold_start_sweeps::Int = 50,
         n_learned::Int = 0,
+        level_shift::Bool = true,
         target_accept = nothing,
         adapt_rate = nothing
     )
@@ -126,7 +133,7 @@ function SaemixMH(;
     rw_init > 0 || throw(ArgumentError("SaemixMH: rw_init must be > 0, got $rw_init."))
     cold_start_sweeps >= 0 ||
         throw(ArgumentError("SaemixMH: cold_start_sweeps must be >= 0, got $cold_start_sweeps."))
-    return SaemixMH(n_kern1, n_kern2, n_kern3, p_mcmc, step_rw, rw_init, cold_start_sweeps, n_learned)
+    return SaemixMH(n_kern1, n_kern2, n_kern3, p_mcmc, step_rw, rw_init, cold_start_sweeps, n_learned, level_shift)
 end
 
 # ---------------------------------------------------------------------------
@@ -214,6 +221,7 @@ mutable struct _SaemixMHState
     ll_b::Vector{Float64}
     ll_dm::UInt
     learned::Vector{_SaemixMHLearned}
+    all_learned::Bool               # the learned proposals replaced kernel 3 in the last sweep
 end
 
 # True when a sampler chain state certifies that its current sample has a finite
@@ -563,7 +571,7 @@ function _saemixmh_init_state(
         rng::AbstractRNG,
         re_names::Vector{Symbol},
         rw_init::Float64;
-        b0 = nothing, learned::Bool = false
+        b0 = nothing, learned::Bool = false, level_shift::Bool = true
     )
     nb = get_n_b(batch_info)
     n_inds = length(get_inds(batch_info))
@@ -588,8 +596,8 @@ function _saemixmh_init_state(
     return _SaemixMHState(
         b, similar(b), indiv_ll, level_plp, levels,
         domega2, [zeros(Int, size(m)) for m in domega2], Vector{Float64}(undef, max_group),
-        blocks, in_block, _saemixmh_build_shifts(dm, batch_info, levels, re_names),
-        0, 0, Float64[], Float64[], UInt(0), learned ? _saemixmh_build_learned(levels) : _SaemixMHLearned[]
+        blocks, in_block, level_shift ? _saemixmh_build_shifts(dm, batch_info, levels, re_names) : _SaemixMHShift[],
+        0, 0, Float64[], Float64[], UInt(0), learned ? _saemixmh_build_learned(levels) : _SaemixMHLearned[], false
     )
 end
 
@@ -1425,6 +1433,7 @@ function _saemixmh_sweep!(
         state, dm, info, θ_re, const_cache, cache, rng, re_names,
         sampler.n_learned, outer_iter, anneal_sds; xtab
     )
+    state.all_learned = learned
     if !learned
         _saemixmh_kern3!(
             state, dm, info, θ_re, const_cache, cache, rng, re_names,
@@ -1481,7 +1490,7 @@ function _mcem_sample_batch(
         _saemixmh_init_state(
             dm, info, θ, const_cache, cache, rng, re_names, sampler.rw_init;
             b0 = last_params isa AbstractVector{<:Real} ? last_params : nothing,
-            learned = sampler.n_learned > 0
+            learned = sampler.n_learned > 0, level_shift = sampler.level_shift
         )
     end
 

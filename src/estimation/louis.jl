@@ -653,6 +653,8 @@ const _LOUIS_MIN_ITERS = 20
 
 # Default length of the :posterior phase (E-step iterations for SAEM, draws per batch for MCEM).
 const _LOUIS_DRAWS = 500
+# E-step iterations (SAEM) or kept draws (MCEM) that are dropped when the chains go on at another estimate.
+const _LOUIS_BURN = 50
 
 # Louis state of one fit: its own likelihood cache (the fit's caches are never touched),
 # work buffers and the running averages of S and the per-batch scores.
@@ -720,8 +722,8 @@ function _louis_finish(
     return _louis_note(A, B, coords, st.n[], :ok; A_segments = st.Aseg)
 end
 
-# Every k-th column of s. Without a mark: one copy per E-step, chain and batch.
-_keep_draws!(out, s, k) = append!(out, [Vector{Float64}(s[:, j]) for j in k:k:size(s, 2)])
+# Every k-th column of s after `burn` E-steps. Without a mark: one copy per E-step, chain and batch.
+_keep_draws!(out, s, k, burn) = append!(out, [Vector{Float64}(s[:, j]) for j in ((burn + 1) * k):k:size(s, 2)])
 
 # SAEM post-fit Louis phase (as nlmixr2 covMethod = "sa"): θ frozen at θ̂, so the target is
 # fixed and each chain continues in ONE sampler call per batch of n_iter E-steps (k sweeps or
@@ -730,10 +732,8 @@ _keep_draws!(out, s, k) = append!(out, [Vector{Float64}(s[:, j]) for j in k:k:si
 @once function _saem_louis_postfit!(
         st, dm::DataModel, dm_s::DataModel, batch_infos, θu, x::Vector{Float64}, const_cache,
         sampler, tkwargs, batch_rngs, re_names, warm_start, last_chain_params,
-        nc::Int, serialization, n_iter::Int, iter::Int
+        nc::Int, serialization, n_iter::Int, iter::Int; burn::Int = 0
     )
-    k = max(1, get(tkwargs, :n_samples, 1))
-    tk = merge(tkwargs, (n_samples = n_iter * k,))
     draws = Vector{Vector{Vector{Float64}}}(undef, length(batch_infos))
     _saem_foreach_batch(dm_s, st.cache, length(batch_infos), serialization) do bi, cache
         info = batch_infos[bi]
@@ -741,11 +741,13 @@ _keep_draws!(out, s, k) = append!(out, [Vector{Float64}(s[:, j]) for j in k:k:si
         if get_n_b(info) > 0
             rng = copy(batch_rngs[bi])
             for c in 1:nc
+                k = max(1, get(_saem_sweeps(tkwargs, last_chain_params[bi][c]), :n_samples, 1))
+                tk = merge(tkwargs, (n_samples = (burn + n_iter) * k,))
                 s, _, _ = _mcem_sample_batch(
                     dm_s, info, θu, const_cache, cache, sampler, tk, rng, re_names,
                     warm_start, deepcopy(last_chain_params[bi][c]); outer_iter = iter + 1
                 )
-                _keep_draws!(out, s, k)
+                _keep_draws!(out, s, k, burn)
             end
         end
         draws[bi] = out
@@ -783,7 +785,7 @@ end
 # MCEM louis_draws: fresh draws at θ̂ from copies of the per-batch RNGs and sampler state.
 function _mcem_louis_draws(
         dm_s::DataModel, batch_infos, θu, const_cache, cache, e_step, use_mcmc::Bool,
-        batch_rngs, re_names, re_types, last_params, proposal_blocks, n_draws::Int, iter::Int
+        batch_rngs, re_names, re_types, last_params, proposal_blocks, n_draws::Int, iter::Int; burn::Int = 0
     )
     nb = length(batch_infos)
     smp = Vector{Matrix{Float64}}(undef, nb)
@@ -798,12 +800,12 @@ function _mcem_louis_draws(
             es = _mcmc_e_step(e_step)
             # one sampler call per batch: the target is fixed at θ̂
             thin = _mcem_thin_of(es)
-            tk = merge(es.turing_kwargs, (n_samples = n_draws * thin,))
+            tk = merge(es.turing_kwargs, (n_samples = (burn + n_draws) * thin,))
             s, _, _ = _mcem_sample_batch(
                 dm_s, info, θu, const_cache, cache, es.sampler, tk, rng, re_names,
                 es.warm_start, deepcopy(last_params[bi]); outer_iter = iter
             )
-            smp[bi] = _mcem_thin(s, thin)
+            smp[bi] = _mcem_thin(s[:, (burn * thin + 1):end], thin)
         else
             s, lw, _ = _is_sample_batch(
                 dm_s, info, θu, const_cache, cache, rng, re_names, re_types, e_step,
@@ -830,14 +832,14 @@ _LouisDeferred(state) = _LouisDeferred(state, nothing, ReentrantLock())
 _louis_deferred_draws!(m::_SAEMLike, st, s, dm, batch_infos, const_cache, θu, x) = _saem_louis_postfit!(
     st, dm, _sampling_dm(dm), batch_infos, θu, x, const_cache, m.saem.sampler, s.tkwargs,
     s.batch_rngs, get_re_names(get_random(get_model(dm))), true, s.chains, s.nc, s.serialization,
-    m.saem.louis_draws, s.iter
+    m.saem.louis_draws, s.iter; s.burn
 )
 
 function _louis_deferred_draws!(m::_MCEMLike, st, s, dm, batch_infos, const_cache, θu, x)
     smp, ws = _mcem_louis_draws(
         _sampling_dm(dm), batch_infos, θu, const_cache, st.cache isa Vector ? st.cache[1] : st.cache,
         m.e_step, s.use_mcmc, s.batch_rngs, get_re_names(get_random(get_model(dm))), s.re_types,
-        s.chains, s.proposal_blocks, m.louis_draws, s.iter
+        s.chains, s.proposal_blocks, m.louis_draws, s.iter; s.burn
     )
     return _louis_average!(
         st, dm, batch_infos, x, bi -> eachcol(smp[bi]), bi -> ws === nothing ? nothing : ws[bi], s.serialization

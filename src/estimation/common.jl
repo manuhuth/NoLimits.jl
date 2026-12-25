@@ -839,7 +839,10 @@ end
 # half-mean difference (from the within-half variance): pure sampling noise passes,
 # a genuine trend does not. atol == rtol == 0 disables the test entirely.
 # Returns (pass, drift, scale) with drift = ‖m₂ − m₁‖∞ and scale = max(1, ‖m₁‖∞).
+# A coordinate that is infinite in the whole window (a mean clamped to 0 on the log scale) sits at its limit and is left out.
 function _half_window_test(win::Vector{<:AbstractVector}, atol::Real, rtol::Real)
+    keep = findall(j -> isfinite(win[1][j]) || !all(v -> v[j] == win[1][j], win), eachindex(win[1]))
+    length(keep) < length(win[1]) && return _half_window_test([v[keep] for v in win], atol, rtol)
     half = length(win) ÷ 2
     m1 = sum(@view win[1:half]) / half
     m2 = sum(@view win[(end - half + 1):end]) / half

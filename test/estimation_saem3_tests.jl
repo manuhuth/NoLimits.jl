@@ -180,8 +180,7 @@ const _SAEM_SEP_DM_MISSING = DataModel(
         rh = fit_model(
             dmf,
             NoLimits.SAEM(;
-                maxiters = 40, progress = false, louis = false, sa_schedule = :custom, sa_schedule_fn = (_, _) -> γ,
-                laplace_finish = false
+                maxiters = 40, progress = false, louis = false, sa_schedule = :custom, sa_schedule_fn = (_, _) -> γ
             );
             constants = (; Ω = [1.0e-4 0.0; 0.0 1.0e-5]), rng = Random.Xoshiro(1)
         )

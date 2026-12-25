@@ -279,7 +279,7 @@ end
             turing_kwargs = (n_samples = 2, n_adapt = 2, progress = false),
             maxiters = 30, convergence_window = 4, consecutive_params = 2,
             sa_schedule = :custom, sa_schedule_fn = (i, _) -> i <= 3 ? 1.0 : 0.0,
-            progress = false, laplace_finish = false
+            progress = false
         );
         rng = MersenneTwister(7)
     )
@@ -307,7 +307,7 @@ end
         turing_kwargs = (n_samples = 2, n_adapt = 2, progress = false),
         maxiters = m, sa_schedule = :custom,
         sa_schedule_fn = (i, _) -> (cur[] = i; γs[i]),
-        progress = false, laplace_finish = false
+        progress = false
     )
     θ0_t = NoLimits.get_θ0_transformed(dm.model.fixed.fixed)
 

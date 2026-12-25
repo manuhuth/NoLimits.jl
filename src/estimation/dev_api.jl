@@ -2376,7 +2376,7 @@ function em_centering_pairs(
         dm, free; lognormal = true, penalty = _as_namedtuple(penalty), extra_objective = extra_objective,
         lb = _em_named_bounds(method.lb, θt, free, label), ub = _em_named_bounds(method.ub, θt, free, label),
         constants_re = _normalize_constants_re(dm, _as_namedtuple(constants_re)),
-        skip_res = _cs_mixed_weight_res(dm)
+        skip_res = _cs_mixed_weight_res(dm), sums = _em_nested_sums(method)
     )
 end
 
