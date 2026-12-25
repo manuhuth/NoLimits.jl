@@ -359,6 +359,70 @@ function _wald_support_boundary!(Vn::Matrix{Float64}, se_t, active_kinds, active
     return out
 end
 
+# The reported covariance without the directions that have no curvature (standard error above 1e4 in log-type units).
+# It cannot be read off the covariance itself: 1e15 along such a direction leaves no digits for the others.
+function _wald_determined_vcov(H::AbstractMatrix, G, unit_free)
+    d, _ = _corr_scale(H)
+    d[unit_free] .= max.(d[unit_free], 1.0)   # as in `_wald_bread_split`
+    E = eigen(Symmetric(H ./ (d .* d')))
+    ok = E.values .> 1.0e-8 * maximum(E.values)
+    W = E.vectors[:, ok] ./ d
+    W = W * Diagonal(inv.(E.values[ok])) * W'
+    G === nothing && return W
+    A = W * G
+    return A * A'
+end
+
+# Covariance entries that the data do not determine, or whose variance sits at zero: the delta-method standard
+# error, relative to sqrt(Ω_ii Ω_jj), exceeds 10, the limit of `_wald_support_boundary!`, for one of the matrices `Vs`
+# (the reported covariance and the inverse Hessian: the sandwich can hide a direction without information); with a
+# variance also every covariance of its effect. The draws of such a block overflow (and are dropped) or underflow to
+# zero, so their spread read as a standard error of exactly 0, or of 1e138 for a determined entry. NaN for the block, except
+# the variances and covariances of its determined entries: delta method with `Vdet`.
+function _wald_undetermined_cov!(Vn::Matrix{Float64}, ints_n, fe, free_names, active_idx, active_names, est_t, est_n, Vs, Vdet, to_natural)
+    spec_map = _spec_map(fe)
+    θt = get_θ0_transformed(fe)
+    out = Symbol[]
+    pos = 0
+    for name in free_names
+        spec = spec_map[name]
+        len = length(getproperty(θt, name))
+        k = findall(in((pos + 1):(pos + len)), active_idx)
+        pos += len
+        length(k) == len || continue
+        ij = if spec.kind === :cholesky
+            [(r, c) for c in 1:spec.size[1] for r in c:spec.size[1]]
+        elseif spec.kind === :expm || (spec.kind === :lie && spec.lie === nothing)
+            [(r, c) for c in 1:spec.size[1] for r in 1:c]
+        else
+            continue
+        end
+        J = Matrix{Float64}(undef, len, length(est_t))
+        for j in eachindex(est_t)
+            h = 1.0e-4 .* (eachindex(est_t) .== j)
+            J[:, j] = (to_natural(est_t .+ h)[k] .- to_natural(est_t .- h)[k]) ./ 2.0e-4
+        end
+        se = zeros(len)
+        for V in Vs
+            V === nothing || (se = max.(se, sqrt.(max.(vec(sum((J * V) .* J; dims = 2)), 0.0))))
+        end
+        sd = Dict(r => sqrt(est_n[k[m]]) for (m, (r, c)) in enumerate(ij) if r == c)
+        hit = [!(se[m] <= 10 * sd[r] * sd[c]) for (m, (r, c)) in enumerate(ij)]
+        any(hit) || continue
+        lost = [r for (m, (r, c)) in enumerate(ij) if r == c && hit[m]]
+        gone = [hit[m] || r in lost || c in lost for (m, (r, c)) in enumerate(ij)]
+        append!(out, active_names[k[gone]])
+        Vn[k, :] .= NaN
+        Vn[:, k] .= NaN
+        Vdet === nothing || (Vn[k[.!gone], k[.!gone]] .= J[.!gone, :] * Vdet * J[.!gone, :]')
+        ints_n.lower[k] .= NaN
+        ints_n.upper[k] .= NaN
+    end
+    isempty(out) ||
+        @warn "Wald UQ: the data do not determine the covariance entries $(join(out, ", ")), or their variance is at zero (standard error above 10 times the size of the entry). Their natural-scale variances and all natural-scale intervals of this covariance matrix are set to NaN; fix the entries via constants, remove the random effect, or use method = :profile." parameters = out
+    return out
+end
+
 # Coordinates on a finite bound of their domain (#461). The Hessian there is that of the
 # unconstrained objective, so the Wald interval ignores the bound and is not valid.
 function _wald_at_bound(
@@ -452,7 +516,7 @@ function _finalize_wald_uqresult(
         active_names, active_kinds, θu_from_active, Vt_raw, backend_used, vcov,
         pseudo_inverse, n_draws, level, rng, method_sym, extra_diag, weighted::Bool = false;
         method = nothing, fit_constants = NamedTuple(), fit_bounds = nothing,
-        affected::Vector{Int} = Int[], neg = nothing, bread = nothing
+        affected::Vector{Int} = Int[], neg = nothing, bread = nothing, Vdet = nothing
     )
     Vt, vcov_diag = _project_psd_covariance(
         Vt_raw; fallbacks = _wald_fallback_methods(method_sym, weighted)
@@ -532,6 +596,7 @@ function _finalize_wald_uqresult(
     se_check = bread === nothing ? se_t :
         [j in affected ? 0.0 : max(se_t[j], sqrt(max(bread[j, j], 0.0))) for j in eachindex(se_t)]
     at_boundary = _wald_support_boundary!(Vn_use, se_check, active_kinds, active_names)
+    undetermined = _wald_undetermined_cov!(Vn_use, intervals_n_use, fe, free_names, active_idx, active_names, est_t, est_n, (Vt, bread), Vdet, to_natural)
     at_bound = _wald_at_bound(fe, method, free_names, active_idx, active_names, est_t, se_bound, fit_constants, fit_bounds)
     # Fewer than two usable draws leaves the sampled moments undefined. The closed forms
     # above still fill the :identity and :log coordinates exactly; the rest would read as
@@ -576,6 +641,7 @@ function _finalize_wald_uqresult(
             n_active_parameters = length(active_idx),
             coordinate_transforms = active_kinds,
             at_support_boundary = at_boundary,
+            undetermined_covariance = undetermined,
             at_bound = at_bound,
             indefinite_parameters = active_names[affected],
         ),
@@ -785,6 +851,7 @@ function _compute_uq_wald_no_re(
 
     meat_diag = NamedTuple()
     Vt_raw = if vcov == :hessian
+        Vdet = _wald_determined_vcov(H_active, nothing, unit_free)
         copy(bread)
     elseif vcov == :sandwich
         ll_cache_local = ll_cache isa Vector ? ll_cache[1] : ll_cache
@@ -817,6 +884,7 @@ function _compute_uq_wald_no_re(
         B = G * G'
         meat_diag = _wald_meat_diag(B, H_active, length(get_individuals(dm)), _has_likelihood_weights(dm))
         affected = _wald_affected(bread, neg, B)
+        Vdet = _wald_determined_vcov(H_active, G, unit_free)
         _wald_sandwich(bread, G, H_active, unit_free)
     else
         error("Unsupported vcov=$(vcov). Use :hessian or :sandwich.")
@@ -828,7 +896,7 @@ function _compute_uq_wald_no_re(
         pseudo_inverse, n_draws, level, rng, _method_symbol(method), meat_diag,
         _has_likelihood_weights(dm); method = method,
         fit_constants = _fit_kw(res, :constants, NamedTuple()),
-        fit_bounds = _fit_kw(res, :fit_bounds, nothing), affected = affected, bread = _mean_weight(dm) .* bread, neg = neg
+        fit_bounds = _fit_kw(res, :fit_bounds, nothing), affected = affected, bread = _mean_weight(dm) .* bread, neg = neg, Vdet = Vdet
     )
 end
 
@@ -1130,6 +1198,7 @@ function _compute_uq_wald_re(
 
     meat_diag = NamedTuple()
     Vt_raw = if vcov == :hessian
+        Vdet = _wald_determined_vcov(H_active, nothing, unit_free)
         copy(bread)
     elseif vcov == :sandwich
         G = zeros(Float64, length(active_idx), length(batch_infos))
@@ -1192,6 +1261,7 @@ function _compute_uq_wald_re(
         B = G * G'
         meat_diag = _wald_meat_diag(B, H_active, length(batch_infos), _has_likelihood_weights(dm))
         affected = _wald_affected(bread, neg, B)
+        Vdet = _wald_determined_vcov(H_active, G, unit_free)
         _wald_sandwich(bread, G, H_active, unit_free)
     else
         error("Unsupported vcov=$(vcov). Use :hessian or :sandwich.")
@@ -1204,6 +1274,6 @@ function _compute_uq_wald_re(
         merge((; approximation_method = _method_symbol(approx_method), at_kink = at_kink), meat_diag),
         _has_likelihood_weights(dm); method = source_method,
         fit_constants = _fit_kw(res, :constants, NamedTuple()),
-        fit_bounds = _fit_kw(res, :fit_bounds, nothing), affected = affected, bread = _marginal_weight(dm) .* bread, neg = neg
+        fit_bounds = _fit_kw(res, :fit_bounds, nothing), affected = affected, bread = _marginal_weight(dm) .* bread, neg = neg, Vdet = Vdet
     )
 end
