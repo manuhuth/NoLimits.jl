@@ -756,7 +756,35 @@ end
     @test_throws "SS = 2.0" build(table(dose(0.0; ss = 2), obs(0.0)); cols...)
     @test_throws "Column SS must contain numeric values" build(DataFrames.transform(ss, :SS => ByRow(string) => :SS); cols...)
     @test_throws "needs II > 0" build(table(dose(0.0; ss = 1, ii = 0.0), obs(0.0)); cols...)
-    @test_throws "first event row" build(table(dose(0.0), dose(2.0; ss = 1), obs(2.0)); cols...)
+
+    # SS = 1 on later rows. Each one starts anew: the dose that is still running or was given just
+    # before and the pending ADDL doses at 6.0, 8.0, ... have no effect after it.
+    grad(dm) = ForwardDiff.gradient(v -> NoLimits.loglikelihood(dm, ComponentArray(v, getaxes(θ)), ComponentArray()), collect(θ))
+    hess(dm) = ForwardDiff.hessian(v -> NoLimits.loglikelihood(dm, ComponentArray(v, getaxes(θ)), ComponentArray()), collect(θ))
+    for rate in (0.0, 4.0)
+        later = build(
+            table(
+                dose(0.0; addl = 9), obs(4.0), dose(5.95), dose(6.0), dose(6.0; ss = 1), obs(6.0),
+                dose(12.0; ss = 1, addl = 1), obs(14.0)
+            ); rate, cols...
+        )
+        parts = (
+            build(table(dose(0.0), dose(2.0), dose(4.0), obs(4.0)); rate),
+            build(table((dose(2.0 * k) for k in 0:99)..., obs(198.0)); rate),
+        )
+        for f in (ll, grad, hess)
+            @test f(later) ≈ f(parts[1]) .+ 2 .* f(parts[2]) rtol = 1.0e-5
+        end
+        means(dm) = filter(!ismissing, simulate_data(dm; noise = false).y)
+        @test means(later) ≈ [means(parts[1]); means(parts[2]); means(parts[2])] rtol = 1.0e-6
+        curve = NoLimits._solve_dense_individual(later, NoLimits.get_individuals(later)[1], θ, ComponentArray())[1]
+        @test curve(7.0)[1] ≈ means(parts[2])[2] rtol = 1.0e-5
+    end
+    @test_throws "two doses with SS = 1" build(table(dose(0.0; ss = 1), dose(0.0; ss = 1), obs(0.0)); cols...)
+    # 3 * 0.7 < 2.1: the further dose comes at the time of the row, which reads the state before it
+    trough = (t = [2.1], EVID = 0, AMT = 0.0, II = 0.0, ADDL = 0, SS = 0, y = [2.0])
+    @test ll(build(table(dose(0.0; addl = 3, ii = 0.7), trough); cols...)) ==
+        ll(build(table(dose(0.0), dose(0.7), dose(1.4), trough, dose(2.1))))
     @test_throws "longer than II" build(ss; rate = 0.5, cols...)
 
     # no steady state: the sum `auc` acts back once it is large
@@ -779,8 +807,21 @@ end
             y ~ Normal(x1(t), 1.0)
         end
     end
-    dm = DataModel(feedback, insertcols(ss, :ID => 1, :CMT => 1, :RATE => 0.0); primary_id = :ID, time_col = :t, evid_col = :EVID, cols...)
-    @test ll(dm) == -Inf
+    events(df) = insertcols(df, :ID => 1, :CMT => 1, :RATE => 0.0)
+    for df in (ss, table(dose(0.0), dose(2.0; ss = 1), obs(2.0)))
+        dm = DataModel(feedback, events(df); primary_id = :ID, time_col = :t, evid_col = :EVID, cols...)
+        @test ll(dm) == -Inf
+    end
+
+    # a sum that no equation reads keeps its value at a steady-state dose
+    area = @Model feedback begin
+        @DifferentialEquation begin
+            D(x1) ~ -k * x1
+        end
+    end
+    dm = DataModel(area, events(table(dose(0.0), dose(4.0; ss = 1), obs(4.0))); primary_id = :ID, time_col = :t, evid_col = :EVID, cols...)
+    acc = NoLimits._simulate_sol_accessors(dm, 1, ComponentArray(k = 0.3), ComponentArray())
+    @test acc.auc(5.0) ≈ 2 * (1 - exp(-1.2)) / 0.3 + 2 / (1 - exp(-0.6)) * (1 - exp(-0.3)) / 0.3 rtol = 1.0e-3
 end
 
 @testset "Switching times in the equations have derivatives" begin
@@ -818,6 +859,49 @@ end
     @test f(v0) ≈ exact(v0) rtol = 1.0e-7
     @test ForwardDiff.gradient(f, v0) ≈ ForwardDiff.gradient(exact, v0) rtol = 1.0e-6
     @test ForwardDiff.hessian(f, v0) ≈ ForwardDiff.hessian(exact, v0) rtol = 1.0e-5
+end
+
+@testset "simulation, several reads per row and powers of a negative state follow the likelihood" begin
+    model = @Model begin
+        @fixedEffects begin
+            T1 = RealNumber(10.3)
+            p = RealNumber(-1.0)
+            σ = RealNumber(0.1; scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+            nodes = Covariate()
+        end
+        @preDifferentialEquation begin
+            T2 = T1 + 0.05
+        end
+        @DifferentialEquation begin
+            D(x) ~ ifelse(T1 < t < T2, 200.0, 0.0) - 0.1 * x
+            D(z) ~ -0.1 * z^p
+        end
+        @initialDE begin
+            x = 0.0
+            z = -2.0
+        end
+        @formulas begin
+            y ~ Normal(sum(x(nodes)) / 2 + z(t), σ)
+        end
+    end
+    # an input of 10 between 10.3 and 10.35, and z^2 = 4 - 0.2 t
+    x(t) = t < 10.3 ? 0.0 : 2000 * (1 - exp(-0.005)) * exp(-0.1 * (t - 10.35))
+    ts = [1.0, 4.0, 8.0, 12.0, 16.0]
+    nodes = [[t - 0.5, t] for t in ts]
+    y = [sum(x, n) / 2 - sqrt(4 - 0.2 * t) for (n, t) in zip(nodes, ts)]
+    dm = DataModel(model, DataFrame(; ID = 1, t = ts, nodes, y); primary_id = :ID, time_col = :t)
+    θ = get_θ0_untransformed(dm.model.fixed.fixed)
+    @test NoLimits.loglikelihood(dm, θ, ComponentArray()) ≈ 5 * logpdf(Normal(0.0, 0.1), 0.0) rtol = 1.0e-3
+    @test simulate_data(dm; noise = false).y ≈ y rtol = 1.0e-3
+    acc = NoLimits._simulate_sol_accessors(dm, 1, θ, ComponentArray())
+    ref = Ref(-Inf)
+    @test NoLimits._DETimeRecorder(acc.x, ref)([1.0, 12.0]) == [acc.x(1.0), acc.x(12.0)] && ref[] == 12.0
+    @test NoLimits._de_pow(-2.0, -3.0) == -0.125
+    @test ForwardDiff.derivative(u -> NoLimits._de_pow(u, -1.0), -2.0) ≈ -0.25
+    @test NoLimits._de_pow(0.0, -1.0) == Inf
 end
 
 @testset "ODE step budget grows with the number of doses" begin

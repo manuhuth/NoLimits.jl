@@ -162,14 +162,24 @@ mutable struct Individual{S, C, CB, TS, RG, SA}
     knots::Vector{Float64}
 end
 
-# The steady-state dose at the start: interval, flat compartment, amount and rate (0: bolus), and
-# the flat states that an equation reads (the others can be sums without a steady state).
+# A steady-state dose: interval, flat compartment, amount and rate (0: bolus), and the flat states
+# that an equation reads (the others can be sums without a steady state).
 struct _SSDose
     ii::Float64
     cmt::Int
     amt::Float64
     rate::Float64
     read::Vector{Bool}
+end
+
+# The steady-state doses of one individual. The states before the `later` ones are solved ahead of
+# the integration: per dose the states and a flag (1: set, 0: a sum that keeps its value). They sit
+# at the end of the flat solve parameters, or in `states` for solves with other parameters.
+struct _SSDoses
+    start::Union{Nothing, _SSDose}      # at the integration start
+    later::Vector{_SSDose}
+    times::Vector{Float64}              # of `later`
+    states::Vector{Float64}
 end
 
 struct EventCallbacks{C, R, RS, B, S}
@@ -1753,9 +1763,11 @@ struct _EventAffect
     bolus::Dict{Float64, Vector{Float64}}
     rate_deltas::Dict{Float64, Vector{Float64}}
     rates::Vector{Float64}
+    ss::Union{Nothing, _SSDoses}
 end
 function (a::_EventAffect)(integrator)
     t = integrator.t
+    a.ss === nothing || _ss_reset!(integrator, a.ss, a.rates)
     if haskey(a.resets, t)
         for (idx, val) in a.resets[t]
             integrator.u[idx] = val
@@ -1779,8 +1791,22 @@ function (a::_EventAffect)(integrator)
     end
     return nothing
 end
+# Before a later steady-state dose: its steady state, and no infusion running.
+function _ss_reset!(integrator, ss::_SSDoses, rates)
+    k = findfirst(==(integrator.t), ss.times)
+    k === nothing && return nothing
+    u = integrator.u
+    n = length(u)
+    p = integrator.p isa AbstractVector ? integrator.p : ss.states
+    o = length(p) - 2n * (length(ss.times) - k + 1)
+    for j in 1:n
+        iszero(p[o + n + j]) || (u[j] = p[o + j])
+    end
+    fill!(rates, 0.0)
+    return nothing
+end
 const _NO_EVENTS_CB = PresetTimeCallback(
-    Float64[], _EventAffect(Dict(), Dict(), Dict(), Float64[]); initialize = _EventReset(false, Float64[], Float64[])
+    Float64[], _EventAffect(Dict(), Dict(), Dict(), Float64[], nothing); initialize = _EventReset(false, Float64[], Float64[])
 )
 
 # `t0` is the individual's actual integration start (see the `tspan` construction in
@@ -1810,7 +1836,7 @@ function _build_callbacks(
     layout === nothing &&
         (layout = NamedTuple{Tuple(state_names)}(Tuple(1:length(state_names))))
     n_states = _de_layout_length(layout)
-    ss_row, ss_ii, more_rows, more_times = _dose_codes(df, rows, evt_idx, config, t0, id_val)
+    ss_ii, cut, more_rows, more_times = _dose_codes(df, rows, evt_idx, config, id_val)
     flat_names = _de_flat_state_names(layout)
     Tt = eltype(tvals)
     bolus_by_time = Dict{Tt, Vector{Float64}}()
@@ -1856,7 +1882,7 @@ function _build_callbacks(
         end
     end
 
-    ss = nothing
+    ss_start, ss_later, ss_times = nothing, _SSDose[], Float64[]
     # ADDL doses follow as copies of their row at t + k*II
     for (i, t) in Iterators.flatten((zip(eachindex(tvals), tvals), zip(more_rows, more_times)))
         ev = evid[i]
@@ -1870,36 +1896,26 @@ function _build_callbacks(
             error("Infusion event at time $(t) has AMT=$(amt_i) and RATE=$(rate_i) with opposite signs. RATE must share AMT's sign.")
         end
 
-        if i == ss_row && ss === nothing
+        t < cut[i] || continue
+        if ss_ii[i] > 0 && t == tvals[i]
             amt_i != 0.0 || error("SS = 1 for individual $(id_val) needs a nonzero AMT.")
-            rate_i != 0.0 && amt_i / rate_i > ss_ii &&
-                error("SS = 1 for individual $(id_val): the infusion (AMT/RATE = $(amt_i / rate_i)) is longer than II = $(ss_ii), which is not supported.")
+            rate_i != 0.0 && amt_i / rate_i > ss_ii[i] &&
+                error("SS = 1 for individual $(id_val): the infusion (AMT/RATE = $(amt_i / rate_i)) is longer than II = $(ss_ii[i]), which is not supported.")
             rhs = map(l -> last(l.args), get_de_lines(model.de.de))
             read = Bool[any(ex -> _de_mentions(ex, Symbol(first(split(s, '[')))), rhs) for s in flat_names]
-            ss = _SSDose(ss_ii, cmt_i, amt_i, rate_i, read)
+            ss = _SSDose(ss_ii[i], cmt_i, amt_i, rate_i, read)
+            t == t0 ? (ss_start = ss) : (push!(ss_later, ss); push!(ss_times, t))
         end
 
         if ev == 1
-            if t == t0
-                if rate_i == 0.0
-                    init_bolus[cmt_i] += amt_i
-                else
-                    init_rate_starts[cmt_i] += rate_i
-                    duration = abs(amt_i / rate_i)
-                    stop_t = t + duration
-                    stop_t > tend && push!(truncated, (id_val, t, stop_t))
-                    stop_delta = _get_or_init!(rate_delta_by_time, stop_t, n_states)
-                    stop_delta[cmt_i] -= rate_i
-                end
+            if rate_i == 0.0
+                delta = t == t0 ? init_bolus : _get_or_init!(bolus_by_time, t, n_states)
+                delta[cmt_i] += amt_i
             else
-                if rate_i == 0.0
-                    delta = _get_or_init!(bolus_by_time, t, n_states)
-                    delta[cmt_i] += amt_i
-                else
-                    duration = abs(amt_i / rate_i)
-                    start_delta = _get_or_init!(rate_delta_by_time, t, n_states)
-                    start_delta[cmt_i] += rate_i
-                    stop_t = t + duration
+                start_delta = t == t0 ? init_rate_starts : _get_or_init!(rate_delta_by_time, t, n_states)
+                start_delta[cmt_i] += rate_i
+                stop_t = t + abs(amt_i / rate_i)
+                if stop_t < cut[i]      # else a steady-state dose has ended it
                     stop_t > tend && push!(truncated, (id_val, t, stop_t))
                     stop_delta = _get_or_init!(rate_delta_by_time, stop_t, n_states)
                     stop_delta[cmt_i] -= rate_i
@@ -1924,7 +1940,9 @@ function _build_callbacks(
     init_infusion_rates = copy(infusion_rates)
     has_infusions = !isempty(rate_delta_by_time) || any(!iszero, init_infusion_rates)
     reset_rates! = _EventReset(has_infusions, infusion_rates, init_infusion_rates)
-    affect! = _EventAffect(reset_by_time, bolus_by_time, rate_delta_by_time, infusion_rates)
+    ss = ss_start === nothing && isempty(ss_later) ? nothing :
+        _SSDoses(ss_start, ss_later, ss_times, zeros(2 * n_states * length(ss_later)))
+    affect! = _EventAffect(reset_by_time, bolus_by_time, rate_delta_by_time, infusion_rates, ss)
 
     times = unique!(
         vcat(
@@ -1944,7 +1962,7 @@ function _build_callbacks(
     resets_out = isempty(init_resets) ? nothing : init_resets
     bolus_out = isempty(init_bolus_pairs) ? nothing : init_bolus_pairs
     (cb === nothing && resets_out === nothing && bolus_out === nothing) && return nothing
-    ss !== nothing && resets_out !== nothing &&
+    ss_start !== nothing && resets_out !== nothing &&
         error("SS = 1 together with a reset (EVID = 2) at the start is not supported (individual $(id_val)).")
     return EventCallbacks(
         cb, infusion_rates, init_infusion_rates, resets_out, bolus_out, times,
@@ -1953,17 +1971,19 @@ function _build_callbacks(
     )
 end
 
-# SS and ADDL of one individual: the event row (position in `evt_idx`) with SS = 1 (0: none),
-# its interval, and the row positions and times of the further doses.
-function _dose_codes(df, rows, evt_idx, config, t0, id_val)
-    ss_row, ss_ii = 0, 0.0
+# SS and ADDL of one individual. Per event row the interval of its steady state (0: none) and the
+# time of the next steady-state dose, from which on the row has no effect; then the row positions
+# and times of the further doses.
+function _dose_codes(df, rows, evt_idx, config, id_val)
+    n = length(evt_idx)
+    ss_ii, cut = zeros(n), fill(Inf, n)
     more_rows, more_times = Int[], Float64[]
     (config.ss_col === nothing && config.addl_col === nothing) &&
-        return ss_row, ss_ii, more_rows, more_times
-    read(col) = col === nothing ? zeros(length(evt_idx)) :
+        return ss_ii, cut, more_rows, more_times
+    read(col) = col === nothing ? zeros(n) :
         Float64.(coalesce.(_get_col(df, col)[rows][evt_idx], 0))
     ss, ii, addl = read(config.ss_col), read(config.ii_col), read(config.addl_col)
-    tvals = _get_col(df, config.time_col)[rows]
+    tvals = Float64.(_get_col(df, config.time_col)[rows])
     evid = _get_col(df, config.evid_col)[rows]
     for (i, r) in enumerate(evt_idx)
         t = tvals[r]
@@ -1974,19 +1994,22 @@ function _dose_codes(df, rows, evt_idx, config, t0, id_val)
         (ss[i] == 1 || addl[i] > 0) || continue
         evid[r] == 1 || error("SS = 1 and ADDL > 0 belong on dose rows (EVID = 1); $(at) has EVID = $(evid[r]).")
         ii[i] > 0 || error("SS = 1 or ADDL > 0 needs II > 0; $(at) has II = $(ii[i]).")
-        if ss[i] == 1
-            i == 1 || error("SS = 1 is only supported on the first event row of an individual; $(at) has it on a later one.")
-            any(k -> evid[k] == 0 && tvals[k] < t, eachindex(tvals)) &&
-                error("SS = 1 after an observation is not supported ($(at)).")
-            t == t0 || error("SS = 1 is only supported at the start of the integration; $(at) starts at $(t0). Pass t0 = nothing to DataModel to start at the first row.")
-            ss_row, ss_ii = i, ii[i]
-        end
+        ss[i] == 1 && (ss_ii[i] = ii[i])
         for k in 1:Int(addl[i])
+            s = t + k * ii[i]
+            # 3 * 0.7 is not 2.1: a row at the same time up to rounding gives the time
+            j = findfirst(x -> isapprox(x, s; rtol = 0, atol = 8 * eps(max(abs(t), abs(s)))), tvals)
             push!(more_rows, i)
-            push!(more_times, t + k * ii[i])
+            push!(more_times, j === nothing ? s : tvals[j])
         end
     end
-    return ss_row, ss_ii, more_rows, more_times
+    times = tvals[evt_idx]
+    for i in findall(>(0), ss_ii), j in 1:n
+        j != i && times[j] == times[i] && ss_ii[j] > 0 &&
+            error("Individual $(id_val) has two doses with SS = 1 at time $(times[i]). Only one is supported.")
+        (times[j], j) < (times[i], i) && (cut[j] = min(cut[j], times[i]))
+    end
+    return ss_ii, cut, more_rows, more_times
 end
 
 function _de_first_element_name(layout::NamedTuple)
@@ -2042,7 +2065,7 @@ end
 # in parallel take a private copy; deepcopy keeps the struct field and the closure's
 # captured buffer pointing at the same new vector.
 @inline _private_event_callbacks(::Nothing) = nothing
-_private_event_callbacks(e::EventCallbacks) = _has_infusions(e) ? deepcopy(e) : e
+_private_event_callbacks(e::EventCallbacks) = _has_infusions(e) || _has_ss(e) ? deepcopy(e) : e
 # Without infusions the rates stay zero and are never written, so the schedule can be shared.
 _has_infusions(e::EventCallbacks) = !isempty(e.rate_delta_by_time) || any(!iszero, e.init_infusion_rates)
 
@@ -2365,9 +2388,9 @@ observation counts, and saveat-mode resolution.
 - `rate_col::Symbol = :RATE`: RATE column (infusion rates, used when `evid_col` is set).
 - `addl_col = nothing`: column with the number of further doses like the one of the row
   (same amount, rate and compartment at `t + k * II`, `k = 1, ..., ADDL`).
-- `ss_col = nothing`: column with the steady-state flag. `SS = 1` with `II > 0` on the first
-  event row of a person, at the start of the integration, starts the solve from the steady
-  state of repeating that dose. `SS = 0`, or `SS = 99` with `II = 0`, means none.
+- `ss_col = nothing`: column with the steady-state flag. `SS = 1` with `II > 0` sets the states at
+  the time of the dose to the steady state of repeating that dose every `II`, before the dose is
+  given. Earlier doses no longer count: running infusions and pending `ADDL` doses end there. `SS = 0`, or `SS = 99` with `II = 0`, means none.
 - `ii_col = nothing`: column with the dosing interval, needed by `addl_col` and `ss_col`.
 - `cmt_col::Symbol = :CMT`: CMT column (compartment index or name, used when `evid_col` is set).
 - `t0::Union{Nothing, Real} = 0.0`: integration start time. Each individual's

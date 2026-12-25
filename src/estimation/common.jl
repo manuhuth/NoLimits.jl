@@ -5935,7 +5935,7 @@ _dual_expand_at(::Type{Y}, sol, P, idx, t) where {Y} = _dual_expand(Y, P, _de_st
 _dual_expand_at(::Type{Y}, sol, P, idx::AbstractUnitRange, t) where {Y} =
     map(y -> _dual_expand(Y, P, y), _de_state_at(sol, idx, t))
 
-# Steady-state dose at the integration start. The state x before the dose solves x = F(x),
+# Steady-state doses. The state x before the dose solves x = F(x),
 # F = flow over one dosing interval after the dose: Newton in Float64 (repeated doses after a
 # step into negative states), then one chord step x <- x + (I - F'(x*))^-1 (F(x) - x) per dual
 # level, each adding one order of derivatives. A state that no equation reads and that only adds up
@@ -6016,13 +6016,13 @@ function _ss_newton(cache, f!, x0::Vector{Float64}, p::Vector{Float64}, ss, rate
     return nothing
 end
 
-# State at the integration start of a person with a steady-state dose: the steady state before
-# that dose plus the boluses at the start, which u0 already holds (_apply_initial_events!).
-# nothing without a steady state. Every numerical solve of a person goes through here.
+# For a person with steady-state doses: the state at the integration start and the entries that
+# `_ss_reset!` reads at the later doses (`_SSDoses`). A steady-state dose at the start gives the
+# steady state before it plus the boluses at the start, which u0 already holds
+# (_apply_initial_events!). nothing without a steady state. Every numerical solve goes through here.
 function _ss_start(cache, model, compiled, u0, events)
     _nl_enzyme_reverse() &&
         error("Steady-state doses (SS = 1) are not supported with Enzyme. Use ForwardDiff.")
-    ss = events.ss
     T = eltype(u0)
     layout, plen = _flat_layout(compiled.vars)
     p = _flat_pack(compiled.vars, layout, plen, T)
@@ -6033,13 +6033,28 @@ function _ss_start(cache, model, compiled, u0, events)
             bolus[i] += v
         end
     end
-    rates = zeros(length(u0))
-    rates[ss.cmt] = ss.rate
     pre = u0 .- bolus
+    tail = T[]
+    for ss in events.ss.later
+        res = _ss_state(cache, f!, pre, p, ss)
+        res === nothing && return nothing
+        x, keep = res
+        append!(tail, x)
+        append!(tail, [Float64(j in keep) for j in eachindex(x)])
+    end
+    events.ss.start === nothing && return u0, tail
+    res = _ss_state(cache, f!, pre, p, events.ss.start)
+    return res === nothing ? nothing : (first(res) .+ bolus, tail)
+end
+
+# (steady state before the dose `ss` with its derivatives, states that have one), or nothing.
+function _ss_state(cache, f!, pre::Vector{T}, p::Vector{T}, ss) where {T}
+    rates = zeros(length(pre))
+    rates[ss.cmt] = ss.rate
     res = _ss_newton(cache, f!, Vector{Float64}(_primal.(pre)), Vector{Float64}(_primal.(p)), ss, rates)
     res === nothing && return nothing
     xs, keep, F = res
-    x = Vector{T}(pre)
+    x = copy(pre)
     x[keep] .= xs[keep]
     M = inv(F)
     for _ in 1:_ss_depth(T)
@@ -6047,7 +6062,7 @@ function _ss_start(cache, model, compiled, u0, events)
         y === nothing && return nothing
         x[keep] = x[keep] .+ M * (y[keep] .- x[keep])
     end
-    return x .+ bolus
+    return x, keep
 end
 
 # For simulation and plots (Float64 solves, no cache), where a missing steady state is an error.
@@ -6055,9 +6070,11 @@ function _ss_start_output(dm::DataModel, idx, compiled, u0, events, ode_args = (
     model = get_model(dm)
     solver_cfg = get_solver_config(model)
     alg = _resolve_ode_alg(solver_cfg.alg, dm)
-    x = _ss_start((; solver_cfg, alg, ode_args, ode_kwargs), model, compiled, u0, events)
-    x === nothing &&
+    res = _ss_start((; solver_cfg, alg, ode_args, ode_kwargs), model, compiled, u0, events)
+    res === nothing &&
         error("No steady state for individual number $(idx) (SS = 1): repeated doses do not settle at these parameter values.")
+    x, tail = res
+    copyto!(events.ss.states, tail)
     return x
 end
 
@@ -6120,9 +6137,10 @@ function _ll_solve_de(
     p_flat = _flat_pack(compiled.vars, layout, plen, T)
     eager = infusion_rates !== nothing
     if _has_ss(events)
-        x = _ss_start(cache, model, compiled, u0_T, events)
-        x === nothing && return _ll_failed(k, :no_steady_state)
-        u0_T = x
+        ss = _ss_start(cache, model, compiled, u0_T, events)
+        ss === nothing && return _ll_failed(k, :no_steady_state)
+        u0_T = ss[1]
+        append!(p_flat, ss[2])
     end
     if isempty(crossings)
         prob = cache.prob_templates === nothing ? nothing : cache.prob_templates[idx]
