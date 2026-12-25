@@ -720,6 +720,9 @@ function _louis_finish(
     return _louis_note(A, B, coords, st.n[], :ok; A_segments = st.Aseg)
 end
 
+# Every k-th column of s. Without a mark: one copy per E-step, chain and batch.
+_keep_draws!(out, s, k) = append!(out, [Vector{Float64}(s[:, j]) for j in k:k:size(s, 2)])
+
 # SAEM post-fit Louis phase (as nlmixr2 covMethod = "sa"): θ frozen at θ̂, so the target is
 # fixed and each chain continues in ONE sampler call per batch of n_iter E-steps (k sweeps or
 # Turing steps each, the last kept, as in the fit), from copies of the last chain states and
@@ -742,9 +745,7 @@ end
                     dm_s, info, θu, const_cache, cache, sampler, tk, rng, re_names,
                     warm_start, deepcopy(last_chain_params[bi][c]); outer_iter = iter + 1
                 )
-                for j in k:k:size(s, 2)
-                    push!(out, Vector{Float64}(s[:, j]))
-                end
+                _keep_draws!(out, s, k)
             end
         end
         draws[bi] = out

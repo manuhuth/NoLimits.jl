@@ -619,7 +619,14 @@ end
         rm(root; recursive = true)
         symlink("/root", root)
         pushfirst!(DEPOT_PATH, depot)
-        @test NoLimits._use_stored_code((nothing,)) === nothing
+        @test (@test_logs (:warn, r"belongs to another user") match_mode = :any NoLimits._use_stored_code((nothing,))) === nothing
         popfirst!(DEPOT_PATH)
     end
+    # an editor package that no environment holds is not a dependency of the stored code
+    @eval Main module NLEditorTool end
+    id = Base.PkgId(Base.UUID("6c1a6ff2-1111-4c4c-9a9a-0123456789ab"), "NLEditorTool")
+    Base.loaded_modules[id] = Main.NLEditorTool
+    used = NoLimits._script_packages()
+    delete!(Base.loaded_modules, id)
+    @test !(id in used) && any(u -> u.name == "DataFrames", used)
 end
