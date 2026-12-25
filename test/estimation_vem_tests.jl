@@ -180,8 +180,8 @@ end
         NoLimits.Optimization.solve(prob, m13.optimizer; iterations = 4)
         @test length(c13.zs) > 1 && all(((z, g),) -> g ≈ A * z, zip(c13.zs, c13.gs))
         n13 = length(c13.zs)
-        optf.fg(zeros(13), fill(10.0, 13), nothing)     # a rejected trial point
-        optf.grad(zeros(13), fill(10.0, 13), nothing)
+        optf.fg(zeros(13), fill(10.0, 13), prob.p)     # a rejected trial point
+        optf.grad(zeros(13), fill(10.0, 13), prob.p)
         @test length(c13.zs) == n13
         NoLimits._saem_mstep_curv_update!(c13, ones(13)).n_updates
     end
