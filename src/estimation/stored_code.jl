@@ -49,7 +49,7 @@ end
 # Called while `@Model` is expanded, so that the code is there before the model is built.
 function _use_stored_code(blocks)
     root = _stored_root()
-    (isdir(root) && ccall(:jl_generating_output, Cint, ()) == 0) || return nothing
+    (VERSION >= v"1.11" && isdir(root) && ccall(:jl_generating_output, Cint, ()) == 0) || return nothing
     if !_is_private(root)   # checked first: the folder of another user cannot be listed
         @warn "Stored code is not used, because $root belongs to another user or is open to other users." maxlog = 1
         return nothing
@@ -88,11 +88,14 @@ _script_packages() = [
 # Runs in the process that compiles the stored package `mod`.
 function _stored_fit(mod::Module, dir)
     s = Base.invokelatest(deserialize, joinpath(dir, "fit.jls"))
-    model = Base.invokelatest(set_solver_config, Core.eval(mod, Meta.parse(s.text)), s.solver)
-    Base.invokelatest(_model_type_text, model) == s.type || error(
-        "the model uses functions or constants of your script. Define them inside the model or in a package."
-    )
+    # the expressions, not their text: a printed `a ? b : c` is read back as an `if` block, which gives another type
+    model = Core.eval(mod, Expr(:macrocall, Symbol("@Model"), LineNumberNode(1), s.source))
+    model = Base.invokelatest(set_solver_config, model, s.solver)
     dm = Base.invokelatest(_reconstruct_data_model, s.df, s.config, model)
+    s.scaled && (dm = Base.invokelatest(scale_inputs, dm))
+    Base.invokelatest(_model_type_text, Base.invokelatest(get_model, dm)) == s.type || error(
+        "the model uses functions or constants of your script. Define them in a package and load it before the model."
+    )
     Base.invokelatest(fit_model, dm, s.method; s.kwargs...)
     return nothing
 end
@@ -110,7 +113,7 @@ Storing runs the fit once in a new Julia process and takes one to several minute
 are deleted from the folder when the code is stored.
 
 The code is no longer used when Julia, NoLimits or one of the loaded packages changes; then call
-the function again. A model that uses functions or constants of your script cannot be stored.
+the function again. A model that has a `@helpers` block or uses functions or constants of your script cannot be stored.
 The 20 newest entries are kept in the folder `nolimits_code` of the first Julia depot. It may be deleted
 at any time.
 """
@@ -118,6 +121,7 @@ function store_compiled(dm::DataModel, method::FittingMethod; kwargs...)
     VERSION >= v"1.11" || error("store_compiled needs Julia 1.11 or newer.")
     model = get_model(dm)
     get_source(model) === nothing && error("store_compiled needs a model that was built with @Model.")
+    isempty(get_helper_funs(model)) || error("store_compiled does not support models with @helpers, because every @Model with this block gets a new type. Write the helpers into the other blocks, or define the model in a package.")
     root = _stored_root()
     mkpath(root; mode = 0o700)
     _is_private(root) || error("$root belongs to another user or is open to other users. Restrict it to yourself (chmod 700) or use a depot of your own.")
@@ -144,7 +148,9 @@ function store_compiled(dm::DataModel, method::FittingMethod; kwargs...)
     try
         serialize(
             data, (;
-                text = _model_text(values(get_source(model))), type = _model_type_text(model), solver = model.de.solver,
+                source = Expr(:block, filter(!isnothing, collect(Any, values(get_source(model))))...),
+                type = _model_type_text(model), solver = model.de.solver,
+                scaled = any(f -> f isa _ScaledInputs, values(get_model_funs(model))),
                 df = get_df(dm), config = _build_saved_config(dm), method, kwargs = values(kwargs),
             )
         )

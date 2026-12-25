@@ -2599,7 +2599,7 @@ function _data_fingerprint(dm::DataModel)
     cfg = dm.config
     opts = (
         cfg.primary_id, cfg.time_col, cfg.evid_col, cfg.amt_col, cfg.rate_col, cfg.cmt_col,
-        cfg.obs_cols, cfg.saveat_mode, cfg.t0, cfg.weights_col, _lik_weights_col(dm),
+        cfg.obs_cols, cfg.saveat_mode, cfg.t0 === nothing ? nothing : float(cfg.t0), cfg.weights_col, _lik_weights_col(dm),
     )
     # appended only when set, so that fingerprints of saved fits stay the same
     all(isnothing, (cfg.ss_col, cfg.ii_col, cfg.addl_col)) ||
