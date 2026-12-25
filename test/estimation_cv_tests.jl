@@ -705,7 +705,7 @@ end
     @test all(>(0), s.κ[!, end])
     # Log-normal effects are drawn around their mode too. The model is Gaussian in log(κ).
     c = NoLimits._marginal_is(dm, res)
-    @test all(b -> b.S !== nothing, c.batches)
+    @test all(b -> length(b.parts) == 1, c.batches)
     θ = NoLimits.get_params(res; scale = :untransformed)
     exact = sum(1:10) do i
         logpdf(MvNormal(θ.μ .+ 0.2 .* (0:2), θ.σ^2 * I(3) + θ.ω^2 * ones(3, 3)), df.y[df.ID .== i])

@@ -945,7 +945,8 @@ that `Laplace`/`FOCEI`/`GHQuadrature` maximize.
     iteration, and a matrix that is not positive definite is dropped.
   - `:curvature`: that curvature is also carried above 12 parameters, and from the 20th M-step on only.
   - `:step_limit`: a parameter that the data do not determine cannot run off. A move of more than 1 on the transformed scale
-    in one numeric M-step is taken back if the M-step objective (a log-likelihood) is less than 0.1 worse without it.
+    in one numeric M-step is taken back if the M-step objective (a log-likelihood) is less than 0.1 worse without it
+    and not worse than at the start of the M-step.
 """
 struct SAEM{O, K, A, SO, L, U} <: FittingMethod
     optimizer::O

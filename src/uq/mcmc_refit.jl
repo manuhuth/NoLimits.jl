@@ -73,7 +73,7 @@ function _check_mcmc_refit_start(
         )
     end
     try
-        _validate_theta_0(dm, θ_hat_u)
+        _validate_theta_0(dm, θ_hat_u; constant = setdiff(get_names(get_fixed(get_model(dm))), sampled_fixed_names))
     catch err
         err isa ErrorException || err isa ArgumentError || rethrow()
         throw(

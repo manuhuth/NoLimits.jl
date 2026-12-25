@@ -808,6 +808,75 @@ end
     end
 end
 
+@testset "a recursion whose state is the time of a state read" begin
+    model = @Model begin
+        @helpers begin
+            recursion_start(pre, cc) = (tq = 1.0, nodes = [1.0, 1.0])
+            recursion_update(s, pre, cc, row_prev, y_prev, row) = (tq = row_prev.t + pre.d, nodes = [row_prev.t, row_prev.t + pre.d / 2])
+        end
+        @fixedEffects begin
+            k = RealNumber(0.4)
+            lag = RealNumber(0.5)
+            σ = RealNumber(0.3)
+        end
+        @covariates begin
+            t = Covariate()
+            tq = Covariate()      # replaced by the state of the recursion
+            nodes = Covariate()
+        end
+        @preDifferentialEquation begin
+            d = lag
+        end
+        @DifferentialEquation begin
+            D(x) ~ -k * x
+        end
+        @initialDE begin
+            x = 5.0
+        end
+        @formulas begin
+            y ~ Normal(x(tq) + sum(x(nodes)), σ)
+        end
+    end
+    t = [1.0, 2.0, 4.0, 7.0]
+    df = DataFrame(; ID = 1, t, tq = 0.0, nodes = [[0.0, 0.0] for _ in t], y = [14.0, 13.5, 9.0, 4.0])
+    # the placeholder times 0.0 before the start at 1.0 do not count
+    dm = DataModel(
+        set_solver_config(model; closed_form = :off, kwargs = (; abstol = 1.0e-11, reltol = 1.0e-11)), df;
+        primary_id = :ID, time_col = :t, t0 = nothing
+    )
+    θ = get_params(dm; scale = :untransformed)
+    x(k, s) = 5 * exp(-k * (s - 1))
+    mean_y((k, lag)) = [3 * x(k, 1.0); [x(k, p + lag) + x(k, p) + x(k, p + lag / 2) for p in t[1:3]]]
+    exact(v) = sum(logpdf.(Normal.(mean_y(v), v[3]), df.y))
+    # the caches of loglikelihood (dense solve) and of the fits
+    for force_saveat in (false, true)
+        cache = NoLimits.build_ll_cache(dm; force_saveat)
+        f(v) = loglikelihood(dm, ComponentArray(v, getaxes(θ)), ComponentArray(); cache)
+        v = collect(θ)
+        @test f(v) ≈ exact(v) rtol = 1.0e-7
+        @test ForwardDiff.gradient(f, v) ≈ ForwardDiff.gradient(exact, v) rtol = 1.0e-6
+        @test f([0.4, 3.5, 0.3]) == -Inf      # 4.0 + 3.5 is after the end
+        @test f([0.4, -0.5, 0.3]) == -Inf     # 1.0 - 0.5 is before the start
+    end
+    @test simulate_data(dm; noise = false).y ≈ mean_y(θ) rtol = 1.0e-6
+
+    # a state under another name would leave the placeholder in the formulas
+    start = @Model model begin
+        @helpers begin
+            recursion_start(pre, cc) = (tz = 1.0, nodes = [1.0, 1.0])
+        end
+    end
+    @test_throws "state(s) tz" DataModel(start, df; primary_id = :ID, time_col = :t, t0 = nothing)
+    update = @Model model begin
+        @helpers begin
+            recursion_update(s, pre, cc, row_prev, y_prev, row) = (tq = row_prev.t,)
+        end
+    end
+    @test_throws "Both must return the same names" loglikelihood(
+        DataModel(update, df; primary_id = :ID, time_col = :t, t0 = nothing), θ, ComponentArray()
+    )
+end
+
 @testset "outcomes that depend on the rows before (CAR1, recursion)" begin
     model = @Model begin
         @helpers begin
@@ -871,6 +940,10 @@ end
     row = (e = [0.0], P = [1.0], t = [1.0], τ = [1.0])
     @test_throws "same time" NoLimits._car1_predict(CAR1(0.0, 1.0, 1.0, 1.0), row, 1)
     @test_throws "same in all rows" NoLimits._car1_predict(CAR1(0.0, 1.0, 2.0, 2.0), row, 1)
+    # a fit with precision = Float32 needs a likelihood in Float32
+    given(T) = (d = CAR1(T(0.3), T(1), T(1), 2.5); NoLimits._car1_given(d, NoLimits._car1_predict(d, (e = T[0.4], P = T[0.2], t = [1.0], τ = [1.0]), 1)))
+    @test given(Float32) isa Normal{Float32}
+    @test std(given(Float32)) ≈ std(given(Float64)) && mean(given(Float32)) ≈ mean(given(Float64))
 end
 
 @testset "estimator options reject non-positive counts" begin

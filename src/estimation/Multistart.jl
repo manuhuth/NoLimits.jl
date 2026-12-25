@@ -75,7 +75,7 @@ not enough: the final complete-data Q of SAEM and MCEM is not comparable across 
 many Laplace or FOCEI runs the one with the lowest objective is often one whose approximation error
 is large. The value is computed by importance sampling with the same random seeds for all runs, with
 more draws only where runs are close. Models with a simplex-valued random effect (`MvLogitNormal`,
-`Dirichlet`) keep the ranking by the approximate value. Runs that end at the same estimate share it, and it is not computed
+`Dirichlet`) or with `re_correlation` keep the ranking by the approximate value. Runs that end at the same estimate share it, and it is not computed
 when all of them do. A warning says when the approximate value (for SAEM, MCEM and VEM the Laplace
 approximation) prefers a run that is more than 1 worse, and when the objective of the returned Laplace or FOCEI run
 is more than 1 away from its marginal log-likelihood. `get_objective` still returns the objective of the method. A run
