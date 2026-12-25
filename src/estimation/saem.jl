@@ -368,7 +368,8 @@ end
 
 # On a flat objective, as for a parameter that the data do not determine, the optimizer goes as far as its line search
 # allows, 4 units per SAEM M-step in any direction. A coordinate that moved by more than `_EM_FREE_STEP` is put back when
-# the objective is then less than `_EM_FREE_GAIN` worse than at the solution `u`. `z0`: start of the M-step.
+# the objective is then less than `_EM_FREE_GAIN` worse than at the solution `u` and not worse than at the start `z0` of
+# the M-step.
 # shortcut: one coordinate at a time, so two parameters can still run off along a ridge on which only their product counts
 const _EM_FREE_STEP = 1.0
 const _EM_FREE_GAIN = 0.1
@@ -377,10 +378,11 @@ function _em_hold_undetermined(f, z0, sol)
     (all(isfinite, sol.u) && any(far, eachindex(z0))) || return sol
     u = Vector{Float64}(sol.u)
     fsol = fu = f(u)
+    f0 = f(Vector{Float64}(z0))
     for j in filter(far, eachindex(z0))
         moved, u[j] = u[j], z0[j]
         fj = f(u)
-        fj - fsol < _EM_FREE_GAIN ? (fu = fj) : (u[j] = moved)
+        fj - fsol < _EM_FREE_GAIN && fj <= f0 ? (fu = fj) : (u[j] = moved)
     end
     return (; u, objective = fu)
 end
@@ -4231,7 +4233,12 @@ end
 end
 
 # The result of a check for an estimate x near the point of the check.
-_saem_score_at(sc, x) = (; distance = ifelse.(isinf.(sc.se), 0.0, abs.(sc.target .- x) ./ sc.se), sc.mc_sd, sc.target, sc.se)
+function _saem_score_at(sc, x)
+    # a coordinate that was left out at a limit of its scale says nothing about a finite value, and the other way round
+    left_out(t, xi) = isinf(t) == isinf(xi) ? 0.0 : Inf
+    distance = [isinf(se) ? left_out(t, xi) : abs(t - xi) / se for (t, se, xi) in zip(sc.target, sc.se, x)]
+    return (; distance, sc.mc_sd, sc.target, sc.se)
+end
 
 # Parameter coordinates at a limit of their scale, such as a mean of 0 on the log scale. The convergence checks leave them out.
 # In x = log θ the score vanishes at θ = 0 whatever the data say. Returns the parameters of `names` for which the score in θ
@@ -4248,7 +4255,7 @@ function _em_limit_fails(logf, label, fe, θt, θu, names)
                 θ[js[k]] += h
                 logf(θ)
             end
-            θt[i] < 0 ? d <= 0 : d >= 0
+            isfinite(logf(θu)) && (θt[i] < 0 ? d <= 0 : d >= 0)     # the derivative of a value of -Inf is 0
         catch err
             _is_numeric_error(err) || rethrow()
             false
@@ -8522,7 +8529,8 @@ end
         if !passed && score_on && n_window == score_next
             score_next = max(score_half, 2 * score_next)
             if γ > 0 && !mstep_skipped && iter + score_terminal < method.saem.maxiters &&
-                    length(θ_past) == 4 * score_half
+                    length(θ_past) == 4 * score_half &&
+                    allequal(isinf.(v) for v in last(θ_past, score_half))     # one infinite iterate makes the mean infinite
                 half_mean(w) = ComponentArray(sum(w) ./ score_half, axs_full)
                 sc_r = _saem_score_check(
                     score_st, half_mean(last(θ_past, score_half)), louis_names, inv_transform, fit_bounds.lb, fit_bounds.ub, dm, dm_s,

@@ -594,6 +594,12 @@ end
     @test θt.μ == -Inf
     @test (@test_logs (:warn, r"rises away") at(2.0)) == [:μ]
     @test isempty(at(-2.0))
+    impossible = @test_logs (:warn, r"rises away") NoLimits._em_limit_fails(θ -> oftype(θ.μ, -Inf), "SAEM", fe, θt, θu, [:μ])
+    @test impossible == [:μ]
+    # A check in which a coordinate was left out at -Inf does not cover a finite value of it.
+    sc = (; mc_sd = zeros(3), target = [-Inf, 1.0, 2.0], se = [Inf, Inf, 0.5])
+    @test NoLimits._saem_score_at(sc, [-Inf, 1.0, 1.0]).distance == [0.0, 0.0, 2.0]
+    @test NoLimits._saem_score_at(sc, [0.3, -Inf, 2.0]).distance == [Inf, Inf, 0.0]
     @test isempty(NoLimits._em_limit_fails(θ -> error("not called"), "SAEM", fe, θt, θu, [:ω, :σ]))
 end
 
@@ -605,6 +611,10 @@ end
     @test r.u == [1.0, 0.0] && r.objective == 1.0e-3
     @test hold(z -> abs2(z[1] + z[2]) + abs2(z[1] - 3), [0.0, 0.0], [3.0, -3.0]).u == [3.0, -3.0]
     @test hold(z -> 0.0, [0.0], [1.0]).u == [1.0]            # small moves are never touched
+    # never worse than the start of the M-step: values 0.05 at the start, 0 at the solution, 0.09 with the move taken back
+    jumps(z) = z == [0.0, 0.0] ? 0.05 : z == [2.0, 0.5] ? 0.0 : 0.09
+    @test hold(jumps, [0.0, 0.0], [2.0, 0.5]) == (; u = [2.0, 0.5], objective = 0.0)
+    @test hold(z -> jumps(z) + 0.05 * (z == [0.0, 0.0]), [0.0, 0.0], [2.0, 0.5]) == (; u = [0.0, 0.5], objective = 0.09)
     @test hold(z -> 0.0, [0.0], [NaN]).u[1] |> isnan
     # The best slope exp(k) is 0, so the likelihood is flat for every small k.
     model = @Model begin
@@ -628,11 +638,13 @@ end
     df = DataFrame(ID = repeat(1:20, inner = 3), t = repeat(0.0:2.0, 20))
     df.y = 2 .+ 0.5 .* randn(rng, 20)[df.ID] .- 0.1 .* df.t .+ 0.3 .* randn(rng, 60)
     dm = DataModel(model, df; primary_id = :ID, time_col = :t)
-    without = filter(!=(:step_limit), NoLimits._EM_REFINEMENTS)
+    all_parts = NoLimits._EM_REFINEMENTS
+    without = filter(!=(:step_limit), all_parts)
     for mk in (kw -> NoLimits.SAEM(; maxiters = 100, progress = false, louis = false, kw...), kw -> NoLimits.MCEM(; maxiters = 30, progress = false, louis = false, kw...))
         k(kw) = NoLimits.get_params(fit_model(dm, mk(kw); rng = Xoshiro(1), store_eb_modes = false); scale = :untransformed).k
-        @test -15 < k((;)) < -2
-        @test k((; refinements = without)) < k((;))
+        held = k((; refinements = all_parts))
+        @test -15 < held < -2
+        @test k((; refinements = without)) < held
     end
 end
 
