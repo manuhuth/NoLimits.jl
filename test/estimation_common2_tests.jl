@@ -756,6 +756,21 @@ end
         @test x ≈ ForwardDiff.value(row(ForwardDiff.Dual(0.0, 0.0), d(ForwardDiff.Dual(θ, 1.0)), y)) rtol = 1.0e-10
         v === nothing || @test x ≈ v rtol = 1.0e-10
     end
+    # a censored outcome that is truncated as well
+    pc(λ) = sum(pdf(Poisson(λ), k) for k in 4:40) / (1 - exp(-λ))
+    for (d, θ, y, v) in (
+            (θ -> censored(trunc(Gamma(1.0, θ); lower = 0.1); lower = 0.5), 0.7, 0.5, θ -> log(1 - exp(-0.4 / θ))),
+            (θ -> censored(trunc(Gamma(1.0, θ); lower = 0.1, upper = 3.0); upper = 2.0), 0.7, 2.0, θ -> log((exp(-2 / θ) - exp(-3 / θ)) / (exp(-0.1 / θ) - exp(-3 / θ)))),
+            (θ -> censored(trunc(Gamma(1.0, θ); lower = 0.1); lower = 0.5), 0.7, 0.9, θ -> -log(θ) - 0.8 / θ),
+            (λ -> censored(trunc(Poisson(λ); lower = 1); upper = 4), 2.5, 4, λ -> log(pc(λ))),
+            (λ -> censored(trunc(Poisson(λ); lower = 1); lower = 1), 2.5, 1, λ -> log(λ / expm1(λ))),
+        )
+        f(θ) = row(zero(θ), d(θ), y)
+        @test f(θ) ≈ v(θ) rtol = 1.0e-10
+        @test D(f, θ) ≈ D(v, θ) rtol = 1.0e-9
+        @test D(z -> D(f, z), θ) ≈ D(z -> D(v, z), θ) rtol = 1.0e-8
+    end
+    @test row(0.0, censored(trunc(Gamma(1.0, 0.7); lower = 0.1); lower = 0.05), 0.05) == -Inf
     # an ordinary bound keeps the value of Distributions
     for d in (censored(Gamma(2.3, 1.4); lower = 0.9), censored(Poisson(3.1); lower = 1), trunc(Beta(2.3, 1.4); lower = 0.2, upper = 0.9))
         @test row(0.0, d, d.lower) ≈ logpdf(d, d.lower) rtol = 1.0e-14

@@ -330,11 +330,24 @@ function _truncated_own(::Type{R}, d, l, u, pl, pu, logtp) where {R}
 end
 
 # At a bound these are scored by `_container_logpdf` for plain numbers, too (see `_mass_log`).
-@inline _has_dual(::Distributions.Censored{<:_OwnCdf}) = true
+@inline _has_dual(::Distributions.Censored{<:Union{_OwnCdf, Truncated{<:_OwnCdf}}}) = true
 
 # Mass at a censoring bound; `nothing` leaves other distributions to `logpdf`.
 _censored_mass(d, l, u, y) = nothing
 function _censored_mass(d::_OwnCdf, l, u, y)
     l !== nothing && y == l && return u !== nothing && l == u ? 0.0 : _mass_log(d, l, Val(1))
     return u !== nothing && y == u ? _mass_log(d, _before(d, u), Val(2)) : -Inf
+end
+# Truncated to [a, b]: P(X ≤ l | a ≤ X ≤ b) is the mass of [a, l] over that of [a, b].
+function _censored_mass(d::Truncated{<:_OwnCdf}, l, u, y)
+    a, b, d0 = d.lower, d.upper, d.untruncated
+    if l !== nothing && y == l
+        (l == u || b !== nothing && l >= b) && return 0.0
+        a !== nothing && l < a && return -Inf
+        return _outcome_truncated(d0, a, l).logtp - d.logtp
+    end
+    u !== nothing && y == u || return -Inf
+    a !== nothing && u <= a && return 0.0
+    b !== nothing && u > b && return -Inf
+    return _outcome_truncated(d0, u, b).logtp - d.logtp
 end
