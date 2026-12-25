@@ -5805,7 +5805,7 @@ end
     # Post-hoc EBE diagnostic (#311): the whole approximation rests on these modes.
     infeasible_fit || _warn_ebe_grad_tol(
         ebe_cache, dm, batch_infos, fitted.untransformed, const_cache, ll_cache,
-        inner_opts.grad_tol; label = string(nameof(typeof(method)))
+        inner_opts.grad_tol; label = string(nameof(typeof(method))), hmode = hmode
     )
     (!seen || !isfinite(final_obj)) &&
         _warn_nonfinite_fit(dm, fitted.untransformed, string(nameof(typeof(method))); moved = seen)
@@ -5896,7 +5896,7 @@ function _laplace_family_evaluate(
         )
     end
     isfinite(obj) ? _warn_ebe_grad_tol(
-            ebe_cache, dm, batch_infos, θu, const_cache, ll_cache, inner_opts.grad_tol; label = label
+            ebe_cache, dm, batch_infos, θu, const_cache, ll_cache, inner_opts.grad_tol; label = label, hmode = hmode
         ) : _warn_nonfinite_fit(dm, θu, label)
     isfinite(obj) && _best_part_modes!(ebe_cache, dm, batch_infos, θu, const_cache, ll_cache)
     eb_modes = [
