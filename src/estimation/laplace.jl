@@ -405,12 +405,17 @@ mutable struct _LaplaceCache{T, B, G, A, H}
     part_modes::Vector{Any}
     # `(batch_infos, axes of θ, plan)` of laplace_static.jl
     static::Any
+    # `_laplace_modes!` searches again where a cold search ended at an improbable mode; not at
+    # the start of a Laplace or FOCEI fit, `cold_obj!` does it at the end and restarts from there
+    recheck::Bool
+    # modes of other batches as candidates of that second search, empty in every other search
+    others::Vector{Vector{Float64}}
     # explicit inner ctor: the auto outer ctor leaves T unbound for θ_cache=nothing (Aqua, 1.10)
     function _LaplaceCache{T, B, G, A, H}(θ_cache, bstar_cache, grad_cache, ad_cache, hess_cache) where {T, B, G, A, H}
         return new{T, B, G, A, H}(
             θ_cache, bstar_cache, grad_cache, ad_cache, hess_cache, nothing, nothing, nothing, false,
             nothing, false, nothing, Any[nothing for _ in bstar_cache.b_star], nothing,
-            Any[nothing for _ in bstar_cache.b_star], nothing
+            Any[nothing for _ in bstar_cache.b_star], nothing, true, Vector{Float64}[]
         )
     end
 end
@@ -2204,7 +2209,8 @@ function _laplace_compute_bstar_batch_st!(
         )
         logf(b_own) > logf(b0_default) && (b0_default = b_own)
     end
-    b_start = b0_default
+    # the second search of `_recheck_improbable!` goes on from the mode of the first
+    b_start = isempty(cache.others) ? b0_default : copy(cache.bstar_cache.b_star[bi])
     presolved = nothing   # inner solve already run from b_start (screened predictor start)
     f_start = NaN   # log f(b_start), NaN = not evaluated yet
     warm_start_usable = false
@@ -2364,6 +2370,7 @@ function _laplace_compute_bstar_batch_st!(
         n = use_mcmc ? max(multistart.n, n_mcmc_stored) : multistart.n
         k = multistart.k
         max_rounds = use_mcmc ? 1 : max(1, multistart.max_rounds)
+        min_gain = isempty(cache.others) ? 0.0 : 1.0e-3   # finding the improbable mode again is no gain
         for round in 1:max_rounds
             k = min(k, n)
             if use_mcmc
@@ -2383,6 +2390,9 @@ function _laplace_compute_bstar_batch_st!(
                     dm, info, θ_val, const_cache, ll_cache,
                     rng, n, multistart.sampling; tctx = tctx
                 )
+                for (s, b) in enumerate(cache.others)
+                    length(b) == nb && (b0s[s] = copy(b))
+                end
             end
             n_starts += n
             rounds = round
@@ -2425,7 +2435,7 @@ function _laplace_compute_bstar_batch_st!(
                     f_try = logf(b_try)
                 end
                 isfinite(f_try) || (f_try = -Inf)
-                if f_try > best_after_f
+                if f_try > best_after_f + min_gain
                     best_after = b_try
                     best_after_f = f_try
                     best_after_H = _laplace_sol_hess(sol_try)
@@ -2633,9 +2643,61 @@ function _laplace_get_bstar!(
         θ::ComponentArray, const_cache::REConstantsCache, ll_cache; kwargs...
     )
     _ba_structures!(cache, dm, batch_infos, const_cache)
-    return _laplace_get_bstar_impl!(
+    return _laplace_modes!(
         cache, dm, _concrete_batch_infos(batch_infos), θ, const_cache, ll_cache; kwargs...
     )
+end
+
+# The modes of all batches; cold searches that ended at an improbable mode are repeated.
+function _laplace_modes!(cache::_LaplaceCache, dm::DataModel, infos, θ, const_cache, ll_cache; kwargs...)
+    cold = cache.recheck ? findall(!, cache.bstar_cache.has_bstar) : Int[]
+    _laplace_get_bstar_impl!(cache, dm, infos, θ, const_cache, ll_cache; kwargs...)
+    isempty(cold) || _recheck_improbable!(cache, dm, infos, θ, const_cache, ll_cache, cold; kwargs...)
+    return cache.bstar_cache.b_star
+end
+
+# A cold search can end at a second solution that fits the data as well as the mode, for example
+# with the absorption and elimination rate of an individual exchanged. Only the prior tells the
+# two apart: a mode is improbable when the drop of log p(b) from the center of the distribution
+# has a probability below 0.1 for normal random effects.
+# shortcut: judges the whole batch, so one level of a large batch is diluted; judge each level
+# when crossed effects need it.
+function _improbable_mode(dm::DataModel, info::REBatchInfo, θ, b, const_cache, llc)
+    tctx = _safe_theta_ctx(dm, info, θ, llc)
+    (isempty(b) || tctx === nothing) && return false
+    lprior(x) = _re_prior_logf_batch(dm, info, θ, x, const_cache, llc; tctx = tctx)
+    center = _laplace_default_b0(dm, info, θ, const_cache, llc; tctx = tctx)
+    return 2 * (lprior(center) - lprior(b)) >
+        Distributions.quantile(Distributions.Chisq(length(b)), 0.9)
+end
+
+# Repeats the searches of `cold` that ended at an improbable mode, with the multistart: up to half
+# of its candidates are modes of other batches, the rest draws. The highest log f is kept.
+# Searches with candidates from the caller had their multistart already.
+function _recheck_improbable!(
+        cache::_LaplaceCache, dm::DataModel, infos, θ, const_cache, ll_cache, cold;
+        multistart = nothing, mcmc_candidates_by_batch = nothing, kwargs...
+    )
+    (multistart === nothing || min(multistart.n, multistart.k) < 1 || mcmc_candidates_by_batch !== nothing) &&
+        return nothing
+    has, modes = cache.bstar_cache.has_bstar, cache.bstar_cache.b_star
+    llc = ll_cache isa AbstractVector ? first(ll_cache) : ll_cache
+    θ_val = _laplace_floatize(θ)
+    # `cache.power`: an expansion point instead of a mode (laplace_power.jl)
+    again = filter(cold) do bi
+        has[bi] && cache.power[bi] === nothing && _improbable_mode(dm, infos[bi], θ_val, modes[bi], const_cache, llc)
+    end
+    isempty(again) && return nothing
+    cache.others = copy.(modes[1:cld(length(modes), max(1, multistart.n ÷ 2)):end])
+    has[again] .= false
+    cache.θ_cache = nothing
+    # tolerance -1: the multistart runs although the search from the kept mode converges
+    _laplace_get_bstar_impl!(
+        cache, dm, infos, θ, const_cache, ll_cache; kwargs..., progress = false, active_batches = Set(again),
+        multistart = LaplaceMultistartOptions(multistart.n, multistart.k, -one(multistart.grad_tol), 1, multistart.sampling)
+    )
+    empty!(cache.others)
+    return nothing
 end
 
 function _laplace_get_bstar_impl!(
@@ -4434,7 +4496,7 @@ function _laplace_objective_and_grad_impl(
     multistart_opts = _resolve_multistart_options(multistart, inner_opts)
     active = _minibatch_active(minibatch)
 
-    bstars = _laplace_get_bstar_impl!(
+    bstars = _laplace_modes!(
         ebe_cache, dm, batch_infos, θ, const_cache, ll_cache;
         optimizer = inner_opts.optimizer,
         optim_kwargs = inner_opts.kwargs,
@@ -4570,7 +4632,7 @@ function _laplace_objective_only_impl(
     multistart_opts = _resolve_multistart_options(multistart, inner_opts)
     active = _minibatch_active(minibatch)
 
-    bstars = _laplace_get_bstar_impl!(
+    bstars = _laplace_modes!(
         ebe_cache, dm, batch_infos, θ, const_cache, ll_cache;
         optimizer = inner_opts.optimizer,
         optim_kwargs = inner_opts.kwargs,
@@ -5173,6 +5235,7 @@ end
     Tθ = eltype(layout.θ0_free_t)
     ebe_cache = _init_laplace_eval_cache(n_batches, Tθ)
     ebe_cache.batch_threading = _batch_threading(method)
+    ebe_cache.recheck = false
     ws = _warm_starts(method)
     ws === nothing || (ebe_cache.warm = [Float64[] for _ in 1:n_batches])
     mb = _minibatch_state(_update_schedule(method), n_batches, rng)
@@ -5599,6 +5662,7 @@ end
         invalidate!()
         fill!(bsc.has_bstar, false)
         ebe_cache.warm = nothing   # AcceptedWarmStarts: the final solve is cold too
+        ebe_cache.recheck = true
         o = obj_only(z, nothing)
         all(isnothing, ebe_cache.power) || return feasible(o) ? o : T0(Inf)
         # The mode is the maximizer of log f: where the cold solve ended below the mode the

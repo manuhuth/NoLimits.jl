@@ -65,6 +65,12 @@
   automatic differentiation instead of finite differences (11 percent faster in benchmarks).
   Standard errors change by up to about 0.3 percent at the default ODE tolerances and agree to
   about 1e-6 at tight tolerances (#728).
+- The search for the modes of the random effects (`Laplace`, `FOCEI`, `GHQuadrature`,
+  `evaluate_objective` and the empirical Bayes estimates of the other methods) searches again when
+  a solve without a previous mode ends far out in the random-effect distribution, from modes of
+  other individuals and from draws. Such a mode can be a second solution that fits the data equally
+  well, for example with exchanged absorption and elimination rates. Fits could end with such modes
+  and report convergence.
 - `MCMC` with random effects takes the gradient of the likelihood in one pass per individual
   instead of one pass over all individuals per 12 sampled coordinates: with 120 individuals a
   gradient took 0.9 instead of 10.9 ms, and 120 NUTS iterations 12 to 13 instead of 81 to 87 s.
