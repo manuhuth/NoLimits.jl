@@ -848,6 +848,10 @@ end
     noise = randn(Xoshiro(1), 1000)
     report(x) = ext._mcmc_convergence(dm, MCMCChains.Chains(reshape(x, :, 1, 1), [:σ]), 0)
     @test report(noise).converged && !report(noise .+ (1:1000) ./ 200).converged
+    # a parameter that never moved is not converged; the zero of a block matrix is no such parameter
+    two(n, x) = ext._mcmc_convergence(dm, MCMCChains.Chains(reshape([noise; fill(x, 1000)], :, 2, 1), n), 0)
+    @test (@test_logs (:warn, r"σ never moved") match_mode = :any two([Symbol("μ[1]"), :σ], 0.3)).converged === false
+    @test two([Symbol("Ω[1, 1]"), Symbol("Ω[2, 1]")], 0.0).converged
 
     # what this sampler cannot do is refused
     @test_throws r"discard_adapt" fit(short(; sampler = :bayesvem, discard_adapt = true))

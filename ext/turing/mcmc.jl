@@ -569,11 +569,22 @@ function _mcmc_convergence(dm::DataModel, chain, n_warmup::Int)
     single = size(chain, 3) == 1
     single && @info "MCMC: R-hat compares the two halves of one chain. That cannot show whether the chain reached the whole posterior; run several, turing_kwargs = (; n_chains = 4)." maxlog = 1
     re = string.(get_re_names(get_random(get_model(dm))), "_vals[")
-    fixed = [!any(r -> startswith(string(n), r), re) for n in NoLimits._chain_param_names(chain)]
+    names = string.(NoLimits._chain_param_names(chain))
+    fixed = [!any(r -> startswith(n, r), re) for n in names]
     any(fixed) || fill!(fixed, true)
     X = permutedims(NoLimits._chain_array3(chain)[(n_warmup + 1):end, fixed, :], (1, 3, 2))
-    X = X[:, :, [!allequal(x) for x in eachslice(X; dims = 3)]]         # without e.g. the zeros of a block matrix
-    (size(X, 1) < 10 || isempty(X)) && return (; converged = false, rhat = NaN, ess = NaN)      # too few draws, or none moved
+    names, moved = names[fixed], [!allequal(x) for x in eachslice(X; dims = 3)]
+    (size(X, 1) < 10 || !any(moved)) && return (; converged = false, rhat = NaN, ess = NaN)      # too few draws, or none moved
+    # A matrix is sampled as a whole: an entry that is constant while others move is so by its prior (the zeros of a
+    # block matrix, the diagonal of a correlation matrix). Everything else that never moved was not sampled.
+    param(n) = first(split(n, '['))
+    matrices = Set(param(n) for (n, m) in zip(names, moved) if m && occursin(", ", n))
+    stuck = [n for (n, m) in zip(names, moved) if !m && !(param(n) in matrices)]
+    if !isempty(stuck)
+        @warn "MCMC: the draws are not reliable: $(join(stuck, ", ")) never moved. Raise n_samples, or use a sampler with better proposals for these parameters."
+        return (; converged = false, rhat = Inf, ess = 0.0)
+    end
+    X = X[:, :, moved]
     bulk, tail = MCMCDiagnosticTools.ess_rhat(X; kind = :rank), MCMCDiagnosticTools.ess(X; kind = :tail)
     ok = all(isfinite, bulk.rhat) && all(isfinite, bulk.ess) && all(isfinite, tail)     # not if chains are stuck
     rhat, ess = ok ? (maximum(bulk.rhat), min(minimum(bulk.ess), minimum(tail))) : (Inf, 0.0)
