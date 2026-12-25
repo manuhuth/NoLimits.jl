@@ -131,9 +131,54 @@ Measured on Julia 1.12 for the small ODE model above with `Laplace`:
 | Without workload | 11 s | - |
 | With workload | < 0.5 s | 15 MB |
 
-If CSV.jl is loaded in the session, the first fit takes a few seconds even with a workload: CSV.jl
-adds methods to common functions, and Julia then compiles a part of the stored code again. Loading
-CSV.jl in the model package, too, keeps more of the stored code.
+These times hold for a session in which CSV.jl is not loaded. The next section explains why this
+matters.
+
+## CSV.jl and other packages can make stored code useless
+
+If the session also loads CSV.jl, the first fit takes several seconds again, although the model
+package has a workload. CSV.jl and the packages it needs add methods to common functions such as
+`string`. Stored code that was compiled without knowing these methods may now be wrong, so Julia
+discards it and compiles it again. This is called invalidation.
+
+The remedy is to load CSV.jl inside the model package, after NoLimits. Add CSV.jl to `MyModels` with
+`Pkg.add`, and replace the `using` line at the top of the module by these two lines:
+
+```julia
+using NoLimits, DataFrames, Distributions, PrecompileTools
+@recompile_invalidations import CSV
+```
+
+The rest of the module stays the same. The order matters: NoLimits first, then CSV.jl. The workload
+then runs with CSV.jl loaded, so it stores code that stays valid with CSV.jl.
+`@recompile_invalidations` comes from PrecompileTools. It also compiles and stores again the code of
+NoLimits that CSV.jl made invalid and that the workload does not call.
+
+In the analysis script, load the model package before CSV.jl:
+
+```julia
+using MyModels, CSV, DataFrames
+
+real_df = CSV.read("data.csv", DataFrame)
+dm = MyModels.build_dm(real_df)
+@time res = MyModels.fit(dm)
+```
+
+We measured the first fit of the small model above with `Laplace` (Julia 1.12, 4 threads, a fresh
+session each time). With the unchanged recipe and CSV.jl in the session it took a few seconds, and
+nearly all of this was recompilation. With the two lines it took well below one second, as fast as
+without CSV.jl. If the script loaded CSV.jl before NoLimits and the model package, most of this
+gain was lost. For this small model, `import CSV` after NoLimits without the macro was as fast.
+
+Other packages can have the same effect. `@time` shows it: if the first fit reports that a part of
+the compilation time "was recompilation", a package that was loaded later has made stored code
+invalid. Add this package to the line with the macro in the same way, for example
+`@recompile_invalidations import CSV, OtherPackage`.
+
+Do not use this if your sessions do not load CSV.jl or a similar package, or if you keep one Julia
+session open for all fits. The remedy has a price: storing the model package takes longer
+and needs more disk space, and this is repeated whenever the package or one of its dependencies
+changes.
 
 ## The workload of NoLimits itself
 

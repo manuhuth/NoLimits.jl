@@ -132,9 +132,88 @@ number of random effects, or fixing one of them with `constants_re`, is often th
   ```
 
   `NoLimits.EnsembleThreads()` is the same object and works without loading SciMLBase.
+  On a machine with many cores, `-t auto` can be too many threads for one fit, see
+  [More threads do not make the fit faster](#More-threads-do-not-make-the-fit-faster).
 - **Method cost.** `MCEM` is the most expensive of the mixed-effects methods; `SAEM` reaches a
   comparable answer for far less work on most models. See
   [Choosing a method](estimation/index.md#Choosing-a-Method).
+
+## More threads do not make the fit faster
+
+With `serialization = NoLimits.EnsembleThreads()` the threads of one Julia process share the
+individuals of a fit. This helps up to a point. With more than about 16 threads, the same fit can
+take longer than with 16, even with thousands of individuals. This was seen in test runs of
+`Laplace` and `FOCEI` with Julia 1.12; other models, machines and Julia versions can behave
+differently. There are two reasons:
+
+- **Garbage collection.** This is the step in which Julia frees memory that is no longer used.
+  The computing threads wait during most of it. By default Julia uses as many threads for
+  the collection as for the computation, and with many threads the collection itself gets slower.
+  Models with an ordinary differential equation (ODE) are affected most, because each solve
+  needs new memory.
+- **The matrix library.** Julia passes matrix factorizations to the library OpenBLAS. In
+  Julia 1.12, OpenBLAS takes one global lock in every Cholesky factorization, even for a 3 × 3
+  matrix. Only one thread at a time can hold this lock. `Laplace` and `FOCEI` factorize a small
+  matrix for every individual, again and again, so many threads wait for each other. Models with an
+  explicit formula are affected most, because the rest of their work is short. Setting OpenBLAS to
+  one thread does not remove the lock.
+
+**Compare thread counts first.** Start Julia with 8 and with 16 threads and time the second fit.
+The first one also contains compilation:
+
+```julia
+fit_model(dm, NoLimits.Laplace(); serialization = NoLimits.EnsembleThreads())         # compiles
+@time fit_model(dm, NoLimits.Laplace(); serialization = NoLimits.EnsembleThreads())   # time and "gc time"
+```
+
+**Use fewer threads for the garbage collection.** If `@time` reports a large share of `gc time`
+and you want to use many threads (about 48 or more) for one fit, start Julia with
+
+```bash
+julia --threads=48 --gcthreads=8,1 my_fit.jl
+```
+
+Then 8 threads search for unused memory, and 1 more thread frees it while the fit goes on. The
+option does not change the estimates. It has to be set when Julia starts. With 16 threads or
+fewer, expect little or no gain. The option does not remove the lock of the matrix library.
+
+**Run several fits as separate processes.** For several data sets, starting points or models,
+several processes with few threads each usually use a large machine better than one process with
+many threads, because each process has its own garbage collection and its own lock. This example fits one
+model to several data sets. `MyModels` is the model package from
+[Precompiling Models](estimation/precompiling-models.md), so the processes do not have to compile
+the whole model again:
+
+```julia
+using Distributed
+addprocs(4; exeflags = "--threads=8")          # 4 processes with 8 threads each
+
+@everywhere using MyModels, NoLimits
+
+@everywhere function fit_one(df)
+    dm = MyModels.build_dm(df)
+    res = fit_model(dm, NoLimits.Laplace(); serialization = NoLimits.EnsembleThreads())
+    return (;
+        objective = get_objective(res),
+        converged = get_converged(res),
+        params = NoLimits.get_params(res; scale = :untransformed),
+    )
+end
+
+results = pmap(fit_one, data_sets)             # one data frame per fit
+rmprocs(workers())
+```
+
+Processes times threads should not exceed the number of cores. `fit_one` returns only the numbers
+that are needed, because everything it returns is copied between the processes.
+
+Do not use separate processes in these cases:
+
+- **Short fits.** Every process first loads NoLimits and compiles what is not stored. For a few
+  short fits this takes longer than the fits.
+- **Little memory.** Every process holds its own copy of the packages and of its data.
+- **One single fit.** NoLimits cannot spread one fit over several processes:
+  `serialization = EnsembleDistributed()` raises an error.
 
 ## An error names a package I have not installed
 
