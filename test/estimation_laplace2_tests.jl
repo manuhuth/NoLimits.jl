@@ -500,6 +500,42 @@ const _LAPLACE_OUTCOME_MODEL2 = @Model begin
     end
 end
 
+@testset "EBE gradient check of block-arrow batches is scaled by the curvature" begin
+    dm = fx_mg_dm()
+    _, infos, cc = NoLimits._build_re_batch_infos(dm, NamedTuple())
+    llc = NoLimits.build_ll_cache(dm; force_saveat = true)
+    θ = copy(NoLimits.get_params(dm; scale = :untransformed))
+    θ.σ = 1.0e-3       # precise outcomes: a rounding step in b changes the gradient by far more
+    tol = 1.0e-8
+    for m in (NoLimits.FOCEI(), NoLimits.Laplace())
+        inner = NoLimits._resolve_inner_options(m.inner, dm)
+        ebe = NoLimits._init_laplace_eval_cache(length(infos), Float64)
+        bs = NoLimits._laplace_get_bstar!(
+            ebe, dm, infos, θ, cc, llc; optimizer = inner.optimizer, optim_kwargs = inner.kwargs,
+            adtype = inner.adtype, grad_tol = inner.grad_tol, serialization = NoLimits.EnsembleSerial()
+        )
+        @test all(bi -> NoLimits._ba_get(ebe, bi, infos[bi]) !== nothing, eachindex(infos))
+        hmode = m isa NoLimits.FOCEI ? NoLimits._FOCEIHess(true) : NoLimits._ExactHess()
+        norms(tol) = NoLimits._ebe_grad_norms(ebe, dm, infos, θ, cc, llc; hmode, tol)
+        check() = NoLimits._warn_ebe_grad_tol(ebe, dm, infos, θ, cc, llc, tol; hmode)
+        shift(δ) = foreach(i -> bs[i] = bs[i] .+ δ, eachindex(bs))
+        shift(5.0e-11)
+        @test maximum(norms(Inf)) > 100 * tol > maximum(norms(100 * tol))
+        @test_logs check()
+        shift(1.0e-5)      # a wrong mode still counts
+        @test_logs (:warn, r"EBE gradient tolerance") check()
+    end
+end
+
+# The generic chart density of a Normal random effect doubled the time to compile nested derivatives.
+@testset "the log chart compiles for log-normal random effects only" begin
+    fx_laplace()
+    m = which(NoLimits._logpdf_alr, Tuple{Any, Any})
+    @test !any(mi -> Base.unwrap_unionall(mi.specTypes).parameters[2] <: Normal, Base.specializations(m))
+    @test NoLimits._logpdf_log(LogNormal(0.2, 0.5), [0.3]) ≈ logpdf(Normal(0.2, 0.5), 0.3)
+    @test_throws ArgumentError NoLimits._logpdf_log(Normal(), [0.3])
+end
+
 # Nested random effects (site, individual): a site batch is block-arrow structured.
 const _LAPLACE_OUTCOME_MODEL3 = @Model begin
     @fixedEffects begin

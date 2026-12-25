@@ -2148,9 +2148,10 @@ end
 
 # Post-hoc EBE convergence diagnostic: max|∂ℓ/∂b| per batch at the stored modes. Shared by
 # the final EBE passes (SAEM/MCEM/`reestimate_ebes`) and the Laplace-family/GHQ finishes.
+# tol: norms up to it need no scaling by the curvature of a structured batch (`hmode`), which is not stored.
 @once function _ebe_grad_norms(
         ebe_cache, dm::DataModel, batch_infos, θu::ComponentArray,
-        const_cache, ll_cache, active_set = nothing
+        const_cache, ll_cache, active_set = nothing; hmode = _ExactHess(), tol = Inf
     )
     ll_local = ll_cache isa AbstractVector ? ll_cache[1] : ll_cache
     norms = Vector{Float64}(undef, length(batch_infos))
@@ -2172,7 +2173,11 @@ end
         coords = ebe_cache.edge ? Base.invokelatest(_edge_coords, dm, info, θu, b, ll_local) : nothing
         ebe_cache.edge && (g = Base.invokelatest(_re_kink_project, g, dm, info, θu, b, ll_local))
         ebe_cache.edge && (g = Base.invokelatest(_edge_hold_project, g, dm, info, θu, b, ll_local))
-        gn = _edge_projected_norm(_ebe_grad_scaled(g, _ebe_mode_hess(ebe_cache, bi, b)), coords)
+        H = _ebe_mode_hess(ebe_cache, bi, b)
+        if H === nothing && maximum(abs, g) > tol && _ba_get(ebe_cache, bi, info) !== nothing
+            H = _rare(_ebe_structured_hess)(ebe_cache, bi, dm, info, θu, b, const_cache, ll_local, hmode)
+        end
+        gn = _edge_projected_norm(_ebe_grad_scaled(g, H), coords)
         # a mode on a kink of a Laplace outcome is judged on its active set, with the held
         # edges as further constraints (#510)
         if gn > 0
@@ -2202,6 +2207,16 @@ function _ebe_mode_hess(ebe_cache, bi, b)
     return hc.last_b[bi] == b ? hc.last_H[bi] : nothing
 end
 
+# The same for a structured batch (block_arrow.jl), whose inner solve stores no Hessian.
+function _ebe_structured_hess(ebe_cache, bi, dm, info, θu, b, const_cache, ll_cache, hmode)
+    return try
+        -_mode_negH(ebe_cache, bi, dm, info, θu, b, const_cache, ll_cache, hmode, _safe_theta_ctx(dm, info, θu, ll_cache))
+    catch err
+        _is_numeric_error(err) || rethrow()
+        nothing
+    end
+end
+
 # Warn (never error) when the modes a fit returns miss the EBE gradient tolerance. Skipped
 # for models without random effects and outside plain floating-point θ (never inside AD).
 # NewtonInner also stops on a small step (x_abstol), which leaves gradients up to ~1e-7 on
@@ -2210,12 +2225,12 @@ _ebe_grad_exceeds(norms, tol) = any(>(100 * tol), norms)
 
 @once function _warn_ebe_grad_tol(
         ebe_cache, dm::DataModel, batch_infos, θu::ComponentArray,
-        const_cache, ll_cache, grad_tol; label::AbstractString = "Fit"
+        const_cache, ll_cache, grad_tol; label::AbstractString = "Fit", hmode = _ExactHess()
     )
     (eltype(θu) <: AbstractFloat && !isempty(batch_infos)) || return nothing
     tol = Float64(grad_tol)
     isfinite(tol) && tol > 0 || return nothing
-    norms = _ebe_grad_norms(ebe_cache, dm, batch_infos, θu, const_cache, ll_cache)
+    norms = _ebe_grad_norms(ebe_cache, dm, batch_infos, θu, const_cache, ll_cache; hmode = hmode, tol = 100 * tol)
     all(iszero, norms) && return nothing
     if _ebe_grad_exceeds(norms, tol)
         bounded = _bounded_support_res(dm, θu)
@@ -4032,7 +4047,7 @@ end
 # distribution finds it: more draws (about max_mean per batch on average at most) until every batch is clearly higher
 # than its quadrature value or not higher by tol. If one of them or the sum is higher, all are sampled, because the others
 # then often miss a little. A quadrature that has not settled is compared with a more precise sampled value.
-function _quadrature_checked(
+@once function _quadrature_checked(
         dm::DataModel, res::FitResult, v::Float64, parts, kw; settled = true, tol = 0.05, max_draws = 32_000, max_mean = 1000
     )
     isfinite(v) || return v

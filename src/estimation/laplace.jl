@@ -632,6 +632,9 @@ function _logpdf_alr(d, u)
 end
 
 # Log chart: log b is Normal(μ, σ) or MvNormal(μ, Σ), and the density of log b is p(b) b.
+# `_logpdf_log`: other random effects of the model compile to nothing here, not to the generic `_logpdf_alr`.
+@inline _logpdf_log(d::Union{LogNormal, Distributions.MvLogNormal}, u) = _logpdf_alr(d, u)
+_logpdf_log(d, u) = throw(ArgumentError("a $(nameof(typeof(d))) random effect has no log chart"))
 _logpdf_alr(d::LogNormal, u::Real) = _logpdf_ad(Normal(d.μ, d.σ; check_args = false), u)
 _logpdf_alr(d::LogNormal, u::AbstractVector) = _logpdf_alr(d, only(u))
 _logpdf_alr(d::Distributions.MvLogNormal, u::AbstractVector) = _logpdf_ad(d.normal, u)
@@ -642,12 +645,16 @@ _alr_center(d::Distributions.MvLogitNormal) = Distributions.mean(d.normal)
 _alr_center(d::Distributions.Dirichlet) = _alr_forward(d.alpha)
 _alr_center(d) = _alr_forward(_re_mean(d))
 
-@inline function _re_chart_prior_lp(dists, re::Symbol, u, has_anneal::Bool, anneal_sds, ::Type{T}) where {T}
+@inline function _re_chart_prior_lp(chart::Symbol, dists, re::Symbol, u, has_anneal::Bool, anneal_sds, ::Type{T}) where {T}
+    chart === :log && return _re_chart_lp(_logpdf_log, dists, re, u, has_anneal, anneal_sds, T)
+    return _rare(_re_chart_lp)(_logpdf_alr, dists, re, u, has_anneal, anneal_sds, T)::T
+end
+@inline function _re_chart_lp(lpf::F, dists, re::Symbol, u, has_anneal::Bool, anneal_sds, ::Type{T}) where {F, T}
     if has_anneal && haskey(anneal_sds, re)
         dist = _saem_apply_anneal_dist(getproperty(dists, re), getfield(anneal_sds, re))
-        return convert(T, _logpdf_alr(dist, u))
+        return convert(T, lpf(dist, u))
     end
-    return _re_static_lp(_logpdf_alr, dists, re, u, T)
+    return _re_static_lp(lpf, dists, re, u, T)
 end
 
 @inline function _laplace_lhs_unit(n::Int, rng::AbstractRNG)
@@ -1400,12 +1407,10 @@ function _re_free_prior_sum(
             idx = get_re_map(info).level_to_index[level_id]
             idx == 0 && continue
             r = get_ranges(info)[idx]
-            lp = info.chart === :log ?
-                _re_chart_prior_lp(dists, re, view(b, r), has_anneal, anneal_sds, T_ll)::T_ll :
+            lp = _is_chart(info) ?
+                _re_chart_prior_lp(info.chart, dists, re, view(b, r), has_anneal, anneal_sds, T_ll) :
                 get_is_scalar(info) ?
                 _re_prior_lp(dists, re, b[first(r)], has_anneal, anneal_sds, T_ll) :
-                _is_chart(info) ?
-                _rare(_re_chart_prior_lp)(dists, re, view(b, r), has_anneal, anneal_sds, T_ll)::T_ll :
                 _re_prior_lp(dists, re, view(b, r), has_anneal, anneal_sds, T_ll)
             isfinite(lp) || return T_ll(-Inf)
             ll += lp
@@ -5805,7 +5810,7 @@ end
     # Post-hoc EBE diagnostic (#311): the whole approximation rests on these modes.
     infeasible_fit || _warn_ebe_grad_tol(
         ebe_cache, dm, batch_infos, fitted.untransformed, const_cache, ll_cache,
-        inner_opts.grad_tol; label = string(nameof(typeof(method)))
+        inner_opts.grad_tol; label = string(nameof(typeof(method))), hmode = hmode
     )
     (!seen || !isfinite(final_obj)) &&
         _warn_nonfinite_fit(dm, fitted.untransformed, string(nameof(typeof(method))); moved = seen)
@@ -5896,7 +5901,7 @@ function _laplace_family_evaluate(
         )
     end
     isfinite(obj) ? _warn_ebe_grad_tol(
-            ebe_cache, dm, batch_infos, θu, const_cache, ll_cache, inner_opts.grad_tol; label = label
+            ebe_cache, dm, batch_infos, θu, const_cache, ll_cache, inner_opts.grad_tol; label = label, hmode = hmode
         ) : _warn_nonfinite_fit(dm, θu, label)
     isfinite(obj) && _re_kink_possible(dm) && Base.invokelatest(
         _warn_mix_unsplit, label, dm, batch_infos, θu, ebe_cache.bstar_cache.b_star, const_cache, ll_cache; ghq = false

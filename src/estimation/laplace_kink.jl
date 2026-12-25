@@ -565,7 +565,7 @@ function _re_kink_count(
     c.re_kink || return (held, unsplit)
     for (info, b) in zip(infos, bstars)
         (b === nothing || iszero(_batch_weight(dm, get_inds(info)))) && continue
-        if _re_kink_unsplit(dm, info, θ, b, const_cache, c; ghq = ghq)
+        if _rare(_re_kink_unsplit)(dm, info, θ, b, const_cache, c; ghq = ghq)::Bool
             unsplit += 1
         elseif _re_kink_held(dm, info, θ, b, c)
             held += 1

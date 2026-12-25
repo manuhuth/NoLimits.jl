@@ -679,7 +679,7 @@ function _ghq_adaptive_measure(
     mk = _ghq_kink_measure(dm, info, θu_re, const_cache, ll_cache, b)
     mk === nothing || return mk
     H = fisher ? -Matrix{Float64}(
-            _focei_negH_batch(dm, info, θ_val, Vector{Float64}(b), const_cache, ll_cache; interaction = true)
+            _rare(_focei_negH_batch)(dm, info, θ_val, Vector{Float64}(b), const_cache, ll_cache; interaction = true)
         ) : b_star === nothing ? nothing : H_star
     mc = build_centered_re_measure(
         b, info, 1, θ_val, const_cache, dm, ll_cache; θ_prior = θu_re, H_star = H
@@ -1744,7 +1744,7 @@ function _ghq_laplace_start(dm::DataModel, method::GHQuadrature, args, θ0, kwar
     quiet = _GHQHeldLogs(Logging.current_logger(), Any[], ReentrantLock())
     lres = try
         Logging.with_logger(quiet) do
-            _fit_model(dm, lap, args...; (; kwargs..., store_data_model = false, theta_0_untransformed = θ0)...)
+            _rare(_fit_model)(dm, lap, args...; (; kwargs..., store_data_model = false, theta_0_untransformed = θ0)...)
         end
     catch e
         e isa InterruptException && rethrow()
