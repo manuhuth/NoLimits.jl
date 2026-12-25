@@ -359,7 +359,7 @@ marginal likelihood that `Laplace`/`FOCEI`/`GHQuadrature` maximize.
 - `laplace_finish::Bool = false`: `true` ends with a [`Laplace`](@ref) fit from the MCEM estimate and keeps its
   estimate if the likelihood sampled at both is not lower; see [`SAEM`](@ref).
 - `refinements`: symbols of the parts `:nested_sums`, `:mixtures` (start values only), `:small_units` (lower bound of
-  the SDs only), `:curvature_guard` and `:curvature`, all on by default; see [`SAEM`](@ref).
+  the SDs only), `:curvature_guard`, `:curvature` and `:step_limit`, all on by default; see [`SAEM`](@ref).
 """
 struct MCEM{O, K, A, ES, EO, EB, ER, L, U, US, RV, RC, RM} <: FittingMethod
     optimizer::O
@@ -2349,6 +2349,9 @@ function _fit_model(
                 _saem_mstep_optimizer(method.optimizer, mstep_curv, s_pc_q1)
             sol = Optimization.solve(prob, mstep_opt; method.optim_kwargs...)
             use_bounds || _saem_mstep_curv_update!(mstep_curv, s_pc_q1)
+            :step_limit in refinements && (
+                sol = _em_hold_undetermined(z -> obj_only(z, SciMLBase.NullParameters()), z0, sol)
+            )
 
             if any(!isfinite, sol.u)
                 @warn "MCEM M-step iter $iter: optimizer returned non-finite parameters; skipping update."
@@ -2480,6 +2483,14 @@ function _fit_model(
             )
         end
     end
+
+    limit_fails = _em_limit_fails("MCEM", fe, θ_hat_t, θ_hat_u, free_names) do θ
+        _mcem_Q(
+            dm, batch_infos, θ, const_cache, ll_cache, samples_by_batch,
+            prev_use_mcmc === true ? nothing : weights_store; serialization, q_cache
+        ) - _em_offset(penalty, fit_extra)(θ)
+    end
+    converged &= isempty(limit_fails)
 
     # See the SAEM driver: a non-finite Q is reported as-is so the objective always
     # belongs to the returned parameters; the count records how often it happened.
