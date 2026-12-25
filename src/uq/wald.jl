@@ -405,6 +405,43 @@ function _wald_at_kink(grad, x0::Vector{Float64}, active_names, fallbacks; abs_s
     return out
 end
 
+# θ on the natural scale from the active transformed coordinates.
+struct _ThetaFromActive{T, A, C, B, N, F}
+    x_full::T
+    active_idx::Vector{Int}
+    axs_free::A
+    θ_const_t::C
+    axs_full::B
+    free_names::N
+    inv_transform::F
+end
+function (f::_ThetaFromActive)(x_active::AbstractVector)
+    x_full = eltype(x_active).(f.x_full)
+    x_full[f.active_idx] .= x_active
+    return _theta_u_from_free_t(x_full, f.axs_free, f.θ_const_t, f.axs_full, f.free_names, f.inv_transform)
+end
+
+struct _WaldToNatural{E, F, N}
+    fe::E
+    θu_from_active::F
+    x_i::Vector{Float64}
+    active_idx::Vector{Int}
+    free_names::N
+end
+function (f::_WaldToNatural)(x)
+    f.x_i[f.active_idx] .= x
+    return _natural_coords_from_free(f.fe, f.θu_from_active(x), f.x_i, f.free_names)[f.active_idx]
+end
+# loops over the draws, outside of the interpreted driver
+function _wald_natural_draws(to_natural::F, draws_t) where {F}
+    draws_n = Matrix{Float64}(undef, size(draws_t, 1), size(draws_t, 2))
+    for i in axes(draws_t, 1)
+        draws_n[i, :] .= to_natural(@view(draws_t[i, :]))
+    end
+    return draws_n
+end
+_wald_usable_rows(draws, n_draws) = [_wald_usable_draw_row(@view(draws[i, :]), n_draws) for i in axes(draws, 1)]
+
 # Shared Wald finalize tail: project the raw covariance to PSD, draw from the Gaussian
 # approximation, map draws back to the natural scale, extend any stickbreak coordinates,
 # and assemble the UQResult. `extra_diag` carries method-specific diagnostics (e.g.
@@ -433,15 +470,8 @@ function _finalize_wald_uqresult(
     est_n = θ_coords_u[active_idx]
 
     draws_t = _sample_gaussian_draws(rng, est_t, Vt, n_draws)
-    draws_n = Matrix{Float64}(undef, size(draws_t, 1), size(draws_t, 2))
-    x_i = copy(θ_coords_t)
-    function to_natural(x)
-        x_i[active_idx] .= x
-        return _natural_coords_from_free(fe, θu_from_active(x), x_i, free_names)[active_idx]
-    end
-    for i in 1:size(draws_t, 1)
-        draws_n[i, :] .= to_natural(@view(draws_t[i, :]))
-    end
+    to_natural = _WaldToNatural(fe, θu_from_active, Vector{Float64}(θ_coords_t), active_idx, free_names)
+    draws_n = _wald_natural_draws(to_natural, draws_t)
 
     # A Wald draw is Gaussian on the TRANSFORMED scale, so pushing it through the inverse
     # transform can overflow when a coordinate is weakly identified: `exp` of a wide
@@ -452,10 +482,7 @@ function _finalize_wald_uqresult(
     # summaries drop the offending rows, and the count is reported so it cannot pass unnoticed.
     # `_wald_usable_draw_row` rejects rows that are merely too large to square, not just the
     # non-finite ones - see its definition for why an `isfinite` test alone was not enough.
-    finite_rows = [
-        _wald_usable_draw_row(@view(draws_n[i, :]), n_draws)
-            for i in 1:size(draws_n, 1)
-    ]
+    finite_rows = _wald_usable_rows(draws_n, n_draws)
     n_nonfinite = count(!, finite_rows)
     n_nonfinite == length(finite_rows) &&
         error(
@@ -496,10 +523,7 @@ function _finalize_wald_uqresult(
     intervals_n_use = ext !== nothing ? ext[4] : intervals_n
     # Covariance from the finite rows only, of whatever the stickbreak extension produced.
     Vn_src = draws_n_use !== nothing ? draws_n_use : draws_n
-    Vn_rows = [
-        _wald_usable_draw_row(@view(Vn_src[i, :]), n_draws)
-            for i in 1:size(Vn_src, 1)
-    ]
+    Vn_rows = _wald_usable_rows(Vn_src, n_draws)
     Vn_use = _cov_from_draws(all(Vn_rows) ? Vn_src : Vn_src[Vn_rows, :])
     Vn_use = _wald_closed_form_natural_vcov(Vn_use, est_t, Vt, active_kinds)
     # The sandwich SE of a collapsed variance stays of order 1 (curvature and scores vanish at the
@@ -835,8 +859,8 @@ function _compute_uq_wald_re(
         serialization::Union{Nothing, SciMLBase.EnsembleAlgorithm},
         rng::AbstractRNG
     )
-    dm = get_data_model(res)
-    dm === nothing &&
+    dm_fit = get_data_model(res)
+    dm_fit === nothing &&
         error("This fit result does not store a DataModel; pass store_data_model=true when fitting, or pass the DataModel to compute_uq via its `dm` keyword.")
     source_method = get_method(res)
 
@@ -849,7 +873,14 @@ function _compute_uq_wald_re(
         source_method;
         re_approx = re_approx,
         re_approx_method = re_approx_method,
-        dm = dm, ode_args = ode_args_use, ode_kwargs = ode_kwargs_use
+        dm = dm_fit, ode_args = ode_args_use, ode_kwargs = ode_kwargs_use
+    )
+    # FOCEI: differentiate the same Fisher-information Laplace objective the
+    # optimizer minimized (NONMEM-style FOCEI vcov); otherwise exact inner Hessian.
+    hmode_use = approx_method isa FOCEI ? _FOCEIHess(approx_method.interaction) :
+        _ExactHess()
+    dm = _cells_or_persons(
+        dm_fit, approx_method isa GHQuadrature ? nothing : hmode_use, constants_re_use, vcov !== :hessian
     )
     # see the no-RE path (#331); SAEMMAP/MCEMMAP add the log-prior (posterior-mode curvature)
     extra_use = _is_em_map(source_method) ?
@@ -898,24 +929,13 @@ function _compute_uq_wald_re(
     ebe_cache = _init_laplace_eval_cache(length(batch_infos), Float64)
     cache_opts = LaplaceCacheOptions(0.0)
     use_penalty = !isempty(keys(penalty_use))
-    # FOCEI: differentiate the same Fisher-information Laplace objective the
-    # optimizer minimized (NONMEM-style FOCEI vcov); otherwise exact inner Hessian.
-    hmode_use = approx_method isa FOCEI ? _FOCEIHess(approx_method.interaction) :
-        _ExactHess()
     ll_cache = _with_foce(
         _build_ll_cache_uq(dm, ode_args_use, ode_kwargs_use, serialization_use),
         _foce_of(hmode_use)
     )
     seed = rand(rng, UInt64)
 
-    function _θu_from_active(x_active::AbstractVector)
-        T = eltype(x_active)
-        x_full = T.(xhat_full)
-        x_full[active_idx] .= x_active
-        return _theta_u_from_free_t(
-            x_full, axs_free, θ_const_t, axs_full, free_names, inv_transform
-        )
-    end
+    _θu_from_active = _ThetaFromActive(xhat_full, active_idx, axs_free, θ_const_t, axs_full, free_names, inv_transform)
 
     lou = _louis_for_uq(
         res, source_method, re_approx, re_approx_method, constants, constants_re,
@@ -1050,7 +1070,7 @@ function _compute_uq_wald_re(
                     v -> extra_use(ComponentArray(v, axs)), collect(θu)
                 )
             )
-            J = ForwardDiff.jacobian(x -> collect(_θu_from_active(x)), x_active)
+            J = ForwardDiff.jacobian(_CollectTheta(_θu_from_active), x_active)
             return J' * g_u
     end
     hess_extra = use_penalty || extra_use !== nothing ?
@@ -1164,7 +1184,7 @@ function _compute_uq_wald_re(
                     serialization = serialization_use,
                     hmode = hmode_use
                 )
-                J_b = ForwardDiff.jacobian(x -> collect(_θu_from_active(x)), xhat_active)
+                J_b = ForwardDiff.jacobian(_CollectTheta(_θu_from_active), xhat_active)
                 J_b' * collect(g_b)
             end
             G[:, bi] .= g

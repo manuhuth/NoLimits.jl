@@ -47,6 +47,15 @@ function _cell_data_model(@nospecialize(dm::DataModel), min_effects::NTuple{2, I
     end
 end
 
+# The individuals of the fit, for standard errors and profiles of dm. `by_batch`: scores are summed per batch,
+# so the batches must be those of dm; without an effect of the person its cells are batches of their own.
+function _cells_or_persons(dm::DataModel, curvature, constants_re, by_batch::Bool = false)
+    cells = curvature === nothing ? nothing : _cell_data_model(dm, curvature)
+    cells === nothing && return dm
+    nb(d) = length(_build_re_batch_infos(d, constants_re)[2])
+    return by_batch && nb(cells) != nb(dm) ? dm : cells
+end
+
 # The fit of dm by the fit of its cells: the modes in the order of the batches of dm
 function _fit_cells(cells::DataModel, dm::DataModel, args...; constants_re, store_data_model, kw...)
     res = _fit_laplace_family(cells, args...; constants_re, store_data_model = true, kw...)

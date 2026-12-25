@@ -1246,25 +1246,22 @@ end
 
     # Finite only in the solve after the optimizer, which saw a constant and reports success.
     dm = fx_pois_dm()
-    n, from = Ref(0), Ref(typemax(Int))
-    extra(θ) = (n[] += 1; n[] < from[] ? Inf : 0.0)
+    n, from, to = Ref(0), Ref(typemax(Int)), Ref(typemax(Int))
+    extra(θ) = (n[] += 1; from[] <= n[] <= to[] ? 0.0 : Inf)
     fit(m) = (n[] = 0; fit_model(dm, m; extra_objective = extra))
-    ref = fit_model(dm, NoLimits.Laplace())
-    for optim_kwargs in (NoLimits.Laplace().optim_kwargs, (; maxiters = 50))
-        m = NoLimits.Laplace(; optim_kwargs)
-        from[] = typemax(Int)
-        fit(m)
-        from[] = n[]      # its last call
-        logs, r = Test.collect_test_logs(() -> fit(m); min_level = Base.CoreLogging.Warn)
-        @test isfinite(NoLimits.get_objective(r))
-        if haskey(optim_kwargs, :maxiters) && optim_kwargs.maxiters == 50
-            @test NoLimits.get_converged(r) === false
-            @test any(l -> occursin("never became finite", string(l.message)), logs)
-        else      # the default goes on from the point that is finite now
-            @test NoLimits.get_converged(r)
-            @test NoLimits.get_objective(r) ≈ NoLimits.get_objective(ref) atol = 1.0e-3
-        end
-    end
+    m = NoLimits.Laplace()
+    from[] = 0
+    ref = fit(m)
+    from[] = typemax(Int)
+    @test !NoLimits.get_converged(fit(m))
+    from[] = n[]      # its last call: the fit goes on from there
+    r = fit(m)
+    @test NoLimits.get_converged(r)
+    @test NoLimits.get_objective(r) ≈ NoLimits.get_objective(ref) atol = 1.0e-3
+    to[] = from[]     # and stops where the objective is infinite again
+    logs, r = Test.collect_test_logs(() -> fit(m); min_level = Base.CoreLogging.Warn)
+    @test NoLimits.get_converged(r) === false
+    @test any(l -> occursin("never became finite", string(l.message)), logs)
 end
 
 # Optimization.jl builds a fused AD `fg!` from the objective whenever the
@@ -1559,5 +1556,27 @@ struct _PersonCurvature <: AbstractCurvature end
             @test re[k][!, 1] == rew[k][!, 1]
             @test re[k][!, end] ≈ rew[k][!, end] rtol = 1.0e-3
         end
+        # standard errors at the same estimate: by person, and from the exact likelihood
+        θ̂ = NoLimits.get_params(r; scale = :untransformed)
+        V(d; kw...) = NoLimits.get_uq_vcov(
+            compute_uq(NoLimits.build_fit_result(d, method, θ̂; objective = 1.0); n_draws = 2, kw...); scale = :transformed
+        )
+        @test V(dm; vcov = :sandwich) ≈ V(dmw; vcov = :sandwich) rtol = 1.0e-5
+        d = df(8)
+        S = (d.ID .== d.ID') .+ (d.SITE .== d.SITE')
+        exact(x) = -logpdf(MvNormal(fill(x[1], length(d.y)), Symmetric(exp(2 * x[2]) * I + S)), d.y)
+        @test V(dm) ≈ inv(ForwardDiff.hessian(exact, [θ̂.a, log(θ̂.σ)])) rtol = 1.0e-6
     end
+    # no effect of the person (P), so the combinations are batches of their own: the sandwich sums
+    # its scores per person
+    person(d) = (d.P = (d.ID .+ 1) .÷ 2; d)
+    dp = DataModel(
+        fx_mg_model(), person(vcat(df(8), DataFrames.transform(df(8), :ID => (x -> x .+ 3) => :ID, :SITE => (x -> x .+ 24) => :SITE)));
+        primary_id = :P, time_col = :t
+    )
+    curv = ExactHessianCurvature()
+    @test NoLimits._cells_or_persons(dp, curv, NamedTuple()) !== dp
+    @test NoLimits._cells_or_persons(dp, curv, NamedTuple(), true) === dp
+    @test NoLimits._cells_or_persons(dm, curv, NamedTuple(), true) !== dm
+    @test NoLimits._cells_or_persons(dmw, curv, NamedTuple()) === dmw
 end

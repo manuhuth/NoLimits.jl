@@ -562,7 +562,7 @@ end
 function _ba_grad_batch(
         st::_BAStructure, dm::DataModel, θ::ComponentArray, b, const_cache, cache, pool,
         bi::Int; hmode::_HessMode = _ExactHess(), bstar_cache = nothing, kink = nothing,
-        hess_sink = nothing
+        hess_sink = Any[]
     )
     n = length(st.subs)
     nb, nθ = length(b), length(θ)
@@ -661,7 +661,7 @@ function _ba_grad_batch(
     _laplace_store_predictor!(bstar_cache, bi, θ, b, dbdθ)
     # last term: inexact mode, as in `_laplace_grad_batch`
     grad = grad_logf .- 0.5 .* (gld_θ .+ vec(gld_b' * dbdθ)) .+ dbdθ' * g_b
-    if hess_sink !== nothing
+    if !isempty(hess_sink)
         db = let Fb = Fb, lu_x = lu_x
             G -> lu_x === nothing ? _ba_solve(st, Fb, G) : lu_x \ G
         end

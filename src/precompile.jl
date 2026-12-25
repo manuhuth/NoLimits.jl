@@ -174,7 +174,9 @@ function _precompile_workload(; strict::Bool = false)
         with_logger(ConsoleLogger(IOBuffer())) do    # compiles the printing of the notes as well
             dm = Base.invokelatest(DataModel, m, df; primary_id = :ID, time_col = :t)
             for method in (Laplace(), SAEM(; progress = false))
-                Base.invokelatest(fit_model, dm, method; rng = Xoshiro(1))
+                res = Base.invokelatest(fit_model, dm, method; rng = Xoshiro(1))
+                # Laplace only: SAEM would store a FOCEI gradient and Hessian of this one model
+                method isa Laplace && Base.invokelatest(compute_uq, res; method = :wald, n_draws = 10)
             end
         end
         empty!(_warned_numeric_re_group_cols)   # else the image holds the note back in every session

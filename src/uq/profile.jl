@@ -247,8 +247,8 @@ function _build_uq_obj_re(
         serialization_use::SciMLBase.EnsembleAlgorithm,
         rng::AbstractRNG
     )
-    dm = get_data_model(res)
     method = get_method(res)
+    dm = _cells_or_persons(get_data_model(res), method isa GHQuadrature ? nothing : _ExactHess(), constants_re_use)
     fe = get_fixed(get_model(dm))
     free_names = _free_fixed_names(fe, constants_use)
     θ_hat_u = get_params(res; scale = :untransformed)

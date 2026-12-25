@@ -3116,7 +3116,7 @@ function _laplace_grad_batch(
         rev_full::Bool = true,
         xtab = nothing,
         xsplit = nothing,
-        hess_sink = nothing
+        hess_sink = Any[]
     )
     nb = get_n_b(batch_info)
     if nb == 0
@@ -3125,7 +3125,7 @@ function _laplace_grad_batch(
             ForwardDiff.gradient, θv -> _laplace_logf_batch(dm, batch_info, θv, b, const_cache, cache), θ
         )
         grad = grad isa ComponentArray ? grad : ComponentArray(grad, getaxes(θ))
-        hess_sink === nothing || (
+        isempty(hess_sink) || (
             hess_sink[bi] = (;
                 hmode, st = nothing, b = Float64[], W = zeros(0, 0), λ = Float64[],
             )
@@ -3242,7 +3242,7 @@ function _laplace_grad_batch(
     end
     # networks inside the ODE: their weights through one augmented solve (laplace_netode.jl)
     fast = nothing
-    if ysplit === nothing && hess_sink === nothing && eltype(θ_vec) === Float64 && eltype(b) === Float64 &&
+    if ysplit === nothing && isempty(hess_sink) && eltype(θ_vec) === Float64 && eltype(b) === Float64 &&
             use_trace_logdet_grad && !use_hutchinson && get_de(get_model(dm)) !== nothing &&
             (hmode isa _ExactHess || (hmode isa _FOCEIHess && hmode.interaction)) &&
             _ns_applies(cache, nb, hmode isa _ExactHess)
@@ -3254,9 +3254,11 @@ function _laplace_grad_batch(
             )
         )
     end
-    # DE models: tr(A⁻¹ ∂H) alone, A = U'U (nb = 1: nothing to save); the exact Hessian needs all of ∂H
-    U = fast === nothing && hess_sink === nothing && hmode isa _ExactHess && nb > 1 && eltype(θ_vec) === Float64 &&
-        eltype(b) === Float64 && get_de(get_model(dm)) !== nothing ? Matrix{Float64}(chol.U) : nothing
+    # DE models: tr(A⁻¹ ∂H) alone, A = U'U (nb = 1: nothing to save); the exact Hessian needs all
+    # of ∂H, which the same compiled code gives for an empty U
+    U = fast === nothing && hmode isa _ExactHess && nb > 1 && eltype(θ_vec) === Float64 && eltype(b) === Float64 &&
+        get_de(get_model(dm)) !== nothing ?
+        (isempty(hess_sink) ? Matrix{Float64}(chol.U) : zeros(0, 0)) : nothing
     fast = if fast !== nothing
         fast
     elseif !use_trace_logdet_grad || use_hutchinson
@@ -3302,7 +3304,7 @@ function _laplace_grad_batch(
     end
 
     # logdet(-H) gradients w.r.t θ and b (b fixed)
-    if fast !== nothing && U !== nothing
+    if fast !== nothing && U !== nothing && !isempty(U)
         grad_logdet_θ = -vec(fast.Jθ)
         grad_logdet_b = -vec(fast.Jb)
     elseif fast !== nothing
@@ -3466,7 +3468,7 @@ function _laplace_grad_batch(
         xsplit.sink[bi] = grad[(nθ + 1):end]
         grad = grad[1:nθ]
     end
-    hess_sink === nothing || fast === nothing || (
+    isempty(hess_sink) || fast === nothing || (
         hess_sink[bi] = (;
             hmode, st = nothing, b = copy(b), W = Ainv, Hs = (Matrix{Float64}(H),), ds = (fast,),
             db = G -> chol_b \ G, λ = 0.5 .* (chol_b \ grad_logdet_b),
@@ -4245,11 +4247,11 @@ function _laplace_grad_term(
         dm::DataModel, info::REBatchInfo, θ::ComponentArray, b,
         const_cache::REConstantsCache, cache::_LLCache, ebe_cache::_LaplaceCache, bi::Int,
         pool; hessian::LaplaceHessianOptions, rng::AbstractRNG, hmode::_HessMode,
-        use_cache::Bool, outer_ad = nothing, xtab = nothing, xsplit = nothing, hess_sink = nothing
+        use_cache::Bool, outer_ad = nothing, xtab = nothing, xsplit = nothing, hess_sink = Any[]
     )
     # one individual with scalar Normal effects: fixed-size arrays (laplace_static.jl)
     if ebe_cache.static !== nothing && use_cache && hmode isa _ExactHess && eltype(θ) === Float64 &&
-            outer_ad === nothing && xsplit === nothing && hess_sink === nothing &&
+            outer_ad === nothing && xsplit === nothing && isempty(hess_sink) &&
             hessian.use_trace_logdet_grad && !hessian.use_hutchinson
         r = _st_grad_term(ebe_cache.static[3], dm, info, θ, b, cache, ebe_cache, bi)
         r === nothing || return _restate_grad(r, θ)
@@ -4461,7 +4463,8 @@ function _laplace_objective_and_grad(
     _ba_structures!(ebe_cache, dm, batch_infos, const_cache)
     _kink_memo!(ebe_cache, batch_infos)
     _st_plan!(ebe_cache, dm, batch_infos, θ, const_cache, ll_cache)
-    sink = keep_hess ? Vector{Any}(nothing, length(batch_infos)) : nothing
+    # empty for none: the same types with and without it, so that the Hessian compiles no second gradient
+    sink = keep_hess ? Vector{Any}(nothing, length(batch_infos)) : Any[]
     obj, grad, bstars = _laplace_objective_and_grad_impl(
         dm, _concrete_batch_infos(batch_infos), θ, const_cache, ll_cache, ebe_cache;
         hess_sink = sink, kwargs...
@@ -4488,10 +4491,10 @@ function _laplace_objective_and_grad_impl(
         hmode::_HessMode = _ExactHess(),
         minibatch = nothing,
         outer_ad = nothing,
-        hess_sink = nothing
+        hess_sink = Any[]
     )
     # the Hessian needs the forward derivatives in all of θ
-    hess_sink === nothing || (outer_ad = nothing)
+    isempty(hess_sink) || (outer_ad = nothing)
     inner_opts = _resolve_inner_options(inner, dm)
     multistart_opts = _resolve_multistart_options(multistart, inner_opts)
     active = _minibatch_active(minibatch)
@@ -4521,7 +4524,7 @@ function _laplace_objective_and_grad_impl(
     batch_rngs = _batch_label_rngs(rng, dm, batch_infos)
     xtab, xsplit = _xsplit_table(
         dm, batch_infos, θ, const_cache, ll_cache, active;
-        split = eltype(θ) === Float64 && _XSPLIT[] && hess_sink === nothing
+        split = eltype(θ) === Float64 && _XSPLIT[] && isempty(hess_sink)
     )
     if serialization isa SciMLBase.EnsembleThreads
         nthreads = Threads.maxthreadid()
@@ -5965,12 +5968,15 @@ function _onepass_logdet_derivatives(
 end
 
 # `_onepass_logdet_derivatives` of a DE model with ∂H contracted: `Jθ` and `Jb` have the one
-# row tr(W ∂H), W = (U'U)⁻¹.
+# row tr(W ∂H), W = (U'U)⁻¹; with an empty `U` they have all rows vech ∂H.
 function _onepass_trace_derivatives(
         dm::DataModel, batch_info::REBatchInfo, θ, b, const_cache, cache, U::Matrix{Float64}, split
     )
-    V = inv(UpperTriangular(U))
-    w = _vech_weights!(Vector{Float64}(undef, _ntri(length(b))), V * V')
+    w = Float64[]
+    if !isempty(U)
+        V = inv(UpperTriangular(U))
+        w = _vech_weights!(resize!(w, _ntri(length(b))), V * V')
+    end
     return _onepass_from_F(
         nothing, dm, batch_info, θ, b, const_cache, cache, nothing; with_logf = true, split = split,
         Jx = o -> _onepass_J_x_inner(dm, batch_info, θ, b, const_cache, cache, o, U, w), w = w
@@ -5987,18 +5993,33 @@ end
 # x_b + (β - b) == b exactly in Float64), same derivatives, one model solve.
 # With `U` and `w`: the one row w'vech(∇²_b log f) instead of vech ∇²_b log f, from the columns
 # of U⁻¹ (w = vech weights of (U'U)⁻¹) or, when a solve along one of them fails, from the array.
+# With both empty: all rows, from one solve per entry of vech ∇²_b log f.
 function _onepass_J_x_inner(
         dm::DataModel, batch_info::REBatchInfo, θ, b, const_cache, cache, o, U = nothing, w = nothing
     )
     try
-        Jw = U === nothing ? nothing : _fd(
-                _onepass_dir_kernel, dm, batch_info, θ, b, const_cache, cache, o, U,
-                ForwardDiff.Chunk(length(o) + length(b))
+        nb = length(b)
+        k = 1 + nb
+        if U !== nothing
+            all_rows = isempty(U)
+            V1 = V2 = all_rows ? Matrix(1.0I, nb, nb) : Matrix(inv(UpperTriangular(U)))
+            if all_rows   # `_vech` order
+                V1 = V1[:, [a for c in 1:nb for a in 1:c]]
+                V2 = V2[:, [c for c in 1:nb for _ in 1:c]]
+            end
+            Jd = _fd(
+                _onepass_dir_kernel, dm, batch_info, θ, b, const_cache, cache, o, V1, V2,
+                ForwardDiff.Chunk(length(o) + nb)
             )::Union{Nothing, Matrix{Float64}}
-        Jw === nothing || return Jw
+            m = size(V1, 2)
+            if Jd !== nothing
+                VtG, D = Jd[2:(1 + m), :], Jd[(2 + m):end, :]
+                all_rows && return vcat(Jd[1:1, :], VtG[[_ntri(a) for a in 1:nb], :], D)
+                return vcat(Jd[1:1, :], U' * VtG, sum(D; dims = 1))
+            end
+        end
         J = __onepass_J_x_inner(dm, batch_info, θ, b, const_cache, cache, o)
-        k = 1 + length(b)
-        return U === nothing ? J : vcat(J[1:k, :], w' * J[(k + 1):end, :])
+        return w === nothing || isempty(w) ? J : vcat(J[1:k, :], w' * J[(k + 1):end, :])
     catch err
         _is_forwarddiff_dual_methoderror(err) || rethrow(err)
         alg = get_solver_config(get_model(dm)).alg
@@ -6080,27 +6101,26 @@ function _onepass_J_x_kernel(
     return J
 end
 
-# J = ∂[log f; ∇_b log f; Σ_k v_k'(∇²_b log f)v_k]/∂(θ[o], b) for the columns v_k of V = U⁻¹:
-# one gradient over x = (θ[o], b) of log f(θ(x), x_b + r v_k) per k, with r = ε₁ + ε₂. Its ε₁
-# part is ∂(v_k'∇_b log f)/∂x, its ε₁ε₂ part ∂(v_k'(∇²_b log f)v_k)/∂x. The dual numbers have
+# ∂[log f; u_k'∇_b log f; u_k'(∇²_b log f)v_k]/∂(θ[o], b) for the columns u_k of V1 and v_k of V2:
+# one gradient over x = (θ[o], b) of log f(θ(x), x_b + ε₁ u_k + ε₂ v_k) per k. Its ε₁ part is
+# ∂(u_k'∇_b log f)/∂x, its ε₁ε₂ part ∂(u_k'(∇²_b log f)v_k)/∂x. The dual numbers have
 # 4(n + 1) entries instead of (nb + 1)²(n + 1) and x is again the outer level of the solve.
 function _onepass_dir_kernel(
-        dm::DataModel, batch_info::REBatchInfo, θ, b, const_cache, cache, o, U,
+        dm::DataModel, batch_info::REBatchInfo, θ, b, const_cache, cache, o, V1, V2,
         cx::ForwardDiff.Chunk
     )
-    no, nb = length(o), length(b)
+    no, nb, m = length(o), length(b), size(V1, 2)
     n = no + nb
     x0 = vcat(θ[o], b)
     T1 = typeof(_nl_tag(_TagJxA(), x0, θ))
     D1 = ForwardDiff.Dual{T1, Float64, 1}
     T2 = typeof(ForwardDiff.Tag(_TagJxGx(), D1))
-    r = ForwardDiff.Dual{T2}(ForwardDiff.Dual{T1}(0.0, 1.0), ForwardDiff.Dual{T1}(1.0, 0.0))
-    xT = convert(Vector{typeof(r)}, x0)
-    V = Matrix(inv(UpperTriangular(U)))
-    VtG = Matrix{Float64}(undef, nb, n)     # V' ∂∇_b log f
-    J = zeros(2 + nb, n)
-    for k in 1:nb
-        δ = r .* view(V, :, k)
+    ε1 = ForwardDiff.Dual{T2}(ForwardDiff.Dual{T1}(0.0, 1.0), ForwardDiff.Dual{T1}(0.0, 0.0))
+    ε2 = ForwardDiff.Dual{T2}(ForwardDiff.Dual{T1}(0.0, 0.0), ForwardDiff.Dual{T1}(1.0, 0.0))
+    xT = convert(Vector{typeof(ε1)}, x0)
+    J = zeros(1 + 2m, n)
+    for k in 1:m
+        δ = ε1 .* view(V1, :, k) .+ ε2 .* view(V2, :, k)
         g = x -> _laplace_logf_batch(
             dm, batch_info, _theta_with(θ, o, view(x, 1:no)), view(x, (no + 1):n) .+ δ,
             const_cache, cache; tctx = nothing
@@ -6115,11 +6135,10 @@ function _onepass_dir_kernel(
         for i in 1:n
             v, d2 = ForwardDiff.value(G[i]), ForwardDiff.partials(G[i], 1)
             J[1, i] = ForwardDiff.value(v)
-            VtG[k, i] = ForwardDiff.partials(v, 1)
-            J[2 + nb, i] += ForwardDiff.partials(d2, 1)
+            J[1 + k, i] = ForwardDiff.partials(v, 1)
+            J[1 + m + k, i] = ForwardDiff.partials(d2, 1)
         end
     end
-    J[2:(1 + nb), :] = U' * VtG
     return J
 end
 
@@ -6178,7 +6197,7 @@ function _onepass_kernel(
         prior_cols::Bool = true, ys::YS = nothing, w = nothing
     ) where {FF, JX, YS}
     nb = length(b)
-    nv = w === nothing ? _ntri(nb) : 1
+    nv = w === nothing || isempty(w) ? _ntri(nb) : 1
     k = with_logf ? 1 : 0
     # split (#406): x = (θ[o], y, b) with the weights (`ys.w`) out of `o`; the y columns
     # follow the θ columns
@@ -6234,7 +6253,7 @@ function _onepass_kernel(
         xp = θ[p]
         cfg_p = ForwardDiff.JacobianConfig(gp, xp, cp, _nl_tag(_TagOnePassP(), xp, θ, b))
         Jp = ForwardDiff.jacobian(gp, xp, cfg_p, Val(false))
-        Jθ[:, p] = w === nothing ? Jp :
+        Jθ[:, p] = w === nothing || isempty(w) ? Jp :
             vcat(Jp[1:(k + nb), :], w' * view(Jp, (k + nb + 1):size(Jp, 1), :))
     end
     Jb = J[:, (no + 1):end]
