@@ -549,7 +549,8 @@
   objective (#753).
 - `compute_uq(...; pseudo_inverse = true)` reported a standard error of 0 or a huge one for entries of a
   covariance matrix that the data do not determine. They are now `NaN`, with a message, and listed in
-  the diagnostics as `undetermined_covariance` (#753).
+  the diagnostics as `undetermined_covariance`; so are the other entries of that matrix to whose
+  variance the undetermined directions add more than 1 % (#753).
 - `simulate_data` of ODE models could step over a short input window, could not simulate rows that
   read the solution at several times, and differed from the likelihood for a negative state to a
   negative whole-number power (#753).
