@@ -18,7 +18,7 @@ const _AUTO_PENALTY_KWARGS = (
 _auto_penalty_names(pen::NamedTuple, how::Symbol = :auto) =
     Tuple(k for (k, v) in Base.pairs(pen) if v isa Union{Symbol, AbstractString} && _as_symbol(v) === how)
 _auto_penalty_names(pen::AbstractDict, how::Symbol = :auto) = _auto_penalty_names(_as_namedtuple(pen), how)
-_auto_penalty_names(_, how::Symbol = :auto) = ()
+_auto_penalty_names(::Any, how::Symbol = :auto) = ()
 
 # Positions, within its block, of the weights that share one λ: a layer of a built-in network, the splits
 # or the leaves of a soft tree. With one λ for all, the result would depend on the units of the outcome.
