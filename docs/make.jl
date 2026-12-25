@@ -106,6 +106,7 @@ makedocs(;
                 "Count Outcomes: Poisson & NegativeBinomial (MCEM)" => "tutorials/mixed-effects-seizure-counts-poisson-nb-mcem.md",
                 "Left-Censored Nonlinear Model (Laplace)" => "tutorials/mixed-effects-left-censored-virload50-laplace.md",
                 "Interval-Censored Outcomes (Laplace)" => "tutorials/mixed-effects-interval-censored-binned-laplace.md",
+                "Event Times and Joint Models" => "tutorials/mixed-effects-event-times.md",
                 "Copula Random Effects (Laplace)" => "tutorials/mixed-effects-copula-random-effects-laplace.md",
                 "Hidden & Observed Markov Models" => "tutorials/markov-models-observed-hidden-coarsed.md",
                 "Vector-Valued ODE States (Laplace)" => "tutorials/vector-valued-states.md",
