@@ -200,6 +200,11 @@ _float32_iterate(m) = m isa Union{MLE, MAP} && !(m.adtype isa Optimization.AutoE
 function _float32_data_model(dm::DataModel)
     model = get_model(dm)
     fe32 = build_fixed_effects(map(_float32_block, get_params(get_fixed(model))); scalar_type = Float32)
+    # the functions were built anew from the blocks, which do not know about `scale_inputs`
+    funs = map(get_model_funs(model), get_model_funs(fe32)) do f, f32
+        f isa _ScaledInputs ? _ScaledInputs(f32, _f32(f.center), _f32(f.scale)) : f32
+    end
+    fe32 = _with_fields(fe32, (; extras = _with_fields(fe32.extras, (; model_funs = funs))))
     model32 = Model(
         FixedBundle(fe32, get_transform(fe32), get_inverse_transform(fe32)),
         model.random, model.covariates, model.de, model.helpers, model.formulas, model.source

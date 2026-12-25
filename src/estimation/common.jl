@@ -378,7 +378,7 @@ High-level summary of a fitting result.
 
 # Fields
 - `objective::O`: the final objective value (negative log-likelihood, negative log-posterior, etc.).
-- `converged::C`: convergence flag (`true` / `false`, or `missing` if unknown, e.g. for one MCMC chain).
+- `converged::C`: convergence flag (`true` / `false`, or `missing` if unknown).
 - `params::P`: a [`FitParameters`](@ref) struct with parameter estimates.
 - `notes::N`: method-specific string notes or `nothing`.
 """
@@ -4437,7 +4437,7 @@ Fit a model to data using the specified estimation method.
   and the leaves of a soft tree, have their own `λ`. `get_notes(res).auto_penalty` holds `lambda`, `edf`,
   the number of fits and the term that turns the objective into the approximate evidence. `Laplace` and
   `FOCEI` return the best of these fits, which stop at `reltol = 1e-6` unless `optim_kwargs` sets another
-  one. `SAEM`, `MCEM`, `VEM` and `GHQuadrature` start from the best Laplace fit and use its penalty.
+  one (`1e-12`, the default of a single fit, counts as not set). `SAEM`, `MCEM`, `VEM` and `GHQuadrature` start from the best Laplace fit and use its penalty.
   `penalty = (; ζ = :cv)` multiplies this `λ` by 0.1, 10 or 100 if this predicts left-out individuals better
   by more than one standard error (5 folds). It takes about 25 fits, but holds where the random effects are
   too simple; `get_notes(res).cv_penalty` has the factor and the scores.
@@ -5812,7 +5812,8 @@ end
 # sequence this equals the uncompressed propagation up to floating-point reassociation.
 # Level l is re-seeded for every l <= L, where L is the deepest level with m_l < N_l:
 # re-seeding with constant unit seeds moves all deeper-level content into the values,
-# which the deeper levels then compress. Tags are unchanged at every level, and the
+# which the deeper levels then compress. The solver sees tags of its own at every level,
+# `_dual_expand` restores the original ones, and the
 # expansion multiplies only quantities of one level with each other (also for the
 # same-tag levels of `ForwardDiff.hessian`). The adaptive error norm of DiffEqBase
 # includes the dual partials, so the accepted steps can differ from the uncompressed

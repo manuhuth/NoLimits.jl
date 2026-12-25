@@ -55,7 +55,7 @@ function _check_auto_penalty(dm::DataModel, names)
     return nothing
 end
 
-function _fit_auto_penalty(
+@once function _fit_auto_penalty(
         dm::DataModel, method, args...; penalty, store_data_model::Bool = true, pooled_init = false,
         fit_options_pooled_init = NamedTuple(), _ad_hint::Bool = true, kwargs...
     )
@@ -117,17 +117,18 @@ end
 # `penalty = (; w = :cv)`: the λ of `:auto` or a multiple of it that predicts left-out individuals clearly better.
 # `:auto` trusts the rest of the model: with too simple random effects its λ is far too small.
 const _CV_PENALTY_FACTORS = (1.0, 0.1, 10.0, 100.0)
-function _fit_cv_penalty(dm::DataModel, method, args...; penalty, store_data_model::Bool = true, kwargs...)
-    names = _auto_penalty_names(penalty, :cv)
+@once function _fit_cv_penalty(dm::DataModel, method, args...; penalty, store_data_model::Bool = true, kwargs...)
+    kw = _drop_constant_penalties(_normalize_fit_options(merge(NamedTuple(kwargs), (; penalty))))
+    names = _auto_penalty_names(kw.penalty, :cv)
+    isempty(names) && return fit_model(dm, method, args...; store_data_model, kw...)
+    folds = cross_validate(dm, 5)       # first, because it can refuse
     inner = _auto_penalty_method(method)
     same = method isa Union{Laplace, FOCEI}
-    kw = NamedTuple(kwargs)
     fold_kw = same ? kw : NamedTuple(k => v for (k, v) in Base.pairs(kw) if k in _AUTO_PENALTY_KWARGS)
-    with(p) = (; penalty = merge(_as_namedtuple(penalty), p))
+    with(p) = (; penalty = merge(kw.penalty, p))
     fit(p) = fit_model(dm, inner, (same ? args : ())...; store_data_model, fold_kw..., with(p)...)
     auto = fit(NamedTuple{names}(map(_ -> :auto, names)))
     pen(f) = map(v -> f .* v, NamedTuple{names}(get_fit_kwargs(auto).penalty))
-    folds = cross_validate(dm, 5)
     scores = map(_CV_PENALTY_FACTORS) do f
         # the same random draws for every factor
         cv = fit_cv(
@@ -135,8 +136,9 @@ function _fit_cv_penalty(dm::DataModel, method, args...; penalty, store_data_mod
             unseen_re_mode = :montecarlo, n_mc_samples = 500, fold_serialization = get(kw, :serialization, EnsembleThreads())
         )
         weight(g) = hasproperty(g, :weight) ? g.weight : 1
-        [sum(g.loglikelihood .* weight(g)) for g in groupby(get_obs_scores(cv), :individual)]
+        Dict(first(g.individual) => sum(g.loglikelihood .* weight(g)) for g in groupby(get_obs_scores(cv), :individual))
     end
+    scores = _align_scores(scores)
     factor = _CV_PENALTY_FACTORS[_cv_winner(scores)]
     res = factor == 1 ? auto : fit(pen(factor))
     same || (
@@ -149,6 +151,12 @@ function _fit_cv_penalty(dm::DataModel, method, args...; penalty, store_data_mod
     lambda = map(l -> factor .* l, get_notes(auto).auto_penalty.lambda)
     cv_penalty = (; lambda, factor, factors = _CV_PENALTY_FACTORS, scores = map(sum, scores))
     return _with_fields(res, (; result = _with_result(r; notes = merge(r.notes, (; cv_penalty)))))
+end
+
+# The scores of every factor in one order of the individuals. An individual whose solves all fail has no score: -Inf.
+function _align_scores(scores)
+    ids = sort!(collect(mapreduce(keys, union, scores)); by = string)
+    return map(s -> [get(s, id, -Inf) for id in ids], scores)
 end
 
 # Index of the best factor from the scores of the left-out individuals. The scores of few individuals are noisy,

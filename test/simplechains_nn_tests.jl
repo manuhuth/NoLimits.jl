@@ -504,6 +504,25 @@ end
         ForwardDiff.gradient(v -> mf.FF([0.2, 0.5], v)[1], p),
         ForwardDiff.gradient(v -> mf.SC([0.2, 0.5], v)[1], p); rtol = 1.0e-10
     )
+    # whole numbers as inputs are scaled, but not the tokens of an embedding; duals come from an implicit solver
+    emb = get_model_funs(
+        @fixedEffects begin
+            ζ = NNParameters(Chain(Embedding(9 => 2), WrappedFunction(x -> sum(x; dims = 2)), Dense(2 => 1)); function_name = :EMB)
+        end
+    ).EMB
+    for (f, scaled) in ((mf.SC, true), (mf.FF, true), (emb, false))
+        r = NoLimits._InputRecorder(f)
+        w = f === emb ? collect(0.1:0.1:2.1) : p
+        r([3, 4], w)
+        r([5, 8], w)
+        if scaled
+            r(ForwardDiff.Dual.([1.0, 1.0], 1.0), w)
+            g = NoLimits._scaled_from_record(r, :NN)
+            @test g.center == [4.0, 6.0] && g.scale == [2.0, 4.0]
+        else
+            @test (@test_logs (:warn, r"inputs of NN are not scaled") NoLimits._scaled_from_record(r, :NN)) === f
+        end
+    end
     # A covariate symbol may hold a vector cell, so `NN(emb, ζ)` passes the static check (#707).
     calls = Any[:(SC(emb, ζ_sc)[1]), :(FF(emb, ζ_ff)[1])]
     @test NoLimits._nl_check_model_fun_calls(calls, fe, NoLimits._nl_scalar_syms(fe)) === nothing
@@ -573,8 +592,11 @@ end
             )
             o1, g1, _ = og()
             NoLimits._XSPLIT[] = false
-            o0, g0, _ = og()
-            NoLimits._XSPLIT[] = true
+            o0, g0, _ = try
+                og()
+            finally
+                NoLimits._XSPLIT[] = true
+            end
             @test o1 == o0
             @test isapprox(collect(g1), collect(g0); rtol = 1.0e-10)
         end
@@ -606,6 +628,10 @@ end
         dmn = DataModel(get_model(dms), sim(age[1:3] .+ 5); primary_id = :ID, time_col = :t)
         @test get_model_funs(get_model(dmn)).NN1([40.0], w) == g([40.0], w)
         @test_throws ArgumentError scale_inputs(dms)
+        # the Float32 copy of the model has the same scaling
+        g32 = get_model_funs(get_model(NoLimits._float32_data_model(dms))).NN1
+        @test g32(Float32[40], Float32.(w)) isa Vector{Float32}
+        @test g32(Float32[40], Float32.(w)) ≈ g([40.0], w) rtol = 1.0e-5
         # an input that does not vary is centred only
         dmc = scale_inputs(DataModel(model, sim(fill(50.0, 5)); primary_id = :ID, time_col = :t))
         @test get_model_funs(get_model(dmc)).NN1([51.0], w) ≈ f([1.0], w)
@@ -651,6 +677,13 @@ end
         @test NoLimits._cv_winner(([0.0, 0.0, 0.0], [1.0, 1.0, 1.2], [2.0, -Inf, 2.0])) == 2
         @test NoLimits._cv_winner(([0.0, 0.0, 0.0], [3.0, -2.0, 0.0])) == 1
         @test NoLimits._cv_winner(([0.0, NaN, 0.0], [-1.0, -2.0, 0.0])) == 2
+        # a person whose solves all fail at a factor has no score there
+        @test NoLimits._align_scores((Dict(1 => 0.0, 2 => 1.0), Dict(2 => 3.0))) == ([0.0, 1.0], [-Inf, 3.0])
+        # nothing to choose for a block that is held constant
+        rc = @test_logs (:warn, r"fixed through constants") match_mode = :any fit_model(
+            dms, NoLimits.Laplace(); constants = (; constants..., ζ = w), penalty = (; ζ = :cv)
+        )
+        @test !haskey(get_notes(rc), :cv_penalty)
         rcv = fit_model(dms, NoLimits.Laplace(); constants, penalty = (; ζ = :cv))
         c = get_notes(rcv).cv_penalty
         @test c.scores[findfirst(==(c.factor), c.factors)] >= first(c.scores)
