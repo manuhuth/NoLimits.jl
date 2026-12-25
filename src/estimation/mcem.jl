@@ -831,7 +831,7 @@ end
 # Prior-mean initial RE vector for one batch, retrying with up to 10 prior draws
 # when the prior mean has a non-finite log-joint. Shared MCEM/SAEM pre-loop seed;
 # `method_label` only flavors the error message.
-function _em_seed_batch_b(
+@once function _em_seed_batch_b(
         dm::DataModel, info::REBatchInfo, θ0_u,
         const_cache::REConstantsCache, cache_init, rng::AbstractRNG,
         re_names, bi, method_label::String
@@ -864,7 +864,7 @@ end
 
 # Would `_em_seed_batch_b` succeed for every batch at θ_u? Probed on a COPY of `rng`, so
 # a feasible start leaves the caller's RNG stream (and hence the fit) unchanged.
-function _em_start_seedable(
+@once function _em_start_seedable(
         dm::DataModel, batch_infos, θ_u, const_cache::REConstantsCache, cache_init,
         rng::AbstractRNG, re_names
     )
@@ -895,7 +895,7 @@ end
 # θ(λ) = λ θ0 + (1 - λ) θ_decl for λ = 1/2, 1/4, ..., 2^-8, 0, and use the first θ(λ)
 # at which every batch can be seeded. Returns θ0_u unchanged when it is already feasible
 # or when no point on the segment is (the seed then raises its usual error).
-function _em_repair_start(
+@once function _em_repair_start(
         dm::DataModel, batch_infos, θ0_u, const_cache::REConstantsCache, cache_init,
         rng::AbstractRNG, re_names, method_label::String
     )
@@ -989,7 +989,7 @@ end
 # non-finite log-joint deadlocks the chain: the acceptance ratio becomes NaN, so no
 # proposal is ever accepted and the M-step is skipped every iteration. Returns `b`
 # unchanged (no extra RNG draws) whenever it is already finite.
-function _em_vet_init_b(
+@once function _em_vet_init_b(
         dm::DataModel, info::REBatchInfo, θ_re,
         b::Vector{Float64}, const_cache::REConstantsCache, cache,
         rng::AbstractRNG, re_names, method_label::String

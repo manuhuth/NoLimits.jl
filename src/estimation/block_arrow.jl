@@ -139,7 +139,7 @@ function _corr_own_start(st::_BAStructure, dm::DataModel, θ, const_cache, cache
     return s ./ n
 end
 
-function _ba_structure(dm::DataModel, info::REBatchInfo, const_cache::REConstantsCache)
+@once function _ba_structure(dm::DataModel, info::REBatchInfo, const_cache::REConstantsCache)
     inds = get_inds(info)
     nb = get_n_b(info)
     length(inds) >= 2 || return nothing
@@ -173,7 +173,7 @@ function _ba_structure(dm::DataModel, info::REBatchInfo, const_cache::REConstant
 end
 
 # Structures of `batch_infos`, memoized in the EBE cache (keyed by the batch vector).
-function _ba_structures!(
+@once function _ba_structures!(
         ebe::_LaplaceCache, dm::DataModel, batch_infos::Vector{REBatchInfo},
         const_cache::REConstantsCache
     )
@@ -536,7 +536,7 @@ end
 
 # Dense -H of the objective's curvature at the mode `b` (post-fit checks), summed from the
 # per-individual blocks on a structured batch.
-function _mode_negH(
+@once function _mode_negH(
         ebe_cache::_LaplaceCache, bi::Int, dm::DataModel, info::REBatchInfo, θ::ComponentArray, b,
         const_cache, cache, hmode::_HessMode, pctx
     )

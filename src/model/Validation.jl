@@ -417,7 +417,7 @@ function _nl_warn_sd_diagonals(fixed, re_exprs, formula_exprs, lines)
     return nothing
 end
 
-function _validate_model_symbols(
+@once function _validate_model_symbols(
         formulas, random, covariates, fixed;
         fixed_names, re_names, prede_names, const_cov_names, varying_cov_names,
         helper_names, model_fun_names, state_names, signal_names, context_module,

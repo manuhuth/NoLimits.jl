@@ -792,7 +792,7 @@ function _de_state_layout(m::Model, const_cov::NamedTuple = NamedTuple())
     return _de_layout_from_init(u0, get_de_states(m.de.de))
 end
 
-function _probe_initial_state(m::Model, const_cov::NamedTuple)
+@once function _probe_initial_state(m::Model, const_cov::NamedTuple)
     θ = get_θ0_untransformed(m.fixed.fixed)
     η = _probe_random_effects(m, θ, const_cov)
     return _initial_state_with_pre(m, θ, η, const_cov, calculate_prede(m, θ, η, const_cov))
@@ -932,6 +932,9 @@ macro Model(block)
     formulas_expr = _model_find_block(block, :formulas)
 
     formulas_expr === nothing && error("@Model requires a @formulas block.")
+    _use_stored_code(
+        (helpers_expr, fixed_expr, cov_expr, random_expr, prede_expr, de_expr, initial_expr, formulas_expr)
+    )
 
     de_expr !== nothing && initial_expr === nothing &&
         error("@Model requires an @initialDE block when @DifferentialEquation is provided.")

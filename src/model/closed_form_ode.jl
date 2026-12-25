@@ -1,6 +1,5 @@
 export ClosedFormPlan
 
-using Symbolics
 import SciMLBase
 import ForwardDiff
 import Distributions
@@ -19,7 +18,7 @@ import Distributions
 """
     ClosedFormPlan
 
-Result of the build-time symbolic analysis of a `@DifferentialEquation` block.
+Result of the build-time analysis of a `@DifferentialEquation` block.
 `eligible == true` means the system is constant-coefficient linear in its states
 with constant forcing, so numerical integration can be replaced by a closed form.
 `mode` records the family: `:diagonal` (decoupled — per-state scalar closed form),
@@ -54,15 +53,8 @@ _cf_auto_eligible(p::ClosedFormPlan) =
 struct _NotClosedForm <: Exception end
 
 # ---------------------------------------------------------------------------
-# Symbolic eligibility proof (exact, over all parameter values).
+# Eligibility proof on the expressions (holds for all parameter values).
 # ---------------------------------------------------------------------------
-
-mutable struct _CFCtx
-    k::Int
-end
-# A fresh opaque symbolic constant standing in for a state/time-free coefficient
-# (parameter, constant covariate, or any state-free subexpression).
-_cf_fresh(ctx::_CFCtx) = (ctx.k += 1; Symbolics.variable(Symbol("_cf_c", ctx.k)))
 
 function _cf_has(ex, pred::F) where {F}
     ex isa Symbol && return pred(ex)
@@ -75,37 +67,30 @@ end
 _cf_has_state(ex, states::Set{Symbol}) = _cf_has(ex, s -> s in states)
 _cf_has_t(ex) = _cf_has(ex, s -> s === :t || s === :ξ)
 
-function _cf_apply_op(op::Symbol, args)
-    op === :+ && return sum(args)
-    op === :- && return length(args) == 1 ? -args[1] : args[1] - args[2]
-    op === :* && return prod(args)
-    op === :/ && return args[1] / args[2]
-    op === :^ && return args[1]^args[2]
-    throw(_NotClosedForm())
+# A right-hand side that is affine in the states with state-free coefficients: the states it
+# uses, whether it has a state-free term, whether time enters it.
+struct _CFAffine
+    deps::Set{Symbol}
+    forced::Bool
+    timed::Bool
 end
 
-# Map a raw RHS `Expr` to a Symbolics expression in the state variables. Any
-# maximal state-free subexpression collapses to a single opaque constant (or, if
-# it depends on time, to a term carrying the time variable so time-dependence is
-# detected). A state flowing through a non-arithmetic call, index, or property
-# access cannot be proven linear ⇒ ineligible.
-function _cf_to_sym(ex, states::Set{Symbol}, smap, tvar, ctx::_CFCtx)
-    if !_cf_has_state(ex, states)
-        return _cf_has_t(ex) ? _cf_fresh(ctx) * tvar : _cf_fresh(ctx)
-    end
-    if ex isa Symbol
-        haskey(smap, ex) && return smap[ex]
+# A state that flows through a non-arithmetic call, index, property access, power or
+# denominator, or is multiplied by a state, cannot be proven linear ⇒ ineligible. Nothing is
+# simplified: `y - y` counts as a use of `y`, which can only cost the closed form.
+function _cf_affine(ex, states::Set{Symbol})
+    _cf_has_state(ex, states) || return _CFAffine(Set{Symbol}(), true, _cf_has_t(ex))
+    ex isa Symbol && return _CFAffine(Set([ex]), false, false)
+    ex.head === :call || throw(_NotClosedForm())
+    op = ex.args[1]
+    parts = [_cf_affine(a, states) for a in ex.args[2:end]]
+    deps = union((p.deps for p in parts)...)
+    timed = any(p -> p.timed, parts)
+    op in (:+, :-) && return _CFAffine(deps, any(p -> p.forced, parts), timed)
+    moving = filter(p -> !isempty(p.deps), parts)
+    (op === :* ? length(moving) == 1 : op === :/ && isempty(parts[2].deps)) ||
         throw(_NotClosedForm())
-    elseif ex isa Expr && ex.head === :call
-        op = ex.args[1]
-        op isa Symbol && op in (:+, :-, :*, :/, :^) ||
-            throw(_NotClosedForm())
-        return _cf_apply_op(
-            op,
-            [_cf_to_sym(a, states, smap, tvar, ctx) for a in ex.args[2:end]]
-        )
-    end
-    throw(_NotClosedForm())
+    return _CFAffine(deps, only(moving).forced, timed)
 end
 
 # Replace `signal(t)` calls in a state RHS with the signal's defining expression,
@@ -124,24 +109,10 @@ function _cf_inline_signals(ex, signals::Set{Symbol}, defs, depth::Int)
     )
 end
 
-_cf_is_zero(e) = isequal(Symbolics.expand(e), 0)
-
-function _cf_depends_on(e, svars, tvar)
-    for v in Symbolics.get_variables(e)
-        (
-            isequal(v, Symbolics.value(tvar)) ||
-                any(sv -> isequal(v, Symbolics.value(sv)), svars)
-        ) && return true
-    end
-    return false
-end
-
-const _CLOSED_FORM_LOCK = ReentrantLock()
-
 """
     _detect_closed_form(model) -> ClosedFormPlan
 
-Symbolically identify the largest subset of ODE states that forms a self-contained,
+Identify the largest subset of ODE states that forms a self-contained,
 constant-coefficient linear system with constant forcing — i.e. states whose RHS is
 linear with time-constant coefficients and references only other such states (no
 nonlinear term, no time/dynamic-covariate dependence, no coupling to excluded
@@ -150,13 +121,9 @@ rest are integrated numerically. `mode` is `:diagonal` (the subset's coefficient
 matrix is diagonal — scalar closed form) or `:linear` (general/triangular — matrix-
 exponential action). `cf_states == 1:n` means the whole system is closed-form.
 Anything untraceable is conservatively excluded (numerical is always correct).
-
-Serialized: the Symbolics term caches this drives are process-wide and not thread-safe,
-and racing them silently returns a wrong plan. Runs once per `DataModel`, sub-millisecond.
+Runs once per `DataModel`.
 """
-_detect_closed_form(model) = @lock _CLOSED_FORM_LOCK _detect_closed_form_impl(model)
-
-function _detect_closed_form_impl(model)
+function _detect_closed_form(model)
     de = get_de(model)
     de === nothing && return _NO_CLOSED_FORM
     # Crossing (time-to-event) models need solver-native event detection and
@@ -178,10 +145,8 @@ function _detect_closed_form_impl(model)
     return _cf_plan(states, get_de_lines(de), get_de_signals(de), steps)
 end
 
-# The symbolic part of `_detect_closed_form_impl`, on model-independent argument types
-# (`Vector{Symbol}`, `Vector{Expr}`, `Vector{Symbol}`) so that its compiled code, and the
-# Symbolics code it reaches, can be cached in the package image (src/precompile.jl, #408).
-# Callers hold `_CLOSED_FORM_LOCK`.
+# The analysis itself, on model-independent argument types so that its compiled code can be
+# cached in the package image (src/precompile.jl, #408).
 function _cf_plan(states::Vector{Symbol}, lines::Vector{Expr}, signals::Vector{Symbol}, steps::Vector{Symbol} = Symbol[])
     n = length(states)
     try
@@ -199,40 +164,22 @@ function _cf_plan(states::Vector{Symbol}, lines::Vector{Expr}, signals::Vector{S
         end
         signalset = Set(vcat(signals, steps))
         stateset = Set(states)
-        Symbolics.@variables _t_cf
-        svars = [Symbolics.variable(Symbol("_cf_x", i)) for i in 1:n]
-        smap = Dict(states[i] => svars[i] for i in 1:n)
-        subs = Dict(svars[i] => 0 for i in 1:n)
-        # Per-state: is the RHS linear with time-constant coefficients and constant
-        # forcing? If so record its state dependencies (which svars it uses).
-        candidate = falses(n)
-        deps = [Int[] for _ in 1:n]
-        syms = Vector{Any}(nothing, n)
+        # Per-state: is the RHS linear with time-constant coefficients and constant forcing?
+        aff = Vector{Union{Nothing, _CFAffine}}(nothing, n)
         for i in 1:n
             haskey(state_rhs, states[i]) || continue
             try
-                ctx = _CFCtx(0)
                 ex = _cf_inline_signals(state_rhs[states[i]], signalset, signal_defs, 0)
-                si = _cf_to_sym(ex, stateset, smap, _t_cf, ctx)
-                ok = true
-                d = Int[]
-                for j in 1:n
-                    c = Symbolics.derivative(si, svars[j])
-                    _cf_depends_on(c, svars, _t_cf) && (ok = false; break)  # nonlinear/time-varying coeff
-                    _cf_is_zero(c) || push!(d, j)
-                end
-                ok || continue
-                _cf_depends_on(Symbolics.substitute(si, subs), svars, _t_cf) && continue  # time-varying forcing
-                candidate[i] = true
-                deps[i] = d
-                syms[i] = si
+                a = _cf_affine(ex, stateset)
+                a.timed || (aff[i] = a)
             catch e
                 e isa _NotClosedForm || rethrow(e)
             end
         end
+        deps = [a === nothing ? Int[] : findall(in(a.deps), states) for a in aff]
         # Largest self-contained block: drop any candidate that depends on a
         # non-candidate, to a fixpoint.
-        inblock = copy(candidate)
+        inblock = [a !== nothing for a in aff]
         changed = true
         while changed
             changed = false
@@ -253,7 +200,7 @@ function _cf_plan(states::Vector{Symbol}, lines::Vector{Expr}, signals::Vector{S
         # central). Solved by fast scalar exponentials, so it stays in `:auto`.
         if mode === :linear && length(cf_states) == n == 2
             up = !(2 in deps[1]) ? 1 : (!(1 in deps[2]) ? 2 : 0)
-            if up != 0 && _cf_is_zero(Symbolics.substitute(syms[up], subs))
+            if up != 0 && !aff[up].forced
                 mode = :bateman
             end
         end
@@ -941,56 +888,4 @@ function _cf_build_segments(
         push!(seg_b, b .+ infusion)
     end
     return seg_A, seg_t, seg_x0, seg_b, seg_nodes
-end
-
-# --- Aqua ambiguity disambiguation (SymbolicsDistributionsExt) ---------------
-# Symbolics is a dependency, so `SymbolicsDistributionsExt` loads and overloads
-# `pdf/logpdf/cdf/logcdf/quantile(::Distribution, ::Num|::Arr)`. Those are
-# ambiguous with NoLimits' custom-distribution methods (scalar `::Real`/untyped
-# and array overloads). NoLimits never evaluates these distributions on symbolic
-# inputs, so the methods below exist only to keep resolution unambiguous; they
-# forward (via `invoke`, avoiding self-recursion) to the ordinary handlers. Our
-# owned types stay strictly more specific than the foreign abstract signatures,
-# so no crossed-specificity ambiguities arise.
-# Symbolic scalar types from the two Distributions extensions that load alongside
-# Symbolics (`Num` from SymbolicsDistributionsExt, `BasicSymbolic` from
-# SymbolicUtilsDistributionsExt).
-const _CF_SYM_SCALARS = (Symbolics.Num, Symbolics.SymbolicUtils.BasicSymbolic)
-
-# Untyped-observation distributions (scalar `y::Any`, plus array shapes): their
-# methods sit on the exact union/type below, so disambiguation must too. All three
-# symbolic argument types (`Num`, `BasicSymbolic`, `Arr`) collide with `::Any`.
-for T in (_ObservedStatesMarkovModel, CoarsedObservedStatesMarkovModel),
-        f in (:pdf, :logpdf, :cdf, :logcdf, :quantile)
-
-    for S in _CF_SYM_SCALARS
-        @eval function Distributions.$f(d::$T, x::$S)
-            return invoke(Distributions.$f, Tuple{$T, Any}, d, x)
-        end
-    end
-    @eval function Distributions.$f(d::$T, x::Symbolics.Arr)
-        return invoke(Distributions.$f, Tuple{$T, Any}, d, x)
-    end
-end
-
-# Real-/vector-observation distributions: only `::Num` (<:Real) and `::Arr`
-# collide with their `::Real`/`::AbstractVector` methods.
-for T in (
-            :ContinuousTimeDiscreteStatesHMM, :DiscreteTimeDiscreteStatesHMM,
-            :MVContinuousTimeDiscreteStatesHMM, :MVDiscreteTimeDiscreteStatesHMM,
-            :NormalizingPlanarFlow,
-        ),
-        f in (:pdf, :logpdf, :cdf, :logcdf, :quantile)
-
-    @eval function Distributions.$f(d::$T, x::Symbolics.Num)
-        return invoke(Distributions.$f, Tuple{$T, Real}, d, x)
-    end
-    @eval function Distributions.$f(d::$T, x::Symbolics.Arr)
-        return invoke(Distributions.$f, Tuple{$T, AbstractArray}, d, x)
-    end
-end
-
-# `Flat` defines only `logpdf(::Flat, ::Real)`, so `::Num` is its single collision.
-function Distributions.logpdf(d::Flat, x::Symbolics.Num)
-    return invoke(Distributions.logpdf, Tuple{Flat, Real}, d, x)
 end

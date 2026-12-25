@@ -1676,7 +1676,7 @@ end
 # ---------------------------------------------------------------------------
 # The struct is now defined, so this method can reference it safely.
 
-function _fit_model(
+@once function _fit_model(
         dm::DataModel, method::GHQuadrature, args...;
         theta_0_untransformed::Union{Nothing, ComponentArray} = nothing,
         kwargs...

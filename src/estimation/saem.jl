@@ -293,7 +293,7 @@ end
 _SAEMFGCache(n::Int) = _SAEMFGCache(zeros(n), NaN, zeros(n), false)
 
 function _saem_fg_pass!(c::_SAEMFGCache, f::F, z::AbstractVector{Float64}, p, ::Val{N}) where {F, N}
-    Tg = typeof(ForwardDiff.Tag(f, Float64))
+    Tg = typeof(_nl_tag(_TagLogfTheta(), z))   # not of `f`: its type holds the model, and the likelihood would compile again
     zd = Vector{ForwardDiff.Dual{Tg, Float64, N}}(undef, N)
     @inbounds for i in 1:N
         zd[i] = ForwardDiff.Dual{Tg}(z[i], ntuple(j -> Float64(i == j), Val(N)))
@@ -2700,7 +2700,7 @@ function _saem_autodetect_gaussian_re(dm::DataModel, fixed_names::Vector{Symbol}
     )
 end
 
-function _saem_builtin_closed_form_eligibility(
+@once function _saem_builtin_closed_form_eligibility(
         dm::DataModel,
         re_cov_params::NamedTuple,
         re_mean_params::NamedTuple,
@@ -2912,7 +2912,7 @@ and the RE term occur in `@formulas`/`@preDifferentialEquation` only as two dire
 arguments of the same `+` call (nested sums and products of `exp` count as one sum), never in `@DifferentialEquation`/`@initialDE`, for a
 `Normal`/`MvNormal` RE. Vector REs qualify only when every component is paired.
 """
-function _saem_detect_centering_pairs(
+@once function _saem_detect_centering_pairs(
         dm::DataModel, free_names::Vector{Symbol}; lognormal::Bool = false,
         penalty::NamedTuple = NamedTuple(), extra_objective = nothing,
         lb = nothing, ub = nothing, constants_re::NamedTuple = NamedTuple(), skip_res = (),
@@ -3070,7 +3070,7 @@ end
 
 # SAEM/MCEM `fit_bounds` (see `_fit_bounds_by_name`, #507): the user lb/ub bound the
 # numeric M-step; closed-form targets and non-free parameters keep the declared bounds.
-function _em_fit_bounds(fe, free_names, cf_targets, lb, ub, label::AbstractString)
+@once function _em_fit_bounds(fe, free_names, cf_targets, lb, ub, label::AbstractString)
     numeric = setdiff(free_names, cf_targets)
     lower_t, upper_t = get_bounds_transformed(fe)
     side = function (b, decl, opt)
@@ -3087,7 +3087,7 @@ end
 
 # SAEM/MCEM user lb/ub: a full-length plain vector is named over the free coordinates once,
 # so each M-step sub-problem can take its own subset (#421).
-function _em_named_bounds(b, θt::ComponentArray, free_names, label::AbstractString)
+@once function _em_named_bounds(b, θt::ComponentArray, free_names, label::AbstractString)
     (b === nothing || b isa Number || b isa NamedTuple || b isa ComponentArray) && return b
     ref = _ca_subset(θt, free_names)
     length(b) == length(ref) ||
@@ -3500,7 +3500,7 @@ end
 # Free parameters that scale one normal or log-normal random effect and occur nowhere else. An
 # effect annealed to a fixed one (`anneal_sds`, its start SDs) has no spread to estimate, but its
 # draws hold its mean in place once their SD is small: there the mean is moved with the draws.
-function _saem_scale_terms(dm::DataModel, θ, family::NamedTuple, free_names; anneal_sds = NamedTuple())
+@once function _saem_scale_terms(dm::DataModel, θ, family::NamedTuple, free_names; anneal_sds = NamedTuple())
     terms = _SAEMScaleTerm[]
     model = get_model(dm)
     re_only = _partition_q1_q2_names(model, collect(Symbol, free_names)).q2
@@ -3862,7 +3862,7 @@ struct _SAEMLocationStep{W}
 end
 
 # `nothing` when no parameter qualifies. `skip`: random effects whose draws must not be moved.
-function _saem_location_init(dm::DataModel, batch_infos, family::NamedTuple, free_names, lb, ub, skip)
+@once function _saem_location_init(dm::DataModel, batch_infos, family::NamedTuple, free_names, lb, ub, skip)
     model = get_model(dm)
     fe, re_model = get_fixed(model), get_random(model)
     exprs, re_names = get_re_dist_exprs(re_model), get_re_names(re_model)
@@ -3905,7 +3905,7 @@ end
 # A derivative in a random effect that is not finite, e.g. of `h * log(t)` at t = 0, would stop the
 # numeric M-step at its start for all parameters. The derivatives of the scale step are used where it
 # moves the same entries, because they are compiled.
-function _saem_location_probe(ls, sc, dm, dm_s, batch_infos, θu, b_current, const_cache, ll_cache)
+@once function _saem_location_probe(ls, sc, dm, dm_s, batch_infos, θu, b_current, const_cache, ll_cache)
     ls === nothing && return nothing
     cache = ll_cache isa Vector ? ll_cache[1] : ll_cache
     try
@@ -4047,7 +4047,7 @@ const _SAEM_SCORE_MC_STRICT = 0.25
 # How far the scale step covers the free spreads of the normal-type random effects: 0, all; 1, all,
 # but some without the grid search; 2, not all. A spread that is not covered can stay far below
 # its estimate, where the stopping test passes and the information is indefinite.
-function _saem_spread_level(dm::DataModel, θ, free_names, sc, annealed)
+@once function _saem_spread_level(dm::DataModel, θ, free_names, sc, annealed)
     model = get_model(dm)
     builder = create_random_effect_distribution(get_random(model))
     θn = copy(θ)
@@ -4083,7 +4083,7 @@ end
 # (distance 0). `target` is the estimated maximum, `se` the standard errors (Inf if left out).
 # `nothing` when the draws give no finite value.
 # `offset(x)`: penalty + extra_objective, whose gradient and Hessian belong to the fitted objective.
-function _saem_score_distance(st, A, dm::DataModel, batch_infos, x::Vector{Float64}, lower, upper; offset = nothing)
+@light function _saem_score_distance(st, A, dm::DataModel, batch_infos, x::Vector{Float64}, lower, upper; offset = nothing)
     W = st.W
     w = Float64[_batch_weight(dm, get_inds(info)) for info in batch_infos]
     J = ForwardDiff.jacobian(y -> collect(st.map(y))[W.posF], x)
@@ -4139,7 +4139,7 @@ const _SAEM_SCORE_MAX_COORDS = 30
 # above _LOUIS_MC_RTOL gives `:mc_error`; with `retries` (final check only) the check is first
 # repeated with 2 and 4 times the draws. `draws`: a check from that many E-steps instead, used
 # like the one of `louis = :posterior`.
-function _saem_score_check(
+@once function _saem_score_check(
         st, θt::ComponentArray, names, inv_transform, lower, upper, dm::DataModel, dm_s::DataModel,
         batch_infos, const_cache, sampler, tkwargs, batch_rngs, re_names, last_chain_params,
         nc::Int, serialization, iter::Int; offset = nothing, draws::Int = 0, retries::Bool = false
@@ -5918,7 +5918,7 @@ function _em_lie_closed_form(fe::FixedEffects, target)
     return isempty(p.fixed_eigenvalues) && all(k -> one_interval(p.blocks .== k), p.blocks)
 end
 
-function _saem_builtin_updates_from_smoothed_stats(
+@light function _saem_builtin_updates_from_smoothed_stats(
         dm::DataModel,
         θ::ComponentArray,
         stats,
@@ -6676,7 +6676,7 @@ end
 # the eligibility report, and the RE family map. Shared by `_fit_model(::SAEM)` and the
 # dev_api SAEM primitives so their routing is bit-identical. `extra_objective !== nothing`
 # disables the closed-form path (the M-step is no longer separable), matching the fit.
-function _saem_resolve_closed_form_config(
+@once function _saem_resolve_closed_form_config(
         dm::DataModel, saem::SAEMOptions, extra_objective = nothing;
         label::String = "SAEM", penalty::NamedTuple = NamedTuple(),
         constants::NamedTuple = NamedTuple(), prior_names = Symbol[]
@@ -7118,7 +7118,7 @@ function _saem_mixture_start(
     return θn
 end
 
-function _fit_model(
+@light function _fit_model(
         dm::DataModel, method::_SAEMLike, args...;
         constants::NamedTuple = NamedTuple(),
         constants_re::NamedTuple = NamedTuple(),
@@ -8600,7 +8600,7 @@ end
 # positive value, and what counts as small depends on the scale of the random effect.
 const _SAEM_UNSUPPORTED_SHRINKAGE = 0.9
 
-function _saem_warn_unsupported_re(res::FitResult, dm::DataModel, annealed)
+@once function _saem_warn_unsupported_re(res::FitResult, dm::DataModel, annealed)
     # warns about each random effect it skips (multivariate, no analytic SD)
     residuals = with_logger(() -> _shrinkage_residuals(res, dm, NamedTuple()), NullLogger())
     for (re, (etas, sigmas)) in residuals

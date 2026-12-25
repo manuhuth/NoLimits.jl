@@ -4,7 +4,7 @@ export save_fit, load_fit
 # operations touch JLD2, and those live in NoLimitsJLD2Ext.
 function _jld2_save end
 function _jld2_load end
-using Logging: with_logger, NullLogger
+using Logging: ConsoleLogger, with_logger, NullLogger
 using SciMLBase: EnsembleSerial, EnsembleThreads, EnsembleDistributed
 using Random: default_rng
 

@@ -81,6 +81,7 @@ include("estimation/hmmem.jl")
 include("estimation/Multistart.jl")
 include("estimation/cv.jl")
 include("estimation/serialization.jl")
+include("estimation/stored_code.jl")
 include("estimation/identifiability.jl")
 include("estimation/dev_api.jl")
 include("uq/types.jl")
@@ -107,6 +108,35 @@ include("plotting/plotting_observation_distributions.jl")
 include("plotting/plotting_residuals.jl")
 include("plotting/plotting_random_effects.jl")
 include("plotting/plotting_uq.jl")
+
+# Homes of the methods marked with `@once` and `@light` (utils/extensions.jl).
+module _Interpreted
+    Base.Experimental.@compiler_options compile = min optimize = 0
+end
+module _Light
+    Base.Experimental.@compiler_options optimize = 0
+end
+let once = Dict(_ONCE_METHODS), light = Dict(_LIGHT_METHODS)
+    for (home, methods) in ((_Interpreted, _ONCE_METHODS), (_Light, _LIGHT_METHODS))
+        # shortcut: compiled as usual before Julia 1.12, where `names` cannot list the names from `using`
+        if VERSION >= v"1.12"
+            Core.eval(home, :(import ..NoLimits))
+            for n in names(NoLimits; all = true, imported = true, usings = true)
+                if startswith(String(n), '#') || n in (:eval, :include, :NoLimits, :_Interpreted, :_Light) || !isdefined(NoLimits, n)
+                    continue    # not defined: two packages export the name
+                elseif home === _Light && haskey(once, n) && !haskey(light, n) && getfield(NoLimits, n) isa Function
+                    # a variable, not a constant: keeps the interpreted functions out of the inference of `_Light`
+                    Core.eval(home, :(global $n = NoLimits.$n))
+                else
+                    Core.eval(home, :(import ..NoLimits: $n))
+                end
+            end
+        end
+        foreach(m -> Core.eval(VERSION >= v"1.12" ? home : NoLimits, last(m)), methods)
+    end
+end
+empty!(_ONCE_METHODS)
+empty!(_LIGHT_METHODS)
 # Precompilation workload (outer-optimizer glue, #408, and two fits of a small model); last,
 # so that every method it exercises is defined.
 include("precompile.jl")

@@ -67,6 +67,7 @@ struct _TagHessX end        # both levels of the Hessians in laplace_hess.jl
 struct _TagStX end          # laplace_static.jl: outer pass over (θ[o], b)
 struct _TagStB end          # laplace_static.jl: both b-levels
 struct _TagStP end          # laplace_static.jl: random-effect parameters in θ
+struct _TagSolve end        # every level within an ODE solve (`_solve_retag`)
 
 @inline _tag_eltype(x::AbstractArray) = eltype(x)
 @inline _nl_tag(t, x, ctx...) =
@@ -82,7 +83,7 @@ struct _TagStP end          # laplace_static.jl: random-effect parameters in θ
 # a NoLimits tag is ordered by type instead: the tag whose value type contains the other is inner.
 const _NLTag = Union{
     _TagLogfB, _TagLogfTheta, _TagPriorLogfB, _TagFOCEIPhiB, _TagOnePassX, _TagOnePassFb,
-    _TagOnePassP, _TagJxA, _TagJxGx, _TagJxG, _TagRevB, _TagRevBB, _SAEMScaleTag, _TagHessX,
+    _TagOnePassP, _TagJxA, _TagJxGx, _TagJxG, _TagRevB, _TagRevBB, _SAEMScaleTag, _TagHessX, _TagSolve,
     _TagStX, _TagStB, _TagStP,
 }
 @inline _has_tag(::Type, ::Type) = false
@@ -974,7 +975,7 @@ end
 
 # A nonsmooth outcome puts kinks into the marginal objective, where no Hessian exists: AD takes
 # one side, finite differences average over the kink. The latter stay in use there (#670).
-function _any_nonsmooth_outcome(dm::DataModel, batch_infos, θu, const_cache, ll_cache)
+@once function _any_nonsmooth_outcome(dm::DataModel, batch_infos, θu, const_cache, ll_cache)
     c = ll_cache isa AbstractVector ? first(ll_cache) : ll_cache
     return any(batch_infos) do info
         get_n_b(info) > 0 &&
@@ -984,7 +985,7 @@ end
 
 # Warns (once per fit) when a batch keeps the exact Hessian next to a nonsmooth outcome
 # (`_batch_hmode`).
-function _warn_nonsmooth_fallback(dm::DataModel, batch_infos, θu, const_cache, ll_cache, label)
+@once function _warn_nonsmooth_fallback(dm::DataModel, batch_infos, θu, const_cache, ll_cache, label)
     c = ll_cache isa AbstractVector ? first(ll_cache) : ll_cache
     any(batch_infos) do info
         get_n_b(info) > 0 &&
@@ -4612,7 +4613,7 @@ function _laplace_objective_only_impl(
     return -total
 end
 
-function _fit_model(
+@once function _fit_model(
         dm::DataModel, method::Laplace, args...;
         constants::NamedTuple = NamedTuple(),
         constants_re::NamedTuple = NamedTuple(),
@@ -4971,7 +4972,7 @@ _stale_modes(warm, cold, dm::DataModel; noise = 0.0) =
 # The cold solve can end at a local mode of log f (#646). A batch whose tracked mode has the
 # higher log f, by more than `tol(log f)`, gets it back as the start of the next solve.
 # `tracked[bi] === nothing`: no tracked mode. Returns whether any batch did.
-function _keep_better_modes!(b_star, tracked, logf, tol)
+@once function _keep_better_modes!(b_star, tracked, logf, tol)
     kept = false
     for bi in eachindex(b_star)
         bt = tracked[bi]
@@ -4987,7 +4988,7 @@ end
 # The outer solve in rounds: while the tracked modes are stale, solve again from the cold
 # ones; a restart that does not end lower, or is not `usable`, is dropped for the round it
 # began from.
-function _stale_mode_rounds(evaluate, resolve, stale, restore, sol, niter, usable = _ -> true)
+@once function _stale_mode_rounds(evaluate, resolve, stale, restore, sol, niter, usable = _ -> true)
     r = evaluate(sol, niter)
     for _ in 1:_STALE_MODE_RESTARTS
         stale(r) || break
@@ -5025,7 +5026,7 @@ function _prior_precision(dm::DataModel, info::REBatchInfo, θu, b, const_cache,
     return P
 end
 
-function _mode_singular(
+@once function _mode_singular(
         dm::DataModel, info::REBatchInfo, θu, b, negH, const_cache, llc, edge::Bool, st = nothing
     )
     P = _prior_precision(dm, info, θu, b, const_cache, llc, st)
@@ -5041,7 +5042,7 @@ end
 # (-H singular there), so the optimizer can end on one. Tests -H - τP ≻ 0 per batch at the
 # cold modes; P need not be definite (then the test is close to -H ≻ 0). Returns true when
 # a batch fails.
-function _warn_singular_modes(
+@once function _warn_singular_modes(
         ebe_cache, dm::DataModel, batch_infos, θu::ComponentArray, const_cache, ll_cache,
         label::AbstractString; ghq::Bool = false
     )
@@ -5089,7 +5090,7 @@ function _warn_singular_modes(
     return true
 end
 
-function _fit_laplace_family(
+@once function _fit_laplace_family(
         dm::DataModel, method, hmode::_HessMode, args, fit_kwargs,
         validate_post_transform::V;
         nan_recovery::Symbol,

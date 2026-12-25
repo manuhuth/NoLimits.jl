@@ -125,7 +125,7 @@ function _build_constants_cache(dm::DataModel, constants_re::NamedTuple)
     end
     return REConstantsCache(is_const, scalar_vals, vector_vals, owner)
 end
-function _build_re_batches(dm::DataModel, const_cache::REConstantsCache)
+@light function _build_re_batches(dm::DataModel, const_cache::REConstantsCache)
     cache = dm.re_group_info.laplace_cache
     cache === nothing && return dm.pairing
     re_names = cache.re_names
@@ -211,7 +211,7 @@ effects. `batch_infos` is a `Vector{REBatchInfo}`; `const_cache` is the `REConst
 levels fixed through `constants_re` (pass `NamedTuple()` for none). This is the entry point for
 walking the random-effect structure when assembling a custom estimator.
 """
-function build_re_batch_infos(dm::DataModel, constants_re::Union{NamedTuple, AbstractDict})
+@light function build_re_batch_infos(dm::DataModel, constants_re::Union{NamedTuple, AbstractDict})
     constants_re = _normalize_constants_re(dm, _as_namedtuple(constants_re))
     const_cache = _build_constants_cache(dm, constants_re)
     pairing = _build_re_batches(dm, const_cache)
@@ -390,7 +390,7 @@ function _chart_batch_info(info::REBatchInfo, cdims::Vector{Int}, kinds::Vector{
     return REBatchInfo(info.inds, identity.(re_info), pos)
 end
 
-function _chart_batch_infos(dm::DataModel, infos::AbstractVector; logs::Bool = false)
+@once function _chart_batch_infos(dm::DataModel, infos::AbstractVector; logs::Bool = false)
     cache = dm.re_group_info.laplace_cache
     (cache === nothing || isempty(infos)) && return infos
     cdims, kinds = _chart_dims(dm), _chart_kinds(dm, logs)
@@ -401,7 +401,7 @@ _chart_batch_info(dm::DataModel, info::REBatchInfo; logs::Bool = false) =
     only(_chart_batch_infos(dm, REBatchInfo[info]; logs))
 
 # Chart-layout batch infos of the Laplace family (as `build_re_batch_infos`).
-function _build_re_chart_batch_infos(dm::DataModel, constants_re; logs::Bool = false)
+@once function _build_re_chart_batch_infos(dm::DataModel, constants_re; logs::Bool = false)
     pairing, infos, const_cache = build_re_batch_infos(dm, constants_re)
     return pairing, _chart_batch_infos(dm, infos; logs), const_cache
 end

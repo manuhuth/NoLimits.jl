@@ -560,3 +560,66 @@ end
     )
     @test out === r
 end
+
+@testset "store_compiled: the next session loads the code" begin
+    depot = mktempdir()
+    script = tempname() * ".jl"
+    write(
+        script, """
+        using NoLimits, DataFrames, Distributions
+        model = @Model begin
+            @fixedEffects begin
+                a = RealNumber(1.0)
+                σ = RealNumber(0.5, scale=:log)
+            end
+            @covariates begin t = Covariate() end
+            @randomEffects begin
+                η = RandomEffect(Normal(a, 1.0); column=:ID)
+            end
+            @formulas begin y ~ Normal(η, σ) end
+        end
+        df = DataFrame(ID = repeat(["kolibri1", "kolibri2", "kolibri3"]; inner = 3), t = repeat(0.0:2.0, 3), y = [1.0, 1.2, 0.9, 2.0, 1.7, 2.1, 0.3, 0.6, 0.2])
+        dm = DataModel(model, df; primary_id = :ID, time_col = :t)
+        if ARGS[1] == "store"
+            store_compiled(dm, NoLimits.Laplace())
+            files = [joinpath(r, f) for (r, _, fs) in walkdir(joinpath(first(DEPOT_PATH), "nolimits_code")) for f in fs]
+            println(length(files), " ", any(f -> occursin("kolibri", String(read(f))), files))
+        else
+            t = @timed fit_model(dm, NoLimits.Laplace())
+            println(count(k -> startswith(k.name, "NLC_"), collect(keys(Base.loaded_modules))), " ", t.compile_time < 3, " ", get_objective(t.value))
+        end
+        """
+    )
+    # the last line of the output of a new session with its own first depot
+    session(mode) = split(
+        last(
+            split(
+                readchomp(
+                    addenv(
+                        `$(Base.julia_cmd()) --project=$(Base.active_project()) $script $mode`,
+                        "JULIA_DEPOT_PATH" => join([depot; DEPOT_PATH], Sys.iswindows() ? ';' : ':')
+                    )
+                ), '\n'
+            )
+        )
+    )
+    n, data_left = session("store")
+    @test parse(Int, n) >= 3        # project, source and compiled code
+    @test data_left == "false"
+    loaded, fast, objective = session("fit")
+    @test loaded == "1"
+    @test fast == "true"
+    root = joinpath(depot, "nolimits_code")
+    @test NoLimits._is_private(root)
+    Sys.iswindows() || chmod(root, 0o755)   # open to others: not read
+    loaded, _, objective2 = session("fit")
+    @test loaded == (Sys.iswindows() ? "1" : "0")
+    @test objective == objective2
+    if Sys.islinux()   # the folder of another user, which cannot be listed, does not stop `@Model`
+        rm(root; recursive = true)
+        symlink("/root", root)
+        pushfirst!(DEPOT_PATH, depot)
+        @test NoLimits._use_stored_code((nothing,)) === nothing
+        popfirst!(DEPOT_PATH)
+    end
+end

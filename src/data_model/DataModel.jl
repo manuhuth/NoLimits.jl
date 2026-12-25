@@ -523,7 +523,7 @@ end
 
 _has_observations(dm) = _has_observations(get_df(dm), dm.config)
 
-function _validate_schema(model, df, config::DataModelConfig)
+@light function _validate_schema(model, df, config::DataModelConfig)
     _require_col(df, config.primary_id, "primary id")
     _require_col(df, config.time_col, "time")
     _require_cols(df, config.obs_cols)
@@ -811,7 +811,7 @@ function _count_observation_vectors(df, config::DataModelConfig, col::Symbol)
     return n_nonmissing, n_vectors, n_nonvectors
 end
 
-function _validate_observed_markov_coarsed_usage(model, df, config::DataModelConfig)
+@light function _validate_observed_markov_coarsed_usage(model, df, config::DataModelConfig)
     isempty(config.obs_cols) && return nothing
     _has_observed_markov_outcomes(model) || return nothing
     obs_probe = _probe_first_observation_distributions(
@@ -1735,6 +1735,54 @@ _masked_obs(df, obs_cols) = NamedTuple(c => map(_mask_cell, _get_col(df, c)) for
 _mask_cell(y) = y
 _mask_cell(y::AbstractArray) = _MaskedCell(y)
 
+# Every solve restarts from the t0 rates, also one that the AD rules start on their own
+# (Enzyme's sensitivity re-solve would otherwise begin with the end-of-solve rates).
+struct _EventReset
+    has_infusions::Bool
+    rates::Vector{Float64}
+    init_rates::Vector{Float64}
+end
+function (r::_EventReset)(c, u, t, integrator)
+    r.has_infusions && copyto!(r.rates, r.init_rates)
+    SciMLBase.u_modified!(integrator, false)
+    return nothing
+end
+
+struct _EventAffect
+    resets::Dict{Float64, Vector{Tuple{Int, Float64}}}
+    bolus::Dict{Float64, Vector{Float64}}
+    rate_deltas::Dict{Float64, Vector{Float64}}
+    rates::Vector{Float64}
+end
+function (a::_EventAffect)(integrator)
+    t = integrator.t
+    if haskey(a.resets, t)
+        for (idx, val) in a.resets[t]
+            integrator.u[idx] = val
+        end
+    end
+    if haskey(a.bolus, t)
+        delta = a.bolus[t]
+        for j in eachindex(delta)
+            dj = delta[j]
+            dj == 0.0 && continue
+            integrator.u[j] += dj
+        end
+    end
+    if haskey(a.rate_deltas, t)
+        delta = a.rate_deltas[t]
+        for j in eachindex(delta)
+            dj = delta[j]
+            dj == 0.0 && continue
+            a.rates[j] += dj
+        end
+    end
+    return nothing
+end
+const _NO_EVENTS_CB = PresetTimeCallback(
+    Float64[], _EventAffect(Dict(), Dict(), Dict(), Float64[]); initialize = _EventReset(false, Float64[], Float64[])
+)
+
 # `t0` is the individual's actual integration start (see the `tspan` construction in
 # `_data_model`): only events recorded exactly there are folded into u0 / the initial
 # infusion rates, every later event becomes a PresetTimeCallback at its own time.
@@ -1752,7 +1800,7 @@ function _build_callbacks(
     evt_idx = findall(!=(0), evid)
     isempty(evt_idx) && return nothing
 
-    tvals = _get_col(df, config.time_col)[rows][evt_idx]
+    tvals = Float64.(_get_col(df, config.time_col)[rows][evt_idx])   # one callback type for all models
     amt = _get_col(df, config.amt_col)[rows][evt_idx]
     rate = _get_col(df, config.rate_col)[rows][evt_idx]
     cmt = _get_col(df, config.cmt_col)[rows][evt_idx]
@@ -1875,39 +1923,8 @@ function _build_callbacks(
     infusion_rates .+= init_rate_starts
     init_infusion_rates = copy(infusion_rates)
     has_infusions = !isempty(rate_delta_by_time) || any(!iszero, init_infusion_rates)
-    # Every solve restarts from the t0 rates, also one that the AD rules start on their own
-    # (Enzyme's sensitivity re-solve would otherwise begin with the end-of-solve rates).
-    reset_rates! = function (c, u, t, integrator)
-        has_infusions && copyto!(infusion_rates, init_infusion_rates)
-        SciMLBase.u_modified!(integrator, false)
-        return nothing
-    end
-
-    affect! = function (integrator)
-        t = integrator.t
-        if haskey(reset_by_time, t)
-            for (idx, val) in reset_by_time[t]
-                integrator.u[idx] = val
-            end
-        end
-        if haskey(bolus_by_time, t)
-            delta = bolus_by_time[t]
-            for j in eachindex(delta)
-                dj = delta[j]
-                dj == 0.0 && continue
-                integrator.u[j] += dj
-            end
-        end
-        if haskey(rate_delta_by_time, t)
-            delta = rate_delta_by_time[t]
-            for j in eachindex(delta)
-                dj = delta[j]
-                dj == 0.0 && continue
-                infusion_rates[j] += dj
-            end
-        end
-        return nothing
-    end
+    reset_rates! = _EventReset(has_infusions, infusion_rates, init_infusion_rates)
+    affect! = _EventAffect(reset_by_time, bolus_by_time, rate_delta_by_time, infusion_rates)
 
     times = unique!(
         vcat(
@@ -2032,7 +2049,7 @@ _has_infusions(e::EventCallbacks) = !isempty(e.rate_delta_by_time) || any(!iszer
 # Non-DE models ignore event rows, so their RE levels come from observation rows only.
 _re_rows(model, rows, obs_rows) = (model.de.de === nothing && !isempty(obs_rows)) ? obs_rows : rows
 
-function _build_re_groups(model, df, rows)
+@once function _build_re_groups(model, df, rows)
     groups = get_re_groups(model.random.random)
     re_names = get_re_names(model.random.random)
     pairs = Pair{Symbol, Any}[]
@@ -2044,7 +2061,7 @@ function _build_re_groups(model, df, rows)
     return NamedTuple(pairs)
 end
 
-function _build_re_group_info(model, df, individuals, row_groups::RowGroups, re_correlation = nothing)
+@light function _build_re_group_info(model, df, individuals, row_groups::RowGroups, re_correlation = nothing)
     re_names = get_re_names(model.random.random)
     isempty(re_names) && re_correlation !== nothing &&
         error("re_correlation needs a model with random effects.")
@@ -2122,7 +2139,7 @@ function _build_re_group_info(model, df, individuals, row_groups::RowGroups, re_
     )
 end
 
-function _build_pairing(individuals, model)
+@light function _build_pairing(individuals, model)
     n = length(individuals)
     n == 0 && return PairingInfo(Int[], Vector{Vector{Int}}())
     uf = UnionFind(n)
@@ -2165,7 +2182,7 @@ function _batch_positions!(batch_ids::Vector{Int}, batches::Vector{Vector{Int}})
     return batch_ids
 end
 
-function _build_laplace_re_cache(model, individuals, values_nt, re_correlation = nothing)
+@light function _build_laplace_re_cache(model, individuals, values_nt, re_correlation = nothing)
     re_names = get_re_names(model.random.random)
     isempty(re_names) && return nothing
     nre = length(re_names)
@@ -2386,7 +2403,9 @@ observation counts, and saveat-mode resolution.
 Every column keyword also accepts a `String` (`time_col = "TIME"`), which is convenient
 from the Python and R bindings.
 """
-function DataModel(
+DataModel(model, df; kwargs...)
+
+@once function DataModel(
         model,
         df;
         primary_id::Union{Nothing, Symbol, AbstractString} = nothing,

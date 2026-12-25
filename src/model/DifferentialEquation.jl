@@ -264,11 +264,12 @@ end
 function _de_state_at(w::_RKSol, idx, t)
     sol = w.sol
     f! = sol.prob.f.f
+    raw = f! isa _ErasedRHS ? f!.raw : f!
     # shortcut: infusion rates are mutated during the solve, so those models keep the
     # interpolant; look the rates up at `t` for a real version
-    if !(f! isa DERHSFlat)
-        isempty(f!.infusion_rates) || return _de_state_at(sol, idx, t)
-        f! = f!.f!
+    if !(raw isa DERHSFlat)
+        isempty(raw.infusion_rates) || return _de_state_at(sol, idx, t)
+        f! isa _ErasedRHS || (f! = f!.f!)
     end
     _de_check_after_start(sol, t)
     _de_check_before_end(sol, t)

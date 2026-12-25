@@ -2585,7 +2585,7 @@ Resolve the free fixed effects (those not in `constants`), the transform pair, t
 constants-applied transformed vector, the free parameters' initial transformed values, and the
 free→full index map. `theta0_untransformed` overrides the model's initial natural-scale values.
 """
-function free_parameter_layout(
+@once function free_parameter_layout(
         fe::FixedEffects; constants::Union{NamedTuple, AbstractDict} = NamedTuple(),
         theta0_untransformed = nothing
     )

@@ -156,18 +156,18 @@ function _focei_stream_rows(
 end
 
 # adds P' g and P' H P (H: upper triangle) of one individual; `Ps === nothing`: P is the identity
-function _focei_stream_expand!(gb, Hb, ::Nothing, g, H)
+function _focei_stream_expand!(gb, Hb, ::Type, ::Nothing, g, H)
     gb .+= g
     for j in eachindex(g), i in 1:j
         Hb[i, j] += H[i, j]
     end
     return nothing
 end
-function _focei_stream_expand!(gb, Hb, Ps::Tuple, g, H)
+function _focei_stream_expand!(gb, Hb, ::Type{V}, Ps::Tuple, g, H) where {V}
     P, rest = first(Ps), Base.tail(Ps)
     M, nb = length(g), length(gb)
-    ge = [_dual_expand(rest, x) for x in g]
-    He = [_dual_expand(rest, H[min(i, j), max(i, j)]) for i in 1:M, j in 1:M]
+    ge = [_dual_expand(V, rest, x) for x in g]
+    He = [_dual_expand(V, rest, H[min(i, j), max(i, j)]) for i in 1:M, j in 1:M]
     @inbounds for k in 1:M, a in 1:nb
         gb[a] += P[k][a] * ge[k]
     end
@@ -218,7 +218,7 @@ function _focei_stream_ind!(gb, Hb, ri, m, θ, η, cache, const_cov, os, vrows, 
         )
         r = _focei_stream_rows(obs_f, ctx, const_cov, os, vrows, D)
         r === nothing && return nothing
-        _focei_stream_expand!(gb, Hb, nothing, r[1], r[2])
+        _focei_stream_expand!(gb, Hb, D, nothing, r[1], r[2])
         return convert(T, r[3])
     end
     xc, Ps = s
@@ -227,6 +227,7 @@ function _focei_stream_ind!(gb, Hb, ri, m, θ, η, cache, const_cov, os, vrows, 
     # A Poisson rate z₁z₂ with z₁ = 0 has no finite score. It counts only where the Jacobian in the
     # effects is not 0, which the inputs do not show: the default path decides.
     (all(isfinite, r[1]) && all(isfinite, r[2])) || return nothing
-    _focei_stream_expand!(gb, Hb, Ps, r[1], r[2])
-    return convert(T, _dual_expand(Base.tail(Ps), r[3]))
+    V = ForwardDiff.valtype(D)      # number type below the direction of the row inputs
+    _focei_stream_expand!(gb, Hb, V, Ps, r[1], r[2])
+    return convert(T, _dual_expand(V, Base.tail(Ps), r[3]))
 end

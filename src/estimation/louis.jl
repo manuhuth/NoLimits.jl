@@ -149,6 +149,13 @@ function _louis_remainder_dm(dm::DataModel, batch_infos, re_names, re::Symbol)
     )
 end
 
+# All parts share one tag (see `_nl_tag`): with the default tag, which holds the functor, each of
+# them would compile the likelihood again.
+_louis_hcfg(f, res, z) = ForwardDiff.HessianConfig(f, res, z, ForwardDiff.Chunk(z), _nl_tag(_TagLogfTheta(), z))
+_louis_gcfg(f, z) = ForwardDiff.GradientConfig(f, z, ForwardDiff.Chunk(z), _nl_tag(_TagLogfTheta(), z))
+_louis_hessian!(res, f, z, cfg) = ForwardDiff.hessian!(res, f, z, cfg, Val(false))
+_louis_gradient!(res, f, z, cfg) = ForwardDiff.gradient!(res, f, z, cfg, Val(false))
+
 # Remainder parts of one batch: functor, row of its fixed effect, buffers and configs.
 function _louis_remainders(mk, dms, pairs, upos_of, posF, loc_obs, info::REBatchInfo, bi::Int)
     out = NamedTuple[]
@@ -161,7 +168,7 @@ function _louis_remainders(mk, dms, pairs, upos_of, posF, loc_obs, info::REBatch
         push!(
             out, (;
                 f, z, res, row = findfirst(==(upos_of[p.fe]), posF),
-                hcfg = ForwardDiff.HessianConfig(f, res, z), gcfg = ForwardDiff.GradientConfig(f, z),
+                hcfg = _louis_hcfg(f, res, z), gcfg = _louis_gcfg(f, z),
             )
         )
     end
@@ -171,7 +178,7 @@ end
 # Adds the remainder part c to the row of its fixed effect in g and H; the Hessian follows
 # the thinning of the observation part.
 function _louis_add_remainder!(g, H, c, loc_obs, hess::Bool)
-    r = hess ? ForwardDiff.hessian!(c.res, c.f, c.z, c.hcfg) : ForwardDiff.gradient!(c.res, c.f, c.z, c.gcfg)
+    r = hess ? _louis_hessian!(c.res, c.f, c.z, c.hcfg) : _louis_gradient!(c.res, c.f, c.z, c.gcfg)
     gp, Hp = ForwardDiff.DiffResults.gradient(r), ForwardDiff.DiffResults.hessian(r)
     g[c.row] += gp[end]
     @inbounds for (e, j) in enumerate(loc_obs)
@@ -241,7 +248,7 @@ function _louis_positions(u::ComponentArray, names)
     return Int[Int(i) for n in names for i in vec(collect(getproperty(ix, n)))]
 end
 
-function _louis_work(
+@once function _louis_work(
         dm::DataModel, batch_infos, map::_LouisThetaMap, const_cache, ll_cache, x::Vector{Float64};
         shift::Bool = true, segments::Int = 0
     )
@@ -271,20 +278,20 @@ function _louis_work(
     has_re = !isempty(loc_re)
     fr = has_re ? [mk(_re_logpdf_batch, dm, bi, loc_re) for bi in nbi] : nothing
     rres = has_re ? [ForwardDiff.DiffResults.HessianResult(zr) for _ in 1:nb] : nothing
-    rcfg = has_re ? [ForwardDiff.HessianConfig(fr[bi], rres[bi], zr) for bi in 1:nb] : nothing
+    rcfg = has_re ? [_louis_hcfg(fr[bi], rres[bi], zr) for bi in 1:nb] : nothing
     has_v = has_re && any(sh -> any(!=(1.0), sh[4]), Iterators.flatten(shifts))
     zv = has_v ? [zeros(length(zr) + length(shifts[bi])) for bi in 1:nb] : nothing
     frv = has_v ? [_LouisLevelWeighted(fr[bi]) for bi in 1:nb] : nothing
     vres = has_v ? [ForwardDiff.DiffResults.HessianResult(zv[bi]) for bi in 1:nb] : nothing
-    vcfg = has_v ? [ForwardDiff.HessianConfig(frv[bi], vres[bi], zv[bi]) for bi in 1:nb] : nothing
+    vcfg = has_v ? [_louis_hcfg(frv[bi], vres[bi], zv[bi]) for bi in 1:nb] : nothing
     has_obs = !isempty(loc_obs)
     fo = has_obs ? [mk(_mcem_obs_logf_batch, dm, bi, loc_obs) for bi in nbi] : nothing
     ores = has_obs ? [ForwardDiff.DiffResults.HessianResult(zo) for _ in 1:nb] : nothing
-    ocfg = has_obs ? [ForwardDiff.HessianConfig(fo[bi], ores[bi], zo) for bi in 1:nb] : nothing
-    ogcfg = has_obs ? [ForwardDiff.GradientConfig(fo[bi], zo) for bi in 1:nb] : nothing
+    ocfg = has_obs ? [_louis_hcfg(fo[bi], ores[bi], zo) for bi in 1:nb] : nothing
+    ogcfg = has_obs ? [_louis_gcfg(fo[bi], zo) for bi in 1:nb] : nothing
     weighted = get_likelihood_weights(dm) !== nothing && has_obs
     fu = weighted ? [mk(_mcem_obs_logf_batch, _sampling_dm(dm), bi, loc_obs) for bi in nbi] : nothing
-    gcfg = weighted ? [ForwardDiff.GradientConfig(fu[bi], zo) for bi in 1:nb] : nothing
+    gcfg = weighted ? [_louis_gcfg(fu[bi], zo) for bi in 1:nb] : nothing
     dms = [has_obs ? _louis_remainder_dm(dm, batch_infos, re_names, p.re) : nothing for p in pairs]
     fc = [_louis_remainders(mk, dms, pairs, upos_of, posF, loc_obs, batch_infos[bi], bi) for bi in nbi]
     gw = [zeros(q) for _ in 1:nb]
@@ -359,18 +366,18 @@ function _louis_batch!(W::_LouisWork, bi::Int, u::Vector{Float64}, draws, ws, ca
             end
         end
         if W.fr !== nothing
-            r = lvl ? ForwardDiff.hessian!(W.vres[bi], W.frv[bi], zv, W.vcfg[bi]) :
-                ForwardDiff.hessian!(W.rres[bi], W.fr[bi], zr, W.rcfg[bi])
+            r = lvl ? _louis_hessian!(W.vres[bi], W.frv[bi], zv, W.vcfg[bi]) :
+                _louis_hessian!(W.rres[bi], W.fr[bi], zr, W.rcfg[bi])
             isfinite(ForwardDiff.DiffResults.value(r)) || return false
             _louis_add!(g, H, W.loc_re, r)
         end
         if W.fo !== nothing
-            ro = rem(s - 1, W.thin[]) == 0 ? ForwardDiff.hessian!(W.ores[bi], W.fo[bi], zo, W.ocfg[bi]) :
-                ForwardDiff.gradient!(W.ores[bi], W.fo[bi], zo, W.ogcfg[bi])
+            ro = rem(s - 1, W.thin[]) == 0 ? _louis_hessian!(W.ores[bi], W.fo[bi], zo, W.ocfg[bi]) :
+                _louis_gradient!(W.ores[bi], W.fo[bi], zo, W.ogcfg[bi])
             isfinite(ForwardDiff.DiffResults.value(ro)) || return false
             if weighted
                 gu .= g
-                gou = ForwardDiff.gradient!(W.gbuf[bi], W.fu[bi], zo, W.gcfg[bi])
+                gou = _louis_gradient!(W.gbuf[bi], W.fu[bi], zo, W.gcfg[bi])
                 @inbounds for (a, i) in enumerate(W.loc_obs)
                     gu[i] += gou[a]
                 end
@@ -649,7 +656,7 @@ const _LOUIS_DRAWS = 500
 
 # Louis state of one fit: its own likelihood cache (the fit's caches are never touched),
 # work buffers and the running averages of S and the per-batch scores.
-function _louis_init(
+@once function _louis_init(
         dm::DataModel, batch_infos, map::_LouisThetaMap, const_cache, x::Vector{Float64};
         ode_args, ode_kwargs, serialization, shift::Bool = true, segments::Int = 0
     )
@@ -717,7 +724,7 @@ end
 # fixed and each chain continues in ONE sampler call per batch of n_iter E-steps (k sweeps or
 # Turing steps each, the last kept, as in the fit), from copies of the last chain states and
 # per-batch RNGs. All draws enter one equal-weight average; the fit's state is untouched.
-function _saem_louis_postfit!(
+@once function _saem_louis_postfit!(
         st, dm::DataModel, dm_s::DataModel, batch_infos, θu, x::Vector{Float64}, const_cache,
         sampler, tkwargs, batch_rngs, re_names, warm_start, last_chain_params,
         nc::Int, serialization, n_iter::Int, iter::Int

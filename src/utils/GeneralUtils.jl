@@ -5,6 +5,7 @@ export rowsoftmax
 using ForwardDiff
 import DiffEqBase
 import Roots
+using LinearSolve: LUFactorization
 import DataFrames
 import DataInterpolations
 
@@ -209,7 +210,8 @@ struct _DefaultODEAlg
 end
 # `dtfac = 1`: OrdinaryDiffEqCore < 4.20 saves the states of a step that ends at a stop time (an event)
 # at a wrong time when the pair changes the step size there while it switches the method.
-_stiff_pair() = AutoTsit5(Rodas5P(; autodiff = AutoForwardDiff(; chunksize = 1)); dtfac = 1)
+# `LUFactorization`: the default linear solver holds all linear solvers and compiles three times as long.
+_stiff_pair() = AutoTsit5(Rodas5P(; autodiff = AutoForwardDiff(; chunksize = 1), linsolve = LUFactorization()); dtfac = 1)
 
 _resolve_ode_alg(alg, dm) = alg
 _resolve_ode_alg(::Nothing, dm) = _DefaultODEAlg(_ode_stiff_at_start(dm), nothing)
@@ -221,7 +223,7 @@ function _ode_solve(prob, alg::_DefaultODEAlg, args, reset!; kw...)
     _nl_within_enzyme(nothing) && return solve(prob, _stiff_pair(), args...; kw...)
     if alg.probe !== nothing
         # the pair's stiffness test without its stiff partner
-        sol = Base.inferencebarrier(solve)(prob, AutoTsit5(Tsit5()), args...; kw..., save_everystep = true)
+        sol = Base.inferencebarrier(solve)(_ll_erase(prob), AutoTsit5(Tsit5()), args...; kw..., save_everystep = true)
         alg.probe .+= (length(sol.alg_choice), count(==(2), sol.alg_choice))
         return sol
     elseif !alg.stiff
@@ -231,7 +233,7 @@ function _ode_solve(prob, alg::_DefaultODEAlg, args, reset!; kw...)
         SciMLBase.successful_retcode(sol) && return sol
         reset! === nothing || reset!()
     end
-    return Base.inferencebarrier(solve)(prob, _stiff_pair(), args...; kw...)
+    return Base.inferencebarrier(solve)(_ll_erase(prob), _stiff_pair(), args...; kw...)
 end
 
 # Solve with `alg`; when that attempt fails and a `fallback` algorithm is configured

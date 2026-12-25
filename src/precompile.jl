@@ -56,6 +56,27 @@ function _pc_try(f, strict::Bool)
     return nothing
 end
 
+# Solves of one numerical ODE model for the numbers of partials that Laplace, FOCEI and SAEM use:
+# n active random effects, m active ODE parameters.
+const _PC_WIDTHS = [
+    (); [(n,) for n in 1:7]; [(n, n) for n in 1:4]; [(m, 1, 1) for m in 1:7]; [(n, m) for n in 1:4 for m in n:(n + 3) if m != n]
+]
+const _PC_STIFF_WIDTHS = [(), (3,), (2, 2), (3, 3)]
+function _pc_ode_solves(dm)
+    θ = get_θ0_untransformed(get_fixed(get_model(dm)))
+    cache = _build_ll_cache_single(dm; force_saveat = true)
+    stiff = _build_ll_cache_single(dm; force_saveat = true, alg = _DefaultODEAlg(true, nothing))
+    _loglikelihood_individual(dm, 1, θ, _build_mean_eta(dm, θ)[1], cache)
+    prob = cache.prob_templates[1]
+    # `p = [k, c]`: with a large `k` and a small `c` the stiff method runs, which compiles its dynamic calls
+    for (c, widths, p) in ((cache, _PC_WIDTHS, prob.p), (stiff, _PC_STIFF_WIDTHS, prob.p .* [10.0, 1.0e-3])), w in widths
+        T = _solve_dual(w...)
+        sol = _ll_ode_solve_baked(c, _ll_solver_prob(prob, T.(prob.u0), T.(p)), _ErasedReset(nothing))
+        SciMLBase.successful_retcode(sol) && (c === cache || sol.stats.njacs > 0) || error("workload solve $w failed")
+    end
+    return nothing
+end
+
 function _precompile_workload(; strict::Bool = false)
     # Laplace and FOCEI: default outer LBFGS, `(; maxiters, reltol)`, with and without bounds
     # (with bounds OptimizationOptimJL wraps the optimizer in `Fminbox`).
@@ -150,7 +171,7 @@ function _precompile_workload(; strict::Bool = false)
             )
         )
         df = DataFrame(ID = [1, 1, 2, 2], t = [0.0, 1.0, 0.0, 1.0], y = [1.0, 0.7, 1.1, 0.8])
-        Base.CoreLogging.with_logger(Base.CoreLogging.NullLogger()) do
+        with_logger(ConsoleLogger(IOBuffer())) do    # compiles the printing of the notes as well
             dm = Base.invokelatest(DataModel, m, df; primary_id = :ID, time_col = :t)
             for method in (Laplace(), SAEM(; progress = false))
                 Base.invokelatest(fit_model, dm, method; rng = Xoshiro(1))
@@ -158,21 +179,67 @@ function _precompile_workload(; strict::Bool = false)
         end
         empty!(_warned_numeric_re_group_cols)   # else the image holds the note back in every session
     end
-    # Symbolic closed-form ODE detection (argument types are model-independent):
+    # Numerically solved ODE models (saturable elimination), without and with a later dose.
+    _pc_try(strict) do
+        m = Core.eval(
+            @__MODULE__, :(
+                @Model begin
+                    @fixedEffects begin
+                        a = RealNumber(0.0)
+                        b = RealNumber(0.5, scale = :log)
+                        ω = RealNumber(0.3, scale = :log)
+                        σ = RealNumber(0.4, scale = :log)
+                    end
+                    @covariates begin
+                        t = Covariate()
+                    end
+                    @randomEffects begin
+                        η = RandomEffect(Normal(a, ω); column = :ID)
+                    end
+                    @preDifferentialEquation begin
+                        k = exp(η)
+                        c = b
+                    end
+                    @DifferentialEquation begin
+                        D(x1) ~ -k * x1 / (c + x1)
+                    end
+                    @initialDE begin
+                        x1 = 1.0
+                    end
+                    @formulas begin
+                        y ~ Normal(x1(t), σ)
+                    end
+                end
+            )
+        )
+        df = DataFrame(
+            ID = repeat(1:3; inner = 4), t = repeat([0.0, 0.5, 1.0, 2.0], 3), EVID = repeat([0, 0, 1, 0], 3),
+            AMT = repeat([0.0, 0.0, 1.0, 0.0], 3), RATE = 0.0, CMT = 1,
+            y = [1.0, 0.7, missing, 0.9, 1.1, 0.8, missing, 1.0, 0.9, 0.5, missing, 0.7]
+        )
+        Base.CoreLogging.with_logger(Base.CoreLogging.NullLogger()) do
+            for dm in (
+                    Base.invokelatest(DataModel, m, df; primary_id = :ID, time_col = :t, evid_col = :EVID),
+                    Base.invokelatest(DataModel, m, df[df.EVID .== 0, [:ID, :t, :y]]; primary_id = :ID, time_col = :t),
+                )
+                Base.invokelatest(_pc_ode_solves, dm)
+            end
+        end
+        empty!(_warned_numeric_re_group_cols)
+    end
+    # Closed-form ODE detection (argument types are model-independent):
     # a diagonal, a Bateman (1-cmt oral) and a nonlinear (ineligible) system.
     _pc_try(strict) do
-        @lock _CLOSED_FORM_LOCK begin
-            _cf_plan([:x], Expr[:(D(x) ~ -k * x + r)], Symbol[])
-            _cf_plan(
-                [:depot, :center],
-                Expr[:(D(depot) ~ -ka * depot), :(D(center) ~ ka * depot - (CL / V) * center)],
-                Symbol[]
-            )
-            _cf_plan(
-                [:x], Expr[:(inp(t) = a * exp(-b * t)), :(D(x) ~ r * x * (1 - x / K) + inp(t))],
-                [:inp]
-            )
-        end
+        _cf_plan([:x], Expr[:(D(x) ~ -k * x + r)], Symbol[])
+        _cf_plan(
+            [:depot, :center],
+            Expr[:(D(depot) ~ -ka * depot), :(D(center) ~ ka * depot - (CL / V) * center)],
+            Symbol[]
+        )
+        _cf_plan(
+            [:x], Expr[:(inp(t) = a * exp(-b * t)), :(D(x) ~ r * x * (1 - x / K) + inp(t))],
+            [:inp]
+        )
     end
     return nothing
 end

@@ -285,7 +285,7 @@ end
         for j in eachindex(xs)
             xc = NoLimits._dual_seed(xs[j], lv, ms, j)
             @test ForwardDiff.npartials(xc) >= 1
-            y = NoLimits._dual_expand(Ps, xc)
+            y = NoLimits._dual_expand(eltype(xs), Ps, xc)
             @test y isa eltype(xs)
             @test flat(y) == flat(xs[j])
         end
@@ -297,6 +297,12 @@ end
         @test ys isa Vector{eltype(xs)}
         @test map(flat, ys) == map(flat, xs)
     end
+end
+
+@testset "the maps of the optimizer are not interpreted" begin
+    # A function that a method marked with `@once` creates would be interpreted in every evaluation.
+    maps = NoLimits._precondition_maps(nothing, (), [1.0], getaxes(ComponentArray(a = 1.0)), false)
+    @test all(f -> parentmodule(typeof(f)) === NoLimits, maps[3:4])
 end
 
 @testset "loglikelihood skips missing scalar observables (non-ODE regression)" begin

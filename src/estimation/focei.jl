@@ -1561,7 +1561,7 @@ end
 
 # First outcome distribution FOCEI cannot handle (at the initial values and the default
 # inner start), or nothing.
-function _focei_unsupported_dist(dm::DataModel; ode_args::Tuple, ode_kwargs::NamedTuple)
+@light function _focei_unsupported_dist(dm::DataModel; ode_args::Tuple, ode_kwargs::NamedTuple)
     fe = get_fixed(get_model(dm))
     θ0 = get_θ0_untransformed(fe)
     θ_re = _symmetrize_psd_params(θ0, fe)
@@ -1597,7 +1597,7 @@ end
 # 8. Fit drivers.
 # -------------------------------------------------------------------------------------
 
-function _fit_model(
+@once function _fit_model(
         dm::DataModel, method::FOCEI, args...;
         constants::NamedTuple = NamedTuple(),
         constants_re::NamedTuple = NamedTuple(),

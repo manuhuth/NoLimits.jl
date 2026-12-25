@@ -464,7 +464,7 @@ function _forward_or_argerror(transform, θu)
     end
 end
 
-function build_fixed_effects(params::NamedTuple; scalar_type::Union{Nothing, Type} = nothing)
+@once function build_fixed_effects(params::NamedTuple; scalar_type::Union{Nothing, Type} = nothing)
     names = Symbol[collect(keys(params))...]
 
     if isempty(names)
@@ -845,7 +845,7 @@ function _logprior_eval(prior::AbstractVector{<:Distribution}, val::AbstractVect
 end
 
 # A scalar named like a generated component (beta_1 of beta) would duplicate summary rows.
-function _check_component_name_clash(names, specs, θ0_transformed, θ0_untransformed)
+@once function _check_component_name_clash(names, specs, θ0_transformed, θ0_untransformed)
     scalars = Set(n for n in names if getproperty(θ0_untransformed, n) isa Number)
     isempty(scalars) && return nothing
     for (name, spec) in zip(names, specs)
@@ -917,7 +917,7 @@ function _logit_upper_bound_t(sk, x)
     return (isinf(x) || x >= b) ? Inf : _scalar_forward(sk, x)
 end
 
-function _transform_bounds(
+@once function _transform_bounds(
         bounds::Tuple{ComponentArray, ComponentArray},
         names::Vector{Symbol}, specs::Vector{TransformSpec}; params = NamedTuple()
     )

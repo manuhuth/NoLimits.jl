@@ -309,10 +309,9 @@ end
     )
 end
 
-# Symbolics' term caches are process-wide and not thread-safe: racing detection used to
-# return a corrupted plan (wrong `mode`/`cf_states`), which under `:auto` can silently
-# solve a coupled system as decoupled scalars. Reproduced on every unpatched run at 4
-# threads; the plan is a pure function of the model, so every draw must match.
+# The plan is a pure function of the model, so every draw must match. (The detection with Symbolics
+# returned corrupted plans at 4 threads, which under `:auto` can silently solve a coupled system as
+# decoupled scalars.)
 @testset "closed-form detection is thread-safe" begin
     if Threads.nthreads() < 2
         @info "skipped: needs Threads.nthreads() > 1"

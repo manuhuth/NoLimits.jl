@@ -1498,7 +1498,7 @@ end
 # prior adds nothing to the declared bounds, or to the scale domain under
 # `ignore_model_bounds`). Univariate priors on scalars and the univariate element priors of
 # a RealVector; an edge outside the domain of the coordinate's scale is skipped (#525, #564).
-function _prior_support_bounds_t(fe, free_names; ignore_model_bounds::Bool = false)
+@once function _prior_support_bounds_t(fe, free_names; ignore_model_bounds::Bool = false)
     lo_u, hi_u = get_bounds_untransformed(fe)
     tf = get_transform(fe)
     lo_t, hi_t = get_bounds_transformed(fe)
@@ -1546,7 +1546,7 @@ end
 
 # Free parameters whose estimate sits on a support edge of their prior that the declared
 # bounds do not already impose: (name, "lower"/"upper", edge on the natural scale).
-function _prior_edge_estimates(fe, free_names, θ_hat_t, θ_hat_u; ignore_model_bounds::Bool = false)
+@once function _prior_edge_estimates(fe, free_names, θ_hat_t, θ_hat_u; ignore_model_bounds::Bool = false)
     plo, phi = _prior_support_bounds_t(fe, free_names; ignore_model_bounds)
     out = Tuple{Symbol, String, Float64}[]
     (any(isfinite, plo) || any(isfinite, phi)) || return out
@@ -1573,7 +1573,7 @@ function _prior_edge_estimates(fe, free_names, θ_hat_t, θ_hat_u; ignore_model_
     return out
 end
 
-function resolve_optimizer_bounds(
+@once function resolve_optimizer_bounds(
         fe, free_names, θ0_free_t, optimizer, user_lb, user_ub,
         effective_constants::NamedTuple; ignore_model_bounds::Bool = false,
         allow_bbo::Bool = true, emit_info::Bool = true,
@@ -1745,7 +1745,7 @@ const _resolve_optim_bounds = resolve_optimizer_bounds
 # `fit_bounds` so that compute_uq uses the fit's own domain (#507). The fit's free set can
 # differ from the one UQ rebuilds (Pooled auto-freeze). Parameters outside `free_names` keep
 # the declared bounds (none under `ignore_model_bounds`).
-function _fit_bounds_by_name(fe, free_names, lb, ub, use_bounds::Bool, ignore_model_bounds::Bool)
+@once function _fit_bounds_by_name(fe, free_names, lb, ub, use_bounds::Bool, ignore_model_bounds::Bool)
     lower_t, upper_t = get_bounds_transformed(fe)
     side = function (decl, v, inf)
         out = ComponentArray(
@@ -1810,7 +1810,7 @@ function _model_exponentiated_symbols(model)
     return out
 end
 
-function _precondition_scale(model, free_names, θ0_free_t)
+@once function _precondition_scale(model, free_names, θ0_free_t)
     T = eltype(θ0_free_t)
     ft = get_transform(get_fixed(model))
     spec_of = Dict(ft.names[i] => ft.specs[i] for i in eachindex(ft.names))
@@ -1916,7 +1916,7 @@ function sample_posterior(::MethodResult; kwargs...)
     error("Posterior sampling not supported for this method.")
 end
 
-function _re_dataframes_from_bstars(
+@light function _re_dataframes_from_bstars(
         dm::DataModel,
         batch_infos::Vector,
         bstars::Vector;
@@ -2137,7 +2137,7 @@ end
 
 # Post-hoc EBE convergence diagnostic: max|∂ℓ/∂b| per batch at the stored modes. Shared by
 # the final EBE passes (SAEM/MCEM/`reestimate_ebes`) and the Laplace-family/GHQ finishes.
-function _ebe_grad_norms(
+@once function _ebe_grad_norms(
         ebe_cache, dm::DataModel, batch_infos, θu::ComponentArray,
         const_cache, ll_cache, active_set = nothing
     )
@@ -2197,7 +2197,7 @@ end
 # healthy fits; only a gradient two orders above the tolerance signals a bad mode (#471).
 _ebe_grad_exceeds(norms, tol) = any(>(100 * tol), norms)
 
-function _warn_ebe_grad_tol(
+@once function _warn_ebe_grad_tol(
         ebe_cache, dm::DataModel, batch_infos, θu::ComponentArray,
         const_cache, ll_cache, grad_tol; label::AbstractString = "Fit"
     )
@@ -2234,7 +2234,7 @@ function _warn_ebe_grad_tol(
     return nothing
 end
 
-function _compute_bstars(
+@once function _compute_bstars(
         dm::DataModel,
         θu::ComponentArray,
         constants_re::NamedTuple,
@@ -2630,7 +2630,7 @@ function _hash_elements(c, h::UInt)
     return h
 end
 
-_with_data_fingerprint(fit_kwargs::NamedTuple, dm::DataModel, store_data_model::Bool) =
+@once _with_data_fingerprint(fit_kwargs::NamedTuple, dm::DataModel, store_data_model::Bool) =
     store_data_model ? fit_kwargs : merge(fit_kwargs, (; data_fingerprint = _data_fingerprint(dm)))
 
 # EBE options of an MCEM fit; a fit loaded from disk keeps none, so use the defaults.
@@ -4516,7 +4516,7 @@ Fit a model to data using the specified estimation method.
   `theta_0_untransformed` from the main call; entries here override. Per-individual
   weights of the `DataModel` act in the pre-fit as well.
 """
-function fit_model(
+@once function fit_model(
         dm::DataModel, method::FittingMethod, args...;
         store_data_model::Bool = true,
         pooled_init = false,
@@ -4698,7 +4698,7 @@ end
 # A typo or a method option passed to `fit_model` otherwise fails as a multi-screen
 # "unsupported keyword" MethodError from the estimator (#465). MCMC and VI slurp
 # `kwargs...`, so their keywords are checked against the extension implementations.
-function _check_fit_kwargs(dm::DataModel, method, args, kwargs::NamedTuple)
+@once function _check_fit_kwargs(dm::DataModel, method, args, kwargs::NamedTuple)
     method isa Union{Laplace, FOCEI, Pooled, PooledMap} || _check_re_correlation(dm, nameof(typeof(method)))
     m = _base_method(method)
     f = m isa GHQuadrature ? _fit_model_scalar :
@@ -5139,6 +5139,40 @@ function _ll_build_prob_template(f!_use, u0, tspan, p_flat, cb, saveat_use, tsto
     return ODEProblem{true, SciMLBase.FullSpecialize}(f!_use, u0, tspan, p_flat; kw...)
 end
 
+# Right-hand side whose type depends on the number type `T` only, so that all models share the
+# compiled solvers. Other argument types (the solver's own duals) take the dynamic call of `raw`.
+struct _ErasedRHS{T}
+    fw::DiffEqBase.FunctionWrapper{Nothing, Tuple{Vector{T}, Vector{T}, Vector{T}, Float64}}
+    raw::Any
+end
+_ErasedRHS{T}(raw) where {T} = _ErasedRHS{T}(
+    DiffEqBase.FunctionWrapper{Nothing, Tuple{Vector{T}, Vector{T}, Vector{T}, Float64}}(raw), raw
+)
+@inline (w::_ErasedRHS{T})(du::Vector{T}, u::Vector{T}, p::Vector{T}, t::Float64) where {T} = w.fw(du, u, p, t)
+(w::_ErasedRHS)(du, u, p, t) = (w.raw(du, u, p, t); nothing)
+_flat_rhs_layout(w::_ErasedRHS) = _flat_rhs_layout(w.raw)
+
+struct _ErasedReset
+    f::Any
+end
+(r::_ErasedReset)() = (r.f === nothing || r.f(); nothing)
+
+# The template with new values and, for dual numbers, the erased right-hand side; as before within Enzyme.
+# Plain numbers keep the inlined right-hand side: a wrapped call costs about 12 ns more, up to a third of a solve.
+function _ll_solver_prob(@nospecialize(prob), u0::Vector{T}, p::Vector{T}) where {T}
+    (T === Float64 || _nl_within_enzyme(nothing)) && return remake(prob; u0 = u0, p = p)
+    return _ll_erased_prob(_ErasedRHS{T}(prob.f.f), u0, map(Float64, prob.tspan), p, prob.kwargs)
+end
+_ll_solver_prob(@nospecialize(prob), u0, p) = remake(prob; u0 = u0, p = p)
+# Plain numbers with a rare solver (stiffness probe, stiff pair): stored code as well.
+_ll_erase(prob) = prob
+_ll_erase(prob::ODEProblem{Vector{Float64}, <:Any, true, Vector{Float64}}) =
+    _ll_erased_prob(_ErasedRHS{Float64}(prob.f.f), prob.u0, map(Float64, prob.tspan), prob.p, prob.kwargs)
+
+# Without events a callback that never fires, so that there is one problem type with and without doses.
+_ll_erased_prob(f::_ErasedRHS, u0, tspan, p, kw) =
+    ODEProblem{true, SciMLBase.FullSpecialize}(f, u0, tspan, p; merge((; callback = _NO_EVENTS_CB), NamedTuple(kw))...)
+
 # `eager`: the solve has infusions, whose rates callbacks mutate, so lazy (Vern)
 # interpolants would read the final rates (#479).
 # `cache`: an `_LLCache`, or the solver settings alone (`_ss_solver`)
@@ -5350,7 +5384,7 @@ end
 # Post-fit checks that a Success retcode does not establish (bounded REs, data or weight
 # scale far from the start, saturated transforms). Returns the corrected `converged`.
 # `f`/`g` evaluate the objective and its gradient on the optimizer scale `z`.
-function _postfit_converged(
+@once function _postfit_converged(
         converged, label::AbstractString, dm::DataModel, optimizer;
         niter = missing, f = nothing, g = nothing, z = nothing, lb = nothing, ub = nothing,
         θt_start = nothing, θt_hat = nothing, stalled::Bool = false, reasons = nothing
@@ -5439,7 +5473,7 @@ _marginal_weight(dm::DataModel) = _mean_weight(
     dm, [_ind_weight(dm, i) * min(1.0, _ind_lik_weight(dm, i)) for i in eachindex(get_individuals(dm))]
 )
 
-function _warn_small_weights(dm::DataModel)
+@once function _warn_small_weights(dm::DataModel)
     _no_weights(dm) && return nothing
     wmax = maximum(_ind_wvs(dm); init = 0.0)
     0 < wmax < 1.0e-6 &&
@@ -5447,7 +5481,7 @@ function _warn_small_weights(dm::DataModel)
     return nothing
 end
 
-function _postfit_descent_problem(f, g, z, lb, ub; scale = 1.0, along_gradient::Bool = false)
+@once function _postfit_descent_problem(f, g, z, lb, ub; scale = 1.0, along_gradient::Bool = false)
     # ponytail: >= 2 objective evaluations per coordinate; skipped for large models (NN,
     # soft-tree, spline) where that cost matters. A directional probe would scale better.
     length(z) > 50 && !along_gradient && return nothing
@@ -5502,7 +5536,7 @@ end
 
 _postfit_descent_msg(gain) = "the objective still decreases by $(round(gain; sigdigits = 3)) away from the returned point, so it is not a local minimum (check the data scale against the start values, or the size of the likelihood weights)"
 
-function _postfit_param_problems(dm::DataModel, θt_start, θt_hat)
+@once function _postfit_param_problems(dm::DataModel, θt_start, θt_hat)
     problems = String[]
     params = get_params(get_model(dm).fixed.fixed)
     free = θt_start === nothing ? keys(params) : Tuple(propertynames(θt_start))
@@ -5791,14 +5825,32 @@ function _ode_dual_compress(u0::Vector{D}, p::Vector{D}) where {D <: ForwardDiff
     for (l, (_, P)) in enumerate(lv)
         length(P) < _npartials(P) && (L = l)
     end
-    L == 0 && return nothing
     lvL = lv[1:L]
     # A level with no active input keeps one all-zero seed: solvers reject Dual{T,V,0} (#408).
     return xs, length(u0), lvL, map(l -> Val(max(length(l[2]), 1)), lvL)
 end
 
+# Within the solve every level carries a tag that depends on the inner number type only, so the
+# solver code depends on the numbers of partials and not on the function being differentiated.
+@inline _solve_retag(x::Real) = x
+@inline function _solve_retag(x::ForwardDiff.Dual)
+    y = _solve_retag(ForwardDiff.value(x))
+    return ForwardDiff.Dual{ForwardDiff.Tag{_TagSolve, typeof(y)}}(
+        y, ForwardDiff.Partials(map(_solve_retag, ForwardDiff.partials(x).values))
+    )
+end
+@inline _solve_untag(::Type, y::Real) = y
+@inline _solve_untag(::Type{ForwardDiff.Dual{Tg, V, N}}, y::ForwardDiff.Dual) where {Tg, V, N} =
+    ForwardDiff.Dual{Tg}(
+    _solve_untag(V, ForwardDiff.value(y)),
+    ForwardDiff.Partials(map(v -> _solve_untag(V, v), ForwardDiff.partials(y).values))
+)
+# Number type of the solve for the numbers of partials `ns`, outermost level first.
+_solve_dual() = Float64
+_solve_dual(n::Int, ns::Int...) = (V = _solve_dual(ns...); ForwardDiff.Dual{ForwardDiff.Tag{_TagSolve, V}, V, n})
+
 # Compressed input j: unit seed (or zero) on each of the levels in `lv`, deeper levels kept.
-@inline _dual_seed(x, ::Tuple{}, ::Tuple{}, j) = x
+@inline _dual_seed(x, ::Tuple{}, ::Tuple{}, j) = _solve_retag(x)
 @inline function _dual_seed(
         x::ForwardDiff.Dual{Tg}, lv::Tuple, ms::Tuple{Val{m}, Vararg{Any}}, j
     ) where {Tg, m}
@@ -5806,18 +5858,18 @@ end
     Vc = typeof(inner)
     k = @inbounds first(lv)[1][j]
     seed = ForwardDiff.Partials{m, Vc}(ntuple(i -> i == k ? one(Vc) : zero(Vc), Val(m)))
-    return ForwardDiff.Dual{Tg}(inner, seed)
+    return ForwardDiff.Dual{ForwardDiff.Tag{_TagSolve, Vc}}(inner, seed)
 end
 
 # Function barrier: the counts m_l are runtime values, so the compressed types are
 # known only here. Returns the type-erased solution (`nothing` on failure), so the
 # caller's continuation does not cross this dynamic call.
 function _ll_solve_compressed(
-        cache::_LLCache, prob, xs, nu, lv, ms, reset; eager::Bool = false
+        cache::_LLCache, @nospecialize(prob), xs, nu, lv, ms, reset; eager::Bool = false
     )
     xc = [_dual_seed(xs[j], lv, ms, j) for j in eachindex(xs)]
     sol = _ll_ode_solve_baked(
-        cache, remake(prob; u0 = xc[1:nu], p = xc[(nu + 1):end]), reset; eager = eager
+        cache, _ll_solver_prob(prob, xc[1:nu], xc[(nu + 1):end]), reset; eager = eager
     )
     SciMLBase.successful_retcode(sol) || return _ll_drop_solve(sol.retcode)
     return _DualExpandSol{eltype(xs)}(sol, map(l -> l[2], lv))
@@ -5833,27 +5885,27 @@ struct _DualExpandSol{Y}
 end
 
 # Expand the levels of `Ps` (outermost first), innermost first.
-@inline _dual_expand(::Tuple{}, y) = y
-@inline function _dual_expand(Ps::Tuple{Any, Vararg{Any}}, y::ForwardDiff.Dual{Tg}) where {Tg}
+@inline _dual_expand(::Type{Y}, ::Tuple{}, y) where {Y} = _solve_untag(Y, y)
+@inline function _dual_expand(::Type{ForwardDiff.Dual{Tg, V, N}}, Ps::Tuple{Any, Vararg{Any}}, y::ForwardDiff.Dual) where {Tg, V, N}
     P = first(Ps)
     rest = Base.tail(Ps)
     g = ForwardDiff.partials(y)
     acc = zero(eltype(P))
     @inbounds for k in eachindex(P)
-        acc = acc + P[k] * _dual_expand(rest, g[k])
+        acc = acc + P[k] * _dual_expand(V, rest, g[k])
     end
-    return ForwardDiff.Dual{Tg}(_dual_expand(rest, ForwardDiff.value(y)), acc)
+    return ForwardDiff.Dual{Tg}(_dual_expand(V, rest, ForwardDiff.value(y)), acc)
 end
 
 @inline _de_state_at(w::_DualExpandSol{Y}, idx, t) where {Y} =
-    _dual_expand_at(w.sol, w.P, idx, t)::Y
+    _dual_expand_at(Y, w.sol, w.P, idx, t)::Y
 @inline _de_state_at(w::_DualExpandSol{Y}, idx::AbstractUnitRange, t) where {Y} =
-    _dual_expand_at(w.sol, w.P, idx, t)::Vector{Y}
+    _dual_expand_at(Y, w.sol, w.P, idx, t)::Vector{Y}
 _de_start_time(w::_DualExpandSol) = _de_start_time(w.sol)
 _de_end_time(w::_DualExpandSol) = _de_end_time(w.sol)
-_dual_expand_at(sol, P, idx, t) = _dual_expand(P, _de_state_at(sol, idx, t))
-_dual_expand_at(sol, P, idx::AbstractUnitRange, t) =
-    map(y -> _dual_expand(P, y), _de_state_at(sol, idx, t))
+_dual_expand_at(::Type{Y}, sol, P, idx, t) where {Y} = _dual_expand(Y, P, _de_state_at(sol, idx, t))
+_dual_expand_at(::Type{Y}, sol, P, idx::AbstractUnitRange, t) where {Y} =
+    map(y -> _dual_expand(Y, P, y), _de_state_at(sol, idx, t))
 
 # Steady-state dose at the integration start. The state x before the dose solves x = F(x),
 # F = flow over one dosing interval after the dose: Newton in Float64 (repeated doses after a
@@ -6110,8 +6162,9 @@ function _ll_solve_template(
         cache::_LLCache, @nospecialize(prob), layout, u0_T, p_flat, events, builder,
         compiled, k::K, eager::Bool
     ) where {K}
-    reset = events === nothing ? nothing :
-        _CrossingReset((), Base.RefValue{Bool}[], (), events)
+    reset = _ErasedReset(
+        events === nothing ? nothing : _CrossingReset((), Base.RefValue{Bool}[], (), events)
+    )
     cmp = cache.dual_compress && _layout_dual_free(layout) ?
         _ode_dual_compress(u0_T, p_flat) : nothing
     if cmp !== nothing
@@ -6122,7 +6175,7 @@ function _ll_solve_template(
         w === nothing && return _ll_failed_value(k)
         return k(builder(w, compiled))
     end
-    sol = _ll_ode_solve_baked(cache, remake(prob; u0 = u0_T, p = p_flat), reset; eager = eager)
+    sol = _ll_ode_solve_baked(cache, _ll_solver_prob(prob, u0_T, p_flat), reset; eager = eager)
     SciMLBase.successful_retcode(sol) || return _ll_failed(k, sol.retcode)
     return _ll_accessors_then(k, builder, sol, compiled)
 end
@@ -8523,7 +8576,7 @@ differs between levels there is no single `omega`: then `sigma = NaN`,
 `eta_std = SD(eta_i / omega_i)` and `shrinkage = 1 - eta_std`, so the identity
 `shrinkage = 1 - eta_std / sigma` does not hold in that case.
 """
-function compute_shrinkage(
+@once function compute_shrinkage(
         res::FitResult;
         dm::Union{Nothing, DataModel} = nothing,
         constants_re::Union{NamedTuple, AbstractDict} = NamedTuple()
@@ -8542,7 +8595,7 @@ function compute_shrinkage(
 end
 
 # `re => (eta_i, omega_i)` of the levels of every random effect in `compute_shrinkage`.
-function _shrinkage_residuals(res::FitResult, dm, constants_re)
+@light function _shrinkage_residuals(res::FitResult, dm, constants_re)
     constants_re = _as_namedtuple(constants_re)
     dm_use = dm !== nothing ? dm : get_data_model(res)
     dm_use === nothing &&

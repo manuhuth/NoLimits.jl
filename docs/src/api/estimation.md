@@ -149,6 +149,7 @@ fixed_re_normals
 ## Serialization
 
 ```@docs
+store_compiled
 save_fit
 load_fit
 ```
