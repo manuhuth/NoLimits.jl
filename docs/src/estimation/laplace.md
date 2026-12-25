@@ -485,8 +485,8 @@ expansion of each branch of the log density over its own half-line.
 - `truncated(Distributions.Laplace(μ, s), l, u)` with μ between `l` and `u` is treated in
   the same way: the pieces are `[l, μ]` and `[μ, u]`. A mode can be held at μ or on a
   truncation point, in which case the slope on that edge enters both pieces.
-- A `MixtureModel` random effect with a `Distributions.Laplace` component, and a truncation or
-  affine map of it, is integrated by component: with one level of the random effect in the
+- A `MixtureModel` random effect, and a truncation or affine map of it, is integrated by
+  component: with one level of the random effect in the
   batch, the marginal likelihood is the weighted sum of those of its components, each expanded
   at its own mode. With several levels, for example one per individual in a site, the
   integral is taken along the nested structure, where each level contributes the sum over its

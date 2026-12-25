@@ -9,10 +9,15 @@ NoLimits.jl provides a broad set of modeling, estimation, and diagnostic capabil
 - **ODE-based and non-ODE models** within the same modeling framework: algebraic structural models and mechanistic ODE systems share the same specification language.
 - **Multiple outcomes** in one model, including mixed outcome types (e.g., continuous and count outcomes jointly).
 - **Markov outcome models** in discrete and continuous time, covering both hidden Markov models, where the state is latent and drives an emission distribution (`DiscreteTimeDiscreteStatesHMM`, `ContinuousTimeDiscreteStatesHMM`, and the multivariate `MVDiscreteTimeDiscreteStatesHMM` / `MVContinuousTimeDiscreteStatesHMM`), and observed-state Markov models, where the state itself is the observation (`DiscreteTimeObservedStatesMarkovModel`, `ContinuousTimeObservedStatesMarkovModel`), including coarsed/set-valued observations (`CoarsedObservedStatesMarkovModel`). Dedicated parameter types `ProbabilityVector`, `DiscreteTransitionMatrix`, and `ContinuousTransitionMatrix` provide AD-compatible, automatically constrained representations of initial-state distributions and transition or rate matrices.
-- **Censored observations**: values beyond a limit through `censored(...)` in the observation model. Interval-censored observations need `interval_censored(...)` of CensoredDistributions.jl or an outcome type written by the user.
+- **Censored and truncated observations**: values beyond a limit through [`censored(...)` and `truncated(...)`](model-building/formulas.md#Example:-Censored-and-Truncated-Outcomes) in the observation model. Interval-censored observations need `interval_censored(...)` of CensoredDistributions.jl or an outcome type written by the user.
+- **Dosing events**: boluses, infusions, resets, [additional doses and steady state](data-model-construction.md#Steady-State-and-Additional-Doses).
+- **Estimated times**: [switching times](model-building/differential-equation.md#Estimated-Switching-Times) in the equations and [delays](model-building/formulas.md#Example:-Estimated-Delay) of the observation, with derivatives.
+- **Dependence between rows**: [autocorrelated residuals](model-building/formulas.md#Example:-Autocorrelated-Residuals) with `CAR1` and [recursions over the rows](model-building/formulas.md#Example:-Recursion-over-the-Rows).
 
 ## Random-Effects Flexibility
 
+- [Mixture distributions and hidden classes](model-building/random-effects.md#Example:-Mixtures-and-Hidden-Classes) of individuals.
+- [Known correlation between the levels](data-model-construction.md#Known-Correlation-Between-Levels), for example of related animals or neighbouring locations.
 - Univariate and multivariate random effects.
 - Multiple grouping columns, including row-varying non-`primary_id` group membership for models without a `@DifferentialEquation` block.
 - Random-effect distributions beyond the Gaussian family: heavy-tailed (`TDist`), skewed (`SkewNormal`), positive-valued (`LogNormal`, `Gamma`), and other distributions from `Distributions.jl`.

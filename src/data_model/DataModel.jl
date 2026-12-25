@@ -2355,7 +2355,7 @@ function _check_re_correlation(dm::DataModel, what)
         ArgumentError(
             "$(what) does not support `re_correlation` (known correlation between the levels of " *
                 "$(join(sort!(collect(keys(_re_corr(dm)))), ", "))) and would ignore it. It is supported by Laplace " *
-                "and FOCEI fits, their Wald (vcov = :hessian) and profile UQ, and Pooled. Rebuild the DataModel " *
+                "and FOCEI fits, their Wald UQ (vcov = :hessian), the profile UQ of Laplace fits, and Pooled. Rebuild the DataModel " *
                 "without re_correlation for independent levels."
         )
     )
