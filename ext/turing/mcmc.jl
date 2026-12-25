@@ -280,7 +280,7 @@ end
 # must be rejected, not kill the sampler. Returns `nothing` so the caller scores the draw -Inf.
 function _mcmc_re_dist(dists_builder, θ_re, const_cov, model_funs, helpers, re::Symbol)
     try
-        return getproperty(dists_builder(θ_re, const_cov, model_funs, helpers), re)
+        return NoLimits._trunc_finite(getproperty(dists_builder(θ_re, const_cov, model_funs, helpers), re))
     catch err
         _is_numeric_error(err) || rethrow(err)
         if !Threads.atomic_cas!(_WARNED_NUMERIC_ERROR, false, true)

@@ -757,7 +757,7 @@ end
         @randomEffects begin
             η = RandomEffect(Normal(a + c * x.w, ω); column = :ID)
             ρ = RandomEffect(Normal(0.0, τ); column = :SITE)
-            κ = RandomEffect(LogNormal(c * v, τ); column = :SITE)
+            κ = RandomEffect(truncated(Normal(c * v, τ), 0.0, Inf); column = :SITE)
             ζ = RandomEffect(MvNormal([a, 0.0], Ω); column = :ID)
         end
         @formulas begin
@@ -781,7 +781,7 @@ end
         @test lp ≈ f(x) rtol = 1.0e-12
         @test g ≈ ForwardDiff.gradient(f, x) rtol = 1.0e-10
     end
-    # log-normal effects: the density of `:bayesvem` differentiates the likelihood in the standardized effects
+    # a non-Gaussian effect: the density of `:bayesvem` differentiates the likelihood in the standardized effects
     @test _check_fit_gradient(dm; fixed...).outcome === nothing
 end
 
