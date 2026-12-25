@@ -1075,7 +1075,8 @@ function fit_model(ms::Multistart, dm::DataModel, method::FittingMethod, args...
     end
     all(!isfinite, scores_ok) && !by_laplace &&
         @warn "Multistart: no start reached a finite objective; the returned best run is not an estimate."
-    if _multistart_rank_by_marginal(method) && count(isfinite, scores_ok) > 1
+    # the sampler of the marginal likelihood treats the levels of a random effect as independent
+    if _multistart_rank_by_marginal(method) && _re_corr(dm) === nothing && count(isfinite, scores_ok) > 1
         ranked = _multistart_marginal_scores(dm, results_ok, scores_ok, ms.serialization)
         if ranked !== nothing
             own_best = findmin(scores_ok)[2]

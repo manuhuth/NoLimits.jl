@@ -224,6 +224,6 @@ function _warn_unpenalized_ranking(dm::DataModel, method, kw::NamedTuple)
     pen, con = get(kw, :penalty, NamedTuple()), get(kw, :constants, NamedTuple())
     names = [n for (n, p) in Base.pairs(params) if p isa Union{NNParameters, SoftTreeParameters} && !haskey(pen, n) && !haskey(con, n)]
     isempty(names) ||
-        @warn "Multistart ranks the runs by their objective, but the weights $(join(string.(names), ", ")) have no penalty: the best run is often the one that overfits most. Use penalty = (; $(first(names)) = :auto)."
+        @warn "Multistart ranks the runs by their likelihood, but the weights $(join(string.(names), ", ")) have no penalty: the best run is often the one that overfits most. Use penalty = (; $(first(names)) = :auto)."
     return nothing
 end

@@ -689,6 +689,11 @@ end
     spec = cross_validate(dm, 3; kind = :observation, rng = Xoshiro(1))
     cv = fit_cv(spec, NoLimits.Laplace(); seen_re_mode = :conditional, n_mc_samples = 300, rng = Xoshiro(5))
     @test isfinite(sum(get_obs_scores(cv)[!, :loglikelihood]))
+    # The sampler of the marginal likelihood proposes log-normal effects in log b, where this model is Gaussian.
+    c = NoLimits._marginal_is(dm, res)
+    @test all(s -> s.S !== nothing, c.batches)
+    exact = NoLimits.laplace_marginal(dm, NoLimits.get_params(res; scale = :untransformed))
+    @test abs(NoLimits._marginal_value(c) - exact) < 4 * NoLimits._marginal_se(c)
 end
 
 @testset "fit_cv reports training fits that did not converge" begin

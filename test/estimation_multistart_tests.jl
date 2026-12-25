@@ -1104,6 +1104,11 @@ end
     @test checked(5, false) == exact(θ) + 5
     ll = @test_logs (:warn, r"does not settle") match_mode = :any checked(-5, false)
     @test abs(ll - exact(θ)) < 0.4       # 4 standard errors
+    # a quadrature that lacks part of the mass of its batches is replaced too
+    ll = @test_logs (:warn, r"misses part of the integral") match_mode = :any NoLimits._quadrature_checked(
+        dm, rd, exact(θ) - 1, NoLimits._marginal_batches(c) .- 1, kw
+    )
+    @test abs(ll - exact(θ)) < 0.2       # 4 standard errors
 
     # Two modes per individual: the marginal is a sum of two normal densities.
     model = @Model begin
@@ -1135,8 +1140,9 @@ end
     θm = NoLimits.get_params(dmm; scale = :untransformed)
     fake(θ, obj) = NoLimits.build_fit_result(dmm, NoLimits.Laplace(), θ; kind = :frequentist_re, objective = obj)
     r1 = fake(θm, -exact_mix(θm))
-    ll = @test_logs (:warn, r"misses part of the integral") match_mode = :any NoLimits.get_marginal_likelihood(dmm, r1)
-    @test abs(ll - exact_mix(θm)) < 0.2      # 4 standard errors
+    # the components of a mixture are integrated one by one, so nothing is missed
+    ll = @test_logs min_level = Base.CoreLogging.Warn NoLimits.get_marginal_likelihood(dmm, r1)
+    @test ll ≈ exact_mix(θm) atol = 0.05
 
     # The estimate with the better approximate value is the worse one.
     θw = copy(θm)

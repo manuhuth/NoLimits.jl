@@ -10,7 +10,7 @@
 mutable struct _MarginalBatch{I}
     const info::I
     const b::Vector{Float64}
-    # factor of the covariance at the mode; nothing: draws from the random-effect distribution only
+    # factor of the covariance at the mode (log-normal effects: of log b); nothing: draws from the random-effect distribution only
     const S::Union{Nothing, LowerTriangular{Float64, Matrix{Float64}}}
     seed::UInt
     const logw::Vector{Float64}
@@ -91,14 +91,23 @@ function _mis_draw!(c::_MarginalIS, k::Int, n::Int, cache)
     )
     t = Distributions.MvTDist(4.0, zeros(q), Distributions.PDMats.PDMat(Matrix(1.0I, q, q)))
     if m > 0
-        X = s.b .+ s.S * rand(rngs[2], t, m)
+        # log-normal effects are proposed in u = log b, whose density is that of b times b
+        cinfo = _chart_batch_info(c.dm, s.info; logs = true)
+        inlog = [j for ri in cinfo.re_info if ri.chart === :log for r in ri.ranges for j in r]
+        mode = _chart_from_natural(cinfo, s.b)
+        X = mode .+ s.S * rand(rngs[2], t, m)
+        X[inlog, :] .= exp.(X[inlog, :])
         append!(logp, [re_logprior(c.dm, s.info, c.θ, X[:, r]; const_cache = c.const_cache, cache = cache) for r in 1:m])
         B = hcat(B, X)
     end
     for r in axes(B, 2)
         b = B[:, r]
         logf = _laplace_logf_batch(c.dm, s.info, c.θ, b, c.const_cache, cache)
-        logq = m == 0 ? logp[r] : logaddexp(logp[r], logpdf(t, s.S \ (b - s.b)) - logabsdet(s.S)[1]) - log(2)
+        logq = logp[r]
+        if m > 0
+            b[inlog] .= log.(b[inlog])
+            logq = logaddexp(logq, logpdf(t, s.S \ (b - mode)) - logabsdet(s.S)[1] - sum(b[inlog])) - log(2)
+        end
         push!(s.logw, isfinite(logf) ? logf - logq : -Inf)
     end
     s.val, s.se = _mis_estimate(s.logw)
