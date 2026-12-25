@@ -26,13 +26,13 @@ function _power_edge(d::Distributions.AffineDistribution)
 end
 
 # Does the model have such a random effect? Read at the initial values.
-function _has_power_edge(dm::DataModel)
+_has_power_edge(dm::DataModel) = any(d -> _power_edge(d) !== nothing, values(_start_re_dists(dm)))
+function _start_re_dists(dm::DataModel)
     model = get_model(dm)
-    dists = create_random_effect_distribution(get_random(model))(
+    return create_random_effect_distribution(get_random(model))(
         get_θ0_untransformed(get_fixed(model)), get_const_cov(first(get_individuals(dm))),
         get_model_funs(model), get_helper_funs(model)
     )
-    return any(d -> _power_edge(d) !== nothing, values(dists))
 end
 
 # log logistic(s)

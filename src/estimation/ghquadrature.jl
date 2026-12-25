@@ -218,6 +218,33 @@ end
 _ghq_auto_batch_level(dm::DataModel, info::REBatchInfo) =
     (L = _ghq_auto_level(dm, info); get_n_b(info) >= 2 ? _GHQTensorLevel(L) : L)
 
+# Densities that end at an edge of their support. Not LogNormal: its transport is exact.
+function _has_support_edge(d)
+    d isa Distributions.LogNormal && return false
+    d isa Distributions.MixtureModel && return any(_has_support_edge, Distributions.components(d))
+    d isa Distributions.ContinuousUnivariateDistribution &&
+        return isfinite(Distributions.minimum(d)) || isfinite(Distributions.maximum(d))
+    return any(_has_support_edge, something(_re_marginals(d), ()))
+end
+
+# With such random effects the Smolyak grid of an integer level can be less accurate than Laplace.
+# Batches of one random effect are accurate at any level with the node map of `PowerEdgeRE`.
+# shortcut: with other effects of this kind, one per batch, no warning from level 5 on, because `:auto`
+# arrives here as such a level; tell the two apart if fits at level 5 to 9 turn out too inaccurate.
+function _ghq_warn_edge_level(dm::DataModel, batch_infos, level)
+    level isa Int || return nothing
+    maxdim = maximum(get_n_b, batch_infos; init = 0)
+    maxdim <= 1 && level >= 5 && return nothing
+    names = [
+        re for (re, d) in Base.pairs(_start_re_dists(dm))
+            if _has_support_edge(d) && (maxdim > 1 || _power_edge(d) === nothing)
+    ]
+    isempty(names) || @warn "GHQuadrature: level = $level can be inaccurate, less accurate than Laplace, " *
+        "for random effects of bounded support ($(join(names, ", "))), and a higher integer level need not " *
+        "be better. Use level = :auto (the default)."
+    return nothing
+end
+
 # `level = :auto` with batches of several random effects: per coordinate the 1-D rule of the
 # Smolyak level L (L nodes, more on the coordinates with finer rules, `build_sparse_grid`), as
 # the full tensor grid where it has at most `_max_tensor_nodes` nodes, else the Smolyak grid
@@ -1225,6 +1252,7 @@ function _fit_model_scalar(
         theta_0_untransformed === nothing ? get_θ0_untransformed(fe) : theta_0_untransformed,
         const_cache, ll_cache
     )
+    _ghq_warn_edge_level(dm, batch_infos, method.level)
 
     # Pre-populate sparse-grid cache for all unique free-RE dimensions.
     _check_batch_grid_sizes(dm, batch_infos, method.level, 10_000, "GHQuadrature")

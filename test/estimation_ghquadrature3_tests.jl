@@ -862,6 +862,21 @@ end
         @test f(x0) ≈ exact(x0, y) atol = 0.01      # error before: 0.07 to 0.45
         @test ForwardDiff.gradient(f, x0) ≈ FiniteDifferences.grad(central_fdm(5, 1; max_range = 1.0e-3), f, x0)[1] rtol = 1.0e-5
     end
+
+    # an integer level uses the Smolyak grid, which can be less accurate than Laplace here: one warning per fit
+    dm = DataModel(two, DataFrame(ID = "s1", t = ts, y = [0.9, 1.3, 1.1]); primary_id = :ID, time_col = :t)
+    for (level, n) in ((3, 1), ([1, 3], 1), (:auto, 0))
+        logs, _ = Test.collect_test_logs() do
+            fit_model(dm, GHQuadrature(; level, optim_kwargs = (; maxiters = 2)); constants = (; b = 0.5, σ = 0.5))
+        end
+        @test count(l -> occursin("Use level = :auto", string(l.message)), logs) == n
+    end
+    edge = NoLimits._has_support_edge
+    @test all(edge, (Exponential(), Uniform(), truncated(Normal(); lower = 0.0), MixtureModel([Normal(), Gamma()]), -2.0 * Beta(2.0, 2.0) + 1.0))
+    @test !any(edge, (Normal(), TDist(3.0), LogNormal(), MvNormal([1.0 0.0; 0.0 1.0]), MixtureModel([LogNormal(), LogNormal(1.0)])))
+    # one random effect per batch: accurate at every level with this node map
+    one = DataModel(_GHQ_GAMMA_DECAY_MODEL, DataFrame(ID = "s1", t = ts, y = [0.9, 1.3, 1.1]); primary_id = :ID, time_col = :t)
+    @test_logs min_level = Base.CoreLogging.Warn NoLimits._ghq_warn_edge_level(one, NoLimits._build_re_batch_infos(one, NamedTuple())[2], 3)
 end
 
 @testset "GHQuadrature leaves the start: EB warm starts only from accepted iterates (#456)" begin
