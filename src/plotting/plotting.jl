@@ -1366,7 +1366,10 @@ end
 
 # The one population value of a RE prior: `predict(re_mode = :population)` and
 # `complete_data_loglikelihood(eta = :mean)`. Keeps the Dual element type of `dist`.
+# `LatentClass`: the most probable class, for start values and probes. What is returned to the user
+# stops before (`_check_class_mean`).
 function _re_population_mean(re::Symbol, dist, dim::Int)
+    _is_latent_class(dist) && return float(argmax(Distributions.probs(dist)))
     return try
         _foce_re_mean(dist)
     catch
@@ -1376,10 +1379,12 @@ function _re_population_mean(re::Symbol, dist, dim::Int)
     end
 end
 
+# `class_ok(re, level)`: the value of a `LatentClass` level is not used or only a probe.
 function _default_random_effects_from_dm(
         dm::DataModel,
         constants_re::NamedTuple,
-        θ::ComponentArray
+        θ::ComponentArray;
+        class_ok = Returns(false)
     )
     re_names = get_re_names(get_random(get_model(dm)))
     isempty(re_names) &&
@@ -1408,6 +1413,10 @@ function _default_random_effects_from_dm(
         re_map = Dict{Any, Any}()
         for lvl in levels_free
             d = re_meta[re].dists[lvl]
+            class_ok(re, lvl) || _check_class_mean(
+                re, d, "A prediction for the population or for a new level",
+                "`re_mode = :marginal` in `predict`, or `re_mode = :ebe` for levels of the fit"
+            )
             v0 = get!(() -> _re_population_mean(re, d, dim), means, d)
             re_map[lvl] = dim == 1 ? v0 : Vector{Float64}(v0)
         end
