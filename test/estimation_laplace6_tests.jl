@@ -1522,6 +1522,20 @@ end
         (G, x) -> (G .= gs(x); fs(x)), u0, 200
     )
     @test abs(sol.u[1]) ≈ 1 atol = 1.0e-2
+    # nor at (0, 0), where the curvature in the second coordinate turns negative after the start:
+    # the first phase is replaced by its end at u0
+    fv(x) = x[1]^2 / 2 + (x[1] - 0.5) * x[2]^2 + x[2]^4
+    gv(x) = [x[1] + x[2]^2, 2 * (x[1] - 0.5) * x[2] + 4 * x[2]^3]
+    u0 = [1.02, 1.0e-6]
+    probv = OptimizationProblem(OptimizationFunction((x, _) -> fv(x), Optimization.AutoForwardDiff()), u0)
+    sol = NoLimits._newton_end_solve(
+        function (cb, u)
+            s = solve(SciMLBase.remake(probv; u0 = u), OptimizationOptimJL.LBFGS(); callback = cb, maxiters = 200)
+            u == u0 && ((cb.x, cb.g, cb.f, cb.k, cb.switched) = (copy(u), gv(u), fv(u), 5, true))
+            return s
+        end, (G, x) -> (G .= gv(x); fv(x)), u0, 200
+    )
+    @test sol.objective ≈ -0.125 atol = 1.0e-6
     # accept! gets the steps that were taken, not the points of the Hessian or rejected steps
     steps = Tuple{Vector{Float64}, Float64}[]
     sol = NoLimits._newton_end_solve(

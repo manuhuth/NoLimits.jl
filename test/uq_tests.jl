@@ -438,6 +438,30 @@ end
             @test length(get_uq_diagnostics(u).undetermined_covariance) == 2
         end
         scale === :cholesky || continue
+        # A direction without curvature that is too small for the limit of 10 (Ω_2_2 has the standard error
+        # 6.6), but not for a standard error without it (2.0)
+        x = [0.0, 1.0, log(0.01)]
+        nat(x) = [exp(2 * x[1]), exp(x[1]) * x[2], x[2]^2 + exp(2 * x[3])]
+        H = Matrix(Diagonal([1.0e-12, 1.0, 1.0e-9]))
+        nm = [:Ω_1_1, :Ω_2_1, :Ω_2_2]
+        function kept_cov(H, G)
+            Vn = Matrix(1.0I, 3, 3)
+            det = NoLimits._wald_determined_vcov(H, G, [true, false, true])
+            ints = NoLimits.UQIntervals(0.95, zeros(3), ones(3))
+            out = @test_logs (:warn,) NoLimits._wald_undetermined_cov!(
+                Vn, ints, NoLimits.get_fixed(model), [:Ω], [1, 2, 3], nm, x, nat(x), (inv(H),), det, nat
+            )
+            return out, Vn[3, 3]
+        end
+        for G in (nothing, [0.0 0.0; 1.0 -1.0; 0.0 0.0])
+            out, v3 = kept_cov(H, G)
+            @test out == nm && isnan(v3)
+            H[3, 3] = 1.0      # determined
+            out, v3 = kept_cov(H, G)
+            @test out == nm[1:2]
+            @test v3 ≈ (G === nothing ? 4 : 8) rtol = 1.0e-6
+            H[3, 3] = 1.0e-9
+        end
         θ0 = ComponentArray(a = a, σ = σ, Ω = [ω 0.0; 0.3 0.1] * [ω 0.3; 0.0 0.1])
         res0 = NoLimits.build_fit_result(
             DataModel(model, df0; primary_id = :ID, time_col = :t), NoLimits.Laplace(), θ0; objective = 1.0

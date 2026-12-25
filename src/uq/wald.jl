@@ -396,16 +396,18 @@ end
 
 # The reported covariance without the directions that have no curvature (standard error above 1e4 in log-type units).
 # It cannot be read off the covariance itself: 1e15 along such a direction leaves no digits for the others.
+# `kept` and `dropped`: the inverse Hessian over the directions with and without curvature.
 function _wald_determined_vcov(H::AbstractMatrix, G, unit_free)
     d, _ = _corr_scale(H)
     d[unit_free] .= max.(d[unit_free], 1.0)   # as in `_wald_bread_split`
     E = eigen(Symmetric(H ./ (d .* d')))
     ok = E.values .> 1.0e-8 * maximum(E.values)
-    W = E.vectors[:, ok] ./ d
-    W = W * Diagonal(inv.(E.values[ok])) * W'
-    G === nothing && return W
-    A = W * G
-    return A * A'
+    λ = max.(abs.(E.values), eps(Float64) * maximum(abs, E.values) * length(d))
+    part(idx) = (U = E.vectors[:, idx] ./ d; U * Diagonal(inv.(λ[idx])) * U')
+    kept, dropped = part(ok), part(.!ok)
+    G === nothing && return (; V = kept, kept, dropped)
+    A = kept * G
+    return (; V = A * A', kept, dropped)
 end
 
 # Covariance entries that the data do not determine, or whose variance sits at zero: the delta-method standard
@@ -413,7 +415,8 @@ end
 # (the reported covariance and the inverse Hessian: the sandwich can hide a direction without information); with a
 # variance also every covariance of its effect. The draws of such a block overflow (and are dropped) or underflow to
 # zero, so their spread read as a standard error of exactly 0, or of 1e138 for a determined entry. NaN for the block, except
-# the variances and covariances of its determined entries: delta method with `Vdet`.
+# the variances and covariances of its determined entries: delta method with `Vdet`. An entry is not determined
+# either when the directions without curvature add more than the share _WALD_NEG_SHARE to its variance.
 function _wald_undetermined_cov!(Vn::Matrix{Float64}, ints_n, fe, free_names, active_idx, active_names, est_t, est_n, Vs, Vdet, to_natural)
     spec_map = _spec_map(fe)
     θt = get_θ0_transformed(fe)
@@ -432,29 +435,32 @@ function _wald_undetermined_cov!(Vn::Matrix{Float64}, ints_n, fe, free_names, ac
         else
             continue
         end
+        # fourth order: its error is multiplied by the variance of a direction without curvature
         J = Matrix{Float64}(undef, len, length(est_t))
         for j in eachindex(est_t)
-            h = 1.0e-4 .* (eachindex(est_t) .== j)
-            J[:, j] = (to_natural(est_t .+ h)[k] .- to_natural(est_t .- h)[k]) ./ 2.0e-4
+            diff(h) = (e = h .* (eachindex(est_t) .== j); (to_natural(est_t .+ e)[k] .- to_natural(est_t .- e)[k]) ./ 2h)
+            J[:, j] = (4 .* diff(1.0e-3) .- diff(2.0e-3)) ./ 3
         end
+        var_n(V) = vec(sum((J * V) .* J; dims = 2))
         se = zeros(len)
         for V in Vs
-            V === nothing || (se = max.(se, sqrt.(max.(vec(sum((J * V) .* J; dims = 2)), 0.0))))
+            V === nothing || (se = max.(se, sqrt.(max.(var_n(V), 0.0))))
         end
         sd = Dict(r => sqrt(est_n[k[m]]) for (m, (r, c)) in enumerate(ij) if r == c)
         hit = [!(se[m] <= 10 * sd[r] * sd[c]) for (m, (r, c)) in enumerate(ij)]
         any(hit) || continue
         lost = [r for (m, (r, c)) in enumerate(ij) if r == c && hit[m]]
         gone = [hit[m] || r in lost || c in lost for (m, (r, c)) in enumerate(ij)]
+        Vdet === nothing || (gone .|= var_n(Vdet.dropped) .> _WALD_NEG_SHARE .* var_n(Vdet.kept))
         append!(out, active_names[k[gone]])
         Vn[k, :] .= NaN
         Vn[:, k] .= NaN
-        Vdet === nothing || (Vn[k[.!gone], k[.!gone]] .= J[.!gone, :] * Vdet * J[.!gone, :]')
+        Vdet === nothing || (Vn[k[.!gone], k[.!gone]] .= J[.!gone, :] * Vdet.V * J[.!gone, :]')
         ints_n.lower[k] .= NaN
         ints_n.upper[k] .= NaN
     end
     isempty(out) ||
-        @warn "Wald UQ: the data do not determine the covariance entries $(join(out, ", ")), or their variance is at zero (standard error above 10 times the size of the entry). Their natural-scale variances and all natural-scale intervals of this covariance matrix are set to NaN; fix the entries via constants, remove the random effect, or use method = :profile." parameters = out
+        @warn "Wald UQ: the data do not determine the covariance entries $(join(out, ", ")), or their variance is at zero (standard error above 10 times the size of the entry, or a clear part of it from directions without curvature). Their natural-scale variances and all natural-scale intervals of this covariance matrix are set to NaN; fix the entries via constants, remove the random effect, or use method = :profile." parameters = out
     return out
 end
 

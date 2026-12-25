@@ -139,7 +139,8 @@ function _newton_end_solve(
             else
                 rejected += 1
             end
-            near && ρ < 0.25 && return finish(sol, x, f, SciMLBase.ReturnCode.Success)
+            # not `near`: since then the model can have become indefinite, at a saddle
+            rest <= _NE_TOL && ρ < 0.25 && return finish(sol, x, f, SciMLBase.ReturnCode.Success)
         end
         u = x        # the quadratic model does not hold here: LBFGS goes on
     end
