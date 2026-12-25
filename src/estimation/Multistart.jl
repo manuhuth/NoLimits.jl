@@ -62,17 +62,17 @@ fully optimized.
   individual or batch) when `screening = :ebe`. Lower values trade accuracy for speed.
 
 Runs are ranked by `get_objective`, lowest first; VI reports the final ELBO, which is
-negated for the ranking. SAEM and MCEM runs (SAEMMAP and MCEMMAP: plus the log-prior) are ranked by the Laplace approximation of
-the marginal log-likelihood at each run's estimate minus `penalty` and `extra_objective`
-(highest first): their objective is the final complete-data Q estimate, which is not
-comparable across estimates and favours runs with a collapsed random-effect scale. VEM runs
-are ranked in the same way, because the objective of a run whose quadrature fails can be far too
-low; BayesVEM runs are ranked by their bound. The
-Laplace approximation uses the run's stored empirical Bayes modes; with
-`likelihood_weights`, or a random effect whose density is finite at a support edge, the
-modes of the Laplace objective are solved from them for the ranking only. `get_objective`
-still returns Q or the VEM objective. A run whose Laplace evaluation fails or is not finite is ranked last, with
-a warning.
+negated for the ranking, and BayesVEM runs are ranked by their bound. Laplace, FOCEI, SAEM, MCEM
+and VEM runs are ranked by the marginal log-likelihood at each run's estimate minus `penalty` and
+`extra_objective` (SAEMMAP and MCEMMAP: plus the log-prior), highest first. Their own objective is
+not enough: the final complete-data Q of SAEM and MCEM is not comparable across estimates, and of
+many Laplace or FOCEI runs the one with the lowest objective is often one whose approximation error
+is large. The value is computed by importance sampling with the same random numbers for all runs, with
+more draws only where runs are close. Runs that end at the same estimate share it, and it is not computed
+when all of them do. A warning says when the approximate value (for SAEM, MCEM and VEM the Laplace
+approximation) prefers a run that is more than 1 worse, and when the objective of the returned Laplace or FOCEI run
+is more than 1 away from its marginal log-likelihood. `get_objective` still returns the objective of the method. A run
+whose value fails or is not finite, or whose objective cannot be computed at its estimate, is ranked last.
 """
 struct Multistart{D, S, R}
     dists::D
@@ -91,7 +91,7 @@ end
 
 Result from a [`Multistart`](@ref) run. Stores all successful and failed per-start
 results together with the index of the best successful start (lowest objective; for VI,
-whose objective is maximized, the highest; for SAEM, MCEM and VEM the highest Laplace
+whose objective is maximized, the highest; for Laplace, FOCEI, SAEM, MCEM and VEM the highest
 marginal log-likelihood at the estimate, minus `penalty` and `extra_objective`). The `solution`
 of each run is the optimizer's final point in its own coordinates, not its solution object; read
 the estimates with [`get_params`](@ref).
@@ -727,12 +727,54 @@ end
 _multistart_sign(_) = 1
 _multistart_sign(::Union{_SAEMLike, _MCEMLike, VI}) = -1
 
-# SAEM/MCEM runs are ranked by the Laplace marginal at their estimate instead (#531). So are VEM
-# runs: where the quadrature of a run fails, its objective is far too low. Not BayesVEM: its bound
+# The approximate value of SAEM/MCEM runs is the Laplace marginal at their estimate instead (#531). So it is for
+# VEM runs: where the quadrature of a run fails, its objective is far too low. Not BayesVEM: its bound
 # includes the priors.
 _multistart_rank_by_laplace(_) = false
 _multistart_rank_by_laplace(::Union{_SAEMLike, _MCEMLike, HMMEM, VEM}) = true
 _multistart_rank_by_laplace(m::MiniBatch) = _multistart_rank_by_laplace(m.method)
+
+# These runs are compared by the marginal log-likelihood itself (`_marginal_race!`): of many runs, the one with the best
+# approximate value is often one whose approximation error is large.
+_multistart_rank_by_marginal(m) = _multistart_rank_by_laplace(m) || _base_method(m) isa Union{Laplace, FOCEI}
+
+# Scores (lower is better) of the runs after the comparison, and the marginal log-likelihood of the best one with its standard
+# error; `nothing` when all runs end at the same estimate, where nothing is evaluated. Runs without a finite value get Inf.
+function _multistart_marginal_scores(dm::DataModel, results, own, serialization)
+    xs = [collect(Float64, get_params(r; scale = :transformed)) for r in results]
+    first_of = collect(eachindex(results))   # runs at the same estimate share one evaluation
+    ids = Int[]
+    # Laplace and FOCEI report a value more than 1e6 above any other when the objective cannot be computed at the estimate.
+    limit = minimum(filter(isfinite, own)) + 1.0e6
+    for i in eachindex(results)
+        own[i] < limit || continue
+        j = findfirst(j -> abs(own[j] - own[i]) <= 1.0e-2 && maximum(abs, xs[j] .- xs[i]; init = 0.0) <= 1.0e-2, ids)
+        j === nothing ? push!(ids, i) : (first_of[i] = ids[j])
+    end
+    length(ids) > 1 || return nothing
+    ode_args, ode_kwargs = _fit_ode_settings(results[first(ids)], nothing, nothing)
+    caches = build_ll_cache(dm; ode_args, ode_kwargs, serialization, force_saveat = true)
+    cands, kept = Any[], Int[]
+    for i in ids
+        c, err = try
+            _marginal_is(dm, results[i]; ll_cache = caches), nothing
+        catch err
+            err isa InterruptException && rethrow()
+            nothing, err
+        end
+        if c === nothing || !isfinite(_marginal_value(c))
+            @warn "Multistart: the marginal log-likelihood of run $(i) is not finite or failed; the run is ranked last." exception = err
+        else
+            push!(cands, c)
+            push!(kept, i)
+        end
+    end
+    isempty(cands) && return nothing
+    best, lls = _marginal_race!(map(identity, cands), -own[kept])
+    ll = Dict(zip(kept, lls))
+    return [-get(ll, first_of[i], -Inf) for i in eachindex(results)],
+        kept[best], _marginal_value(cands[best]), _marginal_se(cands[best])
+end
 
 # SAEMMAP/MCEMMAP runs maximize the marginal plus the log-prior, so the prior joins the score.
 function _multistart_laplace_score(dm::DataModel, res)
@@ -762,9 +804,9 @@ function _multistart_laplace_modes(dm::DataModel, θ, bstars, infos, constants_r
     )
 end
 
-# Ranking value of a SAEM/MCEM/VEM run: the Laplace marginal log-likelihood at its estimate minus
+# Approximate value of a SAEM/MCEM/VEM run: the Laplace marginal log-likelihood at its estimate minus
 # `penalty` and `extra_objective`, the negated objective of a Laplace fit;
-# `(value, nothing)` or `(NaN, error)`.
+# `(value, nothing)` or `(NaN, error)`. `_multistart_marginal_scores` then compares the runs.
 function _multistart_laplace_ll(dm::DataModel, res::FitResult)
     return try
         bstars, infos, θu, cc, ll_cache, constants_re = _resolve_bstars_for_re(dm, res, NamedTuple())
@@ -849,8 +891,8 @@ get_multistart_failed_starts(res::MultistartFitResult) = res.starts_err
     get_multistart_best_index(res::MultistartFitResult) -> Int
 
 Return the index (into `get_multistart_results`) of the best run: the lowest objective
-value, the highest for VI, whose objective is maximized, and for SAEM, MCEM and VEM the
-highest Laplace marginal log-likelihood at the estimate, minus `penalty` and
+value, the highest for VI, whose objective is maximized, and for Laplace, FOCEI, SAEM, MCEM and VEM
+the highest marginal log-likelihood at the estimate, minus `penalty` and
 `extra_objective` (see [`Multistart`](@ref)).
 """
 get_multistart_best_index(res::MultistartFitResult) = res.best_idx
@@ -1019,6 +1061,19 @@ function fit_model(ms::Multistart, dm::DataModel, method::FittingMethod, args...
     end
     all(!isfinite, scores_ok) && !by_laplace &&
         @warn "Multistart: no start reached a finite objective; the returned best run is not an estimate."
+    if _multistart_rank_by_marginal(method) && count(isfinite, scores_ok) > 1
+        ranked = _multistart_marginal_scores(dm, results_ok, scores_ok, ms.serialization)
+        if ranked !== nothing
+            own_best = findmin(scores_ok)[2]
+            own_scores = scores_ok
+            scores_ok, best, ll, se = ranked
+            gain = scores_ok[own_best] - scores_ok[best]
+            gain > 1 && @warn "Multistart: the approximate likelihood ranks run $(own_best) first, but the marginal log-likelihood of run $(best) is $(round(gain; digits = 1)) higher; run $(best) is returned."
+            bias = -own_scores[best] - ll
+            _base_method(method) isa Union{Laplace, FOCEI} && abs(bias) > max(1, 3 * se) &&
+                @warn "Multistart: the objective of the returned run is a log-likelihood $(round(abs(bias); digits = 1)) $(bias > 0 ? "above" : "below") the marginal log-likelihood (standard error $(round(se; sigdigits = 2))); compare models with get_marginal_likelihood, not with the objective."
+        end
+    end
     best_idx = findmin(scores_ok)[2]
     return MultistartFitResult(
         method, results_ok, results_err, starts_ok,

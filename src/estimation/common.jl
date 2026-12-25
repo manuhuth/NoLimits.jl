@@ -3631,6 +3631,13 @@ two prior SDs wide it is shortened, so that the nodes cover the integrand. The l
 
 accounts for the prior, Jacobian, and Gaussian quadrature measure.
 
+With `level = :auto` every batch is also evaluated with at least 128 importance-sampling draws, half of them from
+the random-effect distribution. If the quadrature around the one mode misses part of the integral of a
+batch, for example the second mode of a mixture random effect, the result is sampled instead, with a warning that gives
+its standard error (0.05, or more for a data set that would need more than 4000 draws per batch). The same happens when
+the levels do not settle within the budget of nodes and draws with a standard error of about 0.1 give a clearly higher
+value. Another warning says when the objective of a Laplace or FOCEI fit is more than 1 away from the result.
+
 # Supported methods
 Laplace, FOCEI, VEM, SAEM, MCEM, GHQuadrature.
 
@@ -3723,9 +3730,13 @@ function get_loglikelihood_quadrature(
     )
 end
 
-# The fixed-level evaluation. `kink_check` warns for modes at the kink of a Laplace random
-# effect; the `:auto` search checks only at its first level.
-function _loglikelihood_quadrature_level(
+_loglikelihood_quadrature_level(dm::DataModel, res::FitResult, level; kwargs...) =
+    _sum_batch_lls(_quadrature_parts(dm, res, level; kwargs...))
+_sum_batch_lls(parts) = any(==(-Inf), parts) ? -Inf : sum(parts)
+
+# The fixed-level evaluation, one value per batch. `kink_check` warns for modes at the kink of a
+# Laplace random effect; the `:auto` search checks only at its first level.
+function _quadrature_parts(
         dm::DataModel, res::FitResult, level; constants_re, ode_args, ode_kwargs,
         serialization, ebe_options, rng, jitter, mc_integrator, fallback, seed = 0,
         kink_check::Bool = true
@@ -3824,8 +3835,7 @@ function _loglikelihood_quadrature_level(
             )
         end
     end
-    any(==(-Inf), parts) && return -Inf
-    return sum(parts)
+    return parts
 end
 
 function _quadrature_batch_ll(
@@ -3967,17 +3977,64 @@ function _quadrature_auto_level(dm::DataModel, res::FitResult, kw; tol = 1.0e-2,
     lvl = fit_lvl isa Integer ? Int(fit_lvl) :
         maximum((_ghq_auto_level(dm, info) for info in infos); init = 3)
     scalar = maximum(get_n_b, infos; init = 0) <= 1
-    max_level === nothing &&
-        (max_level = scalar ? _QUAD_AUTO_MAX_LEVEL_SCALAR : _QUAD_AUTO_MAX_LEVEL_MULTI)
-    ll(l) = _loglikelihood_quadrature_level(dm, res, rule(l); kw..., rng = copy(kw.rng), kink_check = l == lvl)
+    asked, settled = max_level !== nothing, Ref(true)
+    asked || (max_level = scalar ? _QUAD_AUTO_MAX_LEVEL_SCALAR : _QUAD_AUTO_MAX_LEVEL_MULTI)
+    parts = Dict{Int, Vector{Float64}}()
+    function ll(l)
+        parts[l] = _quadrature_parts(dm, res, rule(l); kw..., rng = copy(kw.rng), kink_check = l == lvl)
+        return _sum_batch_lls(parts[l])
+    end
     # same node budget at which _check_batch_grid_sizes starts warning
     fits(l) = all(info -> _batch_grid_bound(dm, info, rule(l)) <= _QUAD_AUTO_MAX_NODES, infos)
-    return _quadrature_auto_search(ll, fits, lvl, max_level, scalar, tol; rule)
+    v = _quadrature_auto_search(ll, fits, lvl, max_level, scalar, tol; rule, settled)
+    used = first(p for p in values(parts) if _sum_batch_lls(p) === v)
+    return _quadrature_checked(dm, res, v, used, kw; settled = settled[] || asked)
+end
+
+# A Gauss-Hermite rule sits at one mode per batch and misses the mass at another one (mixture random effects, models with
+# two solutions per person) without any sign. Importance sampling with half of the draws from the random-effect
+# distribution finds it: more draws (about max_mean per batch on average at most) until every batch is clearly higher
+# than its quadrature value or not higher by tol. If one of them or the sum is higher, all are sampled, because the others
+# then often miss a little. A quadrature that has not settled is compared with a more precise sampled value.
+function _quadrature_checked(
+        dm::DataModel, res::FitResult, v::Float64, parts, kw; settled = true, tol = 0.05, max_draws = 32_000, max_mean = 1000
+    )
+    isfinite(v) || return v
+    caches = build_ll_cache(
+        dm; ode_args = kw.ode_args, ode_kwargs = kw.ode_kwargs, serialization = kw.serialization, force_saveat = true
+    )
+    c = _marginal_is(dm, res; constants_re = kw.constants_re, ll_cache = caches)
+    excess(k) = c.w[k] * c.batches[k].val - parts[k]
+    clear(k) = excess(k) > max(tol, 4 * c.w[k] * c.batches[k].se)
+    while sum(s -> length(s.logw), c.batches; init = 0) < max_mean * length(parts)
+        ks = [k for k in eachindex(parts) if excess(k) > tol && !clear(k) && length(c.batches[k].logw) < max_draws]
+        isempty(ks) && break
+        _mis_more!([(c, k, 2 * length(c.batches[k].logw)) for k in ks], length(c.caches))
+    end
+    found = any(clear, eachindex(parts)) || sum(excess(k) for k in eachindex(parts) if !iszero(c.w[k]); init = 0.0) > 4 * _marginal_se(c)
+    if found || !settled
+        _marginal_refine!(c, found ? tol : 2tol; max_draws)
+        ll, se = sum(_marginal_batches(c)), _marginal_se(c)
+        # not when the sampled value is lower: the draws can have missed the mass
+        if found || ll - v > 3 * se
+            why = found ? "misses part of the integral, for example the second mode of a mixture random effect" : "does not settle"
+            @warn "get_marginal_likelihood: the quadrature at one mode per batch $(why). The result is sampled instead (standard error $(round(se; sigdigits = 2))) and is $(round(ll - v; digits = 2)) higher."
+            v = ll
+        else
+            @info "get_marginal_likelihood: importance sampling gives $(round(ll; digits = 2)) (standard error $(round(se; sigdigits = 2))). The quadrature value is returned."
+        end
+    end
+    if _base_method(get_method(res)) isa Union{Laplace, FOCEI} &&
+            _stored_eb_modes(dm, res, [s.info for s in c.batches], kw.constants_re) !== nothing
+        bias = -get_objective(res) - c.offset - v
+        abs(bias) > 1 && @warn "get_marginal_likelihood: the objective of this $(nameof(typeof(_base_method(get_method(res))))) fit is a log-likelihood $(round(abs(bias); digits = 1)) $(bias > 0 ? "above" : "below") the marginal log-likelihood; compare models with the marginal log-likelihood, not with the objective."
+    end
+    return v
 end
 
 # The level search of `_quadrature_auto_level` on a value function `ll(level)` and a budget
 # test `fits(level)`.
-function _quadrature_auto_search(ll, fits, lvl::Int, max_level::Int, scalar::Bool, tol; rule = identity)
+function _quadrature_auto_search(ll, fits, lvl::Int, max_level::Int, scalar::Bool, tol; rule = identity, settled = Ref(true))
     prev = ll(lvl)
     step_prev = NaN
     seen = nothing
@@ -4010,10 +4067,11 @@ function _quadrature_auto_search(ll, fits, lvl::Int, max_level::Int, scalar::Boo
         end
         prev, lvl, step_prev = cur, nxt, step
     end
+    settled[] = false
     est = seen === nothing ? "no refinement step was made" :
         "the last change, between levels $(seen[1]) and $(seen[2]), is $(round(seen[3]; sigdigits = 3)) nats"
     stop = capped ? "reached max_level = $(max_level)" : "reached the budget of 10 000 nodes per batch at level $(lvl)"
-    @warn "get_loglikelihood_quadrature: level = :auto $(stop) without converging to within $(tol) nats; $(est). Returning the level-$(lvl) value. Pass a larger `max_level` or an explicit `level` to refine further."
+    @warn "get_loglikelihood_quadrature: level = :auto $(stop) without converging to within $(tol) nats; $(est). Pass a larger `max_level` or an explicit `level` to refine further."
     return prev
 end
 

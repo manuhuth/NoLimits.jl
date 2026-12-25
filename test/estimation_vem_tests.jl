@@ -1194,7 +1194,7 @@ end
     @test rm isa NoLimits.MultistartFitResult
     @test length(NoLimits.get_multistart_results(rm)) == 2
     @test isfinite(get_objective(rm))
-    # VEM runs are ranked by the Laplace marginal, BayesVEM runs by their bound
+    # VEM runs are ranked by the marginal log-likelihood, BayesVEM runs by their bound
     mb(m) = NoLimits.MiniBatch(m; schedule = 1, optimizer = Optimisers.Adam(0.01))
     by_laplace = NoLimits._multistart_rank_by_laplace
     @test by_laplace(m) && by_laplace(mb(m))

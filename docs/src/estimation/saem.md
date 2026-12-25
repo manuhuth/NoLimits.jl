@@ -31,7 +31,7 @@ with the priors declared in `@fixedEffects` (at least one free fixed effect need
 - Closed-form M-step updates do not include the prior, so parameters with a prior are updated numerically with their log-prior term (as for `penalty`); parameters without one keep their closed-form updates. The centering of a fixed effect against its random effect stays on; the shift then also accounts for the prior of that fixed effect. Prior-carrying parameters are kept inside the prior support, as in `MAP`.
 - The convergence test uses `Q` without the log-prior, as with `penalty`.
 - The reported objective, `get_loglikelihood` and information criteria exclude the prior. `get_notes(res).log_prior` holds the log-prior at the estimate.
-- Wald UQ adds the curvature of the log-prior to the Louis information or the marginal Hessian, so standard errors are those of the posterior mode. `Multistart` ranks the runs by the Laplace marginal plus the log-prior.
+- Wald UQ adds the curvature of the log-prior to the Louis information or the marginal Hessian, so standard errors are those of the posterior mode. `Multistart` ranks the runs by the marginal log-likelihood plus the log-prior.
 - User `suffstats`, `q_from_stats` and `mstep_closed_form` are rejected.
 
 ```julia

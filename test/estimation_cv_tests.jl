@@ -301,6 +301,10 @@ end
     # Row column keeps the joint on the first row, zeros elsewhere, so sums still work.
     @test isapprox(sum(res.obs_scores[!, :loglikelihood]), joint; atol = 0.5)
     @test count(!=(0.0), res.obs_scores[!, :loglikelihood]) == 1
+    # The score of a new individual does not rest on the draws from the prior.
+    few = fit_cv(cv, NoLimits.Laplace(); unseen_re_mode = :montecarlo, n_mc_samples = 2, rng = MersenneTwister(291))
+    @test few.mean_test_loglikelihood == res.mean_test_loglikelihood
+    @test isapprox(few.mean_test_loglikelihood, joint; atol = 0.2)
 
     # #333: the reported Monte Carlo loss is the AVERAGE over draws. `_spawn_child_rngs`
     # takes the first seed from the same position regardless of how many are requested,
@@ -515,6 +519,11 @@ end
     res = fit_cv(CVSpec(dm, [rest], [zero_rows], :id, 1), NoLimits.Laplace())
     @test isnan(res.fold_results[1].test_loglikelihood)
     @test nrow(res.obs_scores) == 0
+    # the score of a new individual does not depend on its weight, also when that is 0
+    mixed = findall(in((2, 3)), df.ID)
+    spec = CVSpec(dm, [setdiff(1:nrow(df), mixed)], [mixed], :id, 1)
+    scores = fit_cv(spec, NoLimits.Laplace(); unseen_re_mode = :montecarlo, n_mc_samples = 2).obs_scores
+    @test all(isfinite, scores.loglikelihood)
     @test_throws ArgumentError fit_cv(CVSpec(dm, [zero_rows], [rest], :id, 1), NoLimits.Laplace())
 end
 

@@ -674,6 +674,28 @@ function _cv_evaluate_ebe(
     return _cv_collect_obs(dm_test, θu, η_test, ll_cache_test, loss, score_rows)
 end
 
+# Marginal log-likelihood of the test persons in `new`, whose random-effect levels are all new, by importance sampling
+# (`_marginal_is`, standard error about 0.05 per person). Draws from the random-effect distribution alone miss the
+# narrow posterior of a person with many observations: 100 of them were up to 22 log units too low.
+# shortcut: a person that shares a new level with another one keeps the draws of `_cv_evaluate_mc`
+function _cv_new_person_lls(dm_test, θu, fixed_maps, new, ll_cache_test)
+    out = Dict{Int, Float64}()
+    isempty(new) && return out
+    dm = _sampling_dm(dm_test)
+    constants_re = _normalize_constants_re(dm, fixed_maps; strict = false)
+    _, infos, _ = _build_re_batch_infos(dm, constants_re)
+    ks = [k for (k, info) in enumerate(infos) if length(get_inds(info)) == 1 && first(get_inds(info)) in new]
+    isempty(ks) && return out
+    cache = build_ll_cache(
+        dm; ode_args = get_ode_args(ll_cache_test), ode_kwargs = get_ode_kwargs(ll_cache_test), force_saveat = true
+    )
+    c = _marginal_refine!(_marginal_is(dm, θu; constants_re, ll_cache = cache, weighted = false), 0.05; batches = ks)
+    for k in ks
+        out[first(get_inds(infos[k]))] = c.batches[k].val
+    end
+    return out
+end
+
 # MC path: marginalize over the conditional (seen) or prior (unseen) using S MC draws.
 # The score is the per-individual JOINT marginal log(1/S Σ_s Π_r p(y_r|η_s)) (#290): the
 # row log-likelihoods are summed within an individual per draw, then logsumexp'd across
@@ -773,6 +795,14 @@ function _cv_evaluate_mc(
         end
     end
 
+    # A test person without any trained level is scored by its marginal log-likelihood.
+    obs_rows_test = get_obs_rows(get_row_groups(dm_test))
+    levels(j, re) = _cv_levels(get_re_groups(get_individuals(dm_test)[j]), re)
+    trained(j) = any(re -> any(lvl -> haskey(level_train, (re, lvl)), levels(j, re)), re_names)
+    all_scored(j) = score_rows === nothing || all(score_rows[obs_rows_test[j]])
+    new = unseen_re_mode == :montecarlo ? filter(j -> !trained(j) && all_scored(j), 1:n_test) : Int[]
+    new_lls = _cv_new_person_lls(dm_test, θu, fixed_maps, new, ll_cache_test)
+
     # Aggregate across samples: logsumexp for loglikelihood, mean for predicted_mean/loss
     result_dfs = DataFrame[]
     n_failed_draws = 0
@@ -825,7 +855,8 @@ function _cv_evaluate_mc(
         df_out[!, :loglikelihood] = if n_valid_draws == 0
             fill(NaN, n_rows)              # no usable draw → drop the whole individual
         else
-            joint_ll = ll_acc - log(n_mc_samples)
+            joint_ll = get(new_lls, j, NaN)
+            isfinite(joint_ll) || (joint_ll = ll_acc - log(n_mc_samples))
             [r == 1 ? joint_ll : 0.0 for r in 1:n_rows]
         end
         df_out[!, :predicted_mean] = [
@@ -1052,12 +1083,13 @@ performance on the held-out test set. All `kwargs` are forwarded to
 - `unseen_re_mode`: prediction strategy for individuals absent from training.
   `:mean` plugs in the RE prior mean (zero for zero-mean priors), the value of
   `predict(re_mode = :population)`; `:montecarlo`
-  integrates over `n_mc_samples` draws from the RE prior `p(b|θ̂)`.
+  integrates over the RE prior `p(b|θ̂)`.
 - `n_mc_samples`: number of MC draws when either mode is `:conditional` or
-  `:montecarlo`. With few draws the `:montecarlo` score is too low on average, because it is the
-  logarithm of a mean over the draws. Individuals with many observations or a small residual
-  error need far more draws than the default; compare the score with that of a larger
-  `n_mc_samples`.
+  `:montecarlo`. The score of a test person whose random-effect levels are all new is not
+  taken from these draws but from importance sampling around the mode of the person, with a
+  standard error of about 0.05. A person who shares a new level with another test person is still
+  scored from the draws. With few draws this score is too low on average, because it is the
+  logarithm of a mean over the draws; compare it with that of a larger `n_mc_samples`.
 - `store_results`: if `true`, each [`CVFoldResult`](@ref) stores the full
   `FitResult` from that fold.
 - `loss`: optional `(dist, y) -> scalar` function. When provided, a `:loss`

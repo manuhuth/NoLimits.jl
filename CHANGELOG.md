@@ -81,9 +81,28 @@
   shows; before, it used the sampled random effects of the observed individuals. For a `Pooled`
   fit, which estimates no spread of the random effects, it uses the plug-in values instead of
   draws with the start values of the spreads (#748).
-- `Multistart` ranks `VEM` runs by the Laplace approximation of the marginal log-likelihood, as it
-  does for `SAEM` and `MCEM`. The objective of a run whose quadrature fails can be far too low
-  (#748).
+- `Multistart` ranks `Laplace`, `FOCEI`, `SAEM`, `MCEM` and `VEM` runs by the marginal
+  log-likelihood at their estimates, computed by importance sampling with the same random numbers for
+  all runs, instead of by the objective or, for `SAEM` and `MCEM`, by the Laplace approximation.
+  With 4 starts, the run with the best `Laplace` or `FOCEI` objective was more than 1
+  log-likelihood unit worse than the best run in 173 of 845 test rankings on six benchmark models; with
+  the new ranking this happens in one. It takes 2 % of the time of the fits, and nothing when all runs
+  end at the same estimate. The returned run and the scores in the result can change. A run whose
+  objective cannot be computed at its estimate is ranked last.
+  Warnings say when the approximate value prefers a run that is more than 1 worse, and when the
+  objective of the returned `Laplace` or `FOCEI` run is more than 1 away from its marginal
+  log-likelihood.
+- `get_marginal_likelihood` and `get_loglikelihood_quadrature` with `level = :auto` check the
+  quadrature with importance-sampling draws. Where the quadrature around one mode per batch misses
+  part of the integral, for example with a mixture random effect, or does not settle and is clearly
+  too low, they return the sampled value with a warning that gives its standard error. In 139 test fits
+  of two models with a mixture random effect, 22 values were more than 1 log-likelihood unit too low
+  before, by up to 13.5; the largest error is now 0.3. They also warn when the objective of a `Laplace`
+  or `FOCEI` fit is more than 1 away from the result.
+- `fit_cv` with `unseen_re_mode = :montecarlo` computes the log-likelihood of a test individual whose
+  random-effect levels are all new by importance sampling around its mode, with a standard error of
+  about 0.05, instead of from `n_mc_samples` draws of the random-effect distribution. The mean over 100
+  such draws was too low by more than 1 per individual on 10 of 22 benchmark problems, and by 22 on one.
 - `VEM` reports `converged = false` when the quadrature rule is not accurate at the estimate;
   before, it only warned (#748). `get_notes(res).not_converged` gives the reason why a fit is not
   converged, as for `Laplace`, `FOCEI` and the other methods (#646).
@@ -143,7 +162,7 @@
   `MiniBatch`. Parameters with a prior leave the closed-form updates and are updated numerically;
   the others keep them, and the centering of fixed effects stays on. The reported objective and
   likelihood exclude the prior; `get_notes(res).log_prior` records it. Wald UQ adds the curvature
-  of the log-prior, and `Multistart` ranks the runs by the Laplace marginal plus the log-prior.
+  of the log-prior, and `Multistart` ranks the runs by the marginal log-likelihood plus the log-prior.
   `SAEM` and `MCEM` still ignore priors.
 - A second-order outer optimizer of `Laplace` and `FOCEI`, for example
   `OptimizationOptimJL.NewtonTrustRegion()`, gets the exact Hessian instead of finite differences
