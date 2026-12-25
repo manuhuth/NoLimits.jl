@@ -27,11 +27,11 @@ This has two consequences:
 - The per-subject curvature drops from **second-order to first-order** automatic
   differentiation, which is more numerically stable. It does not make a fit faster in general:
   with few random effects, a `FOCEI` fit often takes longer than a `Laplace` fit.
-- The data term of the curvature is **positive semidefinite by construction**. With `Normal`
-  and `MvNormal` random effects the whole curvature is therefore positive definite, avoiding
-  the Hessian stabilization that the exact Laplace path may require. The prior term of other
-  densities can be negative (for example of a wide `LogNormal`), so there the curvature can be
-  indefinite.
+- The data term of the curvature is **positive semidefinite by construction**. With `Normal`,
+  `MvNormal`, `LogNormal` and `MvLogNormal` random effects the whole curvature is therefore
+  positive definite, avoiding the Hessian stabilization that the exact Laplace path may require.
+  The prior term of other densities can be negative (for example of a `TDist` far from its
+  center), so there the curvature can be indefinite.
 
 The `interaction` flag controls whether the dependence of dispersion-type parameters
 (e.g. a residual-error standard deviation) on the random effects is retained:
@@ -54,6 +54,10 @@ The `interaction` flag controls whether the dependence of dispersion-type parame
   and FOCEI. A residual model whose dispersion depends on the random effects (for example a
   proportional error on the individual prediction) is evaluated at the prior-mean prediction
   under FOCE, so its estimates can differ from FOCEI and Laplace; use FOCEI for such models.
+
+`LogNormal` and `MvLogNormal` random effects are expanded on the log scale, as in
+[`Laplace`](laplace.md). Objective values and estimates of models with such effects therefore
+differ from versions up to 0.4.0, which expanded them on the natural scale.
 
 ## Supported Outcome Families
 

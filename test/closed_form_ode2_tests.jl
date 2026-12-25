@@ -626,9 +626,38 @@ end
     end
     @test get_closed_form_plan(dms[1]).eligible
     @test !get_closed_form_plan(dms[2]).eligible
+    @test !NoLimits._saem_resolve_auto_chains(nothing, dms[1])     # one chain, as for the numerical solution
     θ = NoLimits.get_params(dms[1]; scale = :untransformed)
     v = collect(θ)
     f(dm) = x -> NoLimits.loglikelihood(dm, ComponentArray(x, getaxes(θ)), ComponentArray())
     @test f(dms[1])(v) ≈ f(dms[2])(v) rtol = 1.0e-8
     @test ForwardDiff.gradient(f(dms[1]), v) ≈ ForwardDiff.gradient(f(dms[2]), v) rtol = 1.0e-6
+    # nor do SAEM's chains change for three to eight states, which `:all` always solved exactly
+    m3 = @Model begin
+        @fixedEffects begin
+            ke = RealNumber(0.4; scale = :log)
+            σ = RealNumber(0.3; scale = :log)
+        end
+        @covariates begin
+            t = Covariate()
+        end
+        @DifferentialEquation begin
+            D(gut) ~ -1.2 * gut
+            D(c) ~ 1.2 * gut - ke * c - 0.2 * c + 0.1 * p
+            D(p) ~ 0.2 * c - 0.1 * p
+        end
+        @initialDE begin
+            gut = 6.0
+            c = 0.5
+            p = 0.0
+        end
+        @formulas begin
+            y ~ Normal(c(t), σ)
+        end
+    end
+    for (cf, more_chains) in ((:auto, false), (:all, true))
+        dm3 = DataModel(set_solver_config(m3; closed_form = cf), df; primary_id = :ID, time_col = :t)
+        @test get_closed_form_plan(dm3).mode === :newton
+        @test NoLimits._saem_resolve_auto_chains(nothing, dm3) == more_chains
+    end
 end

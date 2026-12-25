@@ -75,10 +75,12 @@ function _trust_region_step(H::Matrix{Float64}, g::Vector{Float64}, Δ::Float64)
     return Q * c, -(dot(a, c) + sum(λ .* c .^ 2) / 2), pd
 end
 
-# lbfgs(callback, u): the optimizer from u; fg!(G, z): value, and gradient in G. Not specialized, so that
+# lbfgs(callback, u): the optimizer from u; fg!(G, z): value, and gradient in G; accept!(z, f): called
+# after each step of the second phase, while the state of fg! is that of z. Not specialized, so that
 # the package image holds the code. Without `hessians` it is LBFGS alone.
 function _newton_end_solve(
-        @nospecialize(lbfgs), @nospecialize(fg!), u::Vector{Float64}, maxiters::Int, hessians::Int = _NE_HESSIANS
+        @nospecialize(lbfgs), @nospecialize(fg!), u::Vector{Float64}, maxiters::Int, hessians::Int = _NE_HESSIANS,
+        @nospecialize(accept! = (z, f) -> nothing)
     )
     n, it = length(u), 0
     # an infeasible point has a finite wall as its value, and the gradient 0 or NaN
@@ -125,6 +127,7 @@ function _newton_end_solve(
             ρ < 0.25 ? (Δ = 0.25 * norm(p)) : ρ > 0.75 && norm(p) >= 0.8Δ && (Δ *= 2)
             if ρ > 1.0e-4
                 x, f, g, rejected = x + p, ft, copy(gt), 0
+                accept!(x, f)
             else
                 rejected += 1
             end

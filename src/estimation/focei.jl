@@ -1657,8 +1657,9 @@ Objective of `method` at the fixed-effect values `theta`, including the inner em
 solve, without optimizing. The value is on the scale of [`get_objective`](@ref) (the negative
 approximate marginal log-likelihood, plus `extra_objective` when given), so it
 equals `get_objective(fit_model(dm, method; kwargs...))` at that fit's estimate. An individual
-with several modes can be an exception: they are searched here from the prior mean, not from the
-modes of the fit, and a worse one gives a higher value.
+with several modes can be an exception: they are searched here afresh, from the prior mean and, where
+that ends at an improbable mode, once more from several starts, but not from the modes of the fit. A
+worse mode gives a higher value.
 
 `theta` is on the natural scale: a `ComponentArray` (e.g. `get_params(res; scale = :untransformed)`),
 a `FitParameters`, or a `NamedTuple`/`Dict` as for `theta_0_untransformed`, where fixed effects

@@ -733,7 +733,9 @@ get_iterations(res::FitResult) = get_iterations(get_result(res))
 """
     get_raw(res::FitResult)
 
-Return the raw method-specific result object (e.g. the Optim.jl result for MLE/MAP).
+Return the raw method-specific result object (e.g. the Optim.jl result for MLE/MAP). For a `Laplace` or
+`FOCEI` fit with the default optimizer it describes the first phase (LBFGS), not the second-order steps
+after it; read the estimate with [`get_params`](@ref).
 """
 get_raw(res::FitResult) = get_raw(get_result(res))
 
@@ -5454,8 +5456,10 @@ end
 end
 
 # Optim.jl stopped because its line search found no acceptable step, also after the reset to
-# the steepest-descent direction (not at an iteration, time or evaluation limit).
+# the steepest-descent direction (not at an iteration, time or evaluation limit). A second phase
+# (newton_end.jl) keeps the `original` of the first and has its own limit.
 function _ls_stalled(sol)
+    hasproperty(sol, :retcode) && sol.retcode == SciMLBase.ReturnCode.MaxIters && return false
     o = hasproperty(sol, :original) ? sol.original : nothing
     return hasproperty(o, :stopped_by) && get(o.stopped_by, :ls_failed, false) === true
 end

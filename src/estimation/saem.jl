@@ -1294,11 +1294,16 @@ function _saem_past_stabilization_phase(iter::Int, opts::SAEMOptions)
     end
 end
 
-# `nothing`: no automatic chain increase when the model integrates an ODE numerically (#684).
+# `nothing`: no automatic chain increase when the model integrates an ODE numerically (#684), and none
+# for the Newton form and stepwise covariates: their number of chains was chosen for numerical solutions.
 _saem_resolve_auto_chains(auto::Bool, ::DataModel) = auto
 function _saem_resolve_auto_chains(::Nothing, dm::DataModel)
-    get_model(dm).de.de === nothing && return true
-    return _cf_is_whole(get_closed_form_plan(dm))
+    model = get_model(dm)
+    de = get_de(model)
+    de === nothing && return true
+    _cf_is_whole(get_closed_form_plan(dm)) || return false
+    plan = _cf_plan(get_de_states(de), get_de_lines(de), get_de_signals(de))     # without stepwise covariates
+    return _cf_is_whole(plan) && (plan.mode !== :newton || get_solver_config(model).closed_form === :all)
 end
 
 function _saem_effective_chains(n_chains::Int, auto::Bool, target::Int, n_batches::Int)

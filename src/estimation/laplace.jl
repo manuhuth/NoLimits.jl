@@ -5078,13 +5078,13 @@ end
 
 # The outer solve in rounds: while the tracked modes are stale, solve again from the cold
 # ones; a restart that does not end lower, or is not `usable`, is dropped for the round it
-# began from.
-@once function _stale_mode_rounds(evaluate, resolve, stale, restore, sol, niter, usable = _ -> true)
+# began from. `tie(new, r)`: one that ends at the same objective and is still the better end.
+@once function _stale_mode_rounds(evaluate, resolve, stale, restore, sol, niter, usable = _ -> true, tie = (new, r) -> false)
     r = evaluate(sol, niter)
     for _ in 1:_STALE_MODE_RESTARTS
         stale(r) || break
         new = evaluate(resolve(r)...)
-        (new.final_obj < r.final_obj && usable(new)) || return restore(r, new.niter)
+        ((new.final_obj < r.final_obj || tie(new, r)) && usable(new)) || return restore(r, new.niter)
         r = new
     end
     return r
@@ -5104,6 +5104,9 @@ end
 # to any linear change of b and to the data units. At 1e-4 the Laplace term -1/2 log det(-H)
 # exceeds the prior's own by 4.6 nats in that direction alone.
 const _SINGULAR_MODE_TOL = 1.0e-4
+# Below this value the mode is nearly flat: no error of the fit, but more than the curvature at the
+# mode is needed for an accurate integral.
+const _FLAT_MODE_TOL = 0.2
 
 # -∇² log p(b | θ). On a structured batch the sum over its sub-batches, which count every
 # level once: one Hessian over all effects of a crossed design took most of the fit.
@@ -5118,11 +5121,12 @@ function _prior_precision(dm::DataModel, info::REBatchInfo, θu, b, const_cache,
 end
 
 @once function _mode_singular(
-        dm::DataModel, info::REBatchInfo, θu, b, negH, const_cache, llc, edge::Bool, st = nothing
+        dm::DataModel, info::REBatchInfo, θu, b, negH, const_cache, llc, edge::Bool, st = nothing,
+        tol::Float64 = _SINGULAR_MODE_TOL
     )
     P = _prior_precision(dm, info, θu, b, const_cache, llc, st)
     (all(isfinite, negH) && all(isfinite, P)) || return false
-    ok(N) = cholesky(Symmetric(negH[N, N] .- _SINGULAR_MODE_TOL .* P[N, N]); check = false).info == 0
+    ok(N) = cholesky(Symmetric(negH[N, N] .- tol .* P[N, N]); check = false).info == 0
     ok(eachindex(b)) && return false
     # coordinates of a nested integral may have no curvature (laplace_nest.jl)
     R = edge ? _nest_coords(dm, info, θu, b, -negH, const_cache, llc) : nothing
@@ -5132,14 +5136,14 @@ end
 # Post-fit (#586): the Laplace objective is +Inf on every surface where an EB mode splits
 # (-H singular there), so the optimizer can end on one. Tests -H - τP ≻ 0 per batch at the
 # cold modes; P need not be definite (then the test is close to -H ≻ 0). Returns true when
-# a batch fails.
+# a batch fails. `flat`: also a message about the batches that fail only for τ = _FLAT_MODE_TOL.
 @once function _warn_singular_modes(
         ebe_cache, dm::DataModel, batch_infos, θu::ComponentArray, const_cache, ll_cache,
-        label::AbstractString; ghq::Bool = false
+        label::AbstractString; ghq::Bool = false, flat::Bool = false
     )
     llc = ll_cache isa AbstractVector ? first(ll_cache) : ll_cache
     edge = _edge_possible(dm)
-    ids = String[]
+    ids, flat_ids = String[], String[]
     for (bi, info) in enumerate(batch_infos)
         nb = get_n_b(info)
         b = ebe_cache.bstar_cache.b_star[bi]
@@ -5158,7 +5162,17 @@ end
             _is_numeric_error(err) || rethrow(err)
             continue
         end
-        _mode_singular(dm, info, θu, b, negH, const_cache, llc, edge, _ba_get(ebe_cache, bi, info)) || continue
+        singular_at(tol) = _mode_singular(dm, info, θu, b, negH, const_cache, llc, edge, _ba_get(ebe_cache, bi, info), tol)
+        info_ids() = string.(_individual_id.(Ref(dm), get_inds(info)))
+        if flat
+            singular_at(_FLAT_MODE_TOL) || continue
+            if !singular_at(_SINGULAR_MODE_TOL)
+                _kink_mixture(dm, info, θu, const_cache, llc) === nothing && append!(flat_ids, info_ids())
+                continue
+            end
+        else
+            singular_at(_SINGULAR_MODE_TOL) || continue
+        end
         # of a mixture with a kinked component only the parts are expanded (laplace_kink.jl)
         mix = _kink_mixture(dm, info, θu, const_cache, llc)
         if mix !== nothing
@@ -5170,14 +5184,16 @@ end
             bad = Base.invokelatest(_kink_foreach_part, singular, dm, info, θu, const_cache, llc, b, mix)
             any(bad) || continue
         end
-        append!(ids, string.(_individual_id.(Ref(dm), get_inds(info))))
+        append!(ids, info_ids())
     end
+    who(ids) = "$(length(ids)) individual(s) ($(get_primary_id(dm)): $(join(first(ids, 10), ", "))$(length(ids) > 10 ? ", ..." : ""))"
+    isempty(flat_ids) ||
+        @warn "$(label): at the estimate the log joint density of $(who(flat_ids)) is nearly flat at the empirical Bayes mode in some direction of the random effects (smallest eigenvalue of -H relative to the random-effect prior precision below $(_FLAT_MODE_TOL)). The Gaussian approximation can be inaccurate there, and with it the objective and the estimates. With few random effects per individual, quadrature is an option: `fit_model(dm, GHQuadrature(); theta_0_untransformed = get_params(res; scale = :untransformed))` goes on from this estimate."
     isempty(ids) && return false
-    shown = length(ids) > 10 ? join(ids[1:10], ", ") * ", ..." : join(ids, ", ")
     why = ghq ?
         "The quadrature nodes are spread by this curvature, so no `level` is accurate near such points, and the optimizer can stop on one." :
         "The Laplace objective grows without bound towards such points, so the optimizer can stop on one, and the Gaussian approximation is not reliable near it. GHQuadrature spreads its nodes by the same curvature and does not help there."
-    @warn "$(label): at the estimate the empirical Bayes mode of $(length(ids)) individual(s) ($(get_primary_id(dm)): $(shown)) is at or near a point where it splits into several modes: its curvature is almost cancelled there (smallest eigenvalue of -H relative to the random-effect prior precision below $(_SINGULAR_MODE_TOL)). $(why) The fit is marked as not converged; refit from other starting values or with SAEM."
+    @warn "$(label): at the estimate the empirical Bayes mode of $(who(ids)) is at or near a point where it splits into several modes: its curvature is almost cancelled there (smallest eigenvalue of -H relative to the random-effect prior precision below $(_SINGULAR_MODE_TOL)). $(why) The fit is marked as not converged; refit from other starting values or with SAEM."
     return true
 end
 
@@ -5193,7 +5209,7 @@ end
         store_data_model::Bool, extra_objective = nothing
     ) where {V}
     _validate_re_ad_compatible(dm, string(nameof(typeof(method))))
-    cells = _update_schedule(method) === :all ? _cell_data_model(dm, hmode isa _ExactHess ? (7, 10) : (0, 20)) : nothing
+    cells = _update_schedule(method) === :all ? _cell_data_model(dm, hmode) : nothing
     # hidden from inference: this function would be compiled for the cells too, 2 s in every first fit
     cells === nothing || return _rare(_fit_cells)(
         cells, dm, method, hmode, args, fit_kwargs, validate_post_transform; nan_recovery, allow_bbo, constants,
@@ -5283,6 +5299,7 @@ end
     # BOBYQA's optimum exactly. Anchored on the last feasible objective so it is always well
     # above anything attainable, whatever the model's scale.
     wall_ref = Ref{Union{Nothing, T0}}(nothing)
+    finite_seen = Ref(false)     # also by a gradient call, which leaves the wall alone
     function _infeasible(::Type{T}) where {T}
         return wall_ref[] === nothing ? T(1.0e10) :
             T(wall_ref[] + abs(wall_ref[]) + 1.0e6)
@@ -5314,10 +5331,11 @@ end
             hmode = hmode,
             minibatch = _minibatch_current!(mb_ref[])
         )
+        isfinite(obj) && has_penalty && (obj += _penalty_value(θu, penalty))
+        isfinite(obj) && has_extra && (obj += extra_objective(θu))
         !isfinite(obj) && return _infeasible(T)
-        has_penalty && (obj += _penalty_value(θu, penalty))
-        has_extra && (obj += extra_objective(θu))
-        obj isa T0 && isfinite(obj) && (wall_ref[] = obj)
+        finite_seen[] = true
+        obj isa T0 && (wall_ref[] = obj)
         _laplace_obj_cache_set_obj!(obj_cache, θt_free, obj)
         record_best!(θt_free, obj)
         return obj
@@ -5367,8 +5385,10 @@ end
             # into the analytic gradient (the :fd recovery differentiates obj_only,
             # which already includes the extra term).
             obj += extra_objective(θu)
+            isfinite(obj) || return (infT, ComponentArray(zeros(T, length(θt_free)), axs_free))
             grad_u = grad_u .+ ForwardDiff.gradient(extra_objective, θu)
         end
+        finite_seen[] = true
         grad_t_ca = apply_inv_jacobian_T(inv_transform, θt_full, grad_u)
         grad_free = similar(θt_free)
         for name in free_names
@@ -5614,9 +5634,19 @@ end
         !use_bounds && mb === nothing && ws === nothing && length(z0) <= _NE_MAX_DIM &&
         !_re_kink_possible(dm) && !_any_nonsmooth_outcome(dm, batch_infos, θu_from_z(z0), const_cache, ll_cache)
     hessians = Ref(_NE_HESSIANS)
+    # the second phase also evaluates points for its Hessian and steps that it rejects
+    function fg_trial(G, z)
+        recording[] = false
+        return try
+            optf.fg(G, z, nothing)
+        finally
+            recording[] = true
+        end
+    end
     solve_once(p, kw) = two_phase ? _newton_end_solve(
             (cb, u) -> solve_lbfgs(SciMLBase.remake(p; u0 = u), merge(kw, (; callback = cb))),
-            (G, z) -> optf.fg(G, z, nothing), Vector{Float64}(p.u0), kw.maxiters, hessians[]
+            fg_trial, Vector{Float64}(p.u0), kw.maxiters, hessians[],
+            (z, f) -> record_best!(_θt_from_z(z), f)
         ) : solve_lbfgs(p, kw)
     _iters = _outer_iterations
     # The outer solve and its iterations, with the restarts `AcceptedWarmStarts` asks for (#731).
@@ -5686,8 +5716,10 @@ end
         return feasible(o) ? o : T0(Inf)
     end
     function evaluate(sol, niter)
-        local fitted, warm_obj, held, converged, reasons, accepted   # not the variables of the enclosing function
+        local seen, fitted, warm_obj, held, converged, reasons, accepted   # not the variables of the enclosing function
         recording[] = false   # the probes below are not iterates
+        # false: the optimizer saw a constant, also if the solve from new modes below is finite
+        seen = finite_seen[]
         accepted = best_θ[] == Vector{Float64}(_θt_from_z(sol.u)) ? best_modes[] : nothing
         fitted = resolve_fitted_parameters(layout, _θt_from_z(sol.u))
         # the objective the optimizer saw at θ̂, before the probes below move the warm state
@@ -5696,7 +5728,7 @@ end
         held = _HeldLogs()   # a round that a restart replaces does not warn
         reasons = String[]   # why `converged` is false (#646), kept with the round
         converged = Logging.with_logger(held) do
-            c = sol.retcode == SciMLBase.ReturnCode.Success
+            c = seen && sol.retcode == SciMLBase.ReturnCode.Success
             wall_ref[] === nothing || (
                 c = _postfit_converged(
                     c, string(nameof(typeof(method))), dm, opt_use; niter = niter,
@@ -5713,11 +5745,14 @@ end
             reasons, "optimizer return code $(sol.retcode)" *
                 (_ls_stalled(sol) ? " (the line search found no step)" : "")
         )
-        return (; sol, niter, fitted, converged, warm_obj, held, reasons, accepted, final_obj = cold_obj!(sol.u, accepted))
+        seen || push!(reasons, "the objective was infeasible at every parameter the optimizer tried")
+        return (; sol, niter, seen, fitted, converged, warm_obj, held, reasons, accepted, final_obj = cold_obj!(sol.u, accepted))
     end
     # An end of the second phase that the check after the fit does not accept: LBFGS goes on alone.
-    unfinished(r) = two_phase && hessians[] > 0 && !r.converged && r.sol.retcode == SciMLBase.ReturnCode.Success
-    stale(r) = ws === nothing && (unfinished(r) || _stale_modes(r.warm_obj, r.final_obj, dm; noise = gap_noise))
+    unfinished(r) = two_phase && hessians[] > 0 && r.seen && !r.converged && r.sol.retcode == SciMLBase.ReturnCode.Success
+    # the optimizer saw no finite value, and the new modes give one
+    late(r) = mb === nothing && !r.seen && isfinite(r.final_obj)
+    stale(r) = ws === nothing && (unfinished(r) || late(r) || _stale_modes(r.warm_obj, r.final_obj, dm; noise = gap_noise))
     # Laplace (#639): the exact-Hessian objective falls without bound towards modes that
     # split, so a lower value is kept only where no mode of the round is near such a point
     # (the modes in `ebe_cache` are those of the round just evaluated).
@@ -5737,17 +5772,19 @@ end
         local s, n = solve_from(SciMLBase.remake(prob; u0 = r.sol.u))
         return s, r.niter + n
     end
+    # equal up to the noise of the objective, and only the new round is converged
+    tie(new, r) = new.converged && !r.converged &&
+        new.final_obj - r.final_obj <= _warm_cold_tol(r.final_obj, dm, gap_noise)
     # the modes at the kept estimate again, and the objective at them
     restore(r, niter) = merge(r, (; niter, final_obj = cold_obj!(r.sol.u, r.accepted)))
-    (; sol, niter, fitted, converged, warm_obj, final_obj, held, reasons) =
-        _stale_mode_rounds(evaluate, resolve, stale, restore, sol, niter, usable)
+    (; sol, niter, seen, fitted, converged, warm_obj, final_obj, held, reasons) =
+        _stale_mode_rounds(evaluate, resolve, stale, restore, sol, niter, usable, tie)
     _release_logs(held)
     unconverged(r) = (push!(reasons, r); converged = false)
 
     # No feasible point was ever reached, so `sol.objective` is the infeasibility wall
     # and not a fit; the flat wall otherwise lets the optimizer report success (#247).
     infeasible_fit = wall_ref[] === nothing
-    infeasible_fit && push!(reasons, "the objective was infeasible at every parameter tried")
     infeasible_fit || isfinite(final_obj) || unconverged("the objective is not finite at the estimate")
     # laplace_power.jl expands at a mean; the empirical Bayes estimates are modes.
     if any(!isnothing, ebe_cache.power)
@@ -5764,8 +5801,8 @@ end
         ebe_cache, dm, batch_infos, fitted.untransformed, const_cache, ll_cache,
         inner_opts.grad_tol; label = string(nameof(typeof(method)))
     )
-    (infeasible_fit || !isfinite(final_obj)) &&
-        _warn_nonfinite_fit(dm, fitted.untransformed, string(nameof(typeof(method))); moved = !infeasible_fit)
+    (!seen || !isfinite(final_obj)) &&
+        _warn_nonfinite_fit(dm, fitted.untransformed, string(nameof(typeof(method))); moved = seen)
     # Modes on a support edge (#525): a note where the one-sided approximation is used,
     # not converged where it could not be applied.
     no_edge = infeasible_fit || !_edge_possible(dm)
@@ -5790,7 +5827,7 @@ end
     # FOCEI/FOCE: the Fisher curvature has no singular surface
     hmode isa _ExactHess && !infeasible_fit && isfinite(final_obj) && _warn_singular_modes(
         ebe_cache, dm, batch_infos, fitted.untransformed, const_cache, ll_cache,
-        string(nameof(typeof(method)))
+        string(nameof(typeof(method))); flat = true
     ) && unconverged("an empirical Bayes mode is near a point where it splits (-H close to singular)")
     summary = FitSummary(
         final_obj,
