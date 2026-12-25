@@ -243,6 +243,7 @@ end
 const _SCORED_KEY = Symbol("#scored")
 @inline _de_query_param(acc, t, vrow, ::Val{Y}) where {Y} =
     _row_scored(vrow, Y) ? _de_param_read(acc, t) : _de_query_clamped(acc, t)
+_de_query_param(acc, t::AbstractVector, vrow, y::Val) = map(s -> _de_query_param(acc, s, vrow, y), t)
 
 # Enzyme reverse read of a parameter time (#568). The reverse rule of the ODE solve drops
 # the cotangent of the interpolation stages, and a saved point carries no derivative in the
@@ -1382,13 +1383,15 @@ const _DE_HOIST_OPS = (
     :exp2, :exp10, :log2, :log10,
 )
 
-function _de_is_invariant(ex, var_syms::Set{Symbol}, fun_syms::Set{Symbol})
+# `elements`: `T[1]` of a parameter vector counts too (switching times; not hoisted).
+function _de_is_invariant(ex, var_syms::Set{Symbol}, fun_syms::Set{Symbol}; elements::Bool = false)
     ex isa Symbol && return ex in var_syms
     ex isa Number && return true
+    elements && ex isa Expr && ex.head === :ref && return ex.args[1] in var_syms && all(i -> i isa Integer, ex.args[2:end])
     (ex isa Expr && ex.head === :call && length(ex.args) >= 2) || return false
     f = ex.args[1]
     (f isa Symbol && f in _DE_HOIST_OPS && !(f in fun_syms)) || return false
-    return all(a -> _de_is_invariant(a, var_syms, fun_syms), @view(ex.args[2:end]))
+    return all(a -> _de_is_invariant(a, var_syms, fun_syms; elements), @view(ex.args[2:end]))
 end
 
 _de_param_syms!(out, ex::Symbol, var_syms) = (ex in var_syms && push!(out, ex); out)
@@ -1467,7 +1470,7 @@ function _de_extract_switches!(ex, var_syms, fun_syms, table::Vector{Any})
     end
     if _de_is_comparison(ex)
         op, a, b = ex.args
-        inv(e) = !(e isa Number) && _de_is_invariant(e, var_syms, fun_syms)
+        inv(e) = !(e isa Number) && _de_is_invariant(e, var_syms, fun_syms; elements = true)
         tau, later = a === :t && inv(b) ? (b, op in _DE_LATER) :
             b === :t && inv(a) ? (a, op in _DE_EARLIER) : (nothing, false)
         if tau !== nothing

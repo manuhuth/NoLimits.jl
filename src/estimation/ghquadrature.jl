@@ -1496,6 +1496,7 @@ function _fit_model_scalar(
     )
     raw = hasproperty(sol, :original) ? sol.original : sol
     # EB modes are stored on the natural scale (simplex REs are solved in the ALR chart).
+    _best_part_modes!(ebe_cache, dm, batch_infos, θ_hat_u, const_cache, ll_cache)
     eb_modes = ebe_cache.bstar_cache.b_star
     any(info -> any(_is_chart, get_re_info(info)), batch_infos) && (
         eb_modes = [

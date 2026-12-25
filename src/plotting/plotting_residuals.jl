@@ -1192,7 +1192,11 @@ function _predict_eta_ebe(
         "predict: re_mode=:ebe requires the fit to store its DataModel; " *
             "refit with store_data_model = true."
     )
-    η_vec = _default_random_effects_from_dm(dm_new, constants_re, θ)
+    re_names = get_re_names(get_random(get_model(dm_new)))
+    level_train = _cv_trained_levels(dm_old, re_names)
+    η_vec = _default_random_effects_from_dm(
+        dm_new, constants_re, θ; class_ok = (re, lvl) -> haskey(level_train, (re, lvl))
+    )
     # Pass no override here: the stored EB modes were computed under the fit's own
     # constants_re, and a different batch layout would misalign with them.
     bstars, batch_infos, θu, const_cache, _, _ = _resolve_bstars_for_re(
@@ -1200,8 +1204,6 @@ function _predict_eta_ebe(
     )
     η_train = _eta_from_eb(dm_old, batch_infos, bstars, const_cache, θu)
     fixed_maps = _normalize_constants_re(dm_new, constants_re)
-    re_names = get_re_names(get_random(get_model(dm_new)))
-    level_train = _cv_trained_levels(dm_old, re_names)
     for j in 1:length(get_individuals(dm_new))
         ind = get_individuals(dm_new)[j]
         g = get_re_groups(ind)

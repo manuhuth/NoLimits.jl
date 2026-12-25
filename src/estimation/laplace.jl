@@ -5850,6 +5850,7 @@ end
     # `sol.u` is the preconditioned offset z, not θ (provenance only — the fitted
     # parameters live in `summary`, and serialization keeps just this vector).
     # EB modes are stored on the natural scale (simplex and log-normal REs are solved in a chart).
+    infeasible_fit || _best_part_modes!(ebe_cache, dm, batch_infos, fitted.untransformed, const_cache, ll_cache)
     eb_modes = ebe_cache.bstar_cache.b_star
     any(info -> any(_is_chart, get_re_info(info)), batch_infos) && (
         eb_modes = [
@@ -5900,6 +5901,7 @@ function _laplace_family_evaluate(
     isfinite(obj) && _re_kink_possible(dm) && Base.invokelatest(
         _warn_mix_unsplit, label, dm, batch_infos, θu, ebe_cache.bstar_cache.b_star, const_cache, ll_cache; ghq = false
     )
+    isfinite(obj) && _best_part_modes!(ebe_cache, dm, batch_infos, θu, const_cache, ll_cache)
     eb_modes = [
         _natural_from_chart(batch_infos[bi], ebe_cache.bstar_cache.b_star[bi])
             for bi in eachindex(batch_infos)

@@ -290,7 +290,7 @@ function _representative_dist(
         θ::ComponentArray = get_θ0_untransformed(get_fixed(get_model(dm))),
         constants_re::NamedTuple = NamedTuple()
     )
-    η_vec = _default_random_effects_from_dm(dm, constants_re, θ)
+    η_vec = _default_random_effects_from_dm(dm, constants_re, θ; class_ok = Returns(true))
     ind = get_individuals(dm)[1]
     obs_rows = get_obs_rows(get_row_groups(dm))[1]
     η_ind = η_vec[1]

@@ -20,7 +20,7 @@ not use the stored code.
 
 ## Short way: `store_compiled`
 
-After the first fit of a model that you will use again, call
+`store_compiled` needs Julia 1.11 or newer. After the first fit of a model that you will use again, call
 
 ```julia
 store_compiled(dm, NoLimits.Laplace())
@@ -39,7 +39,7 @@ to the script. If you change the model, it compiles as usual.
 - The code is stored for the method, the options and the number of threads of the call.
 - The folder `nolimits_code` in the first Julia depot can only be opened by you. It keeps the 20 newest
   entries (20 to 200 MB each), contains no data and may be deleted at any time.
-- Models that use functions or constants of your script cannot be stored. For them, use the recipe below.
+- Models that have a `@helpers` block or use functions or constants of your script cannot be stored. For them, use the recipe below.
 
 ## Recipe
 
