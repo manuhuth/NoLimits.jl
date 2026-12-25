@@ -735,6 +735,48 @@ end
     @test NoLimits._gamma_log(2.0, 710.0, Val(1)) == 0
     f(λ, u) = logpdf(NoLimits._outcome_truncated(Poisson(λ), 1, u), 2)
     @test D(λ -> f(λ, Inf), 1.5) ≈ D(λ -> f(λ, nothing), 1.5)
+    # Plain numbers and Duals score a row alike, also where the functions of Distributions stop with
+    # an error (counts and shapes above 50), underflow or lose all digits of 1 - F.
+    row(z, d, y) = NoLimits._accum_obs_cols(z, (; y = d), (; y = [y]), 1)
+    trunc(d; kw...) = NoLimits._outcome_truncated(d; kw...)
+    lcount(k, λ) = Float64(log(sum(exp(-big(λ)) * big(λ)^j / factorial(big(j)) for j in k)))
+    for (d, θ, y, v) in (
+            (λ -> censored(Poisson(λ); lower = 60), 1500.0, 60, lcount(0:60, 1500.0)),
+            (λ -> censored(Poisson(λ); upper = 400), 5.0, 400, lcount(400:500, 5.0)),
+            (λ -> MixtureModel([censored(Poisson(λ); lower = 60), Poisson(λ)], [0.25, 0.75]), 1500.0, 60, nothing),
+            (λ -> trunc(Poisson(λ); upper = 60), 1500.0, 60, lcount(60:60, 1500.0) - lcount(0:60, 1500.0)),
+            (θ -> censored(Gamma(80.0, θ); upper = 9.0), 0.005, 9.0, nothing),
+            (θ -> trunc(Gamma(1.0, θ); lower = 1.0, upper = 8.0), 0.01, 1.2, log(100) - 20),
+            (θ -> trunc(Gamma(1.0, θ); lower = 1.0), 0.01, 1.2, log(100) - 20),
+            (a -> censored(Beta(a, 900.0); upper = 0.9), 200.0, 0.9, nothing),
+            (r -> censored(NegativeBinomial(r, 0.97); lower = 31), 1.0e5, 31, nothing),
+        )
+        x = row(0.0, d(θ), y)
+        @test -Inf < x < 100
+        @test x ≈ ForwardDiff.value(row(ForwardDiff.Dual(0.0, 0.0), d(ForwardDiff.Dual(θ, 1.0)), y)) rtol = 1.0e-10
+        v === nothing || @test x ≈ v rtol = 1.0e-10
+    end
+    # a censored outcome that is truncated as well
+    pc(λ) = sum(pdf(Poisson(λ), k) for k in 4:40) / (1 - exp(-λ))
+    for (d, θ, y, v) in (
+            (θ -> censored(trunc(Gamma(1.0, θ); lower = 0.1); lower = 0.5), 0.7, 0.5, θ -> log(1 - exp(-0.4 / θ))),
+            (θ -> censored(trunc(Gamma(1.0, θ); lower = 0.1, upper = 3.0); upper = 2.0), 0.7, 2.0, θ -> log((exp(-2 / θ) - exp(-3 / θ)) / (exp(-0.1 / θ) - exp(-3 / θ)))),
+            (θ -> censored(trunc(Gamma(1.0, θ); lower = 0.1); lower = 0.5), 0.7, 0.9, θ -> -log(θ) - 0.8 / θ),
+            (λ -> censored(trunc(Poisson(λ); lower = 1); upper = 4), 2.5, 4, λ -> log(pc(λ))),
+            (λ -> censored(trunc(Poisson(λ); lower = 1); lower = 1), 2.5, 1, λ -> log(λ / expm1(λ))),
+        )
+        s = θ -> row(zero(θ), d(θ), y)
+        @test s(θ) ≈ v(θ) rtol = 1.0e-10
+        @test D(s, θ) ≈ D(v, θ) rtol = 1.0e-9
+        @test D(z -> D(s, z), θ) ≈ D(z -> D(v, z), θ) rtol = 1.0e-8
+    end
+    @test row(0.0, censored(trunc(Gamma(1.0, 0.7); lower = 0.1); lower = 0.05), 0.05) == -Inf
+    # an ordinary bound keeps the value of Distributions
+    for d in (censored(Gamma(2.3, 1.4); lower = 0.9), censored(Poisson(3.1); lower = 1), trunc(Beta(2.3, 1.4); lower = 0.2, upper = 0.9))
+        @test row(0.0, d, d.lower) ≈ logpdf(d, d.lower) rtol = 1.0e-14
+    end
+    @test trunc(Poisson(3.0f0); upper = 5).logtp isa Float32
+    @test trunc(Poisson(1.5f3); upper = 5).logtp isa Float32
 end
 
 @testset "a recursion whose state goes into a network" begin

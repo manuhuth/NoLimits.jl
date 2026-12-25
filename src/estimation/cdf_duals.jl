@@ -269,18 +269,44 @@ function _cdf_log(d::NegativeBinomial, x, w)
     return _beta_log(d.r, k + 1, log(d.p) - log1p(-d.p), w)
 end
 
+# `_cdf_log` for the likelihood. Plain numbers take the functions of Distributions, which are up to
+# three times faster for large shapes. Where the mass is below 1e-300 these can stop with an
+# ArgumentError, underflow or be wrong.
+function _mass_log(d, x, w)
+    (_has_dual(d) || x isa ForwardDiff.Dual) && return _cdf_log(d, x, w)
+    R = float(promote_type(Distributions.partype(d), typeof(x)))
+    v = try
+        R(w isa Val{1} ? logcdf(d, x) : logccdf(d, x))
+    catch err
+        err isa ArgumentError || rethrow()
+        R(NaN)
+    end
+    return v > -690 ? v : R(_cdf_log(d, x, w))
+end
+
 # The largest value below the bound l: P(X < l) = P(X ≤ _before(d, l))
 _before(d, l) = Distributions.value_support(typeof(d)) === Distributions.Discrete ? ceil(_primal(l)) - 1 : l
 
-# `truncated` computes its normalizer in the constructor, so formulas build it through here.
+# `truncated` computes its normalizer in the constructor, so formulas build it through here. For
+# plain numbers it comes from Distributions unless it is so small that 1 - F has lost digits.
 _outcome_truncated(d, l, u) = truncated(d, l, u)
 _outcome_truncated(d; lower = nothing, upper = nothing) = _outcome_truncated(d, lower, upper)
 function _outcome_truncated(d::_OwnCdf, l, u)
-    _has_dual(d) || _any_dual(l, u) || return truncated(d, l, u)
     l === nothing && u === nothing && return d
+    plain = !(_has_dual(d) || _any_dual(l, u))
+    if plain
+        t = try
+            truncated(d, l, u)
+        catch err
+            err isa ArgumentError || rethrow()
+            nothing
+        end
+        t !== nothing && t.tp > 1.0e-5 && return t
+    end
+    R = plain ? float(promote_type(Distributions.partype(d), _bound_type(l), _bound_type(u))) : Union{}
     if u === nothing
         logtp = _cdf_log(d, _before(d, l), Val(2))
-        return _truncated_dual(d, l, u, _log1m(logtp), zero(logtp), logtp)
+        return _truncated_own(R, d, l, u, _log1m(logtp), zero(logtp), logtp)
     end
     pl = l === nothing ? -Inf : _cdf_log(d, _before(d, l), Val(1))
     pu = _cdf_log(d, u, Val(1))
@@ -292,17 +318,36 @@ function _outcome_truncated(d::_OwnCdf, l, u)
     else
         pu + _log1m(pl - pu)
     end
-    return _truncated_dual(d, l, u, pl, pu, logtp)
+    return _truncated_own(R, d, l, u, pl, pu, logtp)
 end
-function _truncated_dual(d, l, u, pl, pu, logtp)
-    T = promote_type(typeof(logtp), typeof(pl), typeof(pu))
+_bound_type(::Nothing) = Union{}
+_bound_type(x) = typeof(x)
+# `R`: number type of the result, `Union{}` for that of the masses
+function _truncated_own(::Type{R}, d, l, u, pl, pu, logtp) where {R}
+    T = R === Union{} ? promote_type(typeof(logtp), typeof(pl), typeof(pu)) : R
     c(x) = x === nothing ? nothing : T(x)
     return Truncated(d, c(l), c(u), T(pl), T(exp(pl)), T(exp(pu)), T(exp(logtp)), T(logtp))
 end
 
+# At a bound these are scored by `_container_logpdf` for plain numbers, too (see `_mass_log`).
+@inline _has_dual(::Distributions.Censored{<:Union{_OwnCdf, Truncated{<:_OwnCdf}}}) = true
+
 # Mass at a censoring bound; `nothing` leaves other distributions to `logpdf`.
 _censored_mass(d, l, u, y) = nothing
 function _censored_mass(d::_OwnCdf, l, u, y)
-    l !== nothing && y == l && return u !== nothing && l == u ? 0.0 : _cdf_log(d, l, Val(1))
-    return u !== nothing && y == u ? _cdf_log(d, _before(d, u), Val(2)) : -Inf
+    l !== nothing && y == l && return u !== nothing && l == u ? 0.0 : _mass_log(d, l, Val(1))
+    return u !== nothing && y == u ? _mass_log(d, _before(d, u), Val(2)) : -Inf
+end
+# Truncated to [a, b]: P(X ≤ l | a ≤ X ≤ b) is the mass of [a, l] over that of [a, b].
+function _censored_mass(d::Truncated{<:_OwnCdf}, l, u, y)
+    a, b, d0 = d.lower, d.upper, d.untruncated
+    if l !== nothing && y == l
+        (l == u || b !== nothing && l >= b) && return 0.0
+        a !== nothing && l < a && return -Inf
+        return _outcome_truncated(d0, a, l).logtp - d.logtp
+    end
+    u !== nothing && y == u || return -Inf
+    a !== nothing && u <= a && return 0.0
+    b !== nothing && u > b && return -Inf
+    return _outcome_truncated(d0, u, b).logtp - d.logtp
 end
