@@ -530,6 +530,28 @@ end
         pw, θw, dmw, iw, first.(chains), chains, [none, none], NoLimits._init_saem_sample_store(1, 0.0, 1, iw), cw, [:η, :s], 1, 1.0, nothing
     )
     @test θs.μ ≈ 2.0
+    # The smoothed moments move with the effects. Those of η about its known mean stay, because the mean moves with it.
+    moments(known) = (; mean = [0.0], second = [1.0;;], known_mean = known)
+    for known in (true, false)
+        ch = [[[2.0, 0.5]], [[3.0, 0.5]]]
+        θm, st = NoLimits._saem_center_levels!(
+            pw, θw, dmw, iw, first.(ch), ch, [none, none], NoLimits._init_saem_sample_store(1, 0.0, 1, iw), cw, [:η, :s], 1, 1.0,
+            (; re = (; η = moments(known), s = merge(moments(true), (; mean = [0.5]))))
+        )
+        @test θm.μ ≈ 2.5
+        @test (only(st.re.η.mean), only(st.re.η.second)) == (known ? (0.0, 1.0) : (0.5, 1.25))
+        @test (only(st.re.s.mean), only(st.re.s.second)) == (0.0, 0.75)
+    end
+    # With a prior that is not log-concave the shift is never worse than none, also when the step size shortens it.
+    lp(a) = logpdf(Cauchy(0.0, 0.01), a)
+    G(δ) = 3 * δ - δ^2 / 2 + lp(δ)
+    for γ in (1.0, 0.5)
+        δ = only(NoLimits._cs_prior_shift([(; fe = :a, mode = :add)], ComponentArray(a = 0.0), θ -> -lp(θ.a), [1.0;;], [3.0], γ))
+        @test G(δ) >= G(0.0)
+        @test 0 < δ < 0.01
+    end
+    # A flat prior gives the plain mean, times the step size.
+    @test NoLimits._cs_prior_shift([(; fe = :a, mode = :add)], ComponentArray(a = 0.0), _ -> 0.0, [1.0;;], [3.0], 0.5) ≈ [1.5]
 
     # Occasion effects as they are usually written, and vectors: the step centers every second effect and changes
     # neither the likelihood nor the prior density of the first effects.

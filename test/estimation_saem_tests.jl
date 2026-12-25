@@ -514,6 +514,8 @@ end
     @test first(NoLimits._half_window_test([v[1:1] for v in ok], 1.0e-4, 1.0e-3))
     @test !first(NoLimits._half_window_test([[-Inf, 10.0], [-Inf, 10.0], [-Inf, 12.0], [-Inf, 12.0]], 1.0e-4, 1.0e-3))
     @test !first(NoLimits._half_window_test([[0.0], [0.0], [-Inf], [-Inf]], 1.0e-4, 1.0e-3))
+    @test !first(NoLimits._half_window_test([[-Inf, 1.0], [0.0, 1.0], [0.0, 1.0], [0.0, 1.0]], 1.0e-4, 1.0e-3))
+    @test !first(NoLimits._half_window_test([[0.0, 1.0], [0.0, 1.0], [0.0, 1.0], [-Inf, 1.0]], 1.0e-4, 1.0e-3))
     # Scale floor of 1 for small-magnitude trajectories.
     _, _, s = NoLimits._half_window_test([0.1, 0.1, 0.2, 0.2], 1.0e-4, 1.0e-3)
     @test s == 1.0
@@ -580,6 +582,58 @@ end
     h(z) = -z[1]^2 + z[2]^4
     r = step!(NoLimits._SAEMNewton(), h, [0.1, 1.0])
     @test r.objective == h(r.u) < h([0.1, 1.0]) && r.u[1] > 0.1
+    # Without curvature the optimizer takes over, and the next step computes the Hessian again.
+    nw = NoLimits._SAEMNewton()
+    @test step!(nw, z -> sum(abs, z .- 5), zeros(2)) === nothing && nw.age == 0
+    @test step!(nw, f, zeros(2)).u ≈ c atol = 1.0e-3
+    # 0 on the log scale is the maximum only if the likelihood does not rise there, whose score in log μ is 0 in any case.
+    fe = NoLimits.get_fixed(model)
+    θu = ComponentArray(μ = 0.0, ω = 0.5, σ = 0.3)
+    θt = NoLimits.get_transform(fe)(θu)
+    at(best) = NoLimits._em_limit_fails(θ -> -5 * abs2(best - θ.μ), "SAEM", fe, θt, θu, [:μ, :ω, :σ])
+    @test θt.μ == -Inf
+    @test (@test_logs (:warn, r"rises away") at(2.0)) == [:μ]
+    @test isempty(at(-2.0))
+    @test isempty(NoLimits._em_limit_fails(θ -> error("not called"), "SAEM", fe, θt, θu, [:ω, :σ]))
+end
+
+@testset "SAEM/MCEM: a parameter that the data do not determine stays in range" begin
+    # A coordinate goes back to its start if the objective hardly notices, and keeps its move if it does,
+    # also when only the move of two coordinates together is good.
+    hold(f, z0, u) = NoLimits._em_hold_undetermined(f, z0, (; u, objective = f(u)))
+    r = hold(z -> abs2(z[1] - 1) + 1.0e-3 * exp(z[2]), [-1.0, 0.0], [1.0, -4.0])
+    @test r.u == [1.0, 0.0] && r.objective == 1.0e-3
+    @test hold(z -> abs2(z[1] + z[2]) + abs2(z[1] - 3), [0.0, 0.0], [3.0, -3.0]).u == [3.0, -3.0]
+    @test hold(z -> 0.0, [0.0], [1.0]).u == [1.0]            # small moves are never touched
+    @test hold(z -> 0.0, [0.0], [NaN]).u[1] |> isnan
+    # The best slope exp(k) is 0, so the likelihood is flat for every small k.
+    model = @Model begin
+        @covariates begin
+            t = Covariate()
+        end
+        @fixedEffects begin
+            μ = RealNumber(1.0)
+            k = RealNumber(-1.0)
+            ω = RealNumber(0.5, scale = :log)
+            σ = RealNumber(0.3, scale = :log)
+        end
+        @randomEffects begin
+            η = RandomEffect(Normal(μ, ω); column = :ID)
+        end
+        @formulas begin
+            y ~ Normal(η + exp(k) * t, σ)
+        end
+    end
+    rng = Xoshiro(2)
+    df = DataFrame(ID = repeat(1:20, inner = 3), t = repeat(0.0:2.0, 20))
+    df.y = 2 .+ 0.5 .* randn(rng, 20)[df.ID] .- 0.1 .* df.t .+ 0.3 .* randn(rng, 60)
+    dm = DataModel(model, df; primary_id = :ID, time_col = :t)
+    without = filter(!=(:step_limit), NoLimits._EM_REFINEMENTS)
+    for mk in (kw -> NoLimits.SAEM(; maxiters = 100, progress = false, louis = false, kw...), kw -> NoLimits.MCEM(; maxiters = 30, progress = false, louis = false, kw...))
+        k(kw) = NoLimits.get_params(fit_model(dm, mk(kw); rng = Xoshiro(1), store_eb_modes = false); scale = :untransformed).k
+        @test -15 < k((;)) < -2
+        @test k((; refinements = without)) < k((;))
+    end
 end
 
 @testset "SAEM/MCEM convergence requires both parameter and Q stabilization" begin

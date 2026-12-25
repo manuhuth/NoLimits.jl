@@ -366,6 +366,25 @@ function _mstep_recorded_optf(optf, adtype, n::Int, c::_SAEMMStepCurvature)
     )
 end
 
+# On a flat objective, as for a parameter that the data do not determine, the optimizer goes as far as its line search
+# allows, 4 units per SAEM M-step in any direction. A coordinate that moved by more than `_EM_FREE_STEP` is put back when
+# the objective is then less than `_EM_FREE_GAIN` worse than at the solution `u`. `z0`: start of the M-step.
+# shortcut: one coordinate at a time, so two parameters can still run off along a ridge on which only their product counts
+const _EM_FREE_STEP = 1.0
+const _EM_FREE_GAIN = 0.1
+function _em_hold_undetermined(f, z0, sol)
+    far(j) = abs(sol.u[j] - z0[j]) > _EM_FREE_STEP
+    (all(isfinite, sol.u) && any(far, eachindex(z0))) || return sol
+    u = Vector{Float64}(sol.u)
+    fsol = fu = f(u)
+    for j in filter(far, eachindex(z0))
+        moved, u[j] = u[j], z0[j]
+        fj = f(u)
+        fj - fsol < _EM_FREE_GAIN ? (fu = fj) : (u[j] = moved)
+    end
+    return (; u, objective = fu)
+end
+
 # Float64 return asserted for backends that differentiate the Float64 primal call (Enzyme
 # reverse needs an inferable scalar return).
 struct _MStepTypedObjective{F}
@@ -923,6 +942,8 @@ that `Laplace`/`FOCEI`/`GHQuadrature` maximize.
   - `:curvature_guard`: rejected trial points stay out of the curvature that the numeric M-step carries to the next
     iteration, and a matrix that is not positive definite is dropped.
   - `:curvature`: that curvature is also carried above 12 parameters, and from the 20th M-step on only.
+  - `:step_limit`: a parameter that the data do not determine cannot run off. A move of more than 1 on the transformed scale
+    in one numeric M-step is taken back if the M-step objective (a log-likelihood) is less than 0.1 worse without it.
 """
 struct SAEM{O, K, A, SO, L, U} <: FittingMethod
     optimizer::O
@@ -934,7 +955,7 @@ struct SAEM{O, K, A, SO, L, U} <: FittingMethod
     precondition::Bool
 end
 
-const _EM_REFINEMENTS = (:nested_sums, :mixtures, :small_units, :curvature_guard, :curvature)
+const _EM_REFINEMENTS = (:nested_sums, :mixtures, :small_units, :curvature_guard, :curvature, :step_limit)
 const _EM_REFINEMENTS_ON = _EM_REFINEMENTS    # the default of SAEM and MCEM
 _em_names(x) = x isa Union{Symbol, AbstractString} ? [Symbol(x)] : Symbol[Symbol(s) for s in x]
 _em_has(x, name::Symbol) = name in _em_names(x)
@@ -3244,9 +3265,9 @@ function _cs_shift(ps, dm::DataModel, batch_infos, θu, cache, re_names, γ, dra
         if plain
             n == 0 && return Float64[]
             P1 = inv(Symmetric(first(m for mb in moms for m in mb)[2]))
-            return γ .* _cs_prior_shift(ps, θu, prior, n .* Matrix(P1), P1 * N)
+            return _cs_prior_shift(ps, θu, prior, n .* Matrix(P1), P1 * N, γ)
         end
-        return all(iszero, D) ? Float64[] : γ .* _cs_prior_shift(ps, θu, prior, D, N)
+        return all(iszero, D) ? Float64[] : _cs_prior_shift(ps, θu, prior, D, N, γ)
     end
     plain && return n == 0 ? Float64[] : γ .* N ./ n
     return all(iszero, D) ? Float64[] : D \ (γ .* N)
@@ -3254,7 +3275,7 @@ end
 
 # argmax_δ N'δ - δ'Dδ/2 + log p(θ(δ)), θ(δ) the parameters with the paired fixed effects shifted
 # (`prior` returns -log p); Newton from the prior-free shift D \ N, with backtracking.
-function _cs_prior_shift(ps, θu, prior, D, N)
+function _cs_prior_shift(ps, θu, prior, D, N, γ)
     function θ_of(δ)
         θ = ComponentArray(eltype(δ).(collect(θu)), getaxes(θu))
         for (p, d) in zip(ps, δ)
@@ -3264,24 +3285,27 @@ function _cs_prior_shift(ps, θu, prior, D, N)
         return θ
     end
     F(δ) = dot(N, δ) - dot(δ, D * δ) / 2 - prior(θ_of(δ))
-    δ = D \ N
-    isfinite(F(δ)) || (δ = zeros(length(N)))
-    isfinite(F(δ)) || return zeros(length(N))
-    for _ in 1:50
-        g = ForwardDiff.gradient(F, δ)
-        H = ForwardDiff.hessian(F, δ)
-        (all(isfinite, g) && all(isfinite, H)) || break
-        # Newton where F is concave, else a D-preconditioned gradient step
-        step = isposdef(Symmetric(-H)) ? -(Symmetric(H) \ g) : D \ g
-        f0, t = F(δ), 1.0
-        while !(F(δ + t * step) >= f0) && t > 1.0e-10
-            t /= 2
+    function climb(δ)
+        for _ in 1:50
+            g = ForwardDiff.gradient(F, δ)
+            H = ForwardDiff.hessian(F, δ)
+            (all(isfinite, g) && all(isfinite, H)) || break
+            # Newton where F is concave, else a D-preconditioned gradient step
+            step = isposdef(Symmetric(-H)) ? -(Symmetric(H) \ g) : D \ g
+            f0, t = F(δ), 1.0
+            while !(F(δ + t * step) >= f0) && t > 1.0e-10
+                t /= 2
+            end
+            t > 1.0e-10 || break
+            δ = δ + t * step
+            maximum(abs, t * step) < 1.0e-12 && break
         end
-        t > 1.0e-10 || break
-        δ = δ + t * step
-        maximum(abs, t * step) < 1.0e-12 && break
+        return δ
     end
-    return δ
+    # A prior that is not log-concave can give several maxima, and lower values on the way to the best one.
+    none = zeros(length(N))
+    steps = [γ .* climb(δ) for δ in (D \ N, none) if isfinite(F(δ))]
+    return argmax(δ -> (f = F(δ); isnan(f) ? oftype(f, -Inf) : f), push!(steps, none))
 end
 
 """
@@ -3403,6 +3427,8 @@ function _saem_center_levels!(
             end
             (stats === nothing || !haskey(stats.re, re)) && continue
             st = getfield(stats.re, re)
+            # taken about the known mean, which moves with this effect
+            re === p.with && st.known_mean && continue
             v = zeros(length(st.mean))
             v[max(k, 1)] = s
             st = merge(st, (; mean = st.mean .+ v, second = st.second .+ v * st.mean' .+ st.mean * v' .+ v * v'))
@@ -4080,7 +4106,8 @@ end
 _SAEMNewton() = _SAEMNewton(Symbol[], zeros(0, 0), 0)
 const _SAEM_NEWTON_KEEP = 10
 
-# `fg(G, z)` fills the gradient and returns the value. Returns the new point and its value, or `z0` when no step lowers
+# `fg(G, z)` fills the gradient and returns the value. Returns the new point and its value, `nothing` without a usable
+# curvature (the optimizer then takes over), or `z0` when no step lowers
 # the value: the expected step is zero where the full optimization does not move either.
 function _saem_newton_step!(nw::_SAEMNewton, fg, f, z0::Vector{Float64}, s_pc, names)
     n = length(z0)
@@ -4095,13 +4122,13 @@ function _saem_newton_step!(nw::_SAEMNewton, fg, f, z0::Vector{Float64}, s_pc, n
             fg(Gh, z)
             H[:, j] .= (Gh .- G) ./ 1.0e-4
         end
-        all(isfinite, H) || return (; u = z0, objective = f0)
+        all(isfinite, H) || return nothing
         nw.names, nw.H, nw.age = copy(names), (H .+ H') ./ 2 ./ (s_pc * s_pc'), 1
     end
     E = eigen(Symmetric(nw.H .* (s_pc * s_pc')))
     λ = max.(abs.(E.values), 1.0e-8 * maximum(abs, E.values))   # downhill also where the objective is not convex
     d = -(E.vectors * ((E.vectors' * G) ./ λ))
-    all(isfinite, d) || return (; u = z0, objective = f0)
+    all(isfinite, d) || (nw.age = 0; return nothing)            # H = 0
     d .*= min(1.0, 1 / maximum(abs, d))                         # the longest step of the default line search
     nw.age = mod(nw.age + 1, _SAEM_NEWTON_KEEP + 1)
     for k in 0:10
@@ -4201,6 +4228,32 @@ end
 _saem_score_at(sc, x) = (; distance = ifelse.(isinf.(sc.se), 0.0, abs.(sc.target .- x) ./ sc.se), sc.mc_sd, sc.target, sc.se)
 
 # Parameter coordinates at a limit of their scale, such as a mean of 0 on the log scale. The convergence checks leave them out.
+# In x = log θ the score vanishes at θ = 0 whatever the data say. Returns the parameters of `names` for which the score in θ
+# itself does not hold them at their limit; `logf(θ)`: expected complete-data log-likelihood at the draws, minus penalties.
+function _em_limit_fails(logf, label, fe, θt, θu, names)
+    entries(θ, name) = vcat(vec(collect(getproperty(ComponentArray(collect(eachindex(θ)), getaxes(θ)), name))))
+    failed = Symbol[]
+    for name in names, (k, i) in enumerate(any(isinf, getproperty(θt, name)) ? entries(θt, name) : Int[])
+        isinf(θt[i]) || continue
+        js = entries(θu, name)
+        holds = length(js) == length(entries(θt, name)) && try
+            d = ForwardDiff.derivative(0.0) do h
+                θ = ComponentArray(typeof(h).(collect(θu)), getaxes(θu))
+                θ[js[k]] += h
+                logf(θ)
+            end
+            θt[i] < 0 ? d <= 0 : d >= 0
+        catch err
+            _is_numeric_error(err) || rethrow()
+            false
+        end
+        holds || name in failed || push!(failed, name)
+    end
+    isempty(failed) ||
+        @warn "$label: $(join(failed, ", ")) stands at a limit of its scale, but the likelihood rises away from it. The fit is marked as not converged; use another start value."
+    return failed
+end
+
 function _em_at_limit(label, fe, θt, names)
     ks = findall(isinf, collect(θt[names]))
     isempty(ks) && return Symbol[]
@@ -8194,11 +8247,15 @@ end
                     newton = method.saem.location_step === :newton && loc_now !== nothing && !use_bounds &&
                         issubset(free_names_iter, loc_now.names) && length(z0) <= 12 &&
                         method.adtype isa Optimization.AutoForwardDiff
-                    sol = newton ? _saem_newton_step!(
+                    step = newton ? _saem_newton_step!(
                             loc_newton, (G, z) -> optf.fg(G, z, SciMLBase.NullParameters()),
                             z -> obj_only(z, SciMLBase.NullParameters()), Vector{Float64}(z0), s_pc_m, free_names_iter
-                        ) : Optimization.solve(prob, mstep_opt; method.optim_kwargs...)
-                    use_bounds || newton || _saem_mstep_curv_update!(mstep_curv, s_pc_m)
+                        ) : nothing
+                    sol = step === nothing ? Optimization.solve(prob, mstep_opt; method.optim_kwargs...) : step
+                    use_bounds || step !== nothing || _saem_mstep_curv_update!(mstep_curv, s_pc_m)
+                    :step_limit in refinements && (
+                        sol = _em_hold_undetermined(z -> obj_only(z, SciMLBase.NullParameters()), z0, sol)
+                    )
                     if any(!isfinite, sol.u)
                         @warn "SAEM M-step iter $iter: optimizer returned non-finite parameters; skipping update."
                         mstep_skipped = true
@@ -8604,15 +8661,19 @@ end
             sc_r.sc
         end
     end
-    window_converged = converged
+    limit_fails = _em_limit_fails("SAEM", fe, θ_hat_t, θ_hat_u, louis_names) do θ
+        _saem_Q_current(dm, batch_infos, θ, const_cache, ll_cache, b_chains, effective_n_chains; serialization) -
+            _em_offset(penalty, fit_extra)(θ)
+    end
+    window_converged = converged && isempty(limit_fails)
     # The noise of small batches passes the stopping test far from the maximum, so only the check counts.
-    converged = _saem_score_converged(window_converged, score_check, spread_level) && !(minibatch && score_check === nothing)
+    converged = isempty(limit_fails) && _saem_score_converged(window_converged, score_check, spread_level) && !(minibatch && score_check === nothing)
     no_check = score_st !== nothing ? "the score check at the estimate gave no result" : "there is no score check " *
         (do_anneal ? "under `anneal_to_fixed`" : score_short ? "with `louis = false`" : "with more than $(_SAEM_SCORE_MAX_COORDS) free coordinates")
     # Laplace also stops where the spread of a random effect is stuck near zero. `spread_level` is not known without a check.
     finish_level = finish === nothing ? 0 : _em_at_floor(θ_hat_u, var_lb_targets, var_lb_eff) ? 2 :
         score_st !== nothing ? spread_level : _saem_spread_level(dm, θ0_u, louis_names, scale_st, keys(anneal_initial_sds))
-    if finish !== nothing && finish.converged && finish_level == 0
+    if finish !== nothing && finish.converged && finish_level == 0 && isempty(limit_fails)
         converged = true
     elseif window_converged && !converged && minibatch && score_check === nothing
         @warn "SAEM: with mini-batches the stopping test alone does not show convergence, and $(no_check). The fit is marked as not converged; to confirm it, start a full-data fit at this estimate."
@@ -8629,7 +8690,8 @@ end
             not_converged, finish.converged ?
                 "the final Laplace fit does not count: a standard deviation is at its lower limit or has no full scale step" : finish.why
         )
-        window_converged || push!(not_converged, "the stopping test did not pass within maxiters")
+        isempty(limit_fails) || push!(not_converged, "$(join(limit_fails, ", ")) stands at a limit of its scale, but the likelihood rises away from it")
+        window_converged || !isempty(limit_fails) || push!(not_converged, "the stopping test did not pass within maxiters")
         minibatch && score_check === nothing && push!(not_converged, "a mini-batch fit needs the score check at the estimate, but $(no_check)")
         k_fail = findlast(c -> c.outcome !== :ok_pass, score_checks)
         if score_check !== nothing
