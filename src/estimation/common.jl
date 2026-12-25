@@ -2818,13 +2818,14 @@ function _bstars_to_re_df(
 end
 
 # Cholesky factor of the negative Hessian of the joint log-density of batch `bi` at its EB
-# mode: the precision of the Laplace approximation of p(b | y, θu).
+# mode: the precision of the Laplace approximation of p(b | y, θu). As in the objective, the expected
+# curvature for outcomes with a kink (Distributions.Laplace), whose Hessian lacks the data.
 function _laplace_batch_chol(
         dm::DataModel, info, θu, bstar, const_cache, ll_cache_local, bi::Int, jitter::Real
     )
-    H = _laplace_hessian_b(
-        dm, info, θu, bstar, const_cache, ll_cache_local,
-        nothing, bi; ctx = "sample_random_effects"
+    hmode = _batch_hmode(ExactHessianCurvature(), dm, info, θu, bstar, const_cache, ll_cache_local)
+    H = _build_hess_b(
+        hmode, dm, info, θu, bstar, const_cache, ll_cache_local, nothing, bi; ctx = "sample_random_effects"
     )
     chol, _ = _laplace_cholesky_negH(
         H; jitter = jitter, max_tries = 8,
@@ -3125,10 +3126,12 @@ conditional distribution, so the draws are consistent with the E-step:
 - `Laplace`, `FOCEI`, `GHQuadrature`: Gaussian Laplace
   approximation centered at the EBE mode ``b^\\star`` with covariance
   ``(-H)^{-1}``, where ``H`` is the Hessian of the joint log-density at ``b^\\star``,
-  restricted to the support of bounded random effects (e.g. `LogNormal`, `Gamma`,
-  `Beta`): a batch draw outside it is redrawn, up to 100 times, after which the last
-  draw is kept with a warning. Simplex random effects are drawn in their additive
-  log-ratio chart.
+  restricted to the support of bounded random effects (e.g. `Gamma`, `Beta`): a batch
+  draw outside it is redrawn, up to 100 times, after which the last draw is kept with a
+  warning. Simplex random effects are drawn in their additive log-ratio chart. After
+  `Laplace` and `FOCEI` fits `LogNormal` and `MvLogNormal` random effects are drawn on the
+  log scale; after a `GHQuadrature` fit they count as bounded. With a `Distributions.Laplace`
+  outcome the expected (Fisher) curvature takes the place of ``-H``.
 - `VEM`: draws from the fitted variational distribution ``q_i`` of each batch
   (`get_result(res).notes.variational_params`), also for a fit loaded with
   [`load_fit`](@ref). For a [`PlanarFlowFamily`](@ref) only the moment-matched Gaussian
