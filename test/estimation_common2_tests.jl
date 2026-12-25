@@ -912,6 +912,7 @@ end
     ms_str = NoLimits.Multistart(; sampling = "lhs", screening = "ebe")
     ms_sym = NoLimits.Multistart(; sampling = :lhs, screening = :ebe)
     @test (ms_str.sampling, ms_str.screening) === (ms_sym.sampling, ms_sym.screening)
+    @test ms_sym.n_draws_requested == ms_sym.n_draws_used == 10
     for T in (NoLimits.Pooled, NoLimits.PooledMap)
         @test T(; refreeze_check = "refit").refreeze_check ===
             T(; refreeze_check = :refit).refreeze_check

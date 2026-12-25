@@ -31,9 +31,11 @@ fully optimized.
   fixed-effect name. Parameters without an entry use their prior, if available. Both are
   bounded to the parameter's declared natural-scale bounds before sampling (truncation,
   or per-coordinate truncated marginals for a multivariate distribution), with a warning.
-- `n_draws_requested::Int = 100`: number of candidate starting points, including the
-  model's initial values (candidate 1), so `n_draws_requested - 1` candidates are sampled.
-- `n_draws_used::Int = 50`: number of candidates to fully optimize after screening.
+- `n_draws_used::Int = 10`: number of starting points to fully optimize.
+- `n_draws_requested::Int = n_draws_used`: number of candidate starting points, including the
+  model's initial values (candidate 1), so `n_draws_requested - 1` candidates are sampled. With
+  more candidates than `n_draws_used` the best ones are chosen by `screening`; by default all
+  candidates are optimized without screening.
 - `sampling::Symbol = :random`: sampling strategy for starting points: `:random` or `:lhs`
   (Latin hypercube sampling).
 - `serialization::SciMLBase.EnsembleAlgorithm = EnsembleThreads()`: parallelisation
@@ -126,8 +128,8 @@ end
 
 function Multistart(;
         dists = NamedTuple(),
-        n_draws_requested::Int = 100,
-        n_draws_used::Int = 50,
+        n_draws_used::Int = 10,
+        n_draws_requested::Int = n_draws_used,
         sampling::Union{Symbol, AbstractString} = :random,
         serialization::SciMLBase.EnsembleAlgorithm = EnsembleThreads(),
         rng::Union{Nothing, AbstractRNG} = nothing,
@@ -144,10 +146,10 @@ function Multistart(;
         _valid_ms_dist(d) ||
             error("Multistart: dists entry $(k) must be a Distribution or an array of univariate Distributions (entries may be `nothing`); got $(repr(d)).")
     end
+    n_draws_used < 1 && error("n_draws_used must be ≥ 1.")
     # `0` used to be accepted and then silently expanded to `n_draws_used` (#220).
     n_draws_requested < 1 &&
         error("n_draws_requested must be >= 1 (it is the number of candidate starting points to sample); got $(n_draws_requested).")
-    n_draws_used < 1 && error("n_draws_used must be ≥ 1.")
     (sampling == :random || sampling == :lhs) || error("sampling must be :random or :lhs.")
     (screening == :prior_mean || screening == :ebe) ||
         error("screening must be :prior_mean or :ebe.")
@@ -745,7 +747,7 @@ _multistart_rank_by_marginal(m) = _multistart_rank_by_laplace(m) || _base_method
 
 # Scores (lower is better) of the runs after the comparison, and the marginal log-likelihood of the best one with its standard
 # error; `nothing` when all runs end at the same estimate, where nothing is evaluated. Runs without a finite value get Inf.
-function _multistart_marginal_scores(dm::DataModel, results, own, serialization)
+@once function _multistart_marginal_scores(dm::DataModel, results, own, serialization)
     xs = [collect(Float64, get_params(r; scale = :transformed)) for r in results]
     first_of = collect(eachindex(results))   # runs at the same estimate share one evaluation
     ids = Int[]
@@ -775,7 +777,8 @@ function _multistart_marginal_scores(dm::DataModel, results, own, serialization)
         end
     end
     isempty(cands) && return nothing
-    best, lls = _marginal_race!(map(identity, cands), -own[kept])
+    best, lls, open = _marginal_race!(map(identity, cands), -own[kept])
+    isempty(open) || @warn "Multistart: the sampled marginal log-likelihoods are too rough to tell whether run $(join(kept[open], ", ")) or the returned run $(kept[best]) is better."
     ll = Dict(zip(kept, lls))
     return [-get(ll, first_of[i], -Inf) for i in eachindex(results)],
         kept[best], _marginal_value(cands[best]), _marginal_se(cands[best])

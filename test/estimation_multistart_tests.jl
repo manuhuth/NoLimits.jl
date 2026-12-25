@@ -1170,6 +1170,10 @@ end
     @test best == 2
     @test scores[2] == scores[3] == -v
     @test scores[1] - scores[2] ≈ exact_mix(θm) - exact_mix(θw) atol = 0.5
+    # estimates that the draws cannot tell apart are named
+    race(gap, max_mean) = NoLimits._marginal_race!([NoLimits._marginal_is(dmm, θ) for θ in (θm, θw)], [0.0, 0.0]; gap, max_mean)
+    @test race(0.5, 1000)[[1, 3]] == (1, [])
+    @test race(-1000.0, 1)[3] == [2]
     # a run whose own objective cannot be computed does not win, even at the best estimate
     θv = copy(θm)
     θv.m = 4.0
