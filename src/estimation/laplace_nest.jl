@@ -644,8 +644,12 @@ function _nest_mix_term(
         dm::DataModel, dmc::DataModel, info::REBatchInfo, θ::ComponentArray, b,
         const_cache::REConstantsCache, cache::_LLCache, mix; hmode::_HessMode, grad::Bool
     )
-    pl = _nest_mix_plan(dm, dmc, info, _laplace_floatize(θ), b, const_cache, cache, mix; hmode = hmode)
-    pl === nothing && return nothing
+    θf = _laplace_floatize(θ)
+    ex = _mix_plan(dm, dmc, info, θf, b, const_cache, cache, mix)
+    pl = ex !== nothing && ex.ns <= 2 ? nothing : _nest_mix_plan(dm, dmc, info, θf, b, const_cache, cache, mix; hmode = hmode)
+    if pl === nothing
+        return ex === nothing ? nothing : _mix_term(dm, dmc, info, θ, ex, const_cache, cache, mix; hmode = hmode, grad = grad)
+    end
     v = _nest_mix_value(dm, dmc, info, θ, pl, const_cache, cache, mix; hmode = hmode)
     isfinite(v) || return nothing
     out = (logf = v - length(b) * log(2π) / 2, logdet = zero(v))
@@ -655,6 +659,271 @@ function _nest_mix_term(
         leaves = θv -> _nest_mix_leaves(dm, info, θv, cache, mix)
     )
     return merge(out, (; grad = g))
+end
+
+# Mixtures whose components are all smooth on ℝ, or all log-normal (then in log b). One quadratic for a
+# person is wrong for all components but one when the outcome is not linear in the effects, so every
+# component gets its own. Given the shared effects s the persons are independent, and the batch is
+#     ∫ Π_i Σ_k w_ik ∫ f_ik(u, s) du ds,
+# with f_ik(u, s) the joint density of person i and its own effects u for component k. log f_ik is
+# expanded to second order at the mode of u given s0, the shared effects of the mode with Normal
+# distributions in place of the mixtures. Integrated over u this leaves exp(c + h'δ - δ'Q δ/2),
+# δ = s - s0. The rest is a sum of Gaussian densities in δ: a lattice sum is exact to rounding for up
+# to two shared effects; for more, a Laplace approximation in δ.
+# shortcut: with three or more shared effects a nested batch takes the one quadratic of
+# `_nest_mix_plan`, which is exact for linear models only.
+_nest_log_normal(d) = all(p -> p[2] isa LogNormal, _kink_parts(d))
+_nest_smooth(d) = all(_kink_parts(d)) do p
+    p[2] isa Distributions.ContinuousUnivariateDistribution && _edge_support(p[2]) == (-Inf, Inf) &&
+        isempty(_re_kinks(p[2])) && all(isfinite, map(_scalar_value, _nest_moments(p[2])))
+end
+# All levels of a random effect can be integrated by component.
+_nest_mix_levels(ds) = all(_nest_mix_possible, ds) || all(_nest_smooth, ds) || all(_nest_log_normal, ds)
+
+# Mode of F in the coordinates `own` from x, or `nothing`.
+function _mix_own_mode(F::_LaplaceLogfBatch, x::Vector{Float64}, own::Vector{Int})
+    f = F(x)
+    isfinite(f) || return nothing
+    isempty(own) && return x
+    for _ in 1:100
+        g = _logfb_gradient(F, x)[own]
+        H = _laplace_hessian_b(F.dm, F.info, F.θ, x, F.const_cache, F.cache, nothing, 1)[own, own]
+        (all(isfinite, g) && all(isfinite, H)) || return nothing
+        Δ = _newton_direction(H, g)
+        Δ === nothing && return nothing
+        t, y, fy = 1.0, x, -Inf
+        while t > 1.0e-10
+            y = copy(x)
+            y[own] .+= t .* Δ
+            fy = F(y)
+            fy >= f + 1.0e-4 * t * dot(g, Δ) - 1.0e-13 * abs(f) && break
+            t /= 2
+        end
+        t > 1.0e-10 || return nothing
+        x, f = y, fy
+        maximum(abs, t .* Δ) <= 1.0e-9 * (1 + maximum(abs, x)) && return x
+    end
+    return nothing
+end
+
+# Float64 part: per person its batch, the positions of its own and of the shared effects, and per
+# combination of its components the model with these components and the mode. `nothing` outside the scope.
+function _mix_plan(dm, dmc, info, θf, b, const_cache, cache, mix)
+    (length(b) == get_n_b(info) && !_is_foce(cache) && _edge_coords(dmc, info, θf, b, cache) === nothing) || return nothing
+    _nonsmooth_class(dmc, info, θf, b, const_cache, cache) == 0 || return nothing
+    θ_re = _symmetrize_psd_params(θf, get_fixed(get_model(dm)))
+    levels(i, ri, re) = [getproperty(d, re) for d in _batch_re_dists(dm, i, θ_re, cache)[ri]]
+    charts = [rinfo.chart for rinfo in get_re_info(info)]
+    for (ri, re, n) in mix
+        n == 0 || continue
+        ds = levels(info, ri, re)
+        all(_nest_log_normal, ds) ? (charts[ri] = :log) : all(_nest_smooth, ds) || return nothing
+    end
+    built = [_ba_sub_batch(dm, info, i, const_cache) for i in get_inds(info)]
+    count = zeros(Int, length(b))
+    foreach(x -> count[x[2]] .+= 1, built)
+    shared = findall(>=(2), count)
+    part0 = create_random_effect_distribution(get_random(get_model(dmc))).part
+    dms = Dict{Any, Any}()
+    persons = map(built) do (sub, map0, _)
+        own, shl = findall(j -> count[j] < 2, map0), findall(j -> count[j] >= 2, map0)
+        ks = [m for (m, x) in enumerate(mix) if x[3] == 0 && !isempty(get_ranges(get_re_info(sub)[x[1]]))]
+        all(m -> length(get_ranges(get_re_info(sub)[mix[m][1]])) == 1 && first(only(get_ranges(get_re_info(sub)[mix[m][1]]))) in own, ks) ||
+            return nothing
+        sub = _chart_batch_info(sub, [get_dim(r) for r in get_re_info(sub)], charts)
+        ns = [length(_kink_parts(only(levels(sub, mix[m][1], mix[m][2])))) for m in ks]
+        prod(ns) <= _KINK_MAX_PARTS || return nothing
+        # the mode of the batch in the coordinates of the person
+        x0 = Float64[b[j] for j in map0]
+        for (rinfo, chart) in zip(get_re_info(info), charts), r in get_ranges(rinfo)
+            chart === rinfo.chart && continue
+            foreach(k -> map0[k] in r && (x0[k] = log(max(x0[k], 0.0))), eachindex(map0))
+        end
+        jm = [first(only(get_ranges(get_re_info(sub)[mix[m][1]]))) for m in ks]
+        parts = map(vec(collect(Iterators.product((1:n for n in ns)...)))) do c
+            part = map(k -> max(k, 1), collect(part0))
+            part[ks] .= c
+            dmk = get!(() -> _kink_part_dm(dm, mix, Tuple(part)), dms, part)
+            F = _LaplaceLogfBatch(dmk, sub, θf, const_cache, cache)
+            center = _laplace_default_b0(dmk, sub, θf, const_cache, cache)
+            center[shl] = x0[shl]
+            near = copy(x0)
+            near[jm] = center[jm]
+            fs = map(x -> (f = all(isfinite, x) ? F(x) : -Inf; isnan(f) ? -Inf : f), (center, near, x0))
+            x = _mix_own_mode(F, (center, near, x0)[argmax(fs)], own)
+            return x === nothing ? nothing : (; c, dm = dmk, x, P = -_laplace_hessian_b(dmk, sub, θf, x, const_cache, cache, nothing, 1))
+        end
+        any(isnothing, parts) && return nothing
+        return (; info = sub, ks, shl, map = map0[shl], shg = [searchsortedfirst(shared, j) for j in map0[shl]], parts)
+    end
+    any(isnothing, persons) && return nothing
+    return (; b = Vector{Float64}(b), ns = length(shared), persons)
+end
+
+# Per person and combination (c, h, Q) and the places of its shared effects in δ, or `nothing`.
+function _mix_quadratics(dm, dmc, info, θ::ComponentArray, pl, const_cache, cache, mix; hmode)
+    T = eltype(θ)
+    dual = T <: ForwardDiff.Dual
+    x0 = Vector{T}(pl.b)
+    if dual
+        P0 = -_laplace_hessian_b(dmc, info, _laplace_floatize(θ), pl.b, const_cache, cache, nothing, 1)
+        x0 = _nest_center(_LaplaceLogfBatch(dmc, info, θ, const_cache, cache), pl.b, P0, Int[], T[])
+    end
+    θ_re = _symmetrize_psd_params(θ, get_fixed(get_model(dm)))
+    out = map(pl.persons) do p
+        ds = _batch_re_dists(dm, p.info, θ_re, cache)
+        lw = [first.(_kink_parts(getproperty(only(ds[mix[m][1]]), mix[m][2]))) for m in p.ks]
+        qs = map(p.parts) do q
+            F = _LaplaceLogfBatch(q.dm, p.info, θ, const_cache, cache)
+            x = dual ? Vector{T}(_ghq_lift_center(F, q.x, q.P, p.shl, x0[p.map])) : q.x
+            H = _build_hess_b(hmode, q.dm, p.info, θ, x, const_cache, cache, nothing, 1; ctx = "mixture")
+            r = _nest_reduce(F(x), _logfb_gradient(F, x), H, x, x[p.shl], [_NestPiece{T}[] for _ in p.shl], (; R = p.shl), T)
+            return r === nothing ? nothing : (convert(T, r.c + sum(lw[j][q.c[j]] for j in eachindex(lw); init = zero(T))), r.h, r.Q)
+        end
+        return any(isnothing, qs) ? nothing : (p.shg, qs)
+    end
+    return any(isnothing, out) ? nothing : out
+end
+
+# Φ(δ) = Σ_i log Σ_k exp(c + h'δ - δ'Q δ/2), and with `deriv` its gradient and negative Hessian
+#     Σ_i Σ_k π_ik v_ik  and  Σ_i [Σ_k π_ik (Q_ik - v_ik v_ik') + v̄_i v̄_i'],  v_ik = h_ik - Q_ik δ, v̄_i = Σ_k π_ik v_ik.
+function _mix_phi(quads, δ::AbstractVector, deriv::Bool = false)
+    T = promote_type(eltype(δ), typeof(first(first(quads)[2])[1]))
+    Φ, G, N = zero(T), zeros(T, length(δ)), zeros(T, length(δ), length(δ))
+    for (at, qs) in quads
+        d = δ[at]
+        l = T[c + dot(h, d) - dot(d, Q * d) / 2 for (c, h, Q) in qs]
+        L = _edge_lse(l)
+        Φ += L
+        deriv || continue
+        v̄ = zeros(T, length(at))
+        for (lk, (_, h, Q)) in zip(l, qs)
+            π_k, v = exp(lk - L), h - Q * d
+            v̄ += π_k * v
+            N[at, at] += π_k * (Q - v * v')
+        end
+        G[at] += v̄
+        N[at, at] += v̄ * v̄'
+    end
+    return Φ, G, N
+end
+
+# Maximum of Φ from 0 (Float64), or `nothing`.
+function _mix_maximum(quads, n::Int)
+    δ = zeros(n)
+    for _ in 1:200
+        Φ, G, N = _mix_phi(quads, δ, true)
+        (isfinite(Φ) && all(isfinite, N)) || return nothing
+        Δ = _newton_direction(-N, G)
+        Δ === nothing && return nothing
+        t = 1.0
+        while t > 1.0e-10 && !(first(_mix_phi(quads, δ .+ t .* Δ)) >= Φ + 1.0e-4 * t * dot(G, Δ) - 1.0e-13 * abs(Φ))
+            t /= 2
+        end
+        t > 1.0e-10 || return nothing
+        δ += t .* Δ
+        maximum(abs, t .* Δ) <= 1.0e-10 * (1 + maximum(abs, δ)) && return δ
+    end
+    return nothing
+end
+
+# Points of a lattice for ∫ exp Φ and the log of its cell volume. In z = U δ with U'U = Σ_ik Q_ik every
+# Gaussian term of exp Φ has a covariance ≥ I, so the lattice sum with step a is off by a factor of at
+# most 1 ± 2n exp(-2π²/a²) (3e-13 for a = 0.8). The points reach out to exp(-`_NEST_DROP`) of the maximum.
+const _MIX_STEP = 0.8
+function _mix_lattice(quads, δ::Vector{Float64})
+    n = length(δ)
+    P = zeros(n, n)
+    for (at, qs) in quads, (_, _, Q) in qs
+        P[at, at] += Q
+    end
+    C = cholesky(Symmetric(P); check = false)
+    issuccess(C) || return nothing
+    point(z) = δ .+ _MIX_STEP .* (C.U \ collect(Float64, z))
+    best = first(_mix_phi(quads, δ))
+    start = ntuple(_ -> 0, n)
+    seen, todo, pts = Set([start]), [start], Vector{Float64}[]
+    while !isempty(todo)
+        z = pop!(todo)
+        x = point(z)
+        Φ = first(_mix_phi(quads, x))
+        Φ > best - _NEST_DROP || continue
+        push!(pts, x)
+        length(pts) <= 20_000 || return nothing
+        for j in 1:n, s in (-1, 1)
+            y = ntuple(i -> z[i] + s * (i == j), n)
+            y in seen || (push!(seen, y); push!(todo, y))
+        end
+    end
+    return pts, n * log(_MIX_STEP) - logdet(C) / 2
+end
+
+_mix_float(quads) = [(at, [(Float64(_scalar_value(c)), map(Float64 ∘ _scalar_value, h), map(Float64 ∘ _scalar_value, Q)) for (c, h, Q) in qs]) for (at, qs) in quads]
+# log ∫ exp Φ dδ, or `nothing`
+function _mix_integral(quads, n::Int)
+    n == 0 && return first(_mix_phi(quads, Float64[]))
+    qf = _mix_float(quads)
+    δ = _mix_maximum(qf, n)
+    δ === nothing && return nothing
+    if n <= 2
+        r = _mix_lattice(qf, δ)
+        r === nothing && return nothing
+        return _edge_lse([first(_mix_phi(quads, x)) for x in r[1]]) + r[2]
+    end
+    T = typeof(first(first(quads)[2])[1])
+    C = cholesky(Symmetric(_mix_phi(qf, δ, true)[3]); check = false)
+    issuccess(C) || return nothing
+    x = Vector{T}(δ)
+    for _ in 1:(T <: ForwardDiff.Dual{<:Any, <:ForwardDiff.Dual} ? 2 : T <: ForwardDiff.Dual ? 1 : 0)
+        x += C \ _mix_phi(quads, x, true)[2]      # moves with θ (implicit function theorem)
+    end
+    Φ, _, N = _mix_phi(quads, x, true)
+    return Φ + n * log(2π) / 2 - logdet(cholesky(Symmetric(N))) / 2
+end
+
+# The term of one combination of components of the batch, as `_nest_mix_term`.
+function _mix_term(dm, dmc, info, θ::ComponentArray, pl, const_cache, cache, mix; hmode, grad::Bool)
+    function value(θv)
+        q = _mix_quadratics(dm, dmc, info, θv, pl, const_cache, cache, mix; hmode)
+        v = q === nothing ? nothing : _mix_integral(q, pl.ns)
+        return v === nothing ? convert(eltype(θv), NaN) : convert(eltype(θv), v)
+    end
+    v = value(θ)
+    isfinite(v) || return nothing
+    out = (logf = v - length(pl.b) * log(2π) / 2, logdet = zero(v))
+    grad || return out
+    cfg = ForwardDiff.GradientConfig(value, θ, ForwardDiff.Chunk(θ), _nl_tag(_TagLogfTheta(), θ))
+    return merge(out, (; grad = ForwardDiff.gradient(value, θ, cfg, Val(false))))
+end
+
+# Several levels of a mixture in the batch that are not integrated by component: the ordinary single
+# expansion then takes the whole mixture.
+function _mix_unsplit(dm::DataModel, info::REBatchInfo, θ::ComponentArray, b, const_cache, cache::_LLCache; ghq::Bool)
+    (cache.re_kink && get_n_b(info) > 0 && length(b) == get_n_b(info)) || return false
+    tctx = _safe_theta_ctx(dm, info, θ, cache)
+    tctx === nothing && return false
+    mix = _kink_mixture(dm, info, θ, const_cache, cache)
+    split = mix === nothing ? Int[] : first.(mix)
+    any(enumerate(get_re_names(get_laplace_cache(get_re_group_info(dm))))) do (ri, re)
+        length(tctx.dists[ri]) > 1 && !(ri in split) && any(d -> _kink_composite(getproperty(d, re)), tctx.dists[ri])
+    end && return true
+    (mix === nothing || !_kink_leaves(mix)) && return false
+    r = ghq ? _ghq_kink_mixture_ll(dm, info, θ, const_cache, cache, 1, b, mix, true, nothing, (;)) :
+        _kink_mixture_term(dm, info, θ, b, const_cache, cache, mix; hessian = Laplace().hessian, hmode = ExactHessianCurvature(), grad = false)
+    return r === nothing
+end
+
+# Warns about such batches; returns whether it did.
+function _warn_mix_unsplit(label::AbstractString, dm::DataModel, infos, θ::ComponentArray, bstars, const_cache, cache; ghq::Bool, fit::Bool = false)
+    c = cache isa AbstractVector ? cache[1] : cache
+    c.re_kink || return false
+    n = count(zip(infos, bstars)) do (info, b)
+        b !== nothing && !iszero(_batch_weight(dm, get_inds(info))) &&
+            _mix_unsplit(dm, info, _laplace_floatize(θ), b, const_cache, c; ghq)
+    end
+    n == 0 && return false
+    @warn "$(label): in $(_re_kink_batches(n)) several levels of a mixture random effect share another random effect, and their components cannot be integrated separately. The whole mixture is approximated around one mode there, so the value can be far off. Use $(ghq ? "" : "GHQuadrature (for normal components), ")SAEM or MCEM$(ghq ? ", or Laplace for normal or log-normal components" : "").$(fit ? " The fit is marked as not converged." : "")"
+    return true
 end
 
 # The levels of the mixtures are integrated separately.

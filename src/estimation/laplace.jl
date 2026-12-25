@@ -5652,7 +5652,7 @@ end
     solve_once(p, kw) = two_phase ? _newton_end_solve(
             (cb, u) -> solve_lbfgs(SciMLBase.remake(p; u0 = u), merge(kw, (; callback = cb))),
             fg_trial, Vector{Float64}(p.u0), kw.maxiters, hessians[],
-            (z, f) -> record_best!(_θt_from_z(z), f)
+            (z, f) -> record_best!(_θt_from_z(z), f), _weight_scale(dm)
         ) : solve_lbfgs(p, kw)
     _iters = _outer_iterations
     # The outer solve and its iterations, with the restarts `AcceptedWarmStarts` asks for (#731).
@@ -5826,7 +5826,7 @@ end
     infeasible_fit || !_re_kink_possible(dm) || !Base.invokelatest(
         _re_kink_postfit, string(nameof(typeof(method))), dm, batch_infos, fitted.untransformed,
         ebe_cache.bstar_cache.b_star, const_cache, ll_cache; ghq = false
-    ) || unconverged("an empirical Bayes mode lies at a kink of a random-effect density")
+    ) || unconverged("an empirical Bayes mode lies at a kink of a random-effect density, or a mixture random effect is not integrated by component")
     _warn_warm_cold_gap(
         warm_obj, final_obj, dm, string(nameof(typeof(method))); noise = gap_noise
     ) && unconverged("the objective differs between the empirical Bayes modes tracked during the fit and those solved afresh at the estimate")
@@ -5898,6 +5898,9 @@ function _laplace_family_evaluate(
     isfinite(obj) ? _warn_ebe_grad_tol(
             ebe_cache, dm, batch_infos, θu, const_cache, ll_cache, inner_opts.grad_tol; label = label
         ) : _warn_nonfinite_fit(dm, θu, label)
+    isfinite(obj) && _re_kink_possible(dm) && Base.invokelatest(
+        _warn_mix_unsplit, label, dm, batch_infos, θu, ebe_cache.bstar_cache.b_star, const_cache, ll_cache; ghq = false
+    )
     isfinite(obj) && _best_part_modes!(ebe_cache, dm, batch_infos, θu, const_cache, ll_cache)
     eb_modes = [
         _natural_from_chart(batch_infos[bi], ebe_cache.bstar_cache.b_star[bi])

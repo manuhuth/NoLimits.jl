@@ -604,7 +604,8 @@ function _re_kink_postfit(
     )
     held, unsplit = _re_kink_count(dm, infos, θ, bstars, const_cache, cache; ghq = ghq)
     _note_re_kink(label, held, ghq ? "quadrature rule" : "Laplace approximation")
-    return _warn_re_kink(label, unsplit; ghq = ghq, fit = true)
+    return _warn_re_kink(label, unsplit; ghq = ghq, fit = true) |
+        _warn_mix_unsplit(label, dm, infos, θ, bstars, const_cache, cache; ghq = ghq, fit = true)
 end
 
 # The gradient g of log f at a stored mode b without the coordinates held at a kink by slopes
@@ -980,8 +981,8 @@ function _kink_mixture_parts(dm::DataModel, info::REBatchInfo, θ::ComponentArra
     for (ri, re) in enumerate(get_re_names(get_laplace_cache(get_re_group_info(dm))))
         ds = [getproperty(d, re) for d in tctx.dists[ri]]
         any(_kink_composite, ds) || continue
-        # several levels: only scalar mixtures whose components all have pieces (`_nest_mix_term`)
-        length(ds) == 1 || (get_is_scalar(get_re_info(info)[ri]) && all(_nest_mix_possible, ds)) || continue
+        # several levels: only scalar mixtures that `_nest_mix_term` covers
+        length(ds) == 1 || (get_is_scalar(get_re_info(info)[ri]) && _nest_mix_levels(ds)) || continue
         push!(out, (ri, re, length(ds) == 1 ? length(_kink_parts(only(ds))) : 0))
     end
     isempty(out) && return nothing
