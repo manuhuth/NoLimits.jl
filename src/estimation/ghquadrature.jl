@@ -446,6 +446,7 @@ function _ghq_mix_measure(dm, dmc, info, θ, const_cache, ll_cache, b_star, mix)
     F = _LaplaceLogfBatch(dmc, info, θ, const_cache, ll_cache)
     dual = eltype(θ) <: ForwardDiff.Dual
     lvf = _nest_mix_leaves(dm, info, θf, ll_cache, mix)
+    all(l -> _nest_mix_possible(l[2]), lvf) || return nothing     # log-normal components, for example
     lv = dual ? _nest_mix_leaves(dm, info, θ, ll_cache, mix) : lvf
     e = dual ? _edge_values(dmc, info, θ, ll_cache, coords) : ef
     prior = _NestMixPrior(_CenteredPriorLogf(dmc, info, θ, ll_cache), lv)

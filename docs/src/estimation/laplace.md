@@ -491,7 +491,22 @@ expansion of each branch of the log density over its own half-line.
   batch, the marginal likelihood is the weighted sum of those of its components, each expanded
   at its own mode. With several levels, for example one per individual in a site, the
   integral is taken along the nested structure, where each level contributes the sum over its
-  components. Levels fixed by `constants_re` are allowed. In batches without such a structure
+  components. Levels fixed by `constants_re` are allowed.
+  - Components that are all smooth densities on the real line (such as `Normal`), or all
+    `LogNormal`: given the effects that individuals share, each individual is expanded once per
+    component at the mode of that component, `LogNormal` components in log b. The integral over
+    up to two shared effects is numerical, the one over more (for example crossed item effects)
+    a Laplace approximation. The value is exact for normal components, an outcome that is normal
+    and linear in the effects, and up to two shared effects.
+  - Other components, FOCE, and nested batches with three or more shared effects: the likelihood
+    is expanded once for all components. This is exact for an outcome that is normal and linear
+    in the effects. For other outcomes the value can be off by several units, without a warning;
+    [`GHQuadrature`](ghquadrature.md) is more accurate there.
+  - Mixtures that cannot be integrated by component, for example several levels of a
+    multivariate mixture or of one with `Gamma` components: the whole mixture is expanded around
+    one mode. The fit warns and is marked as not converged.
+
+  For a component with a Laplace kink in batches without a nested structure
   the integral is not split: when a mode is at
   such a kink, or so close that the kink changes the value of the batch by more than 0.01,
   the fit warns and is marked as not converged. `SAEM`, `MCEM` and `MCMC` do not use this
