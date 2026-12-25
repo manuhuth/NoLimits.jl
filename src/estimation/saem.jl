@@ -7158,46 +7158,55 @@ end
 
 # Weights, means and SDs of the mixture (in the parameters of the model) that maximize Q at the statistics within the
 # declared bounds. A coordinate that leaves its bounds is held there and the others are maximized again: an SD belongs
-# to the mean that is kept. Empty when this is not a maximum; the numeric M-step with bounds then does the update.
+# to the mean that is kept. A held coordinate is set free again when Q rises from its bound into the box. Empty when
+# Newton fails or when Q ends below its value at θu; the numeric M-step with bounds then does the update.
 function _saem_mixture_mstep(m::_SAEMMixture, stat, dm::DataModel, θu, transform, inv_transform)
     θt = transform(θu)
     axs = getaxes(θt)
     x = Float64.(collect(θt))
     lower, upper = map(collect, get_bounds_transformed(get_fixed(get_model(dm))))
     all_ix = reduce(vcat, [collect(ComponentArrays.label2index(θt, String(s))) for s in m.names])
-    ix = copy(all_ix)     # the coordinates of z
-    function f(z)
+    x0 = clamp.(x[all_ix], lower[all_ix], upper[all_ix])
+    ix = copy(all_ix)     # the free coordinates
+    function value(z, jx)
         xz = Vector{eltype(z)}(x)
-        xz[ix] .= z
+        xz[jx] .= z
         q = _saem_mixture_Q(getproperty(_saem_mixture_dists(dm, inv_transform(ComponentArray(xz, axs))), m.re), stat)
         return isfinite(q) ? -q : oftype(q, Inf)
     end
+    f(z) = value(z, ix)
     Optim = OptimizationOptimJL.Optim
-    while !isempty(ix)
-        z = try
-            Optim.minimizer(
-                Optim.optimize(
-                    f, (G, z) -> ForwardDiff.gradient!(G, f, z), (H, z) -> ForwardDiff.hessian!(H, f, z), x[ix],
-                    Optim.Newton(linesearch = LineSearches.BackTracking()), Optim.Options(iterations = 30, g_abstol = 1.0e-9)
+    done = bounded = false
+    for _ in 1:(10 * length(all_ix))
+        if !isempty(ix)
+            z = try
+                Optim.minimizer(
+                    Optim.optimize(
+                        f, (G, z) -> ForwardDiff.gradient!(G, f, z), (H, z) -> ForwardDiff.hessian!(H, f, z), x[ix],
+                        Optim.Newton(linesearch = LineSearches.BackTracking()), Optim.Options(iterations = 30, g_abstol = 1.0e-9)
+                    )
                 )
-            )
-        catch err
-            err isa InterruptException && rethrow()
-            return NamedTuple()
+            catch err
+                err isa InterruptException && rethrow()
+                return NamedTuple()
+            end
+            all(isfinite, z) || return NamedTuple()
+            x[ix] .= z
+            out = filter(i -> !(lower[i] <= x[i] <= upper[i]), ix)
+            x[out] .= clamp.(x[out], lower[out], upper[out])
+            setdiff!(ix, out)
+            isempty(out) || (bounded = true; continue)
         end
-        all(isfinite, z) || return NamedTuple()
-        x[ix] .= z
-        out = filter(i -> !(lower[i] <= x[i] <= upper[i]), ix)
-        isempty(out) && break
-        x[out] .= clamp.(x[out], lower[out], upper[out])
-        setdiff!(ix, out)
+        held = setdiff(all_ix, ix)
+        done = isempty(held)
+        done && break
+        g = ForwardDiff.gradient(z -> value(z, held), x[held])
+        rise, k = findmax([x[i] == lower[i] ? -gi : gi for (i, gi) in zip(held, g)])     # of Q into the box
+        done = rise <= 1.0e-8
+        done && break
+        push!(ix, held[k])
     end
-    held = setdiff(all_ix, ix)
-    if !isempty(held)     # Q must not rise from a bound into the box
-        append!(empty!(ix), held)
-        g = ForwardDiff.gradient(f, x[ix])
-        all(k -> x[ix[k]] == lower[ix[k]] ? g[k] >= -1.0e-8 : g[k] <= 1.0e-8, eachindex(g)) || return NamedTuple()
-    end
+    done && (!bounded || value(x[all_ix], all_ix) <= value(x0, all_ix) + 1.0e-9) || return NamedTuple()
     θn = inv_transform(ComponentArray(x, axs))
     return NamedTuple{Tuple(m.names)}(Tuple(getproperty(θn, s) for s in m.names))
 end
