@@ -1406,7 +1406,7 @@ end
     model = @Model begin
         @fixedEffects begin
             m1 = RealNumber(0.0)
-            m2 = RealNumber(3.0)
+            m2 = RealNumber(3.0, upper = 10.0)
             ω = RealNumber(0.5, scale = :log)
             p = RealNumber(0.4, scale = :logit)
             σ = RealNumber(0.3, scale = :log)
@@ -1438,6 +1438,20 @@ end
     r = vec(sum(T; dims = 1))
     μ = (T' * x) ./ r
     @test [u.m1, u.m2, u.p, u.ω] ≈ [μ; r[2] / 6; sqrt(sum(T .* (x .- μ') .^ 2) / 6)] rtol = 1.0e-6
+
+    # The same groups 8 higher: m2 stops at its bound of 10, and ω is taken about the means that are kept.
+    xb, θb = x .+ 8, ComponentArray(; m1 = 8.0, m2 = 9.5, ω = 0.5, p = 0.4, σ = 0.3)
+    mix.seen[] = false
+    ub = NoLimits._saem_mixture_update!(
+        mix, dm, infos, [[[xi]] for xi in xb], 1, θb, 1.0, NoLimits.get_transform(fe), NoLimits.get_inverse_transform(fe)
+    )
+    T = [w * exp(-abs2((xi - μ) / θb.ω) / 2) for xi in xb, (w, μ) in ((1 - θb.p, θb.m1), (θb.p, θb.m2))]
+    T ./= sum(T; dims = 2)
+    r = vec(sum(T; dims = 1))
+    μ = (T' * xb) ./ r
+    @test μ[2] > 10
+    μ[2] = 10
+    @test [ub.m1, ub.m2, ub.p, ub.ω] ≈ [μ; r[2] / 6; sqrt(sum(T .* (xb .- μ') .^ 2) / 6)] rtol = 1.0e-6
 
     # The start finds the two groups from components far off, and keeps their order
     y = [-0.1, 0.1, 0.2, -0.2, 0.0, 0.3, 2.9, 3.1, 3.2, 2.8]
