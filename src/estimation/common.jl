@@ -2325,6 +2325,8 @@ end
         end
     end
 
+    _best_part_modes!(ebe_cache, dm, batch_infos, θu, const_cache, ll_cache, active_set)
+    bstars = ebe_cache.bstar_cache.b_star
     charted && (
         bstars = [_natural_from_chart(batch_infos[bi], bstars[bi]) for bi in eachindex(batch_infos)]
     )
@@ -4271,6 +4273,7 @@ function _cdll_terms(
         elseif eta === :mean
             # The value of `predict(re_mode = :population)`, Dual-typed under AD (#592).
             dim = get_dims(re_cache)[ri]
+            _check_class_mean(rn, level_dist[ri][li], "complete_data_loglikelihood(eta = :mean)", "`eta = :ebe`")
             m = _re_population_mean(rn, level_dist[ri][li], dim)
             (get_is_scalar(re_cache)[ri] || dim == 1) || return collect(m)
             return m isa AbstractVector ? first(m) : m

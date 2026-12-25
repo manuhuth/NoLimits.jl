@@ -640,6 +640,44 @@ end
         @test v ≈ exact(collect(θ)) rtol = 1.0e-3
         @test collect(g) ≈ ForwardDiff.gradient(exact, collect(θ)) rtol = 1.0e-2
     end
+    # One search for the mode starts in class 1 and stays there. Every component is searched, for the
+    # modes that are returned and for the draws of the marginal log-likelihood. Class 2 is a little
+    # more likely for the individuals with an even ID.
+    df2 = transform(df, [:ID, :t, :y] => ByRow((i, t, y) -> iseven(i) ? 0.82 + 0.03 * t : y) => :y)
+    dm2 = DataModel(model, df2; primary_id = :ID, time_col = :t)
+    θ1, θ2 = copy(θ), copy(θ)
+    θ1.p = θ2.p = 0.45
+    θ2.σ = 0.01
+    ys(i) = df2.y[df2.ID .== i]
+    # highest joint density of a class, up to a constant
+    top(θ, i, k) = log(k == 1 ? 1 - θ.p : θ.p) - (mean(ys(i)) - (k - 1) * θ.d)^2 / (2 * (θ.ω^2 + θ.σ^2 / 3))
+    likely(θ) = [argmax([top(θ, i, k) for k in 1:2]) for i in 1:6]
+    @test likely(θ1) == likely(θ2) == [1, 2, 1, 2, 1, 2]
+    for t in (θ1, θ2)
+        modes, infos = NoLimits._compute_bstars(dm2, t, NamedTuple(), build_ll_cache(dm2), NoLimits._default_ebe_options(), Random.Xoshiro(1))
+        ids = [only(NoLimits.get_inds(info)) for info in infos]
+        @test [b[1] for b in modes] ≈ likely(t)[ids] atol = 1.0e-6
+        c = NoLimits._marginal_is(dm2, t; n = 1024)
+        @test all(b -> length(b.parts) == 2, c.batches)
+        S = Symmetric(t.σ^2 * I + fill(t.ω^2, 3, 3))
+        ex = [log((1 - t.p) * pdf(MvNormal(zeros(3), S), ys(i)) + t.p * pdf(MvNormal(fill(t.d, 3), S), ys(i))) for i in ids]
+        @test all(k -> abs(c.batches[k].val - ex[k]) < 5 * c.batches[k].se < 0.5, 1:6)
+    end
+    for method in (NoLimits.GHQuadrature(; level = 1, optim_kwargs = (; maxiters = 1)), NoLimits.Laplace(; optim_kwargs = (; maxiters = 1)))
+        res = fit_model(dm2, method; theta_0_untransformed = θ1, serialization = _SER)
+        @test round.(Int, get_random_effects(res).cl[!, end]) == likely(NoLimits.get_params(res; scale = :untransformed))
+        # the mean of the class numbers is no class
+        @test_throws "re_mode = :marginal" NoLimits.predict(res, df2)
+        @test_throws "re_mode = :marginal" NoLimits.predict(res, transform(df2, :ID => ByRow(i -> i + 10) => :ID); re_mode = :ebe)
+        @test maximum(abs, NoLimits.predict(res, df2; re_mode = :ebe).prediction .- df2.y) < 0.5
+        @test all(isfinite, NoLimits.predict(res, df2; re_mode = :marginal).prediction)
+    end
+    @test_throws "eta = :ebe" NoLimits.complete_data_loglikelihood(dm2, θ; eta = :mean)
+    @test_throws "Pooled needs one population value" fit_model(dm2, NoLimits.Pooled())
+    @test_throws "unseen_re_mode = :montecarlo" fit_cv(cross_validate(dm2, 2; kind = :id), NoLimits.Laplace(; optim_kwargs = (; maxiters = 1)))
+    cv = fit_cv(cross_validate(dm2, 2; kind = :id), NoLimits.Laplace(; optim_kwargs = (; maxiters = 1)); unseen_re_mode = :montecarlo)
+    @test all(isfinite, get_obs_scores(cv).loglikelihood)
+
     _, infos, _ = NoLimits._build_re_batch_infos(dm, NamedTuple())
     cache = build_ll_cache(dm)
     @test_logs (:warn, r"LatentClass") NoLimits._vem_warn_classes(dm, infos, θ, cache, "VEM")
