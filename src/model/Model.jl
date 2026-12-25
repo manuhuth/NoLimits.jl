@@ -82,10 +82,11 @@ Configuration for the ODE solver used when integrating the `@DifferentialEquatio
 - `closed_form::Symbol`: closed-form linear-ODE fast path (see [`ClosedFormPlan`](@ref)).
   Eligibility is proven symbolically (exact, over all parameters).
   - `:auto` (default) — use the closed form for a whole-system constant-coefficient linear ODE
-    that is diagonal or has two states (e.g. 1-cmt oral, 2-cmt IV); integrate numerically
-    otherwise.
+    that is diagonal, has two states (e.g. 1-cmt oral, 2-cmt IV), or has three to eight states
+    without larger or one-way loops (e.g. 2-cmt oral, 3-cmt IV, transit chains). Dynamic covariates
+    with `ConstantInterpolation` may enter it. Integrate numerically otherwise.
   - `:off` — always integrate numerically.
-  - `:all` — additionally use the closed form for general/triangular linear systems and
+  - `:all` — additionally use the closed form for all other linear systems and
     linear/nonlinear splits. Exact, but for small dense systems not necessarily faster than
     the numerical solver on the gradient — opt in when exactness matters.
   - `:diagonal` — require a whole-system diagonal linear ODE; error otherwise.
@@ -251,7 +252,7 @@ function _warn_switch_parameters(de, prede, helpers_block, params)
     foreach(tau -> _nl_collect_free_syms!(smooth, tau), taus)
     foreach(ex -> _de_split_syms!(smooth, switch, ex, helpers), lines)
     names = sort!([s for s in get_de_meta(de).var_syms if s in params && (s in switch || !(s in smooth))])
-    isempty(names) || @warn "@DifferentialEquation uses $(join(names, ", ")) in comparisons such as `t > $(names[1])`, whose derivative is 0. Unless the right-hand side is continuous at the switch, the gradient is wrong: fits that use it stop at the start values or away from the optimum and may still report convergence. The derivative is right when the condition is written as `t > $(names[1])` (or <, >=, <=) in the equation itself, not in a helper. Otherwise write a lag time as a shifted time in @formulas (`x(max(t - $(names[1]), 0.0))`), use a smooth switch, or fix the parameter with `constants`."
+    isempty(names) || @warn "@DifferentialEquation uses $(join(names, ", ")) in comparisons such as `t > $(names[1])`, whose derivative is 0. Unless the right-hand side is continuous at the switch, the gradient is wrong: fits that use it stop at the start values or away from the optimum and may still report convergence. The derivative is right when the condition is written in the equation itself, not in a helper, with `t` alone on one side of >, <, >= or <= and on the other side a scalar parameter, an element with a literal index (`T[1]`), or an expression of these with +, -, *, /, ^, exp, log or sqrt. Otherwise write a lag time as a shifted time in @formulas (`x(max(t - $(names[1]), 0.0))`), use a smooth switch, or fix the parameter with `constants`."
     return nothing
 end
 
@@ -609,8 +610,9 @@ arguments and replaces the existing configuration.
 - `args = ()`: positional arguments forwarded to `solve`.
 - `saveat_mode::Symbol = :dense`: save-time mode (`:dense`, `:saveat`, or `:auto`).
 - `closed_form::Symbol = :auto`: closed-form linear-ODE fast path. `:auto` uses it for a whole
-  diagonal system and for a whole two-state constant-coefficient linear system (such as
-  1-cmt oral or 2-cmt IV); `:all` also for linear systems with three or more states and
+  diagonal system, for a whole two-state constant-coefficient linear system (such as
+  1-cmt oral or 2-cmt IV) and for most of three to eight states (such as 2-cmt oral, see
+  [`ODESolverConfig`](@ref)); `:all` also for the other linear systems and
   linear/nonlinear splits; `:diagonal` requires a
   diagonal system and errors otherwise; `:off` always solves numerically.
 - `fallback_alg = nothing`: algorithm for a second solve of the same problem when the solve

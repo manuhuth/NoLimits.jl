@@ -828,7 +828,7 @@ end
     model = @Model begin
         @fixedEffects begin
             T1 = RealNumber(1.2)
-            T2 = RealNumber(2.7)
+            T = RealVector([2.7])
             k = RealNumber(0.3)
             τ = RealNumber(0.4)
         end
@@ -836,7 +836,7 @@ end
             t = Covariate()
         end
         @DifferentialEquation begin
-            D(x) ~ ifelse(t > T1, 5.0, 0.0) + 2.0 * (T1 < t < T2) + 4.0 * (t ≥ T2) - k * x
+            D(x) ~ ifelse(t > T1, 5.0, 0.0) + 2.0 * (T1 < t < T[1]) + 4.0 * (t ≥ T[1]) - k * x
         end
         @initialDE begin
             x = 1.0

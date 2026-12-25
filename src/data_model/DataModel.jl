@@ -1094,6 +1094,21 @@ function _probe_random_effects(model, const_cov::NamedTuple)
     return ComponentArray(NamedTuple(pairs))
 end
 
+# The state of a recursion replaces covariates by name. With any other name the formulas would
+# silently use the placeholder column.
+function _validate_recursion(model, const_cov::NamedTuple)
+    helpers = get_helper_funs(model)
+    _has_recursion(helpers) || return nothing
+    haskey(helpers, :recursion_start) || error("A recursion over the rows needs the helper `recursion_start` beside `recursion_update`.")
+    pre = calculate_prede(model, get_θ0_untransformed(model.fixed.fixed), _probe_random_effects(model, const_cov), const_cov)
+    cov = get_covariates(model)
+    allowed = setdiff(cov.varying, cov.dynamic, [:t])
+    bad = setdiff(keys(helpers.recursion_start(pre, const_cov)), allowed)
+    isempty(bad) ||
+        error("`recursion_start` returns the state(s) $(join(bad, ", ")), which @covariates does not declare as `Covariate()`. @formulas reads a state under the name of such a covariate: declare `$(first(bad)) = Covariate()` and add a column to the data, or use the name of a declared one ($(isempty(allowed) ? "none" : join(allowed, ", "))).")
+    return nothing
+end
+
 function _probe_varying_covariates(covariates, df, rows, obs_row::Int, time_col::Symbol)
     vary = _build_vary_cov(covariates, df, rows, [obs_row], time_col, true)
     dyn = _build_dyn_cov(covariates, df, rows, time_col)
@@ -1457,7 +1472,7 @@ function _formula_time_queries(model, state_names, signal_names, cov)
     out = Tuple{Symbol, Vector{Float64}, Vector{Any}, Bool}[]
     name_set = Set{Symbol}(vcat(state_names, signal_names))
     isempty(name_set) && return out
-    known = _formula_time_known_syms(cov.constants, cov.varying, cov.dynamic)
+    known = _formula_time_known_syms(cov.constants, cov.varying, cov.dynamic, keys(get_helper_funs(model)))
     vc_syms = Set{Symbol}(cov.varying)
     excl = Set{Symbol}(vcat(collect(keys(get_helper_funs(model))), collect(keys(get_model_funs(model)))))
     for (y, exs, all_rows) in _outcome_exprs(get_formulas_ir(model.formulas.formulas))
@@ -1545,7 +1560,7 @@ function _param_time_calls(model)
     de === nothing && return out
     name_set = Set{Symbol}(vcat(get_de_states(de), get_de_signals(de)))
     cov = get_covariates(model)
-    known = _formula_time_known_syms(cov.constants, cov.varying, cov.dynamic)
+    known = _formula_time_known_syms(cov.constants, cov.varying, cov.dynamic, keys(get_helper_funs(model)))
     excl = Set{Symbol}(vcat(collect(keys(get_helper_funs(model))), collect(keys(get_model_funs(model)))))
     ir = get_formulas_ir(model.formulas.formulas)
     vc_syms = Set{Symbol}(cov.varying)
@@ -2640,6 +2655,7 @@ DataModel(model, df; kwargs...)
     # dispatches dynamically. `Union{T} === T`, so homogeneous data is unaffected.
     individuals = isempty(individuals) ? individuals :
         convert(Vector{Union{unique(map(typeof, individuals))...}}, individuals)
+    isempty(individuals) || _validate_recursion(model, get_const_cov(first(individuals)))
     pairing = re_correlation === nothing ? _build_pairing(individuals, model) :
         PairingInfo(ones(Int, length(individuals)), [collect(eachindex(individuals))])
     id_index = Dict{Any, Int}((keys_sorted[i] => i) for i in eachindex(keys_sorted))
@@ -2765,7 +2781,7 @@ function get_closed_form_plan(dm::DataModel)
                     "closed_form=:diagonal requires the whole ODE system to be diagonal, " *
                     "constant-coefficient linear with constant forcing, but this " *
                     "@DifferentialEquation is not. Use closed_form=:auto (also covers " *
-                    "whole two-state linear systems), :all, or :off."
+                    "most linear systems of up to eight states), :all, or :off."
                 )
         else
             error("closed_form must be :auto, :off, :all, or :diagonal; got $(repr(mode)).")

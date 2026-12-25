@@ -238,7 +238,7 @@ dm = simulate_data_model(DataModel(model, df; primary_id=:ID, time_col=:t); rng=
 res = fit_model(dm, NoLimits.FOCEI())
 ```
 
-The solver stops at `T1`, and the derivatives with respect to it are exact. This holds for `>`, `>=`, `<` and `<=`, for windows such as `T1 < t < T2`, and for a time that is an expression of parameters, random effects, constant covariates or `@preDifferentialEquation` variables. All estimators accept such a model. Its limits:
+The solver stops at `T1`, and the derivatives with respect to it are exact. This holds for `>`, `>=`, `<` and `<=`, for windows such as `T1 < t < T2`, and for a time that is a parameter, random effect, constant covariate or `@preDifferentialEquation` variable, an element of such a vector with a literal index (`T[1]`), or an expression of these with `+`, `-`, `*`, `/`, `^`, `exp`, `log` or `sqrt`. All estimators accept such a model. Its limits:
 
 - `t` must stand alone on one side of the comparison. In another form, such as `t - T1 > 0`, or inside a helper function, the derivative is 0. The model gives a warning, and a fit leaves the time at its start value. `max(t - T1, 0.0)` has a right gradient, but a wrong second derivative without a warning.
 - The objective can have kinks where the switching time passes a time in the data, above all if every individual has its own switching time. Use several starts (see [Multistart](../estimation/multistart.md)).
@@ -308,11 +308,13 @@ Rules:
   of scalar states; a model with a vector state is always solved numerically. With the
   default `closed_form = :auto`, a system whose right-hand sides are linear in the states
   with constant coefficients and constant forcing is solved in closed form when it is
-  diagonal or has two states (for example one-compartment oral or two-compartment IV
-  models); doses, infusions and resets are applied between closed-form segments. Linear
-  systems with three or more states, time-varying coefficients or forcing (such as a
-  dynamic covariate) and models with crossing nodes are solved numerically;
-  `closed_form = :all` also solves linear systems with three or more states and the
+  diagonal, has two states (for example one-compartment oral or two-compartment IV
+  models), or has three to eight states without larger or one-way loops (for example
+  two-compartment oral models and transit chains, but not enterohepatic recycling); doses,
+  infusions and resets are applied between closed-form segments. Dynamic covariates with
+  `ConstantInterpolation` may enter such a system. Other time-varying coefficients or forcing
+  and models with crossing nodes are solved numerically;
+  `closed_form = :all` also solves the other linear systems and the
   linear part of a linear/nonlinear split in closed form, and `closed_form = :off`
   always solves numerically. A closed-form solve ignores `alg`, `fallback_alg`,
   `kwargs` and `ode_kwargs`.
@@ -374,10 +376,11 @@ res = fit_model(dm, Laplace(); ode_kwargs = (; reltol = 1.0e-8))
 ```
 
 A looser tolerance can still be used while exploring a model (see
-[Troubleshooting](../troubleshooting.md)). A linear system with constant coefficients that is
-diagonal or has two states (for example one-compartment oral or two-compartment IV) is already
-solved exactly in closed form with the default `closed_form = :auto`; `closed_form = :all` also
-covers linear systems with three or more states (see [`ClosedFormPlan`](@ref)).
+[Troubleshooting](../troubleshooting.md)). Linear systems with constant coefficients that are
+diagonal or have two states (for example one-compartment oral or two-compartment IV), and most of
+those with three to eight states, are already solved in closed form with the default
+`closed_form = :auto`; `closed_form = :all` also covers the other linear systems (see
+[`ClosedFormPlan`](@ref)).
 
 ## DE Accessors for States and Signals
 
