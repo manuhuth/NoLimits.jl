@@ -44,21 +44,28 @@ function _vem_lin_dm(rng; n = 60)
     return DataModel(model, DataFrame(rows); primary_id = :ID, time_col = :t)
 end
 
-# Relative error of the BayesVEM gradient against central differences on three batches, for
-# the point-mass nodes and for joint nodes, away from the reference point.
-function _bv_gradient_error(dm, family)
+# The BayesVEM problem of the first n persons at the declared values, without a fit
+function _bv_problem_at(dm, family; n = length(NoLimits.get_individuals(dm)))
     fe = NoLimits.get_fixed(NoLimits.get_model(dm))
     θt = NoLimits.get_transform(fe)(NoLimits.get_θ0_untransformed(fe))
-    z0, axs, p = Vector{Float64}(collect(θt)), getaxes(θt), length(θt)
+    z0, axs = Vector{Float64}(collect(θt)), getaxes(θt)
     itr = NoLimits.get_inverse_transform(fe)
     cre = NoLimits._normalize_constants_re(dm, NamedTuple())
     cc = NoLimits._build_constants_cache(dm, cre)
     _, infos, _ = NoLimits._build_re_batch_infos(dm, cre)
     lcs = [NoLimits.build_ll_cache(dm; serialization = NoLimits.EnsembleSerial(), force_saveat = true)]
     pb = NoLimits._bv_problem(
-        dm, z -> itr(ComponentArray(z, axs)), (z, _) -> -sum(abs2, z) / 8, infos[1:3], cc, lcs, z0,
+        dm, z -> itr(ComponentArray(z, axs)), (z, _) -> -sum(abs2, z) / 8, infos[1:n], cc, lcs, z0,
         NoLimits.get_names(fe), axs, family, NoLimits.Optimization.AutoForwardDiff()
     )
+    return pb, z0
+end
+
+# Relative error of the BayesVEM gradient against central differences on three batches, for
+# the point-mass nodes and for joint nodes, away from the reference point.
+function _bv_gradient_error(dm, family)
+    pb, z0 = _bv_problem_at(dm, family; n = 3)
+    p = pb.p
     rng = Xoshiro(5)
     m, Ci = NoLimits._bv_batch_start(pb, z0, nothing)
     ref = NoLimits._bv_ref(pb, z0, Matrix(0.05I + LowerTriangular(0.01 .* randn(rng, p, p))), m, Ci)
@@ -1350,6 +1357,31 @@ end
         E = vcat(nd.ε, ξ)
         @test norm(sum(E; dims = 2)) < 1.0e-12 && E * E' ./ 32 ≈ I
     end
+    # persons share a prior by their covariates: with a change point c above some x, their means agree only near z0
+    kink = @Model begin
+        @fixedEffects begin
+            b = RealNumber(0.5; prior = Normal())
+            c = RealNumber(4.0; prior = Normal(4.0, 2.0))
+        end
+        @covariates begin
+            t = Covariate()
+            x = ConstantCovariate()
+        end
+        @randomEffects begin
+            η = RandomEffect(Normal(b * max(0.0, x - c), 0.5); column = :ID)
+        end
+        @formulas begin
+            y ~ Normal(η, 0.5)
+        end
+    end
+    dfk = DataFrame(ID = 1:5, t = 0.0, x = [1.0, 1.0, 2.0, 3.0, 6.0], y = 0.1)
+    pb, _ = _bv_problem_at(DataModel(kink, dfk; primary_id = :ID, time_col = :t), :diagonal)
+    xs = [dfk.x[only(NoLimits.get_inds(info))] for info in pb.infos]
+    @test length(pb.reps) == 4 && xs[pb.reps[pb.cls]] == xs
+    for z in ([0.5, 4.0], [0.8, 0.5]), (k, x) in enumerate(xs)
+        @test NoLimits._bv_prior(pb, pb.reps[pb.cls[k]], z, pb.caches[1], false).μ ≈ [z[1] * max(0.0, x - z[2])]
+    end
+    @test _bv_problem_at(dm, :diagonal)[1].reps == [1]       # one prior for all without covariates
     A = randn(Xoshiro(2), 6, 6)
     H = A * A' + I
     E = eigen(Symmetric(H))
