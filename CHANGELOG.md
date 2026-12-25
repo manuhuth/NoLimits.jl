@@ -31,6 +31,11 @@
   alone on one side of the comparison in `@DifferentialEquation`; the solver stops at the switch
   (ForwardDiff only). Before, the derivative was 0. Estimated delays such as `x(t - tau)` have
   correct first and second derivatives (#753).
+- Switching times in `@DifferentialEquation` can be elements of a parameter vector (`t > T[1]`).
+- `GHQuadrature` warns when an integer `level` is used with random effects of bounded support, where it
+  can be less accurate than `Laplace`, and recommends `level = :auto`.
+- ODE models without a closed form compile faster, with `AutoEnzyme()` several times faster, and the
+  first `GHQuadrature` fit and the functions after it compile less code.
 - New model types (#753):
   - mixtures of random effects (`MixtureModel`) are integrated component by component by `Laplace`,
     `FOCEI` and `GHQuadrature`, and `SAEM` and `MCEM` update mixtures of normal or log-normal
@@ -542,6 +547,40 @@
 
 ### Bug fixes
 
+- Found in the review of #755:
+  - Mixtures of random effects: fits, `get_random_effects` and the functions after a fit use the most
+    probable component of each level, and the sampled marginal log-likelihood (`Multistart`, `fit_cv`,
+    `get_marginal_likelihood`) no longer misses components. `Laplace` and `FOCEI` expand every
+    component on its own when the levels share another effect (sites, crossed items). Mixtures that
+    cannot be integrated by component give a warning, and the fit is marked as not converged.
+  - `predict` with `re_mode = :population`, `complete_data_loglikelihood(eta = :mean)`, `Pooled` and
+    `fit_cv` with `unseen_re_mode = :mean` stop for a `LatentClass` instead of using the mean of the
+    class numbers. `VEM` and `BayesVEM` warn about it.
+  - `SAEM` and `MCEM`: declared bounds on the parameters of a mixture could give wrong standard
+    deviations or a collapsed start, reported as converged. An effect `Normal()` in a sum with an
+    effect of another column stopped the fit.
+  - `Laplace` and `FOCEI` used a wrong gradient when a signal that the formulas read compares the
+    output of a network with a number, for example `ifelse(NN(x)[1] > 0, NN(x)[1], 0.0)`.
+  - A state read at a time that comes from a recursion over the rows used the wrong times in fits. A
+    recursion state that is not declared as `Covariate()` is an error.
+  - `sample_random_effects` and the `:conditional` mode of `fit_cv` drew with the prior standard
+    deviation next to a `Distributions.Laplace` outcome.
+  - Censored and truncated `Gamma`, `Beta`, `TDist`, `Poisson`, `Binomial` and `NegativeBinomial` outcomes:
+    fits stopped, or got a log-likelihood of `-Inf`, when a start value was far from the data. Censored
+    outcomes of a truncated distribution of these families can be fitted.
+  - `BayesVEM`, `MCMC(; sampler = :bayesvem)` and `compute_uq(...; method = :importance)`: right posterior
+    when the random-effect distribution has a kink in the parameters, for example a change point in a
+    covariate. An `MCMC` fit in which a parameter never moved is not converged. Random effects
+    `truncated(d, lower, Inf)` work with the default sampler.
+  - `compute_uq` (Wald): a parameter at a limit of its scale is held there, and the others get standard
+    errors.
+  - `penalty = (; ζ = :auto)` and `:cv` stopped when an estimate was at a bound or a constant outside
+    its bounds.
+  - `Laplace` and `FOCEI`: a very small common weight ended the search early. `FOCEI` warned about
+    correct empirical Bayes modes in models with occasions or several grouping levels.
+  - `store_compiled` accepts models with `a ? b : c`, anonymous functions and scaled inputs. `CAR1` works
+    with `precision = Float32`. `load_fit(path; model)` no longer warns after a `DataModel` with a whole
+    number as `t0`.
 - `SAEM` and `MCEM`: an asymmetric start covariance matrix no longer changes or stops a fit
   (#754).
 - `SAEMMAP` and `MCEMMAP`: the step that moves a mean together with its draws could lower the
